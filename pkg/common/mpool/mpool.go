@@ -714,6 +714,7 @@ func (mp *MPool) deallocateAllPtrs() {
 	}
 	mp.ptrs = nil
 	mp.accountedPtrs = nil
+	mp.unmapAll()
 }
 
 func (mp *MPool) EnableDetailRecording() {
@@ -1935,34 +1936,13 @@ func MPoolControl(tag string, cmd string) string {
 }
 
 var simpleCAllocator = sync.OnceValue(func() *malloc.SimpleCAllocator {
-	const (
-		libcTrimMinFreedBytes = 64 << 20
-		libcTrimCooldown      = time.Second
-	)
-	sca := malloc.NewSimpleCAllocator(
+	return malloc.NewSimpleCAllocator(
 		v2.MallocCounter.WithLabelValues("mpool-allocate"),
 		v2.MallocGauge.WithLabelValues("mpool-inuse"),
 		v2.MallocCounter.WithLabelValues("mpool-allocate-objects"),
 		v2.MallocGauge.WithLabelValues("mpool-inuse-objects"),
 		v2.OffHeapInuseGauge.WithLabelValues("mpool"),
 	)
-	sca.EnableMmapCache(
-		func() uint64 {
-			// Cached mappings are reclaimable and short-lived, but keep their
-			// virtual address space bounded relative to the configured memory
-			// limit. One GiB covers the large hash-table working set without
-			// allowing libc-style unbounded arena retention.
-			return uint64(min(GlobalCap()/4, GB))
-		},
-		v2.OffHeapInuseGauge.WithLabelValues("mpool-cache"),
-	)
-	sca.EnableLibcTrim(
-		libcTrimMinFreedBytes,
-		libcTrimCooldown,
-		v2.CAllocatorTrimCounter.WithLabelValues("released"),
-		v2.CAllocatorTrimCounter.WithLabelValues("noop"),
-	)
-	return sca
 })
 
 func init() {

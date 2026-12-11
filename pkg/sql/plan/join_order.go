@@ -532,7 +532,8 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 			}
 
 			leftParent := vertices[leftId].parent
-			if isHighNdvCols(edge.leftCols, builder.tag2Table[leftCol.RelPos], builder) {
+			if isHighNdvCols(edge.leftCols, builder.tag2Table[leftCol.RelPos], builder) ||
+				builder.atMostOneRow(vertices[leftId].node.NodeId) {
 				if leftParent == -1 || shouldChangeParent(leftId, leftParent, rightId, vertices) {
 					if vertices[rightId].parent != leftId {
 						setParent(leftId, rightId, vertices)
@@ -551,7 +552,8 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 				}
 			}
 			rightParent := vertices[rightId].parent
-			if isHighNdvCols(edge.rightCols, builder.tag2Table[rightCol.RelPos], builder) {
+			if isHighNdvCols(edge.rightCols, builder.tag2Table[rightCol.RelPos], builder) ||
+				builder.atMostOneRow(vertices[rightId].node.NodeId) {
 				if rightParent == -1 || shouldChangeParent(rightId, rightParent, leftId, vertices) {
 					if vertices[leftId].parent != rightId {
 						setParent(rightId, leftId, vertices)
@@ -572,6 +574,66 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 		}
 	}
 	return vertices
+}
+
+// atMostOneRow reports whether a node provably produces at most one row: an
+// aggregate without grouping keys, read through nodes that only drop or keep
+// rows. Such a relation is unique on every column, so joining it on an
+// equality never multiplies the other side's rows.
+func (builder *QueryBuilder) atMostOneRow(nodeID int32) bool {
+	node := builder.qry.Nodes[nodeID]
+	switch node.NodeType {
+	case plan.Node_AGG:
+		return len(node.GroupBy) == 0 && len(node.GroupingFlag) == 0
+	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT:
+		return len(node.Children) == 1 && builder.atMostOneRow(node.Children[0])
+	}
+	return false
+}
+
+// exactlyOneRow reports whether a node always produces exactly one row: an
+// aggregate without grouping keys, read through nodes that neither filter nor
+// limit it.
+func (builder *QueryBuilder) exactlyOneRow(nodeID int32) bool {
+	node := builder.qry.Nodes[nodeID]
+	if len(node.FilterList) != 0 || node.Limit != nil || node.Offset != nil {
+		return false
+	}
+	switch node.NodeType {
+	case plan.Node_AGG:
+		return len(node.GroupBy) == 0 && len(node.GroupingFlag) == 0
+	case plan.Node_PROJECT, plan.Node_SORT:
+		return len(node.Children) == 1 && builder.exactlyOneRow(node.Children[0])
+	}
+	return false
+}
+
+// hasCrossSideEquality reports whether a filter is an equality between an
+// expression of the left side and one of the right side.
+func hasCrossSideEquality(filters []*plan.Expr, leftTags, rightTags map[int32]bool) bool {
+	for _, filter := range filters {
+		f := filter.GetF()
+		if f == nil || len(f.Args) != 2 || !IsEqualFunc(f.Func.GetObj()) || isJSONNumericComparisonArgs(f.Args) {
+			continue
+		}
+		l, r := getJoinSide(f.Args[0], leftTags, rightTags, 0), getJoinSide(f.Args[1], leftTags, rightTags, 0)
+		if l == JoinSideLeft && r == JoinSideRight || l == JoinSideRight && r == JoinSideLeft {
+			return true
+		}
+	}
+	return false
+}
+
+// joinConditionAlwaysTrue reports whether a join's conditions are all the
+// constant TRUE, or absent.
+func joinConditionAlwaysTrue(conds []*plan.Expr) bool {
+	for _, cond := range conds {
+		lit := cond.GetLit()
+		if lit == nil || lit.Isnull || !lit.GetBval() {
+			return false
+		}
+	}
+	return true
 }
 
 func setParent(child, parent int32, vertices []*joinVertex) {

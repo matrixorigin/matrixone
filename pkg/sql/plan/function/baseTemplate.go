@@ -140,10 +140,6 @@ func opBinaryFixedFixedToFixed[
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-	if length == 0 {
-		return nil
-	}
 	if c1 && c2 {
 		v1, null1 := p1.GetValue(0)
 		v2, null2 := p2.GetValue(0)
@@ -165,7 +161,7 @@ func opBinaryFixedFixedToFixed[
 		if null1 {
 			rsNull.AddRange(0, uint64(length))
 		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
+			if p2.WithAnyNullValue() {
 				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
@@ -176,10 +172,10 @@ func opBinaryFixedFixedToFixed[
 					rss[i] = resultFn(v1, v2)
 				}
 			} else {
+				values := p2.UnSafeGetAllValue()
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetValue(i)
-					rss[i] = resultFn(v1, v2)
+					rss[i] = resultFn(v1, values[i])
 				}
 			}
 		}
@@ -191,7 +187,7 @@ func opBinaryFixedFixedToFixed[
 		if null2 {
 			rsVec.GetNulls().AddRange(0, uint64(length))
 		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
+			if p1.WithAnyNullValue() {
 				nulls.Or(rsVec.GetNulls(), parameters[0].GetNulls(), rsVec.GetNulls())
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
@@ -202,10 +198,10 @@ func opBinaryFixedFixedToFixed[
 					rss[i] = resultFn(v1, v2)
 				}
 			} else {
+				values := p1.UnSafeGetAllValue()
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetValue(i)
-					rss[i] = resultFn(v1, v2)
+					rss[i] = resultFn(values[i], v2)
 				}
 			}
 		}
@@ -213,7 +209,7 @@ func opBinaryFixedFixedToFixed[
 	}
 
 	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
+	if p1.WithAnyNullValue() || p2.WithAnyNullValue() {
 		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
 		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
 		rowCount := uint64(length)
@@ -228,11 +224,10 @@ func opBinaryFixedFixedToFixed[
 		return nil
 	}
 
+	values1, values2 := p1.UnSafeGetAllValue(), p2.UnSafeGetAllValue()
 	rowCount := uint64(length)
 	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetValue(i)
-		v2, _ := p2.GetValue(i)
-		rss[i] = resultFn(v1, v2)
+		rss[i] = resultFn(values1[i], values2[i])
 	}
 	return nil
 }
@@ -251,7 +246,6 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
 	if c1 && c2 {
 		v1, null1 := p1.GetValue(0)
@@ -277,7 +271,7 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 		if null1 {
 			rsNull.AddRange(0, uint64(length))
 		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
+			if p2.WithAnyNullValue() {
 				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
@@ -292,10 +286,10 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 					rss[i] = r
 				}
 			} else {
+				values := p2.UnSafeGetAllValue()
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(v1, v2)
+					r, err := resultFn(v1, values[i])
 					if err != nil {
 						return err
 					}
@@ -311,7 +305,7 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 		if null2 {
 			rsNull.AddRange(0, uint64(length))
 		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
+			if p1.WithAnyNullValue() {
 				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
@@ -326,10 +320,10 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 					rss[i] = r
 				}
 			} else {
+				values := p1.UnSafeGetAllValue()
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetValue(i)
-					r, err := resultFn(v1, v2)
+					r, err := resultFn(values[i], v2)
 					if err != nil {
 						return err
 					}
@@ -341,7 +335,7 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 	}
 
 	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
+	if p1.WithAnyNullValue() || p2.WithAnyNullValue() {
 		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
 		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
 		rowCount := uint64(length)
@@ -360,11 +354,10 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 		return nil
 	}
 
+	values1, values2 := p1.UnSafeGetAllValue(), p2.UnSafeGetAllValue()
 	rowCount := uint64(length)
 	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetValue(i)
-		v2, _ := p2.GetValue(i)
-		r, err := resultFn(v1, v2)
+		r, err := resultFn(values1[i], values2[i])
 		if err != nil {
 			return err
 		}
@@ -387,7 +380,6 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
 	if c1 && c2 {
 		v1, null1 := p1.GetValue(0)
@@ -414,7 +406,7 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 		if null1 {
 			rsNull.AddRange(0, uint64(length))
 		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
+			if p2.WithAnyNullValue() {
 				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
@@ -430,10 +422,10 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 					rss[i] = r
 				}
 			} else {
+				values := p2.UnSafeGetAllValue()
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(v1, v2)
+					r, err := resultFn(v1, values[i])
 					if err != nil {
 						rsNull.Add(i)
 						continue
@@ -450,7 +442,7 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 		if null2 {
 			rsNull.AddRange(0, uint64(length))
 		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
+			if p1.WithAnyNullValue() {
 				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
@@ -466,10 +458,10 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 					rss[i] = r
 				}
 			} else {
+				values := p1.UnSafeGetAllValue()
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetValue(i)
-					r, err := resultFn(v1, v2)
+					r, err := resultFn(values[i], v2)
 					if err != nil {
 						rsNull.Add(i)
 						continue
@@ -482,7 +474,7 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 	}
 
 	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
+	if p1.WithAnyNullValue() || p2.WithAnyNullValue() {
 		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
 		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
 		rowCount := uint64(length)
@@ -502,11 +494,10 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 		return nil
 	}
 
+	values1, values2 := p1.UnSafeGetAllValue(), p2.UnSafeGetAllValue()
 	rowCount := uint64(length)
 	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetValue(i)
-		v2, _ := p2.GetValue(i)
-		r, err := resultFn(v1, v2)
+		r, err := resultFn(values1[i], values2[i])
 		if err != nil {
 			rsNull.Add(i)
 			continue

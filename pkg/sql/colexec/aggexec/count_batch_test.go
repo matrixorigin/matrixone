@@ -16,6 +16,7 @@ package aggexec
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -129,7 +130,10 @@ func TestCountFillMatchesRowCount(t *testing.T) {
 	if testing.Short() {
 		unmatchedOffsets = []unmatchedOffset{{false, 5}, {true, 64}}
 	}
-	for _, mode := range []string{"star", "column", "nullable", "sparse", "constant", "null"} {
+	for _, mode := range []string{
+		"star", "column", "nullable", "sparse", "constant", "null",
+		"column/nulls", "nullable/nulls", "sparse/nulls", "constant/nulls", "null/nulls",
+	} {
 		for _, groupCount := range []int{1, 2, countTableGroups, countTableGroups + 1, 300, AggBatchSize + 9} {
 			for _, rows := range []int{
 				0, 1, 3, 4, 5, countMinRows - 1, countMinRows, countMinRows + 1, 63, 64, 65, 257,
@@ -138,7 +142,7 @@ func TestCountFillMatchesRowCount(t *testing.T) {
 				// Only the local tables split a batch at countTableRows
 				// rows: a batch past it runs where they count, a state of
 				// few groups and a column that is not a constant NULL.
-				if rows > countTableRows && (groupCount > countTableGroups || mode == "null") {
+				if rows > countTableRows && (groupCount > countTableGroups || mode == "null" || strings.HasSuffix(mode, "/nulls")) {
 					continue
 				}
 				for _, order := range []string{"mixed", "runs", "long runs"} {
@@ -171,28 +175,41 @@ func checkCountFill(t *testing.T, mode string, groupCount, rows int, order strin
 	mp, deletePool := newCountTestPool(t)
 	defer deletePool()
 	typ := types.T_int64.ToType()
+	name := mode
+	// A "/nulls" mode counts the NULL rows of a shared COUNT instead.
+	mode, nullRows := strings.CutSuffix(mode, "/nulls")
 	var exec AggFuncExec
-	if mode == "star" {
+	switch {
+	case mode == "star":
 		exec = newCountStarExec(mp, AggIdOfCountStar, false, []types.Type{typ})
-	} else {
+	case nullRows:
+		exec = newCountColumnExec(mp, AggIdOfCountNullRows, false, []types.Type{typ})
+	default:
 		exec = newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
+	}
+	// counts reports whether a row counts.
+	counts := func(vec *vector.Vector, row int) bool {
+		return mode == "star" || nullRows == vec.IsNull(uint64(row))
 	}
 	defer exec.Free()
 	require.NoError(t, exec.GroupGrow(groupCount))
 	var vec *vector.Vector
 	defer freeCountVector(mp, &vec)
+	// The column goes on past the batch, so that a bitmap word reaches past
+	// the batch's rows.
+	length := rows + offset + 67
 	switch mode {
 	case "null":
-		vec = vector.NewConstNull(typ, rows+offset, mp)
+		vec = vector.NewConstNull(typ, length, mp)
 	case "constant":
 		var err error
-		vec, err = vector.NewConstFixed(typ, int64(7), rows+offset, mp)
+		vec, err = vector.NewConstFixed(typ, int64(7), length, mp)
 		require.NoError(t, err)
 	default:
 		vec = vector.NewVec(typ, mp)
-		require.NoError(t, vector.AppendFixedList(vec, make([]int64, rows+offset), nil, mp))
+		require.NoError(t, vector.AppendFixedList(vec, make([]int64, length), nil, mp))
 		every := map[string]int{"nullable": 3, "sparse": 97}[mode]
-		for row := 1; every > 0 && row < rows+offset; row += every {
+		for row := 1; every > 0 && row < length; row += every {
 			vec.GetNulls().Add(uint64(row))
 		}
 	}
@@ -213,15 +230,15 @@ func checkCountFill(t *testing.T, mode string, groupCount, rows int, order strin
 			group = uint64((i*31)%groupCount) + 1
 		}
 		groups[i] = group
-		if group != GroupNotMatched && (mode == "star" || !vec.IsNull(uint64(i+offset))) {
+		if group != GroupNotMatched && counts(vec, i+offset) {
 			want[group-1]++
 		}
 	}
 	require.NoError(t, exec.BatchFill(offset, groups, []*vector.Vector{vec}))
 	// BulkFill counts the whole column into the last group.
 	require.NoError(t, exec.BulkFill(groupCount-1, []*vector.Vector{vec}))
-	for row := range rows + offset {
-		if mode == "star" || !vec.IsNull(uint64(row)) {
+	for row := range length {
+		if counts(vec, row) {
 			want[groupCount-1]++
 		}
 	}
@@ -234,7 +251,7 @@ func checkCountFill(t *testing.T, mode string, groupCount, rows int, order strin
 		require.False(t, result.HasNull())
 	}
 	require.Equal(t, want, got, "%s, %d groups, %d rows, %s, unmatched %v, offset %d",
-		mode, groupCount, rows, order, unmatched, offset)
+		name, groupCount, rows, order, unmatched, offset)
 }
 
 // newCountTestPool returns a pool and the function that deletes it, for the
@@ -303,15 +320,28 @@ func checkCountShortenedVector(t *testing.T, rows, every, length int) {
 	for i := range groups {
 		groups[i] = 1
 	}
-	got := []int64{countColumnOneGroup(t, mp, vec, groups, true), countColumnOneGroup(t, mp, vec, groups, false)}
-	require.Equal(t, []int64{want, want}, got,
-		"BulkFill and BatchFill, a NULL every %d rows, %d of %d rows", every, length, rows)
+	nulls := int64(length) - want
+	got := countColumnOneGroupAllFills(t, mp, vec, groups)
+	require.Equal(t, []int64{want, want, nulls, nulls}, got,
+		"BulkFill and BatchFill of COUNT and of its NULL rows, a NULL every %d rows, %d of %d rows", every, length, rows)
 }
 
-// countColumnOneGroup returns COUNT(col) of vec into one group, filled in
-// bulk or by batch with groups.
-func countColumnOneGroup(t *testing.T, mp *mpool.MPool, vec *vector.Vector, groups []uint64, bulk bool) int64 {
-	exec := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{*vec.GetType()})
+// countColumnOneGroupAllFills returns COUNT(col) of vec into one group,
+// filled in bulk and by batch, then the NULL rows counted for a shared COUNT
+// the same two ways.
+func countColumnOneGroupAllFills(t *testing.T, mp *mpool.MPool, vec *vector.Vector, groups []uint64) []int64 {
+	got := make([]int64, 0, 4)
+	for _, id := range []int64{AggIdOfCountColumn, AggIdOfCountNullRows} {
+		got = append(got, countColumnOneGroup(t, mp, id, vec, groups, true), countColumnOneGroup(t, mp, id, vec, groups, false))
+	}
+	return got
+}
+
+// countColumnOneGroup returns COUNT(col) of vec into one group, or with
+// AggIdOfCountNullRows its NULL rows, filled in bulk or by batch with
+// groups.
+func countColumnOneGroup(t *testing.T, mp *mpool.MPool, id int64, vec *vector.Vector, groups []uint64, bulk bool) int64 {
+	exec := newCountColumnExec(mp, id, false, []types.Type{*vec.GetType()})
 	defer exec.Free()
 	require.NoError(t, exec.GroupGrow(1))
 	if bulk {
@@ -370,6 +400,8 @@ func checkCountConstant(t *testing.T, kind string, rows int) {
 	for i := range groups {
 		groups[i] = 1
 	}
-	got := []int64{countColumnOneGroup(t, mp, vec, groups, true), countColumnOneGroup(t, mp, vec, groups, false)}
-	require.Equal(t, []int64{want, want}, got, "BulkFill and BatchFill, %s constant, %d rows", kind, rows)
+	nulls := int64(rows) - want
+	got := countColumnOneGroupAllFills(t, mp, vec, groups)
+	require.Equal(t, []int64{want, want, nulls, nulls}, got,
+		"BulkFill and BatchFill of COUNT and of its NULL rows, %s constant, %d rows", kind, rows)
 }

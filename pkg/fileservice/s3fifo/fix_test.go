@@ -165,33 +165,6 @@ func TestGetReleasesAdmissionOnPanic(t *testing.T) {
 	}
 }
 
-// A ghost entry counts its bytes until it leaves the queue, after a hit has forgotten its key
-// too, and leaving forgets its key only when it is the key's latest entry: a key evicted, set
-// again from the ghost queue and evicted again stays remembered after its older entry leaves.
-func TestGhostEntriesCountUntilTheyLeave(t *testing.T) {
-	var total atomic.Int64
-	var g ghost
-	g.init(&total)
-	g.add(1, 10, 1)
-	require.True(t, g.take(1))
-	require.False(t, g.contains(1))
-	require.Equal(t, int64(10), total.Load(), "the entry still counts")
-	g.add(2, 10, 2)
-	g.add(1, 10, 3)
-	require.Equal(t, uint64(1), g.head.Load())
-	g.drop()
-	require.True(t, g.contains(1), "the newer entry of key 1 is still in the queue")
-	require.True(t, g.contains(2))
-	require.Equal(t, int64(20), total.Load())
-	require.Equal(t, uint64(2), g.head.Load())
-	g.drop()
-	g.drop()
-	require.False(t, g.contains(1))
-	require.Zero(t, total.Load())
-	require.Zero(t, g.len())
-	require.Equal(t, uint64(noOrder), g.head.Load())
-}
-
 // Concurrent sets, replaces, reads and deletes keep Used within the ceiling, a sixteenth over
 // the capacity, and the values in flight, and within the capacity once they have returned;
 // every value given to the cache is released once it has left it.
@@ -268,7 +241,7 @@ func TestUsedStaysWithinCapacity(t *testing.T) {
 func TestQueuePushAgainAfterForget(t *testing.T) {
 	var total atomic.Int64
 	var q fifo[int, *value]
-	q.init(inSmall, &total)
+	q.init(inWindow, &total, nil)
 	a, b := &entry[int, *value]{key: 1, size: 1}, &entry[int, *value]{key: 2, size: 2}
 	q.push(a, 1)
 	q.push(b, 2)
@@ -287,21 +260,22 @@ func TestQueuePushAgainAfterForget(t *testing.T) {
 	require.Equal(t, uint64(noOrder), q.head.Load())
 }
 
-// A panic committing a charge leaves neither the bytes in Used nor the cache's reference.
-func TestChargePanicRollsBack(t *testing.T) {
+// A panic claiming a reservation leaves Used as it was, the reservation still its owner's, and
+// no reference of the cache's.
+func TestClaimPanicRollsBack(t *testing.T) {
 	var misuse atomic.Int32
-	var mu sync.Mutex
 	c := newCache(1000, func(o *Options[int, *value]) {
-		o.ChargeGuard = &mu
-		o.OnCharge = func(*value) { panic("commit") }
+		o.Reserved = func(*value) int64 { return 4 }
+		o.Claim = func(*value) int64 { panic("claim") }
 	})
+	require.True(t, c.Reserve(4, c.Capacity()))
 	v := newValue(1, &misuse)
-	require.PanicsWithValue(t, "commit", func() { c.Set(1, v, 10) })
-	require.Zero(t, c.Used())
+	require.PanicsWithValue(t, "claim", func() { c.Set(1, v, 10) })
+	require.Equal(t, int64(4), c.Used(), "only the reservation is left")
 	require.False(t, c.Contains(1))
 	require.Equal(t, int32(1), v.refs.Load(), "only the caller's reference is left")
-	require.True(t, mu.TryLock(), "the guard is let go")
-	mu.Unlock()
+	c.Unreserve(4)
+	require.Zero(t, c.Used())
 	require.Zero(t, misuse.Load())
 }
 
@@ -342,46 +316,55 @@ func TestEvictableAfterInsertNotice(t *testing.T) {
 	require.Zero(t, misuse.Load())
 }
 
-// Under admission, a key the ghost queue remembers is admitted into the main queue.
-func TestGhostHitAdmittedToMain(t *testing.T) {
-	var misuse atomic.Int32
-	c := newCache(100, func(o *Options[int, *value]) {
-		o.Admission = func(int64) (int64, bool) { return 50, true }
-	})
-	c.Set(1, newValue(1, &misuse), 10)
-	c.EvictTo(context.Background(), 0)
-	for k := 2; k < 7; k++ {
-		c.Set(k, newValue(k, &misuse), 10)
-	}
-	require.Equal(t, int64(50), c.Used())
-	inserted, rejected := c.Set(7, newValue(7, &misuse), 10)
-	require.False(t, inserted)
-	require.True(t, rejected, "a key not remembered is rejected")
-	inserted, _ = c.Set(1, newValue(1, &misuse), 10)
-	require.True(t, inserted)
-	require.Equal(t, int64(10), c.mainBytes.Load())
-	require.LessOrEqual(t, c.Used(), int64(50))
-	require.Zero(t, misuse.Load())
-}
-
-// Evicting below the capacity shrinks the small queue's share by the cut, so that values read
-// once leave before values read often.
-func TestEvictBelowCapacityTakesSmallFirst(t *testing.T) {
+// Once the cache is full, the window's oldest value competes with main's victim: the one the
+// sketch has seen less often leaves, and a tie keeps main's.
+func TestWindowCompetesOnFrequency(t *testing.T) {
 	var misuse atomic.Int32
 	c := newCache(100)
-	c.Set(1, newValue(1, &misuse), 50)
-	for range 2 {
-		if v, _, ok, _ := c.Get(1, nil); ok {
+	get := func(k int) {
+		if v, _, ok, _ := c.Get(k, nil); ok {
 			v.Release()
 		}
 	}
-	c.Set(2, newValue(2, &misuse), 50)
-	c.Set(3, newValue(3, &misuse), 5)
-	require.Equal(t, int64(50), c.mainBytes.Load(), "key 1 moved to main")
-	require.False(t, c.Contains(2))
-	c.EvictTo(context.Background(), 50)
-	require.True(t, c.Contains(1), "the value read often stays")
-	require.False(t, c.Contains(3), "the value read once leaves")
+	c.Set(1, newValue(1, &misuse), 50)
+	get(1)
+	get(1)
+	c.Set(2, newValue(2, &misuse), 45)
+	require.Equal(t, int64(95), c.probationBytes.Load(), "the window's overflow moved to probation")
+	c.Set(3, newValue(3, &misuse), 10)
+	require.Equal(t, int64(50), c.protectedBytes.Load(), "key 1, read in probation, moved to protected")
+	require.True(t, c.Contains(1))
+	require.True(t, c.Contains(2))
+	require.False(t, c.Contains(3), "a tie with main's victim, key 2, keeps key 2")
+	for range 3 {
+		get(4)
+	}
+	c.Set(4, newValue(4, &misuse), 10)
+	require.False(t, c.Contains(2), "key 2 loses to a key looked up more often")
+	require.True(t, c.Contains(1))
+	require.True(t, c.Contains(4))
+	require.Equal(t, int64(60), c.Used())
+	require.Zero(t, misuse.Load())
+}
+
+// A probation value read since it entered moves to protected when eviction passes over it, and
+// protected keeps no more than its share.
+func TestProbationReadMovesToProtected(t *testing.T) {
+	var misuse atomic.Int32
+	c := newCache(100)
+	for k := 1; k <= 100; k++ {
+		c.Set(k, newValue(k, &misuse), 1)
+	}
+	require.Equal(t, int64(99), c.probationBytes.Load(), "main's share")
+	require.Equal(t, int64(1), c.windowBytes.Load(), "the window's share")
+	if v, _, ok, _ := c.Get(1, nil); ok {
+		v.Release()
+	}
+	c.EvictTo(context.Background(), 90)
+	require.True(t, c.Contains(1), "the read value moved to protected")
+	require.False(t, c.Contains(2), "the oldest unread value left")
+	require.Equal(t, int64(1), c.protectedBytes.Load())
+	require.LessOrEqual(t, c.protectedBytes.Load(), c.protectedLimit(100))
 	require.Zero(t, misuse.Load())
 }
 
@@ -395,25 +378,6 @@ func TestReplaceLargerThanCapacityDeletes(t *testing.T) {
 	require.False(t, c.Contains(1))
 	require.Zero(t, c.Used())
 	require.Equal(t, int32(1), v.refs.Load())
-	require.Zero(t, misuse.Load())
-}
-
-// Values without bytes are not remembered in the ghost queue, which they would grow without
-// bound.
-func TestZeroSizeNotGhosted(t *testing.T) {
-	var misuse atomic.Int32
-	c := newCache(100)
-	for k := 0; k < 1000; k++ {
-		c.Set(k, newValue(k, &misuse), 0)
-	}
-	c.EvictTo(context.Background(), 0)
-	c.Set(1000, newValue(1000, &misuse), 1)
-	c.EvictTo(context.Background(), 0)
-	n := 0
-	for i := range c.policy {
-		n += c.policy[i].ghostLen()
-	}
-	require.Equal(t, 1, n)
 	require.Zero(t, misuse.Load())
 }
 
@@ -435,15 +399,45 @@ func TestEvictRechecksChosenHead(t *testing.T) {
 		c.Set(k, newValue(k, &misuse), 10)
 	}
 
-	ps, head := c.oldest(true)
+	ps, head := c.oldest(inWindow)
 	require.Same(t, shard(a1), ps)
 	c.Delete(a1)
-	_, evicted := c.step(ps, true, head)
-	require.False(t, evicted)
+	moved, _ := c.moveFront(ps, head, c.mainLimit(c.capacity()))
+	require.False(t, moved, "the head moved: nothing is taken")
+	_, found := c.examine(ps, inWindow, head, false)
+	require.False(t, found)
 	require.True(t, c.Contains(a3))
 
 	c.EvictTo(context.Background(), 10)
 	require.False(t, c.Contains(b2), "the oldest member left first")
 	require.True(t, c.Contains(a3))
+	require.Zero(t, misuse.Load())
+}
+
+// Admits lets a missed value into cache memory while the cache has room for it beside the
+// pending bytes within main's share; once the cache is full, only a key seen more often than main's victim. A tie
+// is not admitted.
+func TestAdmitsOnFrequencyOnceFull(t *testing.T) {
+	var misuse atomic.Int32
+	c := newCache(100)
+	get := func(k int) {
+		if v, _, ok, _ := c.Get(k, nil); ok {
+			v.Release()
+		}
+	}
+	require.True(t, c.Admits(1, 10), "an empty cache admits")
+	for k := 1; k <= 8; k++ {
+		c.Set(k, newValue(k, &misuse), 10)
+		get(k)
+	}
+	require.True(t, c.Admits(100, 10), "room for it within main's share, 99")
+	require.True(t, c.Reserve(10, c.Capacity()))
+	require.False(t, c.Admits(100, 10), "no room beside the reserved bytes, and seen less often")
+	c.Unreserve(10)
+	get(100)
+	require.False(t, c.Admits(100, 20), "a tie with main's victim")
+	get(100)
+	require.True(t, c.Admits(100, 20), "seen more often than main's victim")
+	c.EvictTo(context.Background(), 0)
 	require.Zero(t, misuse.Load())
 }

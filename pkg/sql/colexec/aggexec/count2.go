@@ -16,6 +16,7 @@ package aggexec
 
 import (
 	"math"
+	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -118,6 +119,13 @@ type countColumnExec struct {
 	aggExec
 	extra                 int64
 	distinctContributions []*vector.Vector
+	// nullRows counts the rows where the argument is NULL instead
+	// (AggIdOfCountNullRows): a COUNT(x) is then the rows of its group less
+	// those, and a column without NULLs costs nothing per row.
+	nullRows bool
+	// plain is neither DISTINCT nor nullRows, so a fill of a plain COUNT(x)
+	// tests one flag before it counts, as it did before nullRows.
+	plain bool
 }
 
 func (exec *countColumnExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
@@ -125,15 +133,30 @@ func (exec *countColumnExec) Fill(groupIndex int, row int, vectors []*vector.Vec
 }
 
 func (exec *countColumnExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.bulkFillDistinctArgs(groupIndex, vectors)
-	}
-	// Every row goes to one group, so the count is the rows that are not NULL.
-	// A constant's rows are all NULL or all not; its bitmap says nothing.
-	// SetLength shortens a vector and leaves the NULLs of the rows it drops in
-	// the bitmap, so only the NULLs of the rows the vector still has count.
-	// A bitmap without NULLs is not read.
 	vec := vectors[0]
+	rows := 0
+	if exec.plain {
+		// Every row goes to one group, so the count is its rows that are
+		// not NULL.
+		rows = bulkNonNullRows(vec)
+	} else if exec.IsDistinct() {
+		return exec.bulkFillDistinctArgs(groupIndex, vectors)
+	} else {
+		// nullRows
+		rows = vec.Length() - bulkNonNullRows(vec)
+	}
+	x, y := exec.getXY(uint64(groupIndex))
+	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
+	vals[y] += int64(rows)
+	return nil
+}
+
+// bulkNonNullRows is the number of rows of vec that are not NULL.
+// A constant's rows are all NULL or all not; its bitmap says nothing.
+// SetLength shortens a vector and leaves the NULLs of the rows it drops in
+// the bitmap, so only the NULLs of the rows the vector still has count.
+// A bitmap without NULLs is not read.
+func bulkNonNullRows(vec *vector.Vector) int {
 	rows := vec.Length()
 	switch {
 	case vec.IsConstNull():
@@ -142,15 +165,16 @@ func (exec *countColumnExec) BulkFill(groupIndex int, vectors []*vector.Vector) 
 	case vec.HasNull():
 		rows -= vec.GetNulls().CountRange(0, uint64(rows))
 	}
-	x, y := exec.getXY(uint64(groupIndex))
-	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
-	vals[y] += int64(rows)
-	return nil
+	return rows
 }
 
 func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.batchFillArgs(offset, groups, vectors, true)
+	if !exec.plain {
+		if exec.IsDistinct() {
+			return exec.batchFillArgs(offset, groups, vectors, true)
+		}
+		exec.batchFillNullRows(offset, groups, vectors[0])
+		return nil
 	}
 
 	// A column without NULLs counts as COUNT(*) does. The NULL-aware loop
@@ -167,15 +191,49 @@ func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*v
 	return nil
 }
 
+// batchFillNullRows is BatchFill of a count of NULL rows: a batch without
+// NULLs adds nothing.
+func (exec *countColumnExec) batchFillNullRows(offset int, groups []uint64, vec *vector.Vector) {
+	switch {
+	case vec.IsConstNull():
+		exec.countRows(groups)
+	case vec.IsConst() || !vec.HasNull():
+	default:
+		exec.countNullRows(groups, offset, vec.GetNulls().GetBitmap())
+	}
+}
+
 // BatchFillCounted is BatchFill given the rows of each group: a batch with
-// no NULLs counts them as COUNT(*) does.
+// no NULLs counts them as COUNT(*) does. A count of NULL rows never takes
+// them: BatchFill adds nothing for a batch without NULLs.
 func (exec *countColumnExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
 	vec := vectors[0]
-	if exec.IsDistinct() || vec.IsConstNull() || (!vec.IsConst() && vec.HasNull()) || !narrowDenseApplies(exec.state, false) {
+	if !exec.plain || vec.IsConstNull() || (!vec.IsConst() && vec.HasNull()) || !narrowDenseApplies(exec.state, false) {
 		return exec.BatchFill(offset, groups, vectors)
 	}
 	exec.addCounts(counts)
 	return nil
+}
+
+// countNullRows adds each NULL row to its group, one bitmap word at a time:
+// the cost is in the NULLs, not the rows.
+func (ae *aggExec) countNullRows(groups []uint64, offset int, nulls *bitmap.Bitmap) {
+	for len(groups) > 0 {
+		part, word := countWord(groups, offset, nulls)
+		for ; word != 0; word &= word - 1 {
+			i := bits.TrailingZeros64(word)
+			if i >= len(part) {
+				// The word's other rows are not in this fill.
+				break
+			}
+			if group := part[i]; group != GroupNotMatched {
+				g := group - 1
+				chunkArr[int64](ae.state[g>>aggBatchSizeShift].vecs[0])[g&aggBatchSizeMask]++
+			}
+		}
+		groups = groups[len(part):]
+		offset += len(part)
+	}
 }
 
 func (exec *countColumnExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
@@ -543,6 +601,8 @@ func newCountStarExec(mp *mpool.MPool, aggID int64, isDistinct bool, params []ty
 func newCountColumnExec(mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type) AggFuncExec {
 	var exec countColumnExec
 	exec.mp = mp
+	exec.nullRows = aggID == AggIdOfCountNullRows
+	exec.plain = !isDistinct && !exec.nullRows
 	exec.aggInfo = aggInfo{
 		aggId:      aggID,
 		isDistinct: isDistinct,

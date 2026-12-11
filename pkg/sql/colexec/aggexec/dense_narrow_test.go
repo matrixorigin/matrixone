@@ -378,45 +378,58 @@ func TestCountColumnCounted(t *testing.T) {
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
 	typ := types.T_int64.ToType()
-	for _, groupCount := range []int{1, 4, 16, 17} {
-		for _, mode := range []string{"plain", "nulls", "constant", "const-null"} {
-			groups := make([]uint64, 255)
-			for i := range groups {
-				if i%13 != 5 {
-					groups[i] = uint64((i*31)%groupCount + 1)
-				}
-			}
-			var vec *vector.Vector
-			switch mode {
-			case "constant":
-				var err error
-				vec, err = vector.NewConstFixed(typ, int64(7), len(groups), mp)
-				require.NoError(t, err)
-			case "const-null":
-				vec = vector.NewConstNull(typ, len(groups), mp)
-			default:
-				vec = vector.NewVec(typ, mp)
+	// A count of NULL rows (AggIdOfCountNullRows) takes no row counts: it
+	// must add nothing for a batch without NULLs, as its BatchFill does.
+	for _, aggID := range []int64{AggIdOfCountStar, AggIdOfCountColumn, AggIdOfCountNullRows} {
+		newExec := newCountColumnExec
+		if aggID == AggIdOfCountStar {
+			newExec = newCountStarExec
+		}
+		exec := newExec(mp, aggID, false, []types.Type{typ})
+		require.Equal(t, aggID != AggIdOfCountNullRows, TakesRowCounts(exec), "agg=%d", aggID)
+		exec.Free()
+	}
+	for _, aggID := range []int64{AggIdOfCountColumn, AggIdOfCountNullRows} {
+		for _, groupCount := range []int{1, 4, 16, 17} {
+			for _, mode := range []string{"plain", "nulls", "constant", "const-null"} {
+				groups := make([]uint64, 255)
 				for i := range groups {
-					require.NoError(t, vector.AppendFixed(vec, int64(i), mode == "nulls" && i%7 == 0, mp))
+					if i%13 != 5 {
+						groups[i] = uint64((i*31)%groupCount + 1)
+					}
 				}
+				var vec *vector.Vector
+				switch mode {
+				case "constant":
+					var err error
+					vec, err = vector.NewConstFixed(typ, int64(7), len(groups), mp)
+					require.NoError(t, err)
+				case "const-null":
+					vec = vector.NewConstNull(typ, len(groups), mp)
+				default:
+					vec = vector.NewVec(typ, mp)
+					for i := range groups {
+						require.NoError(t, vector.AppendFixed(vec, int64(i), mode == "nulls" && i%7 == 0, mp))
+					}
+				}
+				batch := newCountColumnExec(mp, aggID, false, []types.Type{typ})
+				counted := newCountColumnExec(mp, aggID, false, []types.Type{typ})
+				for _, exec := range []AggFuncExec{batch, counted} {
+					require.NoError(t, exec.GroupGrow(groupCount))
+				}
+				vecs := []*vector.Vector{vec}
+				require.NoError(t, batch.BatchFill(0, groups, vecs))
+				var counts [RowCountSlots]int64
+				require.True(t, CountGroupRows(&counts, groups))
+				require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, vecs, &counts))
+				var want, got bytes.Buffer
+				require.NoError(t, batch.SaveIntermediateResultOfChunk(0, &want))
+				require.NoError(t, counted.SaveIntermediateResultOfChunk(0, &got))
+				require.Equal(t, want.Bytes(), got.Bytes(), "agg=%d groups=%d %s", aggID, groupCount, mode)
+				batch.Free()
+				counted.Free()
+				vec.Free(mp)
 			}
-			batch := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
-			counted := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
-			for _, exec := range []AggFuncExec{batch, counted} {
-				require.NoError(t, exec.GroupGrow(groupCount))
-			}
-			vecs := []*vector.Vector{vec}
-			require.NoError(t, batch.BatchFill(0, groups, vecs))
-			var counts [RowCountSlots]int64
-			require.True(t, CountGroupRows(&counts, groups))
-			require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, vecs, &counts))
-			var want, got bytes.Buffer
-			require.NoError(t, batch.SaveIntermediateResultOfChunk(0, &want))
-			require.NoError(t, counted.SaveIntermediateResultOfChunk(0, &got))
-			require.Equal(t, want.Bytes(), got.Bytes(), "groups=%d %s", groupCount, mode)
-			batch.Free()
-			counted.Free()
-			vec.Free(mp)
 		}
 	}
 }

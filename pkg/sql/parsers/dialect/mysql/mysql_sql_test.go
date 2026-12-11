@@ -7064,6 +7064,37 @@ func TestMulti(t *testing.T) {
 	}
 }
 
+func TestLoopClosingLabel(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		loop    string
+		label   tree.Identifier
+		sqlMode string
+	}{
+		{"no labels", "loop select 1; end loop", "", ""},
+		{"opening label only", "outer_label: loop leave outer_label; end loop", "outer_label", ""},
+		{"both labels", "outer_label: loop leave outer_label; end loop outer_label", "outer_label", ""},
+		{"quoted opening label", "`loop-name`: loop leave `loop-name`; end loop", "loop-name", ""},
+		{"ANSI quoted labels", `"loop-name": loop leave "loop-name"; end loop "loop-name"`, "loop-name", "ANSI_QUOTES"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := ParseOneWithSQLMode(ctx, "begin "+tc.loop+"; select 2; end", 1, tc.sqlMode)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			block := stmt.(*tree.CompoundStmt)
+			loop, ok := block.Stmts[0].(*tree.LoopStmt)
+			require.True(t, ok)
+			require.Equal(t, tc.label, loop.Name)
+			require.IsType(t, &tree.Select{}, block.Stmts[1])
+		})
+	}
+
+	_, err := ParseOne(ctx, "begin loop select 1; end loop outer_label; end", 1)
+	require.Error(t, err)
+}
+
 // Fault tolerant use cases
 var (
 	invalidSQL = []struct {

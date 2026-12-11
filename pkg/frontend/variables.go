@@ -36,6 +36,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // defaultLockWaitTimeoutSeconds is the transitional frontend fallback. Long
@@ -3945,6 +3946,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableBoolType(enableExplainScheduling),
 		Default:           int64(0),
 	},
+	process.EnableHugePagesVariable: {
+		Name:              process.EnableHugePagesVariable,
+		Scope:             ScopeSession,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableBoolType(process.EnableHugePagesVariable),
+		Default:           int64(0),
+	},
 	queryMaxWorkers: {
 		Name:              queryMaxWorkers,
 		Scope:             ScopeSession,
@@ -4083,7 +4092,31 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("enable_vector_auto_mode_by_default"),
-		Default:           int8(0),
+		Default:           int8(1),
+	},
+	"vector_auto_exact_rows": {
+		Name:              "vector_auto_exact_rows",
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("vector_auto_exact_rows", 0, math.MaxInt64, false),
+		Default:           int64(10000),
+	},
+	"vector_auto_exact_blocks": {
+		Name:              "vector_auto_exact_blocks",
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("vector_auto_exact_blocks", 0, math.MaxInt32, false),
+		Default:           int64(0),
+	},
+	"ivf_candidate_factor": {
+		Name:              "ivf_candidate_factor",
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("ivf_candidate_factor", 1, 1024, false),
+		Default:           int64(4),
 	},
 	"fulltext_bloom_filter_pushdown": {
 		Name:              "fulltext_bloom_filter_pushdown",

@@ -81,21 +81,21 @@ func TestAutoIDCacheProbeRejectsUnknownOwnedTimestamp(t *testing.T) {
 		tc, err := newTableCache(t.Context(), t.Name(), 42, 0, []AutoColumn{{ColName: "id", Step: 1, CacheSize: 1}}, Config{EnableAutoIDCache: true}, nil, nil, true)
 		require.NoError(t, err)
 		c := tc.(*tableCache).getColumnCache("id")
-		ts, err := tc.getLastAllocateTS(t.Context(), "id")
+		ts, err := tc.getLastAllocateTS(t.Context(), 0)
 		require.NoError(t, err)
 		require.True(t, ts.IsEmpty())
 		c.terminal = true
 		c.terminalValue = ^uint64(0)
-		_, err = tc.getLastAllocateTS(t.Context(), "id")
+		_, err = tc.getLastAllocateTS(t.Context(), 0)
 		require.ErrorContains(t, err, "no allocation timestamp")
 		c.terminalTS = timestamp.Timestamp{PhysicalTime: 17}
-		ts, err = tc.getLastAllocateTS(t.Context(), "id")
+		ts, err = tc.getLastAllocateTS(t.Context(), 0)
 		require.NoError(t, err)
 		require.Equal(t, c.terminalTS, ts)
 		c.terminal = false
 		c.terminalTS = timestamp.Timestamp{}
 		c.ranges.add(1, 2)
-		_, err = tc.getLastAllocateTS(t.Context(), "id")
+		_, err = tc.getLastAllocateTS(t.Context(), 0)
 		require.ErrorContains(t, err, "no allocation timestamp")
 	})
 }

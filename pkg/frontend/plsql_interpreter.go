@@ -37,6 +37,15 @@ const (
 	SpIterLoop  SpStatus = 4
 )
 
+type spResult struct {
+	status SpStatus
+	label  tree.Identifier
+}
+
+func (result spResult) isLoopControl() bool {
+	return result.status == SpLeaveLoop || result.status == SpIterLoop
+}
+
 type Interpreter struct {
 	ctx          context.Context
 	ses          FeSession
@@ -139,21 +148,21 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 	return interpreter.fmtctx.String()
 }
 
-func (interpreter *Interpreter) executeSQL(sql string) (SpStatus, error) {
+func (interpreter *Interpreter) executeSQL(sql string) (spResult, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	if err := interpreter.bh.Exec(interpreter.ctx, sql); err != nil {
-		return SpNotOk, err
+		return spResult{status: SpNotOk}, err
 	}
 	interpreter.recordAffectedRows()
 	erArray, err := getResultSet(interpreter.ctx, interpreter.bh)
 	if err != nil {
-		return SpNotOk, err
+		return spResult{status: SpNotOk}, err
 	}
 	if execResultArrayHasData(erArray) {
 		interpreter.result = append(interpreter.result, erArray...)
 	}
-	return SpOk, nil
+	return spResult{}, nil
 }
 
 func (interpreter *Interpreter) GetSpVar(varName string) (interface{}, error) {
@@ -460,10 +469,16 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	}
 
 	interpreter.setAffectedRows(interpreter.initialAffectedRows)
-	_, err = interpreter.interpret(stmt)
-
+	result, err := interpreter.interpret(stmt)
 	if err != nil {
 		return err
+	}
+	if result.isLoopControl() {
+		command := "LEAVE"
+		if result.status == SpIterLoop {
+			command = "ITERATE"
+		}
+		return moerr.NewSyntaxErrorf(interpreter.ctx, "%s with no matching label: %s", command, result.label)
 	}
 
 	err = interpreter.FlushParam()
@@ -479,9 +494,20 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	return nil
 }
 
-func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error) {
+// interpretStatements stops the current statement list on a loop transfer.
+func (interpreter *Interpreter) interpretStatements(stmts []tree.Statement) (spResult, error) {
+	for _, stmt := range stmts {
+		result, err := interpreter.interpret(stmt)
+		if err != nil || result.isLoopControl() {
+			return result, err
+		}
+	}
+	return spResult{}, nil
+}
+
+func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error) {
 	if stmt == nil {
-		return SpOk, nil
+		return spResult{}, nil
 	}
 	switch st := stmt.(type) {
 	case *tree.CompoundStmt:
@@ -496,155 +522,119 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			*interpreter.varTypeScope = (*interpreter.varTypeScope)[:len(*interpreter.varTypeScope)-1]
 		}()
 		interpreter.ses.Info(interpreter.ctx, "current scope level: "+strconv.Itoa(len(*interpreter.varScope)))
-		// recursively execute
-		for _, innerSt := range st.Stmts {
-			_, err := interpreter.interpret(innerSt)
-			if err != nil {
-				return SpNotOk, err
-			}
-		}
-		return SpOk, nil
+		return interpreter.interpretStatements(st.Stmts)
 	case *tree.RepeatStmt:
 		for {
-			// first execute body
-			for _, stmt := range st.Body {
-				_, err := interpreter.interpret(stmt)
-				if err != nil {
-					return SpNotOk, err
-				}
+			if err := interpreter.ctx.Err(); err != nil {
+				return spResult{}, err
 			}
-			// then evaluate condition
+			result, err := interpreter.interpretStatements(st.Body)
+			if err != nil {
+				return result, err
+			}
+			if result.isLoopControl() {
+				if result.label != st.Name {
+					return result, nil
+				}
+				if result.status == SpLeaveLoop {
+					return spResult{}, nil
+				}
+				// ITERATE restarts the body, bypassing the UNTIL condition.
+				continue
+			}
 			condStr := interpreter.GetExprString(st.Cond)
 			condVal, err := interpreter.EvalCond(condStr)
 			if err != nil {
-				return SpNotOk, err
+				return spResult{status: SpNotOk}, err
 			}
 			if condVal == 1 {
-				break
+				return spResult{}, nil
 			}
 		}
 	case *tree.WhileStmt:
 		for {
-			// first evaluate
+			if err := interpreter.ctx.Err(); err != nil {
+				return spResult{}, err
+			}
 			condStr := interpreter.GetExprString(st.Cond)
 			condVal, err := interpreter.EvalCond(condStr)
 			if err != nil {
-				return SpNotOk, err
+				return spResult{status: SpNotOk}, err
 			}
 			if condVal == 0 {
-				break
+				return spResult{}, nil
 			}
-			// then execute body
-			for _, stmt := range st.Body {
-				_, err := interpreter.interpret(stmt)
-				if err != nil {
-					return SpNotOk, err
+			result, err := interpreter.interpretStatements(st.Body)
+			if err != nil {
+				return result, err
+			}
+			if result.isLoopControl() {
+				if result.label != st.Name {
+					return result, nil
+				}
+				if result.status == SpLeaveLoop {
+					return spResult{}, nil
 				}
 			}
 		}
 	case *tree.LoopStmt:
-	start:
 		for {
-			for _, stmt := range st.Body {
-				status, err := interpreter.interpret(stmt)
-				if err != nil {
-					return SpNotOk, err
-				}
-				if status == SpLeaveLoop {
-					// check label here using stmt
-					goto exit
-				}
-				if status == SpIterLoop {
-					// check label here using stmt
-					goto start
-				}
+			if err := interpreter.ctx.Err(); err != nil {
+				return spResult{}, err
 			}
-		}
-	exit:
-		return SpOk, nil
-	case *tree.IterateStmt:
-		return SpIterLoop, nil
-	case *tree.LeaveStmt:
-		return SpLeaveLoop, nil
-	case *tree.ElseIfStmt:
-		// evaluate condition
-		condStr := interpreter.GetExprString(st.Cond)
-		condVal, err := interpreter.EvalCond(condStr)
-		if err != nil {
-			return SpNotOk, err
-		}
-		if condVal == 1 {
-			// execute current else-if branch, remember to terminate other else-if
-			for _, bodyStmt := range st.Body {
-				status, err := interpreter.interpret(bodyStmt)
-				if err != nil {
-					return SpNotOk, err
-				}
-				if status == SpBranchHit || status == SpIterLoop || status == SpLeaveLoop {
-					return status, nil
-				}
-			}
-			return SpBranchHit, nil
-		} else {
-			return SpOk, nil
-		}
-	case *tree.IfStmt:
-		// evaluate condition
-		condStr := interpreter.GetExprString(st.Cond)
-		condVal, err := interpreter.EvalCond(condStr)
-		if err != nil {
-			return SpNotOk, err
-		}
-		if condVal == 1 {
-			// execute current branch
-			for _, bodyStmt := range st.Body {
-				status, err := interpreter.interpret(bodyStmt)
-				if err != nil {
-					return SpNotOk, err
-				}
-				if status == SpBranchHit || status == SpIterLoop || status == SpLeaveLoop {
-					return status, nil
-				}
-			}
-		} else {
-			if len(st.Elifs) != 0 {
-				// bunch of elif branch
-				for _, elifStmt := range st.Elifs {
-					status, err := interpreter.interpret(elifStmt)
-					if err != nil {
-						return SpNotOk, err
-					}
-					if status == SpBranchHit {
-						// this means this else-if branch gets executed, no need to execute the rest elseif and else.
-						goto end
-					}
-					if status == SpIterLoop || status == SpLeaveLoop {
-						return status, nil
-					}
-				}
-			}
-			// else branch
-			for _, elseStmt := range st.Else {
-				status, err := interpreter.interpret(elseStmt)
-				if err != nil {
-					return SpNotOk, err
-				}
-				if status == SpBranchHit || status == SpIterLoop || status == SpLeaveLoop {
-					return status, nil
-				}
-			}
-		end:
-			break
-		}
-	case *tree.WhenStmt:
-		// any whenstmt that comes here will get executed, as we've already evaluated the condition in casestmt
-		for _, stmt := range st.Body {
-			// we use this branch
-			_, err := interpreter.interpret(stmt)
+			result, err := interpreter.interpretStatements(st.Body)
 			if err != nil {
-				return SpNotOk, err
+				return result, err
+			}
+			if result.isLoopControl() {
+				if result.label != st.Name {
+					return result, nil
+				}
+				if result.status == SpLeaveLoop {
+					return spResult{}, nil
+				}
 			}
 		}
+	case *tree.IterateStmt:
+		return spResult{status: SpIterLoop, label: st.Name}, nil
+	case *tree.LeaveStmt:
+		return spResult{status: SpLeaveLoop, label: st.Name}, nil
+	case *tree.ElseIfStmt:
+		condStr := interpreter.GetExprString(st.Cond)
+		condVal, err := interpreter.EvalCond(condStr)
+		if err != nil {
+			return spResult{status: SpNotOk}, err
+		}
+		if condVal != 1 {
+			return spResult{}, nil
+		}
+		result, err := interpreter.interpretStatements(st.Body)
+		if err != nil || result.isLoopControl() {
+			return result, err
+		}
+		return spResult{status: SpBranchHit}, nil
+	case *tree.IfStmt:
+		condStr := interpreter.GetExprString(st.Cond)
+		condVal, err := interpreter.EvalCond(condStr)
+		if err != nil {
+			return spResult{status: SpNotOk}, err
+		}
+		if condVal == 1 {
+			return interpreter.interpretStatements(st.Body)
+		}
+		for _, elifStmt := range st.Elifs {
+			result, err := interpreter.interpret(elifStmt)
+			if err != nil || result.isLoopControl() {
+				return result, err
+			}
+			if result.status == SpBranchHit {
+				return spResult{}, nil
+			}
+		}
+		return interpreter.interpretStatements(st.Else)
+	case *tree.WhenStmt:
+		// CASE evaluates the condition before dispatching to this branch.
+		return interpreter.interpretStatements(st.Body)
 	case *tree.CaseStmt:
 		// match case expression with all of its whens
 		for _, whenStmt := range st.Whens {
@@ -656,7 +646,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			}
 			condVal, isNull, err := interpreter.EvalCaseWhenCond(interpreter.GetExprString(equalityExpr))
 			if err != nil {
-				return SpNotOk, err
+				return spResult{status: SpNotOk}, err
 			}
 			if isNull {
 				// SQL NULL equality (e.g. CASE 1 WHEN NULL) is not an
@@ -667,37 +657,26 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 				continue
 			}
 			if condVal == 1 {
-				// we use this branch
-				_, err := interpreter.interpret(whenStmt)
-				if err != nil {
-					return SpNotOk, err
-				}
-				return SpOk, nil
+				return interpreter.interpret(whenStmt)
 			}
 		}
 
 		if st.Else == nil {
-			return SpNotOk, moerr.NewSPCaseNotFound(interpreter.ctx)
+			return spResult{status: SpNotOk}, moerr.NewSPCaseNotFound(interpreter.ctx)
 		}
-		for _, stmt := range st.Else {
-			_, err := interpreter.interpret(stmt)
-			if err != nil {
-				return SpNotOk, err
-			}
-		}
-		return SpOk, nil
+		return interpreter.interpretStatements(st.Else)
 	case *tree.Declare:
 		interpreter.ensureVariableScopes()
 		declaredType, err := plan2.GetTypeFromAst(interpreter.ctx, st.ColumnType)
 		if err != nil {
-			return SpNotOk, err
+			return spResult{status: SpNotOk}, err
 		}
 		var value interface{}
 		// store variables into current scope
 		if st.DefaultVal != nil {
 			value, err = interpreter.evaluateStoredProcedureExpr(st.DefaultVal, &declaredType)
 			if err != nil {
-				return SpNotOk, err
+				return spResult{status: SpNotOk}, err
 			}
 		}
 		for _, v := range st.Variables {
@@ -705,7 +684,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			(*interpreter.varScope)[len(*interpreter.varScope)-1][name] = value
 			(*interpreter.varTypeScope)[len(*interpreter.varTypeScope)-1][name] = declaredType
 		}
-		return SpOk, nil
+		return spResult{}, nil
 	case *tree.SetVar:
 		for _, assign := range st.Assignments {
 			name := assign.Name
@@ -713,34 +692,34 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			if !assign.System {
 				value, err := interpreter.GetSimpleExprValueWithSpVar(assign.Value)
 				if err != nil {
-					return SpNotOk, err
+					return spResult{status: SpNotOk}, err
 				}
 				setSQL := "set @" + name + " = " + interpreter.GetExprString(assign.Value)
 				if err = interpreter.ses.SetUserDefinedVar(name, value, setSQL); err != nil {
-					return SpNotOk, err
+					return spResult{status: SpNotOk}, err
 				}
 				interpreter.setAffectedRows(0)
 			} else {
 				// custom defined variable
 				declaredType, ok := interpreter.GetSpVarType(name)
 				if !ok {
-					return SpNotOk, moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
+					return spResult{status: SpNotOk}, moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
 				}
 				// get updated value
 				value, err := interpreter.evaluateStoredProcedureExpr(assign.Value, &declaredType)
 				if err != nil {
-					return SpNotOk, err
+					return spResult{status: SpNotOk}, err
 				}
 
 				// update local value
 				err = interpreter.SetSpVar(name, value)
 				if err != nil {
-					return SpNotOk, err
+					return spResult{status: SpNotOk}, err
 				}
 			}
 		}
 	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
 		return interpreter.executeSQL(interpreter.GetStatementString(st))
 	}
-	return SpOk, nil
+	return spResult{}, nil
 }

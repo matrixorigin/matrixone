@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/testutil/parquettest"
 )
 
 // newParquetUTF8ResultSet builds the result-set metadata for a single column.
@@ -135,8 +136,24 @@ func TestParquetExportRejectsInvalidUTF8(t *testing.T) {
 		require.Equal(t, "PAR1", string(data[:4]))
 		file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
 		require.NoError(t, err)
+		parquettest.RequireNoDataPageStatistics(t, data, file)
 		require.Equal(t, int64(4), file.NumRows())
+		require.Len(t, file.Metadata().Schema, 2)
+		require.NotNil(t, file.Metadata().Schema[1].LogicalType)
 		require.NotNil(t, file.Metadata().Schema[1].LogicalType.UTF8)
+		stats := file.Metadata().RowGroups[0].Columns[0].MetaData.Statistics
+		require.Empty(t, stats.Min)
+		require.Empty(t, stats.Max)
+		require.Equal(t, []byte("héllo"), stats.MinValue)
+		require.Equal(t, []byte("世界"), stats.MaxValue)
+		require.Equal(t, int64(1), stats.NullCount)
+		type row struct {
+			S *string `parquet:"s,optional"`
+		}
+		decoded, err := parquet.Read[row](bytes.NewReader(data), int64(len(data)))
+		require.NoError(t, err)
+		hello, world, plain := "héllo", "世界", "plain"
+		require.Equal(t, []row{{&hello}, {&world}, {nil}, {&plain}}, decoded)
 	})
 
 	t.Run("binary-flagged columns bypass validation and stay lossless", func(t *testing.T) {
@@ -173,6 +190,13 @@ func TestParquetExportRejectsInvalidUTF8(t *testing.T) {
 				// raw binary is BYTE_ARRAY with neither UTF8 nor STRING tags.
 				file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
 				require.NoError(t, err)
+				parquettest.RequireNoDataPageStatistics(t, data, file)
+				stats := file.Metadata().RowGroups[0].Columns[0].MetaData.Statistics
+				require.Empty(t, stats.Min)
+				require.Empty(t, stats.Max)
+				require.Equal(t, []byte{0x61, 0xff, 0x62}, stats.MinValue)
+				require.Equal(t, []byte{0xff}, stats.MaxValue)
+				require.Zero(t, stats.NullCount)
 				require.Len(t, file.Metadata().Schema, 2)
 				leaf := file.Metadata().Schema[1]
 				require.Nil(t, leaf.LogicalType)

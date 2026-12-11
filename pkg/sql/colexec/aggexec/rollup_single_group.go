@@ -186,6 +186,9 @@ func (exec *countColumnExec) bulkFillSingleGroupRange(offset, rows int, vectors 
 			}
 		}
 	}
+	if exec.nullRows {
+		count = int64(rows) - count
+	}
 	vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[0])[0] += count
 	return nil
 }
@@ -198,7 +201,7 @@ func (exec *sumAvgExec[T, A]) singleGroupReuseState() (*aggExec, bool) {
 }
 
 func (exec *sumAvgDecExec[A, S]) singleGroupReuseState() (*aggExec, bool) {
-	if exec == nil || len(exec.argTypes) != 1 {
+	if exec == nil || len(exec.argTypes) != 1 || exec.widenIfNarrow() != nil {
 		return nil, false
 	}
 	wantStates := 2
@@ -214,6 +217,9 @@ func (exec *sumAvgDecExec[A, S]) singleGroupReuseState() (*aggExec, bool) {
 }
 
 func (exec *sumAvgDecExec[A, S]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	if exec.isSum {
 		return exec.bulkFillSumRange(0, offset, rows, vectors)
 	}
@@ -221,6 +227,9 @@ func (exec *sumAvgDecExec[A, S]) bulkFillSingleGroupRange(offset, rows int, vect
 }
 
 func (exec *sumAvgDecExec[A, S]) appendSingleGroupResult(dst *vector.Vector) error {
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	sumVec := exec.state[0].vecs[0]
 	sums := vector.MustFixedColNoTypeCheck[S](sumVec)
 	var err error

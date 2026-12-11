@@ -39,7 +39,22 @@ import (
 const (
 	FLAT     = iota // flat vector represent a uncompressed vector
 	CONSTANT        // const vector
+	// DICT is a dictionary-encoded vector: one uint8 code per row in data,
+	// the dictionary in area. See dict.go.
+	DICT
+	// dictRef is a DICT vector borrowed from memory someone else owns (the
+	// memory cache); mp only pays for a flatten. In memory only: it is
+	// written to the wire as DICT.
+	dictRef
 )
+
+// wireClass is the class written to the wire.
+func wireClass(class int) uint8 {
+	if class == dictRef {
+		return DICT
+	}
+	return uint8(class)
+}
 
 // Vector represent a column
 type Vector struct {
@@ -77,29 +92,41 @@ func toSliceOfLengthNoTypeCheck[T any](vec *Vector, length int) []T {
 	return util.UnsafeSliceCastToLength[T](vec.data, length)
 }
 
+// The whole-column accessors below hand out a slice of data, so they
+// flatten a DICT vector first. The class test is the one they always made
+// for CONSTANT: a FLAT vector runs exactly the same instructions.
+
 func ToSliceNoTypeCheck[T any](vec *Vector, ret *[]T) {
-	if vec.IsConst() {
-		*ret = toSliceOfLengthNoTypeCheck[T](vec, 1)
-	} else {
-		*ret = toSliceOfLengthNoTypeCheck[T](vec, vec.length)
+	if vec.class != FLAT {
+		if vec.class == CONSTANT {
+			*ret = toSliceOfLengthNoTypeCheck[T](vec, 1)
+			return
+		}
+		vec.mustFlatten()
 	}
+	*ret = toSliceOfLengthNoTypeCheck[T](vec, vec.length)
 }
 
 func ToSliceNoTypeCheck2[T any](vec *Vector) []T {
-	if vec.IsConst() {
-		return toSliceOfLengthNoTypeCheck[T](vec, 1)
-	} else {
-		return toSliceOfLengthNoTypeCheck[T](vec, vec.length)
+	if vec.class != FLAT {
+		if vec.class == CONSTANT {
+			return toSliceOfLengthNoTypeCheck[T](vec, 1)
+		}
+		vec.mustFlatten()
 	}
+	return toSliceOfLengthNoTypeCheck[T](vec, vec.length)
 }
 
 func ToSlice[T any](vec *Vector, ret *[]T) {
 	checkType[T](vec)
-	if vec.IsConst() {
-		*ret = util.UnsafeSliceCastToLength[T](vec.data, 1)
-	} else {
-		*ret = util.UnsafeSliceCastToLength[T](vec.data, vec.length)
+	if vec.class != FLAT {
+		if vec.class == CONSTANT {
+			*ret = util.UnsafeSliceCastToLength[T](vec.data, 1)
+			return
+		}
+		vec.mustFlatten()
 	}
+	*ret = util.UnsafeSliceCastToLength[T](vec.data, vec.length)
 }
 
 func checkType[T any](vec *Vector) {
@@ -121,6 +148,7 @@ func (v *Vector) SetSorted(b bool) {
 func (v *Vector) Reset(typ types.Type) {
 	v.typ = typ
 
+	v.dropDict()
 	v.class = FLAT
 	if v.area != nil {
 		v.area = v.area[:0]
@@ -132,6 +160,7 @@ func (v *Vector) Reset(typ types.Type) {
 }
 
 func (v *Vector) ResetWithSameType() {
+	v.dropDict()
 	v.class = FLAT
 	if v.area != nil {
 		v.area = v.area[:0]
@@ -149,6 +178,7 @@ func (v *Vector) ResetArea() {
 // TODO: It is semantically same as Reset, need to merge them later.
 func (v *Vector) ResetWithNewType(t *types.Type) {
 	v.typ = *t
+	v.dropDict()
 	v.class = FLAT
 	if v.area != nil {
 		v.area = v.area[:0]
@@ -171,6 +201,9 @@ func (v *Vector) clearNulls() {
 func (v *Vector) UnsafeGetRawData() []byte {
 	length := 1
 	if !v.IsConst() {
+		if v.class != FLAT {
+			v.mustFlatten()
+		}
 		length = v.length
 	}
 	return v.data[:length*v.typ.TypeSize()]
@@ -242,6 +275,10 @@ func AppendCheckpointScratch(storage []byte, count int) ([]AppendCheckpoint, int
 }
 
 func (v *Vector) MakeAppendCheckpoint() AppendCheckpoint {
+	// Appending flattens a DICT vector, which replaces its area.
+	if v.class == DICT && v.mp != nil {
+		v.mustFlatten()
+	}
 	return AppendCheckpoint{
 		length:     v.length,
 		areaLength: len(v.area),
@@ -282,6 +319,9 @@ func (v *Vector) RollbackAppend(checkpoint AppendCheckpoint, attemptedRows int) 
 // Size is not meaningful other than used in (approximate) memory accounting.
 func (v *Vector) Size() int {
 	area := len(v.area)
+	if v.class >= DICT {
+		return v.length + area
+	}
 	return v.length*v.typ.TypeSize() + area
 }
 
@@ -433,7 +473,10 @@ func (v *Vector) unionBatchPreflighted(
 // make sure the type check is done before calling this function
 func GetFixedAtNoTypeCheck[T any](v *Vector, idx int) T {
 	length := v.length
-	if v.IsConst() {
+	if v.class != FLAT {
+		if v.class != CONSTANT {
+			return dictFixedAt[T](v, idx)
+		}
 		idx = 0
 		length = 1
 	}
@@ -444,7 +487,11 @@ func GetFixedAtNoTypeCheck[T any](v *Vector, idx int) T {
 // it is much inefficient than GetFixedAtNoTypeCheck
 // if type check is done before calling this function, use GetFixedAtNoTypeCheck
 func GetFixedAtWithTypeCheck[T any](v *Vector, idx int) T {
-	if v.IsConst() {
+	if v.class != FLAT {
+		if v.class != CONSTANT {
+			checkType[T](v)
+			return dictFixedAt[T](v, idx)
+		}
 		idx = 0
 	}
 	var slice []T
@@ -461,7 +508,10 @@ func (v *Vector) CloneBytesAt(i int) []byte {
 
 func (v *Vector) GetBytesAt(i int) []byte {
 	length := v.length
-	if v.IsConst() {
+	if v.class != FLAT {
+		if v.class != CONSTANT {
+			return v.dictVarlenaAt(i).GetByteSlice(v.area)
+		}
 		i = 0
 		length = 1
 	}
@@ -480,6 +530,9 @@ func (v *Vector) GetBytesAtChecked(i int) ([]byte, error) {
 		i = 0
 	} else if i >= v.length {
 		return nil, moerr.NewInvalidInputNoCtx("invalid vector varlen row")
+	}
+	if v.class >= DICT {
+		return v.dictBytesAtChecked(i)
 	}
 	if i >= len(v.data)/types.VarlenaSize {
 		return nil, moerr.NewInvalidInputNoCtx("invalid vector data size")
@@ -505,6 +558,8 @@ func (v *Vector) GetBytesAt2(bs []types.Varlena, i int) []byte {
 func (v *Vector) GetRawBytesAt(i int) []byte {
 	if v.typ.IsVarlen() {
 		return v.GetBytesAt(i)
+	} else if v.class >= DICT {
+		return v.dictRawBytesAt(i)
 	} else {
 		if v.IsConst() {
 			i = 0
@@ -516,6 +571,10 @@ func (v *Vector) GetRawBytesAt(i int) []byte {
 }
 
 func (v *Vector) CleanOnlyData() {
+	if v.class >= DICT {
+		v.dropDict()
+		v.class = FLAT
+	}
 	// Constant NULLs have logical rows without a payload allocation.
 	v.length = 0
 	if v.area != nil {
@@ -527,7 +586,10 @@ func (v *Vector) CleanOnlyData() {
 
 // no copy. it is unsafe if the user cannot determine the vector's life
 func (v *Vector) UnsafeGetStringAt(i int) string {
-	if v.IsConst() {
+	if v.class != FLAT {
+		if v.class != CONSTANT {
+			return v.dictVarlenaAt(i).UnsafeGetString(v.area)
+		}
 		i = 0
 	}
 	// if !v.typ.Oid.IsFixedLen() {
@@ -540,7 +602,10 @@ func (v *Vector) UnsafeGetStringAt(i int) string {
 
 // always copy
 func (v *Vector) GetStringAt(i int) string {
-	if v.IsConst() {
+	if v.class != FLAT {
+		if v.class != CONSTANT {
+			return v.dictVarlenaAt(i).GetString(v.area)
+		}
 		i = 0
 	}
 	var bs []types.Varlena
@@ -550,7 +615,10 @@ func (v *Vector) GetStringAt(i int) string {
 
 // GetArrayAt Returns []T at the specific index of the vector
 func GetArrayAt[T types.ArrayElement](v *Vector, i int) []T {
-	if v.IsConst() {
+	if v.class != FLAT {
+		if v.class != CONSTANT {
+			return types.GetArray[T](v.dictVarlenaAt(i), v.area)
+		}
 		i = 0
 	}
 	var bs []types.Varlena
@@ -618,7 +686,7 @@ func (v *Vector) MPool() *mpool.MPool {
 
 // IsReadOnly reports a reference vector that does not own its memory.
 func (v *Vector) IsReadOnly() bool {
-	return v.mp == nil
+	return v.mp == nil || v.class == dictRef
 }
 
 // NewVecWithData is an unchecked ownership transfer. Its descriptors and
@@ -723,7 +791,12 @@ func (v *Vector) IsConst() bool {
 	return v.class == CONSTANT
 }
 
+// SetClass changes how v's payload is read. It is for FLAT and CONSTANT; a
+// DICT vector is flattened first, since its codes are no FLAT payload.
 func (v *Vector) SetClass(class int) {
+	if v.class >= DICT && class != v.class {
+		v.mustFlatten()
+	}
 	v.class = class
 }
 
@@ -745,7 +818,7 @@ func (v *Vector) SetNull(i uint64) {
 // TrySetNull is SetNull that returns an error, for a read-only vector or a
 // failure to allocate the null bitmap, instead of panicking.
 func (v *Vector) TrySetNull(i uint64) error {
-	if v.mp == nil {
+	if v.IsReadOnly() {
 		return errVectorReadOnly()
 	}
 	if err := nulls.TryExpand(&v.nsp, int(i)+1); err != nil {
@@ -763,14 +836,14 @@ func (v *Vector) UnsetNull(i uint64) {
 // mustBeWritable panics on a read-only vector, for in-place mutators that
 // have no error result.
 func (v *Vector) mustBeWritable() {
-	if v.mp == nil {
+	if v.IsReadOnly() {
 		panic(errVectorReadOnly())
 	}
 }
 
 // call this function if type already checked
 func SetFixedAtNoTypeCheck[T types.FixedSizeT](v *Vector, idx int, t T) error {
-	if v.mp == nil {
+	if v.IsReadOnly() {
 		return errVectorReadOnly()
 	}
 	vacol := MustFixedColNoTypeCheck[T](v)
@@ -805,7 +878,7 @@ func UpdateFixedAt[T types.FixedSizeT](v *Vector, i int, val T) error {
 // Note:
 // it is 10x slower than SetFixedAtNoTypeCheck
 func SetFixedAtWithTypeCheck[T types.FixedSizeT](v *Vector, idx int, t T) error {
-	if v.mp == nil {
+	if v.IsReadOnly() {
 		return errVectorReadOnly()
 	}
 	// Let it panic if v is not a varlena vec
@@ -937,7 +1010,7 @@ func (v *Vector) VarlenaAreaIsDisjoint() bool {
 // varlenaAreaUsage returns whether live payloads are disjoint and, if so,
 // their total size. The same scan drives both admission and encoding.
 func (v *Vector) varlenaAreaUsage() (disjoint bool, used uint64) {
-	if v == nil || !v.typ.IsVarlen() || v.IsConst() {
+	if v == nil || !v.typ.IsVarlen() || v.class != FLAT {
 		return false, 0
 	}
 	return varlenaRangesUsage(
@@ -1035,11 +1108,18 @@ func VarlenaPayloadExceeds(v *Vector, limit int64) bool {
 	return false
 }
 
+// GetData returns the vector's data. A DICT vector is flattened first.
 func (v *Vector) GetData() []byte {
+	if v.class >= DICT {
+		v.mustFlatten()
+	}
 	return v.data
 }
 
 func GetPtrAt[T any](v *Vector, idx int64) *T {
+	if v.class >= DICT {
+		v.mustFlatten()
+	}
 	if v.IsConst() {
 		idx = 0
 	} else {
@@ -1053,8 +1133,10 @@ func (v *Vector) Free(mp *mpool.MPool) {
 		return
 	}
 	// A read-only vector owns nothing: only drop its references.
-	if v.mp != nil {
-		v.mustCheckMP(mp)
+	if v.class == dictRef {
+		v.mp = nil
+	} else if v.mp != nil {
+		v.mustCheckPool(mp)
 		v.mp.Free(v.data)
 		v.mp.Free(v.area)
 	}
@@ -1133,6 +1215,9 @@ func (v *Vector) prepareMarshalBinary(trusted bool) (MarshalBinaryPlan, error) {
 		return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
 			"vector type has invalid marshal size",
 		)
+	}
+	if v.class >= DICT {
+		return v.prepareMarshalDict()
 	}
 	dataLength := uint64(typeSize)
 	if !v.IsConst() {
@@ -1313,7 +1398,7 @@ func (p MarshalBinaryPlan) MarshalTo(w io.Writer) error {
 	if v == nil || w == nil {
 		return io.ErrClosedPipe
 	}
-	if err := writeVectorMarshalByte(w, uint8(v.class)); err != nil {
+	if err := writeVectorMarshalByte(w, wireClass(v.class)); err != nil {
 		return err
 	}
 	if err := types.WriteFull(w, types.EncodeType(&v.typ)); err != nil {
@@ -1419,7 +1504,7 @@ func (p MarshalBinaryPlan) MarshalToBytes(dst []byte) (int, error) {
 		return 0, moerr.NewInvalidInputNoCtx("vector changed while marshaling")
 	}
 	dst = dst[:p.size:p.size]
-	dst[0] = uint8(v.class)
+	dst[0] = wireClass(v.class)
 	n := 1
 	n += copy(dst[n:], types.EncodeType(&v.typ))
 	binary.NativeEndian.PutUint32(dst[n:], uint32(v.length))
@@ -1591,7 +1676,98 @@ func decodeVectorBinaryLayout(
 	if cursor.offset != len(cursor.data) {
 		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("trailing vector wire data")
 	}
-	if sorted[0] > 1 {
+	return finishVectorBinaryLayout(class[0], typData, length, vectorData, area, nullData, sorted[0], validateValues)
+}
+
+// BinaryDataSection returns where the data section of a vector wire encoding
+// starts and ends: data[:start] is the fixed-size header and data[end:] holds
+// the area, the null bitmap and the sorted flag. It checks only the framing
+// it reads.
+func BinaryDataSection(data []byte) (start, end int, err error) {
+	cursor := vectorBinaryCursor{data: data}
+	if _, err = cursor.read(1 + types.TSize + 4); err != nil {
+		return 0, 0, err
+	}
+	size, err := cursor.readUint32()
+	if err != nil {
+		return 0, 0, err
+	}
+	start = cursor.offset
+	if _, err = cursor.read(int(size)); err != nil {
+		return 0, 0, err
+	}
+	return start, cursor.offset, nil
+}
+
+// decodeVectorBinarySplitLayout decodes a wire encoding held in three pieces
+// cut at its data section, as BinaryDataSection reports it: head is the
+// header, data the data section and tail the rest.
+func decodeVectorBinarySplitLayout(
+	head, data, tail []byte,
+	validateValues bool,
+) (vectorBinaryLayout, error) {
+	cursor := vectorBinaryCursor{data: head}
+	class, err := cursor.read(1)
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	typData, err := cursor.read(types.TSize)
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	length, err := cursor.readUint32()
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	if uint64(length) > uint64(math.MaxInt) {
+		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("vector length exceeds platform limit")
+	}
+	size, err := cursor.readUint32()
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	if cursor.offset != len(head) || uint64(size) != uint64(len(data)) {
+		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("invalid split vector data section")
+	}
+	cursor = vectorBinaryCursor{data: tail}
+	readSized := func() ([]byte, error) {
+		size, err := cursor.readUint32()
+		if err != nil {
+			return nil, err
+		}
+		if uint64(size) > uint64(math.MaxInt) {
+			return nil, moerr.NewInvalidInputNoCtx("vector buffer exceeds platform limit")
+		}
+		return cursor.read(int(size))
+	}
+	area, err := readSized()
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	nullData, err := readSized()
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	sorted, err := cursor.read(1)
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	if cursor.offset != len(tail) {
+		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("trailing vector wire data")
+	}
+	return finishVectorBinaryLayout(class[0], typData, length, data, area, nullData, sorted[0], validateValues)
+}
+
+func finishVectorBinaryLayout(
+	class byte,
+	typData []byte,
+	length uint32,
+	vectorData, area, nullData []byte,
+	sorted byte,
+	validateValues bool,
+) (vectorBinaryLayout, error) {
+	var err error
+	if sorted > 1 {
 		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("invalid vector sorted flag")
 	}
 	if err = validateVectorNullBitmap(nullData, validateValues); err != nil {
@@ -1607,25 +1783,24 @@ func decodeVectorBinaryLayout(
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
-	if err = validateVectorBinary(
-		class[0],
-		typ,
-		length,
-		vectorData,
-		area,
-		&decodedNulls,
-		validateValues,
-	); err != nil {
+	// DICT is dispatched here, so that validateVectorBinary, the FLAT and
+	// CONSTANT path, stays as lean as it was.
+	if class == DICT {
+		err = validateDictBinary(typ, length, vectorData, area, &decodedNulls, validateValues)
+	} else {
+		err = validateVectorBinary(class, typ, length, vectorData, area, &decodedNulls, validateValues)
+	}
+	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
 	return vectorBinaryLayout{
-		class:  class[0],
+		class:  class,
 		typ:    typ,
 		length: int(length),
 		data:   vectorData,
 		area:   area,
 		nulls:  nullData,
-		sorted: sorted[0] != 0,
+		sorted: sorted != 0,
 	}, nil
 }
 
@@ -1646,6 +1821,44 @@ func (v *Vector) unmarshalBinary(data []byte, validateValues bool) error {
 	if err != nil {
 		return err
 	}
+	return v.bindBinaryLayout(layout)
+}
+
+// UnmarshalBinarySplit is UnmarshalBinary for an encoding held in three
+// pieces cut at its data section, as BinaryDataSection reports it. A vector
+// with a pool copies; otherwise it references the pieces, which the caller
+// keeps alive and unmodified for as long as v is read.
+func (v *Vector) UnmarshalBinarySplit(head, data, tail []byte) error {
+	return v.unmarshalBinarySplit(head, data, tail, true)
+}
+
+// UnmarshalBinarySplitTrusted is UnmarshalBinaryTrusted for an encoding held
+// in three pieces, as UnmarshalBinarySplit takes it.
+func (v *Vector) UnmarshalBinarySplitTrusted(head, data, tail []byte) error {
+	return v.unmarshalBinarySplit(head, data, tail, false)
+}
+
+func (v *Vector) unmarshalBinarySplit(head, data, tail []byte, validateValues bool) error {
+	if v == nil {
+		return io.ErrClosedPipe
+	}
+	if v.mp != nil {
+		whole := make([]byte, 0, len(head)+len(data)+len(tail))
+		whole = append(append(append(whole, head...), data...), tail...)
+		return v.unmarshalBinaryCopy(whole, validateValues, v.mp)
+	}
+	if v.hasBackingStorage() {
+		return moerr.NewInternalErrorNoCtx("cannot replace vector storage without Free")
+	}
+	layout, err := decodeVectorBinarySplitLayout(head, data, tail, validateValues)
+	if err != nil {
+		return err
+	}
+	return v.bindBinaryLayout(layout)
+}
+
+func (v *Vector) bindBinaryLayout(layout vectorBinaryLayout) error {
+	var err error
 	// The data, area and null bitmap are all read-only references to data.
 	// The null bitmap has no pool, so a write to it panics instead of
 	// reaching memory the vector does not own (for example the FileService
@@ -1808,7 +2021,6 @@ func (v *Vector) unmarshalBinaryCopy(data []byte, validateValues bool, mp *mpool
 			decoded.Free(v.mp)
 		}
 	}()
-	decoded.class = int(layout.class)
 	decoded.length = layout.length
 	if len(layout.data) > 0 {
 		decoded.data, err = decoded.alloc(v.mp, len(layout.data))
@@ -1831,6 +2043,8 @@ func (v *Vector) unmarshalBinaryCopy(data []byte, validateValues bool, mp *mpool
 		}
 	}
 	decoded.sorted = layout.sorted
+	// Set last: allocating into a DICT vector would flatten it.
+	decoded.class = int(layout.class)
 	*v = *decoded
 	committed = true
 	return nil
@@ -1851,11 +2065,12 @@ func (v *Vector) UnmarshalWithReader(r io.Reader, mp *mpool.MPool) (retErr error
 	}()
 	var err error
 
+	// The class is set once the payload is in: allocating into a DICT
+	// vector would flatten it.
 	encodedClass, err := types.ReadByteAsInt(r)
 	if err != nil {
 		return err
 	}
-	v.class = encodedClass
 
 	if v.typ, err = types.ReadType(r); err != nil {
 		return err
@@ -1897,15 +2112,19 @@ func (v *Vector) UnmarshalWithReader(r io.Reader, mp *mpool.MPool) (retErr error
 	if err != nil {
 		return err
 	}
-	return validateVectorBinary(
-		byte(v.class),
-		v.typ,
-		uint32(v.length),
-		v.data[:int(dataLen)],
-		v.area[:int(areaLen)],
-		&v.nsp,
-		true,
-	)
+	if encodedClass < 0 || encodedClass > math.MaxUint8 {
+		return moerr.NewInvalidInputNoCtx("invalid vector class")
+	}
+	if encodedClass == DICT {
+		err = validateDictBinary(v.typ, uint32(v.length), v.data[:int(dataLen)], v.area[:int(areaLen)], &v.nsp, true)
+	} else {
+		err = validateVectorBinary(byte(encodedClass), v.typ, uint32(v.length), v.data[:int(dataLen)], v.area[:int(areaLen)], &v.nsp, true)
+	}
+	if err != nil {
+		return err
+	}
+	v.class = encodedClass
+	return nil
 }
 
 // readNullsWithReader reads the null bitmap straight into words allocated
@@ -2196,6 +2415,9 @@ func (v *Vector) Dup(mp *mpool.MPool) (*Vector, error) {
 }
 
 func (v *Vector) dup(mp *mpool.MPool) (*Vector, error) {
+	if v.class >= DICT {
+		return v.dictCloneFlat(0, v.length, mp)
+	}
 	w := NewVec(v.typ, mp)
 	w.class = v.class
 	w.typ = v.typ
@@ -2254,6 +2476,9 @@ func (v *Vector) dup(mp *mpool.MPool) (*Vector, error) {
 // An accounted MPool view makes the clone off-heap and charges it to the
 // view's account.
 func (v *Vector) CloneToFlatCompact(mp *mpool.MPool) (*Vector, error) {
+	if v.class >= DICT {
+		return v.dictCloneFlat(0, v.length, mp)
+	}
 	w := NewVec(v.typ, mp)
 	if v.class != FLAT || (!v.typ.IsFixedLen() && !v.typ.IsVarlen()) {
 		if err := GetUnionAllFunction(v.typ, mp)(w, v); err != nil {
@@ -2428,6 +2653,9 @@ func trimVectorBitmap(bitmap *nulls.Nulls, length int) {
 
 // Copy simply does v[vi] = w[wi]
 func (v *Vector) Copy(w *Vector, vi, wi int64, mp *mpool.MPool) error {
+	if err := flatSource(w); err != nil {
+		return err
+	}
 	// Preserve an aliased source row before COW or growth can release it.
 	if v.dataAliases(w) && v.typ.IsVarlen() {
 		return v.withClonedSource(w, int(wi), int(wi)+1, mp, func(source *Vector) error {
@@ -2492,6 +2720,12 @@ func (v *Vector) Copy(w *Vector, vi, wi int64, mp *mpool.MPool) error {
 func GetUnionAllFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector) error {
 	union := getUnionAllFunction(typ, mp)
 	return func(v, w *Vector) error {
+		if ok, err := v.dictSource(w); ok || err != nil {
+			if err != nil {
+				return err
+			}
+			return v.appendDictRowSet(w, w.length, dictRowRange(0, w.length), mp)
+		}
 		if typ.Oid == types.T_any {
 			if v.length < 0 || w.length < 0 || w.length > math.MaxInt-v.length {
 				return moerr.NewInternalErrorNoCtx("invalid ANY vector length")
@@ -3019,6 +3253,9 @@ func GetConstSetFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector, sel
 		if v == nil || w == nil || sel < 0 || sel >= int64(w.Length()) || length < 0 {
 			return moerr.NewInvalidInputNoCtx("invalid const vector selection")
 		}
+		if err := flatSource(w); err != nil {
+			return err
+		}
 		if v.dataAliases(w) {
 			return v.withClonedSource(w, int(sel), int(sel)+1, mp, func(source *Vector) error { return GetConstSetFunction(typ, mp)(v, source, 0, length) })
 		}
@@ -3083,6 +3320,12 @@ func (v *Vector) UnionNull(mp *mpool.MPool) error {
 
 // It is simply append. the purpose of retention is ease of use
 func (v *Vector) UnionOne(w *Vector, sel int64, mp *mpool.MPool) error {
+	if ok, err := v.dictSource(w); ok || err != nil {
+		if err != nil {
+			return err
+		}
+		return v.appendDictRows(w, 1, dictRange(int(sel), int(sel)+1), mp)
+	}
 	if v.dataAliases(w) {
 		return v.withClonedSource(w, int(sel), int(sel)+1, mp, func(source *Vector) error {
 			return v.UnionOne(source, 0, mp)
@@ -3155,6 +3398,16 @@ func (v *Vector) UnionOne(w *Vector, sel int64, mp *mpool.MPool) error {
 
 // It is simply append. the purpose of retention is ease of use
 func (v *Vector) UnionMulti(w *Vector, sel int64, cnt int, mp *mpool.MPool) error {
+	if ok, err := v.dictSource(w); ok || err != nil {
+		if err != nil {
+			return err
+		}
+		return v.appendDictRows(w, cnt, func(visit func(int)) {
+			for range cnt {
+				visit(int(sel))
+			}
+		}, mp)
+	}
 	return v.unionMultiFlat(w, sel, cnt, mp)
 }
 
@@ -3250,6 +3503,18 @@ func (v *Vector) unionBatch(
 	preflightRowCount int,
 	preflighted bool,
 ) error {
+	if ok, err := v.dictSource(w); ok || err != nil {
+		if err != nil {
+			return err
+		}
+		if preflighted {
+			if err := w.flatten(); err != nil {
+				return err
+			}
+		} else {
+			return v.unionDictBatch(w, offset, cnt, flags, mp)
+		}
+	}
 	return v.unionBatchFlat(w, offset, cnt, flags, mp, selectedAreaBytes, preflightRowCount, preflighted)
 }
 
@@ -4937,7 +5202,11 @@ func (v *Vector) window(start, end int, logicalRows bool) (*Vector, error) {
 	if !v.validWindowRange(start, end, logicalRows) {
 		return nil, moerr.NewInvalidInputNoCtx("invalid vector window")
 	}
-	return v.readOnlyWindow(start, end), nil
+	w := &Vector{}
+	if err := v.readOnlyWindowInto(w, start, end); err != nil {
+		return nil, err
+	}
+	return w, nil
 }
 
 // WindowInto is Window into a descriptor the caller already holds: w becomes a
@@ -4952,34 +5221,42 @@ func (v *Vector) WindowInto(w *Vector, start, end int) error {
 	if !v.validWindowRange(start, end, false) {
 		return moerr.NewInvalidInputNoCtx("invalid vector window")
 	}
-	v.readOnlyWindowInto(w, start, end)
-	return nil
+	return v.readOnlyWindowInto(w, start, end)
 }
 
-// readOnlyWindow is a read-only reference to [start, end) of v's memory. Row
-// metadata is copied.
-func (v *Vector) readOnlyWindow(start, end int) *Vector {
-	w := &Vector{}
-	v.readOnlyWindowInto(w, start, end)
-	return w
-}
-
-func (v *Vector) readOnlyWindowInto(w *Vector, start, end int) {
-	*w = Vector{typ: v.typ, class: v.class, length: end - start, sorted: v.sorted}
-	w.nsp.InitView(&v.nsp, start, end)
-	if v.IsConst() {
-		if !v.IsConstNull() {
-			w.data = v.data
+// readOnlyWindowInto makes w a read-only reference to [start, end) of v's
+// memory. Row metadata is copied. A DICT vector with a pool is flattened
+// first: a later flatten would free the codes the window reads. A DICT vector
+// without a pool never flattens, so its windows stay DICT.
+func (v *Vector) readOnlyWindowInto(w *Vector, start, end int) error {
+	if v.class != FLAT {
+		if v.class < DICT || v.mp == nil {
+			*w = Vector{typ: v.typ, class: v.class, length: end - start, sorted: v.sorted}
+			w.nsp.InitView(&v.nsp, start, end)
+			if v.class == CONSTANT {
+				if !v.IsConstNull() {
+					w.data = v.data
+				}
+			} else {
+				w.class = DICT
+				w.data = v.data[start:end]
+			}
+			w.area = v.area
+			return nil
 		}
-		w.area = v.area
-		return
+		if err := v.flatten(); err != nil {
+			return err
+		}
 	}
+	*w = Vector{typ: v.typ, class: FLAT, length: end - start, sorted: v.sorted}
+	w.nsp.InitView(&v.nsp, start, end)
 	if start != end {
 		w.data = v.data[start*v.typ.TypeSize() : end*v.typ.TypeSize()]
 	}
 	if v.typ.IsVarlen() {
 		w.area = v.area
 	}
+	return nil
 }
 
 func (v *Vector) validWindowRange(start, end int, logicalRows bool) bool {
@@ -5047,6 +5324,10 @@ func (v *Vector) CloneWindowTo(w *Vector, start, end int, mp *mpool.MPool) error
 	}
 	if start == end {
 		return nil
+	}
+	if v.class >= DICT {
+		w.CleanOnlyData()
+		return w.appendDictRowSet(v, end-start, dictRowRange(start, end), mp)
 	}
 	if err := v.copyWindowBitmaps(w, start, end, mp); err != nil {
 		return err
@@ -6136,6 +6417,9 @@ func Union2VectorValen(
 // so it is handed over as a clean copy. The returned slice holds that copy:
 // the caller must keep it alive until the native call returns.
 func (v *Vector) FillRawPtrLen(dest []uintptr) (keepAlive []uint64) {
+	if v.class >= DICT {
+		v.mustFlatten()
+	}
 	// The null map's first word and its length in bits; (0, 0) when it has
 	// no storage.
 	dest[0], dest[1] = 0, 0
@@ -6194,8 +6478,30 @@ func errVectorReadOnly() error {
 // pool v was created with; a different pool, even a view of the same pool, is
 // an error. An accounted view is therefore supplied when the vector is
 // created. A read-only vector (nil pool) accepts no allocation or mutation.
+//
+// Every mutation checks its pool first, so this is also where an owned DICT
+// vector about to be written is flattened.
 func (v *Vector) checkMP(mp *mpool.MPool) error {
-	if v.mp == nil {
+	// The common case, an owned FLAT or CONSTANT vector of mp, inlines.
+	if v.mp == mp && mp != nil && v.class < DICT {
+		return nil
+	}
+	return v.checkMPSlow(mp)
+}
+
+func (v *Vector) checkMPSlow(mp *mpool.MPool) error {
+	if err := v.checkPool(mp); err != nil {
+		return err
+	}
+	if v.class == DICT {
+		return v.flatten()
+	}
+	return nil
+}
+
+// checkPool is checkMP without the flatten.
+func (v *Vector) checkPool(mp *mpool.MPool) error {
+	if v.mp == nil || v.class == dictRef {
 		return errVectorReadOnly()
 	}
 	if mp != v.mp {
@@ -6205,9 +6511,9 @@ func (v *Vector) checkMP(mp *mpool.MPool) error {
 	return nil
 }
 
-// mustCheckMP is checkMP for calls that cannot return an error.
-func (v *Vector) mustCheckMP(mp *mpool.MPool) {
-	if err := v.checkMP(mp); err != nil {
+// mustCheckPool is checkPool for calls that cannot return an error.
+func (v *Vector) mustCheckPool(mp *mpool.MPool) {
+	if err := v.checkPool(mp); err != nil {
 		panic(err)
 	}
 }

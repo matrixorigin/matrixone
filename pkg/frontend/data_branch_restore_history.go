@@ -490,7 +490,7 @@ func lookupPickForkParent(ctx context.Context, ses FeSession, bh BackgroundExec,
 	}
 	if ses != nil && !forkSnapshot.IsEmpty() && forkSnapshot.LT(&snapshot) {
 		created, err := getTableCreationCommitTSByCollectChanges(
-			ctx, ses, catalog.System_Account, nil, childID, snapshot, forkSnapshot.Next(), false, true,
+			ctx, ses, childID, snapshot, forkSnapshot.Next(), nil, false, true,
 		)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, ctxErr

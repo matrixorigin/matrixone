@@ -86,6 +86,37 @@ func makeRuntimeFilterProducerScope(tag int32, cn engine.Node) (*Scope, *hashbui
 	return &Scope{NodeInfo: cn, RootOp: build}, build
 }
 
+func TestPruneUnreachableOptionalScanRuntimeFilters(t *testing.T) {
+	cn1 := engine.Node{Id: "cn1", Addr: "cn1:6001"}
+	cn2 := engine.Node{Id: "cn2", Addr: "cn2:6001"}
+	localOnly := &plan.RuntimeFilterSpec{Tag: 1}
+	colocated := &plan.RuntimeFilterSpec{Tag: 2}
+	required := &plan.RuntimeFilterSpec{Tag: 3, MustApply: true}
+	all := []*plan.RuntimeFilterSpec{localOnly, colocated, required}
+	logical := &plan.Node{NodeType: plan.Node_TABLE_SCAN, RuntimeFilterProbeList: all}
+	qry := &plan.Query{Nodes: []*plan.Node{logical, {
+		NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, RuntimeFilterBuildList: all,
+	}}}
+	local := &Scope{NodeInfo: cn1, DataSource: &Source{node: logical, RuntimeFilterSpecs: all}}
+	remote := &Scope{NodeInfo: cn2, DataSource: &Source{node: logical, RuntimeFilterSpecs: all}}
+	producer1, build1 := makeRuntimeFilterProducerScope(localOnly.Tag, cn1)
+	defer build1.Release()
+	producer2, build2 := makeRuntimeFilterProducerScope(colocated.Tag, cn1)
+	defer build2.Release()
+	producer3, build3 := makeRuntimeFilterProducerScope(colocated.Tag, cn2)
+	defer build3.Release()
+	pruneUnreachableOptionalScanRuntimeFilters(qry, []*Scope{local, remote, producer1, producer2, producer3})
+	// Preserve useful filters, required waits, and the logical plan reused by
+	// other scans. Only the remote scan's unreachable optional tag is removed.
+	require.Equal(t, all, local.DataSource.RuntimeFilterSpecs)
+	require.Equal(t, []*plan.RuntimeFilterSpec{colocated, required}, remote.DataSource.RuntimeFilterSpecs)
+	require.Equal(t, remote.DataSource.RuntimeFilterSpecs, remote.DataSource.node.RuntimeFilterProbeList)
+	require.Equal(t, all, logical.RuntimeFilterProbeList)
+	require.NotNil(t, build1.RuntimeFilterSpec)
+	require.NotNil(t, build2.RuntimeFilterSpec)
+	require.NotNil(t, build3.RuntimeFilterSpec)
+}
+
 func TestValidateLocalRuntimeFilterTopology(t *testing.T) {
 	const tag int32 = 7
 	cn1 := engine.Node{Id: "cn1", Addr: "cn1:6001"}

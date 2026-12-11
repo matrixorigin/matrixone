@@ -505,6 +505,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 	case vm.Connector:
 		op := connector.NewArgument()
 		op.Reg = sourceOp.(*connector.Connector).Reg
+		op.MergeSmallBatches = sourceOp.(*connector.Connector).MergeSmallBatches
 		op.SetInfo(&info)
 		return op
 	case vm.Shuffle:
@@ -548,6 +549,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ShuffleRegIdxRemote = sourceArg.ShuffleRegIdxRemote
 		op.FuncId = sourceArg.FuncId
 		op.MaterializedSource = sourceArg.MaterializedSource
+		op.KeyFilterSpecs = sourceArg.KeyFilterSpecs
 		op.LocalRegs = make([]*process.WaitRegister, len(sourceArg.LocalRegs))
 		op.RemoteRegs = make([]colexec.ReceiveInfo, len(sourceArg.RemoteRegs))
 		for j := range op.LocalRegs {

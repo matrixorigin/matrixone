@@ -9,6 +9,7 @@ use vector_filtered_search_knobs;
 
 set experimental_hnsw_index = 1;
 set experimental_ivf_index = 1;
+set enable_vector_auto_mode_by_default = 0;
 
 create table t_hnsw(id bigint primary key, category int not null, v vecf32(2));
 insert into t_hnsw select result, if(result <= 500, 0, 1), cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 1000, 1) g;
@@ -82,4 +83,5 @@ select id, category from t_ivf_inc where category = 1 order by l2_distance(v, '[
 select id from t_hnsw order by l2_distance(v, '[0,0]') limit 1 by rank with option 'itopk=18446744073709551615';
 select id from t_hnsw where category = 1 order by l2_distance(v, '[0,0]') limit 1 by rank with option 'mode=pre', 'itopk=18446744073709551615';
 
+set enable_vector_auto_mode_by_default = 1;
 drop database vector_filtered_search_knobs;

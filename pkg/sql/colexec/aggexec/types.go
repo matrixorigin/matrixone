@@ -592,7 +592,7 @@ func makeSpecialAggExec(
 			mp, true, id, isDistinct, params[0], legacyDecimalSumState, legacyDecimalSumResult), true, nil
 	case AggIdOfAvg:
 		return makeSumAvgExec(mp, false, id, isDistinct, params[0]), true, nil
-	case AggIdOfCountColumn:
+	case AggIdOfCountColumn, AggIdOfCountNullRows:
 		return makeCount(mp, false, id, isDistinct, params), true, nil
 	case AggIdOfCountStar:
 		return makeCount(mp, true, id, isDistinct, params), true, nil

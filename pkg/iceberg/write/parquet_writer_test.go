@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/testutil/parquettest"
 )
 
 func TestParquetDataWriterWritesFieldIDsMetricsAndPartition(t *testing.T) {
@@ -79,9 +80,23 @@ func TestParquetDataWriterWritesFieldIDsMetricsAndPartition(t *testing.T) {
 
 	file, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
+	parquettest.RequireNoDataPageStatistics(t, buf.Bytes(), file)
 	require.Equal(t, 1, file.Root().Column("id").ID())
 	require.Equal(t, 2, file.Root().Column("name").ID())
+	require.Equal(t, 3, file.Root().Column("created_at").ID())
 	requireParquetColumnDictionaryEncoded(t, file, "name")
+	type row struct {
+		ID        int32   `parquet:"id"`
+		Name      *string `parquet:"name,optional"`
+		CreatedAt int32   `parquet:"created_at,date"`
+	}
+	rows, err := parquet.Read[row](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	require.NoError(t, err)
+	alice := "alice"
+	require.Equal(t, []row{
+		{1, &alice, int32(time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC).Unix() / 86400)},
+		{2, nil, int32(time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC).Unix() / 86400)},
+	}, rows)
 	require.Equal(t, int64(2), dataFile.RecordCount)
 	require.Equal(t, int64(buf.Len()), dataFile.FileSizeInBytes)
 	require.Equal(t, int64(2), dataFile.ValueCounts[1])

@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -222,7 +223,7 @@ func TestJSONLineObjectProjectionUsesPhysicalFieldIndex(t *testing.T) {
 				Typ:  plan.Type{Id: int32(types.T_varchar)},
 			}}
 			reader := &CsvReader{}
-			line, err := reader.transJsonObject2Lines(proc.Ctx, jsonLine, attrs, cols)
+			line, err := reader.transJson2Lines(proc.Ctx, jsonLine, attrs, cols, tree.OBJECT)
 			require.NoError(t, err)
 			require.Len(t, line, fieldIdx+1)
 
@@ -357,7 +358,7 @@ func TestJSONLineObjectProjectionSkipsExternalFilepath(t *testing.T) {
 		{Name: catalog.ExternalFilePath, Typ: plan.Type{Id: int32(types.T_varchar)}},
 	}
 	reader := &CsvReader{}
-	line, err := reader.transJsonObject2Lines(proc.Ctx, `{"a":"one","b":"two","c":"three"}`, attrs, cols)
+	line, err := reader.transJson2Lines(proc.Ctx, `{"a":"one","b":"two","c":"three"}`, attrs, cols, tree.OBJECT)
 	require.NoError(t, err)
 	require.Len(t, line, 3)
 
@@ -389,8 +390,8 @@ func TestJSONLineObjectProjectionMissingKey(t *testing.T) {
 	attrs := []plan.ExternAttr{{ColName: "c", ColIndex: 0, ColFieldIndex: 2}}
 	cols := []*plan.ColDef{{Name: "c", Typ: plan.Type{Id: int32(types.T_varchar)}}}
 
-	_, err := (&CsvReader{}).transJsonObject2Lines(
-		context.Background(), `{"a":"one","b":"two"}`, attrs, cols)
+	_, err := (&CsvReader{}).transJson2Lines(
+		context.Background(), `{"a":"one","b":"two"}`, attrs, cols, tree.OBJECT)
 	require.ErrorContains(t, err, "the attr c is not in json")
 }
 
@@ -398,16 +399,19 @@ func TestJSONLineObjectProjectionRejectsInvalidPhysicalFieldIndex(t *testing.T) 
 	cols := []*plan.ColDef{{Name: "c", Typ: plan.Type{Id: int32(types.T_varchar)}}}
 	for _, fieldIdx := range []int32{-1, plan2.TableColumnCountLimit} {
 		attrs := []plan.ExternAttr{{ColName: "c", ColIndex: 0, ColFieldIndex: fieldIdx}}
-		_, err := (&CsvReader{}).transJsonObject2Lines(
-			context.Background(), `{"c":"three"}`, attrs, cols)
-		require.ErrorContains(t, err, "invalid external field index")
+		// A truncated object must still fail immediately on invalid metadata.
+		for _, input := range []string{`{"c":"three"}`, `{"c":`} {
+			_, err := (&CsvReader{}).transJson2Lines(context.Background(), input, attrs, cols, tree.OBJECT)
+			require.ErrorContains(t, err, "invalid external field index")
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+		}
 	}
 }
 
 func TestJSONLineObjectProjectionRejectsMissingColumnDefinition(t *testing.T) {
 	attrs := []plan.ExternAttr{{ColName: "c", ColIndex: 0, ColFieldIndex: 2}}
-	_, err := (&CsvReader{}).transJsonObject2Lines(
-		context.Background(), `{"c":"three"}`, attrs, nil)
+	_, err := (&CsvReader{}).transJson2Lines(
+		context.Background(), `{"c":"three"}`, attrs, nil, tree.OBJECT)
 	require.ErrorContains(t, err, "missing external column definition")
 }
 
@@ -520,7 +524,7 @@ func TestJSONLineVectorArrayConsumerErrors(t *testing.T) {
 			defer proc.Free()
 			attrs := []plan.ExternAttr{{ColName: "v", ColIndex: 0, ColFieldIndex: 0}}
 			cols := []*plan.ColDef{{Name: "v", Typ: plan.Type{Id: int32(tc.typ), Width: tc.width}}}
-			line, err := (&CsvReader{}).transJsonObject2Lines(proc.Ctx, `{"v":`+tc.value+`}`, attrs, cols)
+			line, err := (&CsvReader{}).transJson2Lines(proc.Ctx, `{"v":`+tc.value+`}`, attrs, cols, tree.OBJECT)
 			require.NoError(t, err) // Type/range/dimension validation belongs to the consumer.
 			bat := batch.NewWithSize(1)
 			bat.Vecs[0] = vector.NewVec(types.New(tc.typ, tc.width, 0), proc.Mp())

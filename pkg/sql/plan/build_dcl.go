@@ -15,16 +15,65 @@
 package plan
 
 import (
+	"context"
 	"math"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+// CheckPrepareStatement checks the top-level statement before planning. Frontend
+// handlers need an explicit prepared execution path (a real plan or a carrier
+// in getPreparePlan). Engine statements still go through their normal builders.
+func CheckPrepareStatement(ctx context.Context, stmt tree.Statement) error {
+	switch s := stmt.(type) {
+	case nil, *tree.EmptyStmt:
+		return moerr.NewParseError(ctx, "prepared statement is empty")
+	case *tree.PrepareStmt, *tree.PrepareString, *tree.PrepareVar, *tree.Execute, *tree.Deallocate, *tree.Reset,
+		*tree.ShowTableSize:
+		return moerr.NewUnsupportedPS(ctx)
+	case *tree.BeginTransaction, *tree.CommitTransaction, *tree.RollbackTransaction:
+		// resetPreparePlan rejects TCL plans. Check before planning so both
+		// SQL PREPARE and binary COM_STMT_PREPARE report ER_UNSUPPORTED_PS.
+		return moerr.NewUnsupportedPS(ctx)
+	case *tree.LockTableStmt, *tree.UnLockTableStmt:
+		// MySQL 8.0 rejects prepared table locks. The lock builder
+		// still validates table existence when invoked through BuildPlan.
+		return moerr.NewUnsupportedPS(ctx)
+	case *tree.CreateExtension, *tree.LoadExtension:
+		return newUnsupportedExtensionError(ctx)
+	case *tree.SetVar, *tree.ShowVariables, *tree.ShowCollation, *tree.ExplainStmt,
+		*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount,
+		*tree.CreatePitr, *tree.DropPitr, *tree.CreateCDC, *tree.DropCDC, *tree.CloneTable,
+		*tree.AnalyzeStmt, *tree.ShowPublications, *tree.ShowPublicationCoverage,
+		*tree.CreatePublication, *tree.AlterPublication, *tree.DropPublication,
+		*tree.DataBranchCreateTable, *tree.DataBranchCreateDatabase, *tree.DataBranchDiff,
+		*tree.DataBranchMerge, *tree.DataBranchPick, *tree.DataBranchDeleteTable, *tree.DataBranchDeleteDatabase:
+		return nil
+	case *tree.CallStmt:
+		if sqliceberg.IsBuiltinProcedure(s) {
+			return nil
+		}
+		return moerr.NewUnsupportedPS(ctx)
+	default:
+		kind := stmt.StmtKind()
+		// The parser also builds stored-program blocks, which are only valid
+		// inside a stored program.
+		if kind == tree.StmtKindUndefined {
+			return moerr.NewParseError(ctx, "expected a standalone statement to prepare")
+		}
+		if kind.ExecLocation() == tree.EXEC_IN_FRONTEND {
+			return moerr.NewUnsupportedPS(ctx)
+		}
+		return nil
+	}
+}
 
 func getPreparePlan(ctx CompilerContext, stmt tree.Statement, planningInput *PlanningInput) (*Plan, *Query, error) {
 	if state, _ := ctx.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning {
@@ -37,6 +86,9 @@ func getPreparePlan(ctx CompilerContext, stmt tree.Statement, planningInput *Pla
 		default:
 			return nil, nil, moerr.NewNotSupported(ctx.GetContext(), "view schema planning requires SELECT or CTAS")
 		}
+	}
+	if err := CheckPrepareStatement(ctx.GetContext(), stmt); err != nil {
+		return nil, nil, err
 	}
 	if s, ok := stmt.(*tree.Insert); ok {
 		if _, ok := s.Rows.Select.(*tree.ValuesClause); ok {
@@ -504,6 +556,10 @@ func collectPrepareDdlSchemas(ctx CompilerContext, stmt tree.Statement, prepareP
 		addTableNames(ddl.Names)
 	case *tree.DropView:
 		addTableNames(ddl.Names)
+	case *tree.DropPropertyGraph:
+		tableNames = append(tableNames, ddl.Name)
+	case *tree.CreatePropertyGraph:
+		tableNames = append(tableNames, ddl.Name)
 	case *tree.DropSequence:
 		addTableNames(ddl.Names)
 	case *tree.AlterSequence:

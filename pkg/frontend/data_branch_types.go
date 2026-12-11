@@ -72,6 +72,8 @@ type branchHashmapDeallocator struct {
 
 var diffTempTableSeq uint64
 
+const dataBranchMergeSpillBuckets = 128
+
 const (
 	maxSqlBatchCnt   = objectio.BlockMaxRows * 10
 	maxSqlBatchSize  = mpool.MB * 32
@@ -326,6 +328,31 @@ func (m *branchMetaInfo) lcaProbeTableIDs(preservePickConflicts bool) (tarTableI
 	return tarTableID, baseTableID
 }
 
+// lcaStartFromVisibility uses an already opened physical ancestor to bound
+// its creation commit. A valid proof must precede both sides' probe and
+// collection bounds so substituting it preserves their change windows.
+func (m *branchMetaInfo) lcaStartFromVisibility(
+	tarSP, baseSP, tarAncestorSP, baseAncestorSP types.TS,
+) types.TS {
+	oldestProbe := m.lcaProbeSnapshot(tarSP, baseSP)
+	for _, visibleAt := range [...]types.TS{tarAncestorSP, baseAncestorSP} {
+		// A side without a fork clamps the other side's LCA history at
+		// its endpoint snapshot, even when its probe uses the other fork.
+		if visibleAt.IsEmpty() || visibleAt.GT(&oldestProbe) ||
+			visibleAt.GT(&tarSP) || visibleAt.GT(&baseSP) {
+			continue
+		}
+		// A physical ALTER transition can end the ancestor's collection
+		// window earlier than the first logical fork.
+		if (len(m.pathFromLCAToTarTS) > 1 && visibleAt.GT(&m.pathFromLCAToTarTS[1])) ||
+			(len(m.pathFromLCAToBaseTS) > 1 && visibleAt.GT(&m.pathFromLCAToBaseTS[1])) {
+			continue
+		}
+		return visibleAt
+	}
+	return types.TS{}
+}
+
 type tableStuff struct {
 	tarRel   engine.Relation
 	baseRel  engine.Relation
@@ -344,10 +371,11 @@ type tableStuff struct {
 	tarOperand  *branchOperand
 	baseOperand *branchOperand
 
-	lcaRel            engine.Relation
-	lcaRelSnapshot    types.TS // snapshot at which lcaRel was opened
-	lcaProbeTableId   uint64   // nonzero when the probe uses a different generation from lcaRel
-	lcaCTS            types.TS
+	lcaRel          engine.Relation
+	lcaRelSnapshot  types.TS // snapshot at which lcaRel was opened
+	lcaProbeTableId uint64   // nonzero when the probe uses a different generation from lcaRel
+	// lcaStart is a lower collection bound proven by visibility or creation.
+	lcaStart          types.TS
 	lcaHasZeroHistory bool
 
 	// A side crossing a truncate is collected as visible rows at its upper
@@ -545,6 +573,7 @@ type retBatchList struct {
 type compositeOption struct {
 	// onlineApply orders transaction probes and retry-capable MERGE/PICK writes.
 	onlineApply           bool
+	merge                 bool
 	conflictOpt           *tree.ConflictOpt
 	outputSQL             bool
 	expandUpdate          bool

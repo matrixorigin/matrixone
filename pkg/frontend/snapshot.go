@@ -1143,6 +1143,12 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
+	if stmt.Level == tree.RESTORELEVELACCOUNT || (stmt.Level == tree.RESTORELEVELDATABASE && databaseRecreated) {
+		if err = restorePropertyGraphs(ctx, bh, snapshot.ts, restoreAccount, toAccountId, dbName); err != nil {
+			return stats, err
+		}
+	}
+
 	if len(viewMap) > 0 {
 		var sortedView []string
 		if source != nil {
@@ -2104,6 +2110,11 @@ func canSkipRestoreViewError(err error) bool {
 	if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) || moerr.IsMoErrCode(err, moerr.ErrBadDB) {
 		return true
 	}
+	// A clone of information_schema cannot own the views whose table function
+	// is private to information_schema; it is created without them.
+	if plan.IsPrivateMetadataFunctionError(err) {
+		return true
+	}
 
 	errMsg := strings.ToLower(err.Error())
 	if strings.Contains(errMsg, "no such table") || strings.Contains(errMsg, "unknown database") {
@@ -2776,6 +2787,8 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 			quoteSQLStringLiteral(`\`),
 		)
 	}
+	// A property graph has no data to clone; restorePropertyGraphs replays it.
+	whereClause += fmt.Sprintf(" and relkind != %s", quoteSQLStringLiteral(catalog.SystemGraphRel))
 	if len(tblName) > 0 {
 		whereClause += fmt.Sprintf(" and relname = %s", quoteSQLStringLiteral(tblName))
 	}
@@ -4083,6 +4096,10 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 			fkTableMap); err != nil {
 			return err
 		}
+	}
+
+	if err = restorePropertyGraphs(ctx, bh, snapshotTs, uint32(fromAccount), uint32(toAccountId), ""); err != nil {
+		return err
 	}
 
 	if len(viewMap) > 0 {

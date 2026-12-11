@@ -1704,6 +1704,13 @@ func handleCloneDatabaseWithSource(
 	}
 	applyCloneDatabaseOmissionSet(&source, omissions, lowerCaseTableNames)
 
+	// Graphs bind the cloned tables and must exist before views that query them.
+	if err = replayPropertyGraphs(ctx1, bh, source.toAccountId, source.graphs, func(string) string {
+		return stmt.DstDatabase.String()
+	}); err != nil {
+		return
+	}
+
 	if len(source.viewMap) != 0 {
 		viewSnapshot := prepareCloneViewSnapshot(source.snapshot, restoreSnapshotTS)
 		fromAccount := source.opAccountId

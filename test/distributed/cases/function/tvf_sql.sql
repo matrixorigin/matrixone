@@ -5,6 +5,12 @@
 drop database if exists sql_tvf_test;
 create database sql_tvf_test;
 use sql_tvf_test;
+-- TIMESTAMP text crosses the loopback connection, whose session uses the
+-- server's default time zone (SYSTEM); this session must use the same zone for
+-- the text to name the same instant. An earlier case file may have left
+-- another zone set on this connection.
+set @tvf_sql_saved_tz = @@time_zone;
+set time_zone = 'SYSTEM';
 create table t(id int, name varchar(50), score int);
 insert into t values (1,'alice',90),(2,'bob',NULL),(3,'carol',75),(4,'d,e',60),(5,'q"x',NULL);
 
@@ -78,3 +84,4 @@ create table bad_col2 (id int, __mo_filepath varchar(10));
 -- leave the shared session clean for later case files.
 select sql_tvf_disconnect(@h);
 drop database sql_tvf_test;
+set time_zone = @tvf_sql_saved_tz;

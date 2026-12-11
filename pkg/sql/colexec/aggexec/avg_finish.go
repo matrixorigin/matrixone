@@ -183,7 +183,10 @@ func avgFromSumRows[S, R any](
 		// A failure leaves some rows finished; the caller frees the vector.
 		for i, sum := range sumValues {
 			if counts[i] == 0 {
-				sums.GetNulls().Add(uint64(i))
+				// Growing the NULL bitmap can be refused by the pool.
+				if err := sums.TrySetNull(uint64(i)); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			var err error
@@ -203,7 +206,10 @@ func avgFromSumRows[S, R any](
 	values := vector.MustFixedColNoTypeCheck[R](result)
 	for i, sum := range sumValues {
 		if counts[i] == 0 {
-			result.GetNulls().Add(uint64(i))
+			if err := result.TrySetNull(uint64(i)); err != nil {
+				result.Free(mp)
+				return nil, err
+			}
 			continue
 		}
 		var err error

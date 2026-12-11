@@ -175,6 +175,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	require.Error(t, err, "one surviving data voter must not commit")
 	waitForRecoveryPeers(t, ctx, []*Service{a, c})
 	readMembership(c, 0, members)
+	readMembership(a, 0, members)
 	waitForRecovery(t, ctx, "reopened HAKeeper client", 10*time.Second, time.Second, func(attempt context.Context) bool {
 		var err error
 		c.haClient, err = NewLogHAKeeperClient(attempt, c.ID(), clientConfig)

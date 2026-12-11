@@ -1796,10 +1796,7 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		case plan.ForeignKeyDef_SET_NULL:
 			col := childTableDef.Cols[childPos]
 			if col.Default != nil && !col.Default.NullAbility {
-				return moerr.NewConstraintViolation(
-					builder.GetContext(),
-					fmt.Sprintf("Column '%s' cannot be null", col.Name),
-				)
+				return moerr.NewBadNullError(builder.GetContext(), col.Name)
 			}
 			newChildExprs[childPos] = &plan.Expr{
 				Typ:  col.Typ,

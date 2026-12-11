@@ -825,6 +825,23 @@ func subscriptionMetadataTestTableList(count int) string {
 	return tables.String()
 }
 
+// The table-scoped SHOW used by guarded CDC key admission/replay must
+// resolve local index metadata without enumerating unrelated subscriptions.
+func TestLocalShowIndexDoesNotEnumerateUnrelatedSubscriptions(t *testing.T) {
+	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
+	ctx.metadata = subscriptionMetadataTestSet(maxSubscriptionStatisticsPublisherBranches + 1)
+	_, err := runOneStmt(optimizer, t, "select index_name from information_schema.statistics where table_schema = 'tpch' and table_name = 'nation'")
+	require.ErrorContains(t, err, "publisher expansion exceeds planning budget")
+	require.Equal(t, 1, ctx.metadataCalls)
+	ctx.metadataCalls = 0
+	queryPlan, err := runOneStmt(optimizer, t, "show index from tpch.nation")
+	require.NoError(t, err)
+	require.NotNil(t, queryPlan.GetQuery())
+	require.Zero(t, ctx.metadataCalls, "local SHOW must never enumerate visible subscription branches")
+	require.Zero(t, ctx.publisherBindCount)
+	require.Nil(t, ctx.GetQueryingSubscription())
+}
+
 func TestSubscriptionStatisticsRejectsPublisherExpansionOverBudget(t *testing.T) {
 	t.Run("single occurrence", func(t *testing.T) {
 		_, ctx := newSubscriptionMetadataTestOptimizer(t)

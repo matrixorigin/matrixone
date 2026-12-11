@@ -3099,7 +3099,7 @@ func TestDeleteMarkedReadDoesNotEvictMemory(t *testing.T) {
 			if marked {
 				holdDeleteInStorage(t, fs, "object")
 			}
-			v := &IOVector{FilePath: "object", Policy: SkipAllCache | MemoryCacheNoEvict,
+			v := &IOVector{FilePath: "object", Policy: SkipAllCache,
 				Entries: []IOEntry{{Size: size, ToCacheData: copyToCacheData}}}
 			defer v.Release()
 			require.NoError(t, fs.Read(ctx, v))
@@ -3495,13 +3495,19 @@ type heldReleaseData struct {
 }
 
 func (d *heldReleaseData) Capacity() int64 {
-	close(d.updateEntered)
-	<-d.updateRelease
+	if d.updateEntered != nil {
+		close(d.updateEntered)
+		<-d.updateRelease
+	}
 	return d.DataOwnership.Capacity()
 }
 
-func (d *heldReleaseData) CommitCacheReservation() {
-	d.reservation.CommitCacheReservation()
+func (d *heldReleaseData) CacheReservationBytes() int64 {
+	return d.reservation.CacheReservationBytes()
+}
+
+func (d *heldReleaseData) ClaimCacheReservation() int64 {
+	return d.reservation.ClaimCacheReservation()
 }
 
 func (d *heldReleaseData) Release() {
@@ -3525,21 +3531,25 @@ func TestDeleteDecodeErrorCleanupHoldsCompletion(t *testing.T) {
 			allowSet := sync.OnceFunc(func() { close(updateBlocked) })
 			releaseEntered, releaseBlocked := make(chan struct{}), make(chan struct{})
 			allowCleanup := sync.OnceFunc(func() { close(releaseBlocked) })
-			v := &IOVector{FilePath: "object", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 3,
+			v := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3,
 				ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 					allocated := a.AllocateCacheData(ctx, len(data))
 					owned := allocated.(fscache.DataOwnership)
 					copy(owned.Bytes(), data)
+					// The decode holds here while the delete arrives and the read is
+					// canceled; the canceled decode then releases its result.
+					close(updateEntered)
+					<-updateBlocked
 					return &heldReleaseData{DataOwnership: owned, reservation: allocated.(fscache.DataCacheReservation),
-						updateEntered: updateEntered, updateRelease: updateBlocked, releaseEntered: releaseEntered, releaseBlocked: releaseBlocked}, nil
+						releaseEntered: releaseEntered, releaseBlocked: releaseBlocked}, nil
 				},
 			}}}
 			done, finished := make(chan error, 1), make(chan struct{})
 			go func() { done <- fs.DecodeFromBytes(ctx, v, []byte("abc")); close(finished) }()
 			t.Cleanup(func() { allowSet(); allowCleanup(); <-finished })
-			waitClosed(t, updateEntered, "memory update")
+			waitClosed(t, updateEntered, "decode")
 			require.NoError(t, fs.Delete(context.Background(), "object"))
-			require.True(t, fs.ghosts.exist("object"), "the blocked update is part of the read")
+			require.True(t, fs.ghosts.exist("object"), "the blocked decode is part of the read")
 			cancel()
 			allowSet()
 			waitClosed(t, releaseEntered, "error cleanup")
@@ -3649,7 +3659,7 @@ func TestDeleteMarkedDecodeAllocatesOutsideCache(t *testing.T) {
 	for _, policy := range []struct {
 		name string
 		bits Policy
-	}{{"no_evict", MemoryCacheNoEvict}, {"skip_memory", SkipMemoryCache}} {
+	}{{"skip_memory", SkipMemoryCache}} {
 		for _, marked := range []bool{false, true} {
 			name := policy.name + "/control_unmarked"
 			if marked {
