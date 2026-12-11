@@ -546,10 +546,12 @@ func TestFulltext2MergeAndISCPConcurrency(t *testing.T) {
 			client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 				// Seed the defaults of an optimistic SI CN. The consumer must
 				// override them before the transaction sees any writes.
-				defaults := []client.TxnOption{
+				defaults := make([]client.TxnOption, 0, 2+len(opts))
+				defaults = append(defaults,
 					client.WithTxnMode(txn.TxnMode_Optimistic),
 					client.WithTxnIsolation(txn.TxnIsolation_SI),
-				}
+				)
+				options := append(defaults, opts...)
 				err = sqlexec.RunTxnWithSqlContext(ctx, eng, tc, cnUUID, accountID, duration, resolveVars, cbdata,
 					func(sqlproc *sqlexec.SqlProcess, data any) error {
 						txnOp := sqlproc.SqlCtx.Txn()
@@ -565,7 +567,7 @@ func TestFulltext2MergeAndISCPConcurrency(t *testing.T) {
 							preCommit()
 						}
 						return nil
-					}, append(defaults, opts...)...)
+					}, options...)
 			})
 			if err != nil {
 				coord.rollback(tx)
