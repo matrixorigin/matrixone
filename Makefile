@@ -608,7 +608,7 @@ endif
 UT_PARALLEL ?= 1
 # Compile/test task and heavy-link budgets are independent. The runner falls
 # back to three tasks if kernel link admission is unavailable.
-UT_LIGHT_PARALLEL ?= 6
+UT_LIGHT_PARALLEL ?= 8
 UT_LINK_PARALLEL ?= 3
 UT_SHARD ?= all
 # Optional root-cost profile for deterministic batching. Missing files keep
