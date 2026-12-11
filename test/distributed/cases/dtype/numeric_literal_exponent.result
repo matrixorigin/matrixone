@@ -23,10 +23,10 @@ SQL parser error: You have an error in your SQL syntax; check the manual that co
 prepare numeric_signed_exponent_invalid from 'select 1.5e+';
 You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 12 near " 1.5e+";
 select 1.e5, 1.5e+2, .5E-2;
-➤ 1.e5[8,54,0]  ¦  1.5e+2[8,54,0]  ¦  .5e-2[8,54,0]  𝄀
+➤ 1.e5[8,53,31]  ¦  1.5e+2[8,53,31]  ¦  .5e-2[8,53,31]  𝄀
 100000.0  ¦  150.0  ¦  0.005
 select 1e+2, .1e-2;
-➤ 1e+2[8,54,0]  ¦  .1e-2[8,54,0]  𝄀
+➤ 1e+2[8,53,31]  ¦  .1e-2[8,53,31]  𝄀
 100.0  ¦  0.001
 select 1.5 e;
 ➤ e[3,2,1]  𝄀
@@ -41,5 +41,5 @@ select 1.5foo;
 ➤ foo[3,2,1]  𝄀
 1.5
 select 1.5e1foo;
-➤ foo[8,54,0]  𝄀
+➤ foo[8,53,31]  𝄀
 15.0
