@@ -16,12 +16,12 @@ package readutil
 
 import (
 	"context"
-	"errors"
 	"math"
 	"sort"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -47,7 +47,7 @@ func floatZoneMapUnknown(zm index.ZM) bool {
 
 type FastFilterOp func(*objectio.ObjectStats) (bool, error)
 
-var errMetadataCacheMiss = errors.New("object metadata cache miss")
+var errMetadataCacheMiss = moerr.NewInternalErrorNoCtx("object metadata cache miss")
 
 // LoadOp loads metadata for an object. In cache-only mode it must avoid I/O
 // and return errMetadataCacheMiss with any components already loaded. Normal
