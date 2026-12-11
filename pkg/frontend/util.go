@@ -2443,6 +2443,8 @@ type UserInput struct {
 	// a leading hint. Nested ANALYZE queries use it to enable hint decoding
 	// without injecting the same rules a second time.
 	rewritePolicyMaterialized bool
+	// nativePrepare identifies the synthetic PREPARE wrapper used for a wire request.
+	nativePrepare bool
 	// Trusted derived SQL is part of its parent statement authorization.
 	sameStatementAuthorization bool
 	preparePlan                *plan.Plan // binary protocol execute
