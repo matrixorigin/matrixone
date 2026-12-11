@@ -6499,6 +6499,10 @@ func (builder *QueryBuilder) bindCte(
 	var stmts []tree.SelectStatement
 	var distinct bool
 	if cteRef.declaredRecursive {
+		// LIMIT hoisting belongs to this binding. Other query blocks can bind
+		// the same declaration again, so never write the bound into its AST.
+		localSelect := *s
+		s = &localSelect
 		left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
 		if err != nil {
 			return 0, err
@@ -13406,23 +13410,32 @@ func (builder *QueryBuilder) splitRecursiveMemberWithMode(
 
 // hoistRecursiveMemberLimit moves a parenthesized recursive member's
 // LIMIT/OFFSET to the CTE result window instead of applying it per iteration.
+// Copy the wrappers so their other query-block clauses still reach bindSelect
+// and the original member remains reusable by a later CTE binding.
 func (builder *QueryBuilder) hoistRecursiveMemberLimit(
 	stmt tree.SelectStatement,
 	cteLimit **tree.Limit,
 ) (tree.SelectStatement, error) {
-	for {
-		paren, ok := stmt.(*tree.ParenSelect)
-		if !ok {
-			return stmt, nil
-		}
-		if paren.Select.Limit != nil {
-			if *cteLimit != nil {
-				return nil, moerr.NewSyntaxError(builder.GetContext(), "multiple LIMIT clauses not allowed")
-			}
-			*cteLimit = paren.Select.Limit
-		}
-		stmt = paren.Select.Select
+	paren, ok := stmt.(*tree.ParenSelect)
+	if !ok {
+		return stmt, nil
 	}
+	if paren.Select.Limit != nil {
+		if *cteLimit != nil {
+			return nil, moerr.NewSyntaxError(builder.GetContext(), "multiple LIMIT clauses not allowed")
+		}
+		*cteLimit = paren.Select.Limit
+	}
+	member, err := builder.hoistRecursiveMemberLimit(paren.Select.Select, cteLimit)
+	if err != nil {
+		return nil, err
+	}
+	localSelect := *paren.Select
+	localSelect.Select = member
+	localSelect.Limit = nil
+	localParen := *paren
+	localParen.Select = &localSelect
+	return &localParen, nil
 }
 
 func (builder *QueryBuilder) checkRecursiveCTE(
