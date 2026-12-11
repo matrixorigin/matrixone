@@ -303,6 +303,50 @@ func TestFilterObjectsCancelsPeerMetadataLoadsOnError(t *testing.T) {
 	require.Zero(t, blocks.Len())
 }
 
+func TestFilterObjectsContainsMetadataLoadPanic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	objects := []objectio.ObjectStats{filterTestObject(t, 1), filterTestObject(t, 2), filterTestObject(t, 3)}
+	peerStarted := make(chan struct{})
+	peerExited := make(chan error, 1)
+	load := func(ctx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		id := stats.ObjectName().ObjectId()[0]
+		if cacheOnly {
+			if id == 3 {
+				return nil, nil, nil
+			}
+			return nil, nil, errMetadataCacheMiss
+		}
+		if id == 1 {
+			select {
+			case <-peerStarted:
+				panic("metadata loader panic")
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		close(peerStarted)
+		<-ctx.Done()
+		peerExited <- ctx.Err()
+		return nil, nil, ctx.Err()
+	}
+
+	var blocks objectio.BlockInfoSlice
+	_, _, _, _, _, _, _, _, err := FilterObjects(
+		ctx, engine.RangesParam{}, nil, load, nil, nil, nil,
+		nil, nil, objects, &blocks, false, nil, nil,
+	)
+	require.ErrorContains(t, err, "metadata loader panic")
+	require.NoError(t, ctx.Err())
+	select {
+	case err := <-peerExited:
+		require.ErrorIs(t, err, context.Canceled)
+	default:
+		t.Fatal("FilterObjects returned before its peer load exited")
+	}
+	require.Zero(t, blocks.Len())
+}
+
 func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 	customCause := errors.New("parent query canceled with custom cause")
 

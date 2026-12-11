@@ -276,6 +276,16 @@ func FilterObjects(
 			var errMu sync.Mutex
 			var firstStorageErr error
 			var firstCancelErr error
+			loadMiss := func(item *pendingObject) (err error) {
+				// Query recovery cannot catch a panic in a metadata worker.
+				defer func() {
+					if failure := recover(); failure != nil {
+						err = moerr.ConvertPanicError(batchCtx, failure)
+					}
+				}()
+				item.meta, item.bf, err = loadOp(batchCtx, &item.stats, item.meta, item.bf, false)
+				return err
+			}
 			for i := range pending {
 				item := &pending[i]
 				if !item.miss {
@@ -284,9 +294,7 @@ func FilterObjects(
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					var loadErr error
-					item.meta, item.bf, loadErr = loadOp(batchCtx, &item.stats, item.meta, item.bf, false)
-					if loadErr != nil {
+					if loadErr := loadMiss(item); loadErr != nil {
 						errMu.Lock()
 						if isContextOnlyErr(loadErr, context.Cause(ctx), context.Cause(batchCtx)) {
 							if firstCancelErr == nil {
