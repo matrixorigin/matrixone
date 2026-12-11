@@ -699,6 +699,7 @@ func GetTxn(
 	cnEngine engine.Engine,
 	cnTxnClient client.TxnClient,
 	info string,
+	opts ...client.TxnOption,
 ) (client.TxnOperator, error) {
 	nowTs := cnEngine.LatestLogtailAppliedTime()
 	createByOpt := client.WithTxnCreateBy(
@@ -706,7 +707,7 @@ func GetTxn(
 		"",
 		info,
 		0)
-	op, err := cnTxnClient.New(ctx, nowTs, createByOpt)
+	op, err := cnTxnClient.New(ctx, nowTs, append(opts, createByOpt)...)
 	if err != nil {
 		return nil, err
 	}
@@ -726,13 +727,15 @@ func RunTxnWithSqlContext(ctx context.Context,
 	duration time.Duration,
 	resolveVariableFunc func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error),
 	cbdata any,
-	f func(sqlproc *SqlProcess, data any) error) (err error) {
+	f func(sqlproc *SqlProcess, data any) error,
+	opts ...client.TxnOption,
+) error {
 
 	newctx := context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 	newctx, cancel := context.WithTimeout(newctx, duration)
 	defer cancel()
 
-	txnOp, err := GetTxn(newctx, cnEngine, cnTxnClient, "runTxnWithSqlContext")
+	txnOp, err := GetTxn(newctx, cnEngine, cnTxnClient, "runTxnWithSqlContext", opts...)
 	if err != nil {
 		return err
 	}

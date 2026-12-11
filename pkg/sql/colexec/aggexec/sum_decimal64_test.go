@@ -16,6 +16,7 @@ package aggexec
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -94,7 +95,11 @@ func TestSumDecimal64MatchesFastExec(t *testing.T) {
 						continue
 					}
 					for _, tc := range unmatchedOffsets {
-						checkSumDecimal64(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						name := fmt.Sprintf("%s/groups=%d/rows=%d/%s/unmatched=%t/offset=%d", mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						t.Run(name, func(t *testing.T) {
+							t.Parallel()
+							checkSumDecimal64(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						})
 					}
 				}
 			}

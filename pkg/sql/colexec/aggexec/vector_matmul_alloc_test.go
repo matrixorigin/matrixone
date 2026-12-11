@@ -114,13 +114,17 @@ func vmParseBoundCoversParse(t *testing.T, nq, dim int) {
 			if name == "vecblock-json" && nq > 1 {
 				continue
 			}
-			// other goroutines can only add to the process's allocation; take the least of
-			// several runs. Each is cold: sync.Pool keeps a victim cache through one garbage
-			// collection, so collect once more than vmGoAlloc does to empty sonic's pools.
+			// Other goroutines can only add allocations. Retry a failing measurement;
+			// one passing sample already establishes the bound. Each is cold: sync.Pool
+			// keeps a victim cache through one garbage collection, so collect once more
+			// than vmGoAlloc does to empty sonic's pools.
 			alloc := uint64(math.MaxUint64)
 			for range 5 {
 				runtime.GC()
 				alloc = min(alloc, vmGoAlloc(func() { _, _ = parseVectorMatmulConfig(raw, typ) }))
+				if alloc <= bound {
+					break
+				}
 			}
 			require.LessOrEqual(t, alloc, bound, msg)
 		}

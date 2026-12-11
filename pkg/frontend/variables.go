@@ -36,6 +36,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // defaultLockWaitTimeoutSeconds is the transitional frontend fallback. Long
@@ -1439,14 +1440,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Default:           "utf8mb4",
 	},
 
-	"cl_host": {
-		Name:              "cl_host",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("cl_host"),
-		Default:           "CGO",
-	},
 	"cl_runtime": {
 		Name:              "cl_runtime",
 		Scope:             ScopeBoth,
@@ -3943,6 +3936,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType(enableExplainScheduling),
+		Default:           int64(0),
+	},
+	process.EnableHugePagesVariable: {
+		Name:              process.EnableHugePagesVariable,
+		Scope:             ScopeSession,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableBoolType(process.EnableHugePagesVariable),
 		Default:           int64(0),
 	},
 	queryMaxWorkers: {

@@ -6307,7 +6307,8 @@ func exprHasCoordinatorSessionFunction(expr *plan.Expr) bool {
 		}
 		if e.F.Func != nil {
 			fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
-			if fid == function.FOUND_ROWS || fid == function.MO_ASSERT_SNAPSHOT_AFTER {
+			switch fid {
+			case function.FOUND_ROWS, function.MO_ASSERT_SNAPSHOT_AFTER, function.MO_LOGTAIL_APPLIED_TIME:
 				return true
 			}
 		}

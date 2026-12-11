@@ -820,8 +820,8 @@ func TestNewHnswModelForBuild(t *testing.T) {
 	require.True(t, found)
 }
 
-// SearchWithMembership keeps only the keys of a C membership: a CRoaring bitmap (keys one
-// in 100 apart) and a C sorted64 (keys one in 2^32 apart).
+// SearchWithMembership keeps only the keys of a native membership: a sorted64 of keys
+// one in 100 apart (too sparse for a cbitmap) and one of keys one in 2^32 apart.
 func TestSearchWithCMembership(t *testing.T) {
 	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(3)}
 	cfg.Usearch.Metric = usearch.L2sq
@@ -843,13 +843,13 @@ func TestSearchWithCMembership(t *testing.T) {
 		return f
 	}
 
-	var roaringKeys []int64
+	var sparseKeys []int64
 	for i := int64(500); i < 2000; i += 1 {
-		roaringKeys = append(roaringKeys, i*100)
+		sparseKeys = append(sparseKeys, i*100)
 	}
-	roaring := build(roaringKeys)
+	roaring := build(sparseKeys)
 	defer roaring.Free()
-	require.Equal(t, docfilter.TagCRoaring, roaring.(docfilter.CFilter).CKind())
+	require.Equal(t, docfilter.TagSorted64, roaring.(docfilter.CFilter).CKind())
 	keys, _, err := idx.SearchWithMembership([]float32{0, 0, 0}, 5, roaring, false)
 	require.NoError(t, err)
 	require.Len(t, keys, 5)
@@ -898,19 +898,19 @@ func TestSearchWithCMembershipExact(t *testing.T) {
 		vectors[i*5] = random()
 		sample = append(sample, vectors[i*5])
 	}
-	var roaringKeys []int64
+	var sparseKeys []int64
 	for i := int64(0); i < count; i += 3 {
-		roaringKeys = append(roaringKeys, i*5)
+		sparseKeys = append(sparseKeys, i*5)
 	}
 	for j := int64(0); j < 3000; j++ {
-		roaringKeys = append(roaringKeys, 1<<20+j*100)
+		sparseKeys = append(sparseKeys, 1<<20+j*100)
 	}
 	memberships := []struct {
 		keys []int64
 		kind byte
 	}{
 		{stride64(0, count*5, 2), docfilter.TagCbitmap},
-		{roaringKeys, docfilter.TagCRoaring},
+		{sparseKeys, docfilter.TagSorted64},
 		{[]int64{0, 5, 50, 55, 1995, 1 << 40}, docfilter.TagSorted64},
 	}
 

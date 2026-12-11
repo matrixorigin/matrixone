@@ -522,7 +522,7 @@ func (hashBuild *HashBuild) membershipReplacesHashMap() bool {
 }
 
 // handleMembershipRuntimeFilter publishes one membership filter of the build keys:
-// an exact set (cbitmap, CRoaring, sorted64 or paged bitmap) for integer keys, a bloom filter for an
+// an exact set (cbitmap, sorted64 or paged bitmap) for integer keys, a bloom filter for an
 // optional filter on other keys. Empty keys publish DROP; spill, composite keys, missing
 // key state and an optional filter memory admission refuses publish PASS.
 func (hashBuild *HashBuild) handleMembershipRuntimeFilter(proc *process.Process, msg *message.RuntimeFilterMessage, spec *plan.RuntimeFilterSpec) error {

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -59,8 +60,7 @@ func generateTestVector(dimensions uint) []float32 {
 }
 
 // buildMembership builds the C membership of a set of int64 keys (the doc_id PK type
-// usearch keys map to), as hnsw does: a dense cbitmap, else the smaller of CRoaring and
-// a C sorted64.
+// usearch keys map to), as hnsw does: a dense cbitmap, else a sorted64.
 func buildMembership(t *testing.T, mp *mpool.MPool, keys []int64) docfilter.MembershipFilter {
 	v := vector.NewVec(types.T_int64.ToType(), mp)
 	defer v.Free(mp)
@@ -98,9 +98,12 @@ func buildBloomMembership(t *testing.T, mp *mpool.MPool, keys []uint64) docfilte
 		binary.LittleEndian.PutUint64(b, k)
 		require.NoError(t, vector.AppendBytes(v, b, false, mp))
 	}
-	payload, err := docfilter.Build(v)
+	// A fixed seed and a wide filter keep a key that was not added from testing present.
+	bf := bloomfilter.NewCBloomFilterWithSeed(1<<16, 3, 0x9e3779b97f4a7c15)
+	defer bf.Free()
+	bf.AddVector(v)
+	payload, err := bf.MarshalWithPrefix(docfilter.TagBloom)
 	require.NoError(t, err)
-	require.Equal(t, docfilter.TagBloom, payload[0])
 	f, err := docfilter.New(payload)
 	require.NoError(t, err)
 	return f
@@ -144,7 +147,7 @@ func TestFilteredSearchMembership(t *testing.T) {
 	require.NotContains(t, keys2, foundkey)
 	f2.Free()
 
-	// C sorted64 (one key per CRoaring container): includes the key.
+	// sorted64 (keys far apart): includes the key.
 	f3 := buildMembership(t, mp, []int64{100, 100 + 1<<32, 100 + 2<<32})
 	require.Equal(t, docfilter.TagSorted64, f3.(docfilter.CFilter).CKind())
 	keys3, _, err := FilteredSearchUnsafeWithMembership(index, unsafe.Pointer(&vec[0]), limit, f3, false)
@@ -152,13 +155,13 @@ func TestFilteredSearchMembership(t *testing.T) {
 	require.Contains(t, keys3, foundkey)
 	f3.Free()
 
-	// CRoaring (moderately sparse keys): includes the key.
+	// moderately sparse keys, too wide for a cbitmap: a sorted64 that includes the key.
 	sparse := []int64{100}
 	for i := int64(1); i < 2000; i++ {
 		sparse = append(sparse, 100+i*100)
 	}
 	f4 := buildMembership(t, mp, sparse)
-	require.Equal(t, docfilter.TagCRoaring, f4.(docfilter.CFilter).CKind())
+	require.Equal(t, docfilter.TagSorted64, f4.(docfilter.CFilter).CKind())
 	keys4, _, err := FilteredSearchUnsafeWithMembership(index, unsafe.Pointer(&vec[0]), limit, f4, false)
 	require.NoError(t, err)
 	require.Contains(t, keys4, foundkey)
@@ -218,7 +221,7 @@ func TestFilteredSearchMembershipRejectsGoSorted64(t *testing.T) {
 	goSorted64, err := docfilter.NewSorted64Filter(payload)
 	require.NoError(t, err)
 	_, _, err = FilteredSearchUnsafeWithMembership(index, unsafe.Pointer(&vec[0]), 10, goSorted64, false)
-	require.ErrorContains(t, err, "is not built in C memory")
+	require.ErrorContains(t, err, "is not built in native memory")
 	goSorted64.Free()
 }
 
@@ -294,7 +297,7 @@ func TestFilteredSearchMembershipExact(t *testing.T) {
 	for _, members := range [][]int64{
 		stride(0, count, 7),           // cbitmap
 		{3, 3 + 1<<32, 1500, 2 << 32}, // sorted64
-		sparseKeys(count),             // croaring
+		sparseKeys(count),             // sorted64, many keys
 	} {
 		f := buildMembership(t, mp, members)
 		for q := 0; q < count; q += 199 {
@@ -329,8 +332,7 @@ func stride(from, to, step int64) []int64 {
 	return keys
 }
 
-// sparseKeys returns keys spread thinly enough over [0, count*100) to build a CRoaring
-// membership.
+// sparseKeys returns keys spread too thinly over [0, count*100) for a cbitmap.
 func sparseKeys(count int64) []int64 {
 	var keys []int64
 	for k := int64(0); k < count*100; k += 100 {
@@ -393,7 +395,7 @@ func requireSameExact(t *testing.T, keys, scanKeys []usearch.Key, dists, scanDis
 	}
 }
 
-// An exact search with a cbitmap, CRoaring or sorted64 membership measures the members
+// An exact search with a cbitmap or sorted64 membership measures the members
 // the index holds and equals the exact scan of every indexed key, for every scalar kind
 // and metric, with absent, removed, re-added and free-slot keys in the membership.
 func TestExactSearchByKeysMatchesScan(t *testing.T) {
@@ -402,12 +404,12 @@ func TestExactSearchByKeysMatchesScan(t *testing.T) {
 	mp := mpool.MustNewZero()
 	rnd := rand.New(rand.NewSource(7))
 
-	var roaringKeys []int64
+	var sparseKeys []int64
 	for i := int64(0); i < count; i += 7 {
-		roaringKeys = append(roaringKeys, i*3)
+		sparseKeys = append(sparseKeys, i*3)
 	}
 	for j := int64(0); j < 2000; j++ {
-		roaringKeys = append(roaringKeys, 1<<20+j*100)
+		sparseKeys = append(sparseKeys, 1<<20+j*100)
 	}
 	paged := stride(0, count*3+100, 2)
 	for j := int64(0); j < 10000; j++ {
@@ -420,7 +422,7 @@ func TestExactSearchByKeysMatchesScan(t *testing.T) {
 	}{
 		{"paged bitmap", paged, docfilter.TagPagedBitmap},
 		{"cbitmap", stride(0, count*3+100, 2), docfilter.TagCbitmap},
-		{"croaring", roaringKeys, docfilter.TagCRoaring},
+		{"sparse", sparseKeys, docfilter.TagSorted64},
 		{"sorted64", []int64{-1, 0, 3, 30, 33, 597 * 3, 1 << 40, 2 << 40}, docfilter.TagSorted64},
 		{"absent only", []int64{1, 2, 4, 5}, docfilter.TagCbitmap},
 		{"empty", nil, 0},

@@ -169,71 +169,74 @@ func TestGetReleasesAdmissionOnPanic(t *testing.T) {
 // the capacity, and the values in flight, and within the capacity once they have returned;
 // every value given to the cache is released once it has left it.
 func TestUsedStaysWithinCapacity(t *testing.T) {
-	var misuse atomic.Int32
 	const goroutines, maxSize = 8, 256
 	for _, capacity := range []int64{1, 4 << 10, 64 << 10} {
-		c := newCache(capacity)
-		ceiling := capacity + capacity/16 + goroutines*min(capacity, maxSize)
-		var over atomic.Int64
-		stop := make(chan struct{})
-		sampled := make(chan struct{})
-		go func() {
-			defer close(sampled)
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				if u := c.Used(); u > ceiling {
-					over.Store(u)
-				}
-			}
-		}()
-		var wg sync.WaitGroup
-		values := make([][]*value, goroutines)
-		for g := 0; g < goroutines; g++ {
-			wg.Add(1)
-			go func(g int) {
-				defer wg.Done()
-				r := rand.New(rand.NewSource(int64(g)))
-				for i := 0; i < 5000; i++ {
-					k := r.Intn(512)
-					switch r.Intn(8) {
-					case 0:
-						c.Delete(k)
-					case 1, 2:
-						if v, _, ok, _ := c.Get(k, nil); ok {
-							v.Release()
-						}
-					case 3:
-						v := newValue(k, &misuse)
-						c.Replace(k, v, int64(1+r.Intn(int(min(capacity, maxSize)))))
-						v.Release()
-						values[g] = append(values[g], v)
+		t.Run(fmt.Sprintf("capacity=%d", capacity), func(t *testing.T) {
+			t.Parallel()
+			var misuse atomic.Int32
+			c := newCache(capacity)
+			ceiling := capacity + capacity/16 + goroutines*min(capacity, maxSize)
+			var over atomic.Int64
+			stop := make(chan struct{})
+			sampled := make(chan struct{})
+			go func() {
+				defer close(sampled)
+				for {
+					select {
+					case <-stop:
+						return
 					default:
-						v := newValue(k, &misuse)
-						c.Set(k, v, int64(1+r.Intn(int(min(capacity, maxSize)))))
-						v.Release()
-						values[g] = append(values[g], v)
+					}
+					if u := c.Used(); u > ceiling {
+						over.Store(u)
 					}
 				}
-			}(g)
-		}
-		wg.Wait()
-		close(stop)
-		<-sampled
-		require.Zero(t, over.Load(), "capacity %d", capacity)
-		require.LessOrEqual(t, c.Used(), capacity)
-		c.EvictTo(context.Background(), 0)
-		require.Zero(t, c.Used())
-		for _, vs := range values {
-			for _, v := range vs {
-				require.Zero(t, v.refs.Load())
+			}()
+			var wg sync.WaitGroup
+			values := make([][]*value, goroutines)
+			for g := 0; g < goroutines; g++ {
+				wg.Add(1)
+				go func(g int) {
+					defer wg.Done()
+					r := rand.New(rand.NewSource(int64(g)))
+					for i := 0; i < 5000; i++ {
+						k := r.Intn(512)
+						switch r.Intn(8) {
+						case 0:
+							c.Delete(k)
+						case 1, 2:
+							if v, _, ok, _ := c.Get(k, nil); ok {
+								v.Release()
+							}
+						case 3:
+							v := newValue(k, &misuse)
+							c.Replace(k, v, int64(1+r.Intn(int(min(capacity, maxSize)))))
+							v.Release()
+							values[g] = append(values[g], v)
+						default:
+							v := newValue(k, &misuse)
+							c.Set(k, v, int64(1+r.Intn(int(min(capacity, maxSize)))))
+							v.Release()
+							values[g] = append(values[g], v)
+						}
+					}
+				}(g)
 			}
-		}
+			wg.Wait()
+			close(stop)
+			<-sampled
+			require.Zero(t, over.Load(), "capacity %d", capacity)
+			require.LessOrEqual(t, c.Used(), capacity)
+			c.EvictTo(context.Background(), 0)
+			require.Zero(t, c.Used())
+			for _, vs := range values {
+				for _, v := range vs {
+					require.Zero(t, v.refs.Load())
+				}
+			}
+			require.Zero(t, misuse.Load())
+		})
 	}
-	require.Zero(t, misuse.Load())
 }
 
 // An entry pushed again after leaving its queue is popped once, at its new place: its old slot
@@ -241,7 +244,7 @@ func TestUsedStaysWithinCapacity(t *testing.T) {
 func TestQueuePushAgainAfterForget(t *testing.T) {
 	var total atomic.Int64
 	var q fifo[int, *value]
-	q.init(inWindow, &total)
+	q.init(inWindow, &total, nil)
 	a, b := &entry[int, *value]{key: 1, size: 1}, &entry[int, *value]{key: 2, size: 2}
 	q.push(a, 1)
 	q.push(b, 2)

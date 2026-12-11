@@ -15,16 +15,33 @@
 // Membership of uint64 keys (primary keys) shared by the vector index searches:
 // usearch (cgo/usearchex.c) tests each candidate key, cuVS (cgo/cuvs/filter.hpp)
 // ANDs the test into its per-row filter mask.
+//
+// Go (pkg/common/docfilter) builds every membership; C only reads it. A handle
+// points at one flat, read-only, 8-byte-aligned buffer of little-endian words,
+// laid out per kind:
+//
+//   MO_MEMBERSHIP_CBITMAP   [base][nbits][words...]   bit i of the words is the
+//                                                     value base + i, i < nbits
+//   MO_MEMBERSHIP_SORTED64  [count][v0 < v1 < ...]    count sorted distinct values
+//   MO_MEMBERSHIP_BLOOM     "XXBF"[k u32][nbits][seed][words...]  (approximate;
+//                           read by cgo/usearchex.c, never by cuVS)
+//   MO_MEMBERSHIP_PBITMAP   a paged bitmap handle, read through cgo/pbitmap.h
+//
+// The cuVS C++ tests build these buffers by hand, so a change to the Go-side
+// layout does not fail them. The tests that hand Go-built buffers to the C
+// readers are the cross-language guard: TestFilteredSearchMembership* in
+// pkg/vectorindex/usearchex (all three kinds) and the *PreparedBitset tests in
+// pkg/cuvs (gpu build tag; cbitmap and sorted64). Change the layout only with
+// them, and with the readers below.
 #ifndef MO_MEMBERSHIP_H
 #define MO_MEMBERSHIP_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#include "cbitmap.h"
-#include "croaring.h"
-#include "sorted64.h"
+#include "pbitmap.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,10 +49,9 @@ extern "C" {
 
 // Membership kinds. They MUST match the Tag* constants of pkg/common/docfilter:
 // the kind is the tag of the docfilter.MembershipFilter whose C handle is passed.
-#define MO_MEMBERSHIP_BLOOM    0  // bloomfilter_t* (approximate)
-#define MO_MEMBERSHIP_CROARING 2  // roaring64 bitmap handle (exact)
-#define MO_MEMBERSHIP_CBITMAP  3  // dense cbitmap handle (exact)
-#define MO_MEMBERSHIP_SORTED64 4  // [count][sorted uint64] payload (exact)
+#define MO_MEMBERSHIP_BLOOM    0  // bloom filter (approximate)
+#define MO_MEMBERSHIP_CBITMAP  3  // dense bitmap over [base, base+nbits) (exact)
+#define MO_MEMBERSHIP_SORTED64 4  // sorted distinct values (exact)
 #define MO_MEMBERSHIP_PBITMAP  5  // paged bitmap handle (exact)
 
 // A membership: the C handle of a docfilter.MembershipFilter and its kind. A NULL
@@ -45,21 +61,41 @@ typedef struct mo_membership_t {
     int kind;
 } mo_membership_t;
 
-// mo_membership_is_exact_kind reports whether kind is one mo_membership_exact_contains
-// tests: cbitmap, CRoaring, sorted64 or a paged bitmap.
-static inline bool mo_membership_is_exact_kind(int kind) {
-    return kind == MO_MEMBERSHIP_CBITMAP || kind == MO_MEMBERSHIP_CROARING ||
-           kind == MO_MEMBERSHIP_SORTED64 || kind == MO_MEMBERSHIP_PBITMAP;
+static inline bool mo_cbitmap_contain(const void *f, uint64_t val) {
+    const uint64_t *w = (const uint64_t *)f;
+    if (!w) return false;
+    // val - base wraps for a value below base, so one compare checks the span.
+    const uint64_t off = val - w[0];
+    if (off >= w[1]) return false;
+    return ((w[2 + (off >> 6)] >> (off & 63)) & 1) != 0;
 }
 
-// mo_membership_exact_contains tests key against a cbitmap, CRoaring, sorted64 or paged bitmap
+static inline bool mo_sorted64_contains(const void *f, uint64_t key) {
+    const uint64_t *w = (const uint64_t *)f;
+    if (!w) return false;
+    const uint64_t *v = w + 1;
+    size_t lo = 0, hi = (size_t)w[0];
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if (v[mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < (size_t)w[0] && v[lo] == key;
+}
+
+// mo_membership_is_exact_kind reports whether kind is one mo_membership_exact_contains
+// tests: cbitmap, sorted64 or a paged bitmap.
+static inline bool mo_membership_is_exact_kind(int kind) {
+    return kind == MO_MEMBERSHIP_CBITMAP || kind == MO_MEMBERSHIP_SORTED64 ||
+           kind == MO_MEMBERSHIP_PBITMAP;
+}
+
+// mo_membership_exact_contains tests key against a cbitmap, sorted64 or paged bitmap
 // membership.
 static inline bool mo_membership_exact_contains(const mo_membership_t *m, uint64_t key) {
     switch (m->kind) {
     case MO_MEMBERSHIP_CBITMAP:
         return mo_cbitmap_contain(m->filter, key);
-    case MO_MEMBERSHIP_CROARING:
-        return mo_croaring_contains((void *)m->filter, key);
     case MO_MEMBERSHIP_PBITMAP:
         return mo_pbitmap_contains(m->filter, key);
     default:
@@ -67,9 +103,9 @@ static inline bool mo_membership_exact_contains(const mo_membership_t *m, uint64
     }
 }
 
-// mo_membership_foreach_key calls fn on each key of a cbitmap, CRoaring, sorted64 or paged bitmap
+// mo_membership_foreach_key calls fn on each key of a cbitmap, sorted64 or paged bitmap
 // membership in ascending order until fn returns false. Returns false, calling fn on
-// no key, for a NULL filter, another kind or an allocation failure.
+// no key, for a NULL filter, another kind or a failed paged bitmap walk.
 static inline bool mo_membership_foreach_key(const mo_membership_t *m,
                                              bool (*fn)(uint64_t key, void *state),
                                              void *state) {
@@ -77,15 +113,25 @@ static inline bool mo_membership_foreach_key(const mo_membership_t *m,
         return false;
     }
     switch (m->kind) {
-    case MO_MEMBERSHIP_CBITMAP:
-        mo_cbitmap_foreach(m->filter, fn, state);
+    case MO_MEMBERSHIP_CBITMAP: {
+        const uint64_t *w = (const uint64_t *)m->filter;
+        const uint64_t base = w[0], nbits = w[1];
+        for (uint64_t i = 0, words = (nbits + 63) / 64; i < words; i++) {
+            for (uint64_t bits = w[2 + i]; bits; bits &= bits - 1) {
+                const uint64_t off = i * 64 + (uint64_t)__builtin_ctzll(bits);
+                if (off >= nbits) return true;
+                if (!fn(base + off, state)) return true;
+            }
+        }
         return true;
-    case MO_MEMBERSHIP_CROARING:
-        mo_croaring_foreach(m->filter, fn, state);
+    }
+    case MO_MEMBERSHIP_SORTED64: {
+        const uint64_t *w = (const uint64_t *)m->filter;
+        for (uint64_t i = 0; i < w[0]; i++) {
+            if (!fn(w[1 + i], state)) return true;
+        }
         return true;
-    case MO_MEMBERSHIP_SORTED64:
-        mo_sorted64_foreach(m->filter, fn, state);
-        return true;
+    }
     case MO_MEMBERSHIP_PBITMAP:
         return mo_pbitmap_foreach(m->filter, fn, state) == MO_PBITMAP_OK;
     default:
@@ -93,7 +139,7 @@ static inline bool mo_membership_foreach_key(const mo_membership_t *m,
     }
 }
 
-// mo_membership_count returns the number of keys of a cbitmap, CRoaring, sorted64 or paged bitmap
+// mo_membership_count returns the number of keys of a cbitmap, sorted64 or paged bitmap
 // membership, or UINT64_MAX for a NULL filter or another kind.
 static inline uint64_t mo_membership_count(const mo_membership_t *m) {
     if (!m || !m->filter) {
@@ -101,22 +147,20 @@ static inline uint64_t mo_membership_count(const mo_membership_t *m) {
     }
     switch (m->kind) {
     case MO_MEMBERSHIP_CBITMAP: {
-        const mo_cbitmap_t *b = (const mo_cbitmap_t *)m->filter;
+        const uint64_t *w = (const uint64_t *)m->filter;
         uint64_t n = 0;
-        for (uint64_t i = 0, words = (b->nbits + 63) / 64; b->words && i < words; i++) {
-            n += (uint64_t)__builtin_popcountll(b->words[i]);
+        for (uint64_t i = 0, words = (w[1] + 63) / 64; i < words; i++) {
+            n += (uint64_t)__builtin_popcountll(w[2 + i]);
         }
         return n;
     }
-    case MO_MEMBERSHIP_CROARING:
-        return mo_croaring_cardinality((void *)m->filter);
-    case MO_MEMBERSHIP_PBITMAP:
-        return mo_pbitmap_count(m->filter);
     case MO_MEMBERSHIP_SORTED64: {
         uint64_t n;
         memcpy(&n, m->filter, sizeof(n));
         return n;
     }
+    case MO_MEMBERSHIP_PBITMAP:
+        return mo_pbitmap_count(m->filter);
     default:
         return UINT64_MAX;
     }

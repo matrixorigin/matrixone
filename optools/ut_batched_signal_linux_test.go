@@ -115,10 +115,15 @@ func TestBatchedFallbackRealGoDriverSignals(t *testing.T) {
 	if !ok {
 		t.Fatal("missing test binary build information")
 	}
-	raceFlag := ""
+	// Match the parent build so the nested driver can reuse its standard-library
+	// cache. Debug information does not affect the signal disposition contract.
+	raceFlag, gcFlags := "", ""
 	for _, setting := range info.Settings {
 		if setting.Key == "-race" && setting.Value == "true" {
 			raceFlag = "-race"
+		}
+		if setting.Key == "-gcflags" {
+			gcFlags = setting.Value
 		}
 	}
 	t.Logf("nested go test race enabled: %t", raceFlag != "")
@@ -165,13 +170,13 @@ case "${1:-}" in
  env) exit 1 ;;
  test)
   cd "$SIGNAL_PACKAGE" || exit 90
-  exec "$REAL_GO" test -mod=readonly -vet=off -short -v -json -tags matrixone_test -p 1 -timeout %s $RACE_FLAG -count=1 . ;;
+  exec "$REAL_GO" test -mod=readonly -vet=off -short -v -json -tags matrixone_test -p 1 -timeout %s ${GC_FLAGS:+"-gcflags=$GC_FLAGS"} $RACE_FLAG -count=1 . ;;
 esac
 exit 81
 `, nestedDriverTimeout)
 	transform := func(text string) string {
 		const foreground = "    if (( use_owned_group == 0 )); then\n"
-		probe := fmt.Sprintf("    (cd \"$SIGNAL_PACKAGE\" && MO_SIGNAL_OUTPUT=\"$CASE_DIR/foreground-signals\" \"$REAL_GO\" test -mod=readonly -vet=off -short -v -json -tags matrixone_test -p 1 -timeout %s $RACE_FLAG -count=1 . > \"$CASE_DIR/foreground.json\") || return 125\n", nestedDriverTimeout)
+		probe := fmt.Sprintf("    (cd \"$SIGNAL_PACKAGE\" && MO_SIGNAL_OUTPUT=\"$CASE_DIR/foreground-signals\" \"$REAL_GO\" test -mod=readonly -vet=off -short -v -json -tags matrixone_test -p 1 -timeout %s ${GC_FLAGS:+\"-gcflags=$GC_FLAGS\"} $RACE_FLAG -count=1 . > \"$CASE_DIR/foreground.json\") || return 125\n", nestedDriverTimeout)
 		text = injectBatchedHook(t, text, foreground, probe+foreground)
 		const anchor = "    ) 0<&0 &\n    pid=$!\n"
 		return injectBatchedHook(t, text, anchor, anchor+"    : > \"$CASE_DIR/async-fallback\"\n")
@@ -196,7 +201,7 @@ cmp "$CASE_DIR/foreground-signals" "$CASE_DIR/fallback-signals" || exit 92
 `
 	harnessTimeout := 2*nestedDriverTimeout + 30*time.Second
 	out, err := scheduleHarnessWithMockTimeout(t, harnessTimeout, script, mock, transform,
-		"SIGNAL_PACKAGE="+root, "REAL_GO="+goTool, "RACE_FLAG="+raceFlag,
+		"SIGNAL_PACKAGE="+root, "REAL_GO="+goTool, "RACE_FLAG="+raceFlag, "GC_FLAGS="+gcFlags,
 		"GOCACHEPROG="+filepath.Join(root, "must-not-start-cache-helper"))
 	if err != nil {
 		t.Fatalf("go test driver signal disposition: %v\n%s", err, out)

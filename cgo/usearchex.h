@@ -15,9 +15,6 @@
 #ifndef _USEARCH_EXTEND_H
 #define _USEARCH_EXTEND_H
 
-#include "bloom.h"
-#include "cbitmap.h"
-#include "croaring.h"
 #include "membership.h"
 #include "usearch.h"
 
@@ -36,7 +33,7 @@ size_t usearchex_filtered_search_with_membership(
     void *filter, int filter_kind, int exact,
     usearch_key_t* keys, usearch_distance_t* distances, usearch_error_t* error);
 
-/* Exact search over the keys of a cbitmap, CRoaring, sorted64 or paged bitmap membership: each
+/* Exact search over the keys of a cbitmap, sorted64 or paged bitmap membership: each
  * membership key the index holds is read with usearch_get in `scalar_kind` and
  * measured with usearch_distance against `query_vector`, which is already in
  * `scalar_kind`. Returns the nearest `count` keys ascending by distance; equal

@@ -15,6 +15,11 @@
 package usearchex
 
 /*
+// libmo (cgo/usearchex.c, linked via CGO_LDFLAGS) and its native dependencies.
+// This package is libmo's only Go caller, so it owns that link closure; the
+// mo-cgo-test wrapper reads these flags.
+#cgo LDFLAGS: -lm
+#cgo LDFLAGS: -L${SRCDIR}/../../../thirdparties/install/lib -Wl,-rpath,${SRCDIR}/../../../thirdparties/install/lib -lusearch_c
 #include <stdlib.h>
 #include <string.h>
 #include "../../../cgo/usearchex.h"
@@ -32,9 +37,9 @@ import (
 
 // FilteredSearchUnsafeWithMembership runs a usearch search that keeps only the
 // candidate keys present in the doc_id membership filter f. f must be built in C
-// memory (docfilter.CMembershipOf: cbitmap, CRoaring, C sorted64 or bloom); the C
+// memory (docfilter.CMembershipOf: cbitmap, sorted64 or bloom); the C
 // predicate tests each candidate key through its handle and kind. A nil filter
-// passes all keys. With exact and a cbitmap, CRoaring, sorted64 or paged bitmap filter, the keys of
+// passes all keys. With exact and a cbitmap, sorted64 or paged bitmap filter, the keys of
 // the filter are measured instead of every indexed key; equal distances are then
 // ordered by ascending key.
 func FilteredSearchUnsafeWithMembership(
@@ -125,14 +130,14 @@ func filteredSearch(
 }
 
 // byKeys reports whether an exact search iterates the keys of membership instead of
-// the nodes of the index: membership is a cbitmap, CRoaring, sorted64 or paged bitmap, the index
+// the nodes of the index: membership is a cbitmap, sorted64 or paged bitmap, the index
 // holds one vector per key and its scalar kind is one usearch_get reads.
 func byKeys(membership docfilter.CMembership, conf usearch.IndexConfig) bool {
 	if membership.Handle == nil || conf.Multi {
 		return false
 	}
 	switch membership.Kind {
-	case docfilter.TagCbitmap, docfilter.TagCRoaring, docfilter.TagSorted64, docfilter.TagPagedBitmap:
+	case docfilter.TagCbitmap, docfilter.TagSorted64, docfilter.TagPagedBitmap:
 	default:
 		return false
 	}

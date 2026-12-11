@@ -15,7 +15,6 @@
 package docfilter
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -111,19 +110,12 @@ func refreshBeforeRelease(admission MemoryAdmission) {
 }
 
 // cbitmapBuildPeakUpperBound covers the largest dense representation the
-// router may select. Serialization writes directly into the final Go payload,
-// so the peak is one live C object plus that payload, with no intermediate C
-// serialization buffer.
+// router may select: Build writes the bits straight into the tagged Go
+// payload, so the peak is that payload alone.
 func cbitmapBuildPeakUpperBound(maxBits uint64) int64 {
-	const cbitmapObjectBytes = uint64(3 * 8)
+	const tagAndHeaderBytes = uint64(1 + cbitmapHeaderBytes)
 	bitmapBytes := ((maxBits + 63) / 64) * 8
-	// While serializing, the live C object and the final tagged Go payload
-	// coexist. There is no intermediate C serialization buffer.
-	const serializedHeaderBytes = uint64(2 * 8)
-	return int64(
-		cbitmapObjectBytes + bitmapBytes +
-			1 + serializedHeaderBytes + bitmapBytes,
-	)
+	return int64(tagAndHeaderBytes + bitmapBytes)
 }
 
 func sorted64BuildPeakUpperBound(v *vector.Vector) (int64, bool) {
@@ -171,7 +163,7 @@ func buildAllocationBytes(v *vector.Vector) (int64, bool) {
 	if !ok || cBytes > (math.MaxInt64-1)/2 {
 		return 0, false
 	}
-	// The live C bloom and the final tagged Go payload coexist during marshal.
+	// The live native bloom and the final tagged Go payload coexist during marshal.
 	return cBytes*2 + 1, true
 }
 
@@ -188,142 +180,24 @@ func reconstructAllocationBytes(tag byte, payload []byte) (int64, bool) {
 		}
 		return int64(len(payload)), true
 	case TagCbitmap:
-		// The wire payload remains reachable through FilterHint while the
-		// reconstructed C object is live. The C object has one additional
-		// uint64 header word: payload + (payload + 8).
-		if uint64(len(payload)) > uint64((math.MaxInt64-8)/2) {
+		// The wire payload remains reachable through FilterHint while its
+		// native copy (the same layout and size) is live.
+		if uint64(len(payload)) > uint64(math.MaxInt64/2) {
 			return 0, false
 		}
-		return int64(len(payload))*2 + 8, true
+		return int64(len(payload)) * 2, true
 	case TagBloom:
-		// Unmarshal copies the complete wire payload into C-owned memory while
+		// Unmarshal copies the complete wire payload into native memory while
 		// the transported bytes remain live in FilterHint.
 		if uint64(len(payload)) > uint64(math.MaxInt64/2) {
 			return 0, false
 		}
 		return int64(len(payload)) * 2, true
-	case TagCRoaring:
-		return croaringLoadBytes(payload)
 	case TagPagedBitmap:
 		return pagedBitmapLoadBytes(payload)
 	default:
 		return 0, false
 	}
-}
-
-// Bytes CRoaring may allocate while it loads a portable roaring64: per container,
-// its struct, allocator slack on its data, a slot in the container array, an ART
-// leaf, its share of ART inner nodes (pools grown by realloc) and of the temporary
-// 32-bit bitmap; plus a fixed part for the bitmap and the empty pools.
-const (
-	croaringLoadContainerBytes = uint64(384)
-	croaringLoadFixedBytes     = uint64(64 << 10)
-)
-
-// croaringLoadBytes bounds the memory of loading payload, a portable roaring64:
-// the retained payload, a copy of the container data, and per-container and fixed
-// overheads.
-func croaringLoadBytes(payload []byte) (int64, bool) {
-	containers, ok := croaringContainerCount(payload)
-	if !ok {
-		return 0, false
-	}
-	n := uint64(len(payload))
-	if n > uint64(math.MaxInt64)/(2*croaringLoadContainerBytes) {
-		return 0, false
-	}
-	return int64(2*n + containers*croaringLoadContainerBytes + croaringLoadFixedBytes), true
-}
-
-// croaringContainerCount returns the number of containers of a portable roaring64,
-// or false when the payload is not one.
-func croaringContainerCount(payload []byte) (uint64, bool) {
-	const (
-		serialCookie      = 12347
-		serialCookieNoRun = 12346
-		noOffsetThreshold = 4
-		arrayMaxCard      = 4096
-		bitsetBytes       = 8192
-	)
-	pos := uint64(0)
-	n := uint64(len(payload))
-	take := func(k uint64) (uint64, bool) {
-		if k > n-pos {
-			return 0, false
-		}
-		start := pos
-		pos += k
-		return start, true
-	}
-	at, ok := take(8)
-	if !ok {
-		return 0, false
-	}
-	buckets := binary.LittleEndian.Uint64(payload[at:])
-	if buckets > math.MaxUint32 {
-		return 0, false
-	}
-	containers := uint64(0)
-	for range buckets {
-		if _, ok = take(4); !ok {
-			return 0, false
-		}
-		if at, ok = take(4); !ok {
-			return 0, false
-		}
-		cookie := binary.LittleEndian.Uint32(payload[at:])
-		hasRun := cookie&0xFFFF == serialCookie
-		var size uint64
-		switch {
-		case hasRun:
-			size = uint64(cookie>>16) + 1
-		case cookie == serialCookieNoRun:
-			if at, ok = take(4); !ok {
-				return 0, false
-			}
-			sz := int32(binary.LittleEndian.Uint32(payload[at:]))
-			if sz < 0 || sz > 1<<16 {
-				return 0, false
-			}
-			size = uint64(sz)
-		default:
-			return 0, false
-		}
-		runs := uint64(0)
-		if hasRun {
-			if runs, ok = take((size + 7) / 8); !ok {
-				return 0, false
-			}
-		}
-		keyCards, ok := take(4 * size)
-		if !ok {
-			return 0, false
-		}
-		if !hasRun || size >= noOffsetThreshold {
-			if _, ok = take(4 * size); !ok {
-				return 0, false
-			}
-		}
-		for k := uint64(0); k < size; k++ {
-			card := uint64(binary.LittleEndian.Uint16(payload[keyCards+4*k+2:])) + 1
-			switch {
-			case hasRun && payload[runs+k/8]&(1<<(k%8)) != 0:
-				if at, ok = take(2); !ok {
-					return 0, false
-				}
-				_, ok = take(4 * uint64(binary.LittleEndian.Uint16(payload[at:])))
-			case card > arrayMaxCard:
-				_, ok = take(bitsetBytes)
-			default:
-				_, ok = take(2 * card)
-			}
-			if !ok {
-				return 0, false
-			}
-		}
-		containers += size
-	}
-	return containers, true
 }
 
 type sharedMemoryRelease struct {

@@ -4,17 +4,18 @@ UNAME_S := $(shell uname -s)
 CC ?= gcc
 MO_CGO_CC = $(CC)
 
-# Yeah, fast math.  We want it to be fast, for all xcall, 
-# IEEE compliance should not be an issue.
+# libmo is only the usearch filtered-search bridge (usearchex.c), whose
+# membership readers are header-only (membership.h). The XCall kernels live in
+# xcall/ and build into xcall_sdk.so, not libmo.
 OPT_LV := -O3 -ffast-math -ftree-vectorize -funroll-loops
 # Keep these recursive so the debug target's target-specific OPT_LV reaches
 # prerequisites. Immediate expansion here silently turned `make debug` back
 # into an optimized -O3 build while provenance advertised cpu-debug.
 COMMON_CFLAGS = -g $(OPT_LV) -Wall -Werror -fPIC -I../thirdparties/install/include
 CFLAGS = -std=c11 $(COMMON_CFLAGS)
-OBJS := mo.o arith.o compare.o logic.o xcall.o usearchex.o bloom.o croaring.o cbitmap.o sorted64.o pbitmap.o
+OBJS := usearchex.o pbitmap.o
 CUDA_OBJS :=
-LDFLAGS := -L../thirdparties/install/lib -lusearch_c -lroaring
+LDFLAGS := -L../thirdparties/install/lib -lusearch_c
 TARGET_LIB := libmo.so
 
 ifeq ($(UNAME_S),Darwin)
@@ -33,13 +34,15 @@ ifeq ($(MO_CL_CUDA),1)
 	MO_CGO_CC = $(MO_GPU_NVCC) -ccbin $(MO_GPU_CXX)
 	CFLAGS = -m64 -Xcompiler -fPIC -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90
 	CFLAGS += -I../thirdparties/install/include -DMO_CL_CUDA $(MO_GPU_CFLAGS)
+	# cuda/cuda.o (the XCall l2 launcher) is built here but linked into
+	# xcall/xcall_sdk.so, not libmo.
 	CUDA_OBJS += cuda/cuda.o
 	# Explicitly include all needed libraries for shared library linking
 	CUDA_LDFLAGS := $(MO_GPU_LDFLAGS) -ldl -lrmm
 	LDFLAGS += $(CUDA_LDFLAGS)
 endif
 
-.PHONY: all clean test debug cuda_objs cuvs_objs
+.PHONY: all clean debug cuda_objs cuvs_objs xcall_sdk
 
 # Pin the default goal: the cuda_objs/cuvs_objs targets below are defined before
 # `all`, so without this `make` (no explicit target) would build cuda_objs first
@@ -60,27 +63,28 @@ else
 LIB_PREREQS := $(OBJS)
 endif
 
-all: $(TARGET_LIB) libmo.a
+all: $(TARGET_LIB) libmo.a xcall_sdk
+
+# The XCall SDK, loaded by mo-service with purego; see docs/sql/xcall-sdk.md.
+xcall_sdk: $(LIB_PREREQS)
+	$(MAKE) -C xcall $(if $(filter debug,$(DEBUG_OPT)),debug)
 
 $(TARGET_LIB): $(LIB_PREREQS)
 ifeq ($(MO_CL_CUDA),1)
-	$(MO_CGO_CC) $(OBJS) $(CUDA_OBJS) cuvs/*.o $(LDFLAGS) -o $@
+	$(MO_CGO_CC) $(OBJS) cuvs/*.o $(LDFLAGS) -o $@
 else
 	$(MO_CGO_CC) $(OBJS) $(LDFLAGS) -o $@
 endif
 
 libmo.a: $(LIB_PREREQS)
 ifeq ($(MO_CL_CUDA),1)
-	ar -rcs $@ $(OBJS) $(CUDA_OBJS) cuvs/*.o
+	ar -rcs $@ $(OBJS) cuvs/*.o
 else
 	ar -rcs $@ $(OBJS)
 endif
 
 %.o: %.c
 	$(MO_CGO_CC) $(CFLAGS) -c $< -o $@
-
-test: $(TARGET_LIB)
-	$(MAKE) -C test
 
 debug: override OPT_LV := -O0
 debug: override CFLAGS := $(filter-out -O% -ffast-math -ftree-vectorize -funroll-loops,$(CFLAGS)) -O0
@@ -89,6 +93,7 @@ debug: all
 
 clean:
 	rm -f *.o *.a *.so *.dylib
+	$(MAKE) -C xcall clean
 # Accelerator transitions must clean the generation being left, not only the
 # mode requested by the next build. Select by the supported GPU host platform,
 # not MO_CL_CUDA: a CPU invocation may be leaving a GPU generation.

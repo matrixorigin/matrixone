@@ -176,6 +176,107 @@ func TestLocalDomainConcurrentSources(t *testing.T) {
 	require.Zero(t, g.Snapshot().Used)
 }
 
+// Sources add their keys at the same time, under the read lock: no key is
+// lost, and the observed count is exact. A Close racing the adds frees the
+// filter only once no add is running.
+func TestLocalDomainConcurrentSourcesDistinctKeys(t *testing.T) {
+	proc, g := localDomainTestProcess(t, 16<<20)
+	const sources, batches, perBatch = 8, 4, 500
+	d, peak := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+	t.Cleanup(d.Close)
+	vecs := make([][]*vector.Vector, sources)
+	for id := range vecs {
+		for b := range batches {
+			keys := make([]int64, perBatch)
+			for i := range keys {
+				keys[i] = int64(((id*batches+b)*perBatch + i) * 7)
+			}
+			vec := testutil.MakeInt64Vector(keys, nil, proc.Mp())
+			t.Cleanup(func() { vec.Free(proc.Mp()) })
+			vecs[id] = append(vecs[id], vec)
+		}
+	}
+	// The reservation covers a scratch for each source that adds at the same
+	// time, beside the filter and the stripe locks; one source needs neither.
+	filter, ok := bloomfilter.BlockedFilterBytes(sources * batches * perBatch)
+	require.True(t, ok)
+	const probe = LocalDomainBatchRows*9 + 256
+	require.Equal(t, filter+probe+sources*(128+bloomfilter.BlockedFilterScratchBytes)+bloomfilter.BlockedFilterLocksBytes, peak)
+	_, single := NewLocalDomain(types.T_int64, sources*batches*perBatch, 1, 1, 100_000_000)
+	require.Equal(t, filter+probe+128, single)
+	var wg sync.WaitGroup
+	failed := make([]error, sources)
+	for id := range sources {
+		wg.Go(func() {
+			p, err := d.Begin(proc, id, sources)
+			for _, vec := range vecs[id] {
+				if err == nil {
+					err = p.AddVector(proc.Ctx, vec, perBatch)
+				}
+			}
+			if err == nil {
+				p.Complete(false)
+			}
+			failed[id] = err
+		})
+	}
+	wg.Wait()
+	for _, err := range failed {
+		require.NoError(t, err)
+	}
+	require.Equal(t, peak, g.Snapshot().Used, "the sources' scratch is reserved while they add")
+	bloom, empty, err := d.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+	for id := range vecs {
+		for _, vec := range vecs[id] {
+			mask := make([]uint8, perBatch)
+			require.True(t, bloom.TestFixedVectorInto(vec, mask))
+			for _, found := range mask {
+				require.Equal(t, uint8(1), found, "no key is lost")
+			}
+		}
+	}
+	rows, _, _ := d.Stats()
+	require.Equal(t, int64(sources*batches*perBatch), rows)
+	d.Close()
+	require.Zero(t, g.Snapshot().Used)
+
+	// A budget one byte short of the peak, scratch included, refuses the
+	// domain; the peak itself admits it.
+	for _, short := range []uint64{1, 0} {
+		tightProc, tight := localDomainTestProcess(t, peak-short)
+		bounded, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+		t.Cleanup(bounded.Close)
+		_, err := bounded.Begin(tightProc, 0, sources)
+		require.NoError(t, err)
+		require.Equal(t, short != 0, bounded.AdmissionRefused())
+		require.Equal(t, short == 0, bounded.Enabled())
+		if short == 0 {
+			require.Equal(t, peak, tight.Snapshot().Used)
+		}
+	}
+
+	racing, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+	t.Cleanup(racing.Close)
+	for id := range sources {
+		wg.Go(func() {
+			p, err := racing.Begin(proc, id, sources)
+			if err != nil {
+				return
+			}
+			for _, vec := range vecs[id] {
+				if p.AddVector(proc.Ctx, vec, perBatch) != nil {
+					return
+				}
+			}
+		})
+	}
+	racing.Close()
+	wg.Wait()
+	require.Zero(t, g.Snapshot().Used)
+}
+
 func TestLocalDomainCompletedCardinalityAdmission(t *testing.T) {
 	proc, _ := localDomainTestProcess(t, 16<<20)
 	// The estimate fails the 10% ratio. Actual completed keys may still qualify.
@@ -292,4 +393,149 @@ func TestLocalDomainMaxPass(t *testing.T) {
 	require.NoError(t, source2.AddVector(proc.Ctx, keys, 10))
 	source2.Complete(false)
 	require.Equal(t, LocalDomainUnprofitable, d2.Snapshot().PassReason, "the default bound is 0.1")
+}
+
+// A join-build domain preferred for a target of a scan domain is admitted
+// with the query's other domains: they reserve first, whichever operator
+// starts first. A build domain that covers every target of the shared domain
+// runs on that domain's reservation, so the two are never both charged.
+func TestLocalDomainAdmissionReservesBaselineFirst(t *testing.T) {
+	// 20M and 15M keys need a filter of about 32 MiB, 10M keys about 16 MiB.
+	const large, medium, small = 20e6, 15e6, 10e6
+	for _, tc := range []struct {
+		name          string
+		shared, build int64
+		capacity      uint64 // 0: exactly what the admitted domains may hold
+		later         bool   // an unrelated baseline domain takes part
+		replace       bool   // the build domain covers every target of shared
+		refused       bool   // the build domain is refused
+	}{
+		{name: "both fit", shared: large, build: small, capacity: 64 << 20},
+		{name: "only the shared domain fits", shared: large, build: small, capacity: 40 << 20, refused: true},
+		{name: "a later baseline domain is served before the build domain", shared: large, build: small, capacity: 56 << 20, later: true, refused: true},
+		{name: "the build domain replaces the shared domain", shared: large, build: small, replace: true},
+		// The review's case: 20M, 15M and 10M keys. Reserving the build domain
+		// before the shared domain is released would need all three at once.
+		{name: "a replacement holds no more than the larger side", shared: large, build: medium, later: true, replace: true},
+		{name: "a larger build domain adds only the difference", shared: small, build: large, later: true, replace: true},
+		{name: "a refused build domain replaces nothing", shared: small, build: large, capacity: 40 << 20, later: true, replace: true, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared, _ := NewLocalDomain(types.T_int64, tc.shared, 1, 2, 250e6)
+			later, _ := NewLocalDomain(types.T_int64, small, 1, 1, 250e6)
+			build, _ := NewLocalDomain(types.T_int64, tc.build, 1, 1, 250e6)
+			for _, d := range []*LocalDomain{shared, later, build} {
+				require.NotNil(t, d)
+				t.Cleanup(d.Close)
+			}
+			baseline := []*LocalDomain{shared}
+			want := shared.peak
+			if tc.later {
+				baseline = append(baseline, later)
+				want += later.peak
+			}
+			replaced := tc.replace && !tc.refused
+			switch {
+			case replaced:
+				want += max(shared.peak, build.peak) - shared.peak
+			case !tc.refused:
+				want += build.peak
+			}
+			capacity := tc.capacity
+			if capacity == 0 {
+				capacity = want
+			}
+			proc, g := localDomainTestProcess(t, capacity)
+			admission := NewLocalDomainAdmission(baseline, []*LocalDomain{build})
+			if tc.replace {
+				admission.Replace(shared, build)
+			}
+			// The build domain's operator starts first.
+			require.NoError(t, build.PrepareProbe(proc))
+			require.Equal(t, tc.refused, build.AdmissionRefused())
+			require.Equal(t, !tc.refused, build.Enabled())
+			require.Equal(t, !replaced, shared.Enabled())
+			require.False(t, shared.AdmissionRefused())
+			if tc.later {
+				require.True(t, later.Enabled())
+			}
+			if replaced {
+				require.Equal(t, LocalDomainReplaced, shared.Snapshot().PassReason)
+			}
+			require.Equal(t, want, g.Snapshot().Used)
+			require.Equal(t, want, g.Snapshot().PeakUsed, "no reservation is held only for a moment")
+
+			// A replaced domain's source and probes pass without work.
+			source, err := shared.Begin(proc, 0, 1)
+			require.NoError(t, err)
+			source.Complete(false)
+			bloom, empty, err := shared.Wait(proc.Ctx)
+			require.NoError(t, err)
+			require.False(t, empty && replaced)
+			require.Equal(t, replaced, bloom == nil)
+			// The build domain's own operators find it admitted.
+			require.NoError(t, build.PrepareProbe(proc))
+			require.Equal(t, want, g.Snapshot().Used)
+			for _, d := range []*LocalDomain{shared, later, build} {
+				d.Close()
+			}
+			require.Zero(t, g.Snapshot().Used)
+		})
+	}
+}
+
+// A filter sized for far fewer keys than its sources add passes most absent
+// keys. Completion measures that and turns the domain into PASS; the same
+// filter at its sized load stays active.
+func TestLocalDomainSaturatedFilterPasses(t *testing.T) {
+	proc, _ := localDomainTestProcess(t, 16<<20)
+	for _, tc := range []struct {
+		keys   int64
+		active bool
+	}{{1_000, true}, {50_000, false}} {
+		d, _ := NewLocalDomain(types.T_int64, 1_000, 1, 1, 1e9)
+		t.Cleanup(d.Close)
+		source, err := d.Begin(proc, 0, 1)
+		require.NoError(t, err)
+		values := make([]int64, 0, LocalDomainBatchRows)
+		for k := int64(0); k < tc.keys; k++ {
+			values = append(values, k*7919+1)
+			if len(values) == cap(values) || k == tc.keys-1 {
+				vec := testutil.MakeInt64Vector(values, nil, proc.Mp())
+				require.NoError(t, source.AddVector(proc.Ctx, vec, len(values)))
+				vec.Free(proc.Mp())
+				values = values[:0]
+			}
+		}
+		source.Complete(false)
+		bloom, _, err := d.Wait(proc.Ctx)
+		require.NoError(t, err)
+		if tc.active {
+			require.NotNil(t, bloom, "%d keys", tc.keys)
+			require.Equal(t, LocalDomainActive, d.Snapshot().PassReason)
+			continue
+		}
+		require.Nil(t, bloom, "%d keys", tc.keys)
+		require.Equal(t, LocalDomainUnprofitable, d.Snapshot().PassReason)
+	}
+}
+
+// A sized domain reserves and allocates its filter for filterKeys while
+// reporting the planner's estimate; it never sizes below the estimate.
+func TestSizedLocalDomain(t *testing.T) {
+	proc, _ := localDomainTestProcess(t, 16<<20)
+	plain, plainPeak := NewLocalDomain(types.T_int64, 1_000, 1, 1, 1e9)
+	t.Cleanup(plain.Close)
+	sized, sizedPeak := NewSizedLocalDomain(types.T_int64, 1_000, 8_000, 1, 1, 1e9)
+	require.NotNil(t, sized)
+	t.Cleanup(sized.Close)
+	require.Greater(t, sizedPeak, plainPeak)
+	require.NoError(t, sized.PrepareProbe(proc))
+	snapshot := sized.Snapshot()
+	require.EqualValues(t, 1_000, snapshot.EstimatedRows)
+	wantBytes, ok := bloomfilter.BlockedFilterBytes(8_000)
+	require.True(t, ok)
+	require.Equal(t, wantBytes, snapshot.FilterBytes)
+	d, _ := NewSizedLocalDomain(types.T_int64, 1_000, 999, 1, 1, 1e9)
+	require.Nil(t, d)
 }

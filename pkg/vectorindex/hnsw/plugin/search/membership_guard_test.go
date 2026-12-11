@@ -103,12 +103,12 @@ func TestNewReaderMembership(t *testing.T) {
 
 	require.True(t, Hooks{}.SupportsMembership())
 
-	// the reader builds a C membership: cbitmap for dense keys, CRoaring for keys one in
-	// 100 apart, C sorted64 for keys one in 2^32 apart
+	// the reader builds a native membership: cbitmap for dense keys, sorted64 for keys
+	// one in 100 apart or one in 2^32 apart
 	for _, tc := range []struct {
 		step int64
 		kind byte
-	}{{1, docfilter.TagCbitmap}, {100, docfilter.TagCRoaring}, {1 << 32, docfilter.TagSorted64}} {
+	}{{1, docfilter.TagCbitmap}, {100, docfilter.TagSorted64}, {1 << 32, docfilter.TagSorted64}} {
 		r = req
 		r.HasMembershipFilter, r.MembershipFilterRequired = true, true
 		membershipPayload(t, &r, types.T_int64.ToType(), func(v *vector.Vector) {

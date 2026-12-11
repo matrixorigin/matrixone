@@ -24,6 +24,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,6 +50,16 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 		conn2, err := db2.Conn(ctx)
 		require.NoError(t, err)
 		defer conn2.Close()
+		writer := cn.RawService().(cnservice.Service).GetTxnClient()
+		reader := cn2.RawService().(cnservice.Service).GetTxnClient()
+		waitForCN0Commit := func() {
+			t.Helper()
+			commitTS := writer.GetLatestCommitTS()
+			require.False(t, commitTS.IsEmpty())
+			applied, err := reader.WaitLogTailAppliedAt(ctx, commitTS)
+			require.NoError(t, err)
+			require.True(t, commitTS.Less(applied))
+		}
 		mustExec := func(query string) {
 			t.Helper()
 			_, err := conn.ExecContext(ctx, query)
@@ -131,6 +142,8 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 
 		const rare = " where group_key='rare' and workspace='workspace'"
 		run(conn, "", rare, 4)
+		// CN1 must observe the fixture committed by CN0 before exercising it.
+		waitForCN0Commit()
 		// A write in the transaction makes snapshot observations unavailable;
 		// disabling index selection isolates the maintenance lookup itself.
 		for _, endpoint := range []*sql.Conn{conn, conn2} {
@@ -292,6 +305,8 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 		affected, err := result.RowsAffected()
 		require.NoError(t, err)
 		require.EqualValues(t, 4, affected)
+		// CN1 must observe CN0's committed delete before checking the index.
+		waitForCN0Commit()
 		require.NoError(t, conn2.QueryRowContext(ctx, "select count(*) from "+table+" force index(idx_group) where group_key='rare'").Scan(&count))
 		require.Zero(t, count)
 		require.NoError(t, conn2.QueryRowContext(ctx, "select count(*) from "+table).Scan(&count))

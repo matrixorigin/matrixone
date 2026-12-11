@@ -108,11 +108,6 @@ func newMembershipTestFilter(t testing.TB, mp *mpool.MPool, kind string, ids []i
 		data, err = docfilter.BuildSorted64Bytes(vec)
 		require.NoError(t, err)
 		member, err = docfilter.NewSorted64Filter(data)
-	case "roaring":
-		var data []byte
-		data, err = docfilter.BuildCRoaringBytes(vec)
-		require.NoError(t, err)
-		member, err = docfilter.NewCRoaringFilter(data)
 	case "paged":
 		// A far key that matches no row makes the set a paged bitmap; it is read from its
 		// bytes.
@@ -134,7 +129,7 @@ func newMembershipTestFilter(t testing.TB, mp *mpool.MPool, kind string, ids []i
 		require.NoError(t, vector.AppendFixed(vec, int64(1)<<60, false, mp))
 		member, err = docfilter.NewForCVectors(context.Background(), []*vector.Vector{vec, vec}, uint64(len(ids)+1), nil)
 		require.NoError(t, err)
-		require.IsType(t, &docfilter.CSorted64Filter{}, member)
+		require.IsType(t, &docfilter.Sorted64Filter{}, member)
 	}
 	require.NoError(t, err)
 	t.Cleanup(member.Free)
@@ -171,7 +166,7 @@ func TestReadBlockByMembershipAndTopN(t *testing.T) {
 	storage := newBlockTopNTestFS(t)
 	location := persistMembershipTest(t, storage, mp)
 	fs := &membershipProbeFS{FileService: storage}
-	for _, kind := range []string{"bitmap", "sorted", "roaring", "csorted", "paged"} {
+	for _, kind := range []string{"bitmap", "sorted", "csorted", "paged"} {
 		t.Run(kind, func(t *testing.T) {
 			for _, tc := range []struct {
 				name   string

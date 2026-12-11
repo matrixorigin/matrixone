@@ -2309,7 +2309,7 @@ func TestVectorMatmulParseErrorOrder(t *testing.T) {
 }
 
 func TestVectorMatmulJSONRows(t *testing.T) {
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		text  string
 		rows  int
 		lens  []int
@@ -2333,19 +2333,22 @@ func TestVectorMatmulJSONRows(t *testing.T) {
 		{"[[1,,2]]", 0, nil, false, nil},
 		{"", 0, nil, false, nil},
 	} {
-		var lens, nulls []int
-		rows, ok := vectorMatmulJSONRows(tc.text, func(_, n, null int, _ string) {
-			lens = append(lens, n)
-			nulls = append(nulls, null)
-		})
-		require.Equal(t, tc.valid, ok, tc.text)
-		if tc.valid {
-			require.Equal(t, tc.rows, rows, tc.text)
-			require.Equal(t, tc.lens, lens, tc.text)
-			if tc.nulls != nil {
-				require.Equal(t, tc.nulls, nulls, tc.text)
+		t.Run(fmt.Sprintf("case=%d", i), func(t *testing.T) {
+			t.Parallel()
+			var lens, nulls []int
+			rows, ok := vectorMatmulJSONRows(tc.text, func(_, n, null int, _ string) {
+				lens = append(lens, n)
+				nulls = append(nulls, null)
+			})
+			require.Equal(t, tc.valid, ok, tc.text)
+			if tc.valid {
+				require.Equal(t, tc.rows, rows, tc.text)
+				require.Equal(t, tc.lens, lens, tc.text)
+				if tc.nulls != nil {
+					require.Equal(t, tc.nulls, nulls, tc.text)
+				}
 			}
-		}
+		})
 	}
 }
 

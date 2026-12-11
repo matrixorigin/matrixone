@@ -1102,7 +1102,7 @@ func (idx *HnswModel[T]) Search(query []T, limit uint) (keys []usearch.Key, dist
 // SearchWithMembership searches for the nearest limit keys that membership holds; a nil
 // membership searches every key. With exact, it measures the distance of each key both
 // membership and the index hold instead of traversing the graph: it reads the keys of a
-// cbitmap, CRoaring, sorted64 or paged bitmap membership, and tests every indexed key against a bloom.
+// cbitmap, sorted64 or paged bitmap membership, and tests every indexed key against a bloom.
 func (idx *HnswModel[T]) SearchWithMembership(query []T, limit uint, membership docfilter.MembershipFilter, exact bool) (keys []usearch.Key, distances []float32, err error) {
 	if idx.Index == nil {
 		return nil, nil, moerr.NewInternalErrorNoCtx("usearch index is nil")
