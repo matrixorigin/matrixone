@@ -6503,6 +6503,12 @@ func (builder *QueryBuilder) bindCte(
 		if err != nil {
 			return 0, err
 		}
+		for i, stmt := range stmts {
+			stmts[i], err = builder.hoistRecursiveMemberLimit(stmt, &s.Limit)
+			if err != nil {
+				return 0, err
+			}
+		}
 	}
 	isR := len(stmts) > 0
 
@@ -13398,6 +13404,27 @@ func (builder *QueryBuilder) splitRecursiveMemberWithMode(
 	return builder.splitRecursiveMemberWithMode(left, name, stmts, distinctMode)
 }
 
+// hoistRecursiveMemberLimit moves a parenthesized recursive member's
+// LIMIT/OFFSET to the CTE result window instead of applying it per iteration.
+func (builder *QueryBuilder) hoistRecursiveMemberLimit(
+	stmt tree.SelectStatement,
+	cteLimit **tree.Limit,
+) (tree.SelectStatement, error) {
+	for {
+		paren, ok := stmt.(*tree.ParenSelect)
+		if !ok {
+			return stmt, nil
+		}
+		if paren.Select.Limit != nil {
+			if *cteLimit != nil {
+				return nil, moerr.NewSyntaxError(builder.GetContext(), "multiple LIMIT clauses not allowed")
+			}
+			*cteLimit = paren.Select.Limit
+		}
+		stmt = paren.Select.Select
+	}
+}
+
 func (builder *QueryBuilder) checkRecursiveCTE(
 	left *tree.SelectStatement,
 	name string,
@@ -13427,7 +13454,9 @@ func (builder *QueryBuilder) checkRecursiveCTE(
 		if count > 1 {
 			return false, left, false, moerr.NewParseErrorf(builder.GetContext(), "unsupport multiple recursive table expr in recursive CTE: %T", left)
 		}
-		*stmts = append(*stmts, right)
+		// Preserve the wrapper so bindCte can hoist a parenthesized
+		// LIMIT/OFFSET to the recursive CTE result window.
+		*stmts = append(*stmts, u.Right)
 		return true, &u.Left, !u.All, nil
 	}
 	return false, left, false, nil

@@ -54,6 +54,35 @@ func TestSplitRecursiveMember(t *testing.T) {
 	require.False(t, distinct)
 }
 
+func TestRecursiveCTEParenthesizedRecursiveOperandLimit(t *testing.T) {
+	sql := `with recursive r(n) as (
+		select 1 union all (select n+1 from r where n<10 limit 3)
+	) select n from r`
+	statements, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	cte := statements[0].(*tree.Select).With.CTEs[0]
+	stmt := cte.Stmt.(*tree.Select).Select
+	builder := &QueryBuilder{}
+	var members []tree.SelectStatement
+	_, _, err = builder.splitRecursiveMember(&stmt, string(cte.Name.Alias), &members)
+	require.NoError(t, err)
+	require.Len(t, members, 1)
+	member, ok := members[0].(*tree.ParenSelect)
+	require.True(t, ok, "the original wrapper must survive recursive-member discovery")
+	require.NotNil(t, member.Select.Limit)
+
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	require.NoError(t, err)
+	hasLimit := false
+	for _, node := range logicPlan.GetQuery().Nodes {
+		if node.Limit != nil {
+			hasLimit = true
+			break
+		}
+	}
+	require.True(t, hasLimit, "the parenthesized recursive member must retain its LIMIT")
+}
+
 func TestRecursiveCTEParenthesizedRecursiveOperandPlan(t *testing.T) {
 	tests := []struct {
 		name string
