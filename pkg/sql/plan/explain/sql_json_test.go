@@ -433,6 +433,58 @@ func TestBuildSQLJSONPlanResolvesUpdateExpressionInputs(t *testing.T) {
 	require.Equal(t, data, second)
 }
 
+func TestBuildSQLJSONPlanResolvesNamedUnionAssignment(t *testing.T) {
+	ref := func(col int32, name string) *plan.Expr {
+		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: col, Name: name}}}
+	}
+	for _, tc := range []struct {
+		name     string
+		producer plan.Node_NodeType
+		col      int32
+		children []int32
+		want     string
+	}{
+		{name: "union_all", producer: plan.Node_UNION_ALL, col: 1, children: []int32{4, 5}, want: "abs(cast(UNION_ALL[branch 1: 7; branch 2: 9] AS BIGINT))"},
+		{name: "union", producer: plan.Node_UNION, col: 1, children: []int32{4, 5}, want: "abs(cast(UNION[branch 1: 7; branch 2: 9] AS BIGINT))"},
+		{name: "ordinary_project", producer: plan.Node_PROJECT, col: 1, children: []int32{4}, want: "abs(cast(input_value AS BIGINT))"},
+		{name: "missing_set_slot", producer: plan.Node_UNION_ALL, col: 2, children: []int32{4, 5}},
+		{name: "missing_union_arm", producer: plan.Node_UNION_ALL, col: 1, children: []int32{4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value, err := planpkg.BindFuncExprImplByPlanExpr(t.Context(), "abs", []*plan.Expr{ref(tc.col, "input_value")})
+			require.NoError(t, err)
+			query := &plan.Query{StmtType: plan.Query_INSERT, Steps: []int32{0}, Nodes: []*plan.Node{
+				{NodeId: 1, NodeType: plan.Node_MULTI_UPDATE, Children: []int32{2}, UpdateCtxList: []*plan.UpdateCtx{{
+					TableDef:   &plan.TableDef{DbName: "db", Name: "t", Cols: []*plan.ColDef{sqlJSONTestColumn("v")}},
+					InsertCols: []plan.ColRef{{}},
+				}}},
+				{NodeId: 2, NodeType: plan.Node_PROJECT, Children: []int32{3}, ProjectList: []*plan.Expr{value}},
+				// Output slot 1 forwards input slot 2, so the renderer must read this projection before the branches.
+				{NodeId: 3, NodeType: tc.producer, Children: tc.children, ProjectList: []*plan.Expr{ref(0, ""), ref(2, "")}},
+				{NodeId: 4, NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{sqlJSONTestInt32(1), sqlJSONTestInt32(2), sqlJSONTestInt32(7)}},
+				{NodeId: 5, NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{sqlJSONTestInt32(3), sqlJSONTestInt32(4), sqlJSONTestInt32(9)}},
+			}}
+			before, err := json.Marshal(query)
+			require.NoError(t, err)
+			data, err := BuildSQLJSONPlan(t.Context(), query)
+			if tc.want == "" {
+				require.ErrorContains(t, err, "cannot resolve row-image expression for column v")
+			} else {
+				require.NoError(t, err)
+				var decoded sqlJSONPlan
+				require.NoError(t, json.Unmarshal(data, &decoded))
+				require.Equal(t, []sqlJSONAssignment{{Target: "db.t.v", Value: tc.want}}, decoded.MatrixOne.Nodes[0].Assignments)
+				second, err := BuildSQLJSONPlan(t.Context(), query)
+				require.NoError(t, err)
+				require.Equal(t, data, second)
+			}
+			after, err := json.Marshal(query)
+			require.NoError(t, err)
+			require.Equal(t, before, after, "rendering must not mutate execution expressions")
+		})
+	}
+}
+
 func TestResolveUpdateExpressionBoundaries(t *testing.T) {
 	ref := func(rel, col int32) *plan.Expr {
 		return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rel, ColPos: col}}}

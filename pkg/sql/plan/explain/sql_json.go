@@ -915,8 +915,8 @@ func (b *sqlJSONPlanBuilder) sqlJSONUpdateAssignments(node *plan.Node, update *p
 }
 
 // resolveUpdateColumnExpr follows row-image references through passthrough
-// projections in the context of each producer. Named source columns terminate
-// expansion; only anonymous output references need another lookup.
+// projections in the context of each producer. A display name can terminate
+// expansion unless the producer still supplies lineage, as with a UNION output.
 func (b *sqlJSONPlanBuilder) resolveUpdateColumnExpr(node *plan.Node, ref *plan.ColRef) (*plan.Expr, bool) {
 	active := make(map[sqlJSONUpdateExprKey]bool)
 	return b.resolveUpdateRef(node, ref, active)
@@ -1065,6 +1065,16 @@ func (b *sqlJSONPlanBuilder) resolveUpdateExpr(node *plan.Node, expr *plan.Expr,
 		}
 		if impl.Col.Name == "" {
 			return b.resolveUpdateRef(node, impl.Col, active)
+		}
+		// A local reference to a UNION output can carry the set column's
+		// heading. Follow the child's projection to resolve both input branches.
+		if node != nil && node.NodeType == plan.Node_PROJECT && len(node.Children) == 1 && impl.Col.RelPos == 0 {
+			if child := b.resolveChild(node.Children[0]); child != nil {
+				switch child.NodeType {
+				case plan.Node_UNION, plan.Node_UNION_ALL:
+					return b.resolveUpdateRef(node, impl.Col, active)
+				}
+			}
 		}
 		// LOCK_OP forwards its child's columns. Its projected references may
 		// carry display names for computed expressions; follow the child when
