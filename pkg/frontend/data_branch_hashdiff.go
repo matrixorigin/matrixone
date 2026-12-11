@@ -263,7 +263,11 @@ func handleDelsOnLCA(
 		return nil, err
 	}
 
-	forceReaderProbe := tblStuff.lcaReaderProbeMode != nil && tblStuff.lcaReaderProbeMode.Load()
+	// The snapshot reader can use integral keys directly for a full batch.
+	bulkSnapshotProbe := tBat.RowCount() >= objectio.BlockMaxRows &&
+		tblStuff.def.pkKind == normalKind && tBat.Vecs[0].GetType().Oid.IsInteger()
+	forceReaderProbe := bulkSnapshotProbe ||
+		(tblStuff.lcaReaderProbeMode != nil && tblStuff.lcaReaderProbeMode.Load())
 	if forceReaderProbe {
 		sqlRet, err = runLCAProbeWithReaderFallback(ctx, ses, tBat, tblStuff, snapshotTS)
 		if err != nil {
@@ -278,12 +282,9 @@ func handleDelsOnLCA(
 			releaseBuffer(tblStuff.bufPool, valsBuf)
 		}()
 
-		// Keep SQL as the fast path because it is much cheaper than reader-based
-		// probing. However, this path still relies on name-based time travelling
-		// like db.table{MO_TS=...}. After GC, if no snapshot or PITR history was
-		// created for the corresponding account/db/table, catalog lookup at that
-		// timestamp may fail with unknown db/table even though the caller already
-		// knows the stable table ID.
+		// Use a VALUES join for the remaining probes. The name must resolve at
+		// the historical snapshot; after catalog GC the reader can use the
+		// stable table ID if the name no longer resolves there.
 		mots := fmt.Sprintf("{MO_TS=%d} ", snapshot.PhysicalTime)
 		var pkNames []string
 		if tblStuff.def.pkKind == fakeKind {

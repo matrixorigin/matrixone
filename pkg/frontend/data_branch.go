@@ -43,7 +43,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -2532,8 +2531,11 @@ func decideCollectRange(
 		return
 	}
 
+	explicitTxn := ses.GetTxnHandler().InMultiStmtTransactionMode()
 	resolveEndpoint := func(rel engine.Relation, tableID uint64, snap types.TS, path []uint64) (types.TS, error) {
-		if !dagInfo.hasLCA() && len(path) == 1 {
+		// An explicit transaction can see uncommitted catalog writes. Check its
+		// endpoints before CollectChanges reads their committed history.
+		if !explicitTxn && !dagInfo.hasLCA() && len(path) == 1 {
 			// This side reads from the beginning of its physical history.
 			return types.TS{}, nil
 		}
@@ -3536,8 +3538,6 @@ func getTableCreationCommitTSByCollectChanges(
 	}
 	ctx = engine.WithPKFilter(ctx, pkFilter)
 	ctx = engine.WithCollectChangesDebugLabel(ctx, "data-branch-table-cts")
-	// Keep catalog inserts from before in-place ALTERs and renames.
-	ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
 
 	handle, err := rel.CollectChanges(ctx, lowerBound, snapshotTS, true, mp)
 	if err != nil {
