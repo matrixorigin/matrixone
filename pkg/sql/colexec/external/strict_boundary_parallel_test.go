@@ -257,6 +257,16 @@ func TestStrictParallelProofBinding(t *testing.T) {
 			wantOrdinary: true, wantHeads: 1,
 		},
 		{
+			name: "capability lost during a parallel proof restarts the whole file",
+			configure: func(call strictProofTestRead) error {
+				if call.size > strictProbeBufferSize && call.start >= start {
+					return moerr.NewNotSupportedNoCtx("current-object conditional read")
+				}
+				return nil
+			},
+			wantOrdinary: true, wantHeads: 1,
+		},
+		{
 			name: "window returns both a body and a transient open error",
 			configure: func(call strictProofTestRead) error {
 				if call.size == strictProbeBufferSize {

@@ -35,7 +35,7 @@ const (
 	strictProofStartLimit = 1 << 20
 )
 
-var errStrictConditionalUnsupported = errors.New("strict CSV conditional read unavailable")
+var errStrictConditionalUnsupported = moerr.NewNotSupported(moerr.NoReportContext(), "strict CSV conditional read")
 
 type strictConditionalFile interface {
 	fileservice.ObjectIdentityFileService
