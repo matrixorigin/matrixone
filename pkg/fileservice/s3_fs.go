@@ -531,6 +531,16 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 	exists, err := s.storage.Exists(ctx, key)
 	metric.FSWriteDurationExists.Observe(time.Since(existsStart).Seconds())
 	if err != nil {
+		if freshAliyunPut && errors.Is(err, io.EOF) {
+			// This is the first write to an exclusively allocated name. Only
+			// HEAD has run, so the owner can abort without an outstanding PUT.
+			logutil.Warn("fresh object existence check failed before PUT",
+				zap.String("path", path.File), storageErrorField("error", err))
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return moerr.NewInternalErrorf(ctx, "existence check for %s returned EOF before PUT", path.File)
+		}
 		return err
 	}
 	if exists {
@@ -647,6 +657,14 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) 
 		}
 		storageStart := time.Now()
 		if err := s.storage.Write(ctx, key, reader, size, expire); err != nil {
+			if freshAliyunPut && errors.Is(err, io.EOF) {
+				// The owner publishes references only after Write succeeds and
+				// allocates a new key on retry. Even a late PUT stays unreferenced.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, ctxErr
+				}
+				return 0, moerr.NewInternalErrorf(ctx, "upload of fresh object %s returned EOF without confirmation", path.File)
+			}
 			return 0, err
 		}
 		metric.FSWriteDurationStorage.Observe(time.Since(storageStart).Seconds())
