@@ -2851,7 +2851,9 @@ function prioritize_slow_embed_batches(){
     local pattern root
     local -a first=() rest=()
     for pattern in "${race_patterns[@]}"; do
-        for root in TestCloneCommitMutationMatrixAcrossCNs TestPublicationAccountLockScopes TestDataBranchDiffAcrossCheckpointGCAndRestart \
+        for root in TestCloneCommitMutationTableCloneAcrossCNs TestCloneCommitMutationTableBranchAcrossCNs \
+            TestCloneCommitMutationDatabaseCloneAcrossCNs TestCloneCommitMutationDatabaseBranchAcrossCNs \
+            TestPublicationAccountLockScopes TestDataBranchDiffAcrossCheckpointGCAndRestart \
             TestCDCTargetGenerationContractsOnMO TestCDCSourceGenerationGuardAcrossCN \
             TestSnapshotDatabasePublicationReplayBoundaries TestDropAccountConcurrentPublicationGrant; do
             if [[ "${root}" =~ ${pattern} ]]; then
@@ -2938,12 +2940,6 @@ function run_race_test_batches_impl(){
                     partition_profile=${UT_RACE_COST_PROFILE}
                     ;;
             esac
-        fi
-        if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
-            "${batches}" == 8 && "${parallel}" == 4 ]]; then
-            # CI 48255424010: the clone matrix alone took 24.27m in a
-            # 30.29m batch. Do not queue other roots before/after it.
-            isolated_root=TestCloneCommitMutationMatrixAcrossCNs
         fi
     fi
     if (( status == 0 )); then
