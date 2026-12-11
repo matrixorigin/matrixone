@@ -1,0 +1,43 @@
+name: Isolated CS S3 read-only connectivity check
+
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths:
+      - .github/workflows/cs-s3-connectivity-once.yml
+      - .github/diagnostics/cs-s3-ab/connectivity.py
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      github.ref == 'refs/heads/weilu-runner-test' &&
+      github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
+      github.event.before == '657ea0d7a438c43cb044c1ac72aba11b30f5abed'
+    name: Read-only S3 check (${{ matrix.site }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {site: jed, pool: cs-jed-nc-n0-v1, secret: CS_S3_JED_CONFIG}
+          - {site: mty, pool: cs-mty-nc-n0-v1, secret: CS_S3_MTY_CONFIG}
+          - {site: mnl2, pool: cs-mnl2-nc-n0-v1, secret: CS_S3_MNL2_CONFIG}
+          - {site: ruh, pool: cs-ruh-nc-n0-v1, secret: CS_S3_RUH_CONFIG}
+    runs-on: ${{ matrix.pool }}
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: .github/diagnostics/cs-s3-ab/connectivity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Signed ListObjectsV2 under ci-ut/ (no writes)
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          PROBE_POOL: ${{ matrix.pool }}
+          PROBE_S3_CONFIG: ${{ secrets[matrix.secret] }}
+        run: python3 -I .github/diagnostics/cs-s3-ab/connectivity.py
