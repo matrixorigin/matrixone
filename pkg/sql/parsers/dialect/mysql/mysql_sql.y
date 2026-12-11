@@ -767,7 +767,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %token <str> CDC
 
 // Iceberg
-%token <str> ICEBERG CATALOG CATALOGS NAMESPACE NAMESPACES REF FOR_ICEBERG
+%token <str> HIVE ICEBERG CATALOG CATALOGS NAMESPACE NAMESPACES REF FOR_ICEBERG
 %token <str> MONGODB MONGODB_PATH MONGODB_CONVERT CONNECTIONS
 %token <str> DATASTREAM ESQL KAFKA
 
@@ -5425,7 +5425,13 @@ sql_task_runs_limit_opt:
     }
 
 show_iceberg_stmt:
-    SHOW ICEBERG CATALOGS like_opt where_expression_opt
+    SHOW HIVE CATALOGS
+    { $$ = &tree.ShowHiveMetadata{} }
+|   SHOW HIVE DATABASES IN CATALOG ident
+    { $$ = &tree.ShowHiveMetadata{Catalog:tree.Identifier($6.Compare())} }
+|   SHOW HIVE TABLES IN DATABASE ident IN CATALOG ident
+    { $$ = &tree.ShowHiveMetadata{Catalog:tree.Identifier($9.Compare()), Database:tree.Identifier($6.Compare())} }
+|   SHOW ICEBERG CATALOGS like_opt where_expression_opt
     {
         $$ = &tree.ShowIcebergCatalogs{
             Like: $4,
@@ -6157,7 +6163,11 @@ drop_sql_task_stmt:
     }
 
 drop_iceberg_catalog_stmt:
-    DROP ICEBERG CATALOG exists_opt ident
+    DROP HIVE CATALOG exists_opt ident
+    {
+        $$ = &tree.DropHiveCatalog{Name:tree.Identifier($5.Compare()), IfExists:$4}
+    }
+|   DROP ICEBERG CATALOG exists_opt ident
     {
         $$ = &tree.DropIcebergCatalog{
             IfExists: $4,
@@ -9063,7 +9073,11 @@ graph_property:
     }
 
 create_iceberg_catalog_stmt:
-    CREATE ICEBERG CATALOG not_exists_opt ident iceberg_option_list_opt
+    CREATE HIVE CATALOG not_exists_opt ident iceberg_option_list_opt
+    {
+        $$ = &tree.CreateHiveCatalog{Name:tree.Identifier($5.Compare()), IfNotExists:$4, Options:$6}
+    }
+|   CREATE ICEBERG CATALOG not_exists_opt ident iceberg_option_list_opt
     {
         $$ = &tree.CreateIcebergCatalog{
             IfNotExists: $4,
@@ -11269,6 +11283,14 @@ create_table_stmt:
         t.Options = $9
         t.PartitionOption =$10
         t.ClusterByOption =$11
+        $$ = t
+    }
+|   CREATE EXTERNAL TABLE not_exists_opt table_name FROM HIVE CATALOG ident DATABASE ident TABLE ident
+    {
+        t := tree.NewCreateTable()
+        t.IfNotExists = $4
+        t.Table = *$5
+        t.Param = &tree.ExternParam{ExParamConst:tree.ExParamConst{HiveTable:&tree.HiveTableRef{Catalog:$9.Compare(), Database:$11.Compare(), Table:$13.Compare()}}}
         $$ = t
     }
 |   CREATE EXTERNAL TABLE not_exists_opt table_name '(' table_elem_list_opt ')' load_param_opt_2
@@ -17464,6 +17486,7 @@ non_reserved_keyword:
 |   INTEGER
 |   INDEXES
 |   IGNORED
+|   HIVE
 |   ICEBERG
 |   MONGODB
 |   MONGODB_PATH

@@ -117,6 +117,12 @@ func (external *External) Prepare(proc *process.Process) error {
 			if err := json.Unmarshal([]byte(param.CreateSql), param.Extern); err != nil {
 				return err
 			}
+			if param.Extern.HiveTable != nil {
+				if param.Extern.Format != tree.HiveCatalogWireFormat || param.Extern.HiveFiles == nil {
+					return moerr.NewInvalidInput(proc.Ctx, "incomplete Hive catalog scan descriptor")
+				}
+				param.Extern.Format = tree.PARQUET
+			}
 			if err := plan2.InitS3Param(param.Extern); err != nil {
 				return err
 			}
@@ -365,6 +371,13 @@ func (external *External) Call(proc *process.Process) (vm.CallResult, error) {
 			param.Fileparam.FileIndex++
 		}
 
+		if external.HiveRuntimeEnabled && external.skipHiveFile(proc) {
+			external.finishCurrentFile(param)
+			if param.Fileparam.End {
+				break
+			}
+			continue
+		}
 		fileEmpty, err := external.reader.Open(param, proc)
 		if err != nil {
 			external.reader.Close()

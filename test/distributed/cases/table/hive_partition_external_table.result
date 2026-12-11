@@ -596,8 +596,8 @@ select year, count(*) as cnt from hive_negative_year where year between -10 and 
 drop table if exists hive_stage_err;
 create external table hive_stage_err (
 id int, year int
-) infile{'filepath'='stage://mystage/data/', 'format'='parquet', 'hive_partitioning'='true', 'hive_partition_columns'='year'};
-invalid configuration: hive_partitioning does not support stage external tables
+) infile{'filepath'='stage://missing_hive_stage_34069/data/', 'format'='parquet', 'hive_partitioning'='true', 'hive_partition_columns'='year'};
+invalid configuration: Stage missing_hive_stage_34069 not found
 drop table if exists hive_not_null_default;
 create external table hive_not_null_default (
 id int,

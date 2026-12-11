@@ -95,6 +95,7 @@ func explainResourceOverview(phy *PhyPlan, statsInfo *statistic.StatsInfo, optio
 			))
 		}
 
+		gblStats.WriteParquetPruningSummary(buffer)
 		if statsInfo != nil {
 			buffer.WriteString("\n")
 			// Calculate the total sum of S3 requests for each stage
@@ -381,6 +382,17 @@ type GblStats struct {
 	S3DeleteMultiRequest     int64
 	WrittenRows              int64
 	DeletedRows              int64
+	ParquetRowGroupsSelected int64
+	ParquetRowGroupsPruned   int64
+}
+
+// WriteParquetPruningSummary reports actual reader groups across participating CNs.
+// Keep plans without row-group pruning in their existing format.
+func (stats GblStats) WriteParquetPruningSummary(buffer *bytes.Buffer) {
+	if stats.ParquetRowGroupsPruned > 0 {
+		fmt.Fprintf(buffer, "\n\tParquetRowGroupsSelectedTotal:%d, ParquetRowGroupsPrunedTotal:%d",
+			stats.ParquetRowGroupsSelected, stats.ParquetRowGroupsPruned)
+	}
 }
 
 // CalcTotalS3Requests calculates the total number of S3 requests (List, Head, Put, Get, Delete, DeleteMul)
@@ -419,6 +431,8 @@ func handlePhyOperator(op *PhyOperator, stats *GblStats) {
 		stats.S3DeleteMultiRequest += op.OpStats.S3DeleteMul
 		stats.WrittenRows += op.OpStats.WrittenRows
 		stats.DeletedRows += op.OpStats.DeletedRows
+		stats.ParquetRowGroupsSelected += op.OpStats.ParquetRowGroups
+		stats.ParquetRowGroupsPruned += op.OpStats.ParquetRowGroupsPruned
 	}
 
 	// Recursively process child operators

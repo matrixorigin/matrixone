@@ -263,7 +263,7 @@ func DeepOrdinaryRuntimeFilterTags(query *planpb.Query) ([]int32, bool) {
 		if node == nil || node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_INNER ||
 			node.IsRightJoin || len(node.Children) != 2 || node.GetStats().GetHashmapStats().GetShuffle() ||
 			node.Children[0] < 0 || int(node.Children[0]) >= len(query.Nodes) || query.Nodes[node.Children[0]] == nil ||
-			query.Nodes[node.Children[0]].NodeType == planpb.Node_TABLE_SCAN {
+			(query.Nodes[node.Children[0]].NodeType == planpb.Node_TABLE_SCAN || query.Nodes[node.Children[0]].NodeType == planpb.Node_EXTERNAL_SCAN) {
 			continue
 		}
 		for _, spec := range node.RuntimeFilterBuildList {

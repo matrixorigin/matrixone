@@ -16,7 +16,9 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
@@ -24,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
@@ -563,6 +566,11 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 
 	leftChild := builder.qry.Nodes[node.Children[0]]
 
+	if leftChild.NodeType == plan.Node_EXTERNAL_SCAN {
+		builder.addHivePartitionRuntimeFilter(node, leftChild, sid)
+		return
+	}
+
 	deep := leftChild.NodeType != plan.Node_TABLE_SCAN
 	if leftChild.Limit != nil || leftChild.Offset != nil ||
 		(deep && (deepTree == nil || node.JoinType != plan.Node_INNER || node.IsRightJoin)) {
@@ -1023,4 +1031,94 @@ func (builder *QueryBuilder) isMasterIndexInnerJoin(node *plan.Node) bool {
 
 	return true
 
+}
+
+// addHivePartitionRuntimeFilter binds a direct ordinary equality only. More
+// complex joins and non-partition expressions keep the original external scan.
+func (builder *QueryBuilder) addHivePartitionRuntimeFilter(join, scan *plan.Node, sid string) {
+	if (join.JoinType != plan.Node_INNER && join.JoinType != plan.Node_SEMI) || join.IsRightJoin ||
+		len(join.OnList) != 1 || len(scan.BindingTags) != 1 || len(scan.RuntimeFilterProbeList) != 0 ||
+		scan.TableDef == nil || scan.Limit != nil || scan.Offset != nil {
+		return
+	}
+	eq := join.OnList[0].GetF()
+	if eq == nil || eq.Func.ObjName != "=" || len(eq.Args) != 2 {
+		return
+	}
+	probe, build := eq.Args[0], eq.Args[1]
+	if probe.GetCol() == nil || build.GetCol() == nil {
+		return
+	}
+	if probe.GetCol().RelPos != scan.BindingTags[0] {
+		probe, build = build, probe
+	}
+	col := probe.GetCol()
+	if col.RelPos != scan.BindingTags[0] || col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) ||
+		!slices.Contains(builder.enumerateTags(join.Children[1]), build.GetCol().RelPos) {
+		return
+	}
+	oid := types.T(probe.Typ.Id)
+	if !oid.IsInteger() && oid != types.T_date && oid != types.T_varchar && oid != types.T_text {
+		return
+	}
+	name := scan.TableDef.Cols[col.ColPos].Name
+	if !isHiveRuntimePartition(scan.TableDef, name) {
+		return
+	}
+	limit := min(GetInFilterCardLimit(sid), runtimefilter.HiveMaxKeys)
+	if limit <= 0 {
+		return
+	}
+	slot := &plan.Expr{Typ: build.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: 0}}}
+	probeSpec, buildSpec, ok := builder.makeExactRuntimeFilterPair(builder.genNewMsgTag(), false, limit, probe, slot, true)
+	if !ok {
+		return
+	}
+	scan.RuntimeFilterProbeList = append(scan.RuntimeFilterProbeList, probeSpec)
+	join.RuntimeFilterBuildList = append(join.RuntimeFilterBuildList, buildSpec)
+}
+
+func isHiveRuntimePartition(def *plan.TableDef, name string) bool {
+	var opts struct {
+		HivePartitioning  bool
+		HivePartitionCols []string
+	}
+	return def != nil && json.Unmarshal([]byte(def.Createsql), &opts) == nil &&
+		opts.HivePartitioning && slices.Contains(opts.HivePartitionCols, name)
+}
+
+// HivePartitionRuntimeFilterTags recognizes the exact optional pairs emitted
+// by addHivePartitionRuntimeFilter after column remapping. A scan's tag alone
+// does not authorize dropping its producer or changing its collection budget.
+func HivePartitionRuntimeFilterTags(q *plan.Query) []int32 {
+	var tags []int32
+	for _, j := range q.Nodes {
+		if j.GetNodeType() != plan.Node_JOIN || (j.JoinType != plan.Node_INNER && j.JoinType != plan.Node_SEMI) || j.IsRightJoin ||
+			j.GetStats().GetHashmapStats().GetShuffle() || len(j.Children) != 2 || len(j.RuntimeFilterBuildList) != 1 || len(j.OnList) != 1 {
+			continue
+		}
+		id := j.Children[0]
+		if id < 0 || int(id) >= len(q.Nodes) {
+			continue
+		}
+		scan := q.Nodes[id]
+		if scan.GetNodeType() != plan.Node_EXTERNAL_SCAN || len(scan.RuntimeFilterProbeList) != 1 || scan.TableDef == nil {
+			continue
+		}
+		build, probe := j.RuntimeFilterBuildList[0], scan.RuntimeFilterProbeList[0]
+		if !ordinaryRuntimeFilterSpec(probe) || !ordinaryRuntimeFilterSpec(build) || probe.Tag != build.Tag ||
+			!probe.NotOnPk || !build.NotOnPk || probe.MatchPrefix || build.MatchPrefix ||
+			build.KeyEncoding != plan.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_RAW_V1 || build.BuildExpr.GetCol() == nil ||
+			build.UpperLimit <= 0 || build.UpperLimit > runtimefilter.HiveMaxKeys {
+			continue
+		}
+		col := probe.Expr.GetCol()
+		if col == nil || col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) {
+			continue
+		}
+		if isHiveRuntimePartition(scan.TableDef, scan.TableDef.Cols[col.ColPos].GetName()) {
+			tags = append(tags, build.Tag)
+		}
+	}
+	return tags
 }

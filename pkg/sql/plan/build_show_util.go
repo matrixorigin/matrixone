@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -222,6 +224,19 @@ func constructCreateTableSQLWithCommentFormat(
 		dbTblName = sqlquote.QualifiedIdent(schemaName, tblName)
 	}
 
+	if tableDef.FeatureFlag&features.HiveExternal != 0 {
+		p := getExternParamFromTableDef(tableDef)
+		ref := p.HiveTable
+		if ref == nil {
+			return "", nil, moerr.NewInternalErrorNoCtx("missing Hive table mapping")
+		}
+		createStr = fmt.Sprintf("CREATE EXTERNAL TABLE %s FROM HIVE CATALOG %s DATABASE %s TABLE %s", dbTblName, sqlquote.Ident(ref.Catalog), sqlquote.Ident(ref.Database), sqlquote.Ident(ref.Table))
+		var stmt tree.Statement
+		if ctx != nil {
+			stmt, err = getRewriteSQLStmtWithSQLMode(ctx, createStr, sqlMode)
+		}
+		return createStr, stmt, err
+	}
 	if tableDef.TableType == catalog.SystemExternalRel {
 		createStr = fmt.Sprintf("CREATE EXTERNAL TABLE %s (", dbTblName)
 	} else if tableDef.TableType == catalog.SystemClusterRel {

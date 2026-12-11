@@ -2932,6 +2932,11 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 // property strips them on a copy.
 func marshalExternalTableParam(param *tree.ExternParam) (string, error) {
 	copied := *param
+	if copied.HiveStageAccountID != nil {
+		// Old coordinators and readers reject the unknown option rather than
+		// rebinding a publisher's Stage in another account.
+		copied.Option = append(slices.Clone(copied.Option), "hive_stage_version", "1")
+	}
 	if param.Tail != nil {
 		copiedTail := *param.Tail
 		copiedTail.ColumnList = nil
@@ -3223,6 +3228,12 @@ func buildCreateTable(
 		}
 	}
 
+	if stmt.Param != nil && stmt.Param.HiveTable != nil {
+		stmt, err = bindHiveAlias(ctx, stmt)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
 	}
@@ -3462,6 +3473,18 @@ func buildCreateTable(
 
 		if err := InitNullMap(stmt.Param, ctx); err != nil {
 			return nil, err
+		}
+		if stmt.Param.HiveTable != nil {
+			createTable.TableDef.FeatureFlag |= features.HiveExternal
+			for _, key := range stmt.Param.HivePartitionCols {
+				col := findColInTableDefCaseInsensitive(createTable.TableDef.Cols, key)
+				if col == nil {
+					return nil, moerr.NewInvalidInputf(ctx.GetContext(), "missing Hive partition column %q", key)
+				}
+				stmt.Param.HivePartitionColTypes = append(stmt.Param.HivePartitionColTypes, tree.HivePartColType{Id: col.Typ.Id, Width: col.Typ.Width, Scale: col.Typ.Scale, Charset: col.Typ.Charset, NullAbility: true})
+			}
+			// Older coordinators must reject this unrecognized S3 option at bind time.
+			stmt.Param.Option = []string{"hive_catalog_version", "1"}
 		}
 		json_byte, err := marshalExternalTableParam(stmt.Param)
 		if err != nil {
@@ -9962,20 +9985,43 @@ func validateAndSetHivePartitionOptions(ctx context.Context, proc *process.Proce
 	}
 
 	rawFilepath := getRawOption(raw, "filepath")
-	if len(stmt.Param.StageName) != 0 || strings.HasPrefix(rawFilepath, "stage://") {
+	if len(stmt.Param.StageName) != 0 {
 		return moerr.NewBadConfig(ctx, "hive_partitioning does not support stage external tables")
 	}
 
-	if len(hiveCols) == 0 || (len(hiveCols) == 1 && strings.EqualFold(strings.TrimSpace(hiveCols[0]), "auto")) {
-		prepareHiveInferenceParam(stmt.Param, raw)
-		if err := AuthorizeExternalFileAccess(stmt.Param, proc); err != nil {
-			return err
-		}
+	infer := len(hiveCols) == 0 || (len(hiveCols) == 1 && strings.EqualFold(strings.TrimSpace(hiveCols[0]), "auto"))
+	stagePath := strings.HasPrefix(rawFilepath, "stage://")
+	if stagePath || infer {
 		scoped := *stmt.Param
 		scoped.Ctx = process.SQLFileAccessContext(ctx, proc)
-		hiveCols, err = inferHivePartitionColumns(scoped.Ctx, &scoped)
-		if err != nil {
+		if stagePath {
+			if stmt.Param.ScanType != tree.INFILE {
+				return moerr.NewBadConfig(ctx, "Hive Stage paths require INFILE")
+			}
+			owner, err := defines.GetAccountId(ctx)
+			if err != nil {
+				return err
+			}
+			scoped.HiveStageAccountID = &owner
+			scoped.HivePartitioning = true
+			if err = InitInfileOrStageParam(&scoped, proc); err != nil {
+				return err
+			}
+			stmt.Param.HiveStageAccountID = &owner
+			createTable.TableDef.FeatureFlag |= features.HiveStageExternal
+		} else {
+			prepareHiveInferenceParam(stmt.Param, raw)
+			scoped.ExParamConst = stmt.Param.ExParamConst
+			scoped.S3Param = stmt.Param.S3Param
+		}
+		if err := AuthorizeExternalFileAccess(&scoped, proc); err != nil {
 			return err
+		}
+		if infer {
+			hiveCols, err = inferHivePartitionColumns(scoped.Ctx, &scoped)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

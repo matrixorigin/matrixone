@@ -269,6 +269,13 @@ func (tcc *TxnCompilerContext) GetTxnHandler() *TxnHandler {
 	return tcc.execCtx.ses.GetTxnHandler()
 }
 
+// CanCreateHiveCatalogAlias reports the current session role. The DDL binder
+// asks before any catalog or HMS access, including recursive PREPARE/EXPLAIN.
+func (tcc *TxnCompilerContext) CanCreateHiveCatalogAlias() bool {
+	tenant := tcc.GetSession().GetTenantInfo()
+	return tenant != nil && tenant.IsAdminRole()
+}
+
 func (tcc *TxnCompilerContext) GetUserName() string {
 	tcc.mu.Lock()
 	defer tcc.mu.Unlock()

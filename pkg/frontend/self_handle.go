@@ -191,6 +191,18 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err = handleShowSQLTaskRuns(execCtx.reqCtx, ses, execCtx, st); err != nil {
 			return
 		}
+	case *tree.CreateHiveCatalog:
+		if err = handleCreateHiveCatalog(execCtx.reqCtx, ses, st); err != nil {
+			return
+		}
+	case *tree.DropHiveCatalog:
+		if err = handleDropHiveCatalog(execCtx.reqCtx, ses, st); err != nil {
+			return
+		}
+	case *tree.ShowHiveMetadata:
+		if err = handleShowHiveMetadata(execCtx, ses, st); err != nil {
+			return
+		}
 	case *tree.CreateIcebergCatalog:
 		if err = handleCreateIcebergCatalog(execCtx.reqCtx, ses, st); err != nil {
 			return
