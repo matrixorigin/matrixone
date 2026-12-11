@@ -218,6 +218,9 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 		ctx := t.Context()
 		exec, query := branchClearSQL(t, db)
 		exec("create database pick_mixed_restore")
+		exec("create database pick_mixed_older")
+		exec("create table pick_mixed_older.dst(k int primary key,v int)")
+		exec("insert into pick_mixed_older.dst values(9,90)")
 
 		createFork := func(prefix string) (root uint64, fork int64) {
 			t.Helper()
@@ -286,16 +289,16 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 		exec("create snapshot pick_mixed_hi for account sys")
 		const window = " between snapshot pick_mixed_lo and pick_mixed_hi"
 		for _, mode := range []string{" when conflict fail", " when conflict skip"} {
+			if !lateCommit {
+				_, err = db.ExecContext(ctx, "data branch pick pick_mixed_restore.old_src into pick_mixed_older.dst"+window+mode)
+				require.ErrorContains(t, err, "branch history unavailable after restore")
+				require.Equal(t, [][]string{{"9", "90"}}, query("select k,v from pick_mixed_older.dst order by k", 2))
+			}
 			_, err = db.ExecContext(ctx, "data branch pick pick_mixed_restore.old_src into pick_mixed_restore.old_dst"+window+mode)
 			const oldRows = "select k,v from pick_mixed_restore.old_dst order by k"
-			if lateCommit {
-				require.NoError(t, err)
-				require.Equal(t, [][]string{{"2", "62"}, {"3", "81"}, {"9", "90"}}, query(oldRows, 2))
-				exec("delete from pick_mixed_restore.old_dst where k in (2,3)")
-			} else {
-				require.ErrorContains(t, err, "branch history unavailable after restore")
-				require.Equal(t, [][]string{{"9", "90"}}, query(oldRows, 2))
-			}
+			require.NoError(t, err)
+			require.Equal(t, [][]string{{"2", "62"}, {"3", "81"}, {"9", "90"}}, query(oldRows, 2))
+			exec("delete from pick_mixed_restore.old_dst where k in (2,3)")
 			exec("data branch pick pick_mixed_restore.new_src into pick_mixed_restore.new_dst" + window + mode)
 			require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}},
 				query("select k,v from pick_mixed_restore.new_dst order by k", 2))
@@ -305,6 +308,7 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 		exec("drop snapshot pick_mixed_lo")
 		exec("drop snapshot pick_mixed_state")
 		exec("drop database pick_mixed_restore")
+		exec("drop database pick_mixed_older")
 	})
 }
 
@@ -434,9 +438,9 @@ func TestBoundedPickRestoreParentBatchGap(t *testing.T) {
 		const window = " into pick_parent_restore.dst between snapshot pick_parent_lo and pick_parent_hi when conflict "
 		const dstRows = "select k,v from pick_parent_restore.dst order by k"
 		for _, mode := range []string{"fail", "skip"} {
-			_, err := db.ExecContext(ctx, "data branch pick pick_parent_restore.src_256"+window+mode)
-			require.ErrorContains(t, err, "branch history unavailable after restore")
-			require.Equal(t, [][]string{{"9", "90"}}, query(dstRows, 2))
+			exec("data branch pick pick_parent_restore.src_256" + window + mode)
+			require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}}, query(dstRows, 2))
+			exec("delete from pick_parent_restore.dst where k in (2,3)")
 			exec("data branch pick pick_parent_restore.src_000" + window + mode)
 			require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}}, query(dstRows, 2))
 			exec("delete from pick_parent_restore.dst where k in (2,3)")

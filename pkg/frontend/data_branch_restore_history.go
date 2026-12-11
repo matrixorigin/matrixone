@@ -525,13 +525,72 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	if !targetOrigin.present {
 		dstID = pickLogicalRoot(ctx, ses, bh, dag, target)
 	}
+	independent := srcID != 0 && dstID != 0 && srcID != dstID
+	if !independent {
+		switch {
+		case sourceOrigin.present && srcID == 0 && !targetOrigin.present && dstID != 0:
+			independent = newPickRootAfterRestore(ctx, ses, bh, target, source)
+		case targetOrigin.present && dstID == 0 && !sourceOrigin.present && srcID != 0:
+			independent = newPickRootAfterRestore(ctx, ses, bh, source, target)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if srcID == 0 || dstID == 0 || srcID == dstID {
+	if !independent {
 		return moerr.NewNotSupported(ctx, "DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore")
 	}
 	return nil
+}
+
+// newPickRootAfterRestore proves independence without recovering the restored
+// table's old root. The other endpoint must be an original table with no
+// incoming lineage edge, created after the restored logical table was visible.
+func newPickRootAfterRestore(ctx context.Context, ses *Session, bh BackgroundExec, independent, restored pickRestoreSide) bool {
+	if len(independent.path) != 1 {
+		return false
+	}
+	independentCtx := identityCtx(ctx, independent.owner)
+	id := independent.rel.GetTableID(independentCtx)
+	def := independent.rel.GetTableDef(independentCtx)
+	if id != plan.SnapshotTableID(def) {
+		return false
+	}
+	handler := ses.GetTxnHandler()
+	txn := handler.GetTxn()
+	snapshot := types.TimestampToTS(txn.SnapshotTS())
+	key := packMoTablesCPKey(independent.owner.account, def.GetDbName(), independent.rel.GetTableName())
+	created, original, err := readTableCatalogCommitTS(independentCtx, ses, id, snapshot, key)
+	if err != nil || created.IsEmpty() || !original {
+		return false
+	}
+
+	// Absence of a fork edge only proves independence if the live branch
+	// catalog already existed when the candidate root was created.
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	db, err := handler.GetStorage().Database(sysCtx, catalog.MO_CATALOG, txn)
+	if err != nil {
+		return false
+	}
+	metadata, err := db.Relation(sysCtx, catalog.MO_BRANCH_METADATA, nil)
+	if err != nil {
+		return false
+	}
+	key = packMoTablesCPKey(catalog.System_Account, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
+	visible, _, err := readTableCatalogCommitTS(sysCtx, ses, metadata.GetTableID(sysCtx), snapshot, key)
+	if err != nil || visible.IsEmpty() || !visible.LT(&created) {
+		return false
+	}
+
+	// A physical replacement may have changed the table ID since creation.
+	// Compare the same owner's stable logical ID at the earlier snapshot.
+	restoredCtx := identityCtx(ctx, restored.owner)
+	logical := plan.SnapshotTableID(restored.rel.GetTableDef(restoredCtx))
+	defer bh.ClearExecResultSet()
+	rows, err := historicalLineageQuery(sysCtx, bh, fmt.Sprintf(
+		"select 1 from mo_catalog.mo_tables {MO_TS = '%s'} where account_id=%d and rel_logical_id=%d limit 1",
+		created.Prev().ToString(), restored.owner.account, logical))
+	return err == nil && execResultArrayHasData(rows)
 }
 
 func pickLogicalRoot(ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG, side pickRestoreSide) uint64 {

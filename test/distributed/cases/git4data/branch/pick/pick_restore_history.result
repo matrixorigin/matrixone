@@ -1,3 +1,17 @@
+drop snapshot if exists pick_restore_state;
+drop snapshot if exists pick_restore_lo;
+drop snapshot if exists pick_restore_hi;
+drop snapshot if exists pick_lost_state;
+drop snapshot if exists pick_lost_lo;
+drop snapshot if exists pick_lost_hi;
+drop snapshot if exists pick_late_a;
+drop snapshot if exists pick_late_b;
+drop snapshot if exists pick_late_lo;
+drop snapshot if exists pick_late_hi;
+drop database if exists pick_restored;
+drop database if exists pick_independent;
+drop database if exists pick_lost_root;
+drop database if exists pick_late_restore;
 create database pick_independent;
 create table pick_independent.old_fail(k int primary key,v int);
 create table pick_independent.old_skip(k int primary key,v int);
@@ -268,3 +282,9 @@ drop snapshot pick_late_lo;
 drop snapshot pick_late_b;
 drop snapshot pick_late_a;
 drop database pick_late_restore;
+select count(*) as remaining_fixture_databases from mo_catalog.mo_database where account_id=0 and datname in ('pick_restored','pick_independent','pick_lost_root','pick_late_restore');
+➤ remaining_fixture_databases[5,64,0]  𝄀
+0
+select count(*) as remaining_fixture_snapshots from mo_catalog.mo_snapshots where sname in ('pick_restore_state','pick_restore_lo','pick_restore_hi','pick_lost_state','pick_lost_lo','pick_lost_hi','pick_late_a','pick_late_b','pick_late_lo','pick_late_hi');
+➤ remaining_fixture_snapshots[5,64,0]  𝄀
+0
