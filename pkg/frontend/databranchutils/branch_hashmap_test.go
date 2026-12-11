@@ -370,9 +370,10 @@ func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
 	appendRow := func(bucket uint32, key, value string) {
 		t.Helper()
 		encoded := []byte(key)
-		require.NoError(t, store.appendEntries(bucket, []spillEntry{
+		_, err := store.appendEntries(t.Context(), bucket, []spillEntry{
 			{hash: hashKey(encoded), key: encoded, value: []byte(value)},
-		}))
+		})
+		require.NoError(t, err)
 	}
 	pop := func(key, value string) {
 		t.Helper()
@@ -417,10 +418,12 @@ func TestBranchHashmapSpillWriteFailureRejectsReads(t *testing.T) {
 	store, err := newSpillStore(t.TempDir(), 1, 0)
 	require.NoError(t, err)
 	rows := []spillEntry{{hash: hashKey([]byte("a")), key: []byte("a"), value: []byte("1")}}
-	require.NoError(t, store.appendEntries(0, rows))
+	_, err = store.appendEntries(t.Context(), 0, rows)
+	require.NoError(t, err)
 	require.NoError(t, store.file.Close())
 
-	require.ErrorIs(t, store.appendEntries(0, rows), os.ErrClosed)
+	_, err = store.appendEntries(t.Context(), 0, rows)
+	require.ErrorIs(t, err, os.ErrClosed)
 	var scan spillScanBuffer
 	require.ErrorIs(t, store.forEachEntry(t.Context(), 0, &scan, func(_, _ []byte) error {
 		t.Error("read returned a row after a spill write failed")
@@ -909,7 +912,7 @@ func TestBranchHashmapMigrateCancelsBeforeRemovedSpillRecord(t *testing.T) {
 	source := bh.(*branchHashmap)
 	shard := source.shards[hashKey(key)%uint64(source.shardCount)]
 	shard.lock()
-	_, _, err = shard.spillLocked(1)
+	_, _, err = shard.spillLocked(t.Context(), 1)
 	shard.unlock()
 	require.NoError(t, err)
 	require.NotNil(t, shard.spill)
@@ -2129,10 +2132,11 @@ func TestSpillPointRemovalStopsBeforeRemovedRecordOnCancellation(t *testing.T) {
 	defer func() { require.NoError(t, store.close()) }()
 	key := []byte("key")
 	hash := hashKey(key)
-	require.NoError(t, store.appendEntries(0, []spillEntry{
+	_, err = store.appendEntries(t.Context(), 0, []spillEntry{
 		{hash: hash, key: key, value: []byte("keep")},
 		{hash: hash, key: key, value: []byte("deleted")},
-	}))
+	})
+	require.NoError(t, err)
 	bucket := &store.buckets[0]
 	bucket.setTombstone(1)
 	// The trailing deleted record must not be read once the first match
