@@ -1048,7 +1048,10 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 				rawStorage: sdk,
 				storage:    newObjectStorageHTTPTrace(newObjectStorageMetrics(newObjectStorageSemaphore(sdk, 1), "s3")),
 			}
-			ctx := aliyunEOFContext(t)
+			// The 64 MiB transfer and synchronous cache fsync share this context.
+			// The deadline guards against hangs, not slow I/O on a race build.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
 			if tc.diskCache {
 				cache, err := newFileServiceDiskCache(ctx, CacheConfig{
 					DiskPath:     ptrTo(t.TempDir()),
@@ -1073,6 +1076,7 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 			case wantConfirmation:
 				require.NoError(t, write())
 				if tc.diskCache {
+					require.NoError(t, ctx.Err(), "cache fill needs a live write context")
 					file, err := os.Open(fs.diskCache.pathForFile("object"))
 					require.NoError(t, err)
 					defer file.Close()

@@ -433,6 +433,9 @@ func TestCommittedS3WriteSurvivesCanceledCacheReplay(t *testing.T) {
 		Entries:  []IOEntry{{Size: 2, Data: []byte("ok")}},
 	}))
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	fs.diskCache.Flush(t.Context())
+	_, err := os.Stat(fs.diskCache.pathForFile("committed"))
+	require.ErrorIs(t, err, os.ErrNotExist, "canceled cache replay must not publish a file")
 	result := &IOVector{FilePath: "committed", Policy: SkipAllCache, Entries: []IOEntry{{Size: 2}}}
 	defer result.Release()
 	require.NoError(t, fs.Read(t.Context(), result))
