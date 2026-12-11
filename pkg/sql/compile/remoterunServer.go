@@ -287,7 +287,11 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 			flow := receiver.streamLifecycle.batchFlow
 			infoToDispatchOperator.BatchCredits, infoToDispatchOperator.ByteCredits = flow.accepted()
 			infoToDispatchOperator.ReserveBatch = func(ctx context.Context, size uint64) (uint64, error) {
-				return flow.reserve(ctx, receiver.connectionCtx, size)
+				seq, err := flow.reserve(ctx, receiver.connectionCtx, size)
+				if err != nil && ctx.Err() == nil && receiver.connectionCtx.Err() == nil && flow.wasStoppedByReceiver() {
+					return 0, process.ErrRemoteReceiverStopped
+				}
+				return seq, err
 			}
 			infoToDispatchOperator.RollbackBatch = flow.rollback
 		}

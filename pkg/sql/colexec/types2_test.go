@@ -106,6 +106,7 @@ func TestCancelPipelineSending_ShouldNotCancelDispatchReceiver(t *testing.T) {
 	require.False(t, dispatchReceiver.ReceiverDone,
 		"ReceiverDone should remain false after CancelPipelineSending for dispatch receiver. "+
 			"StopSending message should not cancel dispatch receivers that are used to receive data.")
+	require.True(t, dispatchReceiver.ReceiverStopped.Load())
 
 	// Verify the receiver is still in the map
 	key := generateRecordKey(session, streamID)
@@ -151,96 +152,6 @@ func TestRecordDispatchPipeline(t *testing.T) {
 	require.True(t, record.isDispatch, "Record should be marked as dispatch")
 	require.Equal(t, receiverUid, record.receiver.Uid, "Receiver UID should match")
 
-	// Test 2: Registration when alreadyDone=true and receiver==nil (should clean stale record)
-	streamID2 := uint64(3)
-	srv.receivedRunningPipeline.Lock()
-	srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline[generateRecordKey(session, streamID2)] = runningPipelineInfo{
-		alreadyDone: true,
-		receiver:    nil,
-	}
-	srv.receivedRunningPipeline.Unlock()
-
-	receiverUid2 := uuid.Must(uuid.NewV7())
-	dispatchReceiver2 := &process.WrapCs{
-		ReceiverDone: false,
-		MsgId:        streamID2,
-		Uid:          receiverUid2,
-		Cs:           session,
-		Err:          make(chan error, 1),
-	}
-
-	srv.RecordDispatchPipeline(session, streamID2, dispatchReceiver2)
-
-	// Verify stale record is cleaned and new receiver is registered
-	key2 := generateRecordKey(session, streamID2)
-	srv.receivedRunningPipeline.Lock()
-	record2, exists2 := srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline[key2]
-	srv.receivedRunningPipeline.Unlock()
-
-	require.True(t, exists2, "Receiver should be registered")
-	require.False(t, record2.alreadyDone, "Record should not be marked as done")
-	require.Equal(t, receiverUid2, record2.receiver.Uid, "Receiver UID should match")
-
-	// Test 3: Registration when alreadyDone=true and receiver.Uid != dispatchReceiver.Uid (should clean stale record)
-	streamID3 := uint64(4)
-	oldReceiverUid := uuid.Must(uuid.NewV7())
-	oldReceiver := &process.WrapCs{
-		ReceiverDone: false,
-		MsgId:        streamID3,
-		Uid:          oldReceiverUid,
-		Cs:           session,
-		Err:          make(chan error, 1),
-	}
-	srv.receivedRunningPipeline.Lock()
-	srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline[generateRecordKey(session, streamID3)] = runningPipelineInfo{
-		alreadyDone: true,
-		receiver:    oldReceiver,
-	}
-	srv.receivedRunningPipeline.Unlock()
-
-	newReceiverUid := uuid.Must(uuid.NewV7())
-	newDispatchReceiver := &process.WrapCs{
-		ReceiverDone: false,
-		MsgId:        streamID3,
-		Uid:          newReceiverUid,
-		Cs:           session,
-		Err:          make(chan error, 1),
-	}
-
-	srv.RecordDispatchPipeline(session, streamID3, newDispatchReceiver)
-
-	// Verify stale record is cleaned and new receiver is registered
-	key3 := generateRecordKey(session, streamID3)
-	srv.receivedRunningPipeline.Lock()
-	record3, exists3 := srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline[key3]
-	srv.receivedRunningPipeline.Unlock()
-
-	require.True(t, exists3, "Receiver should be registered")
-	require.False(t, record3.alreadyDone, "Record should not be marked as done")
-	require.Equal(t, newReceiverUid, record3.receiver.Uid, "Receiver UID should match")
-
-	// Test 4: Registration when alreadyDone=true and receiver.Uid == dispatchReceiver.Uid (should set ReceiverDone=true)
-	streamID4 := uint64(5)
-	sameReceiverUid := uuid.Must(uuid.NewV7())
-	sameReceiver := &process.WrapCs{
-		ReceiverDone: false,
-		MsgId:        streamID4,
-		Uid:          sameReceiverUid,
-		Cs:           session,
-		Err:          make(chan error, 1),
-	}
-	srv.receivedRunningPipeline.Lock()
-	srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline[generateRecordKey(session, streamID4)] = runningPipelineInfo{
-		alreadyDone: true,
-		receiver:    sameReceiver,
-	}
-	srv.receivedRunningPipeline.Unlock()
-
-	// Try to register the same receiver again
-	srv.RecordDispatchPipeline(session, streamID4, sameReceiver)
-
-	// Verify ReceiverDone is set to true
-	require.True(t, sameReceiver.ReceiverDone, "ReceiverDone should be set to true when alreadyDone=true and same UID")
 }
 
 // TestRecordBuiltPipeline tests RecordBuiltPipeline function
@@ -406,7 +317,7 @@ func TestRemoveRelatedPipeline(t *testing.T) {
 	srv.RemoveRelatedPipeline(session, streamID+1)
 }
 
-func TestCancelPipelineSending_TombstoneAllowsDispatchRegistration(t *testing.T) {
+func TestCancelPipelineSending_BeforeDispatchRegistration(t *testing.T) {
 	srv := NewServer("")
 	require.NotNil(t, srv)
 
@@ -431,11 +342,12 @@ func TestCancelPipelineSending_TombstoneAllowsDispatchRegistration(t *testing.T)
 	record, exists := srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline[key]
 	srv.receivedRunningPipeline.Unlock()
 
-	require.True(t, exists, "Dispatch registration should replace the stale tombstone")
+	require.True(t, exists, "dispatch registration must consume the pending stop")
 	require.False(t, record.alreadyDone, "Dispatch registration should clear the tombstone state")
-	require.True(t, record.isDispatch, "Dispatch receiver should register normally after stale tombstone cleanup")
+	require.True(t, record.isDispatch)
 	require.Equal(t, receiverUid, record.receiver.Uid, "Dispatch receiver should be recorded")
-	require.False(t, dispatchReceiver.ReceiverDone, "Dispatch receiver should not be spuriously canceled")
+	require.False(t, dispatchReceiver.ReceiverDone, "a normal stop is not a failed connection")
+	require.True(t, dispatchReceiver.ReceiverStopped.Load(), "a stop before registration must be retained")
 }
 
 func TestCancelPipelineSending_TombstoneCleansOnSessionClose(t *testing.T) {

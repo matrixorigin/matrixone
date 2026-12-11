@@ -16,6 +16,7 @@ package dispatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -80,6 +81,9 @@ func sendToAllRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) 
 			return true, nil
 		}
 	}
+	if ap.ctr.remoteRegsCnt == 0 {
+		return ap.ctr.localRegsCnt == 0, nil
+	}
 
 	{ // send to remote regs
 		encodeData, errEncode := bat.MarshalBinaryWithBuffer(&ap.ctr.marshalBuf, true)
@@ -94,14 +98,14 @@ func sendToAllRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) 
 			// SendToAll requires strict failure checking
 			// If any receiver fails, we must report error to prevent data loss
 			remove, err := sendBatchToClientSession(proc.Ctx, encodeData, receiver, FailureModeStrict, receiverID)
-			if err != nil {
+			if err != nil && !errors.Is(err, process.ErrRemoteReceiverStopped) {
 				return false, err
 			}
 
 			if remove {
 				ap.ctr.removeIdxReceiver(i)
 				if ap.ctr.remoteRegsCnt == 0 {
-					return true, nil
+					return ap.ctr.localRegsCnt == 0, nil
 				}
 				i--
 			}
@@ -143,16 +147,13 @@ func sendBatToIndex(ap *Dispatch, proc *process.Process, bat *batch.Batch, shuff
 
 				// Shuffle requires strict failure checking
 				// If target receiver fails, data for this shuffle key will be lost
-				remove, errSend := sendBatchToClientSession(proc.Ctx, encodeData, r, FailureModeStrict, receiverID)
-				if errSend != nil {
-					err = errSend
+				_, errSend := sendBatchToClientSession(proc.Ctx, encodeData, r, FailureModeStrict, receiverID)
+				if errors.Is(errSend, process.ErrRemoteReceiverStopped) {
+					ap.ctr.removeIdxReceiver(i)
 					break
 				}
-
-				if remove {
-					// In shuffle scenario, if target receiver is removed, it's a critical error
-					err = moerr.NewInternalError(proc.Ctx, fmt.Sprintf(
-						"shuffle target receiver %s was removed, data loss may occur", receiverID))
+				if errSend != nil {
+					err = errSend
 					break
 				}
 			}
@@ -199,14 +200,14 @@ func sendBatToMultiMatchedReg(ap *Dispatch, proc *process.Process, bat *batch.Ba
 				}
 
 				// Shuffle requires strict failure checking
-				remove, err := sendBatchToClientSession(proc.Ctx, encodeData, r, FailureModeStrict, receiverID)
+				_, err := sendBatchToClientSession(proc.Ctx, encodeData, r, FailureModeStrict, receiverID)
+				if errors.Is(err, process.ErrRemoteReceiverStopped) {
+					ap.ctr.removeIdxReceiver(i)
+					i--
+					continue
+				}
 				if err != nil {
 					return err
-				}
-
-				if remove {
-					return moerr.NewInternalError(proc.Ctx, fmt.Sprintf(
-						"shuffle target receiver %s was removed, data loss may occur", receiverID))
 				}
 			}
 		}
@@ -244,13 +245,18 @@ func shuffleToAllFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bo
 
 	ap.ctr.batchCnt[bat.ShuffleIDX]++
 	ap.ctr.rowCnt[bat.ShuffleIDX] += bat.RowCount()
+	var err error
 	if ap.ShuffleType == plan2.ShuffleToRegIndex {
-		return false, sendBatToIndex(ap, proc, bat, uint32(bat.ShuffleIDX))
+		err = sendBatToIndex(ap, proc, bat, uint32(bat.ShuffleIDX))
 	} else if ap.ShuffleType == plan2.ShuffleToLocalMatchedReg {
-		return false, sendBatToLocalMatchedReg(ap, proc, bat, uint32(bat.ShuffleIDX))
+		err = sendBatToLocalMatchedReg(ap, proc, bat, uint32(bat.ShuffleIDX))
 	} else {
-		return false, sendBatToMultiMatchedReg(ap, proc, bat, uint32(bat.ShuffleIDX))
+		err = sendBatToMultiMatchedReg(ap, proc, bat, uint32(bat.ShuffleIDX))
 	}
+	if err != nil {
+		return false, err
+	}
+	return ap.ctr.localRegsCnt == 0 && ap.ctr.remoteRegsCnt == 0, nil
 }
 
 // send to all receiver (include LocalReceiver and RemoteReceiver)
@@ -318,6 +324,7 @@ func sendToAnyRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) 
 	// We can try other receivers if one fails
 	maxRetries := len(ap.ctr.remoteReceivers)
 	retriesLeft := maxRetries
+	failed := false
 
 	for retriesLeft > 0 {
 		if ap.ctr.remoteRegsCnt == 0 {
@@ -331,14 +338,21 @@ func sendToAnyRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) 
 
 		// SendToAny uses tolerant mode - can failover to other receivers
 		remove, err := sendBatchToClientSession(proc.Ctx, encodeData, reg, FailureModeTolerant, receiverID)
-		if err != nil {
+		stopped := errors.Is(err, process.ErrRemoteReceiverStopped)
+		if err != nil && !stopped {
 			// Network error or other critical error
 			return false, err
 		}
 
 		if remove {
+			failed = failed || !stopped
 			// Receiver is done, try next one
 			ap.ctr.removeIdxReceiver(regIdx)
+			if ap.ctr.remoteRegsCnt == 0 && !failed {
+				// A normal early stop is not a failed receiver. The caller can
+				// continue with local receivers, or finish if there are none.
+				return true, nil
+			}
 			ap.ctr.sendCnt++
 			retriesLeft--
 			continue
@@ -390,8 +404,8 @@ func sendToAnyFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool,
 //   - receiverID: receiver identifier for error messages
 //
 // Returns:
-//   - receiverDone: whether the receiver is done (normally or abnormally)
-//   - err: error if any
+//   - receiverDone: whether the receiver should be removed
+//   - err: ErrRemoteReceiverStopped for an intentional stop, or a failure
 //
 // Critical fix for silent data loss:
 // When ReceiverDone=true, the behavior depends on failureMode:
@@ -406,6 +420,9 @@ func sendBatchToClientSession(
 ) (receiverDone bool, err error) {
 	wcs.Lock()
 	defer wcs.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	if wcs.ReceiverDone {
 		// Critical fix: distinguish between strict and tolerant modes
@@ -434,12 +451,18 @@ func sendBatchToClientSession(
 			return true, nil
 		}
 	}
+	if wcs.ReserveBatch == nil && wcs.ReceiverStopped.Load() {
+		return stoppedReceiverResult(ctx, wcs)
+	}
 
 	var batchSequence uint64
 	batchSent := false
 	if wcs.ReserveBatch != nil {
 		batchSequence, err = wcs.ReserveBatch(ctx, uint64(len(encodeBatData)))
 		if err != nil {
+			if errors.Is(err, process.ErrRemoteReceiverStopped) {
+				return stoppedReceiverResult(ctx, wcs)
+			}
 			return false, err
 		}
 		defer func() {
@@ -497,4 +520,20 @@ func sendBatchToClientSession(
 	}
 	batchSent = true
 	return false, nil
+}
+
+func stoppedReceiverResult(ctx context.Context, wcs *process.WrapCs) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if wcs.Cs != nil {
+		if sessionCtx := wcs.Cs.SessionCtx(); sessionCtx != nil && sessionCtx.Err() != nil {
+			return false, moerr.NewStreamClosed(ctx)
+		}
+	}
+	select {
+	case wcs.Err <- nil:
+	default:
+	}
+	return true, process.ErrRemoteReceiverStopped
 }

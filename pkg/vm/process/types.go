@@ -54,6 +54,9 @@ import (
 
 var (
 	NormalEndRegisterMessage = NewRegMsg(nil)
+	// ErrRemoteReceiverStopped is an internal signal that this receiver no
+	// longer needs batches; it is not a query or connection failure.
+	ErrRemoteReceiverStopped = moerr.NewInternalErrorNoCtx("remote receiver stopped")
 )
 
 // EmptySqlModeSentinel is used to distinguish an explicitly-empty (non-strict)
@@ -536,15 +539,18 @@ type sqlHelper interface {
 // WrapCs record information about pipeline's remote receiver.
 type WrapCs struct {
 	sync.RWMutex
-	ReceiverDone  bool
-	MsgId         uint64
-	Uid           uuid.UUID
-	Cs            morpc.ClientSession
-	Err           chan error
-	ReserveBatch  func(context.Context, uint64) (uint64, error)
-	RollbackBatch func(uint64)
-	BatchCredits  uint32
-	ByteCredits   uint64
+	ReceiverDone bool
+	// ReceiverStopped is separate from ReceiverDone, which records a failed
+	// connection. It must be observable while a sender waits for batch credit.
+	ReceiverStopped atomic.Bool
+	MsgId           uint64
+	Uid             uuid.UUID
+	Cs              morpc.ClientSession
+	Err             chan error
+	ReserveBatch    func(context.Context, uint64) (uint64, error)
+	RollbackBatch   func(uint64)
+	BatchCredits    uint32
+	ByteCredits     uint64
 }
 
 // RemotePipelineInformationChannel used to deliver remote receiver pipeline's information.

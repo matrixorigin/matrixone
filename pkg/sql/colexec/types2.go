@@ -33,31 +33,10 @@ func (srv *Server) RecordDispatchPipeline(
 	srv.receivedRunningPipeline.Lock()
 	defer srv.receivedRunningPipeline.Unlock()
 
-	// check if sender has sent a stop running message.
+	// A stream ID is unique within its session. A stop received before this
+	// registration therefore belongs to this receiver, not a previous stream.
 	if v, ok := srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline[key]; ok && v.alreadyDone {
-		// Fix: Check if this is a stale record created by CancelPipelineSending
-		// before RecordDispatchPipeline was called (race condition).
-		// If receiver is nil, it means CancelPipelineSending created this record
-		// when the pipeline wasn't registered yet. We should clean it up and
-		// allow the normal registration to proceed.
-		if v.receiver == nil || v.receiver.Uid != dispatchReceiver.Uid {
-			// This is a stale record created by CancelPipelineSending before
-			// RecordDispatchPipeline was called. Clean it up and proceed with
-			// normal registration.
-			logutil.Debug("RecordDispatchPipeline cleaning stale record",
-				zap.Uint64("streamID", streamID))
-			delete(srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline, key)
-		} else {
-			// This is a legitimate cancellation - the same receiver was already registered
-			// and then cancelled. Set ReceiverDone to true.
-			logutil.Debug("RecordDispatchPipeline setting ReceiverDone=true (legitimate cancellation)",
-				zap.Uint64("streamID", streamID),
-				zap.String("existingReceiverUid", v.receiver.Uid.String()))
-			dispatchReceiver.Lock()
-			dispatchReceiver.ReceiverDone = true
-			dispatchReceiver.Unlock()
-			return
-		}
+		dispatchReceiver.ReceiverStopped.Store(true)
 	}
 
 	value := runningPipelineInfo{
@@ -123,7 +102,9 @@ func (srv *Server) CancelPipelineSending(
 			zap.Bool("hasReceiver", v.receiver != nil),
 			zap.Bool("isDispatch", v.isDispatch))
 
-		if !v.isDispatch {
+		if v.isDispatch {
+			v.receiver.ReceiverStopped.Store(true)
+		} else {
 			// Only cancel non-dispatch pipelines (query execution pipelines)
 			logutil.Debug("CancelPipelineSending canceling non-dispatch pipeline",
 				zap.Uint64("streamID", streamID))

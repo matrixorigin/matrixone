@@ -684,6 +684,68 @@ func TestMessageReceiverSendBatchUsesNegotiatedCredits(t *testing.T) {
 	require.NoError(t, flow.acknowledge(sent.GetBatchSequence()))
 }
 
+func TestRemoteDispatchStopUnblocksCreditWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctrl := gomock.NewController(t)
+	session := mock_morpc.NewMockClientSession(ctrl)
+	session.EXPECT().SessionCtx().Return(context.Background()).AnyTimes()
+	server := colexec.NewServer("")
+	proc := testutil.NewProcess(t)
+	proc.BuildPipelineContext(ctx)
+	uid := uuid.Must(uuid.NewV7())
+	notify := make(process.RemotePipelineInformationChannel)
+	require.NoError(t, server.PutProcIntoUuidMap(uid, proc, notify))
+	defer server.RemoveUuidsOwned([]uuid.UUID{uid}, notify)
+	flow := newPipelineBatchFlow(1, 1024)
+	receiver := &messageReceiverOnServer{
+		messageTyp:      pipeline.Method_PrepareDoneNotifyMessage,
+		messageUuid:     uid,
+		messageId:       401,
+		messageCtx:      ctx,
+		connectionCtx:   ctx,
+		clientSession:   session,
+		colexecServer:   server,
+		streamLifecycle: &pipelineStreamLifecycle{batchFlow: flow},
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- handlePipelineMessage(receiver) }()
+	var dispatchReceiver *process.WrapCs
+	select {
+	case dispatchReceiver = <-notify:
+	case <-time.After(time.Second):
+		t.Fatal("dispatch receiver did not register")
+	}
+	_, err := dispatchReceiver.ReserveBatch(context.Background(), 1)
+	require.NoError(t, err)
+	waitCtx := newSelectEntryContext(t)
+	waitDone := make(chan error, 1)
+	go func() {
+		_, err := dispatchReceiver.ReserveBatch(waitCtx, 1)
+		waitDone <- err
+	}()
+	select {
+	case <-waitCtx.entered:
+	case <-time.After(time.Second):
+		t.Fatal("credit reservation did not begin waiting")
+	}
+	server.CancelPipelineSending(session, receiver.messageId)
+	flow.stop(moerr.NewQueryInterrupted(context.Background()))
+	select {
+	case err := <-waitDone:
+		require.ErrorIs(t, err, process.ErrRemoteReceiverStopped)
+	case <-time.After(time.Second):
+		t.Fatal("receiver stop did not release the blocked credit reservation")
+	}
+	dispatchReceiver.Err <- nil
+	select {
+	case err := <-finished:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("stopped dispatch receiver did not finish")
+	}
+}
+
 func TestMessageReceiverSendFragmentedBatchRollsBackCreditOnWriteFailure(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	session := mock_morpc.NewMockClientSession(ctrl)
