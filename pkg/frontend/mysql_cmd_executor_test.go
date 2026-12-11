@@ -11551,7 +11551,7 @@ func TestExecRequestStmtPrepareAcceptsExplainAndSetVariable(t *testing.T) {
 		t.Cleanup(func() { buildPlanWithAuthorization = original })
 		internalErr := moerr.NewInternalError(ctx, "injected prepare planning failure")
 		buildPlanWithAuthorization = func(_ context.Context, _ FeSession, _ plan.CompilerContext,
-			stmt tree.Statement, _ *plan.PlanningInput) (*plan.Plan, error) {
+			stmt tree.Statement, _ *plan.PlanningInput, _ *tree.Select) (*plan.Plan, error) {
 			require.IsType(t, &tree.Select{}, stmt.(*tree.PrepareStmt).Stmt)
 			return nil, internalErr
 		}

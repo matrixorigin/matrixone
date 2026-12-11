@@ -1042,9 +1042,11 @@ type BindContext struct {
 	// validate against it, never against the hidden carried columns the
 	// composition appends under the star.
 	ordinaryVisibleArity int
-	// Deferred original-subject lookups used only when a nested binder
-	// reaches a synthetic page after its own local lookup.
+	// Deferred original-subject lookups used when a nested binder reaches
+	// a synthetic page after its own local lookup, or when that page binds
+	// a fully qualified direct ORDER expression.
 	paginationCarryLookup map[paginationCarryName]paginationCarryBinding
+	bindingPageOrder      bool
 
 	builder *QueryBuilder
 	// Internal UPDATE/DELETE target projections need the persisted value for

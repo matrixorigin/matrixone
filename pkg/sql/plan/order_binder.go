@@ -355,6 +355,14 @@ func NewOrderBinder(projectionBinder *ProjectionBinder, selectList tree.SelectEx
 }
 
 func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
+	// The synthetic page's qualified subject lookups are also available
+	// to direct sort references. Limit their depth-zero use to ORDER BY;
+	// other bindings retain their authored scope.
+	if len(b.ctx.paginationCarryLookup) != 0 {
+		previous := b.ctx.bindingPageOrder
+		b.ctx.bindingPageOrder = true
+		defer func() { b.ctx.bindingPageOrder = previous }()
+	}
 	// DML's generated storage projection is outside the user's ORDER BY scope.
 	useOutput := b.ctx.dmlPhysicalRefs == nil
 	// Parentheses do not turn a top-level ORDER BY name into a nested

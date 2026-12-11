@@ -1618,6 +1618,25 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 					valueScalar := "select " + physical + ".b from " + source + " limit 1"
 					query(t, fmt.Sprintf(physicalPage, "page_physical.a", grouping, valueScalar), []string{"a"}, [][]int{{2}})
 				}
+				// The direct sort key must retain its full input identity, just
+				// as a nested scalar reference does. Tie cases distinguish a
+				// correctly bound key from an ignored or constant sort.
+				directPage := strings.Replace(physicalPage, ", a asc", ", "+physical+".a asc", 1)
+				for _, grouping := range []string{"", "group by page_physical.a,page_physical.b", "group by " + physical + ".a," + physical + ".b", "group by 1," + physical + ".b"} {
+					valueScalar := "select " + physical + ".b from " + source + " limit 1"
+					query(t, fmt.Sprintf(directPage, "page_physical.a", grouping, valueScalar), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(directPage, "page_physical.a", grouping, "select 1"), []string{"a"}, [][]int{{1}})
+					descPage := strings.Replace(directPage, physical+".a asc", "("+physical+".a) desc", 1)
+					query(t, fmt.Sprintf(descPage, "page_physical.a", grouping, "select 1"), []string{"a"}, [][]int{{2}})
+				}
+				// A compound sort may carry a hidden nonprojected input.
+				// Likewise a projection alias named b must not replace the
+				// database-qualified physical b used by ORDER BY.
+				compoundPage := strings.Replace(directPage, physical+".a asc", "("+physical+".b+0) asc", 1)
+				query(t, fmt.Sprintf(compoundPage, "page_physical.a", "", "select 1"), []string{"a"}, [][]int{{2}})
+				query(t, fmt.Sprintf(compoundPage, "page_physical.a,page_physical.a as b", "group by 1,"+physical+".b", "select 1"), []string{"a"}, [][]int{{2}})
+				_, directGroupErr := conn.ExecContext(ctx, fmt.Sprintf(compoundPage, "page_physical.a", "group by "+physical+".a", "select 1"))
+				require.Error(t, directGroupErr, "a nongrouped input must not become a valid hidden sort key")
 				// Neither a known local schema nor an ungrouped terminal
 				// should erase the database-qualified input identity.
 				query(t, fmt.Sprintf(physicalPage, "page_physical.a", "", "select "+physical+".b from dual"), []string{"a"}, [][]int{{2}})
@@ -1626,6 +1645,9 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 				defer cleanupSQLIntegration(t, cn, "drop database if exists r6254_peer")
 				exec("create table r6254_peer.page_physical(a int,b int)")
 				exec("insert into r6254_peer.page_physical values(1,99)")
+				wrongDirect := strings.Replace(directPage, physical+".a asc", "r6254_peer.page_physical.a asc", 1)
+				_, wrongDirectErr := conn.ExecContext(ctx, fmt.Sprintf(wrongDirect, "page_physical.a", "", "select 1"))
+				require.ErrorContains(t, wrongDirectErr, "missing FROM-clause entry")
 				grouping := "group by page_physical.a,page_physical.b"
 				// The same table spelling in a different schema must not
 				// shadow the outer physical relation's qualified column.

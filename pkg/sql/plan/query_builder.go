@@ -7792,12 +7792,26 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				return true
 			})
 		}
+		// Fully qualified references must preserve the database as well as
+		// the relation and column. Defer their ownership proof to the real
+		// subject bind, on both the direct ORDER and nested scalar paths.
+		var deferredKeys []paginationCarryName
+		deferredSeen := make(map[paginationCarryName]bool)
+		recordDeferred := func(un *tree.UnresolvedName) {
+			key := paginationCarryName{database: un.DbName(), table: un.TblName(), column: un.ColName()}
+			if !deferredSeen[key] {
+				deferredSeen[key] = true
+				deferredKeys = append(deferredKeys, key)
+			}
+		}
 		qualifiedKeys := map[string]struct{}{}
 		recordName := func(un *tree.UnresolvedName) {
 			if un.Star || un.NumParts < 1 || un.CStrParts[0] == nil {
 				return
 			}
-			if un.NumParts == 2 && un.CStrParts[1] != nil {
+			if un.NumParts == 3 && un.CStrParts[2] != nil && un.CStrParts[1] != nil {
+				recordDeferred(un)
+			} else if un.NumParts == 2 && un.CStrParts[1] != nil {
 				qual, col := un.CStrParts[1].Compare(), un.ColName()
 				qkey := qual + "\x00" + col
 				if _, seen := qualifiedKeys[qkey]; !seen {
@@ -8200,11 +8214,6 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// subject-owned carries. Resolve local schemas in the ORDER's
 		// authored scope, NOT the deeper subject's same-name CTEs.
 		correlatedRefs := make(map[*tree.UnresolvedName]struct{})
-		// Unknown-schema references are not free-name proofs. Preserve the
-		// authored spelling and let the real subject bind provide a
-		// deferred lookup when a child binder actually needs it.
-		var deferredKeys []paginationCarryName
-		deferredSeen := make(map[paginationCarryName]bool)
 		localColumns := func(te tree.TableExpr, localScopes []*tree.With) []string {
 			savedProvided, savedOrdered, savedCapturing := provided, starOrdered, starCapturing
 			savedScopes, savedNested := scopes, nestedScopeStack
@@ -8231,13 +8240,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					if un.NumParts == 1 {
 						exprShadowNames[strings.ToLower(un.ColName())] = struct{}{}
 					}
-				}, func(un *tree.UnresolvedName) {
-					key := paginationCarryName{database: un.DbName(), table: un.TblName(), column: un.ColName()}
-					if !deferredSeen[key] {
-						deferredSeen[key] = true
-						deferredKeys = append(deferredKeys, key)
-					}
-				})
+				}, recordDeferred)
 				return false
 			})
 		}
