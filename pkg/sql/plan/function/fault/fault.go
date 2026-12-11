@@ -15,19 +15,23 @@
 package fj
 
 import (
+	"context"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/fagongzi/util/protoc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
@@ -58,15 +62,19 @@ func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 	arg1, _ := args1.GetStrValue(0)
 	arg2, _ := args2.GetStrValue(0)
 
-	args := strings.Split(functionUtil.QuickBytesToStr(arg0), ".")
+	// Keep copies: fault-point arguments outlive the input vectors.
+	args := strings.SplitN(string(arg0), ".", 2)
+	if len(args) != 2 {
+		return moerr.NewInvalidInput(proc.Ctx, "fault injection target must be SERVICE.UUID[,UUID] or SERVICE.")
+	}
 	service, pods := serviceType(strings.ToUpper(args[0])), strings.Split(args[1], ",")
 	if pods[0] == "" {
 		pods = []string{}
 	}
-	command := strings.ToUpper(functionUtil.QuickBytesToStr(arg1))
-	parameter := functionUtil.QuickBytesToStr(arg2)
+	command := strings.ToUpper(string(arg1))
+	parameter := string(arg2)
 
-	if service != tn && service != cn && service != all {
+	if service != tn && service != cn && service != log && service != all {
 		return moerr.NewNotSupportedf(proc.Ctx, "service %s not supported", service)
 	}
 
@@ -79,8 +87,65 @@ func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 	if service == cn || service == all {
 		res = append(res, CNFaultInject(pods, command, parameter, proc)...)
 	}
+	if service == log {
+		res = append(res, LogFaultInject(pods, command, parameter, proc)...)
+	}
 
 	return rs.AppendBytes(json.Pretty(res), false)
+}
+
+// LogFaultInject sends a control request to each selected LogStore. The
+// HAKeeper cluster details, rather than the CN/TN cluster cache, own addresses.
+func LogFaultInject(pods []string, command, parameter string, proc *process.Process) []PodResponse {
+	if proc.GetHaKeeper() == nil {
+		return []PodResponse{{PodType: log, ErrorStr: "HAKeeper client unavailable"}}
+	}
+	ctx, cancel := context.WithTimeout(proc.Ctx, 10*time.Second)
+	defer cancel()
+	details, err := proc.GetHaKeeper().GetClusterDetails(ctx)
+	if err != nil {
+		return []PodResponse{{PodType: log, ErrorStr: err.Error()}}
+	}
+	addresses := make(map[string]string, len(details.LogStores))
+	for _, store := range details.LogStores {
+		if store.ServiceAddress != "" {
+			addresses[store.UUID] = store.ServiceAddress
+		}
+	}
+	if len(pods) == 0 {
+		for id := range addresses {
+			pods = append(pods, id)
+		}
+		sort.Strings(pods)
+		if len(pods) == 0 {
+			return []PodResponse{{PodType: log, ErrorStr: "no LogStores in cluster details"}}
+		}
+	}
+	results := make([]PodResponse, len(pods))
+	var workers sync.WaitGroup
+	for index, id := range pods {
+		workers.Add(1)
+		go func(index int, id string) {
+			defer workers.Done()
+			result := PodResponse{PodType: log, PodID: id}
+			address, ok := addresses[id]
+			if !ok {
+				result.ErrorStr = "LogStore not found in cluster details"
+			} else {
+				perNodeCtx, nodeCancel := context.WithTimeout(ctx, 5*time.Second)
+				value, err := logservice.InjectFault(perNodeCtx, proc.GetService(), address, command, parameter)
+				nodeCancel()
+				if err != nil {
+					result.ErrorStr = err.Error()
+				} else {
+					unmarshalResp(command, []byte(value), &result)
+				}
+			}
+			results[index] = result
+		}(index, id)
+	}
+	workers.Wait()
+	return results
 }
 
 func CNFaultInject(pods []string, command string, parameter string, proc *process.Process) []PodResponse {

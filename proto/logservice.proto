@@ -264,6 +264,7 @@ enum MethodType {
   READ_LSN = 27;
   UPDATE_LEASEHOLDER_ID = 28;
   CLAIM_TN_LEASE = 29;
+  FAULT_INJECT = 35;
 };
 
 enum RecordType {
@@ -328,6 +329,11 @@ message CNStateLabel {
   map<string, metadata.LabelList> Labels = 3 [(gogoproto.nullable) = false];
 }
 
+message FaultInjectRequest {
+  string Method = 1;
+  string Parameters = 2;
+}
+
 message Request {
   uint64 RequestID               = 1;
   MethodType Method              = 2;
@@ -345,6 +351,7 @@ message Request {
   uint64 NonVotingReplicaNum     = 14;
   Locality NonVotingLocality     = 15;
   CheckHealth CheckHealth        = 16;
+  FaultInjectRequest FaultInjectRequest = 18;
 };
 
 message LogResponse {
@@ -371,6 +378,7 @@ message Response {
   ShardInfoQueryResult ShardInfo = 10;
   AllocateIDResponse AllocateID  = 11;
   CheckerState CheckerState      = 12;
+  string FaultInjectResult       = 13;
 };
 
 message LogRecordResponse {
