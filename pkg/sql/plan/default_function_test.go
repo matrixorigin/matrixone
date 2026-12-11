@@ -1,0 +1,705 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/stretchr/testify/require"
+)
+
+func mustParseDefaultColRef(t *testing.T, name string) *tree.UnresolvedName {
+	t.Helper()
+	parts := strings.Split(name, ".")
+	cstrs := make([]*tree.CStr, len(parts))
+	for i, p := range parts {
+		cstrs[i] = tree.NewCStr(p, 1)
+	}
+	return tree.NewUnresolvedName(cstrs...)
+}
+
+func registerDefaultFuncTestTable(t *testing.T, mock *MockOptimizer, createSQL string) {
+	t.Helper()
+	p, err := buildSingleStmt(mock, t, createSQL)
+	require.NoError(t, err)
+	td := p.GetDdl().GetCreateTable().GetTableDef()
+	require.NotNil(t, td)
+	if td.DbName == "" {
+		td.DbName = "tpch"
+	}
+	hasRowID := false
+	for _, c := range td.Cols {
+		if c.Name == catalog.Row_ID {
+			hasRowID = true
+			break
+		}
+	}
+	if !hasRowID {
+		td.Cols = append(td.Cols, &planpb.ColDef{
+			Name:   catalog.Row_ID,
+			Hidden: true,
+			Typ:    planpb.Type{Id: int32(types.T_Rowid)},
+		})
+	}
+	td.Name2ColIndex = make(map[string]int32, len(td.Cols))
+	for i, c := range td.Cols {
+		td.Name2ColIndex[c.Name] = int32(i)
+	}
+	mock.ctxt.tables[td.Name] = td
+	mock.ctxt.objects[td.Name] = &planpb.ObjectRef{
+		SchemaName: td.DbName,
+		ObjName:    td.Name,
+	}
+	t.Cleanup(func() {
+		delete(mock.ctxt.tables, td.Name)
+		delete(mock.ctxt.objects, td.Name)
+	})
+}
+
+func TestDefaultFunctionBindAndPlan(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, `
+		CREATE TABLE def_t (
+			id INT PRIMARY KEY AUTO_INCREMENT,
+			a INT DEFAULT 42,
+			b VARCHAR(20) DEFAULT 'hello',
+			c INT NULL,
+			nn INT NOT NULL,
+			du DECIMAL(10, 2) UNSIGNED DEFAULT 3.14,
+			e ENUM('x', 'y') DEFAULT 'y',
+			s SET('r', 'w') DEFAULT 'r',
+			expr_def INT DEFAULT (1 + 2),
+			ts_def DATETIME DEFAULT CURRENT_TIMESTAMP,
+			ts_nn_def DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			ts_now_nn DATETIME NOT NULL DEFAULT NOW(),
+			ts_expr_def DATETIME DEFAULT (CURRENT_TIMESTAMP),
+			gen INT GENERATED ALWAYS AS (a + 1) STORED
+		)
+	`)
+
+	// View over def_t
+	viewData, err := json.Marshal(ViewData{
+		Stmt:            "CREATE VIEW v_def_t AS SELECT a, nn, a + 1 AS expr_col FROM def_t",
+		DefaultDatabase: "tpch",
+		SecurityType:    "DEFINER",
+	})
+	require.NoError(t, err)
+	mock.ctxt.tables["v_def_t"] = &planpb.TableDef{
+		Name:      "v_def_t",
+		DbName:    "tpch",
+		TableType: catalog.SystemViewRel,
+		ViewSql: &planpb.ViewDef{
+			View: string(viewData),
+		},
+		Cols: []*planpb.ColDef{
+			{Name: "a", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[1].Typ.Id}},
+			{Name: "nn", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[4].Typ.Id, NotNullable: true}},
+			{Name: "expr_col", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[1].Typ.Id}},
+		},
+	}
+	mock.ctxt.objects["v_def_t"] = &planpb.ObjectRef{
+		SchemaName: "tpch",
+		ObjName:    "v_def_t",
+	}
+	t.Cleanup(func() {
+		delete(mock.ctxt.tables, "v_def_t")
+		delete(mock.ctxt.objects, "v_def_t")
+	})
+
+	t.Run("select literal, unsigned decimal, enum, set, auto_increment and nullable defaults", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, "SELECT DEFAULT(id), DEFAULT(a), DEFAULT(def_t.b), DEFAULT(tpch.def_t.c), DEFAULT(du), DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s) FROM def_t")
+		require.NoError(t, err)
+		require.NotNil(t, p)
+
+		ctx := mock.ctxt.GetContext()
+		proc := mock.ctxt.GetProcess()
+		for _, typID := range []types.T{
+			types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+			types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+			types.T_float32, types.T_float64,
+		} {
+			col := &planpb.ColDef{
+				Name: "c",
+				Typ:  planpb.Type{Id: int32(typID), NotNullable: true, AutoIncr: true},
+			}
+			expr, err := resolveColumnDefaultFuncExpr(ctx, col, "c", "tpch", proc, false, "", "")
+			require.NoError(t, err, typID.String())
+			require.False(t, expr.Typ.AutoIncr)
+			require.NotNil(t, expr.GetLit(), typID.String())
+			require.False(t, expr.GetLit().Isnull, typID.String())
+		}
+		badCol := &planpb.ColDef{
+			Name: "c",
+			Typ:  planpb.Type{Id: int32(types.T_varchar), NotNullable: true, AutoIncr: true},
+		}
+		_, err = resolveColumnDefaultFuncExpr(ctx, badCol, "c", "tpch", proc, false, "", "")
+		require.Error(t, err)
+	})
+
+	t.Run("with rollup and window function preserves DEFAULT(col)", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, "SELECT a, DEFAULT(b), ROW_NUMBER() OVER () FROM def_t GROUP BY a WITH ROLLUP")
+		require.NoError(t, err)
+		require.NotNil(t, p)
+	})
+
+	t.Run("only_full_group_by allows DEFAULT(col) with aggregate", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, "SELECT DEFAULT(a), COUNT(*) FROM def_t")
+		require.NoError(t, err)
+		require.NotNil(t, p)
+	})
+
+	t.Run("rejects select alias", func(t *testing.T) {
+		_, err := runOneStmt(mock, t, "SELECT 1 AS alias_x, DEFAULT(alias_x) FROM def_t")
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadFieldError))
+	})
+
+	t.Run("mergeable derived table and CTE resolve base default, non-mergeable or computed report 1364", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM def_t) d1) d2",
+			"WITH cte AS (SELECT a FROM def_t) SELECT DEFAULT(a) FROM cte",
+		} {
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			require.NotNil(t, p)
+		}
+
+		for _, sql := range []string{
+			"SELECT DEFAULT(nn) FROM def_t",
+			"SELECT DEFAULT(gen) FROM def_t",
+			"SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t LIMIT 1) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM def_t LIMIT 1) d1) d2",
+			"SELECT DEFAULT(a) FROM (SELECT DISTINCT a FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t GROUP BY a) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t HAVING a > 0) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t HAVING 1 = 1) dt",
+			"SELECT DEFAULT(a) FROM (SELECT MAX(a) AS a FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t UNION ALL SELECT a FROM def_t) dt",
+			"WITH RECURSIVE cte AS (SELECT a FROM def_t UNION ALL SELECT a + 1 FROM cte WHERE a < 10) SELECT DEFAULT(a) FROM cte",
+		} {
+			_, err := runOneStmt(mock, t, sql)
+			require.Error(t, err, sql)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "sql=%s err=%v", sql, err)
+		}
+	})
+
+	t.Run("expression default errors (3773) and bare CURRENT_TIMESTAMP defaults", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT DEFAULT(expr_def) FROM def_t",
+			"SELECT DEFAULT(ts_expr_def) FROM def_t",
+		} {
+			_, err := runOneStmt(mock, t, sql)
+			require.Error(t, err, sql)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrDefaultAsValGenerated), "sql=%s err=%v", sql, err)
+		}
+
+		for _, sql := range []string{
+			"SELECT DEFAULT(ts_def), DEFAULT(ts_nn_def), DEFAULT(ts_now_nn) FROM def_t",
+		} {
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			require.NotNil(t, p)
+		}
+
+		ctx := mock.ctxt.GetContext()
+		proc := mock.ctxt.GetProcess()
+		tsNullCol := mock.ctxt.tables["def_t"].Cols[9]
+		require.Equal(t, "ts_def", tsNullCol.Name)
+		tsNullExpr, err := resolveColumnDefaultFuncExpr(ctx, tsNullCol, "ts_def", "tpch", proc, false, "", "")
+		require.NoError(t, err)
+		require.NotNil(t, tsNullExpr.GetLit())
+		require.True(t, tsNullExpr.GetLit().Isnull)
+
+		tsNNCol := mock.ctxt.tables["def_t"].Cols[10]
+		require.Equal(t, "ts_nn_def", tsNNCol.Name)
+		tsNNExpr, err := resolveColumnDefaultFuncExpr(ctx, tsNNCol, "ts_nn_def", "tpch", proc, false, "", "")
+		require.NoError(t, err)
+		require.NotNil(t, tsNNExpr.GetLit())
+		require.False(t, tsNNExpr.GetLit().Isnull)
+		require.Equal(t, int64(types.ZeroDatetime), tsNNExpr.GetLit().GetDatetimeval())
+
+		dtZero, err := temporalZeroDefaultExpr(ctx, planpb.Type{Id: int32(types.T_datetime), NotNullable: true})
+		require.NoError(t, err)
+		require.Equal(t, int64(types.ZeroDatetime), dtZero.GetLit().GetDatetimeval())
+		tsZero, err := temporalZeroDefaultExpr(ctx, planpb.Type{Id: int32(types.T_timestamp), NotNullable: true})
+		require.NoError(t, err)
+		require.Equal(t, int64(types.ZeroTimestamp), tsZero.GetLit().GetTimestampval())
+		dZero, err := temporalZeroDefaultExpr(ctx, planpb.Type{Id: int32(types.T_date), NotNullable: true})
+		require.NoError(t, err)
+		require.Equal(t, int32(types.ZeroDate), dZero.GetLit().GetDateval())
+		tmZero, err := temporalZeroDefaultExpr(ctx, planpb.Type{Id: int32(types.T_time), NotNullable: true})
+		require.NoError(t, err)
+		require.Equal(t, int64(0), tmZero.GetLit().GetTimeval())
+
+		_, err = temporalZeroDefaultExpr(ctx, planpb.Type{Id: int32(types.T_int64)})
+		require.Error(t, err)
+		require.False(t, isTemporalNowDefault(&planpb.Default{Expr: makePlan2Int64ConstExprWithType(1)}, planpb.Type{Id: int32(types.T_int64)}))
+	})
+
+	t.Run("view passthrough, nested view, and view-internal error boundaries", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, "SELECT DEFAULT(a) FROM v_def_t")
+		require.NoError(t, err)
+		require.NotNil(t, p)
+
+		for _, sql := range []string{
+			"SELECT DEFAULT(nn) FROM v_def_t",
+			"SELECT DEFAULT(expr_col) FROM v_def_t",
+		} {
+			_, err := runOneStmt(mock, t, sql)
+			require.Error(t, err, sql)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForViewField), "sql=%s err=%v", sql, err)
+		}
+
+		// Nested view: v2_def_t -> v_def_t -> def_t
+		v2Data, err := json.Marshal(ViewData{
+			Stmt:            "CREATE VIEW v2_def_t AS SELECT a, nn FROM v_def_t",
+			DefaultDatabase: "tpch",
+			SecurityType:    "DEFINER",
+		})
+		require.NoError(t, err)
+		mock.ctxt.tables["v2_def_t"] = &planpb.TableDef{
+			Name:      "v2_def_t",
+			DbName:    "tpch",
+			TableType: catalog.SystemViewRel,
+			ViewSql:   &planpb.ViewDef{View: string(v2Data)},
+			Cols: []*planpb.ColDef{
+				{Name: "a", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[1].Typ.Id}},
+				{Name: "nn", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[4].Typ.Id, NotNullable: true}},
+			},
+		}
+		mock.ctxt.objects["v2_def_t"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "v2_def_t"}
+		t.Cleanup(func() {
+			delete(mock.ctxt.tables, "v2_def_t")
+			delete(mock.ctxt.objects, "v2_def_t")
+		})
+		_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM v2_def_t")
+		require.NoError(t, err)
+		_, err = runOneStmt(mock, t, "SELECT DEFAULT(nn) FROM v2_def_t")
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForViewField))
+
+		// View-internal queries against base table or non-mergeable derived table must report 1364, not 1423.
+		vInnerDerivedData, err := json.Marshal(ViewData{
+			Stmt:            "CREATE VIEW v_inner_dt AS SELECT DEFAULT(a) AS x FROM (SELECT a FROM def_t LIMIT 1) dt",
+			DefaultDatabase: "tpch",
+			SecurityType:    "DEFINER",
+		})
+		require.NoError(t, err)
+		mock.ctxt.tables["v_inner_dt"] = &planpb.TableDef{
+			Name:      "v_inner_dt",
+			DbName:    "tpch",
+			TableType: catalog.SystemViewRel,
+			ViewSql:   &planpb.ViewDef{View: string(vInnerDerivedData)},
+			Cols:      []*planpb.ColDef{{Name: "x", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[1].Typ.Id}}},
+		}
+		mock.ctxt.objects["v_inner_dt"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "v_inner_dt"}
+		t.Cleanup(func() {
+			delete(mock.ctxt.tables, "v_inner_dt")
+			delete(mock.ctxt.objects, "v_inner_dt")
+		})
+		_, err = runOneStmt(mock, t, "SELECT x FROM v_inner_dt")
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
+
+		vInnerBaseData, err := json.Marshal(ViewData{
+			Stmt:            "CREATE VIEW v_inner_nn AS SELECT DEFAULT(nn) AS x FROM def_t",
+			DefaultDatabase: "tpch",
+			SecurityType:    "DEFINER",
+		})
+		require.NoError(t, err)
+		mock.ctxt.tables["v_inner_nn"] = &planpb.TableDef{
+			Name:      "v_inner_nn",
+			DbName:    "tpch",
+			TableType: catalog.SystemViewRel,
+			ViewSql:   &planpb.ViewDef{View: string(vInnerBaseData)},
+			Cols:      []*planpb.ColDef{{Name: "x", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[4].Typ.Id}}},
+		}
+		mock.ctxt.objects["v_inner_nn"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "v_inner_nn"}
+		t.Cleanup(func() {
+			delete(mock.ctxt.tables, "v_inner_nn")
+			delete(mock.ctxt.objects, "v_inner_nn")
+		})
+		_, err = runOneStmt(mock, t, "SELECT x FROM v_inner_nn")
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
+
+		// View wrapping non-mergeable derived table (1423) and non-mergeable view (1423 / 1364).
+		for _, vDef := range []struct {
+			name string
+			stmt string
+		}{
+			{"v_dt_limit", "CREATE VIEW v_dt_limit AS SELECT a FROM (SELECT a FROM def_t LIMIT 1) dt"},
+			{"v_limit", "CREATE VIEW v_limit AS SELECT a FROM def_t LIMIT 1"},
+		} {
+			vd, err := json.Marshal(ViewData{
+				Stmt:            vDef.stmt,
+				DefaultDatabase: "tpch",
+				SecurityType:    "DEFINER",
+			})
+			require.NoError(t, err)
+			mock.ctxt.tables[vDef.name] = &planpb.TableDef{
+				Name:      vDef.name,
+				DbName:    "tpch",
+				TableType: catalog.SystemViewRel,
+				ViewSql:   &planpb.ViewDef{View: string(vd)},
+				Cols:      []*planpb.ColDef{{Name: "a", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[1].Typ.Id}}},
+			}
+			mock.ctxt.objects[vDef.name] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: vDef.name}
+			name := vDef.name
+			t.Cleanup(func() {
+				delete(mock.ctxt.tables, name)
+				delete(mock.ctxt.objects, name)
+			})
+			_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM "+name)
+			require.Error(t, err, name)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForViewField), "view=%s err=%v", name, err)
+		}
+		_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt")
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
+	})
+
+	t.Run("hidden column and UpdateBinder qualifier rejection", func(t *testing.T) {
+		_, err := runOneStmt(mock, t, "SELECT DEFAULT(__mo_rowid) FROM def_t")
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadFieldError))
+
+		ub := NewUpdateBinder(mock.ctxt.GetContext(), nil, nil, mock.ctxt.tables["def_t"].Cols)
+		_, err = ub.BindDefaultFunc(mustParseDefaultColRef(t, "wrong_tbl.a"), 0)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadFieldError))
+	})
+
+	t.Run("DML contexts: INSERT, ODKU, UPDATE, REPLACE", func(t *testing.T) {
+		for _, sql := range []string{
+			"INSERT INTO def_t(id, a, b, nn) VALUES (1, DEFAULT(a), DEFAULT(a), 0)",
+			"INSERT INTO def_t(id, a, b, nn) VALUES (1, 10, 'x', 0) ON DUPLICATE KEY UPDATE a = DEFAULT(a)",
+			"UPDATE def_t SET a = DEFAULT(a) + 1",
+			"UPDATE def_t SET a = DEFAULT(a) + 5, e = DEFAULT(e), s = DEFAULT(s)",
+			"REPLACE INTO def_t SET id = 1, a = DEFAULT(a), nn = 0",
+		} {
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			require.NotNil(t, p)
+		}
+	})
+
+	t.Run("DDL default/partition reject DEFAULT(col), generated column allows valid DEFAULT(col) and rebinds on ALTER", func(t *testing.T) {
+		for _, sql := range []string{
+			"CREATE TABLE bad_def (a INT DEFAULT 1, b INT DEFAULT (DEFAULT(a)))",
+			"CREATE TABLE bad_gen_self (a INT DEFAULT 1, b INT GENERATED ALWAYS AS (DEFAULT(b)) STORED)",
+			"CREATE TABLE bad_gen_ref (a INT DEFAULT 1, b INT GENERATED ALWAYS AS (a + 1) STORED, c INT GENERATED ALWAYS AS (DEFAULT(b)) STORED)",
+			"CREATE TABLE bad_gen_fwd_ref (g1 INT GENERATED ALWAYS AS (DEFAULT(g2)) STORED, g2 INT GENERATED ALWAYS AS (1) STORED)",
+			"CREATE TABLE bad_gen_missing (a INT DEFAULT 1, b INT GENERATED ALWAYS AS (DEFAULT(no_such)) STORED)",
+		} {
+			_, err := buildSingleStmt(mock, t, sql)
+			require.Error(t, err, sql)
+		}
+
+		// Forward reference to DEFAULT(col) defined later in CREATE TABLE.
+		fwdPlan, err := buildSingleStmt(mock, t, "CREATE TABLE fwd_gen_t (g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, a INT NOT NULL DEFAULT 5)")
+		require.NoError(t, err)
+		fwdTd := fwdPlan.GetDdl().GetCreateTable().GetTableDef()
+		require.NotNil(t, fwdTd)
+		require.Contains(t, fwdTd.Cols[0].GeneratedCol.Expr.String(), "i32val:5")
+
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_def_t (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED)")
+		alterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_def_t ALTER a SET DEFAULT 6")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		copyTd := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+		require.NotNil(t, copyTd)
+		require.Equal(t, "g", copyTd.Cols[1].Name)
+		require.NotNil(t, copyTd.Cols[1].GeneratedCol)
+		// Rebound generated column expr should contain literal 6 (not 5).
+		gExprJSON := copyTd.Cols[1].GeneratedCol.Expr.String()
+		require.Contains(t, gExprJSON, "6")
+		require.NotContains(t, gExprJSON, "i64val:5")
+
+		// MODIFY COLUMN also uses COPY and rebinds generated columns using DEFAULT(col).
+		modPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_def_t MODIFY COLUMN a INT DEFAULT 7")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, modPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		modCopyTd := modPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+		require.NotNil(t, modCopyTd)
+		require.Contains(t, modCopyTd.Cols[1].GeneratedCol.Expr.String(), "7")
+
+		// COLLATE over DEFAULT(col) must be tracked for rebind and RENAME COLUMN guard.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_collate_t (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED)")
+		collateAlterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_collate_t ALTER a SET DEFAULT 'y'")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, collateAlterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		collateCopyTd := collateAlterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+		require.NotNil(t, collateCopyTd)
+		require.Contains(t, collateCopyTd.Cols[1].GeneratedCol.Expr.String(), "y")
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_collate_t RENAME COLUMN a TO b")
+		require.Error(t, err)
+
+		// RENAME COLUMN must reject renaming a column referenced only via DEFAULT(col).
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_def_only_t (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED)")
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_def_only_t RENAME COLUMN a TO b")
+		require.Error(t, err)
+		require.False(t, generatedColReferencesDefaultOf(mock.ctxt.GetContext(), "a + 1", "a"))
+		require.False(t, generatedColReferencesDefaultOf(mock.ctxt.GetContext(), "", "a"))
+
+		// Cover astContainsDefaultFunc and parseGeneratedColExprWithDefaultFunc branches.
+		for _, exprStr := range []string{
+			"DEFAULT(a)",
+			"(DEFAULT(a))",
+			"a + DEFAULT(a)",
+			"-DEFAULT(a)",
+			"a = DEFAULT(a)",
+			"a > 0 AND DEFAULT(a) > 0",
+			"a > 0 OR DEFAULT(a) > 0",
+			"a > 0 XOR DEFAULT(a) > 0",
+			"NOT (DEFAULT(a) IS NULL)",
+			"DEFAULT(a) IS NOT NULL",
+			"DEFAULT(a) IS UNKNOWN",
+			"DEFAULT(a) IS NOT UNKNOWN",
+			"DEFAULT(a) IS TRUE",
+			"DEFAULT(a) IS NOT TRUE",
+			"DEFAULT(a) IS FALSE",
+			"DEFAULT(a) IS NOT FALSE",
+			"a BETWEEN DEFAULT(a) AND 10",
+			"CAST(DEFAULT(a) AS SIGNED)",
+			"BIT_CAST(DEFAULT(a) AS INT)",
+			"IF(a > 0, DEFAULT(a), 0)",
+			"CASE WHEN a = 1 THEN DEFAULT(a) ELSE 0 END",
+		} {
+			stmt, expr, ok := parseGeneratedColExprWithDefaultFunc(mock.ctxt.GetContext(), exprStr)
+			require.True(t, ok, exprStr)
+			require.NotNil(t, expr, exprStr)
+			stmt.Free()
+		}
+		for _, badExprStr := range []string{"a + 1", "1, 2", "SELECT FROM"} {
+			_, _, ok := parseGeneratedColExprWithDefaultFunc(mock.ctxt.GetContext(), badExprStr)
+			require.False(t, ok, badExprStr)
+		}
+
+		// BIT_CAST(DEFAULT(a) AS INT) must be tracked for rebind and RENAME COLUMN guard.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_bitcast_t (a BINARY(4) DEFAULT 0x05000000, g INT GENERATED ALWAYS AS (BIT_CAST(DEFAULT(a) AS INT)) STORED)")
+		bitcastAlterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_bitcast_t ALTER a SET DEFAULT 0x08000000")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, bitcastAlterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		bitcastCopyTd := bitcastAlterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+		require.NotNil(t, bitcastCopyTd)
+		require.Contains(t, bitcastCopyTd.Cols[1].GeneratedCol.Expr.String(), `\010`)
+		require.NotContains(t, bitcastCopyTd.Cols[1].GeneratedCol.Expr.String(), `\005`)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_bitcast_t RENAME COLUMN a TO b")
+		require.Error(t, err)
+
+		// Unrelated metadata-only MODIFY/CHANGE COLUMN must remain eligible for INPLACE
+		// even when the table has a generated column referencing DEFAULT(other_col).
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_inplace_t (a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED)")
+		modUnrelatedPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modUnrelatedPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		chgUnrelatedPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t CHANGE COLUMN b b INT COMMENT 'updated2', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, chgUnrelatedPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		// Modifying the referenced column or the DEFAULT()-bearing generated column must require COPY.
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT DEFAULT 9, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t CHANGE COLUMN a a INT DEFAULT 9, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN g INT GENERATED ALWAYS AS (DEFAULT(a) + 2) STORED, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		require.False(t, columnChangeAffectsGeneratedDefaultFunc(mock.ctxt.GetContext(), nil, "a"))
+
+		// STATEMENT_DIGEST argument provenance: literal selects public overload,
+		// while user variable, column, and non-literal expression select undisclosed overload.
+		extractDigestFunc := func(p *planpb.Plan) *planpb.Function {
+			t.Helper()
+			nodes := p.GetQuery().GetNodes()
+			require.NotEmpty(t, nodes)
+			projList := nodes[len(nodes)-1].GetProjectList()
+			require.NotEmpty(t, projList)
+			fn := projList[0].GetF()
+			require.NotNil(t, fn)
+			return fn
+		}
+
+		litDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST('SELECT FROM')")
+		require.NoError(t, err)
+		litFn := extractDigestFunc(litDigestPlan)
+		_, litOv := function.DecodeOverloadID(litFn.GetFunc().GetObj())
+		require.False(t, function.IsStatementDigestUndisclosedOverload(litOv))
+
+		varDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST_TEXT(@digest_sql)")
+		require.NoError(t, err)
+		varFn := extractDigestFunc(varDigestPlan)
+		_, varOv := function.DecodeOverloadID(varFn.GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(varOv))
+
+		exprDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST(CONCAT('SELECT ', 'FROM'))")
+		require.NoError(t, err)
+		exprFn := extractDigestFunc(exprDigestPlan)
+		_, exprOv := function.DecodeOverloadID(exprFn.GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(exprOv))
+
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE digest_src_t (s VARCHAR(100))")
+		colDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST(s) FROM digest_src_t")
+		require.NoError(t, err)
+		colFn := extractDigestFunc(colDigestPlan)
+		_, colOv := function.DecodeOverloadID(colFn.GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(colOv))
+
+		// Parenthesized literal retains literal provenance; CAST and PREPARE markers stay undisclosed.
+		parenLitPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST(('SELECT FROM'))")
+		require.NoError(t, err)
+		parenLitFn := extractDigestFunc(parenLitPlan)
+		_, parenLitOv := function.DecodeOverloadID(parenLitFn.GetFunc().GetObj())
+		require.False(t, function.IsStatementDigestUndisclosedOverload(parenLitOv))
+
+		castDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST(CAST('SELECT FROM' AS CHAR))")
+		require.NoError(t, err)
+		castFn := extractDigestFunc(castDigestPlan)
+		_, castOv := function.DecodeOverloadID(castFn.GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(castOv))
+
+		prepDigestPlan, err := buildSingleStmt(mock, t, "PREPARE p_digest FROM 'SELECT STATEMENT_DIGEST(?)'")
+		require.NoError(t, err)
+		prepExecPlan := resolveQueryPlan(prepDigestPlan).GetQuery()
+		require.NotNil(t, prepExecPlan)
+		prepProj := prepExecPlan.GetNodes()[len(prepExecPlan.GetNodes())-1].GetProjectList()
+		require.NotEmpty(t, prepProj)
+		_, prepOv := function.DecodeOverloadID(prepProj[0].GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(prepOv))
+
+		// Synthetic BindFuncExprImplByPlanExpr without AST literal provenance must select undisclosed.
+		litArg := makePlan2StringConstExprWithType("SELECT FROM")
+		synthBound, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), "statement_digest", []*planpb.Expr{litArg})
+		require.NoError(t, err)
+		_, synthOv := function.DecodeOverloadID(synthBound.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(synthOv))
+
+		// rebindFuncExprImplByPlanExpr preserves undisclosed, keeps public only for literal args,
+		// and conservatively selects undisclosed when originalBoundExpr is nil without AST marker.
+		rebindFromUndisclosed, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), synthBound.GetF(), "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, synthBound, false)
+		require.NoError(t, err)
+		_, rebindUndisclosedOv := function.DecodeOverloadID(rebindFromUndisclosed.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindUndisclosedOv))
+
+		publicBoundExpr := &planpb.Expr{
+			Typ:  litDigestPlan.GetQuery().GetNodes()[len(litDigestPlan.GetQuery().GetNodes())-1].GetProjectList()[0].Typ,
+			Expr: &planpb.Expr_F{F: litFn},
+		}
+		rebindFromPublicLit, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), litFn, "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, publicBoundExpr, false)
+		require.NoError(t, err)
+		_, rebindPublicLitOv := function.DecodeOverloadID(rebindFromPublicLit.GetF().GetFunc().GetObj())
+		require.False(t, function.IsStatementDigestUndisclosedOverload(rebindPublicLitOv))
+
+		colArg := &planpb.Expr{
+			Typ: planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_Col{
+				Col: &planpb.ColRef{RelPos: 0, ColPos: 0},
+			},
+		}
+		rebindFromPublicCol, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), litFn, "statement_digest", []*planpb.Expr{colArg}, nil, publicBoundExpr, false)
+		require.NoError(t, err)
+		_, rebindPublicColOv := function.DecodeOverloadID(rebindFromPublicCol.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindPublicColOv))
+
+		rebindNilOrig, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), litFn, "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nil, false)
+		require.NoError(t, err)
+		_, rebindNilOrigOv := function.DecodeOverloadID(rebindNilOrig.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindNilOrigOv))
+
+		rebindNilOrigWithMarker, err := rebindFuncExprImplByPlanExpr(
+			function.WithStatementDigestLiteralArg(mock.ctxt.GetContext(), true),
+			litFn, "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nil, false)
+		require.NoError(t, err)
+		_, rebindMarkerOv := function.DecodeOverloadID(rebindNilOrigWithMarker.GetF().GetFunc().GetObj())
+		require.False(t, function.IsStatementDigestUndisclosedOverload(rebindMarkerOv))
+
+		// Metadata-only ALTER on a column referenced by DEFAULT(col) must allow INPLACE
+		// when type/width/nullability/DEFAULT semantics are strictly preserved, and require COPY otherwise.
+		modRefMetadataPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT DEFAULT 5 COMMENT 'note', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modRefMetadataPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		chgRefMetadataPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t CHANGE COLUMN a a INT DEFAULT 5 COMMENT 'note2', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, chgRefMetadataPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		// Omitting explicit DEFAULT or changing nullability must require COPY.
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT COMMENT 'dropped default', ALGORITHM=INPLACE")
+		require.Error(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT NOT NULL DEFAULT 5, ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Widening VARCHAR on a DEFAULT(col)-referenced column must require COPY, while pure COMMENT allows INPLACE.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_varchar_t (a VARCHAR(10) DEFAULT 'hi', g VARCHAR(20) GENERATED ALWAYS AS (CONCAT(DEFAULT(a), '!')) STORED)")
+		modVarcharMetaPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_varchar_t MODIFY COLUMN a VARCHAR(10) DEFAULT 'hi' COMMENT 'c', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modVarcharMetaPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_varchar_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'hi', ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Column without explicit DEFAULT: pure COMMENT allows INPLACE, adding DEFAULT requires COPY.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_nodef_t (a INT, g INT GENERATED ALWAYS AS (COALESCE(DEFAULT(a), 0)) STORED)")
+		modNoDefMetaPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_nodef_t MODIFY COLUMN a INT COMMENT 'c', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modNoDefMetaPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_nodef_t MODIFY COLUMN a INT DEFAULT 1, ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Normalized equivalent DEFAULT expression (e.g. CURRENT_TIMESTAMP vs CURRENT_TIMESTAMP())
+		// allows INPLACE, while changing ON UPDATE requires COPY.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_exprdef_t (ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, g TIMESTAMP GENERATED ALWAYS AS (DEFAULT(ts)) STORED)")
+		modNormDefPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP() ON UPDATE CURRENT_TIMESTAMP COMMENT 'ok', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modNormDefPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT 'drop on update', ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Duplicate ON UPDATE / DEFAULT attributes must fail closed to COPY.
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT DEFAULT 9 DEFAULT 5, ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Same-statement DEFAULT CHARSET / COLLATE change + MODIFY COLUMN must fail closed to COPY.
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_varchar_t DEFAULT CHARSET=latin1, MODIFY COLUMN a VARCHAR(10) DEFAULT 'hi' COMMENT 'c', ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Rebinding with a non-digest originalBoundExpr must fail closed to undisclosed even for literal args.
+		nonDigestBound, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), "concat", []*planpb.Expr{DeepCopyExpr(litArg)})
+		require.NoError(t, err)
+		rebindFromNonDigest, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), nonDigestBound.GetF(), "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nonDigestBound, false)
+		require.NoError(t, err)
+		_, rebindNonDigestOv := function.DecodeOverloadID(rebindFromNonDigest.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindNonDigestOv))
+	})
+}

@@ -3407,7 +3407,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			astExpr := astUpdateExpr.Expr
 
 			if colDef.GeneratedCol != nil {
-				if _, ok := astExpr.(*tree.DefaultVal); ok {
+				if tree.IsBareDefaultVal(astExpr) {
 					// Keep generated columns out of the explicit update set.
 					// They are recomputed below from the final row image.
 					continue
@@ -3417,7 +3417,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					colName, tableDef.Name)
 			}
 
-			if _, ok := astExpr.(*tree.DefaultVal); ok {
+			if tree.IsBareDefaultVal(astExpr) {
 				if colDef.Typ.AutoIncr {
 					return 0, moerr.NewUnsupportedDML(builder.compCtx.GetContext(), "auto_increment default value")
 				}
@@ -5626,7 +5626,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 			if pos >= len(row) {
 				return nil, nil, moerr.NewWrongValueCountOnRow(builder.GetContext(), rowIdx+1)
 			}
-			if _, ok := row[pos].(*tree.DefaultVal); !ok {
+			if !tree.IsBareDefaultVal(row[pos]) {
 				colName := string(astCols[pos])
 				return nil, nil, moerr.NewInvalidInputf(builder.GetContext(),
 					"the value specified for generated column '%s' in table '%s' is not allowed",
@@ -6930,6 +6930,7 @@ func (builder *QueryBuilder) buildValueScan(
 			} else {
 				defaultBinder := NewDefaultBinder(builder.GetContext(), builder, valueBindCtx, col.Typ, nil)
 				defaultBinder.allowSubquery = true
+				defaultBinder.tableDef = tableDef
 				binder = defaultBinder
 
 				// Non-numeric destinations need a target-free function binder. The
@@ -6939,6 +6940,7 @@ func (builder *QueryBuilder) buildValueScan(
 				// from overload metadata before the final assignment cast.
 				defaultFuncBinder := NewDefaultBinder(builder.GetContext(), builder, valueBindCtx, plan.Type{}, nil)
 				defaultFuncBinder.allowSubquery = true
+				defaultFuncBinder.tableDef = tableDef
 				funcBinder = defaultFuncBinder
 			}
 			for _, r := range stmt.Rows {
@@ -6996,7 +6998,7 @@ func (builder *QueryBuilder) buildValueScan(
 					}
 				}
 
-				if _, ok := r[i].(*tree.DefaultVal); ok {
+				if tree.IsBareDefaultVal(r[i]) {
 					defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 					if err != nil {
 						return 0, nil, err

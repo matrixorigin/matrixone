@@ -960,7 +960,6 @@ const (
 	TEMPORAL_TIMESTAMP_BOUND = 635
 
 	MO_ASSERT_SNAPSHOT_AFTER = 636
-
 	// 4.2-dev uses 637–641 for FIRST_ROW, IVF_EXACT_PK_IN, COMPRESS_V2,
 	// UNCOMPRESS_V2 and IVF_F32_L2_SCORE.
 
@@ -987,8 +986,10 @@ const (
 	// Shared with the corresponding 4.2-dev prefix_in correction.
 	PREFIX_IN_ROW = 655
 
-	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
+	STATEMENT_DIGEST      = 656
+	STATEMENT_DIGEST_TEXT = 657
 
+	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
 	MO_LOGTAIL_APPLIED_TIME = 659
 	FUNCTION_END_NUMBER     = 660
 )
@@ -1680,15 +1681,17 @@ var functionIdRegister = map[string]int32{
 	"date_trunc": DATE_TRUNC,
 
 	// technical-indicator window functions (issue #29949)
-	"sma":               SMA,
-	"wma":               WMA,
-	"trima":             TRIMA,
-	"ema":               EMA,
-	"wilder":            WILDER,
-	"kama":              KAMA,
-	"dema":              DEMA,
-	"tema":              TEMA,
-	"t3":                T3,
-	"mmaxdrawdown":      MMAXDRAWDOWN,
-	"cumpositivestreak": CUMPOSITIVESTREAK,
+	"sma":                   SMA,
+	"wma":                   WMA,
+	"trima":                 TRIMA,
+	"ema":                   EMA,
+	"wilder":                WILDER,
+	"kama":                  KAMA,
+	"dema":                  DEMA,
+	"tema":                  TEMA,
+	"t3":                    T3,
+	"mmaxdrawdown":          MMAXDRAWDOWN,
+	"cumpositivestreak":     CUMPOSITIVESTREAK,
+	"statement_digest":      STATEMENT_DIGEST,
+	"statement_digest_text": STATEMENT_DIGEST_TEXT,
 }

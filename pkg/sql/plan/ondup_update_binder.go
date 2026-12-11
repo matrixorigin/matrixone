@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // insertRowAliasBinding is the planner-local mapping from the names exposed by
@@ -467,6 +468,30 @@ func (b *OndupUpdateBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (*
 		return nil, moerr.NewUnsupportedDML(b.GetContext(), odkuRowAliasSubqueryCause)
 	}
 	return b.baseBindSubquery(astExpr, isRoot)
+}
+
+func (b *OndupUpdateBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, _ int32) (*plan.Expr, error) {
+	if err := validateInsertColumnQualifiers(b.GetContext(), []*tree.UnresolvedName{astExpr},
+		b.targetDBName, b.targetTableName, b.lowerCaseTableNames); err != nil {
+		return nil, err
+	}
+	colName := astExpr.ColName()
+	idx, ok := b.tableDef.Name2ColIndex[colName]
+	if !ok || b.tableDef.Cols[idx].Hidden {
+		return nil, moerr.NewBadFieldError(b.GetContext(), qualifiedInsertColumnName(astExpr), "field list")
+	}
+	var proc *process.Process
+	if b.builder != nil && b.builder.compCtx != nil {
+		proc = b.builder.compCtx.GetProcess()
+	}
+	return resolveColumnDefaultFuncExpr(
+		b.GetContext(),
+		b.tableDef.Cols[idx],
+		astExpr.ColNameOrigin(),
+		b.tableDef.DbName,
+		proc,
+		false, "", "",
+	)
 }
 
 func (b *OndupUpdateBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {

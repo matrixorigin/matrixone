@@ -1,0 +1,162 @@
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1)[-1,16383,0]  𝄀
+SELECT ?
+SELECT LENGTH(STATEMENT_DIGEST('SELECT 1'));
+➤ LENGTH(STATEMENT_DIGEST(SELECT 1))[-5,64,0]  𝄀
+64
+SELECT STATEMENT_DIGEST('SELECT * FROM mytable WHERE cola = 10 AND colb = 20') = '3bb95eeade896657c4526e74ff2a2862039d0a0fe8a9e7155b5fe492cbd78387';
+➤ STATEMENT_DIGEST(SELECT * FROM mytable WHERE cola = 10 AND colb = 20) = 3bb95eeade896657c4526e74ff2a2862039d0a0fe8a9e7155b5fe492cbd78387[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('select a, MyCol from myTbl where id = 123 and name = \'alice\';');
+➤ STATEMENT_DIGEST_TEXT(select a, MyCol from myTbl where id = 123 and name = 'alice';)[-1,16383,0]  𝄀
+SELECT `a` , `MyCol` FROM `myTbl` WHERE `id` = ? AND `name` = ?
+SELECT STATEMENT_DIGEST('select a from t where id = 1') = STATEMENT_DIGEST('SELECT `a` FROM `t` WHERE `id` = 999');
+➤ STATEMENT_DIGEST(select a from t where id = 1) = STATEMENT_DIGEST(SELECT `a` FROM `t` WHERE `id` = 999)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT null, true, false, -1, +2.5, a - 1 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT null, true, false, -1, +2.5, a - 1 FROM t)[-1,16383,0]  𝄀
+SELECT ? , TRUE , FALSE , ?, ... , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT NULL IS NULL, NULL IS NOT NULL, a = NULL, b IN (NULL, 1) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT NULL IS NULL, NULL IS NOT NULL, a = NULL, b IN (NULL, 1) FROM t)[-1,16383,0]  𝄀
+SELECT ? IS NULL , ? IS NOT NULL , `a` = ? , `b` IN (...) FROM `t`
+SELECT STATEMENT_DIGEST('SELECT NULL IS NULL') = STATEMENT_DIGEST('SELECT 1 IS NULL');
+➤ STATEMENT_DIGEST(SELECT NULL IS NULL) = STATEMENT_DIGEST(SELECT 1 IS NULL)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1, 2, 3, 4)');
+➤ STATEMENT_DIGEST_TEXT(SELECT * FROM t WHERE a IN (1, 2, 3, 4))[-1,16383,0]  𝄀
+SELECT * FROM `t` WHERE `a` IN (...)
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1)');
+➤ STATEMENT_DIGEST_TEXT(SELECT * FROM t WHERE a IN (1))[-1,16383,0]  𝄀
+SELECT * FROM `t` WHERE `a` IN (...)
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 IN (2)'), STATEMENT_DIGEST_TEXT('SELECT 1 IN (2, 3)'), STATEMENT_DIGEST('SELECT 1 IN (2)') = STATEMENT_DIGEST('SELECT 1 IN (2, 3)');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 IN (2))[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT 1 IN (2, 3))[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT 1 IN (2)) = STATEMENT_DIGEST(SELECT 1 IN (2, 3))[-6,8,0]  𝄀
+SELECT ? IN (...)  ¦  SELECT ? IN (...)  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1, 2');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1, 2)[-1,16383,0]  𝄀
+SELECT ?, ...
+SELECT STATEMENT_DIGEST_TEXT('INSERT INTO t (a, b) VALUES (1, ''x''), (2, ''y''), (3, ''z'')');
+➤ STATEMENT_DIGEST_TEXT(INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z'))[-1,16383,0]  𝄀
+INSERT INTO `t` ( `a` , `b` ) VALUES (...) /* , ... */
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT (NULL))'), STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT (NULL))') = STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT (1))');
+➤ STATEMENT_DIGEST_TEXT(CREATE TABLE t (a INT DEFAULT (NULL)))[-1,16383,0]  ¦  STATEMENT_DIGEST(CREATE TABLE t (a INT DEFAULT (NULL))) = STATEMENT_DIGEST(CREATE TABLE t (a INT DEFAULT (1)))[-6,8,0]  𝄀
+CREATE TABLE `t` ( `a` INT DEFAULT (?) )  ¦  1
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ','), 14), REPEAT('a', 64)));
+➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), ,), 14), REPEAT(a, 64)))[-1,16383,0]  𝄀
+SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` ,
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line\nFROM t # hash');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line
+FROM t # hash)[-1,16383,0]  𝄀
+SELECT /*+ NO_RANGE_OPTIMIZATION ( `t` ) */ `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*!50001 DISTINCT */ a FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*!50001 DISTINCT */ a FROM t)[-1,16383,0]  𝄀
+SELECT DISTINCT `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ max_execution_time(1000) */ 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ max_execution_time(1000) */ 1)[-1,16383,0]  𝄀
+SELECT /*+ MAX_EXECUTION_TIME (?) */ ?
+SELECT STATEMENT_DIGEST('SELECT /*+ max_execution_time(1000) */ 1') = STATEMENT_DIGEST('SELECT /*+ MAX_EXECUTION_TIME(2000) */ 1');
+➤ STATEMENT_DIGEST(SELECT /*+ max_execution_time(1000) */ 1) = STATEMENT_DIGEST(SELECT /*+ MAX_EXECUTION_TIME(2000) */ 1)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ set_var(sort_buffer_size = 16M) */ 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ set_var(sort_buffer_size = 16M) */ 1)[-1,16383,0]  𝄀
+SELECT /*+ SET_VAR ( `sort_buffer_size` = ? ) */ ?
+SELECT STATEMENT_DIGEST('SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1') = STATEMENT_DIGEST('SELECT /*+ set_var(sort_buffer_size = 32k) */ 1');
+➤ STATEMENT_DIGEST(SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1) = STATEMENT_DIGEST(SELECT /*+ set_var(sort_buffer_size = 32k) */ 1)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT - - 1, + - + 2.5, a - - 1 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT - - 1, + - + 2.5, a - - 1 FROM t)[-1,16383,0]  𝄀
+SELECT ?, ... , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST('SELECT - - 1') = STATEMENT_DIGEST('SELECT 1');
+➤ STATEMENT_DIGEST(SELECT - - 1) = STATEMENT_DIGEST(SELECT 1)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST(NULL), STATEMENT_DIGEST_TEXT(NULL);
+➤ STATEMENT_DIGEST(null)[12,64,0]  ¦  STATEMENT_DIGEST_TEXT(null)[-1,16383,0]  𝄀
+null  ¦  null
+DROP TABLE IF EXISTS t_digest_cases;
+CREATE TABLE t_digest_cases (id INT PRIMARY KEY, sql_text TEXT);
+INSERT INTO t_digest_cases VALUES
+(1, 'SELECT a FROM t WHERE id = 1'),
+(2, 'select a from t where id = 2'),
+(3, NULL),
+(4, 'INSERT INTO t VALUES (1, 2), (3, 4)');
+SELECT id, STATEMENT_DIGEST_TEXT(sql_text), STATEMENT_DIGEST(sql_text) FROM t_digest_cases ORDER BY id;
+➤ id[4,32,0]  ¦  STATEMENT_DIGEST_TEXT(sql_text)[-1,16383,0]  ¦  STATEMENT_DIGEST(sql_text)[12,64,0]  𝄀
+1  ¦  SELECT `a` FROM `t` WHERE `id` = ?  ¦  6656df6c995025626847a1ff053870b6aa4c226255d41a33c56ecb7469325f28  𝄀
+2  ¦  SELECT `a` FROM `t` WHERE `id` = ?  ¦  6656df6c995025626847a1ff053870b6aa4c226255d41a33c56ecb7469325f28  𝄀
+3  ¦  null  ¦  null  𝄀
+4  ¦  INSERT INTO `t` VALUES (...) /* , ... */  ¦  2989a8c534d81d7afded77b00ca35f64210dc7e72832388af07f3211f27b06a7
+DROP TABLE t_digest_cases;
+SET @saved_sql_mode = @@sql_mode;
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT "ColA" FROM "TblB"');
+➤ STATEMENT_DIGEST_TEXT(SELECT "ColA" FROM "TblB")[-1,16383,0]  𝄀
+SELECT `ColA` FROM `TblB`
+DROP TABLE IF EXISTS t_digest_mode;
+CREATE TABLE t_digest_mode (id INT PRIMARY KEY, s VARCHAR(100));
+INSERT INTO t_digest_mode VALUES (1, 'SELECT "ColA" FROM "TblB"');
+SELECT STATEMENT_DIGEST_TEXT(s) FROM t_digest_mode;
+➤ STATEMENT_DIGEST_TEXT(s)[-1,16383,0]  𝄀
+SELECT `ColA` FROM `TblB`
+DROP TABLE t_digest_mode;
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT ''?''');
+➤ STATEMENT_DIGEST_TEXT(SELECT '?')[-1,16383,0]  𝄀
+SELECT ?
+SELECT @@GLOBAL.max_digest_length;
+➤ @@global.max_digest_length[-5,64,0]  𝄀
+1024
+SELECT IF(FALSE, STATEMENT_DIGEST('SELECT FROM'), 'ok');
+➤ IF(false, STATEMENT_DIGEST(SELECT FROM), ok)[12,64,0]  𝄀
+ok
+SELECT STATEMENT_DIGEST('');
+Could not parse argument to digest function: "SQL parser error: digest function requires a non-empty SQL statement".
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1; SELECT 2');
+Could not parse argument to digest function: "SQL parser error: digest function requires a single SQL statement".
+SELECT STATEMENT_DIGEST('SELECT FROM');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " FROM";".
+SELECT STATEMENT_DIGEST('SELECT ?');
+Could not parse argument to digest function: "SQL parser error: parameter markers are not supported in digest function".
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a = ?');
+Could not parse argument to digest function: "SQL parser error: parameter markers are not supported in digest function".
+DROP TABLE IF EXISTS t_digest_bad;
+CREATE TABLE t_digest_bad (id INT PRIMARY KEY, s VARCHAR(100));
+INSERT INTO t_digest_bad VALUES (1, 'SELECT FROM');
+SELECT STATEMENT_DIGEST(s) FROM t_digest_bad;
+Could not parse argument to digest function.
+DROP TABLE t_digest_bad;
+SELECT STATEMENT_DIGEST_TEXT('SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t)[-1,16383,0]  𝄀
+SELECT ?, ... , `a` - ? , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST('SELECT -0x10') = STATEMENT_DIGEST('SELECT 1'), STATEMENT_DIGEST('SELECT -0b10') = STATEMENT_DIGEST('SELECT 1');
+➤ STATEMENT_DIGEST(SELECT -0x10) = STATEMENT_DIGEST(SELECT 1)[-6,8,0]  ¦  STATEMENT_DIGEST(SELECT -0b10) = STATEMENT_DIGEST(SELECT 1)[-6,8,0]  𝄀
+1  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @@max_digest_length');
+➤ STATEMENT_DIGEST_TEXT(SELECT @u, @@max_digest_length)[-1,16383,0]  𝄀
+SELECT @? , @@`max_digest_length`
+SET @digest_sql = 'SELECT FROM';
+SELECT STATEMENT_DIGEST(@digest_sql);
+Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST_TEXT(@digest_sql);
+Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST(CONCAT('SELECT ', 'FROM'));
+Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST_TEXT('SELECT _utf8mb4 ''hi'', _utf8mb4 x''61'', _binary ''hi''');
+➤ STATEMENT_DIGEST_TEXT(SELECT _utf8mb4 'hi', _utf8mb4 x'61', _binary 'hi')[-1,16383,0]  𝄀
+SELECT (_charset) ? , (_charset) ? , (_charset) ?
+SELECT STATEMENT_DIGEST('SELECT _utf8mb4 ''hi''') = STATEMENT_DIGEST('SELECT ''hi''');
+➤ STATEMENT_DIGEST(SELECT _utf8mb4 'hi') = STATEMENT_DIGEST(SELECT 'hi')[-6,8,0]  𝄀
+0
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @`u`, @@max_digest_length');
+➤ STATEMENT_DIGEST_TEXT(SELECT @u, @`u`, @@max_digest_length)[-1,16383,0]  𝄀
+SELECT @? , @`u` , @@`max_digest_length`
+SELECT STATEMENT_DIGEST('SELECT @u') = STATEMENT_DIGEST('SELECT @v');
+➤ STATEMENT_DIGEST(SELECT @u) = STATEMENT_DIGEST(SELECT @v)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t)[-1,16383,0]  𝄀
+SELECT /*+ QB_NAME ( `qb` ) NO_RANGE_OPTIMIZATION ( `t`@`qb` ) */ `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2)');
+➤ STATEMENT_DIGEST_TEXT(CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2))[-1,16383,0]  𝄀
+CREATE TABLE `t` ( `a` INT DEFAULT ? , `b` INT DEFAULT ? )
+SELECT STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT -1)') = STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT 1)');
+➤ STATEMENT_DIGEST(CREATE TABLE t (a INT DEFAULT -1)) = STATEMENT_DIGEST(CREATE TABLE t (a INT DEFAULT 1))[-6,8,0]  𝄀
+1

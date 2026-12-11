@@ -1037,6 +1037,7 @@ type BindContext struct {
 	sliding                      bool
 	explicitSliding              bool
 	isDistinct                   bool
+	hasLimitOrOffset             bool
 	hasHaving                    bool // query-block ownership survives constant HAVING elimination
 	normalizeGroupingSetDistinct bool
 	// groupingSetOrderHiddenCount marks the generated ORDER BY projections at
@@ -1307,6 +1308,7 @@ type Binder interface {
 	BindWinFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
 	BindSubquery(*tree.Subquery, bool) (*plan.Expr, error)
 	BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
+	BindDefaultFunc(*tree.UnresolvedName, int32) (*plan.Expr, error)
 	GetContext() context.Context
 }
 
@@ -1360,6 +1362,7 @@ type DefaultBinder struct {
 	typ           Type
 	cols          []string // Name-only SHOW scope; mutually exclusive with columns.
 	columns       []*ColDef
+	tableDef      *plan.TableDef
 	allowSubquery bool
 }
 
@@ -1505,7 +1508,8 @@ type Binding struct {
 	mysqlSpecialCanonicalTypes []*plan.Type
 	// outputColumnProvenance is aligned with cols and carries planner-local
 	// source or pure-NULL output identity. It is never serialized into the plan.
-	outputColumnProvenance []OutputColumnProvenance
+	outputColumnProvenance     []OutputColumnProvenance
+	mergeableDerivedProjection bool
 	// lower case
 	colIdByName    map[string]int32
 	isClusterTable bool

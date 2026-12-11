@@ -1,0 +1,106 @@
+# Basic STATEMENT_DIGEST and STATEMENT_DIGEST_TEXT behavior
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1');
+SELECT LENGTH(STATEMENT_DIGEST('SELECT 1'));
+SELECT STATEMENT_DIGEST('SELECT * FROM mytable WHERE cola = 10 AND colb = 20') = '3bb95eeade896657c4526e74ff2a2862039d0a0fe8a9e7155b5fe492cbd78387';
+SELECT STATEMENT_DIGEST_TEXT('select a, MyCol from myTbl where id = 123 and name = \'alice\';');
+SELECT STATEMENT_DIGEST('select a from t where id = 1') = STATEMENT_DIGEST('SELECT `a` FROM `t` WHERE `id` = 999');
+
+# NULL, TRUE, FALSE and unary signs
+SELECT STATEMENT_DIGEST_TEXT('SELECT null, true, false, -1, +2.5, a - 1 FROM t');
+SELECT STATEMENT_DIGEST_TEXT('SELECT NULL IS NULL, NULL IS NOT NULL, a = NULL, b IN (NULL, 1) FROM t');
+SELECT STATEMENT_DIGEST('SELECT NULL IS NULL') = STATEMENT_DIGEST('SELECT 1 IS NULL');
+
+# IN and VALUES list collapsing
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1, 2, 3, 4)');
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1)');
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 IN (2)'), STATEMENT_DIGEST_TEXT('SELECT 1 IN (2, 3)'), STATEMENT_DIGEST('SELECT 1 IN (2)') = STATEMENT_DIGEST('SELECT 1 IN (2, 3)');
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1, 2');
+SELECT STATEMENT_DIGEST_TEXT('INSERT INTO t (a, b) VALUES (1, ''x''), (2, ''y''), (3, ''z'')');
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT (NULL))'), STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT (NULL))') = STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT (1))');
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ','), 14), REPEAT('a', 64)));
+
+# Comments, optimizer hints, and executable comments
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line\nFROM t # hash');
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*!50001 DISTINCT */ a FROM t');
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ max_execution_time(1000) */ 1');
+SELECT STATEMENT_DIGEST('SELECT /*+ max_execution_time(1000) */ 1') = STATEMENT_DIGEST('SELECT /*+ MAX_EXECUTION_TIME(2000) */ 1');
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ set_var(sort_buffer_size = 16M) */ 1');
+SELECT STATEMENT_DIGEST('SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1') = STATEMENT_DIGEST('SELECT /*+ set_var(sort_buffer_size = 32k) */ 1');
+SELECT STATEMENT_DIGEST_TEXT('SELECT - - 1, + - + 2.5, a - - 1 FROM t');
+SELECT STATEMENT_DIGEST('SELECT - - 1') = STATEMENT_DIGEST('SELECT 1');
+
+# NULL input propagation
+SELECT STATEMENT_DIGEST(NULL), STATEMENT_DIGEST_TEXT(NULL);
+
+# Table column batch execution
+DROP TABLE IF EXISTS t_digest_cases;
+CREATE TABLE t_digest_cases (id INT PRIMARY KEY, sql_text TEXT);
+INSERT INTO t_digest_cases VALUES
+  (1, 'SELECT a FROM t WHERE id = 1'),
+  (2, 'select a from t where id = 2'),
+  (3, NULL),
+  (4, 'INSERT INTO t VALUES (1, 2), (3, 4)');
+SELECT id, STATEMENT_DIGEST_TEXT(sql_text), STATEMENT_DIGEST(sql_text) FROM t_digest_cases ORDER BY id;
+DROP TABLE t_digest_cases;
+
+# sql_mode sensitivity (ANSI_QUOTES)
+SET @saved_sql_mode = @@sql_mode;
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT "ColA" FROM "TblB"');
+DROP TABLE IF EXISTS t_digest_mode;
+CREATE TABLE t_digest_mode (id INT PRIMARY KEY, s VARCHAR(100));
+INSERT INTO t_digest_mode VALUES (1, 'SELECT "ColA" FROM "TblB"');
+SELECT STATEMENT_DIGEST_TEXT(s) FROM t_digest_mode;
+DROP TABLE t_digest_mode;
+SET sql_mode = @saved_sql_mode;
+
+# Quoted question mark literal is allowed
+SELECT STATEMENT_DIGEST_TEXT('SELECT ''?''');
+
+# max_digest_length system variable is readable
+SELECT @@GLOBAL.max_digest_length;
+
+# Dead branch should not fail at compile time
+SELECT IF(FALSE, STATEMENT_DIGEST('SELECT FROM'), 'ok');
+
+# Error cases (3676 for literal, 3677 for non-literal column)
+--error 3676
+SELECT STATEMENT_DIGEST('');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1; SELECT 2');
+--error 3676
+SELECT STATEMENT_DIGEST('SELECT FROM');
+--error 3676
+SELECT STATEMENT_DIGEST('SELECT ?');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a = ?');
+
+DROP TABLE IF EXISTS t_digest_bad;
+CREATE TABLE t_digest_bad (id INT PRIMARY KEY, s VARCHAR(100));
+INSERT INTO t_digest_bad VALUES (1, 'SELECT FROM');
+--error 3677
+SELECT STATEMENT_DIGEST(s) FROM t_digest_bad;
+DROP TABLE t_digest_bad;
+
+# Unary hex/bit literals and variable prefix formatting
+SELECT STATEMENT_DIGEST_TEXT('SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t');
+SELECT STATEMENT_DIGEST('SELECT -0x10') = STATEMENT_DIGEST('SELECT 1'), STATEMENT_DIGEST('SELECT -0b10') = STATEMENT_DIGEST('SELECT 1');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @@max_digest_length');
+
+# User variables and non-literal expressions do not disclose parse errors (3677)
+SET @digest_sql = 'SELECT FROM';
+--error 3677
+SELECT STATEMENT_DIGEST(@digest_sql);
+--error 3677
+SELECT STATEMENT_DIGEST_TEXT(@digest_sql);
+--error 3677
+SELECT STATEMENT_DIGEST(CONCAT('SELECT ', 'FROM'));
+
+# Charset introducers, user variables, hint query-block qualifiers, and DEFAULT unary signs
+SELECT STATEMENT_DIGEST_TEXT('SELECT _utf8mb4 ''hi'', _utf8mb4 x''61'', _binary ''hi''');
+SELECT STATEMENT_DIGEST('SELECT _utf8mb4 ''hi''') = STATEMENT_DIGEST('SELECT ''hi''');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @`u`, @@max_digest_length');
+SELECT STATEMENT_DIGEST('SELECT @u') = STATEMENT_DIGEST('SELECT @v');
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t');
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2)');
+SELECT STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT -1)') = STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT 1)');

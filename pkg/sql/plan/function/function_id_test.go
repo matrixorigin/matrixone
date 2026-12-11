@@ -103,6 +103,8 @@ func TestPhysicalIndexAndBuiltinFunctionRegistration(t *testing.T) {
 		{"vecblock_binary", []types.Type{vec}, VECBLOCK_BINARY, types.T_blob, false},
 		{"unzip_file", []types.Type{varchar}, UNZIP_FILE, types.T_blob, false},
 		{"mo_is_physical_index", []types.Type{varchar, varchar, varchar}, MO_IS_PHYSICAL_INDEX, types.T_bool, false},
+		{"statement_digest", []types.Type{varchar}, STATEMENT_DIGEST, types.T_varchar, false},
+		{"statement_digest_text", []types.Type{varchar}, STATEMENT_DIGEST_TEXT, types.T_text, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -936,6 +938,8 @@ var predefinedFunids = map[int]int{
 	ENUM_GENERAL_CI_KEY:      653,
 	ENUM_GENERAL_CI_COMPARE:  654,
 	PREFIX_IN_ROW:            655,
+	STATEMENT_DIGEST:         656,
+	STATEMENT_DIGEST_TEXT:    657,
 	MO_LOGTAIL_APPLIED_TIME:  659,
 	FUNCTION_END_NUMBER:      660,
 }

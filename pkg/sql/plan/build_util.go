@@ -1556,6 +1556,29 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 		return nil, err
 	}
 
+	genExpr, err := bindGeneratedExprAST(bindCtx, genAttr.Expr, colNameOrigin, typ, existingCols, "", proc)
+	if err != nil {
+		return nil, err
+	}
+
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
+	return &plan.GeneratedCol{
+		Expr:         genExpr,
+		OriginString: fmtCtx.String(),
+		IsStored:     genAttr.Stored,
+	}, nil
+}
+
+func bindGeneratedExprAST(
+	bindCtx context.Context,
+	astExpr tree.Expr,
+	colNameOrigin string,
+	typ plan.Type,
+	existingCols []*ColDef,
+	ownerDb string,
+	proc *process.Process,
+) (*plan.Expr, error) {
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
 	colNames := make([]string, len(existingCols))
 	colTypes := make([]plan.Type, len(existingCols))
@@ -1565,10 +1588,11 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	}
 
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
+	binder.setDefaultFuncContext(existingCols, colNameOrigin, ownerDb, proc)
 	if !tableDumpEnumSetOrdinalBinding(bindCtx) {
 		binder.enableDisplayMySQLSpecialTypes()
 	}
-	planExpr, err := binder.bindPersistedExpr(genAttr.Expr, 0, false)
+	planExpr, err := binder.bindPersistedExpr(astExpr, 0, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1592,8 +1616,8 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	// targets and differing ENUM/SET declarations keep the displayed label
 	// semantics of this repair.
 	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) ||
-		bareEnumSetSourceSharesDeclaration(genAttr.Expr, typ, colNames, colTypes) {
-		if raw, unwrapped := bareColumnDisplayRootToStorageRef(genAttr.Expr, planExpr, colNames, colTypes); unwrapped {
+		bareEnumSetSourceSharesDeclaration(astExpr, typ, colNames, colTypes) {
+		if raw, unwrapped := bareColumnDisplayRootToStorageRef(astExpr, planExpr, colNames, colTypes); unwrapped {
 			planExpr = raw
 		}
 	}
@@ -1635,14 +1659,7 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, genExpr); err != nil {
 		return nil, err
 	}
-
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
-	return &plan.GeneratedCol{
-		Expr:         genExpr,
-		OriginString: fmtCtx.String(),
-		IsStored:     genAttr.Stored,
-	}, nil
+	return genExpr, nil
 }
 
 func isTemporalBigIntAssignment(source, target plan.Type) bool {

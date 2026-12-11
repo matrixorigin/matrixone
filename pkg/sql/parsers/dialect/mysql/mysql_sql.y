@@ -13885,6 +13885,10 @@ simple_expr:
     {
         $$ = &tree.CollateExpr{Expr: $1, Collation: $3}
     }
+|   DEFAULT '(' column_name_unresolved ')'
+    {
+        $$ = tree.NewDefaultVal($3)
+    }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
     {
 	val, err := tree.NewFullTextMatchFuncExpression($3, $7, $8)

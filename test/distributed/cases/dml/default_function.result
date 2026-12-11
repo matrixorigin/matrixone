@@ -1,0 +1,201 @@
+DROP VIEW IF EXISTS v_def_func;
+DROP TABLE IF EXISTS t_def_func;
+CREATE TABLE t_def_func (
+id INT PRIMARY KEY AUTO_INCREMENT,
+a INT DEFAULT 10,
+b VARCHAR(20) DEFAULT 'mo',
+c INT NULL,
+d DECIMAL(10, 2) DEFAULT 3.14,
+du DECIMAL(10, 2) UNSIGNED DEFAULT 3.14,
+e ENUM('a', 'b') DEFAULT 'b',
+s SET('x', 'y') DEFAULT 'x',
+nn INT NOT NULL,
+expr_col INT DEFAULT (1 + 2),
+ts_col DATETIME DEFAULT CURRENT_TIMESTAMP,
+ts_nn_col DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ts_expr_col DATETIME DEFAULT (CURRENT_TIMESTAMP),
+gen_col INT GENERATED ALWAYS AS (a + 1) STORED
+);
+INSERT INTO t_def_func (a, b, c, d, nn) VALUES (1, 'x', 5, 1.00, 100), (2, 'y', 6, 2.00, 200);
+SELECT id, DEFAULT(a), DEFAULT(t_def_func.b), DEFAULT(c), DEFAULT(d), DEFAULT(du), DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s), DEFAULT(a) + 100 AS plus_hundred FROM t_def_func ORDER BY id;
+➤ id[4,32,0]  ¦  default(a)[4,32,0]  ¦  default(t_def_func.b)[12,20,0]  ¦  default(c)[4,32,0]  ¦  default(d)[3,10,2]  ¦  default(du)[3,10,2]  ¦  default(e)[12,65535,0]  ¦  default(e) + 0[-5,64,0]  ¦  default(s)[12,65535,0]  ¦  plus_hundred[-5,12,0]  𝄀
+1  ¦  10  ¦  mo  ¦  null  ¦  3.14  ¦  3.14  ¦  b  ¦  2  ¦  x  ¦  110  𝄀
+2  ¦  10  ¦  mo  ¦  null  ¦  3.14  ¦  3.14  ¦  b  ¦  2  ¦  x  ¦  110
+SELECT DEFAULT(a), COUNT(*) FROM t_def_func WHERE a < DEFAULT(a);
+➤ default(a)[4,32,0]  ¦  COUNT(*)[-5,64,0]  𝄀
+10  ¦  2
+SELECT a, DEFAULT(b), ROW_NUMBER() OVER () FROM t_def_func GROUP BY a WITH ROLLUP;
+➤ a[4,32,0]  ¦  default(b)[12,20,0]  ¦  ROW_NUMBER() over ()[-5,64,0]  𝄀
+1  ¦  mo  ¦  1  𝄀
+2  ¦  mo  ¦  2  𝄀
+null  ¦  mo  ¦  3
+INSERT INTO t_def_func (id, a, b, nn) VALUES (10, DEFAULT(a), CONCAT(DEFAULT(b), '_1'), 300);
+INSERT INTO t_def_func (id, a, b, nn) VALUES (10, 99, 'zz', 300) ON DUPLICATE KEY UPDATE a = DEFAULT(a), b = DEFAULT(b);
+SELECT id, a, b FROM t_def_func WHERE id = 10;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[12,20,0]  𝄀
+10  ¦  10  ¦  mo
+UPDATE t_def_func SET a = DEFAULT(a) + 5, e = DEFAULT(e) WHERE id = 1;
+SELECT id, a, e FROM t_def_func WHERE id = 1;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  e[1,1,0]  𝄀
+1  ¦  15  ¦  b
+REPLACE INTO t_def_func SET id = 2, a = DEFAULT(a), nn = 222;
+SELECT id, a, b, nn FROM t_def_func WHERE id = 2;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[12,20,0]  ¦  nn[4,32,0]  𝄀
+2  ¦  10  ¦  mo  ¦  222
+CREATE VIEW v_def_func AS SELECT a, b, nn, a + 1 AS calc_a FROM t_def_func;
+SELECT DEFAULT(a), DEFAULT(b) FROM v_def_func LIMIT 1;
+➤ default(a)[4,32,0]  ¦  default(b)[12,20,0]  𝄀
+10  ¦  mo
+SELECT DEFAULT(nn) FROM v_def_func;
+Field of view 'default_function.v_def_func' underlying table doesn't have a default value
+SELECT DEFAULT(calc_a) FROM v_def_func;
+Field of view 'default_function.v_def_func' underlying table doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt LIMIT 1;
+➤ default(a)[4,32,0]  𝄀
+10
+SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM t_def_func) d1) d2 LIMIT 1;
+➤ default(a)[4,32,0]  𝄀
+10
+WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte LIMIT 1;
+➤ default(a)[4,32,0]  𝄀
+10
+SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt;
+Field 'col' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func LIMIT 1) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT DISTINCT a FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func GROUP BY a) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING a > 0) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING 1 = 1) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT MAX(a) AS a FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func UNION ALL SELECT a FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+CREATE VIEW v_dt_limit AS SELECT a FROM (SELECT a FROM t_def_func LIMIT 1) dt;
+SELECT DEFAULT(a) FROM v_dt_limit;
+Field of view 'default_function.v_dt_limit' underlying table doesn't have a default value
+CREATE VIEW v_limit AS SELECT a FROM t_def_func LIMIT 1;
+SELECT DEFAULT(a) FROM v_limit;
+Field of view 'default_function.v_limit' underlying table doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt;
+Field 'a' doesn't have a default value
+DROP VIEW v_dt_limit;
+DROP VIEW v_limit;
+SELECT DEFAULT(nn) FROM t_def_func;
+Field 'nn' doesn't have a default value
+SELECT DEFAULT(gen_col) FROM t_def_func;
+Field 'gen_col' doesn't have a default value
+SELECT DEFAULT(id) FROM t_def_func;
+➤ default(id)[4,32,0]  𝄀
+0  𝄀
+0  𝄀
+0
+INSERT INTO t_def_func (nn) VALUES (99);
+SELECT id, nn FROM t_def_func ORDER BY id;
+➤ id[4,32,0]  ¦  nn[4,32,0]  𝄀
+1  ¦  100  𝄀
+2  ¦  222  𝄀
+10  ¦  300  𝄀
+11  ¦  99
+SELECT DEFAULT(expr_col) FROM t_def_func;
+DEFAULT function cannot be used with default value expressions
+SELECT DEFAULT(ts_expr_col) FROM t_def_func;
+DEFAULT function cannot be used with default value expressions
+SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
+➤ default(ts_col)[93,19,0]  ¦  default(ts_nn_col)[93,19,0]  𝄀
+null  ¦  0000-00-00 00:00:00
+CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
+INSERT INTO t_gen_def (a) VALUES (1);
+SELECT a, g FROM t_gen_def;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  6
+ALTER TABLE t_gen_def ALTER a SET DEFAULT 6;
+SELECT a, g FROM t_gen_def WHERE g = 7;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  7
+DROP TABLE t_gen_def;
+CREATE TABLE t_gen_def_mod (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
+INSERT INTO t_gen_def_mod (a) VALUES (1);
+ALTER TABLE t_gen_def_mod MODIFY COLUMN a INT DEFAULT 6;
+SELECT a, g FROM t_gen_def_mod WHERE g = 7;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  7
+DROP TABLE t_gen_def_mod;
+CREATE TABLE t_gen_collate (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED);
+INSERT INTO t_gen_collate (a) VALUES ('k');
+SELECT a, g FROM t_gen_collate;
+➤ a[12,8,0]  ¦  g[12,8,0]  𝄀
+k  ¦  x
+ALTER TABLE t_gen_collate ALTER a SET DEFAULT 'y';
+SELECT a, g FROM t_gen_collate;
+➤ a[12,8,0]  ¦  g[12,8,0]  𝄀
+k  ¦  y
+ALTER TABLE t_gen_collate RENAME COLUMN a TO b;
+invalid input: Cannot modify column 'a': generated column 'g' depends on it
+DROP TABLE t_gen_collate;
+CREATE TABLE t_gen_fwd (g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, a INT NOT NULL DEFAULT 5);
+INSERT INTO t_gen_fwd (a) VALUES (10);
+SELECT a, g FROM t_gen_fwd;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+10  ¦  6
+ALTER TABLE t_gen_fwd RENAME COLUMN a TO b;
+invalid input: Cannot modify column 'a': generated column 'g' depends on it
+DROP TABLE t_gen_fwd;
+SELECT 1 AS alias_col, DEFAULT(alias_col) FROM t_def_func;
+Unknown column 'alias_col' in 'field list'
+DROP VIEW v_def_func;
+DROP TABLE t_def_func;
+CREATE TABLE t_def_bitcast (id INT PRIMARY KEY, a BINARY(4) DEFAULT 0x05000000, g INT GENERATED ALWAYS AS (BIT_CAST(DEFAULT(a) AS INT)) STORED);
+INSERT INTO t_def_bitcast (id) VALUES (1);
+SELECT id, g FROM t_def_bitcast;
+➤ id[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  5
+ALTER TABLE t_def_bitcast ALTER a SET DEFAULT 0x08000000;
+INSERT INTO t_def_bitcast (id) VALUES (2);
+SELECT id, g FROM t_def_bitcast ORDER BY id;
+➤ id[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  8  𝄀
+2  ¦  8
+DROP TABLE t_def_bitcast;
+CREATE TABLE t_def_inplace (id INT PRIMARY KEY, a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED);
+INSERT INTO t_def_inplace (id, b) VALUES (1, 10);
+ALTER TABLE t_def_inplace MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE;
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 5 COMMENT 'note', ALGORITHM=INPLACE;
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT COMMENT 'dropped default', ALGORITHM=INPLACE;
+invalid input: ALGORITHM=INPLACE is not supported. Reason: this operation requires ALGORITHM=COPY. Try ALGORITHM=COPY.
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 9;
+SHOW CREATE TABLE t_def_inplace;
+➤ Table[12,13,0]  ¦  Create Table[12,194,0]  𝄀
+t_def_inplace  ¦  CREATE TABLE `t_def_inplace` (
+  `id` int NOT NULL,
+  `a` int DEFAULT 9,
+  `b` int DEFAULT NULL COMMENT 'updated',
+  `g` int GENERATED ALWAYS AS ((default(a) + 1)) STORED,
+  PRIMARY KEY (`id`)
+)
+SELECT id, a, b, g FROM t_def_inplace;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  5  ¦  10  ¦  10
+DROP TABLE t_def_inplace;
+CREATE TABLE t_def_like_escape (id INT PRIMARY KEY, a VARCHAR(20), e VARCHAR(4) DEFAULT '!', g BOOLEAN GENERATED ALWAYS AS (a LIKE '!_%' ESCAPE DEFAULT(e)) STORED);
+INSERT INTO t_def_like_escape (id, a) VALUES (1, '_x'), (2, '#_x');
+SELECT id, g FROM t_def_like_escape ORDER BY id;
+➤ id[4,32,0]  ¦  g[-7,1,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  0
+ALTER TABLE t_def_like_escape ALTER COLUMN e SET DEFAULT '#';
+INSERT INTO t_def_like_escape (id, a) VALUES (3, '#_x');
+SELECT id, g FROM t_def_like_escape ORDER BY id;
+➤ id[4,32,0]  ¦  g[-7,1,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  0  𝄀
+3  ¦  0
+DROP TABLE t_def_like_escape;

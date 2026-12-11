@@ -123,3 +123,13 @@ func (b *DefaultBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (*plan
 func (b *DefaultBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return nil, moerr.NewInvalidInputf(b.GetContext(), "cannot bind time window functions '%s'", funcName)
 }
+
+func (b *DefaultBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32) (*plan.Expr, error) {
+	if b.columns != nil {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT function is not allowed in default value or check constraint expression")
+	}
+	if b.tableDef != nil {
+		return resolveTableDefColumnDefaultFuncExpr(b.GetContext(), b.builder, b.ctx, b.tableDef, astExpr)
+	}
+	return b.baseBinder.BindDefaultFunc(astExpr, depth)
+}

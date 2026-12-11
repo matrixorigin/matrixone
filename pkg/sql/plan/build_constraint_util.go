@@ -839,7 +839,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				info.idx = info.idx + 1
 				idxs[i] = info.idx
 				if updateExpr, exists := updateCols[col.Name]; exists {
-					if _, ok := updateExpr.(*tree.DefaultVal); ok {
+					if tree.IsBareDefaultVal(updateExpr) {
 						defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 						if err != nil {
 							return false, nil, nil, err
@@ -2601,6 +2601,7 @@ func buildValueScan(
 			}
 			binder := NewDefaultBinder(builder.GetContext(), nil, nil, sourceType, nil)
 			binder.builder = builder
+			binder.tableDef = tableDef
 			for _, r := range slt.Rows {
 				// Keep legacy implicit TIMESTAMP NULL semantics consistent with
 				// the main INSERT value-scan path. This must run before the
@@ -2659,7 +2660,7 @@ func buildValueScan(
 					}
 				}
 
-				if _, ok := r[i].(*tree.DefaultVal); ok {
+				if tree.IsBareDefaultVal(r[i]) {
 					defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 					if err != nil {
 						return nil, err

@@ -5854,6 +5854,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		return 0, err
 	}
 	if boundLimit != nil || boundOffset != nil || unionRankOption != nil {
+		ctx.hasLimitOrOffset = true
 		node := builder.qry.Nodes[lastNodeID]
 		node.Limit = boundLimit
 		node.Offset = boundOffset
@@ -7349,6 +7350,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	// attach limit/offset to last node
 	if boundCountExpr != nil || boundOffsetExpr != nil || rankOption != nil {
+		ctx.hasLimitOrOffset = true
 		node := builder.qry.Nodes[nodeID]
 
 		node.Limit = boundCountExpr
@@ -9318,15 +9320,14 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 		}
 		return &next, true
 	case *tree.DefaultVal:
-		next := *e
 		if e.Expr != nil {
-			child, ok := rewriteRollupWindowExpr(e.Expr, state)
+			alias, ok := state.ensureInnerExpr(expr)
 			if !ok {
 				return nil, false
 			}
-			next.Expr = child
+			return tree.NewUnresolvedColName(alias), true
 		}
-		return &next, true
+		return e, true
 	case *tree.VarExpr:
 		next := *e
 		if e.Expr != nil {
@@ -15077,6 +15078,8 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding.headingProvenance = headingMetadata
 		binding.outputColumnProvenance = make([]OutputColumnProvenance, colLength)
 		for i, col := range node.TableDef.Cols {
+			meta := snapshotSourceColumnMetadata(col)
+			meta.OwnerDb = node.TableDef.DbName
 			binding.outputColumnProvenance[i] = OutputColumnProvenance{
 				State:             ProvenanceSingleSource,
 				CTASDefaultPolicy: CTASDefaultInheritSource,
@@ -15084,7 +15087,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 					RelPos:   tag,
 					ColPos:   int32(i),
 					TableID:  node.TableDef.TblId,
-					Metadata: snapshotSourceColumnMetadata(col),
+					Metadata: meta,
 				},
 			}
 		}
@@ -15175,6 +15178,13 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding.mysqlSpecialOrderTypes = mysqlSpecialOrderTypes
 		binding.mysqlSpecialCanonicalTypes = mysqlSpecialCanonicalTypes
 		binding.outputColumnProvenance = outputColumnProvenance
+		mergeableDerived := isMergeableDerivedSubquery(node, subCtx)
+		binding.mergeableDerivedProjection = mergeableDerived
+		if !mergeableDerived {
+			for i := range binding.outputColumnProvenance {
+				binding.outputColumnProvenance[i].BlockDefaultFunc = true
+			}
+		}
 		if colLength > 0 && len(subCtx.projectSemanticKeys) >= colLength {
 			if ctx.orderResolution == nil {
 				ctx.orderResolution = &orderResolutionMetadata{}
@@ -16316,4 +16326,36 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	}
 
 	return targets, nil
+}
+
+func isMergeableDerivedSubquery(node *plan.Node, subCtx *BindContext) bool {
+	if node == nil || subCtx == nil {
+		return false
+	}
+	if len(subCtx.groups) > 0 || subCtx.isGroupingSet {
+		return false
+	}
+	if len(subCtx.aggregates) > 0 || subCtx.pendingAggregateQuery {
+		return false
+	}
+	if len(subCtx.windows) > 0 {
+		return false
+	}
+	if subCtx.isDistinct || subCtx.hasLimitOrOffset || subCtx.hasHaving {
+		return false
+	}
+	if node.Limit != nil || node.Offset != nil || node.RankOption != nil {
+		return false
+	}
+	if subCtx.sinkTag > 0 || subCtx.cteState.recScanNodeId > 0 || subCtx.cteState.recursiveRefQueryBlock != nil {
+		return false
+	}
+	switch node.NodeType {
+	case plan.Node_UNION, plan.Node_UNION_ALL,
+		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
+		plan.Node_MINUS, plan.Node_MINUS_ALL,
+		plan.Node_RECURSIVE_SCAN, plan.Node_SINK_SCAN, plan.Node_VALUE_SCAN:
+		return false
+	}
+	return true
 }
