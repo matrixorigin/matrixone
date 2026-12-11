@@ -51,6 +51,13 @@ func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
 	}
 }
 
+// A graph's declaration is a catalog row. Dropping or recreating it, or
+// changing a base table so that it no longer fits, need not change the
+// version of any table the plan reads, so every reuse layer binds again.
+func planDependsOnPropertyGraph(q *plan.Query) bool {
+	return len(q.GetGraphAccesses()) > 0
+}
+
 // planReuse is the cache owner's policy for its three distinct reuse layers.
 // It derives only the requested layer: physical-compile checks do not pay for
 // logical metadata walks, and ordinary generation updates do not repeat the
@@ -67,7 +74,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 			if query == nil || query.Query == nil {
 				return planReuseDecision{}
 			}
-			return planReuseDecision{valid: true, reusable: !query.Query.ExecutionDependentAccess}
+			return planReuseDecision{valid: true, reusable: !query.Query.ExecutionDependentAccess && !planDependsOnPropertyGraph(query.Query)}
 		}
 		return allow
 	case preparedLogicalPlan:
@@ -89,7 +96,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 			}
 		}
 		query := p.GetQuery()
-		if query != nil && (query.GetHasForeignKeyAction() ||
+		if query != nil && (planDependsOnPropertyGraph(query) || query.GetHasForeignKeyAction() ||
 			query.GetViewMetadataDependsOnUdf() || plan2.PreparedPlanDependsOnSubscriptionMetadata(p) ||
 			plan2.PreparedPlanDependsOnIndexCoverage(p)) {
 			return deny
@@ -115,7 +122,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 				return deny
 			}
 		}
-		return planReuseDecision{valid: true, reusable: !query.GetHasForeignKeyAction()}
+		return planReuseDecision{valid: true, reusable: !query.GetHasForeignKeyAction() && !planDependsOnPropertyGraph(query)}
 	default:
 		return planReuseDecision{}
 	}

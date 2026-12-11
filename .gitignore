@@ -94,7 +94,6 @@ thirdparties/usearch-*/*
 # so their contents are never native *inputs*; without these rules the
 # git-status checks in cgo/mo-native-provenance misjudge an in-flight,
 # interrupted, or leftover native build as user-edited inputs (#30235).
-thirdparties/_croaring_build/*
 thirdparties/_fp16/*
 thirdparties/_jemalloc_build/*
 thirdparties/_simsimd/*

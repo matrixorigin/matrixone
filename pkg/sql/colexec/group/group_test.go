@@ -1328,6 +1328,8 @@ func TestSortRollupDoesNotRepeatCrossBatchBoundary(t *testing.T) {
 }
 
 func TestSortRollupReclaimsPublishedOutputBatches(t *testing.T) {
+	// Initialize the shared runtime before parallel subtests create processes.
+	testutil.SetupAutoIncrService("")
 	for _, fast := range []bool{true, false} {
 		name := "forced-fallback-min"
 		aggs := []aggexec.AggFuncExecExpression{countStarAgg()}
@@ -1338,6 +1340,7 @@ func TestSortRollupReclaimsPublishedOutputBatches(t *testing.T) {
 				aggexec.AggIdOfMin, false, []*plan.Expr{colExpr(0, types.T_int32)}, nil))
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			measurePeak := func(rows int) int64 {
 				proc := testutil.NewProcess(t)
 				values := make([]int32, rows)
@@ -3557,8 +3560,11 @@ func TestMergeGroupH0SkipsGenericSpillAndReuses(t *testing.T) {
 }
 
 func TestMergeGroupAccountedOrderedPercentileSpillModes(t *testing.T) {
+	// Initialize the shared runtime before parallel subtests create processes.
+	testutil.SetupAutoIncrService("")
 	for _, mode := range []int32{H0, H8, HStr} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			t.Parallel()
 			proc := testutil.NewProcess(t)
 			const rows, groups, producers = 8192, 64, 3
 			var groupBy []*plan.Expr

@@ -763,6 +763,18 @@ std::vector<uint64_t> make_sorted64(std::vector<uint64_t> keys) {
     return payload;
 }
 
+// make_cbitmap lays out keys as MO_MEMBERSHIP_CBITMAP ([base][nbits][words],
+// see cgo/membership.h), based at the smallest key, as docfilter builds it.
+std::vector<uint64_t> make_cbitmap(const std::vector<uint64_t>& keys) {
+    const uint64_t base = *std::min_element(keys.begin(), keys.end());
+    const uint64_t nbits = *std::max_element(keys.begin(), keys.end()) - base + 1;
+    std::vector<uint64_t> payload(2 + (nbits + 63) / 64, 0);
+    payload[0] = base;
+    payload[1] = nbits;
+    for (auto k : keys) payload[2 + (k - base) / 64] |= uint64_t(1) << ((k - base) % 64);
+    return payload;
+}
+
 // host_ids = 1000 + 7 * row: external ids unrelated to row positions.
 std::vector<int64_t> make_host_ids(uint64_t nrows) {
     std::vector<int64_t> ids(nrows);
@@ -815,16 +827,11 @@ TEST(EvalFilterMembershipTest, CbitmapMembershipOnly) {
     const uint64_t nrows = 70;
     FilterStore fs = make_store_i32_f32(nrows);
     auto ids = make_host_ids(nrows);
-    std::vector<int64_t> keys = {ids[3], ids[31], ids[32], ids[69]};
-    void* bm = nullptr;
-    ASSERT_EQ(mo_cbitmap_build_fixed(keys.data(), keys.size() * sizeof(int64_t), sizeof(int64_t),
-                                     keys.size(), nullptr, 0, 1u << 20, 1, &bm),
-              MO_CBITMAP_OK);
-    mo_membership_t mem{bm, MO_MEMBERSHIP_CBITMAP};
+    auto payload = make_cbitmap({(uint64_t)ids[3], (uint64_t)ids[31], (uint64_t)ids[32], (uint64_t)ids[69]});
+    mo_membership_t mem{payload.data(), MO_MEMBERSHIP_CBITMAP};
 
     uint64_t pc = 0;
     auto mask = eval_filter_bitmap_cpu_fused(fs, std::vector<PredOp>{}, 0, nrows, nullptr, view_of(ids), mem, pc);
-    mo_cbitmap_free(bm);
 
     for (uint64_t r = 0; r < nrows; ++r) {
         const bool want = r == 3 || r == 31 || r == 32 || r == 69;
@@ -896,24 +903,24 @@ TEST(EvalFilterMembershipTest, Sorted64WideSpan) {
     ASSERT_EQ(pc, 3u);
 }
 
-// A CRoaring membership over a narrow and a wide key span gives the same rows, with
-// predicates and deletes.
-TEST(EvalFilterMembershipTest, CroaringNarrowAndWideSpan) {
+// A cbitmap over a narrow key span and a sorted64 over a wide one give the same
+// rows, with predicates and deletes.
+TEST(EvalFilterMembershipTest, NarrowAndWideSpan) {
     for (int64_t step : {int64_t(7), int64_t(1) << 40}) {
         const uint64_t nrows = 200;
         FilterStore fs = make_store_i32_f32(nrows);
         std::vector<int64_t> ids(nrows);
         for (uint64_t i = 0; i < nrows; ++i) ids[i] = 1000 + step * static_cast<int64_t>(i);
-        std::vector<int64_t> keys = {ids[3], ids[31], ids[32], ids[64], ids[150], ids[199], 5};
-        void* r = mo_croaring_create();
-        ASSERT_TRUE(mo_croaring_add_fixed(r, keys.data(), keys.size() * 8, 8, keys.size(), nullptr, 0));
-        const mo_membership_t mem{r, MO_MEMBERSHIP_CROARING};
+        std::vector<uint64_t> keys;
+        for (int64_t k : {ids[3], ids[31], ids[32], ids[64], ids[150], ids[199], int64_t(5)}) keys.push_back(k);
+        const bool narrow = step == 7;
+        auto payload = narrow ? make_cbitmap(keys) : make_sorted64(keys);
+        const mo_membership_t mem{payload.data(), narrow ? MO_MEMBERSHIP_CBITMAP : MO_MEMBERSHIP_SORTED64};
         std::vector<uint32_t> del((nrows + 31) / 32, 0xFFFFFFFFu);
         del[150 / 32] &= ~(1u << (150 % 32));
         uint64_t pc = 0;
         auto mask = eval_filter_bitmap_cpu_fused(fs, parse_preds("[{\"col\":1,\"op\":\"!=\",\"val\":1}]"),
                                                  0, nrows, &del, view_of(ids), mem, pc);
-        mo_croaring_free(r);
         uint64_t want_pc = 0;
         for (uint64_t row = 0; row < nrows; ++row) {
             const bool member = row == 3 || row == 31 || row == 32 || row == 64 || row == 150 || row == 199;

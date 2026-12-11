@@ -281,7 +281,6 @@ var zzexcp = 0
 var zzclose = 0
 var zzrrconf = 0
 var zzsrconf = 0
-var zzstate = 0
 
 // optimizer arrays
 
@@ -344,8 +343,6 @@ type Row struct {
 }
 
 var stateTable []Row
-
-var zznewstate = 0
 
 const EOF = -1
 
@@ -2073,7 +2070,6 @@ func closure(i int) {
 
 // sorts last state,and sees if it equals earlier ones. returns state number
 func state(c int) int {
-	zzstate++
 	p1 := pstate[nstate]
 	p2 := pstate[nstate+1]
 	if p1 == p2 {
@@ -2141,7 +2137,6 @@ look:
 	}
 
 	// state is new
-	zznewstate++
 	if nolook != 0 {
 		errorf("yacc state/nolook error")
 	}

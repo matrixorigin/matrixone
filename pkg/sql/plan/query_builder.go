@@ -13374,6 +13374,12 @@ func (builder *QueryBuilder) rewriteRightJoinToLeftJoin(nodeID int32) {
 }
 
 func (builder *QueryBuilder) buildFrom(stmt tree.TableExprs, ctx *BindContext, isRoot bool) (int32, error) {
+	for factor, name := range graphTableImplicitNames(stmt) {
+		if builder.graphNames == nil {
+			builder.graphNames = make(map[*tree.AliasedTableExpr]string)
+		}
+		builder.graphNames[factor] = name
+	}
 	if len(stmt) == 1 {
 		nodeID, _, err := builder.buildTable(stmt[0], ctx, nil)
 		return nodeID, err
@@ -14127,6 +14133,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 	}
 	defer leaveBinding()
 	switch tbl := stmt.(type) {
+	case *tree.GraphTable:
+		nodeID, err = builder.bindGraphTable(tbl, ctx)
+		return
 	case *tree.Select:
 		subCtx := NewBindContext(builder, ctx)
 		// Nested SELECT must not inherit FOR UPDATE: the outer collectLockTargets
@@ -14410,6 +14419,8 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		var obj *ObjectRef
 		var tableDef *TableDef
 		var borrow *BorrowedTable
+		_, generated := builder.graphScans[tbl]
+		persistent, viewBinding := builder.compCtx.(persistentRelationResolver)
 		if ctx.publishedViewSource != nil {
 			if tbl.AtTsExpr != nil {
 				return 0, "", moerr.NewNotSupported(builder.GetContext(), "time travel in a table-level published View")
@@ -14420,6 +14431,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if err == nil && tbl.IcebergRef != nil && tableDef != nil && tableDef.TableType != catalog.SystemExternalRel {
 				return 0, "", moerr.NewInvalidInput(builder.GetContext(), "FOR ICEBERG requires an Iceberg external table")
 			}
+		} else if generated && viewBinding {
+			// A View's metadata context records every relation it resolves.
+			// Ask it for the persistent table the graph was bound to, so a
+			// temporary table of the session with that name is not recorded.
+			obj, tableDef, err = persistent.ResolvePersistentRelation(catalogDatabase, table, snapshot)
 		} else if parent != nil {
 			obj, tableDef, err = builder.compCtx.ResolveIndexTableByRef(parent, table, snapshot, nil)
 		} else if resolver := builder.borrowingCompiler(); resolver != nil {
@@ -14428,6 +14444,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			borrow = resolved.Borrow
 		} else {
 			obj, tableDef, err = resolveIndexMaintenanceSource(builder.compCtx, tbl, catalogDatabase, table, snapshot, nil)
+		}
+		if generated && !viewBinding && err == nil && tableDef != nil && tableDef.IsTemporary {
+			// The graph was bound to the persistent table of this name.
+			borrow = nil
+			obj, tableDef, err = resolveWithoutTemporaryTable(builder.compCtx, catalogDatabase, table, snapshot)
 		}
 		if err != nil {
 			return 0, "", err
@@ -14839,7 +14860,15 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 		}
 
-		err = builder.addBinding(nodeID, tbl.As, ctx, sqlDatabase)
+		bindingAlias := tbl.As
+		if _, isGraph := tbl.Expr.(*tree.GraphTable); isGraph && bindingAlias.Alias == "" {
+			name, named := builder.graphNames[tbl]
+			if !named {
+				return 0, "", moerr.NewInternalError(builder.GetContext(), "GRAPH_TABLE outside a FROM clause")
+			}
+			bindingAlias.Alias = tree.Identifier(name)
+		}
+		err = builder.addBinding(nodeID, bindingAlias, ctx, sqlDatabase)
 		if err != nil {
 			return
 		}
