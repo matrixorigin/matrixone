@@ -13,12 +13,12 @@ jobs:
       github.repository == 'matrixorigin/matrixone' &&
       github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
       github.ref == 'refs/heads/weilu-runner-test' &&
-      github.event.before == '159789370522894ba02822ffed4538a4ca0feedf'
+      github.event.before == 'efaa46ca07a55ecaa714fe59913a097a94173b3b'
     strategy:
       fail-fast: false
       matrix:
         site: [MTY]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     environment: ci
     timeout-minutes: 4
     steps:
