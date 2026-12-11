@@ -132,26 +132,19 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		return prepareLocalDomain(q, descriptor, scans, builds, receivers)
 	}
 	var reserved uint64
-	// fits reports whether admissions, all able to run, fit once freed bytes
-	// return to the budget.
-	fits := func(freed uint64, admissions ...localDomainAdmission) bool {
-		var peak uint64
-		for _, a := range admissions {
-			if a.domain == nil {
-				return false
-			}
-			peak += a.peak
-		}
-		return peak <= runtimefilter.LocalDomainQueryCap-reserved+freed
+	// fit returns the admissions to make if they fit once freed bytes return
+	// to the budget.
+	fit := func(freed uint64, admissions ...localDomainAdmission) ([]localDomainAdmission, bool) {
+		return fitLocalDomains(runtimefilter.LocalDomainQueryCap-reserved+freed, admissions...)
 	}
 	admitted := make([][]localDomainAdmission, len(domains))
 	for i, descriptor := range domains {
 		if deferred[descriptor] {
 			continue
 		}
-		if a := prepare(descriptor); fits(0, a) {
-			reserved += a.peak
-			admitted[i] = []localDomainAdmission{a}
+		if a, ok := fit(0, prepare(descriptor)); ok {
+			reserved += a[0].peak
+			admitted[i] = a
 		}
 	}
 	// fallbacks are the moved targets a shared domain keeps: the target of
@@ -186,7 +179,8 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 			if len(moved) == len(descriptor.Targets) && !shared.domain.ExpectedProfitable() {
 				freed = shared.peak
 			}
-			if !fits(freed, split...) {
+			split, ok := fit(freed, split...)
+			if !ok {
 				continue
 			}
 			for _, a := range split {
@@ -208,11 +202,11 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		}
 		// The shared domain cannot run or does not fit: run what parts of its
 		// split do.
-		for _, a := range splitLocalDomain(descriptor, moved, prepare) {
-			if fits(0, a) {
-				reserved += a.peak
-				preferred = preferred || a.preferred
-				admitted[i] = append(admitted[i], a)
+		for _, part := range splitLocalDomain(descriptor, moved, prepare) {
+			if a, ok := fit(0, part); ok {
+				reserved += a[0].peak
+				preferred = preferred || a[0].preferred
+				admitted[i] = append(admitted[i], a[0])
 			}
 		}
 	}
@@ -278,6 +272,42 @@ type localDomainAdmission struct {
 	// preferred marks a join-build domain that takes a target from a scan
 	// domain; it is admitted after every other domain.
 	preferred bool
+	// estimate is the same join-build domain with its filter sized for the
+	// planner's estimate instead of the headroom (joinBuildDomainKeys), to
+	// admit when the headroom does not fit the budget; nil when both sizes
+	// are the same.
+	estimate *localDomainAdmission
+}
+
+// fitLocalDomains returns the admissions to make if their filters fit in room
+// bytes and all can run: as prepared, or else with each join-build filter
+// sized for the planner's estimate instead of its headroom.
+func fitLocalDomains(room uint64, admissions ...localDomainAdmission) ([]localDomainAdmission, bool) {
+	fits := func(admissions []localDomainAdmission) bool {
+		var peak uint64
+		for _, a := range admissions {
+			if a.domain == nil {
+				return false
+			}
+			peak += a.peak
+		}
+		return peak <= room
+	}
+	if fits(admissions) {
+		return admissions, true
+	}
+	smaller := make([]localDomainAdmission, len(admissions))
+	resized := false
+	for i, a := range admissions {
+		smaller[i] = a
+		if a.estimate != nil {
+			smaller[i], resized = *a.estimate, true
+		}
+	}
+	if resized && fits(smaller) {
+		return smaller, true
+	}
+	return nil, false
 }
 
 // prepareLocalDomain checks that a planned domain can run on the compiled
@@ -299,23 +329,35 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 		if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
 			rows = build.Stats.Outcnt
 		}
+		admit := func(domain *runtimefilter.LocalDomain, peak uint64) localDomainAdmission {
+			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
+			return localDomainAdmission{domain: domain, peak: peak, bind: func() {
+				for i, source := range sources {
+					// A single build identifies its runtime copies by parallelism;
+					// several builds are each one source, in compiled order.
+					id, count := 0, 0
+					if len(sources) > 1 {
+						id, count = i, len(sources)
+					}
+					source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
+				}
+				bindLocalDomainProbes(descriptor, scans, domain)
+			}}
+		}
+		// A domain the estimate cannot size cannot be sized for more keys.
 		domain, peak := runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), maxSources, probes, maxProbeNDV)
 		if domain == nil {
 			return localDomainAdmission{}
 		}
-		domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
-		return localDomainAdmission{domain: domain, peak: peak, bind: func() {
-			for i, source := range sources {
-				// A single build identifies its runtime copies by parallelism;
-				// several builds are each one source, in compiled order.
-				id, count := 0, 0
-				if len(sources) > 1 {
-					id, count = i, len(sources)
-				}
-				source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
-			}
-			bindLocalDomainProbes(descriptor, scans, domain)
-		}}
+		estimate := admit(domain, peak)
+		sized, sizedPeak := runtimefilter.NewSizedLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)),
+			int64(math.Ceil(joinBuildDomainKeys(rows, maxProbeNDV))), maxSources, probes, maxProbeNDV)
+		if sized == nil || sizedPeak == peak {
+			return estimate
+		}
+		a := admit(sized, sizedPeak)
+		a.estimate = &estimate
+		return a
 	}
 	source := scans[descriptor.SourceScanNodeId]
 	if len(source) != 1 || len(source[0].scope.PreScopes) != 0 || source[0].scope.DataSource == nil ||
@@ -444,4 +486,30 @@ func localDomainScanColumn(q *plan.Query, id int32, name string, typ int32) bool
 	return slices.ContainsFunc(q.Nodes[id].TableDef.Cols, func(col *plan.ColDef) bool {
 		return col != nil && col.Name == name && col.Typ.Id == typ
 	})
+}
+
+// joinBuildDomainHeadroom is how many times the planner's build estimate a
+// join-build domain's filter is sized for. The filter must be allocated before
+// the first key arrives, and a build estimate under a filter of default
+// selectivity can be an order of magnitude low: a filter sized for the
+// estimate then holds a few bits per key and passes most absent keys. At 8x
+// the filter keeps 10 bits per key up to eight times the estimate; it is
+// folded to the keys added when the build completes, and a filter that still
+// saturates is disabled then.
+const joinBuildDomainHeadroom = 8
+
+// joinBuildDomainHeadroomKeys bounds the headroom: it never grows a filter
+// past 4 MiB (10 bits per key), small enough to stay cache-resident while its
+// build fills it. Past that, filling and folding the larger filter costs more
+// than an accurate estimate gains from it; a filter sized for a larger
+// estimate keeps that size.
+const joinBuildDomainHeadroomKeys = (4 << 20) * 8 / 10
+
+// joinBuildDomainKeys returns the keys to size a join-build domain's filter
+// for: headroom over the estimated build rows, but no more than the domain
+// accepts, since it disables itself once its keys reach JoinBuildDomainMaxPass
+// of the probe NDV, nor past joinBuildDomainHeadroomKeys.
+func joinBuildDomainKeys(estimate, maxProbeNDV float64) float64 {
+	return max(estimate, min(estimate*joinBuildDomainHeadroom,
+		plan2.JoinBuildDomainMaxPass*maxProbeNDV, joinBuildDomainHeadroomKeys))
 }

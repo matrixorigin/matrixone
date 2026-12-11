@@ -15,8 +15,10 @@
 package compile
 
 import (
+	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
@@ -187,6 +189,16 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 			// shared domain, which must still reserve before the build domain.
 			require.NoError(t, build.LocalDomain.PrepareProbe(proc))
 			require.Equal(t, tc.refused, build.LocalDomain.AdmissionRefused())
+			if !tc.refused {
+				// The build filter keeps its headroom over the estimate.
+				ndv := tc.ndv
+				if ndv == 0 {
+					ndv = 250e6
+				}
+				want, ok := bloomfilter.BlockedFilterBytes(int64(math.Ceil(joinBuildDomainKeys(tc.build, ndv))))
+				require.True(t, ok)
+				require.Equal(t, want, build.LocalDomain.Snapshot().FilterBytes)
+			}
 			require.Equal(t, !tc.refused, build.LocalDomain.Enabled())
 			require.False(t, shared.AdmissionRefused())
 			require.LessOrEqual(t, generation.Snapshot().PeakUsed, runtimefilter.LocalDomainQueryCap)
@@ -228,6 +240,41 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 	require.LessOrEqual(t, restPeak+buildPeak, runtimefilter.LocalDomainQueryCap)
 	require.LessOrEqual(t, scanPeak+laterPeak, runtimefilter.LocalDomainQueryCap)
 	require.Greater(t, restPeak+buildPeak+laterPeak, runtimefilter.LocalDomainQueryCap)
+}
+
+// A join-build filter is sized with headroom over the planner's estimate when
+// the budget holds it, and for the estimate when only that fits, alongside the
+// admissions made with it. Nothing is admitted when even the estimate does not
+// fit, or when one admission cannot run.
+func TestFitLocalDomainsFallsBackToTheEstimate(t *testing.T) {
+	domain := func(rows, filterKeys int64) localDomainAdmission {
+		d, peak := runtimefilter.NewSizedLocalDomain(types.T_int64, rows, filterKeys, 1, 1, 250e6)
+		require.NotNil(t, d)
+		t.Cleanup(d.Close)
+		return localDomainAdmission{domain: d, peak: peak}
+	}
+	estimate := domain(1e6, 1e6)
+	build := domain(1e6, int64(joinBuildDomainKeys(1e6, 250e6)))
+	build.estimate = &estimate
+	scan := domain(2e6, 2e6)
+	require.Greater(t, build.peak, estimate.peak, "1M keys get headroom")
+
+	got, ok := fitLocalDomains(build.peak+scan.peak, build, scan)
+	require.True(t, ok)
+	require.Same(t, build.domain, got[0].domain, "the headroom fits")
+	require.Same(t, scan.domain, got[1].domain)
+
+	got, ok = fitLocalDomains(build.peak+scan.peak-1, build, scan)
+	require.True(t, ok)
+	require.Same(t, estimate.domain, got[0].domain, "only the estimate fits")
+	require.Same(t, scan.domain, got[1].domain)
+
+	_, ok = fitLocalDomains(estimate.peak+scan.peak-1, build, scan)
+	require.False(t, ok, "not even the estimate fits")
+	_, ok = fitLocalDomains(scan.peak-1, scan)
+	require.False(t, ok, "a scan domain has no smaller size")
+	_, ok = fitLocalDomains(math.MaxUint64/2, build, localDomainAdmission{})
+	require.False(t, ok, "an admission that cannot run")
 }
 
 // localDomainSplitQuery plans scans 0 and 3 (100M rows each) against a filtered

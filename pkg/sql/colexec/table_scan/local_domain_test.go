@@ -524,7 +524,9 @@ func TestLocalDomainFallbackTakesOverWhenPreferredStopsFiltering(t *testing.T) {
 		return vec
 	}
 	shared, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 1, 2, ndv)
-	build, _ := runtimefilter.NewLocalDomain(types.T_int64, 500, 1, 1, ndv)
+	// Sized for the keys it gets: a filter far over its size turns PASS when
+	// its build completes, before any scan probes it.
+	build, _ := runtimefilter.NewLocalDomain(types.T_int64, rows, 1, 1, ndv)
 	t.Cleanup(shared.Close)
 	t.Cleanup(build.Close)
 	runtimefilter.NewLocalDomainAdmission([]*runtimefilter.LocalDomain{shared}, []*runtimefilter.LocalDomain{build})
