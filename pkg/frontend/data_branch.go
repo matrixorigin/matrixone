@@ -3091,8 +3091,6 @@ type branchCatalogHistory struct {
 	tableCTS               map[tableCreationCommitTSKey]types.TS
 	lineageTables          map[uint64]struct{}
 	lineageCTS             map[uint64]branchCreationCommit
-	lineageCatalogID       uint64
-	lineageCatalogSince    types.TS
 	creationFromVisibility map[uint64]types.TS
 }
 
@@ -3122,23 +3120,14 @@ func (h *branchCatalogHistory) lineageCreationCommit(
 			ids = append(ids, id)
 		}
 		h.lineageCTS = make(map[uint64]branchCreationCommit, len(ids))
-		if err := h.readLiveLineageCommits(ctx, ses, txnSnap, ids); err != nil {
+		if err := h.readLineageCommits(ctx, ses, txnSnap, ids); err != nil {
 			return branchCreationCommit{}, err
 		}
 	}
 
 	creation := h.lineageCTS[tableID]
-	// A historical segment can precede a drop or the republication of a
-	// deleted ancestor's protection. Look for the record at that snapshot.
-	if (creation.ts.IsEmpty() || creation.ts.GT(&snap)) && snap.LT(&txnSnap) {
-		if err := h.readLiveLineageCommits(ctx, ses, snap, []uint64{tableID}); err != nil {
-			if isMissingDataBranchRelationByID(err) || moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
-				return branchCreationCommit{}, nil
-			}
-			return branchCreationCommit{}, err
-		}
-		creation = h.lineageCTS[tableID]
-	}
+	// Protection snapshots pin the branch's data, while the auxiliary
+	// catalogs can be compacted and collected independently.
 	if creation.ts.GT(&snap) {
 		return branchCreationCommit{}, nil
 	}
@@ -3164,20 +3153,18 @@ func branchCatalogGenerationAt(
 	return
 }
 
-func (h *branchCatalogHistory) readLiveLineageCommits(
+type branchCreationProtection struct {
+	edge   databranchutils.DataBranchMetadata
+	before types.TS
+}
+
+func (h *branchCatalogHistory) readLineageCommits(
 	ctx context.Context, ses *Session, snap types.TS, ids []uint64,
 ) error {
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	catalogID, catalogSince := h.lineageCatalogID, h.lineageCatalogSince
-	if catalogID == 0 || catalogSince.GT(&snap) {
-		var err error
-		catalogID, catalogSince, err = branchCatalogGenerationAt(sysCtx, ses, catalog.MO_BRANCH_METADATA, snap)
-		if err != nil {
-			return err
-		}
-		if h.lineageCatalogID == 0 {
-			h.lineageCatalogID, h.lineageCatalogSince = catalogID, catalogSince
-		}
+	catalogID, catalogSince, err := branchCatalogGenerationAt(sysCtx, ses, catalog.MO_BRANCH_METADATA, snap)
+	if err != nil {
+		return err
 	}
 	if catalogSince.IsEmpty() || catalogSince.GT(&snap) {
 		return nil
@@ -3190,8 +3177,8 @@ func (h *branchCatalogHistory) readLiveLineageCommits(
 		return err
 	}
 	filter := readutil.ConstructInExpr(sysCtx, "table_id", idVec)
-	var copied []databranchutils.DataBranchMetadata
-	err := scanSnapshotRelationByID(
+	var protections []branchCreationProtection
+	err = scanSnapshotRelationByID(
 		sysCtx, "branch-creation-commit-ts", ses, catalogID, snap,
 		[]string{"table_id", "table_deleted", objectio.DefaultCommitTS_Attr, "p_table_id", "clone_ts"},
 		[]types.Type{types.T_uint64.ToType(), types.T_bool.ToType(), types.T_TS.ToType(), types.T_uint64.ToType(), types.T_int64.ToType()},
@@ -3202,62 +3189,74 @@ func (h *branchCatalogHistory) readLiveLineageCommits(
 			parentIDs := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[3])
 			forks := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[4])
 			for i, id := range tableIDs {
-				if _, ok := h.lineageTables[id]; !ok || deleted[i] {
+				if _, ok := h.lineageTables[id]; !ok {
 					continue
 				}
 				ts := commits[i]
-				if bat.Vecs[2].IsNull(uint64(i)) || ts.LE(&catalogSince) {
-					// Account and cluster restore can copy these rows in the
-					// catalog's creation transaction. Their commit cannot
-					// establish when the referenced physical table was created.
-					copied = append(copied, databranchutils.DataBranchMetadata{
-						TableID: id, PTableID: parentIDs[i], CloneTS: forks[i],
-					})
-				} else if ts.LE(&snap) {
-					h.lineageCTS[id] = branchCreationCommit{ts: ts, source: "BranchMetadata"}
+				if ts.GT(&snap) {
+					continue
 				}
+				hasOriginalCommit := !bat.Vecs[2].IsNull(uint64(i)) && ts.GT(&catalogSince)
+				if hasOriginalCommit && !deleted[i] {
+					h.lineageCTS[id] = branchCreationCommit{ts: ts, source: "BranchMetadata"}
+					continue
+				}
+				// The original protection was written with the child table.
+				// Its commit must precede a drop marker or a catalog copy.
+				before := catalogSince
+				if hasOriginalCommit {
+					before = ts
+				}
+				protections = append(protections, branchCreationProtection{
+					edge:   databranchutils.DataBranchMetadata{TableID: id, PTableID: parentIDs[i], CloneTS: forks[i]},
+					before: before,
+				})
 			}
 			return nil
 		},
 	)
-	if err != nil || len(copied) == 0 {
+	if err != nil || len(protections) == 0 {
 		return err
 	}
-	return h.readBranchProtectionCommits(sysCtx, ses, snap, catalogSince, copied)
+	return h.readBranchProtectionCommits(sysCtx, ses, snap, protections)
 }
 
 func (h *branchCatalogHistory) readBranchProtectionCommits(
 	ctx context.Context,
 	ses *Session,
-	snap, lineageCatalogSince types.TS,
-	copied []databranchutils.DataBranchMetadata,
+	snap types.TS,
+	protections []branchCreationProtection,
 ) error {
 	catalogID, catalogSince, err := branchCatalogGenerationAt(ctx, ses, catalog.MO_SNAPSHOTS, snap)
 	if err != nil {
 		return err
 	}
-	if catalogSince.IsEmpty() || catalogSince.GE(&lineageCatalogSince) {
+	if catalogSince.IsEmpty() {
 		return nil
 	}
 
 	mp := ses.proc.Mp()
 	names := vector.NewVec(types.T_varchar.ToType())
 	defer names.Free(mp)
-	edges := make(map[string]databranchutils.DataBranchMetadata, len(copied))
-	for _, edge := range copied {
-		name := branchSnapshotName(edge.TableID)
-		edges[name] = edge
+	byName := make(map[string]branchCreationProtection, len(protections))
+	for _, protection := range protections {
+		if catalogSince.GE(&protection.before) {
+			continue
+		}
+		name := branchSnapshotName(protection.edge.TableID)
+		byName[name] = protection
 		if err := vector.AppendBytes(names, []byte(name), false, mp); err != nil {
 			return err
 		}
 	}
+	if len(byName) == 0 {
+		return nil
+	}
 	filter := readutil.ConstructInExpr(ctx, "sname", names)
 
-	// System-account restore replaces lineage metadata, but skips mo_snapshots.
-	// The protection and the child table committed together. Use the protection
-	// only if it still matches the edge and was written in the snapshots table's
-	// generation before the lineage catalog was replaced. A protection
-	// republished for a dropped ancestor postdates the ancestor's live snapshot.
+	// The target snapshot also bounds the result in lineageCreationCommit.
+	// A protection republished after a dropped ancestor was live cannot
+	// establish the creation commit of that generation.
 	return scanSnapshotRelationByID(
 		ctx, "branch-protection-creation-commit-ts", ses, catalogID, snap,
 		[]string{"sname", "kind", "obj_id", "ts", objectio.DefaultCommitTS_Attr},
@@ -3267,13 +3266,14 @@ func (h *branchCatalogHistory) readBranchProtectionCommits(
 			forks := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[3])
 			commits := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[4])
 			for i, ts := range commits {
-				edge, ok := edges[bat.Vecs[0].UnsafeGetStringAt(i)]
+				protection, ok := byName[bat.Vecs[0].UnsafeGetStringAt(i)]
+				edge := protection.edge
 				row := uint64(i)
 				if !ok || bat.Vecs[1].UnsafeGetStringAt(i) != branchSnapshotKind ||
 					bat.Vecs[2].IsNull(row) || parentIDs[i] != edge.PTableID ||
 					bat.Vecs[3].IsNull(row) || forks[i] != edge.CloneTS ||
 					bat.Vecs[4].IsNull(row) || ts.Physical() < edge.CloneTS ||
-					ts.LE(&catalogSince) || ts.GE(&lineageCatalogSince) || ts.GT(&snap) {
+					ts.LE(&catalogSince) || ts.GE(&protection.before) || ts.GT(&snap) {
 					continue
 				}
 				h.lineageCTS[edge.TableID] = branchCreationCommit{ts: ts, source: "BranchProtectionSnapshot"}
