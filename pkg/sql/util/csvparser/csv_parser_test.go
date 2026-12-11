@@ -1546,3 +1546,59 @@ func TestMatchingEnclosureEscapeEOFAdjacentBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestExplicitSharedEnclosureEscape(t *testing.T) {
+	for _, tc := range []struct {
+		name, enclosure, input string
+		want                   []Field
+	}{
+		{
+			name: "only pairs are escapes inside and outside quotes", enclosure: "\"",
+			input: `"a""b",a"b,a""b,"a"b",NULL,"NULL","\N"` + "\r\n",
+			want: []Field{
+				{Val: `a"b`, HasStringQuote: true}, {Val: `a"b`}, {Val: `a"b`},
+				{Val: `a"b`, HasStringQuote: true}, {Val: "NULL", IsNull: true},
+				{Val: "NULL", HasStringQuote: true}, {Val: `\N`, HasStringQuote: true},
+			},
+		},
+		{
+			name: "shared escape that translates on a pair", enclosure: "r",
+			input: "rarrbr,xrZ,xrrZ,rarrr\n",
+			want: []Field{
+				{Val: "a\rb", HasStringQuote: true}, {Val: "xrZ"}, {Val: "x\rZ"},
+				{Val: "a\r", HasStringQuote: true},
+			},
+		},
+		{
+			name: "shared escape that can encode SQL NULL", enclosure: "N",
+			input: "NNNN,NxNNyN\n",
+			want: []Field{
+				{Val: "N", IsNull: true, HasStringQuote: true}, {Val: "xNy", HasStringQuote: true},
+			},
+		},
+		{
+			name: "quoted CR preceding CRLF", enclosure: "\"",
+			input: "\"a\r\"\r\n",
+			want:  []Field{{Val: "a\r", HasStringQuote: true}},
+		},
+		{
+			name: "unterminated EOF retains opening quote", enclosure: "\"",
+			input: `"a""b`,
+			want:  []Field{{Val: `"a"b`}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parser, err := NewCSVParser(&CSVConfig{
+				FieldsTerminatedBy: ",", FieldsEnclosedBy: tc.enclosure, FieldsEscapedBy: tc.enclosure,
+				LinesTerminatedBy: "\r\n", DoubledEnclosureEscape: true, UnescapedQuote: true,
+				AllowUnterminatedEnclosureAtEOF: true,
+			}, strings.NewReader(tc.input), 4, false)
+			require.NoError(t, err)
+			row, err := parser.Read(nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, row)
+			_, err = parser.Read(nil)
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}

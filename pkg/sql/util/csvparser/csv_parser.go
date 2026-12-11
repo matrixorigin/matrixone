@@ -77,6 +77,9 @@ type CSVConfig struct {
 	FieldsTerminatedBy string
 	FieldsEnclosedBy   string
 	FieldsEscapedBy    string
+	// DoubledEnclosureEscape interprets pairs of the shared enclosure and
+	// escape byte as one escape, and leaves single interior occurrences literal.
+	DoubledEnclosureEscape bool
 
 	Null              []string
 	Header            bool
@@ -133,6 +136,7 @@ type CSVParser struct {
 
 	comma          []byte
 	quote          []byte
+	foldedQuote    []byte // decoded value of a doubled enclosure
 	newLine        []byte
 	startingBy     []byte
 	escapedBy      string
@@ -284,6 +288,8 @@ func NewCSVParser(
 	}
 
 	escFlavor := escapeFlavorNone
+	quote := []byte(delimiter)
+	foldedQuote := quote
 	var r *regexp.Regexp
 
 	if len(cfg.FieldsEscapedBy) > 0 {
@@ -294,9 +300,17 @@ func NewCSVParser(
 		if !cfg.NotNull && slices.Contains(cfg.Null, cfg.FieldsEscapedBy+`N`) {
 			escFlavor = escapeFlavorMySQLWithNull
 		}
-		r, err = regexp.Compile(`(?s)` + regexp.QuoteMeta(cfg.FieldsEscapedBy) + `.`)
+		escape := regexp.QuoteMeta(cfg.FieldsEscapedBy)
+		following := `.`
+		if cfg.DoubledEnclosureEscape {
+			following = escape
+		}
+		r, err = regexp.Compile(`(?s)` + escape + following)
 		if err != nil {
 			return nil, err
+		}
+		if cfg.DoubledEnclosureEscape {
+			foldedQuote = []byte(unescape(delimiter+delimiter, "", escFlavor, cfg.FieldsEscapedBy[0], r))
 		}
 	}
 	return &CSVParser{
@@ -306,7 +320,8 @@ func NewCSVParser(
 		appendBuf:         &bytes.Buffer{},
 		cfg:               cfg,
 		comma:             []byte(separator),
-		quote:             []byte(delimiter),
+		quote:             quote,
+		foldedQuote:       foldedQuote,
 		newLine:           []byte(terminator),
 		startingBy:        []byte(cfg.LinesStartingBy),
 		escapedBy:         cfg.FieldsEscapedBy,
@@ -413,6 +428,11 @@ func (parser *CSVParser) decodeField(content string, i int) (string, bool, error
 
 func (parser *CSVParser) unescapeString(content string, quoted bool) (unescaped string, isNull bool, err error) {
 	unescaped = content
+	if quoted && parser.cfg.DoubledEnclosureEscape {
+		// The scanner already decoded the pairs. In the special N dialect,
+		// a pair of N bytes is an escaped NULL marker when it is the whole field.
+		return content, !parser.cfg.NotNull && parser.escapedBy == "N" && content == "N", nil
+	}
 	// Convert the input from another charset to utf8mb4 before we return the string.
 	if parser.escFlavor == escapeFlavorMySQLWithNull && parser.isEscapedNull(unescaped) {
 		return content, true, nil
@@ -909,7 +929,8 @@ outside:
 				}
 			}
 			if bytes.Equal(parser.newLine, []byte{'\n'}) {
-				if n := len(parser.recordBuffer); n > 1 && parser.recordBuffer[n-1] == '\r' {
+				if n := len(parser.recordBuffer); n > 1 && parser.recordBuffer[n-1] == '\r' &&
+					!(fieldIsQuoted && parser.cfg.DoubledEnclosureEscape) {
 					// The trailing CR may only be dropped when it belongs to the
 					// current (not yet bounded) field. If a separator has already
 					// recorded a boundary at or beyond n-1, this byte is content
@@ -1006,7 +1027,7 @@ func (parser *CSVParser) readQuotedField() (bool, error) {
 				// bytes fold into one decoded quote, so recordBuffer keeps
 				// the decoded byte while the folded second byte is charged
 				// as raw consumed input.
-				if err := parser.appendToRecord(parser.quote); err != nil {
+				if err := parser.appendToRecord(parser.foldedQuote); err != nil {
 					return false, err
 				}
 				if err := parser.chargeFolded(len(parser.quote)); err != nil {

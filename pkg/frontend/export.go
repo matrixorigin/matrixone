@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -323,7 +324,7 @@ func getExportFilePath(filename string, fileCnt uint) string {
 func checkCSVValueRoundTrip(oq *ExportConfig, tmp []byte, last bool) error {
 	esc := oq.escapeChar()
 	if esc != '\\' {
-		if bytes.Equal(tmp, []byte(`\N`)) {
+		if bytes.Equal(tmp, []byte(`\N`)) && !oq.csvUsesDoubledEnclosureEscape() {
 			return moerr.NewNotSupported(oq.ctx,
 				"select into outfile (csv): a value of exactly \\N cannot round-trip unless FIELDS ESCAPED BY is the default '\\\\'")
 		}
@@ -546,7 +547,22 @@ func formatOutputNull(oq *ExportConfig, symbol []byte, enclosed byte, last bool,
 	if check.err != nil {
 		return check.err
 	}
-	return formatOutputStringRaw(oq, []byte{'\\', 'N'}, symbol, enclosed, check.quoted, buffer)
+	return formatOutputStringRaw(oq, oq.csvNullMarker(), symbol, enclosed, check.quoted, buffer)
+}
+
+func (ec *ExportConfig) csvUsesDoubledEnclosureEscape() bool {
+	if ec == nil || ec.userConfig == nil || ec.userConfig.Fields == nil || ec.userConfig.Fields.EnclosedBy == nil {
+		return false
+	}
+	fields := ec.userConfig.Fields
+	return plan.CSVUsesDoubledEnclosureEscape(fields, fields.EnclosedBy.Value)
+}
+
+func (ec *ExportConfig) csvNullMarker() []byte {
+	if ec.csvUsesDoubledEnclosureEscape() {
+		return []byte("NULL")
+	}
+	return []byte(`\N`)
 }
 
 // checkNullEmission depends only on statement framing and the actual following
@@ -560,6 +576,14 @@ func (ec *ExportConfig) checkNullEmission(symbol []byte, enclosed byte, last boo
 	if ec.escapeChar() == 'N' {
 		return false, moerr.NewNotSupported(ec.ctx,
 			"select into outfile (csv): a NULL value cannot round-trip with FIELDS ESCAPED BY 'N'")
+	}
+	marker := ec.csvNullMarker()
+	if ec.csvUsesDoubledEnclosureEscape() {
+		if !ec.csvFieldEmissionParses(marker, symbol, last, nil, true) {
+			return false, moerr.NewNotSupported(ec.ctx,
+				"select into outfile (csv): a NULL value cannot round-trip with this CSV framing: the emitted NULL marker breaks LOAD's field scan")
+		}
+		return false, nil
 	}
 	flag := false
 	if enclosed != 0 && ec.escapeChar() != 0 {
@@ -575,7 +599,6 @@ func (ec *ExportConfig) checkNullEmission(symbol []byte, enclosed byte, last boo
 	// full clause set and reject any framing where it does not read back
 	// as a clean SQL NULL. Enclosure-collision rejections keep their
 	// precise diagnostic; all other framings get the general one.
-	marker := []byte{'\\', 'N'}
 	emitted := marker
 	if flag {
 		emitted = append(append([]byte{enclosed}, marker...), enclosed)
@@ -1269,8 +1292,8 @@ func validateOutfileHeaderPrefix(ctx context.Context, ep *ExportConfig, mrs *Mys
 // enclosed != 0: the value is written enclosed, so the terminators inside it
 // are already protected by the enclosure bytes; the escape character and the
 // enclosure byte itself are doubled, which the reader collapses back.
-// When both bytes coincide, a literal escape needs four copies: LOAD collapses
-// doubled enclosures before processing escape sequences.
+// For an explicit shared byte, the enclosure pair is the escape. The
+// legacy implicit-backslash dialect still decodes in two stages.
 //
 // enclosed == 0: the value is written bare, so every byte that would
 // otherwise terminate the field or the record (see csvBoundaryBytes) is
@@ -1281,6 +1304,12 @@ func addEscapeToString(ep *ExportConfig, s []byte, enclosed byte) []byte {
 	escape := ep.escapeChar()
 	if escape == 0 && enclosed == 0 {
 		return s
+	}
+	if enclosed != 0 && enclosed == escape && ep.csvUsesDoubledEnclosureEscape() {
+		if bytes.IndexByte(s, enclosed) < 0 {
+			return s
+		}
+		return bytes.ReplaceAll(s, []byte{enclosed}, []byte{enclosed, enclosed})
 	}
 	if escape != 0 && enclosed == 0 && bytes.Equal(s, []byte("NULL")) {
 		// LOAD's default enclosure mode treats bare NULL as SQL NULL. Escape

@@ -312,12 +312,11 @@ drop table null_enc_n_back;
 drop table if exists enc_eq_src;
 create table enc_eq_src (id int, s varchar(20));
 insert into enc_eq_src values (1, unhex('610D'));
+-- A quoted trailing CR is data even with an explicit shared escape.
 select id, s from enc_eq_src
-into outfile 'stage://outfile_fields_lines_stage/enc_eq_r_bad.csv'
+into outfile 'stage://outfile_fields_lines_stage/enc_eq_r.csv'
 fields terminated by ',' enclosed by 'r' escaped by 'r' lines starting by 'p:' header 'false';
-select count(*) from stage_list('stage://outfile_fields_lines_stage/enc_eq_r_bad.csv');
--- The identical value under a hash enclosure round-trips: only the shapes
--- the parser cannot resolve are rejected.
+select hex(load_file(cast('stage://outfile_fields_lines_stage/enc_eq_r.csv' as datalink)));
 select id, s from enc_eq_src
 into outfile 'stage://outfile_fields_lines_stage/enc_eq_hash_ok.csv'
 fields terminated by ',' enclosed by '#' escaped by '#' lines starting by 'p:' header 'false';
