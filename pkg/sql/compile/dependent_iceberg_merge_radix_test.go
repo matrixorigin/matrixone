@@ -1676,6 +1676,57 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 		require.Equal(t, 1, coord.aborts)
 	})
 
+	t.Run("guarded_when_recursive_member_invocation_seed", func(t *testing.T) {
+		const exact = "merge into gold_orders t using dim_orders s on t.id=s.id when matched and exists(with recursive seed as (select rand() as v), r(n) as (select 1 union all select r.n+1 from r join seed z on z.v<1 where r.n<3) select 1 from r where n=3) then update set id=s.id"
+		coord, codes, err, _ := runStatement(exact, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.NotEmpty(t, coord.rows)
+		const prefix = "merge into gold_orders t using (select a.id*10+b.id as id,b.d as d from dim_orders a,dim_orders b) s on t.id=s.id "
+		const member = "(with recursive seed as (select k,rand() as v from cf_scalar where k=1), r(n) as (select 1 union all select r.n+1 from r join seed z on z.v<1 where r.n<3) select 1 from r where n=3)"
+		const anchorAndMember = "(with recursive seed as (select k,rand() as v from cf_scalar where k=1), r(n,v) as (select 1,seed.v from seed union all select n+1,r.v from r join seed z on z.v=r.v where n<3) select 1 from r where n=3)"
+		const insert = " then insert(id,d) values(s.id,s.d)"
+		for _, recursive := range []string{member, anchorAndMember} {
+			coord, codes, err, probe := runStatement(prefix+"when not matched and exists"+recursive+insert, "STRICT_TRANS_TABLES", true)
+			require.NoError(t, err)
+			require.Empty(t, codes)
+			require.Len(t, coord.rows, 4)
+			// Local seed is materialized once per demanded invocation,
+			// not once per round and not once for the MERGE statement.
+			require.Equal(t, 4, probe.opens)
+			require.Equal(t, 4, probe.closes)
+			for _, row := range coord.rows {
+				require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+			}
+		}
+		// A second WHEN-local declaration owns a different invocation seed.
+		// The first predicate is false, so both declarations are demanded.
+		falseMember := strings.Replace(anchorAndMember, "where n=3)", "where n=4)", 1)
+		coord, codes, err, probe := runStatement(prefix+"when not matched and exists"+falseMember+insert+" when not matched and exists"+anchorAndMember+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 8, probe.opens)
+		require.Equal(t, 8, probe.closes)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+		}
+		coord, codes, err, probe = runStatement(prefix+"when matched and exists"+anchorAndMember+" then update set d=s.d when not matched"+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Zero(t, probe.opens)
+		require.Zero(t, probe.closes)
+		cfReadErr = errors.New("forced invocation seed read failure")
+		defer func() { cfReadErr = nil }()
+		coord, _, err, probe = runStatement(prefix+"when not matched and exists"+anchorAndMember+insert, "STRICT_TRANS_TABLES", true)
+		require.ErrorContains(t, err, "forced invocation seed read failure")
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		require.Zero(t, coord.commits)
+		require.Equal(t, 1, coord.aborts)
+	})
+
 	t.Run("guarded_when_local_recursive_member_statement_seed", func(t *testing.T) {
 		const exact = "with seed as (select rand() as v) merge into gold_orders t using dim_orders s on t.id=s.id when matched and exists(with recursive r(n) as (select 1 union all select r.n+1 from r join seed z on z.v<1 where r.n<3) select 1 from r where n=3) then update set id=s.id"
 		coord, codes, err, _ := runStatement(exact, "STRICT_TRANS_TABLES", true)

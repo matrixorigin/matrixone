@@ -851,10 +851,10 @@ func (s *Source) Finish(err error) {
 	s.tryCleanLocked()
 }
 
-// RewindReader allows a serial, statement-owned dependent cursor to replay
-// retained batches, including spilled records, from position zero. It must
-// not race an active read or a released reader. The source and all bytes
-// remain owned by the statement until its final Close.
+// RewindReader allows a serial dependent cursor to replay retained batches,
+// including spilled records, from position zero. It must not race an active
+// read or a released reader. The source and bytes remain owned by their
+// statement or invocation until that owner's final Close.
 func (s *Source) RewindReader(readerID int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
