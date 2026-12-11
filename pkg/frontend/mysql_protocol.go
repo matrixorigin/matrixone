@@ -720,7 +720,7 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	if stmt.ColDefData == nil || len(stmt.ColDefData) != numColumns {
 		stmt.ColDefData = nil
 		for i := 0; i < numColumns; i++ {
-			column, err := colDef2MysqlColumn(ctx, columns[i])
+			column, err := resultMysqlColumn(ctx, columns[i], dcPrepare.Prepare.GetPlan().GetQuery(), i)
 			if err != nil {
 				return err
 			}
@@ -2250,11 +2250,11 @@ func (mp *MysqlProtocolImpl) makeColumnDefinition41Payload(column *MysqlColumn, 
 	return data[:pos]
 }
 
-func (mp *MysqlProtocolImpl) MakeColumnDefData(ctx context.Context, columns []*planPb.ColDef) ([][]byte, error) {
+func (mp *MysqlProtocolImpl) MakeColumnDefData(ctx context.Context, columns []*planPb.ColDef, query *planPb.Query) ([][]byte, error) {
 	numColumns := len(columns)
 	colDefData := make([][]byte, 0, numColumns)
 	for i := 0; i < numColumns; i++ {
-		column, err := colDef2MysqlColumn(ctx, columns[i])
+		column, err := resultMysqlColumn(ctx, columns[i], query, i)
 		if err != nil {
 			return nil, err
 		}

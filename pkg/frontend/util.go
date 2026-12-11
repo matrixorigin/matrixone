@@ -2288,6 +2288,48 @@ func hashString(s string) string {
 	return hex.EncodeToString(hashBytes)
 }
 
+// Keep wire metadata separate from the execution type used to encode rows.
+func resultMysqlColumn(ctx context.Context, col *plan.ColDef, query *plan.Query, pos int) (*MysqlColumn, error) {
+	c, err := colDef2MysqlColumn(ctx, col)
+	if err != nil {
+		return nil, err
+	}
+	table, source, alias := plan2.ResultColumnSource(query, pos)
+	if source == nil || source.Hidden {
+		return c, nil
+	}
+	c.SetOrgTable(table.Name)
+	c.SetOrgName(source.GetOriginCaseName())
+	if alias != "" {
+		c.SetTable(alias)
+	}
+	c.SetSchema(table.DbName)
+	for _, index := range table.Indexes {
+		if !index.Unique && len(index.Parts) > 0 && index.Parts[0] == source.Name {
+			c.flag |= uint16(defines.MULTIPLE_KEY_FLAG)
+			break
+		}
+	}
+	switch types.T(source.Typ.Id) {
+	case types.T_binary:
+		c.flag |= uint16(defines.BINARY_FLAG)
+		c.SetColumnType(defines.MYSQL_TYPE_STRING)
+	case types.T_varbinary:
+		c.flag |= uint16(defines.BINARY_FLAG)
+		c.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+	case types.T_enum:
+		c.SetColumnType(defines.MYSQL_TYPE_STRING)
+		c.flag |= uint16(defines.ENUM_FLAG)
+		if source.Typ.EnumCollation == types.EnumCollationGeneralCI {
+			c.SetCharset(uint16(Utf8mb4CollationID))
+		} else {
+			c.SetCharset(uint16(utf8mb4BinCollationID))
+			c.flag |= uint16(defines.BINARY_FLAG)
+		}
+	}
+	return c, nil
+}
+
 func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, error) {
 	var err error
 	c := new(MysqlColumn)
