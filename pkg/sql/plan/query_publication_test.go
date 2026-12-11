@@ -507,6 +507,68 @@ func TestQueryPublicationResultMetadata(t *testing.T) {
 		require.Empty(t, columns[4].OriginTblName)
 	})
 
+	t.Run("shared result with local and publication columns", func(t *testing.T) {
+		keyType := Type{Id: int32(types.T_int32), NotNullable: true}
+		nullableType := Type{Id: int32(types.T_int32)}
+		publisherKeyType := keyType
+		publisherKeyType.AutoIncr = true
+		// The producer reorders the left join's output to [public key, local
+		// payload, local key]. This consumer prunes the payload, so its second
+		// output refers to producer slot 2. The root returns the local key first.
+		q := &Query{
+			StmtType: planpb.Query_SELECT,
+			Steps:    []int32{4, 6},
+			Headings: []string{"local_key", "shared_alias"},
+			Nodes: []*planpb.Node{
+				{NodeType: planpb.Node_TABLE_SCAN, TableDef: &TableDef{
+					DbName: "local_db", Name: "local_table",
+					Cols: []*ColDef{{Name: "id", Typ: keyType, Primary: true}, {Name: "payload", Typ: nullableType}},
+				}, ProjectList: []*Expr{GetColExpr(keyType, 0, 0), GetColExpr(nullableType, 0, 1)}},
+				{NodeType: planpb.Node_TABLE_SCAN, QueryPublicationRef: 1, TableDef: &TableDef{
+					DbName: "publisher_db", Name: "private_table",
+					Cols: []*ColDef{{Name: "private_id", Typ: publisherKeyType, Primary: true}},
+				}, ProjectList: []*Expr{GetColExpr(publisherKeyType, 0, 0)}},
+				{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_LEFT, Children: []int32{0, 1},
+					ProjectList: []*Expr{GetColExpr(keyType, 0, 0), GetColExpr(nullableType, 0, 1), GetColExpr(nullableType, 1, 0)}},
+				{NodeType: planpb.Node_PROJECT, Children: []int32{2},
+					ProjectList: []*Expr{GetColExpr(nullableType, 0, 2), GetColExpr(nullableType, 0, 1), GetColExpr(keyType, 0, 0)}},
+				{NodeType: planpb.Node_SINK, Children: []int32{3},
+					ProjectList: []*Expr{GetColExpr(nullableType, 0, 0), GetColExpr(nullableType, 0, 1), GetColExpr(keyType, 0, 2)}},
+				{NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{0},
+					ProjectList: []*Expr{GetColExpr(nullableType, 0, 0), GetColExpr(keyType, 0, 2)}},
+				{NodeType: planpb.Node_PROJECT, Children: []int32{5},
+					ProjectList: []*Expr{GetColExpr(keyType, 0, 1), GetColExpr(nullableType, 0, 0)}},
+			},
+			QueryPublicationReferences: []*planpb.QueryPublicationReference{{SubscriptionName: "subscriber", PublicationName: "export"}},
+			QueryPublicationResultColumns: []planpb.QueryPublicationResultColumn{
+				{Position: 1, Reference: 1, Name: "first_key"},
+			},
+		}
+		p := &Plan{Plan: &planpb.Plan_Query{Query: q}}
+		columns := GetResultColumnsFromPlan(p)
+		require.Len(t, columns, 2)
+		require.Equal(t, &ColDef{
+			Name: "local_key", DbName: "local_db", TblName: "local_table",
+			OriginName: "id", OriginTblName: "local_table", Typ: keyType, Primary: true, NotNull: true,
+		}, columns[0])
+		checkPublic(t, columns[1], "shared_alias", "first_key", false)
+
+		// If output provenance is unavailable, tracing through the SINK must
+		// still stop at the publisher scan before recovering any physical metadata.
+		q.QueryPublicationResultColumns = nil
+		require.Equal(t, &ColDef{Name: "shared_alias", Typ: nullableType}, GetResultColumnsFromPlan(p)[1])
+
+		// The same scan without a publication reference is an ordinary source.
+		q.Nodes[1].QueryPublicationRef = 0
+		publisherColumn := GetResultColumnsFromPlan(p)[1]
+		require.Equal(t, "publisher_db", publisherColumn.DbName)
+		require.Equal(t, "private_table", publisherColumn.OriginTblName)
+		require.Equal(t, "private_id", publisherColumn.OriginName)
+		require.True(t, publisherColumn.Primary)
+		require.True(t, publisherColumn.Typ.AutoIncr)
+		require.False(t, publisherColumn.Typ.NotNullable)
+	})
+
 	for _, sql := range []string{
 		"select distinct first_key from subscriber.export",
 		"select first_key, count(*) from subscriber.export group by first_key",

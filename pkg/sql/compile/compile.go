@@ -6323,7 +6323,8 @@ func exprHasCoordinatorSessionFunction(expr *plan.Expr) bool {
 		}
 		if e.F.Func != nil {
 			fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
-			if fid == function.FOUND_ROWS || fid == function.MO_ASSERT_SNAPSHOT_AFTER {
+			switch fid {
+			case function.FOUND_ROWS, function.MO_ASSERT_SNAPSHOT_AFTER, function.MO_LOGTAIL_APPLIED_TIME:
 				return true
 			}
 		}
@@ -9531,6 +9532,13 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 		// so every remote producer scope is independently executable.
 		ss = c.groupShuffleBucketsByCNIfNeeded(ss)
 		rs = c.newMergeScope(ss)
+		// The source stores plain rows only: merge small batches in each
+		// producer pipeline, so all of them do not wait on this one scope.
+		for _, pre := range rs.PreScopes {
+			if conn, ok := pre.RootOp.(*connector.Connector); ok {
+				conn.MergeSmallBatches = true
+			}
+		}
 	} else if c.IsSingleScope(ss) {
 		rs = ss[0]
 	} else {

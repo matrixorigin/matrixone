@@ -128,3 +128,25 @@ func TestDeepRuntimeFilterRejectsCyclicScanWait(t *testing.T) {
 	_, safe = DeepOrdinaryRuntimeFilterTags(b.qry)
 	require.True(t, safe)
 }
+
+// A deep pair is planned and reported safe inside a step that stores its rows;
+// it is unsafe when its join lies in a step whose tree cannot be proved.
+func TestDeepRuntimeFilterPerStep(t *testing.T) {
+	setPlanTestGlobalVariable(t, "", "runtime_filter_limit_in", int64(3))
+	b := newDeepRuntimeFilterTestBuilder(t)
+	asSinkProducerStep(b.qry)
+	b.generateRuntimeFilters(b.qry.Steps[0])
+	outer, scan := b.qry.Nodes[2], b.qry.Nodes[0]
+	require.Len(t, outer.RuntimeFilterBuildList, 1)
+	require.Len(t, scan.RuntimeFilterProbeList, 1)
+	tags, safe := DeepOrdinaryRuntimeFilterTags(b.qry)
+	require.True(t, safe)
+	require.Equal(t, []int32{outer.RuntimeFilterBuildList[0].Tag}, tags)
+
+	// The same pair in a step that also reads stored rows is not proved.
+	b.qry.Nodes[3].NodeType, b.qry.Nodes[3].SourceStep = planpb.Node_SINK_SCAN, []int32{0}
+	b.qry.Steps = []int32{b.qry.Steps[0], 2}
+	b.qry.Nodes[b.qry.Steps[0]].Children = []int32{1}
+	_, safe = DeepOrdinaryRuntimeFilterTags(b.qry)
+	require.False(t, safe)
+}

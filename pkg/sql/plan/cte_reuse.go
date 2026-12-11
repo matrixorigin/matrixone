@@ -2008,32 +2008,66 @@ func (builder *QueryBuilder) appendSharedCTEScan(
 	sourceStep int32,
 	requiresHashBuild bool,
 ) int32 {
-	projectList := make([]*planpb.Expr, len(occurrence.types))
-	cols := make([]*planpb.ColDef, len(occurrence.types))
-	for i := range occurrence.types {
+	nodeID := builder.appendMaterializedScanWithTag(string(cteRef.ast.Name.Alias), occurrence.headings,
+		occurrence.types, sourceStep, requiresHashBuild, occurrence.ctx, occurrence.rootTag)
+	if len(occurrence.headingProvenance) > 0 {
+		if builder.headingProvenanceByNode == nil {
+			builder.headingProvenanceByNode = make(map[int32]headingProvenanceMap)
+		}
+		builder.headingProvenanceByNode[nodeID] = cloneHeadingProvenances(occurrence.headingProvenance)
+	}
+	return nodeID
+}
+
+// appendMaterializedScan appends a reader of a shared producer step under a
+// new binding tag.
+func (builder *QueryBuilder) appendMaterializedScan(
+	name string,
+	headings []string,
+	outputTypes []planpb.Type,
+	sourceStep int32,
+	requiresHashBuild bool,
+	ctx *BindContext,
+) (nodeID, tag int32) {
+	tag = builder.genNewBindTag()
+	return builder.appendMaterializedScanWithTag(name, headings, outputTypes, sourceStep, requiresHashBuild, ctx, tag), tag
+}
+
+func (builder *QueryBuilder) appendMaterializedScanWithTag(
+	name string,
+	headings []string,
+	outputTypes []planpb.Type,
+	sourceStep int32,
+	requiresHashBuild bool,
+	ctx *BindContext,
+	tag int32,
+) int32 {
+	projectList := make([]*planpb.Expr, len(outputTypes))
+	cols := make([]*planpb.ColDef, len(outputTypes))
+	for i := range outputTypes {
 		projectList[i] = &planpb.Expr{
-			Typ: occurrence.types[i],
+			Typ: outputTypes[i],
 			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: occurrence.rootTag,
+				RelPos: tag,
 				ColPos: int32(i),
 			}},
 		}
-		cols[i] = &planpb.ColDef{Name: occurrence.headings[i], Typ: occurrence.types[i]}
+		cols[i] = &planpb.ColDef{Name: headings[i], Typ: outputTypes[i]}
 	}
 	node := &planpb.Node{
 		NodeType:    planpb.Node_SINK_SCAN,
 		SourceStep:  []int32{sourceStep},
 		ProjectList: projectList,
-		BindingTags: []int32{occurrence.rootTag},
+		BindingTags: []int32{tag},
 		TableDef: &planpb.TableDef{
-			Name: string(cteRef.ast.Name.Alias),
+			Name: name,
 			Cols: cols,
 		},
 	}
 	if requiresHashBuild {
 		node.ExtraOptions = materialized.CTEHashBuildScanOption
 	}
-	nodeID := builder.appendNode(node, occurrence.ctx)
+	nodeID := builder.appendNode(node, ctx)
 	// Readers keep original producer ordinals until all SINK outputs have been
 	// compacted. Their independently pruned output positions do not identify
 	// the corresponding slots in the materialized producer.
@@ -2041,12 +2075,6 @@ func (builder *QueryBuilder) appendSharedCTEScan(
 		builder.positionalSinkScans = make(map[int32]struct{})
 	}
 	builder.positionalSinkScans[nodeID] = struct{}{}
-	if len(occurrence.headingProvenance) > 0 {
-		if builder.headingProvenanceByNode == nil {
-			builder.headingProvenanceByNode = make(map[int32]headingProvenanceMap)
-		}
-		builder.headingProvenanceByNode[nodeID] = cloneHeadingProvenances(occurrence.headingProvenance)
-	}
 	return nodeID
 }
 

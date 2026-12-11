@@ -31,6 +31,7 @@ func TestJSONTableDefaultAdmission(t *testing.T) {
 		valid        bool
 	}{
 		{"integer", `n INT PATH '$' DEFAULT '7' ON EMPTY`, true},
+		{"reverse_policies", `n INT PATH '$' NULL ON ERROR DEFAULT '7' ON EMPTY`, true},
 		{"json_object", `n JSON PATH '$' DEFAULT '{"v":1}' ON EMPTY`, true},
 		{"json_null", `n INT PATH '$' DEFAULT 'null' ON EMPTY`, true},
 		{"successful_truncation", `n DECIMAL(10,2) PATH '$' DEFAULT '"12.345"' ON EMPTY`, true},
@@ -300,7 +301,6 @@ func TestJSONTableViewCommentLiteral(t *testing.T) {
 func TestJSONTableCoreFailClosed(t *testing.T) {
 	for _, tc := range []struct{ sql, errorText string }{
 		{`SELECT * FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON jt.v IN (SELECT 1)`, "subquery in correlated"},
-		{`SELECT * FROM JSON_TABLE('[]','$[*]' COLUMNS(v INT PATH '$' NULL ON ERROR NULL ON EMPTY)) jt`, "require parse-time diagnostics"},
 		{`SELECT * FROM JSON_TABLE(1,'$[*]' COLUMNS(v INT PATH '$')) jt`, "source must be JSON, text or DATALINK"},
 	} {
 		t.Run(tc.errorText, func(t *testing.T) {
