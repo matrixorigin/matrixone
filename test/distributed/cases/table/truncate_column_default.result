@@ -19,9 +19,9 @@ order by ordinal_position;
 id  ¦  null  ¦  1  ¦  null  ¦  NO  𝄀
 missing  ¦  null  ¦  1  ¦  null  ¦  YES  𝄀
 explicit_null  ¦  null  ¦  1  ¦  null  ¦  YES  𝄀
-quoted_null  ¦  'null'  ¦  0  ¦  276E756C6C27  ¦  YES  𝄀
-empty_value  ¦  ''  ¦  0  ¦  2727  ¦  YES  𝄀
-text_value  ¦  'hello'  ¦  0  ¦  2768656C6C6F27  ¦  YES  𝄀
+quoted_null  ¦  null  ¦  0  ¦  6E756C6C  ¦  YES  𝄀
+empty_value  ¦    ¦  0  ¦    ¦  YES  𝄀
+text_value  ¦  hello  ¦  0  ¦  68656C6C6F  ¦  YES  𝄀
 numeric_value  ¦  7  ¦  0  ¦  37  ¦  YES
 show create table default_probe;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -63,9 +63,9 @@ order by ordinal_position;
 id  ¦  null  ¦  1  ¦  null  ¦  NO  𝄀
 missing  ¦  null  ¦  1  ¦  null  ¦  YES  𝄀
 explicit_null  ¦  null  ¦  1  ¦  null  ¦  YES  𝄀
-quoted_null  ¦  'null'  ¦  0  ¦  276E756C6C27  ¦  YES  𝄀
-empty_value  ¦  ''  ¦  0  ¦  2727  ¦  YES  𝄀
-text_value  ¦  'hello'  ¦  0  ¦  2768656C6C6F27  ¦  YES  𝄀
+quoted_null  ¦  null  ¦  0  ¦  6E756C6C  ¦  YES  𝄀
+empty_value  ¦    ¦  0  ¦    ¦  YES  𝄀
+text_value  ¦  hello  ¦  0  ¦  68656C6C6F  ¦  YES  𝄀
 numeric_value  ¦  7  ¦  0  ¦  37  ¦  YES
 show create table default_probe;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -98,9 +98,9 @@ order by ordinal_position;
 id  ¦  null  ¦  1  ¦  null  ¦  NO  𝄀
 missing  ¦  null  ¦  1  ¦  null  ¦  YES  𝄀
 explicit_null  ¦  null  ¦  1  ¦  null  ¦  YES  𝄀
-quoted_null  ¦  'null'  ¦  0  ¦  276E756C6C27  ¦  YES  𝄀
-empty_value  ¦  ''  ¦  0  ¦  2727  ¦  YES  𝄀
-text_value  ¦  'hello'  ¦  0  ¦  2768656C6C6F27  ¦  YES  𝄀
+quoted_null  ¦  null  ¦  0  ¦  6E756C6C  ¦  YES  𝄀
+empty_value  ¦    ¦  0  ¦    ¦  YES  𝄀
+text_value  ¦  hello  ¦  0  ¦  68656C6C6F  ¦  YES  𝄀
 numeric_value  ¦  7  ¦  0  ¦  37  ¦  YES
 insert into default_probe(id) values (2);
 select id, missing is null, explicit_null is null,
@@ -121,8 +121,8 @@ order by ordinal_position;
 id  ¦  null  ¦  1  ¦  null  ¦  NO  𝄀
 missing  ¦  null  ¦  1  ¦  null  ¦  YES  𝄀
 explicit_null  ¦  null  ¦  1  ¦  null  ¦  YES  𝄀
-quoted_null  ¦  'null'  ¦  0  ¦  276E756C6C27  ¦  YES  𝄀
-empty_value  ¦  ''  ¦  0  ¦  2727  ¦  YES  𝄀
-text_value  ¦  'hello'  ¦  0  ¦  2768656C6C6F27  ¦  YES  𝄀
+quoted_null  ¦  null  ¦  0  ¦  6E756C6C  ¦  YES  𝄀
+empty_value  ¦    ¦  0  ¦    ¦  YES  𝄀
+text_value  ¦  hello  ¦  0  ¦  68656C6C6F  ¦  YES  𝄀
 numeric_value  ¦  7  ¦  0  ¦  37  ¦  YES
 drop database truncate_column_default;
