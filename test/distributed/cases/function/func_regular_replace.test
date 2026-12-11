@@ -50,3 +50,4 @@ INSERT INTO t VALUES ('W * P', 'W + Z - O'), ('have has having', 'do does doing'
 INSERT INTO t VALUES ('XV*XZ', 'PP-ZZ-DXA'), ('aa bbb cc ddd', 'k ii lll oooo');
 SELECT REGEXP_REPLACE(str1, '*', 'i'), REGEXP_REPLACE(str2,'hav','hiv') FROM t;
 drop table t;
+SELECT REGEXP_REPLACE('2024/07/09', '([0-9]+)/([0-9]+)/([0-9]+)', '$3-$2-$1') AS capture_replacement;

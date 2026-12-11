@@ -492,7 +492,15 @@ func Test_BuiltIn_RegularReplace(t *testing.T) {
 		{pat: "[0-9]", str: "abcdefg123456ABC", repl: "", pos: 4, ocr: 0, expected: "abcdefgABC"},
 		{pat: "[0-9]", str: "abcDEfg123456ABC", repl: "", pos: 4, ocr: 0, expected: "abcDEfgABC"},
 		{pat: "[0-9]", str: "abcDEfg123456ABC", repl: "", pos: 7, ocr: 0, expected: "abcDEfgABC"},
-		{pat: "[0-9]", str: "abcDefg123456ABC", repl: "", pos: 10, ocr: 0, expected: "abcDefgABC"},
+		{pat: "[0-9]", str: "abcDefg123456ABC", repl: "", pos: 10, ocr: 0, expected: "abcDefg12ABC"},
+		{pat: "(a)(b)(c)", str: "abcabc", repl: "$3$2$1", pos: 1, ocr: 0, expected: "cbacba"},
+		{pat: "(a)(b)?", str: "a ab", repl: "[$0:$2:$1tail]", pos: 1, ocr: 0, expected: "[a::atail] [ab:b:atail]"},
+		{pat: "(a)", str: "aaa", repl: "<$1>", pos: 2, ocr: 0, expected: "a<a><a>"},
+		{pat: "(a)", str: "aaa", repl: "<$1>", pos: 2, ocr: 2, expected: "aa<a>"},
+		{pat: "(a)", str: "a", repl: "$12", pos: 1, ocr: 0, expected: "a2"},
+		{pat: "(a)", str: "a", repl: "\\$1", pos: 1, ocr: 0, expected: "$1"},
+		{pat: "(?P<name>a)", str: "a", repl: "<${name}>", pos: 1, ocr: 0, expected: "<a>"},
+		{pat: "(a)", str: "b", repl: "$2", pos: 1, ocr: 0, expected: "b"},
 	}
 
 	for i, c := range cs {
@@ -500,6 +508,8 @@ func Test_BuiltIn_RegularReplace(t *testing.T) {
 		require.NoError(t, err, i)
 		require.Equal(t, c.expected, val, i)
 	}
+	_, err := op.regMap.regularReplace("(a)", "a", "$2", 1, 0)
+	require.ErrorContains(t, err, "invalid replacement template")
 }
 
 func Test_BuiltIn_RegularSubstr(t *testing.T) {
