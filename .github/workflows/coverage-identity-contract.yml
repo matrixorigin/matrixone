@@ -100,12 +100,24 @@ jobs:
           sparse-checkout: |
             scripts
             .github/workflows
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 4feeceacbab020a671c1a3f3e528d397c54325d9
+          path: .shared-coverage-companion
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - name: Run the pinned companion suites and cross-repository contract
         env:
           COVERAGE_COMPANION_DIR: ${{ github.workspace }}/.coverage-companion
+          SHARED_COMPANION_DIR: ${{ github.workspace }}/.shared-coverage-companion
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
           git -C "$COVERAGE_COMPANION_DIR" log -1 --format='Companion checked out at %H'
           (cd "$COVERAGE_COMPANION_DIR" && python3 -m unittest scripts.test_coverage_pr_entry scripts.test_coverage_standby scripts.test_coverage_cs_build_tools scripts.test_coverage_cs_capacity)
+          git -C "$SHARED_COMPANION_DIR" log -1 --format='Shared companion checked out at %H'
+          (cd "$SHARED_COMPANION_DIR" && PYTHONPATH=scripts python3 -m unittest scripts.test_race_pr_controller scripts.test_race_pr_gate scripts.test_race_shared_admission)
           node --test .github/ci/coverage-standby-pinned.contract.cjs

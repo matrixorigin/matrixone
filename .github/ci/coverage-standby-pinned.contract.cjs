@@ -10,10 +10,30 @@ const { releaseCompletedCoverageWorkers } = require('./cancel-superseded.cjs');
 const workflow = file => readFileSync(join(__dirname, '../workflows', file), 'utf8');
 const dir = resolve(process.env.COVERAGE_COMPANION_DIR);
 const pin = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+const sharedDir = resolve(process.env.SHARED_COMPANION_DIR);
+const sharedPin = execFileSync('git', ['-C', sharedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 const fixture = JSON.parse(execFileSync('python3',
   ['-I', join(__dirname, 'coverage-standby-pinned-fixture.py'), dir], { encoding: 'utf8' }));
 
-test('the protected caller and both worker routes agree with the pinned selector', () => {
+function assertCompanionPins(entry, worker, contract, pin, sharedPin) {
+  assert.match(pin, /^[a-f0-9]{40}$/);
+  assert.match(sharedPin, /^[a-f0-9]{40}$/);
+  const pinnedUses = (text, name) => [...text.matchAll(new RegExp(
+    `^[ \\t]*uses:[ \\t]+matrixorigin/CI/\\.github/workflows/${name}\\.yaml@([^ \\t\\r\\n]+)[ \\t]*$`, 'gm'))]
+    .map(([, ref]) => ref);
+  assert.deepEqual(pinnedUses(entry, 'coverage-ut'), [pin]);
+  assert.deepEqual(pinnedUses(entry, 'coverage-merge'), [pin]);
+  assert.deepEqual(pinnedUses(worker, 'coverage-worker'), [pin, pin, sharedPin]);
+  assert.deepEqual(pinnedUses(entry, 'shared-pr-ut'), [sharedPin]);
+  assert.deepEqual(pinnedUses(entry, 'ci'), ['main', sharedPin, 'release/3.0-dev']);
+  assert.deepEqual(pinnedUses(worker, 'ci'), [sharedPin]);
+  const checkouts = [...contract.matchAll(
+    /^[ \t]*repository: matrixorigin\/CI\n[ \t]*ref:[ \t]*([^ \t\r\n]+)[ \t]*$/gm)].map(([, ref]) => ref);
+  assert.deepEqual(checkouts, [pin, sharedPin],
+    'the contract must exercise both the legacy and shared CI revisions');
+}
+
+test('the protected caller and all worker routes agree with their pinned selectors', () => {
   const entry = workflow('entrypoint.yaml');
   const worker = workflow('coverage-standby-worker.yaml');
   assert.match(entry, /^on:\n  pull_request_target:/m);
@@ -23,18 +43,23 @@ test('the protected caller and both worker routes agree with the pinned selector
   assert.deepEqual(allowed, fixture.placements);
   assert.ok(!worker.includes('CS_COVERAGE_CAPACITY'),
     'the worker must never receive the capacity read credential');
-  assert.match(pin, /^[a-f0-9]{40}$/);
-  const pinnedUses = (text, name) => [...text.matchAll(new RegExp(
-    `^[ \\t]*uses:[ \\t]+matrixorigin/CI/\\.github/workflows/${name}\\.yaml@([^ \\t\\r\\n]+)[ \\t]*$`, 'gm'))]
-    .map(([, ref]) => ref);
-  assert.deepEqual(pinnedUses(entry, 'coverage-ut'), [pin]);
-  assert.deepEqual(pinnedUses(entry, 'coverage-merge'), [pin]);
-  assert.deepEqual(pinnedUses(worker, 'coverage-worker'), [pin, pin]);
-  const checkouts = [...workflow('coverage-identity-contract.yml').matchAll(
-    /^[ \t]*repository: matrixorigin\/CI\n[ \t]*ref:[ \t]*([^ \t\r\n]+)[ \t]*$/gm)].map(([, ref]) => ref);
-  assert.deepEqual(checkouts, [pin],
-    'the contract must run against the same CI pin as the production caller and both workers');
+  assertCompanionPins(entry, worker, workflow('coverage-identity-contract.yml'), pin, sharedPin);
   assert.ok(worker.includes('uses: ./.github/workflows/coverage-standby-identity.yaml'));
+});
+
+test('both shared worker pins and the legacy worker pin are enforced', () => {
+  const entry = workflow('entrypoint.yaml');
+  const worker = workflow('coverage-standby-worker.yaml');
+  const contract = workflow('coverage-identity-contract.yml');
+  const wrong = '0000000000000000000000000000000000000000';
+  for (const path of ['coverage-worker', 'ci']) {
+    assert.throws(() => assertCompanionPins(entry,
+      worker.replace(`${path}.yaml@${sharedPin}`, `${path}.yaml@${wrong}`), contract, pin, sharedPin));
+  }
+  assert.throws(() => assertCompanionPins(entry,
+    worker.replace(`coverage-worker.yaml@${pin}`, `coverage-worker.yaml@${wrong}`), contract, pin, sharedPin));
+  assert.throws(() => assertCompanionPins(
+    entry.replace(`shared-pr-ut.yaml@${sharedPin}`, `shared-pr-ut.yaml@${wrong}`), worker, contract, pin, sharedPin));
 });
 
 test('pinned failed-group retry and completed-attempt cleanup isolate same-name workers', async () => {
