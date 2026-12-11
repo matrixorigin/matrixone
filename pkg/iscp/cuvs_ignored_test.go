@@ -31,6 +31,7 @@ import (
 // and limit, and an ignored table.
 func newTestCuvsIgnoredTableDef(quantization string, maxBadRecords int) *plan.TableDef {
 	td := newTestCuvsTableDef("pk", "v", 2)
+	td.TblId = 1002
 	params := fmt.Sprintf(`{"op_type":"vector_l2_ops","quantization":"%s","max_bad_records":"%d"}`, quantization, maxBadRecords)
 	for _, idx := range td.Indexes {
 		idx.IndexAlgoParams = params
@@ -101,6 +102,7 @@ func TestCuvsWriterIgnoresUnstorableVectors(t *testing.T) {
 		fmt.Sprintf("REPLACE INTO `test_db`.`ignored_tbl` (`__mo_index_pk`, `__mo_index_code`, `__mo_index_reason`, `__mo_index_ts`) VALUES (2, %d, NULL, 7), (3, %d, NULL, 7), (6, %d, NULL, 7)",
 			moerr.ErrIndexVectorOutOfRange, moerr.ErrIndexVectorOutOfRange, moerr.ErrIndexVectorOutOfRange),
 		"SELECT COUNT(*) FROM `test_db`.`ignored_tbl`",
+		"SELECT `algo_params` FROM `mo_catalog`.`mo_indexes` WHERE `table_id` = 1002 AND `name` = 'cuvs_idx' AND `algo_table_type` = 'ignored' LOCK IN SHARE MODE",
 	}, *sqls)
 }
 
