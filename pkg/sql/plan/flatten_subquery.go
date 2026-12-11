@@ -177,29 +177,6 @@ func (builder *QueryBuilder) hasCorrelatedScalarSetSubquery(expr *plan.Expr) boo
 	return false
 }
 
-// An aggregate can fail even when its input expressions are total, so
-// preserve the enclosing branch's demand before decorrelating it.
-func (builder *QueryBuilder) hasCorrelatedAggregateSubquery(expr *plan.Expr) bool {
-	found := false
-	_ = visitPlanExprTree(expr, func(node *plan.Expr) error {
-		sub := node.GetSub()
-		if found || sub == nil || sub.NodeId < 0 || int(sub.NodeId) >= len(builder.ctxByNode) {
-			return nil
-		}
-		ctx := builder.ctxByNode[sub.NodeId]
-		if ctx != nil && ctx.isCorrelated {
-			switch sub.Typ {
-			case plan.SubqueryRef_SCALAR:
-				found = len(ctx.aggregates) > 0
-			case plan.SubqueryRef_EXISTS, plan.SubqueryRef_NOT_EXISTS:
-				found = builder.existsCorrelationCrossesAggregate(sub.NodeId)
-			}
-		}
-		return nil
-	})
-	return found
-}
-
 func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
 	ctx *BindContext,
 	nodeID int32,
@@ -307,7 +284,7 @@ func (builder *QueryBuilder) selectiveSubqueryDemand(functionID int32, args []*p
 				return nil, err
 			}
 		}
-	case function.COALESCE:
+	case function.COALESCE, function.IFNULL:
 		for i := 0; i < index; i++ {
 			ok, err := add(args[i], "isnull", false)
 			if !ok || err != nil {
@@ -343,12 +320,12 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		childNullResultRejected := nullResultRejected && nullPropagatesThroughDeepScalarConsumer(exprImpl.F.Func)
 		functionID, _ := function.DecodeOverloadID(exprImpl.F.Func.Obj)
 		for i, arg := range exprImpl.F.Args {
-			conditional := i > 0 && (functionID == function.IFF || functionID == function.CASE || functionID == function.COALESCE)
+			conditional := i > 0 && (functionID == function.IFF || functionID == function.CASE || functionID == function.COALESCE || functionID == function.IFNULL)
 			childSelective := selective || conditional
 			childDemand := demand
-			if conditional && arg != nil && hasSubquery(arg) &&
-				(allowDemand && (builder.hasCorrelatedSet || builder.hasCorrelatedScalarSetSubquery(arg)) ||
-					(allowDemand || scope != nil && scope.where) && builder.hasCorrelatedAggregateSubquery(arg)) {
+			// Even a plain scalar can raise a cardinality error. Its demand
+			// depends on control flow, not on the operator below the scalar.
+			if conditional && arg != nil && hasSubquery(arg) {
 				if selective && demand == nil {
 					childDemand = nil
 				} else {
@@ -484,7 +461,7 @@ func (builder *QueryBuilder) expressionHasVaryingScalarSubquery(expr *plan.Expr)
 			if !ctx.isCorrelated || builder.noFromSubqueryProject(subID) != nil {
 				return false
 			}
-			candidate := builder.analyzeCorrelatedScalarProjection(subID, ctx)
+			candidate := builder.analyzeCorrelatedScalarProjection(subID, ctx, false)
 			if candidate == nil || candidate.direct || !candidate.mixed {
 				return false
 			}
@@ -974,11 +951,8 @@ func (builder *QueryBuilder) flattenSubquery(
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
-	if guardedPartition {
-		joinPreds = append(joinPreds, DeepCopyExpr(demand))
-	} else if selective && demand != nil && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated &&
-		!hasCorrCol(demand) && containsOnlyTags(demand, builder.collectBindingTags(builder.qry.Nodes[nodeID])) &&
-		paginationExpressionSafeWithLiteralCasts(demand, true) {
+	if guardedPartition || selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated &&
+		builder.scalarDemandAvailable(nodeID, demand) {
 		// A failed domain proof does not make a safe control-flow predicate
 		// unsafe as a scalar join condition. Rows that do not demand this value
 		// receive the ordinary empty-scalar NULL result.
@@ -990,7 +964,7 @@ func (builder *QueryBuilder) flattenSubquery(
 
 	gateResult := false
 	if allowDeepGate && len(filterPreds) > 0 {
-		gateResult = builder.totalExistenceInput(subID)
+		gateResult = builder.totalExistenceInput(subID, ctx.witnessJoin && subquery.Typ == plan.SubqueryRef_EXISTS)
 		for _, list := range [][]*Expr{filterPreds, joinPreds} {
 			for _, pred := range list {
 				gateResult = gateResult && correlatedSetExpressionSafe(pred)
@@ -1014,6 +988,18 @@ func (builder *QueryBuilder) flattenSubquery(
 			lifted := false
 			if gateResult {
 				nodeID, subID, filterPreds, joinPreds, lifted = builder.liftIndependentExistenceMarks(nodeID, subID, filterPreds, joinPreds, ctx)
+			}
+			if !lifted && gateResult && ctx.witnessJoin && ctx.whereFilters[0].GetSub() == subquery {
+				// The ancestor predicates need the witness columns. When they
+				// need nothing from this level, a reverse SEMI avoids building
+				// the product of all matching rows across intermediate scopes.
+				join := &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
+					Children: []int32{subID, nodeID}, OnList: joinPreds}
+				if builder.hasInnerColumnInDeepCorrelatedFilters(nodeID, filterPreds) {
+					join.JoinType = plan.Node_INNER
+				}
+				joined := builder.appendNode(join, ctx)
+				return builder.appendDeepCorrelatedFilters(joined, filterPreds, ctx), DeepCopyExpr(constTrue), nil
 			}
 			if !lifted {
 				return 0, nil, moerr.NewNYIf(builder.GetContext(), "deep correlated predicate containing inner columns cannot be pulled above mark join")
@@ -1256,7 +1242,7 @@ type correlatedScalarProjection struct {
 
 // analyzeCorrelatedScalarProjection performs the normalizer's eligibility
 // checks without changing the query. Expansion owners use the same decision.
-func (builder *QueryBuilder) analyzeCorrelatedScalarProjection(subID int32, ctx *BindContext) *correlatedScalarProjection {
+func (builder *QueryBuilder) analyzeCorrelatedScalarProjection(subID int32, ctx *BindContext, selective bool) *correlatedScalarProjection {
 	if len(ctx.results) != 1 || len(ctx.projects) == 0 {
 		return nil
 	}
@@ -1264,11 +1250,16 @@ func (builder *QueryBuilder) analyzeCorrelatedScalarProjection(subID int32, ctx 
 	project := ctx.projects[0]
 	projectCorr := directScalarProjectionCorr(project)
 	direct := projectCorr != nil
+	// A join guard controls matches, not the evaluation of its build side.
+	// Export inner leaves and evaluate a conditional scalar value only after
+	// a match, using the same marker as an outer-dependent projection.
+	deferValue := selective && ctx.isCorrelated && project.GetF() != nil &&
+		!hasCorrCol(project) && exprHasColRef(project) && mysqlSpecialDisplayColumn(project) == nil
 	if direct {
 		if projectCorr.Depth != 1 {
 			return nil
 		}
-	} else if !hasCorrCol(project) ||
+	} else if (!deferValue && !hasCorrCol(project)) ||
 		len(ctx.groups) != 0 || len(ctx.aggregates) != 0 || !scalarProjectionLiftable(project) {
 		return nil
 	}
@@ -1315,7 +1306,7 @@ func (builder *QueryBuilder) analyzeCorrelatedScalarProjection(subID int32, ctx 
 				// proof, preserve only an unwrapped, unordered root LIMIT 1.
 				if nodeID != subID || len(node.OrderBy) != 0 ||
 					(node.Limit != nil && (!existential || builder.isPrepareStatement || builder.qry.StmtType != plan.Query_SELECT)) ||
-					(node.Limit == nil && !paginationExpressionSafeWithLiteralCasts(project, true)) {
+					(node.Limit == nil && !deferValue && !paginationExpressionSafeWithLiteralCasts(project, true)) {
 					return nil
 				}
 			} else if removesBoundary {
@@ -1359,11 +1350,11 @@ func (builder *QueryBuilder) normalizeCorrelatedScalarProjection(
 	ctx *BindContext,
 	selective bool,
 ) (int32, *plan.Expr, *plan.Expr, bool, error) {
-	candidate := builder.analyzeCorrelatedScalarProjection(subID, ctx)
+	candidate := builder.analyzeCorrelatedScalarProjection(subID, ctx, selective)
 	if candidate == nil {
 		return subID, nil, nil, false, nil
 	}
-	if selective && !candidate.direct {
+	if selective && !candidate.direct && hasCorrCol(candidate.project) {
 		return subID, nil, nil, false, moerr.NewNYI(builder.GetContext(), "conditional correlated scalar projection")
 	}
 	node := builder.qry.Nodes[candidate.nodeID]
@@ -1620,6 +1611,29 @@ func (builder *QueryBuilder) insertMarkJoinWithNullablePredicates(
 	}
 
 	return
+}
+
+func (builder *QueryBuilder) scalarDemandAvailable(nodeID int32, demand *Expr) bool {
+	return demand != nil && !hasCorrCol(demand) && paginationExpressionSafeWithLiteralCasts(demand, true) &&
+		containsOnlyTags(demand, builder.collectBindingTags(builder.qry.Nodes[nodeID]))
+}
+
+// Only a positive WHERE conjunct can expose its matching rows. Evaluate
+// independent local filters first so a semi join can discard this block's
+// columns without duplicating the matching rows.
+func splitExistenceConjunct(filters []*Expr) (*Expr, []*Expr) {
+	var exists *Expr
+	local := make([]*Expr, 0, len(filters))
+	for _, filter := range filters {
+		if sub := filter.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_EXISTS && exists == nil {
+			exists = filter
+		} else if hasCorrCol(filter) || !correlatedSetExpressionSafe(filter) {
+			return nil, nil
+		} else {
+			local = append(local, filter)
+		}
+	}
+	return exists, local
 }
 
 func canPullupDeepCorrelatedPredicates(typ plan.SubqueryRef_Type) bool {
@@ -2717,6 +2731,11 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 		}
 	}
 
+	// A skipped aggregate must not accumulate values (SUM can overflow).
+	// Preserve the outer row and give the aggregate an empty input.
+	if selective && builder.scalarDemandAvailable(nodeID, demand) {
+		joinPreds = append(joinPreds, DeepCopyExpr(demand))
+	}
 	// LEFT JOIN outer with inner scan, all predicates as join conditions
 	nodeID = builder.appendNode(&plan.Node{
 		NodeType: plan.Node_JOIN,
@@ -3090,6 +3109,10 @@ func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*pla
 }
 
 func correlatedSetEquality(expr *plan.Expr) bool {
+	return allCorrColsAtDepthOne(expr) && correlatedKeyEquality(expr)
+}
+
+func correlatedKeyEquality(expr *plan.Expr) bool {
 	if expr == nil || scalarResultMayChangeWhenRepeated(expr) {
 		return false
 	}
@@ -3104,7 +3127,7 @@ func correlatedSetEquality(expr *plan.Expr) bool {
 	if hasCorrCol(right) {
 		left, right = right, left
 	}
-	return hasCorrCol(left) && !exprHasColRef(left) && allCorrColsAtDepthOne(left) &&
+	return hasCorrCol(left) && !exprHasColRef(left) &&
 		!hasCorrCol(right) && right.GetCol() != nil && hashJoinEncodingCompatible(left, right)
 }
 

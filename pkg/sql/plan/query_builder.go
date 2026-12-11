@@ -3581,6 +3581,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	identicalUnion := len(selectStmts) == 2 && len(unionTypes) == 1 && unionTypes[0] == plan.Node_UNION &&
 		tree.String(selectStmts[0], dialect.MYSQL) == tree.String(selectStmts[1], dialect.MYSQL)
 
+	// UNION preserves non-emptiness regardless of duplicate elimination.
+	// OFFSET, ranking and other set operators can observe branch values.
+	existenceOnly := ctx.existenceOnly && astLimit == nil && astRankOption == nil &&
+		groupingOrderResolve == nil && !slices.ContainsFunc(unionTypes, func(t plan.Node_NodeType) bool {
+		return t != plan.Node_UNION && t != plan.Node_UNION_ALL
+	})
 	// build selects
 	var projectTypList [][]types.Type
 	selectStmtLength := len(selectStmts)
@@ -3591,6 +3597,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	var nodeID int32
 	for idx, sltStmt := range selectStmts {
 		subCtx := NewBindContext(builder, ctx)
+		subCtx.existenceOnly = existenceOnly
 		subCtx.numericProjectionTypes = setProjectionTypes
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil
 		savedIsForUpdate := builder.isForUpdate
@@ -4825,6 +4832,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	switch selectClause := stmt.Select.(type) {
 	case *tree.SelectClause:
+		if ctx.existenceOnly && selectClause.Where != nil && astLimit == nil && astTimeWindow == nil && astRankOption == nil &&
+			len(astOrderBy) == 0 && selectClause.GroupBy == nil && selectClause.Having == nil && effectiveSelectLockInfo == nil {
+			ctx.witnessJoin = true
+			for _, item := range selectClause.Exprs {
+				if !zeroLimitSourceExprSafe(item.Expr, false, 0) {
+					ctx.witnessJoin = false
+					break
+				}
+			}
+		}
 		if selectClause.GroupBy != nil && (selectClause.GroupBy.Rollup || selectClause.GroupBy.Cube) {
 			// ROLLUP/CUBE expansion rewrites the clause below. CTE bodies may bind
 			// the same parsed SELECT once per reference, so keep the declaration
@@ -5100,6 +5117,28 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if len(ctx.windows) > 0 {
 		if nodeID, err = builder.appendWindowNode(ctx, nodeID, boundHavingList); err != nil {
 			return
+		}
+	}
+
+	// EXISTS consumes rows, not their projected values. Bind first so name,
+	// type and access checks still apply. DISTINCT with OFFSET observes values.
+	if ctx.existenceOnly && (!ctx.isDistinct || boundOffsetExpr == nil) && rankOption == nil {
+		for i, project := range ctx.projects {
+			if !hasSubquery(project) && !(ctx.witnessJoin && exprHasColRef(project)) {
+				continue
+			}
+			if err = visitPlanExprTree(project, func(e *Expr) error {
+				if sub := e.GetSub(); sub != nil {
+					return builder.retainZeroScalarAuthorizationSources(sub.NodeId, false)
+				}
+				return nil
+			}); err != nil {
+				return
+			}
+			// Keep the original type for set-operation binding.
+			ctx.projects[i] = makePlan2NullConstExprWithType()
+			ctx.projects[i].Typ = project.Typ
+			ctx.projects[i].Typ.NotNullable = false
 		}
 	}
 
@@ -7036,6 +7075,14 @@ func (builder *QueryBuilder) bindWhere(
 	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
 	if err != nil {
 		return
+	}
+	if ctx.witnessJoin {
+		exists, local := splitExistenceConjunct(whereList)
+		ctx.witnessJoin = exists != nil
+		if ctx.witnessJoin && len(local) > 0 {
+			nodeID = builder.appendWhereNode(ctx, nodeID, local, false)
+			whereList = []*Expr{exists}
+		}
 	}
 	// Scalar-subquery decorrelation may need a safe outer-key domain while it
 	// is flattening one conjunct. Publish the complete bound WHERE list before

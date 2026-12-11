@@ -936,6 +936,25 @@ func paginationExpressionSafeWithLiteralCasts(expr *plan.Expr, allowLiteralCasts
 			return false
 		}
 		switch item.F.Func.ObjName {
+		case "in", "not_in":
+			// Binding may leave a list of typed literals or fold it into a vector.
+			if len(item.F.Args) != 2 || !paginationExpressionSafeWithLiteralCasts(item.F.Args[0], allowLiteralCasts) {
+				return false
+			}
+			rhs := item.F.Args[1]
+			if rhs.GetVec() != nil {
+				return true
+			}
+			if rhs.GetList() == nil {
+				return false
+			}
+			for _, value := range rhs.GetList().List {
+				if value.GetLit() == nil && !(allowLiteralCasts && paginationIntegerLiteralCastSafe(value)) ||
+					!paginationExpressionSafeWithLiteralCasts(value, allowLiteralCasts) {
+					return false
+				}
+			}
+			return true
 		case moEnumCastIndexToValueFun:
 			return directScalarProjectionCorr(expr) != nil
 		case "cast":

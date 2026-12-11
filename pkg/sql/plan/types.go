@@ -531,6 +531,8 @@ type BindContext struct {
 	isDistinct                   bool
 	normalizeGroupingSetDistinct bool
 	isCorrelated                 bool
+	existenceOnly                bool
+	witnessJoin                  bool
 	hasSingleRow                 bool
 	isGroupingSet                bool
 
