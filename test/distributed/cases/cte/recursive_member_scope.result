@@ -1,0 +1,53 @@
+drop database if exists recursive_member_scope;
+create database recursive_member_scope;
+use recursive_member_scope;
+create database recursive_member_scope_a;
+create database recursive_member_scope_b;
+create table recursive_member_scope_a.t(x int);
+create table recursive_member_scope_b.t(x int);
+insert into recursive_member_scope_a.t values (10),(20);
+insert into recursive_member_scope_b.t values (10),(30);
+with recursive t(n) as (
+select 1
+union all
+(select a.x from recursive_member_scope_a.t a join recursive_member_scope_b.t b on a.x = b.x)
+) select n from t order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+10
+with recursive t(n) as (
+select 1
+union all
+(select x from recursive_member_scope_a.t where x < 15)
+) select n from t order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+10
+with recursive t(n) as (
+select 1
+union all
+(select n+1 from t where n < 3)
+) select n from t order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+with recursive t(n) as (
+select 1
+union all
+(with t as (select 5 as n) select n from t)
+) select n from t order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+5
+with recursive t(n) as (
+select 1
+union all
+(with step as (select 2 as d) select n+d from t join step on true where n < 3)
+) select n from t order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+3
+drop database if exists recursive_member_scope_a;
+drop database if exists recursive_member_scope_b;
+drop database if exists recursive_member_scope;

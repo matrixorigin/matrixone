@@ -13449,15 +13449,18 @@ func (builder *QueryBuilder) checkRecursiveCTE(
 		}
 
 		right := u.Right
+		var memberWith *tree.With
 		if paren, ok := right.(*tree.ParenSelect); ok {
-			right = getSelectTree(paren.Select).Select
+			inner := getSelectTree(paren.Select)
+			right = inner.Select
+			memberWith = inner.With
 		}
 		rt, ok := right.(*tree.SelectClause)
 		if !ok {
 			return false, left, false, nil
 		}
 
-		count, err := builder.checkRecursiveTable(rt.From.Tables[0], name)
+		count, err := builder.checkRecursiveTable(rt.From.Tables[0], name, withDeclares(memberWith, name))
 		if err != nil && count > 0 {
 			return false, left, false, err
 		}
@@ -13475,12 +13478,36 @@ func (builder *QueryBuilder) checkRecursiveCTE(
 	return false, left, false, nil
 }
 
-func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name string) (int, error) {
+// withDeclares reports whether a member-local WITH clause declares a CTE with
+// the given name. Such a declaration shadows an identically named outer CTE
+// for every unqualified reference inside the member, so those references
+// resolve to the local declaration instead of recursing.
+func withDeclares(with *tree.With, name string) bool {
+	if with == nil {
+		return false
+	}
+	for _, cte := range with.CTEs {
+		if string(cte.Name.Alias) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name string, shadowed bool) (int, error) {
 	switch tbl := stmt.(type) {
 	case *tree.Select:
 		return 0, moerr.NewParseErrorf(builder.GetContext(), "unsupport SUBQUERY in recursive CTE: %T", stmt)
 
 	case *tree.TableName:
+		// Binding resolves a CTE only for schema-less names, and a
+		// member-local WITH declaring the same name shadows the outer
+		// declaration for the whole member. A qualified or shadowed
+		// reference therefore resolves to a physical table or to the
+		// local CTE - it is not a recursive self-reference.
+		if shadowed || len(tbl.SchemaName) != 0 {
+			return 0, nil
+		}
 		table := string(tbl.ObjectName)
 		if table == name {
 			return 1, nil
@@ -13492,8 +13519,8 @@ func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name strin
 		if tbl.JoinType == tree.JOIN_TYPE_LEFT || tbl.JoinType == tree.JOIN_TYPE_RIGHT || tbl.JoinType == tree.JOIN_TYPE_FULL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_FULL {
 			err0 = moerr.NewParseErrorf(builder.GetContext(), "unsupport outer join (LEFT/RIGHT/FULL) in recursive CTE: %T", stmt)
 		}
-		c1, err1 := builder.checkRecursiveTable(tbl.Left, name)
-		c2, err2 := builder.checkRecursiveTable(tbl.Right, name)
+		c1, err1 := builder.checkRecursiveTable(tbl.Left, name, shadowed)
+		c2, err2 := builder.checkRecursiveTable(tbl.Right, name, shadowed)
 		if err0 != nil {
 			err = err0
 		} else if err1 != nil {
@@ -13508,10 +13535,10 @@ func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name strin
 		return 0, nil
 
 	case *tree.ParenTableExpr:
-		return builder.checkRecursiveTable(tbl.Expr, name)
+		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
 	case *tree.AliasedTableExpr:
-		return builder.checkRecursiveTable(tbl.Expr, name)
+		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
 	default:
 		return 0, nil

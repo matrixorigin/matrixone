@@ -605,3 +605,46 @@ func recursiveSequenceSQL(query string) string {
 		)
 	` + query
 }
+
+func splitRecursiveMembersForTest(t *testing.T, sql string) []tree.SelectStatement {
+	t.Helper()
+	statements, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	cte := statements[0].(*tree.Select).With.CTEs[0]
+	stmt := cte.Stmt.(*tree.Select).Select
+	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	builder := NewQueryBuilder(planpb.Query_SELECT, opt.CurrentContext(), false, true)
+	var members []tree.SelectStatement
+	_, _, err = builder.splitRecursiveMember(&stmt, string(cte.Name.Alias), &members)
+	require.NoError(t, err)
+	return members
+}
+
+func TestRecursiveCTEQualifiedTablesAreNotRecursiveReferences(t *testing.T) {
+	// A parenthesized member that joins qualified physical tables sharing the
+	// CTE's name binds them to the physical tables, never to the CTE, so the
+	// member is nonrecursive: no rejection, no recursive-member split.
+	members := splitRecursiveMembersForTest(t,
+		"with recursive t(n) as (select 1 union all (select a.x from db1.t a join db2.t b on a.x = b.x)) select n from t")
+	require.Empty(t, members, "qualified physical tables must not be counted as recursive references")
+
+	// Control: a genuine unqualified self-reference still splits the member.
+	members = splitRecursiveMembersForTest(t,
+		"with recursive t(n) as (select 1 union all (select n+1 from t where n < 3)) select n from t")
+	require.Len(t, members, 1, "an unqualified reference to the CTE itself is a recursive member")
+}
+
+func TestRecursiveCTEMemberLocalWithShadowsOuterName(t *testing.T) {
+	// A member-local WITH declaring the same name shadows the outer recursive
+	// CTE for the whole member, so the inner reference resolves locally and
+	// the member is nonrecursive.
+	members := splitRecursiveMembersForTest(t,
+		"with recursive t(n) as (select 1 union all (with t as (select 2) select * from t)) select n from t")
+	require.Empty(t, members, "a member-local WITH shadowing the outer name must not be counted as a recursive reference")
+
+	// Control: a local WITH declaring a different name leaves the genuine
+	// outer self-reference intact.
+	members = splitRecursiveMembersForTest(t,
+		"with recursive t(n) as (select 1 union all (with u as (select 2) select n+1 from t where n < 3)) select n from t")
+	require.Len(t, members, 1, "a local WITH with a different name must not disable recursion")
+}

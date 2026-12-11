@@ -1,0 +1,58 @@
+-- Recursive-member discovery must resolve actual reference scope before
+-- applying the recursive-member restrictions: a qualified name never binds
+-- to a CTE, and a member-local WITH declaring the same name shadows the
+-- outer declaration for the whole member. Physical tables sharing the
+-- recursive CTE's name must not be counted as recursive self-references.
+drop database if exists recursive_member_scope;
+create database recursive_member_scope;
+use recursive_member_scope;
+
+create database recursive_member_scope_a;
+create database recursive_member_scope_b;
+create table recursive_member_scope_a.t(x int);
+create table recursive_member_scope_b.t(x int);
+insert into recursive_member_scope_a.t values (10),(20);
+insert into recursive_member_scope_b.t values (10),(30);
+
+-- A parenthesized member joining two qualified physical tables that share
+-- the CTE's name binds them to the physical tables: plain union semantics,
+-- no recursive-member rejection.
+with recursive t(n) as (
+  select 1
+  union all
+  (select a.x from recursive_member_scope_a.t a join recursive_member_scope_b.t b on a.x = b.x)
+) select n from t order by n;
+
+-- A single qualified physical reference is not a recursive member either.
+with recursive t(n) as (
+  select 1
+  union all
+  (select x from recursive_member_scope_a.t where x < 15)
+) select n from t order by n;
+
+-- Control: a genuine unqualified self-reference still recurses.
+with recursive t(n) as (
+  select 1
+  union all
+  (select n+1 from t where n < 3)
+) select n from t order by n;
+
+-- A member-local WITH declaring the same name shadows the outer CTE for the
+-- whole member, so the inner reference resolves locally: plain union.
+with recursive t(n) as (
+  select 1
+  union all
+  (with t as (select 5 as n) select n from t)
+) select n from t order by n;
+
+-- A member-local WITH declaring a different name composes with the genuine
+-- self-reference: recursion proceeds alongside the local block.
+with recursive t(n) as (
+  select 1
+  union all
+  (with step as (select 2 as d) select n+d from t join step on true where n < 3)
+) select n from t order by n;
+
+drop database if exists recursive_member_scope_a;
+drop database if exists recursive_member_scope_b;
+drop database if exists recursive_member_scope;
