@@ -18,7 +18,13 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// A timed-out export may still be unwinding on the source CN when the Proxy
+// resumes the original connection. Bound the request's wait for that unwind;
+// an unresponsive lifecycle operation must not retain a connection forever.
+const migrationRequestWaitTimeout = 10 * time.Second
 
 // migrateController is created in Routine and used to serialize lifecycle
 // operations with routine cleanup.
@@ -33,6 +39,9 @@ type migrateController struct {
 	closed bool
 	// inProgress indicates if a lifecycle operation is in progress.
 	inProgress bool
+	// exportInProgress distinguishes source export from reset, import and other
+	// lifecycle operations. Only export permits an ordinary request to wait.
+	exportInProgress bool
 	// requestInProgress indicates if a SQL request owns the routine session.
 	requestInProgress bool
 	// resetWaiterPending reserves the single reset caller allowed to wait for
@@ -50,6 +59,9 @@ type migrateController struct {
 	// operationWaitHook is test-only. It marks the admission wait while an
 	// in-flight request still owns the session being exported.
 	operationWaitHook func()
+	// exportRequestWaitHook is test-only; it observes a request waiting for the
+	// source export without allowing it to access the session concurrently.
+	exportRequestWaitHook func(context.Context)
 	// tryBeginOperationHook is test-only. Production leaves it nil; tests use
 	// it to pause a failed optimistic admission attempt.
 	tryBeginOperationHook func()
@@ -100,6 +112,14 @@ func (mc *migrateController) beginOperation() bool {
 // caller is released by operation completion, routine close, or its own
 // context cancellation.
 func (mc *migrateController) beginOperationWithContext(ctx context.Context) (context.Context, bool) {
+	return mc.beginOperationWithKind(ctx, false)
+}
+
+func (mc *migrateController) beginExportWithContext(ctx context.Context) (context.Context, bool) {
+	return mc.beginOperationWithKind(ctx, true)
+}
+
+func (mc *migrateController) beginOperationWithKind(ctx context.Context, export bool) (context.Context, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -120,7 +140,11 @@ func (mc *migrateController) beginOperationWithContext(ctx context.Context) (con
 		}
 		mc.cond.Wait()
 	}
-	return mc.startOperationLocked(ctx)
+	operationCtx, ok := mc.startOperationLocked(ctx)
+	if ok {
+		mc.exportInProgress = export
+	}
+	return operationCtx, ok
 }
 
 // beginOperationAfterRequestWithContext starts a lifecycle operation after an
@@ -214,6 +238,48 @@ func (mc *migrateController) startOperationLocked(ctx context.Context) (context.
 func (mc *migrateController) tryBeginRequest() bool {
 	mc.Lock()
 	defer mc.Unlock()
+	return mc.tryBeginRequestLocked()
+}
+
+// beginRequestWithContext preserves fail-fast admission for reset/import and
+// concurrent requests. A source export is different: after the Proxy abandons
+// migration it can resume the old backend before the export has finished
+// handling cancellation. Wait for endOperation, not merely operationCtx.Done,
+// so that the request never overlaps the export's session access.
+func (mc *migrateController) beginRequestWithContext(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mc.Lock()
+	defer mc.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	if !mc.inProgress || !mc.exportInProgress || mc.closed || mc.requestInProgress {
+		return mc.tryBeginRequestLocked()
+	}
+	// Keep the ordinary request fast path free of timers and wakeup callbacks.
+	waitCtx, cancel := context.WithTimeoutCause(ctx, migrationRequestWaitTimeout, context.DeadlineExceeded)
+	defer cancel()
+	stopWakeup := context.AfterFunc(waitCtx, func() {
+		mc.Lock()
+		mc.cond.Broadcast()
+		mc.Unlock()
+	})
+	defer stopWakeup()
+	if mc.exportRequestWaitHook != nil {
+		mc.exportRequestWaitHook(waitCtx)
+	}
+	for mc.inProgress && mc.exportInProgress && !mc.closed && waitCtx.Err() == nil {
+		mc.cond.Wait()
+	}
+	if waitCtx.Err() != nil {
+		return false
+	}
+	return mc.tryBeginRequestLocked()
+}
+
+func (mc *migrateController) tryBeginRequestLocked() bool {
 	if mc.closed || mc.inProgress || mc.requestInProgress {
 		return false
 	}
@@ -238,6 +304,7 @@ func (mc *migrateController) endOperation() {
 		mc.operationCancel = nil
 	}
 	mc.inProgress = false
+	mc.exportInProgress = false
 	mc.goroutineID = 0
 	mc.cond.Broadcast()
 }

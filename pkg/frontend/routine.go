@@ -804,7 +804,13 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp *query.MigrateConnFromResponse,
 	preparedStatementProtocolSupported ...bool,
 ) error {
-	operationCtx, ok := rt.mc.beginOperationWithContext(ctx)
+	var operationCtx context.Context
+	var ok bool
+	if action == query.MigrateConnFromAction_MigrateConnFromExport {
+		operationCtx, ok = rt.mc.beginExportWithContext(ctx)
+	} else {
+		operationCtx, ok = rt.mc.beginOperationWithContext(ctx)
+	}
 	if !ok {
 		if ctx != nil {
 			if cause := context.Cause(ctx); cause != nil {
