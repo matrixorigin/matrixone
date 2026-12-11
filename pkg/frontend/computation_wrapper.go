@@ -463,7 +463,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		case *tree.ShowTableStatus:
 			cwft.ses.SetShowStmtType(ShowTableStatus)
 			cwft.ses.SetData(nil)
-		case *tree.SetVar, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
+		case *tree.SetVar, *tree.Do, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
 			*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount:
 			return nil, nil
 		}
@@ -792,10 +792,13 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	}()
 	reqCtx := execCtx.reqCtx
-	if execPlan != nil { // binary protocol, don't have to buildplan, execPlan is nil
+	var prepareStmt *PrepareStmt
+	if execPlan != nil {
 		stmtName = execPlan.GetName()
+		prepareStmt, err = getSQLExecutePreparedStmt(reqCtx, owner, stmtName)
+	} else {
+		prepareStmt, err = owner.GetPrepareStmt(reqCtx, stmtName)
 	}
-	prepareStmt, err := owner.GetPrepareStmt(reqCtx, stmtName)
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}

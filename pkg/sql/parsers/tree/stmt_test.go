@@ -166,3 +166,9 @@ func Test_DropCDC_StmtKind_InternalFlag(t *testing.T) {
 	d2 := &DropCDC{Internal: false}
 	require.Equal(t, frontendStatusTyp, d2.StmtKind())
 }
+
+func TestDoStmtKind(t *testing.T) {
+	kind := (&Do{}).StmtKind()
+	require.Equal(t, EXEC_IN_FRONTEND, kind.ExecLocation())
+	require.Equal(t, RESP_STATUS, kind.RespType())
+}

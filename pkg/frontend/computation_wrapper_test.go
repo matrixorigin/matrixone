@@ -383,6 +383,31 @@ func TestExecuteWithUndefinedUserVariable(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
 }
 
+func TestSQLExecuteUnknownStatement(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQL(t, 104, "select 1")
+	defer prepared.Close()
+	name := "missing_stmt"
+	_, err := ses.GetPrepareStmt(execCtx.reqCtx, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
+
+	check := func(err error) {
+		t.Helper()
+		var sqlErr *moerr.Error
+		require.ErrorAs(t, err, &sqlErr)
+		require.Equal(t, moerr.ErrUnknownStmtHandler, sqlErr.ErrorCode())
+		require.Equal(t, moerr.ER_UNKNOWN_STMT_HANDLER, sqlErr.MySQLCode())
+		require.Equal(t, "HY000", sqlErr.SqlState())
+	}
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, &plan.Execute{Name: name}, "")
+	check(err)
+	can, err := statementCanBeExecutedInUncommittedTransaction(execCtx.reqCtx, ses, tree.NewExecute(tree.Identifier(name)))
+	require.False(t, can)
+	check(err)
+
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
+}
+
 func TestInitExecuteStmtParamFreesParamsOnResolveError(t *testing.T) {
 	ses, prepareStmt, cw, _ := newPreparedExecuteEnvForSQL(t, 103, "select ?, ?")
 	defer prepareStmt.Close()

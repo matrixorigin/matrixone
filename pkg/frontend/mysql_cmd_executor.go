@@ -1089,6 +1089,27 @@ func doSetVar(
 /*
 handle setvar
 */
+func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
+	prepared := preparedSetExpression(execCtx)
+	for _, item := range stmt.Exprs {
+		var valueType types.Type
+		var resultType *types.Type
+		if item.Target != nil {
+			resultType = &valueType
+		}
+		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, resultType)
+		if err != nil {
+			return err
+		}
+		if item.Target != nil {
+			if err := ses.setUserDefinedVarWithType(item.Target.Name, value, execCtx.sqlOfStmt, valueType); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func handleSetVar(ses FeSession, execCtx *ExecCtx, sv *tree.SetVar, sql string) error {
 	err := doSetVar(
 		ses.(*Session), execCtx, sv, sql, preparedSetExpression(execCtx))

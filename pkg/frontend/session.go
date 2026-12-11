@@ -1563,6 +1563,15 @@ func (ses *Session) GetPrepareStmt(ctx context.Context, name string) (*PrepareSt
 	return nil, moerr.NewInvalidStatef(ctx, "prepared statement '%s' does not exist", name)
 }
 
+// SQL EXECUTE has a wire-level diagnostic distinct from the internal lookup.
+func getSQLExecutePreparedStmt(ctx context.Context, ses FeSession, name string) (*PrepareStmt, error) {
+	stmt, err := ses.GetPrepareStmt(ctx, name)
+	if moerr.IsMoErrCode(err, moerr.ErrInvalidState) {
+		return nil, moerr.NewUnknownStmtHandler(ctx, sqlcompat.ToLower(name), "EXECUTE")
+	}
+	return stmt, err
+}
+
 func (ses *Session) GetPrepareStmts() []*PrepareStmt {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()

@@ -230,6 +230,19 @@ func getExprValueWithPrepareMeta(
 		return v.ColName(), nil
 	}
 
+	return evalScalarExpression(e, ses, execCtx, preparedExpression, valueType, isBin...)
+}
+
+// evalScalarExpression uses SELECT semantics for scalar expressions, including
+// subquery privileges. The SET-only bare name handling stays with its caller.
+func evalScalarExpression(
+	e tree.Expr,
+	ses *Session,
+	execCtx *ExecCtx,
+	preparedExpression bool,
+	valueType *types.Type,
+	isBin ...*bool,
+) (interface{}, error) {
 	var err error
 
 	table := &tree.TableName{}
