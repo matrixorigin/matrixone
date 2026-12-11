@@ -75,6 +75,7 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"golang.org/x/sys/cpu"
 )
 
 // Value is a value the cache holds a reference to while it is cached.
@@ -133,6 +134,15 @@ type Options[K comparable, V Value] struct {
 	OnRemove func(key K, value V, size int64, seq uint64, reason Reason)
 }
 
+// cachedVictim holds main's last identified victim once its inspection count saturates.
+// It remains valid while mainEpoch has not changed, the entry has not been hit
+// since it was chosen, and protected stays within its share.
+type cachedVictim[K comparable, V Value] struct {
+	e     *entry[K, V]
+	hash  uint64
+	epoch uint64
+}
+
 // Cache is a W-TinyLFU cache. Its methods are safe for concurrent use.
 type Cache[K comparable, V Value] struct {
 	opts           Options[K, V]
@@ -147,6 +157,15 @@ type Cache[K comparable, V Value] struct {
 	sketch  *sketch
 	seq     atomic.Uint64
 	order   atomic.Uint64
+	_       cpu.CacheLinePad
+	// cachedVictim and mainEpoch allow Admits to avoid taking evictor on every
+	// full-cache miss when main's victim has not changed. Odd mainEpoch values
+	// denote an active Admits snapshot or published cachedVictim; even values
+	// mean idle/invalidated so main-queue mutations skip atomic RMWs.
+	cachedVictim atomic.Pointer[cachedVictim[K, V]]
+	_            cpu.CacheLinePad
+	mainEpoch    atomic.Uint64
+	_            cpu.CacheLinePad
 	// evictor is held by the goroutine evicting.
 	evictor sync.Mutex
 }
@@ -218,9 +237,9 @@ func New[K comparable, V Value](opts Options[K, V]) *Cache[K, V] {
 		}
 	}
 	for i := range c.policy {
-		c.policy[i].window.init(inWindow, &c.windowBytes)
-		c.policy[i].probation.init(inProbation, &c.probationBytes)
-		c.policy[i].protected.init(inProtected, &c.protectedBytes)
+		c.policy[i].window.init(inWindow, &c.windowBytes, nil)
+		c.policy[i].probation.init(inProbation, &c.probationBytes, &c.mainEpoch)
+		c.policy[i].protected.init(inProtected, &c.protectedBytes, &c.mainEpoch)
 	}
 	return c
 }
@@ -316,8 +335,33 @@ func (c *Cache[K, V]) Admits(key K, size int64) bool {
 	if c.used.Load()+size <= c.mainLimit(capacity) {
 		return true
 	}
+	if cv := c.cachedVictim.Load(); cv != nil &&
+		c.mainEpoch.Load() == cv.epoch &&
+		cv.e.freq.Load() == 0 &&
+		c.protectedBytes.Load() <= c.protectedLimit(capacity) {
+		admitted := c.sketch.admits(c.opts.Hash(key), cv.hash, true)
+		// A promotion can reset freq after the initial epoch check.
+		if c.mainEpoch.Load() == cv.epoch {
+			return admitted
+		}
+	}
 	c.evictor.Lock()
-	v, found := c.mainVictim(capacity)
+	v, found := c.mainVictim(capacity, true)
+	// Delete and Replace do not hold evictor, so a concurrent removal of v.e
+	// may land between the mainEpoch check and Store, leaving cachedVictim
+	// pointing at a removed entry struct until the next slow-path Admits.
+	// That is harmless: the bumped mainEpoch keeps the fast path from using
+	// it, and removeLocked has already zeroed the entry's value.
+	// Until the counter saturates, every inspection must go through examine.
+	if found && v.stale && c.mainEpoch.Load() == v.epoch {
+		c.cachedVictim.Store(&cachedVictim[K, V]{
+			e:     v.e,
+			hash:  v.e.hash,
+			epoch: v.epoch,
+		})
+	} else {
+		c.cachedVictim.Store(nil)
+	}
 	c.evictor.Unlock()
 	return !found || c.sketch.admits(c.opts.Hash(key), v.e.hash, v.stale)
 }
@@ -564,6 +608,11 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 	if from := ps.queueOf(e); from != nil {
 		q = e.queue
 		from.forget(e)
+		if q != inWindow {
+			if cv := c.cachedVictim.Load(); cv != nil && cv.e == e {
+				c.cachedVictim.Store(nil)
+			}
+		}
 	}
 	r = removal[K, V]{key: e.key, value: e.value, size: e.size, seq: e.seq, reason: Replaced}
 	e.value, e.size, e.seq = value, size, c.seq.Add(1)
@@ -709,7 +758,7 @@ func (c *Cache[K, V]) drainWindow(capacity int64, removed []removal[K, V]) (_ []
 			moved = true
 			continue
 		} else if !room {
-			v, found := c.mainVictim(capacity)
+			v, found := c.mainVictim(capacity, false)
 			if r, ok := c.compete(ps, head, v, found); ok {
 				removed = append(removed, r)
 				moved = true
@@ -762,6 +811,7 @@ type victim[K comparable, V Value] struct {
 	queue queueID
 	stale bool
 	order uint64
+	epoch uint64
 }
 
 // evictOne evicts one value to free need bytes. When need more bytes in the window would take it
@@ -777,13 +827,13 @@ func (c *Cache[K, V]) evictOne(capacity, need int64) (removal[K, V], bool) {
 			return removal[K, V]{}, false
 		}
 		if wps != nil && (mainEmpty || c.windowBytes.Load()+need > c.windowLimit(capacity)) {
-			v, found := c.mainVictim(capacity)
+			v, found := c.mainVictim(capacity, false)
 			if r, ok := c.compete(wps, whead, v, found); ok {
 				return r, true
 			}
 			continue
 		}
-		if v, found := c.mainVictim(capacity); found {
+		if v, found := c.mainVictim(capacity, false); found {
 			if r, ok := c.evictVictim(v); ok {
 				return r, true
 			}
@@ -825,13 +875,36 @@ func (c *Cache[K, V]) evictVictim(v victim[K, V]) (removal[K, V], bool) {
 	return c.evictLocked(v.ps, v.e), true
 }
 
+// nextAdmitsEpoch advances mainEpoch to a fresh odd version so Admits can
+// detect any concurrent main-queue mutation during mainVictim. The caller holds
+// evictor, so only one Admits slow path produces odd versions at a time.
+func (c *Cache[K, V]) nextAdmitsEpoch() uint64 {
+	for {
+		e := c.mainEpoch.Load()
+		next := e + 1
+		if next&1 == 0 {
+			next = e + 2
+		}
+		if c.mainEpoch.CompareAndSwap(e, next) {
+			return next
+		}
+	}
+}
+
 // mainVictim finds main's next victim, in place: probation's oldest value not read since it
 // entered, moving read ones to protected; with probation empty, protected's oldest value not
 // read since it was last passed over, sending read ones around again with one read fewer. On
 // the way it keeps protected within its share, sending its oldest unread values back to
 // probation. found is false when main is empty. The caller holds the evictor.
-func (c *Cache[K, V]) mainVictim(capacity int64) (v victim[K, V], found bool) {
+func (c *Cache[K, V]) mainVictim(capacity int64, trackEpoch bool) (v victim[K, V], found bool) {
 	for {
+		// Capture a fresh odd version before inspecting any queue when Admits
+		// wants to cache the victim. Replace can requeue a probation entry
+		// while we are examining a protected entry.
+		var epoch uint64
+		if trackEpoch {
+			epoch = c.nextAdmitsEpoch()
+		}
 		if c.protectedBytes.Load() > c.protectedLimit(capacity) {
 			if ps, head := c.oldest(inProtected); ps != nil {
 				c.examine(ps, inProtected, head, true)
@@ -840,12 +913,14 @@ func (c *Cache[K, V]) mainVictim(capacity int64) (v victim[K, V], found bool) {
 		}
 		if ps, head := c.oldest(inProbation); ps != nil {
 			if v, found = c.examine(ps, inProbation, head, false); found {
+				v.epoch = epoch
 				return v, true
 			}
 			continue
 		}
 		if ps, head := c.oldest(inProtected); ps != nil {
 			if v, found = c.examine(ps, inProtected, head, false); found {
+				v.epoch = epoch
 				return v, true
 			}
 			continue
@@ -920,7 +995,13 @@ func (c *Cache[K, V]) removeLocked(ps *policyShard[K, V], ix *indexShard[K, V], 
 	delete(ix.index, e.key)
 	ix.removeFromGroup(c.opts.Group, e)
 	if q := ps.queueOf(e); q != nil {
+		fromQ := e.queue
 		q.forget(e)
+		if fromQ != inWindow {
+			if cv := c.cachedVictim.Load(); cv != nil && cv.e == e {
+				c.cachedVictim.Store(nil)
+			}
+		}
 	}
 	e.removed = true
 	c.used.Add(-e.size)
