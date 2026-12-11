@@ -549,6 +549,7 @@ type paginationCarryBinding struct {
 	ambiguous      bool
 	ambiguousTable bool
 	projectedOnly  bool
+	unprojected    bool
 }
 
 // Bind the possible dependency against the subject's actual FROM. Only a
@@ -628,10 +629,25 @@ func (bc *BindContext) recordPaginationProjectedCarries(probes []tree.Pagination
 			bc.paginationProjectedCarry = make(map[paginationCarryName]paginationCarryBinding)
 		}
 		key := paginationCarryName{database: p.Database, table: p.Qualifier, column: p.Column}
-		binding, ambiguousTable := bc.resolveTableBinding(p.Database, p.Qualifier)
-		if ambiguousTable {
-			bc.paginationProjectedCarry[key] = paginationCarryBinding{ambiguousTable: true, projectedOnly: true}
-			continue
+		var binding *Binding
+		if p.Qualifier == "" {
+			var exists bool
+			binding, exists = bc.bindingByCol[p.Column]
+			if exists && binding == nil {
+				bc.paginationProjectedCarry[key] = paginationCarryBinding{ambiguous: true, projectedOnly: true}
+				continue
+			}
+			// A merged outer USING column is not a single source slot.
+			if len(bc.outerUsingCols[p.Column]) >= 2 {
+				continue
+			}
+		} else {
+			var ambiguousTable bool
+			binding, ambiguousTable = bc.resolveTableBinding(p.Database, p.Qualifier)
+			if ambiguousTable {
+				bc.paginationProjectedCarry[key] = paginationCarryBinding{ambiguousTable: true, projectedOnly: true}
+				continue
+			}
 		}
 		if binding == nil {
 			continue
@@ -643,6 +659,11 @@ func (bc *BindContext) recordPaginationProjectedCarries(probes []tree.Pagination
 		}
 		if pos < 0 {
 			continue
+		}
+		if p.Qualifier == "" {
+			// The subject owns this name. Its absence from the visible
+			// projection must not redirect a scalar to a colliding alias.
+			bc.paginationProjectedCarry[key] = paginationCarryBinding{unprojected: true, projectedOnly: true}
 		}
 		for i, project := range bc.projects {
 			if source, ok := transparentOutputSourceExpr(project); ok {
@@ -680,7 +701,7 @@ func (bc *BindContext) installPaginationCarryLookup(c context.Context, probes []
 				return moerr.NewInternalError(c, "missing DISTINCT pagination projection metadata")
 			}
 			if projected, ok := source.paginationProjectedCarry[key]; ok {
-				if !projected.ambiguous && !projected.ambiguousTable {
+				if !projected.ambiguous && !projected.ambiguousTable && !projected.unprojected {
 					if projected.pos < 0 || int(projected.pos) >= len(b.cols) {
 						return moerr.NewInternalError(c, "DISTINCT pagination projection out of range")
 					}

@@ -31,4 +31,13 @@ with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct pa
 -- The scalar's own relation still wins when it shadows the projected key.
 with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct page_rows.a from cte_page_distinct_order.page_rows) order by (select page_rows.a*k from n)-(select page_rows.a from (select 7 as a) page_rows) desc,a asc limit 2) limit 1) select a from q;
 
+-- A qualified source key is the control for an output label that shadows it.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct page_rows.a as shown,page_rows.b as a from cte_page_distinct_order.page_rows) order by (select cte_page_distinct_order.page_rows.a*k from n) desc,shown asc limit 2) limit 1) select shown from q;
+
+-- The bare correlation still resolves the source column rather than the projected label.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct page_rows.a as shown,page_rows.b as a from cte_page_distinct_order.page_rows) order by (select a*k from n) desc,shown asc limit 2) limit 1) select shown from q;
+
+-- An ORDER scalar's local column retains precedence over a projected source key.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct page_rows.a as shown,page_rows.b as a from cte_page_distinct_order.page_rows) order by (select a*k from n)-(select a from (select 7 as a) local_n) desc,shown asc limit 2) limit 1) select shown from q;
+
 drop database cte_page_distinct_order;

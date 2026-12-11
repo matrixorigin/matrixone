@@ -7724,6 +7724,19 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	// restore the authored headings - original aliases and original
 	// column spellings.
 	carryUnprojectedSortNames := func(subject *tree.Select, orders tree.OrderBy, capture bool, region *tree.Select, regionWith *tree.With, orderScopes []*tree.With) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, []tree.SelectExpr, map[string]string, bool) {
+		terminal := subject
+		for {
+			paren, ok := terminal.Select.(*tree.ParenSelect)
+			if !ok || paren.Select == nil {
+				break
+			}
+			terminal = paren.Select
+		}
+		sc, ok := terminal.Select.(*tree.SelectClause)
+		if !ok || sc.From == nil {
+			return nil, nil, nil, nil, false
+		}
+
 		needed := map[string]struct{}{}
 		var needOrder []string
 		// A qualified sort name (x.b) is carried only
@@ -8237,6 +8250,9 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					recordName(un)
 					correlatedRefs[un] = struct{}{}
 					if un.NumParts == 1 {
+						if sc.Distinct {
+							recordDeferred(un)
+						}
 						exprShadowNames[strings.ToLower(un.ColName())] = struct{}{}
 					}
 				}, recordDeferred)
@@ -8247,24 +8263,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			return nil, nil, nil, nil, false
 		}
 
-		terminal := subject
-		for {
-			parenTerm, okTerm := terminal.Select.(*tree.ParenSelect)
-			if !okTerm || parenTerm.Select == nil {
-				break
-			}
-			terminal = parenTerm.Select
-		}
-		// Resolve the terminal's actual bound FROM relations now: every
-		// relation it names is matched through the scoped declarations and
-		// contributes exactly its declared output columns to provided.
-		if scTerm, okTerm2 := terminal.Select.(*tree.SelectClause); okTerm2 && scTerm.From != nil {
-			resolveFromTables(scTerm.From.Tables)
-		}
-		sc, okSc := terminal.Select.(*tree.SelectClause)
-		if !okSc || sc.From == nil {
-			return nil, nil, nil, nil, false
-		}
+		// Resolve the terminal's actual FROM schema for ordinary carries.
+		resolveFromTables(sc.From.Tables)
 		if sc.Distinct {
 			// Generated grouping-set and SAMPLE outputs have their own
 			// projection contracts; do not infer an ordinary slot there.
@@ -8272,14 +8272,11 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				sc.GroupBy != nil && (sc.GroupBy.Apart || sc.GroupBy.Cube || sc.GroupBy.GroupingSets || sc.GroupBy.Rollup) {
 				return nil, nil, nil, nil, false
 			}
-			// Use the qualified identities already collected from direct ORDER
-			// expressions and nested scalars. Defer ambiguous ownership to the
-			// real bind, where a scalar's local FROM takes precedence.
+			// Bare references are deferred only for ORDER scalars. The
+			// scalar's own FROM wins before the page can use a source slot.
 			probes := make([]tree.PaginationCarryProbe, 0, len(deferredKeys)+len(needQualified))
 			for _, key := range deferredKeys {
-				if key.table != "" {
-					probes = append(probes, tree.PaginationCarryProbe{Database: key.database, Qualifier: key.table, Column: key.column, ProjectedOnly: true})
-				}
+				probes = append(probes, tree.PaginationCarryProbe{Database: key.database, Qualifier: key.table, Column: key.column, ProjectedOnly: true})
 			}
 			for _, ref := range needQualified {
 				key := paginationCarryName{table: ref[0], column: ref[1]}

@@ -1681,6 +1681,23 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 					require.ErrorContains(t, err, "missing FROM-clause entry")
 				})
 
+				t.Run("distinct_unqualified_order_scalar_source", func(t *testing.T) {
+					exec("create table page_distinct(a int,b int)")
+					defer exec("drop table page_distinct")
+					exec("insert into page_distinct values(1,2),(1,3),(2,1)")
+					const page = "with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct %s from %s) order by %s desc,shown asc limit 2) limit 1) select shown from q"
+					const projection = "x.a as shown,x.b as a"
+					const relation = "r6254_db.page_distinct x"
+					query(t, fmt.Sprintf(page, projection, relation, "(select x.a*k from n)"), []string{"shown"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, projection, relation, "(select a*k from n)"), []string{"shown"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, projection, relation, "(select a*k from n)-(select a from (select 7 as a) local_n)"), []string{"shown"}, [][]int{{2}})
+					ambiguous := relation + " join r6254_db.page_distinct y on x.a=y.a"
+					_, err := conn.ExecContext(ctx, fmt.Sprintf(page, projection, ambiguous, "(select a*k from n)"))
+					require.ErrorContains(t, err, "ambiguous column reference")
+					_, err = conn.ExecContext(ctx, fmt.Sprintf(page, "x.b as shown,x.b as a", relation, "(select a*k from n)"))
+					require.ErrorContains(t, err, "Unknown column")
+				})
+
 				// A compound sort may carry a hidden nonprojected input.
 				// Likewise a projection alias named b must not replace the
 				// database-qualified physical b used by ORDER BY.

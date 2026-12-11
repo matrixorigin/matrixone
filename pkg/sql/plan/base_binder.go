@@ -843,7 +843,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	var joinOnUnresolved error
 
 	deferred, hasDeferred := b.ctx.paginationCarryLookup[paginationCarryName{database: db, table: table, column: col}]
-	hasDeferred = hasDeferred && (depth > 0 || b.ctx.bindingPageOrder && (db != "" || deferred.projectedOnly))
+	hasDeferred = hasDeferred && (depth > 0 || b.ctx.bindingPageOrder && (db != "" || table != "" && deferred.projectedOnly))
 	if ordinal, registered := b.pageStarOrdinal(astExpr); registered && b.ctx != nil {
 		// The wrap's generated page star reference: bind positionally to the
 		// sole derived binding's column by relation tag and ordinal. A
@@ -864,6 +864,9 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 		if deferred.ambiguous {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+		}
+		if deferred.unprojected {
+			return nil, moerr.NewBadFieldError(localErrCtx, astExpr.ColNameOrigin(), "order clause")
 		}
 		resolvedBinding = deferred.binding
 		relPos = deferred.binding.tag
