@@ -538,7 +538,7 @@ type paginationCarryBinding struct {
 // real unique input becomes a value projection. Absent/ambiguous inputs
 // carry an inert marker; if the local binder owns the name the marker is
 // never consulted, and an ambiguous subject cannot cause an eager error.
-func (bc *BindContext) paginationCarryProjection(p tree.PaginationCarryProbe) tree.SelectExpr {
+func (bc *BindContext) paginationCarryProjection(p tree.PaginationCarryProbe, grouped bool) tree.SelectExpr {
 	var binding *Binding
 	var ok, ambiguousTable bool
 	ambiguous := false
@@ -556,7 +556,9 @@ func (bc *BindContext) paginationCarryProjection(p tree.PaginationCarryProbe) tr
 				ref.NumParts = 2
 				ref.CStrParts[1] = tree.NewCStr(p.Qualifier, bc.lower)
 			}
-			return tree.SelectExpr{Expr: ref, As: tree.NewCStr(p.ValueAlias, 1)}
+			if !grouped || bc.paginationCarryGroupKey(binding, pos, ref) {
+				return tree.SelectExpr{Expr: ref, As: tree.NewCStr(p.ValueAlias, 1)}
+			}
 		}
 		ambiguous = pos == AmbiguousName
 	}
@@ -567,6 +569,30 @@ func (bc *BindContext) paginationCarryProjection(p tree.PaginationCarryProbe) tr
 		alias = p.AmbiguousAlias
 	}
 	return tree.SelectExpr{Expr: tree.NewNumVal(int64(0), "0", false, tree.P_int64), As: tree.NewCStr(alias, 1)}
+}
+
+// Match the actual bound GROUP BY inputs, not the authored spelling.
+// Alias/ordinal binding and qualification have finished before this check.
+// A same-named column from another binding is not a group key.
+func (bc *BindContext) paginationCarryGroupKey(binding *Binding, pos int32, ref *tree.UnresolvedName) bool {
+	qualified, err := bc.qualifyColumnNames(ref, NoAlias)
+	if err != nil {
+		return false
+	}
+	// A plain input name has the same bound tag/ordinal on both routes.
+	// In particular, do not equate a merged USING/coalesce expression
+	// with just one of its leaf columns.
+	if _, direct := qualified.(*tree.UnresolvedName); direct {
+		for _, group := range bc.groups {
+			if col := group.GetCol(); col != nil && col.RelPos == binding.tag && col.ColPos == pos {
+				return true
+			}
+		}
+	}
+	// Merged USING columns and virtual reads can bind an expression
+	// instead of a plain ColRef; require the real group's semantic key.
+	groupPos, ok := bc.groupByAst[semanticAstKey(qualified)]
+	return ok && groupPos >= 0 && int(groupPos) < len(bc.groups)
 }
 
 // Read the subject probe result by its unique internal heading. Exactly

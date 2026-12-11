@@ -8268,7 +8268,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// grouped terminal, restrict them to the same legal group-key
 		// contract used by existing carries; an implicit aggregate
 		// must not be widened by a reference which might be local.
-		if selectClauseHasSampleExpr(sc) || sc.GroupBy == nil && queryBlockHasPendingAggregate(sc.Exprs, sc.Having, terminal.OrderBy) {
+		if len(sc.OrderByOriginalExprs) > 0 || selectClauseHasSampleExpr(sc) || sc.GroupBy == nil && queryBlockHasPendingAggregate(sc.Exprs, sc.Having, terminal.OrderBy) {
 			deferredKeys = nil
 		}
 
@@ -8291,7 +8291,6 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			// reference, which must then still be a grouping key). A genuinely
 			// invalid non-grouped reference stays behind the typed error.
 			groupKeyNames := map[string]struct{}{}
-			deferredGroupKeys := make(map[[2]string]bool)
 			qualifiedGroupCols := map[string]struct{}{}
 			fromMembers := map[string]struct{}{}
 			var collectFromMembers func(fe []tree.TableExpr)
@@ -8323,13 +8322,11 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 						continue
 					}
 					if gun.NumParts == 1 {
-						deferredGroupKeys[[2]string{"", gun.ColName()}] = true
 						groupKeyNames[strings.ToLower(gun.ColName())] = struct{}{}
 					} else if gun.NumParts == 2 && gun.CStrParts[1] != nil {
 						col := strings.ToLower(gun.ColName())
 						qual := strings.ToLower(gun.CStrParts[1].Compare())
 						if _, isMember := fromMembers[qual]; isMember {
-							deferredGroupKeys[[2]string{gun.TblName(), gun.ColName()}] = true
 							if _, isVisible := provided[col]; isVisible {
 								qualifiedGroupCols[col] = struct{}{}
 							}
@@ -8368,13 +8365,13 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					return nil, nil, nil, nil, false
 				}
 			}
-			deferred := deferredKeys[:0]
-			for _, key := range deferredKeys {
-				if deferredGroupKeys[key] {
-					deferred = append(deferred, key)
-				}
+			// The deferred names are not group-key conclusions. Keep
+			// them for the subject's actual GROUP BY bind, which can
+			// resolve qualified and unqualified spellings (and aliases
+			// or ordinals) to the same input column.
+			if sc.GroupBy.Apart || sc.GroupBy.Cube || sc.GroupBy.GroupingSets || sc.GroupBy.Rollup {
+				deferredKeys = nil
 			}
-			deferredKeys = deferred
 		} else if sc.GroupBy != nil {
 			return nil, nil, nil, nil, false
 		}
@@ -12857,13 +12854,6 @@ func (builder *QueryBuilder) bindSelectClause(
 			return
 		}
 	}
-	projections := clause.Exprs
-	if len(clause.PaginationCarryProbes) > 0 {
-		projections = append(make(tree.SelectExprs, 0, len(projections)+len(clause.PaginationCarryProbes)), projections...)
-		for _, probe := range clause.PaginationCarryProbes {
-			projections = append(projections, ctx.paginationCarryProjection(probe))
-		}
-	}
 
 	if clause.GroupBy != nil && clause.GroupBy.Apart {
 		if clause.GroupBy.GroupingSetOrderHiddenCount > 0 {
@@ -12891,7 +12881,7 @@ func (builder *QueryBuilder) bindSelectClause(
 			ctx.syntheticPageStar = false
 		}
 	}()
-	if selectList, err = appendSelectList(builder, ctx, selectList, projections...); err != nil {
+	if selectList, err = appendSelectList(builder, ctx, selectList, clause.Exprs...); err != nil {
 		return
 	}
 	if capture, metadataBinding := builder.compCtx.(viewDependencyScope); metadataBinding {
@@ -12955,43 +12945,75 @@ func (builder *QueryBuilder) bindSelectClause(
 	}
 
 	// Preprocess aliases
-	for i := range selectList {
-		_, columnLike := unwrapParenExpr(selectList[i].Expr).(*tree.UnresolvedName)
-		if selectList[i].Expr, err = ctx.qualifyColumnNames(selectList[i].Expr, NoAlias); err != nil {
-			return
-		}
-
-		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = tree.String(selectList[i].Expr, dialect.MYSQL)
-
-		if selectList[i].As != nil && !selectList[i].As.Empty() {
-			ctx.aliasMap[selectList[i].As.Compare()] = &aliasItem{
-				idx:     int32(i),
-				astExpr: selectList[i].Expr,
+	registerAliases := func(start int) error {
+		for i := start; i < len(selectList); i++ {
+			_, columnLike := unwrapParenExpr(selectList[i].Expr).(*tree.UnresolvedName)
+			qualified, qualErr := ctx.qualifyColumnNames(selectList[i].Expr, NoAlias)
+			if qualErr != nil {
+				return qualErr
 			}
-			ctx.aliasFrequency[selectList[i].As.Compare()]++
-		}
+			selectList[i].Expr = qualified
 
-		orderAst := selectList[i].Expr
-		if len(clause.OrderByOriginalExprs) > 0 {
-			orderAst = clause.OrderByOriginalExprs[i]
-			ctx.orderResolution.bindAsts[i] = selectList[i].Expr
-		}
-		field := SelectField{ast: orderAst, pos: int32(i)}
-		if columnLike {
-			key := windowExprAstKey(selectList[i].Expr)
-			if _, exists := ctx.projectColByAst[key]; !exists {
-				ctx.projectColByAst[key] = int32(i)
+			builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = tree.String(selectList[i].Expr, dialect.MYSQL)
+
+			if selectList[i].As != nil && !selectList[i].As.Empty() {
+				ctx.aliasMap[selectList[i].As.Compare()] = &aliasItem{
+					idx:     int32(i),
+					astExpr: selectList[i].Expr,
+				}
+				ctx.aliasFrequency[selectList[i].As.Compare()]++
 			}
-		}
 
-		if selectList[i].As != nil && !selectList[i].As.Empty() {
-			field.aliasName = selectList[i].As.Compare()
+			orderAst := selectList[i].Expr
+			if i < len(clause.OrderByOriginalExprs) {
+				orderAst = clause.OrderByOriginalExprs[i]
+				ctx.orderResolution.bindAsts[i] = selectList[i].Expr
+			}
+			field := SelectField{ast: orderAst, pos: int32(i)}
+			if columnLike {
+				key := windowExprAstKey(selectList[i].Expr)
+				if _, exists := ctx.projectColByAst[key]; !exists {
+					ctx.projectColByAst[key] = int32(i)
+				}
+			}
+
+			if selectList[i].As != nil && !selectList[i].As.Empty() {
+				field.aliasName = selectList[i].As.Compare()
+			}
+			ctx.projectByAst = append(ctx.projectByAst, field)
 		}
-		ctx.projectByAst = append(ctx.projectByAst, field)
+		return nil
 	}
+	if err = registerAliases(0); err != nil {
+		return
+	}
+
 	// bind GROUP BY clause
 	if clause.GroupBy != nil || astTimeWindow != nil {
 		if boundTimeWindowGroupBy, err = builder.bindGroupBy(ctx, clause.GroupBy, selectList, astTimeWindow, helpFunc); err != nil {
+			return
+		}
+	}
+
+	// The ordinary page's deferred carries are planner plumbing, not
+	// authored select slots. Bind GROUP BY (including ordinal/alias
+	// resolution) first, then append only actual group-key values or
+	// inert markers for non-key or unresolved names.
+	if len(clause.PaginationCarryProbes) > 0 {
+		start := len(selectList)
+		probes := make(tree.SelectExprs, 0, len(clause.PaginationCarryProbes))
+		for _, probe := range clause.PaginationCarryProbes {
+			probes = append(probes, ctx.paginationCarryProjection(probe, clause.GroupBy != nil || astTimeWindow != nil))
+		}
+		if selectList, err = appendSelectList(builder, ctx, selectList, probes...); err != nil {
+			return
+		}
+		if capture, metadataBinding := builder.compCtx.(viewDependencyScope); metadataBinding {
+			if err = capture.chargeViewColumns(len(selectList) - start); err != nil {
+				return
+			}
+		}
+		if err = registerAliases(start); err != nil {
 			return
 		}
 	}

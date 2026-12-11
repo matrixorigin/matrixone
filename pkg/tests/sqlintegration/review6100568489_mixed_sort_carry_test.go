@@ -1598,8 +1598,14 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 			}
 			// The subject can itself author an internal-looking heading.
 			query(t, fmt.Sprintf(page, "x.a,x.a as ORDINARY_CARRY_PROBE_0_0_V", "select b from "+source+" limit 1"), []string{"a"}, [][]int{{2}})
-			grouped := strings.Replace(page, "select %s from x)", "select %s from x group by a,b)", 1)
-			query(t, fmt.Sprintf(grouped, "x.a", "with c as (select 1 as k from "+source+" window w as (partition by b)) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			for _, grouping := range []string{"x.a,x.b", "a,b"} {
+				grouped := strings.Replace(page, "select %s from x)", "select %s from x group by "+grouping+")", 1)
+				for _, key := range []string{"b", "x.b"} {
+					scalar := "with c as (select 1 as k from " + source + " window w as (partition by " + key + ")) select max(k) from c"
+					query(t, fmt.Sprintf(grouped, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(grouped, "x.a", scalar), []string{"a"}, [][]int{{2}})
+				}
+			}
 			// The inherited star has an unproved schema as well; the real
 			// binder, not the source-specific inference, owns the lookup.
 			inherited := strings.Replace(page, "nation as (select 1 as n_nationkey), q", "tv as (select * from "+source+"), nation as (select 1 as n_nationkey), q", 1)
@@ -1624,6 +1630,22 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 			assertBindingError(fmt.Sprintf(ambiguous, "with c as (select 1 as k from "+source+" window w as (partition by b)) select max(k) from c"), "ambiguous column")
 			assertBindingError(fmt.Sprintf(page, "x.a", "with c as (select 1 as k from "+source+" join "+fmt.Sprintf("result_scan('%s') h", id)+" on true window w as (partition by value)) select max(k) from c"), "ambiguous column")
 			assertBindingError(fmt.Sprintf(page, "x.a", "with c as (select 1 as k from "+source+" window w as (partition by no_such_page_col)) select max(k) from c"), "does not exist")
+			// The grouped path still defers ambiguous and non-key subject
+			// names until the real local lookup. A same-spelled column
+			// belonging to another input must not become a group key.
+			groupedAmb := strings.Replace(ambiguous, "select x.a from x join y on x.a=y.id)", "select x.a from x join y on x.a=y.id group by x.a,x.b,y.c)", 1)
+			for _, key := range []string{"value", "g.value"} {
+				scalar := "with c as (select 1 as k from " + source + " window w as (partition by " + key + ")) select max(k) from c"
+				query(t, fmt.Sprintf(groupedAmb, scalar), []string{"a"}, [][]int{{2}})
+			}
+			assertBindingError(fmt.Sprintf(groupedAmb, "with c as (select 1 as k from "+source+" window w as (partition by b)) select max(k) from c"), "ambiguous column")
+			query(t, "/* save_result */ select value as b from page_result", []string{"b"}, [][]int{{7}})
+			var localID string
+			require.NoError(t, conn.QueryRowContext(ctx, "select last_query_id()").Scan(&localID))
+			require.NotEmpty(t, localID)
+			localSource := fmt.Sprintf("result_scan('%s') y", localID)
+			query(t, fmt.Sprintf(groupedAmb, "with c as (select 1 as k from "+localSource+" window w as (partition by y.b)) select max(k) from c"), []string{"a"}, [][]int{{2}})
+
 		})
 
 		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
