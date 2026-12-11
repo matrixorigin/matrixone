@@ -1088,7 +1088,7 @@ func (d *DiskCache) retirePath(path string, cause error) error {
 			d.retiredPaths.Store(int32(len(q)))
 			d.updatingPaths.Broadcast()
 			d.updatingPaths.L.Unlock()
-			return errors.Join(moerr.NewInternalErrorNoCtxf("disk cache path %q retired", path), cause)
+			return errors.Join(moerr.NewInternalErrorNoCtxf("disk cache path %q retired; retry invalidation or use an empty cache directory on restart", path), cause)
 		}
 		d.retiredPaths.Store(-1)
 		d.updatingPaths.retired = nil
@@ -1096,7 +1096,7 @@ func (d *DiskCache) retirePath(path string, cause error) error {
 	}
 	d.updatingPaths.L.Unlock()
 	if justDisabled {
-		logutil.Error("disk cache disabled after too many failed invalidations",
+		logutil.Error("disk cache disabled after too many failed invalidations; restart with an empty cache directory",
 			zap.String("cache-path", d.path), zap.Error(cause))
 	}
 	return errors.Join(moerr.NewInternalErrorNoCtxf("disk cache %q disabled after too many failed invalidations", d.path), cause)
@@ -1578,10 +1578,6 @@ func fileSize(info fs.FileInfo) int64 {
 }
 
 func (d *DiskCache) Close(ctx context.Context) {
-	d.updatingPaths.L.Lock()
-	d.closed.Store(true)
-	d.updatingPaths.Broadcast()
-	d.updatingPaths.L.Unlock()
 	d.cancelDownloads()
 	// A canceled ctx means terminal draining is incomplete. Callers must not
 	// reuse the cache directory for a new DiskCache generation until a later
@@ -1591,6 +1587,14 @@ func (d *DiskCache) Close(ctx context.Context) {
 	select {
 	case <-d.load.done:
 	case <-ctx.Done():
+	}
+	// Admitted quota evictions must still be able to unlink their victims
+	// while Close drains them. Only a completed Close hands this root back.
+	if ctx.Err() == nil {
+		d.updatingPaths.L.Lock()
+		d.closed.Store(true)
+		d.updatingPaths.Broadcast()
+		d.updatingPaths.L.Unlock()
 	}
 	allDiskCaches.Delete(d)
 }
