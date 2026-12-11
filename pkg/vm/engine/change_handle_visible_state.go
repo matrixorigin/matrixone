@@ -16,6 +16,7 @@ package engine
 
 import (
 	"context"
+	"io"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -49,18 +50,21 @@ func VisibleStateKeyScopeFromContext(ctx context.Context) VisibleStateKeyScope {
 	return scope
 }
 
-// VisibleStateEntry is one encoded logical row retained while a visible-state
-// changes handle compares two snapshot boundaries. Key is the encoded primary
-// key and Value is private to the changes-handle implementation.
+// VisibleStateEntry describes one snapshot row without copying its payload.
+// Key is borrowed until PutBatch returns. SourceRow identifies the row to
+// encode, and ValueSize is its exact encoded size.
 type VisibleStateEntry struct {
-	Key   []byte
-	Value []byte
+	Key       []byte
+	SourceRow int
+	ValueSize int
 }
 
 // VisibleStateStore is the bounded, spillable key/value store required by
 // exact visible-state recovery.
 type VisibleStateStore interface {
-	PutBatch(entries []VisibleStateEntry) error
+	// PutBatch calls writeValue synchronously after choosing memory or disk
+	// for the rows. writeValue writes exactly ValueSize bytes for SourceRow.
+	PutBatch(ctx context.Context, entries []VisibleStateEntry, writeValue func(row int, dst io.Writer) error) error
 	// PopBatch reports each found value once with its index in keys. The
 	// callback receives a detached value and can be called in any order.
 	PopBatch(ctx context.Context, keys [][]byte, found func(index int, value []byte) error) error

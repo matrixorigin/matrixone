@@ -15,8 +15,10 @@
 package disttae
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"sort"
 	"testing"
 
@@ -71,12 +73,21 @@ func newTestVisibleStateStore() *testVisibleStateStore {
 	return &testVisibleStateStore{rows: make(map[string][]byte)}
 }
 
-func (s *testVisibleStateStore) PutBatch(entries []engine.VisibleStateEntry) error {
+func (s *testVisibleStateStore) PutBatch(
+	ctx context.Context, entries []engine.VisibleStateEntry, writeValue func(int, io.Writer) error,
+) error {
 	if s.putErr != nil {
 		return s.putErr
 	}
 	for _, entry := range entries {
-		s.rows[string(entry.Key)] = append([]byte(nil), entry.Value...)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var value bytes.Buffer
+		if err := writeValue(entry.SourceRow, &value); err != nil {
+			return err
+		}
+		s.rows[string(entry.Key)] = value.Bytes()
 	}
 	return nil
 }
@@ -622,7 +633,7 @@ func TestVisibleStateRecoverySelectsOffsetsVisibleAtOnlyOneBoundary(t *testing.T
 		bat := makeVisibleStateBatch(t, mp, boundary.rowIDs, make([][2]int32, len(boundary.rowIDs)))
 		defer bat.Clean(mp)
 		var visited []int
-		require.NoError(t, h.forEachSnapshotRow(bat, &scan, func(row int) error {
+		require.NoError(t, h.forEachSnapshotRow(t.Context(), bat, &scan, func(row int) error {
 			visited = append(visited, row)
 			return nil
 		}))
@@ -663,9 +674,13 @@ func TestVisibleStateChangesHandleRejectsInvalidRowIDs(t *testing.T) {
 	t.Run("delete has invalid rowid", func(t *testing.T) {
 		h := newRetainedRowIDChangesHandle(mp)
 		pk := types.EncodeValue(int32(1), types.T_int32)
-		require.NoError(t, h.beforeRows.PutBatch([]engine.VisibleStateEntry{{
-			Key: pk, Value: encodeVisibleStateRow([]byte{1}, nil),
-		}}))
+		wrongRowID := []byte{1, 0, 0, 0, 1}
+		require.NoError(t, h.beforeRows.PutBatch(t.Context(),
+			[]engine.VisibleStateEntry{{Key: pk, ValueSize: len(wrongRowID)}},
+			func(_ int, dst io.Writer) error {
+				_, err := dst.Write(wrongRowID)
+				return err
+			}))
 		t.Cleanup(func() {
 			require.NoError(t, h.Close())
 		})
@@ -1008,16 +1023,8 @@ func newInt32VisibleStateHandle(mp *mpool.MPool, skipDeletes bool, maxRows uint3
 
 func putVisibleStateBatch(t *testing.T, h *VisibleStateChangesHandle, bat *batch.Batch, scan *visibleStateSnapshotScan) {
 	t.Helper()
-	entries := make([]engine.VisibleStateEntry, bat.RowCount())
-	for row := 0; row < bat.RowCount(); row++ {
-		pk, encoded := h.encodeSnapshotRow(bat, row, scan)
-		var rowID []byte
-		if h.retainRowID {
-			rowID = h.encodeValue(bat.Vecs[scan.rowIDIdx], row)
-		}
-		entries[row] = engine.VisibleStateEntry{Key: pk, Value: encodeVisibleStateRow(rowID, encoded)}
-	}
-	require.NoError(t, h.beforeRows.PutBatch(entries))
+	_, err := h.putVisibleRows(t.Context(), bat, scan, h.beforeRows)
+	require.NoError(t, err)
 }
 
 func makeNullableRowIDBatch(t *testing.T, mp *mpool.MPool, rowIDIsNull bool) *batch.Batch {

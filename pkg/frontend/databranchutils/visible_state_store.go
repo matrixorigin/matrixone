@@ -17,6 +17,10 @@ package databranchutils
 import (
 	"bytes"
 	"context"
+	"io"
+	"math"
+	"reflect"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -29,6 +33,10 @@ var errVisibleStateDrainFull = moerr.NewInternalErrorNoCtx("visible-state drain 
 // the number of files opened per input batch.
 const visibleStateSpillBuckets = 128
 
+// Include space for both the packed row descriptors and the shard index
+// slices to grow. Resident index capacity is accounted separately.
+var visibleStatePackedRowBytes = int64(reflect.TypeFor[memEntry]().Size() + 2*reflect.TypeFor[int]().Size())
+
 type branchHashmapVisibleStateStore struct {
 	hashmap     *branchHashmap
 	drainShard  int
@@ -36,14 +44,16 @@ type branchHashmapVisibleStateStore struct {
 }
 
 // NewVisibleStateStore creates the spillable raw key/value store used by
-// disttae visible-state recovery. The supplied allocator is the same shared
-// Data Branch allocator used by the downstream diff hashmaps.
-func NewVisibleStateStore(allocator malloc.Allocator) (engine.VisibleStateStore, error) {
+// disttae visible-state recovery. Both snapshot stores charge resident rows
+// and indexes against the caller's shared memory allowance.
+func NewVisibleStateStore(
+	allocator malloc.Allocator, budget BranchHashmapMetadataBudget,
+) (engine.VisibleStateStore, error) {
 	store, err := NewBranchHashmap(
 		WithBranchHashmapAllocator(allocator),
 		WithBranchHashmapShardCount(minShardCount),
 		WithBranchHashmapSpillBucketCount(visibleStateSpillBuckets),
-		WithBranchHashmapStrictCapacity(),
+		WithBranchHashmapMetadataBudget(budget),
 		withBranchHashmapRawEncodedKeys(),
 	)
 	if err != nil {
@@ -52,31 +62,142 @@ func NewVisibleStateStore(allocator malloc.Allocator) (engine.VisibleStateStore,
 	return &branchHashmapVisibleStateStore{hashmap: store.(*branchHashmap)}, nil
 }
 
-// Empty encoded keys are valid and the hash backend requires at least one
-// byte. Reserve zero as an escape for empty keys and for keys starting at zero.
-func visibleStateStorageKey(key []byte) []byte {
-	if len(key) == 0 || key[0] == 0 {
-		return append([]byte{0}, key...)
+func (s *branchHashmapVisibleStateStore) PutBatch(
+	ctx context.Context, entries []engine.VisibleStateEntry, writeValue func(int, io.Writer) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return key
-}
-
-func (s *branchHashmapVisibleStateStore) PutBatch(entries []engine.VisibleStateEntry) error {
 	if len(entries) == 0 {
 		return nil
 	}
 	if s == nil || s.hashmap == nil {
 		return moerr.NewInternalErrorNoCtx("visible-state store is closed")
 	}
-	prepared := make([]preparedEntry, len(entries))
-	for i := range entries {
-		prepared[i] = preparedEntry{key: visibleStateStorageKey(entries[i].Key), value: entries[i].Value}
+	for len(entries) != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var count, payloadBytes int
+		for _, row := range entries[:min(putBatchSize, len(entries))] {
+			size := len(row.Key) + row.ValueSize
+			if row.ValueSize < 0 || uint64(size) > math.MaxUint32 {
+				return moerr.NewInternalErrorNoCtx("visible-state snapshot row exceeds the supported size")
+			}
+			if count > 0 && payloadBytes+size > projectBatchBytes {
+				break
+			}
+			count++
+			payloadBytes += size
+		}
+		if err := s.putChunk(ctx, entries[:count], payloadBytes, writeValue); err != nil {
+			return err
+		}
+		entries = entries[count:]
 	}
-	return s.hashmap.flushPreparedEntries(
-		context.Background(),
-		make([][]int, s.hashmap.shardCount),
-		prepared,
-	)
+	return ctx.Err()
+}
+
+func (s *branchHashmapVisibleStateStore) putChunk(
+	ctx context.Context, entries []engine.VisibleStateEntry, payloadBytes int,
+	writeValue func(int, io.Writer) error,
+) error {
+	bh := s.hashmap
+	if bh.metadataBudget != nil {
+		prepareBytes := int64(len(entries)) * visibleStatePackedRowBytes
+		if _, ok := bh.metadataBudget.Acquire(prepareBytes); !ok {
+			return s.spillChunk(ctx, entries, writeValue)
+		}
+		defer bh.metadataBudget.Release(prepareBytes)
+	}
+	buf, deallocator, err := bh.allocateBuffer(ctx, uint64(payloadBytes))
+	if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) {
+		return s.spillChunk(ctx, entries, writeValue)
+	}
+	if err != nil {
+		return err
+	}
+	writer := &visibleStateValueBuffer{}
+	return bh.storePackedRows(ctx, make([][]int, bh.shardCount), &entryBlock{buf: buf, deallocator: deallocator},
+		len(entries), func(i int, dst []byte) (int, int, error) {
+			row := &entries[i]
+			keySize := copy(dst, row.Key)
+			writer.remaining = dst[keySize : keySize+row.ValueSize]
+			if err := writeValue(row.SourceRow, writer); err != nil {
+				return 0, 0, err
+			}
+			if len(writer.remaining) != 0 {
+				return 0, 0, io.ErrUnexpectedEOF
+			}
+			return keySize, row.ValueSize, nil
+		})
+}
+
+type visibleStateValueBuffer struct {
+	remaining []byte
+}
+
+func (b *visibleStateValueBuffer) Write(p []byte) (int, error) {
+	n := copy(b.remaining, p)
+	b.remaining = b.remaining[n:]
+	if n != len(p) {
+		return n, io.ErrShortWrite
+	}
+	return n, nil
+}
+
+func (s *branchHashmapVisibleStateStore) spillChunk(
+	ctx context.Context, entries []engine.VisibleStateEntry, writeValue func(int, io.Writer) error,
+) error {
+	bh := s.hashmap
+	type destination struct {
+		shard  uint64
+		bucket uint32
+	}
+	type rowRef struct {
+		index int
+		hash  uint64
+	}
+	// Keep only row references while grouping writes. Even a row that
+	// exceeds the memory allowance can be encoded straight to the file.
+	grouped := make(map[destination][]rowRef)
+	for i, row := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hash := hashKey(row.Key)
+		dst := destination{hash % uint64(bh.shardCount), uint32(hash) & (bh.spillBucketCount - 1)}
+		grouped[dst] = append(grouped[dst], rowRef{index: i, hash: hash})
+	}
+	bh.metaMu.RLock()
+	defer bh.metaMu.RUnlock()
+	if bh.closed {
+		return moerr.NewInternalErrorNoCtx("branchHashmap is closed")
+	}
+	for dst, group := range grouped {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		shard := bh.shards[dst.shard]
+		shard.lock()
+		store, err := shard.ensureSpillStore()
+		if err == nil {
+			var written int
+			written, err = store.appendRows(ctx, dst.bucket, len(group), func(i int) (uint64, []byte, int) {
+				ref := group[i]
+				row := &entries[ref.index]
+				return ref.hash, row.Key, row.ValueSize
+			}, func(i int, dst io.Writer) error {
+				return writeValue(entries[group[i].index].SourceRow, dst)
+			})
+			atomic.AddInt64(&shard.items, int64(written))
+		}
+		shard.unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func (s *branchHashmapVisibleStateStore) PopBatch(
@@ -85,16 +206,6 @@ func (s *branchHashmapVisibleStateStore) PopBatch(
 	if s == nil || s.hashmap == nil {
 		return moerr.NewInternalErrorNoCtx("visible-state store is closed")
 	}
-	storedKeys := make([][]byte, len(keys))
-	for i, key := range keys {
-		storedKeys[i] = visibleStateStorageKey(key)
-	}
-	return s.popStoredKeys(ctx, storedKeys, found)
-}
-
-func (s *branchHashmapVisibleStateStore) popStoredKeys(
-	ctx context.Context, keys [][]byte, found func(index int, value []byte) error,
-) error {
 	seen := make([]bool, len(keys))
 	return s.hashmap.PopByEncodedKeysStream(ctx, keys, true, func(index int, value []byte) error {
 		if seen[index] {
@@ -131,12 +242,8 @@ func (s *branchHashmapVisibleStateStore) Drain(
 			s.drainBucket = 0
 			continue
 		}
-		err = s.popStoredKeys(ctx, keys, func(index int, value []byte) error {
-			key := keys[index]
-			if key[0] == 0 {
-				key = key[1:]
-			}
-			if err := fn(key, value); err != nil {
+		err = s.PopBatch(ctx, keys, func(index int, value []byte) error {
+			if err := fn(keys[index], value); err != nil {
 				return err
 			}
 			drained++
