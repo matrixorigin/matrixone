@@ -49,18 +49,19 @@ import (
 
 type mergeObjectsTask struct {
 	*tasks.BaseTask
-	txn               txnif.AsyncTxn
-	rt                *dbutils.Runtime
-	mergedObjs        []*catalog.ObjectEntry
-	mergedObjsHandle  []handle.Object
-	mergedBlkCnt      []int
-	totalMergedBlkCnt int
-	createdBObjs      []*catalog.ObjectEntry
-	commitEntry       *api.MergeCommitEntry
-	transferTable     *mergesort.TransferTable
-	tableEntry        *catalog.TableEntry
-	did, tid          uint64
-	isTombstone       bool
+	txn                txnif.AsyncTxn
+	rt                 *dbutils.Runtime
+	mergedObjs         []*catalog.ObjectEntry
+	mergedObjsHandle   []handle.Object
+	mergedBlkCnt       []int
+	totalMergedBlkCnt  int
+	createdBObjs       []*catalog.ObjectEntry
+	commitEntry        *api.MergeCommitEntry
+	createdOutputNames []string
+	transferTable      *mergesort.TransferTable
+	tableEntry         *catalog.TableEntry
+	did, tid           uint64
+	isTombstone        bool
 
 	level int8
 	note  string
@@ -425,6 +426,11 @@ func (task *mergeObjectsTask) PrepareNewWriter() *ioutil.BlockWriter {
 	if task.arena != nil {
 		task.arena.Reset()
 	}
+	// num is the uint16 suffix in an object name. The next writer after a
+	// wrap must still have a fresh name, including on tombstone-only jobs.
+	if task.num == 0 && len(task.createdOutputNames) != 0 {
+		task.segmentID = objectio.NewSegmentid()
+	}
 	writer := ioutil.ConstructWriterWithSegmentID(
 		task.segmentID,
 		task.num,
@@ -436,6 +442,11 @@ func (task *mergeObjectsTask) PrepareNewWriter() *ioutil.BlockWriter {
 		task.rt.Fs,
 		task.arena,
 	)
+	// Register the name before any write can publish the output. Until the
+	// transaction entry is logged, cleanup remains owned by this task. Object
+	// stats are not fully populated until Sync, so use the writer's own name.
+	task.createdOutputNames = append(task.createdOutputNames, writer.GetName().String())
+	writer.MarkFreshObjectWrite()
 	if !task.isTombstone && task.schema.HasFakePK() {
 		writer.SetFakePK(uint16(task.schema.GetPrimaryKey().Idx))
 	}
@@ -480,7 +491,8 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 				zap.String("phase", phaseDesc),
 				zap.Error(err),
 			)
-			if task.commitEntry == nil || len(task.commitEntry.CreatedObjs) == 0 {
+			names := task.createdOutputNames
+			if len(names) == 0 {
 				return
 			}
 			fs := task.rt.Fs
@@ -497,9 +509,8 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 					)
 
 					defer cancel()
-					for _, obj := range task.commitEntry.CreatedObjs {
-						stat := objectio.ObjectStats(obj)
-						_ = fs.Delete(ctx, stat.ObjectName().String())
+					for _, name := range names {
+						_ = fs.Delete(ctx, name)
 					}
 					return nil
 				},
