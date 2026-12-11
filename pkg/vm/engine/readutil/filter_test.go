@@ -4348,7 +4348,7 @@ func TestCompositeLeadingRangeExcludesObjectsBeforeMetadataLoad(t *testing.T) {
 	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&nullFirst, nullZM))
 	objects = append(objects, nullFirst)
 	var loads atomic.Int32
-	countLoad := func(_ context.Context, _ *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+	countLoad := func(_ context.Context, _ *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter, _ bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
 		loads.Add(1)
 		return meta, bf, nil
 	}

@@ -148,11 +148,10 @@ func FilterObjects(
 		stats objectio.ObjectStats
 		meta  objectio.ObjectMeta
 		bf    objectio.BloomFilter
+		miss  bool
 	}
-	pending := make([]pendingObject, 0, metadataBatchSize)
-	consume := func(item *pendingObject) (err error) {
-		objStats := &item.stats
-		meta, bf := item.meta, item.bf
+	var pending []pendingObject
+	consume := func(objStats *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter) (err error) {
 		var ok bool
 		if objectFilterOp != nil {
 			objectFilterTotal++
@@ -279,11 +278,14 @@ func FilterObjects(
 			var firstCancelErr error
 			for i := range pending {
 				item := &pending[i]
+				if !item.miss {
+					continue
+				}
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
 					var loadErr error
-					item.meta, item.bf, loadErr = loadOp(batchCtx, &item.stats, nil, nil)
+					item.meta, item.bf, loadErr = loadOp(batchCtx, &item.stats, item.meta, item.bf, false)
 					if loadErr != nil {
 						errMu.Lock()
 						if isContextOnlyErr(loadErr, context.Cause(ctx), context.Cause(batchCtx)) {
@@ -311,7 +313,8 @@ func FilterObjects(
 			}
 		}
 		for i := range pending {
-			if err := consume(&pending[i]); err != nil {
+			item := &pending[i]
+			if err := consume(&item.stats, item.meta, item.bf); err != nil {
 				return err
 			}
 			pending[i] = pendingObject{}
@@ -319,9 +322,10 @@ func FilterObjects(
 		pending = pending[:0]
 		return nil
 	}
+	canCancel := ctx.Done() != nil
 	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
-		if err = context.Cause(ctx); err != nil {
-			return
+		if canCancel && ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
 		if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, objStats) {
@@ -345,10 +349,25 @@ func FilterObjects(
 		}
 
 		if loadOp == nil {
-			item := pendingObject{stats: *objStats}
-			return consume(&item)
+			return consume(objStats, nil, nil)
 		}
-		pending = append(pending, pendingObject{stats: *objStats})
+		meta, bf, err := loadOp(ctx, objStats, nil, nil, true)
+		if err == nil && len(pending) == 0 {
+			loadHit++
+			if canCancel && ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			return consume(objStats, meta, bf)
+		}
+		if err != nil && err != errMetadataCacheMiss {
+			return err
+		}
+		// A completed hit behind a miss must wait for that miss to preserve
+		// iterator order. Only misses start workers when the batch flushes.
+		if pending == nil {
+			pending = make([]pendingObject, 0, metadataBatchSize)
+		}
+		pending = append(pending, pendingObject{stats: *objStats, meta: meta, bf: bf, miss: err != nil})
 		if len(pending) == metadataBatchSize {
 			return flush()
 		}

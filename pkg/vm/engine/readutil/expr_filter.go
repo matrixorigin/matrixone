@@ -16,6 +16,7 @@ package readutil
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sort"
 	"time"
@@ -46,10 +47,13 @@ func floatZoneMapUnknown(zm index.ZM) bool {
 
 type FastFilterOp func(*objectio.ObjectStats) (bool, error)
 
-// LoadOp loads metadata for an object. FilterObjects may invoke it concurrently
-// for different objects; implementations must be concurrency-safe and honor cancellation.
+var errMetadataCacheMiss = errors.New("object metadata cache miss")
+
+// LoadOp loads metadata for an object. In cache-only mode it must avoid I/O
+// and return errMetadataCacheMiss with any components already loaded. Normal
+// loads may run concurrently across objects and must honor cancellation.
 type LoadOp = func(
-	context.Context, *objectio.ObjectStats, objectio.ObjectMeta, objectio.BloomFilter,
+	ctx context.Context, obj *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter, cacheOnly bool,
 ) (objectio.ObjectMeta, objectio.BloomFilter, error)
 type ObjectFilterOp func(objectio.ObjectMeta, objectio.BloomFilter) (bool, error)
 type SeekFirstBlockOp func(objectio.ObjectDataMeta) int
@@ -66,18 +70,24 @@ func init() {
 			obj *objectio.ObjectStats,
 			inMeta objectio.ObjectMeta,
 			inBF objectio.BloomFilter,
+			cacheOnly bool,
 		) (outMeta objectio.ObjectMeta, outBF objectio.BloomFilter, err error) {
 			location := obj.ObjectLocation()
 			outMeta = inMeta
 			if outMeta == nil {
-				if outMeta, err = objectio.FastLoadObjectMeta(
-					ctx, &location, false, fs,
-				); err != nil {
-					return nil, nil, err
+				if outMeta, err = loadObjectMeta(ctx, location, fs, cacheOnly); err != nil {
+					return nil, inBF, err
 				}
 			}
 			outBF = inBF
 			if outBF == nil {
+				if cacheOnly {
+					var hit bool
+					if outBF, hit = objectio.TryLoadBloomFilter(location); !hit {
+						return outMeta, nil, errMetadataCacheMiss
+					}
+					return
+				}
 				meta := outMeta.MustDataMeta()
 				if outBF, err = objectio.LoadBFWithMeta(
 					ctx, meta, location, fs,
@@ -94,21 +104,27 @@ func init() {
 			obj *objectio.ObjectStats,
 			inMeta objectio.ObjectMeta,
 			inBF objectio.BloomFilter,
+			cacheOnly bool,
 		) (outMeta objectio.ObjectMeta, outBF objectio.BloomFilter, err error) {
 			outMeta = inMeta
 			outBF = inBF
 			if outMeta != nil {
 				return
 			}
-			location := obj.ObjectLocation()
-			if outMeta, err = objectio.FastLoadObjectMeta(
-				ctx, &location, false, fs,
-			); err != nil {
-				return nil, nil, err
-			}
-			return outMeta, outBF, nil
+			outMeta, err = loadObjectMeta(ctx, obj.ObjectLocation(), fs, cacheOnly)
+			return
 		}
 	}
+}
+
+func loadObjectMeta(ctx context.Context, location objectio.Location, fs fileservice.FileService, cacheOnly bool) (objectio.ObjectMeta, error) {
+	if !cacheOnly {
+		return objectio.FastLoadObjectMeta(ctx, &location, false, fs)
+	}
+	if meta, hit := objectio.TryLoadObjectMeta(location); hit {
+		return meta, nil
+	}
+	return nil, errMetadataCacheMiss
 }
 
 func isSortedKey(colDef *plan.ColDef) (isPK, isSorted bool) {
@@ -678,13 +694,14 @@ func compileFilterExprs(
 		obj *objectio.ObjectStats,
 		inMeta objectio.ObjectMeta,
 		inBF objectio.BloomFilter,
+		cacheOnly bool,
 	) (meta objectio.ObjectMeta, bf objectio.BloomFilter, err error) {
-		_, _ = inMeta, inBF
+		meta, bf = inMeta, inBF
 		for _, op := range ops2 {
 			if meta != nil && bf != nil {
 				continue
 			}
-			if meta, bf, err = op(ctx, obj, meta, bf); err != nil {
+			if meta, bf, err = op(ctx, obj, meta, bf, cacheOnly); err != nil {
 				return
 			}
 		}
@@ -835,13 +852,14 @@ func compileFilterExpr(
 				return true, nil
 			}
 
-			loadOp = func(ctx context.Context, stats *objectio.ObjectStats, inMeta objectio.ObjectMeta, inBF objectio.BloomFilter) (
+			loadOp = func(ctx context.Context, stats *objectio.ObjectStats, inMeta objectio.ObjectMeta, inBF objectio.BloomFilter, cacheOnly bool) (
 				meta objectio.ObjectMeta, bf objectio.BloomFilter, err error) {
+				meta, bf = inMeta, inBF
 				for idx := range loadOps {
 					if loadOps[idx] == nil {
 						continue
 					}
-					if meta, bf, err = loadOps[idx](ctx, stats, inMeta, inBF); err != nil {
+					if meta, bf, err = loadOps[idx](ctx, stats, inMeta, inBF, cacheOnly); err != nil {
 						return
 					}
 					inMeta = meta
@@ -933,13 +951,14 @@ func compileFilterExpr(
 				return true, nil
 			}
 
-			loadOp = func(ctx context.Context, stats *objectio.ObjectStats, inMeta objectio.ObjectMeta, inBF objectio.BloomFilter) (
+			loadOp = func(ctx context.Context, stats *objectio.ObjectStats, inMeta objectio.ObjectMeta, inBF objectio.BloomFilter, cacheOnly bool) (
 				meta objectio.ObjectMeta, bf objectio.BloomFilter, err error) {
+				meta, bf = inMeta, inBF
 				for idx := range loadOps {
 					if loadOps[idx] == nil {
 						continue
 					}
-					if meta, bf, err = loadOps[idx](ctx, stats, inMeta, inBF); err != nil {
+					if meta, bf, err = loadOps[idx](ctx, stats, inMeta, inBF, cacheOnly); err != nil {
 						return
 					}
 					inMeta = meta

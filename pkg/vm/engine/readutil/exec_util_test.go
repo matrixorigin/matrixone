@@ -139,6 +139,55 @@ func TestFilterObjectsUncommittedStillFiltered(t *testing.T) {
 	}
 }
 
+func TestMetadataOnlyLoadReportsCacheMiss(t *testing.T) {
+	stats := filterTestObject(t, 181)
+	load := loadMetadataOnlyOpFactory(nil)
+	meta, bf, err := load(context.Background(), &stats, nil, nil, true)
+	require.ErrorIs(t, err, errMetadataCacheMiss)
+	require.Nil(t, meta)
+	require.Nil(t, bf)
+}
+
+func TestFilterObjectsLoadsOnlyCacheMissesAndPreservesOrder(t *testing.T) {
+	objects := []objectio.ObjectStats{
+		filterTestObject(t, 1), filterTestObject(t, 2),
+		filterTestObject(t, 3), filterTestObject(t, 4),
+	}
+	var probes []byte
+	var reads atomic.Int32
+	partial := objectio.BloomFilter{23}
+	load := func(_ context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, bf objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		id := stats.ObjectName().ObjectId()[0]
+		if cacheOnly {
+			probes = append(probes, id)
+			if id == 2 {
+				return nil, partial, errMetadataCacheMiss
+			}
+			return nil, nil, nil
+		}
+		reads.Add(1)
+		if id != 2 || len(bf) != 1 || bf[0] != partial[0] {
+			return nil, nil, fmt.Errorf("unexpected storage load for object %d with partial bloom filter %v", id, bf)
+		}
+		return nil, bf, nil
+	}
+	var blocks objectio.BlockInfoSlice
+	_, loads, _, _, _, _, _, _, err := FilterObjects(
+		context.Background(), engine.RangesParam{}, nil, load, nil, nil, nil,
+		nil, nil, objects, &blocks, false, nil, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 2, 3, 4}, probes)
+	require.Equal(t, int32(1), reads.Load())
+	require.Equal(t, len(objects), loads)
+	require.Equal(t, 2*len(objects), blocks.Len())
+	for i := range objects {
+		for block := uint16(0); block < 2; block++ {
+			require.Equal(t, objects[i].ConstructBlockInfo(block).BlockID, blocks.Get(i*2+int(block)).BlockID)
+		}
+	}
+}
+
 func TestFilterObjectsLoadsMetadataConcurrentlyInOrder(t *testing.T) {
 	objects := make([]objectio.ObjectStats, 20)
 	for i := range objects {
@@ -149,7 +198,10 @@ func TestFilterObjectsLoadsMetadataConcurrentlyInOrder(t *testing.T) {
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	var active, peak atomic.Int32
-	load := func(ctx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+	load := func(ctx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		if cacheOnly {
+			return nil, nil, errMetadataCacheMiss
+		}
 		current := active.Add(1)
 		for old := peak.Load(); current > old && !peak.CompareAndSwap(old, current); old = peak.Load() {
 		}
@@ -206,7 +258,10 @@ func TestFilterObjectsCancelsPeerMetadataLoadsOnError(t *testing.T) {
 	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseFailure) }) })
 	wantErr := errors.New("metadata read failed")
 	var active atomic.Int32
-	load := func(ctx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+	load := func(ctx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		if cacheOnly {
+			return nil, nil, errMetadataCacheMiss
+		}
 		active.Add(1)
 		defer active.Add(-1)
 		started <- struct{}{}
@@ -256,7 +311,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		defer cancel(nil)
 		objects := []objectio.ObjectStats{filterTestObject(t, 1), filterTestObject(t, 2)}
 		var loads atomic.Int32
-		load := func(_ context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(_ context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			loads.Add(1)
 			cancel(customCause)
 			// Cache-hit loader ignores ctx and returns nil.
@@ -287,7 +345,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 			return objectio.ZeroObjectStats, ErrNoMore
 		}
 		var loads atomic.Int32
-		load := func(_ context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(_ context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			loads.Add(1)
 			return nil, nil, nil
 		}
@@ -305,7 +366,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		defer cancel(nil)
 		objects := []objectio.ObjectStats{filterTestObject(t, 1), filterTestObject(t, 2)}
-		load := func(loadCtx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(loadCtx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			cancel(customCause)
 			<-loadCtx.Done()
 			// Simulate dedupLoad returning generic loadCtx.Err() (context.Canceled).
@@ -325,7 +389,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		storageErr := errors.New("s3 object metadata io failure")
 		started := make(chan struct{}, len(objects))
 		release := make(chan struct{})
-		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			started <- struct{}{}
 			if stats.ObjectName().ObjectId()[0] == 2 {
 				<-release
@@ -359,7 +426,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		storageErr := errors.New("concurrent s3 storage failure")
 		worker1Returned := make(chan struct{})
 		worker2Started := make(chan struct{})
-		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			if stats.ObjectName().ObjectId()[0] == 1 {
 				<-worker2Started
 				cancel(customCause)
@@ -386,7 +456,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		defer cancel(nil)
 		objects := []objectio.ObjectStats{filterTestObject(t, 1)}
 		storageErr := errors.New("joined storage failure")
-		load := func(loadCtx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(loadCtx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			cancel(customCause)
 			<-loadCtx.Done()
 			return nil, nil, errors.Join(storageErr, loadCtx.Err())
@@ -407,7 +480,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		storageErr := errors.New("concurrent storage failure after custom cause")
 		worker1Returned := make(chan struct{})
 		worker2Started := make(chan struct{})
-		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			if stats.ObjectName().ObjectId()[0] == 1 {
 				<-worker2Started
 				cancel(customCause)
@@ -433,7 +509,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		defer cancel(nil)
 		objects := []objectio.ObjectStats{filterTestObject(t, 1)}
 		storageErr := errors.New("wrapped joined storage failure")
-		load := func(loadCtx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(loadCtx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			cancel(customCause)
 			<-loadCtx.Done()
 			return nil, nil, fmt.Errorf("load metadata: %w", errors.Join(storageErr, context.Cause(loadCtx)))
@@ -456,7 +535,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		storageErr := errors.New("storage failure alongside wrapped parent cause")
 		worker1Returned := make(chan struct{})
 		worker2Started := make(chan struct{})
-		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			if stats.ObjectName().ObjectId()[0] == 1 {
 				<-worker2Started
 				cancel(wrappedCause)
@@ -488,7 +570,10 @@ func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 		storageErr := errors.New("storage failure alongside dynamic non-comparable cause")
 		worker1Returned := make(chan struct{})
 		worker2Started := make(chan struct{})
-		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		load := func(loadCtx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			if cacheOnly {
+				return nil, nil, errMetadataCacheMiss
+			}
 			if stats.ObjectName().ObjectId()[0] == 1 {
 				<-worker2Started
 				cancel(causeErr)
