@@ -8433,7 +8433,8 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 	// Count only comparisons after the first member. First-member hits are
 	// already O(1) and cannot amortize a full-list index, however many rows
 	// there are. Build only after enough real work and for rows that can reuse it.
-	const indexWorkThreshold = 1024
+	indexWorkThreshold := 1024
+	indexThresholdKnown := false
 	indexWork := 0
 	for row := uint64(0); row < uint64(length); row++ {
 		strBytes, null1 := needles.GetStrValue(row)
@@ -8482,6 +8483,26 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 					// like the other extended scans in this package.
 					if err = proc.Ctx.Err(); err != nil {
 						return err
+					}
+					if constantListEligible && !indexThresholdKnown {
+						// Count actual members only after a long scan. Chunking
+						// bounds cancellation latency even for enormous lists.
+						members := 1
+						for start := 0; start < len(listBytes); {
+							end := min(start+65536, len(listBytes))
+							members += bytes.Count(listBytes[start:end], commaSeparator)
+							start = end
+							if start < len(listBytes) {
+								if err = proc.Ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
+						// One long row alone does not predict that later rows
+						// will reuse the index. Require two list-equivalents of
+						// observed scans before spending a full list on setup.
+						indexWorkThreshold = max(indexWorkThreshold, members*2)
+						indexThresholdKnown = true
 					}
 				}
 				if bytes.Equal(member, strBytes) ||

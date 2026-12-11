@@ -54,8 +54,10 @@ func TestFindInSetConstantListBuildsOnlyAfterExtraScanWork(t *testing.T) {
 		{name: "many first-member hits", needles: make([]string, 1100), want: make([]uint64, 1100)},
 		{name: "no index after last non-null row", needles: []string{"target", ""},
 			nulls: []bool{false, true}, want: []uint64{1501, 0}, checks: 1},
-		{name: "late hit triggers index for later non-null rows", needles: []string{"target", "", "a", "missing", "TARGET"},
-			nulls: []bool{false, true, false, false, false}, want: []uint64{1501, 0, 1, 0, 1501}, checks: 2},
+		{name: "mixed late and early rows", needles: []string{"target", "", "a", "missing", "TARGET"},
+			nulls: []bool{false, true, false, false, false}, want: []uint64{1501, 0, 1, 0, 1501}, checks: 3},
+		{name: "repeated late hits reuse index", needles: []string{"target", "target", "target", "target", "target"},
+			want: []uint64{1501, 1501, 1501, 1501, 1501}, checks: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "many first-member hits" {
@@ -79,6 +81,21 @@ func TestFindInSetConstantListBuildsOnlyAfterExtraScanWork(t *testing.T) {
 	}
 }
 
+func TestFindInSetSmallMixedBatchDoesNotIndexLargeList(t *testing.T) {
+	text := types.T_varchar.ToType()
+	list := strings.Repeat("a,", 1024) + "target," + strings.Repeat("b,", 8974) + "last"
+	proc := testutil.NewProcess(t)
+	probe := &findInSetProbeContext{Context: proc.Ctx}
+	proc.Ctx = probe
+	test := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(text, []string{"target", "a"}, nil),
+		NewFunctionTestConstInput(text, []string{list}, nil),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1025, 1}, nil), FindInSet)
+	ok, info := test.RunAndFree()
+	require.True(t, ok, info)
+	require.Equal(t, 1, probe.checks, "must not scan the entire list to build an index")
+}
+
 func TestFindInSetDeferredIndexHonorsCancellation(t *testing.T) {
 	text := types.T_varchar.ToType()
 	proc := testutil.NewProcess(t)
@@ -98,11 +115,13 @@ func TestFindInSetDeferredIndexHonorsCancellation(t *testing.T) {
 func TestFindInSetDeferredIndexLookaheadHonorsCancellation(t *testing.T) {
 	text := types.T_varchar.ToType()
 	proc := testutil.NewProcess(t)
-	probe := &findInSetProbeContext{Context: proc.Ctx, failAt: 2}
+	probe := &findInSetProbeContext{Context: proc.Ctx, failAt: 4}
 	proc.Ctx = probe
 	needles, nulls, want := make([]string, 1100), make([]bool, 1100), make([]uint64, 1100)
 	needles[0], want[0] = "target", 1501
-	for i := 1; i < len(nulls); i++ {
+	needles[1], want[1] = "target", 1501
+	needles[2], want[2] = "target", 1501
+	for i := 3; i < len(nulls); i++ {
 		nulls[i] = true
 	}
 	caseData := NewFunctionTestCase(proc, []FunctionTestInput{
@@ -112,7 +131,7 @@ func TestFindInSetDeferredIndexLookaheadHonorsCancellation(t *testing.T) {
 	defer caseData.Free()
 	_, err := caseData.DebugRun()
 	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, 2, probe.checks)
+	require.Equal(t, 4, probe.checks)
 }
 
 func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
@@ -122,9 +141,9 @@ func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
 		charset uint8
 		want    []uint64
 	}{
-		{"unicode", types.CharsetUTF8MB4UnicodeCI, []uint64{1501, 1501}},
-		{"general", text.Charset, []uint64{1501, 1501}},
-		{"legacy binary", types.CharsetLegacy, []uint64{1501, 1502}},
+		{"unicode", types.CharsetUTF8MB4UnicodeCI, []uint64{1501, 1501, 1501, 1501, 1501}},
+		{"general", text.Charset, []uint64{1501, 1501, 1501, 1501, 1501}},
+		{"legacy binary", types.CharsetLegacy, []uint64{1501, 1502, 1501, 1502, 1501}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listType := text
@@ -134,12 +153,12 @@ func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
 			proc.Ctx = probe
 			list := strings.Repeat("x,", 1500) + "A,a"
 			caseData := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(text, []string{"A", "a"}, nil),
+				NewFunctionTestInput(text, []string{"A", "a", "A", "a", "A"}, nil),
 				NewFunctionTestConstInput(listType, []string{list}, nil),
 			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
 			ok, info := caseData.RunAndFree()
 			require.True(t, ok, info)
-			require.Equal(t, 2, probe.checks, "expected both a long scan and index construction")
+			require.Equal(t, 4, probe.checks, "expected streaming scans followed by index construction")
 		})
 	}
 }
