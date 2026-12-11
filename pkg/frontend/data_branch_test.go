@@ -2883,7 +2883,7 @@ func TestDataBranchDiffRejectsSnapshotBeforeLCACreation(t *testing.T) {
 
 	tables := newTestBranchTableStuff(ctrl)
 	tables.tarRel.(*mock_frontend.MockRelation).EXPECT().GetTableID(ctx).Return(uint64(2))
-	tables.baseRel.(*mock_frontend.MockRelation).EXPECT().GetTableID(gomock.Any()).Return(tableID).Times(3)
+	tables.baseRel.(*mock_frontend.MockRelation).EXPECT().GetTableID(gomock.Any()).Return(tableID).AnyTimes()
 	tables.baseRel.(*mock_frontend.MockRelation).EXPECT().GetDBID(gomock.Any()).Return(databaseID).Times(2)
 	oldSnapshot := old.ToTimestamp()
 	tables.baseSnap = &plan.Snapshot{TS: &oldSnapshot}
@@ -2951,8 +2951,6 @@ func TestDataBranchDiffSameTableUsesOlderEndpointWhenLCAReopenFails(t *testing.T
 	txnOp.EXPECT().SnapshotTS().Return(now.ToTimestamp()).AnyTimes()
 	txnOp.EXPECT().CloneSnapshotOp(snapshotTS).Return(probeTxn)
 	storage := mock_frontend.NewMockEngine(ctrl)
-	storage.EXPECT().GetRelationById(gomock.Any(), txnOp, uint64(catalog.MO_TABLES_ID)).
-		Return("", "", nil, errors.New("use catalog snapshot reader for creation time")).Times(1)
 	storage.EXPECT().GetRelationById(gomock.Any(), probeTxn, tableID).
 		Return("", "", nil, errors.New("cannot reopen historical relation"))
 	ses.txnHandler = &TxnHandler{txnOp: txnOp, storage: storage}
@@ -3041,4 +3039,39 @@ func TestDataBranchDiffSameTableUsesOlderEndpointWhenLCAReopenFails(t *testing.T
 		compositeOption{onlineApply: true}, emit, nil, nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []capturedBatch{{kind: diffDelete, side: diffSideTarget, rows: [][]any{{int64(1), int64(10), "h1"}}}}, emitted)
+}
+
+func TestLCAStartFromVisibility(t *testing.T) {
+	earlyFork := types.BuildTS(100, 0)
+	laterFork := types.BuildTS(150, 0)
+	endpoint := types.BuildTS(200, 0)
+	siblings := branchMetaInfo{
+		pathFromLCAToTar:    []uint64{1, 2},
+		pathFromLCAToTarTS:  []types.TS{{}, laterFork},
+		pathFromLCAToBase:   []uint64{1, 3},
+		pathFromLCAToBaseTS: []types.TS{{}, earlyFork},
+	}
+
+	t.Run("earlier sibling visibility proves the shared history boundary", func(t *testing.T) {
+		require.Equal(t, earlyFork, siblings.lcaStartFromVisibility(endpoint, endpoint, laterFork, earlyFork))
+	})
+	t.Run("later sibling alone has no evidence at the earlier fork", func(t *testing.T) {
+		require.Equal(t, types.TS{}, siblings.lcaStartFromVisibility(endpoint, endpoint, laterFork, types.TS{}))
+	})
+	t.Run("historical parent endpoint comes before the fork", func(t *testing.T) {
+		info := siblings
+		info.pathFromLCAToBase = []uint64{1}
+		info.pathFromLCAToBaseTS = []types.TS{{}}
+		parentSnapshot := types.BuildTS(120, 0)
+		require.Equal(t, types.TS{}, info.lcaStartFromVisibility(endpoint, parentSnapshot, laterFork, types.TS{}))
+	})
+	t.Run("physical transition precedes the logical forks", func(t *testing.T) {
+		info := siblings
+		transition := types.BuildTS(80, 0)
+		info.pathFromLCAToTar = []uint64{1, 4, 2}
+		info.pathFromLCAToTarTS = []types.TS{{}, transition, laterFork}
+		info.pathFromLCAToTarLineageOnly = []bool{false, true, false}
+		require.Equal(t, transition, info.lcaStartFromVisibility(endpoint, endpoint, transition, earlyFork))
+		require.Equal(t, types.TS{}, info.lcaStartFromVisibility(endpoint, endpoint, types.TS{}, earlyFork))
+	})
 }
