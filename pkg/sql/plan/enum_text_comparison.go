@@ -491,7 +491,7 @@ func enumComparisonOrdinal(expr *Expr, bindCtx *BindContext, builder *QueryBuild
 	if isEnumPlanType(&expr.Typ) {
 		return expr, true, nil
 	}
-	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok && isEnumPlanType(&raw.Typ) {
+	if raw, ok := storedMySQLSpecialTypeExprForBuilder(expr, builder); ok && isEnumPlanType(&raw.Typ) {
 		return raw, true, nil
 	}
 	if bindCtx == nil || builder == nil || expr.GetCol() == nil ||
@@ -548,7 +548,7 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 			}
 		}
 		cmp, err := BindFuncExprImplByPlanExpr(ctx, "_enum_param_compare", []*Expr{
-			raw, value, mysqlSpecialDomainConst(raw.Typ.Enumvalues),
+			raw, value, builder.enumDomainLiteral(&raw.Typ),
 			makePlan2Int64ConstExprWithType(int64(raw.Typ.EnumEncoding)),
 			makePlan2Int64ConstExprWithType(collationID),
 			makePlan2BoolConstExprWithType(name == "<=>"),

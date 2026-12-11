@@ -16,6 +16,7 @@ package plan
 
 import (
 	"testing"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -147,6 +148,46 @@ func TestEnumDisplayValidationUsesExactDomain(t *testing.T) {
 			require.False(t, unwrapped, "a cached domain must not hide a mismatched wrapper")
 		}
 	}
+}
+
+func TestMySQLSpecialDisplayKeepsDomainLiteralWidth(t *testing.T) {
+	definition, encoding, err := types.EncodeEnumMembers([]string{"雪,か", "東京"})
+	require.NoError(t, err)
+	for _, typ := range []plan.Type{
+		{Id: int32(types.T_enum), Enumvalues: definition, EnumEncoding: encoding},
+		{Id: int32(types.T_uint64), Enumvalues: "雪,東京"},
+	} {
+		raw := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
+		require.NoError(t, err)
+		domain := display.GetF().Args[0]
+		require.Equal(t, typ.Enumvalues, domain.GetLit().GetSval())
+		require.Equal(t, int32(types.T_varchar), domain.Typ.Id)
+		require.Equal(t, int32(utf8.RuneCountInString(typ.Enumvalues)), domain.Typ.Width)
+	}
+}
+
+func TestEnumDomainLiteralRetainsExactWidth(t *testing.T) {
+	builder := &QueryBuilder{}
+	for _, typ := range []plan.Type{
+		{Id: int32(types.T_enum), Enumvalues: "雪,東京"},
+		{Id: int32(types.T_enum), Enumvalues: "雪,東京", EnumEncoding: types.EnumEncodingFramed},
+		{Id: int32(types.T_enum), Enumvalues: "a\xffb"},
+	} {
+		raw := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
+		require.NoError(t, err)
+		builder.rememberEnumDomainWidth(&typ, display)
+		want := makePlan2StringConstExprWithType(typ.Enumvalues)
+		require.Equal(t, want, builder.enumDomainLiteral(&typ))
+		// Looking up validity must preserve the independently recorded width.
+		builder.validEnumDomain(typ.Enumvalues, typ.EnumEncoding)
+		require.Equal(t, want, builder.enumDomainLiteral(&typ))
+	}
+	other := plan.Type{Id: int32(types.T_enum), Enumvalues: "東京"}
+	require.Equal(t, makePlan2StringConstExprWithType(other.Enumvalues), builder.enumDomainLiteral(&other))
+	var noBuilder *QueryBuilder
+	require.Equal(t, makePlan2StringConstExprWithType(other.Enumvalues), noBuilder.enumDomainLiteral(&other))
 }
 
 func TestInsertDistinctEnumKeepsRepresentativeOrdinal(t *testing.T) {

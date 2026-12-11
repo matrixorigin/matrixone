@@ -315,9 +315,9 @@ type QueryBuilder struct {
 	repeatedUpdateStats              map[int32]repeatedUpdateStatsHint
 	equalityRowBounds                map[*plan.Expr]float64
 
-	// Validity belongs to the exact encoded domain and is reused only while
-	// this statement is being planned.
-	enumDomainValidity map[enumDomainKey]bool
+	// Domain metadata is reused only while this statement is being planned.
+	enumDomains    map[enumDomainKey]*enumDomainInfo
+	lastEnumDomain *enumDomainInfo
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32

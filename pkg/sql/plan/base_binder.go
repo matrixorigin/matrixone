@@ -646,6 +646,9 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
 			expr, err = makeEnumOrSetDisplayValue(b.GetContext(), expr)
+			if err == nil {
+				b.builder.rememberEnumDomainWidth(typ, expr)
+			}
 		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)

@@ -17,7 +17,6 @@ package plan
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -274,18 +273,12 @@ func (builder *QueryBuilder) projectedEnumConversionType(expr *Expr) (plan.Type,
 	return domain, found
 }
 
-// Domain arguments are opaque metadata, not SQL string values. A byte-length
-// upper bound is sufficient for their internal VARCHAR type and avoids scanning
-// the complete definition to infer a character width on every use.
+// Domain arguments are VARCHAR even when the definition is empty. This keeps
+// the literal visible to consumers that safely unwrap the display conversion.
 func mysqlSpecialDomainConst(definition string) *plan.Expr {
-	return &plan.Expr{
-		Expr: makePlan2StringConstExpr(definition),
-		Typ: plan.Type{
-			Id:          int32(types.T_varchar),
-			NotNullable: true,
-			Width:       int32(min(len(definition), math.MaxInt32)),
-		},
-	}
+	expr := makePlan2StringConstExprWithType(definition)
+	expr.Typ.Id = int32(types.T_varchar)
+	return expr
 }
 
 // Slot 1 remains the value for both persisted overload shapes.
@@ -1361,20 +1354,67 @@ type enumDomainKey struct {
 	encoding uint32
 }
 
+type enumDomainInfo struct {
+	key              enumDomainKey
+	valid, validated bool
+	width            int32
+	widthKnown       bool
+}
+
+func (builder *QueryBuilder) enumDomain(values string, encoding uint32, create bool) *enumDomainInfo {
+	if builder == nil {
+		return nil
+	}
+	key := enumDomainKey{values: values, encoding: encoding}
+	// A statement often revisits the same large definition. Check the last
+	// entry first to avoid repeatedly hashing the complete encoded domain.
+	if info := builder.lastEnumDomain; info != nil && info.key == key {
+		return info
+	}
+	info := builder.enumDomains[key]
+	if info == nil && create {
+		info = &enumDomainInfo{key: key}
+		if builder.enumDomains == nil {
+			builder.enumDomains = make(map[enumDomainKey]*enumDomainInfo)
+		}
+		builder.enumDomains[key] = info
+	}
+	builder.lastEnumDomain = info
+	return info
+}
+
 func (builder *QueryBuilder) validEnumDomain(values string, encoding uint32) bool {
 	if builder == nil {
 		return types.ValidateEnumMembers(values, encoding) == nil
 	}
-	key := enumDomainKey{values: values, encoding: encoding}
-	if valid, ok := builder.enumDomainValidity[key]; ok {
-		return valid
+	info := builder.enumDomain(values, encoding, true)
+	if info.validated {
+		return info.valid
 	}
-	valid := types.ValidateEnumMembers(values, encoding) == nil
-	if builder.enumDomainValidity == nil {
-		builder.enumDomainValidity = make(map[enumDomainKey]bool)
+	info.valid = types.ValidateEnumMembers(values, encoding) == nil
+	info.validated = true
+	return info.valid
+}
+
+// rememberEnumDomainWidth is called only for a freshly bound display wrapper,
+// whose domain literal width was calculated by the normal literal constructor.
+func (builder *QueryBuilder) rememberEnumDomainWidth(typ *plan.Type, display *plan.Expr) {
+	if builder == nil || !isEnumPlanType(typ) || display == nil || display.GetF() == nil || len(display.GetF().Args) == 0 {
+		return
 	}
-	builder.enumDomainValidity[key] = valid
-	return valid
+	info := builder.enumDomain(typ.Enumvalues, typ.EnumEncoding, true)
+	if info.widthKnown {
+		return
+	}
+	info.width = display.GetF().Args[0].Typ.Width
+	info.widthKnown = true
+}
+
+func (builder *QueryBuilder) enumDomainLiteral(typ *plan.Type) *plan.Expr {
+	if info := builder.enumDomain(typ.Enumvalues, typ.EnumEncoding, false); info != nil && info.widthKnown {
+		return makePlan2StringConstExprWithWidth(typ.Enumvalues, info.width)
+	}
+	return makePlan2StringConstExprWithType(typ.Enumvalues)
 }
 
 // validMySQLSpecialDisplayCall recognizes only a well-formed presentation
