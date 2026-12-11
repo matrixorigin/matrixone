@@ -232,6 +232,32 @@ func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 	require.NotContains(t, info.msgs, "stale diagnostic marker")
 }
 
+func TestDoComQueryRejectsMultiStatementWrappers(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ctrl := gomock.NewController(t)
+	ses, execCtx := newAnalyzeHandlerTestSession(t, ctrl)
+	defer ses.Close()
+	ses.SetCmd(COM_QUERY)
+	ses.GetResponser().MysqlRrWr().SetU32(CAPABILITY, CLIENT_MULTI_RESULTS)
+	execCtx.reqCtx = ctx
+
+	first := mock_frontend.NewMockComputationWrapper(ctrl)
+	second := mock_frontend.NewMockComputationWrapper(ctrl)
+	first.EXPECT().Free()
+	second.EXPECT().Free()
+	stubs := gostub.Stub(&GetComputationWrapper, func(
+		*ExecCtx, string, string, engine.Engine, *process.Process, *Session,
+	) ([]ComputationWrapper, error) {
+		return []ComputationWrapper{first, second}, nil
+	})
+	t.Cleanup(stubs.Reset)
+
+	// A wrapper may be produced after SQL rewrite. Check the wrapper boundary
+	// independently of the early decision about staged input.
+	err := doComQuery(ses, execCtx, &UserInput{sql: "select 1"})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseError), "%v", err)
+}
+
 func TestDoComQueryStopsAfterStatementError(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ctrl := gomock.NewController(t)
@@ -11297,6 +11323,26 @@ func TestExecRequestRewriteFailureMarksRowCountFailed(t *testing.T) {
 	}
 }
 
+func TestJSONTablePrepareWarningUsesClientDiagnostics(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	ses.beginWarningDiagnostics()
+	const sql = "select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty)) jt"
+
+	execCtx := &ExecCtx{reqCtx: context.Background(), input: &UserInput{}, ses: &backSession{}}
+	_, stmt, _, err := parsePreparedStatement(execCtx, ses, sql)
+	require.NoError(t, err)
+	stmt.Free()
+	require.Zero(t, ses.warningCount())
+
+	execCtx.ses = ses
+	_, stmt, _, err = parsePreparedStatement(execCtx, ses, sql)
+	require.NoError(t, err)
+	stmt.Free()
+	require.Equal(t, uint16(1), ses.warningCount())
+	require.Equal(t, []uint16{moerr.ER_WARN_DEPRECATED_SYNTAX}, ses.diagnosticsSnapshot().codes)
+}
+
 func TestExecRequestStmtPrepareAcceptsExplainAndSetVariable(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ctrl := gomock.NewController(t)
@@ -11324,12 +11370,20 @@ func TestExecRequestStmtPrepareAcceptsExplainAndSetVariable(t *testing.T) {
 	execCtx := newTestExecCtx(ctx, ctrl)
 	execCtx.ses = ses
 
-	resp, err := ExecRequest(ses, execCtx, &Request{
+	const reversedJSONTable = "select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty)) jt"
+	resp, err := ExecRequest(ses, execCtx, &Request{cmd: COM_STMT_PREPARE, data: []byte(reversedJSONTable)})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+	require.Equal(t, uint16(1), ses.warningCount())
+	require.Equal(t, []uint16{moerr.ER_WARN_DEPRECATED_SYNTAX}, ses.diagnosticsSnapshot().codes)
+
+	resp, err = ExecRequest(ses, execCtx, &Request{
 		cmd:  COM_STMT_PREPARE,
 		data: []byte("explain analyze select 1"),
 	})
 	require.NoError(t, err)
 	require.Nil(t, resp)
+	require.Zero(t, ses.warningCount())
 	stmtName := getPrepareStmtName(ses.GetLastStmtId())
 	prepared, err := ses.GetPrepareStmt(ctx, stmtName)
 	require.NoError(t, err)
@@ -11660,7 +11714,11 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			proto.SetCapability(tt.capability)
+			initial := tt.capability
+			if tt.option == 0 {
+				initial &^= CLIENT_MULTI_STATEMENTS
+			}
+			proto.SetCapability(initial)
 			proto.SetSequenceID(0)
 			rawConn.data = nil
 
@@ -11670,9 +11728,11 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, tt.category, resp.GetCategory())
-			if tt.option == 1 {
-				require.Zero(t, proto.GetCapability()&CLIENT_MULTI_STATEMENTS)
+			want := initial &^ CLIENT_MULTI_STATEMENTS
+			if tt.option == 0 {
+				want |= CLIENT_MULTI_STATEMENTS
 			}
+			require.Equal(t, want, proto.GetCapability())
 			require.NoError(t, proto.SendResponse(context.Background(), resp))
 
 			packets := splitProtocolPackets(t, rawConn.data)

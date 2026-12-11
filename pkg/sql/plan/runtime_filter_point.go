@@ -72,34 +72,44 @@ func pointRuntimeFilterTreeNode(node *plan.Node) bool {
 		owner := *node
 		owner.UpdateCtxList = nil // table definitions contain catalog defaults, not executable expressions
 		return runtimeFilterExpressionsIndependent(&owner)
+	case plan.Node_JOIN:
+		if node.JoinType == plan.Node_INDEX {
+			// An index access has the same two-child dependency direction as an
+			// inner join: its index build completes before its base scan probes.
+			owner := *node
+			owner.JoinType = plan.Node_INNER
+			return deepRuntimeFilterOrdinaryNode(&owner)
+		}
+		return deepRuntimeFilterOrdinaryNode(node)
 	default:
 		return deepRuntimeFilterOrdinaryNode(node)
 	}
 }
 
 // pointRuntimeFilterCandidate is a benefit estimate, not a cardinality proof.
-// HashBuild collects actual keys and sends PASS when the one-key cap is exceeded.
+// HashBuild collects actual keys and sends PASS when the returned cap is exceeded.
 func (builder *QueryBuilder) pointRuntimeFilterCandidate(
 	ctx *pointRuntimeFilterContext, joinID int32, join, probe *plan.Node, probeExpr *plan.Expr,
-) bool {
+) int32 {
 	key := pointRuntimeFilterProbe(join, probe)
 	if key == nil || probeExpr == nil || probeExpr.GetCol() == nil ||
 		key.GetCol().RelPos != probeExpr.GetCol().RelPos || key.GetCol().ColPos != probeExpr.GetCol().ColPos ||
 		!isSameColumnType(key.Typ, probeExpr.Typ) || len(probe.RuntimeFilterProbeList) != 0 ||
 		len(join.RuntimeFilterProbeList) != 0 || len(join.RuntimeFilterBuildList) != 0 {
-		return false
+		return 0
 	}
-	if !builder.pointRuntimeFilterBuild(join.Children[1], 0) || !ctx.safe(builder) {
-		return false
+	limit := builder.pointRuntimeFilterBuild(join.Children[1], 0, false)
+	if limit == 0 || !ctx.safe(builder) {
+		return 0
 	}
 	for _, id := range ctx.tree.order {
 		node := builder.qry.Nodes[id]
 		if (node.NodeType == plan.Node_MULTI_UPDATE || node.NodeType == plan.Node_LOCK_OP) &&
 			!ctx.tree.contains(id, joinID) {
-			return false
+			return 0
 		}
 	}
-	return true
+	return limit
 }
 
 // pointRuntimeFilterProbe accepts only a discardable direct scan joined on its
@@ -146,44 +156,74 @@ func pointRuntimeFilterProbe(join, probe *plan.Node) *plan.Expr {
 	return key
 }
 
-func (builder *QueryBuilder) pointRuntimeFilterBuild(nodeID int32, depth int) bool {
+// A small speculative key set is useful even when an equality on a non-unique
+// column has an unreliable selectivity estimate. This is an execution budget,
+// not a row-count estimate: larger actual key sets publish PASS.
+const pointRuntimeFilterKeyLimit int32 = 64
+
+func (builder *QueryBuilder) pointRuntimeFilterBuild(nodeID int32, depth int, indexProbe bool) int32 {
 	if depth >= 64 || nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
-		return false
+		return 0
 	}
 	node := builder.qry.Nodes[nodeID]
-	if node == nil || !deepRuntimeFilterOrdinaryNode(node) || len(node.RuntimeFilterProbeList) != 0 {
-		return false
+	if node == nil || !pointRuntimeFilterTreeNode(node) || (!indexProbe && len(node.RuntimeFilterProbeList) != 0) {
+		return 0
 	}
 	switch node.NodeType {
 	case plan.Node_PROJECT:
-		return len(node.RuntimeFilterBuildList) == 0 && builder.pointRuntimeFilterBuild(node.Children[0], depth+1)
+		if len(node.RuntimeFilterBuildList) == 0 {
+			return builder.pointRuntimeFilterBuild(node.Children[0], depth+1, false)
+		}
 	case plan.Node_JOIN:
+		if node.JoinType == plan.Node_INDEX {
+			probeID, buildID := node.Children[0], node.Children[1]
+			if probeID < 0 || int(probeID) >= len(builder.qry.Nodes) || buildID < 0 || int(buildID) >= len(builder.qry.Nodes) {
+				return 0
+			}
+			probe, build := builder.qry.Nodes[probeID], builder.qry.Nodes[buildID]
+			if probe == nil || probe.NodeType != plan.Node_TABLE_SCAN || build == nil ||
+				build.NodeType != plan.Node_TABLE_SCAN || !build.IndexScanInfo.IsIndexScan ||
+				len(probe.RuntimeFilterProbeList) != 1 || len(node.RuntimeFilterBuildList) != 1 {
+				return 0
+			}
+			probeSpec, buildSpec := probe.RuntimeFilterProbeList[0], node.RuntimeFilterBuildList[0]
+			if !ordinaryRuntimeFilterSpec(probeSpec) || !ordinaryRuntimeFilterSpec(buildSpec) ||
+				!builder.exactRuntimeFilterPairContractValid(probeSpec, buildSpec) {
+				return 0
+			}
+			return builder.pointRuntimeFilterBuild(probeID, depth+1, true)
+		}
 		probeID := node.Children[0]
 		if probeID < 0 || int(probeID) >= len(builder.qry.Nodes) ||
 			!builder.pointRuntimeFilterOwnedPair(node, builder.qry.Nodes[probeID]) {
-			return false
+			return 0
 		}
-		return builder.pointRuntimeFilterBuild(node.Children[1], depth+1)
+		return builder.pointRuntimeFilterBuild(node.Children[1], depth+1, false)
 	case plan.Node_TABLE_SCAN:
 		table := node.TableDef
 		if len(node.RuntimeFilterBuildList) != 0 || node.ObjRef == nil || len(node.BindingTags) != 1 ||
 			table.TableType != catalog.SystemOrdinaryRel || table.IsTemporary || table.IsDynamic ||
 			table.Partition != nil || features.IsPartitioned(table.FeatureFlag) || table.ClusterBy != nil {
-			return false
+			return 0
 		}
 		positions, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(table)
-		if !ok {
-			return false
-		}
-		for _, pos := range positions {
-			if !filterListHasConstEqualityOnCol(node.FilterList, node.BindingTags[0], pos) {
-				return false
+		if ok {
+			complete := true
+			for _, pos := range positions {
+				complete = complete && filterListHasConstEqualityOnCol(node.FilterList, node.BindingTags[0], pos)
+			}
+			if complete {
+				return 1
 			}
 		}
-		return true
-	default:
-		return false
+		for _, filter := range node.FilterList {
+			if pos, ok := constEqualityFilterColumn(filter, node.BindingTags[0]); ok &&
+				pos >= 0 && int(pos) < len(table.Cols) && table.Cols[pos] != nil {
+				return pointRuntimeFilterKeyLimit
+			}
+		}
 	}
+	return 0
 }
 
 func (builder *QueryBuilder) pointRuntimeFilterOwnedPair(join, probe *plan.Node) bool {

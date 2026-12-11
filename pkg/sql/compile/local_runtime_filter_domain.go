@@ -130,7 +130,12 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 			if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
 				rows = build.Stats.Outcnt
 			}
-			domain, peak := runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), maxSources, probes, maxProbeNDV)
+			domain, peak := runtimefilter.NewSizedLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)),
+				int64(math.Ceil(joinBuildDomainKeys(rows, maxProbeNDV))), maxSources, probes, maxProbeNDV)
+			if domain == nil || peak > runtimefilter.LocalDomainQueryCap-reserved {
+				// Without room for the headroom, size for the estimate.
+				domain, peak = runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), maxSources, probes, maxProbeNDV)
+			}
 			if domain == nil || peak > runtimefilter.LocalDomainQueryCap-reserved {
 				continue
 			}
@@ -278,4 +283,30 @@ func localDomainScanColumn(q *plan.Query, id int32, name string, typ int32) bool
 	return slices.ContainsFunc(q.Nodes[id].TableDef.Cols, func(col *plan.ColDef) bool {
 		return col != nil && col.Name == name && col.Typ.Id == typ
 	})
+}
+
+// joinBuildDomainHeadroom is how many times the planner's build estimate a
+// join-build domain's filter is sized for. The filter must be allocated before
+// the first key arrives, and a build estimate under a filter of default
+// selectivity can be an order of magnitude low: a filter sized for the
+// estimate then holds a few bits per key and passes most absent keys. At 8x
+// the filter keeps 10 bits per key up to eight times the estimate; it is
+// folded to the keys added when the build completes, and a filter that still
+// saturates is disabled then.
+const joinBuildDomainHeadroom = 8
+
+// joinBuildDomainHeadroomKeys bounds the headroom: it never grows a filter
+// past 4 MiB (10 bits per key), small enough to stay cache-resident while its
+// build fills it. Past that, filling and folding the larger filter costs more
+// than an accurate estimate gains from it; a filter sized for a larger
+// estimate keeps that size.
+const joinBuildDomainHeadroomKeys = (4 << 20) * 8 / 10
+
+// joinBuildDomainKeys returns the keys to size a join-build domain's filter
+// for: headroom over the estimated build rows, but no more than the domain
+// accepts, since it disables itself once its keys reach JoinBuildDomainMaxPass
+// of the probe NDV, nor past joinBuildDomainHeadroomKeys.
+func joinBuildDomainKeys(estimate, maxProbeNDV float64) float64 {
+	return max(estimate, min(estimate*joinBuildDomainHeadroom,
+		plan2.JoinBuildDomainMaxPass*maxProbeNDV, joinBuildDomainHeadroomKeys))
 }

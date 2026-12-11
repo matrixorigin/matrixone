@@ -566,7 +566,6 @@ func (rt *Routine) changeUserWithContext(ctx context.Context, data []byte) error
 	if err = protocol.authenticateUser(operationCtx, change.authResponse); err != nil {
 		return err
 	}
-	newSession.SetDatabaseName(change.database)
 	allowedPacketSize, err := newSession.GetSessionSysVar("max_allowed_packet")
 	if err != nil {
 		return err
@@ -837,6 +836,14 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	tenant := ses.GetTenantInfo()
 	if tenant == nil || resp == nil {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	// The target only replays the original handshake. Keep the current
+	// connection on this CN while its runtime option differs from that login.
+	if source := rt.protocol.Load(); source != nil {
+		if protocol, ok := source.value.(*MysqlProtocolImpl); ok && protocol.IsEstablished() &&
+			protocol.GetCapability()&CLIENT_MULTI_STATEMENTS != protocol.loginMultiStatements {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
 	}
 	principal := tenant.migrationPrincipal()
 	resp.Principal = &principal
@@ -1109,7 +1116,6 @@ func (rt *Routine) refreshSessionAuthWithContext(
 		return err
 	}
 	authString := append([]byte(nil), protocol.GetAuthString()...)
-	newSession.SetDatabaseName(req.Database)
 	allowedPacketSize, err := newSession.GetSessionSysVar("max_allowed_packet")
 	if err != nil {
 		return err
@@ -1163,7 +1169,7 @@ func (rt *Routine) resetSessionWithAdmission(
 	baseServiceID string,
 	resp *query.ResetSessionResponse,
 	waitForRequest bool,
-	preserveDatabase bool,
+	wireReset bool,
 ) error {
 	var operationCtx context.Context
 	var ok bool
@@ -1200,7 +1206,7 @@ func (rt *Routine) resetSessionWithAdmission(
 	// COM_RESET_CONNECTION contract preserves it across a session reset.
 	protocol := rt.getProtocol()
 	previousDB := protocol.GetStr(DBNAME)
-	if !preserveDatabase {
+	if !wireReset {
 		protocol.SetStr(DBNAME, "")
 	}
 
@@ -1230,6 +1236,15 @@ func (rt *Routine) resetSessionWithAdmission(
 	// some cleanups in the routine.
 	rt.killQuery(false, "")
 
+	if !wireReset {
+		// The cached physical connection will serve a new client whose login
+		// capabilities are part of the cache key.
+		if mysqlProtocol, ok := protocol.(*MysqlProtocolImpl); ok {
+			mysqlProtocol.m.Lock()
+			mysqlProtocol.capability = mysqlProtocol.capability&^CLIENT_MULTI_STATEMENTS | mysqlProtocol.loginMultiStatements
+			mysqlProtocol.m.Unlock()
+		}
+	}
 	// reset the new session in other instances.
 	protocol.Reset(newSession)
 	rt.setSession(newSession)

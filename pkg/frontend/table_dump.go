@@ -618,6 +618,8 @@ func validateTableDumpSchema(def *plan.TableDef) error {
 		return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with external or source tables")
 	case catalog.SystemViewRel:
 		return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with views")
+	case catalog.SystemGraphRel:
+		return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with property graphs")
 	case catalog.SystemSequenceRel:
 		return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with sequences")
 	case catalog.SystemTransientRel:

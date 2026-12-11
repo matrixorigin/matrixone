@@ -9575,6 +9575,50 @@ func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 		require.Equal(t, []string{lockedDatabaseSQL("d"), lockedTableSQL(tableName), grantSQL}, bh.executedSQLs)
 	})
 
+	// GRANT ... ON PROPERTY GRAPH is bound outside the privilege transaction.
+	// If the name has become an ordinary table by the time the relation is
+	// locked, the statement must not grant SELECT on that table's rows.
+	t.Run("property graph grant checks the kind of the locked relation", func(t *testing.T) {
+		level := tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "d", TabName: "t", PropertyGraph: true}
+		for kind, wantErr := range map[string]string{
+			catalog.SystemGraphRel:    "",
+			catalog.SystemOrdinaryRel: "unknown property graph d.t",
+			catalog.SystemViewRel:     "unknown property graph d.t",
+		} {
+			bh := &backgroundExecTest{}
+			bh.init()
+			bh.sql2result[lockedDatabaseSQL("d")] = newMrsForCheckDatabase([][]interface{}{{int64(11)}})
+			bh.sql2result[lockedTableSQL("t")] = newMrsForCheckDatabaseTable([][]interface{}{{int64(42)}})
+			bh.sql2result[grantRelationSQL] = newMrsForLockedGrantRelation(42, kind, "")
+			_, objID, err := checkPrivilegeObjectTypeAndPrivilegeLevelForGrant(ctx, ses, bh, tree.OBJECT_TYPE_TABLE, level)
+			if wantErr == "" {
+				require.NoError(t, err, kind)
+				require.Equal(t, int64(42), objID)
+			} else {
+				require.ErrorContains(t, err, wantErr, kind)
+			}
+			// The kind is read in the transaction that holds the lock.
+			require.Equal(t, []string{lockedDatabaseSQL("d"), lockedTableSQL("t"), grantRelationSQL, grantRelationSQL}, bh.executedSQLs, kind)
+
+			// REVOKE makes the same check on the relation it locked.
+			bh.executedSQLs = nil
+			err = requireLockedPropertyGraph(ctx, bh, "d", "t", 42)
+			if wantErr == "" {
+				require.NoError(t, err, kind)
+			} else {
+				require.ErrorContains(t, err, wantErr, kind)
+			}
+		}
+		// A plain table grant on the same relation is not a graph grant.
+		level.PropertyGraph = false
+		_, graph := propertyGraphLevelDatabase(ses, level)
+		require.False(t, graph)
+		level.PropertyGraph = true
+		database, graph := propertyGraphLevelDatabase(ses, level)
+		require.True(t, graph)
+		require.Equal(t, "d", database)
+	})
+
 	for _, testCase := range []struct {
 		name  string
 		level tree.PrivilegeLevel

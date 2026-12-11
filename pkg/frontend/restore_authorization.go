@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -130,10 +131,16 @@ func prepareRestoreOwnership(ctx context.Context, bh BackgroundExec, ts int64, s
 		}
 		key := restoreObjectName{row[0], row[1]}
 		if database != "" {
-			if _, ok := selected[key]; !ok {
+			// A database restore replays the database's property graphs. They
+			// are not among the logical objects, which hold data or a view
+			// definition, so they are selected here by kind.
+			_, ok := selected[key]
+			if !ok && (table != "" || row[4] != catalog.SystemGraphRel) {
 				continue
 			}
-			found[key] = struct{}{}
+			if ok {
+				found[key] = struct{}{}
+			}
 		} else if shouldSkipRestoreTableInBulk(&tableInfo{relKind: row[4]}) {
 			continue
 		}

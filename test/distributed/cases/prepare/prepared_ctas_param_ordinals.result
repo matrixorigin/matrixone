@@ -1,0 +1,41 @@
+drop database if exists issue_33953_ctas_params;
+create database issue_33953_ctas_params;
+use issue_33953_ctas_params;
+set @p1 = 11, @p2 = 22, @p3 = 33;
+prepare p_mid from 'create table t_mid as select a, c from (select cast(? as int) as a, cast(? as int) as b, cast(? as int) as c) s';
+execute p_mid using @p1, @p2, @p3;
+select * from t_mid;
+➤ a[4,32,0]  ¦  c[4,32,0]  𝄀
+11  ¦  33
+drop table t_mid;
+execute p_mid using @p1, @p2, @p3;
+select * from t_mid;
+➤ a[4,32,0]  ¦  c[4,32,0]  𝄀
+11  ¦  33
+drop table t_mid;
+set @q1 = 44, @q2 = 55, @q3 = 66;
+execute p_mid using @q1, @q2, @q3;
+select * from t_mid;
+➤ a[4,32,0]  ¦  c[4,32,0]  𝄀
+44  ¦  66
+prepare p_last from 'create table t_last as select a, b from (select cast(? as int) as a, cast(? as int) as b, cast(? as int) as c) s';
+execute p_last using @p1, @p2, @p3;
+select * from t_last;
+➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
+11  ¦  22
+prepare p_sub from 'create table t_sub as select a, c from (select cast(? as int) as a, (select cast(? as int)) as b, cast(? as int) as c) s';
+execute p_sub using @p1, @p2, @p3;
+select * from t_sub;
+➤ a[4,32,0]  ¦  c[4,32,0]  𝄀
+11  ¦  33
+prepare p_re from 'create table t_re as select cast(regexp_like(a, ''^ab'') as signed) as hit, c from (select cast(? as char) as a, cast(? as int) as b, cast(? as int) as c) s';
+set @s1 = 'abc', @s2 = 7, @s3 = 9;
+execute p_re using @s1, @s2, @s3;
+select * from t_re;
+➤ hit[-5,64,0]  ¦  c[4,32,0]  𝄀
+1  ¦  9
+deallocate prepare p_mid;
+deallocate prepare p_last;
+deallocate prepare p_sub;
+deallocate prepare p_re;
+drop database issue_33953_ctas_params;

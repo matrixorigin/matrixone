@@ -1,3 +1,9 @@
+-- timestamp text is read in the server's time zone and shown in this
+-- session's; use SYSTEM so it reads back as written. An earlier case file may
+-- have left another zone set on this connection.
+set @tvf_parse_jsonl_saved_tz = @@time_zone;
+set time_zone = 'SYSTEM';
+
 select * from parse_jsonl_data($$[1, 2, 3]
 ["foo", "bar", "zoo"]
 {"foo": 1, "bar": "zoo"}
@@ -95,3 +101,4 @@ $$, 's') t;
 select * from parse_jsonl_file('$resources/load_data/jsonline_array.jl') t;
 select * from parse_jsonl_file('$resources/load_data/jsonline_array.jl.gz') t;
 select * from parse_jsonl_file('$resources/load_data/jsonline_array.jl.bz2') t;
+set time_zone = @tvf_parse_jsonl_saved_tz;
