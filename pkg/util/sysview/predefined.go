@@ -392,6 +392,11 @@ var (
 		"FROM mo_catalog.mo_tables tbl LEFT JOIN mo_catalog.mo_user usr ON tbl.creator = usr.user_id " +
 		"WHERE tbl.account_id = current_account_id() and tbl.relkind = 'v' and tbl.reldatabase != 'information_schema'"
 
+	// IndexCollationExpr is shared with SHOW INDEX. Old index definitions
+	// have no key_part_order and retain the default ascending report.
+	IndexCollationExpr = "case when substring(json_unquote(json_extract(nullif(`idx`.`algo_params`, ''), '$." + catalog.IndexAlgoParamKeyPartOrder +
+		"')), `idx`.`ordinal_position`, 1) = 'D' then 'D' else 'A' end"
+
 	InformationSchemaStatisticsDDL = fmt.Sprintf("CREATE VIEW information_schema.`STATISTICS` AS "+
 		"select 'def' AS `TABLE_CATALOG`,"+
 		"`tbl`.`reldatabase` AS `TABLE_SCHEMA`,"+
@@ -401,7 +406,7 @@ var (
 		"`idx`.`name` AS `INDEX_NAME`,"+
 		"`idx`.`ordinal_position` AS `SEQ_IN_INDEX`,"+
 		"`idx`.`column_name` AS `COLUMN_NAME`,"+
-		"'A' AS `COLLATION`,"+
+		IndexCollationExpr+" AS `COLLATION`,"+
 		"0 AS `CARDINALITY`,"+
 		"NULL AS `SUB_PART`,"+
 		"NULL AS `PACKED`,"+

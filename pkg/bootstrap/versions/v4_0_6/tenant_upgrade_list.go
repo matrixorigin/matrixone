@@ -27,6 +27,22 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	ensureInformationSchemaCharacterSetsTable(),
 	populateInformationSchemaCharacterSets(),
 	upgradeColumnCharsetView(),
+	upgradeStatisticsCollationView(),
+}
+
+func upgradeStatisticsCollationView() versions.UpgradeEntry {
+	ddl := sysview.InformationSchemaStatisticsDDL
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "STATISTICS",
+		UpgType:   versions.MODIFY_VIEW,
+		PreSql:    "DROP VIEW IF EXISTS information_schema.STATISTICS;",
+		UpgSql:    ddl,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "statistics")
+			return exists && definition == ddl, err
+		},
+	}
 }
 
 func upgradeColumnCharsetView() versions.UpgradeEntry {

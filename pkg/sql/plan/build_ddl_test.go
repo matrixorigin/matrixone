@@ -1209,6 +1209,28 @@ func TestBuildIndexRejectsTextBlobPlainIndex(t *testing.T) {
 	runTestShouldError(mock, t, sqlerrs)
 }
 
+func TestBuildSecondaryIndexPersistsDeclaredKeyPartOrder(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	logicPlan, err := runOneStmt(mock, t, "CREATE TABLE index_order (id INT PRIMARY KEY, a VARCHAR(12), b INT, c INT, "+
+		"INDEX ordered (a(4) DESC, b ASC, c), UNIQUE INDEX ordered_unique (b ASC, c DESC), INDEX default_order (b))")
+	require.NoError(t, err)
+	indexes := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetIndexes()
+	require.Len(t, indexes, 3)
+	expected := map[string]string{"ordered": "DAA", "ordered_unique": "AD", "default_order": ""}
+	for _, idx := range indexes {
+		var order string
+		if idx.IndexAlgoParams != "" {
+			params, err := catalog.IndexParamsStringToMap(idx.IndexAlgoParams)
+			require.NoError(t, err)
+			order = params[catalog.IndexAlgoParamKeyPartOrder]
+		}
+		require.Equal(t, expected[idx.IndexName], order, idx.IndexName)
+		if idx.IndexName == "ordered" {
+			require.Equal(t, map[string]int{"a": 4}, catalog.IndexPrefixLengthsFromParams(idx.IndexAlgoParams))
+		}
+	}
+}
+
 func TestBuildRegularSecondaryIndexPersistsPrefixLengths(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	tests := []struct {

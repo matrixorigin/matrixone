@@ -343,12 +343,12 @@ insert into index09 values(1, '1980-12-17','Abby', 21);
 insert into index09 values(2, '1981-02-20','Bob', 22);
 show index from index09;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-index09    0    u1    1    col1    A    0    NULL    NULL                        YES    col1
+index09    0    u1    1    col1    D    0    NULL    NULL                    {"key_part_order":"D"}    YES    col1
 ALTER TABLE emp ADD UNIQUE INDEX idx1 (col1 ASC, col2 DESC);
 no such table test.emp
 show index from index09;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-index09    0    u1    1    col1    A    0    NULL    NULL                        YES    col1
+index09    0    u1    1    col1    D    0    NULL    NULL                    {"key_part_order":"D"}    YES    col1
 drop table index09;
 drop table if exists index10;
 CREATE TABLE index10(
@@ -363,14 +363,14 @@ insert into index10 values(1, '1980-12-17','Abby', 21);
 insert into index10 values(2, '1981-02-20','Bob', 22);
 show index from index10;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-index10    1    idx1    1    col1    A    0    NULL    NULL                        YES    col1
-index10    1    idx2    1    col2    A    0    NULL    NULL                        YES    col2
+index10    1    idx1    1    col1    D    0    NULL    NULL                    {"key_part_order":"D"}    YES    col1
+index10    1    idx2    1    col2    D    0    NULL    NULL                    {"key_part_order":"D"}    YES    col2
 ALTER TABLE emp ADD INDEX idx3 (col1 ASC, col2 DESC);
 no such table test.emp
 show index from index10;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-index10    1    idx1    1    col1    A    0    NULL    NULL                        YES    col1
-index10    1    idx2    1    col2    A    0    NULL    NULL                        YES    col2
+index10    1    idx1    1    col1    D    0    NULL    NULL                    {"key_part_order":"D"}    YES    col1
+index10    1    idx2    1    col2    D    0    NULL    NULL                    {"key_part_order":"D"}    YES    col2
 drop table index10;
 CREATE TABLE `t2` (
 `a` INT DEFAULT NULL
