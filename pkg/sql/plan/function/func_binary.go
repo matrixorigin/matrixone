@@ -8434,12 +8434,13 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 	// already O(1) and cannot amortize a full-list index, however many rows
 	// there are. Build only after enough real work and for rows that can reuse
 	// it. The member count needed to price that work is learned for free from
-	// a completed miss, or from a probe that runs only after an earlier row
-	// already paid a long scan - never on the first one, so an early hit in a
-	// huge list never reads the list's tail.
+	// a completed miss, or from a probe priced by bytes already visited in
+	// earlier rows. A few hits in a short prefix cannot pay for reading an
+	// arbitrarily long tail merely because they passed 1024 comparisons.
 	indexWorkThreshold := 1024
 	indexThresholdKnown := false
 	indexWork := 0
+	indexScanBytes := 0 // capped at the constant list's byte length
 	for row := uint64(0); row < uint64(length); row++ {
 		strBytes, null1 := needles.GetStrValue(row)
 		listBytes, null2 := lists.GetStrValue(row)
@@ -8481,20 +8482,23 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 			j := 0
 			noLaterNonNull := false
 			missedWholeList := false
+			scannedBytes := 0
 			for rest := listBytes; ; {
 				member, r, more := bytes.Cut(rest, commaSeparator)
+				if constantListEligible && !indexThresholdKnown {
+					scannedBytes = len(listBytes) - len(r)
+				}
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask {
 					// A long member scan must stay cancellable, exactly
 					// like the other extended scans in this package.
 					if err = proc.Ctx.Err(); err != nil {
 						return err
 					}
-					if constantListEligible && !indexThresholdKnown && indexWork >= indexWorkThreshold {
-						// Count actual members only once an earlier row already
-						// paid a long scan: that reuse evidence is what makes
-						// reading the whole list cheaper than the work a second
-						// long batch would otherwise repeat. Chunking bounds
-						// cancellation latency even for enormous lists.
+					if constantListEligible && !indexThresholdKnown && indexWork >= indexWorkThreshold &&
+						indexScanBytes >= len(listBytes) {
+						// Pricing the index itself reads the whole list. Admit that
+						// probe only after earlier lookups already visited at least
+						// as many bytes. Chunking bounds cancellation latency.
 						members := 1
 						for start := 0; start < len(listBytes); {
 							end := min(start+65536, len(listBytes))
@@ -8559,6 +8563,9 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				// setup is learned without reading anything new.
 				indexWorkThreshold = max(indexWorkThreshold, (j+1)*2)
 				indexThresholdKnown = true
+			}
+			if constantListEligible && !indexThresholdKnown {
+				indexScanBytes += min(scannedBytes, len(listBytes)-indexScanBytes)
 			}
 			if constantListEligible && indexWork < indexWorkThreshold {
 				indexWork += min(j, indexWorkThreshold-indexWork)

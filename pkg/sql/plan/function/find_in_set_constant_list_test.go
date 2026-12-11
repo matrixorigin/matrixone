@@ -142,9 +142,9 @@ func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
 		charset uint8
 		want    []uint64
 	}{
-		{"unicode", types.CharsetUTF8MB4UnicodeCI, []uint64{1501, 1501, 1501, 1501, 1501}},
-		{"general", text.Charset, []uint64{1501, 1501, 1501, 1501, 1501}},
-		{"legacy binary", types.CharsetLegacy, []uint64{1501, 1502, 1501, 1502, 1501}},
+		{"unicode", types.CharsetUTF8MB4UnicodeCI, []uint64{1501, 1501, 1501, 1501, 1501, 1501, 1501, 1501}},
+		{"general", text.Charset, []uint64{1501, 1501, 1501, 1501, 1501, 1501, 1501, 1501}},
+		{"legacy binary", types.CharsetLegacy, []uint64{1501, 1502, 1501, 1502, 1501, 1502, 1501, 1502}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listType := text
@@ -154,12 +154,13 @@ func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
 			proc.Ctx = probe
 			list := strings.Repeat("x,", 1500) + "A,a"
 			caseData := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(text, []string{"A", "a", "A", "a", "A"}, nil),
+				NewFunctionTestInput(text, []string{"A", "a", "A", "a", "A", "a", "A", "a"}, nil),
 				NewFunctionTestConstInput(listType, []string{list}, nil),
 			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
 			ok, info := caseData.RunAndFree()
 			require.True(t, ok, info)
-			require.Equal(t, 4, probe.checks, "expected streaming scans followed by index construction")
+			require.Equal(t, 5, probe.checks, "two near-end scans must pay for the whole-list size probe before indexing")
+			require.Less(t, probe.checks, len(tc.want), "later rows must reuse the index instead of scanning every row")
 		})
 	}
 }
@@ -178,8 +179,8 @@ func TestFindInSetBoundaryHitDoesNotReadListTail(t *testing.T) {
 	}{
 		{name: "first-row boundary hit never reads the tail", needles: []string{"target"},
 			want: []uint64{1025}, checks: 1},
-		{name: "member count probe waits for a prior row's long scan", needles: []string{"target", "target"},
-			want: []uint64{1025, 1025}, checks: 5},
+		{name: "two boundary hits never read the tail", needles: []string{"target", "target"},
+			want: []uint64{1025, 1025}, checks: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
@@ -191,9 +192,8 @@ func TestFindInSetBoundaryHitDoesNotReadListTail(t *testing.T) {
 			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
 			ok, info := caseData.RunAndFree()
 			require.True(t, ok, info)
-			// One check scans to the boundary hit. The deferred probe on the
-			// second row adds its checkpoint plus three 64KB chunk checks;
-			// the first row alone must never read past the member it needs.
+			// Each row needs one checkpoint. Repeated prefix hits do not
+			// justify reading the untouched tail to price an index.
 			require.Equal(t, tc.checks, probe.checks)
 		})
 	}
