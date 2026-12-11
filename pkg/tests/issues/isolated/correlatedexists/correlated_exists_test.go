@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
@@ -313,6 +314,43 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 			order by i.g limit 1 offset 1), -1) from outer_bool o order by o.id`, 11, -1, -1, 14)
 	})
 
+	t.Run("scalar-derived-null-limit", func(t *testing.T) {
+		const query = `select (select d.g from
+			(select i.g from inner_json i where i.k <=> o.k order by i.g limit ?) d)
+			from outer_bool o order by o.id`
+		planText, err := testutils.QueryText(ctx, conn, "explain verbose "+strings.Replace(query, "?", "1", 1))
+		require.NoError(t, err)
+		require.Contains(t, planText, "reducer=SCALAR")
+		stmt, err := conn.PrepareContext(ctx, query)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, stmt.Close()) }()
+		for _, tc := range []struct {
+			name string
+			arg  any
+			want []sql.NullInt64
+		}{
+			{"null page", nil, make([]sql.NullInt64, 4)},
+			{"first row", 1, []sql.NullInt64{
+				{Int64: 10, Valid: true}, {Int64: 20, Valid: true},
+				{Int64: 20, Valid: true}, {Int64: 10, Valid: true},
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rows, err := stmt.QueryContext(ctx, tc.arg)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, rows.Close()) }()
+				var got []sql.NullInt64
+				for rows.Next() {
+					var v sql.NullInt64
+					require.NoError(t, rows.Scan(&v))
+					got = append(got, v)
+				}
+				require.NoError(t, rows.Err())
+				require.Equal(t, tc.want, got)
+			})
+		}
+	})
+
 	t.Run("json-boolean-pagination-bounds", func(t *testing.T) {
 		const input = "i.g from inner_json i where i.k <=> o.k order by i.g "
 		const direct = "select " + input
@@ -320,10 +358,9 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 		const cte = "with matches as (select i.g from inner_json i where i.k <=> o.k and rand() >= 0) " +
 			"select g from matches order by g limit 1 offset 1"
 		type execution struct {
-			args         []any
-			want         []int
-			invalidBound bool
-			outOfRange   bool
+			args    []any
+			want    []int
+			errCode uint16
 		}
 		for _, consumer := range []struct {
 			name, query          string
@@ -335,6 +372,8 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 				[]int{1, 2, 3, 4}, nil, []int{2, 3}},
 			{"in", "select o.id from outer_bool o where 10 in (%s) order by o.id",
 				nil, []int{1, 4}, []int{1, 4}},
+			{"not-in", "select o.id from outer_bool o where 10 not in (%s) order by o.id",
+				[]int{1, 2, 3, 4}, []int{2, 3}, []int{2, 3}},
 			{"any", "select o.id from outer_bool o where 9 < any (%s) order by o.id",
 				nil, []int{1, 2, 3, 4}, []int{1, 4}},
 			{"all", "select o.id from outer_bool o where 19 > all (%s) order by o.id",
@@ -351,11 +390,14 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 
 				standalone := direct
 				standaloneSecond := consumer.second
+				var nullLimitErrCode uint16
 				if consumer.name == "scalar" {
 					// The fixture repeats g=10 for true. Make the unbounded
 					// scalar input single-row without dropping any keys.
 					standalone = "select distinct " + input
 					standaloneSecond = consumer.empty
+					// #28296 preserves the correlated scalar LIMIT error.
+					nullLimitErrCode = moerr.ErrInternal
 				}
 				for _, page := range []struct {
 					input, clause string
@@ -365,37 +407,40 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 						{args: []any{1}, want: consumer.second}, {args: []any{0}, want: consumer.empty},
 					}},
 					{direct, "limit 1 offset ?", []execution{
-						{args: []any{nil}, invalidBound: true}, {args: []any{1}, want: consumer.second},
+						{args: []any{nil}, want: consumer.first}, {args: []any{1}, want: consumer.second},
 						{args: []any{0}, want: consumer.first},
 					}},
 					{direct, "limit ?", []execution{
-						{args: []any{nil}, invalidBound: true}, {args: []any{1}, want: consumer.first},
+						{args: []any{nil}, want: consumer.empty, errCode: nullLimitErrCode}, {args: []any{1}, want: consumer.first},
 						{args: []any{0}, want: consumer.empty},
 					}},
 					{direct, "limit 0 offset ?", []execution{
-						{args: []any{1}, want: consumer.empty}, {args: []any{-1}, outOfRange: true},
+						{args: []any{1}, want: consumer.empty}, {args: []any{-1}, errCode: moerr.ER_DATA_OUT_OF_RANGE},
 					}},
 					{direct, "limit ? offset ?", []execution{
-						{args: []any{nil, nil}, invalidBound: true}, {args: []any{nil, 1}, invalidBound: true},
-						{args: []any{1, nil}, invalidBound: true}, {args: []any{1, 1}, want: consumer.second},
+						{args: []any{nil, nil}, want: consumer.empty, errCode: nullLimitErrCode},
+						{args: []any{nil, 1}, want: consumer.empty, errCode: nullLimitErrCode},
+						{args: []any{1, nil}, want: consumer.first}, {args: []any{1, 1}, want: consumer.second},
 					}},
 					{standalone, "offset ?", []execution{
-						{args: []any{nil}, invalidBound: true}, {args: []any{1}, want: standaloneSecond},
+						{args: []any{nil}, want: consumer.first}, {args: []any{1}, want: standaloneSecond},
 					}},
 				} {
 					query := fmt.Sprintf(consumer.query, page.input+page.clause)
 					runs := page.executions
 					if consumer.name == "exists" && page.clause == "limit ? offset ?" {
 						runs = append([]execution{
-							{args: []any{-1, nil}, outOfRange: true},
-							{args: []any{nil, -1}, outOfRange: true},
+							{args: []any{-1, nil}, errCode: moerr.ER_DATA_OUT_OF_RANGE},
+							{args: []any{nil, -1}, errCode: moerr.ER_DATA_OUT_OF_RANGE},
+							{args: []any{"18446744073709551616", nil}, errCode: moerr.ER_WRONG_ARGUMENTS},
+							{args: []any{nil, "18446744073709551616"}, errCode: moerr.ER_WRONG_ARGUMENTS},
 						}, runs...)
 					}
 					checkExecutions := func(t *testing.T, run func(*testing.T, []any) (*sql.Rows, error)) {
 						t.Helper()
 						for _, execution := range runs {
 							t.Run(fmt.Sprint(execution.args), func(t *testing.T) {
-								if execution.invalidBound || execution.outOfRange {
+								if execution.errCode != 0 {
 									rows, err := run(t, execution.args)
 									if err == nil {
 										defer func() { require.NoError(t, rows.Close()) }()
@@ -404,10 +449,11 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 									}
 									var mysqlErr *mysql.MySQLError
 									require.ErrorAs(t, err, &mysqlErr)
-									if execution.invalidBound {
+									require.Equal(t, execution.errCode, mysqlErr.Number)
+									switch execution.errCode {
+									case moerr.ErrInternal:
 										require.Equal(t, "internal error: invalid dependent limit bound", mysqlErr.Message)
-									} else {
-										require.Equal(t, uint16(1690), mysqlErr.Number)
+									case moerr.ER_DATA_OUT_OF_RANGE:
 										require.Equal(t, "22003", string(mysqlErr.SQLState[:]))
 									}
 									return

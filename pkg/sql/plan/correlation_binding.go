@@ -585,6 +585,9 @@ func compactCorrelationPlan(q *plan.Query) error {
 	return q.ValidateCorrelation()
 }
 
+// CorrelatedScalarResultLimit marks a result LIMIT below its output projection.
+const CorrelatedScalarResultLimit = "correlated-scalar-result-limit"
+
 // bindDependentSubquery closes one lexical boundary. A reference to the direct
 // parent becomes a caller column; a reference beyond it remains correlated in
 // the caller and is forwarded when that caller's boundary is closed. Binding
@@ -721,6 +724,16 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan
 	}
 	for _, r := range replacements {
 		r.target.Expr = &plan.Expr_Slot{Slot: &plan.CorrelationSlot{ProgramId: programID, Ordinal: r.ordinal}}
+	}
+	root := builder.qry.Nodes[program.RootNode]
+	if sub.Typ == plan.SubqueryRef_SCALAR && isTransparentSubqueryRoot(root) {
+		// Binding attaches pagination before adding the final output projection.
+		// Only that query block's child can own the scalar result page.
+		child := root.Children[0]
+		page := builder.qry.Nodes[child]
+		if builder.ctxByNode[child] == ctx && page.Limit != nil {
+			page.ExtraOptions = CorrelatedScalarResultLimit
+		}
 	}
 	spec.Programs = append(spec.Programs, program)
 	builder.qry.Correlation = spec

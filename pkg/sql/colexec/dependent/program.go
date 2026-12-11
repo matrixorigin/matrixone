@@ -440,6 +440,7 @@ func (e *Execution) Open(parent *process.Process, call *plan.DependentExpr, slot
 		return nil, err
 	}
 	r.existenceOnly = call.Reducer == plan.SubqueryRef_EXISTS || call.Reducer == plan.SubqueryRef_NOT_EXISTS
+	r.rejectNullLimit = call.Reducer == plan.SubqueryRef_SCALAR
 	if err = r.reserve(uint64(unsafe.Sizeof(invocation{})) + uint64(unsafe.Sizeof(batch.Batch{}))); err != nil {
 		_ = r.close(err)
 		child.CloseDependentProcess()
@@ -507,17 +508,21 @@ func (i *invocation) Close(cause error) error {
 
 type region struct {
 	existenceOnly bool
-	sources       []*sourceEdge
-	frontier      *sourceEdge
-	frontierStep  int32
-	execution     *Execution
-	template      *regionTemplate
-	proc          *process.Process
-	budget        *process.ExecutionResourceGeneration
-	cursors       []*cursor
-	charged       uint64
-	closed        bool
-	failure       error
+
+	// The scalar result LIMIT retains the NULL rejection from #28296.
+	rejectNullLimit bool
+
+	sources      []*sourceEdge
+	frontier     *sourceEdge
+	frontierStep int32
+	execution    *Execution
+	template     *regionTemplate
+	proc         *process.Process
+	budget       *process.ExecutionResourceGeneration
+	cursors      []*cursor
+	charged      uint64
+	closed       bool
+	failure      error
 }
 
 func (e *Execution) newRegion(proc *process.Process, id uint32) (*region, error) {
@@ -806,11 +811,20 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 					task, err := c.boundFrame.Task(c.boundPC)
 					return vm.ContinuationStep{Child: task}, err
 				}
-				if value.Length() != 1 || value.IsNull(0) || value.GetType().Oid != types.T_uint64 {
+				if value.Length() != 1 || value.GetType().Oid != types.T_uint64 {
 					return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "invalid dependent limit bound")
 				}
-				v := vector.GetFixedAtNoTypeCheck[uint64](value, 0)
-				if c.boundPC == c.template.limitIndex {
+				isLimit := c.boundPC == c.template.limitIndex
+				// Ordinary pagination treats a NULL bound as zero.
+				var v uint64
+				if !value.IsNull(0) {
+					v = vector.GetFixedAtNoTypeCheck[uint64](value, 0)
+				} else if isLimit && r.rejectNullLimit &&
+					(c.template.node.NodeId == r.template.root ||
+						c.template.node.ExtraOptions == plan2.CorrelatedScalarResultLimit) {
+					return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "invalid dependent limit bound")
+				}
+				if isLimit {
 					c.limit = v
 				} else {
 					c.offset = v
