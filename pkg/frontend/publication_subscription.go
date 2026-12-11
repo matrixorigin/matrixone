@@ -330,6 +330,8 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 
 	// Check if this is account level publication (DATABASE *)
 	isAccountLevel := dbName == pubsub.TableAll
+	var sourcePin publicationCatalogPin
+	defer sourcePin.close()
 
 	// For account level publication, skip database validation
 	if !isAccountLevel {
@@ -347,17 +349,15 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 			}
 		}
 		if replaySource == nil {
-			ctx, dbId, _, err = resolvePublicationDatabaseByName(ctx, bh, dbName, targetAccountIDs)
+			ctx, dbId, _, err = sourcePin.resolvePublicationDatabaseByName(ctx, bh, dbName, targetAccountIDs)
 		} else {
 			owner := replaySource.accountID
 			if accountId != owner && accountId != sysAccountID && (cp.AccountsSet.All || !publicationSourceOwnerAuthorized(accountId, owner, targetAccountIDs)) {
 				return publicationForeignSourceUnauthorizedError(ctx, accountId, owner, dbName)
 			}
-			release, acquireErr := acquirePublicationCatalog(ctx, bh, owner)
-			if acquireErr != nil {
-				return acquireErr
+			if err = sourcePin.hold(ctx, bh, owner); err != nil {
+				return err
 			}
-			defer release()
 			ctx = defines.AttachAccountId(ctx, owner)
 			dbId, _, err = getDbIdAndType(ctx, bh, dbName)
 			if err == nil && replaySource.unchangedDatabaseID != 0 && dbId != replaySource.unchangedDatabaseID {
@@ -407,6 +407,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 	}
 
+	sourcePin.close()
 	if err = inputNameIsInvalid(ctx, pubName, dbName); err != nil {
 		return
 	}
@@ -639,6 +640,8 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 	}
 	databaseCtx := ctx
 	var dbId uint64
+	var sourcePin publicationCatalogPin
+	defer sourcePin.close()
 	if dbName != pubsub.TableAll {
 		if _, ok := sysDatabases[dbName]; ok {
 			return moerr.NewInternalErrorf(ctx, "Unknown database name '%s', not support publishing system database", dbName)
@@ -646,7 +649,7 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 
 		if ap.DbName == "" {
 			var databaseAccountID uint32
-			if databaseAccountID, _, err = getDbAccountIdAndTypeById(ctx, bh, dbName, pub.DbId, pub.PubAccountId, pub.SubAccountsStr, pub.SourceAccountID); err != nil {
+			if databaseAccountID, _, err = sourcePin.resolvePublicationDatabaseByID(ctx, bh, dbName, pub.DbId, pub.PubAccountId, pub.SubAccountsStr, pub.SourceAccountID); err != nil {
 				return err
 			}
 			// The inherited source database keeps its physical owner; the
@@ -671,6 +674,11 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 			if !authorized {
 				return publicationForeignSourceUnauthorizedError(ctx, publisherAccountID, databaseAccountID, dbName)
 			}
+			if databaseAccountID != publisherAccountID {
+				if err = sourcePin.hold(ctx, bh, databaseAccountID); err != nil {
+					return err
+				}
+			}
 			dbId = pub.DbId
 			databaseCtx = defines.AttachAccountId(ctx, databaseAccountID)
 		} else {
@@ -681,7 +689,7 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 				}
 				slices.Sort(targetAccountIDs)
 			}
-			if databaseCtx, dbId, _, err = resolvePublicationDatabaseByName(ctx, bh, dbName, targetAccountIDs); err != nil {
+			if databaseCtx, dbId, _, err = sourcePin.resolvePublicationDatabaseByName(ctx, bh, dbName, targetAccountIDs); err != nil {
 				return err
 			}
 		}
@@ -740,6 +748,7 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	}
 
+	sourcePin.close()
 	sourceAssignment, err := publicationSourceAssignment(databaseCtx, bh, pub, dbName, dbId)
 	if err != nil {
 		return err
@@ -2702,7 +2711,7 @@ func publicationTargetsAdmitForeignSource(
 // The publisher's own database wins; only when it does not exist is the
 // database searched among the target accounts, and such a foreign source is
 // restricted by publicationSourceOwnerAuthorized.
-func resolvePublicationDatabaseByName(
+func (p *publicationCatalogPin) resolvePublicationDatabaseByName(
 	ctx context.Context,
 	bh BackgroundExec,
 	dbName string,
@@ -2723,12 +2732,10 @@ func resolvePublicationDatabaseByName(
 	}
 	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	for _, accountID := range targetAccountIDs {
-		var releaseTarget func()
-		if releaseTarget, err = acquirePublicationCatalog(ctx, bh, accountID); err != nil {
+		if err = p.hold(ctx, bh, accountID); err != nil {
 			return
 		}
 		row, err = publicationDatabaseRow(systemCtx, bh, dbName, accountID)
-		releaseTarget()
 		if err != nil {
 			return
 		}
@@ -2740,6 +2747,7 @@ func resolvePublicationDatabaseByName(
 			databaseCtx = defines.AttachAccountId(ctx, accountID)
 			break
 		}
+		p.close()
 	}
 	dbId, dbType, err = databaseIDAndType(ctx, row, dbName)
 	return
@@ -2750,6 +2758,32 @@ func acquirePublicationCatalog(ctx context.Context, bh BackgroundExec, accountID
 		return acquireAccountCatalog(ctx, back.backSes, accountID)
 	}
 	return func() {}, nil
+}
+
+// A publication operation probes one candidate at a time. Keep the matched
+// source subscribed across reconnects until the caller finishes validating it.
+type publicationCatalogPin struct {
+	accountID uint32
+	release   func()
+}
+
+func (p *publicationCatalogPin) hold(ctx context.Context, bh BackgroundExec, id uint32) error {
+	if p.release != nil && p.accountID == id {
+		return nil
+	}
+	p.close()
+	release, err := acquirePublicationCatalog(ctx, bh, id)
+	if err == nil {
+		p.release, p.accountID = release, id
+	}
+	return err
+}
+
+func (p *publicationCatalogPin) close() {
+	if p.release != nil {
+		p.release()
+		p.release = nil
+	}
 }
 
 // An empty result is a catalog miss; SQL and decoding errors must not be
@@ -2824,6 +2858,15 @@ func getDbAccountIdAndTypeById(
 	targetAccounts string,
 	sourceHint *uint32,
 ) (accountId uint32, dbType string, err error) {
+	var pin publicationCatalogPin
+	defer pin.close()
+	return pin.resolvePublicationDatabaseByID(ctx, bh, dbName, dbId, publisherID, targetAccounts, sourceHint)
+}
+
+func (p *publicationCatalogPin) resolvePublicationDatabaseByID(
+	ctx context.Context, bh BackgroundExec, dbName string, dbId uint64, publisherID uint32,
+	targetAccounts string, sourceHint *uint32,
+) (accountId uint32, dbType string, err error) {
 	if err = inputNameIsInvalid(ctx, dbName); err != nil {
 		return
 	}
@@ -2831,20 +2874,20 @@ func getDbAccountIdAndTypeById(
 	sql := fmt.Sprintf(getDbAccountIdAndTypByIdFormat, dbId, sanitizeSQLInput(dbName))
 	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	if sourceHint != nil {
-		release, err := acquirePublicationCatalog(ctx, bh, *sourceHint)
-		if err != nil {
+		if err := p.hold(ctx, bh, *sourceHint); err != nil {
 			return 0, "", err
 		}
-		defer release()
 	}
 	row, err := publicationCatalogRow(systemCtx, bh, sql)
 	lookupAfterActivation := func(id uint32) (ExecResult, error) {
-		releaseTarget, err := acquirePublicationCatalog(ctx, bh, id)
-		if err != nil {
+		if err := p.hold(ctx, bh, id); err != nil {
 			return nil, err
 		}
-		defer releaseTarget()
-		return publicationCatalogRow(systemCtx, bh, sql)
+		row, err := publicationCatalogRow(systemCtx, bh, sql)
+		if row == nil || err != nil {
+			p.close()
+		}
+		return row, err
 	}
 	if sourceHint == nil && err == nil && row == nil && publisherID != sysAccountID {
 		row, err = lookupAfterActivation(publisherID)
@@ -3352,15 +3395,15 @@ func getAccountIdAndStatusByName(ctx context.Context, bh BackgroundExec, pubAcco
 	return
 }
 
-func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
+func (p *publicationCatalogPin) checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
 	var subscriber string
 	if tenant := ses.GetTenantInfo(); tenant != nil {
 		subscriber = tenant.GetTenant()
 	}
-	return checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh)
+	return p.checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh)
 }
 
-func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscriber, subName, pubAccountName, pubName string, bh BackgroundExec) (subMeta *plan.SubscriptionMeta, err error) {
+func (p *publicationCatalogPin) checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscriber, subName, pubAccountName, pubName string, bh BackgroundExec) (subMeta *plan.SubscriptionMeta, err error) {
 	start := time.Now()
 	defer func() {
 		v2.CheckSubValidDurationHistogram.Observe(time.Since(start).Seconds())
@@ -3420,7 +3463,7 @@ func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscribe
 			defer releaseTarget()
 		}
 		// A hint selects the catalog to activate, not the database or its grants.
-		sourceAccountID, _, dbErr := getDbAccountIdAndTypeById(newCtx, bh, pubInfo.DbName, pubInfo.DbId, uint32(accId), pubInfo.SubAccountsStr, pubInfo.SourceAccountID)
+		sourceAccountID, _, dbErr := p.resolvePublicationDatabaseByID(newCtx, bh, pubInfo.DbName, pubInfo.DbId, uint32(accId), pubInfo.SubAccountsStr, pubInfo.SourceAccountID)
 		if dbErr != nil {
 			err = dbErr
 			return
@@ -3462,7 +3505,9 @@ func checkSubscriptionValidForCreate(
 	subName, pubAccountName, pubName string,
 	bh BackgroundExec,
 ) (subMeta *plan.SubscriptionMeta, err error) {
-	subMeta, err = checkSubscriptionValidCommon(ctx, ses, subName, pubAccountName, pubName, bh)
+	var pin publicationCatalogPin
+	defer pin.close()
+	subMeta, err = pin.checkSubscriptionValidCommon(ctx, ses, subName, pubAccountName, pubName, bh)
 	if err != nil || subMeta == nil {
 		return
 	}
@@ -3481,6 +3526,13 @@ func checkSubscriptionValidForCreate(
 	// The common admission check already verified membership, physical
 	// database identity and authority. Validate table scope in that account.
 	sourceAccountID := uint32(subMeta.AccountId)
+	if sourceAccountID != subscriberAccountID {
+		// A legacy row without an owner hint can already be visible before
+		// the lookup has pinned its physical owner.
+		if err = pin.hold(ctx, bh, sourceAccountID); err != nil {
+			return
+		}
+	}
 	var lowerCaseTableNames int64
 	if lowerCaseTableNames, err = publicationSessionLowerCaseTableNames(ctx, ses); err != nil {
 		return
@@ -3605,6 +3657,8 @@ func checkSubscriptionValid(ctx context.Context, ses FeSession, dbName string, b
 // The data namespace supplies the alias and subscriber identity; the caller
 // still controls whether a cross-account snapshot can be accessed.
 func checkBoundSubscription(ctx context.Context, ses FeSession, sub *pubsub.SubInfo, authority BackgroundExec) (*plan.SubscriptionMeta, error) {
+	var pin publicationCatalogPin
+	defer pin.close()
 	subscriberID := uint32(sub.SubAccountId)
 	if tenant := ses.GetTenantInfo(); tenant != nil && subscriberID != tenant.GetTenantID() {
 		if !tenant.IsSysTenant() || !tenant.IsAdminRole() {
@@ -3614,9 +3668,9 @@ func checkBoundSubscription(ctx context.Context, ses FeSession, sub *pubsub.SubI
 		if err != nil {
 			return nil, err
 		}
-		return checkPublicationForSubscriber(ctx, ses, subscriber, sub.SubName, sub.PubAccountName, sub.PubName, authority)
+		return pin.checkPublicationForSubscriber(ctx, ses, subscriber, sub.SubName, sub.PubAccountName, sub.PubName, authority)
 	}
-	return checkSubscriptionValidCommon(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, authority)
+	return pin.checkSubscriptionValidCommon(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, authority)
 }
 
 func isDbPublishing(ctx context.Context, dbName string, ses FeSession) (ok bool, err error) {
