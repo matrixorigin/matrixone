@@ -271,6 +271,26 @@ func TestFitLocalDomainsFallsBackToTheEstimate(t *testing.T) {
 
 	_, ok = fitLocalDomains(estimate.peak+scan.peak-1, build, scan)
 	require.False(t, ok, "not even the estimate fits")
+
+	// A join-build domain that takes a target from a scan domain reserves
+	// after every other domain. It keeps that place at the smaller size: with
+	// it lost, the domains get no shared admission and a build that starts
+	// first can take the memory a domain admitted before it needs.
+	target := &plan.LocalRuntimeFilterTarget{ScanNodeId: 0, ColumnName: "k"}
+	moved := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: 2, Targets: []*plan.LocalRuntimeFilterTarget{target}}
+	parts := splitLocalDomain(&plan.LocalRuntimeFilterDomain{SourceScanNodeId: 1, Targets: []*plan.LocalRuntimeFilterTarget{target}},
+		[]*plan.LocalRuntimeFilterDomain{moved}, func(*plan.LocalRuntimeFilterDomain) localDomainAdmission { return build })
+	require.Len(t, parts, 1, "the scan domain keeps no target of its own")
+	require.True(t, parts[0].preferred)
+	got, ok = fitLocalDomains(build.peak, parts[0])
+	require.True(t, ok)
+	require.Same(t, build.domain, got[0].domain)
+	require.True(t, got[0].preferred)
+	got, ok = fitLocalDomains(build.peak+scan.peak-1, parts[0], scan)
+	require.True(t, ok)
+	require.Same(t, estimate.domain, got[0].domain, "only the estimate fits")
+	require.True(t, got[0].preferred, "the smaller filter keeps the build domain's place")
+	require.False(t, got[1].preferred, "a scan domain stays in the baseline")
 	_, ok = fitLocalDomains(scan.peak-1, scan)
 	require.False(t, ok, "a scan domain has no smaller size")
 	_, ok = fitLocalDomains(math.MaxUint64/2, build, localDomainAdmission{})

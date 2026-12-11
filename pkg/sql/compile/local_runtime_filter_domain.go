@@ -301,7 +301,10 @@ func fitLocalDomains(room uint64, admissions ...localDomainAdmission) ([]localDo
 	for i, a := range admissions {
 		smaller[i] = a
 		if a.estimate != nil {
+			// The smaller filter is the same domain's: it keeps its place in
+			// the admission order.
 			smaller[i], resized = *a.estimate, true
+			smaller[i].preferred = a.preferred
 		}
 	}
 	if resized && fits(smaller) {
