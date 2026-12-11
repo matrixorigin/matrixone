@@ -150,17 +150,17 @@ func TestNewObjectWriter(t *testing.T) {
 			"fixed vectors keep their O(1) checked zero-copy decode")
 	}
 
-	obj, err := DecodeCached(vec1.Entries[0].CachedData)
+	obj, err := DecodeCached(vec1.Entries[0].CachedData, nil)
 	assert.Nil(t, err)
 	vector1 := obj.(*vector.Vector)
 	assert.Equal(t, int8(3), vector.MustFixedColWithTypeCheck[int8](vector1)[3])
 
-	obj, err = DecodeCached(vec1.Entries[1].CachedData)
+	obj, err = DecodeCached(vec1.Entries[1].CachedData, nil)
 	assert.Nil(t, err)
 	vector2 := obj.(*vector.Vector)
 	assert.Equal(t, int32(3), vector.MustFixedColWithTypeCheck[int32](vector2)[3])
 
-	obj, err = DecodeCached(vec1.Entries[2].CachedData)
+	obj, err = DecodeCached(vec1.Entries[2].CachedData, nil)
 	assert.Nil(t, err)
 	vector3 := obj.(*vector.Vector)
 	assert.Equal(t, int64(3), vector.GetFixedAtWithTypeCheck[int64](vector3, 3))
@@ -194,17 +194,17 @@ func TestNewObjectWriter(t *testing.T) {
 			"fixed vectors keep their O(1) checked zero-copy decode")
 	}
 
-	obj, err = DecodeCached(vec2.Entries[0].CachedData)
+	obj, err = DecodeCached(vec2.Entries[0].CachedData, nil)
 	assert.Nil(t, err)
 	vector1 = obj.(*vector.Vector)
 	assert.Equal(t, int8(3), vector.MustFixedColWithTypeCheck[int8](vector1)[3])
 
-	obj, err = DecodeCached(vec2.Entries[1].CachedData)
+	obj, err = DecodeCached(vec2.Entries[1].CachedData, nil)
 	assert.Nil(t, err)
 	vector2 = obj.(*vector.Vector)
 	assert.Equal(t, int32(3), vector.MustFixedColWithTypeCheck[int32](vector2)[3])
 
-	obj, err = DecodeCached(vec2.Entries[2].CachedData)
+	obj, err = DecodeCached(vec2.Entries[2].CachedData, nil)
 	assert.Nil(t, err)
 	vector3 = obj.(*vector.Vector)
 	assert.Equal(t, int64(3), vector.GetFixedAtWithTypeCheck[int64](vector3, 3))

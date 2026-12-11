@@ -307,6 +307,9 @@ func getProjectionByLastNodeIfAvailable(builder *QueryBuilder, lastNodeID int32)
 }
 
 func checkTableType(ctx context.Context, tableDef *TableDef, op string) error {
+	if IsPropertyGraph(tableDef) {
+		return propertyGraphNotTable(ctx, tableDef.DbName, tableDef.Name)
+	}
 	if tableDef.TableType == catalog.SystemSourceRel {
 		return moerr.NewInvalidInput(ctx, "cannot insert/update/delete from source")
 	} else if tableDef.TableType == catalog.SystemExternalRel {
@@ -1041,17 +1044,8 @@ func checkNotNull(ctx context.Context, expr *Expr, tableDef *TableDef, col *ColD
 		return nil
 	}
 	if col.Default != nil && !col.Default.NullAbility {
-		return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+		return moerr.NewBadNullError(ctx, col.Name)
 	}
-
-	// if col.NotNull {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
-	// }
-
-	// if (col.Primary && !col.Typ.AutoIncr) ||
-	// 	(col.Default != nil && !col.Default.NullAbility) {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
-	// }
 
 	return nil
 }

@@ -152,7 +152,7 @@ func readColumnsData(
 	name := location.Name().UnsafeString()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
 	ioVectors, err = objectio.ReadOneBlock(
-		ctx, &dataMeta, name, location.ID(), readColumns, readTypes, m, fs, policy,
+		ctx, &dataMeta, name, location.ID(), readColumns, readTypes, m, fs, policy, objectio.ShareInFlightArray,
 	)
 	if err != nil {
 		return ioVectors, false, err
@@ -316,10 +316,11 @@ func loadColumnsDataInto(
 		if err = objectio.MustVectorToCached(
 			&commits,
 			ioVectors.Entries[len(columns)].CachedData,
+			m,
 		); err != nil {
 			return
 		}
-		defer commits.Free(nil)
+		defer commits.Free(m)
 		if commits.GetType().Oid != types.T_TS || commits.IsConstNull() {
 			err = moerr.NewInvalidInputNoCtx("object commit-ts column is unavailable")
 			return
@@ -328,10 +329,11 @@ func loadColumnsDataInto(
 		if err = objectio.MustVectorToCached(
 			&aborts,
 			ioVectors.Entries[len(columns)+1].CachedData,
+			m,
 		); err != nil {
 			return
 		}
-		defer aborts.Free(nil)
+		defer aborts.Free(m)
 		hasAborts := !aborts.IsConstNull()
 		if hasAborts && (aborts.GetType().Oid != types.T_bool || aborts.Length() != commits.Length()) {
 			err = moerr.NewInvalidInputNoCtx("object abort column is unavailable")
@@ -696,23 +698,32 @@ func LoadColumnsData2(
 		return
 	}
 	vectors = make([]*vector.Vector, len(cols))
+	// A DICT column is bound against the vector pool's mpool; dicts are
+	// freed with it once the zero-copy vectors are done.
+	m := objectio.DictPool()
+	if vPool != nil {
+		m = vPool.GetMPool()
+	}
+	var dicts []*vector.Vector
 	defer func() {
 		if needCopy || err != nil {
 			// needCopy: caller owns copied vectors; IOVector can be freed now.
 			// err != nil: clean up IOVector internally so callers don't have
 			// to call release on error paths.
+			freeCachedDicts(dicts, m)
 			objectio.ReleaseIOVector(&ioVectors)
 			return
 		}
 		// needCopy=false, success: caller must call release to free IOVector
 		// after it is done with the zero-copy vectors.
 		release = func() {
+			freeCachedDicts(dicts, m)
 			objectio.ReleaseIOVector(&ioVectors)
 		}
 	}()
 	var obj any
 	for i := range cols {
-		obj, err = objectio.DecodeCached(ioVectors.Entries[i].CachedData)
+		obj, err = objectio.DecodeCached(ioVectors.Entries[i].CachedData, m)
 		if err != nil {
 			for _, col := range vectors {
 				if col != nil {
@@ -723,6 +734,7 @@ func LoadColumnsData2(
 			return
 		}
 
+		dicts = appendCachedDict(dicts, obj.(*vector.Vector))
 		var vec *vector.Vector
 		if needCopy {
 			if vec, err = vPool.Clone(obj.(*vector.Vector)); err != nil {
@@ -890,9 +902,9 @@ func withColumnsDataInto(ctx context.Context, columns []uint16, typs []types.Typ
 		return consume(inputs, marked)
 	}
 	if fixed {
-		err = scope.WithFixed(ioVector.Entries, destinations, consumeInputs)
+		err = scope.WithFixed(ioVector.Entries, destinations, m, consumeInputs)
 	} else {
-		err = scope.With(ioVector.Entries, destinations, consumeInputs)
+		err = scope.With(ioVector.Entries, destinations, m, consumeInputs)
 	}
 	return hit, err
 }

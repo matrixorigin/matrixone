@@ -326,19 +326,7 @@ func (r *planReader) prepareSearch(prepareOnly bool) error {
 		return moerr.NewInvalidInputNoCtxf("IVF source primary key %q not found", pkName)
 	}
 	if r.generation == nil && r.ownedMembership == nil && r.req.HasMembershipFilter {
-		if !types.MembershipKeyTypeCompatible(r.req.MembershipFilter.Type().Oid, types.T(r.spec.SourceTableDef.Cols[pkPos].Typ.Id)) {
-			return moerr.NewInvalidInputNoCtx("IVF membership key type does not match primary key")
-		}
-		if docfilter.SupportsBitset(r.req.MembershipFilter.Type()) {
-			admission := docfilter.AdmissionForService(r.proc.GetService())
-			var data []byte
-			data, err = docfilter.BuildKeysWithMemoryAdmission(r.proc.Ctx, r.req.MembershipFilter, admission)
-			if err == nil {
-				r.ownedMembership, err = docfilter.NewWithMemoryAdmission(data, admission)
-			}
-		} else {
-			r.ownedMembership, err = docfilter.NewExactKeys(r.proc.Ctx, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ), docfilter.AdmissionForService(r.proc.GetService()))
-		}
+		r.ownedMembership, err = newPlanMembership(r.proc, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ))
 		if err != nil {
 			return err
 		}
@@ -557,6 +545,19 @@ func searchPlanReader[T types.RealNumbers](
 		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
+	var selection *vectorindex.IvfFilterSelection
+	if r.opts.Select && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
+		(r.generation == nil || r.generation.parallelism == 1) {
+		selection = &vectorindex.IvfFilterSelection{
+			ExtendLists:     r.opts.ExtendLists,
+			CandidateFactor: uint64(max(r.opts.CandidateFactor, 1)),
+			DecideExact:     r.opts.DecideExact,
+			ExactRows:       uint64(max(r.opts.ExactRows, 0)),
+			ExactBlocks:     max(r.opts.ExactBlocks, 0),
+			MaxLists:        iterativeListCap(r.req, stats),
+		}
+		defer selection.Release()
+	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
 	r.includeNulls = make(map[string][]bool, len(r.spec.IncludedColumns))
 	for _, name := range r.spec.IncludedColumns {
@@ -577,6 +578,7 @@ func searchPlanReader[T types.RealNumbers](
 			SearchRoundLimit:        uint(round.ITopK),
 			SearchCursor:            cursor,
 			IvfRoutePrepared:        r.generation != nil,
+			FilterSelection:         selection,
 		}
 		keys, distances, err := cache.Cache.Search(sqlproc, key, algo, query, rt)
 		if err != nil {
@@ -586,7 +588,10 @@ func searchPlanReader[T types.RealNumbers](
 		if !ok {
 			return moerr.NewInternalErrorNoCtx("ivfflat keys are not []any")
 		}
-		r.recordSearchRoundDiagnostic(cursor, firstRoundLimit, limit, len(keySlice))
+		if selection != nil && selection.Counted {
+			stats.Members = selection.Count
+		}
+		r.recordSearchRoundDiagnostic(cursor, firstRoundLimit, limit, len(keySlice), selection)
 		r.keys = append(r.keys, keySlice...)
 		r.distances = append(r.distances, distances...)
 		for _, name := range r.spec.IncludedColumns {
@@ -611,10 +616,10 @@ func searchPlanReader[T types.RealNumbers](
 }
 
 // widensMembership reports whether the membership search of r widens: a membership
-// filter on the only reader of the search, neither one partition of it nor one of the
+// filter on the only reader of the search or of its CN's partition, not one of several
 // local readers of a generation.
 func (r *planReader) widensMembership() bool {
-	if !r.req.HasMembershipFilter || r.req.Identity.PartitionCount > 1 {
+	if !r.req.HasMembershipFilter {
 		return false
 	}
 	return r.generation == nil || r.generation.parallelism == 1
@@ -639,6 +644,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 	configuredRoundLimit uint,
 	resultLimit uint,
 	outputRows int,
+	selection *vectorindex.IvfFilterSelection,
 ) {
 	if r == nil || !r.recordExplainDiagnostics || cursor == nil ||
 		cursor.Round == 0 || cursor.CurrentBucketCount == 0 {
@@ -658,16 +664,26 @@ func (r *planReader) recordSearchRoundDiagnostic(
 		}
 		rows = generation.outputRows.Load()
 	}
+	diagnostic := vectorindex.IvfSearchRoundDiagnostic{
+		Round:        uint64(cursor.Round),
+		BucketOffset: uint64(cursor.NextBucketOffset),
+		BucketCount:  uint64(cursor.CurrentBucketCount),
+		RowLimit:     uint64(rowLimit),
+		OutputRows:   rows,
+		Exhausted:    cursor.Exhausted,
+		Partitioned:  r.req.Identity.PartitionCount > 1,
+	}
+	if selection != nil && selection.DecideExact && selection.Counted && cursor.Round == 1 {
+		diagnostic.AutoCounted = true
+		diagnostic.AutoCount = selection.Count
+		if selection.Exact {
+			diagnostic.AutoExact = 1
+		} else {
+			diagnostic.AutoIndex = 1
+		}
+	}
 	r.explainDiagnostics = append(r.explainDiagnostics,
-		vectorindex.EncodeIvfSearchRoundDiagnostic(vectorindex.IvfSearchRoundDiagnostic{
-			Round:        uint64(cursor.Round),
-			BucketOffset: uint64(cursor.NextBucketOffset),
-			BucketCount:  uint64(cursor.CurrentBucketCount),
-			RowLimit:     uint64(rowLimit),
-			OutputRows:   rows,
-			Exhausted:    cursor.Exhausted,
-			Partitioned:  r.req.Identity.PartitionCount > 1,
-		}))
+		vectorindex.EncodeIvfSearchRoundDiagnostic(diagnostic))
 }
 
 // advancePlanCursor moves cursor past the lists it probed to the next lists, or marks
@@ -746,14 +762,14 @@ type relationScanner struct {
 
 var _ sqlexec.RelationScanExecutor = (*relationScanner)(nil)
 
-func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res executor.Result, err error) {
-	res = executor.NewResult(s.proc.Mp())
-	if req.FilterHint.BF != nil {
-		defer req.FilterHint.BF.Free()
-	}
+// openRelation opens table of schema in the scan's transaction, with policy added to the
+// read policy of the scan's context.
+func (s *relationScanner) openRelation(policy fileservice.Policy, schema, table string) (
+	context.Context, client.TxnOperator, engine.Relation, *plan.TableDef, error,
+) {
 	ctx := s.proc.Ctx
-	if req.ReadPolicy != 0 {
-		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|req.ReadPolicy)
+	if policy != 0 {
+		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|policy)
 	}
 	if s.accountID != nil {
 		ctx = defines.AttachAccountId(ctx, *s.accountID)
@@ -769,16 +785,27 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 		}
 		txn = s.snapshotTxn
 	}
-	db, err := s.proc.GetSessionInfo().StorageEngine.Database(ctx, req.Schema, txn)
+	db, err := s.proc.GetSessionInfo().StorageEngine.Database(ctx, schema, txn)
 	if err != nil {
-		return res, err
+		return nil, nil, nil, nil, err
 	}
-	rel, err := db.Relation(ctx, req.Table, s.proc)
+	rel, err := db.Relation(ctx, table, s.proc)
 	if err != nil {
-		return res, err
+		return nil, nil, nil, nil, err
 	}
 	rel = engine.NewRelationHandle(rel)
-	tableDef := rel.GetTableDef(ctx)
+	return ctx, txn, rel, rel.GetTableDef(ctx), nil
+}
+
+func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res executor.Result, err error) {
+	res = executor.NewResult(s.proc.Mp())
+	if req.FilterHint.BF != nil {
+		defer req.FilterHint.BF.Free()
+	}
+	ctx, _, rel, tableDef, err := s.openRelation(req.ReadPolicy, req.Schema, req.Table)
+	if err != nil {
+		return res, err
+	}
 	if tableDef == nil {
 		return res, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", req.Schema, req.Table)
 	}

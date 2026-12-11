@@ -2851,7 +2851,7 @@ function prioritize_slow_embed_batches(){
     local pattern root
     local -a first=() rest=()
     for pattern in "${race_patterns[@]}"; do
-        for root in TestPublicationAccountLockScopes TestDataBranchDiffAcrossCheckpointGCAndRestart \
+        for root in TestCloneCommitMutationMatrixAcrossCNs TestPublicationAccountLockScopes TestDataBranchDiffAcrossCheckpointGCAndRestart \
             TestCDCTargetGenerationContractsOnMO TestCDCSourceGenerationGuardAcrossCN \
             TestSnapshotDatabasePublicationReplayBoundaries TestDropAccountConcurrentPublicationGrant; do
             if [[ "${root}" =~ ${pattern} ]]; then
@@ -2871,7 +2871,7 @@ function run_race_test_batches_impl(){
     local directory import_path test_file deadline=0 status=0 index effective_go_flags
     local remaining fallback_timeout
     local -a shard_patterns=() shard_counts=()
-    local test_count=0
+    local test_count=0 profiled_count=0
     local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=()
     # Preparation may finish without batch JSON (ordinary fallback or timeout).
     # Establish report ownership now; the dispatcher replaces it with partials
@@ -2919,18 +2919,46 @@ function run_race_test_batches_impl(){
         deadline=$(( $(date +%s) + 10#${UT_TIMEOUT} * 60 ))
         run_race_inventory_with_deadline "${directory}" "${binary}" "${inventory}" "${deadline}" || status=$?
     fi
-    local partition_layout=contiguous
+    local partition_layout=contiguous fallback_layout=contiguous isolated_root="" partition_profile=""
     if (( status == 0 && 10#${parallel} > 1 )); then
         partition_layout=roundrobin
         if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration &&
             "${batches}" == 4 && "${parallel}" == 4 ]]; then
             partition_layout=cost-roundrobin
         fi
+        fallback_layout=${partition_layout}
+        if [[ -n "${UT_RACE_COST_PROFILE:-}" && -f "${UT_RACE_COST_PROFILE}" && -r "${UT_RACE_COST_PROFILE}" ]]; then
+            case "${package}" in
+                github.com/matrixorigin/matrixone/pkg/tests/issues|\
+                github.com/matrixorigin/matrixone/pkg/embed|\
+                github.com/matrixorigin/matrixone/pkg/tests/dml|\
+                github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
+                github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
+                    partition_layout=cost-lpt
+                    partition_profile=${UT_RACE_COST_PROFILE}
+                    ;;
+            esac
+        fi
+        if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
+            "${batches}" == 8 && "${parallel}" == 4 ]]; then
+            # CI 48255424010: the clone matrix alone took 24.27m in a
+            # 30.29m batch. Do not queue other roots before/after it.
+            isolated_root=TestCloneCommitMutationMatrixAcrossCNs
+        fi
     fi
     if (( status == 0 )); then
-        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" || status=$?
+        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" "${isolated_root}" "${package}" "${partition_profile}" || status=$?
     fi
     if batched_race_cancel_requested; then status=125; fi
+    if (( status != 0 && status != 125 )) && [[ "${partition_layout}" == cost-lpt ]]; then
+        # Profile errors should not turn a bounded batched run into a slow
+        # single-process run. Discovery is checked again by the fallback.
+        logger "WRN" "${package} cost profile unavailable or invalid; use ${fallback_layout} batches" >&2
+        partition_layout=${fallback_layout}
+        status=0
+        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" "${isolated_root}" || status=$?
+        if batched_race_cancel_requested; then status=125; fi
+    fi
     if (( status == 124 || status == 125 )); then
         if (( status == 124 )); then
             logger "ERR" "${package} batching discovery exhausted its shared timeout; refusing an unbounded fallback" >&2
@@ -2982,7 +3010,11 @@ function run_race_test_batches_impl(){
         local GOMAXPROCS=${child_go_budget}
         export GOMAXPROCS
     fi
-    logger "INF" "Run ${batches} ${package} batches with bounded parallelism ${parallel} and ${partition_layout} partition" >&2
+    local profile_summary=""
+    if [[ "${partition_layout}" == cost-lpt ]]; then
+        profile_summary=", profiled=${profiled_count}/${test_count}"
+    fi
+    logger "INF" "Run ${batches} ${package} batches with bounded parallelism ${parallel} and ${partition_layout} partition (roots=${test_count}, partition_counts=${shard_counts[*]} before priority ordering${profile_summary})" >&2
     if batched_race_cancel_requested; then return 125; fi
     status=0
     MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${parallel}" \

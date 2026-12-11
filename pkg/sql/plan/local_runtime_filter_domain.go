@@ -103,14 +103,14 @@ func (p *localDomainProof) output(nodeID, pos int32, depth int) (localDomainColu
 	return column, ok && column.typ == e.Typ.Id
 }
 
-func newLocalDomainProof(q *planpb.Query) *localDomainProof {
-	if q == nil || len(q.Steps) != 1 || len(q.SelectLockReferences) != 0 {
+func newLocalDomainProof(q *planpb.Query, root int32) *localDomainProof {
+	if q == nil || len(q.SelectLockReferences) != 0 {
 		return nil
 	}
 	if !slices.ContainsFunc(q.Nodes, func(n *planpb.Node) bool { return n != nil && n.NodeType == planpb.Node_JOIN }) {
 		return nil
 	}
-	tree := newDeepRuntimeFilterTree(q, q.Steps[0])
+	tree := newDeepRuntimeFilterTree(q, root)
 	if tree == nil {
 		return nil
 	}
@@ -252,7 +252,37 @@ func localDomainSourcePredicate(expr *planpb.Expr) bool {
 // lineage. ndv supplies the planner's existing per-column statistics; nil is
 // used only to revalidate semantic eligibility during physical compilation.
 func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
-	p := newLocalDomainProof(q)
+	if q == nil {
+		return nil
+	}
+	// Each step's tree is proved on its own; see runtimeFilterTreeRoot.
+	var domains []*planpb.LocalRuntimeFilterDomain
+	for _, step := range q.Steps {
+		domains = append(domains, localRuntimeFilterDomainsInStep(q, step, ndv)...)
+	}
+	// Sources remain independent: none may acquire another optional domain wait.
+	sources := make(map[int32]bool)
+	for _, d := range domains {
+		sources[d.SourceScanNodeId] = true
+	}
+	filtered := domains[:0]
+	for _, d := range domains {
+		d.Targets = slices.DeleteFunc(d.Targets, func(t *planpb.LocalRuntimeFilterTarget) bool { return sources[t.ScanNodeId] })
+		if len(d.Targets) != 0 {
+			filtered = append(filtered, d)
+		}
+	}
+	slices.SortFunc(filtered, func(a, b *planpb.LocalRuntimeFilterDomain) int {
+		if a.SourceScanNodeId != b.SourceScanNodeId {
+			return int(a.SourceScanNodeId - b.SourceScanNodeId)
+		}
+		return cmp.Compare(a.SourceColumnName, b.SourceColumnName)
+	})
+	return filtered
+}
+
+func localRuntimeFilterDomainsInStep(q *planpb.Query, root int32, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
+	p := newLocalDomainProof(q, root)
 	classes := make(map[localDomainColumn][]localDomainColumn)
 	if p != nil {
 		for col := range p.parents {
@@ -330,30 +360,12 @@ func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) f
 			scanFiltered[scanColumn{target.ScanNodeId, target.ColumnName}] = true
 		}
 	}
-	for _, d := range joinBuildLocalDomains(q, ndv) {
+	for _, d := range joinBuildLocalDomains(q, root, ndv) {
 		if !scanFiltered[scanColumn{d.Targets[0].ScanNodeId, d.Targets[0].ColumnName}] {
 			domains = append(domains, d)
 		}
 	}
-	// Sources remain independent: none may acquire another optional domain wait.
-	sources := make(map[int32]bool)
-	for _, d := range domains {
-		sources[d.SourceScanNodeId] = true
-	}
-	filtered := domains[:0]
-	for _, d := range domains {
-		d.Targets = slices.DeleteFunc(d.Targets, func(t *planpb.LocalRuntimeFilterTarget) bool { return sources[t.ScanNodeId] })
-		if len(d.Targets) != 0 {
-			filtered = append(filtered, d)
-		}
-	}
-	slices.SortFunc(filtered, func(a, b *planpb.LocalRuntimeFilterDomain) int {
-		if a.SourceScanNodeId != b.SourceScanNodeId {
-			return int(a.SourceScanNodeId - b.SourceScanNodeId)
-		}
-		return cmp.Compare(a.SourceColumnName, b.SourceColumnName)
-	})
-	return filtered
+	return domains
 }
 
 // ValidLocalRuntimeFilterDomains returns only annotated subsets of independently
@@ -452,7 +464,7 @@ func remapLocalRuntimeFilterDomains(q *planpb.Query, oldNodes []*planpb.Node) {
 // observes their literals and final node ids without evaluating expressions or
 // altering join order. Direct BuildPlan keeps its earlier conservative hints.
 func deriveFoldedLocalDomains(q *planpb.Query, ctx CompilerContext) []*planpb.LocalRuntimeFilterDomain {
-	if ctx == nil || q == nil || q.Correlation != nil || len(q.Steps) != 1 {
+	if ctx == nil || q == nil || q.Correlation != nil {
 		return nil
 	}
 	if !slices.ContainsFunc(q.Nodes, func(n *planpb.Node) bool { return n != nil && n.NodeType == planpb.Node_JOIN }) {

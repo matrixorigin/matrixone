@@ -1,0 +1,369 @@
+drop database if exists sum_pushdown;
+create database sum_pushdown;
+use sum_pushdown;
+create table input_rows (
+id int primary key,
+k int,
+phase int,
+exact_value bigint,
+small_decimal decimal(16,0),
+exact_wide decimal(57,0),
+distinct_value decimal(30,0),
+wide_value decimal(38,0),
+float_value double
+);
+create table keys_once (k int primary key);
+create table keys_twice (id int primary key, k int);
+create table keys_wide (id bigint primary key, k int);
+create table keys_unique (id int primary key, k int, unique key uk_k (k));
+create table keys_many (id int primary key, k int);
+insert into input_rows
+select result,
+floor((result - 1) / 2),
+mod(result, 2) + 1,
+case when result <= 2 then 9223372036854775807
+when result <= 4 then -9223372036854775808 else 1 end,
+case when result <= 2 then 9999999999999999
+when result <= 4 then -9999999999999999
+when mod(result, 8) = 0 then null else 1 end,
+case when result <= 2 then 999999999999999999999999999999999999999999999999999999999
+when result <= 4 then -999999999999999999999999999999999999999999999999999999999 else 1 end,
+case when mod(result, 2) = 1 then 1 when mod(result, 4) = 0 then 3 else 2 end,
+case when result > 7998 then 99999999999999999999999999999999999999 else 1 end,
+1.0
+from generate_series(1, 8000, 1) g;
+insert into input_rows (id, k, phase, exact_value) values (8001, null, 1, 9223372036854775807);
+insert into keys_once select result - 1 from generate_series(1, 3999, 1) g;
+insert into keys_twice values (1, 0), (2, 0), (3, 1), (4, 1);
+insert into keys_wide values (1, 0), (2, 0), (3, 1), (4, 1);
+insert into keys_unique values (1, 0), (2, 1), (3, null), (4, null);
+insert into keys_many
+select result, case when result <= 500 then 1 when result <= 1000 then 2 else result + 1000 end
+from generate_series(1, 2000) g;
+select mo_ctl('dn', 'flush', 'sum_pushdown.input_rows');
+➤ mo_ctl(dn, flush, sum_pushdown.input_rows)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'sum_pushdown.keys_many');
+➤ mo_ctl(dn, flush, sum_pushdown.keys_many)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+analyze table input_rows;
+-- @regex("OK", true)
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+sum_pushdown.input_rows  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  9  ¦  8001  ¦  1  ¦  8001  ¦  3  ¦  2528316  ¦  OK  ¦  q=1/1
+analyze table keys_many;
+-- @regex("OK", true)
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+sum_pushdown.keys_many  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  2000  ¦  1  ¦  2000  ¦  2  ¦  112000  ¦  OK  ¦  q=1/1
+select sum(i.id) from input_rows i join keys_once k on i.k = k.k;
+➤ sum(i.id)[3,32,0]  𝄀
+31988001
+prepare sum_int from 'select sum(i.id) from input_rows i join keys_once k on i.k = k.k where i.k >= ?';
+set @min_key = 0;
+execute sum_int using @min_key;
+➤ sum(i.id)[3,32,0]  𝄀
+31988001
+set @min_key = 3998;
+execute sum_int using @min_key;
+➤ sum(i.id)[3,32,0]  𝄀
+15995
+deallocate prepare sum_int;
+set @min_key = null;
+select sum(distinct i.distinct_value) from input_rows i join keys_once k on i.k = k.k;
+➤ sum(distinct i.distinct_value)[3,52,0]  𝄀
+6
+select sum(i.wide_value) from input_rows i join keys_once k on i.k = k.k;
+➤ sum(i.wide_value)[3,60,0]  𝄀
+7998
+explain select sum(i.float_value) from input_rows i join keys_once k on i.phase = k.k;
+-- @regex("Group Key: i.phase", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(i.float_value)  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (i.phase = k.k)  𝄀
+              ->  Table Scan on sum_pushdown.input_rows  𝄀
+              ->  Table Scan on sum_pushdown.keys_once
+select count(*), count(i.float_value), sum(i.float_value), avg(i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= 4;
+➤ count(*)[-5,64,0]  ¦  count(i.float_value)[-5,64,0]  ¦  sum(i.float_value)[8,53,31]  ¦  avg(i.float_value)[8,53,31]  𝄀
+16004  ¦  16000  ¦  16000.0  ¦  1.0
+select sum(distinct i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= 4;
+➤ sum(distinct i.float_value)[8,53,31]  𝄀
+1.0
+select sum(i.float_value), count(*) from input_rows i join keys_many k on i.phase = k.k where k.id < 0;
+➤ sum(i.float_value)[8,53,31]  ¦  count(*)[-5,64,0]  𝄀
+null  ¦  0
+prepare sum_float from 'select sum(i.float_value), avg(i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= ?';
+set @float_bound = 4;
+execute sum_float using @float_bound;
+➤ sum(i.float_value)[8,53,31]  ¦  avg(i.float_value)[8,53,31]  𝄀
+16000.0  ¦  1.0
+deallocate prepare sum_float;
+set @float_bound = null;
+select sum(i.exact_value) from input_rows i join keys_once k on i.k = k.k;
+➤ sum(i.exact_value)[3,38,0]  𝄀
+7992
+select sum(i.small_decimal) from input_rows i join keys_once k on i.k = k.k;
+➤ sum(i.small_decimal)[3,38,0]  𝄀
+6995
+select sum(i.exact_wide) from input_rows i join keys_once k on i.k = k.k;
+➤ sum(i.exact_wide)[3,65,0]  𝄀
+7994
+select sum(i.exact_value) from input_rows i join keys_once k on i.k = k.k where k.k = -1;
+➤ sum(i.exact_value)[3,38,0]  𝄀
+null
+select sum(i.exact_value) from input_rows i join keys_unique k on i.k = k.k;
+➤ sum(i.exact_value)[3,38,0]  𝄀
+-2
+explain select sum(i.exact_value) from input_rows i join keys_twice k on i.k = k.k;
+-- @regex("Group Key: i.k", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (#[0,0] = k.k)  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: i.k  𝄀
+                    Aggregate Functions: sum(i.exact_value)  𝄀
+                    ->  Table Scan on sum_pushdown.input_rows  𝄀
+              ->  Table Scan on sum_pushdown.keys_twice
+select sum(i.exact_value) from input_rows i join keys_twice k on i.k = k.k;
+➤ sum(i.exact_value)[3,38,0]  𝄀
+-4
+select sum(i.small_decimal) from input_rows i join keys_twice k on i.k = k.k;
+➤ sum(i.small_decimal)[3,38,0]  𝄀
+0
+select sum(i.exact_wide) from input_rows i join keys_twice k on i.k = k.k;
+➤ sum(i.exact_wide)[3,65,0]  𝄀
+0
+select sum(i.exact_value) from input_rows i join keys_twice k on i.k = k.k where i.k = -1;
+➤ sum(i.exact_value)[3,38,0]  𝄀
+null
+explain select sum(i.id) from input_rows i join keys_many k on i.phase = k.k;
+-- @regex("Group Key: i.phase", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (k.k = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on sum_pushdown.keys_many  𝄀
+                    Runtime Filter Probe: k.k  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: i.phase  𝄀
+                    Aggregate Functions: sum(i.id)  𝄀
+                    ->  Table Scan on sum_pushdown.input_rows
+select sum(i.id) from input_rows i join keys_many k on i.phase = k.k;
+➤ sum(i.id)[3,32,0]  𝄀
+16006000500
+update input_rows set wide_value = 1 where id in (7999, 8000);
+update input_rows set wide_value = case when id in (1, 3)
+then 99999999999999999999999999999999999999
+else -99999999999999999999999999999999999999 end where id <= 4;
+explain select sum(i.wide_value) from input_rows i join keys_many k on i.phase = k.k;
+-- @regex("Group Key: i.phase", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (k.k = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on sum_pushdown.keys_many  𝄀
+                    Runtime Filter Probe: k.k  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: i.phase  𝄀
+                    Aggregate Functions: sum(cast(i.wide_value AS DECIMAL256(65, 0)))  𝄀
+                    ->  Table Scan on sum_pushdown.input_rows
+select sum(i.wide_value) from input_rows i join keys_many k on i.phase = k.k;
+➤ sum(i.wide_value)[3,60,0]  𝄀
+3998000
+update input_rows set wide_value = 110000000000000000000000000000000000 where id in (1, 2);
+update input_rows set wide_value = 1 where id in (3, 4);
+select sum(i.wide_value) from input_rows i join keys_many k on i.phase = k.k;
+➤ sum(i.wide_value)[3,60,0]  𝄀
+110000000000000000000000000000003999000
+update input_rows set wide_value = 99999999999999999999999999999999999999 where id in (1, 2);
+select sum(i.wide_value) from input_rows i join keys_many k on i.phase = k.k;
+➤ sum(i.wide_value)[3,60,0]  𝄀
+100000000000000000000000000000000003998000
+update input_rows set wide_value = 1 where id in (1, 2);
+explain select sum(i.small_decimal) from input_rows i join keys_twice k on i.k = k.k;
+-- @regex("Group Key: i.k", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (#[0,0] = k.k)  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: i.k  𝄀
+                    Aggregate Functions: sum(i.small_decimal)  𝄀
+                    ->  Table Scan on sum_pushdown.input_rows  𝄀
+              ->  Table Scan on sum_pushdown.keys_twice
+select sum(i.small_decimal) from input_rows i join keys_twice k on i.k = k.k;
+➤ sum(i.small_decimal)[3,38,0]  𝄀
+0
+explain select sum(i.exact_wide) from input_rows i join keys_once k on i.k = k.k;
+-- @regex("Group Key: i.k", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(i.exact_wide)  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (i.k = k.k)  𝄀
+              ->  Table Scan on sum_pushdown.input_rows  𝄀
+              ->  Table Scan on sum_pushdown.keys_once
+select sum(i.exact_wide) from input_rows i join keys_once k on i.k = k.k;
+➤ sum(i.exact_wide)[3,65,0]  𝄀
+7994
+alter table input_rows modify column distinct_value decimal(18,0);
+select sum(i.distinct_value) from input_rows i join keys_once k on i.k = k.k;
+➤ sum(i.distinct_value)[3,40,0]  𝄀
+13996
+select sum(i.exact_value) from input_rows i join keys_wide k on i.k = k.k;
+➤ sum(i.exact_value)[3,38,0]  𝄀
+-4
+create table keys_near (id int primary key, k int);
+insert into keys_near select result, case when result <= 50 then 1 else result + 1000 end
+from generate_series(1, 10000) g;
+select mo_ctl('dn', 'flush', 'sum_pushdown.keys_near');
+➤ mo_ctl(dn, flush, sum_pushdown.keys_near)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+analyze table keys_near;
+-- @regex("OK", true)
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+sum_pushdown.keys_near  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  10000  ¦  1  ¦  10000  ¦  3  ¦  560000  ¦  OK  ¦  q=1/1
+explain select sum(i.id) from input_rows i join keys_near k on i.phase = k.k;
+-- @regex("Group Key: i.phase", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (k.k = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on sum_pushdown.keys_near  𝄀
+                    Runtime Filter Probe: k.k  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: i.phase  𝄀
+                    Aggregate Functions: sum(i.id)  𝄀
+                    ->  Table Scan on sum_pushdown.input_rows
+select sum(i.id) from input_rows i join keys_near k on i.phase = k.k;
+➤ sum(i.id)[3,32,0]  𝄀
+800600050
+drop table keys_near;
+create table input_text (id int primary key, k varchar(32), v int);
+create table keys_text (id int primary key, k varchar(32));
+insert into input_text select result, case mod(result, 6)
+when 0 then null when 1 then '' when 2 then 'a' when 3 then 'a ' when 4 then 'A' else '界' end, 1
+from generate_series(1, 8000) g;
+insert into keys_text select result, case mod(result, 6)
+when 0 then null when 1 then '' when 2 then 'a' when 3 then 'a ' when 4 then 'A' else '界' end
+from generate_series(1, 2000) g;
+select mo_ctl('dn', 'flush', 'sum_pushdown.input_text');
+➤ mo_ctl(dn, flush, sum_pushdown.input_text)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'sum_pushdown.keys_text');
+➤ mo_ctl(dn, flush, sum_pushdown.keys_text)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+analyze table input_text;
+-- @regex("OK", true)
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+sum_pushdown.input_text  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  8000  ¦  1  ¦  8000  ¦  2  ¦  832000  ¦  OK  ¦  q=1/1
+analyze table keys_text;
+-- @regex("OK", true)
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+sum_pushdown.keys_text  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  2000  ¦  1  ¦  2000  ¦  2  ¦  152000  ¦  OK  ¦  q=1/1
+explain select sum(t.v) from input_text t join keys_text k on t.k = k.k;
+-- @regex("Group Key: t.k", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (k.k = #[1,0])  𝄀
+              ->  Table Scan on sum_pushdown.keys_text  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t.k  𝄀
+                    Aggregate Functions: sum(t.v)  𝄀
+                    ->  Table Scan on sum_pushdown.input_text
+select sum(t.v) from input_text t join keys_text k on t.k = k.k;
+➤ sum(t.v)[3,32,0]  𝄀
+2222779
+select count(*) from input_text t join keys_text k on t.k = k.k;
+➤ count(*)[-5,64,0]  𝄀
+2222779
+drop table keys_text;
+drop table input_text;
+prepare bounded_sum from 'select sum(i.exact_value) from input_rows i join keys_twice k on i.k = k.k';
+execute bounded_sum;
+➤ sum(i.exact_value)[3,38,0]  𝄀
+-4
+alter table input_rows modify column exact_value decimal(38,0);
+update input_rows set exact_value = 99999999999999999999999999999999999999 where id >= 7999;
+execute bounded_sum;
+➤ sum(i.exact_value)[3,60,0]  𝄀
+-4
+deallocate prepare bounded_sum;
+drop table keys_unique;
+drop table keys_many;
+drop table keys_wide;
+drop table keys_twice;
+drop table keys_once;
+drop table input_rows;
+select count(*) as remaining_tables from mo_catalog.mo_tables
+where reldatabase = 'sum_pushdown' and relname in ('input_rows', 'keys_once', 'keys_twice', 'keys_wide', 'keys_unique', 'keys_many');
+➤ remaining_tables[-5,64,0]  𝄀
+0
+drop database sum_pushdown;

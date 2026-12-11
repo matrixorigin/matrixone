@@ -28,7 +28,7 @@ import (
 )
 
 // unionMaskSource builds a flat vector of n rows of typ with some NULLs.
-func unionMaskSource(t *testing.T, rng *rand.Rand, typ types.Type, n int, nullRate float64, mp *mpool.MPool) *Vector {
+func unionMaskSource(t testing.TB, rng *rand.Rand, typ types.Type, n int, nullRate float64, mp *mpool.MPool) *Vector {
 	t.Helper()
 	v := NewVec(typ, mp)
 	var raw []byte

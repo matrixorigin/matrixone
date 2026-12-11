@@ -556,6 +556,10 @@ func collectPrepareDdlSchemas(ctx CompilerContext, stmt tree.Statement, prepareP
 		addTableNames(ddl.Names)
 	case *tree.DropView:
 		addTableNames(ddl.Names)
+	case *tree.DropPropertyGraph:
+		tableNames = append(tableNames, ddl.Name)
+	case *tree.CreatePropertyGraph:
+		tableNames = append(tableNames, ddl.Name)
 	case *tree.DropSequence:
 		addTableNames(ddl.Names)
 	case *tree.AlterSequence:

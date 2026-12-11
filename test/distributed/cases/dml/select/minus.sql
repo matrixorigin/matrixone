@@ -316,3 +316,44 @@ select * from t2;
 (select col3 from t2) minus (select col2 from t2 limit 0);
 
 drop table t2;
+
+-- An integer filter commutes with subtraction while PAD SPACE equality still governs the CHAR key.
+drop table if exists minus_all_filter_left;
+drop table if exists minus_all_filter_right;
+create table minus_all_filter_left(k int, c char(32));
+create table minus_all_filter_right(k int, c char(32));
+insert into minus_all_filter_left values (1,'a'),(1,'a'),(1,'a'),(2,null),(2,null),(null,'n'),(null,'n'),(3,'b');
+insert into minus_all_filter_right values (1,'a'),(2,null),(null,'n');
+select k,c from (select k,c from minus_all_filter_left minus all select k,c from minus_all_filter_right) q where k<=2 order by k,c;
+select k,c from (select k,c from minus_all_filter_left where k<=2 minus all select k,c from minus_all_filter_right where k<=2) q order by k,c;
+prepare minus_all_filter from 'select k,c from (select k,c from minus_all_filter_left minus all select k,c from minus_all_filter_right) q where k<=? order by k,c';
+set @threshold=1;
+execute minus_all_filter using @threshold;
+set @threshold=null;
+execute minus_all_filter using @threshold;
+set @threshold=2;
+execute minus_all_filter using @threshold;
+deallocate prepare minus_all_filter;
+drop table minus_all_filter_left;
+drop table minus_all_filter_right;
+drop table if exists minus_all_filter_chars;
+drop table if exists minus_all_filter_strings;
+create table minus_all_filter_chars(v char(8));
+create table minus_all_filter_strings(v varchar(8));
+insert into minus_all_filter_chars values ('a');
+insert into minus_all_filter_strings values ('a '),('a ');
+select count(*) from (select v from minus_all_filter_strings minus all select v from minus_all_filter_chars) d where hex(v)='6120';
+drop table minus_all_filter_chars;
+drop table minus_all_filter_strings;
+
+-- The outer filter must not hide an out-of-range conversion on either side.
+drop table if exists minus_all_projection_left;
+drop table if exists minus_all_projection_right;
+create table minus_all_projection_left(k int, c char(32), v int);
+create table minus_all_projection_right(k int, c char(32), v int);
+insert into minus_all_projection_left values (1,'a',10),(3,'b',1000);
+insert into minus_all_projection_right values (2,'c',20),(4,'d',1001);
+select k,c,x from (select k,c,cast(v as double(4,1)) x from minus_all_projection_left minus all select k,c,cast(20 as double(4,1)) x from minus_all_projection_right) q where k<=2;
+select k,c,x from (select k,c,cast(10 as float(4,1)) x from minus_all_projection_left minus all select k,c,cast(v as float(4,1)) x from minus_all_projection_right) q where k<=2;
+drop table minus_all_projection_left;
+drop table minus_all_projection_right;

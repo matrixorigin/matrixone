@@ -284,6 +284,7 @@ const (
 	// ER_FK_COLUMN_NOT_NULL). The action could never write NULL at runtime.
 	ErrFkColumnNotNull uint16 = 20484
 	ErrSPCaseNotFound  uint16 = 20485
+	ErrWrongAutoKey    uint16 = 20486
 
 	// Group 5: rpc errors
 	//
@@ -672,6 +673,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrMultiplePriKey:                           {ER_MULTIPLE_PRI_KEY, []string{"42000"}, "Multiple primary key defined"},
 	ErrTooManyKeys:                              {ER_TOO_MANY_KEYS, []string{"42000"}, "Too many keys specified; max %d keys allowed"},
 	ErrTooManyKeyParts:                          {ER_TOO_MANY_KEY_PARTS, []string{"42000"}, "Too many key parts specified; max %d parts allowed"},
+	ErrWrongAutoKey:                             {ER_WRONG_AUTO_KEY, []string{"42000"}, MysqlErrorMsgRefer[ER_WRONG_AUTO_KEY].ErrorMsgOrFormat},
 	ErrWrongColumnName:                          {ER_WRONG_COLUMN_NAME, []string{"42000"}, "Incorrect column name '%-.100s'"},
 	ErrWrongNameForIndex:                        {ER_WRONG_NAME_FOR_INDEX, []string{"42000"}, "Incorrect index name '%-.100s'"},
 	ErrInvalidDefault:                           {ER_INVALID_DEFAULT, []string{"42000"}, "Invalid default value for '%-.192s'"},
@@ -1969,6 +1971,10 @@ func NewTooBigFieldLength(ctx context.Context, column string, maxLength int32) *
 
 func NewErrWrongColumnName(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrWrongColumnName, k)
+}
+
+func NewErrWrongAutoKey(ctx context.Context) *Error {
+	return newError(ctx, ErrWrongAutoKey)
 }
 
 func NewErrWrongNameForIndex(ctx context.Context, k any) *Error {

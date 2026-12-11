@@ -63,6 +63,10 @@ type ExternalParam struct {
 }
 
 type ExParamConst struct {
+	// JSONLineReaders admits the full-file strict JSONLINE LOAD reader on the
+	// local coordinating scope. Zero uses the existing reader and offsets.
+	JSONLineReaders        int
+	JSONLineCandidates     int
 	ParallelLoad           bool
 	LoadEmptyNumericAsZero bool
 	StrictSqlMode          bool
@@ -578,6 +582,7 @@ type ParquetHandler struct {
 }
 
 type columnMapper struct {
+	loadTargetColumn   string // Set for LOAD DATA to preserve the target column in bad-null diagnostics.
 	srcNull, dstNull   bool
 	maxDefinitionLevel byte
 	maxRepetitionLevel byte
