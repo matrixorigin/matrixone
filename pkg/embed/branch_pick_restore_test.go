@@ -16,6 +16,7 @@ package embed
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -113,6 +115,80 @@ func TestBoundedPickRestoreProtection(t *testing.T) {
 		checkRows("pick_restored.dst", "1:10,2:52,3:80")
 		run("drop snapshot pick_restore_hi", "drop snapshot pick_restore_lo",
 			"drop snapshot pick_restore_state", "drop database pick_restored", "drop database pick_independent")
+	})
+}
+
+func TestBoundedPickAfterPITR(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		writerCN, err := c.GetCNService(0)
+		require.NoError(t, err)
+		pickCN, err := c.GetCNService(1)
+		require.NoError(t, err)
+		writer := recoverySQLClient(t, writerCN)
+		defer writer.Close()
+		picker := recoverySQLClient(t, pickCN)
+		defer picker.Close()
+
+		ctx := t.Context()
+		exec := func(db *sql.DB, statements ...string) {
+			t.Helper()
+			for _, stmt := range statements {
+				_, err := db.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+		}
+		rows := func(db *sql.DB, table, want string) {
+			t.Helper()
+			var got string
+			require.NoError(t, db.QueryRowContext(ctx,
+				"select group_concat(concat_ws(':',k,v) order by k) from "+table).Scan(&got))
+			require.Equal(t, want, got, table)
+		}
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			for _, stmt := range []string{
+				"drop snapshot if exists bounded_pitr_hi",
+				"drop snapshot if exists bounded_pitr_lo",
+				"drop pitr if exists bounded_pitr_policy",
+				"drop database if exists bounded_pitr_dst",
+				"drop database if exists bounded_pitr_src",
+			} {
+				_, err := writer.ExecContext(cleanup, stmt)
+				assert.NoError(t, err, stmt)
+			}
+		}()
+
+		exec(writer, "create database bounded_pitr_src",
+			"create pitr bounded_pitr_policy for database bounded_pitr_src range 1 'h'",
+			"create database bounded_pitr_dst",
+			"create table bounded_pitr_src.src(k int primary key,v int)",
+			"insert into bounded_pitr_src.src values(1,10),(2,20)",
+			"data branch create table bounded_pitr_dst.linked from bounded_pitr_src.src",
+			"delete from bounded_pitr_dst.linked where k=2",
+			"create table bounded_pitr_dst.independent(k int primary key,v int)",
+			"insert into bounded_pitr_dst.independent values(9,90)")
+		restoreAt := time.Now().Format("2006-01-02 15:04:05.999999999")
+		exec(writer, "update bounded_pitr_src.src set v=99 where k=2")
+		rows(writer, "bounded_pitr_src.src", "1:10,2:99")
+		exec(writer, "restore database bounded_pitr_src table src from pitr bounded_pitr_policy '"+restoreAt+"'")
+		rows(picker, "bounded_pitr_src.src", "1:10,2:20")
+
+		exec(writer, "create snapshot bounded_pitr_lo for account sys",
+			"update bounded_pitr_src.src set v=52 where k=2",
+			"insert into bounded_pitr_src.src values(3,80)",
+			"create snapshot bounded_pitr_hi for account sys")
+		const pick = "data branch pick bounded_pitr_src.src into bounded_pitr_dst."
+		const window = " between snapshot bounded_pitr_lo and bounded_pitr_hi"
+		for _, mode := range []string{"", " when conflict fail", " when conflict skip"} {
+			_, err := picker.ExecContext(ctx, pick+"linked"+window+mode)
+			require.ErrorContains(t, err, "branch history unavailable after restore")
+			rows(picker, "bounded_pitr_dst.linked", "1:10")
+		}
+		exec(picker, pick+"independent"+window+" when conflict skip")
+		rows(picker, "bounded_pitr_dst.independent", "2:52,3:80,9:90")
+		exec(picker, pick+"linked"+window+" when conflict accept")
+		rows(picker, "bounded_pitr_dst.linked", "1:10,2:52,3:80")
 	})
 }
 
