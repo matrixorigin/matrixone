@@ -175,6 +175,12 @@ func (rt *Routine) requestRunningLongerThan(nowValue int64, minimum time.Duratio
 		return false
 	}
 	startedAt := rt.requestStartedAt.Load()
+	if rt.mc != nil {
+		pendingAt := rt.mc.exportRequestStartedAt.Load()
+		if pendingAt != 0 && (startedAt == 0 || pendingAt < startedAt) {
+			startedAt = pendingAt
+		}
+	}
 	if startedAt == 0 {
 		return false
 	}
@@ -804,7 +810,13 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp *query.MigrateConnFromResponse,
 	preparedStatementProtocolSupported ...bool,
 ) error {
-	operationCtx, ok := rt.mc.beginOperationWithContext(ctx)
+	var operationCtx context.Context
+	var ok bool
+	if action == query.MigrateConnFromAction_MigrateConnFromExport {
+		operationCtx, ok = rt.mc.beginExportWithContext(ctx)
+	} else {
+		operationCtx, ok = rt.mc.beginOperationWithContext(ctx)
+	}
 	if !ok {
 		if ctx != nil {
 			if cause := context.Cause(ctx); cause != nil {

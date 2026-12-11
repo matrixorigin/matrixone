@@ -1329,12 +1329,14 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 	}
 	// OriginString is the stable expression representation used to recreate
 	// generated columns for COPY. Missing text cannot prove the definitions are
-	// unchanged, so fail closed and validate the live FK endpoints.
+	// unchanged, and identical text can still have a different implicit
+	// temporal assignment cast or bound expression. In either case validate the live FK endpoints.
 	if source.OriginString == "" || target.OriginString == "" ||
 		source.OriginString != target.OriginString {
 		return true
 	}
-	return !proto.Equal(source.Expr, target.Expr)
+	return !proto.Equal(source.Expr, target.Expr) ||
+		isTemporalBigIntAssignmentWrapper(source.Expr) != isTemporalBigIntAssignmentWrapper(target.Expr)
 }
 
 func appendAlterGeneratedDependents(

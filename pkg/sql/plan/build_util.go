@@ -1638,7 +1638,15 @@ func bindGeneratedExprAST(
 	// Persist only stable function IDs in generated-column catalog metadata.
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
 	// when the active protocol supports those functions.
-	genExpr, err := makePlan2AssignmentCastExprForColumn(bindCtx, planExpr, typ, colNameOrigin)
+	var genExpr *plan.Expr
+	if isTemporalBigIntAssignment(planExpr.Typ, typ) {
+		// Virtual reads and DML share the catalog expression. Keep the
+		// rounding boundary on new definitions so legacy casts retain the
+		// semantics of their materialized values and index keys.
+		genExpr, err = makePlan2CastExprWithName(bindCtx, planExpr, typ, "cast_strict")
+	} else {
+		genExpr, err = makePlan2AssignmentCastExprForColumn(bindCtx, planExpr, typ, colNameOrigin)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1652,6 +1660,41 @@ func bindGeneratedExprAST(
 		return nil, err
 	}
 	return genExpr, nil
+}
+
+func isTemporalBigIntAssignment(source, target plan.Type) bool {
+	return target.Id == int32(types.T_int64) &&
+		// typeswitch:partial only DATETIME and TIME assignments to BIGINT use fractional-second rounding.
+		(source.Id == int32(types.T_datetime) || source.Id == int32(types.T_time))
+}
+
+func isTemporalBigIntAssignmentWrapper(expr *plan.Expr) bool {
+	f := expr.GetF()
+	return f != nil && f.GetFunc().GetObjName() == "cast_strict" &&
+		len(f.Args) == 2 && f.Args[0] != nil && isTemporalBigIntAssignment(f.Args[0].Typ, expr.Typ)
+}
+
+// MODIFY and COPY's internal CREATE can bind the same generated SQL again.
+// Keep the catalog's assignment semantics while using the freshly bound
+// operand, whose column positions or input types may have changed.
+func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol) error {
+	if !isTemporalBigIntAssignmentWrapper(bound.GetExpr()) ||
+		source.GetOriginString() == "" || source.OriginString != bound.OriginString ||
+		source.IsStored != bound.IsStored {
+		return nil
+	}
+	old := source.Expr.GetF()
+	if !isCastOverload(source.Expr, 0) || old.SyntaxExplicitCast ||
+		len(old.Args) != 2 || old.Args[0] == nil ||
+		!isTemporalBigIntAssignment(old.Args[0].Typ, source.Expr.Typ) {
+		return nil
+	}
+	expr, err := makePlan2CastExpr(ctx, bound.Expr.GetF().Args[0], bound.Expr.Typ)
+	if err != nil {
+		return err
+	}
+	bound.Expr = expr
+	return nil
 }
 
 // isNewDDLLiteralDefaultConversionError reports whether a binding failure of a

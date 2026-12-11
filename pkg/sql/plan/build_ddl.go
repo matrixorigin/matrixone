@@ -4504,7 +4504,12 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				retainedGeneratedPower(FindColumn(replay.target.Cols, pg.colName)) {
 				return retainedGeneratedPowerReplayError(ctx.GetContext(), pg.colNameOrigin)
 			}
-			boundGenCol, err = buildGeneratedExpr(ddlExpressionContext(ctx, ctx.GetProcess().Ctx), pg.def, pg.colType, allColDefs, ctx.GetProcess(), crc32CopyColumn(replay, pg.colName))
+			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
+			source := crc32CopyColumn(replay, pg.colName)
+			boundGenCol, err = buildGeneratedExpr(bindCtx, pg.def, pg.colType, allColDefs, ctx.GetProcess(), source)
+			if err == nil {
+				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol)
+			}
 		}
 		if err != nil {
 			return err
