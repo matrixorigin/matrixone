@@ -642,6 +642,19 @@ func TestRecursiveCTEMemberLocalWithShadowsOuterName(t *testing.T) {
 		"with recursive t(n) as (select 1 union all (with t as (select 2) select * from t)) select n from t")
 	require.Empty(t, members, "a member-local WITH shadowing the outer name must not be counted as a recursive reference")
 
+	// WITH can belong to an outer Select wrapper (with its own LIMIT),
+	// rather than the innermost SelectClause. It still hides the outer CTE.
+	for _, member := range []string{
+		"(with t as (select 5 as n) (select a.n from t a join t b on a.n=b.n) limit 1)",
+		"((with t as (select 5 as n) (select a.n from t a join t b on a.n=b.n) limit 1))",
+	} {
+		t.Run(member, func(t *testing.T) {
+			members := splitRecursiveMembersForTest(t,
+				"with recursive t(n) as (select 1 union all "+member+") select n from t")
+			require.Empty(t, members, "WITH scopes survive every parenthesized query wrapper")
+		})
+	}
+
 	// Control: a local WITH declaring a different name leaves the genuine
 	// outer self-reference intact.
 	members = splitRecursiveMembersForTest(t,

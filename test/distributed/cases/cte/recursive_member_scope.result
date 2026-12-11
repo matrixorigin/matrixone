@@ -1,3 +1,5 @@
+drop database if exists recursive_member_scope_a;
+drop database if exists recursive_member_scope_b;
 drop database if exists recursive_member_scope;
 create database recursive_member_scope;
 use recursive_member_scope;
@@ -37,6 +39,10 @@ select 1
 union all
 (with t as (select 5 as n) select n from t)
 ) select n from t order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+5
+with recursive t(n) as (select 1 union all (with t as (select 5 as n) (select a.n from t a join t b on a.n=b.n) limit 1)) select n from t order by n;
 ➤ n[-5,64,0]  𝄀
 1  𝄀
 5

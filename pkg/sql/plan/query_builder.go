@@ -13449,18 +13449,24 @@ func (builder *QueryBuilder) checkRecursiveCTE(
 		}
 
 		right := u.Right
-		var memberWith *tree.With
-		if paren, ok := right.(*tree.ParenSelect); ok {
-			inner := getSelectTree(paren.Select)
-			right = inner.Select
-			memberWith = inner.With
+		shadowed := false
+		for {
+			paren, ok := right.(*tree.ParenSelect)
+			if !ok {
+				break
+			}
+			// bindSelect establishes a scope at every Select wrapper.
+			// WITH may wrap another parenthesized SELECT with LIMIT or
+			// ORDER BY, so inspecting only the innermost Select loses it.
+			shadowed = shadowed || withDeclares(paren.Select.With, name)
+			right = paren.Select.Select
 		}
 		rt, ok := right.(*tree.SelectClause)
 		if !ok {
 			return false, left, false, nil
 		}
 
-		count, err := builder.checkRecursiveTable(rt.From.Tables[0], name, withDeclares(memberWith, name))
+		count, err := builder.checkRecursiveTable(rt.From.Tables[0], name, shadowed)
 		if err != nil && count > 0 {
 			return false, left, false, err
 		}

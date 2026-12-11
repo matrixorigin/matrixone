@@ -3,6 +3,8 @@
 -- to a CTE, and a member-local WITH declaring the same name shadows the
 -- outer declaration for the whole member. Physical tables sharing the
 -- recursive CTE's name must not be counted as recursive self-references.
+drop database if exists recursive_member_scope_a;
+drop database if exists recursive_member_scope_b;
 drop database if exists recursive_member_scope;
 create database recursive_member_scope;
 use recursive_member_scope;
@@ -44,6 +46,9 @@ with recursive t(n) as (
   union all
   (with t as (select 5 as n) select n from t)
 ) select n from t order by n;
+
+-- A WITH on an outer parenthesized query wrapper still owns the inner names.
+with recursive t(n) as (select 1 union all (with t as (select 5 as n) (select a.n from t a join t b on a.n=b.n) limit 1)) select n from t order by n;
 
 -- A member-local WITH declaring a different name composes with the genuine
 -- self-reference: recursion proceeds alongside the local block.
