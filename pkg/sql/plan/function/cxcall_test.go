@@ -61,11 +61,22 @@ func runOp(t *testing.T, op boundOp, proc *process.Process, args []*vector.Vecto
 
 // l2_distance_xc and l2_distance_sq_xc agree with their Go counterparts over
 // FLAT, CONST and NULL inputs across several batches, keep their SDK buffers
-// between batches, and release them on free.
+// between batches, and release them on free: with the C kernel, and with the
+// CUDA one when the SDK was built with it (MO_CL_CUDA=1).
 func TestXCallL2DistanceLifecycle(t *testing.T) {
 	require.NoError(t, xcall.Load(xcall.SourceTreeSDKPath()), "build the SDK with make")
+	runtimes := []string{"C"}
+	if xcall.Runtimes()&xcall.RuntimeCUDA != 0 {
+		runtimes = append(runtimes, "CUDA")
+	}
+	for _, rt := range runtimes {
+		t.Run(rt, func(t *testing.T) { testXCallL2DistanceLifecycle(t, rt) })
+	}
+}
+
+func testXCallL2DistanceLifecycle(t *testing.T, rt string) {
 	proc := testutil.NewProcess(t)
-	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return nil, nil })
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return rt, nil })
 	mp := proc.Mp()
 	const dim = 16
 
@@ -132,6 +143,89 @@ func TestXCallL2DistanceLifecycle(t *testing.T) {
 		})
 	}
 }
+
+// Inputs the CUDA kernel takes rather than handing to the C loop: at least
+// a thread block of rows, vectors over 128 bytes, no NULLs, not both
+// constant. Every runtime must agree with the Go functions on them.
+func TestXCallL2DistanceDeviceShape(t *testing.T) {
+	require.NoError(t, xcall.Load(xcall.SourceTreeSDKPath()), "build the SDK with make")
+	runtimes := []string{"C"}
+	if xcall.Runtimes()&xcall.RuntimeCUDA != 0 {
+		runtimes = append(runtimes, "CUDA")
+	}
+	const dim, n = 64, 1000
+	for _, rt := range runtimes {
+		proc := testutil.NewProcess(t)
+		proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return rt, nil })
+		mp := proc.Mp()
+		for _, oid := range []types.T{types.T_array_float32, types.T_array_float64} {
+			typ := types.New(oid, dim, 0)
+			args := []types.Type{typ, typ}
+			for _, tc := range []struct{ xc, golang string }{
+				{"l2_distance_xc", "l2_distance"},
+				{"l2_distance_sq_xc", "l2_distance_sq"},
+			} {
+				t.Run(rt+"/"+oid.String()+"/"+tc.xc, func(t *testing.T) {
+					xc := bindOp(t, tc.xc, args)
+					ref := bindOp(t, tc.golang, args)
+					a := vector.NewVec(typ, mp)
+					b := vector.NewVec(typ, mp)
+					row := func(i, j int, k float64) float64 { return float64((i*7+j*k0(j))%19)*k - 3 }
+					cv := make([]float64, dim)
+					for j := range cv {
+						cv[j] = float64(j%5) - 2
+					}
+					var c *vector.Vector
+					var err error
+					if oid == types.T_array_float32 {
+						for i := 0; i < n; i++ {
+							va, vb := make([]float32, dim), make([]float32, dim)
+							for j := range va {
+								va[j], vb[j] = float32(row(i, j, 0.25)), float32(row(j, i, 0.5))
+							}
+							require.NoError(t, vector.AppendArray(a, va, false, mp))
+							require.NoError(t, vector.AppendArray(b, vb, false, mp))
+						}
+						c32 := make([]float32, dim)
+						for j := range c32 {
+							c32[j] = float32(cv[j])
+						}
+						c, err = vector.NewConstArray(typ, c32, n, mp)
+					} else {
+						for i := 0; i < n; i++ {
+							va, vb := make([]float64, dim), make([]float64, dim)
+							for j := range va {
+								va[j], vb[j] = row(i, j, 0.25), row(j, i, 0.5)
+							}
+							require.NoError(t, vector.AppendArray(a, va, false, mp))
+							require.NoError(t, vector.AppendArray(b, vb, false, mp))
+						}
+						c, err = vector.NewConstArray(typ, cv, n, mp)
+					}
+					require.NoError(t, err)
+					for _, in := range [][]*vector.Vector{{a, b}, {a, c}, {c, b}} {
+						got := runOp(t, xc, proc, in, n)
+						want := runOp(t, ref, proc, in, n)
+						gv := vector.MustFixedColNoTypeCheck[float64](got)
+						wv := vector.MustFixedColNoTypeCheck[float64](want)
+						for i := 0; i < n; i++ {
+							require.False(t, got.IsNull(uint64(i)), "row %d", i)
+							require.InDelta(t, wv[i], gv[i], 1e-3*math.Max(1, math.Abs(wv[i])), "row %d", i)
+						}
+						got.Free(mp)
+						want.Free(mp)
+					}
+					a.Free(mp)
+					b.Free(mp)
+					c.Free(mp)
+					require.NoError(t, xc.free())
+				})
+			}
+		}
+	}
+}
+
+func k0(j int) int { return j%3 + 1 }
 
 // Vectors of different dimensions are an error from the kernel.
 func TestXCallL2DistanceDimMismatch(t *testing.T) {
