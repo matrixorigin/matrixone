@@ -40,6 +40,12 @@ type statementImpl struct {
 func (s *statementImpl) Free() {
 }
 
+// StmtKind is undefined for AST nodes with no standalone execution path.
+// These nodes must not dispatch through the embedded, normally nil Statement.
+func (*statementImpl) StmtKind() StmtKind {
+	return StmtKindUndefined
+}
+
 const (
 	// QueryTypeDQL (Data Query Language) Select, MoDump, ValuesStatement, With
 	QueryTypeDQL = "DQL"
@@ -83,6 +89,8 @@ type StmtKind int
 type OutputType int
 type RespType int
 type ExecLocation int
+
+const StmtKindUndefined StmtKind = 0
 
 const (
 	OUTPUT_UNDEFINED  OutputType = 0x0
@@ -154,6 +162,17 @@ func (node *Select) StmtKind() StmtKind {
 	}
 	return defaultResRowTyp
 }
+
+func (node *ParenSelect) StmtKind() StmtKind {
+	if node.Select == nil {
+		return StmtKindUndefined
+	}
+	return node.Select.StmtKind()
+}
+
+func (*SelectClause) StmtKind() StmtKind { return StmtKindUndefined }
+func (*UnionClause) StmtKind() StmtKind  { return StmtKindUndefined }
+func (*ValuesClause) StmtKind() StmtKind { return StmtKindUndefined }
 
 func (node *Use) StmtKind() StmtKind {
 	return frontendStatusTyp
