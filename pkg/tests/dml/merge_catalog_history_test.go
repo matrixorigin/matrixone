@@ -51,15 +51,6 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		db.SetMaxOpenConns(1)
 		execSQLDB(t, ctx, db, "set role moadmin")
 
-		beforeCreate := types.BuildTS(time.Now().UnixNano(), 0)
-		dbName := testutils.GetDatabaseName(t)
-		execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-		execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
-		defer func() {
-			execSQLDB(t, ctx, db, "use mo_catalog")
-			execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-		}()
-
 		execSQLDB(t, ctx, db, "create table customers (id int primary key, name varchar(32))")
 		execSQLDB(t, ctx, db, "insert into customers values (1,'汉德'),(2,'two'),(3,'three'),(4,'four'),(5,'five'),(6,'six')")
 		execSQLDB(t, ctx, db, "data branch create table preview from customers")

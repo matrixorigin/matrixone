@@ -1179,6 +1179,8 @@ const (
 )
 
 func NewBaseHandler(state *PartitionState, changesHandle *ChangeHandler, start, end types.TS, mp *mpool.MPool, tombstone bool, fs fileservice.FileService, ctx context.Context) (p *baseHandle, err error) {
+	// Creation lookups use insert commits. Omitting tombstones also keeps
+	// filterBatch from folding earlier versions of the same catalog row.
 	if filter := changesHandle.pkFilter; tombstone && filter != nil && filter.CatalogCreation != nil {
 		return NewBaseHandlerWithObjEntries(ctx, changesHandle, start, end, nil, nil, true, mp, fs)
 	}
