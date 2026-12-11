@@ -853,6 +853,39 @@ func TestHashJoinSingleRejectsMultipleRows(t *testing.T) {
 	}
 }
 
+func TestHashJoinSingleProbeFilter(t *testing.T) {
+	typ := types.T_int32.ToType()
+	tc := newTestCase(t, []bool{false}, []types.Type{typ},
+		[]colexec.ResultPos{colexec.NewResultPos(1, 0)},
+		[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+	defer tc.proc.Free()
+	defer tc.barg.Free(tc.proc, false, nil)
+	defer tc.arg.Free(tc.proc, false, nil)
+	tc.arg.JoinType = plan.Node_SINGLE
+	tc.arg.LeftTypes = []types.Type{typ, types.T_bool.ToType()}
+	tc.arg.NonEqCond = newExpr(1, types.T_bool.ToType())
+	// The duplicate build key is skipped by both FALSE and NULL. A later
+	// true row must still find its match after an output batch boundary.
+	probe := makeInt32Batch(tc.proc, []int32{1, 1, 2, 3})
+	probe.Vecs = append(probe.Vecs, testutil.MakeBoolVector([]bool{false, true, true, true}, []uint64{1}, tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, probe)
+	resetHashBuildChildrenWithBatch(tc.barg, makeInt32Batch(tc.proc, []int32{1, 1, 2}))
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	require.NoError(t, tc.arg.resetResultBat())
+	tc.arg.ctr.outputRowLimit = 2
+	require.NoError(t, tc.barg.Prepare(tc.proc))
+	_, err := vm.Exec(tc.barg, tc.proc)
+	require.NoError(t, err)
+	for _, want := range [][]bool{{true, true}, {false, true}} {
+		got, err := vm.Exec(tc.arg, tc.proc)
+		require.NoError(t, err)
+		require.Equal(t, len(want), got.Batch.RowCount())
+		for i, null := range want {
+			require.Equal(t, null, got.Batch.Vecs[0].IsNull(uint64(i)))
+		}
+	}
+}
+
 func TestHashJoinSingleDistinctChecksGroupBeforeOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name string

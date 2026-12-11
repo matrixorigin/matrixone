@@ -496,6 +496,21 @@ select o.id,case when o.id=0 then (select e from scalar_i where k<o.id) else 'ot
 3  ¦  other  ¦  3
 select case when o.id=3 then (select e from scalar_i where k<o.id) else 'other' end as label from scalar_o o where o.id=3;
 Subquery returns more than 1 row
+prepare p from 'select o.id,case when o.id=? then (select e from scalar_i i where i.k<o.id) else ''other'' end as label from scalar_o o where o.id in (2,3) order by o.id';
+set @branch=2;
+execute p using @branch;
+➤ id[4,32,0]  ¦  label[12,-1,0]  𝄀
+2  ¦  one  𝄀
+3  ¦  other
+set @branch=3;
+execute p using @branch;
+Subquery returns more than 1 row
+set @branch=null;
+execute p using @branch;
+➤ id[4,32,0]  ¦  label[12,-1,0]  𝄀
+2  ¦  other  𝄀
+3  ¦  other
+deallocate prepare p;
 select o.id from scalar_o o where exists (select 1 from scalar_i x where x.k=1 and exists (select 1 from scalar_aux a where a.id=3 and exists ((select y.e from scalar_i y where y.k=o.id and y.e=x.e) union all (select z.e from scalar_i z where z.k=o.id and z.e=x.e and z.k<0)))) order by o.id;
 ➤ id[4,32,0]  𝄀
 2

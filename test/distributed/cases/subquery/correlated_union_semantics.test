@@ -196,6 +196,15 @@ select exists(select (select v from scalar_i where k<o.id) from scalar_o o where
 -- A selected multi-row scalar must still fail.
 select o.id,case when o.id=0 then (select e from scalar_i where k<o.id) else 'other' end as label,coalesce(o.id,(select v from scalar_i where k<o.id)) as n from scalar_o o where o.id=3 limit 1;
 select case when o.id=3 then (select e from scalar_i where k<o.id) else 'other' end as label from scalar_o o where o.id=3;
+-- Reuse one plan across a demanded value, a cardinality error and a NULL condition.
+prepare p from 'select o.id,case when o.id=? then (select e from scalar_i i where i.k<o.id) else ''other'' end as label from scalar_o o where o.id in (2,3) order by o.id';
+set @branch=2;
+execute p using @branch;
+set @branch=3;
+execute p using @branch;
+set @branch=null;
+execute p using @branch;
+deallocate prepare p;
 -- The intermediate table has duplicate matches. Preserve every outer row exactly once.
 select o.id from scalar_o o where exists (select 1 from scalar_i x where x.k=1 and exists (select 1 from scalar_aux a where a.id=3 and exists ((select y.e from scalar_i y where y.k=o.id and y.e=x.e) union all (select z.e from scalar_i z where z.k=o.id and z.e=x.e and z.k<0)))) order by o.id;
 -- NULL in the membership list must not admit a nonmatching row.

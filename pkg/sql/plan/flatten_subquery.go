@@ -238,22 +238,49 @@ func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
 	return preProjectionOrderBys, true
 }
 
+// The first condition is evaluated for every row. A prepared comparison
+// can therefore reuse the binder's parameter casts here, even though an
+// invalid parameter can fail. Never move them out of a skipped branch.
+func scalarConditionSafe(expr *Expr, unconditional bool) bool {
+	if paginationExpressionSafeWithLiteralCasts(expr, true) {
+		return true
+	}
+	f := expr.GetF()
+	if !unconditional || f == nil || f.Func == nil || len(f.Args) != 2 {
+		return false
+	}
+	if op := f.Func.ObjName; op != "=" && op != "<=>" && !isNonEqComparison(op) {
+		return false
+	}
+	for _, arg := range f.Args {
+		if paginationExpressionSafeWithLiteralCasts(arg, true) {
+			continue
+		}
+		for arg.GetF().GetFunc().GetObjName() == "cast" && len(arg.GetF().Args) == 2 {
+			arg = arg.GetF().Args[0]
+		}
+		if arg.GetP() == nil {
+			return false
+		}
+	}
+	return true
+}
+
 // selectiveSubqueryDemand describes the rows on which a conditional argument
-// is evaluated. Only total, repeatable prefixes can be copied to an outer
-// domain; a nil result means that the demand cannot be proved here.
+// is evaluated. A nil result means that the demand cannot be proved here.
 func (builder *QueryBuilder) selectiveSubqueryDemand(functionID int32, args []*plan.Expr, index int, parent *plan.Expr) (*plan.Expr, error) {
 	demand := DeepCopyExpr(parent)
-	add := func(value *plan.Expr, operation string, negate bool) (bool, error) {
-		if value == nil || operation == "istrue" && types.T(value.Typ.Id) != types.T_bool ||
-			!paginationExpressionSafeWithLiteralCasts(value, true) {
+	add := func(value *plan.Expr, operation string) (bool, error) {
+		if value == nil || operation != "isnull" && types.T(value.Typ.Id) != types.T_bool ||
+			!scalarConditionSafe(value, demand == nil) {
 			return false, nil
 		}
-		predicate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), operation, []*plan.Expr{DeepCopyExpr(value)})
-		if err != nil {
-			return false, err
-		}
-		if negate {
-			predicate, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{predicate})
+		// A join or filter already rejects NULL. Only the opposite branch
+		// needs an explicit truth test so it accepts FALSE as well as NULL.
+		predicate := DeepCopyExpr(value)
+		var err error
+		if operation != "istrue" {
+			predicate, err = BindFuncExprImplByPlanExpr(builder.GetContext(), operation, []*plan.Expr{predicate})
 			if err != nil {
 				return false, err
 			}
@@ -266,27 +293,23 @@ func (builder *QueryBuilder) selectiveSubqueryDemand(functionID int32, args []*p
 		return true, err
 	}
 	switch functionID {
-	case function.IFF:
-		if len(args) != 3 || index < 1 || index > 2 {
-			return nil, nil
-		}
-		ok, err := add(args[0], "istrue", index != 1)
-		if !ok || err != nil {
-			return nil, err
-		}
-	case function.CASE:
+	case function.IFF, function.CASE:
 		if len(args) < 3 || len(args)%2 == 0 || index <= 0 || index >= len(args) {
 			return nil, nil
 		}
 		for i := 0; i < index; i += 2 {
-			ok, err := add(args[i], "istrue", !(index%2 == 1 && i == index-1))
+			op := "isnottrue"
+			if i == index-1 {
+				op = "istrue"
+			}
+			ok, err := add(args[i], op)
 			if !ok || err != nil {
 				return nil, err
 			}
 		}
 	case function.COALESCE, function.IFNULL:
 		for i := 0; i < index; i++ {
-			ok, err := add(args[i], "isnull", false)
+			ok, err := add(args[i], "isnull")
 			if !ok || err != nil {
 				return nil, err
 			}
@@ -953,9 +976,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
 	if guardedPartition || selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated &&
 		builder.scalarDemandAvailable(nodeID, demand) {
-		// A failed domain proof does not make a safe control-flow predicate
-		// unsafe as a scalar join condition. Rows that do not demand this value
-		// receive the ordinary empty-scalar NULL result.
+		// An undemanded value must receive the empty-scalar NULL result.
 		joinPreds = append(joinPreds, DeepCopyExpr(demand))
 	}
 	if subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0 {
@@ -1614,7 +1635,7 @@ func (builder *QueryBuilder) insertMarkJoinWithNullablePredicates(
 }
 
 func (builder *QueryBuilder) scalarDemandAvailable(nodeID int32, demand *Expr) bool {
-	return demand != nil && !hasCorrCol(demand) && paginationExpressionSafeWithLiteralCasts(demand, true) &&
+	return demand != nil &&
 		containsOnlyTags(demand, builder.collectBindingTags(builder.qry.Nodes[nodeID]))
 }
 
