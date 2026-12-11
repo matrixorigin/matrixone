@@ -202,6 +202,7 @@ ref
 9007199254740995
 9007199254740996
 9007199254740997
+DROP DATABASE IF EXISTS timestampadd_34141;
 CREATE DATABASE timestampadd_34141;
 USE timestampadd_34141;
 SET @timestampadd_34141_tz = @@session.time_zone;
@@ -211,6 +212,9 @@ INSERT INTO source VALUES ('2024-02-29 23:58:58.250001', '2024-02-29 23:58:58.25
 CREATE VIEW normalized_view AS
 SELECT TIMESTAMPADD(MINUTE, 1, dt) AS utc, TIMESTAMPADD(MINUTE, 1, ts) AS ts_utc FROM source;
 CREATE TABLE normalized_table AS SELECT utc, ts_utc FROM normalized_view;
+SHOW CREATE TABLE normalized_table;
+Table    Create Table
+normalized_table    CREATE TABLE `normalized_table` (\n  `utc` datetime(6) DEFAULT NULL,\n  `ts_utc` timestamp(6) NULL DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SELECT table_name, column_name, LOWER(data_type) AS data_type, datetime_precision FROM information_schema.columns
 WHERE table_schema = 'timestampadd_34141' AND table_name IN ('normalized_table', 'normalized_view')
 AND column_name = 'utc'

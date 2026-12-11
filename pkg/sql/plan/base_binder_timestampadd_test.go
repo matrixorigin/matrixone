@@ -46,7 +46,7 @@ func TestBindTimestampAddReturnType(t *testing.T) {
 				tc.unitType.ToType(), types.T_int64.ToType(), input,
 			})
 			require.NoError(t, err)
-			require.Equal(t, input, registered.GetReturnType())
+			require.Equal(t, types.New(tc.input, scale, scale), registered.GetReturnType())
 			for _, unit := range []string{"MINUTE", "minute", "MiNuTe", "SECOND", "HOUR", "DAY", "MONTH", "YEAR", "microsecond", ""} {
 				t.Run(fmt.Sprintf("%s/%s/%d/%s", tc.input, tc.unitType, scale, unit), func(t *testing.T) {
 					unitExpr := timestampAddTestUnit(unit, tc.unitType)
@@ -60,6 +60,7 @@ func TestBindTimestampAddReturnType(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, int32(tc.input), expr.Typ.Id)
 					require.Equal(t, wantScale, expr.Typ.Scale)
+					require.Equal(t, wantScale, expr.Typ.Width)
 					fn, overload := function.DecodeOverloadID(expr.GetF().Func.Obj)
 					require.Equal(t, int32(function.TIMESTAMPADD), fn)
 					require.Equal(t, tc.overload, overload)
@@ -94,6 +95,7 @@ func TestBindTimestampAddReturnType(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, int32(tc.oid), expr.Typ.Id)
 			require.Equal(t, tc.scale, expr.Typ.Scale)
+			require.Equal(t, tc.scale, expr.Typ.Width)
 		})
 	}
 
@@ -105,6 +107,7 @@ func TestBindTimestampAddReturnType(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int32(types.T_datetime), expr.Typ.Id)
 		require.Equal(t, int32(6), expr.Typ.Scale)
+		require.Equal(t, int32(6), expr.Typ.Width)
 	})
 
 	expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", []*Expr{
@@ -159,6 +162,7 @@ FROM normalized`)
 	require.Equal(t, "utc", columns[0].Name)
 	require.Equal(t, int32(types.T_datetime), columns[0].Typ.Id)
 	require.Equal(t, int32(6), columns[0].Typ.Scale)
+	require.Equal(t, int32(6), columns[0].Typ.Width)
 
 	q := p.GetQuery()
 	root := q.Nodes[q.Steps[len(q.Steps)-1]]

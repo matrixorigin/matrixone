@@ -17,6 +17,7 @@ package isolated
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -133,12 +134,24 @@ ORDER BY att_relname, attnum`)
 				require.NoError(t, typ.Unmarshal(raw))
 				require.Equal(t, oid, typ.Oid)
 				require.Equal(t, int32(6), typ.Scale)
+				require.Equal(t, int32(6), typ.Width)
 			}
 			require.False(t, rows.Next())
 			require.NoError(t, rows.Err())
 		})
 
-		for _, table := range []string{"normalized_view", "normalized_table"} {
+		var tableName, ddl string
+		require.NoError(t, conn.QueryRowContext(ctx, "SHOW CREATE TABLE normalized_table").Scan(&tableName, &ddl))
+		require.Equal(t, "normalized_table", tableName)
+		require.Contains(t, ddl, "`utc` datetime(6)")
+		require.Contains(t, ddl, "`ts_utc` timestamp(6)")
+		const createPrefix = "CREATE TABLE `normalized_table`"
+		definition, ok := strings.CutPrefix(ddl, createPrefix)
+		require.True(t, ok, "expected CREATE TABLE for normalized_table")
+		exec("CREATE TABLE `replayed_table`" + definition)
+		exec("INSERT INTO replayed_table SELECT utc, ts_utc FROM normalized_table")
+
+		for _, table := range []string{"normalized_view", "normalized_table", "replayed_table"} {
 			var datetime, timestamp string
 			var matches bool
 			err := conn.QueryRowContext(ctx, `SELECT utc, ts_utc,

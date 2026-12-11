@@ -4734,6 +4734,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			default:
 				// MICROSECOND and units unresolved at bind time can require all six digits.
 				returnType.Scale = 6
+				returnType.Width = returnType.Scale
 			}
 		}
 
