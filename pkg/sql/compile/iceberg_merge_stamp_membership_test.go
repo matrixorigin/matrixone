@@ -382,64 +382,72 @@ func TestIcebergMergeRecursiveSharedCTEWireOwnership(t *testing.T) {
 }
 
 func TestIcebergMergeNestedStatementSharedCTEWireOwnership(t *testing.T) {
-	sql := "with recursive seed as (select k,rand() as v from cf_scalar where k=1), r(n) as (select 1 union all select n+1 from r join seed s on s.k=1 where n<3 and s.v<1), flags as (select n from r) " +
-		"merge into gold_orders t using dim_orders s on t.id=s.id when matched and exists(select 1 from flags where n=3) then update set d=s.d"
-	q, err := buildStampProbe(t, sql)
-	require.NoError(t, err)
-	require.NoError(t, q.ValidateCorrelation())
-	wire, err := proto.Marshal(q)
-	require.NoError(t, err)
-	decoded := new(plan.Query)
-	require.NoError(t, proto.Unmarshal(wire, decoded))
-	require.NoError(t, decoded.ValidateCorrelation())
+	const suffix = "merge into gold_orders t using dim_orders s on t.id=s.id when matched and exists(select 1 from flags where n=3) then update set d=s.d"
+	for _, tc := range []struct{ name, sql string }{
+		{"statement_declarations", "with recursive seed as (select k,rand() as v from cf_scalar where k=1), r(n) as (select 1 union all select n+1 from r join seed s on s.k=1 where n<3 and s.v<1), flags as (select n from r) " + suffix},
+		{"nested_declarations", "with flags as (with recursive seed as (select k,rand() as v from cf_scalar where k=1), r(n) as (select 1 union all select n+1 from r join seed s on s.k=1 where n<3 and s.v<1) select n from r) " + suffix},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := tc.sql
+			q, err := buildStampProbe(t, sql)
+			require.NoError(t, err)
+			require.NoError(t, q.ValidateCorrelation())
+			wire, err := proto.Marshal(q)
+			require.NoError(t, err)
+			decoded := new(plan.Query)
+			require.NoError(t, proto.Unmarshal(wire, decoded))
+			require.NoError(t, decoded.ValidateCorrelation())
 
-	var shared []int32
-	for step := range decoded.Steps {
-		if decoded.IsStatementSharedCTEStep(int32(step)) {
-			shared = append(shared, int32(step))
-		}
-	}
-	require.Len(t, shared, 2)
-
-	// Find the ordinary materialized seed reader in the recursive member.
-	// Its producer has statement ownership, while the member's recursive
-	// scan must continue to read an exact round-private frontier.
-	innerStep := int32(-1)
-	frontierScan := int32(-1)
-	var find func(int32)
-	find = func(id int32) {
-		n := decoded.Nodes[id]
-		if n.NodeType == plan.Node_SINK_SCAN && len(n.SourceStep) == 1 && decoded.IsStatementSharedCTEStep(n.SourceStep[0]) {
-			innerStep = n.SourceStep[0]
-		}
-		if n.NodeType == plan.Node_RECURSIVE_SCAN {
-			frontierScan = id
-		}
-		for _, child := range n.Children {
-			find(child)
-		}
-	}
-	for _, n := range decoded.Nodes {
-		if n.NodeType == plan.Node_RECURSIVE_CTE {
-			for _, step := range n.SourceStep[1:] {
-				find(decoded.Steps[step])
+			var shared []int32
+			for step := range decoded.Steps {
+				if decoded.IsStatementSharedCTEStep(int32(step)) {
+					shared = append(shared, int32(step))
+				}
 			}
-		}
-	}
-	require.GreaterOrEqual(t, innerStep, int32(0))
-	require.GreaterOrEqual(t, frontierScan, int32(0))
-	source := decoded.Nodes[decoded.Steps[innerStep]]
-	source.StatementSharedCte = false
-	require.ErrorContains(t, decoded.ValidateCorrelation(), "statement shared CTE source closure")
-	source.StatementSharedCte = true
-	require.NoError(t, decoded.ValidateCorrelation())
+			require.Len(t, shared, 2)
 
-	// A marker cannot turn an enclosing round's private scan into a
-	// statement producer. This malformed dependency is rejected even
-	// though the caller has a valid recursive frontier.
-	original := source.Children
-	source.Children = []int32{frontierScan}
-	require.ErrorContains(t, decoded.ValidateCorrelation(), "statement shared CTE source closure")
-	source.Children = original
-	require.NoError(t, decoded.ValidateCorrelation())
+			// Find the ordinary materialized seed reader in the recursive member.
+			// Its producer has statement ownership, while the member's recursive
+			// scan must continue to read an exact round-private frontier.
+			innerStep := int32(-1)
+			frontierScan := int32(-1)
+			var find func(int32)
+			find = func(id int32) {
+				n := decoded.Nodes[id]
+				if n.NodeType == plan.Node_SINK_SCAN && len(n.SourceStep) == 1 && decoded.IsStatementSharedCTEStep(n.SourceStep[0]) {
+					innerStep = n.SourceStep[0]
+				}
+				if n.NodeType == plan.Node_RECURSIVE_SCAN {
+					frontierScan = id
+				}
+				for _, child := range n.Children {
+					find(child)
+				}
+			}
+			for _, n := range decoded.Nodes {
+				if n.NodeType == plan.Node_RECURSIVE_CTE {
+					for _, step := range n.SourceStep[1:] {
+						find(decoded.Steps[step])
+					}
+				}
+			}
+			require.GreaterOrEqual(t, innerStep, int32(0))
+			require.GreaterOrEqual(t, frontierScan, int32(0))
+			source := decoded.Nodes[decoded.Steps[innerStep]]
+			source.StatementSharedCte = false
+			require.ErrorContains(t, decoded.ValidateCorrelation(), "statement shared CTE source closure")
+			source.StatementSharedCte = true
+			require.NoError(t, decoded.ValidateCorrelation())
+
+			// A marker cannot turn an enclosing round's private scan into a
+			// statement producer. This malformed dependency is rejected even
+			// though the caller has a valid recursive frontier.
+			original := source.Children
+			source.Children = []int32{frontierScan}
+			require.ErrorContains(t, decoded.ValidateCorrelation(), "statement shared CTE source closure")
+			source.Children = original
+			require.NoError(t, decoded.ValidateCorrelation())
+
+		})
+	}
 }

@@ -6691,83 +6691,164 @@ func sqlBodyReferencesRadix(body, sqlMode string, allowPrepare bool) bool {
 func SQLMayReplayDifferentRadixCast(body, sqlMode string) bool {
 	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
 	defer mysqlparser.PutScanner(scanner)
-	// Each parenthesis frame distinguishes a literal-only operand from a
-	// compound expression. AS and comma introduce a cast target only in
-	// their owning CAST/CONVERT frame, not in ordinary projections.
+	// A nonempty radix literal with a scale-zero target is faithful only
+	// when its unsigned magnitude fits the declared integer digit budget.
+	// Overflow, positive scale and empty binary literals retain the prior
+	// fail-closed guard.
+	lossless := func(raw string, width, scale int) bool {
+		if scale != 0 || width <= 0 || width > 65 || len(raw) <= 2 {
+			return false
+		}
+		base, limit := 16, 64
+		if raw[1] == 'b' || raw[1] == 'B' {
+			base, limit = 2, 256
+		}
+		digits := strings.TrimLeft(raw[2:], "0")
+		if len(digits) > limit {
+			return false
+		}
+		var magnitude big.Int
+		if digits != "" {
+			if _, ok := magnitude.SetString(digits, base); !ok {
+				return false
+			}
+		}
+		return len(magnitude.String()) <= width
+	}
+	// Preserve lexical lookahead (including executable comments) in the
+	// same token stream rather than indexing raw SQL around a token.
+	type scannedToken struct {
+		kind, previous int
+		value          string
+	}
+	var lookahead *scannedToken
+	previousToken := 0
+	next := func() scannedToken {
+		if lookahead != nil {
+			t := *lookahead
+			lookahead = nil
+			return t
+		}
+		last := previousToken
+		token, value := scanSQLToken(scanner, &previousToken)
+		return scannedToken{kind: token, previous: last, value: value}
+	}
+	// Read exactly the DECIMAL target's optional length/scale grammar.
+	// Its balanced parentheses do not alter the enclosing expression stack.
+	decimalTarget := func(raw string) bool {
+		width, scale := 10, 0
+		t := next()
+		if t.kind != '(' {
+			lookahead = &t
+			return lossless(raw, width, scale)
+		}
+		w := next()
+		var err error
+		if w.kind != mysqlparser.INTEGRAL {
+			return false
+		}
+		width, err = strconv.Atoi(w.value)
+		if err != nil {
+			return false
+		}
+		t = next()
+		if t.kind == ',' {
+			n := next()
+			if n.kind != mysqlparser.INTEGRAL {
+				return false
+			}
+			scale, err = strconv.Atoi(n.value)
+			if err != nil {
+				return false
+			}
+			t = next()
+		}
+		return t.kind == ')' && lossless(raw, width, scale)
+	}
 	const (
 		empty = iota
 		radix
 		other
 	)
 	type frame struct {
-		kind    int
-		content int
+		kind, content int
+		literal       string
 	}
 	var stack []frame
-	note := func(content int) {
+	note := func(content int, literal string) {
 		if len(stack) == 0 {
 			return
 		}
 		f := &stack[len(stack)-1]
 		if f.content == empty {
 			f.content = content
+			f.literal = literal
 		} else {
 			f.content = other
+			f.literal = ""
 		}
 	}
-	previousToken := 0
-	operand, target := false, false
+	operand, target := "", ""
 	for {
-		last := previousToken
-		token, _ := scanSQLToken(scanner, &previousToken)
+		t := next()
+		token, last := t.kind, t.previous
 		switch token {
 		case 0:
 			return len(stack) != 0
 		case mysqlparser.LEX_ERROR:
 			return true
 		}
-		if target && (token == mysqlparser.DECIMAL || token == mysqlparser.NUMERIC) {
-			return true
+		if target != "" && (token == mysqlparser.DECIMAL || token == mysqlparser.NUMERIC) {
+			if !decimalTarget(target) {
+				return true
+			}
+			target, operand = "", ""
+			note(other, "")
+			continue
 		}
-		target = false
+		target = ""
 		switch token {
 		case '(':
 			stack = append(stack, frame{kind: last})
-			operand = false
+			operand = ""
 		case ')':
 			if len(stack) == 0 {
 				return true // unknown syntax
 			}
 			f := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			operand = f.content == radix && f.kind != mysqlparser.CAST && f.kind != mysqlparser.CONVERT && f.kind != mysqlparser.ID
-			if operand {
-				note(radix)
+			operand = ""
+			if f.content == radix && f.kind != mysqlparser.CAST && f.kind != mysqlparser.CONVERT && f.kind != mysqlparser.ID {
+				operand = f.literal
+				note(radix, operand)
 			} else {
-				note(other)
+				note(other, "")
 			}
 		case mysqlparser.HEXNUM, mysqlparser.BIT_LITERAL:
-			operand = last != mysqlparser.UNDERSCORE_BINARY
-			if operand {
-				note(radix)
+			operand = ""
+			if last != mysqlparser.UNDERSCORE_BINARY {
+				operand = t.value
+				note(radix, operand)
 			} else {
-				note(other)
+				note(other, "")
 			}
 		case mysqlparser.AS, ',':
 			if len(stack) > 0 {
 				f := stack[len(stack)-1]
-				target = f.content == radix && ((token == mysqlparser.AS && f.kind == mysqlparser.CAST) ||
-					(token == ',' && f.kind == mysqlparser.CONVERT))
+				if f.content == radix && ((token == mysqlparser.AS && f.kind == mysqlparser.CAST) ||
+					(token == ',' && f.kind == mysqlparser.CONVERT)) {
+					target = f.literal
+				}
 			}
-			note(other)
-			operand = false
+			note(other, "")
+			operand = ""
 		case mysqlparser.TYPECAST:
 			target = operand
-			note(other)
-			operand = false
+			note(other, "")
+			operand = ""
 		default:
-			note(other)
-			operand = false
+			note(other, "")
+			operand = ""
 		}
 	}
 }

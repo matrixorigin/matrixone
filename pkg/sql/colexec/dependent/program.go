@@ -839,6 +839,29 @@ func auditShareEligibleProgram(query *plan.Query, programID uint32, existence ..
 			return true
 		case plan.Node_FILTER, plan.Node_VALUE_SCAN:
 			return exists
+		case plan.Node_JOIN:
+			// A capture-free inner equijoin over proven integer or stored
+			// decimal keys is warning-free. The regular expression and
+			// child audit still checks every reachable predicate/source.
+			// Other join forms or computed/non-total keys stay per-call.
+			if !exists || n.JoinType != plan.Node_INNER || len(n.Children) != 2 || len(n.OnList) == 0 || len(n.SourceStep) != 0 {
+				return false
+			}
+			for _, on := range n.OnList {
+				if on == nil || on.GetF() == nil || on.GetF().Func == nil {
+					return false
+				}
+				f := on.GetF()
+				fid, _ := function.DecodeOverloadID(f.Func.Obj)
+				if fid != function.EQUAL || len(f.Args) != 2 ||
+					f.Args[0] == nil || f.Args[1] == nil ||
+					f.Args[0].GetCol() == nil || f.Args[1].GetCol() == nil ||
+					!tsame(&f.Args[0].Typ, &f.Args[1].Typ) ||
+					(!isInteger(f.Args[0].Typ) && !isStoredDecimalType(f.Args[0].Typ.Id)) {
+					return false
+				}
+			}
+			return true
 		}
 		return false
 	}
