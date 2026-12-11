@@ -470,7 +470,7 @@ func TestCollectTableDumpAutoIncrementState(t *testing.T) {
 
 	offsets := mock_frontend.NewMockExecResult(ctrl)
 	offsets.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-	offsets.EXPECT().GetString(ctx, uint64(0), uint64(0)).Return("hist_id", nil)
+	offsets.EXPECT().GetInt64(ctx, uint64(0), uint64(0)).Return(int64(2), nil)
 	offsets.EXPECT().GetUint64(ctx, uint64(0), uint64(1)).Return(uint64(120), nil)
 	maximum := mock_frontend.NewMockExecResult(ctrl)
 	maximum.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
@@ -478,10 +478,10 @@ func TestCollectTableDumpAutoIncrementState(t *testing.T) {
 
 	gomock.InOrder(
 		bh.EXPECT().ClearExecResultSet(),
-		bh.EXPECT().Exec(ctx, "select col_name, offset from mo_catalog.mo_increment_columns where table_id = 42").Return(nil),
+		bh.EXPECT().Exec(ctx, "select col_index, offset from mo_catalog.mo_increment_columns where table_id = 42").Return(nil),
 		bh.EXPECT().GetExecResultSet().Return([]interface{}{offsets}),
 		bh.EXPECT().ClearExecResultSet(),
-		bh.EXPECT().Exec(ctx, "select cast(coalesce(max(case when `hist_id` > 0 then `hist_id` else 0 end), 0) as unsigned) from `tpcc`.`bmsql_history`").Return(nil),
+		bh.EXPECT().Exec(ctx, "select cast(coalesce(max(case when `renamed_id` > 0 then `renamed_id` else 0 end), 0) as unsigned) from `tpcc`.`bmsql_history`").Return(nil),
 		bh.EXPECT().GetExecResultSet().Return([]interface{}{maximum}),
 	)
 
@@ -493,10 +493,35 @@ func TestCollectTableDumpAutoIncrementState(t *testing.T) {
 			tableDumpRelation: tableDumpRelation{SourceTable: "bmsql_history"},
 			relation:          rel,
 		},
-		[]incrservice.AutoColumn{{ColName: "hist_id"}},
+		[]incrservice.AutoColumn{{ColName: "renamed_id", ColIndex: 2}},
 	)
 	require.NoError(t, err)
-	require.Equal(t, []tableDumpAutoIncr{{Column: "hist_id", HighWatermark: 120}}, state)
+	require.Equal(t, []tableDumpAutoIncr{{Column: "renamed_id", HighWatermark: 120}}, state)
+}
+
+func TestCollectTableDumpAutoIncrementStateRejectsMissingSlot(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := t.Context()
+	bh := mock_frontend.NewMockBackgroundExec(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	rel.EXPECT().GetTableID(ctx).Return(uint64(42))
+
+	offsets := mock_frontend.NewMockExecResult(ctrl)
+	offsets.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+	offsets.EXPECT().GetInt64(ctx, uint64(0), uint64(0)).Return(int64(1), nil)
+	offsets.EXPECT().GetUint64(ctx, uint64(0), uint64(1)).Return(uint64(120), nil)
+	gomock.InOrder(
+		bh.EXPECT().ClearExecResultSet(),
+		bh.EXPECT().Exec(ctx, "select col_index, offset from mo_catalog.mo_increment_columns where table_id = 42").Return(nil),
+		bh.EXPECT().GetExecResultSet().Return([]interface{}{offsets}),
+	)
+
+	state, err := collectTableDumpAutoIncrementStateWithExec(
+		ctx, bh, "tpcc", tableDumpRelationRef{relation: rel},
+		[]incrservice.AutoColumn{{ColName: "renamed_id", ColIndex: 2}},
+	)
+	require.ErrorContains(t, err, `missing AUTO_INCREMENT allocator for column "renamed_id" at index 2`)
+	require.Empty(t, state)
 }
 
 func TestValidateAndApplyTableDumpAutoIncrementRestore(t *testing.T) {

@@ -593,6 +593,15 @@ CREATE TABLE multi_update_auto_plain (id INT PRIMARY KEY, v INT);
 INSERT INTO multi_update_auto_parent VALUES (1), (2);
 INSERT INTO multi_update_auto_child (id, pid) VALUES (1, 1);
 INSERT INTO multi_update_auto_plain VALUES (1, 0);
+-- DEFAULT writes zero. A missing parent rejects both target updates.
+UPDATE multi_update_auto_child c
+JOIN multi_update_auto_plain p ON c.id = p.id
+SET
+    c.pid = DEFAULT,
+    p.v = 9;
+SELECT id, pid FROM multi_update_auto_child;
+SELECT id, v FROM multi_update_auto_plain;
+INSERT INTO multi_update_auto_parent VALUES (0);
 UPDATE multi_update_auto_child c
 JOIN multi_update_auto_plain p ON c.id = p.id
 SET

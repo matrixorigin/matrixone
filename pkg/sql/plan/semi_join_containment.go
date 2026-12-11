@@ -70,12 +70,27 @@ func (builder *QueryBuilder) impliedSemiJoin(outer *planpb.Node) bool {
 	if !plainLogicalSemiJoin(inner) {
 		return false
 	}
+	return builder.containedLogicalJoinBuild(outer, inner)
+}
 
-	subset, ok := builder.readSemiContainmentRelation(outer.Children[1])
+// containedLogicalJoinBuild proves that the inner join's build-side key set is
+// contained in the outer join's build-side key set. The caller decides which
+// join to retain for its SEMI or ANTI semantics.
+func (builder *QueryBuilder) containedLogicalJoinBuild(outer, inner *planpb.Node) bool {
+	return builder.containedLogicalJoinBuildWithReader(
+		outer, inner, builder.readSemiContainmentRelation,
+	)
+}
+
+func (builder *QueryBuilder) containedLogicalJoinBuildWithReader(
+	outer, inner *planpb.Node,
+	readRelation func(int32) (*semiContainmentRelation, bool),
+) bool {
+	subset, ok := readRelation(outer.Children[1])
 	if !ok {
 		return false
 	}
-	superset, ok := builder.readSemiContainmentRelation(inner.Children[1])
+	superset, ok := readRelation(inner.Children[1])
 	if !ok || len(subset.scans) > len(superset.scans) {
 		return false
 	}
@@ -98,13 +113,20 @@ func (builder *QueryBuilder) impliedSemiJoin(outer *planpb.Node) bool {
 			)
 		}
 		left := subset.scans[pos]
-		leftTag := left.BindingTags[0]
+		leftTag, ok := semiContainmentScanTag(subset, pos)
+		if !ok {
+			return false
+		}
 		for rightPos, right := range superset.scans {
 			if used[rightPos] || !sameSemiContainmentScan(left, right) {
 				continue
 			}
+			rightTag, ok := semiContainmentScanTag(superset, rightPos)
+			if !ok {
+				continue
+			}
 			used[rightPos] = true
-			mapping[leftTag] = right.BindingTags[0]
+			mapping[leftTag] = rightTag
 			if search(pos + 1) {
 				return true
 			}
@@ -114,6 +136,15 @@ func (builder *QueryBuilder) impliedSemiJoin(outer *planpb.Node) bool {
 		return false
 	}
 	return search(0)
+}
+
+func semiContainmentScanTag(relation *semiContainmentRelation, scanIndex int) (int32, bool) {
+	for tag, index := range relation.tagToScan {
+		if index == scanIndex {
+			return tag, true
+		}
+	}
+	return 0, false
 }
 
 func plainLogicalSemiJoin(node *planpb.Node) bool {

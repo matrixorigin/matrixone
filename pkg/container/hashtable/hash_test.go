@@ -433,14 +433,19 @@ func TestInt64HashMapFindBatchSegmentLayouts(t *testing.T) {
 	for _, blockBits := range []uint8{4, 3} {
 		t.Run(fmt.Sprintf("block-bits-%d", blockBits), func(t *testing.T) {
 			// The same collision chain crosses the mask boundary in one block
-			// and a physical block boundary in the segmented layout. Tiny Go-
-			// owned cells exercise lookup without allocating native 4 MiB blocks.
-			var cells [16]Int64HashMapCell
+			// and a physical block boundary in the segmented layout. Tiny
+			// cells exercise lookup without allocating native 4 MiB blocks;
+			// they come from a pool, since lookup prefetches them.
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			cells, err := mpool.MakeSlice[Int64HashMapCell](16, mp, true)
+			require.NoError(t, err)
+			defer mpool.FreeSlice(mp, cells)
 			cells[15] = Int64HashMapCell{Key: 15, Mapped: 1}
 			cells[0] = Int64HashMapCell{Key: 31, Mapped: 2}
 			cells[1] = Int64HashMapCell{Key: 47, Mapped: 3}
-			before := cells
-			ht := Int64HashMap{blockCellCntBits: blockBits, cellCntMask: 15, cellCnt: 16, elemCnt: 3}
+			before := append([]Int64HashMapCell(nil), cells...)
+			ht := Int64HashMap{mp: mp, blockCellCntBits: blockBits, cellCntMask: 15, cellCnt: 16, elemCnt: 3}
 			for start := 0; start < len(cells); start += 1 << blockBits {
 				ht.cells = append(ht.cells, cells[start:start+(1<<blockBits)])
 			}

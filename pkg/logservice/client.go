@@ -191,6 +191,14 @@ func NewStandbyClient(ctx context.Context, sid string, cfg ClientConfig) (Standb
 func NewStandbyClientWithRetry(
 	ctx context.Context, sid string, cfg ClientConfig,
 ) StandbyClient {
+	return newStandbyClientWithRetry(ctx, sid, cfg, nil)
+}
+
+// onBackoff is an optional test observer. It runs after the retry timer is
+// created, immediately before the cancellation-aware wait begins.
+func newStandbyClientWithRetry(
+	ctx context.Context, sid string, cfg ClientConfig, onBackoff func(),
+) StandbyClient {
 	var c StandbyClient
 	createFn := func() error {
 		ctx, cancel := context.WithTimeoutCause(ctx, time.Second*5, moerr.CauseNewStandbyClientWithRetry)
@@ -212,11 +220,29 @@ func NewStandbyClientWithRetry(
 			return nil
 
 		case <-timer.C:
+			if ctx.Err() != nil {
+				return nil
+			}
 			panic("failed to create logservice client")
 
 		default:
 			if err := createFn(); err != nil {
-				time.Sleep(time.Second * 3)
+				retry := time.NewTimer(time.Second * 3)
+				if onBackoff != nil {
+					onBackoff()
+				}
+				select {
+				case <-ctx.Done():
+					retry.Stop()
+					return nil
+				case <-timer.C:
+					retry.Stop()
+					if ctx.Err() != nil {
+						return nil
+					}
+					panic("failed to create logservice client")
+				case <-retry.C:
+				}
 				continue
 			}
 			return c

@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !arm64 && !amd64
+//go:build arm64 || amd64
 
-package hashtable
+package mpool
 
-// prefetchAddrs is a no-op where there is no prefetch instruction wired up.
-func prefetchAddrs(addrs *uintptr, n int) {}
+// prefetchAddrs asks the CPU to start loading the cache line at each of the
+// first n addresses. It only hints: it reads and changes nothing.
+//
+//go:noescape
+func prefetchAddrs(addrs *uintptr, n int)

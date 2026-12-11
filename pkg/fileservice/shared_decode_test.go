@@ -1510,3 +1510,109 @@ func TestS3FSSharedDecodeCloseDuringCacheUpdate(t *testing.T) {
 	vec.Release()
 	requireDecodeDrained(t, fs.decodedReads)
 }
+
+func TestSharedDecodeInFlightOnly(t *testing.T) {
+	type ToCacheDataFunc = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	fs := newSelectedDecodeFS(t, false)
+	// A transient read can exceed the cache budget, but the registry
+	// must still charge the full allocation until all joiners return.
+	fs.decodedReads = newDecodedReadRegistry(1)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	var calls atomic.Int32
+	prepare := func(mode cacheAllocationMode) ToCacheDataFunc {
+		v := selectedDecodeVector(1)
+		e := &v.Entries[1]
+		e.DecodeSharing.InFlightOnly = true
+		e.cacheAllocationMode = mode
+		e.ToCacheData = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-resume
+			}
+			return a.CopyToCacheData(ctx, data), nil
+		}
+		finish, err := fs.prepareSharedDecode(&v)
+		require.NoError(t, err)
+		require.NotNil(t, finish)
+		t.Cleanup(finish)
+		return e.ToCacheData
+	}
+	leader, follower, late := prepare(cacheAllocationTransient), prepare(cacheAllocationTransient), prepare(cacheAllocationTransient)
+	run := func(c context.Context, f ToCacheDataFunc, a CacheDataAllocator) decodedTestResult {
+		d, err := f(c, nil, []byte("abc"), a)
+		return decodedTestResult{data: d, err: err}
+	}
+	alloc := &fs.memCache.transientDecoder
+	out := make(chan decodedTestResult, 2)
+	go func() { out <- run(ctx, leader, alloc) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("missing leader")
+	}
+	// Cacheable and transient misses must not inherit one another's
+	// admission policy, even for the same object and extent.
+	normal := &waitStartedContext{Context: ctx, started: make(chan struct{})}
+	independent := run(normal, prepare(cacheAllocationNormal), fs.memCache)
+	require.NoError(t, independent.err)
+	defer independent.data.Release()
+	select {
+	case <-normal.started:
+		t.Fatal("normal conversion joined transient allocation")
+	default:
+	}
+	wait := &waitStartedContext{Context: ctx, started: make(chan struct{})}
+	go func() { out <- run(wait, follower, alloc) }()
+	select {
+	case <-wait.started:
+	case <-ctx.Done():
+		t.Fatal("missing follower")
+	}
+	unblock()
+	a, b := <-out, <-out
+	require.NoError(t, a.err)
+	require.NoError(t, b.err)
+	require.Same(t, a.data, b.data)
+	require.EqualValues(t, 2, calls.Load())
+	requireDecodeDrained(t, fs.decodedReads)
+	a.data.Release()
+	defer b.data.Release()
+	require.Equal(t, []byte("abc"), b.data.Bytes())
+	c := run(ctx, late, alloc)
+	require.NoError(t, c.err)
+	defer c.data.Release()
+	require.NotSame(t, b.data, c.data)
+	require.EqualValues(t, 3, calls.Load())
+	requireDecodeDrained(t, fs.decodedReads)
+}
+
+func TestSharedDecodeInFlightDetachedBudget(t *testing.T) {
+	r := newDecodedReadRegistry(1)
+	key := decodedReadKey{path: "a", codec: DecodeSharing{Codec: "test", InFlightOnly: true}}
+	acquire := func(size int64) *decodedReadLease {
+		lease, leader, err := r.acquire(key, size)
+		require.NoError(t, err)
+		require.Equal(t, lease != nil, leader)
+		return lease
+	}
+	require.Nil(t, acquire(sharedDecodeMaxBytes+1))
+	old := acquire(sharedDecodeMaxBytes - 1)
+	require.NotNil(t, old)
+	d := NewBytes([]byte("x"))
+	defer d.Release()
+	require.True(t, r.finish(old.entry, d, nil))
+	// Detached, still charged, and no longer joinable.
+	require.Nil(t, acquire(2))
+	next := acquire(1)
+	require.NotNil(t, next)
+	old.release()
+	require.Same(t, next.entry, r.entries[key])
+	require.EqualValues(t, 1, r.bytes)
+	r.finish(next.entry, nil, nil)
+	next.release()
+	requireDecodeDrained(t, r)
+}
