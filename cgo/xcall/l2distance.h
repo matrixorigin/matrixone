@@ -1,5 +1,5 @@
-/* 
- * Copyright 2021 Matrix Origin
+/*
+ * Copyright 2026 Matrix Origin
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,25 +14,14 @@
  * limitations under the License.
  */
 
-#include <stddef.h>
-#include <stdio.h>
-#include <limits.h>
-#include "../mo.h"
+#ifndef _XCALL_L2DISTANCE_H_
+#define _XCALL_L2DISTANCE_H_
 
-int test_addi32() {
-    int32_t r[8192];
-    int32_t a[8192];
-    int32_t b[8192];
-    for (int i = 0; i < 8192; i++) {
-        a[i] = i;
-        b[i] = 1;
-    }
+#include "xcall_sdk.h"
 
-    int32_t rc = SignedInt_VecAdd(r, a, b, 8192, NULL, 0, 4);
-    return rc;
-}
+/* Shared by the C and CUDA entry points. */
+int32_t xc_l2_check(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut, uint8_t oid);
+int32_t xc_l2_f32_loop(XCVector *in, XCVector *out, bool sq);
+int32_t xc_l2_f64_loop(XCVector *in, XCVector *out, bool sq);
 
-int main() {
-     test_addi32();
-     return 0;
-}
+#endif /* _XCALL_L2DISTANCE_H_ */

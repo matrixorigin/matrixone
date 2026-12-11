@@ -225,6 +225,9 @@ CGO_DIR=$(ROOT_DIR)/cgo
 # cgo/ is not on that rpath, so libmo must be published into lib/ beside the
 # thirdparty libraries or the built binary cannot start.
 LIBMO_NAME := $(if $(filter darwin,$(UNAME_S)),libmo.dylib,libmo.so)
+# The XCall SDK is not linked: mo-service loads lib/$(XCALL_SDK_NAME) with
+# purego at startup (pkg/xcall). See docs/sql/xcall-sdk.md.
+XCALL_SDK_NAME := $(if $(filter darwin,$(UNAME_S)),xcall_sdk.dylib,xcall_sdk.so)
 JIEBA_DICT_SRC_DIR=$(ROOT_DIR)/pkg/monlp/tokenizer/dict
 RACE_OPT :=
 DEBUG_OPT :=
@@ -381,6 +384,8 @@ cgo: cgo-native-thirdparties-internal
 	@(cd cgo; ${MAKE} $(if $(NATIVE_BUILD_JOBS),-j$(NATIVE_BUILD_JOBS)) ${CGO_DEBUG_OPT})
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/$(LIBMO_NAME)" "$(ROOT_DIR)/lib/$(LIBMO_NAME)"
+	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
+		"$(CGO_DIR)/xcall/$(XCALL_SDK_NAME)" "$(ROOT_DIR)/lib/$(XCALL_SDK_NAME)"
 ifeq ($(MO_CL_CUDA),1)
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(ROOT_DIR)/cgo/cuda/mocl_kernel64.fatbin" \
@@ -475,10 +480,13 @@ build: config cgo jieba-dict
 .PHONY: build-with-prebuilt-native
 build-with-prebuilt-native: config jieba-dict
 	@test -f "$(CGO_DIR)/libmo.so" || test -f "$(CGO_DIR)/libmo.dylib"
+	@test -f "$(CGO_DIR)/xcall/xcall_sdk.so" || test -f "$(CGO_DIR)/xcall/xcall_sdk.dylib"
 	@test -f "$(THIRDPARTIES_INSTALL_DIR)/lib/libusearch_c.so" || test -f "$(THIRDPARTIES_INSTALL_DIR)/lib/libusearch_c.dylib"
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" "$(THIRDPARTIES_INSTALL_DIR)/lib" "$(ROOT_DIR)/lib"
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/$(LIBMO_NAME)" "$(ROOT_DIR)/lib/$(LIBMO_NAME)"
+	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
+		"$(CGO_DIR)/xcall/$(XCALL_SDK_NAME)" "$(ROOT_DIR)/lib/$(XCALL_SDK_NAME)"
 ifeq ($(MO_CL_CUDA),1)
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(ROOT_DIR)/cgo/cuda/mocl_kernel64.fatbin" \
@@ -1582,7 +1590,7 @@ install-static-check-tools:
 	  echo 'Prebuilt golangci-lint unavailable; installing the pinned version from source' >&2; \
 	fi; \
 	GOBIN="$(GOPATH)/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
-	@GOBIN="$(GOPATH)/bin" go install github.com/matrixorigin/linter/cmd/molint@v0.0.0-20261202092038-8b961f73bdc2
+	@GOBIN="$(GOPATH)/bin" go install github.com/matrixorigin/linter/cmd/molint@v0.0.0-20261210100828-691ad5e4849a
 	@GOBIN="$(GOPATH)/bin" go install github.com/apache/skywalking-eyes/cmd/license-eye@v0.4.0
 
 FRONTEND_MOCKGEN = $(CGO_OPTS) CGO_LDFLAGS="-L$(THIRDPARTIES_INSTALL_DIR)/lib -L$(CGO_DIR) -Wl,-rpath,$(CGO_DIR) -Wl,-rpath,$(THIRDPARTIES_INSTALL_DIR)/lib" GOWORK=off $(GOPATH)/bin/mockgen -build_flags="$(GO_MODULE_MODE)"
@@ -1622,7 +1630,7 @@ STATIC_CHECK_PACKAGES ?= ./...
 STATIC_CHECK_MOLINT = $(STATIC_CHECK_MOLINT_ENV) $(STATIC_CHECK_ENV) molint check $(GO_MODULE_MODE) $(STATIC_CHECK_PACKAGES)
 STATIC_CHECK_GOLANGCI = $(STATIC_CHECK_ENV) golangci-lint run -v $(GOLANGCI_LINT_CONCURRENCY_FLAG) -c .golangci.yml $(STATIC_CHECK_PACKAGES)
 static-check: override STATIC_CHECK_PACKAGES = ./...
-static-check: config err-check
+static-check: config err-check native-boundary-check
 	$(STATIC_CHECK_MOLINT)
 	$(CGO_OPTS) license-eye -c .licenserc.yml header check
 	$(CGO_OPTS) license-eye -c .licenserc.yml dep check
@@ -1691,5 +1699,10 @@ $(if $(strip $(1)$(2)),\
 endef
 
 .PHONY: err-check
+# Only pkg/common/malloc uses cgo; other native calls go through pkg/common/xcall (#34224).
+.PHONY: native-boundary-check
+native-boundary-check:
+	go run ./optools/check-native-boundary
+
 err-check:
 	$(call report-err-check,$(fmtErrs),$(errNews),$(withTimeout),$(withDeadline))
