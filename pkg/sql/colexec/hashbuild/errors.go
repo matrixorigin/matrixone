@@ -103,6 +103,73 @@ func TerminalBudgetError(ctx context.Context, err error) error {
 		resource, budgetErr.Requested, budgetErr.Used, budgetErr.Cap, action)
 }
 
+// normalizeHashBuildFailure recovers a substantive pipeline cancel cause when
+// an upstream operator reports only the cancellation observed on its context.
+// Preserve mixed errors so an independent failure is never replaced by a
+// sibling pipeline's cause.
+func normalizeHashBuildFailure(err error, pipelineCtx context.Context) error {
+	if err == nil || !isHashBuildCancellationError(err) ||
+		pipelineCtx == nil || pipelineCtx.Err() != context.Canceled ||
+		!isHashBuildCancellationFrom(err, pipelineCtx.Err()) {
+		return err
+	}
+	if cause := context.Cause(pipelineCtx); cause != nil && !isHashBuildCancellationError(cause) {
+		return cause
+	}
+	return err
+}
+
+func isHashBuildCancellationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !isHashBuildCancellationError(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		if child := wrapped.Unwrap(); child != nil {
+			return isHashBuildCancellationError(child)
+		}
+	}
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		moerr.IsMoErrCode(err, moerr.ErrQueryInterrupted)
+}
+
+func isHashBuildCancellationFrom(err, contextErr error) bool {
+	if err == nil || contextErr == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !isHashBuildCancellationFrom(child, contextErr) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		if child := wrapped.Unwrap(); child != nil {
+			return isHashBuildCancellationFrom(child, contextErr)
+		}
+	}
+	return errors.Is(err, contextErr) ||
+		moerr.IsMoErrCode(err, moerr.ErrQueryInterrupted)
+}
+
 func terminalBudgetReason(message string) string {
 	message = strings.TrimSpace(message)
 	sentinel := process.ErrHashBuildBudgetAdmission.Error()

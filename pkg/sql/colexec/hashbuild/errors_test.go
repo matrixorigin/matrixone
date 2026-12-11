@@ -17,6 +17,7 @@ package hashbuild
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -125,4 +126,27 @@ func TestTerminalBudgetError(t *testing.T) {
 			require.Same(t, joined, TerminalBudgetError(context.Background(), joined))
 		})
 	}
+}
+
+func TestNormalizeHashBuildFailure(t *testing.T) {
+	backendErr := moerr.NewBackendClosedNoCtx()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(backendErr)
+
+	t.Run("preserves cancel cause for wrapped cancellation", func(t *testing.T) {
+		got := normalizeHashBuildFailure(fmt.Errorf("input call: %w", context.Canceled), ctx)
+		require.Same(t, backendErr, got)
+	})
+
+	t.Run("keeps mixed failure", func(t *testing.T) {
+		mixed := errors.Join(context.Canceled, backendErr)
+		require.Same(t, mixed, normalizeHashBuildFailure(mixed, ctx))
+	})
+
+	t.Run("keeps cancellation without substantive cause", func(t *testing.T) {
+		canceledCtx, cancelCtx := context.WithCancel(context.Background())
+		cancelCtx()
+		wrapped := fmt.Errorf("input detail: %w", context.Canceled)
+		require.Same(t, wrapped, normalizeHashBuildFailure(wrapped, canceledCtx))
+	})
 }

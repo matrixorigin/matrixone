@@ -132,8 +132,7 @@ func (hashBuild *HashBuild) Call(proc *process.Process) (vm.CallResult, error) {
 			}
 			if err != nil {
 				err = TerminalBudgetError(proc.Ctx, err)
-				hashBuild.finalizeBuildFailure(proc, err)
-				return result, err
+				return result, hashBuild.finalizeBuildFailure(proc, err)
 			}
 
 			ctr.state = HandleRuntimeFilter
@@ -141,16 +140,14 @@ func (hashBuild *HashBuild) Call(proc *process.Process) (vm.CallResult, error) {
 		case HandleRuntimeFilter:
 			if err := hashBuild.handleRuntimeFilter(proc); err != nil {
 				err = TerminalBudgetError(proc.Ctx, err)
-				hashBuild.finalizeBuildFailure(proc, err)
-				return result, err
+				return result, hashBuild.finalizeBuildFailure(proc, err)
 			}
 
 			ctr.state = SendJoinMap
 
 		case SendJoinMap:
 			if err := hashBuild.sendJoinMap(proc); err != nil {
-				hashBuild.finalizeBuildFailure(proc, err)
-				return result, err
+				return result, hashBuild.finalizeBuildFailure(proc, err)
 			}
 			ctr.state = SendSucceed
 
@@ -239,7 +236,8 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 // returns. Consumers may already be blocked in ReceiveJoinMap/RuntimeFilter;
 // deferring publication until Reset could deadlock a pipeline scheduler that
 // waits for those consumers before cleanup.
-func (hashBuild *HashBuild) finalizeBuildFailure(proc *process.Process, err error) {
+func (hashBuild *HashBuild) finalizeBuildFailure(proc *process.Process, err error) error {
+	err = normalizeHashBuildFailure(err, proc.Ctx)
 	hashBuild.ctr.terminalMu.Lock()
 	defer hashBuild.ctr.terminalMu.Unlock()
 	hashBuild.publishBuildError(proc, err)
@@ -247,6 +245,7 @@ func (hashBuild *HashBuild) finalizeBuildFailure(proc *process.Process, err erro
 		message.FinalizeRuntimeFilterOnBuildError(hashBuild.RuntimeFilterSpec, proc.GetMessageBoard())
 		hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
 	}
+	return err
 }
 
 func (hashBuild *HashBuild) build(
