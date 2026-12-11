@@ -28,7 +28,7 @@ Db    Name    Type    Definer    Modified    Created    Security_type    Comment
 /* cloud_user */ show config;
 1
 /* cloud_user */ show events;
-1
+Db    Name    Definer    Time zone    Type    Execute at    Interval value    Interval field    Starts    Ends    Status    Originator    character_set_client    collation_connection    Database Collation
 /* cloud_user */ show plugins;
 1
 /* cloud_user */ show profiles;

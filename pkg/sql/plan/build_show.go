@@ -864,6 +864,14 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) 
 		sql = "select '' as `Charset`, '' as `Description`, '' as `Default collation`, '' as `Maxlen` where 0"
 	case tree.ShowTriggers:
 		return buildShowTriggers(stmt, ctx)
+	case tree.ShowEvents:
+		// The event scheduler is unsupported, but clients still expect the result schema.
+		sql = "select " +
+			"'' as `Db`, '' as `Name`, '' as `Definer`, '' as `Time zone`, '' as `Type`, " +
+			"cast(null as datetime) as `Execute at`, '' as `Interval value`, '' as `Interval field`, " +
+			"cast(null as datetime) as `Starts`, cast(null as datetime) as `Ends`, " +
+			"'' as `Status`, cast(0 as unsigned) as `Originator`, " +
+			"'' as `character_set_client`, '' as `collation_connection`, '' as `Database Collation` where 0"
 	default:
 		sql = "select 1 where 0"
 	}
