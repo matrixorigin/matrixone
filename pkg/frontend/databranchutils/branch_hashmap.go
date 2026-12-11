@@ -240,12 +240,6 @@ func WithBranchHashmapAllocator(allocator malloc.Allocator) BranchHashmapOption 
 	}
 }
 
-func withBranchHashmapStrictCapacity() BranchHashmapOption {
-	return func(bh *branchHashmap) {
-		bh.strictCapacity = true
-	}
-}
-
 func withBranchHashmapRawEncodedKeys() BranchHashmapOption {
 	return func(bh *branchHashmap) {
 		bh.rawEncodedKeys = true

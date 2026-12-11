@@ -1042,6 +1042,21 @@ func NewMockCompilerContext(isDml bool, proc *process.Process) *MockCompilerCont
 		pks: []int{0},
 	}
 
+	// A synthetic-PK table without a usable unique key exercises alias
+	// validation when the UPDATE arm is unreachable. Keep a generated column
+	// to check that stripping its DEFAULT slot preserves the source mapping.
+	constraintTestSchema["fake_pk_no_unique_gen"] = &Schema{
+		tblId: 88903,
+		cols: []col{
+			{"a", types.T_int32, true, 32, 0},
+			{"g", types.T_int32, true, 32, 0},
+			{catalog.FakePrimaryKeyColName, types.T_uint64, false, 0, 0},
+			{catalog.Row_ID, types.T_Rowid, false, 16, 0},
+		},
+		pks:     []int{2},
+		genCols: map[int]int{1: 0},
+	}
+
 	/*
 		create table fake_pk_comp (
 			a int,

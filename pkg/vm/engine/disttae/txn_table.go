@@ -17,6 +17,7 @@ package disttae
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"slices"
@@ -51,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
@@ -2491,7 +2493,21 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 		ibat.Clean(tbl.getTxn().workspaceMP())
 		return err
 	}
-	return tbl.getTxn().dumpBatch(ctx, tbl.getTxn().GetSnapshotWriteOffset())
+	txn := tbl.getTxn()
+	if err := txn.dumpBatch(ctx, txn.GetSnapshotWriteOffset()); err != nil {
+		return err
+	}
+	if fault.Status() {
+		_, message, injected := fault.TriggerFaultScoped(
+			objectio.FJ_CNWorkspaceWriteFailed,
+			fault.StringSelector(objectio.FJ_CNWorkspaceWriteTargetTxn, hex.EncodeToString(txn.op.Txn().ID)),
+			fault.IntSelector(objectio.FJ_CNWorkspaceWriteTargetTable, int64(tbl.tableId)),
+		)
+		if injected {
+			return moerr.NewInternalError(ctx, message)
+		}
+	}
+	return nil
 }
 
 func (tbl *txnTable) ensureSeqnumsAndTypesExpectRowid() {

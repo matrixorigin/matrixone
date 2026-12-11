@@ -56,13 +56,9 @@ func newReplayState(
 	return &replayState{
 		mode:   mode,
 		done:   done,
+		err:    err,
 		waitCh: waitCh,
 	}
-}
-
-func (s *replayState) Done(err error) {
-	s.err = err
-	close(s.waitCh)
 }
 
 func (s *replayState) WaitC() <-chan struct{} {
@@ -267,8 +263,11 @@ func (d *LogServiceDriver) Replay(
 	mode := modeGetter()
 
 	oldState := d.replayState.Load()
-	if oldState != nil && oldState.done {
-		return moerr.NewInternalErrorNoCtx("replay already done")
+	if oldState != nil {
+		if oldState.done {
+			return moerr.NewInternalErrorNoCtx("replay already done")
+		}
+		return moerr.NewInternalErrorNoCtx("concurrent replay")
 	}
 
 	replayState := newReplayState(false, nil, mode, nil)
@@ -276,10 +275,14 @@ func (d *LogServiceDriver) Replay(
 		return moerr.NewInternalErrorNoCtx("concurrent replay")
 	}
 
+	returned := false
 	defer func() {
+		if !returned {
+			err = errReplayPanicked
+		}
 		doneState := newReplayState(true, err, mode, replayState.waitCh)
 		d.replayState.Store(doneState)
-		doneState.Done(err)
+		close(doneState.waitCh)
 	}()
 
 	onLogRecord := func(r logservice.LogRecord) {
@@ -337,6 +340,7 @@ func (d *LogServiceDriver) Replay(
 	)
 
 	err = replayer.Replay(ctx)
+	returned = true
 	return
 }
 
@@ -440,5 +444,6 @@ func (d *LogServiceDriver) GetCfg() *Config {
 
 func (d *LogServiceDriver) canWrite() bool {
 	replayState := d.replayState.Load()
-	return replayState != nil && replayState.done && replayState.mode == driver.ReplayMode_ReplayForWrite
+	return replayState != nil && replayState.done && replayState.err == nil &&
+		replayState.mode == driver.ReplayMode_ReplayForWrite
 }
