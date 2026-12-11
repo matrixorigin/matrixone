@@ -90,6 +90,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -2382,6 +2383,109 @@ func TestSendNotifyMessageReportsSenderFactoryError(t *testing.T) {
 		t.Fatal("notify sender factory error did not send cleanup signal")
 	}
 	wg.Wait()
+}
+
+type notifyFailureBuildInput struct {
+	*colexec.MockOperator
+	notify func()
+}
+
+func (op *notifyFailureBuildInput) Call(proc *process.Process) (vm.CallResult, error) {
+	op.notify()
+	return vm.NewCallResult(), proc.Ctx.Err()
+}
+
+func TestHashBuildCancellationCause(t *testing.T) {
+	backend := moerr.NewBackendClosedNoCtx()
+	for _, tc := range []struct {
+		name     string
+		want     error
+		wireCode uint16
+	}{
+		{"active query", backend, moerr.ErrBackendClosed},
+		{"caller cancels after sibling failure", context.Canceled, moerr.ErrQueryInterrupted},
+		{"query deadline", context.DeadlineExceeded, moerr.ErrRPCTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(nil)
+			defer proc.Free()
+			board := message.NewMessageBoard()
+			proc.SetMessageBoard(board)
+			query, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			pipelineParent := query
+			if tc.want == context.DeadlineExceeded {
+				// Model the two contexts at publication: the pipeline retained
+				// the sibling cause while the query deadline has since expired.
+				var stop context.CancelFunc
+				query, stop = context.WithTimeoutCause(query, 0, moerr.CauseInternalExecutorExec)
+				defer stop()
+			}
+			proc.Base.GetContextBase().BuildQueryCtx(query)
+			defer proc.ResetQueryContext()
+			proc.BuildPipelineContext(pipelineParent)
+			defer proc.Cancel(nil)
+			parent := &Scope{
+				Proc:                 proc.NewContextChildProc(1),
+				RemoteReceivRegInfos: []RemoteReceivRegInfo{{Idx: 0, Uuid: uuid.UUID{1}, FromAddr: "remote-cn"}},
+			}
+			child := parent.Proc.NewContextChildProc(0)
+			results := make(chan notifyMessageResult, 1)
+			build := hashbuild.NewArgument()
+			defer build.Release()
+			build.JoinMapTag, build.JoinMapRefCnt = 1001, 1
+			build.AppendChild(&notifyFailureBuildInput{MockOperator: colexec.NewMockOperator(), notify: func() {
+				// Run the notifier while HashBuild is inside its child. Its result
+				// is buffered, so the worker can finish before the child returns.
+				var wg sync.WaitGroup
+				parent.sendNotifyMessageWithFactory(&wg, results, func(
+					context.Context, string, string, *mpool.MPool, *AnalyzeModule,
+				) (*messageSenderOnClient, error) {
+					return nil, backend
+				})
+				wg.Wait()
+				if tc.want == context.Canceled {
+					cancel()
+				}
+			}})
+			scope := &Scope{Proc: child, RootOp: build}
+			c := &Compile{proc: proc, scopes: []*Scope{scope}, MessageBoard: board}
+			require.NoError(t, c.ensureAllocationAccountLifecycle(func(snapshot mpool.AllocationAccountTerminalSnapshot) {
+				require.Zero(t, snapshot.Used)
+			}))
+			_, err := c.beginAllocationAccountAttempt()
+			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, c.finishAllocationAccountAttempt())
+				require.Zero(t, proc.Mp().CurrNB())
+			}()
+
+			runErr := scope.Run(c)
+			require.ErrorIs(t, context.Cause(child.Ctx), backend)
+			require.ErrorIs(t, runErr, tc.want)
+			require.Len(t, results, 1)
+			require.Len(t, parent.Proc.Reg.MergeReceivers[0].Ch2, 1)
+			_, terminal := (<-parent.Proc.Reg.MergeReceivers[0].Ch2).Action()
+			require.ErrorIs(t, terminal, backend)
+
+			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			_, dependency := message.ReceiveJoinMap(build.JoinMapTag, false, 0, board, ctx)
+			if tc.want == backend {
+				require.True(t, moerr.IsMoErrCode(dependency, moerr.ErrBackendClosed), dependency)
+			} else {
+				require.ErrorIs(t, dependency, tc.want)
+			}
+			var wire pipeline.Message
+			wire.SetMoError(ctx, dependency)
+			decoded, ok := wire.TryToGetMoErr()
+			require.True(t, ok)
+			require.True(t, moerr.IsMoErrCode(decoded, tc.wireCode), decoded)
+			got := collectMergeRunResults(proc, newScopeRunResult(runErr, scope), nil, results)
+			require.ErrorIs(t, got, tc.want)
+			require.Empty(t, results)
+		})
+	}
 }
 
 func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {

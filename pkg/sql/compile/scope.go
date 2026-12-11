@@ -414,9 +414,9 @@ func (s *Scope) finishRunError(phase string, rawErr error) error {
 		return nil
 	}
 	proc := s.Proc
-	queryCtx := scopeRunQueryContext(proc)
-	err, normalized := normalizeScopeRunError(rawErr, proc.Ctx, queryCtx)
-	if err != nil && isScopeCancellationError(rawErr) {
+	queryCtx := proc.QueryContext()
+	err, normalized := process.ResolvePipelineError(rawErr, proc.Ctx, queryCtx)
+	if err != nil && process.IsCancellation(rawErr) {
 		// Observe the contexts before Cleanup cancels the pipeline. Context
 		// state at this boundary does not identify the first cancellation.
 		scopeCancellationFailure.WarnLazy(func() []zap.Field {
@@ -753,7 +753,7 @@ func (s *Scope) RemoteRun(c *Compile) error {
 	runErr := err
 	runErr = suppressRemoteRunCancelError(
 		s.Proc.Ctx,
-		scopeRunQueryContext(s.Proc),
+		s.Proc.QueryContext(),
 		runErr,
 	)
 	if runErr != nil && s.Proc.Cancel != nil {
@@ -892,14 +892,14 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 			// construction is still in flight, so classify that cancellation at
 			// this boundary before cleanup chooses EventEnd versus EventError.
 			rawErr := err
-			queryCtx := scopeRunQueryContext(s.Proc)
+			queryCtx := s.Proc.QueryContext()
 			var normalized bool
-			err, normalized = normalizeScopeRunError(
+			err, normalized = process.ResolvePipelineError(
 				err,
 				s.Proc.Ctx,
 				queryCtx,
 			)
-			if isScopeCancellationError(rawErr) {
+			if process.IsCancellation(rawErr) {
 				reportParallelScopeBuildCancellation(s, rawErr, err, normalized, queryCtx)
 			}
 			err = cleanupScopePipeline(pipeline.NewMerge(s.RootOp), s.Proc, c.isPrepare, err)
@@ -1377,8 +1377,8 @@ func remoteNotifyRegistrationError(ctx, scopeCtx context.Context, err error) err
 	if errors.Is(context.Cause(ctx), errRemoteNotifyRegistrationTimeout) {
 		return errRemoteNotifyRegistrationTimeout
 	}
-	if ctx.Err() == nil && scopeCtx.Err() != nil && isScopeCancellationError(err) {
-		if cause := context.Cause(scopeCtx); cause != nil && !isScopeCancellationError(cause) {
+	if ctx.Err() == nil && scopeCtx.Err() != nil && process.IsCancellation(err) {
+		if cause := context.Cause(scopeCtx); cause != nil && !process.IsCancellation(cause) {
 			return cause
 		}
 		// The registration uses the still-live query context. A cancellation
@@ -1470,10 +1470,10 @@ func (s *Scope) sendNotifyMessageWithFactoryAndWait(
 ) {
 	// if context has done, it means the user or other part of the pipeline stops this query.
 	closeWithError := func(err error, reg *process.WaitRegister, sender *messageSenderOnClient) {
-		err, _ = normalizeScopeRunError(
+		err, _ = process.ResolvePipelineError(
 			err,
 			s.Proc.Ctx,
-			scopeRunQueryContext(s.Proc),
+			s.Proc.QueryContext(),
 		)
 		s.cancelMergeSiblingsOnError(err)
 		sendRemoteNotifyCleanupTerminal(s.Proc, reg, err)
@@ -1498,7 +1498,7 @@ func (s *Scope) sendNotifyMessageWithFactoryAndWait(
 			func() {
 				attempt := 0
 				for {
-					queryCtx := scopeRunQueryContext(s.Proc)
+					queryCtx := s.Proc.QueryContext()
 					if queryCtx == nil {
 						queryCtx = s.Proc.Ctx
 					}
@@ -1582,121 +1582,12 @@ func sendRemoteNotifyCleanupTerminal(proc *process.Process, reg *process.WaitReg
 	return false
 }
 
-func scopeRunQueryContext(proc *process.Process) context.Context {
-	if proc == nil || proc.Base == nil {
-		return nil
-	}
-	queryCtx, _ := process.GetQueryCtxFromProc(proc)
-	if queryCtx != nil {
-		return queryCtx
-	}
-	return proc.GetTopContext()
-}
-
-func isScopeCancellationError(err error) bool {
-	if err == nil {
-		return false
-	}
-	// A joined result is cancellation fallout only when every leaf is
-	// cancellation-shaped. One cancellation sibling must not hide a
-	// substantive execution failure.
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		children := joined.Unwrap()
-		if len(children) == 0 {
-			return false
-		}
-		for _, child := range children {
-			if !isScopeCancellationError(child) {
-				return false
-			}
-		}
-		return true
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		if child := wrapped.Unwrap(); child != nil {
-			return isScopeCancellationError(child)
-		}
-	}
-	return errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		moerr.IsMoErrCode(err, moerr.ErrQueryInterrupted)
-}
-
-func isScopeCancellationFrom(err error, contextErr error) bool {
-	if err == nil || contextErr == nil {
-		return false
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		children := joined.Unwrap()
-		if len(children) == 0 {
-			return false
-		}
-		for _, child := range children {
-			if !isScopeCancellationFrom(child, contextErr) {
-				return false
-			}
-		}
-		return true
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		if child := wrapped.Unwrap(); child != nil {
-			return isScopeCancellationFrom(child, contextErr)
-		}
-	}
-	return errors.Is(err, contextErr) ||
-		moerr.IsMoErrCode(err, moerr.ErrQueryInterrupted)
-}
-
-// normalizeScopeRunError distinguishes a substantive execution failure from
-// cancellation fallout. An internally canceled pipeline may finish
-// successfully, while query cancellation and substantive cancel causes remain
-// terminal and must poison the remote stream.
-func normalizeScopeRunError(
-	err error,
-	pipelineCtx context.Context,
-	queryCtx context.Context,
-) (error, bool) {
-	if err == nil || !isScopeCancellationError(err) ||
-		pipelineCtx == nil || pipelineCtx.Err() == nil {
-		return err, false
-	}
-	if queryCtx != nil {
-		if queryErr := queryCtx.Err(); queryErr != nil {
-			// WithTimeoutCause keeps DeadlineExceeded in Err and stores only
-			// diagnostics in Cause. Preserve the public timeout classification.
-			if errors.Is(queryErr, context.DeadlineExceeded) {
-				return queryErr, true
-			}
-			if !isScopeCancellationFrom(err, queryErr) {
-				return err, false
-			}
-			if cause := context.Cause(queryCtx); cause != nil {
-				return cause, true
-			}
-			return queryErr, true
-		}
-	}
-
-	// Cancellation is secondary only when every error leaf came from this
-	// pipeline. Preserve an independent error that merely raced cancellation.
-	if !isScopeCancellationFrom(err, pipelineCtx.Err()) {
-		return err, false
-	}
-	if cause := context.Cause(pipelineCtx); cause != nil {
-		err = cause
-	}
-	if isScopeCancellationError(err) && queryCtx != nil && queryCtx.Err() == nil {
-		return nil, true
-	}
-	return err, true
-}
-
 func suppressRemoteRunCancelError(
 	procCtx context.Context,
 	queryCtx context.Context,
 	err error,
 ) error {
-	err, _ = normalizeScopeRunError(err, procCtx, queryCtx)
+	err, _ = process.ResolvePipelineError(err, procCtx, queryCtx)
 	return err
 }
 
