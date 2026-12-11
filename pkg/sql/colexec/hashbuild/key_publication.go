@@ -434,29 +434,30 @@ func (hashBuild *HashBuild) takeGroupKeys() error {
 }
 
 // buildMembershipFromKeys builds the membership filter of the collected keys,
-// for handleRuntimeFilter to publish, and frees them.
-func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
+// for handleRuntimeFilter to publish, and frees them. It returns the error that keeps a
+// required membership from taking its collected keys.
+func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) error {
 	m := &hashBuild.ctr.membership
 	if !hashBuild.membershipFromKeys() {
-		return
+		return nil
 	}
 	defer m.freeKeys()
 	m.built, m.typ = true, message.RuntimeFilter_PASS
 	if m.collecting && hashBuild.MembershipGroup != nil {
 		if err := hashBuild.takeGroupKeys(); err != nil {
-			if hashBuild.membershipRequired() {
-				m.typ, m.err = message.RuntimeFilter_MEMBERSHIP, err
-			}
 			m.collecting = false
-			return
+			if hashBuild.membershipRequired() {
+				return err
+			}
+			return nil
 		}
 	}
 	if !m.collecting {
-		return
+		return nil
 	}
 	if hashBuild.ctr.hashmapBuilder.InputBatchRowCount == 0 {
 		m.typ = message.RuntimeFilter_DROP
-		return
+		return nil
 	}
 	filter, card, err := m.keys.Build(proc.Ctx, docfilter.AdmissionForService(proc.GetService()))
 	switch {
@@ -475,6 +476,7 @@ func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
 	default:
 		m.typ, m.filter, m.card = message.RuntimeFilter_MEMBERSHIP, filter, card
 	}
+	return nil
 }
 
 func (ctr *container) releaseJoinMembership() {

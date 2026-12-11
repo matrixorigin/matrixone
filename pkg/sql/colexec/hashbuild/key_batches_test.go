@@ -178,8 +178,7 @@ func collectMembership(arg *HashBuild, proc *process.Process, inputs ...*batch.B
 			return err
 		}
 	}
-	arg.buildMembershipFromKeys(proc)
-	return nil
+	return arg.buildMembershipFromKeys(proc)
 }
 
 func int64Keys(values ...int64) func(*mpool.MPool) *vector.Vector {
@@ -341,7 +340,7 @@ func TestHashBuildMembershipBloomFromCollectorGroup(t *testing.T) {
 	publish("x3")
 	require.NoError(t, tc.arg.startMembershipKeys(tc.proc))
 	require.True(t, tc.arg.ConsumesMembershipBatches())
-	tc.arg.buildMembershipFromKeys(tc.proc)
+	require.NoError(t, tc.arg.buildMembershipFromKeys(tc.proc))
 	require.Equal(t, 3, tc.arg.ctr.hashmapBuilder.InputBatchRowCount, "the rows the collectors kept")
 	m := &tc.arg.ctr.membership
 	require.NoError(t, m.err)
@@ -783,10 +782,11 @@ func TestHashBuildMembershipFromCollectorGroup(t *testing.T) {
 			}
 			require.NoError(t, tc2.arg.startMembershipKeys(tc2.proc))
 			tc2.arg.ctr.hashmapBuilder.InputBatchRowCount = 4
-			tc2.arg.buildMembershipFromKeys(tc2.proc)
+			buildErr := tc2.arg.buildMembershipFromKeys(tc2.proc)
 			m := &tc2.arg.ctr.membership
 			switch {
 			case !tc.missing:
+				require.NoError(t, buildErr)
 				require.NoError(t, m.err)
 				require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, m.typ)
 				require.EqualValues(t, 3, m.card)
@@ -794,8 +794,9 @@ func TestHashBuildMembershipFromCollectorGroup(t *testing.T) {
 					require.True(t, m.filter.Test(types.EncodeFixed(k)))
 				}
 			case tc.mustApply:
-				require.ErrorContains(t, m.err, "published 1 of 2")
+				require.ErrorContains(t, buildErr, "published 1 of 2", "a required membership fails the build")
 			default:
+				require.NoError(t, buildErr)
 				require.NoError(t, m.err)
 				require.EqualValues(t, message.RuntimeFilter_PASS, m.typ)
 			}

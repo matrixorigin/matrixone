@@ -589,7 +589,9 @@ func (hashBuild *HashBuild) build(
 	// Every input key is in the domain: release its probe scans before the map
 	// is built.
 	hashBuild.completeLocalDomain(false)
-	hashBuild.buildMembershipFromKeys(proc)
+	if err := hashBuild.buildMembershipFromKeys(proc); err != nil {
+		return err
+	}
 	replaced := hashBuild.membershipReplacesHashMap()
 	if !replaced && hashBuild.membershipOnly() {
 		if err := hashBuild.emptyMembershipBuild(); err != nil {

@@ -113,8 +113,11 @@ func (g *Group) Reset() {
 
 // Free frees untaken keys; keys published afterwards are freed at once.
 func (g *Group) Free() {
-	g.Reset()
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.freed = true
+	parts := g.parts
+	g.parts, g.registered, g.err, g.freed = nil, 0, nil, true
+	g.mu.Unlock()
+	for _, p := range parts {
+		p.Free()
+	}
 }

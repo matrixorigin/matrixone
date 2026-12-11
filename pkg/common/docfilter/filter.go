@@ -16,7 +16,6 @@ package docfilter
 
 import (
 	"math"
-	"slices"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
@@ -333,40 +332,64 @@ type BloomKeys struct {
 	admission MemoryAdmission
 	parts     [][]uint64
 	releases  []func()
+	keys      uint64
 }
+
+// bloomHashChunkWords is the words of one chunk of hashes, 64 KiB; a larger batch gets a
+// chunk of its own, rounded to whole 8 KiB pages so its allocation is what is reserved.
+const (
+	bloomHashChunkWords = 8 << 10
+	bloomHashPageWords  = 1 << 10
+)
 
 // NewBloomKeys returns an empty collection of keys hashed with seed, whose memory is
 // reserved with admission.
 func NewBloomKeys(seed uint64, admission MemoryAdmission) *BloomKeys {
-	return &BloomKeys{seed: seed, admission: admission, parts: [][]uint64{nil}}
+	return &BloomKeys{seed: seed, admission: admission}
 }
 
-// Add adds the hashes of the non-NULL keys of v.
+// Add adds the hashes of the non-NULL keys of v. A constant adds one hash for all its
+// rows; every row counts as a key.
 func (b *BloomKeys) Add(v *vector.Vector) error {
-	cur := &b.parts[len(b.parts)-1]
-	need := 2 * v.Length()
-	if free := cap(*cur) - len(*cur); free < need {
-		grow := max(cap(*cur), need)
-		release, err := acquireMemory(b.admission, int64(grow)*8)
+	keys, stored := nonNullKeys(v)
+	if keys == 0 {
+		return nil
+	}
+	need := 2 * stored
+	if len(b.parts) == 0 || cap(b.parts[len(b.parts)-1])-len(b.parts[len(b.parts)-1]) < need {
+		words := max(need, bloomHashChunkWords)
+		words = (words + bloomHashPageWords - 1) / bloomHashPageWords * bloomHashPageWords
+		release, err := acquireMemory(b.admission, int64(words)*8)
 		if err != nil {
 			return err
 		}
 		if release != nil {
 			b.releases = append(b.releases, release)
 		}
-		*cur = slices.Grow(*cur, grow)
+		b.parts = append(b.parts, make([]uint64, 0, words))
 	}
+	cur := &b.parts[len(b.parts)-1]
 	*cur = bloomfilter.HashVector(b.seed, v, *cur)
+	b.keys += uint64(keys)
 	return nil
+}
+
+// nonNullKeys returns the non-NULL keys of v and the hashes HashVector stores for them:
+// one for a non-null constant.
+func nonNullKeys(v *vector.Vector) (keys, stored int) {
+	if v.IsConst() {
+		if v.IsConstNull() || v.Length() == 0 {
+			return 0, 0
+		}
+		return v.Length(), 1
+	}
+	keys = v.Length() - v.GetNulls().Count()
+	return keys, keys
 }
 
 // Keys returns the number of keys added, duplicates included.
 func (b *BloomKeys) Keys() uint64 {
-	var n uint64
-	for _, p := range b.parts {
-		n += uint64(len(p) / 2)
-	}
-	return n
+	return b.keys
 }
 
 // Merge moves the hashes of others into b.
@@ -377,7 +400,8 @@ func (b *BloomKeys) Merge(others ...*BloomKeys) error {
 		}
 		b.parts = append(b.parts, o.parts...)
 		b.releases = append(b.releases, o.releases...)
-		o.parts, o.releases = nil, nil
+		b.keys += o.keys
+		o.parts, o.releases, o.keys = nil, nil, 0
 	}
 	return nil
 }
@@ -413,7 +437,7 @@ func (b *BloomKeys) Free() {
 	if b == nil {
 		return
 	}
-	b.parts = nil
+	b.parts, b.keys = nil, 0
 	for _, r := range b.releases {
 		r()
 	}
