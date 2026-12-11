@@ -15,9 +15,18 @@
 package plan
 
 import (
+	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 )
+
+// CSVUsesDoubledEnclosureEscape reports whether the explicit escape is
+// also the explicit nonempty enclosure. Omitted and empty enclosures
+// retain legacy decoding, even when LOAD defaults its framing to double quotes.
+func CSVUsesDoubledEnclosureEscape(fields *tree.Fields) bool {
+	return fields != nil && fields.EnclosedBy != nil && fields.EnclosedBy.Value != 0 &&
+		fields.EscapedBy != nil && fields.EscapedBy.Value == fields.EnclosedBy.Value
+}
 
 // CSVConfigForLoad maps LOAD options to the parser grammar shared by prescan and execution.
 func CSVConfigForLoad(extern *tree.ExternParam) *csvparser.CSVConfig {
@@ -71,6 +80,14 @@ func CSVConfigForLoad(extern *tree.ExternParam) *csvparser.CSVConfig {
 		// default) means no marker, so every line is data. A configured marker
 		// skips lines whose raw prefix matches it (checked before unquoting).
 		Comment: GetCSVComment(extern),
+	}
+
+	// Keep persisted external-table CSV definitions on their existing reader
+	// behavior. LOAD and its OUTFILE replay use the explicit MySQL dialect.
+	if extern.ExternType == int32(pbplan.ExternType_LOAD) && extern.Format != tree.JSONLINE &&
+		CSVUsesDoubledEnclosureEscape(extern.Tail.Fields) {
+		config.DoubledEnclosureEscape = true
+		config.Null = nil // The dialect uses bare NULL, not a backslash marker.
 	}
 
 	if extern.Format == tree.JSONLINE {
