@@ -980,6 +980,27 @@ func TestParallelScopeGenerationsReleasedAtCompileResetBoundary(t *testing.T) {
 	scopeToParallel.release()
 }
 
+func TestValueScanWithoutProjectedColumns(t *testing.T) {
+	for _, rows := range []int32{0, 3} {
+		t.Run(fmt.Sprintf("%d rows", rows), func(t *testing.T) {
+			c := NewMockCompile(t)
+			node := &plan.Node{
+				NodeType:   plan.Node_VALUE_SCAN,
+				TableDef:   &plan.TableDef{},
+				RowsetData: &plan.RowsetData{RowCount: rows},
+			}
+			op, err := constructValueScan(c.proc, node)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				op.Free(c.proc, false, nil)
+				op.Release()
+			})
+			require.Equal(t, int(rows), op.Batchs[0].RowCount())
+			require.Empty(t, op.Batchs[0].Vecs)
+		})
+	}
+}
+
 func TestCompileExternValueScan(t *testing.T) {
 	testCompile := NewMockCompile(t)
 	testCompile.cnList = engine.Nodes{engine.Node{Addr: "cn1:6001"}, engine.Node{Addr: "cn2:6001"}}

@@ -73,9 +73,6 @@ func (builder *QueryBuilder) buildResultScan(tbl *tree.TableFunction, ctx *BindC
 		return 0, err
 	}
 	logutil.Infof("buildResultScan : get save query result path is %s, uuid is %s", path, uuid.String())
-	if len(path) == 0 {
-		return 0, moerr.NewInvalidInputf(builder.GetContext(), "empty %s", "query result")
-	}
 	typs := make([]types.Type, len(cols))
 	for i, c := range cols {
 		typs[i] = types.New(types.T(c.Typ.Id), c.Typ.Width, c.Typ.Scale)
@@ -95,6 +92,19 @@ func (builder *QueryBuilder) buildResultScan(tbl *tree.TableFunction, ctx *BindC
 		TableType:     "query_result",
 		Cols:          cols,
 		Name2ColIndex: name2ColIndex,
+	}
+	if path == "" {
+		rowset := &plan.RowsetData{Cols: make([]*plan.ColData, len(cols))}
+		for i := range rowset.Cols {
+			rowset.Cols[i] = &plan.ColData{}
+		}
+		return builder.appendNode(&plan.Node{
+			NodeType:     plan.Node_VALUE_SCAN,
+			RowsetData:   rowset,
+			TableDef:     tableDef,
+			BindingTags:  []int32{builder.genNewBindTag()},
+			NotCacheable: true,
+		}, ctx), nil
 	}
 	// build external param
 	p := &tree.ExternParam{

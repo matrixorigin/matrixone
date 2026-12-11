@@ -20,6 +20,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/golang/mock/gomock"
@@ -38,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend/constant"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -53,6 +55,76 @@ func newLocalETLFS(t *testing.T, fsName string) fileservice.FileService {
 	fs, err := fileservice.NewLocalETLFS(fsName, dir)
 	assert.Nil(t, err)
 	return fs
+}
+
+func TestReadSavedLegacyEmptyQueryResult(t *testing.T) {
+	ctx := t.Context()
+	fs := newLocalETLFS(t, defines.SharedFileServiceName)
+	defer fs.Close(ctx)
+	owner := &TenantInfo{Tenant: "legacy", TenantID: 7, UserID: 9}
+	columns := &plan.ResultColDef{ResultCols: []*plan.ColDef{
+		{Name: "id", Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}},
+		{Name: "value", Typ: plan.Type{Id: int32(types.T_varchar), Width: 4}},
+	}}
+	encoded, err := columns.Marshal()
+	require.NoError(t, err)
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		change    func(*catalog.Meta)
+		nullCount bool
+		caller    *TenantInfo
+		wantError bool
+	}{
+		{name: "verified empty", caller: owner},
+		{name: "expired", caller: owner, wantError: true, change: func(m *catalog.Meta) {
+			m.ExpiredTime = types.UnixToTimestamp(now.Add(-time.Minute).Unix())
+		}},
+		{name: "another user", caller: &TenantInfo{Tenant: owner.Tenant, TenantID: 7, UserID: 10}, wantError: true},
+		{name: "another account", caller: &TenantInfo{Tenant: owner.Tenant, TenantID: 8, UserID: 9}, wantError: true},
+		{name: "mismatched statement id", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.QueryId = uuid.New() }},
+		{name: "corrupt columns", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.Columns = "\xff" }},
+		{name: "missing columns", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.Columns = "" }},
+		{name: "no saved rows with nonempty original result", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.QueryRowCount = 1 }},
+		{name: "nonzero saved rows", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.SaveRowCount = 1 }},
+		{name: "nonzero size", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.ResultSize = 1 }},
+		{name: "null row count", caller: owner, nullCount: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := uuid.New()
+			meta := catalog.Meta{
+				QueryId: id, AccountId: owner.TenantID, UserId: owner.UserID, Columns: string(encoded),
+				CreateTime:  types.UnixToTimestamp(now.Add(-time.Hour).Unix()),
+				ExpiredTime: types.UnixToTimestamp(now.Add(time.Hour).Unix()),
+			}
+			if tc.change != nil {
+				tc.change(&meta)
+			}
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			bat, err := buildQueryResultMetaBatch(&meta, mp)
+			require.NoError(t, err)
+			defer bat.Clean(mp)
+			if tc.nullCount {
+				bat.Vecs[catalog.SAVED_ROW_COUNT_IDX].SetNull(0)
+			}
+			writer, err := objectio.NewObjectWriterSpecial(objectio.WriterQueryResult, catalog.BuildQueryResultMetaPath(owner.Tenant, id.String()), fs)
+			require.NoError(t, err)
+			_, err = writer.Write(bat)
+			require.NoError(t, err)
+			_, err = writer.WriteEnd(ctx)
+			require.NoError(t, err)
+
+			cols, path, err := readSavedQueryResult(ctx, fs, owner.Tenant, tc.caller, id.String())
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, columns.ResultCols, cols)
+			require.Empty(t, path)
+		})
+	}
 }
 
 // Tests that seed a synthetic role policy can use it without a storage engine
@@ -184,7 +256,6 @@ func Test_saveQueryResultMeta(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 			var err error
-			var retColDef *plan.ResultColDef
 			var files []resultFileInfo
 			//prepare session
 			ses := newTestSession(t, ctrl)
@@ -261,11 +332,11 @@ func Test_saveQueryResultMeta(t *testing.T) {
 			err = saveMeta(ctx, ses)
 			assert.Nil(t, err)
 
-			retColDef, err = openResultMeta(ctx, ses, testUUID.String())
+			retColDef, path, err := openResultMeta(ctx, ses, testUUID.String())
 			assert.Nil(t, err)
 			assert.NotNil(t, retColDef)
 
-			files, err = getResultFiles(ctx, ses, testUUID.String())
+			files, err = getResultFiles(ctx, proc.Base.FileService, testUUID.String(), path)
 			assert.Nil(t, err)
 			assert.Equal(t, len(files), blockCnt)
 			for i := 0; i < blockCnt; i++ {
@@ -381,6 +452,7 @@ func TestGetQueryResultMetaKeepsOriginCase(t *testing.T) {
 			ses.GetTxnCompileCtx().execCtx = &ExecCtx{
 				reqCtx: context.TODO(),
 				proc:   proc,
+				ses:    ses,
 			}
 
 			colDefs := []*plan.ColDef{
@@ -399,6 +471,7 @@ func TestGetQueryResultMetaKeepsOriginCase(t *testing.T) {
 			ses.ast = asts[0]
 			ses.p = &plan.Plan{}
 
+			require.NoError(t, initQueryResulConfig(ctx, ses))
 			err = saveMeta(ctx, ses)
 			assert.Nil(t, err)
 
@@ -438,7 +511,7 @@ func Test_openResultMeta_NotFound(t *testing.T) {
 			// Use a non-existent query id
 			nonExistentQueryId := "00000000-0000-0000-0000-000000000000"
 
-			_, err := openResultMeta(ctx, ses, nonExistentQueryId)
+			_, _, err := openResultMeta(ctx, ses, nonExistentQueryId)
 			assert.NotNil(t, err)
 			// Verify the error message contains the query id
 			assert.Contains(t, err.Error(), nonExistentQueryId)
@@ -491,7 +564,9 @@ func Test_getResultFiles_NotFound(t *testing.T) {
 			ses.p = &plan.Plan{}
 
 			// Save a batch to create result file
+			require.NoError(t, initQueryResulConfig(ctx, ses))
 			data := newBatch(typs, 1, proc)
+			defer data.Clean(proc.Mp())
 			err = saveBatch(ctx, ses, data)
 			assert.Nil(t, err)
 
@@ -501,7 +576,8 @@ func Test_getResultFiles_NotFound(t *testing.T) {
 
 			// Get the result file path and delete it
 			_, str, err := ses.GetTxnCompileCtx().GetQueryResultMeta(testUUID.String())
-			assert.Nil(t, err)
+			require.NoError(t, err)
+			require.NotEmpty(t, str)
 			fileList := strings.Split(str, ",")
 			for _, file := range fileList {
 				file = strings.TrimSpace(file)
@@ -512,8 +588,8 @@ func Test_getResultFiles_NotFound(t *testing.T) {
 			}
 
 			// Now getResultFiles should return NewResultFileNotFound error
-			_, err = getResultFiles(ctx, ses, testUUID.String())
-			assert.NotNil(t, err)
+			_, err = getResultFiles(ctx, proc.Base.FileService, testUUID.String(), str)
+			require.Error(t, err)
 			// Verify the error message contains the query id
 			assert.Contains(t, err.Error(), testUUID.String())
 			assert.Contains(t, err.Error(), "query id")

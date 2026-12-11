@@ -2813,7 +2813,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 	case plan.Node_VALUE_SCAN:
 		node.NotCacheable = true
-		// VALUE_SCAN always have one column now
 		if node.TableDef == nil { // like select 1,2
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
 				Typ:  plan.Type{Id: int32(types.T_int64)},
@@ -2846,6 +2845,11 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				})
 			}
 
+			if len(newData) == 0 && len(node.RowsetData.Cols) > 0 {
+				// A projection such as COUNT(*) can drop all columns while
+				// still depending on the number of rows in the scan.
+				node.RowsetData.RowCount = int32(len(node.RowsetData.Cols[0].Data))
+			}
 			node.TableDef.Cols = newCols
 			node.RowsetData.Cols = newData
 		}
