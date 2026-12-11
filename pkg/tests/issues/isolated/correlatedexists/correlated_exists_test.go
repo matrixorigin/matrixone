@@ -320,9 +320,10 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 		const cte = "with matches as (select i.g from inner_json i where i.k <=> o.k and rand() >= 0) " +
 			"select g from matches order by g limit 1 offset 1"
 		type execution struct {
-			args       []any
-			want       []int
-			outOfRange bool
+			args         []any
+			want         []int
+			invalidBound bool
+			outOfRange   bool
 		}
 		for _, consumer := range []struct {
 			name, query          string
@@ -364,22 +365,22 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 						{args: []any{1}, want: consumer.second}, {args: []any{0}, want: consumer.empty},
 					}},
 					{direct, "limit 1 offset ?", []execution{
-						{args: []any{nil}, want: consumer.first}, {args: []any{1}, want: consumer.second},
+						{args: []any{nil}, invalidBound: true}, {args: []any{1}, want: consumer.second},
 						{args: []any{0}, want: consumer.first},
 					}},
 					{direct, "limit ?", []execution{
-						{args: []any{nil}, want: consumer.empty}, {args: []any{1}, want: consumer.first},
+						{args: []any{nil}, invalidBound: true}, {args: []any{1}, want: consumer.first},
 						{args: []any{0}, want: consumer.empty},
 					}},
 					{direct, "limit 0 offset ?", []execution{
 						{args: []any{1}, want: consumer.empty}, {args: []any{-1}, outOfRange: true},
 					}},
 					{direct, "limit ? offset ?", []execution{
-						{args: []any{nil, nil}, want: consumer.empty}, {args: []any{nil, 1}, want: consumer.empty},
-						{args: []any{1, nil}, want: consumer.first}, {args: []any{1, 1}, want: consumer.second},
+						{args: []any{nil, nil}, invalidBound: true}, {args: []any{nil, 1}, invalidBound: true},
+						{args: []any{1, nil}, invalidBound: true}, {args: []any{1, 1}, want: consumer.second},
 					}},
 					{standalone, "offset ?", []execution{
-						{args: []any{nil}, want: consumer.first}, {args: []any{1}, want: standaloneSecond},
+						{args: []any{nil}, invalidBound: true}, {args: []any{1}, want: standaloneSecond},
 					}},
 				} {
 					query := fmt.Sprintf(consumer.query, page.input+page.clause)
@@ -394,17 +395,21 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 						t.Helper()
 						for _, execution := range runs {
 							t.Run(fmt.Sprint(execution.args), func(t *testing.T) {
-								if execution.outOfRange {
+								if execution.invalidBound || execution.outOfRange {
 									rows, err := run(t, execution.args)
 									if err == nil {
 										defer func() { require.NoError(t, rows.Close()) }()
-										require.False(t, rows.Next(), "negative pagination returned a row")
+										require.False(t, rows.Next(), "invalid pagination returned a row")
 										err = rows.Err()
 									}
 									var mysqlErr *mysql.MySQLError
 									require.ErrorAs(t, err, &mysqlErr)
-									require.Equal(t, uint16(1690), mysqlErr.Number)
-									require.Equal(t, "22003", string(mysqlErr.SQLState[:]))
+									if execution.invalidBound {
+										require.Equal(t, "internal error: invalid dependent limit bound", mysqlErr.Message)
+									} else {
+										require.Equal(t, uint16(1690), mysqlErr.Number)
+										require.Equal(t, "22003", string(mysqlErr.SQLState[:]))
+									}
 									return
 								}
 								checkQuery(t, query, func() (*sql.Rows, error) {

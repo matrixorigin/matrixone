@@ -161,13 +161,14 @@ func TestDependentPaginationNullBounds(t *testing.T) {
 		name          string
 		limit, offset *plan.Expr
 		want          []int32
+		invalidBound  bool
 	}{
-		{"null limit", nullableBound, nil, nil},
-		{"null limit with offset", nullableBound, one, nil},
-		{"null offset", nil, nullableBound, []int32{10, 20}},
-		{"null offset with limit", one, nullableBound, []int32{10}},
-		{"both null", nullableBound, nullableBound, nil},
-		{"non-null control", one, one, []int32{20}},
+		{"null limit", nullableBound, nil, nil, true},
+		{"null limit with offset", nullableBound, one, nil, true},
+		{"null offset", nil, nullableBound, nil, true},
+		{"null offset with limit", one, nullableBound, nil, true},
+		{"both null", nullableBound, nullableBound, nil, true},
+		{"non-null control", one, one, []int32{20}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := &plan.Query{
@@ -197,6 +198,12 @@ func TestDependentPaginationNullBounds(t *testing.T) {
 			execution, err := template.NewExecution(proc, proc.Mp())
 			require.NoError(t, err)
 			defer func() { require.NoError(t, execution.Close()) }()
+			if tc.invalidBound {
+				b, err := execution.Next(proc.Ctx)
+				require.Nil(t, b)
+				require.EqualError(t, err, "internal error: invalid dependent limit bound")
+				return
+			}
 			var got []int32
 			for {
 				b, err := execution.Next(proc.Ctx)

@@ -806,15 +806,10 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 					task, err := c.boundFrame.Task(c.boundPC)
 					return vm.ContinuationStep{Child: task}, err
 				}
-				if value.Length() != 1 || value.GetType().Oid != types.T_uint64 {
+				if value.Length() != 1 || value.IsNull(0) || value.GetType().Oid != types.T_uint64 {
 					return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "invalid dependent limit bound")
 				}
-				// Match the ordinary operators: a NULL limit emits no
-				// rows and a NULL offset skips none.
-				var v uint64
-				if !value.IsNull(0) {
-					v = vector.GetFixedAtNoTypeCheck[uint64](value, 0)
-				}
+				v := vector.GetFixedAtNoTypeCheck[uint64](value, 0)
 				if c.boundPC == c.template.limitIndex {
 					c.limit = v
 				} else {
