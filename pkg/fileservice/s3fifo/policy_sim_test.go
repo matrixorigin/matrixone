@@ -670,7 +670,8 @@ func TestPolicyLoopOfVariedSizes(t *testing.T) {
 			trace = append(trace, simAccess{key: uint64(k), size: sizes[k]})
 		}
 	}
-	r2 := compare(t, "varied", total/4, trace, 5*keys)
+	// These assertions do not consume OPT; skip its construction and full-trace simulation.
+	r2 := compare(t, "varied", total/4, trace, 5*keys, false)
 	require.Greater(t, r2["wtinylfu"].byteHit(), 0.24)
 	require.Less(t, r2["wtinylfu"].insertedBytes, total/20, "few misses enter cache memory")
 }
