@@ -1702,6 +1702,8 @@ func setMysqlColumnTypeInfo(ctx context.Context, typ types.Type, col *MysqlColum
 	return nil
 }
 
+const mysqlDecimalNotSpecified = 0x1f
+
 func setMysqlColumnTypeMetadata(col *MysqlColumn, typ types.Type) {
 	if typ.IsDecimal() {
 		// DECIMAL display length depends on scale and signedness, not just precision.
@@ -1711,6 +1713,12 @@ func setMysqlColumnTypeMetadata(col *MysqlColumn, typ types.Type) {
 		col.SetLength(uint32(types.MaxVarcharLen))
 	} else {
 		setColLength(col, typ.Width)
+	}
+	// Clients use MySQL's unspecified scale when decoding binary FLOAT and DOUBLE.
+	if (typ.Oid == types.T_float32 || typ.Oid == types.T_float64) &&
+		(typ.Scale < 0 || typ.Width == 0 && typ.Scale == 0) {
+		col.SetDecimal(mysqlDecimalNotSpecified)
+		return
 	}
 	// Text scale can carry a charset selector. The wire decimals field is
 	// reserved for numeric and temporal precision.
