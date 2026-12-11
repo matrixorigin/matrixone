@@ -2088,6 +2088,19 @@ func createPrepareStmtInSession(
 		owner, originSQL, sqlMode)
 	var comp *compile.Compile
 	prepareControl := preparePlan.GetDcl().GetPrepare()
+	legacyIDs, err := legacyEmptyResultScanIDs(prepareControl.GetPlan())
+	if err != nil {
+		return nil, err
+	}
+	if len(legacyIDs) != 0 {
+		// PREPARE exposes the saved column definitions before EXECUTE runs the
+		// ordinary result-scan privilege check.
+		authStats, err := checkPrivilege(owner.GetService(), legacyIDs, execCtx.reqCtx, owner)
+		if err != nil {
+			return nil, err
+		}
+		statistic.StatsInfoFromContext(execCtx.reqCtx).PermissionAuth.Add(&authStats)
+	}
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
 	var roleRules *roleRuleCache
 	var optionalRewrites bool

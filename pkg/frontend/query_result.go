@@ -500,6 +500,44 @@ func isResultQuery(proc *process.Process, p *plan.Plan) ([]string, error) {
 	return uuids, nil
 }
 
+func legacyEmptyResultScanIDs(p *plan.Plan) ([]string, error) {
+	var ids []string
+	for _, n := range p.GetQuery().GetNodes() {
+		if n.GetNodeType() != plan.Node_EXTERNAL_SCAN || n.GetExternScan().GetType() != int32(plan.ExternType_RESULT_SCAN) {
+			continue
+		}
+		table := n.GetTableDef()
+		var source tree.ExternParam
+		if err := json.Unmarshal([]byte(table.GetCreatesql()), &source); err != nil {
+			return nil, err
+		}
+		if source.Filepath == "" {
+			ids = append(ids, table.GetName())
+		}
+	}
+	return ids, nil
+}
+
+func revalidatePreparedLegacyResults(ctx context.Context, fs fileservice.FileService, tenant *TenantInfo, p *plan.Plan) error {
+	ids, err := legacyEmptyResultScanIDs(p)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	if tenant == nil {
+		return moerr.NewResultFileNotFound(ctx, ids[0])
+	}
+	for _, id := range ids {
+		_, path, err := readSavedQueryResult(ctx, fs, tenant.GetTenant(), tenant, id)
+		if err != nil {
+			return err
+		}
+		if path != "" {
+			return moerr.NewInvalidInput(ctx, "saved query result changed since preparation")
+		}
+	}
+	return nil
+}
+
 func checkPrivilege(sid string, uuids []string, reqCtx context.Context, ses *Session) (statistic.StatsArray, error) {
 	var stats statistic.StatsArray
 	stats.Reset()

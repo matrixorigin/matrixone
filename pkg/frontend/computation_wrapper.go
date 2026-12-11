@@ -997,6 +997,11 @@ func initExecuteStmtParamWithResolverInSession(
 		return nil, nil, nil, "", false, err
 	}
 	reqCtx = execCtx.reqCtx
+	// A cached legacy result scan has no data file to reopen. Check the
+	// metadata again so a previous bind cannot outlive its TTL.
+	if err := revalidatePreparedLegacyResults(reqCtx, cwft.proc.Base.FileService, owner.GetTenantInfo(), preparePlan.Plan); err != nil {
+		return nil, nil, nil, "", false, err
+	}
 
 	// Recreate the cached compile only when a plan dependency changed.
 	// Otherwise the cached compile is reused as-is: Compile.Reset clears

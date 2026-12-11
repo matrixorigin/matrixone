@@ -115,12 +115,24 @@ func TestReadSavedLegacyEmptyQueryResult(t *testing.T) {
 			_, err = writer.WriteEnd(ctx)
 			require.NoError(t, err)
 
+			prepared := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{Nodes: []*plan.Node{{
+				NodeType:   plan.Node_EXTERNAL_SCAN,
+				ExternScan: &plan.ExternScan{Type: int32(plan.ExternType_RESULT_SCAN)},
+				TableDef:   &plan.TableDef{Name: id.String(), TableType: "query_result", Createsql: `{"Filepath":""}`},
+			}}}}}
+			ids, err := isResultQuery(nil, prepared)
+			require.NoError(t, err)
+			require.Equal(t, []string{id.String()}, ids, "the ordinary saved-result privilege check must see the legacy scan")
+			executeErr := revalidatePreparedLegacyResults(ctx, fs, tc.caller, prepared)
+
 			cols, path, err := readSavedQueryResult(ctx, fs, owner.Tenant, tc.caller, id.String())
 			if tc.wantError {
 				require.Error(t, err)
+				require.Error(t, executeErr)
 				return
 			}
 			require.NoError(t, err)
+			require.NoError(t, executeErr)
 			require.Equal(t, columns.ResultCols, cols)
 			require.Empty(t, path)
 		})

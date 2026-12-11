@@ -1874,6 +1874,10 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 	param.ExternType = externScan.Type
 	param.FileService = c.proc.Base.FileService
 	param.Ctx = process.SQLFileAccessContext(c.proc.Ctx, c.proc)
+	if param.ExternType == int32(plan.ExternType_RESULT_SCAN) && param.Filepath == "" {
+		// A verified legacy result has no external file to initialize.
+		return param, nil
+	}
 
 	if externScan.Type == int32(plan.ExternType_EXTERNAL_TB) || externScan.Type == int32(plan.ExternType_RESULT_SCAN) {
 		switch param.ScanType {
@@ -1930,6 +1934,11 @@ func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.Extern
 			c.proc.Infof(c.proc.Ctx, "read dir cost %v", time.Since(t))
 		}
 	case int32(plan.ExternType_RESULT_SCAN):
+		// The frontend verified that an empty path is a legacy zero-row result.
+		// Leave the file list empty so the usual no-input scan returns zero rows.
+		if param.Filepath == "" {
+			return nil, nil, nil
+		}
 		fileList = strings.Split(param.Filepath, ",")
 		for i := range fileList {
 			fileList[i] = strings.TrimSpace(fileList[i])

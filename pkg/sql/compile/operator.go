@@ -2337,11 +2337,7 @@ func constructValueScan(proc *process.Process, node *plan.Node) (*value_scan.Val
 	op.ColCount = len(node.TableDef.Cols)
 	op.Batchs = make([]*batch.Batch, 2)
 	op.Batchs[0] = batch.NewWithSize(len(node.RowsetData.Cols))
-	rowCount := int(node.RowsetData.RowCount)
-	if len(node.RowsetData.Cols) > 0 {
-		rowCount = len(node.RowsetData.Cols[0].Data)
-	}
-	op.Batchs[0].SetRowCount(rowCount)
+	op.Batchs[0].SetRowCount(len(node.RowsetData.Cols[0].Data))
 	rowsetData := &plan.RowsetData{
 		Cols: make([]*plan.ColData, op.ColCount),
 	}

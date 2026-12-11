@@ -93,19 +93,6 @@ func (builder *QueryBuilder) buildResultScan(tbl *tree.TableFunction, ctx *BindC
 		Cols:          cols,
 		Name2ColIndex: name2ColIndex,
 	}
-	if path == "" {
-		rowset := &plan.RowsetData{Cols: make([]*plan.ColData, len(cols))}
-		for i := range rowset.Cols {
-			rowset.Cols[i] = &plan.ColData{}
-		}
-		return builder.appendNode(&plan.Node{
-			NodeType:     plan.Node_VALUE_SCAN,
-			RowsetData:   rowset,
-			TableDef:     tableDef,
-			BindingTags:  []int32{builder.genNewBindTag()},
-			NotCacheable: true,
-		}, ctx), nil
-	}
 	// build external param
 	p := &tree.ExternParam{
 		ExParamConst: tree.ExParamConst{
