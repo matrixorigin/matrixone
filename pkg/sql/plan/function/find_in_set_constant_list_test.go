@@ -93,6 +93,9 @@ func TestFindInSetShortConstantListAdmission(t *testing.T) {
 		members[i] = fmt.Sprintf("item%03d", i)
 	}
 	shortList := strings.Join(members, ",")
+	wideMembers := append([]string(nil), members...)
+	wideMembers[1] = strings.Repeat("x", 1<<20)
+	wideList := strings.Join(wideMembers, ",")
 	for _, tc := range []struct {
 		name    string
 		list    string
@@ -100,11 +103,20 @@ func TestFindInSetShortConstantListAdmission(t *testing.T) {
 		want    []uint64
 		rows    int
 		indexed bool
+		binary  bool
+		nulls   []bool
 	}{
-		{"alternating final two members", shortList, []string{members[510], members[511]}, []uint64{511, 512}, 8, true},
-		{"penultimate member without terminal hits", shortList, []string{members[510]}, []uint64{511}, 8, true},
-		{"first-member hits", shortList, []string{members[0]}, []uint64{1}, 1025, false},
-		{"two prefix hits before long tail", strings.Repeat("a,", 1024) + "target," + strings.Repeat("b,", 100000) + "last", []string{"target"}, []uint64{1025}, 2, false},
+		{"alternating final two members", shortList, []string{members[510], members[511]}, []uint64{511, 512}, 8, true, false, nil},
+		{"penultimate member without terminal hits", shortList, []string{members[510]}, []uint64{511}, 8, true, false, nil},
+		{"first-member hits", shortList, []string{members[0]}, []uint64{1}, 1025, false, false, nil},
+		{"two prefix hits before long tail", strings.Repeat("a,", 1024) + "target," + strings.Repeat("b,", 100000) + "last", []string{"target"}, []uint64{1025}, 2, false, false, nil},
+		{"last row early hit after paid scans", wideList, []string{members[511], members[511], members[511], members[0]}, []uint64{512, 512, 512, 1}, 4, false, true, nil},
+		{"early hit before paid scans", wideList, []string{members[0], members[511], members[511], members[511]}, []uint64{1, 512, 512, 512}, 4, false, true, nil},
+		{"last usable row before null tail", wideList, []string{members[511], members[511], members[511], members[0], "", ""}, []uint64{512, 512, 512, 1, 0, 0}, 6, false, true, []bool{false, false, false, false, true, true}},
+		{"partial scans do not price on last usable row", wideList, []string{members[510], members[510], members[510], members[0]}, []uint64{511, 511, 511, 1}, 4, false, true, nil},
+		{"last row late hit", wideList, []string{members[511]}, []uint64{512}, 4, false, true, nil},
+		{"repeated late hits build and reuse", wideList, []string{members[511]}, []uint64{512}, 5, true, true, nil},
+		{"reuse after null gap", wideList, []string{members[511], members[511], members[511], members[511], "", members[511]}, []uint64{512, 512, 512, 512, 0, 512}, 6, true, true, []bool{false, false, false, false, true, false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			needles, want := make([]string, tc.rows), make([]uint64, tc.rows)
@@ -119,10 +131,13 @@ func TestFindInSetShortConstantListAdmission(t *testing.T) {
 				return findInSetResultWithState(inputs, result, proc, length, func(v uint64) uint64 { return v }, &state)
 			}
 			text := types.T_varchar.ToType()
+			if tc.binary {
+				text.Charset = types.CharsetLegacy
+			}
 			fc := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(text, needles, nil),
+				NewFunctionTestInput(text, needles, tc.nulls),
 				NewFunctionTestConstInput(text, []string{tc.list}, nil),
-			}, NewFunctionTestResult(types.T_uint64.ToType(), false, want, nil), evaluate)
+			}, NewFunctionTestResult(types.T_uint64.ToType(), false, want, tc.nulls), evaluate)
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
 			if tc.indexed {

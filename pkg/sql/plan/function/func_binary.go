@@ -8451,6 +8451,30 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 		!needleBinary &&
 		!listBinary
 	constantListEligible := ivecs[1].IsConst() && !ivecs[1].IsConstNull()
+	// Search for reuse only when promotion is otherwise paid for. Remember
+	// the next usable needle (or exhaustion) so NULL spans are scanned once.
+	nextNonNullRow := uint64(0)
+	hasLaterNonNull := func(row uint64) (bool, error) {
+		if nextNonNullRow == uint64(length) {
+			return false, nil
+		}
+		if nextNonNullRow > row {
+			return true, nil
+		}
+		for next := row + 1; next < uint64(length); next++ {
+			if (next-row)&findInSetMemberScanCancelMask == 0 {
+				if err := proc.Ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			if _, isNull := needles.GetStrValue(next); !isNull {
+				nextNonNullRow = next
+				return true, nil
+			}
+		}
+		nextNonNullRow = uint64(length)
+		return false, nil
+	}
 	// Count only comparisons after the first member. First-member hits are
 	// already O(1) and cannot amortize a full-list index, however many rows
 	// there are. Build only after enough real work and for rows that can reuse
@@ -8467,35 +8491,40 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 			}
 			continue
 		}
-		// Price a probe at row boundaries, including lists shorter than
-		// the cancellation cadence. Earlier useful scans must pay its full
-		// byte cost; first-member hits and untouched tails still defer it.
-		if constantListEligible && !state.thresholdKnown && state.work >= state.workThreshold &&
-			state.scannedBytes >= len(listBytes) {
-			// Pricing the index itself reads the whole list. Admit that
-			// probe only after earlier lookups already visited at least
-			// as many bytes. Chunking bounds cancellation latency.
-			members := 1
-			for start := 0; start < len(listBytes); {
-				end := min(start+65536, len(listBytes))
-				members += bytes.Count(listBytes[start:end], commaSeparator)
-				start = end
-				if start < len(listBytes) {
-					if err = proc.Ctx.Err(); err != nil {
-						return err
+		// Both pricing and index construction need a later usable row to
+		// reuse their work. Paid scans alone cannot justify terminal setup.
+		if constantListEligible && state.indexed == nil && state.work >= state.workThreshold &&
+			(state.thresholdKnown || state.scannedBytes >= len(listBytes)) {
+			later, lookaheadErr := hasLaterNonNull(row)
+			if lookaheadErr != nil {
+				return lookaheadErr
+			}
+			if later && !state.thresholdKnown {
+				// Pricing the index itself reads the whole list. Admit that
+				// probe only after earlier lookups already visited at least
+				// as many bytes. Chunking bounds cancellation latency.
+				members := 1
+				for start := 0; start < len(listBytes); {
+					end := min(start+65536, len(listBytes))
+					members += bytes.Count(listBytes[start:end], commaSeparator)
+					start = end
+					if start < len(listBytes) {
+						if err = proc.Ctx.Err(); err != nil {
+							return err
+						}
 					}
 				}
+				// One long row alone does not predict that later rows
+				// will reuse the index. Require two list-equivalents of
+				// observed scans before spending a full list on setup.
+				state.workThreshold = max(state.workThreshold, members*2)
+				state.thresholdKnown = true
 			}
-			// One long row alone does not predict that later rows
-			// will reuse the index. Require two list-equivalents of
-			// observed scans before spending a full list on setup.
-			state.workThreshold = max(state.workThreshold, members*2)
-			state.thresholdKnown = true
-		}
-		if constantListEligible && state.indexed == nil && state.thresholdKnown && state.work >= state.workThreshold {
-			state.indexed, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
-			if err != nil {
-				return err
+			if later && state.work >= state.workThreshold {
+				state.indexed, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		// The needle's comparison representation is row-invariant: prepare
@@ -8522,7 +8551,6 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 			// Walk members with Cut so the scan never materializes a member
 			// slice per row, matching the upstream no-allocation iteration.
 			j := 0
-			noLaterNonNull := false
 			completedWholeList := false
 			scannedBytes := 0
 			for rest := listBytes; ; {
@@ -8551,21 +8579,13 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 				// that index only if there is another non-NULL row to reuse it.
 				// Probe at the existing cancellation cadence, not per member.
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask &&
-					state.thresholdKnown && constantListEligible && !noLaterNonNull &&
+					state.thresholdKnown && constantListEligible &&
 					j >= state.workThreshold-1-state.work {
-					hasLaterNonNull := false
-					for next := row + 1; next < uint64(length); next++ {
-						if (next-row)&findInSetMemberScanCancelMask == 0 {
-							if err = proc.Ctx.Err(); err != nil {
-								return err
-							}
-						}
-						if _, isNull := needles.GetStrValue(next); !isNull {
-							hasLaterNonNull = true
-							break
-						}
+					later, lookaheadErr := hasLaterNonNull(row)
+					if lookaheadErr != nil {
+						return lookaheadErr
 					}
-					if hasLaterNonNull {
+					if later {
 						state.indexed, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
 						if err != nil {
 							return err
@@ -8573,7 +8593,6 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 						position = state.indexed.position(strBytes, needleKey, foldedNeedle)
 						break
 					}
-					noLaterNonNull = true
 				}
 				rest = r
 				j++
