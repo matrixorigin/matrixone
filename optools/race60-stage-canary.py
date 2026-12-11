@@ -123,6 +123,11 @@ def run(mode, script_text, profile_text):
     (OUT / f"{mode}-summary.json").write_text(json.dumps(summary, indent=2))
     if result.returncode or not raw_path_file.exists():
         raise RuntimeError(f"{mode} scheduler failed or did not publish its report")
+    checkpoint_text = checkpoint.read_text()
+    if mode == "candidate" and "pooled embedded-cluster race-test packages" not in checkpoint_text:
+        raise RuntimeError("candidate fell back instead of exercising the pooled scheduler")
+    if mode == "baseline" and "label=embedded-cluster race-test packages" not in checkpoint_text:
+        raise RuntimeError("baseline did not exercise the ordinary scheduler")
     raw = pathlib.Path(raw_path_file.read_text().strip())
     subprocess.run(["python3", str(ROOT / "optools/validate_ut_report.py"),
                     "--require-complete", str(raw)], check=True)
