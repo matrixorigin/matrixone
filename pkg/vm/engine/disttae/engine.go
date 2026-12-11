@@ -1606,6 +1606,10 @@ func (e *Engine) LatestLogtailAppliedTime() timestamp.Timestamp {
 	return e.pClient.LatestLogtailAppliedTime()
 }
 
+func (e *Engine) LatestLogtailAdmissionTime(_ context.Context) (timestamp.Timestamp, error) {
+	return e.pClient.latestLogtailAdmissionTime(), nil
+}
+
 func (e *Engine) AcquireLogtailReadBarrier(
 	ctx context.Context,
 ) (timestamp.Timestamp, error) {
