@@ -9524,13 +9524,20 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 
 	materializedSource := c.getMaterializedSource(step)
 	var rs *Scope
-	if materializedSource != nil {
-		// The materialized source is process-local state. Always terminate the
+	if materializedSource != nil || len(node.RuntimeFilterBuildList) != 0 {
+		// The materialized source and runtime filters are process-local state. Always terminate the
 		// producer at a local merge scope so it is never serialized as part of a
 		// remote scope without its consumers. Group same-CN shuffle buckets first
 		// so every remote producer scope is independently executable.
 		ss = c.groupShuffleBucketsByCNIfNeeded(ss)
 		rs = c.newMergeScope(ss)
+		// The source stores plain rows only: merge small batches in each
+		// producer pipeline, so all of them do not wait on this one scope.
+		for _, pre := range rs.PreScopes {
+			if conn, ok := pre.RootOp.(*connector.Connector); ok {
+				conn.MergeSmallBatches = true
+			}
+		}
 	} else if c.IsSingleScope(ss) {
 		rs = ss[0]
 	} else {
@@ -9540,6 +9547,7 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 	currentFirstFlag := c.anal.isFirst
 	dispatchLocal := constructDispatchLocal(true, true, node.RecursiveSink, node.RecursiveCte, receivers)
 	dispatchLocal.MaterializedSource = materializedSource
+	dispatchLocal.KeyFilterSpecs = node.RuntimeFilterBuildList
 	dispatchLocal.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(dispatchLocal)
 	c.anal.isFirst = false

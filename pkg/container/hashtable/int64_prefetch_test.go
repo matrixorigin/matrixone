@@ -95,14 +95,19 @@ func TestInt64HashMapPrefetchedFindMatchesFindCell(t *testing.T) {
 
 // Chains that wrap the mask and cross segment boundaries, on tiny segments.
 func TestInt64HashMapPrefetchedFindSegmentLayouts(t *testing.T) {
-	var cells [16]Int64HashMapCell
+	// Pool cells: lookup prefetches them.
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	cells, err := mpool.MakeSlice[Int64HashMapCell](16, mp, true)
+	require.NoError(t, err)
+	defer mpool.FreeSlice(mp, cells)
 	cells[15] = Int64HashMapCell{Key: 15, Mapped: 1}
 	cells[0] = Int64HashMapCell{Key: 31, Mapped: 2}
 	cells[1] = Int64HashMapCell{Key: 47, Mapped: 3}
 	cells[7] = Int64HashMapCell{Key: 7, Mapped: 4}
 	cells[8] = Int64HashMapCell{Key: 23, Mapped: 5}
-	before := cells
-	ht := Int64HashMap{blockCellCntBits: 3, cellCntMask: 15, cellCnt: 16, elemCnt: 5}
+	before := append([]Int64HashMapCell(nil), cells...)
+	ht := Int64HashMap{mp: mp, blockCellCntBits: 3, cellCntMask: 15, cellCnt: 16, elemCnt: 5}
 	ht.cells = [][]Int64HashMapCell{cells[:8], cells[8:]}
 	hashes := []uint64{15, 31, 47, 63, 7, 23, 39, 15, 1}
 	for _, group := range []int{1, 2, 3, maxProbeGroup} {

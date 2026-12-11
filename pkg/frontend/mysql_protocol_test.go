@@ -2589,6 +2589,15 @@ func TestSendPrepareResponse(t *testing.T) {
 		require.Equal(t, uint16(0), resultColumn.flags)
 		require.Equal(t, uint8(0), resultColumn.decimals)
 		require.Equal(t, byte(defines.EOFHeader), packets[5][0])
+
+		ses := proto.GetSession()
+		ses.errInfo = &errInfo{}
+		ses.AppendWarningCount(2)
+		conn.writes = nil
+		require.NoError(t, proto.SendPrepareResponse(ctx, prepareStmt))
+		packets = splitProtocolPackets(t, conn.writes)
+		require.NotEmpty(t, packets)
+		require.Equal(t, uint16(2), binary.LittleEndian.Uint16(packets[0][10:]))
 	})
 
 	t.Run("send Prepare response error", func(t *testing.T) {

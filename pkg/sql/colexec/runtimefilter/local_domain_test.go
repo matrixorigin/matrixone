@@ -293,3 +293,59 @@ func TestLocalDomainMaxPass(t *testing.T) {
 	source2.Complete(false)
 	require.Equal(t, LocalDomainUnprofitable, d2.Snapshot().PassReason, "the default bound is 0.1")
 }
+
+// A filter sized for far fewer keys than its sources add passes most absent
+// keys. Completion measures that and turns the domain into PASS; the same
+// filter at its sized load stays active.
+func TestLocalDomainSaturatedFilterPasses(t *testing.T) {
+	proc, _ := localDomainTestProcess(t, 16<<20)
+	for _, tc := range []struct {
+		keys   int64
+		active bool
+	}{{1_000, true}, {50_000, false}} {
+		d, _ := NewLocalDomain(types.T_int64, 1_000, 1, 1, 1e9)
+		t.Cleanup(d.Close)
+		source, err := d.Begin(proc, 0, 1)
+		require.NoError(t, err)
+		values := make([]int64, 0, LocalDomainBatchRows)
+		for k := int64(0); k < tc.keys; k++ {
+			values = append(values, k*7919+1)
+			if len(values) == cap(values) || k == tc.keys-1 {
+				vec := testutil.MakeInt64Vector(values, nil, proc.Mp())
+				require.NoError(t, source.AddVector(proc.Ctx, vec, len(values)))
+				vec.Free(proc.Mp())
+				values = values[:0]
+			}
+		}
+		source.Complete(false)
+		bloom, _, err := d.Wait(proc.Ctx)
+		require.NoError(t, err)
+		if tc.active {
+			require.NotNil(t, bloom, "%d keys", tc.keys)
+			require.Equal(t, LocalDomainActive, d.Snapshot().PassReason)
+			continue
+		}
+		require.Nil(t, bloom, "%d keys", tc.keys)
+		require.Equal(t, LocalDomainUnprofitable, d.Snapshot().PassReason)
+	}
+}
+
+// A sized domain reserves and allocates its filter for filterKeys while
+// reporting the planner's estimate; it never sizes below the estimate.
+func TestSizedLocalDomain(t *testing.T) {
+	proc, _ := localDomainTestProcess(t, 16<<20)
+	plain, plainPeak := NewLocalDomain(types.T_int64, 1_000, 1, 1, 1e9)
+	t.Cleanup(plain.Close)
+	sized, sizedPeak := NewSizedLocalDomain(types.T_int64, 1_000, 8_000, 1, 1, 1e9)
+	require.NotNil(t, sized)
+	t.Cleanup(sized.Close)
+	require.Greater(t, sizedPeak, plainPeak)
+	require.NoError(t, sized.PrepareProbe(proc))
+	snapshot := sized.Snapshot()
+	require.EqualValues(t, 1_000, snapshot.EstimatedRows)
+	wantBytes, ok := bloomfilter.BlockedFilterBytes(8_000)
+	require.True(t, ok)
+	require.Equal(t, wantBytes, snapshot.FilterBytes)
+	d, _ := NewSizedLocalDomain(types.T_int64, 1_000, 999, 1, 1, 1e9)
+	require.Nil(t, d)
+}
