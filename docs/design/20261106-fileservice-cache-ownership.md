@@ -193,10 +193,19 @@ choice of which table switches is unchanged.
   a timed-out or declined wait; `mo_fs_disk_cache_download_declined_bytes_total` counts
   the bytes those range reads fetch again.
 - Upgrade is by full shutdown; no mixed-version behavior is involved.
-- Use a separate disposable cache directory per instance. A local failed
-  invalidation fences paths only in the running process. A retained directory
+- Use a separate disposable cache directory per instance. Before handing a
+  retained directory to a replacement, stop admitting old requests, join all
+  foreground I/O (including synchronous cache fills), then close the service
+  with a live context. Close drains its own asynchronous work, not all callers.
+  Stopping the old process before restarting satisfies the non-overlap condition;
+  if that cannot be guaranteed, use a different cache directory.
+  A failed local invalidation fences paths only in the running process. A retained directory
   is not proof of freshness after a peer deletes or reuses a name, either live
   or while the reader is stopped ([#34367](https://github.com/matrixorigin/matrixone/issues/34367)).
+  Noncanonical file spellings such as `./key` bypass cache lookups and fills;
+  deletion still invalidates the canonical name. If reusing a cache from an
+  intermediate build that populated normalized aliases, use a fresh disposable
+  directory: an existing entry does not record its spelling of origin.
   Bounded DATALINK reads of externally named files on configured services
   bypass these caches. On downgrade, or after a suspected invalidation failure,
   use a fresh disposable cache directory on the stopped instance; never remove

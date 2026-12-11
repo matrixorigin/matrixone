@@ -450,7 +450,7 @@ func (s *S3FS) PrefetchFile(ctx context.Context, filePath string) error {
 	if err != nil {
 		return err
 	}
-	if s.diskCache == nil {
+	if s.diskCache == nil || path.File != canonicalCachePath(path.File) {
 		return nil
 	}
 
@@ -590,10 +590,10 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) 
 	// A validated in-memory vector can be read with a cursor for both the
 	// upload and the cache fill, without cloning or mutating its entries.
 	size := vector.size()
-	writeDiskCache := s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheWrites)
+	writeDiskCache := s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheWrites) && path.File == canonicalCachePath(path.File)
 	var source *cacheRead
 	if writeDiskCache {
-		source = s.diskCache.reads.begin(canonicalCachePath(path.File))
+		source = s.diskCache.reads.begin(path.File)
 		defer source.release()
 	}
 	largeAliyunPut := freshAliyunPut && size != nil && *size >= smallObjectThreshold

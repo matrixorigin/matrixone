@@ -95,6 +95,24 @@ func TestParseS3OrFilePath(t *testing.T) {
 	assert.Equal(t, "", path.Service)
 }
 
+func TestCacheAliasSpelling(t *testing.T) {
+	for _, tc := range []struct {
+		path  string
+		alias bool
+	}{
+		{"object_00000", false}, {"ckp/meta.ckp", false}, {"shared:///ckp/meta.ckp", false},
+		{"s3-opts,endpoint=https://test.invalid/v1:ckp/meta.ckp", false},
+		{"./key", true}, {"shared:/dir/../key", true}, {"dir//key", true}, {"dir/key/", true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			_, eligible, err := cacheEntryPath(tc.path)
+			require.NoError(t, err)
+			require.Equal(t, tc.alias, !eligible)
+			require.Equal(t, tc.alias, cachePathHasAlias(tc.path))
+		})
+	}
+}
+
 func TestParsePath(t *testing.T) {
 	p := "foo"
 	path, err := ParsePath(p)

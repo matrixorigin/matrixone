@@ -524,8 +524,8 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 		}, m.counterSets...)
 	}()
 
-	path, err := parseCachePath(vector.FilePath)
-	if err != nil {
+	path, eligible, err := cacheEntryPath(vector.FilePath)
+	if err != nil || !eligible {
 		return err
 	}
 
@@ -561,8 +561,8 @@ func (m *MemCache) update(ctx context.Context, vector *IOVector, source *cacheRe
 		return nil
 	}
 
-	path, err := parseCachePath(vector.FilePath)
-	if err != nil {
+	path, eligible, err := cacheEntryPath(vector.FilePath)
+	if err != nil || !eligible {
 		return err
 	}
 

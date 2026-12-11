@@ -79,8 +79,8 @@ func (r *RemoteCache) readValues(ctx context.Context, vector *IOVector, cacheOnl
 		return nil
 	}
 
-	path, err := parseCachePath(vector.FilePath)
-	if err != nil {
+	path, eligible, err := cacheEntryPath(vector.FilePath)
+	if err != nil || !eligible {
 		return err
 	}
 

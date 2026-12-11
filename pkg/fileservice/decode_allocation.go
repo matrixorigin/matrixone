@@ -116,7 +116,7 @@ func (i *IOEntry) allocatorForDecode(fallback CacheDataAllocator) CacheDataAlloc
 // object. Otherwise go straight to storage and keep the decode transient.
 func (i *IOVector) prepareFileRead(memory *MemCache) (storageOnly bool) {
 	policy := i.Policy
-	storageOnly = policy&(MemoryCacheNoEvict|PinnedObjectLifetime) == MemoryCacheNoEvict
+	storageOnly = policy&(MemoryCacheNoEvict|PinnedObjectLifetime) == MemoryCacheNoEvict || cachePathHasAlias(i.FilePath)
 	if storageOnly {
 		policy |= SkipMemoryCacheWrites
 	}

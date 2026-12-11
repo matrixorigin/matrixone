@@ -263,7 +263,9 @@ func TestNamedDatalinkRangeAfterPeerReplacement(t *testing.T) {
 	write("01234")
 	for _, hit := range []bool{false, true} {
 		func() {
-			v := fileservice.IOVector{FilePath: "./key", Policy: fileservice.SkipFullFilePreloads, Entries: []fileservice.IOEntry{{Offset: 1, Size: 3}}}
+			// Warm the canonical path: this tests the named DATALINK guard
+			// independently of FileService's alternate-spelling bypass.
+			v := fileservice.IOVector{FilePath: "key", Policy: fileservice.SkipFullFilePreloads, Entries: []fileservice.IOEntry{{Offset: 1, Size: 3}}}
 			defer v.Release()
 			require.NoError(t, reader.Read(ctx, &v))
 			require.Equal(t, "123", string(v.Entries[0].Data))

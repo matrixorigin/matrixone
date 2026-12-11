@@ -395,8 +395,8 @@ func (d *DiskCache) read(
 		LogEvent(ctx, str_update_metrics_end)
 	}()
 
-	path, err := parseCachePath(vector.FilePath)
-	if err != nil {
+	path, eligible, err := cacheEntryPath(vector.FilePath)
+	if err != nil || !eligible {
 		return false, err
 	}
 
@@ -661,8 +661,8 @@ func (d *DiskCache) update(ctx context.Context, vector *IOVector, async bool, ve
 		return nil
 	}
 
-	path, err := parseCachePath(vector.FilePath)
-	if err != nil {
+	path, eligible, err := cacheEntryPath(vector.FilePath)
+	if err != nil || !eligible {
 		return err
 	}
 
@@ -1056,7 +1056,7 @@ func (d *DiskCache) rangeDirectory(path string) string {
 // reading the file or changing its eviction order.
 func IsWholeObjectCached(fs FileService, path string) bool {
 	s, ok := fs.(*S3FS)
-	return ok && s.diskCache != nil && s.diskCache.containsUsableFile(s.diskCache.pathForFile(canonicalCachePath(path)))
+	return ok && s.diskCache != nil && path == canonicalCachePath(path) && s.diskCache.containsUsableFile(s.diskCache.pathForFile(path))
 }
 
 func (d *DiskCache) pathForFile(path string) string {
@@ -1456,8 +1456,8 @@ func (d *DiskCache) setFile(
 	asyncFinalize bool,
 	version fscache.ReadVersion,
 ) error {
-	path, err := parseCachePath(filePath)
-	if err != nil {
+	path, eligible, err := cacheEntryPath(filePath)
+	if err != nil || !eligible {
 		return err
 	}
 	diskPath := d.pathForFile(path)
@@ -1589,7 +1589,8 @@ func (d *DiskCache) Close(ctx context.Context) {
 	case <-ctx.Done():
 	}
 	// Admitted quota evictions must still be able to unlink their victims
-	// while Close drains them. Only a completed Close hands this root back.
+	// while Close drains them. Callers must quiesce and join foreground I/O
+	// before Close and root reuse; Close does not join synchronous fills.
 	if ctx.Err() == nil {
 		d.updatingPaths.L.Lock()
 		d.closed.Store(true)

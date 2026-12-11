@@ -82,54 +82,98 @@ func TestDiskCacheReusesRetainedVolume(t *testing.T) {
 
 func TestDiskCachePeerMutationKnownIssue(t *testing.T) {
 	if os.Getenv("MO_CHECK_PEER_DISK_CACHE") != "1" {
-		t.Skip("opt-in correctness reproducer for https://github.com/matrixorigin/matrixone/issues/34367")
+		t.Skip("opt-in same-spelling reproducer for https://github.com/matrixorigin/matrixone/issues/34367")
 	}
-	for _, warm := range []string{"key", "./key"} {
-		for _, state := range []string{"running", "restart"} {
-			for _, operation := range []string{"delete", "recreate"} {
-				spelling := "same"
-				if warm != "key" {
-					spelling = "alias"
+	checkPeerMutation(t, "key", "key")
+}
+
+func TestDiskCacheAliasAfterPeerMutation(t *testing.T) {
+	t.Run("alias_fill", func(t *testing.T) { checkPeerMutation(t, "./key", "key") })
+	t.Run("alias_read", func(t *testing.T) { checkPeerMutation(t, "key", "shared:/dir/../key") })
+}
+
+func TestAliasCacheFillAndInvalidation(t *testing.T) {
+	ctx := t.Context()
+	fs, _ := openRestartCache(t, t.TempDir(), t.TempDir())
+	const alias = "shared:/dir/../key"
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: alias, Entries: []IOEntry{{Size: 5, Data: []byte("abcde")}}}))
+	require.NoFileExists(t, fs.diskCache.pathForFile("key"))
+	require.NoError(t, fs.PrefetchFile(ctx, alias))
+	require.NoFileExists(t, fs.diskCache.pathForFile("key"))
+	require.NoError(t, fs.diskCache.SetFile(ctx, alias, func(context.Context) (io.ReadCloser, error) {
+		t.Fatal("alias fill must not open its source")
+		return nil, nil
+	}))
+	entry := IOEntry{Offset: 1, Size: 3, Data: []byte("old")}
+	require.NoError(t, fs.diskCache.Update(ctx, &IOVector{FilePath: alias, Entries: []IOEntry{entry}}, false))
+	require.NoFileExists(t, rangeFilePath(fs.diskCache.rangeDirectory("key"), entry))
+	got, hit, err := restartCacheRead(t, fs, "key", 0)
+	require.NoError(t, err)
+	require.Equal(t, "bcd", got)
+	require.False(t, hit)
+
+	custom := new(publicationVectorCache)
+	vec := IOVector{FilePath: alias, Entries: []IOEntry{{Offset: 1, Size: 3}}, Caches: []IOVectorCache{custom}}
+	defer vec.Release()
+	require.NoError(t, fs.diskCache.Read(ctx, &vec))
+	require.False(t, vec.Entries[0].done)
+	require.NoError(t, fs.ReadCache(ctx, &vec))
+	require.False(t, vec.Entries[0].done)
+	require.NoError(t, fs.Read(ctx, &vec))
+	require.Equal(t, "bcd", string(vec.Entries[0].Data))
+	require.Zero(t, custom.reads.Load())
+	require.Zero(t, custom.updates.Load())
+
+	require.NoError(t, fs.PrefetchFile(ctx, "key"))
+	require.True(t, IsWholeObjectCached(fs, "key"))
+	require.NoError(t, fs.Delete(ctx, alias))
+	_, _, err = restartCacheRead(t, fs, "key", 0)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "got %v", err)
+}
+
+func checkPeerMutation(t *testing.T, warm, read string) {
+	t.Helper()
+	for _, state := range []string{"running", "restart"} {
+		for _, operation := range []string{"delete", "recreate"} {
+			t.Run(state+"/"+operation, func(t *testing.T) {
+				source, root := t.TempDir(), t.TempDir()
+				writer, _ := openRestartCache(t, source, "")
+				reader, closeReader := openRestartCache(t, source, root)
+				write := func(v string) {
+					t.Helper()
+					require.NoError(t, writer.Write(t.Context(), IOVector{FilePath: "key", Entries: []IOEntry{{Data: []byte(v), Size: int64(len(v))}}}))
 				}
-				t.Run(spelling+"/"+state+"/"+operation, func(t *testing.T) {
-					source, root := t.TempDir(), t.TempDir()
-					writer, _ := openRestartCache(t, source, "")
-					reader, closeReader := openRestartCache(t, source, root)
-					write := func(v string) {
-						t.Helper()
-						require.NoError(t, writer.Write(t.Context(), IOVector{FilePath: "key", Entries: []IOEntry{{Data: []byte(v), Size: int64(len(v))}}}))
-					}
-					write("abcde")
-					for _, wantHit := range []bool{false, true} {
-						got, hit, err := restartCacheRead(t, reader, warm, 0)
+				write("abcde")
+				for _, wantHit := range []bool{false, warm == "key"} {
+					got, hit, err := restartCacheRead(t, reader, warm, 0)
+					require.NoError(t, err)
+					require.Equal(t, "bcd", got)
+					require.Equal(t, wantHit, hit)
+				}
+				if state == "restart" {
+					closeReader()
+				}
+				require.NoError(t, writer.Delete(t.Context(), "key"))
+				if operation == "recreate" {
+					write("uvwxy")
+				}
+				if state == "restart" {
+					reader, _ = openRestartCache(t, source, root)
+				}
+				for _, p := range []Policy{SkipAllCache, 0} {
+					got, _, err := restartCacheRead(t, reader, read, p)
+					if operation == "delete" {
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "policy=%v got=%q err=%v", p, got, err)
+					} else {
 						require.NoError(t, err)
-						require.Equal(t, "bcd", got)
-						require.Equal(t, wantHit, hit)
+						require.Equal(t, "vwx", got, "policy=%v", p)
 					}
-					if state == "restart" {
-						closeReader()
-					}
-					require.NoError(t, writer.Delete(t.Context(), "key"))
-					if operation == "recreate" {
-						write("uvwxy")
-					}
-					if state == "restart" {
-						reader, _ = openRestartCache(t, source, root)
-					}
-					for _, p := range []Policy{SkipAllCache, 0} {
-						got, _, err := restartCacheRead(t, reader, "key", p)
-						if operation == "delete" {
-							require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "policy=%v got=%q err=%v", p, got, err)
-						} else {
-							require.NoError(t, err)
-							require.Equal(t, "vwx", got, "policy=%v", p)
-						}
-					}
-				})
-			}
+				}
+			})
 		}
 	}
 }
+
 func TestClosedDiskCacheReaderCannotOpenReusedPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), diskCacheLifecycleTestTimeout)
 	defer cancel()

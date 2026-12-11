@@ -189,6 +189,23 @@ func parseCachePath(value string) (string, error) {
 	return canonicalCachePath(path.File), nil
 }
 
+// Deletion must invalidate the canonical key, but a lookup or fill must
+// not turn an alternate spelling into a shared cache hit.
+func cacheEntryPath(value string) (string, bool, error) {
+	p, err := ParsePath(value)
+	return p.File, err == nil && canonicalCachePath(p.File) == p.File, err
+}
+
+// Avoid parsing a service record on the ordinary read path. ParsePath uses
+// the last colon and trims leading slashes before interpreting the file name.
+func cachePathHasAlias(value string) bool {
+	if !strings.Contains(value, "/") {
+		return false
+	}
+	file := strings.TrimLeft(value[strings.LastIndexByte(value, ':')+1:], "/")
+	return file != canonicalCachePath(file)
+}
+
 func canonicalFilePaths(paths []string) ([]string, error) {
 	canonical := make([]string, 0, len(paths))
 	for _, value := range paths {

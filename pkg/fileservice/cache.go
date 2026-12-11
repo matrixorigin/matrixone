@@ -211,6 +211,10 @@ func readCacheOnly(ctx context.Context, vector *IOVector, memory *MemCache) (err
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
+	if cachePathHasAlias(vector.FilePath) {
+		_, err := ParsePath(vector.FilePath)
+		return err // A cache-only request misses; it must not go to storage.
+	}
 	for _, cache := range vector.Caches {
 		if err := readCacheWith(ctx, cache, vector, cache.Read); err != nil || vector.allDone() {
 			return err
