@@ -1,5 +1,6 @@
-# Integer millisecond costs from successful CI runs 48492959500 and 48490501836.
-# All roots found in those reports; unprofiled roots are distributed evenly.
+# Integer millisecond costs from successful CI runs. Split clone estimates
+# include a margin over scenario timings in runs 48708505416 and 48706083353.
+# Unprofiled roots are distributed evenly.
 github.com/matrixorigin/matrixone/pkg/embed	TestAnalyzeParallelVisibilityAndFailure	22305
 github.com/matrixorigin/matrixone/pkg/embed	TestAnyShardReadyTimeout	1
 github.com/matrixorigin/matrixone/pkg/embed	TestBaseClusterOnlyStartOnce	10685
@@ -17,7 +18,10 @@ github.com/matrixorigin/matrixone/pkg/embed	TestCatalogDecimalMigrationUsesCurre
 github.com/matrixorigin/matrixone/pkg/embed	TestCatalogVersionOrderingUsesSemanticVersionAndOffset	12760
 github.com/matrixorigin/matrixone/pkg/embed	TestCatalogViewReplacementPreservesGrants	15370
 github.com/matrixorigin/matrixone/pkg/embed	TestClockOffsetBoundRetainedWhenMonitoringDisabled	1
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationMatrixAcrossCNs	558870
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationTableCloneAcrossCNs	116000
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationTableBranchAcrossCNs	122000
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationDatabaseCloneAcrossCNs	149000
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationDatabaseBranchAcrossCNs	164000
 github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedDeletesAcrossCNs	15015
 github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedDeletesInUnchangedObjects	13200
 github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedIndexedDeletesAcrossCNs	14875
@@ -270,3 +274,21 @@ github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestVirtualTimestampC
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestWindowNullDomainAndRange	3800
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestWindowScalarSubqueryInputs	1660
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	Test_TxnExecutorExec	585
+# Upgrade root costs from successful CI run 48618400680.
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestPythonRoutineSQLBoundaries	27170
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestReleasedCatalogLoginRepairsRoutineSchema	83390
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV406MaintenanceCleansHistoricalOrphanObjectPrivileges	37370
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV406MaintenanceIsTenantLocalAndCleansLateCreatedTenant	28880
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV406UpgradeCreatesViewMetadataCatalogTables	1490
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV406UpgradeRecoversLegacyTinyText	10410
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407LoginRejectsAccountDroppedAfterAuthentication	11130
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407LoginRepairsTenantCreatedAfterUpgradeSnapshot	17330
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407UpgradeAddsIndexMetadataProvenanceColumns	6730
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407UpgradeDatabaseDefaults	32610
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407UpgradePropertyGraphViews	40590
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407UpgradeRefreshesStatistics	31720
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestViewDescriptionPrivileges	6140
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestViewDescriptionPublicSQL	18620
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestViewDescriptionSubscription	106040
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestViewDescriptionUdfDatabaseContext	6730
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	Test_UpgradeEntry	60
