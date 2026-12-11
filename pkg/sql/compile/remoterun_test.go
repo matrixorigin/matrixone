@@ -90,6 +90,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -2304,6 +2305,270 @@ func TestSendNotifyMessageReportsSenderFactoryError(t *testing.T) {
 		t.Fatal("notify sender factory error did not send cleanup signal")
 	}
 	wg.Wait()
+}
+
+type notifyFailureBuildInput struct {
+	*colexec.MockOperator
+	entered chan struct{}
+}
+
+func (op *notifyFailureBuildInput) Call(proc *process.Process) (vm.CallResult, error) {
+	close(op.entered)
+	<-proc.Ctx.Done()
+	return vm.NewCallResult(), proc.Ctx.Err()
+}
+
+func TestNotifyBackendFailureSurvivesHashBuildDependencyAndMergeCollection(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	board := message.NewMessageBoard()
+	proc.SetMessageBoard(board)
+	queryCtx, cancelQuery := context.WithCancel(context.Background())
+	defer cancelQuery()
+	proc.BuildPipelineContext(queryCtx)
+
+	scopeProc := proc.NewContextChildProc(1)
+	buildProc := scopeProc.NewContextChildProc(0)
+	buildInput := &notifyFailureBuildInput{
+		MockOperator: colexec.NewMockOperator(),
+		entered:      make(chan struct{}),
+	}
+	build := hashbuild.NewArgument()
+	build.JoinMapTag = 1001
+	build.JoinMapRefCnt = 1
+	build.NeedHashMap = false
+	build.AppendChild(buildInput)
+	backendErr := moerr.NewBackendClosedNoCtx()
+	factoryEntered := make(chan struct{})
+	allowFactoryFailure := make(chan struct{})
+	var releaseFactoryOnce sync.Once
+	releaseFactory := func() {
+		releaseFactoryOnce.Do(func() { close(allowFactoryFailure) })
+	}
+	factory := func(
+		ctx context.Context,
+		sid string,
+		toAddr string,
+		mp *mpool.MPool,
+		analyzeModule *AnalyzeModule,
+	) (*messageSenderOnClient, error) {
+		close(factoryEntered)
+		select {
+		case <-allowFactoryFailure:
+			return nil, backendErr
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	scope := &Scope{
+		Proc: scopeProc,
+	}
+	var notifyWG sync.WaitGroup
+	notifyResults := make(chan notifyMessageResult)
+	buildResults := make(chan error, 1)
+	buildCallDone := make(chan struct{})
+	notifyWorkersDone := make(chan struct{})
+	buildStarted := false
+	buildResultRead := false
+	notifyStarted := false
+	notifyResultRead := false
+	var notifyResult notifyMessageResult
+	var registry *mpool.AllocationAccountRegistry
+	var account *mpool.AllocationAccount
+	allocationConfigured := false
+	buildPrepared := false
+	t.Cleanup(func() {
+		if scopeProc.Cancel != nil {
+			scopeProc.Cancel(backendErr)
+		}
+		releaseFactory()
+		if buildStarted {
+			select {
+			case <-buildCallDone:
+				if !buildResultRead {
+					<-buildResults
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("HashBuild call did not stop during cleanup")
+				return
+			}
+		}
+		if notifyStarted && !notifyResultRead {
+			select {
+			case <-notifyResults:
+			case <-time.After(5 * time.Second):
+				t.Error("notify worker did not publish its result during cleanup")
+				return
+			}
+		}
+		if notifyStarted {
+			select {
+			case <-notifyWorkersDone:
+			case <-time.After(5 * time.Second):
+				t.Error("notify worker did not stop during cleanup")
+				return
+			}
+		}
+		if reg := scopeProc.Reg.MergeReceivers[0]; reg != nil {
+			select {
+			case signal := <-reg.Ch2:
+				_, _ = signal.Action()
+			default:
+			}
+		}
+		if buildPrepared {
+			build.Reset(buildProc, true, backendErr)
+			buildInput.Reset(buildProc, true, backendErr)
+		}
+		if allocationConfigured {
+			build.Free(buildProc, true, backendErr)
+			buildInput.Free(buildProc, true, backendErr)
+			require.NoError(t, build.ClearAllocationAccount(account))
+		}
+		build.Release()
+		buildInput.Release()
+		if registry != nil && account != nil {
+			snapshot, _, terminalErr := registry.CompleteTerminal(account)
+			require.NoError(t, terminalErr)
+			require.Zero(t, snapshot.Used)
+		}
+		board.CloseAndDrain()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+
+	uid, err := uuid.NewV7()
+	require.NoError(t, err)
+	scope.RemoteReceivRegInfos = []RemoteReceivRegInfo{
+		{Idx: 0, Uuid: uid, FromAddr: "remote-cn"},
+	}
+	budget, err := buildProc.GetHashBuildBudget()
+	require.NoError(t, err)
+	registry, err = mpool.NewAllocationAccountRegistry(1, 16)
+	require.NoError(t, err)
+	account, err = registry.OpenWithController(1<<60, budget)
+	require.NoError(t, err)
+	require.NoError(t, build.SetAllocationAccount(account))
+	allocationConfigured = true
+	require.NoError(t, build.Prepare(buildProc))
+	buildPrepared = true
+
+	require.NoError(t, buildInput.Prepare(buildProc))
+	buildStarted = true
+	go func() {
+		_, callErr := build.Call(buildProc)
+		buildResults <- callErr
+		close(buildCallDone)
+	}()
+	select {
+	case <-buildInput.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HashBuild input did not enter its blocking Call")
+	}
+
+	scope.sendNotifyMessageWithFactory(&notifyWG, notifyResults, factory)
+	notifyStarted = true
+	go func() {
+		notifyWG.Wait()
+		close(notifyWorkersDone)
+	}()
+	select {
+	case <-factoryEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("notify sender factory was not called")
+	}
+	releaseFactory()
+
+	var buildErr error
+	select {
+	case buildErr = <-buildResults:
+		buildResultRead = true
+	case <-time.After(5 * time.Second):
+		t.Fatal("HashBuild did not finish after notifier cancellation")
+	}
+	require.Error(t, buildErr)
+	require.True(t, moerr.IsMoErrCode(buildErr, moerr.ErrBackendClosed), buildErr)
+	require.Equal(t, backendErr.Error(), buildErr.Error())
+	require.ErrorIs(t, context.Cause(scopeProc.Ctx), backendErr)
+	require.ErrorIs(t, context.Cause(buildProc.Ctx), backendErr)
+
+	select {
+	case signal := <-scopeProc.Reg.MergeReceivers[0].Ch2:
+		_, terminalErr := signal.Action()
+		require.True(t, moerr.IsMoErrCode(terminalErr, moerr.ErrBackendClosed), terminalErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("notifier did not send its cleanup terminal")
+	}
+
+	select {
+	case notifyResult = <-notifyResults:
+		notifyResultRead = true
+	case <-time.After(5 * time.Second):
+		t.Fatal("notify worker did not publish its error")
+	}
+	select {
+	case <-notifyWorkersDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("notify worker did not stop after publishing its error")
+	}
+	require.True(t, moerr.IsMoErrCode(notifyResult.err, moerr.ErrBackendClosed), notifyResult.err)
+
+	receiveCtx, cancelReceive := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelReceive()
+	joinMapResult, err := message.ReceiveJoinMapResult(
+		build.JoinMapTag,
+		false,
+		0,
+		buildProc.GetMessageBoard(),
+		receiveCtx,
+	)
+	require.NoError(t, err)
+	require.True(t, joinMapResult.IsBuildError())
+	require.False(t, joinMapResult.IsEmpty())
+	require.Nil(t, joinMapResult.JoinMap())
+	dependencyErr := joinMapResult.DependencyError(buildProc.Ctx)
+	require.True(t, moerr.IsMoErrCode(dependencyErr, moerr.ErrBackendClosed), dependencyErr)
+
+	var wire pipeline.Message
+	wire.SetMoError(context.Background(), dependencyErr)
+	wireErr, hasWireErr := wire.TryToGetMoErr()
+	require.True(t, hasWireErr)
+	require.True(t, moerr.IsMoErrCode(wireErr, moerr.ErrBackendClosed), wireErr)
+	require.Equal(t, backendErr.Error(), wireErr.Error())
+
+	for _, tc := range []struct {
+		name     string
+		current  error
+		preScope []error
+		notify   []notifyMessageResult
+	}{
+		{
+			name:    "JoinMap wire error arrives first",
+			current: wireErr,
+			notify:  []notifyMessageResult{notifyResult},
+		},
+		{
+			name:     "notifier error arrives first",
+			current:  notifyResult.err,
+			preScope: []error{wireErr},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			preScopeResults := make(chan error, len(tc.preScope))
+			for _, result := range tc.preScope {
+				preScopeResults <- result
+			}
+			pendingNotifyResults := make(chan notifyMessageResult, len(tc.notify))
+			for _, result := range tc.notify {
+				pendingNotifyResults <- result
+			}
+
+			got := collectMergeRunResults(proc, tc.current, preScopeResults, pendingNotifyResults)
+			require.True(t, moerr.IsMoErrCode(got, moerr.ErrBackendClosed), got)
+			require.Equal(t, backendErr.Error(), got.Error())
+			require.Empty(t, preScopeResults)
+			require.Empty(t, pendingNotifyResults)
+		})
+	}
 }
 
 func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {
