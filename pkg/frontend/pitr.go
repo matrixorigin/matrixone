@@ -1084,7 +1084,14 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				getLogger(ses.GetService()).Info("restore to the same account", zap.String("fromAccount", accountName), zap.String("toAccount", accountName))
 				toAccountId, rtnErr = getAccountId(ctx, bh, accountName)
 				if rtnErr != nil {
-					if rtnErr = createDroppedAccount(ctx, ses, bh, pitrName, *accountRecord); rtnErr != nil {
+					if !strings.Contains(rtnErr.Error(), "no such account") {
+						return rtnErr
+					}
+					srcMode, modeErr := readHistoricalAccountViewMetadataVersion(ctx, bh, ts, accountRecord.accountName)
+					if modeErr != nil {
+						return modeErr
+					}
+					if rtnErr = createDroppedAccount(ctx, ses, bh, pitrName, *accountRecord, srcMode); rtnErr != nil {
 						return
 					}
 					isNewAccount = true

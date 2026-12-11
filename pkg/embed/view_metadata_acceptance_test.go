@@ -44,7 +44,10 @@ func TestViewMetadataEndToEndAcceptance(t *testing.T) {
 		_, err = sys.ExecContext(ctx, "create account "+account+" admin_name 'root' identified by '111'")
 		require.NoError(t, err)
 		defer func() {
-			_, _ = sys.ExecContext(context.Background(), "drop account "+account)
+			dropCtx, dropCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer dropCancel()
+			_, dropErr := sys.ExecContext(dropCtx, "drop account if exists "+account)
+			require.NoError(t, dropErr)
 		}()
 
 		var accVer uint64
@@ -367,7 +370,10 @@ func TestViewMetadataDMLDDLExplainMixedAndSecurityAcceptance(t *testing.T) {
 		_, err = sys.ExecContext(ctx, "create account "+account+" admin_name 'root' identified by '111'")
 		require.NoError(t, err)
 		defer func() {
-			_, _ = sys.ExecContext(context.Background(), "drop account "+account)
+			dropCtx, dropCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer dropCancel()
+			_, dropErr := sys.ExecContext(dropCtx, "drop account if exists "+account)
+			require.NoError(t, dropErr)
 		}()
 
 		tenant := recoverySQLClientWithUser(t, cn, account+"#root")
