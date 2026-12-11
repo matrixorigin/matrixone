@@ -35,8 +35,10 @@ import (
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -518,16 +520,20 @@ func TestFulltext2MergeAndISCPConcurrency(t *testing.T) {
 		var onPreBegin, onBeforeCommit func()
 		oldRunTxn := runTxnWithSqlContext
 		ctrl := gomock.NewController(t)
+		eng := mock_frontend.NewMockEngine(ctrl)
+		eng.EXPECT().LatestLogtailAppliedTime().Return(timestamp.Timestamp{}).AnyTimes()
+		eng.EXPECT().New(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		runTxnWithSqlContext = func(
 			ctx context.Context,
 			_ engine.Engine,
 			_ client.TxnClient,
 			cnUUID string,
 			accountID uint32,
-			_ time.Duration,
-			_ func(string, bool, bool) (any, error),
+			duration time.Duration,
+			resolveVars func(string, bool, bool) (any, error),
 			cbdata any,
 			f func(*sqlexec.SqlProcess, any) error,
+			opts ...client.TxnOption,
 		) error {
 			runMu.Lock()
 			pre, preCommit := onPreBegin, onBeforeCommit
@@ -536,18 +542,34 @@ func TestFulltext2MergeAndISCPConcurrency(t *testing.T) {
 				pre()
 			}
 			tx := coord.begin("iscp")
-			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-			txnOp.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte(fmt.Sprintf("iscp-%d", tx.id))}).AnyTimes()
-			registerTxn(txnOp, tx)
-
-			sqlproc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, cnUUID, txnOp, accountID, nil))
-			err := f(sqlproc, cbdata)
+			var err error
+			client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+				// Seed the defaults of an optimistic SI CN. The consumer must
+				// override them before the transaction sees any writes.
+				defaults := []client.TxnOption{
+					client.WithTxnMode(txn.TxnMode_Optimistic),
+					client.WithTxnIsolation(txn.TxnIsolation_SI),
+				}
+				err = sqlexec.RunTxnWithSqlContext(ctx, eng, tc, cnUUID, accountID, duration, resolveVars, cbdata,
+					func(sqlproc *sqlexec.SqlProcess, data any) error {
+						txnOp := sqlproc.SqlCtx.Txn()
+						meta := txnOp.Txn()
+						if !meta.IsPessimistic() || meta.Isolation != txn.TxnIsolation_RC {
+							return fmt.Errorf("ignored-row flush requires pessimistic RC, got %s/%s", meta.Mode, meta.Isolation)
+						}
+						registerTxn(txnOp, tx)
+						if err := f(sqlproc, data); err != nil {
+							return err
+						}
+						if preCommit != nil {
+							preCommit()
+						}
+						return nil
+					}, append(defaults, opts...)...)
+			})
 			if err != nil {
 				coord.rollback(tx)
 				return err
-			}
-			if preCommit != nil {
-				preCommit()
 			}
 			coord.commit(tx)
 			return nil
@@ -856,10 +878,9 @@ func TestFulltext2MergeAndISCPConcurrency(t *testing.T) {
 		require.NoError(t, <-ddlDone)
 		iscpErr := <-iscpDone
 		require.False(t, isPermanentError(iscpErr), "stale flush txn rolls back with retryable conflict: %v", iscpErr)
-		require.True(t,
-			moerr.IsMoErrCode(iscpErr, moerr.ErrTxnNeedRetryWithDefChanged) || moerr.IsMoErrCode(iscpErr, moerr.ErrTxnNeedRetry),
-			"%v", iscpErr,
-		)
+		var retryErr *moerr.Error
+		require.ErrorAs(t, iscpErr, &retryErr)
+		require.Contains(t, []uint16{moerr.ErrTxnNeedRetryWithDefChanged, moerr.ErrTxnNeedRetry}, retryErr.ErrorCode())
 
 		ignCount, maxBad, watermarks := coord.committedState()
 		require.Equal(t, 0, ignCount, "stale ISCP txn must not commit ignored row past new cap")

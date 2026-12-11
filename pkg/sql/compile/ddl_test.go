@@ -2668,20 +2668,30 @@ func TestAlterTableReindexMergeLocksIgnoredTableWithSnapshotRefresh(t *testing.T
 	for _, tc := range []struct {
 		name             string
 		merge            bool
+		optimistic       bool
+		wantErr          uint16
 		wantPlainLocks   []string
 		wantRefreshLocks []string
 	}{
 		{
 			name:             "merge refreshes ignored table snapshot",
 			merge:            true,
+			wantErr:          moerr.ErrTxnNeedRetryWithDefChanged,
 			wantPlainLocks:   []string{"__ft2_store", "__ft2_meta", "__other_ign"},
 			wantRefreshLocks: []string{"__ft2_ign"},
 		},
 		{
 			name:             "rebuild keeps ordinary table lock",
 			merge:            false,
+			wantErr:          moerr.ErrTxnNeedRetryWithDefChanged,
 			wantPlainLocks:   []string{"__ft2_store", "__ft2_meta", "__ft2_ign", "__other_ign"},
 			wantRefreshLocks: nil,
+		},
+		{
+			name:       "optimistic internal merge is rejected before locking",
+			merge:      true,
+			optimistic: true,
+			wantErr:    moerr.ErrNotSupported,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2690,6 +2700,12 @@ func TestAlterTableReindexMergeLocksIgnoredTableWithSnapshotRefresh(t *testing.T
 			txnClient, txnOp := newTestTxnClientAndOpWithPessimistic(ctrl)
 			proc.Base.TxnClient = txnClient
 			proc.Base.TxnOperator = txnOp
+			if tc.optimistic {
+				op := mock_frontend.NewMockTxnOperator(ctrl)
+				op.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic}).AnyTimes()
+				op.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+				proc.Base.TxnOperator = op
+			}
 
 			parent := mock_frontend.NewMockRelation(ctrl)
 			parent.EXPECT().GetTableID(gomock.Any()).Return(uint64(10)).AnyTimes()
@@ -2762,8 +2778,11 @@ func TestAlterTableReindexMergeLocksIgnoredTableWithSnapshotRefresh(t *testing.T
 			}}}}
 			c := NewCompile("test", "db", "alter table t alter reindex ix fulltext2 merge", "", "", eng, proc, nil, false, nil, time.Now())
 
+			c.stmt = &tree.AlterTable{Options: []tree.AlterTableOption{
+				&tree.AlterOptionAlterReIndex{Name: "ix", Merge: tc.merge, MaxBadRecordsSet: true},
+			}}
 			err := s.AlterTableInplace(c)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+			require.True(t, moerr.IsMoErrCode(err, tc.wantErr), "%v", err)
 			require.Equal(t, tc.wantPlainLocks, plainLocks)
 			require.Equal(t, tc.wantRefreshLocks, refreshLocks)
 		})

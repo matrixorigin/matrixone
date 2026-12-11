@@ -939,7 +939,7 @@ func alterTableReindexMergeIndex(actions []*plan.AlterTable_Action, indexName st
 		}
 		if reindex := action.GetAlterReindex(); reindex != nil &&
 			reindex.Merge &&
-			strings.EqualFold(reindex.IndexName, indexName) {
+			plan2.IndexNamesEqual(reindex.IndexName, indexName) {
 			return true
 		}
 	}
@@ -1088,7 +1088,21 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		return err
 	}
 
-	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
+	pessimistic := c.proc.GetTxnOperator().Txn().IsPessimistic()
+	if !pessimistic {
+		// The frontend already selects pessimistic mode for ALTER TABLE.
+		// Internal SQL must also lock the ignored table before publishing a
+		// new bound. Scheduled compaction leaves MAX_BAD_RECORDS untouched.
+		for _, idx := range qry.TableDef.Indexes {
+			if idx.TableExist && idx.IndexAlgoTableType == catalog.IndexIgnored_TblType &&
+				alterTableReindexMergeIndex(qry.Actions, idx.IndexName) {
+				if _, changesLimit := reindexSpecifiedParams(c.stmt, idx.IndexName)[catalog.IndexAlgoParamMaxBadRecords]; changesLimit {
+					return moerr.NewNotSupported(c.proc.Ctx, "ALTER REINDEX MERGE with MAX_BAD_RECORDS requires a pessimistic transaction")
+				}
+			}
+		}
+	}
+	if pessimistic {
 		var retryErr error
 		// 0. lock origin database metadata in catalog
 		if err = lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
