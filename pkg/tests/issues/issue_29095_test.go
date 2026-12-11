@@ -228,13 +228,13 @@ func TestIssue29095RewriteMetadataVisibility(t *testing.T) {
 								}
 								require.Equal(t, scenario.metadata, cols, "prepared=%v", prepared)
 							})
-							// Caller predicates and existing object authorization remain effective.
-							var n int
-							require.NoError(t, restricted.QueryRowContext(ctx, "select count(*) from information_schema.columns where lower(table_schema)=lower('"+database+"') and lower(table_name)='unrelated'").Scan(&n))
-							require.Zero(t, n)
-							require.NoError(t, restricted.QueryRowContext(ctx, "select count(*) from information_schema.columns where lower(table_schema)=lower('"+database+"') and lower(table_name)='publiccontrol'").Scan(&n))
-							require.Equal(t, 2, n)
 						}
+						// Both controls use ordinary queries regardless of protocol mode.
+						var n int
+						require.NoError(t, restricted.QueryRowContext(ctx, "select count(*) from information_schema.columns where lower(table_schema)=lower('"+database+"') and lower(table_name)='unrelated'").Scan(&n))
+						require.Zero(t, n)
+						require.NoError(t, restricted.QueryRowContext(ctx, "select count(*) from information_schema.columns where lower(table_schema)=lower('"+database+"') and lower(table_name)='publiccontrol'").Scan(&n))
+						require.Equal(t, 2, n)
 					})
 				}
 			})
