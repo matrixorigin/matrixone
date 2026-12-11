@@ -15,205 +15,254 @@
 package plan
 
 import (
-	"context"
+	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 	"github.com/stretchr/testify/require"
 )
 
-// TestBindTimestampAddReturnType tests that BindFuncExprImplByPlanExpr correctly sets expr.Typ
-// for TIMESTAMPADD function based on unit parameter (constant).
-// This ensures GetResultColumnsFromPlan returns correct column type for MySQL protocol layer.
 func TestBindTimestampAddReturnType(t *testing.T) {
-	ctx := context.Background()
-
-	// Helper function to create string constant expression
-	makeStringConst := func(s string) *plan.Expr {
-		return &plan.Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: false,
-					Value: &plan.Literal_Sval{
-						Sval: s,
-					},
-				},
-			},
-			Typ: plan.Type{
-				Id:          int32(types.T_varchar),
-				NotNullable: true,
-				Width:       int32(len(s)),
-			},
+	ctx := t.Context()
+	for _, tc := range []struct {
+		input, unitType types.T
+		overload        int32
+	}{
+		{types.T_datetime, types.T_varchar, 1},
+		{types.T_timestamp, types.T_varchar, 2},
+		{types.T_datetime, types.T_char, 5},
+		{types.T_timestamp, types.T_char, 6},
+	} {
+		for _, scale := range []int32{0, 3, 6} {
+			input := tc.input.ToTypeWithScale(scale)
+			registered, err := function.GetFunctionByName(ctx, "timestampadd", []types.Type{
+				tc.unitType.ToType(), types.T_int64.ToType(), input,
+			})
+			require.NoError(t, err)
+			require.Equal(t, types.New(tc.input, scale, scale), registered.GetReturnType())
+			for _, unit := range []string{"MINUTE", "minute", "MiNuTe", "SECOND", "HOUR", "DAY", "MONTH", "YEAR", "microsecond", ""} {
+				t.Run(fmt.Sprintf("%s/%s/%d/%s", tc.input, tc.unitType, scale, unit), func(t *testing.T) {
+					unitExpr := timestampAddTestUnit(unit, tc.unitType)
+					wantScale := scale
+					if unit == "" || unit == "microsecond" {
+						wantScale = 6
+					}
+					expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", []*Expr{
+						unitExpr, makePlan2Int64ConstExprWithType(1), timestampAddTestColumn(input),
+					})
+					require.NoError(t, err)
+					require.Equal(t, int32(tc.input), expr.Typ.Id)
+					require.Equal(t, wantScale, expr.Typ.Scale)
+					require.Equal(t, wantScale, expr.Typ.Width)
+					fn, overload := function.DecodeOverloadID(expr.GetF().Func.Obj)
+					require.Equal(t, int32(function.TIMESTAMPADD), fn)
+					require.Equal(t, tc.overload, overload)
+				})
+			}
 		}
 	}
 
-	// Helper function to create DATE constant expression
-	makeDateConst := func() *plan.Expr {
-		return &plan.Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: false,
-					Value: &plan.Literal_Dateval{
-						Dateval: 0, // 2024-12-20
-					},
-				},
-			},
-			Typ: plan.Type{
-				Id:          int32(types.T_date),
-				NotNullable: true,
-			},
-		}
+	for _, tc := range []struct {
+		unit  string
+		oid   types.T
+		scale int32
+	}{
+		{"DAY", types.T_date, 0},
+		{"day", types.T_date, 0},
+		{"WEEK", types.T_date, 0},
+		{"MONTH", types.T_date, 0},
+		{"QUARTER", types.T_date, 0},
+		{"YEAR", types.T_date, 0},
+		{"MINUTE", types.T_datetime, 0},
+		{"HOUR", types.T_datetime, 0},
+		{"SECOND", types.T_datetime, 0},
+		{"MICROSECOND", types.T_datetime, 6},
+		{"bogus", types.T_datetime, 6},
+		{"", types.T_datetime, 6},
+	} {
+		t.Run("date/"+tc.unit, func(t *testing.T) {
+			expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", []*Expr{
+				timestampAddTestUnit(tc.unit, types.T_varchar), makePlan2Int64ConstExprWithType(1),
+				timestampAddTestColumn(types.T_date.ToType()),
+			})
+			require.NoError(t, err)
+			require.Equal(t, int32(tc.oid), expr.Typ.Id)
+			require.Equal(t, tc.scale, expr.Typ.Scale)
+			require.Equal(t, tc.scale, expr.Typ.Width)
+		})
 	}
 
-	// Helper function to create INT64 constant expression
-	makeInt64Const := func(val int64) *plan.Expr {
-		return &plan.Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: false,
-					Value: &plan.Literal_I64Val{
-						I64Val: val,
-					},
-				},
-			},
-			Typ: plan.Type{
-				Id:          int32(types.T_int64),
-				NotNullable: true,
-			},
-		}
+	t.Run("date/null_unit", func(t *testing.T) {
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", []*Expr{
+			makePlan2NullConstExprWithType(), makePlan2Int64ConstExprWithType(1),
+			timestampAddTestColumn(types.T_date.ToType()),
+		})
+		require.NoError(t, err)
+		require.Equal(t, int32(types.T_datetime), expr.Typ.Id)
+		require.Equal(t, int32(6), expr.Typ.Scale)
+		require.Equal(t, int32(6), expr.Typ.Width)
+	})
+
+	expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", []*Expr{
+		makePlan2StringConstExprWithType("MICROSECOND"), makePlan2Int64ConstExprWithType(1),
+		makePlan2StringConstExprWithType("2024-02-29 23:59:58.250001"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
+	_, overload := function.DecodeOverloadID(expr.GetF().Func.Obj)
+	require.Equal(t, int32(3), overload)
+}
+
+func timestampAddTestUnit(unit string, oid types.T) *Expr {
+	if unit == "" {
+		return timestampAddTestColumn(oid.ToType())
 	}
+	expr := makePlan2StringConstExprWithType(unit)
+	expr.Typ.Id = int32(oid)
+	return expr
+}
 
-	// Test case 1: TIMESTAMPADD(DAY, 5, DATE('2024-12-20'))
-	// Expected: expr.Typ should be DATE (not DATETIME)
-	t.Run("DATE input + DAY unit → DATE type", func(t *testing.T) {
-		args := []*plan.Expr{
-			makeStringConst("DAY"), // unit
-			makeInt64Const(5),      // interval
-			makeDateConst(),        // date
-		}
+func timestampAddTestColumn(typ types.Type) *Expr {
+	return &Expr{Typ: makePlan2Type(&typ), Expr: &pb.Expr_Col{Col: &ColRef{}}}
+}
 
-		// Call BindFuncExprImplByPlanExpr
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", args)
-		require.NoError(t, err)
-		require.NotNil(t, expr)
+func TestBindTimestampAddCTEBounds(t *testing.T) {
+	opt := NewMockOptimizer(false)
+	proc := opt.CurrentContext().GetProcess()
+	cleanupMockProcess(t, proc)
+	p, err := buildSingleStmt(opt, t, `
+WITH events AS (
+  SELECT 9007199254740992 AS ref, CAST('2024-03-01 07:59:58.000000' AS DATETIME(6)) AS at_local, 480 AS offset_min
+  UNION ALL SELECT 9007199254740993, CAST('2024-02-29 18:59:58.000000' AS DATETIME(6)), -300
+  UNION ALL SELECT 9007199254740994, CAST('2024-03-01 05:44:58.000000' AS DATETIME(6)), 345
+  UNION ALL SELECT 9007199254740995, CAST('2024-02-29 18:59:58.250001' AS DATETIME(6)), -300
+  UNION ALL SELECT 9007199254740996, CAST('2024-02-29 23:59:58.250001' AS DATETIME(6)), 0
+  UNION ALL SELECT 9007199254740997, CAST('2024-03-01 05:45:00.000008' AS DATETIME(6)), 345
+  UNION ALL SELECT 9007199254740998, CAST('2024-03-01 08:00:00.250009' AS DATETIME(6)), 480
+), normalized AS (
+  SELECT ref, TIMESTAMPADD(MINUTE, -offset_min, at_local) AS utc FROM events
+)
+SELECT utc,
+       utc >= '2024-02-29 23:59:58.250001' AS plain_lower,
+       utc < '2024-03-01 00:00:00.250009' AS plain_upper,
+       '2024-02-29 23:59:58.250001' <= utc AS commuted_lower,
+       utc >= CAST('2024-02-29 23:59:58.250001' AS DATETIME(6)) AS typed_lower,
+       utc < CAST('2024-03-01 00:00:00.250009' AS DATETIME(6)) AS typed_upper
+FROM normalized`)
+	require.NoError(t, err)
+	columns := GetResultColumnsFromPlan(p)
+	require.Len(t, columns, 6)
+	require.Equal(t, "utc", columns[0].Name)
+	require.Equal(t, int32(types.T_datetime), columns[0].Typ.Id)
+	require.Equal(t, int32(6), columns[0].Typ.Scale)
+	require.Equal(t, int32(6), columns[0].Typ.Width)
 
-		// Verify expr.Typ is DATE (not DATETIME)
-		require.Equal(t, int32(types.T_date), expr.Typ.Id, "expr.Typ should be DATE for DATE input + DAY unit")
-		require.Equal(t, int32(0), expr.Typ.Scale, "Scale should be 0 for DATE type")
-	})
+	q := p.GetQuery()
+	root := q.Nodes[q.Steps[len(q.Steps)-1]]
+	fold := rule.NewConstantFold(false)
+	for i, tc := range []struct {
+		op    string
+		bound int
+		value string
+	}{
+		{">=", 1, "2024-02-29 23:59:58.250001"},
+		{"<", 1, "2024-03-01 00:00:00.250009"},
+		{"<=", 0, "2024-02-29 23:59:58.250001"},
+		{">=", 1, "2024-02-29 23:59:58.250001"},
+		{"<", 1, "2024-03-01 00:00:00.250009"},
+	} {
+		t.Run(columns[i+1].Name, func(t *testing.T) {
+			comparison := root.ProjectList[i+1].GetF()
+			require.NotNil(t, comparison)
+			require.Equal(t, tc.op, comparison.Func.ObjName)
+			require.Equal(t, int32(6), comparison.Args[1-tc.bound].Typ.Scale)
+			bound := comparison.Args[tc.bound]
+			require.Equal(t, int32(types.T_datetime), bound.Typ.Id)
+			require.Equal(t, int32(6), bound.Typ.Scale)
+			if cast := bound.GetF(); cast != nil {
+				require.Equal(t, "cast", cast.Func.ObjName)
+				require.Equal(t, tc.value, cast.Args[0].GetLit().GetSval())
+				require.Equal(t, int32(6), cast.Args[1].Typ.Scale)
+			}
+			node := &Node{ProjectList: []*Expr{DeepCopyExpr(bound)}}
+			fold.Apply(node, nil, proc)
+			folded := node.ProjectList[0]
+			require.Equal(t, int32(6), folded.Typ.Scale)
+			require.IsType(t, &pb.Literal_Datetimeval{}, folded.GetLit().GetValue())
+			require.Equal(t, tc.value, types.Datetime(folded.GetLit().GetDatetimeval()).String2(6))
+		})
+	}
+}
 
-	// Test case 2: TIMESTAMPADD(WEEK, 1, DATE('2024-12-20'))
-	// Expected: expr.Typ should be DATE
-	t.Run("DATE input + WEEK unit → DATE type", func(t *testing.T) {
-		args := []*plan.Expr{
-			makeStringConst("WEEK"),
-			makeInt64Const(1),
-			makeDateConst(),
-		}
+func TestBindTimestampAddRuntimeBounds(t *testing.T) {
+	opt := NewMockOptimizer(false)
+	proc := opt.CurrentContext().GetProcess()
+	cleanupMockProcess(t, proc)
+	datetime := types.T_datetime.ToTypeWithScale(6)
+	text := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		name, op, bound string
+		nullInput       bool
+		nullCount       bool
+		nullBound       bool
+		want            bool
+		errCode         uint16
+	}{
+		{name: "lower inclusive", op: ">=", bound: "2024-02-29 23:59:58.250001", want: true},
+		{name: "upper exclusive", op: "<", bound: "2024-02-29 23:59:58.250001"},
+		{name: "one microsecond above", op: ">=", bound: "2024-02-29 23:59:58.250002"},
+		{name: "null input", op: ">=", bound: "2024-02-29 23:59:58.250001", nullInput: true},
+		{name: "null interval", op: ">=", bound: "2024-02-29 23:59:58.250001", nullCount: true},
+		{name: "null bound", op: ">=", nullBound: true},
+		{name: "empty bound", op: ">="},
+		{name: "malformed bound", op: ">=", bound: "not a datetime", errCode: moerr.ErrInvalidInput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dt, err := types.ParseDatetime("2024-02-29 23:58:58.250001", 6)
+			require.NoError(t, err)
+			input := &Expr{
+				Typ:  makePlan2Type(&datetime),
+				Expr: &pb.Expr_Lit{Lit: &pb.Literal{Isnull: tc.nullInput, Value: &pb.Literal_Datetimeval{Datetimeval: int64(dt)}}},
+			}
+			count := makePlan2Int64ConstExprWithType(1)
+			count.GetLit().Isnull = tc.nullCount
+			utc, err := BindFuncExprImplByPlanExpr(proc.Ctx, "timestampadd", []*Expr{
+				makePlan2StringConstExprWithType("minute"), count, input,
+			})
+			require.NoError(t, err)
+			comparison, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.op, []*Expr{utc, timestampAddTestColumn(text)})
+			require.NoError(t, err)
+			cast := comparison.GetF().Args[1]
+			require.Equal(t, int32(6), cast.Typ.Scale)
+			require.Equal(t, "cast", cast.GetF().Func.ObjName)
+			require.NotNil(t, cast.GetF().Args[0].GetCol())
 
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", args)
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_date), expr.Typ.Id, "expr.Typ should be DATE for DATE input + WEEK unit")
-	})
-
-	// Test case 3: TIMESTAMPADD(MONTH, 1, DATE('2024-12-20'))
-	// Expected: expr.Typ should be DATE
-	t.Run("DATE input + MONTH unit → DATE type", func(t *testing.T) {
-		args := []*plan.Expr{
-			makeStringConst("MONTH"),
-			makeInt64Const(1),
-			makeDateConst(),
-		}
-
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", args)
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_date), expr.Typ.Id, "expr.Typ should be DATE for DATE input + MONTH unit")
-	})
-
-	// Test case 4: TIMESTAMPADD(HOUR, 2, DATE('2024-12-20'))
-	// Expected: expr.Typ should be DATETIME (time unit)
-	t.Run("DATE input + HOUR unit → DATETIME type", func(t *testing.T) {
-		args := []*plan.Expr{
-			makeStringConst("HOUR"),
-			makeInt64Const(2),
-			makeDateConst(),
-		}
-
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", args)
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_datetime), expr.Typ.Id, "expr.Typ should be DATETIME for DATE input + HOUR unit")
-	})
-
-	// Test case 5: TIMESTAMPADD(MINUTE, 30, DATE('2024-12-20'))
-	// Expected: expr.Typ should be DATETIME
-	t.Run("DATE input + MINUTE unit → DATETIME type", func(t *testing.T) {
-		args := []*plan.Expr{
-			makeStringConst("MINUTE"),
-			makeInt64Const(30),
-			makeDateConst(),
-		}
-
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", args)
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_datetime), expr.Typ.Id, "expr.Typ should be DATETIME for DATE input + MINUTE unit")
-	})
-
-	// Test case 6: TIMESTAMPADD(SECOND, 45, DATE('2024-12-20'))
-	// Expected: expr.Typ should be DATETIME
-	t.Run("DATE input + SECOND unit → DATETIME type", func(t *testing.T) {
-		args := []*plan.Expr{
-			makeStringConst("SECOND"),
-			makeInt64Const(45),
-			makeDateConst(),
-		}
-
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", args)
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_datetime), expr.Typ.Id, "expr.Typ should be DATETIME for DATE input + SECOND unit")
-	})
-
-	// Test case 7: TIMESTAMPADD(MICROSECOND, 1000000, DATE('2024-12-20'))
-	// Expected: expr.Typ should be DATETIME
-	t.Run("DATE input + MICROSECOND unit → DATETIME type", func(t *testing.T) {
-		args := []*plan.Expr{
-			makeStringConst("MICROSECOND"),
-			makeInt64Const(1000000),
-			makeDateConst(),
-		}
-
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", args)
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_datetime), expr.Typ.Id, "expr.Typ should be DATETIME for DATE input + MICROSECOND unit")
-	})
-
-	// Test case 8: Verify GetResultColumnsFromPlan uses correct expr.Typ
-	// This simulates the actual SQL: SELECT TIMESTAMPADD(DAY, 5, d) AS added_date FROM t1;
-	t.Run("GetResultColumnsFromPlan uses correct expr.Typ", func(t *testing.T) {
-		// Create a query plan with TIMESTAMPADD(DAY, 5, DATE('2024-12-20'))
-		args := []*plan.Expr{
-			makeStringConst("DAY"),
-			makeInt64Const(5),
-			makeDateConst(),
-		}
-
-		// Bind the function expression
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", args)
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_date), expr.Typ.Id, "expr.Typ should be DATE")
-
-		// Simulate GetResultColumnsFromPlan behavior
-		// GetResultColumnsFromPlan uses expr.Typ to set column type
-		colDef := &plan.ColDef{
-			Name: "added_date",
-			Typ:  expr.Typ,
-		}
-
-		// Verify column type is DATE (not DATETIME)
-		require.Equal(t, int32(types.T_date), colDef.Typ.Id, "Column type should be DATE")
-		require.Equal(t, int32(0), colDef.Typ.Scale, "Column scale should be 0 for DATE")
-
-		// This ensures MySQL protocol layer gets MYSQL_TYPE_DATE (not MYSQL_TYPE_DATETIME)
-		// which prevents "Invalid length (10) for type TIMESTAMP" errors
-	})
+			b := batch.NewWithSize(1)
+			defer b.Clean(proc.Mp())
+			b.Vecs[0] = vector.NewVec(text)
+			require.NoError(t, vector.AppendBytes(b.Vecs[0], []byte(tc.bound), tc.nullBound, proc.Mp()))
+			b.SetRowCount(1)
+			vec, free, err := colexec.GetReadonlyResultFromExpression(proc, comparison, []*batch.Batch{b})
+			if free != nil {
+				defer free()
+			}
+			if tc.errCode != 0 {
+				require.True(t, moerr.IsMoErrCode(err, tc.errCode), "got %v, want error code %d", err, tc.errCode)
+				return
+			}
+			require.NoError(t, err)
+			wantNull := tc.nullInput || tc.nullCount || tc.nullBound || tc.bound == ""
+			require.Equal(t, wantNull, vec.IsNull(0))
+			if !wantNull {
+				require.Equal(t, tc.want, vector.GetFixedAtWithTypeCheck[bool](vec, 0))
+			}
+		})
+	}
 }
