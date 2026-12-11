@@ -15,12 +15,170 @@
 package function
 
 import (
+	"context"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+type findInSetProbeContext struct {
+	context.Context
+	checks int
+	failAt int
+}
+
+func (c *findInSetProbeContext) Err() error {
+	c.checks++
+	if c.failAt > 0 && c.checks >= c.failAt {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+func TestFindInSetConstantListBuildsOnlyAfterExtraScanWork(t *testing.T) {
+	text := types.T_varchar.ToType()
+	list := strings.Repeat("a,", 1500) + "target"
+	for _, tc := range []struct {
+		name    string
+		needles []string
+		nulls   []bool
+		want    []uint64
+		checks  int
+	}{
+		{name: "single first-member hit", needles: []string{"a"}, want: []uint64{1}},
+		{name: "all null", needles: []string{"", ""}, nulls: []bool{true, true}, want: []uint64{0, 0}},
+		{name: "many first-member hits", needles: make([]string, 1100), want: make([]uint64, 1100)},
+		{name: "no index after last non-null row", needles: []string{"target", ""},
+			nulls: []bool{false, true}, want: []uint64{1501, 0}, checks: 1},
+		{name: "late hit triggers index for later non-null rows", needles: []string{"target", "", "a", "missing", "TARGET"},
+			nulls: []bool{false, true, false, false, false}, want: []uint64{1501, 0, 1, 0, 1501}, checks: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "many first-member hits" {
+				for i := range tc.needles {
+					tc.needles[i], tc.want[i] = "a", 1
+				}
+			}
+			proc := testutil.NewProcess(t)
+			probe := &findInSetProbeContext{Context: proc.Ctx}
+			proc.Ctx = probe
+			caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(text, tc.needles, tc.nulls),
+				NewFunctionTestConstInput(text, []string{list}, nil),
+			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, tc.nulls), FindInSet)
+			ok, info := caseData.RunAndFree()
+			require.True(t, ok, info)
+			// A long streaming scan and index construction each check context at
+			// the 1024th member; early hits and NULL rows do neither.
+			require.Equal(t, tc.checks, probe.checks)
+		})
+	}
+}
+
+func TestFindInSetDeferredIndexHonorsCancellation(t *testing.T) {
+	text := types.T_varchar.ToType()
+	proc := testutil.NewProcess(t)
+	probe := &findInSetProbeContext{Context: proc.Ctx, failAt: 2}
+	proc.Ctx = probe
+	list := strings.Repeat("a,", 1500) + "target"
+	caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(text, []string{"target", "target"}, nil),
+		NewFunctionTestConstInput(text, []string{list}, nil),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1501, 1501}, nil), FindInSet)
+	defer caseData.Free()
+	_, err := caseData.DebugRun()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 2, probe.checks)
+}
+
+func TestFindInSetDeferredIndexLookaheadHonorsCancellation(t *testing.T) {
+	text := types.T_varchar.ToType()
+	proc := testutil.NewProcess(t)
+	probe := &findInSetProbeContext{Context: proc.Ctx, failAt: 2}
+	proc.Ctx = probe
+	needles, nulls, want := make([]string, 1100), make([]bool, 1100), make([]uint64, 1100)
+	needles[0], want[0] = "target", 1501
+	for i := 1; i < len(nulls); i++ {
+		nulls[i] = true
+	}
+	caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(text, needles, nulls),
+		NewFunctionTestConstInput(text, []string{strings.Repeat("a,", 1500) + "target"}, nil),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, want, nulls), FindInSet)
+	defer caseData.Free()
+	_, err := caseData.DebugRun()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 2, probe.checks)
+}
+
+func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
+	text := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		name    string
+		charset uint8
+		want    []uint64
+	}{
+		{"unicode", types.CharsetUTF8MB4UnicodeCI, []uint64{1501, 1501}},
+		{"general", text.Charset, []uint64{1501, 1501}},
+		{"legacy binary", types.CharsetLegacy, []uint64{1501, 1502}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listType := text
+			listType.Charset = tc.charset
+			proc := testutil.NewProcess(t)
+			probe := &findInSetProbeContext{Context: proc.Ctx}
+			proc.Ctx = probe
+			list := strings.Repeat("x,", 1500) + "A,a"
+			caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(text, []string{"A", "a"}, nil),
+				NewFunctionTestConstInput(listType, []string{list}, nil),
+			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
+			ok, info := caseData.RunAndFree()
+			require.True(t, ok, info)
+			require.Equal(t, 2, probe.checks, "expected both a long scan and index construction")
+		})
+	}
+}
+
+func BenchmarkFindInSetConstantListAdaptive(b *testing.B) {
+	var list strings.Builder
+	for i := range 10000 {
+		if i != 0 {
+			list.WriteByte(',')
+		}
+		list.WriteString("item")
+		list.WriteString(strconv.Itoa(i))
+	}
+	for _, tc := range []struct {
+		name     string
+		rows     int
+		needle   string
+		position uint64
+	}{
+		{"one early hit", 1, "item0", 1},
+		{"many early hits", 128, "item0", 1},
+		{"many late hits", 128, "item9999", 10000},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			needles, want := make([]string, tc.rows), make([]uint64, tc.rows)
+			for i := range needles {
+				needles[i], want[i] = tc.needle, tc.position
+			}
+			proc := testutil.NewProcess(b)
+			text := types.T_varchar.ToType()
+			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(text, needles, nil),
+				NewFunctionTestConstInput(text, []string{list.String()}, nil),
+			}, NewFunctionTestResult(types.T_uint64.ToType(), false, want, nil), FindInSet)
+			defer fc.Free()
+			fc.Benchmark(b)
+		})
+	}
+}
 
 func TestFindInSetConstantListIndex(t *testing.T) {
 	text := types.T_varchar.ToType()

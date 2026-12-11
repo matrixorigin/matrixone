@@ -8429,13 +8429,12 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 		!needleBinary &&
 		!listBinary
 	var constantList *findInSetConstantList
-	if ivecs[1].IsConst() && !ivecs[1].IsConstNull() {
-		listBytes, _ := lists.GetStrValue(0)
-		constantList, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
-		if err != nil {
-			return err
-		}
-	}
+	constantListEligible := ivecs[1].IsConst() && !ivecs[1].IsConstNull()
+	// Count only comparisons after the first member. First-member hits are
+	// already O(1) and cannot amortize a full-list index, however many rows
+	// there are. Build only after enough real work and for rows that can reuse it.
+	const indexWorkThreshold = 1024
+	indexWork := 0
 	for row := uint64(0); row < uint64(length); row++ {
 		strBytes, null1 := needles.GetStrValue(row)
 		listBytes, null2 := lists.GetStrValue(row)
@@ -8444,6 +8443,12 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				return err
 			}
 			continue
+		}
+		if constantListEligible && constantList == nil && indexWork >= indexWorkThreshold {
+			constantList, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
+			if err != nil {
+				return err
+			}
 		}
 		// The needle's comparison representation is row-invariant: prepare
 		// it once and reuse it across every list member instead of folding
@@ -8469,6 +8474,7 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 			// Walk members with Cut so the scan never materializes a member
 			// slice per row, matching the upstream no-allocation iteration.
 			j := 0
+			noLaterNonNull := false
 			for rest := listBytes; ; {
 				member, r, more := bytes.Cut(rest, commaSeparator)
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask {
@@ -8486,8 +8492,39 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				if !more {
 					break
 				}
+				// Once a long scan can amortize an index, finish this row via
+				// that index only if there is another non-NULL row to reuse it.
+				// Probe at the existing cancellation cadence, not per member.
+				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask &&
+					constantListEligible && !noLaterNonNull &&
+					j >= indexWorkThreshold-1-indexWork {
+					hasLaterNonNull := false
+					for next := row + 1; next < uint64(length); next++ {
+						if (next-row)&findInSetMemberScanCancelMask == 0 {
+							if err = proc.Ctx.Err(); err != nil {
+								return err
+							}
+						}
+						if _, isNull := needles.GetStrValue(next); !isNull {
+							hasLaterNonNull = true
+							break
+						}
+					}
+					if hasLaterNonNull {
+						constantList, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
+						if err != nil {
+							return err
+						}
+						position = constantList.position(strBytes, needleKey, foldedNeedle)
+						break
+					}
+					noLaterNonNull = true
+				}
 				rest = r
 				j++
+			}
+			if constantListEligible && indexWork < indexWorkThreshold {
+				indexWork += min(j, indexWorkThreshold-indexWork)
 			}
 		}
 		if err = rs.Append(toResult(position), false); err != nil {
