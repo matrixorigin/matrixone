@@ -1072,6 +1072,9 @@ select count(*) from vector_index_07;
 ➤ count(*)[-5,64,0]  𝄀
 5
 drop database test10_new;
+select count(*) as remaining from mo_catalog.mo_database where account_id = current_account_id() and datname = 'test10_new';
+➤ remaining[-5,64,0]  𝄀
+0
 use test10_table;
 select * from employees;
 ➤ employeenumber[4,32,0]  ¦  lastname[12,-1,0]  ¦  firstname[12,-1,0]  ¦  extension[12,-1,0]  ¦  email[12,-1,0]  ¦  officecode[12,-1,0]  ¦  reportsto[4,32,0]  ¦  jobtitle[12,-1,0]  𝄀

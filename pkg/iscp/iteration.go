@@ -39,6 +39,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -1036,6 +1039,37 @@ func ProcessInitSQL(
 	return processInitSQL(ctx, cnUUID, cnEngine, cnTxnClient, info, nil, nil, nil)
 }
 
+type initSQLReindexGuardKey struct{}
+
+// GuardInitSQLReindex fences the initializer after REINDEX holds its DDL
+// locks and before it changes the index. Foreground REINDEX has no guard.
+func GuardInitSQLReindex(ctx context.Context, txn client.TxnOperator) error {
+	guard, ok := ctx.Value(initSQLReindexGuardKey{}).(func(client.TxnOperator) error)
+	if !ok {
+		return nil
+	}
+	return guard(txn)
+}
+
+func isInitSQLReindex(ctx context.Context, statements []string) bool {
+	if len(statements) != 1 {
+		return false
+	}
+	stmts, err := parsers.Parse(ctx, dialect.MYSQL, statements[0], 1)
+	for _, stmt := range stmts {
+		defer stmt.Free()
+	}
+	if err != nil || len(stmts) != 1 {
+		return false
+	}
+	alter, ok := stmts[0].(*tree.AlterTable)
+	if !ok || len(alter.Options) != 1 || alter.PartitionOption != nil {
+		return false
+	}
+	reindex, ok := alter.Options[0].(*tree.AlterOptionAlterReIndex)
+	return ok && reindex.ForceSync
+}
+
 func processInitSQL(ctx context.Context, cnUUID string, cnEngine engine.Engine, cnTxnClient client.TxnClient, info *ConsumerInfo, before func(*sqlexec.SqlProcess) error, complete func(*sqlexec.SqlProcess, types.TS) error, uncertain *bool) (err error) {
 	var statements []string
 	if !info.InitSQLCoversSnapshot {
@@ -1127,8 +1161,28 @@ func processInitSQL(ctx context.Context, cnUUID string, cnEngine engine.Engine, 
 	}
 	sqlctx := sqlexec.NewSqlContext(ctx, cnUUID, txnOp, accountId, resolver)
 	sqlproc := sqlexec.NewSqlProcessWithContext(sqlctx)
+	statementProc := sqlproc
+	var guardedReindex, guardRan bool
 	if before != nil {
-		if err = before(sqlproc); err != nil {
+		guardedReindex = info.ConsumerType == int8(ConsumerType_IndexSync) &&
+			!info.InitSQLCoversSnapshot && isInitSQLReindex(ctx, statements)
+		if guardedReindex {
+			// DDL that retires an index takes catalog and table locks before
+			// updating mo_iscp_log. Let the REINDEX action take them first too.
+			guard := func(txn client.TxnOperator) error {
+				if txn != txnOp {
+					return moerr.NewInternalError(ctx, "iscp reindex guard transaction changed")
+				}
+				if err := before(sqlproc); err != nil {
+					return err
+				}
+				guardRan = true
+				return nil
+			}
+			statementCtx := *sqlctx
+			statementCtx.Ctx = context.WithValue(ctx, initSQLReindexGuardKey{}, guard)
+			statementProc = sqlexec.NewSqlProcessWithContext(&statementCtx)
+		} else if err = before(sqlproc); err != nil {
 			return err
 		}
 	}
@@ -1146,12 +1200,15 @@ func processInitSQL(ctx context.Context, cnUUID string, cnEngine engine.Engine, 
 		if stmt == "" {
 			continue
 		}
-		res, e := sqlexec.RunSql(sqlproc, stmt)
+		res, e := sqlexec.RunSql(statementProc, stmt)
 		if e != nil {
 			err = e
 			return
 		}
 		res.Close()
+	}
+	if guardedReindex && !guardRan {
+		return moerr.NewInternalError(ctx, "iscp reindex did not run its guard")
 	}
 	if err = ctx.Err(); err != nil {
 		return
