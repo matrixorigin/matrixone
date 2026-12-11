@@ -496,6 +496,18 @@ select o.id,case when o.id=0 then (select e from scalar_i where k<o.id) else 'ot
 3  ¦  other  ¦  3
 select case when o.id=3 then (select e from scalar_i where k<o.id) else 'other' end as label from scalar_o o where o.id=3;
 Subquery returns more than 1 row
+select case when o.id+1=0 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 42 end as n from scalar_o o where o.id=3 or o.id is null;
+➤ n[-5,64,0]  𝄀
+42  𝄀
+42
+select case when o.id+1=4 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 42 end as n from scalar_o o where o.id=3 or o.id is null;
+Subquery returns more than 1 row
+select case when o.id=3 then 42 when cast(if(o.id=3,'bad','2') as signed)=0 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 43 end as n from scalar_o o where o.id=3 or o.id is null order by n;
+➤ n[-5,64,0]  𝄀
+42  𝄀
+43
+select case when rand()>2 then (select v from scalar_i i where i.k<o.id) else 42 end as n from scalar_o o where o.id=3;
+conditional scalar subquery without a repeatable branch condition is not yet implemented
 prepare p from 'select o.id,case when o.id=? then (select e from scalar_i i where i.k<o.id) else ''other'' end as label from scalar_o o where o.id in (2,3) order by o.id';
 set @branch=2;
 execute p using @branch;

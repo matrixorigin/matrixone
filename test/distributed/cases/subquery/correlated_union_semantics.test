@@ -196,6 +196,12 @@ select exists(select (select v from scalar_i where k<o.id) from scalar_o o where
 -- A selected multi-row scalar must still fail.
 select o.id,case when o.id=0 then (select e from scalar_i where k<o.id) else 'other' end as label,coalesce(o.id,(select v from scalar_i where k<o.id)) as n from scalar_o o where o.id=3 limit 1;
 select case when o.id=3 then (select e from scalar_i where k<o.id) else 'other' end as label from scalar_o o where o.id=3;
+-- A composed guard still controls cardinality. A skipped later guard must not even cast.
+select case when o.id+1=0 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 42 end as n from scalar_o o where o.id=3 or o.id is null;
+select case when o.id+1=4 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 42 end as n from scalar_o o where o.id=3 or o.id is null;
+select case when o.id=3 then 42 when cast(if(o.id=3,'bad','2') as signed)=0 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 43 end as n from scalar_o o where o.id=3 or o.id is null order by n;
+-- A volatile guard cannot be copied into a join or silently dropped.
+select case when rand()>2 then (select v from scalar_i i where i.k<o.id) else 42 end as n from scalar_o o where o.id=3;
 -- Reuse one plan across a demanded value, a cardinality error and a NULL condition.
 prepare p from 'select o.id,case when o.id=? then (select e from scalar_i i where i.k<o.id) else ''other'' end as label from scalar_o o where o.id in (2,3) order by o.id';
 set @branch=2;

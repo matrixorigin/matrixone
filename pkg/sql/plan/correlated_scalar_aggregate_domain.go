@@ -66,12 +66,10 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 		resultPos = result.ColPos
 	}
 
-	aggregatesTotal := true
 	for _, aggregate := range aggNode.AggList {
 		if !correlatedScalarDomainAggregateSafe(aggregate) {
 			return 0, nil, false, nil
 		}
-		aggregatesTotal = aggregatesTotal && correlatedScalarDomainAggregateTotal(aggregate)
 	}
 	outerTags := make(map[int32]bool, len(outerCtx.bindings))
 	for _, binding := range outerCtx.bindings {
@@ -92,9 +90,7 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 	if !builder.correlatedSetValueDomainSafe(outerID, columns) {
 		return 0, nil, false, nil
 	}
-	innerTotal := builder.correlatedScalarAggregateInputTotal(innerID)
-	joinPredicatesTotal := correlatedScalarDomainPredicatesTotal(joinPreds)
-	total := innerTotal && joinPredicatesTotal && aggregatesTotal
+	total := builder.correlatedScalarAggregateTotal(innerID, aggNode.AggList, joinPreds)
 	// A projection before LIMIT/OFFSET can be evaluated for rows that never
 	// reach the caller. Do so only if the whole aggregate is total.
 	if !canEvaluateAllRows && !total {
@@ -340,17 +336,20 @@ func (builder *QueryBuilder) correlatedScalarAggregateInputSafe(root int32) bool
 	return builder.correlatedScalarAggregateInputSafeWithPredicate(root, correlatedScalarDomainPredicateSafe)
 }
 
-func (builder *QueryBuilder) correlatedScalarAggregateInputTotal(root int32) bool {
-	return builder.correlatedScalarAggregateInputSafeWithPredicate(root, correlatedSetExpressionSafe)
-}
-
-func correlatedScalarDomainPredicatesTotal(predicates []*plan.Expr) bool {
-	for _, predicate := range predicates {
-		if predicate == nil || !correlatedSetExpressionSafe(predicate) {
+// A skipped aggregate may run without a guard only if neither its input,
+// its join predicates nor the aggregate itself can raise an error.
+func (builder *QueryBuilder) correlatedScalarAggregateTotal(innerID int32, aggregates, predicates []*plan.Expr) bool {
+	for _, aggregate := range aggregates {
+		if aggregate.GetF().GetFunc() == nil || !correlatedScalarDomainAggregateTotal(aggregate) {
 			return false
 		}
 	}
-	return true
+	for _, predicate := range predicates {
+		if !correlatedSetExpressionSafe(predicate) {
+			return false
+		}
+	}
+	return builder.correlatedScalarAggregateInputSafeWithPredicate(innerID, correlatedSetExpressionSafe)
 }
 
 func (builder *QueryBuilder) correlatedScalarAggregateInputSafeWithPredicate(

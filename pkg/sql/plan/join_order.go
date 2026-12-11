@@ -276,7 +276,31 @@ func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predi
 // CanBatchProbeFilter accepts only probe-local, repeatable predicates.
 // A parameter conversion may fail, so evaluate only after the first hit.
 func CanBatchProbeFilter(expr *plan.Expr) bool {
-	return HasColExpr(expr, -1) == 0 && scalarConditionSafe(expr, true)
+	if HasColExpr(expr, -1) != 0 {
+		return false
+	}
+	if correlatedSetExpressionSafe(expr) {
+		return true
+	}
+	f := expr.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 {
+		return false
+	}
+	if op := f.Func.ObjName; op != "=" && op != "<=>" && !isNonEqComparison(op) {
+		return false
+	}
+	for _, arg := range f.Args {
+		if paginationExpressionSafeWithLiteralCasts(arg, true) {
+			continue
+		}
+		for arg.GetF().GetFunc().GetObjName() == "cast" && len(arg.GetF().Args) == 2 {
+			arg = arg.GetF().Args[0]
+		}
+		if arg.GetP() == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func HasColExpr(expr *plan.Expr, pos int32) int32 {

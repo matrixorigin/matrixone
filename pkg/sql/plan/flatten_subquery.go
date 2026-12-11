@@ -238,41 +238,13 @@ func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
 	return preProjectionOrderBys, true
 }
 
-// The first condition is evaluated for every row. A prepared comparison
-// can therefore reuse the binder's parameter casts here, even though an
-// invalid parameter can fail. Never move them out of a skipped branch.
-func scalarConditionSafe(expr *Expr, unconditional bool) bool {
-	if paginationExpressionSafeWithLiteralCasts(expr, true) {
-		return true
-	}
-	f := expr.GetF()
-	if !unconditional || f == nil || f.Func == nil || len(f.Args) != 2 {
-		return false
-	}
-	if op := f.Func.ObjName; op != "=" && op != "<=>" && !isNonEqComparison(op) {
-		return false
-	}
-	for _, arg := range f.Args {
-		if paginationExpressionSafeWithLiteralCasts(arg, true) {
-			continue
-		}
-		for arg.GetF().GetFunc().GetObjName() == "cast" && len(arg.GetF().Args) == 2 {
-			arg = arg.GetF().Args[0]
-		}
-		if arg.GetP() == nil {
-			return false
-		}
-	}
-	return true
-}
-
 // selectiveSubqueryDemand describes the rows on which a conditional argument
 // is evaluated. A nil result means that the demand cannot be proved here.
 func (builder *QueryBuilder) selectiveSubqueryDemand(functionID int32, args []*plan.Expr, index int, parent *plan.Expr) (*plan.Expr, error) {
 	demand := DeepCopyExpr(parent)
 	add := func(value *plan.Expr, operation string) (bool, error) {
 		if value == nil || operation != "isnull" && types.T(value.Typ.Id) != types.T_bool ||
-			!scalarConditionSafe(value, demand == nil) {
+			scalarResultMayChangeWhenRepeated(value) {
 			return false, nil
 		}
 		// A join or filter already rejects NULL. Only the opposite branch
@@ -287,8 +259,12 @@ func (builder *QueryBuilder) selectiveSubqueryDemand(functionID int32, args []*p
 		}
 		if demand == nil {
 			demand = predicate
-		} else {
+		} else if correlatedSetExpressionSafe(value) {
 			demand, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{demand, predicate})
+		} else {
+			// A later prefix may itself fail. Evaluate it only when its
+			// enclosing branch is selected, just as in the original expression.
+			demand, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{demand, predicate, DeepCopyExpr(constFalse)})
 		}
 		return true, err
 	}
@@ -974,13 +950,18 @@ func (builder *QueryBuilder) flattenSubquery(
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
-	if guardedPartition || selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated &&
-		builder.scalarDemandAvailable(nodeID, demand) {
-		// An undemanded value must receive the empty-scalar NULL result.
-		joinPreds = append(joinPreds, DeepCopyExpr(demand))
-	}
 	if subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0 {
+		// Only correlation keys define the aggregate domain. The outer
+		// branch condition below controls consumption, not key equality.
 		builder.pushdownScalarAggregateKeys(subID, joinPreds, ctx)
+	}
+	if guardedPartition || selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated {
+		if guardedPartition || builder.scalarDemandAvailable(nodeID, demand) {
+			// An undemanded value must receive the empty-scalar NULL result.
+			joinPreds = append(joinPreds, DeepCopyExpr(demand))
+		} else if !subCtx.hasSingleRow {
+			return 0, nil, moerr.NewNYI(builder.GetContext(), "conditional scalar subquery without a repeatable branch condition")
+		}
 	}
 
 	gateResult := false
@@ -2754,8 +2735,12 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 
 	// A skipped aggregate must not accumulate values (SUM can overflow).
 	// Preserve the outer row and give the aggregate an empty input.
-	if selective && builder.scalarDemandAvailable(nodeID, demand) {
-		joinPreds = append(joinPreds, DeepCopyExpr(demand))
+	if selective {
+		if builder.scalarDemandAvailable(nodeID, demand) {
+			joinPreds = append(joinPreds, DeepCopyExpr(demand))
+		} else if !builder.correlatedScalarAggregateTotal(innerID, aggNode.AggList, joinPreds) {
+			return 0, nil, moerr.NewNYI(builder.GetContext(), "non-equality scalar aggregate shape cannot be safely decorrelated")
+		}
 	}
 	// LEFT JOIN outer with inner scan, all predicates as join conditions
 	nodeID = builder.appendNode(&plan.Node{

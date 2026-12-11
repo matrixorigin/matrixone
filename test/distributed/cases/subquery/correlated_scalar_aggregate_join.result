@@ -238,6 +238,16 @@ from o join a on true where o.k=3 and a.k=3;
 invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
 select if(o.k+1=4, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
 from o join a on true where o.k=3 and a.k=3;
+➤ if(o.k + 1 = 4, 0, (select sum(n) from overflow_i where overflow_i.k < o.k))[3,38,0]  𝄀
+0
+select if(o.k+1=3, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
+from o join a on true where o.k=3 and a.k=3;
+invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
+select if(rand()<2, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
+from o where o.k=3;
+non-equality scalar aggregate shape cannot be safely decorrelated is not yet implemented
+select if(rand()<2, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
+from o join a on true where o.k=3 and a.k=3;
 non-equality scalar aggregate shape cannot be safely decorrelated is not yet implemented
 select o.k, (select sum(n) from overflow_i where overflow_i.k<o.k)
 from o join a on true where a.k=3 order by o.k limit 1;
