@@ -1,4 +1,4 @@
-name: Isolated MTY S3 read-only fallback check
+name: Isolated MTY S3 read-only retry after upgrade
 
 on:
   push:
@@ -14,9 +14,9 @@ jobs:
       github.repository == 'matrixorigin/matrixone' &&
       github.ref == 'refs/heads/weilu-runner-test' &&
       github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
-      github.event.before == '9ced9da757cbf29ec9ea9f9e94b03fafc06eaa6e'
-    name: MTY read-only S3 via PR pool
-    runs-on: cs-mty-nc-n0-pr-v1
+      github.event.before == '284c096e7deda384761dcda4572729f00af1b6bc'
+    name: MTY read-only S3 via Race pool
+    runs-on: cs-mty-nc-n0-v1
     environment: ci
     timeout-minutes: 5
     steps:
@@ -35,7 +35,7 @@ jobs:
           import runpy
 
           runner = os.environ.get("RUNNER_NAME", "")
-          if not runner.startswith("cs-mty-nc-n0-pr-v1-"):
+          if not runner.startswith("cs-mty-nc-n0-v1-"):
               raise SystemExit("unexpected MTY runner")
           probe = runpy.run_path(".github/diagnostics/cs-s3-ab/connectivity.py")
           result = probe["request"](probe["fixture"](os.environ.get("PROBE_S3_CONFIG", "")))
