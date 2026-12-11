@@ -3842,6 +3842,7 @@ explainable_stmt:
 |   insert_stmt
 |   replace_stmt
 |   update_stmt
+|   values_stmt
 |   select_stmt
     {
         $$ = $1
