@@ -479,7 +479,7 @@ func summarizeBackgroundQueries(qry *plan.Query) string {
 		parts = append(parts, "round_limits="+truncateSummaryList(roundLimits, 4))
 	}
 	parts = append(parts, fmt.Sprintf("empty_rounds=%d", emptyRounds))
-	parts = append(parts, "use EXPLAIN VERBOSE ANALYZE to expand")
+	parts = append(parts, "use EXPLAIN ANALYZE VERBOSE to expand")
 	return strings.Join(parts, " ")
 }
 
