@@ -199,6 +199,15 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 }
 
 %union {
+    graphLabelDecls []tree.GraphLabelDeclaration
+    graphLabelDecl tree.GraphLabelDeclaration
+    graphTableDecl tree.GraphTableDeclaration
+    graphTableDecls []tree.GraphTableDeclaration
+    graphEdgeDecl tree.GraphEdgeDeclaration
+    graphEdgeDecls []tree.GraphEdgeDeclaration
+    graphEndpointDecl tree.GraphEndpointDeclaration
+    graphProperty tree.GraphProperty
+    graphProperties []tree.GraphProperty
     renameUserPairs []tree.RenameUserPair
 
     statement tree.Statement
@@ -607,6 +616,9 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // MO table option
 %token <str> PROPERTIES
 
+// SQL/PGQ property graphs
+%token <str> PROPERTY GRAPH VERTEX EDGE LABEL SOURCE DESTINATION
+
 // Secondary Index
 %token <str> PARSER VISIBLE INVISIBLE BTREE HASH RTREE BSI IVFFLAT MASTER HNSW CAGRA IVFPQ BM25
 %token <str> ZONEMAP LEADING BOTH TRAILING UNKNOWN LISTS OP_TYPE REINDEX EF_SEARCH EF_CONSTRUCTION M ASYNC FORCE_SYNC AUTO_UPDATE INTERMEDIATE_GRAPH_DEGREE GRAPH_DEGREE QUANTIZATION BITS_PER_CODE DISTRIBUTION_MODE ITOPK_SIZE INCLUDE KMEANS_TRAIN_PERCENT KMEANS_MAX_ITERATION MAX_INDEX_CAPACITY MAX_BAD_RECORDS MAX_POSTINGS_CAPACITY QUANTIZER_TRAIN_LIMIT FULLTEXT2 POSITION_FREE FULLSCAN TOKEN_FILTER
@@ -778,7 +790,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <statement> create_ddl_stmt create_table_stmt create_database_stmt create_index_stmt create_view_stmt create_function_stmt create_extension_stmt create_procedure_stmt create_sequence_stmt create_iceberg_catalog_stmt create_mongodb_connection_stmt
 %type <statement> pause_daemon_task_stmt cancel_daemon_task_stmt resume_daemon_task_stmt create_sql_task_stmt drop_sql_task_stmt alter_sql_task_stmt show_sql_tasks_stmt show_sql_task_runs_stmt
 %type <statement> show_stmt show_create_stmt show_columns_stmt show_databases_stmt show_target_filter_stmt show_table_status_stmt show_grants_stmt show_collation_stmt show_accounts_stmt show_roles_stmt show_stages_stmt show_snapshots_stmt show_upgrade_stmt show_rules_on_role_stmt show_iceberg_stmt show_mongodb_connections_stmt
-%type <statement> show_tables_stmt show_sequences_stmt show_process_stmt show_errors_stmt show_warnings_stmt show_target
+%type <statement> show_tables_stmt show_sequences_stmt show_property_graphs_stmt show_process_stmt show_errors_stmt show_warnings_stmt show_target
 %type <statement> show_procedure_status_stmt show_function_status_stmt show_node_list_stmt show_locks_stmt
 %type <statement> show_table_num_stmt show_column_num_stmt show_table_values_stmt show_table_size_stmt
 %type <statement> show_variables_stmt show_status_stmt show_index_stmt show_index_ignored_stmt show_index_status_stmt
@@ -851,6 +863,18 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <select> select_stmt ctas_select_stmt select_no_parens perform_select table_stmt
 %type <selectStatement> simple_select select_with_parens simple_select_clause table_query_subquery table_query_expr table_query_term table_query_primary values_query_subquery values_query_expr values_query_term values_query_primary
 %type <selectExprs> select_expression_list returning_clause_opt
+%type <statement> create_property_graph_stmt
+%type <graphTableDecl> graph_table_decl graph_vertex_decl
+%type <graphTableDecls> graph_vertex_decls
+%type <graphEdgeDecl> graph_edge_decl
+%type <graphEdgeDecls> graph_edge_decls graph_edge_tables_opt
+%type <graphEndpointDecl> graph_endpoint_decl
+%type <graphProperty> graph_property
+%type <graphProperties> graph_property_list
+%type <graphLabelDecl> graph_label_decl
+%type <graphLabelDecls> graph_label_decls graph_label_decls_opt
+%type <cstr> graph_alias_opt
+%type <identifierList> graph_key_opt
 %type <selectExpr> select_expression
 %type <selectOptions> select_options_opt select_option_list
 %type <selectOption> select_option_opt
@@ -2779,6 +2803,10 @@ object_type:
 |   VIEW
     {
         $$ = tree.OBJECT_TYPE_VIEW
+    }
+|   PROPERTY GRAPH
+    {
+        $$ = tree.OBJECT_TYPE_PROPERTY_GRAPH
     }
 |   ACCOUNT
     {
@@ -5314,6 +5342,7 @@ show_stmt:
 |   show_databases_stmt
 |   show_tables_stmt
 |   show_sequences_stmt
+|   show_property_graphs_stmt
 |   show_process_stmt
 |   show_errors_stmt
 |   show_warnings_stmt
@@ -5832,6 +5861,17 @@ show_process_stmt:
         $$ = &tree.ShowProcessList{Full: $2}
     }
 
+show_property_graphs_stmt:
+    SHOW PROPERTY ident database_name_opt
+    {
+        // GRAPHS is matched as text so that it stays an ordinary identifier.
+        if $3.Compare() != "graphs" {
+            yylex.Error("expected GRAPHS after SHOW PROPERTY")
+            goto ret1
+        }
+        $$ = &tree.ShowPropertyGraphs{DBName: $4}
+    }
+
 show_sequences_stmt:
     SHOW SEQUENCES database_name_opt where_expression_opt
     {
@@ -6001,6 +6041,10 @@ show_create_stmt:
             AtTsExpr: $5,
         }
     }
+|   SHOW CREATE PROPERTY GRAPH table_name
+    {
+        $$ = &tree.ShowCreatePropertyGraph{Name: $5}
+    }
 |
     SHOW CREATE VIEW table_name_unresolved table_snapshot_opt
     {
@@ -6078,7 +6122,11 @@ drop_stmt:
     drop_ddl_stmt
 
 drop_ddl_stmt:
-    drop_database_stmt
+    DROP PROPERTY GRAPH exists_opt table_name
+    {
+        $$ = &tree.DropPropertyGraph{IfExists: $4, Name: $5}
+    }
+|   drop_database_stmt
 |   drop_prepare_stmt
 |   drop_table_stmt
 |   drop_view_stmt
@@ -8694,7 +8742,7 @@ json_table_policies:
 |   json_table_response ON JSON_TABLE_EMPTY json_table_on_error
     { $$ = &tree.JSONTableColumn{OnEmpty: $1, OnError: $4} }
 |   json_table_response ON JSON_TABLE_ERROR json_table_on_empty
-    { $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil} }
+    { $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil}; if $4 != nil { yylex.(*Lexer).recordJSONTablePolicyWarning() } }
 
 json_table_on_empty:
     { $$ = nil }
@@ -8872,6 +8920,7 @@ create_stmt:
 
 create_ddl_stmt:
     create_table_stmt
+|   create_property_graph_stmt
 |   create_database_stmt
 |   create_index_stmt
 |   create_view_stmt
@@ -8884,6 +8933,134 @@ create_ddl_stmt:
 |   pause_daemon_task_stmt
 |   cancel_daemon_task_stmt
 |   resume_daemon_task_stmt
+
+create_property_graph_stmt:
+    CREATE PROPERTY GRAPH not_exists_opt table_name VERTEX TABLES '(' graph_vertex_decls ')' graph_edge_tables_opt
+    {
+        $$ = &tree.CreatePropertyGraph{IfNotExists: $4, Name: $5, Vertices: $9, Edges: $11}
+    }
+
+graph_edge_tables_opt:
+    {
+        $$ = nil
+    }
+|   EDGE TABLES '(' graph_edge_decls ')'
+    {
+        $$ = $4
+    }
+
+graph_table_decl:
+    db_name_ident graph_alias_opt graph_key_opt
+    {
+        $$ = tree.GraphTableDeclaration{Table: tree.Identifier($1.Compare()), Key: $3}
+        if $2 != nil {
+            $$.Alias = tree.Identifier($2.Compare())
+        }
+    }
+
+graph_alias_opt:
+    {
+        $$ = nil
+    }
+|   AS ident
+    {
+        $$ = $2
+    }
+
+graph_key_opt:
+    {
+        $$ = nil
+    }
+|   KEY '(' column_list ')'
+    {
+        $$ = $3
+    }
+
+graph_vertex_decls:
+    graph_vertex_decl
+    {
+        $$ = []tree.GraphTableDeclaration{$1}
+    }
+|   graph_vertex_decls ',' graph_vertex_decl
+    {
+        $$ = append($1, $3)
+    }
+
+graph_vertex_decl:
+    graph_table_decl graph_label_decls_opt
+    {
+        $$ = $1
+        $$.Labels = $2
+    }
+
+graph_edge_decls:
+    graph_edge_decl
+    {
+        $$ = []tree.GraphEdgeDeclaration{$1}
+    }
+|   graph_edge_decls ',' graph_edge_decl
+    {
+        $$ = append($1, $3)
+    }
+
+graph_edge_decl:
+    graph_table_decl SOURCE graph_endpoint_decl DESTINATION graph_endpoint_decl graph_label_decls_opt
+    {
+        $$ = tree.GraphEdgeDeclaration{GraphTableDeclaration: $1, Source: $3, Destination: $5}
+        $$.Labels = $6
+    }
+
+graph_endpoint_decl:
+    KEY '(' column_list ')' REFERENCES ident '(' column_list ')'
+    {
+        $$ = tree.GraphEndpointDeclaration{Columns: $3, Vertex: tree.Identifier($6.Compare()), ReferencedKey: $8}
+    }
+
+graph_label_decls_opt:
+    {
+        $$ = nil
+    }
+|   graph_label_decls
+
+graph_label_decls:
+    graph_label_decl
+    {
+        $$ = []tree.GraphLabelDeclaration{$1}
+    }
+|   graph_label_decls graph_label_decl
+    {
+        $$ = append($1, $2)
+    }
+
+graph_label_decl:
+    LABEL ident NO PROPERTIES
+    {
+        $$ = tree.GraphLabelDeclaration{Name: tree.Identifier($2.Compare())}
+    }
+|   LABEL ident PROPERTIES '(' graph_property_list ')'
+    {
+        $$ = tree.GraphLabelDeclaration{Name: tree.Identifier($2.Compare()), Properties: $5}
+    }
+
+graph_property_list:
+    graph_property
+    {
+        $$ = []tree.GraphProperty{$1}
+    }
+|   graph_property_list ',' graph_property
+    {
+        $$ = append($1, $3)
+    }
+
+graph_property:
+    ident
+    {
+        $$ = tree.GraphProperty{Column: tree.Identifier($1.Compare())}
+    }
+|   ident AS ident
+    {
+        $$ = tree.GraphProperty{Column: tree.Identifier($1.Compare()), Alias: tree.Identifier($3.Compare())}
+    }
 
 create_iceberg_catalog_stmt:
     CREATE ICEBERG CATALOG not_exists_opt ident iceberg_option_list_opt
@@ -10143,6 +10320,14 @@ generic_function_name:
 |   INPUT
 |   SCALAR
 |   VECTOR
+// SQL/PGQ graph declaration words were bare IDs before CREATE PROPERTY GRAPH.
+|   PROPERTY
+|   GRAPH
+|   VERTEX
+|   EDGE
+|   LABEL
+|   SOURCE
+|   DESTINATION
 
 // The bitmap aggregate names were also bare IDs before they needed dedicated
 // tokens for window calls. Their call syntax is handled separately.
@@ -17178,6 +17363,13 @@ equal_opt:
 
 non_reserved_keyword:
     FLUSH
+|   PROPERTY
+|   GRAPH
+|   VERTEX
+|   EDGE
+|   LABEL
+|   SOURCE
+|   DESTINATION
 |   ACCOUNT
 |   JSON_TABLE_PATH
 |   JSON_TABLE_NESTED

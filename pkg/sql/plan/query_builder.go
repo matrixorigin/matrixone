@@ -4651,6 +4651,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err = builder.rewriteNumericDomainFilters(rootID, plan.Node_JOIN); err != nil {
 			return nil, err
 		}
+		rootID, _ = builder.eliminateSingletonValuesProducts(rootID)
 		rootID, _ = builder.fuseScalarAggregates(rootID)
 		rootID, _ = builder.fuseConditionalScalarCounts(rootID)
 		clear(colRefCnt)
@@ -4705,6 +4706,11 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		colGroup := make([]int, 0)
 		builder.removeRedundantJoinCond(rootID, colMap, colGroup)
 		ReCalcNodeStats(rootID, builder, true, false, true)
+		// Eliminate adjacent ANTI joins before right-oriented physical planning
+		// and pushdown expose projections that reference the removed witness.
+		if builder.removeImpliedAntiJoins(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
 		rootID = builder.applyAssociativeLaw(rootID)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
@@ -4903,6 +4909,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 	}
 	builder.hintQueryType()
+	builder.prefilterDeleteIndexes()
 	markThresholdMembershipGroups(builder.qry, thresholdCatalog)
 	if err := builder.validateZeroScalarLiveNodes(); err != nil {
 		return nil, err
@@ -14667,6 +14674,8 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 		} else if tableDef.TableType == catalog.SystemSourceRel {
 			return 0, "", moerr.NewNotSupportedf(builder.GetContext(), "source table %s.%s", schema, table)
+		} else if IsPropertyGraph(tableDef) {
+			return 0, "", propertyGraphNotTable(builder.GetContext(), schema, table)
 		} else if tableDef.TableType == catalog.SystemViewRel {
 			// CREATE OR REPLACE VIEW and ALTER VIEW change the current catalog
 			// object. A same-named View resolved from an explicit historical
@@ -15691,6 +15700,8 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildCheckConstraints(tbl, ctx, exprs, nil)
 		case "mo_current_roles":
 			nodeId, err = builder.buildCurrentRoles(tbl, ctx, exprs, nil)
+		case PropertyGraphMetadataFunctionName:
+			nodeId, err = builder.buildPropertyGraphMetadata(ctx, exprs, nil)
 		case subscriptionTablesFunctionName:
 			nodeId, err = builder.buildSubscriptionTables(tbl, ctx, exprs, nil)
 		case ViewColumnsFunctionName, SubscriptionViewColumnsFunctionName:

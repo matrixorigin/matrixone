@@ -56,9 +56,6 @@ func (builder *QueryBuilder) buildJSONTable(tbl *tree.TableFunction, ctx *BindCo
 	bindColumns = func(columns []*tree.JSONTableColumn) ([]jsonvalue.TableColumn, error) {
 		out := make([]jsonvalue.TableColumn, 0, len(columns))
 		for _, column := range columns {
-			if column.ReversePolicies {
-				return nil, moerr.NewNotSupported(builder.GetContext(), "JSON_TABLE reversed policies require parse-time diagnostics")
-			}
 			bound := jsonvalue.TableColumn{Name: strings.ToLower(column.Name), OriginName: column.Name, Kind: column.Kind, Path: column.Path,
 				OnEmpty: jsonvalue.TableResponse{Action: "null"}, OnError: jsonvalue.TableResponse{Action: "null"}}
 			if column.Kind != "ordinality" {
