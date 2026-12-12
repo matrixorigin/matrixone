@@ -815,6 +815,9 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		}
 	}
 	node.OnList = newOnList
+	if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_INNER {
+		node.OnList = removeImpliedIntegerJoinConditions(node.OnList)
+	}
 
 	if outerJoin {
 		return parentColGroup

@@ -4605,6 +4605,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.optimizerHints.pushDownLimitToScan = 1
 		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
 	}
+	if standaloneSelect && !builder.sqlCalcFoundRows && !builder.isForUpdate && len(builder.qry.Steps) == 1 {
+		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
+	}
 	builder.deduplicateRangeScalarKeys()
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
