@@ -507,15 +507,7 @@ func TestLocalE2EAccessLifecycleCase(t *testing.T) {
 	defer db.Close()
 	cfg := localE2ETestConfig()
 
-	mock.ExpectExec("CREATE ICEBERG CATALOG").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("CALL iceberg_register_access").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("select catalog_id from mo_catalog\\.mo_iceberg_catalogs").
-		WillReturnRows(sqlmock.NewRows([]string{"catalog_id"}).AddRow(uint64(42)))
-	mock.ExpectExec("CREATE EXTERNAL TABLE").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("DROP ICEBERG CATALOG").WillReturnError(errors.New("still has dependent metadata: table mappings"))
-	mock.ExpectQuery("select \\(select count\\(\\*\\) from mo_catalog\\.mo_iceberg_catalogs").
-		WillReturnRows(sqlmock.NewRows([]string{"catalogs", "tables", "principals", "policies"}).
-			AddRow(1, 1, 1, 1))
+	expectAccessLifecycleBeforePublish(mock)
 	mock.ExpectExec("INSERT INTO .*access_lifecycle_mapping").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT count").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectExec("DROP TABLE").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -540,6 +532,60 @@ func TestLocalE2EAccessLifecycleCase(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+func expectAccessLifecycleBeforePublish(mock sqlmock.Sqlmock) {
+	mock.ExpectExec("CREATE ICEBERG CATALOG").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("CALL iceberg_register_access").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("select catalog_id from mo_catalog\\.mo_iceberg_catalogs").
+		WillReturnRows(sqlmock.NewRows([]string{"catalog_id"}).AddRow(uint64(42)))
+	mock.ExpectExec("CREATE EXTERNAL TABLE").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("DROP ICEBERG CATALOG").WillReturnError(errors.New("still has dependent metadata: table mappings"))
+	mock.ExpectQuery("select \\(select count\\(\\*\\) from mo_catalog\\.mo_iceberg_catalogs").
+		WillReturnRows(sqlmock.NewRows([]string{"catalogs", "tables", "principals", "policies"}).
+			AddRow(1, 1, 1, 1))
+}
+
+func TestLocalE2EAccessLifecycleCaseCleansUpAfterPublishProbeFailure(t *testing.T) {
+	const insertSQL = "INSERT INTO .*access_lifecycle_mapping"
+	const countSQL = "SELECT count.*access_lifecycle_mapping"
+	tests := []struct {
+		name      string
+		insertErr error
+		countErr  error
+		wantError string
+	}{
+		{name: "insert failed", insertErr: errors.New("publish insert failed"), wantError: "publish insert failed"},
+		{name: "read failed", countErr: errors.New("publish count query failed"), wantError: "publish count query failed"},
+		{name: "row not visible", wantError: "got [0], want [1]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock := newLocalE2ESQLMock(t)
+			defer db.Close()
+			expectAccessLifecycleBeforePublish(mock)
+			if tt.insertErr != nil {
+				mock.ExpectExec(insertSQL).WillReturnError(tt.insertErr)
+			} else {
+				mock.ExpectExec(insertSQL).WillReturnResult(sqlmock.NewResult(0, 1))
+				count := mock.ExpectQuery(countSQL)
+				if tt.countErr != nil {
+					count.WillReturnError(tt.countErr)
+				} else {
+					count.WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+				}
+			}
+			expectAccessLifecycleCleanup(mock)
+
+			result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).accessLifecycleCase(context.Background())
+			if result.Status != "failed" || !strings.Contains(result.Error, tt.wantError) {
+				t.Fatalf("expected failed publish probe with %q, got %+v", tt.wantError, result)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("unmet expectations: %v", err)
+			}
+		})
 	}
 }
 
