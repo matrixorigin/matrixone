@@ -182,3 +182,56 @@ drop table special_single_empty_clone;
 drop table special_single_empty_copy;
 drop view special_single_empty_view;
 drop table special_single_empty;
+
+-- Mixed IN lists compare numeric candidates to the bitmap and strings to labels.
+drop database if exists mixed_set_in;
+create database mixed_set_in;
+use mixed_set_in;
+create table set_candidate (id int primary key, s set('Red','green','blue') collate utf8mb4_general_ci null, e enum('Red','green'), key idx_s(s));
+insert into set_candidate values (1,1,1),(2,3,2),(3,2,2),(4,null,null),(5,0,1);
+
+select id from set_candidate where s+0=1 or s='Red,green' order by id;
+select id from set_candidate where not (s+0=1 or s='Red,green') order by id;
+select id from set_candidate where s in (1,'Red,green') order by id;
+select id from set_candidate where s not in (1,'Red,green') order by id;
+select id from set_candidate force index (idx_s) where s in ('Red,green',1) order by id;
+select id from set_candidate force index (idx_s) where s not in ('Red,green',1) order by id;
+
+select id from set_candidate where s in (1,3) order by id;
+select id from set_candidate where s in ('Red','Red,green') order by id;
+select id from set_candidate where e in (2,'Red') order by id;
+select id from set_candidate where s in (1,'Red,green',null) order by id;
+select id from set_candidate where s not in (1,'Red,green',null) order by id;
+
+prepare mixed_set_in_stmt from 'select id from set_candidate where s in (?,?) order by id';
+prepare mixed_set_not_in_stmt from 'select id from set_candidate where s not in (?,?) order by id';
+set @mixed_set_num=1,@mixed_set_text='Red,green';
+execute mixed_set_in_stmt using @mixed_set_num,@mixed_set_text;
+execute mixed_set_not_in_stmt using @mixed_set_num,@mixed_set_text;
+deallocate prepare mixed_set_in_stmt;
+deallocate prepare mixed_set_not_in_stmt;
+
+-- Boolean candidates use the bitmap; both predicate forms preserve SQL NULL.
+select id, cast(s in (true,'Red,green') as signed) as matched, cast(s not in ('Red,green',true) as signed) as missed from set_candidate order by id;
+
+-- Explicit display conversions keep their own member definition and NULL inputs.
+create table explicit_set_display (id int primary key, members varchar(20), bitmap bigint unsigned);
+insert into explicit_set_display values (1,null,1),(2,'7',1),(3,'1',1),(4,'x',1),(5,'1',null);
+select id, cast(cast_index_to_set_value(members,bitmap) in (1,'x') as signed) as matched, cast(cast_index_to_set_value(members,bitmap) not in ('x',1) as signed) as missed from explicit_set_display order by id;
+select id, cast(cast_index_to_set_value(members,bitmap) in ('x',true) as signed) as matched, cast(cast_index_to_set_value(members,bitmap) not in (true,'x') as signed) as missed from explicit_set_display order by id;
+prepare explicit_set_display_stmt from 'select id, cast(cast_index_to_set_value(members,bitmap) in (?,?) as signed) as matched, cast(cast_index_to_set_value(members,bitmap) not in (?,?) as signed) as missed from explicit_set_display order by id';
+set @explicit_set_label='x';
+execute explicit_set_display_stmt using @mixed_set_num,@explicit_set_label,@explicit_set_label,@mixed_set_num;
+deallocate prepare explicit_set_display_stmt;
+
+-- Grouped predicates use the same bitmap and label domains as direct predicates.
+create table grouped_set_candidate (id int primary key, s set('','x') null);
+insert into grouped_set_candidate values (1,0),(2,1),(3,2),(4,null);
+select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from grouped_set_candidate order by id;
+select min(id) as id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from grouped_set_candidate group by s order by id;
+-- Transparent projections preserve bitmaps; a string cast uses the rendered label.
+select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,s from grouped_set_candidate) d order by id;
+-- Ordered/limited output uses the same canonical bitmap as scalar comparison.
+select id, cast(s in (1,'x') as signed) as matched, cast(s=1 or s='x' as signed) as scalar_match, cast(s not in ('x',1) as signed) as missed, cast(s<>'x' and s<>1 as signed) as scalar_miss from (select id,s from grouped_set_candidate order by id limit 4) d order by id;
+select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,cast(s as char) as s from grouped_set_candidate) d order by id;
+drop database mixed_set_in;

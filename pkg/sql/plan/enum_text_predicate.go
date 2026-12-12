@@ -97,9 +97,8 @@ func enumTextStringOperand(ctx context.Context, expr *Expr) (*Expr, error) {
 	return expr, nil
 }
 
-// Mixed IN lists compare each numeric candidate to the ENUM ordinal and each
-// string candidate to its label. Leave them to the existing mixed-IN binder.
-func isMixedEnumInList(name string, args []*Expr) bool {
+// Mixed numeric lists need both the stored ENUM/SET value and the label.
+func isMixedNumericInList(name string, args []*Expr) bool {
 	if (name != "in" && name != "not_in") || len(args) != 2 || args[0] == nil || args[1] == nil || args[1].GetList() == nil {
 		return false
 	}
@@ -108,12 +107,16 @@ func isMixedEnumInList(name string, args []*Expr) bool {
 		if item == nil {
 			return false
 		}
-		typ := makeTypeByPlan2Expr(item)
-		isNumeric := typ.IsNumeric() || typ.Oid == types.T_bool
+		isNumeric := isNumericInCandidate(item)
 		numeric = numeric || isNumeric
 		other = other || !isNumeric
 	}
 	return numeric && other
+}
+
+func isNumericInCandidate(expr *Expr) bool {
+	typ := makeTypeByPlan2Expr(expr)
+	return typ.IsNumeric() || typ.Oid == types.T_bool
 }
 
 func hasEnumComparisonSource(args []*Expr, source *BindContext) bool {

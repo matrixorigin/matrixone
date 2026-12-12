@@ -5143,13 +5143,21 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		return nil, rewriteErr
 	}
 	args = rewrittenArgs
+	var numericInLeft *Expr
 	if b.ctx != nil {
-		// ORDER BY provenance may outlive ENUM field identity across a UNION.
-		// Only a declared ENUM result uses ordinal comparisons; a UNION's
-		// VARCHAR result keeps the ordinary string/numeric coercion rules.
-		if isMixedEnumInList(name, args) &&
-			isEnumPlanType(enumSetResultTypeFromProvenance(b.ctx.outputColumnProvenanceForExpr(args[0]))) {
-			if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct {
+		if isMixedNumericInList(name, args) {
+			if typ := b.ctx.mysqlSpecialOrderTypeForExpr(args[0]); args[0].GetCol() != nil && isSetPlanType(typ) {
+				// Use the same numeric domain as scalar comparisons, including
+				// canonical materializations. Text candidates still see args[0].
+				numericInLeft, rewriteErr = b.mysqlSpecialNumericOperand(b.GetContext(), args[0])
+				if rewriteErr != nil {
+					return nil, rewriteErr
+				}
+				numericInLeft.Typ.Enumvalues = ""
+			} else if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct &&
+				isEnumPlanType(enumSetResultTypeFromProvenance(b.ctx.outputColumnProvenanceForExpr(args[0]))) {
+				// ORDER BY provenance may outlive ENUM field identity across a
+				// UNION. Recover ordinals only for a declared ENUM result.
 				raw, err := b.mysqlSpecialNumericOperand(b.GetContext(), args[0])
 				if err != nil {
 					return nil, err
@@ -5383,17 +5391,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		integerInputs = b.builder.integerPrecision.functionInputs(b.ctx, name, args)
 	}
 	if b.builder != nil {
-		var e *plan.Expr
-		var err error
-		if findInSetInternalArgs {
-			e, err = bindBoundFuncExprAndConstFoldWithInternalFunctionArgsAndObserver(
-				b.GetContext(), b.builder.compCtx.GetProcess(), name, args,
-				b.observeExpressionProtocol)
-		} else {
-			e, err = bindBoundFuncExprAndConstFoldWithObserver(
-				b.GetContext(), b.builder.compCtx.GetProcess(), name, args,
-				b.observeExpressionProtocol)
-		}
+		e, err := bindFuncExprAndConstFoldWithNumericInOperand(
+			b.GetContext(), b.builder.compCtx.GetProcess(), name, args,
+			false, findInSetInternalArgs, b.observeExpressionProtocol, numericInLeft)
 		if err == nil {
 			markFoldedFloatArithmetic(name, args, e)
 			if b.builder != nil && b.builder.integerPrecision != nil {
@@ -5469,7 +5469,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		// return bindFuncExprImplByPlanExpr(b.GetContext(), name, args)
 		// first look for builtin func
 		builtinExpr, err := bindFuncExprImplByPlanExpr(
-			b.GetContext(), nil, name, args, false, nil, nil, findInSetInternalArgs)
+			b.GetContext(), nil, name, args, false, nil, nil, findInSetInternalArgs, numericInLeft)
 		if err == nil {
 			if isNullIf {
 				b.rememberPreparedFieldNullIfDomain(builtinExpr, args)
@@ -6922,16 +6922,6 @@ func bindBoundFuncExprAndConstFoldWithInternalFunctionArgs(
 	return bindFuncExprAndConstFoldInternal(ctx, proc, name, args, false, true, nil)
 }
 
-func bindBoundFuncExprAndConstFoldWithInternalFunctionArgsAndObserver(
-	ctx context.Context,
-	proc *process.Process,
-	name string,
-	args []*Expr,
-	observer func(*plan.Expr) error,
-) (*plan.Expr, error) {
-	return bindFuncExprAndConstFoldInternal(ctx, proc, name, args, false, true, observer)
-}
-
 func bindFuncExprAndConstFoldInternal(
 	ctx context.Context,
 	proc *process.Process,
@@ -6940,6 +6930,20 @@ func bindFuncExprAndConstFoldInternal(
 	descendFunctions bool,
 	allowInternalFunctionArgs bool,
 	observer func(*plan.Expr) error,
+) (*plan.Expr, error) {
+	return bindFuncExprAndConstFoldWithNumericInOperand(
+		ctx, proc, name, args, descendFunctions, allowInternalFunctionArgs, observer, nil)
+}
+
+func bindFuncExprAndConstFoldWithNumericInOperand(
+	ctx context.Context,
+	proc *process.Process,
+	name string,
+	args []*Expr,
+	descendFunctions bool,
+	allowInternalFunctionArgs bool,
+	observer func(*plan.Expr) error,
+	numericInLeft *Expr,
 ) (*plan.Expr, error) {
 	// The two comparison folders run ConstantFold on non-literal constant
 	// operands before the resolver, and a constant expression of a stored
@@ -6971,7 +6975,7 @@ func bindFuncExprAndConstFoldInternal(
 	// covering every other function of the definition.
 	foldGeometrySRIDConstArg(proc, name, args)
 	retExpr, err := bindFuncExprImplByPlanExpr(
-		ctx, proc, name, args, descendFunctions, nil, nil, allowInternalFunctionArgs)
+		ctx, proc, name, args, descendFunctions, nil, nil, allowInternalFunctionArgs, numericInLeft)
 	if err != nil {
 		return nil, err
 	}
@@ -7489,8 +7493,11 @@ func bindMixedInListComparison(
 		}
 	}
 	left, right = operands[0], operands[1]
-	if makeTypeByPlan2Expr(right).IsNumeric() || types.T(right.Typ.Id) == types.T_bool {
-		if raw, ok := storedMySQLSpecialTypeExpr(left); ok && isEnumPlanType(&raw.Typ) {
+	// Use the stored ordinal or bitmap only when the display call describes
+	// its own storage domain. Explicit conversions may have a different or
+	// nullable member definition that the comparison must preserve.
+	if isNumericInCandidate(right) && validMySQLSpecialDisplayCall(left.GetF()) {
+		if raw, ok := storedMySQLSpecialTypeExpr(left); ok {
 			left = raw
 		}
 	}
@@ -8725,7 +8732,7 @@ func preparedRegexpResultStringOperandCount(name string, arity int) int {
 }
 
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
-	return bindFuncExprImplByPlanExpr(ctx, nil, name, args, true, nil, nil, false)
+	return bindFuncExprImplByPlanExpr(ctx, nil, name, args, true, nil, nil, false, nil)
 }
 
 func preparedBetweenHasMixedNumericText(ctx context.Context, args []*Expr) bool {
@@ -8805,7 +8812,7 @@ func rebindFuncExprImplByPlanExpr(
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
 	return bindFuncExprImplByPlanExpr(
-		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs)
+		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
 }
 
 func bindFuncExprImplByPlanExpr(
@@ -8817,6 +8824,7 @@ func bindFuncExprImplByPlanExpr(
 	stringDomainModes []function.StringDomainCheckMode,
 	originalBoundExpr *Expr,
 	allowInternalFunctionArgs bool,
+	numericInLeft *Expr,
 ) (*plan.Expr, error) {
 	var err error
 	if name == "prefix_in" {
@@ -8825,7 +8833,7 @@ func bindFuncExprImplByPlanExpr(
 			return nil, err
 		}
 		if rowArgs != nil {
-			return bindFuncExprImplByPlanExpr(ctx, proc, "prefix_in_row", rowArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+			return bindFuncExprImplByPlanExpr(ctx, proc, "prefix_in_row", rowArgs, descendFunctions, nil, nil, allowInternalFunctionArgs, nil)
 		}
 	}
 	// The unsigned-DECIMAL admission entries exist only for the plan-composed
@@ -8864,7 +8872,7 @@ func bindFuncExprImplByPlanExpr(
 		if folded != nil {
 			return folded, nil
 		}
-		return bindFuncExprImplByPlanExpr(ctx, proc, newName, newArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+		return bindFuncExprImplByPlanExpr(ctx, proc, newName, newArgs, descendFunctions, nil, nil, allowInternalFunctionArgs, nil)
 	}
 	if strings.EqualFold(name, "crc32") && len(args) == 1 && args[0] != nil &&
 		types.T(args[0].Typ.Id) == types.T_json {
@@ -9583,6 +9591,10 @@ func bindFuncExprImplByPlanExpr(
 					orExprList = append(orExprList, rightVal)
 					continue
 				}
+				if numericInLeft != nil && isNumericInCandidate(rightVal) {
+					orExprList = append(orExprList, rightVal)
+					continue
+				}
 				inExpr, guardedInteger := rightVal, false
 				if !partitionIn && len(rightList.List) > 1 && !exactIntegerList &&
 					!checkNoNeedCast(ctx, makeTypeByPlan2Expr(rightVal), typLeft, rightVal) {
@@ -9655,29 +9667,24 @@ func bindFuncExprImplByPlanExpr(
 			if newExpr != nil {
 				expanded = append(expanded, newExpr)
 			}
-			if name == "in" {
-				for _, expr := range orExprList {
-					left := DeepCopyExpr(args[0])
-					left.AuxId = args[0].AuxId
-					tmpExpr, err := bindMixedInListComparison(ctx, "=", left, expr, exactSingleComparison)
-					if err != nil {
-						return nil, err
-					}
-					expanded = append(expanded, tmpExpr)
-				}
-				return combinePlanExprsBalanced(ctx, "or", expanded)
-			} else {
-				for _, expr := range orExprList {
-					left := DeepCopyExpr(args[0])
-					left.AuxId = args[0].AuxId
-					tmpExpr, err := bindMixedInListComparison(ctx, "!=", left, expr, exactSingleComparison)
-					if err != nil {
-						return nil, err
-					}
-					expanded = append(expanded, tmpExpr)
-				}
-				return combinePlanExprsBalanced(ctx, "and", expanded)
+			operator, combine := "=", "or"
+			if name == "not_in" {
+				operator, combine = "!=", "and"
 			}
+			for _, candidate := range orExprList {
+				source := args[0]
+				if numericInLeft != nil && isNumericInCandidate(candidate) {
+					source = numericInLeft
+				}
+				left := DeepCopyExpr(source)
+				left.AuxId = source.AuxId
+				comparison, err := bindMixedInListComparison(ctx, operator, left, candidate, exactSingleComparison)
+				if err != nil {
+					return nil, err
+				}
+				expanded = append(expanded, comparison)
+			}
+			return combinePlanExprsBalanced(ctx, combine, expanded)
 		}
 	case "last_day":
 		if len(args) != 1 {
@@ -14111,7 +14118,7 @@ func usesMySQLSpecialNumericInput(name string, argCount int) bool {
 // An IN list is represented as a plan.ExprList and is not assigned one scalar
 // cast target by the function registry.  Its already-bound member types are
 // therefore the operand contract: use the stored value only when every member
-// is numeric.  Mixed lists retain normal string semantics.
+// is numeric. Mixed lists select the comparison domain for each candidate.
 func useStoredMySQLSpecialTypesForNumericInList(name string, args, rawArgs []*Expr) []*Expr {
 	if !mysqlSpecialNumericInList(name, args) {
 		return args
