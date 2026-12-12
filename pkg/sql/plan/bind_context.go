@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"slices"
 	"strings"
 
@@ -61,6 +62,15 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		if builder.integerPrecision == nil {
 			builder.integerPrecision = newIntegerPrecisionBuilder()
 		}
+		if defines.IsLegacyViewCTEScope(builder.GetContext()) {
+			bc.legacyCTEScope = true
+			// The same marker-free definition also keeps the released
+			// TimeWindow placement during schema inference: the regeneration
+			// context installs this ambient only from the described
+			// definition's own marker, so nested or marked definitions stay
+			// whole-statement validated.
+			bc.releasedTimeWindowPlacement = true
+		}
 		bc.integerPrecision = builder.integerPrecision
 		bc.lower = builder.compCtx.GetLowerCaseTableNames()
 		if parent == nil && builder.GetContext().Value(viewSchemaContextKey{}) != nil {
@@ -90,6 +100,9 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		bc.defaultDatabase = parent.defaultDatabase
 		bc.cteName = parent.cteName
 		bc.queryBlockOwner = parent.queryBlockOwner
+		bc.cteOwnerChain = parent.cteOwnerChain
+		bc.legacyCTEScope = parent.legacyCTEScope
+		bc.releasedTimeWindowPlacement = parent.releasedTimeWindowPlacement
 		if parent.bindingCte() {
 			bc.cteByName = parent.cteByName
 			bc.cteState = parent.cteState
@@ -228,19 +241,154 @@ func (bc *BindContext) topTag() int32 {
 	}
 }
 
-func (bc *BindContext) findCTE(name string) *CTERef {
-	for scope := bc; scope != nil; scope = scope.parent {
-		if scope.cteState.masked(name) {
+// displacedCandidateVisible reports whether a definition displaced by a
+// later same-name declaration may serve the current lookup: it must not
+// itself be a still-pending declaration under any active declaration-order
+// restriction. A recursive seed reading an enclosing name can otherwise bind
+// a later enclosing sibling that has not come into scope yet instead of
+// failing (or falling back to a genuine physical table).
+func (bc *BindContext) displacedCandidateVisible(name string, outer *CTERef) bool {
+	return (outer.declaredRecursive || !bc.cteInBinding(name, outer)) &&
+		(bc.cteOwnerChain == nil || !bc.cteOwnerChain.pendingCTE(name, outer))
+}
+
+// displacedVisibleCandidate walks the displaced-declaration chain in
+// declaration order and returns the first definition of this name that is
+// actually visible here: a displaced link records the older same-name
+// declaration it shadowed, and that candidate may itself still be pending in
+// this binding (a later enclosing sibling), so the walk follows each link
+// until it reaches one that is not pending, instead of consulting a single
+// hop or resolving by spelling. The chain is bounded by the recorded
+// displaced links of this name's declaration history.
+func (bc *BindContext) displacedVisibleCandidate(name string, cte *CTERef) *CTERef {
+	if bc.legacyCTEScope {
+		// Legacy persisted bindings resolve like the release: displaced links
+		// are never consulted.
+		return nil
+	}
+	for cte != nil {
+		outer := cte.shadowedOuter
+		if outer == nil || outer == cte {
 			return nil
 		}
-		if ref := scope.cteByName[name]; ref != nil {
-			// A plain declaration cannot see itself. Keep looking for a
-			// visible enclosing declaration before falling back to the catalog.
-			if !ref.declaredRecursive && bc.cteInBinding(name, ref) {
-				continue
-			}
-			return ref
+		if bc.displacedCandidateVisible(name, outer) {
+			return outer
 		}
+		cte = outer
+	}
+	return nil
+}
+
+// declaredInside reports whether this WITH declaration was authored in the
+// body region of owner. A nested declaration cannot bypass that owner's
+// later-sibling mask, while an enclosing declaration may still be visible.
+func (cte *CTERef) declaredInside(owner *CTERef) bool {
+	if cte.declarationCtx == nil {
+		return false
+	}
+	for region := cte.declarationCtx.cteOwnerChain; region != nil; region = region.next {
+		if region.cte == owner {
+			return true
+		}
+	}
+	return false
+}
+
+func (bc *BindContext) findCTE(name string) *CTERef {
+
+	// the cte is masked already, we don't go further
+	if bc.cteState.masked(name) {
+		if bc.legacyCTEScope {
+			// A persisted pre-correction definition keeps the released
+			// resolution: a masked name has no CTE candidate here and the
+			// lookup falls through exactly as the release that authored
+			// the definition behaved.
+			return nil
+		}
+		// A later same-WITH declaration is not yet in scope at this binding
+		// frame. MySQL CTE name resolution keeps the enclosing definition
+		// visible instead of failing the lookup: walk the frame chain — a map
+		// entry declared by the same WITH clause as the CTE currently being
+		// bound is the pending later declaration, so serve the enclosing
+		// definition it displaced. Other entries can serve only when
+		// declared outside the masked body and already visible here.
+		cur := bc.cteState.cte
+		for frame := bc; frame != nil; frame = frame.parent {
+			if frame != bc && frame.cteState.masked(name) && frame.cteState.cte != cur {
+				// Only a different region's pending declaration is a lexical
+				// boundary: frames sharing the current mask owner belong to
+				// the same region (the subquery/derived children of the body
+				// being bound), so the walk continues to the declaration
+				// frame and serves the displaced definition there. Before
+				// stopping at a genuine outer boundary, consult that frame
+				// for the displaced sibling once.
+				if cte, ok := frame.cteByName[name]; ok && cur != nil && cte != cur &&
+					cte.withClause != nil && cte.withClause == cur.withClause {
+					if outer := bc.displacedVisibleCandidate(name, cte); outer != nil {
+						return outer
+					}
+				}
+				break
+			}
+			if cte, ok := frame.cteByName[name]; ok {
+				if cur != nil && cte != cur && cte.withClause != nil && cte.withClause == cur.withClause {
+					if outer := bc.displacedVisibleCandidate(name, cte); outer != nil {
+						return outer
+					}
+					// The displaced link served nothing: an older lexically
+					// visible definition of this name may still live in an
+					// enclosing frame, so keep walking instead of failing here.
+				} else if !cte.declaredInside(cur) && bc.displacedCandidateVisible(name, cte) {
+					return cte
+				}
+			}
+		}
+		return nil
+	}
+	if cte, ok := bc.cteByName[name]; ok && (cte.declaredRecursive || !bc.cteInBinding(name, cte)) {
+		if !bc.cteState.masked(name) {
+			// Machinery frames can reach a declaration map without the
+			// region state; the immutable owner chain still knows the regions
+			// this lookup runs inside, so a later same-WITH declaration is
+			// withheld (or resolves to the definition it displaced) while
+			// earlier siblings keep serving normally.
+			if bc.cteOwnerChain != nil && bc.cteOwnerChain.pendingCTE(name, cte) {
+				if outer := bc.displacedVisibleCandidate(name, cte); outer != nil {
+					return outer
+				}
+				return nil
+			}
+			return cte
+		}
+	}
+
+	parent := bc.parent
+	for parent != nil {
+		// the cte is masked already, we don't go further
+		if parent.cteState.masked(name) {
+			// Before stopping at this boundary, serve the displaced
+			// definition of a chain-pending sibling that this frame can
+			// reach.
+			if cte, ok := parent.cteByName[name]; ok && bc.cteOwnerChain != nil && bc.cteOwnerChain.pendingCTE(name, cte) {
+				if outer := bc.displacedVisibleCandidate(name, cte); outer != nil {
+					return outer
+				}
+			}
+			break
+		}
+		if cte, ok := parent.cteByName[name]; ok && (cte.declaredRecursive || !bc.cteInBinding(name, cte)) {
+			if !parent.cteState.masked(name) {
+				if bc.cteOwnerChain != nil && bc.cteOwnerChain.pendingCTE(name, cte) {
+					if outer := bc.displacedVisibleCandidate(name, cte); outer != nil {
+						return outer
+					}
+					return nil
+				}
+				return cte
+			}
+		}
+
+		parent = parent.parent
 	}
 
 	return nil

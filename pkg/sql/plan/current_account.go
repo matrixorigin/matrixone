@@ -21,6 +21,44 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+func currentAccountColDefs() []*plan.ColDef {
+	return []*plan.ColDef{
+		{
+			Name: "account_name",
+			Typ:  makeGeneratedPlan2Type(types.T_varchar, types.MaxVarcharLen, 0, false),
+		},
+		{
+			Name: "account_id",
+			Typ: plan.Type{
+				Id:    int32(types.T_uint32),
+				Width: types.MaxVarcharLen,
+			},
+		},
+		{
+			Name: "user_name",
+			Typ:  makeGeneratedPlan2Type(types.T_varchar, types.MaxVarcharLen, 0, false),
+		},
+		{
+			Name: "user_id",
+			Typ: plan.Type{
+				Id:    int32(types.T_uint32),
+				Width: types.MaxVarcharLen,
+			},
+		},
+		{
+			Name: "role_name",
+			Typ:  makeGeneratedPlan2Type(types.T_varchar, types.MaxVarcharLen, 0, false),
+		},
+		{
+			Name: "role_id",
+			Typ: plan.Type{
+				Id:    int32(types.T_uint32),
+				Width: types.MaxVarcharLen,
+			},
+		},
+	}
+}
+
 func (builder *QueryBuilder) buildCurrentAccount(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) (int32, error) {
 	if len(tbl.Func.Exprs) > 0 {
 		return 0, moerr.NewInvalidArg(builder.GetContext(), "current_account function has invalid input args length", len(tbl.Func.Exprs))
@@ -33,41 +71,7 @@ func (builder *QueryBuilder) buildCurrentAccount(tbl *tree.TableFunction, ctx *B
 			TblFunc: &plan.TableFunction{
 				Name: "current_account",
 			},
-			Cols: []*plan.ColDef{
-				{
-					Name: "account_name",
-					Typ:  makeGeneratedPlan2Type(types.T_varchar, types.MaxVarcharLen, 0, false),
-				},
-				{
-					Name: "account_id",
-					Typ: plan.Type{
-						Id:    int32(types.T_uint32),
-						Width: types.MaxVarcharLen,
-					},
-				},
-				{
-					Name: "user_name",
-					Typ:  makeGeneratedPlan2Type(types.T_varchar, types.MaxVarcharLen, 0, false),
-				},
-				{
-					Name: "user_id",
-					Typ: plan.Type{
-						Id:    int32(types.T_uint32),
-						Width: types.MaxVarcharLen,
-					},
-				},
-				{
-					Name: "role_name",
-					Typ:  makeGeneratedPlan2Type(types.T_varchar, types.MaxVarcharLen, 0, false),
-				},
-				{
-					Name: "role_id",
-					Typ: plan.Type{
-						Id:    int32(types.T_uint32),
-						Width: types.MaxVarcharLen,
-					},
-				},
-			},
+			Cols: currentAccountColDefs(),
 		},
 		BindingTags:     []int32{builder.genNewBindTag()},
 		Children:        children,

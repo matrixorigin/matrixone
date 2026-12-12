@@ -60,13 +60,18 @@ func (node *Select) Format(ctx *FmtCtx) {
 		ctx.WriteByte(' ')
 	}
 	node.Select.Format(ctx)
-	if len(node.OrderBy) > 0 {
-		ctx.WriteByte(' ')
-		node.OrderBy.Format(ctx)
-	}
+	// A select suffix prints its interval window before ORDER BY and LIMIT:
+	// that is the only order the mysql select suffix grammar accepts, so every
+	// rendered definition - most importantly a restored ViewDef definition,
+	// which the metadata consumers prefer over the authored Stmt - is
+	// reparseable by the production parser.
 	if node.TimeWindow != nil {
 		ctx.WriteByte(' ')
 		node.TimeWindow.Format(ctx)
+	}
+	if len(node.OrderBy) > 0 {
+		ctx.WriteByte(' ')
+		node.OrderBy.Format(ctx)
 	}
 	if node.Limit != nil {
 		ctx.WriteByte(' ')
@@ -441,6 +446,27 @@ type SelectClause struct {
 	// their real FROM scope is bound, it tells the outer ORDER BY whether a
 	// potentially shadowed name denotes a source column or an output alias.
 	OrderBySourceProbes map[string]*GroupingSetOrderSourceProbe
+	// PaginationVisibleHeadings maps a generated carry projection's visible
+	// prefix to the authored headings for view capture. It is never SQL syntax.
+	PaginationVisibleHeadings []string
+	// PaginationCarryProbes and PaginationCarryLookup are planner-only
+	// metadata for a deferred input lookup in a nested ORDER subquery.
+	// The subject binds a slot against its real FROM and the page consumes
+	// the result by its internal alias; neither field is SQL syntax.
+	PaginationCarryProbes []PaginationCarryProbe
+	PaginationCarryLookup []PaginationCarryProbe
+	// PaginationForwardProjectedCarry marks the synthetic WITH carrier,
+	// whose star preserves the visible ordinals of its sole input.
+	PaginationForwardProjectedCarry bool
+}
+
+// PaginationCarryProbe carries an original lookup identity. Ordinary
+// subjects emit one of four disjoint internal headings; DISTINCT subjects
+// instead publish only the ordinal of an already selected source column.
+type PaginationCarryProbe struct {
+	Database, Qualifier, Column                                   string
+	ValueAlias, MissingAlias, AmbiguousAlias, AmbiguousTableAlias string
+	ProjectedOnly                                                 bool
 }
 
 func (node *SelectClause) Format(ctx *FmtCtx) {

@@ -229,9 +229,26 @@ func inferViewColumns(
 	stored, hasStoredDefinition := ctx.(*viewRegenerationContext)
 	if hasStoredDefinition || !forAuthoring {
 		previous := ctx.GetContext()
+		if hasStoredDefinition {
+			// The scoped getter above advertises the authored-generation ambient;
+			// the publish/restore pair must save and restore the UNDERLYING
+			// owner's exact context object instead.
+			previous = stored.CompilerContext.GetContext()
+		}
 		binding := previous
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
+			// The definition's own generation preserves its binding ambient:
+			// the restored released-definition metadata and the released legacy
+			// masked-CTE scope compose into this PUBLISHED inference binding,
+			// so the caller's own context below and the publish/restore pair
+			// keep their exact identity.
+			if stored.restoredLegacy.definition != "" {
+				binding = context.WithValue(binding, restoredViewDefinitionKey{}, stored.restoredLegacy)
+			}
+			if stored.legacyCTEScope {
+				binding = defines.WithLegacyViewCTEScope(binding)
+			}
 		}
 		if !forAuthoring {
 			// Description and regeneration resolve names in the stored view.
@@ -289,21 +306,23 @@ func inferViewColumns(
 		expandedSelectLists = bindCtx.expandedSelectLists
 	}
 	var err error
-	switch s := stmt.Select.(type) {
-	case *tree.ParenSelect:
-		stmtPlan, err = bindAndOptimizeSelectQueryWithValidatorAndCapture(
-			plan.Query_SELECT, ctx, s.Select, false, true, validate, captureColumnTypes, true,
-			objectkey.Encode(viewDatabase, viewName), zeroScalarValidateOnly, nil, false)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		stmtPlan, err = bindAndOptimizeSelectQueryWithValidatorAndCapture(
-			plan.Query_SELECT, ctx, stmt, false, true, validate, captureColumnTypes, true,
-			objectkey.Encode(viewDatabase, viewName), zeroScalarValidateOnly, nil, false)
-		if err != nil {
-			return nil, err
-		}
+	// Bind the COMPLETE defining select: a WITH attached to the enclosing
+	// source node carries the view's own lexical scope, so unwrapping a
+	// top-level ParenSelect before binding would drop it and let a
+	// same-name physical table silently take over (or the CTE vanish
+	// when no homonym exists).
+	// A marker-free restored definition follows the released CREATE inference
+	// boundary generally: the immediate parenthesized child becomes the
+	// schema/dependency inference input in every paren-form shape, exactly as
+	// the released genViewTableDef case arm binds it. Only this inference
+	// input changes: every other consumer of the authored stmt below keeps the
+	// complete defining select.
+	inferenceInput := restoredLegacyInnerWindowInferenceInput(ctx, viewDatabase, viewName, stmt)
+	stmtPlan, err = bindAndOptimizeSelectQueryWithValidatorAndCapture(
+		plan.Query_SELECT, ctx, inferenceInput, false, true, validate, captureColumnTypes, true,
+		objectkey.Encode(viewDatabase, viewName), zeroScalarValidateOnly, nil, false, nil)
+	if err != nil {
+		return nil, err
 	}
 
 	query := stmtPlan.GetQuery()
@@ -398,6 +417,8 @@ func inferViewColumns(
 	}, nil
 }
 
+var currentCTEScopeProtocolInstance = currentCTEScopeProtocol
+
 func genViewTableDef(
 	ctx CompilerContext,
 	stmt *tree.Select,
@@ -467,6 +488,10 @@ func genViewTableDef(
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
 		RequiredProtocolVersion: persistedRequiredProtocol,
+		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
+		// stamps the current CTE lexical generation; only definitions written
+		// by releases before this marker lack the field.
+		CTEScopeProtocol: &currentCTEScopeProtocolInstance,
 	})
 	if err != nil {
 		return nil, err
@@ -1662,6 +1687,104 @@ func RefreshPreparedCTASInferredColumns(ctx context.Context, p, original *Plan, 
 	return nil
 }
 
+// ReleasedChildOnlyCtasSource retains the released immediate-child CTAS
+// compatibility for a parenthesized source with two literal LIMIT counts.
+// When offsets are absent or literal zero and there are no other
+// wrapper-owned clauses, their composition is the smaller count.
+// Preserve the child's own clauses and lexical scope, and leave all other
+// wrappers intact for ordinary clause-owner validation.
+// Inference, follow-up INSERT and privilege re-planning must all select
+// this boundary exactly once, on their own private source copies.
+func ReleasedChildOnlyCtasSource(stmt *tree.Select) *tree.Select {
+	if stmt == nil {
+		return nil
+	}
+	if sel, ok := stmt.Select.(*tree.ParenSelect); ok && sel.Select != nil && stmt.With == nil {
+		if outerCount, innerCount, ok := releasedCtasWrapperOwnedLiteralLimits(stmt, sel.Select); ok {
+			if outerCount >= innerCount {
+				return sel.Select
+			}
+			// Keep the tighter count without mutating either authored owner.
+			composed := *sel.Select
+			limit := *stmt.Limit
+			composed.Limit = &limit
+			return &composed
+		}
+	}
+	return stmt
+}
+
+// releasedCtasWrapperOwnedLiteralLimits recognizes only the immediate pair
+// of literal integer caps with absent or literal-zero offsets and no other
+// outer-owned clause. Parameterized/nonliteral counts or offsets, nonzero
+// offsets, and other wrapper clauses retain the complete source and its
+// ordinary clause-owner validation.
+func releasedCtasWrapperOwnedLiteralLimits(wrapper *tree.Select, child *tree.Select) (uint64, uint64, bool) {
+	if wrapper.IsPerform || wrapper.DeprecatedInto ||
+		wrapper.RewriteOption != nil || wrapper.RankOption != nil ||
+		wrapper.Ep != nil || len(wrapper.IntoVars) > 0 || wrapper.SelectLockInfo != nil ||
+		len(wrapper.OrderBy) > 0 || wrapper.TimeWindow != nil {
+		return 0, 0, false
+	}
+	outerCount, ok := releasedCtasLiteralLimitCount(wrapper.Limit)
+	if !ok {
+		return 0, 0, false
+	}
+	innerCount, ok := releasedCtasLiteralLimitCount(child.Limit)
+	if !ok {
+		return 0, 0, false
+	}
+	return outerCount, innerCount, true
+}
+
+// releasedCtasLiteralLimitCount extracts a literal integer cap only when
+// its offset is absent or is itself the literal integer zero (equivalent
+// to no offset). All other offsets retain ordinary clause-owner validation.
+func releasedCtasLiteralLimitCount(clause *tree.Limit) (uint64, bool) {
+	if clause == nil {
+		return 0, false
+	}
+	if clause.Offset != nil {
+		offset, ok := releasedCtasNonnegativeLiteralInteger(clause.Offset)
+		if !ok || offset != 0 {
+			return 0, false
+		}
+	}
+	return releasedCtasNonnegativeLiteralInteger(clause.Count)
+}
+
+// Only transparent grouping parens around a nonnegative integer literal
+// qualify. Do not fold expressions or evaluate parameters here.
+func releasedCtasNonnegativeLiteralInteger(count tree.Expr) (uint64, bool) {
+	for {
+		if paren, ok := count.(*tree.ParenExpr); ok {
+			count = paren.Expr
+			continue
+		}
+		break
+	}
+	num, ok := count.(*tree.NumVal)
+	if !ok || num.Negative() {
+		return 0, false
+	}
+	switch num.ValType {
+	case tree.P_int64:
+		v, isInt := num.Int64()
+		if !isInt || v < 0 {
+			return 0, false
+		}
+		return uint64(v), true
+	case tree.P_uint64:
+		v, isUint := num.Uint64()
+		if !isUint {
+			return 0, false
+		}
+		return v, true
+	default:
+		return 0, false
+	}
+}
+
 func genAsSelectCols(
 	ctx CompilerContext,
 	storageCtx context.Context,
@@ -1682,9 +1805,14 @@ func genAsSelectCols(
 		bindCtx.ctasExecutionProtocolRequirement = &executionProtocol
 	}
 
-	if s, ok := stmt.Select.(*tree.ParenSelect); ok {
-		stmt = s.Select
-	}
+	// The complete CTAS source select carries any enclosing WITH and wrapper
+	// clauses; peeling the paren body would drop the source's own lexical
+	// scope and expose a same-name physical table instead of the declared CTE.
+	// The merge-base child-only boundary is selected exactly once by the
+	// caller: buildCreateTable normalizes its private source before this call
+	// (and the frontend privilege re-plan normalizes its own copy the same
+	// way). genAsSelectCols must not peel again - a nested paren body keeps
+	// its immediate middle wrapper in inference, matching fresh main.
 	if rootId, err = builder.bindSelect(stmt, bindCtx, true); err != nil {
 		return nil, nil, 0, err
 	}
@@ -3206,8 +3334,12 @@ func buildCreateTable(
 		// Binding qualifies and rewrites SELECT nodes in place. Keep the caller's
 		// source intact for admission retries and prepared execution, while using
 		// the same private source for inferred columns and the follow-up INSERT.
+		// Select the CTAS compatibility boundary exactly once, composing
+		// eligible literal caps on the immediate child. Inference and the
+		// follow-up INSERT use the same effective source, as does the frontend
+		// privilege re-plan on its own copy. genAsSelectCols must not peel again.
 		private := *stmt
-		private.AsSource = DeepCopySelect(stmt.AsSource)
+		private.AsSource = ReleasedChildOnlyCtasSource(DeepCopySelect(stmt.AsSource))
 		stmt = &private
 		explicitTargetColumns := make(map[string]struct{})
 		for _, item := range stmt.Defs {
