@@ -1217,6 +1217,12 @@ type Relation interface {
 	Reset(op client.TxnOperator) error
 }
 
+// RowIDReaderFactory creates a private reader for one refresh transaction.
+// Sequential lookups share a partition snapshot, never a cached relation's state.
+type RowIDReaderFactory interface {
+	NewRowIDReader() RowIDReader
+}
+
 // RowIDReader reads source rows at a historical snapshot. CDC consumers use
 // this for tombstones, whose public batch contains the rowid and primary key
 // but not the deleted row values.

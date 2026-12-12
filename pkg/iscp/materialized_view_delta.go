@@ -253,7 +253,7 @@ func (c *MaterializedViewConsumer) materializedViewIncrementalRuntimes(
 		if err != nil {
 			return nil, nil, err
 		}
-		reader, ok := rel.(engine.RowIDReader)
+		factory, ok := rel.(engine.RowIDReaderFactory)
 		if !ok {
 			return nil, nil, moerr.NewInternalErrorNoCtx("source relation does not support rowid lookup")
 		}
@@ -265,12 +265,20 @@ func (c *MaterializedViewConsumer) materializedViewIncrementalRuntimes(
 		if err != nil {
 			return nil, nil, err
 		}
-		runtime := materializedViewIncrementalRuntime{desc: branch, reader: reader, sourceTypes: sourceTypes}
-		runtimes = append(runtimes, runtime)
+		runtime := materializedViewIncrementalRuntime{desc: branch, sourceTypes: sourceTypes}
 		if isUnion {
 			tableID := rel.GetTableID(ctx)
+			// Repeated branches of a UNION read the same source history.
+			if existing := byTableID[tableID]; len(existing) != 0 {
+				runtime.reader = existing[0].reader
+			} else {
+				runtime.reader = factory.NewRowIDReader()
+			}
 			byTableID[tableID] = append(byTableID[tableID], runtime)
+		} else {
+			runtime.reader = factory.NewRowIDReader()
 		}
+		runtimes = append(runtimes, runtime)
 	}
 	return runtimes, byTableID, nil
 }

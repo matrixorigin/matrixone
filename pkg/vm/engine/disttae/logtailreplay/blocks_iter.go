@@ -76,6 +76,16 @@ func (p *PartitionState) ApproxTombstoneObjectsNum() int {
 	return p.tombstoneObjectsNameIndex.Len()
 }
 
+// TombstoneObjectAt uses the order of NewObjectsIter(ts, false, true).
+// Ordinals are valid only on the immutable snapshot that produced them.
+func (p *PartitionState) TombstoneObjectAt(ordinal int) (objectio.ObjectEntry, error) {
+	entry, ok := p.tombstoneObjectDTSIndex.GetAt(ordinal)
+	if !ok {
+		return objectio.ObjectEntry{}, moerr.NewInternalErrorNoCtxf("unknown tombstone ordinal %d", ordinal)
+	}
+	return entry, nil
+}
+
 func (p *PartitionState) newTombstoneObjectsIter(
 	snapshot types.TS,
 	onlyVisible bool) *objectsIter {

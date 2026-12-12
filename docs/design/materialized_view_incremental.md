@@ -105,11 +105,14 @@ error may enter FORCE replacement only after its transaction rolled back
 successfully. Cancellation, deadline, invalid identity/format, resource limits,
 CAS loss, failed rollback and uncertain commit outcomes do not permit fallback.
 
-Deleted-row values are read immediately before each tombstone commit, rather
-than at the beginning of the whole iteration. This handles inserts and repeated
-updates within one interval. Historical lookup owns copied variable-width data,
-uses historical object ranges, and excludes tombstones committed after the
-requested snapshot. Missing historical data is an error, never a partial delta.
+Each delete reads the row just before its own commit so inserts and repeated
+updates within one interval remain visible in order. Each source has one
+reader per refresh transaction, shared by repeated UNION ALL branches. The
+reader pins a partition snapshot on the first lookup. On the first disk read
+with persisted tombstones it indexes their block ranges once, retaining
+ordinals into that snapshot. For each requested block it checks candidate
+objects at the delete's own timestamp, including objects since retired and
+objects without usable zone maps. Missing history fails the refresh.
 
 DROP retires all active job generations by target ID before deleting owned
 relations. Source rename cannot rewrite the target name. In-memory tombstone GC
@@ -122,6 +125,8 @@ individually so unrelated log replay can continue.
 - Incremental rows are decoded in chunks before copying, with at most 32,768
   rows and 8 MiB of accounted scratch per chunk. Historical snapshot groups
   share one lookup budget. A single oversized value fails before copying.
+  The separate block-range index uses memory proportional to the source's
+  persisted tombstone object count and expires with the refresh transaction.
 - Generated SQL has an 8 MiB bound. Chunks are released before advancing the
   borrowed batch. Iteration and row scans check cancellation; iterators, batches,
   SQL results and transaction cleanup retain their existing effective owners.

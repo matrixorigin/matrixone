@@ -51,6 +51,8 @@ type materializedViewTestRelation struct {
 	def  *planpb.TableDef
 }
 
+func (r *materializedViewTestRelation) NewRowIDReader() engine.RowIDReader { return r }
+
 func (r *materializedViewTestRelation) ReadRowsByRowID(
 	context.Context, []types.Rowid, types.TS, []string, *mpool.MPool, *engine.RowIDReadBudget,
 ) ([][]any, error) {

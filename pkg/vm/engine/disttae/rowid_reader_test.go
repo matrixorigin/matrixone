@@ -24,7 +24,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,7 +123,30 @@ func TestRowIDReaderHistoricalBlock(t *testing.T) {
 	deleted := types.BuildTS(25, 0)
 	deleteSnapshotRow(t, proc.Mp(), state, diskID, deleted)
 
-	reader := txnTableDelegate{origin: tbl}
+	// Only one persisted tombstone covers this block. It was already retired
+	// at the first lookup, but earlier snapshots must still see it.
+	pk := types.T_int64.ToType()
+	writer := colexec.NewCNS3TombstoneWriter(proc.Mp(), fs, pk, -1)
+	defer writer.Close()
+	bat := readutil.NewCNTombstoneBatch(&pk, objectio.HiddenColumnSelection_None, proc.Mp())
+	defer bat.Clean(proc.Mp())
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], diskID, false, proc.Mp()))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], int64(7), false, proc.Mp()))
+	bat.SetRowCount(1)
+	require.NoError(t, writer.Write(ctx, bat))
+	stats, err := writer.Sync(ctx)
+	require.NoError(t, err)
+	require.Len(t, stats, 1)
+	del := objectio.ObjectEntry{ObjectStats: stats[0], CreateTime: types.BuildTS(17, 0), DeleteTime: types.BuildTS(19, 0)}
+	require.NoError(t, state.HandleObjectEntry(ctx, fs, del, true))
+	for range 32 {
+		other := testTombstoneStats(5, 10)
+		require.NoError(t, objectio.SetObjectStatsObjectName(&other, objectio.BuildObjectName(objectio.NewSegmentid(), 0)))
+		require.NoError(t, objectio.SetObjectStatsSize(&other, 1))
+		require.NoError(t, state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: other, CreateTime: obj.CreateTime}, true))
+	}
+
+	reader := (&txnTableDelegate{origin: tbl}).NewRowIDReader()
 	mp := mpool.MustNewZeroNoFixed()
 	defer mpool.DeleteMPool(mp)
 	read := func(ts types.TS, ids ...types.Rowid) ([][]any, error) {
@@ -135,7 +162,29 @@ func TestRowIDReaderHistoricalBlock(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 		return mp.Stats().NumAllocBytes.Load() - before
 	}
+	// Count objects offered to the block reader, including zone-map misses.
+	// File reads alone cannot detect repeated scans of unrelated metadata.
+	scanned := func() float64 {
+		var m dto.Metric
+		require.NoError(t, metric.TxnReaderScannedTotalTombstoneHistogram.Write(&m))
+		return m.GetHistogram().GetSampleSum()
+	}
+	before := scanned()
 	baseline := measure()
+	idx := reader.(*rowIDReader).tombstones
+	require.NotNil(t, idx)
+	for _, ts := range []types.TS{del.CreateTime, del.DeleteTime.Prev()} {
+		_, err := read(ts, diskID)
+		require.ErrorContains(t, err, "not found at snapshot")
+	}
+	for _, ts := range []types.TS{del.DeleteTime, del.CreateTime.Prev()} {
+		got, err := read(ts, diskID)
+		require.NoError(t, err)
+		require.Equal(t, [][]any{{int64(7)}}, got)
+	}
+	require.Same(t, idx, reader.(*rowIDReader).tombstones)
+	require.Equal(t, float64(2), scanned()-before)
+
 	// Unrelated replay rows must not be materialized during a disk lookup.
 	live := make([]testMaterializedSnapshotRow, 512)
 	id := buildTestMaterializedSnapshotRowID(t, 0)

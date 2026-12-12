@@ -170,9 +170,8 @@ type LocalDisttaeDataSource struct {
 	}
 
 	pStateTombstoneObjects struct {
-		initialized bool
-		index       tombstoneObjectIndex
-		candidates  []int
+		index      *tombstoneObjectIndex
+		candidates []int
 	}
 }
 
@@ -482,8 +481,7 @@ func (ls *LocalDisttaeDataSource) Close() {
 		ls.pStateRows.insIter.Close()
 		ls.pStateRows.insIter = nil
 	}
-	ls.pStateTombstoneObjects.initialized = false
-	ls.pStateTombstoneObjects.index = tombstoneObjectIndex{}
+	ls.pStateTombstoneObjects.index = nil
 	ls.pStateTombstoneObjects.candidates = nil
 }
 
@@ -1728,7 +1726,7 @@ func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 		getTombstone func() (*objectio.ObjectStats, error)
 		closeIter    = func() {}
 	)
-	if ls.rangeSlice.Len() >= tombstoneRangeIndexMinBlocks {
+	if ls.pStateTombstoneObjects.index != nil || ls.rangeSlice.Len() >= tombstoneRangeIndexMinBlocks {
 		if err := ls.initPStateTombstoneObjectIndex(); err != nil {
 			return err
 		}
@@ -1737,7 +1735,8 @@ func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 		)
 		ls.pStateTombstoneObjects.candidates = candidates
 		statsIter := &indexedObjectStatsIter{
-			index:      &ls.pStateTombstoneObjects.index,
+			index:      ls.pStateTombstoneObjects.index,
+			snapshot:   ls.snapshotTS,
 			candidates: candidates,
 		}
 		getTombstone = statsIter.next
@@ -1799,7 +1798,7 @@ func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 }
 
 func (ls *LocalDisttaeDataSource) initPStateTombstoneObjectIndex() error {
-	if ls.pStateTombstoneObjects.initialized {
+	if ls.pStateTombstoneObjects.index != nil {
 		return nil
 	}
 	iter, err := ls.pState.NewObjectsIter(ls.snapshotTS, true, true)
@@ -1825,7 +1824,6 @@ func (ls *LocalDisttaeDataSource) initPStateTombstoneObjectIndex() error {
 		objects = append(objects, *stats)
 	}
 	ls.pStateTombstoneObjects.index = newTombstoneObjectIndex(objects)
-	ls.pStateTombstoneObjects.initialized = true
 	return nil
 }
 

@@ -31,11 +31,21 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
-var _ engine.RowIDReader = (*txnTableDelegate)(nil)
+var _ engine.RowIDReaderFactory = (*txnTableDelegate)(nil)
+
+type rowIDReader struct {
+	table      *txnTableDelegate
+	state      *logtailreplay.PartitionState
+	tombstones *tombstoneObjectIndex
+}
+
+func (tbl *txnTableDelegate) NewRowIDReader() engine.RowIDReader {
+	return &rowIDReader{table: tbl}
+}
 
 // ReadRowsByRowID resolves committed rows against one partition state. Only
 // blocks with unresolved row IDs enter the historical disk read.
-func (tbl *txnTableDelegate) ReadRowsByRowID(
+func (r *rowIDReader) ReadRowsByRowID(
 	ctx context.Context,
 	rowids []types.Rowid,
 	snapshot types.TS,
@@ -49,6 +59,7 @@ func (tbl *txnTableDelegate) ReadRowsByRowID(
 	if len(rowids) > engine.MaxRowIDReadRows {
 		return nil, engine.ErrRowIDReadLimit
 	}
+	tbl := r.table
 	if tbl.combined.is {
 		return nil, moerr.NewInternalErrorNoCtx("rowid lookup is not supported for combined relations")
 	}
@@ -80,9 +91,14 @@ func (tbl *txnTableDelegate) ReadRowsByRowID(
 		cfg.colTypes = append(cfg.colTypes, plan2.ExprType2Type(&col.Typ))
 	}
 
-	state, err := tbl.origin.getPartitionState(ctx)
-	if err != nil {
-		return nil, err
+	// Pin the immutable state lazily. Insert-only refreshes need no history.
+	var err error
+	if r.state == nil {
+		state, err := tbl.origin.getPartitionState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		r.state = state
 	}
 	// A nil value denotes a requested row that has not been copied yet.
 	rows := make(map[types.Rowid][]any, len(rowids))
@@ -100,7 +116,7 @@ func (tbl *txnTableDelegate) ReadRowsByRowID(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		iter := state.NewRowsIter(snapshot, &block, false)
+		iter := r.state.NewRowsIter(snapshot, &block, false)
 		for count > 0 && iter.Next() {
 			if err = ctx.Err(); err != nil {
 				break
@@ -124,7 +140,7 @@ func (tbl *txnTableDelegate) ReadRowsByRowID(
 		}
 	}
 	if len(disk) != 0 {
-		if err := tbl.origin.readPersistedRowIDs(ctx, state, snapshot, disk, cfg, rows, mp, budget); err != nil {
+		if err := r.readPersistedRowIDs(ctx, snapshot, disk, cfg, rows, mp, budget); err != nil {
 			return nil, err
 		}
 	}
@@ -150,8 +166,8 @@ func copyReplayRow(entry *logtailreplay.RowEntry, attrs []string, vecs []*vector
 	return copyRowIDReaderRow(vecs, int(entry.Offset), budget)
 }
 
-func (tbl *txnTable) readPersistedRowIDs(
-	ctx context.Context, state *logtailreplay.PartitionState, snapshot types.TS,
+func (r *rowIDReader) readPersistedRowIDs(
+	ctx context.Context, snapshot types.TS,
 	blocks []types.Blockid, cfg snapshotScanReaderConfig, rows map[types.Rowid][]any,
 	mp *mpool.MPool, budget *engine.RowIDReadBudget,
 ) error {
@@ -159,13 +175,14 @@ func (tbl *txnTable) readPersistedRowIDs(
 	// including objects since retired by a merge.
 	slices.SortFunc(blocks, func(a, b types.Blockid) int { return a.Compare(&b) })
 	ranges := objectio.PreAllocBlockInfoSlice(len(blocks))
+	tbl := r.table.origin
 	fs := tbl.getTxn().engine.fs
 	for len(blocks) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		name := *objectio.ShortName(&blocks[0])
-		obj, visible, err := state.GetVisibleDataObject(name, snapshot)
+		obj, visible, err := r.state.GetVisibleDataObject(name, snapshot)
 		if err != nil {
 			return err
 		}
@@ -201,12 +218,20 @@ func (tbl *txnTable) readPersistedRowIDs(
 
 	// The memory lookup is complete. Use the normal block reader and its
 	// block-local tombstone filtering at the delete's predecessor timestamp.
-	source, err := NewLocalDataSource(ctx, tbl, 0, state, ranges, nil, true,
+	if r.tombstones == nil && r.state.ApproxTombstoneObjectsNum() != 0 {
+		idx, err := newHistoricalTombstoneIndex(ctx, r.state, snapshot)
+		if err != nil {
+			return err
+		}
+		r.tombstones = idx
+	}
+	source, err := NewLocalDataSource(ctx, tbl, 0, r.state, ranges, nil, true,
 		engine.Policy_CheckCommittedOnly, engine.GeneralLocalDataSource)
 	if err != nil {
 		return err
 	}
 	source.snapshotTS = snapshot
+	source.pStateTombstoneObjects.index = r.tombstones
 	// A sparse lookup should not prefetch whole objects.
 	source.rc.prefetchDisabled = true
 	cfg.readSpec = source.readSpec
