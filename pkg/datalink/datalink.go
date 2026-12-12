@@ -118,9 +118,7 @@ func (d Datalink) GetBytes(proc *process.Process) ([]byte, error) {
 
 // ReadUpTo returns at most limit bytes. A negative limit reads all the input.
 func (d Datalink) ReadUpTo(proc *process.Process, limit int64) ([]byte, error) {
-	// A single unknown-size ReadCloserForRead entry bypasses the S3 disk
-	// cache lookup and cannot publish a cache fill.
-	return readDatalink(proc, d, d.Size >= 0, func(ctx context.Context, fs fileservice.FileService) ([]byte, error) {
+	return readDatalink(proc, d, func(ctx context.Context, fs fileservice.FileService) ([]byte, error) {
 		return d.readBytes(ctx, fs, limit)
 	})
 }
@@ -195,7 +193,7 @@ func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	mode, source := fileservice.SQLReadModeForPath(proc.GetFileService(), d.MoPath, path, d.Size >= 0, true)
+	mode, source := fileservice.SQLReadModeForPath(proc.GetFileService(), d.MoPath, path, false, true)
 	releaseInput, err := documentInputs.acquire(ctx, mode, source)
 	if err != nil {
 		return nil, err
@@ -345,6 +343,12 @@ func (d Datalink) newReadCloser(ctx context.Context, fs fileservice.FileService)
 		FilePath: readPath,
 		Entries:  []fileservice.IOEntry{fileservice.ReadAtMostEntry(d.Offset, d.Size, &r)},
 	}
+	// A named service may hold ranges or whole files warmed by other
+	// consumers. External names can be deleted and reused by a peer
+	// without invalidating this service's caches.
+	if release == nil {
+		vec.Policy = fileservice.SkipAllCache
+	}
 	err = etl.Read(ctx, &vec)
 	if err == nil {
 		err = ctx.Err()
@@ -373,7 +377,7 @@ func (d Datalink) newReadCloser(ctx context.Context, fs fileservice.FileService)
 // ETL service on every exit path. Configured named services are borrowed and
 // remain owned by the process registry.
 func (d Datalink) StatFile(proc *process.Process) (*fileservice.DirEntry, error) {
-	return readDatalink(proc, d, false, d.statFile)
+	return readDatalink(proc, d, d.statFile)
 }
 
 func (d Datalink) statFile(ctx context.Context, fs fileservice.FileService) (*fileservice.DirEntry, error) {
