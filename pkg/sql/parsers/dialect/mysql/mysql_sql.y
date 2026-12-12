@@ -201,6 +201,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %union {
     graphLabelDecls []tree.GraphLabelDeclaration
     graphLabelDecl tree.GraphLabelDeclaration
+    graphLabelNames []*tree.CStr
     graphTableDecl tree.GraphTableDeclaration
     graphTableDecls []tree.GraphTableDeclaration
     graphEdgeDecl tree.GraphEdgeDeclaration
@@ -208,6 +209,12 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     graphEndpointDecl tree.GraphEndpointDeclaration
     graphProperty tree.GraphProperty
     graphProperties []tree.GraphProperty
+    graphHop tree.GraphHop
+    graphHops []tree.GraphHop
+    graphElement tree.GraphElement
+    graphPath tree.GraphPath
+    graphPaths []tree.GraphPath
+    graphQuantifier *tree.GraphQuantifier
     renameUserPairs []tree.RenameUserPair
 
     statement tree.Statement
@@ -318,6 +325,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     selectOption uint64
 
     insert *tree.Insert
+    insertRowAlias *tree.AliasClause
     multiInsertTarget *tree.MultiInsertTarget
     multiInsertTargets []*tree.MultiInsertTarget
     multiInsertWhen *tree.MultiInsertWhen
@@ -873,7 +881,15 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <graphProperties> graph_property_list
 %type <graphLabelDecl> graph_label_decl
 %type <graphLabelDecls> graph_label_decls graph_label_decls_opt
-%type <cstr> graph_alias_opt
+%type <graphLabelNames> graph_label_names graph_label_opt
+%type <graphElement> graph_element
+%type <graphHop> graph_hop
+%type <graphHops> graph_hops graph_hops_opt
+%type <graphPath> graph_path
+%type <graphPaths> graph_paths
+%type <graphQuantifier> graph_quantifier_opt
+%type <tableExpr> graph_table
+%type <cstr> graph_variable_opt graph_alias_opt
 %type <identifierList> graph_key_opt
 %type <selectExpr> select_expression
 %type <selectOptions> select_options_opt select_option_list
@@ -892,7 +908,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <unresolvedName> insert_target_column
 %type <str> optype_opt
 %type <str> optype
-%type <identifierList> column_list column_list_opt partition_clause_opt partition_id_list accounts_list restore_db_scope restore_table_scope diff_columns_opt merge_insert_column_list
+%type <identifierList> column_list column_list_opt insert_row_alias_column_list insert_row_alias_column_list_opt partition_clause_opt partition_id_list accounts_list restore_db_scope restore_table_scope diff_columns_opt merge_insert_column_list
 %type <insertColumns> insert_column_list
 %type <insertPartition> insert_partition_clause_opt
 %type <partitionValues> insert_partition_value_list
@@ -1014,7 +1030,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <expr> expression value_expression like_escape_opt boolean_primary col_tuple expression_opt
 %type <exprs> expression_list_opt
 %type <exprs> value_expression_list
-%type <exprs> expression_list row_value window_partition_by window_partition_by_opt
+%type <exprs> expression_list window_partition_by window_partition_by_opt
 %type <expr> datetime_scale_opt datetime_scale
 %type <tuple> tuple_expression
 %type <comparisonOp> comparison_operator and_or_some
@@ -1097,18 +1113,20 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <boolVal> global_scope exists_opt temporary_opt drop_table_opt rollup_opt
 %type <item> pwd_expire clear_pwd_opt
 %type <str> name_confict separator_opt kmeans_opt
-%type <insert> insert_data
+%type <insert> insert_data insert_values
+%type <insertRowAlias> insert_row_alias_opt
 %type <statement> multi_insert_stmt
 %type <multiInsertTarget> multi_insert_into
 %type <multiInsertTargets> multi_insert_into_list multi_insert_else_opt
 %type <multiInsertWhen> multi_insert_when
 %type <multiInsertWhens> multi_insert_when_list
 %type <replace> replace_data
-%type <rowsExprs> values_list
+%type <rowsExprs> values_list values_list_with_row replace_values_list
 %type <str> name_datetime_scale braces_opt name_braces
 %type <str> std_dev_pop extended_opt
 %type <expr> expr_or_default
-%type <exprs> data_values data_opt row_value
+%type <exprs> data_values data_opt
+%type <exprs> row_value explicit_row_value
 %type <boolVal> local_opt
 %type <duplicateKey> duplicate_opt
 %type <fields> load_fields field_item export_fields
@@ -1131,7 +1149,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <property> property_elem
 %type <assignments> set_value_list
 %type <assignment> set_value
-%type <str> row_opt substr_option
+%type <str> substr_option
 %type <str> time_unit time_stamp_unit
 %type <str> get_format_type
 %type <whenClause> when_clause
@@ -6467,7 +6485,7 @@ replace_stmt:
     }
 
 replace_data:
-    VALUES values_list
+    VALUES replace_values_list
     {
         vc := tree.NewValuesClause($2)
         $$ = &tree.Replace{
@@ -6480,7 +6498,7 @@ replace_data:
             Rows: $1,
         }
     }
-|   '(' insert_column_list ')' VALUES values_list
+|   '(' insert_column_list ')' VALUES replace_values_list
     {
         vc := tree.NewValuesClause($5)
         $$ = &tree.Replace{
@@ -6489,7 +6507,7 @@ replace_data:
             Rows: tree.NewSelect(vc, nil, nil),
         }
     }
-|   '(' ')' VALUES values_list
+|   '(' ')' VALUES replace_values_list
     {
         vc := tree.NewValuesClause($4)
         $$ = &tree.Replace{
@@ -6654,6 +6672,10 @@ insert_no_with_stmt:
 |   INSERT OVERWRITE into_table_name insert_partition_clause_opt insert_data returning_clause_opt
     {
         ins := $5
+        if ins.RowAlias != nil {
+            yylex.Error("INSERT OVERWRITE does not support a row alias")
+            goto ret1
+        }
         if intoErr := tree.ValidateSelectIntoNotAllowed(ins.Rows); intoErr != "" {
             yylex.Error(intoErr)
             goto ret1
@@ -6852,12 +6874,9 @@ accounts_list:
     }
 
 insert_data:
-    VALUES values_list
+    VALUES insert_values
     {
-        vc := tree.NewValuesClause($2)
-        $$ = &tree.Insert{
-            Rows: tree.NewSelect(vc, nil, nil),
-        }
+        $$ = $2
     }
 |   select_stmt
     {
@@ -6865,21 +6884,16 @@ insert_data:
             Rows: $1,
         }
     }
-|   '(' insert_column_list ')' VALUES values_list
+|   '(' insert_column_list ')' VALUES insert_values
     {
-        vc := tree.NewValuesClause($5)
-        $$ = &tree.Insert{
-            Columns: $2.Identifiers,
-            ColumnNames: $2.Names,
-            Rows: tree.NewSelect(vc, nil, nil),
-        }
+        ins := $5
+        ins.Columns = $2.Identifiers
+        ins.ColumnNames = $2.Names
+        $$ = ins
     }
-|   '(' ')' VALUES values_list
+|   '(' ')' VALUES insert_values
     {
-        vc := tree.NewValuesClause($4)
-        $$ = &tree.Insert{
-            Rows: tree.NewSelect(vc, nil, nil),
-        }
+        $$ = $4
     }
 |   '(' insert_column_list ')' select_stmt
     {
@@ -6889,7 +6903,7 @@ insert_data:
             Rows: $4,
         }
     }
-|   SET set_value_list
+|   SET set_value_list insert_row_alias_opt
     {
         if $2 == nil {
             yylex.Error("the set list of insert can not be empty")
@@ -6908,7 +6922,59 @@ insert_data:
 			Columns: identList,
 			ColumnNames: columnNames,
             Rows: tree.NewSelect(vc, nil, nil),
+            RowAlias: $3,
         }
+    }
+
+insert_values:
+    values_list insert_row_alias_opt
+    {
+        $$ = &tree.Insert{
+            Rows: tree.NewSelect(tree.NewValuesClause($1), nil, nil),
+            RowAlias: $2,
+        }
+    }
+|   values_list_with_row insert_row_alias_opt
+    {
+        if $2 != nil {
+            yylex.Error("VALUES ROW(...) does not support an INSERT row alias")
+            goto ret1
+        }
+        $$ = &tree.Insert{
+            Rows: tree.NewSelect(tree.NewValuesClause($1), nil, nil),
+        }
+    }
+
+insert_row_alias_opt:
+    %prec RETURNING
+    {
+        $$ = nil
+    }
+|   AS ident insert_row_alias_column_list_opt
+    {
+        $$ = &tree.AliasClause{
+            Alias: tree.Identifier($2.Origin()),
+            Cols:  $3,
+        }
+    }
+
+insert_row_alias_column_list_opt:
+    {
+        $$ = nil
+    }
+|   '(' insert_row_alias_column_list ')'
+    {
+        $$ = $2
+    }
+
+insert_row_alias_column_list:
+    ident
+    {
+        $$ = tree.IdentifierList{tree.Identifier($1.Origin())}
+    }
+|   insert_row_alias_column_list ',' ident
+    {
+        $$ = append($1, tree.Identifier($3.Origin()))
     }
 
 on_duplicate_key_update_opt:
@@ -7004,6 +7070,10 @@ merge_insert_column_list:
         $$ = append($1, tree.Identifier($5.Compare()))
     }
 
+replace_values_list:
+    values_list
+|   values_list_with_row
+
 values_list:
     row_value
     {
@@ -7014,15 +7084,37 @@ values_list:
         $$ = append($1, $3)
     }
 
-row_value:
-    row_opt '(' data_opt ')'
+// Once an explicit ROW has been seen, keep that fact in the grammar and
+// keep both forms on the legacy []tree.Exprs representation.
+values_list_with_row:
+    explicit_row_value
     {
-        $$ = $3
+        $$ = []tree.Exprs{$1}
+    }
+|   values_list ',' explicit_row_value
+    {
+        $$ = append($1, $3)
+    }
+|   values_list_with_row ',' explicit_row_value
+    {
+        $$ = append($1, $3)
+    }
+|   values_list_with_row ',' row_value
+    {
+        $$ = append($1, $3)
     }
 
-row_opt:
-    {}
-|    ROW
+row_value:
+    '(' data_opt ')'
+    {
+        $$ = $2
+    }
+
+explicit_row_value:
+    ROW row_value
+    {
+        $$ = $2
+    }
 
 data_opt:
     {
@@ -8639,8 +8731,158 @@ column_list:
         $$ = append($1, tree.Identifier($3.Compare()))
     }
 
+graph_table:
+    ident '(' db_name_ident MATCH graph_paths where_expression_opt COLUMNS '(' select_expression_list ')' ')'
+    {
+        // GRAPH_TABLE is not a keyword, so it remains usable as an identifier.
+        if $1.Compare() != "graph_table" {
+            yylex.Error("expected GRAPH_TABLE before a graph pattern")
+            goto ret1
+        }
+        $$ = &tree.GraphTable{Graph: $3, Paths: $5, Where: $6, Columns: $9}
+    }
+
+graph_paths:
+    graph_path
+    {
+        $$ = []tree.GraphPath{$1}
+    }
+|   graph_paths ',' graph_path
+    {
+        $$ = append($1, $3)
+    }
+
+graph_path:
+    '(' graph_element ')' graph_hops_opt
+    {
+        $$ = tree.GraphPath{Source: $2, Hops: $4}
+    }
+|   ident '=' '(' graph_element ')' graph_hops_opt
+    {
+        $$ = tree.GraphPath{Variable: $1, Source: $4, Hops: $6}
+    }
+
+graph_element:
+    graph_variable_opt graph_label_opt where_expression_opt
+    {
+        $$ = tree.GraphElement{Variable: $1, Labels: $2, Where: $3}
+    }
+
+graph_variable_opt:
+    {
+        $$ = nil
+    }
+|   ident
+    {
+        $$ = $1
+    }
+
+graph_label_opt:
+    {
+        $$ = nil
+    }
+|   IS graph_label_names
+    {
+        $$ = $2
+    }
+
+graph_label_names:
+    ident
+    {
+        $$ = []*tree.CStr{$1}
+    }
+|   graph_label_names '|' ident
+    {
+        $$ = append($1, $3)
+    }
+
+graph_hops_opt:
+    {
+        $$ = nil
+    }
+|   graph_hops
+
+graph_hops:
+    graph_hop
+    {
+        $$ = []tree.GraphHop{$1}
+    }
+|   graph_hops graph_hop
+    {
+        $$ = append($1, $2)
+    }
+
+graph_hop:
+    '-' '[' graph_element ']' ARROW graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Edge: $3, Destination: $8, Direction: tree.GraphOutgoing, Quantifier: $6}
+    }
+|   '<' '-' '[' graph_element ']' '-' graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Edge: $4, Destination: $9, Direction: tree.GraphIncoming, Quantifier: $7}
+    }
+|   '-' '[' graph_element ']' '-' graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Edge: $3, Destination: $8, Direction: tree.GraphEither, Quantifier: $6}
+    }
+|   ARROW graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Destination: $4, Direction: tree.GraphOutgoing, Abbreviated: true, Quantifier: $2}
+    }
+|   '<' '-' graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Destination: $5, Direction: tree.GraphIncoming, Abbreviated: true, Quantifier: $3}
+    }
+|   '-' graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Destination: $4, Direction: tree.GraphEither, Abbreviated: true, Quantifier: $2}
+    }
+
+graph_quantifier_opt:
+    {
+        $$ = nil
+    }
+|   '*'
+    {
+        $$ = &tree.GraphQuantifier{Text: "*", Min: 0, Max: -1}
+    }
+|   '+'
+    {
+        $$ = &tree.GraphQuantifier{Text: "+", Min: 1, Max: -1}
+    }
+|   '{' INTEGRAL '}'
+    {
+        value, ok := signedIntegral(yylex, $2)
+        if !ok { goto ret1 }
+        $$ = &tree.GraphQuantifier{Min: value, Max: value}
+    }
+|   '{' INTEGRAL ',' INTEGRAL '}'
+    {
+        lo, ok := signedIntegral(yylex, $2)
+        if !ok { goto ret1 }
+        hi, ok := signedIntegral(yylex, $4)
+        if !ok { goto ret1 }
+        $$ = &tree.GraphQuantifier{Min: lo, Max: hi}
+    }
+|   '{' INTEGRAL ',' '}'
+    {
+        lo, ok := signedIntegral(yylex, $2)
+        if !ok { goto ret1 }
+        $$ = &tree.GraphQuantifier{Min: lo, Max: -1}
+    }
+|   '{' ',' INTEGRAL '}'
+    {
+        hi, ok := signedIntegral(yylex, $3)
+        if !ok { goto ret1 }
+        $$ = &tree.GraphQuantifier{Min: -1, Max: hi}
+    }
+
 table_factor:
-    aliased_table_name
+    graph_table as_opt_id
+    {
+        $$ = tree.NewAliasedTableExpr($1, $2, nil)
+    }
+|   aliased_table_name
     {
         $$ = $1
     }

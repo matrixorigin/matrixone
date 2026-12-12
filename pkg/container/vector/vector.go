@@ -6412,37 +6412,51 @@ func Union2VectorValen(
 	return nil
 }
 
-// FillRawPtrLen writes v's raw (pointer, length) pairs for native code. A
-// read-only null bitmap (a window view) may be shifted, which C cannot read,
-// so it is handed over as a clean copy. The returned slice holds that copy:
-// the caller must keep it alive until the native call returns.
-func (v *Vector) FillRawPtrLen(dest []uintptr) (keepAlive []uint64) {
-	if v.class >= DICT {
-		v.mustFlatten()
-	}
-	// The null map's first word and its length in bits; (0, 0) when it has
-	// no storage.
-	dest[0], dest[1] = 0, 0
-	if v.nsp.IsReadOnly() {
-		bm := v.nsp.GetBitmap()
-		if keepAlive = bm.WordsCovering(int(bm.Len())); len(keepAlive) > 0 {
-			dest[0] = uintptr(unsafe.Pointer(&keepAlive[0]))
-			dest[1] = uintptr(bm.Len())
+// NativeView is a vector's backing as native code reads it through the XCall
+// interface (docs/sql/xcall-sdk.md). Its slices alias the vector, or for a
+// shifted read-only null bitmap a clean copy: keep the view reachable until
+// the native call returns.
+type NativeView struct {
+	// Class is FLAT, CONSTANT or DICT; a borrowed DICT reports DICT.
+	Class int
+	// Data holds the values (length of them, one for a constant), the
+	// varlena headers of a varlena type, or a DICT vector's codes.
+	Data []byte
+	// Area holds varlena payloads, or a DICT vector's dictionary.
+	Area []byte
+	// Nulls covers NullBits rows; nil when the bitmap marks no row.
+	Nulls    []uint64
+	NullBits int
+	// ConstNull marks a constant whose value is NULL; Data and Area are nil.
+	ConstNull bool
+	Sorted    bool
+}
+
+// NativeView returns v's backing for native code without flattening it.
+func (v *Vector) NativeView() NativeView {
+	nv := NativeView{Sorted: v.sorted, Area: v.area}
+	switch v.class {
+	case CONSTANT:
+		nv.Class = CONSTANT
+		if v.IsConstNull() {
+			nv.ConstNull, nv.Area = true, nil
+			return nv
 		}
-	} else if ptr := nulls.Ptr(&v.nsp); ptr != nil {
-		dest[0] = uintptr(unsafe.Pointer(ptr))
-		dest[1] = uintptr(v.nsp.GetBitmap().Len())
+		nv.Data = v.data[:v.typ.TypeSize()]
+		return nv
+	case DICT, dictRef:
+		nv.Class = DICT
+		nv.Data = v.data[:v.length]
+	default:
+		nv.Class = FLAT
+		nv.Data = v.data[:v.length*v.typ.TypeSize()]
 	}
-	ds := v.UnsafeGetRawData()
-	dest[2] = uintptr(unsafe.Pointer(&ds[0]))
-	dest[3] = uintptr(len(ds))
-	if len(v.area) == 0 {
-		dest[4], dest[5] = 0, 0
-	} else {
-		dest[4] = uintptr(unsafe.Pointer(&v.area[0]))
-		dest[5] = uintptr(len(v.area))
+	if v.nsp.Any() {
+		if words := v.nsp.GetBitmap().WordsCovering(v.length); len(words) > 0 {
+			nv.Nulls, nv.NullBits = words, v.length
+		}
 	}
-	return keepAlive
+	return nv
 }
 
 // hasBackingStorage reports whether v holds any data, area or bitmap storage.

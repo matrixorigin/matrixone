@@ -1,0 +1,90 @@
+-- GRAPH_TABLE queries over property graphs stored in the catalog. Every graph
+-- result is followed by the hand-written SQL it must equal.
+drop database if exists pgq_query;
+create database pgq_query;
+use pgq_query;
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+insert into employee values
+    (1, 'Robin', 6), (2, 'Alice', 1), (3, 'Alice', 1),
+    (4, 'Alice', NULL), (5, 'Alice', 99), (6, 'Dana', 7),
+    (7, 'Lee', NULL), (8, 'Alice', 9), (9, 'Kim', 10),
+    (10, 'Pat', 99), (11, 'Sol', 11);
+create property graph org_graph
+    vertex tables (employee as people key (id) label person properties (id, name))
+    edge tables (employee as reports key (id)
+        source key (id) references people (id)
+        destination key (manager_id) references people (id)
+        label reports_to no properties);
+
+-- one hop: one row per matching walk, NULL and dangling endpoints match nothing
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name;
+select m.name as manager_name from employee e join employee m on m.id = e.manager_id where e.name = 'Alice' order by manager_name;
+
+-- two and three hops
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m1 is person)-[is reports_to]->(m2 is person) columns (m2.name as manager_name)) order by manager_name;
+select m2.name as manager_name from employee e join employee m1 on m1.id = e.manager_id join employee m2 on m2.id = m1.manager_id where e.name = 'Alice' order by manager_name;
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m1 is person)-[is reports_to]->(m2 is person)-[is reports_to]->(m3 is person) columns (m3.name as manager_name)) order by manager_name;
+
+-- incoming and either-direction edges, a self-loop
+select * from graph_table(org_graph match (m is person where m.name = 'Robin')<-[is reports_to]-(e is person) columns (e.id as id, e.name as name)) order by id;
+select * from graph_table(org_graph match (a is person where a.name = 'Sol')-[is reports_to]-(b is person) columns (a.name as a_name, b.name as b_name));
+select * from graph_table(org_graph match (a is person where a.id = 6)-[is reports_to]-(b is person) columns (b.name as name)) order by name;
+
+-- a repeated variable is one element
+select * from graph_table(org_graph match (a is person)-[is reports_to]->(a) columns (a.name as name));
+
+-- graph-level WHERE, expressions, aggregates and an alias with outer SQL
+select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) where e.name <> m.name and m.id < 7 columns (concat(e.name, ' -> ', m.name) as edge)) order by edge;
+select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (count(*) as edges, count(distinct m.id) as managers));
+select g.manager_name, count(*) as reports from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (m.name as manager_name)) g group by g.manager_name order by reports desc, g.manager_name;
+select e.id, g.manager_name from employee e left join graph_table(org_graph match (x is person)-[is reports_to]->(m is person) columns (x.id as id, m.name as manager_name)) g on g.id = e.id where e.id <= 5 order by e.id;
+
+-- several labels and tables
+create table company (id bigint primary key, name varchar(32));
+create table owns (id bigint primary key, owner bigint, owned bigint);
+insert into company values (10, 'Acme'), (11, 'Globex');
+insert into owns values (1, 2, 10), (2, 3, 10), (3, 6, 11), (4, 99, 11);
+create property graph ownership
+    vertex tables (
+        employee as person key (id) label party properties (name) label human properties (id, name),
+        company as company key (id) label party properties (name) label firm properties (name))
+    edge tables (owns as owns key (id)
+        source key (owner) references person (id)
+        destination key (owned) references company (id)
+        label owns no properties);
+select * from graph_table(ownership match (v is firm) columns (v.name as name)) order by name;
+select * from graph_table(ownership match (v is party) columns (count(*) as parties));
+select * from graph_table(ownership match (p is human)-[is owns]->(c is firm|party) columns (p.name as owner, c.name as owned)) order by owner, owned;
+select * from graph_table(ownership match (c is firm)<-[is owns]-(p is human) where c.name = 'Acme' columns (p.id as id)) order by id;
+
+-- prepared statements and views
+prepare managers from 'select * from graph_table(org_graph match (e is person where e.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name';
+set @who = 'Alice';
+execute managers using @who;
+set @who = 'Robin';
+execute managers using @who;
+deallocate prepare managers;
+create view managers as select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (e.id as id, m.name as manager_name));
+select * from managers where id < 4 order by id;
+
+-- constructs outside the supported subset are rejected by name
+select * from graph_table(org_graph match (a is person)-[is reports_to]->{2}(b is person) columns (b.name as name));
+select * from graph_table(org_graph match (a is person)->(b is person) columns (b.name as name));
+select * from graph_table(org_graph match (a is person), (b is person) columns (b.name as name));
+select * from graph_table(org_graph match (a is person)-[is nosuch]->(b is person) columns (b.name as name));
+select * from graph_table(org_graph match (a is person) columns (a.nosuch as x));
+select * from graph_table(nosuch match (a is person) columns (a.name as name));
+select * from graph_table(employee match (a is person) columns (a.name as name));
+
+-- a query follows the graph and its tables
+alter table employee rename column name to full_name;
+select * from graph_table(org_graph match (a is person where a.id = 1) columns (a.name as name));
+alter table employee rename column full_name to name;
+select * from graph_table(org_graph match (a is person where a.id = 1) columns (a.name as name));
+update employee set manager_id = 7 where id = 2;
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name;
+drop property graph org_graph;
+select * from graph_table(org_graph match (a is person) columns (a.name as name));
+select * from managers;
+
+drop database pgq_query;

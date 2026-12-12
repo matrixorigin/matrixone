@@ -176,6 +176,107 @@ func TestLocalDomainConcurrentSources(t *testing.T) {
 	require.Zero(t, g.Snapshot().Used)
 }
 
+// Sources add their keys at the same time, under the read lock: no key is
+// lost, and the observed count is exact. A Close racing the adds frees the
+// filter only once no add is running.
+func TestLocalDomainConcurrentSourcesDistinctKeys(t *testing.T) {
+	proc, g := localDomainTestProcess(t, 16<<20)
+	const sources, batches, perBatch = 8, 4, 500
+	d, peak := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+	t.Cleanup(d.Close)
+	vecs := make([][]*vector.Vector, sources)
+	for id := range vecs {
+		for b := range batches {
+			keys := make([]int64, perBatch)
+			for i := range keys {
+				keys[i] = int64(((id*batches+b)*perBatch + i) * 7)
+			}
+			vec := testutil.MakeInt64Vector(keys, nil, proc.Mp())
+			t.Cleanup(func() { vec.Free(proc.Mp()) })
+			vecs[id] = append(vecs[id], vec)
+		}
+	}
+	// The reservation covers a scratch for each source that adds at the same
+	// time, beside the filter and the stripe locks; one source needs neither.
+	filter, ok := bloomfilter.BlockedFilterBytes(sources * batches * perBatch)
+	require.True(t, ok)
+	const probe = LocalDomainBatchRows*9 + 256
+	require.Equal(t, filter+probe+sources*(128+bloomfilter.BlockedFilterScratchBytes)+bloomfilter.BlockedFilterLocksBytes, peak)
+	_, single := NewLocalDomain(types.T_int64, sources*batches*perBatch, 1, 1, 100_000_000)
+	require.Equal(t, filter+probe+128, single)
+	var wg sync.WaitGroup
+	failed := make([]error, sources)
+	for id := range sources {
+		wg.Go(func() {
+			p, err := d.Begin(proc, id, sources)
+			for _, vec := range vecs[id] {
+				if err == nil {
+					err = p.AddVector(proc.Ctx, vec, perBatch)
+				}
+			}
+			if err == nil {
+				p.Complete(false)
+			}
+			failed[id] = err
+		})
+	}
+	wg.Wait()
+	for _, err := range failed {
+		require.NoError(t, err)
+	}
+	require.Equal(t, peak, g.Snapshot().Used, "the sources' scratch is reserved while they add")
+	bloom, empty, err := d.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+	for id := range vecs {
+		for _, vec := range vecs[id] {
+			mask := make([]uint8, perBatch)
+			require.True(t, bloom.TestFixedVectorInto(vec, mask))
+			for _, found := range mask {
+				require.Equal(t, uint8(1), found, "no key is lost")
+			}
+		}
+	}
+	rows, _, _ := d.Stats()
+	require.Equal(t, int64(sources*batches*perBatch), rows)
+	d.Close()
+	require.Zero(t, g.Snapshot().Used)
+
+	// A budget one byte short of the peak, scratch included, refuses the
+	// domain; the peak itself admits it.
+	for _, short := range []uint64{1, 0} {
+		tightProc, tight := localDomainTestProcess(t, peak-short)
+		bounded, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+		t.Cleanup(bounded.Close)
+		_, err := bounded.Begin(tightProc, 0, sources)
+		require.NoError(t, err)
+		require.Equal(t, short != 0, bounded.AdmissionRefused())
+		require.Equal(t, short == 0, bounded.Enabled())
+		if short == 0 {
+			require.Equal(t, peak, tight.Snapshot().Used)
+		}
+	}
+
+	racing, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+	t.Cleanup(racing.Close)
+	for id := range sources {
+		wg.Go(func() {
+			p, err := racing.Begin(proc, id, sources)
+			if err != nil {
+				return
+			}
+			for _, vec := range vecs[id] {
+				if p.AddVector(proc.Ctx, vec, perBatch) != nil {
+					return
+				}
+			}
+		})
+	}
+	racing.Close()
+	wg.Wait()
+	require.Zero(t, g.Snapshot().Used)
+}
+
 func TestLocalDomainCompletedCardinalityAdmission(t *testing.T) {
 	proc, _ := localDomainTestProcess(t, 16<<20)
 	// The estimate fails the 10% ratio. Actual completed keys may still qualify.

@@ -107,45 +107,128 @@ func TestCompactTupleLookupScratchAndOffsets(t *testing.T) {
 	}
 }
 
+// Two Rune1 columns (TPC-H Q1's flag columns) take the one-pass tuple route,
+// with the codes and IDs of the per-column route.
+func TestCompactRuneTupleLookup(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+	vecs := []*vector.Vector{vector.NewVec(types.T_rune1.ToType(), mp), vector.NewVec(types.T_rune1.ToType(), mp)}
+	for col, values := range [][]rune{
+		{'x', 'A', types.RuneFill, 0, 254, 'A'},
+		{'x', 'B', types.RuneFill, 0, 253, 'B'},
+	} {
+		vec := vecs[col]
+		t.Cleanup(func() { vec.Free(mp) })
+		for _, value := range values {
+			require.NoError(t, vector.AppendFixed(vec, types.Rune1{value}, false, mp))
+		}
+	}
+	set := func(col, row int, value rune) {
+		vector.MustFixedColNoTypeCheck[types.Rune1](vecs[col])[row] = types.Rune1{value}
+	}
+	ctr := container{mp: mp}
+	ctr.hr.mp = mp
+	ctr.hr.compactRows = 2 * hashmap.UnitLimit
+	t.Cleanup(ctr.hr.Free0)
+	_, hit, err := ctr.previewCompactGroups(vecs, 1, 5)
+	require.NoError(t, err)
+	require.False(t, hit)
+	require.True(t, ctr.hr.compact.eligible)
+	// '' is code 0 and code point c is c + 1, as for CHAR(1).
+	require.Equal(t, []uint32{66*257 + 67, 0, 1*257 + 1, 255*257 + 254, 66*257 + 67}, ctr.hr.compact.codes[:5])
+	ctr.hr.publishCompactGroups([]uint64{11, 22, 33, 44, 11})
+	preview, hit, err := ctr.previewCompactGroups(vecs, 1, 5)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.True(t, preview.existingOnly)
+	require.Equal(t, []uint64{11, 22, 33, 44, 11}, preview.values)
+
+	// A first-row miss still computes every code of the chunk.
+	set(0, 1, 'C')
+	_, hit, err = ctr.previewCompactGroups(vecs, 1, 5)
+	require.NoError(t, err)
+	require.False(t, hit)
+	require.True(t, ctr.hr.compact.eligible)
+	require.Equal(t, []uint32{68*257 + 67, 0, 1*257 + 1, 255*257 + 254, 66*257 + 67}, ctr.hr.compact.codes[:5])
+	ctr.hr.publishCompactGroups([]uint64{55, 22, 33, 44, 11})
+
+	// A code point without a compact code, in either column and in any row,
+	// rejects the chunk and publishes nothing.
+	for col := range vecs {
+		for _, value := range []rune{255, 0x4e2d} {
+			old := vector.MustFixedColNoTypeCheck[types.Rune1](vecs[col])[3]
+			set(col, 3, value)
+			_, hit, err = ctr.previewCompactGroups(vecs, 1, 5)
+			require.NoError(t, err)
+			require.False(t, hit)
+			require.False(t, ctr.hr.compact.eligible)
+			ctr.hr.publishCompactGroups([]uint64{99, 99, 99, 99, 99})
+			vector.MustFixedColNoTypeCheck[types.Rune1](vecs[col])[3] = old
+		}
+	}
+	preview, hit, err = ctr.previewCompactGroups(vecs, 1, 5)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Equal(t, []uint64{55, 22, 33, 44, 11}, preview.values)
+	// Single rows take the per-column route to the same IDs.
+	for i, id := range []uint64{55, 22, 33, 44, 11} {
+		preview, hit, err = ctr.previewCompactGroups(vecs, i+1, 1)
+		require.NoError(t, err)
+		require.True(t, hit)
+		require.Equal(t, []uint64{id}, preview.values)
+	}
+}
+
 func BenchmarkCompactGroupLookup(b *testing.B) {
-	for _, columns := range []int{1, 2} {
-		for _, rows := range []int{1, 31, hashmap.UnitLimit} {
-			for _, shape := range []string{"hit", "miss", "unsupported"} {
-				b.Run(fmt.Sprintf("columns=%d/rows=%d/%s", columns, rows, shape), func(b *testing.B) {
-					mp := mpool.MustNewZero()
-					b.Cleanup(func() { require.Zero(b, mp.CurrNB()) })
-					vecs := make([]*vector.Vector, columns)
-					for col := range vecs {
-						vec := vector.NewVec(types.New(types.T_char, 1, 0), mp)
-						vecs[col] = vec
-						b.Cleanup(func() { vec.Free(mp) })
-						for row := 0; row < rows; row++ {
-							require.NoError(b, vector.AppendBytes(vec, []byte{byte('A' + (row+col)%4)}, false, mp))
+	for _, oid := range []types.T{types.T_char, types.T_rune1} {
+		for _, columns := range []int{1, 2} {
+			for _, rows := range []int{1, 31, hashmap.UnitLimit} {
+				for _, shape := range []string{"hit", "miss", "unsupported"} {
+					b.Run(fmt.Sprintf("%s/columns=%d/rows=%d/%s", oid, columns, rows, shape), func(b *testing.B) {
+						mp := mpool.MustNewZero()
+						b.Cleanup(func() { require.Zero(b, mp.CurrNB()) })
+						vecs := make([]*vector.Vector, columns)
+						for col := range vecs {
+							vec := vector.NewVec(types.New(oid, 1, 0), mp)
+							vecs[col] = vec
+							b.Cleanup(func() { vec.Free(mp) })
+							for row := 0; row < rows; row++ {
+								c := byte('A' + (row+col)%4)
+								if oid == types.T_rune1 {
+									require.NoError(b, vector.AppendFixed(vec, types.Rune1{rune(c)}, false, mp))
+								} else {
+									require.NoError(b, vector.AppendBytes(vec, []byte{c}, false, mp))
+								}
+							}
 						}
-					}
-					ctr := container{mp: mp}
-					ctr.hr.mp = mp
-					ctr.hr.compactRows = 2 * hashmap.UnitLimit
-					b.Cleanup(ctr.hr.Free0)
-					_, _, err := ctr.previewCompactGroups(vecs, 0, rows)
-					require.NoError(b, err)
-					for code := range ctr.hr.compact.ids {
-						ctr.hr.compact.ids[code] = uint64(code + 1)
-					}
-					if shape == "miss" {
-						clear(ctr.hr.compact.ids)
-					} else if shape == "unsupported" {
-						require.NoError(b, vector.SetBytesAt(vecs[columns-1], rows-1, []byte("AB"), mp))
-					}
-					b.ReportAllocs()
-					b.ResetTimer()
-					for i := 0; i < b.N; i++ {
-						_, hit, err := ctr.previewCompactGroups(vecs, 0, rows)
-						if hit != (shape == "hit") || err != nil {
-							b.Fatal(hit, err)
+						ctr := container{mp: mp}
+						ctr.hr.mp = mp
+						ctr.hr.compactRows = 2 * hashmap.UnitLimit
+						b.Cleanup(ctr.hr.Free0)
+						_, _, err := ctr.previewCompactGroups(vecs, 0, rows)
+						require.NoError(b, err)
+						for code := range ctr.hr.compact.ids {
+							ctr.hr.compact.ids[code] = uint64(code + 1)
 						}
-					}
-				})
+						if shape == "miss" {
+							clear(ctr.hr.compact.ids)
+						} else if shape == "unsupported" {
+							if oid == types.T_rune1 {
+								vector.MustFixedColNoTypeCheck[types.Rune1](vecs[columns-1])[rows-1] = types.Rune1{0x4e2d}
+							} else {
+								require.NoError(b, vector.SetBytesAt(vecs[columns-1], rows-1, []byte("AB"), mp))
+							}
+						}
+						b.ReportAllocs()
+						b.ResetTimer()
+						for i := 0; i < b.N; i++ {
+							_, hit, err := ctr.previewCompactGroups(vecs, 0, rows)
+							if hit != (shape == "hit") || err != nil {
+								b.Fatal(hit, err)
+							}
+						}
+					})
+				}
 			}
 		}
 	}

@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/chaos"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/xcall"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -157,6 +158,9 @@ type Config struct {
 
 	// Malloc default config
 	Malloc malloc.Config `toml:"malloc"`
+
+	// XCall locates the XCall SDK, see docs/sql/xcall-sdk.md.
+	XCall xcall.Config `toml:"xcall"`
 }
 
 // NewConfig return Config with default values.

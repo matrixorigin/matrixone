@@ -110,19 +110,12 @@ func refreshBeforeRelease(admission MemoryAdmission) {
 }
 
 // cbitmapBuildPeakUpperBound covers the largest dense representation the
-// router may select. Serialization writes directly into the final Go payload,
-// so the peak is one live C object plus that payload, with no intermediate C
-// serialization buffer.
+// router may select: Build writes the bits straight into the tagged Go
+// payload, so the peak is that payload alone.
 func cbitmapBuildPeakUpperBound(maxBits uint64) int64 {
-	const cbitmapObjectBytes = uint64(3 * 8)
+	const tagAndHeaderBytes = uint64(1 + cbitmapHeaderBytes)
 	bitmapBytes := ((maxBits + 63) / 64) * 8
-	// While serializing, the live C object and the final tagged Go payload
-	// coexist. There is no intermediate C serialization buffer.
-	const serializedHeaderBytes = uint64(2 * 8)
-	return int64(
-		cbitmapObjectBytes + bitmapBytes +
-			1 + serializedHeaderBytes + bitmapBytes,
-	)
+	return int64(tagAndHeaderBytes + bitmapBytes)
 }
 
 func sorted64BuildPeakUpperBound(v *vector.Vector) (int64, bool) {
@@ -170,7 +163,7 @@ func buildAllocationBytes(v *vector.Vector) (int64, bool) {
 	if !ok || cBytes > (math.MaxInt64-1)/2 {
 		return 0, false
 	}
-	// The live C bloom and the final tagged Go payload coexist during marshal.
+	// The live native bloom and the final tagged Go payload coexist during marshal.
 	return cBytes*2 + 1, true
 }
 
@@ -187,24 +180,23 @@ func reconstructAllocationBytes(tag byte, payload []byte) (int64, bool) {
 		}
 		return int64(len(payload)), true
 	case TagCbitmap:
-		// The wire payload remains reachable through FilterHint while the
-		// reconstructed C object is live. The C object has one additional
-		// uint64 header word: payload + (payload + 8).
-		if uint64(len(payload)) > uint64((math.MaxInt64-8)/2) {
+		// The wire payload remains reachable through FilterHint while its
+		// native copy (the same layout and size) is live.
+		if uint64(len(payload)) > uint64(math.MaxInt64/2) {
 			return 0, false
 		}
-		return int64(len(payload))*2 + 8, true
+		return int64(len(payload)) * 2, true
 	case TagBloom:
-		// Unmarshal copies the complete wire payload into C-owned memory while
+		// Unmarshal copies the complete wire payload into native memory while
 		// the transported bytes remain live in FilterHint.
 		if uint64(len(payload)) > uint64(math.MaxInt64/2) {
 			return 0, false
 		}
 		return int64(len(payload)) * 2, true
 	case TagCRoaring:
-		// Compatibility only: new producers emit Sorted64. CRoaring's public API
-		// does not expose exact allocator usage, so reserve a deliberately broad
-		// expansion bound that includes the retained wire payload for
+		// Compatibility only: new producers emit Sorted64. The decoded roaring64
+		// bitmap's allocator usage is not exposed, so reserve a deliberately
+		// broad expansion bound that includes the retained wire payload for
 		// mixed-version clusters. This path disappears once all senders use
 		// TagSorted64.
 		const expansion = int64(32)
