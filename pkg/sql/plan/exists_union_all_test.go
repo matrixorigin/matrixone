@@ -32,6 +32,7 @@ func TestExistentialKeysThroughUnionAll(t *testing.T) {
 		{"three branches", "n_regionkey as k from tpch.nation union all select n_nationkey", "n_nationkey", true},
 		{"fallible first of three", "1 / n_regionkey as k from tpch.nation union all select n_nationkey", "n_nationkey", false},
 		{"fallible middle of three", "n_regionkey as k from tpch.nation union all select 1 / n_nationkey", "n_nationkey", false},
+		{"distinct union in a branch", "n_regionkey as k from tpch.nation union select n_nationkey", "n_nationkey", false},
 		{"fallible in a nested right branch", "n_regionkey as k", "k from (select n_regionkey as k from tpch.nation union all select 1 / n_nationkey from tpch.nation) v union all select n_nationkey", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
