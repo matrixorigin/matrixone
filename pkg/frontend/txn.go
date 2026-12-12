@@ -175,6 +175,8 @@ type TxnHandler struct {
 	storage engine.Engine
 
 	txnOp TxnOperator
+	// Declared access mode, independent of writes already in the workspace.
+	txnReadOnly bool
 
 	//connCtx is the ancestor of the txnCtx.
 	//it is initialized at the TxnHandler object created and
@@ -254,6 +256,7 @@ func (th *TxnHandler) GetTxnCtx() context.Context {
 // since they are session-level settings that should persist across transactions.
 func (th *TxnHandler) invalidateTxnUnsafe() {
 	th.txnOp = nil
+	th.txnReadOnly = false
 	// Preserve SERVER_STATUS_AUTOCOMMIT flag, only clear SERVER_STATUS_IN_TRANS
 	clearBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))
 	// Preserve autocommit option bits (OPTION_AUTOCOMMIT or OPTION_NOT_AUTOCOMMIT), only clear OPTION_BEGIN
@@ -285,10 +288,12 @@ func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 	// check BEGIN stmt
 	if execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe() {
 		//commit existed txn anyway
+		readOnly := resolveTxnReadOnlyAccessMode(execCtx.ses, execCtx.stmt)
 		err = th.createUnsafe(execCtx)
 		if err != nil {
 			return err
 		}
+		th.txnReadOnly = readOnly
 		resetBits(&th.serverStatus, defaultServerStatus)
 		resetBits(&th.optionBits, defaultOptionBits)
 		setBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))

@@ -1,0 +1,16 @@
+drop table if exists txn_ro;
+create table txn_ro (id int primary key);
+insert into txn_ro values (1);
+prepare ro_ins from 'insert into txn_ro values (2)';
+start transaction read only;
+insert into txn_ro values (3);
+execute ro_ins;
+truncate table txn_ro;
+select id from txn_ro;
+rollback;
+start transaction read write;
+execute ro_ins;
+commit;
+select id from txn_ro order by id;
+deallocate prepare ro_ins;
+drop table txn_ro;

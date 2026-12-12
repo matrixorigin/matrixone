@@ -5172,6 +5172,12 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			drop table test1;    <- has active transaction, error
 			                     <- has active transaction
 		*/
+		// Admit each client statement before opening a workspace. A rejected
+		// write must not roll back the previous statement in an explicit txn.
+		if err = enforceReadOnlyTxnAccessMode(ses, execCtx, currentInput, stmt); err != nil {
+			logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
+			return err
+		}
 		if ses.GetTxnHandler().InActiveTxn() {
 			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, stmt)
 			if err != nil {

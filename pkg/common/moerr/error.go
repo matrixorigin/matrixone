@@ -291,6 +291,8 @@ const (
 	ErrSyncProtectionInvalid    uint16 = 20647
 	ErrSyncProtectionExpired    uint16 = 20648
 
+	ErrCantExecuteInReadOnlyTransaction uint16 = 20649
+
 	// Group 7: lock service
 	// ErrDeadLockDetected lockservice has detected a deadlock and should abort the transaction if it receives this error
 	ErrDeadLockDetected uint16 = 20701
@@ -548,6 +550,11 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrAllCNServersBusy:     {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "all CN servers are busy, possibly due to too many active transactions"},
 
 	// Group 6: txn
+	ErrCantExecuteInReadOnlyTransaction: {
+		ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION,
+		[]string{"25006"},
+		"Cannot execute statement in a READ ONLY transaction.",
+	},
 	ErrTxnClosed:                  {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "the transaction %s has been committed or aborted"},
 	ErrTxnWriteConflict:           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "txn write conflict %s"},
 	ErrMissingTxn:                 {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "missing txn"},
@@ -1671,6 +1678,10 @@ func NewAppendableObjectNotFound(ctx context.Context) *Error {
 
 func NewAppendableBlockNotFound(ctx context.Context) *Error {
 	return newError(ctx, ErrAppendableBlockNotFound)
+}
+
+func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
+	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
 }
 
 func NewTxnNeedRetry(ctx context.Context) *Error {
