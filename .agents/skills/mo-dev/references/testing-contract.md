@@ -1,18 +1,9 @@
 # MatrixOne UT And BVT Contract
 
-Use this contract when production behavior changes, when adding or changing a
-unit/BVT case, or when optimizing test duration or flakiness. Tests are a
-behavioral specification and a delivery boundary, not a line-coverage quota.
-
-- **UT purpose:** prove an internal invariant, ownership boundary, state
-  transition, or narrow package contract quickly and deterministically.
-- **BVT purpose:** prove the externally visible SQL/protocol contract through a
-  real service with the smallest sufficient schema and data.
-
-Neither layer is a load, stability, soak, benchmark, or big-data suite. Route a
-claim that fundamentally depends on scale or elapsed time to the appropriate
-performance/stability/big-data harness, while keeping a small functional UT/BVT
-for the contract that can be proved without scale.
+Use a focused unit test for an internal invariant, ownership or state
+transition. Use BVT for observable SQL or protocol behavior on a real
+service. Keep both small. Put load, soak, scale and performance claims
+in the appropriate dedicated suite.
 
 ## 1. Start With A Validation Map
 
@@ -26,15 +17,13 @@ prove it:
 | Protocol or client-visible behavior | required for encoding/state logic | required through the real frontend/client | compatibility test when applicable |
 | Multi-CN routing, persistence, restart, upgrade, or distributed lifecycle | focused component tests | required on the relevant topology | restart/upgrade/chaos suite when BVT cannot prove it |
 
-For a production bug, preserve the smallest pre-fix reproduction when practical
-and derive nearby controls from the violated invariant. Read
-[counterexample-testing.md](counterexample-testing.md) when the bug involves
-planner, explain, rewrite, or scenario-overfit risk.
+For a production bug, keep the smallest practical pre-fix reproduction
+and derive controls from the violated invariant. Record why BVT does
+not apply when omitting it. Avoid repeating internal permutations in BVT.
 
-Do not add a BVT case merely to repeat internal permutations already proved by
-UT. Conversely, an internal UT is not sufficient proof for a changed public SQL
-contract. When BVT is not applicable to externally visible-looking work, record
-the concrete boundary that makes it unnecessary.
+Follow the [BVT guide](bvt.md) when the table requires BVT or the
+change affects a BVT case, result, fixture or runner. Otherwise skip it.
+Skip the unit-test section for BVT-only work.
 
 ## 2. Cost And Controllability Gate
 
@@ -186,117 +175,14 @@ transition directly. A seed cannot reproduce goroutine scheduling.
 
 ### UT execution evidence
 
-- Use the change map and package-scope rules in
-  [validation-evidence.md](validation-evidence.md#2-assign-risk-per-closure-not-per-pr).
-  Derive owning packages from the final diff. Verify [execution of the affected
-  cases](validation-evidence.md#go-test-execution), including subtests.
-  Choose a timeout appropriate to the work.
-- Apply the adaptive focused race protocol and its conditional owning-package
-  run from [race-validation.md](race-validation.md) when shared state,
-  concurrency, lifecycle, or timing can fail.
-- Use `.agents/skills/mo-dev/scripts/mo-cgo-test` for CGo-direct or transitive
-  packages. Do not substitute a successful build for a linked test binary.
-- Evidence must include the real exit status and remain semantically valid for
-  the code/oracle/fixture/mode/dependency/topology it proves. Unrelated docs,
-  PR metadata, or packages do not force a rerun; ambiguity does.
+Derive owning packages from the final diff and
+[scope checks by risk](validation-evidence.md#2-assign-risk-per-closure-not-per-pr).
+Verify the [actual cases and mode](validation-evidence.md#go-test-execution)
+with a timeout appropriate to the work. Apply [race validation](race-validation.md)
+for concurrency or timing risks. Use the [`mo-cgo-test` wrapper](cgo-build-test.md)
+for direct or transitive CGo dependencies. A build alone cannot prove execution.
 
-## 4. BVT Applicability And Reuse Gate
-
-BVT lives under `test/distributed/cases/` and proves behavior through the real
-SQL/frontend path with mo-tester. Before adding a file or statements:
-
-1. Search existing cases by SQL surface, function/operator name, catalog table,
-   error code, issue number, and neighboring feature directory. Inspect both
-   case and result; filename matches alone do not prove coverage.
-2. Write a small coverage table: existing scenario/oracle, new semantic cell,
-   and whether the fixture/topology is identical.
-3. Prefer extending or consolidating an existing coherent case when it uses the
-   same topology, account/role, database/schema, data shape, and lifecycle and
-   the new statements add a distinct oracle. Reuse one setup and one teardown.
-4. Create a separate case when isolation, topology, credentials, global config,
-   restart boundary, resource service, or destructive lifecycle differs. A new
-   file must be independently runnable; files must never depend on lexical
-   execution order or residue from another file.
-5. Do not grow a catch-all script. A consolidated file must still have named
-   comments/sections for each invariant and local setup only for genuinely
-   shared state. Split it when understanding or failure localization would
-   require replaying unrelated behavior.
-
-For existing low-quality, duplicate, or non-orthogonal BVT, consolidate it at
-the common fixture/contract boundary. Before deleting statements or files, map
-every old positive, negative, boundary, privilege/session, metadata, and error
-oracle to the retained case. Similar SQL text or a smaller file count is not
-coverage equivalence. Measure the exact cases before and after when performance
-is the purpose. When a new or moved case materially changes a BVT group, include
-the group wall-time delta and keep the two CI groups balanced; do not compensate
-for a slow case by weakening its oracle or hiding it in another directory.
-
-## 5. BVT Case Quality
-
-- Make the file self-contained. Use collision-resistant feature-specific names,
-  clean possible residue at entry, and remove created databases, accounts,
-  roles, stages, snapshots/PITRs, publications, files, sessions, and global
-  settings at exit. Restore pre-existing global values rather than assigning an
-  arbitrary default.
-- Keep setup proportional. Reuse a database/account and seed data across related
-  scenarios in one file; do not recreate a heavy fixture for every lightweight
-  assertion. Use the minimum rows that distinguish the public outcomes; move
-  volume-, duration-, or throughput-dependent coverage to its owning suite.
-- Cover observable success plus the relevant rejection/boundary path. For
-  transactions or privileges, assert from the affected second session/account,
-  not only from the creator.
-- Make output deterministic with explicit predicates and `ORDER BY` when order
-  is the contract. Use `@sortkey` only when order is intentionally irrelevant,
-  `@ignore` only for truly unstable columns, and `@regex` only for the stable
-  part of an error/value. These tags must not hide a behavior the case claims to
-  verify.
-- Synchronize multi-session cases with `@wait` or an observable database
-  condition, never a small sleep. When a public dynamic variable/configuration
-  exposes the boundary directly, set it to the smallest useful value and restore
-  its prior value. Close or finish every transaction/session on success and
-  expected-error paths.
-- A new expected behavior must not be placed under `@skip` or `@bvt:issue`.
-  Existing skips require a live issue and an explicit reason; removing a skip
-  requires running the formerly skipped statements.
-- Generate `.result` only as a draft. Review every changed row and column
-  metadata, then run normal comparison mode. Never accept `genrs` output merely
-  because it was generated by the current binary.
-- Follow `test/distributed/cases/README.md` for active mo-tester tags; do not add
-  deprecated tags to new cases.
-
-## 6. BVT Execution Evidence
-
-Use a test-owned instance and workspace. Do not kill a process or delete
-`mo-data` unless its ownership and exact path are known.
-
-1. Start from a clean instance for a suite that observes global catalog state.
-   Bound the wait for SQL readiness **and** `ISCP-Task Start` from the current
-   instance in `mo-service.log`. SQL alone can succeed before query-service
-   registration. Fail setup if readiness is missing.
-2. Run the exact changed case in normal comparison mode, using the same flags
-   and resources as the active CI path (normally mo-tester `-n -g -o -p`, plus
-   `-s` when the case needs resources). Prove the report names the intended file
-   and capture its real exit code.
-3. Assert teardown postconditions for created global/catalog resources, then run
-   the exact case a second time against the same instance. Entry-time `DROP IF
-   EXISTS` improves recovery but can mask a failed prior teardown, so repetition
-   alone is not cleanup proof. If the contract intentionally restarts the
-   service or mutates unrecoverable global state, use a fresh test-owned instance
-   for the second run and record why same-instance repetition is invalid.
-4. Run the owning directory/group when shared setup, result conventions,
-   mo-tester tags, resources, or suite configuration changed. Run both standalone
-   and compose/multi-CN only when the behavior or changed harness crosses that
-   topology boundary; state the topology decision.
-5. Inspect the mo-tester report and `mo-service.log`. If the instance was
-   dirty or unready, repeat on a clean, ready instance. For order-dependent
-   failures compare the failing sequence with the isolated case. Trace who
-   owns the leftover state before blaming setup, teardown or production code.
-
-For a BVT-only edit, validate the case/result pair and its real execution; an
-unrelated Go package run does not fill that gate. For production changes, BVT is
-additional to the derived UT/build/vet matrix, not a substitute.
-
-## 7. Required Handoff Record
+## Required Handoff Record
 
 Report, using the compact evidence format from
 [validation-evidence.md](validation-evidence.md):

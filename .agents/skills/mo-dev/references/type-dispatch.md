@@ -64,9 +64,11 @@ branch once into separate loops, don't test on every row.
 
 ## Checks
 
-- `TestTypeSwitchFamilies` and `pkg/container/types/testdata/README.md`: a switch
-  that names some members of a family must name all of them, or exactly one
-  subfamily. `typeswitch_baseline.txt` may only shrink.
+- For a new `types.T` constant, a switch change or a `TestTypeSwitchFamilies`
+  failure, follow the [family checks](../../../../pkg/container/types/testdata/README.md).
+  Handle a whole family or subfamily, or document a deliberate exception
+  with `// typeswitch:partial <reason>`. Regenerate `typeswitch_baseline.txt`
+  only to remove fixed or tagged entries. Verify that the diff only deletes lines.
 - When the test reports a missing member at a general switch outside
   `types`/`vector`, the fix is to remove that switch and route through the
   shared operation, not to add the member.
