@@ -152,7 +152,11 @@ func (exec *groupAggExec) BatchFill(offset int, groups []uint64, vectors []*vect
 	if exec.IsDistinct() {
 		return exec.batchFillArgs(offset, groups, vectors, true)
 	}
-	return exec.step(offset, groups, vectors)
+	// step, by hand: the group operator calls this once per 256 rows or
+	// fewer, so a call frame shows.
+	err := exec.def.Step(&exec.states, offset, groups, vectors)
+	exec.compactGroups(groups)
+	return err
 }
 
 // BatchFillCounted implements RowCountFiller.
@@ -220,11 +224,15 @@ func (exec *groupAggExec) BatchMerge(next AggFuncExec, offset int, groups []uint
 }
 
 // compactGroups compacts the varlena state of the chunks groups touch when
-// replaced values have left more stale bytes than live ones.
+// replaced values have left more stale bytes than live ones. It inlines to
+// a length test when the state is fixed width.
 func (exec *groupAggExec) compactGroups(groups []uint64) {
-	if len(exec.varlena) == 0 {
-		return
+	if len(exec.varlena) != 0 {
+		exec.compactTouched(groups)
 	}
+}
+
+func (exec *groupAggExec) compactTouched(groups []uint64) {
 	last := -1
 	for _, g := range groups {
 		if g == GroupNotMatched {
@@ -618,9 +626,21 @@ func (exec *groupAggExec) windowPrefixState() *aggExec {
 }
 
 func (exec *groupAggExec) PreflightBatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if len(exec.varlena) == 0 || exec.IsDistinct() {
+	if exec.IsDistinct() {
 		return exec.aggExec.PreflightBatchFill(offset, groups, vectors)
 	}
+	if len(exec.varlena) == 0 {
+		// Fixed-width state reserves nothing: aggExec's check, without its
+		// call.
+		if exec.allocation != nil && len(groups) > hashmap.UnitLimit {
+			return mpool.ErrAllocationAccountInvalid
+		}
+		return nil
+	}
+	return exec.preflightVarlenaFill(offset, groups, vectors)
+}
+
+func (exec *groupAggExec) preflightVarlenaFill(offset int, groups []uint64, vectors []*vector.Vector) error {
 	if exec.allocation == nil {
 		return nil
 	}
