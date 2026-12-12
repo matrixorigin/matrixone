@@ -740,8 +740,9 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 	return buildShowMetadataQuery(ctx, sql, sub, stmt.Where, stmt.Like, "Name", false)
 }
 
-// showMetadataRewrite identifies the generated base by AST identity. User
-// expressions are attached only to the outer SELECT, never to this base.
+// showMetadataRewrite marks a SELECT generated for SHOW. Only SHOW TABLES
+// and SHOW TABLE STATUS identify a base whose scans need special visibility.
+// User predicates belong to the outer SELECT, never to that base.
 type showMetadataRewrite struct {
 	base   *tree.Select
 	source *tree.AliasedTableExpr
@@ -795,6 +796,10 @@ func buildShowMetadataQuery(ctx CompilerContext, sql string, sub *SubscriptionMe
 			return nil, moerr.NewInternalError(ctx.GetContext(), "SHOW metadata rewrite missing source scan")
 		}
 	}
+	return scope.build(ctx, stmt)
+}
+
+func (scope *showMetadataRewrite) build(ctx CompilerContext, stmt *tree.Select) (*Plan, error) {
 	return buildSelectWithMetadata(plan.Query_SELECT, ctx, stmt, false, false, true, nil, nil, scope)
 }
 
@@ -1284,18 +1289,10 @@ func getRewriteSQLStmt(ctx CompilerContext, sql string) (tree.Statement, error) 
 }
 
 func getReturnDdlBySelectStmt(ctx CompilerContext, stmt tree.Statement,
-	ddlType plan.DataDefinition_DdlType) (*Plan, error) {
-	queryPlan, err := BuildPlan(ctx, stmt, false)
-	if err != nil {
-		return nil, err
+	_ plan.DataDefinition_DdlType) (*Plan, error) {
+	sel, ok := stmt.(*tree.Select)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx.GetContext(), "SHOW rewrite requires a SELECT")
 	}
-	return queryPlan, nil
-	// return &Plan{
-	// 	Plan: &plan.Plan_Ddl{
-	// 		Ddl: &plan.DataDefinition{
-	// 			DdlType: ddlType,
-	// 			Query:   queryPlan.GetQuery(),
-	// 		},
-	// 	},
-	// }, nil
+	return (&showMetadataRewrite{}).build(ctx, sel)
 }

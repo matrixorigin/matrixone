@@ -273,6 +273,36 @@ func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predi
 	return true
 }
 
+// CanBatchProbeFilter accepts only probe-local, repeatable predicates.
+// A parameter conversion may fail, so evaluate only after the first hit.
+func CanBatchProbeFilter(expr *plan.Expr) bool {
+	if HasColExpr(expr, -1) != 0 {
+		return false
+	}
+	if correlatedSetExpressionSafe(expr) {
+		return true
+	}
+	f := expr.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 {
+		return false
+	}
+	if op := f.Func.ObjName; op != "=" && op != "<=>" && !isNonEqComparison(op) {
+		return false
+	}
+	for _, arg := range f.Args {
+		if paginationExpressionSafeWithLiteralCasts(arg, true) {
+			continue
+		}
+		for arg.GetF().GetFunc().GetObjName() == "cast" && len(arg.GetF().Args) == 2 {
+			arg = arg.GetF().Args[0]
+		}
+		if arg.GetP() == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func HasColExpr(expr *plan.Expr, pos int32) int32 {
 	if !collectSingleInput(expr, &pos) {
 		return -1
@@ -707,6 +737,35 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32)
 
 		vertex.node = builder.qry.Nodes[nodeID]
 	}
+}
+
+// coversUniqueKey requires every part of a declared key to be fixed by
+// ordinary equality. NULL-safe comparisons do not prove nullable uniqueness.
+func coversUniqueKey(table *plan.TableDef, fixed func(int32) bool) bool {
+	covered := func(names []string) bool {
+		for _, name := range names {
+			pos, ok := table.Name2ColIndex[catalog.ResolveAlias(name)]
+			if !ok || !fixed(pos) {
+				return false
+			}
+		}
+		return len(names) > 0
+	}
+	if pk := table.Pkey; pk != nil {
+		names := pk.Names
+		if len(names) == 0 && pk.PkeyColName != "" {
+			names = []string{pk.PkeyColName}
+		}
+		if covered(names) {
+			return true
+		}
+	}
+	for _, idx := range table.Indexes {
+		if idx.Unique && covered(idx.Parts) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsAllPKs(cols []int32, tableDef *plan.TableDef) bool {

@@ -190,6 +190,38 @@ create table scalar_aux(id int);
 insert into scalar_o values (0),(2),(3),(4),(null);
 insert into scalar_i values (1,7,'one'),(2,7,'one'),(3,8,'two');
 insert into scalar_aux values (3),(3),(6);
+-- EXISTS needs a row without consuming the scalar, even with a sort.
+select exists(select (select e from scalar_i where k<o.id) from scalar_o o where o.id=3 order by o.id) as hit;
+select exists(select (select v from scalar_i where k<o.id) from scalar_o o where o.id=9) as hit;
+-- A selected multi-row scalar must still fail.
+select o.id,case when o.id=0 then (select e from scalar_i where k<o.id) else 'other' end as label,coalesce(o.id,(select v from scalar_i where k<o.id)) as n from scalar_o o where o.id=3 limit 1;
+select case when o.id=3 then (select e from scalar_i where k<o.id) else 'other' end as label from scalar_o o where o.id=3;
+-- A composed guard still controls cardinality. A skipped later guard must not even cast.
+select case when o.id+1=0 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 42 end as n from scalar_o o where o.id=3 or o.id is null;
+select case when o.id+1=4 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 42 end as n from scalar_o o where o.id=3 or o.id is null;
+select case when o.id=3 then 42 when cast(if(o.id=3,'bad','2') as signed)=0 then (select v from scalar_i i where i.k<coalesce(o.id,3)) else 43 end as n from scalar_o o where o.id=3 or o.id is null order by n;
+-- A volatile guard cannot be copied into a join or silently dropped.
+select case when rand()>2 then (select v from scalar_i i where i.k<o.id) else 42 end as n from scalar_o o where o.id=3;
+-- Reuse one plan across a demanded value, a cardinality error and a NULL condition.
+prepare p from 'select o.id,case when o.id=? then (select e from scalar_i i where i.k<o.id) else ''other'' end as label from scalar_o o where o.id in (2,3) order by o.id';
+set @branch=2;
+execute p using @branch;
+set @branch=3;
+execute p using @branch;
+set @branch=null;
+execute p using @branch;
+deallocate prepare p;
+-- The intermediate table has duplicate matches. Preserve every outer row exactly once.
+select o.id from scalar_o o where exists (select 1 from scalar_i x where x.k=1 and exists (select 1 from scalar_aux a where a.id=3 and exists ((select y.e from scalar_i y where y.k=o.id and y.e=x.e) union all (select z.e from scalar_i z where z.k=o.id and z.e=x.e and z.k<0)))) order by o.id;
+-- NULL in the membership list must not admit a nonmatching row.
+select o.id,(select min(i.v) from scalar_i i where i.k<o.id) as v from scalar_o o join scalar_aux a on true where o.id in (0,3,null) and a.id=3 order by o.id;
+-- Keep fallible values behind the same demand boundary as cardinality.
+create table fallible(k int, s varchar(12), v decimal(38,0));
+insert into fallible values (1,'bad',99999999999999999999999999999999999999),(2,'bad',99999999999999999999999999999999999999);
+select if(o.id=0,(select cast(s as signed) from fallible where k=1 and k<o.id),42) as n from scalar_o o where o.id=3;
+select if(o.id=3,(select cast(s as signed) from fallible where k=1 and k<o.id),42) as n from scalar_o o where o.id=3;
+select case when o.id=0 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
+select case when o.id=3 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
 select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
 select (select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v from scalar_o o where o.id=4;
 select a.id,coalesce((select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id),-1) as v from scalar_aux a left join scalar_o o on a.id=o.id order by a.id;

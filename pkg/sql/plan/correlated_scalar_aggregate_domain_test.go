@@ -107,3 +107,23 @@ func TestCorrelatedScalarAggregateDomainInFilter(t *testing.T) {
 		  and (select count(*) from tpch.region x where x.r_regionkey<n.n_nationkey)>0`)
 	require.NoError(t, err)
 }
+
+func TestScalarHavingLookupDoesNotCopyOuterInput(t *testing.T) {
+	logical, err := runOneStmt(NewMockOptimizer(true), t, `
+		select n.n_regionkey,
+		       if(n.n_regionkey>0, (select max(r.r_regionkey) from tpch.region r
+		           where r.r_regionkey=n.n_regionkey having max(r.r_regionkey)>0), 42),
+		       (select count(*) from tpch.region r
+		           where r.r_regionkey=n.n_regionkey having count(*)=0)
+		from tpch.nation n group by n.n_regionkey`)
+	require.NoError(t, err)
+	query := logical.GetQuery()
+	outerScans := 0
+	for id := range reachablePlanNodes(query) {
+		node := query.Nodes[id]
+		if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef.GetName() == "nation" {
+			outerScans++
+		}
+	}
+	require.Equal(t, 1, outerScans)
+}
