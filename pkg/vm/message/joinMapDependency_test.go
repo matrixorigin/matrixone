@@ -343,3 +343,44 @@ func TestFinalizeRuntimeFilterOnBuildErrorPasses(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int32(RuntimeFilter_PASS), rt.Typ)
 }
+
+func TestJoinMapCleanupCannotReplacePrimaryFailure(t *testing.T) {
+	for _, primary := range []error{
+		errors.New("spill read failed"),
+		fmt.Errorf("reading spill: %w", moerr.NewOOM(context.Background())),
+		context.Canceled,
+		stopShapeError{stopped: true},
+		moerr.NewTxnNeedRetryNoCtx(),
+	} {
+		t.Run(primary.Error(), func(t *testing.T) {
+			cleanup := moerr.NewDeadLockDetectedNoCtx()
+			want := NewJoinMapBuildError(primary).AsMoErr()
+			cause := moerr.JoinWithCleanup(primary, cleanup)
+			for _, wrap := range []func(error) error{
+				func(err error) error { return err },
+				func(err error) error { return fmt.Errorf("build spill: %w", err) },
+				func(err error) error { return cleanupMarkedBuildError{err} },
+			} {
+				build := NewJoinMapBuildError(wrap(cause))
+				got := build.AsMoErr()
+				if want.ErrorCode() == moerr.ErrQueryInterrupted {
+					require.True(t, build.IsPipelineFailure(), "cleanup failure must not become successful retirement")
+				}
+				require.Equal(t, want.ErrorCode(), got.ErrorCode(), "cleanup must not supply the execution error code")
+				require.Equal(t, want.MySQLCode(), got.MySQLCode())
+				require.Equal(t, want.SqlState(), got.SqlState())
+				require.Contains(t, got.Error(), want.Error())
+				require.Contains(t, got.Error(), cleanup.Error())
+			}
+			marked := NewJoinMapBuildError(cleanupMarkedBuildError{cause})
+			require.True(t, marked.IsPipelineFailure())
+		})
+	}
+}
+
+type cleanupMarkedBuildError struct{ cause error }
+
+func (e cleanupMarkedBuildError) Error() string               { return e.cause.Error() }
+func (e cleanupMarkedBuildError) Unwrap() error               { return e.cause }
+func (e cleanupMarkedBuildError) IsPipelineFailure() bool     { return true }
+func (e cleanupMarkedBuildError) PipelineFailureCause() error { return e.cause }

@@ -16,6 +16,7 @@ package hashbuild
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -183,7 +184,7 @@ type spillFileEntry struct {
 	writeCache     spillio.SequentialWriteCache
 }
 
-func (b *spillFileBundle) release() {
+func (b *spillFileBundle) release() (err error) {
 	if b == nil {
 		return
 	}
@@ -201,19 +202,29 @@ func (b *spillFileBundle) release() {
 			continue
 		}
 		if entry.file != nil {
-			_ = entry.file.Close()
+			err = moerr.JoinWithCleanup(err, entry.file.Close())
 		}
-		if entry.fs != nil && entry.name != "" {
-			_ = entry.fs.RemoveFile(context.Background(), entry.name)
+		var removeErr error
+		if entry.created && entry.fs != nil && entry.name != "" {
+			removeErr = entry.fs.RemoveFile(context.Background(), entry.name)
+			if errors.Is(removeErr, os.ErrNotExist) || moerr.IsMoErrCode(removeErr, moerr.ErrFileNotFound) {
+				removeErr = nil
+			}
 		}
 		if entry.fdToken != nil {
 			entry.fdToken.Release()
 		}
 		if entry.diskToken != nil {
-			entry.diskToken.Release()
+			if removeErr == nil {
+				entry.diskToken.Release()
+			} else {
+				entry.diskToken.Abandon()
+			}
 		}
 		entry.cacheToken.Release()
+		err = moerr.JoinWithCleanup(err, removeErr)
 	}
+	return err
 }
 
 func (b *spillFileBundle) openFile(
@@ -258,7 +269,7 @@ func (b *spillFileBundle) openFile(
 	}
 	if err != nil {
 		if file != nil {
-			_ = file.Close()
+			err = moerr.JoinWithCleanup(err, file.Close())
 		}
 		token.Release()
 		return nil, err
@@ -425,7 +436,7 @@ func (b *spillFileBundle) accountedFiles(
 			return nil, err
 		}
 		if err := validateSpillFileSize(file, entry.bytes); err != nil {
-			_ = file.Close()
+			err = moerr.JoinWithCleanup(err, file.Close())
 			fdToken.Release()
 			return nil, err
 		}
@@ -451,9 +462,13 @@ func (b *spillFileBundle) accountedFiles(
 			},
 			e.rows,
 			e.bytes,
-			func() {
+			func(removed bool) {
 				if e.diskToken != nil {
-					e.diskToken.Release()
+					if removed {
+						e.diskToken.Release()
+					} else {
+						e.diskToken.Abandon()
+					}
 					e.diskToken = nil
 				}
 			},
@@ -789,6 +804,9 @@ func NewArgument() *HashBuild {
 
 func (hashBuild *HashBuild) Release() {
 	if hashBuild != nil {
+		// The spill bundle is self-contained; pool reset must not erase its
+		// destruction owner even when normal Free was bypassed by an error.
+		_ = hashBuild.cleanupSpillFiles()
 		reuse.Free[HashBuild](hashBuild, nil)
 	}
 }
@@ -822,7 +840,7 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 	// Only clean up build files when the join map was NOT successfully sent.
 	// When mapSucceed=true, hashjoin owns the files and deletes them after reading.
 	if !mapSucceed {
-		hashBuild.cleanupSpillFiles(proc)
+		_ = hashBuild.cleanupSpillFiles()
 	}
 	hashBuild.ctr.spillFS = nil
 	hashBuild.ctr.state = BuildHashMap
@@ -861,7 +879,7 @@ func (hashBuild *HashBuild) Free(proc *process.Process, pipelineFailed bool, err
 	}
 	hashBuild.completeLocalDomain(true)
 	hashBuild.LocalDomain = nil
-	hashBuild.cleanupSpillFiles(proc)
+	_ = hashBuild.cleanupSpillFiles()
 	hashBuild.ctr.spillFS = nil
 	hashBuild.ctr.hashmapBuilder.Free(proc)
 	hashBuild.ctr.freeSpillExprExecs()
@@ -935,13 +953,15 @@ func (hashBuild *HashBuild) publishBuildError(proc *process.Process, err error) 
 	return true
 }
 
-func (hashBuild *HashBuild) cleanupSpillFiles(proc *process.Process) {
+func (hashBuild *HashBuild) cleanupSpillFiles() error {
 	// Release physical descriptors before their FD tokens, then remove durable
 	// names and return disk ownership.
 	if hashBuild.ctr.spillBundle != nil {
-		hashBuild.ctr.spillBundle.release()
+		err := hashBuild.ctr.spillBundle.release()
 		hashBuild.ctr.spillBundle = nil
+		return err
 	}
+	return nil
 }
 
 // CleanCopiedBatchAt releases one retained build batch after it has been

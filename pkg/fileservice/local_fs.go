@@ -68,6 +68,7 @@ type LocalFS struct {
 	// framing), matching the S3 (disk-backed) on-disk format. Selected by the
 	// DISK-V2 backend.
 	noChecksum bool
+	spillRoot  spillRootHolder
 
 	// dropPageCacheOnRead, when true, advises the kernel (fadvise DONTNEED) to
 	// drop the page cache of every byte range served by Read/ReadCache/NewReader.
@@ -1522,6 +1523,7 @@ func (l *LocalFS) IndexFileCache() *IndexFileCache {
 }
 
 func (l *LocalFS) Close(ctx context.Context) {
+	l.spillRoot.close()
 	l.closeCaches.Do(func() {
 		caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
 		caches.close(ctx)
@@ -1601,5 +1603,5 @@ func (l *LocalFS) RemoveFile(ctx context.Context, filePath string) error {
 }
 
 func (l *LocalFS) CreateAndRemoveFile(ctx context.Context, filePath string) (*os.File, error) {
-	return createAndRemoveMutableLocalFile(ctx, l.name, filePath, l.toNativeFilePath, unlinkLocalFile)
+	return createAndRemoveMutableLocalFile(ctx, l.name, filePath, l.toNativeFilePath, unlinkAnonymousLocalFile)
 }
