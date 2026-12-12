@@ -145,6 +145,16 @@ func ConstructCreateTableSQLForReleasedV1DumpHash(tableDef *plan.TableDef) (stri
 	return constructCreateTableSQLForDumpHash(tableDef, true)
 }
 
+// ConstructCreateTableSQLForReleasedDumpShow reconstructs the historical
+// SHOW declaration used to verify a released archive's composite key schema.
+func ConstructCreateTableSQLForReleasedDumpShow(tableDef *plan.TableDef) (string, error) {
+	var replay string
+	display, _, err := constructCreateTableSQL(
+		nil, tableDef, nil, false, nil, true, nil, false, "", &replay, nil, nil,
+	)
+	return display, err
+}
+
 func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, releasedV1Fingerprint bool) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
 		nil, tableDef, nil, false, nil, true, nil, true, true, false, releasedV1Fingerprint, "", nil, nil, nil,
@@ -319,7 +329,8 @@ func constructCreateTableSQLWithCommentFormat(
 		} else if col.Typ.AutoIncr {
 			buf.WriteString(" NOT NULL AUTO_INCREMENT")
 		} else {
-			renderTimestampPrecision := !legacyDumpDefaults && replayOut == nil && col.Typ.Id == int32(types.T_timestamp) && col.Typ.Scale > 0
+			// Archive and ALTER COPY replay verify the stored origins directly.
+			renderPublicDefault := !legacyDumpDefaults && replayOut == nil
 			if !col.Default.NullAbility {
 				buf.WriteString(" NOT NULL")
 			}
@@ -336,8 +347,8 @@ func constructCreateTableSQLWithCommentFormat(
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
-				if renderTimestampPrecision {
-					defaultSQL = formatImplicitTimestampPrecision(defaultSQL, col.Default.Expr, col.Typ.Scale)
+				if renderPublicDefault && (col.Typ.Id == int32(types.T_timestamp) || col.Typ.Id == int32(types.T_datetime)) {
+					defaultSQL = formatTemporalDefaultForReplay(defaultSQL, col.Default.Expr, col.Typ)
 				}
 				if legacyDumpDefaults {
 					defaultSQL = formatTableDumpHashDefault(col.Default.OriginString, col.Default.Expr)
@@ -352,7 +363,7 @@ func constructCreateTableSQLWithCommentFormat(
 
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil {
 				onUpdateSQL := col.OnUpdate.OriginString
-				if renderTimestampPrecision {
+				if renderPublicDefault && col.Typ.Id == int32(types.T_timestamp) && col.Typ.Scale > 0 {
 					onUpdateSQL = formatImplicitTimestampPrecision(onUpdateSQL, col.OnUpdate.Expr, col.Typ.Scale)
 				}
 				buf.WriteString(" ON UPDATE " + onUpdateSQL)
@@ -2116,13 +2127,7 @@ func formatTableDumpHashDefault(origin string, expr *plan.Expr) string {
 	return formatStr(origin)
 }
 
-// The legacy implicit TIMESTAMP builder stores CURRENT_TIMESTAMP() as the
-// origin of both clauses, but binds the column scale as an argument. Recover
-// that precision for executable CREATE SQL without changing catalog origins.
-func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int32) string {
-	if origin != "CURRENT_TIMESTAMP()" {
-		return origin
-	}
+func temporalDefaultSource(expr *plan.Expr) *plan.Function {
 	fn := expr.GetF()
 	switch fn.GetFunc().GetObjName() {
 	case "cast", "cast_strict":
@@ -2130,10 +2135,36 @@ func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int3
 			fn = fn.Args[0].GetF()
 		}
 	}
+	return fn
+}
+
+// The legacy implicit TIMESTAMP builder stores CURRENT_TIMESTAMP() as the
+// origin of both clauses, but binds the column scale as an argument. Recover
+// that precision for executable CREATE SQL without changing catalog origins.
+func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int32) string {
+	if origin != "CURRENT_TIMESTAMP()" {
+		return origin
+	}
+	fn := temporalDefaultSource(expr)
 	if fn.GetFunc().GetObjName() == "current_timestamp" && len(fn.Args) == 1 {
 		if boundScale, ok := temporalFunctionFSPFromPlanExpr(fn.Args[0]); ok && boundScale == scale {
 			return fmt.Sprintf("CURRENT_TIMESTAMP(%d)", boundScale)
 		}
+	}
+	return origin
+}
+
+func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Type) string {
+	if strings.HasPrefix(origin, "(") {
+		return origin
+	}
+	if typ.Id == int32(types.T_timestamp) && typ.Scale > 0 {
+		origin = formatImplicitTimestampPrecision(origin, expr, typ.Scale)
+	}
+	// Use the existing expression DEFAULT syntax so the function keeps its
+	// stored precision and the normal assignment cast still owns rounding.
+	if scale, ok := currentTimestampDefaultFSP(temporalDefaultSource(expr)); ok && scale != typ.Scale {
+		return "(" + origin + ")"
 	}
 	return origin
 }

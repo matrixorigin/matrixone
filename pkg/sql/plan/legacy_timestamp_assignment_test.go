@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -228,6 +229,70 @@ func TestLegacyImplicitTimestampCreateTableSQLReplay(t *testing.T) {
 				}
 			}
 			require.True(t, proto.Equal(source, &stored), "rendering must preserve catalog origins and bindings")
+		})
+	}
+}
+
+func TestLegacyExplicitTemporalDefaultCreateTableSQLReplay(t *testing.T) {
+	for _, tc := range []struct {
+		colType string
+		origin  string
+		wrap    bool
+	}{
+		{"timestamp(3)", "CURRENT_TIMESTAMP(6)", true},
+		{"timestamp(6)", "LOCALTIME(3)", true},
+		{"timestamp(3)", "CURRENT_TIMESTAMP", true},
+		{"timestamp", "LOCALTIMESTAMP(3)", true},
+		{"datetime(3)", "NOW(6)", true},
+		{"datetime(6)", "LOCALTIMESTAMP(3)", true},
+		{"datetime(3)", "LOCALTIME()", true},
+		{"datetime(3)", "NOW(3)", false},
+		{"timestamp(3)", "(CURRENT_TIMESTAMP(6))", false},
+		{"timestamp(3)", "(CAST(CURRENT_TIMESTAMP(6) AS DATETIME(3)))", false},
+	} {
+		t.Run(tc.colType+"/"+tc.origin, func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			proc.GetSessionInfo().TimeZone = time.UTC
+			mock := NewMockOptimizer(false, proc)
+			build := func(ddl string) (*planpb.TableDef, error) {
+				stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
+				if err != nil {
+					return nil, err
+				}
+				return p.GetDdl().GetCreateTable().TableDef, nil
+			}
+			ddl := fmt.Sprintf("CREATE TABLE legacy_default (id INT PRIMARY KEY, v %s DEFAULT %s)", tc.colType, tc.origin)
+			ctx := mock.ctxt.GetContext()
+			mock.ctxt.SetContext(WithTableDumpSchemaReplay(ctx, nil))
+			source, err := build(ddl)
+			require.NoError(t, err)
+			mock.ctxt.SetContext(ctx)
+
+			stored := source.Cols[1].Default
+			wantOrigin := stored.OriginString
+			if tc.wrap {
+				_, err := build(ddl)
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidDefault), "got %v", err)
+				wantOrigin = "(" + wantOrigin + ")"
+			}
+			showSQL, stmt, _, _, err := ConstructCreateTableSQLWithDependencies(&mock.ctxt, source, nil)
+			require.NoError(t, err)
+			defer stmt.Free()
+			cdcSQL, _, err := ConstructCreateTableSQL(nil, source, nil, true, nil)
+			require.NoError(t, err)
+
+			for _, sql := range []string{showSQL, cdcSQL} {
+				replayed, err := build(sql)
+				require.NoError(t, err, sql)
+				got := replayed.Cols[1]
+				require.Equal(t, source.Cols[1].Typ, got.Typ)
+				require.Equal(t, wantOrigin, got.Default.OriginString)
+				require.True(t, proto.Equal(stored.Expr, got.Default.Expr), "changed bound default for %s", sql)
+			}
 		})
 	}
 }

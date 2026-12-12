@@ -1273,16 +1273,8 @@ func buildDefaultExprWithColumnsForceDomain(
 		_, archiveReplay := TableDumpSchemaReplay(bindCtx)
 		if purpose == defaultExprForDDL && !archiveReplay && !isExpressionDefault &&
 			(typ.Id == int32(types.T_timestamp) || typ.Id == int32(types.T_datetime)) {
-			id, _ := function.DecodeOverloadID(defaultFunc.Func.Obj)
-			if id == function.CURRENT_TIMESTAMP || id == function.LOCALTIME {
-				var scale int32
-				knownScale := len(defaultFunc.Args) == 0
-				if len(defaultFunc.Args) == 1 {
-					scale, knownScale = temporalFunctionFSPFromPlanExpr(defaultFunc.Args[0])
-				}
-				if knownScale && scale != typ.Scale {
-					return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
-				}
+			if scale, ok := currentTimestampDefaultFSP(defaultFunc); ok && scale != typ.Scale {
+				return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
 			}
 		}
 		if int(typ.Id) != int(types.T_uuid) && defaultFunc.Func.ObjName == "uuid" && !isExpressionDefault {
@@ -1421,6 +1413,22 @@ func buildDefaultExprWithColumnsForceDomain(
 		Expr:         newExpr,
 		OriginString: originString,
 	}, nil
+}
+
+func currentTimestampDefaultFSP(fn *plan.Function) (int32, bool) {
+	if fn.GetFunc() == nil {
+		return 0, false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	if id == function.CURRENT_TIMESTAMP || id == function.LOCALTIME {
+		switch len(fn.Args) {
+		case 0:
+			return 0, true
+		case 1:
+			return temporalFunctionFSPFromPlanExpr(fn.Args[0])
+		}
+	}
+	return 0, false
 }
 
 // Admission must precede catalog publication: older VALUE_SCAN consumers cannot
