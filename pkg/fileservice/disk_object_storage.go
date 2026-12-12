@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -187,9 +188,13 @@ func (d *diskObjectStorage) Read(ctx context.Context, key string, min *int64, ma
 	if min != nil {
 		pos, err := f.Seek(*min, io.SeekStart)
 		if err != nil {
-			return nil, err
-		}
-		if pos != *min {
+			// Some filesystems reject very large seek offsets even when the
+			// requested position is known to lie beyond a regular file's EOF.
+			if !errors.Is(err, syscall.EINVAL) || !diskFileAtEOF(f, *min) {
+				return nil, err
+			}
+			reader = strings.NewReader("")
+		} else if pos != *min {
 			return nil, moerr.NewEmptyRangeNoCtx(key)
 		}
 	}
@@ -214,13 +219,40 @@ func (d *diskObjectStorage) Read(ctx context.Context, key string, min *int64, ma
 		adviseLength = *max - adviseOffset
 	}
 
-	return &readCloser{
-		r: reader,
-		closeFunc: func() error {
-			fadviseDontNeed(f, adviseOffset, adviseLength)
-			return f.Close()
-		},
-	}, nil
+	return &diskObjectReader{reader: reader, file: f, offset: adviseOffset, length: adviseLength}, nil
+}
+
+// diskFileAtEOF uses the opened file, not its path, which may have been replaced.
+func diskFileAtEOF(f *os.File, offset int64) bool {
+	if offset < 0 {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && info.Mode().IsRegular() && offset >= info.Size()
+}
+
+type diskObjectReader struct {
+	reader io.Reader
+	file   *os.File
+	offset int64
+	length int64
+}
+
+func (r *diskObjectReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n == 0 && errors.Is(err, syscall.EINVAL) {
+		// Some filesystems allow a seek beyond EOF but reject the subsequent
+		// read. Only convert that error when the open file proves it is EOF.
+		if pos, seekErr := r.file.Seek(0, io.SeekCurrent); seekErr == nil && diskFileAtEOF(r.file, pos) {
+			return 0, io.EOF
+		}
+	}
+	return n, err
+}
+
+func (r *diskObjectReader) Close() error {
+	fadviseDontNeed(r.file, r.offset, r.length)
+	return r.file.Close()
 }
 
 func (d *diskObjectStorage) Stat(ctx context.Context, key string) (size int64, err error) {

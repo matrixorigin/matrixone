@@ -15,18 +15,17 @@
 package fileservice
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"io"
 	"iter"
+	"math"
 	"os"
 	pathpkg "path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -35,9 +34,6 @@ import (
 type LocalETLFS struct {
 	name     string
 	rootPath string
-
-	sync.RWMutex
-	dirFiles map[string]*os.File
 }
 
 var _ FileService = new(LocalETLFS)
@@ -82,7 +78,6 @@ func NewLocalETLFS(name string, rootPath string) (*LocalETLFS, error) {
 	return &LocalETLFS{
 		name:     name,
 		rootPath: rootPath,
-		dirFiles: make(map[string]*os.File),
 	}, nil
 }
 
@@ -106,22 +101,9 @@ func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return moerr.NewFileAlreadyExistsNoCtx(path.File)
-	}
-
-	return l.write(ctx, vector)
-}
-
-func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
-	path, err := ParsePathAtService(vector.FilePath, l.name)
-	if err != nil {
+	if err := checkLocalFileAbsent(nativePath, path.File); err != nil {
 		return err
 	}
-	nativePath := l.toNativeFilePath(path.File)
 
 	// sort
 	slices.SortFunc(vector.Entries, func(a, b IOEntry) int {
@@ -145,12 +127,9 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		}
-	}()
+	var published bool
+	defer removeUnpublishedLocalFile(f.Name(), &published)
+	defer f.Close()
 
 	var buf []byte
 	put := ioBufferPool.Get(&buf)
@@ -175,23 +154,8 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 		return err
 	}
 
-	// ensure parent dir
-	parentDir, _ := filepath.Split(nativePath)
-	err = l.ensureDir(parentDir)
-	if err != nil {
-		return err
-	}
-
-	// move
-	if err := os.Rename(f.Name(), nativePath); err != nil {
-		return err
-	}
-
-	if err := l.syncDir(parentDir); err != nil {
-		return err
-	}
-
-	return nil
+	published, err = publishLocalFile(f.Name(), nativePath, path.File, false)
+	return err
 }
 
 func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
@@ -219,160 +183,69 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 		return err
 	}
 
-	for i, entry := range vector.Entries {
+	for i := range vector.Entries {
+		entry := &vector.Entries[i]
 		if entry.Size == 0 {
 			return moerr.NewEmptyRangeNoCtx(path.File)
 		}
-
 		if entry.done {
 			continue
 		}
-
-		if entry.WriterForRead != nil {
-			f, err := os.Open(nativePath)
-			if os.IsNotExist(err) {
-				return moerr.NewFileNotFoundNoCtx(path.File)
-			}
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			if entry.Offset > 0 {
-				if _, err := f.Seek(int64(entry.Offset), io.SeekStart); err != nil {
-					return err
-				}
-			}
-			r := (io.Reader)(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-
-			if entry.ToCacheData != nil {
-				r = io.TeeReader(r, entry.WriterForRead)
-				counter := new(atomic.Int64)
-				cr := &countingReader{
-					R: r,
-					C: counter,
-				}
-				cacheData, err := entry.ToCacheData(ctx, cr, nil, DefaultCacheDataAllocator())
-				if err != nil {
-					return err
-				}
-				if cacheData == nil {
-					panic("ToCacheData returns nil cache data")
-				}
-				vector.Entries[i].CachedData = cacheData
-				if entry.Size > 0 && counter.Load() != entry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-
-			} else {
-				var buf []byte
-				put := ioBufferPool.Get(&buf)
-				defer put.Put()
-				n, err := io.CopyBuffer(entry.WriterForRead, r, buf)
-				if err != nil {
-					return err
-				}
-				if entry.Size > 0 && n != int64(entry.Size) {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-			}
-
-		} else if entry.ReadCloserForRead != nil {
-			f, err := os.Open(nativePath)
-			if os.IsNotExist(err) {
-				return moerr.NewFileNotFoundNoCtx(path.File)
-			}
-			if err != nil {
-				return err
-			}
-			if entry.Offset > 0 {
-				if _, err := f.Seek(int64(entry.Offset), io.SeekStart); err != nil {
-					return err
-				}
-			}
-			r := (io.Reader)(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-			if entry.ToCacheData == nil {
-				*entry.ReadCloserForRead = &readCloser{
-					r:         r,
-					closeFunc: f.Close,
-				}
-			} else {
-				buf := new(bytes.Buffer)
-				*entry.ReadCloserForRead = &readCloser{
-					r: io.TeeReader(r, buf),
-					closeFunc: func() error {
-						defer f.Close()
-						cacheData, err := entry.ToCacheData(ctx, buf, buf.Bytes(), DefaultCacheDataAllocator())
-						if err != nil {
-							return err
-						}
-						if cacheData != nil {
-							panic("ToCacheData returns nil cache data")
-						}
-						vector.Entries[i].CachedData = cacheData
-						return nil
-					},
-				}
-			}
-
-		} else {
-			f, err := os.Open(nativePath)
-			if os.IsNotExist(err) {
-				return moerr.NewFileNotFoundNoCtx(path.File)
-			}
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-
-			if entry.Offset > 0 {
-				_, err = f.Seek(int64(entry.Offset), io.SeekStart)
-				if err != nil {
-					return err
-				}
-			}
-			r := (io.Reader)(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-
-			if entry.Size < 0 {
-				data, err := io.ReadAll(r)
-				if err != nil {
-					return err
-				}
-				entry.Data = data
-				entry.Size = int64(len(data))
-
-			} else {
-				if int64(len(entry.Data)) < entry.Size {
-					entry.Data = make([]byte, entry.Size)
-				}
-				n, err := io.ReadFull(r, entry.Data)
-				if err != nil {
-					return err
-				}
-				if int64(n) != entry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-			}
-
-			if err := entry.setCachedData(ctx, DefaultCacheDataAllocator()); err != nil {
-				return err
-			}
-
-			vector.Entries[i] = entry
+		if err := readLocalETLEntry(ctx, path.File, nativePath, entry); err != nil {
+			return err
 		}
-
 	}
-
 	return nil
+}
 
+// A synchronous read closes its descriptor here. A returned reader takes
+// ownership when it is the only stream destination.
+func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry) (err error) {
+	f, err := os.Open(nativePath)
+	if os.IsNotExist(err) {
+		return moerr.NewFileNotFoundNoCtx(path)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil || e.ReadCloserForRead == nil || e.WriterForRead != nil {
+			_ = f.Close()
+		}
+	}()
+
+	size := e.Size
+	if size < 0 {
+		size = math.MaxInt64
+	}
+	var r io.Reader = io.LimitReader(f, size)
+	if e.Offset > 0 {
+		r = io.NewSectionReader(f, e.Offset, size)
+	}
+	a := DefaultCacheDataAllocator()
+	if e.WriterForRead != nil {
+		return e.readToWriter(ctx, r, a, path)
+	}
+	if e.ReadCloserForRead != nil {
+		e.setReadCloser(ctx, &readCloser{r: r, closeFunc: f.Close}, a)
+		return nil
+	}
+	if e.Size < 0 {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		return e.readFromBytes(ctx, data, a)
+	}
+	if cap(e.Data) < int(e.Size) {
+		e.Data = make([]byte, e.Size)
+	} else {
+		e.Data = e.Data[:e.Size]
+	}
+	if _, err := io.ReadFull(r, e.Data); err != nil {
+		return err
+	}
+	return e.setCachedData(ctx, e.Data, a)
 }
 
 func (l *LocalETLFS) ReadCache(ctx context.Context, vector *IOVector) error {
@@ -478,47 +351,18 @@ func (l *LocalETLFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEnt
 }
 
 func (l *LocalETLFS) Delete(ctx context.Context, filePaths ...string) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
 	for _, filePath := range filePaths {
-		if err := l.deleteSingle(ctx, filePath); err != nil {
+		path, err := ParsePathAtService(filePath, l.name)
+		if err != nil {
+			return err
+		}
+		if err := removeLocalFile(l.toNativeFilePath(path.File)); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-func (l *LocalETLFS) deleteSingle(ctx context.Context, filePath string) error {
-	path, err := ParsePathAtService(filePath, l.name)
-	if err != nil {
-		return err
-	}
-	nativePath := l.toNativeFilePath(path.File)
-
-	_, err = os.Stat(nativePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// ignore not found error
-			return nil
-		}
-		return err
-	}
-
-	err = os.Remove(nativePath)
-	if err != nil {
-		return err
-	}
-
-	parentDir, _ := filepath.Split(nativePath)
-	err = l.syncDir(parentDir)
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 
@@ -571,11 +415,8 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return nil, moerr.NewFileAlreadyExistsNoCtx(path.File)
+	if err := checkLocalFileAbsent(nativePath, path.File); err != nil {
+		return nil, err
 	}
 
 	f, err := os.CreateTemp(
@@ -585,84 +426,18 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		}
-	}()
-
 	return &writeCloser{
 		w: f,
-		closeFunc: func() error {
-			// close
+		closeFunc: sync.OnceValue(func() error {
+			var published bool
+			defer removeUnpublishedLocalFile(f.Name(), &published)
 			if err := f.Close(); err != nil {
 				return err
 			}
-			// ensure parent dir
-			parentDir, _ := filepath.Split(nativePath)
-			if err := l.ensureDir(parentDir); err != nil {
-				return err
-			}
-			// move
-			if err := os.Rename(f.Name(), nativePath); err != nil {
-				return err
-			}
-			// sync parent dir
-			if err := l.syncDir(parentDir); err != nil {
-				return err
-			}
-			return nil
-		},
-	}, nil
-}
-
-func (l *LocalETLFS) ensureDir(nativePath string) error {
-	nativePath = filepath.Clean(nativePath)
-	if nativePath == "" {
-		return nil
-	}
-
-	// check existence by l.dirFiles
-	l.RLock()
-	_, ok := l.dirFiles[nativePath]
-	if ok {
-		// dir existed
-		l.RUnlock()
-		return nil
-	}
-	l.RUnlock()
-
-	// check existence by fstat
-	_, err := os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return nil
-	}
-
-	// ensure parent
-	parent, _ := filepath.Split(nativePath)
-	if parent != nativePath {
-		if err := l.ensureDir(parent); err != nil {
+			published, err := publishLocalFile(f.Name(), nativePath, path.File, false)
 			return err
-		}
-	}
-
-	// create
-	if err := os.Mkdir(nativePath, 0755); err != nil {
-		if os.IsExist(err) {
-			// existed
-			return nil
-		}
-		return err
-	}
-
-	// sync parent dir
-	if err := l.syncDir(parent); err != nil {
-		return err
-	}
-
-	return nil
+		}),
+	}, nil
 }
 
 func (l *LocalETLFS) toOSPath(filePath string) string {
@@ -670,25 +445,6 @@ func (l *LocalETLFS) toOSPath(filePath string) string {
 		return filePath
 	}
 	return strings.ReplaceAll(filePath, "/", osPathSeparatorStr)
-}
-
-func (l *LocalETLFS) syncDir(nativePath string) error {
-	l.Lock()
-	f, ok := l.dirFiles[nativePath]
-	if !ok {
-		var err error
-		f, err = os.Open(nativePath)
-		if err != nil {
-			l.Unlock()
-			return err
-		}
-		l.dirFiles[nativePath] = f
-	}
-	l.Unlock()
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (l *LocalETLFS) Cost() *CostAttr {
@@ -797,7 +553,7 @@ func (l *LocalETLFSMutator) Close() error {
 
 // open for read and write, raw os.File API.
 func (l *LocalETLFS) EnsureDir(ctx context.Context, filePath string) error {
-	return l.ensureDir(l.toNativeFilePath(filePath))
+	return ensureLocalDir(l.toNativeFilePath(filePath))
 }
 
 func (l *LocalETLFS) OpenFile(ctx context.Context, filePath string) (*os.File, error) {

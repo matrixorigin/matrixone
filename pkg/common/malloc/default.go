@@ -25,25 +25,42 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
-var defaultAllocator Allocator
+var defaultAllocator, cacheAllocator Allocator
 
 var setDefaultAllocatorOnce sync.Once
 
 func GetDefault(defaultConfig *Config) Allocator {
 	setDefaultAllocatorOnce.Do(func() {
-		defaultAllocator = newDefault(defaultConfig)
+		config := allocatorConfig(defaultConfig)
+		defaultAllocator = newConfiguredAllocator(config)
+		cacheAllocator = defaultAllocator
+		if runtime.GOOS == "linux" && (config.Allocator == nil || strings.EqualFold(*config.Allocator, "mmap")) {
+			cacheAllocator = mmapCacheAllocator{defaultAllocator}
+		}
 	})
 	return defaultAllocator
 }
 
-func newDefault(delta *Config) (allocator Allocator) {
+// NewCacheAllocator shares the default allocator's pools. With Linux mmap,
+// cache buffers retain only the pages that can be used by the caller.
+func NewCacheAllocator() Allocator {
+	GetDefault(nil)
+	return cacheAllocator
+}
 
-	// config
+func allocatorConfig(delta *Config) Config {
 	config := *defaultConfig.Load()
 	if delta != nil {
 		config = patchConfig(config, *delta)
 	}
+	return config
+}
 
+func newDefault(delta *Config) Allocator {
+	return newConfiguredAllocator(allocatorConfig(delta))
+}
+
+func newConfiguredAllocator(config Config) (allocator Allocator) {
 	// debug
 	if os.Getenv("MO_MALLOC_DEBUG") != "" {
 		config.CheckFraction = ptrTo(uint32(1))

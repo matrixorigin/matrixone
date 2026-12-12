@@ -17,9 +17,11 @@ package fileservice
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -27,6 +29,13 @@ import (
 
 type failingObjectReader struct {
 	err error
+}
+
+type dataAndInvalidReader struct{}
+
+func (dataAndInvalidReader) Read(p []byte) (int, error) {
+	p[0] = 'x'
+	return 1, syscall.EINVAL
 }
 
 func TestDiskObjectStorage(t *testing.T) {
@@ -60,6 +69,109 @@ func TestDiskObjectStorage(t *testing.T) {
 
 func (r failingObjectReader) Read([]byte) (int, error) {
 	return 0, r.err
+}
+
+func TestDiskObjectReaderInvalidReadAtEOF(t *testing.T) {
+	root := t.TempDir()
+	objectPath := filepath.Join(root, "object")
+	require.NoError(t, os.WriteFile(objectPath, []byte("abcd"), 0644))
+
+	for _, tc := range []struct {
+		name   string
+		offset int64
+		err    error
+		want   error
+	}{
+		{name: "at EOF", offset: 4, err: syscall.EINVAL, want: io.EOF},
+		{name: "past EOF", offset: 5, err: syscall.EINVAL, want: io.EOF},
+		{name: "inside file", offset: 3, err: syscall.EINVAL, want: syscall.EINVAL},
+		{name: "other error", offset: 5, err: syscall.EIO, want: syscall.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.Open(objectPath)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, f.Close()) })
+			_, err = f.Seek(tc.offset, io.SeekStart)
+			require.NoError(t, err)
+			reader := &diskObjectReader{reader: failingObjectReader{err: tc.err}, file: f}
+			n, err := reader.Read(make([]byte, 8))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
+
+	t.Run("opened file is replaced", func(t *testing.T) {
+		replacedPath := filepath.Join(t.TempDir(), "object")
+		require.NoError(t, os.WriteFile(replacedPath, []byte("abcd"), 0644))
+		f, err := os.Open(replacedPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, f.Close()) })
+		_, err = f.Seek(5, io.SeekStart)
+		require.NoError(t, err)
+		require.NoError(t, os.Rename(replacedPath, replacedPath+".old"))
+		require.NoError(t, os.WriteFile(replacedPath, []byte("replacement"), 0644))
+		reader := &diskObjectReader{reader: failingObjectReader{err: syscall.EINVAL}, file: f}
+		n, err := reader.Read(make([]byte, 8))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("position after previous read", func(t *testing.T) {
+		f, err := os.Open(objectPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, f.Close()) })
+		_, err = f.Seek(3, io.SeekStart)
+		require.NoError(t, err)
+		reader := &diskObjectReader{reader: io.MultiReader(f, failingObjectReader{err: syscall.EINVAL}), file: f}
+		buf := make([]byte, 1)
+		n, err := reader.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		require.Equal(t, byte('d'), buf[0])
+		n, err = reader.Read(buf)
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("closed file", func(t *testing.T) {
+		f, err := os.Open(objectPath)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		reader := &diskObjectReader{reader: failingObjectReader{err: syscall.EINVAL}, file: f}
+		n, err := reader.Read(make([]byte, 8))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, syscall.EINVAL)
+	})
+
+	t.Run("non-regular file", func(t *testing.T) {
+		f, err := os.Open(os.DevNull)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, f.Close()) })
+		info, err := f.Stat()
+		require.NoError(t, err)
+		require.False(t, info.Mode().IsRegular())
+		pos, err := f.Seek(0, io.SeekCurrent)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, pos, info.Size())
+		reader := &diskObjectReader{reader: failingObjectReader{err: syscall.EINVAL}, file: f}
+		n, err := reader.Read(make([]byte, 8))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, syscall.EINVAL)
+	})
+
+	t.Run("bytes with error", func(t *testing.T) {
+		f, err := os.Open(objectPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, f.Close()) })
+		_, err = f.Seek(5, io.SeekStart)
+		require.NoError(t, err)
+		reader := &diskObjectReader{reader: dataAndInvalidReader{}, file: f}
+		buf := make([]byte, 8)
+		n, err := reader.Read(buf)
+		require.Equal(t, 1, n)
+		require.Equal(t, byte('x'), buf[0])
+		require.ErrorIs(t, err, syscall.EINVAL)
+	})
 }
 
 func TestDiskObjectStorageWriteFailureRemovesTempFile(t *testing.T) {

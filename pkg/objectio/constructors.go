@@ -38,16 +38,15 @@ var eventVectorDestinationNotEmpty = logutil.Event{
 	Message: "ObjectIO destination vector must be readonly or empty",
 }
 
-type CacheConstructor = func(ctx context.Context, r io.Reader, buf []byte, allocator fileservice.CacheDataAllocator) (fscache.Data, error)
+type CacheConstructor = fileservice.CacheDataConstructor
 type CacheConstructorFactory = func(size int64, algo uint8) CacheConstructor
 
 func newColumnIOEntry(ext Extent, factory CacheConstructorFactory) fileservice.IOEntry {
 	return fileservice.IOEntry{
-		Offset:            int64(ext.Offset()),
-		Size:              int64(ext.Length()),
-		CachedDataSize:    int64(ext.OriginSize()),
-		ToCacheData:       factory(int64(ext.OriginSize()), ext.Alg()),
-		ValidateCacheData: validateVectorCacheData,
+		Offset:         int64(ext.Offset()),
+		Size:           int64(ext.Length()),
+		CachedDataSize: int64(ext.OriginSize()),
+		ToCacheData:    factory(int64(ext.OriginSize()), ext.Alg()),
 	}
 }
 
@@ -98,6 +97,40 @@ func (d *validatedVectorCacheData) Release() {
 	d.data.Release()
 }
 
+func (d *validatedVectorCacheData) CommitCacheReservation() {
+	if reserved, ok := d.data.(fscache.DataCacheReservation); ok {
+		reserved.CommitCacheReservation()
+	}
+}
+
+func (d *validatedVectorCacheData) CacheReservationPending() bool {
+	switch reserved := d.data.(type) {
+	case fscache.DataCachePendingReservation:
+		return reserved.CacheReservationPending()
+	case fscache.DataCacheReservation:
+		return true
+	}
+	return false
+}
+
+func (d *validatedVectorCacheData) CacheAdmissionAllowed(owner *fscache.DataOwner) bool {
+	if admission, ok := d.data.(fscache.DataCacheAdmission); ok {
+		return admission.CacheAdmissionAllowed(owner)
+	}
+	return true
+}
+
+func (d *validatedVectorCacheData) CacheDataOwner() *fscache.DataOwner {
+	if owned, ok := d.data.(fscache.DataOwnership); ok {
+		return owned.CacheDataOwner()
+	}
+	return nil
+}
+
+func (d *validatedVectorCacheData) RehomeCacheData(copyData func([]byte) fscache.Data) fscache.Data {
+	return &validatedVectorCacheData{data: copyData(d.data.Bytes())}
+}
+
 func (d *validatedVectorCacheData) validatedVectorSnapshot() []byte {
 	return bytes.Clone(d.data.Bytes())
 }
@@ -128,7 +161,10 @@ func vectorCacheDataBytes(data fscache.Data) (buf []byte, trusted bool) {
 
 // use this to replace all other constructors
 func constructorFactory(size int64, algo uint8) CacheConstructor {
-	return func(ctx context.Context, reader io.Reader, data []byte, allocator fileservice.CacheDataAllocator) (cacheData fscache.Data, err error) {
+	if algo == compress.None {
+		return fileservice.CacheOriginalData
+	}
+	return CacheConstructor{Format: "objectio/lz4", Decode: func(ctx context.Context, reader io.Reader, data []byte, allocator fileservice.CacheDataAllocator) (cacheData fscache.Data, err error) {
 		if len(data) == 0 {
 			data, err = io.ReadAll(reader)
 			if err != nil {
@@ -136,13 +172,6 @@ func constructorFactory(size int64, algo uint8) CacheConstructor {
 			}
 		}
 
-		// no compress
-		if algo == compress.None {
-			cacheData = allocator.CopyToCacheData(ctx, data)
-			return cacheData, nil
-		}
-
-		// lz4 compress
 		decompressedData := allocator.AllocateCacheDataWithHint(ctx, int(size), malloc.NoClear)
 		bs, err := compress.Decompress(data, decompressedData.Bytes(), compress.Lz4)
 		if err != nil {
@@ -151,7 +180,7 @@ func constructorFactory(size int64, algo uint8) CacheConstructor {
 		}
 		decompressedData = decompressedData.Slice(len(bs))
 		return decompressedData, nil
-	}
+	}}
 }
 
 // columnCacheConstructorFactory validates V2 column data once, after
@@ -161,13 +190,17 @@ func constructorFactory(size int64, algo uint8) CacheConstructor {
 // copying their payload would make the common empty-bitmap path O(bytes).
 func columnCacheConstructorFactory(size int64, algo uint8) CacheConstructor {
 	construct := constructorFactory(size, algo)
-	return func(
+	format := "objectio/column-lz4"
+	if algo == compress.None {
+		format = "objectio/column"
+	}
+	return CacheConstructor{Format: format, Validate: validateVectorCacheData, Decode: func(
 		ctx context.Context,
 		reader io.Reader,
 		data []byte,
 		allocator fileservice.CacheDataAllocator,
 	) (fscache.Data, error) {
-		cacheData, err := construct(ctx, reader, data, allocator)
+		cacheData, err := construct.Decode(ctx, reader, data, allocator)
 		if err != nil {
 			return nil, err
 		}
@@ -179,7 +212,7 @@ func columnCacheConstructorFactory(size int64, algo uint8) CacheConstructor {
 			return nil, err
 		}
 		return validated, nil
-	}
+	}}
 }
 
 func validateVectorCacheData(data fscache.Data) (fscache.Data, error) {

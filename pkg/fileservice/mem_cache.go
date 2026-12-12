@@ -18,13 +18,14 @@ import (
 	"context"
 	"errors"
 	"hash/maphash"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/util"
-	"github.com/matrixorigin/matrixone/pkg/fileservice/fifocache"
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/s3fifo"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
@@ -33,9 +34,106 @@ type MemCache struct {
 	cache       fscache.DataCache
 	counterSets []*perfcounter.CounterSet
 	callbacksMu [256]sync.Mutex
+	postGet     []CacheCallbackFunc
+
+	reads cacheReads
+
+	allocator          *bytesAllocator
+	uncachedAllocator  *bytesAllocator
+	transientDecoder   transientDecodeAllocator
+	nonEvictingDecoder nonEvictingDecodeAllocator
+
+	// The sign bit seals publication; the low bits count admitted updates.
+	// Set notifications run before FIFO entries become evictable. The last
+	// admitted update, not a Close racing the notification, must drain them.
+	publications atomic.Int64
+
+	// Capacity decisions and the reservation-to-FIFO handoff share this lock.
+	// Releases only decrease reservedBytes/backingBytes and must not reacquire
+	// the lock from the handoff callback.
+	capacityMu    sync.Mutex
+	reservedBytes atomic.Int64
+	// backingBytes includes pending reservations and every live backing allocation,
+	// even after eviction while a reader still retains its buffer.
+	backingBytes atomic.Int64
+
+	// idleCacheData contains native buffers whose capacity was reserved but
+	// which were released before FIFO insertion. Keeping these size-class
+	// buffers avoids an allocator round trip while preserving their charge.
+	idleCacheData sync.Map // map[int]*memoryCacheIdlePool, keyed by backing size
 }
 
-var memCacheCallbackSeed = maphash.MakeSeed()
+const (
+	// Keep only small transient read buffers. Retaining a large pending buffer
+	// would be capacity-correct, but can needlessly pin a meaningful share of a
+	// FileService cache after a one-off read.
+	maxIdleCacheDataBackingSize = 64 << 10
+	idleCacheDataPerClass       = 64
+)
+
+type memoryCacheIdlePool struct {
+	mu   sync.Mutex
+	data chan *Bytes
+}
+
+// memoryCacheReservation accounts for an allocated buffer until FIFO insertion
+// transfers its capacity into cache.Used(), or buffer Release deallocates it.
+// This closes the allocation-before-Set window for foreign cache data.
+type memoryCacheReservation struct {
+	cache *MemCache
+	bytes int64
+	state atomic.Uint32
+}
+
+const (
+	memoryCacheReservationPending uint32 = iota
+	memoryCacheReservationCommitted
+	memoryCacheReservationReleased
+)
+
+var _ cacheDataReservation = (*memoryCacheReservation)(nil)
+
+type recyclableCacheDataReservation interface {
+	cacheDataReservation
+	recycle(*Bytes) bool
+}
+
+func (r *memoryCacheReservation) commit() {
+	if r.state.CompareAndSwap(memoryCacheReservationPending, memoryCacheReservationCommitted) {
+		r.cache.releaseReservedBytes(r.bytes)
+	}
+}
+
+func (r *memoryCacheReservation) pending() bool {
+	return r.state.Load() == memoryCacheReservationPending
+}
+
+func (r *memoryCacheReservation) release() {
+	for {
+		state := r.state.Load()
+		if state == memoryCacheReservationReleased {
+			return
+		}
+		if r.state.CompareAndSwap(state, memoryCacheReservationReleased) {
+			if state == memoryCacheReservationPending {
+				r.cache.releaseReservedBytes(r.bytes)
+			}
+			if r.cache.backingBytes.Add(-r.bytes) < 0 {
+				panic("memory cache backing charge underflow")
+			}
+			return
+		}
+	}
+}
+
+func (r *memoryCacheReservation) recycle(data *Bytes) bool {
+	if r.state.Load() != memoryCacheReservationPending {
+		return false
+	}
+	return r.cache.recycleReservedCacheData(data, int(r.bytes))
+}
+
+var memCacheHashSeed = maphash.MakeSeed()
 
 var (
 	memCachePressureMu                sync.Mutex
@@ -146,12 +244,7 @@ func recomputeMemoryCachePressureTargetLocked(now int64) (int64, int64) {
 }
 
 func (m *MemCache) callbacksLock(key fscache.CacheKey) *sync.Mutex {
-	var hasher maphash.Hash
-	hasher.SetSeed(memCacheCallbackSeed)
-	hasher.Write(util.UnsafeToBytes(&key.Offset))
-	hasher.Write(util.UnsafeToBytes(&key.Sz))
-	hasher.WriteString(key.Path)
-	return &m.callbacksMu[hasher.Sum64()%uint64(len(m.callbacksMu))]
+	return &m.callbacksMu[maphash.Comparable(memCacheHashSeed, key)%uint64(len(m.callbacksMu))]
 }
 
 func NewMemCache(
@@ -160,7 +253,6 @@ func NewMemCache(
 	counterSets []*perfcounter.CounterSet,
 	name string,
 ) *MemCache {
-
 	inuseBytes, capacityBytes := metric.GetFsCacheBytesGauge(name, "mem")
 	capacityBytes.Set(float64(capacity()))
 
@@ -173,96 +265,62 @@ func NewMemCache(
 		return capacity()
 	}
 
-	var dataCache *fifocache.DataCache
+	var dataCache *s3fifo.DataCache
+
 	ret := &MemCache{
-		counterSets: counterSets,
+		counterSets:       counterSets,
+		allocator:         newBytesAllocator(memoryCacheAllocator()),
+		uncachedAllocator: newBytesAllocator(ioAllocator()),
 	}
+	ret.transientDecoder.cache = ret
+	ret.nonEvictingDecoder.cache = ret
 
-	prepareSetFn := func(ctx context.Context, key fscache.CacheKey, value fscache.Data, size int64, seq uint64) func(inserted bool) {
-		value.Retain()
-		return func(inserted bool) {
-			if !inserted {
-				value.Release()
-			}
-		}
-	}
-
-	postSetFn := func(ctx context.Context, key fscache.CacheKey, value fscache.Data, size int64, seq uint64) {
-		// events
-		LogEvent(ctx, str_memory_cache_post_set_begin)
-		defer LogEvent(ctx, str_memory_cache_post_set_end)
-
-		// metrics
-		LogEvent(ctx, str_update_metrics_begin)
+	onInsert := func(key fscache.CacheKey, value s3fifo.DataValue, size int64, seq uint64) {
 		inuseBytes.Add(float64(size))
 		capacityBytes.Set(float64(capacityFunc()))
-		LogEvent(ctx, str_update_metrics_end)
-
-		// callbacks
-		if callbacks != nil {
-			callbackLock := ret.callbacksLock(key)
-			callbackLock.Lock()
-			defer callbackLock.Unlock()
-			LogEvent(ctx, str_memory_cache_callbacks_begin)
-			for _, fn := range callbacks.PostSet {
-				fn(key, value)
-			}
-			LogEvent(ctx, str_memory_cache_callbacks_end)
+		if callbacks == nil || len(callbacks.PostSet) == 0 {
+			return
+		}
+		// The key's notifications are serialized and given only while this value is still
+		// the cached one, so that a later removal is never notified before it.
+		callbackLock := ret.callbacksLock(key)
+		callbackLock.Lock()
+		defer callbackLock.Unlock()
+		if currentSeq, ok := dataCache.CurrentSeq(key); !ok || currentSeq != seq {
+			return
+		}
+		for _, fn := range callbacks.PostSet {
+			fn(key, value.Data)
 		}
 	}
 
-	postGetFn := func(ctx context.Context, key fscache.CacheKey, value fscache.Data, size int64) {
-		// events
-		LogEvent(ctx, str_memory_cache_post_get_begin)
-		defer LogEvent(ctx, str_memory_cache_post_get_end)
-
-		// retain
-		value.Retain()
-
-		// callbacks
-		if callbacks != nil {
-			LogEvent(ctx, str_memory_cache_callbacks_begin)
-			for _, fn := range callbacks.PostGet {
-				fn(key, value)
-			}
-			LogEvent(ctx, str_memory_cache_callbacks_end)
-		}
-	}
-
-	postEvictFn := func(ctx context.Context, key fscache.CacheKey, value fscache.Data, size int64, seq uint64) {
-		// events
-		LogEvent(ctx, str_memory_cache_post_evict_begin)
-		defer LogEvent(ctx, str_memory_cache_post_evict_end)
-
-		// relaese
-		value.Release()
-
-		// metrics
-		LogEvent(ctx, str_update_metrics_begin)
+	onRemove := func(key fscache.CacheKey, value s3fifo.DataValue, size int64, seq uint64, _ s3fifo.Reason) {
 		inuseBytes.Add(float64(-size))
 		capacityBytes.Set(float64(capacityFunc()))
-		LogEvent(ctx, str_update_metrics_end)
-
-		// callbacks
-		if callbacks != nil {
-			callbackLock := ret.callbacksLock(key)
-			callbackLock.Lock()
-			defer callbackLock.Unlock()
-			if dataCache != nil {
-				if currentSeq, ok := dataCache.CurrentSeq(key); ok && currentSeq != seq {
-					return
-				}
-			}
-			LogEvent(ctx, str_memory_cache_callbacks_begin)
-			for _, fn := range callbacks.PostEvict {
-				fn(key, value)
-			}
-			LogEvent(ctx, str_memory_cache_callbacks_end)
+		if callbacks == nil || len(callbacks.PostEvict) == 0 {
+			return
+		}
+		callbackLock := ret.callbacksLock(key)
+		callbackLock.Lock()
+		defer callbackLock.Unlock()
+		if currentSeq, ok := dataCache.CurrentSeq(key); ok && currentSeq != seq {
+			return
+		}
+		for _, fn := range callbacks.PostEvict {
+			fn(key, value.Data)
 		}
 	}
 
-	dataCache = fifocache.NewDataCacheWithPrepareSet(capacityFunc, prepareSetFn, postSetFn, postGetFn, postEvictFn)
-	dataCache.SetAdmissionTarget(memoryCachePressureTarget)
+	dataCache = s3fifo.NewDataCache(s3fifo.DataOptions{
+		Capacity:    capacityFunc,
+		Admission:   memoryCachePressureTarget,
+		ChargeGuard: &ret.capacityMu,
+		OnInsert:    onInsert,
+		OnRemove:    onRemove,
+	})
+	if callbacks != nil {
+		ret.postGet = callbacks.PostGet
+	}
 
 	ret.cache = dataCache
 
@@ -274,15 +332,183 @@ func NewMemCache(
 }
 
 var _ IOVectorCache = new(MemCache)
+var _ CacheDataAllocator = new(MemCache)
 
-func (m *MemCache) Read(
-	ctx context.Context,
-	vector *IOVector,
-) (
-	err error,
-) {
+func (m *MemCache) AllocateCacheData(ctx context.Context, size int) fscache.Data {
+	return m.allocateCacheData(ctx, size, malloc.NoHints)
+}
 
-	if vector.Policy.Any(SkipMemoryCacheReads) {
+func (m *MemCache) AllocateCacheDataWithHint(ctx context.Context, size int, hints malloc.Hints) fscache.Data {
+	return m.allocateCacheData(ctx, size, hints)
+}
+
+func (m *MemCache) CopyToCacheData(ctx context.Context, data []byte) fscache.Data {
+	ret := m.allocateCacheData(ctx, len(data), malloc.NoClear)
+	copy(ret.Bytes(), data)
+	return ret
+}
+
+func (m *MemCache) BackingSize(size int) int {
+	return m.allocator.BackingSize(size)
+}
+
+func (m *MemCache) allocateCacheData(ctx context.Context, size int, hints malloc.Hints) fscache.Data {
+	backingSize := m.allocator.BackingSize(size)
+	if data := m.reuseReservedCacheData(size, backingSize, hints); data != nil {
+		return data
+	}
+	if reservation := m.reserveCacheData(ctx, backingSize); reservation != nil {
+		ret, err := m.allocator.tryAllocateCacheBytes(size, hints)
+		if err != nil {
+			reservation.release()
+			panic(err)
+		}
+		ret.reservation = reservation
+		return ret
+	}
+
+	// A cache cannot wait for capacity here: a read may need this data to
+	// release the same cache references that would make capacity available.
+	// Keep it as an explicit transient read buffer instead of exceeding the
+	// cache allocation contract or deadlocking the read.
+	ret := m.uncachedAllocator.allocateCacheBytes(size, hints)
+	ret.cacheAdmissionOwner = m.allocator.owner
+	return ret
+}
+
+func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCacheReservation {
+	if bytes <= 0 {
+		panic("memory cache reservation requires positive bytes")
+	}
+
+	want := int64(bytes)
+	for {
+		m.capacityMu.Lock()
+		capacity := m.cache.Capacity()
+		used := m.cache.Used()
+		reserved := m.reservedBytes.Load()
+		if want <= capacity-used-reserved {
+			m.reservedBytes.Add(want)
+			m.backingBytes.Add(want)
+			m.capacityMu.Unlock()
+			return &memoryCacheReservation{cache: m, bytes: want}
+		}
+		m.capacityMu.Unlock()
+
+		// Idle entries are already charged to reservedBytes but do not appear in
+		// FIFO Used(). Release them before evicting live cache entries.
+		if m.releaseIdleCacheData() > 0 {
+			continue
+		}
+
+		m.capacityMu.Lock()
+		capacity = m.cache.Capacity()
+		target := capacity - m.reservedBytes.Load() - want
+		m.capacityMu.Unlock()
+
+		if target < 0 {
+			return nil
+		}
+		if m.cache.EvictToTargetWithWait(withoutEventLogger(ctx), target) > target {
+			return nil
+		}
+	}
+}
+
+func (m *MemCache) idlePool(backingSize int) *memoryCacheIdlePool {
+	if pool, ok := m.idleCacheData.Load(backingSize); ok {
+		return pool.(*memoryCacheIdlePool)
+	}
+
+	newPool := &memoryCacheIdlePool{
+		data: make(chan *Bytes, idleCacheDataPerClass),
+	}
+	pool, loaded := m.idleCacheData.LoadOrStore(backingSize, newPool)
+	if !loaded {
+		return newPool
+	}
+	return pool.(*memoryCacheIdlePool)
+}
+
+func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hints) *Bytes {
+	if backingSize > maxIdleCacheDataBackingSize || hints&malloc.DoNotReuse != 0 || m.isClosed() {
+		return nil
+	}
+
+	pool, ok := m.idleCacheData.Load(backingSize)
+	if !ok {
+		return nil
+	}
+	select {
+	case data := <-pool.(*memoryCacheIdlePool).data:
+		if cap(data.bytes) != backingSize {
+			panic("memory cache idle buffer backing size mismatch")
+		}
+		data.bytes = data.bytes[:size]
+		if hints&malloc.NoClear == 0 {
+			clear(data.bytes)
+		}
+		data.refs.Store(1)
+		return data
+	default:
+		return nil
+	}
+}
+
+func (m *MemCache) recycleReservedCacheData(data *Bytes, backingSize int) bool {
+	if backingSize > maxIdleCacheDataBackingSize || m.isClosed() || cap(data.bytes) != backingSize {
+		return false
+	}
+
+	pool := m.idlePool(backingSize)
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if m.isClosed() {
+		return false
+	}
+	select {
+	case pool.data <- data:
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseIdleCacheData frees pending buffers that were retained for reuse.
+// They already count against reservedBytes, so this must run before FIFO
+// eviction under allocation pressure and at explicit reclamation boundaries.
+func (m *MemCache) releaseIdleCacheData() int {
+	released := 0
+	m.idleCacheData.Range(func(_, value any) bool {
+		pool := value.(*memoryCacheIdlePool)
+		pool.mu.Lock()
+		for {
+			select {
+			case data := <-pool.data:
+				data.releaseAllocation()
+				released++
+			default:
+				pool.mu.Unlock()
+				return true
+			}
+		}
+	})
+	return released
+}
+
+func (m *MemCache) releaseReservedBytes(bytes int64) {
+	if m.reservedBytes.Add(-bytes) < 0 {
+		panic("memory cache reservation underflow")
+	}
+}
+
+func (m *MemCache) Read(ctx context.Context, vector *IOVector) error {
+	vector.prepareDecodeAllocation(m, vector.Policy)
+	return m.readValues(ctx, vector, true)
+}
+
+func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly bool) error {
+	if vector.Policy.Any(SkipMemoryCacheReads) || m.isClosed() {
 		return nil
 	}
 
@@ -298,63 +524,119 @@ func (m *MemCache) Read(
 		}, m.counterSets...)
 	}()
 
-	path, err := ParsePath(vector.FilePath)
-	if err != nil {
+	path, eligible, err := cacheEntryPath(vector.FilePath)
+	if err != nil || !eligible {
 		return err
 	}
 
-	for i, entry := range vector.Entries {
+	for i := range vector.Entries {
+		entry := &vector.Entries[i]
 		if entry.done {
 			continue
 		}
-		key := fscache.CacheKey{
-			Path:   path.File,
-			Offset: entry.Offset,
-			Sz:     entry.Size,
+		key, eligible := vector.cacheKey(path, i, cacheOnly)
+		if !eligible {
+			continue
 		}
 		bs, ok := m.cache.Get(ctx, key)
 		numRead++
 		if ok {
-			vector.Entries[i].CachedData = bs
-			vector.Entries[i].done = true
-			vector.Entries[i].fromCache = m
+			for _, fn := range m.postGet {
+				fn(key, bs)
+			}
+			entry.CachedData, entry.fromCache, entry.done = bs, m, true
 			numHit++
 		}
 	}
-
-	return
+	return nil
 }
 
-func (m *MemCache) Update(
-	ctx context.Context,
-	vector *IOVector,
-	async bool,
-) error {
+func (m *MemCache) Update(ctx context.Context, vector *IOVector, _ bool) error {
+	return m.update(ctx, vector, nil)
+}
+
+func (m *MemCache) update(ctx context.Context, vector *IOVector, source *cacheRead) error {
 
 	if vector.Policy.Any(SkipMemoryCacheWrites) {
 		return nil
 	}
 
-	path, err := ParsePath(vector.FilePath)
-	if err != nil {
+	path, eligible, err := cacheEntryPath(vector.FilePath)
+	if err != nil || !eligible {
 		return err
 	}
 
-	for _, entry := range vector.Entries {
+	if source == nil {
+		source = m.reads.begin(path)
+		defer source.release()
+	}
+	version := source.version()
+	if !version.Current() {
+		return nil
+	}
+
+	// Vectors with no fillable entries do not contend on publication.
+	publishing := false
+	defer func() {
+		if publishing {
+			m.endPublication(ctx)
+		}
+	}()
+	for i := range vector.Entries {
+		entry := &vector.Entries[i]
 		if entry.CachedData == nil {
 			continue
 		}
 		if entry.fromCache == m {
 			continue
 		}
-
-		key := fscache.CacheKey{
-			Path:   path.File,
-			Offset: entry.Offset,
-			Sz:     entry.Size,
+		if !m.cacheAdmissionAllowed(entry.CachedData) {
+			metric.FSCachePressureMemorySkipCounter.Inc()
+			continue
 		}
+
+		key, eligible := vector.cacheKey(path, i, true)
+		if !eligible {
+			continue
+		}
+		if !publishing {
+			if !m.beginPublication() {
+				return nil
+			}
+			publishing = true
+		}
+		if vector.Policy.Any(MemoryCacheNoEvict) {
+			owned, owns := entry.CachedData.(fscache.DataOwnership)
+			_, reserved := entry.CachedData.(fscache.DataCacheReservation)
+			cache, supports := m.cache.(*s3fifo.DataCache)
+			if !supports || !owns || !reserved || owned.CacheDataOwner() != m.allocator.owner {
+				continue
+			}
+			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, version, m.nonEvictingPublicationAllowed)
+			if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
+				metric.FSCachePressureMemorySkipCounter.Inc()
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
+		data := m.admitCacheData(ctx, entry.CachedData)
+		if !m.cacheAdmissionAllowed(data) {
+			if data != entry.CachedData {
+				data.Release()
+			}
+			metric.FSCachePressureMemorySkipCounter.Inc()
+			continue
+		}
+
 		LogEvent(ctx, str_set_memory_cache_entry_begin)
-		err := m.cache.Set(ctx, key, entry.CachedData)
+		_, err := m.cache.Set(ctx, key, data, version)
+		if data != entry.CachedData {
+			data.Release()
+		}
 		LogEvent(ctx, str_set_memory_cache_entry_end)
 		if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
 			metric.FSCachePressureMemorySkipCounter.Inc()
@@ -367,8 +649,35 @@ func (m *MemCache) Update(
 	return nil
 }
 
+func (m *MemCache) cacheAdmissionAllowed(data fscache.Data) bool {
+	if admission, ok := data.(fscache.DataCacheAdmission); ok {
+		return admission.CacheAdmissionAllowed(m.allocator.owner)
+	}
+	return true
+}
+
+// admitCacheData makes this cache the physical owner of every admitted entry.
+// Reads normally allocate through the FileService's MemCache and take the fast
+// path. Data from a vector cache, disk cache, or a legacy caller can originate
+// elsewhere; it is copied once here before MemCache retains it.
+func (m *MemCache) admitCacheData(ctx context.Context, data fscache.Data) fscache.Data {
+	// CopyToCacheData reserves capacity before allocation. The reservation remains
+	// attached until postSet transfers it to FIFO accounting or the data releases.
+	copyData := func(bytes []byte) fscache.Data {
+		return m.CopyToCacheData(ctx, bytes)
+	}
+	if owned, ok := data.(fscache.DataOwnership); ok {
+		if owned.CacheDataOwner() == m.allocator.owner {
+			return data
+		}
+		return owned.RehomeCacheData(copyData)
+	}
+	return copyData(data.Bytes())
+}
+
 func (m *MemCache) Flush(ctx context.Context) {
-	m.cache.Flush(ctx)
+	m.releaseIdleCacheData()
+	m.cache.EvictToTargetWithWait(ctx, 0)
 }
 
 func (m *MemCache) DeletePaths(
@@ -379,11 +688,19 @@ func (m *MemCache) DeletePaths(
 	if err != nil {
 		return err
 	}
-	m.cache.DeletePaths(ctx, canonical)
+	m.deletePaths(ctx, canonical)
 	return nil
 }
 
+func (m *MemCache) deletePaths(ctx context.Context, canonical []string) {
+	if len(canonical) > 0 {
+		m.reads.invalidate(canonical)
+		m.cache.DeletePaths(ctx, canonical)
+	}
+}
+
 func (m *MemCache) Evict(ctx context.Context, done chan int64) {
+	m.releaseIdleCacheData()
 	m.cache.Evict(ctx, done)
 }
 
@@ -398,11 +715,40 @@ func (m *MemCache) EvictToCapacityPercent(ctx context.Context, percent int64) in
 	if percent > 100 {
 		percent = 100
 	}
+	if percent < 100 {
+		m.releaseIdleCacheData()
+	}
 	target := m.cache.Capacity() * percent / 100
-	return m.EvictToTarget(ctx, target)
+	used := m.EvictToTarget(ctx, target)
+	return used
+}
+
+func (m *MemCache) isClosed() bool { return m.publications.Load() < 0 }
+
+func (m *MemCache) beginPublication() bool {
+	for n := m.publications.Load(); n >= 0; n = m.publications.Load() {
+		if m.publications.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *MemCache) endPublication(ctx context.Context) {
+	if m.publications.Add(-1) == math.MinInt64 {
+		m.Flush(context.WithoutCancel(ctx))
+	}
 }
 
 func (m *MemCache) Close(ctx context.Context) {
-	m.Flush(ctx)
+	previous := m.publications.Or(math.MinInt64)
+	if previous < 0 {
+		return
+	}
+	// No new pressure sweep should enter a retiring cache's callbacks.
+	// If a publisher is active, it already owns the final drain.
 	allMemoryCaches.Delete(m)
+	if previous == 0 {
+		m.Flush(context.WithoutCancel(ctx))
+	}
 }

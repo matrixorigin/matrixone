@@ -17,6 +17,7 @@ package fileservice
 import (
 	"encoding/csv"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -171,14 +172,48 @@ func validatePath(path Path) (Path, error) {
 	return path, nil
 }
 
+// LocalFS and S3FS both clean object paths when resolving them in storage.
+// Resolve cache identities the same way, including repeated separators.
+func canonicalCachePath(file string) string {
+	if file != "" && !strings.Contains(file, "/") {
+		return file
+	}
+	return pathpkg.Clean(file)
+}
+
+func parseCachePath(value string) (string, error) {
+	path, err := ParsePath(value)
+	if err != nil {
+		return "", err
+	}
+	return canonicalCachePath(path.File), nil
+}
+
+// Deletion must invalidate the canonical key, but a lookup or fill must
+// not turn an alternate spelling into a shared cache hit.
+func cacheEntryPath(value string) (string, bool, error) {
+	p, err := ParsePath(value)
+	return p.File, err == nil && canonicalCachePath(p.File) == p.File, err
+}
+
+// Avoid parsing a service record on the ordinary read path. ParsePath uses
+// the last colon and trims leading slashes before interpreting the file name.
+func cachePathHasAlias(value string) bool {
+	if !strings.Contains(value, "/") {
+		return false
+	}
+	file := strings.TrimLeft(value[strings.LastIndexByte(value, ':')+1:], "/")
+	return file != canonicalCachePath(file)
+}
+
 func canonicalFilePaths(paths []string) ([]string, error) {
 	canonical := make([]string, 0, len(paths))
 	for _, value := range paths {
-		path, err := ParsePath(value)
+		path, err := parseCachePath(value)
 		if err != nil {
 			return nil, err
 		}
-		canonical = append(canonical, path.File)
+		canonical = append(canonical, path)
 	}
 	return canonical, nil
 }

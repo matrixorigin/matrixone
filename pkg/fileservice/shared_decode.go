@@ -27,17 +27,7 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
-// DecodeSharing opts a scoped reader into sharing immutable conversion results.
-// Codec and Parameters must identify all conversion/validation semantics. The
-// caller must consume every borrowed decoded view before releasing the complete
-// IOVector; only owned results may escape that scope.
-// A zero descriptor is ignored. Only write-once, non-reused paths are eligible.
-// Results without trustworthy logical and retained-size information use the
-// ordinary unshared path.
-type DecodeSharing struct {
-	Codec      string
-	Parameters [2]uint64
-}
+const maxDecodeCodecBytes = 64
 
 const (
 	sharedDecodeMaxBytes            = 64 << 20
@@ -50,10 +40,11 @@ const (
 )
 
 type decodedReadKey struct {
+	source                *cacheRead
 	path                  string
 	offset, size, decoded int64
 	policy                Policy
-	codec                 DecodeSharing
+	codec                 string
 }
 
 type decodedRead struct {
@@ -91,21 +82,25 @@ type decodedReadLease struct {
 	released atomic.Bool
 }
 
-// decodedReadScope owns the selected entry's temporary converter and lease for
+// decodedReadScope owns the selected entry's converter and decode/fill tickets for
 // one guarded S3FS read. It exists only after that read opts into sharing.
 type decodedReadScope struct {
 	registry           *decodedReadRegistry
+	key                decodedReadKey
+	checkFullFileFill  bool
 	vector             *IOVector
 	index              int
 	original           func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error)
 	lease              *decodedReadLease
+	fill               *decodedFillTicket
 	bypassSharing      bool
 	closedDuringDecode bool
 }
 
 func (scope *decodedReadScope) finish() {
+	scope.finishDiskFill()
 	entry := &scope.vector.Entries[scope.index]
-	entry.ToCacheData = scope.original
+	entry.ToCacheData.Decode = scope.original
 	if entry.CachedData != nil {
 		entry.decodeLease = scope.lease
 	} else {
@@ -305,6 +300,7 @@ func (r *decodedReadRegistry) acquire(key decodedReadKey, bytes int64) (lease *d
 		return nil, false, nil
 	}
 	entry := &decodedRead{key: key, done: make(chan struct{}), participants: 1, bytes: bytes}
+	key.source.retain()
 	r.entries[key] = entry
 	r.bytes += bytes
 	r.count++
@@ -349,6 +345,7 @@ func (lease *decodedReadLease) release() {
 	data := entry.data
 	entry.data = nil
 	r.mu.Unlock()
+	entry.key.source.release()
 	// Keep quota charged until the retained reference has actually been released.
 	if data != nil {
 		data.Release()
@@ -512,65 +509,100 @@ func sharedDecodeDiskFillAvailable(d *DiskCache, path string, vector *IOVector) 
 	if d == nil || d.cache == nil {
 		return false
 	}
-	if d.cache.Contains(d.pathForFile(path)) {
+	if d.containsUsableFile(d.pathForFile(path)) {
 		return true
 	}
-	return len(vector.Entries) == 1 && d.cache.Contains(d.pathForIOEntry(path, vector.Entries[0]))
+	return len(vector.Entries) == 1 && d.containsUsableFile(rangeFilePath(d.rangeDirectory(path), vector.Entries[0]))
+}
+
+func (scope *decodedReadScope) acquireDiskFill(m *MemCache) (bool, error) {
+	mayStart := sharedDecodeFillMayStart(m, scope.key.decoded)
+	if mayStart && scope.key.policy.Any(MemoryCacheNoEvict) {
+		mayStart = !m.cannotReserveWithoutEviction(scope.key.decoded)
+	}
+	ticket, err := scope.registry.acquireFill(scope.key, mayStart)
+	scope.fill = ticket
+	return mayStart || ticket != nil, err
+}
+
+func (scope *decodedReadScope) finishDiskFill() {
+	if scope != nil {
+		scope.fill.finish()
+		scope.fill = nil
+	}
+}
+
+func (scope *decodedReadScope) waitForDiskFill(ctx context.Context, memory *MemCache) error {
+	if err := scope.fill.wait(ctx, sharedDecodeFillWait); err != nil {
+		return err
+	}
+	if err := readCache(ctx, memory, scope.vector); err != nil {
+		return err
+	}
+	// A follower that missed must release its ticket before reading another tier.
+	if !scope.vector.allDone() && scope.fill != nil && !scope.fill.leader {
+		scope.finishDiskFill()
+	}
+	return nil
 }
 
 // prepareSharedDecodeForRead is called only after a memory-cache miss. The wrapper
 // shares conversion, not I/O or cache-update outcomes. Its finalizer runs after
 // the enclosing read's deferred cache updates and transfers the ticket to the
 // final entry (which helper reads may have replaced).
-func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector) (*decodedReadScope, *decodedFillTicket, bool, error) {
+func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, source *cacheRead) (*decodedReadScope, bool, error) {
 	if s.decodedReads == nil || len(vector.Caches) != 0 || vector.Policy.Any(SkipMemoryCache) {
-		return nil, nil, false, nil
+		return nil, false, nil
 	}
 	index := -1
 	for i := range vector.Entries {
-		if vector.Entries[i].DecodeSharing.Codec == "" {
+		if !vector.Entries[i].ShareDecoded {
 			continue
 		}
 		// One selected entry per request. Do not grow per-entry wrapper state
 		// or silently choose a winner when a caller marks multiple columns.
 		if index >= 0 {
-			return nil, nil, false, nil
+			return nil, false, nil
 		}
 		index = i
 	}
 	if index < 0 {
-		return nil, nil, false, nil
+		return nil, false, nil
 	}
 	entry := &vector.Entries[index]
-	sharing := entry.DecodeSharing
-	if sharing.Codec == "" || len(sharing.Codec) > 64 || len(vector.FilePath) > 4096 ||
+	format := entry.ToCacheData.Format
+	if !cacheableFormat(format) || len(vector.FilePath) > 4096 ||
 		entry.Offset < 0 || entry.Size <= 0 || entry.CachedDataSize <= 0 || entry.CachedDataSize > int64(^uint(0)>>1) ||
-		entry.ToCacheData == nil || entry.WriterForRead != nil || entry.ReadCloserForRead != nil || entry.ReaderForWrite != nil ||
-		entry.done || entry.Data != nil || entry.CachedData != nil || entry.decodeLease != nil {
-		return nil, nil, false, nil
+		entry.ToCacheData.Decode == nil || entry.wantsRawOutput() || entry.ReaderForWrite != nil ||
+		entry.done || entry.CachedData != nil || entry.decodeLease != nil {
+		return nil, false, nil
 	}
 	path, err := ParsePathAtService(vector.FilePath, s.name)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, false, err
 	}
 	if !s.decodedReads.beginRead() {
-		return nil, nil, false, sharedDecodeClosed()
+		return nil, false, sharedDecodeClosed()
 	}
-	key := decodedReadKey{path: path.File, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
-	var fill *decodedFillTicket
+	key := decodedReadKey{
+		source: source,
+		path:   canonicalCachePath(path.File), offset: entry.Offset, size: entry.Size,
+		decoded: entry.CachedDataSize, policy: vector.Policy, codec: format,
+	}
+	scope := &decodedReadScope{registry: s.decodedReads, key: key, vector: vector, index: index, original: entry.ToCacheData.Decode}
 	fillAttempted := false
-	if !vector.Policy.Any(SkipDiskCacheReads) &&
-		sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) {
-		mayStart := sharedDecodeFillMayStart(s.memCache, entry.CachedDataSize)
-		fill, err = s.decodedReads.acquireFill(key, mayStart)
-		fillAttempted = mayStart || fill != nil
-		if err != nil {
-			s.decodedReads.endRead()
-			return nil, nil, false, err
+	if s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheReads) {
+		if sharedDecodeDiskFillAvailable(s.diskCache, key.path, vector) {
+			fillAttempted, err = scope.acquireDiskFill(s.memCache)
+			if err != nil {
+				s.decodedReads.endRead()
+				return nil, false, err
+			}
+		} else {
+			scope.checkFullFileFill = true
 		}
 	}
-	scope := &decodedReadScope{registry: s.decodedReads, vector: vector, index: index, original: entry.ToCacheData}
-	entry.ToCacheData = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+	entry.ToCacheData.Decode = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 		var result fscache.Data
 		var err error
 		if scope.bypassSharing {
@@ -594,5 +626,5 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector) (*decodedReadScope, 
 		}
 		return result, err
 	}
-	return scope, fill, fillAttempted, nil
+	return scope, fillAttempted, nil
 }

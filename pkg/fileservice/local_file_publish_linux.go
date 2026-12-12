@@ -1,4 +1,4 @@
-// Copyright 2024 Matrix Origin
+// Copyright 2022 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,15 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package fifocache
+package fileservice
 
-import (
-	"hash/maphash"
+import "golang.org/x/sys/unix"
 
-	"github.com/matrixorigin/matrixone/pkg/common/util"
-	"golang.org/x/exp/constraints"
-)
-
-func ShardInt[T constraints.Integer](v T) uint64 {
-	return maphash.Bytes(seed, util.UnsafeToBytes(&v))
+func renameLocalFileNoReplace(staged, dst string) error {
+	return unix.Renameat2(unix.AT_FDCWD, staged, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE)
 }

@@ -311,8 +311,9 @@ type reader struct {
 
 	source engine.DataSource
 
-	readBlockCnt uint64 // count of blocks this reader has read
-	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
+	readBlockCnt   uint64 // count of blocks this reader has read
+	threshHold     uint64 // block-count threshold for lateScanPolicy
+	lateScanPolicy fileservice.Policy
 
 	// cacheVectors is used for vector reuse
 	cacheVectors containers.Vectors
@@ -460,8 +461,10 @@ func (r *mergeReader) ReadWithFilter(
 }
 
 // -----------------------------------------------------------------
-// NewReader consumes source and filterHint.BF on entry. On success the reader
-// releases them from Close; on construction failure NewReader releases them.
+// NewReader consumes source and filterHint.BF on entry. The source provides
+// write-once table objects protected by the scan's snapshot. On success the
+// reader releases source and the filter from Close, and on failure NewReader
+// releases them.
 func NewReader(
 	ctx context.Context,
 	mp *mpool.MPool,
@@ -527,6 +530,7 @@ func NewReader(
 	r.filterState.memFilter = memFilter
 	r.filterState.hasBF = filterHint.BF != nil && filterHint.BF.Valid()
 	r.threshHold = threshHold
+	r.lateScanPolicy = fileservice.MemoryCacheNoEvict | fileservice.PinnedObjectLifetime
 	return r, nil
 }
 
@@ -897,7 +901,7 @@ func (r *reader) read(
 	var policy fileservice.Policy
 
 	if r.readBlockCnt > r.threshHold {
-		policy = fileservice.SkipMemoryCacheWrites
+		policy = r.lateScanPolicy
 	}
 	r.readBlockCnt++
 

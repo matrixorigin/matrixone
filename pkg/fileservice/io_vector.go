@@ -53,9 +53,14 @@ func (i *IOVector) ReleaseReadResultOnError() {
 			entry.CachedData.Release()
 			entry.CachedData = nil
 		}
-		if entry.done && entry.releaseData != nil {
-			entry.releaseData()
+		if release := entry.releaseData; entry.done && release != nil {
+			// A retry must not reuse aliases to the released buffer.
 			entry.releaseData = nil
+			entry.Data = nil
+			if entry.ReadCloserForRead != nil {
+				*entry.ReadCloserForRead = nil
+			}
+			release()
 		}
 		entry.decodeLease.release()
 		entry.decodeLease = nil
@@ -64,77 +69,86 @@ func (i *IOVector) ReleaseReadResultOnError() {
 	}
 }
 
-func (i *IOVector) readRange() (min *int64, max *int64, readFull bool) {
-	readFull = i.Policy.CacheFullFile() &&
-		!i.Policy.Any(SkipDiskCache)
-
-	if readFull {
-		// full range
-		min = ptrTo[int64](0)
-		max = (*int64)(nil)
-
-	} else {
-		// minimal range
-		min, max = i.readMinimalRange()
-	}
-
-	return
+type readBatch struct {
+	entries    []IOEntry
+	start, end *int64
+	hasWriters bool
+	probeEOF   bool
 }
 
-func (i *IOVector) readMinimalRange() (min *int64, max *int64) {
-	min = ptrTo(int64(math.MaxInt))
-	max = ptrTo(int64(0))
-	for _, entry := range i.Entries {
-		if entry.done {
+// planReadBatch returns the physical bounds of the next group in caller order.
+// A writer can join a bounded batch, without forcing a later large read
+// before its first Write. Purely buffered reads keep their original bounds.
+func planReadBatch(entries []IOEntry, bufferedOnly bool) readBatch {
+	start, end := int64(math.MaxInt64), int64(0)
+	count := len(entries)
+	remaining := int64(rangeReadSmall)
+	var toEOF, hasWriter, hasBuffer, hasDirect bool
+	for idx := range entries {
+		e := &entries[idx]
+		if e.done {
 			continue
 		}
-		if entry.Offset < *min {
-			min = &entry.Offset
-		}
-		if entry.Size < 0 {
-			max = nil
-		}
-		if max != nil {
-			if end := entry.Offset + entry.Size; end > *max {
-				max = &end
+		if bufferedOnly {
+			if e.streamsDirectly(len(entries)) {
+				hasDirect = true
+				continue
 			}
+			writer := e.WriterForRead != nil
+			if e.Size < 0 || e.Size > remaining {
+				if writer || hasWriter {
+					count = idx
+					break
+				}
+				remaining = 0
+			} else {
+				remaining -= e.Size
+			}
+			hasWriter = hasWriter || writer
+			hasBuffer = hasBuffer || !writer
+		}
+		start = min(start, e.Offset)
+		if e.Size < 0 {
+			toEOF = true
+		} else {
+			end = max(end, e.Offset+e.Size)
 		}
 	}
-	return
+	batch := readBatch{entries: entries[:count], start: &start, hasWriters: hasWriter}
+	// A complete small object can warm the disk cache with one EOF probe.
+	batch.probeEOF = batch.hasWriters && hasBuffer && !hasDirect && !toEOF && start == 0 && end > 0 && end <= rangeReadSmall
+	if !toEOF {
+		batch.end = &end
+	}
+	return batch
 }
 
-// expensiveMinimalRangeRead reports whether collapsing the unfinished entries
-// into one range would fetch substantially more data than the caller requested.
-// Unknown or invalid ranges keep the existing fallback behavior.
-func (i *IOVector) expensiveMinimalRangeRead() (logicalBytes, spanBytes int64, expensive bool) {
-	minOffset := int64(math.MaxInt64)
-	maxEnd := int64(0)
-	n := 0
-	for _, entry := range i.Entries {
-		if entry.done {
+// A single writer streams directly. Small writers sharing a request can
+// amortize a storage GET. Two outputs of one entry can share materialized bytes.
+func (i *IOEntry) streamsDirectly(entries int) bool {
+	if i.WriterForRead == nil {
+		return i.ReadCloserForRead != nil
+	}
+	return i.Size <= 0 || i.Size > rangeReadSmall || entries == 1 && i.ReadCloserForRead == nil
+}
+
+// Only a large, bounded window needs a second pass over requested sizes.
+func (b readBatch) expensiveSpan() (requested int64, expensive bool) {
+	entries, start, end := b.entries, b.start, b.end
+	if len(entries) < 2 || end == nil || *start < 0 || *end-*start <= minExpensiveRangeReadSpan {
+		return 0, false
+	}
+	for idx := range entries {
+		e := &entries[idx]
+		if e.done || e.streamsDirectly(len(entries)) {
 			continue
 		}
-		if entry.Offset < 0 || entry.Size <= 0 || entry.Offset > math.MaxInt64-entry.Size {
-			return 0, 0, false
+		if e.Size <= 0 || e.Offset > math.MaxInt64-e.Size || e.Size > math.MaxInt64/maxMinimalRangeReadAmplification-requested {
+			return 0, false
 		}
-		if logicalBytes > math.MaxInt64-entry.Size {
-			return 0, 0, false
-		}
-		n++
-		logicalBytes += entry.Size
-		minOffset = min(minOffset, entry.Offset)
-		maxEnd = max(maxEnd, entry.Offset+entry.Size)
+		requested += e.Size
 	}
-	if n < 2 || minOffset == math.MaxInt64 || maxEnd < minOffset {
-		return logicalBytes, 0, false
-	}
-	spanBytes = maxEnd - minOffset
-	if spanBytes <= minExpensiveRangeReadSpan ||
-		logicalBytes > math.MaxInt64/maxMinimalRangeReadAmplification {
-		return logicalBytes, spanBytes, false
-	}
-	return logicalBytes, spanBytes,
-		spanBytes > logicalBytes*maxMinimalRangeReadAmplification
+	return requested, *end-*start > requested*maxMinimalRangeReadAmplification
 }
 
 func (i *IOVector) size() *int64 {
