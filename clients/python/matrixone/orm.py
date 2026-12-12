@@ -688,6 +688,7 @@ class Query:
             where_params=self._where_params,
             order_by=self._order_by_columns,
             limit=self._limit_count,
+            offset=self._offset_count,
         )
 
     def delete(self) -> Any:
@@ -709,6 +710,7 @@ class Query:
             where_params=self._where_params,
             order_by=self._order_by_columns,
             limit=self._limit_count,
+            offset=self._offset_count,
         )
 
     def execute(self) -> Any:
@@ -1486,6 +1488,8 @@ class BaseMatrixOneQuery:
         builder.order_by(*self._clauses('_order_by_columns'))
         if self._limit_count is not None:
             builder.limit(self._limit_count)
+        if self._offset_count is not None:
+            builder.offset(self._offset_count)
         return builder.build()
 
     def delete(self) -> Any:
@@ -1510,6 +1514,7 @@ class BaseMatrixOneQuery:
             where_params=self._where_params,
             order_by=self._clauses('_order_by_columns'),
             limit=self._limit_count,
+            offset=self._offset_count,
         )
 
     # MatrixOne Snapshot Query Builder - SQLAlchemy style
