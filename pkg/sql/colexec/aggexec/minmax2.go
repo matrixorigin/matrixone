@@ -511,6 +511,8 @@ func makeMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) 
 	if param.Oid.IsRune() {
 		return newRuneMinMaxExec(mp, aggID, isMin, param)
 	}
+	// typeswitch:partial minMaxTypeCheck widens bf16/float16/float8/float4 to float32 before
+	// binding, and only vecf32/vecf64 have an array comparator here
 	switch param.Oid {
 	case types.T_bool:
 		return newBoolMinMaxExec(mp, aggID, isMin, param)

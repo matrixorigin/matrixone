@@ -2219,6 +2219,8 @@ func makeSumAvgExec(
 	aggID int64, isDistinct bool,
 	param types.Type) AggFuncExec {
 
+	// typeswitch:partial sumAvgTypeCheck widens bf16/float16/float8/float4 to float32 and
+	// casts date/time/datetime/timestamp to decimal128 before binding; only year stays native
 	switch param.Oid {
 	case types.T_int8:
 		return newSumAvgExec[int64, int8](mp, int64OfCheck, isSum, aggID, isDistinct, param)
