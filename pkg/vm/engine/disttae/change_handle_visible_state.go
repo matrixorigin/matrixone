@@ -68,8 +68,8 @@ type visibleStateAfterRow struct {
 const (
 	visibleStateAfterWindowBytes = 64 * mpool.MB
 	visibleStateSpoolMinRows     = 8 * objectio.BlockMaxRows
-	// Estimate the per-row keys, match state, and hash probes while a window is compared.
-	visibleStateAfterProbeBytes = 512
+	// Estimate per-row descriptors and hash probes during staging, selection or comparison.
+	visibleStateProbeBytes = 512
 )
 
 // VisibleStateChangesHandle reconstructs the net effect of [start, end] from
@@ -102,6 +102,7 @@ type VisibleStateChangesHandle struct {
 	resources       engine.VisibleStateRecoveryResources
 	batchSpillIO    bool
 	pendingAfter    *batch.Batch
+	pendingRow      int
 	afterBatches    []*batch.Batch
 	afterReserved   int64
 	afterRows       []visibleStateAfterRow
@@ -231,7 +232,7 @@ func NewVisibleStateChangesHandle(
 			return nil, err
 		}
 		h.spoolWindowRows = min(max(1, int(h.coarseMaxRow)), objectio.BlockMaxRows,
-			max(1, visibleStateAfterWindowBytes/(maxRowBytes+visibleStateAfterProbeBytes)))
+			max(1, visibleStateAfterWindowBytes/(maxRowBytes+visibleStateProbeBytes)))
 	}
 	return h, nil
 }
@@ -243,6 +244,8 @@ func (h *VisibleStateChangesHandle) Next(ctx context.Context, _ *mpool.MPool) (d
 		tombstone = h.newTombstoneBatch()
 	}
 	cleanOutput := func() {
+		h.releaseAfterWindow()
+		h.releasePendingAfter()
 		if data != nil {
 			data.Clean(h.mp)
 		}
@@ -255,7 +258,6 @@ func (h *VisibleStateChangesHandle) Next(ctx context.Context, _ *mpool.MPool) (d
 		if len(h.afterRows) == 0 {
 			h.releaseAfterWindow()
 			if err = h.prepareAfterWindow(ctx, data, tombstone); err != nil {
-				h.releaseAfterWindow()
 				cleanOutput()
 				return nil, nil, hint, err
 			}
@@ -271,14 +273,20 @@ func (h *VisibleStateChangesHandle) Next(ctx context.Context, _ *mpool.MPool) (d
 			}
 		}
 		for len(h.afterRows) > 0 {
+			if err = ctx.Err(); err != nil {
+				cleanOutput()
+				return nil, nil, hint, err
+			}
 			if err = h.appendAfterChange(data, tombstone, &h.afterRows[0]); err != nil {
-				h.releaseAfterWindow()
 				cleanOutput()
 				return nil, nil, hint, err
 			}
 			h.afterRows[0] = visibleStateAfterRow{}
 			h.afterRows = h.afterRows[1:]
 			if h.isBatchFull(data, tombstone) {
+				if len(h.afterRows) == 0 {
+					h.releaseAfterWindow()
+				}
 				data, tombstone = h.normalizeOutput(data, tombstone)
 				return data, tombstone, hint, nil
 			}
@@ -304,7 +312,7 @@ func (h *VisibleStateChangesHandle) Next(ctx context.Context, _ *mpool.MPool) (d
 			if decodeErr != nil {
 				return false, decodeErr
 			}
-			bytesNeeded := int64(len(key)+len(row.rowID)) + visibleStateAfterProbeBytes
+			bytesNeeded := int64(len(key)+len(row.rowID)) + visibleStateProbeBytes
 			admitted, err := h.reserveReadback(&reserved, used+bytesNeeded)
 			if err != nil {
 				return false, err
@@ -366,8 +374,7 @@ func (h *VisibleStateChangesHandle) Close() error {
 		return nil
 	}
 	h.releaseAfterWindow()
-	h.cleanAfterBatch(h.pendingAfter)
-	h.pendingAfter = nil
+	h.releasePendingAfter()
 	h.beforeScan.closeReaders()
 	h.afterScan.closeReaders()
 	return errors.Join(h.closeBeforeRows(), h.closeAfterSpool())
@@ -388,10 +395,19 @@ func (h *VisibleStateChangesHandle) releaseAfterWindow() {
 	}
 	h.afterBatches = nil
 	h.afterRows = nil
+	if h.pendingAfter != nil && h.pendingRow == h.pendingAfter.RowCount() {
+		h.releasePendingAfter()
+	}
 	if h.afterReserved > 0 {
 		h.resources.ReleaseBuffer(h.afterReserved)
 		h.afterReserved = 0
 	}
+}
+
+func (h *VisibleStateChangesHandle) releasePendingAfter() {
+	h.cleanAfterBatch(h.pendingAfter)
+	h.pendingAfter = nil
+	h.pendingRow = 0
 }
 
 func (h *VisibleStateChangesHandle) cleanAfterBatch(src *batch.Batch) {
@@ -582,25 +598,50 @@ func (h *VisibleStateChangesHandle) forEachSnapshotRow(
 	}
 	pk := src.Vecs[scan.pkIdx]
 	if h.selectRows != nil {
-		selected, err := h.selectRows(pk)
+		// The selector can build its own probes with escaped keys. Charge
+		// this scratch space on both snapshots, separately from any results
+		// retained for comparison. Otherwise select one borrowed key at a time.
+		var reserved int64
+		size := int64(pk.Length())*visibleStateProbeBytes + 2*int64(len(pk.GetArea()))
+		ok, err := h.tryReserveBuffer(&reserved, size)
 		if err != nil {
 			return err
 		}
-		for _, row := range selected {
-			if err = ctx.Err(); err != nil {
+		if ok {
+			defer h.resources.ReleaseBuffer(reserved)
+			selected, err := h.selectRows(pk)
+			if err != nil {
 				return err
 			}
-			if err = visitRow(int(row)); err != nil {
-				return err
+			for _, row := range selected {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := visitRow(int(row)); err != nil {
+					return err
+				}
 			}
+			return nil
 		}
-		return nil
 	}
 	for row := range src.RowCount() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if h.primaryKeys != nil {
+		if h.selectRows != nil {
+			key, err := pk.Window(row, row+1)
+			if err != nil {
+				return err
+			}
+			selected, err := h.selectRows(key)
+			key.Free(h.mp)
+			if err != nil {
+				return err
+			}
+			if len(selected) == 0 {
+				continue
+			}
+		} else if h.primaryKeys != nil {
 			if _, selected := h.primaryKeys[string(pk.GetRawBytesAt(row))]; !selected {
 				continue
 			}
@@ -637,7 +678,17 @@ func (h *VisibleStateChangesHandle) putVisibleRows(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	entries := make([]engine.VisibleStateEntry, 0, min(src.RowCount(), objectio.BlockMaxRows))
+	// The entry list and spill grouping reference the input vectors. They
+	// still need space even when no payload fits in the resident store.
+	var reserved int64
+	count, err := h.reserveProbeRows(&reserved, min(src.RowCount(), objectio.BlockMaxRows))
+	if err != nil {
+		return 0, err
+	}
+	if reserved > 0 {
+		defer h.resources.ReleaseBuffer(reserved)
+	}
+	entries := make([]engine.VisibleStateEntry, 0, count)
 	var rowID *vector.Vector
 	if h.retainRowID {
 		rowID = src.Vecs[scan.rowIDIdx]
@@ -672,7 +723,7 @@ func (h *VisibleStateChangesHandle) putVisibleRows(
 	}
 	var maxRowBytes int
 	pk := src.Vecs[scan.pkIdx]
-	err := h.forEachSnapshotRow(ctx, src, scan, func(row int) error {
+	err = h.forEachSnapshotRow(ctx, src, scan, func(row int) error {
 		size := 4
 		if rowID != nil {
 			if rowID.IsNull(uint64(row)) {
@@ -951,45 +1002,18 @@ func (h *VisibleStateChangesHandle) prepareAfterWindow(ctx context.Context, data
 	if h.afterSpool != nil {
 		return h.prepareSpooledAfterWindow(ctx, data, tombstone)
 	}
-	var bytesUsed int64
 	var rowCount int
 	for {
-		src := h.pendingAfter
-		h.pendingAfter = nil
-		var err error
-		if src == nil {
-			src, err = h.readSnapshotBatch(ctx, &h.afterScan)
-			if err != nil {
-				return err
-			}
+		src, err := h.nextAfterBatch(ctx, data, tombstone)
+		if err != nil {
+			return err
 		}
 		if src == nil {
 			break
 		}
-		// Variable-width keys can be copied into the encoded keys, their
-		// normalized store keys, and the lookup maps.
-		pk := src.Vecs[h.afterScan.pkIdx]
-		bytes := int64(src.Allocated()) + int64(src.RowCount())*visibleStateAfterProbeBytes + 3*int64(len(pk.GetArea()))
-		if len(h.afterBatches) != 0 {
-			if bytesUsed+bytes > visibleStateAfterWindowBytes {
-				h.pendingAfter = src
-				break
-			}
-			if err = h.resources.ReserveBuffer(bytes); err != nil {
-				if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) {
-					// Keep the one read-ahead batch for the start of the next window.
-					h.pendingAfter = src
-					break
-				}
-				src.Clean(h.mp)
-				return err
-			}
-			h.afterReserved += bytes
-		}
 		h.afterBatches = append(h.afterBatches, src)
-		bytesUsed += bytes
 		rowCount += src.RowCount()
-		if !h.batchSpillIO || bytesUsed >= visibleStateAfterWindowBytes {
+		if !h.batchSpillIO || h.pendingAfter != nil || h.afterReserved == visibleStateAfterWindowBytes {
 			break
 		}
 	}
@@ -1001,7 +1025,7 @@ func (h *VisibleStateChangesHandle) prepareAfterWindow(ctx context.Context, data
 	for _, src := range h.afterBatches {
 		pk := src.Vecs[h.afterScan.pkIdx]
 		err := h.forEachSnapshotRow(ctx, src, &h.afterScan, func(row int) error {
-			key := h.encodeValue(pk, row)
+			key := visibleStateRawValue(pk, row)
 			keys = append(keys, key)
 			changes = append(changes, visibleStateAfterRow{
 				source: src, row: row, key: key, changed: true,
@@ -1015,6 +1039,115 @@ func (h *VisibleStateChangesHandle) prepareAfterWindow(ctx context.Context, data
 	return h.compareAfterRows(ctx, keys, changes)
 }
 
+func (h *VisibleStateChangesHandle) tryReserveBuffer(reserved *int64, size int64) (bool, error) {
+	if size > visibleStateAfterWindowBytes-*reserved {
+		return false, nil
+	}
+	if err := h.resources.ReserveBuffer(size); err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) {
+			return false, nil
+		}
+		return false, err
+	}
+	*reserved += size
+	return true, nil
+}
+
+// Keep batching as long as the shared allowance admits a group. A single
+// borrowed row can always make progress without retaining a probe window.
+func (h *VisibleStateChangesHandle) reserveProbeRows(reserved *int64, count int) (int, error) {
+	for count > 1 {
+		ok, err := h.tryReserveBuffer(reserved, int64(count)*visibleStateProbeBytes)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			break
+		}
+		count /= 2
+	}
+	return count, nil
+}
+
+func (h *VisibleStateChangesHandle) nextAfterBatch(ctx context.Context, data, tombstone *batch.Batch) (*batch.Batch, error) {
+	for !h.isBatchFull(data, tombstone) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if h.pendingAfter == nil {
+			src, err := h.readSnapshotBatch(ctx, &h.afterScan)
+			if err != nil || src == nil {
+				return nil, err
+			}
+			h.pendingAfter = src
+		}
+		src := h.pendingAfter
+		if h.pendingRow == 0 {
+			// Charge every retained batch, including the first. Probe keys
+			// borrow its vectors until releaseAfterWindow.
+			size := int64(src.Allocated()) + int64(src.RowCount())*visibleStateProbeBytes
+			ok, err := h.tryReserveBuffer(&h.afterReserved, size)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				h.pendingAfter = nil
+				return src, nil
+			}
+			if len(h.afterBatches) != 0 {
+				// Retry the read-ahead batch after releasing this window.
+				return nil, nil
+			}
+		}
+
+		// Keep only the active reader batch. Borrow a slice that fits this
+		// output and charge its probes. Smaller groups still share spill I/O.
+		n := min(src.RowCount()-h.pendingRow, int(h.coarseMaxRow)-data.RowCount())
+		count, err := h.reserveProbeRows(&h.afterReserved, n)
+		if err != nil {
+			return nil, err
+		}
+		if count > 1 {
+			start := h.pendingRow
+			h.pendingRow += count
+			return src.Window(start, h.pendingRow)
+		}
+		// With no room for even two probes, compare and emit each borrowed
+		// row directly, just like an unadmitted row from the spill store.
+		part, err := src.Window(h.pendingRow, h.pendingRow+n)
+		if err != nil {
+			return nil, err
+		}
+		err = h.forEachSnapshotRow(ctx, part, &h.afterScan, func(row int) error {
+			key := visibleStateRawValue(part.Vecs[h.afterScan.pkIdx], row)
+			return h.compareBorrowedRow(ctx, data, tombstone, visibleStateAfterRow{
+				source: part, row: row, key: key, changed: true,
+			})
+		})
+		part.Clean(h.mp)
+		if err != nil {
+			return nil, err
+		}
+		h.pendingRow += n
+		if h.pendingRow == src.RowCount() {
+			h.releasePendingAfter()
+		}
+	}
+	return nil, nil
+}
+
+func (h *VisibleStateChangesHandle) compareBorrowedRow(
+	ctx context.Context, data, tombstone *batch.Batch, change visibleStateAfterRow,
+) error {
+	err := h.beforeRows.PopBatch(ctx, [][]byte{change.key}, func(_ int, before []byte) error {
+		return h.matchAfterRow(&change, before)
+	})
+	if err != nil {
+		return err
+	}
+	return h.appendAfterChange(data, tombstone, &change)
+}
+
 func (h *VisibleStateChangesHandle) prepareSpooledAfterWindow(ctx context.Context, data, tombstone *batch.Batch) error {
 	if h.afterSpool.Len() == 0 {
 		return h.closeAfterSpool()
@@ -1026,7 +1159,7 @@ func (h *VisibleStateChangesHandle) prepareSpooledAfterWindow(ctx context.Contex
 		if h.isBatchFull(data, tombstone) {
 			return false, nil
 		}
-		bytesNeeded := int64(len(value)) + 2*int64(len(key)) + visibleStateAfterProbeBytes
+		bytesNeeded := int64(len(value)) + 2*int64(len(key)) + visibleStateProbeBytes
 		admitted, err := h.reserveReadback(&h.afterReserved, used+bytesNeeded)
 		if err != nil {
 			return false, err
@@ -1037,14 +1170,9 @@ func (h *VisibleStateChangesHandle) prepareSpooledAfterWindow(ctx context.Contex
 			}
 			// An oversized row or a full shared budget still permits a
 			// borrowed row to go straight through comparison to the output.
-			change := visibleStateAfterRow{spooled: value, key: key, changed: true}
-			err := h.beforeRows.PopBatch(ctx, [][]byte{key}, func(_ int, before []byte) error {
-				return h.matchAfterRow(&change, before)
+			return true, h.compareBorrowedRow(ctx, data, tombstone, visibleStateAfterRow{
+				spooled: value, key: key, changed: true,
 			})
-			if err != nil {
-				return false, err
-			}
-			return true, h.appendAfterChange(data, tombstone, &change)
 		}
 		used += bytesNeeded
 		key = bytes.Clone(key)
@@ -1075,19 +1203,11 @@ func (h *VisibleStateChangesHandle) reserveReadback(reserved *int64, needed int6
 	// Amortize admission checks for narrow rows. Under pressure, ask for
 	// only the bytes this row needs before ending the window.
 	grant := min(max(missing, mpool.MB), visibleStateAfterWindowBytes-*reserved)
-	err := h.resources.ReserveBuffer(grant)
-	if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) && grant != missing {
-		grant = missing
-		err = h.resources.ReserveBuffer(grant)
+	ok, err := h.tryReserveBuffer(reserved, grant)
+	if err == nil && !ok && grant != missing {
+		return h.tryReserveBuffer(reserved, missing)
 	}
-	if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	*reserved += grant
-	return true, nil
+	return ok, err
 }
 
 func (h *VisibleStateChangesHandle) compareAfterRows(
@@ -1108,33 +1228,37 @@ func (h *VisibleStateChangesHandle) matchAfterRow(change *visibleStateAfterRow, 
 	if err != nil {
 		return err
 	}
-	var after []byte
 	if change.source != nil {
-		after = h.encodeComparableRow(change.source, change.row, &h.afterScan)
+		change.changed = !h.matchesSnapshotRow(before.row, change.source, change.row)
 	} else {
 		spooled, err := decodeVisibleStateRow(change.key, change.spooled)
 		if err != nil {
 			return err
 		}
-		after = spooled.row
+		change.changed = !bytes.Equal(before.row, spooled.row)
 	}
 	change.foundBefore = true
-	change.changed = !bytes.Equal(before.row, after)
 	if change.changed && h.retainRowID && !h.skipDeletes {
 		change.beforeRowID = bytes.Clone(before.rowID)
 	}
 	return nil
 }
 
-func (h *VisibleStateChangesHandle) encodeComparableRow(src *batch.Batch, row int, scan *visibleStateSnapshotScan) []byte {
-	rowBytes := make([]byte, 0, 128)
+// Compare the same fields that putVisibleRows streams to the store, without
+// materializing another copy of the row (including its primary key).
+func (h *VisibleStateChangesHandle) matchesSnapshotRow(encoded []byte, src *batch.Batch, row int) bool {
 	var header [5]byte
-	for _, idx := range scan.compareIdxes {
+	for _, idx := range h.afterScan.compareIdxes {
 		fieldHeader, field := visibleStateField(src.Vecs[idx], row, &header)
-		rowBytes = append(rowBytes, fieldHeader...)
-		rowBytes = append(rowBytes, field...)
+		var ok bool
+		if encoded, ok = bytes.CutPrefix(encoded, fieldHeader); !ok {
+			return false
+		}
+		if encoded, ok = bytes.CutPrefix(encoded, field); !ok {
+			return false
+		}
 	}
-	return rowBytes
+	return len(encoded) == 0
 }
 
 func visibleStateField(vec *vector.Vector, row int, header *[5]byte) ([]byte, []byte) {
@@ -1146,10 +1270,6 @@ func visibleStateField(vec *vector.Vector, row int, header *[5]byte) ([]byte, []
 	field := vec.GetRawBytesAt(row)
 	binary.LittleEndian.PutUint32(header[1:], uint32(len(field)))
 	return header[:], field
-}
-
-func (h *VisibleStateChangesHandle) encodeValue(vec *vector.Vector, row int) []byte {
-	return bytes.Clone(visibleStateRawValue(vec, row))
 }
 
 func visibleStateRawValue(vec *vector.Vector, row int) []byte {

@@ -63,6 +63,8 @@ func (s visibleStateTombstoneSource) GetTombstones(_ context.Context, block *obj
 }
 
 type testVisibleStateStore struct {
+	onPut    func(int)
+	onProbe  func([][]byte)
 	rows     map[string][]byte
 	putErr   error
 	closeErr error
@@ -76,6 +78,9 @@ func newTestVisibleStateStore() *testVisibleStateStore {
 func (s *testVisibleStateStore) PutBatch(
 	ctx context.Context, entries []engine.VisibleStateEntry, writeValue func(int, io.Writer) error,
 ) error {
+	if s.onPut != nil {
+		s.onPut(len(entries))
+	}
 	if s.putErr != nil {
 		return s.putErr
 	}
@@ -93,6 +98,9 @@ func (s *testVisibleStateStore) PutBatch(
 }
 
 func (s *testVisibleStateStore) PopBatch(ctx context.Context, keys [][]byte, found func(int, []byte) error) error {
+	if s.onProbe != nil {
+		s.onProbe(keys)
+	}
 	for i, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -438,31 +446,39 @@ func TestVisibleStateChangesHandleNextChunksAndSkipsDeletes(t *testing.T) {
 	require.Nil(t, tombstone)
 }
 
-func TestVisibleStateChangesHandleNextReaderError(t *testing.T) {
-	mp := mpool.MustNewZeroNoFixed()
-	t.Cleanup(func() {
-		mpool.DeleteMPool(mp)
-	})
-
-	wantErr := errors.New("snapshot read failed")
-	h := newInt32VisibleStateHandle(mp, false, 1)
-	h.afterScan.readers = []engine.Reader{&scriptedReader{readErr: wantErr}}
-	t.Cleanup(func() {
-		require.NoError(t, h.Close())
-	})
-
-	data, tombstone, _, err := h.Next(context.Background(), mp)
-	require.ErrorIs(t, err, wantErr)
-	require.Nil(t, data)
-	require.Nil(t, tombstone)
+func TestVisibleStateChangesHandleNextError(t *testing.T) {
+	for _, failure := range []string{"reader", "reservation"} {
+		t.Run(failure, func(t *testing.T) {
+			mp := mpool.MustNewZeroNoFixed()
+			defer mpool.DeleteMPool(mp)
+			defer func() { require.Zero(t, mp.CurrNB()) }()
+			h := newInt32VisibleStateHandle(mp, false, 1)
+			defer func() { require.NoError(t, h.Close()) }()
+			reader := &scriptedReader{}
+			h.afterScan.readers = []engine.Reader{reader}
+			wantErr := errors.New("snapshot failed")
+			if failure == "reader" {
+				reader.readErr = wantErr
+			} else {
+				src := makeInt32Batch(t, mp, [][2]int32{{1, 10}, {2, 20}})
+				defer src.Clean(mp)
+				reader.batches = []*batch.Batch{src}
+				h.resources.(*testVisibleStateResources).reserveErr = wantErr
+			}
+			live := mp.CurrNB()
+			data, tombstone, _, err := h.Next(t.Context(), mp)
+			require.ErrorIs(t, err, wantErr)
+			require.Nil(t, data)
+			require.Nil(t, tombstone)
+			require.Equal(t, live, mp.CurrNB())
+		})
+	}
 }
 
 func TestVisibleStateChangesHandleSpillWindowRetainsRowsWhenBudgetIsFull(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	resources := newTestVisibleStateResources()
-	resources.reserveErr = moerr.NewMPoolCapacityNoCtxf("window budget reached")
-	resources.failAt = 2
 
 	h := newInt32VisibleStateHandle(mp, false, 1)
 	h.beforeRows = resources.store
@@ -476,6 +492,9 @@ func TestVisibleStateChangesHandleSpillWindowRetainsRowsWhenBudgetIsFull(t *test
 	defer before.Clean(mp)
 	putVisibleStateBatch(t, h, before, &h.beforeScan)
 
+	// Deny the second after batch while the first is still reserved.
+	resources.reserveErr = moerr.NewMPoolCapacityNoCtxf("window budget reached")
+	resources.failAt = resources.reserveCnt + 2
 	reader := &scriptedReader{}
 	for _, rows := range [][][2]int32{
 		{{1, 10}}, {{2, 22}, {3, 30}}, {{5, 50}, {6, 60}}, {{7, 70}},
@@ -522,6 +541,133 @@ func TestVisibleStateChangesHandleSpillWindowRetainsRowsWhenBudgetIsFull(t *test
 	require.Zero(t, resources.reserved)
 }
 
+func TestVisibleStateChangesHandleFirstWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		room    int64
+		maxRows uint32
+		cancel  bool
+	}{
+		{"admitted", mpool.MB, 1, false},
+		{"partial", 2 * visibleStateProbeBytes, 4, false},
+		{"occupied", 0, 1, false},
+		{"occupied large output", 0, 4, false},
+		{"cancel admitted", mpool.MB, 1, true},
+		{"cancel occupied", 0, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZeroNoFixed()
+			defer mpool.DeleteMPool(mp)
+			defer func() { require.Zero(t, mp.CurrNB()) }()
+			h := newInt32VisibleStateHandle(mp, false, tc.maxRows)
+			budget := newTestVisibleStateResources()
+			budget.limit = mpool.MB
+			initial := budget.limit - tc.room
+			budget.reserved = initial
+			h.resources, h.beforeRows = budget, budget.store
+			defer func() {
+				require.NoError(t, h.Close())
+				require.Equal(t, initial, budget.reserved)
+			}()
+			h.pkType = types.T_varchar.ToType()
+			h.beforeScan.types[0], h.afterScan.types[0], h.dataTypes[0] = h.pkType, h.pkType, h.pkType
+			src := newVisibleStateScanBatch(&h.afterScan)
+			defer src.Clean(mp)
+			for i := range 4 {
+				key := bytes.Repeat([]byte{byte(i + 1)}, 4*mpool.KB)
+				require.NoError(t, vector.AppendBytes(src.Vecs[0], key, false, mp))
+				require.NoError(t, vector.AppendFixed(src.Vecs[1], int32(i), false, mp))
+			}
+			src.SetRowCount(4)
+			// Skip the first row, keep one unchanged row and update the last two.
+			h.selectRows = func(pk *vector.Vector) ([]int64, error) {
+				if pk.Length() > 1 {
+					require.GreaterOrEqual(t, budget.reserved-initial, int64(len(pk.GetArea())))
+				}
+				rows := make([]int64, 0, pk.Length())
+				for i := range pk.Length() {
+					if pk.GetBytesAt(i)[0] != 1 {
+						rows = append(rows, int64(i))
+					}
+				}
+				return rows, nil
+			}
+			budget.store.onPut = func(rows int) {
+				if rows > 1 {
+					require.GreaterOrEqual(t, budget.reserved-initial, int64(rows)*visibleStateProbeBytes)
+				}
+			}
+			putVisibleStateBatch(t, h, src, &h.beforeScan)
+			require.Equal(t, initial, budget.reserved)
+			values := vector.MustFixedColWithTypeCheck[int32](src.Vecs[1])
+			values[2], values[3] = 12, 13
+			h.afterScan.readers = []engine.Reader{&scriptedReader{batches: []*batch.Batch{src}}}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var probed []byte
+			var largest int
+			budget.store.onProbe = func(keys [][]byte) {
+				charged := budget.reserved - initial
+				require.LessOrEqual(t, charged, tc.room)
+				if tc.room >= int64(src.Allocated()) {
+					require.GreaterOrEqual(t, charged, int64(src.Allocated()))
+				} else if len(keys) > 1 {
+					require.GreaterOrEqual(t, charged, int64(len(keys))*visibleStateProbeBytes)
+				}
+				largest = max(largest, len(keys))
+				for _, key := range keys {
+					probed = append(probed, key[0])
+				}
+			}
+			live := mp.CurrNB()
+			read := func(want ...int) {
+				t.Helper()
+				data, tombstone, _, err := h.Next(ctx, mp)
+				if data != nil {
+					defer data.Clean(mp)
+				}
+				if tombstone != nil {
+					defer tombstone.Clean(mp)
+				}
+				require.ErrorIs(t, err, ctx.Err())
+				if len(want) == 0 {
+					require.Nil(t, data)
+					require.Nil(t, tombstone)
+					require.Equal(t, initial, budget.reserved)
+					require.Equal(t, live, mp.CurrNB())
+					return
+				}
+				require.NotNil(t, data)
+				require.NotNil(t, tombstone)
+				require.Equal(t, len(want), data.RowCount())
+				require.Equal(t, len(want), tombstone.RowCount())
+				for row, i := range want {
+					require.Equal(t, int32(i+10), vector.GetFixedAtNoTypeCheck[int32](data.Vecs[1], row))
+					for _, out := range []*batch.Batch{data, tombstone} {
+						require.Equal(t, src.Vecs[0].GetBytesAt(i), out.Vecs[0].GetBytesAt(row))
+					}
+				}
+			}
+			if tc.maxRows == 1 {
+				read(2)
+				if tc.cancel {
+					cancel() // Next still owns queued changes or an unfinished input.
+				} else {
+					read(3)
+				}
+			} else {
+				read(2, 3)
+			}
+			read()
+			if !tc.cancel {
+				require.Equal(t, []byte{2, 3, 4}, probed)
+				require.Equal(t, tc.room > 0, largest > 1)
+			}
+		})
+	}
+}
+
 func TestVisibleStateChangesHandleChargesSpooledReadback(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
 	defer mpool.DeleteMPool(mp)
@@ -547,7 +693,10 @@ func TestVisibleStateChangesHandleChargesSpooledReadback(t *testing.T) {
 	_, err := h.putVisibleRows(t.Context(), after, &h.afterScan, h.afterSpool)
 	require.NoError(t, err)
 
+	var during int64
+	h.beforeRows.(*testVisibleStateStore).onProbe = func(_ [][]byte) { during = resources.reserved }
 	for _, key := range []int32{1, 2, 3} {
+		during = -1
 		resources.limit = limit
 		if key == 2 {
 			// The row must still reach the output while the budget cannot
@@ -563,11 +712,12 @@ func TestVisibleStateChangesHandleChargesSpooledReadback(t *testing.T) {
 		data.Clean(mp)
 		require.Equal(t, int64(3-key), h.afterSpool.Len())
 		if key == 2 {
-			require.Zero(t, resources.reserved)
+			require.Zero(t, during)
 		} else {
-			require.GreaterOrEqual(t, resources.reserved, int64(len(payload)))
-			require.LessOrEqual(t, resources.reserved, resources.limit)
+			require.GreaterOrEqual(t, during, int64(len(payload)))
+			require.LessOrEqual(t, during, resources.limit)
 		}
+		require.Zero(t, resources.reserved)
 	}
 	data, tombstone, _, err := h.Next(t.Context(), mp)
 	require.NoError(t, err)
@@ -886,6 +1036,7 @@ func TestVisibleStateChangesHandleProjectsHistoricalSchema(t *testing.T) {
 		beforeScan: visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
 		afterScan:  visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
 		beforeRows: newTestVisibleStateStore(),
+		resources:  newTestVisibleStateResources(),
 	}
 	require.NoError(t, h.initSchema(beforeDef, afterDef))
 
