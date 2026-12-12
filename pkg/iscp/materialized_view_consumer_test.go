@@ -298,7 +298,7 @@ func TestMaterializedViewConsumerFullRefreshLifecycle(t *testing.T) {
 				IncrementalSpec: tc.incrementalSpec,
 			}}
 			catalog := newMVTestCatalog(t, consumer.info)
-			catalog.stubTransactions(t)
+			catalog.stubTransactions(t, nil)
 			consumer.cnEngine = catalog
 			require.NoError(t, consumer.Consume(t.Context(), retriever))
 			require.Equal(t, tc.wantFullRefreshes*2, len(catalog.sqls))
@@ -559,7 +559,7 @@ func TestMaterializedViewConsumerAppliesInsertAndDeleteTail(t *testing.T) {
 		},
 	}
 	catalog := newMVTestCatalog(t, consumer.info, tableDef)
-	catalog.stubTransactions(t)
+	catalog.stubTransactions(t, nil)
 	consumer.cnEngine = catalog
 	catalog.relations["srcdb.events"].rows = [][]any{{[]byte("api"), int64(5)}}
 	require.NoError(t, consumer.Consume(t.Context(), retriever))
@@ -636,7 +636,7 @@ func TestMaterializedViewConsumerRoutesUnionAllTailBySource(t *testing.T) {
 	catalog := newMVTestCatalog(t, consumer.info,
 		&planpb.TableDef{DbName: "obs", Name: "events", TblId: 11, Cols: []*planpb.ColDef{{Name: "service", Typ: planpb.Type{Id: int32(types.T_varchar)}}}},
 		&planpb.TableDef{DbName: "cold", Name: "archive", TblId: 22, Cols: []*planpb.ColDef{{Name: "service", Typ: planpb.Type{Id: int32(types.T_varchar)}}}})
-	catalog.stubTransactions(t)
+	catalog.stubTransactions(t, nil)
 	consumer.cnEngine = catalog
 	require.NoError(t, consumer.Consume(t.Context(), retriever))
 	require.Equal(t, 1, watermarkUpdates)
@@ -761,7 +761,7 @@ func TestMaterializedViewForceResourceFailureDoesNotFullRefresh(t *testing.T) {
 				DbName: "db", Name: "events", DbId: 2, TblId: 11, TableType: "r",
 				Cols: []*planpb.ColDef{{Name: "service", Typ: types.T_varchar.ToType().PlanType()}},
 			})
-			catalog.stubTransactions(t)
+			catalog.stubTransactions(t, nil)
 			consumer := &MaterializedViewConsumer{
 				cnUUID: service, cnEngine: catalog, jobID: JobID{DBName: "db", TableName: "events"}, info: info,
 			}

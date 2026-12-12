@@ -148,15 +148,25 @@ func (c *mvTestCatalog) exec(ctx context.Context, sql, _ string, txn client.TxnO
 	}
 	return executor.Result{}, nil
 }
-func (c *mvTestCatalog) stubTransactions(t *testing.T) {
+
+func (c *mvTestCatalog) stubTransactions(t *testing.T, finish func(error) error) {
 	t.Helper()
-	stub := gostub.Stub(&runTxnWithSqlContext, func(ctx context.Context, _ engine.Engine, _ client.TxnClient, service string, account uint32, timeout time.Duration, resolve func(string, bool, bool) (any, error), data any, fn func(*sqlexec.SqlProcess, any) error) error {
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, account)
-		ctx, cancel := context.WithTimeout(ctx, timeout)
+	original := runTxnWithSqlContext
+	t.Cleanup(func() { runTxnWithSqlContext = original })
+	runTxnWithSqlContext = func(
+		ctx context.Context, _ engine.Engine, _ client.TxnClient, service string,
+		account uint32, timeout time.Duration, resolve func(string, bool, bool) (any, error),
+		data any, fn func(*sqlexec.SqlProcess, any) error, _ ...client.TxnOption,
+	) error {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(ctx, account), timeout)
 		defer cancel()
-		return fn(sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, service, c.txn, account, resolve)), data)
-	})
-	t.Cleanup(stub.Reset)
+		sqlCtx := sqlexec.NewSqlContext(ctx, service, c.txn, account, resolve)
+		err := fn(sqlexec.NewSqlProcessWithContext(sqlCtx), data)
+		if finish != nil {
+			return finish(err)
+		}
+		return err
+	}
 }
 
 func TestMaterializedViewForceFallbackRequiresKnownRollback(t *testing.T) {
@@ -186,10 +196,8 @@ func TestMaterializedViewForceFallbackRequiresKnownRollback(t *testing.T) {
 			}
 			catalog := newMVTestCatalog(t, info)
 			transactions := 0
-			stub := gostub.Stub(&runTxnWithSqlContext, func(ctx context.Context, _ engine.Engine, _ client.TxnClient, service string, account uint32, _ time.Duration, resolve func(string, bool, bool) (any, error), data any, fn func(*sqlexec.SqlProcess, any) error) error {
+			catalog.stubTransactions(t, func(err error) error {
 				transactions++
-				ctx = defines.AttachAccountId(ctx, account)
-				err := fn(sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, service, catalog.txn, account, resolve)), data)
 				if transactions == 1 {
 					require.ErrorIs(t, err, tc.operation)
 					if err != nil {
@@ -199,10 +207,9 @@ func TestMaterializedViewForceFallbackRequiresKnownRollback(t *testing.T) {
 				}
 				return err
 			})
-			t.Cleanup(stub.Reset)
 			r := &materializedViewBoundaryRetriever{MockRetriever: MockRetriever{dtype: ISCPDataType_Tail,
 				updateWatermark: func(context.Context, string, client.TxnOperator) error {
-					if transactions == 1 {
+					if transactions == 0 {
 						return tc.operation
 					}
 					return nil
