@@ -2238,6 +2238,32 @@ func (ae *aggExec) GroupGrow(more int) error {
 	return nil
 }
 
+// growExact gives an executor without groups one chunk of exactly rows
+// groups, at most AggBatchSize. GroupGrow reserves a full chunk; a DISTINCT
+// finalization replays each chunk into a scratch executor and sizes it to the
+// chunk's groups.
+func (ae *aggExec) growExact(rows int) error {
+	if len(ae.state) != 0 || rows > AggBatchSize {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if rows == 0 {
+		return nil
+	}
+	ae.state = make([]aggState, 1)
+	if err := ae.state[0].initWithAllocation(
+		ae.mp, 0, int32(rows), &ae.aggInfo, true, ae.allocation,
+	); err != nil {
+		ae.state = nil
+		return err
+	}
+	if _, _, err := ae.state[0].grow(ae.mp, int32(rows), true); err != nil {
+		ae.state[0].free(ae.mp)
+		ae.state = nil
+		return err
+	}
+	return nil
+}
+
 func (ae *aggExec) preAllocateGroupsWithNulls(more int, setNulls bool) error {
 	if more < 0 {
 		return moerr.NewInternalErrorNoCtxf("invalid more: %d", more)

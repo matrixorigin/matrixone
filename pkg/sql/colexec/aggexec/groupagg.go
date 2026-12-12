@@ -471,7 +471,19 @@ func (exec *groupAggExec) flushDistinct() (_ []*vector.Vector, retErr error) {
 	arg := vector.NewVec(argType, exec.mp)
 	defer arg.Free(exec.mp)
 	if !argType.IsVarlen() {
-		if err = arg.PreExtend(hashmap.UnitLimit, exec.mp); err != nil {
+		// One Step takes at most UnitLimit saved arguments: reserve no more
+		// than the executor holds.
+		saved := 0
+		for chunk := range exec.state {
+			st := &exec.state[chunk]
+			for _, c := range st.argCnt[:st.length] {
+				saved += int(c)
+			}
+			if saved >= hashmap.UnitLimit {
+				break
+			}
+		}
+		if err = arg.PreExtend(min(saved, hashmap.UnitLimit), exec.mp); err != nil {
 			return nil, err
 		}
 	}
@@ -500,7 +512,7 @@ func (exec *groupAggExec) flushDistinct() (_ []*vector.Vector, retErr error) {
 		if scratch, err = newGroupAggExec(exec.mp, exec.aggId, exec.def, false); err != nil {
 			return nil, err
 		}
-		if err = scratch.GroupGrow(int(st.length)); err != nil {
+		if err = scratch.growExact(int(st.length)); err != nil {
 			return nil, err
 		}
 		for row := 0; row < int(st.length); row++ {
