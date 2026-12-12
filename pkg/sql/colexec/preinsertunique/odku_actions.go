@@ -40,7 +40,7 @@ type odkuActions struct {
 	insertChecks, updateChecks           []odkueval.Check
 	fkChanges                            [][]colexec.ExpressionExecutor
 	incoming, current, old, nullImage    *batch.Batch
-	image, before, proposed              *batch.Batch
+	image, before, proposed, snapshot    *batch.Batch
 	updateInputs                         [2]*batch.Batch
 	keys, lastFKEligibility              *batch.Batch
 	eligible                             []bool
@@ -663,24 +663,98 @@ func (preInsertUnique *PreInsertUnique) checkODKUInsertSnapshot(proc *process.Pr
 	return nil
 }
 
-// Retain a contiguous run of validated inserts in the existing owner. Native
-// keys are claimed in source order. Flush the images before any later action
-// can consume an owner, or before the input batch becomes invalid.
-func (preInsertUnique *PreInsertUnique) insertODKUSourceRun(proc *process.Process) error {
-	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
-	rows := preInsertUnique.ctr.actionRows
-	start, owner := a.sourceRow, rows.images.RowCount()
-	count := a.source.RowCount()
+func (a *odkuActions) canApplyDirect() bool {
+	return a.target == odkuInsertTarget && a.directInsert ||
+		a.target == odkuSnapshotTarget && a.noopOrdinal >= 0
+}
+
+// Direct actions claim their owners in source order. Only the vectors are
+// deferred. A repeated owner needs its current image, so flush before the
+// scalar evaluator reads it or the child reuses the source batch.
+func (preInsertUnique *PreInsertUnique) applyDirectActions(proc *process.Process) error {
+	a, c, rows := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions, preInsertUnique.ctr.actionRows
+	n := a.source.RowCount()
 	defer func() {
 		clear(rows.changes)
 		clear(a.proposed.Vecs)
 		clear(a.keys.Vecs)
 		a.proposed.SetRowCount(1)
 		a.keys.SetRowCount(1)
+		if a.snapshot != nil {
+			clear(a.snapshot.Vecs)
+		}
 	}()
 	for i, column := range c.SourceColumns {
 		a.proposed.Vecs[i] = a.source.Vecs[column.GetCol().ColPos]
 	}
+	a.proposed.SetRowCount(n)
+	start := a.sourceRow
+	var keysBound, snapshotBound bool
+	for a.canApplyDirect() {
+		owner := rows.images.RowCount() + (a.sourceRow - start)
+		if a.target == odkuInsertTarget {
+			if !keysBound {
+				if err := preInsertUnique.bindDirectInsertKeys(proc); err != nil {
+					return err
+				}
+				keysBound = true
+			}
+			count, err := preInsertUnique.claimInserts(proc, owner)
+			if err != nil {
+				return err
+			}
+			a.sourceRow += count
+		} else {
+			if !snapshotBound {
+				if !preInsertUnique.bindDirectSnapshot(proc) {
+					break
+				}
+				snapshotBound = true
+			}
+			changed, known := preInsertUnique.directSnapshotChanged()
+			if !known {
+				break
+			}
+			if err := odkueval.EvaluateDirectNotNullChecksAt(a.updateChecks, a.snapshot, c.InputColumns, a.sourceRow, proc); err != nil {
+				return err
+			}
+			var weight uint64
+			if changed {
+				rowID := a.source.Vecs[c.OldColumns[c.RowIdColumn].GetCol().ColPos]
+				if err := preInsertUnique.claimODKUOrigin(proc, rowID, a.sourceRow, int64(owner)); err != nil {
+					return err
+				}
+				if err := preInsertUnique.markODKUWrite(proc, owner); err != nil {
+					return err
+				}
+				weight = 2
+			} else {
+				// No owner is needed. The original remains in the snapshot.
+				if a.sourceRow > start {
+					if err := preInsertUnique.appendODKURun(proc, start); err != nil {
+						return err
+					}
+				}
+				start = a.sourceRow + 1
+			}
+			if err := preInsertUnique.finishODKUAction(proc, weight); err != nil {
+				return err
+			}
+			a.sourceRow++
+		}
+		a.targetReady = false
+		if a.sourceRow == n {
+			break
+		}
+		if err := preInsertUnique.prepareODKUTarget(proc); err != nil {
+			return err
+		}
+	}
+	return preInsertUnique.appendODKURun(proc, start)
+}
+
+func (preInsertUnique *PreInsertUnique) bindDirectInsertKeys(proc *process.Process) error {
+	a, c, rows := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions, preInsertUnique.ctr.actionRows
 	for i, key := range c.Constraints {
 		v := a.proposed.Vecs[c.InputColumns[key.CurrentKey.GetCol().ColPos]]
 		a.keys.Vecs[i] = v
@@ -688,69 +762,44 @@ func (preInsertUnique *PreInsertUnique) insertODKUSourceRun(proc *process.Proces
 			next: v, knownMiss: key.TargetEligible && v == a.source.Vecs[key.InputKey.GetCol().ColPos],
 		}
 	}
-	a.proposed.SetRowCount(count)
-	a.keys.SetRowCount(count)
-	if err := validateODKUActionRow(proc, rows.images, a.proposed, count); err != nil {
-		return err
-	}
-	if err := preInsertUnique.validateODKUActionKeys(proc, a.keys, count); err != nil {
-		return err
-	}
-	// With one immutable arbitration key and no snapshot target, a successful
-	// insertion in the existing key index proves that this action is an insert.
-	// Stop at the first repeat so normal target resolution owns the update.
-	if count-start > 1 && len(c.Constraints) == 1 && rows.changes[0].knownMiss {
-		n, err := preInsertUnique.claimDirectInserts(proc)
-		if err != nil {
-			return err
-		}
-		if n > 0 {
-			if err := preInsertUnique.appendODKURun(proc, start, n, false); err != nil {
-				return err
-			}
-			a.sourceRow += n
-			a.targetReady = false
-			preInsertUnique.ctr.lastOrdinal = odkuSourceOrdinalAt(a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow-1)
-			a.logicalAffected += uint64(n)
-			return nil
-		}
-	}
-	for {
-		if err := odkueval.EvaluateDirectNotNullChecksAt(a.insertChecks, a.proposed, c.InputColumns, a.sourceRow, proc); err != nil {
-			return err
-		}
-		if err := preInsertUnique.checkODKUInsertSnapshot(proc); err != nil {
-			return err
-		}
-		for i := range rows.changes {
-			rows.changes[i].nextRow = a.sourceRow
-		}
-		slot, _, err := preInsertUnique.transitionODKUKeys(proc, int64(owner+a.sourceRow-start), rows.changes)
-		if err != nil {
-			return err
-		}
-		if slot >= 0 {
-			return preInsertUnique.odkuDuplicate(proc, slot, a.keys.Vecs[slot], a.sourceRow)
-		}
-		if err := preInsertUnique.finishODKUAction(proc, 1); err != nil {
-			return err
-		}
-		a.sourceRow++
-		a.targetReady = false
-		if a.sourceRow == count {
-			break
-		}
-		if err = preInsertUnique.prepareODKUTarget(proc); err != nil {
-			return err
-		}
-		if a.target != odkuInsertTarget {
-			break
-		}
-	}
-	return preInsertUnique.appendODKURun(proc, start, a.sourceRow-start, false)
+	a.keys.SetRowCount(a.source.RowCount())
+	return preInsertUnique.validateODKUActionKeys(proc, a.keys, a.source.RowCount())
 }
 
-func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process) (int, error) {
+func (preInsertUnique *PreInsertUnique) claimInserts(proc *process.Process, owner int) (int, error) {
+	a, c, rows := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions, preInsertUnique.ctr.actionRows
+	// One immutable key can admit consecutive misses with a single probe each.
+	if a.source.RowCount()-a.sourceRow > 1 && len(c.Constraints) == 1 && rows.changes[0].knownMiss {
+		n, err := preInsertUnique.claimDirectInserts(proc, int64(owner))
+		if err != nil {
+			return 0, err
+		}
+		if n > 0 {
+			preInsertUnique.ctr.lastOrdinal = odkuSourceOrdinalAt(a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow+n-1)
+			a.logicalAffected += uint64(n)
+			return n, nil
+		}
+	}
+	if err := odkueval.EvaluateDirectNotNullChecksAt(a.insertChecks, a.proposed, c.InputColumns, a.sourceRow, proc); err != nil {
+		return 0, err
+	}
+	if err := preInsertUnique.checkODKUInsertSnapshot(proc); err != nil {
+		return 0, err
+	}
+	for i := range rows.changes {
+		rows.changes[i].nextRow = a.sourceRow
+	}
+	slot, _, err := preInsertUnique.transitionODKUKeys(proc, int64(owner), rows.changes)
+	if err != nil {
+		return 0, err
+	}
+	if slot >= 0 {
+		return 0, preInsertUnique.odkuDuplicate(proc, slot, a.keys.Vecs[slot], a.sourceRow)
+	}
+	return 1, preInsertUnique.finishODKUAction(proc, 1)
+}
+
+func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process, owner int64) (int, error) {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	key, v := &preInsertUnique.ctr.acceptedKeys[0], a.keys.Vecs[0]
 	// Floating keys use a separate physical-identity encoder. Grouping can
@@ -761,7 +810,6 @@ func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process
 	prior := a.source.Vecs[c.Constraints[0].PriorTarget.GetCol().ColPos]
 	ordinals := a.source.Vecs[c.SourceOrdinal.GetCol().ColPos]
 	last := preInsertUnique.ctr.lastOrdinal
-	owner := int64(preInsertUnique.ctr.actionRows.images.RowCount())
 	capacity := key.index.GroupCapacity()
 	start, end := a.sourceRow, a.sourceRow
 	for ; end < v.Length(); end++ {
@@ -832,8 +880,7 @@ func (preInsertUnique *PreInsertUnique) physicalODKUChange(row int) bool {
 	if !rows.hasOrigin(row) {
 		return true
 	}
-	if rows.writeMask == nil || row/64 >= rows.writeMask.Length() ||
-		vector.GetFixedAtNoTypeCheck[uint64](rows.writeMask, row/64)&(1<<uint(row%64)) == 0 {
+	if rows.writeMask == nil || !odkuWriteAt(vector.MustFixedColNoTypeCheck[uint64](rows.writeMask), row) {
 		return false
 	}
 	for _, column := range c.UpdateColumns {
@@ -1029,19 +1076,13 @@ func (preInsertUnique *PreInsertUnique) callODKUActions(proc *process.Process) (
 					return result, nil
 				}
 			}
-			if a.target == odkuSnapshotTarget && a.noopOrdinal >= 0 {
-				if err := preInsertUnique.appendDirectSnapshots(proc); err != nil {
+			if a.canApplyDirect() {
+				if err := preInsertUnique.applyDirectActions(proc); err != nil {
 					return vm.CancelResult, err
 				}
-				if !a.targetReady || a.target != odkuSnapshotTarget {
+				if !a.targetReady {
 					continue
 				}
-			}
-			if a.directInsert && a.target == odkuInsertTarget {
-				if err := preInsertUnique.insertODKUSourceRun(proc); err != nil {
-					return vm.CancelResult, err
-				}
-				continue
 			}
 			if err := preInsertUnique.applyODKUAction(proc); err != nil {
 				return vm.CancelResult, err
