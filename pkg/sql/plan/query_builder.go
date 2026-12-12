@@ -91,7 +91,9 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
-	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
+	if ordinals, archiveReplay := TableDumpSchemaReplay(ctx.GetContext()); archiveReplay {
+		bound = WithTableDumpSchemaReplay(bound, ordinals)
+	} else if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
 		bound = WithLegacyTableExpressionReplay(bound)
 	}
 	if function.LegacyFloatStringBounds(ctx.GetContext()) {

@@ -19,6 +19,8 @@ remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_nn/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_nn/objects/*';
+remove files from stage if exists 'stage://table_dump_load_stage/timestamp_precision/*';
+remove files from stage if exists 'stage://table_dump_load_stage/current_clock/*';
 
 create table src (id int primary key, value varchar(32));
 insert into src values (1, 'one'), (2, 'two'), (3, 'three');
@@ -335,6 +337,55 @@ insert into restored_narrow values (3, 1, 256);
 select id, n, bytes from restored_narrow order by id;
 drop stage table_dump_narrow_random_stage;
 
+-- Empty-target archive replay preserves legacy implicit DEFAULT and ON UPDATE bindings.
+set @dump_explicit_timestamp_defaults = @@explicit_defaults_for_timestamp;
+set explicit_defaults_for_timestamp = off;
+create table timestamp_src (id int primary key, v timestamp(3), payload int);
+set explicit_defaults_for_timestamp = on;
+dump table timestamp_src to 'stage://table_dump_load_stage/timestamp_precision' metadata only;
+load table timestamp_dst from 'stage://table_dump_load_stage/timestamp_precision';
+set timestamp = 1704888000.123456;
+insert into timestamp_dst (id, payload) values (1, 10);
+select id, payload, unix_timestamp(v) = 1704888000.123 as exact_time from timestamp_dst;
+set timestamp = 1704888001.456789;
+update timestamp_dst set payload = 20 where id = 1;
+select id, payload, unix_timestamp(v) = 1704888001.457 as exact_time from timestamp_dst;
+set timestamp = 0;
+set explicit_defaults_for_timestamp = @dump_explicit_timestamp_defaults;
+
+-- Producer-qualified v1 replay recovers the archived default.
+create table current_clock_src (id int primary key, v timestamp null default current_timestamp() on update current_timestamp(), payload int);
+dump table current_clock_src to 'stage://table_dump_load_stage/current_clock' metadata only;
+load table current_clock_dst from 'stage://table_dump_load_stage/current_clock';
+set timestamp = 1704888000.123456;
+insert into current_clock_dst (id, payload) values (1, 10);
+select id, unix_timestamp(v) = 1704888000 as exact_time from current_clock_dst;
+set timestamp = 1704888001.456789;
+update current_clock_dst set payload = 20 where id = 1;
+select id, unix_timestamp(v) = 1704888001 as exact_time from current_clock_dst;
+set timestamp = 0;
+
+drop stage if exists table_dump_release_clock_stage;
+create stage table_dump_release_clock_stage url = 'file://$resources/table_dump_timestamp_v429/';
+set timestamp = 1704888000.123456;
+load table ordinary_ts_nullable from 'stage://table_dump_release_clock_stage/ts_nullable';
+load table ordinary_ts_nested from 'stage://table_dump_release_clock_stage/ts_nested';
+select count(*) as restored_tables from information_schema.tables where table_schema = database() and table_name in ('ordinary_ts_nullable', 'ordinary_ts_nested');
+load table restored_ts_nullable from 'stage://table_dump_release_clock_stage/ts_nullable' with release 'v4.2.9' checksum '45d56ee0875c5ef5bfde119df8849a7a42e09f7f3b84336b85314c4a32537786';
+insert into restored_ts_nullable(id) values (2);
+select id, microsecond(v) = if(id = 1, 176436, 123456) as exact_time from restored_ts_nullable order by id;
+load table restored_ts_nested from 'stage://table_dump_release_clock_stage/ts_nested' with release 'v4.2.9' checksum '1b9073c8541e9380f3612b29a75c5ce3753791f4da93b6f95b140ab964dc5b54';
+insert into restored_ts_nested(id) values (2);
+select id, microsecond(v) = if(id = 1, 705527, 123456) as exact_time from restored_ts_nested order by id;
+load table restored_ts_explicit from 'stage://table_dump_release_clock_stage/ts_explicit' with release 'v4.2.9' checksum 'be38d37fe4698bacd7dff601fb6e5e8e8a3a04803f94557ff7c57c5b4ca23692';
+insert into restored_ts_explicit(id) values (2);
+select id, microsecond(v) = if(id = 1, 233000, 123000) as exact_time from restored_ts_explicit order by id;
+load table ordinary_ts_explicit from 'stage://table_dump_release_clock_stage/ts_explicit';
+insert into ordinary_ts_explicit(id) values (2);
+select id, microsecond(v) = if(id = 1, 233000, 123000) as exact_time from ordinary_ts_explicit order by id;
+set timestamp = 0;
+drop stage table_dump_release_clock_stage;
+
 drop database table_dump_load_bvt;
 remove files from stage if exists 'stage://table_dump_load_stage/full/*';
 remove files from stage if exists 'stage://table_dump_load_stage/full/objects/*';
@@ -352,4 +403,6 @@ remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_nn/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_nn/objects/*';
+remove files from stage if exists 'stage://table_dump_load_stage/timestamp_precision/*';
+remove files from stage if exists 'stage://table_dump_load_stage/current_clock/*';
 drop stage table_dump_load_stage;

@@ -65,4 +65,41 @@ insert into t_repro2 values (current_timestamp(6), current_timestamp(3));
 select extract(microsecond from dt0) as d0, extract(microsecond from ts0) t0 from t_repro2;
 drop table t_repro2;
 
+-- Check new DEFAULT declarations before the table is published (#33577).
+create table t_default_mismatch (id int primary key, v timestamp(3) default current_timestamp(6));
+-- @session:id=1{
+use test_timestamp_precision;
+select count(*) as table_count from information_schema.tables where table_schema = 'test_timestamp_precision' and table_name = 't_default_mismatch';
+insert into t_default_mismatch (id) values (1);
+select id, v is not null as has_value from t_default_mismatch;
+-- @session}
+create table t_default_omitted (v timestamp(3) default current_timestamp);
+create table t_default_alias (v timestamp(6) default localtime(3));
+create table t_default_datetime (v datetime(3) default now(6));
+create table t_default_match (id int primary key, v timestamp(3) default current_timestamp(3));
+alter table t_default_match modify column v timestamp(3) default current_timestamp(6);
+set timestamp = 1704888000.123456;
+insert into t_default_match (id) values (1);
+set timestamp = 0;
+-- @session:id=2{
+use test_timestamp_precision;
+select id, v is not null as has_value from t_default_match;
+select datetime_precision from information_schema.columns where table_schema = 'test_timestamp_precision' and table_name = 't_default_match' and column_name = 'v';
+select unix_timestamp(v) = 1704888000.123 as statement_time_matches from t_default_match;
+-- @session}
+
+-- Legacy implicit DEFAULT and ON UPDATE must both retain precision in SHOW CREATE.
+set explicit_defaults_for_timestamp = off;
+create table t_implicit_timestamp (id int primary key, v timestamp(3), payload int);
+set explicit_defaults_for_timestamp = on;
+show create table t_implicit_timestamp;
+create table t_replayed_timestamp (id int primary key, v timestamp(3) not null default current_timestamp(3) on update current_timestamp(3), payload int);
+set timestamp = 1704888000.123456;
+insert into t_replayed_timestamp (id, payload) values (1, 10);
+select id, payload, unix_timestamp(v) = 1704888000.123 as statement_time_matches from t_replayed_timestamp;
+set timestamp = 1704888001.456789;
+update t_replayed_timestamp set payload = 20 where id = 1;
+select id, payload, unix_timestamp(v) = 1704888001.457 as statement_time_matches from t_replayed_timestamp;
+set timestamp = 0;
+
 drop database test_timestamp_precision;

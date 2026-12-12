@@ -4930,6 +4930,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			var err error
 			previousSuppressDefaultValueBindType := b.suppressDefaultValueBindType
 			previousInetNtoaNumericLiteralContext := b.inetNtoaNumericLiteralContext
+			if literal, ok := arg.(*tree.NumVal); ok && (literal.ValType == tree.P_int64 || literal.ValType == tree.P_uint64) {
+				switch name {
+				case "current_timestamp", "now", "localtime", "localtimestamp":
+					// The precision literal has its own integer domain, even for VARCHAR destinations.
+					b.suppressDefaultValueBindType = true
+				}
+			}
 			if strings.EqualFold(name, "inet_ntoa") && isDirectInetNtoaNumericLiteral(arg) {
 				// The destination type of a DEFAULT/CTAS expression must not turn
 				// a compile-time numeric literal into VARCHAR before INET_NTOA
@@ -10308,6 +10315,11 @@ func bindFuncExprImplByPlanExpr(
 			if fsp, ok := temporalFunctionFSPFromPlanExpr(args[0]); ok {
 				returnType.Scale = fsp
 			} else if returnType.Oid == types.T_timestamp {
+				returnType.Scale = 6
+			}
+		} else if len(args) == 0 && ctx.Value(tableDumpLegacyClockKey{}) != nil {
+			switch name {
+			case "current_timestamp", "now", "localtime", "localtimestamp":
 				returnType.Scale = 6
 			}
 		}
