@@ -268,7 +268,7 @@ func classifyStatementWrite(
 	case *tree.CreateTable:
 		return dispositionForPersistentWrite(!st.Temporary)
 	case *tree.DropTable:
-		return dispositionForPersistentWrite(len(capturePersistentDropTableTargets(ses, st, defaultDatabase)) > 0)
+		return dispositionForPersistentWrite(dropsPersistentTable(ses, st, defaultDatabase))
 	case *tree.TruncateTable:
 		return dispositionForPersistentWrite(st.Name == nil || !isSessionTemporaryTable(ses, st.Name, defaultDatabase))
 	case *tree.AlterTable:

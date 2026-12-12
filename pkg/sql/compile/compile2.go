@@ -693,6 +693,8 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			err = runC.runPipelineAttempt(func() error {
 				preRunWall = carriedPreRunWall + time.Since(preRunOnceStart)
 				attemptPreRunWall = preRunWall
+				// A retry or prepared execution may turn a creation into a no-op.
+				runC.createdTable = nil
 				runC.MessageBoard.BeforeRunonce()
 				// Calculate time spent between the start and runOnce execution
 				if !isInExecutor {
@@ -899,6 +901,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		return nil, err
 	}
 	queryResult.AffectRows = runC.getAffectedRows()
+	queryResult.CreatedTable = runC.createdTable
 	if c.uid != "mo_logger" &&
 		strings.Contains(strings.ToLower(c.sql), "insert") &&
 		(strings.Contains(c.sql, "{MO_TS =") ||

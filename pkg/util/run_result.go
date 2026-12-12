@@ -16,4 +16,12 @@ package util
 
 type RunResult struct {
 	AffectRows uint64
+	// CreatedTable is set only for a new persistent table. A successful
+	// CREATE TABLE IF NOT EXISTS can leave it nil, regardless of row count.
+	CreatedTable *CreatedTable
+}
+
+type CreatedTable struct {
+	Database string
+	Name     string
 }

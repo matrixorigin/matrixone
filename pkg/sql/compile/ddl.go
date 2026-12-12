@@ -68,6 +68,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -2718,6 +2719,11 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 		if err = c.refreshViewsAfterRelationMutation(dbName, tblName, 0, 0); err != nil {
 			return err
 		}
+	}
+	// A skipped CREATE returns before this point. Report the actual persistent
+	// target only after CTAS and the remaining DDL work have succeeded.
+	if !isTemp && clone == nil {
+		c.createdTable = &util.CreatedTable{Database: dbName, Name: tblName}
 	}
 	return nil
 }

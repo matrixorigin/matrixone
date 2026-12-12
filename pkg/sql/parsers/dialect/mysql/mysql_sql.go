@@ -23639,7 +23639,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:6280
 		{
-			var name = tree.Identifier(yyDollar[4].cstrUnion().Compare())
+			var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName(yyDollar[4].cstrUnion().Origin()))
 			var ifExists = yyDollar[3].boolValUnion()
 			yyLOCAL = tree.NewDropDatabase(name, ifExists)
 		}
@@ -23649,7 +23649,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:6286
 		{
-			var name = tree.Identifier(yyDollar[4].cstrUnion().Compare())
+			var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName(yyDollar[4].cstrUnion().Origin()))
 			var ifExists = yyDollar[3].boolValUnion()
 			yyLOCAL = tree.NewDropDatabase(name, ifExists)
 		}

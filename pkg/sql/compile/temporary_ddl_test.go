@@ -457,6 +457,7 @@ func TestExecutorTemporaryCreateUsesParentTransaction(t *testing.T) {
 	c.pn = pn
 
 	require.NoError(t, (&Scope{Plan: pn}).CreateTable(c))
+	require.Nil(t, c.createdTable)
 	require.Len(t, owner.tables, 1)
 	require.Empty(t, owner.published)
 	require.Empty(t, owner.retired)
