@@ -51,3 +51,38 @@ func TestSpecialIntegerKernelsNulls(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatIntegerPrecisionDefaultLocaleFastPath(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		name   string
+		locale FunctionTestInput
+		want   []string
+	}{
+		{
+			name:   "constant explicit default",
+			locale: NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"en_US"}, nil),
+			want:   []string{"1,234.00", "1,234.00", "1,234.00"},
+		},
+		{
+			name:   "dynamic default non-default and invalid locales",
+			locale: NewFunctionTestInput(types.T_varchar.ToType(), []string{"en_US", "de_DE", "invalid"}, nil),
+			want:   []string{"1,234.00", "1.234,00", "1,234.00"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caseData := NewFunctionTestCase(
+				proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(types.T_int64.ToType(), []int64{1234, 1234, 1234}, nil),
+					NewFunctionTestInput(types.T_int64.ToType(), []int64{2, 2, 2}, nil),
+					tc.locale,
+				},
+				NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, nil),
+				formatIntegerPrecision,
+			)
+			succeed, info := caseData.RunAndFree()
+			require.True(t, succeed, info)
+		})
+	}
+}
