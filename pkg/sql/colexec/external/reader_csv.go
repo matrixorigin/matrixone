@@ -16,6 +16,7 @@ package external
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -478,24 +479,11 @@ func (r *CsvReader) transJsonObject2Lines(ctx context.Context, str string, attrs
 			return nil, moerr.NewInvalidInputf(ctx, "the attr %s is not in json", attr.ColName)
 		}
 
-		valN := g.Values[ki]
-		if valN.V == nil {
-			res[attr.ColFieldIndex] = csvparser.Field{IsNull: true}
-			continue
+		field, err := r.jsonLineField(ctx, g.Values[ki], types.T(cols[idx].Typ.Id))
+		if err != nil {
+			return nil, err
 		}
-
-		tp := cols[idx].Typ.Id
-		if tp == int32(types.T_json) {
-			data, err := valN.ByteJsonRaw()
-			if err != nil {
-				return nil, err
-			}
-			res[attr.ColFieldIndex] = csvparser.Field{Val: string(data)}
-			continue
-		}
-
-		val := fmt.Sprint(valN)
-		res[attr.ColFieldIndex] = csvparser.Field{Val: val, IsNull: val == JsonNull}
+		res[attr.ColFieldIndex] = field
 	}
 	return res, nil
 }
@@ -540,25 +528,53 @@ func (r *CsvReader) transJsonArray2Lines(ctx context.Context, str string, attrs 
 			return nil, moerr.NewInvalidInput(ctx, str+" , wrong number of colunms")
 		}
 
-		if valN.V == nil {
-			res = append(res, csvparser.Field{IsNull: true})
-			continue
+		field, err := r.jsonLineField(ctx, valN, types.T(cols[idx].Typ.Id))
+		if err != nil {
+			return nil, err
 		}
-
-		tp := cols[idx].Typ.Id
-		if tp == int32(types.T_json) {
-			data, err := valN.ByteJsonRaw()
-			if err != nil {
-				return nil, err
-			}
-			res = append(res, csvparser.Field{Val: string(data)})
-			continue
-		}
-
-		val := fmt.Sprint(valN)
-		res = append(res, csvparser.Field{Val: val, IsNull: val == JsonNull})
+		res = append(res, field)
 	}
 	return res, nil
+}
+
+// JsonBinaryKey tags a Base64 payload in JSONLINE OUTFILE output.
+const JsonBinaryKey = "$binary"
+
+// Both object and array records use the destination type to interpret a field.
+// Determine NULL before decoding so arbitrary bytes (including \N) survive.
+func (r *CsvReader) jsonLineField(ctx context.Context, node bytejson.Node, typ types.T) (csvparser.Field, error) {
+	if node.V == nil {
+		return csvparser.Field{IsNull: true}, nil
+	}
+	switch typ {
+	case types.T_json:
+		data, err := node.ByteJsonRaw()
+		if err != nil {
+			return csvparser.Field{}, err
+		}
+		return csvparser.Field{Val: string(data)}, nil
+	case types.T_binary, types.T_varbinary, types.T_blob:
+		group, ok := node.V.(*bytejson.Group)
+		source := "legacy JSONLINE binary column"
+		if ok && group.Obj && len(group.Keys) == 1 && group.Keys[0] == JsonBinaryKey {
+			node = group.Values[0]
+			source = "JSONLINE " + JsonBinaryKey
+		} else if r.param == nil || r.param.Extern == nil || r.param.Extern.JsonBinary != plan.JSONBinaryLegacyBase64 {
+			return csvparser.Field{Val: node.String()}, nil
+		}
+		encoded, ok := node.V.(string)
+		if !ok {
+			return csvparser.Field{}, moerr.NewInvalidInputf(ctx, "%s payload must be a string", source)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return csvparser.Field{}, moerr.NewInvalidInputf(ctx, "invalid base64 payload in %s", source)
+		}
+		return csvparser.Field{Val: string(decoded)}, nil
+	default:
+		val := fmt.Sprint(node)
+		return csvparser.Field{Val: val, IsNull: val == JsonNull}, nil
+	}
 }
 
 // isExternalErrorAttr reports whether an attribute is one of the synthesized

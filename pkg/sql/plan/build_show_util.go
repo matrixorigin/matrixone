@@ -1560,6 +1560,7 @@ func formatInfileExternalOptionsForShowCreate(param *tree.ExternParam, noBacksla
 	// The CSV reader skips lines whose raw prefix matches COMMENT, so the marker
 	// changes which rows are returned; round-trip it (omitted when unset).
 	appendInfileOptionForShowCreate(&parts, "COMMENT", GetCSVComment(param), noBackslashEscapes)
+	appendInfileOptionForShowCreate(&parts, "JSON_BINARY", param.JsonBinary, noBackslashEscapes)
 	appendHivePartitionOptionsForShowCreate(&parts, param, true, noBackslashEscapes)
 	return " INFILE{" + strings.Join(parts, ",") + "}"
 }
@@ -1596,6 +1597,7 @@ func formatS3ExternalOptionsForShowCreate(param *tree.ExternParam, noBackslashEs
 	appendExternalOptionForShowCreate(&parts, "compression", param.CompressType, false, noBackslashEscapes)
 	appendExternalOptionForShowCreate(&parts, "format", param.Format, false, noBackslashEscapes)
 	appendExternalOptionForShowCreate(&parts, "jsondata", param.JsonData, false, noBackslashEscapes)
+	appendExternalOptionForShowCreate(&parts, JSONBinaryOptionKey, param.JsonBinary, false, noBackslashEscapes)
 	if pattern, ok := GetWriteFilePattern(param); ok {
 		appendExternalOptionForShowCreate(&parts, ExternalWriteFilePatternKey, pattern, false, noBackslashEscapes)
 	}
