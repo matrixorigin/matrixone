@@ -214,7 +214,7 @@ func isDirectOrderColumn(astExpr tree.Expr) bool {
 	return ok && !name.Star
 }
 
-func (ctx *BindContext) isNaturalOrderOutput(field *SelectField, name string) bool {
+func (bc *BindContext) isNaturalOrderOutput(field *SelectField, name string) bool {
 	if field.aliasName != "" {
 		return false
 	}
@@ -222,7 +222,7 @@ func (ctx *BindContext) isNaturalOrderOutput(field *SelectField, name string) bo
 	if !ok || column.Star {
 		return false
 	}
-	natural, ok := ctx.naturalColumnName(field.pos, column)
+	natural, ok := bc.naturalColumnName(field.pos, column)
 	return ok && natural == name
 }
 
