@@ -1335,8 +1335,16 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 		source.OriginString != target.OriginString {
 		return true
 	}
-	return !proto.Equal(source.Expr, target.Expr) ||
-		isTemporalBigIntAssignmentWrapper(source.Expr) != isTemporalBigIntAssignmentWrapper(target.Expr)
+	if isTemporalBigIntAssignmentWrapper(source.Expr) != isTemporalBigIntAssignmentWrapper(target.Expr) {
+		return true
+	}
+	// Only generated expressions referencing DEFAULT(...) fold base-column
+	// defaults into the bound expression while keeping OriginString unchanged;
+	// ordinary column reordering changes ColPos without changing semantics.
+	if strings.Contains(strings.ToLower(source.OriginString), "default") {
+		return !proto.Equal(source.Expr, target.Expr)
+	}
+	return false
 }
 
 func appendAlterGeneratedDependents(
