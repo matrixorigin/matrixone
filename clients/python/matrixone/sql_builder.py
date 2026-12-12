@@ -561,6 +561,15 @@ class MatrixOneSQLBuilder:
             sql = f"INSERT INTO {self._from_table} ({columns_str}) VALUES {values_str}"
             return sql, params
 
+    def _mutation_pagination(self) -> str:
+        offset = self._offset_count
+        if offset is not None and (type(offset) is not int or not 0 <= offset < 2**64):
+            raise ValueError("Mutation offset must be an unsigned 64-bit integer")
+        clause = render_limit_clause(self._limit_count, offset)
+        if offset is not None:
+            clause += f" OFFSET {offset}"
+        return f" {clause}" if clause else ""
+
     def _build_update(self) -> Tuple[str, List[Any]]:
         """Build UPDATE query"""
         if not self._update_set_columns:
@@ -579,9 +588,7 @@ class MatrixOneSQLBuilder:
         sql = f"UPDATE {self._from_table} SET {set_clause} {where_clause}"
         if self._order_by_columns:
             sql += " ORDER BY " + ", ".join(self._order_by_columns)
-        if self._limit_count is not None:
-            sql += f" LIMIT {self._limit_count}"
-        return sql, params
+        return sql + self._mutation_pagination(), params
 
     def _build_delete(self) -> Tuple[str, List[Any]]:
         """Build DELETE query"""
@@ -595,9 +602,7 @@ class MatrixOneSQLBuilder:
         sql = f"DELETE FROM {self._from_table} {where_clause}"
         if self._order_by_columns:
             sql += " ORDER BY " + ", ".join(self._order_by_columns)
-        if self._limit_count is not None:
-            sql += f" LIMIT {self._limit_count}"
-        return sql, params
+        return sql + self._mutation_pagination(), params
 
     def build_with_parameter_substitution(self) -> str:
         """
@@ -782,6 +787,7 @@ def build_update_query(
     use_parameter_substitution: bool = False,
     order_by: Optional[List[str]] = None,
     limit: Optional[int] = None,
+    offset: Optional[int] = None,
 ) -> Union[str, Tuple[str, List[Any]]]:
     """
     Build UPDATE query using unified SQL builder.
@@ -795,6 +801,7 @@ def build_update_query(
         use_parameter_substitution: Whether to substitute parameters directly
         order_by: ORDER BY expressions
         limit: Maximum number of affected rows (zero affects no rows)
+        offset: Matching rows to skip before the mutation
 
     Returns:
 
@@ -806,6 +813,8 @@ def build_update_query(
         builder.order_by(*order_by)
     if limit is not None:
         builder.limit(limit)
+    if offset is not None:
+        builder.offset(offset)
 
     builder._add_where_conditions(where_conditions, where_params)
 
@@ -822,6 +831,7 @@ def build_delete_query(
     use_parameter_substitution: bool = False,
     order_by: Optional[List[str]] = None,
     limit: Optional[int] = None,
+    offset: Optional[int] = None,
 ) -> Union[str, Tuple[str, List[Any]]]:
     """
     Build DELETE query using unified SQL builder.
@@ -834,6 +844,7 @@ def build_delete_query(
         use_parameter_substitution: Whether to substitute parameters directly
         order_by: ORDER BY expressions
         limit: Maximum number of affected rows (zero affects no rows)
+        offset: Matching rows to skip before the mutation
 
     Returns:
 
@@ -845,6 +856,8 @@ def build_delete_query(
         builder.order_by(*order_by)
     if limit is not None:
         builder.limit(limit)
+    if offset is not None:
+        builder.offset(offset)
 
     builder._add_where_conditions(where_conditions, where_params)
 
