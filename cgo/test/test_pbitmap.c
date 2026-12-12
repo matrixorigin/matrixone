@@ -46,6 +46,17 @@ static size_t distinct(uint64_t *k, size_t n) {
     return u;
 }
 
+typedef struct {
+    uint64_t *out;
+    size_t n, cap, stop;
+} visit_t;
+
+static bool visit(uint64_t key, void *state) {
+    visit_t *v = state;
+    if (v->n < v->cap) v->out[v->n] = key;
+    return ++v->n != v->stop;
+}
+
 // check compares a finalized bitmap with the distinct keys want[0..n).
 static void check(void *pb, const uint64_t *want, size_t n, const char *msg) {
     CHECK(mo_pbitmap_count(pb) == n, msg);
@@ -56,6 +67,14 @@ static void check(void *pb, const uint64_t *want, size_t n, const char *msg) {
     CHECK(mo_pbitmap_keys(pb, got, n) == n, msg);
     CHECK(n == 0 || memcmp(got, want, n * 8) == 0, msg);
     if (n) CHECK(mo_pbitmap_keys(pb, got, n - 1) == SIZE_MAX, msg);
+    // the walk visits each key once, in any order, and stops when fn returns false
+    visit_t v = {got, 0, n + 1, SIZE_MAX};
+    CHECK(mo_pbitmap_foreach(pb, visit, &v) == MO_PBITMAP_OK && v.n == n, msg);
+    CHECK(distinct(got, n) == n && (n == 0 || memcmp(got, want, n * 8) == 0), msg);
+    if (n > 1) {
+        visit_t stop = {got, 0, n + 1, n - 1};
+        CHECK(mo_pbitmap_foreach(pb, visit, &stop) == MO_PBITMAP_OK && stop.n == n - 1, msg);
+    }
     for (size_t i = 0; i < n; i++) {
         CHECK(mo_pbitmap_contains(pb, want[i]), msg);
         if (want[i] + 1 != (i + 1 < n ? want[i + 1] : 0)) CHECK(!mo_pbitmap_contains(pb, want[i] + 1), msg);

@@ -90,15 +90,15 @@ uint64_t mo_pbitmap_count(const void *pb);
 // i < nbits; base is a multiple of 64.
 int mo_pbitmap_or_words(const void *pb, uint64_t base, uint64_t nbits, uint64_t *words);
 // Writes the keys in ascending order into out (cap values); returns the number
-// written, or SIZE_MAX when cap is too small or allocation fails.
+// written, or SIZE_MAX when cap is too small.
 size_t mo_pbitmap_keys(const void *pb, uint64_t *out, size_t cap);
 bool mo_pbitmap_contains(const void *pb, uint64_t key);
 // result[i] = 1 when row i is present, 0 when absent or NULL.
 void mo_pbitmap_test_fixed(const void *pb, const void *key, size_t len, size_t elemsz,
                            size_t nitem, const void *nullmap, size_t nullmaplen,
                            void *result);
-// Calls fn on each key in ascending order until fn returns false; MO_PBITMAP_OOM when
-// allocation fails before any key.
+// Calls fn on each key, in no set order, until fn returns false; it does not allocate and
+// returns MO_PBITMAP_OK.
 int mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), void *state);
 // The bytes of a finalized bitmap are the structure its reads use, at fixed places:
 // [magic][cap][npages][segment offsets][bitmaps][range words][flat keys][buckets][bucket

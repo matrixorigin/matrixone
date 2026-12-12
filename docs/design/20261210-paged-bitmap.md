@@ -28,7 +28,7 @@ collector's keys, and the final sort ran on one thread: 2.7 s for 88M random key
 - The exact set of an integer key, built by the hash build or by parallel collectors
   (`MembershipCollect`) and merged by the hash build, on one CN.
 - Its reads: membership tests from Go and C/C++ consumers (index readers, the cuVS mask,
-  the key-only SEMI join), the key count and range, and ascending iteration.
+  the key-only SEMI join), the key count and range, and iteration over its keys.
 - Not in scope: non-integer keys (a bloom filter), and sets sent between CNs.
 
 ## Decisions
@@ -112,7 +112,9 @@ does not fit the budget of `finalize`, the set stays unpacked and is still reada
 A finalized set is immutable; any number of readers may test it at once. A test finds the
 key's page: a bitmap or a range bitmap tests a bit, a segment binary-searches its sorted
 offsets, and a key of a page without storage is looked up through the bucket index. Iteration
-and serialization are in ascending key order.
+visits the pages in slot order and allocates nothing, so a reader charges no memory for it
+(2026-12-12, #34195 review); the key list (`mo_pbitmap_keys`) and serialization are in
+ascending key order.
 
 ### Serialization
 

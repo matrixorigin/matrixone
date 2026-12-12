@@ -104,8 +104,9 @@ static inline bool mo_membership_exact_contains(const mo_membership_t *m, uint64
 }
 
 // mo_membership_foreach_key calls fn on each key of a cbitmap, sorted64 or paged bitmap
-// membership in ascending order until fn returns false. Returns false, calling fn on
-// no key, for a NULL filter, another kind or a failed paged bitmap walk.
+// membership until fn returns false, in ascending order except for a paged bitmap, whose
+// walk does not allocate. Returns false, calling fn on no key, for a NULL filter or
+// another kind.
 static inline bool mo_membership_foreach_key(const mo_membership_t *m,
                                              bool (*fn)(uint64_t key, void *state),
                                              void *state) {

@@ -1398,40 +1398,14 @@ int mo_pbitmap_or_words(const void *pb, uint64_t base, uint64_t nbits, uint64_t 
   return MO_PBITMAP_OK;
 }
 
-static int mo_pb_cmp_page(const void *x, const void *y) {
-  const uint64_t a = (*(const mo_pb_page_t *const *)x)->idx, b = (*(const mo_pb_page_t *const *)y)->idx;
-  return a < b ? -1 : a > b;
-}
-
-// mo_pb_sorted_pages returns the pages in ascending order, or NULL with *ok false when
-// allocation fails.
-static const mo_pb_page_t **mo_pb_sorted_pages(const mo_pbitmap_t *b, bool *ok) {
-  *ok = true;
-  if (!b->npages) return NULL;
-  const mo_pb_page_t **pages = malloc(b->npages * sizeof(*pages));
-  if (!pages) {
-    *ok = false;
-    return NULL;
-  }
-  size_t np = 0;
-  for (size_t i = 0; i < b->cap; i++)
-    if (b->slots[i].kind) pages[np++] = &b->slots[i];
-  qsort(pages, np, sizeof(*pages), mo_pb_cmp_page);
-  return pages;
-}
-
-// mo_pb_walk calls fn on each key in ascending order; false when fn stops it or
-// allocation fails, and *oom tells allocation failure.
-static bool mo_pb_walk(const mo_pbitmap_t *b, bool (*fn)(uint64_t key, void *state), void *state, bool *oom) {
-  bool ok;
-  const mo_pb_page_t **pages = mo_pb_sorted_pages(b, &ok);
-  *oom = !ok;
-  if (!ok) return false;
-  size_t ki = 0;
-  for (size_t pi = 0; ok && pi < b->npages; pi++) {
-    const mo_pb_page_t *p = pages[pi];
+// mo_pb_walk calls fn on each key, page by page in slot order and then the buffered keys,
+// without allocating; false when fn stops it.
+static bool mo_pb_walk(const mo_pbitmap_t *b, bool (*fn)(uint64_t key, void *state), void *state) {
+  bool ok = true;
+  for (size_t i = 0; ok && i < b->cap; i++) {
+    const mo_pb_page_t *p = &b->slots[i];
+    if (!p->kind) continue;
     const uint64_t first = p->idx << BITS;
-    while (ok && ki < b->nkeys && b->keys[ki] < first) ok = fn(b->keys[ki++], state);
     if (p->kind == BITMAP || p->kind == RANGE) {
       const uint64_t *w = p->kind == BITMAP ? mo_pb_bm(b, p->off) : b->rw + p->off + 1;
       const uint32_t nw = p->kind == BITMAP ? WORDS : (uint32_t)b->rw[p->off];
@@ -1442,8 +1416,7 @@ static bool mo_pb_walk(const mo_pbitmap_t *b, bool (*fn)(uint64_t key, void *sta
       for (uint32_t j = 0; ok && j < p->n; j++) ok = fn(first + b->seg[p->off + j], state);
     }
   }
-  while (ok && ki < b->nkeys) ok = fn(b->keys[ki++], state);
-  free(pages);
+  for (size_t ki = 0; ok && ki < b->nkeys; ki++) ok = fn(b->keys[ki], state);
   return ok;
 }
 
@@ -1462,14 +1435,14 @@ static bool mo_pb_put(uint64_t key, void *state) {
 size_t mo_pbitmap_keys(const void *pb, uint64_t *out, size_t cap) {
   if (!pb) return 0;
   mo_pb_out_t o = {out, 0, cap};
-  bool oom;
-  return mo_pb_walk(pb, mo_pb_put, &o, &oom) ? o.n : SIZE_MAX;
+  if (!mo_pb_walk(pb, mo_pb_put, &o)) return SIZE_MAX;
+  mo_pbitmap_sort_keys(out, o.n);
+  return o.n;
 }
 
 int mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), void *state) {
-  bool oom = false;
-  if (pb && fn) mo_pb_walk(pb, fn, state, &oom);
-  return oom ? MO_PBITMAP_OOM : MO_PBITMAP_OK;
+  if (pb && fn) mo_pb_walk(pb, fn, state);
+  return MO_PBITMAP_OK;
 }
 
 // ---- serialization: the bytes are the read-only set
