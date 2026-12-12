@@ -115,6 +115,10 @@ func TestFindInSetShortConstantListAdmission(t *testing.T) {
 		{"last usable row before null tail", wideList, []string{members[511], members[511], members[511], members[0], "", ""}, []uint64{512, 512, 512, 1, 0, 0}, 6, false, true, []bool{false, false, false, false, true, true}},
 		{"partial scans do not price on last usable row", wideList, []string{members[510], members[510], members[510], members[0]}, []uint64{511, 511, 511, 1}, 4, false, true, nil},
 		{"last row late hit", wideList, []string{members[511]}, []uint64{512}, 4, false, true, nil},
+		{"paid scans before two cheap hits", wideList, []string{members[511], members[511], members[511], members[0], members[0]}, []uint64{512, 512, 512, 1, 1}, 5, false, true, nil},
+		{"two cheap hits before paid scans", wideList, []string{members[0], members[0], members[511], members[511], members[511]}, []uint64{1, 1, 512, 512, 512}, 5, false, true, nil},
+		{"partial scans before two cheap hits", wideList, []string{members[510], members[510], members[510], members[0], members[0]}, []uint64{511, 511, 511, 1, 1}, 5, false, true, nil},
+		{"folded first hits after paid scans", wideList, []string{members[511], members[511], members[511], strings.ToUpper(members[0]), strings.ToUpper(members[0])}, []uint64{512, 512, 512, 1, 1}, 5, false, false, nil},
 		{"repeated late hits build and reuse", wideList, []string{members[511]}, []uint64{512}, 5, true, true, nil},
 		{"reuse after null gap", wideList, []string{members[511], members[511], members[511], members[511], "", members[511]}, []uint64{512, 512, 512, 512, 0, 512}, 6, true, true, []bool{false, false, false, false, true, false}},
 	} {
