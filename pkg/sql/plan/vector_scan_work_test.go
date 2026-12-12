@@ -177,6 +177,53 @@ func (c *scanWorkCompilerContext) StatsWithTableDef(obj *plan.ObjectRef, table *
 	return c.stats, c.statsErr
 }
 
+func TestIvfEntryCacheHintRequiresObservedRows(t *testing.T) {
+	// A real 1,000-row table and the planner's fallback have the same TableCnt.
+	observed := &statsinfo.StatsInfo{TableName: "t_include_modes", TableCnt: 1000, BlockNumber: 1}
+	for _, tc := range []struct {
+		name   string
+		stats  *statsinfo.StatsInfo
+		cached *statsinfo.StatsInfo
+		err    error
+		want   int64
+	}{
+		{"missing", nil, nil, nil, 0},
+		{"failed refresh", nil, observed, errors.New("statistics unavailable"), 0},
+		{"evicted", observed, nil, nil, 0},
+		{"unpublished", observed, &statsinfo.StatsInfo{TableCnt: 1000}, nil, 0},
+		{"changed", observed, &statsinfo.StatsInfo{TableName: observed.TableName, TableCnt: 999}, nil, 0},
+		{"observed", observed, observed, nil, 1000 * 768 * 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _, scan, scanID, indexes := newIvfIncludeModeTestBuilder(t)
+			builder.skipStats = false
+			scan.TableDef.TblId, scan.ObjRef.Obj = 42, 42
+			scan.TableDef.Cols[1].Typ.Width = 768
+			cache := NewStatsCache()
+			if tc.cached != nil {
+				cache.Set(scan.TableDef.TblId, tc.cached)
+			}
+			builder.compCtx = &scanWorkCompilerContext{CompilerContext: builder.compCtx, t: t,
+				source: scan.ObjRef, table: scan.TableDef, stats: tc.stats, statsErr: tc.err, statsCache: cache}
+			scan.Stats = calcScanStats(scan, builder)
+			require.Equal(t, float64(1000), scan.Stats.TableCnt)
+			if tc.stats != nil {
+				// A selective query still shares the cache with probes of every list.
+				scan.Stats.Selectivity, scan.Stats.Outcnt = 0.01, 10
+			}
+			vc := newIvfIncludeModeVectorSortContext(scan, scanID, "post", 0)
+			_, err := builder.applyIndicesForSortUsingIvfflat(scanID, vc, indexes, nil, nil)
+			require.NoError(t, err)
+			search := findIvfTableFunctionNode(builder, vc.projNode.Children[0])
+			require.NotNil(t, search)
+			require.Equal(t, tc.want, testIvfScanOptions(t, search.IndexSearchScan).EstimatedEntryBytes)
+			if tc.want == 0 {
+				require.NotContains(t, string(search.IndexSearchScan.AlgoOptions), "estimated_entry_bytes")
+			}
+		})
+	}
+}
+
 func TestIvfScanWorkLookupIdentityAndErrors(t *testing.T) {
 	builder, _, scan, _, _ := newIvfIncludeModeTestBuilder(t)
 	scan.ObjRef.PubInfo = &plan.PubInfo{TenantId: 7}

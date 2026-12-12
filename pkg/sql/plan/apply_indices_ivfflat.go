@@ -49,6 +49,33 @@ type ivfIndexContext struct {
 	pushdownEnabled bool
 }
 
+// Repeated probes can cover every list. Use a published observation of the
+// source table, not the scan's filtered row count or a synthetic fallback.
+func (builder *QueryBuilder) ivfEntryCacheBytes(scan *plan.Node, ivf *ivfIndexContext) int64 {
+	if ivf.lossyEntries || builder.skipStats || builder.isRestore ||
+		scan.Stats == nil || IsDefaultStats(scan.Stats) || InternalTable(scan.TableDef) {
+		return 0
+	}
+	typ := types.Type{Oid: types.T(ivf.partType.Id), Width: ivf.partType.Width}
+	if !typ.Oid.IsArrayRelate() || typ.Width <= 0 {
+		return 0
+	}
+	// Do not fetch stats again or reuse a stale observation after a refresh.
+	cached := builder.getStatsInfoByTableID(scan.TableDef.TblId)
+	if cached == nil || !StatsCacheEligible(builder.compCtx.GetProcess(), scan.ScanSnapshot) {
+		return 0
+	}
+	s := cached.GetStats()
+	if !StatsInfoUsableForCache(s) || s.TableCnt != scan.Stats.TableCnt {
+		return 0
+	}
+	size := s.TableCnt * float64(typ.ArrayCellBytes())
+	if size <= 0 || size >= math.MaxInt64 {
+		return 0
+	}
+	return int64(size)
+}
+
 // shouldUseForceMode reports whether the table's rows, or the rows estimated to pass its
 // filters (TableCnt × Selectivity), are fewer than LIMIT × 2.
 func (builder *QueryBuilder) shouldUseForceMode(vecCtx *vectorSortContext) bool {
@@ -759,21 +786,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	typedPreFilters := rebindIvfPreFilters(typedPushdownFilters, scanNode, includeColumns)
 	scanOptions := ivfflatplan.ScanOptions{
-		InitialProbeCount: uint32(ivfCtx.nProbe),
-		BucketExpandStep:  uint32(bucketExpandStep),
-		Iterative:         iterative,
-		ThreadsSearch:     ivfCtx.nThread,
-	}
-	// Repeated probes can cover every list. Estimate just the vector payload
-	// for like-for-like storage, without another catalog or statistics lookup.
-	if !ivfCtx.lossyEntries && scanNode.Stats != nil {
-		typ := types.Type{Oid: types.T(ivfCtx.partType.Id), Width: ivfCtx.partType.Width}
-		if typ.Oid.IsArrayRelate() && typ.Width > 0 {
-			size := scanNode.Stats.TableCnt * float64(typ.ArrayCellBytes())
-			if size > 0 && size < math.MaxInt64 {
-				scanOptions.EstimatedEntryBytes = int64(size)
-			}
-		}
+		EstimatedEntryBytes: builder.ivfEntryCacheBytes(scanNode, ivfCtx),
+		InitialProbeCount:   uint32(ivfCtx.nProbe),
+		BucketExpandStep:    uint32(bucketExpandStep),
+		Iterative:           iterative,
+		ThreadsSearch:       ivfCtx.nThread,
 	}
 	// pre and iterative searches whose filters all run in the index search select the
 	// entries that pass them once; iterative rounds extend their lists to the row limit.

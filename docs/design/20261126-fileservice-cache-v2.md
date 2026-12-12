@@ -658,9 +658,11 @@ its leader's caller code ends with its own context.
   disk cache is enabled or disabled. IVF-Flat entries objects are cached in it only while
   the disk cache is enabled; with it disabled they are read from the file service.
   For IVF-Flat index searches the planner estimates the uncompressed vector payload
-  (source row estimate times vector width, for matching entry types). If its estimated
-  per-partition share exceeds the index-file capacity but fits the regular disk cache,
-  the reader uses the regular cache and its existing narrow/range read policies instead.
+  (published source row count times vector width, for matching entry types). A synthetic
+  scan estimate or a missing, ineligible or mismatched cached observation gives no hint.
+  If the estimated share per partition exceeds the index-file capacity but fits the
+  regular disk cache, the reader uses the regular cache and its existing narrow/range
+  read policies instead.
   This is a placement hint, not a reservation. Missing estimates, lossy entries, and
   working sets too large for both tiers keep the existing routing. No cache is resized.
 - **A read that skips disk-cache writes and does not fit in memory makes no fill.** It
