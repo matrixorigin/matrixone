@@ -16,20 +16,18 @@ package xcall
 
 import (
 	"errors"
-	"testing"
-	"unsafe"
-
 	"github.com/stretchr/testify/require"
+	"testing"
 )
 
 // UsearchSearch must match XCUsearchSearch (cgo/xcall/xcall_usearch.h).
 func TestUsearchSearchLayout(t *testing.T) {
-	var s UsearchSearch
-	require.Equal(t, uintptr(64), unsafe.Sizeof(s))
-	require.Equal(t, uintptr(16), unsafe.Offsetof(s.QueryKind))
-	require.Equal(t, uintptr(40), unsafe.Offsetof(s.Count))
-	require.Equal(t, uintptr(48), unsafe.Offsetof(s.found))
-	require.Equal(t, uintptr(56), unsafe.Offsetof(s.err))
+	size, offsets := UsearchLayout()
+	require.Equal(t, uintptr(64), size)
+	require.Equal(t, map[string]uintptr{
+		"index": 0, "filter": 8, "query_kind": 16, "filter_kind": 24,
+		"exact": 32, "count": 40, "found": 48, "error": 56,
+	}, offsets)
 }
 
 func TestUsearchSearchNeedsSlots(t *testing.T) {
@@ -64,7 +62,8 @@ func TestUsearchSearchWithoutTheSymbol(t *testing.T) {
 func TestUsearchSearchLayoutMismatch(t *testing.T) {
 	mustLoad(t)
 	s := UsearchSearch{found: 7}
-	rc := callC(sdk.loaded.Load().usearchSearch, Ptr(&s), Int(unsafe.Sizeof(s)+8), Arg{}, Arg{}, Arg{})
+	size, _ := UsearchLayout()
+	rc := callC(sdk.loaded.Load().usearchSearch, Ptr(&s), Int(size+8), Arg{}, Arg{}, Arg{})
 	require.NotZero(t, int32(rc))
 	require.Equal(t, uint64(7), s.found)
 }

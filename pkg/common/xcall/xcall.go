@@ -573,6 +573,75 @@ func strError(rc int32) string {
 	return goString(callC(sdk.loaded.Load().strError, Int(rc)))
 }
 
+// UsearchSearch is XCUsearchSearch (cgo/xcall/xcall_usearch.h): one usearch
+// filtered search. Index and Filter are C memory; it holds no Go pointers.
+type UsearchSearch struct {
+	Index      unsafe.Pointer // usearch_index_t
+	Filter     unsafe.Pointer // membership handle, or nil to keep every key
+	QueryKind  int64          // usearch_scalar_kind_t of the query
+	FilterKind int64          // MO_MEMBERSHIP_* (cgo/membership.h)
+	Exact      int64          // non-zero scans every key instead of the graph
+	Count      uint64         // slots in keys and distances
+	found      uint64
+	err        uintptr // usearch's message, 0 on success
+}
+
+// UsearchLayout reports UsearchSearch's size and field offsets, for tests that
+// check it against XCUsearchSearch without importing unsafe themselves.
+func UsearchLayout() (size uintptr, offsets map[string]uintptr) {
+	var s UsearchSearch
+	return unsafe.Sizeof(s), map[string]uintptr{
+		"index":       unsafe.Offsetof(s.Index),
+		"filter":      unsafe.Offsetof(s.Filter),
+		"query_kind":  unsafe.Offsetof(s.QueryKind),
+		"filter_kind": unsafe.Offsetof(s.FilterKind),
+		"exact":       unsafe.Offsetof(s.Exact),
+		"count":       unsafe.Offsetof(s.Count),
+		"found":       unsafe.Offsetof(s.found),
+		"error":       unsafe.Offsetof(s.err),
+	}
+}
+
+func errNoUsearchSearch() error {
+	return moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch")
+}
+
+// UsearchFilteredSearch runs s in the SDK: usearch searches s.Index for the
+// len(keys) nearest keys to query, and tests every candidate against the
+// membership in C. It returns how many keys it found; keys and distances
+// hold them. keys and distances must have the same, non-zero length.
+//
+// A process that has not loaded the SDK (an embedded service, a test) loads
+// it from the default places on first use.
+func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float32) (int, error) {
+	if len(keys) == 0 || len(keys) != len(distances) {
+		return 0, moerr.NewInternalErrorNoCtx("xcall: usearch search needs result slots")
+	}
+	f := sdk.loaded.Load()
+	if f == nil {
+		LoadAtStartup(Config{})
+		if f = sdk.loaded.Load(); f == nil {
+			sdk.mu.Lock()
+			defer sdk.mu.Unlock()
+			return 0, notLoaded()
+		}
+	}
+	if f.usearchSearch == 0 {
+		return 0, errNoUsearchSearch()
+	}
+	s.Count = uint64(len(keys))
+	s.found, s.err = 0, 0
+	// The SDK refuses a struct of another size rather than write into it.
+	rc := callC(f.usearchSearch, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]))
+	if int32(rc) != 0 {
+		return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK's XCUsearchSearch layout differs from this binary's")
+	}
+	if s.err != 0 {
+		return 0, moerr.NewInternalErrorNoCtx(goString(s.err))
+	}
+	return int(min(s.found, s.Count)), nil
+}
+
 // goString copies the NUL-terminated C string at r.
 func goString(r uintptr) string {
 	if r == 0 {
