@@ -88,6 +88,12 @@ session owner, propagated into child SQL and the existing process wire fields,
 and rechecked at resource acquisition. No user expression can set the storage
 owner's authority. A Datalink cannot retain a role grant across statements.
 
+A Datalink reading an external file through a configured named service
+bypasses shared caches. Another instance can delete the object or reuse its
+name without invalidating this reader's cached ranges or whole file. A warm
+range may therefore cost an additional GET. Ordinary FileService clients
+can still use the caches for immutable objects.
+
 SQL statement identity remains the caller's identity, including target DEFAULT
 expressions, source Datalinks, metadata views, provenance probes and deletes.
 Index maintenance cannot change that identity. Fulltext2 CREATE, compaction and

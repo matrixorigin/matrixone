@@ -289,6 +289,12 @@ func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
 			},
 		},
 	}
+	// A named service may hold ranges or whole files warmed by other
+	// consumers. External names can be deleted and reused by a peer
+	// without invalidating this service's caches.
+	if !d.ownsService(path) {
+		vec.Policy = fileservice.SkipAllCache
+	}
 	err = fs.Read(proc.Ctx, &vec)
 	if err != nil {
 		if d.ownsService(path) {
