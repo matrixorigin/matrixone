@@ -817,123 +817,93 @@ func TestReview6068PreparedChildOnlyCtasRealRoute(t *testing.T) {
 		require.NoErrorf(t, rowsWith.Err(), "the WITH-bearing row iteration completed without an iteration error")
 		require.NoError(t, rowsWith.Close())
 
-		// Nested no-WITH shapes select ONE shared child boundary on every
-		// consumer: the conflicting-limits body reaches the real duplicate
-		// validation at prepare-time planning, and the no-conflict body binds
-		// the immediate middle wrapper through the public PREPARE route.
-		_, e = conn.ExecContext(ctx, "create table nested_src(a int)")
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "insert into nested_src values (1),(2),(3),(4),(5)")
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "PREPARE badn FROM 'CREATE TABLE nested_bad AS ((SELECT a FROM nested_src LIMIT 5) LIMIT 3)'")
-		require.Errorf(t, e, "the conflicting nested body reaches duplicate-clause validation at the real prepare-time planning")
-		require.Containsf(t, e.Error(), "multiple LIMIT", "one shared selection surfaces the genuine inner/middle duplicate at the plan stage")
-		_, _ = conn.ExecContext(ctx, "DEALLOCATE PREPARE badn")
-		_, e = conn.ExecContext(ctx, "PREPARE np FROM 'CREATE TABLE nested_page AS ((SELECT a FROM nested_src) LIMIT 3)'")
-		require.NoErrorf(t, e, "the no-conflict nested CTAS prepares through the shared one-child boundary")
-		_, e = conn.ExecContext(ctx, "EXECUTE np")
-		require.NoErrorf(t, e, "the nested CTAS executes")
-		_, e = conn.ExecContext(ctx, "DEALLOCATE PREPARE np")
-		require.NoError(t, e)
-		nestedRows, e := conn.QueryContext(ctx, "select count(*) from nested_page")
-		require.NoError(t, e)
-		defer nestedRows.Close()
-		var nestedCount int
-		require.True(t, nestedRows.Next(), "the nested count returned a row")
-		require.NoError(t, nestedRows.Scan(&nestedCount))
-		require.Equalf(t, 3, nestedCount, "the middle wrapper's LIMIT 3 owns the nested copy, not the unbound deepest child")
-		require.Falsef(t, nestedRows.Next(), "the nested count returned a single row")
-		require.NoErrorf(t, nestedRows.Err(), "the nested count iteration completed cleanly")
-		require.NoError(t, nestedRows.Close())
+		exec := func(query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		exec("create table src(a int default 7, b int)")
+		exec("insert into src values (5,1),(3,2),(4,3),(1,4),(2,5)")
+		exec("set @one=1, @two=2, @four=4, @neg=-1")
 
-		// GLM214 control: the authored outer clauses of a no-WITH source stay
-		// effective in the executed copy. Fresh main renders the complete
-		// private source into the follow-up INSERT, so (SELECT a FROM src)
-		// ORDER BY a DESC LIMIT 1 over values 1..5 copies exactly the single
-		// largest value on both the ordinary and the prepared route.
-		_, e = conn.ExecContext(ctx, "create table order_src(a int)")
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "insert into order_src values (1),(2),(3),(4),(5)")
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "CREATE TABLE order_dst AS (SELECT a FROM order_src) ORDER BY a DESC LIMIT 1")
-		require.NoErrorf(t, e, "the ordinary route accepts the authored outer order/limit wrapper")
-		orderRows, e := conn.QueryContext(ctx, "select count(*), max(a) from order_dst")
-		require.NoError(t, e)
-		defer orderRows.Close()
-		var orderCount, orderMax int
-		require.True(t, orderRows.Next(), "the ordinary outer-clause copy returns its summary row")
-		require.NoError(t, orderRows.Scan(&orderCount, &orderMax))
-		require.Equalf(t, 1, orderCount, "fresh-main parity: the outer LIMIT 1 bounds the executed copy")
-		require.Equalf(t, 5, orderMax, "fresh-main parity: the outer ORDER BY a DESC picks the largest value")
-		require.False(t, orderRows.Next(), "the outer-clause copy summary is a single row")
-		require.NoErrorf(t, orderRows.Err(), "the outer-clause summary iteration completed cleanly")
-		require.NoError(t, orderRows.Close())
-		_, e = conn.ExecContext(ctx, "PREPARE op FROM 'CREATE TABLE order_prep AS (SELECT a FROM order_src) ORDER BY a DESC LIMIT 1'")
-		require.NoErrorf(t, e, "the prepared route accepts the authored outer order/limit wrapper")
-		_, e = conn.ExecContext(ctx, "EXECUTE op")
-		require.NoErrorf(t, e, "the prepared outer-clause CTAS executes")
-		_, e = conn.ExecContext(ctx, "DEALLOCATE PREPARE op")
-		require.NoError(t, e)
-		prepOrderRows, e := conn.QueryContext(ctx, "select count(*), max(a) from order_prep")
-		require.NoError(t, e)
-		defer prepOrderRows.Close()
-		var prepOrderCount, prepOrderMax int
-		require.True(t, prepOrderRows.Next(), "the prepared outer-clause copy returns its summary row")
-		require.NoError(t, prepOrderRows.Scan(&prepOrderCount, &prepOrderMax))
-		require.Equalf(t, 1, prepOrderCount, "fresh-main parity: the executed prepared copy honors the outer LIMIT 1")
-		require.Equalf(t, 5, prepOrderMax, "fresh-main parity: the executed prepared copy honors the outer ORDER BY a DESC")
-		require.Falsef(t, prepOrderRows.Next(), "the prepared outer-clause summary is a single row")
-		require.NoErrorf(t, prepOrderRows.Err(), "the prepared outer-clause summary iteration completed cleanly")
-		require.NoError(t, prepOrderRows.Close())
+		// Verify the rows written by the internal INSERT, including the order
+		// in which it rebinds positional parameters after formatting the SQL.
+		for _, tc := range []struct {
+			source, args, want string
+		}{
+			{"((select a from src order by a) limit 3)", "", "1,2,3"},
+			{"((select a from src order by a limit 5) limit 3)", "", "1,2,3"},
+			{"(select a from src) order by a desc limit 1", "", "5"},
+			{"(select a from src limit 1) order by src.b desc", "", "2"},
+			{"(select a from src order by a limit 3) order by a desc limit 1", "", "3"},
+			{"(select a from src order by a limit 3) limit 1 offset 1", "", "2"},
+			// A final sort must not change which two rows the middle page selected.
+			{"((select a from src order by a limit 3) limit 2) order by a desc", "", "1,2"},
+			{"((select a from src order by a limit 4) order by a desc limit 2) order by a", "", "3,4"},
+			{"(select a from src order by a limit 2 offset 1) limit 2 offset 1", "", "3"},
+			{"(select a from src order by a limit 2) limit 1 offset 2", "", ""},
+			{"(select a from src order by a limit 3) limit ?", "@one", "1"},
+			{"(select a from src order by a limit ?) limit ?", "@two,@four", "1,2"},
+			{"(select a from src order by a limit ? offset ?) limit ? offset ?", "@four,@one,@two,@one", "3,4"},
+			{"(select a from src order by a limit ?,?) limit ?,?", "@one,@four,@one,@two", "3,4"},
+			{"select a from src order by a limit (?+0), (?+0)", "@one,@four", "2,3,4,5"},
+		} {
+			query := "create table dst as " + tc.source
+			checkRows := func() {
+				t.Helper()
+				var got string
+				err := conn.QueryRowContext(ctx, "select coalesce(group_concat(a order by a), '') from dst").Scan(&got)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got, query)
+				exec("drop table dst")
+			}
+			run := "execute page"
+			if tc.args == "" {
+				exec(query)
+				checkRows()
+			} else {
+				run += " using " + tc.args
+			}
+			exec("prepare page from '" + query + "'")
+			exec(run)
+			exec("deallocate prepare page")
+			checkRows()
+		}
 
-		// GLM215 controls: duplicate authored clauses with independent
-		// evaluation are never silently elided. Equal LIMIT 2 OFFSET 1 at
-		// both levels leaves the outer independently authored paging live,
-		// and separately authored positional LIMIT markers are distinct
-		// statement parameters; both keep the ordinary wrapper and the
-		// genuine duplicate-owner rejection on every route, and no rejected
-		// destination is created.
-		_, e = conn.ExecContext(ctx, "CREATE TABLE off_dst AS (SELECT a FROM order_src LIMIT 2 OFFSET 1) LIMIT 2 OFFSET 1")
-		require.Errorf(t, e, "dual authored paged limits keep the genuine duplicate-owner rejection on the ordinary route")
-		require.Containsf(t, e.Error(), "multiple LIMIT", "the duplicate paged wrapper surfaces the real duplicate error")
-		_, e = conn.ExecContext(ctx, "PREPARE off_p FROM 'CREATE TABLE off_prep AS (SELECT a FROM order_src LIMIT 2 OFFSET 1) LIMIT 2 OFFSET 1'")
-		require.Errorf(t, e, "dual authored paged limits keep the genuine duplicate-owner rejection on the prepared route")
-		require.Containsf(t, e.Error(), "multiple LIMIT", "the prepared duplicate paged wrapper surfaces the real duplicate error")
-		_, _ = conn.ExecContext(ctx, "DEALLOCATE PREPARE off_p")
-		_, e = conn.ExecContext(ctx, "PREPARE par_p FROM 'CREATE TABLE par_dst AS (SELECT a FROM order_src LIMIT ?) LIMIT ?'")
-		require.Errorf(t, e, "separately authored positional LIMIT markers are distinct parameters keeping the duplicate-owner rejection")
-		require.Containsf(t, e.Error(), "multiple LIMIT", "the separately authored LIMIT markers surface the real duplicate error")
-		_, _ = conn.ExecContext(ctx, "DEALLOCATE PREPARE par_p")
-		offDstProbe, e := conn.QueryContext(ctx, "select count(*) from mo_catalog.mo_tables where relname = 'off_dst'")
-		require.NoErrorf(t, e, "the rejected-destination catalog probe for off_dst runs")
-		defer offDstProbe.Close()
-		var offDstCreated int
-		require.True(t, offDstProbe.Next(), "the off_dst catalog probe returns its summary row")
-		require.NoError(t, offDstProbe.Scan(&offDstCreated))
-		require.Equalf(t, 0, offDstCreated, "no destination off_dst is created for a rejected duplicate-authored CTAS")
-		require.False(t, offDstProbe.Next(), "the off_dst catalog probe returns a single row")
-		require.NoErrorf(t, offDstProbe.Err(), "the off_dst catalog probe completed cleanly")
-		require.NoError(t, offDstProbe.Close())
-		offPrepProbe, e := conn.QueryContext(ctx, "select count(*) from mo_catalog.mo_tables where relname = 'off_prep'")
-		require.NoErrorf(t, e, "the rejected-destination catalog probe for off_prep runs")
-		defer offPrepProbe.Close()
-		var offPrepCreated int
-		require.True(t, offPrepProbe.Next(), "the off_prep catalog probe returns its summary row")
-		require.NoError(t, offPrepProbe.Scan(&offPrepCreated))
-		require.Equalf(t, 0, offPrepCreated, "no destination off_prep is created from the rejected prepared duplicate-paged CTAS")
-		require.False(t, offPrepProbe.Next(), "the off_prep catalog probe returns a single row")
-		require.NoErrorf(t, offPrepProbe.Err(), "the off_prep catalog probe completed cleanly")
-		require.NoError(t, offPrepProbe.Close())
-		parDstProbe, e := conn.QueryContext(ctx, "select count(*) from mo_catalog.mo_tables where relname = 'par_dst'")
-		require.NoErrorf(t, e, "the rejected-destination catalog probe for par_dst runs")
-		defer parDstProbe.Close()
-		var parDstCreated int
-		require.True(t, parDstProbe.Next(), "the par_dst catalog probe returns its summary row")
-		require.NoError(t, parDstProbe.Scan(&parDstCreated))
-		require.Equalf(t, 0, parDstCreated, "no destination par_dst is created for the rejected separately-authored-parameter CTAS")
-		require.False(t, parDstProbe.Next(), "the par_dst catalog probe returns a single row")
-		require.NoErrorf(t, parDstProbe.Err(), "the par_dst catalog probe completed cleanly")
-		require.NoError(t, parDstProbe.Close())
+		// Only the internal pagination layers forward the source default.
+		// A user-written derived table can even have the same alias.
+		exec("create table direct_dst as (select a, b from src limit 1) limit 1")
+		exec("prepare page from 'create table prepared_dst as ((select a, b from src limit ?, ?) limit ?) limit 1'")
+		exec("execute page using @one, @four, @two")
+		exec("deallocate prepare page")
+		exec("create table derived_dst as (select * from (select a, b from src) as __mo_ctas_page limit 1) limit 1")
+		for _, tc := range []struct {
+			table string
+			want  sql.NullInt64
+		}{
+			{"direct_dst", sql.NullInt64{Int64: 7, Valid: true}},
+			{"prepared_dst", sql.NullInt64{Int64: 7, Valid: true}},
+			{"derived_dst", sql.NullInt64{}},
+		} {
+			exec("insert into " + tc.table + " (b) values (42)")
+			var got sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select a from "+tc.table+" where b = 42").Scan(&got))
+			require.Equal(t, tc.want, got, tc.table)
+		}
+
+		// A generated star must not silently drop a reserved output name.
+		_, e = conn.ExecContext(ctx, "create table invalid_dst as (select 1 as __mo_filepath, 2 as a limit 1) limit 1")
+		require.ErrorContains(t, e, "reserved for external table scans")
+
+		// A failed execution leaves no target and the statement can be reused.
+		exec("prepare retry_page from 'create table retry_dst as (select a from src order by a limit 3) limit ?'")
+		_, e = conn.ExecContext(ctx, "execute retry_page using @neg")
+		require.ErrorContains(t, e, "out of range")
+		exec("execute retry_page using @one")
+		exec("deallocate prepare retry_page")
+		var first int
+		require.NoError(t, conn.QueryRowContext(ctx, "select a from retry_dst").Scan(&first))
+		require.Equal(t, 1, first)
 
 		// A genuine rejected control at the real planning phase: the public
 		// PREPARE route performs the actual plan build, so an unknown projection
