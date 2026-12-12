@@ -586,6 +586,7 @@ type BindContext struct {
 
 	aliasMap       map[string]*aliasItem
 	aliasFrequency map[string]int
+	outerAliasRefs int // uses of this SELECT's aliases by nested queries
 
 	bindings       []*Binding
 	bindingByTag   map[int32]*Binding //rel_pos
