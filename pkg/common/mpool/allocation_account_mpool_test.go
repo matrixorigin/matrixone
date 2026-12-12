@@ -668,6 +668,8 @@ func TestMPoolShrink(t *testing.T) {
 			require.Error(t, err)
 			check(bs)
 
+			backing := registry.SnapshotBacking()
+			require.Equal(t, uint64(size), backing.RetainedCapacity())
 			epoch := mp.StartResourcePeakEpoch()
 			bs, err = mp.Shrink(bs, kept, &headroom)
 			require.NoError(t, err)
@@ -675,6 +677,8 @@ func TestMPoolShrink(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, uint64(size+kept), peak, "both copies count")
 			require.Equal(t, uint64(size+kept), account.Snapshot().Peak, "and were charged")
+			require.Zero(t, backing.RetainedCapacity(), "the whole old block is retired")
+			require.Equal(t, uint64(kept), registry.SnapshotBacking().RetainedCapacity(), "the new block is committed")
 			headroom.Release()
 			headroom.Release()
 			require.Len(t, bs, kept)

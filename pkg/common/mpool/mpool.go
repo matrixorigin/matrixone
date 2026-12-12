@@ -1728,8 +1728,13 @@ func (mp *MPool) Shrink(bs []byte, size int, headroom *Headroom) ([]byte, error)
 	if hdr.isAccounted() {
 		profileRecordAccountedFree(lease, oldSize)
 		profileRecordAccountedAlloc(lease, newSize)
+		// Commit the new block and retire the whole old one, as Grow does. A
+		// backing snapshot taken before must not credit the part of the old
+		// block that the new one took over: realloc may have moved it. Headroom
+		// covers both in between, so no more is committed than is charged.
 		account := lease.account()
-		account.registry.releaseCommittedCapacity(uint64(freed))
+		account.registry.addCommittedCapacity(uint64(newSize))
+		account.registry.releaseCommittedCapacity(uint64(oldSize))
 		account.releaseWithCapacityClass(uint64(freed), lease.capacityClass, lease.owner)
 	} else {
 		profileRecordRealloc(3, profile, uintptr(newPtr), oldSize, newSize)
