@@ -858,9 +858,9 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		return result, nil
 	}
 
-	// Preserve the ordinal/bitmap for special columns before coercing text
-	// operands of + to DOUBLE. A display label need not be numeric.
-	if name == "+" && len(args) == 2 && args[0].Typ.Id == int32(types.T_varchar) && args[1].Typ.Id == int32(types.T_varchar) {
+	// An operator such as '+' may resolve two display strings as concatenation.
+	// A proven special column still uses the numeric operator contract.
+	if name == "+" && stringPlusConcatenates(args) {
 		var numeric []*plan.Expr
 		for i, arg := range args {
 			raw, direct := storedMySQLSpecialTypeExpr(arg)

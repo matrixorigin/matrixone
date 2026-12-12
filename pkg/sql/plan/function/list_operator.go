@@ -1722,12 +1722,6 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
-				// MySQL adds character operands numerically. Keep this rule local
-				// to + so comparisons retain their existing lexical contract.
-				if isCharacterOperand(inputs[0].Oid) && isCharacterOperand(inputs[1].Oid) {
-					double := types.T_float64.ToType()
-					return newCheckResultWithCast(0, []types.Type{double, double})
-				}
 				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if plusOperatorSupportsVectorScalar(t1, t2) {
@@ -3396,8 +3390,4 @@ func isStrictAssignmentCastTarget(target types.T) bool {
 	default:
 		return false
 	}
-}
-
-func isCharacterOperand(oid types.T) bool {
-	return oid == types.T_char || oid == types.T_varchar || oid == types.T_text
 }

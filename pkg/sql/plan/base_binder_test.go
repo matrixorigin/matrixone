@@ -1306,16 +1306,3 @@ func TestBindFuncExprImplByAstExpr_IntervalDisambiguation(t *testing.T) {
 		require.Equal(t, "day", list.List[1].GetLit().GetSval())
 	})
 }
-
-func TestCharacterAdditionIsNumeric(t *testing.T) {
-	for _, typ := range []types.T{types.T_char, types.T_varchar, types.T_text} {
-		args := []*plan.Expr{GetColExpr(plan.Type{Id: int32(typ)}, 1, 0), makePlan2StringConstExprWithType("4")}
-		sum, err := BindFuncExprImplByPlanExpr(t.Context(), "+", args)
-		require.NoError(t, err)
-		require.Equal(t, "+", sum.GetF().GetFunc().GetObjName())
-		require.Equal(t, int32(types.T_float64), sum.Typ.Id)
-		for _, arg := range sum.GetF().GetArgs() {
-			require.Equal(t, int32(types.T_float64), arg.Typ.Id)
-		}
-	}
-}
