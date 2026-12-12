@@ -243,10 +243,93 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 	return evaluation
 }
 
-// A dependent invocation owns its own sources. It cannot capture a statement's
-// unstable materialized value or carry that value through fresh recursive rounds.
-// Validate before dependent binding substitutes any correlated expression.
-func (builder *QueryBuilder) validateCTEInvocation(root int32) error {
+// admitStatementSharedCTE proves the entire reached publication closure
+// before publishing any ownership marker. Nested statement-declared sources
+// of a recursive member need the same statement lifetime as the outer
+// publication; invocation-local or captured sources are not eligible.
+func (builder *QueryBuilder) admitStatementSharedCTE(root int32, statementOwner *BindContext) bool {
+	pending := make(map[int32]bool)
+	// The outermost publication must be declared by the MERGE statement.
+	// A nested producer may be declared inside the body of a publication
+	// already reached by this closure: that body runs once in region zero.
+	// Do not generalize this to an arbitrary descendant of the MERGE block,
+	// or to a declaration inside a private recursive member.
+	bodyOwners := make(map[*BindContext]bool)
+	owned := func(declaration *BindContext) bool {
+		if declaration.queryBlockOwner == statementOwner {
+			return true
+		}
+		for ctx := declaration; ctx != nil; ctx = ctx.parent {
+			if ctx.cteState.cteBindType == CteBindTypeRecurStmt {
+				return false
+			}
+			if bodyOwners[ctx.queryBlockOwner] {
+				return true
+			}
+		}
+		return false
+	}
+	eligible := func(id int32) bool {
+		bound := builder.semanticCTESinks[id]
+		if bound == nil || bound.output.isCorrelated || bound.ref.declarationCtx == nil ||
+			!owned(bound.ref.declarationCtx) {
+			return false
+		}
+		n := builder.qry.Nodes[id]
+		if n.NodeType != planpb.Node_SINK || n.RecursiveSink || n.RecursiveCte {
+			return false
+		}
+		pending[id] = true
+		if ctx := builder.ctxByNode[id]; ctx != nil && ctx.queryBlockOwner != nil {
+			bodyOwners[ctx.queryBlockOwner] = true
+		}
+		return true
+	}
+	if statementOwner == nil || !eligible(root) || !builder.qry.ProveStatementSharedCTEClosure(root, eligible) {
+		return false
+	}
+	for id := range pending {
+		builder.qry.Nodes[id].StatementSharedCte = true
+	}
+	return true
+}
+
+// admitInvocationSharedCTE admits a seed declared in the guarded query block
+// itself, outside recursive members. The lifetime is that invocation (not the
+// MERGE statement), and every reached dependency must be independent of the
+// reader's private feedback and captured caller slots.
+func (builder *QueryBuilder) admitInvocationSharedCTE(root int32, owner *BindContext) bool {
+	pending := make(map[int32]bool)
+	eligible := func(id int32) bool {
+		bound := builder.semanticCTESinks[id]
+		if bound == nil || bound.output.isCorrelated || bound.ref.declarationCtx == nil ||
+			bound.ref.declarationCtx.queryBlockOwner != owner {
+			return false
+		}
+		for ctx := bound.ref.declarationCtx; ctx != nil; ctx = ctx.parent {
+			if ctx.cteState.cteBindType == CteBindTypeRecurStmt {
+				return false
+			}
+		}
+		n := builder.qry.Nodes[id]
+		if n.NodeType != planpb.Node_SINK || n.RecursiveSink || n.RecursiveCte || n.StatementSharedCte {
+			return false
+		}
+		pending[id] = true
+		return true
+	}
+	if owner == nil || !eligible(root) || !builder.qry.ProveInvocationSharedCTEClosure(root, eligible) {
+		return false
+	}
+	for id := range pending {
+		builder.qry.Nodes[id].InvocationSharedCte = true
+	}
+	return true
+}
+
+// A dependent invocation owns its own sources. Validate publication ownership
+// before dependent binding substitutes any correlated expression.
+func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *BindContext) error {
 	if len(builder.semanticCTESinks) == 0 {
 		return nil
 	}
@@ -274,6 +357,18 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32) error {
 				}
 			}
 			if !local {
+				// A guarded MERGE clause may read a nonrecursive CTE owned
+				// by the statement itself. Keep its once-run producer in
+				// region zero; dependent calls read independent cursors on
+				// that producer instead of rebinding or re-evaluating it.
+				// This also applies to a read inside a private recursive
+				// round of the dependent invocation: the shared producer
+				// is proved independently of that round's feedback. The
+				// proof still requires a statement-owned root and rejects
+				// any capture or private frontier dependency.
+				if builder.admitStatementSharedCTE(id, statementOwner) {
+					return nil
+				}
 				return moerr.NewNYI(builder.GetContext(), "shared CTE capture across dependent invocations")
 			}
 			if round != nil {
@@ -285,6 +380,9 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32) error {
 					}
 				}
 				if declaredRound != round {
+					if statementOwner != nil && declaredRound == nil && builder.admitInvocationSharedCTE(id, owner) {
+						return nil
+					}
 					return moerr.NewNYI(builder.GetContext(), "shared CTE capture across recursive rounds")
 				}
 			}
