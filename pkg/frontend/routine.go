@@ -637,6 +637,14 @@ func (rt *Routine) migrateConnectionFromWithContext(
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
 	}
+	// Migration replays login capabilities. Keep an altered connection on
+	// this CN until its client restores the original negotiation.
+	if h := rt.protocol.Load(); h != nil {
+		if mp, ok := h.value.(*MysqlProtocolImpl); ok && mp.IsEstablished() &&
+			mp.GetCapability()&CLIENT_MULTI_STATEMENTS != mp.loginMultiStatements {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+	}
 	if states := function.UserLevelLocksForMigration(ses.proc); len(states) > 0 {
 		return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
 	}
@@ -733,6 +741,13 @@ func (rt *Routine) resetSessionWithContext(
 
 	// some cleanups in the routine.
 	rt.killQuery(false, "")
+
+	// A cached backend returns to its original login settings before reuse.
+	if mp, ok := protocol.(*MysqlProtocolImpl); ok {
+		mp.m.Lock()
+		mp.capability = mp.capability&^CLIENT_MULTI_STATEMENTS | mp.loginMultiStatements
+		mp.m.Unlock()
+	}
 
 	// reset the new session in other instances.
 	protocol.Reset(newSession)

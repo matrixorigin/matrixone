@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -663,6 +664,19 @@ func (s *serverConn) ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, erro
 		if err != nil {
 			return false, err
 		}
+		if stmt.captureLoginOK {
+			// Both checkout controls return a single protocol-4.1 OK.
+			// An active transaction or unread result cannot cross a checkout.
+			p := res.Payload
+			if res.SequenceID != 1 || len(p) < 7 || p[0] != 0 || p[1] != 0 || p[2] != 0 ||
+				binary.LittleEndian.Uint16(p[3:5])&frontend.SERVER_MORE_RESULTS_EXISTS != 0 ||
+				(stmt.cmdType != cmdInitDB && binary.LittleEndian.Uint16(p[3:5])&frontend.SERVER_STATUS_IN_TRANS != 0) ||
+				s.mysqlProto.GetTcpConnection().HasBufferedReadData() {
+				return false, nil
+			}
+			s.SetConnResponse(append([]byte(nil), p...))
+			return true, nil
+		}
 		bs := packetToBytes(res)
 		if resp != nil {
 			sendResp(bs, resp)
@@ -783,6 +797,7 @@ func nextServerConnID() uint32 {
 // CNServer represents the backend CN server, including salt, tenant, uuid and address.
 // When there is a new client connection, a new CNServer will be created.
 type CNServer struct {
+	login cacheLoginIdentity
 	// connID is the backend CN server's connection ID, which is global unique
 	// and is tracked in connManager.
 	connID uint32

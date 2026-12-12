@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -379,4 +380,58 @@ func TestTaskLeaseSnapshotSysVarIsSessionOnly(t *testing.T) {
 	value, err := sv.Type.Convert("1")
 	assert.NoError(t, err)
 	assert.Equal(t, int8(1), value)
+}
+
+// MySQL 8.0 declares information_schema_stats_expiry in both global and
+// session scopes, and mysqldump issues
+// `SET SESSION information_schema_stats_expiry=0` unconditionally against any
+// server that reports 8.0.x. Declaring the variable global-only makes that
+// statement fail with "the system variable is global" and aborts the dump.
+// The variable is a pure compatibility stub here (nothing reads it), so the
+// whole contract is: accept the session-scope assignment and remember it for
+// the rest of the session, without touching the global value.
+func TestInformationSchemaStatsExpirySessionScope(t *testing.T) {
+	def, ok := gSysVarsDefs["information_schema_stats_expiry"]
+	assert.True(t, ok)
+	assert.Equal(t, ScopeBoth, def.Scope,
+		"mysqldump sets information_schema_stats_expiry at session scope")
+	assert.True(t, def.Dynamic)
+	assert.Equal(t, int64(86400), def.Default)
+
+	// the statement mysqldump actually sends
+	ses := &Session{errInfo: &errInfo{maxCnt: MoDefaultErrorCount}}
+	assert.NoError(t, ses.SetSessionSysVar(context.Background(),
+		"information_schema_stats_expiry", int64(0)))
+	got, err := ses.GetSessionSysVar("information_schema_stats_expiry")
+	assert.NoError(t, err)
+	assert.Equal(t, int64(0), got)
+
+	// the assignment is session-local: a fresh session still sees the default
+	fresh := &Session{errInfo: &errInfo{maxCnt: MoDefaultErrorCount}}
+	got, err = fresh.GetSessionSysVar("information_schema_stats_expiry")
+	assert.NoError(t, err)
+	assert.Equal(t, int64(86400), got)
+}
+
+func TestSessionMaxAllowedPacketUpdatesReader(t *testing.T) {
+	ctx := context.Background()
+	conn := &Conn{}
+	conn.allowedPacketSize.Store(4096)
+	ses := &Session{}
+	protocol := &MysqlProtocolImpl{tcpConn: conn}
+	ses.respr = NewMysqlResp(protocol)
+	assert.NoError(t, ses.SetSessionSysVar(ctx, "max_allowed_packet", int64(8192)))
+	assert.Equal(t, int64(8192), conn.allowedPacketSize.Load())
+	value, err := ses.GetSessionSysVar("max_allowed_packet")
+	assert.NoError(t, err)
+	assert.Equal(t, int64(8192), value)
+
+	assert.Error(t, ses.SetSessionSysVar(ctx, "max_allowed_packet", "invalid"))
+	assert.Equal(t, int64(8192), conn.allowedPacketSize.Load())
+
+	fresh := &Session{}
+	protocol.Reset(fresh)
+	limit, err := fresh.GetSessionSysVar("max_allowed_packet")
+	assert.NoError(t, err)
+	assert.Equal(t, limit, conn.allowedPacketSize.Load())
 }

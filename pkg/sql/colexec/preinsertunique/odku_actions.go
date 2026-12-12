@@ -246,30 +246,71 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 // key and ordinal columns need not be part of the copied incoming image.
 func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process, b *batch.Batch) error {
 	c := preInsertUnique.PreInsertCtx.OdkuActions
-	validate := func(e *plan.Expr) error {
+	validate := func(e *plan.Expr, copied bool) error {
 		p := e.GetCol().ColPos
-		if p < 0 || int(p) >= len(b.Vecs) || b.Vecs[p] == nil || b.Vecs[p].Length() != b.RowCount() ||
-			!odkuKeyTypeEqual(*b.Vecs[p].GetType(), odkuType(e.Typ)) {
+		if p < 0 || int(p) >= len(b.Vecs) || b.Vecs[p] == nil || b.Vecs[p].Length() != b.RowCount() {
 			return moerr.NewInternalError(proc.Ctx, "invalid ODKU source vector layout")
 		}
-		return nil
+		want := odkuType(e.Typ)
+		if odkuKeyTypeEqual(*b.Vecs[p].GetType(), want) {
+			return nil
+		}
+		if copied && odkuConstSourceCompatible(b.Vecs[p], want) {
+			// The constant's bytes already hold the folded column value; give
+			// it the plan type so retained images and bulk output agree.
+			b.Vecs[p].SetType(want)
+			return nil
+		}
+		return moerr.NewInternalError(proc.Ctx, "invalid ODKU source vector layout")
 	}
+	// A folded constant in a source column may carry its generic literal type.
 	for _, list := range [][]*plan.Expr{c.SourceColumns, c.OldColumns} {
 		for _, e := range list {
-			if err := validate(e); err != nil {
+			if err := validate(e, true); err != nil {
 				return err
 			}
 		}
 	}
 	for _, key := range c.Constraints {
-		if err := validate(key.InputKey); err != nil {
+		if err := validate(key.InputKey, false); err != nil {
 			return err
 		}
-		if err := validate(key.PriorTarget); err != nil {
+		if err := validate(key.PriorTarget, false); err != nil {
 			return err
 		}
 	}
-	return validate(c.SourceOrdinal)
+	return validate(c.SourceOrdinal, false)
+}
+
+// odkuConstSourceCompatible reports whether a constant source column differs
+// from the plan type only in metadata that does not change its stored bytes. When projection removal lifts a folded column default (for
+// example INSERT ... SELECT ... ORDER BY ... ON DUPLICATE KEY UPDATE), the
+// literal executor builds string constants as VARCHAR(65535) and float
+// constants without the column scale, although the value was already cast to
+// the column type while folding. Key and ordinal columns stay exact, and
+// decimal or temporal scales are never rewritten.
+func odkuConstSourceCompatible(v *vector.Vector, want types.Type) bool {
+	if !v.IsConst() {
+		return false
+	}
+	got := *v.GetType()
+	switch {
+	case odkuCharacterString(got.Oid) && odkuCharacterString(want.Oid):
+		return true
+	case odkuBinaryString(got.Oid) && odkuBinaryString(want.Oid):
+		return true
+	case got.Oid == want.Oid && (got.Oid == types.T_float32 || got.Oid == types.T_float64):
+		return got.TypeSize() == want.TypeSize()
+	}
+	return false
+}
+
+func odkuCharacterString(t types.T) bool {
+	return t == types.T_char || t == types.T_varchar || t == types.T_text
+}
+
+func odkuBinaryString(t types.T) bool {
+	return t == types.T_binary || t == types.T_varbinary || t == types.T_blob
 }
 
 // Child batches and prior-view rows are validated at their input boundaries;

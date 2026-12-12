@@ -46,6 +46,7 @@ type testWorkspace struct {
 	mu                  sync.Mutex
 	stack               []uint64
 	stmtId              uint64
+	incrErr             error
 	reportErr1          bool
 	haveDDL             bool
 	protectedCloneFiles []string
@@ -128,6 +129,9 @@ func (txn *testWorkspace) IncrStatementID(ctx context.Context, commit bool) erro
 	}
 	txn.mu.Lock()
 	defer txn.mu.Unlock()
+	if txn.incrErr != nil {
+		return txn.incrErr
+	}
 	txn.stack = append(txn.stack, txn.stmtId)
 	txn.stmtId++
 	return nil
@@ -876,6 +880,153 @@ func TestCommitFailureAdvancesSessionGeneration(t *testing.T) {
 	}
 	if got := ses.getDDLVersion(); got != 1 {
 		t.Fatalf("unexpected DDL generation: got %d, want 1", got)
+	}
+}
+
+func TestSetVarPreservesExistingTransaction(t *testing.T) {
+	for _, mode := range []struct {
+		name       string
+		autoCommit bool
+		byBegin    bool
+	}{
+		{name: "BEGIN", autoCommit: true, byBegin: true},
+		{name: "autocommit off"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+			op := newTestTxnOp()
+			ses := newMockErrSession4(t, ctx, ctrl, func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+				return op, nil
+			})
+			t.Cleanup(ses.Close)
+			th := ses.GetTxnHandler()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses}
+			ec.txnOpt = FeTxnOption{autoCommit: mode.autoCommit, byBegin: mode.byBegin}
+			require.NoError(t, th.Create(ec))
+
+			// Record an earlier statement, then execute a successful SET and a
+			// rejected SET in the same transaction.
+			for _, step := range []struct {
+				stmt tree.Statement
+				err  error
+			}{
+				{stmt: &tree.Insert{}},
+				{stmt: &tree.SetVar{}},
+				{stmt: &tree.SetVar{}, err: moerr.NewInvalidInputNoCtx("invalid variable value")},
+			} {
+				ec.txnOpt.Close()
+				ec.txnOpt.autoCommit = mode.autoCommit
+				ec.stmt = step.stmt
+				require.NoError(t, th.Create(ec))
+				op.wp.StartStatement()
+				require.NoError(t, op.wp.IncrStatementID(ctx, false))
+				ec.txnOpt.statementRollbackReady = true
+				op.wp.EndStatement()
+				require.Equal(t, step.err, finishTxnFunc(ses, step.err, ec))
+				require.Same(t, op, th.GetTxn())
+			}
+			require.Zero(t, op.commitCalls)
+			require.Zero(t, op.rollbackCalls)
+			require.Equal(t, []uint64{0, 1}, op.wp.stack)
+
+			ec.txnOpt.Close()
+			ec.stmt = &tree.RollbackTransaction{}
+			ec.txnOpt.byRollback = true
+			require.NoError(t, finishTxnFunc(ses, nil, ec))
+			require.Equal(t, 1, op.rollbackCalls)
+			require.False(t, th.InActiveTxn())
+		})
+	}
+}
+
+func TestSetVarRollbackBeforeStatementCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prepared bool
+	}{
+		{name: "direct SET"},
+		{name: "SQL EXECUTE", prepared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+			op := newTestTxnOp()
+			ses := newMockErrSession4(t, ctx, ctrl, func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+				return op, nil
+			})
+			t.Cleanup(ses.Close)
+			th := ses.GetTxnHandler()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses, proc: ses.GetProc()}
+			ec.txnOpt = FeTxnOption{autoCommit: true, byBegin: true}
+			require.NoError(t, th.Create(ec))
+
+			op.wp.StartStatement()
+			require.NoError(t, op.wp.IncrStatementID(ctx, false))
+			op.wp.EndStatement()
+			ec.txnOpt.statementRollbackReady = true
+
+			ec.stmt = &tree.SetVar{}
+			if tc.prepared {
+				require.NoError(t, ses.SetPrepareStmt(ctx, "set_stmt", &PrepareStmt{PrepareStmt: ec.stmt}))
+				ec.stmt = tree.NewExecute("set_stmt")
+			}
+			op.wp.incrErr = moerr.NewInternalErrorNoCtx("failed to establish statement checkpoint")
+			require.Same(t, op.wp.incrErr, executeStmtWithWorkspace(ses, nil, ec))
+			require.Equal(t, 1, op.rollbackCalls)
+			require.Zero(t, op.commitCalls)
+			require.Nil(t, th.GetTxn())
+			require.Equal(t, []uint64{0}, op.wp.stack, "do not use the previous statement's checkpoint")
+		})
+	}
+}
+
+func TestSetVarFinishesStandaloneTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		alreadyOff bool
+		failInit   bool
+	}{
+		{name: "disable autocommit"},
+		{name: "autocommit already off", alreadyOff: true},
+		{name: "failed workspace initialization", alreadyOff: true, failInit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+			op := newTestTxnOp()
+			ses := newMockErrSession4(t, ctx, ctrl, func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+				return op, nil
+			})
+			t.Cleanup(ses.Close)
+			th := ses.GetTxnHandler()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses, stmt: &tree.SetVar{}}
+			ec.txnOpt.autoCommit = !tc.alreadyOff
+			if tc.alreadyOff {
+				require.NoError(t, th.SetAutocommit(ec, true, false))
+			}
+			if tc.failInit {
+				initErr := moerr.NewInternalErrorNoCtx("workspace initialization failed")
+				eng := mock_frontend.NewMockEngine(ctrl)
+				eng.EXPECT().New(gomock.Any(), gomock.Any()).Return(initErr)
+				eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second})
+				th.storage = eng
+				require.Same(t, initErr, th.Create(ec))
+				require.Same(t, initErr, finishTxnFunc(ses, initErr, ec))
+				require.Zero(t, op.commitCalls)
+				require.Equal(t, 1, op.rollbackCalls)
+			} else {
+				require.NoError(t, th.Create(ec))
+				if !tc.alreadyOff {
+					require.NoError(t, th.SetAutocommit(ec, true, false))
+				}
+				require.NoError(t, finishTxnFunc(ses, nil, ec))
+				require.Equal(t, 1, op.commitCalls)
+				require.Zero(t, op.rollbackCalls)
+			}
+			require.False(t, th.InActiveTxn())
+			require.Zero(t, th.GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+		})
 	}
 }
 

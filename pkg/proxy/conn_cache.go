@@ -17,6 +17,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -55,7 +56,7 @@ type EntryOperation interface {
 	// push is the operator to push the connection entry into the store.
 	push(store *cacheStore, conn *serverConnAuth, postPush func())
 	// pop is the operator to pop the connection entry from the store.
-	pop(store *cacheStore, postPop func()) *serverConnAuth
+	pop(store *cacheStore, login cacheLoginIdentity, postPop func()) *serverConnAuth
 	// peek is the operator to peek the connection entry in the store.
 	peek(store *cacheStore) *serverConnAuth
 }
@@ -75,16 +76,27 @@ func (o *entryOpFIFO) push(store *cacheStore, conn *serverConnAuth, postPush fun
 }
 
 // pop implements the EntryOperation interface.
-func (o *entryOpFIFO) pop(store *cacheStore, postPop func()) *serverConnAuth {
-	if store == nil || len(store.connections) == 0 {
+func (o *entryOpFIFO) pop(store *cacheStore, login cacheLoginIdentity, postPop func()) *serverConnAuth {
+	if store == nil {
 		return nil
 	}
-	sc := store.connections[0]
-	store.connections = store.connections[1:]
-	if postPop != nil {
-		postPop()
+	// Keep the existing per-tenant limit and FIFO order for compatible logins.
+	for i, sc := range store.connections {
+		if sc.login != login {
+			continue
+		}
+		if i == 0 {
+			store.connections[0] = nil
+			store.connections = store.connections[1:]
+		} else {
+			store.connections = slices.Delete(store.connections, i, i+1)
+		}
+		if postPop != nil {
+			postPop()
+		}
+		return sc
 	}
-	return sc
+	return nil
 }
 
 // peek implements the EntryOperation interface.
@@ -133,15 +145,17 @@ func (a *pwdAuthenticator) Authenticate(salt, authResp []byte) bool {
 type serverConnAuth struct {
 	ServerConn
 	Authenticator
+	login     cacheLoginIdentity
 	closeOnce sync.Once
 }
 
 // newServerConnAuth creates a new server connection entry with authenticator.
 func newServerConnAuth(sc ServerConn, auth Authenticator) *serverConnAuth {
-	return &serverConnAuth{
-		ServerConn:    sc,
-		Authenticator: auth,
+	cached := &serverConnAuth{ServerConn: sc, Authenticator: auth}
+	if cn := sc.GetCNServer(); cn != nil {
+		cached.login = cn.login
 	}
+	return cached
 }
 
 func (s *serverConnAuth) close() error {
@@ -450,7 +464,7 @@ func (c *connCache) PopContext(
 			return nil
 		}
 		store := c.mu.cache[key]
-		sc := connOperator[c.opStrategy].pop(store, nil)
+		sc := connOperator[c.opStrategy].pop(store, client.login, nil)
 		c.mu.Unlock()
 		if sc == nil {
 			return nil
@@ -484,38 +498,6 @@ func (c *connCache) PopContext(
 
 		// Check if the connection is expired.
 		if time.Since(sc.CreateTime()) < c.connTimeout {
-			ok, err := execStmtWithContext(ctx, sc, internalStmt{
-				cmdType: cmdQuery,
-				s:       fmt.Sprintf(setConnectionIDSQL, connID),
-			}, nil)
-			if err != nil || !ok {
-				if operationContextCause(ctx) != nil {
-					c.logger.Debug("set conn id canceled",
-						zap.Uint32("conn ID", sc.ConnID()),
-						zap.Error(err),
-					)
-				} else {
-					c.logger.Error("failed to set conn id",
-						zap.Uint32("conn ID", sc.ConnID()),
-						zap.Error(err),
-					)
-				}
-				c.closeCachedConnection(sc)
-				continue
-			}
-			// SET CONNECTION ID is the final protocol read before this cached
-			// backend is handed to a new tunnel. IOSession re-arms SessionTimeout
-			// for that read, so do not return a connection with a stale absolute
-			// deadline that can terminate active traffic later.
-			if err := clearServerConnReadDeadline(sc); err != nil {
-				c.logger.Error("failed to clear cached backend read deadline",
-					zap.Uint32("conn ID", sc.ConnID()),
-					zap.Error(err),
-				)
-				c.closeCachedConnection(sc)
-				continue
-			}
-
 			// Before use the connection, we have to check the authentication.
 			if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
 				c.logger.Error("authenticate failed",
@@ -544,6 +526,39 @@ func (c *connCache) PopContext(
 				c.mu.Unlock()
 				c.closeCachedConnection(sc)
 				return nil
+			}
+
+			ok, err := execStmtWithContext(ctx, sc, internalStmt{
+				cmdType:        cmdQuery,
+				s:              fmt.Sprintf(setConnectionIDSQL, connID),
+				captureLoginOK: true,
+			}, nil)
+			if err != nil || !ok {
+				if operationContextCause(ctx) != nil {
+					c.logger.Debug("set conn id canceled",
+						zap.Uint32("conn ID", sc.ConnID()),
+						zap.Error(err),
+					)
+				} else {
+					c.logger.Error("failed to set conn id",
+						zap.Uint32("conn ID", sc.ConnID()),
+						zap.Error(err),
+					)
+				}
+				c.closeCachedConnection(sc)
+				continue
+			}
+			// SET CONNECTION ID is the final protocol read before this cached
+			// backend is handed to a new tunnel. IOSession re-arms SessionTimeout
+			// for that read, so do not return a connection with a stale absolute
+			// deadline that can terminate active traffic later.
+			if err := clearServerConnReadDeadline(sc); err != nil {
+				c.logger.Error("failed to clear cached backend read deadline",
+					zap.Uint32("conn ID", sc.ConnID()),
+					zap.Error(err),
+				)
+				c.closeCachedConnection(sc)
+				continue
 			}
 
 			// Transfer ownership to the caller. If Close linearized first, it

@@ -98,8 +98,8 @@ func TestRemoteWarningsBoundedAndMergedOnce(t *testing.T) {
 	budget := process.NewWarningDiagnosticBudget(4096)
 	target := process.NewWarningDiagnosticBatch(10, true, budget)
 	sender := &messageSenderOnClient{warningBatch: target}
-	require.NoError(t, sender.dealRemoteTerminal(encoded))
-	require.NoError(t, sender.dealRemoteTerminal(encoded))
+	require.NoError(t, sender.dealRemoteTerminal(encoded, true))
+	require.NoError(t, sender.dealRemoteTerminal(encoded, true))
 	total, records, owner, charge, _ := target.Take()
 	require.EqualValues(t, 4, total)
 	require.Len(t, records, 1)

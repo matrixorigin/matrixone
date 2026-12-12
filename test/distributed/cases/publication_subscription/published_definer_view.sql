@@ -158,9 +158,10 @@ show full tables from pv_alias;
 -- @session
 -- @session:id=1&user=pv_publisher:root&password=111
 use pv_source;
-create view `quoted'view` as select k as n from t;
+-- Keep mo-tester from grouping statements on an apostrophe in a quoted identifier.
+create view `quoted'view` as select k as n from t /* ' */;
 create view unlisted_v as select k from t;
-alter publication pv_pub database pv_source table v,t,`quoted'view`;
+alter publication pv_pub database pv_source table v,t,`quoted'view` /* ' */;
 -- Rejected ALTERs must leave those three entries unchanged.
 alter publication pv_pub database pv_source table pv_local.v;
 alter publication pv_pub database pv_source table v{snapshot = prior};
@@ -279,9 +280,9 @@ select k from pv_alias.comparison_v;
 -- @session:id=1&user=pv_publisher:root&password=111
 use pv_source;
 create view `spaced view` as select k from t where ok = 1;
-create view `owner's view` as select k from t where ok = 1;
+create view `owner's view` as select k from t where ok = 1 /* ' */;
 create table removable(k int);
-alter publication pv_pub database pv_source table `spaced view`,`owner's view`,removable;
+alter publication pv_pub database pv_source table `spaced view`,`owner's view`,removable /* ' */;
 create publication pv_drop database pv_source table `spaced view`,removable account pv_subscriber;
 create publication pv_neighbor database pv_source table comparison_v account pv_subscriber;
 drop table removable;

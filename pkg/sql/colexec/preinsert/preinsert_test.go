@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -232,7 +233,7 @@ func TestPreInsertHasAutoCol(t *testing.T) {
 	}).AnyTimes()
 
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
-	incrService.EXPECT().InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(111111), nil).AnyTimes()
+	incrService.EXPECT().InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(incrservice.GeneratedIDs{First: 111111, Last: 111111}, nil).AnyTimes()
 
 	proc := testutil.NewProc(t)
 	proc.Base.TxnClient = txnClient
@@ -369,7 +370,7 @@ func TestPreInsertCallRejectsZeroTemporalExpressionsInStrictNoZeroDateMode(t *te
 
 			_, err := pre.Call(proc)
 			require.Error(t, err)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValueForField))
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue))
 
 			pre.Free(proc, false, err)
 			child.Free(proc, false, nil)
@@ -495,7 +496,7 @@ func TestPreInsertIsUpdate(t *testing.T) {
 	}).AnyTimes()
 
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
-	incrService.EXPECT().InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(111111), nil).AnyTimes()
+	incrService.EXPECT().InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(incrservice.GeneratedIDs{First: 111111, Last: 111111}, nil).AnyTimes()
 
 	proc := testutil.NewProc(t)
 	proc.Base.TxnClient = txnClient
@@ -670,9 +671,9 @@ func TestGenAutoIncrColRefreshesStaleTableID(t *testing.T) {
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
 	gomock.InOrder(
 		incrService.EXPECT().InsertValues(gomock.Any(), uint64(100), uint32(5), txnOperator, gomock.Any(), 1, int64(1)).
-			Return(uint64(0), moerr.NewNoSuchTableNoCtx("", "100")),
+			Return(incrservice.GeneratedIDs{}, moerr.NewNoSuchTableNoCtx("", "100")),
 		incrService.EXPECT().InsertValues(gomock.Any(), uint64(200), uint32(5), txnOperator, gomock.Any(), 1, int64(1)).
-			Return(uint64(111111), nil),
+			Return(incrservice.GeneratedIDs{First: 111111, Last: 111111}, nil),
 	)
 
 	proc := testutil.NewProc(t)
@@ -733,7 +734,7 @@ func TestGenAutoIncrColReturnsRetryWhenDefinitionStillChanged(t *testing.T) {
 
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
 	incrService.EXPECT().InsertValues(gomock.Any(), uint64(100), gomock.Any(), txnOperator, gomock.Any(), 1, int64(1)).
-		Return(uint64(0), moerr.NewNoSuchTableNoCtx("", "100"))
+		Return(incrservice.GeneratedIDs{}, moerr.NewNoSuchTableNoCtx("", "100"))
 
 	proc := testutil.NewProc(t)
 	proc.Ctx = ctx
@@ -781,7 +782,7 @@ func TestGenAutoIncrColKeepsTemporaryTableBehavior(t *testing.T) {
 	eng := mock_frontend.NewMockEngine(ctrl)
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
 	incrService.EXPECT().InsertValues(gomock.Any(), uint64(100), gomock.Any(), txnOperator, gomock.Any(), 1, int64(1)).
-		Return(uint64(0), moerr.NewNoSuchTableNoCtx("", "100"))
+		Return(incrservice.GeneratedIDs{}, moerr.NewNoSuchTableNoCtx("", "100"))
 
 	proc := testutil.NewProc(t)
 	proc.Ctx = ctx
@@ -860,13 +861,13 @@ func TestGenAutoIncrColProbesFromOldestConsumedRange(t *testing.T) {
 			gomock.InOrder(
 				incr.EXPECT().GetLastAllocateTS(gomock.Any(), uint64(42), uint32(0), op, "id").Return(oldest, nil),
 				incr.EXPECT().InsertValues(gomock.Any(), uint64(42), uint32(0), op, gomock.Any(), 2, int64(2)).
-					DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (uint64, error) {
+					DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (incrservice.GeneratedIDs, error) {
 						// The batch uses the last ID of the old range and the first
 						// of the new one; allocation has advanced before the probe.
 						cols[0].CleanOnlyData()
 						require.NoError(t, vector.AppendFixed(cols[0], int64(99), false, proc.Mp()))
 						require.NoError(t, vector.AppendFixed(cols[0], int64(100), false, proc.Mp()))
-						return uint64(99), nil
+						return incrservice.GeneratedIDs{First: 99, Last: 100}, nil
 					}),
 				rel.EXPECT().PrimaryKeysMayBeUpserted(gomock.Any(), types.TimestampToTS(oldest), types.TimestampToTS(snapshot), bat, int32(0)).
 					DoAndReturn(func(_ context.Context, _, _ types.TS, got *batch.Batch, _ int32) (bool, error) {
@@ -886,8 +887,11 @@ func TestGenAutoIncrColProbesFromOldestConsumedRange(t *testing.T) {
 			err := genAutoIncrCol(bat, proc, pre)
 			if conflict {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), err)
+				require.Zero(t, proc.GetStatementFirstGeneratedID())
 			} else {
 				require.NoError(t, err)
+				require.Equal(t, uint64(99), proc.GetStatementFirstGeneratedID())
+				require.Equal(t, uint64(100), proc.GetStatementLastInsertID())
 			}
 		})
 	}

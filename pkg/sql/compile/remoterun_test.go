@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -3728,6 +3729,54 @@ func TestReceiveMsgAndForward_AcknowledgesBatchOnReceiverTerminal(t *testing.T) 
 		require.Equal(t, uint64(5), ack.GetBatchAckSequence())
 	case <-time.After(time.Second):
 		require.Fail(t, "receiveMsgAndForward did not unblock after receiver terminal")
+	}
+}
+
+func TestRemoteTerminalPublishesFirstGeneratedInsertID(t *testing.T) {
+	ctx := t.Context()
+	proc := testutil.NewProcess(t)
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 40, Last: 50})
+
+	for _, tc := range []struct {
+		name string
+		id   uint64
+		fail bool
+		want uint64
+	}{
+		{name: "absent", want: 40},
+		{name: "failed", id: 10, fail: true, want: 40},
+		{name: "successful", id: 30, want: 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receiver := messageReceiverOnServer{firstGeneratedInsertID: tc.id, writtenInsertIDs: process.WrittenInsertIDs{Inserted: tc.id}, maxMessageSize: 4096}
+			terminal := &pipeline.Message{Sid: pipeline.Status_MessageEnd}
+			if tc.fail {
+				terminal.SetMoError(ctx, moerr.NewInternalErrorNoCtx("remote insert failed"))
+			}
+			require.NoError(t, receiver.setTerminalAnalysis(terminal))
+			if tc.id == 0 || tc.fail {
+				require.NotContains(t, string(terminal.GetAnalyse()), "first_generated_insert_id")
+			}
+			sender := &messageSenderOnClient{
+				ctx: ctx, statementProc: proc, receiveCh: make(chan morpc.Message, 1),
+			}
+			sender.receiveCh <- terminal
+			_, end, err := sender.receiveBatch()
+			if tc.fail {
+				require.ErrorContains(t, err, "remote insert failed")
+			} else {
+				require.NoError(t, err)
+				require.True(t, end)
+			}
+			if tc.fail || tc.id == 0 {
+				require.Zero(t, proc.GetWrittenInsertIDs())
+			} else {
+				require.Equal(t, tc.id, proc.GetWrittenInsertIDs().Inserted)
+			}
+			require.Equal(t, tc.want, proc.GetStatementFirstGeneratedID())
+			require.Equal(t, uint64(50), proc.GetStatementLastInsertID())
+			require.Equal(t, uint64(50), proc.GetLastInsertID())
+		})
 	}
 }
 

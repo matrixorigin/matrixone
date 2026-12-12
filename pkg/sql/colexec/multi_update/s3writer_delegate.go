@@ -928,7 +928,7 @@ func (writer *s3WriterDelegate) appendWindow(
 					col := updateCtx.TableDef.Cols[insertIdx]
 					if col.Default != nil && !col.Default.NullAbility && !strings.HasPrefix(col.Name, catalog.PrefixCBColName) {
 						if inBatch.Vecs[inputIdx].HasNull() {
-							return moerr.NewConstraintViolation(proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+							return moerr.NewBadNullError(proc.Ctx, col.Name)
 						}
 					}
 				}
@@ -1053,7 +1053,7 @@ func checkMainTableNotNull(proc *process.Process, updateCtx *MultiUpdateCtx, bat
 		col := updateCtx.TableDef.Cols[insertIdx]
 		if col.Default != nil && !col.Default.NullAbility && !strings.HasPrefix(col.Name, catalog.PrefixCBColName) {
 			if bat.Vecs[insertIdx].HasNull() {
-				return moerr.NewConstraintViolation(proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+				return moerr.NewBadNullError(proc.Ctx, col.Name)
 			}
 		}
 	}

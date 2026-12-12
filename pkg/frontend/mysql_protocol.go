@@ -234,7 +234,8 @@ type MysqlProtocolImpl struct {
 	ctx context.Context
 
 	//joint capability shared by the server and the client
-	capability uint32
+	capability           uint32
+	loginMultiStatements uint32
 
 	//collation id
 	collationID int
@@ -314,6 +315,8 @@ func (mp *MysqlProtocolImpl) SetU32(id PropertyID, v uint32) {
 	switch id {
 	case CONNID:
 		mp.connectionID = v
+	case CAPABILITY:
+		mp.SetCapability(v)
 	default:
 	}
 }
@@ -537,6 +540,12 @@ func (mp *MysqlProtocolImpl) GetCapability() uint32 {
 	return mp.capability
 }
 
+func (mp *MysqlProtocolImpl) GetCollationID() int {
+	mp.m.Lock()
+	defer mp.m.Unlock()
+	return mp.collationID
+}
+
 func (mp *MysqlProtocolImpl) SetCapability(cap uint32) {
 	mp.m.Lock()
 	defer mp.m.Unlock()
@@ -610,6 +619,11 @@ func (mp *MysqlProtocolImpl) ResetStatistics() {
 func (mp *MysqlProtocolImpl) Reset(ses *Session) {
 	mp.ResetStatistics()
 	mp.SetSession(ses)
+	// A cached connection must use the packet limit visible to its new session.
+	if ses != nil {
+		limit, _ := ses.GetSessionSysVar("max_allowed_packet")
+		mp.tcpConn.allowedPacketSize.Store(limit.(int64))
+	}
 }
 
 func (mp *MysqlProtocolImpl) GetConnectAttrs() map[string]string {
@@ -1591,6 +1605,7 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 		mp.username.Store(resp320.username)
 		mp.database.Store(resp320.database)
 	}
+	mp.loginMultiStatements = mp.capability & CLIENT_MULTI_STATEMENTS
 	return false, nil
 }
 
@@ -1619,7 +1634,11 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 
 	ses.Debugf(ctx, "handle handshake end")
 	ses.timestampMap[TSSendOKPacketStart] = time.Now()
-	err := mp.sendOKPacket(0, 0, mp.responseStatus(0), 0, "")
+	handler := ses.GetTxnHandler()
+	if handler == nil {
+		return moerr.NewInternalError(ctx, "transaction handler unavailable on login")
+	}
+	err := mp.WriteOK(0, 0, handler.GetServerStatus(), 0, "")
 	ses.timestampMap[TSSendOKPacketEnd] = time.Now()
 	v2.SendOKPacketDurationHistogram.Observe(ses.timestampMap[TSSendOKPacketEnd].Sub(ses.timestampMap[TSSendOKPacketStart]).Seconds())
 	ses.Debugf(ctx, "handle handshake response ok")
@@ -1630,7 +1649,7 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	mp.tcpConn.allowedPacketSize = int(allowedPacketSize.(int64))
+	mp.tcpConn.allowedPacketSize.Store(allowedPacketSize.(int64))
 	return nil
 }
 
@@ -2048,12 +2067,9 @@ func (mp *MysqlProtocolImpl) makeOKPayloadWithEof(affectedRows, lastInsertId uin
 		pos = mp.io.WriteUint16(data, pos, statusFlags)
 	}
 
-	if mp.capability&CLIENT_SESSION_TRACK != 0 {
-		//TODO:implement it
-	} else {
-		//string<lenenc> instead of string<EOF> in the manual of mysql
-		pos = mp.writeStringLenEnc(data, pos, message)
-		return data[:pos]
+	if mp.capability&CLIENT_SESSION_TRACK == 0 {
+		// An EOF-framed OK uses string<EOF> for info. Empty info has no bytes.
+		return append(data[:pos], message...)
 	}
 	return data[:pos]
 }

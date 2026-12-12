@@ -77,6 +77,8 @@ func (typ *MysqlType) GetLength(width int32) uint32 {
 		return uint32(width)
 	case MYSQL_TYPE_TINY:
 		return 8
+	case MYSQL_TYPE_YEAR:
+		return 4
 	case MYSQL_TYPE_SHORT:
 		return 16
 	case MYSQL_TYPE_LONG, MYSQL_TYPE_INT24:

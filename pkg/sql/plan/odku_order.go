@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -105,7 +104,7 @@ func (builder *QueryBuilder) odkuActionChecks(t *plan.TableDef, tag int32, affec
 		if e != nil {
 			return nil, nil, e
 		}
-		check, e := BindFuncExprImplByPlanExpr(builder.GetContext(), "_check_constraint_assert", []*plan.Expr{ok, makePlan2StringConstExprWithType(fmt.Sprintf("Column '%s' cannot be null", c.Name))})
+		check, e := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*plan.Expr{ok, makePlan2StringConstExprWithType(c.Name), makePlan2StringConstExprWithType("bad_null")})
 		if e != nil {
 			return nil, nil, e
 		}

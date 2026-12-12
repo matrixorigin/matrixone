@@ -1122,6 +1122,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("max_allowed_packet", 1024, 1073741824, false),
 		Default:           int64(67108864),
+		UpdateSessVar:     updateMaxAllowedPacket,
 	},
 	"version_comment": {
 		Name:              "version_comment",
@@ -2110,8 +2111,12 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Default:           "",
 	},
 	"information_schema_stats_expiry": {
-		Name:              "information_schema_stats_expiry",
-		Scope:             ScopeGlobal,
+		Name: "information_schema_stats_expiry",
+		// MySQL 8.0 declares this variable in both global and session
+		// scopes, and tools like mysqldump issue
+		// `SET SESSION information_schema_stats_expiry=0`.
+		// Rejecting the session-scope assignment breaks mysqldump.
+		Scope:             ScopeBoth,
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("information_schema_stats_expiry", 0, 86400, false),
@@ -2243,7 +2248,8 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("local_infile"),
-		Default:           int64(0),
+		// Unconfigured 4.2 accounts have historically allowed local imports.
+		Default: int64(1),
 	},
 	"lock_wait_timeout": {
 		Name:              "lock_wait_timeout",
@@ -3229,7 +3235,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("sql_auto_is_null"),
-		Default:           int64(1),
+		Default:           int64(0),
 	},
 	"sql_big_selects": {
 		Name:              "sql_big_selects",
@@ -4207,6 +4213,18 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableStringType("sidecar_url"),
 		Default:           "",
 	},
+}
+
+// A 4.2 session may set its own packet limit. Apply it to the same
+// connection that reads the next command, including after prepared SET.
+func updateMaxAllowedPacket(_ context.Context, ses *Session, vars *SystemVariables, name string, value interface{}) error {
+	if resp, ok := ses.GetResponser().(*MysqlResp); ok {
+		if protocol, ok := resp.mysqlRrWr.(*MysqlProtocolImpl); ok && protocol.tcpConn != nil {
+			protocol.tcpConn.allowedPacketSize.Store(value.(int64))
+		}
+	}
+	vars.Set(name, value)
+	return nil
 }
 
 func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {

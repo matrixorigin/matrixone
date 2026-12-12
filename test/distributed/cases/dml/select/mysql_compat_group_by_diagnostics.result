@@ -1,0 +1,24 @@
+drop database if exists mysql_compat_group_by_diagnostics;
+create database mysql_compat_group_by_diagnostics;
+use mysql_compat_group_by_diagnostics;
+create table grouped (id int primary key, grp int, label varchar(12), amount int);
+insert into grouped values (1,1,'alpha',10),(2,1,'beta',20),(3,2,'gamma',30);
+set @saved_group_diagnostics_mode = @@session.sql_mode;
+set session sql_mode = 'ONLY_FULL_GROUP_BY';
+select grp,label,sum(amount) from grouped group by grp order by grp;
+SQL syntax error: column "grouped.label" must appear in the GROUP BY clause or be used in an aggregate function
+select grp,sum(amount) from grouped group by grp order by label;
+SQL syntax error: column "grouped.label" must appear in the GROUP BY clause or be used in an aggregate function
+select grp,sum(amount) from grouped group by grp having label='alpha' order by grp;
+SQL syntax error: column "grouped.label" must appear in the GROUP BY clause or be used in an aggregate function
+select sum(amount),label from grouped;
+SQL syntax error: column "grouped.label" must appear in the GROUP BY clause or be used in an aggregate function
+select grp,min(label) as first_label,sum(amount) as total from grouped group by grp order by grp;
+➤ grp[4,32,0]  ¦  first_label[12,-1,0]  ¦  total[-5,64,0]  𝄀
+1  ¦  alpha  ¦  30  𝄀
+2  ¦  gamma  ¦  30
+select sum(amount) as total from grouped;
+➤ total[-5,64,0]  𝄀
+60
+set session sql_mode = @saved_group_diagnostics_mode;
+drop database mysql_compat_group_by_diagnostics;

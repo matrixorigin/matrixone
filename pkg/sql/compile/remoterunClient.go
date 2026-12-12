@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
@@ -110,6 +111,7 @@ func (s *Scope) remoteRun(c *Compile) (sender *messageSenderOnClient, err error)
 
 		return nil, err
 	}
+	sender.statementProc = s.Proc
 	sender.warningBatch = s.Proc.GetWarningDiagnosticBatch()
 
 	debugMsg := ""
@@ -437,8 +439,9 @@ type messageSenderOnClient struct {
 	mp *mpool.MPool
 
 	// anal was used to merge remote-run's cost analysis information.
-	anal         *AnalyzeModule
-	warningBatch *process.WarningDiagnosticBatch
+	anal          *AnalyzeModule
+	statementProc *process.Process
+	warningBatch  *process.WarningDiagnosticBatch
 
 	// message sender and its data receiver.
 	streamSender morpc.Stream
@@ -725,7 +728,7 @@ func (sender *messageSenderOnClient) receiveBatch() (bat *batch.Batch, over bool
 				return nil, false, moerr.NewInvalidStateNoCtx("remote terminal lacks warning diagnostics")
 			}
 			if len(m.GetAnalyse()) > 0 {
-				if err = sender.dealRemoteTerminal(m.GetAnalyse()); err != nil {
+				if err = sender.dealRemoteTerminal(m.GetAnalyse(), len(m.GetErr()) == 0); err != nil {
 					return nil, false, err
 				}
 			}
@@ -861,7 +864,7 @@ func (sender *messageSenderOnClient) waitingTheStopResponse() {
 
 			if message.IsEndMessage() || len(message.GetErr()) > 0 {
 				if len(message.GetAnalyse()) > 0 {
-					_ = sender.dealRemoteTerminal(message.GetAnalyse())
+					_ = sender.dealRemoteTerminal(message.GetAnalyse(), false)
 				}
 				// StopSending is also a clean teardown when the original server
 				// worker answers with its negotiated terminal response. The later FIN
@@ -941,7 +944,7 @@ func (sender *messageSenderOnClient) dealRemoteAnalysis(p models.PhyPlan) {
 	sender.anal.AppendRemotePhyPlan(p)
 }
 
-func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte) error {
+func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte, publishInsertID bool) error {
 	sender.terminalMu.Lock()
 	defer sender.terminalMu.Unlock()
 	if sender.terminalSeen {
@@ -980,6 +983,12 @@ func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte) error {
 			envelope.PendingAllocationGroups,
 			envelope.CompletedAllocationGroups,
 		)
+	}
+	if publishInsertID && sender.statementProc != nil && envelope.WrittenInsertIDs != nil {
+		sender.statementProc.PublishWrittenInsertIDs(*envelope.WrittenInsertIDs)
+	}
+	if publishInsertID && sender.statementProc != nil && envelope.FirstGeneratedInsertID != 0 {
+		sender.statementProc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: envelope.FirstGeneratedInsertID})
 	}
 	sender.terminalSeen = true
 	return nil

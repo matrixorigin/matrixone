@@ -83,7 +83,7 @@ drop table if exists enum03;
 create table enum03 (col1 enum('ejwuijfew', 'ewrwrewretr', 'werwre') not null);
 insert into enum03 values ('ejwuijfew');
 insert into enum03 values (null);
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 select * from enum03;
 ➤ col1[12,-1,0]  𝄀
 ejwuijfew

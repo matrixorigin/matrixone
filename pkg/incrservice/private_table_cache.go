@@ -164,10 +164,10 @@ func (c *lazyPrivateTableCache) retire() {
 	}
 }
 func (c *lazyPrivateTableCache) commit() { panic("private reset cache cannot be committed") }
-func (c *lazyPrivateTableCache) insertAutoValues(ctx context.Context, tableID uint64, vecs []*vector.Vector, rows int, estimate int64) (uint64, error) {
+func (c *lazyPrivateTableCache) insertAutoValues(ctx context.Context, tableID uint64, vecs []*vector.Vector, rows int, estimate int64) (GeneratedIDs, error) {
 	cache, err := c.load(ctx)
 	if err != nil {
-		return 0, err
+		return GeneratedIDs{}, err
 	}
 	defer cache.release()
 	return cache.insertAutoValues(ctx, tableID, vecs, rows, estimate)

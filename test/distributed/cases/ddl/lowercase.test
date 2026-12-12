@@ -90,6 +90,8 @@ SELECT * FROM t3 WHERE WORD = 'match';
 SELECT t3.id AS t3_ID FROM T3 LIMIT 1;
 SELECT t3.ID AS t3_ID FROM t3 LIMIT 1;
 
+SELECT * FROM t2 left join t3 ON (test03.t2.id= TEST03.t3.id) WHERE t2.id >= t3.id;
+-- A differently named database must not bind to the current database.
 SELECT * FROM t2 left join t3 ON (test.t2.id= TEST.t3.id) WHERE t2.id >= t3.id;
 DROP TABLE t2;
 DROP TABLE t3;

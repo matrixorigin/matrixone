@@ -669,6 +669,18 @@ func (exec *txnExecutor) Exec(
 	}
 
 	result.LastInsertID = proc.GetLastInsertID()
+	switch st := stmts[0].(type) {
+	case *tree.Insert:
+		if st.ReportsFirstGeneratedID() {
+			result.LastInsertID, _ = proc.PlainInsertIDs()
+		} else if st.IsIgnore() {
+			result.LastInsertID, _ = proc.IgnoreInsertIDs(runResult.AffectRows)
+		} else if len(st.OnDuplicateUpdate) != 0 {
+			result.LastInsertID, _ = proc.ConflictInsertIDs(false)
+		}
+	case *tree.Replace:
+		result.LastInsertID, _ = proc.ConflictInsertIDs(true)
+	}
 	result.Batches = batches
 	result.AffectedRows = runResult.AffectRows
 	result.LogicalPlan = pn.GetQuery()

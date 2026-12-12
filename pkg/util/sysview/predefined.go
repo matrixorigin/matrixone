@@ -161,6 +161,7 @@ func InformationSchemaColumnsUTF8MB4DDL() string {
 	return strings.NewReplacer(
 		"WHEN 1 then 'utf8' else NULL", "WHEN 1 then 'utf8mb4' WHEN 2 then 'utf8mb4' WHEN 3 then 'utf8mb4' else NULL",
 		"WHEN 1 then 'utf8_bin' else NULL", "WHEN 1 then 'utf8mb4_bin' WHEN 2 then 'utf8mb4_bin' WHEN 3 then 'utf8mb4_general_ci' else NULL",
+		"and mc.att_relname!=", "and mc.att_is_hidden = 0 and mc.att_relname!=",
 	).Replace(InformationSchemaColumnsDDL)
 }
 
@@ -537,6 +538,21 @@ var (
 		"PAD_ATTRIBUTE enum('PAD SPACE','NO PAD') NOT NULL" +
 		")"
 
+	InformationSchemaCollationsData = informationSchemaCollationsDataSQL()
+
+	// MySQL exposes the collation-to-character-set mapping as a separate
+	// information_schema object.  Keep it derived from COLLATIONS so the two
+	// metadata surfaces cannot disagree when collation rows are populated.
+	InformationSchemaCollationCharacterSetApplicabilityDDL = "CREATE VIEW information_schema.COLLATION_CHARACTER_SET_APPLICABILITY AS " +
+		"SELECT COLLATION_NAME, CHARACTER_SET_NAME " +
+		"FROM information_schema.COLLATIONS"
+
+	// MatrixOne does not collect MySQL ANALYZE TABLE histograms. Exporters
+	// enumerate this view to decide which histogram definitions to emit.
+	InformationSchemaColumnStatisticsDDL = "CREATE VIEW information_schema.COLUMN_STATISTICS AS " +
+		"SELECT CAST(NULL AS CHAR(64)) AS SCHEMA_NAME, CAST(NULL AS CHAR(64)) AS TABLE_NAME, " +
+		"CAST(NULL AS CHAR(64)) AS COLUMN_NAME, CAST(NULL AS JSON) AS HISTOGRAM WHERE FALSE"
+
 	InformationSchemaTableConstraintsDDL = fmt.Sprintf("CREATE VIEW information_schema.TABLE_CONSTRAINTS AS SELECT "+
 		"'def' AS CONSTRAINT_CATALOG, "+
 		"tbl.reldatabase AS CONSTRAINT_SCHEMA, "+
@@ -617,3 +633,19 @@ var (
 		"EXTRA  varchar(256)" +
 		")"
 )
+
+func informationSchemaCollationsDataSQL() string {
+	values := make([]string, 0, len(SupportedCollationDefinitions))
+	for _, collation := range SupportedCollationDefinitions {
+		values = append(values, fmt.Sprintf("('%s', '%s', %d, '%s', '%s', %d, '%s')",
+			collation.Name,
+			collation.Charset,
+			collation.ID,
+			collation.IsDefault,
+			collation.IsCompiled,
+			collation.SortLen,
+			collation.PadAttribute,
+		))
+	}
+	return "INSERT INTO information_schema.COLLATIONS VALUES " + strings.Join(values, ",")
+}

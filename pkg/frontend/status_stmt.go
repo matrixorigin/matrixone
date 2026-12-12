@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -179,6 +180,10 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		runBegin := time.Now()
 		if st, ok := execCtx.stmt.(*tree.Load); ok {
 			if st.Local {
+				if err = checkLocalInfilePolicy(execCtx.reqCtx, ses); err != nil {
+					return err
+				}
+				execCtx.proc.Base.LoadLocalReader, execCtx.loadLocalWriter = io.Pipe()
 				loadLocalErrGroup = new(errgroup.Group)
 				loadLocalErrGroup.Go(func() error {
 					return processLoadLocal(ses, execCtx, st.Param, execCtx.loadLocalWriter, execCtx.proc.GetLoadLocalReader())
@@ -327,11 +332,27 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		isIssue3482 := false
 		localFileName := ""
 		switch st := execCtx.stmt.(type) {
-		case *tree.Insert:
-			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-			if res.lastInsertId != 0 {
-				ses.SetLastInsertID(res.lastInsertId)
+		case *tree.Insert, *tree.Replace:
+			// Only a generated value that survived arbitration advances the
+			// session register. Explicit replacements and changed duplicates
+			// can still report a nonzero ID in their OK packet.
+			var generated uint64
+			insert, isInsert := st.(*tree.Insert)
+			switch {
+			case isInsert && insert.IsIgnore():
+				res.lastInsertId, generated = execCtx.proc.IgnoreInsertIDs(rspLen)
+			case !isInsert || len(insert.OnDuplicateUpdate) != 0:
+				res.lastInsertId, generated = execCtx.proc.ConflictInsertIDs(!isInsert)
+			case insert.ReportsFirstGeneratedID():
+				res.lastInsertId, generated = execCtx.proc.PlainInsertIDs()
+			default:
+				generated = execCtx.proc.GetStatementLastInsertID()
+				res.lastInsertId = generated
 			}
+			if generated != 0 {
+				ses.SetLastInsertID(generated)
+			}
+			execCtx.proc.SetLastInsertID(ses.GetLastInsertID())
 		case *tree.CreateDatabase:
 			if databaseWasCreated(execCtx.runResult) {
 				_ = insertRecordToMoMysqlCompatibilityMode(execCtx.reqCtx, ses, execCtx.stmt)

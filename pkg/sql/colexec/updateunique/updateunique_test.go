@@ -161,7 +161,7 @@ func TestAdmissionChecksOnlyAcceptedRowsBeforePublishing(t *testing.T) {
 			result, err := op.Call(proc)
 			if tc.wantError {
 				require.Nil(t, result.Batch)
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation), err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError), err)
 				require.Zero(t, account.Snapshot().Used)
 				return
 			}

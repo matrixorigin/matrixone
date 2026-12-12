@@ -141,7 +141,7 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 }
 
 func (b *HavingBinder) newGroupByColumnError(astExpr *tree.UnresolvedName) error {
-	return moerr.NewSyntaxErrorf(b.GetContext(), "column %q must appear in the GROUP BY clause or be used in an aggregate function", tree.String(astExpr, dialect.MYSQL))
+	return moerr.NewUngroupedColumn(b.GetContext(), tree.String(astExpr, dialect.MYSQL), len(b.ctx.groups) != 0)
 }
 
 // validateCountArgs validates COUNT function arguments against MySQL semantics.

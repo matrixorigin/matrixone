@@ -130,7 +130,7 @@ func CheckNotNull(ctx context.Context, vec, selected *vector.Vector, offset int,
 			continue
 		}
 		if vec.IsNull(uint64(row)) {
-			return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", name))
+			return moerr.NewBadNullError(ctx, name)
 		}
 	}
 	return nil
@@ -151,11 +151,11 @@ func CheckZeroTemporal(ctx context.Context, vec, selected *vector.Vector, offset
 		switch typ {
 		case types.T_date:
 			if vector.GetFixedAtNoTypeCheck[types.Date](vec, row) == types.ZeroDate {
-				return moerr.NewTruncatedValueForField(ctx, "date", "0000-00-00", "value", row+1)
+				return moerr.NewTruncatedWrongValue(ctx, "date", "0000-00-00")
 			}
 		case types.T_datetime:
 			if vector.GetFixedAtNoTypeCheck[types.Datetime](vec, row) == types.ZeroDatetime {
-				return moerr.NewTruncatedValueForField(ctx, "datetime", "0000-00-00 00:00:00", "value", row+1)
+				return moerr.NewTruncatedWrongValue(ctx, "datetime", "0000-00-00 00:00:00")
 			}
 		case types.T_timestamp:
 			timestamp := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, row)
@@ -163,7 +163,7 @@ func CheckZeroTemporal(ctx context.Context, vec, selected *vector.Vector, offset
 				return moerr.NewTruncatedValueForField(ctx, "datetime", fmt.Sprintf("%d", int64(timestamp)), "value", row+1)
 			}
 			if rejectZero && timestamp == types.ZeroTimestamp {
-				return moerr.NewTruncatedValueForField(ctx, "datetime", "0000-00-00 00:00:00", "value", row+1)
+				return moerr.NewTruncatedWrongValue(ctx, "datetime", "0000-00-00 00:00:00")
 			}
 		}
 	}

@@ -505,6 +505,8 @@ type aliasItem struct {
 type BindContext struct {
 	binder        Binder
 	publishedView *publishedViewScope
+	// The stored SQL of a subscribed view uses the publisher's table qualifiers.
+	viewSubscription *ObjectRef
 	// repeatedUpdateRole is set only while binding one repeated-target UPDATE
 	// role. Correlated binders reach it through the ordinary parent binder.
 	repeatedUpdateRole *repeatedUpdateRole
@@ -537,6 +539,8 @@ type BindContext struct {
 	//cteName denotes the alias of this BindContext.
 	//it may be from view name, cte name or subquery name
 	cteName string
+	// Exposed SQL database for an expanded view or remapped base table.
+	cteDatabase string
 	//cte in binding or bound already
 	boundCtes map[string]*CTERef
 	headings  []string

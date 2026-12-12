@@ -982,6 +982,13 @@ func buildCreateTable(
 		if tableDef == nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 		}
+		// LIKE copies column and index definitions. Foreign-key relationships
+		// belong to the source and are retained only by the CLONE operation.
+		likeDef := *tableDef
+		tableDef = &likeDef
+		if cloneStmt == nil {
+			tableDef.Fkeys = nil
+		}
 		hadStructuredChecks := len(tableDef.Checks) > 0
 		if err := recoverLegacyChecksForCreateLike(ctx, tableDef); err != nil {
 			return nil, err

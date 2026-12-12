@@ -1497,10 +1497,10 @@ func (c *Compile) precheckAlterCopyPkDedup(dbName, tblName string, qry *plan.Alt
 		if _, nulls, ok := firstAlterCopyResultRow(nullCheckRes, len(pkCols)); ok {
 			for i, isNull := range nulls {
 				if isNull {
-					return nil, moerr.NewConstraintViolation(c.proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", pkCols[i]))
+					return nil, moerr.NewBadNullError(c.proc.Ctx, pkCols[i])
 				}
 			}
-			return nil, moerr.NewConstraintViolation(c.proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", pkCols[0]))
+			return nil, moerr.NewBadNullError(c.proc.Ctx, pkCols[0])
 		}
 	}
 

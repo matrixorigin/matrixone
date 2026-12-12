@@ -15,8 +15,6 @@
 package function
 
 import (
-	"fmt"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -14747,7 +14745,7 @@ var supportedOthersBuiltIns = []FuncNew{
 										}
 										return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
 									}
-									return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
+									return moerr.NewBadNullError(proc.Ctx, string(col))
 								}
 								res.AppendMustValue(true)
 							}
@@ -14760,7 +14758,7 @@ var supportedOthersBuiltIns = []FuncNew{
 									if !null2 {
 										return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
 									}
-									return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
+									return moerr.NewBadNullError(proc.Ctx, string(col))
 								}
 								res.AppendMustValue(true)
 							}
@@ -14794,6 +14792,9 @@ var supportedOthersBuiltIns = []FuncNew{
 						for i := uint64(0); i < uint64(length); i++ {
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
+								if errType == "bad_null" {
+									return moerr.NewBadNullError(proc.Ctx, errMsg)
+								}
 								if errType == "fk_no_referenced_row" {
 									return moerr.NewErrFKNoReferencedRow2(proc.Ctx)
 								}

@@ -228,7 +228,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					delete(dmlCtx.updateCol2Expr[i], colName)
 					continue
 				}
-				return 0, moerr.NewInvalidInputf(builder.compCtx.GetContext(), "the value specified for generated column '%s' in table '%s' is not allowed", colName, tableDef.Name)
+				return 0, moerr.NewGeneratedColumnValue(builder.compCtx.GetContext(), colName, tableDef.Name)
 			}
 
 			if !dmlCtx.updatePartCol[i] {
@@ -242,7 +242,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					if colDef.Typ.AutoIncr {
 						if constExpr, ok := updateExpr.(*tree.NumVal); ok {
 							if constExpr.ValType == tree.P_null {
-								return 0, moerr.NewConstraintViolation(builder.compCtx.GetContext(), fmt.Sprintf("Column '%s' cannot be null", colName))
+								return 0, moerr.NewBadNullError(builder.compCtx.GetContext(), colName)
 							}
 						}
 
