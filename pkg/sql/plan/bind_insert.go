@@ -2379,7 +2379,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					return 0, nil, moerr.NewInternalErrorf(builder.GetContext(),
 						"foreign-key parent column %s not found", referencedNames[i])
 				}
-				if !foreignKeyTimeTypesCanMatch(declaredChildType, parentCol.Typ) {
+				if !foreignKeyTypesCanMatch(declaredChildType, parentCol.Typ) {
 					// No parent key can match. Keep row validation without
 					// casting or locking a key that cannot reference a parent.
 					continue lockFK
@@ -2548,7 +2548,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			}
 			parentPos := parentColId2Pos[fk.ForeignCols[k]]
 			parentTyp := parentTableDef.Cols[parentPos].Typ
-			canMatch = canMatch && foreignKeyTimeTypesCanMatch(childDef.Typ, parentTyp)
+			canMatch = canMatch && foreignKeyTypesCanMatch(childDef.Typ, parentTyp)
 
 			childExpr := &plan.Expr{Typ: childTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(childPos)}}}
 			// Under statement IGNORE a NULL in this column never reaches the write:
@@ -2762,7 +2762,7 @@ func (builder *QueryBuilder) bindODKUForeignKey(bindCtx *BindContext, child *pla
 		col := parent.Cols[idx]
 		projection.Cols = append(projection.Cols, col)
 		childPos := check.ColIdxList[i]
-		if !foreignKeyTimeTypesCanMatch(child.Cols[childPos].Typ, col.Typ) {
+		if !foreignKeyTypesCanMatch(child.Cols[childPos].Typ, col.Typ) {
 			check.ParentScan.FilterList = []*plan.Expr{MakeFalseExpr()}
 		}
 		equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
