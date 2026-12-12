@@ -72,11 +72,11 @@ func (builder *QueryBuilder) aggregateNeedsDomain(id int32, kind plan.SubqueryRe
 	return multiple || correlated && (having || fallible || complete)
 }
 
-// An implicit aggregate produces exactly one row before HAVING. With
-// exact equality keys it can be computed once per inner key. Restore the
-// empty aggregate on the LEFT JOIN before testing HAVING. A missing key
-// may return COUNT = 0, whereas a rejected group always returns NULL.
-func (builder *QueryBuilder) tryPullupScalarHaving(id int32, ctx *BindContext) bool {
+// With exact equality keys, each nonempty group can be computed once
+// per inner key. A missing key needs separate treatment: a scalar can
+// reconstruct the value after the join, but a MARK join needs the row
+// itself unless HAVING rejects the empty group.
+func (builder *QueryBuilder) tryPullupAggregateHaving(id int32, ctx *BindContext, kind plan.SubqueryRef_Type) bool {
 	project := builder.qry.Nodes[id]
 	if !ctx.hasSingleRow || len(ctx.groups) != 0 || project.NodeType != plan.Node_PROJECT ||
 		len(project.ProjectList) != 1 || len(project.BindingTags) != 1 || len(project.Children) != 1 ||
@@ -96,6 +96,9 @@ func (builder *QueryBuilder) tryPullupScalarHaving(id int32, ctx *BindContext) b
 	safe, total, repeatable := builder.aggregatePullupSafety(id, plan.SubqueryRef_SCALAR, true)
 	if !safe || !total || !repeatable {
 		return false
+	}
+	if kind != plan.SubqueryRef_SCALAR {
+		return builder.havingRejectsEmptyGroup(agg, having.FilterList)
 	}
 	// Leave the filter on the build side if both cases give NULL.
 	if scalarAggregateResultReturnsNullOnEmpty(ctx) {

@@ -2287,18 +2287,20 @@ func TestCorrelatedGroupedExistsExactEqualityDomains(t *testing.T) {
 func TestQuantifiedCorrelatedAggregateCardinality(t *testing.T) {
 	const inner = "select count(*) from tpch.region i where i.r_regionkey = o.n_nationkey"
 	for _, tc := range []struct {
-		name, suffix string
-		wantMark     bool
+		name, suffix        string
+		wantMark, copyOuter bool
 	}{
-		{"implicit group", "", false},
-		{"ordered implicit group", " order by 1", false},
-		{"ordered positive limit", " order by 1 desc limit 1", false},
-		{"ordered empty page", " order by 1 limit 0", true},
-		{"explicit groups", " group by i.r_name", true},
-		{"having can remove the group", " having count(*) > 0", true},
-		{"empty page", " limit 0", true},
-		{"positive limit", " limit 1", false},
-		{"skipped group", " limit 1 offset 1", true},
+		{"implicit group", "", false, false},
+		{"ordered implicit group", " order by 1", false, false},
+		{"ordered positive limit", " order by 1 desc limit 1", false, false},
+		{"ordered empty page", " order by 1 limit 0", true, false},
+		{"explicit groups", " group by i.r_name", true, false},
+		{"zero rejected", " having count(*) > 0", true, false},
+		{"NULL rejected", " having max(i.r_regionkey) > 0", true, false},
+		{"empty group retained", " having count(*) = 0", true, true},
+		{"empty page", " limit 0", true, false},
+		{"positive limit", " limit 1", false, false},
+		{"skipped group", " limit 1 offset 1", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
@@ -2308,10 +2310,17 @@ func TestQuantifiedCorrelatedAggregateCardinality(t *testing.T) {
 			defer stmts[0].Free()
 			root, err := builder.bindSelect(stmts[0].(*tree.Select), NewBindContext(builder, nil), true)
 			require.NoError(t, err)
-			mark := builder.subtreeContains(root, func(n *plan.Node) bool {
-				return n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_MARK
+			var mark bool
+			outerScans := 0
+			builder.subtreeContains(root, func(n *plan.Node) bool {
+				mark = mark || n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_MARK
+				if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef.Name == "nation" {
+					outerScans++
+				}
+				return false
 			})
 			require.Equal(t, tc.wantMark, mark)
+			require.Equal(t, tc.copyOuter, outerScans > 1)
 		})
 	}
 }

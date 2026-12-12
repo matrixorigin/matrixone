@@ -806,7 +806,8 @@ func (builder *QueryBuilder) flattenSubquery(
 	// multiple rows. Preserve those rows per outer tuple before testing
 	// membership when pulling up predicates would change the groups.
 	if subquery.Child != nil && subCtx.isCorrelated && len(subCtx.aggregates) > 0 &&
-		!rootLimitIsZero && builder.aggregateNeedsDomain(subID, subquery.Typ, false) {
+		!rootLimitIsZero && builder.aggregateNeedsDomain(subID, subquery.Typ, false) &&
+		!builder.tryPullupAggregateHaving(subID, subCtx, subquery.Typ) {
 		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)
 	}
@@ -933,7 +934,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	// Decide before pull-up changes GROUP BY and hides the original HAVING.
 	if scalarAggregate && subCtx.isCorrelated && !rootLimitIsZero && pagination == nil &&
 		!partitionedSet && builder.aggregateNeedsDomain(subID, subquery.Typ, selective) &&
-		!builder.tryPullupScalarHaving(subID, subCtx) {
+		!builder.tryPullupAggregateHaving(subID, subCtx, subquery.Typ) {
 		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)
 	}
@@ -1885,7 +1886,7 @@ func (builder *QueryBuilder) prepareCorrelatedScalarAggregatePostJoinProjection(
 		}
 	}
 
-	postJoinProjection, ok := replaceAggregateRefsForPostJoin(
+	postJoinProjection, ok := replaceAggregateRefs(
 		DeepCopyExpr(project.ProjectList[0]), subCtx.aggregateTag, projectedAggregates)
 	if !ok {
 		return nil, false, nil
@@ -1932,7 +1933,37 @@ func (builder *QueryBuilder) restoreAggregateEmptyResult(
 	})
 }
 
+// Fold a copy against the executor's empty-input values. If no conjunct
+// provably rejects the row, the plan must preserve it for HAVING.
+func (builder *QueryBuilder) havingRejectsEmptyGroup(agg *plan.Node, filters []*Expr) bool {
+	empty := make([]*Expr, len(agg.AggList))
+	for i, expr := range agg.AggList {
+		result := aggexec.GetEmptyResultKind(expr.GetF().Func.Obj & function.DistinctMask)
+		if result == aggexec.EmptyResultUnsupported {
+			return false
+		}
+		value, err := makeAggregateEmptyResultExpr(result, expr.Typ)
+		if err != nil {
+			return false
+		}
+		empty[i] = value
+	}
+	for _, filter := range filters {
+		pred, ok := replaceAggregateRefs(DeepCopyExpr(filter), agg.BindingTags[1], empty)
+		if ok && filterFoldsToFalseOrNull(pred, builder.compCtx.GetProcess()) {
+			return true
+		}
+	}
+	return false
+}
+
 func makeAggregateEmptyResultExpr(kind aggexec.EmptyResultKind, aggregateType plan.Type) (*plan.Expr, error) {
+	if kind == aggexec.EmptyResultNull {
+		expr := makePlan2NullConstExprWithType()
+		expr.Typ = aggregateType
+		expr.Typ.NotNullable = false
+		return expr, nil
+	}
 	var expr *plan.Expr
 	switch types.T(aggregateType.Id) {
 	case types.T_binary, types.T_varbinary:
@@ -1958,7 +1989,7 @@ func makeAggregateEmptyResultExpr(kind aggexec.EmptyResultKind, aggregateType pl
 	return expr, nil
 }
 
-func replaceAggregateRefsForPostJoin(
+func replaceAggregateRefs(
 	expr *plan.Expr,
 	aggregateTag int32,
 	projectedAggregates []*plan.Expr,
@@ -1980,7 +2011,7 @@ func replaceAggregateRefsForPostJoin(
 		args := scalarExprChildren(expr)
 		for i, arg := range args {
 			var ok bool
-			args[i], ok = replaceAggregateRefsForPostJoin(arg, aggregateTag, projectedAggregates)
+			args[i], ok = replaceAggregateRefs(arg, aggregateTag, projectedAggregates)
 			if !ok {
 				return nil, false
 			}

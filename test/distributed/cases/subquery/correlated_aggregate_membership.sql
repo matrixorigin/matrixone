@@ -92,7 +92,7 @@ update lhs l join (select k from pick) p on p.k=l.k set l.flag=1
 where l.w in (select count(*) from rhs r where r.k=l.k having count(*)>0);
 select k,flag from lhs order by k;
 delete l from lhs l join (select k from pick) p on p.k=l.k
-where l.w not in (select max(x) from rhs r where r.k=l.k having count(*)=0);
+where l.w not in (select max(x) from rhs r where r.k=p.k having count(*)=0);
 select k,flag from lhs order by k;
 rollback;
 select k,flag from lhs order by k;

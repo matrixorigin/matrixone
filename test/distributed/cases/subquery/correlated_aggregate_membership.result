@@ -161,7 +161,7 @@ select k,flag from lhs order by k;
 3  ¦  0  𝄀
 4  ¦  0
 delete l from lhs l join (select k from pick) p on p.k=l.k
-where l.w not in (select max(x) from rhs r where r.k=l.k having count(*)=0);
+where l.w not in (select max(x) from rhs r where r.k=p.k having count(*)=0);
 select k,flag from lhs order by k;
 ➤ k[4,32,0]  ¦  flag[4,32,0]  𝄀
 3  ¦  0  𝄀
