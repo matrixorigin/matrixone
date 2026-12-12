@@ -1005,6 +1005,10 @@ func doSetVar(
 			return err
 		}
 
+		// TRUE and boolean comparisons produce the same Go bool as the
+		// DEFAULT sentinel. Preserve the original expression so enabling a
+		// read-only alias cannot be mistaken for a request to clear it.
+		value = normalizeReadOnlyVariableBoolean(ses, execCtx, assign, value)
 		if systemVar, ok := gSysVarsDefs[name]; ok {
 			if isDefault, ok := value.(bool); ok && isDefault {
 				value = systemVar.Default

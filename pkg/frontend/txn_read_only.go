@@ -81,18 +81,37 @@ func unsupportedReadOnlyTransactionSetting(execCtx *ExecCtx, stmt *tree.SetTrans
 	return nil
 }
 
+// normalizeReadOnlyVariableBoolean distinguishes a true expression from the
+// DEFAULT sentinel before doSetVar applies the system variable's default.
+// Other variables, user assignments and internal SQL keep their old behavior.
+func normalizeReadOnlyVariableBoolean(ses *Session, execCtx *ExecCtx, assign *tree.VarAssignmentExpr, value any) any {
+	boolean, ok := value.(bool)
+	if !ok || !assign.System || !clientReadOnlyVariable(ses, execCtx, assign.Name) {
+		return value
+	}
+	if _, isDefault := assign.Value.(*tree.DefaultVal); isDefault {
+		return value
+	}
+	if boolean {
+		return int64(1)
+	}
+	return int64(0)
+}
+
+func clientReadOnlyVariable(ses *Session, execCtx *ExecCtx, name string) bool {
+	return (strings.EqualFold(name, "transaction_read_only") || strings.EqualFold(name, "tx_read_only")) &&
+		!ses.GetIsInternal() && execCtx != nil && execCtx.input != nil && !execCtx.input.isInternal() &&
+		!execCtx.input.internalSQLSource && !execCtx.inMigration
+}
+
 // System-variable assignment is a separate path from SET TRANSACTION. Reject
 // enabled values after the registered conversion, but leave initialization,
 // internal SQL, zero/default values and invalid-value errors unchanged.
 func unsupportedReadOnlyVariableSetting(ses *Session, execCtx *ExecCtx, name string, value interface{}) error {
+	if !clientReadOnlyVariable(ses, execCtx, name) {
+		return nil
+	}
 	name = strings.ToLower(name)
-	if name != "transaction_read_only" && name != "tx_read_only" {
-		return nil
-	}
-	if ses.GetIsInternal() || execCtx == nil || execCtx.input == nil || execCtx.input.isInternal() ||
-		execCtx.input.internalSQLSource || execCtx.inMigration {
-		return nil
-	}
 	converted, err := gSysVarsDefs[name].GetType().Convert(value)
 	if err != nil {
 		return err

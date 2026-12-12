@@ -17,3 +17,12 @@ set session tx_read_only = 1;
 not supported: tx_read_only=1; use START TRANSACTION READ ONLY
 set session transaction_read_only = 0;
 set session tx_read_only = 0;
+set session transaction_read_only = true;
+not supported: transaction_read_only=1; use START TRANSACTION READ ONLY
+set session transaction_read_only = (1 = 1);
+not supported: transaction_read_only=1; use START TRANSACTION READ ONLY
+set session tx_read_only = true;
+not supported: tx_read_only=1; use START TRANSACTION READ ONLY
+set session transaction_read_only = default;
+set session transaction_read_only = false;
+set session tx_read_only = false;

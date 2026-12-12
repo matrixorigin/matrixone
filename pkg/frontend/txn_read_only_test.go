@@ -217,6 +217,31 @@ func TestReadOnlyTransactionUnsupportedVariables(t *testing.T) {
 	require.NoError(t, unsupportedReadOnlyVariableSetting(ses, ec, "transaction_read_only", int64(1)))
 }
 
+func TestReadOnlyTransactionBooleanAssignments(t *testing.T) {
+	ses := readOnlyTestSession()
+	ec := &ExecCtx{reqCtx: context.Background(), ses: ses, input: &UserInput{}}
+	for _, sql := range []string{
+		"set session transaction_read_only = true",
+		"set session transaction_read_only = (1 = 1)",
+		"set session tx_read_only = true",
+	} {
+		stmt := parseReadOnlyTestStatement(t, sql).(*tree.SetVar)
+		got := normalizeReadOnlyVariableBoolean(ses, ec, stmt.Assignments[0], true)
+		require.Equal(t, int64(1), got, sql)
+		err := unsupportedReadOnlyVariableSetting(ses, ec, stmt.Assignments[0].Name, got)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), sql)
+	}
+	defaultStmt := parseReadOnlyTestStatement(t, "set session transaction_read_only = default").(*tree.SetVar)
+	require.Equal(t, true, normalizeReadOnlyVariableBoolean(ses, ec, defaultStmt.Assignments[0], true))
+	userStmt := parseReadOnlyTestStatement(t, "set @transaction_read_only = true").(*tree.SetVar)
+	require.Equal(t, true, normalizeReadOnlyVariableBoolean(ses, ec, userStmt.Assignments[0], true))
+	sysStmt := parseReadOnlyTestStatement(t, "set session transaction_read_only = true").(*tree.SetVar)
+	falseStmt := parseReadOnlyTestStatement(t, "set session transaction_read_only = false").(*tree.SetVar)
+	require.Equal(t, int64(0), normalizeReadOnlyVariableBoolean(ses, ec, falseStmt.Assignments[0], false))
+	ec.input.isInternalInput = true
+	require.Equal(t, true, normalizeReadOnlyVariableBoolean(ses, ec, sysStmt.Assignments[0], true))
+}
+
 func TestReadOnlyTransactionModeLifetime(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
