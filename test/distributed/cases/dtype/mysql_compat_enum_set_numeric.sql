@@ -229,4 +229,8 @@ create table grouped_set_candidate (id int primary key, s set('','x') null);
 insert into grouped_set_candidate values (1,0),(2,1),(3,2),(4,null);
 select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from grouped_set_candidate order by id;
 select min(id) as id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from grouped_set_candidate group by s order by id;
+-- Transparent projections preserve bitmaps; a string cast uses the rendered label.
+select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,s from grouped_set_candidate) d order by id;
+select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,s from grouped_set_candidate order by id limit 4) d order by id;
+select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,cast(s as char) as s from grouped_set_candidate) d order by id;
 drop database mixed_set_in;

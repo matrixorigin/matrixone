@@ -5138,11 +5138,15 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	args = rewrittenArgs
 	if b.ctx != nil {
 		if isMixedNumericInList(name, args) {
-			if bitmap := b.ctx.mysqlSpecialGroupStorageSlotFor(args[0]); bitmap != nil && bitmap.Typ.Id == int32(types.T_uint64) {
-				// Group keys retain the bitmap in a hidden slot with the member
-				// metadata stripped. Restore the declared domain for the display
-				// adapter so mixed IN can use both the bitmap and the label.
-				if typ := b.ctx.mysqlSpecialOrderTypeForExpr(args[0]); isSetPlanType(typ) {
+			if typ := b.ctx.mysqlSpecialOrderTypeForExpr(args[0]); args[0].GetCol() != nil && isSetPlanType(typ) {
+				bitmap := b.ctx.mysqlSpecialGroupStorageSlotFor(args[0])
+				if bitmap == nil && b.builder != nil {
+					bitmap, _ = b.builder.materializeTransparentMySQLSpecialValue(args[0])
+				}
+				if bitmap != nil && bitmap.Typ.Id == int32(types.T_uint64) {
+					// These slots carry the exact bitmap behind the visible
+					// label. Restore the definition for the existing mixed-IN
+					// display adapter and keep the original comparison metadata.
 					bitmap.Typ.Enumvalues = typ.Enumvalues
 					display, err := makeEnumOrSetDisplayValue(b.GetContext(), bitmap)
 					if err != nil {
