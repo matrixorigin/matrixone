@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +44,14 @@ func TestRecoverConfiguredReplicaDespiteStaleStartupView(t *testing.T) {
 
 func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupView bool) {
 	t.Helper()
+	// This disk-backed three-store fixture needs an uninterrupted Raft quorum.
+	// Share the embedded-cluster admission budget instead of competing with
+	// pooled cluster startups, which can deliver several elections' worth of
+	// queued ticks together under coverage. Keep the recovery deadline scoped
+	// to the scenario, after admission, and release only after service cleanup.
+	lease, err := clusteradmission.Acquire(t.Context(), clusteradmission.Exclusive)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, lease.Release()) })
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 	var configs [3]Config
