@@ -7797,6 +7797,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	var sql string
 	ses.Debugf(execCtx.reqCtx, "cmd %v", req.GetCmd())
 	ses.SetCmd(req.GetCmd())
+	commandSequence := frontendQuestions.Add(1)
 	switch req.GetCmd() {
 	case COM_QUIT:
 		return resp, moerr.GetMysqlClientQuit()
@@ -7806,7 +7807,6 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		// so doComQuery can bind each hint to its own computation wrapper; a
 		// request-scoped marker would leak into unhinted sibling statements.
 		ses.addSqlCount(1)
-		frontendQuestions.Add(1)
 		// Freeze the policy once, then let doComQuery materialize it under the
 		// SQL mode current for each staged statement.
 		rewritePolicy, rewriteErr := captureRewritePolicy(execCtx.reqCtx, ses)
@@ -7831,7 +7831,6 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	case COM_INIT_DB:
 		var dbname = commonutil.UnsafeBytesToString(req.GetData().([]byte))
 		ses.addSqlCount(1)
-		frontendQuestions.Add(1)
 		query := "use `" + dbname + "`"
 		err = doComQuery(ses, execCtx, &UserInput{sql: query})
 		if err != nil {
@@ -7842,7 +7841,6 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	case COM_FIELD_LIST:
 		var payload = commonutil.UnsafeBytesToString(req.GetData().([]byte))
 		ses.addSqlCount(1)
-		frontendQuestions.Add(1)
 		query := makeCmdFieldListSql(payload)
 		err = doComQuery(ses, execCtx, &UserInput{sql: query})
 		if err != nil {
@@ -7859,7 +7857,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	case COM_STATISTICS:
 		// MySQL answers COM_STATISTICS with one string<EOF> packet rather than
 		// an OK packet; mysqli::stat() and mysqladmin status depend on it.
-		resp = NewResponse(StatisticsResponse, 0, 0, 0, ses.GetTxnHandler().GetServerStatus(), int(COM_STATISTICS), comStatisticsText(ses))
+		resp = NewResponse(StatisticsResponse, 0, 0, 0, ses.GetTxnHandler().GetServerStatus(), int(COM_STATISTICS), comStatisticsText(ses, commandSequence))
 
 		return resp, nil
 
@@ -7934,9 +7932,6 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 
 	case COM_STMT_EXECUTE:
 		ses.SetCmd(COM_STMT_EXECUTE)
-		// COM_STATISTICS Questions counts executions, not prepares: every native
-		// execute of a handle is one question, like MySQL's Questions counter.
-		frontendQuestions.Add(1)
 		var prepareStmt *PrepareStmt
 		sql, prepareStmt, err = parseStmtExecute(execCtx.reqCtx, ses, req.GetData().([]byte))
 		if err != nil {

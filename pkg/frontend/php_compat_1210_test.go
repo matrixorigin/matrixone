@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -48,7 +49,7 @@ func TestFormatComStatistics(t *testing.T) {
 
 	// mysqlnd's own parser (and mysqladmin) read these numeric fields.
 	re := regexp.MustCompile(`^Uptime: \d+  Threads: \d+  Questions: \d+  Slow queries: \d+  Opens: \d+  Flush tables: \d+  Open tables: \d+  Queries per second avg: \d+\.\d{3}$`)
-	require.Regexp(t, re, comStatisticsText(nil))
+	require.Regexp(t, re, comStatisticsText(nil, 0))
 }
 
 func TestSendStatisticsResponse(t *testing.T) {
@@ -167,8 +168,28 @@ func TestAccountAuthPluginCompatibilityMapping(t *testing.T) {
 	require.Equal(t, "", effectiveAccountAuthPlugin("auth_socket"))
 }
 
-// COM_STATISTICS Questions counts executed statements: a native prepare is not
-// a question, and every native execute of the same handle is one.
+func TestComStatisticsDispatchSequence(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ec := newTestExecCtx(context.Background(), ctrl)
+	before := frontendQuestions.Load()
+	checkStatus := func(want uint64) {
+		t.Helper()
+		resp, err := ExecRequest(ses, ec, &Request{cmd: COM_STATISTICS})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Contains(t, resp.GetData(), fmt.Sprintf(" Questions: %d ", want))
+	}
+	checkStatus(before + 1)
+	checkStatus(before + 2)
+	resp, err := ExecRequest(ses, ec, &Request{cmd: COM_SET_OPTION, data: []byte{0xff, 0xff}})
+	require.NoError(t, err)
+	require.Error(t, resp.GetData().(error))
+	checkStatus(before + 4)
+}
+
+// Repeated native executes each advance the command sequence.
 func TestComStatisticsQuestionsCountNativeExecute(t *testing.T) {
 	ctx := context.TODO()
 	ctrl := gomock.NewController(t)
@@ -213,7 +234,7 @@ func TestComStatisticsQuestionsCountNativeExecute(t *testing.T) {
 	require.Equal(t, before+2, frontendQuestions.Load(), "each native execute is one question")
 }
 
-func TestComStatisticsQuestionsDoNotCountNativePrepare(t *testing.T) {
+func TestComStatisticsQuestionsCountNativePrepare(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -244,7 +265,7 @@ func TestComStatisticsQuestionsDoNotCountNativePrepare(t *testing.T) {
 	require.Nil(t, resp)
 	_, err = ses.GetPrepareStmt(ctx, getPrepareStmtName(ses.GetLastStmtId()))
 	require.NoError(t, err, "the control prepare must have succeeded")
-	require.Equal(t, before, frontendQuestions.Load(), "a native prepare is not a question")
+	require.Equal(t, before+1, frontendQuestions.Load(), "a dispatched prepare advances the protocol sequence")
 }
 
 // An admitted plugin alias is visible to SQL callers: CREATE/ALTER USER ...

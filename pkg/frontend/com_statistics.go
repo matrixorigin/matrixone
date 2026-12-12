@@ -24,10 +24,9 @@ import (
 // the reference point for the Uptime reported by COM_STATISTICS.
 var frontendStartTime = time.Now()
 
-// frontendQuestions counts the client statements executed by this CN
-// (COM_QUERY, COM_INIT_DB, COM_FIELD_LIST and every native COM_STMT_EXECUTE;
-// a native COM_STMT_PREPARE is not counted), mirroring MySQL's global
-// Questions status counter for COM_STATISTICS.
+// frontendQuestions assigns a CN-wide sequence to each dispatched command and
+// each subsequent statement reached in a batch. MySQL COM_STATISTICS reports
+// the current command's query_id in the field labeled Questions.
 var frontendQuestions atomic.Uint64
 
 // formatComStatistics renders the COM_STATISTICS reply in the layout MySQL
@@ -44,7 +43,7 @@ func formatComStatistics(uptime time.Duration, threads int, questions uint64) st
 }
 
 // comStatisticsText builds the statistics line for the session's CN.
-func comStatisticsText(ses *Session) string {
+func comStatisticsText(ses *Session, commandSequence uint64) string {
 	threads := 0
 	if ses != nil {
 		if rm := ses.getRoutineManager(); rm != nil {
@@ -55,5 +54,5 @@ func comStatisticsText(ses *Session) string {
 		// The caller itself is connected.
 		threads = 1
 	}
-	return formatComStatistics(time.Since(frontendStartTime), threads, frontendQuestions.Load())
+	return formatComStatistics(time.Since(frontendStartTime), threads, commandSequence)
 }
