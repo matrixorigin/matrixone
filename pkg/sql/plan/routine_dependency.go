@@ -37,7 +37,7 @@ func (builder *QueryBuilder) assignRoutineCallsite(call *planpb.RoutineCall) err
 	if builder == nil || call == nil {
 		return nil
 	}
-	if call.Language != udf.LanguageSQL && call.Language != udf.LanguagePython {
+	if !routineCallLanguageCanonical(call.Language) {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: routine call language %q is not canonical", call.Language)
 	}
 	if call.CallsiteId != "" {
@@ -54,11 +54,16 @@ func (builder *QueryBuilder) assignRoutineCallsite(call *planpb.RoutineCall) err
 	return nil
 }
 
+func routineCallLanguageCanonical(language string) bool {
+	_, inProcess := udf.InProcessDefinitionSchemaVersion(language)
+	return inProcess || language == udf.LanguagePython
+}
+
 func (builder *QueryBuilder) recordRoutinePlanDependency(call *planpb.RoutineCall) error {
 	if builder == nil || builder.qry == nil || call == nil || call.FunctionRef == nil {
 		return nil
 	}
-	if call.Language != udf.LanguageSQL && call.Language != udf.LanguagePython {
+	if !routineCallLanguageCanonical(call.Language) {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: routine call language %q is not canonical", call.Language)
 	}
 	ref := call.FunctionRef
@@ -85,7 +90,7 @@ func (builder *QueryBuilder) recordRoutinePlanDependency(call *planpb.RoutineCal
 		dependency.ArtifactDigest = python.ArtifactDigest
 		dependency.EnvironmentDigest = python.EnvironmentDigest
 	} else if sql := call.GetSql(); sql != nil {
-		// SQL uses the same dependency envelope. The implementation digest is
+		// SQL and script languages use the same dependency envelope. The implementation digest is
 		// stored as the canonical hexadecimal SHA-256 string so cache
 		// validation has the same representation across languages.
 		dependency.DefinitionFingerprint = string(sql.DefinitionFingerprint)
