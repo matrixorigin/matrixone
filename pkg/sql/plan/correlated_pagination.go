@@ -801,7 +801,7 @@ func (builder *QueryBuilder) prepareCorrelatedPagination(
 			if outerOnly {
 				return nil, -1, boundary.id, nil
 			}
-			if builder.scalarAggregateNeedsDomain(subID, false) {
+			if builder.aggregateNeedsDomain(subID, false) {
 				// A positive LIMIT cannot discard the implicit group. Let
 				// the aggregate domain own all real matches, including OR.
 				node.Limit, node.Offset = nil, nil
@@ -1521,7 +1521,7 @@ func (builder *QueryBuilder) rewriteScalarPaginationExtremum(
 	if !nullsLast && !scan.TableDef.Cols[col.ColPos].Typ.NotNullable {
 		return false, nil
 	}
-	if !builder.simpleAggregateOuterScan(outerID, outerCtx, postJoin) {
+	if !builder.simpleAggregateOuterScan(outerID, outerCtx, postJoin, -1) {
 		return false, nil
 	}
 	name := "min"
@@ -1553,11 +1553,18 @@ func (builder *QueryBuilder) rewriteScalarPaginationExtremum(
 
 // Copy only a direct scan with repeatable filters. For the top-one
 // extremum rewrite, also require the narrow post-join input it replaces.
-func (builder *QueryBuilder) simpleAggregateOuterScan(nodeID int32, ctx *BindContext, postJoin bool) bool {
+func (builder *QueryBuilder) simpleAggregateOuterScan(nodeID int32, ctx *BindContext, postJoin bool, subID int32) bool {
 	if len(ctx.bindings) != 1 {
 		return false
 	}
 	for _, filter := range ctx.whereFilters {
+		// The domain never copies its own subquery predicate. Validate the
+		// other filters here and let aggregateDomainFilters check demand.
+		if subID >= 0 {
+			if current, other := correlatedScalarDomainSubqueries(filter, subID); current && !other {
+				continue
+			}
+		}
 		if !paginationExpressionSafeWithLiteralCasts(filter, true) {
 			return false
 		}

@@ -1,0 +1,116 @@
+drop database if exists test_correlated_aggregate_membership;
+create database test_correlated_aggregate_membership;
+use test_correlated_aggregate_membership;
+create table lhs(k int primary key, w int, flag int default 0);
+create table rhs(k int, x int, g int default 1);
+insert into lhs(k,w) values (1,7),(2,8),(3,1),(4,9),(5,null);
+insert into rhs(k,x) values (1,7),(2,9),(4,null);
+select k,
+w in (select max(x) from rhs where rhs.k=lhs.k) as member_value,
+w not in (select max(x) from rhs where rhs.k=lhs.k limit 1) as negated,
+w = any (select max(x) from rhs where rhs.k=lhs.k) as any_value_eq,
+w <> all (select max(x) from rhs where rhs.k=lhs.k) as all_value_ne
+from lhs order by k;
+➤ k[4,32,0]  ¦  member_value[-7,1,0]  ¦  negated[-7,1,0]  ¦  any_value_eq[-7,1,0]  ¦  all_value_ne[-7,1,0]  𝄀
+1  ¦  1  ¦  0  ¦  1  ¦  0  𝄀
+2  ¦  0  ¦  1  ¦  0  ¦  1  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null
+select k from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k) order by k;
+➤ k[4,32,0]  𝄀
+2
+begin;
+update lhs set flag=1 where w not in (select max(x) from rhs where rhs.k=lhs.k);
+select k,flag from lhs order by k;
+➤ k[4,32,0]  ¦  flag[4,32,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  0  𝄀
+4  ¦  0  𝄀
+5  ¦  0
+rollback;
+begin;
+delete from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k);
+select k from lhs order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4  𝄀
+5
+rollback;
+select k from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k group by rhs.k) order by k;
+➤ k[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+5
+select k from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k having count(*)>0) order by k;
+➤ k[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+5
+select k from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k limit 0) order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4  𝄀
+5
+select k from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k having count(*)=0) order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+4
+begin;
+delete from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k having count(*)=0);
+select k from lhs order by k;
+➤ k[4,32,0]  𝄀
+3  𝄀
+5
+rollback;
+truncate table lhs;
+truncate table rhs;
+insert into lhs(k,w) values (1,0),(2,1),(3,2),(4,1);
+insert into rhs(k,x) values (1,7),(2,9);
+select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k) order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select k from lhs where w not in (select count(*) from rhs where rhs.k<lhs.k) order by k;
+➤ k[4,32,0]  𝄀
+4
+select k from lhs where w > any (select count(*) from rhs where rhs.k<lhs.k) order by k;
+➤ k[4,32,0]
+select k from lhs where w >= all (select count(*) from rhs where rhs.k<lhs.k) order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+begin;
+update lhs set flag=1 where w in (select count(*) from rhs where rhs.k<lhs.k);
+select k,flag from lhs order by k;
+➤ k[4,32,0]  ¦  flag[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  0
+rollback;
+select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by g) order by k;
+➤ k[4,32,0]  𝄀
+2  𝄀
+3
+select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by x%2) order by k;
+➤ k[4,32,0]  𝄀
+2  𝄀
+3
+select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by x) order by k;
+➤ k[4,32,0]  𝄀
+2  𝄀
+4
+select k from lhs where w >= all (select count(*) from rhs where rhs.k<lhs.k group by g) order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+drop database test_correlated_aggregate_membership;

@@ -204,14 +204,20 @@ func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) in
 }
 
 // Group real matches by the complete parameter tuple and the original
-// GROUP BY keys. Only the final attachment differs for EXISTS and scalars.
+// GROUP BY keys. Attach the result as a scalar, an existence test or a
+// quantified comparison.
 func (builder *QueryBuilder) flattenCorrelatedAggregate(
-	outerID, subID int32, ctx *BindContext, kind plan.SubqueryRef_Type, selective, canEvaluateAllRows, allowLegacy bool, demand *plan.Expr,
+	outerID, subID int32, ctx *BindContext, subquery *plan.SubqueryRef, selective, canEvaluateAllRows, allowLegacy bool, demand *plan.Expr,
 ) (int32, *plan.Expr, error) {
+	kind := subquery.Typ
+	quantified := subquery.Child != nil
 	scalar := kind == plan.SubqueryRef_SCALAR
 	unsupported := func() (int32, *plan.Expr, error) {
 		if scalar {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "non-equality scalar aggregate shape cannot be safely decorrelated")
+		}
+		if quantified {
+			return 0, nil, moerr.NewNYI(builder.GetContext(), "quantified aggregate without a safe tuple domain")
 		}
 		if allowLegacy {
 			return outerID, nil, nil
@@ -325,8 +331,16 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 		errorFree = errorFree && correlatedScalarDomainAggregateTotal(expr)
 	}
 	for _, key := range groups {
-		if !correlatedScalarDomainRepeatableExpr(key) || !correlatedSetExpressionSafe(key) {
+		if !correlatedScalarDomainRepeatableExpr(key) {
 			return unsupported()
+		}
+		// A computed grouping key, like an aggregate argument, runs on
+		// real matches only. Require exact demand if it can raise an error.
+		if !correlatedSetExpressionSafe(key) {
+			if !quantified {
+				return unsupported()
+			}
+			errorFree = false
 		}
 	}
 	// A grouped scalar can still raise ER_SUBQUERY_NO_1_ROW even when
@@ -342,10 +356,10 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 		return unsupported()
 	}
 	outerInput := builder.aggregateDomainInput(outerID, ctx)
-	// For writes, preserve the existing single-table scalar lookup scope.
+	// For writes, only copy a single table scan for aggregate comparisons.
 	// Never copy a locking scan or the write operator itself.
 	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT &&
-		(!scalar || !builder.simpleAggregateOuterScan(outerInput, ctx, false)) {
+		(!scalar && !quantified || !builder.simpleAggregateOuterScan(outerInput, ctx, false, subID)) {
 		return unsupported()
 	}
 	outerTags, outerFilters, ok := builder.aggregateDomainFilters(outerInput, ctx, columns, subID, selective, errorFree, demand)
@@ -497,6 +511,20 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	match, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{outerKey, key})
 	if err != nil {
 		return 0, nil, err
+	}
+	if quantified {
+		subCtx := builder.ctxByNode[subID]
+		resultTag, ok := tags[subCtx.rootTag()]
+		if !ok {
+			return unsupported()
+		}
+		pred, err := builder.quantifiedMarkPredicate(subquery, subCtx)
+		if err != nil {
+			return 0, nil, err
+		}
+		replaceColRefTag(pred, subCtx.rootTag(), resultTag)
+		negate := kind == plan.SubqueryRef_NOT_IN || kind == plan.SubqueryRef_ALL
+		return builder.insertMarkJoin(outerID, right, []*plan.Expr{match}, pred, negate, ctx)
 	}
 	if !scalar {
 		return builder.insertMarkJoin(outerID, right, []*plan.Expr{match}, nil, kind == plan.SubqueryRef_NOT_EXISTS, ctx)

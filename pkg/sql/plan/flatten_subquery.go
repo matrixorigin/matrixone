@@ -793,13 +793,22 @@ func (builder *QueryBuilder) flattenSubquery(
 			groupedExistsSet = !groupingSafe && builder.hasCorrelatedSet && builder.subtreeContainsSet(subID)
 			if !groupedExistsSet && !(groupingSafe && errorFree) {
 				root, result, err := builder.flattenCorrelatedAggregate(nodeID, subID, ctx,
-					subquery.Typ, selective, canEvaluateAllRows, allowLegacy, demand)
+					subquery, selective, canEvaluateAllRows, allowLegacy, demand)
 				if result != nil || err != nil {
 					return root, result, err
 				}
 			}
 			legacyGroupedExists = allowLegacy
 		}
+	}
+
+	// HAVING may discard the implicit group and GROUP BY may produce
+	// multiple rows. Preserve those rows per outer tuple before testing
+	// membership when pulling up predicates would change the groups.
+	if subquery.Child != nil && subCtx.isCorrelated && len(subCtx.aggregates) > 0 &&
+		!rootLimitIsZero && builder.aggregateNeedsDomain(subID, false) && !builder.subtreeContainsSet(subID) {
+		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
+			selective, canEvaluateAllRows, false, demand)
 	}
 
 	var emptyScalarMarker *plan.Expr
@@ -923,9 +932,9 @@ func (builder *QueryBuilder) flattenSubquery(
 	scalarAggregate := subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0
 	// Decide before pull-up changes GROUP BY and hides the original HAVING.
 	if scalarAggregate && subCtx.isCorrelated && !rootLimitIsZero && pagination == nil &&
-		!partitionedSet && builder.scalarAggregateNeedsDomain(subID, selective) &&
+		!partitionedSet && builder.aggregateNeedsDomain(subID, selective) &&
 		!builder.tryPullupScalarHaving(subID, subCtx) {
-		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery.Typ,
+		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)
 	}
 	if len(preds) == 0 {
@@ -1187,19 +1196,9 @@ func (builder *QueryBuilder) flattenSubquery(
 		return builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx), mark, nil
 
 	case plan.SubqueryRef_IN, plan.SubqueryRef_NOT_IN, plan.SubqueryRef_ANY, plan.SubqueryRef_ALL:
-		op := "="
-		if subquery.Typ == plan.SubqueryRef_ANY || subquery.Typ == plan.SubqueryRef_ALL {
-			op = subquery.Op
-		}
-		outerPred, err := builder.generateRowComparison(op, subquery.Child, subCtx, false)
+		outerPred, err := builder.quantifiedMarkPredicate(subquery, subCtx)
 		if err != nil {
 			return 0, nil, err
-		}
-		if subquery.Typ == plan.SubqueryRef_ALL {
-			outerPred, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{outerPred})
-			if err != nil {
-				return 0, nil, err
-			}
 		}
 		if (partitionedSet || strictSetKeys) && unsafeCorrelatedSetMembership(outerPred) {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated set membership without a safe equality key")
@@ -1220,6 +1219,19 @@ func (builder *QueryBuilder) flattenSubquery(
 	default:
 		return 0, nil, moerr.NewNotSupportedf(builder.GetContext(), "%s subquery not supported", subquery.Typ.String())
 	}
+}
+
+// ALL is the negation of a mark over the negated comparison.
+func (builder *QueryBuilder) quantifiedMarkPredicate(subquery *plan.SubqueryRef, subCtx *BindContext) (*Expr, error) {
+	op := "="
+	if subquery.Typ == plan.SubqueryRef_ANY || subquery.Typ == plan.SubqueryRef_ALL {
+		op = subquery.Op
+	}
+	pred, err := builder.generateRowComparison(op, subquery.Child, subCtx, false)
+	if err != nil || subquery.Typ != plan.SubqueryRef_ALL {
+		return pred, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*Expr{pred})
 }
 
 // noFromSubqueryProject identifies the singleton input used by SELECT without

@@ -2282,3 +2282,32 @@ func TestCorrelatedGroupedExistsExactEqualityDomains(t *testing.T) {
 		arg.Typ = intType
 	}
 }
+
+func TestQuantifiedCorrelatedAggregateCardinality(t *testing.T) {
+	const inner = "select count(*) from tpch.region i where i.r_regionkey = o.n_nationkey"
+	for _, tc := range []struct {
+		name, suffix string
+		wantMark     bool
+	}{
+		{"implicit group", "", false},
+		{"explicit groups", " group by i.r_name", true},
+		{"having can remove the group", " having count(*) > 0", true},
+		{"empty page", " limit 0", true},
+		{"positive limit", " limit 1", false},
+		{"skipped group", " limit 1 offset 1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
+			sql := "select o.n_regionkey in (" + inner + tc.suffix + ") from tpch.nation o"
+			stmts, err := mysql.Parse(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			root, err := builder.bindSelect(stmts[0].(*tree.Select), NewBindContext(builder, nil), true)
+			require.NoError(t, err)
+			mark := builder.subtreeContains(root, func(n *plan.Node) bool {
+				return n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_MARK
+			})
+			require.Equal(t, tc.wantMark, mark)
+		})
+	}
+}

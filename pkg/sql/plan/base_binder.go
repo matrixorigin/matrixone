@@ -2321,20 +2321,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 				}
 
-				leftArg, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(leftArg, rightArg, "=")
-				if err != nil {
-					return nil, err
-				}
-
-				subquery.Typ = plan.SubqueryRef_IN
-				subquery.Child = leftArg
-
-				rightArg.Typ = plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: leftArg.Typ.NotNullable && rightArg.Typ.NotNullable,
-				}
-
-				return rightArg, nil
+				return b.bindQuantifiedComparison(leftArg, rightArg, plan.SubqueryRef_IN, "=")
 			} else {
 				return BindFuncExprImplByPlanExpr(b.GetContext(), "in", []*plan.Expr{leftArg, rightArg})
 			}
@@ -2372,20 +2359,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 				}
 
-				leftArg, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(leftArg, rightArg, "=")
-				if err != nil {
-					return nil, err
-				}
-
-				subquery.Typ = plan.SubqueryRef_NOT_IN
-				subquery.Child = leftArg
-
-				rightArg.Typ = plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: leftArg.Typ.NotNullable && rightArg.Typ.NotNullable,
-				}
-
-				return rightArg, nil
+				return b.bindQuantifiedComparison(leftArg, rightArg, plan.SubqueryRef_NOT_IN, "=")
 			} else {
 				expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), "in", []*plan.Expr{leftArg, rightArg})
 				if err != nil {
@@ -2428,27 +2402,11 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 				}
 			}
 
-			child, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(child, expr, op)
-			if err != nil {
-				return nil, err
+			kind := plan.SubqueryRef_ANY
+			if astExpr.SubOp == tree.ALL {
+				kind = plan.SubqueryRef_ALL
 			}
-
-			subquery.Op = op
-			subquery.Child = child
-
-			switch astExpr.SubOp {
-			case tree.ANY, tree.SOME:
-				subquery.Typ = plan.SubqueryRef_ANY
-			case tree.ALL:
-				subquery.Typ = plan.SubqueryRef_ALL
-			}
-
-			expr.Typ = plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: expr.Typ.NotNullable && child.Typ.NotNullable,
-			}
-
-			return expr, nil
+			return b.bindQuantifiedComparison(child, expr, kind, op)
 		} else {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "subquery '%s' is not a quantifying subquery", astExpr.SubOp.ToString())
 		}
@@ -2464,6 +2422,70 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		})
 	}
 	return b.bindFuncExprImplByAstExprWithRepeatedOperands(op, args, depth, repeatedLeft, repeatedRight)
+}
+
+func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.SubqueryRef_Type, op string) (*Expr, error) {
+	left, err := b.useStoredMySQLSpecialTypesForSubqueryComparison(left, right, op)
+	if err != nil {
+		return nil, err
+	}
+
+	// A singleton comparison must use scalar decorrelation. Pulling inner
+	// keys into GROUP BY for a MARK join loses the empty group and can
+	// split a range of matching rows into multiple aggregate results.
+	sub := right.GetSub()
+	node, ctx := b.subqueryNodeAndContext(right)
+	if sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 && ctx != nil && ctx.isCorrelated && len(ctx.aggregates) > 0 &&
+		left.GetList() == nil && !hasSubquery(left) && b.builder.isSingletonAggregate(node, ctx) {
+		// A positive literal LIMIT with zero offset cannot affect this row.
+		// Remove it before scalar pagination tries to partition the input.
+		node.Limit, node.Offset = nil, nil
+		if kind == plan.SubqueryRef_NOT_IN {
+			op = "<>"
+		}
+		right.Typ = ctx.results[0].Typ
+		return b.builder.bindSubqueryComparison(op, left, right, ctx)
+	}
+
+	sub.Typ = kind
+	sub.Child = left
+	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL {
+		sub.Op = op
+	}
+	right.Typ = plan.Type{
+		Id:          int32(types.T_bool),
+		NotNullable: left.Typ.NotNullable && right.Typ.NotNullable,
+	}
+	return right, nil
+}
+
+// hasSingleRow alone only proves at most one row. HAVING, pagination
+// and explicit grouping can leave an empty set, even for COUNT(*).
+func (builder *QueryBuilder) isSingletonAggregate(root *plan.Node, ctx *BindContext) bool {
+	if root.Limit != nil {
+		if limit, ok := getLiteralUint64(root.Limit); !ok || limit == 0 {
+			return false
+		}
+	}
+	if root.Offset != nil {
+		if offset, ok := getLiteralUint64(root.Offset); !ok || offset != 0 {
+			return false
+		}
+	}
+	for node := root; len(node.Children) == 1 && len(node.FilterList) == 0 && node.RankOption == nil; {
+		if node != root && (node.Limit != nil || node.Offset != nil) {
+			return false
+		}
+		switch node.NodeType {
+		case plan.Node_PROJECT, plan.Node_SORT, plan.Node_DISTINCT:
+			node = builder.qry.Nodes[node.Children[0]]
+		case plan.Node_AGG:
+			return len(node.GroupBy) == 0 && len(node.BindingTags) == 2 && node.BindingTags[1] == ctx.aggregateTag
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (b *baseBinder) bindWithRawMySQLSpecialTypes(bind func() (*Expr, error)) (*Expr, error) {

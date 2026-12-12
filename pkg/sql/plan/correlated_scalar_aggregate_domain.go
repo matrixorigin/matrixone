@@ -25,7 +25,7 @@ import (
 // preserves one implicit group only when the outer row fixes each key.
 // HAVING must observe the implicit empty group unless it can be handled
 // by the scalar projection after the join.
-func (builder *QueryBuilder) scalarAggregateNeedsDomain(id int32, selective bool) bool {
+func (builder *QueryBuilder) aggregateNeedsDomain(id int32, selective bool) bool {
 	having := false
 	agg := builder.qry.Nodes[id]
 	for agg.NodeType != plan.Node_AGG {
