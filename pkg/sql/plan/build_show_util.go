@@ -347,7 +347,7 @@ func constructCreateTableSQLWithCommentFormat(
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
-				if renderPublicDefault && acceptsCurrentTimestampDefault(col.Typ) {
+				if renderPublicDefault {
 					defaultSQL, err = formatTemporalDefaultForReplay(defaultSQL, col.Default.Expr, col.Typ)
 					if err != nil {
 						return "", nil, err
@@ -2162,8 +2162,8 @@ func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int3
 }
 
 func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Type) (string, error) {
-	if strings.HasPrefix(origin, "(") {
-		return formatNestedLegacyClockDefault(origin, expr)
+	if strings.HasPrefix(origin, "(") || !acceptsCurrentTimestampDefault(typ) {
+		return formatLegacyClockDefault(origin, expr)
 	}
 	if fn := legacyNoArgCurrentTimestamp(temporalDefaultSource(expr)); fn != nil {
 		sql := strings.ToUpper(fn.Func.ObjName) + "(6)"
@@ -2180,12 +2180,12 @@ func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Typ
 	if scale, ok := currentTimestampDefaultFSP(temporalDefaultSource(expr).GetF()); ok && scale != typ.Scale {
 		return "(" + origin + ")", nil
 	}
-	return origin, nil
+	return formatLegacyClockDefault(origin, expr)
 }
 
 // Rewrite only authored no-argument clock calls whose bound nodes prove the
 // legacy precision. Keep explicit precision and the surrounding AST intact.
-func formatNestedLegacyClockDefault(origin string, expr *plan.Expr) (string, error) {
+func formatLegacyClockDefault(origin string, expr *plan.Expr) (string, error) {
 	var legacy, current int
 	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
 		fn := node.GetF()

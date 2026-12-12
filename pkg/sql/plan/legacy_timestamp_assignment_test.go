@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -522,5 +523,80 @@ func TestReleasedTimestampDefaultBindings(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, types.UnixNanoToTimestamp(at.UnixNano()), vector.GetFixedAtWithTypeCheck[types.Timestamp](out, 0))
 		})
+	}
+}
+
+func TestLegacyNestedClockDefaultReplayOnBigInt(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	proc.Base.UnixTime = time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC).UnixNano()
+	mock := NewMockOptimizer(false, proc)
+	ctx := mock.ctxt.GetContext()
+	build := func(t *testing.T, sql string) *planpb.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
+		require.NoError(t, err, sql)
+		return p.GetDdl().GetCreateTable().GetTableDef()
+	}
+	assertDefault := func(t *testing.T, def *planpb.TableDef, want int64) {
+		t.Helper()
+		expr, err := getDefaultExprForAssignment(t.Context(), def.Cols[1], "", proc, false)
+		require.NoError(t, err)
+		exec, err := colexec.NewExpressionExecutor(proc, expr)
+		require.NoError(t, err)
+		defer exec.Free()
+		out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+		require.NoError(t, err)
+		require.False(t, out.IsNull(0))
+		require.Equal(t, want, vector.GetFixedAtWithTypeCheck[int64](out, 0))
+	}
+
+	for _, clock := range []string{"current_timestamp", "now", "localtime", "localtimestamp"} {
+		for _, tc := range []struct {
+			name   string
+			fsp    string
+			legacy bool
+			bare   bool
+			want   int64
+		}{
+			{"legacy", "", true, false, 123456},
+			{"legacy bare", "", true, true, 123456},
+			{"current", "", false, false, 0},
+			{"explicit", "3", false, false, 123000},
+		} {
+			t.Run(clock+"/"+tc.name, func(t *testing.T) {
+				// Use the released binding mode to produce a stored six-digit
+				// clock node and round-trip its protobuf catalog representation.
+				if tc.legacy {
+					mock.ctxt.SetContext(context.WithValue(ctx, tableDumpLegacyClockKey{}, true))
+				}
+				origin := fmt.Sprintf("MICROSECOND(%s(%s))", clock, tc.fsp)
+				if !tc.bare {
+					origin = "(" + origin + ")"
+				}
+				def := build(t, "CREATE TABLE clock_default (id INT PRIMARY KEY, v BIGINT DEFAULT "+origin+")")
+				mock.ctxt.SetContext(ctx)
+				before, err := proto.Marshal(def.Cols[1].Default)
+				require.NoError(t, err)
+				def.Cols[1].Default = &planpb.Default{}
+				require.NoError(t, proto.Unmarshal(before, def.Cols[1].Default))
+				assertDefault(t, def, tc.want)
+
+				show, stmt, _, _, err := ConstructCreateTableSQLWithDependencies(&mock.ctxt, def, nil)
+				require.NoError(t, err)
+				defer stmt.Free()
+				cdc, _, err := ConstructCreateTableSQL(nil, def, nil, true, nil)
+				require.NoError(t, err)
+				for _, ddl := range []string{show, cdc} {
+					assertDefault(t, build(t, ddl), tc.want)
+				}
+				after, err := proto.Marshal(def.Cols[1].Default)
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+			})
+		}
 	}
 }
