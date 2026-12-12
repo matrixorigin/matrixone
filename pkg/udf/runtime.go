@@ -41,6 +41,8 @@ import (
 const (
 	LanguageSQL          = "sql"
 	LanguagePython       = "python"
+	LanguageStarlark     = "starlark"
+	LanguageJq           = "jq"
 	PythonABIContract    = "PYTHON_ARROW"
 	PythonAdapterVersion = "2026-09"
 	PythonSDKVersion     = "1.0"
@@ -54,9 +56,11 @@ const (
 	// are intentionally separate from the human-facing adapter/SDK names:
 	// changing a wire or persistent shape must fail closed before user code is
 	// entered, even when the runtime happens to use the same language ABI name.
-	SQLDefinitionSchemaVersion    = 1
-	RoutinePlanContractVersion    = 1
-	PythonDefinitionSchemaVersion = 1
+	SQLDefinitionSchemaVersion      = 1
+	StarlarkDefinitionSchemaVersion = 1
+	JqDefinitionSchemaVersion       = 1
+	RoutinePlanContractVersion      = 1
+	PythonDefinitionSchemaVersion   = 1
 	// Kept as a source-compatible alias for the Python adapter while the
 	// plan field is shared by SQL and Python routine calls.
 	PythonPlanContractVersion = RoutinePlanContractVersion
@@ -71,6 +75,24 @@ const (
 	StatementContextContractVersion = 1
 	SecurityFrameContractVersion    = 1
 )
+
+// InProcessDefinitionSchemaVersion reports whether a language runs inside
+// the CN and publishes its revisions under the in-process contract: no
+// artifact, ABI or environment digest, DEFINER security, VOLATILE and
+// CALLED_ON_NULL_INPUT. SQL, Starlark and jq share that contract; each has
+// its own definition schema and fingerprint. ok is false for every other
+// language, including Python, which has an external-runtime contract.
+func InProcessDefinitionSchemaVersion(language string) (version int, ok bool) {
+	switch language {
+	case LanguageSQL:
+		return SQLDefinitionSchemaVersion, true
+	case LanguageStarlark:
+		return StarlarkDefinitionSchemaVersion, true
+	case LanguageJq:
+		return JqDefinitionSchemaVersion, true
+	}
+	return 0, false
+}
 
 // StatementContext is the typed execution-time snapshot visible to a Python
 // handler. It is intentionally separate from plan metadata: a prepared plan

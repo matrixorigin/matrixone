@@ -42,6 +42,49 @@ type regexpReplacementGroupInfo interface {
 	SubexpIndex(name string) int
 }
 
+type regexpReplacementTemplateCache struct {
+	key         regexpCacheKey
+	replacement string
+	template    regexpReplacementTemplate
+	valid       bool
+}
+
+func regexpReplacementCacheKey(pat, matchType string, binary bool) regexpCacheKey {
+	return regexpCacheKey{
+		pattern:        pat,
+		matchType:      matchType,
+		binary:         binary,
+		binaryCaseFold: binary && strings.ContainsRune(matchType, 'i'),
+	}
+}
+
+func (rs *regexpSet) getRegexpReplacementTemplate(
+	replacement string,
+	reg regexpReplacementGroupInfo,
+	key regexpCacheKey,
+) (regexpReplacementTemplate, error) {
+	cache := &rs.replacementTemplateCache
+	if rs.replacementTemplateCacheEnabled && cache.valid && cache.key == key && cache.replacement == replacement {
+		return cache.template, nil
+	}
+
+	template, err := parseRegexpReplacementTemplate(replacement, reg)
+	if err != nil {
+		return regexpReplacementTemplate{}, err
+	}
+	if rs.replacementTemplateCacheEnabled {
+		key.pattern = strings.Clone(key.pattern)
+		key.matchType = strings.Clone(key.matchType)
+		*cache = regexpReplacementTemplateCache{
+			key:         key,
+			replacement: strings.Clone(replacement),
+			template:    template,
+			valid:       true,
+		}
+	}
+	return template, nil
+}
+
 func regexpReplacementNeedsExpansion(replacement string) bool {
 	return strings.ContainsAny(replacement, "$\\")
 }
@@ -586,7 +629,8 @@ func (rs *regexpSet) regularReplaceWithTemplate(
 		if !found {
 			return str, nil
 		}
-		template, err := parseRegexpReplacementTemplate(replacement, reg)
+		template, err := rs.getRegexpReplacementTemplate(
+			replacement, reg, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
 		if err != nil {
 			return "", err
 		}
@@ -609,7 +653,8 @@ func (rs *regexpSet) regularReplaceWithTemplate(
 			func(indices []int) error {
 				if !parsed {
 					var parseErr error
-					template, parseErr = parseRegexpReplacementTemplate(replacement, reg)
+					template, parseErr = rs.getRegexpReplacementTemplate(
+						replacement, reg, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
 					if parseErr != nil {
 						return parseErr
 					}
@@ -696,7 +741,8 @@ func (rs *regexpSet) regexpMeasureAllTemplateOutput(
 		func(indices []int) error {
 			if !parsed {
 				var parseErr error
-				template, parseErr = parseRegexpReplacementTemplate(replacement, reg)
+				template, parseErr = rs.getRegexpReplacementTemplate(
+					replacement, reg, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
 				if parseErr != nil {
 					return parseErr
 				}

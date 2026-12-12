@@ -59,3 +59,11 @@ func TestTruncateSummaryList(t *testing.T) {
 	require.Equal(t, "1, 2, 3", truncateSummaryList([]string{"1", "2", "3"}, 4))
 	require.Equal(t, "1, 2, 3, 4, ...", truncateSummaryList([]string{"1", "2", "3", "4", "5"}, 4))
 }
+
+func TestBackgroundQueryExpansionHintUsesAcceptedSyntax(t *testing.T) {
+	summary := summarizeBackgroundQueries(&plan.Query{
+		BackgroundQueries: []*plan.Query{{}},
+	})
+	require.Contains(t, summary, "use EXPLAIN ANALYZE VERBOSE to expand")
+	require.NotContains(t, summary, "EXPLAIN VERBOSE ANALYZE")
+}
