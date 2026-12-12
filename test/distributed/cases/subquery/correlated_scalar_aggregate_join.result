@@ -299,6 +299,14 @@ execute guarded_having using @g;
 ➤ v[-5,64,0]  𝄀
 42
 deallocate prepare guarded_having;
+select p.b, if(p.b=1,42,(select max(n) from i where k=p.b having max(n)>0)) as m,
+(select count(*) from i where k=p.b having count(*)=0) as c,
+(select coalesce(max(n),-1) from i where k=p.b having count(*) in (0,2)) as h
+from picks p group by p.b order by p.b;
+➤ b[4,32,0]  ¦  m[-5,64,0]  ¦  c[-5,64,0]  ¦  h[-5,64,0]  𝄀
+null  ¦  null  ¦  0  ¦  -1  𝄀
+1  ¦  42  ¦  null  ¦  null  𝄀
+2  ¦  2  ¦  null  ¦  2
 prepare grouped_having from 'select p.b, sum(p.g) as n, if(p.b=?,42,(select max(k) from guard_i where k=p.b having cast(max(s) as signed)>0)) as v from picks p where id<=? group by p.b order by p.b';
 set @g=1, @upto=4;
 execute grouped_having using @g,@upto;

@@ -191,6 +191,11 @@ execute guarded_having using @g;
 set @g=1;
 execute guarded_having using @g;
 deallocate prepare guarded_having;
+-- An empty input may pass HAVING and return zero. A rejected group returns NULL.
+select p.b, if(p.b=1,42,(select max(n) from i where k=p.b having max(n)>0)) as m,
+       (select count(*) from i where k=p.b having count(*)=0) as c,
+       (select coalesce(max(n),-1) from i where k=p.b having count(*) in (0,2)) as h
+from picks p group by p.b order by p.b;
 -- Re-executing the same plan changes both the selected groups and the branch.
 prepare grouped_having from 'select p.b, sum(p.g) as n, if(p.b=?,42,(select max(k) from guard_i where k=p.b having cast(max(s) as signed)>0)) as v from picks p where id<=? group by p.b order by p.b';
 set @g=1, @upto=4;

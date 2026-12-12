@@ -66,10 +66,12 @@ func existsAggregateNodeHasCorrelation(node *plan.Node) bool {
 // Pull-up adds the inner operands of correlated predicates to GROUP BY.
 // Exact equality fixes those keys for each outer row. A plain EXISTS can
 // also tolerate splitting groups, since only their presence is observed.
-// This proof does not need either input to be eligible for domain copying.
-func (builder *QueryBuilder) existsAggregateGroupingSafe(subID int32, selective bool) (safe, errorFree, repeatable bool) {
+// Scalar lookups require an implicit group. EXISTS uses this proof only
+// for explicit groups, since an implicit group exists even on empty input.
+func (builder *QueryBuilder) aggregatePullupSafety(subID int32, kind plan.SubqueryRef_Type, requireTotalInput bool) (safe, errorFree, repeatable bool) {
+	scalar := kind == plan.SubqueryRef_SCALAR
 	agg := builder.qry.Nodes[subID]
-	groupInsensitive, atRoot := true, true
+	groupInsensitive, atRoot := !scalar, true
 	errorFree, repeatable = true, true
 	for agg.NodeType != plan.Node_AGG {
 		if len(agg.Children) != 1 || agg.Offset != nil || agg.RankOption != nil || agg.RollupFilter ||
@@ -101,7 +103,8 @@ func (builder *QueryBuilder) existsAggregateGroupingSafe(subID int32, selective 
 		}
 		agg = builder.qry.Nodes[agg.Children[0]]
 	}
-	if len(agg.Children) != 1 || len(agg.GroupBy) == 0 || slices.Contains(agg.GroupingFlag, false) ||
+	implicit := len(agg.GroupBy) == 0
+	if implicit != scalar || len(agg.Children) != 1 || slices.Contains(agg.GroupingFlag, false) ||
 		agg.Limit != nil || agg.Offset != nil || agg.RollupFilter || agg.RankOption != nil ||
 		existsAggregateNodeHasCorrelation(agg) {
 		return false, false, false
@@ -134,7 +137,7 @@ func (builder *QueryBuilder) existsAggregateGroupingSafe(subID int32, selective 
 		}
 		innerID = input.Children[0]
 	}
-	if selective {
+	if requireTotalInput {
 		errorFree = errorFree && builder.correlatedSetValueDomainInputSafe(innerID, nil, true, nil)
 	} else if !errorFree {
 		repeatable = repeatable && !builder.scalarSubqueryPlanMayVary(innerID)

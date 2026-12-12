@@ -23,8 +23,8 @@ import (
 
 // Pull-up groups by every inner operand of a correlated predicate. This
 // preserves one implicit group only when the outer row fixes each key.
-// HAVING observes the implicit group even on empty input, before the scalar
-// join can restore COUNT or NULL, so it also needs the complete domain.
+// HAVING must observe the implicit empty group unless it can be handled
+// by the scalar projection after the join.
 func (builder *QueryBuilder) scalarAggregateNeedsDomain(id int32, selective bool) bool {
 	having := false
 	agg := builder.qry.Nodes[id]
@@ -57,6 +57,56 @@ func (builder *QueryBuilder) scalarAggregateNeedsDomain(id int32, selective bool
 		return false
 	})
 	return multiple || correlated && (having || fallible)
+}
+
+// An implicit aggregate produces exactly one row before HAVING. With
+// exact equality keys it can be computed once per inner key. Restore the
+// empty aggregate on the LEFT JOIN before testing HAVING. A missing key
+// may return COUNT = 0, whereas a rejected group always returns NULL.
+func (builder *QueryBuilder) tryPullupScalarHaving(id int32, ctx *BindContext) bool {
+	project := builder.qry.Nodes[id]
+	if !ctx.hasSingleRow || len(ctx.groups) != 0 || project.NodeType != plan.Node_PROJECT ||
+		len(project.ProjectList) != 1 || len(project.BindingTags) != 1 || len(project.Children) != 1 ||
+		project.Limit != nil || project.Offset != nil || len(project.FilterList) != 0 {
+		return false
+	}
+	having := builder.qry.Nodes[project.Children[0]]
+	if having.NodeType != plan.Node_FILTER || len(having.FilterList) == 0 || len(having.Children) != 1 ||
+		!existsAggregateWrapperSafeExceptFilters(having) || len(having.ProjectList) != 0 {
+		return false
+	}
+	agg := builder.qry.Nodes[having.Children[0]]
+	if agg.NodeType != plan.Node_AGG || len(agg.BindingTags) != 2 || agg.BindingTags[1] != ctx.aggregateTag ||
+		len(agg.AggList) != len(ctx.aggregates) {
+		return false
+	}
+	safe, total, repeatable := builder.aggregatePullupSafety(id, plan.SubqueryRef_SCALAR, true)
+	if !safe || !total || !repeatable {
+		return false
+	}
+	// Leave the filter on the build side if both cases give NULL.
+	if scalarAggregateResultReturnsNullOnEmpty(ctx) {
+		return true
+	}
+	value := project.ProjectList[0]
+	condition, err := combinePlanConjunction(builder.GetContext(), having.FilterList)
+	if err != nil {
+		return false
+	}
+	result, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*Expr{
+		condition, value, makePlan2NullConstExprWithType(),
+	})
+	if err != nil || !makeTypeByPlan2Expr(result).Eq(makeTypeByPlan2Expr(value)) ||
+		!containsOnlyTags(result, map[int32]bool{ctx.aggregateTag: true}) {
+		return false
+	}
+	result.Typ = value.Typ
+	result.Typ.NotNullable = false
+	// The ordinary post-join projection restores each aggregate exactly
+	// as it does for the equivalent scalar CASE expression.
+	project.ProjectList = []*Expr{result}
+	project.Children[0] = having.Children[0]
+	return true
 }
 
 // Only copy the grouping that supplies the parameters. Group equality

@@ -782,7 +782,7 @@ func (builder *QueryBuilder) flattenSubquery(
 		// skips that subtree, while the bound plan retains its dependencies.
 		legacyGroupedExists = rootLimitIsZero
 		if !legacyGroupedExists {
-			groupingSafe, errorFree, repeatable := builder.existsAggregateGroupingSafe(subID, selective)
+			groupingSafe, errorFree, repeatable := builder.aggregatePullupSafety(subID, subquery.Typ, selective)
 			// A nil demand can also mean an opaque guard. Only error-free
 			// expressions may be evaluated eagerly under such a guard.
 			// For range predicates that can split groups, 4.2 requires a
@@ -921,7 +921,8 @@ func (builder *QueryBuilder) flattenSubquery(
 	scalarAggregate := subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0
 	// Decide before pull-up changes GROUP BY and hides the original HAVING.
 	if scalarAggregate && subCtx.isCorrelated && !rootLimitIsZero && pagination == nil &&
-		!partitionedSet && builder.scalarAggregateNeedsDomain(subID, selective) {
+		!partitionedSet && builder.scalarAggregateNeedsDomain(subID, selective) &&
+		!builder.tryPullupScalarHaving(subID, subCtx) {
 		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery.Typ,
 			selective, canEvaluateAllRows, false, demand)
 	}
@@ -1951,16 +1952,17 @@ func replaceAggregateRefsForPostJoin(
 			return nil, false
 		}
 		return DeepCopyExpr(projectedAggregates[item.Col.ColPos]), true
-	case *plan.Expr_F:
-		for i, arg := range item.F.Args {
+	case *plan.Expr_F, *plan.Expr_List:
+		args := scalarExprChildren(expr)
+		for i, arg := range args {
 			var ok bool
-			item.F.Args[i], ok = replaceAggregateRefsForPostJoin(arg, aggregateTag, projectedAggregates)
+			args[i], ok = replaceAggregateRefsForPostJoin(arg, aggregateTag, projectedAggregates)
 			if !ok {
 				return nil, false
 			}
 		}
 		return expr, true
-	case *plan.Expr_List, *plan.Expr_W, *plan.Expr_Sub:
+	case *plan.Expr_W, *plan.Expr_Sub:
 		return nil, false
 	default:
 		return expr, true
