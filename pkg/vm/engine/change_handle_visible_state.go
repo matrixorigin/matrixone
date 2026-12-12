@@ -14,27 +14,71 @@
 
 package engine
 
-import "context"
+import (
+	"context"
+	"io"
 
-// VisibleStateEntry is one encoded logical row retained while a visible-state
-// changes handle compares two snapshot boundaries. Key is the encoded primary
-// key and Value is private to the changes-handle implementation.
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+)
+
+type visibleStateKeysKey struct{}
+
+type VisibleStateRowSelector func(*vector.Vector) ([]int64, error)
+
+// VisibleStateKeyScope limits the keys recovered from both boundary snapshots.
+type VisibleStateKeyScope struct {
+	// LoadKeys can materialize a bounded set for block pruning. The caller
+	// owns its result. A nil vector leaves row selection to LoadSelector.
+	LoadKeys func(context.Context, *mpool.MPool) (*vector.Vector, error)
+	// LoadSelector returns candidate positions in snapshot order. It must
+	// retain all required keys. Callers using an approximate selector must
+	// compare the keys exactly before applying changes. A nil selector
+	// leaves the range unrestricted.
+	LoadSelector func(context.Context) (VisibleStateRowSelector, error)
+	// ProbeType is the physical primary-key type accepted by the selector.
+	ProbeType types.Type
+}
+
+func WithVisibleStateKeyScope(ctx context.Context, scope VisibleStateKeyScope) context.Context {
+	return context.WithValue(ctx, visibleStateKeysKey{}, scope)
+}
+
+func VisibleStateKeyScopeFromContext(ctx context.Context) VisibleStateKeyScope {
+	scope, _ := ctx.Value(visibleStateKeysKey{}).(VisibleStateKeyScope)
+	return scope
+}
+
+// VisibleStateEntry describes one snapshot row without copying its payload.
+// Key is borrowed until PutBatch returns. SourceRow identifies the row to
+// encode, and ValueSize is its exact encoded size.
 type VisibleStateEntry struct {
-	Key   []byte
-	Value []byte
+	Key       []byte
+	SourceRow int
+	ValueSize int
 }
 
 // VisibleStateStore is the bounded, spillable key/value store required by
-// exact visible-state recovery. Pop and Drain return detached byte slices.
+// exact visible-state recovery.
 type VisibleStateStore interface {
-	PutBatch(entries []VisibleStateEntry) error
-	Pop(key []byte) (value []byte, ok bool, err error)
-	Drain(maxEntries int, fn func(key, value []byte) error) (int, error)
+	// PutBatch calls writeValue synchronously after choosing memory or disk
+	// for the rows. writeValue writes exactly ValueSize bytes for SourceRow.
+	PutBatch(ctx context.Context, entries []VisibleStateEntry, writeValue func(row int, dst io.Writer) error) error
+	// PopBatch reports each found value once with its index in keys. The
+	// callback receives a detached value and can be called in any order.
+	PopBatch(ctx context.Context, keys [][]byte, found func(index int, value []byte) error) error
+	// Drain visits up to maxEntries of the remaining rows. Key and value
+	// are borrowed for the callback. Returning false or an error leaves the
+	// current row in the store and stops the drain.
+	Drain(ctx context.Context, maxEntries int, visit func(key, value []byte) (consume bool, err error)) (int, error)
+	// Spilled reports whether batch probes can share reads of the same spill files.
+	Spilled() bool
 	Len() int64
 	Close() error
 }
 
-// VisibleStateRecoveryResources owns both storage for the before snapshot and
+// VisibleStateRecoveryResources owns spill storage for the snapshot boundaries and
 // admission for batches buffered while replay is still recoverable. Data
 // Branch supplies one implementation backed by its shared memory throttler.
 type VisibleStateRecoveryResources interface {

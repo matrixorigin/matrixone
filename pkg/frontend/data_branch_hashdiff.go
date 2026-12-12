@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -934,7 +936,7 @@ func hashDiff(
 	copt compositeOption,
 	emit emitFunc,
 	tarHandle []engine.ChangesHandle,
-	baseHandle []engine.ChangesHandle,
+	openBase dataBranchChangeOpener,
 	pickKeyHashmap databranchutils.BranchHashmap,
 ) (
 	err error,
@@ -947,6 +949,7 @@ func hashDiff(
 	)
 
 	var (
+		baseHandle           []engine.ChangesHandle
 		baseDataHashmap      databranchutils.BranchHashmap
 		baseTombstoneHashmap databranchutils.BranchHashmap
 
@@ -955,6 +958,7 @@ func hashDiff(
 	)
 
 	defer func() {
+		closeDataBranchChangeHandles(baseHandle)
 		if baseDataHashmap != nil {
 			baseDataHashmap.Close()
 		}
@@ -985,21 +989,109 @@ func hashDiff(
 		logutil.Info("DataBranch-HashDiff-Done", fields...)
 	}()
 
+	var sourceKeys, destinationKeys, recoveryKeys dataBranchKeySet
+	var sourceKeysInMemory bool
+	if pickKeyHashmap != nil {
+		sourceKeys = dataBranchKeySet{pickKeyHashmap}
+		destinationKeys = sourceKeys
+	}
+	// MERGE writes only keys affected on the source. Fake primary keys
+	// represent row versions and still require full destination comparison.
+	buildSourceFirst := copt.merge && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory && tblStuff.def.pkKind != fakeKind
+	var mergeHashmapOptions []databranchutils.BranchHashmapOption
+	if copt.merge && dagInfo.hasLCA() {
+		// Reconciliation and insert matching probe keys in batches. Use the
+		// same spill buckets on both sides to keep those probes local.
+		mergeHashmapOptions = append(mergeHashmapOptions, databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSpillBuckets))
+	}
+	buildSource := func(stuff *tableStuff) error {
+		start := time.Now()
+		var buildErr error
+		tarDataHashmap, tarTombstoneHashmap, buildErr = buildHashmapForTable(
+			ctx, ses.proc.Mp(), stuff, tarHandle, "target", sourceKeys, mergeHashmapOptions...,
+		)
+		buildTargetCost = time.Since(start)
+		return buildErr
+	}
+
+	sourceBatchLimit := 0
+	if buildSourceFirst {
+		sourceStuff := tblStuff
+		if err = buildSource(&sourceStuff); err != nil {
+			return
+		}
+		sourceBatchLimit = sourceStuff.maxTombstoneBatchCnt
+		// Include both live-row and tombstone keys when checking destination
+		// conflicts with source deletes and primary-key changes.
+		var changedKeys dataBranchKeySet
+		if tarDataHashmap.ItemCount() > 0 {
+			changedKeys = append(changedKeys, tarDataHashmap)
+		}
+		if tarTombstoneHashmap.ItemCount() > 0 {
+			changedKeys = append(changedKeys, tarTombstoneHashmap)
+		}
+		if len(changedKeys) == 0 {
+			return nil
+		}
+		// Batch probes into a spilled hashmap repeatedly scan its disk buckets.
+		// Filter destination changes only when those probes stay in memory.
+		recoveryKeys = changedKeys
+		sourceKeysInMemory = tarDataHashmap.CanProbeInMemory() && tarTombstoneHashmap.CanProbeInMemory()
+		if sourceKeysInMemory {
+			destinationKeys = changedKeys
+		}
+	}
+
 	buildBaseStart := time.Now()
+	baseCtx := ctx
+	if len(recoveryKeys) != 0 {
+		pkType := tblStuff.def.colTypes[tblStuff.def.pkColIdx]
+		scope := engine.VisibleStateKeyScope{ProbeType: pkType}
+		if sourceKeysInMemory {
+			scope.LoadKeys = func(ctx context.Context, mp *mpool.MPool) (*vector.Vector, error) {
+				return recoveryKeys.visibleStateKeys(ctx, mp, pkType)
+			}
+			scope.LoadSelector = func(ctx context.Context) (engine.VisibleStateRowSelector, error) {
+				return func(pk *vector.Vector) ([]int64, error) {
+					return recoveryKeys.selectRows(ctx, pk)
+				}, nil
+			}
+		} else {
+			resources := &dataBranchVisibleStateRecoveryResources{allocator: tblStuff.hashmapAllocator}
+			var once sync.Once
+			var keyFilter *dataBranchSpilledKeyFilter
+			var keyFilterErr error
+			defer func() { keyFilter.close() }()
+			scope.LoadSelector = func(ctx context.Context) (engine.VisibleStateRowSelector, error) {
+				once.Do(func() {
+					keyFilter, keyFilterErr = recoveryKeys.buildSpilledKeyFilter(ctx, resources)
+				})
+				if keyFilter == nil {
+					return nil, keyFilterErr
+				}
+				return keyFilter.selectRows, nil
+			}
+		}
+		baseCtx = engine.WithVisibleStateKeyScope(ctx, scope)
+	}
+	if baseHandle, err = openBase(baseCtx); err != nil {
+		return
+	}
 	if baseDataHashmap, baseTombstoneHashmap, err = buildHashmapForTable(
-		ctx, ses.proc.Mp(), &tblStuff, baseHandle, "base", pickKeyHashmap,
+		baseCtx, ses.proc.Mp(), &tblStuff, baseHandle, "base", destinationKeys, mergeHashmapOptions...,
 	); err != nil {
 		return
 	}
 	buildBaseCost = time.Since(buildBaseStart)
 
-	buildTargetStart := time.Now()
-	if tarDataHashmap, tarTombstoneHashmap, err = buildHashmapForTable(
-		ctx, ses.proc.Mp(), &tblStuff, tarHandle, "target", pickKeyHashmap,
-	); err != nil {
-		return
+	if !buildSourceFirst {
+		if err = buildSource(&tblStuff); err != nil {
+			return
+		}
+	} else if sourceBatchLimit > 0 &&
+		(tblStuff.maxTombstoneBatchCnt == 0 || sourceBatchLimit < tblStuff.maxTombstoneBatchCnt) {
+		tblStuff.maxTombstoneBatchCnt = sourceBatchLimit
 	}
-	buildTargetCost = time.Since(buildTargetStart)
 
 	diffStart := time.Now()
 	if !dagInfo.hasLCA() || tblStuff.lcaHasZeroHistory {
@@ -1022,6 +1114,33 @@ func hashDiff(
 	diffCost = time.Since(diffStart)
 
 	return
+}
+
+// discardSkippedUpdates drops conflicts before the source probes the shared
+// ancestor. Each matching key was resolved against that same snapshot while
+// collecting the destination changes. Consume its replacement row too so it
+// cannot later be emitted as a standalone insert.
+func (keys dataBranchKeySet) discardSkippedUpdates(
+	ctx context.Context, tombstones *batch.Batch, data databranchutils.BranchHashmap, mp *mpool.MPool,
+) error {
+	pk := tombstones.Vecs[0]
+	skipped, err := keys.selectRows(ctx, pk)
+	if err != nil || len(skipped) == 0 {
+		return err
+	}
+	probe := pk
+	if len(skipped) < tombstones.RowCount() {
+		probe = vector.NewVec(*pk.GetType())
+		defer probe.Free(mp)
+		if err := probe.Union(pk, skipped, mp); err != nil {
+			return err
+		}
+	}
+	if _, err := data.PopByVectorsStream(ctx, []*vector.Vector{probe}, false, nil); err != nil {
+		return err
+	}
+	tombstones.Shrink(skipped, true)
+	return nil
 }
 
 func hashDiffIfHasLCA(
@@ -1049,12 +1168,12 @@ func hashDiffIfHasLCA(
 	// catalog state at the pre-commit CloneTS recorded by its child.  Both
 	// tables become visible together, so the parent's creation commit is the
 	// earliest valid (and equivalent) LCA probe for that zero-history edge.
-	if !tblStuff.lcaCTS.IsEmpty() {
-		if tarLCAProbe.LT(&tblStuff.lcaCTS) {
-			tarLCAProbe = tblStuff.lcaCTS
+	if !tblStuff.lcaStart.IsEmpty() {
+		if tarLCAProbe.LT(&tblStuff.lcaStart) {
+			tarLCAProbe = tblStuff.lcaStart
 		}
-		if baseLCAProbe.LT(&tblStuff.lcaCTS) {
-			baseLCAProbe = tblStuff.lcaCTS
+		if baseLCAProbe.LT(&tblStuff.lcaStart) {
+			baseLCAProbe = tblStuff.lcaStart
 		}
 	}
 	var (
@@ -1064,10 +1183,53 @@ func hashDiffIfHasLCA(
 		baseDeleteBatches  []batchWithKind
 		baseUpdateBatches  []batchWithKind
 		restoreMissingKeys = make(map[string]struct{})
+		mergeDeletes       databranchutils.BranchHashmap
+		mergeUpdates       databranchutils.BranchHashmap
+		mergeConflictKeys  dataBranchKeySet
 	)
+	defer func() {
+		for _, keys := range mergeConflictKeys {
+			if closeErr := keys.Close(); err == nil && closeErr != nil {
+				err = closeErr
+			}
+		}
+	}()
 
+	indexMergeConflicts := copt.merge && copt.expandUpdate && copt.conflictOpt != nil &&
+		!copt.preservePickConflicts && tblStuff.def.pkKind != fakeKind
 	handleBaseDeleteAndUpdates := func(wrapped batchWithKind) error {
 		wrapped.side = diffSideBase
+		if indexMergeConflicts {
+			defer tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
+			// With a real primary key, the old image of every destination
+			// update is already a delete. Retain only the needed keys, with
+			// the statement allocator and the existing spill path.
+			if wrapped.kind != diffDelete || wrapped.batch.RowCount() == 0 {
+				return nil
+			}
+			keys := &mergeDeletes
+			if wrapped.fromUpdate {
+				if copt.conflictOpt.Opt == tree.CONFLICT_ACCEPT {
+					return nil
+				}
+				keys = &mergeUpdates
+			}
+			if *keys == nil {
+				store, err := databranchutils.NewBranchHashmap(
+					databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
+					databranchutils.WithBranchHashmapMetadataBudget(tblStuff.hashmapAllocator.throttler),
+					databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSpillBuckets),
+					databranchutils.WithBranchHashmapStrictCapacity(),
+				)
+				if err != nil {
+					return err
+				}
+				*keys = store
+				mergeConflictKeys = append(mergeConflictKeys, store)
+			}
+			pk := wrapped.batch.Vecs[tblStuff.def.pkColIdx]
+			return (*keys).PutByVectorsWithContext(ctx, []*vector.Vector{pk}, []int{0})
+		}
 		if err2 := sortDataBranchBatchByPrimaryKey(
 			wrapped.batch, tblStuff.def.pkColIdx, ses.proc.Mp(),
 		); err2 != nil {
@@ -1082,52 +1244,93 @@ func hashDiffIfHasLCA(
 		return nil
 	}
 
+	conflictError := func(wrapped batchWithKind, baseName, baseKind string, row int) error {
+		tarRow := make([]any, 1)
+		tarVec := wrapped.batch.Vecs[tblStuff.def.pkColIdx]
+		if err := extractRowFromVector(ctx, ses, tarVec, 0, tarRow, row, false); err != nil {
+			return err
+		}
+		buf := acquireBuffer(tblStuff.bufPool)
+		defer releaseBuffer(tblStuff.bufPool, buf)
+		if err := formatValIntoString(ses, tarRow[0], tblStuff.def.colTypes[tblStuff.def.pkColIdx], buf); err != nil {
+			return err
+		}
+		return moerr.NewInternalErrorNoCtxf(
+			"conflict: %s %s and %s %s on pk(%v) with different values",
+			wrapped.name, wrapped.kind, baseName, baseKind, buf.String(),
+		)
+	}
+
 	handleTarDeleteAndUpdates := func(wrapped batchWithKind) (err2 error) {
 		wrapped.side = diffSideTarget
 		var pickConflictBat *batch.Batch
-		if wrapped.kind == diffInsert && wrapped.fromUpdate && len(restoreMissingKeys) > 0 {
-			var keep []int64
-			restoreBat := tblStuff.retPool.acquireRetBatch(tblStuff, false)
-			for rowIdx := range wrapped.batch.RowCount() {
-				key, keyErr := extractPKAsString(ses, tblStuff, wrapped.batch, rowIdx)
-				if keyErr != nil {
-					tblStuff.retPool.releaseRetBatch(restoreBat, false)
-					return keyErr
-				}
-				if _, restore := restoreMissingKeys[key]; !restore {
-					keep = append(keep, int64(rowIdx))
-					continue
-				}
-				if err2 = restoreBat.UnionOne(wrapped.batch, int64(rowIdx), ses.proc.Mp()); err2 != nil {
-					tblStuff.retPool.releaseRetBatch(restoreBat, false)
+		var restoreRows []int64
+		pk := wrapped.batch.Vecs[tblStuff.def.pkColIdx]
+		if wrapped.kind == diffInsert && wrapped.fromUpdate {
+			if indexMergeConflicts && mergeDeletes != nil && copt.conflictOpt.Opt == tree.CONFLICT_ACCEPT {
+				restoreRows, err2 = dataBranchKeySet{mergeDeletes}.selectRows(ctx, pk)
+				if err2 != nil {
+					tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
 					return err2
 				}
-				delete(restoreMissingKeys, key)
-			}
-			if restoreBat.Vecs[0].Length() > 0 {
-				restoreBat.SetRowCount(restoreBat.Vecs[0].Length())
-				if stop, e := emitBatch(emit, batchWithKind{
-					batch:          restoreBat,
-					kind:           diffInsert,
-					name:           wrapped.name,
-					side:           wrapped.side,
-					fromUpdate:     true,
-					restoreMissing: true,
-				}, false, tblStuff.retPool); e != nil {
-					tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
-					return e
-				} else if stop {
-					tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
-					return nil
+			} else if len(restoreMissingKeys) != 0 {
+				for rowIdx := range wrapped.batch.RowCount() {
+					key, err := extractPKAsString(ses, tblStuff, wrapped.batch, rowIdx)
+					if err != nil {
+						tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
+						return err
+					}
+					if _, restore := restoreMissingKeys[key]; restore {
+						restoreRows = append(restoreRows, int64(rowIdx))
+						delete(restoreMissingKeys, key)
+					}
 				}
-			} else {
-				tblStuff.retPool.releaseRetBatch(restoreBat, false)
 			}
-			if len(keep) == 0 {
+		}
+		if len(restoreRows) > 0 {
+			restoreBat := tblStuff.retPool.acquireRetBatch(tblStuff, false)
+			if err2 = restoreBat.Union(wrapped.batch, restoreRows, ses.proc.Mp()); err2 != nil {
+				tblStuff.retPool.releaseRetBatch(restoreBat, false)
+				tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
+				return err2
+			}
+			restored := wrapped
+			restored.batch = restoreBat
+			restored.restoreMissing = true
+			stop, err := emitBatch(emit, restored, false, tblStuff.retPool)
+			if err != nil || stop || len(restoreRows) == wrapped.batch.RowCount() {
+				tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
+				return err
+			}
+			wrapped.batch.Shrink(restoreRows, true)
+		}
+		if indexMergeConflicts {
+			keys := mergeConflictKeys
+			if copt.conflictOpt.Opt == tree.CONFLICT_ACCEPT &&
+				(wrapped.kind != diffDelete || wrapped.fromUpdate) {
+				keys = nil
+			}
+			if len(keys) > 0 {
+				matched, err := keys.selectRows(ctx, pk)
+				if err != nil {
+					tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
+					return err
+				}
+				if len(matched) > 0 && copt.conflictOpt.Opt == tree.CONFLICT_FAIL {
+					err = conflictError(wrapped, tblStuff.baseRel.GetTableName(), diffDelete, int(matched[0]))
+					tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
+					return err
+				}
+				if len(matched) > 0 {
+					wrapped.batch.Shrink(matched, true)
+				}
+			}
+			if wrapped.batch.RowCount() == 0 {
 				tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
 				return nil
 			}
-			wrapped.batch.Shrink(keep, true)
+			_, err := emitBatch(emit, wrapped, false, tblStuff.retPool)
+			return err
 		}
 		if len(baseUpdateBatches) == 0 && len(baseDeleteBatches) == 0 {
 			// no need to check conflict
@@ -1156,6 +1359,42 @@ func hashDiffIfHasLCA(
 			return pickConflictBat.UnionOne(baseWrapped.batch, int64(rowIdx), ses.proc.Mp())
 		}
 
+		resolveConflict := func(
+			tarWrapped, baseWrapped batchWithKind, i, j int,
+		) (dropSource, dropDestination bool, err error) {
+			if copt.conflictOpt == nil {
+				if tarWrapped.kind != baseWrapped.kind {
+					return false, false, nil
+				}
+				cmp, err := compareRowInWrappedBatches(ctx, ses, tblStuff, i, j, true, tarWrapped, baseWrapped)
+				return cmp == 0, cmp == 0, err
+			}
+			switch copt.conflictOpt.Opt {
+			case tree.CONFLICT_ACCEPT:
+				if tarWrapped.kind == diffDelete && tarWrapped.fromUpdate &&
+					baseWrapped.kind == diffDelete && !baseWrapped.fromUpdate {
+					key, err := extractPKAsString(ses, tblStuff, tarWrapped.batch, i)
+					if err != nil {
+						return false, false, err
+					}
+					restoreMissingKeys[key] = struct{}{}
+				}
+				if tarWrapped.kind == diffDelete && baseWrapped.kind == diffDelete &&
+					!tarWrapped.fromUpdate && !baseWrapped.fromUpdate {
+					cmp, err := compareRowInWrappedBatches(ctx, ses, tblStuff, i, j, true, tarWrapped, baseWrapped)
+					if err != nil || cmp == 0 {
+						return cmp == 0, cmp == 0, err
+					}
+				}
+				return false, true, appendPickConflict(baseWrapped, j)
+			case tree.CONFLICT_SKIP:
+				// Both halves of an update must see the destination conflict.
+				return true, tarWrapped.kind != diffDelete || !tarWrapped.fromUpdate, nil
+			default:
+				return false, false, conflictError(tarWrapped, baseWrapped.name, baseWrapped.kind, i)
+			}
+		}
+
 		checkConflict := func(tarWrapped, baseWrapped batchWithKind) (sels1, sels2 []int64, err3 error) {
 			var (
 				cmp     int
@@ -1172,88 +1411,18 @@ func hashDiffIfHasLCA(
 				}
 
 				if cmp == 0 {
-					// conflict
-					// tar and base both deleted on pk1 => empty
-					// tar and base both updated on pk1 => we need compare the left columns, consider
-					// the conflict option.
-					if copt.conflictOpt == nil {
-						if tarWrapped.kind == baseWrapped.kind {
-							// compare the left column values
-							if cmp, err3 = compareRowInWrappedBatches(
-								ctx, ses, tblStuff, i, j, true,
-								tarWrapped, baseWrapped,
-							); err3 != nil {
-								return
-							} else if cmp == 0 {
-								sels1 = append(sels1, int64(i))
-								sels2 = append(sels2, int64(j))
-							}
-						}
-						i++
-						j++
-					} else if copt.conflictOpt.Opt == tree.CONFLICT_ACCEPT {
-						if tarWrapped.kind == diffDelete && tarWrapped.fromUpdate &&
-							baseWrapped.kind == diffDelete && !baseWrapped.fromUpdate {
-							key, keyErr := extractPKAsString(ses, tblStuff, tarWrapped.batch, i)
-							if keyErr != nil {
-								err3 = keyErr
-								return
-							}
-							restoreMissingKeys[key] = struct{}{}
-						}
-						if tarWrapped.kind == diffDelete &&
-							baseWrapped.kind == diffDelete &&
-							!tarWrapped.fromUpdate && !baseWrapped.fromUpdate {
-							if cmp, err3 = compareRowInWrappedBatches(
-								ctx, ses, tblStuff, i, j, true,
-								tarWrapped, baseWrapped,
-							); err3 != nil {
-								return
-							} else if cmp == 0 {
-								sels1 = append(sels1, int64(i))
-								sels2 = append(sels2, int64(j))
-								i++
-								j++
-								continue
-							}
-						}
-						if err3 = appendPickConflict(baseWrapped, j); err3 != nil {
-							return
-						}
-						// only keep the rows from tar
-						sels2 = append(sels2, int64(j))
-						i++
-						j++
-					} else if copt.conflictOpt.Opt == tree.CONFLICT_SKIP {
-						sels1 = append(sels1, int64(i))
-						sels2 = append(sels2, int64(j))
-						i++
-						j++
-					} else {
-						// copt.conflictOpt == tree.CONFLICT_FAIL
-						tarRow := make([]any, 1)
-						if err3 = extractRowFromVector(
-							ctx, ses, tarVec, 0, tarRow, i, false,
-						); err3 != nil {
-							return
-						}
-
-						buf := acquireBuffer(tblStuff.bufPool)
-						if err3 = formatValIntoString(
-							ses, tarRow[0], tblStuff.def.colTypes[tblStuff.def.pkColIdx], buf,
-						); err3 != nil {
-							releaseBuffer(tblStuff.bufPool, buf)
-							return
-						}
-
-						err3 = moerr.NewInternalErrorNoCtxf(
-							"conflict: %s %s and %s %s on pk(%v) with different values",
-							tarWrapped.name, tarWrapped.kind,
-							baseWrapped.name, baseWrapped.kind, buf.String(),
-						)
-						releaseBuffer(tblStuff.bufPool, buf)
-						return
+					dropSource, dropDestination, err := resolveConflict(tarWrapped, baseWrapped, i, j)
+					if err != nil {
+						return nil, nil, err
 					}
+					if dropSource {
+						sels1 = append(sels1, int64(i))
+					}
+					if dropDestination {
+						sels2 = append(sels2, int64(j))
+					}
+					i++
+					j++
 				} else if cmp < 0 {
 					// tarVal < baseVal
 					i++
@@ -1266,7 +1435,7 @@ func hashDiffIfHasLCA(
 			return
 		}
 
-		foo := func(baseWrappedList []batchWithKind) (err3 error) {
+		compareWithBaseBatches := func(baseWrappedList []batchWithKind) (err3 error) {
 			for _, baseWrapped := range baseWrappedList {
 				var (
 					sels1 []int64
@@ -1292,29 +1461,21 @@ func hashDiffIfHasLCA(
 			return
 		}
 
-		if err2 = foo(baseDeleteBatches); err2 != nil {
+		if err2 = compareWithBaseBatches(baseDeleteBatches); err2 != nil {
 			return
 		}
-
-		baseDeleteBatches = plan2.RemoveIf(baseDeleteBatches, func(t batchWithKind) bool {
-			if t.batch.RowCount() == 0 {
-				tblStuff.retPool.releaseRetBatch(t.batch, false)
-				return true
+		removeEmpty := func(t batchWithKind) bool {
+			if t.batch.RowCount() > 0 {
+				return false
 			}
-			return false
-		})
-
-		if err2 = foo(baseUpdateBatches); err2 != nil {
+			tblStuff.retPool.releaseRetBatch(t.batch, false)
+			return true
+		}
+		baseDeleteBatches = plan2.RemoveIf(baseDeleteBatches, removeEmpty)
+		if err2 = compareWithBaseBatches(baseUpdateBatches); err2 != nil {
 			return
 		}
-
-		baseUpdateBatches = plan2.RemoveIf(baseUpdateBatches, func(t batchWithKind) bool {
-			if t.batch.RowCount() == 0 {
-				tblStuff.retPool.releaseRetBatch(t.batch, false)
-				return true
-			}
-			return false
-		})
+		baseUpdateBatches = plan2.RemoveIf(baseUpdateBatches, removeEmpty)
 
 		if pickConflictBat != nil {
 			if stop, e := emitBatch(emit, batchWithKind{
@@ -1349,10 +1510,11 @@ func hashDiffIfHasLCA(
 
 	asyncDelsAndUpdatesHandler := func(forBase bool, tmpCh chan batchWithKind) (err2 error) {
 		var (
-			branchTS = baseLCAProbe
-			hashmap1 = baseDataHashmap
-			hashmap2 = baseTombstoneHashmap
-			name     = tblStuff.baseRel.GetTableName()
+			branchTS         = baseLCAProbe
+			hashmap1         = baseDataHashmap
+			hashmap2         = baseTombstoneHashmap
+			name             = tblStuff.baseRel.GetTableName()
+			skippedConflicts dataBranchKeySet
 		)
 
 		if !forBase {
@@ -1360,6 +1522,19 @@ func hashDiffIfHasLCA(
 			hashmap1 = tarDataHashmap
 			hashmap2 = tarTombstoneHashmap
 			name = tblStuff.tarRel.GetTableName()
+			// Splitting a tombstone batch must not make spilled source
+			// data buckets get scanned twice.
+			if indexMergeConflicts && copt.conflictOpt.Opt == tree.CONFLICT_SKIP &&
+				len(mergeConflictKeys) > 0 && tarLCAProbe.Equal(&baseLCAProbe) &&
+				hashmap1.CanProbeInMemory() {
+				for _, keys := range mergeConflictKeys {
+					if !keys.CanProbeInMemory() {
+						skippedConflicts = nil
+						break
+					}
+					skippedConflicts = append(skippedConflicts, keys)
+				}
+			}
 		}
 
 		wg.Add(1)
@@ -1378,7 +1553,7 @@ func hashDiffIfHasLCA(
 					}
 					return diffSideTarget
 				}(),
-				tmpCh, branchTS, copt.expandUpdate, hashmap1, hashmap2,
+				tmpCh, branchTS, copt.expandUpdate, hashmap1, hashmap2, skippedConflicts,
 			); err3 != nil {
 				atomicErr.Store(err3)
 			}
@@ -1418,7 +1593,7 @@ func hashDiffIfHasLCA(
 					err2 = handleTarDeleteAndUpdates(wrapped)
 				}
 
-				if errors.Is(err2, context.Canceled) {
+				if errors.Is(err2, context.Canceled) && ctx.Err() == nil {
 					err2 = nil
 					cancel()
 				}
@@ -1446,7 +1621,6 @@ func hashDiffIfHasLCA(
 	if err = stepHandler(true); err != nil {
 		return
 	}
-
 	// phase2: handle tar dels and updates on lca
 	if err = stepHandler(false); err != nil {
 		return
@@ -1600,6 +1774,7 @@ func findDeleteAndUpdateBat(
 	tblStuff tableStuff, tblName string, side int, tmpCh chan batchWithKind, branchTS types.TS,
 	expandUpdate bool,
 	dataHashmap, tombstoneHashmap databranchutils.BranchHashmap,
+	skippedConflicts dataBranchKeySet,
 ) (err error) {
 
 	maxTombstoneBatchCnt := tblStuff.maxTombstoneBatchCnt
@@ -1625,6 +1800,12 @@ func findDeleteAndUpdateBat(
 		}
 
 		processBatch := func(tombBat *batch.Batch) error {
+			if len(skippedConflicts) != 0 {
+				if err := skippedConflicts.discardSkippedUpdates(ctx, tombBat, dataHashmap, ses.proc.Mp()); err != nil {
+					tblStuff.retPool.releaseRetBatch(tombBat, true)
+					return err
+				}
+			}
 			if tombBat.RowCount() == 0 {
 				tblStuff.retPool.releaseRetBatch(tombBat, true)
 				return nil
@@ -1646,7 +1827,7 @@ func findDeleteAndUpdateBat(
 				for i := 0; i < tombBat.RowCount(); i++ {
 					keyBytes := tombBat.Vecs[2].GetBytesAt(i)
 					var dataRet databranchutils.GetResult
-					if dataRet, err2 = dataHashmap.GetByEncodedKey(keyBytes); err2 != nil {
+					if dataRet, err2 = dataHashmap.GetByEncodedKey(ctx, keyBytes); err2 != nil {
 						tblStuff.retPool.releaseRetBatch(tombBat, true)
 						tblStuff.retPool.releaseRetBatch(dBat, false)
 						return err2
@@ -1677,7 +1858,7 @@ func findDeleteAndUpdateBat(
 						continue
 					}
 					var removed int
-					if removed, err2 = dataHashmap.PopByEncodedKeyValue(keyBytes, matchedRow, false); err2 != nil {
+					if removed, err2 = dataHashmap.PopByEncodedKeyValue(ctx, keyBytes, matchedRow, false); err2 != nil {
 						tblStuff.retPool.releaseRetBatch(tombBat, true)
 						tblStuff.retPool.releaseRetBatch(dBat, false)
 						return err2
@@ -1705,7 +1886,7 @@ func findDeleteAndUpdateBat(
 				var updateBat *batch.Batch
 				var updateDeleteBat *batch.Batch
 				if _, err2 = dataHashmap.PopByVectorsStream(
-					[]*vector.Vector{dBat.Vecs[tblStuff.def.pkColIdx]}, false,
+					ctx, []*vector.Vector{dBat.Vecs[tblStuff.def.pkColIdx]}, false,
 					func(idx int, _ []byte, row []byte) error {
 						seen[idx] = true
 
@@ -1823,7 +2004,7 @@ func findDeleteAndUpdateBat(
 			return nil
 		}
 
-		if err2 = cursor.ForEach(func(key []byte, row []byte) error {
+		if err2 = cursor.ForEachBySpillBucket(ctx, func(key []byte, row []byte) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -2141,19 +2322,21 @@ func diffDataHelper(
 			newHashmap databranchutils.BranchHashmap
 		)
 
-		if newHashmap, err = migrateAndCloseSourceHashmap(baseDataHashmap, keyIdxes, -1); err != nil {
+		if newHashmap, err = migrateAndCloseSourceHashmap(ctx, baseDataHashmap, keyIdxes, -1); err != nil {
 			return err
 		}
 		baseDataHashmap = newHashmap
 		migratedHashmaps = append(migratedHashmaps, baseDataHashmap)
 
-		if newHashmap, err = migrateAndCloseSourceHashmap(tarDataHashmap, keyIdxes, -1); err != nil {
+		if newHashmap, err = migrateAndCloseSourceHashmap(ctx, tarDataHashmap, keyIdxes, -1); err != nil {
 			return err
 		}
 		tarDataHashmap = newHashmap
 		migratedHashmaps = append(migratedHashmaps, tarDataHashmap)
 	}
 
+	lookupSpilled := !baseDataHashmap.CanProbeInMemory()
+	probeBytes := maxSqlBatchSize / max(1, tarDataHashmap.ShardCount())
 	if err = tarDataHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
 		var (
 			err2          error
@@ -2161,9 +2344,6 @@ func diffDataHelper(
 			baseBat       *batch.Batch
 			baseDeleteBat *batch.Batch
 			tarUpdateBat  *batch.Batch
-			tarTuple      types.Tuple
-			baseTuple     types.Tuple
-			checkRet      databranchutils.GetResult
 		)
 
 		tarBat = tblStuff.retPool.acquireRetBatch(tblStuff, false)
@@ -2174,99 +2354,55 @@ func diffDataHelper(
 			}
 		}()
 
-		if err2 = cursor.ForEach(func(key []byte, row []byte) error {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
+		if err2 = forEachDataBranchInsertMatch(ctx, cursor, baseDataHashmap, lookupSpilled, probeBytes, func(row, baseRow []byte) error {
+			if baseRow != nil && tblStuff.def.pkKind == fakeKind {
+				return nil
+			}
+			tarTuple, _, err := tarDataHashmap.DecodeRow(row)
+			if err != nil {
+				return err
+			}
+			if baseRow == nil {
+				return appendTupleToBat(ses, tarBat, tarTuple, tblStuff)
+			}
+			baseTuple, _, err := baseDataHashmap.DecodeRow(baseRow)
+			if err != nil {
+				return err
 			}
 
-			if tblStuff.def.pkKind == fakeKind {
-				if checkRet, err2 = baseDataHashmap.PopByEncodedKey(key, false); err2 != nil {
-					return err2
-				}
-			} else {
-				if checkRet, err2 = baseDataHashmap.PopByEncodedKey(key, false); err2 != nil {
-					return err2
-				}
+			compareIdxes := tblStuff.def.commonIdxes
+			if len(compareIdxes) == 0 {
+				compareIdxes = tblStuff.def.visibleIdxes
 			}
-
-			if !checkRet.Exists {
-				if tarTuple, _, err2 = tarDataHashmap.DecodeRow(row); err2 != nil {
-					return err2
+			for _, idx := range compareIdxes {
+				if slices.Contains(tblStuff.def.pkColIdxes, idx) {
+					continue
+				}
+				tarValue, err := getTupleColumnValue(tarTuple, tblStuff, idx)
+				if err != nil {
+					return err
+				}
+				baseValue, err := getTupleColumnValue(baseTuple, tblStuff, idx)
+				if err != nil {
+					return err
+				}
+				if types.CompareValue(tarValue, baseValue) == 0 {
+					continue
 				}
 
-				if err2 = appendTupleToBat(ses, tarBat, tarTuple, tblStuff); err2 != nil {
-					return err2
+				if copt.conflictOpt == nil || copt.conflictOpt.Opt != tree.CONFLICT_ACCEPT || !copt.expandUpdate {
+					return checkConflictAndAppendToBat(ses, copt, tblStuff, tarBat, baseBat, tarTuple, baseTuple)
 				}
-
-			} else {
-				// both has the key, we continue compare the left columns,
-				// if all columns are equal, exactly the same row, ignore.
-				if tblStuff.def.pkKind == fakeKind {
-					// all columns already compared.
-					// ignore
-				} else {
-					if tarTuple, _, err2 = tarDataHashmap.DecodeRow(row); err2 != nil {
-						return err2
-					}
-
-					if baseTuple, _, err2 = baseDataHashmap.DecodeRow(checkRet.Rows[0]); err2 != nil {
-						return err2
-					}
-
-					notSame := false
-					compareIdxes := tblStuff.def.commonIdxes
-					if len(compareIdxes) == 0 {
-						compareIdxes = tblStuff.def.visibleIdxes // backward compat when commonIdxes not set
-					}
-					for _, idx := range compareIdxes {
-						if slices.Index(tblStuff.def.pkColIdxes, idx) != -1 {
-							// pk columns already compared
-							continue
-						}
-						var tarVal, baseVal any
-						if tarVal, err2 = getTupleColumnValue(tarTuple, tblStuff, idx); err2 != nil {
-							return err2
-						}
-						if baseVal, err2 = getTupleColumnValue(baseTuple, tblStuff, idx); err2 != nil {
-							return err2
-						}
-
-						if types.CompareValue(
-							tarVal, baseVal,
-						) != 0 {
-							notSame = true
-							break
-						}
-					}
-
-					if notSame {
-						if copt.conflictOpt != nil &&
-							copt.conflictOpt.Opt == tree.CONFLICT_ACCEPT &&
-							copt.expandUpdate {
-							if baseDeleteBat == nil {
-								baseDeleteBat = tblStuff.retPool.acquireRetBatch(tblStuff, false)
-							}
-							if tarUpdateBat == nil {
-								tarUpdateBat = tblStuff.retPool.acquireRetBatch(tblStuff, false)
-							}
-							if err2 = appendTupleToBat(ses, baseDeleteBat, baseTuple, tblStuff); err2 != nil {
-								return err2
-							}
-							if err2 = appendTupleToBat(ses, tarUpdateBat, tarTuple, tblStuff); err2 != nil {
-								return err2
-							}
-						} else {
-							// conflict happened
-							if err2 = checkConflictAndAppendToBat(
-								ses, copt, tblStuff, tarBat, baseBat, tarTuple, baseTuple,
-							); err2 != nil {
-								return err2
-							}
-						}
-					}
+				if baseDeleteBat == nil {
+					baseDeleteBat = tblStuff.retPool.acquireRetBatch(tblStuff, false)
 				}
+				if tarUpdateBat == nil {
+					tarUpdateBat = tblStuff.retPool.acquireRetBatch(tblStuff, false)
+				}
+				if err := appendTupleToBat(ses, baseDeleteBat, baseTuple, tblStuff); err != nil {
+					return err
+				}
+				return appendTupleToBat(ses, tarUpdateBat, tarTuple, tblStuff)
 			}
 			return nil
 		}); err2 != nil {
@@ -2352,7 +2488,7 @@ func diffDataHelper(
 
 		bat = tblStuff.retPool.acquireRetBatch(tblStuff, false)
 
-		if err2 = cursor.ForEach(func(_ []byte, row []byte) error {
+		if err2 = cursor.ForEach(ctx, func(_ []byte, row []byte) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -2395,12 +2531,88 @@ func diffDataHelper(
 	return nil
 }
 
+// Batch probes keep comparisons of spilled rows local to the requested buckets.
+func forEachDataBranchInsertMatch(
+	ctx context.Context, cursor databranchutils.ShardCursor, base databranchutils.BranchHashmap,
+	spilled bool, probeBytes int, compare func(row, baseRow []byte) error,
+) error {
+	if !spilled {
+		return cursor.ForEach(ctx, func(key, row []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			result, err := base.PopByEncodedKey(ctx, key, false)
+			if err != nil {
+				return err
+			}
+			if !result.Exists {
+				return compare(row, nil)
+			}
+			return compare(row, result.Rows[0])
+		})
+	}
+
+	var keys, rows [][]byte
+	var buffered int
+	flush := func() error {
+		if len(keys) == 0 {
+			return nil
+		}
+		matched := make([]bool, len(keys))
+		if err := base.PopByEncodedKeysStream(ctx, keys, false, func(index int, row []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			matched[index] = true
+			return compare(rows[index], row)
+		}); err != nil {
+			return err
+		}
+		for index, row := range rows {
+			if matched[index] {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := compare(row, nil); err != nil {
+				return err
+			}
+		}
+		clear(keys)
+		clear(rows)
+		keys = keys[:0]
+		rows = rows[:0]
+		buffered = 0
+		return nil
+	}
+	err := cursor.ForEachBySpillBucket(ctx, func(key, row []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rowBytes := len(key) + len(row)
+		if len(keys) >= objectio.BlockMaxRows || buffered+rowBytes > probeBytes {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		keys = append(keys, bytes.Clone(key))
+		rows = append(rows, bytes.Clone(row))
+		buffered += rowBytes
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return flush()
+}
+
 func migrateAndCloseSourceHashmap(
-	source databranchutils.BranchHashmap,
+	ctx context.Context, source databranchutils.BranchHashmap,
 	keyIdxes []int,
 	parallelism int,
 ) (databranchutils.BranchHashmap, error) {
-	newHashmap, err := source.Migrate(keyIdxes, parallelism)
+	newHashmap, err := source.Migrate(ctx, keyIdxes, parallelism)
 	if err != nil {
 		return nil, err
 	}
@@ -2411,13 +2623,175 @@ func migrateAndCloseSourceHashmap(
 	return newHashmap, nil
 }
 
+// dataBranchKeySet is the union of one or more sets that remain read-only
+// while changes are collected. PICK supplies its selected keys. MERGE supplies
+// the keys of the source changes when collecting destination changes.
+type dataBranchKeySet []databranchutils.BranchHashmap
+
+// The filter preselects snapshot rows that may conflict with a spilled source.
+// False positives can add recovery work. MERGE still resolves conflicts using
+// the original source keys.
+type dataBranchSpilledKeyFilter struct {
+	filter    *bloomfilter.CBloomFilter
+	resources *dataBranchVisibleStateRecoveryResources
+	reserved  int64
+}
+
+const (
+	dataBranchSpilledKeyFilterMaxBytes = 32 * mpool.MB
+	dataBranchSpilledKeyFilterFPR      = 0.001
+)
+
+func (keys dataBranchKeySet) buildSpilledKeyFilter(
+	ctx context.Context, resources *dataBranchVisibleStateRecoveryResources,
+) (result *dataBranchSpilledKeyFilter, err error) {
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	var keyCount int64
+	for _, set := range keys {
+		keyCount += set.ItemCount()
+	}
+	if keyCount == 0 {
+		return nil, nil
+	}
+	reserved, ok := bloomfilter.EstimateCBloomFilterMemoryBytes(keyCount, dataBranchSpilledKeyFilterFPR)
+	if !ok || reserved > dataBranchSpilledKeyFilterMaxBytes {
+		return nil, nil
+	}
+	if err = resources.ReserveBuffer(reserved); err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	filter := &dataBranchSpilledKeyFilter{
+		filter:    bloomfilter.NewCBloomFilterWithProbability(keyCount, dataBranchSpilledKeyFilterFPR),
+		resources: resources,
+		reserved:  reserved,
+	}
+	defer func() {
+		if result == nil {
+			filter.close()
+		}
+	}()
+	for _, set := range keys {
+		err = set.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
+			return cursor.ForEach(ctx, func(key, _ []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				filter.filter.Add(key)
+				return nil
+			})
+		}, 1)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return filter, nil
+}
+
+func (p *dataBranchSpilledKeyFilter) selectRows(pk *vector.Vector) ([]int64, error) {
+	return databranchutils.SelectRowsByEncodedPrimaryKey(pk, p.filter.Test)
+}
+
+func (p *dataBranchSpilledKeyFilter) close() {
+	if p != nil && p.filter != nil {
+		p.filter.Free()
+		p.resources.ReleaseBuffer(p.reserved)
+		p.filter = nil
+		p.reserved = 0
+	}
+}
+
+// visibleStateKeys materializes a small, typed predicate only when a snapshot
+// rebuild needs it. Keep large deltas on the streaming comparison path.
+func (keys dataBranchKeySet) visibleStateKeys(
+	ctx context.Context, mp *mpool.MPool, typ types.Type,
+) (*vector.Vector, error) {
+	var count int64
+	for _, set := range keys {
+		count += set.ItemCount()
+	}
+	if count == 0 || count > objectio.BlockMaxRows {
+		return nil, nil
+	}
+	vec := vector.NewVec(typ)
+	seen := make(map[string]struct{}, int(count))
+	var size int
+	for _, set := range keys {
+		err := set.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
+			return cursor.ForEach(ctx, func(key, _ []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if size > maxSqlBatchSize {
+					return nil
+				}
+				if _, found := seen[string(key)]; found {
+					return nil
+				}
+				size += len(key)
+				if size > maxSqlBatchSize {
+					return nil
+				}
+				tuple, err := types.Unpack(key)
+				if err != nil {
+					return err
+				}
+				if len(tuple) != 1 || tuple[0] == nil {
+					return moerr.NewInternalErrorNoCtx("invalid data branch primary key for snapshot recovery")
+				}
+				seen[string(key)] = struct{}{}
+				return appendTupleValueToVector(vec, tuple[0], mp)
+			})
+		}, 1)
+		if err != nil || size > maxSqlBatchSize {
+			vec.Free(mp)
+			return nil, err
+		}
+	}
+	return vec, nil
+}
+
+func (keys dataBranchKeySet) selectRows(ctx context.Context, pk *vector.Vector) ([]int64, error) {
+	keyVecs := []*vector.Vector{pk}
+	matches, err := keys[0].GetByVectorsWithContext(ctx, keyVecs)
+	if err != nil {
+		return nil, err
+	}
+	for _, set := range keys[1:] {
+		if !slices.ContainsFunc(matches, func(match databranchutils.GetResult) bool {
+			return !match.Exists
+		}) {
+			break
+		}
+		alsoMatches, err := set.GetByVectorsWithContext(ctx, keyVecs)
+		if err != nil {
+			return nil, err
+		}
+		for i, match := range alsoMatches {
+			matches[i].Exists = matches[i].Exists || match.Exists
+		}
+	}
+	var selected []int64
+	for i, match := range matches {
+		if match.Exists {
+			selected = append(selected, int64(i))
+		}
+	}
+	return selected, nil
+}
+
 func buildHashmapForTable(
 	ctx context.Context,
 	mp *mpool.MPool,
 	tblStuff *tableStuff,
 	handles []engine.ChangesHandle,
 	side string,
-	pickKeyHashmap databranchutils.BranchHashmap,
+	keySet dataBranchKeySet,
+	hashmapOptions ...databranchutils.BranchHashmapOption,
 ) (
 	dataHashmap databranchutils.BranchHashmap,
 	tombstoneHashmap databranchutils.BranchHashmap,
@@ -2473,15 +2847,14 @@ func buildHashmapForTable(
 		logutil.Info("DataBranch-Hashmap-Build-Done", fields...)
 	}()
 
-	if dataHashmap, err = databranchutils.NewBranchHashmap(
+	hashmapOptions = append([]databranchutils.BranchHashmapOption{
 		databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
-	); err != nil {
+	}, hashmapOptions...)
+	if dataHashmap, err = databranchutils.NewBranchHashmap(hashmapOptions...); err != nil {
 		return
 	}
 
-	if tombstoneHashmap, err = databranchutils.NewBranchHashmap(
-		databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
-	); err != nil {
+	if tombstoneHashmap, err = databranchutils.NewBranchHashmap(hashmapOptions...); err != nil {
 		return
 	}
 
@@ -2508,47 +2881,32 @@ func buildHashmapForTable(
 			case <-ctx.Done():
 				taskErr = ctx.Err()
 			default:
-				// When a pickKeyHashmap is provided (PICK operation), filter
-				// the batch to keep only rows whose PK exists in the hashmap.
-				// This moves the precise PK filtering from the consumer
-				// (appendPickedBatchRows) into the producer, reducing the
-				// data that flows through hashDiff and the channel.
-				if pickKeyHashmap != nil {
-					pkIdx := tblStuff.def.pkColIdx
+				if len(keySet) > 0 {
+					// Data batches keep the row ID in Vec[0]. Tombstone batches
+					// store their PK in Vec[1] independently of the data layout.
+					pkIdx := tblStuff.def.pkColIdx + 1
 					if isTombstone {
-						// Data branch keeps rowid in Vec[0] while building the
-						// hashmaps, so tombstone PK lives at Vec[1].
 						pkIdx = 1
-					} else {
-						pkIdx++
 					}
-					var results []databranchutils.GetResult
-					results, taskErr = pickKeyHashmap.GetByVectors(
-						[]*vector.Vector{bat.Vecs[pkIdx]},
-					)
+					var selected []int64
+					selected, taskErr = keySet.selectRows(ctx, bat.Vecs[pkIdx])
 					if taskErr != nil {
 						atomicErr.Store(taskErr)
 						return
 					}
-					var sels []int64
-					for i, r := range results {
-						if r.Exists {
-							sels = append(sels, int64(i))
-						}
+					if len(selected) == 0 {
+						return
 					}
-					if len(sels) == 0 {
-						return // all rows filtered out
-					}
-					if len(sels) < bat.RowCount() {
-						bat.Shrink(sels, false)
+					if len(selected) < bat.RowCount() {
+						bat.Shrink(selected, false)
 						ll = bat.VectorCount()
 					}
 				}
 
 				if isTombstone {
-					taskErr = tombstoneHashmap.PutByVectors(bat.Vecs[:ll], []int{1})
+					taskErr = tombstoneHashmap.PutByVectorsWithContext(ctx, bat.Vecs[:ll], []int{1})
 				} else {
-					taskErr = dataHashmap.PutByVectors(bat.Vecs[:ll], []int{tblStuff.def.pkColIdx + 1})
+					taskErr = dataHashmap.PutByVectorsWithContext(ctx, bat.Vecs[:ll], []int{tblStuff.def.pkColIdx + 1})
 				}
 			}
 			if taskErr != nil {
@@ -2700,113 +3058,184 @@ func buildHashmapForTable(
 				3.2. the last one is a deletion: only keep the last deletion op
 	*/
 
-	if err = tombstoneHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-		var (
-			err2    error
-			err3    error
-			maxTs   types.TS
-			maxIdx  int
-			tuple   types.Tuple
-			dataRet databranchutils.GetResult
-		)
-		if err2 = cursor.ForEach(func(key []byte, _ []byte) error {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
-			}
-			var tombstoneRet databranchutils.GetResult
-			if tombstoneRet, err3 = cursor.GetByEncodedKey(key); err3 != nil {
-				return err3
-			}
-			if len(tombstoneRet.Rows) == 0 {
-				return nil
-			}
-
-			maxIdx = 0
-			maxTs = types.MinTs()
-			for i := 0; i < len(tombstoneRet.Rows); i++ {
-				if tuple, _, err3 = tombstoneHashmap.DecodeRow(tombstoneRet.Rows[i]); err3 != nil {
-					return err3
-				}
-				cur := types.TS(tuple[len(tuple)-1].([]uint8))
-				if cur.GT(&maxTs) {
-					maxTs = cur
-					maxIdx = i
-				}
-			}
-
-			totalTombstones := len(tombstoneRet.Rows)
-
-			// Remove stale tombstone entries (only needed when multiple exist)
-			if len(tombstoneRet.Rows) > 1 {
-				for i := range tombstoneRet.Rows {
-					if i != maxIdx {
-						if _, err3 = cursor.PopByEncodedKeyValue(
-							key, tombstoneRet.Rows[i], false,
-						); err3 != nil {
-							return err3
-						}
-					}
-				}
-			}
-
-			// Remove data entries older than the latest tombstone.
-			// Count how many stale data entries are removed — each one
-			// "consumes" one tombstone from an intermediate operation
-			// (e.g., insert→update creates 1 tombstone + 1 stale data entry).
-			staleDataCount := 0
-			if dataRet, err3 = dataHashmap.GetByEncodedKey(key); err3 != nil {
-				return err3
-			}
-
-			if dataRet.Exists {
-				for i := range dataRet.Rows {
-					if tuple, _, err3 = dataHashmap.DecodeRow(dataRet.Rows[i]); err3 != nil {
-						return err3
-					}
-					cur := types.TS(tuple[len(tuple)-1].([]uint8))
-					if cur.LT(&maxTs) {
-						if _, err3 = dataHashmap.PopByEncodedKeyValue(
-							key, dataRet.Rows[i], false,
-						); err3 != nil {
-							return err3
-						}
-						staleDataCount++
-					}
-				}
-			}
-
-			// If all tombstones are consumed by stale data entries, the net
-			// effect is a pure INSERT (not a delete). Remove the remaining
-			// tombstone so that findDeleteAndUpdateBat doesn't incorrectly
-			// cancel the surviving data entry.
-			//
-			// Example: insert(1,1) → update→(1,11) produces 1 tombstone +
-			// 1 stale data (1,1) + 1 live data (1,11). staleDataCount=1
-			// matches totalTombstones=1, so the tombstone is intermediate.
-			//
-			// Contrast: update LCA row (0,0)→(0,10) produces 1 tombstone +
-			// 0 stale data (the original (0,0) is outside the change range).
-			// staleDataCount=0 < totalTombstones=1, so the tombstone stays
-			// and findDeleteAndUpdateBat correctly detects UPDATE on the LCA.
-			if staleDataCount >= totalTombstones {
-				if _, err3 = cursor.PopByEncodedKeyValue(
-					key, tombstoneRet.Rows[maxIdx], false,
-				); err3 != nil {
-					return err3
-				}
-			}
-			return nil
-		}); err2 != nil {
-			return err2
-		}
-		return nil
-	}, -1); err != nil {
-		return nil, nil, err
-	}
-
+	err = reconcileDataBranchTombstones(ctx, dataHashmap, tombstoneHashmap, tblStuff.maxTombstoneBatchCnt)
 	return
+}
+
+func reconcileDataBranchTombstones(
+	ctx context.Context,
+	dataHashmap, tombstoneHashmap databranchutils.BranchHashmap,
+	batchLimit int,
+) error {
+	inMemory := dataHashmap.CanProbeInMemory() && tombstoneHashmap.CanProbeInMemory()
+	return tombstoneHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
+		if inMemory {
+			return cursor.ForEach(ctx, func(key, _ []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				cutoff, count, err := collapseBranchTombstones(ctx, cursor, tombstoneHashmap, key)
+				if err != nil || count == 0 {
+					return err
+				}
+				rows, err := dataHashmap.GetByEncodedKey(ctx, key)
+				if err != nil {
+					return err
+				}
+				var removed int
+				for _, row := range rows.Rows {
+					ts, err := branchChangeRowTime(dataHashmap, row)
+					if err != nil {
+						return err
+					}
+					if ts.LT(&cutoff) {
+						n, err := dataHashmap.PopByEncodedKeyValue(ctx, key, row, false)
+						if err != nil {
+							return err
+						}
+						removed += n
+					}
+				}
+				if removed >= count {
+					_, err = cursor.PopByEncodedKey(ctx, key, true)
+				}
+				return err
+			})
+		}
+		return reconcileBranchVersionsInBatches(ctx, cursor, dataHashmap, tombstoneHashmap, max(1, batchLimit))
+	}, -1)
+}
+
+// Keep the latest tombstone and report the original version count. A stale
+// insert consumes one tombstone, so that count is needed to distinguish a
+// change to an ancestor row from an intermediate update to a new row.
+func collapseBranchTombstones(
+	ctx context.Context, cursor databranchutils.ShardCursor, tombstoneHashmap databranchutils.BranchHashmap, key []byte,
+) (types.TS, int, error) {
+	versions, err := cursor.GetByEncodedKey(ctx, key)
+	if err != nil {
+		return types.TS{}, 0, err
+	}
+	var latest int
+	cutoff := types.MinTs()
+	for idx, row := range versions.Rows {
+		ts, err := branchChangeRowTime(tombstoneHashmap, row)
+		if err != nil {
+			return types.TS{}, 0, err
+		}
+		if ts.GT(&cutoff) {
+			cutoff, latest = ts, idx
+		}
+	}
+	for idx, row := range versions.Rows {
+		if idx != latest {
+			if _, err = cursor.PopByEncodedKeyValue(ctx, key, row, false); err != nil {
+				return types.TS{}, 0, err
+			}
+		}
+	}
+	return cutoff, len(versions.Rows), nil
+}
+
+func branchChangeRowTime(hashmap databranchutils.BranchHashmap, row []byte) (types.TS, error) {
+	tuple, _, err := hashmap.DecodeRow(row)
+	if err != nil {
+		return types.TS{}, err
+	}
+	return types.TS(tuple[len(tuple)-1].([]byte)), nil
+}
+
+func reconcileBranchVersionsInBatches(
+	ctx context.Context,
+	cursor databranchutils.ShardCursor,
+	dataHashmap, tombstoneHashmap databranchutils.BranchHashmap,
+	batchLimit int,
+) error {
+	type tombstoneVersions struct {
+		cutoff types.TS
+		count  int
+		kept   bool
+	}
+	var keys [][]byte
+	seen := make(map[string]struct{})
+	keyBytes := 0
+	flush := func() error {
+		if len(keys) == 0 {
+			return nil
+		}
+		versions := make([]tombstoneVersions, len(keys))
+		err := cursor.VisitEncodedRows(ctx, keys, func(idx int, row []byte) error {
+			ts, err := branchChangeRowTime(tombstoneHashmap, row)
+			if err != nil {
+				return err
+			}
+			version := &versions[idx]
+			if version.count == 0 || ts.GT(&version.cutoff) {
+				version.cutoff = ts
+			}
+			version.count++
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		removed, err := dataHashmap.RemoveEncodedKeysMatching(ctx, keys, func(idx int, row []byte) (bool, error) {
+			version := &versions[idx]
+			if version.count == 0 {
+				return false, nil
+			}
+			ts, err := branchChangeRowTime(dataHashmap, row)
+			return err == nil && ts.LT(&version.cutoff), err
+		})
+		if err != nil {
+			return err
+		}
+		// The cursor reads and removes each key's rows in the same order.
+		// Retain the first latest version, including when timestamps tie.
+		_, err = cursor.RemoveEncodedKeysMatching(ctx, keys, func(idx int, row []byte) (bool, error) {
+			version := &versions[idx]
+			if removed[idx] >= version.count || version.kept {
+				return true, nil
+			}
+			ts, err := branchChangeRowTime(tombstoneHashmap, row)
+			if err != nil {
+				return false, err
+			}
+			if ts.EQ(&version.cutoff) {
+				version.kept = true
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil {
+			return err
+		}
+		clear(keys)
+		keys = keys[:0]
+		clear(seen)
+		keyBytes = 0
+		return nil
+	}
+	if err := cursor.ForEachBySpillBucket(ctx, func(key, _ []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, exists := seen[string(key)]; exists {
+			return nil
+		}
+		if len(keys) >= batchLimit || keyBytes+len(key) > maxSqlBatchSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		seen[string(key)] = struct{}{}
+		keys = append(keys, bytes.Clone(key))
+		keyBytes += len(key)
+		return nil
+	}); err != nil {
+		return err
+	}
+	return flush()
 }
 
 // projectBaseBatchToTarget projects a base-side data batch to match the target
