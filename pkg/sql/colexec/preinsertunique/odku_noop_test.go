@@ -88,7 +88,11 @@ func TestODKUDirectNoopAfterInsertRun(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, out.Batch)
 	require.Equal(t, 1, out.Batch.RowCount())
-	require.Equal(t, 1, arg.ctr.actionRows.images.RowCount(), "the unchanged owner's image stays in the snapshot")
+	require.Equal(t, int64(1), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[0], 0))
+	require.True(t, out.Batch.Vecs[4].IsNull(0), "only the insert is written")
+	out, err = arg.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, out.Batch, "the unchanged owner stays in the snapshot")
 }
 
 func TestODKUFirstSeenUpdatesAndRepeatedTargets(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -187,16 +188,20 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 		}
 		return b, nil
 	}
-	for _, dst := range []**batch.Batch{&a.incoming, &a.current} {
-		if *dst, err = newBatch(right); err != nil {
+	if a.incoming, err = newBatch(right); err != nil {
+		return err
+	}
+	if a.old, err = newBatch(left); err != nil {
+		return err
+	}
+	a.nullImage = batch.NewWithSize(len(left))
+	for i, typ := range left {
+		a.nullImage.Vecs[i], err = vector.NewConstNullWithAllocation(typ, 1, preInsertUnique.retainedAllocation)
+		if err != nil {
 			return err
 		}
 	}
-	for _, dst := range []**batch.Batch{&a.old, &a.nullImage} {
-		if *dst, err = newBatch(left); err != nil {
-			return err
-		}
-	}
+	a.nullImage.SetRowCount(1)
 	if c.ActionFinalColumn >= 0 {
 		ts := make([]types.Type, len(c.ForeignKeyChecks))
 		for i := range ts {
@@ -226,12 +231,6 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 			}
 		}
 	}
-	for _, v := range a.nullImage.Vecs {
-		if err = v.UnionNull(proc.Mp()); err != nil {
-			return err
-		}
-	}
-	a.nullImage.SetRowCount(1)
 	a.image, a.before = batch.NewWithSize(len(left)), batch.NewWithSize(len(left))
 	a.proposed, a.keys = batch.NewWithSize(len(right)), batch.NewWithSize(len(keys))
 	for _, b := range []*batch.Batch{a.image, a.before, a.proposed, a.keys} {
@@ -508,6 +507,14 @@ func (preInsertUnique *PreInsertUnique) applyODKUAction(proc *process.Process) e
 			return err
 		}
 		if !freshOriginal {
+			// Only revisiting a retained owner needs a mutable current row.
+			if a.current == nil {
+				var err error
+				a.current, err = preInsertUnique.newODKUBatchLike(proc, a.incoming)
+				if err != nil {
+					return err
+				}
+			}
 			if err := preInsertUnique.copyODKURow(proc, a.current, preInsertUnique.ctr.actionRows.images, int(owner), nil); err != nil {
 				return err
 			}
@@ -862,34 +869,36 @@ func (preInsertUnique *PreInsertUnique) finalODKUOutputCount() int {
 	a, c, rows, out := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions, preInsertUnique.ctr.actionRows, preInsertUnique.ctr.buf
 	count := min(rows.images.RowCount()-a.finalRow, colexec.DefaultBatchSize-out.RowCount())
 	remaining, fixed := max(0, (1<<20)-out.Size()), 0
+	width := len(rows.images.Vecs) + len(rows.origins.Vecs)
 	hasVarlen := false
-	for col, v := range out.Vecs {
+	for col := range width {
 		if col >= len(c.SourceColumns) && rows.origins.RowCount() == 0 {
 			continue // Constant NULL old columns have no data payload.
 		}
+		v := preInsertUnique.odkuOutputVector(col)
 		fixed += v.GetType().TypeSize()
 		if v.GetType().IsVarlen() && col != int(c.ActionFinalColumn) {
-			hasVarlen = hasVarlen || len(preInsertUnique.odkuOutputVector(col).GetArea()) != 0
+			hasVarlen = hasVarlen || len(v.GetArea()) != 0
 		}
 	}
 	if !hasVarlen && fixed > 0 {
 		count = min(count, max(1, (remaining+fixed-1)/fixed))
 	}
 	for n := 0; n < count; n++ {
-		// Check only the byte-bounded prefix. Scanning all remaining owners
-		// first would repeatedly compare wide rows deferred to later batches.
-		if c.PhysicalChangedColumn == 0 && !preInsertUnique.physicalODKUChange(a.finalRow+n) {
+		// The caller already checked the first row. Check only this byte-bounded
+		// prefix to avoid comparing wide rows deferred to later batches.
+		if n > 0 && c.PhysicalChangedColumn == 0 && !preInsertUnique.physicalODKUChange(a.finalRow+n) {
 			return n
 		}
 		if !hasVarlen {
 			continue
 		}
 		remaining = max(0, remaining-fixed)
-		for col, v := range out.Vecs {
-			if !v.GetType().IsVarlen() || col == int(c.ActionFinalColumn) {
+		for col := range width {
+			src := preInsertUnique.odkuOutputVector(col)
+			if !src.GetType().IsVarlen() || col == int(c.ActionFinalColumn) {
 				continue
 			}
-			src := preInsertUnique.odkuOutputVector(col)
 			if len(src.GetArea()) != 0 && !src.IsNull(uint64(a.finalRow+n)) {
 				payload := src.GetBytesAt(a.finalRow + n)
 				if len(payload) > types.VarlenaInlineSize {
@@ -904,9 +913,29 @@ func (preInsertUnique *PreInsertUnique) finalODKUOutputCount() int {
 	return count
 }
 
+// Only a selected or rewritten result needs separate writer vectors.
+func (preInsertUnique *PreInsertUnique) initODKUOutput() error {
+	rows, out := preInsertUnique.ctr.actionRows, preInsertUnique.ctr.buf
+	out.Vecs = make([]*vector.Vector, len(rows.images.Vecs)+len(rows.origins.Vecs))
+	for i := range out.Vecs {
+		src := preInsertUnique.odkuOutputVector(i)
+		v, err := vector.NewOffHeapVecWithTypeAndAllocation(*src.GetType(), preInsertUnique.retainedAllocation)
+		if err != nil {
+			return err
+		}
+		out.Vecs[i] = v
+	}
+	return nil
+}
+
 func (preInsertUnique *PreInsertUnique) appendODKUOutput(proc *process.Process, owner, count int, final bool) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	out := preInsertUnique.ctr.buf
+	if out.Vecs == nil {
+		if err := preInsertUnique.initODKUOutput(); err != nil {
+			return err
+		}
+	}
 	rowCount := out.RowCount() + count
 	for i, dst := range out.Vecs {
 		if err := context.Cause(proc.Ctx); err != nil {
@@ -965,21 +994,7 @@ func (preInsertUnique *PreInsertUnique) callODKUActions(proc *process.Process) (
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	result := vm.NewCallResult()
 	if preInsertUnique.ctr.buf == nil {
-		ts := make([]types.Type, 0, len(c.SourceColumns)+len(c.OldColumns))
-		for _, e := range c.SourceColumns {
-			ts = append(ts, odkuType(e.Typ))
-		}
-		for _, e := range c.OldColumns {
-			ts = append(ts, odkuType(e.Typ))
-		}
-		preInsertUnique.ctr.buf = batch.NewWithSize(len(ts))
-		for i, typ := range ts {
-			v, err := vector.NewOffHeapVecWithTypeAndAllocation(typ, preInsertUnique.retainedAllocation)
-			if err != nil {
-				return vm.CancelResult, err
-			}
-			preInsertUnique.ctr.buf.Vecs[i] = v
-		}
+		preInsertUnique.ctr.buf = &batch.Batch{}
 	} else {
 		preInsertUnique.ctr.buf.CleanOnlyData()
 	}
@@ -1065,6 +1080,17 @@ func (preInsertUnique *PreInsertUnique) callODKUActions(proc *process.Process) (
 				continue
 			}
 			count := preInsertUnique.finalODKUOutputCount()
+			// The writer consumes the retained layout directly when the
+			// entire result fits and no flags or dead payload need rewriting.
+			out := preInsertUnique.ctr.buf
+			if count == rows.images.RowCount() && out.Vecs == nil && c.ActionFinalColumn < 0 && c.PhysicalChangedColumn == 0 &&
+				!slices.ContainsFunc(rows.deadImageArea, func(n int) bool { return n != 0 }) {
+				if err := rows.moveOutput(proc, out); err != nil {
+					return vm.CancelResult, err
+				}
+				result.Batch = out
+				return result, nil
+			}
 			if err := preInsertUnique.appendODKUOutput(proc, a.finalRow, count, true); err != nil {
 				return vm.CancelResult, err
 			}
