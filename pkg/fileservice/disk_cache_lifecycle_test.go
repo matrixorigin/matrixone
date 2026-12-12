@@ -1215,6 +1215,13 @@ func TestDiskCacheCloseOwnsAsyncLoaderGeneration(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { newCache.Close(context.Background()) })
 	require.True(t, newCache.cache.Contains(diskPath))
+
+	// Late calls on the retired cache must leave the replacement file alone.
+	require.ErrorIs(t, oldCache.DeletePaths(t.Context(), []string{"foo"}), os.ErrClosed)
+	target := make(chan int64, 1)
+	oldCache.Evict(t.Context(), target)
+	require.Len(t, target, 1)
+	require.Zero(t, <-target)
 	data, err := os.ReadFile(diskPath)
 	require.NoError(t, err)
 	require.Equal(t, []byte("new"), data)

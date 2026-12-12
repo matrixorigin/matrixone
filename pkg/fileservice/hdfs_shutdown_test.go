@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,6 +48,52 @@ func TestHDFSReadError(t *testing.T) {
 	}
 	require.NoError(t, hdfsReadError(canceled, canceled, nil))
 	require.ErrorIs(t, hdfsReadError(deadline, live, io.ErrUnexpectedEOF), io.ErrUnexpectedEOF)
+}
+
+func TestHDFSWriterLifetime(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer listener.Close()
+	require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
+	ctx := t.Context()
+	h, err := NewHDFS(ctx, ObjectStorageArguments{
+		Endpoint: "hdfs://" + listener.Addr().String(), NoBucketValidation: true,
+	}, nil)
+	require.NoError(t, err)
+	defer h.Close(context.Background())
+	reader, err := listener.AcceptTCP()
+	require.NoError(t, err)
+	defer reader.Close()
+
+	first, err := h.acquireWriter()
+	require.NoError(t, err)
+	releaseFirst := sync.OnceFunc(h.releaseWriter)
+	defer releaseFirst()
+	writer, err := listener.AcceptTCP()
+	require.NoError(t, err)
+	defer writer.Close()
+	require.NoError(t, listener.Close())
+	second, err := h.acquireWriter()
+	require.NoError(t, err)
+	releaseSecond := sync.OnceFunc(h.releaseWriter)
+	defer releaseSecond()
+	require.Same(t, first, second)
+
+	require.NoError(t, h.Close(ctx))
+	releaseFirst()
+	require.ErrorIs(t, h.Write(ctx, "late", strings.NewReader("late"), nil, nil), os.ErrClosed)
+
+	// The remaining writer must still reach the original connection.
+	// Send EOF instead of a NameNode reply, then require the last release
+	// to close the request stream.
+	require.NoError(t, writer.CloseWrite())
+	_, err = second.Stat("/still-writing")
+	require.Error(t, err)
+	releaseSecond()
+	require.NoError(t, writer.SetReadDeadline(time.Now().Add(5*time.Second)))
+	request, err := io.ReadAll(writer)
+	require.NoError(t, err)
+	require.Contains(t, string(request), "/still-writing")
 }
 
 func TestHDFSWriteSurvivesClose(t *testing.T) {
