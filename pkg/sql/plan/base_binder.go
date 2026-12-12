@@ -5137,12 +5137,25 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	}
 	args = rewrittenArgs
 	if b.ctx != nil {
-		// ORDER BY provenance may outlive ENUM field identity across a UNION.
-		// Only a declared ENUM result uses ordinal comparisons; a UNION's
-		// VARCHAR result keeps the ordinary string/numeric coercion rules.
-		if isMixedEnumInList(name, args) &&
-			isEnumPlanType(enumSetResultTypeFromProvenance(b.ctx.outputColumnProvenanceForExpr(args[0]))) {
-			if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct {
+		if isMixedNumericInList(name, args) {
+			if bitmap := b.ctx.mysqlSpecialGroupStorageSlotFor(args[0]); bitmap != nil && bitmap.Typ.Id == int32(types.T_uint64) {
+				// Group keys retain the bitmap in a hidden slot with the member
+				// metadata stripped. Restore the declared domain for the display
+				// adapter so mixed IN can use both the bitmap and the label.
+				if typ := b.ctx.mysqlSpecialOrderTypeForExpr(args[0]); isSetPlanType(typ) {
+					bitmap.Typ.Enumvalues = typ.Enumvalues
+					display, err := makeEnumOrSetDisplayValue(b.GetContext(), bitmap)
+					if err != nil {
+						return nil, err
+					}
+					display.Typ = args[0].Typ
+					args = append([]*Expr(nil), args...)
+					args[0] = display
+				}
+			} else if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct &&
+				isEnumPlanType(enumSetResultTypeFromProvenance(b.ctx.outputColumnProvenanceForExpr(args[0]))) {
+				// ORDER BY provenance may outlive ENUM field identity across a
+				// UNION. Recover ordinals only for a declared ENUM result.
 				raw, err := b.mysqlSpecialNumericOperand(b.GetContext(), args[0])
 				if err != nil {
 					return nil, err
