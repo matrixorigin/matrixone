@@ -210,3 +210,40 @@ func TestIntIteratorReuseAfterAdmissionFailure(t *testing.T) {
 	require.Equal(t, inserted, ids)
 	require.Equal(t, uint64(canary), keys[UnitLimit], "iterator reuse must stay within the active key buffer")
 }
+
+func TestStringIteratorPointAndBatchReuse(t *testing.T) {
+	mp := mpool.MustNewZero()
+	h, err := NewStrHashMap(false, mp)
+	require.NoError(t, err)
+	defer h.Free()
+	col := vector.NewVec(types.T_varchar.ToType())
+	defer col.Free(mp)
+	for i := range UnitLimit {
+		require.NoError(t, vector.AppendBytes(col, []byte(fmt.Sprint(i)), false, mp))
+	}
+	vecs := []*vector.Vector{col}
+	it := h.NewIterator()
+	defer IteratorClearOwner(it)
+	_, err = it.DetectDup(vecs, UnitLimit)
+	require.Error(t, err)
+	added, err := it.DetectDup(vecs, 0)
+	require.NoError(t, err)
+	require.True(t, added)
+	for _, n := range []int{0, 1, 3, UnitLimit, 2, 0} {
+		groups, _, err := it.Insert(0, n, vecs)
+		require.NoError(t, err)
+		require.Len(t, groups, n)
+		for i, group := range groups {
+			require.Equal(t, uint64(i+1), group)
+		}
+		got, _, err := it.Find(0, n, vecs)
+		require.NoError(t, err)
+		require.Len(t, got, n)
+		for i, group := range got {
+			require.Equal(t, uint64(i+1), group)
+		}
+	}
+	added, err = it.DetectDup(vecs, UnitLimit-1)
+	require.NoError(t, err)
+	require.False(t, added)
+}
