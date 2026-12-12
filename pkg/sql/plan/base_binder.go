@@ -7483,7 +7483,8 @@ func bindMixedInListComparison(
 	}
 	left, right = operands[0], operands[1]
 	if makeTypeByPlan2Expr(right).IsNumeric() || types.T(right.Typ.Id) == types.T_bool {
-		if raw, ok := storedMySQLSpecialTypeExpr(left); ok && isEnumPlanType(&raw.Typ) {
+		// Numeric candidates compare against ENUM ordinals or SET bitmaps.
+		if raw, ok := storedMySQLSpecialTypeExpr(left); ok {
 			left = raw
 		}
 	}
@@ -14099,7 +14100,7 @@ func usesMySQLSpecialNumericInput(name string, argCount int) bool {
 // An IN list is represented as a plan.ExprList and is not assigned one scalar
 // cast target by the function registry.  Its already-bound member types are
 // therefore the operand contract: use the stored value only when every member
-// is numeric.  Mixed lists retain normal string semantics.
+// is numeric. Mixed lists select the comparison domain for each candidate.
 func useStoredMySQLSpecialTypesForNumericInList(name string, args, rawArgs []*Expr) []*Expr {
 	if !mysqlSpecialNumericInList(name, args) {
 		return args

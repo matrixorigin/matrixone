@@ -182,3 +182,32 @@ drop table special_single_empty_clone;
 drop table special_single_empty_copy;
 drop view special_single_empty_view;
 drop table special_single_empty;
+
+-- Mixed IN lists compare numeric candidates to the bitmap and strings to labels.
+drop database if exists mixed_set_in;
+create database mixed_set_in;
+use mixed_set_in;
+create table set_candidate (id int primary key, s set('Red','green','blue') collate utf8mb4_general_ci null, e enum('Red','green'), key idx_s(s));
+insert into set_candidate values (1,1,1),(2,3,2),(3,2,2),(4,null,null),(5,0,1);
+
+select id from set_candidate where s+0=1 or s='Red,green' order by id;
+select id from set_candidate where not (s+0=1 or s='Red,green') order by id;
+select id from set_candidate where s in (1,'Red,green') order by id;
+select id from set_candidate where s not in (1,'Red,green') order by id;
+select id from set_candidate force index (idx_s) where s in ('Red,green',1) order by id;
+select id from set_candidate force index (idx_s) where s not in ('Red,green',1) order by id;
+
+select id from set_candidate where s in (1,3) order by id;
+select id from set_candidate where s in ('Red','Red,green') order by id;
+select id from set_candidate where e in (2,'Red') order by id;
+select id from set_candidate where s in (1,'Red,green',null) order by id;
+select id from set_candidate where s not in (1,'Red,green',null) order by id;
+
+prepare mixed_set_in_stmt from 'select id from set_candidate where s in (?,?) order by id';
+prepare mixed_set_not_in_stmt from 'select id from set_candidate where s not in (?,?) order by id';
+set @mixed_set_num=1,@mixed_set_text='Red,green';
+execute mixed_set_in_stmt using @mixed_set_num,@mixed_set_text;
+execute mixed_set_not_in_stmt using @mixed_set_num,@mixed_set_text;
+deallocate prepare mixed_set_in_stmt;
+deallocate prepare mixed_set_not_in_stmt;
+drop database mixed_set_in;
