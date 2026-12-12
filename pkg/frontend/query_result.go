@@ -772,6 +772,16 @@ func doDumpQueryResult(ctx context.Context, ses *Session, eParam *tree.ExportPar
 	if err != nil {
 		return err
 	}
+	// Even a header-only export exposes the original query's columns.
+	if path == "" {
+		authStats, err := checkPrivilege(ses.GetService(), []string{eParam.QueryId}, ctx, ses)
+		if err != nil {
+			return err
+		}
+		if stats := statistic.StatsInfoFromContext(ctx); stats != nil {
+			stats.PermissionAuth.Add(&authStats)
+		}
+	}
 
 	fs := getPu(ses.GetService()).FileService
 	files, err := getResultFiles(ctx, fs, eParam.QueryId, path)

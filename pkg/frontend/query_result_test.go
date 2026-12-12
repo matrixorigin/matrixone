@@ -32,6 +32,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -48,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -149,6 +151,53 @@ func TestReadSavedLegacyEmptyQueryResult(t *testing.T) {
 			require.Empty(t, path)
 		})
 	}
+}
+
+func TestDumpLegacyEmptyResultChecksOriginalPlan(t *testing.T) {
+	ctx := statistic.ContextWithStatsInfo(t.Context(), &statistic.StatsInfo{})
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	ses.proc.Base.SessionInfo.Account = sysAccountName
+	ses.proc.Base.SessionInfo.Role = moAdminRoleName
+	id := uuid.New()
+	ses.SetStmtId(id)
+	ses.createdTime = time.Now()
+	ses.expiredTime = ses.createdTime.Add(time.Hour)
+	ses.rs = &plan.ResultColDef{ResultCols: []*plan.ColDef{
+		{Name: "value", Typ: plan.Type{Id: int32(types.T_varchar)}},
+	}}
+	// A restricted projection lets us exercise the saved plan's privilege
+	// check without a catalog or a role rule. The plan is never executed.
+	ses.ast = &tree.Select{}
+	ses.p = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
+		StmtType: plan.Query_SELECT,
+		Nodes: []*plan.Node{{
+			NodeType: plan.Node_PROJECT,
+			ProjectList: []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{ObjName: "mo_ctl"},
+			}}}},
+		}},
+	}}}
+	require.NoError(t, saveMeta(ctx, ses))
+
+	cfg := newDiffCSVUserConfig()
+	cfg.QueryId = id.String()
+	cfg.FilePath = "SHARED:/legacy-header.csv"
+	cfg.Header = true
+	owner := ses.GetTenantInfo()
+	owner.SetDefaultRole(publicRoleName)
+	owner.SetDefaultRoleID(publicRoleID)
+	require.ErrorContains(t, doDumpQueryResult(ctx, ses, cfg), "do not have privilege")
+	fs := getPu(ses.GetService()).FileService
+	_, err := fs.StatFile(ctx, cfg.FilePath)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "unexpected output after denial: %v", err)
+
+	owner.SetDefaultRole(moAdminRoleName)
+	owner.SetDefaultRoleID(moAdminRoleID)
+	require.NoError(t, doDumpQueryResult(ctx, ses, cfg))
+	file, err := fs.StatFile(ctx, cfg.FilePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(len("value\n")), file.Size)
 }
 
 func TestSaveUntypedEmptyQueryResultUsesMetadata(t *testing.T) {
