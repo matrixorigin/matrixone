@@ -16,9 +16,6 @@ package function
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"io"
 	"math"
 	"strings"
 	"unicode/utf8"
@@ -119,15 +116,9 @@ func EncodeStarlarkRoutineBody(body StarlarkRoutineBody) (string, error) {
 // may have. Unknown fields and trailing values are rejected: the catalog body
 // is what runs.
 func DecodeStarlarkRoutineBody(raw string) (StarlarkRoutineBody, error) {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
 	var body StarlarkRoutineBody
-	if err := decoder.Decode(&body); err != nil {
-		return StarlarkRoutineBody{}, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Starlark routine body is malformed")
-	}
-	var extra json.RawMessage
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return StarlarkRoutineBody{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Starlark routine body contains more than one JSON value")
+	if err := decodeStrictJSON(raw, &body, "Starlark"); err != nil {
+		return StarlarkRoutineBody{}, err
 	}
 	if err := body.Validate(); err != nil {
 		return StarlarkRoutineBody{}, err
@@ -142,39 +133,7 @@ func StarlarkRoutineFingerprint(body, argTypes, returnType string) (string, erro
 	if _, err := DecodeStarlarkRoutineBody(body); err != nil {
 		return "", err
 	}
-	if returnType == "" {
-		return "", udferr.Newf("Starlark routine definition is incomplete")
-	}
-	encoded, err := json.Marshal(struct {
-		SchemaVersion int    `json:"schema_version"`
-		Body          string `json:"body"`
-		ArgTypes      string `json:"arg_types"`
-		ReturnType    string `json:"return_type"`
-	}{
-		SchemaVersion: udf.StarlarkDefinitionSchemaVersion,
-		Body:          body,
-		ArgTypes:      argTypes,
-		ReturnType:    returnType,
-	})
-	if err != nil {
-		return "", errutil.Wrapf(err, "marshal Starlark routine definition")
-	}
-	digest := sha256.New()
-	digest.Write([]byte("matrixone-starlark-udf-definition\x00"))
-	digest.Write(encoded)
-	return hex.EncodeToString(digest.Sum(nil)), nil
-}
-
-// InProcessRoutineFingerprint is the revision integrity key of a language that
-// uses the in-process revision contract (see udf.InProcessDefinitionSchemaVersion).
-func InProcessRoutineFingerprint(language, body, argTypes, returnType string) (string, error) {
-	switch language {
-	case udf.LanguageSQL:
-		return SQLRoutineFingerprint(body, argTypes, returnType)
-	case udf.LanguageStarlark:
-		return StarlarkRoutineFingerprint(body, argTypes, returnType)
-	}
-	return "", udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: language %q has no in-process revision contract", language)
+	return scriptRoutineFingerprint("matrixone-starlark-udf-definition", udf.StarlarkDefinitionSchemaVersion, body, argTypes, returnType)
 }
 
 // StarlarkTypeSupported reports whether a Starlark function may take or
@@ -195,15 +154,7 @@ func StarlarkTypeSupported(t types.T) bool {
 // CheckStarlarkSignature rejects a declaration whose argument or return type
 // has no Starlark mapping.
 func CheckStarlarkSignature(args []types.Type, ret types.Type) error {
-	for i, arg := range args {
-		if !StarlarkTypeSupported(arg.Oid) {
-			return moerr.NewNotSupportedNoCtxf("Starlark function argument %d of type %s", i+1, arg.String())
-		}
-	}
-	if !StarlarkTypeSupported(ret.Oid) {
-		return moerr.NewNotSupportedNoCtxf("Starlark function return type %s", ret.String())
-	}
-	return nil
+	return CheckScriptSignature(udf.LanguageStarlark, args, ret)
 }
 
 var starlarkUdfFileOptions = syntax.FileOptions{
@@ -541,19 +492,4 @@ func (op *opStarlarkUdf) eval(params []*vector.Vector, result vector.FunctionRes
 		return struct{}{}, nil
 	})
 	return err
-}
-
-// starlarkUdfTypeCheck accepts (body string, return carrier, args...) when
-// every type after the body has a Starlark mapping. The binder casts the
-// arguments to their declared types before this check.
-func starlarkUdfTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	if len(inputs) < 2 || !inputs[0].Oid.IsMySQLString() {
-		return newCheckResultWithFailure(failedFunctionParametersWrong)
-	}
-	for _, typ := range inputs[1:] {
-		if !StarlarkTypeSupported(typ.Oid) {
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		}
-	}
-	return newCheckResultWithSuccess(0)
 }

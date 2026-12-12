@@ -96,10 +96,10 @@ func TestCheckStarlarkSignature(t *testing.T) {
 	require.Error(t, CheckStarlarkSignature([]types.Type{types.T_decimal64.ToType()}, types.T_int64.ToType()))
 	require.Error(t, CheckStarlarkSignature(nil, types.T_date.ToType()))
 
-	require.True(t, starlarkUdfTypeCheck(nil, []types.Type{types.T_varchar.ToType(), types.T_int32.ToType()}).status == succeedMatched)
-	require.False(t, starlarkUdfTypeCheck(nil, []types.Type{types.T_varchar.ToType()}).status == succeedMatched)
-	require.False(t, starlarkUdfTypeCheck(nil, []types.Type{types.T_int32.ToType(), types.T_int32.ToType()}).status == succeedMatched)
-	require.False(t, starlarkUdfTypeCheck(nil, []types.Type{
+	require.True(t, scriptUdfTypeCheck(StarlarkTypeSupported)(nil, []types.Type{types.T_varchar.ToType(), types.T_int32.ToType()}).status == succeedMatched)
+	require.False(t, scriptUdfTypeCheck(StarlarkTypeSupported)(nil, []types.Type{types.T_varchar.ToType()}).status == succeedMatched)
+	require.False(t, scriptUdfTypeCheck(StarlarkTypeSupported)(nil, []types.Type{types.T_int32.ToType(), types.T_int32.ToType()}).status == succeedMatched)
+	require.False(t, scriptUdfTypeCheck(StarlarkTypeSupported)(nil, []types.Type{
 		types.T_varchar.ToType(), types.T_int32.ToType(), types.T_json.ToType()}).status == succeedMatched)
 }
 

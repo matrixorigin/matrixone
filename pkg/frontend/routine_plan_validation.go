@@ -517,7 +517,7 @@ func validateRoutinePlanDependencyShape(dependency *planpb.RoutinePlanDependency
 		if !udf.IsSHA256Digest(dependency.ArtifactDigest) || !udf.IsSHA256Digest(dependency.EnvironmentDigest) {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine plan dependency integrity is incomplete")
 		}
-	case udf.LanguageSQL, udf.LanguageStarlark:
+	case udf.LanguageSQL, udf.LanguageStarlark, udf.LanguageJq:
 		if dependency.SecurityMode == "" {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine plan dependency has no security mode", dependency.Language)
 		}

@@ -6388,8 +6388,8 @@ func bindFuncExprImplUdf(
 			return nil, err
 		}
 		return expr, nil
-	case string(tree.STARLARK):
-		expr, err := b.bindStarlarkUdf(udf, boundArgs)
+	case string(tree.STARLARK), string(tree.JQ):
+		expr, err := b.bindScriptUdf(udf, boundArgs)
 		if err != nil {
 			return nil, err
 		}
@@ -6679,15 +6679,20 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 	return expr, correlated
 }
 
-// bindStarlarkUdf binds a Starlark function call to the STARLARK_UDF
-// built-in: (catalog body, NULL of the return type, arguments cast to the
+// bindScriptUdf binds a Starlark or jq function call to its built-in
+// (function.ScriptUdfFunctionName): (catalog body, NULL of the return type, arguments cast to the
 // declared types). The revision enters the plan's routine dependencies, so a
 // cached plan is rebuilt after REPLACE or DROP.
-func (b *baseBinder) bindStarlarkUdf(udf *function.Udf, args []*plan.Expr) (*plan.Expr, error) {
+func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.Expr, error) {
 	ctx := b.GetContext()
+	label := function.ScriptLanguageLabel(udf.Language)
+	name, err := function.ScriptUdfFunctionName(udf.Language)
+	if err != nil {
+		return nil, err
+	}
 	routineCall, err := udf.GetRoutineCall()
 	if err != nil {
-		return nil, moerr.NewInvalidInputf(ctx, "Starlark routine is not executable: %v", err)
+		return nil, moerr.NewInvalidInputf(ctx, "%s routine is not executable: %v", label, err)
 	}
 	if b.builder != nil {
 		if err := b.builder.assignRoutineCallsite(routineCall); err != nil {
@@ -6699,7 +6704,7 @@ func (b *baseBinder) bindStarlarkUdf(udf *function.Udf, args []*plan.Expr) (*pla
 	}
 	argTypes := udf.GetArgsType()
 	if len(argTypes) != len(args) {
-		return nil, moerr.NewInvalidInputf(ctx, "Starlark routine expects %d arguments, got %d", len(argTypes), len(args))
+		return nil, moerr.NewInvalidInputf(ctx, "%s routine expects %d arguments, got %d", label, len(argTypes), len(args))
 	}
 	retType := udf.GetRetType()
 	carrier, err := appendCastBeforeExpr(ctx, makePlan2NullConstExprWithType(), makePlan2Type(&retType))
@@ -6716,7 +6721,7 @@ func (b *baseBinder) bindStarlarkUdf(udf *function.Udf, args []*plan.Expr) (*pla
 		}
 		callArgs = append(callArgs, arg)
 	}
-	return BindFuncExprImplByPlanExpr(ctx, function.StarlarkUdfFunctionName, callArgs)
+	return BindFuncExprImplByPlanExpr(ctx, name, callArgs)
 }
 
 func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {

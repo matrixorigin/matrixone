@@ -498,8 +498,8 @@ func (u *Udf) GetRoutineCall() (*plan.RoutineCall, error) {
 }
 
 // getInProcessRoutineCall builds the common catalog envelope for a current
-// SQL or Starlark revision. The binder expands a SQL body and turns a
-// Starlark call into a built-in call, but the exact revision and integrity
+// SQL, Starlark or jq revision. The binder expands a SQL body and turns a
+// script call into a built-in call, but the exact revision and integrity
 // key are retained in the plan dependency so replace/drop cannot silently
 // reuse the old definition.
 func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
@@ -542,8 +542,8 @@ func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
 		MayError:      true,
 		SecurityMode:  "DEFINER",
 		Leakproof:     false,
-		// Starlark carries its fingerprint in the same in-process
-		// implementation record; Language tells the two apart.
+		// Script languages carry their fingerprint in the same in-process
+		// implementation record; Language tells them apart.
 		Implementation: &plan.RoutineCall_Sql{Sql: &plan.SqlRoutineImplementation{
 			DefinitionFingerprint:           []byte(u.DefinitionFingerprint),
 			SemanticDefinitionSchemaVersion: int32(u.SemanticDefinitionSchemaVersion),
@@ -588,12 +588,19 @@ func (u *Udf) GetRetType() types.Type {
 	return types.Types[u.RetType].ToType()
 }
 
+// isInProcess reports whether the routine runs in the CN under the
+// in-process revision contract (SQL, Starlark, jq).
+func (u *Udf) isInProcess() bool {
+	_, ok := udf.InProcessDefinitionSchemaVersion(u.Language)
+	return ok
+}
+
 // LoadPythonTypeContract loads the exact type metadata persisted in the Python
 // routine body. Python execution has one ABI, so an incomplete body is
 // rejected instead of being reinterpreted through the legacy logical-type
 // columns.
 func (u *Udf) LoadPythonTypeContract() error {
-	if u == nil || u.Language == udf.LanguageSQL || u.Language == udf.LanguageStarlark {
+	if u == nil || u.isInProcess() {
 		return nil
 	}
 	if u.Language != udf.LanguagePython {
@@ -616,7 +623,7 @@ func (u *Udf) LoadPythonTypeContract() error {
 // before that decode during lookup, so this second check closes the only point
 // where an argument list and its exact ABI could otherwise diverge.
 func (u *Udf) ValidatePythonTypeContract() error {
-	if u == nil || u.Language == udf.LanguageSQL || u.Language == udf.LanguageStarlark {
+	if u == nil || u.isInProcess() {
 		return nil
 	}
 	if u.Language != udf.LanguagePython {
@@ -643,7 +650,7 @@ func (u *Udf) ValidatePythonTypeContract() error {
 // they still must agree on the logical OID or a damaged catalog row could be
 // selected by overload resolution and dispatched with a different ABI.
 func (u *Udf) ValidatePythonCatalogSignature() error {
-	if u == nil || u.Language == udf.LanguageSQL || u.Language == udf.LanguageStarlark {
+	if u == nil || u.isInProcess() {
 		return nil
 	}
 	if u.Language != udf.LanguagePython {

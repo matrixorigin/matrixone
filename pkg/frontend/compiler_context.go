@@ -1233,7 +1233,7 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 					udf.NamespaceVersion = revision.NamespaceVersion
 				}
 			} else if inProcessRoutineLanguage(udf.Language) {
-				// SQL and Starlark. A Starlark row without a revision keeps
+				// SQL, Starlark and jq. A script row without a revision keeps
 				// Revision 0, which the binder rejects.
 				revision, found, revisionErr := readSQLRevision(queryCtx, bh, functionID, udf.Language, tcc.GetSnapshot())
 				if revisionErr != nil {
@@ -1485,14 +1485,14 @@ type sqlRevisionCatalogRow struct {
 // its legacy row. A non-zero head with a missing or malformed revision is a
 // hard catalog error; it is never synthesized from that row.
 // inProcessRoutineLanguage reports whether language publishes revisions under
-// the in-process contract (SQL and Starlark).
+// the in-process contract (SQL, Starlark and jq).
 func inProcessRoutineLanguage(language string) bool {
 	_, ok := udf.InProcessDefinitionSchemaVersion(language)
 	return ok
 }
 
 // readSQLRevision reads the active revision of a function that uses the
-// in-process revision contract (SQL or Starlark) and checks that it is a
+// in-process revision contract (SQL, Starlark or jq) and checks that it is a
 // revision of language.
 func readSQLRevision(
 	ctx context.Context,
@@ -1505,10 +1505,7 @@ func readSQLRevision(
 	if !ok {
 		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d has no in-process revision contract", language, functionID)
 	}
-	label := "SQL"
-	if language == udf.LanguageStarlark {
-		label = "Starlark"
-	}
+	label := function.ScriptLanguageLabel(language)
 
 	baseTable := "mo_catalog.mo_user_defined_function"
 	revisionTable := "mo_catalog.mo_function_revisions"

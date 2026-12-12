@@ -12808,41 +12808,41 @@ func canonicalPythonInputDescriptor(
 	return inputDescriptor, err
 }
 
-// newStarlarkFunctionBody returns the catalog body of a Starlark CREATE
-// FUNCTION after checking its signature and running its top level once.
-func newStarlarkFunctionBody(ctx context.Context, cf *tree.CreateFunction) (string, error) {
+// newScriptFunctionBody returns the catalog body of a Starlark or jq CREATE
+// FUNCTION after checking its signature and compiling (for Starlark, also
+// running the top level of) its body once.
+func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, language string) (string, error) {
 	argTypes := make([]types.Type, len(cf.Args))
+	argNames := make([]string, len(cf.Args))
 	for i, arg := range cf.Args {
 		decl, ok := arg.(*tree.FunctionArgDecl)
 		if !ok {
-			return "", moerr.NewInvalidInputNoCtxf("Starlark function argument %d has no type", i+1)
+			return "", moerr.NewInvalidInputNoCtxf("%s function argument %d has no type", function.ScriptLanguageLabel(language), i+1)
 		}
 		typ, err := plan2.GetFunctionTypeFromAst(decl.Type)
 		if err != nil {
 			return "", err
 		}
 		argTypes[i] = typ
+		if decl.Name != nil {
+			// jq names are case-sensitive: keep the spelling of the declaration.
+			argNames[i] = decl.Name.ColNameOrigin()
+		}
 	}
 	retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
 	if err != nil {
 		return "", err
 	}
-	if err := function.CheckStarlarkSignature(argTypes, retType); err != nil {
+	if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
 		return "", err
 	}
-	body, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody(cf.Handler, cf.Body))
-	if err != nil {
-		return "", moerr.NewInvalidInputNoCtxf("%v", err)
-	}
-	if err := function.ValidateStarlarkRoutine(ctx, body, len(argTypes)); err != nil {
-		return "", err
-	}
-	return body, nil
+	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes)
 }
 
 func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.CreateFunction) (err error) {
 	isPython := strings.EqualFold(cf.Language, string(tree.PYTHON))
-	isStarlark := strings.EqualFold(cf.Language, string(tree.STARLARK))
+	scriptLanguage := strings.ToLower(cf.Language)
+	isScript := function.IsScriptLanguage(scriptLanguage)
 	var retTypeStr string
 	var dbName string
 	var dbExists bool
@@ -12939,11 +12939,12 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 
 	sqlMode := sessionSQLModeForParser(ses)
 	var body string
-	if isStarlark {
+	if isScript {
 		// Check the whole definition before the catalog transaction: the
-		// types must map to Starlark, and the body must run and define a
-		// handler that takes every argument. A failed CREATE writes nothing.
-		body, err = newStarlarkFunctionBody(execCtx.reqCtx, cf)
+		// types must map to the language, and the body must compile (a
+		// Starlark body must also run and define a handler that takes every
+		// argument). A failed CREATE writes nothing.
+		body, err = newScriptFunctionBody(execCtx.reqCtx, cf, scriptLanguage)
 		if err != nil {
 			return err
 		}
@@ -13384,10 +13385,10 @@ func persistUserDefinedFunction(
 		if err != nil {
 			return err
 		}
-		if !revisionCatalogReady && strings.EqualFold(definition.lang, string(tree.STARLARK)) {
+		if !revisionCatalogReady && function.IsScriptLanguage(strings.ToLower(definition.lang)) {
 			// Only SQL keeps a revision-less legacy path. A Starlark function
 			// runs from its revision, so it needs the revision catalog.
-			return moerr.NewNotSupportedNoCtx("Starlark functions before the function revision catalog upgrade")
+			return moerr.NewNotSupportedNoCtxf("%s functions before the function revision catalog upgrade", definition.lang)
 		}
 	}
 	if functionID != nil {

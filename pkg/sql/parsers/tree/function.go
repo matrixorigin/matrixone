@@ -168,6 +168,7 @@ const (
 	SQL      FunctionLanguage = "sql"
 	PYTHON   FunctionLanguage = "python"
 	STARLARK FunctionLanguage = "starlark"
+	JQ       FunctionLanguage = "jq"
 )
 
 type CreateFunction struct {
@@ -219,6 +220,17 @@ func (node *CreateFunction) Valid() error {
 	case string(STARLARK):
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("Starlark functions take an inline body; IMPORT is not supported")
+		}
+		if node.Mode != "" || node.NullPolicy != "" {
+			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
+		}
+		return nil
+	case string(JQ):
+		if node.Import {
+			return moerr.NewInvalidInputNoCtx("jq functions take an inline body; IMPORT is not supported")
+		}
+		if node.Handler != "" {
+			return moerr.NewInvalidInputNoCtx("jq functions take no HANDLER")
 		}
 		if node.Mode != "" || node.NullPolicy != "" {
 			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")

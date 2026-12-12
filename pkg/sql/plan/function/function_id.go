@@ -991,8 +991,10 @@ const (
 
 	MO_LOGTAIL_APPLIED_TIME = 659
 	// STARLARK_UDF evaluates a CREATE FUNCTION ... LANGUAGE starlark call.
-	STARLARK_UDF        = 660
-	FUNCTION_END_NUMBER = 661
+	STARLARK_UDF = 660
+	// JQ_UDF evaluates a CREATE FUNCTION ... LANGUAGE jq call.
+	JQ_UDF              = 661
+	FUNCTION_END_NUMBER = 662
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1672,6 +1674,8 @@ var functionIdRegister = map[string]int32{
 	"try_starlark": TRY_STARLARK,
 	// Bound only from a Starlark function call; see StarlarkUdfFunctionName.
 	StarlarkUdfFunctionName: STARLARK_UDF,
+	// Bound only from a jq function call; see JqUdfFunctionName.
+	JqUdfFunctionName: JQ_UDF,
 
 	// llm function
 	"llm_chat":      LLM_CHAT,

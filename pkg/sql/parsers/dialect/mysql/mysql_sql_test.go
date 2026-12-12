@@ -231,6 +231,32 @@ func TestStarlarkFunctionLanguage(t *testing.T) {
 	require.Error(t, other.(*tree.CreateFunction).Valid())
 }
 
+func TestJqFunctionLanguage(t *testing.T) {
+	for _, lang := range []string{"jq", "'jq'", "JQ", "'Jq'"} {
+		stmt, err := ParseOne(context.Background(),
+			"create function jf (doc json, k varchar(10)) returns json language "+lang+" as '.[$k]'", 1)
+		require.NoError(t, err, lang)
+		create := stmt.(*tree.CreateFunction)
+		require.NoError(t, create.Valid(), lang)
+		require.Equal(t, "jq", create.Language, lang)
+		require.Equal(t,
+			"create function jf (doc json, k varchar(10)) returns json language jq as '.[$k]'",
+			tree.String(stmt, dialect.MYSQL))
+		stmt.Free()
+	}
+
+	for _, bad := range []string{
+		"create function jf (x int) returns int language jq as '.' handler 'main'",
+		"create function jf (x int) returns int language jq import 'lib.jq'",
+		"create function jf (x int) returns int language jq as '.' mode vector",
+	} {
+		stmt, err := ParseOne(context.Background(), bad, 1)
+		require.NoError(t, err, bad)
+		require.Error(t, stmt.(*tree.CreateFunction).Valid(), bad)
+		stmt.Free()
+	}
+}
+
 func TestPythonOptionKeywordsPreserveBareIdentifiers(t *testing.T) {
 	for _, name := range []string{"CaLLeD", "InPuT", "ScaLaR", "VecToR"} {
 		wantName := strings.ToLower(name)

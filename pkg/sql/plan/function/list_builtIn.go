@@ -2875,7 +2875,7 @@ var supportedStringBuiltIns = []FuncNew{
 		functionId: STARLARK_UDF,
 		class:      plan.Function_INTERNAL,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    starlarkUdfTypeCheck,
+		checkFn:    scriptUdfTypeCheck(StarlarkTypeSupported),
 		Overloads: []overload{
 			{
 				overloadId: 0,
@@ -2885,6 +2885,26 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newOpStarlarkUdf().eval
+				},
+			},
+		},
+	},
+
+	// function `__mo_jq_udf`: a CREATE FUNCTION ... LANGUAGE jq call
+	{
+		functionId: JQ_UDF,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    scriptUdfTypeCheck(JqTypeSupported),
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				volatile:   true,
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[1]
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpJqUdf().eval
 				},
 			},
 		},

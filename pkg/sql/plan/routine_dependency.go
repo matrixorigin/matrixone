@@ -90,7 +90,7 @@ func (builder *QueryBuilder) recordRoutinePlanDependency(call *planpb.RoutineCal
 		dependency.ArtifactDigest = python.ArtifactDigest
 		dependency.EnvironmentDigest = python.EnvironmentDigest
 	} else if sql := call.GetSql(); sql != nil {
-		// SQL and Starlark use the same dependency envelope. The implementation digest is
+		// SQL and script languages use the same dependency envelope. The implementation digest is
 		// stored as the canonical hexadecimal SHA-256 string so cache
 		// validation has the same representation across languages.
 		dependency.DefinitionFingerprint = string(sql.DefinitionFingerprint)

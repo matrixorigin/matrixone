@@ -849,14 +849,32 @@ func TestPersistSQLReplacePublishesNextImmutableRevision(t *testing.T) {
 
 // A Starlark function publishes revisions under the same in-process contract
 // as SQL, with its own fingerprint; the language must match on both sides.
-func TestReadSQLRevisionReadsStarlarkRevisions(t *testing.T) {
+func TestReadSQLRevisionReadsScriptRevisions(t *testing.T) {
+	starlarkBody, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
+	require.NoError(t, err)
+	jqBody, err := function.EncodeJqRoutineBody(function.NewJqRoutineBody(". + 1", []string{"value"}))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		language, label, body string
+		other                 string
+	}{
+		{udf.LanguageStarlark, "Starlark", starlarkBody, udf.LanguageJq},
+		{udf.LanguageJq, "jq", jqBody, udf.LanguageStarlark},
+	} {
+		t.Run(tc.language, func(t *testing.T) {
+			testReadScriptRevision(t, tc.language, tc.label, tc.body, tc.other)
+		})
+	}
+}
+
+func testReadScriptRevision(t *testing.T, language, label, body, otherLanguage string) {
 	const functionID = int64(94)
 	const args = `[{"name":"value","type":"bigint"}]`
 	const argTypes = `["bigint"]`
 	const retType = "bigint"
-	body, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
-	require.NoError(t, err)
-	fingerprint, err := function.StarlarkRoutineFingerprint(body, argTypes, retType)
+	schemaVersion, ok := udf.InProcessDefinitionSchemaVersion(language)
+	require.True(t, ok)
+	fingerprint, err := function.InProcessRoutineFingerprint(language, body, argTypes, retType)
 	require.NoError(t, err)
 	sqlFingerprint, err := function.SQLRoutineFingerprint(body, argTypes, retType)
 	require.NoError(t, err)
@@ -884,7 +902,7 @@ func TestReadSQLRevisionReadsStarlarkRevisions(t *testing.T) {
 			}
 			revision.AddColumn(column)
 		}
-		revision.AddRow([]interface{}{int64(1), args, argTypes, body, retType, language, int64(udf.StarlarkDefinitionSchemaVersion), candidateFingerprint, "VOLATILE", udf.NullCallHandler, "DEFINER"})
+		revision.AddRow([]interface{}{int64(1), args, argTypes, body, retType, language, int64(schemaVersion), candidateFingerprint, "VOLATILE", udf.NullCallHandler, "DEFINER"})
 		bh := &backgroundExecTest{}
 		bh.init()
 		bh.sql2result[baseSQL] = base
@@ -892,27 +910,29 @@ func TestReadSQLRevisionReadsStarlarkRevisions(t *testing.T) {
 		return bh
 	}
 
-	got, found, err := readSQLRevision(context.Background(), setup(udf.LanguageStarlark, fingerprint), functionID, udf.LanguageStarlark, nil)
+	got, found, err := readSQLRevision(context.Background(), setup(language, fingerprint), functionID, language, nil)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, body, got.Body)
-	require.Equal(t, udf.LanguageStarlark, got.Language)
+	require.Equal(t, language, got.Language)
 	require.Equal(t, fingerprint, got.DefinitionFingerprint)
 
-	// A SQL fingerprint does not authenticate a Starlark body.
-	_, found, err = readSQLRevision(context.Background(), setup(udf.LanguageStarlark, sqlFingerprint), functionID, udf.LanguageStarlark, nil)
-	require.ErrorContains(t, err, "Starlark function 94 revision fingerprint mismatch")
+	// A SQL fingerprint does not authenticate a script body.
+	_, found, err = readSQLRevision(context.Background(), setup(language, sqlFingerprint), functionID, language, nil)
+	require.ErrorContains(t, err, label+" function 94 revision fingerprint mismatch")
 	require.False(t, found)
 
-	// A revision of one language never serves an identity of the other.
-	_, found, err = readSQLRevision(context.Background(), setup(udf.LanguageStarlark, fingerprint), functionID, udf.LanguageSQL, nil)
-	require.ErrorContains(t, err, "revision contract is not supported")
-	require.False(t, found)
-	_, found, err = readSQLRevision(context.Background(), setup(udf.LanguageSQL, fingerprint), functionID, udf.LanguageStarlark, nil)
-	require.ErrorContains(t, err, "revision contract is not supported")
-	require.False(t, found)
+	// A revision of one language never serves an identity of another.
+	for _, other := range []string{udf.LanguageSQL, otherLanguage} {
+		_, found, err = readSQLRevision(context.Background(), setup(language, fingerprint), functionID, other, nil)
+		require.ErrorContains(t, err, "revision contract is not supported", other)
+		require.False(t, found)
+		_, found, err = readSQLRevision(context.Background(), setup(other, fingerprint), functionID, language, nil)
+		require.ErrorContains(t, err, "revision contract is not supported", other)
+		require.False(t, found)
+	}
 
-	_, _, err = readSQLRevision(context.Background(), setup(udf.LanguageStarlark, fingerprint), functionID, udf.LanguagePython, nil)
+	_, _, err = readSQLRevision(context.Background(), setup(language, fingerprint), functionID, udf.LanguagePython, nil)
 	require.ErrorContains(t, err, "no in-process revision contract")
 }
 
@@ -1312,7 +1332,7 @@ const restoredHeadPageFixtureQuery = `with head_page as (
 			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
 			signature_fingerprint, language, security_type
 		from mo_catalog.mo_user_defined_function
-		where lower(language) in ("python", "sql", "starlark") order by function_id limit 128)
+		where lower(language) in ("python", "sql", "starlark", "jq") order by function_id limit 128)
 		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
 		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),
 		f.canonical_input_descriptor, f.return_descriptor,
