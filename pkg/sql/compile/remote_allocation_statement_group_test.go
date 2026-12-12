@@ -833,8 +833,9 @@ func TestRemoteAllocationStatementLateFailurePreservesNativeErrorAndBoardOwner(t
 	second, _, err := acquireRemoteAllocationStatementParticipant(key, board, 3, nil)
 	require.NoError(t, err)
 	native := moerr.NewOutOfRangeNoCtx("int8", "1000")
-	first.recordFailure(native)
-	_, _ = first.finish(native)
+	cause := moerr.JoinWithCleanup(native, errors.New("spill unlink failed"))
+	first.recordFailure(cause)
+	_, _ = first.finish(cause)
 	assertLate := func(board *message.MessageBoard, wantOwned bool) {
 		p, owns, got := acquireRemoteAllocationStatementParticipant(key, board, 3, nil)
 		require.Nil(t, p)
@@ -843,6 +844,7 @@ func TestRemoteAllocationStatementLateFailurePreservesNativeErrorAndBoardOwner(t
 		require.ErrorAs(t, got, &wire)
 		require.Equal(t, native.MySQLCode(), wire.MySQLCode())
 		require.Equal(t, native.SqlState(), wire.SqlState())
+		require.EqualError(t, wire, cause.Error())
 		require.False(t, errors.Is(got, mpool.ErrAllocationAccountInvariant))
 	}
 	assertLate(board, true) // The active sibling retains the shared board.
@@ -862,6 +864,13 @@ func TestRemoteAllocationStatementLateFailurePreservesNativeErrorAndBoardOwner(t
 }
 
 func TestRemoteAllocationStatementErrorSnapshotIsBounded(t *testing.T) {
+	primary := context.Canceled
+	cleanup := moerr.NewOutOfRangeNoCtx("int8", "1000")
+	cause := moerr.JoinWithCleanup(primary, cleanup)
+	snapshot := snapshotRemoteStatementError(cause)
+	require.True(t, moerr.IsMoErrCode(snapshot, moerr.ErrContextCanceled))
+	require.EqualError(t, snapshot, cause.Error())
+
 	native := moerr.NewInternalErrorNoCtx(strings.Repeat("x", 8192))
 	got := snapshotRemoteStatementError(errors.Join(native, context.Canceled))
 	require.NotSame(t, native, got)

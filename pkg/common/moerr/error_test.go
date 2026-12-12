@@ -318,6 +318,24 @@ func TestInvalidBitwiseOperandsSizeMySQLError(t *testing.T) {
 	}
 }
 
+func TestJoinWithCleanup(t *testing.T) {
+	primary := NewTxnNeedRetryNoCtx()
+	cleanup := NewDeadLockDetectedNoCtx()
+	require.NoError(t, JoinWithCleanup(nil, nil))
+	require.Same(t, primary, JoinWithCleanup(primary, nil))
+	require.Same(t, cleanup, JoinWithCleanup(nil, cleanup))
+	both := JoinWithCleanup(primary, cleanup)
+	require.ErrorIs(t, both, primary)
+	require.ErrorIs(t, both, cleanup)
+	require.True(t, MustRollbackTxn(both))
+	require.True(t, IsMoErrCode(both, ErrTxnNeedRetry))
+	require.False(t, IsMoErrCode(both, ErrDeadLockDetected))
+	code, ok := GetMoErrCode(JoinWithCleanup(both, cleanup))
+	require.True(t, ok)
+	require.Equal(t, primary.ErrorCode(), code)
+	require.False(t, IsMoErrCode(JoinWithCleanup(io.EOF, primary), ErrTxnNeedRetry))
+}
+
 func TestIsMoErrCode(t *testing.T) {
 	err := NewDivByZero(context.TODO())
 	require.True(t, IsMoErrCode(err, ErrDivByZero))

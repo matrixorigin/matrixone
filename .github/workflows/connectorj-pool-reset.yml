@@ -39,4 +39,8 @@ jobs:
           java-version: '17'
 
       - name: Build prerequisites and run real Connector/J pool regression
-        run: make test-connectorj-pool-reset-e2e-local
+        env:
+          MVN: mvn
+        run: |
+          mvn --version
+          make test-connectorj-pool-reset-e2e-local

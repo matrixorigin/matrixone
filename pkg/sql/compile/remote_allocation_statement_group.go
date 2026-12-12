@@ -189,10 +189,22 @@ type remoteAllocationStatementTerminal struct {
 // resources. The existing generation capacity also bounds diagnostic retention.
 func snapshotRemoteStatementError(cause error) *moerr.Error {
 	var native *moerr.Error
-	if !errors.As(process.UnwrapPipelineFailure(cause), &native) {
-		native = moerr.ConvertGoError(context.Background(), cause).(*moerr.Error)
+	cause = process.UnwrapPipelineFailure(cause)
+	primary := cause
+	for {
+		next, cleanup := moerr.SplitCleanup(primary)
+		if cleanup == nil {
+			break
+		}
+		primary = next
 	}
-	message := native.Error()
+	message := cause.Error()
+	if !errors.As(primary, &native) {
+		native = moerr.ConvertGoError(context.Background(), primary).(*moerr.Error)
+		if _, cleanup := moerr.SplitCleanup(cause); cleanup == nil {
+			message = native.Error()
+		}
+	}
 	const messageLimit = 4096
 	if len(message) > messageLimit {
 		message = message[:messageLimit]
