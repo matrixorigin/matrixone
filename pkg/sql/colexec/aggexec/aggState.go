@@ -20,7 +20,6 @@ import (
 	"fmt"
 	io "io"
 	"math"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -2672,7 +2671,6 @@ func (ag *aggState) size() int64 {
 	}
 	// Each slot owns its state: merges move a state out of the source slot or
 	// union into the target's, so no state is counted twice.
-	size += int64(cap(ag.mobs)) * int64(unsafe.Sizeof(MarshalerUnmarshaler(nil)))
 	for _, mob := range ag.mobs {
 		if sized, ok := mob.(interface{ Size() int64 }); ok {
 			size += sized.Size()
