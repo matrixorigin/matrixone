@@ -7212,14 +7212,28 @@ func sleepSeconds(proc *process.Process, sec float64) (uint8, error) {
 	}
 
 	sleepNano := time.Nanosecond * time.Duration(sec*1e9)
-	select {
-	case <-time.After(sleepNano):
-		return 0, nil
-	case <-proc.GetSessionInfo().SleepInterrupt:
-		return 1, proc.Ctx.Err()
-	case <-proc.Ctx.Done():
-		return 0, proc.Ctx.Err()
+	timer := time.NewTimer(sleepNano)
+	defer timer.Stop()
+	var wake <-chan struct{}
+	var end func()
+	if begin := proc.GetSessionInfo().BeginSleep; begin != nil {
+		wake, end = begin()
 	}
+	var interrupted uint8
+	select {
+	case <-timer.C:
+	case <-wake:
+		interrupted = 1
+	case <-proc.Ctx.Done():
+	}
+	if end != nil {
+		end()
+		// A kill serialized just before unregistering wins a timer tie.
+		if len(wake) != 0 {
+			interrupted = 1
+		}
+	}
+	return interrupted, proc.Ctx.Err()
 }
 
 func Sleep[T uint64 | float64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

@@ -66,7 +66,7 @@ func isStandaloneSleep(stmt tree.Statement) bool {
 			return false
 		}
 	}
-	fn, ok := clause.Exprs[0].Expr.(*tree.FuncExpr)
+	fn, ok := unwrapSleepParens(clause.Exprs[0].Expr).(*tree.FuncExpr)
 	if !ok || len(fn.Exprs) != 1 {
 		return false
 	}
@@ -74,25 +74,40 @@ func isStandaloneSleep(stmt tree.Statement) bool {
 	if !ok || name.NumParts != 1 || !strings.EqualFold(name.ColName(), "sleep") {
 		return false
 	}
-	switch fn.Exprs[0].(type) {
+	switch unwrapSleepParens(fn.Exprs[0]).(type) {
 	case *tree.NumVal, *tree.ParamExpr:
 		return true
 	}
 	return false
 }
 
-// Register before publishing execution, and keep the channel unique to this
-// statement. A concurrent kill holding a stale snapshot cannot wake its successor.
+func unwrapSleepParens(expr tree.Expr) tree.Expr {
+	for {
+		p, ok := expr.(*tree.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.Expr
+	}
+}
+
+// Eligibility is known before admission. Only the function evaluating SLEEP
+// can tell when it is safe to wake it instead of cancelling the request.
 func (rt *Routine) armSleep(info *process.SessionInfo) func() {
+	info.BeginSleep = rt.beginSleep
+	return func() { info.BeginSleep = nil }
+}
+
+func (rt *Routine) beginSleep() (<-chan struct{}, func()) {
 	wakeup := make(chan struct{}, 1)
-	info.SleepInterrupt = wakeup
 	rt.mu.Lock()
 	rt.sleepInterrupt = wakeup
 	rt.mu.Unlock()
-	return func() {
+	return wakeup, func() {
 		rt.mu.Lock()
-		rt.sleepInterrupt = nil
+		if rt.sleepInterrupt == wakeup {
+			rt.sleepInterrupt = nil
+		}
 		rt.mu.Unlock()
-		info.SleepInterrupt = nil
 	}
 }

@@ -25,12 +25,16 @@ import (
 func TestSleepInterrupt(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	wake := make(chan struct{}, 1)
-	proc.GetSessionInfo().SleepInterrupt = wake
+	ended := false
+	proc.GetSessionInfo().BeginSleep = func() (<-chan struct{}, func()) {
+		return wake, func() { ended = true }
+	}
 	wake <- struct{}{}
 	value, err := sleepSeconds(proc, 3600)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, value)
-	proc.GetSessionInfo().SleepInterrupt = nil
+	require.True(t, ended)
+	proc.GetSessionInfo().BeginSleep = nil
 	value, err = sleepSeconds(proc, 0)
 	require.NoError(t, err)
 	require.Zero(t, value)

@@ -156,7 +156,7 @@ func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	switch statement := execCtx.stmt.(type) {
 	case *tree.Select:
 		// Binary/text EXECUTE resolves its underlying statement during compile.
-		if isStandaloneSleep(statement) && execCtx.proc.GetSessionInfo().SleepInterrupt == nil {
+		if isStandaloneSleep(statement) && execCtx.proc.GetSessionInfo().BeginSleep == nil {
 			if rt := ses.getRoutine(); rt != nil {
 				defer rt.armSleep(execCtx.proc.GetSessionInfo())()
 			}

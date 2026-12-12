@@ -121,8 +121,9 @@ type CurrentRoleContext struct {
 }
 
 type SessionInfo struct {
-	// SleepInterrupt is a statement-local wakeup for SELECT SLEEP on the coordinator.
-	SleepInterrupt      <-chan struct{}
+	// BeginSleep registers a wake-only KILL QUERY target for the duration
+	// of a standalone SLEEP wait. Other statements leave this nil.
+	BeginSleep          func() (wakeup <-chan struct{}, end func())
 	CurrentRoleContext  CurrentRoleContext
 	Account             string
 	User                string

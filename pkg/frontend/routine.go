@@ -491,13 +491,14 @@ func (rt *Routine) killQuery(killMyself bool, statementId string) {
 	if !killMyself {
 		rt.mu.Lock()
 		interrupt, cancel := rt.sleepInterrupt, rt.cancelRequestFunc
-		rt.mu.Unlock()
 		if interrupt != nil {
 			select {
 			case interrupt <- struct{}{}:
 			default: // repeated kill of this statement
 			}
-		} else if cancel != nil {
+		}
+		rt.mu.Unlock()
+		if interrupt == nil && cancel != nil {
 			cancel()
 		}
 		//2.update execute state

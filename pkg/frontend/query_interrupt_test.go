@@ -61,6 +61,9 @@ func TestQueryInterruptionPacket(t *testing.T) {
 
 func TestStandaloneSleep(t *testing.T) {
 	for sql, want := range map[string]bool{
+		"select (sleep(5))":                  true,
+		"select ((sleep((?))))":              true,
+		"select (sleep(5)+1)":                false,
 		"SELECT SLEEP(5)":                    true,
 		"select SlEeP(0.1) as pause":         true,
 		"select sleep(?)":                    true,
@@ -89,16 +92,18 @@ func TestStandaloneSleepKillScope(t *testing.T) {
 	info := &process.SessionInfo{}
 	func() {
 		defer rt.armSleep(info)()
+		wake, end := info.BeginSleep()
+		defer end()
 		rt.killQuery(false, "")
 		rt.killQuery(false, "")
 		select {
-		case <-info.SleepInterrupt:
+		case <-wake:
 		default:
 			t.Fatal("KILL QUERY did not wake SLEEP")
 		}
 		require.NoError(t, ctx.Err())
 	}()
-	require.Nil(t, info.SleepInterrupt)
+	require.Nil(t, info.BeginSleep)
 	rt.killQuery(false, "")
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }
