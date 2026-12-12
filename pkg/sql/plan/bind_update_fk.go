@@ -209,38 +209,52 @@ func (builder *QueryBuilder) updateMayDependOnForeignKeys(
 			continue
 		}
 
-		parentColIDToName := make(map[uint64]string, len(tableDef.Cols))
-		for _, col := range tableDef.Cols {
-			parentColIDToName[col.ColId] = col.Name
+		dependent, err := builder.changesReferencedKey(bindCtx, tableDef, func(name string) bool {
+			_, ok := newColName2Idx[alias+"."+name]
+			return ok
+		})
+		if err != nil || dependent {
+			return dependent, err
 		}
-		visited := make(map[uint64]struct{}, len(tableDef.RefChildTbls))
-		for _, childTableID := range tableDef.RefChildTbls {
-			if childTableID == 0 {
-				childTableID = tableDef.TblId
-			}
-			if _, ok := visited[childTableID]; ok {
+	}
+	return false, nil
+}
+
+// Resolve references at the statement snapshot. A child referencing the PK
+// does not constrain unrelated secondary unique keys. Unknown parent column
+// IDs are conservatively treated as affected.
+func (builder *QueryBuilder) changesReferencedKey(bindCtx *BindContext, tableDef *plan.TableDef, changed func(string) bool) (bool, error) {
+	parentColIDToName := make(map[uint64]string, len(tableDef.Cols))
+	for _, col := range tableDef.Cols {
+		parentColIDToName[col.ColId] = col.Name
+	}
+	visited := make(map[uint64]struct{}, len(tableDef.RefChildTbls))
+	for _, childTableID := range tableDef.RefChildTbls {
+		if childTableID == 0 {
+			childTableID = tableDef.TblId
+		}
+		if _, ok := visited[childTableID]; ok {
+			continue
+		}
+		visited[childTableID] = struct{}{}
+
+		_, childTableDef, err := builder.compCtx.ResolveById(childTableID, bindCtx.snapshot)
+		if err != nil {
+			return false, err
+		}
+		if childTableDef == nil {
+			return false, moerr.NewInternalErrorf(
+				builder.GetContext(), "foreign-key child table %d not found", childTableID)
+		}
+		for _, fk := range childTableDef.Fkeys {
+			referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
+				(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
+			if !referencesCurrentTable {
 				continue
 			}
-			visited[childTableID] = struct{}{}
-
-			_, childTableDef, err := builder.compCtx.ResolveById(childTableID, bindCtx.snapshot)
-			if err != nil {
-				return false, err
-			}
-			if childTableDef == nil {
-				return false, moerr.NewInternalErrorf(
-					builder.GetContext(), "foreign-key child table %d not found", childTableID)
-			}
-			for _, fk := range childTableDef.Fkeys {
-				referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
-					(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
-				if !referencesCurrentTable {
-					continue
-				}
-				for _, parentColID := range fk.ForeignCols {
-					if _, ok := newColName2Idx[alias+"."+parentColIDToName[parentColID]]; ok {
-						return true, nil
-					}
+			for _, parentColID := range fk.ForeignCols {
+				if name, ok := parentColIDToName[parentColID]; !ok || changed(name) {
+					return true, nil
 				}
 			}
 		}

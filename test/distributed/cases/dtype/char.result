@@ -459,3 +459,6 @@ select * from t1;
 a    b
 abc    apple
 ab    apple
+select cast('4' as char(4)) + cast('4' as char(4)) as char_sum, concat(cast('4' as char(4)), cast('4' as char(4))) as char_concat;
+➤ char_sum[8,54,0]  ¦  char_concat[12,-1,0]  𝄀
+8.0  ¦  44

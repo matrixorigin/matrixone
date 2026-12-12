@@ -370,7 +370,7 @@ func TestPreInsertCallRejectsZeroTemporalExpressionsInStrictNoZeroDateMode(t *te
 
 			_, err := pre.Call(proc)
 			require.Error(t, err)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValueForField))
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue))
 
 			pre.Free(proc, false, err)
 			child.Free(proc, false, nil)

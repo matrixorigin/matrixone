@@ -957,6 +957,9 @@ func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte, publishInse
 			envelope.CompletedAllocationGroups,
 		)
 	}
+	if publishInsertID && sender.statementProc != nil && envelope.WrittenInsertIDs != nil {
+		sender.statementProc.PublishWrittenInsertIDs(*envelope.WrittenInsertIDs)
+	}
 	if publishInsertID && sender.statementProc != nil && envelope.FirstGeneratedInsertID != 0 {
 		sender.statementProc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: envelope.FirstGeneratedInsertID})
 	}

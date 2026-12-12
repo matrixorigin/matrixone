@@ -949,10 +949,16 @@ func doSetVar(
 				if err = doCheckRole(execCtx.reqCtx, ses); err != nil {
 					return err
 				}
+				if err = unsupportedReadOnlyVariableSetting(ses, execCtx, name, value); err != nil {
+					return err
+				}
 				if err = ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
 					return err
 				}
 			} else {
+				if err = unsupportedReadOnlyVariableSetting(ses, execCtx, name, value); err != nil {
+					return err
+				}
 				if strings.ToLower(name) == "autocommit" {
 					if oldValueRaw, err = ses.GetSessionSysVar("autocommit"); err != nil {
 						return err
@@ -1937,6 +1943,19 @@ func doPrepareStringInSession(owner *Session, executionSes FeSession, execCtx *E
 	rewritten, innerStmt, remapDb, paramCount, err := prepareStringStatement(execCtx, owner, st.Sql, sqlMode)
 	if err != nil {
 		return nil, err
+	}
+	// Reuse the normal parsed and remapped inner statement. MySQL rejects a
+	// write at PREPARE time while a READ ONLY transaction is active, as well
+	// as at EXECUTE time for statements prepared before the transaction.
+	if executionSes == owner {
+		previousRemapDb := execCtx.remapDb
+		execCtx.remapDb = remapDb
+		err = checkReadOnlyTransaction(owner, execCtx, execCtx.input, innerStmt)
+		execCtx.remapDb = previousRemapDb
+		if err != nil {
+			innerStmt.Free()
+			return nil, err
+		}
 	}
 	// buildPrepare only understands PrepareStmt and otherwise reparses the
 	// original PrepareString text. Pass the already rewritten/remapped AST so
@@ -5206,6 +5225,14 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			drop table test1;    <- has active transaction, error
 			                     <- has active transaction
 		*/
+		// Reject a client write before any statement transaction handling. In
+		// particular, rejection must not commit an implicit-commit DDL or roll
+		// back the existing read-only transaction.
+		if err = checkReadOnlyTransaction(ses, execCtx, currentInput, stmt); err != nil {
+			logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
+			return err
+		}
+
 		if ses.GetTxnHandler().InActiveTxn() {
 			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, stmt)
 			if err != nil {

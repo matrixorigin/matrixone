@@ -135,13 +135,13 @@ i varchar(10) not null default '0',
 j varchar(10) not null default '0',
 primary key (a));
 insert into t1 (a) values ('2'),('4'),('6'),('8'),('10'),('12'),('14'),('16'),('18'),('20'),('22'),('24'),('26'),('23');
-update t1 set a=a+'101';
+update t1 set a=concat(a,'101');
 select a,b from t1;
 update t1 set a='127' where a='25';
 select a,b from t1;
-update t1 set a=a+'a' where 1 > 2;
+update t1 set a=concat(a,'a') where 1 > 2;
 select a,b from t1;
-update t1 set a=a+a where 3 > 2;
+update t1 set a=concat(a,a) where 3 > 2;
 select a,b from t1;
 drop table t1;
 create table t1 (a varchar(10) primary key, b varchar(32));
@@ -191,3 +191,11 @@ drop table t1;
 create table t1 (a varchar(10));
 insert into t1 values("");
 select * from t1 where a='1';
+
+-- String addition is numeric; CONCAT retains the text operation.
+select '4' + '4' as integer_strings, '1.5' + '2.5' as decimal_strings, 4 + 4 as integer_control, 1.5 + 2.5 as decimal_control, concat('4','4') as concat_control;
+drop table if exists string_addition_control;
+create table string_addition_control (id int primary key, a varchar(10), b varchar(10));
+insert into string_addition_control values (1,'4','4'), (2,'1.5','2.5'), (3,null,'4');
+select id, a + b as string_sum from string_addition_control order by id;
+drop table string_addition_control;

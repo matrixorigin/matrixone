@@ -630,7 +630,7 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into pk_nn values(3,1),(1,2),(3,null) on duplicate key update v=v+1")
 			require.Equal(t, []string{"1|2", "3|2"}, rows(t, "select * from pk_nn order by id"))
 			_, late := conn.ExecContext(ctx, "insert into pk_nn values(8,1),(9,null) on duplicate key update v=v+1")
-			constraintError(t, late, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "v")
+			constraintError(t, late, moerr.ER_BAD_NULL_ERROR, "Column 'v' cannot be null")
 			require.Equal(t, []string{"1|2", "3|2"}, rows(t, "select * from pk_nn order by id"))
 
 			exec(t, "create table declared_nn (id int primary key,u int unique,v int not null)")
@@ -1130,6 +1130,14 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "commit")
 			require.Equal(t, wantWriter, rowsFrom(t, reader, base))
 			require.Equal(t, wantWriter, rowsFrom(t, reader, index))
+
+			exec(t, "create table direct_child_pk(id int primary key,parent_id int,foreign key(parent_id) references direct_key(id))")
+			exec(t, "insert into direct_child_pk values (1,1)")
+			affected(t, 3, upsert, 1, 21, 6, 6, 20, 7)
+			rotated := []string{"1|21|6", "2|10|3", "4|40|4", "5|50|5", "6|20|7"}
+			require.Equal(t, rotated, rowsFrom(t, reader, base))
+			require.Equal(t, rotated, rowsFrom(t, reader, index))
+			require.Equal(t, []string{"1|1"}, rowsFrom(t, reader, "select * from direct_child_pk"))
 
 			for _, action := range []string{"restrict", "cascade"} {
 				t.Run("referenced_"+action, func(t *testing.T) {

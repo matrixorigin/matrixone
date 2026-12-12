@@ -3675,7 +3675,7 @@ func TestRemoteTerminalPublishesFirstGeneratedInsertID(t *testing.T) {
 		{name: "successful", id: 30, want: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			receiver := messageReceiverOnServer{firstGeneratedInsertID: tc.id, maxMessageSize: 4096}
+			receiver := messageReceiverOnServer{firstGeneratedInsertID: tc.id, writtenInsertIDs: process.WrittenInsertIDs{Inserted: tc.id}, maxMessageSize: 4096}
 			terminal := &pipeline.Message{Sid: pipeline.Status_MessageEnd}
 			if tc.fail {
 				terminal.SetMoError(ctx, moerr.NewInternalErrorNoCtx("remote insert failed"))
@@ -3694,6 +3694,11 @@ func TestRemoteTerminalPublishesFirstGeneratedInsertID(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.True(t, end)
+			}
+			if tc.fail || tc.id == 0 {
+				require.Zero(t, proc.GetWrittenInsertIDs())
+			} else {
+				require.Equal(t, tc.id, proc.GetWrittenInsertIDs().Inserted)
 			}
 			require.Equal(t, tc.want, proc.GetStatementFirstGeneratedID())
 			require.Equal(t, uint64(50), proc.GetStatementLastInsertID())

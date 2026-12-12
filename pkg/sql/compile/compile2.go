@@ -218,6 +218,16 @@ func triggerStatementPlanCompiledFault(ctx context.Context, queryPlan *plan.Plan
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	var txnOperator = c.proc.GetTxnOperator()
+	// Ordinary INSERT never discards a generated ID. Avoid tracking its
+	// input vectors and scanning its final batches for conflict outcomes.
+	switch stmt := c.stmt.(type) {
+	case *tree.Insert:
+		c.proc.SetTrackConflictIDs(len(stmt.OnDuplicateUpdate) != 0)
+	case *tree.Replace, *tree.Execute, nil:
+		c.proc.SetTrackConflictIDs(true)
+	default:
+		c.proc.SetTrackConflictIDs(false)
+	}
 	if g := c.publishedView; g != nil {
 		if !g.ready || g.started {
 			return nil, moerr.NewInternalError(c.proc.Ctx, "published view execution is single use")

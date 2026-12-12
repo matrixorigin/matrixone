@@ -96,3 +96,19 @@ func TestParallelScopesPublishOneLastInsertID(t *testing.T) {
 		require.Equal(t, want, proc.GetLastInsertID(), "statement %d", stmt)
 	}
 }
+
+func TestWrittenInsertIDs(t *testing.T) {
+	proc := newLastInsertIDTestProc()
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 8, Last: 12})
+	proc.PublishWrittenInsertIDs(WrittenInsertIDs{Changed: 2})
+	packet, generated := proc.ConflictInsertIDs(false)
+	require.Equal(t, uint64(2), packet)
+	require.Zero(t, generated)
+	proc.PublishWrittenInsertIDs(WrittenInsertIDs{Inserted: 11})
+	proc.PublishWrittenInsertIDs(WrittenInsertIDs{Inserted: 9})
+	packet, generated = proc.ConflictInsertIDs(false)
+	require.Equal(t, uint64(9), packet)
+	require.Equal(t, packet, generated)
+	proc.ResetStatementInsertIDs()
+	require.Zero(t, proc.GetWrittenInsertIDs())
+}

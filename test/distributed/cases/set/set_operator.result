@@ -27,10 +27,16 @@ a	b
 select a, b from t1 intersect select b, c from t2;
 a	b
 4	5
+set @saved_max_allowed_packet = @@session.max_allowed_packet;
 set max_allowed_packet = cast('2048' as unsigned);
 show variables where variable_name = 'max_allowed_packet';
 Variable_name    Value
 max_allowed_packet    2048
+set max_allowed_packet = @saved_max_allowed_packet;
+select @@session.max_allowed_packet = @saved_max_allowed_packet as packet_limit_restored;
+packet_limit_restored
+1
+set @saved_max_allowed_packet = null;
 set @val = cast('2022-10-10' as date);
 select @val;
 @val

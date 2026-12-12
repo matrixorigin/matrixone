@@ -357,3 +357,29 @@ func (update *MultiUpdate) check_null_and_insert_table(
 	}
 	return
 }
+
+// recordWriteIDs observes the final base-table image, before it is split
+// into table and index writes. Flush/replay, ordinary UPDATE, hidden keys
+// and the delete-only half of REPLACE must not supply insert IDs.
+func (update *MultiUpdate) recordWriteIDs(proc *process.Process, bat *batch.Batch) {
+	if !proc.TracksConflictIDs() || len(update.MultiUpdateCtx) == 0 {
+		return
+	}
+	main := update.MultiUpdateCtx[0]
+	if main.IgnoreAffectedRows || len(main.InsertCols) == 0 ||
+		(len(main.DeleteCols) != 0 && !update.CountDeleteAffectRows) {
+		return
+	}
+	for i, col := range main.TableDef.Cols {
+		if !col.Typ.AutoIncr || col.Hidden || i >= len(main.InsertCols) {
+			continue
+		}
+		ids := bat.Vecs[main.InsertCols[i]]
+		var oldRows *vector.Vector
+		if len(main.DeleteCols) != 0 && !main.SkipInsertOnNullPk {
+			oldRows = bat.Vecs[main.DeleteCols[0]]
+		}
+		proc.RecordWrittenInsertIDs(ids, oldRows, bat.RowCount())
+		return
+	}
+}

@@ -278,7 +278,7 @@ i varchar(10) not null default '0',
 j varchar(10) not null default '0',
 primary key (a));
 insert into t1 (a) values ('2'),('4'),('6'),('8'),('10'),('12'),('14'),('16'),('18'),('20'),('22'),('24'),('26'),('23');
-update t1 set a=a+'101';
+update t1 set a=concat(a,'101');
 select a,b from t1;
 a    b
 2101    0
@@ -312,7 +312,7 @@ a    b
 24101    0
 26101    0
 23101    0
-update t1 set a=a+'a' where 1 > 2;
+update t1 set a=concat(a,'a') where 1 > 2;
 select a,b from t1;
 a    b
 2101    0
@@ -329,7 +329,7 @@ a    b
 24101    0
 26101    0
 23101    0
-update t1 set a=a+a where 3 > 2;
+update t1 set a=concat(a,a) where 3 > 2;
 select a,b from t1;
 a    b
 21012101    0
@@ -443,3 +443,15 @@ create table t1 (a varchar(10));
 insert into t1 values("");
 select * from t1 where a='1';
 a
+select '4' + '4' as integer_strings, '1.5' + '2.5' as decimal_strings, 4 + 4 as integer_control, 1.5 + 2.5 as decimal_control, concat('4','4') as concat_control;
+➤ integer_strings[8,54,0]  ¦  decimal_strings[8,54,0]  ¦  integer_control[-5,64,0]  ¦  decimal_control[3,18,1]  ¦  concat_control[12,-1,0]  𝄀
+8.0  ¦  4.0  ¦  8  ¦  4.0  ¦  44
+drop table if exists string_addition_control;
+create table string_addition_control (id int primary key, a varchar(10), b varchar(10));
+insert into string_addition_control values (1,'4','4'), (2,'1.5','2.5'), (3,null,'4');
+select id, a + b as string_sum from string_addition_control order by id;
+➤ id[4,32,0]  ¦  string_sum[8,54,0]  𝄀
+1  ¦  8.0  𝄀
+2  ¦  4.0  𝄀
+3  ¦  null
+drop table string_addition_control;

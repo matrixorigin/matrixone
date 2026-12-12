@@ -1267,7 +1267,7 @@ func TestPrecheckAlterCopyPkDedupRejectsNull(t *testing.T) {
 	opt, err := c.precheckAlterCopyPkDedup("test", "dept", alterTable)
 	require.Error(t, err)
 	require.Nil(t, opt)
-	assert.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+	assert.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 	assert.False(t, alterTable.Options.SkipPkDedup)
 	assert.Equal(t, []string{alterCopyTestPkNullCheckSQL}, spyExec.executedSQLs)
 }

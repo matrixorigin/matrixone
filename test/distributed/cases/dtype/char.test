@@ -203,3 +203,6 @@ drop table t1;
 create table t1 (a char(10) primary key, b char(32));
 insert into t1 values ('abc','apple'), ('ab','apple');
 select * from t1;
+
+-- Fixed character operands use numeric addition too.
+select cast('4' as char(4)) + cast('4' as char(4)) as char_sum, concat(cast('4' as char(4)), cast('4' as char(4))) as char_concat;

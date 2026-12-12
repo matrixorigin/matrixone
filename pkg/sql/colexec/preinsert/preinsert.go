@@ -400,6 +400,21 @@ retryInsertValues:
 		lastAllocateTSMap[col] = ts
 	}
 
+	// InsertValues clears nulls in place. Preserve the generated positions
+	// only for mixed input on conflict-aware statements.
+	var candidates *vector.Vector
+	var positions *nulls.Nulls
+	if !preInsert.IsOldUpdate && !preInsert.IsNewUpdate {
+		for i, col := range preInsert.TableDef.Cols {
+			if col.Typ.AutoIncr && !col.Hidden && i < len(preInsert.Attrs) {
+				candidates = bat.Vecs[int(preInsert.ColOffset)+i]
+				if n := candidates.GetNulls().Count(); proc.TracksConflictIDs() && n > 0 && n < bat.RowCount() {
+					positions = candidates.GetNulls().Clone()
+				}
+				break
+			}
+		}
+	}
 	generated, err := proc.GetIncrService().InsertValues(
 		proc.Ctx,
 		tableID,
@@ -464,6 +479,9 @@ retryInsertValues:
 		}
 	}
 
+	if candidates != nil && (proc.TracksConflictIDs() || generated.First == 0) {
+		proc.RecordInsertCandidates(candidates, positions, generated)
+	}
 	proc.PublishStatementGeneratedIDs(generated)
 	return nil
 }

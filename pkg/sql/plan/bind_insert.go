@@ -2101,6 +2101,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	}
 
 	keyMayChange := pkMayChange
+	checkParentKeys := false
 	idxNeedUpdate := make([]bool, len(tableDef.Indexes))
 	for i, idxDef := range tableDef.Indexes {
 		// Every hidden index row carries the base PK, even when none of the
@@ -2114,15 +2115,25 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				if idxDef.Unique {
 					// Ordered upserts maintain the unique index but do not apply
 					// parent-side foreign key actions for an explicit key move.
-					if !generated && len(tableDef.RefChildTbls) != 0 {
-						return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate on a referenced table")
-					}
+					checkParentKeys = checkParentKeys || !generated
 					keyMayChange = keyMayChange || affectedCols[resolved]
 				}
 				if !generated || affectedCols[resolved] {
 					idxNeedUpdate[i] = true
 				}
 			}
+		}
+	}
+
+	if checkParentKeys && len(tableDef.RefChildTbls) != 0 {
+		changesParent, err := builder.changesReferencedKey(bindCtx, tableDef, func(name string) bool {
+			return affectedCols[name]
+		})
+		if err != nil {
+			return 0, err
+		}
+		if changesParent {
+			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate on a referenced table")
 		}
 	}
 

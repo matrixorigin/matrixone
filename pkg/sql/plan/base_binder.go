@@ -4140,8 +4140,6 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		} else if args[0].Typ.Id == int32(types.T_interval) && args[1].Typ.Id == int32(types.T_int64) && intervalUnitIsDayOrLarger(args[0]) {
 			name = "date_add"
 			args, err = resetDateFunctionArgs(ctx, args[1], args[0])
-		} else if stringPlusConcatenates(args) {
-			name = "concat"
 		}
 		if err != nil {
 			return nil, err
@@ -5513,11 +5511,6 @@ func useStoredMySQLSpecialTypesForNumericContract(ctx context.Context, name stri
 		}
 	}
 	return result
-}
-
-// stringPlusConcatenates matches the existing varchar '+' overload decision.
-func stringPlusConcatenates(args []*Expr) bool {
-	return len(args) == 2 && args[0].Typ.Id == int32(types.T_varchar) && args[1].Typ.Id == int32(types.T_varchar)
 }
 
 // Resolve from display types so that lexical comparisons remain lexical.

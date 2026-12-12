@@ -1,4 +1,19 @@
 set transaction isolation level read committed;
 set global transaction isolation level read committed , read write , isolation level read committed , read only;
+not supported: SET TRANSACTION READ ONLY; use START TRANSACTION READ ONLY
 set session transaction isolation level read committed , read write , isolation level read committed , read only;
+not supported: SET TRANSACTION READ ONLY; use START TRANSACTION READ ONLY
 set session transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable;
+set transaction read only;
+not supported: SET TRANSACTION READ ONLY; use START TRANSACTION READ ONLY
+set session transaction read only;
+not supported: SET TRANSACTION READ ONLY; use START TRANSACTION READ ONLY
+set global transaction read only;
+not supported: SET TRANSACTION READ ONLY; use START TRANSACTION READ ONLY
+set transaction read write;
+set session transaction_read_only = 1;
+not supported: transaction_read_only=1; use START TRANSACTION READ ONLY
+set session tx_read_only = 1;
+not supported: tx_read_only=1; use START TRANSACTION READ ONLY
+set session transaction_read_only = 0;
+set session tx_read_only = 0;

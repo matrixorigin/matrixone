@@ -103,7 +103,7 @@ func TestBulkInsertFirstGeneratedID(t *testing.T) {
 			ids = res.(mysql.Result).AllLastInsertIds()
 			return nil
 		}))
-		require.Equal(t, []int64{8, 0}, ids)
+		require.Equal(t, []int64{8, 100}, ids)
 		require.Equal(t, int64(8), lastID(conn))
 		other, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -120,7 +120,7 @@ func TestBulkInsertFirstGeneratedID(t *testing.T) {
 		require.Equal(t, int64(8), lastID(conn))
 
 		// The first generated candidate can be discarded by IGNORE and ODKU.
-		// Keep the pre-existing result for these statement types.
+		// The client must receive the stored key in either input order.
 		for _, variant := range []struct{ prefix, suffix, table string }{
 			{prefix: "insert ignore", table: "ignore_id"},
 			{prefix: "insert", suffix: " on duplicate key update marker = marker", table: "odku_id"},
@@ -132,7 +132,44 @@ func TestBulkInsertFirstGeneratedID(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select id from "+variant.table+" where v = 2").Scan(&stored))
 			require.Equal(t, int64(3), stored)
 			checkID(res, stored)
+
+			res = exec(variant.prefix + " into " + variant.table + "(v) values (3), (4), (1)" + variant.suffix)
+			require.NoError(t, conn.QueryRowContext(ctx, "select id from "+variant.table+" where v = 3").Scan(&stored))
+			checkID(res, stored)
+			// All ignored or unchanged rows leave the session register alone.
+			res = exec(variant.prefix + " into " + variant.table + "(v) values (1)" + variant.suffix)
+			id, err := res.LastInsertId()
+			require.NoError(t, err)
+			require.Zero(t, id)
+			require.Equal(t, stored, lastID(conn))
+			if variant.suffix != "" {
+				res = exec("insert into odku_id(v) values (1) on duplicate key update marker = marker + 1")
+				id, err = res.LastInsertId()
+				require.NoError(t, err)
+				require.Equal(t, int64(1), id)
+				require.Equal(t, stored, lastID(conn))
+			}
+			res = exec(variant.prefix + " into " + variant.table + "(id,v) values (null,1),(90,5),(null,6)" + variant.suffix)
+			checkID(res, 91)
+			res = exec(variant.prefix + " into " + variant.table + "(id,v) values (null,1),(100,7)" + variant.suffix)
+			id, err = res.LastInsertId()
+			require.NoError(t, err)
+			require.Equal(t, int64(100), id)
+			require.Equal(t, int64(91), lastID(conn))
 		}
+
+		exec("create table repl(id bigint auto_increment primary key,v int unique)")
+		checkID(exec("replace into repl(v) values (1),(2)"), 1)
+		res := exec("replace into repl(id,v) values (2,3)")
+		id, err := res.LastInsertId()
+		require.NoError(t, err)
+		require.Equal(t, int64(2), id)
+		require.Equal(t, int64(1), lastID(conn))
+		res = exec("replace into repl(id,v) values (4,4),(9,9)")
+		id, err = res.LastInsertId()
+		require.NoError(t, err)
+		require.Equal(t, int64(9), id)
+		require.Equal(t, int64(1), lastID(conn))
 	})
 }
 
@@ -191,5 +228,18 @@ func TestBulkInsertFirstGeneratedIDMultiCN(t *testing.T) {
 		require.Equal(t, minID, sqlID)
 		require.Equal(t, int64(24576), count)
 		require.Equal(t, count, distinct)
+
+		// A discarded candidate from any scope must not win the statement.
+		exec("create table ignored(id bigint auto_increment primary key, v bigint unique)")
+		exec("insert into ignored(v) values (1), (8193), (16385)")
+		res = exec("insert ignore into ignored(v) select v from source")
+		wireID, err = res.LastInsertId()
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select last_insert_id()").Scan(&sqlID))
+		require.NoError(t, conn.QueryRowContext(ctx, "select min(id), count(*), count(distinct v) from ignored where v not in (1,8193,16385)").Scan(&minID, &count, &distinct))
+		require.Equal(t, int64(24573), count)
+		require.Equal(t, count, distinct)
+		require.Equal(t, minID, wireID)
+		require.Equal(t, minID, sqlID)
 	})
 }

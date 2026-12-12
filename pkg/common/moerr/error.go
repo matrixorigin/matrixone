@@ -119,12 +119,13 @@ const (
 	// Keep the serialized code distinct from errors already allocated on main.
 	ErrDupValueInType uint16 = 20353
 
-	ErrBadNullError          uint16 = 20358
-	ErrGeneratedColumnValue  uint16 = 20355
-	ErrUngroupedColumn       uint16 = 20356
+	// 20355–20358 are reserved for charset, collation and variable errors.
+	ErrBadNullError          uint16 = 20364
+	ErrGeneratedColumnValue  uint16 = 20361
+	ErrUngroupedColumn       uint16 = 20362
 	ErrUnsupportedPS         uint16 = 20359
 	ErrLocalInfileDisabled   uint16 = 20360
-	ErrAggregateWithoutGroup uint16 = 20357
+	ErrAggregateWithoutGroup uint16 = 20363
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -298,6 +299,8 @@ const (
 	ErrSyncProtectionSoftDelete uint16 = 20646
 	ErrSyncProtectionInvalid    uint16 = 20647
 	ErrSyncProtectionExpired    uint16 = 20648
+
+	ErrCantExecuteInReadOnlyTransaction uint16 = 20649
 
 	// Group 7: lock service
 	// ErrDeadLockDetected lockservice has detected a deadlock and should abort the transaction if it receives this error
@@ -614,6 +617,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSyncProtectionSoftDelete: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection is soft deleted: %s"},
 	ErrSyncProtectionInvalid:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid sync protection request"},
 	ErrSyncProtectionExpired:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection expired: job %s validTS %d < prepareTS %d"},
+
+	ErrCantExecuteInReadOnlyTransaction: {ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, []string{"25006"}, "Cannot execute statement in a READ ONLY transaction."},
 
 	// Group 7: lock service
 	ErrDeadLockDetected:           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock detected"},
@@ -1206,6 +1211,10 @@ func NewConstraintViolationf(ctx context.Context, format string, args ...any) *E
 
 func NewLocalInfileDisabled(ctx context.Context) *Error {
 	return newError(ctx, ErrLocalInfileDisabled)
+}
+
+func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
+	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
 }
 
 func NewUnsupportedPS(ctx context.Context) *Error {

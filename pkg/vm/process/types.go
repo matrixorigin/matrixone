@@ -427,6 +427,9 @@ type BaseProcess struct {
 	StatementLastInsertID *uint64
 	// statementFirstGeneratedID includes batches materialized on remote CNs.
 	statementFirstGeneratedID atomic.Uint64
+	statementWrittenIDs       WrittenInsertIDs
+	conflictIDs               conflictInsertIDs
+	skipConflictIDs           bool
 	// statementInsertIDMu serializes candidate updates across parallel scopes.
 	statementInsertIDMu sync.Mutex
 	// AffectedRows carries the number of rows affected by the previous
@@ -708,6 +711,8 @@ func (proc *Process) ResetStatementInsertIDs() {
 		atomic.StoreUint64(proc.Base.StatementLastInsertID, 0)
 	}
 	proc.Base.statementFirstGeneratedID.Store(0)
+	proc.Base.statementWrittenIDs = WrittenInsertIDs{}
+	proc.Base.conflictIDs = conflictInsertIDs{}
 }
 
 // PublishStatementGeneratedIDs reduces the generated IDs across batches.

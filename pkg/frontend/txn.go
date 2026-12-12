@@ -185,6 +185,11 @@ type TxnHandler struct {
 
 	txnOp TxnOperator
 
+	// readOnly is the access mode declared on the active transaction by
+	// START TRANSACTION READ ONLY. It is distinct from a workspace that has
+	// not happened to write yet.
+	readOnly bool
+
 	//connCtx is the ancestor of the txnCtx.
 	//it is initialized at the TxnHandler object created and
 	//exists always.
@@ -236,6 +241,7 @@ func (th *TxnHandler) Close() {
 	th.storage = nil
 
 	th.txnOp = nil
+	th.readOnly = false
 	th.connCtx = nil
 	if th.txnCtxCancel != nil {
 		th.txnCtxCancel()
@@ -263,6 +269,7 @@ func (th *TxnHandler) GetTxnCtx() context.Context {
 // since they are session-level settings that should persist across transactions.
 func (th *TxnHandler) invalidateTxnUnsafe() {
 	th.txnOp = nil
+	th.readOnly = false
 	// Preserve SERVER_STATUS_AUTOCOMMIT flag, only clear SERVER_STATUS_IN_TRANS
 	clearBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))
 	// Preserve autocommit option bits (OPTION_AUTOCOMMIT or OPTION_NOT_AUTOCOMMIT), only clear OPTION_BEGIN
@@ -273,6 +280,12 @@ func (th *TxnHandler) InActiveTxn() bool {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	return th.inActiveTxnUnsafe()
+}
+
+func (th *TxnHandler) isReadOnlyAccessMode() bool {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	return th.inActiveTxnUnsafe() && th.readOnly
 }
 
 // inActiveTxnUnsafe can not be used outside the TxnHandler.
@@ -297,6 +310,10 @@ func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 		err = th.createUnsafe(execCtx)
 		if err != nil {
 			return err
+		}
+		th.readOnly = false
+		if begin, ok := execCtx.stmt.(*tree.BeginTransaction); ok && execCtx.txnOpt.byBegin {
+			th.readOnly = begin.Modes.RwMode == tree.READ_WRITE_MODE_READ_ONLY
 		}
 		resetBits(&th.serverStatus, defaultServerStatus)
 		resetBits(&th.optionBits, defaultOptionBits)

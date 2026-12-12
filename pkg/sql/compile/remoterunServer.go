@@ -571,6 +571,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		runErr = s.MergeRun(runCompile)
 		if runErr == nil {
 			receiver.firstGeneratedInsertID = runCompile.proc.GetStatementFirstGeneratedID()
+			receiver.writtenInsertIDs = runCompile.proc.GetWrittenInsertIDs()
 			runCompile.GenPhyPlan(runCompile)
 			receiver.phyPlan = runCompile.anal.GetPhyPlan()
 		}
@@ -813,6 +814,7 @@ type messageReceiverOnServer struct {
 	needNotReply bool
 	// firstGeneratedInsertID is reported only on a successful terminal response.
 	firstGeneratedInsertID uint64
+	writtenInsertIDs       process.WrittenInsertIDs
 
 	requestedTeardownMode pipeline.StreamTeardownMode
 	acceptedTeardownMode  pipeline.StreamTeardownMode
@@ -1198,6 +1200,9 @@ func (receiver *messageReceiverOnServer) setTerminalAnalysis(message *pipeline.M
 	}
 	if len(message.GetErr()) == 0 {
 		envelope.FirstGeneratedInsertID = receiver.firstGeneratedInsertID
+		if receiver.writtenInsertIDs != (process.WrittenInsertIDs{}) {
+			envelope.WrittenInsertIDs = &receiver.writtenInsertIDs
+		}
 	}
 	data, err := marshalRemoteTerminalWithWarnings(envelope, receiver.maxMessageSize-1024)
 	if err != nil {

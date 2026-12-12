@@ -332,18 +332,25 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		isIssue3482 := false
 		localFileName := ""
 		switch st := execCtx.stmt.(type) {
-		case *tree.Insert:
-			if st.ReportsFirstGeneratedID() {
-				res.lastInsertId = execCtx.proc.GetStatementFirstGeneratedID()
-				if res.lastInsertId != 0 {
-					execCtx.proc.SetLastInsertID(res.lastInsertId)
-				}
-			} else {
-				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+		case *tree.Insert, *tree.Replace:
+			// Only a generated value that survived arbitration advances the
+			// session register. Explicit replacements and changed duplicates
+			// can still report a nonzero ID in their OK packet.
+			var generated uint64
+			insert, isInsert := st.(*tree.Insert)
+			switch {
+			case !isInsert || len(insert.OnDuplicateUpdate) != 0:
+				res.lastInsertId, generated = execCtx.proc.ConflictInsertIDs(!isInsert)
+			case insert.ReportsFirstGeneratedID():
+				res.lastInsertId, generated = execCtx.proc.PlainInsertIDs()
+			default:
+				generated = execCtx.proc.GetStatementLastInsertID()
+				res.lastInsertId = generated
 			}
-			if res.lastInsertId != 0 {
-				ses.SetLastInsertID(res.lastInsertId)
+			if generated != 0 {
+				ses.SetLastInsertID(generated)
 			}
+			execCtx.proc.SetLastInsertID(ses.GetLastInsertID())
 		case *tree.CreateDatabase:
 			if databaseWasCreated(execCtx.runResult) {
 				_ = insertRecordToMoMysqlCompatibilityMode(execCtx.reqCtx, ses, execCtx.stmt)
