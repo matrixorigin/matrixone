@@ -436,7 +436,8 @@ is required; an integer key never gets a bloom filter, and memory admission refu
 publishes no membership when it is optional and fails the statement when it is required. Any
 other key (ivfflat only) gets a bloom filter, and the membership is optional:
 the join removes its false positives, so a page can be short (2026-12-09 decision: no exact
-non-integer key set, whatever the key count, the small-set scan included). The bloom filter
+non-integer key set, whatever the key count, the small-set scan included: a few keys are not a
+small set, since one key can be 1 MB, while a bloom filter's size depends on the key count only). The bloom filter
 is sized for the rows it is tested against, whether or not the join keeps its key check: its
 false positives over them are at most 0.1% of its keys, and its rate at most 0.1%, with at most 4 hash functions
 (2026-12-12). The fulltext
@@ -671,7 +672,9 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   caps it.
 - 2026-12-09 (#34106 review): a membership on a non-integer key (varchar primary key) is a bloom
   filter, not an exact set, whatever the key count: a small key set, and the scan of every list
-  that ivfflat runs for it, use the bloom filter too. Its false positives can take candidate
+  that ivfflat runs for it, use the bloom filter too. A key count does not bound an exact
+  set's size, since one varchar key can be 1 MB (100 keys, 100 MB); a bloom filter's size
+  depends on the key count only. Its false positives can take candidate
   slots inside the index search, before the top-K is cut, so such a page may be short; integer
   keys, which every hnsw, cagra and ivfpq index and most ivfflat tables have, get an exact set.
 - 2026-12-09 (#34106 review): a hash build that takes collected membership keys
