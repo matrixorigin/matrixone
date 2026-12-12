@@ -5140,13 +5140,15 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	if b.ctx != nil {
 		if isMixedNumericInList(name, args) {
 			if typ := b.ctx.mysqlSpecialOrderTypeForExpr(args[0]); args[0].GetCol() != nil && isSetPlanType(typ) {
-				// Use the same numeric domain as scalar comparisons, including
-				// canonical materializations. Text candidates still see args[0].
-				numericInLeft, rewriteErr = b.mysqlSpecialNumericOperand(b.GetContext(), args[0])
+				// Use the scalar numeric domain only for a SET value with
+				// identity. Text candidates still see the displayed label.
+				numericInLeft, rewriteErr = b.mysqlSpecialNumericOperandWithIdentity(b.GetContext(), args[0], true)
 				if rewriteErr != nil {
 					return nil, rewriteErr
 				}
-				numericInLeft.Typ.Enumvalues = ""
+				if numericInLeft != nil {
+					numericInLeft.Typ.Enumvalues = ""
+				}
 			} else if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct &&
 				isEnumPlanType(enumSetResultTypeFromProvenance(b.ctx.outputColumnProvenanceForExpr(args[0]))) {
 				// ORDER BY provenance may outlive ENUM field identity across a

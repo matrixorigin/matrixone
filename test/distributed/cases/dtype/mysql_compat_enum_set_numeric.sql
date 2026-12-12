@@ -234,4 +234,6 @@ select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as sig
 -- Ordered/limited output uses the same canonical bitmap as scalar comparison.
 select id, cast(s in (1,'x') as signed) as matched, cast(s=1 or s='x' as signed) as scalar_match, cast(s not in ('x',1) as signed) as missed, cast(s<>'x' and s<>1 as signed) as scalar_miss from (select id,s from grouped_set_candidate order by id limit 4) d order by id;
 select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,cast(s as char) as s from grouped_set_candidate) d order by id;
+-- UNION ALL retains ordering metadata but exposes strings to mixed predicates.
+select id, cast(s in (1,'x') as signed) as matched, cast(cast(s as char) in (1,'x') as signed) as text_match, cast(s not in ('x',1) as signed) as missed, cast(cast(s as char) not in ('x',1) as signed) as text_miss from (select id,s from grouped_set_candidate where id<=2 union all select id,s from grouped_set_candidate where id>2) d order by id;
 drop database mixed_set_in;
