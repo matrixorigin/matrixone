@@ -1166,7 +1166,7 @@ func TestConnCacheTurnsOverBalancedCapacity(t *testing.T) {
 	}
 }
 
-func TestConnCacheBoundsColdReturnHistory(t *testing.T) {
+func TestConnCacheRetainsInterleavedDemandAtHistoryLimit(t *testing.T) {
 	const plain = frontend.CLIENT_PROTOCOL_41
 	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
 		cc := cache.(*connCache)
@@ -1176,19 +1176,94 @@ func TestConnCacheBoundsColdReturnHistory(t *testing.T) {
 		}
 
 		first := cacheKey("first-probe")
-		probe, _ := newCacheWireBackend(t, plain)
+		probe, probePeer := newCacheWireBackend(t, plain)
 		require.False(t, cache.Push(first, probe))
-		for i := range 4 * minColdReturnHistory {
+		for i := range 2 * minColdReturnHistory {
 			require.False(t, cache.Push(cacheKey(fmt.Sprintf("probe-%d", i)), probe))
-			require.LessOrEqual(t, len(cc.mu.coldReturns), minColdReturnHistory)
-			require.Equal(t, len(cc.mu.coldReturns), cc.mu.coldReturnOrder.Len())
 		}
+		historyLimit := minColdReturnHistory + minColdReturnHistory/2
+		require.Len(t, cc.mu.coldReturns, historyLimit)
+		require.Equal(t, minColdReturnHistory, cc.mu.recentColdReturns.Len())
+		require.True(t, cache.Push(first, probe), "interleaved demand must not erase the first return")
+		require.Equal(t, 2, cache.Count())
+		require.Len(t, cc.mu.coldReturns, historyLimit-1)
+
+		const connID = 42
+		login := clientInfo{capability: plain}
+		probeReply := sendCacheCheckoutReply(probePeer, connID, cacheWireOK(0x0812))
+		require.Same(t, probe, cache.Pop(first, connID, nil, nil, login))
+		require.NoError(t, <-probeReply)
+	})
+}
+
+func TestConnCacheLearnsRecentDemandAtHistoryLimit(t *testing.T) {
+	const plain = frontend.CLIENT_PROTOCOL_41
+	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
+		cc := cache.(*connCache)
+		oldest, _ := newCacheWireBackend(t, plain)
+		retained, _ := newCacheWireBackend(t, plain)
+		require.True(t, cache.Push("tenant-a", oldest))
+		require.True(t, cache.Push("tenant-b", retained))
+
+		active, peer := newCacheWireBackend(t, plain)
+		for i := range minColdReturnHistory {
+			require.False(t, cache.Push(cacheKey(fmt.Sprintf("probe-%d", i)), active))
+		}
+		require.False(t, cache.Push("tenant-c", active))
+		for i := range minColdReturnHistory - 1 {
+			require.False(t, cache.Push(cacheKey(fmt.Sprintf("intervening-%d", i)), active))
+		}
+		require.Equal(t, minColdReturnHistory, cc.mu.recentColdReturns.Len())
+		require.Len(t, cc.mu.coldReturns, minColdReturnHistory+minColdReturnHistory/2)
+		require.False(t, oldest.cacheClosed())
+		require.False(t, retained.cacheClosed())
+
+		require.True(t, cache.Push("tenant-c", active))
+		require.True(t, oldest.cacheClosed())
+		require.False(t, retained.cacheClosed())
+		require.Equal(t, 2, cache.Count())
+
+		const connID = 42
+		reply := sendCacheCheckoutReply(peer, connID, cacheWireOK(0x0812))
+		require.Same(t, active, cache.Pop("tenant-c", connID, nil, nil, clientInfo{capability: plain}))
+		require.NoError(t, <-reply)
+	})
+}
+
+func TestConnCacheMaintenanceExpiresColdDemand(t *testing.T) {
+	const plain = frontend.CLIENT_PROTOCOL_41
+	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
+		cc := cache.(*connCache)
+		oldest, _ := newCacheWireBackend(t, plain)
+		retained, retainedPeer := newCacheWireBackend(t, plain)
+		require.True(t, cache.Push("tenant-a", oldest))
+		require.True(t, cache.Push("tenant-b", retained))
+
+		newcomer, newcomerPeer := newCacheWireBackend(t, plain)
+		for i := range minColdReturnHistory {
+			require.False(t, cache.Push(cacheKey(fmt.Sprintf("probe-%d", i)), newcomer))
+		}
+		cc.reclaimExpired(t.Context())
 		require.Len(t, cc.mu.coldReturns, minColdReturnHistory)
-		require.False(t, cache.Push(first, probe), "the oldest first return should be forgotten")
+		require.False(t, cache.Push("recent-probe", newcomer))
+
+		cc.reclaimExpired(t.Context())
+		require.Len(t, cc.mu.coldReturns, 1)
+		require.False(t, cache.Push("tenant-c", newcomer), "one-off pressure must not evict a hot backend")
+		require.False(t, oldest.cacheClosed())
+		require.False(t, retained.cacheClosed())
+		require.True(t, cache.Push("tenant-c", newcomer))
+		require.True(t, oldest.cacheClosed())
 		require.Equal(t, 2, cache.Count())
-		require.True(t, cache.Push(first, probe), "a tracked cold key can still turn over the cache")
-		require.Equal(t, 2, cache.Count())
-		require.Len(t, cc.mu.coldReturns, minColdReturnHistory-1)
+
+		const connID = 42
+		login := clientInfo{capability: plain}
+		retainedReply := sendCacheCheckoutReply(retainedPeer, connID, cacheWireOK(0x0812))
+		require.Same(t, retained, cache.Pop("tenant-b", connID, nil, nil, login))
+		require.NoError(t, <-retainedReply)
+		newcomerReply := sendCacheCheckoutReply(newcomerPeer, connID, cacheWireOK(0x0812))
+		require.Same(t, newcomer, cache.Pop("tenant-c", connID, nil, nil, login))
+		require.NoError(t, <-newcomerReply)
 	})
 }
 

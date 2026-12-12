@@ -179,6 +179,11 @@ type cacheDemandKey struct {
 	profile cacheProfile
 }
 
+type coldReturn struct {
+	epoch  bool
+	recent *list.Element
+}
+
 // ConnCache is the interface which managed the server connections.
 type ConnCache interface {
 	// Push pushes a server connection by the key to the cache.
@@ -210,12 +215,13 @@ type connCache struct {
 	// the cache store.
 	mu struct {
 		sync.Mutex
-		cache           map[cacheKey]*cacheStore
-		allConns        map[ServerConn]*serverConnAuth
-		sequence        uint64
-		coldReturns     map[cacheDemandKey]*list.Element
-		coldReturnOrder list.List
-		closed          bool
+		cache             map[cacheKey]*cacheStore
+		allConns          map[ServerConn]*serverConnAuth
+		sequence          uint64
+		coldReturns       map[cacheDemandKey]coldReturn
+		coldReturnEpoch   bool
+		recentColdReturns list.List
+		closed            bool
 	}
 	// Register retirements under mu when detaching entries from allConns.
 	// Close seals admission under mu before waiting for them.
@@ -311,7 +317,7 @@ func newConnCache(
 	cc.resetSessionFunc = cc.resetSession
 	cc.mu.cache = make(map[cacheKey]*cacheStore)
 	cc.mu.allConns = make(map[ServerConn]*serverConnAuth)
-	cc.mu.coldReturns = make(map[cacheDemandKey]*list.Element)
+	cc.mu.coldReturns = make(map[cacheDemandKey]coldReturn)
 	for _, opt := range opts {
 		opt(cc)
 	}
@@ -399,13 +405,8 @@ func (c *connCache) turnoverDonorLocked(demand cacheDemandKey) cacheDonor {
 	if store != nil && len(store.queues[demand.profile]) != 0 {
 		return donor
 	}
-	if c.mu.coldReturns[demand] == nil {
-		if len(c.mu.coldReturns) >= max(minColdReturnHistory, c.maxNumTotal) {
-			c.forgetColdReturnLocked(c.mu.coldReturnOrder.Front().Value.(cacheDemandKey))
-		}
-		c.mu.coldReturns[demand] = c.mu.coldReturnOrder.PushBack(demand)
-		// The first observation rejects this Push, so its reset and publish
-		// phases cannot count as two returns.
+	if _, seen := c.mu.coldReturns[demand]; !seen {
+		c.rememberColdReturnLocked(demand)
 		return donor
 	}
 	if store.count() >= c.maxNumPerTenant {
@@ -419,11 +420,35 @@ func (c *connCache) turnoverDonorLocked(demand cacheDemandKey) cacheDonor {
 	return donor
 }
 
-func (c *connCache) forgetColdReturnLocked(demand cacheDemandKey) {
-	if element := c.mu.coldReturns[demand]; element != nil {
-		c.mu.coldReturnOrder.Remove(element)
-		delete(c.mu.coldReturns, demand)
+func (c *connCache) rememberColdReturnLocked(demand cacheDemandKey) {
+	// Keep the full recent window for newcomers. Hold up to half that many
+	// older keys until maintenance so a burst of first returns cannot
+	// immediately erase earlier demand. Neither queue owns connections.
+	limit := max(minColdReturnHistory, c.maxNumTotal)
+	recent := &c.mu.recentColdReturns
+	if recent.Len() == limit {
+		oldest := recent.Front()
+		key := oldest.Value.(cacheDemandKey)
+		if len(c.mu.coldReturns)-recent.Len() < limit/2 {
+			entry := c.mu.coldReturns[key]
+			entry.recent = nil
+			c.mu.coldReturns[key] = entry
+			recent.Remove(oldest)
+		} else {
+			c.forgetColdReturnLocked(key)
+		}
 	}
+	c.mu.coldReturns[demand] = coldReturn{
+		epoch:  c.mu.coldReturnEpoch,
+		recent: recent.PushBack(demand),
+	}
+}
+
+func (c *connCache) forgetColdReturnLocked(demand cacheDemandKey) {
+	if element := c.mu.coldReturns[demand].recent; element != nil {
+		c.mu.recentColdReturns.Remove(element)
+	}
+	delete(c.mu.coldReturns, demand)
 }
 
 // admit checks capacity before session reset and rechecks when publishing entry.
@@ -630,6 +655,14 @@ func (c *connCache) runMaintenance(ctx context.Context) {
 
 func (c *connCache) reclaimExpired(ctx context.Context) {
 	c.mu.Lock()
+	for demand, entry := range c.mu.coldReturns {
+		if entry.epoch != c.mu.coldReturnEpoch {
+			c.forgetColdReturnLocked(demand)
+		}
+	}
+	// Retain a first return through the next tick, even if it was recorded
+	// immediately before maintenance.
+	c.mu.coldReturnEpoch = !c.mu.coldReturnEpoch
 	idle := len(c.mu.cache) > 0
 	cutoff := c.mu.sequence
 	c.mu.Unlock()
@@ -820,7 +853,7 @@ func (c *connCache) Close() error {
 	c.mu.cache = nil
 	c.mu.allConns = nil
 	c.mu.coldReturns = nil
-	c.mu.coldReturnOrder.Init()
+	c.mu.recentColdReturns.Init()
 	c.mu.Unlock()
 	for _, conn := range conns {
 		_ = conn.close()
