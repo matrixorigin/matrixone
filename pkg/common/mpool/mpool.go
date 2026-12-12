@@ -1597,6 +1597,91 @@ func (mp *MPool) Grow(old []byte, sz int, offHeap bool) ([]byte, error) {
 	return mp.reAllocWithDetailK(detailk, old, int64(sz), offHeap, true)
 }
 
+// Shrink cuts an off-heap allocation of mp down to its first size bytes and
+// returns the rest to mp and to the account it was charged to. It asks for no
+// capacity, so it also works when the pool or the account is full: the charge
+// only falls. C realloc may move the block, and then holds both copies, the
+// smaller one uncharged, until it has copied size bytes.
+//
+// bs must be the whole allocation. On error it is unchanged. An allocation
+// whose charge cannot be split (admitted), or that is not off-heap, is
+// returned as it is.
+func (mp *MPool) Shrink(bs []byte, size int) ([]byte, error) {
+	if size < 0 {
+		return nil, moerr.NewInternalErrorNoCtxf("mpool shrink to negative size %d", size)
+	}
+	if size >= cap(bs) {
+		return bs, nil
+	}
+	detailk := mp.getDetailK()
+	if size == 0 {
+		mp.freeWithDetailK(detailk, bs)
+		return nil, nil
+	}
+	ptr := unsafe.Pointer(unsafe.SliceData(bs))
+	var lease allocationLease
+	hdr, ok := mp.getPtrMetadata(ptr, &lease)
+	if !ok || hdr.poolId != mp.id || int(hdr.allocSz) != cap(bs) {
+		return nil, moerr.NewInternalErrorNoCtx("invalid shrink pointer: not a whole allocation of this pool")
+	}
+	if !hdr.isOffHeap() || hdr.isAdmitted() {
+		return bs, nil
+	}
+	oldSize, newSize := int64(hdr.allocSz), int64(size)
+
+	// Retire address-keyed state before realloc can release the address to
+	// another allocator thread. Failure leaves old live and restores its state.
+	mp.removePtrMetadata(ptr, &lease)
+	var profile *malloc.HeapSampleValues
+	if !hdr.isAccounted() {
+		profile = profileDetach(uintptr(ptr))
+	}
+	record := func(ptr unsafe.Pointer, size int64) {
+		hdr.allocSz = int32(size)
+		var err error
+		if hdr.isAccounted() {
+			err = mp.recordAccountedPtrMetadata(ptr, hdr, lease)
+		} else {
+			err = mp.recordPtrHdr(ptr, hdr)
+		}
+		if err != nil {
+			panic(err)
+		}
+	}
+	shrunk, err := simpleCAllocator().ReallocZero(bs[:size], uint64(oldSize), uint64(newSize))
+	if err != nil {
+		profileRestore(uintptr(ptr), profile)
+		record(ptr, oldSize)
+		return nil, moerr.NewMPoolCapacityNoCtxf(
+			"physical allocator rejected shrink to %d bytes: %v", size, err)
+	}
+	newPtr := unsafe.Pointer(&shrunk[0])
+	record(newPtr, newSize)
+
+	// Free before alloc, so that no counter shows a peak.
+	mp.stats.RecordFree(mp.tag, oldSize)
+	globalStats.RecordFree("global", oldSize)
+	mp.resource.recordFree(oldSize)
+	mp.recordOffHeapAlloc(newSize)
+	mp.resource.recordAlloc(newSize)
+	if details := mp.details.Load(); details != nil {
+		details.recordFree(detailk, oldSize)
+		details.recordAlloc(detailk, newSize)
+	}
+	freed := oldSize - newSize
+	mp.releaseOffHeapCapacity(freed)
+	if hdr.isAccounted() {
+		profileRecordAccountedFree(lease, oldSize)
+		profileRecordAccountedAlloc(lease, newSize)
+		account := lease.account()
+		account.registry.releaseCommittedCapacity(uint64(freed))
+		account.releaseWithCapacityClass(uint64(freed), lease.capacityClass, lease.owner)
+	} else {
+		profileRecordRealloc(3, profile, uintptr(newPtr), oldSize, newSize)
+	}
+	return shrunk, nil
+}
+
 func (mp *MPool) Grow2(old []byte, old2 []byte, sz int, offHeap bool) ([]byte, error) {
 	len1 := len(old)
 	len2 := len(old2)

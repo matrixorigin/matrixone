@@ -301,33 +301,33 @@ func requireKeyValueRows(t *testing.T, batches *Batches, inputs []*batch.Batch) 
 	require.Equal(t, len(want), got)
 }
 
-// TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy runs copies that
-// fit a budget when every batch is sized for its rows, and checks that they
-// also fit with whole-batch reservations: a refused copy withdraws them and
-// retries, keeping its input and the rows retained before it.
+// TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy runs the same copies
+// with and without speculation. From each input on, it limits the account, for
+// limits up to what speculation needs at most. Whenever the copies fit without speculation, they must fit
+// with it: a refused copy withdraws the reservation and runs again.
 func TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy(t *testing.T) {
 	const wide = 8 << 10
-	// One whole batch of (int64, varchar) descriptors.
-	wholeBatch := uint64(DefaultBatchSize * (8 + 24))
 	cases := []struct {
-		name string
-		// inputs are (rows, value size); the budget applies from tightenAt.
-		inputs    [][2]int
-		tightenAt int
+		name   string
+		inputs [][2]int // (rows, value size)
+		bound  int64    // the per-allocation limit of a bounded copy
 	}{
-		{
-			// The whole batch opened for the second input fits, then its
-			// out-of-line payload is refused.
-			name:   "payload after a whole batch",
-			inputs: [][2]int{{DefaultBatchSize, 8}, {40, wide}},
-		},
-		{
-			// A whole batch retained from the second input holds the room
-			// the third input's payload needs.
-			name:      "tail from an earlier input",
-			inputs:    [][2]int{{DefaultBatchSize, 8}, {10, 8}, {40, wide}},
-			tightenAt: 2,
-		},
+		// The whole batch opened for the second input fits, and then the
+		// input's payload is refused.
+		{name: "payload after a whole batch", inputs: [][2]int{{DefaultBatchSize, 8}, {40, wide}}},
+		// An earlier input's whole batch holds what a later payload needs.
+		// With few rows the account has room to copy them; with many it has not.
+		{name: "tail of few rows", inputs: [][2]int{{DefaultBatchSize, 8}, {10, 8}, {40, wide}}},
+		{name: "tail of many rows", inputs: [][2]int{{DefaultBatchSize, 8}, {5000, 8}, {40, wide}}},
+		// The tail grows on after the withdrawal.
+		{name: "growth after withdrawal", inputs: [][2]int{
+			{DefaultBatchSize, 8}, {1000, 8}, {300, 8}, {20, wide}, {1500, 8}, {20, wide}, {2500, 8}}},
+		{name: "a batch fills and another opens", inputs: [][2]int{
+			{DefaultBatchSize, 8}, {5000, 8}, {3300, 8}, {20, wide}, {700, 8}}},
+		// An early closure stops new reservations; the closed batch's own
+		// must still be withdrawn when a later batch is refused.
+		{name: "reservation closed early", bound: 256 << 10, inputs: [][2]int{
+			{DefaultBatchSize, 8}, {3000, 8}, {70, wide}, {70, wide}, {500, 8}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -341,49 +341,120 @@ func TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy(t *testing.T) {
 				inputs = append(inputs, bat)
 				first += int64(in[0])
 			}
-			run := func(c *accountedCopy, from int) error {
-				for _, in := range inputs[from:] {
-					if err := c.batches.CopyIntoBatchesWithAllocation(in, proc, c.selection); err != nil {
+			copyInputs := func(c *accountedCopy, inputs []*batch.Batch) error {
+				for _, in := range inputs {
+					if err := c.batches.copyWithAllocation(in, proc, c.selection, tc.bound); err != nil {
 						return err
 					}
 				}
 				return nil
 			}
-
-			// The peak with every batch sized for its rows is the budget.
-			required := newAccountedCopy(t, proc.Mp(), true)
-			require.NoError(t, run(required, 0))
-			budget := required.controller.peak.Load()
-			required.close(t, proc.Mp())
-
-			// Unlimited, whole-batch reservations need more than the budget.
-			unlimited := newAccountedCopy(t, proc.Mp(), false)
-			require.NoError(t, run(unlimited, 0))
-			require.Greater(t, unlimited.controller.peak.Load(), budget)
-			unlimited.close(t, proc.Mp())
-
-			c := newAccountedCopy(t, proc.Mp(), false)
-			warm := max(tc.tightenAt, 1)
-			for _, in := range inputs[:warm] {
-				require.NoError(t, c.batches.CopyIntoBatchesWithAllocation(in, proc, c.selection))
+			// run limits the account from input from on, and returns the copy
+			// for the caller to close.
+			run := func(noSpeculation bool, from int, limit uint64) (*accountedCopy, error) {
+				c := newAccountedCopy(t, proc.Mp(), noSpeculation)
+				require.NoError(t, copyInputs(c, inputs[:from]))
+				c.controller.limit.Store(limit)
+				return c, copyInputs(c, inputs[from:])
 			}
-			if tc.tightenAt == 0 {
-				// The whole batch fits the budget, so the refusal comes
-				// after it opens.
-				require.GreaterOrEqual(t, budget-c.controller.used.Load(), wholeBatch)
-			} else {
-				tail := c.batches.Buf[len(c.batches.Buf)-1]
-				require.Less(t, tail.RowCount(), DefaultBatchSize)
-				require.Equal(t, DefaultBatchSize, tail.Vecs[0].Capacity(),
-					"the tail holds a whole batch when the budget applies")
+
+			withdrawn := 0
+			for from := 1; from < len(inputs); from++ {
+				held, err := run(true, from, 1<<60)
+				require.NoError(t, err)
+				rowsPeak := held.controller.peak.Load()
+				held.close(t, proc.Mp())
+				most, err := run(false, from, 1<<60)
+				require.NoError(t, err)
+				high := max(most.controller.peak.Load(), rowsPeak)
+				most.close(t, proc.Mp())
+
+				const steps = 48
+				limits := make([]uint64, 0, 3+steps)
+				limits = append(limits, rowsPeak-1, rowsPeak, rowsPeak+1)
+				for step := range uint64(steps) {
+					limits = append(limits, high/3+(high-high/3)*step/steps)
+				}
+				for _, limit := range limits {
+					want, wantErr := run(true, from, limit)
+					got, gotErr := run(false, from, limit)
+					if wantErr == nil {
+						require.NoError(t, gotErr, "limit %d from input %d", limit, from)
+						requireKeyValueRows(t, &got.batches, inputs)
+						if got.batches.reserved.bat == nil {
+							require.LessOrEqual(t, got.controller.used.Load(), want.controller.used.Load(),
+								"nothing unused is held after the withdrawal")
+						}
+						if got.batches.noSpeculation && got.batches.reserved.bat == nil {
+							withdrawn++
+						}
+					} else {
+						require.True(t, mpool.IsRetryableAllocationCapacity(wantErr))
+						if gotErr != nil {
+							require.True(t, mpool.IsRetryableAllocationCapacity(gotErr))
+						}
+					}
+					want.close(t, proc.Mp())
+					got.close(t, proc.Mp())
+				}
 			}
-			c.controller.limit.Store(budget)
-			require.NoError(t, run(c, warm))
-			require.True(t, c.batches.noSpeculation)
-			requireKeyValueRows(t, &c.batches, inputs)
-			c.close(t, proc.Mp())
+			require.Positive(t, withdrawn, "some limit must force a withdrawal")
 		})
 	}
+}
+
+// TestWithdrawReservationWithoutHeadroom fills the account with a reserved
+// tail of many rows. The withdrawal must work although not one more byte can
+// be charged, and leave the buffers sized as without speculation.
+func TestWithdrawReservationWithoutHeadroom(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	full := newKeyValueInput(t, proc.Mp(), 0, DefaultBatchSize, 8)
+	defer full.Clean(proc.Mp())
+	many := newKeyValueInput(t, proc.Mp(), DefaultBatchSize, 5000, 8)
+	defer many.Clean(proc.Mp())
+	inputs := []*batch.Batch{full, many}
+
+	rows := newAccountedCopy(t, proc.Mp(), true)
+	reserved := newAccountedCopy(t, proc.Mp(), false)
+	for _, in := range inputs {
+		require.NoError(t, rows.batches.CopyIntoBatchesWithAllocation(in, proc, rows.selection))
+		require.NoError(t, reserved.batches.CopyIntoBatchesWithAllocation(in, proc, reserved.selection))
+	}
+	require.Greater(t, reserved.controller.used.Load(), rows.controller.used.Load())
+
+	peak := reserved.controller.peak.Load()
+	reserved.controller.limit.Store(reserved.controller.used.Load())
+	require.NoError(t, reserved.batches.withdrawReservation())
+	require.Equal(t, rows.controller.used.Load(), reserved.controller.used.Load())
+	require.Equal(t, peak, reserved.controller.peak.Load(), "nothing more was charged")
+	for i, vec := range reserved.batches.Buf[1].Vecs {
+		require.Equal(t, rows.batches.Buf[1].Vecs[i].Capacity(), vec.Capacity())
+	}
+	requireKeyValueRows(t, &reserved.batches, inputs)
+	rows.close(t, proc.Mp())
+	reserved.close(t, proc.Mp())
+}
+
+// TestWithdrawReservationAfterSpill takes the reserved tail out of Buf, as
+// spilling does. The withdrawal must not touch a batch that has a new owner.
+func TestWithdrawReservationAfterSpill(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	c := newAccountedCopy(t, proc.Mp(), false)
+	for _, rows := range []int{DefaultBatchSize, 10} {
+		in := newKeyValueInput(t, proc.Mp(), 0, rows, 8)
+		defer in.Clean(proc.Mp())
+		require.NoError(t, c.batches.CopyIntoBatchesWithAllocation(in, proc, c.selection))
+	}
+	tail := c.batches.Buf[1]
+	require.Same(t, tail, c.batches.reserved.bat)
+	c.batches.Buf = c.batches.Buf[:1]
+	require.NoError(t, c.batches.withdrawReservation())
+	require.Equal(t, DefaultBatchSize, tail.Vecs[0].Capacity())
+	require.Nil(t, c.batches.reserved.bat)
+	tail.Clean(c.batches.Pool())
+	c.close(t, proc.Mp())
 }
 
 // TestBoundedCopyReservesOneBatchSpeculatively checks a bounded copy whose

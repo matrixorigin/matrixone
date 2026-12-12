@@ -6540,29 +6540,23 @@ func (v *Vector) alloc(mp *mpool.MPool, size int) ([]byte, error) {
 	return v.mp.Alloc(size, true)
 }
 
-// FitData returns the fixed-width capacity of a flat vector past its length
-// to mp, the vector's own pool. It allocates a buffer of exactly Length()
-// entries before it frees the old one, so it needs room for the entries the
-// vector holds; on failure the vector is unchanged. The area and the null
-// bitmap are not changed. Other classes are left as they are.
-func (v *Vector) FitData(mp *mpool.MPool) error {
+// ShrinkData cuts the fixed-width buffer of a flat vector down to size bytes
+// and returns the rest to mp, the vector's own pool. It needs no free capacity
+// in mp (see MPool.Shrink). size is raised to what the vector's rows take. The
+// area and the null bitmap are not changed, and neither is a vector of another
+// class. On error the vector is unchanged.
+func (v *Vector) ShrinkData(size int, mp *mpool.MPool) error {
 	if err := v.checkPool(mp); err != nil {
 		return err
 	}
-	size := v.length * v.typ.TypeSize()
-	if v.class != FLAT || size >= cap(v.data) {
+	if v.class != FLAT {
 		return nil
 	}
-	var data []byte
-	if size > 0 {
-		var err error
-		if data, err = v.mp.Alloc(size, true); err != nil {
-			return err
-		}
-		copy(data, v.data[:size])
+	data, err := v.mp.Shrink(v.data, max(size, v.length*v.typ.TypeSize()))
+	if err != nil {
+		return err
 	}
-	v.mp.Free(v.data)
-	v.data = data[:cap(data)]
+	v.data = data
 	return nil
 }
 

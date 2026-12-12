@@ -16,6 +16,7 @@ package colexec
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -34,10 +35,42 @@ type Batches struct {
 	// pool is the pool every vector in Buf was created with: allocation, or
 	// the process pool when unaccounted. Buf is freed with it.
 	pool *mpool.MPool
-	// noSpeculation stops whole-batch reservations for the rest of the build,
-	// once a copy was refused for capacity or a bounded copy closed a batch
-	// early.
+	// noSpeculation stops new whole-batch reservations for the rest of the
+	// build, once a copy was refused for capacity or a bounded copy closed a
+	// batch early. It says nothing about the reservation already held.
 	noSpeculation bool
+	// reserved is the reservation held, which a refused copy withdraws.
+	reserved batchReservation
+}
+
+// batchReservation is the one retained batch that was opened for a whole batch
+// and is not full. bat is nil when there is none.
+type batchReservation struct {
+	bat *batch.Batch
+	// rowsCap holds, for each vector, the size in bytes its fixed-width buffer
+	// would have if the batch had been sized for its rows alone.
+	rowsCap []int64
+}
+
+// open starts a reservation for bat.
+func (r *batchReservation) open(bat *batch.Batch) {
+	r.bat = bat
+	r.rowsCap = append(r.rowsCap[:0], make([]int64, len(bat.Vecs))...)
+}
+
+// appended follows one append to the reserved batch, growing rowsCap as the
+// append would have grown the buffers. A full batch holds nothing unused.
+func (r *batchReservation) appended() {
+	rows := r.bat.RowCount()
+	if rows == DefaultBatchSize {
+		r.bat = nil
+		return
+	}
+	for i, vec := range r.bat.Vecs {
+		if size, ok := mpool.GrowCapacity(r.rowsCap[i], int64(rows*vec.GetType().TypeSize())); ok {
+			r.rowsCap[i] = size
+		}
+	}
 }
 
 // Pool returns the pool the retained batches were created with, or nil when
@@ -74,6 +107,7 @@ func (bs *Batches) Clean(mp *mpool.MPool) {
 	bs.allocation = nil
 	bs.pool = nil
 	bs.noSpeculation = false
+	bs.reserved.bat = nil
 }
 
 // Allocation returns the MPool view the retained batches allocate through,
@@ -90,6 +124,7 @@ func (bs *Batches) CleanOnlyData() {
 	bs.MemSize = 0
 	bs.pool = nil
 	bs.noSpeculation = false
+	bs.reserved.bat = nil
 }
 
 // Reset forgets Buf without freeing it; its owner frees it with Pool().
@@ -100,6 +135,7 @@ func (bs *Batches) Reset() {
 	bs.MemSize = 0
 	bs.pool = nil
 	bs.noSpeculation = false
+	bs.reserved.bat = nil
 }
 
 // copy from input batch into batches
@@ -142,58 +178,57 @@ func (bs *Batches) CopyIntoBoundedBatches(
 	return bs.copyWithAllocation(src, proc, selection, mpool.MaxAllocationSize())
 }
 
-// copyWithAllocation copies src, reserving whole batches speculatively. A
-// copy refused for capacity is retried once without speculation: the
-// refused attempt is rolled back, the unused capacity of the retained
-// batches is returned, and no batch is reserved whole for the rest of the
-// build. src and the rows retained before the call are kept either way.
+// copyWithAllocation copies src, reserving whole batches speculatively. When
+// a copy is refused for capacity and speculation held some of it, the refused
+// attempt is rolled back, the reservation is withdrawn, and the copy runs once
+// more without speculation. The retained batches then have the buffer sizes
+// they would have without speculation, so the retry is refused only if a build
+// that never speculated would be. src and the rows retained before the call
+// are kept either way.
 func (bs *Batches) copyWithAllocation(
 	src *batch.Batch,
 	proc *process.Process,
 	selection *mpool.MPool,
 	allocationLimit int64,
 ) error {
-	err := bs.copyOnce(src, proc, selection, allocationLimit)
-	if err == nil || bs.noSpeculation || !mpool.IsRetryableAllocationCapacity(err) {
+	speculated, err := bs.copyOnce(src, proc, selection, allocationLimit)
+	if err == nil || !mpool.IsRetryableAllocationCapacity(err) ||
+		!speculated && bs.reserved.bat == nil {
 		return err
 	}
 	bs.noSpeculation = true
-	if fitErr := bs.fitRetained(); fitErr != nil &&
-		!mpool.IsRetryableAllocationCapacity(fitErr) {
-		return errors.Join(err, fitErr)
+	if withdrawErr := bs.withdrawReservation(); withdrawErr != nil {
+		return errors.Join(err, withdrawErr)
 	}
-	return bs.copyOnce(src, proc, selection, allocationLimit)
-}
-
-// fitRetained returns the fixed-width capacity of the retained batches past
-// their rows. A vector that cannot be refitted for capacity keeps its buffer,
-// and the others are still refitted; any other error stops at once.
-func (bs *Batches) fitRetained() (err error) {
-	for _, bat := range bs.Buf {
-		for _, vec := range bat.Vecs {
-			if vec == nil || vec.IsReadOnly() {
-				continue
-			}
-			if fitErr := vec.FitData(bs.pool); fitErr != nil {
-				err = fitErr
-				if !mpool.IsRetryableAllocationCapacity(fitErr) {
-					return err
-				}
-			}
-		}
-	}
+	_, err = bs.copyOnce(src, proc, selection, allocationLimit)
 	return err
 }
 
-// copyOnce copies src, restoring the batches as they were if it fails.
+// withdrawReservation cuts the reserved batch down to the buffers it would
+// have without the reservation.
+func (bs *Batches) withdrawReservation() error {
+	// Spilling takes batches out of Buf without telling us.
+	if bat := bs.reserved.bat; bat != nil && slices.Contains(bs.Buf, bat) {
+		for i, vec := range bat.Vecs {
+			if err := vec.ShrinkData(int(bs.reserved.rowsCap[i]), bs.pool); err != nil {
+				return err
+			}
+		}
+	}
+	bs.reserved.bat = nil
+	return nil
+}
+
+// copyOnce copies src, restoring the batches as they were if it fails. It
+// reports whether it asked for a whole-batch reservation.
 func (bs *Batches) copyOnce(
 	src *batch.Batch,
 	proc *process.Process,
 	selection *mpool.MPool,
 	allocationLimit int64,
-) (err error) {
+) (speculated bool, err error) {
 	if len(bs.Buf) > 0 && !mpool.SameView(bs.allocation, selection) {
-		return mpool.ErrAllocationAccountMismatch
+		return false, mpool.ErrAllocationAccountMismatch
 	}
 
 	originalLen := len(bs.Buf)
@@ -213,7 +248,7 @@ func (bs *Batches) copyOnce(
 			tailCheckpoints = localTailCheckpoints[:len(originalTail.Vecs)]
 		}
 		if err := originalTail.OwnReadOnlyVectors(allocationMP(proc, selection)); err != nil {
-			return err
+			return false, err
 		}
 		for i := range originalTail.Vecs {
 			tailCheckpoints[i] = originalTail.Vecs[i].MakeAppendCheckpoint()
@@ -224,8 +259,18 @@ func (bs *Batches) copyOnce(
 		bs.allocation = selection
 		bs.pool = allocationMP(proc, selection)
 	}
-	if err = bs.copyIntoBatches(src, proc, selection, allocationLimit); err == nil {
-		return nil
+	var opened *batch.Batch
+	speculated, opened, err = bs.copyIntoBatches(src, proc, selection, allocationLimit)
+	if err == nil {
+		if originalTail != nil && originalTail == bs.reserved.bat &&
+			originalTail.RowCount() != originalTailRows {
+			bs.reserved.appended()
+		}
+		if opened != nil {
+			bs.reserved.open(opened)
+			bs.reserved.appended()
+		}
+		return speculated, nil
 	}
 	for i := originalLen; i < len(bs.Buf); i++ {
 		bs.Buf[i].Clean(allocationMP(proc, selection))
@@ -250,20 +295,22 @@ func (bs *Batches) copyOnce(
 		bs.allocation = originalAllocation
 		bs.pool = originalPool
 	}
-	return err
+	return speculated, err
 }
 
+// copyIntoBatches does the copy. It reports whether it asked for a whole-batch
+// reservation, and returns the batch that got one and is not full.
 func (bs *Batches) copyIntoBatches(
 	src *batch.Batch,
 	proc *process.Process,
 	selection *mpool.MPool,
 	allocationLimit int64,
-) (err error) {
+) (speculated bool, opened *batch.Batch, err error) {
 	if bs.Buf == nil {
 		bs.Buf = make([]*batch.Batch, 0, 16)
 	}
 	if len(bs.Buf) > 0 && !mpool.SameView(bs.allocation, selection) {
-		return mpool.ErrAllocationAccountMismatch
+		return false, nil, mpool.ErrAllocationAccountMismatch
 	}
 
 	var tmp *batch.Batch
@@ -281,7 +328,7 @@ func (bs *Batches) copyIntoBatches(
 			if tmp != nil {
 				tmp.Clean(allocationMP(proc, selection))
 			}
-			return err
+			return false, nil, err
 		}
 		bs.MemSize += int64(tmp.Size())
 		bs.Buf = append(bs.Buf, tmp)
@@ -290,7 +337,7 @@ func (bs *Batches) copyIntoBatches(
 			//swap the last 2 batches to get right order
 			bs.Buf[lenBuf-2], bs.Buf[lenBuf-1] = bs.Buf[lenBuf-1], bs.Buf[lenBuf-2]
 		}
-		return nil
+		return false, nil, nil
 	}
 
 	offset := 0
@@ -303,7 +350,7 @@ func (bs *Batches) copyIntoBatches(
 		if lenBuf > 0 && bs.Buf[lenBuf-1].RowCount() != DefaultBatchSize {
 			tmp = bs.Buf[lenBuf-1]
 			if len(tmp.Vecs) != len(src.Vecs) {
-				return moerr.NewInternalError(proc.Ctx, "unexpected error happens in batch append")
+				return speculated, nil, moerr.NewInternalError(proc.Ctx, "unexpected error happens in batch append")
 			}
 			rows = min(length-offset, DefaultBatchSize-tmp.RowCount())
 			if allocationLimit != 0 {
@@ -322,34 +369,38 @@ func (bs *Batches) copyIntoBatches(
 			if allocationLimit != 0 {
 				rows = appendableRows(nil, src, offset, rows, allocationLimit)
 				if rows == 0 {
-					return mpool.ErrAllocationAllocatorLimit
+					return speculated, nil, mpool.ErrAllocationAllocatorLimit
 				}
 			}
 			// After the first batch, size the next for a whole batch: sized for
 			// this input alone, it would grow by reallocation, copying its rows
 			// again each time, as later inputs fill it. The reservation is
 			// speculative; copyWithAllocation withdraws it if the budget refuses
-			// the copy. Only the last batch, or the one batch a bounded copy
+			// a copy. Only the last batch, or the one batch a bounded copy
 			// closed early, can hold unused capacity.
 			capacity := rows
-			if lenBuf > 0 && !bs.noSpeculation {
+			if lenBuf > 0 && rows < DefaultBatchSize && !bs.noSpeculation {
 				capacity = DefaultBatchSize
+				speculated = true
 			}
 			tmp, err = proc.NewBatchFromSrcWithAllocation(src, capacity, selection)
 			if err != nil {
-				return err
+				return speculated, nil, err
+			}
+			if capacity > rows {
+				opened = tmp
 			}
 			bs.Buf = append(bs.Buf, tmp)
 		}
 		if err = appendBatchRange(tmp, src, offset, rows, proc, allocationMP(proc, selection)); err != nil {
-			return err
+			return speculated, nil, err
 		}
 		if tmp.RowCount() == DefaultBatchSize {
 			bs.MemSize += int64(tmp.Size())
 		}
 		offset += rows
 	}
-	return nil
+	return speculated, opened, nil
 }
 
 // appendableRows projects UnionBatch's physical copies, one column at a time.

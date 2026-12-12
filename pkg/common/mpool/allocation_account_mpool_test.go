@@ -622,6 +622,105 @@ func TestMPoolAccountedReallocZero(t *testing.T) {
 	finalizeTestAllocationAccount(t, registry, account)
 }
 
+// Shrink works on a full account and a full pool: it only lowers the charge.
+func TestMPoolShrink(t *testing.T) {
+	const size, kept = 64 << 10, 40 << 10
+	pattern := func(bs []byte) {
+		for i := range bs {
+			bs[i] = byte(i * 7)
+		}
+	}
+	check := func(bs []byte) {
+		for i := range bs {
+			require.Equal(t, byte(i*7), bs[i])
+		}
+	}
+	for _, noLock := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accounted/noLock=%v", noLock), func(t *testing.T) {
+			registry, account := newTestAllocationAccount(t, size, 1)
+			mp := MustNew("accounted-shrink")
+			if noLock {
+				mp = MustNewNoLock("accounted-shrink")
+				require.NoError(t, mp.BindAllocationAccount(account))
+			}
+			defer DeleteMPool(mp)
+			bs, err := mp.AllocAccounted(size, account, testAllocationOwner, testAllocationSite)
+			require.NoError(t, err)
+			pattern(bs)
+			_, err = mp.AllocAccounted(1, account, testAllocationOwner, testAllocationSite)
+			require.ErrorIs(t, err, ErrAllocationAccountCapacity)
+
+			bs, err = mp.Shrink(bs, kept)
+			require.NoError(t, err)
+			require.Len(t, bs, kept)
+			require.Equal(t, kept, cap(bs))
+			check(bs)
+			require.Equal(t, uint64(kept), account.Snapshot().Used)
+			require.Equal(t, uint64(size), account.Snapshot().Peak)
+			require.Equal(t, uint64(kept), registry.CommittedCapacity())
+			require.Equal(t, uint64(1), registry.LiveAllocationMetadata())
+			require.Equal(t, int64(kept), mp.CurrNB())
+
+			// The block still grows and frees under the same charge.
+			same, err := mp.Shrink(bs, kept)
+			require.NoError(t, err)
+			require.Equal(t, kept, cap(same))
+			mp.Free(bs)
+			require.Zero(t, account.Snapshot().Used)
+			bs, err = mp.AllocAccounted(size, account, testAllocationOwner, testAllocationSite)
+			require.NoError(t, err)
+			bs, err = mp.Shrink(bs, 0)
+			require.NoError(t, err)
+			require.Nil(t, bs)
+			require.Zero(t, mp.CurrNB())
+			finalizeTestAllocationAccount(t, registry, account)
+		})
+	}
+	t.Run("full pool", func(t *testing.T) {
+		mp, err := NewMPool("shrink-full", 1*MB, NoFixed)
+		require.NoError(t, err)
+		defer DeleteMPool(mp)
+		bs, err := mp.Alloc(1*MB, true)
+		require.NoError(t, err)
+		pattern(bs)
+		_, err = mp.Alloc(1, true)
+		require.Error(t, err)
+		bs, err = mp.Shrink(bs, 600<<10)
+		require.NoError(t, err)
+		check(bs)
+		require.Equal(t, int64(600<<10), mp.CurrNB())
+		more, err := mp.Alloc(1*MB-600<<10, true)
+		require.NoError(t, err, "the released capacity is usable")
+		mp.Free(more)
+
+		other := MustNew("shrink-other")
+		defer DeleteMPool(other)
+		_, err = other.Shrink(bs, 10)
+		require.Error(t, err)
+		_, err = mp.Shrink(bs[:100:200], 10)
+		require.Error(t, err, "only a whole allocation can shrink")
+		_, err = mp.Shrink(bs, -1)
+		require.Error(t, err)
+		mp.Free(bs)
+		require.Zero(t, mp.CurrNB())
+	})
+	t.Run("admitted is left as it is", func(t *testing.T) {
+		mp := MustNew("shrink-admitted")
+		defer DeleteMPool(mp)
+		charged := 0
+		bs, err := mp.AllocAdmitted(size, func(n uint64) (func(), error) {
+			charged += int(n)
+			return func() { charged -= int(n) }, nil
+		})
+		require.NoError(t, err)
+		bs, err = mp.Shrink(bs, kept)
+		require.NoError(t, err)
+		require.Equal(t, size, cap(bs))
+		mp.Free(bs)
+		require.Zero(t, charged)
+	})
+}
+
 func TestMPoolAccountedSealRejectsGrowth(t *testing.T) {
 	registry, account := newTestAllocationAccount(t, 512, 2)
 	mp := MustNew("accounted-sealed-growth")
