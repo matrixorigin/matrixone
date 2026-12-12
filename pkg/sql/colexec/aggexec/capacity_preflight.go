@@ -1228,7 +1228,10 @@ func (ae *aggExec) preflightFixedDistinctBatchFillArgs(
 	var plan distinctFixedPreflightPlan
 	var batch distinctFixedBatch
 	batch.reset()
-	admission := &ae.distinctFixedAdmission
+	if ae.distinctFixedAdmission == nil {
+		ae.distinctFixedAdmission = new(distinctFixedAdmissionPlan)
+	}
+	admission := ae.distinctFixedAdmission
 	for i, group := range groups {
 		// Preserve the complete input mapping, including duplicates, NULL rows,
 		// and GroupNotMatched.  `publish` is the separate publication bitmap;

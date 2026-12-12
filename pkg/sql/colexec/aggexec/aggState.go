@@ -2051,11 +2051,14 @@ type aggExec struct {
 	mp     *mpool.MPool
 	baseMP *mpool.MPool
 	aggInfo
-	chunkSize              int
-	state                  []aggState
-	standby                []aggState
-	allocation             *AllocationAccount
-	distinctFixedAdmission distinctFixedAdmissionPlan
+	chunkSize  int
+	state      []aggState
+	standby    []aggState
+	allocation *AllocationAccount
+	// distinctFixedAdmission is the fixed-width DISTINCT preflight's plan for
+	// the following BatchFill, about 4.4 KiB. Only a DISTINCT executor makes
+	// one, at its first preflight.
+	distinctFixedAdmission *distinctFixedAdmissionPlan
 	// wireScratch holds a narrow chunk's first state vector in its wire type
 	// while a writer reads it (wireChunk). It is created on the first such
 	// write, reused, and freed with the executor.
@@ -2685,7 +2688,7 @@ func (ag *aggState) size() int64 {
 }
 
 func (ae *aggExec) Free() {
-	ae.distinctFixedAdmission.reset()
+	ae.distinctFixedAdmission = nil
 	for _, st := range ae.state {
 		st.free(ae.mp)
 	}
@@ -2854,7 +2857,7 @@ func (ae *aggExec) batchFillFixedDistinctArgs(
 	width int,
 ) error {
 	if ae.distinctFixedAdmission.matches(offset, groups, vec) {
-		plan := &ae.distinctFixedAdmission
+		plan := ae.distinctFixedAdmission
 		plan.valid = false
 		for i, group := range groups {
 			if !plan.publish[i] {
