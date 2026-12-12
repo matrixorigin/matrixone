@@ -36,7 +36,7 @@ func TestIssue34411ConcurrentNextval(t *testing.T) {
 		defer cancel()
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
 		db.SetMaxOpenConns(5)
@@ -86,17 +86,45 @@ func TestIssue34411ConcurrentNextval(t *testing.T) {
 			require.NoError(t, holderTx.QueryRowContext(ctx, "select nextval('"+sequence+"')").Scan(&held))
 			require.Equal(t, 1, held)
 
+			query := "select nextval('" + sequence + "')"
+			multi := strings.HasPrefix(action, "multi_")
+			if multi {
+				// The first statement publishes a value before the second
+				// waits. The third and fourth read both statement results.
+				first := "prior_" + sequence
+				_, err = waiter.ExecContext(ctx, "create sequence "+first+" start with 11")
+				require.NoError(t, err)
+				query = "select nextval('" + first + "');" + query + ";select currval('" + first + "');select lastval()"
+			}
 			waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			type allocation struct {
-				value int
-				err   error
+				values []int
+				err    error
 			}
 			waitDone := make(chan allocation, 1)
 			go func() {
 				var result allocation
-				result.err = waiter.QueryRowContext(waitCtx, "select nextval('"+sequence+"')").Scan(&result.value)
-				waitDone <- result
+				defer func() { waitDone <- result }()
+				rows, err := waiter.QueryContext(waitCtx, query)
+				if err != nil {
+					result.err = err
+					return
+				}
+				defer rows.Close()
+				for {
+					for rows.Next() {
+						var value int
+						if result.err = rows.Scan(&value); result.err != nil {
+							return
+						}
+						result.values = append(result.values, value)
+					}
+					if !rows.NextResultSet() {
+						result.err = rows.Err()
+						return
+					}
+				}
 			}()
 
 			// Release the holder only once NEXTVAL is queued on this sequence.
@@ -139,7 +167,7 @@ func TestIssue34411ConcurrentNextval(t *testing.T) {
 			}
 
 			want := 2
-			if action == "rollback" {
+			if strings.HasSuffix(action, "rollback") {
 				require.NoError(t, holderTx.Rollback())
 				want = 1
 			} else {
@@ -147,13 +175,17 @@ func TestIssue34411ConcurrentNextval(t *testing.T) {
 			}
 			result := <-waitDone
 			require.NoError(t, result.err)
-			require.Equal(t, want, result.value)
+			if multi {
+				require.Equal(t, []int{11, want, 11, want}, result.values)
+			} else {
+				require.Equal(t, []int{want}, result.values)
+			}
 			var next int
 			require.NoError(t, waiter.QueryRowContext(ctx, "select nextval('"+sequence+"')").Scan(&next))
 			require.Equal(t, want+1, next, "the waiter connection must remain usable after lock handoff")
 		}
 
-		for _, action := range []string{"commit", "rollback", "timeout"} {
+		for _, action := range []string{"commit", "rollback", "multi_commit", "multi_rollback", "timeout"} {
 			t.Run(action, func(t *testing.T) { runContention(t, action) })
 		}
 	})
