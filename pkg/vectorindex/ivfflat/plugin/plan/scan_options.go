@@ -28,6 +28,9 @@ const FirstRoundLimitExpr = "first_round_limit"
 // ScanOptions are the static ivfflat settings an IndexSearchScan carries in
 // algo_options.
 type ScanOptions struct {
+	// EstimatedEntryBytes is a cache placement hint for the whole index,
+	// not the rows expected from a single probe. Zero means unknown.
+	EstimatedEntryBytes int64 `json:"estimated_entry_bytes,omitempty"`
 	// InitialProbeCount is the number of centroid buckets of the first round.
 	InitialProbeCount uint32 `json:"initial_probe_count,omitempty"`
 	// BucketExpandStep is nonzero for a search that widens in rounds

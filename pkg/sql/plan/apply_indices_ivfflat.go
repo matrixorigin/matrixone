@@ -764,6 +764,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
 	}
+	// Repeated probes can cover every list. Estimate just the vector payload
+	// for like-for-like storage, without another catalog or statistics lookup.
+	if !ivfCtx.lossyEntries && scanNode.Stats != nil {
+		typ := types.Type{Oid: types.T(ivfCtx.partType.Id), Width: ivfCtx.partType.Width}
+		if typ.Oid.IsArrayRelate() && typ.Width > 0 {
+			size := scanNode.Stats.TableCnt * float64(typ.ArrayCellBytes())
+			if size > 0 && size < math.MaxInt64 {
+				scanOptions.EstimatedEntryBytes = int64(size)
+			}
+		}
+	}
 	// pre and iterative searches whose filters all run in the index search select the
 	// entries that pass them once; iterative rounds extend their lists to the row limit.
 	if ivfCtx.pushdownEnabled && !vecCtx.hasMembership && len(decisionFilters) == 0 && len(typedPreFilters) > 0 {

@@ -35,7 +35,7 @@ Goals (requirements):
 - **Memory prefetch objects.** A prefetched range up to a memory limit is held in memory
   while it downloads, so reads of it do not wait for a file.
 - **The index-file cache stays a separate cache,** with its own capacity, directory,
-  eviction and idle TTL. IVF-Flat entries objects are cached in it.
+  eviction and idle TTL. IVF-Flat entries objects normally use it.
 - One kind of fill, one registry, one join rule, one publisher, one object storage server.
 - The same bytes and the same errors for every read as on main.
 - No deadlock, by construction; no work dropped to escape a stall; no read failed by a
@@ -657,6 +657,12 @@ its leader's caller code ends with its own context.
   through the index-file cache (HNSW, IVF-PQ, CAGRA, fulltext2) are cached whether the
   disk cache is enabled or disabled. IVF-Flat entries objects are cached in it only while
   the disk cache is enabled; with it disabled they are read from the file service.
+  For IVF-Flat index searches the planner estimates the uncompressed vector payload
+  (source row estimate times vector width, for matching entry types). If its estimated
+  per-partition share exceeds the index-file capacity but fits the regular disk cache,
+  the reader uses the regular cache and its existing narrow/range read policies instead.
+  This is a placement hint, not a reservation. Missing estimates, lossy entries, and
+  working sets too large for both tiers keep the existing routing. No cache is resized.
 - **A read that skips disk-cache writes and does not fit in memory makes no fill.** It
   takes bytes a fill or cache already holds and reads the rest from object storage
   itself.

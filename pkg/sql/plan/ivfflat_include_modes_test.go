@@ -951,6 +951,7 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				scanNode.TableDef.Indexes = append(scanNode.TableDef.Indexes, def)
 			}
 			scanNode.Stats = &plan.Stats{TableCnt: 1e6, Selectivity: tc.selectivity}
+			scanNode.TableDef.Cols[1].Typ.Width = 2
 			scanTag := scanNode.BindingTags[0]
 			vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, tc.mode, 0)
 			vecCtx.providerNodeID = -1
@@ -1025,6 +1026,7 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 			multiRound, err := ivfflatplan.MultiRound(search.IndexSearchScan)
 			require.NoError(t, err)
 			opts := testIvfScanOptions(t, search.IndexSearchScan)
+			require.Equal(t, int64(1e6*2*4), opts.EstimatedEntryBytes, "all vectors, not the filtered row estimate")
 			// Rounds widen the lists (multiRound), or a membership search widens (Iterative).
 			require.Equal(t, tc.want == "iterative", multiRound || opts.Iterative)
 			if tc.want == "iterative" {
