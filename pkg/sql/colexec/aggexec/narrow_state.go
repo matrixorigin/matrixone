@@ -268,11 +268,11 @@ func (exec *sumAvgDecExec[A, S]) addAvg(x int, y uint64, v S, count int64) error
 // narrowDecimalArgument reports whether an executor keeps narrow sums: for
 // decimal arguments, whose sums mostly fit int64. Integer arguments keep
 // their own int64 paths, and a DISTINCT state saves its arguments instead.
-func narrowDecimalArgument[A sumAvgDecimalArg](isDistinct bool) bool {
+func narrowDecimalArgument[A sumAvgDecimalArg]() bool {
 	var a A
 	switch any(a).(type) {
 	case types.Decimal64, types.Decimal128:
-		return !isDistinct
+		return true
 	}
 	return false
 }

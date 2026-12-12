@@ -624,6 +624,13 @@ func (ctr *container) makeAggregateExecutor(
 	return nil
 }
 
+// mergeOne folds group src of from into output group dst of aggregate idx;
+// from may be that aggregate's own executor.
+func (ctr *container) mergeOne(idx int, from aggexec.AggFuncExec, dst, src int) error {
+	ctr.mergeGroup[0] = uint64(dst + 1)
+	return ctr.batAggs[idx].BatchMerge(from, src, ctr.mergeGroup[:])
+}
+
 func (ctr *container) newAggregateExecutor(
 	idx int,
 	ap *Window,
@@ -1198,7 +1205,7 @@ func (ctr *container) processCumulativeAggregateFuncRange(
 			if err := ctr.runningAgg.Fill(0, j, ctr.aggVecs[idx].Vec); err != nil {
 				return nil, err
 			}
-			if err := ctr.batAggs[idx].Merge(ctr.runningAgg, group, 0); err != nil {
+			if err := ctr.mergeOne(idx, ctr.runningAgg, group, 0); err != nil {
 				return nil, err
 			}
 		} else {
@@ -1208,7 +1215,7 @@ func (ctr *container) processCumulativeAggregateFuncRange(
 				// One Merge replaces at least two repeated Fill calls, without a
 				// separate running-state allocation. At a chunk/partition boundary
 				// reconstruct the first prefix through the original evaluator.
-				if err := ctr.batAggs[idx].Merge(ctr.batAggs[idx], group, group-1); err != nil {
+				if err := ctr.mergeOne(idx, ctr.batAggs[idx], group, group-1); err != nil {
 					return nil, err
 				}
 				first = j
@@ -1354,7 +1361,7 @@ func (ctr *container) processSlidingAggregateFuncRange(
 		if prefix {
 			err = aggexec.SnapshotWindowPrefix(ctr.batAggs[idx], ctr.runningAgg, j-outputStart, 0)
 		} else {
-			err = ctr.batAggs[idx].Merge(ctr.runningAgg, j-outputStart, 0)
+			err = ctr.mergeOne(idx, ctr.runningAgg, j-outputStart, 0)
 		}
 		if err != nil {
 			return nil, err
