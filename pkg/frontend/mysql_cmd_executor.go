@@ -4369,6 +4369,14 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
+	// SET TRANSACTION configures a future transaction. Opening a workspace
+	// here would consume the previous setting or start an implicit txn.
+	if _, ok := execCtx.stmt.(*tree.SetTransaction); ok {
+		if client, ok := ses.(*Session); ok {
+			_, err = execInFrontend(client, execCtx)
+			return err
+		}
+	}
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error
 	//derived stmt shares the same txn with ancestor.

@@ -263,6 +263,7 @@ func (tc *TransactionCharacteristic) Format(ctx *FmtCtx) {
 type SetTransaction struct {
 	statementImpl
 	Global        bool
+	Session       bool
 	CharacterList []*TransactionCharacteristic
 }
 
@@ -270,6 +271,8 @@ func (node *SetTransaction) Format(ctx *FmtCtx) {
 	ctx.WriteString("set")
 	if node.Global {
 		ctx.WriteString(" global")
+	} else if node.Session {
+		ctx.WriteString(" session")
 	}
 	ctx.WriteString(" transaction ")
 

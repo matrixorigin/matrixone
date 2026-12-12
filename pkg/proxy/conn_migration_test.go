@@ -434,3 +434,42 @@ func TestMigrateConnSourceRefusalStopsBeforeRouting(t *testing.T) {
 	require.Equal(t, 1, source.sourceCalls)
 	require.Zero(t, router.cnt)
 }
+
+func TestReviewReadOnlyMigration(t *testing.T) {
+	for sql, want := range map[string]string{
+		"SET SESSION transaction_read_only=1; SELECT 1":                            "1",
+		"SELECT ';'; SET SESSION TRANSACTION READ ONLY":                            "1",
+		"SET SESSION transaction_read_only=1; SET SESSION transaction_read_only=0": "0",
+		"SET SESSION TRANSACTION READ WRITE":                                       "0",
+		"SET TRANSACTION READ ONLY; SELECT 1":                                      "",
+		"SET @transaction_read_only=1; SELECT 1":                                   "",
+		"SET GLOBAL transaction_read_only=1; SELECT 1":                             "",
+	} {
+		event, consumed := makeEvent(makeSimplePacket(sql), nil)
+		require.False(t, consumed)
+		if want == "" {
+			require.Nil(t, event, sql)
+			continue
+		}
+		require.IsType(t, &setVarEvent{}, event, sql)
+		require.Equal(t, "set session transaction_read_only="+want, event.(*setVarEvent).stmt, sql)
+	}
+	handler := func(_ context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
+		assert.Equal(t, []string{"set session transaction_read_only=1"}, req.MigrateConnToRequest.SetVarStmts)
+		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{Success: true}
+		return nil
+	}
+	runTestWithQueryServiceHandler(t, metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}, handler, func(cc *clientConn, addr string) {
+		event, _ := makeEvent(makeSimplePacket("set session transaction_read_only=1; select 1"), nil)
+		set := event.(*setVarEvent)
+		// Collect the event acknowledgement synchronously, without a tunnel.
+		set.waitC = make(chan struct{}, 1)
+		require.NoError(t, cc.handleSetVar(set))
+		source, err := cc.migrationSourceContext(t.Context(), addr)
+		require.NoError(t, err)
+		local, remote := net.Pipe()
+		defer local.Close()
+		defer remote.Close()
+		require.NoError(t, cc.migrateConnTo(newMockServerConn(local), source))
+	})
+}

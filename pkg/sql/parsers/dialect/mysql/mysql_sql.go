@@ -16238,7 +16238,7 @@ yydefault:
 //line mysql_sql.y:2748
 		{
 			yyLOCAL = &tree.SetTransaction{
-				Global:        false,
+				Session:       true,
 				CharacterList: yyDollar[4].transactionCharacteristicListUnion(),
 			}
 		}

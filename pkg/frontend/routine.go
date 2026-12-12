@@ -645,7 +645,7 @@ func (rt *Routine) migrateConnectionFromWithContext(
 	// migrate, so a transferred client would keep handle strings that resolve
 	// to nothing on the target. Fail closed like pending long-data below;
 	// the client can disconnect its handles and retry.
-	if ses.hasForeignConns() {
+	if ses.hasForeignConns() || ses.hasPendingTxnAccessMode() {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	roleState := migrationRoleState(ses)

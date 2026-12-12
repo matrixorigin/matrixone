@@ -2747,7 +2747,7 @@ set_transaction_stmt:
 |   SET SESSION TRANSACTION transaction_characteristic_list
     {
         $$ = &tree.SetTransaction{
-            Global: false,
+            Session: true,
             CharacterList: $4,
             }
     }

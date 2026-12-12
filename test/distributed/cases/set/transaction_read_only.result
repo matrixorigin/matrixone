@@ -20,5 +20,23 @@ select id from txn_ro order by id;
 id
 1
 2
+set transaction read only;
+begin;
+set @x = 1;
+insert into txn_ro values (3);
+Cannot execute statement in a READ ONLY transaction.
+commit and chain;
+insert into txn_ro values (4);
+Cannot execute statement in a READ ONLY transaction.
+rollback and chain;
+insert into txn_ro values (5);
+Cannot execute statement in a READ ONLY transaction.
+rollback;
+set session transaction read only;
+start transaction;
+insert into txn_ro values (6);
+Cannot execute statement in a READ ONLY transaction.
+rollback;
+set session transaction read write;
 deallocate prepare ro_ins;
 drop table txn_ro;

@@ -39,9 +39,15 @@ func IsAdministrativeStatement(stmt tree.Statement) bool {
 
 // IsParameterModificationStatement checks the statement is the statement of parameter modification statement.
 func IsParameterModificationStatement(stmt tree.Statement) bool {
-	switch stmt.(type) {
+	switch st := stmt.(type) {
 	case *tree.SetVar:
-		return true
+		// SET @user_var changes no system parameter and must leave BEGIN open.
+		for _, a := range st.Assignments {
+			if a.System {
+				return true
+			}
+		}
+		return len(st.Assignments) == 0
 	}
 	return false
 }
@@ -215,7 +221,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 	case *tree.Insert, *tree.Update, *tree.Delete, *tree.Select, *tree.Load, *tree.MoDump, *tree.DumpTable, *tree.LoadTable, *tree.ValuesStatement, *tree.Replace:
 		return true, nil
 		//transaction
-	case *tree.BeginTransaction, *tree.CommitTransaction, *tree.RollbackTransaction, *tree.SavePoint, *tree.ReleaseSavePoint, *tree.RollbackToSavePoint:
+	case *tree.SetTransaction, *tree.BeginTransaction, *tree.CommitTransaction, *tree.RollbackTransaction, *tree.SavePoint, *tree.ReleaseSavePoint, *tree.RollbackToSavePoint:
 		return true, nil
 		//show
 	case *tree.ShowCreateTable,

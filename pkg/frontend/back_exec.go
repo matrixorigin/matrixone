@@ -452,6 +452,11 @@ func doComQueryInBack(
 	proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntent(backSes)
 	proc.SetAffectedRows(backSes.lastAffectedRows)
 	bindBackExecSession(proc, backSes)
+	if backSes.procedureReadOnly {
+		if owner := upstreamUserSession(backSes); owner != nil {
+			proc.Base.SessionInfo.SqlHelper = owner.GetSqlHelper()
+		}
+	}
 	proc.SetStmtProfile(&backSes.stmtProfile)
 	proc.SetResolveVariableFunc(backSes.txnCompileCtx.ResolveVariable)
 	proc.SetResolveVariableIsBinFunc(backSes.txnCompileCtx.ResolveVariableIsBin)
@@ -648,6 +653,16 @@ func affectedRowsForStatement(execCtx *ExecCtx) int64 {
 	return 0
 }
 
+// Only the procedure executor inherits user constraints. Background catalog
+// work has its own transaction and does not execute the caller's statements.
+func (back *backSession) inheritProcedureAccess(caller FeSession) {
+	if parent, ok := caller.(*backSession); ok {
+		back.procedureReadOnly = parent.procedureReadOnly
+	} else if th := caller.GetTxnHandler(); th != nil {
+		_, back.procedureReadOnly = th.readOnlyMode()
+	}
+}
+
 // bindBackExecSession preserves the caller's session scope for SQL executed by
 // a frontend background executor. The back session forwards temporary-table
 // aliases to its upstream session, while the upstream ID keeps physical table
@@ -669,6 +684,9 @@ func executeStmtInBack(backSes *backSession,
 	var cmpBegin time.Time
 	var ret interface{}
 
+	if backSes.procedureReadOnly && statementRequiresPersistentWriteAccess(backSes, execCtx.stmt, backSes.GetDatabaseName()) {
+		return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
+	}
 	if err = checkProcedureProtectedWrites(execCtx.reqCtx, backSes, execCtx.stmt, nil); err != nil {
 		return err
 	}
@@ -1080,6 +1098,7 @@ type backSession struct {
 	feSessionImpl
 	parentBackSession *backSession
 	protectedPolicy   *derivedProtectedPolicy
+	procedureReadOnly bool
 	// Internal background work does not share a client's procedure scope.
 	procedure *procedureExecutionScope
 	// routingIntent is the immutable statement-owned scheduling snapshot. A
@@ -1613,6 +1632,12 @@ type SqlHelper struct {
 }
 
 func (sh *SqlHelper) CheckDatabaseWrite(ctx context.Context, db string) error {
+	// Both nextval and setval pass this gate before touching sequence data.
+	if th := sh.ses.GetTxnHandler(); th != nil {
+		if active, ro := th.readOnlyMode(); active && ro {
+			return moerr.NewCantExecuteInReadOnlyTransaction(ctx)
+		}
+	}
 	allowed, err := checkProtectedDatabaseWrite(ctx, sh.ses, db)
 	if err != nil {
 		return err

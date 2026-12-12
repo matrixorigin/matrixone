@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -81,4 +82,134 @@ func TestReadOnlyTransactionAdmission(t *testing.T) {
 	th.txnReadOnly = resolveTxnReadOnlyAccessMode(ses, parse("start transaction read write"))
 	require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, input, insert))
 	th.invalidateTxnUnsafe()
+}
+
+func parseReadOnlyStatement(t *testing.T, sql string) tree.Statement {
+	t.Helper()
+	st, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err, sql)
+	t.Cleanup(st.Free)
+	return st
+}
+
+func TestReviewTransactionScope(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newMockErrSession2(t, ctx, gomock.NewController(t))
+	defer ses.Close()
+	ec := &ExecCtx{reqCtx: ctx, ses: ses}
+	th := ses.GetTxnHandler()
+	set := func(sql string) {
+		ec.stmt = parseReadOnlyStatement(t, sql)
+		require.NoError(t, executeStmtWithWorkspace(ses, nil, ec))
+		require.False(t, th.InActiveTxn())
+	}
+	insert := parseReadOnlyStatement(t, "insert into t values(1)")
+	set("set transaction read only")
+	require.True(t, ses.hasPendingTxnAccessMode())
+	require.Error(t, enforceReadOnlyTxnAccessMode(ses, ec, &UserInput{}, insert))
+	require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, &UserInput{}, insert))
+	for _, sql := range []string{"begin", "start transaction", "select 1"} {
+		set("set transaction read only")
+		ec.stmt = parseReadOnlyStatement(t, sql)
+		_, begin := ec.stmt.(*tree.BeginTransaction)
+		ec.txnOpt = FeTxnOption{byBegin: begin, autoCommit: true}
+		require.NoError(t, th.Create(ec))
+		require.False(t, ses.hasPendingTxnAccessMode())
+		require.Error(t, enforceReadOnlyTxnAccessMode(ses, ec, &UserInput{}, insert))
+		ec.txnOpt.byRollback = true
+		require.NoError(t, th.Rollback(ec))
+		require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, &UserInput{}, insert))
+	}
+	set("set session transaction read only")
+	require.False(t, ses.hasPendingTxnAccessMode())
+	set("set transaction read write")
+	require.False(t, resolveTxnReadOnlyAccessMode(ses, insert))
+	ec.stmt = insert
+	ec.txnOpt = FeTxnOption{autoCommit: true}
+	require.NoError(t, th.Create(ec))
+	require.NoError(t, th.Commit(ec))
+	require.True(t, resolveTxnReadOnlyAccessMode(ses, insert))
+	require.False(t, resolveTxnReadOnlyAccessMode(ses, parseReadOnlyStatement(t, "start transaction read write")))
+}
+
+func TestReviewUserVariablePreservesTxn(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	th := ses.GetTxnHandler()
+	th.txnOp = newTestTxnOp()
+	th.txnReadOnly = true
+	th.SetOptionBits(OPTION_BEGIN)
+	defer th.invalidateTxnUnsafe()
+	ec := &ExecCtx{reqCtx: context.Background(), ses: ses, stmt: parseReadOnlyStatement(t, "set @x=1,@y=2")}
+	require.NoError(t, th.Commit(ec))
+	require.True(t, th.InActiveTxn())
+	require.Error(t, enforceReadOnlyTxnAccessMode(ses, ec, &UserInput{}, parseReadOnlyStatement(t, "insert into p values(1)")))
+	for _, sql := range []string{"set autocommit=1", "set @x=1,autocommit=1", "drop sequence s"} {
+		require.True(t, NeedToBeCommittedInActiveTransaction(parseReadOnlyStatement(t, sql)), sql)
+	}
+}
+
+func TestReviewTransactionChain(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newMockErrSession2(t, ctx, gomock.NewController(t))
+	defer ses.Close()
+	th := ses.GetTxnHandler()
+	ec := &ExecCtx{reqCtx: ctx, ses: ses, stmt: parseReadOnlyStatement(t, "start transaction read only"), txnOpt: FeTxnOption{byBegin: true, autoCommit: true}}
+	require.NoError(t, th.Create(ec))
+	for _, sql := range []string{"commit and chain", "rollback and chain", "rollback"} {
+		old := th.GetTxn()
+		ec.stmt = parseReadOnlyStatement(t, sql)
+		_, commit := ec.stmt.(*tree.CommitTransaction)
+		ec.txnOpt = FeTxnOption{byCommit: commit, byRollback: !commit}
+		require.NoError(t, finishTxnFunc(ses, nil, ec))
+		active, ro := th.readOnlyMode()
+		require.Equal(t, sql != "rollback", active)
+		require.Equal(t, active, ro)
+		if active {
+			require.NotSame(t, old, th.GetTxn())
+			require.True(t, th.OptionBitsIsSet(OPTION_BEGIN))
+		}
+	}
+}
+
+func TestReviewNestedReadOnlyWrites(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	th := ses.GetTxnHandler()
+	th.txnOp = newTestTxnOp()
+	th.txnReadOnly = true
+	defer th.invalidateTxnUnsafe()
+	child := newBackSession(ses, nil, "db", nil)
+	defer child.Close()
+	child.inheritProcedureAccess(ses)
+	nested := newBackSession(child, nil, "db", nil)
+	defer nested.Close()
+	nested.inheritProcedureAccess(child)
+	for _, s := range []*backSession{child, nested} {
+		require.True(t, s.procedureReadOnly)
+		ec := &ExecCtx{reqCtx: t.Context(), ses: s, stmt: parseReadOnlyStatement(t, "insert into p values(1)")}
+		err := executeStmtInBack(s, nil, ec)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction))
+		require.False(t, statementRequiresPersistentWriteAccess(s, parseReadOnlyStatement(t, "select 1"), "db"))
+	}
+	err := (&SqlHelper{ses: ses}).CheckDatabaseWrite(context.Background(), "db")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction))
+	require.Equal(t, uint16(1792), err.(*moerr.Error).MySQLCode())
+}
+
+func TestReviewTemporaryJoinTargets(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	ses.AddTempTable("db", "tmp", "temp_1")
+	for sql, write := range map[string]bool{
+		"delete tmp from tmp join p on tmp.id=p.id":        false,
+		"delete a from tmp a join p b on a.id=b.id":        false,
+		"delete from a using tmp a join p b on a.id=b.id":  false,
+		"delete tmp from p tmp join tmp t on tmp.id=t.id":  true,
+		"delete a,b from tmp a join p b on a.id=b.id":      true,
+		"update tmp a join p b on a.id=b.id set a.id=b.id": false,
+		"update tmp a join p b on a.id=b.id set b.id=a.id": true,
+	} {
+		require.Equal(t, write, statementRequiresPersistentWriteAccess(ses, parseReadOnlyStatement(t, sql), "db"), sql)
+	}
 }

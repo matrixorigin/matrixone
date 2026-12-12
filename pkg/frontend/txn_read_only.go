@@ -19,7 +19,51 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+func setTransactionAccessMode(ses *Session, ec *ExecCtx, st *tree.SetTransaction) error {
+	for _, c := range st.CharacterList {
+		if c.IsLevel || c.Access == tree.ACCESS_MODE_NONE || st.Global {
+			continue
+		}
+		if st.Session {
+			var value int64
+			if c.Access == tree.ACCESS_MODE_READ_ONLY {
+				value = 1
+			}
+			return ses.SetSessionSysVar(ec.reqCtx, "transaction_read_only", value)
+		}
+		th := ses.GetTxnHandler()
+		th.mu.Lock()
+		defer th.mu.Unlock()
+		if th.inActiveTxnUnsafe() {
+			return moerr.NewInvalidInput(ec.reqCtx, "Transaction characteristics can't be changed while a transaction is in progress")
+		}
+		th.nextAccessMode = c.Access
+		return nil
+	}
+	return nil
+}
+
+// The migration protocol can replay session variables, but not a pending
+// one-shot transaction characteristic. Leave that connection on its CN.
+func (ses *Session) hasPendingTxnAccessMode() bool {
+	th := ses.GetTxnHandler()
+	if th == nil {
+		return false
+	}
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	return th.nextAccessMode != tree.ACCESS_MODE_NONE
+}
+
 func resolveTxnReadOnlyAccessMode(ses FeSession, stmt tree.Statement) bool {
+	th := ses.GetTxnHandler()
+	th.mu.Lock()
+	next := th.nextAccessMode
+	th.mu.Unlock()
+	return txnAccessMode(ses, stmt, next)
+}
+
+func txnAccessMode(ses FeSession, stmt tree.Statement, next tree.AccessModeType) bool {
 	if begin, ok := stmt.(*tree.BeginTransaction); ok {
 		switch begin.Modes.RwMode {
 		case tree.READ_WRITE_MODE_READ_ONLY:
@@ -27,6 +71,9 @@ func resolveTxnReadOnlyAccessMode(ses FeSession, stmt tree.Statement) bool {
 		case tree.READ_WRITE_MODE_READ_WRITE:
 			return false
 		}
+	}
+	if next != tree.ACCESS_MODE_NONE {
+		return next == tree.ACCESS_MODE_READ_ONLY
 	}
 	// Only a client session inherits the session variable. Internal SQL
 	// runs without a session variable map during bootstrap.
@@ -74,6 +121,14 @@ func enforceReadOnlyTxnAccessMode(ses *Session, execCtx *ExecCtx, input *UserInp
 		db = dst
 	}
 	if statementRequiresPersistentWriteAccess(ses, stmt, db) {
+		// Admission precedes Create. A rejected implicit write is itself
+		// the next transaction, even though it never opens a workspace.
+		if !active {
+			th := ses.GetTxnHandler()
+			th.mu.Lock()
+			th.nextAccessMode = tree.ACCESS_MODE_NONE
+			th.mu.Unlock()
+		}
 		return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
 	}
 	return nil
@@ -81,7 +136,7 @@ func enforceReadOnlyTxnAccessMode(ses *Session, execCtx *ExecCtx, input *UserInp
 
 // Temporary aliases are session-local. Resolve base tables, never an UPDATE
 // or DELETE alias that might shadow a persistent target.
-func temporaryWriteTarget(ses *Session, expr tree.TableExpr, db string) bool {
+func temporaryWriteTarget(ses FeSession, expr tree.TableExpr, db string) bool {
 	switch t := expr.(type) {
 	case *tree.TableName:
 		if t == nil {
@@ -102,7 +157,41 @@ func temporaryWriteTarget(ses *Session, expr tree.TableExpr, db string) bool {
 	return false
 }
 
-func statementRequiresPersistentWriteAccess(ses *Session, stmt tree.Statement, db string) bool {
+// Resolve qualified DML targets against the FROM bindings. Never treat a
+// persistent table aliased to a temporary table's name as temporary.
+func temporaryBindings(ses FeSession, tables tree.TableExprs, db string) map[string]bool {
+	bindings := make(map[string]bool)
+	var visit func(tree.TableExpr, string)
+	visit = func(expr tree.TableExpr, alias string) {
+		switch t := expr.(type) {
+		case *tree.JoinTableExpr:
+			visit(t.Left, "")
+			visit(t.Right, "")
+		case *tree.ParenTableExpr:
+			visit(t.Expr, alias)
+		case *tree.AliasedTableExpr:
+			if t.As.Alias != "" {
+				alias = string(t.As.Alias)
+			}
+			visit(t.Expr, alias)
+		case *tree.TableName:
+			if alias == "" {
+				alias = string(t.ObjectName)
+			}
+			tmp := temporaryWriteTarget(ses, t, db)
+			if prev, ok := bindings[alias]; ok {
+				tmp = prev && tmp
+			}
+			bindings[alias] = tmp
+		}
+	}
+	for _, t := range tables {
+		visit(t, "")
+	}
+	return bindings
+}
+
+func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, db string) bool {
 	allTemporary := func(tables tree.TableExprs) bool {
 		for _, target := range tables {
 			if !temporaryWriteTarget(ses, target, db) {
@@ -117,10 +206,28 @@ func statementRequiresPersistentWriteAccess(ses *Session, stmt tree.Statement, d
 	case *tree.Replace:
 		return !temporaryWriteTarget(ses, st.Table, db)
 	case *tree.Update:
-		return !allTemporary(st.Tables)
+		if allTemporary(st.Tables) {
+			return false
+		}
+		bindings := temporaryBindings(ses, st.Tables, db)
+		for _, assignment := range st.Exprs {
+			for _, col := range assignment.Names {
+				if !bindings[col.TblName()] {
+					return true
+				}
+			}
+		}
+		return len(st.Exprs) == 0
 	case *tree.Delete:
 		if len(st.TableRefs) > 0 {
-			return !allTemporary(st.TableRefs)
+			bindings := temporaryBindings(ses, st.TableRefs, db)
+			for _, target := range st.Tables {
+				name, ok := target.(*tree.TableName)
+				if !ok || !bindings[string(name.ObjectName)] {
+					return true
+				}
+			}
+			return len(st.Tables) == 0
 		}
 		return !allTemporary(st.Tables)
 	case *tree.Merge:

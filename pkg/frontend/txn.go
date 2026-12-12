@@ -27,6 +27,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -114,6 +115,18 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 		ses.Error(execCtx.reqCtx, "recover from panic", zap.Error(recoverErr), zap.Error(execErr))
 	}
 
+	var chain, inherited bool
+	if execErr == nil && (execCtx.txnOpt.byCommit || execCtx.txnOpt.byRollback) {
+		switch st := execCtx.stmt.(type) {
+		case *tree.CommitTransaction:
+			chain = execCtx.txnOpt.byCommit && st.Type == tree.COMPLETION_TYPE_CHAIN
+		case *tree.RollbackTransaction:
+			chain = execCtx.txnOpt.byRollback && st.Type == tree.COMPLETION_TYPE_CHAIN
+		}
+		if chain {
+			chain, inherited = ses.GetTxnHandler().readOnlyMode()
+		}
+	}
 	if execCtx.txnOpt.byCommit {
 		//commit the txn by the COMMIT statement
 		err = ses.GetTxnHandler().Commit(execCtx)
@@ -140,6 +153,16 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 			execErr = err
 		}
 		return rollbackTxnFunc(ses, execErr, execCtx)
+	}
+	if err == nil && chain {
+		auto, e := autocommitValue(ses)
+		if e != nil {
+			return e
+		}
+		saved := execCtx.txnOpt
+		defer func() { execCtx.txnOpt = saved }()
+		execCtx.txnOpt = FeTxnOption{byBegin: true, autoCommit: auto}
+		return ses.GetTxnHandler().create(execCtx, &inherited)
 	}
 	return
 }
@@ -176,7 +199,8 @@ type TxnHandler struct {
 
 	txnOp TxnOperator
 	// Declared access mode, independent of writes already in the workspace.
-	txnReadOnly bool
+	txnReadOnly    bool
+	nextAccessMode tree.AccessModeType
 
 	//connCtx is the ancestor of the txnCtx.
 	//it is initialized at the TxnHandler object created and
@@ -281,6 +305,10 @@ func (th *TxnHandler) inActiveTxnUnsafe() bool {
 // Create starts a new txn.
 // option bits decide the actual behaviour
 func (th *TxnHandler) Create(execCtx *ExecCtx) error {
+	return th.create(execCtx, nil)
+}
+
+func (th *TxnHandler) create(execCtx *ExecCtx, inherited *bool) error {
 	var err error
 	th.mu.Lock()
 	defer th.mu.Unlock()
@@ -288,12 +316,16 @@ func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 	// check BEGIN stmt
 	if execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe() {
 		//commit existed txn anyway
-		readOnly := resolveTxnReadOnlyAccessMode(execCtx.ses, execCtx.stmt)
+		readOnly := txnAccessMode(execCtx.ses, execCtx.stmt, th.nextAccessMode)
+		if inherited != nil {
+			readOnly = *inherited
+		}
 		err = th.createUnsafe(execCtx)
 		if err != nil {
 			return err
 		}
 		th.txnReadOnly = readOnly
+		th.nextAccessMode = tree.ACCESS_MODE_NONE
 		resetBits(&th.serverStatus, defaultServerStatus)
 		resetBits(&th.optionBits, defaultOptionBits)
 		setBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))

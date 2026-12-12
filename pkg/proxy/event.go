@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -101,8 +102,27 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		if err != nil {
 			return nil, false
 		}
+		defer func() {
+			for _, st := range stmts {
+				st.Free()
+			}
+		}()
 		if len(stmts) != 1 {
+			// The destination accepts individual SET statements only. Never
+			// replay the other commands in a multi-statement COM_QUERY.
+			var replay string
+			for _, stmt := range stmts {
+				if sql := sessionAccessModeSQL(stmt); sql != "" {
+					replay = sql
+				}
+			}
+			if replay != "" {
+				return makeSetVarEvent(replay), false
+			}
 			return nil, false
+		}
+		if sql := sessionAccessModeSQL(stmts[0]); sql != "" {
+			return makeSetVarEvent(sql), false
 		}
 		switch s := stmts[0].(type) {
 		case *tree.Kill:
@@ -122,6 +142,35 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		return makeQuitEvent(), true
 	}
 	return nil, false
+}
+
+// Normalize both spellings to the SetVar accepted by older CNs. Do not
+// promote a next-transaction setting to a session default or replay user SQL.
+func sessionAccessModeSQL(stmt tree.Statement) string {
+	const prefix = "set session transaction_read_only="
+	switch st := stmt.(type) {
+	case *tree.SetTransaction:
+		if st.Session {
+			for _, c := range st.CharacterList {
+				switch c.Access {
+				case tree.ACCESS_MODE_READ_ONLY:
+					return prefix + "1"
+				case tree.ACCESS_MODE_READ_WRITE:
+					return prefix + "0"
+				}
+			}
+		}
+	case *tree.SetVar:
+		if len(st.Assignments) == 1 {
+			a := st.Assignments[0]
+			if a.System && !a.Global && strings.EqualFold(a.Name, "transaction_read_only") {
+				if n, ok := a.Value.(*tree.NumVal); ok && (n.String() == "1" || n.String() == "0") {
+					return prefix + n.String()
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // killEvent is the event that "kill query" or "kill connection" statement is captured.
