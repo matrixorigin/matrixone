@@ -22,6 +22,7 @@ import (
 
 type Projection struct {
 	projectBat       *batch.Batch
+	sequence         *SequenceProjection
 	ProjectList      []*plan.Expr
 	ProjectExecutors []ExpressionExecutor
 	ProjectAllocSize int64
@@ -39,6 +40,7 @@ func (projection *Projection) PrepareProjection(proc *process.Process) (err erro
 		}
 	}
 	if projection.projectBat == nil {
+		projection.sequence = PrepareSequenceProjection(projection.ProjectList, projection.ProjectExecutors)
 		projection.projectBat = batch.NewOffHeapWithSize(len(projection.ProjectList))
 	}
 
@@ -52,17 +54,8 @@ func (projection *Projection) EvalProjection(bat *batch.Batch, proc *process.Pro
 
 	projection.projectBat.ShuffleIDX = bat.ShuffleIDX
 
-	for i := range projection.ProjectExecutors {
-		vec, err := projection.ProjectExecutors[i].Eval(proc, []*batch.Batch{bat}, nil)
-		if err != nil {
-			return nil, err
-		}
-		// for projection operator, all Vectors of projectBat come from executor.Eval
-		// and will not be modified within projection operator. so we can used the result of executor.Eval directly.
-		// (if operator will modify vector/agg of batch, you should make a copy)
-		// however, it should be noted that since they directly come from executor.Eval
-		// these vectors cannot be free by batch.Clean directly and must be handed over executor.Free
-		projection.projectBat.Vecs[i] = vec
+	if err := projection.sequence.Eval(proc, bat, projection.ProjectExecutors, projection.projectBat); err != nil {
+		return nil, err
 	}
 	projection.ProjectAllocSize = max(projection.ProjectAllocSize, int64(projection.projectBat.Size()))
 	projection.projectBat.SetRowCount(bat.RowCount())
@@ -85,9 +78,12 @@ func (projection *Projection) FreeProjection(proc *process.Process) {
 		}
 	}
 	projection.ProjectExecutors = nil
+	projection.sequence.Free(proc)
+	projection.sequence = nil
 
 	if projection.projectBat != nil {
-		// allways call batch.Clean, even if there is no data
+		// The executors and sequence projection own the vectors.
+		clear(projection.projectBat.Vecs)
 		projection.projectBat.Clean(proc.Mp())
 		projection.projectBat = nil
 	}

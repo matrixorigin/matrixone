@@ -51,6 +51,10 @@ func (projection *Projection) Prepare(proc *process.Process) (err error) {
 	if len(projection.ctr.projExecutors) == 0 {
 		projection.ctr.projExecutors, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, projection.ProjectList)
 
+		if err != nil {
+			return err
+		}
+		projection.ctr.sequence = colexec.PrepareSequenceProjection(projection.ProjectList, projection.ctr.projExecutors)
 		projection.ctr.buf = batch.NewWithSize(len(projection.ProjectList))
 	}
 	return err
@@ -71,18 +75,8 @@ func (projection *Projection) Call(proc *process.Process) (vm.CallResult, error)
 
 	// keep shuffleIDX unchanged
 	projection.ctr.buf.ShuffleIDX = bat.ShuffleIDX
-	batches := []*batch.Batch{bat}
-	for i := range projection.ctr.projExecutors {
-		vec, err := projection.ctr.projExecutors[i].Eval(proc, batches, nil)
-		if err != nil {
-			return vm.CancelResult, err
-		}
-		// for projection operator, all Vectors of projectBat come from executor.Eval
-		// and will not be modified within projection operator. so we can used the result of executor.Eval directly.
-		// (if operator will modify vector/agg of batch, you should make a copy)
-		// however, it should be noted that since they directly come from executor.Eval
-		// these vectors cannot be free by batch.Clean directly and must be handed over executor.Free
-		projection.ctr.buf.Vecs[i] = vec
+	if err := projection.ctr.sequence.Eval(proc, bat, projection.ctr.projExecutors, projection.ctr.buf); err != nil {
+		return vm.CancelResult, err
 	}
 	projection.maxAllocSize = max(projection.maxAllocSize, projection.ctr.buf.Size())
 	projection.ctr.buf.SetRowCount(bat.RowCount())

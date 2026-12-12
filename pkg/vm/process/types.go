@@ -515,6 +515,9 @@ type Process struct {
 	// warningBatch is borrowed from the current execution generation. The
 	// Compile owns its publication and closes it before a retry can begin.
 	warningBatch atomic.Pointer[WarningDiagnosticBatch]
+
+	// Set only on a synchronous child evaluating a mixed sequence projection.
+	holdsSequenceGate bool
 }
 
 func (proc *Process) GetWarningDiagnosticBatch() *WarningDiagnosticBatch {
