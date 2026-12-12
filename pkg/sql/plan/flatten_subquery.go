@@ -2392,7 +2392,7 @@ func (builder *QueryBuilder) aggregateSpineOriginalEmpty(subID int32, ctx *BindC
 					if fn == nil || fn.Func == nil {
 						return nil
 					}
-					kind := aggexec.GetEmptyResultKind(int64(uint64(fn.Func.Obj) & function.DistinctMask))
+					kind := aggexec.TraitsOf(int64(uint64(fn.Func.Obj) & function.DistinctMask)).EmptyResult
 					if kind == aggexec.EmptyResultUnsupported {
 						return nil
 					}
@@ -2892,7 +2892,7 @@ func (builder *QueryBuilder) restoreAggregateEmptyResult(
 	aggregateName string,
 ) (*plan.Expr, error) {
 	baseID := int64(uint64(aggregate.GetF().Func.Obj) & function.DistinctMask)
-	kind := aggexec.GetEmptyResultKind(baseID)
+	kind := aggexec.TraitsOf(baseID).EmptyResult
 	if kind == aggexec.EmptyResultNull {
 		return aggregateExpr, nil
 	}

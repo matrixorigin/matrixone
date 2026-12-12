@@ -1232,7 +1232,7 @@ func TestQuantileExactWeightedDispatchAndConfigGuards(t *testing.T) {
 	exec, err := MakeAgg(mp, AggIdOfQuantileExactWeighted, false,
 		types.T_float64.ToType(), types.T_uint64.ToType())
 	require.NoError(t, err)
-	require.Equal(t, EmptyResultNull, GetEmptyResultKind(AggIdOfQuantileExactWeighted))
+	require.Equal(t, EmptyResultNull, TraitsOf(AggIdOfQuantileExactWeighted).EmptyResult)
 	require.Equal(t, []types.Type{
 		types.T_float64.ToType(), types.T_uint64.ToType(),
 	}, nilCheckTypes(exec))

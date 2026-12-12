@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"strings"
 	"time"
 	"unsafe"
 
@@ -713,8 +712,7 @@ func (ctr *container) processAggregateFuncRange(
 	frame := ctr.frameAt(idx, w.Frame)
 	wholeFrame := fullPartitionWindowFrame(frame) ||
 		(cumulativeRangeWindowFrame(frame) && len(w.OrderBy) == 0 && len(ctr.orderVecs) == 0)
-	if wholeFrame && (orderedSetWindowAggregate(w.Name) ||
-		aggexec.FullPartitionWindowAggregate(ap.Aggs[idx].GetAggID())) {
+	if wholeFrame && aggexec.TraitsOf(ap.Aggs[idx].GetAggID()).WindowMode.EvaluatesFullPartition() {
 		return ctr.processFullPartitionRange(
 			idx, ap, proc, outputStart, outputEnd)
 	}
@@ -816,14 +814,6 @@ func (ctr *container) processAggregateFuncRange(
 	return vec, nil
 }
 
-func orderedSetWindowAggregate(name string) bool {
-	return strings.EqualFold(name, "median") ||
-		strings.EqualFold(name, "approx_percentile") ||
-		strings.EqualFold(name, "percentile_cont") ||
-		strings.EqualFold(name, "percentile_disc") ||
-		strings.EqualFold(name, "quantileExactWeighted")
-}
-
 func fullPartitionWindowFrame(frame *plan.FrameClause) bool {
 	return frame != nil && frame.Start != nil && frame.End != nil &&
 		frame.Start.Type == plan.FrameBound_PRECEDING && frame.Start.UnBounded &&
@@ -860,7 +850,8 @@ func (ctr *container) windowPrefixOrderMonotonic(proc *process.Process) (bool, e
 // processFullPartitionRange evaluates each partition once and broadcasts its
 // result. Ordinary aggregates evaluate only partitions needed by the requested
 // output range, preserving LIMIT/error behavior and amortizing setup over small
-// partitions. Ordered-set aggregates retain their historical eager evaluation.
+// partitions. Aggregates whose window mode is WindowAllPartitions (the
+// ordered-set aggregates) evaluate every partition at once.
 func (ctr *container) processFullPartitionRange(
 	idx int,
 	ap *Window,
@@ -873,7 +864,7 @@ func (ctr *container) processFullPartitionRange(
 		return nil, mpErr
 	}
 	n := ctr.bat.RowCount()
-	eager := orderedSetWindowAggregate(ap.WinSpecList[idx].GetW().Name)
+	eager := aggexec.TraitsOf(ap.Aggs[idx].GetAggID()).WindowMode == aggexec.WindowAllPartitions
 	if outputStart != ctr.fullPartitionNextRow {
 		ctr.freeFullPartitionResults(proc)
 		return nil, moerr.NewInternalErrorNoCtx("full-partition window output is not sequential")

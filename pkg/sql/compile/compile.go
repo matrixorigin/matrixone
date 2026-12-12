@@ -6687,8 +6687,7 @@ func canPreserveParallelUnionAllBranches(node *plan.Node) bool {
 }
 
 func (c *Compile) canCompileParallelUnionAllAggregate(node *plan.Node) bool {
-	return !hasOrderedGroupConcat(node) && !hasOrderedSetPercentile(node) &&
-		!hasQuantileExactWeighted(node) &&
+	return !hasSingleStageAggregate(node) &&
 		!plan2.RequiresSingleStageDistinctAgg(node)
 }
 
@@ -8460,8 +8459,7 @@ func (c *Compile) compileGroupWithoutShuffle(
 	ns []*plan.Node,
 	distinctRequiresSingleStage bool,
 ) []*Scope {
-	if hasOrderedGroupConcat(node) || hasOrderedSetPercentile(node) ||
-		hasQuantileExactWeighted(node) {
+	if hasSingleStageAggregate(node) {
 		return c.compileOrderedAggregateSingleStage(node, ss, ns)
 	}
 	if c.IsSingleScope(ss) {
@@ -8718,38 +8716,20 @@ func (c *Compile) compileOrderedAggregateSingleStage(
 	return []*Scope{rs}
 }
 
-func hasOrderedGroupConcat(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil &&
-			fn.Func.ObjName == plan2.NameGroupConcat &&
-			fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
-			return true
-		}
-	}
-	return false
-}
-
-func hasOrderedSetPercentile(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil {
-			switch fn.Func.ObjName {
-			case plan2.NamePercentileCont, plan2.NamePercentileDisc:
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hasQuantileExactWeighted reports whether this aggregate node evaluates the
-// exact weighted percentile aggregate anywhere in its list.
-func hasQuantileExactWeighted(node *plan.Node) bool {
+// hasSingleStageAggregate reports whether an aggregate of node runs in one
+// stage: its traits say so, or it has an ORDER BY (an ordered GROUP_CONCAT),
+// whose partial states cannot be merged in order.
+func hasSingleStageAggregate(node *plan.Node) bool {
 	if node == nil {
 		return false
 	}
 	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil &&
-			strings.EqualFold(fn.Func.ObjName, plan2.NameQuantileExactWeighted) {
+		fn := agg.GetF()
+		if fn == nil || fn.Func == nil {
+			continue
+		}
+		if fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER ||
+			aggexec.TraitsOf(int64(uint64(fn.Func.Obj)&function.DistinctMask)).SingleStage {
 			return true
 		}
 	}

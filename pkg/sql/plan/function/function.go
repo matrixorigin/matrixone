@@ -91,6 +91,16 @@ func initAllSupportedFunctions() {
 	}
 }
 
+// AggregateIDByName returns the aggregate id (overload id) of the builtin
+// aggregate named name. ok is false when name is no builtin aggregate.
+func AggregateIDByName(name string) (id int64, ok bool) {
+	fid, exists := getFunctionIdByNameWithoutErr(name)
+	if !exists || !allSupportedFunctions[fid].isAggregate() {
+		return 0, false
+	}
+	return EncodeOverloadID(fid, 0), true
+}
+
 func GetFunctionIsAggregateByName(name string) bool {
 	fid, exists := getFunctionIdByNameWithoutErr(name)
 	if !exists {

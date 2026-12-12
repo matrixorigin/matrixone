@@ -37,6 +37,7 @@ import (
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
@@ -996,17 +997,14 @@ func (builder *QueryBuilder) copyNode(ctx *BindContext, nodeId int32) int32 {
 	return newNodeId
 }
 
+// aggregateDependsOnInputOrder reports whether an aggregate's result depends
+// on the order of its input rows.
 func aggregateDependsOnInputOrder(expr *plan.Expr) bool {
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil {
 		return false
 	}
-	switch fn.Func.ObjName {
-	case "group_concat", "json_arrayagg", "json_objectagg":
-		return true
-	default:
-		return false
-	}
+	return aggexec.TraitsOf(int64(uint64(fn.Func.Obj) & function.DistinctMask)).OrderSensitive
 }
 
 type rowCarrierCost struct {
