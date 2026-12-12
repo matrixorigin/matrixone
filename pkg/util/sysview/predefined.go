@@ -1179,10 +1179,21 @@ var (
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `tcl`.`attnotnull`, `idx`.`algo`, "+
 		"`idx`.`comment`, `idx`.`is_visible`, `tcl`.`att_is_hidden`, `tcl`.`attr_has_generated`, `tcl`.`attr_generated`",
 		catalog.IndexTableNamePrefix, catalog.NonTemporaryTableSQLPredicate("tbl"))
+	// IndexCollationExpr is shared with SHOW INDEX. Old index definitions
+	// have no key_part_order and retain the default ascending report.
+	// Read the text value and test the suffix starting at the 1-based ordinal.
+	// Use the exact BIGINT argument type for SUBSTRING. Implicit integer
+	// coercion, typed JSON rendering and bounded substring metadata require
+	// admission protocols that are unavailable during fresh bootstrap.
+	IndexCollationExpr = "case when startswith(substring(json_extract_string(nullif(`idx`.`algo_params`, ''), '$." + catalog.IndexAlgoParamKeyPartOrder +
+		"'), cast(`idx`.`ordinal_position` as signed)), 'D') then 'D' else 'A' end"
+
 	// The current definition reports the retained prefix length of each
 	// index part from the canonical mo_indexes.algo_params metadata and
 	// remains SQL NULL when the whole column is indexed (#30935).
 	InformationSchemaStatisticsPrefixSubPartDDL = strings.NewReplacer(
+		"'A' AS `COLLATION`,",
+		IndexCollationExpr+" AS `COLLATION`,",
 		"NULL AS `SUB_PART`,",
 		"mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) AS `SUB_PART`,",
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `tcl`.`attnotnull`,",

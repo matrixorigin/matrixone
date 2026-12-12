@@ -40,6 +40,7 @@ func TestConsolidatedTenantEntriesKeepWriterProtocolGates(t *testing.T) {
 	require.Len(t, clusterUpgEntries, 20)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[19].TableName)
 	require.Contains(t, upgradeInformationSchemaStatistics().UpgSql, "sub_part")
+	require.Contains(t, upgradeInformationSchemaStatistics().UpgSql, sysview.IndexCollationExpr)
 	for _, tc := range []struct {
 		table   string
 		minimum int64
