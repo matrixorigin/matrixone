@@ -96,6 +96,15 @@ func TestFindInSetShortConstantListAdmission(t *testing.T) {
 	wideMembers := append([]string(nil), members...)
 	wideMembers[1] = strings.Repeat("x", 1<<20)
 	wideList := strings.Join(wideMembers, ",")
+	secondMembers := append([]string(nil), members...)
+	secondMembers[2] = strings.Repeat("x", 1<<20)
+	secondList := strings.Join(secondMembers, ",")
+	pricingMembers := make([]string, 4096)
+	for i := range pricingMembers {
+		pricingMembers[i] = fmt.Sprintf("item%03d", i)
+	}
+	pricingMembers[2] = strings.Repeat("x", 1<<20)
+	pricingList := strings.Join(pricingMembers, ",")
 	for _, tc := range []struct {
 		name    string
 		list    string
@@ -119,6 +128,11 @@ func TestFindInSetShortConstantListAdmission(t *testing.T) {
 		{"two cheap hits before paid scans", wideList, []string{members[0], members[0], members[511], members[511], members[511]}, []uint64{1, 1, 512, 512, 512}, 5, false, true, nil},
 		{"partial scans before two cheap hits", wideList, []string{members[510], members[510], members[510], members[0], members[0]}, []uint64{511, 511, 511, 1, 1}, 5, false, true, nil},
 		{"folded first hits after paid scans", wideList, []string{members[511], members[511], members[511], strings.ToUpper(members[0]), strings.ToUpper(members[0])}, []uint64{512, 512, 512, 1, 1}, 5, false, false, nil},
+		{"paid scans before two second-member hits", secondList, []string{members[511], members[511], members[511], members[1], members[1]}, []uint64{512, 512, 512, 2, 2}, 5, false, true, nil},
+		{"two second-member hits before paid scans", secondList, []string{members[1], members[1], members[511], members[511], members[511]}, []uint64{2, 2, 512, 512, 512}, 5, false, true, nil},
+		{"pricing-only before two second-member hits", pricingList, []string{members[511], members[511], members[511], members[1], members[1]}, []uint64{512, 512, 512, 2, 2}, 5, false, true, nil},
+		{"two second-member hits before partial scans", pricingList, []string{members[1], members[1], members[511], members[511], members[511]}, []uint64{2, 2, 512, 512, 512}, 5, false, true, nil},
+		{"second-member list late hits build and reuse", secondList, []string{members[511]}, []uint64{512}, 5, true, true, nil},
 		{"repeated late hits build and reuse", wideList, []string{members[511]}, []uint64{512}, 5, true, true, nil},
 		{"reuse after null gap", wideList, []string{members[511], members[511], members[511], members[511], "", members[511]}, []uint64{512, 512, 512, 512, 0, 512}, 6, true, true, []bool{false, false, false, false, true, false}},
 	} {
@@ -150,6 +164,7 @@ func TestFindInSetShortConstantListAdmission(t *testing.T) {
 				require.Equal(t, uint64(512), state.indexed.exact[members[511]])
 			} else {
 				require.Nil(t, state.indexed, "cheap hits must not pay for index setup")
+				require.Zero(t, state.pricedBytes, "cheap probes must not read a list tail just to price an unused index")
 			}
 		})
 	}
@@ -278,7 +293,7 @@ func TestFindInSetBoundaryHitDoesNotReadListTail(t *testing.T) {
 func TestFindInSetMissLearnsThresholdWithoutRereadingList(t *testing.T) {
 	text := types.T_varchar.ToType()
 	// 2100 distinct 36-byte members (~78KB, so a whole-list member count
-	// costs exactly one visible 64KB chunk check). A completed miss has
+	// makes a whole-list pricing pass substantial). A completed miss has
 	// already visited every member, so the threshold it teaches must be
 	// learned without reading the list again.
 	member := func(i int) string {
@@ -295,17 +310,22 @@ func TestFindInSetMissLearnsThresholdWithoutRereadingList(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	probe := &findInSetProbeContext{Context: proc.Ctx}
 	proc.Ctx = probe
+	var state findInSetConstantListState
+	evaluate := func(inputs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+		state = findInSetConstantListState{workThreshold: 1024}
+		return findInSetResultWithState(inputs, result, proc, length, func(v uint64) uint64 { return v }, &state)
+	}
 	caseData := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestInput(text, needles, nil),
 		NewFunctionTestConstInput(text, []string{list.String()}, nil),
-	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 2100, 2100, 2100}, nil), FindInSet)
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 2100, 2100, 2100}, nil), evaluate)
 	ok, info := caseData.RunAndFree()
 	require.True(t, ok, info)
-	// 7 = full miss scan (2 checkpoints) + second late scan (2) + third
-	// scan reaching the checkpoint that finishes via the index (1) +
-	// index construction (2). Rereading the list to count members would
-	// add an 8th check before any of these.
-	require.Equal(t, 7, probe.checks, "a completed miss must teach the member count without rereading the list")
+	// Two complete scans (four checkpoints), then enough current-row
+	// work to justify promotion (two), plus index construction (two).
+	require.Equal(t, 8, probe.checks)
+	require.NotNil(t, state.indexed)
+	require.Zero(t, state.pricedBytes, "a completed miss must teach the member count without rereading the list")
 }
 
 func BenchmarkFindInSetConstantListAdaptive(b *testing.B) {

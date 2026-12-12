@@ -8386,6 +8386,7 @@ type findInSetConstantListState struct {
 	workThreshold  int
 	work           int
 	scannedBytes   int // capped at the constant list's byte length
+	pricedBytes    int // cardinality-pricing bytes, at most one list per evaluation
 }
 
 func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
@@ -8479,9 +8480,10 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 	// already O(1) and cannot amortize a full-list index, however many rows
 	// there are. Build only after enough real work and for rows that can reuse
 	// it. The member count needed to price that work is learned for free from
-	// a completed miss, or from a probe priced by bytes already visited in
-	// earlier rows. A few hits in a short prefix cannot pay for reading an
-	// arbitrarily long tail merely because they passed 1024 comparisons.
+	// a completed scan, or from its short remaining tail after substantial
+	// work in both earlier rows and the current probe. A few hits in a short
+	// prefix cannot pay for reading an arbitrarily long tail merely because
+	// they passed 1024 comparisons.
 	for row := uint64(0); row < uint64(length); row++ {
 		strBytes, null1 := needles.GetStrValue(row)
 		listBytes, null2 := lists.GetStrValue(row)
@@ -8521,7 +8523,7 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 				member, r, more := bytes.Cut(rest, commaSeparator)
 				// Reaching the boundary teaches the size even on a hit.
 				completedWholeList = !more
-				if constantListEligible && !state.thresholdKnown {
+				if constantListEligible {
 					scannedBytes = len(listBytes) - len(r)
 				}
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask {
@@ -8539,33 +8541,35 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 				if !more {
 					break
 				}
-				// A first-member hit already finished above using the resolved
-				// collation. Only a miss may pay for pricing or construction,
-				// and a later usable row must still be able to reuse that work.
-				if j == 0 && constantListEligible && state.indexed == nil && state.work >= state.workThreshold &&
-					(state.thresholdKnown || state.scannedBytes >= len(listBytes)) {
+				// Earlier rows supply the budget, but the current probe must
+				// independently demonstrate substantial work before promotion.
+				// This keeps cheap prefix hits cheap after expensive rows, for
+				// any prefix position rather than just the first member.
+				// The threshold prices two list scans (with a 1024 floor);
+				// demand a quarter of that work here and half the list bytes.
+				currentProbePaid := constantListEligible && scannedBytes >= len(listBytes)-scannedBytes &&
+					j >= (state.workThreshold-1)/4
+				if constantListEligible && state.work >= state.workThreshold && currentProbePaid &&
+					(state.thresholdKnown || (state.scannedBytes >= len(listBytes) && len(r) <= j+1)) {
 					later, lookaheadErr := hasLaterNonNull(row)
 					if lookaheadErr != nil {
 						return lookaheadErr
 					}
 					if later && !state.thresholdKnown {
-						// Pricing the index itself reads the whole list. Admit that
-						// probe only after earlier lookups already visited at least
-						// as many bytes. Chunking bounds cancellation latency.
-						members := 1
-						for start := 0; start < len(listBytes); {
-							end := min(start+65536, len(listBytes))
-							members += bytes.Count(listBytes[start:end], commaSeparator)
+						// The prefix is already counted by this probe. Price only
+						// the remaining tail, bounded by work this probe performed.
+						members := j + 2
+						for start := 0; start < len(r); {
+							end := min(start+65536, len(r))
+							members += bytes.Count(r[start:end], commaSeparator)
+							state.pricedBytes += end - start
 							start = end
-							if start < len(listBytes) {
+							if start < len(r) {
 								if err = proc.Ctx.Err(); err != nil {
 									return err
 								}
 							}
 						}
-						// One long row alone does not predict that later rows
-						// will reuse the index. Require two list-equivalents of
-						// observed scans before spending a full list on setup.
 						state.workThreshold = max(state.workThreshold, members*2)
 						state.thresholdKnown = true
 					}
@@ -8574,8 +8578,6 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 						if err != nil {
 							return err
 						}
-					}
-					if state.indexed != nil {
 						position = state.indexed.position(strBytes, needleKey, foldedNeedle)
 						break
 					}
@@ -8585,7 +8587,7 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 				// that index only if there is another non-NULL row to reuse it.
 				// Probe at the existing cancellation cadence, not per member.
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask &&
-					state.thresholdKnown && constantListEligible &&
+					state.thresholdKnown && constantListEligible && currentProbePaid &&
 					j >= state.workThreshold-1-state.work {
 					later, lookaheadErr := hasLaterNonNull(row)
 					if lookaheadErr != nil {
