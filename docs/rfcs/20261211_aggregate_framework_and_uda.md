@@ -583,19 +583,17 @@ these shapes. Every `s` and `a` below is a type:
 **Which functions may be referenced.**
 
 - A function reference is a name, written bare or as a string literal, and
-  matched case-insensitively: `SFUNC = greatest`, `SFUNC = 'GREATEST'` and
-  `SFUNC = 'plus'` all work. It is resolved the way a SQL call `name(args...)`
-  with those argument types is resolved, in the same order the binder uses
-  today: builtins first, then UDFs in the aggregate's database
-  (base_binder.go:5493). A qualified `db.name` always means a UDF.
-- **Operators** are referenced by their symbol (`'+'`, `'-'`, `'*'`, `'/'`,
-  `'%'`) or by a word name. The function registry names the arithmetic operators
-  only by symbol, so reference resolution adds a small alias table:
-  `plus` → `+`, `minus` → `-`, `mult` and `multiply` → `*`. The aliases apply
-  only to transition-function references: they do not make `plus(1, 2)` callable
-  in SQL, and they do not take names away from UDFs. Names the registry already
-  has keep their MySQL meaning: `div` is integer division and `mod` is `%`.
-  Real division is referenced as `'/'`.
+  matched case-insensitively: `SFUNC = greatest` and `SFUNC = 'GREATEST'` are the
+  same. It is resolved the way a SQL call `name(args...)` with those argument
+  types is resolved, in the same order the binder uses today: builtins first,
+  then UDFs in the aggregate's database (base_binder.go:5493). A qualified
+  `db.name` always means a UDF.
+- **Exactly the functions general SQL exposes.** Any function a SQL statement can
+  call works, provided its types fit (below). Operators are referenced by their
+  SQL symbol: `'+'`, `'-'`, `'*'`, `'/'`, `'%'`. There are no extra names, so
+  `'PLUS'` is rejected as an unknown function, just as `select plus(1, 2)` is.
+  Names keep their SQL meaning: `'div'` is integer division and `'/'` is real
+  division.
 - **Builtins.** Any user-callable builtin *scalar* function or operator may be
   referenced. Aggregates, window functions, table functions and the internal
   hidden builtins (`__mo_*`, `plan.Function_INTERNAL`) are refused. A builtin has
@@ -915,10 +913,9 @@ contract.**
   - strict rules against PostgreSQL's documented behaviour: NULL rows skipped,
     first input becomes the state, strict COMBINE with NULL states, a strict
     SFUNC with N > 1 and no INITCOND refused;
-  - builtin references: operators by symbol and by alias (`'+'`, `'PLUS'`), named
-    builtins bare and quoted in any letter case (`greatest`, `'GREATEST'`),
-    `'div'` meaning integer division, `plus(1, 2)` still not callable in SQL,
-    implicit argument casts,
+  - builtin references: operators by symbol (`'+'`), `'PLUS'` rejected as
+    unknown, named builtins bare and quoted in any letter case (`greatest`,
+    `'GREATEST'`), `'div'` meaning integer division, implicit argument casts,
     return-type mismatch (decimal `+`), a refused aggregate, window or internal
     builtin, a builtin as FINALFUNC for N > 1, a UDF shadowed by a builtin name,
     and `db.name` forcing the UDF;
@@ -975,10 +972,10 @@ None at present.
 
 # Resolved Questions
 
-- **Function references** may be bare names or string literals, matched
-  case-insensitively: `SFUNC = '+'`, `SFUNC = 'PLUS'` and `SFUNC = 'GREATEST'` all
-  work. Word names for the arithmetic operators are aliases recognized only in
-  transition-function references (section 5.1).
+- **Function references** are bare names or string literals, matched
+  case-insensitively. They resolve to exactly the functions general SQL exposes,
+  provided the types fit: `SFUNC = '+'` and `SFUNC = 'GREATEST'` work, and
+  `SFUNC = 'PLUS'` is rejected because SQL has no `plus` function (section 5.1).
 
 - **DISTINCT for UDAs** is handled by the framework, the same way DISTINCT is
   handled for builtin aggregates today (section 2.4). It ships with phase 5.
