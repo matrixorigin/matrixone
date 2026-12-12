@@ -1275,6 +1275,38 @@ func waitPrefetcherIdle(t testing.TB, fs *S3FS) {
 	fs.diskCache.prefetchObjects.reads.Wait()
 }
 
+// A whole download can finish before its worker has recorded the outcome.
+func TestCloseWaitsForWholePrefetchWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+		f := &fs.diskCache.prefetchObjects
+		downloaded, release := make(chan struct{}), make(chan struct{})
+		run := f.runWhole
+		f.runWhole = func(ctx context.Context, p *cacheFill) {
+			run(ctx, p)
+			close(downloaded)
+			<-release
+		}
+		require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: 4096}))
+		<-downloaded
+
+		closed := make(chan struct{})
+		go func() {
+			fs.Close(ctx)
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Error("Close returned while the whole prefetch worker was still running")
+		default:
+		}
+		close(release)
+		<-closed
+	})
+}
+
 // A prefetch of an object or a column range whose cached file is gone trusts the cache's
 // index and does not download it, whatever the order of a cold range prefetched with it.
 // The first read of it reads object storage once and drops the file from the index: the

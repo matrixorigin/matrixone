@@ -9,6 +9,11 @@ insert into t(note) values ('values') returning id, v, g, note;
 select row_count();
 insert into t(v, note) select 11, 'select' returning t.*, v * 2 as twice;
 select row_count();
+-- Aliasing hides the target table name. Neither rejected mutation may change the rows.
+update t as x set v = 99 where x.id = 1 returning t.id;
+select id, v from t order by id;
+delete from t as x where x.id = 2 returning t.*;
+select id, v from t order by id;
 update t as x set v = v + 10 where note = 'values' returning x.id, x.v, x.g, x.note;
 select row_count();
 update t set v = 99 where id = -1 returning id, v;
