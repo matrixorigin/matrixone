@@ -133,15 +133,18 @@ func (d *DiskCache) diskPathsForDelete(paths []string) (map[string]chan struct{}
 	// Snapshot writers before listing files. A writer that finishes between
 	// these steps is covered by both; a writer that has yet to rename is
 	// covered by its existing path owner.
-	d.updatingPaths.L.Lock()
-	for path := range d.updatingPaths.m {
-		if _, ok := rangeDirs[filepath.Dir(path)]; ok {
-			if _, queued := targets[path]; !queued {
-				targets[path] = nil
+	for i := range d.updatingPaths {
+		shard := &d.updatingPaths[i]
+		shard.cond.L.Lock()
+		for path := range shard.m {
+			if _, ok := rangeDirs[filepath.Dir(path)]; ok {
+				if _, queued := targets[path]; !queued {
+					targets[path] = nil
+				}
 			}
 		}
+		shard.cond.L.Unlock()
 	}
-	d.updatingPaths.L.Unlock()
 	var err error
 	for dir := range rangeDirs {
 		entries, e := os.ReadDir(dir)
