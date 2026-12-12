@@ -231,6 +231,7 @@ select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as sig
 select min(id) as id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from grouped_set_candidate group by s order by id;
 -- Transparent projections preserve bitmaps; a string cast uses the rendered label.
 select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,s from grouped_set_candidate) d order by id;
-select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,s from grouped_set_candidate order by id limit 4) d order by id;
+-- Ordered/limited output uses the same canonical bitmap as scalar comparison.
+select id, cast(s in (1,'x') as signed) as matched, cast(s=1 or s='x' as signed) as scalar_match, cast(s not in ('x',1) as signed) as missed, cast(s<>'x' and s<>1 as signed) as scalar_miss from (select id,s from grouped_set_candidate order by id limit 4) d order by id;
 select id, cast(s in (1,'x') as signed) as matched, cast(s not in ('x',1) as signed) as missed from (select id,cast(s as char) as s from grouped_set_candidate) d order by id;
 drop database mixed_set_in;

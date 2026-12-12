@@ -107,12 +107,16 @@ func isMixedNumericInList(name string, args []*Expr) bool {
 		if item == nil {
 			return false
 		}
-		typ := makeTypeByPlan2Expr(item)
-		isNumeric := typ.IsNumeric() || typ.Oid == types.T_bool
+		isNumeric := isNumericInCandidate(item)
 		numeric = numeric || isNumeric
 		other = other || !isNumeric
 	}
 	return numeric && other
+}
+
+func isNumericInCandidate(expr *Expr) bool {
+	typ := makeTypeByPlan2Expr(expr)
+	return typ.IsNumeric() || typ.Oid == types.T_bool
 }
 
 func hasEnumComparisonSource(args []*Expr, source *BindContext) bool {
