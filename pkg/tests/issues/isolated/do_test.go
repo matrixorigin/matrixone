@@ -1,0 +1,125 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package isolated
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDoExecutionScope(t *testing.T) {
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(1))
+	if cluster != nil {
+		defer func() { require.NoError(t, cluster.Close()) }()
+	}
+	require.NoError(t, err)
+	cn, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+	require.NoError(t, err)
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	exec := func(t *testing.T, statement string) {
+		t.Helper()
+		_, err := conn.ExecContext(ctx, statement)
+		require.NoError(t, err, statement)
+	}
+	for i, name := range []string{"do_a", "do_b", "do_c"} {
+		exec(t, "create database "+name)
+		exec(t, "create table "+name+".t(id int primary key)")
+		exec(t, fmt.Sprintf("insert into %s.t values (%d)", name, i+1))
+	}
+	check := func(t *testing.T, want int) {
+		t.Helper()
+		var value, current int
+		var database string
+		require.NoError(t, conn.QueryRowContext(ctx, "select @x, database(), (select max(id) from t)").Scan(&value, &database, &current))
+		require.Equal(t, want, value)
+		require.Equal(t, "do_b", database)
+		require.Equal(t, 2, current)
+	}
+	const query = "do @x := (select max(id) from t)"
+	for _, tc := range []struct {
+		name, hint string
+		want       int
+	}{
+		{"prepare database", "", 1},
+		{"prepare remap", `/*+ {"remapdb":{"do_a":"do_c"}} */ `, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec(t, "use do_a")
+			exec(t, "set enable_remap_hint=1")
+			exec(t, tc.hint+"prepare d from '"+query+"'")
+			defer exec(t, "deallocate prepare d")
+			native, err := conn.PrepareContext(ctx, tc.hint+query)
+			require.NoError(t, err)
+			defer native.Close()
+			exec(t, "use do_b")
+			exec(t, "execute d")
+			check(t, tc.want)
+			exec(t, "set @x=0")
+			_, err = native.ExecContext(ctx)
+			require.NoError(t, err)
+			check(t, tc.want)
+		})
+	}
+	t.Run("procedure", func(t *testing.T) {
+		exec(t, "use do_b")
+		exec(t, "set @x=0")
+		// The scalar subquery must see this procedure's uncommitted insert.
+		exec(t, `create procedure do_a.p() 'begin
+ do @x := 1, @caller := connection_id();
+ insert into t values(7);
+ do @x := (select max(id) from t), st_point(1,2);
+ prepare pd from ''do @y := ?, @z := ? + @x'';
+ execute pd using @x, @x;
+ deallocate prepare pd;
+ end'`)
+		exec(t, "call do_a.p()")
+		check(t, 7)
+		var y, z, sameConnection int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @y,@z,@caller=connection_id()").Scan(&y, &z, &sameConnection))
+		require.Equal(t, 7, y)
+		require.Equal(t, 14, z)
+		require.Equal(t, 1, sameConnection)
+	})
+	t.Run("execution error", func(t *testing.T) {
+		exec(t, "use do_a")
+		exec(t, "prepare broken from '"+query+"'")
+		defer exec(t, "deallocate prepare broken")
+		native, err := conn.PrepareContext(ctx, query)
+		require.NoError(t, err)
+		defer native.Close()
+		exec(t, "use do_b")
+		exec(t, "drop table do_a.t")
+		exec(t, "set @x=8")
+		_, err = conn.ExecContext(ctx, "execute broken")
+		require.Error(t, err)
+		check(t, 8)
+		_, err = native.ExecContext(ctx)
+		require.Error(t, err)
+		check(t, 8)
+	})
+}

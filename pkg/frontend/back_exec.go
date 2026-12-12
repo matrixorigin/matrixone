@@ -1046,68 +1046,74 @@ func executeSQLInBackgroundSession(reqCtx context.Context, bh BackgroundExec, sq
 
 // executeStmtInSameSession evaluates a scalar SELECT derived from SET or DO.
 func executeStmtInSameSession(
-	ctx context.Context,
-	ses *Session,
+	state *feSessionImpl,
 	execCtx *ExecCtx,
-	stmt tree.Statement,
+	input *UserInput,
 	resper Responser,
 	output outputCallBackFunc,
-	preparedExpression bool,
-	preparedParamVals []any,
-	preparedBinaryExecute bool,
 ) error {
+	ses := execCtx.ses
 	ses.EnterFPrint(FPExecStmtInSameSession)
 	defer ses.ExitFPrint(FPExecStmtInSameSession)
-	switch stmt.(type) {
+	switch input.stmt.(type) {
 	case *tree.Select, *tree.ParenSelect:
 	default:
-		return moerr.NewInternalError(ctx, "executeStmtInSameSession can not run non select statement in the same session")
+		return moerr.NewInternalError(execCtx.reqCtx, "executeStmtInSameSession can not run non select statement in the same session")
 	}
-
-	if ses.GetTxnHandler() == nil {
-		panic("need txn handler 3")
-	}
-
 	defer ses.GetTxnHandler().withDerivedAutocommit()()
-	prevOutput := ses.outputCallback
-	ses.SetOutputCallback(output)
-	defer ses.SetOutputCallback(prevOutput)
-	prevProto := ses.ReplaceResponser(resper)
-	defer ses.ReplaceResponser(prevProto)
-	prevDerivedStmt := ses.ReplaceDerivedStmt(true)
-	defer ses.ReplaceDerivedStmt(prevDerivedStmt)
+	defer state.SetOutputCallback(state.outputCallback)
+	state.SetOutputCallback(output)
+	previousResponder := state.ReplaceResponser(resper)
+	defer state.ReplaceResponser(previousResponder)
+	previousDerived := state.ReplaceDerivedStmt(true)
+	defer state.ReplaceDerivedStmt(previousDerived)
 	// Compilation and cleanup may both clear the derived query's bindings.
 	// The outer execution retains ownership until every expression finishes.
-	proc := ses.proc
+	proc := execCtx.proc
 	prepareParams := proc.DetachPrepareParams()
 	proc.BorrowPrepareParams(prepareParams)
 	defer proc.RestorePrepareParams(prepareParams)
+	defer proc.Free()
+	if client, ok := ses.(*Session); ok {
+		return doComQuery(client, execCtx, input)
+	}
+	// Use CALL's existing workspace statement. A fresh background query would
+	// create a new process without the EXECUTE bindings or procedure scope.
+	back := ses.(*backSession)
+	defer back.SetMysqlResultSet(back.GetMysqlResultSet())
+	back.SetMysqlResultSet(&MysqlResultSet{})
+	previousResult, previousID := back.rs, proc.Base.SessionInfo.ConnectionID
 	defer func() {
-		ses.GetTxnCompileCtx().GetProcess().Free()
-		execCtx.proc = proc
+		back.rs = previousResult
+		proc.Base.SessionInfo.ConnectionID = previousID
 	}()
-	ses.Debug(ctx, "query trace(ExecStmtInSameSession)",
-		logutil.ConnectionIdField(ses.GetConnectionID()))
-	//3. execute the statement
-	return doComQuery(ses, execCtx, &UserInput{
-		stmt:                       stmt,
-		isInternalInput:            true,
-		sameStatementAuthorization: true,
-		isSetExpression:            true,
-		isPreparedExpression:       preparedExpression,
-		preparedParamVals:          preparedParamVals,
-		preparedBinaryExecute:      preparedBinaryExecute,
-	})
+	proc.Base.SessionInfo.ConnectionID = uint64(resper.GetU32(CONNID))
+	cw := InitTxnComputationWrapper(back, input.stmt, proc)
+	defer cw.Free()
+	execCtx.input, execCtx.stmt, execCtx.cw = input, input.stmt, cw
+	back.GetTxnCompileCtx().SetExecCtx(execCtx)
+	if err := executeStmtWithTxn(back, nil, execCtx); err != nil {
+		return err
+	}
+	// Background result handling has no protocol metadata callback. Preserve
+	// the binary domain of assigned expressions just as the client path does.
+	return resper.RespPreMeta(execCtx, nil)
 }
 
 // scalarExpressionResponder suppresses wire output while retaining the
 // connection properties used by SQL functions and the planner.
 type scalarExpressionResponder struct {
 	NullResp
-	live Responser
+	live     Responser
+	database string
 }
 
-func (r *scalarExpressionResponder) GetStr(id PropertyID) string { return r.live.GetStr(id) }
+func (r *scalarExpressionResponder) GetStr(id PropertyID) string {
+	if id == DBNAME {
+		return r.database
+	}
+	return r.live.GetStr(id)
+}
 func (r *scalarExpressionResponder) GetU32(id PropertyID) uint32 { return r.live.GetU32(id) }
 func (r *scalarExpressionResponder) GetU8(id PropertyID) uint8   { return r.live.GetU8(id) }
 func (r *scalarExpressionResponder) GetBool(id PropertyID) bool  { return r.live.GetBool(id) }
@@ -1177,11 +1183,13 @@ func batchFetcher(handle FeSession, execCtx *ExecCtx, dataSet *batch.Batch, _ *p
 	if execCtx != nil && isPerformStatement(execCtx.stmt) {
 		return nil
 	}
-	ses := handle.(*Session)
 	if dataSet == nil {
 		return nil
 	}
-	return ses.AppendResultBatch(dataSet)
+	if back, ok := handle.(*backSession); ok {
+		return back.AppendResultBatch(dataSet)
+	}
+	return handle.(*Session).AppendResultBatch(dataSet)
 }
 
 // getResultSet extracts the result set

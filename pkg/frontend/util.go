@@ -278,49 +278,66 @@ func evalScalarExpression(
 
 	//2.run the select
 
+	// CALL owns a separate transaction and process. Only the user variables
+	// and connection properties belong to the upstream client.
+	var execution FeSession = ses
+	state, proc := &ses.feSessionImpl, ses.proc
+	if back, ok := execCtx.ses.(*backSession); ok {
+		execution, state, proc = back, &back.feSessionImpl, execCtx.proc
+	}
 	output := discardExpressionResult
 	if !discard {
-		ses.ClearResultBatches()
-		defer ses.ClearResultBatches()
+		state.ClearResultBatches()
+		defer state.ClearResultBatches()
 		output = batchFetcher
 	}
-	tempExecCtx := ExecCtx{
-		reqCtx: execCtx.reqCtx,
-		ses:    ses,
-	}
-	defer func() {
-		// The synthetic SELECT is executed through doComQuery, which points the
-		// session compiler context at tempExecCtx.  Restore the caller's context
-		// before the next statement in a multi-statement packet is planned;
-		// tempExecCtx.Close clears its request context and would otherwise leave
-		// a nil context/process behind.
-		tempExecCtx.Close()
-		if tcc := ses.GetTxnCompileCtx(); tcc != nil {
-			tcc.SetExecCtx(execCtx)
+	compiler := execution.GetTxnCompileCtx()
+	previousDB, previousCW := compiler.GetDatabase(), compiler.tcw
+	database, remap := previousDB, execCtx.remapDb
+	if preparedExpression {
+		if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.preparedStmt != nil {
+			database, remap = cw.preparedStmt.defaultDatabase, cw.preparedStmt.remapDb
 		}
+	}
+	// Bind both planning and DATABASE() for the lifetime of this expression,
+	// including the type rebind below. Never change the client's selected DB.
+	previousProcDB := proc.Base.SessionInfo.Database
+	tempExecCtx := ExecCtx{reqCtx: execCtx.reqCtx, ses: execution, proc: proc, remapDb: remap}
+	defer func() {
+		compiler.SetDatabase(previousDB)
+		compiler.SetExecCtx(execCtx)
+		compiler.tcw = previousCW
+		proc.Base.SessionInfo.Database = previousProcDB
+		tempExecCtx.Close()
 	}()
-	var preparedParamVals []any
-	var preparedBinaryExecute bool
+	compiler.SetDatabase(database)
+	proc.Base.SessionInfo.Database = database
+	input := &UserInput{
+		stmt:                       compositedSelect,
+		isInternalInput:            true,
+		sameStatementAuthorization: true,
+		isSetExpression:            true,
+		isPreparedExpression:       preparedExpression,
+		remapDb:                    remap,
+	}
 	if preparedExpression && execCtx.cw != nil {
-		preparedParamVals = execCtx.cw.ParamVals()
-		preparedBinaryExecute = execCtx.input != nil && execCtx.input.isBinaryProtExecute
+		input.preparedParamVals = execCtx.cw.ParamVals()
+		input.preparedBinaryExecute = execCtx.input != nil && execCtx.input.isBinaryProtExecute
 	}
 	live := ses.GetResponser()
 	if live == nil {
 		live = &NullResp{}
 	}
-	var resper Responser = &scalarExpressionResponder{live: live}
+	var resper Responser = &scalarExpressionResponder{live: live, database: database}
 	if leafIsBin != nil {
-		resper = &setReplayResponder{scalarExpressionResponder: scalarExpressionResponder{live: live}, isBin: leafIsBin}
+		resper = &setReplayResponder{scalarExpressionResponder: scalarExpressionResponder{live: live, database: database}, isBin: leafIsBin}
 	}
-	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, resper, output,
-		preparedExpression, preparedParamVals, preparedBinaryExecute)
+	err = executeStmtInSameSession(state, &tempExecCtx, input, resper, output)
 	if err != nil || discard {
 		return nil, plan.Type{}, err
 	}
 
-	batches := ses.GetResultBatches()
+	batches := state.GetResultBatches()
 	if len(batches) == 0 {
 		return nil, plan.Type{}, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s does not generate a value", e.String())
 	}
@@ -355,7 +372,7 @@ func evalScalarExpression(
 	oid := resultVec.GetType().Oid
 	if oid == types.T_decimal64 || oid == types.T_decimal128 || oid == types.T_decimal256 || resultVec.IsNull(0) {
 		planExpr, err = plan2.BindSetVariableResultType(
-			e, ses.GetTxnCompileCtx(), preparedExpression)
+			e, compiler, preparedExpression)
 		if err != nil {
 			return nil, plan.Type{}, err
 		}
