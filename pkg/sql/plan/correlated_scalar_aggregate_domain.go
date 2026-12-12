@@ -25,19 +25,27 @@ import (
 // preserves one implicit group only when the outer row fixes each key.
 // HAVING must observe the implicit empty group unless it can be handled
 // by the scalar projection after the join.
-func (builder *QueryBuilder) scalarAggregateNeedsDomain(id int32, selective bool) bool {
-	having := false
+func (builder *QueryBuilder) aggregateNeedsDomain(id int32, kind plan.SubqueryRef_Type, selective bool) bool {
+	having, sortOrJoin := false, false
 	agg := builder.qry.Nodes[id]
 	for agg.NodeType != plan.Node_AGG {
-		// A window is not a transparent aggregate wrapper. Its partition
-		// must also include the parameters that define the aggregate input.
-		if agg.NodeType == plan.Node_WINDOW || len(agg.Children) != 1 {
+		// A window needs its own parameter partition. Projection subqueries
+		// (including hidden ORDER BY keys) attach to the right of a JOIN,
+		// so the aggregate for this query stays on the left.
+		join := agg.NodeType == plan.Node_JOIN && len(agg.Children) == 2
+		if agg.NodeType == plan.Node_WINDOW || !join && len(agg.Children) != 1 {
 			return false
 		}
 		having = having || len(agg.FilterList) > 0
+		sortOrJoin = sortOrJoin || join || agg.NodeType == plan.Node_SORT
 		agg = builder.qry.Nodes[agg.Children[0]]
 	}
 	if len(agg.Children) != 1 {
+		return false
+	}
+	// DISTINCT above the aggregate is replayed within each parameter
+	// tuple. Only a set in the input still needs the set-domain planner.
+	if kind != plan.SubqueryRef_SCALAR && builder.subtreeContainsSet(agg.Children[0]) {
 		return false
 	}
 	// A skipped branch must not evaluate its local predicates on an
@@ -58,14 +66,17 @@ func (builder *QueryBuilder) scalarAggregateNeedsDomain(id int32, selective bool
 		}
 		return false
 	})
-	return multiple || correlated && (having || fallible)
+	// Only a direct scalar projection restores an implicit empty group
+	// after pull-up. A MARK join would compare against an empty set.
+	complete := len(agg.GroupBy) == 0 && (kind != plan.SubqueryRef_SCALAR || sortOrJoin)
+	return multiple || correlated && (having || fallible || complete)
 }
 
-// An implicit aggregate produces exactly one row before HAVING. With
-// exact equality keys it can be computed once per inner key. Restore the
-// empty aggregate on the LEFT JOIN before testing HAVING. A missing key
-// may return COUNT = 0, whereas a rejected group always returns NULL.
-func (builder *QueryBuilder) tryPullupScalarHaving(id int32, ctx *BindContext) bool {
+// With exact equality keys, each nonempty group can be computed once
+// per inner key. A missing key needs separate treatment: a scalar can
+// reconstruct the value after the join, but a MARK join needs the row
+// itself unless HAVING rejects the empty group.
+func (builder *QueryBuilder) tryPullupAggregateHaving(id int32, ctx *BindContext, kind plan.SubqueryRef_Type) bool {
 	project := builder.qry.Nodes[id]
 	if !ctx.hasSingleRow || len(ctx.groups) != 0 || project.NodeType != plan.Node_PROJECT ||
 		len(project.ProjectList) != 1 || len(project.BindingTags) != 1 || len(project.Children) != 1 ||
@@ -85,6 +96,9 @@ func (builder *QueryBuilder) tryPullupScalarHaving(id int32, ctx *BindContext) b
 	safe, total, repeatable := builder.aggregatePullupSafety(id, plan.SubqueryRef_SCALAR, true)
 	if !safe || !total || !repeatable {
 		return false
+	}
+	if kind != plan.SubqueryRef_SCALAR {
+		return builder.havingRejectsEmptyGroup(agg, having.FilterList)
 	}
 	// Leave the filter on the build side if both cases give NULL.
 	if scalarAggregateResultReturnsNullOnEmpty(ctx) {
@@ -246,6 +260,31 @@ func (builder *QueryBuilder) scalarAggregatePlanTotal(id int32, keys []*Expr) bo
 			return false
 		}
 	}
+}
+
+// An exact quantified lookup already aggregated every inner key before
+// testing membership. If a CASE guard depends on an earlier subquery,
+// preserve that evaluation only for the same direct, repeatable lookup.
+// The scalar result still restores NULL (or zero) for an absent key.
+func (builder *QueryBuilder) eagerQuantifiedLookup(id int32) bool {
+	project := builder.qry.Nodes[id]
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 || len(project.ProjectList) != 1 {
+		return false
+	}
+	agg := builder.qry.Nodes[project.Children[0]]
+	result := project.ProjectList[0].GetCol()
+	if agg.NodeType != plan.Node_AGG || len(agg.BindingTags) != 2 || len(agg.AggList) != 1 ||
+		result == nil || result.RelPos != agg.BindingTags[1] || result.ColPos != 0 ||
+		!aggregateDomainSafe(agg.AggList[0]) {
+		return false
+	}
+	for _, arg := range agg.AggList[0].GetF().Args {
+		if !correlatedSetExpressionSafe(arg) {
+			return false
+		}
+	}
+	safe, _, repeatable := builder.aggregatePullupSafety(id, plan.SubqueryRef_SCALAR, false)
+	return safe && repeatable
 }
 
 // A join above a grouped input is too late to prevent errors such as SUM

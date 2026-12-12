@@ -20,6 +20,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/golang/mock/gomock"
@@ -28,8 +29,10 @@ import (
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -38,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend/constant"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -45,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -53,6 +58,176 @@ func newLocalETLFS(t *testing.T, fsName string) fileservice.FileService {
 	fs, err := fileservice.NewLocalETLFS(fsName, dir)
 	assert.Nil(t, err)
 	return fs
+}
+
+func TestReadSavedLegacyEmptyQueryResult(t *testing.T) {
+	ctx := t.Context()
+	fs := newLocalETLFS(t, defines.SharedFileServiceName)
+	defer fs.Close(ctx)
+	owner := &TenantInfo{Tenant: "legacy", TenantID: 7, UserID: 9}
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		change    func(*catalog.Meta)
+		valueType *plan.Type
+		nullCount bool
+		caller    *TenantInfo
+		wantError bool
+	}{
+		{name: "verified empty", caller: owner},
+		{name: "untyped NULL projection", caller: owner, valueType: &plan.Type{Id: int32(types.T_any)}},
+		{name: "out of range column type", caller: owner, valueType: &plan.Type{Id: 256}, wantError: true},
+		{name: "missing column type", caller: owner, wantError: true, change: func(m *catalog.Meta) {
+			// ResultColDef.resultCols (1) contains a name (2), with no ColDef.typ (5).
+			col := protowire.AppendString(protowire.AppendTag(nil, 2, protowire.BytesType), "untyped")
+			m.Columns = string(protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), col))
+		}},
+		{name: "expired", caller: owner, wantError: true, change: func(m *catalog.Meta) {
+			m.ExpiredTime = types.UnixToTimestamp(now.Add(-time.Minute).Unix())
+		}},
+		{name: "another user", caller: &TenantInfo{Tenant: owner.Tenant, TenantID: 7, UserID: 10}, wantError: true},
+		{name: "another account", caller: &TenantInfo{Tenant: owner.Tenant, TenantID: 8, UserID: 9}, wantError: true},
+		{name: "mismatched statement id", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.QueryId = uuid.New() }},
+		{name: "corrupt columns", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.Columns = "\xff" }},
+		{name: "missing columns", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.Columns = "" }},
+		{name: "no saved rows with nonempty original result", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.QueryRowCount = 1 }},
+		{name: "nonzero saved rows", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.SaveRowCount = 1 }},
+		{name: "nonzero size", caller: owner, wantError: true, change: func(m *catalog.Meta) { m.ResultSize = 1 }},
+		{name: "null row count", caller: owner, nullCount: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := uuid.New()
+			columns := &plan.ResultColDef{ResultCols: []*plan.ColDef{
+				{Name: "id", Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}},
+				{Name: "value", Typ: plan.Type{Id: int32(types.T_varchar), Width: 4}},
+			}}
+			if tc.valueType != nil {
+				columns.ResultCols[1].Typ = *tc.valueType
+			}
+			encoded, err := columns.Marshal()
+			require.NoError(t, err)
+			meta := catalog.Meta{
+				QueryId: id, AccountId: owner.TenantID, UserId: owner.UserID, Columns: string(encoded),
+				CreateTime:  types.UnixToTimestamp(now.Add(-time.Hour).Unix()),
+				ExpiredTime: types.UnixToTimestamp(now.Add(time.Hour).Unix()),
+			}
+			if tc.change != nil {
+				tc.change(&meta)
+			}
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			bat, err := buildQueryResultMetaBatch(&meta, mp)
+			require.NoError(t, err)
+			defer bat.Clean(mp)
+			if tc.nullCount {
+				bat.Vecs[catalog.SAVED_ROW_COUNT_IDX].SetNull(0)
+			}
+			writer, err := objectio.NewObjectWriterSpecial(objectio.WriterQueryResult, catalog.BuildQueryResultMetaPath(owner.Tenant, id.String()), fs)
+			require.NoError(t, err)
+			_, err = writer.Write(bat)
+			require.NoError(t, err)
+			_, err = writer.WriteEnd(ctx)
+			require.NoError(t, err)
+
+			prepared := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{Nodes: []*plan.Node{{
+				NodeType:   plan.Node_EXTERNAL_SCAN,
+				ExternScan: &plan.ExternScan{Type: int32(plan.ExternType_RESULT_SCAN)},
+				TableDef:   &plan.TableDef{Name: id.String(), TableType: "query_result", Createsql: `{"Filepath":""}`},
+			}}}}}
+			ids, err := isResultQuery(nil, prepared)
+			require.NoError(t, err)
+			require.Equal(t, []string{id.String()}, ids, "the ordinary saved-result privilege check must see the legacy scan")
+			executeErr := revalidatePreparedLegacyResults(ctx, fs, tc.caller, prepared)
+
+			cols, path, err := readSavedQueryResult(ctx, fs, owner.Tenant, tc.caller, id.String())
+			if tc.wantError {
+				require.Error(t, err)
+				require.Error(t, executeErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, executeErr)
+			require.Equal(t, columns.ResultCols, cols)
+			require.Empty(t, path)
+		})
+	}
+}
+
+func TestDumpLegacyEmptyResultChecksOriginalPlan(t *testing.T) {
+	ctx := statistic.ContextWithStatsInfo(t.Context(), &statistic.StatsInfo{})
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	ses.proc.Base.SessionInfo.Account = sysAccountName
+	ses.proc.Base.SessionInfo.Role = moAdminRoleName
+	id := uuid.New()
+	ses.SetStmtId(id)
+	ses.createdTime = time.Now()
+	ses.expiredTime = ses.createdTime.Add(time.Hour)
+	ses.rs = &plan.ResultColDef{ResultCols: []*plan.ColDef{
+		{Name: "value", Typ: plan.Type{Id: int32(types.T_varchar)}},
+	}}
+	// A restricted projection lets us exercise the saved plan's privilege
+	// check without a catalog or a role rule. The plan is never executed.
+	ses.ast = &tree.Select{}
+	ses.p = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
+		StmtType: plan.Query_SELECT,
+		Nodes: []*plan.Node{{
+			NodeType: plan.Node_PROJECT,
+			ProjectList: []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{ObjName: "mo_ctl"},
+			}}}},
+		}},
+	}}}
+	require.NoError(t, saveMeta(ctx, ses))
+
+	cfg := newDiffCSVUserConfig()
+	cfg.QueryId = id.String()
+	cfg.FilePath = "SHARED:/legacy-header.csv"
+	cfg.Header = true
+	owner := ses.GetTenantInfo()
+	owner.SetDefaultRole(publicRoleName)
+	owner.SetDefaultRoleID(publicRoleID)
+	require.ErrorContains(t, doDumpQueryResult(ctx, ses, cfg), "do not have privilege")
+	fs := getPu(ses.GetService()).FileService
+	_, err := fs.StatFile(ctx, cfg.FilePath)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "unexpected output after denial: %v", err)
+
+	owner.SetDefaultRole(moAdminRoleName)
+	owner.SetDefaultRoleID(moAdminRoleID)
+	require.NoError(t, doDumpQueryResult(ctx, ses, cfg))
+	file, err := fs.StatFile(ctx, cfg.FilePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(len("value\n")), file.Size)
+}
+
+func TestSaveUntypedEmptyQueryResultUsesMetadata(t *testing.T) {
+	ctx := t.Context()
+	ses := newValidateSession(t)
+	fs := installReturningAccountingFileService(t, ses)
+	owner := &TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID}
+	ses.SetTenantInfo(owner)
+	id := uuid.New()
+	ses.SetStmtId(id)
+	ses.limitResultSize = 1
+	ses.createdTime = time.Now()
+	ses.expiredTime = ses.createdTime.Add(time.Hour)
+	ses.rs = &plan.ResultColDef{ResultCols: []*plan.ColDef{
+		{Name: "typed", Typ: plan.Type{Id: int32(types.T_int64)}},
+		{Name: "untyped", Typ: plan.Type{Id: int32(types.T_any)}},
+	}}
+	empty := batch.NewWithSize(len(ses.rs.ResultCols))
+	for i, col := range ses.rs.ResultCols {
+		empty.Vecs[i] = vector.NewVec(vector.ProtoTypeToType(col.Typ))
+	}
+	defer empty.Clean(ses.GetMemPool())
+
+	require.NoError(t, saveBatch(ctx, ses, empty))
+	require.Zero(t, ses.blockIdx)
+	require.NoError(t, saveMeta(ctx, ses))
+	cols, path, err := readSavedQueryResult(ctx, fs, owner.Tenant, owner, id.String())
+	require.NoError(t, err)
+	require.Empty(t, path)
+	require.Equal(t, ses.rs.ResultCols, cols)
 }
 
 // Tests that seed a synthetic role policy can use it without a storage engine
@@ -184,7 +359,6 @@ func Test_saveQueryResultMeta(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 			var err error
-			var retColDef *plan.ResultColDef
 			var files []resultFileInfo
 			//prepare session
 			ses := newTestSession(t, ctrl)
@@ -261,11 +435,11 @@ func Test_saveQueryResultMeta(t *testing.T) {
 			err = saveMeta(ctx, ses)
 			assert.Nil(t, err)
 
-			retColDef, err = openResultMeta(ctx, ses, testUUID.String())
+			retColDef, path, err := openResultMeta(ctx, ses, testUUID.String())
 			assert.Nil(t, err)
 			assert.NotNil(t, retColDef)
 
-			files, err = getResultFiles(ctx, ses, testUUID.String())
+			files, err = getResultFiles(ctx, proc.Base.FileService, testUUID.String(), path)
 			assert.Nil(t, err)
 			assert.Equal(t, len(files), blockCnt)
 			for i := 0; i < blockCnt; i++ {
@@ -381,6 +555,7 @@ func TestGetQueryResultMetaKeepsOriginCase(t *testing.T) {
 			ses.GetTxnCompileCtx().execCtx = &ExecCtx{
 				reqCtx: context.TODO(),
 				proc:   proc,
+				ses:    ses,
 			}
 
 			colDefs := []*plan.ColDef{
@@ -399,6 +574,7 @@ func TestGetQueryResultMetaKeepsOriginCase(t *testing.T) {
 			ses.ast = asts[0]
 			ses.p = &plan.Plan{}
 
+			require.NoError(t, initQueryResulConfig(ctx, ses))
 			err = saveMeta(ctx, ses)
 			assert.Nil(t, err)
 
@@ -438,7 +614,7 @@ func Test_openResultMeta_NotFound(t *testing.T) {
 			// Use a non-existent query id
 			nonExistentQueryId := "00000000-0000-0000-0000-000000000000"
 
-			_, err := openResultMeta(ctx, ses, nonExistentQueryId)
+			_, _, err := openResultMeta(ctx, ses, nonExistentQueryId)
 			assert.NotNil(t, err)
 			// Verify the error message contains the query id
 			assert.Contains(t, err.Error(), nonExistentQueryId)
@@ -491,7 +667,9 @@ func Test_getResultFiles_NotFound(t *testing.T) {
 			ses.p = &plan.Plan{}
 
 			// Save a batch to create result file
+			require.NoError(t, initQueryResulConfig(ctx, ses))
 			data := newBatch(typs, 1, proc)
+			defer data.Clean(proc.Mp())
 			err = saveBatch(ctx, ses, data)
 			assert.Nil(t, err)
 
@@ -501,7 +679,8 @@ func Test_getResultFiles_NotFound(t *testing.T) {
 
 			// Get the result file path and delete it
 			_, str, err := ses.GetTxnCompileCtx().GetQueryResultMeta(testUUID.String())
-			assert.Nil(t, err)
+			require.NoError(t, err)
+			require.NotEmpty(t, str)
 			fileList := strings.Split(str, ",")
 			for _, file := range fileList {
 				file = strings.TrimSpace(file)
@@ -512,8 +691,8 @@ func Test_getResultFiles_NotFound(t *testing.T) {
 			}
 
 			// Now getResultFiles should return NewResultFileNotFound error
-			_, err = getResultFiles(ctx, ses, testUUID.String())
-			assert.NotNil(t, err)
+			_, err = getResultFiles(ctx, proc.Base.FileService, testUUID.String(), str)
+			require.Error(t, err)
 			// Verify the error message contains the query id
 			assert.Contains(t, err.Error(), testUUID.String())
 			assert.Contains(t, err.Error(), "query id")

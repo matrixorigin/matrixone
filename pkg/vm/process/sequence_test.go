@@ -151,3 +151,24 @@ func TestSequenceGateCancellationAndIsolation(t *testing.T) {
 	require.NoError(t, err)
 	followup()
 }
+
+func TestSequenceGateScope(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	parent := &Process{Base: &BaseProcess{}, Ctx: ctx}
+	err := parent.WithSequenceGate(func(child *Process) error {
+		release, err := child.AcquireSequence(ctx)
+		require.NoError(t, err)
+		release()
+		require.Empty(t, parent.Sequence().gate)
+		require.False(t, child.NewNoContextChildProc(0).holdsSequenceGate)
+		canceled, stop := context.WithCancel(ctx)
+		stop()
+		_, err = child.AcquireSequence(canceled)
+		return err
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	release, err := parent.AcquireSequence(ctx)
+	require.NoError(t, err)
+	release()
+}
