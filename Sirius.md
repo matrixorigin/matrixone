@@ -33,8 +33,8 @@ checkout path without whitespace. A compatible NVIDIA driver and GPU are
 required to execute GPU queries and smoke tests.
 
 The `default` Sirius environment selects a different CUDA version; explicitly
-select `mo`. MatrixOne's standalone `optools/gpu/pixi.toml` currently supports
-x86-64 only. On ARM64, use the Sirius `mo` profile for MO GPU-only builds too.
+select `mo`. For MO GPU-only builds, MatrixOne's standalone
+`optools/gpu/pixi.toml` supports x86-64 and ARM64 too.
 
 Pixi supplies CUDA, RAPIDS, compilers, and packaging tools. Keep the SDK and MO
 on one activated prefix; do not mix their dependencies with a system CUDA or

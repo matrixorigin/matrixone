@@ -332,7 +332,7 @@ cannot erase the evidence before comparison.
 
 ## 6. GPU Build (`MO_CL_CUDA=1`) -- cuVS / CUDA
 
-GPU support compiles the CUDA-backed vector index algorithms (**CAGRA**, **IVF-PQ**) into `cgo/cuvs/libmocuvs.so`, which `pkg/cuvs` links, and turns on the `gpu` Go build tag. Linux x86_64 only. The macOS Makefile branch carries no CUDA flags, so macOS builds are CPU-only. Do not try to enable it on Darwin.
+GPU support compiles the CUDA-backed vector index algorithms (**CAGRA**, **IVF-PQ**) into `cgo/cuvs/libmocuvs.so`, which `pkg/cuvs` links, and turns on the `gpu` Go build tag. Linux x86_64 and aarch64. The macOS Makefile branch carries no CUDA flags, so macOS builds are CPU-only. Do not try to enable it on Darwin.
 
 GPU builds use the frozen Pixi profile in `optools/gpu/pixi.toml`; system
 CUDA/Conda and a separate GPU toolchain manifest are not providers. CPU-only
@@ -354,7 +354,7 @@ What `MO_CL_CUDA=1` flips:
 | Native libraries | `xcall_sdk.so` | + `cuda/*.o` in `xcall_sdk.so`, + `libmocuvs.so` (staged into `lib/`) |
 | Runtime sidecar | none | `mocl_kernel64.fatbin` beside `mo-service` |
 | Link flags | `-lusearch_c` | + `-lcuvs -lcuvs_c -lcudart -lcuda -lrmm -lstdc++` |
-| Header/lib roots | thirdparties only | + Pixi `include/lib` and `targets/x86_64-linux/include/lib` |
+| Header/lib roots | thirdparties only | + Pixi `include/lib` and `targets/x86_64-linux` (`targets/sbsa-linux` on aarch64) `include/lib` |
 
 Guardrails:
 

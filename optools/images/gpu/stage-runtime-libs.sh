@@ -10,7 +10,7 @@
 # limitations under the License.
 
 # Flatten the two Pixi runtime library roots into one image directory. Pixi's
-# top-level lib/ contains symlinks into targets/x86_64-linux/lib, including a
+# top-level lib/ contains symlinks into targets/<cuda-target>/lib, including a
 # libcudart symlink whose basename collides with the real target file. Stage
 # each resolved file once, use hard links for its aliases, and reject different
 # libraries that would claim the same runtime basename.
@@ -23,8 +23,18 @@ fi
 
 prefix=$(realpath "$1")
 destination=$2
-cuda_lib=$prefix/targets/x86_64-linux/lib
-if [ ! -d "$prefix/lib" ] || [ ! -d "$cuda_lib" ]; then
+# CUDA's per-target root: x86_64-linux on amd64, sbsa-linux on arm64.
+cuda_lib=
+for target in x86_64-linux sbsa-linux; do
+    if [ -d "$prefix/targets/$target/lib" ]; then
+        if [ -n "$cuda_lib" ]; then
+            echo "more than one CUDA target root in Pixi prefix: $prefix" >&2
+            exit 1
+        fi
+        cuda_lib=$prefix/targets/$target/lib
+    fi
+done
+if [ ! -d "$prefix/lib" ] || [ -z "$cuda_lib" ]; then
     echo "incomplete Pixi runtime library roots: $prefix" >&2
     exit 1
 fi
