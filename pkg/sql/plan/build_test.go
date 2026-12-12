@@ -5775,6 +5775,38 @@ func TestAggregateArgumentScalarSubqueryFlattened(t *testing.T) {
 	}
 }
 
+func TestAggregateArgumentScalarInputDomain(t *testing.T) {
+	const query = `SELECT n.n_regionkey, SUM((SELECT SUM(r.r_regionkey)
+		FROM region r WHERE r.r_regionkey = n.n_regionkey))
+		FROM nation n %s GROUP BY n.n_regionkey`
+	for _, filter := range []string{
+		"",
+		"WHERE n.n_name = 'keep'",
+		"WHERE LOWER(n.n_name) = 'keep'",
+		"WHERE UPPER(n.n_name) = 'KEEP' AND LENGTH(n.n_name) = 4",
+		"WHERE n.n_name LIKE 'kee%'",
+	} {
+		sql := fmt.Sprintf(query, filter)
+		logicPlan, err := runOneStmt(NewMockOptimizer(false), t, sql)
+		require.NoError(t, err, sql)
+		nodes := logicPlan.GetQuery().Nodes
+		// A join above the inner SUM cannot protect it from an unused key.
+		require.True(t, slices.ContainsFunc(nodes, func(node *plan.Node) bool {
+			if node.NodeType != plan.Node_AGG || len(node.Children) != 1 {
+				return false
+			}
+			input := nodes[node.Children[0]]
+			return input.NodeType == plan.Node_JOIN && input.JoinType == plan.Node_SEMI
+		}), sql)
+	}
+
+	// Copying a volatile filter could choose different keys on each scan.
+	for _, filter := range []string{"WHERE RAND() > 0.5", "WHERE LOWER(n.n_name) = 'keep' AND RAND() > 0.5"} {
+		_, err := runOneStmt(NewMockOptimizer(false), t, fmt.Sprintf(query, filter))
+		require.ErrorContains(t, err, "without a safe input domain", filter)
+	}
+}
+
 func TestAggregateArgumentWindowPartition(t *testing.T) {
 	const prefix = `SELECT n.n_regionkey, SUM(CASE WHEN n.n_regionkey IN (
 		SELECT ROW_NUMBER() OVER (`

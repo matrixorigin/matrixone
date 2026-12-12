@@ -1010,24 +1010,17 @@ func (builder *QueryBuilder) flattenSubquery(
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
 	conditionalScalar := selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated
 	if scalarAggregate {
-		// WHERE can exclude an overflowing group just as a CASE branch can.
-		// Limit the inner input before aggregation, even when the outer key
-		// is not a primary-key point lookup.
-		filteredInput := subCtx.aggregateInputRebound && subCtx.isCorrelated && len(ctx.whereFilters) > 0
-		guarded := false
-		if (conditionalScalar || filteredInput) && !guardedPartition && !rootLimitIsZero &&
-			!builder.scalarAggregatePlanTotal(subID, joinPreds) {
-			condition := demand
-			if !conditionalScalar {
-				condition = constTrue
+		// Pull-up groups all inner keys, even those absent from the outer
+		// input. A fallible aggregate must see only keys requested by an
+		// actual input row and, for a conditional expression, its branch.
+		if subCtx.isCorrelated && (selective || subCtx.aggregateInputRebound) &&
+			!guardedPartition && !rootLimitIsZero && !builder.scalarAggregatePlanTotal(subID, joinPreds) {
+			guarded := canEvaluateAllRows && len(filterPreds) == 0 &&
+				builder.guardScalarAggregateInput(nodeID, subID, ctx, joinPreds, selective, demand)
+			if !guarded && (!eagerLookup || len(filterPreds) != 0 || len(joinPreds) == 0) {
+				return 0, nil, moerr.NewNYI(builder.GetContext(), "scalar aggregate without a safe input domain")
 			}
-			guarded = canEvaluateAllRows && len(filterPreds) == 0 &&
-				builder.guardScalarAggregateInput(nodeID, subID, ctx, joinPreds, condition)
-			if conditionalScalar && !guarded && (!eagerLookup || len(filterPreds) != 0 || len(joinPreds) == 0) {
-				return 0, nil, moerr.NewNYI(builder.GetContext(), "conditional scalar aggregate without a safe input domain")
-			}
-		}
-		if !guarded {
+		} else {
 			builder.pushdownScalarAggregateKeys(subID, joinPreds, ctx)
 		}
 	}

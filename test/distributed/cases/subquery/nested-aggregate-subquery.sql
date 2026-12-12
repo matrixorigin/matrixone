@@ -68,6 +68,13 @@ from nested_agg_outer o group by o.grp order by o.grp limit 1 offset 2;
 select sum(case when o.grp = (select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp)
     then 1 else 0 end) as filtered_matches
 from nested_agg_outer o where o.grp = 2 group by o.grp;
+
+-- The excluded grp = 1 would overflow. Neither filter is on the correlation key.
+select o.grp, sum((select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp)) as kept_sum
+from nested_agg_outer o where lower(o.name) = 'b' group by o.grp;
+select o.grp, sum((select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp)) as derived_sum
+from (select grp from nested_agg_outer where id = 3) o group by o.grp;
+
 -- The outer page is applied to the result of SUM, not its input.
 select sum(case when o.grp in (select sum(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp)
     then 1 else 0 end) as empty_page
