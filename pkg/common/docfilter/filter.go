@@ -27,6 +27,13 @@ import (
 // (used for non-integer PKs). Matches the previous fulltext/IVF values.
 const bloomFpProbability = 0.001
 
+// bloomMemberFalsePositives is the false positives a bloom filter may expect over its
+// probe rows, as a share of its keys; bloomMaxHashes is its most hash functions.
+const (
+	bloomMemberFalsePositives = 0.001
+	bloomMaxHashes            = 4
+)
+
 // MembershipFilter is the primary-key membership PROBE contract (fulltext calls
 // the PK doc_id). Its method set is the consumer interface
 // engine.MembershipFilter (Test/TestVector/Valid/Exact/Free) plus Share — so a
@@ -300,13 +307,33 @@ func (f *cbloomFilter) Share() MembershipFilter {
 	return f
 }
 
-// NewBloom builds an approximate membership of the keys visit yields, sized for count
-// keys. Its memory is reserved with admission until the last Free.
-func NewBloom(visit VectorVisitor, count uint64, admission MemoryAdmission) (MembershipFilter, error) {
-	if count > math.MaxInt64 {
-		return nil, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
+// The bloom filter constructors; they panic when the native allocation fails.
+var (
+	newBloom         = bloomfilter.NewCBloomFilter
+	newBloomWithSeed = bloomfilter.NewCBloomFilterWithSeed
+)
+
+// bloomShape returns the bits, hash count and memory bytes of a bloom filter of keys keys
+// tested against probeRows rows (0: unknown). Its false positive rate is
+// bloomFpProbability, or lower so that the probe rows expect at most
+// bloomMemberFalsePositives × keys false positives: a few keys among many rows would
+// otherwise pass fewer members than false positives.
+func bloomShape(keys, probeRows uint64) (nbits uint64, k uint32, bytes int64, ok bool) {
+	if keys > math.MaxInt64 {
+		return 0, 0, 0, false
 	}
-	bytes, ok := bloomfilter.EstimateCBloomFilterMemoryBytes(int64(count), bloomFpProbability)
+	n := int64(max(keys, 2))
+	if p := bloomMemberFalsePositives * float64(n) / float64(probeRows); probeRows > 0 && p < bloomFpProbability {
+		return bloomfilter.ComputeMemForHashCountC(n, p, bloomMaxHashes)
+	}
+	return bloomfilter.ComputeNearestMemAndHashCountC(n, bloomFpProbability)
+}
+
+// NewBloom builds an approximate membership of the keys visit yields, sized for count
+// keys tested against probeRows rows (bloomShape). Its memory is reserved with admission
+// until the last Free.
+func NewBloom(visit VectorVisitor, count, probeRows uint64, admission MemoryAdmission) (MembershipFilter, error) {
+	nbits, k, bytes, ok := bloomShape(count, probeRows)
 	if !ok {
 		return nil, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
 	}
@@ -314,14 +341,18 @@ func NewBloom(visit VectorVisitor, count uint64, admission MemoryAdmission) (Mem
 	if err != nil {
 		return nil, err
 	}
-	bf := bloomfilter.NewCBloomFilterWithProbability(int64(count), bloomFpProbability)
-	if err = visit(func(v *vector.Vector) error { bf.AddVector(v); return nil }); err != nil {
-		bf.Free()
-		if release != nil {
+	owned := false
+	defer func() {
+		if !owned && release != nil {
 			release()
 		}
+	}()
+	bf := newBloom(nbits, k)
+	if err = visit(func(v *vector.Vector) error { bf.AddVector(v); return nil }); err != nil {
+		bf.Free()
 		return nil, err
 	}
+	owned = true
 	return &cbloomFilter{bf: bf, memory: newSharedMemoryRelease(release)}, nil
 }
 
@@ -329,6 +360,7 @@ func NewBloom(visit VectorVisitor, count uint64, admission MemoryAdmission) (Mem
 // seed merge by their hashes, and Build adds them all to one bloom filter sized for them.
 type BloomKeys struct {
 	seed      uint64
+	probeRows uint64
 	admission MemoryAdmission
 	parts     [][]uint64
 	releases  []func()
@@ -342,10 +374,10 @@ const (
 	bloomHashPageWords  = 1 << 10
 )
 
-// NewBloomKeys returns an empty collection of keys hashed with seed, whose memory is
-// reserved with admission.
-func NewBloomKeys(seed uint64, admission MemoryAdmission) *BloomKeys {
-	return &BloomKeys{seed: seed, admission: admission}
+// NewBloomKeys returns an empty collection of keys hashed with seed, for a bloom filter
+// tested against probeRows rows (0: unknown), whose memory is reserved with admission.
+func NewBloomKeys(seed, probeRows uint64, admission MemoryAdmission) *BloomKeys {
+	return &BloomKeys{seed: seed, probeRows: probeRows, admission: admission}
 }
 
 // Add adds the hashes of the non-NULL keys of v. A constant adds one hash for all its
@@ -406,7 +438,8 @@ func (b *BloomKeys) Merge(others ...*BloomKeys) error {
 	return nil
 }
 
-// Build returns a bloom filter of the keys sized for their number, and that number,
+// Build returns a bloom filter of the keys sized for their number and the probe rows
+// (bloomShape), and that number,
 // duplicates included; it frees the hashes and returns nil with no keys.
 func (b *BloomKeys) Build() (MembershipFilter, uint64, error) {
 	defer b.Free()
@@ -414,10 +447,7 @@ func (b *BloomKeys) Build() (MembershipFilter, uint64, error) {
 	if count == 0 {
 		return nil, 0, nil
 	}
-	if count > math.MaxInt64 {
-		return nil, 0, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
-	}
-	nbits, k, bytes, ok := bloomfilter.ComputeNearestMemAndHashCountC(int64(count), bloomFpProbability)
+	nbits, k, bytes, ok := bloomShape(count, b.probeRows)
 	if !ok {
 		return nil, 0, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
 	}
@@ -425,10 +455,17 @@ func (b *BloomKeys) Build() (MembershipFilter, uint64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	bf := bloomfilter.NewCBloomFilterWithSeed(nbits, k, b.seed)
+	owned := false
+	defer func() {
+		if !owned && release != nil {
+			release()
+		}
+	}()
+	bf := newBloomWithSeed(nbits, k, b.seed)
 	for _, p := range b.parts {
 		bf.AddHashes(p)
 	}
+	owned = true
 	return &cbloomFilter{bf: bf, memory: newSharedMemoryRelease(release)}, count, nil
 }
 

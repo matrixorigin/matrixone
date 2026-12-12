@@ -3558,7 +3558,7 @@ func TestRequiredVectorDomainRejectsMalformedPayload(t *testing.T) {
 	data, err := v.MarshalBinary()
 	require.NoError(t, err)
 	exact, _ := testutil.RuntimeMembership(t, data)
-	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, nil)
+	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, 0, nil)
 	require.NoError(t, err)
 	defer bloom.Free()
 	for _, tc := range []struct {
@@ -3600,7 +3600,7 @@ func TestOptionalMembershipAcceptsBloomAndReleasesShare(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	v := testutil.MakeInt64Vector([]int64{9}, nil, proc.Mp())
 	defer v.Free(proc.Mp())
-	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, nil)
+	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, 0, nil)
 	require.NoError(t, err)
 	board := message.NewMessageBoard()
 	proc.SetMessageBoard(board)

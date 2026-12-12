@@ -626,7 +626,7 @@ func TestBloomKeys(t *testing.T) {
 		require.NoError(t, vector.AppendBytes(v, nil, true, mp))
 		return v
 	}
-	a, b := NewBloomKeys(7, admission), NewBloomKeys(7, admission)
+	a, b := NewBloomKeys(7, 0, admission), NewBloomKeys(7, 0, admission)
 	va, vb := vec("k1", "k2"), vec("k3")
 	defer va.Free(mp)
 	defer vb.Free(mp)
@@ -647,17 +647,17 @@ func TestBloomKeys(t *testing.T) {
 	f.Free()
 	require.Len(t, admission.released, 3)
 
-	c, d := NewBloomKeys(7, nil), NewBloomKeys(8, nil)
+	c, d := NewBloomKeys(7, 0, nil), NewBloomKeys(8, 0, nil)
 	require.Error(t, c.Merge(d))
 	c.Free()
 
-	e := NewBloomKeys(7, nil)
+	e := NewBloomKeys(7, 0, nil)
 	f, added, err = e.Build()
 	require.NoError(t, err)
 	require.Nil(t, f)
 	require.Zero(t, added)
 
-	refused := NewBloomKeys(7, &recordingMemoryAdmission{grant: false})
+	refused := NewBloomKeys(7, 0, &recordingMemoryAdmission{grant: false})
 	require.Error(t, refused.Add(va))
 	refused.Free()
 }
@@ -675,7 +675,7 @@ func TestMarshalWithMemoryAdmission(t *testing.T) {
 	exact, err := NewForC(v, nil)
 	require.NoError(t, err)
 	defer exact.Free()
-	bloom, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(values)), nil)
+	bloom, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(values)), 0, nil)
 	require.NoError(t, err)
 	defer bloom.Free()
 	pb, err := NewPagedBitmap(nil)
@@ -729,7 +729,7 @@ func TestMarshalProducerFilters(t *testing.T) {
 		require.False(t, g.Test(types.EncodeFixed(int64(6))))
 		g.Free()
 
-		bloom, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(values)), nil)
+		bloom, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(values)), 0, nil)
 		require.NoError(t, err)
 		require.False(t, bloom.Exact())
 		data, err = Marshal(bloom)
@@ -753,7 +753,7 @@ func TestBloomMembershipSharesOneReference(t *testing.T) {
 	defer v.Free(mp)
 	require.NoError(t, vector.AppendBytes(v, []byte("a"), false, mp))
 	admission := &recordingMemoryAdmission{grant: true}
-	owner, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, admission)
+	owner, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, 0, admission)
 	require.NoError(t, err)
 	reader := TryShare(owner)
 	require.NotNil(t, reader)
@@ -777,7 +777,7 @@ func TestTryShareBloomRacesLastFree(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(v, []byte("a"), false, mp))
 	for i := 0; i < 2000; i++ {
 		admission := &recordingMemoryAdmission{grant: true}
-		owner, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, admission)
+		owner, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, 0, admission)
 		require.NoError(t, err)
 		start := make(chan struct{})
 		var wg sync.WaitGroup

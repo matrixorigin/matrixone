@@ -22,8 +22,8 @@
 
 // mo_bloom_contains64 tests a usearch key against a MO_MEMBERSHIP_BLOOM buffer
 // built by pkg/common/bloomfilter: "XXBF", k (u32), nbits (a power of two), seed,
-// then the bit words. An 8-byte key hashes as is (XXH3-128 with the seed); bit i
-// of the k probes is (low + i*high) & (nbits-1).
+// then the bit words. An 8-byte key hashes as is (XXH3-128 with the seed); probe i
+// is bit fmix64(low + i*high) & (nbits-1), as bloomProbe in pkg/common/bloomfilter.
 static int mo_bloom_contains64(const void *filter, uint64_t key) {
     const uint8_t *b = (const uint8_t *)filter;
     uint32_t k;
@@ -37,7 +37,13 @@ static int mo_bloom_contains64(const void *filter, uint64_t key) {
     memcpy(kb, &key, sizeof(kb));
     XXH128_hash_t h = XXH3_128bits_withSeed(kb, sizeof(kb), seed);
     for (uint32_t i = 0; i < k; i++) {
-        uint64_t pos = (h.low64 + (uint64_t)i * h.high64) & (nbits - 1);
+        uint64_t pos = h.low64 + (uint64_t)i * h.high64;
+        pos ^= pos >> 33;
+        pos *= 0xff51afd7ed558ccdULL;
+        pos ^= pos >> 33;
+        pos *= 0xc4ceb9fe1a85ec53ULL;
+        pos ^= pos >> 33;
+        pos &= nbits - 1;
         if (((words[pos >> 6] >> (pos & 63)) & 1) == 0) return 0;
     }
     return 1;

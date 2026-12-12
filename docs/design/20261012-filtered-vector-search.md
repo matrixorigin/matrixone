@@ -436,7 +436,10 @@ is required; an integer key never gets a bloom filter, and memory admission refu
 publishes no membership when it is optional and fails the statement when it is required. Any
 other key (ivfflat only) gets a bloom filter, and the membership is optional:
 the join removes its false positives, so a page can be short (2026-12-09 decision: no exact
-non-integer key set; the set is as large as the hash table and slow to test). The fulltext
+non-integer key set; the set is as large as the hash table and slow to test). The bloom filter
+is sized for the rows it is tested against (`ApproximateProbeKeys`): its false positives over
+them are at most 0.1% of its keys, and its rate at most 0.1%, with at most 4 hash functions
+(2026-12-12). The fulltext
 readers keep their pushed top-K with a bloom membership too: the rows they return are the
 leading rows of the exact answer, and a page can be short (2026-12-09 decision).
 
@@ -694,6 +697,14 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   that cannot be built) and a search with no filter on an index that has not synced deletes.
   The search cannot see what the join drops, so `iterative` does not widen there. A per-row
   query vector getting the membership inside each search is #34376.
+- 2026-12-12 (#34195 review): a bloom membership is sized for the rows it is tested against,
+  so that their false positives are at most 0.1% of its keys. A fixed 0.1% rate let a few keys
+  among many rows pass more false positives than members: with 11 members over 1M varchar-key
+  rows, ivfflat `pre` read every list, kept 12 false positives as its candidates and returned
+  an empty page where `force` returned 10 rows. The rate is at most 0.1% and the hash count at
+  most 4, so a large key set keeps its size and speed (750K keys over 1M rows: 7.5e-4). Each
+  probe position is `fmix64(low + i·high)`: plain double hashing of a small filter shared
+  positions across keys whatever the rate.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

@@ -1295,7 +1295,7 @@ func newTestMembership(t *testing.T, mp *mpool.MPool, bloom bool, keys ...int64)
 		require.NoError(t, vector.AppendFixed(v, key, false, mp))
 	}
 	if bloom {
-		m, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(keys)), nil)
+		m, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(keys)), 0, nil)
 		require.NoError(t, err)
 		return m
 	}

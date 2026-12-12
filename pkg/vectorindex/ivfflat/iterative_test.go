@@ -134,7 +134,7 @@ func TestExactMembershipCount(t *testing.T) {
 	require.Zero(t, n)
 	v := vector.NewVec(types.T_int64.ToType(), mp)
 	defer v.Free(mp)
-	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 2, nil)
+	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 2, 0, nil)
 	require.NoError(t, err)
 	defer bloom.Free()
 	n, err = exactMembershipCount(bloom, 2, false)

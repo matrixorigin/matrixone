@@ -23,8 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-// BloomSize sets the bloom filter of non-integer keys: Keys is nonzero when one is
-// allowed, Seed hashes the keys. Collectors of one build share it so their hashes merge.
+// BloomSize sets the bloom filter of non-integer keys: Keys is the rows it is tested
+// against, nonzero when one is allowed; Seed hashes the keys. Collectors of one build share it so their hashes merge.
 type BloomSize struct {
 	Keys uint64
 	Seed uint64
@@ -50,7 +50,7 @@ func NewKeyCollector(keyType types.T, bloom BloomSize, admission docfilter.Memor
 	if bloom.Keys == 0 {
 		return nil, moerr.NewInternalErrorNoCtxf("membership keys of type %s need a bloom size", keyType.String())
 	}
-	return &KeyCollector{bloom: docfilter.NewBloomKeys(bloom.Seed, admission)}, nil
+	return &KeyCollector{bloom: docfilter.NewBloomKeys(bloom.Seed, bloom.Keys, admission)}, nil
 }
 
 // Add adds the non-NULL keys of a vector and counts its rows.

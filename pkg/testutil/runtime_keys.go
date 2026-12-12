@@ -88,7 +88,7 @@ func RuntimeMembership(t testing.TB, data []byte) (docfilter.MembershipFilter, u
 	} else {
 		filter, err = docfilter.NewBloom(func(fn func(*vector.Vector) error) error {
 			return keys.Visit(context.Background(), fn)
-		}, keys.Rows(), nil)
+		}, keys.Rows(), 0, nil)
 	}
 	require.NoError(t, err)
 	t.Cleanup(filter.Free)
