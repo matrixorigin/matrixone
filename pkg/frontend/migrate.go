@@ -16,9 +16,15 @@ package frontend
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 // A timed-out export may still be unwinding on the source CN when the Proxy
@@ -331,4 +337,76 @@ func (mc *migrateController) getGoroutineId() uint64 {
 	mc.Lock()
 	defer mc.Unlock()
 	return mc.goroutineID
+}
+
+// The normal migration path restores both typed snapshots. Older sources
+// may send evaluated user variables and a journal of system assignments.
+// Never re-run user expressions, subqueries or side effects from that journal.
+func migrationSystemSet(ctx context.Context, ses *Session, sql string) (*tree.SetVar, error) {
+	stmt, err := mysql.ParseOneWithSQLMode(ctx, sql, parserLowerCaseTableNames(ses), sessionSQLModeForParser(ses))
+	if err != nil {
+		return nil, err
+	}
+	set, ok := stmt.(*tree.SetVar)
+	if !ok {
+		stmt.Free()
+		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	filtered := set.Assignments[:0]
+	for _, assignment := range set.Assignments {
+		if !assignment.System && !assignment.SetNames {
+			continue
+		}
+		// A direct SET sql_mode = @mode reads the already installed
+		// snapshot. An expression depending on a user variable may have
+		// observed an earlier value and cannot be reconstructed.
+		variable, direct := assignment.Value.(*tree.VarExpr)
+		if assignment.Global || (!assignment.SetNames && !(direct && !variable.System) &&
+			!migrationReplayableSetValue(assignment.Value)) {
+			stmt.Free()
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		filtered = append(filtered, assignment)
+	}
+	set.Assignments = filtered
+	return set, nil
+}
+
+func migrationReplayableSetValue(expr tree.Expr) bool {
+	switch e := expr.(type) {
+	case *tree.NumVal, *tree.StrVal, *tree.DefaultVal, *tree.UnresolvedName:
+		return true
+	case *tree.VarExpr:
+		return e.System && !e.Global
+	case *tree.ParenExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.UnaryExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.BinaryExpr:
+		return migrationReplayableSetValue(e.Left) && migrationReplayableSetValue(e.Right)
+	case *tree.CastExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.FuncExpr:
+		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
+		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
+			e.AggType != 0 || e.WindowSpec != nil || len(e.OrderBy) != 0 {
+			return false
+		}
+		name := strings.ToLower(ref.ColName())
+		if !slices.Contains([]string{
+			"abs", "ceil", "floor", "round", "length", "lower", "upper",
+			"concat", "concat_ws", "coalesce", "if", "ifnull", "replace",
+			"substr", "substring", "trim", "ltrim", "rtrim",
+		}, name) {
+			return false
+		}
+		for _, arg := range e.Exprs {
+			if !migrationReplayableSetValue(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }

@@ -1044,15 +1044,14 @@ func executeSQLInBackgroundSession(reqCtx context.Context, bh BackgroundExec, sq
 	return getResultSet(reqCtx, bh)
 }
 
-// executeStmtInSameSession executes the statement in the same session.
-// To be clear, only for the select statement derived from the set_var statement
-// in an independent transaction
+// executeStmtInSameSession evaluates a scalar SELECT derived from SET or DO.
 func executeStmtInSameSession(
 	ctx context.Context,
 	ses *Session,
 	execCtx *ExecCtx,
 	stmt tree.Statement,
 	resper Responser,
+	output outputCallBackFunc,
 	preparedExpression bool,
 	preparedParamVals []any,
 	preparedBinaryExecute bool,
@@ -1069,39 +1068,23 @@ func executeStmtInSameSession(
 		panic("need txn handler 3")
 	}
 
-	prevDB := ses.GetDatabaseName()
-	prevOptionBits := ses.GetTxnHandler().GetOptionBits()
-	prevServerStatus := ses.GetTxnHandler().GetServerStatus()
-	//autocommit = on
-	ses.GetTxnHandler().setAutocommitOn()
-	//1. replace output callback by batchFetcher.
-	// the result batch will be saved in the session.
-	// you can get the result batch by calling GetResultBatches()
-	ses.SetOutputCallback(batchFetcher)
-	//2. Use the internal responder so query output never reaches the client.
+	defer ses.GetTxnHandler().withDerivedAutocommit()()
+	prevOutput := ses.outputCallback
+	ses.SetOutputCallback(output)
+	defer ses.SetOutputCallback(prevOutput)
 	prevProto := ses.ReplaceResponser(resper)
-	//3. replace the derived stmt
+	defer ses.ReplaceResponser(prevProto)
 	prevDerivedStmt := ses.ReplaceDerivedStmt(true)
-	// inherit database
-	ses.SetDatabaseName(prevDB)
+	defer ses.ReplaceDerivedStmt(prevDerivedStmt)
+	// Compilation and cleanup may both clear the derived query's bindings.
+	// The outer execution retains ownership until every expression finishes.
 	proc := ses.proc
 	prepareParams := proc.DetachPrepareParams()
 	proc.BorrowPrepareParams(prepareParams)
-	//restore normal protocol and output callback
+	defer proc.RestorePrepareParams(prepareParams)
 	defer func() {
-		defer proc.RestorePrepareParams(prepareParams)
-		ses.ReplaceDerivedStmt(prevDerivedStmt)
-		//@todo we need to improve: make one session, one proc, one txnOperator
-		p := ses.GetTxnCompileCtx().GetProcess()
-		p.Free()
+		ses.GetTxnCompileCtx().GetProcess().Free()
 		execCtx.proc = proc
-		ses.GetTxnHandler().SetOptionBits(prevOptionBits)
-		ses.GetTxnHandler().SetServerStatus(prevServerStatus)
-		ses.SetOutputCallback(getDataFromPipeline)
-		ses.ReplaceResponser(prevProto)
-		if ses.GetTxnHandler() == nil {
-			panic("need txn handler 4")
-		}
 	}()
 	ses.Debug(ctx, "query trace(ExecStmtInSameSession)",
 		logutil.ConnectionIdField(ses.GetConnectionID()))
@@ -1115,6 +1098,22 @@ func executeStmtInSameSession(
 		preparedParamVals:          preparedParamVals,
 		preparedBinaryExecute:      preparedBinaryExecute,
 	})
+}
+
+// scalarExpressionResponder suppresses wire output while retaining the
+// connection properties used by SQL functions and the planner.
+type scalarExpressionResponder struct {
+	NullResp
+	live Responser
+}
+
+func (r *scalarExpressionResponder) GetStr(id PropertyID) string { return r.live.GetStr(id) }
+func (r *scalarExpressionResponder) GetU32(id PropertyID) uint32 { return r.live.GetU32(id) }
+func (r *scalarExpressionResponder) GetU8(id PropertyID) uint8   { return r.live.GetU8(id) }
+func (r *scalarExpressionResponder) GetBool(id PropertyID) bool  { return r.live.GetBool(id) }
+
+func discardExpressionResult(FeSession, *ExecCtx, *batch.Batch, *perfcounter.CounterSet) error {
+	return nil
 }
 
 // fakeDataSetFetcher2 gets the result set from the pipeline and save it in the session.
@@ -1179,7 +1178,6 @@ func batchFetcher(handle FeSession, execCtx *ExecCtx, dataSet *batch.Batch, _ *p
 		return nil
 	}
 	ses := handle.(*Session)
-	ses.SaveResultSet()
 	if dataSet == nil {
 		return nil
 	}

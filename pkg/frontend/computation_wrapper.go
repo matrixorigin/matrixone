@@ -573,7 +573,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		case *tree.ShowTableStatus:
 			cwft.ses.SetShowStmtType(ShowTableStatus)
 			cwft.ses.SetData(nil)
-		case *tree.SetVar, *tree.ShowVariables, *tree.ShowCollation, *tree.ShowErrors, *tree.ShowWarnings,
+		case *tree.SetVar, *tree.Do, *tree.ShowVariables, *tree.ShowCollation, *tree.ShowErrors, *tree.ShowWarnings,
 			*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount, *tree.AnalyzeStmt,
 			*tree.CreatePublication, *tree.AlterPublication, *tree.DropPublication,
 			*tree.ShowPublications, *tree.ShowPublicationCoverage,
@@ -1441,10 +1441,14 @@ func initExecuteStmtParamWithResolverInSession(
 	resolve preparedSchemaResolver, planningContext plan2.CompilerContext,
 ) (_ *compile.Compile, _ *plan.Plan, _ tree.Statement, _ string, _ bool, _ error) {
 	reqCtx := execCtx.reqCtx
-	if execPlan != nil { // binary protocol, don't have to buildplan, execPlan is nil
+	var prepareStmt *PrepareStmt
+	var err error
+	if execPlan != nil {
 		stmtName = execPlan.GetName()
+		prepareStmt, err = getSQLExecutePreparedStmt(reqCtx, owner, stmtName)
+	} else {
+		prepareStmt, err = owner.GetPrepareStmt(reqCtx, stmtName)
 	}
-	prepareStmt, err := owner.GetPrepareStmt(reqCtx, stmtName)
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}

@@ -48,7 +48,7 @@ func CheckPrepareStatement(ctx context.Context, stmt tree.Statement) error {
 		return moerr.NewUnsupportedPS(ctx)
 	case *tree.CreateExtension, *tree.LoadExtension:
 		return newUnsupportedExtensionError(ctx)
-	case *tree.SetVar, *tree.ShowVariables, *tree.ShowCollation, *tree.ExplainStmt,
+	case *tree.SetVar, *tree.Do, *tree.ShowVariables, *tree.ShowCollation, *tree.ExplainStmt,
 		*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount,
 		*tree.CreatePitr, *tree.DropPitr, *tree.CreateCDC, *tree.DropCDC, *tree.CloneTable,
 		*tree.AnalyzeStmt, *tree.ShowPublications, *tree.ShowPublicationCoverage,
@@ -120,6 +120,14 @@ func getPreparePlan(ctx CompilerContext, stmt tree.Statement, planningInput *Pla
 		}, nil, nil
 	case *tree.SetVar:
 		return buildSetVariablesWithQuery(stmt, ctx, true)
+	case *tree.Do:
+		// DO and SET retain their scalar expressions for frontend execution.
+		// Bind DO's expressions here to derive parameter and schema metadata.
+		assignments := make([]*tree.VarAssignmentExpr, len(stmt.Exprs))
+		for i, item := range stmt.Exprs {
+			assignments[i] = &tree.VarAssignmentExpr{Value: item.Expr}
+		}
+		return buildSetVariablesWithQuery(tree.NewSetVar(assignments), ctx, true)
 	case *tree.CloneTable:
 		if stmt.ToAccountOpt != nil && !stmt.IsRestore {
 			p, err := buildPrepareCloneTableWithAccount(stmt, ctx)

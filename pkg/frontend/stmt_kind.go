@@ -310,7 +310,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 		return preparedSQLCanBeExecutedInUncommittedTransaction(ctx, ses, prepareSQL)
 	case *tree.Execute:
 		preName := string(st.Name)
-		preStmt, err := ses.GetPrepareStmt(ctx, preName)
+		preStmt, err := getSQLExecutePreparedStmt(ctx, ses, preName)
 		if err != nil {
 			return false, err
 		}
@@ -331,7 +331,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 	case *tree.DropSequence: //Case1, Case3 above
 		//background transaction can execute the DROPxxx in one transaction
 		return ses.IsBackgroundSession() || !ses.GetTxnHandler().OptionBitsIsSet(OPTION_BEGIN), nil
-	case *tree.SetVar, *tree.SetTransaction:
+	case *tree.SetVar, *tree.Do, *tree.SetTransaction:
 		return true, nil
 	case *tree.CloneTable,
 		*tree.CloneDatabase,

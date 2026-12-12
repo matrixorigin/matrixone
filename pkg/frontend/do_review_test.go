@@ -1,0 +1,225 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package frontend
+
+import (
+	"encoding/binary"
+	"testing"
+	"time"
+
+	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+)
+
+func newScalarSQLTestSession(t *testing.T, connID uint32) (*Session, *testConn) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().New(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	eng.EXPECT().Nodes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+
+	ws := mock_frontend.NewMockWorkspace(ctrl)
+	ws.EXPECT().StartStatement().AnyTimes()
+	ws.EXPECT().EndStatement().AnyTimes()
+	ws.EXPECT().IncrStatementID(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	ws.EXPECT().IncrSQLCount().AnyTimes()
+	ws.EXPECT().GetSQLCount().AnyTimes()
+	ws.EXPECT().GetHaveDDL().Return(false).AnyTimes()
+	ws.EXPECT().Readonly().Return(true).AnyTimes()
+	ws.EXPECT().RollbackLastStatement(gomock.Any()).Return(nil).AnyTimes()
+	ws.EXPECT().WriteOffset().Return(uint64(0)).AnyTimes()
+	ws.EXPECT().GetSnapshotWriteOffset().Return(0).AnyTimes()
+	ws.EXPECT().UpdateSnapshotWriteOffset().AnyTimes()
+	ws.EXPECT().Adjust(gomock.Any()).Return(nil).AnyTimes()
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	op.EXPECT().GetWorkspace().Return(ws).AnyTimes()
+	op.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+	op.EXPECT().TxnRef().Return(&txn.TxnMeta{}).AnyTimes()
+	op.EXPECT().CheckLockTableBinds(gomock.Any()).Return(nil).AnyTimes()
+	op.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+	op.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
+	op.EXPECT().ExitRunSqlWithToken(gomock.Any()).AnyTimes()
+	op.EXPECT().GetWaitActiveCost().Return(time.Duration(0)).AnyTimes()
+	op.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+	op.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	op.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
+	op.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
+	txnClient := mock_frontend.NewMockTxnClient(ctrl)
+	txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(op, nil).AnyTimes()
+
+	const service = ""
+	sv := &config.FrontendParameters{}
+	sv.SetDefaultValues()
+	pu := config.NewParameterUnit(sv, eng, txnClient, nil)
+	setPu(service, pu)
+	setSessionAlloc(service, NewLeakCheckAllocator())
+	catalog.SetupDefines(service)
+	testutil.SetupAutoIncrService(service)
+
+	wire := &testConn{}
+	conn, err := NewIOSession(wire, pu, service)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	proto := NewMysqlClientProtocol(service, connID, conn, 1024, sv)
+	proto.SetCapability(CLIENT_PROTOCOL_41)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ses := NewSession(ctx, service, proto, nil)
+	// Prepared execution reads the process's disttae catalog cache. The
+	// transaction handler still uses the mocked engine for storage operations.
+	pu.StorageEngine = &disttae.Engine{}
+	t.Cleanup(ses.Close)
+	proto.ses = ses
+	initTestSessionSysVars(ses)
+	ses.ruleCache = map[string]string{}
+	seedRewriteRuleCacheProofForTest(ses)
+	return ses, wire
+}
+
+func scalarSQLRequest(t *testing.T, ses *Session, wire *testConn, cmd CommandType, data []byte) ([][]byte, error) {
+	t.Helper()
+	wire.data = nil
+	ec := &ExecCtx{reqCtx: defines.AttachAccountId(t.Context(), sysAccountID), ses: ses}
+	defer ec.Close()
+	resp, err := ExecRequest(ses, ec, &Request{cmd: cmd, data: data})
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && resp.category == ErrorResponse {
+		return nil, resp.GetData().(error)
+	}
+	var packets [][]byte
+	for buf := wire.data; len(buf) > 0; {
+		require.GreaterOrEqual(t, len(buf), 4)
+		n := int(buf[0]) | int(buf[1])<<8 | int(buf[2])<<16
+		require.GreaterOrEqual(t, len(buf), 4+n)
+		packets = append(packets, buf[4:4+n])
+		buf = buf[4+n:]
+	}
+	return packets, nil
+}
+
+func scalarSQL(t *testing.T, ses *Session, wire *testConn, sql string) [][]byte {
+	t.Helper()
+	packets, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+	require.NoError(t, err, sql)
+	return packets
+}
+
+func requireScalarText(t *testing.T, packets [][]byte, want string) {
+	t.Helper()
+	require.Len(t, packets, 5, "a one-column result contains one text row")
+	require.Equal(t, append([]byte{byte(len(want))}, want...), packets[3])
+}
+
+func TestPreparedDoKeepsBothProtocolBindings(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 41)
+	const sql = "do @a := ?, @b := ?"
+	scalarSQL(t, ses, wire, "prepare d from '"+sql+"'")
+	scalarSQL(t, ses, wire, "set @p = 11, @q = 22")
+	scalarSQL(t, ses, wire, "execute d using @p, @q")
+	require.Nil(t, ses.GetProc().GetPrepareParams())
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 11 and @b = 22"), "1")
+
+	prepare, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte(sql))
+	require.NoError(t, err)
+	require.NotEmpty(t, prepare)
+	require.GreaterOrEqual(t, len(prepare[0]), 5)
+	stmtID := binary.LittleEndian.Uint32(prepare[0][1:5])
+	payload := binary.LittleEndian.AppendUint32(nil, stmtID)
+	payload = append(payload, 0, 1, 0, 0, 0, 0, 1) // flags, iteration count, null bitmap, new types
+	payload = append(payload, byte(defines.MYSQL_TYPE_LONG), 0, byte(defines.MYSQL_TYPE_LONG), 0)
+	payload = binary.LittleEndian.AppendUint32(payload, 33)
+	payload = binary.LittleEndian.AppendUint32(payload, 44)
+	_, err = scalarSQLRequest(t, ses, wire, COM_STMT_EXECUTE, payload)
+	require.NoError(t, err)
+	require.Nil(t, ses.GetProc().GetPrepareParams())
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 33 and @b = 44"), "1")
+}
+
+func TestDoRestoresAutocommitInOKPacket(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 43)
+	scalarSQL(t, ses, wire, "set autocommit=0")
+	optionBits := ses.GetTxnHandler().GetOptionBits()
+	packets := scalarSQL(t, ses, wire, "do 1")
+	require.Len(t, packets, 1)
+	require.GreaterOrEqual(t, len(packets[0]), 7)
+	require.Equal(t, []byte{0, 0, 0}, packets[0][:3], "OK header, affected rows and last insert ID")
+	status := binary.LittleEndian.Uint16(packets[0][3:5])
+	require.Zero(t, status&SERVER_STATUS_AUTOCOMMIT)
+	require.Equal(t, optionBits, ses.GetTxnHandler().GetOptionBits())
+}
+
+func TestDoUsesLiveConnectionID(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 44)
+	require.False(t, ses.hasDoAssignments.Load())
+	require.Len(t, scalarSQL(t, ses, wire, "do @id := connection_id()"), 1)
+	require.True(t, ses.hasDoAssignments.Load())
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @id"), "44")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @id = connection_id()"), "1")
+}
+
+func TestDoDiscardsGeometryAndReleasesAssignmentBatches(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 45)
+	require.Len(t, scalarSQL(t, ses, wire, "do st_point(1,2), repeat('z', 32768)"), 1)
+	require.Empty(t, ses.GetResultBatches())
+	require.Len(t, scalarSQL(t, ses, wire, "do @s := repeat('q', 32768)"), 1)
+	require.Empty(t, ses.GetResultBatches())
+	requireScalarText(t, scalarSQL(t, ses, wire, "select length(@s)"), "32768")
+
+	_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte("do @bad := st_point(1,2)"))
+	require.ErrorContains(t, err, "variable type")
+	require.Empty(t, ses.GetResultBatches(), "assignment conversion errors must release captured batches")
+}
+
+func TestTextDoRejectsUnboundParameters(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 49)
+	scalarSQL(t, ses, wire, "set @x = 7")
+	for _, sql := range []string{"do ?", "do @x := ?", "do @x := 8, coalesce(?, 1)"} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+			var sqlErr *moerr.Error
+			require.ErrorAs(t, err, &sqlErr)
+			require.Equal(t, moerr.ER_PARSE_ERROR, sqlErr.MySQLCode())
+		})
+	}
+	scalarSQL(t, ses, wire, "do '?'")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @x"), "7")
+}
+
+func TestDerivedAutocommitRestoresBothMasks(t *testing.T) {
+	th := &TxnHandler{optionBits: OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN, serverStatus: uint32(SERVER_STATUS_IN_TRANS)}
+	options, status := th.optionBits, th.serverStatus
+	func() {
+		defer th.withDerivedAutocommit()()
+		require.Equal(t, uint32(OPTION_AUTOCOMMIT), th.GetOptionBits())
+		require.NotZero(t, th.GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+		th.SetServerStatus(SERVER_MORE_RESULTS_EXISTS)
+	}()
+	require.Equal(t, options, th.optionBits)
+	require.Equal(t, status, th.serverStatus)
+}

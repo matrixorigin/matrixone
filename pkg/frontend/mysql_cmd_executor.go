@@ -2084,6 +2084,40 @@ func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransact
 	return nil
 }
 
+func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
+	prepared := preparedSetExpression(execCtx)
+	if !prepared && stmt.HasParameterMarkers {
+		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
+	}
+	for _, item := range stmt.Exprs {
+		var domain types.RuntimeStringDomain
+		var isBin bool
+		var binaryFlag *bool
+		if item.Target != nil {
+			binaryFlag = &isBin
+		}
+		value, typ, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, item.Target == nil, &domain, binaryFlag)
+		if err != nil {
+			return err
+		}
+		if item.Target == nil {
+			continue
+		}
+		value, typ, err = systemVariableNumericCopy(ses, item.Expr, value, typ)
+		if err != nil {
+			return err
+		}
+		// The proxy records raw SET history only. A DO assignment must
+		// migrate as an evaluated, typed value and must never be replayed.
+		if err := ses.setUserDefinedVarWithTypeAndReplayability(
+			item.Target.Name, value, execCtx.sqlOfStmt, isBin, typ, false, domain); err != nil {
+			return err
+		}
+		ses.hasDoAssignments.Store(true)
+	}
+	return nil
+}
+
 func preparedSetExpression(execCtx *ExecCtx) bool {
 	if execCtx == nil {
 		return false
@@ -6095,7 +6129,7 @@ func effectiveStatementForTxn(
 			return nil, "", moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
 		}
 		seen[name] = struct{}{}
-		prepared, err := ses.GetPrepareStmt(ctx, name)
+		prepared, err := getSQLExecutePreparedStmt(ctx, ses, name)
 		if err != nil {
 			return nil, "", err
 		}
@@ -6492,6 +6526,9 @@ func executeStmt(ses *Session,
 ) (err error) {
 	ses.EnterFPrint(FPExecStmt)
 	defer ses.ExitFPrint(FPExecStmt)
+	if _, textExecute := execCtx.stmt.(*tree.Execute); textExecute || execCtx.input.isBinaryProtExecute {
+		defer execCtx.proc.SetPrepareParams(nil)
+	}
 	var cmpBegin time.Time
 	var ret interface{}
 

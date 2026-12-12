@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
@@ -3705,4 +3706,17 @@ func TestNormalizePrepareParamRefsNormalizesStringDomainSource(t *testing.T) {
 	require.Equal(t, int32(0), aliased.GetP().Pos, "aliased reference is decremented once")
 	require.Equal(t, int32(2), executable.GetP().Pos)
 	require.Equal(t, int32(2), witnessCopy.GetP().Pos, "witness copy must use the same zero-based ordinal as the executable tree")
+}
+
+func TestPrepareDoExpressionParameters(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "prepare p from 'do @answer := cast(? as signed), abs(?)'", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+
+	p, err := BuildPlan(NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, false, nil)
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.NotNil(t, prepared)
+	require.Len(t, prepared.GetParamTypes(), 2)
+	require.Empty(t, GetResultColumnsFromPlan(prepared.GetPlan()))
 }

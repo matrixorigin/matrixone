@@ -212,3 +212,9 @@ func TestExtensionStatementMetadata(t *testing.T) {
 		check(t, stmt, "Load Extension", QueryTypeOth)
 	})
 }
+
+func TestDoStmtKind(t *testing.T) {
+	kind := (&Do{}).StmtKind()
+	require.Equal(t, EXEC_IN_FRONTEND, kind.ExecLocation())
+	require.Equal(t, RESP_STATUS, kind.RespType())
+}

@@ -606,7 +606,7 @@ func (node *SetRole) StmtKind() StmtKind {
 }
 
 func (node *Do) StmtKind() StmtKind {
-	return defaultStatusTyp
+	return frontendStatusTyp
 }
 
 func (node *Declare) StmtKind() StmtKind {

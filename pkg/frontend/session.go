@@ -207,6 +207,9 @@ type Session struct {
 	ep              *ExportConfig
 	showStmtType    ShowStatementType
 	userDefinedVars map[string]*UserDefinedVar
+	// DO assignments cannot be reconstructed from legacy SET replay, even
+	// when a later SET reads and replaces the same variable.
+	hasDoAssignments atomic.Bool
 	// migrationSystemVarReplayable records whether the latest assignment for a
 	// session system variable is known to be captured by the proxy's raw SET
 	// replay stream. A prepared assignment is not visible to that stream.
@@ -3258,6 +3261,15 @@ func (ses *Session) getPrepareStmt(ctx context.Context, name string, allowInvali
 	return nil, moerr.NewInvalidStatef(ctx, "prepared statement '%s' does not exist", name)
 }
 
+// SQL EXECUTE has a wire-level diagnostic distinct from the internal lookup.
+func getSQLExecutePreparedStmt(ctx context.Context, ses FeSession, name string) (*PrepareStmt, error) {
+	stmt, err := ses.GetPrepareStmt(ctx, name)
+	if stmt == nil && moerr.IsMoErrCode(err, moerr.ErrInvalidState) {
+		return nil, moerr.NewUnknownStmtHandler(ctx, strings.ToLower(name), "EXECUTE")
+	}
+	return stmt, err
+}
+
 func (ses *Session) getPrepareStmtAllowInvalidated(ctx context.Context, name string) (*PrepareStmt, error) {
 	return ses.getPrepareStmt(ctx, name, true)
 }
@@ -4885,8 +4897,20 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		}
 	} else {
 		for _, stmt := range req.SetVarStmts {
+			input := &UserInput{sql: stmt}
+			if req.UserDefinedVarsExported {
+				set, err := migrationSystemSet(migrationCtx, ses, stmt)
+				if err != nil {
+					return err
+				}
+				if len(set.Assignments) == 0 {
+					set.Free()
+					continue
+				}
+				input = &UserInput{stmt: set, isInternalInput: true}
+			}
 			tempExecCtx := &ExecCtx{reqCtx: migrationCtx, inMigration: true, ses: ses}
-			err := doComQuery(ses, tempExecCtx, &UserInput{sql: stmt})
+			err := doComQuery(ses, tempExecCtx, input)
 			tempExecCtx.Close()
 			if err != nil {
 				return moerr.AttachCause(migrationCtx, err)

@@ -992,6 +992,9 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		resp.UserDefinedVarsExported = userVarsExported
 		resp.SystemVariables = systemVars
 		resp.SystemVariablesExported = systemVarsExported
+	} else if ses.hasDoAssignments.Load() {
+		// Preserve pre-v22 SET replay, but never lose a DO assignment.
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	for i, st := range prepareStmts {
 		// A rewrite-policy-invalidated handle cannot be replayed on the target

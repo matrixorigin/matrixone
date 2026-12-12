@@ -372,6 +372,7 @@ type Lexer struct {
 	scanner               *Scanner
 	stmts                 []tree.Statement
 	paramIndex            int
+	statementParamStart   int
 	lower                 int64
 	lastToken             int
 	previousToken         int
@@ -424,6 +425,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.stmts = nil
 	l.jsonTablePolicyWarnings = nil
 	l.paramIndex = 0
+	l.statementParamStart = 0
 	l.lower = lower
 	l.lastToken = 0
 	l.previousToken = 0
@@ -802,6 +804,10 @@ func (l *Lexer) Error(err string) {
 }
 
 func (l *Lexer) AppendStmt(stmt tree.Statement) {
+	if do, ok := stmt.(*tree.Do); ok {
+		do.HasParameterMarkers = l.paramIndex > l.statementParamStart
+	}
+	l.statementParamStart = l.paramIndex
 	l.stmts = append(l.stmts, stmt)
 	if l.parseFirst && len(l.stmts) == 1 {
 		l.statementEnd = l.scanner.Pos

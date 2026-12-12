@@ -206,7 +206,7 @@ func getExprValue(e tree.Expr, ses *Session, execCtx *ExecCtx, isBin ...*bool) (
 // Capture the binary-literal flag from the SELECT generation that produced the
 // value. The result batches do not carry it, and the PREPARE binding may be stale.
 type setReplayResponder struct {
-	NullResp
+	scalarExpressionResponder
 	isBin *bool
 }
 
@@ -238,6 +238,18 @@ func getExprValueWithPrepareMeta(
 		return v.ColName(), plan.Type{Id: int32(types.T_text)}, nil
 	}
 
+	return evalScalarExpression(e, ses, execCtx, preparedExpression, false, runtimeDomain, leafIsBin)
+}
+
+// DO uses SELECT semantics, without SET's special treatment of bare names.
+func evalScalarExpression(
+	e tree.Expr,
+	ses *Session,
+	execCtx *ExecCtx,
+	preparedExpression, discard bool,
+	runtimeDomain *types.RuntimeStringDomain,
+	leafIsBin *bool,
+) (interface{}, plan.Type, error) {
 	var err error
 
 	table := &tree.TableName{}
@@ -266,9 +278,12 @@ func getExprValueWithPrepareMeta(
 
 	//2.run the select
 
-	//run the statement in the same session
-	ses.ClearResultBatches()
-	//!!!different ExecCtx
+	output := discardExpressionResult
+	if !discard {
+		ses.ClearResultBatches()
+		defer ses.ClearResultBatches()
+		output = batchFetcher
+	}
 	tempExecCtx := ExecCtx{
 		reqCtx: execCtx.reqCtx,
 		ses:    ses,
@@ -290,14 +305,18 @@ func getExprValueWithPrepareMeta(
 		preparedParamVals = execCtx.cw.ParamVals()
 		preparedBinaryExecute = execCtx.input != nil && execCtx.input.isBinaryProtExecute
 	}
-	var resper Responser = &NullResp{}
+	live := ses.GetResponser()
+	if live == nil {
+		live = &NullResp{}
+	}
+	var resper Responser = &scalarExpressionResponder{live: live}
 	if leafIsBin != nil {
-		resper = &setReplayResponder{isBin: leafIsBin}
+		resper = &setReplayResponder{scalarExpressionResponder: scalarExpressionResponder{live: live}, isBin: leafIsBin}
 	}
 	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, resper,
+		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, resper, output,
 		preparedExpression, preparedParamVals, preparedBinaryExecute)
-	if err != nil {
+	if err != nil || discard {
 		return nil, plan.Type{}, err
 	}
 
