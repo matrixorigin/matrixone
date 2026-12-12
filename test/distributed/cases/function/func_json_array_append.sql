@@ -9,7 +9,9 @@ SELECT JSON_ARRAY_APPEND('{"a":[]}', '$.a', CAST('{"x":1}' AS JSON)) AS result;
 SELECT JSON_ARRAY_APPEND(NULL, '$.a', 1) AS result;
 SELECT JSON_ARRAY_APPEND('{"a":[]}', NULL, 1) AS result;
 SELECT JSON_ARRAY_APPEND('{"a":[]}', '$.a', NULL) AS result;
+SELECT JSON_ARRAY_APPEND('[]', '$', NULL) AS result;
 SELECT JSON_ARRAY_APPEND('{"a":[]}', '$.*', 1) AS result;
+SELECT JSON_ARRAY_APPEND('[]', '$[', 1) AS result;
 
 DROP TABLE IF EXISTS json_array_append_docs;
 CREATE TABLE json_array_append_docs (

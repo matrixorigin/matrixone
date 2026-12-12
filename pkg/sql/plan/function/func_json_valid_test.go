@@ -1671,7 +1671,8 @@ func TestJsonArrayAppend(t *testing.T) {
 			},
 			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
 
-		require.True(t, vec.IsNull(0))
+		require.False(t, vec.IsNull(0))
+		require.Equal(t, `{"arr": [null]}`, jsonVectorRowString(t, vec, 0))
 		require.False(t, vec.IsNull(1))
 		require.Equal(t, `null`, jsonVectorRowString(t, vec, 1))
 	})

@@ -1824,9 +1824,15 @@ rowLoop:
 			pathStr := string(pathBytes)
 			p, err := types.ParseStringToPath(pathStr)
 			if err != nil {
+				if jsonFuncType == bytejson.JsonModifyArrayAppend {
+					return moerr.NewInvalidJSONPath(proc.Ctx)
+				}
 				return err
 			}
 			if !p.IsSimple() {
+				if jsonFuncType == bytejson.JsonModifyArrayAppend {
+					return moerr.NewInvalidJSONPathWildcard(proc.Ctx)
+				}
 				return moerr.NewInvalidArg(proc.Ctx, jsonModifyFunctionName(jsonFuncType), "invalid path expression")
 			}
 
@@ -1836,16 +1842,6 @@ rowLoop:
 		// build all values
 		valExprs := make([]bytejson.ByteJson, 0, (len(parameters)-1)/2+1)
 		for j := 2; j < len(parameters); j += 2 {
-			// Unlike JSON_SET/INSERT/REPLACE, JSON_ARRAY_APPEND returns SQL
-			// NULL when any value argument is SQL NULL.  The other JSON
-			// modification functions intentionally convert SQL NULL values to
-			// the JSON null literal, so keep this check local to ARRAY_APPEND.
-			if jsonFuncType == bytejson.JsonModifyArrayAppend && parameters[j].IsNull(i) {
-				if err = rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue rowLoop
-			}
 			val, err := op.buildJsonModifyValue(proc, parameters[j], int(i))
 			if err != nil {
 				return err

@@ -30,9 +30,14 @@ SELECT JSON_ARRAY_APPEND('{"a":[]}', NULL, 1) AS result;
 null
 SELECT JSON_ARRAY_APPEND('{"a":[]}', '$.a', NULL) AS result;
 ➤ result[-1,2147483647,0]  𝄀
-null
+{"a": [null]}
+SELECT JSON_ARRAY_APPEND('[]', '$', NULL) AS result;
+➤ result[-1,2147483647,0]  𝄀
+[null]
 SELECT JSON_ARRAY_APPEND('{"a":[]}', '$.*', 1) AS result;
-invalid argument json_array_append, bad value invalid path expression
+In this situation, path expressions may not contain the * and ** tokens or an array range.
+SELECT JSON_ARRAY_APPEND('[]', '$[', 1) AS result;
+Invalid JSON path expression.
 DROP TABLE IF EXISTS json_array_append_docs;
 CREATE TABLE json_array_append_docs (
 id INT PRIMARY KEY,

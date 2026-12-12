@@ -43,6 +43,8 @@ func TestQueryInterruptionPacket(t *testing.T) {
 			code  uint16
 			state string
 		}{
+			{moerr.NewInvalidJSONPath(context.Background()), 3143, "42000"},
+			{moerr.NewInvalidJSONPathWildcard(context.Background()), 3149, "42000"},
 			{context.Canceled, 1317, "70100"},
 			{fmt.Errorf("remote: %w", errors.Join(context.Canceled, context.Canceled)), 1317, "70100"},
 			{context.DeadlineExceeded, 1105, "HY000"},
