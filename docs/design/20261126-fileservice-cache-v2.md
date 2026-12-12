@@ -660,6 +660,9 @@ its leader's caller code ends with its own context.
   For IVF-Flat index searches the planner estimates the uncompressed vector payload
   (published source row count times vector width, for matching entry types). A synthetic
   scan estimate or a missing, ineligible or mismatched cached observation gives no hint.
+  Cached plans recheck this hint against the source statistics even when an
+  index-only search has removed the table scan. A different hint requires a new
+  plan generation: even a change smaller than twofold can cross a cache boundary.
   If the estimated share per partition exceeds the index-file capacity but fits the
   regular disk cache, the reader uses the regular cache and its existing narrow/range
   read policies instead.

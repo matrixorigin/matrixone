@@ -4063,6 +4063,9 @@ func CachedPlanStatsChanged(p *plan.Plan, ctx CompilerContext) (bool, error) {
 	strict := cachedPlanRequiresExactStats(qry)
 	checkedHints := false
 	for _, node := range qry.Nodes {
+		if node.NodeType == plan.Node_INDEX_SEARCH_SCAN && ivfCacheHintChanged(ctx, node.IndexSearchScan) {
+			return true, nil
+		}
 		if node.NodeType != plan.Node_TABLE_SCAN || node.Stats == nil || node.TableDef == nil ||
 			InternalTable(node.TableDef) {
 			continue

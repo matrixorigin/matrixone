@@ -53,20 +53,22 @@ type ivfIndexContext struct {
 // source table, not the scan's filtered row count or a synthetic fallback.
 func (builder *QueryBuilder) ivfEntryCacheBytes(scan *plan.Node, ivf *ivfIndexContext) int64 {
 	if ivf.lossyEntries || builder.skipStats || builder.isRestore ||
-		scan.Stats == nil || IsDefaultStats(scan.Stats) || InternalTable(scan.TableDef) {
+		scan.Stats == nil || IsDefaultStats(scan.Stats) || InternalTable(scan.TableDef) ||
+		!StatsCacheEligible(builder.compCtx.GetProcess(), scan.ScanSnapshot) {
 		return 0
 	}
-	typ := types.Type{Oid: types.T(ivf.partType.Id), Width: ivf.partType.Width}
+	return observedIvfEntryBytes(builder.compCtx, scan.TableDef.TblId, ivf.partType, scan.Stats.TableCnt)
+}
+
+func observedIvfEntryBytes(ctx CompilerContext, tableID uint64, part plan.Type, rows float64) int64 {
+	typ := types.Type{Oid: types.T(part.Id), Width: part.Width}
 	if !typ.Oid.IsArrayRelate() || typ.Width <= 0 {
 		return 0
 	}
 	// Do not fetch stats again or reuse a stale observation after a refresh.
-	cached := builder.getStatsInfoByTableID(scan.TableDef.TblId)
-	if cached == nil || !StatsCacheEligible(builder.compCtx.GetProcess(), scan.ScanSnapshot) {
-		return 0
-	}
+	cached := ctx.GetStatsCache().Get(tableID)
 	s := cached.GetStats()
-	if !StatsInfoUsableForCache(s) || s.TableCnt != scan.Stats.TableCnt {
+	if !StatsInfoUsableForCache(s) || s.TableCnt != rows {
 		return 0
 	}
 	size := s.TableCnt * float64(typ.ArrayCellBytes())
@@ -74,6 +76,47 @@ func (builder *QueryBuilder) ivfEntryCacheBytes(scan *plan.Node, ivf *ivfIndexCo
 		return 0
 	}
 	return int64(size)
+}
+
+func ivfEntriesLossy(quantization string, source types.T) bool {
+	entry, quantized := quantizer.ToVectorType(quantization)
+	return quantized && (entry != source || entry == types.T_array_int8 || entry == types.T_array_uint8)
+}
+
+// An index-only plan no longer has a source TABLE_SCAN. Even modest
+// growth can cross a cache boundary on a worker. Compare the actual hint,
+// without modifying the shared plan or using the search's Top-K estimate.
+func ivfCacheHintChanged(ctx CompilerContext, spec *plan.IndexSearchScan) bool {
+	idx, table := spec.GetIndex(), spec.GetSourceTableDef()
+	if idx == nil || !catalog.IsIvfIndexAlgo(idx.IndexAlgo) || len(idx.Parts) == 0 ||
+		table == nil || spec.SourceTable == nil || InternalTable(table) {
+		return false
+	}
+	pos, ok := table.Name2ColIndex[idx.Parts[0]]
+	if !ok || pos < 0 || int(pos) >= len(table.Cols) || table.Cols[pos] == nil {
+		return false
+	}
+	part := table.Cols[pos].Typ
+	opts, err := ivfflatplan.DecodeScanOptions(spec.AlgoOptions)
+	if err != nil {
+		return false
+	}
+	if opts.EstimatedEntryBytes == 0 {
+		params, err := decodeVectorIndexAlgoParams(idx.IndexAlgoParams)
+		quantization, _ := vectorIndexStringParam(params, catalog.Quantization)
+		if err != nil || ivfEntriesLossy(quantization, types.T(part.Id)) {
+			return false
+		}
+	}
+	if !StatsCacheEligible(ctx.GetProcess(), spec.ScanSnapshot) {
+		return opts.EstimatedEntryBytes != 0
+	}
+	s, err := statsForTableDef(ctx, spec.SourceTable, table, spec.ScanSnapshot)
+	if err != nil || !StatsInfoUsableForCache(s) {
+		// Losing an optional sizing observation must not fail EXECUTE.
+		return opts.EstimatedEntryBytes != 0
+	}
+	return opts.EstimatedEntryBytes != observedIvfEntryBytes(ctx, table.TblId, part, s.TableCnt)
 }
 
 // shouldUseForceMode reports whether the table's rows, or the rows estimated to pass its
@@ -589,9 +632,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	pkType := vecCtx.scanNode.TableDef.Cols[pkPos].Typ
 	partType := vecCtx.scanNode.TableDef.Cols[partPos].Typ
 	quantization, _ := vectorIndexStringParam(params, catalog.Quantization)
-	entryType, quantized := quantizer.ToVectorType(quantization)
-	lossyEntries := quantized && (entryType != types.T(partType.Id) ||
-		entryType == types.T_array_int8 || entryType == types.T_array_uint8)
+	lossyEntries := ivfEntriesLossy(quantization, types.T(partType.Id))
 
 	return &ivfIndexContext{
 		vecCtx:          vecCtx,
