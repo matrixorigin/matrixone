@@ -18,8 +18,8 @@ import (
 	"context"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/odkueval"
@@ -137,91 +137,39 @@ func (preInsertUnique *PreInsertUnique) tryDirectNoop(proc *process.Process) (bo
 	return true, preInsertUnique.finishODKUAction(proc, 0)
 }
 
-// Borrow the incoming and stored columns for direct assignments. Target
-// resolution remains ordered: each changed original claims its RowID before
-// the next lookup. Flush before a dependent action can read the retained row.
-func (preInsertUnique *PreInsertUnique) appendDirectSnapshots(proc *process.Process) error {
-	a, c, rows := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions, preInsertUnique.ctr.actionRows
-	source := a.source
-	column := func(e *plan.Expr) *vector.Vector { return source.Vecs[e.GetCol().ColPos] }
-	rowID := column(c.OldColumns[c.RowIdColumn])
-
-	// The retained projection is in source order. Stored columns begin with
-	// the snapshot value; repeated assignments leave their last RHS visible.
-	image := a.proposed
-	image.SetRowCount(source.RowCount())
-	defer func() {
-		clear(image.Vecs)
-		image.SetRowCount(1)
-	}()
-	for i, e := range c.SourceColumns {
-		image.Vecs[i] = column(e)
+// Project the frozen original plus direct assignments. The last assignment
+// wins. Unknown layouts and typed NULLs stay with the scalar evaluator.
+func (preInsertUnique *PreInsertUnique) bindDirectSnapshot(proc *process.Process) bool {
+	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
+	if a.snapshot == nil {
+		a.snapshot = batch.NewWithSize(len(c.SourceColumns))
 	}
+	image := a.snapshot
+	image.SetRowCount(a.source.RowCount())
+	copy(image.Vecs, a.proposed.Vecs)
 	for i, p := range c.InputColumns {
 		if p >= 0 {
-			image.Vecs[p] = column(c.OldColumns[i])
+			image.Vecs[p] = a.source.Vecs[c.OldColumns[i].GetCol().ColPos]
 		}
 	}
 	for i, expr := range c.UpdateExprs {
-		rhs := column(c.SourceColumns[expr.GetCol().ColPos])
-		dst := c.InputColumns[c.UpdateColumns[i]]
-		// Eval on a concrete column returns this vector. A typed constant
-		// NULL can require executor-owned storage and takes the scalar path.
+		rhs := a.proposed.Vecs[expr.GetCol().ColPos]
 		if _, ok := a.assignments[i].(*colexec.ColumnExpressionExecutor); !ok || rhs.IsConstNull() {
-			return nil
+			return false
 		}
-		image.Vecs[dst] = rhs
+		image.Vecs[c.InputColumns[c.UpdateColumns[i]]] = rhs
 	}
-	if err := validateODKUActionRow(proc, rows.images, image, source.RowCount()); err != nil {
-		// Scalar evaluation owns the first action error in source order.
-		return nil
-	}
+	return validateODKUActionRow(proc, preInsertUnique.ctr.actionRows.images, image, a.source.RowCount()) == nil
+}
 
-	start := a.sourceRow
-	flush := func() error {
-		return preInsertUnique.appendODKURun(proc, start, a.sourceRow-start, true)
-	}
-	for a.target == odkuSnapshotTarget {
-		row := a.sourceRow
-		changed := false
-		for _, col := range c.ChangeCheckColumns {
-			equal, known := odkueval.UpdateValuesEqualAt(column(c.OldColumns[col]), row, image.Vecs[c.InputColumns[col]], row)
-			if !known {
-				return flush() // The scalar evaluator owns this action.
-			}
-			if !equal {
-				changed = true
-				break
-			}
-		}
-		if err := odkueval.EvaluateDirectNotNullChecksAt(a.updateChecks, image, c.InputColumns, row, proc); err != nil {
-			return err
-		}
-		var weight uint64
-		if changed {
-			owner := rows.images.RowCount() + row - start
-			if err := preInsertUnique.claimODKUOrigin(proc, rowID, row, int64(owner)); err != nil {
-				return err
-			}
-			weight = 2
-		} else {
-			// The unchanged row remains authoritative in the snapshot.
-			if err := flush(); err != nil {
-				return err
-			}
-			start = row + 1
-		}
-		if err := preInsertUnique.finishODKUAction(proc, weight); err != nil {
-			return err
-		}
-		a.sourceRow++
-		a.targetReady = false
-		if a.sourceRow == source.RowCount() {
-			break
-		}
-		if err := preInsertUnique.prepareODKUTarget(proc); err != nil {
-			return err
+func (preInsertUnique *PreInsertUnique) directSnapshotChanged() (changed, known bool) {
+	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
+	for _, col := range c.ChangeCheckColumns {
+		old := a.source.Vecs[c.OldColumns[col].GetCol().ColPos]
+		equal, ok := odkueval.UpdateValuesEqualAt(old, a.sourceRow, a.snapshot.Vecs[c.InputColumns[col]], a.sourceRow)
+		if !ok || !equal {
+			return !equal, ok
 		}
 	}
-	return flush()
+	return false, true
 }

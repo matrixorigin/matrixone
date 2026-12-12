@@ -126,6 +126,51 @@ func TestODKUDirectRunsPreserveOwnerOrder(t *testing.T) {
 	}
 }
 
+func TestODKUMixedImagesAcrossBatches(t *testing.T) {
+	arg, proc, child, _ := odkuActionFixture(t, 16<<20)
+	directNoopUpdate(arg.PreInsertCtx.OdkuActions)
+	// Start the mixed batch one owner before a write-mask word boundary.
+	prefix := make([][9]int64, 63)
+	for i := range prefix {
+		k := int64(i + 1)
+		prefix[i] = [9]int64{k, 10 * k, 1, k}
+	}
+	mixed := odkuActionInput(t, proc, [][9]int64{
+		{500, 700, 11, 64, 0, 70, 70, 700, 4}, // UK selects the stored PK.
+		{80, 800, 12, 65, 0, 0, 99, 990, 77},  // Miss with unused old payload.
+		{71, 710, 13, 66, 71, 71, 71, 710, 5},
+		{81, 810, 14, 67},
+		{90, 800, 15, 68}, // Revisit the pending insert through its UK.
+	})
+	for row, id := range []byte{70, 99, 71} {
+		require.NoError(t, vector.SetFixedAtNoTypeCheck(mixed.Vecs[9], row, types.Rowid{0: id}))
+	}
+	mixed.Vecs[8].GetGrouping().Add(1)
+	child.WithBatchs([]*batch.Batch{odkuActionInput(t, proc, prefix), mixed})
+	var affected uint64
+	arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
+	require.NoError(t, arg.Prepare(proc))
+	out, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.NotNil(t, out.Batch)
+	require.Equal(t, 67, out.Batch.RowCount())
+	for col, want := range [][]int64{{70, 80, 71, 81}, {700, 800, 710, 810}, {11, 15, 13, 14}, {64, 68, 66, 67}} {
+		require.Equal(t, want, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[col])[len(prefix):])
+	}
+	for _, old := range out.Batch.Vecs[4:] {
+		for _, row := range []uint64{62, 64, 66} {
+			require.True(t, old.IsNull(row))
+			require.False(t, old.GetGrouping().Contains(row))
+		}
+	}
+	require.Equal(t, int64(4), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[6], 63))
+	require.Equal(t, int64(5), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[6], 65))
+	out, err = arg.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, out.Batch)
+	require.EqualValues(t, 71, affected)
+}
+
 func TestODKUFirstSeenUpdatesAndRepeatedTargets(t *testing.T) {
 	arg, proc, child, account := odkuActionFixture(t, 16<<20)
 	c := arg.PreInsertCtx.OdkuActions
