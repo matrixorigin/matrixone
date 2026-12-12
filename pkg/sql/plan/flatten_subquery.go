@@ -793,13 +793,23 @@ func (builder *QueryBuilder) flattenSubquery(
 			groupedExistsSet = !groupingSafe && builder.hasCorrelatedSet && builder.subtreeContainsSet(subID)
 			if !groupedExistsSet && !(groupingSafe && errorFree) {
 				root, result, err := builder.flattenCorrelatedAggregate(nodeID, subID, ctx,
-					subquery.Typ, selective, canEvaluateAllRows, allowLegacy, demand)
+					subquery, selective, canEvaluateAllRows, allowLegacy, demand)
 				if result != nil || err != nil {
 					return root, result, err
 				}
 			}
 			legacyGroupedExists = allowLegacy
 		}
+	}
+
+	// HAVING may discard the implicit group and GROUP BY may produce
+	// multiple rows. Preserve those rows per outer tuple before testing
+	// membership when pulling up predicates would change the groups.
+	if subquery.Child != nil && subCtx.isCorrelated && len(subCtx.aggregates) > 0 &&
+		!rootLimitIsZero && builder.aggregateNeedsDomain(subID, subquery.Typ, false) &&
+		!builder.tryPullupAggregateHaving(subID, subCtx, subquery.Typ) {
+		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
+			selective, canEvaluateAllRows, false, demand)
 	}
 
 	var emptyScalarMarker *plan.Expr
@@ -923,11 +933,14 @@ func (builder *QueryBuilder) flattenSubquery(
 	scalarAggregate := subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0
 	// Decide before pull-up changes GROUP BY and hides the original HAVING.
 	if scalarAggregate && subCtx.isCorrelated && !rootLimitIsZero && pagination == nil &&
-		!partitionedSet && builder.scalarAggregateNeedsDomain(subID, selective) &&
-		!builder.tryPullupScalarHaving(subID, subCtx) {
-		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery.Typ,
+		!partitionedSet && builder.aggregateNeedsDomain(subID, subquery.Typ, selective) &&
+		!builder.tryPullupAggregateHaving(subID, subCtx, subquery.Typ) {
+		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)
 	}
+	// Check the original grouping before pull-up appends correlation keys.
+	eagerLookup := selective && canEvaluateAllRows && subCtx.unpagedQuantifiedSingleton && !partitionedSet &&
+		pagination == nil && builder.eagerQuantifiedLookup(subID)
 	if len(preds) == 0 {
 		options := predicatePullup{
 			empty: rootLimitIsZero,
@@ -954,7 +967,9 @@ func (builder *QueryBuilder) flattenSubquery(
 	conditionalScalar := selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated
 	if scalarAggregate {
 		if conditionalScalar && !guardedPartition && !rootLimitIsZero && !builder.scalarAggregatePlanTotal(subID, joinPreds) {
-			if !canEvaluateAllRows || len(filterPreds) != 0 || !builder.guardScalarAggregateInput(nodeID, subID, ctx, joinPreds, demand) {
+			guarded := canEvaluateAllRows && len(filterPreds) == 0 &&
+				builder.guardScalarAggregateInput(nodeID, subID, ctx, joinPreds, demand)
+			if !guarded && (!eagerLookup || len(filterPreds) != 0 || len(joinPreds) == 0) {
 				return 0, nil, moerr.NewNYI(builder.GetContext(), "conditional scalar aggregate without a safe input domain")
 			}
 		} else {
@@ -1187,19 +1202,9 @@ func (builder *QueryBuilder) flattenSubquery(
 		return builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx), mark, nil
 
 	case plan.SubqueryRef_IN, plan.SubqueryRef_NOT_IN, plan.SubqueryRef_ANY, plan.SubqueryRef_ALL:
-		op := "="
-		if subquery.Typ == plan.SubqueryRef_ANY || subquery.Typ == plan.SubqueryRef_ALL {
-			op = subquery.Op
-		}
-		outerPred, err := builder.generateRowComparison(op, subquery.Child, subCtx, false)
+		outerPred, err := builder.quantifiedMarkPredicate(subquery, subCtx)
 		if err != nil {
 			return 0, nil, err
-		}
-		if subquery.Typ == plan.SubqueryRef_ALL {
-			outerPred, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{outerPred})
-			if err != nil {
-				return 0, nil, err
-			}
 		}
 		if (partitionedSet || strictSetKeys) && unsafeCorrelatedSetMembership(outerPred) {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated set membership without a safe equality key")
@@ -1220,6 +1225,19 @@ func (builder *QueryBuilder) flattenSubquery(
 	default:
 		return 0, nil, moerr.NewNotSupportedf(builder.GetContext(), "%s subquery not supported", subquery.Typ.String())
 	}
+}
+
+// ALL is the negation of a mark over the negated comparison.
+func (builder *QueryBuilder) quantifiedMarkPredicate(subquery *plan.SubqueryRef, subCtx *BindContext) (*Expr, error) {
+	op := "="
+	if subquery.Typ == plan.SubqueryRef_ANY || subquery.Typ == plan.SubqueryRef_ALL {
+		op = subquery.Op
+	}
+	pred, err := builder.generateRowComparison(op, subquery.Child, subCtx, false)
+	if err != nil || subquery.Typ != plan.SubqueryRef_ALL {
+		return pred, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*Expr{pred})
 }
 
 // noFromSubqueryProject identifies the singleton input used by SELECT without
@@ -1938,7 +1956,7 @@ func (builder *QueryBuilder) prepareCorrelatedScalarAggregatePostJoinProjection(
 		}
 	}
 
-	postJoinProjection, ok := replaceAggregateRefsForPostJoin(
+	postJoinProjection, ok := replaceAggregateRefs(
 		DeepCopyExpr(project.ProjectList[0]), subCtx.aggregateTag, projectedAggregates)
 	if !ok {
 		return nil, false, nil
@@ -1985,7 +2003,37 @@ func (builder *QueryBuilder) restoreAggregateEmptyResult(
 	})
 }
 
+// Fold a copy against the executor's empty-input values. If no conjunct
+// provably rejects the row, the plan must preserve it for HAVING.
+func (builder *QueryBuilder) havingRejectsEmptyGroup(agg *plan.Node, filters []*Expr) bool {
+	empty := make([]*Expr, len(agg.AggList))
+	for i, expr := range agg.AggList {
+		result := aggexec.GetEmptyResultKind(expr.GetF().Func.Obj & function.DistinctMask)
+		if result == aggexec.EmptyResultUnsupported {
+			return false
+		}
+		value, err := makeAggregateEmptyResultExpr(result, expr.Typ)
+		if err != nil {
+			return false
+		}
+		empty[i] = value
+	}
+	for _, filter := range filters {
+		pred, ok := replaceAggregateRefs(DeepCopyExpr(filter), agg.BindingTags[1], empty)
+		if ok && filterFoldsToFalseOrNull(pred, builder.compCtx.GetProcess()) {
+			return true
+		}
+	}
+	return false
+}
+
 func makeAggregateEmptyResultExpr(kind aggexec.EmptyResultKind, aggregateType plan.Type) (*plan.Expr, error) {
+	if kind == aggexec.EmptyResultNull {
+		expr := makePlan2NullConstExprWithType()
+		expr.Typ = aggregateType
+		expr.Typ.NotNullable = false
+		return expr, nil
+	}
 	var expr *plan.Expr
 	switch types.T(aggregateType.Id) {
 	case types.T_binary, types.T_varbinary:
@@ -2011,7 +2059,7 @@ func makeAggregateEmptyResultExpr(kind aggexec.EmptyResultKind, aggregateType pl
 	return expr, nil
 }
 
-func replaceAggregateRefsForPostJoin(
+func replaceAggregateRefs(
 	expr *plan.Expr,
 	aggregateTag int32,
 	projectedAggregates []*plan.Expr,
@@ -2033,7 +2081,7 @@ func replaceAggregateRefsForPostJoin(
 		args := scalarExprChildren(expr)
 		for i, arg := range args {
 			var ok bool
-			args[i], ok = replaceAggregateRefsForPostJoin(arg, aggregateTag, projectedAggregates)
+			args[i], ok = replaceAggregateRefs(arg, aggregateTag, projectedAggregates)
 			if !ok {
 				return nil, false
 			}
