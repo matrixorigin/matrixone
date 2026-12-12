@@ -55,4 +55,8 @@ with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct a 
 -- The unprojected merged key cannot reuse either a leaf or the colliding label.
 with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct x.a as shown,x.b as a from cte_page_distinct_order.page_rows x full outer join (select distinct a from cte_page_distinct_order.page_rows) y using (a)) order by (select a*k from n) desc,shown asc limit 2) limit 1) select shown from q;
 
+-- The recursive member bounds the stream before the enclosing page.
+with recursive q(n) as (with x as (select 1 as a) ((select a from x union all (select n + 1 from q where n < 6 limit 4 offset 1)) limit 2 offset 1)) select count(*) as rows_seen,sum(n) as n_sum from q;
+with recursive q(n) as (with x as (select 1 as a) (select a from x union all (select n + 1 from q where n < 6 limit 4 offset 1))) select count(*) as rows_seen,sum(n) as n_sum from (select n from q order by n limit 2 offset 1) p;
+
 drop database cte_page_distinct_order;

@@ -160,6 +160,12 @@ func TestRecursiveWrapperLimitAndLaterDeclarationScopeSQL(t *testing.T) {
 		t.Run("nested_offsets_compose_page_by_page", func(t *testing.T) {
 			requireInts(t, "WITH RECURSIVE q(n) AS (WITH x AS (SELECT 1 AS a) ((SELECT a FROM x UNION ALL SELECT n + 1 FROM q WHERE n < 5 LIMIT 2 OFFSET 1) LIMIT 3 OFFSET 1)) SELECT n FROM q", 3)
 		})
+		t.Run("recursive_member_limit_precedes_enclosing_page", func(t *testing.T) {
+			requireInts(t, "WITH RECURSIVE q(n) AS (WITH x AS (SELECT 1 AS a) ((SELECT a FROM x UNION ALL (SELECT n + 1 FROM q WHERE n < 6 LIMIT 4 OFFSET 1)) LIMIT 2 OFFSET 1)) SELECT n FROM q", 3, 4)
+		})
+		t.Run("recursive_member_limit_with_consumer_page", func(t *testing.T) {
+			requireInts(t, "WITH RECURSIVE q(n) AS (WITH x AS (SELECT 1 AS a) (SELECT a FROM x UNION ALL (SELECT n + 1 FROM q WHERE n < 6 LIMIT 4 OFFSET 1))) SELECT n FROM q ORDER BY n LIMIT 2 OFFSET 1", 3, 4)
+		})
 		t.Run("middle_layer_pagination_is_not_dropped", func(t *testing.T) {
 			requireInts(t, "WITH RECURSIVE q(n) AS (WITH x AS (SELECT 1 AS a) (((SELECT a FROM x UNION ALL SELECT n + 1 FROM q WHERE n < 5 LIMIT 4) LIMIT 2 OFFSET 1) LIMIT 4)) SELECT n FROM q", 2, 3)
 		})

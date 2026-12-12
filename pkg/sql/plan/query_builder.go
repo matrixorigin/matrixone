@@ -9237,11 +9237,16 @@ func (builder *QueryBuilder) bindCte(
 	var left *tree.SelectStatement
 	var stmts []tree.SelectStatement
 	var distinct bool
+	var memberLimit *tree.Limit
 	if cteRef.declaredRecursive && !bodyWithDeclaresName(s, table) {
-		// LIMIT hoisting belongs to this binding. Other query blocks can bind
-		// the same declaration again, so never write the bound into its AST.
-		localSelect := *s
-		s = &localSelect
+		limit := &memberLimit
+		if ctx.legacyCTEScope {
+			// Keep the replay path's original duplicate-LIMIT check and
+			// hoisting behavior without modifying the stored AST.
+			localSelect := *s
+			s = &localSelect
+			limit = &s.Limit
+		}
 		// Recursive-union inspection must look through parenthesized wrappers
 		// around a WITH-bearing body, while the binder keeps the full select for
 		// its lexical scope.
@@ -9258,7 +9263,7 @@ func (builder *QueryBuilder) bindCte(
 			return 0, err
 		}
 		for i, stmt := range stmts {
-			stmts[i], err = builder.hoistRecursiveMemberLimit(stmt, &s.Limit)
+			stmts[i], err = builder.hoistRecursiveMemberLimit(stmt, limit)
 			if err != nil {
 				return 0, err
 			}
@@ -9435,15 +9440,18 @@ func (builder *QueryBuilder) bindCte(
 			}
 			wrapper = inner.Select
 		}
-		// The innermost clause is the union's own pagination block: it owns
-		// the recursive emission cover. Enclosing clauses paginate that
-		// cover-bounded result page by page, applied inside out.
-		enclosingClauses := make([]*tree.Limit, 0, len(wrapperClauses))
-		if n := len(wrapperClauses); n > 0 {
+		// A hoisted member limit owns the recursive emission cover. Otherwise
+		// the innermost authored page owns it. Apply the remaining pages to
+		// the result from innermost to outermost.
+		if memberLimit != nil {
+			effectiveLimit = memberLimit
+		} else if n := len(wrapperClauses); n > 0 {
 			effectiveLimit = wrapperClauses[n-1]
-			for i := n - 2; i >= 0; i-- {
-				enclosingClauses = append(enclosingClauses, wrapperClauses[i])
-			}
+			wrapperClauses = wrapperClauses[:n-1]
+		}
+		enclosingClauses := make([]*tree.Limit, 0, len(wrapperClauses)+len(outerClauses))
+		for i := len(wrapperClauses) - 1; i >= 0; i-- {
+			enclosingClauses = append(enclosingClauses, wrapperClauses[i])
 		}
 		// Wrappers outside the first WITH-bearing select are the outermost
 		// pagination owners of the same body: append them after the inside
