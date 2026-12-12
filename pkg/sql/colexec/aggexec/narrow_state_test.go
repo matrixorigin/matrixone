@@ -296,3 +296,61 @@ func TestNarrowSumStateReleasesItsAccount(t *testing.T) {
 	require.NoError(t, exec.ClearAllocationAccount(allocation))
 	require.Zero(t, account.Snapshot().Used)
 }
+
+// A batch fill of one row keeps a narrow state narrow: the group operator
+// fills in slices of hashmap.UnitLimit rows, so most batches end in one.
+func TestNarrowSumStateOneRowBatchStaysNarrow(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		id    int64
+		param types.Type
+	}{
+		{"sum/decimal64", AggIdOfSum, types.New(types.T_decimal64, 15, 2)},
+		{"avg/decimal64", AggIdOfAvg, types.New(types.T_decimal64, 15, 2)},
+		{"sum/decimal128", AggIdOfSum, types.New(types.T_decimal128, 20, 2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			exec, err := MakeAgg(mp, tc.id, false, tc.param)
+			require.NoError(t, err)
+			ae := &exec.(*groupAggExec).aggExec
+			require.True(t, ae.narrowState)
+			input := vector.NewVec(tc.param, mp)
+			defer func() {
+				input.Free(mp)
+				exec.Free()
+				require.Zero(t, mp.CurrNB())
+			}()
+			for _, v := range []int64{100, 250, 700} {
+				if tc.param.Oid == types.T_decimal64 {
+					require.NoError(t, vector.AppendFixed(input, types.Decimal64(v), false, mp))
+				} else {
+					require.NoError(t, vector.AppendFixed(input, types.Decimal128{B0_63: uint64(v)}, false, mp))
+				}
+			}
+			require.NoError(t, exec.GroupGrow(1000))
+			require.NoError(t, exec.BatchFill(0, []uint64{1, 500}, []*vector.Vector{input}))
+			require.NoError(t, exec.BatchFill(2, []uint64{1}, []*vector.Vector{input}))
+			require.NoError(t, exec.BatchFill(2, []uint64{GroupNotMatched}, []*vector.Vector{input}))
+			require.True(t, ae.narrowState, "a one-row fill widened the state")
+
+			vecs, err := exec.Flush()
+			require.NoError(t, err)
+			defer func() {
+				for _, v := range vecs {
+					v.Free(mp)
+				}
+			}()
+			got := vecs[0]
+			require.Equal(t, 1000, got.Length())
+			// Group 1 sums 1.00+7.00 over two rows, group 500 is 2.50.
+			first, last := "8.00", "2.50"
+			if tc.id == AggIdOfAvg {
+				first = "4.00"
+			}
+			require.Contains(t, got.RowToString(0), first)
+			require.Contains(t, got.RowToString(499), last)
+			require.True(t, got.IsNull(1))
+		})
+	}
+}

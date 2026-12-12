@@ -45,18 +45,19 @@ func AvgTwCacheReturnType(typs []types.Type) types.Type {
 }
 
 func init() {
-	RegisterAggregate(AggIdOfAvgTwCache, func(args []types.Type) (*AggregateDef, error) {
+	// The time-window stages fold every row: DISTINCT is ignored.
+	RegisterAggregate(AggIdOfAvgTwCache, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
 		if len(args) != 1 {
 			return nil, moerr.NewInternalErrorNoCtx("avg_tw_cache takes one argument")
 		}
 		return avgTwCacheDef(args[0])
-	})
-	RegisterAggregate(AggIdOfAvgTwResult, func(args []types.Type) (*AggregateDef, error) {
+	}))
+	RegisterAggregate(AggIdOfAvgTwResult, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
 		if len(args) != 1 {
 			return nil, moerr.NewInternalErrorNoCtx("avg_tw_result takes one argument")
 		}
 		return avgTwResultDef(args[0])
-	})
+	}))
 }
 
 func avgTwCacheDef(param types.Type) (*AggregateDef, error) {

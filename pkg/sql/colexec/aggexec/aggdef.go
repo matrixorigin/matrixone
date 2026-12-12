@@ -116,8 +116,8 @@ type AggregateProps struct {
 	// of this aggregate. The executor combines it into every group when it
 	// flushes. Nil: the aggregate takes no statistics partial.
 	StatsSeed func(seed *States, value any) error
-	// DistinctInsensitive: DISTINCT does not change the result (MIN, MAX),
-	// so the executor ignores it.
+	// DistinctInsensitive: the executor ignores DISTINCT, because it does
+	// not change the result (MIN, MAX) or the aggregate never took it.
 	DistinctInsensitive bool
 	// CountsDistinct: under DISTINCT the result is the number of distinct
 	// argument tuples (COUNT). The executor returns it without running Step,

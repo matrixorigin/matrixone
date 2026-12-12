@@ -301,3 +301,33 @@ func TestAvgTwResultFloatWrapperPaths(t *testing.T) {
 	left.Free()
 	right.Free()
 }
+
+// The time-window stages fold every row, as before they were definitions:
+// DISTINCT does not drop repeated values.
+func TestAvgTwIgnoresDistinct(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	input := vector.NewVec(types.T_int64.ToType(), mp)
+	defer input.Free(mp)
+	require.NoError(t, vector.AppendFixedList(input, []int64{5, 5, 5, 1}, nil, mp))
+
+	exec, err := MakeAgg(mp, AggIdOfAvgTwCache, true, types.T_int64.ToType())
+	require.NoError(t, err)
+	defer exec.Free()
+	require.False(t, exec.IsDistinct())
+	require.NoError(t, exec.GroupGrow(1))
+	require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, 1}, []*vector.Vector{input}))
+	vecs, err := exec.Flush()
+	require.NoError(t, err)
+	require.Len(t, vecs, 1)
+	payload := vecs[0].GetBytesAt(0)
+	require.Equal(t, 16.0, types.DecodeFloat64(payload[0:]))
+	require.Equal(t, int64(4), types.DecodeInt64(payload[8:]))
+	vecs[0].Free(mp)
+
+	result, err := MakeAgg(mp, AggIdOfAvgTwResult, true, types.T_char.ToType())
+	require.NoError(t, err)
+	require.False(t, result.IsDistinct())
+	result.Free()
+}

@@ -1852,11 +1852,9 @@ func sumAvgDecDef[A sumAvgDecimalArg, S sumAvgDecimalState](isSum bool, param ty
 		return sumAvgDecExec[A, S]{aggExec: s.ae, isSum: isSum,
 			localAddSafe: localAddSafe, narrowAvgResult: narrowAvgResult}
 	}
+	// Not Fill for one row: Fill widens a narrow state for good.
 	def.Step = func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
 		exec := kernel(s)
-		if len(groups) == 1 {
-			return exec.Fill(int(groups[0])-1, offset, args)
-		}
 		return exec.BatchFill(offset, groups, args)
 	}
 	def.Combine = func(dst *States, groups []uint64, src *States, srcOffset int) error {

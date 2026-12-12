@@ -37,7 +37,7 @@ type groupAggExec struct {
 	one  [1]uint64
 	bulk []uint64
 	// seed is the statistics partial result given by SetExtraInformation,
-	// combined into every group at Flush.
+	// combined into every group at each Flush until Free.
 	seed *groupAggExec
 	// varlena lists the varlena state columns. compactAt[chunk][col] is the
 	// area size of a varlena column at which to look for stale bytes.
@@ -266,7 +266,7 @@ func (exec *groupAggExec) compactChunk(chunk int) {
 			}
 		}
 		if len(vec.GetArea())-live > live+varlenaCompactionSlack {
-			if compact, err := vec.CloneToFlatCompact(exec.mp); err == nil {
+			if compact, err := exec.compactVarlena(&exec.state[chunk], vec); err == nil {
 				vec.Free(exec.mp)
 				*vec = *compact
 			}
@@ -275,8 +275,30 @@ func (exec *groupAggExec) compactChunk(chunk int) {
 	}
 }
 
+// compactVarlena returns a copy of vec, a varlena state column of st, that
+// holds only its live bytes. The copy keeps the chunk's capacity and, for
+// NULL-initialized state, the NULL marks of the rows past its length:
+// GroupGrow publishes those rows without initializing them again.
+func (exec *groupAggExec) compactVarlena(st *aggState, vec *vector.Vector) (*vector.Vector, error) {
+	compact, err := vec.CloneToFlatCompact(exec.mp)
+	if err != nil {
+		return nil, err
+	}
+	length, capacity := vec.Length(), int(st.capacity)
+	if err = compact.PreExtend(capacity-length, exec.mp); err == nil && exec.emptyNull {
+		if err = compact.PreExtendNulls(capacity, exec.mp); err == nil {
+			compact.GetNulls().AddRange(uint64(length), uint64(capacity))
+		}
+	}
+	if err != nil {
+		compact.Free(exec.mp)
+		return nil, err
+	}
+	return compact, nil
+}
+
 // SetExtraInformation takes a statistics partial result. The last one given
-// is the one Flush applies.
+// is the one each Flush applies.
 func (exec *groupAggExec) SetExtraInformation(value any, _ int) error {
 	if exec.def.Props.StatsSeed == nil {
 		return nil
@@ -313,7 +335,6 @@ func (exec *groupAggExec) applySeed() error {
 	if exec.seed == nil {
 		return nil
 	}
-	defer exec.freeSeed()
 	for g := range exec.GetNumGroups() {
 		exec.one[0] = uint64(g + 1)
 		if err := exec.def.Combine(&exec.states, exec.one[:], &exec.seed.states, 0); err != nil {

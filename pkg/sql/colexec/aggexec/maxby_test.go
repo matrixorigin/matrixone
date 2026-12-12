@@ -81,6 +81,44 @@ func TestMaxByCompactsReplacedVarlenaState(t *testing.T) {
 	require.Less(t, state.Allocated(), 2<<20, "winner state must be bounded by live groups, not by replaced input rows")
 }
 
+// Groups added to a chunk after its varlena state was compacted start NULL:
+// GroupGrow publishes rows the chunk's initialization marked NULL.
+func TestVarlenaCompactionKeepsNewGroupsNull(t *testing.T) {
+	mp := mpool.MustNewZero()
+	exec, err := MakeAgg(mp, AggIdOfMin, false, types.T_varchar.ToType())
+	require.NoError(t, err)
+	input := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer func() {
+		input.Free(mp)
+		exec.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	require.NoError(t, exec.GroupGrow(1))
+	// Each row is a new minimum, so the replaced values outgrow the slack.
+	for i := range 600 {
+		value := fmt.Sprintf("%06d:%s", 600-i, strings.Repeat("x", 4096))
+		require.NoError(t, vector.AppendBytes(input, []byte(value), false, mp))
+	}
+	require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
+	state := exec.(*groupAggExec).state[0].vecs[0]
+	require.Less(t, state.Allocated(), 2<<20, "the state was not compacted")
+
+	require.NoError(t, exec.GroupGrow(2))
+	input.CleanOnlyData()
+	require.NoError(t, vector.AppendBytes(input, []byte("bbb"), false, mp))
+	require.NoError(t, exec.BatchFill(0, []uint64{3}, []*vector.Vector{input}))
+
+	vecs, err := exec.Flush()
+	require.NoError(t, err)
+	require.Len(t, vecs, 1)
+	defer vecs[0].Free(mp)
+	require.Equal(t, 3, vecs[0].Length())
+	require.True(t, strings.HasPrefix(vecs[0].GetStringAt(0), "000001:"))
+	require.True(t, vecs[0].IsNull(1), "a group no row reached must be NULL")
+	require.False(t, vecs[0].IsNull(2))
+	require.Equal(t, "bbb", vecs[0].GetStringAt(2))
+}
+
 func TestMaxByDefersCompactionUntilBatchPublicationCompletes(t *testing.T) {
 	mp := mpool.MustNewZero()
 	params := []types.Type{

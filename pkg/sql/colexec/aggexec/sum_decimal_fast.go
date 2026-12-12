@@ -112,11 +112,9 @@ func sumDecimal64FastDef(isSum bool, param types.Type) *AggregateDef {
 			{Type: fastSumTyp, Init: InitZero},
 			{Type: types.T_int64.ToType(), Init: InitZero},
 		},
+		// Not Fill for one row: Fill widens a narrow state for good.
 		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
 			exec := kernel(s)
-			if len(groups) == 1 {
-				return exec.Fill(int(groups[0])-1, offset, args)
-			}
 			return exec.BatchFill(offset, groups, args)
 		},
 		Combine: func(dst *States, groups []uint64, src *States, srcOffset int) error {
