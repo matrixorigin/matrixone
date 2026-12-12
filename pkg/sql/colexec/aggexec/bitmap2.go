@@ -810,6 +810,21 @@ func (b *bmp) MarshalTo(writer io.Writer) error {
 	return nil
 }
 
+// Size reports the bytes the bitmap retains: the capacity of the accounted
+// sorted values, or the roaring containers of the legacy representation. Each
+// group slot owns its bmp (merges move or union, never share one), so summing
+// the slots counts every bitmap once.
+func (b *bmp) Size() int64 {
+	if b == nil {
+		return 0
+	}
+	size := int64(cap(b.values)) * 4
+	if b.legacy != nil {
+		size += int64(b.legacy.GetSizeInBytes())
+	}
+	return size
+}
+
 func (b *bmp) Free() {
 	if b == nil {
 		return

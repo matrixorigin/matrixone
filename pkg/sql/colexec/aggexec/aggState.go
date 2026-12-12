@@ -20,6 +20,7 @@ import (
 	"fmt"
 	io "io"
 	"math"
+	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -2647,7 +2648,7 @@ func (ae *aggExec) readTrailerAndMagic(reader io.Reader, mp *mpool.MPool) error 
 // state vectors, the argument arena that backs the skiplist, the argument
 // counts and scratch buffers, and the fixed-width DISTINCT index, plus the wire
 // scratch vector. Opaque per-group states are included when they can report
-// their own size.
+// their own size; every opaque state type does.
 func (ae *aggExec) Size() int64 {
 	var size int64
 	for i := range ae.state {
@@ -2669,6 +2670,9 @@ func (ag *aggState) size() int64 {
 			size += int64(vec.Allocated())
 		}
 	}
+	// Each slot owns its state: merges move a state out of the source slot or
+	// union into the target's, so no state is counted twice.
+	size += int64(cap(ag.mobs)) * int64(unsafe.Sizeof(MarshalerUnmarshaler(nil)))
 	for _, mob := range ag.mobs {
 		if sized, ok := mob.(interface{ Size() int64 }); ok {
 			size += sized.Size()
