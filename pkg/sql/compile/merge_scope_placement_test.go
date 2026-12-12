@@ -160,6 +160,39 @@ func TestCompileStepsKeepsResultOnCoordinator(t *testing.T) {
 	}
 }
 
+func TestCompileWindowRequiresOneLocalPipeline(t *testing.T) {
+	local := engine.Node{Addr: "cn-local:6001", Mcpu: 1}
+	remote := engine.Node{Addr: "cn-remote:6001", Mcpu: 1}
+	for _, tc := range []struct {
+		name      string
+		producer  engine.Node
+		dop       int
+		wantMerge bool
+	}{
+		{"serial", local, 1, false},
+		{"parallel", local, 2, true},
+		{"remote", remote, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, engine.Nodes{local, remote})
+			input := newShuffleJoinTestScope(t, tc.producer, tc.dop)
+			result := c.compileWin(newRowNumberWindowNodeForTest(), []*Scope{input})
+			require.Len(t, result, 1)
+			out := result[0]
+			defer out.release()
+			require.True(t, out.ipAddrMatch(c.addr))
+			require.Equal(t, vm.Window, out.RootOp.OpType())
+			if tc.wantMerge {
+				require.Len(t, out.PreScopes, 1)
+				require.Same(t, input, out.PreScopes[0])
+				require.Equal(t, vm.Connector, input.RootOp.OpType())
+			} else {
+				require.Same(t, input, out)
+			}
+		})
+	}
+}
+
 func TestCompileWindowKeepsDistributedShuffleJoinTreesStandalone(t *testing.T) {
 	const dop = int32(2)
 	nodes := engine.Nodes{

@@ -7051,7 +7051,7 @@ func (builder *QueryBuilder) bindWhere(
 	}
 
 	for _, filter := range boundFilterList {
-		if detectedExprWhetherTimeRelated(filter) {
+		if detectedExprWhetherTimeRelated(filter, builder) {
 			notCacheable = true
 		}
 		if err = checkGrouping(ctx.binder.GetContext(), filter); err != nil {
@@ -7279,7 +7279,7 @@ func (builder *QueryBuilder) bindProjection(
 		}
 
 		if !notCacheable {
-			if detectedExprWhetherTimeRelated(proj) {
+			if detectedExprWhetherTimeRelated(proj, builder) {
 				notCacheable = true
 			}
 		}
@@ -8680,7 +8680,7 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 			pos = int32(len(projects))
 			derivedByExpr[key] = pos
 			projects = append(projects, orderExpr)
-			if detectedExprWhetherTimeRelated(orderExpr) {
+			if detectedExprWhetherTimeRelated(orderExpr, builder) {
 				notCacheable = true
 			}
 		}

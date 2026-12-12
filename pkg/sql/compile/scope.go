@@ -391,6 +391,12 @@ func (s *Scope) Run(c *Compile) (err error) {
 			if len(s.DataSource.RecvMsgList) > 0 {
 				tag = s.DataSource.RecvMsgList[0].MsgTag
 			}
+			// For a SELECT, Compile sets needLockMeta only for a pessimistic
+			// plan with LOCK_OP. Refresh on every run, including prepared reuse.
+			if ts, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {
+				q := c.pn.GetQuery()
+				ts.PreferSmallExtentReads = c.IsTpQuery() && c.needLockMeta && q != nil && q.StmtType == plan.Query_SELECT
+			}
 			s.ScopeAnalyzer.Stop()
 			_, err = p.RunWithReader(s.DataSource.R, tag, s.Proc)
 		}
@@ -1345,6 +1351,44 @@ type notifyMessageSenderFactory func(
 	analyzeModule *AnalyzeModule,
 ) (*messageSenderOnClient, error)
 
+var errRemoteNotifyRegistrationTimeout = moerr.NewInternalErrorNoCtx("remote receiver registration did not finish after its pipeline stopped")
+
+// A dispatch needs to learn about every receiver even if its local pipeline
+// finishes before registration. Query cancellation still interrupts setup;
+// after a local stop, bound the time spent completing that registration.
+func remoteNotifyRegistrationContext(queryCtx, scopeCtx context.Context, afterStop time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(queryCtx)
+	stop := context.AfterFunc(scopeCtx, func() {
+		timer := time.NewTimer(afterStop)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel(errRemoteNotifyRegistrationTimeout)
+		case <-ctx.Done():
+		}
+	})
+	return ctx, func() {
+		stop()
+		cancel(nil)
+	}
+}
+
+func remoteNotifyRegistrationError(ctx, scopeCtx context.Context, err error) error {
+	if errors.Is(context.Cause(ctx), errRemoteNotifyRegistrationTimeout) {
+		return errRemoteNotifyRegistrationTimeout
+	}
+	if ctx.Err() == nil && scopeCtx.Err() != nil && isScopeCancellationError(err) {
+		if cause := context.Cause(scopeCtx); cause != nil && !isScopeCancellationError(cause) {
+			return cause
+		}
+		// The registration uses the still-live query context. A cancellation
+		// from elsewhere cannot be normalized as a successful local stop: the
+		// remote producer may otherwise wait forever for this receiver.
+		return moerr.NewInternalErrorNoCtxf("remote receiver registration failed: %v", err)
+	}
+	return err
+}
+
 // clean do final work for a notifyMessageResult.
 func (r *notifyMessageResult) clean(proc *process.Process) {
 	if r.sender != nil {
@@ -1454,14 +1498,21 @@ func (s *Scope) sendNotifyMessageWithFactoryAndWait(
 			func() {
 				attempt := 0
 				for {
+					queryCtx := scopeRunQueryContext(s.Proc)
+					if queryCtx == nil {
+						queryCtx = s.Proc.Ctx
+					}
+					registrationCtx, finishRegistration := remoteNotifyRegistrationContext(queryCtx, s.Proc.Ctx, pipelineStreamFinishClientTimeout)
 					sender, err := newSender(
-						s.Proc.Ctx,
+						registrationCtx,
 						s.Proc.GetService(),
 						fromAddr,
 						s.Proc.Mp(),
 						nil,
 					)
 					if err != nil {
+						err = remoteNotifyRegistrationError(registrationCtx, s.Proc.Ctx, err)
+						finishRegistration()
 						closeWithError(err, s.Proc.Reg.MergeReceivers[receiverIdx], nil)
 						return
 					}
@@ -1473,10 +1524,14 @@ func (s *Scope) sendNotifyMessageWithFactoryAndWait(
 					message.Uuid = uuid
 
 					if errSend := sender.streamSender.Send(sender.ctx, message); errSend != nil {
+						errSend = remoteNotifyRegistrationError(registrationCtx, s.Proc.Ctx, errSend)
+						finishRegistration()
 						closeWithError(errSend, s.Proc.Reg.MergeReceivers[receiverIdx], sender)
 						return
 					}
 					sender.markStreamActive(pbpipeline.Method_PrepareDoneNotifyMessage)
+					sender.useScopeContext(s.Proc.Ctx)
+					finishRegistration()
 
 					err = receiveMsgAndForward(sender, s.Proc.Reg.MergeReceivers[receiverIdx])
 					if !isRemoteDispatchNotRegisteredYetError(err) {

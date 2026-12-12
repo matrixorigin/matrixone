@@ -73,13 +73,7 @@ func NewStrHashMapWithAllocations(
 }
 
 func (m *StrHashMap) NewIterator() Iterator {
-	return &strHashmapIterator{
-		mp:            m,
-		values:        make([]uint64, UnitLimit),
-		zValues:       make([]int64, UnitLimit),
-		keys:          make([][]byte, UnitLimit),
-		strHashStates: make([][3]uint64, UnitLimit),
-	}
+	return &strHashmapIterator{mp: m}
 }
 
 func (itr *strHashmapIterator) prepareHashKeys(
@@ -94,8 +88,17 @@ func (itr *strHashmapIterator) prepareHashKeys(
 	if err := validateIteratorVectors(vecs, start, count); err != nil {
 		return err
 	}
-	for i := 0; i < count; i++ {
-		itr.keyLengths[i] = 0
+	// Point probes and batch builds share the same iterator. Grow the
+	// scratch only when the actual batch requires more slots.
+	if count > len(itr.keys) {
+		n := max(count, min(2*len(itr.keys), UnitLimit))
+		itr.keys = make([][]byte, n)
+		itr.keyLengths = make([]int, n)
+		itr.values = make([]uint64, n)
+		itr.zValues = make([]int64, n)
+		itr.strHashStates = make([][3]uint64, n)
+	} else {
+		clear(itr.keyLengths[:count])
 	}
 	const maxInt = int(^uint(0) >> 1)
 	add := func(row int, size int) error {

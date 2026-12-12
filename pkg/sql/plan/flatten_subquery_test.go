@@ -19,9 +19,12 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -220,7 +223,7 @@ func TestDirectCorrelatedEnumDisplay(t *testing.T) {
 	require.Same(t, ordinal.GetCorr(), directScalarProjectionCorr(display))
 	require.True(t, paginationExpressionSafe(display))
 	require.True(t, emptyCorrelatedScalarResultSafe(display))
-	require.False(t, detectedExprWhetherTimeRelated(display))
+	require.False(t, detectedExprWhetherTimeRelated(display, nil))
 	require.False(t, scalarResultMayChangeWhenRepeated(display))
 
 	for _, mutate := range []func(*plan.Expr){
@@ -2017,5 +2020,265 @@ func newTransparentDerivedEquality(corr *plan.CorrColRef, localTag int32) *plan.
 				},
 			},
 		},
+	}
+}
+
+func TestCorrelatedGroupedExistsPlan(t *testing.T) {
+	const body = "select max(i.r_regionkey) from tpch.region i "
+	const suffix = ") from tpch.nation o"
+	bind := func(t *testing.T, sql string) (*QueryBuilder, *plan.Node, error) {
+		t.Helper()
+		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
+		stmts, err := mysql.Parse(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmts[0].Free()
+		root, err := builder.bindSelect(stmts[0].(*tree.Select), NewBindContext(builder, nil), true)
+		if err != nil {
+			return builder, nil, err
+		}
+		return builder, builder.qry.Nodes[root], nil
+	}
+	for _, tc := range []struct {
+		name, inner string
+		groupKeys   int
+		tupleOp     string
+		page        bool
+	}{
+		{"range", body + "where i.r_regionkey < o.n_nationkey group by i.r_name having count(*) >= 2", 2, "<", false},
+		{"unobserved_groups", body + "where i.r_regionkey < o.n_nationkey group by i.r_name limit 1", 2, "", false},
+		{"offset", body + "where i.r_regionkey < o.n_nationkey group by i.r_name having count(*) >= 2 order by max(i.r_regionkey) limit 1 offset 1", 2, "<", true},
+		{"equality", body + "where i.r_regionkey = o.n_nationkey group by i.r_name having count(*) >= 2", 2, "", false},
+		{"null_safe_equality", body + "where i.r_regionkey <=> o.n_nationkey group by i.r_name having count(*) >= 2", 2, "<=>", false},
+		{"above_aggregate", "select d.m from (select max(i.r_regionkey) as m from tpch.region i group by i.r_name) d where d.m < o.n_nationkey", 1, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, root, err := bind(t, "select exists ("+tc.inner+suffix)
+			require.NoError(t, err)
+			require.Len(t, root.Children, 1)
+			mark := builder.qry.Nodes[root.Children[0]]
+			require.Equal(t, plan.Node_JOIN, mark.NodeType)
+			require.Equal(t, plan.Node_MARK, mark.JoinType)
+			require.Len(t, mark.Children, 2)
+			require.Equal(t, "nation", builder.qry.Nodes[mark.Children[0]].TableDef.Name)
+			require.Len(t, mark.OnList, 1)
+
+			var aggregate, having, window *plan.Node
+			for id := mark.Children[1]; ; {
+				node := builder.qry.Nodes[id]
+				if node.NodeType == plan.Node_AGG {
+					aggregate = node
+					break
+				}
+				switch node.NodeType {
+				case plan.Node_FILTER:
+					having = node
+				case plan.Node_WINDOW:
+					window = node
+				}
+				require.Len(t, node.Children, 1)
+				id = node.Children[0]
+			}
+			require.Len(t, aggregate.GroupBy, tc.groupKeys)
+			input := builder.qry.Nodes[aggregate.Children[0]]
+			if tc.tupleOp == "" {
+				require.Equal(t, plan.Node_TABLE_SCAN, input.NodeType)
+				require.Nil(t, window)
+				return
+			}
+
+			require.Equal(t, plan.Node_JOIN, input.NodeType)
+			require.Equal(t, plan.Node_INNER, input.JoinType)
+			require.Len(t, input.OnList, 1)
+			require.Equal(t, tc.tupleOp, input.OnList[0].GetF().Func.ObjName)
+			scan, domain := builder.qry.Nodes[input.Children[0]], builder.qry.Nodes[input.Children[1]]
+			require.Equal(t, "region", scan.TableDef.Name)
+			require.Equal(t, plan.Node_DISTINCT, domain.NodeType)
+			domainProject := builder.qry.Nodes[domain.Children[0]]
+			tuple := aggregate.GroupBy[1].GetCol()
+			require.Equal(t, domainProject.BindingTags[0], tuple.RelPos)
+			require.EqualValues(t, 0, tuple.ColPos)
+			require.Equal(t, function.SerialFullFunctionName, domainProject.ProjectList[0].GetF().Func.ObjName)
+			require.Equal(t, scan.BindingTags[0], aggregate.GroupBy[0].GetCol().RelPos)
+			require.EqualValues(t, 1, aggregate.GroupBy[0].GetCol().ColPos)
+			require.Equal(t, scan.BindingTags[0], input.OnList[0].GetF().Args[0].GetCol().RelPos)
+			require.Equal(t, domainProject.BindingTags[0], input.OnList[0].GetF().Args[1].GetCol().RelPos)
+			require.NotNil(t, having)
+			require.Equal(t, aggregate.NodeId, having.Children[0])
+			require.Equal(t, aggregate.BindingTags[1], having.FilterList[0].GetF().Args[0].GetCol().RelPos)
+			require.Equal(t, "=", mark.OnList[0].GetF().Func.ObjName)
+			require.Equal(t, function.SerialFullFunctionName, mark.OnList[0].GetF().Args[0].GetF().Func.ObjName)
+			witnessKey := mark.OnList[0].GetF().Args[1].GetCol()
+			if tc.page {
+				require.NotNil(t, window)
+				spec := window.WinSpecList[0].GetW()
+				require.Equal(t, "row_number", spec.Name)
+				require.Len(t, spec.PartitionBy, 1)
+				key := spec.PartitionBy[0].GetCol()
+				project := builder.qry.Nodes[builder.tag2NodeID[key.RelPos]]
+				require.Equal(t, aggregate.BindingTags[0], project.ProjectList[key.ColPos].GetCol().RelPos)
+				require.EqualValues(t, 1, project.ProjectList[key.ColPos].GetCol().ColPos)
+				require.Equal(t, []string{">", "<="}, []string{
+					window.FilterList[0].GetF().Func.ObjName, window.FilterList[1].GetF().Func.ObjName,
+				})
+			} else {
+				require.Nil(t, window)
+			}
+			require.NotNil(t, witnessKey)
+		})
+	}
+	t.Run("zero_limit_retains_dependency", func(t *testing.T) {
+		builder, root, err := bind(t, "select exists ("+body+
+			"where i.r_regionkey < o.n_nationkey group by i.r_name having sum(i.r_regionkey) > 0 "+
+			"order by max(i.r_regionkey) limit 0 offset 7"+suffix)
+		require.NoError(t, err)
+		mark := builder.qry.Nodes[root.Children[0]]
+		require.Equal(t, plan.Node_MARK, mark.JoinType)
+		right := mark.Children[1]
+		require.True(t, builder.subqueryRootLimitIsZero(right))
+		require.True(t, builder.subtreeContains(right, func(node *plan.Node) bool {
+			return node.NodeType == plan.Node_TABLE_SCAN && node.TableDef.Name == "region"
+		}))
+		require.False(t, builder.subtreeContains(right, func(node *plan.Node) bool {
+			return node.NodeType == plan.Node_WINDOW
+		}))
+	})
+	t.Run("set_domain", func(t *testing.T) {
+		_, _, err := bind(t, "select exists (("+body+
+			"where i.r_regionkey < o.n_nationkey group by i.r_name having count(*) >= 2) union all ("+body+
+			"where i.r_regionkey > o.n_nationkey group by i.r_name having count(*) >= 2)"+suffix)
+		require.NoError(t, err)
+	})
+	t.Run("volatile", func(t *testing.T) {
+		_, _, err := bind(t, "select exists ("+body+"where i.r_regionkey < o.n_nationkey + rand() group by i.r_name"+suffix)
+		require.ErrorContains(t, err, "without a safe tuple domain")
+	})
+	t.Run("wrapper_demand", func(t *testing.T) {
+		const from = " from tpch.region i where i.r_regionkey = o.n_nationkey"
+		const group = " group by i.r_name"
+		const having = " having cast(min(i.r_name) as json) is not null"
+		for _, tc := range []struct{ name, selectList, local, tail string }{
+			{"having", "1", "", having},
+			{"project", "cast(min(i.r_name) as json)", "", ""},
+			{"sort", "1", "", " order by cast(min(i.r_name) as json) limit 1"},
+			{"like", "1", " and i.r_name like '%'", having},
+			{"like_escape", "1", " and i.r_name like '%' escape '!'", having},
+			{"like_escape_null", "1", " and i.r_name like '%' escape null", having},
+			{"distinct", "distinct min(i.r_name)", "", having},
+			{"sum_like", "1", " and i.r_name like 'a%'", " having sum(i.r_regionkey)>0"},
+			{"sum_distinct", "distinct sum(i.r_regionkey)", "", " having sum(i.r_regionkey)>0"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				builder, root, err := bind(t, "select exists (select "+tc.selectList+from+tc.local+group+tc.tail+suffix)
+				require.NoError(t, err)
+				mark := builder.qry.Nodes[root.Children[0]]
+				require.Equal(t, plan.Node_MARK, mark.JoinType)
+				require.Equal(t, function.SerialFullFunctionName, mark.OnList[0].GetF().Args[0].GetF().GetFunc().GetObjName())
+				if tc.local != "" {
+					join := builder.qry.Nodes[mark.Children[1]]
+					for join.NodeType != plan.Node_JOIN {
+						require.Len(t, join.Children, 1)
+						join = builder.qry.Nodes[join.Children[0]]
+					}
+					require.Len(t, join.OnList, 1)
+					require.Equal(t, "=", join.OnList[0].GetF().GetFunc().GetObjName())
+					filter := builder.qry.Nodes[join.Children[0]]
+					require.Equal(t, plan.Node_FILTER, filter.NodeType)
+					require.Len(t, filter.FilterList, 1)
+					scan := builder.qry.Nodes[filter.Children[0]]
+					like := filter.FilterList[0].GetF()
+					require.Equal(t, "like", like.GetFunc().GetObjName())
+					require.Equal(t, scan.BindingTags[0], like.Args[0].GetCol().RelPos)
+				}
+				if tc.name == "distinct" || tc.name == "sum_distinct" {
+					distinct := builder.qry.Nodes[mark.Children[1]]
+					key := mark.OnList[0].GetF().Args[1].GetCol()
+					for distinct.NodeType == plan.Node_PROJECT {
+						require.Equal(t, distinct.BindingTags[0], key.RelPos)
+						key = distinct.ProjectList[key.ColPos].GetCol()
+						require.NotNil(t, key)
+						distinct = builder.qry.Nodes[distinct.Children[0]]
+					}
+					require.Equal(t, plan.Node_DISTINCT, distinct.NodeType)
+					project := builder.qry.Nodes[distinct.Children[0]]
+					require.Len(t, project.ProjectList, 2)
+					require.Equal(t, project.BindingTags[0], key.RelPos)
+					require.EqualValues(t, 1, key.ColPos)
+				}
+			})
+		}
+		for _, tc := range []struct {
+			name, op, value string
+			charset         uint8
+			want            bool
+		}{
+			{"invalid_like_escape", "like", "!!", types.CharsetUTF8, false},
+			{"empty_like_escape", "like", "", types.CharsetUTF8, false},
+			{"invalid_utf8_like_escape", "like", "\xff", types.CharsetUTF8, false},
+			{"unicode_like_escape", "like", "界", types.CharsetUTF8, true},
+			{"binary_like_escape", "like", "界", types.CharsetBinary, false},
+			{"unicode_ilike_escape", "ilike", "界", types.CharsetUTF8, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				input, pattern := makePlan2StringConstExprWithType("value"), makePlan2StringConstExprWithType("%")
+				input.Typ.EnumEncoding = uint32(tc.charset)
+				pattern.Typ.EnumEncoding = uint32(tc.charset)
+				predicate, err := BindFuncExprImplByPlanExpr(t.Context(), tc.op, []*plan.Expr{
+					input, pattern, makePlan2StringConstExprWithType(tc.value),
+				})
+				require.NoError(t, err)
+				require.Equal(t, tc.want, existsAggregateExprErrorFree(predicate))
+			})
+		}
+		t.Run("guarded_total_volatile", func(t *testing.T) {
+			builder, root, err := bind(t, "select case when o.n_nationkey = 1 then exists (select 1"+from+group+
+				" having rand() >= 0) else false end from tpch.nation o")
+			require.NoError(t, err)
+			mark := builder.qry.Nodes[root.Children[0]]
+			require.Equal(t, plan.Node_MARK, mark.JoinType)
+			require.NotNil(t, mark.OnList[0].GetF().Args[0].GetCol())
+		})
+		for _, tc := range []struct{ name, sql string }{
+			{"opaque_guard", "select case when rand() < 0 then exists (select 1" + from + group + having +
+				") else false end from tpch.nation o"},
+			{"erroring_volatile", "select exists (select 1" + from + group +
+				" having case when rand() >= 0 then cast(min(i.r_name) as json) is not null else false end" + suffix},
+			{"range_volatile", "select exists (select 1 from tpch.region i where i.r_regionkey <= o.n_nationkey" +
+				group + " having rand() >= 0" + suffix},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, err := bind(t, tc.sql)
+				require.ErrorContains(t, err, "without a safe tuple domain")
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI))
+			})
+		}
+	})
+	t.Run("outer_union_domain_empty_arm", func(t *testing.T) {
+		builder, root, err := bind(t, "select exists (select 1 from tpch.region i "+
+			"where i.r_regionkey < o.n_nationkey group by i.r_name having count(*)>=1) "+
+			"from (select n_nationkey from tpch.nation where n_nationkey<0 "+
+			"union all select n_nationkey from tpch.nation) o")
+		require.NoError(t, err)
+		mark := builder.qry.Nodes[root.Children[0]]
+		require.Equal(t, plan.Node_MARK, mark.JoinType)
+		require.True(t, builder.subtreeContains(mark.Children[1], func(node *plan.Node) bool {
+			return node.NodeType == plan.Node_UNION_ALL
+		}))
+	})
+}
+
+func TestCorrelatedGroupedExistsExactEqualityDomains(t *testing.T) {
+	intType := plan.Type{Id: int32(types.T_int32)}
+	outer := &plan.Expr{Typ: intType, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 1, Depth: 1}}}
+	inner := GetColExpr(intType, 2, 0)
+	equality, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*plan.Expr{inner, outer})
+	require.NoError(t, err)
+	require.True(t, existsAggregateExactEquality(equality))
+
+	// Exercise the partition proof directly without requiring a cast overload
+	// for a mixed JSON comparison.
+	for _, arg := range equality.GetF().Args {
+		arg.Typ.Id = int32(types.T_json)
+		require.False(t, existsAggregateExactEquality(equality))
+		arg.Typ = intType
 	}
 }

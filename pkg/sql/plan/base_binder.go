@@ -646,6 +646,9 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
 			expr, err = makeEnumOrSetDisplayValue(b.GetContext(), expr)
+			if err == nil {
+				b.builder.rememberEnumDomainWidth(typ, expr)
+			}
 		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
@@ -4718,30 +4721,24 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		}
 
 	case "timestampadd":
-		// For TIMESTAMPADD with DATE input, check if unit is constant and adjust return type
-		// MySQL behavior: DATE input + date unit → DATE output, DATE input + time unit → DATETIME output
-		// This ensures GetResultColumnsFromPlan returns correct column type for MySQL protocol layer
-		if len(args) >= 3 && argsType[2].Oid == types.T_date {
-			// Check if first argument (unit) is a constant string
-			if unitExpr, ok := args[0].Expr.(*plan.Expr_Lit); ok && unitExpr.Lit != nil && !unitExpr.Lit.Isnull {
-				if sval, ok := unitExpr.Lit.GetValue().(*plan.Literal_Sval); ok {
-					unitStr := strings.ToUpper(sval.Sval)
-					// Parse interval type
-					iTyp, err := types.IntervalTypeOf(unitStr)
-					if err == nil {
-						// Check if it's a date unit (DAY, WEEK, MONTH, QUARTER, YEAR)
-						isDateUnit := iTyp == types.Day || iTyp == types.Week ||
-							iTyp == types.Month || iTyp == types.Quarter ||
-							iTyp == types.Year
-						if isDateUnit {
-							// Return DATE type for date units (MySQL compatible)
-							returnType = types.T_date.ToType()
-						}
-						// For time units (HOUR, MINUTE, SECOND, MICROSECOND), keep DATETIME (from retType)
-					}
-				}
+		switch argsType[2].Oid {
+		case types.T_date, types.T_datetime, types.T_timestamp:
+			unit := types.IntervalTypeMax
+			if literal := args[0].GetLit(); literal != nil && !literal.Isnull {
+				unit, _ = types.IntervalTypeOf(literal.GetSval())
 			}
-			// If unit is not constant, keep DATETIME (conservative approach)
+			switch unit {
+			case types.Day, types.Week, types.Month, types.Quarter, types.Year:
+				if argsType[2].Oid == types.T_date {
+					returnType = types.T_date.ToType()
+				}
+			case types.Hour, types.Minute, types.Second:
+				// Whole-second units preserve the precision from the overload.
+			default:
+				// MICROSECOND and units unresolved at bind time can require all six digits.
+				returnType.Scale = 6
+				returnType.Width = returnType.Scale
+			}
 		}
 
 	case "python_user_defined_function":
@@ -5458,6 +5455,10 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 // or SET bitmap.  Keep this narrowly structural: only the wrappers made by
 // makeEnumOrSetDisplayValue are unwrapped.
 func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
+	return storedMySQLSpecialTypeExprForBuilder(expr, nil)
+}
+
+func storedMySQLSpecialTypeExprForBuilder(expr *Expr, builder *QueryBuilder) (*Expr, bool) {
 	if isSetDisplayValueExpr(expr) {
 		return storedSetBitmapExpr(expr)
 	}
@@ -5465,7 +5466,7 @@ func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
 		return expr, false
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCall(fn) {
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCallForBuilder(fn, builder) {
 		return expr, false
 	}
 	return DeepCopyExpr(fn.Args[1]), true
@@ -5674,11 +5675,17 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			// Keep the ordinal available until the comparison is bound.
 			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
 		case (op == "=" || op == "<>" || op == "!=") && enumPlainTextLiteral(leftItems[i]):
-			selected, found := enumComparisonCollation([]*Expr{leftItems[i], project}, subCtx)
+			// Resolve a direct display wrapper once. Both collation selection and
+			// ordinal recovery otherwise validate the same member domain.
+			comparisonProject := project
+			if raw, ok := storedMySQLSpecialTypeExprForBuilder(project, b.builder); ok && isEnumPlanType(&raw.Typ) {
+				comparisonProject = raw
+			}
+			selected, found := enumComparisonCollation([]*Expr{leftItems[i], comparisonProject}, subCtx)
 			if !found || selected.identity != types.EnumCollationGeneralCI {
 				continue
 			}
-			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
+			recovered, changed, err = enumComparisonOrdinal(comparisonProject, subCtx, b.builder)
 		default:
 			continue
 		}

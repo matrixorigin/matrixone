@@ -4702,8 +4702,8 @@ func (c *Compile) compileUnionAll(node *plan.Node, ss []*Scope, children []*Scop
 
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
 	if node.Stats.HashmapStats.Shuffle && scopesContainWindow(probeScopes, buildScopes) {
-		probeScopes = c.singleCoordinatorJoinInput(probeScopes)
-		buildScopes = c.singleCoordinatorJoinInput(buildScopes)
+		probeScopes = c.singleCoordinatorInput(probeScopes)
+		buildScopes = c.singleCoordinatorInput(buildScopes)
 		node.Stats.HashmapStats.Shuffle = false
 		node.Stats.HashmapStats.ShuffleColIdx = -1
 	}
@@ -5417,15 +5417,14 @@ func (c *Compile) compileOrder(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
+	// Keep the window on one coordinator pipeline. An already serial local
+	// input needs neither a connector nor another merge receiver.
+	ss = c.singleCoordinatorInput(ss)
 	arg := constructWindow(c.proc.Ctx, node, c.proc)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {

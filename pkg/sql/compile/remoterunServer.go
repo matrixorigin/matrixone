@@ -287,34 +287,48 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 			flow := receiver.streamLifecycle.batchFlow
 			infoToDispatchOperator.BatchCredits, infoToDispatchOperator.ByteCredits = flow.accepted()
 			infoToDispatchOperator.ReserveBatch = func(ctx context.Context, size uint64) (uint64, error) {
-				return flow.reserve(ctx, receiver.connectionCtx, size)
+				seq, err := flow.reserve(ctx, receiver.connectionCtx, size)
+				if err != nil && ctx.Err() == nil && infoToDispatchOperator.ReceiverStopped.Load() && flow.wasStoppedByReceiver() {
+					return 0, process.ErrRemoteReceiverStopped
+				}
+				return seq, err
 			}
 			infoToDispatchOperator.RollbackBatch = flow.rollback
+			infoToDispatchOperator.StopBatch = func() { flow.stop(moerr.NewQueryInterrupted(receiver.messageCtx)) }
 		}
 		receiver.colexecServer.RecordDispatchPipeline(receiver.clientSession, receiver.messageId, infoToDispatchOperator)
 
-		succeed := false
-		select {
-		case dispatchNotifyCh <- infoToDispatchOperator:
-			succeed = true
-		case <-contextDone(receiver.connectionCtx):
-			err = moerr.NewStreamClosed(receiver.getMessageContext())
-			dispatchProc.Cancel(err)
-		case <-contextDone(receiver.messageCtx):
-			err = remoteRegistrationContextError(receiver.messageCtx)
-			dispatchProc.Cancel(err)
-		case <-contextDone(dispatchProc.Ctx):
-			err = remoteRegistrationContextError(dispatchProc.Ctx)
+		connectionDone := contextDone(receiver.connectionCtx)
+		registered := false
+		for !registered {
+			select {
+			case dispatchNotifyCh <- infoToDispatchOperator:
+				registered = true
+			case <-connectionDone:
+				if infoToDispatchOperator.ReceiverStopped.Load() {
+					// The stopped receiver still has to reach the producer, even
+					// if the client has already closed its connection.
+					connectionDone = nil
+					continue
+				}
+				err = moerr.NewStreamClosed(receiver.getMessageContext())
+				dispatchProc.Cancel(err)
+				return err
+			case <-contextDone(receiver.messageCtx):
+				err = remoteRegistrationContextError(receiver.messageCtx)
+				dispatchProc.Cancel(err)
+				return err
+			case <-contextDone(dispatchProc.Ctx):
+				return remoteRegistrationContextError(dispatchProc.Ctx)
+			}
 		}
 
-		if !succeed {
-			return err
-		}
-
 		select {
 		case <-contextDone(receiver.connectionCtx):
-			err = moerr.NewStreamClosed(receiver.getMessageContext())
-			dispatchProc.Cancel(err)
+			if !infoToDispatchOperator.ReceiverStopped.Load() {
+				err = moerr.NewStreamClosed(receiver.getMessageContext())
+				dispatchProc.Cancel(err)
+			}
 		case <-contextDone(receiver.messageCtx):
 			err = remoteRegistrationContextError(receiver.messageCtx)
 			dispatchProc.Cancel(err)
@@ -322,6 +336,26 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		// there is no need to check the dispatchProc.Ctx.Done() here.
 		// because we need to receive the error from dispatchProc.DispatchNotifyCh.
 		case err = <-infoToDispatchOperator.Err:
+			if err == nil && receiver.messageCtx != nil && receiver.messageCtx.Err() != nil {
+				err = remoteRegistrationContextError(receiver.messageCtx)
+				dispatchProc.Cancel(err)
+			} else if err == nil && receiver.connectionCtx != nil && receiver.connectionCtx.Err() != nil &&
+				!infoToDispatchOperator.ReceiverStopped.Load() {
+				err = moerr.NewStreamClosed(receiver.getMessageContext())
+				dispatchProc.Cancel(err)
+			}
+		}
+		// A stop can arrive while dispatch is writing a batch. Wait for the
+		// in-flight write before returning a terminal response, and preserve a
+		// connection failure that won the race with that stop.
+		if infoToDispatchOperator.ReceiverStopped.Load() {
+			infoToDispatchOperator.Lock()
+			failed := infoToDispatchOperator.ReceiverDone
+			infoToDispatchOperator.Unlock()
+			if err == nil && failed {
+				err = moerr.NewStreamClosed(receiver.getMessageContext())
+				dispatchProc.Cancel(err)
+			}
 		}
 		return err
 

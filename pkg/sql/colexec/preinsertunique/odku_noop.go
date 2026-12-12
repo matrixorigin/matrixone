@@ -16,7 +16,7 @@ package preinsertunique
 
 import (
 	"context"
-	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -43,12 +43,14 @@ func directNoopOrdinal(c *plan.OdkuActionCtx, a *odkuActions) int32 {
 			return -1
 		}
 	}
-	for _, compared := range c.ChangeCheckColumns {
-		covered := false
-		for _, assigned := range c.UpdateColumns {
-			covered = covered || compared == assigned
+	// Only a complete comparison can leave the original in the snapshot.
+	for _, col := range c.UpdateColumns {
+		if !slices.Contains(c.ChangeCheckColumns, col) {
+			return -1
 		}
-		if !covered {
+	}
+	for _, col := range c.ChangeCheckColumns {
+		if !slices.Contains(c.UpdateColumns, col) {
 			return -1
 		}
 	}
@@ -85,13 +87,13 @@ func directNoopOrdinal(c *plan.OdkuActionCtx, a *odkuActions) int32 {
 // only an existing owner's latest source ordinal needs publication. An
 // unchanged, unregistered original remains authoritative in the frozen snapshot:
 // static keys and deferred output let later actions resolve it there again.
-func (preInsertUnique *PreInsertUnique) tryDirectNoop(proc *process.Process, owner int64) (bool, error) {
+func (preInsertUnique *PreInsertUnique) tryDirectNoop(proc *process.Process) (bool, error) {
 	a, c, rows := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions, preInsertUnique.ctr.actionRows
-	if a.noopOrdinal < 0 || rows == nil || owner < 0 || owner > int64(rows.images.RowCount()) {
+	if a.noopOrdinal < 0 {
 		return false, nil
 	}
-	image, row := rows.images, int(owner)
-	fresh := row == rows.images.RowCount()
+	image, row := rows.images, int(a.target)
+	fresh := a.target == odkuSnapshotTarget
 	if fresh {
 		image, row = a.old, 0
 	}
@@ -128,34 +130,21 @@ func (preInsertUnique *PreInsertUnique) tryDirectNoop(proc *process.Process, own
 		return true, err
 	}
 	if !fresh {
-		if err := rows.copyInto(proc, rows.images, a.incoming, int(owner), false, rows.deadImageArea, []int32{a.noopOrdinal}, preInsertUnique); err != nil {
+		if err := rows.copyInto(proc, rows.images, a.incoming, row, false, rows.deadImageArea, []int32{a.noopOrdinal}, preInsertUnique); err != nil {
 			return true, err
 		}
 	}
 	return true, preInsertUnique.finishODKUAction(proc, 0)
 }
 
-// Append the changed, first-seen originals at the start of an admitted batch.
-// A direct assignment borrows an incoming column. With immutable keys and no
-// insert claims, the snapshot identifies the target and the existing RowID
-// index detects repeats, including earlier actions in this prefix. The first
-// dependent or non-projectable action remains for ordered scalar evaluation.
-func (preInsertUnique *PreInsertUnique) appendDirectSnapshotPrefix(proc *process.Process) error {
+// Borrow the incoming and stored columns for direct assignments. Target
+// resolution remains ordered: each changed original claims its RowID before
+// the next lookup. Flush before a dependent action can read the retained row.
+func (preInsertUnique *PreInsertUnique) appendDirectSnapshots(proc *process.Process) error {
 	a, c, rows := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions, preInsertUnique.ctr.actionRows
 	source := a.source
-	if a.noopOrdinal < 0 || source.RowCount() < 2 || rows.origins.RowCount() != rows.images.RowCount() {
-		return nil
-	}
-	for i := range preInsertUnique.ctr.acceptedKeys {
-		if preInsertUnique.ctr.acceptedKeys[i].rows.Length() != 0 {
-			return nil
-		}
-	}
 	column := func(e *plan.Expr) *vector.Vector { return source.Vecs[e.GetCol().ColPos] }
 	rowID := column(c.OldColumns[c.RowIdColumn])
-	if rowID.IsNull(0) {
-		return nil
-	}
 
 	// The retained projection is in source order. Stored columns begin with
 	// the snapshot value; repeated assignments leave their last RHS visible.
@@ -188,84 +177,51 @@ func (preInsertUnique *PreInsertUnique) appendDirectSnapshotPrefix(proc *process
 		return nil
 	}
 
-	owner := rows.images.RowCount()
-	ordinals, pk := column(c.SourceOrdinal), column(c.OldColumns[c.PkColumn])
-	last := preInsertUnique.ctr.lastOrdinal
-	limit := min(uint64(source.RowCount()), (math.MaxUint64-a.logicalAffected)/2)
-	count := 0
-prefix:
-	for ; count < int(limit); count++ {
-		if err := context.Cause(proc.Ctx); err != nil {
-			return err
-		}
-		ord := odkuSourceOrdinalAt(ordinals, count)
-		if ord <= last || rowID.IsNull(uint64(count)) {
-			break
-		}
-		var prior *vector.Vector
-		for _, key := range c.Constraints {
-			if key.TargetEligible && !column(key.PriorTarget).IsNull(uint64(count)) {
-				prior = column(key.PriorTarget)
-				break
-			}
-		}
-		if prior == nil || !sameODKUKey(prior, count, pk, count) {
-			break
-		}
+	start := a.sourceRow
+	flush := func() error {
+		return preInsertUnique.appendODKURun(proc, start, a.sourceRow-start, true)
+	}
+	for a.target == odkuSnapshotTarget {
+		row := a.sourceRow
 		changed := false
 		for _, col := range c.ChangeCheckColumns {
-			equal, known := odkueval.UpdateValuesEqualAt(column(c.OldColumns[col]), count, image.Vecs[c.InputColumns[col]], count)
+			equal, known := odkueval.UpdateValuesEqualAt(column(c.OldColumns[col]), row, image.Vecs[c.InputColumns[col]], row)
 			if !known {
-				break prefix
+				return flush() // The scalar evaluator owns this action.
 			}
 			if !equal {
 				changed = true
 				break
 			}
 		}
-		if !changed {
+		if err := odkueval.EvaluateDirectNotNullChecksAt(a.updateChecks, image, c.InputColumns, row, proc); err != nil {
+			return err
+		}
+		var weight uint64
+		if changed {
+			owner := rows.images.RowCount() + row - start
+			if err := preInsertUnique.claimODKUOrigin(proc, rowID, row, int64(owner)); err != nil {
+				return err
+			}
+			weight = 2
+		} else {
+			// The unchanged row remains authoritative in the snapshot.
+			if err := flush(); err != nil {
+				return err
+			}
+			start = row + 1
+		}
+		if err := preInsertUnique.finishODKUAction(proc, weight); err != nil {
+			return err
+		}
+		a.sourceRow++
+		a.targetReady = false
+		if a.sourceRow == source.RowCount() {
 			break
 		}
-		_, found, err := preInsertUnique.lookupODKUOrigin(proc, rowID, count)
-		if err != nil {
-			return err
-		}
-		if found {
-			break
-		}
-		if err := odkueval.EvaluateDirectNotNullChecksAt(a.updateChecks, image, c.InputColumns, count, proc); err != nil {
-			break
-		}
-		if err := preInsertUnique.claimODKUOrigin(proc, rowID, count, int64(owner+count)); err != nil {
-			return err
-		}
-		last = ord
-	}
-	if count == 0 {
-		return nil
-	}
-	for i, dst := range rows.origins.Vecs {
-		if err := context.Cause(proc.Ctx); err != nil {
-			return err
-		}
-		if err := dst.UnionBatch(column(c.OldColumns[i]), 0, count, nil, proc.Mp()); err != nil {
+		if err := preInsertUnique.prepareODKUTarget(proc); err != nil {
 			return err
 		}
 	}
-	for i, dst := range rows.images.Vecs {
-		if err := context.Cause(proc.Ctx); err != nil {
-			return err
-		}
-		if err := dst.UnionBatch(image.Vecs[i], 0, count, nil, proc.Mp()); err != nil {
-			return err
-		}
-	}
-	if err := preInsertUnique.markODKUWrites(proc, owner, count); err != nil {
-		return err
-	}
-	rows.origins.AddRowCount(count)
-	rows.images.AddRowCount(count)
-	preInsertUnique.ctr.lastOrdinal, a.sourceRow = last, count
-	a.logicalAffected += 2 * uint64(count)
-	return nil
+	return flush()
 }
