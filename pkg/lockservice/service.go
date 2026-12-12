@@ -75,6 +75,7 @@ type service struct {
 	deadlockDetector      *detector
 	events                *waiterEvents
 	unknownCommitResolver *unknownCommitResolver
+	deferredUnlock        deferredUnlockController
 	externalTxns          externalTxnLiveness
 	clock                 clock.Clock
 	stopper               *stopper.Stopper
@@ -431,6 +432,7 @@ func NewLockService(
 		logger:               getLogger(cfg.ServiceID),
 	}
 	s.lifecycle.ctx, s.lifecycle.cancel = context.WithCancel(context.Background())
+	s.option.serverOpts = append(s.option.serverOpts, cfg.ServerOptions...)
 
 	for _, opt := range opts {
 		opt(s)
@@ -2011,6 +2013,7 @@ func (s *service) Close() error {
 		s.events.close()
 		s.activeTxnHolder.close()
 		s.externalTxns.clear()
+		s.deferredUnlock.clear()
 		if s.unknownCommitResolver != nil {
 			// The resolver task is joined and callback admission is sealed. Drain
 			// every remaining reservation by transferring invocation out of service

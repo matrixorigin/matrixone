@@ -35,10 +35,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/publication"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -207,13 +209,21 @@ var (
 	}
 )
 
+// Bound only the wait for remote lock cleanup. The lock service retains locks
+// until their owners acknowledge the already-decided transaction outcome.
+const publicationTxnUnlockWait = time.Second
+
 func doCreatePublication(ctx context.Context, ses *Session, cp *tree.CreatePublication) (err error) {
 	start := time.Now()
 	defer func() {
 		v2.CreatePubHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{
+		forcePessimisticRC: true,
+		internalExecution:  true,
+		txnUnlockWait:      publicationTxnUnlockWait,
+	})
 	defer bh.Close()
 
 	tenantInfo := ses.GetTenantInfo()
@@ -409,6 +419,9 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 	}
 
+	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
+		return err
+	}
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
 		if cp.IfNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
 			return nil
@@ -477,6 +490,99 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	return
 }
 
+// Keep the recipient and physical source locks first. The shared admission
+// lock is held by the background transaction through the catalog write.
+func lockPublicationSchemaEvolution(ctx context.Context, bh BackgroundExec) error {
+	locker, ok := bh.(catalogLockBackgroundExec)
+	if !ok {
+		return moerr.NewInternalError(ctx, "publication admission requires a native background executor")
+	}
+	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	bh.ClearExecResultSet()
+	defer bh.ClearExecResultSet()
+	err := locker.execWithProcessHook(systemCtx, catalog.SchemaEvolutionAdmissionSQL, func(ctx context.Context, proc *process.Process) error {
+		// Cluster restore can already hold a covering mo_tables lock. Reuse
+		// that protection without widening a normal publication's request.
+		eng := proc.GetSessionInfo().StorageEngine
+		db, err := eng.Database(ctx, catalog.MO_CATALOG, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(ctx, catalog.MO_TABLES, nil)
+		if err != nil {
+			return err
+		}
+		keys, err := cloneCatalogLockBatch(proc, catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS)
+		if err != nil {
+			return err
+		}
+		defer keys.Vecs[0].Free(proc.Mp())
+		if err := lockop.LockSharedRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
+			keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account); err != nil {
+			return err
+		}
+		if barrier, ok := eng.(engine.LogtailReadBarrier); ok {
+			frontier, err := barrier.AcquireLogtailReadBarrier(ctx)
+			if err != nil {
+				return err
+			}
+			if ws := proc.GetTxnOperator().GetWorkspace(); ws != nil {
+				if err := ws.AdvanceSnapshot(ctx, frontier); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	if !execResultArrayHasData(results) {
+		return moerr.NewInternalError(ctx, "schema evolution admission row is missing")
+	}
+	return nil
+}
+
+// lockAndRevalidatePublicationForAlter locks the target mo_pubs row and
+// re-reads it after the schema-evolution admission wait (which can advance the
+// RC snapshot). A concurrent DROP or ALTER during the wait must not leave
+// orphaned mo_subs grants or overwrite newer publication fields.
+func lockAndRevalidatePublicationForAlter(ctx context.Context, bh BackgroundExec, expected *pubsub.PubInfo) error {
+	accountId, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	lockSQL := fmt.Sprintf(
+		"select pub_name from mo_catalog.mo_pubs where account_id = %d and pub_name = '%s' for update",
+		accountId, sanitizeSQLInput(expected.PubName),
+	)
+	bh.ClearExecResultSet()
+	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), lockSQL); err != nil {
+		return err
+	}
+	bh.ClearExecResultSet()
+
+	current, err := getPubInfo(ctx, bh, expected.PubName)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return moerr.NewInternalErrorf(ctx, "publication '%s' does not exist", expected.PubName)
+	}
+	if current.DbName != expected.DbName ||
+		current.DbId != expected.DbId ||
+		current.TablesStr != expected.TablesStr ||
+		current.SubAccountsStr != expected.SubAccountsStr ||
+		current.Comment != expected.Comment {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	return nil
+}
+
 func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublication) (err error) {
 	start := time.Now()
 	defer func() {
@@ -488,7 +594,11 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		dbType          string
 		sql             string
 	)
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{
+		forcePessimisticRC: true,
+		internalExecution:  true,
+		txnUnlockWait:      publicationTxnUnlockWait,
+	})
 	defer bh.Close()
 
 	tenantInfo := ses.GetTenantInfo()
@@ -706,6 +816,14 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	}
 
+	// ALTER also writes the source fields when it inherits them from the
+	// previous publication, so it uses the same admission lock as CREATE.
+	if err = lockPublicationSchemaEvolution(databaseCtx, bh); err != nil {
+		return err
+	}
+	if err = lockAndRevalidatePublicationForAlter(ctx, bh, pub); err != nil {
+		return err
+	}
 	if sql, err = getSqlForUpdatePubInfo(ctx, string(ap.Name), accountNamesStr, comment, dbName, dbId, tablesStr, false); err != nil {
 		return
 	}

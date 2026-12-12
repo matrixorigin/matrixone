@@ -26,10 +26,14 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
@@ -268,10 +272,11 @@ var (
 )
 
 type mysqlTaskStorage struct {
+	rt runtime.Runtime
 	db *sql.DB
 }
 
-func newMysqlTaskStorage(dsn string) (TaskStorage, error) {
+func newMysqlTaskStorage(rt runtime.Runtime, dsn string) (TaskStorage, error) {
 	config, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, err
@@ -288,9 +293,7 @@ func newMysqlTaskStorage(dsn string) (TaskStorage, error) {
 	db.SetMaxOpenConns(5)
 	db.SetMaxIdleConns(3)
 
-	return &mysqlTaskStorage{
-		db: db,
-	}, nil
+	return &mysqlTaskStorage{rt: rt, db: db}, nil
 }
 
 func (m *mysqlTaskStorage) Close() error {
@@ -1867,43 +1870,131 @@ func (m *mysqlTaskStorage) ValidateDaemonTask(
 	return found == 1, nil
 }
 
-func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (n int, err error) {
+// CDCTaskWriter writes the coverage row in the task registration transaction.
+type CDCTaskWriter func(context.Context, executor.TxnExecutor) (int, error)
+
+// Keep the registration budget aligned with the task storage driver read timeout.
+const cdcRegistrationTimeout = 15 * time.Second
+
+func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, write CDCTaskWriter) (int, error) {
 	if taskFrameworkDisabled() {
 		return 0, nil
 	}
+	if write == nil {
+		return 0, moerr.NewInternalError(ctx, "CDC task registration requires a coverage writer")
+	}
+	if m.rt == nil {
+		return 0, moerr.NewInternalError(ctx, "internal SQL executor is unavailable for CDC task registration")
+	}
+	internal, _ := m.rt.GetGlobalVariables(runtime.InternalSQLExecutor)
+	sqlExec, ok := internal.(executor.SQLExecutor)
+	if !ok || sqlExec == nil {
+		return 0, moerr.NewInternalError(ctx, "internal SQL executor is unavailable for CDC task registration")
+	}
 
-	tx, err := m.db.BeginTx(ctx, nil)
+	ctx, cancel := context.WithTimeout(ctx, cdcRegistrationTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	insert, err := cdcDaemonTaskInsertSQL(dt)
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		if e := tx.Rollback(); e != nil && !errors.Is(e, sql.ErrTxDone) && err != nil {
-			err = errors.Join(err, e)
-		}
-	}()
+	var registered int
+	// The lock, coverage row and daemon row belong to one transaction. An
+	// optimistic transaction would skip the locking read; RC lets a waiter
+	// see writes committed by the previous owner.
+	err = sqlExec.ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+		// ExecTxn handles returned errors. Roll back the CDC-owned transaction
+		// if the callback unwinds before returning to ExecTxn.
+		returned := false
+		defer func() {
+			if !returned {
+				if err := tx.Txn().Rollback(ctx); err != nil {
+					logutil.Error("rollback CDC registration during panic", zap.Error(err))
+				}
+			}
+		}()
+		count, err := writeCDCTaskRegistration(ctx, tx, insert, write)
+		registered = count
+		returned = true
+		return err
+	}, executor.Options{}.WithAccountID(catalog.System_Account).WithDatabase(catalog.MOTaskDB).
+		WithTimeZone(time.UTC).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC).
+		WithLockWaitTimeout(cdcRegistrationTimeout).WithBoundedTxnUnlock(cdcRegistrationTimeout))
+	if err != nil {
+		return 0, err
+	}
+	return registered, nil
+}
 
-	//run callback in same transaction
-	var cdcTaskRowsAffected int
-	if callback != nil {
-		cdcTaskRowsAffected, err = callback(ctx, tx)
-		if err != nil {
+type logtailBarrierTxnExecutor interface {
+	AdvanceSnapshotToLogtailBarrier(ctx context.Context) error
+}
+
+func writeCDCTaskRegistration(ctx context.Context, tx executor.TxnExecutor, insert string, write CDCTaskWriter) (int, error) {
+	if err := lockCDCSchemaEvolution(ctx, tx); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if barrierTx, ok := tx.(logtailBarrierTxnExecutor); ok {
+		if err := barrierTx.AdvanceSnapshotToLogtailBarrier(ctx); err != nil {
 			return 0, err
 		}
 	}
-
-	daemonTaskRowsAffected, err := m.RunAddDaemonTask(ctx, tx, dt)
+	covered, err := write(ctx, tx)
 	if err != nil {
 		return 0, err
 	}
+	result, err := tx.Exec(insert, executor.StatementOption{})
+	if err != nil {
+		return 0, err
+	}
+	defer result.Close()
+	registered := int(result.AffectedRows)
+	if covered != registered {
+		return 0, moerr.NewInternalError(ctx, "add cdc task status failed.")
+	}
+	return registered, ctx.Err()
+}
 
-	if daemonTaskRowsAffected != int(cdcTaskRowsAffected) {
-		err = moerr.NewInternalError(ctx, "add cdc task status failed.")
-		return 0, err
+func lockCDCSchemaEvolution(ctx context.Context, tx executor.TxnExecutor) error {
+	result, err := tx.Exec(catalog.SchemaEvolutionAdmissionSQL+" for share", executor.StatementOption{})
+	if err != nil {
+		return err
 	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
+	defer result.Close()
+	for _, rows := range result.Batches {
+		if rows.RowCount() != 0 {
+			return nil
+		}
 	}
-	return daemonTaskRowsAffected, nil
+	return moerr.NewInternalError(ctx, "schema evolution admission row is missing")
+}
+
+// The internal executor accepts SQL text. Hex literals preserve the original
+// bytes without relying on the session's string escaping rules.
+func cdcDaemonTaskInsertSQL(t task.DaemonTask) (string, error) {
+	options, err := json.Marshal(t.Metadata.Options)
+	if err != nil {
+		return "", err
+	}
+	details, err := t.Details.Marshal()
+	if err != nil {
+		return "", err
+	}
+	const timestampFormat = "2006-01-02 15:04:05.999999"
+	metadataContext := "NULL"
+	if t.Metadata.Context != nil {
+		metadataContext = fmt.Sprintf("X'%x'", t.Metadata.Context)
+	}
+	return fmt.Sprintf(insertDaemonTask+"(X'%x', %d, %s, X'%x', %d, X'%x', X'%x', %d, '%s', '%s', X'%x')",
+		t.Metadata.ID, t.Metadata.Executor, metadataContext, options, t.Details.AccountID,
+		t.Details.Account, t.TaskType.String(), t.TaskStatus, t.CreateAt.UTC().Format(timestampFormat),
+		t.UpdateAt.UTC().Format(timestampFormat), details), nil
 }
 
 func (m *mysqlTaskStorage) UpdateCDCTask(

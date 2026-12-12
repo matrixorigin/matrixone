@@ -856,10 +856,6 @@ type UriInfo struct {
 	Reserved      string `json:"reserved"`
 }
 
-func (info *UriInfo) GetEncodedPassword() (string, error) {
-	return AesCFBEncode([]byte(info.Password))
-}
-
 func (info *UriInfo) String() string {
 	return fmt.Sprintf("%s%s:%s@%s:%d", CDCSourceUriPrefix, info.User, "******", info.Ip, info.Port)
 }

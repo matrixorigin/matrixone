@@ -401,7 +401,7 @@ func (s *taskService) QueryDaemonTask(ctx context.Context, conds ...Condition) (
 	return s.store.QueryDaemonTask(ctx, conds...)
 }
 
-func (s *taskService) AddCDCTask(ctx context.Context, metadata task.TaskMetadata, details *task.Details, callback func(context.Context, SqlExecutor) (int, error)) (int, error) {
+func (s *taskService) AddCDCTask(ctx context.Context, metadata task.TaskMetadata, details *task.Details, callback CDCTaskWriter) (int, error) {
 	taskType, err := daemonTaskType(ctx, details)
 	if err != nil {
 		return 0, err

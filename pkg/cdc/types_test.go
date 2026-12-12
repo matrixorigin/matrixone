@@ -725,54 +725,6 @@ func TestPatternTuples_String(t *testing.T) {
 	}
 }
 
-func TestUriInfo_GetEncodedPassword(t *testing.T) {
-	AesKey = "test-aes-key-not-use-it-in-cloud"
-	defer func() { AesKey = "" }()
-
-	type fields struct {
-		SinkTyp       string
-		User          string
-		Password      string
-		Ip            string
-		Port          int
-		PasswordStart int
-		PasswordEnd   int
-		Reserved      string
-	}
-	tests := []struct {
-		name    string
-		fields  fields
-		want    string
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			fields:  fields{Password: "password"},
-			want:    "6b66312c27142b570457556a5b11050bb2105255b3d96050",
-			wantErr: assert.NoError,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			info := &UriInfo{
-				SinkTyp:       tt.fields.SinkTyp,
-				User:          tt.fields.User,
-				Password:      tt.fields.Password,
-				Ip:            tt.fields.Ip,
-				Port:          tt.fields.Port,
-				PasswordStart: tt.fields.PasswordStart,
-				PasswordEnd:   tt.fields.PasswordEnd,
-				Reserved:      tt.fields.Reserved,
-			}
-			_, err := info.GetEncodedPassword()
-			if !tt.wantErr(t, err, "GetEncodedPassword()") {
-				return
-			}
-			// TODO assert equal
-			//assert.Equalf(t, tt.want, got, "GetEncodedPassword()")
-		})
-	}
-}
-
 func TestUriInfo_String(t *testing.T) {
 	type fields struct {
 		SinkTyp       string

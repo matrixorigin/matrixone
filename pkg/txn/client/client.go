@@ -635,6 +635,18 @@ func (client *txnClient) doCreateTxn(
 		op.mu.txn.Isolation = txn.TxnIsolation_SI
 		op.opts.options = op.opts.options.WithReadOnly()
 	}
+	if op.opts.unlockWait > 0 && op.needUnlockLocked() {
+		waitCtx, cancelOnClose := client.withCloseContext(ctx)
+		op.reset.boundedUnlock, err = lockservice.AcquireBoundedUnlock(waitCtx, op.lockService)
+		cancelOnClose()
+		if err != nil {
+			if client.isClosed() {
+				err = moerr.NewClientClosedNoCtx()
+			}
+			op.closeUnadmitted(err)
+			return nil, err
+		}
+	}
 	var admittedSnapshot timestamp.Timestamp
 	if admission != nil || authorization != nil {
 		capability := admission
