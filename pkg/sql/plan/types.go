@@ -406,7 +406,10 @@ type QueryBuilder struct {
 	graphScans map[*tree.TableName]struct{}
 	// graphNames holds the binding names of the GRAPH_TABLE factors written
 	// without an alias, assigned per FROM clause.
-	graphNames        map[*tree.AliasedTableExpr]string
+	graphNames map[*tree.AliasedTableExpr]string
+	// graphHeadings preserves the exported names of rewritten subquery
+	// projections without adding aliases to their local SQL scope.
+	graphHeadings     map[*tree.SelectExpr]graphSelectHeading
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// mixedDomainCoalesce is set when the statement binds a binary-typed
@@ -1166,6 +1169,10 @@ type BindContext struct {
 	projectColByAst map[string]int32
 
 	projectByAst []SelectField
+	// graphOutputColumns keeps the natural name of a rewritten projection
+	// by position after star expansion. An empty entry denotes an expression
+	// that was anonymous before it was rewritten to a slot.
+	graphOutputColumns map[int32]string
 	// sampledProjectFields means the visible fields came from a grouping
 	// branch whose SAMPLE executor can rearrange the physical slots.
 	sampledProjectFields bool

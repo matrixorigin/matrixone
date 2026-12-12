@@ -41,7 +41,8 @@ type graphExprPlan struct {
 	deferPredicate []bool
 
 	alias       string // the derived table the outer query reads
-	matchNumber bool   // COLUMNS reads MATCHNUM()
+	matchNumber string // generated column if COLUMNS reads MATCHNUM()
+	placeholder string // generated column if no property is read
 	slots       []graphSlot
 	slotIndex   map[graphSlotKey]int
 	slotNames   map[string]bool
@@ -61,10 +62,6 @@ type graphSlotKey struct {
 	kind               graphSlotKind
 	variable, property string
 }
-
-// graphMatchNumberColumn names the match number. Like a slot name it cannot
-// be written as an unquoted identifier.
-const graphMatchNumberColumn = "matchnum()"
 
 // graphSlot is one per-match value a branch projects for the outer query.
 type graphSlot struct {
@@ -104,9 +101,9 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 	}
 
 	// The probe leaves references unresolved: it rejects unsupported
-	// constructs by name and finds aggregates, subqueries and the table names
-	// subqueries declare.
-	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{}}
+	// constructs by name and records names that generated tables and columns
+	// must avoid when binding subqueries.
+	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{}, reserved: make(map[string]bool)}
 	plan.deferPredicate = make([]bool, len(predicates))
 	for i, e := range predicates {
 		if e == nil {
@@ -125,7 +122,6 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 			return err
 		}
 	}
-	plan.matchNumber = probe.sawMatchNumber
 	plan.deferred = plan.deferred || probe.sawAggregate || probe.sawWindow || probe.sawSubquery || probe.sawMatchNumber
 	if !plan.deferred {
 		return nil
@@ -137,7 +133,10 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 		plan.alias = "graph_table_" + strconv.Itoa(i)
 	}
 	plan.slotIndex = make(map[graphSlotKey]int)
-	plan.slotNames = make(map[string]bool)
+	plan.slotNames = probe.reserved
+	if probe.sawMatchNumber {
+		plan.matchNumber = plan.uniqueName("matchnum()")
+	}
 	for i, e := range predicates {
 		if !plan.deferPredicate[i] {
 			continue
@@ -160,6 +159,9 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 			return err
 		}
 		plan.columns = append(plan.columns, tree.SelectExpr{Expr: expr, As: graphOutputAlias(col, plan.names[i])})
+	}
+	if len(plan.slots) == 0 {
+		plan.placeholder = plan.uniqueName("graph_match")
 	}
 	return nil
 }
@@ -253,7 +255,7 @@ func (v graphSlotValues) propertyExists(variable, property string) (tree.Expr, e
 }
 
 func (v graphSlotValues) matchNumber() (tree.Expr, error) {
-	return graphColumn(v.plan.alias, graphMatchNumberColumn), nil
+	return graphColumn(v.plan.alias, v.plan.matchNumber), nil
 }
 
 func (plan *graphExprPlan) slot(key graphSlotKey) tree.Expr {
@@ -266,14 +268,16 @@ func (plan *graphExprPlan) slot(key graphSlotKey) tree.Expr {
 	return graphColumn(plan.alias, plan.slots[i].name)
 }
 
-// slotName names a slot after the expression it stands for. The dot and the
-// parentheses keep the name out of reach of an unqualified column name in a
-// subquery, which could otherwise bind to the slot instead of failing.
+// Name the slot after its expression when that name is available.
 func (plan *graphExprPlan) slotName(key graphSlotKey) string {
 	base := key.variable + "." + key.property
 	if key.kind == graphSlotExists {
 		base = "property_exists(" + key.variable + ", " + key.property + ")"
 	}
+	return plan.uniqueName(base)
+}
+
+func (plan *graphExprPlan) uniqueName(base string) string {
 	name := base
 	for i := 1; plan.slotNames[name]; i++ {
 		name = base + "_" + strconv.Itoa(i)
@@ -314,7 +318,7 @@ func (plan *graphExprPlan) branchColumns(ctx context.Context, scope graphScope, 
 	}
 	if len(out) == 0 {
 		// The outer query reads no property, e.g. COLUMNS (count(*) AS n).
-		out = append(out, tree.SelectExpr{Expr: tree.NewNumVal(int64(1), "1", false, tree.P_int64), As: tree.NewCStr("graph_match", 1)})
+		out = append(out, tree.SelectExpr{Expr: tree.NewNumVal(int64(1), "1", false, tree.P_int64), As: tree.NewCStr(plan.placeholder, 1)})
 	}
 	return out, nil
 }
@@ -332,14 +336,14 @@ func (plan *graphExprPlan) outer(union tree.SelectStatement) *tree.SelectClause 
 	if plan.filter != nil {
 		filtered.Where = &tree.Where{Type: tree.AstWhere, Expr: plan.filter}
 	}
-	if !plan.matchNumber {
+	if plan.matchNumber == "" {
 		filtered.Exprs = plan.columns
 		return filtered
 	}
 	for _, slot := range plan.slots {
 		filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphColumn(plan.alias, slot.name), As: tree.NewCStr(slot.name, 1)})
 	}
-	filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphRowNumber(), As: tree.NewCStr(graphMatchNumberColumn, 1)})
+	filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphRowNumber(), As: tree.NewCStr(plan.matchNumber, 1)})
 	return &tree.SelectClause{From: from(filtered), Exprs: plan.columns}
 }
 

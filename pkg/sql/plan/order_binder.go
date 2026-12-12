@@ -170,7 +170,7 @@ func resolveOrderOutputName(sysCtx context.Context, ctx *BindContext, name strin
 		if isDirectOrderColumn(alias.astExpr) {
 			for i := range ctx.projectByAst {
 				field := &ctx.projectByAst[i]
-				if field.aliasName != "" || !isNaturalOrderOutput(field.ast, name) {
+				if !ctx.isNaturalOrderOutput(field, name) {
 					continue
 				}
 				same, keyErr := sameOrderProject(sysCtx, ctx, alias.idx, field.pos)
@@ -188,7 +188,7 @@ func resolveOrderOutputName(sysCtx context.Context, ctx *BindContext, name strin
 	var first *SelectField
 	for i := range ctx.projectByAst {
 		field := &ctx.projectByAst[i]
-		if field.aliasName != "" || !isNaturalOrderOutput(field.ast, name) {
+		if !ctx.isNaturalOrderOutput(field, name) {
 			continue
 		}
 		if first == nil {
@@ -214,9 +214,16 @@ func isDirectOrderColumn(astExpr tree.Expr) bool {
 	return ok && !name.Star
 }
 
-func isNaturalOrderOutput(astExpr tree.Expr, name string) bool {
-	column, ok := unwrapParenExpr(astExpr).(*tree.UnresolvedName)
-	return ok && !column.Star && column.ColName() == name
+func (ctx *BindContext) isNaturalOrderOutput(field *SelectField, name string) bool {
+	if field.aliasName != "" {
+		return false
+	}
+	column, ok := unwrapParenExpr(field.ast).(*tree.UnresolvedName)
+	if !ok || column.Star {
+		return false
+	}
+	natural, ok := ctx.naturalColumnName(field.pos, column)
+	return ok && natural == name
 }
 
 func sameOrderProject(sysCtx context.Context, ctx *BindContext, left, right int32) (bool, error) {

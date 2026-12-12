@@ -18,6 +18,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+type graphSelectHeading struct {
+	name       string
+	provenance headingProvenance
+	columnName string
+}
+
 // subquery rewrites correlated graph references inside a SELECT statement.
 func (r *graphExprRewriter) subquery(s tree.SelectStatement) error {
 	switch v := s.(type) {
@@ -102,15 +108,40 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 			}
 		}
 	}
+	slots, replacingSlots := r.values.(graphSlotValues)
 	for i := range c.Exprs {
-		if _, star := c.Exprs[i].Expr.(tree.UnqualifiedStar); star {
+		item := &c.Exprs[i]
+		if isGraphStar(item.Expr) {
 			continue
 		}
-		rewritten, err := r.expr(c.Exprs[i].Expr)
+		// A derived table or UNION exposes this heading to its consumers.
+		// Save it before rewriting in place, so SELECT a.id still exports id
+		// even when it becomes a reference to the slot named "a.id".
+		implicit := replacingSlots && (item.As == nil || item.As.Empty())
+		var heading graphSelectHeading
+		if implicit {
+			heading.name, heading.provenance = implicitSelectHeading(item.Expr)
+			// Capture the source name before a.id becomes graph_table.`a.id`.
+			// HAVING also recognizes columns wrapped in unary plus. ORDER BY
+			// applies its own, narrower direct-column rule when resolving names.
+			if column, ok := havingDirectColumnExpr(item.Expr); ok {
+				heading.columnName = column.ColName()
+			}
+		}
+		rewritten, err := r.expr(item.Expr)
 		if err != nil {
 			return err
 		}
-		c.Exprs[i].Expr = rewritten
+		item.Expr = rewritten
+		if implicit {
+			if after, _ := implicitSelectHeading(rewritten); after != heading.name {
+				builder := slots.planner.builder
+				if builder.graphHeadings == nil {
+					builder.graphHeadings = make(map[*tree.SelectExpr]graphSelectHeading)
+				}
+				builder.graphHeadings[item] = heading
+			}
+		}
 	}
 	for _, w := range []*tree.Where{c.Where, c.Having} {
 		if w == nil {

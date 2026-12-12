@@ -5617,6 +5617,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		ctx.projectSemanticKeys = make([]string, resultLen)
 		first := subCtxList[0]
 		ctx.sampledProjectFields = first.sampleFunc.hasSampleFunc || first.sampledProjectFields
+		ctx.graphOutputColumns = first.graphOutputColumns
 		for _, field := range first.projectByAst {
 			if field.pos < 0 || int(field.pos) >= resultLen {
 				continue
@@ -13046,6 +13047,15 @@ func appendSelectListWithGroupingOrder(
 			})
 		}
 
+		// Export the heading separately from the natural column name used by
+		// ORDER BY and HAVING. Neither belongs in the explicit alias map.
+		if heading, ok := builder.graphHeadings[&exprs[exprIdx]]; ok {
+			ctx.setHeading(selectStart, heading.name, heading.provenance)
+			if ctx.graphOutputColumns == nil {
+				ctx.graphOutputColumns = make(map[int32]string)
+			}
+			ctx.graphOutputColumns[int32(selectStart)] = heading.columnName
+		}
 		if groupingOrderHiddenCount > 0 && !generatedOrderExpr && selectExpr.As != nil && !selectExpr.As.Empty() {
 			if len(selectList)-selectStart != 1 {
 				return nil, moerr.NewInternalError(builder.GetContext(), "aliased select expression did not produce exactly one column")

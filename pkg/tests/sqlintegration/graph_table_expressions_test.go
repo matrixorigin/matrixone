@@ -98,6 +98,11 @@ func TestGraphTableScalarExpressions(t *testing.T) {
 			columnNames(bankGraph("(a)-[t is transfer]->(b)", items)))
 
 		runGraphOracleCases(t, ctx, conn, []graphOracleCase{
+			{"time units in predicates and projections",
+				bankGraph("(a where timestampdiff(day, date '2024-02-28', date '2024-03-01') = a.id)",
+					"extract(year from date '2024-02-28') as yr, date_add(date '2024-02-28', interval a.id day) as d"),
+				"select 2024, date_add(date '2024-02-28', interval id day) from acct where id = 2",
+				nil, []string{"2024|2024-03-01"}},
 			{"functions, IN and BETWEEN in element predicates",
 				bankGraph("(a is account where upper(a.name) in ('A', 'D'))-[t is transfer where t.amount between 15 and 45]->(b)",
 					"concat(a.name, '>', b.name) as hop, t.amount * 2 + 1 as x, cast(t.amount as char) as s"),
@@ -186,6 +191,35 @@ func TestGraphTableSubqueries(t *testing.T) {
 		defer done()
 
 		runGraphOracleCases(t, ctx, conn, []graphOracleCase{
+			{"an implicit derived column shadows the outer id",
+				"select o.id, (select sum(n) from graph_table(bank match (a) columns ((select id from (select a.id) t) as n)) g) from acct o where o.id <= 2",
+				"select o.id, (select sum(id) from acct) from acct o where o.id <= 2",
+				nil, []string{"1|21", "2|21"}},
+			{"ORDER BY and HAVING resolve a directly projected graph property like an explicit alias",
+				bankGraph("(a where a.id <= 2)", "(select a.id order by id) as sorted_id, (select a.id group by a.id having id = 2) as matching_id"),
+				bankGraph("(a where a.id <= 2)", "(select a.id as id order by id) as sorted_id, (select a.id as id group by a.id having id = 2) as matching_id"),
+				nil, []string{"1|NULL", "2|2"}},
+			{"parentheses in ORDER BY and unary plus in HAVING preserve the direct column",
+				bankGraph("(a where a.id <= 2)", "(select (a.id) order by id) as sorted_id, (select +a.id group by a.id having id = 2) as matching_id"),
+				"select id, case when id = 2 then id end from acct where id <= 2",
+				nil, []string{"1|NULL", "2|2"}},
+			{"a set operation orders by the implicit name of a correlated property",
+				bankGraph("(a where a.id <= 2)", "(select a.id union all select 0 order by id desc limit 1) as hi"),
+				"select id from acct where id <= 2",
+				nil, []string{"1", "2"}},
+			{"a derived column keeps its implicit expression heading",
+				bankGraph("(a where a.id <= 2)", "(select f.`a.id + 1` from (select a.id + 1) f) as n"),
+				"select id + 1 from acct where id <= 2",
+				nil, []string{"2", "3"}},
+			{"HAVING sees the projected column even when an anonymous expression has the same heading",
+				bankGraph("(a where a.id <= 2) where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)", "a.id"),
+				"select a.id from acct a where a.id <= 2 and exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)",
+				nil, []string{"1", "2"}},
+			{"an outer column has the same name as the generated placeholder",
+				"select f.graph_match, (select count(*) from graph_table(bank match (a) where (select graph_match) = 2 columns (1 as dummy)) g) " +
+					"from (select id as graph_match from acct where id <= 2) f",
+				"select f.id, (select count(*) from acct where f.id = 2) from acct f where f.id <= 2",
+				nil, []string{"1|0", "2|6"}},
 			{"uncorrelated IN in the graph predicate",
 				bankGraph("(a)-[t is transfer]->(b) where b.name in (select name from acct where id <= 2)", "t.amount"),
 				"select t.amount " + bankJoin + " where b.name in (select name from acct where id <= 2)",
@@ -284,6 +318,16 @@ func TestGraphTableExpressionRejections(t *testing.T) {
 			// An unqualified name in a subquery belongs to the subquery; it must
 			// not bind to the value the branches project for a.name.
 			{bankGraph("(a)-[t is transfer]->(b) where exists (select 1 from xfer x where a_name = 'A')", "a.name"), "a_name"},
+			{bankGraph("(a)", "(select graph_match) as x"), "graph_match"},
+			{bankGraph("(a)", "(select sum(n) from graph_table(bank match (b) columns ((select graph_match) as n)) i) as x"), "graph_match"},
+			{bankGraph("(a)", "a.id, (select `a.id`) as x"), "a.id"},
+			{bankGraph("(a)", "matchnum() as m, (select `matchnum()`) as x"), "matchnum()"},
+			// An expression does not export its input name, and an explicit
+			// alias replaces a direct projection's natural output name.
+			{bankGraph("(a)", "(select a.id + 1 order by id) as x"), "column id does not exist"},
+			{bankGraph("(a)", "(select a.id as renamed order by id) as x"), "column id does not exist"},
+			{bankGraph("(a) where exists (select a.id, t.n as id from (select 2 as n) t order by id)", "a.name"), "Column 'id' in order clause is ambiguous"},
+			{bankGraph("(a) where exists (select a.id, t.id from (select 2 as id) t having id = 2)", "a.name"), "Column 'id' in having clause is ambiguous"},
 		} {
 			err := graphQueryError(ctx, conn, tc.query)
 			require.Error(t, err, tc.query)
