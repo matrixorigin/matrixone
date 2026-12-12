@@ -1169,6 +1169,10 @@ type BindContext struct {
 	projectColByAst map[string]int32
 
 	projectByAst []SelectField
+	// graphOutputColumns keeps the natural name of a rewritten projection
+	// by position after star expansion. An empty entry denotes an expression
+	// that was anonymous before it was rewritten to a slot.
+	graphOutputColumns map[int32]string
 	// sampledProjectFields means the visible fields came from a grouping
 	// branch whose SAMPLE executor can rearrange the physical slots.
 	sampledProjectFields bool

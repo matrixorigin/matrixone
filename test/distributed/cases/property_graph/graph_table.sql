@@ -46,6 +46,15 @@ select * from graph_table(org_graph match (a where a.id <= 2) columns (
     (select a.id union all select 0 order by id desc limit 1) as hi,
     (select f.`a.id + 1` from (select a.id + 1) f) as n)) order by hi;
 
+-- ORDER BY and HAVING see the same direct column with or without an explicit alias.
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select a.id order by id) as sorted_id,
+    (select a.id group by a.id having id = 2) as matching_id)) order by sorted_id;
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select a.id as id order by id) as sorted_id,
+    (select a.id as id group by a.id having id = 2) as matching_id)) order by sorted_id;
+select * from graph_table(org_graph match (a) columns ((select a.id + 1 order by id) as x));
+
 -- HAVING resolves the projected column, even when the anonymous expression has the same heading.
 select * from graph_table(org_graph match (a where a.id <= 2)
     where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)

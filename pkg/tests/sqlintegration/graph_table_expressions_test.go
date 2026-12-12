@@ -195,6 +195,14 @@ func TestGraphTableSubqueries(t *testing.T) {
 				"select o.id, (select sum(n) from graph_table(bank match (a) columns ((select id from (select a.id) t) as n)) g) from acct o where o.id <= 2",
 				"select o.id, (select sum(id) from acct) from acct o where o.id <= 2",
 				nil, []string{"1|21", "2|21"}},
+			{"ORDER BY and HAVING resolve a directly projected graph property like an explicit alias",
+				bankGraph("(a where a.id <= 2)", "(select a.id order by id) as sorted_id, (select a.id group by a.id having id = 2) as matching_id"),
+				bankGraph("(a where a.id <= 2)", "(select a.id as id order by id) as sorted_id, (select a.id as id group by a.id having id = 2) as matching_id"),
+				nil, []string{"1|NULL", "2|2"}},
+			{"parentheses in ORDER BY and unary plus in HAVING preserve the direct column",
+				bankGraph("(a where a.id <= 2)", "(select (a.id) order by id) as sorted_id, (select +a.id group by a.id having id = 2) as matching_id"),
+				"select id, case when id = 2 then id end from acct where id <= 2",
+				nil, []string{"1|NULL", "2|2"}},
 			{"a set operation orders by the implicit name of a correlated property",
 				bankGraph("(a where a.id <= 2)", "(select a.id union all select 0 order by id desc limit 1) as hi"),
 				"select id from acct where id <= 2",
@@ -314,6 +322,12 @@ func TestGraphTableExpressionRejections(t *testing.T) {
 			{bankGraph("(a)", "(select sum(n) from graph_table(bank match (b) columns ((select graph_match) as n)) i) as x"), "graph_match"},
 			{bankGraph("(a)", "a.id, (select `a.id`) as x"), "a.id"},
 			{bankGraph("(a)", "matchnum() as m, (select `matchnum()`) as x"), "matchnum()"},
+			// An expression does not export its input name, and an explicit
+			// alias replaces a direct projection's natural output name.
+			{bankGraph("(a)", "(select a.id + 1 order by id) as x"), "column id does not exist"},
+			{bankGraph("(a)", "(select a.id as renamed order by id) as x"), "column id does not exist"},
+			{bankGraph("(a) where exists (select a.id, t.n as id from (select 2 as n) t order by id)", "a.name"), "Column 'id' in order clause is ambiguous"},
+			{bankGraph("(a) where exists (select a.id, t.id from (select 2 as id) t having id = 2)", "a.name"), "Column 'id' in having clause is ambiguous"},
 		} {
 			err := graphQueryError(ctx, conn, tc.query)
 			require.Error(t, err, tc.query)

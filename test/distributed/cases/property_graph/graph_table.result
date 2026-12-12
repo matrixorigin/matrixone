@@ -88,6 +88,20 @@ select * from graph_table(org_graph match (a where a.id <= 2) columns (
 ➤ hi[-5,64,0]  ¦  n[-5,64,0]  𝄀
 1  ¦  2  𝄀
 2  ¦  3
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select a.id order by id) as sorted_id,
+(select a.id group by a.id having id = 2) as matching_id)) order by sorted_id;
+➤ sorted_id[-5,64,0]  ¦  matching_id[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  2
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select a.id as id order by id) as sorted_id,
+(select a.id as id group by a.id having id = 2) as matching_id)) order by sorted_id;
+➤ sorted_id[-5,64,0]  ¦  matching_id[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  2
+select * from graph_table(org_graph match (a) columns ((select a.id + 1 order by id) as x));
+invalid input: column id does not exist
 select * from graph_table(org_graph match (a where a.id <= 2)
 where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)
 columns (a.id)) order by id;

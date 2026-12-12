@@ -21,6 +21,7 @@ import (
 type graphSelectHeading struct {
 	name       string
 	provenance headingProvenance
+	columnName string
 }
 
 // subquery rewrites correlated graph references inside a SELECT statement.
@@ -120,6 +121,12 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 		var heading graphSelectHeading
 		if implicit {
 			heading.name, heading.provenance = implicitSelectHeading(item.Expr)
+			// Capture the source name before a.id becomes graph_table.`a.id`.
+			// HAVING also recognizes columns wrapped in unary plus. ORDER BY
+			// applies its own, narrower direct-column rule when resolving names.
+			if column, ok := havingDirectColumnExpr(item.Expr); ok {
+				heading.columnName = column.ColName()
+			}
 		}
 		rewritten, err := r.expr(item.Expr)
 		if err != nil {
