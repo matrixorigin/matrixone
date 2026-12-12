@@ -203,6 +203,10 @@ func TestGraphTableSubqueries(t *testing.T) {
 				bankGraph("(a where a.id <= 2)", "(select f.`a.id + 1` from (select a.id + 1) f) as n"),
 				"select id + 1 from acct where id <= 2",
 				nil, []string{"2", "3"}},
+			{"HAVING sees the projected column even when an anonymous expression has the same heading",
+				bankGraph("(a where a.id <= 2) where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)", "a.id"),
+				"select a.id from acct a where a.id <= 2 and exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)",
+				nil, []string{"1", "2"}},
 			{"an outer column has the same name as the generated placeholder",
 				"select f.graph_match, (select count(*) from graph_table(bank match (a) where (select graph_match) = 2 columns (1 as dummy)) g) " +
 					"from (select id as graph_match from acct where id <= 2) f",

@@ -406,7 +406,10 @@ type QueryBuilder struct {
 	graphScans map[*tree.TableName]struct{}
 	// graphNames holds the binding names of the GRAPH_TABLE factors written
 	// without an alias, assigned per FROM clause.
-	graphNames        map[*tree.AliasedTableExpr]string
+	graphNames map[*tree.AliasedTableExpr]string
+	// graphHeadings preserves the exported names of rewritten subquery
+	// projections without adding aliases to their local SQL scope.
+	graphHeadings     map[*tree.SelectExpr]graphSelectHeading
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// mixedDomainCoalesce is set when the statement binds a binary-typed

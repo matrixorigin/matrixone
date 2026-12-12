@@ -18,6 +18,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+type graphSelectHeading struct {
+	name       string
+	provenance headingProvenance
+}
+
 // subquery rewrites correlated graph references inside a SELECT statement.
 func (r *graphExprRewriter) subquery(s tree.SelectStatement) error {
 	switch v := s.(type) {
@@ -102,7 +107,7 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 			}
 		}
 	}
-	_, replacingSlots := r.values.(graphSlotValues)
+	slots, replacingSlots := r.values.(graphSlotValues)
 	for i := range c.Exprs {
 		item := &c.Exprs[i]
 		if isGraphStar(item.Expr) {
@@ -112,9 +117,9 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 		// Save it before rewriting in place, so SELECT a.id still exports id
 		// even when it becomes a reference to the slot named "a.id".
 		implicit := replacingSlots && (item.As == nil || item.As.Empty())
-		var heading string
+		var heading graphSelectHeading
 		if implicit {
-			heading, _ = implicitSelectHeading(item.Expr)
+			heading.name, heading.provenance = implicitSelectHeading(item.Expr)
 		}
 		rewritten, err := r.expr(item.Expr)
 		if err != nil {
@@ -122,8 +127,12 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 		}
 		item.Expr = rewritten
 		if implicit {
-			if after, _ := implicitSelectHeading(rewritten); after != heading {
-				item.As = tree.NewCStr(heading, 1)
+			if after, _ := implicitSelectHeading(rewritten); after != heading.name {
+				builder := slots.planner.builder
+				if builder.graphHeadings == nil {
+					builder.graphHeadings = make(map[*tree.SelectExpr]graphSelectHeading)
+				}
+				builder.graphHeadings[item] = heading
 			}
 		}
 	}

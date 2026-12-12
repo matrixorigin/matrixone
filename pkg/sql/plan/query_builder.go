@@ -13046,6 +13046,11 @@ func appendSelectListWithGroupingOrder(
 			})
 		}
 
+		// Restore only the exported heading. A synthetic AS would also make
+		// an anonymous expression visible to HAVING in this query block.
+		if heading, ok := builder.graphHeadings[&exprs[exprIdx]]; ok {
+			ctx.setHeading(selectStart, heading.name, heading.provenance)
+		}
 		if groupingOrderHiddenCount > 0 && !generatedOrderExpr && selectExpr.As != nil && !selectExpr.As.Empty() {
 			if len(selectList)-selectStart != 1 {
 				return nil, moerr.NewInternalError(builder.GetContext(), "aliased select expression did not produce exactly one column")
