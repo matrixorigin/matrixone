@@ -1266,3 +1266,19 @@ func TestEquivalentRewriteValuesAreValidatedBeforeKeySelection(t *testing.T) {
 	require.Len(t, chain, 1)
 	require.Contains(t, tree.String(chain[0].Stmt, dialect.MYSQL), "id = 1")
 }
+
+// IDENTIFIED WITH <plugin> BY '<secret>' must mask the secret, not the plugin
+// name, while the legacy IDENTIFIED WITH '<secret>' form keeps masking its
+// literal.
+func TestHandleSqlForRecordIdentifiedWithPlugin(t *testing.T) {
+	cases := map[string]string{
+		"create user u1 identified with caching_sha2_password by 'pw1'":                        "create user u1 identified with caching_sha2_password by '******'",
+		"alter user u1 identified with mysql_native_password by 'pw1', u2 identified by 'pw2'": "alter user u1 identified with mysql_native_password by '******', u2 identified by '******'",
+		"alter user u1 identified with 'sha256_password' by 'pw1'":                             "alter user u1 identified with 'sha256_password' by '******'",
+		"create account a admin_name 'x' identified with 'pw1'":                                "create account a admin_name 'x' identified with '******'",
+		"create user u1 identified with caching_sha2_password by random password":              "create user u1 identified with caching_sha2_password by random password",
+	}
+	for input, expected := range cases {
+		require.Equal(t, []string{expected}, HandleSqlForRecord(input), input)
+	}
+}

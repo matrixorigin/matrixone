@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 )
 
 func TestFormatComStatistics(t *testing.T) {
@@ -363,5 +364,89 @@ func TestRecordStatementRedactsWrappedAccountDDL(t *testing.T) {
 		"select identified from t",
 	} {
 		require.Equal(t, plain, redactAccountPasswordLiterals(plain), plain)
+	}
+}
+
+// The prepared-execution record and the parse-error record are each built
+// from several text pieces and then passed through the shared redaction
+// boundary. This drives the real entry points (RecordStatement and
+// RecordParseErrorStatement) and checks both places the final text lands:
+// the session statement text and the statement telemetry payload.
+func TestRecordStatementFinalBoundaryRedactsComposedDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	const dummy = "dummy-pw-for-test"
+	wrappedDDL := "create user u1 identified with caching_sha2_password by '" + dummy + "'"
+	// Statement telemetry is only built while the tracer is enabled.
+	provider := motrace.GetTracerProvider()
+	wasEnabled := provider.IsEnable()
+	provider.SetEnable(true)
+	defer provider.SetEnable(wasEnabled)
+
+	newSession := func(limit int64) *Session {
+		sv := &config.FrontendParameters{}
+		sv.SetDefaultValues()
+		sv.LengthOfQueryPrinted = limit
+		setPu("", config.NewParameterUnit(sv, nil, nil, nil))
+		return NewSession(ctx, "", &testMysqlWriter{}, nil)
+	}
+	assertClean := func(t *testing.T, where string, ses *Session) {
+		t.Helper()
+		require.False(t, strings.Contains(ses.GetSqlOfStmt(), dummy), "%s: session text kept the password: %q", where, ses.GetSqlOfStmt())
+		if ses.tStmt != nil {
+			require.False(t, strings.Contains(string(ses.tStmt.Statement), dummy), "%s: telemetry kept the password: %q", where, ses.tStmt.Statement)
+		}
+	}
+
+	// Execute of a prepared account DDL: the text is envStmt + prepared SQL +
+	// parameter values, assembled after the first redaction pass. Sweep the
+	// printed-length limit so every clip position inside the literal is hit.
+	for limit := int64(1); limit <= 200; limit++ {
+		ses := newSession(limit)
+		prepared, err := mysql.ParseOne(ctx, "prepare p1 from '"+strings.ReplaceAll(wrappedDDL, "'", "''")+"'", 1)
+		require.NoError(t, err)
+		require.NoError(t, ses.SetPrepareStmt(ctx, "p1", &PrepareStmt{
+			Name:        "p1",
+			Sql:         wrappedDDL,
+			PrepareStmt: prepared,
+		}))
+		require.NoError(t, ses.SetUserDefinedVar("pw", dummy, "'"+dummy+"'"))
+		exec := &tree.Execute{Name: "p1", Variables: []*tree.VarExpr{{Name: "pw"}}}
+		ctrl := gomock.NewController(t)
+		cw := mock_frontend.NewMockComputationWrapper(ctrl)
+		cw.EXPECT().GetUUID().Return(make([]byte, 16))
+		cw.EXPECT().GetAst().Return(exec)
+		cw.EXPECT().BinaryExecute().Return(false, "")
+		_, err = RecordStatement(ctx, ses, ses.GetProc(), cw, time.Now(), "execute p1 using @pw", constant.ExternSql, true)
+		require.NoError(t, err)
+		// a bare user-variable value is not account DDL and is outside this
+		// redaction; only the DDL text that the wrapper carries must be clean.
+		recorded := strings.ReplaceAll(ses.GetSqlOfStmt(), "'"+dummy+"'", "")
+		require.False(t, strings.Contains(recorded, "by '"+dummy), "limit=%d: session text kept the DDL password: %q", limit, ses.GetSqlOfStmt())
+		require.NotNil(t, ses.tStmt)
+		{
+			require.False(t, strings.Contains(string(ses.tStmt.Statement), "by '"+dummy), "limit=%d: telemetry kept the DDL password: %q", limit, ses.tStmt.Statement)
+		}
+	}
+
+	// Parse-error entry: lexical records for the whole input go through the
+	// same boundary, including a batch whose later statement has the DDL.
+	for _, raw := range []string{
+		"create user u1 identified with caching_sha2_password by '" + dummy + "' nonsense",
+		"select 1; alter user u1 identified by '" + dummy + "' ,,; select 2",
+		"prepare p1 from 'create user u1 identified by ''" + dummy + "''' nonsense",
+	} {
+		ses := newSession(1024)
+		ui := &UserInput{sql: raw}
+		records, sources := ui.parseErrorRecords(ses)
+		_, err := RecordParseErrorStatement(ctx, ses, ses.GetProc(), time.Now(), records, sources, moerr.NewInternalErrorNoCtx("x"))
+		require.NoError(t, err)
+		assertClean(t, "parse-error record: "+raw, ses)
+		for i, record := range records {
+			ses = newSession(1024)
+			_, err = RecordStatement(ctx, ses, ses.GetProc(), nil, time.Now(), record, sources[i], true)
+			require.NoError(t, err)
+			require.NotNil(t, ses.tStmt)
+			assertClean(t, "parse-error telemetry: "+record, ses)
+		}
 	}
 }
