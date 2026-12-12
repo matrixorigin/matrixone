@@ -5505,12 +5505,14 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	ctx.groupTag = builder.genNewBindTag()
 	ctx.aggregateTag = builder.genNewBindTag()
 	ctx.projectTag = builder.genNewBindTag()
-	for i, v := range ctx.headings {
-		ctx.aliasMap[v] = &aliasItem{
+	for i, heading := range ctx.headings {
+		// Match the parser's ORDER BY identifier key while preserving the output heading.
+		key := tree.NewCStr(heading, 1).Compare()
+		ctx.aliasMap[key] = &aliasItem{
 			idx: int32(i),
 		}
-		ctx.aliasFrequency[v]++
-		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = v
+		ctx.aliasFrequency[key]++
+		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = heading
 	}
 	setOutputProjectList := builder.qry.Nodes[lastNodeID].ProjectList
 	for i, expr := range setOutputProjectList {
