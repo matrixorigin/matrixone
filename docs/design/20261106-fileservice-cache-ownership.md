@@ -214,7 +214,9 @@ choice of which table switches is unchanged.
   rename without replacement. On unsupported operations (including Linux NFS
   rejecting rename flags with EINVAL), use 4.2-dev's exclusive hard link and
   immediately unlink the staging name. Neither path overwrites a winner.
-  A crash between link and unlink, or an unlink failure (logged), can leave a
+  The publishing writer retries a failed unlink at most twice before returning,
+  checking the name against the open original file before each retry. Cleanup
+  never retries publication. A crash or persistent unlink failure can leave a
   staging link retaining space. Inspect leftovers only with writers stopped;
   never sweep a live root. An I/O error is not a signal to try another method.
   Before upgrade, test create, duplicate rejection and read-back on the actual

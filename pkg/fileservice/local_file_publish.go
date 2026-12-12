@@ -70,16 +70,56 @@ func createLocalFile(staged, dst string, renameNoReplace func(string, string) er
 	if err != syscall.EINVAL && !errors.Is(err, errors.ErrUnsupported) {
 		return &os.LinkError{Op: "atomic rename without replacement", Old: staged, New: dst, Err: err}
 	}
-	// Like 4.2-dev, link the complete file without replacing a winner.
-	// Once linked, do not report a cleanup error as a failed create or
-	// retry removal later: the staging name could have been reused.
+	return linkLocalFile(staged, dst, os.Remove)
+}
+
+// Only the hard-link fallback needs a second name removed. Keep the original
+// inode pinned until cleanup ends, even if dst is concurrently deleted.
+func linkLocalFile(staged, dst string, remove func(string) error) error {
+	f, err := os.Open(staged)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
 	if err := os.Link(staged, dst); err != nil {
 		return err
 	}
-	if err := os.Remove(staged); err != nil && !os.IsNotExist(err) {
-		logutil.Warn("fileservice: published local file but could not remove staging link", zap.Error(err))
+
+	// Publication succeeded. Finish cleanup here, never in a deferred or
+	// background path that could outlive this writer's ownership.
+	if err := removeStagingLink(f, remove); err != nil {
+		logutil.Warn("fileservice: published local file but could not remove staging link",
+			zap.String("staged", staged), zap.Error(err))
 	}
 	return nil
+}
+
+func removeStagingLink(f *os.File, remove func(string) error) error {
+	if err := remove(f.Name()); err == nil || os.IsNotExist(err) {
+		return nil
+	}
+	original, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	for range 2 {
+		// A failed unlink may have taken effect. CreateTemp cannot
+		// replace a live name, but another writer can reuse a freed one.
+		current, statErr := os.Lstat(f.Name())
+		if os.IsNotExist(statErr) {
+			return nil
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if !os.SameFile(original, current) {
+			return nil
+		}
+		if err = remove(f.Name()); err == nil || os.IsNotExist(err) {
+			return nil
+		}
+	}
+	return err
 }
 
 // Once published, a reused staging name might belong to another writer.
