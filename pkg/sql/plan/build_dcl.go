@@ -61,16 +61,12 @@ func getPreparePlan(ctx CompilerContext, stmt tree.Statement) (*Plan, *Query, er
 }
 
 func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
-	// Views belong to the statement currently being built. Query/DML builders
-	// replace this state, but pure DDL builders do not, so clear the previous
-	// statement's dependencies before planning this PREPARE.
+	// Views belong to the statement currently being built. Pure DDL builders
+	// do not set them, so clear the previous statement's dependencies.
 	ctx.SetViews(nil)
 
-	var preparePlan *Plan
 	var preparedStmt tree.Statement
-	var transientQuery *Query
 	var parameters *tree.ParameterRange
-	var err error
 	var stmtName string
 
 	switch pstmt := stmt.(type) {
@@ -78,15 +74,9 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		stmtName = string(pstmt.Name)
 		preparedStmt = pstmt.Stmt
 		parameters = pstmt.Parameters
-		preparePlan, transientQuery, err = getPreparePlan(ctx, pstmt.Stmt)
-		if err != nil {
-			return nil, err
-		}
-		preparePlan.IsPrepare = true
 
 	case *tree.PrepareString:
-		var v interface{}
-		v, err = ctx.ResolveVariable("lower_case_table_names", true, false)
+		v, err := ctx.ResolveVariable("lower_case_table_names", true, false)
 		if err != nil {
 			v = int64(1)
 		}
@@ -111,25 +101,83 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		stmtName = string(pstmt.Name)
 		preparedStmt = stmts[0]
 		parameters = &tree.ParameterRange{First: 1, Count: paramCount}
-		preparePlan, transientQuery, err = getPreparePlan(ctx, stmts[0])
+	}
+
+	return buildPreparedStatementWithProof(ctx, preparedStmt, func(stmt tree.Statement, slots *map[int]int) (*Plan, error) {
+		preparePlan, transientQuery, err := getPreparePlan(ctx, stmt)
 		if err != nil {
 			return nil, err
 		}
-		preparePlan.IsPrepare = true
+		return finishPreparePlan(ctx, stmtName, stmt, preparePlan, transientQuery, nil, parameters, slots)
+	})
+}
+
+// BuildPublishedViewPrepare finalizes the binding paired with this PREPARE
+// attempt. Every parameter-proof retry has to bind the views afresh.
+func BuildPublishedViewPrepare(ctx CompilerContext, name string, stmt *tree.Select, parameters *tree.ParameterRange, bind func(*tree.Select) (*PublishedViewBindingPlan, error)) (*Plan, error) {
+	return buildPreparedStatementWithProof(ctx, stmt, func(stmt tree.Statement, slots *map[int]int) (*Plan, error) {
+		bound, err := bind(stmt.(*tree.Select))
+		if err != nil {
+			return nil, err
+		}
+		return finishPreparePlan(ctx, name, stmt, bound.Plan, nil, bound.Requirements, parameters, slots)
+	})
+}
+
+func buildPreparedStatementWithProof(ctx CompilerContext, preparedStmt tree.Statement, build func(tree.Statement, *map[int]int) (*Plan, error)) (*Plan, error) {
+	params, _ := ctx.GetContext().Value(queryPublicationPrepareParamsKey{}).(*queryPublicationPrepareParams)
+	if params != nil && params.proc != nil {
+		if bound := params.proc.GetPrepareParams(); bound != nil && bound.Length() > 0 {
+			return buildQueryPublicationPreparedStatement(ctx, preparedStmt, params, bound.Length(), build)
+		}
 	}
-
-	return finishPreparePlan(ctx, stmtName, preparedStmt, preparePlan, transientQuery, nil, parameters)
+	return build(preparedStmt, nil)
 }
 
-// FinishPublishedViewPrepare builds metadata without publicly resolving any
-// protected view. The caller owns the binding pair and must rebuild at EXECUTE.
-func FinishPublishedViewPrepare(ctx CompilerContext, stmt *tree.PrepareStmt, bound *PublishedViewBindingPlan) (*Plan, error) {
-	bound.Plan.IsPrepare = true
-	return finishPreparePlan(ctx, string(stmt.Name), stmt.Stmt, bound.Plan, nil, bound.Requirements, stmt.Parameters)
+func buildQueryPublicationPreparedStatement(
+	ctx CompilerContext, stmt tree.Statement, params *queryPublicationPrepareParams,
+	paramCount int, build func(tree.Statement, *map[int]int) (*Plan, error),
+) (*Plan, error) {
+	baseContext := ctx.GetContext()
+	snapshot := ctx.GetSnapshot()
+	subscription := ctx.GetQueryingSubscription()
+	var allowed map[queryPublicationParamCast]struct{}
+
+	// Try all eligible casts first, then only the casts proved by that plan.
+	// A retry must start from the same AST and prove its casts against the execution parameter slots.
+	for range 2 {
+		proof := &queryPublicationParamProof{used: make(map[queryPublicationParamCast]struct{}), allowed: allowed}
+		var slots map[int]int
+		planned, err := func() (*Plan, error) {
+			params.proof = proof
+			defer func() { params.proof = nil }()
+			return build(cloneTreeNode(stmt), &slots)
+		}()
+		if len(proof.used) == 0 {
+			return planned, err
+		}
+		allProven := err == nil && proof.retainProven(params.proc, slots)
+		if allProven && len(slots) == paramCount {
+			return planned, nil
+		}
+		ctx.SetContext(baseContext)
+		ctx.SetSnapshot(snapshot)
+		ctx.SetQueryingSubscription(subscription)
+		ctx.SetViews(nil)
+		if err := baseContext.Err(); err != nil {
+			return nil, err
+		}
+		if err != nil || allProven || len(proof.used) == 0 {
+			break
+		}
+		allowed = proof.used
+	}
+	return build(cloneTreeNode(stmt), nil)
 }
 
-func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement, parameters *tree.ParameterRange) (*Plan, error) {
-	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery, parameters)
+func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement, parameters *tree.ParameterRange, paramSlots *map[int]int) (*Plan, error) {
+	preparePlan.IsPrepare = true
+	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery, parameters, paramSlots)
 	if err != nil {
 		return nil, err
 	}

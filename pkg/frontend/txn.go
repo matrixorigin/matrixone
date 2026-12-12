@@ -479,10 +479,13 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	// quota check and clone. Apply the required mode to that owning transaction;
 	// shared explicit transactions keep their configured semantics and are
 	// validated by the quota checker instead.
-	if backSes, ok := execCtx.ses.(*backSession); ok && backSes.forcePessimisticRC {
-		opts = append(opts,
-			txnclient.WithTxnMode(pbtxn.TxnMode_Pessimistic),
-			txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
+	// Account and cluster restores also need pessimistic publisher locks to
+	// exclude source DDL. Preserve their configured isolation.
+	if back != nil && (back.forcePessimisticRC || back.GetRestore()) {
+		opts = append(opts, txnclient.WithTxnMode(pbtxn.TxnMode_Pessimistic))
+		if back.forcePessimisticRC {
+			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
+		}
 	}
 
 	if backSes, ok := execCtx.ses.(*backSession); ok && !backSes.readSnapshot.IsEmpty() {

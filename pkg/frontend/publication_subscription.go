@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -54,7 +55,7 @@ const (
 	insertIntoMoPubsFormat         = `insert into mo_catalog.mo_pubs (account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, owner, creator, comment) values (%d, '%s', '%s', '%s', %d, %t, '%s', '%s', now(), %d, %d, '%s');`
 	getAllPubInfoSql               = "select account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs"
 	getPubInfoSqlOld               = "select account_id, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where account_id = %d"
-	getPubInfoSql                  = "select account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where account_id = %d"
+	getPubInfoSql                  = getAllPubInfoSql + " where account_id = %d"
 	updatePubInfoFormat            = `update mo_catalog.mo_pubs set account_list = '%s', comment = '%s', database_name = '%s', database_id = %d, update_time = now(), table_list = '%s' where account_id = %d and pub_name = '%s';`
 	updatePubInfoAccountListFormat = `update mo_catalog.mo_pubs set account_list = '%s' where account_id = %d and pub_name = '%s';`
 	dropPubFormat                  = `delete from mo_catalog.mo_pubs where account_id = %d and pub_name = '%s';`
@@ -253,7 +254,11 @@ func doCreatePublication(ctx context.Context, ses *Session, cp *tree.CreatePubli
 }
 
 // createPublication creates a publication, bh should be in a transaction
-func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication) (err error) {
+func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication) error {
+	return createPublicationWithTableSelection(ctx, bh, cp, cp.Query == nil && len(cp.Table) == 0, nil)
+}
+
+func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, replay *pubsub.QueryPublicationDefinition) (err error) {
 	var (
 		sql             string
 		dbId            uint64
@@ -297,14 +302,29 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 	}
 
 	pubName := string(cp.Name)
-	if err = lockPublicationTargetAccounts(ctx, bh, subAccounts, cp.AccountsSet.All); err != nil {
+	var queryPublisher *uint32
+	if cp.Query != nil && replay == nil {
+		queryPublisher = &accountId
+	}
+	lockAllRecipients := cp.AccountsSet.All && queryPublicationRestoreState(ctx) == nil
+	if err = lockPublicationAccounts(ctx, bh, subAccounts, lockAllRecipients, queryPublisher); err != nil {
 		return err
 	}
+	if cp.Query != nil && cp.IfNotExists {
+		existing, err := getPubInfo(ctx, bh, pubName)
+		if err != nil || existing != nil {
+			return err
+		}
+	}
+
 	dbName := string(cp.Database)
 	comment := cp.Comment
 
 	// Check if this is account level publication (DATABASE *)
 	isAccountLevel := dbName == pubsub.TableAll
+	if cp.Query != nil && (isAccountLevel || len(cp.Table) != 0) {
+		return moerr.NewInvalidInput(ctx, "QUERY requires one named database")
+	}
 
 	// For account level publication, skip database validation
 	if !isAccountLevel {
@@ -321,7 +341,12 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 				}
 			}
 		}
-		if ctx, dbId, dbType, err = resolvePublicationDatabaseByName(ctx, bh, dbName, targetAccountIDs); err != nil {
+		if cp.Query != nil {
+			dbId, dbType, err = getDbIdAndTypeForAccount(ctx, bh, dbName, accountId)
+		} else {
+			ctx, dbId, dbType, err = resolvePublicationDatabaseByName(ctx, bh, dbName, targetAccountIDs)
+		}
+		if err != nil {
 			return
 		}
 		if !isUserDatabaseType(dbType) {
@@ -333,6 +358,9 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 	}
 
 	tablesStr := pubsub.TableAll
+	if !allTables {
+		tablesStr = ""
+	}
 	if len(cp.Table) > 0 {
 		if isAccountLevel {
 			// Account level publication cannot specify tables
@@ -344,13 +372,45 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 		}
 	}
 
-	sql, err = getSqlForInsertIntoMoPubs(ctx, accountId, accountName, pubName, dbName, dbId, len(cp.Table) == 0, tablesStr, accountNamesStr, comment, true)
+	sql, err = getSqlForInsertIntoMoPubs(ctx, accountId, accountName, pubName, dbName, dbId, allTables, tablesStr, accountNamesStr, comment, true)
 	if err != nil {
 		return
 	}
 
+	var definition *pubsub.QueryPublicationDefinition
+	if cp.Query != nil {
+		definition = replay
+		if definition == nil {
+			definition, err = bindNewQueryPublication(ctx, bh, cp, accountId, dbId)
+			if err != nil {
+				return err
+			}
+		}
+		var encoded []byte
+		if replay == nil {
+			encoded, err = pubsub.EncodeNewQueryPublication(definition)
+		} else {
+			encoded, err = pubsub.EncodeQueryPublication(definition)
+		}
+		if err != nil {
+			return err
+		}
+		sql = strings.Replace(sql, "creator, comment) values", "creator, comment, scope_kind, query_definition) values", 1)
+		sql = fmt.Sprintf("%s, %d, unhex('%s'));", strings.TrimSuffix(sql, ");"), pubsub.PublicationScopeQuery, hex.EncodeToString(encoded))
+	}
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+		if cp.Query != nil && cp.IfNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
+			return nil
+		}
 		return
+	}
+
+	if definition != nil {
+		if sql = pubsub.InsertQueryPublicationSourcesSQL(accountId, dbId, pubName, pubsub.QueryPublicationSourceIDs(definition)); sql != "" {
+			if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+				return err
+			}
+		}
 	}
 
 	subInfos, err := getSubInfosFromPub(ctx, bh, accountName, pubName, false)
@@ -411,6 +471,12 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 		return
 	}
 
+	// Restore replay already writes the logical-ID index keys when it
+	// recreates its valid sources. Stage ordinary registration's source writes
+	// after all background SQL statements that could move the RC snapshot.
+	if definition != nil && replay == nil {
+		return fenceNewQueryPublicationSources(ctx, bh, dbName, dbId, definition)
+	}
 	return
 }
 
@@ -462,6 +528,9 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		return
 	}
 
+	if (pub.IsQuery() || pub.InvalidScope) && (ap.DbName != "" || len(ap.Table) > 0) {
+		return moerr.NewNotSupported(ctx, "altering the source of a query publication")
+	}
 	// alter account
 	var oldSubAccounts, newSubAccounts map[int32]*pubsub.AccountInfo
 	if pub.SubAccountsStr == pubsub.AccountAll {
@@ -532,7 +601,9 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 	}
 	databaseCtx := ctx
 	var dbId uint64
-	if dbName != pubsub.TableAll {
+	if pub.IsQuery() || pub.InvalidScope {
+		dbId = pub.DbId
+	} else if dbName != pubsub.TableAll {
 		if _, ok := sysDatabases[dbName]; ok {
 			return moerr.NewInternalErrorf(ctx, "Unknown database name '%s', not support publishing system database", dbName)
 		}
@@ -574,7 +645,16 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	}
 
-	if sql, err = getSqlForUpdatePubInfo(ctx, string(ap.Name), accountNamesStr, comment, dbName, dbId, tablesStr, false); err != nil {
+	if pub.ScopePersisted {
+		if err = lockPublicationForAlter(ctx, bh, pub); err != nil {
+			return err
+		}
+	}
+
+	if pub.IsQuery() || pub.InvalidScope {
+		sql = fmt.Sprintf("update mo_catalog.mo_pubs set account_list = '%s', comment = '%s', update_time = now() where account_id = %d and pub_name = '%s';",
+			sanitizeSQLInput(accountNamesStr), sanitizeSQLInput(comment), accountId, sanitizeSQLInput(pubName))
+	} else if sql, err = getSqlForUpdatePubInfo(ctx, string(ap.Name), accountNamesStr, comment, dbName, dbId, tablesStr, false); err != nil {
 		return
 	}
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
@@ -909,11 +989,32 @@ func dropPublication(ctx context.Context, bh BackgroundExec, ifExists bool, acco
 		return
 	}
 
+	if pub.IsQuery() || pub.InvalidScope {
+		if err = lockPublicationForAlter(ctx, bh, pub); err != nil {
+			return err
+		}
+	}
 	if sql, err = getSqlForDropPubInfo(ctx, pubName, false); err != nil {
 		return
 	}
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
 		return
+	}
+
+	system := defines.AttachAccountId(ctx, catalog.System_Account)
+	if pub.InvalidScope {
+		if err := bh.Exec(system, pubsub.DeleteCorruptQueryPublicationSourcesSQL(pub.PubAccountId, pub.PubName)); err != nil {
+			return err
+		}
+	} else if pub.IsQuery() {
+		// Publication extraction has already validated the definition.
+		definition, _ := pubsub.DecodeQueryPublication(pub.QueryDefinition)
+		system = defines.WithExactCatalogRows(system)
+		for _, id := range pubsub.QueryPublicationSourceIDs(definition) {
+			if err := bh.Exec(system, pubsub.DeleteQueryPublicationSourceSQL(pub.PubAccountId, pub.DbId, id, pub.PubName)); err != nil {
+				return err
+			}
+		}
 	}
 
 	// subAccountName -> SubInfo map
@@ -1120,7 +1221,12 @@ func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (p
 		isNull          bool
 	)
 	for _, result := range erArray {
-		for i := uint64(0); i < result.GetRowCount(); i++ {
+		rowCount := result.GetRowCount()
+		if rowCount == 0 {
+			continue
+		}
+		scopePersisted := result.GetColumnCount() >= 15
+		for i := uint64(0); i < rowCount; i++ {
 			if accountId, err = result.GetInt64(ctx, i, 0); err != nil {
 				return
 			}
@@ -1164,6 +1270,38 @@ func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (p
 				return
 			}
 
+			var scope uint64
+			var definition string
+			var invalid bool
+			if scopePersisted {
+				scope, err = result.GetUint64(ctx, i, 13)
+				if err != nil {
+					return
+				}
+				isNull, err = result.ColumnIsNull(ctx, i, 14)
+				if err != nil {
+					return
+				}
+				if !isNull {
+					definition, err = result.GetString(ctx, i, 14)
+					if err != nil {
+						return
+					}
+				}
+				switch scope {
+				case pubsub.PublicationScopeTables:
+					invalid = !isNull
+				case pubsub.PublicationScopeQuery:
+					all, readErr := result.GetInt64(ctx, i, 12)
+					_, decodeErr := pubsub.DecodeQueryPublication(definition)
+					invalid = readErr != nil || all != 0 || tablesStr != "" || dbId == 0 || dbName == pubsub.TableAll || decodeErr != nil
+				default:
+					invalid = true
+				}
+				if invalid || scope == pubsub.PublicationScopeQuery {
+					tablesStr = ""
+				}
+			}
 			pubInfos = append(pubInfos, &pubsub.PubInfo{
 				PubAccountId:   uint32(accountId),
 				PubAccountName: accountName,
@@ -1177,6 +1315,7 @@ func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (p
 				Owner:          uint32(owner),
 				Creator:        uint32(creator),
 				Comment:        comment,
+				ScopeKind:      uint8(scope), ScopePersisted: scopePersisted, QueryDefinition: definition, InvalidScope: invalid,
 			})
 		}
 	}
@@ -1206,7 +1345,7 @@ func readPubInfo(ctx context.Context, bh BackgroundExec, pubName string, unique 
 	}
 
 	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), publicationCatalogProjection(ctx, bh, sql, 0)); err != nil {
 		return
 	}
 
@@ -1253,7 +1392,7 @@ func getPubInfoByName(ctx context.Context, bh BackgroundExec, pubName string) (p
 	}
 
 	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), publicationCatalogProjection(ctx, bh, sql, 0)); err != nil {
 		return
 	}
 
@@ -1291,7 +1430,7 @@ func getPubInfos(ctx context.Context, bh BackgroundExec, like string) (pubInfos 
 	}
 
 	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), publicationCatalogProjection(ctx, bh, sql, 0)); err != nil {
 		return
 	}
 
@@ -1311,7 +1450,7 @@ func getPubInfosToAllAccounts(ctx context.Context, bh BackgroundExec) (pubInfos 
 	sql := fmt.Sprintf(getPubInfoSql, accountId) + fmt.Sprintf(" and account_list = '%s'", pubsub.AccountAll)
 
 	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), publicationCatalogProjection(ctx, bh, sql, 0)); err != nil {
 		return
 	}
 
@@ -1331,7 +1470,7 @@ func getPubInfosByDbname(ctx context.Context, bh BackgroundExec, dbName string) 
 	sql := fmt.Sprintf(getPubInfoSql, accountId) + fmt.Sprintf(" and database_name = '%s'", sanitizeSQLInput(dbName))
 
 	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), publicationCatalogProjection(ctx, bh, sql, 0)); err != nil {
 		return
 	}
 
@@ -1346,6 +1485,11 @@ func getPubInfosByDbname(ctx context.Context, bh BackgroundExec, dbName string) 
 func getAllPubInfosBySnapshotName(ctx context.Context, bh BackgroundExec, snapshotName string, restoreTs int64) (pubInfo []*pubsub.PubInfo, err error) {
 	getLogger("").Info("getAllPubInfosBySnapshotName", zap.String("snapshotName", snapshotName), zap.Int64("restoreTs", restoreTs))
 	sql := getAllPubInfoSql + fmt.Sprintf(" {MO_TS = %d}", restoreTs)
+
+	sql, err = historicalPublicationProjection(ctx, bh, sql, restoreTs)
+	if err != nil {
+		return nil, err
+	}
 
 	bh.ClearExecResultSet()
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
@@ -1668,7 +1812,7 @@ func doShowPublications(ctx context.Context, ses *Session, sp *tree.ShowPublicat
 		rs.AddRow([]interface{}{
 			pubInfo.PubName,
 			pubInfo.DbName,
-			pubInfo.TablesStr,
+			pubInfo.DisplayTables(),
 			subAccountsStr,
 			strings.Join(subscribedAccountNames, pubsub.Sep),
 			pubInfo.CreateTime,
@@ -1738,11 +1882,27 @@ func doShowSubscriptions(ctx context.Context, ses *Session, ss *tree.ShowSubscri
 	for _, column := range showSubscriptionsOutputColumns {
 		rs.AddColumn(column)
 	}
+	queryDisplays := make(map[[2]string]string)
 	for _, subInfo := range subInfos {
 		var pubDbName, pubTables, pubComment, pubTime interface{}
 		if subInfo.Status == pubsub.SubStatusNormal {
 			pubDbName = subInfo.PubDbName
 			pubTables = subInfo.PubTables
+			if pubTables == "" && subInfo.Status == pubsub.SubStatusNormal && subInfo.PubAccountId >= 0 {
+				key := [2]string{subInfo.PubAccountName, subInfo.PubName}
+				display, found := queryDisplays[key]
+				if !found {
+					pub, lookupErr := getPubInfo(defines.AttachAccountId(ctx, uint32(subInfo.PubAccountId)), bh, subInfo.PubName)
+					if lookupErr != nil {
+						return lookupErr
+					}
+					if pub != nil && pub.IsQuery() && !pub.InvalidScope {
+						display = pub.PubName
+					}
+					queryDisplays[key] = display
+				}
+				pubTables = display
+			}
 			pubComment = subInfo.PubComment
 			pubTime = subInfo.PubTime
 		}
@@ -2057,6 +2217,10 @@ func doShowPublicationCoverage(ctx context.Context, ses *Session, spc *tree.Show
 		},
 	})
 
+	if pubInfo.IsQuery() || pubInfo.InvalidScope {
+		ses.SetMysqlResultSet(rs)
+		return trySaveQueryResult(ctx, ses, rs)
+	}
 	// Get database name
 	dbName := pubInfo.DbName
 
@@ -2429,7 +2593,14 @@ func insertMoSubs(ctx context.Context, bh BackgroundExec, subInfo *pubsub.SubInf
 // Keep the resolved subscriber IDs alive through catalog fanout. A name can be
 // dropped and recreated between target selection and the mo_subs insert.
 func lockPublicationTargetAccounts(ctx context.Context, bh BackgroundExec, targets map[int32]*pubsub.AccountInfo, all bool) error {
-	if len(targets) == 0 {
+	return lockPublicationAccounts(ctx, bh, targets, all, nil)
+}
+
+// Query registration inserts its publisher write into the same account-ID
+// ordering as subscriber shared locks. Reciprocal publications must not each
+// take a shared lock before trying to acquire the other's publisher row.
+func lockPublicationAccounts(ctx context.Context, bh BackgroundExec, targets map[int32]*pubsub.AccountInfo, all bool, publisher *uint32) error {
+	if len(targets) == 0 && publisher == nil {
 		return nil
 	}
 	ids := make([]int32, 0, len(targets))
@@ -2439,33 +2610,49 @@ func lockPublicationTargetAccounts(ctx context.Context, bh BackgroundExec, targe
 	slices.Sort(ids)
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	batchSize := len(ids)
-	// For named recipients the locking read must stay on the specified keys.
-	// Size each IN list to fit one lock request and hold all chunks until commit.
-	if !all {
+	// Named recipients and QUERY grants must stay on the specified keys.
+	// A range upgrade for QUERY could conflict with its own publisher write.
+	if !all || publisher != nil {
 		ctx = defines.WithExactCatalogRows(ctx)
 		if pu := getPuIfPresent(bh.Service()); pu != nil && pu.LockService != nil {
 			batchSize = int(pu.LockService.GetConfig().MaxLockRowCount)
 		}
 	}
-	for chunk := range slices.Chunk(ids, batchSize) {
-		bh.ClearExecResultSet()
-		sql := "select account_id from mo_catalog.mo_account where account_id in (" + pubsub.JoinAccountIds(chunk) + ") for share"
-		if err := bh.Exec(ctx, sql); err != nil {
-			return err
+	lockTargets := func(ids []int32) error {
+		if len(ids) == 0 {
+			return nil
 		}
-		rs, err := getResultSet(ctx, bh)
-		if err != nil {
-			return err
+		for chunk := range slices.Chunk(ids, batchSize) {
+			bh.ClearExecResultSet()
+			sql := "select account_id from mo_catalog.mo_account where account_id in (" + pubsub.JoinAccountIds(chunk) + ") for share"
+			if err := bh.Exec(ctx, sql); err != nil {
+				return err
+			}
+			rs, err := getResultSet(ctx, bh)
+			if err != nil {
+				return err
+			}
+			var n uint64
+			for _, r := range rs {
+				n += r.GetRowCount()
+			}
+			if n != uint64(len(chunk)) {
+				return moerr.NewTxnNeedRetry(ctx)
+			}
 		}
-		var n uint64
-		for _, r := range rs {
-			n += r.GetRowCount()
-		}
-		if n != uint64(len(chunk)) {
-			return moerr.NewTxnNeedRetry(ctx)
-		}
+		return nil
 	}
-	return nil
+	if publisher == nil {
+		return lockTargets(ids)
+	}
+	split, _ := slices.BinarySearch(ids, int32(*publisher))
+	if err := lockTargets(ids[:split]); err != nil {
+		return err
+	}
+	if err := lockQueryPublicationPublisher(ctx, bh, *publisher); err != nil {
+		return err
+	}
+	return lockTargets(ids[split:])
 }
 
 func batchInsertMoSubs(
@@ -2547,10 +2734,10 @@ func batchDeleteMoSubs(
 }
 
 func getSubscriptionMeta(ctx context.Context, dbName string, ses FeSession, txn TxnOperator, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
-	return getSubscriptionMetaWithSource(ctx, dbName, ses, txn, bh, nil)
+	return getSubscriptionMetaWithSource(ctx, dbName, ses, txn, bh, nil, false)
 }
 
-func getSubscriptionMetaWithSource(ctx context.Context, dbName string, ses FeSession, txn TxnOperator, bh BackgroundExec, source *uint64) (*plan.SubscriptionMeta, error) {
+func getSubscriptionMetaWithSource(ctx context.Context, dbName string, ses FeSession, txn TxnOperator, bh BackgroundExec, source *uint64, viewBinding bool) (*plan.SubscriptionMeta, error) {
 	dbMeta, err := getPu(ses.GetService()).StorageEngine.Database(ctx, dbName, txn)
 	if err != nil {
 		ses.Errorf(ctx, "Get Subscription database %s meta error: %s", dbName, err.Error())
@@ -2565,7 +2752,7 @@ func getSubscriptionMetaWithSource(ctx context.Context, dbName string, ses FeSes
 	}
 
 	if dbMeta.IsSubscription(ctx) {
-		return checkSubscriptionValidWithSource(ctx, ses, dbName, bh, source)
+		return checkSubscriptionValidWithSource(ctx, ses, dbName, bh, source, viewBinding)
 	}
 	return nil, nil
 }
@@ -2657,6 +2844,10 @@ func readSubscriptionWithSource(ctx context.Context, ses FeSession, subName, pub
 		return
 	}
 
+	if pubInfo.InvalidScope {
+		return nil, moerr.NewInvalidInputf(ctx, "publication %s is unavailable", pubName)
+	}
+
 	subMeta = &plan.SubscriptionMeta{
 		Name:        pubName,
 		AccountId:   int32(accId),
@@ -2664,6 +2855,10 @@ func readSubscriptionWithSource(ctx context.Context, ses FeSession, subName, pub
 		AccountName: pubAccountName,
 		SubName:     subName,
 		Tables:      pubInfo.TablesStr,
+	}
+	if pubInfo.IsQuery() {
+		subMeta.QueryDatabaseId = pubInfo.DbId
+		subMeta.QueryDefinition = pubInfo.QueryDefinition
 	}
 	if strict && (pubInfo.PubName != pubName || pubInfo.PubAccountId != uint32(accId) || pubInfo.DbId == 0) {
 		return nil, moerr.NewInternalError(ctx, "invalid publication identity")
@@ -2675,10 +2870,10 @@ func readSubscriptionWithSource(ctx context.Context, ses FeSession, subName, pub
 }
 
 func checkSubscriptionValid(ctx context.Context, ses FeSession, dbName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
-	return checkSubscriptionValidWithSource(ctx, ses, dbName, bh, nil)
+	return checkSubscriptionValidWithSource(ctx, ses, dbName, bh, nil, false)
 }
 
-func checkSubscriptionValidWithSource(ctx context.Context, ses FeSession, dbName string, bh BackgroundExec, source *uint64) (*plan.SubscriptionMeta, error) {
+func checkSubscriptionValidWithSource(ctx context.Context, ses FeSession, dbName string, bh BackgroundExec, source *uint64, viewBinding bool) (meta *plan.SubscriptionMeta, err error) {
 	subInfos, err := getSubInfosFromSub(ctx, bh, dbName)
 	if err != nil {
 		return nil, err
@@ -2687,7 +2882,42 @@ func checkSubscriptionValidWithSource(ctx context.Context, ses FeSession, dbName
 	}
 
 	subInfo := subInfos[0]
-	return readSubscriptionWithSource(ctx, ses, subInfo.SubName, subInfo.PubAccountName, subInfo.PubName, bh, source, false)
+	if back, ok := ses.(*backSession); ok && back.GetRestore() && ctx.Value(queryPublicationRestoreViewKey{}) == true {
+		account, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return nil, err
+		}
+		state := queryPublicationRestoreState(ctx)
+		alias := state.subscriptionAliases[queryPublicationRestoreSource{account: account, db: dbName}]
+		if expected := alias.meta; expected != nil &&
+			subInfo.SubAccountId == int32(account) && subInfo.SubName == expected.SubName &&
+			subInfo.PubAccountId == expected.AccountId && subInfo.PubAccountName == expected.AccountName &&
+			subInfo.PubName == expected.Name && subInfo.PubDbName == expected.DbName {
+			// This transaction holds the confirmed grant and can see the alias
+			// it just created. Still check the publication ACL and alias status,
+			// with the target principal, using the current restore transaction.
+			recipient := queryPublicationRestoreViewSession{
+				FeSession: ses,
+				recipient: &TenantInfo{Tenant: alias.recipient, TenantID: account},
+			}
+			return queryPublicationSubscriptionAtStatement(ctx, recipient, subInfo, bh, bh, source, viewBinding)
+		}
+	}
+	owner := upstreamUserSession(ses)
+	if owner == nil || !owner.GetFromRealUser() || defines.IsInternalExecutor(ctx) {
+		return queryPublicationSubscriptionAtStatement(ctx, ses, subInfo, bh, bh, source, viewBinding)
+	}
+	authorityCtx := defines.AttachAccountId(ctx, owner.GetTenantInfo().GetTenantID())
+	authority, _, err := newAuthorizationBackgroundExec(authorityCtx, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer authority.Close()
+	if err = authority.Exec(authorityCtx, "begin;"); err != nil {
+		return nil, err
+	}
+	defer func() { err = finishTxn(authorityCtx, authority, err) }()
+	return queryPublicationSubscriptionAtStatement(ctx, ses, subInfo, bh, authority, source, viewBinding)
 }
 
 func isDbPublishing(ctx context.Context, dbName string, ses FeSession) (ok bool, err error) {

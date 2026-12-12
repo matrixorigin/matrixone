@@ -187,6 +187,32 @@ message SubscriptionMeta {
   string account_name = 4; // pubAccountName
   string sub_name = 5; // subName(subscription side db name)
   string tables = 6; // pubTables (separated by ',')
+  // Empty for physical table publications.
+  string query_definition = 7;
+  uint64 query_database_id = 8;
+}
+
+message QueryPublicationReference {
+  string subscription_name = 1;
+  uint64 subscription_id = 2;
+  uint32 publisher_id = 3;
+  string publication_name = 4;
+  string definition_id = 5;
+  reserved 6; // Main uses typed ViewStep messages here.
+  repeated string origin_views = 7;
+}
+
+message QueryPublicationResultColumn {
+  uint32 position = 1;
+  uint32 reference = 2;
+  string name = 3;
+  QueryPublicationColumnMetadata metadata = 4;
+}
+
+message QueryPublicationColumnMetadata {
+  Type declared_type = 1;
+  uint32 charset = 2;
+  int32 width = 3;
 }
 
 message IndexScanInfo {
@@ -317,6 +343,7 @@ message ColDef {
   // get origin_name by ColDef.GetOriginCaseName(), letter case: origin
   string origin_name = 19;
   GeneratedCol generated_col = 20;
+  QueryPublicationColumnMetadata query_publication_metadata = 200;
 }
 
 message Default {
@@ -1048,6 +1075,11 @@ message Node {
 
   // Field 79 is the optimizer-only filter marker on main.
   reserved 79;
+
+  // Tags 98 and 99 are used by update bookkeeping on 4.2.
+  uint32 query_publication_ref = 200;
+  reserved 201; // Former per-node publication output descriptions.
+  bool query_publication_barrier = 202;
 }
 
 message SnapshotExtraInfo {
@@ -1486,6 +1518,10 @@ message Query {
 
   // Number of expression occurrences that may report a statement warning.
   uint32 warning_expression_count = 27;
+
+  repeated QueryPublicationReference query_publication_references = 30;
+  bool has_query_publication_metadata = 28;
+  repeated QueryPublicationResultColumn query_publication_result_columns = 29;
 }
 
 message TransationControl {

@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -145,6 +146,14 @@ func (tableFunction *TableFunction) Prepare(proc *process.Process) error {
 	switch tblArg.FuncName {
 	case plan2.UpdateRolesTableFunction:
 		tblArg.ctr.state, err = updateRolesPrepare(proc, tblArg)
+	case plan2.QueryPublicationTablesFunction, plan2.QueryPublicationColumnsFunction:
+		tblArg.ctr.executorsForArgs, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, tblArg.Args)
+		if err != nil {
+			return err
+		}
+		tblArg.ctr.argVecs = make([]*vector.Vector, len(tblArg.Args))
+		tblArg.ctr.state = &queryPublicationMetadataState{}
+
 	case "mo_current_roles":
 		tblArg.ctr.state, err = currentRolesPrepare(proc, tblArg)
 	case "unnest":

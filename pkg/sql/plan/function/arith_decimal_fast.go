@@ -750,7 +750,6 @@ func d128DivKernel(shouldError bool) func(v1, v2 []types.Decimal128, rs []types.
 // d64DivKernel returns a batch division kernel for Decimal64 → Decimal128.
 
 func d128Div(v1, v2 []types.Decimal128, rs []types.Decimal128, scale1, scale2 int32, rsnull *nulls.Nulls, shouldError bool) error {
-	bmp := rsnull.GetBitmap()
 	// Compute result scale once (same logic as Decimal128.Div).
 	scale := int32(12)
 	if scale > scale1+6 {
@@ -759,6 +758,11 @@ func d128Div(v1, v2 []types.Decimal128, rs []types.Decimal128, scale1, scale2 in
 	if scale < scale1 {
 		scale = scale1
 	}
+	return d128DivAtScale(v1, v2, rs, scale1, scale2, scale, rsnull, shouldError)
+}
+
+func d128DivAtScale(v1, v2 []types.Decimal128, rs []types.Decimal128, scale1, scale2, scale int32, rsnull *nulls.Nulls, shouldError bool) error {
+	bmp := rsnull.GetBitmap()
 	scaleAdj := scale - scale1 + scale2
 
 	// Pre-compute scale factor for the fast inline path.
@@ -1049,7 +1053,8 @@ func d128DivInline(x types.Decimal128, absY64 uint64, signy uint64,
 	zHi, rem = bits.Div64(0, zHi, absY64)
 	zLo, rem = bits.Div64(rem, zLo, absY64)
 	// Branchless round half-up: round = 1 iff rem >= ceil(absY64/2).
-	_, borrow := bits.Sub64(rem, (absY64+1)>>1, 0)
+	half := (absY64 >> 1) + (absY64 & 1)
+	_, borrow := bits.Sub64(rem, half, 0)
 	round := 1 - borrow
 	zLo, c2 := bits.Add64(zLo, round, 0)
 	zHi += c2

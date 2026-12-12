@@ -132,6 +132,11 @@ func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bi
 		return expr, nil
 	}
 	if mysqlSpecialDisplayColumn(expr) != nil && isSetDisplayValueExpr(expr) {
+		if builder != nil && builder.queryPublication != nil {
+			// The publication binder validates the logical operand before
+			// its SET type is erased by a cast from the raw bitmap.
+			return expr, nil
+		}
 		bitmap, _ := storedSetBitmapExpr(expr)
 		return makePlan2CastExpr(ctx, bitmap, plan.Type{Id: int32(types.T_bool)})
 	}
@@ -658,8 +663,12 @@ func (builder *QueryBuilder) projectedNonReversibleEnumOrdinal(binding *Binding,
 		return nil, nil
 	}
 	col := GetColExpr(*binding.types[pos], binding.tag, pos)
-	ordinal, _, err := builder.projectedEnumOrdinal(col, binding.mysqlSpecialOrderTypes[pos])
-	return ordinal, err
+	ordinal, found, err := builder.projectedEnumOrdinal(col, binding.mysqlSpecialOrderTypes[pos])
+	if !found || err != nil {
+		return nil, err
+	}
+	builder.recordQueryPublicationEnumOrdinal(col, ordinal)
+	return ordinal, nil
 }
 
 // mysqlSpecialOrderTypeForExpr returns the storage type whose definition order

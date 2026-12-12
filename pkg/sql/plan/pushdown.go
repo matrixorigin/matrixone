@@ -38,6 +38,13 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 	builder.optimizationHistory = append(builder.optimizationHistory,
 		fmt.Sprintf("pushdownFilters:before (nodeID: %d, nodeType: %s, filters: %d)", nodeID, builder.qry.Nodes[nodeID].NodeType, len(filters)))
 	node := builder.qry.Nodes[nodeID]
+	if node.QueryPublicationBarrier {
+		builder.pushQueryPublicationMetadataKeys(node, filters, separateNonEquiConds)
+		return nodeID, filters
+	}
+	if builder.hasPartialQueryPublication(nodeID) {
+		return nodeID, filters
+	}
 
 	var canPushdown, cantPushdown []*plan.Expr
 
@@ -196,8 +203,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		}
 		canPushdown = filters
 		if !node.RollupFilter {
+			publicationScope := builder.queryPublicationBoundaryBelow(nodeID)
 			for _, filter := range node.FilterList {
-				canPushdown = append(canPushdown, splitPlanConjunction(applyDistributivity(builder.GetContext(), filter))...)
+				canPushdown = append(canPushdown, builder.splitPushdownConjunction(filter, publicationScope)...)
 			}
 		}
 
@@ -234,6 +242,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			markTag = node.BindingTags[0]
 		}
 
+		publicationScope := builder.queryPublicationBoundaryBelow(nodeID)
 		node.OnList = splitPlanConjunctions(node.OnList)
 
 		getJoinSideForPushdown := getJoinSide
@@ -245,7 +254,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 		if node.JoinType == plan.Node_INNER {
 			for _, cond := range node.OnList {
-				filters = append(filters, splitPlanConjunction(applyDistributivity(builder.GetContext(), cond))...)
+				filters = append(filters, builder.splitPushdownConjunction(cond, publicationScope)...)
 			}
 
 			node.OnList = nil
@@ -258,9 +267,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 		for i, filter := range filters {
 			joinSides[i] = getJoinSideForPushdown(filter, leftTags, rightTags, markTag)
-			if builder.rejectsNullExtendedRightSide(node, filter, leftTags, rightTags, separateNonEquiConds) {
+			if builder.rejectsNullExtendedRightSide(node, filter, leftTags, rightTags, separateNonEquiConds, publicationScope) {
 				for _, cond := range node.OnList {
-					filters = append(filters, splitPlanConjunction(applyDistributivity(builder.GetContext(), cond))...)
+					filters = append(filters, builder.splitPushdownConjunction(cond, publicationScope)...)
 				}
 
 				node.JoinType = plan.Node_INNER
@@ -282,7 +291,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		} else if node.JoinType == plan.Node_LEFT {
 			var newOnList []*plan.Expr
 			for _, cond := range node.OnList {
-				conj := splitPlanConjunction(applyDistributivity(builder.GetContext(), cond))
+				conj := builder.splitPushdownConjunction(cond, publicationScope)
 				for _, conjElem := range conj {
 					side := getJoinSideForPushdown(conjElem, leftTags, rightTags, markTag)
 					if side&JoinSideLeft == 0 {
@@ -299,7 +308,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		if !separateNonEquiConds {
 			var extraFilters []*plan.Expr
 			for i, filter := range filters {
-				if joinSides[i] != JoinSideBoth {
+				if joinSides[i] != JoinSideBoth || (publicationScope && !builder.queryPublicationExprIsTotal(filter)) {
 					continue
 				}
 				switch exprImpl := filter.Expr.(type) {
@@ -327,6 +336,10 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 			switch joinSides[i] {
 			case JoinSideNone:
+				if publicationScope && !builder.queryPublicationExprIsTotal(filter) {
+					cantPushdown = append(cantPushdown, filter)
+					continue
+				}
 				if filter.GetLit().GetBval() {
 					break
 				}
@@ -437,20 +450,20 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		switch node.JoinType {
 		case plan.Node_INNER, plan.Node_SEMI:
 			//inner and semi join can deduce new predicate from both side
-			if deduced := deduceNewFilterList(rightPushdown, node.OnList); len(deduced) > 0 {
+			if deduced := builder.deducePushdownFilters(rightPushdown, node.OnList, publicationScope); len(deduced) > 0 {
 				builder.pushdownFilters(node.Children[0], deduced, separateNonEquiConds)
 			}
-			if deduced := deduceNewFilterList(leftPushdown, node.OnList); len(deduced) > 0 {
+			if deduced := builder.deducePushdownFilters(leftPushdown, node.OnList, publicationScope); len(deduced) > 0 {
 				builder.pushdownFilters(node.Children[1], deduced, separateNonEquiConds)
 			}
 		case plan.Node_RIGHT, plan.Node_ANTI:
 			//right join can deduce new predicate only from right side to left
-			if deduced := deduceNewFilterList(rightPushdown, node.OnList); len(deduced) > 0 {
+			if deduced := builder.deducePushdownFilters(rightPushdown, node.OnList, publicationScope); len(deduced) > 0 {
 				builder.pushdownFilters(node.Children[0], deduced, separateNonEquiConds)
 			}
 		case plan.Node_LEFT, plan.Node_SINGLE:
 			//left join can deduce new predicate only from left side to right
-			if deduced := deduceNewFilterList(leftPushdown, node.OnList); len(deduced) > 0 {
+			if deduced := builder.deducePushdownFilters(leftPushdown, node.OnList, publicationScope); len(deduced) > 0 {
 				builder.pushdownFilters(node.Children[1], deduced, separateNonEquiConds)
 			}
 		}
@@ -582,8 +595,18 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		}
 		projectTag := node.BindingTags[0]
 
+		_, publicationOutput := builder.queryPublicationBoundary(node)
 		for _, filter := range filters {
-			canPushdown = append(canPushdown, replaceColRefs(filter, projectTag, node.ProjectList))
+			if !publicationOutput {
+				canPushdown = append(canPushdown, replaceColRefs(filter, projectTag, node.ProjectList))
+				continue
+			}
+			candidate := replaceColRefs(DeepCopyExpr(filter), projectTag, node.ProjectList)
+			if !builder.queryPublicationExprIsTotal(candidate) {
+				cantPushdown = append(cantPushdown, filter)
+				continue
+			}
+			canPushdown = append(canPushdown, candidate)
 		}
 
 		childID, cantPushdownChild := builder.pushdownFilters(node.Children[0], canPushdown, separateNonEquiConds)
@@ -669,7 +692,7 @@ func (builder *QueryBuilder) rejectsNullExtendedRightSide(
 	node *plan.Node,
 	filter *plan.Expr,
 	leftTags, rightTags map[int32]bool,
-	separateNonEquiConds bool,
+	separateNonEquiConds, publicationScope bool,
 ) bool {
 	if node == nil || node.JoinType != plan.Node_LEFT {
 		return false
@@ -688,6 +711,9 @@ func (builder *QueryBuilder) rejectsNullExtendedRightSide(
 				return false
 			}
 		}
+	}
+	if publicationScope && !builder.queryPublicationExprIsTotal(filter) {
+		return false
 	}
 	return rejectsNull(filter, builder.compCtx.GetProcess())
 }
@@ -800,6 +826,9 @@ END:
 }
 
 func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
+	if builder.hasPartialQueryPublication(nodeID) {
+		return
+	}
 	if builder.optimizerHints != nil && builder.optimizerHints.pushDownLimitToScan != 0 {
 		return
 	}

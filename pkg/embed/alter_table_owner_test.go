@@ -24,7 +24,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
@@ -138,12 +140,39 @@ func TestAlterPreservesTableOwner(t *testing.T) {
 		withOwnerHint("alter table admin_owned rename to still_admin_owned")
 		require.Equal(t, id, identity("still_admin_owned", 0))
 
-		// TRUNCATE recreates the table directly from its SHOW CREATE output.
+		// TRUNCATE preserves the owner and rebinds the publication to the replacement.
+		exec("create publication test_alter_owner_pub database test_alter_owner query (select value_col from renamed) account ()")
+		defer cleanup("drop publication if exists test_alter_owner_pub")
 		id = identity("renamed", storedOwner)
+		var sourceVersion uint32
+		require.NoError(t, conn.QueryRowContext(ctx, "select rel_version from mo_catalog.mo_tables where account_id=0 and rel_id=?", id.physical).Scan(&sourceVersion))
+		assertTruncateSource := func(current tableIDs) {
+			t.Helper()
+			var extraBytes []byte
+			require.NoError(t, conn.QueryRowContext(ctx, "select extra_info from mo_catalog.mo_tables where account_id=0 and rel_id=?", current.physical).Scan(&extraBytes))
+			var extra api.SchemaExtra
+			require.NoError(t, extra.Unmarshal(extraBytes))
+			require.Equal(t, id.physical, extra.TruncateOriginTableId)
+			require.Equal(t, sourceVersion, extra.TruncateOriginSchemaVersion)
+			require.Equal(t, id.logical, extra.TruncateOriginLogicalId)
+
+			var raw string
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select query_definition from mo_catalog.mo_pubs where account_id=0 and pub_name='test_alter_owner_pub'").Scan(&raw))
+			definition, err := pubsub.DecodeQueryPublication(raw)
+			require.NoError(t, err)
+			require.Len(t, definition.Sources, 1)
+			source := definition.Sources[0]
+			require.Equal(t, current.physical, source.PhysicalID)
+			require.Equal(t, current.logical, source.LogicalID)
+			require.Len(t, source.Columns, 1)
+			require.NotEqual(t, pubsub.InvalidQueryPublicationColumn, source.Columns[0].Sequence)
+		}
 		exec("insert into renamed (value_col) values (23)")
 		exec("truncate table renamed")
 		truncated := identity("renamed", storedOwner)
 		replaced(id, truncated)
+		assertTruncateSource(truncated)
 		var index tableIDs
 		err = conn.QueryRowContext(ctx, `select t.rel_id, t.rel_logical_id from mo_catalog.mo_tables t
 			join mo_catalog.mo_indexes i on i.index_table_name=t.relname
@@ -155,6 +184,12 @@ func TestAlterPreservesTableOwner(t *testing.T) {
 		var rows int
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from renamed").Scan(&rows))
 		require.Zero(t, rows)
+
+		// A second physical replacement keeps the first schema origin.
+		exec("truncate table renamed")
+		nextTruncate := identity("renamed", storedOwner)
+		replaced(truncated, nextTruncate)
+		assertTruncateSource(nextTruncate)
 
 		withOwnerHint("create table items (id int primary key) partition by hash(id) partitions 2")
 		exec("insert into items values (7)")

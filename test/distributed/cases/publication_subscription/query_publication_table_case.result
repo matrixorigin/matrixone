@@ -1,0 +1,55 @@
+drop account if exists query_case_author;
+drop account if exists query_case_reader;
+create account query_case_author admin_name 'admin' identified by '111';
+create account query_case_reader admin_name 'admin' identified by '111';
+set global lower_case_table_names = 0;
+select @@lower_case_table_names;
+➤ @@lower_case_table_names[12,0,0]  𝄀
+0
+create database case_source;
+create table case_source.orders(id int primary key);
+create table case_source.Rates(id int primary key, rate decimal(4,0), divisor decimal(4,0));
+insert into case_source.orders values (1),(2);
+insert into case_source.Rates values (1,10,3);
+create publication wrong_case database case_source query
+(select orders.id as order_id, Rates.rate from orders join Rates on orders.id = rates.id)
+account query_case_reader;
+invalid input: missing FROM-clause entry for table 'rates'
+set div_precision_increment = 8;
+set sql_mode = 'ANSI_QUOTES';
+create publication exact_case database case_source query
+(select orders.id as order_id, Rates.rate, Rates.rate / Rates.divisor as ratio
+from orders join Rates on orders.id = Rates.id) account query_case_reader;
+set div_precision_increment = 4;
+set sql_mode = '';
+show create publication exact_case;
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  ¦  sql_mode[12,-1,0]  ¦  div_precision_increment[-5,64,0]  ¦  lower_case_table_names[-5,64,0]  𝄀
+exact_case  ¦  CREATE PUBLICATION `exact_case` DATABASE `case_source` QUERY (select `orders`.`id` as `order_id`, `Rates`.`rate` as `rate`, `Rates`.`rate` / `Rates`.`divisor` as `ratio` from `orders` inner join `Rates` on `orders`.`id` = `Rates`.`id`) ACCOUNT `query_case_reader`  ¦  ANSI_QUOTES  ¦  8  ¦  0
+select @@lower_case_table_names;
+➤ @@lower_case_table_names[12,0,0]  𝄀
+1
+create database case_sub from query_case_author publication exact_case;
+select order_id, rate, ratio from case_sub.exact_case order by order_id;
+➤ order_id[4,32,0]  ¦  rate[3,4,0]  ¦  ratio[3,12,8]  𝄀
+1  ¦  10  ¦  3.33333333
+show column_number from case_sub.EXACT_CASE;
+➤ Number of columns in exact_case[-5,64,0]  𝄀
+3
+set global lower_case_table_names = 0;
+select @@lower_case_table_names;
+➤ @@lower_case_table_names[12,0,0]  𝄀
+0
+show column_number from case_sub.exact_case;
+➤ Number of columns in exact_case[-5,64,0]  𝄀
+3
+show column_number from case_sub.EXACT_CASE;
+no such table case_sub.EXACT_CASE
+show columns from case_sub.EXACT_CASE;
+no such table case_sub.EXACT_CASE
+select * from case_sub.EXACT_CASE;
+no such table case_sub.EXACT_CASE
+drop database case_sub;
+drop publication exact_case;
+drop database case_source;
+drop account query_case_reader;
+drop account query_case_author;

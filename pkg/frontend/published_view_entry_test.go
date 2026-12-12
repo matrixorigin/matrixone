@@ -200,22 +200,31 @@ func TestPublishedViewStatementRequirements(t *testing.T) {
 	const hidden, listed = "hidden_base", "listed_base"
 	def := &plan.TableDef{TblId: 3, DbId: 2, LogicalId: 3, DbName: "src", Name: hidden, TableType: catalog.SystemOrdinaryRel}
 	ref := &plan.ObjectRef{Obj: 3, SchemaName: "src", ObjName: hidden, SubscriptionName: "sub", PubInfo: &plan.PubInfo{TenantId: 20}}
-	q := &plan.Query{Nodes: []*plan.Node{
-		{NodeType: plan.Node_TABLE_SCAN, ObjRef: ref, TableDef: def},
-		{NodeType: plan.Node_TABLE_SCAN, ObjRef: &plan.ObjectRef{SchemaName: "local", ObjName: hidden}, OriginViews: []string{"local.local_v"}},
-	}}
+	q := &plan.Query{
+		Nodes: []*plan.Node{
+			{NodeType: plan.Node_TABLE_SCAN, ObjRef: ref, TableDef: def},
+			{NodeType: plan.Node_TABLE_SCAN, ObjRef: &plan.ObjectRef{SchemaName: "local", ObjName: hidden}, OriginViews: []string{"local.local_v"}},
+			{NodeType: plan.Node_TABLE_SCAN, QueryPublicationRef: 1, ObjRef: &plan.ObjectRef{SchemaName: "query_src", ObjName: "query_base", PubInfo: &plan.PubInfo{TenantId: 30}}},
+		},
+		QueryPublicationReferences: []*plan.QueryPublicationReference{{
+			SubscriptionName: "query_sub", SubscriptionId: 7, PublicationName: "export", PublisherId: 30, DefinitionId: "frozen",
+		}},
+	}
 	p := &plan.Plan{Plan: &plan.Plan_Query{Query: q}}
 	requirements := []plan2.PublishedViewBindingRequirement{
 		{Node: 0, Alias: "sub", Publisher: 20, Database: "src", Name: hidden, TableID: 3, LogicalID: 3, DatabaseID: 2, Kind: catalog.SystemOrdinaryRel},
 		{Node: 2, Alias: "sub", Name: listed, Named: true, Kind: catalog.SystemOrdinaryRel}, // pruned by optimization
 	}
 	tips, _ := extractPrivilegeTipsWithPublishedViews(p, requirements)
-	require.Len(t, tips, 2)
-	require.Equal(t, "sub", tips[0].databaseName)
-	require.Equal(t, listed, tips[0].tableName)
-	require.Equal(t, "local", tips[1].databaseName)
-	require.Equal(t, hidden, tips[1].tableName)
-	require.Equal(t, []string{"local.local_v"}, tips[1].originViews)
+	require.Len(t, tips, 3)
+	require.Equal(t, "query_sub", tips[0].databaseName)
+	require.Equal(t, "export", tips[0].tableName)
+	require.True(t, tips[0].queryPublication)
+	require.Equal(t, "sub", tips[1].databaseName)
+	require.Equal(t, listed, tips[1].tableName)
+	require.Equal(t, "local", tips[2].databaseName)
+	require.Equal(t, hidden, tips[2].tableName)
+	require.Equal(t, []string{"local.local_v"}, tips[2].originViews)
 
 	attempt := &publishedViewAttempt{bound: &plan2.PublishedViewBindingPlan{Plan: p, Requirements: requirements}}
 	_, err := attempt.authorize(context.Background(), nil, &tree.Select{}, &plan.Plan{})

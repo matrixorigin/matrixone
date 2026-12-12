@@ -261,6 +261,44 @@ func TestDropTableSharesSchemaAndAlterKeepsCopyOnWrite(t *testing.T) {
 	require.NoError(t, dropTxn.Commit(context.Background()))
 }
 
+func TestTableAlterPreservesRestoreSourceProvenance(t *testing.T) {
+	defer testutils.AfterTest(t)()
+	ctx := t.Context()
+	catalog := MockCatalog(nil)
+	defer catalog.Close()
+
+	txnMgr := txnbase.NewTxnManager(MockTxnStoreFactory(catalog), MockTxnFactory(catalog), types.NewMockHLCClock(1))
+	txnMgr.Start(ctx)
+	defer txnMgr.Stop()
+
+	createTxn, err := txnMgr.StartTxn(nil)
+	require.NoError(t, err)
+	db, err := createTxn.CreateDatabase("db1", "", "")
+	require.NoError(t, err)
+	schema := MockSchema(4, 0)
+	schema.Name = "tb1"
+	schema.Extra.TruncateOriginTableId = 31
+	schema.Extra.RestoreSourceLogicalId = 17
+	origins := &api.CopyColumnOrigins{PhysicalId: 31,
+		Columns: []*api.CopyColumnOrigin{{Sequence: 1, OriginalPhysicalId: 17, OriginalSequence: 2}},
+	}
+	schema.Extra.CopyColumnOrigins = origins
+	rel, err := db.CreateRelation(schema)
+	require.NoError(t, err)
+	require.NoError(t, createTxn.Commit(ctx))
+
+	alterTxn, err := txnMgr.StartTxn(nil)
+	require.NoError(t, err)
+	table := rel.(*mockTableHandle).entry
+	_, updated, err := table.AlterTable(ctx, alterTxn, api.NewUpdateCommentReq(table.GetDB().GetID(), table.GetID(), "new comment"))
+	require.NoError(t, err)
+	require.Zero(t, updated.Extra.GetTruncateOriginTableId())
+	require.Equal(t, uint64(17), updated.Extra.GetRestoreSourceLogicalId())
+	require.Equal(t, origins, updated.Extra.CopyColumnOrigins)
+	require.NotSame(t, origins, updated.Extra.CopyColumnOrigins)
+	require.NoError(t, alterTxn.Commit(ctx))
+}
+
 func TestTableEntry2(t *testing.T) {
 	defer testutils.AfterTest(t)()
 	catalog := MockCatalog(nil)

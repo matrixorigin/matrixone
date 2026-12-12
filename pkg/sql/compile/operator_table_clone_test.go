@@ -20,20 +20,153 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+func TestTableRestoreSourceProvenance(t *testing.T) {
+	const account = 3
+	ts := timestamp.Timestamp{PhysicalTime: 10, LogicalTime: 5}
+	for _, tt := range []struct {
+		name          string
+		level         tree.CloneLevelType
+		adjust        func(*table_clone.TableCloneCtx)
+		identity      defines.TableIdentity
+		destinationDB string
+		lookup        bool
+		wrongPhysical bool
+		wrongVersion  bool
+		extra         *api.SchemaExtra
+		wantID        uint64
+		wantOriginID  uint64
+		wantOriginVer uint32
+		wantColumn    api.CopyColumnIdentity
+	}{
+		{name: "first table restore anchors the exact historical schema without a publication", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40001}, adjust: func(clone *table_clone.TableCloneCtx) { clone.SrcTblDef.Version = 3 },
+			wantID: 40001, wantOriginID: 40001, wantOriginVer: 3,
+			wantColumn: api.CopyColumnIdentity{PhysicalID: 40001, Sequence: 2, TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 40001, SchemaVersion: 3, Name: "a"}}},
+		{name: "preserve verified legacy truncate root and version", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40000},
+			extra:    &api.SchemaExtra{TruncateOriginTableId: 40000, TruncateOriginSchemaVersion: 3, TruncateOriginLogicalId: 40000},
+			wantID:   40000, wantOriginID: 40000, wantOriginVer: 3,
+			wantColumn: api.CopyColumnIdentity{PhysicalID: 40001, Sequence: 2, UnknownAncestor: true,
+				TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 40000, SchemaVersion: 3, Name: "a"}}},
+		{name: "opaque legacy source anchors its own version and remains unknown further back", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40000}, adjust: func(clone *table_clone.TableCloneCtx) { clone.SrcTblDef.Version = 4 },
+			extra:  &api.SchemaExtra{TruncateOriginTableId: 40000, TruncateOriginSchemaVersion: 3, TruncateOriginLogicalId: 40000},
+			wantID: 40000, wantOriginID: 40001, wantOriginVer: 4,
+			wantColumn: api.CopyColumnIdentity{PhysicalID: 40001, Sequence: 2, UnknownAncestor: true,
+				TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 40001, SchemaVersion: 4, Name: "a"}}},
+		{name: "preserve the historical table's retained ID and existing original column name", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40001, RestoreSourceLogicalID: 40000},
+			extra: &api.SchemaExtra{RestoreSourceLogicalId: 40000, CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 40001, Columns: []*api.CopyColumnOrigin{{
+				Sequence: 2, OriginalPhysicalId: 40000, OriginalSequence: 1, UnknownAncestor: true,
+				TruncateOriginTableId: 39999, TruncateOriginSchemaVersion: 2, TruncateOriginColumn: "original",
+			}}}},
+			wantID: 40000, wantOriginID: 40001,
+			wantColumn: api.CopyColumnIdentity{PhysicalID: 40000, Sequence: 1, UnknownAncestor: true,
+				TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 39999, SchemaVersion: 2, Name: "original"}}},
+		{name: "revalidate the physical table selected in the plan", level: tree.RestoreCloneLevelTable, lookup: true, wrongPhysical: true},
+		{name: "revalidate the schema version selected in the plan", level: tree.RestoreCloneLevelTable, lookup: true, wrongVersion: true},
+		{name: "new destination database incarnation", level: tree.RestoreCloneLevelTable, destinationDB: "51"},
+		{name: "ordinary table clone", level: tree.NormalCloneLevelTable},
+		{name: "database restore", level: tree.RestoreCloneLevelDatabase},
+		{name: "account restore", level: tree.RestoreCloneLevelAccount},
+		{name: "cluster restore", level: tree.RestoreCloneLevelCluster},
+		{name: "different account", level: tree.RestoreCloneLevelTable, adjust: func(clone *table_clone.TableCloneCtx) {
+			clone.ScanSnapshot.Tenant.TenantID++
+		}},
+		{name: "different database", level: tree.RestoreCloneLevelTable, adjust: func(clone *table_clone.TableCloneCtx) {
+			clone.DstDatabaseName = "other_db"
+		}},
+		{name: "different table name", level: tree.RestoreCloneLevelTable, adjust: func(clone *table_clone.TableCloneCtx) {
+			clone.DstTblName = "other_table"
+		}},
+		{name: "no historical snapshot", level: tree.RestoreCloneLevelTable, adjust: func(clone *table_clone.TableCloneCtx) {
+			clone.ScanSnapshot = nil
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := context.WithValue(defines.AttachAccountId(t.Context(), account), tree.CloneLevelCtxKey{}, tt.level)
+			txn := mock_frontend.NewMockTxnOperator(ctrl)
+			storage := mock_frontend.NewMockEngine(ctrl)
+			target := mock_frontend.NewMockDatabase(ctrl)
+			c := &Compile{e: storage, proc: &process.Process{Ctx: ctx, Base: &process.BaseProcess{TxnOperator: txn}}}
+			clone := &table_clone.TableCloneCtx{
+				SrcTblDef:       &plan.TableDef{Name: "t", DbName: "db", TblId: 40001, DbId: 50, TableType: catalog.SystemOrdinaryRel},
+				ScanSnapshot:    &plan.Snapshot{TS: &ts, Tenant: &plan.SnapshotTenant{TenantID: account}},
+				DstTblName:      "t",
+				DstDatabaseName: "db",
+			}
+			clone.SrcTblDef.Cols = []*plan.ColDef{{Name: "a", Seqnum: 2, Typ: plan.Type{Id: int32(types.T_int32)}}}
+			clone.SrcTblDef.LogicalId = tt.identity.LogicalID
+			if tt.adjust != nil {
+				tt.adjust(clone)
+			}
+			if tt.destinationDB != "" {
+				target.EXPECT().GetDatabaseId(ctx).Return(tt.destinationDB)
+			}
+			if tt.lookup {
+				historicalTxn := mock_frontend.NewMockTxnOperator(ctrl)
+				database := mock_frontend.NewMockDatabase(ctrl)
+				relation := mock_frontend.NewMockRelation(ctrl)
+				target.EXPECT().GetDatabaseId(ctx).Return("50")
+				txn.EXPECT().CloneSnapshotOp(ts).Return(historicalTxn)
+				storage.EXPECT().Database(ctx, "db", historicalTxn).Return(database, nil)
+				database.EXPECT().Relation(ctx, "t", nil).Return(relation, nil)
+				database.EXPECT().GetDatabaseId(ctx).Return("50")
+				physical := clone.SrcTblDef.TblId
+				if tt.wrongPhysical {
+					physical++
+				} else {
+					actual := *clone.SrcTblDef
+					if tt.wrongVersion {
+						actual.Version++
+					} else {
+						relation.EXPECT().GetTableIdentity().Return(tt.identity)
+						relation.EXPECT().GetExtraInfo().Return(tt.extra)
+					}
+					relation.EXPECT().GetTableDef(ctx).Return(&actual)
+				}
+				relation.EXPECT().GetTableID(ctx).Return(physical)
+			}
+			got, err := c.queryPublicationTableRestoreSource(clone, target, clone.SrcTblDef)
+			if tt.wrongPhysical || tt.wrongVersion {
+				require.ErrorContains(t, err, "historical source table")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantID, got.logicalID)
+			require.Equal(t, tt.wantOriginID, got.originTableID)
+			require.Equal(t, tt.wantOriginVer, got.originVersion)
+			if tt.wantID == 0 {
+				require.Nil(t, got.columnOrigins)
+			} else {
+				require.Equal(t, map[string]api.CopyColumnIdentity{"a": tt.wantColumn}, got.columnOrigins)
+			}
+		})
+	}
+}
 
 type tableCloneRecordingExecutor struct {
 	result executor.Result

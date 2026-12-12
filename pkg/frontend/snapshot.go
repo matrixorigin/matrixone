@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -30,10 +31,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -41,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type tableType string
@@ -70,9 +74,6 @@ const (
 
 	restoreTableDataByTsFmt = "create table %s clone %s {MO_TS = %d }"
 	//restoreTableDataByTsFmt = "insert into %s SELECT * FROM %s {MO_TS = %d }"
-
-	restoreTableDataByNameFmt = "create table %s clone %s {SNAPSHOT = %s}"
-	//restoreTableDataByNameFmt = "insert into %s SELECT * FROM %s {SNAPSHOT = %s}"
 
 	getPastAccountsFmt = "select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } ORDER BY account_id ASC;"
 
@@ -148,12 +149,6 @@ func restoreTableDataByTsSQL(dbName, tableName string, snapshotTS int64) string 
 	return fmt.Sprintf(restoreTableDataByTsFmt, qualifiedName, qualifiedName, snapshotTS)
 }
 
-func restoreTableDataByNameSQL(dbName, tableName, snapshotName string) string {
-	qualifiedName := qualifiedTableName(dbName, tableName)
-	return fmt.Sprintf(restoreTableDataByNameFmt,
-		qualifiedName, qualifiedName, escapeSQLString(snapshotName))
-}
-
 func showCreateTableSQL(dbName, tableName string) string {
 	return "show create table " + qualifiedTableName(dbName, tableName)
 }
@@ -199,10 +194,12 @@ type tableInfo struct {
 	tblName                string
 	typ                    tableType
 	relKind                string
-	viewDef                string
+	viewDef                string // Raw catalog value, consumed when loading the view's CREATE SQL.
 	batchCloneIndexCatalog bool
 	parallelClone          bool
 	createSql              string
+
+	viewCreation *restoreViewCreationSettings
 }
 
 type accountRecord struct {
@@ -634,6 +631,7 @@ func doDropSnapshot(ctx context.Context, ses *Session, stmt *tree.DropSnapShot) 
 }
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
+	ctx = trackQueryPublicationRestore(ctx)
 	var bh BackgroundExec
 	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELTABLE {
 		bh = ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
@@ -687,6 +685,19 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 
+	restoreOriginalAccount := restoreAccount == toAccountId ||
+		(stmt.ToAccountName == "" || stmt.ToAccountName == stmt.AccountName)
+	if stmt.Level == tree.RESTORELEVELCLUSTER ||
+		(stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELACCOUNT) && restoreOriginalAccount {
+		var owner *uint32
+		if stmt.Level != tree.RESTORELEVELCLUSTER {
+			owner = &restoreAccount
+		}
+		if err = loadPublicationRestoreDependencies(ctx, bh, snapshot.ts, owner, dbName, false); err != nil {
+			return stats, err
+		}
+	}
+
 	// restore cluster
 	if stmt.Level == tree.RESTORELEVELCLUSTER {
 		ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelCluster)
@@ -708,6 +719,16 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, toAccountId)
 		return
+	}
+
+	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELACCOUNT {
+		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, toAccountId); err != nil {
+			return stats, err
+		}
+	} else if stmt.Level == tree.RESTORELEVELTABLE && restoreAccount == toAccountId {
+		if ctx, err = prepareTableQueryPublicationRestore(ctx, bh, toAccountId, dbName, tblName, snapshot.ts); err != nil {
+			return stats, err
+		}
 	}
 
 	ownershipCtx, err := prepareRestoreOwnership(ctx, bh, snapshot.ts, restoreAccount, toAccountId, dbName, tblName)
@@ -815,9 +836,16 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	if len(fkTableMap) > 0 {
-		if err = restoreTablesWithFk(ctx, ses.GetService(), bh, snapshotName, sortedFkTbls, fkTableMap, toAccountId, snapshot.ts); err != nil {
+		if err = restoreTablesWithFk(ctx, ses.GetService(), bh, snapshotName, sortedFkTbls, fkTableMap, restoreAccount, toAccountId, snapshot.ts); err != nil {
 			return
 		}
+	}
+
+	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
+		return stats, err
+	}
+	if err = replayScopedQueryPublications(ctx, bh, toAccountId); err != nil {
+		return stats, err
 	}
 
 	if len(viewMap) > 0 {
@@ -1026,7 +1054,7 @@ func deleteCurFkTables(
 			}
 
 			getLogger(sid).Debug(fmt.Sprintf("start to drop table: %v", tblInfo.tblName))
-			if err = bh.Exec(ctx, dropTableIfExistsSQL(tblInfo.dbName, tblInfo.tblName)); err != nil {
+			if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, dropTableIfExistsSQL(tblInfo.dbName, tblInfo.tblName)); err != nil {
 				return
 			}
 		}
@@ -1247,17 +1275,13 @@ func restoreToDatabaseOrTable(
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to create database: %v", snapshotName, dbName))
 	if isSubDb {
 
-		// check if the publication exists
-		// if the publication exists, create the db with the publication
-		// else skip restore the db
-
-		var isPubExist bool
-		isPubExist, err = checkPubExistOrNot(toCtx, sid, bh, snapshotName, dbName, snapshotTs)
+		var replayable bool
+		replayable, err = canReplaySubscription(toCtx, sid, bh, snapshotName, dbName, snapshotTs, restoreAccount)
 		if err != nil {
 			return err
 		}
-		if !isPubExist {
-			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, no publication", snapshotName, dbName))
+		if !replayable {
+			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, publication unavailable to recipient", snapshotName, dbName))
 			return
 		}
 
@@ -1324,7 +1348,7 @@ func restoreToDatabaseOrTable(
 			return
 		}
 
-		if err = recreateTable(ctx, sid, bh, snapshotName, tblInfo, toAccountId, snapshotTs); err != nil {
+		if err = recreateTable(ctx, sid, bh, snapshotName, tblInfo, restoreAccount, toAccountId, snapshotTs); err != nil {
 			return
 		}
 	}
@@ -1376,7 +1400,7 @@ func restoreSystemDatabase(
 			return
 		}
 
-		if err = recreateTable(ctx, sid, bh, snapshotName, tblInfo, toAccountId, snapshotTs); err != nil {
+		if err = recreateTable(ctx, sid, bh, snapshotName, tblInfo, restoreAccount, toAccountId, snapshotTs); err != nil {
 			return
 		}
 	}
@@ -1395,20 +1419,16 @@ func restoreToSubDb(
 	// account, while CREATE DATABASE must run in the (possibly re-created)
 	// target account. Keeping both identities avoids assuming account IDs survive
 	// a cluster restore.
-	sourceCtx := defines.AttachAccountId(ctx, subDb.sourceAccount)
-	var isPubExist bool
-	isPubExist, err = checkPubExistOrNot(sourceCtx, sid, bh, snapshotName, subDb.dbName, subDb.snapshotTs)
+	targetCtx := defines.AttachAccountId(ctx, subDb.targetAccount)
+	replayable, err := canReplaySubscription(targetCtx, sid, bh, snapshotName, subDb.dbName, subDb.snapshotTs, subDb.sourceAccount)
 	if err != nil {
 		return err
 	}
-	if !isPubExist {
-		// A snapshot can contain a subscription whose publication was already
-		// deleted. Preserve the existing skip policy, but never discard query errors.
-		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, no publication", snapshotName, subDb.dbName))
+	if !replayable {
+		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, publication unavailable to recipient", snapshotName, subDb.dbName))
 		return nil
 	}
 
-	targetCtx := defines.AttachAccountId(ctx, subDb.targetAccount)
 	targetCtx, err = prepareSubscriptionRestoreOwnership(targetCtx, bh, subDb.snapshotTs, subDb.sourceAccount, subDb.targetAccount, subDb.dbName)
 	if err != nil {
 		return err
@@ -1455,6 +1475,7 @@ func restoreTablesWithFk(
 	snapshotName string,
 	sortedFkTbls []string,
 	fkTableMap map[string]*tableInfo,
+	restoreAccount uint32,
 	toAccountId uint32,
 	snapshotTs int64) (err error) {
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to drop fk related tables", snapshotName))
@@ -1465,7 +1486,7 @@ func restoreTablesWithFk(
 		// e.g. t1.pk <- t2.fk, we only want to restore t2, fkTableMap[t1.key] is nil, ignore t1
 		if tblInfo := fkTableMap[key]; tblInfo != nil {
 			getLogger(sid).Debug(fmt.Sprintf("[%s] start to restore table with fk: %v, restore timestamp: %d", snapshotName, tblInfo.tblName, snapshotTs))
-			if err = recreateTable(ctx, sid, bh, snapshotName, tblInfo, toAccountId, snapshotTs); err != nil {
+			if err = recreateTable(ctx, sid, bh, snapshotName, tblInfo, restoreAccount, toAccountId, snapshotTs); err != nil {
 				return
 			}
 		}
@@ -1552,76 +1573,107 @@ func sortedViewInfos(
 	toAccountId uint32,
 ) ([]string, error) {
 
-	var (
-		err         error
-		snapshot    *plan.Snapshot
-		sortedViews []string
-		oldSnapshot *plan.Snapshot
-	)
-
-	if inputSnapshot != nil {
-		snapshot = inputSnapshot
-	} else if len(snapshotName) != 0 {
+	snapshot := inputSnapshot
+	if snapshot == nil && snapshotName != "" {
+		var err error
 		snapshot, err = getSnapshotPlanWithSharedBh(ctx, bh, fromAccountId, snapshotName)
 		if err != nil {
 			return nil, err
 		}
 	}
+	return sortRestoreViewDependencies(defines.AttachAccountId(ctx, toAccountId), ses, snapshot, viewMap)
+}
 
+var errRestoreViewSkippedAlias = moerr.NewInternalErrorNoCtx("view depends on a skipped query subscription")
+
+func sortRestoreViewDependencies(
+	ctx context.Context,
+	ses *Session,
+	snapshot *plan.Snapshot,
+	viewMap map[string]*tableInfo,
+) ([]string, error) {
 	if len(viewMap) == 0 {
 		return nil, nil
 	}
 	compCtx := ses.GetTxnCompileCtx()
+	oldDatabase := compCtx.GetDatabase()
+	defer compCtx.SetDatabase(oldDatabase)
 	if snapshot != nil {
-		oldSnapshot = compCtx.GetSnapshot()
+		oldSnapshot := compCtx.GetSnapshot()
 		compCtx.SetSnapshot(snapshot)
-		defer func() {
-			compCtx.SetSnapshot(oldSnapshot)
-		}()
+		defer compCtx.SetSnapshot(oldSnapshot)
 	}
 
-	g := toposort{next: make(map[string][]string)}
-	for key, viewEntry := range viewMap {
-		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore view: %v", snapshotName, viewEntry.tblName))
-		stmts, err := parseViewCreateSQLForRestore(ctx, viewEntry, 1)
+	var resolveSubscription func(string) (*plan.SubscriptionMeta, error)
+	if state := queryPublicationRestoreState(ctx); state != nil && len(state.subscriptionAliases) > 0 {
+		account, err := defines.GetAccountId(ctx)
 		if err != nil {
 			return nil, err
 		}
-
-		compCtx.SetDatabase(viewEntry.dbName)
-		// build create sql to find dependent views
-		_, err = plan.BuildPlan(compCtx, stmts[0], false)
-		freeStatements(stmts)
-		if err != nil {
-			getLogger(ses.GetService()).Debug(fmt.Sprintf("try to build view %v failed, try to build it again", viewEntry.tblName))
-			stmts, err = parseViewCreateSQLForRestore(ctx, viewEntry, 0)
-			if err != nil {
-				return nil, err
+		resolveSubscription = func(database string) (*plan.SubscriptionMeta, error) {
+			alias, tracked := state.subscriptionAliases[queryPublicationRestoreSource{account: account, db: database}]
+			if tracked && alias.meta == nil {
+				return nil, errRestoreViewSkippedAlias
 			}
-			_, err = plan.BuildPlan(compCtx, stmts[0], false)
-			freeStatements(stmts)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		g.addVertex(key)
-		for _, depView := range compCtx.GetViews() {
-			depView, err = normalizeViewDependencyKey(depView)
-			if err != nil {
-				return nil, err
-			}
-			g.addEdge(depView, key)
+			return alias.meta, nil
 		}
 	}
+	g := toposort{next: make(map[string][]string)}
+	for key, viewEntry := range viewMap {
+		// Background CREATE VIEW tries exact names before its lowercase retry.
+		// A case-folded lookup must not be the first proof of an omitted alias.
+		deps, err := collectRestoreViewDependencies(ctx, compCtx, snapshot, viewEntry, 0, resolveSubscription)
+		if err != nil && !errors.Is(err, errRestoreViewSkippedAlias) {
+			deps, err = collectRestoreViewDependencies(ctx, compCtx, snapshot, viewEntry, 1, resolveSubscription)
+		}
+		if errors.Is(err, errRestoreViewSkippedAlias) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		g.addVertex(key)
+		for _, depView := range deps {
+			depKey, err := normalizeViewDependencyKey(depView)
+			if err != nil {
+				return nil, err
+			}
+			g.addEdge(depKey, key)
+		}
+	}
+	return g.sort()
+}
 
-	// toposort
-	sortedViews, err = g.sort()
+type restoreViewCompilerContext struct {
+	*TxnCompilerContext
+	lowerCaseTableNames int64
+}
+
+func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
+	return c.lowerCaseTableNames
+}
+
+func collectRestoreViewDependencies(
+	ctx context.Context,
+	compCtx *TxnCompilerContext,
+	snapshot *plan.Snapshot,
+	viewEntry *tableInfo,
+	lowerCaseTableNames int64,
+	resolveSubscription func(string) (*plan.SubscriptionMeta, error),
+) ([]string, error) {
+	stmts, defaultDatabase, err := parseViewCreateSQLForRestore(ctx, viewEntry, lowerCaseTableNames)
 	if err != nil {
 		return nil, err
 	}
-
-	return sortedViews, nil
+	defer freeStatements(stmts)
+	compCtx.SetDatabase(defaultDatabase)
+	if len(stmts) == 1 {
+		if stmt, ok := stmts[0].(*tree.CreateView); ok {
+			binding := restoreViewCompilerContext{TxnCompilerContext: compCtx, lowerCaseTableNames: lowerCaseTableNames}
+			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
+		}
+	}
+	return nil, moerr.NewInternalError(ctx, "expected a stored CREATE VIEW statement")
 }
 
 func recreateTable(
@@ -1630,6 +1682,7 @@ func recreateTable(
 	bh BackgroundExec,
 	snapshotName string,
 	tblInfo *tableInfo,
+	restoreAccount uint32,
 	toAccountId uint32,
 	snapshotTs int64,
 ) (err error) {
@@ -1640,11 +1693,6 @@ func recreateTable(
 	getLogger(sid).Debug(
 		fmt.Sprintf("[%s] start to restore table: %v, restore timestamp: %d",
 			snapshotName, tblInfo.tblName, snapshotTs))
-
-	curAccountId, err := defines.GetAccountId(ctx)
-	if err != nil {
-		return
-	}
 
 	ctx = defines.AttachAccountId(ctx, toAccountId)
 	tableRecreated := true
@@ -1667,7 +1715,7 @@ func recreateTable(
 
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to drop table: %v,", snapshotName, tblInfo.tblName))
 	sql := dropTableIfExistsSQL("", tblInfo.tblName)
-	if err = bh.Exec(ctx, sql); err != nil {
+	if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, sql); err != nil {
 		return
 	}
 
@@ -1683,12 +1731,13 @@ func recreateTable(
 		}
 	}
 
-	if curAccountId == toAccountId {
+	if restoreAccount == toAccountId {
+		cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, tblInfo.dbName, tblInfo.tblName)
 		// insert data
 		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
 		beginTime := time.Now()
 		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
-		if err = bh.Exec(ctx, insertIntoSql); err != nil {
+		if err = bh.Exec(cloneCtx, insertIntoSql); err != nil {
 			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
 				err = nil
 				tableRecreated = false
@@ -1698,10 +1747,13 @@ func recreateTable(
 		}
 		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
 	} else {
-		insertIntoSql := restoreTableDataByNameSQL(tblInfo.dbName, tblInfo.tblName, snapshotName)
+		// The restore already authorized the snapshot and resolved its source
+		// tenant. Looking up its name again in a recreated tenant would consult
+		// that tenant's unrelated snapshot catalog.
+		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
 		beginTime := time.Now()
 		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
-		if err = bh.ExecRestore(ctx, insertIntoSql, curAccountId, toAccountId); err != nil {
+		if err = bh.ExecRestore(ctx, insertIntoSql, restoreAccount, toAccountId); err != nil {
 			return
 		}
 		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
@@ -1709,15 +1761,23 @@ func recreateTable(
 	if !tableRecreated {
 		return nil
 	}
-	return restoreBranchLineage(ctx, bh, &cloneReceipt{
-		srcDb:      tblInfo.dbName,
-		srcTbl:     tblInfo.tblName,
-		dstDb:      tblInfo.dbName,
-		dstTbl:     tblInfo.tblName,
-		srcAccount: toAccountId,
-		toAccount:  toAccountId,
-		snapshotTS: snapshotTs,
-	})
+	var receipt *cloneReceipt
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	if level == tree.RestoreCloneLevelTable || level == tree.RestoreCloneLevelDatabase {
+		receipt = &cloneReceipt{
+			srcDb:      tblInfo.dbName,
+			srcTbl:     tblInfo.tblName,
+			dstDb:      tblInfo.dbName,
+			dstTbl:     tblInfo.tblName,
+			srcAccount: toAccountId,
+			toAccount:  toAccountId,
+			snapshotTS: snapshotTs,
+		}
+		if err = restoreBranchLineage(ctx, bh, receipt); err != nil {
+			return err
+		}
+	}
+	return recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo, receipt)
 }
 
 func needSkipDb(dbName string) bool {
@@ -2177,6 +2237,7 @@ func getTableInfos(
 	}
 
 	return fillTableCreateSQLsForRestore(
+		ctx,
 		sid,
 		fmt.Sprint(snapshot),
 		tableInfos,
@@ -2187,6 +2248,7 @@ func getTableInfos(
 }
 
 func fillTableCreateSQLsForRestore(
+	ctx context.Context,
 	sid string,
 	restoreSource string,
 	tableInfos []*tableInfo,
@@ -2194,6 +2256,14 @@ func fillTableCreateSQLsForRestore(
 ) ([]*tableInfo, error) {
 	restorable := make([]*tableInfo, 0, len(tableInfos))
 	for _, tblInfo := range tableInfos {
+		if tblInfo.typ == view {
+			if err := tblInfo.loadViewCreation(ctx); err != nil {
+				return nil, err
+			}
+			restorable = append(restorable, tblInfo)
+			continue
+		}
+
 		createSQL, err := getCreateSQL(tblInfo)
 		if err != nil {
 			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
@@ -2217,13 +2287,63 @@ func fillTableCreateSQLsForRestore(
 
 const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
 
-func parseViewCreateSQLForRestore(ctx context.Context, tblInfo *tableInfo, lowerCaseTableNames int64) ([]tree.Statement, error) {
-	parserSQLMode, err := viewParserSQLModeForRestore(tblInfo.viewDef)
-	if err != nil {
-		return nil, err
+type restoreViewCreationKey struct{}
+
+type restoreViewCreationSettings struct {
+	defaultDatabase string
+	parserSQLMode   string
+	securityType    string
+}
+
+func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
+	if tblInfo.viewCreation != nil {
+		return *tblInfo.viewCreation
+	}
+	return restoreViewCreationSettings{
+		defaultDatabase: tblInfo.dbName,
+		parserSQLMode:   legacyViewParserSQLModeForRestore,
+		securityType:    viewSecurityDefiner,
+	}
+}
+
+func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
+	var data plan.ViewData
+	if tblInfo.viewDef != "" {
+		if err := json.Unmarshal([]byte(tblInfo.viewDef), &data); err != nil {
+			return moerr.NewInternalErrorf(ctx, "invalid stored definition for view %s.%s: %v", tblInfo.dbName, tblInfo.tblName, err)
+		}
+	}
+	if strings.TrimSpace(data.Stmt) == "" {
+		return moerr.NewInternalErrorf(ctx, "missing stored CREATE VIEW statement for %s.%s", tblInfo.dbName, tblInfo.tblName)
 	}
 
-	return parsers.ParseWithSQLMode(ctx, dialect.MYSQL, tblInfo.createSql, lowerCaseTableNames, parserSQLMode)
+	settings := tblInfo.viewCreationSettings()
+	if data.DefaultDatabase != "" {
+		settings.defaultDatabase = data.DefaultDatabase
+	}
+	if data.SQLMode != nil {
+		settings.parserSQLMode = *data.SQLMode
+	}
+	if data.SecurityType != "" {
+		switch securityType := strings.ToUpper(strings.TrimSpace(data.SecurityType)); securityType {
+		case viewSecurityDefiner, viewSecurityInvoker:
+			settings.securityType = securityType
+		default:
+			return moerr.NewInternalErrorf(ctx, "invalid stored security type %q for view %s.%s", data.SecurityType, tblInfo.dbName, tblInfo.tblName)
+		}
+	}
+	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
+	// a SQL string literal, which can consume escapes before we reparse it.
+	tblInfo.createSql = data.Stmt
+	tblInfo.viewCreation = &settings
+	tblInfo.viewDef = ""
+	return nil
+}
+
+func parseViewCreateSQLForRestore(ctx context.Context, tblInfo *tableInfo, lowerCaseTableNames int64) ([]tree.Statement, string, error) {
+	settings := tblInfo.viewCreationSettings()
+	stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, tblInfo.createSql, lowerCaseTableNames, settings.parserSQLMode)
+	return stmts, settings.defaultDatabase, err
 }
 
 func executeViewCreateSQLForRestore(ctx context.Context, bh BackgroundExec, tblInfo *tableInfo) error {
@@ -2231,26 +2351,17 @@ func executeViewCreateSQLForRestore(ctx context.Context, bh BackgroundExec, tblI
 	if err != nil {
 		return err
 	}
-	parserSQLMode, err := viewParserSQLModeForRestore(tblInfo.viewDef)
-	if err != nil {
-		return err
+	settings := tblInfo.viewCreationSettings()
+	if settings.defaultDatabase == tblInfo.dbName {
+		settings.defaultDatabase = ""
 	}
-	return bh.ExecWithSQLMode(ctx, tblInfo.createSql, parserSQLMode)
-}
-
-func viewParserSQLModeForRestore(viewDef string) (string, error) {
-	if viewDef == "" {
-		return legacyViewParserSQLModeForRestore, nil
+	// Preserve the historical binding environment without issuing USE. The
+	// stored default may be unavailable and unused by this qualified view.
+	ctx = context.WithValue(ctx, restoreViewCreationKey{}, &settings)
+	if state := queryPublicationRestoreState(ctx); state != nil && len(state.subscriptionAliases) != 0 {
+		ctx = context.WithValue(ctx, queryPublicationRestoreViewKey{}, true)
 	}
-
-	var data plan.ViewData
-	if err := json.Unmarshal([]byte(viewDef), &data); err != nil {
-		return "", err
-	}
-	if data.SQLMode == nil {
-		return legacyViewParserSQLModeForRestore, nil
-	}
-	return *data.SQLMode, nil
+	return bh.ExecWithSQLMode(ctx, tblInfo.createSql, settings.parserSQLMode)
 }
 
 func getCreateDatabaseSql(ctx context.Context,
@@ -2729,6 +2840,11 @@ func restoreToCluster(ctx context.Context,
 		}
 	}
 
+	// Hold every existing target before any account or database is modified.
+	if ctx, err = lockQueryPublicationClusterRestore(ctx, bh, currentExistsAccount, toDropAccount, dropedAccounts); err != nil {
+		return err
+	}
+
 	// drop account
 	for _, account := range toDropAccount {
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to drop account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
@@ -2872,11 +2988,18 @@ func restoreToAccountUsingCluster(
 		}
 	}
 
+	if destAccount == "" || destAccount == srcAccount {
+		historicalAccount := uint32(ar.accountId)
+		if err = loadPublicationRestoreDependencies(ctx, bh, snapshotTs, &historicalAccount, "", false); err != nil {
+			return err
+		}
+	}
+
 	err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, *ar, uint64(toAccountId), nil, isRestoreToCluster, isNeedToCleanToDatabase)
 	if err != nil {
 		return err
 	}
-	return err
+	return replayScopedQueryPublications(ctx, bh, toAccountId)
 }
 
 func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, snapshotName string, account accountRecord) (err error) {
@@ -2914,7 +3037,7 @@ func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, 
 	defer func() {
 		bh.SetRestore(true)
 	}()
-	err = InitGeneralTenant(ctx, bh, ses, stmt)
+	err = initGeneralTenant(ctx, bh, ses, stmt, true)
 	if err != nil {
 		return
 	}
@@ -2975,6 +3098,11 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore dropped account: %v, account id: %d to new account id: %d, restore timestamp: %d", snapshotName, account.accountName, account.accountId, toAccountId, snapshotTs))
 	fromAccount := account.accountId
+	if isNeedToCleanToDatabase && !isRestoreCluster {
+		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, uint32(toAccountId)); err != nil {
+			return err
+		}
+	}
 	ownershipCtx, err := prepareRestoreOwnership(ctx, bh, snapshotTs, uint32(fromAccount), uint32(toAccountId), "", "")
 	if err != nil {
 		return err
@@ -3345,64 +3473,152 @@ func createPubs(
 		// Account IDs change on recreation. User and role IDs are retained by
 		// this branch's account catalog clone, unlike the account identity.
 		toCtx := defines.AttachAccount(ctx, uint32(targetAccount.Id), pubInfo.Creator, pubInfo.Owner)
-		getLogger(sid).Debug(fmt.Sprintf("[%s] create pub: create pub sql: %s", snapshotName, pubInfo.GetCreateSql()))
-		var stmt tree.Statement
-		stmt, err = mysql.ParseOne(toCtx, pubInfo.GetCreateSql(), 1)
-		if err != nil {
-			return
+		var ts int64
+		state := queryPublicationRestoreState(ctx)
+		if state != nil {
+			ts = state.ts
 		}
-
-		err = createPublication(toCtx, bh, stmt.(*tree.CreatePublication))
-		stmt.Free()
-		if err != nil {
-			return
+		if err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, ts); err != nil {
+			return err
+		}
+		if state != nil && pubInfo.IsQuery() {
+			if state.replayedPublishers == nil {
+				state.replayedPublishers = make(map[queryPublicationRestoreSource]uint32)
+			}
+			state.replayedPublishers[queryPublicationRestoreSource{account: pubInfo.PubAccountId, table: pubInfo.PubName}] = uint32(targetAccount.Id)
 		}
 	}
 	return
 }
 
-func checkPubExistOrNot(
+// canReplaySubscription uses the historical alias to locate the publication,
+// then checks the current grant to the recipient that will run CREATE DATABASE.
+func canReplaySubscription(
 	ctx context.Context,
 	sid string,
 	bh BackgroundExec,
-	snapshotName string,
+	restoreName string,
 	subName string,
-	timestampTs int64,
+	restoreTS int64,
+	sourceAccount uint32,
 ) (bool, error) {
-	getLogger(sid).Debug(fmt.Sprintf("[%s] start to check pub exist or not", snapshotName))
-	subInfos, err := getSubInfosFromSubWithSnapshot(
-		ctx,
-		sid,
-		bh,
-		snapshotName,
-		subName,
-		timestampTs)
+	sourceCtx := defines.AttachAccountId(ctx, sourceAccount)
+	subInfos, err := getSubInfosFromSubWithSnapshot(sourceCtx, sid, bh, restoreName, subName, restoreTS)
 	if err != nil {
 		return false, err
-	} else if len(subInfos) == 0 {
+	}
+	if len(subInfos) == 0 {
 		return false, moerr.NewInternalErrorf(ctx, "there is no subscription for database %s", subName)
 	}
-
-	subInfo := subInfos[0]
-	var isPubValid bool
-	isPubValid, err = checkPubValid(
-		ctx,
-		sid,
-		bh,
-		subInfo.PubAccountName,
-		subInfo.PubName)
-
+	sub := subInfos[0]
+	pub, err := readPublicationForSubscriptionRestore(ctx, bh, sub.PubAccountName, sub.PubName)
 	if err != nil {
-		getLogger(sid).Debug(fmt.Sprintf("[%s] check pub exist or not error: %v", snapshotName, err))
 		return false, err
 	}
-
-	if !isPubValid {
-		getLogger(sid).Debug(fmt.Sprintf("[%s] pub %s is not valid", snapshotName, subInfo.PubName))
-		return false, nil
+	state := queryPublicationRestoreState(ctx)
+	historicalPublisher := uint32(sub.PubAccountId)
+	samePublisher := pub != nil && pub.PubAccountId == historicalPublisher
+	if state != nil && pub != nil && !samePublisher {
+		remapped, ok := state.replayedPublishers[queryPublicationRestoreSource{account: historicalPublisher, table: sub.PubName}]
+		samePublisher = ok && remapped == pub.PubAccountId
 	}
+	if samePublisher && pub.InvalidScope {
+		return true, nil
+	}
+	if pub == nil || !samePublisher || !pub.IsQuery() {
+		if state != nil && sub.PubTables == "" {
+			historicalQuery, err := isHistoricalQuerySubscription(ctx, bh, sub, restoreTS)
+			if err != nil {
+				return false, err
+			}
+			if historicalQuery {
+				target, err := defines.GetAccountId(ctx)
+				if err != nil {
+					return false, err
+				}
+				state.rememberSubscriptionAlias(target, subName, queryPublicationRestoreAlias{})
+				return false, nil
+			}
+		}
+		// Preserve physical publication replay. An unverified identity may
+		// never substitute a current QUERY publication for a historical alias.
+		return pub != nil && !pub.IsQuery(), nil
+	}
+	targetAccount, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return false, err
+	}
+	system := defines.AttachAccountId(ctx, catalog.System_Account)
+	query := fmt.Sprintf("select account_name from mo_catalog.mo_account where account_id = %d", targetAccount)
+	recipients, err := getStringColsList(system, bh, query, 0)
+	if err != nil {
+		return false, err
+	}
+	if len(recipients) != 1 {
+		return false, moerr.NewInternalErrorf(ctx, "cannot resolve subscription restore target account %d", targetAccount)
+	}
+	replayable := false
+	if pub.InSubAccounts(recipients[0][0]) {
+		// Take the same name lock as CREATE even if this database is absent.
+		// Both paths acquire the database name before the subscription row.
+		if err := lockRestoreSubscriptionDatabase(ctx, bh, subName); err != nil {
+			return false, err
+		}
+		// ALTER/DROP modify this same row. Hold its exact key before normal
+		// CREATE checks the grant and claims the empty subscription slot.
+		query := fmt.Sprintf("select pub_name from mo_catalog.mo_subs where pub_account_name = %s and pub_name = %s and sub_account_id = %d and pub_account_id = %d and status = %d for update",
+			sqlquote.String(sub.PubAccountName), sqlquote.String(sub.PubName), targetAccount, pub.PubAccountId, pubsub.SubStatusNormal)
+		grant, err := getStringColsList(defines.WithExactCatalogRows(system), bh, query, 0)
+		if err != nil {
+			return false, err
+		}
+		if len(grant) > 1 {
+			return false, moerr.NewInternalErrorf(ctx, "ambiguous subscription restore grant for %s.%s", sub.PubAccountName, sub.PubName)
+		}
+		replayable = len(grant) == 1
+	}
+	if state := queryPublicationRestoreState(ctx); state != nil {
+		var alias queryPublicationRestoreAlias
+		if replayable {
+			// The outer dependency planner cannot see an alias rebuilt in the
+			// open restore transaction. Only its schema-only pass uses these columns.
+			alias.meta = &plan.SubscriptionMeta{
+				SubName: subName, Name: pub.PubName, AccountId: int32(pub.PubAccountId), AccountName: pub.PubAccountName,
+				DbName: pub.DbName, QueryDefinition: pub.QueryDefinition,
+			}
+			alias.recipient = recipients[0][0]
+		}
+		state.rememberSubscriptionAlias(targetAccount, subName, alias)
+	}
+	return replayable, nil
+}
 
-	return true, nil
+func isHistoricalQuerySubscription(ctx context.Context, bh BackgroundExec, sub *pubsub.SubInfo, ts int64) (bool, error) {
+	hasCatalog, err := hasTableQueryPublicationCatalog(ctx, bh, ts)
+	if err != nil || !hasCatalog {
+		return false, err
+	}
+	system := defines.AttachAccountId(ctx, catalog.System_Account)
+	sql := fmt.Sprintf("select pub_name from mo_catalog.mo_pubs {MO_TS = %d} where account_id = %d and pub_name = %s and scope_kind = %d",
+		ts, sub.PubAccountId, sqlquote.String(sub.PubName), pubsub.PublicationScopeQuery)
+	rows, err := getStringColsList(system, bh, sql, 0)
+	if err != nil {
+		return false, err
+	}
+	return len(rows) == 1, nil
+}
+
+func lockRestoreSubscriptionDatabase(ctx context.Context, bh BackgroundExec, database string) error {
+	locker, ok := bh.(catalogLockBackgroundExec)
+	if !ok {
+		return moerr.NewInternalError(ctx, "subscription restore requires a native background executor")
+	}
+	return locker.execWithProcessHook(ctx, "select 1", func(ctx context.Context, proc *process.Process) error {
+		if proc == nil || proc.GetSessionInfo() == nil {
+			return moerr.NewInternalError(ctx, "subscription restore background process is unavailable")
+		}
+		return compile.LockSubscriptionDatabaseName(proc.GetSessionInfo().StorageEngine, proc, database)
+	})
 }
 
 func getSubInfosFromSubWithSnapshot(
@@ -3446,53 +3662,25 @@ func getSubInfosFromSubWithSnapshot(
 	return extractSubInfosFromExecResult(ctx, erArray)
 }
 
-func checkPubValid(
+func readPublicationForSubscriptionRestore(
 	ctx context.Context,
-	sid string,
 	bh BackgroundExec,
-	pubAccountName,
-	pubName string) (isPubValid bool, err error) {
-
-	var (
-		sql     string
-		erArray []ExecResult
-		accId   int64
-	)
-
-	newCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	//get pubAccountId from publication info
-	if sql, err = getSqlForAccountIdAndStatus(newCtx, pubAccountName, true); err != nil {
-		return
-	}
-
-	getLogger(sid).Debug(fmt.Sprintf("check subscription %s exist or not: get account id sql: %s", pubName, sql))
-	bh.ClearExecResultSet()
-	if err = bh.Exec(newCtx, sql); err != nil {
-		return
-	}
-
-	if erArray, err = getResultSet(newCtx, bh); err != nil {
-		return
-	}
-
-	if !execResultArrayHasData(erArray) {
-		return false, nil
-	}
-	if accId, err = erArray[0].GetInt64(newCtx, 0, 0); err != nil {
-		return
-	}
-
-	//check the publication is already exist or not
-	newCtx = defines.AttachAccountId(ctx, uint32(accId))
-	pubInfo, err := getPubInfo(newCtx, bh, pubName)
+	pubAccountName, pubName string,
+) (*pubsub.PubInfo, error) {
+	system := defines.AttachAccountId(ctx, catalog.System_Account)
+	sql, err := getSqlForAccountIdAndStatus(system, pubAccountName, true)
 	if err != nil {
-		return
+		return nil, err
 	}
-	if pubInfo == nil {
-		return false, nil
+	rows, err := executeSQLInBackgroundSession(system, bh, sql)
+	if err != nil || !execResultArrayHasData(rows) {
+		return nil, err
 	}
-
-	return true, nil
+	account, err := rows[0].GetInt64(system, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	return getPubInfo(defines.AttachAccountId(ctx, uint32(account)), bh, pubName)
 }
 
 func checkDbWhetherSub(ctx context.Context, createDbsql string) (bool, error) {
@@ -3554,6 +3742,10 @@ func getAccountFromPublication(ctx context.Context, bh BackgroundExec, pubAccoun
 			FROM mo_catalog.mo_pubs 
 			WHERE account_name = '%s' AND pub_name = '%s'`, strings.ReplaceAll(pubAccountName, "'", "''"), strings.ReplaceAll(pubName, "'", "''"))
 
+	if scope, definition := publicationCatalogColumns(ctx, bh, 0); scope != "" {
+		queryPubSQL = strings.Replace(queryPubSQL, "table_list, account_list", "table_list, account_list, "+scope+", "+definition, 1)
+	}
+
 	bh.ClearExecResultSet()
 	err = bh.Exec(systemCtx, queryPubSQL)
 	if err != nil {
@@ -3567,6 +3759,10 @@ func getAccountFromPublication(ctx context.Context, bh BackgroundExec, pubAccoun
 
 	if !execResultArrayHasData(erArray) {
 		return 0, "", moerr.NewInternalErrorf(ctx, "publication %s.%s does not exist", pubAccountName, pubName)
+	}
+
+	if err := rejectPhysicalQueryPublication(ctx, erArray[0], 7); err != nil {
+		return 0, "", err
 	}
 
 	// Get publication info

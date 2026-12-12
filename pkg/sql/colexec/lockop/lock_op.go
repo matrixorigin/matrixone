@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -298,6 +299,9 @@ func performLock(
 		}
 		target = lockOp.targets[primaryIdx]
 		if proc.GetTxnOperator().LockSkipped(target.tableID, target.mode) {
+			if _, marked := defines.QueryPublicationSourcePublisher(proc.Ctx); marked && target.requireExactRows {
+				return moerr.NewInternalError(proc.Ctx, "query publication publisher lock was skipped")
+			}
 			continue
 		}
 		lockOp.logger.Debug("lock",
@@ -718,8 +722,15 @@ func doLock(
 	txnClient := proc.Base.TxnClient
 	lockService := proc.GetLockService()
 
-	if !txnOp.Txn().IsPessimistic() {
+	txn := txnOp.Txn()
+	if !txn.IsPessimistic() {
 		return false, false, timestamp.Timestamp{}, nil
+	}
+
+	publisher, sourceDDL := defines.QueryPublicationSourcePublisher(ctx)
+	checkPublisher := sourceDDL && !txn.IsRCIsolation() && opts.requireExactRows && opts.mode == lock.LockMode_Shared
+	if checkPublisher && !isPublisherPointLock(bat, idx, pkType, partitionIdx, opts, publisher) {
+		return false, false, timestamp.Timestamp{}, moerr.NewInternalError(ctx, "invalid query publication publisher lock")
 	}
 
 	if opts.maxCountPerLock == 0 {
@@ -784,6 +795,9 @@ func doLock(
 		opts.lockTable,
 		opts.filter,
 		opts.filterCols)
+	if checkPublisher && (!has || len(rows) != 1) {
+		return false, false, timestamp.Timestamp{}, moerr.NewInternalError(ctx, "query publication publisher lock did not select one key")
+	}
 	if !has {
 		return false, false, timestamp.Timestamp{}, nil
 	}
@@ -798,7 +812,6 @@ func doLock(
 		rows = dedupLockRows(rows)
 	}
 
-	txn := txnOp.Txn()
 	options := lock.LockOptions{
 		Granularity:      g,
 		Policy:           proc.GetWaitPolicy(),
@@ -914,6 +927,12 @@ func doLock(
 	snapshotTS := txnOp.Txn().SnapshotTS
 	// if has no conflict, lockedTS means the latest commit ts of this table
 	lockedTS := result.Timestamp
+
+	if checkPublisher {
+		err := opts.checkQueryPublicationPublisher(
+			ctx, proc, analyzer, tableID, eng, bat, idx, snapshotTS, lockedTS)
+		return err == nil, false, timestamp.Timestamp{}, err
+	}
 
 	// Normal path: NewLockAdd=true, no conflict - original check
 	if result.NewLockAdd &&
@@ -1811,6 +1830,69 @@ func (opts LockOptions) withLockRead(root *resource.Root, observation *resource.
 	opts.lockReadRoot = root
 	opts.lockRead = observation
 	return opts
+}
+
+func isPublisherPointLock(bat *batch.Batch, idx int32, pkType types.Type, partitionIdx int32, opts LockOptions, publisher uint32) bool {
+	if opts.lockTable || opts.changeDef || opts.filter != nil || partitionIdx != -1 ||
+		opts.sharding != lock.Sharding_None || pkType.Oid != types.T_int32 ||
+		bat == nil || bat.RowCount() != 1 || idx < 0 || int(idx) >= len(bat.Vecs) {
+		return false
+	}
+	vec := bat.GetVector(idx)
+	return vec != nil && vec.GetType().Oid == types.T_int32 && vec.Length() == 1 &&
+		!vec.IsNull(0) && uint32(vector.GetFixedAtWithTypeCheck[int32](vec, 0)) == publisher
+}
+
+func (opts LockOptions) checkQueryPublicationPublisher(
+	ctx context.Context,
+	proc *process.Process,
+	analyzer process.Analyzer,
+	tableID uint64,
+	eng engine.Engine,
+	bat *batch.Batch,
+	idx int32,
+	snapshot, locked timestamp.Timestamp,
+) error {
+	if locked.IsEmpty() {
+		return moerr.NewTxnWWConflict(ctx, tableID, "missing publisher lock timestamp")
+	}
+	// The owner reports its table watermark for a new or reentrant lock and
+	// the key's commit watermark after a wait. A visible version at the SI
+	// snapshot is allowed. No writer can commit on this key while we hold it.
+	from := snapshot.Next()
+	if locked.Less(from) {
+		return nil
+	}
+	txnClient := proc.Base.TxnClient
+	if txnClient == nil {
+		return moerr.NewTxnWWConflict(ctx, tableID, "missing publisher logtail frontier")
+	}
+	start := time.Now()
+	applied, err := waitLockReadLogtail(ctx, txnClient, locked, opts.lockRead)
+	analyzeLockWaitTime(analyzer, start)
+	if err != nil {
+		return err
+	}
+	// WaitLogTailAppliedAt returns the first timestamp after the applied
+	// frontier. Use only the bound observed at the lock owner for the probe.
+	if !locked.Less(applied) {
+		return moerr.NewTxnWWConflict(ctx, tableID, "publisher logtail frontier did not cover the lock timestamp")
+	}
+	dbName, tableName, relation, err := eng.GetRelationById(proc.Ctx, proc.GetTxnOperator(), tableID)
+	if err != nil {
+		return err
+	}
+	if relation == nil || dbName != catalog.MO_CATALOG || tableName != catalog.MOAccountTable {
+		return moerr.NewInternalError(ctx, "invalid query publication publisher relation")
+	}
+	changed, err := opts.checkPKVersions(proc, relation, analyzer, tableID, eng, bat, idx, -1, from, locked)
+	if err != nil {
+		return err
+	}
+	if changed {
+		return moerr.NewTxnWWConflict(ctx, tableID, "query publication publisher changed after the SI snapshot")
+	}
+	return nil
 }
 
 func waitLockReadLogtail(ctx context.Context, txnClient client.TxnClient, target timestamp.Timestamp, observation *resource.LockReadObservation) (timestamp.Timestamp, error) {

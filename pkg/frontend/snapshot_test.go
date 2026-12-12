@@ -430,7 +430,7 @@ func TestRestoreExternalTableDefensiveCloneGuards(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
-		err := recreateTable(ctx, "", bh, "sp_ext", tblInfo, uint32(sysAccountID), 100)
+		err := recreateTable(ctx, "", bh, "sp_ext", tblInfo, uint32(sysAccountID), uint32(sysAccountID), 100)
 		convey.So(err, convey.ShouldNotBeNil)
 		convey.So(err.Error(), convey.ShouldContainSubstring, "external table db1.hive_ext cannot be restored from snapshot")
 		convey.So(len(bh.executedSQLs), convey.ShouldEqual, 0)
@@ -561,6 +561,87 @@ func newMrsForRestoreStringRows(colNames []string, rows [][]interface{}) *MysqlR
 	return mrs
 }
 
+func TestHistoricalTableInventoryReadsViewDefinitionWithoutShow(t *testing.T) {
+	const (
+		dbName    = "test_db"
+		ts        = int64(100)
+		accountID = uint32(7)
+		viewSQL   = `create view historical_v as select 'x\y' as c`
+		tableSQL  = "create table base_t (id int)"
+	)
+	for _, tt := range []struct {
+		name string
+		load func(context.Context, BackgroundExec) ([]*tableInfo, error)
+	}{
+		{"snapshot", func(ctx context.Context, bh BackgroundExec) ([]*tableInfo, error) {
+			snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
+			return getTableInfos(ctx, "", bh, snapshot, dbName, "")
+		}},
+		{"timestamp", func(ctx context.Context, bh BackgroundExec) ([]*tableInfo, error) {
+			return getTableInfosFromTS(ctx, "", bh, dbName, "", ts, accountID, accountID+1)
+		}},
+		{"pitr", func(ctx context.Context, bh BackgroundExec) ([]*tableInfo, error) {
+			return getTableInfoWithPitr(ctx, "", bh, "test_pitr", ts, dbName, "")
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), accountID)
+			bh := &backgroundExecTest{}
+			bh.init()
+			sqlMode := "NO_BACKSLASH_ESCAPES"
+			metadata, err := json.Marshal(plan.ViewData{Stmt: viewSQL, SQLMode: &sqlMode, SecurityType: "INVOKER"})
+			require.NoError(t, err)
+			listSQL := buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, accountID)
+			bh.sql2result[listSQL] = newMrsForRestoreStringRows(
+				[]string{"relname", "table_type", "relkind", "viewdef"},
+				[][]interface{}{
+					{"base_t", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
+					{"historical_v", "VIEW", catalog.SystemViewRel, string(metadata)},
+					{"stale_t", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
+				},
+			)
+			baseShow := fmt.Sprintf("show create table `%s`.`base_t` {MO_TS = %d}", dbName, ts)
+			staleShow := fmt.Sprintf("show create table `%s`.`stale_t` {MO_TS = %d}", dbName, ts)
+			bh.sql2result[baseShow] = newMrsForRestoreStringRows([]string{"Table", "Create Table"}, [][]interface{}{{"base_t", tableSQL}})
+			bh.sql2result[staleShow] = newMrsForRestoreStringRows([]string{"Table", "Create Table"}, nil)
+
+			infos, err := tt.load(ctx, bh)
+			require.NoError(t, err)
+			require.Equal(t, []string{listSQL, baseShow, staleShow}, bh.executedSQLs)
+			require.Len(t, infos, 2)
+			require.Equal(t, tableSQL, infos[0].createSql)
+			require.Equal(t, viewSQL, infos[1].createSql)
+			require.Equal(t, restoreViewCreationSettings{
+				defaultDatabase: dbName, parserSQLMode: sqlMode, securityType: viewSecurityInvoker,
+			}, infos[1].viewCreationSettings())
+		})
+	}
+}
+
+func TestHistoricalViewInventoryRejectsInvalidDefinitions(t *testing.T) {
+	for _, tt := range []struct {
+		name, def, wantError string
+	}{
+		{"missing metadata", "", "missing stored CREATE VIEW statement"},
+		{"malformed metadata", "{", "invalid stored definition"},
+		{"null metadata", "null", "missing stored CREATE VIEW statement"},
+		{"missing statement", `{"DefaultDatabase":"d"}`, "missing stored CREATE VIEW statement"},
+		{"blank statement", `{"Stmt":"  "}`, "missing stored CREATE VIEW statement"},
+		{"unknown security type", `{"Stmt":"create view v as select 1","security_type":"UNKNOWN"}`, "invalid stored security type"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			info := &tableInfo{dbName: "d", tblName: "v", typ: view, viewDef: tt.def}
+			infos, err := fillTableCreateSQLsForRestore(t.Context(), "", "test", []*tableInfo{info}, func(*tableInfo) (string, error) {
+				t.Fatal("invalid view metadata must never fall back to SHOW CREATE TABLE")
+				return "", nil
+			})
+			require.ErrorContains(t, err, tt.wantError)
+			require.ErrorContains(t, err, "d.v")
+			require.Empty(t, infos)
+		})
+	}
+}
+
 func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) {
 	pipesAsConcat := "PIPES_AS_CONCAT"
 	ansiQuotes := "ANSI_QUOTES"
@@ -609,12 +690,11 @@ func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) 
 			viewDef, err := json.Marshal(plan.ViewData{Stmt: test.create, SQLMode: test.sqlMode})
 			require.NoError(t, err)
 
-			tblInfo := &tableInfo{viewDef: string(viewDef), createSql: test.create}
-			parserSQLMode, err := viewParserSQLModeForRestore(tblInfo.viewDef)
-			require.NoError(t, err)
-			require.Equal(t, test.wantMode, parserSQLMode)
+			tblInfo := &tableInfo{viewDef: string(viewDef)}
+			require.NoError(t, tblInfo.loadViewCreation(t.Context()))
+			require.Equal(t, test.wantMode, tblInfo.viewCreationSettings().parserSQLMode)
 
-			stmts, err := parseViewCreateSQLForRestore(context.Background(), tblInfo, 1)
+			stmts, _, err := parseViewCreateSQLForRestore(context.Background(), tblInfo, 1)
 			require.NoError(t, err)
 			canonical := tree.StringWithOpts(stmts[0], dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
 			require.Contains(t, strings.ToLower(canonical), test.want)
@@ -638,6 +718,73 @@ func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) 
 	}
 }
 
+type restoreViewDatabaseTestExec struct {
+	*backgroundExecTest
+	compiler *TxnCompilerContext
+	actual   string
+	security string
+}
+
+func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, sqlMode string) error {
+	settings, _ := ctx.Value(restoreViewCreationKey{}).(*restoreViewCreationSettings)
+	b.compiler.SetExecCtx(&ExecCtx{input: &UserInput{restoreView: settings}})
+	defer b.compiler.SetExecCtx(nil)
+	b.actual = b.compiler.DefaultDatabase()
+	b.security = b.compiler.GetRestoreViewSecurityType()
+	return b.backgroundExecTest.ExecWithSQLMode(ctx, sql, sqlMode)
+}
+
+func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
+	for _, tt := range []struct {
+		name, createSQL, defaultDatabase, securityType, wantDatabase, wantSecurityType string
+	}{
+		{
+			name:             "qualified target with another historical default",
+			createSQL:        "create view target.v as select id from source",
+			defaultDatabase:  "alias_r",
+			securityType:     viewSecurityInvoker,
+			wantDatabase:     "alias_r",
+			wantSecurityType: viewSecurityInvoker,
+		},
+		{
+			name:             "unqualified target",
+			createSQL:        "create view v as select id from source",
+			defaultDatabase:  "target",
+			securityType:     viewSecurityDefiner,
+			wantDatabase:     "target",
+			wantSecurityType: viewSecurityDefiner,
+		},
+		{
+			name:             "legacy encoding omits default",
+			createSQL:        "create view v as select id from source",
+			wantDatabase:     "target",
+			wantSecurityType: viewSecurityDefiner,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			definition, err := json.Marshal(plan.ViewData{
+				Stmt: tt.createSQL, DefaultDatabase: tt.defaultDatabase, SecurityType: tt.securityType,
+			})
+			require.NoError(t, err)
+			view := &tableInfo{dbName: "target", tblName: "v", viewDef: string(definition)}
+			require.NoError(t, view.loadViewCreation(t.Context()))
+			stmts, parserDatabase, err := parseViewCreateSQLForRestore(t.Context(), view, 0)
+			require.NoError(t, err)
+			defer freeStatements(stmts)
+			require.Equal(t, tt.wantDatabase, parserDatabase)
+
+			bh := &restoreViewDatabaseTestExec{backgroundExecTest: &backgroundExecTest{}, compiler: InitTxnCompilerContext(view.dbName)}
+			bh.init()
+			require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, view))
+			require.Equal(t, tt.wantDatabase, bh.actual)
+			require.Equal(t, tt.wantSecurityType, bh.security)
+			require.Equal(t, []string{tt.createSQL}, bh.executedSQLs)
+			require.Equal(t, "target", bh.compiler.GetDatabase())
+			require.Empty(t, bh.compiler.GetRestoreViewSecurityType())
+		})
+	}
+}
+
 func restoreTestExecutedSQLContains(bh *backgroundExecTest, needle string) bool {
 	for _, sql := range bh.executedSQLs {
 		if strings.Contains(sql, needle) {
@@ -649,10 +796,9 @@ func restoreTestExecutedSQLContains(bh *backgroundExecTest, needle string) bool 
 
 func TestRestoreSQLQuotesEmbeddedBackticks(t *testing.T) {
 	const (
-		dbName       = "db`name"
-		tableName    = "table`name"
-		viewName     = "view`name"
-		snapshotName = "snapshot'name"
+		dbName    = "db`name"
+		tableName = "table`name"
+		viewName  = "view`name"
 	)
 	qualifiedName := "`db``name`.`table``name`"
 
@@ -665,9 +811,6 @@ func TestRestoreSQLQuotesEmbeddedBackticks(t *testing.T) {
 	require.Equal(t,
 		"create table "+qualifiedName+" clone "+qualifiedName+" {MO_TS = 123 }",
 		restoreTableDataByTsSQL(dbName, tableName, 123))
-	require.Equal(t,
-		"create table "+qualifiedName+" clone "+qualifiedName+" {SNAPSHOT = 'snapshot\\'name'}",
-		restoreTableDataByNameSQL(dbName, tableName, snapshotName))
 }
 
 func Test_fkTablesTopoSortWithTS(t *testing.T) {
@@ -2092,5 +2235,49 @@ func TestDataBranchAuditFkDepsEscapesQuotedNames(t *testing.T) {
 			require.Equal(t, wantOrder, got)
 			require.Equal(t, []string{tc.sql}, bh.executedSQLs)
 		})
+	}
+}
+
+type queryPublicationSnapshotExecutor struct {
+	*backgroundExecTest
+	t              *testing.T
+	source, target uint32
+	restoreCalls   int
+}
+
+func (b *queryPublicationSnapshotExecutor) Exec(ctx context.Context, sql string) error {
+	b.t.Helper()
+	account, err := defines.GetAccountId(ctx)
+	require.NoError(b.t, err)
+	require.Equal(b.t, b.target, account)
+	return b.backgroundExecTest.Exec(ctx, sql)
+}
+
+func (b *queryPublicationSnapshotExecutor) ExecRestore(ctx context.Context, sql string, source, target uint32) error {
+	b.t.Helper()
+	require.Equal(b.t, b.source, source)
+	require.Equal(b.t, b.target, target)
+	require.Contains(b.t, sql, "{MO_TS = 42 }")
+	require.NotContains(b.t, sql, "SNAPSHOT")
+	b.restoreCalls++
+	return b.backgroundExecTest.ExecRestore(ctx, sql, source, target)
+}
+
+func TestQueryPublicationSnapshotRestoreUsesHistoricalSource(t *testing.T) {
+	ctx := trackQueryPublicationRestore(defines.AttachAccountId(t.Context(), sysAccountID))
+	tbl := &tableInfo{dbName: "app", tblName: "parent", relKind: catalog.SystemOrdinaryRel}
+	for _, target := range []uint32{17, 29} {
+		background := &backgroundExecTest{}
+		background.init()
+		bh := &queryPublicationSnapshotExecutor{backgroundExecTest: background, t: t, source: 17, target: target}
+		accountTables := map[string]*tableInfo{"app.parent": tbl}
+		err := restoreTablesWithFk(ctx, "", bh, "sp", []string{"app.parent"}, accountTables, 17, target, 42)
+		require.NoError(t, err)
+		require.True(t, restoreTestExecutedSQLContains(background, restoreTableDataByTsSQL("app", "parent", 42)))
+		if target == 17 {
+			require.Zero(t, bh.restoreCalls)
+		} else {
+			require.Equal(t, 1, bh.restoreCalls)
+		}
 	}
 }

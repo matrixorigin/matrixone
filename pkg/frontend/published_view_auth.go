@@ -414,6 +414,14 @@ func (a *publishedViewAuth) checkPublicDependency(ctx context.Context, relation 
 		return err
 	}
 	m := a.source.mapping
+	if meta.GetQueryDefinition() != "" {
+		// The QUERY resolver already matched this logical subscription on D
+		// and A. Its plan keeps the subscriber's own SELECT requirement.
+		if a.bh == nil || schema == m.alias || meta.SubName != schema || snapshot != nil || ref != nil || def != nil || relation.Local {
+			return publishedViewDenied(ctx)
+		}
+		return nil
+	}
 	if relation.Local && schema != m.alias && meta == nil && ref != nil && ref.PubInfo == nil && ref.SubscriptionName == "" {
 		// An independent local relation retains ordinary subscriber authorization.
 		return nil

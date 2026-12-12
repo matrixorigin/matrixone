@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v2_0_0"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_6"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -186,6 +187,16 @@ func (s *service) doCheckUpgrade(ctx context.Context) error {
 				s.logger.Fatal(fmt.Sprintf("cannot startup a old version %s to join cluster, current version is %s",
 					final.Version,
 					v.Version))
+			}
+
+			if v.IsReady() && final.Version == v4_0_6.Handler.Metadata().Version &&
+				v.Version == final.Version && v.VersionOffset == v4_0_6.Handler.Metadata().VersionOffset {
+				if err := v4_0_6.EnsureQueryPublicationCatalog(txn); err != nil {
+					return err
+				}
+				if err := v4_0_6.EnsureQueryPublicationSources(txn); err != nil {
+					return err
+				}
 			}
 
 			// check upgrade has 2 step:

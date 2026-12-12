@@ -262,6 +262,13 @@ func (s *Scope) holdAnyCannotRemoteOperator() error {
 	if s.VectorQueryScope {
 		return moerr.NewInternalErrorNoCtx("scalar vector query must run on its coordinator")
 	}
+	if source := s.DataSource; source != nil {
+		switch source.node.GetTableDef().GetTblFunc().GetName() {
+		case plan2.QueryPublicationTablesFunction, plan2.QueryPublicationColumnsFunction:
+			return moerr.NewInternalErrorNoCtx("query publication metadata must run on its coordinator")
+		}
+	}
+
 	if _, isCTE := pipeline2.IsCtePipelineAtLoop(s.RootOp); isCTE {
 		return moerr.NewInternalErrorNoCtx("remote running of cyclic CTE is not supported.")
 	}

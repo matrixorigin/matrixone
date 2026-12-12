@@ -93,7 +93,12 @@ func TestStatementRollbackRestoresTransferState(t *testing.T) {
 			entry := statementTransferState{lastTransferred: types.BuildTS(tc.frontier, 0), pendingTransfer: tc.pending}
 			workspace.transfer.statements = []statementTransferState{first, entry}
 			workspace.transfer.lastTransferred = types.BuildTS(30, 0)
+			workspace.queryPublicationPublisherWrites = []queryPublicationPublisherWrite{{account: 7, snapshot: timestamp.Timestamp{PhysicalTime: 10}, statement: 1}}
+			workspace.GuardQueryPublicationPublisher(7, timestamp.Timestamp{PhysicalTime: 20})
+			workspace.GuardQueryPublicationPublisher(8, timestamp.Timestamp{PhysicalTime: 20})
+			require.Len(t, workspace.queryPublicationPublisherWrites, 2)
 			require.NoError(t, workspace.RollbackLastStatement(context.Background()))
+			require.Equal(t, []queryPublicationPublisherWrite{{account: 7, snapshot: timestamp.Timestamp{PhysicalTime: 10}, statement: 1}}, workspace.queryPublicationPublisherWrites)
 			require.Equal(t, entry.lastTransferred, workspace.transfer.lastTransferred)
 			require.Equal(t, tc.wantPending, workspace.transfer.pendingTransfer)
 			require.Equal(t, []statementTransferState{first}, workspace.transfer.statements)
@@ -103,6 +108,7 @@ func TestStatementRollbackRestoresTransferState(t *testing.T) {
 			require.Equal(t, first.lastTransferred, workspace.transfer.lastTransferred)
 			require.True(t, workspace.transfer.pendingTransfer)
 			require.Empty(t, workspace.transfer.statements)
+			require.Empty(t, workspace.queryPublicationPublisherWrites)
 		})
 	}
 }

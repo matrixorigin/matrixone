@@ -275,8 +275,12 @@ func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, 
 	}
 	if len(node.BindingTags) != 0 {
 		old := node.BindingTags[0]
-		copy.BindingTags[0] = builder.genNewBindTag()
-		tags[old] = copy.BindingTags[0]
+		tag := builder.genNewBindTag()
+		copy.BindingTags[0] = tag
+		tags[old] = tag
+		if boundary, exists := builder.queryPublicationBoundary(node); exists {
+			builder.queryPublicationBoundaries[tag] = boundary
+		}
 	}
 	return builder.appendNode(copy, ctx)
 }
@@ -340,6 +344,7 @@ func (builder *QueryBuilder) correlatedSetDomainSemiJoin(root int32, columns, do
 		return 0, false, nil, false
 	}
 	if join.JoinType != plan.Node_INNER {
+		publicationScope := builder.queryPublicationBoundaryBelow(root)
 		leftTags, rightTags := make(map[int32]bool, len(left)), make(map[int32]bool, len(right))
 		for _, tag := range left {
 			leftTags[tag] = true
@@ -350,7 +355,7 @@ func (builder *QueryBuilder) correlatedSetDomainSemiJoin(root int32, columns, do
 		leftJoin := &plan.Node{JoinType: plan.Node_LEFT}
 		for _, list := range [][]*Expr{filters, join.FilterList, domainFilters} {
 			for _, filter := range list {
-				if repeatableUnionExpr(filter) && builder.rejectsNullExtendedRightSide(leftJoin, filter, leftTags, rightTags, false) {
+				if repeatableUnionExpr(filter) && builder.rejectsNullExtendedRightSide(leftJoin, filter, leftTags, rightTags, false, publicationScope) {
 					return root, allRight, filters, true
 				}
 			}

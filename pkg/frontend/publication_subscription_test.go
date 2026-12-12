@@ -332,6 +332,8 @@ func Test_doAlterPublication(t *testing.T) {
 	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
 		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+		// This catalog has account_name but predates query publication scope.
+		er.EXPECT().GetColumnCount().Return(uint64(12))
 		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
@@ -473,6 +475,8 @@ func Test_doAlterPublication2(t *testing.T) {
 	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
 		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+		// This catalog has account_name but predates query publication scope.
+		er.EXPECT().GetColumnCount().Return(uint64(12))
 		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
@@ -813,6 +817,8 @@ func Test_doDropPublication(t *testing.T) {
 	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
 		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+		// This catalog has account_name but predates query publication scope.
+		er.EXPECT().GetColumnCount().Return(uint64(12))
 		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
@@ -1738,10 +1744,11 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 			return []interface{}{er}
 		}
 
-		// Mock pub info result with specific tables
+		// The historical projection with account_name has 12 columns and no scope fields.
 		mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
 			er := mock_frontend.NewMockExecResult(ctrl)
 			er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+			er.EXPECT().GetColumnCount().Return(uint64(12))
 			er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
 			er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
 			er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
@@ -1774,8 +1781,10 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 		err := doShowPublicationCoverage(ctx, ses, spc)
 		convey.So(err, convey.ShouldBeNil)
 
-		// Verify result set has data
-		convey.So(len(ses.mrs.Data), convey.ShouldBeGreaterThan, 0)
+		convey.So(ses.mrs.GetColumnCount(), convey.ShouldEqual, 2)
+		convey.So(ses.mrs.Columns[0].Name(), convey.ShouldEqual, "Database")
+		convey.So(ses.mrs.Columns[1].Name(), convey.ShouldEqual, "Table")
+		convey.So(ses.mrs.Data, convey.ShouldResemble, [][]interface{}{{"db1", "t1"}, {"db1", "t2"}})
 	})
 }
 

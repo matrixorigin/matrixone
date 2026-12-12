@@ -58,6 +58,17 @@ func MustUnmarshalTblExtra(data []byte) *SchemaExtra {
 	return info
 }
 
+// TableTruncateOrigin returns a physical schema identity shared only by a
+// chain of truncates and verified restores. A fresh table or a changed
+// schema starts its own chain.
+func (e *SchemaExtra) TableTruncateOrigin(logicalID, tableID uint64, version uint32) (uint64, uint32) {
+	if e.GetTruncateOriginTableId() != 0 && version == 0 &&
+		logicalID != 0 && logicalID == e.GetTruncateOriginLogicalId() {
+		return e.GetTruncateOriginTableId(), e.GetTruncateOriginSchemaVersion()
+	}
+	return tableID, version
+}
+
 func CloneExtra(info *SchemaExtra) *SchemaExtra {
 	if info == nil {
 		return nil
@@ -68,26 +79,35 @@ func CloneExtra(info *SchemaExtra) *SchemaExtra {
 			checks[i] = proto.Clone(check).(*plan.CheckDef)
 		}
 	}
+	var copyColumnOrigins *CopyColumnOrigins
+	if info.CopyColumnOrigins != nil {
+		copyColumnOrigins = proto.Clone(info.CopyColumnOrigins).(*CopyColumnOrigins)
+	}
 	return &SchemaExtra{
-		NextColSeqnum:          info.NextColSeqnum,
-		DroppedAttrs:           append([]string{}, info.DroppedAttrs...),
-		ColumnChanged:          info.ColumnChanged,
-		OldName:                info.OldName,
-		MinOsizeQuailifed:      info.MinOsizeQuailifed,
-		MaxObjOnerun:           info.MaxObjOnerun,
-		MaxOsizeMergedObj:      info.MaxOsizeMergedObj,
-		Hints:                  append([]MergeHint{}, info.Hints...),
-		MinCnMergeSize:         info.MinCnMergeSize,
-		BlockMaxRows:           info.BlockMaxRows,
-		ObjectMaxBlocks:        info.ObjectMaxBlocks,
-		FeatureFlag:            info.FeatureFlag,
-		IndexTables:            append([]uint64{}, info.IndexTables...),
-		ParentTableID:          info.ParentTableID,
-		AutoIncrOffset:         info.AutoIncrOffset,
-		AutoIncrEpoch:          info.AutoIncrEpoch,
-		DefaultCharset:         info.DefaultCharset,
-		EnumUnsupportedDefault: plan.CloneEnumUnsupportedDefault(info.EnumUnsupportedDefault),
-		Checks:                 checks,
+		CopyColumnOrigins:           copyColumnOrigins,
+		NextColSeqnum:               info.NextColSeqnum,
+		DroppedAttrs:                append([]string{}, info.DroppedAttrs...),
+		ColumnChanged:               info.ColumnChanged,
+		OldName:                     info.OldName,
+		MinOsizeQuailifed:           info.MinOsizeQuailifed,
+		MaxObjOnerun:                info.MaxObjOnerun,
+		MaxOsizeMergedObj:           info.MaxOsizeMergedObj,
+		Hints:                       append([]MergeHint{}, info.Hints...),
+		MinCnMergeSize:              info.MinCnMergeSize,
+		BlockMaxRows:                info.BlockMaxRows,
+		ObjectMaxBlocks:             info.ObjectMaxBlocks,
+		FeatureFlag:                 info.FeatureFlag,
+		IndexTables:                 append([]uint64{}, info.IndexTables...),
+		ParentTableID:               info.ParentTableID,
+		AutoIncrOffset:              info.AutoIncrOffset,
+		AutoIncrEpoch:               info.AutoIncrEpoch,
+		DefaultCharset:              info.DefaultCharset,
+		EnumUnsupportedDefault:      plan.CloneEnumUnsupportedDefault(info.EnumUnsupportedDefault),
+		Checks:                      checks,
+		TruncateOriginTableId:       info.TruncateOriginTableId,
+		TruncateOriginSchemaVersion: info.TruncateOriginSchemaVersion,
+		TruncateOriginLogicalId:     info.TruncateOriginLogicalId,
+		RestoreSourceLogicalId:      info.RestoreSourceLogicalId,
 	}
 }
 

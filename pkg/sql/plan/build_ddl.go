@@ -55,6 +55,11 @@ import (
 )
 
 func getViewSecurityTypeFromContext(ctx CompilerContext) string {
+	if provider, ok := ctx.(interface{ GetRestoreViewSecurityType() string }); ok {
+		if securityType := provider.GetRestoreViewSecurityType(); securityType != "" {
+			return securityType
+		}
+	}
 	securityType := ""
 	val, err := ctx.ResolveVariable("view_security_type", true, false)
 	if err == nil {
@@ -177,20 +182,9 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		return nil
 	}
 
-	// check view statement
-	var stmtPlan *Plan
-	var err error
-	switch s := stmt.Select.(type) {
-	case *tree.ParenSelect:
-		stmtPlan, err = bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, s.Select, false, true, false, validate)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		stmtPlan, err = bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, stmt, false, true, false, validate)
-		if err != nil {
-			return nil, err
-		}
+	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, validate)
+	if err != nil {
+		return nil, err
 	}
 
 	query := stmtPlan.GetQuery()
@@ -373,6 +367,31 @@ func ctasExprCanBeNull(expr *Expr) bool {
 	fn := expr.GetF()
 	return fn != nil && fn.Func != nil && fn.Func.ObjName == "cast" &&
 		types.T(expr.Typ.Id) == types.T_datetime
+}
+
+func viewSelectSource(stmt *tree.Select) *tree.Select {
+	if paren, ok := stmt.Select.(*tree.ParenSelect); ok {
+		return paren.Select
+	}
+	return stmt
+}
+
+// CollectRestoreViewDependencies binds a stored view against the restore
+// snapshot to discover dependency edges. Only the edges leave this builder.
+func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, restoreSnapshot *Snapshot, resolveSubscription func(string) (*SubscriptionMeta, error)) ([]string, error) {
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
+	if IsSnapshotValid(restoreSnapshot) {
+		builder.viewDependencySnapshot = restoreSnapshot
+		builder.resolveRestoreViewSubscription = resolveSubscription
+	}
+	bindCtx := NewBindContext(builder, nil)
+	if snapshot := ctx.GetSnapshot(); IsSnapshotValid(snapshot) {
+		bindCtx.snapshot = snapshot
+	}
+	if _, err := builder.bindSelect(viewSelectSource(stmt.AsSource), bindCtx, true); err != nil {
+		return nil, err
+	}
+	return bindCtx.views, nil
 }
 
 func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) {

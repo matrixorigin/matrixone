@@ -191,8 +191,33 @@ func (c *compilerContext) GetStatsCache() *plan.StatsCache {
 	return c.statsCache
 }
 
+func (c *compilerContext) queryPublicationDelegate() plan.CompilerContext {
+	if session, ok := c.proc.GetSession().(interface{ QueryPublicationCompilerContext() plan.CompilerContext }); ok {
+		return session.QueryPublicationCompilerContext()
+	}
+	return nil
+}
+
 func (c *compilerContext) GetSubscriptionMeta(dbName string, snapshot *plan.Snapshot) (*plan.SubscriptionMeta, error) {
+	if delegate := c.queryPublicationDelegate(); delegate != nil {
+		return delegate.GetSubscriptionMeta(dbName, snapshot)
+	}
 	return nil, nil
+}
+
+func (c *compilerContext) ResolveQueryPublicationSource(meta *plan.SubscriptionMeta, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	delegate, ok := c.queryPublicationDelegate().(interface {
+		ResolveQueryPublicationSource(*plan.SubscriptionMeta, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error)
+	})
+	if !ok {
+		return nil, nil, moerr.NewNotSupported(c.GetContext(), "query publication requires a frontend statement")
+	}
+	return delegate.ResolveQueryPublicationSource(meta, name, snapshot)
+}
+
+func (c *compilerContext) CanReadQueryPublicationMetadata() bool {
+	delegate, ok := c.queryPublicationDelegate().(interface{ CanReadQueryPublicationMetadata() bool })
+	return ok && delegate.CanReadQueryPublicationMetadata()
 }
 
 func (c *compilerContext) GetProcess() *process.Process {
@@ -418,6 +443,10 @@ func (c *compilerContext) getRelation(
 	db, err := c.engine.Database(ctx, dbName, txnOpt)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if db.IsSubscription(ctx) {
+		return nil, nil, moerr.NewNotSupported(ctx, "physical table access to subscription database")
 	}
 
 	table, err := db.Relation(ctx, tableName, nil)

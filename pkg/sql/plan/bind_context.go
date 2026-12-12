@@ -107,13 +107,14 @@ func checkRoleRuleWriteTarget(ctx CompilerContext, tables tree.TableExprs, optio
 
 func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 	bc := &BindContext{
-		groupByAst:      make(map[string]int32),
-		groupByParamAst: make(map[string]int32),
-		aggregateByAst:  make(map[string]int32),
-		sampleByAst:     make(map[string]int32),
-		projectByExpr:   make(map[string]int32),
-		windowByAst:     make(map[string]int32),
-		timeByAst:       make(map[string]int32),
+		queryPublication: builder != nil && builder.queryPublication != nil,
+		groupByAst:       make(map[string]int32),
+		groupByParamAst:  make(map[string]int32),
+		aggregateByAst:   make(map[string]int32),
+		sampleByAst:      make(map[string]int32),
+		projectByExpr:    make(map[string]int32),
+		windowByAst:      make(map[string]int32),
+		timeByAst:        make(map[string]int32),
 
 		projectColByAst: make(map[string]int32),
 
@@ -129,7 +130,9 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		boundViews:     make(map[[2]string]*tree.CreateView),
 	}
 
-	if parent != nil && parent.publishedView != nil {
+	if bc.queryPublication {
+		bc.lower = builder.queryPublication.lowerCaseTableNames
+	} else if parent != nil && parent.publishedView != nil {
 		bc.lower = parent.lower
 	} else if builder != nil {
 		bc.lower = builder.compCtx.GetLowerCaseTableNames()

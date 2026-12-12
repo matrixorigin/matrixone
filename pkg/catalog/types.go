@@ -307,6 +307,8 @@ const (
 
 	// MO_PUBS publication meta table
 	MO_PUBS = "mo_pubs"
+	// MO_QUERY_PUBLICATION_SOURCES indexes QUERY publications by source identity.
+	MO_QUERY_PUBLICATION_SOURCES = "mo_query_publication_sources"
 
 	// MO_SUBS subscriptions meta table
 	MO_SUBS = "mo_subs"

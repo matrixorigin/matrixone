@@ -2037,6 +2037,11 @@ var supportedOperators = []FuncNew{
 
 				},
 			},
+			{
+				overloadId: QueryPublicationDivideOverload,
+				retType:    func(args []types.Type) types.Type { return args[0] },
+				newOp:      func() executeLogicOfOverload { return queryPublicationDivide },
+			},
 		},
 	},
 
@@ -2071,6 +2076,16 @@ var supportedOperators = []FuncNew{
 				newOp: func() executeLogicOfOverload {
 					return integerDivFn
 				},
+			},
+			{
+				overloadId: DecimalIntegerDivUnsignedOverload,
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return decimalIntegerDivUnsignedFn },
+			},
+			{
+				overloadId: QueryPublicationIntegerDivideOverload,
+				retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+				newOp:      func() executeLogicOfOverload { return queryPublicationIntegerDivide },
 			},
 		},
 	},
@@ -2113,6 +2128,18 @@ var supportedOperators = []FuncNew{
 				},
 			},
 		},
+	},
+
+	// SQL NULLIF is expanded by the binder. Frozen publisher arithmetic
+	// uses this single-input overload to replace a numeric zero with NULL.
+	{
+		functionId: NULLIF,
+		layout:     STANDARD_FUNCTION,
+		Overloads: []overload{{
+			overloadId: 0,
+			retType:    func(args []types.Type) types.Type { return args[0] },
+			newOp:      func() executeLogicOfOverload { return queryPublicationNullIfZero },
+		}},
 	},
 
 	// operator `unary_plus`

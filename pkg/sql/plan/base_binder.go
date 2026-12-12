@@ -596,6 +596,14 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if colPos != NotFound {
+		if b.builder != nil && b.builder.queryPublication != nil {
+			if err = b.builder.queryPublication.recordColumn(relPos, colPos, b.builder.compCtx); err != nil {
+				return nil, err
+			}
+			if typ != nil && b.builder.queryPublication.nullExtended[relPos] {
+				typ.NotNullable = false
+			}
+		}
 		rawSpecial := b.bindRawMySQLSpecialType
 		binding := b.ctx.bindingByTag[relPos]
 		if binding != nil && binding.indexBackfillRaw {
@@ -2700,6 +2708,16 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
+	if b.builder.queryPublication != nil {
+		if !queryPublicationComparisonIsStable(name, args) {
+			return nil, moerr.NewNotSupported(b.GetContext(), "session-dependent timestamp comparison in a query publication")
+		}
+		expression, err := b.bindQueryPublicationArithmetic(name, args)
+		if expression != nil || err != nil {
+			return expression, err
+		}
+	}
+
 	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
 }
 
@@ -2947,6 +2965,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			}
 		}
 	}
+	if b.builder != nil && b.builder.queryPublication != nil {
+		switch name {
+		case "and", "or", "xor", "not", "unary_mark":
+			for _, arg := range args {
+				if err := b.validateQueryPublicationTruthOperand(b.GetContext(), arg); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
 	// An all-NULL conditional has a string result in MySQL. Without a type
 	// witness overload resolution otherwise picks the first numeric overload.
@@ -3031,7 +3060,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			builtinResult = true
 			return e, nil
 		}
-		if !strings.Contains(err.Error(), "not supported") {
+		if b.builder.queryPublication != nil || !strings.Contains(err.Error(), "not supported") {
 			return nil, err
 		}
 	} else {
@@ -4452,6 +4481,8 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		name = "power"
 	}
 
+	setBitmap := normalizeSetNumericComparison(name, args)
+
 	// get args(exprs) & types
 	argsLength := len(args)
 	argsType := make([]types.Type, argsLength)
@@ -4520,6 +4551,11 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 							return otherOK && colOK &&
 								(otherSigned == colSigned && otherWidth <= colWidth ||
 									!otherSigned && colSigned && otherWidth < colWidth)
+						}
+						// Keep the common numeric domain when a SET bitmap is
+						// compared with an expression that can produce negative values.
+						if colExpr == setBitmap && otherOid.IsSignedInt() {
+							return false
 						}
 						// If not a literal, conservatively allow (e.g., column vs column)
 						return true
@@ -4829,6 +4865,34 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		},
 		Typ: Typ,
 	}, nil
+}
+
+// In a numeric comparison the bound SET column supplies only its uint64 bitmap.
+// Otherwise, the comparison binder can copy the SET collation to a numeric
+// cast target and turn an integer literal into a SET with an empty member.
+func normalizeSetNumericComparison(name string, args []*Expr) *Expr {
+	if len(args) != 2 {
+		return nil
+	}
+	switch name {
+	case "=", "!=", "<>", "<", "<=", ">", ">=", "<=>":
+	default:
+		return nil
+	}
+	for i, arg := range args {
+		other := args[1-i]
+		if arg.GetCol() == nil || !isSetPlanType(&arg.Typ) ||
+			isSetPlanType(&other.Typ) || !makeTypeByPlan2Type(other.Typ).IsNumeric() {
+			continue
+		}
+		bitmap := *arg
+		bitmap.Typ.Enumvalues = ""
+		bitmap.Typ.EnumEncoding = 0
+		bitmap.Typ.EnumCollation = 0
+		args[i] = &bitmap
+		return &bitmap
+	}
+	return nil
 }
 
 // normalizeNonConstantTemporalComparisonArgs keeps both sides of equality and

@@ -34,6 +34,8 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_lock "github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -246,6 +248,51 @@ func TestBuildViewPersistsSessionSQLMode(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(viewDef.GetView()), &viewData))
 	require.NotNil(t, viewData.SQLMode)
 	require.Equal(t, ctx.sqlMode, *viewData.SQLMode)
+}
+
+type viewSecurityMockCompilerContext struct {
+	*MockCompilerContext
+	sessionSecurityType string
+	restoreSecurityType string
+}
+
+func (c *viewSecurityMockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlobalVar bool) (interface{}, error) {
+	if varName == "view_security_type" {
+		return c.sessionSecurityType, nil
+	}
+	return c.MockCompilerContext.ResolveVariable(varName, isSystemVar, isGlobalVar)
+}
+
+func (c *viewSecurityMockCompilerContext) GetRestoreViewSecurityType() string {
+	return c.restoreSecurityType
+}
+
+func TestBuildViewUsesStatementSecurityTypeForRestore(t *testing.T) {
+	for _, tt := range []struct {
+		name, sessionType, restoreType, wantType string
+	}{
+		{"stored invoker", "DEFINER", "INVOKER", "INVOKER"},
+		{"stored definer", "INVOKER", "DEFINER", "DEFINER"},
+		{"ordinary session invoker", "INVOKER", "", "INVOKER"},
+		{"ordinary default", "", "", "DEFINER"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := &viewSecurityMockCompilerContext{
+				MockCompilerContext: NewMockCompilerContext(true),
+				sessionSecurityType: tt.sessionType,
+				restoreSecurityType: tt.restoreType,
+			}
+			stmt, err := mysql.ParseOne(t.Context(), "create view v_security as select 1 as c", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			var viewData ViewData
+			require.NoError(t, json.Unmarshal([]byte(p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &viewData))
+			require.Equal(t, tt.wantType, viewData.SecurityType)
+		})
+	}
 }
 
 func TestPerformRejectsNestedSelectIntoOutfile(t *testing.T) {
@@ -5546,28 +5593,117 @@ func TestReplaceAndChildInsertUseCanonicalForeignKeyLockOrder(t *testing.T) {
 		"REPLACE must lock the base table first and hidden unique indexes by physical table name")
 }
 
+func TestQueryPublicationSourceExactRowLocksUsePrivateDatabase(t *testing.T) {
+	ctx := NewEmptyCompilerContext()
+	proc := &process.Process{Ctx: t.Context()}
+	ctx.GetProcessFunc = func() *process.Process { return proc }
+	builder := &QueryBuilder{compCtx: ctx}
+	require.False(t, builder.requiresExactCatalogRows(catalog.MOTaskDB, catalog.MO_QUERY_PUBLICATION_SOURCES))
+	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
+	require.True(t, builder.requiresExactCatalogRows(catalog.MOTaskDB, catalog.MO_QUERY_PUBLICATION_SOURCES))
+	require.False(t, builder.requiresExactCatalogRows(catalog.MOTaskDB, catalog.MOSQLTask))
+	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_QUERY_PUBLICATION_SOURCES))
+}
+
 func TestExactAccountLockScope(t *testing.T) {
 	ctx := NewEmptyCompilerContext()
 	proc := &process.Process{Ctx: t.Context()}
 	ctx.GetProcessFunc = func() *process.Process { return proc }
 	builder := &QueryBuilder{compCtx: ctx}
-	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
 	for _, table := range []string{catalog.MO_SNAPSHOTS, catalog.MO_FEATURE_REGISTRY} {
 		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Shared))
 		require.False(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Exclusive))
 		require.False(t, builder.requiresExactLockingReadRows("app", table, lockpb.LockMode_Shared))
-		require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, table))
+		require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, table))
 	}
 	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
-	require.True(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
-	require.False(t, builder.requiresExactAccountRows("app", catalog.MOAccountTable))
-	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MO_TABLES))
+	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_PUBS))
+	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_SUBS))
+	for _, mode := range []lockpb.LockMode{lockpb.LockMode_Shared, lockpb.LockMode_Exclusive} {
+		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, catalog.MOAccountTable, mode))
+		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, catalog.MO_PUBS, mode))
+	}
+	require.False(t, builder.requiresExactCatalogRows("app", catalog.MOAccountTable))
+	require.False(t, builder.requiresExactCatalogRows("app", catalog.MO_PUBS))
+	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_TABLES))
 
 	account, index := &plan.LockTarget{RequireExactRows: true}, &plan.LockTarget{}
 	node := &plan.Node{Stats: &plan.Stats{Outcnt: 2}, LockTargets: []*plan.LockTarget{account, index}}
 	builder.upgradeEstimatedRowLocks(node, 1)
 	require.False(t, account.LockTable)
 	require.True(t, index.LockTable)
+}
+
+func TestExactAccountUpdateLockScope(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mode  txnpb.TxnMode
+		table string
+		exact bool
+		want  bool
+		share bool
+	}{
+		{"publisher pessimistic", txnpb.TxnMode_Pessimistic, "mo_account", true, true, false},
+		{"publisher optimistic", txnpb.TxnMode_Optimistic, "mo_account", true, true, false},
+		{"ordinary account UPDATE", txnpb.TxnMode_Pessimistic, "mo_account", false, false, false},
+		{"another catalog table", txnpb.TxnMode_Pessimistic, "other_account", true, false, false},
+		{"source DDL publisher barrier", txnpb.TxnMode_Pessimistic, "mo_account", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			setMockTxnMode(mock, tc.mode)
+			proc := mock.ctxt.GetProcess()
+			if tc.exact {
+				proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
+			}
+			locks := mock_lock.NewMockLockService(gomock.NewController(t))
+			locks.EXPECT().GetConfig().Return(lockservice.Config{MaxLockRowCount: 2}).AnyTimes()
+			proc.Base.LockService = locks
+			const tableID = uint64(37321)
+			cols := []*ColDef{
+				{ColId: 0, Name: "account_id", OriginName: "account_id", Typ: plan.Type{Id: int32(types.T_uint32)}, Primary: true, Pkidx: 1, Default: &plan.Default{}},
+				{ColId: 1, Name: "comments", OriginName: "comments", Typ: plan.Type{Id: int32(types.T_varchar), Width: 2048}, Default: &plan.Default{}},
+				{ColId: 2, Name: catalog.Row_ID, OriginName: catalog.Row_ID, Typ: plan.Type{Id: int32(types.T_Rowid), Width: 16}, Hidden: true, Default: &plan.Default{}},
+			}
+			mock.ctxt.objects[tc.table] = &ObjectRef{SchemaName: catalog.MO_CATALOG, ObjName: tc.table, Obj: int64(tableID)}
+			mock.ctxt.tables[tc.table] = &TableDef{
+				DbName: catalog.MO_CATALOG, Name: tc.table, TblId: tableID, TableType: catalog.SystemOrdinaryRel,
+				Cols: cols,
+				Pkey: &plan.PrimaryKeyDef{PkeyColName: "account_id", Cols: []uint64{0}, Names: []string{"account_id"}, CompPkeyCol: cols[0]},
+			}
+			mock.ctxt.id2name[tableID] = tc.table
+			mock.ctxt.pks[tc.table] = []int{0}
+			stmt := fmt.Sprintf("update mo_catalog.%s set comments=comments where account_id=7", tc.table)
+			if tc.share {
+				stmt = fmt.Sprintf("select account_id from mo_catalog.%s where account_id=7 for share", tc.table)
+			}
+			logicalPlan, err := runOneStmt(mock, t, stmt)
+			require.NoError(t, err)
+			var target *plan.LockTarget
+			for _, node := range logicalPlan.GetQuery().Nodes {
+				if node.NodeType != plan.Node_LOCK_OP {
+					continue
+				}
+				for _, l := range node.LockTargets {
+					if l.TableId == tableID {
+						require.Nil(t, target)
+						target = l
+						// Exercise the upgrade with a deliberately inflated estimate.
+						node.Stats = &plan.Stats{Outcnt: 3}
+						(&QueryBuilder{compCtx: mock.CurrentContext()}).upgradeEstimatedRowLocks(node, 2)
+					}
+				}
+			}
+			require.NotNil(t, target)
+			require.Equal(t, tc.want, target.RequireExactRows)
+			require.Equal(t, !tc.want, target.LockTable)
+			if tc.share {
+				require.Equal(t, lockpb.LockMode_Shared, target.Mode)
+			}
+		})
+	}
 }
 
 func TestDeepCopyPreservesSharedLockMode(t *testing.T) {

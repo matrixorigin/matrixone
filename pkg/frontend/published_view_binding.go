@@ -99,16 +99,24 @@ func tryBuildPublishedViewPrepare(execCtx *ExecCtx, ses FeSession, stmt tree.Sta
 		return nil, nil, false, err
 	}
 	ses.SetAccountId(accountID)
-	p, attempt, manifestChanged, err := buildForegroundPublishedView(tcc, selectStmt, true)
+	var attempt *publishedViewAttempt
+	var manifestChanged bool
+	p, err := plan.BuildPublishedViewPrepare(tcc, string(prepare.Name), selectStmt, prepare.Parameters, func(candidate *tree.Select) (*plan.PublishedViewBindingPlan, error) {
+		var selectPlan *plan.Plan
+		var bindErr error
+		selectPlan, attempt, manifestChanged, bindErr = buildForegroundPublishedView(tcc, candidate, true)
+		if bindErr != nil {
+			return nil, bindErr
+		}
+		if attempt != nil {
+			return attempt.bound, nil
+		}
+		return &plan.PublishedViewBindingPlan{Plan: selectPlan}, nil
+	})
 	if err != nil {
 		return nil, nil, false, err
 	}
-	bound := &plan.PublishedViewBindingPlan{Plan: p}
-	if attempt != nil {
-		bound = attempt.bound
-	}
-	p, err = plan.FinishPublishedViewPrepare(tcc, prepare, bound)
-	return p, attempt, manifestChanged, err
+	return p, attempt, manifestChanged, nil
 }
 
 // The private occurrence checks ran in binding, synchronously on the same A.

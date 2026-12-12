@@ -2876,7 +2876,8 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	node := builder.qry.Nodes[nodeID]
 	_, rowImageFilter := builder.dmlRowFilters[currentID]
 	if node.NodeType == plan.Node_FILTER && !node.IsEnd && !node.RollupFilter && !rowImageFilter && len(node.Children) == 1 {
-		child := builder.qry.Nodes[node.Children[0]]
+		childID := node.Children[0]
+		child := builder.qry.Nodes[childID]
 		if child != nil && child.NodeType == plan.Node_JOIN && child.JoinType == plan.Node_LEFT &&
 			child.Limit == nil && child.Offset == nil && len(child.Children) == 2 &&
 			builder.subtreeContainsCorrelation(child.Children[1]) {
@@ -2887,8 +2888,9 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 			for _, tag := range builder.enumerateTags(child.Children[1]) {
 				rightTags[tag] = true
 			}
+			publicationScope := builder.queryPublicationBoundaryBelow(childID)
 			for _, filter := range splitPlanConjunctions(node.FilterList) {
-				if builder.rejectsNullExtendedRightSide(child, filter, leftTags, rightTags, true) {
+				if builder.rejectsNullExtendedRightSide(child, filter, leftTags, rightTags, true, publicationScope) {
 					child.JoinType = plan.Node_INNER
 					break
 				}

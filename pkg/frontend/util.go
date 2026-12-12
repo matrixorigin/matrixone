@@ -1834,6 +1834,7 @@ type UserInput struct {
 	stmt             tree.Statement
 	parserSQLMode    string
 	useParserSQLMode bool
+	restoreView      *restoreViewCreationSettings
 	rewritePolicy    *rewritePolicySnapshot
 	// rewritePolicyMaterialized means sql already carries the frozen policy as
 	// a leading hint. Nested ANALYZE queries use it to enable hint decoding
@@ -2300,6 +2301,11 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 	typ := types.New(types.T(col.Typ.Id), col.Typ.Width, col.Typ.Scale)
 	if err = setMysqlColumnTypeInfo(ctx, typ, c); err != nil {
 		return nil, err
+	}
+	if col.QueryPublicationMetadata != nil {
+		if err := setQueryPublicationResultMetadata(ctx, col, c); err != nil {
+			return nil, err
+		}
 	}
 	setColFlag(c)
 

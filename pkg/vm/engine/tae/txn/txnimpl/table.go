@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/moprobe"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -340,7 +341,7 @@ func (tbl *txnTable) TransferDeletes(
 	if len(tbl.tombstoneTable.tableSpace.stats) != 0 {
 		tGetSoftdeleteObjects := time.Now()
 		startTS := tbl.transferedTS.Next()
-		dedupType := tbl.store.txn.GetDedupType()
+		dedupType := tbl.writeDedupPolicy()
 		if dedupType.SkipTargetOldCommitted() {
 			txnStartTS := tbl.store.txn.GetStartTS()
 			if txnStartTS.GT(&startTS) {
@@ -990,8 +991,21 @@ func (tbl *txnTable) Close() error {
 	tbl.txnEntries = nil
 	return nil
 }
+func (tbl *txnTable) writeDedupPolicy() txnif.DedupPolicy {
+	policy := tbl.store.txn.GetDedupType()
+	if policy == txnif.DedupPolicy_CheckIncremental &&
+		tbl.entry.ID == pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID && tbl.entry.GetDB().ID == pkgcatalog.MO_CATALOG_ID {
+		// An RC catalog writer can have a tombstone from an earlier
+		// statement snapshot. Check already committed tombstones and keys
+		// as well as recent ones, so a stale delete cannot leave an orphan
+		// or let an insert create two live mappings for one logical ID.
+		return txnif.DedupPolicy_SkipWorkspace
+	}
+	return policy
+}
+
 func (tbl *txnTable) dedup(ctx context.Context, pk containers.Vector, isTombstone bool) (err error) {
-	dedupType := tbl.store.txn.GetDedupType()
+	dedupType := tbl.writeDedupPolicy()
 	if !dedupType.SkipWorkSpace() {
 		//do PK deduplication check against txn's work space.
 		if err = tbl.DedupWorkSpace(
@@ -1199,7 +1213,7 @@ func (tbl *txnTable) PrePrepareDedup(ctx context.Context, isTombstone bool, phas
 	if err = context.Cause(ctx); err != nil {
 		return err
 	}
-	dedupType := tbl.store.txn.GetDedupType()
+	dedupType := tbl.writeDedupPolicy()
 	checked := false
 	if !dedupType.SkipSourcePersisted() {
 		for _, stats := range baseTable.tableSpace.stats {

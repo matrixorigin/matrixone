@@ -40,6 +40,13 @@ import (
 
 func startAccountLockCluster(t *testing.T, cnCount int, configs ...lockservice.Config) embed.Cluster {
 	t.Helper()
+	return startAccountLockClusterWithCNConfig(t, cnCount, nil, configs...)
+}
+
+func startAccountLockClusterWithCNConfig(
+	t *testing.T, cnCount int, adjustCN func(*cnservice.Config), configs ...lockservice.Config,
+) embed.Cluster {
+	t.Helper()
 	nextCN := 0
 	cluster, err := embed.StartTestCluster(embed.WithCNCount(cnCount), embed.WithPreStart(func(s embed.ServiceOperator) {
 		if s.ServiceType() == metadata.ServiceType_CN {
@@ -51,6 +58,9 @@ func startAccountLockCluster(t *testing.T, cnCount int, configs ...lockservice.C
 				cfg.CN.LockService.EnableRemoteLocalProxy = locks.EnableRemoteLocalProxy
 				cfg.CN.SQLAddress = fmt.Sprintf("127.0.0.1:%d", cfg.CN.Frontend.Port)
 				cfg.CN.Frontend.SkipCheckUser = false
+				if adjustCN != nil {
+					adjustCN(&cfg.CN)
+				}
 			})
 		}
 	}))

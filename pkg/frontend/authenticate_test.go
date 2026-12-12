@@ -11905,6 +11905,13 @@ func (bt *backgroundExecTest) ExecRestore(ctx context.Context, s string, from ui
 	return bt.sql2err[s]
 }
 
+func (bt *backgroundExecTest) GetLastAffectedRows() int64 {
+	if strings.HasPrefix(bt.currentSql, "update mo_catalog.mo_account set comments=comments where account_id=") {
+		return 1
+	}
+	return 0
+}
+
 func (bt *backgroundExecTest) GetExecResultSet() []interface{} {
 	if _, ok := bt.sql2result[bt.currentSql]; !ok &&
 		strings.HasPrefix(bt.currentSql, "select granted_id,with_grant_option from mo_catalog.mo_role_grant where grantee_id = ") {
@@ -17338,4 +17345,75 @@ func filterExecutedSQLsForTest(sqls []string, prefix string) []string {
 		}
 	}
 	return result
+}
+
+func TestRecreatedAccountUsesCallerTransaction(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newSes(ctrl)
+	defer ses.Close()
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	laterFailure := errors.New("stop after account row insertion")
+	duplicate := moerr.NewDuplicateEntry(ctx, "recreated", "account_name")
+	for _, tc := range []struct {
+		name       string
+		recreating bool
+		exists     bool
+		lockErr    error
+		insertErr  error
+		wantErr    error
+		expected   []string
+	}{
+		{"standalone if not exists", false, true, nil, nil, nil, []string{"begin;", "lock", "use mo_catalog;", "check", "commit;"}},
+		{"restore and no competing account", true, false, nil, nil, laterFailure, []string{"lock", "use mo_catalog;", "check", "insert", "check", "setup"}},
+		{"restore and name taken", true, true, nil, nil, moerr.NewTxnNeedRetry(ctx), []string{"lock", "use mo_catalog;", "check"}},
+		{"restore and name taken after optimistic read", true, false, nil, duplicate, moerr.NewTxnNeedRetry(ctx), []string{"lock", "use mo_catalog;", "check", "insert"}},
+		{"restore and lock failure", true, false, laterFailure, nil, laterFailure, []string{"lock"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := mock_frontend.NewMockBackgroundExec(ctrl)
+			lock, err := getSqlForLockMoAccountNameFormat(ctx, "recreated")
+			require.NoError(t, err)
+			check, err := getSqlForCheckTenant(ctx, "recreated")
+			require.NoError(t, err)
+			var executed []string
+			var inserted bool
+			backend.EXPECT().ClearExecResultSet().AnyTimes()
+			backend.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, statement string) error {
+				switch {
+				case statement == lock:
+					executed = append(executed, "lock")
+					return tc.lockErr
+				case statement == check:
+					executed = append(executed, "check")
+				case strings.HasPrefix(statement, "insert into mo_catalog.mo_account("):
+					executed = append(executed, "insert")
+					inserted = true
+					return tc.insertErr
+				case statement == createMoIndexesSql:
+					executed = append(executed, "setup")
+					return laterFailure
+				default:
+					executed = append(executed, statement)
+				}
+				return nil
+			}).AnyTimes()
+			backend.EXPECT().GetExecResultSet().DoAndReturn(func() []any {
+				result := &MysqlResultSet{Columns: make([]Column, 1)}
+				if tc.exists || inserted {
+					result.Data = [][]any{{int64(15)}}
+				}
+				return []any{result}
+			}).AnyTimes()
+			err = initGeneralTenant(ctx, backend, ses, &createAccount{
+				Name: "recreated", IfNotExists: true, AdminName: "root",
+				IdentTyp: tree.AccountIdentifiedByPassword, IdentStr: "password",
+			}, tc.recreating)
+			if moerr.IsMoErrCode(tc.wantErr, moerr.ErrTxnNeedRetry) {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "got %v", err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			require.Equal(t, tc.expected, executed)
+		})
+	}
 }
