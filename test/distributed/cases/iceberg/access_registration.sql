@@ -58,6 +58,7 @@ from mo_catalog.mo_iceberg_principal_map where catalog_id = {{access_catalog_id}
 -- @ignore:2,3
 call iceberg_unregister_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}}');
 -- @session:id=1&user=dist_iceberg_access:admin:accountadmin&password=111
+drop iceberg catalog dist_iceberg_access_cat;
 select scope_type, account_id = {{access_account_id}} as correct_account, policy_state
 from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}};
 select external_principal, account_id = {{access_account_id}} as correct_account,

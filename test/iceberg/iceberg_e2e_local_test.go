@@ -516,12 +516,20 @@ func TestLocalE2EAccessLifecycleCase(t *testing.T) {
 	mock.ExpectQuery("select \\(select count\\(\\*\\) from mo_catalog\\.mo_iceberg_catalogs").
 		WillReturnRows(sqlmock.NewRows([]string{"catalogs", "tables", "principals", "policies"}).
 			AddRow(1, 1, 1, 1))
+	mock.ExpectExec("INSERT INTO .*access_lifecycle_mapping").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT count").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectExec("DROP TABLE").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("CALL iceberg_unregister_access").WillReturnResult(sqlmock.NewResult(0, 1))
+	jobRows := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"status", "row_count"}).AddRow("committed", 1)
+	}
+	mock.ExpectQuery("select status, row_count").WillReturnRows(jobRows())
+	mock.ExpectQuery("select count.*mo_iceberg_orphan_files").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 	mock.ExpectExec("DROP ICEBERG CATALOG").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("select \\(select count\\(\\*\\) from mo_catalog\\.mo_iceberg_catalogs").
 		WillReturnRows(sqlmock.NewRows([]string{"catalogs", "tables", "principals", "policies", "refs", "publish", "orphans", "maintenance"}).
-			AddRow(0, 0, 0, 0, 0, 0, 0, 0))
+			AddRow(0, 0, 0, 0, 0, 1, 0, 0))
+	mock.ExpectQuery("select status, row_count").WillReturnRows(jobRows())
 
 	result := (&caseRunner{cfg: cfg, db: db}).accessLifecycleCase(context.Background())
 	if result.Status != "passed" {
@@ -2366,8 +2374,8 @@ func TestLocalE2EParquetCodecCase(t *testing.T) {
 
 func TestLocalE2ETableSpecs(t *testing.T) {
 	specs := e2eTableSpecs("ns")
-	if len(specs) != 8 {
-		t.Fatalf("expected 8 specs, got %d", len(specs))
+	if len(specs) != 9 {
+		t.Fatalf("expected 9 specs, got %d", len(specs))
 	}
 	if specs[1].partitionSpec.Fields[0].Name != "region" {
 		t.Fatalf("partition spec did not preserve region identity: %+v", specs[1].partitionSpec.Fields)
@@ -2418,7 +2426,7 @@ func TestLocalE2ESeedRESTTables(t *testing.T) {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/main/namespaces/ci_ns/tables"):
 			data, _ := io.ReadAll(r.Body)
 			body := string(data)
-			for _, name := range []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts", "ins4"} {
+			for _, name := range []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts", "ins4", "catalog_drop_probe"} {
 				if strings.Contains(body, `"name":"`+name+`"`) {
 					created = append(created, name)
 				}
@@ -2438,7 +2446,7 @@ func TestLocalE2ESeedRESTTables(t *testing.T) {
 	if err := seedRESTTables(context.Background(), cfg); err != nil {
 		t.Fatalf("seedRESTTables failed: %v", err)
 	}
-	if !sameLines(created, []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts", "ins4"}) {
+	if !sameLines(created, []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts", "ins4", "catalog_drop_probe"}) {
 		t.Fatalf("unexpected created tables: %v", created)
 	}
 }

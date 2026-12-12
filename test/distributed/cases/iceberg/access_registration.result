@@ -54,6 +54,8 @@ tenant-admin  ¦  1  ¦  1  ¦  1  ¦  1  ¦  {}  ¦  1
 call iceberg_unregister_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}}');
 ➤ operation[12,0,0]  ¦  status[12,0,0]  ¦  account_id[4,0,0]  ¦  catalog_id[-5,0,0]  ¦  scope_type[12,0,0]  𝄀
 unregister_access  ¦  committed  ¦  1  ¦  1  ¦  cluster
+drop iceberg catalog dist_iceberg_access_cat;
+invalid input: iceberg catalog dist_iceberg_access_cat still has dependent metadata: principal mappings, residency policies
 select scope_type, account_id = {{access_account_id}} as correct_account, policy_state
 from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}};
 ➤ scope_type[12,16,0]  ¦  correct_account[-6,8,0]  ¦  policy_state[12,16,0]  𝄀
