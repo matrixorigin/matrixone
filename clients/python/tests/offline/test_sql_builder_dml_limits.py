@@ -122,52 +122,44 @@ def test_expression_update_preserves_assignments_and_limit():
 
 
 @pytest.mark.parametrize("operation", ["update", "delete"])
-@pytest.mark.parametrize("limit, offset, suffix", [
-    (None, 3, "LIMIT 18446744073709551615 OFFSET 3"),
-    (0, 2, "LIMIT 0 OFFSET 2"),
-    (4, 0, "LIMIT 4 OFFSET 0"),
-])
-def test_dml_preserves_offset(operation, limit, offset, suffix):
+@pytest.mark.parametrize("offset", [1, 2, -1, True, "2", 1.5, 2**64])
+@pytest.mark.parametrize("limit", [None, 3])
+def test_mutation_rejects_unsupported_offset(operation, offset, limit):
     builder = MatrixOneSQLBuilder()
     if operation == "update":
         builder.update("records").set(marked=1)
     else:
         builder.delete_from("records")
-    builder.where_eq("tenant", 7).order_by("id").offset(offset)
     if limit is not None:
         builder.limit(limit)
-    assert builder.clone().build_with_parameter_substitution().endswith(
-        f"WHERE tenant = 7 ORDER BY id {suffix}"
-    )
+    with pytest.raises(ValueError, match="offset"):
+        builder.offset(offset).clone().build_with_parameter_substitution()
 
 
-@pytest.mark.parametrize("query_class", [Query, BaseMatrixOneQuery, MatrixOneQuery])
 @pytest.mark.parametrize("operation", ["update", "delete"])
-def test_sync_dml_targets_requested_page(query_class, operation):
-    query = query_class(Record, None).filter("tenant = 7").order_by("id").limit(2).offset(4)
-    if operation == "update":
-        sql, params = query.update(marked=1)._build_update_sql()
-    else:
-        sql, params = query._build_delete_sql()
-    assert sql.endswith("WHERE tenant = 7 ORDER BY id LIMIT 2 OFFSET 4")
+@pytest.mark.parametrize("query_class", [Query, BaseMatrixOneQuery, MatrixOneQuery])
+def test_sync_mutation_offset(operation, query_class):
+    def build(offset):
+        query = query_class(Record, None).order_by("id").limit(2).offset(offset)
+        if operation == "update":
+            return query.update(marked=1)._build_update_sql()
+        return query._build_delete_sql()
+
+    with pytest.raises(ValueError, match="offset"):
+        build(4)
+    sql, params = build(0)
+    assert sql.endswith("ORDER BY id LIMIT 2")
     assert params == ([1] if operation == "update" else [])
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["update", "delete"])
-async def test_async_dml_targets_requested_page(operation):
+async def test_async_mutation_offset_never_dispatches(operation):
     client = Mock(execute=AsyncMock())
     query = AsyncMatrixOneQuery(Record, client).order_by("id").offset(4).limit(2)
-    if operation == "update":
-        await query.update(marked=1).execute()
-    else:
-        await query.delete()
-    sql, params = client.execute.call_args.args
-    assert sql.endswith("ORDER BY id LIMIT 2 OFFSET 4")
-    assert params == ([1] if operation == "update" else [])
-
-
-@pytest.mark.parametrize("offset", [-1, True, "2", 1.5, 2**64])
-def test_mutation_rejects_invalid_offset(offset):
     with pytest.raises(ValueError, match="offset"):
-        MatrixOneSQLBuilder().delete_from("records").offset(offset).build()
+        if operation == "update":
+            await query.update(marked=1).execute()
+        else:
+            await query.delete()
+    client.execute.assert_not_called()

@@ -563,12 +563,10 @@ class MatrixOneSQLBuilder:
 
     def _mutation_pagination(self) -> str:
         offset = self._offset_count
-        if offset is not None and (type(offset) is not int or not 0 <= offset < 2**64):
-            raise ValueError("Mutation offset must be an unsigned 64-bit integer")
-        clause = render_limit_clause(self._limit_count, offset)
-        if offset is not None:
-            clause += f" OFFSET {offset}"
-        return f" {clause}" if clause else ""
+        # MatrixOne rejects even LIMIT n OFFSET 0 for single-table DML.
+        if offset is not None and (type(offset) is not int or offset != 0):
+            raise ValueError("UPDATE and DELETE do not support a nonzero offset")
+        return f" LIMIT {self._limit_count}" if self._limit_count is not None else ""
 
     def _build_update(self) -> Tuple[str, List[Any]]:
         """Build UPDATE query"""
@@ -801,7 +799,7 @@ def build_update_query(
         use_parameter_substitution: Whether to substitute parameters directly
         order_by: ORDER BY expressions
         limit: Maximum number of affected rows (zero affects no rows)
-        offset: Matching rows to skip before the mutation
+        offset: Only zero or None is supported for mutations
 
     Returns:
 
@@ -844,7 +842,7 @@ def build_delete_query(
         use_parameter_substitution: Whether to substitute parameters directly
         order_by: ORDER BY expressions
         limit: Maximum number of affected rows (zero affects no rows)
-        offset: Matching rows to skip before the mutation
+        offset: Only zero or None is supported for mutations
 
     Returns:
 
