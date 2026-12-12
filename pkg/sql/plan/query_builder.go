@@ -115,8 +115,8 @@ func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Con
 	if function.LegacyTimeNullability(ctx.GetContext()) {
 		bound = function.WithLegacyTimeNullability(bound)
 	}
-	if function.LegacyUnixTimestampDatetime(ctx.GetContext()) {
-		bound = function.WithLegacyUnixTimestampDatetime(bound)
+	if binding := function.UnixTimestampBindingFromContext(ctx.GetContext()); binding != function.UnixTimestampCurrent {
+		bound = function.WithUnixTimestampBinding(bound, binding)
 	}
 	// D11 carrier two: standalone DDL binders take no QueryBuilder and no
 	// BindContext, so the boolean-semantics statement setting rides this same

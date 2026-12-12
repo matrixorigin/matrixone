@@ -20,8 +20,10 @@ import (
 	"iter"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/google/uuid"
@@ -53,20 +55,21 @@ type tableDumpBindingBudget struct {
 }
 
 type tableDumpExpressionVisitor struct {
-	nodes                 int
-	hasColumn             bool
-	hasDivision           bool
-	hasIntegerDivision    bool
-	hasSpecial            bool
-	hasPower              bool
-	hasBitCount           bool
-	hasRandomBytes        bool
-	hasTimestampAdd       bool
-	hasNoArgClock         bool
-	hasUnixTimestamp      bool
-	hasJSON               bool
-	hasIncompleteTemporal bool
-	hasTimeString         bool
+	nodes                     int
+	hasColumn                 bool
+	hasDivision               bool
+	hasIntegerDivision        bool
+	hasSpecial                bool
+	hasPower                  bool
+	hasBitCount               bool
+	hasRandomBytes            bool
+	hasTimestampAdd           bool
+	hasNoArgClock             bool
+	hasUnixTimestamp          bool
+	mayUseJapaneseMonthAbbrev bool
+	hasJSON                   bool
+	hasIncompleteTemporal     bool
+	hasTimeString             bool
 }
 
 func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
@@ -95,11 +98,25 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 		case "timestampadd":
 			v.hasTimestampAdd = true
 		case "unix_timestamp":
-			v.hasUnixTimestamp = true
+			v.hasUnixTimestamp = v.hasUnixTimestamp || len(fn.Exprs) != 0
 		case "json_length", "json_set", "json_insert", "json_replace":
 			v.hasJSON = true
 		case "date_format", "datediff", "to_days", "to_seconds", "dayofweek", "week":
 			v.hasIncompleteTemporal = true
+			if numericAstFunctionName(fn) == "date_format" {
+				mayUseAbbrev := true
+				if len(fn.Exprs) >= 2 {
+					switch format := unwrapParenExpr(fn.Exprs[1]).(type) {
+					case *tree.StrVal:
+						mayUseAbbrev = strings.Contains(format.String(), "%b")
+					case *tree.NumVal:
+						if format.ValType == tree.P_char {
+							mayUseAbbrev = strings.Contains(format.String(), "%b")
+						}
+					}
+				}
+				v.mayUseJapaneseMonthAbbrev = v.mayUseJapaneseMonthAbbrev || mayUseAbbrev
+			}
 		}
 	}
 	return e, false
@@ -261,20 +278,23 @@ const (
 
 // A flag selects one coherent pre-migration binding, never per-node metadata.
 const (
-	tableDumpBindingPreTemporalNullability   tableDumpBindingMode = 1 << 7
-	tableDumpBindingPreUnixTimestampDatetime tableDumpBindingMode = 1 << 8
-	tableDumpBindingPreJSON                  tableDumpBindingMode = 1 << 6
-	tableDumpBindingPreIncompleteTemporal    tableDumpBindingMode = 1 << 10
-	tableDumpBindingDDLColumnScope           tableDumpBindingMode = 1 << 9
-	tableDumpBindingPreIntegerDecimal        tableDumpBindingMode = 1 << 15
-	tableDumpBindingPreDecimalPrecision      tableDumpBindingMode = 1 << 16
-	tableDumpBindingPreTimeNullability       tableDumpBindingMode = 1 << 17
-	tableDumpBindingPrePowerNullResults      tableDumpBindingMode = 1 << 18
-	tableDumpBindingPreEnumSetLabelDisplay   tableDumpBindingMode = 1 << 19
-	tableDumpBindingReleasedRandomBytes      tableDumpBindingMode = 1 << 20
-	tableDumpBindingLegacyBitCount           tableDumpBindingMode = 1 << 21
-	tableDumpBindingReleasedFloatCasts       tableDumpBindingMode = 1 << 22
-	tableDumpBindingLegacyClock              tableDumpBindingMode = 1 << 23
+	tableDumpBindingLegacyJapaneseMonthAbbrev tableDumpBindingMode = 1 << 5
+	tableDumpBindingPreTemporalNullability    tableDumpBindingMode = 1 << 7
+	tableDumpBindingPreUnixTimestampDatetime  tableDumpBindingMode = 1 << 8
+	tableDumpBindingPreUnixTimestampBounds    tableDumpBindingMode = 1 << 24
+	tableDumpBindingReleasedUnixTimestamp     tableDumpBindingMode = 1 << 25
+	tableDumpBindingPreJSON                   tableDumpBindingMode = 1 << 6
+	tableDumpBindingPreIncompleteTemporal     tableDumpBindingMode = 1 << 10
+	tableDumpBindingDDLColumnScope            tableDumpBindingMode = 1 << 9
+	tableDumpBindingPreIntegerDecimal         tableDumpBindingMode = 1 << 15
+	tableDumpBindingPreDecimalPrecision       tableDumpBindingMode = 1 << 16
+	tableDumpBindingPreTimeNullability        tableDumpBindingMode = 1 << 17
+	tableDumpBindingPrePowerNullResults       tableDumpBindingMode = 1 << 18
+	tableDumpBindingPreEnumSetLabelDisplay    tableDumpBindingMode = 1 << 19
+	tableDumpBindingReleasedRandomBytes       tableDumpBindingMode = 1 << 20
+	tableDumpBindingLegacyBitCount            tableDumpBindingMode = 1 << 21
+	tableDumpBindingReleasedFloatCasts        tableDumpBindingMode = 1 << 22
+	tableDumpBindingLegacyClock               tableDumpBindingMode = 1 << 23
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -533,7 +553,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
 	}
@@ -569,8 +589,13 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	if mode&tableDumpBindingPreTimeNullability != 0 {
 		bindCtx = function.WithLegacyTimeNullability(bindCtx)
 	}
-	if mode&tableDumpBindingPreUnixTimestampDatetime != 0 {
-		bindCtx = function.WithLegacyUnixTimestampDatetime(bindCtx)
+	switch {
+	case mode&tableDumpBindingReleasedUnixTimestamp != 0:
+		bindCtx = function.WithUnixTimestampBinding(bindCtx, function.UnixTimestampV42)
+	case mode&tableDumpBindingPreUnixTimestampDatetime != 0:
+		bindCtx = function.WithUnixTimestampBinding(bindCtx, function.UnixTimestampBeforeDatetime)
+	case mode&tableDumpBindingPreUnixTimestampBounds != 0:
+		bindCtx = function.WithUnixTimestampBinding(bindCtx, function.UnixTimestampBeforeBounds)
 	}
 	if mode&tableDumpBindingPreIncompleteTemporal != 0 {
 		bindCtx = function.WithLegacyIncompleteTemporalStrings(bindCtx)
@@ -586,6 +611,12 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	proc := ctx.GetProcess()
 	if proc == nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "table dump expression binding requires a process")
+	}
+	if mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 {
+		bindCtx = function.WithLegacyJapaneseMonthAbbrev(bindCtx)
+		previous := proc.GetTopContext()
+		proc.ReplaceTopCtx(function.WithLegacyJapaneseMonthAbbrev(previous))
+		defer proc.ReplaceTopCtx(previous)
 	}
 	if mode&tableDumpBindingPreJSON != 0 {
 		// Constant folding executes with proc.Ctx. This process is private to
@@ -799,6 +830,34 @@ func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
 		return proto.Equal(a, b)
 	}
 	return sameProjectedBoundExpression(a, b, boundExpressionNormalized)
+}
+
+// SQL-only v1 archives can ignore a string overload change only when
+// every affected literal is stable, or when the complete saved target
+// already proves the released binding. Never project a supplied payload.
+func sameTableDumpV1UnixTimestampBinding(target, a, b *planpb.Expr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if sameProjectedBoundExpression(a, b, boundExpressionStableUnixTimestamp) {
+		return true
+	}
+	if target == nil || !sameTableDumpBoundExpression(target, a) && !sameTableDumpBoundExpression(target, b) {
+		return false
+	}
+	found, eligible := false, true
+	_ = planpb.VisitExprTree(target, func(node *planpb.Expr) error {
+		fn := node.GetF()
+		if fn == nil || fn.Func == nil || !strings.EqualFold(fn.Func.ObjName, "unix_timestamp") {
+			return nil
+		}
+		id, overload := function.DecodeOverloadID(fn.Func.Obj)
+		found = true
+		eligible = eligible && id == function.UNIX_TIMESTAMP && (overload == 2 || overload == 3) &&
+			len(fn.Args) > 0 && fn.Args[0].GetLit() != nil
+		return nil
+	})
+	return found && eligible && sameProjectedBoundExpression(a, b, boundExpressionSavedUnixTimestamp)
 }
 
 func sameTableDumpBoundType(a, b planpb.Type) bool {
@@ -1208,25 +1267,224 @@ type tableDumpSessionCandidate struct {
 	folded, stored bool
 }
 
+func tableDumpStringSimilarity(want, candidate *planpb.Expr, maskDigits bool) int {
+	if want == nil || candidate == nil || want.GetLit() == nil || candidate.GetLit() == nil {
+		return 0
+	}
+	wantValue, wantOK := want.GetLit().Value.(*planpb.Literal_Sval)
+	candidateValue, candidateOK := candidate.GetLit().Value.(*planpb.Literal_Sval)
+	if !wantOK || !candidateOK {
+		return 0
+	}
+	characters := func(value string) []rune {
+		result := []rune(strings.ToLower(value))
+		if maskDigits {
+			for i, char := range result {
+				if unicode.IsDigit(char) {
+					result[i] = '#'
+				}
+			}
+		}
+		return result
+	}
+	left, right := characters(wantValue.Sval), characters(candidateValue.Sval)
+	limit := min(len(left), len(right))
+	var prefix, suffix int
+	for prefix < limit && left[prefix] == right[prefix] {
+		prefix++
+	}
+	for suffix < limit-prefix && left[len(left)-1-suffix] == right[len(right)-1-suffix] {
+		suffix++
+	}
+	return prefix + suffix
+}
+
+func tableDumpFoldedStringSimilarity(want, candidate *planpb.Expr) int {
+	return tableDumpStringSimilarity(want, candidate, true)
+}
+
+func tableDumpLiteralDateMinutes(expr *planpb.Expr) []int64 {
+	if expr == nil || expr.GetLit() == nil {
+		return nil
+	}
+	literal, ok := expr.GetLit().Value.(*planpb.Literal_Sval)
+	if !ok {
+		return nil
+	}
+	value := literal.Sval
+	var minutes []int64
+	attempts := 0
+	for i := 0; i+16 <= len(value) && len(minutes) < 8 && attempts < 32; i++ {
+		if value[i+4] != '-' || value[i+7] != '-' ||
+			(value[i+10] != ' ' && value[i+10] != 'T') || value[i+13] != ':' {
+			continue
+		}
+		if i > 0 && value[i-1] >= '0' && value[i-1] <= '9' {
+			continue
+		}
+		layout := "2006-01-02 15:04"
+		if value[i+10] == 'T' {
+			layout = "2006-01-02T15:04"
+		}
+		attempts++
+		parsed, err := time.Parse(layout, value[i:i+16])
+		if err == nil {
+			minutes = append(minutes, parsed.Unix()/60)
+			i += 15
+		}
+	}
+	return minutes
+}
+
+// Numeric date/time text can suggest a fixed-offset witness even when other
+// parts of the folded result hide the creation locale at the sample zones.
+// Hints only change search order; the complete rebound expression must match.
+func tableDumpLiteralMinuteOffsets(wantMinutes []int64, candidate *planpb.Expr) []int {
+	candidateMinutes := tableDumpLiteralDateMinutes(candidate)
+	var offsets []int
+	seen := make(map[int]struct{})
+	for i := range min(len(wantMinutes), len(candidateMinutes)) {
+		delta := wantMinutes[i] - candidateMinutes[i]
+		if delta < tableDumpMinTimeZoneMinute || delta > tableDumpMaxTimeZoneMinute {
+			continue
+		}
+		offset := int(delta)
+		if _, found := seen[offset]; !found {
+			seen[offset] = struct{}{}
+			offsets = append(offsets, offset)
+		}
+	}
+	return offsets
+}
+
 // Try all cheap locale witnesses before any exhaustive timezone search. The bind
 // callback owns cancellation/budget checks and returns only fatal proof errors.
 func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale string,
 	timeZones func(func(*time.Location) bool), sessions []tableDumpSessionCandidate,
+	budget *tableDumpBindingBudget, candidateVisitLimit, visitNodes int,
 	bind func(tableDumpSessionCandidate, *time.Location, string) (*planpb.Expr, error),
 	match func(tableDumpSessionCandidate, *planpb.Expr) bool) (bool, error) {
-	localesFor := func(needsLocale bool) []string {
-		locales := []string{locale}
-		if needsLocale {
-			for _, other := range function.TemporalLocaleNames() {
-				if other != locale {
-					locales = append(locales, other)
+	locales := []string{locale}
+	if locale != "ja_JP" {
+		locales = append(locales, "ja_JP")
+	}
+	for _, other := range function.TemporalLocaleNames() {
+		if other != locale && other != "ja_JP" {
+			locales = append(locales, other)
+		}
+	}
+	// A folded literal may include arbitrary constant text from its SQL origin.
+	// Rank locales by complete rebindings at a few fixed zones, so a word in
+	// that constant text cannot mislead the search. Numeric clock fields are
+	// ignored for the primary rank. Exact digits break ties when a locale's
+	// output includes a number, such as LENGTH of a localized month name.
+	// Acceptance still compares the full expression.
+	if want.GetLit() != nil {
+		var sample *tableDumpSessionCandidate
+		for i := range sessions {
+			if sessions[i].dependency.locale && sessions[i].mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0 {
+				sample = &sessions[i]
+				break
+			}
+		}
+		if sample != nil {
+			type localeScore struct{ folded, exact int }
+			scores := make(map[string]localeScore, len(locales))
+			zones := []*time.Location{zone,
+				time.FixedZone("table dump locale probe", 14*3600),
+				time.FixedZone("table dump locale probe", -(13*3600 + 59*60))}
+			for _, lc := range locales {
+				for _, tz := range zones {
+					candidate, err := bind(*sample, tz, lc)
+					if err != nil {
+						return false, err
+					}
+					folded := tableDumpFoldedStringSimilarity(want, candidate)
+					exact := tableDumpStringSimilarity(want, candidate, false)
+					if score := scores[lc]; folded > score.folded || folded == score.folded && exact > score.exact {
+						scores[lc] = localeScore{folded, exact}
+					}
+				}
+			}
+			sort.SliceStable(locales, func(i, j int) bool {
+				left, right := scores[locales[i]], scores[locales[j]]
+				if left.folded != right.folded {
+					return left.folded > right.folded
+				}
+				return left.exact > right.exact
+			})
+		}
+	}
+	localesFor := func(search tableDumpSessionCandidate) []string {
+		if search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 {
+			return []string{"ja_JP"}
+		}
+		if search.dependency.locale {
+			return locales
+		}
+		return []string{locale}
+	}
+	legacy := false
+	for _, search := range sessions {
+		legacy = legacy || search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0
+	}
+	if legacy {
+		// A long folded default can exhaust the shared budget while searching
+		// the wrong binding era. Rank complete rebindings at bounded sample
+		// zones before searching every named zone and minute offset. The score
+		// chooses search order only; a full expression match still proves it.
+		type scoredSession struct {
+			search tableDumpSessionCandidate
+			score  int
+			gap    int
+		}
+		ranked := make([]scoredSession, len(sessions))
+		for i, search := range sessions {
+			ranked[i].search = search
+			ranked[i].gap = math.MaxInt
+			for _, tz := range []*time.Location{zone,
+				time.FixedZone("table dump era probe", 14*3600),
+				time.FixedZone("table dump era probe", -(13*3600 + 59*60))} {
+				candidate, err := bind(search, tz, localesFor(search)[0])
+				if err != nil {
+					return false, err
+				}
+				ranked[i].score = max(ranked[i].score, tableDumpFoldedStringSimilarity(want, candidate))
+				if want.GetLit() != nil && candidate != nil && candidate.GetLit() != nil {
+					wantValue, wantOK := want.GetLit().Value.(*planpb.Literal_Sval)
+					candidateValue, candidateOK := candidate.GetLit().Value.(*planpb.Literal_Sval)
+					if wantOK && candidateOK {
+						gap := len(wantValue.Sval) - len(candidateValue.Sval)
+						if gap < 0 {
+							gap = -gap
+						}
+						ranked[i].gap = min(ranked[i].gap, gap)
+					}
 				}
 			}
 		}
-		return locales
+		sort.SliceStable(ranked, func(i, j int) bool {
+			if ranked[i].score != ranked[j].score {
+				return ranked[i].score > ranked[j].score
+			}
+			if ranked[i].gap != ranked[j].gap {
+				return ranked[i].gap < ranked[j].gap
+			}
+			if ranked[i].search.increment != ranked[j].search.increment {
+				return ranked[i].search.increment < ranked[j].search.increment
+			}
+			return ranked[i].search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0 &&
+				ranked[j].search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0
+		})
+		for i := range sessions {
+			sessions[i] = ranked[i].search
+		}
 	}
 	for _, search := range sessions {
-		for _, other := range localesFor(search.dependency.locale)[1:] {
+		for _, other := range localesFor(search) {
+			if other == locale {
+				continue
+			}
 			rebound, err := bind(search, zone, other)
 			if err != nil {
 				return false, err
@@ -1236,11 +1494,113 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 			}
 		}
 	}
+	// Before exhausting one locale's full timezone inventory, try offsets
+	// implied by numeric date/time text in the complete folded result. A
+	// conditional locale expression can tie at every cheap sample zone while
+	// still exposing its creation offset in another formatted value.
+	if wantMinutes := tableDumpLiteralDateMinutes(want); len(wantMinutes) != 0 {
+		for _, sample := range sessions {
+			if !sample.dependency.timeZone || !sample.dependency.locale ||
+				sample.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 {
+				continue
+			}
+			utc, err := bind(sample, time.UTC, locale)
+			if err != nil {
+				return false, err
+			}
+			offsets := tableDumpLiteralMinuteOffsets(wantMinutes, utc)
+			for _, search := range sessions {
+				if !search.dependency.timeZone {
+					continue
+				}
+				for _, lc := range localesFor(search) {
+					for _, offset := range offsets {
+						tz := time.FixedZone("table dump literal witness", offset*60)
+						rebound, err := bind(search, tz, lc)
+						if err != nil {
+							return false, err
+						}
+						if match(search, rebound) {
+							return true, nil
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+	// When the stored literal does not use the ISO layout, rank fixed offsets
+	// using a complete rebind under one locale. The ranking compares output
+	// text, without parsing a particular DATE_FORMAT layout. It only schedules
+	// witnesses; every accepted candidate still needs a full expression match.
+	if want.GetLit() != nil && len(tableDumpLiteralDateMinutes(want)) == 0 {
+		var sample *tableDumpSessionCandidate
+		for i := range sessions {
+			if sessions[i].dependency.timeZone && sessions[i].dependency.locale &&
+				sessions[i].mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0 {
+				sample = &sessions[i]
+				break
+			}
+		}
+		const maxRankedOffsets = 4
+		const offsetCount = tableDumpMaxTimeZoneMinute - tableDumpMinTimeZoneMinute + 1
+		// A fallback that spends the entire shared budget before trying other
+		// witnesses would recreate the original failure. Keep enough room for
+		// every ranked offset, locale, and binding mode.
+		estimatedVisits := 2 * int64(visitNodes) *
+			(int64(offsetCount) + int64(maxRankedOffsets)*int64(len(locales))*int64(len(sessions)))
+		if sample != nil && int64(candidateVisitLimit-budget.visits) > estimatedVisits {
+			type rankedOffset struct{ minute, score int }
+			ranked := make([]rankedOffset, 0, offsetCount)
+			for minute := tableDumpMinTimeZoneMinute; minute <= tableDumpMaxTimeZoneMinute; minute++ {
+				tz := time.FixedZone("table dump ranked offset", minute*60)
+				candidate, err := bind(*sample, tz, locale)
+				if err != nil {
+					return false, err
+				}
+				ranked = append(ranked, rankedOffset{minute, tableDumpStringSimilarity(want, candidate, false)})
+			}
+			sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
+			// A tied score conveys no useful offset information; leave those
+			// candidates to the ordinary bounded search below.
+			if ranked[0].score > 0 && ranked[0].score > ranked[maxRankedOffsets].score {
+				for _, candidate := range ranked[:maxRankedOffsets] {
+					for _, search := range sessions {
+						if !search.dependency.timeZone {
+							continue
+						}
+						for _, lc := range localesFor(search) {
+							tz := time.FixedZone("table dump ranked witness", candidate.minute*60)
+							rebound, err := bind(search, tz, lc)
+							if err != nil {
+								return false, err
+							}
+							if match(search, rebound) {
+								return true, nil
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	for _, search := range sessions {
 		if !search.dependency.timeZone && !search.folded && !search.stored {
 			continue
 		}
-		for _, lc := range localesFor(search.dependency.locale) {
+		for _, lc := range localesFor(search) {
+			if legacy {
+				for hour := -13; hour <= 14; hour++ {
+					tz := time.FixedZone("table dump common offset", hour*3600)
+					rebound, err := bind(search, tz, lc)
+					if err != nil {
+						return false, err
+					}
+					if match(search, rebound) {
+						return true, nil
+					}
+				}
+			}
 			if search.folded || search.stored {
 				var fatal error
 				matched := matchTableDumpTimestampDefault(want, nil, zone, func(tz *time.Location) (*planpb.Expr, error) {
@@ -1374,6 +1734,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 	budget := &tableDumpBindingBudget{}
 	timeZones := newTableDumpTimeZones(time.LoadLocation)
 	var sensitive bool
+	verifiedRelease := recovery != nil && recovery.verifiedRelease
 	var v1ReleaseScope *planpb.TableDef
 	for i, item := range items {
 		if err := ctx.GetContext().Err(); err != nil {
@@ -1386,11 +1747,17 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		if supplied != nil {
 			want = sourceItems[i].expr
 		}
-		previousRegistry, hasBoundLegacyClock := false, false
+		var previousRegistry, hasBoundLegacyClock, hasWholeSecondsUnix bool
 		_ = planpb.VisitExprTree(want, func(node *planpb.Expr) error {
 			hasBoundLegacyClock = hasBoundLegacyClock || legacyNoArgCurrentTimestamp(node) != nil
-			if fn := node.GetF(); !previousRegistry && fn != nil && fn.Func != nil && fn.RoutineCall == nil {
-				previousRegistry = currentCatalogCallID(ctx.GetContext(), fn) != fn.Func.Obj
+			if fn := node.GetF(); fn != nil && fn.Func != nil && fn.RoutineCall == nil {
+				previousRegistry = previousRegistry || currentCatalogCallID(ctx.GetContext(), fn) != fn.Func.Obj
+				// Only a saved whole-second call on a fractional input can
+				// distinguish the released TIMESTAMP overload from later ID 1.
+				if fn.Func.Obj == function.EncodeOverloadID(function.UNIX_TIMESTAMP, 1) && len(fn.Args) == 1 &&
+					fn.Args[0] != nil && fn.Args[0].Typ.Scale > 0 && node.Typ.Id == int32(types.T_int64) {
+					hasWholeSecondsUnix = true
+				}
 			}
 			return nil
 		})
@@ -1417,7 +1784,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		var matched bool
 		var parsed bool
 		recoverRelease := false
-		var verifiedBitCount, verifiedClock bool
+		var requireReleasedBinding bool
 		recoverPowerOwner := recovery != nil &&
 			(item.kind == "default" || (item.kind == "check" || item.kind == "generated") && tableDumpHasPower(item.expr, false))
 		// The released CREATE and ALTER paths could bind against declared
@@ -1451,7 +1818,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			proveReleasedRandomBytes := hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesReleased
 			proveReleasedPower := recoverPowerOwner && visit.hasPower
 			hasClockBinding := visit.hasNoArgClock && (item.kind == "default" || item.kind == "on_update")
-			proveReleasedClock := hasClockBinding && recovery != nil && recovery.verifiedRelease
+			proveReleasedClock := hasClockBinding && verifiedRelease
 			// The same no-argument clock SQL can bind at scale zero or six.
 			// A v1 fingerprint only records the SQL. New dumps must store
 			// the bound expression, and a v1 restore needs producer proof.
@@ -1460,9 +1827,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			}
 			var releasedModes tableDumpBindingMode
 			if proveReleasedClock {
-				verifiedClock = true
 				releasedModes |= tableDumpBindingLegacyClock
 			}
+			// A qualified v4.2 archive fixes the registry for the entire
+			// expression, including calls nested inside another default.
+			if verifiedRelease && visit.hasUnixTimestamp {
+				releasedModes |= tableDumpBindingReleasedUnixTimestamp
+			}
+			requireReleasedBinding = requireReleasedBinding || releasedModes != 0
 			if proveReleasedPower {
 				releasedModes |= tableDumpBindingPrePowerNullResults
 			}
@@ -1545,12 +1917,13 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					appendTimeEraCandidates()
 				}
 			}
-			if visit.hasUnixTimestamp {
-				// Rebind complete pre-overload trees, including their implicit
-				// DATETIME -> TIMESTAMP cast, under each applicable earlier era.
-				oldModes := append([]tableDumpBindingMode(nil), modes...)
-				for _, mode := range oldModes {
-					modes = append(modes, mode|tableDumpBindingPreUnixTimestampDatetime)
+			if visit.hasUnixTimestamp && !verifiedRelease {
+				for _, mode := range modes {
+					modes = append(modes, mode|tableDumpBindingPreUnixTimestampBounds,
+						mode|tableDumpBindingPreUnixTimestampDatetime)
+					if hasWholeSecondsUnix {
+						modes = append(modes, mode|tableDumpBindingReleasedUnixTimestamp)
+					}
 				}
 			}
 			if visit.hasIncompleteTemporal {
@@ -1566,11 +1939,6 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			if hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesUnknown {
 				for _, mode := range slices.Clone(modes) {
 					modes = append(modes, mode|tableDumpBindingReleasedRandomBytes)
-				}
-			}
-			if proveReleasedRandomBytes {
-				for i := range modes {
-					modes[i] |= tableDumpBindingReleasedRandomBytes
 				}
 			}
 			if ddlScope != nil && visit.hasColumn {
@@ -1604,11 +1972,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				}
 			}
 			primaryMode := tableDumpBindingCurrent | releasedModes
-			if proveReleasedClock {
-				for i := range modes {
-					modes[i] |= tableDumpBindingLegacyClock
-				}
-			} else if recovery == nil && hasBoundLegacyClock && visit.hasNoArgClock {
+			if recovery == nil && hasBoundLegacyClock && visit.hasNoArgClock {
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingLegacyClock)
 				}
@@ -1617,12 +1981,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				// POW plans in SQL-only v1 manifests predate the NULL-producing
 				// overload. Verify or reconstruct the released binding.
 				primaryMode |= tableDumpBindingPrePowerNullResults
-				for i := range modes {
-					modes[i] |= tableDumpBindingPrePowerNullResults
-				}
 			} else if visit.hasPower {
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
+				}
+			}
+			if primaryMode != tableDumpBindingCurrent {
+				for i := range modes {
+					modes[i] |= primaryMode
 				}
 			}
 			// All session witnesses share the ordinary cancellation and total
@@ -1672,7 +2038,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			// only a mode-independent floating binding. Integer bindings must
 			// still round-trip through an ordinary v1 dump.
 			bitCountProof := releasedBitCountProof{table: target}
-			proveBitCount := recovery != nil && recovery.verifiedRelease && visit.hasBitCount && ordinaryParserModes == 1 &&
+			proveBitCount := verifiedRelease && visit.hasBitCount && ordinaryParserModes == 1 &&
 				bitCountProof.matches(ctx.GetContext(), item, ast, item.expr)
 			if proveBitCount {
 				dependency = tableDumpDefaultSession{observeBitCount: true}
@@ -1683,8 +2049,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				}
 				proveBitCount = dependency.floatBitCount
 			}
-			verifiedBitCount = verifiedBitCount || proveBitCount
 			if proveBitCount {
+				requireReleasedBinding = true
 				releasedModes |= tableDumpBindingReleasedBitCount
 				recoverRelease = true
 				if v1ReleaseScope == nil {
@@ -1925,12 +2291,16 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 							} else if !sameTableDumpBoundExpression(recovery.expressions[i], candidate) {
 								sensitive = true
 							}
-						} else if recovery == nil || mode&tableDumpBindingDDLColumnScope == 0 ||
-							!sameProjectedBoundExpression(first, candidate, boundExpressionCatalogColumnScope) {
-							// For a SQL-only archive, independently bound declaration
-							// and catalog scopes can differ only in their annotations.
-							// Keep all other binding differences ambiguous.
-							sensitive = true
+						} else {
+							// A SQL-only v1 archive may reproduce a released UNIX_TIMESTAMP
+							// binding or differ only in declaration/catalog annotations.
+							unixV1 := supplied == nil && visit.hasUnixTimestamp &&
+								sameTableDumpV1UnixTimestampBinding(want, first, candidate)
+							sameDDLScope := recovery != nil && mode&tableDumpBindingDDLColumnScope != 0 &&
+								sameProjectedBoundExpression(first, candidate, boundExpressionCatalogColumnScope)
+							if !unixV1 && !sameDDLScope {
+								sensitive = true
+							}
 						}
 					}
 					if !matched {
@@ -1989,6 +2359,60 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					}
 				}
 			}
+			if !matched && item.kind == "default" && visit.mayUseJapaneseMonthAbbrev {
+				for increment := int64(0); increment <= maxIncrement && !matched; increment++ {
+					for _, mode := range modes {
+						legacyMode := mode | tableDumpBindingLegacyJapaneseMonthAbbrev
+						dependency = tableDumpDefaultSession{captureUnfolded: true}
+						candidate, bindErr := bind(increment, legacyMode, zone, "ja_JP")
+						if fatal != nil {
+							stmt.Free()
+							return false, fatal
+						}
+						if bindErr == nil {
+							var matchErr error
+							matched, matchErr = matchCandidate(legacyMode, candidate)
+							if matchErr != nil {
+								stmt.Free()
+								return false, matchErr
+							}
+							if matched {
+								sensitive = true
+								break
+							}
+						}
+						if !matched && (dependency.timeZone || dependency.locale) {
+							// Reuse a proven table timezone, but bind this historical
+							// spelling only under ja_JP and compare the whole tree.
+							readingDependency := dependency
+							var hintErr error
+							matched, hintErr = budget.matchSessionHints(zone, "ja_JP",
+								func(tz *time.Location, _ string) (*planpb.Expr, error) {
+									dependency = tableDumpDefaultSession{}
+									bound, _ := bind(increment, legacyMode, tz, "ja_JP")
+									return bound, fatal
+								}, func(bound *planpb.Expr) (bool, error) { return matchCandidate(legacyMode, bound) })
+							dependency = readingDependency
+							proc.GetSessionInfo().TimeZone, proc.GetSessionInfo().LCTimeNames = zone, locale
+							if hintErr != nil {
+								stmt.Free()
+								return false, hintErr
+							}
+							if matched {
+								sensitive = true
+								break
+							}
+						}
+						_, folded := tableDumpTimestampLiteral(candidate)
+						_, stored := tableDumpTimestampLiteral(want)
+						typeCanMatch := bindErr != nil || candidate == nil || want == nil || sameTableDumpBoundType(candidate.Typ, want.Typ)
+						if typeCanMatch && (dependency.timeZone || folded || stored) {
+							sessions = append(sessions, tableDumpSessionCandidate{increment, legacyMode,
+								tableDumpDefaultSession{timeZone: dependency.timeZone, locale: dependency.locale}, folded, stored})
+						}
+					}
+				}
+			}
 			if !matched {
 				bindSession := func(search tableDumpSessionCandidate, tz *time.Location, lc string) (*planpb.Expr, error) {
 					if fatal != nil {
@@ -2001,6 +2425,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				matchSession := func(search tableDumpSessionCandidate, rebound *planpb.Expr) bool {
 					var result bool
 					result, fatal = matchCandidate(search.mode, rebound)
+					if result && search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 {
+						sensitive = true
+					}
 					return result
 				}
 				matched, err = matchLegacyFloatSessionProbes(ctx, zone, locale, timeZones, probes, budget, candidateVisitLimit, bindSession,
@@ -2008,7 +2435,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						return matchCandidate(search.mode, rebound)
 					})
 				if !matched && err == nil && fatal == nil {
-					matched, err = matchTableDumpSessions(want, zone, locale, timeZones, sessions, bindSession, matchSession)
+					matched, err = matchTableDumpSessions(want, zone, locale, timeZones, sessions,
+						budget, candidateVisitLimit, visit.nodes, bindSession, matchSession)
 				}
 				if err == nil {
 					err = fatal
@@ -2040,17 +2468,17 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				!sameProjectedBoundExpression(releasedDeclaration.expr, releasedCatalog.expr, boundExpressionCatalogColumnScope) {
 				sensitive = true
 			}
-			if releasedDeclaration.matched && (releasedDeclaration.releasedPower || releasedDeclaration.releasedRandomBytes || verifiedBitCount || verifiedClock) {
+			if releasedDeclaration.matched && (releasedDeclaration.releasedPower || releasedDeclaration.releasedRandomBytes || requireReleasedBinding) {
 				recovery.expressions[i] = releasedDeclaration.expr
 				recovery.releasedPower = recovery.releasedPower || releasedDeclaration.releasedPower
 			}
-			if releasedCatalog.matched && (releasedCatalog.releasedPower || releasedCatalog.releasedRandomBytes || verifiedBitCount || verifiedClock) &&
+			if releasedCatalog.matched && (releasedCatalog.releasedPower || releasedCatalog.releasedRandomBytes || requireReleasedBinding) &&
 				(recovery.expressions[i] == nil || proto.Equal(item.expr, releasedCatalog.expr)) {
 				recovery.expressions[i] = releasedCatalog.expr
 				recovery.releasedPower = recovery.releasedPower || releasedCatalog.releasedPower
 			}
 		}
-		if (verifiedBitCount || verifiedClock) && recovery.expressions[i] == nil {
+		if requireReleasedBinding && recovery.expressions[i] == nil {
 			matched = false
 		}
 		if !parsed || !matched {

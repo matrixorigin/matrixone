@@ -63,7 +63,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -1649,23 +1648,11 @@ const (
 
 	deleteRoleFromMoRoleRuleFormat = `delete from mo_catalog.mo_role_rule where role_id = %d;`
 
-	// grant ownership on database
-	grantOwnershipOnDatabaseFormat = "grant ownership on database `%s` to `%s`;"
-
-	// grant ownership on table
-	grantOwnershipOnTableFormat = "grant ownership on table `%s`.`%s` to `%s`;"
-
-	// revoke ownership on database owner
-	revokeOwnershipFromDatabaseFormat = "revoke ownership on database `%s` from `%s`;"
-
-	// revoke ownership on table owner
-	revokeOwnershipFromTableFormat = "revoke ownership on table `%s`.`%s` from `%s`;"
-
 	// get the owner of the database
-	getOwnerOfDatabaseFormat = `select owner from mo_catalog.mo_database where datname = '%s';`
+	getOwnerOfDatabaseFormat = `select owner from mo_catalog.mo_database where account_id = %d and datname = %s;`
 
 	// get the owner of the table
-	getOwnerOfTableFormat = `select owner from mo_catalog.mo_tables where reldatabase = '%s' and relname = '%s';`
+	getOwnerOfTableFormat = `select owner from mo_catalog.mo_tables where account_id = %d and reldatabase = %s and relname = %s;`
 
 	// get the roles of the current user
 	getRolesOfCurrentUserFormat = `select role_id from mo_catalog.mo_user_grant where user_id = %d;`
@@ -2438,34 +2425,14 @@ func isSystemViewDatabase(dbName string) bool {
 	return false
 }
 
-// getSqlForGrantOwnershipOnDatabase get the sql for grant ownership on database
-func getSqlForGrantOwnershipOnDatabase(dbName, roleName string) string {
-	return fmt.Sprintf(grantOwnershipOnDatabaseFormat, dbName, roleName)
-}
-
-// getSqlForGrantOwnershipOnTable get the sql for grant ownership on database
-func getSqlForGrantOwnershipOnTable(dbName, tbName, roleName string) string {
-	return fmt.Sprintf(grantOwnershipOnTableFormat, dbName, tbName, roleName)
-}
-
-// getSqlForRevokeOwnershipFromDatabase get the sql for revoke ownership on database
-func getSqlForRevokeOwnershipFromDatabase(dbName, roleName string) string {
-	return fmt.Sprintf(revokeOwnershipFromDatabaseFormat, dbName, roleName)
-}
-
-// getSqlForGrantOwnershipOnTable get the sql for grant ownership on database
-func getSqlForRevokeOwnershipFromTable(dbName, tbName, roleName string) string {
-	return fmt.Sprintf(revokeOwnershipFromTableFormat, dbName, tbName, roleName)
-}
-
 // getSqlForGetOwnerOfDatabase get the sql for get the owner of the database
-func getSqlForGetOwnerOfDatabase(dbName string) string {
-	return fmt.Sprintf(getOwnerOfDatabaseFormat, dbName)
+func getSqlForGetOwnerOfDatabase(accountID uint32, dbName string) string {
+	return fmt.Sprintf(getOwnerOfDatabaseFormat, accountID, escapeSQLString(dbName))
 }
 
 // getSqlForGetOwnerOfTable get the sql for get the owner of the table
-func getSqlForGetOwnerOfTable(dbName, tbName string) string {
-	return fmt.Sprintf(getOwnerOfTableFormat, dbName, tbName)
+func getSqlForGetOwnerOfTable(accountID uint32, dbName, tbName string) string {
+	return fmt.Sprintf(getOwnerOfTableFormat, accountID, escapeSQLString(dbName), escapeSQLString(tbName))
 }
 
 // getSqlForGetRolesOfCurrentUser get the sql for get the roles of the user
@@ -9855,13 +9822,7 @@ func setDDLOwnerRoleFromPrivilege(ses *Session, stmt tree.Statement, priv *privi
 	}
 }
 
-func getRoleNameByID(ctx context.Context, ses *Session, roleID uint32) (string, error) {
-	bh := ses.GetBackgroundExec(ctx)
-	defer bh.Close()
-	return getRoleNameByIDWithBackgroundExec(ctx, bh, roleID)
-}
-
-func getRoleNameByIDWithBackgroundExec(ctx context.Context, bh BackgroundExec, roleID uint32) (string, error) {
+func getRoleNameByID(ctx context.Context, bh BackgroundExec, roleID uint32) (string, error) {
 	bh.ClearExecResultSet()
 	if err := bh.Exec(ctx, getSqlForRoleNameOfRoleId(int64(roleID))); err != nil {
 		return "", err
@@ -9874,58 +9835,6 @@ func getRoleNameByIDWithBackgroundExec(ctx context.Context, bh BackgroundExec, r
 		return "", moerr.NewInternalErrorf(ctx, "there is no role id %d", roleID)
 	}
 	return erArray[0].GetString(ctx, 0, 0)
-}
-
-func getRoleNameByIDIfExistsWithBackgroundExec(ctx context.Context, bh BackgroundExec, roleID uint32) (string, error) {
-	bh.ClearExecResultSet()
-	if err := bh.Exec(ctx, getSqlForRoleNameOfRoleId(int64(roleID))); err != nil {
-		return "", err
-	}
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return "", err
-	}
-	if !execResultArrayHasData(erArray) {
-		return "", nil
-	}
-	return erArray[0].GetString(ctx, 0, 0)
-}
-
-func getObjectOwnerRoleName(ctx context.Context, bh BackgroundExec, sql string) (string, error) {
-	bh.ClearExecResultSet()
-	if err := bh.Exec(ctx, sql); err != nil {
-		return "", err
-	}
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return "", err
-	}
-	if !execResultArrayHasData(erArray) {
-		return "", nil
-	}
-	owner, err := erArray[0].GetInt64(ctx, 0, 0)
-	if err != nil {
-		return "", err
-	}
-	if owner < 0 {
-		return "", moerr.NewInternalErrorf(ctx, "invalid owner role id %d", owner)
-	}
-	return getRoleNameByIDIfExistsWithBackgroundExec(ctx, bh, uint32(owner))
-}
-
-func getDatabaseOwnerRoleName(ctx context.Context, bh BackgroundExec, dbName string) (string, error) {
-	return getObjectOwnerRoleName(ctx, bh, getSqlForGetOwnerOfDatabase(dbName))
-}
-
-func getTableOwnerRoleName(ctx context.Context, bh BackgroundExec, dbName, tableName string) (string, error) {
-	return getObjectOwnerRoleName(ctx, bh, getSqlForGetOwnerOfTable(dbName, tableName))
-}
-
-func shouldSkipImplicitOwnershipRevoke(ses *Session, roleName string) bool {
-	if ses == nil || len(roleName) == 0 {
-		return true
-	}
-	return ses.GetTenantInfo().IsNameOfAdminRoles(roleName)
 }
 
 func authenticateMultiDropTableTargets(ctx context.Context, ses *Session, st *tree.DropTable) (bool, statistic.StatsArray, error) {
@@ -9998,7 +9907,7 @@ func checkRoleWhetherTableOwner(ctx context.Context, ses *Session, dbName, tbNam
 	}()
 
 	// getOwner of the table
-	sql = getSqlForGetOwnerOfTable(dbName, tbName)
+	sql = getSqlForGetOwnerOfTable(tenantInfo.GetTenantID(), dbName, tbName)
 	bh.ClearExecResultSet()
 	err = bh.Exec(ctx, sql)
 	if err != nil {
@@ -10079,7 +9988,7 @@ func checkRoleWhetherDatabaseOwner(ctx context.Context, ses *Session, dbName str
 	}()
 
 	// getOwner of the database
-	sql = getSqlForGetOwnerOfDatabase(dbName)
+	sql = getSqlForGetOwnerOfDatabase(tenantInfo.GetTenantID(), dbName)
 	bh.ClearExecResultSet()
 	err = bh.Exec(ctx, sql)
 	if err != nil {
@@ -14424,148 +14333,40 @@ func parseStoredProcedureBody(ctx context.Context, ses FeSession, sql string, sq
 	)
 }
 
-func doGrantPrivilegeImplicitly(ctx context.Context, ses *Session, stmt tree.Statement) error {
-	var err error
-	var sql string
-	var curRole string
-	if createTable, ok := stmt.(*tree.CreateTable); ok && createTable.Temporary {
-		// Temporary tables have no persistent ownership metadata. Granting the
-		// logical alias could otherwise target a same-named permanent table.
+// The DDL already selected the physical spelling. Build the privilege directly
+// so an internal SQL round trip cannot fold the database or table a second time.
+func grantImplicitOwnership(ctx context.Context, ses *Session, object tree.ObjectType, level *tree.PrivilegeLevel) error {
+	tenant := ses.GetTenantInfo()
+	if tenant == nil || tenant.IsAdminRole() {
 		return nil
 	}
-	tenantInfo := ses.GetTenantInfo()
-	if tenantInfo == nil || tenantInfo.IsAdminRole() {
-		return err
+	role := tenant.GetDefaultRole()
+	roleID := ses.GetDDLOwnerRoleID()
+	if roleID == 0 && role == "" {
+		return nil
 	}
-	curRole = tenantInfo.GetDefaultRole()
-	if roleID := ses.GetDDLOwnerRoleID(); roleID != 0 {
-		curRole, err = getRoleNameByID(ctx, ses, roleID)
+	bh := ses.GetShareTxnBackgroundExec(ctx, false)
+	defer bh.Close()
+	if roleID != 0 {
+		var err error
+		role, err = getRoleNameByID(ctx, bh, roleID)
 		if err != nil {
 			return err
 		}
 	}
-	if len(curRole) == 0 {
-		return err
-	}
-
-	// 1.first change to moadmin/accountAdmin
-	var tenantCtx context.Context
-	tenantInfo = ses.GetTenantInfo()
-	// if is system account
-	if tenantInfo.IsSysTenant() {
-		tenantCtx = defines.AttachAccount(ctx, uint32(sysAccountID), uint32(rootID), uint32(moAdminRoleID))
-	} else {
-		tenantCtx = defines.AttachAccount(ctx, tenantInfo.GetTenantID(), tenantInfo.GetUserID(), uint32(accountAdminRoleID))
-	}
-
-	// 2.grant database privilege
-	switch st := stmt.(type) {
-	case *tree.CreateDatabase:
-		sql = getSqlForGrantOwnershipOnDatabase(string(st.Name), curRole)
-	case *tree.CreateTable:
-		// get database name
-		var dbName string
-		if len(st.Table.SchemaName) == 0 {
-			dbName = ses.GetDatabaseName()
-		} else {
-			dbName = string(st.Table.SchemaName)
-		}
-		// get table name
-		tableName := string(st.Table.ObjectName)
-		sql = getSqlForGrantOwnershipOnTable(dbName, tableName, curRole)
-	}
-
-	rp, err := mysql.Parse(tenantCtx, sql, 1)
-	if err != nil {
-		return err
-	}
-
-	bh := ses.GetShareTxnBackgroundExec(ctx, false)
-	defer bh.Close()
-
-	err = doGrantPrivilege(tenantCtx, ses, &rp[0].(*tree.Grant).GrantPrivilege, bh)
-	if err != nil {
-		return err
-	}
-
-	return err
+	return doGrantPrivilege(ownershipAdminContext(ctx, tenant), ses, &tree.GrantPrivilege{
+		Privileges: []*tree.Privilege{{Type: tree.PRIVILEGE_TYPE_STATIC_OWNERSHIP}},
+		ObjType:    object,
+		Level:      level,
+		Roles:      []*tree.Role{tree.NewRole(role)},
+	}, bh)
 }
 
-func doRevokePrivilegeImplicitly(
-	ctx context.Context,
-	ses *Session,
-	stmt tree.Statement,
-	persistentDropTableTargets tree.TableNames,
-	defaultDatabase string,
-) error {
-	var err error
-	if _, ok := stmt.(*tree.DropTable); ok && len(persistentDropTableTargets) == 0 {
-		return nil
+func ownershipAdminContext(ctx context.Context, tenant *TenantInfo) context.Context {
+	if tenant.IsSysTenant() {
+		return defines.AttachAccount(ctx, uint32(sysAccountID), uint32(rootID), uint32(moAdminRoleID))
 	}
-	tenantInfo := ses.GetTenantInfo()
-	if tenantInfo == nil || tenantInfo.IsAdminRole() {
-		return err
-	}
-
-	// 1.first change to moadmin/accountAdmin
-	var tenantCtx context.Context
-	tenantInfo = ses.GetTenantInfo()
-	// if is system account
-	if tenantInfo.IsSysTenant() {
-		tenantCtx = defines.AttachAccount(ctx, uint32(sysAccountID), uint32(rootID), uint32(moAdminRoleID))
-	} else {
-		tenantCtx = defines.AttachAccount(ctx, tenantInfo.GetTenantID(), tenantInfo.GetUserID(), uint32(accountAdminRoleID))
-	}
-
-	bh := ses.GetShareTxnBackgroundExec(ctx, false)
-	defer bh.Close()
-
-	// 2.grant database privilege
-	switch st := stmt.(type) {
-	case *tree.DropDatabase:
-		curRole, err := getDatabaseOwnerRoleName(tenantCtx, bh, string(st.Name))
-		if err != nil || shouldSkipImplicitOwnershipRevoke(ses, curRole) {
-			return err
-		}
-		sql := getSqlForRevokeOwnershipFromDatabase(string(st.Name), curRole)
-		rp, err := mysql.Parse(tenantCtx, sql, 1)
-		if err != nil {
-			return err
-		}
-		return doRevokePrivilege(tenantCtx, ses, &rp[0].(*tree.Revoke).RevokePrivilege, bh)
-	case *tree.DropTable:
-		sqls := make([]string, 0, len(persistentDropTableTargets))
-		for _, name := range persistentDropTableTargets {
-			dbName := string(name.SchemaName)
-			if len(dbName) == 0 {
-				dbName = defaultDatabase
-				if dbName == "" {
-					dbName = ses.GetDatabaseName()
-				}
-			}
-			curRole, err := getTableOwnerRoleName(tenantCtx, bh, dbName, string(name.ObjectName))
-			if err != nil {
-				return err
-			}
-			if shouldSkipImplicitOwnershipRevoke(ses, curRole) {
-				continue
-			}
-			sqls = append(sqls, getSqlForRevokeOwnershipFromTable(dbName, string(name.ObjectName), curRole))
-		}
-
-		for _, sql := range sqls {
-			rp, err := mysql.Parse(tenantCtx, sql, 1)
-			if err != nil {
-				return err
-			}
-
-			if err = doRevokePrivilege(tenantCtx, ses, &rp[0].(*tree.Revoke).RevokePrivilege, bh); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	return nil
+	return defines.AttachAccount(ctx, tenant.GetTenantID(), tenant.GetUserID(), uint32(accountAdminRoleID))
 }
 
 // doSetGlobalSystemVariables persists equivalent compatibility names in one
