@@ -189,6 +189,74 @@ func TestPythonFunctionOptions(t *testing.T) {
 	require.ErrorContains(t, sqlOptions.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
 }
 
+func TestStarlarkFunctionLanguage(t *testing.T) {
+	// LANGUAGE takes an identifier or a string, in any case.
+	for _, lang := range []string{"starlark", "'starlark'", "'StarLark'", "STARLARK"} {
+		stmt, err := ParseOne(context.Background(),
+			"create function sl (x int) returns int language "+lang+" as 'def main(x): return x'", 1)
+		require.NoError(t, err, lang)
+		create := stmt.(*tree.CreateFunction)
+		require.NoError(t, create.Valid(), lang)
+		require.Equal(t, "starlark", create.Language, lang)
+		require.Equal(t,
+			"create function sl (x int) returns int language starlark as 'def main(x): return x'",
+			tree.String(stmt, dialect.MYSQL))
+		stmt.Free()
+	}
+
+	handler, err := ParseOne(context.Background(),
+		"create function sl (x int) returns int language 'starlark' as 'def f(x): return x' handler 'f'", 1)
+	require.NoError(t, err)
+	defer handler.Free()
+	require.Equal(t, "f", handler.(*tree.CreateFunction).Handler)
+	require.NoError(t, handler.(*tree.CreateFunction).Valid())
+
+	imported, err := ParseOne(context.Background(),
+		"create function sl (x int) returns int language starlark import 'lib.star'", 1)
+	require.NoError(t, err)
+	defer imported.Free()
+	require.Error(t, imported.(*tree.CreateFunction).Valid())
+
+	options, err := ParseOne(context.Background(),
+		"create function sl (x int) returns int language starlark as 'def main(x): return x' mode vector", 1)
+	require.NoError(t, err)
+	defer options.Free()
+	require.ErrorContains(t, options.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
+
+	// A quoted language other than starlark still reaches Valid's check.
+	other, err := ParseOne(context.Background(),
+		"create function sl (x int) returns int language 'lua' as 'x'", 1)
+	require.NoError(t, err)
+	defer other.Free()
+	require.Error(t, other.(*tree.CreateFunction).Valid())
+}
+
+func TestJqFunctionLanguage(t *testing.T) {
+	for _, lang := range []string{"jq", "'jq'", "JQ", "'Jq'"} {
+		stmt, err := ParseOne(context.Background(),
+			"create function jf (doc json, k varchar(10)) returns json language "+lang+" as '.[$k]'", 1)
+		require.NoError(t, err, lang)
+		create := stmt.(*tree.CreateFunction)
+		require.NoError(t, create.Valid(), lang)
+		require.Equal(t, "jq", create.Language, lang)
+		require.Equal(t,
+			"create function jf (doc json, k varchar(10)) returns json language jq as '.[$k]'",
+			tree.String(stmt, dialect.MYSQL))
+		stmt.Free()
+	}
+
+	for _, bad := range []string{
+		"create function jf (x int) returns int language jq as '.' handler 'main'",
+		"create function jf (x int) returns int language jq import 'lib.jq'",
+		"create function jf (x int) returns int language jq as '.' mode vector",
+	} {
+		stmt, err := ParseOne(context.Background(), bad, 1)
+		require.NoError(t, err, bad)
+		require.Error(t, stmt.(*tree.CreateFunction).Valid(), bad)
+		stmt.Free()
+	}
+}
+
 func TestPythonOptionKeywordsPreserveBareIdentifiers(t *testing.T) {
 	for _, name := range []string{"CaLLeD", "InPuT", "ScaLaR", "VecToR"} {
 		wantName := strings.ToLower(name)
