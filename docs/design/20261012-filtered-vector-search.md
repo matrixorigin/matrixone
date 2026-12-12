@@ -717,6 +717,11 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   at least 3 false positives rank above one of them. The expected false positives per query are
   at most 0.1% of the keys: at 100 keys (the small-set scan) 0.1, and 3 of them occur in at most
   1.5e-4 of the queries.
+- 2026-12-12 (#34195 review): memory admission covers the structures that grow with the data
+  (memberships, filter masks, the delete-bitmap copy). A search's own buffers, sized by its
+  limit or by the vector dimension, are ordinary allocations: the hnsw result keys and
+  distances (`LIMIT` entries) and the exact search's one stored-vector buffer (at most
+  dimension × 8 bytes, freed when the search returns).
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped
