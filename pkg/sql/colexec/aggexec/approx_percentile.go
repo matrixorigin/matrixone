@@ -1156,40 +1156,6 @@ func approxPercentileCompare[T quantileValue](compare func(T, T) int, descending
 	}
 }
 
-func legacyApproxPercentileCompare[T quantileValue](compare func(T, T) int) func(T, T) int {
-	return func(a, b T) int {
-		switch left := any(a).(type) {
-		case float32:
-			right := any(b).(float32)
-			leftNaN, rightNaN := math.IsNaN(float64(left)), math.IsNaN(float64(right))
-			if leftNaN || rightNaN {
-				switch {
-				case leftNaN && rightNaN:
-					return 0
-				case leftNaN:
-					return -1
-				default:
-					return 1
-				}
-			}
-		case float64:
-			right := any(b).(float64)
-			leftNaN, rightNaN := math.IsNaN(left), math.IsNaN(right)
-			if leftNaN || rightNaN {
-				switch {
-				case leftNaN && rightNaN:
-					return 0
-				case leftNaN:
-					return -1
-				default:
-					return 1
-				}
-			}
-		}
-		return compare(a, b)
-	}
-}
-
 type approxPercentileExecBase[T quantileValue] struct {
 	aggExec
 	percentile *big.Rat
@@ -1517,25 +1483,6 @@ func (exec *approxPercentileExecBase[T]) SetExtraInformation(partialResult any, 
 	}
 	exec.percentile = percentile
 	return nil
-}
-
-// ConfigureApproxPercentileLegacyState makes a newly constructed remote
-// executor emit the version-1 float ordering understood by pre-v76 peers.
-// The caller applies this only while the deployment protocol is below v76.
-func ConfigureApproxPercentileLegacyState(aggregate AggFuncExec) {
-	if configurable, ok := aggregate.(interface{ setLegacyApproxPercentileState() }); ok {
-		configurable.setLegacyApproxPercentileState()
-	}
-}
-
-func (exec *approxPercentileExecBase[T]) setLegacyApproxPercentileState() {
-	exec.ascCompare = legacyApproxPercentileCompare(exec.ascCompare)
-	exec.compare = exec.ascCompare
-	exec.descending = false
-	compare := exec.compare
-	exec.aggInfo.makeMarshalerUnmarshaler = func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error) {
-		return newQuantileSketch(mp, compare, allocation), nil
-	}
 }
 
 func (exec *approxPercentileExecBase[T]) hasSketchState() bool {

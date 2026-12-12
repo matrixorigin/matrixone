@@ -111,14 +111,6 @@ func TestQuantileNaNStateHelpersCoverLevelsAndEmptyState(t *testing.T) {
 	require.True(t, quantileStateHasNaN(withNaNLevel))
 }
 
-func TestLegacyApproxPercentileCompareTreatsTwoFloat64NaNsAsEqual(t *testing.T) {
-	compare := legacyApproxPercentileCompare(orderedCompare[float64])
-	nan := math.NaN()
-	require.Equal(t, 0, compare(nan, nan))
-	require.Equal(t, -1, compare(nan, 1))
-	require.Equal(t, 1, compare(1, nan))
-}
-
 func TestPercentileNumericVals_EvenN(t *testing.T) {
 	vals := []float64{1.0, 2.0, 4.0, 5.0}
 
@@ -1178,94 +1170,6 @@ func TestApproxPercentileExec_DecodesLegacyNaNState(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1.0, lo)
 	require.True(t, math.IsNaN(hi))
-}
-
-func TestApproxPercentileExec_LegacyNaNStateRoundTrip(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
-	runLegacyNaNStateRoundTrip(t, mp, float32(math.NaN()))
-	runLegacyNaNStateRoundTrip(t, mp, math.NaN())
-}
-
-func runLegacyNaNStateRoundTrip[T interface{ float32 | float64 }](t *testing.T, mp *mpool.MPool, nan T) {
-	legacy := newQuantileSketch[T](
-		mp, legacyApproxPercentileCompare(orderedCompare[T]), nil)
-	for value := 1; value <= 400; value++ {
-		require.NoError(t, legacy.Add(T(value)))
-	}
-	require.NoError(t, legacy.Add(nan))
-	for value := 401; value <= 799; value++ {
-		require.NoError(t, legacy.Add(T(value)))
-	}
-	require.Greater(t, legacy.levelCnt, uint8(1), "the regression must include compacted levels")
-	for level := 0; level < int(legacy.levelCnt); level++ {
-		for _, value := range legacy.levels[level] {
-			require.False(t, quantileValueIsNaN(value),
-				"NaN must be retained only by serialized extrema in this case")
-		}
-	}
-	require.True(t, quantileValueIsNaN(legacy.min))
-	encoded, err := legacy.MarshalBinary()
-	require.NoError(t, err)
-	legacy.Free()
-
-	current := newQuantileSketch[T](mp, orderedCompare[T], nil)
-	defer current.Free()
-	require.NoError(t, current.UnmarshalBinary(encoded))
-	require.Equal(t, uint64(800), current.count)
-	require.Equal(t, T(1), current.min)
-	require.True(t, quantileValueIsNaN(current.max))
-	lo, _, err := current.QuantileAtRanks(0, 0)
-	require.NoError(t, err)
-	require.Equal(t, T(1), lo)
-	_, hi, err := current.QuantileAtRanks(current.count-1, current.count-1)
-	require.NoError(t, err)
-	require.True(t, quantileValueIsNaN(hi))
-
-	extra := newQuantileSketch[T](mp, orderedCompare[T], nil)
-	defer extra.Free()
-	require.NoError(t, extra.Add(T(800)))
-	require.NoError(t, extra.Add(nan))
-	require.NoError(t, current.Merge(extra))
-	require.Equal(t, uint64(802), current.count)
-	merged, err := current.MarshalBinary()
-	require.NoError(t, err)
-
-	restored := newQuantileSketch[T](mp, orderedCompare[T], nil)
-	defer restored.Free()
-	require.NoError(t, restored.UnmarshalBinary(merged))
-	require.Equal(t, uint64(802), restored.count)
-	require.Equal(t, T(1), restored.min)
-	require.True(t, quantileValueIsNaN(restored.max))
-}
-
-func TestApproxPercentileExec_UsesLegacyRemoteState(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
-
-	exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, types.T_float32.ToType())
-	require.NoError(t, err)
-	defer exec.Free()
-	ConfigureApproxPercentileLegacyState(exec)
-	require.NoError(t, exec.GroupGrow(1))
-	require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
-	values := buildFixedVec(t, mp, types.T_float32.ToType(), []float32{1, float32(math.NaN())})
-	defer values.Free(mp)
-	require.NoError(t, exec.BulkFill(0, []*vector.Vector{values}))
-
-	impl := exec.(*approxPercentileNumericExec[float32])
-	sketch := impl.state[0].mobs[0].(*quantileSketch[float32])
-	require.True(t, math.IsNaN(float64(sketch.min)))
-	require.Equal(t, float32(1), sketch.max)
-
-	encoded, err := sketch.MarshalBinary()
-	require.NoError(t, err)
-	legacy := newQuantileSketch[float32](
-		mp, legacyApproxPercentileCompare(orderedCompare[float32]), nil)
-	defer legacy.Free()
-	require.NoError(t, legacy.UnmarshalBinary(encoded))
-	require.True(t, math.IsNaN(float64(legacy.min)))
-	require.Equal(t, float32(1), legacy.max)
 }
 
 func TestApproxPercentileExec_MultipleGroups(t *testing.T) {

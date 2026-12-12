@@ -277,6 +277,8 @@ func TestRaceInventoryCostLayoutScope(t *testing.T) {
 		{"sql-eight-batches", sqlPackage, "8", "4", "roundrobin", "0 1 2 3 4 5 6 7"},
 		{"other-package", "example/other", "4", "4", "roundrobin", "0 1 2 3"},
 		{"embed-eight-batches", embedPackage, "8", "4", "roundrobin", "5 7 0 1 2 3 4 6"},
+		{"embed-measured-lpt", embedPackage, "8", "4", "cost-lpt", "0 1 2 3 4 5 6 7"},
+		{"embed-empty-lpt", embedPackage, "8", "4", "cost-lpt", "5 7 0 1 2 3 4 6"},
 		{"embed-two-workers", embedPackage, "4", "2", "roundrobin", "0 1 2 3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -284,6 +286,7 @@ func TestRaceInventoryCostLayoutScope(t *testing.T) {
 if [[ "$USE_LPT" == 1 ]]; then
  : > "$CASE_DIR/lpt-profile"
  case "$PROFILE_MODE" in
+  measured) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 50000 > "$CASE_DIR/lpt-profile" ;;
   invalid) printf '%s\t%s\t%s\n' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
   invalid-nonl) printf '%s\t%s\t%s' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
   overflow) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 999999999999999999999999 > "$CASE_DIR/lpt-profile" ;;
@@ -327,7 +330,7 @@ esac
 				useLPT = "1"
 			}
 			profileMode := "valid"
-			for _, mode := range []string{"invalid", "invalid-nonl", "overflow", "duplicate", "fifo", "awkfail"} {
+			for _, mode := range []string{"measured", "invalid", "invalid-nonl", "overflow", "duplicate", "fifo", "awkfail"} {
 				if strings.Contains(tc.name, "-"+mode+"-lpt") {
 					profileMode = mode
 				}

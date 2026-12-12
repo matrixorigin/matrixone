@@ -9594,6 +9594,10 @@ func_lang:
     {
         $$ = $1.Compare()
     }
+|   STRING
+    {
+        $$ = strings.ToLower($1)
+    }
 
 func_return:
     column_type

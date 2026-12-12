@@ -33,11 +33,15 @@ type deepRuntimeFilterTree struct {
 
 // newDeepRuntimeFilterTree returns the tree of one step: root is a step root.
 func newDeepRuntimeFilterTree(query *planpb.Query, root int32) *deepRuntimeFilterTree {
+	return newSelectRuntimeFilterTree(query, root, deepRuntimeFilterTreeNode)
+}
+
+func newSelectRuntimeFilterTree(query *planpb.Query, root int32, allowed func(*planpb.Node) bool) *deepRuntimeFilterTree {
 	if query == nil || query.StmtType != planpb.Query_SELECT ||
 		query.Correlation != nil || len(query.Params) != 0 || len(query.BackgroundQueries) != 0 {
 		return nil
 	}
-	return newRuntimeFilterTree(query, runtimeFilterTreeRoot(query, root), deepRuntimeFilterOrdinaryNode)
+	return newRuntimeFilterTree(query, runtimeFilterTreeRoot(query, root), allowed)
 }
 
 // runtimeFilterTreeRoot returns where a step's runtime-filter tree starts. A
@@ -95,6 +99,16 @@ func newRuntimeFilterTree(query *planpb.Query, root int32, allowed func(*planpb.
 	return tree
 }
 
+// deepRuntimeFilterTreeNode admits UNION ALL besides the ordinary nodes. Its
+// branches are disjoint subtrees, and a filter never crosses it: a join above
+// it finds no scan below it, so every wait stays inside one branch.
+func deepRuntimeFilterTreeNode(node *planpb.Node) bool {
+	if node.NodeType != planpb.Node_UNION_ALL {
+		return deepRuntimeFilterOrdinaryNode(node)
+	}
+	return len(node.Children) == 2 && len(node.SendMsgList) == 0 && deepRuntimeFilterPlainNode(node)
+}
+
 func deepRuntimeFilterOrdinaryNode(node *planpb.Node) bool {
 	switch node.NodeType {
 	case planpb.Node_TABLE_SCAN:
@@ -112,15 +126,19 @@ func deepRuntimeFilterOrdinaryNode(node *planpb.Node) bool {
 	default:
 		return false
 	}
-	if !runtimeFilterOrdinaryContext(node) || len(node.LockTargets) != 0 || len(node.UpdateCtxList) != 0 {
-		return false
-	}
 	for _, header := range node.SendMsgList {
 		if node.NodeType != planpb.Node_JOIN || header.MsgType != int32(message.MsgJoinMap) {
 			return false
 		}
 	}
-	return runtimeFilterExpressionsIndependent(node)
+	return deepRuntimeFilterPlainNode(node)
+}
+
+// deepRuntimeFilterPlainNode rejects state and expressions that tie a node to
+// anything outside its own subtree.
+func deepRuntimeFilterPlainNode(node *planpb.Node) bool {
+	return runtimeFilterOrdinaryContext(node) && len(node.LockTargets) == 0 && len(node.UpdateCtxList) == 0 &&
+		runtimeFilterExpressionsIndependent(node)
 }
 
 func runtimeFilterOrdinaryContext(node *planpb.Node) bool {
