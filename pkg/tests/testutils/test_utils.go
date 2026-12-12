@@ -17,7 +17,9 @@ package testutils
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -509,6 +511,25 @@ type ctlResult struct {
 	Result string `json:"result"`
 }
 
+// WaitForSQLConn acquires a fixture connection. A starting CN can drop the
+// MySQL handshake while waiting for its first batch of HAKeeper connection IDs.
+// Only retry connection acquisition, never authentication errors or SQL.
+func WaitForSQLConn(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for delay := 250 * time.Millisecond; ; delay = min(delay*2, 2*time.Second) {
+		conn, err := db.Conn(ctx)
+		if !errors.Is(err, driver.ErrBadConn) {
+			return conn, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for SQL handshake after %v: %w", err, ctx.Err())
+		case <-time.After(delay):
+		}
+	}
+}
+
 func CreateAccount(
 	t *testing.T,
 	c embed.Cluster,
@@ -528,7 +549,11 @@ func CreateAccount(
 	require.NoError(t, err)
 	defer db.Close()
 
-	_, err = db.Exec(
+	conn, err := WaitForSQLConn(t.Context(), db)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_, err = conn.ExecContext(t.Context(),
 		fmt.Sprintf(
 			"create account %s ADMIN_NAME 'root' IDENTIFIED BY '%s'",
 			accountName,

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -4582,6 +4583,25 @@ func (*successfulSchedulingPreviewEngine) ResolveQueryCandidatePool(
 	}, nil
 }
 
+// Keep session setup outside the virtual clock. Only a blocked preview should
+// consume its deadline, not a pause while the test runner is descheduled.
+func previewTableScan(t *testing.T, ses *Session) schedule.Trace {
+	t.Helper()
+	var trace schedule.Trace
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		trace = previewQueryScheduling(
+			context.Background(),
+			ses,
+			&plan0.Query{Nodes: []*plan0.Node{{NodeType: plan0.Node_TABLE_SCAN}}},
+			false,
+		)
+		require.Less(t, time.Since(started), time.Second)
+	})
+	require.Len(t, trace.Attempts, 1)
+	return trace
+}
+
 type strictNoSelectorSchedulingPreviewEngine struct {
 	*disttae.Engine
 	candidates engine.QueryCandidates
@@ -4623,14 +4643,8 @@ func TestDirectSessionStrictPoolWithoutLabelSelectorFailsClosed(t *testing.T) {
 	require.Empty(t, ses.getCNLabels())
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), queryPoolStrict, int64(1)))
 
-	trace := previewQueryScheduling(
-		context.Background(),
-		ses,
-		&plan0.Query{Nodes: []*plan0.Node{{NodeType: plan0.Node_TABLE_SCAN}}},
-		false,
-	)
-
-	require.Len(t, trace.Attempts, 1)
+	trace := previewTableScan(t, ses)
+	require.Empty(t, trace.Attempts[0].Failures)
 	require.NotNil(t, trace.Attempts[0].Query)
 	require.Equal(t, schedule.ReasonNoCandidateCN, trace.Attempts[0].Query.Reason)
 	require.False(t, trace.Attempts[0].Query.Satisfied)
@@ -4837,16 +4851,9 @@ func TestSchedulingPreviewHasIndependentTimeout(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	ses.txnHandler.storage = &blockingSchedulingPreviewEngine{}
 
-	started := time.Now()
-	trace := previewQueryScheduling(
-		context.Background(),
-		ses,
-		&plan0.Query{Nodes: []*plan0.Node{{NodeType: plan0.Node_TABLE_SCAN}}},
-		false,
-	)
-
-	require.Less(t, time.Since(started), time.Second)
+	trace := previewTableScan(t, ses)
 	require.Equal(t, schedule.TraceModePreview, trace.Mode)
+	require.Len(t, trace.Attempts[0].Failures, 1)
 	require.Equal(t, "candidate-discovery", trace.Attempts[0].Failures[0].Category)
 }
 
@@ -4875,16 +4882,9 @@ func TestSchedulingPreviewTimeoutBoundsPoolResolution(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	ses.txnHandler.storage = &blockingPoolResolutionPreviewEngine{}
 
-	started := time.Now()
-	trace := previewQueryScheduling(
-		context.Background(),
-		ses,
-		&plan0.Query{Nodes: []*plan0.Node{{NodeType: plan0.Node_TABLE_SCAN}}},
-		false,
-	)
-
-	require.Less(t, time.Since(started), time.Second)
+	trace := previewTableScan(t, ses)
 	require.Equal(t, schedule.TraceModePreview, trace.Mode)
+	require.Len(t, trace.Attempts[0].Failures, 1)
 	require.Equal(t, "pool-resolution", trace.Attempts[0].Failures[0].Category)
 }
 
