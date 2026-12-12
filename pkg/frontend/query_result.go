@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -930,7 +931,8 @@ func readSavedQueryResult(ctx context.Context, fs fileservice.FileService, accou
 	}
 	defer release()
 	var result plan.ResultColDef
-	if err = result.Unmarshal(bat.Vecs[0].GetBytesAt(0)); err != nil {
+	encodedColumns := bat.Vecs[0].GetBytesAt(0)
+	if err = result.Unmarshal(encodedColumns); err != nil {
 		return nil, "", err
 	}
 	path := bat.Vecs[1].GetStringAt(0)
@@ -965,12 +967,64 @@ func readSavedQueryResult(ctx context.Context, fs fileservice.FileService, accou
 		vector.GetFixedAtWithTypeCheck[uint64](vecs[6], 0) != 0 || vector.GetFixedAtWithTypeCheck[uint64](vecs[7], 0) != 0 {
 		return nil, "", moerr.NewInvalidInput(ctx, "empty query result")
 	}
-	for _, col := range result.ResultCols {
-		if col == nil || col.Typ.Id <= 0 || int32(types.T(col.Typ.Id)) != col.Typ.Id || types.T(col.Typ.Id).OidString() == "unknown_type" {
-			return nil, "", moerr.NewInvalidInput(ctx, "invalid saved query result column type")
-		}
+	if !validLegacyResultColumnTypes(result.ResultCols, encodedColumns) {
+		return nil, "", moerr.NewInvalidInput(ctx, "invalid saved query result column type")
 	}
 	return result.ResultCols, "", nil
+}
+
+func validLegacyResultColumnTypes(columns []*plan.ColDef, encoded []byte) bool {
+	hasUntypedNull := false
+	for _, col := range columns {
+		if col == nil {
+			return false
+		}
+		id := col.Typ.Id
+		if id == int32(types.T_any) {
+			hasUntypedNull = true
+			continue
+		}
+		oid := types.T(id)
+		if int32(oid) != id || oid.OidString() == "unknown_type" {
+			return false
+		}
+	}
+	// Both an absent ColDef.typ and a present, empty Type decode to ID 0.
+	// The 4.2.8 writer always serialized typ, including for an untyped NULL.
+	return !hasUntypedNull || savedResultColumnTypesPresent(encoded)
+}
+
+func savedResultColumnTypesPresent(encoded []byte) bool {
+	const resultColsField, columnTypeField = 1, 5 // ResultColDef.resultCols and ColDef.typ.
+	for len(encoded) > 0 {
+		field, wire, size := protowire.ConsumeField(encoded)
+		if size < 0 {
+			return false
+		}
+		if field == resultColsField && wire == protowire.BytesType {
+			_, _, tagSize := protowire.ConsumeTag(encoded)
+			column, _ := protowire.ConsumeBytes(encoded[tagSize:size])
+			if !savedResultColumnTypePresent(column, columnTypeField) {
+				return false
+			}
+		}
+		encoded = encoded[size:]
+	}
+	return true
+}
+
+func savedResultColumnTypePresent(encoded []byte, typeField protowire.Number) bool {
+	for len(encoded) > 0 {
+		field, wire, size := protowire.ConsumeField(encoded)
+		if size < 0 {
+			return false
+		}
+		if field == typeField && wire == protowire.BytesType {
+			return true
+		}
+		encoded = encoded[size:]
+	}
+	return false
 }
 
 func getResultFiles(ctx context.Context, fs fileservice.FileService, queryID, path string) ([]resultFileInfo, error) {

@@ -29,6 +29,7 @@ import (
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -62,21 +63,23 @@ func TestReadSavedLegacyEmptyQueryResult(t *testing.T) {
 	fs := newLocalETLFS(t, defines.SharedFileServiceName)
 	defer fs.Close(ctx)
 	owner := &TenantInfo{Tenant: "legacy", TenantID: 7, UserID: 9}
-	columns := &plan.ResultColDef{ResultCols: []*plan.ColDef{
-		{Name: "id", Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}},
-		{Name: "value", Typ: plan.Type{Id: int32(types.T_varchar), Width: 4}},
-	}}
-	encoded, err := columns.Marshal()
-	require.NoError(t, err)
 	now := time.Now()
 	for _, tc := range []struct {
 		name      string
 		change    func(*catalog.Meta)
+		valueType *plan.Type
 		nullCount bool
 		caller    *TenantInfo
 		wantError bool
 	}{
 		{name: "verified empty", caller: owner},
+		{name: "untyped NULL projection", caller: owner, valueType: &plan.Type{Id: int32(types.T_any)}},
+		{name: "out of range column type", caller: owner, valueType: &plan.Type{Id: 256}, wantError: true},
+		{name: "missing column type", caller: owner, wantError: true, change: func(m *catalog.Meta) {
+			// ResultColDef.resultCols (1) contains a name (2), with no ColDef.typ (5).
+			col := protowire.AppendString(protowire.AppendTag(nil, 2, protowire.BytesType), "untyped")
+			m.Columns = string(protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), col))
+		}},
 		{name: "expired", caller: owner, wantError: true, change: func(m *catalog.Meta) {
 			m.ExpiredTime = types.UnixToTimestamp(now.Add(-time.Minute).Unix())
 		}},
@@ -92,6 +95,15 @@ func TestReadSavedLegacyEmptyQueryResult(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := uuid.New()
+			columns := &plan.ResultColDef{ResultCols: []*plan.ColDef{
+				{Name: "id", Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}},
+				{Name: "value", Typ: plan.Type{Id: int32(types.T_varchar), Width: 4}},
+			}}
+			if tc.valueType != nil {
+				columns.ResultCols[1].Typ = *tc.valueType
+			}
+			encoded, err := columns.Marshal()
+			require.NoError(t, err)
 			meta := catalog.Meta{
 				QueryId: id, AccountId: owner.TenantID, UserId: owner.UserID, Columns: string(encoded),
 				CreateTime:  types.UnixToTimestamp(now.Add(-time.Hour).Unix()),
