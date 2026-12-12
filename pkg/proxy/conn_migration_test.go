@@ -15,10 +15,13 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -28,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
@@ -91,6 +95,15 @@ func runTestWithQueryServiceHandler(
 					LastAffectedRows:              7,
 					UserLevelLockReleaseSupported: true,
 					RoleState:                     &pb.MigrateConnRoleState{PrimaryRoleID: 5},
+				}
+				// #34356 requires even an empty user-variable snapshot. Keep the
+				// same mock usable with the 4.2 schema that predates this field.
+				if field := reflect.ValueOf(resp.MigrateConnFromResponse).Elem().FieldByName("UserDefinedVars"); field.IsValid() {
+					var snapshot bytes.Buffer
+					if err := gob.NewEncoder(&snapshot).Encode(map[string]*frontend.UserDefinedVar{}); err != nil {
+						return err
+					}
+					field.SetBytes(snapshot.Bytes())
 				}
 				return nil
 			}, false)
