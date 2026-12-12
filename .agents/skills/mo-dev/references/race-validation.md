@@ -7,15 +7,16 @@ background-work, or timing failure mode. For normal test scope, use
 ## Focused adaptive stress
 
 1. Focus on each new, changed or directly affected concurrency test,
-   including the exact case named by CI or the issue. Check the
-   [execution mode](validation-evidence.md#go-test-execution) before stress.
-2. Measure a successful focused run with `-race -json -count=1`. Verify
-   [the target result](validation-evidence.md#go-test-execution) first.
-   Use the top-level test's elapsed time T for that filter so setup and
-   teardown count, excluding build time.
-3. With budget B (default 30s), use `N = clamp(floor(B/T), 1, 100)`.
-   Use 100 for a verified pass below timer resolution. Missing results
-   require diagnosis. Override the budget only for a known pre-fix
+   including the exact case named by CI or the issue. Verify the
+   [mode and target result](validation-evidence.md#go-test-execution)
+   for a fresh `-race -json -count=1` run.
+2. Measure T in seconds between the `run` and `pass` event `Time` values
+   for the same package and top-level test under that filter. This includes
+   parallel subtests, which the parent's `Elapsed` can omit. Summing child
+   durations double-counts overlapping work.
+3. For a stress budget B (default 30s), use `N = clamp(floor(B/T), 1, 100)`.
+   If timing is missing or T is nonpositive, get a reliable measurement
+   before scaling up. Override the budget only for a known pre-fix
    occurrence window and record why.
 4. The measurement suffices for N=1. Otherwise use the same filter with
    `-race -json -count=N` in one process so leaked state remains observable.

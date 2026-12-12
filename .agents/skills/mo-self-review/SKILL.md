@@ -205,9 +205,10 @@ Show how the change affects the assertion and which reachable execution
 rejects a valid result or accepts a regression. Report unrelated CI failures
 separately.
 
-For a named Go case, verify [the actual mode and test result](../mo-dev/references/validation-evidence.md#go-test-execution).
-When shared state matters, check whether [isolating the case](../mo-dev/references/testing-contract.md#test-isolation)
-removed the trigger.
+For a named Go case, verify [the mode, result and freshness](../mo-dev/references/validation-evidence.md#go-test-execution).
+For [shared state](../mo-dev/references/testing-contract.md#test-isolation),
+verify that cleanup follows the last use, including parallel subtests.
+Check whether isolating the case removed the trigger.
 Check [static analysis scope](../mo-dev/references/validation-evidence.md#go-static-checks)
 when confirming SCA. Challenge suspected overfit and lost coverage.
 For performance claims, compare work and results at the real entry point.

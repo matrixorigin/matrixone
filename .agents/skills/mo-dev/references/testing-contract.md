@@ -158,6 +158,11 @@ every merged or removed scenario.
 
 ### Test isolation
 
+A parent's `defer` can run before a child resumes from `t.Parallel()`.
+For fixtures shared with parallel children, use the owning parent's
+`t.Cleanup` to release them after all descendants finish. Keep cleanup
+local to the case for resources it owns alone.
+
 When cases may share state, compare the affected test alone with the
 smallest suspect sequence, starting each run clean in the same mode.
 Run cases that share globals in the same process. For external state,
@@ -175,8 +180,8 @@ transition directly. A seed cannot reproduce goroutine scheduling.
 - Use the change map and package-scope rules in
   [validation-evidence.md](validation-evidence.md#2-assign-risk-per-closure-not-per-pr).
   Derive owning packages from the final diff. Verify [execution of the affected
-  cases](validation-evidence.md#go-test-execution), including subtests. Use
-  `-count=1` for fresh runs and a timeout appropriate to the work.
+  cases](validation-evidence.md#go-test-execution), including subtests.
+  Choose a timeout appropriate to the work.
 - Apply the adaptive focused race protocol and its conditional owning-package
   run from [race-validation.md](race-validation.md) when shared state,
   concurrency, lifecycle, or timing can fail.

@@ -47,12 +47,11 @@ or repeated full-suite runs.
    `mo-self-review`. Audit the final diff and update changed closures. Resolve
    blockers and use the same compact record for delivery.
 
-For tests and diagnostic probes, acquire each resource only after its preceding
-step succeeds and schedule its cleanup immediately in the same lexical scope.
-When a loop performs repeated queries or opens rows/statements, use a small
-helper or per-iteration closure so `defer` releases the resource before the
-next iteration; a cleanup call at the bottom of a test is not equivalent on an
-early assertion failure.
+In tests and probes, check each acquisition before proceeding. Register
+cleanup immediately in a scope that covers the resource's
+[last use](references/testing-contract.md#test-isolation).
+For rows or statements local to a loop iteration, use a helper or closure
+so `defer` releases them before the next iteration, even on assertion failure.
 
 For diagnosis-only requests, stop after proving and explaining the cause; do not
 turn diagnosis into an implementation without authorization.

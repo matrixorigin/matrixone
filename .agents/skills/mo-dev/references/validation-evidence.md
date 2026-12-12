@@ -114,9 +114,13 @@ Use the [CGo wrapper](cgo-build-test.md) where applicable. Require a successful
 command and a terminal `pass` for the intended `Package` and `Test` in the
 same run, or equivalent named evidence. For `-count=N`, verify N passes for
 each target and no skips or failures. Preserve the test exit status when
-capturing output. Reuse qualifying package or CI results. If evidence is
-missing, narrow the run while preserving the required setup and
-[case order](testing-contract.md#test-isolation).
+capturing output.
+
+A package marked `(cached)` can replay `run` and `pass` events with new
+timestamps. Apply the [reuse rules](#4-reuse-evidence-by-semantic-validity)
+to the original result. A replay adds no execution or timing sample.
+When fresh evidence is needed, use `-count=1` or the requested repetition
+count and preserve the required setup and [case order](testing-contract.md#test-isolation).
 
 ### Go static checks
 
