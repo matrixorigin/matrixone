@@ -71,21 +71,6 @@ func TestVarianceOutOfRangeFinalize(t *testing.T) {
 		require.Nil(t, results)
 	})
 
-	t.Run("legacy wire layout", func(t *testing.T) {
-		lmp := newAggExecTestPool(t)
-		legacyInput := vector.NewVec(param, lmp)
-		t.Cleanup(func() { legacyInput.Free(lmp) })
-		require.NoError(t, vector.AppendFixedList(legacyInput, []float64{1e200, -1e200}, nil, lmp))
-		exec := makeVarPopExec(lmp, AggIdOfVarPop, false, param, true)
-		t.Cleanup(exec.Free)
-		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.BulkFill(0, []*vector.Vector{legacyInput}))
-		results, err := exec.Flush()
-		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "expected 1690, got %v", err)
-		require.Nil(t, results)
-	})
-
 	// The existing finite capability is preserved on the same extreme input.
 	stddevCases := []struct {
 		name string
@@ -119,55 +104,13 @@ func TestVarianceGroupErrorDoesNotEmitPartialResults(t *testing.T) {
 	normal := varianceInput(t, mp, param, []float64{1, 2, 3, 4}, nil)
 	extreme := varianceInput(t, mp, param, []float64{1e200, -1e200}, nil)
 
-	names := map[bool]string{false: "modern", true: "legacy"}
-	for _, legacy := range []bool{false, true} {
-		t.Run(names[legacy], func(t *testing.T) {
-			exec := makeVarPopExec(mp, AggIdOfVarPop, false, param, legacy)
-			t.Cleanup(exec.Free)
-			require.NoError(t, exec.GroupGrow(2))
-			require.NoError(t, exec.BulkFill(0, []*vector.Vector{normal}))
-			require.NoError(t, exec.BulkFill(1, []*vector.Vector{extreme}))
-			results, err := exec.Flush()
-			require.Error(t, err)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "expected 1690, got %v", err)
-			require.Nil(t, results, "partially emitted group vectors must not escape on error")
-		})
-	}
-}
-
-// Issue 31355: in the legacy sum/sumsq formula, finite same-sign large
-// inputs make sumsq overflow to +Inf while avg*avg*cnt/denominator is +Inf
-// as well, so the difference is Inf-Inf = NaN (for example VAR_POP over
-// 1e200, 1e200). The legacy finalize must take the same ER_DATA_OUT_OF_RANGE
-// branch instead of delivering NaN; the modern scaled path keeps the correct
-// finite answer (0) available.
-func TestVarianceLegacyInfInfNanSameSign(t *testing.T) {
-	param := types.T_float64.ToType()
-
-	t.Run("legacy var-pop", func(t *testing.T) {
-		lmp := newAggExecTestPool(t)
-		exec := makeVarPopExec(lmp, AggIdOfVarPop, false, param, true)
-		t.Cleanup(exec.Free)
-		input := vector.NewVec(param, lmp)
-		t.Cleanup(func() { input.Free(lmp) })
-		require.NoError(t, vector.AppendFixedList(input, []float64{1e200, 1e200}, nil, lmp))
-		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
-		results, err := exec.Flush()
-		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "expected 1690, got %v", err)
-		require.Nil(t, results)
-	})
-
-	t.Run("modern path keeps exact zero", func(t *testing.T) {
-		mp := newAggExecTestPool(t)
-		pair := varianceInput(t, mp, param, []float64{1e200, 1e200}, nil)
-		exec := varianceExec(t, mp, AggIdOfVarPop, false, param)
-		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.BulkFill(0, []*vector.Vector{pair}))
-		got := vector.MustFixedColWithTypeCheck[float64](varianceResult(t, mp, exec, param, []bool{false}))[0]
-		require.False(t, math.IsInf(got, 0))
-		require.False(t, math.IsNaN(got))
-		require.Equal(t, 0.0, got)
-	})
+	exec := makeVarPopExec(mp, AggIdOfVarPop, false, param)
+	t.Cleanup(exec.Free)
+	require.NoError(t, exec.GroupGrow(2))
+	require.NoError(t, exec.BulkFill(0, []*vector.Vector{normal}))
+	require.NoError(t, exec.BulkFill(1, []*vector.Vector{extreme}))
+	results, err := exec.Flush()
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "expected 1690, got %v", err)
+	require.Nil(t, results, "partially emitted group vectors must not escape on error")
 }

@@ -28,6 +28,14 @@ import (
 // TestGroupSumDecimal64Selection: the group operator's SUM over a Decimal64
 // whose result is a Decimal128 runs on the count-free executor; DISTINCT, a
 // result that needs Decimal256, AVG, and every other caller keep theirs.
+// sumDecimal64Exec is the executor the group operator uses for SUM over
+// DECIMAL64 and INT64 (newGroupSum128Exec).
+type sumDecimal64Exec = sum128Exec[int64]
+
+func newSumDecimal64Exec(mp *mpool.MPool, aggID int64, param types.Type) *sumDecimal64Exec {
+	return newSum128Exec[int64](mp, aggID, param)
+}
+
 func TestGroupSumDecimal64Selection(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)

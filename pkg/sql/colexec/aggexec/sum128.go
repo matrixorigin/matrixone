@@ -36,9 +36,6 @@ type sum128Exec[A int32 | int64 | uint64] struct {
 	aggExec
 }
 
-// sumDecimal64Exec sums DECIMAL64 and INT64 arguments.
-type sumDecimal64Exec = sum128Exec[int64]
-
 func (*sum128Exec[A]) sourcePreservingMerge() {}
 
 // groupSum128 reports whether the group operator's SUM over param runs on
@@ -67,10 +64,6 @@ func newGroupSum128Exec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncE
 	case types.T_uint64:
 		return newSum128Exec[uint64](mp, aggID, param)
 	}
-	return newSum128Exec[int64](mp, aggID, param)
-}
-
-func newSumDecimal64Exec(mp *mpool.MPool, aggID int64, param types.Type) *sumDecimal64Exec {
 	return newSum128Exec[int64](mp, aggID, param)
 }
 
