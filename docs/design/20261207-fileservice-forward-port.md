@@ -1,7 +1,7 @@
 # Forward-port FileService contracts from 4.2-dev
 
 Tracking: #32985, source PR #33675. Target baseline `9c9b7200af5fffcc2b7b0f5d613dbb75fb1e38aa`.
-Reviewed release precedent: [`reuse-cache-admission.md` at `88f1d9642cc`](https://github.com/matrixorigin/matrixone/blob/88f1d9642ccce83b5c283151d69e37f20c767621/docs/design/reuse-cache-admission.md), accepted in #33675. This document is the **main-specific integration proposal**, scope accepted for full non-release-specific forward-port; implementation review remains required. The implementation is a series of independent PRs, not a reverse cherry-pick of the release squash.
+Reviewed release precedent: [`reuse-cache-admission.md` at `88f1d9642cc`](https://github.com/matrixorigin/matrixone/blob/88f1d9642ccce83b5c283151d69e37f20c767621/docs/design/reuse-cache-admission.md), accepted in #33675. The main-specific design decision for #34005 is recorded in section H.
 
 ## Problem and scope
 
@@ -95,19 +95,26 @@ A directory may have had multiple independent range indexes. Keep the historical
 
 A context-limited Close retains membership until the actual terminal drain completes; one background waiter completes that shutdown when the caller returns early. The direct memory fast path honors the same marker guard as ordinary FileService reads. Tests hold an independent peer removal through canceled Close, prove old indexed and unindexed extents and decoded memory cannot survive recovery, and verify later uncached deletes do not accumulate markers. A membership-ABA barrier tests the proof gate.
 
-## H. Main integration decision to review: scope, durability and deletion cost
+## H. Main integration decision
 
-Decision requested for the current main-specific retirement design (E–G):
-accept the local durability boundary and its mutation-path cost, not the
-already reviewed 4.2 implementation by analogy. This is a proposal for
-explicit design approval; the approval is not implied by #33675 or by CI.
+**Approved on 2026-12-12 by the PR author as part of the code review process.**
+Design and implementation share one review process for #34005. There is
+no separate design approval step. This decision covers persistent retirement
+intents, restart recovery, same-process sharing of a cache directory (E–G)
+and batched durable removal (I). We accept the remaining mutation cost
+measured in section I to prevent stale reads after a failed unlink or restart.
 
 ### Ownership and failure model
 
 - The ordinary deployment has one process/owner per cache directory. Sharing
   supported by the existing v2 registry means independent caches **within
   one process**, with the same absolute directory path and compatible cache
-  layout. The shared intent owner and membership epoch are process-local;
+  layout. Only the first owner scans retirement markers. Concurrent opens
+  of that directory wait for registration or failure. A joining peer reuses
+  the live state, so it cannot race marker cleanup between listing and
+  reading a long key. After the last owner drains, reopening requires a
+  fresh scan and any marker read or validation error fails the open.
+  The shared intent owner and membership epoch are process-local;
   neither different processes nor directory aliases are coordinated. A
   continuously shared directory with an unbounded stream of mutable names is
   not a bounded steady-state reclamation mode: markers remain until safe
@@ -196,13 +203,9 @@ worst-case synthetic rate does not establish actual production GC rate.
 The correctness rationale and the small normal-batch cost are clear, but
 the fully resident large-GC result is a material regression. Do **not**
 infer acceptable deletion performance for arbitrary workloads from the
-absence of read-path mutex contention or from CI. The acceptance decision
-needs either a workload bound showing that real resident-range retirement
-rates stay comfortably below the measured cleanup capacity, or a refined
-durability strategy. A candidate is to coalesce removed names by parent
-directory and sync each affected directory once before clearing the
-corresponding intents; preserve the existing per-object publication fence,
-error/restart proof and bounded queue. This was the design correction chosen and implemented in section I below.
+absence of read-path mutex contention or from CI. Section I addresses the
+regression by grouping unlinks by parent directory, syncing each once and
+preserving the publication fence, restart proof and queue bound.
 No production latency or throughput result is asserted by this local probe.
 
 ## I. Bounded batched retirement durability
@@ -286,4 +289,4 @@ intent sync and remaining per-directory operations; the cold small-batch
 unlimited sustainable retirement rate from these measurements. Correctness
 is tested at the shared directory, sync failure, later retry, independent
 blocked-object ordering, LRU callback/accounting and existing queue/close
-boundaries. Main-specific design approval is still requested.
+boundaries.

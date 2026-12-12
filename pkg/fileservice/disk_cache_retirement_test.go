@@ -20,9 +20,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
@@ -307,6 +309,84 @@ func TestIndexRetirementRecoveryRequiresDirectorySync(t *testing.T) {
 	require.True(t, d.retirements.has(key))
 	failSync.Store(false)
 	require.Eventually(t, func() bool { return !d.retirements.has(key) }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestDiskCacheRetirementConcurrentOpen(t *testing.T) {
+	root := t.TempDir()
+	other := t.TempDir()
+	longKey := strings.Repeat("x", 200)
+	dir := filepath.Join(root, cacheRetirementDir)
+	require.NoError(t, os.Mkdir(dir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, retirementName(longKey)), []byte(longKey), 0600))
+	first, peer := &DiskCache{path: root}, &DiskCache{path: root}
+	defer first.leaveDir()
+	defer peer.leaveDir()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		started, resume := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(resume) })
+		defer unblock()
+		firstDone, peerDone := make(chan error, 1), make(chan error, 1)
+		go func() {
+			firstDone <- first.joinDir(ctx, func(key string) (*diskRetirements, error) {
+				close(started)
+				<-resume
+				return openDiskRetirements(key)
+			})
+		}()
+		<-started
+
+		// A second scan could lose a long-key marker to the first
+		// owner's cleanup between ReadDir and ReadFile.
+		go func() {
+			peerDone <- peer.joinDir(ctx, func(string) (*diskRetirements, error) {
+				return nil, fs.ErrNotExist
+			})
+		}()
+		synctest.Wait()
+		require.Empty(t, peerDone)
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		require.ErrorIs(t, (&DiskCache{path: root}).joinDir(canceled, openDiskRetirements), context.Canceled)
+		// A slow scan must not hold the registry lock across I/O.
+		independent := &DiskCache{path: other}
+		require.NoError(t, independent.joinDir(ctx, openDiskRetirements))
+		independent.leaveDir()
+
+		unblock()
+		require.NoError(t, <-firstDone)
+		require.NoError(t, <-peerDone)
+		require.Same(t, first.retirements, peer.retirements)
+		require.True(t, peer.retirements.has(filepath.Join(root, longKey)))
+		require.Equal(t, 2, first.retirements.users)
+	})
+}
+
+func TestDiskCacheRetirementReopenAfterMarkerError(t *testing.T) {
+	root := t.TempDir()
+	open := func() (*DiskCache, error) {
+		return newDiskCache(t.Context(), root, fscache.ConstCapacity(1<<20), nil, false, nil, "", "", diskCacheOptions{})
+	}
+	d, err := open()
+	require.NoError(t, err)
+	d.Close(context.Background())
+
+	// With no live owner, a genuine read error must fail recovery.
+	// A directory in place of a hashed marker fails even as root.
+	marker := filepath.Join(root, cacheRetirementDir, retirementName(strings.Repeat("x", 200)))
+	require.NoError(t, os.Mkdir(marker, 0700))
+	failed, err := open()
+	if failed != nil {
+		defer failed.Close(context.Background())
+	}
+	var readErr *fs.PathError
+	require.ErrorAs(t, err, &readErr)
+	require.Equal(t, marker, readErr.Path)
+	require.NoError(t, os.Remove(marker))
+	reopened, err := open()
+	require.NoError(t, err)
+	defer reopened.Close(context.Background())
+	require.NotSame(t, d.retirements, reopened.retirements)
 }
 
 func TestSharedDiskCacheRetirementRecoversAfterPeerDrains(t *testing.T) {

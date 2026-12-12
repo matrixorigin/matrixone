@@ -187,11 +187,6 @@ func newDiskCache(
 		return nil, err
 	}
 
-	retirements, err := openDiskRetirements(path)
-	if err != nil {
-		return nil, err
-	}
-
 	if cacheDataAllocator == nil {
 		cacheDataAllocator = DefaultCacheDataAllocator()
 	}
@@ -214,7 +209,6 @@ func newDiskCache(
 
 	ret = &DiskCache{
 		path:                path,
-		retirements:         retirements,
 		retirementSyncDir:   opts.retirementSyncDir,
 		retirementRetryDone: make(chan struct{}),
 		loadWalkDir:         opts.loadWalkDir,
@@ -302,7 +296,11 @@ func newDiskCache(
 		ret.loadCache(loadCtx)
 	}
 
-	ret.joinDir()
+	if err := ret.joinDir(ctx, openDiskRetirements); err != nil {
+		loadCancel()
+		ret.pub.cancel()
+		return nil, err
+	}
 	go ret.retryRetirements(ret.pub.ctx, cmp.Or(opts.retirementRetryInterval, retirementRetryInterval))
 	if asyncLoad {
 		go runLoad()
@@ -1923,28 +1921,50 @@ func (d *DiskCache) Close(ctx context.Context) {
 
 // diskCacheDirs holds the open disk caches of the process by directory.
 var diskCacheDirs struct {
-	mu sync.Mutex
-	m  map[string][]*DiskCache
+	mu      sync.Mutex
+	m       map[string][]*DiskCache
+	opening map[string]chan struct{}
 }
 
-// joinDir adds d to the disk caches of its directory; while the directory has more than
-// one, none of them keeps files open.
-func (d *DiskCache) joinDir() {
-	if d.path == "" {
-		return
-	}
+// joinDir registers d before loading any cache files. Only the first owner
+// reads markers from disk. A peer must not race the live owner's cleanup
+// between listing a long-key marker and reading its contents.
+func (d *DiskCache) joinDir(ctx context.Context, open func(string) (*diskRetirements, error)) error {
 	key, err := filepath.Abs(d.path)
 	if err != nil {
-		key = filepath.Clean(d.path)
+		return err
 	}
-	d.dirKey = key
 	diskCacheDirs.mu.Lock()
-	defer diskCacheDirs.mu.Unlock()
+	for diskCacheDirs.opening[key] != nil {
+		ready := diskCacheDirs.opening[key]
+		diskCacheDirs.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ready:
+		}
+		diskCacheDirs.mu.Lock()
+	}
 	if diskCacheDirs.m == nil {
 		diskCacheDirs.m = make(map[string][]*DiskCache)
+		diskCacheDirs.opening = make(map[string]chan struct{})
 	}
 	prior := diskCacheDirs.m[key]
-	if len(prior) > 0 {
+	if len(prior) == 0 {
+		// Reserve just this directory. Other directories can join, leave
+		// and invalidate objects while recovery performs filesystem I/O.
+		ready := make(chan struct{})
+		diskCacheDirs.opening[key] = ready
+		diskCacheDirs.mu.Unlock()
+		d.retirements, err = open(key)
+		diskCacheDirs.mu.Lock()
+		delete(diskCacheDirs.opening, key)
+		close(ready)
+		if err != nil {
+			diskCacheDirs.mu.Unlock()
+			return err
+		}
+	} else {
 		d.retirements = prior[0].retirements
 		d.retirements.mu.Lock()
 		d.retirements.users++
@@ -1952,6 +1972,7 @@ func (d *DiskCache) joinDir() {
 		d.retirements.shared = true
 		d.retirements.mu.Unlock()
 	}
+	d.dirKey = key
 	caches := append(prior, d)
 	diskCacheDirs.m[key] = caches
 	if len(caches) > 1 {
@@ -1959,6 +1980,8 @@ func (d *DiskCache) joinDir() {
 			c.files.setShared(true)
 		}
 	}
+	diskCacheDirs.mu.Unlock()
+	return nil
 }
 
 // leaveDir removes d from the disk caches of its directory.
