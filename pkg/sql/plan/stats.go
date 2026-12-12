@@ -2552,6 +2552,52 @@ func resetHashMapStats(stats *plan.Stats) {
 	stats.HashmapStats.Shuffle = false
 }
 
+// fanoutAwareRows raises a node's row estimate for INNER equality joins whose
+// key is unique on neither side. The ordinary estimate divides by the smaller
+// input, as if its key were unique: two hops over a friendship table then look
+// no larger than one. With both key NDVs known the textbook estimate
+// |L| * |R| / max(NDV(L), NDV(R)) applies. It never lowers Outcnt, so joins
+// with a unique side keep their estimate, and unknown statistics change nothing.
+func (builder *QueryBuilder) fanoutAwareRows(nodeID int32) float64 {
+	node := builder.qry.Nodes[nodeID]
+	rows := node.Stats.Outcnt
+	if node.Limit != nil {
+		return rows
+	}
+	switch node.NodeType {
+	case plan.Node_FILTER:
+		// Outcnt assumes that any residual filter keeps 5% of its input.
+		input := builder.fanoutAwareRows(node.Children[0])
+		if input <= builder.qry.Nodes[node.Children[0]].Stats.Outcnt {
+			return rows
+		}
+		return max(rows, input*estimateAndSelectivity(node.FilterList, builder, nil))
+	case plan.Node_PROJECT, plan.Node_SORT:
+		return max(rows, builder.fanoutAwareRows(node.Children[0]))
+	case plan.Node_JOIN:
+		if node.JoinType != plan.Node_INNER || len(node.OnList) == 0 {
+			return rows
+		}
+		domain := 1.0
+		for _, condition := range node.OnList {
+			ok, first, second := checkStrictJoinPred(condition)
+			if !ok {
+				return rows
+			}
+			firstNDV, secondNDV := builder.getColNdv(first), builder.getColNdv(second)
+			if firstNDV <= 0 || secondNDV <= 0 {
+				return rows
+			}
+			domain *= max(firstNDV, secondNDV)
+		}
+		estimate := builder.fanoutAwareRows(node.Children[0]) * builder.fanoutAwareRows(node.Children[1]) / domain
+		if !math.IsNaN(estimate) && !math.IsInf(estimate, 0) {
+			return max(rows, estimate)
+		}
+	}
+	return rows
+}
+
 func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive bool) {
 	if builder.optimizerHints != nil && builder.optimizerHints.joinOrdering != 0 {
 		return
@@ -2676,10 +2722,15 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 				node.IsRightJoin = false
 			}
 		}
+		// A right-sided join retains every left row. Joins on non-unique keys
+		// multiply rows, which Outcnt does not model; compare fan-out aware sizes
+		// so that such a product streams through the probe side.
+		leftBuildRows = max(leftBuildRows, builder.fanoutAwareRows(node.Children[0]))
+		rightBuildRows := builder.fanoutAwareRows(node.Children[1])
 		//right joins does not support non equal join for now
 		if builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
-		} else if builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightChild.Stats.Outcnt {
+		} else if builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightBuildRows {
 			node.IsRightJoin = true
 		}
 
