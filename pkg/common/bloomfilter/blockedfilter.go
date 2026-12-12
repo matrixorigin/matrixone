@@ -16,6 +16,7 @@ package bloomfilter
 
 import (
 	"math/bits"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -188,6 +189,147 @@ func (f *BlockedFilter) AddVector(v *vector.Vector) bool {
 		}
 	}
 	return true
+}
+
+// blockedFilterAddChunk is how many keys a striped add sorts by stripe at a
+// time: a whole 8192-row batch. Each stripe lock then covers about 128 keys;
+// with 1024-key chunks, 16 keys per lock, 10 writers filling a 16 MiB filter
+// took as long as with one mutex, as the locks' cache lines moved between
+// cores.
+const blockedFilterAddChunk = 8192
+
+// blockedFilterStripes is how many stripes BlockedFilterLocks splits a filter
+// into: contiguous ranges of blocks, each with its own lock.
+const blockedFilterStripes = 64
+
+// BlockedFilterLocks lets several goroutines add to one filter at the same
+// time (AddVectorStriped). Each lock guards one stripe of the blocks, and sits
+// in a cache line of its own, so writers on different stripes share nothing.
+type BlockedFilterLocks struct {
+	stripes [blockedFilterStripes]struct {
+		sync.Mutex
+		_ [56]byte
+	}
+}
+
+// BlockedFilterLocksBytes is the size of a BlockedFilterLocks: a 64-byte
+// cache line per stripe.
+const BlockedFilterLocksBytes = blockedFilterStripes * 64
+
+// BlockedFilterScratch is one writer's working memory for AddVectorStriped:
+// a chunk of hashed keys, and the same hashes sorted by stripe. It is too
+// large for the writer's stack (a goroutine stack that grows to hold it is
+// copied, and again after each time the runtime shrinks it), so each writer
+// keeps one for all its adds and the caller accounts for it.
+type BlockedFilterScratch struct {
+	hashes, sorted [blockedFilterAddChunk]uint64
+}
+
+// BlockedFilterScratchBytes is the size of a BlockedFilterScratch.
+const BlockedFilterScratchBytes = 2 * blockedFilterAddChunk * 8
+
+// AddVectorStriped is AddVector for a filter that other goroutines fill at the
+// same time, each with AddVectorStriped, the same locks and a scratch of its
+// own. It sets the same bits as AddVector. Tests of the filter must happen
+// after every add, ordered by the caller's synchronization, as for AddVector.
+func (f *BlockedFilter) AddVectorStriped(v *vector.Vector, locks *BlockedFilterLocks, scratch *BlockedFilterScratch) bool {
+	keys, nulls, n, ok := blockedFilterInput(v)
+	if !ok {
+		return false
+	}
+	if n > 0 {
+		switch v.GetType().TypeSize() {
+		case 1:
+			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int8](keys, n), nulls, locks, scratch)
+		case 2:
+			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int16](keys, n), nulls, locks, scratch)
+		case 4:
+			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int32](keys, n), nulls, locks, scratch)
+		case 8:
+			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int64](keys, n), nulls, locks, scratch)
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// blockedFilterAddStriped hashes a chunk of keys, sorts the hashes by stripe
+// (a counting sort) and adds each stripe's hashes under its lock, with the
+// same vector loop AddVector uses. A writer holds one lock at a time and
+// passes over the stripes others hold, so writers seldom wait. Atomic ORs
+// would need no lock, but cost about 6x the vector add per key even with one
+// writer (eight ordered atomics per key on arm64): more than a shared mutex
+// loses to waiting.
+func blockedFilterAddStriped[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []uint64, locks *BlockedFilterLocks, scratch *BlockedFilterScratch) {
+	hashes, sorted := &scratch.hashes, &scratch.sorted
+	mask := uint64(len(blocks) - 1)
+	// A stripe is a run of len(blocks)/64 blocks, or one block in a smaller
+	// filter.
+	shift := max(bits.TrailingZeros64(uint64(len(blocks)))-bits.TrailingZeros64(blockedFilterStripes), 0)
+	for base := 0; base < len(keys); base += blockedFilterAddChunk {
+		chunk := keys[base:min(base+blockedFilterAddChunk, len(keys))]
+		n := 0
+		var start [blockedFilterStripes + 1]int
+		for i, k := range chunk {
+			if blockedFilterNull(nulls, base+i) {
+				continue
+			}
+			h := blockedFilterHash(uint64(int64(k)))
+			hashes[n] = h
+			n++
+			start[((h>>32)&mask)>>shift+1]++
+		}
+		for s := 1; s <= blockedFilterStripes; s++ {
+			start[s] += start[s-1]
+		}
+		next := start
+		for _, h := range hashes[:n] {
+			s := ((h >> 32) & mask) >> shift
+			sorted[next[s]] = h
+			next[s]++
+		}
+		var pending uint64
+		for s := range blockedFilterStripes {
+			if start[s] != start[s+1] {
+				pending |= 1 << s
+			}
+		}
+		// Writers see the stripes in the same order: skip a stripe another
+		// writer holds and come back to it, rather than queue behind it.
+		// Wait only when every stripe left is held.
+		for pending != 0 {
+			waited := pending
+			for m := pending; m != 0; m &= m - 1 {
+				s := bits.TrailingZeros64(m)
+				if locks.stripes[s].TryLock() {
+					blockedFilterAddHashes(blocks, sorted[start[s]:start[s+1]])
+					locks.stripes[s].Unlock()
+					pending &^= 1 << s
+				}
+			}
+			if pending == waited {
+				s := bits.TrailingZeros64(pending)
+				locks.stripes[s].Lock()
+				blockedFilterAddHashes(blocks, sorted[start[s]:start[s+1]])
+				locks.stripes[s].Unlock()
+				pending &^= 1 << s
+			}
+		}
+	}
+}
+
+// blockedFilterAddHashesScalar is the portable loop that sets the bits of
+// hashed keys.
+func blockedFilterAddHashesScalar(blocks [][8]uint32, hashes []uint64) {
+	mask := uint64(len(blocks) - 1)
+	for _, h := range hashes {
+		b := &blocks[(h>>32)&mask]
+		h32 := uint32(h)
+		for j := range b {
+			b[j] |= 1 << ((h32 * blockedFilterSalt[j]) >> 27)
+		}
+	}
 }
 
 // TestFixedVectorInto writes, for each row of an integer vector, 1 to result

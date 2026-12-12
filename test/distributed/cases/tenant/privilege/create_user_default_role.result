@@ -23,6 +23,7 @@ show tables;
 Tables_in_mo_catalog
 mo_account
 mo_branch_metadata
+mo_branch_restore_origin
 mo_cache
 mo_ccpr_dbs
 mo_ccpr_log

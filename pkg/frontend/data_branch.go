@@ -46,6 +46,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -1057,7 +1058,9 @@ func diffMergeAgency(
 	if err != nil {
 		return err
 	}
-	dagInfo, err = decideLCABranchTSFromBranchDAG(ctx, tblStuff, dag, pickStmt != nil && pickStmt.BetweenFrom != "")
+	boundedPick := pickStmt != nil && pickStmt.BetweenFrom != ""
+	protectConflictMode := pickStmt != nil && (pickStmt.ConflictOpt == nil || pickStmt.ConflictOpt.Opt != tree.CONFLICT_ACCEPT)
+	dagInfo, err = decideLCABranchTSFromBranchDAG(ctx, ses, bh, tblStuff, dag, boundedPick, protectConflictMode)
 	if err != nil {
 		return
 	}
@@ -3657,7 +3660,7 @@ func getTablesCreationCommitTS(
 
 		collectStart := time.Now()
 		replayed, collectErr := getTableCreationCommitTSByCollectChanges(
-			rctx, ses, tableID, snap, lowerBound, packMoDatabaseCPKey(key.accountID, key.database), history != nil,
+			rctx, ses, tableID, snap, lowerBound, packMoDatabaseCPKey(key.accountID, key.database), history != nil, false,
 		)
 		collectCost = time.Since(collectStart)
 		if collectErr == nil {
@@ -4156,25 +4159,23 @@ func readTableCatalogCommitTS(
 // database's creation time bounds the replay window.
 func getTableCreationCommitTSByCollectChanges(
 	ctx context.Context,
-	ses *Session,
+	ses FeSession,
 	tableID uint64,
 	snapshotTS types.TS,
 	lowerBound types.TS,
 	databaseKey []byte,
 	prefetchObjectMeta bool,
+	requireOriginal bool,
 ) (types.TS, error) {
 	storage := ses.GetTxnHandler().GetStorage()
 	txnOp := ses.GetTxnHandler().GetTxn()
-	mp := ses.proc.Mp()
+	mp := ses.GetMemPool()
 	start := time.Now()
 	var (
-		found             bool
-		result            types.TS
-		pkFilter          *engine.PKFilter
-		dataBatchCnt      int
-		dataRowCnt        int
-		tombstoneBatchCnt int
-		tombstoneRowCnt   int
+		found    bool
+		result   types.TS
+		pkFilter *engine.PKFilter
+		stats    catalogCreationScanStats
 	)
 
 	defer func() {
@@ -4184,10 +4185,10 @@ func getTableCreationCommitTSByCollectChanges(
 			zap.String("lower-bound", lowerBound.ToString()),
 			zap.Bool("found", found),
 			zap.Bool("has-pk-filter", pkFilter != nil),
-			zap.Int("data-batch-cnt", dataBatchCnt),
-			zap.Int("data-row-cnt", dataRowCnt),
-			zap.Int("tombstone-batch-cnt", tombstoneBatchCnt),
-			zap.Int("tombstone-row-cnt", tombstoneRowCnt),
+			zap.Int("data-batch-cnt", stats.dataBatches),
+			zap.Int("data-row-cnt", stats.dataRows),
+			zap.Int("tombstone-batch-cnt", stats.tombstoneBatches),
+			zap.Int("tombstone-row-cnt", stats.tombstoneRows),
 			zap.Duration("duration", time.Since(start)),
 		}
 		if found {
@@ -4220,52 +4221,204 @@ func getTableCreationCommitTSByCollectChanges(
 	}
 	defer handle.Close()
 
-	for {
-		data, tombstone, _, err := handle.Next(ctx, mp)
-		if err != nil {
-			return types.TS{}, err
-		}
-		if data == nil && tombstone == nil {
-			break
-		}
-		if tombstone != nil {
-			tombstoneBatchCnt++
-			tombstoneRowCnt += tombstone.RowCount()
-			tombstone.Clean(mp)
-		}
-		if data == nil {
-			continue
-		}
-		dataBatchCnt++
-		dataRowCnt += data.RowCount()
-
-		relIDIdx, commitTSIdx := locateColumnsInChangeBatch(data)
-		if relIDIdx >= len(data.Vecs) || commitTSIdx >= len(data.Vecs) {
-			data.Clean(mp)
-			continue
-		}
-
-		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[relIDIdx])
-		cts := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[commitTSIdx])
-		for i, id := range ids {
-			if id != tableID || data.Vecs[commitTSIdx].IsNull(uint64(i)) {
-				continue
-			}
-			if !found || cts[i].LT(&result) {
-				result = cts[i]
-			}
-			found = true
-		}
-		data.Clean(mp)
+	times, scanStats, err := scanCatalogCreationTimes(ctx, handle, mp, map[uint64]types.TS{tableID: {}}, requireOriginal)
+	stats = scanStats
+	if id, _, inject := fault.TriggerFaultWithContext(ctx, "pick-creation-history-gap"); requireOriginal && err == nil && inject && uint64(id) == tableID && len(times) != 0 {
+		err = moerr.NewFileNotFound(ctx, "catalog creation history")
 	}
-
-	if found {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return types.TS{}, ctxErr
+	}
+	result, found = times[tableID]
+	// A version-zero row proves creation even if a later object has expired.
+	if err != nil && !(requireOriginal && found && restoreBranchHistoryUnavailable(err)) {
+		return types.TS{}, err
+	}
+	if found || requireOriginal {
 		return result, nil
 	}
 	return types.TS{}, moerr.NewInternalErrorNoCtxf(
 		"cannot find table %d commit ts at snapshot %s (via CollectChanges)",
 		tableID, snapshotTS.ToString(),
 	)
+}
+
+// collectRestoreForkCreationTimes replays the shared catalog history for forks
+// absent in both point-in-time views. A missing range leaves the forks it
+// could not prove eligible for evidence from later ranges.
+func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapshot types.TS,
+	after map[uint64]types.TS,
+) (map[uint64]types.TS, error) {
+	if len(after) == 0 {
+		return nil, nil
+	}
+	var earliest types.TS
+	for _, fork := range after {
+		if earliest.IsEmpty() || fork.LT(&earliest) {
+			earliest = fork
+		}
+	}
+	txn := ses.GetTxnHandler()
+	_, _, rel, err := txn.GetStorage().GetRelationById(ctx, txn.GetTxn(), catalog.MO_TABLES_ID)
+	if err != nil {
+		return nil, err
+	}
+	ctx = engine.WithCollectChangesDebugLabel(ctx, "restore-branch-creation")
+	ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
+	mp := ses.GetMemPool()
+	replay := func(fork, end types.TS, wanted map[uint64]types.TS) (map[uint64]types.TS, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		from := fork.Next()
+		// Let the SQL regression set a retention boundary without waiting for GC.
+		if cutoff, _, enabled := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-cutoff"); enabled {
+			min := types.BuildTS(cutoff, 0)
+			if from.LT(&min) {
+				return nil, moerr.NewErrStaleReadNoCtx(min.ToString(), from.ToString())
+			}
+		}
+		handle, err := rel.CollectChanges(ctx, from, end, true, mp)
+		if handle != nil {
+			defer handle.Close()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if err != nil {
+			return nil, err
+		}
+		// Inject after construction, as when opening an old object is
+		// deferred until the handle is drained.
+		cutoff, mode, inject := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-read-cutoff")
+		if inject {
+			min := types.BuildTS(cutoff, 0)
+			if from.LT(&min) {
+				return nil, moerr.NewFileNotFound(ctx, "restore catalog history")
+			}
+		}
+		times, _, err := scanCatalogCreationTimes(ctx, handle, mp, wanted, true)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if err == nil && inject && mode == "after-creation" && len(times) > 0 {
+			return times, moerr.NewFileNotFound(ctx, "restore catalog history")
+		}
+		return times, err
+	}
+	times, err := replay(earliest, snapshot, after)
+	if err == nil {
+		return times, nil
+	}
+	if !restoreBranchHistoryUnavailable(err) {
+		return nil, err
+	}
+	if len(times) == len(after) {
+		return times, nil
+	}
+
+	// Partition the fallback reads by fork time, but retain every unresolved
+	// ID across the ranges. Its creation commit may follow later forks,
+	// even when the range containing its own fork cannot be read.
+	byFork := make(map[types.TS][]uint64)
+	for id, fork := range after {
+		if _, found := times[id]; !found {
+			byFork[fork] = append(byFork[fork], id)
+		}
+	}
+	forks := make([]types.TS, 0, len(after))
+	for _, fork := range after {
+		forks = append(forks, fork)
+	}
+	slices.SortFunc(forks, func(a, b types.TS) int { return a.Compare(&b) })
+	forks = slices.Compact(forks)
+	if len(forks) == 1 {
+		return times, nil
+	}
+	if times == nil {
+		times = make(map[uint64]types.TS)
+	}
+	pending := make(map[uint64]types.TS)
+	for i, fork := range forks {
+		for _, id := range byFork[fork] {
+			pending[id] = fork
+		}
+		if len(pending) == 0 {
+			continue
+		}
+		end := snapshot
+		if i+1 < len(forks) {
+			end = forks[i+1]
+		}
+		found, err := replay(fork, end, pending)
+		if err != nil && !restoreBranchHistoryUnavailable(err) {
+			return nil, err
+		}
+		for id, ts := range found {
+			times[id] = ts
+			delete(pending, id)
+		}
+	}
+	return times, nil
+}
+
+type catalogCreationScanStats struct {
+	dataBatches, dataRows, tombstoneBatches, tombstoneRows int
+}
+
+func scanCatalogCreationTimes(ctx context.Context, handle engine.ChangesHandle, mp *mpool.MPool,
+	after map[uint64]types.TS, requireOriginal bool,
+) (map[uint64]types.TS, catalogCreationScanStats, error) {
+	times := make(map[uint64]types.TS, len(after))
+	var stats catalogCreationScanStats
+	for {
+		data, tombstone, _, err := handle.Next(ctx, mp)
+		if tombstone != nil {
+			stats.tombstoneBatches++
+			stats.tombstoneRows += tombstone.RowCount()
+			tombstone.Clean(mp)
+		}
+		if err != nil {
+			if data != nil {
+				data.Clean(mp)
+			}
+			return times, stats, err
+		}
+		if data == nil {
+			if tombstone == nil {
+				return times, stats, nil
+			}
+			continue
+		}
+		stats.dataBatches++
+		stats.dataRows += data.RowCount()
+
+		relIDIdx, commitTSIdx := locateColumnsInChangeBatch(data)
+		if relIDIdx >= len(data.Vecs) || commitTSIdx < 0 ||
+			(requireOriginal && catalog.MO_TABLES_VERSION_IDX >= commitTSIdx) {
+			data.Clean(mp)
+			continue
+		}
+		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[relIDIdx])
+		cts := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[commitTSIdx])
+		for i, id := range ids {
+			fork, wanted := after[id]
+			if !wanted || data.Vecs[commitTSIdx].IsNull(uint64(i)) || (!fork.IsEmpty() && !cts[i].GT(&fork)) {
+				continue
+			}
+			if requireOriginal {
+				version := data.Vecs[catalog.MO_TABLES_VERSION_IDX]
+				if version == nil || version.IsNull(uint64(i)) ||
+					vector.GetFixedAtWithTypeCheck[uint32](version, i) != 0 || cts[i].IsEmpty() {
+					continue
+				}
+			}
+			if previous, found := times[id]; !found || cts[i].LT(&previous) {
+				times[id] = cts[i]
+			}
+		}
+		data.Clean(mp)
+	}
 }
 
 func packMoDatabaseCPKey(accountID uint32, databaseName string) []byte {
@@ -4314,9 +4467,11 @@ func locateColumnsInChangeBatch(data *batch.Batch) (relIDIdx, commitTSIdx int) {
 // case-0 semantics.
 func decideLCABranchTSFromBranchDAG(
 	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
 	tblStuff tableStuff,
 	dag *databranchutils.DataBranchDAG,
-	boundedPick bool,
+	boundedPick, protectConflictMode bool,
 ) (
 	branchInfo branchMetaInfo,
 	err error,
@@ -4371,9 +4526,24 @@ func decideLCABranchTSFromBranchDAG(
 		return
 	}
 
+	var sourceOrigin, targetOrigin pickRestoreOrigin
+	if boundedPick && protectConflictMode && tarTableID != baseTableID {
+		origins, readErr := readBranchRestoreOrigins(ctx, bh, types.TS{},
+			plan2.SnapshotTableID(tblStuff.tarRel.GetTableDef(ctx)),
+			plan2.SnapshotTableID(tblStuff.baseRel.GetTableDef(ctx)))
+		if readErr != nil {
+			return branchInfo, readErr
+		}
+		sourceOrigin, targetOrigin = origins[0], origins[1]
+	}
+	protectRestoredPick := sourceOrigin.present || targetOrigin.present
 	wholePath := func(lineageID, endpointID uint64) ([]uint64, []types.TS, []bool, []bool, error) {
 		ids, cloneTSs, ok := dag.PathFromRoot(lineageID)
 		if !ok {
+			if protectRestoredPick && dag.Exists(lineageID) {
+				return nil, nil, nil, nil, moerr.NewInternalErrorNoCtxf(
+					"data branch: incomplete lineage path for table %d", endpointID)
+			}
 			return []uint64{endpointID}, []types.TS{{}}, []bool{false}, nil, nil
 		}
 		if len(ids) == 0 || ids[len(ids)-1] != endpointID {
@@ -4413,6 +4583,12 @@ func decideLCABranchTSFromBranchDAG(
 		branchInfo.pathFromLCAToBase = []uint64{baseTableID}
 		branchInfo.pathFromLCAToBaseTS = []types.TS{{}}
 		branchInfo.pathFromLCAToBaseLineageOnly = []bool{false}
+	}
+	if protectRestoredPick {
+		source, target := tblStuff.endpointIdentities(ctx, ses)
+		src := pickRestoreSide{source, tblStuff.tarRel, branchInfo.pathFromLCAToTar, branchInfo.pathFromLCAToTarTS}
+		dst := pickRestoreSide{target, tblStuff.baseRel, branchInfo.pathFromLCAToBase, branchInfo.pathFromLCAToBaseTS}
+		err = checkRestoredPickHistory(ctx, ses, bh, dag, src, dst, sourceOrigin, targetOrigin)
 	}
 	return
 }
