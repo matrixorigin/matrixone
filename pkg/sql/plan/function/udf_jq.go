@@ -35,10 +35,10 @@ import (
 )
 
 // A jq function (CREATE FUNCTION ... LANGUAGE jq) runs a jq program on gojq,
-// once per row. Its input "." is the first argument (null when there is
-// none). Each named argument is also the variable $name, and $ARGS is
-// {"positional": [...], "named": {...}} as in the jq command line. SQL NULL
-// is null both ways, for a JSON result too. A program that emits no value
+// once per row. Its input "." is the array of all arguments, in declaration
+// order; $ARGS is the same array, and each argument is also the variable
+// $name. SQL NULL is null
+// both ways, for a JSON result too. A program that emits no value
 // returns NULL; one that emits more than one is an error. The program sees
 // NULL arguments (as jq does, null + 1 is 1); it is not skipped.
 //
@@ -47,7 +47,7 @@ import (
 // JqUdfFunctionName is the built-in a jq function call binds to.
 const JqUdfFunctionName = "__mo_jq_udf"
 
-// jqArgsVariable is jq's command-line name for the argument object.
+// jqArgsVariable is bound to the program's input, the argument array.
 const jqArgsVariable = "$ARGS"
 
 // JqRoutineBody is the catalog body of a jq function. ArgNames are the
@@ -130,11 +130,7 @@ func JqTypeSupported(t types.T) bool {
 // positions bound as $name, in the order the compiled program expects them.
 type jqRoutine struct {
 	code      *gojq.Code
-	argNames  []string
 	variables []int
-	// usesArgs is false when the source never names $ARGS, which a jq
-	// program cannot reach any other way; it then is bound to null.
-	usesArgs bool
 }
 
 func isJqIdentifier(name string) bool {
@@ -152,13 +148,13 @@ func isJqIdentifier(name string) bool {
 
 // compileJqRoutine parses and compiles the program with its variables. An
 // argument whose name is not a jq identifier, repeats an earlier one or is
-// ARGS is reachable only through $ARGS.
+// ARGS is reachable only by position.
 func compileJqRoutine(ctx context.Context, body JqRoutineBody) (*jqRoutine, error) {
 	query, err := gojq.Parse(body.Source)
 	if err != nil {
 		return nil, moerr.NewInvalidInputf(ctx, "jq function: %v", err)
 	}
-	routine := &jqRoutine{argNames: body.ArgNames, usesArgs: strings.Contains(body.Source, jqArgsVariable)}
+	routine := &jqRoutine{}
 	names := []string{jqArgsVariable}
 	seen := map[string]bool{jqArgsVariable: true}
 	for i, name := range body.ArgNames {
@@ -176,27 +172,19 @@ func compileJqRoutine(ctx context.Context, body JqRoutineBody) (*jqRoutine, erro
 	return routine, nil
 }
 
-// run evaluates the program on one row and returns its single result (nil
-// for no result or null).
+// run evaluates the program on one row, with args as its input, and returns
+// its single result (nil for no result or null). args must not be reused:
+// the result may contain it.
 func (r *jqRoutine) run(ctx context.Context, args []any) (any, error) {
-	var input any
-	if len(args) > 0 {
-		input = args[0]
+	if args == nil {
+		args = []any{}
 	}
-	var argsValue any
-	if r.usesArgs {
-		named := make(map[string]any, len(args))
-		for i, name := range r.argNames {
-			named[name] = args[i]
-		}
-		argsValue = map[string]any{"positional": append([]any(nil), args...), "named": named}
+	values := make([]any, len(r.variables)+1)
+	values[0] = args
+	for j, i := range r.variables {
+		values[j+1] = args[i]
 	}
-	values := make([]any, 0, len(r.variables)+1)
-	values = append(values, argsValue)
-	for _, i := range r.variables {
-		values = append(values, args[i])
-	}
-	iter := r.code.RunWithContext(ctx, input, values...)
+	iter := r.code.RunWithContext(ctx, args, values...)
 	var result any
 	count := 0
 	for {
@@ -527,7 +515,8 @@ func (op *opJqUdf) eval(params []*vector.Vector, result vector.FunctionResultWra
 		return err
 	}
 	for row := uint64(0); row < uint64(length); row++ {
-		// A fresh slice per row: $ARGS.positional may be part of the result.
+		// A fresh slice per row: it is the program's input, which the
+		// result may contain.
 		values := make([]any, len(readers))
 		for i, read := range readers {
 			if values[i], err = read(row); err != nil {

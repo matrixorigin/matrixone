@@ -102,7 +102,7 @@ func TestCheckJqSignature(t *testing.T) {
 func TestNewJqScriptBody(t *testing.T) {
 	ctx := context.Background()
 	i64 := types.T_int64.ToType()
-	_, err := NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". + $b", []string{"a", "b"}, []types.Type{i64, i64})
+	_, err := NewScriptRoutineBody(ctx, udf.LanguageJq, "", "$a + $b + .[0]", []string{"a", "b"}, []types.Type{i64, i64})
 	require.NoError(t, err)
 	// $c is not declared.
 	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". + $c", []string{"a", "b"}, []types.Type{i64, i64})
@@ -111,10 +111,16 @@ func TestNewJqScriptBody(t *testing.T) {
 	require.Error(t, err)
 	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "main", ".", []string{"a"}, []types.Type{i64})
 	require.Error(t, err)
-	// $ENV is empty: the program cannot see the server's environment.
-	routine, err := compileJqRoutine(ctx, NewJqRoutineBody("$ENV | length", nil))
+	// With no arguments the input is the empty array.
+	routine, err := compileJqRoutine(ctx, NewJqRoutineBody(". == []", nil))
 	require.NoError(t, err)
 	v, err := routine.run(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, true, v)
+	// $ENV is empty: the program cannot see the server's environment.
+	routine, err = compileJqRoutine(ctx, NewJqRoutineBody("$ENV | length", nil))
+	require.NoError(t, err)
+	v, err = routine.run(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, 0, v)
 }
@@ -162,7 +168,7 @@ func TestJqUdfEval(t *testing.T) {
 		return out
 	}
 
-	runJqUdfCase(t, "input and variable, NULL as null", `if . == null or $b == null then null else . + $b end`,
+	runJqUdfCase(t, "input array and variables, NULL as null", `if $a == null or .[1] == null then null else .[0] + $b end`,
 		[]string{"a", "b"},
 		[]FunctionTestInput{
 			NewFunctionTestInput(i64, []int64{1, 2, 0}, []bool{false, false, true}),
@@ -170,32 +176,32 @@ func TestJqUdfEval(t *testing.T) {
 		},
 		NewFunctionTestResult(i64, false, []int64{11, 22, 0}, []bool{false, false, true}))
 
-	runJqUdfCase(t, "$ARGS", `($ARGS.positional[0] | length) * 10 + $ARGS.named.n`, []string{"s", "n"},
+	runJqUdfCase(t, "input is every argument", `(.[0] | length) * 10 + $ARGS[1] + (. | length) * 100 + (if $ARGS == . then 0 else 1000 end)`, []string{"s", "n"},
 		[]FunctionTestInput{
 			NewFunctionTestInput(vc, []string{"x", "yy"}, nil),
 			NewFunctionTestInput(types.T_int32.ToType(), []int32{2, 3}, nil),
 		},
-		NewFunctionTestResult(types.T_int32.ToType(), false, []int32{12, 23}, nil))
+		NewFunctionTestResult(types.T_int32.ToType(), false, []int32{212, 223}, nil))
 
-	runJqUdfCase(t, "repeated string", `. * $n`, []string{"s", "n"},
+	runJqUdfCase(t, "repeated string", `$s * $n`, []string{"s", "n"},
 		[]FunctionTestInput{
 			NewFunctionTestInput(vc, []string{"ab", "c"}, nil),
 			NewFunctionTestConstInput(types.T_int32.ToType(), []int32{3, 3}, nil),
 		},
 		NewFunctionTestResult(types.T_text.ToType(), false, []string{"ababab", "ccc"}, nil))
 
-	runJqUdfCase(t, "json in, scalar out", `.items | map(.price) | add`, []string{"doc"},
+	runJqUdfCase(t, "json in, scalar out", `$doc.items | map(.price) | add`, []string{"doc"},
 		[]FunctionTestInput{NewFunctionTestInput(js, jsonValues(`{"items":[{"price":2},{"price":3.5}]}`, `{"items":[]}`), nil)},
 		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{5.5, 0}, []bool{false, true}))
 
-	runJqUdfCase(t, "json out", `{name: ., tags: [$t]}`, []string{"n", "t"},
+	runJqUdfCase(t, "json out", `{name: $n, tags: [$t], all: .}`, []string{"n", "t"},
 		[]FunctionTestInput{
 			NewFunctionTestInput(vc, []string{"a"}, nil),
 			NewFunctionTestInput(vc, []string{"b"}, []bool{true}),
 		},
-		NewFunctionTestResult(js, false, jsonValues(`{"name":"a","tags":[null]}`), nil))
+		NewFunctionTestResult(js, false, jsonValues(`{"name":"a","tags":[null],"all":["a",null]}`), nil))
 
-	runJqUdfCase(t, "json null is NULL", `.a`, []string{"doc"},
+	runJqUdfCase(t, "json null is NULL", `.[0].a`, []string{"doc"},
 		[]FunctionTestInput{NewFunctionTestInput(js, jsonValues(`{"a":[1]}`, `{"a":null}`, `{}`), []bool{false, false, true})},
 		NewFunctionTestResult(js, false, jsonValues(`[1]`, `null`, `null`), []bool{false, true, true}))
 
@@ -203,27 +209,27 @@ func TestJqUdfEval(t *testing.T) {
 		[]FunctionTestInput{NewFunctionTestInput(i64, []int64{1}, nil)},
 		NewFunctionTestResult(i64, false, []int64{0}, []bool{true}))
 
-	runJqUdfCase(t, "uint64 max", `.`, []string{"a"},
+	runJqUdfCase(t, "uint64 max", `.[0]`, []string{"a"},
 		[]FunctionTestInput{NewFunctionTestInput(types.T_uint64.ToType(), []uint64{18446744073709551615}, nil)},
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{18446744073709551615}, nil))
 
-	runJqUdfCase(t, "integral float into int", `. / 2`, []string{"a"},
+	runJqUdfCase(t, "integral float into int", `$a / 2`, []string{"a"},
 		[]FunctionTestInput{NewFunctionTestInput(i64, []int64{4}, nil)},
 		NewFunctionTestResult(i64, false, []int64{2}, nil))
 
-	runJqUdfCase(t, "fraction into int", `. / 2`, []string{"a"},
+	runJqUdfCase(t, "fraction into int", `$a / 2`, []string{"a"},
 		[]FunctionTestInput{NewFunctionTestInput(i64, []int64{3}, nil)},
 		NewFunctionTestResult(i64, true, nil, nil))
 
-	runJqUdfCase(t, "int8 out of range", `. * 100`, []string{"a"},
+	runJqUdfCase(t, "int8 out of range", `$a * 100`, []string{"a"},
 		[]FunctionTestInput{NewFunctionTestInput(types.T_int8.ToType(), []int8{2}, nil)},
 		NewFunctionTestResult(types.T_int8.ToType(), true, nil, nil))
 
-	runJqUdfCase(t, "string where int expected", `tostring`, []string{"a"},
+	runJqUdfCase(t, "string where int expected", `$a | tostring`, []string{"a"},
 		[]FunctionTestInput{NewFunctionTestInput(i64, []int64{1}, nil)},
 		NewFunctionTestResult(i64, true, nil, nil))
 
-	runJqUdfCase(t, "more than one value", `., .`, []string{"a"},
+	runJqUdfCase(t, "more than one value", `.[], .[]`, []string{"a"},
 		[]FunctionTestInput{NewFunctionTestInput(i64, []int64{1}, nil)},
 		NewFunctionTestResult(i64, true, nil, nil))
 
@@ -231,14 +237,16 @@ func TestJqUdfEval(t *testing.T) {
 		[]FunctionTestInput{NewFunctionTestInput(i64, []int64{1}, nil)},
 		NewFunctionTestResult(i64, true, nil, nil))
 
-	runJqUdfCase(t, "varchar width", `. + .`, []string{"s"},
+	runJqUdfCase(t, "varchar width", `$s + $s`, []string{"s"},
 		[]FunctionTestInput{NewFunctionTestInput(vc, []string{"abc"}, nil)},
 		NewFunctionTestResult(types.New(types.T_varchar, 5, 0), true, nil, nil))
 
-	runJqUdfCase(t, "unusable names only through $ARGS", `$ARGS.named["x y"] + $ARGS.named.ARGS`, []string{"x y", "ARGS"},
+	runJqUdfCase(t, "names that are not jq identifiers only by position", `.[0] + .[1] + $ok + .[3]`, []string{"x y", "ok", "ok", "ARGS"},
 		[]FunctionTestInput{
 			NewFunctionTestInput(i64, []int64{1}, nil),
 			NewFunctionTestInput(i64, []int64{2}, nil),
+			NewFunctionTestInput(i64, []int64{4}, nil),
+			NewFunctionTestInput(i64, []int64{8}, nil),
 		},
-		NewFunctionTestResult(i64, false, []int64{3}, nil))
+		NewFunctionTestResult(i64, false, []int64{13}, nil))
 }

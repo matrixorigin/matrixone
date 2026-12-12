@@ -852,7 +852,7 @@ func TestPersistSQLReplacePublishesNextImmutableRevision(t *testing.T) {
 func TestReadSQLRevisionReadsScriptRevisions(t *testing.T) {
 	starlarkBody, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
 	require.NoError(t, err)
-	jqBody, err := function.EncodeJqRoutineBody(function.NewJqRoutineBody(". + 1", []string{"value"}))
+	jqBody, err := function.EncodeJqRoutineBody(function.NewJqRoutineBody("$value + 1", []string{"value"}))
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		language, label, body string
