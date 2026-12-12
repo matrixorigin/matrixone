@@ -38,6 +38,10 @@ const (
 	defaultConnTimeout       = time.Hour * 12
 	cacheMaintenanceInterval = time.Minute
 	minColdReturnHistory     = 64
+	// At balanced capacity, remember a cold return through five maintenance
+	// ticks (normally five minutes) so spaced reconnects can earn a slot.
+	// The bounded history may evict a key sooner under distinct-key churn.
+	coldReturnWindow = 5
 	// The SQL used to reset connection ID of the reused connection.
 	// TODO(volgariver6): how to make this SQL could only be
 	// executed by internal request, but not external user?
@@ -180,7 +184,7 @@ type cacheDemandKey struct {
 }
 
 type coldReturn struct {
-	epoch  bool
+	epoch  uint8
 	recent *list.Element
 }
 
@@ -219,7 +223,7 @@ type connCache struct {
 		allConns          map[ServerConn]*serverConnAuth
 		sequence          uint64
 		coldReturns       map[cacheDemandKey]coldReturn
-		coldReturnEpoch   bool
+		coldReturnEpoch   uint8
 		recentColdReturns list.List
 		closed            bool
 	}
@@ -656,13 +660,13 @@ func (c *connCache) runMaintenance(ctx context.Context) {
 func (c *connCache) reclaimExpired(ctx context.Context) {
 	c.mu.Lock()
 	for demand, entry := range c.mu.coldReturns {
-		if entry.epoch != c.mu.coldReturnEpoch {
+		if c.mu.coldReturnEpoch-entry.epoch >= coldReturnWindow {
 			c.forgetColdReturnLocked(demand)
 		}
 	}
-	// Retain a first return through the next tick, even if it was recorded
-	// immediately before maintenance.
-	c.mu.coldReturnEpoch = !c.mu.coldReturnEpoch
+	// Age after the sweep so a return just before a tick gets the full
+	// window. Unsigned subtraction above also works across counter wrap.
+	c.mu.coldReturnEpoch++
 	idle := len(c.mu.cache) > 0
 	cutoff := c.mu.sequence
 	c.mu.Unlock()

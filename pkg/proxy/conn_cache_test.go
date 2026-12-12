@@ -1230,6 +1230,42 @@ func TestConnCacheLearnsRecentDemandAtHistoryLimit(t *testing.T) {
 	})
 }
 
+func TestConnCacheRecurringDemandAcrossMaintenance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
+			const plain = frontend.CLIENT_PROTOCOL_41
+			oldest, _ := newCacheWireBackend(t, plain)
+			retained, _ := newCacheWireBackend(t, plain)
+			require.True(t, cache.Push("tenant-a", oldest))
+			require.True(t, cache.Push("tenant-b", retained))
+
+			go cache.(*connCache).runMaintenance(t.Context())
+			synctest.Wait()
+			first, _ := newCacheWireBackend(t, plain)
+			require.False(t, cache.Push("recurring", first))
+			for range 5 {
+				time.Sleep(cacheMaintenanceInterval)
+				synctest.Wait()
+			}
+
+			oneOff, _ := newCacheWireBackend(t, plain)
+			require.False(t, cache.Push("one-off", oneOff))
+			require.False(t, oldest.cacheClosed())
+			require.False(t, retained.cacheClosed())
+			second, peer := newCacheWireBackend(t, plain)
+			require.True(t, cache.Push("recurring", second))
+			require.True(t, oldest.cacheClosed())
+			require.False(t, retained.cacheClosed())
+			require.Equal(t, 2, cache.Count())
+
+			const connID = 42
+			reply := sendCacheCheckoutReply(peer, connID, cacheWireOK(0x0812))
+			require.Same(t, second, cache.Pop("recurring", connID, nil, nil, clientInfo{capability: plain}))
+			require.NoError(t, <-reply)
+		})
+	})
+}
+
 func TestConnCacheMaintenanceExpiresColdDemand(t *testing.T) {
 	const plain = frontend.CLIENT_PROTOCOL_41
 	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
@@ -1239,11 +1275,14 @@ func TestConnCacheMaintenanceExpiresColdDemand(t *testing.T) {
 		require.True(t, cache.Push("tenant-a", oldest))
 		require.True(t, cache.Push("tenant-b", retained))
 
+		cc.mu.coldReturnEpoch = 254 // Exercise expiry across the counter wrap.
 		newcomer, newcomerPeer := newCacheWireBackend(t, plain)
 		for i := range minColdReturnHistory {
 			require.False(t, cache.Push(cacheKey(fmt.Sprintf("probe-%d", i)), newcomer))
 		}
-		cc.reclaimExpired(t.Context())
+		for range coldReturnWindow {
+			cc.reclaimExpired(t.Context())
+		}
 		require.Len(t, cc.mu.coldReturns, minColdReturnHistory)
 		require.False(t, cache.Push("recent-probe", newcomer))
 
