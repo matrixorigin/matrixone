@@ -370,11 +370,12 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			}
 		}
 
-		// All paths that lower a correlated set can mutate its input tree. The
-		// simple UNION proof also establishes when its result is safe to
-		// share. Other shapes are claimed but not reused.
-		ownsSet := ref.Typ != plan.SubqueryRef_SCALAR &&
-			builder.ctxByNode[ref.NodeId].isCorrelated && builder.subtreeContainsSet(ref.NodeId)
+		// Inlining can reference the same subquery more than once. Both
+		// set and window lowering mutate its input, so claim the plan once.
+		subCtx := builder.ctxByNode[ref.NodeId]
+		correlated := ref.Typ != plan.SubqueryRef_SCALAR && subCtx.isCorrelated
+		ownsWindow := correlated && len(subCtx.windows) > 0
+		ownsSet := correlated && builder.subtreeContainsSet(ref.NodeId)
 		allowDeepGate := scope != nil && scope.where && !selective &&
 			(ref.Typ == plan.SubqueryRef_EXISTS || ref.Typ == plan.SubqueryRef_NOT_EXISTS)
 		canReuseSet := false
@@ -399,10 +400,11 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		unmaskedSet := false
 		canEvaluateAllRows := allowDemand || scope != nil && scope.where
 		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
-		if err == nil && ownsSet {
+		if err == nil && (ownsSet || ownsWindow) {
 			var reusable *plan.Expr
 			var resultDemand *plan.Expr
-			if unmaskedSet || canReuseSet {
+			canReuseWindow := ownsWindow && !selective && (ref.Child == nil || repeatableUnionExpr(ref.Child))
+			if unmaskedSet || canReuseSet || canReuseWindow {
 				reusable = expr
 				if !unmaskedSet && selective && builder.hasCorrelatedSet {
 					resultDemand = demand
@@ -849,7 +851,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	// domain or exact common keys before allowing aggregate pull-up.
 	strictSetKeys := groupedExistsSet || !legacyGroupedExists && len(builder.correlatedDerivedSetBoundary) > 0 && builder.hasCorrelatedDerivedSetBoundary(subID)
 	scalarDistinct := subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isDistinct
-	if !legacyGroupedExists && (builder.hasCorrelatedSet || scalarDistinct) && subCtx.isCorrelated && pagination == nil && !hasScalarPagination {
+	if !legacyGroupedExists && (builder.hasCorrelatedSet || scalarDistinct || len(subCtx.windows) > 0) && subCtx.isCorrelated && pagination == nil && !hasScalarPagination {
 		if root, result, ok, decomposeErr := builder.flattenCorrelatedUnionMembership(nodeID, subID, subquery, subCtx, ctx); ok || decomposeErr != nil {
 			if ok && decomposeErr == nil {
 				*unmaskedSet = true
@@ -890,7 +892,7 @@ func (builder *QueryBuilder) flattenSubquery(
 		}
 		var identity *plan.Expr
 		if singleDistinctKey == nil {
-			subID, identity, guardedPartition, commonSetInput, err = builder.partitionCorrelatedSet(nodeID, subID, subquery.Typ, ctx, selective && !totalExistence, demand, strictSetKeys)
+			subID, identity, guardedPartition, commonSetInput, err = builder.partitionCorrelatedInput(nodeID, subID, subquery.Typ, ctx, selective && !totalExistence, demand, strictSetKeys)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -927,10 +929,14 @@ func (builder *QueryBuilder) flattenSubquery(
 			selective, canEvaluateAllRows, false, demand)
 	}
 	if len(preds) == 0 {
-		safeUngrouped := builder.hasCorrelatedSet && subCtx.isCorrelated && subquery.Typ == plan.SubqueryRef_SCALAR &&
-			builder.scalarSetHasSharedAggregateInput(subID)
-		demandUnmet := selective && !guardedPartition && !totalExistence && strictSetKeys
-		subID, preds, err = builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, safeUngrouped, demandUnmet, pagination, byteKeyBoundary, preserveBoundary)
+		options := predicatePullup{
+			empty: rootLimitIsZero,
+			safeUngrouped: builder.hasCorrelatedSet && subCtx.isCorrelated && subquery.Typ == plan.SubqueryRef_SCALAR &&
+				builder.scalarSetHasSharedAggregateInput(subID),
+			demandUnmet: selective && !guardedPartition && !totalExistence && strictSetKeys,
+			pagination:  pagination, byteKeyBoundary: byteKeyBoundary, preserveBoundary: preserveBoundary,
+		}
+		subID, preds, err = builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, options)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1016,9 +1022,10 @@ func (builder *QueryBuilder) flattenSubquery(
 		var rewriteCount bool
 		var groupedMarker *plan.Expr
 
-		// Preserve the legacy COUNT fallback for plan shapes that cannot use the
-		// more precise empty-input projection reconstruction below.
-		if !partitionedSet && len(joinPreds) > 0 && (!hasScalarPagination || len(subCtx.groups) == 0) &&
+		// Only an implicit group produces COUNT = 0 on empty input.
+		// A missing explicit group gives a NULL scalar, even if COUNT
+		// appears in HAVING and the projection is a window result.
+		if !partitionedSet && len(joinPreds) > 0 && len(subCtx.groups) == 0 &&
 			!mayDiscardScalarRow && builder.findAggrCount(subCtx.aggregates) {
 			rewriteCount = true
 		}
@@ -2676,9 +2683,18 @@ func splitTotalCorrelatedConjunctions(predicates []*Expr) []*Expr {
 	return split
 }
 
+// These properties belong to the subquery as a whole and stay fixed while
+// predicates are lifted from its children.
+type predicatePullup struct {
+	empty, safeUngrouped, demandUnmet bool
+	pagination                        *postJoinPagination
+	byteKeyBoundary, preserveBoundary int32
+}
+
 func (builder *QueryBuilder) pullupCorrelatedPredicates(
-	nodeID int32, ctx *BindContext, subqueryType plan.SubqueryRef_Type, isSubqueryRoot, safeUngrouped, demandUnmet bool, pagination *postJoinPagination, byteKeyBoundary, preserveBoundary int32,
+	nodeID int32, ctx *BindContext, subqueryType plan.SubqueryRef_Type, isSubqueryRoot bool, opts predicatePullup,
 ) (int32, []*plan.Expr, error) {
+	pagination := opts.pagination
 	currentID := nodeID
 	node := builder.qry.Nodes[nodeID]
 	_, rowBoundFilter := builder.rowBoundFilters[currentID]
@@ -2719,7 +2735,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 				}
 				// Missing branches can collapse to a single NULL only when all
 				// branches have the same input and become empty together.
-				ungroupedAggregate = ungroupedAggregate || !safeUngrouped
+				ungroupedAggregate = ungroupedAggregate || !opts.safeUngrouped
 			}
 		}
 	}
@@ -2728,7 +2744,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		childIsSubqueryRoot := isSubqueryRoot && len(node.Children) == 1 &&
 			node.Limit == nil && node.Offset == nil &&
 			(node.NodeType == plan.Node_PROJECT || node.NodeType == plan.Node_SORT)
-		node.Children[i], subPreds, err = builder.pullupCorrelatedPredicates(childID, ctx, subqueryType, childIsSubqueryRoot, safeUngrouped, demandUnmet, pagination, byteKeyBoundary, preserveBoundary)
+		node.Children[i], subPreds, err = builder.pullupCorrelatedPredicates(childID, ctx, subqueryType, childIsSubqueryRoot, opts)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -2745,7 +2761,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		}
 	}
 	if isUnion {
-		preds, err = builder.pullupThroughUnion(node, unionPreds, ungroupedAggregate, demandUnmet)
+		preds, err = builder.pullupThroughUnion(node, unionPreds, ungroupedAggregate, opts.demandUnmet)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -2758,6 +2774,17 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	}
 
 	switch node.NodeType {
+	case plan.Node_WINDOW:
+		if len(preds) > 0 && !opts.empty {
+			// Only predicates fixed by an entire partition can cross the
+			// window. Range predicates must already have been evaluated
+			// against the outer parameter domain below it.
+			keys, ok := correlatedWindowKeys(preds)
+			if _, total := windowInputSafety(node); !ok || !total {
+				return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated window without a safe partition")
+			}
+			builder.addWindowPartitionKeys(node, keys, ctx)
+		}
 	case plan.Node_DISTINCT:
 		if _, admitted := builder.correlatedDerivedSetBoundary[currentID]; admitted && len(preds) > 0 {
 			if ctx == nil || len(ctx.aggregates) > 0 || !builder.correlatedSetValuesHaveExactKeys(node) ||
@@ -2772,6 +2799,9 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		}
 
 	case plan.Node_AGG:
+		if len(preds) > 0 && !opts.empty && len(node.GroupBy) == 0 && len(ctx.windows) > 0 {
+			return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated window without the implicit aggregate row")
+		}
 		groupTag := node.BindingTags[0]
 		for _, pred := range preds {
 			builder.pullupThroughAgg(ctx, node, groupTag, pred)
@@ -2817,8 +2847,8 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		if node.NodeType == plan.Node_SORT {
 			nodeID = node.Children[0]
 		}
-	} else if currentID != preserveBoundary && len(preds) > 0 && (node.Limit != nil || node.Offset != nil) {
-		nodeID, err = builder.rewriteCorrelatedPagination(nodeID, node, preds, ctx, subqueryType, isSubqueryRoot, currentID == byteKeyBoundary)
+	} else if currentID != opts.preserveBoundary && len(preds) > 0 && (node.Limit != nil || node.Offset != nil) {
+		nodeID, err = builder.rewriteCorrelatedPagination(nodeID, node, preds, ctx, subqueryType, isSubqueryRoot, currentID == opts.byteKeyBoundary)
 		if err != nil {
 			return 0, nil, err
 		}

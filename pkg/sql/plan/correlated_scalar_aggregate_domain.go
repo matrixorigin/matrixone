@@ -29,7 +29,9 @@ func (builder *QueryBuilder) scalarAggregateNeedsDomain(id int32, selective bool
 	having := false
 	agg := builder.qry.Nodes[id]
 	for agg.NodeType != plan.Node_AGG {
-		if len(agg.Children) != 1 {
+		// A window is not a transparent aggregate wrapper. Its partition
+		// must also include the parameters that define the aggregate input.
+		if agg.NodeType == plan.Node_WINDOW || len(agg.Children) != 1 {
 			return false
 		}
 		having = having || len(agg.FilterList) > 0

@@ -219,11 +219,13 @@ func TestCorrelatedPaginationOuterOnlyPreservesLimit(t *testing.T) {
 	}
 }
 
-func TestCorrelatedPaginationPlacement(t *testing.T) {
+func TestCorrelatedWindowPlacement(t *testing.T) {
 	cases := []struct {
 		name, sql     string
 		rankAfterJoin bool
 	}{
+		{"explicit window with equality", "select n.n_name from tpch.nation n where n.n_nationkey in (select row_number() over(order by r.r_name) from tpch.region r where r.r_regionkey=n.n_regionkey)", false},
+		{"explicit window with range", "select n.n_name from tpch.nation n where n.n_nationkey in (select row_number() over(order by r.r_name) from tpch.region r where r.r_regionkey>n.n_regionkey)", true},
 		{"equality with a different order key", `select n.n_nationkey, (select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey order by r.r_name desc limit 1) from tpch.nation n`, false},
 		{"string equality", `select n.n_nationkey, (select r.r_regionkey from tpch.region r where r.r_name=n.n_name order by r.r_regionkey desc limit 1) from tpch.nation n`, true},
 		{"string equality without outer identity", `select n.n_nationkey, (select r.r_regionkey from tpch.region r where r.r_name=n.n_name order by r.r_regionkey desc limit 1) from (select n_nationkey,n_name from tpch.nation union all select n_nationkey,n_name from tpch.nation) n`, false},
@@ -261,6 +263,13 @@ func TestCorrelatedPaginationPlacement(t *testing.T) {
 				visited[id] = true
 				n := q.Nodes[id]
 				require.Nil(t, n.Limit, "reachable plan must not retain a global subquery LIMIT")
+				if n.NodeType == plan.Node_WINDOW {
+					keys := n.WinSpecList[0].GetW().PartitionBy
+					require.NotEmpty(t, keys)
+					part := q.Nodes[n.Children[0]]
+					require.Equal(t, plan.Node_PARTITION, part.NodeType)
+					require.Len(t, part.OrderBy, len(keys))
+				}
 				if tc.rankAfterJoin && n.NodeType == plan.Node_WINDOW && contains(n.Children[0], plan.Node_JOIN) {
 					found = true
 				}
