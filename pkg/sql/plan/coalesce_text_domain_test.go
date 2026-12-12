@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -134,6 +135,29 @@ func TestCoalesceTextDomainDistributesLeftThroughBlobProjectColumn(t *testing.T)
 	binaryBranch := findConsumer(expr.GetF().Args[2], "left")
 	require.NotNil(t, binaryBranch)
 	require.True(t, isStaticBinaryString(binaryBranch.GetF().Args[0]), binaryBranch.String())
+}
+
+func TestCoalesceTextDomainProjectedBlobSliceHexMetadata(t *testing.T) {
+	const blob = "coalesce(n_name, cast(n_comment as binary))"
+	const scalar = "(select " + blob + " from nation where n_nationkey = 1 limit 1)"
+	for _, slice := range []string{"left(%s, 1)", "right(%s, 1)", "substring(%s, 1, 1)", "substr(%s, 1, 1)", "mid(%s, 1, 1)"} {
+		t.Run(slice, func(t *testing.T) {
+			for _, tc := range []struct {
+				input, from string
+				width       int32
+			}{
+				{scalar, "", 8},
+				{"x", " from (select " + blob + " x from nation) d", 8},
+				{"cast(" + scalar + " as binary(20))", "", 2},
+				{"x", " from (select " + blob + " x from nation limit 3) d", 2},
+			} {
+				sql := "select hex(" + fmt.Sprintf(slice, tc.input) + ")" + tc.from
+				result := rootProjection(t, buildTextDomainPlan(t, sql))[0]
+				require.Equal(t, int32(types.T_varchar), result.Typ.Id, sql)
+				require.Equal(t, tc.width, result.Typ.Width, sql)
+			}
+		})
+	}
 }
 
 func TestCoalesceTextDomainLeavesOtherPlansUnchanged(t *testing.T) {

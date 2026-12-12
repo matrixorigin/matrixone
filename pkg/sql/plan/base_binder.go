@@ -4707,8 +4707,13 @@ func (b *baseBinder) coerceJSONNumericAggregateArg(
 
 func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
 	expr, err := b.bindFuncExprImplByAstExprInner(name, astArgs, depth)
-	if err == nil && name == "coalesce" && b.builder != nil && isMixedDomainCoalesce(expr) {
-		b.builder.mixedDomainCoalesce = true
+	if err == nil && b.builder != nil {
+		switch name {
+		case "coalesce":
+			b.builder.mixedDomainCoalesce = b.builder.mixedDomainCoalesce || isMixedDomainCoalesce(expr)
+		case "hex":
+			b.preserveProjectedTextHexWidth(expr)
+		}
 	}
 	return expr, err
 }

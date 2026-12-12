@@ -19,8 +19,31 @@ select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binar
 2  ¦  E4  𝄀
 3  ¦  null
 select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as text_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 2 limit 1), 1)) as binary_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 3 limit 1), 1)) as null_h;
-➤ text_h[12,2,0]  ¦  binary_h[12,2,0]  ¦  null_h[12,2,0]  𝄀
+➤ text_h[12,8,0]  ¦  binary_h[12,8,0]  ¦  null_h[12,8,0]  𝄀
 E4B8AD  ¦  E4  ¦  null
+create table scalar_blob_slice_hex as select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as h;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'scalar_blob_slice_hex' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select h from scalar_blob_slice_hex;
+➤ h[12,8,0]  𝄀
+E4B8AD
+drop table scalar_blob_slice_hex;
+create table projected_blob_slice_hex as select id, hex(left(x, 1)) as l, hex(right(reverse(x), 1)) as r, hex(substring(x, 1, 1)) as s, hex(substr(x, 1, 1)) as sub, hex(mid(x, 1, 1)) as m, hex(left(cast(x as binary(4)), 1)) as bytes_h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d;
+select column_name, data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_slice_hex' and column_name <> 'id' order by column_name;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+bytes_h  ¦  varchar  ¦  2  𝄀
+l  ¦  varchar  ¦  8  𝄀
+m  ¦  varchar  ¦  8  𝄀
+r  ¦  varchar  ¦  8  𝄀
+s  ¦  varchar  ¦  8  𝄀
+sub  ¦  varchar  ¦  8
+select id, l, r, s, sub, m, bytes_h from projected_blob_slice_hex order by id;
+➤ id[4,32,0]  ¦  l[12,8,0]  ¦  r[12,8,0]  ¦  s[12,8,0]  ¦  sub[12,8,0]  ¦  m[12,8,0]  ¦  bytes_h[12,2,0]  𝄀
+1  ¦  E4B8AD  ¦  E4B8AD  ¦  E4B8AD  ¦  E4B8AD  ¦  E4B8AD  ¦  E4  𝄀
+2  ¦  E4  ¦  E4  ¦  E4  ¦  E4  ¦  E4  ¦  E4  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+drop table projected_blob_slice_hex;
 select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
 ➤ id[4,32,0]  ¦  r[-1,16383,0]  ¦  s[-1,16383,0]  ¦  rev[-1,16383,0]  𝄀
 1  ¦  61  ¦  61  ¦  61E4B8AD  𝄀

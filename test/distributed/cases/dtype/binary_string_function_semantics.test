@@ -19,6 +19,18 @@ select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binar
 -- A scalar LIMIT preserves the selected domain even when the projected result is BLOB.
 select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as text_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 2 limit 1), 1)) as binary_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 3 limit 1), 1)) as null_h;
 
+-- CTAS must preserve the scalar result and its declared capacity.
+create table scalar_blob_slice_hex as select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as h;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'scalar_blob_slice_hex' and column_name = 'h';
+select h from scalar_blob_slice_hex;
+drop table scalar_blob_slice_hex;
+
+-- A transparent projection must keep enough capacity to store the full HEX value.
+create table projected_blob_slice_hex as select id, hex(left(x, 1)) as l, hex(right(reverse(x), 1)) as r, hex(substring(x, 1, 1)) as s, hex(substr(x, 1, 1)) as sub, hex(mid(x, 1, 1)) as m, hex(left(cast(x as binary(4)), 1)) as bytes_h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d;
+select column_name, data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_slice_hex' and column_name <> 'id' order by column_name;
+select id, l, r, s, sub, m, bytes_h from projected_blob_slice_hex order by id;
+drop table projected_blob_slice_hex;
+
 -- Binary UPPER keeps its bytes while the outer consumers use the selected character domain.
 select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
 -- UPPER on a declared text value converts case. Binary LOWER and its aliases preserve it.

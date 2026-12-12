@@ -194,6 +194,76 @@ func exprStructurallyEqual(left, right *Expr) bool {
 	return left != nil && right != nil && left.String() == right.String()
 }
 
+// preserveProjectedTextHexWidth withdraws the byte-only slice bound before
+// an outer expression or CTAS derives its type from HEX. A scalar subquery
+// or transparent projection can hide a mixed COALESCE behind a reference
+// until the later text-domain rewrite.
+func (b *baseBinder) preserveProjectedTextHexWidth(expr *Expr) {
+	args := expr.GetF().GetArgs()
+	if !b.builder.mixedDomainCoalesce || len(args) != 1 || args[0].Typ.Id != int32(types.T_blob) {
+		return
+	}
+	bounded, narrowed := boundedBinaryBlobSliceType(args[0])
+	if !narrowed || bounded.Width == 0 {
+		return
+	}
+	source := args[0].GetF().Args[0]
+	if !b.projectedMixedCoalesce(source) {
+		return
+	}
+	// With a BLOB source the slice bound above comes from the requested
+	// length. On text rows that length counts characters, so ask HEX for
+	// the capacity of that many UTF-8 characters, not that many bytes.
+	textSlice := types.NewWithCharset(types.T_varchar, bounded.Width, 0, types.CharsetUTF8)
+	resolved, ok := function.GetFunctionByNameWithoutError("hex", []types.Type{textSlice})
+	if ok {
+		typ := resolved.GetReturnType()
+		if typ.Oid == types.T_text {
+			// A wide text slice can produce more than a plain TEXT can store.
+			typ.Width = types.MaxLongTextLen
+		}
+		expr.Typ.Id, expr.Typ.Width = int32(typ.Oid), typ.Width
+	}
+}
+
+func (b *baseBinder) projectedMixedCoalesce(source *Expr) bool {
+	// Follow only the value path the rewrite can distribute over. The depth
+	// limit also bounds projection alias chains during CTE rebinding.
+	for depth := 0; source != nil && depth <= 8; depth++ {
+		for next := forwardedArgument(source); next != nil; next = forwardedArgument(source) {
+			source = next
+		}
+		if depth == 0 && b.stringSourceHasDeclarationBoundary(source, nil, nil) {
+			return false
+		}
+		if isMixedDomainCoalesce(source) {
+			return !containsVolatileFunction(source)
+		}
+		var nodeID, pos int32
+		if col := source.GetCol(); col != nil {
+			var ok bool
+			nodeID, ok = b.builder.tag2NodeID[col.RelPos]
+			if !ok {
+				return false
+			}
+			pos = col.ColPos
+		} else if sub := source.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR {
+			nodeID = sub.NodeId
+		} else {
+			return false
+		}
+		if nodeID < 0 || int(nodeID) >= len(b.builder.qry.Nodes) || pos < 0 {
+			return false
+		}
+		node := b.builder.qry.Nodes[nodeID]
+		if node == nil || node.NodeType != plan.Node_PROJECT || int(pos) >= len(node.ProjectList) {
+			return false
+		}
+		source = node.ProjectList[pos]
+	}
+	return false
+}
+
 // textDomainRewriter distributes consumers of mixed-domain COALESCE values.
 // A consumer may reach the COALESCE inside its own expression, or through a
 // column of a Project below it (a derived table or flattened scalar
