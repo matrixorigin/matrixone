@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package isolated
+package sqlintegration
 
 import (
 	"context"
@@ -23,26 +23,29 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestCatalogMetadataFunctions(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(1))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		runCatalogMetadataFunctions(t, cluster)
+	})
+}
+
+func runCatalogMetadataFunctions(t *testing.T, cluster embed.Cluster) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/metadata_functions", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	defer func() { require.NoError(t, db.Close()) }()
 	admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, admin.Close()) })
-	require.NoError(t, waitSystemBootstrap(ctx, admin))
+	defer func() { require.NoError(t, admin.Close()) }()
+	require.NoError(t, testutils.WaitSystemBootstrap(ctx, admin))
+	defer cleanupSQLIntegration(t, cn, "drop database if exists decimal_extrema", "drop database if exists metadata_functions")
 	execSQLRequire(t, ctx, admin, "create database metadata_functions")
 
 	const width = 256
@@ -107,9 +110,7 @@ func TestCatalogMetadataFunctions(t *testing.T) {
 	require.Equal(t, count, i)
 
 	// Regression for issue #33205 on the same fixture: mo_table_col_min/max
-	// must render DECIMAL extrema with the chosen column's declared scale. A
-	// separate database keeps the scenario isolated while this cluster, which
-	// TestCatalogMetadataFunctions already owns, is started once.
+	// must render DECIMAL extrema with the chosen column's declared scale.
 	execSQLRequire(t, ctx, admin, "create database decimal_extrema")
 	const extent = "(a int, d64 decimal(10,3), b int, d128 decimal(19,4), c int, dzero decimal(6,0))"
 	execSQLRequire(t, ctx, db, "create table decimal_extrema.extrema "+extent)
