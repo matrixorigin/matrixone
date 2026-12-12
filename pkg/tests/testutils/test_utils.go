@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -524,7 +525,7 @@ func WaitForSQLConn(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("waiting for SQL handshake after %v: %w", err, ctx.Err())
+			return nil, errutil.Wrapf(ctx.Err(), "waiting for SQL handshake after %v", err)
 		case <-time.After(delay):
 		}
 	}
