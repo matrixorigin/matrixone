@@ -16569,9 +16569,8 @@ yydefault:
 //line mysql_sql.y:3016
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
-				SetNames: true,
-				Name:     strings.ToLower(yyDollar[1].str),
-				Value:    tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
+				Name: strings.ToLower(yyDollar[1].str), SetNames: true,
+				Value: tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -16581,9 +16580,8 @@ yydefault:
 //line mysql_sql.y:3023
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
-				SetNames: true,
-				Name:     strings.ToLower(yyDollar[1].str),
-				Value:    tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
+				Name: strings.ToLower(yyDollar[1].str), SetNames: true,
+				Value: tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -16593,8 +16591,7 @@ yydefault:
 //line mysql_sql.y:3030
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
-				SetNames: true,
-				Name:     strings.ToLower(yyDollar[1].str),
+				Name: strings.ToLower(yyDollar[1].str), SetNames: true,
 				Value:    tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
 				Reserved: tree.NewNumVal(yyDollar[4].str, yyDollar[4].str, false, tree.P_char),
 			}
@@ -16606,9 +16603,8 @@ yydefault:
 //line mysql_sql.y:3038
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
-				SetNames: true,
-				Name:     strings.ToLower(yyDollar[1].str),
-				Value:    &tree.DefaultVal{},
+				Name: strings.ToLower(yyDollar[1].str), SetNames: true,
+				Value: &tree.DefaultVal{},
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -30880,7 +30876,7 @@ yydefault:
 		{
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			str := strings.ToLower(yyDollar[3].str)
-			arg1 := tree.NewNumVal(str, str, false, tree.P_char)
+			arg1 := tree.NewTimeUnitExpr(str)
 			yyLOCAL = &tree.FuncExpr{
 				Func:     tree.FuncName2ResolvableFunctionReference(name),
 				FuncName: tree.NewCStr(yyDollar[1].str, 1),

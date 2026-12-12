@@ -1201,7 +1201,7 @@ func (builder *QueryBuilder) buildODKUInput(
 	}
 
 	projectTag := builder.genNewBindTag()
-	projectList := make([]*plan.Expr, 0, len(incomingProjectList)+1+2*len(keyExprs))
+	projectList := make([]*plan.Expr, 0, len(incomingProjectList)+1+len(tableDef.Cols)+2*len(keyExprs))
 	for i, expr := range incomingProjectList {
 		projectList = append(projectList, &plan.Expr{
 			Typ:  expr.Typ,
@@ -1210,17 +1210,26 @@ func (builder *QueryBuilder) buildODKUInput(
 	}
 	ordinalPos := int32(len(projectList))
 	projectList = append(projectList, DeepCopyExpr(ordinalExpr))
-	keyColumns := make([]int32, len(keyExprs))
-	targetColumns := make([]int32, len(targetExprs))
-	for i := range keyExprs {
-		keyColumns[i] = int32(len(projectList))
-		projectList = append(projectList, keyExprs[i])
-		targetColumns[i] = int32(len(projectList))
-		projectList = append(projectList, targetExprs[i])
-	}
 	oldOffset := int32(len(projectList))
 	for i, col := range tableDef.Cols {
 		projectList = append(projectList, &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: oldTag, ColPos: int32(i)}}})
+	}
+	// Identity keys can refer directly to the incoming or original row.
+	// Computed keys and independent unique probes still need their own slots.
+	keyRef := func(expr *plan.Expr) *plan.Expr {
+		pos := int32(len(projectList))
+		if col := expr.GetCol(); col != nil && col.RelPos == selectTag {
+			pos = col.ColPos
+		} else if col != nil && col.RelPos == oldTag {
+			pos = oldOffset + col.ColPos
+		} else {
+			projectList = append(projectList, expr)
+		}
+		return GetColExpr(expr.Typ, projectTag, pos)
+	}
+	for i, key := range actions.Constraints {
+		key.InputKey = keyRef(keyExprs[i])
+		key.PriorTarget = keyRef(targetExprs[i])
 	}
 	if !singleRow {
 		lastNodeID = builder.appendNode(&plan.Node{NodeType: plan.Node_SORT, Children: []int32{lastNodeID}, OrderBy: []*plan.OrderBySpec{{Expr: DeepCopyExpr(ordinalExpr), Flag: plan.OrderBySpec_ASC | plan.OrderBySpec_INTERNAL}}, SpillMem: builder.sortSpillMem}, bindCtx)
@@ -1242,10 +1251,6 @@ func (builder *QueryBuilder) buildODKUInput(
 	actions.OldColumns = make([]*plan.Expr, len(tableDef.Cols))
 	for i, col := range tableDef.Cols {
 		actions.OldColumns[i] = &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: projectTag, ColPos: oldOffset + int32(i)}}}
-	}
-	for i, key := range actions.Constraints {
-		key.InputKey = &plan.Expr{Typ: keyExprs[i].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: projectTag, ColPos: keyColumns[i]}}}
-		key.PriorTarget = &plan.Expr{Typ: targetExprs[i].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: projectTag, ColPos: targetColumns[i]}}}
 	}
 	return lastNodeID, oldOffset + pkColIdx, nil
 }
@@ -2190,13 +2195,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		if err != nil {
 			return 0, err
 		}
-		// Arbitration owns a fixed output layout. Lock expressions belong to a
-		// separate projection reading the resolved output, never its placeholder.
-		lastNodeID, selectTag, selectNode = builder.appendInsertLockKeyProjection(bindCtx, lastNodeID)
-		for _, e := range odkuSourceExpressions(odkuActions) {
-			c := e.GetCol()
-			c.RelPos = selectTag
-		}
+		// buildODKUInput already projects the complete lock input. Append
+		// any computed lock keys after it, preserving the action positions.
+		selectNode = builder.qry.Nodes[lastNodeID]
+		selectTag = selectNode.BindingTags[0]
 
 		// The update expressions (e.g. VALUES(col)) were bound against the original
 		// select tag; the resolution project re-projects every incoming column at

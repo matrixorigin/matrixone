@@ -41,21 +41,18 @@ type DataOwnership interface {
 }
 
 // DataCacheReservation is implemented by data whose allocation has reserved
-// cache capacity before the data can be retained by the FIFO. Cache insertion
-// commits the reservation; Release handles the uninserted path.
+// cache capacity in Used before the data can be retained by the cache. Cache
+// insertion claims the reservation; Release unreserves the uninserted path.
 type DataCacheReservation interface {
 	Data
-	// CommitCacheReservation runs after FIFO usage is charged, under the
-	// admission accounting guard. It must be bounded, non-blocking, and must
-	// not re-enter the cache or invoke user callbacks.
-	CommitCacheReservation()
-}
-
-// DataCachePendingReservation is DataCacheReservation data that tells whether it still holds
-// a reservation for CommitCacheReservation to commit.
-type DataCachePendingReservation interface {
-	DataCacheReservation
-	CacheReservationPending() bool
+	// CacheReservationBytes returns the bytes still reserved for this data, or 0
+	// once claimed or released. It must be bounded, non-blocking, and must not
+	// re-enter the cache.
+	CacheReservationBytes() int64
+	// ClaimCacheReservation claims the pending reservation for the cache once
+	// and returns the bytes claimed, or 0 if already claimed or released. It
+	// must be bounded, non-blocking, and must not re-enter the cache.
+	ClaimCacheReservation() int64
 }
 
 // DataCacheAdmission identifies data that must not be admitted into a

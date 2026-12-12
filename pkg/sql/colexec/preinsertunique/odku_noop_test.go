@@ -75,20 +75,55 @@ func noopNotNull(t *testing.T, p *process.Process, column int32, typ plan.Type) 
 	}}}
 }
 
-func TestODKUDirectNoopAfterInsertRun(t *testing.T) {
-	arg, proc, child, _ := odkuActionFixture(t, 16<<20)
-	directNoopUpdate(arg.PreInsertCtx.OdkuActions)
-	child.WithBatchs([]*batch.Batch{odkuActionInput(t, proc, [][9]int64{
-		{1, 10, 5, 1},
-		{99, 20, 5, 2, 0, 7, 7, 20, 5},
-	})})
-	require.NoError(t, arg.Prepare(proc))
-	require.GreaterOrEqual(t, arg.ctr.actions.noopOrdinal, int32(0))
-	out, err := arg.Call(proc)
-	require.NoError(t, err)
-	require.NotNil(t, out.Batch)
-	require.Equal(t, 1, out.Batch.RowCount())
-	require.Equal(t, 1, arg.ctr.actionRows.images.RowCount(), "the unchanged owner's image stays in the snapshot")
+func TestODKUDirectRunsPreserveOwnerOrder(t *testing.T) {
+	for _, keys := range []int{1, 2} {
+		t.Run(fmt.Sprintf("keys=%d", keys), func(t *testing.T) {
+			arg, proc, child, _ := odkuActionFixture(t, 16<<20)
+			c := arg.PreInsertCtx.OdkuActions
+			directNoopUpdate(c)
+			c.Constraints = c.Constraints[:keys]
+			input := odkuActionInput(t, proc, [][9]int64{
+				{1, 10, 11, 1},
+				{7, 70, 5, 2, 7, 7, 7, 70, 5}, // Unchanged, no owner yet.
+				{7, 70, 6, 3, 7, 7, 7, 70, 5},
+				{7, 70, 7, 4, 7, 7, 7, 70, 5}, // Revisit the just-claimed original.
+				{2, 20, 20, 5},
+				{3, 30, 30, 6},
+				{2, 20, 21, 7}, // Revisit an insert from a nonzero input offset.
+				{8, 80, 9, 8, 8, 8, 8, 80, 6},
+				{1, 80, 12, 9, 0, 8, 8, 80, 6}, // Earlier insert wins over a snapshot UK.
+				{9, 90, 4, 10, 9, 9, 9, 90, 4}, // Never written.
+			})
+			for _, row := range []int{7, 8} {
+				require.NoError(t, vector.SetFixedAtNoTypeCheck(input.Vecs[9], row, types.Rowid{0: 8}))
+			}
+			require.NoError(t, vector.SetFixedAtNoTypeCheck(input.Vecs[9], 9, types.Rowid{0: 9}))
+			child.WithBatchs([]*batch.Batch{input})
+			arg.CountMatchedNoops = true
+			var published []uint64
+			arg.PublishAffectedRows = func(n uint64) error { published = append(published, n); return nil }
+			require.NoError(t, arg.Prepare(proc))
+			out, err := arg.Call(proc)
+			require.NoError(t, err)
+			require.NotNil(t, out.Batch)
+			require.Equal(t, 5, out.Batch.RowCount())
+			want := [][]int64{{1, 7, 2, 3, 8}, {10, 70, 20, 30, 80}, {12, 7, 21, 30, 9}, {9, 4, 7, 6, 8}}
+			for i, values := range want {
+				require.Equal(t, values, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[i]))
+			}
+			for _, old := range out.Batch.Vecs[4:] {
+				for row := range out.Batch.RowCount() {
+					require.Equal(t, row != 1 && row != 4, old.IsNull(uint64(row)))
+				}
+			}
+			require.Equal(t, int64(5), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[6], 1))
+			require.Equal(t, int64(6), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[6], 4))
+			out, err = arg.Call(proc)
+			require.NoError(t, err)
+			require.Nil(t, out.Batch)
+			require.Equal(t, []uint64{15}, published) // 3 inserts, 5 changes, 2 matched no-ops.
+		})
+	}
 }
 
 func TestODKUFirstSeenUpdatesAndRepeatedTargets(t *testing.T) {
@@ -251,6 +286,7 @@ func TestODKUDirectNoopEligibilityRejectsUnknownShapes(t *testing.T) {
 		"automatic phase":         func(p *plan.OdkuActionCtx) { p.AutoUpdateAssignmentCount = 1 },
 		"generated suffix":        func(p *plan.OdkuActionCtx) { p.ChangeCheckAssignmentCount = 0 },
 		"key assignment":          func(p *plan.OdkuActionCtx) { p.UpdateColumns[0] = 0 },
+		"unchecked assignment":    func(p *plan.OdkuActionCtx) { p.ChangeCheckColumns = nil },
 		"uncovered comparison":    func(p *plan.OdkuActionCtx) { p.ChangeCheckColumns = append(p.ChangeCheckColumns, 1) },
 		"unmapped target":         func(p *plan.OdkuActionCtx) { p.InputColumns[2] = -1 },
 		"duplicate table mapping": func(p *plan.OdkuActionCtx) { p.InputColumns[1] = 0 },
@@ -297,7 +333,7 @@ func stageDirectNoop(t *testing.T, fresh bool, configure ...func(*plan.OdkuActio
 		a.keys.Vecs[i] = source.Vecs[key.InputKey.GetCol().ColPos]
 	}
 	require.NoError(t, arg.initODKUActionRows(proc, a.incoming, a.keys, a.old, c.RowIdColumn, odkuMutableColumns(c)))
-	require.NoError(t, arg.prepareODKUTarget(proc, nil))
+	require.NoError(t, arg.prepareODKUTarget(proc))
 	if !fresh {
 		// Construct an existing owner through the ordinary action path;
 		// the direct proof can leave an unchanged snapshot unregistered.
@@ -307,8 +343,9 @@ func stageDirectNoop(t *testing.T, fresh bool, configure ...func(*plan.OdkuActio
 		a.noopOrdinal = ordinal
 		a.sourceRow = 1
 		a.targetReady = false
-		require.NoError(t, arg.prepareODKUTarget(proc, nil))
+		require.NoError(t, arg.prepareODKUTarget(proc))
 	}
+	require.NoError(t, arg.loadODKUUpdate(proc))
 	return arg, proc, account
 }
 
@@ -350,7 +387,7 @@ func TestODKUDirectNoopPublicationFailureAndCancellation(t *testing.T) {
 					filler, err = proc.Mp().AllocAccounted(int(account.Snapshot().Limit-account.Snapshot().Used), account, mpool.AllocationOwnerMin, preInsertUniqueAllocationSiteRetainedData)
 					require.NoError(t, err)
 				}
-				done, err := arg.tryDirectNoop(proc, a.target)
+				done, err := arg.tryDirectNoop(proc)
 				require.True(t, done)
 				if fresh && terminal == "publication allocation" {
 					require.NoError(t, err, "an unchanged snapshot needs no retained allocation")
@@ -425,7 +462,7 @@ func TestODKUDirectNoopProbeDeclinesBeforeRHS(t *testing.T) {
 			require.Equal(t, int32(3), a.noopOrdinal, "the runtime value proof must make this decision")
 			counter := &countedNoopColumn{ExpressionExecutor: a.assignments[0]}
 			a.assignments[0] = counter
-			done, err := arg.tryDirectNoop(proc, a.target)
+			done, err := arg.tryDirectNoop(proc)
 			require.NoError(t, err)
 			require.False(t, done)
 			require.Zero(t, counter.calls)
@@ -463,7 +500,7 @@ func TestODKUDirectNoopRepeatedAssignmentProbe(t *testing.T) {
 				counters[i] = &countedNoopColumn{ExpressionExecutor: exec}
 				a.assignments[i] = counters[i]
 			}
-			done, err := arg.tryDirectNoop(proc, a.target)
+			done, err := arg.tryDirectNoop(proc)
 			require.NoError(t, err)
 			require.Equal(t, !different, done)
 			if different {

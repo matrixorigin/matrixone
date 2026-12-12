@@ -32,8 +32,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -138,6 +140,248 @@ func TestDeleteSelectiveBackfillKeepsIndexJoinAtScale(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	table := mock.ctxt.tables["single_idx_t"]
+	index := table.Indexes[0]
+	index.Unique = true
+	index.IndexName = "uk_val"
+
+	bounds := [...]int{15_000_000, 25_000_000, 35_000_000, 45_000_000, 55_000_000,
+		65_000_000, 75_000_000, 85_000_000, 95_000_000, 5_000_000}
+	arms := make([]string, 0, len(bounds))
+	for _, upper := range bounds {
+		arms = append(arms, fmt.Sprintf("(val < %d and val > %d)", upper, upper-10))
+	}
+	sql := "select id, val from single_idx_t force index(uk_val) where " + strings.Join(arms, " or ")
+	queryPlan, err := runOneStmt(mock, t, sql)
+	require.NoError(t, err)
+	indexScan := findFirstIndexScanNode(queryPlan)
+	require.NotNil(t, indexScan, "the ten narrow ranges must drive the unique index")
+	require.Equal(t, "uk_val", indexScan.IndexScanInfo.IndexName)
+	require.Len(t, indexScan.FilterList, 1)
+	require.Equal(t, "or", indexScan.FilterList[0].GetF().Func.ObjName)
+	var countRanges func(*planpb.Expr) int
+	countRanges = func(expr *planpb.Expr) int {
+		fn := expr.GetF()
+		require.NotNil(t, fn)
+		if fn.Func.ObjName == "in_range" {
+			return 1
+		}
+		require.Equal(t, "or", fn.Func.ObjName)
+		count := 0
+		for _, arm := range fn.Args {
+			count += countRanges(arm)
+		}
+		return count
+	}
+	require.Equal(t, 10, countRanges(indexScan.FilterList[0]))
+	var originalResidual bool
+	for _, node := range queryPlan.GetQuery().Nodes {
+		if node.NodeType != planpb.Node_TABLE_SCAN || node.IndexScanInfo.IsIndexScan || node.TableDef == nil || node.TableDef.Name != "single_idx_t" {
+			continue
+		}
+		require.Len(t, node.FilterList, 1, "index candidates must not become executable base filters")
+		fn := node.FilterList[0].GetF()
+		originalResidual = fn != nil && fn.Func.ObjName == "or" && len(fn.Args) > 0 &&
+			fn.Args[0].GetF() != nil && fn.Args[0].GetF().Func.ObjName == "and"
+	}
+	require.True(t, originalResidual, "the original SQL comparisons must remain exact residuals")
+
+	mixedPlan, err := runOneStmt(mock, t,
+		"select id from single_idx_t where (val > 9 and val < 20) or (id > 20 and id < 30)")
+	require.NoError(t, err)
+	require.Empty(t, findFirstIndexScanName(mixedPlan),
+		"an OR arm on a different column cannot be served by the val index")
+
+	// Helper to assert no expr tree contains a synthesized in_range function.
+	var containsInRange func(*planpb.Expr) bool
+	containsInRange = func(expr *planpb.Expr) bool {
+		if expr == nil || expr.GetF() == nil {
+			return false
+		}
+		fn := expr.GetF()
+		if fn.Func != nil && fn.Func.ObjName == "in_range" {
+			return true
+		}
+		for _, arg := range fn.Args {
+			if containsInRange(arg) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Equality wins: unselected synthesized or(in_range, ...) must NEVER leak
+	// into the winning index scan's FilterList or base scan's FilterList.
+	eqWinsPlan, err := runOneStmt(mock, t,
+		"select id, val from single_idx_t force index(uk_val) where val = 15 and ((val > 10 and val < 20) or (val > 30 and val < 40))")
+	require.NoError(t, err)
+	eqIdxScan := findFirstIndexScanNode(eqWinsPlan)
+	require.NotNil(t, eqIdxScan)
+	require.Equal(t, "uk_val", eqIdxScan.IndexScanInfo.IndexName)
+	for _, f := range eqIdxScan.FilterList {
+		require.False(t, containsInRange(f), "unselected synthesized in_range must not leak into winning equality index scan")
+	}
+	for _, node := range eqWinsPlan.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_TABLE_SCAN && !node.IndexScanInfo.IsIndexScan {
+			for _, f := range node.FilterList {
+				require.False(t, containsInRange(f), "synthesized in_range must not leak into base scan")
+			}
+		}
+	}
+
+	// IGNORE INDEX prevents index use and leaves no synthesized in_range on base scan.
+	ignorePlan, err := runOneStmt(mock, t,
+		"select id, val from single_idx_t ignore index(uk_val) where (val > 10 and val < 20) or (val > 30 and val < 40)")
+	require.NoError(t, err)
+	require.Empty(t, findFirstIndexScanName(ignorePlan))
+	for _, node := range ignorePlan.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_TABLE_SCAN {
+			for _, f := range node.FilterList {
+				require.False(t, containsInRange(f))
+			}
+		}
+	}
+
+	// Covering index scan on OR ranges: uses or(in_range, ...) as leading filter
+	// and keeps the original OR as residual with Selectivity = 1 (no double-counting).
+	coverPlan, err := runOneStmt(mock, t,
+		"select val from single_idx_t force index(uk_val) where (val >= -100 and val <= -50) or (val > 10 and val < 20)")
+	require.NoError(t, err)
+	coverScan := findFirstIndexScanNode(coverPlan)
+	require.NotNil(t, coverScan)
+	require.Equal(t, "uk_val", coverScan.IndexScanInfo.IndexName)
+	require.Len(t, coverScan.FilterList, 2)
+	require.Equal(t, 2, countRanges(coverScan.FilterList[0]))
+	require.False(t, containsInRange(coverScan.FilterList[1]), "covering residual must be the original SQL OR")
+	require.Equal(t, 1.0, coverScan.FilterList[1].Selectivity, "covering residual must not double-count selectivity")
+
+	// Covering index scan when equality wins: no synthesized in_range in FilterList.
+	coverEqPlan, err := runOneStmt(mock, t,
+		"select val from single_idx_t force index(uk_val) where val = 15 and ((val > 10 and val < 20) or (val > 30 and val < 40))")
+	require.NoError(t, err)
+	coverEqScan := findFirstIndexScanNode(coverEqPlan)
+	require.NotNil(t, coverEqScan)
+	for _, f := range coverEqScan.FilterList {
+		require.False(t, containsInRange(f), "covering equality scan must not receive unselected synthesized in_range")
+	}
+
+	// Out-of-domain / fractional bounds on integer unique column must be rejected
+	// by bound normalization rather than synthesizing an imprecise in_range.
+	nonIntPlan, err := runOneStmt(mock, t,
+		"select id, val from single_idx_t force index(uk_val) where (val > 10.5 and val < 20.5) or (val > 30.5 and val < 40.5)")
+	require.NoError(t, err)
+	for _, node := range nonIntPlan.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_TABLE_SCAN {
+			for _, f := range node.FilterList {
+				require.False(t, containsInRange(f), "fractional bounds must not synthesize integer in_range")
+			}
+		}
+	}
+
+	// Dual-index fixture: UNIQUE KEY uk_val(val) + non-unique KEY sk_val_id(val, id).
+	// Regardless of index slice order, the synthesized OR-range must ONLY match uk_val
+	// and never be picked up by the non-unique sk_val_id (no prefix_in_range).
+	for _, ukFirst := range []bool{true, false} {
+		name := "uk_before_sk"
+		if !ukFirst {
+			name = "sk_before_uk"
+		}
+		t.Run("dual_index_"+name, func(t *testing.T) {
+			dualMock := NewMockOptimizer(true)
+			dualTable := dualMock.ctxt.tables["single_idx_t"]
+			uk := dualTable.Indexes[0]
+			uk.Unique = true
+			uk.IndexName = "uk_val"
+			sk := &planpb.IndexDef{
+				IdxId:          uk.IdxId + "_sk",
+				IndexName:      "sk_val_id",
+				Parts:          []string{"val", catalog.CreateAlias("id")},
+				Unique:         false,
+				IndexTableName: uk.IndexTableName,
+				TableExist:     true,
+				IndexAlgo:      uk.IndexAlgo,
+			}
+			if ukFirst {
+				dualTable.Indexes = []*planpb.IndexDef{uk, sk}
+			} else {
+				dualTable.Indexes = []*planpb.IndexDef{sk, uk}
+			}
+			for _, q := range []string{
+				"select id, val from single_idx_t where (val > 10 and val < 20) or (val > 30 and val < 40)",
+				"select val from single_idx_t where (val > 10 and val < 20) or (val > 30 and val < 40)",
+			} {
+				p, err := runOneStmt(dualMock, t, q)
+				require.NoError(t, err)
+				idxScan := findFirstIndexScanNode(p)
+				require.NotNil(t, idxScan)
+				require.Equal(t, "uk_val", idxScan.IndexScanInfo.IndexName, "synthesized OR-range must bind exclusively to unique index uk_val")
+				require.True(t, idxScan.IndexScanInfo.IsUnique)
+			}
+		})
+	}
+
+	// Covering index scan with real stats: exact SQL OR residual stays in FilterList
+	// for execution, while BlockNum and Cost match a single lookup (not shrunk by 0.2x).
+	t.Run("covering_scan_residual_does_not_double_count_block_cost", func(t *testing.T) {
+		statsMock := NewMockCompilerContext(false)
+		tbl := statsMock.tables["single_idx_t"]
+		uk := tbl.Indexes[0]
+		uk.Unique = true
+		uk.IndexName = "uk_val"
+
+		idxTbl := statsMock.tables[uk.IndexTableName]
+		require.NotNil(t, idxTbl)
+		idxKeyCol := idxTbl.Cols[0].Name
+		idxStats := NewStatsInfo()
+		idxStats.TableCnt = 1_000_000
+		idxStats.BlockNumber = 1000
+		idxStats.DataTypeMap[idxKeyCol] = uint64(types.T_int32)
+		idxStats.MinValMap[idxKeyCol], idxStats.MaxValMap[idxKeyCol] = 0, 1_000_000
+		idxStats.ShuffleRangeMap[idxKeyCol] = &statsinfo.ShuffleRange{Overlap: 0}
+
+		cache := NewStatsCache()
+		cache.Set(idxTbl.TblId, idxStats)
+		compCtx := &zoneMapStatsTestCompilerContext{
+			MockCompilerContext: statsMock,
+			stats:               idxStats,
+			statsCache:          cache,
+		}
+		stmt, err := mysql.ParseOne(compCtx.GetContext(),
+			"select val from single_idx_t force index(uk_val) where (val > 100000 and val < 150000) or (val > 300000 and val < 350000)", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(compCtx, stmt, false)
+		require.NoError(t, err)
+
+		coverScan := findFirstIndexScanNode(p)
+		require.NotNil(t, coverScan)
+		require.Equal(t, "uk_val", coverScan.IndexScanInfo.IndexName)
+		require.Len(t, coverScan.FilterList, 2)
+		require.Equal(t, 2, countRanges(coverScan.FilterList[0]))
+		require.False(t, containsInRange(coverScan.FilterList[1]))
+
+		// Compute baseline stats for a single-filter scan with ONLY FilterList[0].
+		baselineBuilder := NewQueryBuilder(planpb.Query_SELECT, compCtx, false, false)
+		baselineNode := &planpb.Node{
+			NodeType:      planpb.Node_TABLE_SCAN,
+			ObjRef:        coverScan.ObjRef,
+			TableDef:      coverScan.TableDef,
+			IndexScanInfo: coverScan.IndexScanInfo,
+			BindingTags:   coverScan.BindingTags,
+			FilterList:    []*planpb.Expr{DeepCopyExpr(coverScan.FilterList[0])},
+		}
+		baselineStats := calcScanStats(baselineNode, baselineBuilder)
+		require.Equal(t, baselineStats.BlockNum, coverScan.Stats.BlockNum,
+			"covering scan residual must not shrink BlockNum via double counting")
+		require.InDelta(t, baselineStats.Cost, coverScan.Stats.Cost, 1e-6,
+			"covering scan residual must not shrink Cost via double counting")
+		require.InDelta(t, baselineStats.Outcnt, coverScan.Stats.Outcnt, 1e-6,
+			"covering scan residual must not double-count Outcnt")
+	})
 }
 
 func TestIndexOnlyScanGuard_RandomRangesScenario(t *testing.T) {
