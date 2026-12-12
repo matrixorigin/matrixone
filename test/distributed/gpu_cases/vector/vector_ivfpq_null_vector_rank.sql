@@ -58,7 +58,8 @@ select id, l2_distance(v, '[0,0,0,0,0,0,0,0]') as d from docs order by d limit 5
 
 -- An INCLUDE-column filter.
 select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
-select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
+-- post filters after the search and may return a short page.
+select count(*) <= 3 and count(*) = count(case when ok then 1 end) as ok from (select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post') x;
 select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=pre';
 select id from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
 

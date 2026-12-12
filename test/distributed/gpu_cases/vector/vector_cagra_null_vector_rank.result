@@ -99,10 +99,8 @@ select category = 1 and v is not null as ok from docs where category = 1 order b
 1  𝄀
 1  𝄀
 1
-select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
+select count(*) <= 3 and count(*) = count(case when ok then 1 end) as ok from (select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post') x;
 ➤ ok[-6,8,0]  𝄀
-1  𝄀
-1  𝄀
 1
 select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=pre';
 ➤ ok[-6,8,0]  𝄀

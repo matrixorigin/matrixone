@@ -1224,8 +1224,8 @@ Project  𝄀
                     Runtime Filter Probe: t_ft_cagra.id  𝄀
               ->  Vector Index Scan on vi [l2_distance]  𝄀
                     Vector Index: vi, Metric: l2_distance, Candidate Limit: 3
-select (select group_concat(id order by id) from (select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) = (select group_concat(id order by id) from (select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) x) as same_post;
-➤ same_post[-7,1,0]  𝄀
+select count(*) <= 3 and count(y.id) = count(*) as post_in_default from (select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x left join (select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) y on x.id = y.id;
+➤ post_in_default[-6,8,0]  𝄀
 1
 explain select d.id from t_ft_ivfpq d join meta m on m.id = d.id order by l2_distance(d.v,'[0,0,0]') limit 3;
 -- @regex("Vector Index Scan on", true)
@@ -1397,8 +1397,8 @@ Project  𝄀
                     Runtime Filter Probe: t_ft_ivfpq.id  𝄀
               ->  Vector Index Scan on vi [l2_distance]  𝄀
                     Vector Index: vi, Metric: l2_distance, Candidate Limit: 3
-select (select group_concat(id order by id) from (select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) = (select group_concat(id order by id) from (select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) x) as same_post;
-➤ same_post[-7,1,0]  𝄀
+select count(*) <= 3 and count(y.id) = count(*) as post_in_default from (select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x left join (select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) y on x.id = y.id;
+➤ post_in_default[-6,8,0]  𝄀
 1
 drop database hybrid_ft_vec_gpu;
 set experimental_fulltext_index = 0;
