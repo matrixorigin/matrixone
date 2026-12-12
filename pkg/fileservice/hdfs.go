@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base32"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -25,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -106,7 +108,7 @@ func NewHDFS(
 		},
 		User:                         args.User,
 		NamenodeDialFunc:             hdfsDialer(lifetime),
-		DatanodeDialFunc:             httpDialer.DialContext,
+		DatanodeDialFunc:             hdfsDialer(lifetime),
 		KerberosServicePrincipleName: args.KerberosServicePrincipleName,
 		KerberosClient:               kerberosClient,
 	}
@@ -167,9 +169,9 @@ func NewHDFS(
 	return ret, nil
 }
 
-// The SDK uses a background context for NameNode dials and holds its RPC
-// mutex while waiting for a reply. Bind those sockets to the client lifetime
-// so shutdown interrupts both a dial and an in-flight RPC before joining it.
+// The SDK dials both kinds of sockets with a background context. Its Close
+// waits for the NameNode RPC lock and never closes a reader's DataNode socket.
+// Interrupt both before joining the client and any in-flight cache fills.
 func hdfsDialer(lifetime context.Context) func(context.Context, string, string) (net.Conn, error) {
 	return func(_ context.Context, network, address string) (net.Conn, error) {
 		conn, err := httpDialer.DialContext(lifetime, network, address)
@@ -178,19 +180,39 @@ func hdfsDialer(lifetime context.Context) func(context.Context, string, string) 
 		}
 		closeConn := sync.OnceValue(conn.Close)
 		stop := context.AfterFunc(lifetime, func() { _ = closeConn() })
-		return &hdfsConn{Conn: conn, close: func() error {
+		c := &hdfsConn{Conn: conn, close: func() error {
 			stop()
 			return closeConn()
-		}}, nil
+		}}
+		// The SDK can abandon a DataNode connection before handing it to
+		// a block reader. Don't let the lifetime hook pin it until shutdown.
+		c.cleanup = runtime.AddCleanup(c, func(release func() error) { _ = release() }, c.close)
+		return c, nil
 	}
 }
 
 type hdfsConn struct {
 	net.Conn
-	close func() error
+	close   func() error
+	cleanup runtime.Cleanup
 }
 
-func (c *hdfsConn) Close() error { return c.close() }
+func (c *hdfsConn) Close() error {
+	c.cleanup.Stop()
+	return c.close()
+}
+
+func (c *hdfsConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	runtime.KeepAlive(c)
+	return n, err
+}
+
+func (c *hdfsConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	runtime.KeepAlive(c)
+	return n, err
+}
 
 var _ ObjectStorage = new(HDFS)
 
@@ -386,10 +408,21 @@ func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (io
 		}
 		return nil, err
 	}
-	return &readCloser{r: reader, closeFunc: sync.OnceValue(func() error {
-		defer release()
-		return reader.Close()
-	})}, nil
+	return &readCloser{
+		r: readerFunc(func(p []byte) (int, error) {
+			n, err := reader.Read(p)
+			// Cancellation interrupts an active DataNode read by closing
+			// its socket. Preserve the query error just as we do for Open.
+			if err != nil && ctx.Err() != nil && errors.Is(err, net.ErrClosed) {
+				return n, ctx.Err()
+			}
+			return n, err
+		}),
+		closeFunc: sync.OnceValue(func() error {
+			defer release()
+			return reader.Close()
+		}),
+	}, nil
 }
 
 func (h *HDFS) read(ctx context.Context, client *hdfs.Client, key string, min, max *int64) (r io.ReadCloser, err error) {
