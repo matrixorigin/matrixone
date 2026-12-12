@@ -2348,10 +2348,17 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			aliasDemand[alias.ref] = colRefCnt[alias.ref] > 0
 		}
 
+		// Ordinary consumers retain effectful aggregates. EXISTS discards
+		// result-only slots, but a reference introduced by pull-up still wins.
+		needsAgg := func(i int) bool {
+			ref := [2]int32{aggregateTag, int32(i)}
+			return colRefCnt[ref] > 0 ||
+				(!builder.discardedExistenceAggs[ref] && !exprCanRemoveProject(node.AggList[i]))
+		}
 		neededAggCount := int32(0)
 		firstNeededAgg := int32(-1)
-		for i, expr := range node.AggList {
-			if colRefCnt[[2]int32{aggregateTag, int32(i)}] > 0 || !exprCanRemoveProject(expr) {
+		for i := range node.AggList {
+			if needsAgg(i) {
 				neededAggCount++
 				if firstNeededAgg < 0 {
 					firstNeededAgg = int32(i)
@@ -2380,9 +2387,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			newPos := int32(0)
 			for i := range node.AggList {
-				globalRef := [2]int32{aggregateTag, int32(i)}
-				if colRefCnt[globalRef] == 0 && exprCanRemoveProject(node.AggList[i]) &&
-					!(keepCarrier && int32(i) == firstNeededAgg) {
+				if !needsAgg(i) && !(keepCarrier && int32(i) == firstNeededAgg) {
 					continue
 				}
 				aggPos[i] = newPos

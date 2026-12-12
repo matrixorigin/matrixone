@@ -107,7 +107,7 @@ func (builder *QueryBuilder) flattenOuterJoinConditionSubqueries(
 
 	case *plan.Expr_Sub:
 		side := builder.outerJoinSubqueryInputSide(exprImpl.Sub, leftTags, rightTags)
-		if side&JoinSideOuter != 0 || side&JoinSideBoth == JoinSideBoth || builder.subqueryNeedsDependent(exprImpl.Sub.NodeId) {
+		if side&JoinSideOuter != 0 || side&JoinSideBoth == JoinSideBoth || builder.subqueryNeedsDependent(exprImpl.Sub) {
 			bound, bindErr := builder.bindDependentJoinCondition(expr)
 			return leftID, rightID, bound, bindErr
 		}
@@ -612,13 +612,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	if id, expr, handled, err := builder.tryDeepExistential(nodeID, subquery, ctx, consumer); handled {
 		return id, expr, err
 	}
-	// The existing deep-correlation proof owns its complete domain. The range
-	// admission only supplements otherwise legacy, one-level relations.
-	dependent := builder.subqueryNeedsDependent(subquery.NodeId)
+	// Preserve the deep-correlation proof. Check other aggregate crossings
+	// on the original relation before pull-up can change its groups.
+	dependent := builder.subqueryNeedsDependent(subquery)
 	if dependent {
 		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
 	} else {
-		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded)
+		dependent = builder.existentialAggregateNeedsDependent(subquery) ||
+			builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded)
 	}
 	rootZeroDependent := builder.scalarRootZeroNeedsDependent(subquery)
 	if rootZeroDependent {
@@ -4581,6 +4582,12 @@ func correlatedWindowIdentityKey(expr *plan.Expr) (*plan.Expr, bool) {
 	return nil, false
 }
 
+// An unpaginated unary PROJECT or SORT is transparent to root pagination.
+func isTransparentSubqueryRoot(node *plan.Node) bool {
+	return len(node.Children) == 1 && node.Limit == nil && node.Offset == nil &&
+		(node.NodeType == plan.Node_PROJECT || node.NodeType == plan.Node_SORT)
+}
+
 func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	nodeID int32,
 	ctx *BindContext,
@@ -4594,10 +4601,8 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	var err error
 
 	var subPreds []*plan.Expr
+	childIsSubqueryRoot := isSubqueryRoot && isTransparentSubqueryRoot(node)
 	for i, childID := range node.Children {
-		childIsSubqueryRoot := isSubqueryRoot && len(node.Children) == 1 &&
-			node.Limit == nil && node.Offset == nil &&
-			(node.NodeType == plan.Node_PROJECT || node.NodeType == plan.Node_SORT)
 		node.Children[i], subPreds, err = builder.pullupCorrelatedPredicates(
 			childID, ctx, subqueryType, childIsSubqueryRoot, crossedAggregate)
 		if err != nil {
@@ -5038,33 +5043,69 @@ func collectCorrelatedPaginationPartitionKeys(expr *plan.Expr, keys *[]*plan.Exp
 		return true
 	}
 
-	// The inner key must define the same equality domain as the correlation.
-	// Mixed JSON/numeric comparisons do not: distinct JSON numbers can both
-	// match one FLOAT32 peer after rounding, but form separate raw JSON groups.
-	if fn != nil && fn.Func != nil &&
-		(fn.Func.ObjName == "=" || fn.Func.ObjName == "<=>") && len(fn.Args) == 2 &&
-		!isJSONNumericComparisonArgs(fn.Args) {
-		leftCorr := hasCorrCol(fn.Args[0])
-		rightCorr := hasCorrCol(fn.Args[1])
-		if leftCorr != rightCorr {
-			outerExpr := fn.Args[0]
-			innerExpr := fn.Args[1]
-			if rightCorr {
-				outerExpr, innerExpr = innerExpr, outerExpr
-			}
-			if exprHasColRef(outerExpr) || !allCorrColsAtDepthOne(outerExpr) {
-				return false
-			}
-			if exprHasColRef(innerExpr) {
-				*keys = append(*keys, DeepCopyExpr(innerExpr))
-			}
-			return true
+	// A single caller value must select at most one partition of the bound
+	// inner key. Ordinary coercions already appear as casts in the operands.
+	// Mixed comparisons left by the binder can collapse distinct keys, e.g.
+	// nonzero JSON numbers compared with TRUE or DATETIME values compared
+	// at the TIMESTAMP operand's fractional precision.
+	inner, outer := correlatedPaginationEqualityOperands(fn)
+	if inner != nil && sameCorrelationPartitionDomain(inner.Typ, outer.Typ) {
+		if exprHasColRef(outer) || !allCorrColsAtDepthOne(outer) {
+			return false
 		}
+		if keys != nil && exprHasColRef(inner) {
+			*keys = append(*keys, DeepCopyExpr(inner))
+		}
+		return true
 	}
 
 	// A predicate depending only on outer columns does not change which inner
 	// rows belong to an equality partition; the eventual join still applies it.
 	return !exprHasColRef(expr) && allCorrColsAtDepthOne(expr)
+}
+
+func hasMixedCorrelationPartitionEquality(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	if fn != nil && fn.Func != nil && fn.Func.ObjName == "and" {
+		for _, arg := range fn.Args {
+			if hasMixedCorrelationPartitionEquality(arg) {
+				return true
+			}
+		}
+		return false
+	}
+	inner, outer := correlatedPaginationEqualityOperands(fn)
+	return inner != nil && !sameCorrelationPartitionDomain(inner.Typ, outer.Typ) &&
+		exprHasColRef(inner) && !exprHasColRef(outer) && allCorrColsAtDepthOne(outer)
+}
+
+// correlatedPaginationEqualityOperands identifies an equality with exactly one
+// correlated operand. Callers check its scope and bound comparison domain.
+func correlatedPaginationEqualityOperands(fn *plan.Function) (inner, outer *plan.Expr) {
+	if fn == nil || fn.Func == nil || (fn.Func.ObjName != "=" && fn.Func.ObjName != "<=>") || len(fn.Args) != 2 {
+		return nil, nil
+	}
+	left, right := fn.Args[0], fn.Args[1]
+	leftCorr, rightCorr := hasCorrCol(left), hasCorrCol(right)
+	if leftCorr == rightCorr {
+		return nil, nil
+	}
+	if leftCorr {
+		return right, left
+	}
+	return left, right
+}
+
+func sameCorrelationPartitionDomain(left, right plan.Type) bool {
+	if left.Id != right.Id {
+		return false
+	}
+	// A Unicode comparison uses the first operand's collation. Both keys
+	// must have that same identity to use it for grouping and partitioning.
+	if types.IsUnicodeCollation(uint8(left.Charset)) || types.IsUnicodeCollation(uint8(right.Charset)) {
+		return left.Charset == right.Charset && left.CollationVersion == right.CollationVersion
+	}
+	return true
 }
 
 func exprHasColRef(expr *plan.Expr) bool {

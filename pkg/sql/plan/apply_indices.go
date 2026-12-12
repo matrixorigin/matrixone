@@ -486,12 +486,13 @@ func fullTextOrderExprIsPure(expr *plan.Expr) bool {
 		}
 		// Python handlers have no purity declaration. The wrapper's registry
 		// flags do not prove that a handler cannot observe evaluation order.
-		functionID, _ := function.DecodeOverloadID(e.F.Func.Obj)
+		overloadID := e.F.Func.Obj & function.DistinctMask
+		functionID, _ := function.DecodeOverloadID(overloadID)
 		if functionID == function.PYTHON_UDF {
 			return false
 		}
-		overload, ok := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
-		if !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
+		overload, ok := function.GetFunctionByIdWithoutError(overloadID)
+		if !ok || overload.IsAgg() || overload.CannotFold() || overload.IsRealTimeRelated() {
 			return false
 		}
 		for _, arg := range e.F.Args {
@@ -1257,16 +1258,17 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 	}
 
 	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Sub:
+	case *plan.Expr_Sub, *plan.Expr_Dependent:
 		return true
 	case *plan.Expr_F:
 		if exprImpl.F == nil || exprImpl.F.Func == nil {
 			return true
 		}
-		overload, ok := function.GetFunctionByIdWithoutError(exprImpl.F.Func.Obj)
+		overloadID := exprImpl.F.Func.Obj & function.DistinctMask
+		overload, ok := function.GetFunctionByIdWithoutError(overloadID)
 		stablePolicy := false
 		if ok && allowCandidateAccessIntegerPolicy && isTemporalIntegerPolicyCast(expr) {
-			unstable, known := function.GetFunctionValueUnstableByID(exprImpl.F.Func.Obj)
+			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
 			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics() && !overload.IsRealTimeRelated()
 		}
 		if !ok || (overload.CannotFold() && !stablePolicy) || function.IsTemporalTextDiagnosticCall(expr) {
@@ -1283,6 +1285,26 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 		}
 		for _, item := range exprImpl.List.List {
 			if containsVolatileFunctionImpl(item, allowCandidateAccessIntegerPolicy) {
+				return true
+			}
+		}
+	case *plan.Expr_W:
+		window := exprImpl.W
+		if window == nil || containsVolatileFunctionImpl(window.WindowFunc, allowCandidateAccessIntegerPolicy) {
+			return true
+		}
+		for _, expr := range window.PartitionBy {
+			if containsVolatileFunctionImpl(expr, allowCandidateAccessIntegerPolicy) {
+				return true
+			}
+		}
+		for _, orderBy := range window.OrderBy {
+			if containsVolatileFunctionImpl(orderBy.GetExpr(), allowCandidateAccessIntegerPolicy) {
+				return true
+			}
+		}
+		for _, bound := range []*plan.FrameBound{window.GetFrame().GetStart(), window.GetFrame().GetEnd()} {
+			if value := bound.GetVal(); value != nil && containsVolatileFunctionImpl(value, allowCandidateAccessIntegerPolicy) {
 				return true
 			}
 		}
@@ -4491,8 +4513,9 @@ func literalStringINIsTotal(expr *plan.Expr, node *plan.Node) bool {
 	if types.T(expr.Typ.Id) != types.T_bool || fn == nil || fn.Func == nil || fn.Func.ObjName != "in" || len(fn.Args) != 2 {
 		return false
 	}
-	id, _ := function.DecodeOverloadID(fn.Func.Obj)
-	overload, ok := function.GetFunctionByIdWithoutError(fn.Func.Obj)
+	overloadID := fn.Func.Obj & function.DistinctMask
+	id, _ := function.DecodeOverloadID(overloadID)
+	overload, ok := function.GetFunctionByIdWithoutError(overloadID)
 	if id != function.IN || !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
 		return false
 	}

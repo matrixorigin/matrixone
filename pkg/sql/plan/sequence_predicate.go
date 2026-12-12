@@ -36,7 +36,7 @@ func ContainsSequenceFunction(expr *planpb.Expr) bool {
 		if fn == nil || fn.Func == nil {
 			return nil
 		}
-		fid, _ := function.DecodeOverloadID(fn.Func.Obj)
+		fid, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
 		switch fid {
 		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL:
 			found = true
@@ -54,7 +54,7 @@ func QueryContainsSequenceFunction(qry *planpb.Query) bool {
 	if qry == nil {
 		return false
 	}
-	if containsSequenceExpressions(qry.Params...) {
+	if anyExecutionExpr(ContainsSequenceFunction, qry.Params...) {
 		return true
 	}
 
@@ -110,109 +110,93 @@ func QueryContainsSequenceFunction(qry *planpb.Query) bool {
 	return false
 }
 
-func containsSequenceExpressions(exprs ...*planpb.Expr) bool {
+func anyExecutionExpr(match func(*planpb.Expr) bool, exprs ...*planpb.Expr) bool {
 	for _, expr := range exprs {
-		if ContainsSequenceFunction(expr) {
+		if expr != nil && match(expr) {
 			return true
 		}
 	}
 	return false
 }
 
-func containsSequenceOrderBy(specs []*planpb.OrderBySpec) bool {
-	for _, spec := range specs {
-		if spec != nil && ContainsSequenceFunction(spec.Expr) {
-			return true
-		}
-	}
-	return false
-}
-
-// containsSequenceNodeExpressions enumerates expression fields consumed by
-// physical operators.  TableDef, InsertCtx.TableDef, UpdateCtx.TableDef,
-// DeleteCtx.TableDef, and vector-index hidden table definitions are schema
-// metadata; their defaults/generated expressions are not evaluated by a
-// scan. INSERT/UPDATE planners copy any evaluated default/generated expression
-// into ProjectList/OnUpdateExprs (or one of the explicit execution fields
-// below), so excluding metadata here does not hide a side effect.
 func containsSequenceNodeExpressions(node *planpb.Node) bool {
+	return nodeHasExecutionExpr(node, ContainsSequenceFunction)
+}
+
+// nodeHasExecutionExpr visits expression fields consumed by physical operators.
+// Table definitions store schema defaults and generated expressions. A scan
+// reads their stored values; writers place the expressions they evaluate in
+// the executable fields below.
+func nodeHasExecutionExpr(node *planpb.Node, match func(*planpb.Expr) bool) bool {
 	if node == nil {
 		return false
 	}
-	if containsSequenceExpressions(node.ProjectList...) ||
-		containsSequenceExpressions(node.OnList...) ||
-		containsSequenceExpressions(node.FilterList...) ||
-		containsSequenceExpressions(node.GroupBy...) ||
-		containsSequenceExpressions(node.AggList...) ||
-		containsSequenceExpressions(node.WinSpecList...) ||
-		containsSequenceExpressions(node.TblFuncExprList...) ||
-		containsSequenceExpressions(node.BlockFilterList...) ||
-		containsSequenceExpressions(node.FillVal...) ||
-		containsSequenceExpressions(node.OnUpdateExprs...) ||
-		containsSequenceExpressions(node.TimeWindowPartitionBy...) ||
-		containsSequenceExpressions(node.PhysicalEqualityKeyList...) {
-		return true
+	for _, list := range [][]*planpb.Expr{
+		node.ProjectList,
+		node.OnList,
+		node.FilterList,
+		node.GroupBy,
+		node.AggList,
+		node.WinSpecList,
+		node.TblFuncExprList,
+		node.BlockFilterList,
+		node.FillVal,
+		node.OnUpdateExprs,
+		node.TimeWindowPartitionBy,
+		node.PhysicalEqualityKeyList,
+		node.DedupKeyExprs,
+	} {
+		if anyExecutionExpr(match, list...) {
+			return true
+		}
 	}
-	if containsSequenceExpressions(node.Limit, node.Offset, node.Interval, node.Sliding,
+	if anyExecutionExpr(match, node.Limit, node.Offset, node.Interval, node.Sliding,
 		node.Timestamp, node.WEnd, node.GapFillStart, node.GapFillEnd) {
 		return true
 	}
-	if containsSequenceOrderBy(node.OrderBy) {
+	matchOrderBy := func(specs []*planpb.OrderBySpec) bool {
+		for _, spec := range specs {
+			if anyExecutionExpr(match, spec.GetExpr()) {
+				return true
+			}
+		}
+		return false
+	}
+	if matchOrderBy(node.OrderBy) {
 		return true
 	}
 	if rowset := node.RowsetData; rowset != nil {
 		for _, col := range rowset.Cols {
-			if col == nil {
-				continue
-			}
-			for _, value := range col.Data {
-				if value != nil && ContainsSequenceFunction(value.Expr) {
+			for _, cell := range col.GetData() {
+				if anyExecutionExpr(match, cell.GetExpr()) {
 					return true
 				}
 			}
 		}
 	}
 	if reader := node.IndexReaderParam; reader != nil {
-		if ContainsSequenceFunction(reader.Limit) || containsSequenceOrderBy(reader.OrderBy) {
-			return true
-		}
-		if dist := reader.DistRange; dist != nil &&
-			(ContainsSequenceFunction(dist.LowerBound) || ContainsSequenceFunction(dist.UpperBound)) {
+		if anyExecutionExpr(match, reader.Limit, distRangeLowerBound(reader.DistRange),
+			distRangeUpperBound(reader.DistRange)) || matchOrderBy(reader.OrderBy) {
 			return true
 		}
 	}
 	for _, target := range node.LockTargets {
-		if target != nil && ContainsSequenceFunction(target.LockRows) {
+		if anyExecutionExpr(match, target.GetLockRows()) {
 			return true
 		}
 	}
-	for _, spec := range node.RuntimeFilterProbeList {
-		if spec != nil && (ContainsSequenceFunction(spec.Expr) || ContainsSequenceFunction(spec.BuildExpr)) {
-			return true
+	for _, list := range [][]*planpb.RuntimeFilterSpec{node.RuntimeFilterProbeList, node.RuntimeFilterBuildList} {
+		for _, spec := range list {
+			if anyExecutionExpr(match, spec.GetExpr(), spec.GetBuildExpr()) {
+				return true
+			}
 		}
 	}
-	for _, spec := range node.RuntimeFilterBuildList {
-		if spec != nil && (ContainsSequenceFunction(spec.Expr) || ContainsSequenceFunction(spec.BuildExpr)) {
-			return true
-		}
-	}
-	if dedup := node.DedupJoinCtx; dedup != nil && containsSequenceExpressions(dedup.UpdateColExprList...) {
+	if dedup := node.DedupJoinCtx; dedup != nil && anyExecutionExpr(match, dedup.UpdateColExprList...) {
 		return true
 	}
-	if pre := node.PreInsertCtx; pre != nil &&
-		containsSequenceExpressions(pre.CompPkeyExpr, pre.ClusterByExpr) {
+	if pre := node.PreInsertCtx; pre != nil && anyExecutionExpr(match, pre.CompPkeyExpr, pre.ClusterByExpr) {
 		return true
 	}
-	if scan := node.IndexSearchScan; scan != nil {
-		if ContainsSequenceFunction(scan.QueryPayload) ||
-			ContainsSequenceFunction(scan.CandidateLimit) ||
-			containsSequenceExpressions(scan.PreFilters...) || containsSequenceExpressions(scan.AlgoExprs...) {
-			return true
-		}
-		if dist := scan.DistanceRange; dist != nil &&
-			(ContainsSequenceFunction(dist.LowerBound) || ContainsSequenceFunction(dist.UpperBound)) {
-			return true
-		}
-	}
-	return false
+	return anyExecutionExpr(match, IndexSearchScanExprs(node.IndexSearchScan)...)
 }
