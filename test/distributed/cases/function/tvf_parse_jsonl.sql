@@ -101,4 +101,14 @@ $$, 's') t;
 select * from parse_jsonl_file('$resources/load_data/jsonline_array.jl') t;
 select * from parse_jsonl_file('$resources/load_data/jsonline_array.jl.gz') t;
 select * from parse_jsonl_file('$resources/load_data/jsonline_array.jl.bz2') t;
+-- #34453: a NULL source is empty, including before the first valid APPLY row.
+select count(*) from parse_jsonl_data(NULL, 'i') j;
+select count(*) from parse_jsonl_file(CAST(NULL AS VARCHAR)) j;
+select n.result, j.col0 from generate_series(1, 5) n
+cross apply parse_jsonl_data(case when n.result % 2 = 1 then CAST(NULL AS VARCHAR) else '[7]' end, 'i') j
+order by n.result;
+select n.result, count(*) as source_rows from generate_series(1, 5) n
+cross apply parse_jsonl_file(case when n.result % 2 = 1 then CAST(NULL AS VARCHAR) else '$resources/load_data/jsonline_array.jl' end) j
+group by n.result order by n.result;
+
 set time_zone = @tvf_parse_jsonl_saved_tz;
