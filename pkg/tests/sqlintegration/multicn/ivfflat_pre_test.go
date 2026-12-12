@@ -43,6 +43,125 @@ func TestIvfflatPreSingleRoundAcrossCNs(t *testing.T) {
 	})
 }
 
+func TestIvfflatDefaultAutoPostFirst(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		exec := func(statement string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+		read := func(statement string, columns int) [][]string {
+			t.Helper()
+			rows, err := conn.QueryContext(ctx, statement)
+			require.NoError(t, err, statement)
+			defer rows.Close()
+			var result [][]string
+			for rows.Next() {
+				row := make([]string, columns)
+				values := make([]any, columns)
+				for i := range row {
+					values[i] = &row[i]
+				}
+				require.NoError(t, rows.Scan(values...))
+				result = append(result, row)
+			}
+			require.NoError(t, rows.Err())
+			return result
+		}
+
+		exec("create database ivf_default_auto")
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			_, err := conn.ExecContext(cleanup, "drop database ivf_default_auto")
+			assert.NoError(t, err)
+		}()
+		exec("use ivf_default_auto")
+		exec("set experimental_ivf_index=1")
+		exec("set probe_limit=1")
+		exec("set enable_vector_auto_mode_by_default=1")
+		exec("create table docs(id varchar(16) primary key, label varchar(16), v vecf32(2), key idx_label(label))")
+		exec(`insert into docs
+			select cast(result as varchar(16)), if(result<=4096,'near','far'),
+			       cast(concat('[', if(result<=4096,0,10)+result/10000,',0]') as vecf32(2))
+			from generate_series(1,8192,1) g`)
+		exec("create index idx using ivfflat on docs(v) lists=2 op_type 'vector_l2_ops'")
+		exec("insert into docs values ('null-vector','near',null)")
+
+		previous := plan.GetForceScanOnMultiCN()
+		plan.SetForceScanOnMultiCN(true)
+		defer plan.SetForceScanOnMultiCN(previous)
+
+		const query = `with ranked as (
+			select id, label, l2_distance(v, '[0,0]') as distance from docs where v is not null
+		)
+		select id, label, distance from ranked
+		where (%s) and distance<20
+		order by distance limit 4`
+		near := fmt.Sprintf(query, "locate('near',label)>0")
+		far := fmt.Sprintf(query, "locate('far',label)>0")
+		partial := fmt.Sprintf(query, "locate('far',label)>0 or id='1'")
+		for _, tc := range []struct {
+			sql string
+			ids []string
+		}{
+			{near, []string{"1", "2", "3", "4"}},
+			{far, []string{"4097", "4098", "4099", "4100"}},
+			{partial, []string{"1", "4097", "4098", "4099"}},
+		} {
+			require.Contains(t, fmt.Sprint(read("explain analyze "+tc.sql, 1)), "Adaptive Top")
+			rows := read(tc.sql, 3)
+			require.Len(t, rows, len(tc.ids))
+			for i, row := range rows {
+				require.Equal(t, tc.ids[i], row[0])
+				id, err := strconv.Atoi(row[0])
+				require.NoError(t, err)
+				label, distance := "near", float64(id)/10000
+				if id > 4096 {
+					label, distance = "far", distance+10
+				}
+				require.Equal(t, label, row[1])
+				gotDistance, err := strconv.ParseFloat(row[2], 64)
+				require.NoError(t, err)
+				require.InDelta(t, distance, gotDistance, 0.00001)
+			}
+		}
+		page := read(far+" offset 1", 3)
+		require.Len(t, page, 4)
+		require.Equal(t, "4098", page[0][0])
+		require.Equal(t, "4101", page[3][0])
+		require.Empty(t, read(fmt.Sprintf(query, "locate('missing',label)>0"), 3))
+		require.Empty(t, read(strings.Replace(far, "distance<20", "distance<1", 1), 3))
+		exec("prepare lookup from \"select id, label from docs where locate(?, label)>0 order by l2_distance(v,'[0,0]') limit 4\"")
+		defer exec("deallocate prepare lookup")
+		for _, label := range []string{"far", "near", "far"} {
+			exec("set @label = '" + label + "'")
+			rows := read("execute lookup using @label", 2)
+			require.Len(t, rows, 4)
+			for _, row := range rows {
+				require.Equal(t, label, row[1])
+				require.NotEqual(t, "null-vector", row[0])
+			}
+		}
+
+		// The first probe has too few qualifying rows for either page.
+		exec("set enable_vector_auto_mode_by_default=0")
+		require.Empty(t, read(far, 3))
+		require.Len(t, read(partial, 3), 1)
+	})
+}
+
 func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)

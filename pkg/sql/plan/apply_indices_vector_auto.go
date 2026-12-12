@@ -74,8 +74,9 @@ func (builder *QueryBuilder) adaptiveVectorReplaySafe(root int32) bool {
 	return safe(root)
 }
 
-func (builder *QueryBuilder) adaptiveVectorTopSupported(nodeID int32, vecCtx *vectorSortContext) bool {
-	return vecCtx != nil && vecCtx.projNode != nil && len(vecCtx.projNode.ProjectList) == 1 &&
+func (builder *QueryBuilder) adaptiveVectorTopSupported(nodeID int32, vecCtx *vectorSortContext, multiColumn bool) bool {
+	return vecCtx != nil && vecCtx.projNode != nil && len(vecCtx.projNode.ProjectList) > 0 &&
+		(multiColumn || len(vecCtx.projNode.ProjectList) == 1) &&
 		!vecCtx.hasMembership && vecCtx.providerNodeID < 0 &&
 		builder.adaptiveVectorReplaySafe(nodeID)
 }
@@ -84,13 +85,13 @@ func (builder *QueryBuilder) adaptiveVectorTopSupported(nodeID int32, vecCtx *ve
 // rebuilds the copy annotated "post"; pre, when set, the copy annotated "pre". Each
 // returns the root of its rewritten copy.
 type adaptiveVectorBranches struct {
-	post func(root int32, vecCtx *vectorSortContext, idxColMap map[[2]int32]*plan.Expr) (int32, error)
-	pre  func(root int32, vecCtx *vectorSortContext, idxColMap map[[2]int32]*plan.Expr) (int32, error)
+	post      func(root int32, vecCtx *vectorSortContext, idxColMap map[[2]int32]*plan.Expr) (int32, error)
+	pre       func(root int32, vecCtx *vectorSortContext, idxColMap map[[2]int32]*plan.Expr) (int32, error)
+	iterative func(root int32, vecCtx *vectorSortContext, idxColMap map[[2]int32]*plan.Expr) (int32, error)
 }
 
-// buildAdaptiveVectorTop replaces the vector top-k region at nodeID with ADAPTIVE_TOP
-// over its post, pre and force copies. Without branches.pre it builds [post, force]
-// where a full post page wins.
+// buildAdaptiveVectorTop tries post, optionally pre, and finally force or
+// the supplied iterative search. Only a complete page wins before the last branch.
 func (builder *QueryBuilder) buildAdaptiveVectorTop(
 	nodeID int32,
 	vecCtx *vectorSortContext,
@@ -102,7 +103,7 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 	// membership/provider dependency. A SORT alone has no output schema before
 	// remapping; copying its empty ProjectList cannot define candidate layouts.
 	// Keep unsupported regions intact and exact, before cloning or rewriting tags.
-	if !builder.adaptiveVectorTopSupported(nodeID, vecCtx) {
+	if !builder.adaptiveVectorTopSupported(nodeID, vecCtx, branches.iterative != nil) {
 		builder.forceAdaptiveVectorRegion(vecCtx)
 		return nodeID, nil
 	}
@@ -111,7 +112,7 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 	if withPre {
 		preRoot = builder.copyNode(ctx, nodeID)
 	}
-	forceRoot := builder.copyNode(ctx, nodeID)
+	finalRoot := builder.copyNode(ctx, nodeID)
 
 	setVectorMode := func(root int32, mode string) {
 		visited := make(map[int32]struct{})
@@ -154,7 +155,21 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 		return nodeID, err
 	}
 
-	setVectorMode(forceRoot, "force")
+	if branches.iterative != nil {
+		setVectorMode(finalRoot, "iterative")
+		finalCtx := contextFor(finalRoot)
+		if finalCtx == nil {
+			return nodeID, moerr.NewInternalErrorNoCtx("cannot rebuild adaptive iterative vector context")
+		}
+		finalMap := make(map[[2]int32]*plan.Expr)
+		finalRoot, err = branches.iterative(finalRoot, finalCtx, finalMap)
+		if err != nil {
+			return nodeID, err
+		}
+		builder.replaceColumnsInSubtree(finalRoot, finalMap)
+	} else {
+		setVectorMode(finalRoot, "force")
+	}
 	if withPre {
 		setVectorMode(preRoot, "pre")
 		preCtx := contextFor(preRoot)
@@ -179,14 +194,14 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 	postNode := builder.qry.Nodes[postRoot]
 	adaptive := &plan.Node{
 		NodeType:    plan.Node_ADAPTIVE_TOP,
-		Children:    []int32{postRoot, forceRoot},
+		Children:    []int32{postRoot, finalRoot},
 		Limit:       DeepCopyExpr(resultLimit),
 		ProjectList: DeepCopyExprList(postNode.ProjectList),
 		BindingTags: append([]int32(nil), postNode.BindingTags...),
 		Stats:       DeepCopyStats(postNode.Stats),
 	}
 	if withPre {
-		adaptive.Children = []int32{postRoot, preRoot, forceRoot}
+		adaptive.Children = []int32{postRoot, preRoot, finalRoot}
 	}
 	if adaptive.Stats != nil && resultLimit.GetLit() != nil {
 		limit := resultLimit.GetLit().GetU64Val()

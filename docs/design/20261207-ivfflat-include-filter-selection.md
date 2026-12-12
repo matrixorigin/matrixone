@@ -53,7 +53,9 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
   the round's row limit of passing rows, so the round scores more candidates than it returns.
 - 2026-12-08: `pre` and `iterative` search the selection too, keeping their meaning: `pre` searches
   its `probe` lists once, without extending them; `iterative` extends each round's lists. With a
-  filter, `auto` runs the index search over the selection or the exact search, never `post`.
+  covered filter, `auto` runs the index search over the selection or the exact search, never `post`.
+  For implicit AUTO without INCLUDE, see the guarded substring probe in
+  [filtered vector search](20261012-filtered-vector-search.md).
 - 2026-12-08 (review): `pre` keeps the selection although it uses no count. On 1M entries with a
   filter on an INCLUDE column, `pre` took 3.3, 4.0 and 5.3 ms at 1%, 10% and 50% with the
   selection and 10.3, 10.8 and 11.4 ms reading its `nprobe` lists, decoding the same vector

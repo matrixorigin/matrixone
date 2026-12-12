@@ -16,6 +16,7 @@ package plan
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 
@@ -597,9 +598,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	orderExpr := vecCtx.orderExpr
 	limit := vecCtx.limit
 
-	// An auto query runs one search, selected here from its filter and selectivity.
+	// Choose AUTO's search from its filter and selectivity.
 	autoQuery := builder.ivfAutoRequested(vecCtx)
 	autoDecideExact := false
+	postFirst := false
 	if autoQuery {
 		autoIncludeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
 		if err != nil {
@@ -615,6 +617,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			builder.forceAdaptiveVectorRegion(vecCtx)
 			return nodeID, nil
 		case "iterative":
+			postFirst = !autoDecideExact && len(autoIncludeColumns) == 0 &&
+				builder.ivfAutoPostFirstSupported(nodeID, vecCtx)
 			builder.setVectorRankMode(vecCtx, "iterative")
 		}
 		// post, for a query without a filter, keeps the auto mode;
@@ -658,6 +662,24 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			}
 			return nodeID, nil
 		}
+	}
+
+	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
+	if err != nil {
+		return nodeID, err
+	}
+	if postFirst && !asyncIndex && !ivfCtx.lossyEntries {
+		// Both branches start with the original predicates, before distance
+		// range extraction compacts the scan's filter list.
+		refs := maps.Clone(colRefCnt)
+		return builder.buildAdaptiveVectorTop(nodeID, vecCtx, idxColMap, adaptiveVectorBranches{
+			post: func(root int32, v *vectorSortContext, remap map[[2]int32]*plan.Expr) (int32, error) {
+				return builder.applyIndicesForSortUsingIvfflat(root, v, multiTableIndex, colRefCnt, remap)
+			},
+			iterative: func(root int32, v *vectorSortContext, remap map[[2]int32]*plan.Expr) (int32, error) {
+				return builder.applyIndicesForSortUsingIvfflat(root, v, multiTableIndex, refs, remap)
+			},
+		})
 	}
 
 	// Lossy entries can round or clip distinct source distances to the same
@@ -705,10 +727,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			continue
 		}
 		remainingFilters = append(remainingFilters, expr)
-	}
-	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
-	if err != nil {
-		return nodeID, err
 	}
 	usePreFilter := ivfCtx.pushdownEnabled
 	if !asyncIndex {
@@ -1033,6 +1051,54 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	remap := vectorRemapForChildProject(childNode, orderExpr, orderByScore[0].Expr, scanRemap)
 	return builder.spliceVectorRewrite(vecCtx, nodeID, sortByID, remap, idxColMap), nil
+}
+
+// ivfAutoPostFirstSupported limits adaptive replay to a single, projected Top-K
+// on a base table, outside joins, set operations and other Top-K regions.
+func (builder *QueryBuilder) ivfAutoPostFirstSupported(nodeID int32, v *vectorSortContext) bool {
+	// At most 245 keys with FilteredPostModeLimit's current multipliers,
+	// including any offset. Don't speculate for unbound or large pages.
+	if k := v.limit.GetLit().GetU64Val(); k == 0 || k > 100 {
+		return false
+	}
+	if v.rankOption != nil || len(builder.qry.Steps) != 1 ||
+		!builder.adaptiveVectorTopSupported(nodeID, v, true) || v.projNode.NodeId != nodeID ||
+		v.scanNode.NodeType != plan.Node_TABLE_SCAN {
+		return false
+	}
+	for id := builder.qry.Steps[0]; id != nodeID; {
+		ancestor := builder.qry.Nodes[id]
+		if ancestor.NodeType != plan.Node_PROJECT || len(ancestor.Children) != 1 {
+			return false
+		}
+		id = ancestor.Children[0]
+	}
+	// Only target uncovered substring scans. Hybrid fulltext has its own
+	// membership producer and must not be evaluated as a row filter.
+	found := false
+	for _, filter := range v.scanNode.FilterList {
+		if exprContainsFullTextMatch(filter) {
+			return false
+		}
+		found = found || hasSubstringSearch(filter)
+	}
+	return found
+}
+
+func hasSubstringSearch(expr *plan.Expr) bool {
+	f := expr.GetF()
+	if f == nil {
+		return false
+	}
+	if f.Func.GetObjName() == "locate" {
+		return true
+	}
+	for _, arg := range f.Args {
+		if hasSubstringSearch(arg) {
+			return true
+		}
+	}
+	return false
 }
 
 // ivfIterativeMode reports whether mode selects the widening pre-filter search.

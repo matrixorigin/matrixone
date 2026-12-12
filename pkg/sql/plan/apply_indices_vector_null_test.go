@@ -205,8 +205,35 @@ func TestUnrankedVectorQueryNullVectors(t *testing.T) {
 	}
 }
 
-// Implicit auto runs one search: the index search, whose entries hold no NULL vector, or
-// the exact sort, whose scans reject NULL vectors.
+func TestIvfImplicitAutoSubstringLookup(t *testing.T) {
+	const base = "select id, category from vnull where locate('1',cast(category as varchar(20))) > 0"
+	const order = " order by l2_distance(v,'[0,0]') limit "
+	vars := map[string]any{"enable_vector_auto_mode_by_default": int8(1)}
+	q := nullVectorPlanWith(t, base+order+"30", true, vars)
+	top := findNodeOfType(q, plan.Node_ADAPTIVE_TOP)
+	require.NotNil(t, top)
+	require.Len(t, top.Children, 2)
+	require.Nil(t, findReachableSemiJoin(q, top.Children[0]))
+	require.NotNil(t, findReachableSemiJoin(q, top.Children[1]))
+	for i, child := range top.Children {
+		search := findNodeUnder(q, child, plan.Node_INDEX_SEARCH_SCAN)
+		require.NotNil(t, search)
+		require.Equal(t, i == 1, testIvfScanOptions(t, search.IndexSearchScan).Iterative)
+	}
+	for _, sql := range []string{
+		base + order + "101",
+		base + order + "30 offset 99",
+		base + " and rand() < 0.5" + order + "30",
+		base + order + "30 by rank with option 'mode=auto'",
+		base + order + "30 by rank with option 'mode=pre'",
+		base + order + "30 by rank with option 'mode=post'",
+		"select id from vnull where category=1" + order + "30",
+	} {
+		other := nullVectorPlanWith(t, sql, true, vars)
+		require.Nil(t, findNodeOfType(other, plan.Node_ADAPTIVE_TOP), sql)
+	}
+}
+
 func TestUnrankedImplicitAutoRejectsNullVectorsInExactBranch(t *testing.T) {
 	query := nullVectorPlanWith(t, `select id from vnull where category = 1
 		order by l2_distance(v,'[0,0]') limit 2`, true, map[string]any{"enable_vector_auto_mode_by_default": int8(1)})
