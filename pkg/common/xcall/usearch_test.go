@@ -15,6 +15,7 @@
 package xcall
 
 import (
+	"errors"
 	"testing"
 	"unsafe"
 
@@ -66,4 +67,26 @@ func TestUsearchSearchLayoutMismatch(t *testing.T) {
 	rc := callC(sdk.loaded.Load().usearchSearch, Ptr(&s), Int(unsafe.Sizeof(s)+8), Arg{}, Arg{}, Arg{})
 	require.NotZero(t, int32(rc))
 	require.Equal(t, uint64(7), s.found)
+}
+
+func TestReady(t *testing.T) {
+	mustLoad(t)
+	require.NoError(t, Ready())
+	withFuncs(t, func(f *sdkFuncs) { f.usearchSearch = 0 }, func() {
+		require.ErrorContains(t, Ready(), "has no XCUsearch_FilteredSearch")
+	})
+
+	saved := sdk.loaded.Load()
+	sdk.loaded.Store(nil)
+	sdk.mu.Lock()
+	savedErr := sdk.err
+	sdk.err = errors.New("no such file")
+	sdk.mu.Unlock()
+	defer func() {
+		sdk.mu.Lock()
+		sdk.err = savedErr
+		sdk.mu.Unlock()
+		sdk.loaded.Store(saved)
+	}()
+	require.ErrorContains(t, Ready(), "xcall sdk not loaded: no such file")
 }

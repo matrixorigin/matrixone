@@ -96,7 +96,6 @@ native_common_environment_hash() {
         printf 'USEARCH_CMAKE_FLAG=%s\n' "${USEARCH_CMAKE_FLAG-}"
         printf 'SIMSIMD_TARGET=%s\n' "${SIMSIMD_TARGET-}"
         printf 'JEMALLOC_CONFIGURE_FLAGS=%s\n' "${JEMALLOC_CONFIGURE_FLAGS-}"
-        printf 'MUSL=%s\n' "${MUSL-}"
         printf 'SDKROOT=%s\n' "${SDKROOT-}"
         printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "${MACOSX_DEPLOYMENT_TARGET-}"
         printf 'UNAME_S=%s\n' "${UNAME_S-}"

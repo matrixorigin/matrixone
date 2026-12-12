@@ -33,6 +33,10 @@ type UsearchSearch struct {
 	err        uintptr // usearch's message, 0 on success
 }
 
+func errNoUsearchSearch() error {
+	return moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch")
+}
+
 // UsearchFilteredSearch runs s in the SDK: usearch searches s.Index for the
 // len(keys) nearest keys to query, and tests every candidate against the
 // membership in C. It returns how many keys it found; keys and distances
@@ -54,7 +58,7 @@ func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64
 		}
 	}
 	if f.usearchSearch == 0 {
-		return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch")
+		return 0, errNoUsearchSearch()
 	}
 	s.Count = uint64(len(keys))
 	s.found, s.err = 0, 0

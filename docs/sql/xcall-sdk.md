@@ -283,10 +283,13 @@ null bitmap it returns a clean copy. It adds no field to `Vector`.
   then `xcall_sdk.so` on the dynamic loader's search path, where the images install it
   (`/usr/local/lib`).
 - Loaded once per process in mo-service startup, before services start.
-- If the SDK is missing or fails to load (including a failed handshake), startup logs a
-  warning and continues; an XCall function then fails when a query runs it with
-  "xcall sdk not loaded: <reason>". This keeps embedded-cluster tests working without the
-  library.
+- If the SDK is missing or fails to load (including a failed handshake), or lacks
+  `XCUsearch_FilteredSearch`, mo-service refuses to start ("xcall sdk not loaded:
+  <reason>", or "the loaded SDK has no XCUsearch_FilteredSearch"): filtered HNSW search
+  runs in the SDK. A process that does not go through
+  mo-service startup (an embedded cluster, a test) loads the SDK on first use and logs a
+  warning if it cannot; an XCall function or a filtered search then fails with the same
+  error.
 - No environment variable is read.
 
 ### Builtins over XCall

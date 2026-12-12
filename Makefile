@@ -68,18 +68,6 @@ GO_MODULE_MODE := -mod=readonly
 GO_MODULE=$(shell go list $(GO_MODULE_MODE) -m)
 PROTO_VENDOR_DIR := $(ROOT_DIR)/.proto-vendor
 
-# check the MUSL_TARGET from https://musl.cc
-# make MUSL_TARGET=aarch64-linux musl to cross make the aarch64 linux executable
-ifeq ($(MUSL_TARGET),)
-	MUSL_TARGET=$(UNAME_M)-$(UNAME_S)
-	#MUSL_TARGET=x86_64-linux
-endif
-MUSL_NAME=$(MUSL_TARGET)-musl-cross
-MUSL_DIR=$(ROOT_DIR)/$(MUSL_NAME)
-MUSL_TAR=$(MUSL_NAME).tgz
-MUSL_CC=$(MUSL_DIR)/bin/$(MUSL_TARGET)-musl-gcc
-MUSL_CXX=$(MUSL_DIR)/bin/$(MUSL_TARGET)-musl-g++
-
 # cross compilation has been disabled for now
 ifneq ($(GOARCH)$(TARGET_ARCH)$(GOOS)$(TARGET_OS),)
 $(error cross compilation has been disabled)
@@ -105,7 +93,6 @@ help:
 	@echo "  make build-typecheck    - Build with typecheck enabled (enables type checking)"
 	@echo "  make build TYPECHECK=1  - Build with typecheck enabled (alternative)"
 	@echo "  make debug              - Build with race detector and debug symbols"
-	@echo "  make musl               - Build static binary with musl"
 	@echo "  make mo-tool            - Build mo-tool utility"
 	@echo "  make clean              - Clean build artifacts"
 	@echo ""
@@ -499,36 +486,6 @@ endif
 	$(info [Build binary with prebuilt native libraries])
 	$(MO_SERVICE_BUILD)
 	$(SIRIUS_PACKAGE)
-
-# https://wiki.musl-libc.org/getting-started.html
-# https://musl.cc/
-.PHONY: musl-install
-musl-install:
-ifeq ("$(UNAME_S)","linux")
- ifeq ("$(wildcard $(MUSL_CC))","")
-	@rm -rf /tmp/$(MUSL_TAR)
-	@echo "https://musl.cc/${MUSL_TAR}"
-	@curl -SfL "https://musl.cc/$(MUSL_TAR)" -o /tmp/$(MUSL_TAR)
-	@tar -zxf /tmp/$(MUSL_TAR) -C $(ROOT_DIR)
- endif
-endif
-
-.PHONY: musl-cgo
-musl-cgo: musl-install
-	@(cd $(ROOT_DIR)/cgo; CC=$(MUSL_CC) ${MAKE} ${CGO_DEBUG_OPT})
-
-
-musl-thirdparties: musl-install
-	@(cd $(ROOT_DIR)/thirdparties; MUSL=ON CC=$(MUSL_CC) CXX=$(MUSL_CXX) ${MAKE} ${CGO_DEBUG_OPT})
-	
-.PHONY: musl
-musl: override CGO_OPTS += CC=$(MUSL_CC)
-musl: override GOLDFLAGS:=-ldflags="$(MO_GO_FUNCTION_ALIGNMENT_FLAG) --linkmode 'external' --extldflags '-static -L$(THIRDPARTIES_INSTALL_DIR)/lib -lstdc++ -Wl,-rpath,\$${ORIGIN}/lib' $(VERSION_INFO)"
-musl: override TAGS := -tags musl
-musl: musl-install musl-cgo config musl-thirdparties jieba-dict
-musl:
-	$(info [Build binary(musl)])
-	$(GOEXPERIMENT_OPT) $(CGO_OPTS) $(GO) build $(GO_MODULE_MODE) $(TAGS) $(RACE_OPT) $(GOLDFLAGS) $(DEBUG_OPT) $(GOBUILD_OPT) -o $(BIN_NAME) ./cmd/mo-service
 
 # build mo-tool
 .PHONY: mo-tool
@@ -1547,8 +1504,6 @@ clean:
 	rm -f $(BIN_NAME)
 	rm -rf $(ROOT_DIR)/vendor
 	rm -rf "$(PROTO_VENDOR_DIR)"
-	rm -rf $(MUSL_DIR)
-	rm -rf /tmp/$(MUSL_TAR)
 	$(MAKE) -C cgo clean
 	$(MAKE) -C thirdparties clean
 	rm -rf $(ROOT_DIR)/lib

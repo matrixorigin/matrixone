@@ -351,7 +351,7 @@ func loadAtStartup(cfg Config) {
 	}
 	err := errors.Join(errs...)
 	setLoadError(err)
-	logutil.Warn("xcall: SDK not loaded, XCall functions will fail", zap.Error(err))
+	logutil.Warn("xcall: SDK not loaded", zap.Error(err))
 }
 
 func setLoadError(err error) {
@@ -446,6 +446,22 @@ func checkABI(info *abiInfo) error {
 // Loaded reports whether the SDK is loaded.
 func Loaded() bool {
 	return sdk.loaded.Load() != nil
+}
+
+// Ready reports why a server cannot run on the SDK as loaded: it is not
+// loaded, or it lacks the usearch filtered search that HNSW queries need.
+// mo-service checks it after LoadAtStartup and refuses to start on an error.
+func Ready() error {
+	f := sdk.loaded.Load()
+	if f == nil {
+		sdk.mu.Lock()
+		defer sdk.mu.Unlock()
+		return notLoaded()
+	}
+	if f.usearchSearch == 0 {
+		return errNoUsearchSearch()
+	}
+	return nil
 }
 
 // Runtimes reports the RuntimeXxx bits the loaded SDK was built with.

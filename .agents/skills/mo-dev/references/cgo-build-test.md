@@ -180,7 +180,7 @@ go test -mod=readonly -ldflags="-extldflags '-fopenmp -Wl,-rpath,$(pwd)/thirdpar
 | `fatal error: 'xxhash.h' file not found` | `CGO_CFLAGS` | Compiler cannot find thirdparties headers |
 | `Undefined symbols: _usearch_hardware_acceleration_*` (macOS) or `undefined symbol:` (Linux) | `CGO_LDFLAGS` | usearch module's `#cgo LDFLAGS` found old `libusearch_c` |
 | `cannot find -lmocuvs` (GPU) | `MO_CL_CUDA=1 make cgo` not run | `cgo/cuvs/libmocuvs.so` is not built |
-| `xcall sdk not loaded` from a vector search | loader path | The process found no `xcall_sdk.so`: build it with `make cgo`, use the wrapper, or set `[xcall] sdk-path` |
+| `xcall sdk not loaded` from a vector search, or mo-service refusing to start | loader path | The process found no `xcall_sdk.so`: build it with `make cgo`, use the wrapper, or set `[xcall] sdk-path` |
 | Loader searches `go-build.../lib` | Test used packaged-binary relative rpath | Temporary executable resolves relative to its own directory |
 | `dyld: Library not loaded` / `error while loading shared libraries` | Runtime path/rpath | Runtime cannot find a dynamic library; inspect every dependency |
 | Inconsistent vendoring | Module mode/vendor metadata | Do not regenerate vendor or silently switch modes as a side effect of testing; use `GOWORK=off -mod=readonly` and report the mismatch |
