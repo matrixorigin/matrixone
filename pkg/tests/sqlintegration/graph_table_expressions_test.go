@@ -98,6 +98,11 @@ func TestGraphTableScalarExpressions(t *testing.T) {
 			columnNames(bankGraph("(a)-[t is transfer]->(b)", items)))
 
 		runGraphOracleCases(t, ctx, conn, []graphOracleCase{
+			{"time units in predicates and projections",
+				bankGraph("(a where timestampdiff(day, date '2024-02-28', date '2024-03-01') = a.id)",
+					"extract(year from date '2024-02-28') as yr, date_add(date '2024-02-28', interval a.id day) as d"),
+				"select 2024, date_add(date '2024-02-28', interval id day) from acct where id = 2",
+				nil, []string{"2024|2024-03-01"}},
 			{"functions, IN and BETWEEN in element predicates",
 				bankGraph("(a is account where upper(a.name) in ('A', 'D'))-[t is transfer where t.amount between 15 and 45]->(b)",
 					"concat(a.name, '>', b.name) as hop, t.amount * 2 + 1 as x, cast(t.amount as char) as s"),
@@ -186,6 +191,23 @@ func TestGraphTableSubqueries(t *testing.T) {
 		defer done()
 
 		runGraphOracleCases(t, ctx, conn, []graphOracleCase{
+			{"an implicit derived column shadows the outer id",
+				"select o.id, (select sum(n) from graph_table(bank match (a) columns ((select id from (select a.id) t) as n)) g) from acct o where o.id <= 2",
+				"select o.id, (select sum(id) from acct) from acct o where o.id <= 2",
+				nil, []string{"1|21", "2|21"}},
+			{"a set operation orders by the implicit name of a correlated property",
+				bankGraph("(a where a.id <= 2)", "(select a.id union all select 0 order by id desc limit 1) as hi"),
+				"select id from acct where id <= 2",
+				nil, []string{"1", "2"}},
+			{"a derived column keeps its implicit expression heading",
+				bankGraph("(a where a.id <= 2)", "(select f.`a.id + 1` from (select a.id + 1) f) as n"),
+				"select id + 1 from acct where id <= 2",
+				nil, []string{"2", "3"}},
+			{"an outer column has the same name as the generated placeholder",
+				"select f.graph_match, (select count(*) from graph_table(bank match (a) where (select graph_match) = 2 columns (1 as dummy)) g) " +
+					"from (select id as graph_match from acct where id <= 2) f",
+				"select f.id, (select count(*) from acct where f.id = 2) from acct f where f.id <= 2",
+				nil, []string{"1|0", "2|6"}},
 			{"uncorrelated IN in the graph predicate",
 				bankGraph("(a)-[t is transfer]->(b) where b.name in (select name from acct where id <= 2)", "t.amount"),
 				"select t.amount " + bankJoin + " where b.name in (select name from acct where id <= 2)",
@@ -284,6 +306,10 @@ func TestGraphTableExpressionRejections(t *testing.T) {
 			// An unqualified name in a subquery belongs to the subquery; it must
 			// not bind to the value the branches project for a.name.
 			{bankGraph("(a)-[t is transfer]->(b) where exists (select 1 from xfer x where a_name = 'A')", "a.name"), "a_name"},
+			{bankGraph("(a)", "(select graph_match) as x"), "graph_match"},
+			{bankGraph("(a)", "(select sum(n) from graph_table(bank match (b) columns ((select graph_match) as n)) i) as x"), "graph_match"},
+			{bankGraph("(a)", "a.id, (select `a.id`) as x"), "a.id"},
+			{bankGraph("(a)", "matchnum() as m, (select `matchnum()`) as x"), "matchnum()"},
 		} {
 			err := graphQueryError(ctx, conn, tc.query)
 			require.Error(t, err, tc.query)

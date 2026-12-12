@@ -148,7 +148,7 @@ var (
 		"CAST(m.property_name AS varchar(64)) AS `DTD_IDENTIFIER` " +
 		"FROM __mo_visible_tables g CROSS APPLY " + propertyGraphFunction + "(g.reldatabase, g.rel_createsql) m " +
 		"LEFT JOIN information_schema.`COLUMNS` c ON c.TABLE_SCHEMA = g.reldatabase " +
-		"AND c.TABLE_NAME = m.table_name AND c.COLUMN_NAME = m.column_name " +
+		"AND c.TABLE_NAME = m.table_name AND lower(c.COLUMN_NAME) = m.column_name " +
 		"WHERE g.relkind = '" + propertyGraphKind + "' AND m.row_kind = 'PROPERTY'"
 
 	// 15.14 PG_PROPERTY_GRAPH_PRIVILEGES. A graph's grants are the table

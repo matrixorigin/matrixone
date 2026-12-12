@@ -90,6 +90,9 @@ func bindPropertyGraphLookup(compiler CompilerContext, database string, decl *tr
 			return nil, moerr.NewNotSupportedf(ctx, "graph element %s requires an explicit LABEL", d.Alias)
 		}
 		alias := string(d.Alias)
+		if err := validateIdentifier(ctx, alias); err != nil {
+			return nil, err
+		}
 		if aliases[alias] {
 			return nil, moerr.NewInvalidInputf(ctx, "duplicate graph element alias %s", alias)
 		}
@@ -216,6 +219,9 @@ func bindGraphElementTable(compiler CompilerContext, database string, d *tree.Gr
 // bindLabel binds one label declaration and returns its property-to-column map.
 func (t *GraphElementTable) bindLabel(ctx context.Context, label tree.GraphLabelDeclaration) (map[string]string, error) {
 	name := string(label.Name)
+	if err := validateIdentifier(ctx, name); err != nil {
+		return nil, err
+	}
 	if _, exists := t.labels[name]; exists {
 		return nil, moerr.NewInvalidInputf(ctx, "duplicate graph label %s on %s", name, t.alias)
 	}

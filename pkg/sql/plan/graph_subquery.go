@@ -102,15 +102,30 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 			}
 		}
 	}
+	_, replacingSlots := r.values.(graphSlotValues)
 	for i := range c.Exprs {
-		if _, star := c.Exprs[i].Expr.(tree.UnqualifiedStar); star {
+		item := &c.Exprs[i]
+		if isGraphStar(item.Expr) {
 			continue
 		}
-		rewritten, err := r.expr(c.Exprs[i].Expr)
+		// A derived table or UNION exposes this heading to its consumers.
+		// Save it before rewriting in place, so SELECT a.id still exports id
+		// even when it becomes a reference to the slot named "a.id".
+		implicit := replacingSlots && (item.As == nil || item.As.Empty())
+		var heading string
+		if implicit {
+			heading, _ = implicitSelectHeading(item.Expr)
+		}
+		rewritten, err := r.expr(item.Expr)
 		if err != nil {
 			return err
 		}
-		c.Exprs[i].Expr = rewritten
+		item.Expr = rewritten
+		if implicit {
+			if after, _ := implicitSelectHeading(rewritten); after != heading {
+				item.As = tree.NewCStr(heading, 1)
+			}
+		}
 	}
 	for _, w := range []*tree.Where{c.Where, c.Having} {
 		if w == nil {
