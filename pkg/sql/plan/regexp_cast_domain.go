@@ -129,6 +129,9 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 			}
 		}
 	}
+	if name == "least" || name == "greatest" {
+		return regexpExtremumDeclaredStringType(typ, parameters)
+	}
 	if indexes := controlFlowValueIndexes(name, len(fn.Args)); len(indexes) > 0 {
 		binary, varchar, unbounded := false, false, false
 		var maxBytes uint64
@@ -310,6 +313,44 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 		}
 	}
 	return typ
+}
+
+// An extremum's declaration includes every argument. Use the resolved domain
+// and retain a known character width even if a later BINARY cast would require
+// BLOB: an intervening slice may reduce that width.
+func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) types.Type {
+	binary := types.StaticStringDomain(typ) == types.StringDomainBinary
+	fixedBinary := typ.Oid == types.T_binary
+	var width uint64
+	known := true
+	for _, parameter := range parameters {
+		if parameter.Oid == types.T_any {
+			continue
+		}
+		// Short CHAR/VARCHAR columns can use a physical RUNE representation.
+		parameter = parameter.DeclaredType()
+		var bound uint64
+		if binary {
+			fixedBinary = fixedBinary && parameter.Oid == types.T_binary
+			bound, known = function.StringResultByteBound(parameter)
+		} else {
+			bound, known = regexpDeclaredCharacterBound(parameter)
+		}
+		if !known {
+			break
+		}
+		width = max(width, bound)
+	}
+	if binary {
+		if fixedBinary && known && width <= uint64(types.MaxBinaryLen) {
+			return types.NewWithCharset(types.T_binary, int32(width), 0, types.CharsetBinary)
+		}
+		return regexpBinaryTypeForBound(width, known)
+	}
+	if known && width <= uint64(types.MaxVarcharLen) {
+		return types.NewWithCharset(types.T_varchar, int32(width), 0, typ.Charset)
+	}
+	return types.NewWithCharset(types.T_text, 0, 0, typ.Charset)
 }
 
 // regexpBareNull ignores only alignment casts, never explicit typed NULLs.

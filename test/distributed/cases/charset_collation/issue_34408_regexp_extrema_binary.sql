@@ -1,0 +1,37 @@
+-- Finite extrema are rejected with a text pattern after an omitted-length BINARY cast.
+SELECT REGEXP_LIKE(CAST(GREATEST('abc','x') AS BINARY),'a') AS v;
+SELECT REGEXP_LIKE(CAST(LEAST('abc','x') AS BINARY),'a') AS v;
+SELECT CAST(GREATEST('abc','x') AS BINARY) REGEXP 'a' AS v;
+SELECT CAST(LEAST('abc','x') AS BINARY) NOT REGEXP 'a' AS v;
+SELECT REGEXP_INSTR(CAST(GREATEST('abc','x') AS BINARY),'a') AS v;
+SELECT REGEXP_SUBSTR(CAST(LEAST('abc','x') AS BINARY),'a') AS v;
+SELECT REGEXP_REPLACE(CAST(GREATEST('abc','x') AS BINARY),'a','z') AS v;
+SELECT REGEXP_LIKE('abc',CAST(LEAST('abc','x') AS BINARY)) AS v;
+
+-- Explicit lengths and other finite declarations keep their existing behavior.
+SELECT REGEXP_LIKE(CAST(GREATEST('abc','x') AS BINARY(3)),'a') AS v;
+SELECT REGEXP_LIKE(CAST(LEAST('abc','x') AS BINARY(3)),'a') AS v;
+SELECT REGEXP_LIKE(CAST(IF(TRUE,'abc','x') AS BINARY),'a') AS v;
+SELECT REGEXP_LIKE(CAST(COALESCE(NULL,'abc','x') AS BINARY),'a') AS v;
+
+-- Binary patterns, text expressions and CAST outside REGEXP still succeed.
+SELECT REGEXP_LIKE(CAST(GREATEST('abc','x') AS BINARY),_binary'x') AS v;
+SELECT REGEXP_LIKE(CAST(LEAST('abc','x') AS BINARY),_binary'a') AS v;
+SELECT REGEXP_LIKE(GREATEST('abc','x'),'a') AS v;
+SELECT REGEXP_LIKE(LEAST('abc','x'),'a') AS v;
+SELECT GREATEST('abc','x') AS g, LEAST('abc','x') AS l, HEX(CAST(GREATEST('abc','x') AS BINARY)) AS gb, HEX(CAST(LEAST('abc','x') AS BINARY)) AS lb;
+
+-- A slice can bring a wide, finite declaration back within the VARBINARY limit.
+SELECT REGEXP_LIKE(CAST(LEAST('abc',REPEAT('z',16384)) AS BINARY),'a') AS v;
+SELECT REGEXP_LIKE(CAST(SUBSTRING(LEAST('abc',REPEAT('z',16384)),2) AS BINARY),'b') AS v;
+
+-- The maximum declaration comes from all inputs, including an unbounded TEXT input.
+DROP DATABASE IF EXISTS regexp_extrema_34408;
+CREATE DATABASE regexp_extrema_34408;
+USE regexp_extrema_34408;
+CREATE TABLE regexp_extrema_input (s VARCHAR(3), payload TEXT);
+INSERT INTO regexp_extrema_input VALUES ('abc','abc');
+SELECT REGEXP_LIKE(CAST(GREATEST(s,'x') AS BINARY),'a') AS v FROM regexp_extrema_input;
+SELECT REGEXP_LIKE(CAST(GREATEST(payload,'x') AS BINARY),'a') AS v FROM regexp_extrema_input;
+SELECT REGEXP_LIKE(CAST(LEAST('x',payload) AS BINARY),'a') AS v FROM regexp_extrema_input;
+DROP DATABASE regexp_extrema_34408;
