@@ -2081,3 +2081,70 @@ func TestPartitionCreateSQLIsModeIndependentForAddPartition(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, defs, 1)
 }
+
+func TestReconstructionKeepsBoundColumnDefault(t *testing.T) {
+	const folded = "C7C594CA6690A3FD6861111945A9C1F5"
+	const origin = "(hex(aes_encrypt('x', 'k')))"
+	for _, tc := range []struct {
+		clause, name string
+		want         any
+	}{
+		{"add column c int", "b", folded},
+		{"rename column b to renamed", "renamed", folded},
+		{"alter column b set default 'new'", "b", "new"},
+		{"alter column b set default " + origin, "b", origin},
+		{"alter column b drop default", "b", nil},
+		{"modify column b int default 17", "b", int32(17)},
+		{"drop column b, add column b varchar(32) default 'other'", "b", "other"},
+		{"like", "b", folded},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, "create table old_defaults(a int primary key, b varchar(32) default '"+folded+"')")
+			require.NoError(t, err)
+			// A released definition has a folded value and the original SQL.
+			col := FindColumn(source.Cols, "b")
+			col.Default.OriginString = origin
+			mock.ctxt.tables[source.Name] = source
+			mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+
+			var rebuilt *Plan
+			if tc.clause == "like" {
+				rebuilt, err = buildSingleStmt(mock, t, "create table copy_t like old_defaults")
+			} else {
+				p, e := buildSingleStmt(mock, t, "alter table old_defaults algorithm=copy, "+tc.clause)
+				require.NoError(t, e)
+				alter := p.GetDdl().GetAlterTable()
+				stmt, e := parsers.ParseOne(t.Context(), dialect.MYSQL, alter.CreateTmpTableSql, 1)
+				require.NoError(t, e)
+				defer stmt.Free()
+				create := stmt.(*tree.CreateTable)
+				create.InheritedDefaults = tree.InheritedDefaults(alter.CopyTableDef)
+				rebuilt, err = BuildPlan(mock.CurrentContext(), create, false)
+			}
+			require.NoError(t, err)
+			got := FindColumn(rebuilt.GetDdl().GetCreateTable().TableDef.Cols, tc.name)
+			require.NotNil(t, got)
+			// Read the reconstructed definition through the INSERT default path.
+			value, err := getDefaultExpr(t.Context(), got)
+			require.NoError(t, err)
+			switch want := tc.want.(type) {
+			case nil:
+				require.True(t, value.GetLit().GetIsnull())
+			case int32:
+				require.Equal(t, int32(types.T_int32), got.Typ.Id)
+				require.Equal(t, want, value.GetLit().GetI32Val())
+			case string:
+				if want == origin {
+					require.NotNil(t, value.GetF(), "explicit SET DEFAULT binds even identical SQL anew")
+				} else {
+					require.Equal(t, want, value.GetLit().GetSval())
+				}
+				if want == folded {
+					require.Equal(t, origin, got.Default.OriginString)
+					require.NotSame(t, col.Default.Expr, got.Default.Expr)
+				}
+			}
+		})
+	}
+}

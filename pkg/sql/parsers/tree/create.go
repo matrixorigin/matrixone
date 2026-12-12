@@ -964,6 +964,24 @@ type CreateTable struct {
 
 	// InheritedEnumSetTypes carries types from an internally reconstructed DDL.
 	InheritedEnumSetTypes map[string]planpb.Type
+	// InheritedDefaults is populated only for internal schema reconstruction.
+	InheritedDefaults map[string]*planpb.Default
+}
+
+// InheritedDefaults takes the final schema, after ALTER has bound any new
+// defaults and resolved column renames, replacements and type changes.
+func InheritedDefaults(table *planpb.TableDef) map[string]*planpb.Default {
+	var defaults map[string]*planpb.Default
+	for _, col := range table.GetCols() {
+		if col == nil || col.Hidden || col.Default.GetExpr() == nil {
+			continue
+		}
+		if defaults == nil {
+			defaults = make(map[string]*planpb.Default)
+		}
+		defaults[sqlcompat.ToLower(col.Name)] = col.Default
+	}
+	return defaults
 }
 
 // InheritedEnumSetTypes extracts ENUM and SET definitions from an existing

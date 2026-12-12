@@ -155,6 +155,7 @@ type StatementOption struct {
 	keepAutoIncrement         uint64
 	replacementTable          defines.TableIdentity
 	inheritedEnumSetTypes     map[string]plan.Type
+	inheritedDefaults         map[string]*plan.Default
 	indexBackfillSourceID     uint64
 	disableLock               bool
 	skipIndexTaskRegistration bool

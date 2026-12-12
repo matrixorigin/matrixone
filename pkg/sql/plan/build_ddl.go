@@ -1032,6 +1032,7 @@ func buildCreateTable(
 			// exists" when T exists instead of being a no-op (issue #25119).
 			stmtLike.IfNotExists = stmt.IfNotExists
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
+			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1638,9 +1639,16 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			} else {
 				// Inherited types come from a stored definition or an ALTER target
 				// that the outer planner has already validated.
-				_, inherited := stmt.InheritedEnumSetTypes[sqlcompat.ToLower(colName)]
+				key := sqlcompat.ToLower(colName)
 				var invalidLiteralDefault bool
-				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inherited, &invalidLiteralDefault)
+				if bound := stmt.InheritedDefaults[key]; bound != nil {
+					// Rebinding the displayed SQL can change a released folded
+					// value into a session-dependent expression.
+					defaultValue = DeepCopyDefault(bound)
+				} else {
+					_, inherited := stmt.InheritedEnumSetTypes[key]
+					defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inherited, &invalidLiteralDefault)
+				}
 				if err != nil && invalidLiteralDefault {
 					deferDefault := stmt.IfNotExists || isPrepareStmt || createTable.InvalidDefaultColumn != ""
 					if !deferDefault {
