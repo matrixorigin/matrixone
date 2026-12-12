@@ -664,35 +664,17 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	if runC.updateChanged != nil {
 		queryResult.SetUpdateRows(queryResult.AffectRows, runC.updateChanged.Load(), runC.clientFoundRows)
 	}
-	if runC.insertSource != nil {
-		records := runC.insertSource.Load()
-		info := &util2.InsertRows{Records: records}
-		if records > queryResult.AffectRows {
-			// IGNORE discards conflict rows. Keep warning retention bounded
-			// even for an INSERT SELECT with millions of skipped rows.
-			info.Duplicates = records - queryResult.AffectRows
-			if batch := runC.ensureWarningBatch(); batch != nil {
-				retained := min(info.Duplicates, uint64(batch.RetentionLimit()))
-				for range retained {
-					batch.AddWarning(moerr.ER_DUP_ENTRY, func() string { return "Duplicate entry ignored" })
-				}
-				batch.AppendBatch(info.Duplicates-retained, nil)
-			}
-		} else {
-			// REPLACE counts deleted old rows as well as inserted rows.
-			info.Duplicates = queryResult.AffectRows - records
-		}
-		queryResult.Insert = info
-	}
-	if runC.odkuResult != nil {
+	if runC.insertCounts.source != nil {
+		err = runC.finishInsertRows(queryResult)
+	} else if runC.odkuResult != nil {
 		queryResult.AffectRows, err = runC.odkuResult.result()
-		if err != nil {
-			err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
-			err = abortSinkAttempt(err)
-			finishCurrentAttempt(false)
-			return nil, err
-		}
 		queryResult.Insert = &runC.odkuResult.insert
+	}
+	if err != nil {
+		err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
 	}
 	if c.uid != "mo_logger" &&
 		strings.Contains(strings.ToLower(c.sql), "insert") &&

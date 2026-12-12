@@ -141,6 +141,7 @@ func TestDMLSourceCountBeforeDedup(t *testing.T) {
 	for _, sql := range []string{
 		"insert ignore into nation select * from nation",
 		"replace into nation select * from nation",
+		"replace into dept(deptno,dname,loc) values (1,'A','B'),(1,'B','C')",
 	} {
 		mock := NewMockOptimizer(true)
 		p, err := runOneStmt(mock, t, sql)
@@ -167,4 +168,27 @@ func TestDMLSourceCountBeforeDedup(t *testing.T) {
 		}
 		require.Equal(t, 1, owners, sql)
 	}
+}
+
+func TestInsertIgnoreFilterCounts(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	addPositiveCheck(t, mock, "emp", "empno")
+	p, err := runOneStmt(mock, t, "insert ignore into emp(empno,deptno) select -1,10")
+	require.NoError(t, err)
+	q := p.GetQuery()
+	var stages []int32
+	var visit func(int32)
+	visit = func(id int32) {
+		node := q.Nodes[id]
+		for _, child := range node.Children {
+			visit(child)
+		}
+		if node.UpdateCountCtx != nil {
+			stages = append(stages, node.UpdateCountCtx.Column)
+		}
+	}
+	for _, step := range q.Steps {
+		visit(step)
+	}
+	require.Equal(t, []int32{CountSourceRows, CountAfterChecks, CountAfterForeignKeys}, stages)
 }

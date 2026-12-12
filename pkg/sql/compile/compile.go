@@ -249,9 +249,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	if c.updateChanged != nil {
 		c.updateChanged.Store(0)
 	}
-	if c.insertSource != nil {
-		c.insertSource.Store(0)
-	}
+	c.insertCounts.reset()
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
@@ -343,7 +341,7 @@ func (c *Compile) clear() {
 	c.retryTimes = 0
 	c.affectRows.Store(0)
 	c.updateChanged = nil
-	c.insertSource = nil
+	c.insertCounts = insertRowCounts{}
 	c.addr = ""
 	c.db = ""
 	c.tenant = ""
@@ -1414,9 +1412,19 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
-		if node.UpdateCountCtx != nil && node.UpdateCountCtx.Column == plan2.CountSourceRows {
-			c.insertSource = &atomic.Uint64{}
-			ss = c.compileDMLCount(ss, &updateunique.Count{RowsOnly: true, Publish: c.insertSource.Store})
+		if node.UpdateCountCtx != nil {
+			counter := &atomic.Uint64{}
+			switch node.UpdateCountCtx.Column {
+			case plan2.CountSourceRows:
+				c.insertCounts.source = counter
+			case plan2.CountAfterChecks:
+				c.insertCounts.afterChecks = counter
+			case plan2.CountAfterForeignKeys:
+				c.insertCounts.afterFK = counter
+			default:
+				return nil, moerr.NewInternalErrorNoCtx("invalid DML row count stage")
+			}
+			ss = c.compileDMLCount(ss, &updateunique.Count{Mode: updateunique.CountRows, Publish: counter.Store})
 		}
 		return ss, nil
 	case plan.Node_AGG:
@@ -6080,6 +6088,31 @@ func icebergInsertNeedsSingleWriterMerge(ss []*Scope, currentCN engine.Node) boo
 
 func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	ss = c.fenceODKUWriterInput(ss)
+	if len(node.UpdateCtxList) > 0 && node.UpdateCtxList[0].SkipInsertOnNullPk {
+		// REPLACE can also emit delete-only rows for conflicting unique keys.
+		// Count only rows the main writer inserts, before writer fan-out.
+		main := node.UpdateCtxList[0]
+		if main.InsertPkColIdx < 0 || int(main.InsertPkColIdx) >= len(main.InsertCols) {
+			return nil, moerr.NewInternalErrorNoCtx("invalid REPLACE primary key column")
+		}
+		c.insertCounts.replaceInserts = &atomic.Uint64{}
+		ss = c.compileDMLCount(ss, &updateunique.Count{
+			Mode:    updateunique.CountNonNull,
+			Column:  int(main.InsertCols[main.InsertPkColIdx].ColPos),
+			Publish: c.insertCounts.replaceInserts.Store,
+		})
+		if node.UpdateCountCtx != nil && node.UpdateCountCtx.Column == plan2.CountDistinctReplaceDeletes {
+			if len(main.DeleteCols) == 0 {
+				return nil, moerr.NewInternalErrorNoCtx("missing REPLACE old row ID")
+			}
+			c.insertCounts.replaceDeletes = &atomic.Uint64{}
+			ss = c.compileDMLCount(ss, &updateunique.Count{
+				Mode:    updateunique.CountDistinctRowIDs,
+				Column:  int(main.DeleteCols[0].ColPos),
+				Publish: c.insertCounts.replaceDeletes.Store,
+			})
+		}
+	}
 	// Determine whether to Write S3
 	toWriteS3 := node.Stats.GetOutcnt()*float64(SingleLineSizeEstimate) >
 		float64(DistributedThreshold) || c.anal.qry.LoadWriteS3

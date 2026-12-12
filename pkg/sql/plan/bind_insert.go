@@ -45,9 +45,14 @@ func (bc *BindContext) bindInsertRoleRules(stmt *tree.Insert) {
 	}
 }
 
-// CountSourceRows denotes an unweighted source projection. LOCK and SINK
-// owners instead identify a concrete non-negative weight column.
-const CountSourceRows int32 = -1
+// Negative values identify unweighted stages of INSERT IGNORE and REPLACE.
+// LOCK and SINK owners identify a concrete non-negative weight column.
+const (
+	CountSourceRows int32 = -1 - iota
+	CountAfterChecks
+	CountAfterForeignKeys
+	CountDistinctReplaceDeletes
+)
 
 func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext) (int32, error) {
 	bindCtx.bindInsertRoleRules(stmt)
@@ -1731,10 +1736,11 @@ func (builder *QueryBuilder) buildInsertIgnoreFkFilter(
 		newProjList[i] = &plan.Expr{Typ: childTyps[i], Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
 	}
 	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:    plan.Node_PROJECT,
-		ProjectList: newProjList,
-		Children:    []int32{lastNodeID},
-		BindingTags: []int32{newTag},
+		NodeType:       plan.Node_PROJECT,
+		ProjectList:    newProjList,
+		Children:       []int32{lastNodeID},
+		BindingTags:    []int32{newTag},
+		UpdateCountCtx: &plan.UpdateCountCtx{Column: CountAfterForeignKeys},
 	}, bindCtx)
 	return lastNodeID, newTag, nil
 }
@@ -2094,6 +2100,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			selectNode = builder.qry.Nodes[lastNodeID]
 		}
 	} else if onDupAction == plan.Node_IGNORE {
+		beforeChecks := lastNodeID
 		lastNodeID, err = appendCheckConstraintPlan(
 			builder,
 			bindCtx,
@@ -2107,6 +2114,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			return 0, err
 		}
 		selectNode = builder.qry.Nodes[lastNodeID]
+		if lastNodeID != beforeChecks {
+			selectNode.UpdateCountCtx = &plan.UpdateCountCtx{Column: CountAfterChecks}
+		}
 
 		fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
 		if err != nil {

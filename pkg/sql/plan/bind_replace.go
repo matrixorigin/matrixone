@@ -54,9 +54,8 @@ func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContex
 		return 0, err
 	}
 
-	if _, values := stmt.Rows.Select.(*tree.ValuesClause); !values {
-		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountSourceRows}
-	}
+	// KeepLast can collapse several logical replacements into one write.
+	builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountSourceRows}
 	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes)
 }
 
@@ -1192,6 +1191,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		BindingTags:   []int32{builder.genNewBindTag()},
 		UpdateCtxList: updateCtxList,
 	}, bindCtx)
+	if !useMergedMainScan && needsOldIndexMaintenance {
+		// A LEFT JOIN can match one old row to several incoming rows. The
+		// merged PK scan probes after KeepLast, so it never needs this set.
+		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountDistinctReplaceDeletes}
+	}
 
 	return lastNodeID, nil
 }

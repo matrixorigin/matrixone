@@ -146,7 +146,7 @@ func TestFoundRowsCompilePoolReset(t *testing.T) {
 	c := allocateNewCompile(newIssue27261Process(t))
 	c.SetClientFoundRows(true)
 	c.updateChanged = &atomic.Uint64{}
-	c.insertSource = &atomic.Uint64{}
+	c.insertCounts.source = &atomic.Uint64{}
 	pool := &singleCompilePool{}
 	c.releaseToPool(pool)
 	next := allocateNewCompileFromPool(newIssue27261Process(t), pool)
@@ -154,5 +154,5 @@ func TestFoundRowsCompilePoolReset(t *testing.T) {
 	require.Same(t, c, next)
 	require.False(t, next.clientFoundRows)
 	require.Nil(t, next.updateChanged)
-	require.Nil(t, next.insertSource)
+	require.Zero(t, next.insertCounts)
 }

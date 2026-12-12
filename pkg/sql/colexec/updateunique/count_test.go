@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -25,6 +26,82 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCountReplaceInserts(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	typ := types.T_int32.ToType()
+	mixed := vector.NewVec(typ)
+	for _, key := range []int32{1, 0, 2} {
+		require.NoError(t, vector.AppendFixed(mixed, key, key == 0, proc.Mp()))
+	}
+	all, err := vector.NewConstFixed(typ, int32(3), 2, proc.Mp())
+	require.NoError(t, err)
+	var batches []*batch.Batch
+	for _, keys := range []*vector.Vector{mixed, all, vector.NewConstNull(typ, 4, proc.Mp())} {
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = keys
+		b.SetRowCount(keys.Length())
+		batches = append(batches, b)
+	}
+	child := colexec.NewMockOperator().WithBatchs(batches)
+	defer child.Free(proc, false, nil)
+	var totals []uint64
+	op := &Count{Mode: CountNonNull, Publish: func(n uint64) { totals = append(totals, n) }}
+	op.AppendChild(child)
+	require.NoError(t, op.Prepare(proc))
+	for _, b := range batches {
+		got, err := op.Call(proc)
+		require.NoError(t, err)
+		require.Same(t, b, got.Batch)
+		require.Empty(t, totals)
+	}
+	_, err = op.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{4}, totals, "delete-only rows must not count as inserts")
+}
+
+func TestCountDistinctReplaceDeletes(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	registry, err := mpool.NewAllocationAccountRegistry(1, 1024)
+	require.NoError(t, err)
+	account, err := registry.Open(1 << 30)
+	require.NoError(t, err)
+	var totals []uint64
+	op := &Count{Mode: CountDistinctRowIDs, Publish: func(n uint64) { totals = append(totals, n) }}
+	require.ErrorIs(t, op.Prepare(proc), mpool.ErrAllocationAccountInvalid)
+	require.NoError(t, op.SetAllocationAccount(account))
+	child := colexec.NewMockOperator()
+	defer child.Free(proc, false, nil)
+	op.AppendChild(child)
+	for _, start := range []uint32{1, 2} {
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+		for i := range 300 {
+			id := start + uint32(i%2)
+			require.NoError(t, vector.AppendFixed(b.Vecs[0], updateLedgerRow(id), i%3 == 0, proc.Mp()))
+		}
+		b.SetRowCount(300)
+		child.WithBatchs([]*batch.Batch{b})
+	}
+	require.NoError(t, op.Prepare(proc))
+	for range 2 {
+		_, err = op.Call(proc)
+		require.NoError(t, err)
+		require.Empty(t, totals)
+	}
+	_, err = op.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{3}, totals)
+	require.Positive(t, account.Snapshot().Used)
+	op.Reset(proc, false, nil)
+	op.Free(proc, false, nil)
+	require.NoError(t, op.ClearAllocationAccount(account))
+	require.Zero(t, account.Snapshot().Used)
+	_, _, err = registry.CompleteTerminal(account)
+	require.NoError(t, err)
+}
 
 func TestCountPublishesOnceOnlyAfterSuccess(t *testing.T) {
 	proc := testutil.NewProcess(t)
