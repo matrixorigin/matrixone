@@ -1,6 +1,6 @@
 ---
 name: mo-self-review
-description: Review MatrixOne changes before push or as an external PR reviewer using one complete change map, design-first gates, risk-routed first-principles analysis, functional/unhappy-path closure, and reusable validation evidence. Use for pre-push review, PR/deep review, concurrency/lifecycle changes, test-quality changes, or repeated review-loop reduction.
+description: Review MatrixOne changes before push or as an external PR reviewer using one complete change map, design-first gates, risk-routed first-principles analysis, functional/unhappy-path closure, and reusable validation evidence. Use for pre-push review, PR/deep review, concurrency/lifecycle changes, test quality and flakiness, or repeated review-loop reduction.
 ---
 
 Compatibility: designed for Codex CLI and compatible agents with a MatrixOne
@@ -100,7 +100,7 @@ deep tracing, not awareness of in-scope changes that can interact with it.
 | Large/complex feature or major refactor; design review (RFC optional) | [../mo-dev/references/feature-design-review.md](../mo-dev/references/feature-design-review.md) |
 | Shared state, cancel/close, callbacks, retry/restart, pooling/reuse, async cleanup | [references/concurrency-lifecycle.md](references/concurrency-lifecycle.md) |
 | R2/R3 behavior change in concurrency, scheduling, caching, admission/budget or a read path; a bot review that keeps finding transition bugs | [references/executable-probes.md](references/executable-probes.md) |
-| Production behavior or changed/added/removed/merged/optimized UT/BVT | [../mo-dev/references/testing-contract.md](../mo-dev/references/testing-contract.md) |
+| Production behavior, new or affected UT/BVT, or intermittent test failures | [../mo-dev/references/testing-contract.md](../mo-dev/references/testing-contract.md) |
 | Planner/explain/rewrite correctness or a credible overfit in product behavior | [../mo-dev/references/counterexample-testing.md](../mo-dev/references/counterexample-testing.md) |
 | Release cut or changes to cross-release IDs/overloads, catalog schema or migrations, persistent formats or their selection, released contracts (data, SQL, configuration, restore, external protocols), RPC framing or old-peer gates | [../mo-dev/references/upgrade-compatibility.md](../mo-dev/references/upgrade-compatibility.md) |
 | Index algorithm dispatch/plugin/registry/ISCP paths | [../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change](../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change) |
@@ -196,8 +196,13 @@ no resource, wait, asynchronous generation, or growth dimension.
 
 ## Test and evidence gate
 
-Use the testing contract for fixture reuse, independent oracles, UT/BVT depth
-and teardown. Apply the shared evidence checks to suspected overfit, lost test
+Apply the [test determinism checks](../mo-dev/references/testing-contract.md#test-determinism)
+to affected cases alongside fixture reuse, UT/BVT coverage and teardown.
+Show how the change affects the assertion and which reachable execution
+rejects a valid result or accepts a regression. Report unrelated CI failures
+separately.
+
+Apply the shared evidence checks to suspected overfit, lost test
 coverage and performance claims. For a proposed optimization, check work and
 results at the real entry point as well as the claimed faster phase.
 For a change in the executable-probes trigger, prove each transition claim by the

@@ -55,11 +55,6 @@ smallest cardinality that crosses the relevant threshold. Do not create a large
 table, long transaction history, many accounts/databases, or repeated workload
 to probabilistically reach a state that can be injected or configured directly.
 
-`time.Sleep` is not synchronization and a short timeout is not a phase trigger.
-Use observable barriers or injection. Bounded polling of a real asynchronous
-public condition is acceptable only when no deterministic hook exists; record
-the condition and keep the outer deadline a hang guard rather than the oracle.
-
 Any new embedded cluster/service process, external dependency, or material
 increase in owning-package/BVT-group time requires a measured before/after delta
 and a written reason why reuse, injection, dynamic configuration, or a smaller
@@ -68,6 +63,47 @@ benchmark/performance suite, not in ordinary UT/BVT wall-clock thresholds.
 Prefer existing injection seams. A new production-side test hook must have an
 explicit owner, be inert outside the test, add no material hot-path cost, and be
 reviewed as production code rather than hidden as testing convenience.
+
+### Test determinism
+
+Work backward from an assertion to the event or state that makes it valid.
+Include unchanged tests directly affected by a dependency, fixture or
+cleanup change. Challenge the assumption in both directions.
+
+- **Can correct code fail?** Consider a slower healthy reply, a different
+  completion order or residue from a previous case. Vary only what the
+  contract leaves open, such as a seed, an unordered result or a clock
+  boundary. Preserve required ordering and multiplicity.
+- **Can broken code pass?** Check that the intended path ran. A caller deadline
+  can satisfy a generic error check before dispatch. An empty result can skip
+  every callback assertion. Check the error source and the identities and
+  counts of affected results or side effects where they distinguish the paths.
+
+**Deadlines.** Trace which operations each deadline can cancel. A short
+deadline intended to fail one peer can also cancel a healthy RPC, even
+after warm-up. To test aggregation, provide per-peer outcomes through
+the existing client interface. Retain real RPCs when testing transport.
+When testing an internal timeout, keep any caller deadline later so it
+cannot preempt the timer under test. Verify the operation reached the
+intended phase and which timer fired. Allow extra time for the outer
+hang guard and fail if it fires.
+
+**Completion.** Receiving bytes can precede a background fill releasing its
+slot. Observe the owner's completion signal before checking eventual cleanup.
+If release is required by return, check immediately. Adding a wait there
+would hide a defect. When no deterministic hook exists, bound polling and
+name the observable condition that proves completion. A sleep cannot
+establish readiness.
+
+**Fail-fast behavior.** Check the rejection reason and any forbidden work,
+such as backend creation. To prove independent progress, hold the dependency
+blocked and verify the operation returns before releasing it.
+
+If the source leaves a concrete question open, vary only the suspected
+condition and compare with a passing control. For a flaky-test
+fix, explain why the old failure is no longer possible and how the test
+still catches the regression. More time, retries and green `-race` runs
+alone cannot establish either claim.
 
 ## 3. Unit-Test Requirements
 
@@ -206,8 +242,9 @@ Use a test-owned instance and workspace. Do not kill a process or delete
 `mo-data` unless its ownership and exact path are known.
 
 1. Start from a clean instance for a suite that observes global catalog state.
-   Wait for SQL readiness **and** `ISCP-Task Start` in `mo-service.log`; `select
-   1`/`show databases` can succeed before query-service registration.
+   Bound the wait for SQL readiness **and** `ISCP-Task Start` from the current
+   instance in `mo-service.log`. SQL alone can succeed before query-service
+   registration. Fail setup if readiness is missing.
 2. Run the exact changed case in normal comparison mode, using the same flags
    and resources as the active CI path (normally mo-tester `-n -g -o -p`, plus
    `-s` when the case needs resources). Prove the report names the intended file
@@ -222,10 +259,10 @@ Use a test-owned instance and workspace. Do not kill a process or delete
    mo-tester tags, resources, or suite configuration changed. Run both standalone
    and compose/multi-CN only when the behavior or changed harness crosses that
    topology boundary; state the topology decision.
-5. Inspect mo-tester report and `mo-service.log`, not only stdout. A failure that
-   occurs only on a dirty/not-ready instance is environment or ordering evidence,
-   not yet a product regression; rerun the same case on a clean ready instance
-   before classifying it.
+5. Inspect the mo-tester report and `mo-service.log`. If the instance was
+   dirty or unready, repeat on a clean, ready instance. For order-dependent
+   failures compare the failing sequence with the isolated case. Trace who
+   owns the leftover state before blaming setup, teardown or production code.
 
 For a BVT-only edit, validate the case/result pair and its real execution; an
 unrelated Go package run does not fill that gate. For production changes, BVT is

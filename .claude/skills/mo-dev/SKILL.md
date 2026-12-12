@@ -1,6 +1,6 @@
 ---
 name: mo-dev
-description: MatrixOne database kernel development - first-principles, performance-aware change design; controlled local CGo build/test setup; complete test matrices; counterexample-driven white-box/black-box validation; hung-test diagnosis; GPU builds (MO_CL_CUDA=1 / cuVS); operator lifecycle contracts (Call/Reset); pipeline protocol; and the vector/fulltext index-plugin framework. Use when modifying kernel production code or hot paths, fixing correctness/resource-lifecycle/concurrency defects, evaluating a new abstraction or framework, designing systematic non-overfit regressions for planner/explain/rewrite bugs, running CGo-transitive tests, diagnosing compile/link/load/vendor failures or silent hangs, changing colexec/process/compile pipelines, or adding/editing index algorithms.
+description: Develop and validate MatrixOne kernel changes. Use for design and performance review, correctness and lifecycle fixes, UT/BVT design, flaky tests and hangs, planner regressions, CGo or GPU builds, pipeline changes and index plugins.
 metadata:
   project: matrixone
   repository: matrixorigin/matrixone
@@ -53,7 +53,8 @@ Consult the referenced material before acting:
 | **G-IDXREVIEW** | Reviewing a diff that touches index-algorithm dispatch, `pkg/vectorindex/<algo>/plugin/`, `pkg/fulltext/plugin`, or `pkg/indexplugin` | Read [index-plugin.md](references/index-plugin.md) section 9 and run its greps. |
 | **G-TYPESWITCH** | Adding a `types.T` constant, writing or editing a `switch` over `types.T`, or a `TestTypeSwitchFamilies` failure | Read [references/type-dispatch.md](references/type-dispatch.md) and `pkg/container/types/testdata/README.md`. A switch that must handle all or almost all types belongs only in `types`/`vector` (traits table, type-ops table); elsewhere use the function they supply, and when one misses a type, remove the switch instead of adding the case. Outside those packages switch on type ids only to pick among a few related ids (an overload). Resolve type and constant decisions once, before any vector loop. Handle every member of the family (or of one subfamily) in an overload switch, or tag it `// typeswitch:partial <reason>`; never add a switch to `typeswitch_baseline.txt`. Regenerate the baseline only to remove fixed/tagged entries, and check its diff only removes lines. |
 | **G-DONE** | Before declaring "done"/"complete"/"passes" | Apply the completion gate below. |
-| **G-TEST-FAIL** | `go test` returns non-zero or hangs >10s | Route by evidence: module/header/link/load errors → [cgo-build-test.md](references/cgo-build-test.md); operator/lifecycle/channel hangs → [operator-pipeline.md](references/operator-pipeline.md); ordinary assertion/panic failures → trace the owning code and test directly. Do not load unrelated references by default. |
+| **G-TEST-CONTRACT** | Changes to production behavior, UT/BVT or their fixtures, or intermittent failures | Use the [testing contract](../../../.agents/skills/mo-dev/references/testing-contract.md) to map behavior to existing cases and fixtures. Identify what makes each affected assertion valid. Minimize setup and preserve distinct checks when merging or removing cases. |
+| **G-TEST-FAIL** | `go test` returns non-zero or stops making progress | Route by evidence: module/header/link/load errors → [cgo-build-test.md](references/cgo-build-test.md); operator/lifecycle/channel hangs → [operator-pipeline.md](references/operator-pipeline.md); ordinary assertion/panic failures → trace the owning code and test directly. Do not load unrelated references by default. |
 | **G-TEST-EVIDENCE** | A test command yields no final PASS/FAIL, returns a session/process identifier, or leaves a test process alive | Treat it as still running or failed; poll, inspect the process, and capture its real exit status/stack. |
 | **G-PIPELINE-HANG** | A distributed query, DML, `LOAD DATA`, dispatch, or remote pipeline stalls | Read [operator-pipeline.md](references/operator-pipeline.md), collect synchronized stacks from every CN, and close the cross-CN registration/wait graph before attributing storage or network cause. |
 | **G-COUNTEREXAMPLE** | Fixing a planner/explain/rewrite correctness bug, or asked for systematic, first-principles, non-overfit, white-box/black-box coverage | Read [counterexample-testing.md](references/counterexample-testing.md). State the invariant and its negation, prove public-path reachability for externally visible claims, and use independent black-box and white-box oracles when each proves a distinct necessary claim. |
@@ -155,27 +156,8 @@ a run that mixes them reports the core mix, not the code.
 
 ### End-to-end (BVT) runs
 
-Two preconditions, both learned by wasting a run without them:
-
-1. **Wait for `ISCP-Task Start` in `mo-service.log` before starting a suite.** The server
-   answers `select 1` well before the query service is registered, and DDL issued in that
-   window fails with `internal error: cannot find query address for CN <uuid>`. One
-   `pessimistic_transaction/vector` run started too early reported **51** failures; after
-   waiting, **1** — the other 50 were the gap, not the code.
-
-   ```bash
-   until grep -q "ISCP-Task Start" mo-service.log; do sleep 2; done
-   ```
-
-2. **Start from a clean instance** (`pkill -x mo-service; rm -rf mo-data`) before a suite
-   whose cases count global objects. `show pitr`, `show snapshots` and
-   `select count(*) from mo_catalog.mo_snapshots` list *everything*, so a PITR or snapshot
-   left by earlier manual work — or by an earlier suite — fails cases that are correct.
-   The same run showed snapshot 200 failures / pitr 73 dirty versus 0 / 0 clean.
-
-Re-run a suspicious failure on a clean instance before reporting it. A suite that fails only
-after other suites is an ordering artifact, not a regression.
-
+Use the [shared BVT execution rules](../../../.agents/skills/mo-dev/references/testing-contract.md#6-bvt-execution-evidence)
+for test-owned instances, readiness, teardown and order-dependent failures.
 
 ## Operator / Pipeline Rules
 
@@ -221,17 +203,14 @@ to the final change.
 □ evidence covers the final change under the shared rules and records the real exit status
 ```
 
-Hang = failure. If `go test` produces >10s of no output, investigate instead of calling it slow.
-
 Hard rule: never claim a failure is "pre-existing" without reproducing it at the correct clean baseline in an isolated worktree, using the same toolchain and dependency mode. Use [references/cgo-build-test.md](references/cgo-build-test.md) section 5.
 
 ## Common Diagnosis Shortcuts
 
 | Symptom | First Place To Look |
 |---------|---------------------|
-| Test hangs near a repeatable deadline (for example 30s) | Locate the timer/deadline owner from stacks and the wait-for graph. `CloseWithTimeout` is one candidate, not a conclusion. Read [operator-pipeline.md](references/operator-pipeline.md). |
-| Test hangs >5s, no output | Deadlock or blocking channel send. Check `done` channel and non-blocking `select`. |
-| `context deadline exceeded` after 30s | Did all senders call `Reset()` and send typed terminal signals? |
+| Test stops making progress | Follow [hang diagnosis](references/cgo-build-test.md#4-completion-and-hang-diagnosis). Silence alone cannot distinguish a build, a slow test and a deadlock. |
+| Deadline exceeded | Identify the timer owner and pending work. Check [test assumptions](../../../.agents/skills/mo-dev/references/testing-contract.md#test-determinism). For a blocked pipeline, trace sender reset and terminal signals. |
 | Primary CN waits in `receiveMsgAndForward` while remote CNs wait in `GetProcByUuid` | Trace scope placement and dispatch ownership through `PutProcIntoUuidMap`; compare exact cross-CN fan-out counts. Read [operator-pipeline.md](references/operator-pipeline.md). |
 | `fatal error: 'xxhash.h' file not found` | `CGO_CFLAGS`; read [cgo-build-test.md](references/cgo-build-test.md). |
 | `Undefined symbols` / `undefined symbol:` | Inspect the ordered native dependency graph and artifact freshness; read [cgo-build-test.md](references/cgo-build-test.md). |

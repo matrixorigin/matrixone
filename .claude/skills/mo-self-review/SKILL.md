@@ -1,6 +1,6 @@
 ---
 name: mo-self-review
-description: Pre-push self-review gate for MatrixOne changes — systematic first-principles review of the complete diff, including functional closure, unhappy paths, state/ownership models, wait-for dependencies, restart/reuse generations, and derived test matrices. Use before push/PR updates, when concurrency or lifecycle code changes, or when repeated review rounds reveal missed closure edges.
+description: Review MatrixOne changes before push or PR updates. Check the full diff, unhappy paths, ownership, concurrency, test quality and flakiness. Use for self-review and follow-up reviews of fixes.
 metadata:
   project: matrixone
   repository: matrixorigin/matrixone
@@ -81,7 +81,8 @@ logs, repeated summaries or the experiment/review chronology.
 
 | Change shape | Read |
 |---|---|
-| Shared state, cancellation, close/terminal paths, callbacks, retry/restart, pooling/reuse, async cleanup | [references/concurrency-lifecycle.md](references/concurrency-lifecycle.md) |
+| Production behavior, new or affected UT/BVT, or intermittent test failures | [Shared testing contract](../../../.agents/skills/mo-dev/references/testing-contract.md) |
+| Shared state, cancellation, close/terminal paths, callbacks, retry/restart, pooling/reuse, async cleanup | [shared concurrency and lifecycle guide](../../../.agents/skills/mo-self-review/references/concurrency-lifecycle.md) |
 | R2/R3 behavior change in concurrency, scheduling, caching, admission/budget or a read path; a bot review that keeps finding transition bugs | [executable probes](../../../.agents/skills/mo-self-review/references/executable-probes.md) |
 | Release cut or changes to cross-release IDs/overloads, catalog schema or migrations, persistent formats or their selection, released contracts (data, SQL, configuration, restore, external protocols), RPC framing or old-peer gates | [Shared upgrade compatibility contract](../../../.agents/skills/mo-dev/references/upgrade-compatibility.md) |
 
@@ -171,6 +172,7 @@ only the code and callers needed to verify the affected contracts.
 | Lens | Ask |
 |------|-----|
 | **Correctness** | Does each changed function produce the right output for ordinary AND boundary inputs (0, 1, max, empty, nil, overflow)? |
+| **Test determinism** | Could a valid execution fail or a regression pass? Identify the assertion, the execution that changes its verdict and how the diff enables it. Separate unrelated CI failures. |
 | **Concurrency** | Shared state touched by >1 goroutine? Races, lost wakeups, double-close, ordering assumptions? Apply the mandatory race-stress gate in §6. |
 | **Control path** | Can cancel/close/reject/timeout make progress independently of the blocked operation, or does it wait on the same lock/channel/RPC? |
 | **State / generation** | Is every transition and failed transition defined? Can old work affect a restarted/reused generation or observe it before admission completes? |
@@ -262,8 +264,8 @@ G3 bound/release, G4 line-reread, G5 calibrate-last) before keeping any finding.
 
 For concurrency/lifecycle changes, build the invariant, transition table,
 ownership graph, wait-for graph, and generation boundary from
-[references/concurrency-lifecycle.md](references/concurrency-lifecycle.md). Derive
-the test matrix from semantic axes; do not reuse a remembered case list.
+the [shared concurrency and lifecycle guide](../../../.agents/skills/mo-self-review/references/concurrency-lifecycle.md).
+Derive the test matrix from the affected transitions.
 
 ### Proportional Go unit-test validation and race stress
 

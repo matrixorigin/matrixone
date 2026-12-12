@@ -1,6 +1,6 @@
 ---
 name: mo-dev
-description: Develop and validate MatrixOne kernel changes with design-first gates, first-principles invariants, risk-proportional evidence, deterministic UT/BVT, and repository-specific CGo, operator/pipeline, planner, and index-plugin workflows. Use for MatrixOne production or test changes, bug fixes, feature/refactor design, kernel CI failures/hangs, and implementation review.
+description: Develop and validate MatrixOne kernel changes with design-first gates, first-principles invariants, risk-proportional evidence, deterministic UT/BVT, and repository-specific CGo, operator/pipeline, planner, and index-plugin workflows. Use for MatrixOne production or test changes, bug fixes, feature/refactor design, flaky tests, kernel CI failures/hangs, and implementation review.
 ---
 
 Compatibility: designed for Codex CLI and compatible agents on supported
@@ -84,7 +84,7 @@ Read a reference when its trigger applies:
 |---|---|---|
 | **G-FEATURE-DESIGN** | Feature/major refactor reaches the size threshold or any complexity trigger | Follow the design contract for the reviewed revision and approval before implementation. A failed/missing design makes the review decision `REQUEST_CHANGES`; submit that GitHub review only when the task authorizes the mutation. |
 | **G-CHANGE-MAP** | Before non-trivial implementation, validation, or review | Build one complete change map. Every changed hunk and contract must be covered; deep work is routed per closure rather than repeated over the whole diff. |
-| **G-TEST-CONTRACT** | Production behavior changes or any UT/BVT is added, changed, removed, merged, or optimized | Read the testing contract. Map behavior to UT/BVT, inventory existing cases/fixtures, preserve all distinct oracles, and reject unnecessary data, sleeps, processes, or setup. |
+| **G-TEST-CONTRACT** | Changes to production behavior, UT/BVT or their fixtures, or intermittent failures | Use the [testing contract](references/testing-contract.md) to map behavior to existing cases and fixtures. Identify what makes each affected assertion valid. Minimize setup and preserve distinct checks when merging or removing cases. |
 | **G-CGO** | A selected package is CGo-direct/transitive, native/module/link/load errors occur, or GPU mode is involved | Read the CGo reference and use the controlled wrapper/appropriate GPU workflow. Diagnose the failing layer; do not change product code to mask environment failure. |
 | **G-OPERATOR** | Editing/reviewing `colexec`, process signals, pipeline spool/protocol, or a distributed pipeline hang | Read the operator/pipeline reference before editing or concluding. Trace sender and receiver plus reset/cleanup terminal paths. |
 | **G-BITMAP** | Code creates or holds a `Bitmap`/`Nulls` not owned by a Vector, or changes `pkg/common/bitmap` / `pkg/container/nulls` | Read the bitmap memory reference. Every bitmap is vector-owned, read-only (`mp == nil`), or owned by a named component that `Free`s it on every exit path. |
@@ -228,8 +228,9 @@ SHA, then classify it before editing:
 - **Ambiguous/hung:** keep the existing run as the source of truth; poll for a
   terminal result, inspect the process/stack and resource state, and avoid
   launching a duplicate service or test that can contend for ports, native
-  artifacts, or global state. A timeout is evidence of a liveness failure until
-  the wait-for path is explained.
+  artifacts, or global state. Identify which deadline fired and what was
+  waiting. Check the [test assumptions](references/testing-contract.md#test-determinism)
+  before attributing a timeout to production code.
 
 For local native/integration work, preflight the selected toolchain, disk and
 temporary directory, active test-owned processes/ports, and CGo artifact
