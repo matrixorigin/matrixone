@@ -508,19 +508,11 @@ func (exec *minMaxExecBytes) Flush() ([]*vector.Vector, error) {
 }
 
 func makeMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	return makeMinMaxExecWithLegacyText(mp, aggID, isMin, param, false)
-}
-
-func makeMinMaxExecWithLegacyText(
-	mp *mpool.MPool,
-	aggID int64,
-	isMin bool,
-	param types.Type,
-	legacyTextComparator bool,
-) AggFuncExec {
 	if param.Oid.IsRune() {
-		return newRuneMinMaxExec(mp, aggID, isMin, param, legacyTextComparator)
+		return newRuneMinMaxExec(mp, aggID, isMin, param)
 	}
+	// typeswitch:partial minMaxTypeCheck widens bf16/float16/float8/float4 to float32 before
+	// binding, and only vecf32/vecf64 have an array comparator here
 	switch param.Oid {
 	case types.T_bool:
 		return newBoolMinMaxExec(mp, aggID, isMin, param)
@@ -567,7 +559,7 @@ func makeMinMaxExecWithLegacyText(
 	case types.T_enum:
 		return newGenericMinMaxExec[types.Enum](mp, aggID, isMin, param)
 	case types.T_char, types.T_varchar, types.T_text:
-		switch textMinMaxOrder(param, legacyTextComparator) {
+		switch textMinMaxOrder(param) {
 		case textOrderBytes:
 			return newStrMinMaxExec(mp, aggID, isMin, param)
 		case textOrderUnicode:
@@ -715,9 +707,9 @@ const (
 )
 
 // textMinMaxOrder returns the order of MIN / MAX of text of type param.
-func textMinMaxOrder(param types.Type, legacyTextComparator bool) textOrder {
+func textMinMaxOrder(param types.Type) textOrder {
 	switch {
-	case legacyTextComparator || param.Charset == types.CharsetBinary ||
+	case param.Charset == types.CharsetBinary ||
 		param.Charset == types.CharsetLegacy:
 		return textOrderBytes
 	case types.IsUnicodeCollation(param.Charset):
