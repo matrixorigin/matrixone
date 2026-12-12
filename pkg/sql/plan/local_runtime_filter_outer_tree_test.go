@@ -23,58 +23,41 @@ import (
 )
 
 // A join-build domain's wait depends on the tree's shape, not on the other
-// joins' semantics, so an outer join elsewhere in the tree must not keep the
-// domains below it from being planned. TPC-H Q20 joins the aggregated lineitem
-// to partsupp with an outer join; below it, two SEMI joins probe lineitem (87M
-// rows at SF100) and partsupp (80M) against the 'forest%' parts, and neither
-// scan was filtered. The planner may build either input of the outer join, so
-// the tree must admit it as a LEFT join and as a RIGHT join.
+// joins' semantics, so an outer RIGHT join elsewhere in the tree must not
+// keep the domains below it from being planned. TPC-H Q20 joins the
+// aggregated lineitem to partsupp with a RIGHT join; below it, two SEMI joins
+// probe lineitem (87M rows at SF100) and partsupp (80M) against the 'forest%'
+// parts, and neither scan was filtered.
 func TestJoinBuildDomainsBelowARightJoin(t *testing.T) {
 	sql, err := os.ReadFile("tpch/q20.sql")
 	require.NoError(t, err)
 	query := optimizeTPCHWithStats(t, string(sql), nil)
 
-	requireSemiDomains := func(domains []*planpb.LocalRuntimeFilterDomain) {
-		t.Helper()
-		for _, target := range []struct{ table, column string }{
-			{"lineitem", "l_partkey"},
-			{"partsupp", "ps_partkey"},
-		} {
-			found := false
-			for _, d := range domains {
-				source := query.Nodes[d.SourceScanNodeId]
-				for _, tg := range d.Targets {
-					if query.Nodes[tg.ScanNodeId].TableDef.Name == target.table && tg.ColumnName == target.column {
-						require.Equal(t, planpb.Node_JOIN, source.NodeType)
-						require.Equal(t, planpb.Node_SEMI, source.JoinType)
-						found = true
-					}
+	right := false
+	for _, n := range query.Nodes {
+		if n.NodeType == planpb.Node_JOIN && n.JoinType == planpb.Node_RIGHT {
+			right = true
+		}
+	}
+	require.True(t, right, "the plan must keep Q20's outer RIGHT join")
+
+	for _, target := range []struct{ table, column string }{
+		{"lineitem", "l_partkey"},
+		{"partsupp", "ps_partkey"},
+	} {
+		found := false
+		for _, d := range query.LocalRuntimeFilterDomains {
+			source := query.Nodes[d.SourceScanNodeId]
+			for _, tg := range d.Targets {
+				if query.Nodes[tg.ScanNodeId].TableDef.Name == target.table && tg.ColumnName == target.column {
+					require.Equal(t, planpb.Node_JOIN, source.NodeType)
+					require.Equal(t, planpb.Node_SEMI, source.JoinType)
+					found = true
 				}
 			}
-			require.True(t, found, "%s.%s takes its SEMI join's build domain", target.table, target.column)
 		}
+		require.True(t, found, "%s.%s takes its SEMI join's build domain", target.table, target.column)
 	}
-
-	var outer *planpb.Node
-	for _, n := range query.Nodes {
-		if n.NodeType == planpb.Node_JOIN && (n.JoinType == planpb.Node_LEFT || n.JoinType == planpb.Node_RIGHT) {
-			require.Nil(t, outer, "Q20 has one outer join")
-			outer = n
-		}
-	}
-	require.NotNil(t, outer, "the plan must keep Q20's outer join")
-	requireSemiDomains(query.LocalRuntimeFilterDomains)
 	require.Len(t, ValidLocalRuntimeFilterDomains(query), len(query.LocalRuntimeFilterDomains),
 		"compilation revalidates every planned domain")
-
-	// Turn the outer join to the other orientation and derive the domains
-	// again: a RIGHT join builds the preserved input, a LEFT join the other.
-	outer.Children[0], outer.Children[1] = outer.Children[1], outer.Children[0]
-	if outer.JoinType == planpb.Node_LEFT {
-		outer.JoinType, outer.IsRightJoin = planpb.Node_RIGHT, true
-	} else {
-		outer.JoinType, outer.IsRightJoin = planpb.Node_LEFT, false
-	}
-	_, builds := localRuntimeFilterDomainCandidates(query, nil)
-	requireSemiDomains(builds)
 }

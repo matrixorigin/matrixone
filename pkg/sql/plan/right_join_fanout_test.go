@@ -96,9 +96,11 @@ func TestRightJoinBuildSideCountsFanout(t *testing.T) {
 	}
 }
 
-// The planner decides the hash side again after the estimates change. Each
-// decision must follow the estimates of its own pass in both directions.
-func TestRightJoinBuildSideFollowsLatestEstimates(t *testing.T) {
+// The planner decides the hash side again after the estimates change. The
+// fan-out check uses the estimates of each pass: it removes a right-sided
+// choice made on an earlier pass once the left input becomes a many-to-many
+// product, and it does not block the choice once that product is gone.
+func TestRightJoinBuildSideFanoutUsesLatestEstimates(t *testing.T) {
 	for _, joinType := range []planpb.Node_JoinType{
 		planpb.Node_LEFT, planpb.Node_SEMI, planpb.Node_ANTI, planpb.Node_SINGLE,
 	} {
@@ -107,8 +109,8 @@ func TestRightJoinBuildSideFollowsLatestEstimates(t *testing.T) {
 			firstNDV, secondNDV  float64
 			firstWant, finalWant bool
 		}{
-			{"right side becomes many to many", 450_000, 10_000, true, false},
-			{"right side becomes unique", 10_000, 450_000, false, true},
+			{"left input becomes many to many", 450_000, 10_000, true, false},
+			{"left input becomes unique", 10_000, 450_000, false, true},
 		} {
 			t.Run(joinType.String()+"/"+tc.name, func(t *testing.T) {
 				builder := graphPlanBuilder(t, joinType, 450_000, tc.firstNDV)
@@ -121,6 +123,29 @@ func TestRightJoinBuildSideFollowsLatestEstimates(t *testing.T) {
 				require.Equal(t, tc.finalWant, builder.qry.Nodes[5].IsRightJoin)
 			})
 		}
+	}
+}
+
+// Fan-out on the right input never makes a right-sided choice: the ordinary
+// comparison alone decides to build on the left input.
+func TestRightJoinBuildSideFanoutNeverChoosesRight(t *testing.T) {
+	for _, joinType := range []planpb.Node_JoinType{
+		planpb.Node_LEFT, planpb.Node_SEMI, planpb.Node_ANTI, planpb.Node_SINGLE,
+	} {
+		t.Run(joinType.String(), func(t *testing.T) {
+			builder := graphPlanBuilder(t, joinType, 450_000, 10_000)
+			join := builder.qry.Nodes[5]
+			join.Children[0], join.Children[1] = join.Children[1], join.Children[0]
+			ReCalcNodeStats(5, builder, false, false, false)
+			left, right := builder.qry.Nodes[join.Children[0]], join.Children[1]
+			require.GreaterOrEqual(t, left.Stats.Outcnt*1.2, builder.qry.Nodes[right].Stats.Outcnt,
+				"the ordinary comparison keeps the right input as the hash side")
+			require.Less(t, left.Stats.Outcnt*1.2, builder.fanoutAwareRows(right),
+				"counting fan-out, the left input is the smaller one")
+
+			builder.determineBuildAndProbeSide(5, false)
+			require.False(t, join.IsRightJoin)
+		})
 	}
 }
 

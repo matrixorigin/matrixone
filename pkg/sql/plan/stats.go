@@ -2730,18 +2730,23 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 				node.IsRightJoin = false
 			}
 		}
-		// A right-sided join retains every left row. Joins on non-unique keys
-		// multiply rows, which Outcnt does not model; compare fan-out aware sizes
-		// so that such a product streams through the probe side.
-		leftBuildRows = max(leftBuildRows, builder.fanoutAwareRows(node.Children[0]))
-		rightBuildRows := builder.fanoutAwareRows(node.Children[1])
 		//right joins does not support non equal join for now
-		// The planner decides again after the estimates change, so the choice
-		// follows the current comparison and never keeps an earlier one.
 		if builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
-		} else {
-			node.IsRightJoin = builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightBuildRows
+		} else if builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightChild.Stats.Outcnt {
+			node.IsRightJoin = true
+		}
+		// A right-sided join builds its hash table on the left input. Joins on
+		// non-unique keys multiply rows, which Outcnt does not model. When the
+		// left input is such a product, compare fan-out aware sizes and keep the
+		// product on the probe side unless it is still the smaller input. This
+		// check only ever removes a right-sided choice, on the estimates of the
+		// current pass; it never makes one.
+		if node.IsRightJoin {
+			if leftFanout := builder.fanoutAwareRows(node.Children[0]); leftFanout > leftBuildRows &&
+				leftFanout*1.2 >= builder.fanoutAwareRows(node.Children[1]) {
+				node.IsRightJoin = false
+			}
 		}
 
 	case plan.Node_ASOF, plan.Node_ASOF_LEFT:
