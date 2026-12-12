@@ -24,3 +24,9 @@ select * from dest2 order by id;
 2  ¦  24  ¦  cc  ¦  1.5  ¦  2.25  𝄀
 4  ¦  0  ¦  cc  ¦  1.5  ¦  2.25
 drop database odku_ordered_select_defaults;
+select count(*) as leftover_databases from information_schema.schemata
+where schema_name = 'odku_ordered_select_defaults';
+➤ leftover_databases[-5,64,0]  𝄀
+0
+show databases like 'odku_ordered_select_defaults';
+➤ Database[12,-1,0]
