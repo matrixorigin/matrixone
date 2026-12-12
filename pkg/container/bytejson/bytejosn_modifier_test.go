@@ -520,3 +520,17 @@ func Test_appendBinaryValElem(t *testing.T) {
 		})
 	}
 }
+
+func TestCompareByteJSONStoredImages(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"[]", "[1]"}, {"[1]", "[1,null]"}, {"[1,2]", "[1,3]"},
+		{"{}", "{\"a\":null}"}, {"{\"a\":[]}", "{\"a\":[1]}"},
+		{"{\"a\":1}", "{\"b\":1}"}, {"null", "[null]"},
+		{"false", "true"}, {"1", "2"}, {"\"\"", "\"a\""}, {"null", "\"null\""},
+	} {
+		a, b := mustParseByteJson(t, pair[0]), mustParseByteJson(t, pair[1])
+		require.Zero(t, CompareByteJson(a, mustParseByteJson(t, pair[0])), pair)
+		require.NotZero(t, CompareByteJson(a, b), pair)
+		require.Equal(t, CompareByteJson(a, b), -CompareByteJson(b, a), pair)
+	}
+}

@@ -101,7 +101,7 @@ func TestODKUDirectRunsPreserveOwnerOrder(t *testing.T) {
 			child.WithBatchs([]*batch.Batch{input})
 			arg.CountMatchedNoops = true
 			var published []uint64
-			arg.PublishAffectedRows = func(n uint64) error { published = append(published, n); return nil }
+			arg.PublishAffectedRows = func(n, _, _ uint64) error { published = append(published, n); return nil }
 			require.NoError(t, arg.Prepare(proc))
 			out, err := arg.Call(proc)
 			require.NoError(t, err)
@@ -155,7 +155,7 @@ func TestODKUFirstSeenUpdatesAndRepeatedTargets(t *testing.T) {
 		}
 		child.WithBatchs([]*batch.Batch{first, second})
 		var published []uint64
-		arg.PublishAffectedRows = func(n uint64) error { published = append(published, n); return nil }
+		arg.PublishAffectedRows = func(n, _, _ uint64) error { published = append(published, n); return nil }
 		require.NoError(t, arg.Prepare(proc))
 		out, err := arg.Call(proc)
 		if fail {
@@ -233,7 +233,7 @@ func TestODKUDirectNoopMatchesNormalActions(t *testing.T) {
 					counter := &countedNoopColumn{ExpressionExecutor: arg.ctr.actions.assignments[0]}
 					arg.ctr.actions.assignments[0] = counter
 					published, publications := uint64(0), 0
-					arg.PublishAffectedRows = func(n uint64) error { published = n; publications++; return nil }
+					arg.PublishAffectedRows = func(n, _, _ uint64) error { published = n; publications++; return nil }
 					var encoded bytes.Buffer
 					for {
 						out, err := arg.Call(proc)

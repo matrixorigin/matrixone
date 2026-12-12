@@ -16,8 +16,11 @@ package compile
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -116,4 +119,40 @@ func TestInternalExecutorWarningGeneration(t *testing.T) {
 	ctx = attachInternalExecutorWarnings(ctx, warnings)
 	require.Same(t, warnings, getInternalExecutorWarnings(ctx))
 	warnings.Discard()
+}
+
+func TestInternalNoopUpdateAndCompileReuse(t *testing.T) {
+	c, _ := newRunLifecycleCompile(t)
+	defer c.Release()
+	c.sql = "update sys_daemon_task set task_runner = task_runner where task_id=1"
+	(&txnExecutor{}).configureCompile(c, c.sql, executor.StatementOption{})
+	c.updateChanged = &atomic.Uint64{}
+	owner := &allocationLifecycleOwnerOperator{MockOperator: colexec.NewMockOperator()}
+	owner.WithEndOfDataCallback(func() { c.addAffectedRows(1) })
+	scope := newScope(Normal)
+	scope.Proc, scope.RootOp = c.proc.NewNoContextChildProc(0), owner
+	c.scopes = []*Scope{scope}
+	c.anal.qry = c.pn.GetQuery()
+	result, err := c.Run(0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, result.AffectRows)
+	require.EqualValues(t, 0, result.Update.Changed)
+	require.NoError(t, c.Reset(c.proc, time.Now(), nil, "execute user_update"))
+	require.False(t, c.clientFoundRows)
+	require.Zero(t, c.getAffectedRows())
+}
+
+func TestFoundRowsCompilePoolReset(t *testing.T) {
+	c := allocateNewCompile(newIssue27261Process(t))
+	c.SetClientFoundRows(true)
+	c.updateChanged = &atomic.Uint64{}
+	c.insertSource = &atomic.Uint64{}
+	pool := &singleCompilePool{}
+	c.releaseToPool(pool)
+	next := allocateNewCompileFromPool(newIssue27261Process(t), pool)
+	defer next.Release()
+	require.Same(t, c, next)
+	require.False(t, next.clientFoundRows)
+	require.Nil(t, next.updateChanged)
+	require.Nil(t, next.insertSource)
 }

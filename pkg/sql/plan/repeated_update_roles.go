@@ -252,6 +252,7 @@ func buildRepeatedRoleBranches(
 			if err != nil {
 				return nil, err
 			}
+			up.automaticAssignments++
 			up.updateColPosMap[col.Name] = oldWidth + len(values)
 			up.updateColLength++
 			values = append(values, value)

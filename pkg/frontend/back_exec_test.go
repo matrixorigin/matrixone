@@ -634,3 +634,22 @@ func TestBackExecExplicitRoleIdentityBeforeExecution(t *testing.T) {
 	identity.Mode = 2
 	require.Equal(t, uint32(1), be.backSes.currentRoleContext.Mode)
 }
+
+func TestBackSessionCallFoundRows(t *testing.T) {
+	ses := newFeatureLimitTestSession(t)
+	proto := &MysqlProtocolImpl{}
+	ses.respr = &MysqlResp{mysqlRrWr: proto}
+	for _, found := range []bool{true, false} {
+		proto.capability = CLIENT_PROTOCOL_41
+		if found {
+			proto.capability |= CLIENT_FOUND_ROWS
+		}
+		back := (&backSession{}).initFeSes(ses, nil, "", nil)
+		back.procedure = &procedureExecutionScope{}
+		nested := (&backSession{}).initFeSes(back, nil, "", nil)
+		proto.capability ^= CLIENT_FOUND_ROWS
+		require.Equal(t, found, sessionFoundRows(back))
+		require.Equal(t, found, sessionFoundRows(nested))
+	}
+	require.Equal(t, CLIENT_FOUND_ROWS, (&internalProtocol{}).GetU32(CAPABILITY))
+}

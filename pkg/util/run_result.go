@@ -18,6 +18,13 @@ type RunResult struct {
 	AffectRows uint64
 	// Update counts are independent of the client's CLIENT_FOUND_ROWS mode.
 	Update *UpdateRows
+	Insert *InsertRows
+}
+
+// InsertRows describes source actions, independent of writer fan-out and
+// the weighted affected-row count returned by ON DUPLICATE KEY UPDATE.
+type InsertRows struct {
+	Records, Duplicates uint64
 }
 
 type UpdateRows struct {

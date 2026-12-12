@@ -32,8 +32,10 @@ import (
 // callback records a provisional count in the current compilation attempt;
 // it runs once after successful input EOF, never on reset or failure.
 type Count struct {
-	Column  int
-	Publish func(uint64)
+	Column int
+	// RowsOnly counts the source before conflict processing, without a weight vector.
+	RowsOnly bool
+	Publish  func(uint64)
 
 	total    uint64
 	finished bool
@@ -83,6 +85,14 @@ func (op *Count) Call(proc *process.Process) (vm.CallResult, error) {
 		return vm.CancelResult, moerr.NewInternalErrorNoCtx("unexpected recursive batch in update count")
 	}
 	if input.Batch.IsEmpty() {
+		return input, nil
+	}
+	if op.RowsOnly {
+		n := uint64(input.Batch.RowCount())
+		if n > math.MaxUint64-op.total {
+			return vm.CancelResult, moerr.NewInternalErrorNoCtx("DML source count overflow")
+		}
+		op.total += n
 		return input, nil
 	}
 	if op.Column >= len(input.Batch.Vecs) || input.Batch.Vecs[op.Column] == nil ||

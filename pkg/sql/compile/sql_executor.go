@@ -550,18 +550,7 @@ func (exec *txnExecutor) Exec(
 		exec.opts.CNLabels(),
 		receiveAt,
 	)
-	c.SetQuerySchedulingIntent(exec.opts.QuerySchedulingIntent())
-	c.SetOriginSQL(sql)
-	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
-	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
-	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
-	c.replacementTable = statementOption.ReplacementTable()
-	c.disableRetry = exec.opts.DisableIncrStatement()
-	c.ignorePublish = statementOption.IgnorePublish()
-	c.alterCopyLineageReplacement = statementOption.AlterCopyLineageReplacement()
-	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()
-	c.disableLock = statementOption.DisableLock()
-	c.skipIndexTaskRegistration = statementOption.SkipIndexTaskRegistration()
+	exec.configureCompile(c, sql, statementOption)
 
 	defer c.Release()
 
@@ -788,4 +777,22 @@ func (exec *txnExecutor) getDatabase() string {
 		return exec.database
 	}
 	return exec.opts.Database()
+}
+
+func (exec *txnExecutor) configureCompile(c *Compile, sql string, statementOption executor.StatementOption) {
+	// Catalog and lease guards check ownership with no-op UPDATEs.
+	// Keep client row accounting independent of scheduler classification.
+	c.SetClientFoundRows(true)
+	c.SetQuerySchedulingIntent(exec.opts.QuerySchedulingIntent())
+	c.SetOriginSQL(sql)
+	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
+	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
+	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
+	c.replacementTable = statementOption.ReplacementTable()
+	c.disableRetry = exec.opts.DisableIncrStatement()
+	c.ignorePublish = statementOption.IgnorePublish()
+	c.alterCopyLineageReplacement = statementOption.AlterCopyLineageReplacement()
+	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()
+	c.disableLock = statementOption.DisableLock()
+	c.skipIndexTaskRegistration = statementOption.SkipIndexTaskRegistration()
 }

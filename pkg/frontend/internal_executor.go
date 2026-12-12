@@ -377,7 +377,7 @@ func (ip *internalProtocol) GetU32(id PropertyID) uint32 {
 	case CONNID:
 		return ip.ConnectionID()
 	case CAPABILITY:
-		return 0
+		return CLIENT_FOUND_ROWS
 	}
 	return math.MaxUint32
 }

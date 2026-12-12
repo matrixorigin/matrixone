@@ -309,6 +309,7 @@ type Compile struct {
 	// affectRows stores the number of rows affected while insert / update / delete
 	affectRows      *atomic.Uint64
 	updateChanged   *atomic.Uint64
+	insertSource    *atomic.Uint64
 	odkuResult      *odkuAttemptResult
 	clientFoundRows bool
 	// cn address

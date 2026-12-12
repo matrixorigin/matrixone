@@ -3332,7 +3332,7 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 		node.Children[i] = builder.removeUnnecessaryProjections(childID)
 	}
 
-	if node.NodeType != plan.Node_PROJECT {
+	if node.NodeType != plan.Node_PROJECT || node.UpdateCountCtx != nil {
 		return nodeID
 	}
 	childNodeID := node.Children[0]

@@ -144,6 +144,7 @@ func NewCompile(
 	c.stmt = stmt
 	c.addr = addr
 	c.isInternal = isInternal
+	c.clientFoundRows = isInternal
 	c.cnLabel = cloneCNLabels(cnLabel)
 	// SessionInfo is shared by local child processes and serialized for remote
 	// scopes. Keep a separate snapshot because Compile.Release clears cnLabel.
@@ -243,9 +244,13 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 
 	c.fill = fill
 	c.sql = sql
+	c.clientFoundRows = c.isInternal
 	c.affectRows.Store(0)
 	if c.updateChanged != nil {
 		c.updateChanged.Store(0)
+	}
+	if c.insertSource != nil {
+		c.insertSource.Store(0)
 	}
 	c.executionGeneration = 0
 	c.retryTimes = 0
@@ -338,6 +343,7 @@ func (c *Compile) clear() {
 	c.retryTimes = 0
 	c.affectRows.Store(0)
 	c.updateChanged = nil
+	c.insertSource = nil
 	c.addr = ""
 	c.db = ""
 	c.tenant = ""
@@ -368,6 +374,7 @@ func (c *Compile) clear() {
 	c.startAt = time.Time{}
 	c.needLockMeta = false
 	c.isInternal = false
+	c.clientFoundRows = false
 	c.resourceAttemptOwnerEligible = false
 	c.allocationAccountRegistry = nil
 	c.allocationAccountLimit = 0
@@ -630,7 +637,7 @@ func (c *Compile) IsSingleScope(ss []*Scope) bool {
 	return len(ss) == 1 && ss[0].NodeInfo.Mcpu == 1
 }
 
-// SetClientFoundRows supplies the negotiated MySQL counting mode for ODKU.
+// SetClientFoundRows supplies the negotiated MySQL counting mode for UPDATE and ODKU.
 func (c *Compile) SetClientFoundRows(found bool) {
 	c.clientFoundRows = found
 }
@@ -1407,6 +1414,10 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+		if node.UpdateCountCtx != nil && node.UpdateCountCtx.Column == plan2.CountSourceRows {
+			c.insertSource = &atomic.Uint64{}
+			ss = c.compileDMLCount(ss, &updateunique.Count{RowsOnly: true, Publish: c.insertSource.Store})
+		}
 		return ss, nil
 	case plan.Node_AGG:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -1684,16 +1695,13 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 		ss = c.compileProjection(node, ss)
 		if node.UpdateCountCtx != nil && !c.isInternal {
-			// One coordinator-local owner sees each accepted target row once.
-			// Publish only on EOF and discard the counter on a failed attempt.
-			if len(ss) != 1 || ss[0].NodeInfo.Mcpu != 1 || ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr) {
-				ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
+			if c.updateChanged == nil {
+				c.updateChanged = &atomic.Uint64{}
 			}
-			c.updateChanged = &atomic.Uint64{}
-			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: c.updateChanged.Store}
-			count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
-			ss[0].setRootOperator(count)
-			c.anal.isFirst = false
+			// Legacy joined UPDATE has one producer for each distinct target.
+			changed := c.updateChanged
+			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: func(n uint64) { changed.Add(n) }}
+			ss = c.compileDMLCount(ss, count)
 		}
 		return ss, nil
 	case plan.Node_VECTOR_QUERY_TOP:
@@ -6430,6 +6438,18 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	rs.Proc.Reg.MergeReceivers = receivers
 	return []*Scope{rs}, nil
+}
+
+// Count once at a coordinator-local boundary. The operator publishes only
+// on successful EOF, into a counter owned by this compilation attempt.
+func (c *Compile) compileDMLCount(ss []*Scope, count *updateunique.Count) []*Scope {
+	if len(ss) != 1 || ss[0].NodeInfo.Mcpu != 1 || ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr) {
+		ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
+	}
+	count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(count)
+	c.anal.isFirst = false
+	return ss
 }
 
 func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*Scope, error) {

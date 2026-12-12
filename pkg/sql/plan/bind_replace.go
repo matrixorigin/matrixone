@@ -54,6 +54,9 @@ func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContex
 		return 0, err
 	}
 
+	if _, values := stmt.Rows.Select.(*tree.ValuesClause); !values {
+		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountSourceRows}
+	}
 	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes)
 }
 

@@ -27,22 +27,13 @@ func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint16) str
 	}
 	switch st := stmt.(type) {
 	case *tree.Insert:
-		if st.Rows == nil {
-			return ""
-		}
-		records, duplicates := result.AffectRows, uint64(0)
-		if values, ok := st.Rows.Select.(*tree.ValuesClause); ok {
-			if len(values.Rows) <= 1 {
-				return ""
-			}
-			records = uint64(len(values.Rows))
-			if len(st.OnDuplicateUpdate) == 1 && st.OnDuplicateUpdate[0] == nil && records > result.AffectRows {
-				duplicates = records - result.AffectRows
-			} else if result.AffectRows > records {
-				duplicates = result.AffectRows - records
-			}
-		}
-		return fmt.Sprintf("Records: %d  Duplicates: %d  Warnings: %d", records, duplicates, warnings)
+		ignore := len(st.OnDuplicateUpdate) == 1 && st.OnDuplicateUpdate[0] == nil
+		return insertOKInfo(st.Rows, result, warnings, ignore, false)
+	case *tree.Replace:
+		return insertOKInfo(st.Rows, result, warnings, false, true)
+	case *tree.Load:
+		// LOAD uses the insert-only writer and reports accepted input rows.
+		return fmt.Sprintf("Records: %d  Deleted: 0  Skipped: 0  Warnings: %d", result.AffectRows, warnings)
 	case *tree.Update:
 		matched, changed := result.AffectRows, result.AffectRows
 		if result.Update != nil {
@@ -51,4 +42,27 @@ func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint16) str
 		return fmt.Sprintf("Rows matched: %d  Changed: %d  Warnings: %d", matched, changed, warnings)
 	}
 	return ""
+}
+
+func insertOKInfo(rows *tree.Select, result *util.RunResult, warnings uint16, ignore, replace bool) string {
+	if rows == nil {
+		return ""
+	}
+	records, duplicates := result.AffectRows, uint64(0)
+	if values, ok := rows.Select.(*tree.ValuesClause); ok {
+		if len(values.Rows) <= 1 {
+			return ""
+		}
+		records = uint64(len(values.Rows))
+		if ignore && records > result.AffectRows {
+			duplicates = records - result.AffectRows
+		}
+		if replace && result.AffectRows > records {
+			duplicates = result.AffectRows - records
+		}
+	}
+	if result.Insert != nil {
+		records, duplicates = result.Insert.Records, result.Insert.Duplicates
+	}
+	return fmt.Sprintf("Records: %d  Duplicates: %d  Warnings: %d", records, duplicates, warnings)
 }

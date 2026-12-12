@@ -45,6 +45,10 @@ func (bc *BindContext) bindInsertRoleRules(stmt *tree.Insert) {
 	}
 }
 
+// CountSourceRows denotes an unweighted source projection. LOCK and SINK
+// owners instead identify a concrete non-negative weight column.
+const CountSourceRows int32 = -1
+
 func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext) (int32, error) {
 	bindCtx.bindInsertRoleRules(stmt)
 	// INSERT IGNORE (OnDuplicateUpdate == [nil]) downgrades over-length
@@ -106,6 +110,11 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	lastNodeID, colName2Idx, skipUniqueIdx, err := builder.initInsertReplaceStmtWithCTEReuse(bindCtx, stmt.Rows, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], false, false, len(stmt.OnDuplicateUpdate) == 0 && !stmt.HasReturning())
 	if err != nil {
 		return 0, err
+	}
+
+	if builder.isInsertIgnore {
+		// Record the actual source before CHECK, FK and unique-key filters.
+		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountSourceRows}
 	}
 
 	// The irregular-index maintenance source is set up inside

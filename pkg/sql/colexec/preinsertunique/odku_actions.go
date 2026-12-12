@@ -57,6 +57,7 @@ type odkuActions struct {
 	targetReady         bool
 	target              int64
 	logicalAffected     uint64
+	records, duplicates uint64
 	countPublished      bool
 }
 
@@ -712,6 +713,7 @@ func (preInsertUnique *PreInsertUnique) insertODKUSourceRun(proc *process.Proces
 			a.targetReady = false
 			preInsertUnique.ctr.lastOrdinal = odkuSourceOrdinalAt(a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow-1)
 			a.logicalAffected += uint64(n)
+			a.records += uint64(n)
 			return nil
 		}
 	}
@@ -814,6 +816,13 @@ func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process
 func (preInsertUnique *PreInsertUnique) finishODKUAction(proc *process.Process, weight uint64) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	preInsertUnique.ctr.lastOrdinal = vector.GetFixedAtNoTypeCheck[int64](a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow)
+	// Count the action before mapping a matched no-op to the same wire
+	// weight as an insert. FOUND_ROWS reports touched duplicates, otherwise
+	// only actually updated duplicates contribute to the info string.
+	a.records++
+	if weight == 2 || (weight == 0 && preInsertUnique.CountMatchedNoops) {
+		a.duplicates++
+	}
 	if weight == 0 && preInsertUnique.CountMatchedNoops {
 		weight = 1
 	}
@@ -1057,7 +1066,7 @@ func (preInsertUnique *PreInsertUnique) callODKUActions(proc *process.Process) (
 				if preInsertUnique.ctr.buf.IsEmpty() {
 					if !a.countPublished {
 						if preInsertUnique.PublishAffectedRows != nil {
-							if err := preInsertUnique.PublishAffectedRows(a.logicalAffected); err != nil {
+							if err := preInsertUnique.PublishAffectedRows(a.logicalAffected, a.records, a.duplicates); err != nil {
 								return vm.CancelResult, err
 							}
 						}

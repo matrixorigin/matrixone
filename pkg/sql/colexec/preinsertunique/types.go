@@ -64,7 +64,7 @@ type PreInsertUnique struct {
 	PriorDataView engine.StatementKeyView
 	LockKeys      func(*process.Process, int, *vector.Vector) error
 	// Compile binds an attempt-owned result slot; it survives operator Reset.
-	PublishAffectedRows func(uint64) error
+	PublishAffectedRows func(affected, records, duplicates uint64) error
 	CountMatchedNoops   bool
 
 	packers            util.PackerList

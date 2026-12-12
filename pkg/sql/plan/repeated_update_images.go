@@ -72,6 +72,35 @@ func appendRepeatedImages(
 		if err != nil {
 			return -1, err
 		}
+		// A later alias must preserve the last accepted image if its
+		// explicit assignments do not change the row. Automatic values
+		// occupy the suffix appended by buildRepeatedRoleBranches.
+		if up.automaticAssignments > 0 {
+			explicit := len(names) - up.automaticAssignments
+			same, err := builder.updateRowsEqual(table, input, 0, func(idx int, name string) (int32, int32, bool) {
+				pos, assigned := up.updateColPosMap[name]
+				if !assigned || pos-oldWidth >= explicit {
+					return 0, 0, false
+				}
+				return int32(current[idx]), int32(values[i][pos-oldWidth]), true
+			})
+			if err != nil {
+				return -1, err
+			}
+			for j := explicit; j < len(names); j++ {
+				old := input[current[table.Name2ColIndex[names[j]]]]
+				next := values[i][j]
+				value := DeepCopyExpr(old)
+				if same != nil {
+					value, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*Expr{DeepCopyExpr(same), value, input[next]})
+					if err != nil {
+						return -1, err
+					}
+				}
+				values[i][j] = len(input)
+				input = append(input, value)
+			}
+		}
 		activePos := len(input)
 		input = append(input, active)
 		last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: input}, bindCtx)
@@ -121,14 +150,10 @@ func appendRepeatedImages(
 			UpdateUniqueCtx: &planpb.UpdateUniqueCtx{RowId: int32(first.rowIdPos), Active: int32(activePos), Keys: keys, Values: pairs, Checks: checks},
 		}, bindCtx)
 		output = getProjectionByLastNode(builder, last)
-		count, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*planpb.Expr{
-			output[base], makePlan2Uint64ConstExprWithType(1), makePlan2Uint64ConstExprWithType(0),
-		})
-		if err != nil {
-			return -1, err
-		}
+		// All aliases for this physical RowID share one matched row.
+		accepted := output[base]
 		if countPos >= 0 {
-			count, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "+", []*planpb.Expr{output[countPos], count})
+			accepted, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*planpb.Expr{output[countPos], accepted})
 			if err != nil {
 				return -1, err
 			}
@@ -140,7 +165,7 @@ func appendRepeatedImages(
 			compact = append(compact, output[pos])
 		}
 		countPos = len(compact)
-		compact = append(compact, count)
+		compact = append(compact, accepted)
 		nextEligible := make(map[string]int, len(asyncEligible))
 		for _, name := range asyncColumns {
 			previous, alreadyUpdated := asyncEligible[name]
@@ -209,10 +234,17 @@ func appendRepeatedImages(
 	// Every participant has a non-NULL RowID from the role expander.
 	first.needAggFilter = false
 	first.logicalAffectedRows = true
+	first.countChanges = true
 	first.asyncDatalinkAdmitted = true
 
 	projectCountPos := len(project)
-	project = append(project, output[countPos])
+	weight, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*planpb.Expr{
+		output[countPos], makePlan2Uint64ConstExprWithType(1), makePlan2Uint64ConstExprWithType(0),
+	})
+	if err != nil {
+		return -1, err
+	}
+	project = append(project, weight)
 	for _, name := range asyncColumns {
 		if pos, ok := asyncEligible[name]; ok {
 			asyncEligible[name] = len(project)

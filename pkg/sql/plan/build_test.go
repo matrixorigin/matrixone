@@ -2751,8 +2751,11 @@ func TestUpdateFallbackGeneratedColumnsUseOnUpdateAfterRewrite(t *testing.T) {
 	}
 
 	node := requireFallbackSourceProjectNode(t, logicPlan.GetQuery(),
-		len(mock.ctxt.tables["emp"].Cols)+2+len(mock.ctxt.tables["dept"].Cols)+1, "on-update-marker")
-	if !exprContainsStringLiteral(node.ProjectList[len(mock.ctxt.tables["emp"].Cols)+1], "job-on-update") {
+		len(mock.ctxt.tables["emp"].Cols)+3+len(mock.ctxt.tables["dept"].Cols)+1, "on-update-marker")
+	automatic := node.ProjectList[len(mock.ctxt.tables["emp"].Cols)+1]
+	require.True(t, exprContainsFuncName(automatic, "if"))
+	require.True(t, exprContainsFuncName(automatic, "<=>"))
+	if !exprContainsStringLiteral(node.ProjectList[len(mock.ctxt.tables["emp"].Cols)+2], "job-on-update") {
 		t.Fatalf("generated column should use ON UPDATE expression, got %v", node.ProjectList)
 	}
 }
