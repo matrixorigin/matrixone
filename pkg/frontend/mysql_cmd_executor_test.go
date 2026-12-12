@@ -3608,9 +3608,13 @@ func Test_mce(t *testing.T) {
 
 		ec := newTestExecCtx(ctx, ctrl)
 
+		questionsBefore := frontendQuestions.Load()
 		resp, err := ExecRequest(ses, ec, req)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(resp, convey.ShouldBeNil)
+		// COM_STATISTICS Questions advances once per statement of a batch, not
+		// once per COM_QUERY packet (create table + select + the self-handled ones).
+		convey.So(frontendQuestions.Load()-questionsBefore, convey.ShouldEqual, uint64(2+len(self_handle_sql)))
 
 		req = &Request{
 			cmd:  COM_INIT_DB,
@@ -3628,6 +3632,19 @@ func Test_mce(t *testing.T) {
 		resp, err = ExecRequest(ses, ec, req)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(resp.category, convey.ShouldEqual, OkResponse)
+
+		// COM_STATISTICS (mysqli::stat) answers with the statistics text
+		// instead of an "unsupported command" error (#34277).
+		req = &Request{
+			cmd: COM_STATISTICS,
+		}
+
+		resp, err = ExecRequest(ses, ec, req)
+		convey.So(err, convey.ShouldBeNil)
+		convey.So(resp.category, convey.ShouldEqual, StatisticsResponse)
+		convey.So(resp.data, convey.ShouldStartWith, "Uptime: ")
+		convey.So(resp.data, convey.ShouldContainSubstring, "  Threads: ")
+		convey.So(resp.data, convey.ShouldContainSubstring, "  Questions: ")
 
 		req = &Request{
 			cmd:  COM_QUIT,

@@ -357,9 +357,23 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 		return diagnostic
 	}
 
+	// Whatever the AST path below returns, the text that leaves this boundary
+	// must not carry an account password. This also covers statements that are
+	// only known as text here: PREPARE ... FROM '<account DDL>' wrappers (the
+	// outer PrepareString/PrepareStmt is not a CreateUser/AlterUser) and
+	// parse-error records, which have no AST at all.
+	return redactAccountPasswordLiterals(redactStatementASTForLogging(statement, text))
+}
+
+func redactStatementASTForLogging(statement tree.Statement, text string) string {
 	switch stmt := statement.(type) {
 	case *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog,
 		*tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection:
+		return tree.String(statement, dialect.MYSQL)
+	case *tree.CreateUser, *tree.AlterUser:
+		// IDENTIFIED [WITH <plugin>] BY '<password>' carries the password as a
+		// literal; AccountIdentified.Format renders it as '******', so the
+		// re-rendered statement is the safe recorded representation.
 		return tree.String(statement, dialect.MYSQL)
 	case *tree.CreateTable:
 		// A datastream external table's WITH options may carry an 'apikey'
@@ -379,7 +393,13 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 // redactStatementErrorForLogging replaces a parser echo of __mo_query before it
 // reaches a client, statement telemetry, or the terminal statement logger.
 func redactStatementErrorForLogging(err error, text string) error {
-	if err == nil || moerr.IsMoErrCode(err, moerr.ErrUnsupportedPS) || sqlmongodb.RedactSQLForDiagnostics(text) == text {
+	if err == nil || moerr.IsMoErrCode(err, moerr.ErrUnsupportedPS) {
+		return err
+	}
+	if sqlmongodb.RedactSQLForDiagnostics(text) == text {
+		if msg := err.Error(); redactAccountPasswordLiterals(msg) != msg {
+			return moerr.NewParseErrorNoCtx(redactAccountPasswordLiterals(msg))
+		}
 		return err
 	}
 	return moerr.NewParseErrorNoCtx("parse error in <redacted MongoDB __mo_query statement>")
@@ -3664,6 +3684,12 @@ func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) erro
 			Hostname: u.Hostname,
 		}
 		if u.AuthOption != nil {
+			if err := checkAccountAuthPlugin(execCtx.reqCtx, u.AuthOption); err != nil {
+				return err
+			}
+			if s, ok := ses.(*Session); ok {
+				noteAccountAuthPluginAlias(s, u.AuthOption)
+			}
 			v.AuthExist = true
 			v.IdentTyp = u.AuthOption.Typ
 			switch v.IdentTyp {
@@ -3681,6 +3707,50 @@ func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) erro
 
 	//step1 : create the user
 	return InitUser(execCtx.reqCtx, ses.(*Session), tenant, cu)
+}
+
+// effectiveAccountAuthPlugin resolves the plugin named by
+// `IDENTIFIED WITH <plugin> BY 'password'` to the authentication method
+// MatrixOne actually applies. MatrixOne stores one password verifier and
+// negotiates the handshake plugin itself, so each admitted name is a
+// compatibility spelling of "mysql_native_password". It returns "" for a name
+// that is not admitted, including the empty name.
+func effectiveAccountAuthPlugin(name string) string {
+	switch strings.ToLower(name) {
+	case "mysql_native_password", "caching_sha2_password", "sha256_password":
+		return "mysql_native_password"
+	}
+	return ""
+}
+
+// checkAccountAuthPlugin admits the MySQL authentication plugins that resolve
+// through effectiveAccountAuthPlugin and rejects every other selection, an
+// explicitly empty name included, rather than silently ignoring it.
+func checkAccountAuthPlugin(ctx context.Context, ident *tree.AccountIdentified) error {
+	if ident == nil || (ident.AuthPlugin == "" && !ident.AuthPluginSet) {
+		return nil
+	}
+	if effectiveAccountAuthPlugin(ident.AuthPlugin) == "" {
+		return moerr.NewNotSupportedf(ctx, "authentication plugin '%s'", ident.AuthPlugin)
+	}
+	return nil
+}
+
+// noteAccountAuthPluginAlias tells the SQL caller when an admitted plugin name
+// is only a compatibility spelling: the account is created with MatrixOne's
+// single password verifier and authenticates through mysql_native_password, not
+// through the plugin that was named. Provisioning tools can read it from SHOW
+// WARNINGS; the statement still succeeds.
+func noteAccountAuthPluginAlias(ses *Session, ident *tree.AccountIdentified) {
+	if ses == nil || ident == nil || (ident.AuthPlugin == "" && !ident.AuthPluginSet) {
+		return
+	}
+	effective := effectiveAccountAuthPlugin(ident.AuthPlugin)
+	if effective == "" || strings.EqualFold(ident.AuthPlugin, effective) {
+		return
+	}
+	ses.AppendWarningDiagnostic(moerr.ER_WARN_LEGACY_SYNTAX_CONVERTED,
+		fmt.Sprintf("Authentication plugin '%s' is accepted as a compatibility alias; the account authenticates with %s", ident.AuthPlugin, effective))
 }
 
 // handleDropUser drops the user for the tenant
@@ -3704,6 +3774,12 @@ func handleAlterUser(ses FeSession, execCtx *ExecCtx, st *tree.AlterUser) error 
 			Hostname: su.Hostname,
 		}
 		if su.AuthOption != nil {
+			if err := checkAccountAuthPlugin(execCtx.reqCtx, su.AuthOption); err != nil {
+				return err
+			}
+			if s, ok := ses.(*Session); ok {
+				noteAccountAuthPluginAlias(s, su.AuthOption)
+			}
 			u.AuthExist = true
 			u.IdentTyp = su.AuthOption.Typ
 			switch u.IdentTyp {
@@ -7032,6 +7108,12 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	for i := 0; i < len(cws); i++ {
 		cw := cws[i]
 		stmt := cw.GetAst()
+		if i > 0 && ses.GetCmd() == COM_QUERY {
+			// The COM_QUERY packet counted its first statement. Every further
+			// statement of the batch is a question when it is reached, even if
+			// it later fails, like MySQL's per-statement Questions advance.
+			frontendQuestions.Add(1)
+		}
 		// The assignment performed by SELECT ... INTO @var changes the
 		// variable's bind-time type.  Do not cache this statement after it has
 		// run; setUserDefinedVarWithTypeAndReplayability clears the existing cache, but
@@ -7715,6 +7797,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	var sql string
 	ses.Debugf(execCtx.reqCtx, "cmd %v", req.GetCmd())
 	ses.SetCmd(req.GetCmd())
+	commandSequence := frontendQuestions.Add(1)
 	switch req.GetCmd() {
 	case COM_QUIT:
 		return resp, moerr.GetMysqlClientQuit()
@@ -7768,6 +7851,13 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	case COM_PING:
 		setRowCount(ses, ses.GetProc(), 0)
 		resp = NewGeneralOkResponse(COM_PING, ses.GetTxnHandler().GetServerStatus())
+
+		return resp, nil
+
+	case COM_STATISTICS:
+		// MySQL answers COM_STATISTICS with one string<EOF> packet rather than
+		// an OK packet; mysqli::stat() and mysqladmin status depend on it.
+		resp = NewResponse(StatisticsResponse, 0, 0, 0, ses.GetTxnHandler().GetServerStatus(), int(COM_STATISTICS), comStatisticsText(ses, commandSequence))
 
 		return resp, nil
 

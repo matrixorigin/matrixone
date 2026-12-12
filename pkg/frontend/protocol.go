@@ -36,6 +36,9 @@ const (
 	ResultResponse
 	// LocalInfileRequest local infile message
 	LocalInfileRequest
+	// StatisticsResponse is the human-readable string<EOF> packet that
+	// answers COM_STATISTICS. It is neither an OK nor a result set.
+	StatisticsResponse
 )
 
 const (
@@ -371,6 +374,9 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 	case LocalInfileRequest:
 		s, _ := resp.data.(string)
 		return mp.WriteLocalInfileRequest(s)
+	case StatisticsResponse:
+		s, _ := resp.data.(string)
+		return mp.writePackets(mp.makeStatisticsPayload(s))
 	default:
 		return moerr.NewInternalErrorf(ctx, "unsupported response:%d ", resp.category)
 	}

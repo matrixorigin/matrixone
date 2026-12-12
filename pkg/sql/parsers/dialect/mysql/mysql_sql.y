@@ -10504,6 +10504,24 @@ user_identified:
         Str: tree.NewNumVal($3, $3, false, tree.P_char),
     }
     }
+|   IDENTIFIED WITH ident BY STRING
+    {
+    $$ = &tree.AccountIdentified{
+        Typ: tree.AccountIdentifiedByPassword,
+        Str: tree.NewNumVal($5, $5, false, tree.P_char),
+        AuthPlugin: $3.Compare(),
+        AuthPluginSet: true,
+    }
+    }
+|   IDENTIFIED WITH STRING BY STRING
+    {
+    $$ = &tree.AccountIdentified{
+        Typ: tree.AccountIdentifiedByPassword,
+        Str: tree.NewNumVal($5, $5, false, tree.P_char),
+        AuthPlugin: $3,
+        AuthPluginSet: true,
+    }
+    }
 
 name_string:
     ident

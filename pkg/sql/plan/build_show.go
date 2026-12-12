@@ -1018,7 +1018,7 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 }
 
 // TODO: Implement show target
-func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) {
+func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext, isPrepareStmt bool) (*Plan, error) {
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	sql := ""
 	switch stmt.Type {
@@ -1040,11 +1040,53 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) 
 		}
 	case tree.ShowTriggers:
 		return buildShowTriggers(stmt, ctx)
+	case tree.ShowPlugins:
+		// MySQL's five SHOW PLUGINS columns (#34280). MatrixOne has no
+		// loadable plugins; it reports the storage engine name it actually uses in
+		// DDL and the authentication method its handshake implements.
+		return buildShowPlugins(stmt, ctx, isPrepareStmt)
 	default:
 		sql = "select 1 where 0"
 	}
 	return returnByRewriteSQL(ctx, sql, ddlType)
 }
+
+// buildShowPlugins plans SHOW PLUGINS [LIKE | WHERE]. The authored filter is
+// bound in the statement's own prepare mode so a native prepare can bind a `?`
+// in it, and the result is exempt from the session's sql_select_limit: the
+// rows are capability metadata that clients probe (the storage engine row), not user
+// data that the row cap is meant to bound.
+func buildShowPlugins(stmt *tree.ShowTarget, ctx CompilerContext, isPrepareStmt bool) (*Plan, error) {
+	if stmt.Like != nil && stmt.Where != nil {
+		return nil, moerr.NewSyntaxError(ctx.GetContext(), "like clause and where clause cannot exist at the same time")
+	}
+	newStmt, err := getRewriteSQLStmt(ctx, showPluginsSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer newStmt.Free()
+	selectClause := newStmt.(*tree.Select).Select.(*tree.SelectClause)
+	if stmt.Where != nil {
+		selectClause.Where = stmt.Where
+	} else if stmt.Like != nil {
+		stmt.Like.Left = tree.NewUnresolvedColName("Name")
+		selectClause.Where = &tree.Where{Type: "where", Expr: stmt.Like}
+	}
+	queryPlan, err := BuildPlan(ctx, newStmt, isPrepareStmt, nil)
+	if err != nil {
+		return nil, err
+	}
+	if query := queryPlan.GetQuery(); query != nil {
+		query.ApplySqlSelectLimit = false
+	}
+	return queryPlan, nil
+}
+
+const showPluginsSQL = "SELECT `Name`, `Status`, `Type`, `Library`, `License` FROM (" +
+	"SELECT 'Tae' AS `Name`, 'ACTIVE' AS `Status`, 'STORAGE ENGINE' AS `Type`, " +
+	"CAST(NULL AS VARCHAR(64)) AS `Library`, 'GPL' AS `License` " +
+	"UNION ALL SELECT 'mysql_native_password', 'ACTIVE', 'AUTHENTICATION', " +
+	"CAST(NULL AS VARCHAR(64)), 'GPL') AS `plugins`"
 
 func buildShowLocks(stmt *tree.ShowLocks, ctx CompilerContext) (*Plan, error) {
 	ddlType := plan.DataDefinition_SHOW_TARGET
