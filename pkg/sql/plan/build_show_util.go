@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/csv"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -366,7 +367,7 @@ func constructCreateTableSQLWithCommentFormat(
 
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil {
 				onUpdateSQL := col.OnUpdate.OriginString
-				if renderPublicDefault && acceptsCurrentTimestampDefault(col.Typ) {
+				if renderPublicDefault {
 					if fn := legacyNoArgCurrentTimestamp(temporalDefaultSource(col.OnUpdate.Expr)); fn != nil {
 						onUpdateSQL = strings.ToUpper(fn.Func.ObjName) + "(6)"
 					} else if col.Typ.Id == int32(types.T_timestamp) && col.Typ.Scale > 0 {
@@ -2208,10 +2209,44 @@ func formatLegacyClockDefault(origin string, expr *plan.Expr) (string, error) {
 	}
 	defer stmt.Free()
 	rewrite := &legacyClockReplayVisitor{}
-	if _, ok := ast.Accept(rewrite); !ok || current != 0 || rewrite.calls != legacy {
+	if _, ok := ast.Accept(rewrite); !ok || current != 0 || rewrite.calls == 0 {
 		return "", moerr.NewInvalidInput(ctx, "cannot verify nested legacy timestamp default for replay")
 	}
-	return tree.StringWithOpts(ast, dialect.MYSQL, tree.WithSingleQuoteString()), nil
+	sql := tree.StringWithOpts(ast, dialect.MYSQL, tree.WithSingleQuoteString())
+	if rewrite.calls != legacy {
+		// NULLIF, IFNULL, simple CASE and BETWEEN can bind the same AST
+		// operand more than once. Verify the rewritten AST at bound cardinality.
+		binder := NewDefaultBinder(ctx, nil, nil, expr.Typ, nil)
+		bound, err := binder.bindPersistedExpr(ast, 0, false)
+		if err != nil {
+			return "", err
+		}
+		if !slices.Equal(replayClockBindings(expr, true), replayClockBindings(bound, false)) {
+			return "", moerr.NewInvalidInput(ctx, "cannot verify nested legacy timestamp default for replay")
+		}
+	}
+	return sql, nil
+}
+
+type replayClockBinding struct {
+	name  string
+	scale int32
+}
+
+func replayClockBindings(expr *plan.Expr, restoreLegacy bool) (clocks []replayClockBinding) {
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		fn := node.GetF()
+		if scale, ok := currentTimestampDefaultFSP(fn); ok {
+			if restoreLegacy && legacyNoArgCurrentTimestamp(node) != nil {
+				scale = 6
+			} else if len(fn.Args) == 0 {
+				scale = -1 // Distinguish an unrewritten call from explicit FSP 0.
+			}
+			clocks = append(clocks, replayClockBinding{fn.Func.ObjName, scale})
+		}
+		return nil
+	})
+	return clocks
 }
 
 type legacyClockReplayVisitor struct {

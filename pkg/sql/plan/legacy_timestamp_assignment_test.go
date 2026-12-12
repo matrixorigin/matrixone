@@ -600,3 +600,138 @@ func TestLegacyNestedClockDefaultReplayOnBigInt(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyExpandedClockDefaultReplay(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
+	mock := NewMockOptimizer(false, proc)
+	ctx := mock.ctxt.GetContext()
+	build := func(sql string) *planpb.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
+		require.NoError(t, err, sql)
+		return p.GetDdl().GetCreateTable().TableDef
+	}
+	for _, definition := range []struct {
+		name              string
+		expr              string
+		result            int64
+		nullAtWholeSecond bool
+	}{
+		{"nullif", "NULLIF(MICROSECOND(CURRENT_TIMESTAMP()), 0)", 123456, true},
+		{"ifnull", "IFNULL(NULLIF(MICROSECOND(NOW()), 0), MICROSECOND(LOCALTIME(3)))", 123456, false},
+		{"simple_case", "CASE MICROSECOND(LOCALTIMESTAMP()) WHEN 0 THEN NULL WHEN 123456 THEN 7 ELSE 8 END", 7, true},
+		{"not_between", "CASE WHEN MICROSECOND(CURRENT_TIMESTAMP()) NOT BETWEEN 0 AND 120000 THEN 9 ELSE 0 END", 9, false},
+	} {
+		t.Run(definition.name, func(t *testing.T) {
+			mock.ctxt.SetContext(context.WithValue(ctx, tableDumpLegacyClockKey{}, true))
+			source := build("CREATE TABLE clock_replay (id INT PRIMARY KEY, v BIGINT DEFAULT (" +
+				definition.expr + "))")
+			mock.ctxt.SetContext(ctx)
+			show, stmt, _, _, err := ConstructCreateTableSQLWithDependencies(&mock.ctxt, source, nil)
+			require.NoError(t, err)
+			defer stmt.Free()
+			cdc, _, err := ConstructCreateTableSQL(nil, source, nil, true, nil)
+			require.NoError(t, err)
+			eval := func(expr *planpb.Expr, check func(*vector.Vector)) {
+				t.Helper()
+				exec, err := colexec.NewExpressionExecutor(proc, expr)
+				require.NoError(t, err)
+				defer exec.Free()
+				out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+				require.NoError(t, err)
+				check(out)
+			}
+			for _, table := range []*planpb.TableDef{source, build(show), build(cdc)} {
+				for _, clock := range []time.Time{at, at.Truncate(time.Second)} {
+					proc.Base.UnixTime = clock.UnixNano()
+					expr, err := getDefaultExprForAssignment(t.Context(), table.Cols[1], "", proc, false)
+					require.NoError(t, err)
+					eval(expr, func(out *vector.Vector) {
+						if clock.Equal(at) {
+							require.False(t, out.IsNull(0))
+							require.Equal(t, definition.result, vector.GetFixedAtWithTypeCheck[int64](out, 0))
+						} else {
+							require.Equal(t, definition.nullAtWholeSecond, out.IsNull(0))
+							if !definition.nullAtWholeSecond {
+								require.Zero(t, vector.GetFixedAtWithTypeCheck[int64](out, 0))
+							}
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestStringClockAssignmentReplay(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	proc.Base.UnixTime = time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC).UnixNano()
+	mock := NewMockOptimizer(false, proc)
+	ctx := proc.Ctx
+	build := func(sql string) *planpb.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
+		require.NoError(t, err, sql)
+		return p.GetDdl().GetCreateTable().TableDef
+	}
+	for _, tc := range []struct {
+		name, clock, fraction string
+		legacy                bool
+	}{
+		{"legacy", "CURRENT_TIMESTAMP()", ".123456", true},
+		{"current", "CURRENT_TIMESTAMP()", "", false},
+		{"explicit", "LOCALTIME(3)", ".123", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.legacy {
+				proc.Ctx = context.WithValue(ctx, tableDumpLegacyClockKey{}, true)
+				mock.ctxt.SetContext(proc.Ctx)
+			}
+			source := build("CREATE TABLE clock_update (id INT PRIMARY KEY, payload INT, " +
+				"v VARCHAR(32) ON UPDATE " + tc.clock + ", c CHAR(32) ON UPDATE " + tc.clock +
+				", d VARCHAR(32) DEFAULT (CAST(" + tc.clock + " AS VARCHAR(32))))")
+			proc.Ctx = ctx
+			mock.ctxt.SetContext(ctx)
+			for _, col := range source.Cols[2:4] {
+				require.Equal(t, tc.legacy, legacyNoArgCurrentTimestamp(temporalDefaultSource(col.OnUpdate.Expr)) != nil)
+			}
+			show, stmt, _, _, err := ConstructCreateTableSQLWithDependencies(&mock.ctxt, source, nil)
+			require.NoError(t, err)
+			defer stmt.Free()
+			cdc, _, err := ConstructCreateTableSQL(nil, source, nil, true, nil)
+			require.NoError(t, err)
+			builder := NewQueryBuilder(planpb.Query_UPDATE, &mock.ctxt, false, false)
+			for i, table := range []*planpb.TableDef{source, build(show), build(cdc)} {
+				assertString := func(expr *planpb.Expr, col *planpb.ColDef) {
+					t.Helper()
+					exec, err := colexec.NewExpressionExecutor(proc, expr)
+					require.NoError(t, err)
+					defer exec.Free()
+					out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+					require.NoError(t, err)
+					require.False(t, out.IsNull(0))
+					require.Equal(t, "2024-01-10 12:00:00"+tc.fraction, out.GetStringAt(0), "table %d, column %s", i, col.Name)
+				}
+				for _, col := range table.Cols[2:4] {
+					// UPDATE and ON DUPLICATE KEY UPDATE both use this assignment binder.
+					expr, err := builder.bindUpdateAutomaticValue(col, false)
+					require.NoError(t, err)
+					assertString(expr, col)
+				}
+				col := table.Cols[4]
+				expr, err := getDefaultExprForAssignment(t.Context(), col, "", proc, false)
+				require.NoError(t, err)
+				assertString(expr, col)
+			}
+		})
+	}
+}
