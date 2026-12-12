@@ -10,7 +10,7 @@ configuration, and topology; the checkout's HEAD alone does not identify a runni
 binary. If startup is needed, use an isolated launch configuration based on
 `etc/launch/launch.toml` and its CN/TN/log configs, with test-owned storage paths
 and nonconflicting ports. Follow the existing
-[build guidance](../../mo-dev/references/cgo-build-test.md) if a build is needed.
+[build guidance](../../../../.agents/skills/mo-dev/references/cgo-build-test.md) if a build is needed.
 
 ```bash
 # MO_LAUNCH_CONFIG is the prepared, isolated launch config, not a generated default.
