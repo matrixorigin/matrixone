@@ -58,6 +58,21 @@ func TestIssue29876CrossDatabaseCorrelation(t *testing.T) {
 		for _, table := range []string{target, source} {
 			exec(t, "create table "+table+"(id int primary key,v int)")
 		}
+		t.Run("qualified assignments and stars", func(t *testing.T) {
+			exec(t, "insert into "+source+" values (8,42)")
+			_, err := db.ExecContext(ctx, "insert into "+target+" select "+target+".* from "+source)
+			require.Error(t, err)
+			_, err = db.ExecContext(ctx, "update "+source+" set "+target+".v=99 where id=8")
+			require.Error(t, err)
+			var v int
+			require.NoError(t, db.QueryRowContext(ctx, "select v from "+source+" where id=8").Scan(&v))
+			require.Equal(t, 42, v)
+			require.Empty(t, queryCorrelationIDs(t, ctx, db, "select id from "+target))
+			exec(t, "update "+source+" set "+source+".v=43 where id=8")
+			exec(t, "insert into "+target+" select "+source+".* from "+source)
+			require.NoError(t, db.QueryRowContext(ctx, "select v from "+target+" where id=8").Scan(&v))
+			require.Equal(t, 43, v)
+		})
 		reset := func(t *testing.T) {
 			exec(t, "delete from "+target)
 			exec(t, "insert into "+target+" values(1,10),(2,20),(3,30)")

@@ -89,6 +89,24 @@ func TestIssue29903InsertIDOkPacket(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t_ignore where id in (1,9)").Scan(&count))
 			require.Equal(t, 2, count)
 
+			// Ignored candidates can be reused in the MySQL packet. Only
+			// successful explicit rows move the boundary for a generated tail.
+			for _, tc := range []struct {
+				values string
+				packet int64
+			}{
+				{"(9,2),(null,100),(null,100)", 10},
+				{"(null,100),(9,2),(null,100)", 10},
+				{"(9,2),(null,100),(20,100),(null,100)", 10},
+				{"(9,2),(null,100),(20,3),(null,100)", 21},
+				{"(9,2),(null,100),(5,3),(null,100)", 10},
+			} {
+				exec("truncate table t_ignore")
+				exec("insert into t_ignore values (1,100)")
+				require.Equal(t, tc.packet, insertID("insert ignore into t_ignore values "+tc.values), tc.values)
+				require.Equal(t, int64(1), lastInsertID())
+			}
+
 			// a hidden-index fake primary key does not surface
 			exec("create table t_ft(id bigint auto_increment primary key, body varchar(40), fulltext(body))")
 			require.Equal(t, int64(1), insertID("insert into t_ft(body) values ('alpha')"))

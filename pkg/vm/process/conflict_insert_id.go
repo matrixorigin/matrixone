@@ -26,8 +26,9 @@ import (
 // Track generated values, not row positions or a min/max approximation
 // that could count an explicit value between two generated ones.
 type conflictInsertIDs struct {
-	generated    *roaring64.Bitmap
-	lastExplicit uint64
+	generated          *roaring64.Bitmap
+	lastExplicit       uint64
+	maxWrittenExplicit uint64
 }
 
 // SetTrackConflictIDs is called before starting the execution scopes.
@@ -88,8 +89,12 @@ func (proc *Process) RecordWrittenInsertIDs(ids, oldRows *vector.Vector, rows in
 			continue
 		}
 		w.Explicit = c.lastExplicit
-		if c.generated != nil && c.generated.Contains(id) && (w.Inserted == 0 || id < w.Inserted) {
-			w.Inserted = id
+		if c.generated != nil && c.generated.Contains(id) {
+			if w.Inserted == 0 || id < w.Inserted {
+				w.Inserted = id
+			}
+		} else if id > c.maxWrittenExplicit {
+			c.maxWrittenExplicit = id
 		}
 	}
 }
@@ -169,22 +174,37 @@ func (proc *Process) PlainInsertIDs() (packet, generated uint64) {
 	return proc.Base.statementWrittenIDs.Explicit, 0
 }
 
-// IgnoreInsertIDs returns the first generated value actually inserted. When
-// only explicit rows survived, MySQL uses the final input's auto-increment
-// value for the OK packet, even if that candidate was discarded. It must
-// never advance the session register or escape an all-ignored statement.
+// IgnoreInsertIDs reports the first generated value actually inserted.
+// If only explicit rows survived, a discarded tail affects the OK packet
+// but never advances the session register.
 func (proc *Process) IgnoreInsertIDs(affected uint64) (packet, generated uint64) {
-	if affected == 0 {
+	if affected == 0 || proc.Base == nil {
 		return 0, 0
 	}
-	written := proc.GetWrittenInsertIDs()
+	proc.Base.statementInsertIDMu.Lock()
+	defer proc.Base.statementInsertIDMu.Unlock()
+	written := proc.Base.statementWrittenIDs
 	if written.Inserted != 0 {
 		return written.Inserted, written.Inserted
+	}
+	c := &proc.Base.conflictIDs
+	if c.lastExplicit != 0 {
+		return c.lastExplicit, 0
+	}
+	if c.generated != nil && c.maxWrittenExplicit < ^uint64(0) {
+		// MySQL can reuse an ignored candidate. For a generated tail,
+		// find the first allocation above the surviving explicit IDs.
+		// A rejected high explicit ID must not move this boundary.
+		it := c.generated.Iterator()
+		it.AdvanceIfNeeded(c.maxWrittenExplicit + 1)
+		if it.HasNext() {
+			return it.Next(), 0
+		}
 	}
 	if written.Explicit != 0 {
 		return written.Explicit, 0
 	}
-	return proc.GetStatementLastInsertID(), 0
+	return proc.GetStatementFirstGeneratedID(), 0
 }
 
 // ConflictInsertIDs separates the OK packet from the session register.

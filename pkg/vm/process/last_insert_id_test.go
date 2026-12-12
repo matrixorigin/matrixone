@@ -112,3 +112,22 @@ func TestWrittenInsertIDs(t *testing.T) {
 	proc.ResetStatementInsertIDs()
 	require.Zero(t, proc.GetWrittenInsertIDs())
 }
+
+func TestIgnoreInsertIDs(t *testing.T) {
+	proc := newLastInsertIDTestProc()
+	check := func(rows, packet, register uint64) {
+		t.Helper()
+		got, generated := proc.IgnoreInsertIDs(rows)
+		require.Equal(t, packet, got)
+		require.Equal(t, register, generated)
+	}
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 9, Last: 10})
+	check(0, 0, 0)
+	check(1, 9, 0)
+	proc.PublishWrittenInsertIDs(WrittenInsertIDs{Explicit: 21})
+	check(1, 21, 0)
+	proc.PublishWrittenInsertIDs(WrittenInsertIDs{Inserted: 9})
+	check(2, 9, 9)
+	proc.ResetStatementInsertIDs()
+	check(1, 0, 0)
+}
