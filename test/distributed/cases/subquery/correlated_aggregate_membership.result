@@ -113,4 +113,56 @@ select k from lhs where w >= all (select count(*) from rhs where rhs.k<lhs.k gro
 1  𝄀
 2  𝄀
 3
+truncate table rhs;
+select k, w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k) as plain_result,
+w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1) as sorted_result,
+w = any (select distinct coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1 limit 1) as page_result
+from lhs order by k;
+➤ k[4,32,0]  ¦  plain_result[-7,1,0]  ¦  sorted_result[-7,1,0]  ¦  page_result[-7,1,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  0  ¦  0  ¦  0  𝄀
+3  ¦  0  ¦  0  ¦  0  𝄀
+4  ¦  0  ¦  0  ¦  0
+insert into rhs(k,x) values (2,1),(3,null);
+select k, w not in (select count(*)+1 from rhs where rhs.k=lhs.k order by count(*)) as hidden_key,
+w <> all (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1) as different
+from lhs order by k;
+➤ k[4,32,0]  ¦  hidden_key[-7,1,0]  ¦  different[-7,1,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+2  ¦  1  ¦  0  𝄀
+3  ¦  0  ¦  1  𝄀
+4  ¦  0  ¦  1
+select k from lhs where w in
+(select count(*)+1 from rhs where rhs.k=lhs.k order by count(*)+2 limit 1) order by k;
+➤ k[4,32,0]  𝄀
+3  𝄀
+4
+prepare sorted_member from 'select k from lhs where w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by sum(x)+?) and k>? order by k';
+set @sort_delta=5;
+set @min_k=1;
+execute sorted_member using @sort_delta,@min_k;
+➤ k[4,32,0]  𝄀
+2
+deallocate prepare sorted_member;
+begin;
+update lhs set flag=1 where w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1);
+select k,flag from lhs order by k;
+➤ k[4,32,0]  ¦  flag[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  0  𝄀
+4  ¦  0
+delete from lhs where w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1);
+select k from lhs order by k;
+➤ k[4,32,0]  𝄀
+3  𝄀
+4
+rollback;
+select k, w in (select distinct count(*) from rhs where rhs.k<lhs.k having count(*)>0 order by 1) as is_member
+from lhs order by k;
+➤ k[4,32,0]  ¦  is_member[-7,1,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  0  𝄀
+3  ¦  0  𝄀
+4  ¦  0
 drop database test_correlated_aggregate_membership;

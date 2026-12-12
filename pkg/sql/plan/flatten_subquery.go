@@ -806,7 +806,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	// multiple rows. Preserve those rows per outer tuple before testing
 	// membership when pulling up predicates would change the groups.
 	if subquery.Child != nil && subCtx.isCorrelated && len(subCtx.aggregates) > 0 &&
-		!rootLimitIsZero && builder.aggregateNeedsDomain(subID, false) && !builder.subtreeContainsSet(subID) {
+		!rootLimitIsZero && builder.aggregateNeedsDomain(subID, subquery.Typ, false) {
 		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)
 	}
@@ -932,7 +932,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	scalarAggregate := subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0
 	// Decide before pull-up changes GROUP BY and hides the original HAVING.
 	if scalarAggregate && subCtx.isCorrelated && !rootLimitIsZero && pagination == nil &&
-		!partitionedSet && builder.aggregateNeedsDomain(subID, selective) &&
+		!partitionedSet && builder.aggregateNeedsDomain(subID, subquery.Typ, selective) &&
 		!builder.tryPullupScalarHaving(subID, subCtx) {
 		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)

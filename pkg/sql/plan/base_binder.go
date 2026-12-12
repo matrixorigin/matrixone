@@ -2435,6 +2435,14 @@ func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.Subqu
 	// split a range of matching rows into multiple aggregate results.
 	sub := right.GetSub()
 	node, ctx := b.subqueryNodeAndContext(right)
+	// An ORDER BY with hidden keys has a result projection above
+	// the sort. Pagination belongs to the sort in that case.
+	if node != nil && node.NodeType == plan.Node_PROJECT && len(node.Children) == 1 &&
+		node.Limit == nil && node.Offset == nil && len(node.FilterList) == 0 && node.RankOption == nil {
+		if sort := b.builder.qry.Nodes[node.Children[0]]; sort.NodeType == plan.Node_SORT {
+			node = sort
+		}
+	}
 	if sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 && ctx != nil && ctx.isCorrelated && len(ctx.aggregates) > 0 &&
 		left.GetList() == nil && !hasSubquery(left) && b.builder.isSingletonAggregate(node, ctx) {
 		// A positive literal LIMIT with zero offset cannot affect this row.

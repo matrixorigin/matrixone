@@ -801,7 +801,7 @@ func (builder *QueryBuilder) prepareCorrelatedPagination(
 			if outerOnly {
 				return nil, -1, boundary.id, nil
 			}
-			if builder.aggregateNeedsDomain(subID, false) {
+			if builder.aggregateNeedsDomain(subID, subqueryType, false) {
 				// A positive LIMIT cannot discard the implicit group. Let
 				// the aggregate domain own all real matches, including OR.
 				node.Limit, node.Offset = nil, nil

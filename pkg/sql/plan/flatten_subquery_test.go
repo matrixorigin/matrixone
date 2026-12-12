@@ -1466,6 +1466,7 @@ func TestCorrelatedScalarAggregatePostJoinProjectionEligibility(t *testing.T) {
 		{
 			name: "sorted aggregate",
 			sql:  "select n.n_nationkey, (select coalesce(sum(r.r_regionkey), 0) from tpch.region r where r.r_regionkey = n.n_regionkey order by sum(r.r_regionkey)) from tpch.nation n",
+			want: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2290,6 +2291,9 @@ func TestQuantifiedCorrelatedAggregateCardinality(t *testing.T) {
 		wantMark     bool
 	}{
 		{"implicit group", "", false},
+		{"ordered implicit group", " order by 1", false},
+		{"ordered positive limit", " order by 1 desc limit 1", false},
+		{"ordered empty page", " order by 1 limit 0", true},
 		{"explicit groups", " group by i.r_name", true},
 		{"having can remove the group", " having count(*) > 0", true},
 		{"empty page", " limit 0", true},
@@ -2308,6 +2312,37 @@ func TestQuantifiedCorrelatedAggregateCardinality(t *testing.T) {
 				return n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_MARK
 			})
 			require.Equal(t, tc.wantMark, mark)
+		})
+	}
+}
+
+func TestLegacyWriteAggregateDomainRequiresSingleScan(t *testing.T) {
+	const predicate = " where o.n_regionkey in (select count(*) from tpch.region i where i.r_regionkey < o.n_nationkey)"
+	for _, tc := range []struct {
+		sql   string
+		multi bool
+	}{
+		{"update tpch.nation o set o.n_regionkey = 1", false},
+		{"delete from tpch.nation o", false},
+		{"update tpch.nation o join tpch.region r on o.n_regionkey = r.r_regionkey set o.n_regionkey=1", true},
+		{"delete o from tpch.nation o join tpch.region r on o.n_regionkey = r.r_regionkey", true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmts, err := mysql.Parse(t.Context(), tc.sql+predicate, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			ctx := NewMockCompilerContext(true)
+			switch stmt := stmts[0].(type) {
+			case *tree.Update:
+				_, err = buildTableUpdate(stmt, ctx, false)
+			case *tree.Delete:
+				_, err = buildDelete(stmt, ctx, false)
+			}
+			if tc.multi {
+				require.ErrorContains(t, err, "non-equality scalar aggregate shape cannot be safely decorrelated")
+			} else {
+				require.NoError(t, err)
+			}
 		})
 	}
 }

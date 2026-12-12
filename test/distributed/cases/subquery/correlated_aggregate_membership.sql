@@ -56,4 +56,34 @@ select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group b
 select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by x%2) order by k;
 select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by x) order by k;
 select k from lhs where w >= all (select count(*) from rhs where rhs.k<lhs.k group by g) order by k;
+
+-- The final expression runs on the implicit row, even with ORDER BY.
+-- An empty table and a missing key both exercise null extension.
+truncate table rhs;
+select k, w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k) as plain_result,
+    w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1) as sorted_result,
+    w = any (select distinct coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1 limit 1) as page_result
+from lhs order by k;
+insert into rhs(k,x) values (2,1),(3,null);
+select k, w not in (select count(*)+1 from rhs where rhs.k=lhs.k order by count(*)) as hidden_key,
+    w <> all (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1) as different
+from lhs order by k;
+-- Complete the group before evaluating an expression used as a hidden sort key.
+select k from lhs where w in
+    (select count(*)+1 from rhs where rhs.k=lhs.k order by count(*)+2 limit 1) order by k;
+prepare sorted_member from 'select k from lhs where w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by sum(x)+?) and k>? order by k';
+set @sort_delta=5;
+set @min_k=1;
+execute sorted_member using @sort_delta,@min_k;
+deallocate prepare sorted_member;
+begin;
+update lhs set flag=1 where w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1);
+select k,flag from lhs order by k;
+delete from lhs where w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1);
+select k from lhs order by k;
+rollback;
+
+-- DISTINCT must operate after the range is aggregated for each outer key.
+select k, w in (select distinct count(*) from rhs where rhs.k<lhs.k having count(*)>0 order by 1) as is_member
+from lhs order by k;
 drop database test_correlated_aggregate_membership;

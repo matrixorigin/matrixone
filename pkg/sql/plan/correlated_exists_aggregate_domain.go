@@ -358,7 +358,8 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	outerInput := builder.aggregateDomainInput(outerID, ctx)
 	// For writes, only copy a single table scan for aggregate comparisons.
 	// Never copy a locking scan or the write operator itself.
-	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT &&
+	isWrite := builder.legacyDMLSource || builder.qry.StmtType != plan.Query_SELECT
+	if builder.isForUpdate || isWrite &&
 		(!scalar && !quantified || !builder.simpleAggregateOuterScan(outerInput, ctx, false, subID)) {
 		return unsupported()
 	}
