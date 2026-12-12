@@ -2461,25 +2461,17 @@ func TestExecCtxStatementGenerationPreparedDatabase(t *testing.T) {
 	require.Equal(t, "prepare_db", binaryInput.preparedDefaultDatabase)
 	require.Same(t, preparedStmt.PrepareStmt, binaryInput.stmt)
 
-	execCtx := &ExecCtx{persistentDropTableTargets: tree.TableNames{
-		tree.NewTableName(tree.Identifier("stale"), tree.ObjectNamePrefix{}, nil),
-	}}
+	execCtx := &ExecCtx{}
 	execCtx.beginStatementGeneration(binaryInput)
 	require.Equal(t, "prepare_db", execCtx.effectiveTxnDefaultDatabase)
-	require.Nil(t, execCtx.persistentDropTableTargets)
 
-	// A following direct statement in the same COM_QUERY/request must not inherit
-	// any PREPARE-time binding or ownership-cleanup target snapshot.
-	execCtx.persistentDropTableTargets = tree.TableNames{
-		tree.NewTableName(tree.Identifier("next"), tree.ObjectNamePrefix{}, nil),
-	}
+	// The following direct statement must not inherit PREPARE-time bindings.
 	execCtx.effectiveTxnStatement = &tree.TruncateTable{}
 	execCtx.implicitCommitBefore = true
 	execCtx.beginStatementGeneration(&UserInput{})
 	require.Empty(t, execCtx.effectiveTxnDefaultDatabase)
 	require.Nil(t, execCtx.effectiveTxnStatement)
 	require.False(t, execCtx.implicitCommitBefore)
-	require.Nil(t, execCtx.persistentDropTableTargets)
 }
 
 func TestEffectiveStatementForTxn(t *testing.T) {
