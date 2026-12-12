@@ -289,7 +289,15 @@ func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
 			},
 		},
 	}
-	err = fs.Read(proc.Ctx, &vec)
+	// A named service may hold ranges or whole files warmed by other
+	// consumers. External names can be deleted and reused by a peer
+	// without invalidating this service's caches.
+	ctx := proc.Ctx
+	if !d.ownsService(path) {
+		vec.Policy = fileservice.SkipAllCache
+		ctx = fileservice.WithHDFSReadCancellation(ctx, fs)
+	}
+	err = fs.Read(ctx, &vec)
 	if err != nil {
 		if d.ownsService(path) {
 			fs.Close(proc.Ctx)
