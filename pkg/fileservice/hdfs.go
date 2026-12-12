@@ -52,6 +52,15 @@ type HDFS struct {
 	closeOnce       sync.Once
 	closeDone       chan struct{}
 	closeErr        error
+
+	// Reads can be interrupted at shutdown. An admitted write still needs
+	// its own client to complete its lease and rename or remove its file.
+	writer struct {
+		sync.Mutex
+		client *hdfs.Client
+		cancel context.CancelFunc
+		refs   int // the service and each admitted write
+	}
 }
 
 func (h *HDFS) Close(ctx context.Context) error {
@@ -59,6 +68,7 @@ func (h *HDFS) Close(ctx context.Context) error {
 		h.cancel()
 		go func() {
 			h.closeErr = h.client.Close()
+			h.releaseWriter()
 			close(h.closeDone)
 		}()
 	})
@@ -245,7 +255,58 @@ func (h *HDFS) keyToPath(key string) string {
 	return ret
 }
 
-func (h *HDFS) createTemp(ctx context.Context) (*hdfs.FileWriter, string, error) {
+func (h *HDFS) newClient(lifetime context.Context) (*hdfs.Client, error) {
+	options := h.options
+	options.NamenodeDialFunc = hdfsDialer(lifetime)
+	options.DatanodeDialFunc = options.NamenodeDialFunc
+	return hdfs.NewClient(options)
+}
+
+// Share one separate client across writes. The first handshake can still be
+// interrupted by Close. Once admitted, writes outlive the read connections.
+func (h *HDFS) acquireWriter() (*hdfs.Client, error) {
+	w := &h.writer
+	w.Lock()
+	defer w.Unlock()
+	if h.lifetime.Err() != nil {
+		return nil, os.ErrClosed
+	}
+	if w.client == nil {
+		lifetime, cancel := context.WithCancel(context.Background())
+		stop := context.AfterFunc(h.lifetime, cancel)
+		client, err := h.newClient(lifetime)
+		open := stop()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		if !open {
+			cancel()
+			_ = client.Close()
+			return nil, os.ErrClosed
+		}
+		w.client, w.cancel, w.refs = client, cancel, 1
+	}
+	w.refs++
+	return w.client, nil
+}
+
+// Close may run inside the caller's Reader, so it must not wait for a write.
+func (h *HDFS) releaseWriter() {
+	w := &h.writer
+	w.Lock()
+	defer w.Unlock()
+	if w.client == nil {
+		return
+	}
+	w.refs--
+	if w.refs == 0 {
+		w.cancel()
+		_ = w.client.Close()
+	}
+}
+
+func (h *HDFS) createTemp(ctx context.Context, client *hdfs.Client) (*hdfs.FileWriter, string, error) {
 	for {
 		randomBytes := make([]byte, 26)
 		rand.Read(randomBytes)
@@ -253,14 +314,14 @@ func (h *HDFS) createTemp(ctx context.Context) (*hdfs.FileWriter, string, error)
 			base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(randomBytes),
 		)
 		_, err := DoWithRetryContext(ctx, "HDFS: stat", func() (os.FileInfo, error) {
-			return h.client.Stat(name)
+			return client.Stat(name)
 		}, maxRetryAttemps, IsRetryableError)
 		if err == nil {
 			// existed
 			continue
 		}
 		file, err := DoWithRetryContext(ctx, "HDFS: create", func() (*hdfs.FileWriter, error) {
-			return h.client.Create(name)
+			return client.Create(name)
 		}, maxRetryAttemps, IsRetryableError)
 		if err != nil {
 			return nil, "", err
@@ -385,10 +446,7 @@ func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (io
 	// query and service shutdown interrupt its metadata and data sockets.
 	lifetime, cancel := context.WithCancel(h.lifetime)
 	stop := context.AfterFunc(ctx, cancel)
-	options := h.options
-	options.NamenodeDialFunc = hdfsDialer(lifetime)
-	options.DatanodeDialFunc = options.NamenodeDialFunc
-	client, err := hdfs.NewClient(options)
+	client, err := h.newClient(lifetime)
 	release := func() {
 		stop()
 		cancel()
@@ -410,18 +468,28 @@ func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (io
 	return &readCloser{
 		r: readerFunc(func(p []byte) (int, error) {
 			n, err := reader.Read(p)
-			// Cancellation interrupts an active DataNode read by closing
-			// its socket. Preserve the query error just as we do for Open.
-			if err != nil && ctx.Err() != nil && errors.Is(err, net.ErrClosed) {
-				return n, ctx.Err()
-			}
-			return n, err
+			return n, hdfsReadError(ctx, h.lifetime, err)
 		}),
 		closeFunc: sync.OnceValue(func() error {
 			defer release()
 			return reader.Close()
 		}),
 	}, nil
+}
+
+// The SDK sees a closed socket on the first replica and a canceled dial
+// on a retry. Report what actually stopped the stream in either case.
+func hdfsReadError(ctx, service context.Context, err error) error {
+	if err == nil || (ctx.Err() == nil && service.Err() == nil) {
+		return err
+	}
+	if !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return net.ErrClosed
 }
 
 func (h *HDFS) read(ctx context.Context, client *hdfs.Client, key string, min, max *int64) (r io.ReadCloser, err error) {
@@ -506,14 +574,19 @@ func (h *HDFS) Write(ctx context.Context, key string, r io.Reader, sizeHint *int
 		counter.FileService.S3.Put.Add(1)
 	}, h.perfCounterSets...)
 
-	tempFile, tempFilePath, err := h.createTemp(ctx)
+	client, err := h.acquireWriter()
+	if err != nil {
+		return err
+	}
+	defer h.releaseWriter()
+	tempFile, tempFilePath, err := h.createTemp(ctx, client)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if err != nil {
 			_ = tempFile.Close()
-			_ = h.client.Remove(tempFilePath)
+			_ = client.Remove(tempFilePath)
 		}
 	}()
 
@@ -539,7 +612,7 @@ func (h *HDFS) Write(ctx context.Context, key string, r io.Reader, sizeHint *int
 
 	filePath := h.keyToPath(key)
 	_, err = DoWithRetryContext(ctx, "HDFS: MkdirAll", func() (bool, error) {
-		return true, h.client.MkdirAll(path.Dir(filePath), 0755)
+		return true, client.MkdirAll(path.Dir(filePath), 0755)
 	}, maxRetryAttemps, IsRetryableError)
 	if err != nil {
 		if !os.IsExist(err) {
@@ -548,7 +621,7 @@ func (h *HDFS) Write(ctx context.Context, key string, r io.Reader, sizeHint *int
 	}
 
 	_, err = DoWithRetryContext(ctx, "HDFS: Rename", func() (bool, error) {
-		return true, h.client.Rename(tempFilePath, filePath)
+		return true, client.Rename(tempFilePath, filePath)
 	}, maxRetryAttemps, IsRetryableError)
 	if err != nil {
 		return err
