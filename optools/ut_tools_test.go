@@ -225,10 +225,16 @@ cat > "$UT_REPORT" <<'EOF'
 {"Action":"run","Package":"example/summary","Test":"TestSummary"}
 {"Action":"pause","Package":"example/summary","Test":"TestSummary"}
 {"Action":"cont","Package":"example/summary","Test":"TestSummary"}
-{"Action":"pass","Package":"example/summary","Test":"TestSummary"}
+{"Action":"run","Package":"example/summary","Test":"TestSummary/slow"}
+{"Action":"pass","Package":"example/summary","Test":"TestSummary/slow","Elapsed":1.5}
+{"Action":"pass","Package":"example/summary","Test":"TestSummary","Elapsed":2.75}
+{"Action":"run","Package":"example/summary","Test":"TestFast"}
+{"Action":"pass","Package":"example/summary","Test":"TestFast","Elapsed":0.1}
 {"Action":"pass","Package":"example/summary"}
 EOF
+printf 'prior checkpoint\n' > "$UT_CHECKPOINT"
 ut_summary
+[[ "$(cat "$UT_CHECKPOINT")" == $'prior checkpoint\nevent=root-cost\texample/summary\tTestSummary\t2750' ]] || exit 92
 [[ ! -e "$BUILD_WKSP/ut-report/failed/outputs/stale" ]] || exit 93
 [[ -n $(find "$G_WKSP" -path '*previous-failed*/failed/outputs/stale' -type f -print -quit) ]] || exit 94
 `

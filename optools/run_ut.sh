@@ -1654,9 +1654,46 @@ function handle_ut_termination(){
     exit "${termination_status}"
 }
 
+# Engine and embedded workers use the same measured partition and recovery
+# path. The inventory remains authoritative even if a profile goes stale.
+# Like shard_patterns and shard_counts, partition_layout belongs to the caller.
+function partition_race_batches(){
+    local inventory=$1 package=$2 batches=$3 parallel=$4 prebuilt_scope=${5:-}
+    local profile=${UT_RACE_COST_PROFILE:-}
+    partition_layout=contiguous
+    if (( 10#${parallel} > 1 )); then
+        partition_layout=roundrobin
+        case "${package}" in
+            github.com/matrixorigin/matrixone/pkg/tests/issues|\
+            github.com/matrixorigin/matrixone/pkg/embed|\
+            github.com/matrixorigin/matrixone/pkg/tests/dml|\
+            github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
+            github.com/matrixorigin/matrixone/pkg/vm/engine/test) ;;
+            github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
+                if [[ "${batches}" == 4 && "${parallel}" == 4 ]]; then
+                    partition_layout=cost-roundrobin
+                fi
+                ;;
+            github.com/matrixorigin/matrixone/pkg/tests/upgrade)
+                [[ -n "${prebuilt_scope}" ]] || profile="" ;;
+            *) profile="" ;;
+        esac
+        if [[ -f "${profile}" && -r "${profile}" ]]; then
+            if partition_race_test_inventory "${inventory}" "${batches}" cost-lpt "${package}" "${profile}"; then
+                partition_layout=cost-lpt
+                return 0
+            fi
+            if batched_race_cancel_requested; then return 125; fi
+            logger "WRN" "${package} cost profile unavailable or invalid; use ${partition_layout} batches" >&2
+        fi
+    fi
+    partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}"
+}
+
 function run_engine_race_shards(){
     local engine_package=$1
     local engine_race_shards=$2
+    local partition_layout profiled_count=0
     local test_list="${G_WKSP}/${G_TS}-engine-race-tests.out"
     local build_log="${G_WKSP}/${G_TS}-engine-race-build.out"
     local metadata_file="${G_WKSP}/${G_TS}-engine-race-package.out"
@@ -1808,7 +1845,7 @@ function run_engine_race_shards(){
         return "${list_status}"
     fi
 
-    if ! partition_race_test_inventory "${test_list}" "${engine_race_shards}" roundrobin; then
+    if ! partition_race_batches "${test_list}" "${engine_package_import}" "${engine_race_shards}" "${engine_race_shards}"; then
         logger "ERR" "Invalid or empty test inventory for ${engine_package}"
         restore_ut_term_trap "${previous_term_trap}"
         set +m
@@ -1822,7 +1859,7 @@ function run_engine_race_shards(){
         race_binaries+=("${ENGINE_RACE_TEST_BINARY}")
         race_patterns+=("${shard_patterns[shard]}")
     done
-    logger "INF" "Run ${test_count} tests in ${engine_package} across ${engine_race_shards} fresh race-detector processes"
+    logger "INF" "Run ${test_count} tests in ${engine_package} across ${engine_race_shards} fresh race-detector processes (${partition_layout}, profiled=${profiled_count}/${test_count})"
     run_prebuilt_race_commands engine "${ENGINE_RACE_REPORT}" "${engine_race_shards}" "$((10#${UT_TIMEOUT} * 60 + 120))"
     shard_status=$?
     if (( shard_status == 125 )); then restore_ut_term_trap "${previous_term_trap}"; return 125; fi
@@ -2387,6 +2424,10 @@ function run_prebuilt_race_commands(){
     fi
     previous_term_trap=$(trap -p TERM)
     function stop_prebuilt_race_commands(){
+        # Stopping is terminal: TERM must not interrupt pre-drain diagnostics
+        # or replace the owner before its descendants are joined. In Bash 5.2,
+        # a pending trap can also break command-substitution parsing here.
+        trap '' TERM
         local expired_file index
         # A pre-drain copy is explicitly live and potentially partial. Hard
         # links stay attached to the writer; copy fallbacks are finalized below.
@@ -2395,9 +2436,6 @@ function run_prebuilt_race_commands(){
                 retain_prebuilt_race_failure "${reports[index]}" "${index}" live-potentially-partial
             fi
         done
-        # Failed ownership is terminal: keep TERM ignored until the parent
-        # receives 125, rather than restoring a trap that can replace it.
-        trap '' TERM
         if ! terminate_ut_process_groups 20 ${child_pids[@]+"${child_pids[@]}"} >&2; then exit 125; fi
         wait 2>/dev/null || true
         # Watchdogs are now joined: a published failure remains authoritative
@@ -2901,8 +2939,9 @@ function run_race_test_batches_impl(){
     # when execution starts. The parent consumes only after joining/draining.
     : > "${PREBUILT_RACE_REPORT}" || return 125
     if batched_race_cancel_requested; then return 125; fi
-    if [[ -n "${prebuilt_scope}" && -z "${prebuilt_base}" ]] ||
-        [[ -z "${prebuilt_scope}" && -n "${prebuilt_base}" ]]; then
+    # The base owns compiled binaries. A scope additionally requests dispatch
+    # of the other ordinary packages alongside this package's batches.
+    if [[ -n "${prebuilt_scope}" && -z "${prebuilt_base}" ]]; then
         return 2
     fi
     # Preparation may use the complete ordinary command only before any
@@ -2953,7 +2992,7 @@ function run_race_test_batches_impl(){
     fi
     if batched_race_cancel_requested; then return 125; fi
     if (( status == 0 )); then
-        if [[ -n "${prebuilt_scope}" ]]; then
+        if [[ -n "${prebuilt_base}" ]]; then
             [[ -x "${binary}" ]] || status=1
         else
             env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
@@ -2966,46 +3005,11 @@ function run_race_test_batches_impl(){
         deadline=$(( $(date +%s) + 10#${UT_TIMEOUT} * 60 ))
         run_race_inventory_with_deadline "${directory}" "${binary}" "${inventory}" "${deadline}" || status=$?
     fi
-    local partition_layout=contiguous fallback_layout=contiguous partition_profile=""
-    if (( status == 0 && 10#${parallel} > 1 )); then
-        partition_layout=roundrobin
-        if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration &&
-            "${batches}" == 4 && "${parallel}" == 4 ]]; then
-            partition_layout=cost-roundrobin
-        fi
-        fallback_layout=${partition_layout}
-        if [[ -n "${UT_RACE_COST_PROFILE:-}" && -f "${UT_RACE_COST_PROFILE}" && -r "${UT_RACE_COST_PROFILE}" ]]; then
-            case "${package}" in
-                github.com/matrixorigin/matrixone/pkg/tests/issues|\
-                github.com/matrixorigin/matrixone/pkg/embed|\
-                github.com/matrixorigin/matrixone/pkg/tests/dml|\
-                github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
-                github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
-                    partition_layout=cost-lpt
-                    partition_profile=${UT_RACE_COST_PROFILE}
-                    ;;
-                github.com/matrixorigin/matrixone/pkg/tests/upgrade)
-                    if [[ -n "${prebuilt_scope}" ]]; then
-                        partition_layout=cost-lpt
-                        partition_profile=${UT_RACE_COST_PROFILE}
-                    fi
-                    ;;
-            esac
-        fi
-    fi
+    local partition_layout
     if (( status == 0 )); then
-        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" "${package}" "${partition_profile}" || status=$?
+        partition_race_batches "${inventory}" "${package}" "${batches}" "${parallel}" "${prebuilt_scope}" || status=$?
     fi
-    if batched_race_cancel_requested; then status=125; fi
-    if (( status != 0 && status != 125 )) && [[ "${partition_layout}" == cost-lpt ]]; then
-        # Profile errors should not turn a bounded batched run into a slow
-        # single-process run. Discovery is checked again by the fallback.
-        logger "WRN" "${package} cost profile unavailable or invalid; use ${fallback_layout} batches" >&2
-        partition_layout=${fallback_layout}
-        status=0
-        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" || status=$?
-        if batched_race_cancel_requested; then status=125; fi
-    fi
+    if batched_race_cancel_requested; then return 125; fi
     if (( status == 124 || status == 125 )); then
         if (( status == 124 )); then
             logger "ERR" "${package} batching discovery exhausted its shared timeout" >&2
@@ -3096,8 +3100,11 @@ function run_race_test_batches_impl(){
             race_deadlines+=("${deadline}")
         done
     fi
+    # LPT seeds batches with the most expensive roots first. Applying the
+    # round-robin hints again can push a newly measured long test to the tail.
     if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
-          "${batches}" == 8 && "${parallel}" == 4 ]]; then
+          "${batches}" == 8 && "${parallel}" == 4 &&
+          ( "${partition_layout}" != cost-lpt || "${profiled_count}" == 0 ) ]]; then
         # All command fields except the root filter are identical in this pool.
         prioritize_slow_embed_batches
     fi
@@ -3137,6 +3144,7 @@ function run_embedded_tests(){
     local upgrade_package=github.com/matrixorigin/matrixone/pkg/tests/upgrade
     local multicn_package=github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn
     local -a batched_packages=()
+    local build_scope="" upgrade_binary=""
     if [[ "${UT_EMBEDDED_BATCHES}" == 4 ]]; then
         for package in ${package_scope}; do
             case "${package}" in
@@ -3171,7 +3179,13 @@ function run_embedded_tests(){
             # Start the other long package first; the existing dispatcher then
             # shares four slots between it, upgrade batches and remaining work.
             prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${multicn_package}")"
-            start_embedded_prebuild "${prebuild_scope}" 2 || return $?
+            # Link the audited packages in the same bounded wave. They keep
+            # their separate execution phases and per-package deadlines.
+            build_scope=${prebuild_scope}
+            for package in ${batched_packages[@]+"${batched_packages[@]}"}; do
+                build_scope+=$'\n'"${package}"
+            done
+            start_embedded_prebuild "${build_scope}" 2 || return $?
             if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" ]]; then
                 pooled_ordinary=1
                 finish_embedded_prebuild
@@ -3211,20 +3225,15 @@ function run_embedded_tests(){
                 prebuild_status=1
                 break
             fi
+            if [[ "${package}" == "${upgrade_package}" ]]; then
+                upgrade_binary="${report_base}.package.${package_index}.test"
+            fi
             package_index=$((package_index + 1))
         done <<< "${prebuild_scope}"
     fi
     if (( prebuild_status == 0 )) && [[ -n "${report_base}" ]]; then
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-race-report.out"
         if (( pooled_ordinary )); then
-            local upgrade_binary="" index=0
-            while IFS= read -r package; do
-                [[ -n "${package}" ]] || continue
-                if [[ "${package}" == "${upgrade_package}" ]]; then
-                    upgrade_binary="${report_base}.package.${index}.test"
-                fi
-                index=$((index + 1))
-            done <<< "${prebuild_scope}"
             run_ut_command embedded "pooled embedded-cluster race-test packages" \
                 run_race_test_batches "${upgrade_package}" "${upgrade_binary}" 4 4 2 independent "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
         else
@@ -3236,15 +3245,15 @@ function run_embedded_tests(){
         if (( test_status == 125 )); then return 125; fi
         consume_race_report PREBUILT_RACE_REPORT || test_status=1
         [[ -z "${PREBUILT_RACE_REPORT}" ]] || return 1
-        cleanup_embedded_prebuild || return 1
-        report_base=""
-        if (( ! pooled_ordinary )); then return "${test_status}"; fi
+        if (( ! pooled_ordinary )); then
+            cleanup_embedded_prebuild || return 1
+            return "${test_status}"
+        fi
         ordinary_scope=""
-    fi
-
-    if [[ -n "${report_base}" ]]; then
+    elif [[ -n "${report_base}" ]]; then
         logger "WRN" "embedded prebuild failed with status ${prebuild_status}; use the authoritative complete-scope go test"
         cleanup_embedded_prebuild || return 1
+        report_base=""
     fi
     # Reuse Go's package scheduler and the existing cluster lease pool. Keep
     # the complete wave serial if any owner requires high-footprint exclusion,
@@ -3277,7 +3286,12 @@ function run_embedded_tests(){
         # Publish ownership only after the preceding command has joined. Its
         # nonempty report selects the parent's prebuilt-helper drain protocol.
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-batched-race-report.out"
-        PREBUILT_RACE_TEST_BINARY="${G_WKSP}/${G_TS}-embedded-batched-race.test"
+        if [[ -n "${report_base}" ]]; then
+            PREBUILT_RACE_TEST_BINARY="${report_base}.package.${package_index}.test"
+            package_index=$((package_index + 1))
+        else
+            PREBUILT_RACE_TEST_BINARY="${G_WKSP}/${G_TS}-embedded-batched-race.test"
+        fi
         main_contract=independent
         if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration ]]; then
             main_contract=cleanup-only
@@ -3291,7 +3305,7 @@ function run_embedded_tests(){
             package_batches=8
         fi
         run_ut_command embedded "batched embedded-cluster race-test package ${package}" \
-            run_race_test_batches "${package}" "${PREBUILT_RACE_TEST_BINARY}" "${package_batches}" "${UT_EMBEDDED_PACKAGE_PARALLEL}" 2 "${main_contract}"
+            run_race_test_batches "${package}" "${PREBUILT_RACE_TEST_BINARY}" "${package_batches}" "${UT_EMBEDDED_PACKAGE_PARALLEL}" 2 "${main_contract}" "" "${report_base}"
         package_status=$?
         if (( package_status == 125 )); then return 125; fi
         consume_race_report PREBUILT_RACE_REPORT PREBUILT_RACE_TEST_BINARY || return $?
@@ -3300,6 +3314,7 @@ function run_embedded_tests(){
         [[ -z "${PREBUILT_RACE_REPORT}" && -z "${PREBUILT_RACE_TEST_BINARY}" ]] || return 1
         if (( package_status != 0 )); then test_status=1; fi
     done
+    if [[ -n "${report_base}" ]]; then cleanup_embedded_prebuild || return 1; fi
     return "${test_status}"
 }
 
@@ -3935,7 +3950,7 @@ function ut_summary(){
   # plan shards.  A failed/cancelled run may end with a truncated report, so
   # completeness is required only when the test command itself succeeded.
   if (( UT_TEST_STATUS == 0 )); then
-    report_validation_args+=(--require-complete)
+    report_validation_args+=(--require-complete --cost-checkpoint "${UT_CHECKPOINT}")
   fi
   report_validation=$(python3 "${BUILD_WKSP}/optools/validate_ut_report.py" \
     "${report_validation_args[@]}" "${UT_REPORT}" 2>&1)
