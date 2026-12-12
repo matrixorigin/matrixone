@@ -91,8 +91,7 @@ func openDiskRetirements(root string) (*diskRetirements, error) {
 	}
 	for _, file := range files {
 		if strings.HasPrefix(file.Name(), ".tmp.") {
-			// An unfinished publication never authorized a mutation. A
-			// different live cache instance may still own this temp file.
+			// An unfinished publication never authorized a mutation.
 			continue
 		}
 		var key []byte
