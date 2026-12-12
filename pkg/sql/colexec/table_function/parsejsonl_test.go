@@ -16,7 +16,10 @@ package table_function
 
 import (
 	"fmt"
+	"io"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -169,6 +172,100 @@ func TestParseJsonlArray(t *testing.T) {
 		[]string{"t:timestamp"}, nil, `["2020-12-30 11:22:33"] [null]`))
 	require.NoError(t, err)
 	require.Equal(t, [][]string{{fmt.Sprint(int64(ts))}, {"null"}}, rows)
+}
+
+type jsonlTrackedReader struct {
+	io.Reader
+	closed bool
+}
+
+func (r *jsonlTrackedReader) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestParseJsonlNullSourceLifecycle(t *testing.T) {
+	for _, fromData := range []bool{true, false} {
+		for _, format := range []string{plan2.ParseJsonlFormatArray, plan2.ParseJsonlFormatObject, plan2.ParseJsonlFormatLine} {
+			t.Run(fmt.Sprintf("data=%v/%s", fromData, format), func(t *testing.T) {
+				proc := newJsonlProc(t)
+				proc.Base.SessionInfo.Account = "sys"
+				proc.Base.SessionInfo.Role = "moadmin"
+				text := "[7]"
+				if format == plan2.ParseJsonlFormatObject {
+					text = `{"a":7}`
+				}
+				cols := []string{"a:int64"}
+				if format == plan2.ParseJsonlFormatLine {
+					cols = []string{"a:string"}
+				}
+				arg := parseJsonlArg(t, format, cols, nil, text)
+				arg.ctr.retSchema = []types.Type{jsonlColTypes[strings.Split(cols[0], ":")[1]].ToType()}
+				state, err := parseJsonlPrepare(fromData, proc, arg)
+				require.NoError(t, err)
+				st := state.(*parseJsonlState)
+				defer st.free(arg, proc, false, nil)
+				defer func() {
+					for _, e := range arg.ctr.executorsForArgs {
+						e.Free()
+					}
+				}()
+				if !fromData {
+					file := filepath.Join(t.TempDir(), "rows.jsonl")
+					require.NoError(t, os.WriteFile(file, []byte(text), 0600))
+					text = file
+				}
+				v := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+				defer v.Free(proc.Mp())
+				for _, null := range []bool{true, false, true, false} {
+					require.NoError(t, vector.AppendBytes(v, []byte(text), null, proc.Mp()))
+				}
+				arg.ctr.argVecs[0] = v
+				for row := 0; row < 4; row++ {
+					require.NoError(t, st.start(arg, proc, row, nil))
+					result, err := st.call(arg, proc)
+					require.NoError(t, err)
+					if row%2 == 0 {
+						require.Equal(t, vm.ExecStop, result.Status)
+						require.Nil(t, result.Batch)
+					} else {
+						require.Equal(t, 1, result.Batch.RowCount())
+						if format != plan2.ParseJsonlFormatLine {
+							require.Equal(t, "7", jsonlCell(result.Batch.Vecs[0], 0))
+						}
+					}
+				}
+				// A new outer row and a reset must release the previous source.
+				require.NoError(t, st.reader.Close())
+				tracked := &jsonlTrackedReader{Reader: strings.NewReader("")}
+				st.reader = tracked
+				require.NoError(t, st.start(arg, proc, 0, nil))
+				require.True(t, tracked.closed)
+				constant, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(text), 4, proc.Mp())
+				require.NoError(t, err)
+				defer constant.Free(proc.Mp())
+				arg.ctr.argVecs[0] = constant
+				require.NoError(t, st.start(arg, proc, 3, nil))
+				result, err := st.call(arg, proc)
+				require.NoError(t, err)
+				require.Equal(t, 1, result.Batch.RowCount())
+				for _, typ := range []types.T{types.T_varchar, types.T_any} {
+					null := vector.NewConstNull(typ.ToType(), 4, proc.Mp())
+					arg.ctr.argVecs[0] = null
+					require.NoError(t, st.start(arg, proc, 3, nil))
+					result, err = st.call(arg, proc)
+					require.NoError(t, err)
+					require.Equal(t, vm.ExecStop, result.Status)
+					require.Nil(t, result.Batch)
+					null.Free(proc.Mp())
+				}
+				tracked = &jsonlTrackedReader{Reader: strings.NewReader("")}
+				st.reader = tracked
+				st.reset(arg, proc)
+				require.True(t, tracked.closed)
+			})
+		}
+	}
 }
 
 // A string column holds the value's JSON text as json.Marshal writes the

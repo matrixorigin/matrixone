@@ -136,6 +136,8 @@ func parseJsonlPrepare(fromData bool, proc *process.Process, tblArg *TableFuncti
 }
 
 func (st *parseJsonlState) start(tf *TableFunction, proc *process.Process, nthRow int, analyzer process.Analyzer) error {
+	// Each APPLY row owns its source, including rows whose source is NULL.
+	st.closeReader()
 	// get the first parameter, which is the data source.
 	// 2nd parameter is opitonal, and must be constant, and
 	// it has been processed during query compilation.
@@ -143,7 +145,7 @@ func (st *parseJsonlState) start(tf *TableFunction, proc *process.Process, nthRo
 	var err error
 	var dataSrcStr string
 	dataSrc := tf.ctr.argVecs[0]
-	if dataSrc.GetNulls().Contains(uint64(nthRow)) {
+	if dataSrc.IsNull(uint64(nthRow)) {
 		return nil
 	}
 
@@ -194,6 +196,7 @@ func (st *parseJsonlState) end(tf *TableFunction, proc *process.Process) error {
 }
 
 func (st *parseJsonlState) reset(tf *TableFunction, proc *process.Process) {
+	st.closeReader()
 	if st.batch != nil {
 		st.batch.CleanOnlyData()
 	}
@@ -203,15 +206,12 @@ func (st *parseJsonlState) free(tf *TableFunction, proc *process.Process, pipeli
 	if st.batch != nil {
 		st.batch.Clean(proc.Mp())
 	}
+	st.closeReader()
+}
 
-	if st.scanner != nil {
-		st.scanner = nil
-	}
-
-	if st.dec != nil {
-		st.dec = nil
-	}
-
+func (st *parseJsonlState) closeReader() {
+	st.scanner = nil
+	st.dec = nil
 	if st.reader != nil {
 		st.reader.Close()
 		st.reader = nil
@@ -219,6 +219,9 @@ func (st *parseJsonlState) free(tf *TableFunction, proc *process.Process, pipeli
 }
 
 func (st *parseJsonlState) call(tf *TableFunction, proc *process.Process) (vm.CallResult, error) {
+	if st.reader == nil {
+		return vm.CallResult{Status: vm.ExecStop}, nil
+	}
 	st.batch.CleanOnlyData()
 	var cnt int
 
