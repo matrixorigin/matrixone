@@ -150,8 +150,9 @@ func TestCoveredFulltext2ScoreLimitOnlyForEquivalentSort(t *testing.T) {
 		{name: "score ascending", keys: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}}},
 		{name: "different projected key", keys: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_DESC,
 			Expr: GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)}}},
+		// #34344: a second key picks among cutoff ties, so the search stays unbounded.
 		{name: "second key", keys: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_DESC}, {Flag: plan.OrderBySpec_ASC,
-			Expr: GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)}}, wantLimit: 200},
+			Expr: GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)}}},
 		{name: "second key first", keys: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC,
 			Expr: GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)}, {Flag: plan.OrderBySpec_DESC}}},
 		{name: "explicit null placement", keys: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_DESC | plan.OrderBySpec_NULLS_FIRST}}},
@@ -274,7 +275,9 @@ func TestCoveredFulltext2ScoreLimitOnBoundSQL(t *testing.T) {
 		{name: "nested score page", orderBy: "sc DESC", pagination: "LIMIT 2 OFFSET 1", wrap: true, wantLimit: 3},
 		{name: "ascending score", orderBy: "sc ASC", pagination: "LIMIT 2"},
 		{name: "different sort", orderBy: "id DESC", pagination: "LIMIT 2"},
-		{name: "score with second key", orderBy: "sc DESC, id", pagination: "LIMIT 2", wantLimit: 2},
+		// #34344: the second key picks among cutoff ties, so the covered search stays unbounded.
+		{name: "score with second key", orderBy: "sc DESC, id", pagination: "LIMIT 2"},
+		{name: "score with second key offset", orderBy: "sc DESC, id", pagination: "LIMIT 2 OFFSET 1"},
 		{name: "id before score", orderBy: "id, sc DESC", pagination: "LIMIT 2"},
 		{name: "score expression", orderBy: "sc + 1 DESC", pagination: "LIMIT 2"},
 		{name: "no limit", orderBy: "sc DESC"},
@@ -344,7 +347,9 @@ func TestJoinFulltext2ScoreLimitOnBoundSQL(t *testing.T) {
 		{name: "explicit match score", orderBy: "MATCH(title, body) AGAINST('hello' IN BOOLEAN MODE) DESC", pagination: "LIMIT 2", wantLimit: 2},
 		{name: "ascending score", orderBy: "sc ASC", pagination: "LIMIT 2"},
 		{name: "different sort", orderBy: "id DESC", pagination: "LIMIT 2"},
-		{name: "score with second key", orderBy: "sc DESC, id", pagination: "LIMIT 2", wantLimit: 2},
+		// #34344: the second key picks among cutoff ties, so the search stays unbounded.
+		{name: "score with second key", orderBy: "sc DESC, id", pagination: "LIMIT 2"},
+		{name: "score with second key offset", orderBy: "sc DESC, id DESC", pagination: "LIMIT 2 OFFSET 1"},
 		{name: "id before score", orderBy: "id, sc DESC", pagination: "LIMIT 2"},
 		{name: "no limit", orderBy: "sc DESC"},
 		{name: "residual filter", residual: " AND title <> 'excluded'", orderBy: "sc DESC", pagination: "LIMIT 2"},
@@ -441,7 +446,9 @@ func TestFulltext2ScoreLimitParityWithIncludeFilters(t *testing.T) {
 		{name: "implicit order with residual", residual: " AND title <> 'excluded'"},
 		{name: "explicit score order with residual", orderBy: "sc DESC", residual: " AND title <> 'excluded'"},
 		{name: "explicit score order found rows", prefix: "SQL_CALC_FOUND_ROWS ", orderBy: "sc DESC"},
-		{name: "explicit score order with tiebreak", orderBy: "sc DESC, id", wantLimit: 2},
+		// #34344: a tiebreak key picks among cutoff ties, so the search stays unbounded.
+		{name: "explicit score order with tiebreak", orderBy: "sc DESC, id"},
+		{name: "explicit score order with descending tiebreak", orderBy: "sc DESC, id DESC"},
 		{name: "id before score", orderBy: "id, sc DESC"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -623,7 +630,8 @@ func TestCoveredFulltext2ScoreLimitSortBarriers(t *testing.T) {
 		cases := []testCase{
 			{name: "equivalent", bound: true},
 			{name: "ascending", mutate: func(n nodes) { n.outer.OrderBy[0].Flag = plan.OrderBySpec_ASC }},
-			{name: "secondary key", bound: true, mutate: func(n nodes) {
+			// #34344: a secondary key picks among cutoff ties.
+			{name: "secondary key", mutate: func(n nodes) {
 				second := &plan.OrderBySpec{Expr: GetColExpr(n.outer.OrderBy[0].Expr.Typ, n.outer.OrderBy[0].Expr.GetCol().RelPos, 0), Flag: plan.OrderBySpec_ASC}
 				n.outer.OrderBy = append(n.outer.OrderBy, second)
 			}},
