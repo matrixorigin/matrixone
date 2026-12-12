@@ -250,6 +250,72 @@ func TestProcessInitSQLRollsBackOnCallbackPanic(t *testing.T) {
 	}
 }
 
+type initReindexExecutor struct {
+	executor.SQLExecutor
+	exec func(context.Context) error
+}
+
+func (e initReindexExecutor) Exec(ctx context.Context, _ string, _ executor.Options) (executor.Result, error) {
+	return executor.Result{}, e.exec(ctx)
+}
+
+func TestProcessInitSQLGuardsReindexInsideStatement(t *testing.T) {
+	const service = "iscp-init-reindex-test"
+	const reindexSQL = "ALTER TABLE `source`.`t` ALTER REINDEX `idx` hnsw FORCE_SYNC"
+	for _, tc := range []struct {
+		name        string
+		sql         string
+		callGuard   bool
+		guardErr    error
+		wantCommits int
+	}{
+		{name: "reindex", sql: reindexSQL, callGuard: true, wantCommits: 1},
+		{name: "stale job", sql: reindexSQL, callGuard: true, guardErr: errors.New("stale job")},
+		{name: "missing guard", sql: reindexSQL},
+		{name: "ordinary initializer", sql: "SELECT 1", wantCommits: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txn := &statusTestTxn{}
+			calls := 0
+			rt := commonruntime.DefaultRuntime()
+			rt.SetGlobalVariables(commonruntime.InternalSQLExecutor, initReindexExecutor{
+				exec: func(ctx context.Context) error {
+					if tc.sql != reindexSQL {
+						require.Equal(t, 1, calls)
+						return nil
+					}
+					require.Zero(t, calls)
+					if tc.callGuard {
+						return GuardInitSQLReindex(ctx, txn)
+					}
+					return nil
+				},
+			})
+			commonruntime.SetupServiceBasedRuntime(service, rt)
+			ctx := defines.AttachAccountId(t.Context(), 0)
+			info := &ConsumerInfo{
+				ConsumerType: int8(ConsumerType_IndexSync),
+				InitSQL:      base64.StdEncoding.EncodeToString([]byte(tc.sql)),
+			}
+			err := processInitSQL(ctx, service, statusTestEngine{}, &statusTestClient{ops: []*statusTestTxn{txn}}, info,
+				func(*sqlexec.SqlProcess) error {
+					calls++
+					return tc.guardErr
+				}, nil, nil)
+			switch {
+			case tc.guardErr != nil:
+				require.ErrorIs(t, err, tc.guardErr)
+			case tc.wantCommits == 0:
+				require.ErrorContains(t, err, "iscp reindex did not run its guard")
+			default:
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantCommits, txn.commits)
+			require.Equal(t, 1-tc.wantCommits, txn.rollbacks)
+		})
+	}
+}
+
 func durableStatusResult(t *testing.T, mp *mpool.MPool, status *JobStatus, state int8, watermark types.TS) executor.Result {
 	t.Helper()
 	mem := executor.NewMemResult([]types.Type{types.T_json.ToType(), types.T_int8.ToType(), types.T_varchar.ToType()}, mp)
