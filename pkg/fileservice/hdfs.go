@@ -21,10 +21,12 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"net"
 	"net/url"
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/colinmarc/hdfs/v2"
@@ -40,8 +42,30 @@ import (
 type HDFS struct {
 	name            string
 	client          *hdfs.Client
+	options         hdfs.ClientOptions
+	lifetime        context.Context
 	rootPath        string
 	perfCounterSets []*perfcounter.CounterSet
+	cancel          context.CancelFunc
+	closeOnce       sync.Once
+	closeDone       chan struct{}
+	closeErr        error
+}
+
+func (h *HDFS) Close(ctx context.Context) error {
+	h.closeOnce.Do(func() {
+		h.cancel()
+		go func() {
+			h.closeErr = h.client.Close()
+			close(h.closeDone)
+		}()
+	})
+	select {
+	case <-h.closeDone:
+		return h.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func NewHDFS(
@@ -73,19 +97,31 @@ func NewHDFS(
 		return nil, err
 	}
 
-	client, err := hdfs.NewClient(hdfs.ClientOptions{
+	lifetime, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	options := hdfs.ClientOptions{
 		Addresses: []string{
 			u.Host,
 		},
 		User:                         args.User,
-		NamenodeDialFunc:             httpDialer.DialContext,
+		NamenodeDialFunc:             hdfsDialer(lifetime),
 		DatanodeDialFunc:             httpDialer.DialContext,
 		KerberosServicePrincipleName: args.KerberosServicePrincipleName,
 		KerberosClient:               kerberosClient,
-	})
+	}
+	client, err := hdfs.NewClient(options)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
+	initialized := false
+	defer func() {
+		if !initialized {
+			cancel()
+			_ = client.Close()
+		}
+	}()
 
 	rootPath := args.Bucket
 	if !strings.HasPrefix(rootPath, "/") {
@@ -95,6 +131,10 @@ func NewHDFS(
 	ret := &HDFS{
 		name:            args.Name,
 		client:          client,
+		options:         options,
+		lifetime:        lifetime,
+		cancel:          cancel,
+		closeDone:       make(chan struct{}),
 		rootPath:        rootPath,
 		perfCounterSets: perfCounterSets,
 	}
@@ -118,8 +158,39 @@ func NewHDFS(
 		zap.Any("arguments", args),
 	)
 
+	// Once published, the service has its own lifetime. A cancellation racing
+	// the handoff either aborts construction or loses its shutdown hook.
+	if !stop() || ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	initialized = true
 	return ret, nil
 }
+
+// The SDK uses a background context for NameNode dials and holds its RPC
+// mutex while waiting for a reply. Bind those sockets to the client lifetime
+// so shutdown interrupts both a dial and an in-flight RPC before joining it.
+func hdfsDialer(lifetime context.Context) func(context.Context, string, string) (net.Conn, error) {
+	return func(_ context.Context, network, address string) (net.Conn, error) {
+		conn, err := httpDialer.DialContext(lifetime, network, address)
+		if err != nil {
+			return nil, err
+		}
+		closeConn := sync.OnceValue(conn.Close)
+		stop := context.AfterFunc(lifetime, func() { _ = closeConn() })
+		return &hdfsConn{Conn: conn, close: func() error {
+			stop()
+			return closeConn()
+		}}, nil
+	}
+}
+
+type hdfsConn struct {
+	net.Conn
+	close func() error
+}
+
+func (c *hdfsConn) Close() error { return c.close() }
 
 var _ ObjectStorage = new(HDFS)
 
@@ -262,7 +333,20 @@ func (h *HDFS) List(ctx context.Context, prefix string) iter.Seq2[*DirEntry, err
 	}
 }
 
-func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (r io.ReadCloser, err error) {
+type hdfsReadKey struct{}
+
+// WithHDFSReadCancellation isolates a borrowed HDFS stream so canceling a
+// query never tears down the shared client's RPCs.
+func WithHDFSReadCancellation(ctx context.Context, fs FileService) context.Context {
+	if s, ok := fs.(*S3FS); ok && ctx.Done() != nil {
+		if h, ok := s.rawStorage.(*HDFS); ok {
+			return context.WithValue(ctx, hdfsReadKey{}, h)
+		}
+	}
+	return ctx
+}
+
+func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (io.ReadCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -271,8 +355,46 @@ func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (r 
 		counter.FileService.S3.Get.Add(1)
 	}, h.perfCounterSets...)
 
+	if ctx.Value(hdfsReadKey{}) != h {
+		return h.read(ctx, h.client, key, min, max)
+	}
+
+	// The SDK serializes NameNode RPCs on one connection and has no
+	// per-call cancel. Give just this stream its own client. Both the
+	// query and service shutdown interrupt its metadata and data sockets.
+	lifetime, cancel := context.WithCancel(h.lifetime)
+	stop := context.AfterFunc(ctx, cancel)
+	options := h.options
+	options.NamenodeDialFunc = hdfsDialer(lifetime)
+	options.DatanodeDialFunc = options.NamenodeDialFunc
+	client, err := hdfs.NewClient(options)
+	release := func() {
+		stop()
+		cancel()
+		if client != nil {
+			_ = client.Close()
+		}
+	}
+	var reader io.ReadCloser
+	if err == nil {
+		reader, err = h.read(ctx, client, key, min, max)
+	}
+	if err != nil {
+		release()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	return &readCloser{r: reader, closeFunc: sync.OnceValue(func() error {
+		defer release()
+		return reader.Close()
+	})}, nil
+}
+
+func (h *HDFS) read(ctx context.Context, client *hdfs.Client, key string, min, max *int64) (r io.ReadCloser, err error) {
 	f, err := DoWithRetryContext(ctx, "HDFS: open", func() (*hdfs.FileReader, error) {
-		return h.client.Open(h.keyToPath(key))
+		return client.Open(h.keyToPath(key))
 	}, maxRetryAttemps, IsRetryableError)
 	if err != nil {
 		if os.IsNotExist(err) {

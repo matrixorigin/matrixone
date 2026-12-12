@@ -91,8 +91,11 @@ owner's authority. A Datalink cannot retain a role grant across statements.
 A Datalink reading an external file through a configured named service
 bypasses shared caches. Another instance can delete the object or reuse its
 name without invalidating this reader's cached ranges or whole file. A warm
-range may therefore cost an additional GET. Ordinary FileService clients
-can still use the caches for immutable objects.
+range may therefore cost an additional GET. A cancelable read on a named
+HDFS service opens a separate client for the stream. This adds a NameNode
+connection and handshake, but lets a canceled query interrupt its own
+metadata and data sockets without closing the borrowed service. Ordinary
+FileService clients can still reuse connections and cache immutable objects.
 
 SQL statement identity remains the caller's identity, including target DEFAULT
 expressions, source Datalinks, metadata views, provenance probes and deletes.
