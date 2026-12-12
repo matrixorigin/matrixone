@@ -302,7 +302,7 @@ func TestMaxByNullContractAndDeterministicMerge(t *testing.T) {
 	require.NoError(t, right.GroupGrow(1))
 	require.NoError(t, left.BulkFill(0, leftInput))
 	require.NoError(t, right.BulkFill(0, rightInput))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	var serialized bytes.Buffer
 	require.NoError(t, left.SaveIntermediateResultOfChunk(0, &serialized))
@@ -407,22 +407,22 @@ func TestMaxByMergeIsCommutativeAndAssociative(t *testing.T) {
 	}
 
 	leftAssociated := run(func(states []*groupAggExec) error {
-		if err := states[0].Merge(states[1], 0, 0); err != nil {
+		if err := states[0].BatchMerge(states[1], 0, []uint64{1}); err != nil {
 			return err
 		}
-		return states[0].Merge(states[2], 0, 0)
+		return states[0].BatchMerge(states[2], 0, []uint64{1})
 	})
 	rightAssociated := run(func(states []*groupAggExec) error {
-		if err := states[1].Merge(states[2], 0, 0); err != nil {
+		if err := states[1].BatchMerge(states[2], 0, []uint64{1}); err != nil {
 			return err
 		}
-		return states[0].Merge(states[1], 0, 0)
+		return states[0].BatchMerge(states[1], 0, []uint64{1})
 	})
 	reversed := run(func(states []*groupAggExec) error {
-		if err := states[0].Merge(states[2], 0, 0); err != nil {
+		if err := states[0].BatchMerge(states[2], 0, []uint64{1}); err != nil {
 			return err
 		}
-		return states[0].Merge(states[1], 0, 0)
+		return states[0].BatchMerge(states[1], 0, []uint64{1})
 	})
 	require.Equal(t, "gamma", leftAssociated)
 	require.Equal(t, leftAssociated, rightAssociated)
@@ -436,7 +436,7 @@ func TestMaxByRejectsIncompatibleMergeAndArity(t *testing.T) {
 	right := makeMaxByExec(mp, 7008, true, params).(*groupAggExec)
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
-	require.ErrorContains(t, left.Merge(right, 0, 0), "incompatible")
+	require.ErrorContains(t, left.BatchMerge(right, 0, []uint64{1}), "incompatible")
 	require.ErrorContains(t, left.BulkFill(0, nil), "three input vectors")
 	left.Free()
 	right.Free()

@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -44,6 +45,9 @@ type conformanceCase struct {
 	// results is the least number of different results the input must give
 	// its groups; 0 means 16. A count of ~2 rows per group has few.
 	results int
+	// approx compares DOUBLE results to a relative 1e-9: a variance's
+	// rounding depends on the order its partial states combine in.
+	approx bool
 }
 
 const (
@@ -274,6 +278,69 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 				}},
 		)
 	}
+	// VAR and STDDEV: native and exact-origin decimal states, and DISTINCT.
+	for _, op := range []struct {
+		name string
+		id   int64
+	}{{"var_pop", AggIdOfVarPop}, {"var_samp", AggIdOfVarSample},
+		{"stddev_pop", AggIdOfStdDevPop}, {"stddev_samp", AggIdOfStdDevSample}} {
+		first := len(cases)
+		cases = append(cases,
+			cc(op.name+"/int64", op.id, int64s, ints),
+			cc(op.name+"/float64", op.id, []types.Type{types.T_float64.ToType()},
+				func(a, i int, _ uint64) any {
+					if i%19 == 0 {
+						return nil
+					}
+					return float64(i%997) / 7
+				}),
+			cc(op.name+"/decimal64", op.id, []types.Type{types.New(types.T_decimal64, 15, 2)},
+				func(a, i int, _ uint64) any {
+					if i%23 == 0 {
+						return nil
+					}
+					return types.Decimal64(uint64(int64(i*104729) - 1000000))
+				}),
+			conformanceCase{name: op.name + "_distinct/int64", results: 4, id: op.id, args: int64s,
+				gen: repeats, distinct: true},
+		)
+		for i := first; i < len(cases); i++ {
+			cases[i].approx = true
+		}
+	}
+	// avg_tw_cache over numeric and decimal arguments, and avg_tw_result
+	// over the payloads avg_tw_cache returns. Float sums are of whole
+	// values, so every order gives the same sum.
+	decimal64 := types.New(types.T_decimal64, 15, 2)
+	cases = append(cases,
+		cc("avg_tw_cache/int64", AggIdOfAvgTwCache, int64s, ints),
+		cc("avg_tw_cache/decimal64", AggIdOfAvgTwCache, []types.Type{decimal64},
+			func(a, i int, _ uint64) any {
+				if i%23 == 0 {
+					return nil
+				}
+				return types.Decimal64(uint64(int64(i*104729) - 1000000))
+			}),
+		cc("avg_tw_result/float", AggIdOfAvgTwResult, []types.Type{types.T_char.ToType()},
+			func(a, i int, _ uint64) any {
+				if i%13 == 0 {
+					return nil
+				}
+				sum, cnt := float64(i%997)-400, int64(i%5+1)
+				return append(types.EncodeFloat64(&sum), types.EncodeInt64(&cnt)...)
+			}),
+		cc("avg_tw_result/decimal", AggIdOfAvgTwResult,
+			[]types.Type{AvgTwCacheReturnType([]types.Type{decimal64})},
+			func(a, i int, _ uint64) any {
+				if i%13 == 0 {
+					return nil
+				}
+				lo, hi, cnt, scale := uint64(i*104729), uint64(0), int64(i%5+1), int32(2)
+				b := append(types.EncodeUint64(&lo), types.EncodeUint64(&hi)...)
+				b = append(b, types.EncodeInt64(&cnt)...)
+				return append(b, types.EncodeInt32(&scale)...)
+			}),
+	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runConformance(t, tc) })
 	}
@@ -390,7 +457,7 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	if tc.distinct {
 		filled := grown()
 		fillReference(filled, func(i int) uint64 { return groups[i] })
-		require.Equal(t, want, flushConformance(t, filled), "Fill")
+		tc.requireRows(t, want, flushConformance(t, filled), "Fill")
 	}
 	distinct := map[string]struct{}{}
 	for _, row := range want {
@@ -405,14 +472,14 @@ func runConformance(t *testing.T, tc conformanceCase) {
 
 	batched := grown()
 	batchFill(batched, func(int) bool { return true })
-	require.Equal(t, want, flushConformance(t, batched), "BatchFill")
+	tc.requireRows(t, want, flushConformance(t, batched), "BatchFill")
 
 	// One group: BulkFill takes every row.
 	{
 		wantOne := reference(1, func(int) uint64 { return 1 })
 		bulk := grownTo(1)
 		require.NoError(t, bulk.BulkFill(0, args))
-		require.Equal(t, wantOne, flushConformance(t, bulk), "BulkFill")
+		tc.requireRows(t, wantOne, flushConformance(t, bulk), "BulkFill")
 	}
 
 	// A few groups, as a group operator fills them with its row counts
@@ -438,7 +505,7 @@ func runConformance(t *testing.T, tc conformanceCase) {
 				require.NoError(t, counted.BatchFill(start, unit, args))
 			}
 		}
-		require.Equal(t, wantFew, flushConformance(t, counted), "BatchFillCounted")
+		tc.requireRows(t, wantFew, flushConformance(t, counted), "BatchFillCounted")
 	}
 
 	// Partial states over a random split, combined into one executor.
@@ -456,7 +523,7 @@ func runConformance(t *testing.T, tc conformanceCase) {
 		}
 		partial.Free()
 	}
-	require.Equal(t, want, flushConformance(t, target), "BatchMerge")
+	tc.requireRows(t, want, flushConformance(t, target), "BatchMerge")
 
 	// Under an allocation account, as Group runs it: preflight reserves what
 	// the batch will take, so BatchFill and BatchMerge allocate nothing more.
@@ -510,7 +577,7 @@ func runConformance(t *testing.T, tc conformanceCase) {
 			partial.Free()
 			require.NoError(t, partial.(AllocationAccountOwner).ClearAllocationAccount(allocation))
 		}
-		require.Equal(t, want, flushConformance(t, target), "accounted")
+		tc.requireRows(t, want, flushConformance(t, target), "accounted")
 		require.NoError(t, target.(AllocationAccountOwner).ClearAllocationAccount(allocation))
 		finishTestAggregateAllocation(t, registry, account)
 	}
@@ -526,7 +593,7 @@ func runConformance(t *testing.T, tc conformanceCase) {
 		require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
 		restoredRows = append(restoredRows, flushConformance(t, restored)...)
 	}
-	require.Equal(t, want, restoredRows, "intermediate codec")
+	tc.requireRows(t, want, restoredRows, "intermediate codec")
 
 	// Spill codec, selected rows of each chunk.
 	spillSource, ok := source.(SpillStateCodec)
@@ -543,7 +610,7 @@ func runConformance(t *testing.T, tc conformanceCase) {
 		require.NoError(t, restored.UnmarshalSpillFromReader(bytes.NewReader(spill.Bytes()), mp))
 		spilledRows = append(spilledRows, flushConformance(t, restored.(AggFuncExec))...)
 	}
-	require.Equal(t, want, spilledRows, "spill codec")
+	tc.requireRows(t, want, spilledRows, "spill codec")
 	source.Free()
 }
 
@@ -552,6 +619,26 @@ func appendConformanceValue(v *vector.Vector, value any, mp *mpool.MPool) error 
 		return vector.AppendAny(v, nil, true, mp)
 	}
 	return vector.AppendAny(v, value, false, mp)
+}
+
+// requireRows requires got to be the rows want, within tc's tolerance.
+func (tc conformanceCase) requireRows(t *testing.T, want, got []string, what string) {
+	t.Helper()
+	if !tc.approx {
+		require.Equal(t, want, got, what)
+		return
+	}
+	require.Len(t, got, len(want), what)
+	for i := range want {
+		if want[i] == got[i] {
+			continue
+		}
+		w, werr := strconv.ParseFloat(want[i], 64)
+		g, gerr := strconv.ParseFloat(got[i], 64)
+		require.NoError(t, werr, "%s row %d: %q", what, i, want[i])
+		require.NoError(t, gerr, "%s row %d: %q", what, i, got[i])
+		require.InEpsilon(t, w, g, 1e-9, "%s row %d", what, i)
+	}
 }
 
 // flushConformance flushes exec, frees it, and renders the result rows.

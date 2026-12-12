@@ -410,7 +410,7 @@ func TestBitOpsBytes(t *testing.T) {
 		require.NoError(t, exec2.BulkFill(0, []*vector.Vector{nullVec}))
 
 		// merge exec2's group 0 into exec1's group 0
-		require.NoError(t, exec1.Merge(exec2, 0, 0))
+		require.NoError(t, exec1.BatchMerge(exec2, 0, []uint64{1}))
 
 		results, err := exec1.Flush()
 		require.NoError(t, err)
@@ -551,7 +551,7 @@ func TestBitOpsBytes(t *testing.T) {
 					}
 				}
 
-				err = exec1.Merge(exec2, 0, 0)
+				err = exec1.BatchMerge(exec2, 0, []uint64{1})
 				require.Error(t, err, "Merge should fail when SetBytesAt cannot allocate")
 
 				// Verify the state slot is still NULL directly.
@@ -636,11 +636,11 @@ func TestBitOpsBlobPartialRoundTrip(t *testing.T) {
 			require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
 			target := newExec()
 			require.NoError(t, target.GroupGrow(1))
-			require.NoError(t, target.Merge(restored, 0, 0))
+			require.NoError(t, target.BatchMerge(restored, 0, []uint64{1}))
 			second := newExec()
 			require.NoError(t, second.GroupGrow(1))
 			require.NoError(t, second.Fill(0, 1, []*vector.Vector{input}))
-			require.NoError(t, target.Merge(second, 0, 0))
+			require.NoError(t, target.BatchMerge(second, 0, []uint64{1}))
 			result, err := target.Flush()
 			require.NoError(t, err)
 			for _, v := range result {
@@ -721,7 +721,7 @@ func TestBitOpsBlobOperandWidthRejected(t *testing.T) {
 				require.NoError(t, vector.SetBytesAt(source.state[0].vecs[0], row, value, mp))
 				source.state[0].vecs[0].UnsetNull(uint64(row))
 			}
-			err := exec.Merge(source, 0, 1)
+			err := exec.BatchMerge(source, 1, []uint64{1})
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidBitwiseAggregateOperandsSize), "%v", err)
 		})
 	}

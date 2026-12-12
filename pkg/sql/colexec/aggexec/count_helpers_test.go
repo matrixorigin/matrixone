@@ -109,3 +109,55 @@ func requireKernel(t *testing.T, exec AggFuncExec, name string, state types.T) {
 	require.Equal(t, name, g.def.Name)
 	require.Equal(t, state, g.def.State[0].Type.Oid)
 }
+
+func makeVarStdDev(mp *mpool.MPool, isVar, isPop bool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
+	def, err := varianceDef(isVar, isPop, param)
+	if err != nil {
+		panic(err)
+	}
+	return newDistinctDefExec(mp, aggID, def, isDistinct)
+}
+
+func makeVarPopExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
+	return makeVarStdDev(mp, true, true, aggID, isDistinct, param)
+}
+
+func makeStdDevPopExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
+	return makeVarStdDev(mp, false, true, aggID, isDistinct, param)
+}
+
+func newAvgTwCacheNumericExec[A numeric](mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
+	return newDistinctDefExec(mp, aggID, avgTwCacheNumericDef[A](param), false)
+}
+
+func newAvgTwCacheDecimalExec[A types.Decimal64 | types.Decimal128](mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
+	def, err := avgTwCacheDef(param)
+	if err != nil {
+		panic(err)
+	}
+	return newDistinctDefExec(mp, aggID, def, false)
+}
+
+func newAvgTwResultFloatExec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
+	return newDistinctDefExec(mp, aggID, avgTwResultFloatDef(param), false)
+}
+
+func newAvgTwResultDecimalExec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
+	return newDistinctDefExec(mp, aggID, avgTwResultDecimalDef(param), false)
+}
+
+func makeAvgTwCacheExec(mp *mpool.MPool, aggID int64, param types.Type) (AggFuncExec, error) {
+	def, err := avgTwCacheDef(param)
+	if err != nil {
+		return nil, err
+	}
+	return newGroupAggExec(mp, aggID, def, false)
+}
+
+func makeAvgTwResultExec(mp *mpool.MPool, aggID int64, param types.Type) (AggFuncExec, error) {
+	def, err := avgTwResultDef(param)
+	if err != nil {
+		return nil, err
+	}
+	return newGroupAggExec(mp, aggID, def, false)
+}

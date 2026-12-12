@@ -103,7 +103,7 @@ func TestMinMaxJSONMergeAndExtraAdmission(t *testing.T) {
 			require.NoError(t, right.GroupGrow(1))
 			require.NoError(t, left.BulkFill(0, []*vector.Vector{leftInput}))
 			require.NoError(t, right.BulkFill(0, []*vector.Vector{rightInput}))
-			require.NoError(t, left.Merge(right, 0, 0))
+			require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 			leftResults, err := left.Flush()
 			require.NoError(t, err)
@@ -454,7 +454,7 @@ func TestTextMinMaxGeneralCIMerge(t *testing.T) {
 			require.NoError(t, right.GroupGrow(1))
 			require.NoError(t, left.BulkFill(0, []*vector.Vector{leftVec}))
 			require.NoError(t, right.BulkFill(0, []*vector.Vector{rightVec}))
-			require.NoError(t, left.Merge(right, 0, 0))
+			require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 			results, err := left.Flush()
 			require.NoError(t, err)
@@ -510,8 +510,8 @@ func TestMinMaxMergePreservesSourceContract(t *testing.T) {
 
 			destination, source := makeState(3), makeState(7)
 			require.True(t, MergePreservesSource(source))
-			require.NoError(t, destination.Merge(source, 0, 0))
-			require.NoError(t, destination.Merge(source, 0, 0))
+			require.NoError(t, destination.BatchMerge(source, 0, []uint64{1}))
+			require.NoError(t, destination.BatchMerge(source, 0, []uint64{1}))
 
 			sourceResult, err := source.Flush()
 			require.NoError(t, err)

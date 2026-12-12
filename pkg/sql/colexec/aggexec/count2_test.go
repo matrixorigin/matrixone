@@ -519,7 +519,7 @@ func TestCountMultiColumnDistinct(t *testing.T) {
 		require.NoError(t, execA.BatchFill(0, []uint64{1, 1, 1}, []*vector.Vector{colA1, colA2}))
 		require.NoError(t, execB.BatchFill(0, []uint64{1, 1, 1}, []*vector.Vector{colB1, colB2}))
 
-		execA.Merge(execB, 0, 0)
+		execA.BatchMerge(execB, 0, []uint64{1})
 		results, err := execA.Flush()
 		require.NoError(t, err)
 		vals := vector.MustFixedColNoTypeCheck[int64](results[0])
@@ -892,7 +892,7 @@ func testAggExec(t *testing.T,
 						require.NoError(t, restored[side].UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
 					}
 					if shape.chunk {
-						require.NoError(t, restored[0].Merge(restored[1], 0, 0))
+						require.NoError(t, restored[0].BatchMerge(restored[1], 0, []uint64{1}))
 					} else {
 						require.NoError(t, restored[0].BatchMerge(restored[1], 0, []uint64{1}))
 					}

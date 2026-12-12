@@ -190,7 +190,7 @@ func checkSumDecimal64(t *testing.T, mode string, groupCount, rows int, order st
 		require.NoError(t, exec.BatchMerge(partial, 0, all))
 		// Its upper half again, into the lower groups.
 		require.NoError(t, exec.BatchMerge(partial, groupCount/2, all[:groupCount-groupCount/2]))
-		require.NoError(t, exec.Merge(partial, groupCount-1, 0))
+		require.NoError(t, exec.BatchMerge(partial, 0, []uint64{uint64(groupCount-1) + 1}))
 		partial.Free()
 
 		// Save every group and reload it into a fresh executor.

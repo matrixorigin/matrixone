@@ -425,7 +425,7 @@ func TestSumDecimal64Fast_Merge(t *testing.T) {
 	require.NoError(t, exec2.BatchFill(0, []uint64{1, 1}, []*vector.Vector{vec2}))
 
 	// Merge exec2's group 0 into exec1's group 0
-	require.NoError(t, exec1.Merge(exec2, 0, 0))
+	require.NoError(t, exec1.BatchMerge(exec2, 0, []uint64{1}))
 
 	vecs, err := exec1.Flush()
 	require.NoError(t, err)
@@ -639,7 +639,7 @@ func TestSumDecimal128Fast_Merge(t *testing.T) {
 	require.NoError(t, exec2.GroupGrow(1))
 	require.NoError(t, exec2.BatchFill(0, []uint64{1, 1}, []*vector.Vector{vec2}))
 
-	require.NoError(t, exec1.Merge(exec2, 0, 0))
+	require.NoError(t, exec1.BatchMerge(exec2, 0, []uint64{1}))
 
 	vecs, err := exec1.Flush()
 	require.NoError(t, err)
@@ -935,7 +935,7 @@ func TestSumDecimal128Fast_BulkFillMerge(t *testing.T) {
 	require.NoError(t, right.GroupGrow(1))
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{leftVec}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{rightVec}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	vecs, err := left.Flush()
 	require.NoError(t, err)

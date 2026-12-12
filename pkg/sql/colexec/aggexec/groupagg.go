@@ -206,11 +206,6 @@ func (exec *groupAggExec) mergeSource(next AggFuncExec) (*groupAggExec, error) {
 	return other, nil
 }
 
-func (exec *groupAggExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	exec.one[0] = uint64(groupIdx1 + 1)
-	return exec.BatchMerge(next, groupIdx2, exec.one[:])
-}
-
 func (exec *groupAggExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other, err := exec.mergeSource(next)
 	if err != nil {

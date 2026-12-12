@@ -197,7 +197,7 @@ func TestAvgTwCacheAndResultMergeBranches(t *testing.T) {
 
 	rightVec := buildFixedVec(t, mp, types.T_int32.ToType(), []int32{7, 9})
 	require.NoError(t, right.BatchFill(0, []uint64{1, 2}, []*vector.Vector{rightVec}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2}))
 
 	cacheVecs, err := left.Flush()
@@ -241,7 +241,7 @@ func TestAvgTwDecimalAndResultWrapperPaths(t *testing.T) {
 	require.NoError(t, cacheLeft.Fill(0, 0, []*vector.Vector{input}))
 	require.NoError(t, cacheLeft.BulkFill(0, []*vector.Vector{input}))
 	require.NoError(t, cacheRight.Fill(0, 1, []*vector.Vector{input}))
-	require.NoError(t, cacheLeft.Merge(cacheRight, 0, 0))
+	require.NoError(t, cacheLeft.BatchMerge(cacheRight, 0, []uint64{1}))
 	require.NoError(t, cacheLeft.BatchMerge(cacheRight, 0, []uint64{1}))
 
 	cacheVecs, err := cacheLeft.Flush()
@@ -254,7 +254,7 @@ func TestAvgTwDecimalAndResultWrapperPaths(t *testing.T) {
 	require.NoError(t, resultExec.SetExtraInformation(nil, 0))
 	require.NoError(t, resultExec.Fill(0, 0, cacheVecs))
 	require.NoError(t, resultOther.BulkFill(0, cacheVecs))
-	require.NoError(t, resultExec.Merge(resultOther, 0, 0))
+	require.NoError(t, resultExec.BatchMerge(resultOther, 0, []uint64{1}))
 	require.NoError(t, resultExec.BatchMerge(resultOther, 0, []uint64{1}))
 
 	resultVecs, err := resultExec.Flush()
@@ -287,7 +287,7 @@ func TestAvgTwResultFloatWrapperPaths(t *testing.T) {
 	require.NoError(t, left.SetExtraInformation(nil, 0))
 	require.NoError(t, left.BulkFill(0, cacheVecs))
 	require.NoError(t, right.Fill(0, 0, cacheVecs))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	vecs, err := left.Flush()

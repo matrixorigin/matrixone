@@ -147,12 +147,9 @@ type AggFuncExec interface {
 	// BatchCapacityPreflight before publishing the batch.
 	BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error
 
-	// XXX: WTF.
-	Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error
-
-	// BatchMerge combines the aggregation result of multiple couples.
-	// next: offset + i
-	// self: groups[i] - 1
+	// BatchMerge folds group offset+i of next into group groups[i]-1 (zero
+	// skips). It leaves next unchanged, and next may be the executor itself:
+	// the window operator merges a running prefix into its output groups.
 	BatchMerge(next AggFuncExec, offset int, groups []uint64) error
 
 	// SetExtraInformation sets additional information for the aggregation executor,
@@ -485,14 +482,6 @@ func makeSpecialAggExec(
 		return makeBmpConstructExec(mp, id, params[0]), true, nil
 	case AggIdOfBitmapOr:
 		return makeBmpOrExec(mp, id, params[0]), true, nil
-	case AggIdOfVarPop:
-		return makeVarPopExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfStdDevPop:
-		return makeStdDevPopExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfVarSample:
-		return makeVarSampleExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfStdDevSample:
-		return makeStdDevSampleExec(mp, id, isDistinct, params[0]), true, nil
 	case AggIdOfMedian:
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
@@ -530,12 +519,6 @@ func makeSpecialAggExec(
 		return exec, true, err
 	case AggIdOfJsonObjectAgg:
 		exec, err := makeJsonObjectAgg(mp, id, isDistinct, params)
-		return exec, true, err
-	case AggIdOfAvgTwCache:
-		exec, err := makeAvgTwCacheExec(mp, id, params[0])
-		return exec, true, err
-	case AggIdOfAvgTwResult:
-		exec, err := makeAvgTwResultExec(mp, id, params[0])
 		return exec, true, err
 	}
 	return nil, false, nil

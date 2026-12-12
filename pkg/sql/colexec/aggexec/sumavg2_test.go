@@ -2225,7 +2225,7 @@ func TestSumAvgBulkFillIntermediateRoundTrip(t *testing.T) {
 				restoredRight.GetOptResult().modifyChunkSize(1)
 				require.NoError(t, restoredLeft.UnmarshalFromReader(bytes.NewReader(leftBuf.Bytes()), mp))
 				require.NoError(t, restoredRight.UnmarshalFromReader(bytes.NewReader(rightBuf.Bytes()), mp))
-				require.NoError(t, restoredLeft.Merge(restoredRight, 0, 0))
+				require.NoError(t, restoredLeft.BatchMerge(restoredRight, 0, []uint64{1}))
 
 				results, err := restoredLeft.Flush()
 				require.NoError(t, err)
