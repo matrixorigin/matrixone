@@ -235,6 +235,73 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return
 		}
+		if types.T(typ.Id).IsDecimal() && !function.LegacyPersistedRadixBinding(b.GetContext()) {
+			// A syntax-owned HEX/BIT operand denotes an unsigned magnitude in
+			// a new explicit DECIMAL cast. Historical stored definitions choose
+			// their own coefficient policy independently of FORMAT and ENUM/SET
+			// compatibility. Opaque binary values, columns, parameters and
+			// non-DECIMAL casts keep their ordinary binding.
+			if src := decimalRadixAssignmentSource(exprImpl.Expr); src != nil {
+				// Normalize only the radix operand's magnitude. The explicit
+				// CAST keeps its own declared precision and scale: a magnitude
+				// that fits the declared (w,s) binds to a typed decimal
+				// constant carrying the cast's target type - a folded constant
+				// carries the declared type, not a syntax flag - so every
+				// consumer, projected destination column, intervening function
+				// or DML write, sees the exact typed value.
+				digits := src.GetLit().GetSval()
+				// typeswitch:partial the radix-literal folding runs only through the measured DECIMAL64/128 parse-and-bind paths; DECIMAL256 keeps the general cast/assignment of the already-normalized source, skipping only the constant folding
+				switch types.T(typ.Id) {
+				case types.T_decimal64, types.T_decimal128:
+					// The magnitude is unsigned integer digits, so it fits the
+					// declared precision exactly when its digit count fits the
+					// integer-digit budget width - scale.
+					if int32(len(digits)) <= typ.Width-typ.Scale {
+						if types.T(typ.Id) == types.T_decimal64 {
+							if d, perr := types.ParseDecimal64(digits, typ.Width, typ.Scale); perr == nil {
+								expr = MakePlan2Decimal64ExprWithType(d, &typ)
+								// A folded magnitude constant can never be
+								// NULL: keep NOT NULL metadata for inquiry
+								// results and CTAS columns, matching the
+								// ordinary literal cast convention.
+								expr.Typ.NotNullable = true
+								return
+							}
+						} else if d, perr := types.ParseDecimal128(digits, typ.Width, typ.Scale); perr == nil {
+							expr = MakePlan2Decimal128ExprWithType(d, &typ)
+							expr.Typ.NotNullable = true
+							return
+						}
+					}
+				}
+				// An overflowing magnitude in a DML write stays under the
+				// existing assignment-aware conversion owner: the same
+				// ignore/strict-aware cast the radix VALUES route uses
+				// (forceAssignmentCastExprWithProcess) enforces this cast's
+				// own declared bounds with the statement's write policy -
+				// strict DML rejects atomically, INSERT IGNORE and loose
+				// sessions keep the established single out-of-range warning
+				// and the clipped value. Outside DML a standalone query keeps
+				// the typed overflow rejection over the magnitude operand.
+				if b.builder != nil && b.builder.isBindingDMLWrite && b.builder.compCtx != nil {
+					if proc := b.builder.compCtx.GetProcess(); proc != nil {
+						// The statement actually being bound is a write
+						// (bindInsert/bindUpdate forward paths record the
+						// kind on the builder, also when PREPARE builds the
+						// same write plan), so this cast rides the write's
+						// own conversion policy instead of the outer process
+						// profile. Statement-ignore provenance: INSERT IGNORE
+						// and UPDATE IGNORE each record their own bit.
+						statementIgnore := b.builder.isInsertIgnore || b.builder.isUpdateIgnore
+						expr, err = forceAssignmentCastExprWithProcess(
+							b.GetContext(), src, typ, statementIgnore, proc)
+						return
+					}
+				}
+				expr, err = appendSyntaxExplicitCastBeforeExpr(b.GetContext(), src, typ)
+				return
+			}
+		}
 		if castType, ok := exprImpl.Type.(*tree.T); ok && castType.InternalType.CastCharsetSpecified {
 			// Reuse the existing CONVERT USING charset owner for conversion and
 			// result metadata, then use the explicit CAST overload to enforce the
@@ -5186,13 +5253,23 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		return nil, rewriteErr
 	}
 	args = rewrittenArgs
+	var numericInLeft *Expr
 	if b.ctx != nil {
-		// ORDER BY provenance may outlive ENUM field identity across a UNION.
-		// Only a declared ENUM result uses ordinal comparisons; a UNION's
-		// VARCHAR result keeps the ordinary string/numeric coercion rules.
-		if isMixedEnumInList(name, args) &&
-			isEnumPlanType(enumSetResultTypeFromProvenance(b.ctx.outputColumnProvenanceForExpr(args[0]))) {
-			if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct {
+		if isMixedNumericInList(name, args) {
+			if typ := b.ctx.mysqlSpecialOrderTypeForExpr(args[0]); args[0].GetCol() != nil && isSetPlanType(typ) {
+				// Use the scalar numeric domain only for a SET value with
+				// identity. Text candidates still see the displayed label.
+				numericInLeft, rewriteErr = b.mysqlSpecialNumericOperandWithIdentity(b.GetContext(), args[0], true)
+				if rewriteErr != nil {
+					return nil, rewriteErr
+				}
+				if numericInLeft != nil {
+					numericInLeft.Typ.Enumvalues = ""
+				}
+			} else if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct &&
+				isEnumPlanType(enumSetResultTypeFromProvenance(b.ctx.outputColumnProvenanceForExpr(args[0]))) {
+				// ORDER BY provenance may outlive ENUM field identity across a
+				// UNION. Recover ordinals only for a declared ENUM result.
 				raw, err := b.mysqlSpecialNumericOperand(b.GetContext(), args[0])
 				if err != nil {
 					return nil, err
@@ -5426,17 +5503,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		integerInputs = b.builder.integerPrecision.functionInputs(b.ctx, name, args)
 	}
 	if b.builder != nil {
-		var e *plan.Expr
-		var err error
-		if findInSetInternalArgs {
-			e, err = bindBoundFuncExprAndConstFoldWithInternalFunctionArgsAndObserver(
-				b.GetContext(), b.builder.compCtx.GetProcess(), name, args,
-				b.observeExpressionProtocol)
-		} else {
-			e, err = bindBoundFuncExprAndConstFoldWithObserver(
-				b.GetContext(), b.builder.compCtx.GetProcess(), name, args,
-				b.observeExpressionProtocol)
-		}
+		e, err := bindFuncExprAndConstFoldWithNumericInOperand(
+			b.GetContext(), b.builder.compCtx.GetProcess(), name, args,
+			false, findInSetInternalArgs, b.observeExpressionProtocol, numericInLeft)
 		if err == nil {
 			markFoldedFloatArithmetic(name, args, e)
 			if b.builder != nil && b.builder.integerPrecision != nil {
@@ -5512,7 +5581,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		// return bindFuncExprImplByPlanExpr(b.GetContext(), name, args)
 		// first look for builtin func
 		builtinExpr, err := bindFuncExprImplByPlanExpr(
-			b.GetContext(), nil, name, args, false, nil, nil, findInSetInternalArgs)
+			b.GetContext(), nil, name, args, false, nil, nil, findInSetInternalArgs, numericInLeft)
 		if err == nil {
 			if isNullIf {
 				b.rememberPreparedFieldNullIfDomain(builtinExpr, args)
@@ -6412,12 +6481,12 @@ func bindFuncExprImplUdf(
 		// The call arguments already belong to the caller. Only the SQL body
 		// receives the UDF's persisted policy, including its child query binder.
 		caller := b.sysCtx
-		b.sysCtx = function.WithPersistedPowerBinding(caller, udf.LegacyPower)
+		b.sysCtx = function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(caller, udf.LegacyPower), !udf.RadixMagnitude)
 		defer func() { b.sysCtx = caller }()
 		if b.builder != nil && b.builder.compCtx != nil {
 			cc := b.builder.compCtx
 			previous := cc.GetContext()
-			cc.SetContext(function.WithPersistedPowerBinding(previous, udf.LegacyPower))
+			cc.SetContext(function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude))
 			defer cc.SetContext(previous)
 		}
 		if !queryBody {
@@ -6619,6 +6688,218 @@ func SQLUdfBodyReferencesPower(body, sqlMode string) bool {
 		// identifier can be followed by a parenthesized column list.
 		powerName = token == mysqlparser.ID && lastToken != '.' && lastToken != mysqlparser.WITH && lastToken != mysqlparser.RECURSIVE &&
 			(strings.EqualFold(name, "pow") || strings.EqualFold(name, "power"))
+	}
+}
+
+// SQLBodyReferencesRadix conservatively detects SQL text that could own a
+// radix DECIMAL cast. Marking an extra literal is harmless; missing one would
+// make a new stored body rebind as a historical definition. Scan the complete
+// body (including multi-statement procedures) with its authoring SQL mode.
+func SQLBodyReferencesRadix(body, sqlMode string) bool {
+	return sqlBodyReferencesRadix(body, sqlMode, false)
+}
+
+// SQLProcedureBodyReferencesRadix also covers dynamic PREPARE: the inner SQL
+// may be quoted, computed, or supplied by a caller at runtime. The authoring
+// policy must not depend on whether its text is visible to the outer scanner.
+func SQLProcedureBodyReferencesRadix(body, sqlMode string) bool {
+	return sqlBodyReferencesRadix(body, sqlMode, true)
+}
+
+func sqlBodyReferencesRadix(body, sqlMode string, allowPrepare bool) bool {
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	previousToken := 0
+	for {
+		token, _ := scanSQLToken(scanner, &previousToken)
+		switch token {
+		case 0:
+			return false
+		case mysqlparser.HEXNUM, mysqlparser.BIT_LITERAL, mysqlparser.LEX_ERROR:
+			return true
+		case mysqlparser.PREPARE:
+			if allowPrepare {
+				return true
+			}
+		}
+	}
+}
+
+// SQLMayReplayDifferentRadixCast is the narrow migration guard for retained
+// historical SQL. Only a syntax-owned HEX/BIT operand of a decimal CAST is
+// interpreted differently by the new binder. Cover CAST, CONVERT and native
+// :: syntax, including a parenthesized literal. A lexical error is unknown,
+// so retain the source handle instead of guessing its replay semantics.
+//
+// This intentionally does not classify quoted strings, comments, a standalone
+// radix value, or a cast of an ordinary value as a historical radix cast.
+func SQLMayReplayDifferentRadixCast(body, sqlMode string) bool {
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	// The historical coefficient denotes magnitude * 10^-scale,
+	// while current binding denotes the magnitude itself. Their exact
+	// values agree iff the scale or magnitude is zero. Require a valid
+	// target and a nonempty literal (empty binary follows another path).
+	// A nonzero magnitude also must fit the declared precision; otherwise
+	// the two conversion/error policies need not be replay-equivalent.
+	lossless := func(raw string, width, scale int) bool {
+		if scale < 0 || width <= 0 || width > 65 || scale > width || len(raw) <= 2 {
+			return false
+		}
+		base, limit := 16, 64
+		if raw[1] == 'b' || raw[1] == 'B' {
+			base, limit = 2, 256
+		}
+		digits := strings.TrimLeft(raw[2:], "0")
+		if len(digits) > limit {
+			return false
+		}
+		var magnitude big.Int
+		if digits != "" {
+			if _, ok := magnitude.SetString(digits, base); !ok {
+				return false
+			}
+		}
+		if magnitude.Sign() == 0 {
+			return true
+		}
+		return scale == 0 && len(magnitude.String()) <= width
+	}
+	// Preserve lexical lookahead (including executable comments) in the
+	// same token stream rather than indexing raw SQL around a token.
+	type scannedToken struct {
+		kind, previous int
+		value          string
+	}
+	var lookahead *scannedToken
+	previousToken := 0
+	next := func() scannedToken {
+		if lookahead != nil {
+			t := *lookahead
+			lookahead = nil
+			return t
+		}
+		last := previousToken
+		token, value := scanSQLToken(scanner, &previousToken)
+		return scannedToken{kind: token, previous: last, value: value}
+	}
+	// Read exactly the DECIMAL target's optional length/scale grammar.
+	// Its balanced parentheses do not alter the enclosing expression stack.
+	decimalTarget := func(raw string) bool {
+		width, scale := 10, 0
+		t := next()
+		if t.kind != '(' {
+			lookahead = &t
+			return lossless(raw, width, scale)
+		}
+		w := next()
+		var err error
+		if w.kind != mysqlparser.INTEGRAL {
+			return false
+		}
+		width, err = strconv.Atoi(w.value)
+		if err != nil {
+			return false
+		}
+		t = next()
+		if t.kind == ',' {
+			n := next()
+			if n.kind != mysqlparser.INTEGRAL {
+				return false
+			}
+			scale, err = strconv.Atoi(n.value)
+			if err != nil {
+				return false
+			}
+			t = next()
+		}
+		return t.kind == ')' && lossless(raw, width, scale)
+	}
+	const (
+		empty = iota
+		radix
+		other
+	)
+	type frame struct {
+		kind, content int
+		literal       string
+	}
+	var stack []frame
+	note := func(content int, literal string) {
+		if len(stack) == 0 {
+			return
+		}
+		f := &stack[len(stack)-1]
+		if f.content == empty {
+			f.content = content
+			f.literal = literal
+		} else {
+			f.content = other
+			f.literal = ""
+		}
+	}
+	operand, target := "", ""
+	for {
+		t := next()
+		token, last := t.kind, t.previous
+		switch token {
+		case 0:
+			return len(stack) != 0
+		case mysqlparser.LEX_ERROR:
+			return true
+		}
+		if target != "" && (token == mysqlparser.DECIMAL || token == mysqlparser.NUMERIC) {
+			if !decimalTarget(target) {
+				return true
+			}
+			target, operand = "", ""
+			note(other, "")
+			continue
+		}
+		target = ""
+		switch token {
+		case '(':
+			stack = append(stack, frame{kind: last})
+			operand = ""
+		case ')':
+			if len(stack) == 0 {
+				return true // unknown syntax
+			}
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			operand = ""
+			if f.content == radix && f.kind != mysqlparser.CAST && f.kind != mysqlparser.CONVERT && f.kind != mysqlparser.ID {
+				operand = f.literal
+				note(radix, operand)
+			} else {
+				note(other, "")
+			}
+		case mysqlparser.HEXNUM, mysqlparser.BIT_LITERAL:
+			operand = ""
+			if last != mysqlparser.UNDERSCORE_BINARY {
+				operand = t.value
+				note(radix, operand)
+			} else {
+				note(other, "")
+			}
+		case mysqlparser.AS, ',':
+			if len(stack) > 0 {
+				f := stack[len(stack)-1]
+				if f.content == radix && ((token == mysqlparser.AS && f.kind == mysqlparser.CAST) ||
+					(token == ',' && f.kind == mysqlparser.CONVERT)) {
+					target = f.literal
+				}
+			}
+			note(other, "")
+			operand = ""
+		case mysqlparser.TYPECAST:
+			target = operand
+			note(other, "")
+			operand = ""
+		default:
+			note(other, "")
+			operand = ""
+		}
 	}
 }
 
@@ -6935,6 +7216,11 @@ func foldTemporalTextConstant(proc *process.Process, expr *Expr) *Expr {
 	if temporalIntegerSource(expr) && isExplicitPreparedCast(expr) {
 		return expr
 	}
+	return materializeTemporalTextConstant(proc, expr)
+}
+
+// materializeTemporalTextConstant keeps expr when folding fails or would warn.
+func materializeTemporalTextConstant(proc *process.Process, expr *Expr) *Expr {
 	if !function.IsTemporalTextDiagnosticCall(expr) {
 		return expr
 	}
@@ -6965,16 +7251,6 @@ func bindBoundFuncExprAndConstFoldWithInternalFunctionArgs(
 	return bindFuncExprAndConstFoldInternal(ctx, proc, name, args, false, true, nil)
 }
 
-func bindBoundFuncExprAndConstFoldWithInternalFunctionArgsAndObserver(
-	ctx context.Context,
-	proc *process.Process,
-	name string,
-	args []*Expr,
-	observer func(*plan.Expr) error,
-) (*plan.Expr, error) {
-	return bindFuncExprAndConstFoldInternal(ctx, proc, name, args, false, true, observer)
-}
-
 func bindFuncExprAndConstFoldInternal(
 	ctx context.Context,
 	proc *process.Process,
@@ -6983,6 +7259,20 @@ func bindFuncExprAndConstFoldInternal(
 	descendFunctions bool,
 	allowInternalFunctionArgs bool,
 	observer func(*plan.Expr) error,
+) (*plan.Expr, error) {
+	return bindFuncExprAndConstFoldWithNumericInOperand(
+		ctx, proc, name, args, descendFunctions, allowInternalFunctionArgs, observer, nil)
+}
+
+func bindFuncExprAndConstFoldWithNumericInOperand(
+	ctx context.Context,
+	proc *process.Process,
+	name string,
+	args []*Expr,
+	descendFunctions bool,
+	allowInternalFunctionArgs bool,
+	observer func(*plan.Expr) error,
+	numericInLeft *Expr,
 ) (*plan.Expr, error) {
 	// The two comparison folders run ConstantFold on non-literal constant
 	// operands before the resolver, and a constant expression of a stored
@@ -7014,7 +7304,7 @@ func bindFuncExprAndConstFoldInternal(
 	// covering every other function of the definition.
 	foldGeometrySRIDConstArg(proc, name, args)
 	retExpr, err := bindFuncExprImplByPlanExpr(
-		ctx, proc, name, args, descendFunctions, nil, nil, allowInternalFunctionArgs)
+		ctx, proc, name, args, descendFunctions, nil, nil, allowInternalFunctionArgs, numericInLeft)
 	if err != nil {
 		return nil, err
 	}
@@ -7532,8 +7822,11 @@ func bindMixedInListComparison(
 		}
 	}
 	left, right = operands[0], operands[1]
-	if makeTypeByPlan2Expr(right).IsNumeric() || types.T(right.Typ.Id) == types.T_bool {
-		if raw, ok := storedMySQLSpecialTypeExpr(left); ok && isEnumPlanType(&raw.Typ) {
+	// Use the stored ordinal or bitmap only when the display call describes
+	// its own storage domain. Explicit conversions may have a different or
+	// nullable member definition that the comparison must preserve.
+	if isNumericInCandidate(right) && validMySQLSpecialDisplayCall(left.GetF()) {
+		if raw, ok := storedMySQLSpecialTypeExpr(left); ok {
 			left = raw
 		}
 	}
@@ -8768,7 +9061,7 @@ func preparedRegexpResultStringOperandCount(name string, arity int) int {
 }
 
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
-	return bindFuncExprImplByPlanExpr(ctx, nil, name, args, true, nil, nil, false)
+	return bindFuncExprImplByPlanExpr(ctx, nil, name, args, true, nil, nil, false, nil)
 }
 
 func preparedBetweenHasMixedNumericText(ctx context.Context, args []*Expr) bool {
@@ -8848,7 +9141,7 @@ func rebindFuncExprImplByPlanExpr(
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
 	return bindFuncExprImplByPlanExpr(
-		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs)
+		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
 }
 
 func bindFuncExprImplByPlanExpr(
@@ -8860,6 +9153,7 @@ func bindFuncExprImplByPlanExpr(
 	stringDomainModes []function.StringDomainCheckMode,
 	originalBoundExpr *Expr,
 	allowInternalFunctionArgs bool,
+	numericInLeft *Expr,
 ) (*plan.Expr, error) {
 	var err error
 	if name == "prefix_in" {
@@ -8868,7 +9162,7 @@ func bindFuncExprImplByPlanExpr(
 			return nil, err
 		}
 		if rowArgs != nil {
-			return bindFuncExprImplByPlanExpr(ctx, proc, "prefix_in_row", rowArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+			return bindFuncExprImplByPlanExpr(ctx, proc, "prefix_in_row", rowArgs, descendFunctions, nil, nil, allowInternalFunctionArgs, nil)
 		}
 	}
 	// The unsigned-DECIMAL admission entries exist only for the plan-composed
@@ -8907,7 +9201,7 @@ func bindFuncExprImplByPlanExpr(
 		if folded != nil {
 			return folded, nil
 		}
-		return bindFuncExprImplByPlanExpr(ctx, proc, newName, newArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+		return bindFuncExprImplByPlanExpr(ctx, proc, newName, newArgs, descendFunctions, nil, nil, allowInternalFunctionArgs, nil)
 	}
 	if strings.EqualFold(name, "crc32") && len(args) == 1 && args[0] != nil &&
 		types.T(args[0].Typ.Id) == types.T_json {
@@ -9626,6 +9920,10 @@ func bindFuncExprImplByPlanExpr(
 					orExprList = append(orExprList, rightVal)
 					continue
 				}
+				if numericInLeft != nil && isNumericInCandidate(rightVal) {
+					orExprList = append(orExprList, rightVal)
+					continue
+				}
 				inExpr, guardedInteger := rightVal, false
 				if !partitionIn && len(rightList.List) > 1 && !exactIntegerList &&
 					!checkNoNeedCast(ctx, makeTypeByPlan2Expr(rightVal), typLeft, rightVal) {
@@ -9698,29 +9996,24 @@ func bindFuncExprImplByPlanExpr(
 			if newExpr != nil {
 				expanded = append(expanded, newExpr)
 			}
-			if name == "in" {
-				for _, expr := range orExprList {
-					left := DeepCopyExpr(args[0])
-					left.AuxId = args[0].AuxId
-					tmpExpr, err := bindMixedInListComparison(ctx, "=", left, expr, exactSingleComparison)
-					if err != nil {
-						return nil, err
-					}
-					expanded = append(expanded, tmpExpr)
-				}
-				return combinePlanExprsBalanced(ctx, "or", expanded)
-			} else {
-				for _, expr := range orExprList {
-					left := DeepCopyExpr(args[0])
-					left.AuxId = args[0].AuxId
-					tmpExpr, err := bindMixedInListComparison(ctx, "!=", left, expr, exactSingleComparison)
-					if err != nil {
-						return nil, err
-					}
-					expanded = append(expanded, tmpExpr)
-				}
-				return combinePlanExprsBalanced(ctx, "and", expanded)
+			operator, combine := "=", "or"
+			if name == "not_in" {
+				operator, combine = "!=", "and"
 			}
+			for _, candidate := range orExprList {
+				source := args[0]
+				if numericInLeft != nil && isNumericInCandidate(candidate) {
+					source = numericInLeft
+				}
+				left := DeepCopyExpr(source)
+				left.AuxId = source.AuxId
+				comparison, err := bindMixedInListComparison(ctx, operator, left, candidate, exactSingleComparison)
+				if err != nil {
+					return nil, err
+				}
+				expanded = append(expanded, comparison)
+			}
+			return combinePlanExprsBalanced(ctx, combine, expanded)
 		}
 	case "last_day":
 		if len(args) != 1 {
@@ -13400,7 +13693,16 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		isBin := form == plan.StringLiteralForm_STRING_LITERAL_HEX ||
 			form == plan.StringLiteralForm_STRING_LITERAL_BIT
 		expr := makePlan2StringConstExprWithType(val, isBin)
-		expr.GetLit().LiteralForm = form
+		ctx := b.GetContext()
+		if isBin && ctx != nil && ctx.Value(releasedRadixMetadataKey{}) != nil {
+			// Released radix literals carried IsBin but no charset or
+			// literal-form provenance. Scope this reconstruction to a
+			// table-dump proof of the actual historical syntax.
+			expr.Typ.Charset = 0
+			expr.GetLit().LiteralForm = plan.StringLiteralForm_STRING_LITERAL_NONE
+		} else {
+			expr.GetLit().LiteralForm = form
+		}
 		if !typ.IsEmpty() {
 			isFloat := types.T(typ.Id).IsFloat()
 			return appendCastBeforeExpr(b.GetContext(), expr, typ, isBin, isFloat)
@@ -14154,7 +14456,7 @@ func usesMySQLSpecialNumericInput(name string, argCount int) bool {
 // An IN list is represented as a plan.ExprList and is not assigned one scalar
 // cast target by the function registry.  Its already-bound member types are
 // therefore the operand contract: use the stored value only when every member
-// is numeric.  Mixed lists retain normal string semantics.
+// is numeric. Mixed lists select the comparison domain for each candidate.
 func useStoredMySQLSpecialTypesForNumericInList(name string, args, rawArgs []*Expr) []*Expr {
 	if !mysqlSpecialNumericInList(name, args) {
 		return args
