@@ -1076,7 +1076,6 @@ func getResultSet(ctx context.Context, bh BackgroundExec) ([]ExecResult, error) 
 }
 
 type backSession struct {
-	clientFoundRows    bool
 	currentRoleContext process.CurrentRoleContext
 	feSessionImpl
 	parentBackSession *backSession
@@ -1136,9 +1135,6 @@ func (backSes *backSession) initFeSes(
 	backSes.hasRoutingIntent = false
 	backSes.timeZone = ses.GetTimeZone()
 	backSes.respr = defResper
-	// NullResp carries no wire capabilities. Snapshot just the row-count
-	// mode, also for nested calls that outlive the caller's current process.
-	backSes.clientFoundRows = sessionFoundRows(ses)
 	backSes.service = ses.GetService()
 	if parent, ok := ses.(*backSession); ok {
 		backSes.parentBackSession = parent

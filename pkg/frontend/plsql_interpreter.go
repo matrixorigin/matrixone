@@ -40,8 +40,9 @@ const (
 // procedureExecutionScope belongs to one user-origin CALL. Nested calls get
 // their own saved SQL mode while sharing the client's statement diagnostics.
 type procedureExecutionScope struct {
-	sqlMode     string
-	diagnostics *Session
+	sqlMode         string
+	diagnostics     *Session
+	clientFoundRows bool
 }
 
 type procedureSQLModeKey struct{}
@@ -66,6 +67,11 @@ type Interpreter struct {
 
 func (interpreter *Interpreter) activateProcedure() {
 	if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil {
+		// Only the CALL body inherits the caller's mode. Nested calls take
+		// their snapshot from the enclosing procedure, even with a NullResp.
+		if interpreter.procedure != nil {
+			interpreter.procedure.clientFoundRows = sessionFoundRows(interpreter.ses)
+		}
 		back.backSes.procedure = interpreter.procedure
 	}
 }

@@ -1556,7 +1556,7 @@ func currentCNPipelineAddress(ses FeSession) string {
 
 func sessionFoundRows(ses FeSession) bool {
 	if back, ok := ses.(*backSession); ok {
-		return back.clientFoundRows
+		return back.procedure == nil || back.procedure.clientFoundRows
 	}
 	if ses.GetIsInternal() {
 		return true
