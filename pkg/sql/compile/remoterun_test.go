@@ -2385,26 +2385,33 @@ func TestSendNotifyMessageReportsSenderFactoryError(t *testing.T) {
 	wg.Wait()
 }
 
-type notifyFailureBuildInput struct {
+// Stop the query after HashBuild has published its terminal message, but
+// before the enclosing scope has classified the pipeline error.
+type stopQueryAfterBuild struct {
 	*colexec.MockOperator
-	notify func()
+	stop func()
 }
 
-func (op *notifyFailureBuildInput) Call(proc *process.Process) (vm.CallResult, error) {
-	op.notify()
-	return vm.NewCallResult(), proc.Ctx.Err()
+func (op *stopQueryAfterBuild) Call(proc *process.Process) (vm.CallResult, error) {
+	result, err := vm.ChildrenCall(op.GetChildren(0), proc, op.OpAnalyzer)
+	op.stop()
+	return result, err
 }
 
 func TestHashBuildCancellationCause(t *testing.T) {
 	backend := moerr.NewBackendClosedNoCtx()
 	for _, tc := range []struct {
-		name     string
-		want     error
-		wireCode uint16
+		name       string
+		afterBuild bool
+		wantScope  error
+		wantMap    error
+		wireCode   uint16
 	}{
-		{"active query", backend, moerr.ErrBackendClosed},
-		{"caller cancels after sibling failure", context.Canceled, moerr.ErrQueryInterrupted},
-		{"query deadline", context.DeadlineExceeded, moerr.ErrRPCTimeout},
+		{"active query", false, backend, backend, moerr.ErrBackendClosed},
+		{"caller cancels before publication", false, context.Canceled, context.Canceled, moerr.ErrQueryInterrupted},
+		{"deadline before publication", false, context.DeadlineExceeded, context.DeadlineExceeded, moerr.ErrRPCTimeout},
+		{"caller cancels after publication", true, context.Canceled, backend, moerr.ErrBackendClosed},
+		{"deadline after publication", true, context.DeadlineExceeded, backend, moerr.ErrBackendClosed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(nil)
@@ -2413,17 +2420,21 @@ func TestHashBuildCancellationCause(t *testing.T) {
 			proc.SetMessageBoard(board)
 			query, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			pipelineParent := query
-			if tc.want == context.DeadlineExceeded {
-				// Model the two contexts at publication: the pipeline retained
-				// the sibling cause while the query deadline has since expired.
-				var stop context.CancelFunc
-				query, stop = context.WithTimeoutCause(query, 0, moerr.CauseInternalExecutorExec)
-				defer stop()
-			}
 			proc.Base.GetContextBase().BuildQueryCtx(query)
 			defer proc.ResetQueryContext()
-			proc.BuildPipelineContext(pipelineParent)
+			proc.BuildPipelineContext(query)
+			stopQuery := func() {
+				switch tc.wantScope {
+				case context.Canceled:
+					cancel()
+				case context.DeadlineExceeded:
+					// Install an expired query at this exact boundary without
+					// racing a timer. The pipeline already has its own cause.
+					expired, stop := context.WithTimeoutCause(query, 0, moerr.CauseInternalExecutorExec)
+					defer stop()
+					proc.Base.GetContextBase().BuildQueryCtx(expired)
+				}
+			}
 			defer proc.Cancel(nil)
 			parent := &Scope{
 				Proc:                 proc.NewContextChildProc(1),
@@ -2434,7 +2445,7 @@ func TestHashBuildCancellationCause(t *testing.T) {
 			build := hashbuild.NewArgument()
 			defer build.Release()
 			build.JoinMapTag, build.JoinMapRefCnt = 1001, 1
-			build.AppendChild(&notifyFailureBuildInput{MockOperator: colexec.NewMockOperator(), notify: func() {
+			build.AppendChild(colexec.NewMockOperator().WithEndOfDataCallback(func() {
 				// Run the notifier while HashBuild is inside its child. Its result
 				// is buffered, so the worker can finish before the child returns.
 				var wg sync.WaitGroup
@@ -2444,11 +2455,16 @@ func TestHashBuildCancellationCause(t *testing.T) {
 					return nil, backend
 				})
 				wg.Wait()
-				if tc.want == context.Canceled {
-					cancel()
+				if !tc.afterBuild {
+					stopQuery()
 				}
-			}})
+			}))
 			scope := &Scope{Proc: child, RootOp: build}
+			if tc.afterBuild {
+				root := &stopQueryAfterBuild{MockOperator: colexec.NewMockOperator(), stop: stopQuery}
+				root.AppendChild(build)
+				scope.RootOp = root
+			}
 			c := &Compile{proc: proc, scopes: []*Scope{scope}, MessageBoard: board}
 			require.NoError(t, c.ensureAllocationAccountLifecycle(func(snapshot mpool.AllocationAccountTerminalSnapshot) {
 				require.Zero(t, snapshot.Used)
@@ -2462,7 +2478,7 @@ func TestHashBuildCancellationCause(t *testing.T) {
 
 			runErr := scope.Run(c)
 			require.ErrorIs(t, context.Cause(child.Ctx), backend)
-			require.ErrorIs(t, runErr, tc.want)
+			require.ErrorIs(t, runErr, tc.wantScope)
 			require.Len(t, results, 1)
 			require.Len(t, parent.Proc.Reg.MergeReceivers[0].Ch2, 1)
 			_, terminal := (<-parent.Proc.Reg.MergeReceivers[0].Ch2).Action()
@@ -2471,10 +2487,10 @@ func TestHashBuildCancellationCause(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
 			_, dependency := message.ReceiveJoinMap(build.JoinMapTag, false, 0, board, ctx)
-			if tc.want == backend {
+			if tc.wantMap == backend {
 				require.True(t, moerr.IsMoErrCode(dependency, moerr.ErrBackendClosed), dependency)
 			} else {
-				require.ErrorIs(t, dependency, tc.want)
+				require.ErrorIs(t, dependency, tc.wantMap)
 			}
 			var wire pipeline.Message
 			wire.SetMoError(ctx, dependency)
@@ -2482,7 +2498,7 @@ func TestHashBuildCancellationCause(t *testing.T) {
 			require.True(t, ok)
 			require.True(t, moerr.IsMoErrCode(decoded, tc.wireCode), decoded)
 			got := collectMergeRunResults(proc, newScopeRunResult(runErr, scope), nil, results)
-			require.ErrorIs(t, got, tc.want)
+			require.ErrorIs(t, got, tc.wantScope)
 			require.Empty(t, results)
 		})
 	}
