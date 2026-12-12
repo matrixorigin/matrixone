@@ -5785,6 +5785,8 @@ func TestAggregateArgumentScalarInputDomain(t *testing.T) {
 		"WHERE LOWER(n.n_name) = 'keep'",
 		"WHERE UPPER(n.n_name) = 'KEEP' AND LENGTH(n.n_name) = 4",
 		"WHERE n.n_name LIKE 'kee%'",
+		"WHERE CHAR_LENGTH(n.n_name) = 4",
+		"WHERE LOWER(n.n_name) IN ('keep', 'also')",
 	} {
 		sql := fmt.Sprintf(query, filter)
 		logicPlan, err := runOneStmt(NewMockOptimizer(false), t, sql)
@@ -5800,8 +5802,16 @@ func TestAggregateArgumentScalarInputDomain(t *testing.T) {
 		}), sql)
 	}
 
-	// Copying a volatile filter could choose different keys on each scan.
-	for _, filter := range []string{"WHERE RAND() > 0.5", "WHERE LOWER(n.n_name) = 'keep' AND RAND() > 0.5"} {
+	_, err := runOneStmt(NewMockOptimizer(false), t, "prepare p from '"+fmt.Sprintf(query, "WHERE LOWER(n.n_name) = ?")+"'")
+	require.NoError(t, err)
+
+	// Copying volatile or fallible predicates could select a different key
+	// or raise an error on a row that would otherwise escape evaluation.
+	for _, filter := range []string{
+		"WHERE RAND() > 0.5",
+		"WHERE LOWER(n.n_name) = 'keep' AND RAND() > 0.5",
+		"WHERE LOWER(CAST(CAST(n.n_name AS SIGNED) AS CHAR)) = '1'",
+	} {
 		_, err := runOneStmt(NewMockOptimizer(false), t, fmt.Sprintf(query, filter))
 		require.ErrorContains(t, err, "without a safe input domain", filter)
 	}

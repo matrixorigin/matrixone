@@ -653,9 +653,20 @@ func quantifiedAggregate(ref *plan.SubqueryRef, ctx *BindContext) bool {
 	return ref.Child != nil && len(ctx.aggregates) > 0 && len(ctx.windows) == 0
 }
 
-// A conditional comparison can run on a skipped row. Besides the usual
-// total expressions, allow the binder's integer promotions for AVG and
-// wide DECIMAL results. Keep the original comparison, including rounding.
+// The binder promotes integer operands for comparisons with AVG, wide
+// DECIMAL aggregates and unsigned lengths. Neither conversion can overflow.
+func integerComparisonPromotion(expr *Expr) bool {
+	fn := expr.GetF()
+	if fn.GetFunc().GetObjName() != "cast" || !hasNonNilFunctionArgs(fn, 2) ||
+		fn.Args[1].GetT() == nil || !types.T(fn.Args[0].Typ.Id).IsInteger() {
+		return false
+	}
+	target := types.T(expr.Typ.Id)
+	return target == types.T_float64 || target == types.T_decimal128 && expr.Typ.Scale >= 0 && expr.Typ.Width-expr.Typ.Scale >= 20
+}
+
+// A conditional comparison can run on a skipped row. Keep the original
+// comparison, including its rounding, when promoting an integer.
 func argumentComparisonSafe(expr *Expr) bool {
 	if paginationExpressionSafeWithLiteralCasts(expr, true) {
 		return true
@@ -664,10 +675,8 @@ func argumentComparisonSafe(expr *Expr) bool {
 	if fn.GetFunc() == nil {
 		return false
 	}
-	if fn.Func.ObjName == "cast" && len(fn.Args) == 2 && fn.Args[1].GetT() != nil &&
-		types.T(fn.Args[0].Typ.Id).IsInteger() && paginationExpressionSafeWithLiteralCasts(fn.Args[0], true) {
-		target := types.T(expr.Typ.Id)
-		return target == types.T_float64 || target == types.T_decimal128 && expr.Typ.Scale >= 0 && expr.Typ.Width-expr.Typ.Scale >= 20
+	if integerComparisonPromotion(expr) {
+		return paginationExpressionSafeWithLiteralCasts(fn.Args[0], true)
 	}
 	if !paginationBooleanOperator(fn.Func.ObjName) {
 		return false
@@ -842,7 +851,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	// membership when pulling up predicates would change the groups.
 	if subquery.Child != nil && subCtx.isCorrelated && len(subCtx.aggregates) > 0 &&
 		!rootLimitIsZero && (subCtx.aggregateInputRebound && len(subCtx.windows) == 0 ||
-			builder.aggregateNeedsDomain(subID, subquery.Typ, false) &&
+		builder.aggregateNeedsDomain(subID, subquery.Typ, false) &&
 			!builder.tryPullupAggregateHaving(subID, subCtx, subquery.Typ)) {
 		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)
