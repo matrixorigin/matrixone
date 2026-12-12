@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
@@ -105,6 +106,8 @@ func (s *sqlStore) Allocate(
 	txnOp client.TxnOperator,
 ) (uint64, uint64, timestamp.Timestamp, error) {
 	var current, next, step uint64
+	view, fenced := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
+	fenced = fenced && txnOp == nil
 	ok := false
 
 	fetchSQL := fmt.Sprintf(`select offset, step from %s where table_id = %d and col_name = '%s' for update`,
@@ -175,6 +178,14 @@ func (s *sqlStore) Allocate(
 					}
 				}
 
+				// ALTER updates both the allocator row and mo_tables. Check after
+				// FOR UPDATE (including any snapshot refresh), in this transaction
+				// and on every retry, before consuming even one successor ID.
+				if fenced {
+					if err := checkAllocationEpoch(ctx, te, tableID, view.epoch); err != nil {
+						return err
+					}
+				}
 				next = getNext(current, count, int(step))
 				sql := fmt.Sprintf(`update %s set offset = %d
 				where table_id = %d and col_name = '%s' and offset = %d`,
@@ -253,6 +264,36 @@ func (s *sqlStore) Allocate(
 		commitTs = snapshotTs
 	}
 	return from, to, commitTs, nil
+}
+
+func checkAllocationEpoch(ctx context.Context, te executor.TxnExecutor, tableID uint64, expected uint32) error {
+	res, err := te.Exec(fmt.Sprintf("select extra_info from mo_tables where rel_id = %d", tableID),
+		executor.StatementOption{}.WithDisableLog())
+	if err != nil {
+		return err
+	}
+	defer res.Close()
+	var extra api.SchemaExtra
+	var found bool
+	res.ReadRows(func(n int, cols []*vector.Vector) bool {
+		if n == 0 {
+			return true
+		}
+		if found || n != 1 || cols[0].IsNull(0) {
+			err = moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			return false
+		}
+		found = true
+		err = extra.Unmarshal(cols[0].GetBytesAt(0))
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	if !found || extra.AutoIncrEpoch != expected {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return nil
 }
 
 func readSingleOffsetStep(res executor.Result) (current, step uint64, rows int) {

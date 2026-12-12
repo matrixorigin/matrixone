@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -912,4 +913,63 @@ func TestSQLStoreGetColumnsOwnershipFromReplacementTable(t *testing.T) {
 	require.Contains(t, executedSQLs[0], "where table_id = 10 ")
 	require.Contains(t, executedSQLs[1], "att_relname_id = 20 ")
 	require.Contains(t, executedSQLs[1], "where table_id = 10 ")
+}
+
+func TestAllocateChecksLockedCatalogEpoch(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		epoch   uint32
+		missing bool
+	}{
+		{"stale", 0, false},
+		{"missing table", 1, true},
+		{"matching", 1, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			exec := mock_executor.NewMockSQLExecutor(ctrl)
+			te := mock_executor.NewMockTxnExecutor(ctrl)
+			op := &testTxnOperator{commitTS: timestamp.Timestamp{PhysicalTime: 7}}
+			exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error { return fn(te) })
+			te.EXPECT().Txn().Return(op)
+			mp := mpool.MustNewZero()
+			locked := te.EXPECT().Exec("select offset, step from mo_increment_columns where table_id = 42 and col_name = 'id' for update", gomock.Any()).DoAndReturn(
+				func(string, executor.StatementOption) (executor.Result, error) {
+					res := executor.NewMemResult([]types.Type{types.T_uint64.ToType(), types.T_uint64.ToType()}, mp)
+					res.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{49}))
+					require.NoError(t, executor.AppendFixedRows(res, 1, []uint64{1}))
+					return res.GetResult(), nil
+				})
+			checked := te.EXPECT().Exec("select extra_info from mo_tables where rel_id = 42", gomock.Any()).After(locked).DoAndReturn(
+				func(string, executor.StatementOption) (executor.Result, error) {
+					if tt.missing {
+						return executor.Result{}, nil
+					}
+					res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
+					res.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendBytesRows(res, 0, [][]byte{api.MustMarshalTblExtra(&api.SchemaExtra{AutoIncrEpoch: 1})}))
+					return res.GetResult(), nil
+				})
+			match := tt.epoch == 1 && !tt.missing
+			if match {
+				te.EXPECT().Exec(gomock.Any(), gomock.Any()).After(checked).DoAndReturn(
+					func(sql string, _ executor.StatementOption) (executor.Result, error) {
+						require.Equal(t, "update mo_increment_columns set offset = 10049 where table_id = 42 and col_name = 'id' and offset = 49", strings.Join(strings.Fields(sql), " "))
+						return executor.Result{AffectedRows: 1}, nil
+					})
+			}
+			ctx := WithAutoIncrementEpoch(t.Context(), tt.epoch, nil)
+			from, to, _, err := (&sqlStore{exec: exec}).Allocate(ctx, 42, "id", 10000, nil)
+			if match {
+				require.NoError(t, err)
+				require.Equal(t, uint64(50), from)
+				require.Equal(t, uint64(10050), to)
+			} else {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+			}
+			require.Zero(t, mp.CurrNB())
+		})
+	}
 }

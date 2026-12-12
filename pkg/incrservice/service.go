@@ -209,7 +209,7 @@ func (s *service) Reset(
 		for idx := range cols {
 			cols[idx].Offset = 0
 		}
-	} else if c := s.acquireResetCache(oldTableID, string(txnOp.Txn().ID)); c != nil {
+	} else if c := s.acquireResetCache(ctx, oldTableID, string(txnOp.Txn().ID)); c != nil {
 		defer c.release()
 		if err := c.adjust(ctx, cols); err != nil {
 			return err
@@ -228,16 +228,20 @@ func (s *service) Reset(
 // A DELETE rewritten to TRUNCATE carries the transaction's next value to
 // the replacement table. An ALTER in this transaction supersedes the public
 // range even before its first INSERT.
-func (s *service) acquireResetCache(tableID uint64, txnID string) incrTableCache {
+func (s *service) acquireResetCache(ctx context.Context, tableID uint64, txnID string) incrTableCache {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.mu.private[privateResetKey{txnID: txnID, tableID: tableID}]
 	if c == nil {
+		// A peer may have reset the allocator since this CN last used it.
+		// Without a matching source epoch, retain GetColumns' stored offset.
+		view, known := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
 		c = s.mu.tables[tableID]
+		if c == nil || !known || c.epoch() != view.epoch {
+			return nil
+		}
 	}
-	if c != nil {
-		c.acquire()
-	}
+	c.acquire()
 	return c
 }
 
@@ -874,7 +878,8 @@ func (s *service) txnEpochCacheClosed(
 		s.mu.Unlock()
 		return nil
 	}
-	s.bumpGenerationLocked(callback.tableID)
+	// Only this installed instance belongs to the aborted transaction.
+	// An independent builder can already own a newer epoch's reservation.
 	delete(s.mu.tables, callback.tableID)
 	s.mu.Unlock()
 	callback.cache.retire()

@@ -66,6 +66,7 @@ func newTableCache(
 	c.mu.txnOp = txnOp
 	c.mu.committed = committed
 	for _, col := range cols {
+		col.epoch = epoch
 		cc, err := newColumnCache(
 			ctx,
 			sid,

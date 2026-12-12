@@ -554,7 +554,7 @@ func (exec *txnExecutor) Exec(
 	c.SetOriginSQL(sql)
 	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
-	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
+	c.keepAutoIncrement, c.keepAutoIncrementEpoch = statementOption.KeepAutoIncrement()
 	c.replacementTable = statementOption.ReplacementTable()
 	c.disableRetry = exec.opts.DisableIncrStatement()
 	c.ignorePublish = statementOption.IgnorePublish()

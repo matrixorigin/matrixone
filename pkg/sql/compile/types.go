@@ -406,6 +406,7 @@ type Compile struct {
 	adjustTableExtraFunc     func(*api.SchemaExtra) error
 	disableDropAutoIncrement bool
 	keepAutoIncrement        uint64
+	keepAutoIncrementEpoch   uint32
 	replacementTable         defines.TableIdentity
 	// lastInsertIDBaseline is the session-visible LAST_INSERT_ID when this
 	// statement started; a retry restores it.

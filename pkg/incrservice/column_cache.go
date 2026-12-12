@@ -83,10 +83,17 @@ func newColumnCache(
 		committed: committed,
 	}
 	item.preAllocate(ctx, tableID, cfg.CountPerAllocate, txnOp)
-	item.Lock()
-	defer item.Unlock()
-	if err := item.waitPrevAllocatingLocked(ctx); err != nil {
-		return nil, err
+	// The cache is still private. Consume its first completion even if the
+	// worker already cleared allocating, or a fast epoch rejection is lost.
+	if done := item.allocatingC; done != nil {
+		select {
+		case err := <-done:
+			if err != nil {
+				return nil, err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return item, nil
 }
@@ -370,6 +377,15 @@ func (col *columnCache) applyAutoValues(
 	return nil
 }
 
+// Public allocations run in independent transactions, including background
+// refills whose context no longer carries the caller's catalog snapshot.
+func (col *columnCache) allocationContext(ctx context.Context, txnOp client.TxnOperator) context.Context {
+	if txnOp != nil {
+		return ctx
+	}
+	return WithAutoIncrementEpoch(ctx, col.col.epoch, nil)
+}
+
 func (col *columnCache) preAllocate(
 	ctx context.Context,
 	tableID uint64,
@@ -395,7 +411,7 @@ func (col *columnCache) preAllocate(
 		count = col.cfg.CountPerAllocate
 	}
 	err := col.allocator.asyncAllocate(
-		ctx,
+		col.allocationContext(ctx, txnOp),
 		tableID,
 		col.col.ColName,
 		count,
@@ -438,6 +454,7 @@ func (col *columnCache) allocateLocked(
 	var from, to uint64
 	var allocateAt timestamp.Timestamp
 	var err error
+	ctx = col.allocationContext(ctx, txnOp)
 	for i := 0; i < maxRetryTimes; i++ {
 		from, to, allocateAt, err = col.allocator.allocate(
 			ctx,
@@ -446,7 +463,7 @@ func (col *columnCache) allocateLocked(
 			count*n,
 			txnOp)
 		col.allocateCount.Add(1)
-		if err == nil {
+		if err == nil || moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged) {
 			break
 		}
 

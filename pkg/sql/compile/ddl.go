@@ -2075,7 +2075,7 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 		)
 	} else {
 		err = maybeResetAutoIncrement(
-			c.proc.Ctx,
+			incrservice.WithAutoIncrementEpoch(c.proc.Ctx, c.keepAutoIncrementEpoch, c.proc.GetTxnOperator()),
 			c.proc.GetService(),
 			dbSource,
 			qry.GetTableDef().GetName(),
@@ -3519,7 +3519,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 
 		c.addAffectedRows(rows)
 		dropOpts = dropOpts.WithDisableDropIncrStatement()
-		createOpts = createOpts.WithKeepAutoIncrement(oldID)
+		createOpts = createOpts.WithKeepAutoIncrement(oldID, tableDef.AutoIncrEpoch)
 	}
 
 	r, err := c.runSqlWithResultAndOptions(

@@ -168,6 +168,9 @@ type AutoColumn struct {
 	ColIndex int
 	Offset   uint64
 	Step     uint64
+	// epoch identifies the catalog generation that owns the range.
+	// The SQL store validates it against mo_tables.extra_info.
+	epoch uint32
 	// isInternal is authoritative hidden fake-PK ownership from the table
 	// definition, not inferred from a name supplied by a SQL-visible column.
 	// A column named __mo_fake_pk_col that is user-visible is NOT internal.

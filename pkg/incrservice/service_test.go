@@ -2369,6 +2369,10 @@ func TestResetClosePreservesSuccessorEpoch(t *testing.T) {
 					t.Fatal(ctx.Err())
 				}
 
+				if tt.epoch > 1 {
+					// Model the newer committed catalog row as well as its caller.
+					require.NoError(t, blocker.ForceSetOffset(WithAutoIncrementEpoch(ctx, tt.epoch, nil), 0, def[0].ColName, 49, nil))
+				}
 				if tt.block {
 					require.NoError(t, s.Reload(ctx, 0))
 					started, release := blocker.blockNext()
@@ -2404,6 +2408,128 @@ func TestResetClosePreservesSuccessorEpoch(t *testing.T) {
 				resume()
 				require.NoError(t, <-committed)
 				require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, s, nil, tt.epoch, types.T_int8))
+			})
+		}
+	})
+}
+
+func TestDeleteAfterPeerAlter(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, tt := range []struct {
+			name  string
+			epoch uint32
+			want  uint64
+		}{
+			{"same epoch", 0, 2},
+			{"peer reset", 1, 500},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore()
+				a := NewIncrService("", store, Config{}).(*service)
+				defer a.Close()
+				b := NewIncrService("", store, Config{}).(*service)
+				defer b.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				require.Equal(t, uint64(1), reviewInsertID[int64](t, ctx, a, nil, 0, types.T_int64))
+				if tt.epoch != 0 {
+					alter, err := tc.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					defer alter.Rollback(ctx)
+					require.NoError(t, b.SetOffset(WithAutoIncrementEpoch(ctx, tt.epoch, alter), 0, def[0].ColName, 499, alter))
+					require.NoError(t, alter.Commit(ctx))
+				}
+				// The old cache on A still holds 2, even after B commits.
+				next, err := a.CurrentValue(ctx, 0, def[0].ColName)
+				require.NoError(t, err)
+				require.Equal(t, uint64(2), next)
+				del, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer del.Rollback(ctx)
+				require.NoError(t, a.Reset(WithAutoIncrementEpoch(ctx, tt.epoch, del), 0, 1, true, del))
+				require.NoError(t, del.Commit(ctx))
+				mp := mpool.MustNewZero()
+				v := vector.NewVec(types.T_int64.ToType())
+				defer v.Free(mp)
+				require.NoError(t, vector.AppendFixed[int64](v, 0, true, mp))
+				id, err := a.InsertValues(ctx, 1, 0, nil, []*vector.Vector{v}, 1, 0)
+				require.NoError(t, err)
+				require.Equal(t, tt.want, id)
+			})
+		}
+	})
+}
+
+func TestReservationAcrossEpochChange(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, tt := range []struct {
+			name       string
+			buildEpoch uint32
+		}{
+			{"old builder after peer ALTER", 0},
+			{"successor during late rollback", 1},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := &blockingAllocateStore{IncrValueStore: NewMemStore()}
+				a := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+				defer a.Close()
+				peer := NewIncrService("", store.IncrValueStore, Config{}).(*service)
+				defer peer.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				alter, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer alter.Rollback(ctx)
+				old, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer old.Rollback(ctx)
+				if tt.buildEpoch == 1 {
+					require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, a, old, 0, types.T_int8))
+				}
+				require.NoError(t, peer.SetOffset(WithAutoIncrementEpoch(ctx, 1, alter), 0, def[0].ColName, 49, alter))
+				if tt.buildEpoch == 1 {
+					require.NoError(t, alter.Commit(ctx))
+				}
+
+				// Pause after the service check, at the store's Allocate entry.
+				started, release := store.blockNext()
+				defer release()
+				done := make(chan error, 1)
+				go func() {
+					cache, err := a.acquireTableCacheForEpoch(ctx, 0, tt.buildEpoch, nil)
+					if err == nil {
+						cache.release()
+					}
+					done <- err
+				}()
+				select {
+				case <-started:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if tt.buildEpoch == 0 {
+					require.NoError(t, alter.Commit(ctx))
+				} else {
+					require.NoError(t, old.Rollback(ctx))
+					require.Nil(t, a.getTableCache(0))
+				}
+				release()
+				err = <-done
+				cols, readErr := store.GetColumns(ctx, 0, nil)
+				require.NoError(t, readErr)
+				if tt.buildEpoch == 0 {
+					require.Equal(t, uint64(49), cols[0].Offset, "stale allocation consumed the reset range")
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, uint64(10049), cols[0].Offset)
+				}
+				require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, a, nil, 1, types.T_int8))
+				require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, a, nil, 1, types.T_int8))
 			})
 		}
 	})
