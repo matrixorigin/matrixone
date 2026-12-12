@@ -115,8 +115,8 @@ func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Con
 	if function.LegacyTimeNullability(ctx.GetContext()) {
 		bound = function.WithLegacyTimeNullability(bound)
 	}
-	if function.LegacyUnixTimestampDatetime(ctx.GetContext()) {
-		bound = function.WithLegacyUnixTimestampDatetime(bound)
+	if binding := function.UnixTimestampBindingFromContext(ctx.GetContext()); binding != function.UnixTimestampCurrent {
+		bound = function.WithUnixTimestampBinding(bound, binding)
 	}
 	// D11 carrier two: standalone DDL binders take no QueryBuilder and no
 	// BindContext, so the boolean-semantics statement setting rides this same
@@ -12916,6 +12916,17 @@ func (builder *QueryBuilder) bindSelectClause(
 		}
 	}
 
+	// A generated page is transparent both when binding its derived
+	// input (column provenance) and when expanding its star (ordinals).
+	if builder.syntheticPageClauses[clause] {
+		previous := ctx.syntheticPageStar
+		ctx.syntheticPageStar = true
+		defer func() { ctx.syntheticPageStar = previous }()
+		if n, ok := builder.syntheticPageVisibleArity[clause]; ok {
+			ctx.ordinaryVisibleArity = n
+		}
+	}
+
 	// build FROM clause
 	ctx.hasHaving = clause.Having != nil
 	ctx.fullGroupByInputReady = false
@@ -12950,19 +12961,6 @@ func (builder *QueryBuilder) bindSelectClause(
 
 	ctx.binder = NewWhereBinder(builder, ctx)
 	// unfold stars and generate headings
-	pageStarRegistered := false
-	if ctx != nil && builder.syntheticPageClauses[clause] {
-		pageStarRegistered = !ctx.syntheticPageStar
-		ctx.syntheticPageStar = true
-		if n, okN := builder.syntheticPageVisibleArity[clause]; okN {
-			ctx.ordinaryVisibleArity = n
-		}
-	}
-	defer func() {
-		if pageStarRegistered {
-			ctx.syntheticPageStar = false
-		}
-	}()
 	if selectList, err = appendSelectList(builder, ctx, selectList, clause.Exprs...); err != nil {
 		return
 	}
@@ -18631,7 +18629,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				outputColumnProvenance[i].IntegerPrecisionID = id
 			}
 
-			if outputColumnProvenance[i].CTASDefaultPolicy == CTASDefaultInheritSource {
+			// A generated page only restricts rows. Keep the child's default
+			// policy, including any earlier user-derived table boundary.
+			if !ctx.syntheticPageStar && outputColumnProvenance[i].CTASDefaultPolicy == CTASDefaultInheritSource {
 				outputColumnProvenance[i].CTASDefaultPolicy = CTASDefaultNone
 			}
 			name := table + "." + cols[i]

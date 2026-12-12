@@ -154,3 +154,26 @@ func TestRespStatusCreateDatabaseWritesCompatibilityOnlyAfterCreation(t *testing
 		})
 	}
 }
+
+func TestCreateTableOwnershipRequiresPersistentCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stmt   *tree.CreateTable
+		result *util.RunResult
+	}{
+		{"no-op", &tree.CreateTable{IfNotExists: true}, &util.RunResult{}},
+		{"temporary", &tree.CreateTable{Temporary: true}, &util.RunResult{}},
+		{"missing result", &tree.CreateTable{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := &Session{}
+			ses.SetTenantInfo(&TenantInfo{Tenant: "tenant", DefaultRole: "creator", DefaultRoleID: 9})
+			execCtx := &ExecCtx{
+				reqCtx: t.Context(), stmt: tc.stmt,
+				runner: &statusCreateDatabaseRunner{result: tc.result},
+			}
+			require.NoError(t, executeStatusStmt(ses, execCtx))
+			require.Same(t, tc.result, execCtx.runResult)
+		})
+	}
+}
