@@ -440,3 +440,14 @@ select * from auto_increment17;
 drop table auto_increment17;
 # reset to 1
 set auto_increment_offset = 1;
+drop table if exists alter_ai;
+create table alter_ai (id int auto_increment primary key);
+alter table alter_ai auto_increment = 500;
+insert into alter_ai values (null);
+alter table alter_ai auto_increment = 100;
+insert into alter_ai values (null);
+select id from alter_ai order by id;
+alter table alter_ai auto_increment = 700, algorithm = copy;
+insert into alter_ai values (null);
+select id from alter_ai order by id;
+drop table alter_ai;

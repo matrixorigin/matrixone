@@ -409,6 +409,10 @@ func (s *service) SetOffset(
 		return moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
 	}
 
+	if err := verifyResetOffset(ctx, tableID, cols, colName, offset); err != nil {
+		return err
+	}
+
 	if ownedCreate {
 		// CREATE TABLE (including clone/copy ALTER) is tracked by
 		// handleCreatesLocked. Publish the post-reset cache through that path so
@@ -456,6 +460,26 @@ func (s *service) SetOffset(
 		})
 	if err := s.installPrivateReset(ctx, tableID, txnOp, private); err != nil {
 		return err
+	}
+	return nil
+}
+
+// A zero-row UPDATE may mean either an unchanged offset or a missing
+// allocator row (for example after a rename). Verify the in-transaction
+// readback before publishing a cache or advancing the catalog generation.
+func verifyResetOffset(ctx context.Context, tableID uint64, cols []AutoColumn, name string, offset uint64) error {
+	matched := false
+	for _, col := range cols {
+		if col.ColName != name {
+			continue
+		}
+		if matched || col.Offset != offset {
+			return moerr.NewInternalErrorf(ctx, "invalid AUTO_INCREMENT reset for table %d column %q", tableID, name)
+		}
+		matched = true
+	}
+	if !matched {
+		return moerr.NewInternalErrorf(ctx, "missing AUTO_INCREMENT column %q for table %d", name, tableID)
 	}
 	return nil
 }

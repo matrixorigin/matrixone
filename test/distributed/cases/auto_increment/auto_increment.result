@@ -672,3 +672,21 @@ col1
 100
 drop table auto_increment17;
 set auto_increment_offset = 1;
+drop table if exists alter_ai;
+create table alter_ai (id int auto_increment primary key);
+alter table alter_ai auto_increment = 500;
+insert into alter_ai values (null);
+alter table alter_ai auto_increment = 100;
+insert into alter_ai values (null);
+select id from alter_ai order by id;
+id
+500
+501
+alter table alter_ai auto_increment = 700, algorithm = copy;
+insert into alter_ai values (null);
+select id from alter_ai order by id;
+id
+500
+501
+700
+drop table alter_ai;

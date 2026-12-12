@@ -1870,6 +1870,7 @@ message AlterTable {
       AlterReplaceDef alter_replace_def = 11;
       AlterRenameColumn alter_rename_column = 12;
       AlterTableAlterAutoUpdate alter_auto_update = 13;
+      AlterTableAutoIncrement alter_auto_increment = 14;
     }
   }
   string database = 1;
@@ -2173,4 +2174,8 @@ message OdkuForeignKeyCheck {
  repeated ColRef columns = 1 [(gogoproto.nullable) = false];
  Expr eligibility = 2;
  bool check_updates = 3;
+}
+
+message AlterTableAutoIncrement {
+  uint64 new_offset = 1;
 }

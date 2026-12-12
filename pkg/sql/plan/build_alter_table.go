@@ -169,6 +169,30 @@ func AlterCopyColumnNotNull(col *ColDef) bool {
 	return col.NotNull || col.Typ.NotNullable
 }
 
+func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
+	for _, col := range tableDef.Cols {
+		if col.Typ.AutoIncr && !col.Hidden {
+			return true
+		}
+	}
+	return false
+}
+
+func autoIncrementValueToOffset(value uint64) uint64 {
+	if value > 0 {
+		return value - 1
+	}
+	return 0
+}
+
+func alterAutoIncrementAction(value uint64) *plan.AlterTable_Action {
+	return &plan.AlterTable_Action{
+		Action: &plan.AlterTable_Action_AlterAutoIncrement{
+			AlterAutoIncrement: &plan.AlterTableAutoIncrement{NewOffset: autoIncrementValueToOffset(value)},
+		},
+	}
+}
+
 func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, error) {
 	ctx := cctx.GetContext()
 	// 1. get origin table name and Schema name
@@ -223,6 +247,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		AlgorithmType:  plan.AlterTable_COPY,
 	}
 
+	var autoIncrement *plan.AlterTable_Action
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 
 	for _, spec := range validAlterSpecs {
@@ -259,6 +284,8 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		case *tree.AlterTableAlterColumnClause:
 			// Changing a default does not change values already stored in the table.
 			err = alterColumn(cctx, alterTablePlan, option)
+		case *tree.TableOptionAutoIncrement:
+			autoIncrement = alterAutoIncrementAction(option.Value)
 		case *tree.AlterTableOrderByColumnClause:
 			err = OrderByColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterOptionAlgorithm:
@@ -275,6 +302,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		}
 	}
 
+	if autoIncrement != nil {
+		if !tableHasAutoIncrementColumn(copyTableDef) {
+			return nil, moerr.NewInvalidInputf(ctx, "Table '%s' does not have an AUTO_INCREMENT column", tableDef.Name)
+		}
+		copyTableDef.AutoIncrOffset = autoIncrement.GetAlterAutoIncrement().NewOffset
+		alterTablePlan.Actions = append(alterTablePlan.Actions, autoIncrement)
+	}
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
 	if err = checkAlterCopyReferencedColumns(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {
 		return nil, err

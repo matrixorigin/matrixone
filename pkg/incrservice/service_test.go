@@ -399,6 +399,16 @@ func TestReloadDoesNotRetainGenerationWithoutActiveBuilder(t *testing.T) {
 	require.Zero(t, builds)
 }
 
+func TestVerifyResetOffset(t *testing.T) {
+	ctx := context.Background()
+	id := AutoColumn{ColName: "id", Offset: 499}
+	other := AutoColumn{ColName: "other", Offset: 499}
+	require.NoError(t, verifyResetOffset(ctx, 7, []AutoColumn{other, id}, "id", 499))
+	require.Error(t, verifyResetOffset(ctx, 7, []AutoColumn{other}, "id", 499))
+	require.Error(t, verifyResetOffset(ctx, 7, []AutoColumn{id, id}, "id", 499))
+	require.Error(t, verifyResetOffset(ctx, 7, []AutoColumn{id}, "id", 99))
+}
+
 func TestSetOffset(t *testing.T) {
 	runServiceTests(
 		t,

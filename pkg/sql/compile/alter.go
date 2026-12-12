@@ -1215,7 +1215,7 @@ func (cleanup *alterCopyAutoIncrementCleanup) finish(statementErr *error) {
 	if _, ok := (*statementErr).(*moerr.Error); ok {
 		cleanup.c.proc.Error(
 			ctx,
-			"alter.table.copy.discard.auto.increment.reset",
+			"alter.table.discard.auto.increment.reset",
 			zap.Error(cleanupErr),
 		)
 		return
@@ -1908,6 +1908,14 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			zap.Error(err))
 		return err
 	}
+	// An explicit reset replaces cached reservations. Ordinary COPY still
+	// carries them forward. In either case the copied MAX is a lower bound.
+	for _, action := range qry.Actions {
+		if action.GetAlterAutoIncrement() != nil {
+			sourceAutoCols = nil
+			break
+		}
+	}
 	if err = c.reconcileAlterCopyAutoIncrement(
 		dbName, qry.TableDef.TblId, sourceAutoCols, qry.CopyTableDef, newRel, cleanup,
 	); err != nil {
@@ -2280,35 +2288,12 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 		if err := c.proc.Ctx.Err(); err != nil {
 			return err
 		}
-		colIdent := quoteAlterCopyIdentifier(col.ColName)
-		maxSQL := fmt.Sprintf(
-			"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
-			colIdent,
-			colIdent,
-			quoteAlterCopyTableName(dbName, copyDef.Name),
-		)
-		result, err := c.runSqlWithResultAndOptions(
-			maxSQL,
-			NoAccountId,
-			executor.StatementOption{}.WithDisableLog(),
-		)
+		name := sqlcompat.ToLower(col.ColName)
+		effectiveOffset, err := c.getAlterAutoIncrementOffset(dbName, copyDef.Name, col.ColName,
+			max(copyDef.AutoIncrOffset, sourceOffsets[name]))
 		if err != nil {
-			result.Close()
 			return err
 		}
-		var copiedMax uint64
-		func() {
-			defer result.Close()
-			result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-				if rows > 0 && len(cols) > 0 && !cols[0].IsNull(0) {
-					copiedMax = executor.GetFixedRows[uint64](cols[0])[0]
-				}
-				return false
-			})
-		}()
-
-		name := sqlcompat.ToLower(col.ColName)
-		effectiveOffset := max(copyDef.AutoIncrOffset, copiedMax, sourceOffsets[name])
 		if err := incrservice.ValidateAutoColumnOffset(
 			c.proc.Ctx,
 			types.T(copyDef.Cols[col.ColIndex].Typ.Id),
@@ -2336,6 +2321,8 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	}
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	defer cleanup.finish(&err)
 
 	qry := s.Plan.GetDdl().GetAlterTable()
 
@@ -2346,16 +2333,16 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	ps := c.proc.GetPartitionService()
 	if !ps.Enabled() ||
 		!features.IsPartitioned(qry.TableDef.FeatureFlag) {
-		return s.doAlterTable(c)
+		return s.doAlterTable(c, cleanup)
 	}
 
 	if qry.AlterPartition == nil {
 		switch qry.AlgorithmType {
 		case plan.AlterTable_COPY:
-			return s.doAlterTable(c)
+			return s.doAlterTable(c, cleanup)
 		default:
 			// alter primary table
-			if err := s.doAlterTable(c); err != nil {
+			if err := s.doAlterTable(c, cleanup); err != nil {
 				return err
 			}
 
@@ -2496,7 +2483,7 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
 }
 
-func (s *Scope) doAlterTable(c *Compile) error {
+func (s *Scope) doAlterTable(c *Compile, cleanup *alterCopyAutoIncrementCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 
 	var err error
@@ -2505,7 +2492,7 @@ func (s *Scope) doAlterTable(c *Compile) error {
 		// so its catalog statements are executed inside AlterTableCopy.
 		return s.AlterTableCopy(c)
 	} else {
-		err = s.AlterTableInplace(c)
+		err = s.alterTableInplace(c, cleanup)
 	}
 	if err != nil {
 		return err
