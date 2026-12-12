@@ -10488,7 +10488,10 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 	}
 
 	// Rebuild source-select plan and reuse normal table-scan privilege extraction,
-	// instead of manually parsing AST table references.
+	// instead of manually parsing AST table references. The rebuilt plan uses
+	// the same CTAS compatibility boundary as the plan build, including the
+	// composition of eligible literal caps on the immediate child. Other
+	// wrappers retain their authored clauses and referenced objects.
 	compilerContext := ses.GetTxnCompileCtx()
 	originalContext := compilerContext.GetContext()
 	planningContext := originalContext
@@ -10497,7 +10500,8 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 	}
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
-	sourcePlan, err := buildPlan(ctx, ses, compilerContext, plan2.DeepCopySelect(st.AsSource))
+	sourcePlan, err := buildPlan(ctx, ses, compilerContext,
+		plan2.ReleasedChildOnlyCtasSource(plan2.DeepCopySelect(st.AsSource)))
 	if err != nil {
 		return false, stats, err
 	}

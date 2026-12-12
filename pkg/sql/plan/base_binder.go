@@ -789,6 +789,17 @@ const (
 	TimeWindowEnd   = "_wend"
 )
 
+// pageStarOrdinal resolves a generated page star reference through its
+// pointer identity only; an ordinary written column reference never enters
+// the registry and keeps the normal name-bound ambiguity below.
+func (b *baseBinder) pageStarOrdinal(astExpr *tree.UnresolvedName) (ordinal syntheticStarOrdinal, registered bool) {
+	if b.builder == nil {
+		return syntheticStarOrdinal{}, false
+	}
+	ordinal, registered = b.builder.syntheticStarOrdinals[astExpr]
+	return ordinal, registered
+}
+
 func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (expr *plan.Expr, err error) {
 	if b.ctx == nil {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", astExpr.ColNameOrigin())
@@ -831,7 +842,39 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	// branch below.
 	var joinOnUnresolved error
 
-	if len(table) == 0 {
+	deferred, hasDeferred := b.ctx.paginationCarryLookup[paginationCarryName{database: db, table: table, column: col}]
+	hasDeferred = hasDeferred && (depth > 0 || b.ctx.bindingPageOrder && (db != "" || table != "" && deferred.projectedOnly))
+	if ordinal, registered := b.pageStarOrdinal(astExpr); registered && b.ctx != nil {
+		// The wrap's generated page star reference: bind positionally to the
+		// sole derived binding's column by relation tag and ordinal. A
+		// user-written reference to an authored duplicate name never enters
+		// this map: it keeps the ordinary name-bound ambiguity below.
+		resolvedBinding = ordinal.binding
+		relPos = ordinal.binding.tag
+		colPos = ordinal.colPos
+		typ = DeepCopyType(ordinal.binding.types[colPos])
+		table = ordinal.binding.table
+	} else if hasDeferred {
+		// A nested binder reaches this fallback only after attempting
+		// its own FROM bindings. A direct ORDER reference on the
+		// synthetic page can use the same fully qualified subject
+		// identity. Neither path renames an authored local SQL name.
+		if deferred.ambiguousTable {
+			return nil, moerr.NewInvalidInputf(localErrCtx, "ambiguous table reference '%s'", table)
+		}
+		if deferred.ambiguous {
+			return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+		}
+		if deferred.unprojected {
+			return nil, moerr.NewBadFieldError(localErrCtx, astExpr.ColNameOrigin(), "order clause")
+		}
+		resolvedBinding = deferred.binding
+		relPos = deferred.binding.tag
+		colPos = deferred.pos
+		typ = DeepCopyType(deferred.binding.types[colPos])
+		table = deferred.binding.table
+		col = deferred.binding.cols[colPos]
+	} else if len(table) == 0 {
 		if binding, ok := b.ctx.bindingByCol[col]; ok {
 			if binding != nil {
 				resolvedBinding = binding
@@ -4930,6 +4973,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			var err error
 			previousSuppressDefaultValueBindType := b.suppressDefaultValueBindType
 			previousInetNtoaNumericLiteralContext := b.inetNtoaNumericLiteralContext
+			if literal, ok := arg.(*tree.NumVal); ok && (literal.ValType == tree.P_int64 || literal.ValType == tree.P_uint64) {
+				switch name {
+				case "current_timestamp", "now", "localtime", "localtimestamp":
+					// The precision literal has its own integer domain, even for VARCHAR destinations.
+					b.suppressDefaultValueBindType = true
+				}
+			}
 			if strings.EqualFold(name, "inet_ntoa") && isDirectInetNtoaNumericLiteral(arg) {
 				// The destination type of a DEFAULT/CTAS expression must not turn
 				// a compile-time numeric literal into VARCHAR before INET_NTOA
@@ -10313,6 +10363,11 @@ func bindFuncExprImplByPlanExpr(
 			if fsp, ok := temporalFunctionFSPFromPlanExpr(args[0]); ok {
 				returnType.Scale = fsp
 			} else if returnType.Oid == types.T_timestamp {
+				returnType.Scale = 6
+			}
+		} else if len(args) == 0 && ctx.Value(tableDumpLegacyClockKey{}) != nil {
+			switch name {
+			case "current_timestamp", "now", "localtime", "localtimestamp":
 				returnType.Scale = 6
 			}
 		}
