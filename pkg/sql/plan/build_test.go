@@ -2451,6 +2451,16 @@ func TestOnlyFullGroupByAllowsCorrelatedSubqueryOnGroupedColumn(t *testing.T) {
 
 func TestOnlyFullGroupByAllowsCorrelatedHavingOnUngroupedOuterQuery(t *testing.T) {
 	sqls := []string{
+		`SELECT p.id, EXISTS (
+		  WITH a AS (SELECT 1 AS x)
+		    (WITH b AS (SELECT 1 AS x) SELECT 1 FROM b HAVING COUNT(*) >= p.id)
+		  LIMIT 1) AS ok
+		FROM (SELECT 1 AS id UNION ALL SELECT 2 AS id) p ORDER BY p.id`,
+		`SELECT p.id, EXISTS (
+		  WITH a AS (SELECT 1 AS x), b AS (SELECT 1 AS x)
+		  SELECT 1 FROM b HAVING COUNT(*) >= p.id LIMIT 1) AS ok
+		FROM (SELECT 1 AS id UNION ALL SELECT 2 AS id) p ORDER BY p.id`,
+
 		`
 		SELECT nation.n_regionkey,
 		       EXISTS (
@@ -2585,10 +2595,12 @@ func TestOnlyFullGroupByAllowsCorrelatedHavingOnUngroupedOuterQuery(t *testing.T
 			))`,
 	}
 
-	for _, sql := range sqls {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+	for i, sql := range sqls {
+		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			_, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+		})
 	}
 }
 

@@ -73,6 +73,17 @@ with recursive t(n) as (
   (with step as (select 2 as d) select n+d from t join step on true where n < 3)
 ) select n from t order by n;
 
+-- Declaration-only WITH frames must not add correlated query depth.
+set @scope_saved_sql_mode = @@session.sql_mode;
+set @@session.sql_mode = 'ONLY_FULL_GROUP_BY';
+select p.id, exists (with a as (select 1 as x) (with b as (select 1 as x) select 1 from b having count(*) >= p.id) limit 1) as ok from (select 1 as id union all select 2 as id) p order by p.id;
+select p.id, exists (with a as (select 1 as x), b as (select 1 as x) select 1 from b having count(*) >= p.id limit 1) as ok from (select 1 as id union all select 2 as id) p order by p.id;
+select p.id, exists (with a as (select 1 as x) (with b as (select 1 as x), c as (select x from a) select 1 from c having count(*) >= p.id) limit 1) as ok from (select 1 as id union all select 2 as id) p order by p.id;
+-- A real outer aggregate still requires grouping its referenced columns.
+-- @regex("must appear in the GROUP BY clause", true)
+select p.id, exists (with a as (select 1 as x) (with b as (select 1 as x) select 1 from b having count(*) >= p.n) limit 1) as ok from (select 1 as id, 1 as n union all select 1 as id, 2 as n) p group by p.id;
+set @@session.sql_mode = @scope_saved_sql_mode;
+
 drop database if exists recursive_member_scope_a;
 drop database if exists recursive_member_scope_b;
 drop database if exists recursive_member_scope;

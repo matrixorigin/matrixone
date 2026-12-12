@@ -1036,10 +1036,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		return
 	}
 
-	parent := b.ctx.parent
-	for parent != nil && parent.binder == nil {
-		parent = parent.parent
-	}
+	parent := b.ctx.parentQuery()
 
 	if parent == nil {
 		if err != nil {
@@ -1211,7 +1208,7 @@ func (b *baseBinder) corrColRefTargetContext(corr *plan.CorrColRef) *BindContext
 	}
 	ctx := b.ctx
 	for depth := int32(0); depth < corr.Depth && ctx != nil; depth++ {
-		ctx = ctx.parent
+		ctx = ctx.parentQuery()
 	}
 	return ctx
 }
@@ -2794,10 +2791,7 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 		if typ, found, stop := b.numericColumnTypeInContext(ctx, astExpr); found || stop {
 			return typ, found
 		}
-		ctx = ctx.parent
-		for ctx != nil && ctx.binder == nil {
-			ctx = ctx.parent
-		}
+		ctx = ctx.parentQuery()
 	}
 	return Type{}, false
 }
@@ -6603,7 +6597,11 @@ func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, 
 			}
 			return expr, true
 		}
-		depth++
+		// Preserve argument lookup even on a default-binder scope, while
+		// declaration-only ancestors do not add a correlated query level.
+		if ctx == b.ctx || ctx.binder != nil {
+			depth++
+		}
 	}
 	return nil, false
 }
