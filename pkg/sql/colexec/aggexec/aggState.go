@@ -32,20 +32,14 @@ import (
 )
 
 const (
-	AggBatchSize                = 8192
-	aggBatchSizeShift           = 13 // log2(AggBatchSize)
-	aggBatchSizeMask            = AggBatchSize - 1
-	kAggArgArenaSize            = 512 * 1024
-	kAggArgPrefixSz             = 2
-	kAggArgOrdinalSz            = 4
-	magicNumber                 = uint64(0xdeadbeefbeefdead)
-	spillMagicNumber            = uint64(0x4752505350494c4c) // "GRPSPILL"
-	aggBinaryStringTrailerMagic = uint64(0x4147474253545231)
-	aggStringDomainTrailerMagic = uint64(0x4147474253545232)
-	// aggStringStateTrailerMagic is the retired trailer that packed a string
-	// source above the runtime domain in each row byte. Writers no longer emit
-	// it; readers still accept it from older peers/spills and drop the source.
-	aggStringStateTrailerMagic = uint64(0x4147474253545233)
+	AggBatchSize      = 8192
+	aggBatchSizeShift = 13 // log2(AggBatchSize)
+	aggBatchSizeMask  = AggBatchSize - 1
+	kAggArgArenaSize  = 512 * 1024
+	kAggArgPrefixSz   = 2
+	kAggArgOrdinalSz  = 4
+	magicNumber       = uint64(0xdeadbeefbeefdead)
+	spillMagicNumber  = uint64(0x4752505350494c4c) // "GRPSPILL"
 	// aggGroupConcatSourceRowTrailerMagic carries provenance independently of
 	// aggregate values. This matters for empty and NULL-only partials: their
 	// source rows still consume input ordinals even though no payload entry is
@@ -54,13 +48,6 @@ const (
 	aggGroupConcatSourceRowTrailerVersion = byte(1)
 	canonicalDistinctWireTag              = int32(-1)
 	spillDistinctWireTag                  = int32(-2)
-	// spillDistinctPolicyTag introduces an optional spill header for DISTINCT
-	// states whose FLOAT equality policy affects the recoverable key space. Old
-	// spill records start with a non-negative row count, so this negative tag is
-	// backward-compatible with the existing private spill format.
-	spillDistinctPolicyTag    = int32(-3)
-	spillDistinctPolicyModern = int32(0)
-	spillDistinctPolicyLegacy = int32(1)
 )
 
 var _ [0]struct{} = [AggBatchSize & aggBatchSizeMask]struct{}{}       // mask == size-1
@@ -138,16 +125,6 @@ type aggInfo struct {
 	// value (currently discrete percentile) need this because saveArg otherwise
 	// retains only raw bytes and loses the selected value's runtime semantics.
 	preserveStringMetadata bool
-	// legacyCanonicalDistinctKeyWire keeps a remote producer on the pre-v79
-	// length-delimited opaque DISTINCT payload. Readers accept both forms, but
-	// old peers do not understand the marker-bearing canonical form.
-	legacyCanonicalDistinctKeyWire bool
-	// legacyDistinctFloatKeys selects the pre-v79 FLOAT DISTINCT equality key:
-	// signed zeroes are normalized, while every other float bit pattern remains
-	// distinct. It is fixed before any state is allocated or admitted. The same
-	// flag is carried by each state so fixed-index, skiplist, spill, and merge
-	// paths cannot silently disagree about membership.
-	legacyDistinctFloatKeys bool
 	// stableEmptyOpaqueState preserves an aggregate's historical partial-result
 	// representation when its resident implementation can now omit empty state.
 	// Private spill records deliberately keep the compact zero-size marker.
@@ -209,10 +186,9 @@ type aggState struct {
 	// When enabled, the index is the membership/iteration source and the
 	// skiplist remains available for legacy/fallback states. A small hard-account
 	// merge destination may disable the empty optional index before publication.
-	distinctKeyWidth        int
-	distinctFixedDeferred   bool
-	distinctIndex           distinctFixedIndex
-	legacyDistinctFloatKeys bool
+	distinctKeyWidth      int
+	distinctFixedDeferred bool
+	distinctIndex         distinctFixedIndex
 	// vecs are for agg state.
 	vecs []*vector.Vector
 	// MarshalerUnmarshaler, for state entries.
@@ -264,7 +240,6 @@ func (ag *aggState) initWithAllocation(
 	ag.length = l
 	ag.capacity = c
 	ag.allocation = allocation
-	ag.legacyDistinctFloatKeys = info.legacyDistinctFloatKeys
 	ag.distinctKeyWidth = distinctFixedIndexWidth(info, int(c))
 	ag.distinctFixedDeferred = ag.distinctKeyWidth > 0
 	ag.distinctIndex.groupLimit = int(c)
@@ -371,7 +346,6 @@ func (ag *aggState) writeStateArg(
 	writer io.Writer,
 	info *aggInfo,
 	includeGroupConcatSourceRow bool,
-	legacyDistinctKeyWire bool,
 	spillWire bool,
 ) error {
 	if err := types.WriteUint32(writer, ag.argCnt[i]); err != nil {
@@ -422,12 +396,6 @@ func (ag *aggState) writeStateArg(
 			defer it.Close()
 			if !info.usesOpaqueArgEncoding() {
 				for ok, k, stored := it.SeekGE(lk); ok; ok, k, stored = it.Next() {
-					/*
-						checkI := binary.BigEndian.Uint16(k[:kAggArgPrefixSz])
-						if checkI != uint16(i) {
-							panic(moerr.NewInternalErrorNoCtxf("writeStateArg: mismatch i: %d != %d", checkI, i))
-						}
-					*/
 					payload := k[kAggArgPrefixSz:]
 					if info.isDistinct && len(stored) != 0 {
 						// Keep the physical representative for value-producing
@@ -451,12 +419,6 @@ func (ag *aggState) writeStateArg(
 				}
 			} else {
 				for ok, k, stored := it.SeekGE(lk); ok; ok, k, stored = it.Next() {
-					/*
-						checkI := binary.BigEndian.Uint16(k[:kAggArgPrefixSz])
-						if checkI != uint16(i) {
-							panic(moerr.NewInternalErrorNoCtxf("writeStateArg: mismatch i: %d != %d", checkI, i))
-						}
-					*/
 					payload := k[kAggArgPrefixSz:]
 					if spillWire && info.isDistinct &&
 						!info.preserveDistinctInputOrder {
@@ -475,17 +437,6 @@ func (ag *aggState) writeStateArg(
 						}
 						xcnt++
 						continue
-					}
-					// Before v79, an opaque DISTINCT argument was sent as the
-					// original length-delimited value. Canonical keys are only an
-					// in-memory equivalence representation; sending one here would
-					// make an old peer see a second value when it merges the same
-					// argument from a legacy producer. Keep the first raw
-					// representative alongside every canonicalized DISTINCT key.
-					if info.isDistinct && legacyDistinctKeyWire &&
-						info.legacyCanonicalDistinctKeyWire &&
-						len(stored) != 0 {
-						payload = stored
 					}
 					payload, err := groupConcatStateArgumentForWire(
 						info, payload, nil, includeGroupConcatSourceRow)
@@ -589,14 +540,11 @@ func (ag *aggState) readStateArg(
 					keyBits := distinctFloat32KeyBits(
 						math.Float32frombits(rawBits),
 						info.argTypes[0].Scale,
-						info.legacyDistinctFloatKeys,
 					)
 					if rawBits != keyBits {
-						if !info.legacyDistinctFloatKeys {
-							var raw [4]byte
-							binary.LittleEndian.PutUint32(raw[:], rawBits)
-							retainedRaw = raw[:]
-						}
+						var raw [4]byte
+						binary.LittleEndian.PutUint32(raw[:], rawBits)
+						retainedRaw = raw[:]
 						binary.LittleEndian.PutUint32(
 							fixedKey[kAggArgPrefixSz:kAggArgPrefixSz+4], keyBits)
 					}
@@ -605,14 +553,11 @@ func (ag *aggState) readStateArg(
 						fixedKey[kAggArgPrefixSz : kAggArgPrefixSz+8])
 					keyBits := distinctFloat64KeyBits(
 						math.Float64frombits(rawBits),
-						info.legacyDistinctFloatKeys,
 					)
 					if rawBits != keyBits {
-						if !info.legacyDistinctFloatKeys {
-							var raw [8]byte
-							binary.LittleEndian.PutUint64(raw[:], rawBits)
-							retainedRaw = raw[:]
-						}
+						var raw [8]byte
+						binary.LittleEndian.PutUint64(raw[:], rawBits)
+						retainedRaw = raw[:]
 						binary.LittleEndian.PutUint64(
 							fixedKey[kAggArgPrefixSz:kAggArgPrefixSz+8], keyBits)
 					}
@@ -672,31 +617,16 @@ func (ag *aggState) readStateArg(
 						return err
 					}
 				}
-				// The spill record carries both the producer's membership key and
-				// one raw representative.  The membership key is already encoded
-				// by the producer's DISTINCT policy; never canonicalize the raw
-				// representative as a whole payload.  Doing so changes opaque
-				// members such as JSON a second time (for example, canonical JSON
-				// "1" becomes a different key after restore).  A modern receiver
-				// may still need to translate legacy FLOAT members, so normalize
-				// only those fields and preserve every other canonical byte.
-				kbuf, ownedCanonical, canonicalErr :=
-					normalizeSpillDistinctKeyForPolicy(
-						ag, mp, info, kbuf[:kAggArgPrefixSz], kbuf)
-				if canonicalErr != nil {
-					if rawValue != nil {
-						mp.Free(rawValue)
-					}
-					return canonicalErr
-				}
+				// The spill record carries the membership key this process
+				// built and one raw representative. Never canonicalize the raw
+				// representative as a whole payload: that changes opaque members
+				// such as JSON a second time (canonical JSON "1" becomes a
+				// different key after restore).
 				legacyValue := rawValue
 				if len(rawValue) != 0 {
 					needsRaw, needsErr := distinctPayloadNeedsRepresentative(
 						info, kbuf[kAggArgPrefixSz:], rawValue)
 					if needsErr != nil {
-						if ownedCanonical != nil {
-							mp.Free(ownedCanonical)
-						}
 						mp.Free(rawValue)
 						return needsErr
 					}
@@ -705,9 +635,6 @@ func (ag *aggState) readStateArg(
 					}
 				}
 				err = ag.insertArgValueWithInserter(mp, kbuf, legacyValue, &inserter)
-				if ownedCanonical != nil {
-					mp.Free(ownedCanonical)
-				}
 				if rawValue != nil {
 					mp.Free(rawValue)
 				}
@@ -734,21 +661,10 @@ func (ag *aggState) readStateArg(
 			if _, err = io.ReadFull(r, kbuf[kAggArgPrefixSz:]); err != nil {
 				return err
 			}
-			var ownedCanonical []byte
-			var legacyValue []byte
 			if canonicalDistinctMembershipEnabled(info) && !canonicalWire {
-				payload := kbuf[kAggArgPrefixSz:]
-				// Retain the legacy representative as the skiplist value. A
-				// current receiver may later have to re-export this state to a
-				// pre-v79 peer, which cannot consume the canonical key bytes.
-				legacyValue = payload
-				canonical, owned, canonicalErr := canonicalizeLegacyDistinctPayload(
-					ag, mp, info, kbuf[:kAggArgPrefixSz], payload)
-				if canonicalErr != nil {
-					return canonicalErr
-				}
-				kbuf = canonical
-				ownedCanonical = owned
+				// writeStateArg tags every such payload with its canonical key.
+				return moerr.NewInvalidInputNoCtx(
+					"aggregate DISTINCT argument without its canonical key")
 			}
 			if info.preserveDistinctInputOrder {
 				sourceRow := uint64(0)
@@ -767,10 +683,7 @@ func (ag *aggState) readStateArg(
 				err = ag.insertArgValue(
 					mp, kbuf, makeDistinctInputOrderValue(ui, sourceRow))
 			} else {
-				err = ag.insertArgValueWithInserter(mp, kbuf, legacyValue, &inserter)
-			}
-			if ownedCanonical != nil {
-				mp.Free(ownedCanonical)
+				err = ag.insertArgValueWithInserter(mp, kbuf, nil, &inserter)
 			}
 			if err = inserted(err); err != nil {
 				return err
@@ -833,8 +746,7 @@ func writeSpillDistinctWirePayload(
 }
 
 func usesCanonicalDistinctWire(info *aggInfo) bool {
-	return canonicalDistinctMembershipEnabled(info) &&
-		!info.legacyCanonicalDistinctKeyWire
+	return canonicalDistinctMembershipEnabled(info)
 }
 
 // canonicalDistinctMembershipEnabled controls the in-memory equivalence key,
@@ -865,223 +777,10 @@ func fixedDistinctRepresentativeIsNegativeZero(
 	}
 }
 
-func canonicalizeLegacyDistinctPayload(
-	ag *aggState,
-	mp *mpool.MPool,
-	info *aggInfo,
-	prefix, payload []byte,
-) (canonical, owned []byte, err error) {
-	return canonicalizeDistinctPayloadForPolicy(
-		ag, mp, info, prefix, payload, info.legacyDistinctFloatKeys)
-}
-
-// normalizeSpillDistinctKeyForPolicy preserves a spill record's canonical
-// membership key. A spill key may contain canonical opaque encodings (JSON,
-// CHAR, vectors, ...), which are not safe to feed through the raw-value
-// canonicalizer a second time. The only cross-policy conversion that can be
-// needed here is legacy FLOAT -> modern FLOAT; rewrite those fixed-width
-// members in a copied tuple and leave every other member byte-for-byte
-// unchanged.
-func normalizeSpillDistinctKeyForPolicy(
-	ag *aggState,
-	mp *mpool.MPool,
-	info *aggInfo,
-	prefix, canonical []byte,
-) (normalized, owned []byte, err error) {
-	if info == nil || len(info.argTypes) == 0 || len(prefix) > len(canonical) {
-		return nil, nil, moerr.NewInvalidInputNoCtx(
-			"invalid spilled DISTINCT membership key")
-	}
-	if info.legacyDistinctFloatKeys || !distinctFloatArgument(info) {
-		return canonical, nil, nil
-	}
-	payload := canonical[len(prefix):]
-	if len(info.argTypes) == 1 {
-		typ := info.argTypes[0]
-		if typ.Oid != types.T_float32 && typ.Oid != types.T_float64 {
-			return canonical, nil, nil
-		}
-		if len(payload) != int(typ.GetSize()) {
-			return nil, nil, moerr.NewInvalidInputNoCtx(
-				"invalid spilled FLOAT DISTINCT membership key")
-		}
-		converted := appendDistinctPayloadKey(nil, typ, payload, false)
-		if bytes.Equal(converted, payload) {
-			return canonical, nil, nil
-		}
-		return allocateSpillDistinctKey(ag, mp, prefix, converted)
-	}
-
-	// Validate the canonical tuple and determine whether a FLOAT member needs
-	// conversion before allocating a replacement key.
-	offset := 0
-	hasFloat := false
-	for _, typ := range info.argTypes {
-		if len(payload)-offset < 4 {
-			return nil, nil, moerr.NewInvalidInputNoCtx(
-				"invalid spilled DISTINCT tuple membership key")
-		}
-		size := int(binary.BigEndian.Uint32(payload[offset:]))
-		offset += 4
-		if size > len(payload)-offset {
-			return nil, nil, moerr.NewInvalidInputNoCtx(
-				"invalid spilled DISTINCT tuple membership key")
-		}
-		if typ.Oid == types.T_float32 || typ.Oid == types.T_float64 {
-			if size != int(typ.GetSize()) {
-				return nil, nil, moerr.NewInvalidInputNoCtx(
-					"invalid spilled FLOAT DISTINCT tuple member")
-			}
-			hasFloat = true
-		}
-		offset += size
-	}
-	if offset != len(payload) {
-		return nil, nil, moerr.NewInvalidInputNoCtx(
-			"invalid spilled DISTINCT tuple membership key")
-	}
-	if !hasFloat {
-		return canonical, nil, nil
-	}
-
-	keySize := len(prefix) + len(payload)
-	var result []byte
-	if ag.allocation != nil {
-		result, err = ag.allocation.allocArgumentArena(mp, keySize)
-		if err != nil {
-			return nil, nil, err
-		}
-		owned = result
-	} else {
-		result = make([]byte, keySize)
-	}
-	copy(result, prefix)
-	out, offset := len(prefix), 0
-	for _, typ := range info.argTypes {
-		size := int(binary.BigEndian.Uint32(payload[offset:]))
-		copy(result[out:out+4], payload[offset:offset+4])
-		offset += 4
-		out += 4
-		member := payload[offset : offset+size]
-		if typ.Oid == types.T_float32 || typ.Oid == types.T_float64 {
-			converted := appendDistinctPayloadKey(result[:out], typ, member, false)
-			out = len(converted)
-		} else {
-			copy(result[out:], member)
-			out += size
-		}
-		offset += size
-	}
-	return result[:out], owned, nil
-}
-
-func allocateSpillDistinctKey(
-	ag *aggState,
-	mp *mpool.MPool,
-	prefix, payload []byte,
-) (normalized, owned []byte, err error) {
-	keySize := len(prefix) + len(payload)
-	if ag.allocation != nil {
-		normalized, err = ag.allocation.allocArgumentArena(mp, keySize)
-		if err != nil {
-			return nil, nil, err
-		}
-		owned = normalized
-	} else {
-		normalized = make([]byte, keySize)
-	}
-	copy(normalized, prefix)
-	copy(normalized[len(prefix):], payload)
-	return normalized, owned, nil
-}
-
-func canonicalizeDistinctPayloadForPolicy(
-	ag *aggState,
-	mp *mpool.MPool,
-	info *aggInfo,
-	prefix, payload []byte,
-	legacyFloat bool,
-) (canonical, owned []byte, err error) {
-	if len(info.argTypes) == 0 {
-		return nil, nil, moerr.NewInvalidInputNoCtx(
-			"legacy DISTINCT state has no argument type")
-	}
-	canonicalSize := 0
-	if len(info.argTypes) == 1 {
-		canonicalSize = distinctPayloadKeySize(
-			info.argTypes[0], payload, legacyFloat)
-	} else {
-		offset := 0
-		for _, typ := range info.argTypes {
-			if len(payload)-offset < 4 {
-				return nil, nil, moerr.NewInvalidInputNoCtx(
-					"invalid legacy DISTINCT tuple payload")
-			}
-			size := int(binary.BigEndian.Uint32(payload[offset:]))
-			offset += 4
-			if size > len(payload)-offset {
-				return nil, nil, moerr.NewInvalidInputNoCtx(
-					"invalid legacy DISTINCT tuple payload")
-			}
-			canonicalSize += 4 + distinctPayloadKeySize(
-				typ, payload[offset:offset+size], legacyFloat)
-			offset += size
-		}
-		if offset != len(payload) {
-			return nil, nil, moerr.NewInvalidInputNoCtx(
-				"invalid legacy DISTINCT tuple payload")
-		}
-	}
-	keySize := len(prefix) + canonicalSize
-	if ag.allocation != nil {
-		canonical, err = ag.allocation.allocArgumentArena(mp, keySize)
-		if err != nil {
-			return nil, nil, err
-		}
-		owned = canonical
-	} else {
-		canonical = make([]byte, keySize)
-	}
-	copy(canonical, prefix)
-	if len(info.argTypes) == 1 {
-		canonical = appendDistinctPayloadKey(
-			canonical[:len(prefix)], info.argTypes[0], payload,
-			legacyFloat)
-	} else {
-		offset, out := 0, len(prefix)
-		storage := canonical
-		encoded := storage[:len(prefix)]
-		for _, typ := range info.argTypes {
-			size := int(binary.BigEndian.Uint32(payload[offset:]))
-			offset += 4
-			raw := payload[offset : offset+size]
-			offset += size
-			keySize := distinctPayloadKeySize(
-				typ, raw, legacyFloat)
-			binary.BigEndian.PutUint32(storage[out:out+4], uint32(keySize))
-			out += 4
-			encoded = appendDistinctPayloadKey(
-				storage[:out], typ, raw, legacyFloat)
-			out = len(encoded)
-		}
-		canonical = encoded
-	}
-	return canonical, owned, nil
-}
-
-func distinctRepresentativeNeedsRaw(
-	typ types.Type,
-	canonical, raw []byte,
-	legacyFloat bool,
-) bool {
-	// The legacy compatibility switch changes only FLOAT equality.  Canonical
-	// CHAR/JSON (and other opaque) keys can still differ from their physical
-	// input under the legacy aggregate protocol, so their representative must
-	// remain available to value-producing DISTINCT aggregates and old readers.
-	if legacyFloat &&
-		(typ.Oid == types.T_float32 || typ.Oid == types.T_float64) {
-		return false
-	}
+// distinctRepresentativeNeedsRaw reports whether a DISTINCT member's
+// canonical key differs from its physical input, so value-producing DISTINCT
+// aggregates must keep the raw representative.
+func distinctRepresentativeNeedsRaw(canonical, raw []byte) bool {
 	return !bytes.Equal(canonical, raw)
 }
 
@@ -1093,12 +792,11 @@ func distinctPayloadNeedsRepresentative(
 		return false, mpool.ErrAllocationAccountInvariant
 	}
 	if len(info.argTypes) == 1 {
-		return distinctRepresentativeNeedsRaw(
-			info.argTypes[0], canonical, raw, info.legacyDistinctFloatKeys), nil
+		return distinctRepresentativeNeedsRaw(canonical, raw), nil
 	}
 	canonicalOffset, rawOffset := 0, 0
 	needsRaw := false
-	for _, typ := range info.argTypes {
+	for range info.argTypes {
 		if len(canonical)-canonicalOffset < 4 || len(raw)-rawOffset < 4 {
 			return false, moerr.NewInvalidInputNoCtx(
 				"invalid DISTINCT tuple representative")
@@ -1114,10 +812,8 @@ func distinctPayloadNeedsRepresentative(
 				"invalid DISTINCT tuple representative")
 		}
 		if distinctRepresentativeNeedsRaw(
-			typ,
 			canonical[canonicalOffset:canonicalOffset+canonicalSize],
 			raw[rawOffset:rawOffset+rawSize],
-			info.legacyDistinctFloatKeys,
 		) {
 			needsRaw = true
 		}
@@ -1131,44 +827,6 @@ func distinctPayloadNeedsRepresentative(
 	return needsRaw, nil
 }
 
-func distinctPayloadKeySize(typ types.Type, raw []byte, legacyFloat bool) int {
-	// Legacy compatibility changes only FLOAT equality. Other opaque and tuple
-	// members keep the current canonical codecs (CHAR padding, JSON numeric
-	// equality, vectors, and so on).
-	if legacyFloat && (typ.Oid == types.T_float32 || typ.Oid == types.T_float64) {
-		return len(raw)
-	}
-	return keycodec.CanonicalValueSize(typ, raw)
-}
-
-func appendDistinctPayloadKey(
-	dst []byte,
-	typ types.Type,
-	raw []byte,
-	legacyFloat bool,
-) []byte {
-	if legacyFloat {
-		switch typ.Oid {
-		case types.T_float32:
-			if len(raw) == types.T_float32.TypeLen() {
-				bits := distinctFloat32KeyBits(
-					types.DecodeFixed[float32](raw), typ.Scale, true)
-				var encoded [4]byte
-				binary.LittleEndian.PutUint32(encoded[:], bits)
-				return append(dst, encoded[:]...)
-			}
-		case types.T_float64:
-			if len(raw) == types.T_float64.TypeLen() {
-				bits := distinctFloat64KeyBits(
-					types.DecodeFixed[float64](raw), true)
-				var encoded [8]byte
-				binary.LittleEndian.PutUint64(encoded[:], bits)
-				return append(dst, encoded[:]...)
-			}
-		}
-	}
-	return keycodec.AppendCanonicalValue(dst, typ, raw)
-}
 func (ag *aggState) writeStateToBuf(mp *mpool.MPool, info *aggInfo, flags []uint8, writer io.Writer) error {
 	if len(flags) > int(ag.length) {
 		return moerr.NewInvalidInputNoCtxf(
@@ -1241,7 +899,7 @@ func (ag *aggState) writeStateToBuf(mp *mpool.MPool, info *aggInfo, flags []uint
 		for i := range flags {
 			if flags[i] != 0 {
 				if err := ag.writeStateArg(
-					mp, int32(i), writer, info, info.groupConcatSourceRowWire, true, false); err != nil {
+					mp, int32(i), writer, info, info.groupConcatSourceRowWire, false); err != nil {
 					return err
 				}
 			}
@@ -1269,18 +927,6 @@ func (ag *aggState) writeSpillStateRows(
 		}
 	}
 	cnt := int32(len(rows))
-	if distinctFloatArgument(info) {
-		if err := types.WriteInt32(writer, spillDistinctPolicyTag); err != nil {
-			return 0, err
-		}
-		policy := spillDistinctPolicyModern
-		if info.legacyDistinctFloatKeys {
-			policy = spillDistinctPolicyLegacy
-		}
-		if err := types.WriteInt32(writer, policy); err != nil {
-			return 0, err
-		}
-	}
 	if err := types.WriteInt32(writer, cnt); err != nil {
 		return 0, err
 	}
@@ -1317,7 +963,7 @@ func (ag *aggState) writeSpillStateRows(
 		return 0, moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 	}
 	for _, row := range rows {
-		if err := ag.writeStateArg(mp, int32(row), writer, info, true, false, true); err != nil {
+		if err := ag.writeStateArg(mp, int32(row), writer, info, true, true); err != nil {
 			return 0, err
 		}
 	}
@@ -1330,50 +976,13 @@ func (ag *aggState) readSpillState(
 	info *aggInfo,
 	allocation *AllocationAccount,
 ) (int32, error) {
-	header, err := types.ReadInt32(reader)
+	cnt, err := types.ReadInt32(reader)
 	if err != nil {
 		return 0, err
 	}
-	knownProducerPolicy := false
-	producerLegacyFloatKeys := false
-	if header == spillDistinctPolicyTag {
-		if !distinctFloatArgument(info) {
-			return 0, moerr.NewInvalidInputNoCtx(
-				"unexpected FLOAT DISTINCT spill policy header")
-		}
-		policy, policyErr := types.ReadInt32(reader)
-		if policyErr != nil {
-			return 0, policyErr
-		}
-		switch policy {
-		case spillDistinctPolicyModern:
-			knownProducerPolicy = true
-		case spillDistinctPolicyLegacy:
-			knownProducerPolicy = true
-			producerLegacyFloatKeys = true
-		default:
-			return 0, moerr.NewInvalidInputNoCtxf(
-				"invalid FLOAT DISTINCT spill policy %d", policy)
-		}
-		header, err = types.ReadInt32(reader)
-		if err != nil {
-			return 0, err
-		}
-	}
-	cnt := header
 	if cnt < 0 || cnt > AggBatchSize {
 		return 0, moerr.NewInvalidInputNoCtxf(
 			"invalid aggregate spill count %d", cnt)
-	}
-	if cnt > 0 && distinctFloatArgument(info) && info.legacyDistinctFloatKeys &&
-		(!knownProducerPolicy || !producerLegacyFloatKeys) {
-		// A modern producer may have collapsed distinct NaN bit patterns before
-		// spilling. A headerless old spill cannot identify its producer policy,
-		// and a modern tagged spill is explicitly incompatible. A legacy receiver
-		// cannot reconstruct missing members in either case; reject before
-		// freeing, allocating, or publishing receiver state.
-		return 0, moerr.NewInvalidStateNoCtx(
-			"cannot restore canonical FLOAT DISTINCT spill into legacy state")
 	}
 	if info.makeMarshalerUnmarshaler != nil && !info.boundedOpaqueState {
 		return 0, moerr.NewNotSupportedNoCtxf(
@@ -1496,7 +1105,7 @@ func (ag *aggState) writeAllStatesToBuf(
 		}
 		for i := range ag.length {
 			if err := ag.writeStateArg(
-				mp, int32(i), writer, info, info.groupConcatSourceRowWire, true, false); err != nil {
+				mp, int32(i), writer, info, info.groupConcatSourceRowWire, false); err != nil {
 				return err
 			}
 		}
@@ -1653,10 +1262,6 @@ func (ag *aggState) appendFromStateArg(mp *mpool.MPool, otherOffset int32, other
 	if ag == nil || other == nil {
 		return 0, mpool.ErrAllocationAccountInvariant
 	}
-	if err := validateDistinctFloatMergePolicy(
-		info, ag.legacyDistinctFloatKeys, other.legacyDistinctFloatKeys); err != nil {
-		return otherOffset, err
-	}
 	// first decide how many we can append
 	space := int32(ag.capacity - ag.length)
 	if space == 0 {
@@ -1715,17 +1320,6 @@ func (ag *aggState) appendFromStateArg(mp *mpool.MPool, otherOffset int32, other
 						return err
 					}
 					copy(kcpy, k)
-					if info.isDistinct {
-						if err := normalizeDistinctKeyInPlace(
-							info, kcpy, other.legacyDistinctFloatKeys,
-							ag.legacyDistinctFloatKeys); err != nil {
-							return err
-						}
-						if len(value) == 0 && other.legacyDistinctFloatKeys &&
-							!ag.legacyDistinctFloatKeys {
-							value = aggPayloadFromKey(info, k)
-						}
-					}
 					binary.BigEndian.PutUint16(kcpy[:kAggArgPrefixSz], targetY)
 					err = ag.insertArgValueWithInserter(
 						mp, kcpy, value, &inserter)
@@ -2144,142 +1738,9 @@ func (ag *aggState) insertPreparedArgWithValue(
 	return nil
 }
 
-func distinctFloatArgument(info *aggInfo) bool {
-	if info == nil || !info.isDistinct {
-		return false
-	}
-	for _, typ := range info.argTypes {
-		if typ.Oid == types.T_float32 || typ.Oid == types.T_float64 {
-			return true
-		}
-	}
-	return false
-}
-
-func validateDistinctFloatMergePolicy(
-	info *aggInfo,
-	targetLegacy bool,
-	sourceLegacy bool,
-) error {
-	if !distinctFloatArgument(info) || targetLegacy == sourceLegacy {
-		return nil
-	}
-	if targetLegacy {
-		return moerr.NewInvalidStateNoCtx(
-			"cannot merge canonical FLOAT DISTINCT state into legacy state")
-	}
-	return nil
-}
-
-func normalizeDistinctFixedValue(
-	info *aggInfo,
-	value uint64,
-	sourceLegacy bool,
-	targetLegacy bool,
-) (uint64, error) {
-	if err := validateDistinctFloatMergePolicy(
-		info, targetLegacy, sourceLegacy); err != nil {
-		return 0, err
-	}
-	if !sourceLegacy || targetLegacy || info == nil || len(info.argTypes) != 1 {
-		return value, nil
-	}
-	switch info.argTypes[0].Oid {
-	case types.T_float32:
-		return uint64(distinctFloat32KeyBits(
-			math.Float32frombits(uint32(value)),
-			info.argTypes[0].Scale,
-			false,
-		)), nil
-	case types.T_float64:
-		return distinctFloat64KeyBits(math.Float64frombits(value), false), nil
-	default:
-		return value, nil
-	}
-}
-
-// normalizeDistinctKeyInPlace converts a legacy raw FLOAT key to the modern
-// canonical key. Float key widths do not change, so the conversion stays in
-// the caller's already-accounted scratch buffer. The reverse direction is
-// rejected because canonical state has discarded the legacy NaN variants.
-func normalizeDistinctKeyInPlace(
-	info *aggInfo,
-	key []byte,
-	sourceLegacy bool,
-	targetLegacy bool,
-) error {
-	if err := validateDistinctFloatMergePolicy(
-		info, targetLegacy, sourceLegacy); err != nil {
-		return err
-	}
-	if !sourceLegacy || targetLegacy || info == nil {
-		return nil
-	}
-	if len(key) < kAggArgPrefixSz {
-		return mpool.ErrAllocationAccountInvariant
-	}
-	payload := key[kAggArgPrefixSz:]
-	if len(info.argTypes) == 1 {
-		return normalizeDistinctPayloadInPlace(
-			info.argTypes[0], payload, false)
-	}
-	off := 0
-	for _, typ := range info.argTypes {
-		if len(payload)-off < 4 {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		size := int(binary.BigEndian.Uint32(payload[off:]))
-		off += 4
-		if size < 0 || size > len(payload)-off {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		if err := normalizeDistinctPayloadInPlace(
-			typ, payload[off:off+size], false); err != nil {
-			return err
-		}
-		off += size
-	}
-	if off != len(payload) {
-		return mpool.ErrAllocationAccountInvariant
-	}
-	return nil
-}
-
-func normalizeDistinctPayloadInPlace(
-	typ types.Type,
-	payload []byte,
-	legacyTarget bool,
-) error {
-	if legacyTarget {
-		return moerr.NewInvalidStateNoCtx(
-			"cannot normalize FLOAT DISTINCT key for a legacy target")
-	}
-	switch typ.Oid {
-	case types.T_float32:
-		if len(payload) != types.T_float32.TypeLen() {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		bits := distinctFloat32KeyBits(
-			types.DecodeFixed[float32](payload), typ.Scale, false)
-		binary.LittleEndian.PutUint32(payload, bits)
-	case types.T_float64:
-		if len(payload) != types.T_float64.TypeLen() {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		bits := distinctFloat64KeyBits(
-			types.DecodeFixed[float64](payload), false)
-		binary.LittleEndian.PutUint64(payload, bits)
-	}
-	return nil
-}
-
 func (ag *aggState) mergeArgs(mp *mpool.MPool, y uint16, other *aggState, otherY uint16, info *aggInfo) error {
 	if other == nil {
 		return mpool.ErrAllocationAccountInvariant
-	}
-	if err := validateDistinctFloatMergePolicy(
-		info, ag.legacyDistinctFloatKeys, other.legacyDistinctFloatKeys); err != nil {
-		return err
 	}
 	if info.isDistinct && ag.distinctFixedDeferred && ag.distinctKeyWidth > 0 {
 		if other.distinctFixedDeferred &&
@@ -2299,19 +1760,6 @@ func (ag *aggState) mergeArgs(mp *mpool.MPool, y uint16, other *aggState, otherY
 			return err
 		}
 		copy(kcpy, k)
-		if info.isDistinct {
-			if err := normalizeDistinctKeyInPlace(
-				info, kcpy, other.legacyDistinctFloatKeys,
-				ag.legacyDistinctFloatKeys); err != nil {
-				return err
-			}
-			// A legacy source has no canonical representative sidecar. Keep its
-			// raw payload for value-producing DISTINCT aggregates while the
-			// modern destination uses the normalized membership key.
-			value = distinctMergeRepresentative(
-				info, k, value, ag.legacyDistinctFloatKeys,
-				other.legacyDistinctFloatKeys)
-		}
 		binary.BigEndian.PutUint16(kcpy[:kAggArgPrefixSz], y)
 		if !info.isDistinct {
 			binary.BigEndian.PutUint32(kcpy[kAggArgPrefixSz:kAggArgPrefixSz+kAggArgOrdinalSz], ag.argCnt[y])
@@ -2362,33 +1810,6 @@ func (ag *aggState) mergeFixedDistinctArgs(
 		return moerr.NewInternalErrorNoCtx(
 			"agg mergeArgs: too many distinct arguments")
 	}
-	if other.legacyDistinctFloatKeys && !ag.legacyDistinctFloatKeys &&
-		distinctFloatArgument(info) {
-		var added uint32
-		err := other.distinctIndex.forEach(otherY, func(value uint64) error {
-			value, err := normalizeDistinctFixedValue(
-				info, value, true, false)
-			if err != nil {
-				return err
-			}
-			duplicate, err := ag.distinctIndex.prepare(
-				mp, ag.allocation, y, value)
-			if err != nil || duplicate {
-				return err
-			}
-			if err := ag.distinctIndex.insert(y, value); err != nil {
-				return err
-			}
-			added++
-			return nil
-		})
-		if added > math.MaxUint32-ag.argCnt[y] {
-			return moerr.NewInternalErrorNoCtx(
-				"agg mergeArgs: too many distinct arguments")
-		}
-		ag.argCnt[y] += added
-		return err
-	}
 	added, err := ag.distinctIndex.mergeInto(
 		mp, ag.allocation, y, &other.distinctIndex, otherY)
 	if added > math.MaxUint32-ag.argCnt[y] {
@@ -2434,13 +1855,6 @@ func (ag *aggState) mergeLegacyDistinctArgsIntoFixed(
 		if !ok {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		normalized, err := normalizeDistinctFixedValue(
-			info, value, other.legacyDistinctFloatKeys,
-			ag.legacyDistinctFloatKeys)
-		if err != nil {
-			return err
-		}
-		value = normalized
 		duplicate, err := ag.distinctIndex.prepare(
 			mp, ag.allocation, y, value)
 		if err != nil {
@@ -2582,24 +1996,6 @@ func aggPayloadFromKeyValue(info *aggInfo, k, value []byte) []byte {
 	return aggPayloadFromKey(info, k)
 }
 
-// distinctMergeRepresentative mirrors the value selection in mergeArgs and is
-// also used by preflight. A legacy source stores only its policy-specific
-// membership key; a modern target must retain the source payload as the
-// representative so value-producing DISTINCT aggregates can still consume the
-// original spelling. Keeping this decision in one helper prevents admission
-// from under-reserving the arena used by the subsequent insertion.
-func distinctMergeRepresentative(
-	info *aggInfo,
-	key, stored []byte,
-	targetLegacy, sourceLegacy bool,
-) []byte {
-	if len(stored) == 0 && info != nil && info.isDistinct &&
-		distinctFloatArgument(info) && sourceLegacy && !targetLegacy {
-		return aggPayloadFromKey(info, key)
-	}
-	return stored
-}
-
 func (ag *aggState) free(mp *mpool.MPool) {
 	ag.distinctIndex.free(mp)
 	ag.distinctKeyWidth = 0
@@ -2631,7 +2027,6 @@ func (ag *aggState) free(mp *mpool.MPool) {
 	ag.length = 0
 	ag.capacity = 0
 	ag.allocation = nil
-	ag.legacyDistinctFloatKeys = false
 }
 
 // freeOpaqueStates releases bounded aggregate states before a spill record is
@@ -2670,59 +2065,6 @@ type aggExec struct {
 	mayHoldNarrow bool
 }
 
-// SetCanonicalDistinctKeyWire selects the v79 marker-bearing opaque DISTINCT
-// payload. A remote producer must disable it while the deployment rollout
-// gate is below v79; the receiver canonicalizes the legacy payload after
-// decoding it.
-func SetCanonicalDistinctKeyWire(agg AggFuncExec, enabled bool) {
-	if configurable, ok := agg.(interface {
-		setCanonicalDistinctKeyWire(bool)
-	}); ok {
-		configurable.setCanonicalDistinctKeyWire(enabled)
-	}
-}
-
-// ConfigureLegacyDistinctFloatKeys selects the pre-v79 FLOAT DISTINCT key
-// policy before groups are admitted. It is intentionally separate from
-// SetCanonicalDistinctKeyWire: the latter selects opaque wire grammar, while
-// this policy controls membership keys during construction, merge, and spill.
-func ConfigureLegacyDistinctFloatKeys(agg AggFuncExec, enabled bool) error {
-	if configurable, ok := agg.(interface {
-		setLegacyDistinctFloatKeys(bool) error
-	}); ok {
-		return configurable.setLegacyDistinctFloatKeys(enabled)
-	}
-	return nil
-}
-
-func (ae *aggExec) setLegacyDistinctFloatKeys(enabled bool) error {
-	if ae == nil {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if ae.aggInfo.legacyDistinctFloatKeys == enabled {
-		return nil
-	}
-	if len(ae.state) != 0 || len(ae.standby) != 0 {
-		return moerr.NewInvalidStateNoCtx(
-			"cannot change FLOAT DISTINCT key policy after state admission")
-	}
-	ae.aggInfo.legacyDistinctFloatKeys = enabled
-	return nil
-}
-func (ae *aggExec) setCanonicalDistinctKeyWire(enabled bool) {
-	if ae != nil {
-		ae.aggInfo.legacyCanonicalDistinctKeyWire = !enabled
-	}
-}
-
-func (ae *aggExec) requiresCanonicalDistinctKeyWire() bool {
-	return ae != nil && usesCanonicalDistinctWire(&ae.aggInfo)
-}
-
-func (ae *aggExec) requiresModernDistinctFloatKeyWire() bool {
-	return ae != nil && distinctFloatArgument(&ae.aggInfo) &&
-		!ae.legacyDistinctFloatKeys
-}
 func (ae *aggExec) SetAllocationAccount(allocation *AllocationAccount) error {
 	if ae == nil || allocation == nil || allocation.account == nil {
 		return mpool.ErrAllocationAccountInvalid
@@ -3183,7 +2525,7 @@ func (ae *aggExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) (retEr
 	if cnt == 0 {
 		ae.Free()
 		ae.state = nil
-		return ae.readBinaryStringTrailerAndMagic(reader, mp)
+		return ae.readTrailerAndMagic(reader, mp)
 	} else if cnt == 1 {
 		// The compact spill format makes this the common path. Retain one simple
 		// fixed-state chunk across records so UnmarshalWithReader can reuse its
@@ -3206,7 +2548,7 @@ func (ae *aggExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) (retEr
 		if !ae.aggInfo.saveArg && ae.aggInfo.makeMarshalerUnmarshaler == nil {
 			ae.state[0].capacity = AggBatchSize
 		}
-		return ae.readBinaryStringTrailerAndMagic(reader, mp)
+		return ae.readTrailerAndMagic(reader, mp)
 	}
 
 	// Multi-chunk inputs may need to repack several independently allocated
@@ -3251,10 +2593,10 @@ func (ae *aggExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) (retEr
 			return err
 		}
 	}
-	return ae.readBinaryStringTrailerAndMagic(reader, mp)
+	return ae.readTrailerAndMagic(reader, mp)
 }
 
-func (ae *aggExec) readBinaryStringTrailerAndMagic(reader io.Reader, mp *mpool.MPool) error {
+func (ae *aggExec) readTrailerAndMagic(reader io.Reader, mp *mpool.MPool) error {
 	marker, err := types.ReadUint64(reader)
 	if err != nil {
 		return err
@@ -3266,49 +2608,8 @@ func (ae *aggExec) readBinaryStringTrailerAndMagic(reader io.Reader, mp *mpool.M
 		ae.aggInfo.groupConcatSourceRowTrusted = false
 	}
 	if marker != magicNumber && marker != aggGroupConcatSourceRowTrailerMagic {
-		if marker != aggBinaryStringTrailerMagic && marker != aggStringDomainTrailerMagic &&
-			marker != aggStringStateTrailerMagic {
-			return moerr.NewInvalidInputNoCtxf(
-				"invalid aggregate state magic number %d", marker)
-		}
-		rowCount, err := types.ReadInt32(reader)
-		if err != nil {
-			return err
-		}
-		if rowCount < 0 || int(rowCount) != ae.GetNumGroups() {
-			return moerr.NewInvalidInputNoCtxf(
-				"aggregate binary provenance row count %d does not match %d", rowCount, ae.GetNumGroups())
-		}
-		for chunk := range ae.state {
-			if len(ae.state[chunk].vecs) == 0 || ae.state[chunk].vecs[0] == nil {
-				continue
-			}
-			vec := ae.state[chunk].vecs[0]
-			for row := 0; row < vec.Length(); row++ {
-				encoded, err := types.ReadByte(reader)
-				if err != nil {
-					return err
-				}
-				domain := encoded
-				sourceValid := true
-				if marker == aggStringStateTrailerMagic {
-					// Wire compatibility: the retired string-state trailer
-					// packs a string source in bits >= 2. Validate it so
-					// corrupt rows are still rejected, then drop it.
-					domain = encoded & 0x03
-					sourceValid = types.StringSource(encoded >> 2).Valid()
-				}
-				if marker == aggBinaryStringTrailerMagic && domain > 1 ||
-					(marker == aggStringDomainTrailerMagic || marker == aggStringStateTrailerMagic) &&
-						types.RuntimeStringDomain(domain) > types.RuntimeStringBinary || !sourceValid {
-					return moerr.NewInvalidInputNoCtx("invalid aggregate binary provenance row")
-				}
-			}
-		}
-		marker, err = types.ReadUint64(reader)
-		if err != nil {
-			return err
-		}
+		return moerr.NewInvalidInputNoCtxf(
+			"invalid aggregate state magic number %d", marker)
 	}
 	if marker == aggGroupConcatSourceRowTrailerMagic {
 		if !ae.aggInfo.groupConcatSourceRowState {
@@ -3342,8 +2643,43 @@ func (ae *aggExec) readBinaryStringTrailerAndMagic(reader io.Reader, mp *mpool.M
 	return nil
 }
 
+// Size reports the bytes retained by the state chunks (live and standby):
+// state vectors, the argument arena that backs the skiplist, the argument
+// counts and scratch buffers, and the fixed-width DISTINCT index, plus the wire
+// scratch vector. Opaque per-group states are included when they can report
+// their own size.
 func (ae *aggExec) Size() int64 {
-	panic("not implemented")
+	var size int64
+	for i := range ae.state {
+		size += ae.state[i].size()
+	}
+	for i := range ae.standby {
+		size += ae.standby[i].size()
+	}
+	if ae.wireScratch != nil {
+		size += int64(ae.wireScratch.Allocated())
+	}
+	return size
+}
+
+func (ag *aggState) size() int64 {
+	var size int64
+	for _, vec := range ag.vecs {
+		if vec != nil {
+			size += int64(vec.Allocated())
+		}
+	}
+	for _, mob := range ag.mobs {
+		if sized, ok := mob.(interface{ Size() int64 }); ok {
+			size += sized.Size()
+		}
+	}
+	size += int64(cap(ag.argCnt))*4 +
+		int64(cap(ag.argbuf)) +
+		int64(cap(ag.argScratch)) +
+		int64(cap(ag.legacyValueScratch)) +
+		int64(ag.distinctIndex.retainedBytes())
+	return size
 }
 
 func (ae *aggExec) Free() {
@@ -3363,46 +2699,30 @@ func (ae *aggExec) freeStandby() {
 	ae.standby = nil
 }
 
-func distinctFloat32KeyBits(value float32, scale int32, legacy bool) uint32 {
-	if legacy {
-		if value == 0 {
-			return 0
-		}
-		return math.Float32bits(value)
-	}
+func distinctFloat32KeyBits(value float32, scale int32) uint32 {
 	return keycodec.NewFloat32Codec(scale).CanonicalBits(value)
 }
 
-func distinctFloat64KeyBits(value float64, legacy bool) uint64 {
-	if legacy {
-		if value == 0 {
-			return 0
-		}
-		return math.Float64bits(value)
-	}
+func distinctFloat64KeyBits(value float64) uint64 {
 	return keycodec.CanonicalFloat64Bits(value)
 }
 
 // copyCanonicalDistinctArgument copies one DISTINCT equivalence key into dst.
-// legacy selects the pre-v79 float key policy.
 func copyCanonicalDistinctArgument(
 	dst []byte,
 	vec *vector.Vector,
 	row int,
-	legacy bool,
 ) int {
 	switch vec.GetType().Oid {
 	case types.T_float32:
 		bits := distinctFloat32KeyBits(
 			vector.MustFixedColNoTypeCheck[float32](vec)[row],
-			vec.GetType().Scale,
-			legacy,
-		)
+			vec.GetType().Scale)
 		binary.LittleEndian.PutUint32(dst[:4], bits)
 		return 4
 	case types.T_float64:
 		bits := distinctFloat64KeyBits(
-			vector.MustFixedColNoTypeCheck[float64](vec)[row], legacy)
+			vector.MustFixedColNoTypeCheck[float64](vec)[row])
 		binary.LittleEndian.PutUint64(dst[:8], bits)
 		return 8
 	default:
@@ -3419,7 +2739,6 @@ func canonicalDistinctArgumentKeySize(vec *vector.Vector, row int) int {
 func distinctFixedValue(
 	vec *vector.Vector,
 	row, width int,
-	legacy bool,
 ) (uint64, error) {
 	if vec == nil || row < 0 || width <= 0 || width > 8 {
 		return 0, mpool.ErrAllocationAccountInvariant
@@ -3431,15 +2750,13 @@ func distinctFixedValue(
 		}
 		return uint64(distinctFloat32KeyBits(
 			vector.MustFixedColNoTypeCheck[float32](vec)[row],
-			vec.GetType().Scale,
-			legacy,
-		)), nil
+			vec.GetType().Scale)), nil
 	case types.T_float64:
 		if width != 8 {
 			return 0, mpool.ErrAllocationAccountInvariant
 		}
 		return distinctFloat64KeyBits(
-			vector.MustFixedColNoTypeCheck[float64](vec)[row], legacy), nil
+			vector.MustFixedColNoTypeCheck[float64](vec)[row]), nil
 	}
 	raw := vec.GetRawBytesAt(row)
 	if len(raw) != width {
@@ -3453,7 +2770,6 @@ func distinctFixedValue(
 func distinctArgumentRowsEqual(
 	vec *vector.Vector,
 	left, right int,
-	legacy bool,
 ) bool {
 	typ := *vec.GetType()
 	switch typ.Oid {
@@ -3464,12 +2780,12 @@ func distinctArgumentRowsEqual(
 		)
 	case types.T_float32:
 		values := vector.MustFixedColNoTypeCheck[float32](vec)
-		return distinctFloat32KeyBits(values[left], typ.Scale, legacy) ==
-			distinctFloat32KeyBits(values[right], typ.Scale, legacy)
+		return distinctFloat32KeyBits(values[left], typ.Scale) ==
+			distinctFloat32KeyBits(values[right], typ.Scale)
 	case types.T_float64:
 		values := vector.MustFixedColNoTypeCheck[float64](vec)
-		return distinctFloat64KeyBits(values[left], legacy) ==
-			distinctFloat64KeyBits(values[right], legacy)
+		return distinctFloat64KeyBits(values[left]) ==
+			distinctFloat64KeyBits(values[right])
 	case types.T_json, types.T_array_float32, types.T_array_float64,
 		types.T_array_bf16, types.T_array_float16, types.T_array_float8, types.T_array_float4:
 		return keycodec.CanonicalValuesEqual(
@@ -3492,15 +2808,13 @@ func (ag *aggState) fillDistinctVectorArg(
 	}
 	binary.BigEndian.PutUint16(k[:kAggArgPrefixSz], y)
 	if copied := copyCanonicalDistinctArgument(
-		k[kAggArgPrefixSz:], vec, row, ag.legacyDistinctFloatKeys); copied != payload {
+		k[kAggArgPrefixSz:], vec, row); copied != payload {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	var value []byte
 	raw := vec.GetRawBytesAt(row)
 	if distinctRepresentativeNeedsRaw(
-		*vec.GetType(), k[kAggArgPrefixSz:], raw,
-		ag.legacyDistinctFloatKeys,
-	) {
+		k[kAggArgPrefixSz:], raw) {
 		value = raw
 	}
 	return ag.insertPreparedArgWithValue(mp, y, k, true, value)
@@ -3584,7 +2898,8 @@ func (ae *aggExec) batchFillFixedDistinctArgs(
 			continue
 		}
 		value, err := distinctFixedValue(
-			vec, row, width, ae.legacyDistinctFloatKeys)
+			vec, row, width)
+
 		if err != nil {
 			return err
 		}
@@ -3657,11 +2972,13 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 			if err != nil {
 				return false, err
 			}
-			return hashed.seenOrInsertWithPolicy(
-				groups, vectors, offset, row, ae.legacyDistinctFloatKeys, scratch)
+			return hashed.seenOrInsert(
+				groups, vectors, offset, row, scratch)
+
 		}
-		duplicate, err := linear.seenWithPolicy(
-			groups, vectors, offset, row, ae.legacyDistinctFloatKeys)
+		duplicate, err := linear.seen(
+			groups, vectors, offset, row)
+
 		if err != nil || duplicate {
 			return duplicate, err
 		}
@@ -3675,9 +2992,10 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 			if err != nil {
 				return false, err
 			}
-			duplicate, err = hashed.seenOrInsertWithPolicy(
+			duplicate, err = hashed.seenOrInsert(
 				groups, vectors, offset, linearRow,
-				ae.legacyDistinctFloatKeys, scratch)
+				scratch)
+
 			if err != nil {
 				return false, err
 			}
@@ -3691,8 +3009,9 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 		if err != nil {
 			return false, err
 		}
-		return hashed.seenOrInsertWithPolicy(
-			groups, vectors, offset, row, ae.legacyDistinctFloatKeys, scratch)
+		return hashed.seenOrInsert(
+			groups, vectors, offset, row, scratch)
+
 	}
 
 	for i, group := range groups {
@@ -3828,7 +3147,7 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 			off += 4
 			if distinct {
 				if copied := copyCanonicalDistinctArgument(
-					key[off:], vec, row, state.legacyDistinctFloatKeys); copied != valueSize {
+					key[off:], vec, row); copied != valueSize {
 					return mpool.ErrAllocationAccountInvariant
 				}
 			} else {
@@ -3859,11 +3178,9 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 				valueSize := canonicalDistinctArgumentKeySize(vec, row)
 				off += 4
 				if distinctRepresentativeNeedsRaw(
-					*vec.GetType(),
+
 					key[off:off+valueSize],
-					vec.GetRawBytesAt(row),
-					state.legacyDistinctFloatKeys,
-				) {
+					vec.GetRawBytesAt(row)) {
 					needsLegacyValue = true
 				}
 				off += valueSize
