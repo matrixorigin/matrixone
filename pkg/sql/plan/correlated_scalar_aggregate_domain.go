@@ -96,34 +96,9 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 	if !canEvaluateAllRows && !total {
 		return 0, nil, false, nil
 	}
-	outerConditions := splitPlanConjunctions(outerCtx.whereFilters)
-	outerFilters := make([]*plan.Expr, 0, len(outerConditions))
-	for _, filter := range outerConditions {
-		// The predicate containing this scalar subquery cannot be copied into
-		// the independent domain plan. Keep safe outer-only conjuncts so they
-		// still reduce the domain before aggregation.
-		if hasSubquery(filter) {
-			current, other := correlatedScalarDomainSubqueries(filter, subID)
-			if (!current || other) && !total {
-				return 0, nil, false, nil
-			}
-			continue
-		}
-		if filter == nil || hasCorrCol(filter) || !containsOnlyTags(filter, outerTags) ||
-			!correlatedScalarDomainPredicateSafe(filter) {
-			return 0, nil, false, nil
-		}
-		outerFilters = append(outerFilters, filter)
-	}
-	// An unproved conditional demand is safe only if evaluating the entire
-	// aggregate for the extra parameter tuples cannot raise a SQL error.
-	demandSafe := selective && demand != nil && !hasCorrCol(demand) && containsOnlyTags(demand, outerTags) &&
-		correlatedScalarDomainPredicateSafe(demand)
-	if selective && !demandSafe && !total {
+	outerFilters, ok := scalarAggregateDomainFilters(outerCtx, outerTags, subID, selective, total, demand)
+	if !ok {
 		return 0, nil, false, nil
-	}
-	if demandSafe {
-		outerFilters = append(outerFilters, demand)
 	}
 	for _, predicate := range joinPreds {
 		if predicate == nil || hasSubquery(predicate) || !correlatedScalarDomainPredicateSafe(predicate) {
@@ -209,6 +184,76 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 	return root, result, true, nil
 }
 
+func scalarAggregateDomainFilters(outerCtx *BindContext, outerTags map[int32]bool, subID int32, selective, total bool, demand *plan.Expr) ([]*plan.Expr, bool) {
+	outerConditions := splitPlanConjunctions(outerCtx.whereFilters)
+	outerFilters := make([]*plan.Expr, 0, len(outerConditions))
+	for _, filter := range outerConditions {
+		// The predicate containing this scalar subquery cannot be copied into
+		// the independent domain plan. Keep safe outer-only conjuncts so they
+		// still reduce the domain before aggregation.
+		if hasSubquery(filter) {
+			current, other := correlatedScalarDomainSubqueries(filter, subID)
+			if (!current || other) && !total {
+				return nil, false
+			}
+			continue
+		}
+		if filter == nil || hasCorrCol(filter) || !containsOnlyTags(filter, outerTags) ||
+			!correlatedScalarDomainPredicateSafe(filter) {
+			return nil, false
+		}
+		outerFilters = append(outerFilters, filter)
+	}
+	// An unproved conditional demand is safe only if evaluating the entire
+	// aggregate for the extra parameter tuples cannot raise a SQL error.
+	demandSafe := selective && demand != nil && !hasCorrCol(demand) && containsOnlyTags(demand, outerTags) &&
+		correlatedScalarDomainPredicateSafe(demand)
+	if selective && !demandSafe && !total {
+		return nil, false
+	}
+	if demandSafe {
+		outerFilters = append(outerFilters, demand)
+	}
+	return outerFilters, true
+}
+
+// A join above a grouped input is too late to prevent errors such as SUM
+// overflow. Keep each inner row exactly once if any demanded outer row
+// matches. The original aggregate and its empty-input semantics stay intact.
+func (builder *QueryBuilder) guardScalarAggregateInput(outerID, subID int32, ctx *BindContext, predicates []*Expr, demand *Expr) bool {
+	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
+		return false
+	}
+	outerTags := builder.collectBindingTags(builder.qry.Nodes[outerID])
+	filters, ok := scalarAggregateDomainFilters(ctx, outerTags, subID, true, false, demand)
+	if !ok {
+		return false
+	}
+	keys := DeepCopyExprList(predicates)
+	agg := builder.unwindScalarPredicates(subID, keys)
+	if agg == nil || agg.NodeType != plan.Node_AGG {
+		return false
+	}
+	for _, key := range keys {
+		if !correlatedSetExpressionSafe(key) {
+			return false
+		}
+	}
+	columns, ok := correlatedScalarDomainColumns(keys, ctx)
+	if !ok || !builder.correlatedSetValueDomainSafe(outerID, columns) {
+		return false
+	}
+	input, tags := builder.copyCorrelatedDomainInput(outerID, ctx, filters, columns)
+	for _, key := range keys {
+		remapCorrelatedSetDomainExpr(key, tags)
+	}
+	agg.Children[0] = builder.appendNode(&plan.Node{
+		NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
+		Children: []int32{agg.Children[0], input}, OnList: keys, SpillMem: builder.joinSpillMem,
+	}, ctx)
+	return true
+}
+
 func correlatedScalarDomainSubqueries(expr *plan.Expr, nodeID int32) (bool, bool) {
 	current, other := false, false
 	_ = visitPlanExprTree(expr, func(node *plan.Expr) error {
@@ -245,8 +290,20 @@ func correlatedScalarDomainAggregateSafe(expr *plan.Expr) bool {
 	return true
 }
 
+func scalarAggregatesTotal(aggregates []*Expr) bool {
+	for _, agg := range aggregates {
+		if !correlatedScalarDomainAggregateTotal(agg) {
+			return false
+		}
+	}
+	return true
+}
+
 func correlatedScalarDomainAggregateTotal(expr *plan.Expr) bool {
 	fn := expr.GetF()
+	if fn.GetFunc() == nil {
+		return false
+	}
 	switch fn.Func.ObjName {
 	case "count", "starcount", "min", "max":
 		for _, arg := range fn.Args {
@@ -339,10 +396,8 @@ func (builder *QueryBuilder) correlatedScalarAggregateInputSafe(root int32) bool
 // A skipped aggregate may run without a guard only if neither its input,
 // its join predicates nor the aggregate itself can raise an error.
 func (builder *QueryBuilder) correlatedScalarAggregateTotal(innerID int32, aggregates, predicates []*plan.Expr) bool {
-	for _, aggregate := range aggregates {
-		if aggregate.GetF().GetFunc() == nil || !correlatedScalarDomainAggregateTotal(aggregate) {
-			return false
-		}
+	if !scalarAggregatesTotal(aggregates) {
+		return false
 	}
 	for _, predicate := range predicates {
 		if !correlatedSetExpressionSafe(predicate) {

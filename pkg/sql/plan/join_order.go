@@ -739,6 +739,35 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32)
 	}
 }
 
+// coversUniqueKey requires every part of a declared key to be fixed by
+// ordinary equality. NULL-safe comparisons do not prove nullable uniqueness.
+func coversUniqueKey(table *plan.TableDef, fixed func(int32) bool) bool {
+	covered := func(names []string) bool {
+		for _, name := range names {
+			pos, ok := table.Name2ColIndex[catalog.ResolveAlias(name)]
+			if !ok || !fixed(pos) {
+				return false
+			}
+		}
+		return len(names) > 0
+	}
+	if pk := table.Pkey; pk != nil {
+		names := pk.Names
+		if len(names) == 0 && pk.PkeyColName != "" {
+			names = []string{pk.PkeyColName}
+		}
+		if covered(names) {
+			return true
+		}
+	}
+	for _, idx := range table.Indexes {
+		if idx.Unique && covered(idx.Parts) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsAllPKs(cols []int32, tableDef *plan.TableDef) bool {
 	pkNames := tableDef.Pkey.Names
 	pks := make([]int32, len(pkNames))

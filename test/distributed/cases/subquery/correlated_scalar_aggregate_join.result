@@ -256,4 +256,45 @@ select o.k, (select min(i.k) from i where i.k<o.k) as v
 from o join a on true where a.k=3 and o.k is not null order by o.k limit 1;
 ➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  null
+insert into overflow_i values (2,99999999999999999999999999999999999999);
+prepare guarded_sum from 'select o.k, if(o.k=?, (select sum(n) from overflow_i i where i.k=o.k), 42) as v from o order by o.k';
+set @k=1;
+execute guarded_sum using @k;
+➤ k[4,32,0]  ¦  v[3,38,0]  𝄀
+null  ¦  42  𝄀
+1  ¦  99999999999999999999999999999999999999  𝄀
+1  ¦  99999999999999999999999999999999999999  𝄀
+2  ¦  42  𝄀
+3  ¦  42  𝄀
+4  ¦  42
+set @k=2;
+execute guarded_sum using @k;
+invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
+set @k=3;
+execute guarded_sum using @k;
+➤ k[4,32,0]  ¦  v[3,38,0]  𝄀
+null  ¦  42  𝄀
+1  ¦  42  𝄀
+1  ¦  42  𝄀
+2  ¦  42  𝄀
+3  ¦  null  𝄀
+4  ¦  42
+deallocate prepare guarded_sum;
+create table points (id int primary key, a int, b int, v int, unique key ab(a,b));
+insert into points values (1,1,1,7),(2,1,2,8),(3,null,null,9),(4,null,null,10);
+select if(rand()>2,(select v from points where id=o.k),42) as v from o where o.k=2;
+➤ v[-5,64,0]  𝄀
+42
+select if(rand()<2,(select v from points where a=o.k and o.k=b),42) as v from o where o.k=1;
+➤ v[-5,64,0]  𝄀
+7  𝄀
+7
+select if(rand()<2,(select v from points where a=o.k and b=2),42) as v from o where o.k=1;
+➤ v[-5,64,0]  𝄀
+8  𝄀
+8
+select if(rand()>2,(select v from points where a=o.k),42) as v from o where o.k=1;
+conditional scalar subquery without a repeatable branch condition is not yet implemented
+select if(rand()>2,(select v from points where a<=>o.k and b<=>o.k),42) as v from o where o.k is null;
+conditional scalar subquery without a repeatable branch condition is not yet implemented
 drop database test_correlated_scalar_aggregate_join;

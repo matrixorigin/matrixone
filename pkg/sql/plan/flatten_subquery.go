@@ -950,16 +950,24 @@ func (builder *QueryBuilder) flattenSubquery(
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
-	if subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0 {
-		// Only correlation keys define the aggregate domain. The outer
-		// branch condition below controls consumption, not key equality.
-		builder.pushdownScalarAggregateKeys(subID, joinPreds, ctx)
+	conditionalScalar := selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated
+	scalarAggregate := subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0
+	if scalarAggregate {
+		if conditionalScalar && !guardedPartition && !rootLimitIsZero && !scalarAggregatesTotal(subCtx.aggregates) {
+			if !canEvaluateAllRows || len(filterPreds) != 0 || !builder.guardScalarAggregateInput(nodeID, subID, ctx, joinPreds, demand) {
+				return 0, nil, moerr.NewNYI(builder.GetContext(), "conditional scalar aggregate without a safe input domain")
+			}
+		} else {
+			builder.pushdownScalarAggregateKeys(subID, joinPreds, ctx)
+		}
 	}
-	if guardedPartition || selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated {
+	// An ungrouped aggregate already produces at most one row per key.
+	// Its input is guarded above and the original expression selects its
+	// value. Rechecking the condition per join match would be redundant.
+	if guardedPartition || conditionalScalar && !(scalarAggregate && subCtx.hasSingleRow) {
 		if guardedPartition || builder.scalarDemandAvailable(nodeID, demand) {
-			// An undemanded value must receive the empty-scalar NULL result.
 			joinPreds = append(joinPreds, DeepCopyExpr(demand))
-		} else if !subCtx.hasSingleRow {
+		} else if !subCtx.hasSingleRow && !builder.safeScalarLookup(nodeID, subID, joinPreds) {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "conditional scalar subquery without a repeatable branch condition")
 		}
 	}
@@ -1613,6 +1621,47 @@ func (builder *QueryBuilder) insertMarkJoinWithNullablePredicates(
 	}
 
 	return
+}
+
+// A total lookup on a complete unique key cannot fail even if the enclosing
+// branch is skipped. Leave the volatile condition solely in its original CASE.
+func (builder *QueryBuilder) safeScalarLookup(outerID, subID int32, predicates []*Expr) bool {
+	if !builder.totalExistenceInput(subID, false) {
+		return false
+	}
+	keys := DeepCopyExprList(predicates)
+	node := builder.unwindScalarPredicates(subID, keys)
+	if node == nil || node.NodeType != plan.Node_TABLE_SCAN {
+		return false
+	}
+	// Correlated equalities were lifted into the join. Local equalities
+	// still on the input can fix the remaining parts of a composite key.
+	for input := builder.qry.Nodes[subID]; ; input = builder.qry.Nodes[input.Children[0]] {
+		keys = append(keys, input.FilterList...)
+		if input == node {
+			break
+		}
+	}
+	outer := builder.collectBindingTags(builder.qry.Nodes[outerID])
+	fixed := make(map[int32]bool)
+	for _, key := range splitPlanConjunctions(keys) {
+		if !correlatedSetExpressionSafe(key) {
+			return false
+		}
+		f := key.GetF()
+		if f.GetFunc().GetObjName() == "istrue" && len(f.Args) == 1 {
+			f = f.Args[0].GetF()
+		}
+		if f.GetFunc().GetObjName() != "=" || len(f.Args) != 2 {
+			continue
+		}
+		for i, arg := range f.Args {
+			if col := arg.GetCol(); col != nil && col.RelPos == node.BindingTags[0] && containsOnlyTags(f.Args[1-i], outer) {
+				fixed[col.ColPos] = true
+			}
+		}
+	}
+	return coversUniqueKey(node.TableDef, func(pos int32) bool { return fixed[pos] })
 }
 
 func (builder *QueryBuilder) scalarDemandAvailable(nodeID int32, demand *Expr) bool {
@@ -2617,26 +2666,8 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 		}
 	}
 
-	groupTag := aggNode.BindingTags[0]
 	innerID := aggNode.Children[0]
-
-	// pullupThroughProj may have rewritten predicates to reference the
-	// PROJECT tag.  Unwind PROJECT first, then AGG, so that predicates
-	// end up referencing columns from the scan below AGG.
-	projNode := subRoot
-	if projNode.NodeType == plan.Node_PROJECT && len(projNode.BindingTags) > 0 {
-		projTag := projNode.BindingTags[0]
-		for i, pred := range preds {
-			preds[i] = replaceGroupTagRefs(pred, projTag, projNode.ProjectList)
-		}
-	}
-
-	// Replace groupTag column refs in predicates with the actual GroupBy
-	// expressions so they reference columns below the AGG (the scan).
-	for i, pred := range preds {
-		preds[i] = replaceGroupTagRefs(pred, groupTag, aggNode.GroupBy)
-	}
-
+	builder.unwindScalarPredicates(subID, preds)
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
 	if len(filterPreds) > 0 {
 		return 0, nil, moerr.NewNYIf(builder.GetContext(),
@@ -2858,20 +2889,37 @@ func (builder *QueryBuilder) findRowIDColRef(nodeID int32) *plan.Expr {
 	}
 }
 
-// replaceGroupTagRefs replaces column references with RelPos == groupTag
-// with the corresponding GroupBy expression (deep-copied).
-func replaceGroupTagRefs(expr *plan.Expr, groupTag int32, groupBy []*plan.Expr) *plan.Expr {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		if e.Col.RelPos == groupTag && int(e.Col.ColPos) < len(groupBy) {
-			return DeepCopyExpr(groupBy[e.Col.ColPos])
+// Undo predicate pull-up through projections and grouping. The caller owns
+// predicates and must copy them when the original join also needs them.
+func (builder *QueryBuilder) unwindScalarPredicates(id int32, predicates []*Expr) *plan.Node {
+	for {
+		node := builder.qry.Nodes[id]
+		var columns []*Expr
+		switch node.NodeType {
+		case plan.Node_FILTER:
+		case plan.Node_PROJECT:
+			columns = node.ProjectList
+		case plan.Node_AGG:
+			columns = node.GroupBy
+		default:
+			return node
 		}
-	case *plan.Expr_F:
-		for i, arg := range e.F.Args {
-			e.F.Args[i] = replaceGroupTagRefs(arg, groupTag, groupBy)
+		if len(node.Children) != 1 {
+			return nil
 		}
+		if node.NodeType != plan.Node_FILTER {
+			if len(node.BindingTags) == 0 {
+				return nil
+			}
+			for i, pred := range predicates {
+				predicates[i] = replaceColRefs(pred, node.BindingTags[0], columns)
+			}
+		}
+		if node.NodeType == plan.Node_AGG {
+			return node
+		}
+		id = node.Children[0]
 	}
-	return expr
 }
 
 // A filter accepts only TRUE. Separate total correlated conjunctions so

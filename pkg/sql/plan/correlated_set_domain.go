@@ -360,7 +360,9 @@ func (builder *QueryBuilder) correlatedSetDomainSemiJoin(root int32, columns, do
 	return root, allRight, filters, true
 }
 
-func (builder *QueryBuilder) copyCorrelatedSetValueDomain(root int32, ctx *BindContext, filters, columns []*Expr, key *Expr) (int32, *Expr, map[[2]int32]*Expr) {
+// A semi join needs only the filtered input. It already ignores duplicates,
+// so it need not project, serialize or deduplicate parameter tuples.
+func (builder *QueryBuilder) copyCorrelatedDomainInput(root int32, ctx *BindContext, filters, columns []*Expr) (int32, map[int32]int32) {
 	tags := make(map[int32]int32)
 	joinID, swap, joinFilters, semi := builder.correlatedSetDomainSemiJoin(root, columns, filters)
 	input := root
@@ -393,6 +395,11 @@ func (builder *QueryBuilder) copyCorrelatedSetValueDomain(root int32, ctx *BindC
 		}
 		input = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{input}, FilterList: copied}, ctx)
 	}
+	return input, tags
+}
+
+func (builder *QueryBuilder) copyCorrelatedSetValueDomain(root int32, ctx *BindContext, filters, columns []*Expr, key *Expr) (int32, *Expr, map[[2]int32]*Expr) {
+	input, tags := builder.copyCorrelatedDomainInput(root, ctx, filters, columns)
 	projects := make([]*Expr, 0, len(columns)+1)
 	domainKey := DeepCopyExpr(key)
 	_ = visitPlanExprTree(domainKey, func(expr *Expr) error {

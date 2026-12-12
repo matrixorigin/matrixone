@@ -1,5 +1,5 @@
 -- @case
--- @desc: Non-equality scalar aggregates preserve joined outer rows and demand
+-- @desc: Correlated scalar aggregates preserve joined outer rows and demand
 -- @label:bvt
 drop database if exists test_correlated_scalar_aggregate_join;
 create database test_correlated_scalar_aggregate_join;
@@ -162,4 +162,23 @@ from o join a on true where a.k=3 order by o.k limit 1;
 select o.k, (select min(i.k) from i where i.k<o.k) as v
 from o join a on true where a.k=3 and o.k is not null order by o.k limit 1;
 
+-- Only demanded keys reach SUM. Duplicate outer rows cannot multiply its input.
+insert into overflow_i values (2,99999999999999999999999999999999999999);
+prepare guarded_sum from 'select o.k, if(o.k=?, (select sum(n) from overflow_i i where i.k=o.k), 42) as v from o order by o.k';
+set @k=1;
+execute guarded_sum using @k;
+set @k=2;
+execute guarded_sum using @k;
+set @k=3;
+execute guarded_sum using @k;
+deallocate prepare guarded_sum;
+-- A volatile condition stays in IF when ordinary equality fixes an entire key.
+create table points (id int primary key, a int, b int, v int, unique key ab(a,b));
+insert into points values (1,1,1,7),(2,1,2,8),(3,null,null,9),(4,null,null,10);
+select if(rand()>2,(select v from points where id=o.k),42) as v from o where o.k=2;
+select if(rand()<2,(select v from points where a=o.k and o.k=b),42) as v from o where o.k=1;
+select if(rand()<2,(select v from points where a=o.k and b=2),42) as v from o where o.k=1;
+-- A partial key and NULL-safe comparisons can both match multiple rows.
+select if(rand()>2,(select v from points where a=o.k),42) as v from o where o.k=1;
+select if(rand()>2,(select v from points where a<=>o.k and b<=>o.k),42) as v from o where o.k is null;
 drop database test_correlated_scalar_aggregate_join;
