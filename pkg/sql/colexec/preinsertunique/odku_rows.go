@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -41,37 +42,36 @@ type odkuActionRows struct {
 
 const odkuDeadAreaSlack = 64 << 10
 
-func (preInsertUnique *PreInsertUnique) newODKUBatchLike(proc *process.Process, template *batch.Batch) (*batch.Batch, error) {
-	b := batch.NewWithSize(len(template.Vecs))
-	for i, v := range template.Vecs {
-		if v == nil {
+func (preInsertUnique *PreInsertUnique) newODKUBatch(proc *process.Process, n int, typeAt func(int) types.Type) (*batch.Batch, error) {
+	b := batch.NewWithSize(n)
+	for i := range b.Vecs {
+		var err error
+		b.Vecs[i], err = vector.NewOffHeapVecWithTypeAndAllocation(typeAt(i), preInsertUnique.retainedAllocation)
+		if err != nil {
 			b.Clean(proc.Mp())
-			return nil, moerr.NewInternalError(proc.Ctx, "nil ODKU action vector")
-		}
-		var e error
-		b.Vecs[i], e = vector.NewOffHeapVecWithTypeAndAllocation(*v.GetType(), preInsertUnique.retainedAllocation)
-		if e != nil {
-			b.Clean(proc.Mp())
-			return nil, e
+			return nil, err
 		}
 	}
 	return b, nil
 }
 
-// initODKUActionRows initializes an empty action state using the actual typed
-// expression results. The origin layout contains the writer's old physical
-// identities and a canonical RowID at originRowIDColumn. The
-// caller must have prepared acceptedKeys for this execution attempt.
-func (preInsertUnique *PreInsertUnique) initODKUActionRows(proc *process.Process, image, keys, origins *batch.Batch, originRowIDColumn int32, mutable []int32) (err error) {
+func (preInsertUnique *PreInsertUnique) newODKUImage(proc *process.Process, columns []*plan.Expr) (*batch.Batch, error) {
+	return preInsertUnique.newODKUBatch(proc, len(columns), func(i int) types.Type {
+		return odkuType(columns[i].Typ)
+	})
+}
+
+// Retained images follow the planned layout. The validated input keys also
+// carry the grouping metadata needed to select their hash encoders.
+func (preInsertUnique *PreInsertUnique) initODKUActionRows(proc *process.Process, c *plan.OdkuActionCtx, keys *batch.Batch, mutable []int32) (err error) {
 	completed := false
 	defer func() {
 		if !completed {
 			preInsertUnique.ctr.failed = true
 		}
 	}()
-	if preInsertUnique.ctr.failed || preInsertUnique.ctr.actionRows != nil || image == nil || keys == nil || origins == nil ||
-		len(image.Vecs) == 0 || len(keys.Vecs) == 0 || len(keys.Vecs) != len(preInsertUnique.ctr.acceptedKeys) ||
-		originRowIDColumn < 0 || int(originRowIDColumn) >= len(origins.Vecs) || origins.Vecs[originRowIDColumn] == nil || origins.Vecs[originRowIDColumn].GetType().Oid != types.T_Rowid || preInsertUnique.retainedAllocation == nil {
+	if preInsertUnique.ctr.failed || preInsertUnique.ctr.actionRows != nil || keys == nil ||
+		len(keys.Vecs) == 0 || len(keys.Vecs) != len(preInsertUnique.ctr.acceptedKeys) || preInsertUnique.retainedAllocation == nil {
 		return moerr.NewInternalError(proc.Ctx, "invalid ODKU action state")
 	}
 	for _, key := range preInsertUnique.ctr.acceptedKeys {
@@ -82,9 +82,15 @@ func (preInsertUnique *PreInsertUnique) initODKUActionRows(proc *process.Process
 	if err = context.Cause(proc.Ctx); err != nil {
 		return err
 	}
-	rows := &odkuActionRows{changes: make([]odkuKeyChange, len(keys.Vecs)), mutable: make([]int32, 0, len(mutable)), imageColumns: make([]int32, 0, len(image.Vecs)), deadImageArea: make([]int, len(image.Vecs)), originRowIDColumn: originRowIDColumn}
+	rows := &odkuActionRows{
+		changes:           make([]odkuKeyChange, len(keys.Vecs)),
+		mutable:           make([]int32, 0, len(mutable)),
+		imageColumns:      make([]int32, 0, len(c.SourceColumns)),
+		deadImageArea:     make([]int, len(c.SourceColumns)),
+		originRowIDColumn: c.RowIdColumn,
+	}
 	preInsertUnique.ctr.actionRows = rows // Reset owns every successfully constructed vector, including on failure.
-	seen := make([]bool, len(image.Vecs))
+	seen := make([]bool, len(c.SourceColumns))
 	for _, col := range mutable {
 		if col < 0 || int(col) >= len(seen) {
 			return moerr.NewInternalError(proc.Ctx, "invalid ODKU mutable column")
@@ -94,7 +100,7 @@ func (preInsertUnique *PreInsertUnique) initODKUActionRows(proc *process.Process
 			rows.mutable = append(rows.mutable, col)
 		}
 	}
-	if rows.images, err = preInsertUnique.newODKUBatchLike(proc, image); err != nil {
+	if rows.images, err = preInsertUnique.newODKUImage(proc, c.SourceColumns); err != nil {
 		return err
 	}
 	if preInsertUnique.ctr.actions == nil || !preInsertUnique.ctr.actions.staticKeys {
@@ -102,16 +108,18 @@ func (preInsertUnique *PreInsertUnique) initODKUActionRows(proc *process.Process
 		for i := range rows.keyColumns {
 			rows.keyColumns[i] = int32(i)
 		}
-		if rows.keys, err = preInsertUnique.newODKUBatchLike(proc, keys); err != nil {
+		if rows.keys, err = preInsertUnique.newODKUBatch(proc, len(keys.Vecs), func(i int) types.Type {
+			return *keys.Vecs[i].GetType()
+		}); err != nil {
 			return err
 		}
 	}
-	if rows.origins, err = preInsertUnique.newODKUBatchLike(proc, origins); err != nil {
+	if rows.origins, err = preInsertUnique.newODKUImage(proc, c.OldColumns); err != nil {
 		return err
 	}
 	// INSERT-only statements do not need an original-identity map. Keep its
 	// type for lookups, and allocate the map only when an original is recorded.
-	rows.originKey.keyType = *rows.origins.Vecs[originRowIDColumn].GetType()
+	rows.originKey.keyType = *rows.origins.Vecs[c.RowIdColumn].GetType()
 	for slot := range keys.Vecs {
 		preInsertUnique.ctr.acceptedKeys[slot].key[0] = keys.Vecs[slot]
 		err = preInsertUnique.initODKUKey(proc, slot)
