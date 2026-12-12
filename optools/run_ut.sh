@@ -3097,8 +3097,11 @@ function run_race_test_batches_impl(){
             race_deadlines+=("${deadline}")
         done
     fi
+    # LPT seeds batches with the most expensive roots first. Applying the
+    # round-robin hints again can push a newly measured long test to the tail.
     if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
-          "${batches}" == 8 && "${parallel}" == 4 ]]; then
+          "${batches}" == 8 && "${parallel}" == 4 &&
+          ( "${partition_layout}" != cost-lpt || "${profiled_count}" == 0 ) ]]; then
         # All command fields except the root filter are identical in this pool.
         prioritize_slow_embed_batches
     fi
