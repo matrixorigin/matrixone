@@ -2553,7 +2553,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 // parent the statement fails. It is binding-tagged (so it survives the full optimizer
 // and is robust to a unique-key child's appended index-helper columns) and uses MARK
 // joins (so a FK to a non-unique parent column never multiplies the inserted rows),
-// replacing the post-createQuery appendForeignConstrantPlan over the materialized
+// replacing the post-createQuery appendForeignConstraintPlan over the materialized
 // image. A NULL foreign-key value satisfies the constraint (MATCH SIMPLE); a
 // self-referencing FK (ForeignTbl == 0) is left to the post-execution DetectSql.
 //
@@ -4995,9 +4995,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// ON DUPLICATE KEY UPDATE enforces child->parent FKs in the data flow with the
 		// same per-FK MARK-join check as INSERT, over this final merged image. Each FK is
 		// asserted independently (its parent exists OR one of that FK's own columns is
-		// NULL), correct MATCH SIMPLE -- unlike the old appendForeignConstrantPlan, which
-		// first applied one global isnotnull pre-filter across ALL FK columns and so
-		// skipped every FK's validation as soon as ANY FK column on the row was NULL.
+		// NULL), giving each constraint its own MATCH SIMPLE check.
 		// Unlike plain INSERT this does NOT re-project to a fresh tag: ODKU's downstream
 		// MULTI_UPDATE reads both the merged image (finalProjTag) and the delete columns
 		// (delColName2Idx) from this subtree, which a re-project would hide.

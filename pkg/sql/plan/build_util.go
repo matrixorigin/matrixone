@@ -3499,6 +3499,31 @@ func foreignKeyTimeTypesCanMatch(child, parent plan.Type) bool {
 		(child.Scale+1)/2 == (parent.Scale+1)/2
 }
 
+// A cross-table FK with different packed TIME widths cannot identify any
+// child rows for a parent action. Self references retain their existing rules.
+func foreignKeyReferencesMatchableParent(fk *plan.ForeignKeyDef, child, parent *plan.TableDef) bool {
+	if child.TblId == parent.TblId {
+		return fk.ForeignTbl == 0 || fk.ForeignTbl == parent.TblId
+	}
+	if fk.ForeignTbl == 0 || fk.ForeignTbl != parent.TblId {
+		return false
+	}
+	for i, id := range fk.Cols {
+		for _, col := range child.Cols {
+			if col.ColId != id || col.Typ.Id != int32(types.T_time) {
+				continue
+			}
+			for _, refCol := range parent.Cols {
+				if refCol.ColId == fk.ForeignCols[i] && !foreignKeyTimeTypesCanMatch(col.Typ, refCol.Typ) {
+					return false
+				}
+			}
+			break
+		}
+	}
+	return true
+}
+
 /*
 genSqlForCheckFKConstraints generates the fk constraint checking sql.
 

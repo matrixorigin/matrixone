@@ -73,4 +73,48 @@ set foreign_key_checks = 1;
 insert into self_child values('03:04:05',null);
 select cast(id as char) as self_id, cast(pid as char) as pid_text from self_child order by id;
 
+
+-- A keyless duplicate-key INSERT still validates each foreign key independently.
+create table int_parent(id int primary key);
+insert into int_parent values(7);
+create table keyless_child(id int, pid time(3), k int, foreign key(pid) references p(id), foreign key(k) references int_parent(id));
+insert into keyless_child values(1,null,7);
+insert into keyless_child values(2,null,null),(3,'01:02:03',null);
+insert into keyless_child values(4,null,null),(5,'01:02:03',null) on duplicate key update id=values(id);
+insert into keyless_child values(6,null,8) on duplicate key update id=values(id);
+insert into keyless_child values(7,null,7),(8,null,null) on duplicate key update id=values(id);
+select id, cast(pid as char) as pid_text, k from keyless_child order by id;
+
+-- Parent actions ignore old mixed-width rows and still act on a matching same-width child.
+create table reverse_p(id time(0) primary key);
+create table reverse_c(id int primary key, pid time(3), foreign key(pid) references reverse_p(id) on update cascade on delete cascade);
+create table reverse_same(id int primary key, pid time(0), other_pid time(3), foreign key(pid) references reverse_p(id) on update cascade on delete set null, foreign key(other_pid) references reverse_p(id) on update set null on delete set null);
+insert into reverse_p values('01:02:03'),('02:03:04');
+set foreign_key_checks = 0;
+insert into reverse_c values(1,'01:02:03'),(2,'02:03:04');
+insert into reverse_same values(1,'01:02:03','01:02:03'),(2,'02:03:04','02:03:04');
+set foreign_key_checks = 1;
+update reverse_p set id='03:04:05' where id='01:02:03';
+delete from reverse_p where id='02:03:04';
+select cast(id as char) as parent_text from reverse_p order by id;
+select id, cast(pid as char) as pid_text from reverse_c order by id;
+select id, cast(pid as char) as pid_text, cast(other_pid as char) as other_text from reverse_same order by id;
+
+-- Reverse width direction and RESTRICT, with a same-width parent-row control.
+create table restrict_p(id time(3) primary key);
+create table restrict_other(id int primary key, pid time(0), foreign key(pid) references restrict_p(id));
+create table restrict_same(id int primary key, pid time(4), foreign key(pid) references restrict_p(id));
+insert into restrict_p values('01:02:03'),('02:03:04'),('04:05:06');
+insert into restrict_same values(1,'04:05:06');
+set foreign_key_checks = 0;
+insert into restrict_other values(1,'01:02:03'),(2,'02:03:04');
+set foreign_key_checks = 1;
+update restrict_p set id='03:04:05' where id='01:02:03';
+delete from restrict_p where id='02:03:04';
+update restrict_p set id='05:06:07' where id='04:05:06';
+delete from restrict_p where id='04:05:06';
+select cast(id as char) as parent_text from restrict_p order by id;
+select id, cast(pid as char) as pid_text from restrict_other order by id;
+select id, cast(pid as char) as pid_text from restrict_same order by id;
+
 drop database fk_time_precision;
