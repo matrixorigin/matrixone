@@ -75,3 +75,28 @@ func TestHDFSPrefetchCloseUnblocksPendingRPC(t *testing.T) {
 		t.Fatal("prefetch did not exit after Close")
 	}
 }
+
+func TestHDFSCloseInterruptsDataNode(t *testing.T) {
+	const timeout = 5 * time.Second
+	peer, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer peer.Close()
+	addr := peer.Addr().String()
+	h, err := NewHDFS(t.Context(), ObjectStorageArguments{
+		Endpoint: "hdfs://" + addr, NoBucketValidation: true,
+	}, nil)
+	require.NoError(t, err)
+	defer h.Close(context.Background())
+
+	// The SDK opens a separate data connection, using a background
+	// context. Its Client.Close only shuts down the metadata connection.
+	conn, err := h.options.DatanodeDialFunc(context.Background(), "tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(timeout)))
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	require.NoError(t, h.Close(ctx))
+	_, err = conn.Read(make([]byte, 1))
+	require.ErrorIs(t, err, net.ErrClosed)
+}
