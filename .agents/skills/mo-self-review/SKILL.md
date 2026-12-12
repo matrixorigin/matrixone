@@ -1,34 +1,19 @@
 ---
 name: mo-self-review
-description: Review MatrixOne changes before push or as an external PR reviewer using one complete change map, design-first gates, risk-routed first-principles analysis, functional/unhappy-path closure, and reusable validation evidence. Use for pre-push review, PR/deep review, concurrency/lifecycle changes, test-quality changes, or repeated review-loop reduction.
+description: Review MatrixOne kernel, Python SDK and test changes before push or as an external PR reviewer. Use for deep or follow-up reviews of design, correctness, lifecycle, performance, flaky tests and validation evidence.
 ---
 
 Compatibility: designed for Codex CLI and compatible agents with a MatrixOne
 git working tree. Use `unhappy-path-audit` for deep Q1-Q3 ownership, wait, and
 growth analysis.
 
-## Python SDK server contract
-
-For `clients/python` work, use the contract in `clients/python/docs/design/release-quality.md`:
-official MatrixOne 4.2.9 and later releases are the supported baseline. Report the
-actual server version; branch on it only for a demonstrated API difference. Older
-and development servers remain connectable and use the same baseline behavior,
-with native errors preserved. Do not add old-version compatibility profiles or
-silent fallbacks. Validate public behavior and failure paths against real release
-servers; offline tests or skipped online jobs do not certify compatibility.
-
 ## Review contract
 
-Cover every changed contract. Use one change/risk map to route deep analysis
-to applicable closures. Group mechanical changes and document exclusions that
-could affect the decision.
-
-Keep two execution modes distinct:
-
-| Mode | Responsibility |
-|---|---|
-| **Self/delivery review** | May fix in-scope code; must close blockers and ensure required evidence exists before push/PR update. |
-| **External PR review** | Review read-only by default. Verify and reuse qualifying author/CI evidence; run only missing or contradiction-resolving checks. Report the decision, but submit GitHub `APPROVE`/`REQUEST_CHANGES` only when the user authorized that external mutation. |
+- **Self-review** may fix in-scope code. Close blockers and obtain required
+  evidence before a push or PR update.
+- **External review** is read-only by default. Reuse valid evidence and
+  investigate gaps or contradictions. Submit a GitHub review only when
+  authorized.
 
 An explicit developer decision closes a subjective tradeoff when its assumptions
 and rationale are recorded. Do not repeatedly relitigate it without materially
@@ -44,9 +29,6 @@ name the added or duplicated responsibility, its concrete cost or failure mode,
 and the simpler viable ownership or mechanism. Preferences and micro-nits are
 non-blocking or omitted. Assign severity only after verification.
 
-Without a trigger in the change map, skip the upgrade reference, release
-lookup and report. Same-binary RPC needs no mixed-version check.
-
 ## Design quality and delivery scope
 
 - Trace user entry points to the current owner. Compare new state, validation,
@@ -55,23 +37,14 @@ lookup and report. Same-binary RPC needs no mixed-version check.
 - Check authority during failure and recovery when two paths coexist. Count
   steady-state and failure costs, including background work, compatibility
   branches and operator burden. Tie each material cost to a concrete benefit.
-- Type dispatch: a switch or `if` chain over (almost) all type ids outside
-  `pkg/container/types`/`pkg/container/vector` is a finding; route it through
-  the shared operation. So is any type, scale or constness branch inside a
-  per-row vector loop; it must be resolved once before the loop.
 - Check implementation, tests and docs independently. Count maintained
   responsibilities and distinct oracles. A line-count change helps locate work
   for review. It cannot establish improvement or bloat by itself.
-- Before delivery, exclude temporary files, raw logs/profiles/benchmark results,
-  per-run manifests, agent transcripts, review attestations and one-off proof
-  narratives. Retain maintained design docs, regression fixtures and reproduction
-  tools only where they have continuing value to the repository.
-
-Keep raw evidence outside tracked source. When reviewers need it, use CI
-artifacts, PR attachments or durable external links; do not require a raw-evidence
-commit to satisfy review. Keep the PR body concise: problem, resulting behavior,
-key validation/results and material limits. Link bulky details instead of pasting
-logs, repeated summaries or the experiment/review chronology.
+- Keep generated run reports, temporary files, raw logs, profiles,
+  transcripts and attestations out of commits. Retain maintained designs,
+  regression fixtures and useful reproduction tools. Link durable evidence
+  or CI artifacts from a concise PR description covering problem, behavior,
+  validation and limits.
 
 ## Resolve target and scope
 
@@ -90,54 +63,28 @@ committed range, staged/unstaged changes, and untracked files. Report freshness
 limits when the remote cannot be verified. A focus narrows presentation and
 deep tracing, not awareness of in-scope changes that can interact with it.
 
-## Resource map
-
-| Trigger | Read |
-|---|---|
-| Every non-trivial review: change map, R0-R3 routing, evidence reuse, efficient validation | [../mo-dev/references/validation-evidence.md](../mo-dev/references/validation-evidence.md) |
-| PR description review, PR/issue creation or body update; Mergify description/commit-message failure | [../mo-dev/references/github-delivery.md](../mo-dev/references/github-delivery.md) |
-| Credible shared-state/lifecycle/synchronization/timing failure mode | [../mo-dev/references/race-validation.md](../mo-dev/references/race-validation.md) |
-| Large/complex feature or major refactor; design review (RFC optional) | [../mo-dev/references/feature-design-review.md](../mo-dev/references/feature-design-review.md) |
-| Shared state, cancel/close, callbacks, retry/restart, pooling/reuse, async cleanup | [references/concurrency-lifecycle.md](references/concurrency-lifecycle.md) |
-| R2/R3 behavior change in concurrency, scheduling, caching, admission/budget or a read path; a bot review that keeps finding transition bugs | [references/executable-probes.md](references/executable-probes.md) |
-| Production behavior or changed/added/removed/merged/optimized UT/BVT | [../mo-dev/references/testing-contract.md](../mo-dev/references/testing-contract.md) |
-| Planner/explain/rewrite correctness or a credible overfit in product behavior | [../mo-dev/references/counterexample-testing.md](../mo-dev/references/counterexample-testing.md) |
-| Release cut or changes to cross-release IDs/overloads, catalog schema or migrations, persistent formats or their selection, released contracts (data, SQL, configuration, restore, external protocols), RPC framing or old-peer gates | [../mo-dev/references/upgrade-compatibility.md](../mo-dev/references/upgrade-compatibility.md) |
-| Index algorithm dispatch/plugin/registry/ISCP paths | [../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change](../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change) |
-
 ## Single-pass execution
 
-1. **Resolve and inventory.** Establish the exact scope and inspect the complete
-   changed range and delivery artifacts. In self-review, carry forward the map
-   and valid evidence. Reinspect changed and affected closures.
-2. **Route by risk.** Use the shared map for owners, consumers, affected risks
-   and required proof. Check an author's supplied map against the diff.
-3. **Run the design gate first.** Classify the complete feature/refactor or PR
-   series. Ordinary fixes/maintenance are exempt. When triggered, review the
-   exact approved design revision before implementation. Missing/unapproved or
-   failed design makes the decision `REQUEST_CHANGES` and short-circuits full
-   implementation polishing.
-4. **Trace applicable closures.** For each map row, follow edited code into the
-   first owner, all changed consumers/reverse arcs, and terminal success/failure
-   nodes. Apply the lenses below. R0/R1 does not pay R3 modeling cost; any small
-   R3 closure does.
-5. **Audit evidence.** Check selection, mode, revision, terminal status, and
-   relevant inputs. Reuse author/CI evidence that meets the shared rules.
-   In self mode, produce missing proof. In external mode, run checks needed
-   to fill a gap or resolve a concrete uncertainty. When the executable-probes
-   trigger applies, prove its findings by its proof rule.
-6. **Converge once.** Verify every candidate against source and full closure,
-   discard speculation, respect recorded decisions, then return one ranked
-   finding/fix-or-decision list and final decision. Do not request another broad
-   review pass.
-
-On follow-up, check open findings against the current head and re-review their
-affected closures. Record which issues are fixed, accepted, or still open.
-A reply or a green unrelated check does not establish closure.
-
-If an optional code-review workflow is available, it may help discover
-candidates from the same resolved range. Its output does not replace the change
-map, closure verification, evidence audit, or final severity calibration.
+1. Build or verify the author's [change map](../mo-dev/references/validation-evidence.md#1-build-one-change-map)
+   against the complete diff. Apply the [shared domain rules](../mo-dev/references/validation-evidence.md#applicable-guides)
+   directly, including for standalone review. Open only matching guides.
+2. Classify the complete feature or refactor, including split PRs. Ordinary
+   fixes and maintenance are exempt. A missing, failed or unapproved
+   required design blocks implementation review. Cite the exact trigger,
+   revision and decision.
+3. Trace each affected contract from its entry point to the owner and
+   consumers. Apply the lenses below at the [appropriate depth](../mo-dev/references/validation-evidence.md#2-assign-risk-per-closure-not-per-pr).
+   For shared state, cancellation, callbacks, retry, pooling, restart or
+   async cleanup, use [concurrency and lifecycle](references/concurrency-lifecycle.md).
+4. Verify the evidence for each claim. For R2/R3 behavior changes to
+   concurrency, scheduling, caching, admission, budgets or reads, or repeated
+   bot findings about transitions, apply the [probe proof rule](references/executable-probes.md).
+   An optional review workflow can suggest candidates on the same range.
+   Verify them against source.
+5. Report one ranked set of findings and a decision. On follow-up compare
+   old and new base and head, local changes and affected callers. Check
+   unresolved findings and missed paths. Reuse [valid evidence](../mo-dev/references/validation-evidence.md#4-reuse-evidence-by-semantic-validity).
+   Rebuild an unknown scope. Record fixed, accepted and open items.
 
 ## Review lenses
 
@@ -179,6 +126,7 @@ Trace only applicable arcs, but trace them to terminal nodes:
 |---|---|
 | persistence/format | follow the changed writer or reader to its consumer, including restore, upgrade or restart when the changed contract reaches it |
 | operator/pipeline | prepare -> call/send -> receive -> reset/cleanup -> error/cancel |
+| index/CDC | create and initialize -> sync -> query -> rebuild -> drop |
 | resource/state machine | create/admit -> transfer/transitions -> fail/retry -> close/reuse generation |
 | config/API/protocol | parse/default -> producer -> every consumer -> compatibility with persisted/external data (no in-cluster old-peer fallback) |
 | shared test fixture | create -> scenario admission -> cleanup after `FailNow` -> reset -> next scenario -> destroy |
@@ -196,12 +144,19 @@ no resource, wait, asynchronous generation, or growth dimension.
 
 ## Test and evidence gate
 
-Use the testing contract for fixture reuse, independent oracles, UT/BVT depth
-and teardown. Apply the shared evidence checks to suspected overfit, lost test
-coverage and performance claims. For a proposed optimization, check work and
-results at the real entry point as well as the claimed faster phase.
-For a change in the executable-probes trigger, prove each transition claim by the
-executable-probes proof rule; a finding needs no fix to be reported. Prove a fix by the same rule.
+Apply the [test determinism checks](../mo-dev/references/testing-contract.md#test-determinism)
+to affected cases alongside fixture reuse, UT/BVT coverage and teardown.
+Show how the change affects the assertion and which reachable execution
+rejects a valid result or accepts a regression. Report unrelated CI failures
+separately.
+
+For a named Go case, verify [the mode, result and freshness](../mo-dev/references/validation-evidence.md#go-test-execution).
+For [shared state](../mo-dev/references/testing-contract.md#test-isolation),
+verify that cleanup follows the last use, including parallel subtests.
+Check whether isolating the case removed the trigger.
+Check [static analysis scope](../mo-dev/references/validation-evidence.md#go-static-checks)
+when confirming SCA. Challenge suspected overfit and lost coverage.
+For performance claims, compare work and results at the real entry point.
 
 ## Convergence and decision
 
@@ -219,8 +174,3 @@ executable-probes proof rule; a finding needs no fix to be reported. Prove a fix
 Use the shared delivery record for the final decision and its evidence.
 In self mode, verify the final diff and generated artifacts. For PR
 publication, use the GitHub delivery reference for the template and readback.
-
-For index-plugin changes, additionally run the linked section-9 candidate
-searches and prove hook interfaces, registration/build tags, ISCP/CDC where
-applicable, CPU-runnable tests, and public-path behavior. Candidate greps are not
-standalone findings.
