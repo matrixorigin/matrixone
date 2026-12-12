@@ -239,6 +239,17 @@ id	v
 1	1
 2	1
 update t set v = id * 10;
+explain format=json insert into update_peer select id + 10, v from t union all select id + 20, v from t;
+EXPLAIN
+explain format=json insert into update_peer select id + 10, v from t union select id + 20, v from t;
+EXPLAIN
+explain format=json with src as (select id + 10 as id, v from t union all select id + 20, v from t) insert into update_peer select * from src;
+EXPLAIN
+explain format=json insert into update_peer select id + 10, v from t union all select id + 10, v from t;
+EXPLAIN
+select count(*) as cnt from update_peer;
+cnt
+0
 drop table update_peer;
 explain format=json delete from t where id = 1;
 EXPLAIN
