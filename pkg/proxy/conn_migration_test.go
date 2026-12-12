@@ -493,7 +493,7 @@ func TestQueryServiceMigrateToRejectsTemporaryTablesForPreV38Target(t *testing.T
 func TestRejectedSetMigration(t *testing.T) {
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
 	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
-		assert.Equal(t, []string{"set autocommit = 1"}, req.MigrateConnToRequest.SetVarStmts)
+		assert.Equal(t, []string{"set autocommit = 1", "set time_zone = '+01:00'"}, req.MigrateConnToRequest.SetVarStmts)
 		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{PrincipalVerified: true, Success: true}
 		return nil
 	}
@@ -508,6 +508,8 @@ func TestRejectedSetMigration(t *testing.T) {
 		require.Empty(t, cc.migration.setVarStmts)
 		cc.tun.trackServerResponse([]byte{7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0})
 		require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
+		trackSetForTest(t, cc, "set @skip=1, time_zone = '+01:00'")
+		cc.tun.trackServerResponse(makeOKPacket(8))
 		local, remote := net.Pipe()
 		defer remote.Close()
 		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}

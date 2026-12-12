@@ -257,7 +257,7 @@ func (b *msgBuf) flushBufDst() error {
 
 // sendTo sends the data in buffer to destination. handled is true when the
 // complete client command was consumed by the proxy event path instead.
-func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer) (handled bool, err error) {
+func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest bool) (handled bool, err error) {
 	l, err := b.preRecv()
 	if err != nil {
 		return false, err
@@ -293,7 +293,7 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer) (handled bool, err e
 	// add debug logs
 	b.debugLogs(b.buf[readPos:writePos], dataLeft)
 
-	if dataLeft == 0 && b.name == connClientName {
+	if singlePacketRequest && dataLeft == 0 && b.name == connClientName {
 		handled, err = b.consumeClient(ctx, b.buf[readPos:writePos])
 		if err != nil {
 			return false, err

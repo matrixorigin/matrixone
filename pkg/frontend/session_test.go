@@ -840,7 +840,11 @@ func TestSession_Migrate(t *testing.T) {
 					Value: plan2.MakePlan2StringConstExprWithType("ONLY_FULL_GROUP_BY"),
 				},
 			},
-			SetVarStmts: []string{"set sql_mode = 'ONLY_FULL_GROUP_BY'"},
+			SetVarStmts: []string{
+				"set sql_mode = 'ONLY_FULL_GROUP_BY'",
+				"set time_zone = '+01:00'",
+				`set optimizer_hints = 'a''b, ; "q"\\end'`,
+			},
 			PrepareStmts: []*query.PrepareStmt{
 				{Name: "p1", SQL: `select ?`},
 				{Name: "p2", SQL: `select ?`},
@@ -852,6 +856,12 @@ func TestSession_Migrate(t *testing.T) {
 		})
 		assert.NoError(t, err)
 		assert.Equal(t, "d1", s.GetDatabaseName())
+		zone, err := s.GetSessionSysVar("time_zone")
+		require.NoError(t, err)
+		require.Equal(t, "+01:00", zone)
+		hints, err := s.GetSessionSysVar("optimizer_hints")
+		require.NoError(t, err)
+		require.Equal(t, `a'b, ; "q"\end`, hints)
 		userVar, getErr := s.GetUserDefinedVar("ts0")
 		require.NoError(t, getErr)
 		require.Equal(t, "2026-08-07 04:20:01.123456", userVar.Value)

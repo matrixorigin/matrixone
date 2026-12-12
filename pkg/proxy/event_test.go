@@ -31,6 +31,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 func TestEventTypeDesc(t *testing.T) {
@@ -48,6 +50,19 @@ func TestMakeEvent(t *testing.T) {
 	e, r := makeEvent(nil, nil)
 	require.Nil(t, e)
 	require.False(t, r)
+
+	t.Run("only a complete initial packet can be an event", func(t *testing.T) {
+		query := makeSimplePacket("set autocommit=0")
+		for _, fragment := range [][]byte{query[:len(query)-1], append(query, ' ')} {
+			event, consumed := makeEvent(fragment, nil)
+			require.Nil(t, event)
+			require.False(t, consumed)
+		}
+		query[3] = 1
+		event, consumed := makeEvent(query, nil)
+		require.Nil(t, event)
+		require.False(t, consumed)
+	})
 
 	t.Run("kill query", func(t *testing.T) {
 		e, r = makeEvent(makeSimplePacket("kill quer8y 12"), nil)
@@ -130,12 +145,12 @@ func TestMakeEvent(t *testing.T) {
 		e, r = makeEvent(makeSimplePacket("set names 'utf8mb4' collate 'utf8mb4_bin'"), nil)
 		require.NotNil(t, e)
 		require.False(t, r)
-		require.Equal(t, "set names utf8mb4 collate utf8mb4_bin", e.(*setVarEvent).systemStmt)
+		require.Equal(t, "set names 'utf8mb4' collate 'utf8mb4_bin'", e.(*setVarEvent).systemStmt)
 
 		e, r = makeEvent(makeSimplePacket("set @@transaction_isolation = 'READ-COMMITTED'"), nil)
 		require.NotNil(t, e)
 		require.False(t, r)
-		require.Equal(t, "set @@transaction_isolation = READ-COMMITTED", e.(*setVarEvent).systemStmt)
+		require.Equal(t, "set @@transaction_isolation = 'READ-COMMITTED'", e.(*setVarEvent).systemStmt)
 
 		userOnly := "set @ts0 = (select updated_at from src limit 1)"
 		e, r = makeEvent(makeSimplePacket(userOnly), nil)
@@ -168,6 +183,31 @@ func TestMakeEvent(t *testing.T) {
 			require.False(t, r, sql)
 		}
 	})
+}
+
+func TestSystemSetJournalPreservesLiterals(t *testing.T) {
+	for _, tc := range []struct{ sql, variable, want string }{
+		{"set time_zone = '+01:00'", "time_zone", "+01:00"},
+		{"set @skip=1, optimizer_hints = 'a''b, ; \"q\"'", "optimizer_hints", "a'b, ; \"q\""},
+		{"set @skip=1, optimizer_hints = 'a\\\\b\\nend'", "optimizer_hints", "a\\b\nend"},
+		{"set optimizer_hints = ''", "optimizer_hints", ""},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			trackSetForTest(t, cc, tc.sql)
+			cc.tun.trackServerResponse(makeOKPacket(8))
+			require.Equal(t, []string{tc.sql}, cc.migration.setVarStmts)
+			require.Len(t, cc.migration.systemSetVarStmts, 1)
+			replayed, err := mysql.ParseOne(t.Context(), cc.migration.systemSetVarStmts[0], 1)
+			require.NoError(t, err)
+			defer replayed.Free()
+			assignments := replayed.(*tree.SetVar).Assignments
+			require.Len(t, assignments, 1)
+			require.Equal(t, tc.variable, assignments[0].Name)
+			require.IsType(t, &tree.NumVal{}, assignments[0].Value)
+			require.Equal(t, tc.want, assignments[0].Value.(*tree.NumVal).String())
+		})
+	}
 }
 
 func runEventTest(t *testing.T,

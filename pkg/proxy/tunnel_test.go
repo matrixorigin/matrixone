@@ -1860,6 +1860,11 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 			tun := &tunnel{}
 			tun.trackClientRequest(makeStmtCommandPacket(
 				frontend.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 'x'))
+			if isErrPacket(response) {
+				// Fence the silent upload so the ERR belongs to EXECUTE.
+				tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_PING)))
+				tun.trackServerResponse(makeOKPacket(8))
+			}
 			tun.trackClientRequest(makeStmtCommandPacket(frontend.COM_STMT_EXECUTE, 1))
 			require.True(t, tun.hasInFlightClientRequest())
 			tun.trackServerResponse(response)
@@ -1871,6 +1876,8 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		tun := &tunnel{}
 		tun.trackClientRequest(makeStmtCommandPacket(
 			frontend.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 'x'))
+		tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_PING)))
+		tun.trackServerResponse(makeOKPacket(8))
 		tun.trackClientRequest(makeStmtCommandPacket(frontend.COM_STMT_RESET, 1))
 		tun.trackServerResponse(makeErrPacket(8))
 		require.True(t, tun.hasUnsafeClientState())
@@ -2172,6 +2179,117 @@ func TestTunnelIdentityChangeDisablesCachePublication(t *testing.T) {
 	e.wait()
 	require.NoError(t, <-eventDone)
 	require.True(t, tun.hasCacheIdentityChanged())
+}
+
+func TestSplitQueryDoesNotJournalComment(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fragments int
+	}{{"continuation", 1}, {"sequence wrap", 256}} {
+		t.Run(tc.name, func(t *testing.T) {
+			tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
+			defer func() { require.NoError(t, tun.Close()) }()
+			cc := &clientConn{tun: tun}
+			first := makeSimplePacket("do 1 # ")
+			first[0], first[1], first[2] = 0xff, 0xff, 0xff
+			tail := makeSimplePacket("set autocommit=0")
+			tail[3] = byte(tc.fragments)
+			wire := tail
+			if tc.fragments == 1 {
+				// Both the padding and the embedded COM_QUERY byte are inside
+				// the comment of a single request split at MaxPayloadSize.
+				n := mysqlHeadLen + int(frontend.MaxPayloadSize)
+				wire = bytes.Repeat([]byte{' '}, n+len(tail))
+				copy(wire, first)
+				copy(wire[n:], tail)
+			} else {
+				// Feed just the tracking prefixes for the first 4 GiB.
+				tun.trackClientRequest(first)
+				for i := 1; i < tc.fragments; i++ {
+					tun.trackClientRequest([]byte{0xff, 0xff, 0xff, byte(i)})
+				}
+			}
+			var forwarded bytes.Buffer
+			forwarded.Grow(len(wire))
+			src := newMsgBuf(connClientName, bytes.NewReader(wire), 0, tun.reqC, nil, false, 1)
+			src.bufDst = bufio.NewWriter(&forwarded)
+			csp := tun.newPipe(pipeClientToServer, &MySQLConn{msgBuf: src}, &MySQLConn{})
+			done := make(chan error, 1)
+			go func() { done <- csp.kickoff(tun.ctx, &pipe{}, nil) }()
+			select {
+			case e := <-tun.reqC:
+				require.NoError(t, cc.HandleEvent(tun.ctx, e, nil))
+				require.ErrorIs(t, <-done, io.EOF)
+			case err := <-done:
+				require.ErrorIs(t, err, io.EOF)
+			}
+			require.True(t, bytes.Equal(wire, forwarded.Bytes()), "forward the entire request unchanged")
+			ok := makeOKPacket(8)
+			ok[3] = tail[3] + 1
+			tun.trackServerResponse(ok)
+			require.False(t, tun.hasUnsafeClientState())
+			require.Empty(t, cc.migration.setVarStmts)
+			require.Empty(t, cc.migration.systemSetVarStmts)
+			trackSetForTest(t, cc, "set autocommit=1")
+			tun.trackServerResponse(makeOKPacket(8))
+			require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
+		})
+	}
+}
+
+func TestAmbiguousSilentCommandErrorBlocksSetReplay(t *testing.T) {
+	for name, cmd := range map[string][]byte{
+		"close":     makeStmtCommandPacket(frontend.COM_STMT_CLOSE, 41),
+		"long data": makeStmtCommandPacket(frontend.COM_STMT_SEND_LONG_DATA, 41, 0, 0, 'a'),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			tun := cc.tun
+			tun.commitClientRequest(tun.trackClientRequest(cmd))
+			tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_PING)))
+			tun.trackServerResponse(makeErrPacket(8)) // late error from the silent command
+			require.True(t, tun.hasUntransferableClientState())
+			trackSetForTest(t, cc, "set names latin1")
+			tun.trackServerResponse(makeOKPacket(8))  // PING
+			tun.trackServerResponse(makeErrPacket(8)) // SET
+			require.Empty(t, cc.migration.setVarStmts)
+			require.Empty(t, cc.migration.systemSetVarStmts)
+			require.True(t, tun.hasUntransferableClientState())
+			require.True(t, tun.hasUnsafeClientState())
+		})
+		t.Run(name+" with pending SET", func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			tun := cc.tun
+			tun.commitClientRequest(tun.trackClientRequest(cmd))
+			trackSetForTest(t, cc, "set autocommit=0")
+			tun.trackServerResponse(makeErrPacket(8))
+			require.Nil(t, tun.requestBoundary.commitSet)
+			tun.trackServerResponse(makeOKPacket(8))
+			require.Empty(t, cc.migration.setVarStmts)
+			require.True(t, tun.hasUntransferableClientState())
+		})
+		t.Run(name+" before the next request", func(t *testing.T) {
+			tun := &tunnel{}
+			commit := tun.trackClientRequest(cmd)
+			tun.trackServerResponse(makeErrPacket(8))
+			tun.commitClientRequest(commit)
+			require.True(t, tun.hasUntransferableClientState())
+		})
+		t.Run(name+" after a successful fence", func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			tun := cc.tun
+			tun.commitClientRequest(tun.trackClientRequest(cmd))
+			tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_PING)))
+			tun.trackServerResponse(makeOKPacket(8))
+			trackSetForTest(t, cc, "set names latin1")
+			tun.trackServerResponse(makeErrPacket(8))
+			require.False(t, tun.hasUntransferableClientState())
+			require.Empty(t, cc.migration.setVarStmts)
+			trackSetForTest(t, cc, "set autocommit=1")
+			tun.trackServerResponse(makeOKPacket(8))
+			require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
+		})
+	}
 }
 
 func TestTunnelTransferAfterStmtLongDataIsClosed(t *testing.T) {

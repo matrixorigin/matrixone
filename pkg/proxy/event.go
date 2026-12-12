@@ -97,7 +97,8 @@ func sendRespContext(ctx context.Context, r []byte, c chan<- []byte) {
 // is true, means that the message has been consumed completely,
 // and do not need to send to dst anymore.
 func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
-	if len(msg) < preRecvLen {
+	payloadLen := mysqlPacketPayloadLength(msg)
+	if len(msg) < preRecvLen || msg[3] != 0 || len(msg) != mysqlHeadLen+payloadLen || payloadLen == int(frontend.MaxPayloadSize) {
 		return nil, false
 	}
 	if isCmdQuery(msg) {
@@ -184,15 +185,20 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar) IEvent {
 }
 
 func formatSystemSetVarStmt(assignments []*tree.VarAssignmentExpr) string {
+	// This projection is executable SQL. Display formatting drops quotes
+	// and can turn a literal into a different expression on the target.
+	format := func(node tree.NodeFormatter) string {
+		return tree.StringWithOpts(node, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithPreserveBinaryHexLiterals())
+	}
 	parts := make([]string, 0, len(assignments))
 	for _, assignment := range assignments {
 		if assignment.SetNames {
 			part := "names"
 			if assignment.Value != nil {
-				part += " " + tree.String(assignment.Value, dialect.MYSQL)
+				part += " " + format(assignment.Value)
 			}
 			if assignment.Reserved != nil {
-				part += " collate " + tree.String(assignment.Reserved, dialect.MYSQL)
+				part += " collate " + format(assignment.Reserved)
 			}
 			parts = append(parts, part)
 			continue
@@ -211,7 +217,7 @@ func formatSystemSetVarStmt(assignments []*tree.VarAssignmentExpr) string {
 				copy.Global = true
 			}
 		}
-		parts = append(parts, tree.String(&copy, dialect.MYSQL))
+		parts = append(parts, format(&copy))
 	}
 	if len(parts) == 0 {
 		return ""
