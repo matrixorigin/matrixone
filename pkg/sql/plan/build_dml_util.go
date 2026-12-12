@@ -3590,21 +3590,22 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 		}, bindCtx)
 
 		projectList := getProjectionByLastNode(builder, lastNodeId)
-
-		// A joined key is non-NULL exactly when the parent matched.
-		parentPos := int32(len(projectList))
-		parentType := parentTableDef.Cols[0].Typ
-		projectList = append(projectList, GetColExpr(parentType, 1, 0))
+		markPos := int32(len(projectList))
+		markType := plan.Type{Id: int32(types.T_bool)}
+		// A MARK join emits one existence flag per child row, even when
+		// several parent rows have the same referenced key.
 		lastNodeId = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_JOIN,
-			Children:    []int32{lastNodeId, rightId},
-			JoinType:    plan.Node_LEFT,
-			OnList:      joinConds,
-			ProjectList: projectList,
+			NodeType:          plan.Node_JOIN,
+			Children:          []int32{lastNodeId, rightId},
+			JoinType:          plan.Node_MARK,
+			MarkExistenceOnly: true,
+			OnList:            joinConds,
+			ProjectList:       append(projectList, GetColExpr(markType, -1, 0)),
+			SpillMem:          builder.joinSpillMem,
 		}, bindCtx)
 
-		valid, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull",
-			[]*Expr{GetColExpr(parentType, 0, parentPos)})
+		valid, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue",
+			[]*Expr{GetColExpr(markType, 0, markPos)})
 		if err != nil {
 			return -1, err
 		}
@@ -3633,7 +3634,7 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 			NodeType:    plan.Node_FILTER,
 			Children:    []int32{lastNodeId},
 			FilterList:  []*Expr{assert},
-			ProjectList: getProjectionByLastNode(builder, lastNodeId)[:parentPos],
+			ProjectList: projectList,
 		}, bindCtx)
 	}
 

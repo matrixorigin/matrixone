@@ -85,6 +85,15 @@ insert into keyless_child values(6,null,8) on duplicate key update id=values(id)
 insert into keyless_child values(7,null,7),(8,null,null) on duplicate key update id=values(id);
 select id, cast(pid as char) as pid_text, k from keyless_child order by id;
 
+-- Both legacy FK checks must emit two validation rows despite three parent matches per key.
+create table duplicate_parent(id int, seq int, primary key(id, seq));
+insert into duplicate_parent values(7,1),(7,2),(7,3);
+create table duplicate_child(id int, a int, b int, foreign key(a) references duplicate_parent(id), foreign key(b) references duplicate_parent(id));
+-- @regex("(?s)(?:-> +Join[^\n]*\n +Analyze:[^\n]*outputRows=2 [^\n]*\n +Join Type: MARK.*?){2}", true)
+explain analyze insert into duplicate_child values(1,7,7),(2,7,7) on duplicate key update id=values(id);
+insert into duplicate_child values(3,null,7),(4,7,8) on duplicate key update id=values(id);
+select id, a, b from duplicate_child order by id;
+
 -- Parent actions ignore old mixed-width rows and still act on a matching same-width child.
 create table reverse_p(id time(0) primary key);
 create table reverse_c(id int primary key, pid time(3), foreign key(pid) references reverse_p(id) on update cascade on delete cascade);
