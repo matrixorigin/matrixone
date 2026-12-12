@@ -177,6 +177,29 @@ func TestFanoutAwareRows(t *testing.T) {
 
 	builder = graphPlanBuilder(t, planpb.Node_ANTI, 450_000, 450_000)
 	require.Equal(t, builder.qry.Nodes[3].Stats.Outcnt, builder.fanoutAwareRows(3), "no fan-out, no change")
+
+	// A key counts as unique when its NDV exceeds 95% of the table's rows, as
+	// in join ordering. Just below that bound the key repeats and the fan-out
+	// estimate applies; just above it the join keeps Outcnt.
+	for _, tc := range []struct {
+		name   string
+		ndv    float64
+		raised bool
+	}{
+		{"just below the unique bound", 450_000 * 0.94, true},
+		{"just above the unique bound", 450_000 * 0.96, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := graphPlanBuilder(t, planpb.Node_ANTI, 450_000, tc.ndv)
+			ordinary, formula := builder.qry.Nodes[2].Stats.Outcnt, 450_000.0*450_000/tc.ndv
+			require.Less(t, ordinary, formula, "the formula alone would raise the estimate")
+			want := ordinary
+			if tc.raised {
+				want = formula
+			}
+			require.InDelta(t, want, builder.fanoutAwareRows(2), 1)
+		})
+	}
 }
 
 // Through the whole planner, on SF100 statistics: a LEFT join whose left input
