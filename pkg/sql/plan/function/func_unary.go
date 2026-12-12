@@ -9887,6 +9887,13 @@ func Reverse(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 }
 
 func reverse(str string) string {
+	if isASCIIString(str) {
+		reversed := []byte(str)
+		for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
+			reversed[i], reversed[j] = reversed[j], reversed[i]
+		}
+		return string(reversed)
+	}
 	runes := []rune(str)
 	for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
 		runes[i], runes[j] = runes[j], runes[i]

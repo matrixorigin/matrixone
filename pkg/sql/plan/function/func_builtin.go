@@ -2257,7 +2257,7 @@ func padResultByteLengthWithCharacterWidth(
 	if tgtLen < 0 || tgtLen > int64(^uint(0)>>1) || tgtLen > maxBytes {
 		return 0, true
 	}
-	srcRunes, padRunes := utf8.RuneCountInString(src), utf8.RuneCountInString(pad)
+	srcRunes, padRunes := stringRuneCount(src), stringRuneCount(pad)
 	target := int(tgtLen)
 	var bytes int64
 	switch {
@@ -2291,6 +2291,12 @@ func padResultByteLengthWithCharacterWidth(
 }
 
 func encodedRunePrefixBytes(value string, runes int) int64 {
+	if runes <= 0 {
+		return 0
+	}
+	if isASCIIString(value) {
+		return int64(min(runes, len(value)))
+	}
 	var bytes int64
 	for offset, seen := 0, 0; offset < len(value) && seen < runes; seen++ {
 		r, size := utf8.DecodeRuneInString(value[offset:])
@@ -2301,6 +2307,12 @@ func encodedRunePrefixBytes(value string, runes int) int64 {
 }
 
 func writeRunePrefix(dst []byte, value string, count int) int {
+	if count <= 0 {
+		return 0
+	}
+	if isASCIIString(value) {
+		return copy(dst, value[:min(count, len(value))])
+	}
 	written := 0
 	for offset, seen := 0, 0; offset < len(value) && seen < count; seen++ {
 		r, size := utf8.DecodeRuneInString(value[offset:])
@@ -2311,7 +2323,7 @@ func writeRunePrefix(dst []byte, value string, count int) int {
 }
 
 func writePadResult(dst []byte, src string, target int, pad string, left bool) {
-	srcRunes, padRunes := utf8.RuneCountInString(src), utf8.RuneCountInString(pad)
+	srcRunes, padRunes := stringRuneCount(src), stringRuneCount(pad)
 	if target < srcRunes {
 		writeRunePrefix(dst, src, target)
 		return

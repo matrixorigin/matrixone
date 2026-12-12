@@ -2829,75 +2829,24 @@ func buildValueScan(
 
 // if table have fk. then append join node & filter node
 // sink_scan -> join -> filter
-func appendForeignConstrantPlan(
+func appendForeignConstraintPlan(
 	builder *QueryBuilder,
 	bindCtx *BindContext,
 	tableDef *TableDef,
-	objRef *ObjectRef,
 	sourceStep int32,
 	isFkRecursionCall bool,
-	isUpdate bool,
 ) error {
 	enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
+	if err != nil || !enabled || isFkRecursionCall || len(tableDef.Fkeys) == 0 {
+		return err
+	}
+	lastNodeId := appendSinkScanNode(builder, bindCtx, sourceStep)
+	lastNodeId, err = appendJoinNodeForParentFkCheck(builder, bindCtx, tableDef, lastNodeId)
 	if err != nil {
 		return err
 	}
-
-	if enabled && !isFkRecursionCall && len(tableDef.Fkeys) > 0 {
-		lastNodeId := appendSinkScanNode(builder, bindCtx, sourceStep)
-
-		lastNodeId, err := appendJoinNodeForParentFkCheck(builder, bindCtx, objRef, tableDef, lastNodeId)
-		if err != nil {
-			return err
-		}
-
-		// if the all fk are fk self refer, the lastNodeId is -1.
-		// skip fk self refer here
-		if lastNodeId >= 0 {
-			lastNode := builder.qry.Nodes[lastNodeId]
-			beginIdx := len(lastNode.ProjectList) - len(tableDef.Fkeys)
-
-			// get filter exprs
-			rowIdTyp := types.T_Rowid.ToType()
-			filters := make([]*Expr, len(tableDef.Fkeys))
-			errExpr := makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails")
-			for i := range tableDef.Fkeys {
-				colExpr := &plan.Expr{
-					Typ: makePlan2Type(&rowIdTyp),
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							ColPos: int32(beginIdx + i),
-							// Name:   catalog.Row_ID,
-						},
-					},
-				}
-				nullCheckExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{colExpr})
-				if err != nil {
-					return err
-				}
-				// the typed assert reports ErrFKNoReferencedRow2 for both
-				// insert and update so the client receives MySQL errno 1452
-				// (ER_NO_REFERENCED_ROW_2) instead of an internal error
-				assertArgs := []*Expr{nullCheckExpr, errExpr,
-					makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert)}
-				filterExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", assertArgs)
-				if err != nil {
-					return err
-				}
-				filters[i] = filterExpr
-			}
-
-			// append filter node
-			filterNode := &Node{
-				NodeType:    plan.Node_FILTER,
-				Children:    []int32{lastNodeId},
-				FilterList:  filters,
-				ProjectList: getProjectionByLastNode(builder, lastNodeId),
-			}
-			lastNodeId = builder.appendNode(filterNode, bindCtx)
-
-			builder.appendStep(lastNodeId)
-		}
+	if lastNodeId >= 0 {
+		builder.appendStep(lastNodeId)
 	}
 	return nil
 }
