@@ -136,6 +136,14 @@ func TestValidateStarlarkRoutine(t *testing.T) {
 	defer cancel()
 	err := ValidateStarlarkRoutine(ctx, mustStarlarkBody(t, "", "while True:\n    pass"), 0)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// So does a jq program, which runs outside the interpreter's own checks.
+	jqCtx, jqCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer jqCancel()
+	start := time.Now()
+	err = ValidateStarlarkRoutine(jqCtx, mustStarlarkBody(t, "", "x = jq('last(range(1e18))', '')\ndef main(): return x"), 0)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 10*time.Second)
 }
 
 func runStarlarkUdfCase(t *testing.T, info, source string, args []FunctionTestInput, want FunctionTestResult) {
@@ -223,6 +231,33 @@ def main(a, b):
 	runStarlarkUdfCase(t, "handler error", `def main(a): return a // 0`,
 		[]FunctionTestInput{NewFunctionTestInput(i64, []int64{1}, nil)},
 		NewFunctionTestResult(i64, true, nil, nil))
+
+	runStarlarkUdfCase(t, "json module", `def main(s): return json.decode(s)["a"] + len(json.encode({"k": [1, 2]}))`,
+		[]FunctionTestInput{NewFunctionTestInput(vc, []string{`{"a": 1}`, `{"a": 40}`}, nil)},
+		NewFunctionTestResult(i64, false, []int64{12, 51}, nil))
+
+	runStarlarkUdfCase(t, "jq one value", `def main(s): return json.decode(jq(".a | . + 1", s))`,
+		[]FunctionTestInput{NewFunctionTestInput(vc, []string{`{"a": 1}`, `{"a": 18446744073709551616}`}, nil)},
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{2, 18446744073709551617}, nil))
+
+	runStarlarkUdfCase(t, "jq none, one or many values as JSON text", `def main(q, s): return jq(q, s)`,
+		[]FunctionTestInput{
+			NewFunctionTestInput(vc, []string{".[]", ".[]", ".[]", ".", "."}, nil),
+			NewFunctionTestInput(vc, []string{`[]`, `["x"]`, `[1, {"b": 2}]`, ``, `  `}, nil),
+		},
+		NewFunctionTestResult(types.T_text.ToType(), false, []string{"null", `"x"`, `[1,{"b":2}]`, "null", "null"}, nil))
+
+	runStarlarkUdfCase(t, "jq program error", `def main(s): return jq("error(.)", s)`,
+		[]FunctionTestInput{NewFunctionTestInput(vc, []string{`"boom"`}, nil)},
+		NewFunctionTestResult(types.T_text.ToType(), true, nil, nil))
+
+	runStarlarkUdfCase(t, "jq syntax error", `def main(s): return jq(".a +", s)`,
+		[]FunctionTestInput{NewFunctionTestInput(vc, []string{`{}`}, nil)},
+		NewFunctionTestResult(types.T_text.ToType(), true, nil, nil))
+
+	runStarlarkUdfCase(t, "jq data is one JSON value", `def main(s): return jq(".", s)`,
+		[]FunctionTestInput{NewFunctionTestInput(vc, []string{`1 2`}, nil)},
+		NewFunctionTestResult(types.T_text.ToType(), true, nil, nil))
 
 	runStarlarkUdfCase(t, "frozen globals", `
 seen = []

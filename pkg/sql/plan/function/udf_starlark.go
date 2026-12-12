@@ -15,11 +15,15 @@
 package function
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"math"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
+	"github.com/itchyny/gojq"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -28,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	starlarkjson "go.starlark.net/lib/json"
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 )
@@ -37,9 +42,10 @@ import (
 // the binder turns a call into StarlarkUdfFunctionName(body, ret, args...),
 // whose operator compiles the body once and calls the handler once per row.
 //
-// The handler sees only the Starlark universe: no SQL, no I/O, no clock. Module
-// globals are frozen after the body runs, so one row cannot change what the
-// next row sees.
+// The handler sees the Starlark universe plus json (encode, decode, indent)
+// and jq(query, json_text): no SQL, no I/O, no clock. Module globals are
+// frozen after the body runs, so one row cannot change what the next row
+// sees.
 
 // DefaultStarlarkHandler is the entry point used when CREATE FUNCTION has no
 // HANDLER clause.
@@ -171,14 +177,20 @@ type starlarkRoutine struct {
 	fn      starlark.Callable
 }
 
-func newStarlarkThread() *starlark.Thread {
+// starlarkCtxKey holds the query context in a thread, for builtins that run
+// outside the interpreter's own cancellation checks.
+const starlarkCtxKey = "mo.ctx"
+
+func newStarlarkThread(ctx context.Context) *starlark.Thread {
 	// Print is discarded: a per-row print would be an unbounded log.
-	return &starlark.Thread{Name: "starlark-udf", Print: func(*starlark.Thread, string) {}}
+	thread := &starlark.Thread{Name: "starlark-udf", Print: func(*starlark.Thread, string) {}}
+	thread.SetLocal(starlarkCtxKey, ctx)
+	return thread
 }
 
 // runStarlark runs f on a fresh thread that ctx cancels.
 func runStarlark[T any](ctx context.Context, f func(*starlark.Thread) (T, error)) (T, error) {
-	thread := newStarlarkThread()
+	thread := newStarlarkThread(ctx)
 	stop := context.AfterFunc(ctx, func() { thread.Cancel(context.Cause(ctx).Error()) })
 	defer stop()
 	return f(thread)
@@ -187,8 +199,12 @@ func runStarlark[T any](ctx context.Context, f func(*starlark.Thread) (T, error)
 // compileStarlarkRoutine runs the body's top level and returns its handler,
 // which must accept nargs positional arguments.
 func compileStarlarkRoutine(ctx context.Context, body StarlarkRoutineBody, nargs int) (*starlarkRoutine, error) {
+	predeclared := starlark.StringDict{
+		"json": starlarkjson.Module,
+		"jq":   newStarlarkJq().builtin(),
+	}
 	globals, err := runStarlark(ctx, func(thread *starlark.Thread) (starlark.StringDict, error) {
-		return starlark.ExecFileOptions(&starlarkUdfFileOptions, thread, "<starlark udf>", body.Source, nil)
+		return starlark.ExecFileOptions(&starlarkUdfFileOptions, thread, "<starlark udf>", body.Source, predeclared)
 	})
 	if err != nil {
 		return nil, starlarkError(ctx, body.Handler, err)
@@ -238,6 +254,97 @@ func ValidateStarlarkRoutine(ctx context.Context, raw string, nargs int) error {
 	}
 	_, err = compileStarlarkRoutine(ctx, body, nargs)
 	return err
+}
+
+// starlarkJq is the jq(query, json_text) builtin of one routine. It returns
+// the program's result as JSON text: its one value, null for none, an array
+// for more than one, as the starlark() built-in's jq does. Compiled programs
+// are kept per routine; the query context stops a running program.
+type starlarkJq struct {
+	mu    sync.Mutex
+	codes map[string]*gojq.Code
+}
+
+func newStarlarkJq() *starlarkJq {
+	return &starlarkJq{codes: make(map[string]*gojq.Code)}
+}
+
+func (j *starlarkJq) builtin() *starlark.Builtin {
+	return starlark.NewBuiltin("jq", j.call)
+}
+
+func (j *starlarkJq) compile(query string) (*gojq.Code, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if code, ok := j.codes[query]; ok {
+		return code, nil
+	}
+	parsed, err := gojq.Parse(query)
+	if err != nil {
+		return nil, err
+	}
+	code, err := gojq.Compile(parsed)
+	if err != nil {
+		return nil, err
+	}
+	if len(j.codes) >= jqMapSizeLimit {
+		clear(j.codes)
+	}
+	j.codes[query] = code
+	return code, nil
+}
+
+func (j *starlarkJq) call(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var query, data string
+	if err := starlark.UnpackPositionalArgs(fn.Name(), args, kwargs, 2, &query, &data); err != nil {
+		return nil, err
+	}
+	ctx, _ := thread.Local(starlarkCtxKey).(context.Context)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	code, err := j.compile(query)
+	if err != nil {
+		return nil, err
+	}
+	var input any
+	if strings.TrimSpace(data) != "" {
+		decoder := json.NewDecoder(bytes.NewReader([]byte(data)))
+		decoder.UseNumber()
+		if err := decoder.Decode(&input); err != nil {
+			return nil, err
+		}
+		var extra json.RawMessage
+		if err := decoder.Decode(&extra); err != io.EOF {
+			return nil, moerr.NewInvalidInputNoCtx("jq data has more than one JSON value")
+		}
+	}
+	var results []any
+	iter := code.RunWithContext(ctx, input)
+	for {
+		v, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if err, ok := v.(error); ok {
+			return nil, err
+		}
+		results = append(results, v)
+	}
+	var out any
+	switch len(results) {
+	case 0:
+	case 1:
+		out = results[0]
+	default:
+		out = results
+	}
+	var enc JqEncoder
+	enc.intialize(false, 0)
+	if err := enc.encode(out); err != nil {
+		return nil, err
+	}
+	return starlark.String(enc.bytes()), nil
 }
 
 func starlarkError(ctx context.Context, handler string, err error) error {

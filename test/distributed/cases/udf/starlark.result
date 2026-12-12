@@ -90,16 +90,32 @@ execute s1 using @a, @b;
 ➤ sl_add(?, ?)[4,32,0]  𝄀
 12
 deallocate prepare s1;
+create function sl_jq(doc varchar(200), q varchar(50)) returns text language starlark as 'def main(doc, q): return None if doc == None else jq(q, doc)';
+create function sl_total(doc varchar(200)) returns double language starlark as 'def main(doc):\n    d = json.decode(doc)\n    return d["price"] * d["qty"]';
+create function sl_keys(doc varchar(200)) returns varchar(100) language starlark as 'def main(doc): return ",".join(json.decode(jq("keys", doc)))';
+select sl_jq('{"a":[1,2,3]}', '.a | add'), sl_jq('{"a":[1,2]}', '.a[]'), sl_jq('{"a":[]}', '.a[]'), sl_jq(null, '.');
+➤ sl_jq({"a":[1,2,3]}, .a | add)[-1,16383,0]  ¦  sl_jq({"a":[1,2]}, .a[])[-1,16383,0]  ¦  sl_jq({"a":[]}, .a[])[-1,16383,0]  ¦  sl_jq(null, .)[-1,16383,0]  𝄀
+6  ¦  [1,2]  ¦  null  ¦  null
+select sl_total('{"price": 2.5, "qty": 4}'), sl_keys('{"b": 1, "a": 2}');
+➤ sl_total({"price": 2.5, "qty": 4})[8,53,31]  ¦  sl_keys({"b": 1, "a": 2})[12,65535,0]  𝄀
+10.0  ¦  a,b
+select sl_jq('{}', '.a +');
+invalid input: Starlark function main: Traceback (most recent call last):
+  <starlark udf>:1:53: in main
+Error in jq: unexpected EOF
 select name, language from mo_catalog.mo_user_defined_function where db = 'udf_starlark' order by name;
 ➤ name[12,100,0]  ¦  language[12,20,0]  𝄀
 sl_add  ¦  starlark  𝄀
 sl_div  ¦  starlark  𝄀
 sl_flag  ¦  starlark  𝄀
 sl_half  ¦  starlark  𝄀
+sl_jq  ¦  starlark  𝄀
+sl_keys  ¦  starlark  𝄀
 sl_none  ¦  starlark  𝄀
 sl_rep  ¦  starlark  𝄀
 sl_state  ¦  starlark  𝄀
 sl_str  ¦  starlark  𝄀
+sl_total  ¦  starlark  𝄀
 sl_tri  ¦  starlark  𝄀
 sl_u  ¦  starlark
 select count(*) from mo_catalog.mo_function_revisions r join mo_catalog.mo_user_defined_function f on r.function_id = f.function_id
