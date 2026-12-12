@@ -28,11 +28,8 @@ func graphPlanBuilder(t *testing.T, joinType planpb.Node_JoinType, rows, ndv flo
 		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache()}
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 	typ := planpb.Type{Id: int32(types.T_int64)}
-	table := &planpb.TableDef{TblId: 987654, Cols: []*planpb.ColDef{{Name: "a", Typ: typ}, {Name: "b", Typ: typ}}}
-	if ndv > 0 {
-		ctx.GetStatsCache().Set(table.TblId, &statsinfo.StatsInfo{
-			TableCnt: rows, AccurateObjectNumber: 1, NdvMap: map[string]float64{"a": ndv, "b": ndv}})
-	}
+	table := &planpb.TableDef{TblId: graphTableID, Cols: []*planpb.ColDef{{Name: "a", Typ: typ}, {Name: "b", Typ: typ}}}
+	setGraphNDV(builder, rows, ndv)
 	col := func(tag, pos int32) *planpb.Expr {
 		expr := GetColExpr(typ, tag, pos)
 		expr.GetCol().Name = table.Cols[pos].Name
@@ -58,10 +55,23 @@ func graphPlanBuilder(t *testing.T, joinType planpb.Node_JoinType, rows, ndv flo
 		{NodeId: 5, NodeType: planpb.Node_JOIN, JoinType: joinType, Children: []int32{3, 4},
 			OnList: []*planpb.Expr{bind("=", col(1, 0), col(3, 0)), bind("=", col(2, 1), col(3, 1))}},
 	}
+	recalcGraphPlan(builder)
+	return builder
+}
+
+const graphTableID = 987654
+
+func setGraphNDV(builder *QueryBuilder, rows, ndv float64) {
+	if ndv > 0 {
+		builder.compCtx.GetStatsCache().Set(graphTableID, &statsinfo.StatsInfo{
+			TableCnt: rows, AccurateObjectNumber: 1, NdvMap: map[string]float64{"a": ndv, "b": ndv}})
+	}
+}
+
+func recalcGraphPlan(builder *QueryBuilder) {
 	for _, id := range []int32{2, 3, 5} {
 		ReCalcNodeStats(id, builder, false, false, false)
 	}
-	return builder
 }
 
 func TestRightJoinBuildSideCountsFanout(t *testing.T) {
@@ -86,14 +96,59 @@ func TestRightJoinBuildSideCountsFanout(t *testing.T) {
 	}
 }
 
+// The planner decides the hash side again after the estimates change. Each
+// decision must follow the estimates of its own pass in both directions.
+func TestRightJoinBuildSideFollowsLatestEstimates(t *testing.T) {
+	for _, joinType := range []planpb.Node_JoinType{
+		planpb.Node_LEFT, planpb.Node_SEMI, planpb.Node_ANTI, planpb.Node_SINGLE,
+	} {
+		for _, tc := range []struct {
+			name                 string
+			firstNDV, secondNDV  float64
+			firstWant, finalWant bool
+		}{
+			{"right side becomes many to many", 450_000, 10_000, true, false},
+			{"right side becomes unique", 10_000, 450_000, false, true},
+		} {
+			t.Run(joinType.String()+"/"+tc.name, func(t *testing.T) {
+				builder := graphPlanBuilder(t, joinType, 450_000, tc.firstNDV)
+				builder.determineBuildAndProbeSide(5, false)
+				require.Equal(t, tc.firstWant, builder.qry.Nodes[5].IsRightJoin)
+
+				setGraphNDV(builder, 450_000, tc.secondNDV)
+				recalcGraphPlan(builder)
+				builder.determineBuildAndProbeSide(5, false)
+				require.Equal(t, tc.finalWant, builder.qry.Nodes[5].IsRightJoin)
+			})
+		}
+	}
+}
+
 func TestFanoutAwareRows(t *testing.T) {
 	builder := graphPlanBuilder(t, planpb.Node_ANTI, 450_000, 10_000)
 	require.Equal(t, 450_000.0, builder.fanoutAwareRows(0), "a scan keeps its estimate")
 	require.InDelta(t, 450_000.0*45, builder.fanoutAwareRows(2), 1)
 	require.InDelta(t, 450_000.0*45*0.9, builder.fanoutAwareRows(3), 1, "<> keeps most rows")
-	before := builder.qry.Nodes[2].Stats.Outcnt
-	builder.qry.Nodes[2].Limit = makePlan2Uint64ConstExprWithType(10)
-	require.Equal(t, before, builder.fanoutAwareRows(2), "LIMIT already bounds the estimate")
+	ordinary, fanout := builder.qry.Nodes[2].Stats.Outcnt, builder.fanoutAwareRows(2)
+	require.Less(t, ordinary, 1_000_000.0)
+	for _, tc := range []struct {
+		name  string
+		limit uint64
+		want  float64
+	}{
+		{"below the ordinary estimate", 10, 10},
+		{"between the two estimates", 1_000_000, 1_000_000},
+		{"above the fan-out estimate", 100_000_000, fanout},
+	} {
+		t.Run("LIMIT "+tc.name, func(t *testing.T) {
+			builder.qry.Nodes[2].Limit = makePlan2Uint64ConstExprWithType(tc.limit)
+			ReCalcNodeStats(2, builder, false, false, false)
+			require.Equal(t, min(ordinary, float64(tc.limit)), builder.qry.Nodes[2].Stats.Outcnt)
+			require.InDelta(t, tc.want, builder.fanoutAwareRows(2), 1)
+		})
+	}
+	builder.qry.Nodes[2].Limit = nil
+	ReCalcNodeStats(2, builder, false, false, false)
 
 	builder = graphPlanBuilder(t, planpb.Node_ANTI, 450_000, 450_000)
 	require.Equal(t, builder.qry.Nodes[3].Stats.Outcnt, builder.fanoutAwareRows(3), "no fan-out, no change")

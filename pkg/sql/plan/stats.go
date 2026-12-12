@@ -2558,12 +2558,20 @@ func resetHashMapStats(stats *plan.Stats) {
 // no larger than one. With both key NDVs known the textbook estimate
 // |L| * |R| / max(NDV(L), NDV(R)) applies. It never lowers Outcnt, so joins
 // with a unique side keep their estimate, and unknown statistics change nothing.
+// A literal LIMIT caps the raised estimate, as it caps Outcnt.
 func (builder *QueryBuilder) fanoutAwareRows(nodeID int32) float64 {
 	node := builder.qry.Nodes[nodeID]
-	rows := node.Stats.Outcnt
+	rows := builder.fanoutAwareRowsBeforeLimit(node)
 	if node.Limit != nil {
-		return rows
+		if limit, ok := literalUint64ForStats(node.Limit, builder); ok {
+			rows = min(rows, float64(limit))
+		}
 	}
+	return max(rows, node.Stats.Outcnt)
+}
+
+func (builder *QueryBuilder) fanoutAwareRowsBeforeLimit(node *plan.Node) float64 {
+	rows := node.Stats.Outcnt
 	switch node.NodeType {
 	case plan.Node_FILTER:
 		// Outcnt assumes that any residual filter keeps 5% of its input.
@@ -2728,10 +2736,12 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		leftBuildRows = max(leftBuildRows, builder.fanoutAwareRows(node.Children[0]))
 		rightBuildRows := builder.fanoutAwareRows(node.Children[1])
 		//right joins does not support non equal join for now
+		// The planner decides again after the estimates change, so the choice
+		// follows the current comparison and never keeps an earlier one.
 		if builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
-		} else if builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightBuildRows {
-			node.IsRightJoin = true
+		} else {
+			node.IsRightJoin = builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightBuildRows
 		}
 
 	case plan.Node_ASOF, plan.Node_ASOF_LEFT:
