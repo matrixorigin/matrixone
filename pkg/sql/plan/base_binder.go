@@ -8133,32 +8133,39 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 		}
 		return b.stringSourceHasDeclarationBoundary(node.ProjectList[0], scope, visiting)
 	}
-	if scalarScope == nil || scope != scalarScope {
-		if scope != nil && (scope.hasHaving || len(scope.groups) > 0 || len(scope.aggregates) > 0) {
-			return true
-		}
-		for current := node; current != nil; {
-			if current.Limit != nil || current.Offset != nil || current.RankOption != nil || isPreparedSetOperationNode(current.NodeType) {
-				return true
-			}
-			switch current.NodeType {
-			case plan.Node_AGG, plan.Node_WINDOW, plan.Node_DISTINCT, plan.Node_MATERIAL, plan.Node_VALUE_SCAN:
-				return true
-			case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_PARTITION:
-				if len(current.Children) != 1 {
-					break
-				}
-				child := current.Children[0]
-				if child >= 0 && int(child) < len(b.builder.ctxByNode) && b.builder.ctxByNode[child] == scope {
-					current = b.builder.qry.Nodes[child]
-					continue
-				}
-			}
-			break
-		}
+	if (scalarScope == nil || scope != scalarScope) && b.builder.queryBlockOwnsStringDeclaration(node, scope) {
+		return true
 	}
 	if int(pos) < len(node.ProjectList) && node.ProjectList[pos] != expr {
 		return b.stringSourceHasDeclarationBoundary(node.ProjectList[pos], scalarScope, visiting)
+	}
+	return false
+}
+
+// queryBlockOwnsStringDeclaration inspects relational boundaries within one
+// bound query block, before optimizations such as LIMIT pushdown.
+func (builder *QueryBuilder) queryBlockOwnsStringDeclaration(node *Node, scope *BindContext) bool {
+	if scope != nil && (scope.hasHaving || len(scope.groups) > 0 || len(scope.aggregates) > 0) {
+		return true
+	}
+	for current := node; current != nil; {
+		if current.Limit != nil || current.Offset != nil || current.RankOption != nil || isPreparedSetOperationNode(current.NodeType) {
+			return true
+		}
+		switch current.NodeType {
+		case plan.Node_AGG, plan.Node_WINDOW, plan.Node_DISTINCT, plan.Node_MATERIAL, plan.Node_VALUE_SCAN:
+			return true
+		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_PARTITION:
+			if len(current.Children) != 1 {
+				break
+			}
+			child := current.Children[0]
+			if child >= 0 && int(child) < len(builder.ctxByNode) && builder.ctxByNode[child] == scope {
+				current = builder.qry.Nodes[child]
+				continue
+			}
+		}
+		break
 	}
 	return false
 }

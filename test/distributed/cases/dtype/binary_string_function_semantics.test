@@ -10,6 +10,24 @@ drop database if exists binary_string_function_semantics;
 create database binary_string_function_semantics;
 use binary_string_function_semantics;
 
+-- CAST AS BINARY supplies a BLOB branch without changing the selected text's character semantics.
+create table coalesce_left (id int primary key, txt varchar(20), bin varbinary(20));
+insert into coalesce_left values (1, '中a', _binary'xy'), (2, null, X'E4B8AD61'), (3, null, null);
+select id, hex(left(coalesce(txt, cast(bin as binary)), 1)) as h, if(hex(left(coalesce(txt, cast(bin as binary)), 1)) <=> hex(case when txt is not null then left(txt, 1) else left(cast(bin as binary), 1) end), 1, 0) as same_as_case, charset(left(coalesce(txt, cast(bin as binary)), 1)) as cs, collation(left(coalesce(txt, cast(bin as binary)), 1)) as coll, field(left(coalesce(txt, cast(bin as binary)), 1), '中', X'E4') as pos from coalesce_left order by id;
+select id, hex(left(cast(coalesce(txt, cast(bin as binary)) as binary(4)), 1)) as h from coalesce_left order by id;
+select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) d order by id;
+
+-- Binary UPPER keeps its bytes while the outer consumers use the selected character domain.
+select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
+-- UPPER on a declared text value converts case. Binary LOWER and its aliases preserve it.
+select id, hex(right(lower(coalesce(upper(txt), cast(bin as binary))), 1)) as r, hex(substring(lcase(coalesce(upper(txt), cast(bin as binary))), 2, 1)) as s, hex(reverse(to_lower(coalesce(upper(txt), cast(bin as binary))))) as rev from coalesce_left order by id;
+-- A mergeable projection forwards the selected value's domain through UPPER.
+select id, hex(reverse(x)) as rev from (select id, upper(coalesce(txt, cast(bin as binary))) as x from coalesce_left) d order by id;
+-- A materialized projection exposes only the binary declaration.
+select id, hex(left(x, 1)) as h, hex(right(x, 1)) as r from (select id, lower(coalesce(upper(txt), cast(bin as binary))) as x from coalesce_left limit 3) d order by id;
+-- The length expression keeps its own binding even when it contains the same COALESCE.
+select id, hex(left(coalesce(txt, cast(bin as binary)), if(hex(upper(coalesce(txt, cast(bin as binary)))) = 'E4B8AD61', 2, 0))) as h from coalesce_left order by id;
+
 select length('你a'), char_length('你a'), length(X'e4bda061'), char_length(X'e4bda061'),
        ord('你a'), ord(X'e4bda061');
 select hex(left('你a', 1)), hex(left(X'e4bda061', 1)),
@@ -82,6 +100,24 @@ select id, char_length(x), hex(left(x, 1)), hex(reverse(x))
 from (select id, coalesce(txt, bin) x from domains limit 3) d order by id;
 select id, hex(left(coalesce(x, '你a'), 1)), hex(reverse(coalesce(x, '你a')))
 from (select id, coalesce(txt, bin) x from domains limit 3) d order by id;
+-- A single reference allows LIMIT pushdown and projection inlining.
+select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+-- LOWER forwards the projected value to another selector.
+select id, hex(left(coalesce(lower(x), invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+-- An intermediate projection can forward a materialized value through LOWER.
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d) e order by id;
+-- Without a materialization boundary the same projection can forward the text domain.
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d) e order by id;
+-- A later COALESCE arm can forward the materialized value through NULLIF.
+select id, hex(substring(coalesce(if(id = 2, '你a', null), z, invalid_bytes), 1, 1)) as h from (select id, invalid_bytes, nullif(ucase(x), X'00') as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d) e order by id;
+-- The declaration belongs to the block with LIMIT even if it selects an alias.
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, x as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id limit 3) e order by id;
+-- Multiple references keep the projection. A separate text arm remains character-aware.
+select id, hex(right(coalesce(if(id = 2, '你a', null), x, invalid_bytes), 2)) as r, hex(substring(coalesce(x, invalid_bytes), 1, 1)) as s, hex(reverse(coalesce(x, invalid_bytes))) as rev from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+-- Without LIMIT the selected text domain can reach the outer consumer.
+select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
+-- An explicit binary declaration has the same byte semantics after merging.
+select id, hex(left(coalesce(cast(x as binary(4)), invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
 -- Equal-rank binary columns own conditional declarations before another selector.
 select id, char_length(coalesce(if(id = 2, bin, txt), '')),
        hex(left(coalesce(if(id = 2, bin, txt), ''), 1)),

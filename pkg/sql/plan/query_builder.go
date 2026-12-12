@@ -15205,6 +15205,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	} else {
 		// Subquery
 		subCtx := builder.ctxByNode[nodeID]
+		if err := builder.preserveMaterializedBlobOutputs(node, subCtx); err != nil {
+			return err
+		}
 		tag := subCtx.rootTag()
 		headings := subCtx.headings
 		projects := subCtx.projects
