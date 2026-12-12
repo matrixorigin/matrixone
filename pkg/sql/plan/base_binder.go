@@ -10310,6 +10310,11 @@ func bindFuncExprImplByPlanExpr(
 			} else if returnType.Oid == types.T_timestamp {
 				returnType.Scale = 6
 			}
+		} else if len(args) == 0 && ctx.Value(tableDumpLegacyClockKey{}) != nil {
+			switch name {
+			case "current_timestamp", "now", "localtime", "localtimestamp":
+				returnType.Scale = 6
+			}
 		}
 
 	case "timestamp":

@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -442,4 +443,84 @@ func TestLegacyTimestampZeroAdmissionAndReplay(t *testing.T) {
 	require.Nil(t, replayed.Default.Expr)
 	require.Nil(t, replayed.OnUpdate)
 	require.False(t, replayed.Default.NullAbility)
+}
+
+// The expression bytes were read from mo_columns on the official Linux
+// v4.2.9 binary (6c05e42). The nullable column must not depend on the
+// historical implicit NOT NULL TIMESTAMP policy.
+func TestReleasedTimestampDefaultBindings(t *testing.T) {
+	for _, tc := range []struct{ name, sql, encoded string }{
+		{"ts_nullable", "current_timestamp()",
+			"0a580a0808351001200628063a4c0a142080808080d043420b636173745f73747269637412260a060835100128063a1c0a1a2080808080900b421163757272656e745f74696d657374616d70120c0a0808351001200628065a00121363757272656e745f74696d657374616d7028291801"},
+		{"ts_nested", "(cast(current_timestamp() as datetime(6)))",
+			"0a83010a0808351001200628063a770a142080808080d043420b636173745f73747269637412510a0808341001200628063a450a0d2080808080d00242046361737412260a060835100128063a1c0a1a2080808080900b421163757272656e745f74696d657374616d70120c0a0808341001200628065a00120c0a0808351001200628065a00122a28636173742863757272656e745f74696d657374616d702829206173206461746574696d6528362929291801"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			proc.GetSessionInfo().TimeZone = time.UTC
+			at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
+			proc.Base.UnixTime = at.UnixNano()
+			mock := NewMockOptimizer(false, proc)
+			mock.ctxt.SetContext(WithTableDumpSchemaReplay(mock.ctxt.GetContext(), nil))
+			stmt, err := mysql.ParseOne(t.Context(), "create table t (id int primary key, v timestamp(6) null default "+tc.sql+")", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
+			require.NoError(t, err)
+			current := built.GetDdl().GetCreateTable().GetTableDef()
+			catalog := proto.Clone(current).(*planpb.TableDef)
+			wire, err := hex.DecodeString(tc.encoded)
+			require.NoError(t, err)
+			catalog.Cols[1].Default = &planpb.Default{}
+			require.NoError(t, proto.Unmarshal(wire, catalog.Cols[1].Default))
+			require.True(t, catalog.Cols[1].Default.NullAbility)
+			for name, def := range map[string]*planpb.TableDef{"current": current, "catalog": catalog} {
+				expr, err := getDefaultExprForAssignment(t.Context(), def.Cols[1], "", proc, false)
+				require.NoError(t, err)
+				exec, err := colexec.NewExpressionExecutor(proc, expr)
+				require.NoError(t, err)
+				out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+				require.NoError(t, err)
+				want := at
+				if name == "current" {
+					want = want.Truncate(time.Second)
+				}
+				require.Equal(t, types.UnixNanoToTimestamp(want.UnixNano()), vector.GetFixedAtWithTypeCheck[types.Timestamp](out, 0))
+				exec.Free()
+			}
+			sensitive, err := AnalyzeTableDumpBindings(&mock.ctxt, catalog, catalog)
+			require.NoError(t, err)
+			require.True(t, sensitive, "new archives must keep the legacy binding")
+			showSQL, _, err := ConstructCreateTableSQL(nil, catalog, nil, true, nil)
+			require.NoError(t, err)
+			if tc.name == "ts_nested" {
+				require.Contains(t, strings.ToLower(showSQL), "cast(current_timestamp(6) as datetime(6))")
+			}
+			replayed, err := mysql.ParseOne(t.Context(), showSQL, 1)
+			require.NoError(t, err)
+			defer replayed.Free()
+			replayPlan, err := BuildPlan(&mock.ctxt, replayed, false, nil)
+			require.NoError(t, err)
+			replayColumn := replayPlan.GetDdl().GetCreateTable().GetTableDef().Cols[1]
+			replayedExpr, err := getDefaultExprForAssignment(t.Context(), replayColumn, "", proc, false)
+			require.NoError(t, err)
+			replayExec, err := colexec.NewExpressionExecutor(proc, replayedExpr)
+			require.NoError(t, err)
+			defer replayExec.Free()
+			replayValue, err := replayExec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			require.Equal(t, types.UnixNanoToTimestamp(at.UnixNano()), vector.GetFixedAtWithTypeCheck[types.Timestamp](replayValue, 0))
+			recovered, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(&mock.ctxt, current)
+			require.NoError(t, err)
+			require.NotNil(t, recovered)
+			expr, err := getDefaultExprForAssignment(t.Context(), recovered.Cols[1], "", proc, false)
+			require.NoError(t, err)
+			exec, err := colexec.NewExpressionExecutor(proc, expr)
+			require.NoError(t, err)
+			defer exec.Free()
+			out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			require.Equal(t, types.UnixNanoToTimestamp(at.UnixNano()), vector.GetFixedAtWithTypeCheck[types.Timestamp](out, 0))
+		})
+	}
 }

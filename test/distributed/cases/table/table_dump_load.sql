@@ -352,6 +352,22 @@ select id, payload, unix_timestamp(v) = 1704888001.457 as exact_time from timest
 set timestamp = 0;
 set explicit_defaults_for_timestamp = @dump_explicit_timestamp_defaults;
 
+-- Producer-qualified v1 replay recovers the archived default.
+drop stage if exists table_dump_release_clock_stage;
+create stage table_dump_release_clock_stage url = 'file://$resources/table_dump_timestamp_v429/';
+set timestamp = 1704888000.123456;
+load table restored_ts_nullable from 'stage://table_dump_release_clock_stage/ts_nullable' with release 'v4.2.9' checksum '45d56ee0875c5ef5bfde119df8849a7a42e09f7f3b84336b85314c4a32537786';
+insert into restored_ts_nullable(id) values (2);
+select id, microsecond(v) = if(id = 1, 176436, 123456) as exact_time from restored_ts_nullable order by id;
+load table restored_ts_nested from 'stage://table_dump_release_clock_stage/ts_nested' with release 'v4.2.9' checksum '1b9073c8541e9380f3612b29a75c5ce3753791f4da93b6f95b140ab964dc5b54';
+insert into restored_ts_nested(id) values (2);
+select id, microsecond(v) = if(id = 1, 705527, 123456) as exact_time from restored_ts_nested order by id;
+load table restored_ts_explicit from 'stage://table_dump_release_clock_stage/ts_explicit' with release 'v4.2.9' checksum 'be38d37fe4698bacd7dff601fb6e5e8e8a3a04803f94557ff7c57c5b4ca23692';
+insert into restored_ts_explicit(id) values (2);
+select id, microsecond(v) = if(id = 1, 233000, 123000) as exact_time from restored_ts_explicit order by id;
+set timestamp = 0;
+drop stage table_dump_release_clock_stage;
+
 drop database table_dump_load_bvt;
 remove files from stage if exists 'stage://table_dump_load_stage/full/*';
 remove files from stage if exists 'stage://table_dump_load_stage/full/objects/*';

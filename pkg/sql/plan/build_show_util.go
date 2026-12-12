@@ -348,7 +348,10 @@ func constructCreateTableSQLWithCommentFormat(
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
 				if renderPublicDefault && acceptsCurrentTimestampDefault(col.Typ) {
-					defaultSQL = formatTemporalDefaultForReplay(defaultSQL, col.Default.Expr, col.Typ)
+					defaultSQL, err = formatTemporalDefaultForReplay(defaultSQL, col.Default.Expr, col.Typ)
+					if err != nil {
+						return "", nil, err
+					}
 				}
 				if legacyDumpDefaults {
 					defaultSQL = formatTableDumpHashDefault(col.Default.OriginString, col.Default.Expr)
@@ -364,7 +367,7 @@ func constructCreateTableSQLWithCommentFormat(
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil {
 				onUpdateSQL := col.OnUpdate.OriginString
 				if renderPublicDefault && acceptsCurrentTimestampDefault(col.Typ) {
-					if fn := legacyNoArgCurrentTimestamp(col.OnUpdate.Expr); fn != nil {
+					if fn := legacyNoArgCurrentTimestamp(temporalDefaultSource(col.OnUpdate.Expr)); fn != nil {
 						onUpdateSQL = strings.ToUpper(fn.Func.ObjName) + "(6)"
 					} else if col.Typ.Id == int32(types.T_timestamp) && col.Typ.Scale > 0 {
 						onUpdateSQL = formatImplicitTimestampPrecision(onUpdateSQL, col.OnUpdate.Expr, col.Typ.Scale)
@@ -2158,16 +2161,16 @@ func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int3
 	return origin
 }
 
-func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Type) string {
-	if fn := legacyNoArgCurrentTimestamp(expr); fn != nil {
-		sql := strings.ToUpper(fn.Func.ObjName) + "(6)"
-		if typ.Scale != 6 || strings.HasPrefix(origin, "(") {
-			return "(" + sql + ")"
-		}
-		return sql
-	}
+func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Type) (string, error) {
 	if strings.HasPrefix(origin, "(") {
-		return origin
+		return formatNestedLegacyClockDefault(origin, expr)
+	}
+	if fn := legacyNoArgCurrentTimestamp(temporalDefaultSource(expr)); fn != nil {
+		sql := strings.ToUpper(fn.Func.ObjName) + "(6)"
+		if typ.Scale != 6 {
+			return "(" + sql + ")", nil
+		}
+		return sql, nil
 	}
 	if typ.Id == int32(types.T_timestamp) && typ.Scale > 0 {
 		origin = formatImplicitTimestampPrecision(origin, expr, typ.Scale)
@@ -2175,9 +2178,59 @@ func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Typ
 	// Use the existing expression DEFAULT syntax so the function keeps its
 	// stored precision and the normal assignment cast still owns rounding.
 	if scale, ok := currentTimestampDefaultFSP(temporalDefaultSource(expr).GetF()); ok && scale != typ.Scale {
-		return "(" + origin + ")"
+		return "(" + origin + ")", nil
 	}
-	return origin
+	return origin, nil
+}
+
+// Rewrite only authored no-argument clock calls whose bound nodes prove the
+// legacy precision. Keep explicit precision and the surrounding AST intact.
+func formatNestedLegacyClockDefault(origin string, expr *plan.Expr) (string, error) {
+	var legacy, current int
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		fn := node.GetF()
+		if _, ok := currentTimestampDefaultFSP(fn); ok && len(fn.Args) == 0 {
+			if legacyNoArgCurrentTimestamp(node) != nil {
+				legacy++
+			} else {
+				current++
+			}
+		}
+		return nil
+	})
+	if legacy == 0 {
+		return origin, nil
+	}
+	ctx := context.Background()
+	stmt, ast, _, err := parseTableDumpExpression(ctx, origin, "")
+	if err != nil {
+		return "", err
+	}
+	defer stmt.Free()
+	rewrite := &legacyClockReplayVisitor{}
+	if _, ok := ast.Accept(rewrite); !ok || current != 0 || rewrite.calls != legacy {
+		return "", moerr.NewInvalidInput(ctx, "cannot verify nested legacy timestamp default for replay")
+	}
+	return tree.StringWithOpts(ast, dialect.MYSQL, tree.WithSingleQuoteString()), nil
+}
+
+type legacyClockReplayVisitor struct {
+	calls int
+}
+
+func (v *legacyClockReplayVisitor) Enter(expr tree.Expr) (tree.Expr, bool) {
+	if fn, ok := expr.(*tree.FuncExpr); ok && len(fn.Exprs) == 0 {
+		switch numericAstFunctionName(fn) {
+		case "current_timestamp", "now", "localtime", "localtimestamp":
+			v.calls++
+			fn.Exprs = tree.Exprs{tree.NewNumVal(int64(6), "6", false, tree.P_int64)}
+		}
+	}
+	return expr, false
+}
+
+func (*legacyClockReplayVisitor) Exit(expr tree.Expr) (tree.Expr, bool) {
+	return expr, true
 }
 
 // Catalog origins use ordinary backslash escaping regardless of the reader's

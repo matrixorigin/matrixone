@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "ts_precision_34394",
+  "source_table": "ts_nested",
+  "create_sql": "create table ts_nested(id int primary key, v timestamp(6) null default (cast(current_timestamp() as datetime(6))))",
+  "schema_hash": "1d1fef544d16742d5e3744de629aeb6e4f939e57fed8632db742d7cbdf452cf1",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "ts_nested",
+      "schema_hash": "1d1fef544d16742d5e3744de629aeb6e4f939e57fed8632db742d7cbdf452cf1",
+      "objects": [
+        {
+          "name": "01a268de-cd32-77e4-922b-73a19f1d2927_00000",
+          "stats": "AaJo3s0yd+SSK3Ohnx0pJwAAMDFhMjY4ZGUtY2QzMi03N2U0LTkyMmItNzNhMTlmMWQyOTI3XzAwMDAwAXQBAABOAQAANwUAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FgIDAABlBwAAAg==",
+          "tombstone": false,
+          "size": 770,
+          "sha256": "f79904d4eae27d1e26e77df8afd0c487a12441bc50e6767ebf15ce9976715ea8",
+          "fixture_path": "objects/01a268de-cd32-77e4-922b-73a19f1d2927_00000"
+        }
+      ]
+    }
+  ]
+}

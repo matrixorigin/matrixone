@@ -1436,27 +1436,26 @@ func currentTimestampDefaultFSP(fn *plan.Function) (int32, bool) {
 	return 0, false
 }
 
-// legacyNoArgCurrentTimestamp recognizes a stored call from the producer
-// that bound an omitted precision as six. Current DDL records zero on the
-// function node, even when an outer assignment cast has a higher scale.
+// A stored no-argument clock with a six-digit result type came from the
+// legacy binder. A current no-argument node has scale zero even inside a cast.
 func legacyNoArgCurrentTimestamp(expr *plan.Expr) *plan.Function {
-	source := temporalDefaultSource(expr)
-	if source == nil || source.Typ.Id != int32(types.T_timestamp) || source.Typ.Scale != 6 {
+	if expr == nil || expr.Typ.Id != int32(types.T_timestamp) || expr.Typ.Scale != 6 {
 		return nil
 	}
-	fn := source.GetF()
+	fn := expr.GetF()
 	if scale, ok := currentTimestampDefaultFSP(fn); ok && scale == 0 && len(fn.Args) == 0 {
 		return fn
 	}
 	return nil
 }
 
-func restoreStoredTemporalPrecision(expr *plan.Expr, typ plan.Type) {
-	if acceptsCurrentTimestampDefault(typ) {
-		if fn := legacyNoArgCurrentTimestamp(expr); fn != nil {
+func restoreStoredTemporalPrecision(expr *plan.Expr) {
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		if fn := legacyNoArgCurrentTimestamp(node); fn != nil {
 			fn.Args = []*plan.Expr{makePlan2Int64ConstExprWithType(6)}
 		}
-	}
+		return nil
+	})
 }
 
 // Admission must precede catalog publication: older VALUE_SCAN consumers cannot
@@ -3326,7 +3325,7 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef, ownerDb string) (*Expr,
 		}, nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
-	restoreStoredTemporalPrecision(newDefExpr, d.Typ)
+	restoreStoredTemporalPrecision(newDefExpr)
 	err := replaceFuncId(ctx, newDefExpr)
 	if err != nil {
 		return newDefExpr, err
