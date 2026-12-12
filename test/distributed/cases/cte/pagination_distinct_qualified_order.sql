@@ -40,4 +40,19 @@ with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct pa
 -- An ORDER scalar's local column retains precedence over a projected source key.
 with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct page_rows.a as shown,page_rows.b as a from cte_page_distinct_order.page_rows) order by (select a*k from n)-(select a from (select 7 as a) local_n) desc,shown asc limit 2) limit 1) select shown from q;
 
+-- The qualified leaf is a control when every USING key matches.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct a as shown,x.a as source_a,x.b as a from cte_page_distinct_order.page_rows x full outer join (select distinct a from cte_page_distinct_order.page_rows) y using (a)) order by (select x.a*k from n) desc,shown asc limit 2) limit 1) select shown from q;
+
+-- A merged USING key keeps its identity when an output alias shadows it.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct a as shown,x.a as source_a,x.b as a from cte_page_distinct_order.page_rows x full outer join (select distinct a from cte_page_distinct_order.page_rows) y using (a)) order by (select a*k from n) desc,shown asc limit 2) limit 1) select shown from q;
+
+-- The ORDER scalar still binds an input from its own local relation.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct a as shown,x.a as source_a,x.b as a from cte_page_distinct_order.page_rows x full outer join (select distinct a from cte_page_distinct_order.page_rows) y using (a)) order by (select a*k from n)*(select case when a=7 then 1 else -1 end from (select 7 as a) local_n) desc,shown asc limit 2) limit 1) select shown from q;
+
+-- A right-only row needs the merged value because the left arm is NULL.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct a as shown,x.a as source_a,x.b as a from cte_page_distinct_order.page_rows x full outer join (select distinct b as a from cte_page_distinct_order.page_rows) y using (a)) order by (select a*k from n) desc,shown asc limit 2) limit 1) select shown from q;
+
+-- The unprojected merged key cannot reuse either a leaf or the colliding label.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct x.a as shown,x.b as a from cte_page_distinct_order.page_rows x full outer join (select distinct a from cte_page_distinct_order.page_rows) y using (a)) order by (select a*k from n) desc,shown asc limit 2) limit 1) select shown from q;
+
 drop database cte_page_distinct_order;

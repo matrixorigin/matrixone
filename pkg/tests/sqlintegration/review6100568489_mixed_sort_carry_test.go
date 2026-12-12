@@ -1698,6 +1698,23 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 					require.ErrorContains(t, err, "Unknown column")
 				})
 
+				t.Run("distinct_merged_using_order_scalar_source", func(t *testing.T) {
+					exec("create table page_distinct(a int,b int)")
+					defer exec("drop table page_distinct")
+					exec("insert into page_distinct values(1,2),(1,3),(2,1)")
+					const page = "with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct %s from %s) order by %s desc,shown asc limit 2) limit 1) select shown from q"
+					const projection = "a as shown,x.a as source_a,x.b as a"
+					const joined = "r6254_db.page_distinct x full outer join (select distinct a from r6254_db.page_distinct) y using (a)"
+					const bare = "(select a*k from n)"
+					query(t, fmt.Sprintf(page, projection, joined, "(select x.a*k from n)"), []string{"shown"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, projection, joined, bare), []string{"shown"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, projection, joined, bare+"-(select a from (select 7 as a) local_n)"), []string{"shown"}, [][]int{{2}})
+					const withRightOnly = "r6254_db.page_distinct x full outer join (select distinct b as a from r6254_db.page_distinct) y using (a)"
+					query(t, fmt.Sprintf(page, projection, withRightOnly, bare), []string{"shown"}, [][]int{{3}})
+					_, err := conn.ExecContext(ctx, fmt.Sprintf(page, "x.a as shown,x.b as a", joined, bare))
+					require.ErrorContains(t, err, "Unknown column 'a' in 'order clause'")
+				})
+
 				// A compound sort may carry a hidden nonprojected input.
 				// Likewise a projection alias named b must not replace the
 				// database-qualified physical b used by ORDER BY.

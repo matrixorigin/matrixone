@@ -10187,7 +10187,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		return
 	}
 	if expandedSelectClause != nil {
-		ctx.recordPaginationProjectedCarries(expandedSelectClause.PaginationCarryProbes)
+		ctx.recordPaginationProjectedCarries(expandedSelectClause.PaginationCarryProbes, selectList)
 	}
 	var viewRawProjects []*plan.Expr
 	if ctx.restoreViewMySQLSpecialTypes && astOrderBy != nil && !ctx.isDistinct &&

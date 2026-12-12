@@ -620,7 +620,7 @@ func (bc *BindContext) paginationCarryGroupKey(binding *Binding, pos int32, ref 
 // Record only an already bound visible source column. Use relation tags
 // and ordinals, not SQL spelling, so a same-named alias or another database
 // cannot substitute for the requested input or widen the DISTINCT keys.
-func (bc *BindContext) recordPaginationProjectedCarries(probes []tree.PaginationCarryProbe) {
+func (bc *BindContext) recordPaginationProjectedCarries(probes []tree.PaginationCarryProbe, selectList tree.SelectExprs) {
 	for _, p := range probes {
 		if !p.ProjectedOnly {
 			continue
@@ -637,8 +637,8 @@ func (bc *BindContext) recordPaginationProjectedCarries(probes []tree.Pagination
 				bc.paginationProjectedCarry[key] = paginationCarryBinding{ambiguous: true, projectedOnly: true}
 				continue
 			}
-			// A merged outer USING column is not a single source slot.
-			if len(bc.outerUsingCols[p.Column]) >= 2 {
+			if arms := bc.outerUsingCols[p.Column]; len(arms) >= 2 {
+				bc.paginationProjectedCarry[key] = bc.paginationMergedUsingProject(selectList, p.Column, arms)
 				continue
 			}
 		} else {
@@ -679,6 +679,40 @@ func (bc *BindContext) recordPaginationProjectedCarries(probes []tree.Pagination
 			}
 		}
 	}
+}
+
+// A merged USING key is the ordered COALESCE of its contributing columns.
+// Match the qualified projection's arms by binding and ordinal. A lone arm
+// or an output with the same name can have a different value.
+func (bc *BindContext) paginationMergedUsingProject(selectList tree.SelectExprs, column string, arms []string) paginationCarryBinding {
+	for i, field := range selectList {
+		call, ok := unwrapParenExpr(field.Expr).(*tree.FuncExpr)
+		if !ok || call.Type != tree.FUNC_TYPE_DEFAULT || call.WindowSpec != nil || len(call.OrderBy) != 0 || len(call.Exprs) != len(arms) {
+			continue
+		}
+		name, ok := call.Func.FunctionReference.(*tree.UnresolvedName)
+		if !ok || name.NumParts != 1 || name.ColName() != "coalesce" {
+			continue
+		}
+		matches := true
+		for j, arg := range call.Exprs {
+			ref, ok := unwrapParenExpr(arg).(*tree.UnresolvedName)
+			if !ok || ref.NumParts < 2 {
+				matches = false
+				break
+			}
+			source, pos, resolved := resolveColumnIdentity(bc, ref)
+			arm := bc.bindingByTable[arms[j]]
+			if !resolved || arm == nil || source.tag != arm.tag || pos != arm.FindColumn(column) {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			return paginationCarryBinding{pos: int32(i), projectedOnly: true}
+		}
+	}
+	return paginationCarryBinding{unprojected: true, projectedOnly: true}
 }
 
 // Read the subject probe result by its unique internal heading. Exactly
