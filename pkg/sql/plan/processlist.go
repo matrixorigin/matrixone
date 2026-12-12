@@ -24,10 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-func (builder *QueryBuilder) buildProcesslist(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) (int32, error) {
-	if len(tbl.Func.Exprs) > 0 {
-		return 0, moerr.NewInvalidArg(builder.GetContext(), "processlist function has invalid input args length", len(tbl.Func.Exprs))
-	}
+func processlistColDefs() []*plan.ColDef {
 	sessionsColDefs := make([]*plan.ColDef, len(status.SessionField_name))
 
 	for i := range status.SessionField_name {
@@ -43,6 +40,13 @@ func (builder *QueryBuilder) buildProcesslist(tbl *tree.TableFunction, ctx *Bind
 			Typ:  makePlan2Type(&typ),
 		}
 	}
+	return sessionsColDefs
+}
+
+func (builder *QueryBuilder) buildProcesslist(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) (int32, error) {
+	if len(tbl.Func.Exprs) > 0 {
+		return 0, moerr.NewInvalidArg(builder.GetContext(), "processlist function has invalid input args length", len(tbl.Func.Exprs))
+	}
 	node := &plan.Node{
 		NodeType: plan.Node_FUNCTION_SCAN,
 		Stats:    &plan.Stats{},
@@ -51,7 +55,7 @@ func (builder *QueryBuilder) buildProcesslist(tbl *tree.TableFunction, ctx *Bind
 			TblFunc: &plan.TableFunction{
 				Name: "processlist",
 			},
-			Cols: sessionsColDefs,
+			Cols: processlistColDefs(),
 		},
 		BindingTags:     []int32{builder.genNewBindTag()},
 		Children:        children,

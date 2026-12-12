@@ -1267,6 +1267,16 @@ func buildDefaultExprWithColumnsForceDomain(
 	}
 
 	if defaultFunc := planExpr.GetF(); defaultFunc != nil {
+		// Enforce the declared precision at DDL authoring. Archive CREATE
+		// reconstructs historical origins (including the no-arg spelling of
+		// implicit defaults) and verifies the schema and bindings separately.
+		_, archiveReplay := TableDumpSchemaReplay(bindCtx)
+		if purpose == defaultExprForDDL && !archiveReplay && !isExpressionDefault &&
+			acceptsCurrentTimestampDefault(typ) {
+			if scale, ok := currentTimestampDefaultFSP(defaultFunc); ok && scale != typ.Scale {
+				return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
+			}
+		}
 		if int(typ.Id) != int(types.T_uuid) && defaultFunc.Func.ObjName == "uuid" && !isExpressionDefault {
 			return nil, moerr.NewInvalidInputf(bindCtx, "invalid default value for column '%s'", colNameOrigin)
 		}
@@ -1403,6 +1413,49 @@ func buildDefaultExprWithColumnsForceDomain(
 		Expr:         newExpr,
 		OriginString: originString,
 	}, nil
+}
+
+func acceptsCurrentTimestampDefault(typ plan.Type) bool {
+	// typeswitch:partial Only TIMESTAMP and DATETIME accept CURRENT_TIMESTAMP as a bare default clause.
+	return typ.Id == int32(types.T_timestamp) || typ.Id == int32(types.T_datetime)
+}
+
+func currentTimestampDefaultFSP(fn *plan.Function) (int32, bool) {
+	if fn.GetFunc() == nil {
+		return 0, false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	if id == function.CURRENT_TIMESTAMP || id == function.LOCALTIME {
+		switch len(fn.Args) {
+		case 0:
+			return 0, true
+		case 1:
+			return temporalFunctionFSPFromPlanExpr(fn.Args[0])
+		}
+	}
+	return 0, false
+}
+
+// A stored no-argument clock with a six-digit result type came from the
+// legacy binder. A current no-argument node has scale zero even inside a cast.
+func legacyNoArgCurrentTimestamp(expr *plan.Expr) *plan.Function {
+	if expr == nil || expr.Typ.Id != int32(types.T_timestamp) || expr.Typ.Scale != 6 {
+		return nil
+	}
+	fn := expr.GetF()
+	if scale, ok := currentTimestampDefaultFSP(fn); ok && scale == 0 && len(fn.Args) == 0 {
+		return fn
+	}
+	return nil
+}
+
+func restoreStoredTemporalPrecision(expr *plan.Expr) {
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		if fn := legacyNoArgCurrentTimestamp(node); fn != nil {
+			fn.Args = []*plan.Expr{makePlan2Int64ConstExprWithType(6)}
+		}
+		return nil
+	})
 }
 
 // Admission must precede catalog publication: older VALUE_SCAN consumers cannot
@@ -3272,6 +3325,7 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef, ownerDb string) (*Expr,
 		}, nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
+	restoreStoredTemporalPrecision(newDefExpr)
 	err := replaceFuncId(ctx, newDefExpr)
 	if err != nil {
 		return newDefExpr, err

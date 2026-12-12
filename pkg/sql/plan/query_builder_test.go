@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -9950,4 +9951,143 @@ func TestGroupingSetOutputNullability(t *testing.T) {
 			require.NotContains(t, expr.String(), "grouping", "ordinary GROUP BY gains no normalization")
 		}
 	}
+}
+
+func TestCTEDeclarationBareStarJoinHeadings(t *testing.T) {
+	const left = "(select 1 as a,2 as b) l"
+	const right = "(select 1 as j,3 as c) r"
+	cases := []struct {
+		name, body string
+		want       []string
+	}{
+		{"ordinary", "select * from " + left + " join " + right + " on l.a=r.j", []string{"a", "b", "j", "c"}},
+		{"right_mixed", "select 7 as first,*,5 as last from " + left + " right join " + right + " on l.a=r.j", []string{"first", "a", "b", "j", "c", "last"}},
+		{"comma_order", "select * from " + left + "," + right, []string{"a", "b", "j", "c"}},
+		{"duplicate_headings", "select * from " + left + " join (select 1 as j,9 as b) r on l.a=r.j", []string{"a", "b", "j", "b"}},
+		{"using_declines", "select * from " + left + " join (select 1 as a,3 as c) r using(a)", nil},
+		{"natural_declines", "select * from " + left + " natural join (select 1 as a,3 as c) r", nil},
+		{"unproved_late_leaf", "select 7 as first,* from " + left + " join physical r on l.a=r.j", nil},
+		{"qualified_left", "select l.* from " + left + " join " + right + " on l.a=r.j", []string{"a", "b"}},
+		{"qualified_right_mixed", "select 7 as first,r.*,5 as last from " + left + " join " + right + " on l.a=r.j", []string{"first", "j", "c", "last"}},
+		{"qualified_reverse", "select r.*,7 as middle,l.* from " + left + " join " + right + " on l.a=r.j", []string{"j", "c", "middle", "a", "b"}},
+		{"qualified_other_leaf_unknown", "select l.* from " + left + " join physical r on l.a=r.j", []string{"a", "b"}},
+		{"qualified_using_own_columns", "select l.* from " + left + " join (select 1 as a,3 as c) r using(a)", []string{"a", "b"}},
+		{"unknown_qualifier", "select missing.* from " + left + " join " + right + " on l.a=r.j", nil},
+		{"qualified_duplicate_owner", "select l.* from " + left + " join (select 1 as j,3 as c) l on l.a=l.j", nil},
+	}
+	builder := &QueryBuilder{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "with x as ("+tc.body+") select * from x", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.Equal(t, tc.want, builder.cteDeclarationOutputNames(&CTERef{ast: stmt.(*tree.Select).With.CTEs[0]}, nil))
+		})
+	}
+}
+
+type cteHeadingCatalogProbe struct {
+	CompilerContext
+	database, name string
+	snapshot       *Snapshot
+	calls          int
+	table          *TableDef
+}
+
+func (c *cteHeadingCatalogProbe) Resolve(db, table string, snapshot *Snapshot, borrow *TableResolution) (*ObjectRef, *TableDef, error) {
+	c.calls++
+	c.database, c.name, c.snapshot = db, table, snapshot
+	if table != "paging_physical" {
+		return nil, nil, nil
+	}
+	return &ObjectRef{SchemaName: db, ObjName: table}, c.table, nil
+}
+
+func TestCTEDeclarationStarUsesDeclarationScope(t *testing.T) {
+	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	probe := &cteHeadingCatalogProbe{CompilerContext: mock, table: &plan.TableDef{
+		Name: "paging_physical",
+		Cols: []*plan.ColDef{
+			{Name: "a", Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: "b", Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: "hidden", Hidden: true, Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: catalog.ExternalErrorMessage, ColId: catalog.ExternalErrorMessageColId, Typ: plan.Type{Id: int32(types.T_varchar)}},
+		},
+	}}
+	builder := NewQueryBuilder(plan.Query_SELECT, probe, false, true)
+	declSnapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 100}}
+	useSnapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 200}}
+	override := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 42}}
+	cases := []struct {
+		name, sql string
+		want      []string
+		lookups   int
+		db        string
+		override  bool
+	}{
+		{"physical", "with x as (select l.* from paging_physical l join (select 1 as j) r on l.a=r.j) select * from x", []string{"a", "b"}, 1, "declaration_db", false},
+		{"qualified_bypass", "with paging_physical as (select 7 as c), x as (select l.* from explicit_db.paging_physical l) select * from x", []string{"a", "b"}, 1, "explicit_db", false},
+		{"snapshot_override", "with x as (select * from paging_physical) select * from x", []string{"a", "b"}, 1, "declaration_db", true},
+		{"earlier_cte", "with paging_physical as (select 7 as c), x as (select l.* from paging_physical l) select * from x", []string{"c"}, 0, "", false},
+		{"nested_cte", "with paging_physical as (select 7 as c), x as (with paging_physical as (select 9 as d) select * from paging_physical) select * from x", []string{"d"}, 0, "", false},
+		{"later_cte_masked", "with x as (select * from paging_physical), paging_physical as (select 7 as c) select * from x", []string{"a", "b"}, 1, "declaration_db", false},
+		{"unresolved_earlier_cte", "with paging_physical as (select * from unknown_source), x as (select * from paging_physical) select * from x", nil, 1, "declaration_db", false},
+		{"recursive_guard", "with recursive x as (select * from x) select * from x", nil, 0, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decl := NewBindContext(builder, nil)
+			decl.defaultDatabase, decl.snapshot = "declaration_db", declSnapshot
+			use := NewBindContext(builder, nil)
+			use.defaultDatabase, use.snapshot = "caller_db", useSnapshot
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.NoError(t, builder.preprocessCte(stmt.(*tree.Select), decl))
+			ref := decl.findCTE("x")
+			require.NotNil(t, ref)
+			wantSnapshot := useSnapshot
+			if tc.override {
+				ref.snapshot = override
+				wantSnapshot = override
+			}
+			probe.calls = 0
+			require.Equal(t, tc.want, builder.cteDeclarationOutputNames(ref, use))
+			require.Equal(t, tc.lookups, probe.calls)
+			if tc.lookups > 0 {
+				require.Equal(t, tc.db, probe.database)
+				require.Same(t, wantSnapshot, probe.snapshot)
+				if tc.name == "unresolved_earlier_cte" {
+					require.Equal(t, "unknown_source", probe.name)
+				}
+			}
+			require.Equal(t, "caller_db", use.defaultDatabase)
+			require.Same(t, useSnapshot, use.snapshot)
+			require.Same(t, declSnapshot, decl.snapshot)
+		})
+	}
+}
+
+func TestPaginationCatalogStarUsesTenantVisibility(t *testing.T) {
+	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	clusterColumn := util.GetClusterTableAttributeName()
+	mock.tables["paging_cluster"] = &plan.TableDef{
+		Name: "paging_cluster", TableType: catalog.SystemClusterRel,
+		Cols: []*plan.ColDef{
+			{Name: clusterColumn, Typ: plan.Type{Id: int32(types.T_uint32)}},
+			{Name: "a", Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: "hidden", Hidden: true, Typ: plan.Type{Id: int32(types.T_int64)}},
+		},
+	}
+	mock.objects["paging_cluster"] = &plan.ObjectRef{ObjName: "paging_cluster"}
+	tn := &tree.TableName{}
+	tn.ObjectName = tree.Identifier("paging_cluster")
+	builder := NewQueryBuilder(plan.Query_SELECT, mock, false, true)
+	bindCtx := NewBindContext(builder, nil)
+	mock.GetAccountIdFunc = func() (uint32, error) { return catalog.System_Account, nil }
+	require.Equal(t, []string{clusterColumn, "a"}, builder.catalogRelationColumns(bindCtx, tn))
+	mock.GetAccountIdFunc = func() (uint32, error) { return 1, nil }
+	require.Equal(t, []string{"a"}, builder.catalogRelationColumns(bindCtx, tn))
+	mock.GetAccountIdFunc = func() (uint32, error) { return 0, moerr.NewInternalErrorNoCtx("account unavailable") }
+	require.Empty(t, builder.catalogRelationColumns(bindCtx, tn))
 }
