@@ -482,8 +482,10 @@ func TestRequestFromScalarCandidateBudget(t *testing.T) {
 	require.True(t, exact.Exact())
 	require.False(t, bloom.Exact())
 
-	limits := []uint64{0, 1, 10, 1000, math.MaxUint64 - 2, math.MaxUint64 - 1, math.MaxUint64}
-	// A search that does not over-fetch asks for its limit, and 2 more with a bloom membership.
+	limits := []uint64{0, 1, 10, 250, 251, 1000, math.MaxUint64 - 2, math.MaxUint64 - 1, math.MaxUint64}
+	bloomBudget := map[uint64]uint64{0: 2, 1: 4, 10: 13, 250: 253, 251: 255, 1000: 1006}
+	// A search that does not over-fetch asks for its limit, and 2 + ⌈limit/250⌉ more with a
+	// bloom membership.
 	for _, algo := range []string{"hnsw", "ivfflat", "fulltext2"} {
 		for _, k := range limits {
 			spec := &plan.IndexSearchScan{
@@ -503,9 +505,9 @@ func TestRequestFromScalarCandidateBudget(t *testing.T) {
 
 			req, _, err = RequestFromScalar(spec, searchIdentityForTest(), bloom, bloomCount, true, true)
 			require.NoError(t, err)
-			want := uint64(math.MaxUint64)
-			if k <= math.MaxUint64-2 {
-				want = k + 2
+			want, ok := bloomBudget[k]
+			if !ok {
+				want = math.MaxUint64
 			}
 			require.Equal(t, want, req.CandidateBudget, "%s k=%d bloom membership", algo, k)
 		}

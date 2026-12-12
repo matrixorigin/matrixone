@@ -94,7 +94,7 @@ func TestApplySearchKnobs(t *testing.T) {
 }
 
 // With itopk set, a vector search's budget is at least the budget it has without the knob:
-// its result limit, and 2 more with a bloom membership.
+// its result limit, and 2 + ⌈limit/250⌉ more with a bloom membership.
 func TestApplySearchKnobsVectorBloomFloor(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
@@ -109,7 +109,7 @@ func TestApplySearchKnobsVectorBloomFloor(t *testing.T) {
 	for _, tc := range []struct {
 		membership docfilter.MembershipFilter
 		want       uint64
-	}{{nil, 10}, {bloom, 12}} {
+	}{{nil, 10}, {bloom, 13}} {
 		req := searchplugin.Request{ResultLimit: 10, MembershipFilter: tc.membership}
 		require.NoError(t, ApplySearchKnobs(&req, spec, nil))
 		require.Equal(t, tc.want, req.CandidateBudget)

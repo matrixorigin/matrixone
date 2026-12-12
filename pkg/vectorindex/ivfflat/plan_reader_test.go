@@ -2691,6 +2691,11 @@ func TestNewPlanReaderOwnsItsExecutionState(t *testing.T) {
 	_, err = NewPlanReader(proc, &plan.IndexSearchScan{
 		Index:       &plan.IndexDef{},
 		SourceTable: &plan.ObjectRef{},
+	}, searchplugin.Request{MembershipFilterPassed: true})
+	require.ErrorContains(t, err, "membership filter was not built")
+	_, err = NewPlanReader(proc, &plan.IndexSearchScan{
+		Index:       &plan.IndexDef{},
+		SourceTable: &plan.ObjectRef{},
 	}, searchplugin.Request{ResultLimit: 2, CandidateBudget: 1})
 	require.ErrorContains(t, err, "candidate budget is smaller")
 	reader, err := NewPlanReader(proc, &plan.IndexSearchScan{

@@ -87,6 +87,9 @@ func NewPlanReader(proc *process.Process, spec *plan.IndexSearchScan, req search
 	if req.MembershipFilterRequired && !req.HasMembershipFilter {
 		return nil, moerr.NewInvalidStateNoCtx("ivfflat required membership filter is unavailable")
 	}
+	if req.MembershipFilterPassed {
+		return nil, moerr.NewInvalidStateNoCtx("ivfflat membership filter was not built")
+	}
 	if req.CandidateBudget < req.ResultLimit {
 		return nil, moerr.NewInvalidInputNoCtx("ivfflat candidate budget is smaller than the result limit")
 	}

@@ -373,9 +373,16 @@ func requestForValues(
 	}
 }
 
-// bloomMembershipSlack is the candidates a search asks for beyond its result limit when
-// its membership is a bloom filter, whose false positives the join drops.
-const bloomMembershipSlack = 2
+// bloomMembershipSlack returns the candidates a search asks for beyond its result limit
+// when its membership is a bloom filter, whose false positives the join drops:
+// 2 + ⌈limit / 250⌉.
+func bloomMembershipSlack(limit uint64) uint64 {
+	slack := 2 + limit/250
+	if limit%250 != 0 {
+		slack++
+	}
+	return slack
+}
 
 // limitCandidateBudget returns the candidate budget of a search of req that does not
 // over-fetch: its result limit, plus bloomMembershipSlack when its membership is a bloom
@@ -384,8 +391,9 @@ func limitCandidateBudget(req *searchplugin.Request) uint64 {
 	if req.MembershipFilter == nil || req.MembershipFilter.Exact() {
 		return req.ResultLimit
 	}
-	if req.ResultLimit > math.MaxUint64-bloomMembershipSlack {
+	slack := bloomMembershipSlack(req.ResultLimit)
+	if req.ResultLimit > math.MaxUint64-slack {
 		return math.MaxUint64
 	}
-	return req.ResultLimit + bloomMembershipSlack
+	return req.ResultLimit + slack
 }

@@ -135,8 +135,9 @@ literal that is not one `key=value` pair, is an error. `LIMIT` rows are
 returned; the knobs only size the internal search.
 
 With `itopk` set, the candidate budget of a search is `max(itopk, LIMIT)`, lowered to
-`max_itopk`; without it, the budget is `LIMIT` in every mode, plus 2 when the membership is a
-bloom filter, for its false positives (2026-12-11); with `itopk` the budget is at least that.
+`max_itopk`; without it, the budget is `LIMIT` in every mode, plus 2 + ⌈`LIMIT`/250⌉ when the
+membership is a bloom filter, for its false positives (2026-12-11, 2026-12-12); with `itopk` the
+budget is at least that.
 `pre` and `post` run one search with that budget. Otherwise the caps bound only the widening of `iterative`. A
 budget above the indexed rows searches every row: hnsw and ivfpq bound it by the index rows,
 ivfflat by the rows of the probed lists.
@@ -434,7 +435,9 @@ and every reader shares it: the hnsw, cagra and ivfpq readers take it with
 integer primary key (every hnsw, cagra and ivfpq index) gets an exact set, and the membership
 is required; an integer key never gets a bloom filter, and memory admission refusing its set
 publishes no membership when it is optional and fails the statement when it is required. Any
-other key (ivfflat only) gets a bloom filter, and the membership is optional:
+other key (ivfflat only) gets a bloom filter, and the membership is optional for the producer;
+an ivfflat search whose planned membership was not published fails the statement, since
+without it the search would fill its candidates with rows the join removes (2026-12-12):
 the join removes its false positives, so a page can be short (2026-12-09 decision: no exact
 non-integer key set, whatever the key count, the small-set scan included: a few keys are not a
 small set, since one key can be 1 MB, while a bloom filter's size depends on the key count only). The bloom filter
@@ -713,10 +716,17 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   filter applied only by the membership's scan).
 - 2026-12-12 (#34195 review): the sizing bounds, and does not remove, the short page of the
   2026-12-09 decision (no exact non-integer key set). A search with a bloom membership asks for
-  2 candidates beyond its limit, so a page is short only when the matches reach the limit and
-  at least 3 false positives rank above one of them. The expected false positives per query are
-  at most 0.1% of the keys: at 100 keys (the small-set scan) 0.1, and 3 of them occur in at most
-  1.5e-4 of the queries.
+  2 + ⌈`LIMIT`/250⌉ candidates beyond its limit, so a page is short only when the matches reach
+  the limit and more false positives than that rank above one of them. With the matches spread
+  over the distances, about 0.1% of `LIMIT` false positives rank above the page: a short page
+  occurs in about 4e-10 of the queries at `LIMIT` 10, 4e-6 at 100 and 8e-5 at 1000. A fixed 2
+  left 8% of `LIMIT` 1000 pages short. Slack for the worst case (every match farther than every
+  false positive, 0.1% of the keys) is rejected: at 1M keys a `LIMIT` 10 search would read back
+  about 1,200 candidates.
+- 2026-12-12 (#34195 review): an ivfflat search whose planned membership was not published
+  (memory admission refused the bloom filter, or its build failed) fails the statement, as a
+  required integer set does. Searching without it fills the candidates with rows that pass the
+  index's INCLUDE filters but not the others, and the join returns a short or empty page.
 - 2026-12-12 (#34195 review): memory admission covers the structures that grow with the data
   (memberships, filter masks, the delete-bitmap copy). A search's own buffers, sized by its
   limit or by the vector dimension, are ordinary allocations: the hnsw result keys and
