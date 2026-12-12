@@ -1020,18 +1020,29 @@ func doSetVar(
 		var value interface{}
 		userVarValueType = types.Type{}
 
-		value, err = getExprValueWithPrepareMeta(
-			assign.Value, ses, execCtx, preparedExpression,
-			&userVarValueType)
-		if err != nil {
-			return err
-		}
-
-		if assign.System {
-			if systemVar, ok := gSysVarsDefs[name]; ok {
-				if isDefault, ok := value.(bool); ok && isDefault {
-					value = systemVar.Default
+		if _, useDefault := assign.Value.(*tree.DefaultVal); assign.System && useDefault {
+			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
+			if !exists {
+				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
+			}
+			// Only a session reset of a dual-scope variable inherits the
+			// current account global. A sparse global map uses the built-in value.
+			value = def.Default
+			if !assign.Global && def.Scope == ScopeBoth {
+				global, err := ses.GetGlobalSysVar(name)
+				if err != nil {
+					return err
 				}
+				if global != nil {
+					value = global
+				}
+			}
+		} else {
+			value, err = getExprValueWithPrepareMeta(
+				assign.Value, ses, execCtx, preparedExpression,
+				&userVarValueType)
+			if err != nil {
+				return err
 			}
 		}
 

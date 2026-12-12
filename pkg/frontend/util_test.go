@@ -899,11 +899,11 @@ func TestGetExprValue(t *testing.T) {
 		}{
 			{sql: "SET @innodb_lock_wait_timeout=TRUE", want: true},
 			{sql: "SET SESSION innodb_lock_wait_timeout=DEFAULT", system: true, want: int64(120)},
-			{sql: "SET SESSION innodb_lock_wait_timeout=TRUE", system: true, want: int64(120)},
+			{sql: "SET SESSION innodb_lock_wait_timeout=TRUE", system: true, want: int64(1)},
 		} {
 			t.Run(tc.sql, func(t *testing.T) {
 				if tc.system {
-					require.NoError(t, ses.SetSessionSysVar(ctx, timeout, int64(1)))
+					require.NoError(t, ses.SetSessionSysVar(ctx, timeout, int64(5)))
 				}
 				stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
 				require.NoError(t, err)

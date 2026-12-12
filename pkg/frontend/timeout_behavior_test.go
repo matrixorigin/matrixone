@@ -23,6 +23,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 type sysVarSet struct {
@@ -271,4 +274,51 @@ func TestSessionTimeoutNegativeInput(t *testing.T) {
 
 	require.Error(t, ses.SetSessionSysVar(context.Background(), "wait_timeout", int64(-1)))
 	require.Error(t, ses.SetSessionSysVar(context.Background(), "interactive_timeout", int64(-1)))
+}
+
+func TestSetTimeoutDefaultUsesCurrentGlobal(t *testing.T) {
+	ses, _ := newScalarSQLTestSession(t, 49)
+	ses.SetTenantInfo(getDefaultAccount())
+	stubGlobalSysVarPersistence(t,
+		sysVarSet{"lock_wait_timeout", int64(33)},
+		sysVarSet{"lock_wait_timeout", defaultLockWaitTimeoutSeconds},
+	)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	run := func(sql string) {
+		t.Helper()
+		stmt, err := mysql.ParseOne(ctx, sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		ec := &ExecCtx{reqCtx: ctx, ses: ses}
+		defer ec.Close()
+		require.NoError(t, handleSetVar(ses, ec, stmt.(*tree.SetVar), sql), sql)
+	}
+	check := func(want int64) {
+		t.Helper()
+		for _, name := range []string{"innodb_lock_wait_timeout", "lock_wait_timeout"} {
+			v, err := ses.GetSessionSysVar(name)
+			require.NoError(t, err)
+			require.Equal(t, want, v, name)
+		}
+	}
+	run("set global innodb_lock_wait_timeout = 33")
+	for _, name := range []string{"innodb_lock_wait_timeout", "lock_wait_timeout"} {
+		run("set session " + name + " = 5")
+		check(5)
+		run("set session " + name + " = default")
+		check(33)
+		run("set session " + name + " = true")
+		check(1)
+		run("set session " + name + " = (2 > 1)")
+		check(1)
+	}
+	run("set global lock_wait_timeout = default")
+	check(1)
+	run("set @@session.innodb_lock_wait_timeout = default")
+	check(defaultLockWaitTimeoutSeconds)
+	run("set session testsessionvar_dyn = 5")
+	run("set session testsessionvar_dyn = default")
+	v, err := ses.GetSessionSysVar("testsessionvar_dyn")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), v)
 }

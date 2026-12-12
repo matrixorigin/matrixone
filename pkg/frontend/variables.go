@@ -362,6 +362,11 @@ func (svit SystemVariableIntType) Convert(value interface{}) (interface{}, error
 	}
 
 	switch v := value.(type) {
+	case bool:
+		if v {
+			return cv1(1)
+		}
+		return cv1(0)
 	case int:
 		return cv1(int64(v))
 	case uint:
