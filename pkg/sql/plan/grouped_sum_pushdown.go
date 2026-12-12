@@ -69,8 +69,11 @@ func (builder *QueryBuilder) pushDownGroupedMeasures(rootID int32) int32 {
 		}
 		join := builder.qry.Nodes[n.Children[0]]
 		if parents[join.NodeId] != 1 || join.NodeType != plan.Node_JOIN ||
-			join.JoinType != plan.Node_INNER || len(join.Children) != 2 ||
+			(join.JoinType != plan.Node_INNER && join.JoinType != plan.Node_LEFT) || len(join.Children) != 2 ||
 			joinNodeHasLocalSemantics(join) || join.FilterIsBarrier || builder.joinOwnsConstantDiagnostic(join) {
+			return id
+		}
+		if builder.pushRangeCount(n, join, parents, outputs) || join.JoinType != plan.Node_INNER {
 			return id
 		}
 		for side := range join.Children {

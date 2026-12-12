@@ -139,6 +139,69 @@ func predicateUsesGroupKeys(pred *plan.Expr, keys []*plan.Expr) bool {
 	return covered
 }
 
+// rangeGroupPositions drops undemanded payload columns only for synthetic
+// reaggregation. Each outer occurrence has a native row identity, so removing
+// the payload cannot merge duplicates. Compute positions before the join adds
+// demand for its own predicate columns.
+func (builder *QueryBuilder) rangeGroupPositions(n *plan.Node, refs map[[2]int32]int) ([]int32, int32) {
+	size := int32(len(n.GroupBy))
+	aliases, synthetic := builder.scalarReaggAliases[n.NodeId]
+	if !synthetic || len(n.GroupingFlag) != 0 || len(n.PhysicalEqualityKeyList) != 0 {
+		return nil, size
+	}
+	marker := builder.findPreservedOuterRowIDColRef(n.NodeId)
+	if marker == nil || marker.GetCol().RelPos != n.BindingTags[0] {
+		return nil, size
+	}
+	positions := make([]int32, size)
+	positions[marker.GetCol().ColPos] = 1
+	for _, alias := range aliases {
+		if alias.groupPos < 0 || alias.groupPos >= size {
+			return nil, size
+		}
+		if refs[alias.ref] > 0 {
+			positions[alias.groupPos] = 1
+		}
+	}
+	// The distribution pass has already picked its key. Keep the same
+	// column and translate its ordinal, just like the physical hash keys.
+	for _, pos := range n.GroupByHashKey {
+		if pos < 0 || pos >= size {
+			return nil, size
+		}
+		positions[pos] = 1
+	}
+	hash := n.GetStats().GetHashmapStats()
+	if hash.GetShuffle() {
+		if hash.ShuffleColIdx < 0 || hash.ShuffleColIdx >= size {
+			return nil, size
+		}
+		positions[hash.ShuffleColIdx] = 1
+	}
+	var next int32
+	for i, g := range n.GroupBy {
+		if positions[i] == 0 && refs[[2]int32{n.BindingTags[0], int32(i)}] == 0 && g.GetCol() != nil {
+			positions[i] = -1
+			continue
+		}
+		positions[i] = next
+		next++
+	}
+	if next == size {
+		return nil, size
+	}
+	if int32(len(n.GroupByHashKey)) == next {
+		n.GroupByHashKey = nil // All remaining columns are keys.
+	}
+	for i, pos := range n.GroupByHashKey {
+		n.GroupByHashKey[i] = positions[pos]
+	}
+	if hash.GetShuffle() {
+		hash.ShuffleColIdx = positions[hash.ShuffleColIdx]
+	}
+	return positions, next
+}
+
 // For one-level candidates not claimed by the existing deep/dependent routing,
 // select complete relation execution before pull-up can split aggregate groups
 // or remove filters. A range predicate above an independent aggregate does not

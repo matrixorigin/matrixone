@@ -37,6 +37,7 @@ func TestQuantifiedAggregatePlans(t *testing.T) {
 		{"singleton equality", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
 		{"redundant pagination", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY LIMIT 1", false},
 		{"singleton range", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", false},
+		{"distinct range", "COUNT(DISTINCT i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", true},
 		{"equality partition", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
 		{"whole groups", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_REGIONKEY", false},
 		{"split groups", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_NAME", false},
@@ -374,6 +375,42 @@ func TestRangeScalarPaginationProjectionLineageDiamond(t *testing.T) {
 			ctx := &BindContext{bindings: []*Binding{{tag: 10}}}
 			sub := &planpb.SubqueryRef{Typ: planpb.SubqueryRef_SCALAR, NodeId: 24, RowSize: 1}
 			require.Equal(t, correlated, b.rangeScalarNeedsDependent(0, sub, ctx, false))
+		})
+	}
+}
+
+// Exercise actual SQL binding, final projection pruning, and join ordering.
+// Merely finding a non-dependent plan would also accept a full pair expansion.
+func TestRangeCountPartialAggregation(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		partial     bool
+	}{
+		{"scalar", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", true},
+		{"grouped", "COUNT(*) FROM LINEITEM i WHERE i.L_SUPPKEY<=o.N_REGIONKEY GROUP BY i.L_LINENUMBER", true},
+		{"unique group key", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY GROUP BY i.N_NATIONKEY", false},
+		{"unique key", "COUNT(*) FROM NATION i WHERE i.N_NATIONKEY>o.N_NATIONKEY", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "SELECT o.N_NATIONKEY FROM NATION o WHERE o.N_NATIONKEY IN (SELECT " + tc.input + ")"
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.Nil(t, q.Correlation)
+			n := firstReachableNode(q, planpb.Node_AGG)
+			require.NotNil(t, n)
+			join := q.Nodes[n.Children[0]]
+			require.Equal(t, planpb.Node_JOIN, join.NodeType)
+			var partial bool
+			for _, id := range join.Children {
+				partial = partial || q.Nodes[id].NodeType == planpb.Node_AGG
+			}
+			require.Equal(t, tc.partial, partial)
+			if join.JoinType == planpb.Node_LEFT {
+				for _, g := range n.GroupBy {
+					require.NotEqual(t, int32(types.T_varchar), g.Typ.Id, "unused N_NAME and N_COMMENT must not cross the join")
+				}
+			}
 		})
 	}
 }

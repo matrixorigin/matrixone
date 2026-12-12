@@ -35,6 +35,11 @@ delete from a where w not in (select max(x) from b where b.k=a.k);
 select id from a order by id;
 rollback;
 select id,flag from a order by id;
+-- Repeated keys must retain their multiplicities. COUNT(x) skips NULL.
+insert into b values (1,7,1),(1,null,1),(3,9,null);
+select id, (select count(*) from b where b.k<a.k) as n from a order by id;
+select id from a where 3 in (select count(x) from b where b.k<a.k group by g) order by id;
+
 -- Unmatched rows and unselected branches must not evaluate a throwing argument.
 create table bounds(k int, x bigint);
 insert into bounds values (1,7),(99,-9223372036854775808);
