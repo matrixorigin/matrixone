@@ -277,8 +277,18 @@ func TestAdmissionProcessPoolEnvironment(t *testing.T) {
 	for _, value := range []string{"", "0", "1", "invalid", "2"} {
 		t.Run(value, func(t *testing.T) {
 			t.Setenv(ProcessPoolSizeEnv, value)
-			m := NewManager(filepath.Join(t.TempDir(), "cluster.lock"), time.Millisecond)
-			lease, err := m.Acquire(t.Context(), AllowConcurrentProcesses)
+			path := filepath.Join(t.TempDir(), "cluster.lock")
+			m := NewManager(path, time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if value != "2" {
+				// Invalid configuration must be reported even while another
+				// cluster owns the namespace, rather than waiting for capacity.
+				owner, err := NewManager(path, time.Millisecond).Acquire(ctx, Exclusive)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, owner.Release()) })
+			}
+			lease, err := m.Acquire(ctx, AllowConcurrentProcesses)
 			if value != "2" {
 				require.ErrorContains(t, err, ProcessPoolSizeEnv)
 				require.Nil(t, lease)
