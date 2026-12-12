@@ -150,6 +150,12 @@ func newTestMaterializedSnapshotPartitionState(
 	t.Helper()
 
 	pState := logtailreplay.NewPartitionState("", false, 42, false)
+	appendSnapshotRows(t, mp, pState, rows)
+	return pState
+}
+
+func appendSnapshotRows(t *testing.T, mp *mpool.MPool, pState *logtailreplay.PartitionState, rows []testMaterializedSnapshotRow) {
+	t.Helper()
 	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
 	tsVec := vector.NewVec(types.T_TS.ToType(), mp)
 	idVec := vector.NewVec(types.T_int64.ToType(), mp)
@@ -169,8 +175,6 @@ func newTestMaterializedSnapshotPartitionState(
 	packer := types.NewPacker()
 	defer packer.Close()
 	pState.HandleRowsInsert(context.Background(), mustMarshalVectors(rowIDVec, tsVec, idVec, payloadVec), []string{"rowid", "time", "id", "payload"}, 0, packer, mp)
-
-	return pState
 }
 
 func collectMaterializedSnapshotInt64Column(

@@ -15,7 +15,6 @@
 package disttae
 
 import (
-	"bytes"
 	"context"
 	"slices"
 	"strings"
@@ -29,16 +28,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
 var _ engine.RowIDReader = (*txnTableDelegate)(nil)
 
-// ReadRowsByRowID reads the requested source rows at snapshot. The scan is
-// served by disttae's partition-state backed snapshot reader, so committed
-// in-memory rows and persisted blocks use the same historical visibility.
-// In-memory row versions are read only from blocks named by the requested
-// rowids. Persisted blocks are selected at the historical snapshot.
+// ReadRowsByRowID resolves committed rows against one partition state. Only
+// blocks with unresolved row IDs enter the historical disk read.
 func (tbl *txnTableDelegate) ReadRowsByRowID(
 	ctx context.Context,
 	rowids []types.Rowid,
@@ -64,7 +60,13 @@ func (tbl *txnTableDelegate) ReadRowsByRowID(
 	}
 
 	def := tbl.origin.GetTableDef(ctx)
-	colTypes := make([]types.Type, 0, len(attrs)+1)
+	cfg := snapshotScanReaderConfig{
+		attrs:    append([]string{catalog.Row_ID}, attrs...),
+		seqnums:  make([]uint16, 1, len(attrs)+1),
+		colTypes: make([]types.Type, 1, len(attrs)+1),
+	}
+	cfg.seqnums[0] = objectio.SEQNUM_ROWID
+	cfg.colTypes[0] = types.T_Rowid.ToType()
 	for _, attr := range attrs {
 		idx, ok := def.Name2ColIndex[attr]
 		if !ok {
@@ -73,161 +75,157 @@ func (tbl *txnTableDelegate) ReadRowsByRowID(
 		if !ok || idx < 0 || int(idx) >= len(def.Cols) {
 			return nil, moerr.NewInternalErrorNoCtxf("rowid lookup column %q not found", attr)
 		}
-		colTypes = append(colTypes, plan2.ExprType2Type(&def.Cols[idx].Typ))
+		col := def.Cols[idx]
+		cfg.seqnums = append(cfg.seqnums, uint16(col.Seqnum))
+		cfg.colTypes = append(cfg.colTypes, plan2.ExprType2Type(&col.Typ))
 	}
-	// The physical rowid is returned first and is not part of TableDef.Cols.
-	scanAttrs := append([]string{catalog.Row_ID}, attrs...)
-	scanTypes := append([]types.Type{types.T_Rowid.ToType()}, colTypes...)
-	wanted := make(map[types.Rowid]struct{}, len(rowids))
-	for _, rowid := range rowids {
-		wanted[rowid] = struct{}{}
-	}
-	found := make(map[types.Rowid][]any, len(rowids))
-	// Use the same immutable partition state for row versions and disk ranges.
-	pState, err := tbl.origin.getPartitionState(ctx)
+
+	state, err := tbl.origin.getPartitionState(ctx)
 	if err != nil {
 		return nil, err
 	}
-	seenBlocks := make(map[types.Blockid]struct{}, len(rowids))
-	inMemoryBlocks := make([]types.Blockid, 0, len(rowids))
-	for _, rowid := range rowids {
-		block := rowid.CloneBlockID()
-		if _, exists := seenBlocks[block]; !exists {
-			seenBlocks[block] = struct{}{}
-			inMemoryBlocks = append(inMemoryBlocks, block)
+	// A nil value denotes a requested row that has not been copied yet.
+	rows := make(map[types.Rowid][]any, len(rowids))
+	pending := make(map[types.Blockid]int)
+	for _, id := range rowids {
+		if _, exists := rows[id]; !exists {
+			rows[id] = nil
+			pending[id.CloneBlockID()]++
 		}
 	}
-	for i := range inMemoryBlocks {
-		err = func(block *types.Blockid) error {
-			iter := pState.NewRowsIter(snapshot, block, false)
-			defer iter.Close()
-			for iter.Next() {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				entry := iter.Entry()
-				if _, ok := wanted[entry.RowID]; !ok || entry.Batch == nil {
-					continue
-				}
-				if _, ok := found[entry.RowID]; ok {
-					continue
-				}
-				vecs := make([]*vector.Vector, len(attrs))
-				for i, attr := range attrs {
-					for j, name := range entry.Batch.Attrs {
-						if strings.EqualFold(name, attr) && j < len(entry.Batch.Vecs) {
-							vecs[i] = entry.Batch.Vecs[j]
-							break
-						}
-					}
-					if vecs[i] == nil {
-						return moerr.NewInternalErrorNoCtxf("historical row is missing column %q", attr)
-					}
-				}
-				row, err := copyRowIDReaderRow(vecs, int(entry.Offset), budget)
-				if err != nil {
-					return err
-				}
-				found[entry.RowID] = row
+
+	var disk []types.Blockid
+	vecs := make([]*vector.Vector, len(attrs))
+	for block, count := range pending {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		iter := state.NewRowsIter(snapshot, &block, false)
+		for count > 0 && iter.Next() {
+			if err = ctx.Err(); err != nil {
+				break
 			}
-			return nil
-		}(&inMemoryBlocks[i])
+			entry := iter.Entry()
+			if row, ok := rows[entry.RowID]; !ok || row != nil || entry.Batch == nil {
+				continue
+			}
+			rows[entry.RowID], err = copyReplayRow(entry, attrs, vecs, budget)
+			if err != nil {
+				break
+			}
+			count--
+		}
+		_ = iter.Close()
 		if err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			disk = append(disk, block)
+		}
+	}
+	if len(disk) != 0 {
+		if err := tbl.origin.readPersistedRowIDs(ctx, state, snapshot, disk, cfg, rows, mp, budget); err != nil {
 			return nil, err
 		}
 	}
 
-	if len(found) == len(wanted) {
-		rows := make([][]any, 0, len(rowids))
-		for _, rowid := range rowids {
-			rows = append(rows, found[rowid])
+	result := make([][]any, len(rowids))
+	for i, id := range rowids {
+		if rows[id] == nil {
+			return nil, moerr.NewInternalErrorNoCtxf("rowid %s not found at snapshot %s", id.String(), snapshot.String())
 		}
-		return rows, nil
+		result[i] = rows[id]
 	}
-	// A nil range list scans memory only. Build ranges from objects visible at
-	// the historical snapshot, including objects retired by a later merge.
-	// Only blocks containing requested rowids enter the bounded range list.
-	blocks := make(map[types.Blockid]bool, len(wanted))
-	for id := range wanted {
-		if _, ok := found[id]; !ok {
-			blocks[id.CloneBlockID()] = true
+	return result, nil
+}
+
+func copyReplayRow(entry *logtailreplay.RowEntry, attrs []string, vecs []*vector.Vector, budget *engine.RowIDReadBudget) ([]any, error) {
+	for i, attr := range attrs {
+		idx := slices.IndexFunc(entry.Batch.Attrs, func(name string) bool { return strings.EqualFold(name, attr) })
+		if idx < 0 || idx >= len(entry.Batch.Vecs) || entry.Batch.Vecs[idx] == nil {
+			return nil, moerr.NewInternalErrorNoCtxf("historical row is missing column %q", attr)
 		}
+		vecs[i] = entry.Batch.Vecs[idx]
 	}
-	ranges := readutil.NewBlockListRelationData(0, readutil.WithPartitionState(pState))
-	objects := make(map[objectio.ObjectNameShort]struct{}, len(blocks))
-	for block := range blocks {
-		objects[*objectio.ShortName(&block)] = struct{}{}
-	}
-	objectNames := make([]objectio.ObjectNameShort, 0, len(objects))
-	for name := range objects {
-		objectNames = append(objectNames, name)
-	}
-	slices.SortFunc(objectNames, func(a, b objectio.ObjectNameShort) int {
-		return bytes.Compare(a[:], b[:])
-	})
-	for _, name := range objectNames {
+	return copyRowIDReaderRow(vecs, int(entry.Offset), budget)
+}
+
+func (tbl *txnTable) readPersistedRowIDs(
+	ctx context.Context, state *logtailreplay.PartitionState, snapshot types.TS,
+	blocks []types.Blockid, cfg snapshotScanReaderConfig, rows map[types.Rowid][]any,
+	mp *mpool.MPool, budget *engine.RowIDReadBudget,
+) error {
+	// Group blocks by object so each historical object is resolved once,
+	// including objects since retired by a merge.
+	slices.SortFunc(blocks, func(a, b types.Blockid) int { return a.Compare(&b) })
+	ranges := objectio.PreAllocBlockInfoSlice(len(blocks))
+	fs := tbl.getTxn().engine.fs
+	for len(blocks) > 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		obj, visible, err := pState.GetVisibleDataObject(name, snapshot)
+		name := *objectio.ShortName(&blocks[0])
+		obj, visible, err := state.GetVisibleDataObject(name, snapshot)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if !visible {
-			continue
-		}
-		var meta objectio.ObjectDataMeta
-		if obj.Rows() == 0 {
+		var meta []objectio.BlockObject
+		if visible && obj.Rows() == 0 {
 			loc := obj.ObjectLocation()
-			loaded, err := objectio.FastLoadObjectMeta(ctx, &loc, false, tbl.origin.getTxn().engine.fs)
+			loaded, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			meta = loaded.MustDataMeta()
+			var ok bool
+			meta, ok = loaded.CheckedDataBlocks(uint16(obj.BlkCnt()))
+			if !ok || uint32(len(meta)) != obj.BlkCnt() {
+				return moerr.NewInternalErrorNoCtxf("invalid block metadata for %s", loc.String())
+			}
 		}
-		objectio.ForeachBlkInObjStatsList(true, meta, func(blk objectio.BlockInfo, _ objectio.BlockObject) bool {
-			if blocks[blk.BlockID] {
-				blk.SetFlagByObjStats(&obj.ObjectStats)
-				ranges.AppendBlockInfo(&blk)
-				delete(blocks, blk.BlockID)
+		for len(blocks) > 0 && *objectio.ShortName(&blocks[0]) == name {
+			seq := blocks[0].Sequence()
+			blocks = blocks[1:]
+			if !visible || uint32(seq) >= obj.BlkCnt() {
+				continue
 			}
-			return true
-		}, obj.ObjectStats)
+			blk := obj.ConstructBlockInfo(seq)
+			if meta != nil {
+				blk.MetaLocation().SetRows(meta[seq].GetRows())
+			}
+			ranges.AppendBlockInfo(&blk)
+		}
 	}
-	err = ScanSnapshotWithCurrentRanges(ctx, "materialized-view-rowid-lookup", tbl, ranges, snapshot, scanAttrs, scanTypes, nil, 1, mp,
-		func(bat *batch.Batch) error {
-			rowidVec := bat.Vecs[0]
-			for i := 0; i < rowidVec.Length(); i++ {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				rowid := vector.GetFixedAtNoTypeCheck[types.Rowid](rowidVec, i)
-				if _, ok := wanted[rowid]; !ok {
-					continue
-				}
-				if _, ok := found[rowid]; ok {
-					continue
-				}
-				row, err := copyRowIDReaderRow(bat.Vecs[1:], i, budget)
-				if err != nil {
-					return err
-				}
-				found[rowid] = row
-			}
-			return nil
-		})
+	if ranges.Len() == 0 {
+		return nil
+	}
+
+	// The memory lookup is complete. Use the normal block reader and its
+	// block-local tombstone filtering at the delete's predecessor timestamp.
+	source, err := NewLocalDataSource(ctx, tbl, 0, state, ranges, nil, true,
+		engine.Policy_CheckCommittedOnly, engine.GeneralLocalDataSource)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	rows := make([][]any, 0, len(rowids))
-	for _, rowid := range rowids {
-		row, ok := found[rowid]
-		if !ok {
-			return nil, moerr.NewInternalErrorNoCtxf("rowid %s not found at snapshot %s", rowid.String(), snapshot.String())
+	source.snapshotTS = snapshot
+	// A sparse lookup should not prefetch whole objects.
+	source.rc.prefetchDisabled = true
+	cfg.readSpec = source.readSpec
+	return readSnapshotWithSource(ctx, fs, source, snapshot, cfg, mp, func(bat *batch.Batch) error {
+		for i, id := range vector.MustFixedColNoTypeCheck[types.Rowid](bat.Vecs[0]) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if row, ok := rows[id]; !ok || row != nil {
+				continue
+			}
+			row, err := copyRowIDReaderRow(bat.Vecs[1:], i, budget)
+			if err != nil {
+				return err
+			}
+			rows[id] = row
 		}
-		rows = append(rows, row)
-	}
-	return rows, nil
+		return nil
+	})
 }
 
 func rowIDReaderValue(vec *vector.Vector, row int) any {
