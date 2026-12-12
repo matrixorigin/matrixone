@@ -70,10 +70,19 @@ type tableDumpExpressionVisitor struct {
 	hasJSON                   bool
 	hasIncompleteTemporal     bool
 	hasTimeString             bool
+	hasRadixCast              bool
 }
 
 func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 	v.nodes++
+	if cast, ok := e.(*tree.CastExpr); ok {
+		if typ, ok := cast.Type.(*tree.T); ok &&
+			defines.MysqlType(typ.InternalType.Oid) == defines.MYSQL_TYPE_DECIMAL {
+			if num, ok := unwrapParenExpr(cast.Expr).(*tree.NumVal); ok {
+				v.hasRadixCast = v.hasRadixCast || num.ValType == tree.P_hexnum || num.ValType == tree.P_bit
+			}
+		}
+	}
 	if _, ok := e.(*tree.UnresolvedName); ok {
 		v.hasColumn = true
 	}
@@ -295,6 +304,9 @@ const (
 	tableDumpBindingLegacyBitCount            tableDumpBindingMode = 1 << 21
 	tableDumpBindingReleasedFloatCasts        tableDumpBindingMode = 1 << 22
 	tableDumpBindingLegacyClock               tableDumpBindingMode = 1 << 23
+	tableDumpBindingPreRadixMagnitude         tableDumpBindingMode = 1 << 26
+	tableDumpBindingReleasedRadixMetadata     tableDumpBindingMode = 1 << 27
+	tableDumpBindingLegacyTemporalSelector    tableDumpBindingMode = 1 << 28
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -553,7 +565,22 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
+	if mode&tableDumpBindingLegacyTemporalSelector != 0 {
+		bindCtx = context.WithValue(bindCtx, legacyTemporalSelectorIntegerBindingKey{}, true)
+		mode &^= tableDumpBindingLegacyTemporalSelector
+	}
+	if mode&tableDumpBindingReleasedRadixMetadata != 0 {
+		// Actual v4.2 radix casts predate the binary-literal provenance
+		// fields and the folded decimal string-source flag. Reconstruct
+		// that producer; never erase metadata from an untrusted payload.
+		bindCtx = context.WithValue(bindCtx, releasedRadixMetadataKey{}, true)
+		mode |= tableDumpBindingPrePowerNullResults
+	}
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata)
+	bindCtx = function.WithPersistedRadixBinding(bindCtx, mode&tableDumpBindingPreRadixMagnitude != 0)
+	// A proof candidate owns one complete era. Do not inherit the
+	// provisional CREATE scaffold's retry policy.
+	bindCtx = context.WithValue(bindCtx, tableDumpRadixReplayKey{}, false)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
 	}
@@ -1747,9 +1774,10 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		if supplied != nil {
 			want = sourceItems[i].expr
 		}
-		var previousRegistry, hasBoundLegacyClock, hasWholeSecondsUnix bool
+		var previousRegistry, hasBoundLegacyClock, hasWholeSecondsUnix, hasBoundLegacyTemporalSelector bool
 		_ = planpb.VisitExprTree(want, func(node *planpb.Expr) error {
 			hasBoundLegacyClock = hasBoundLegacyClock || legacyNoArgCurrentTimestamp(node) != nil
+			hasBoundLegacyTemporalSelector = hasBoundLegacyTemporalSelector || hasLegacyTemporalSelectorIntegerArm(node)
 			if fn := node.GetF(); fn != nil && fn.Func != nil && fn.RoutineCall == nil {
 				previousRegistry = previousRegistry || currentCatalogCallID(ctx.GetContext(), fn) != fn.Func.Obj
 				// Only a saved whole-second call on a fractional input can
@@ -1986,6 +2014,28 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
 				}
 			}
+			if visit.hasRadixCast {
+				if recovery != nil {
+					// The SQL-only format predates magnitude authoring. Rebind
+					// it under the historical policy, not the restoring CN's.
+					primaryMode |= tableDumpBindingPreRadixMagnitude
+				} else {
+					// Verify a complete archived binding across the applicable eras.
+					sensitive = true
+					for _, mode := range modes {
+						legacy := mode | tableDumpBindingPreRadixMagnitude
+						modes = append(modes, legacy, legacy|tableDumpBindingReleasedRadixMetadata)
+					}
+				}
+			}
+			if recovery == nil && hasBoundLegacyTemporalSelector {
+				// Bound archives can predate DATE policy propagation through
+				// selectors. Rebind the full SQL under that policy, including
+				// every applicable radix era, before accepting a supplied tree.
+				for _, mode := range modes {
+					modes = append(modes, mode|tableDumpBindingLegacyTemporalSelector)
+				}
+			}
 			if primaryMode != tableDumpBindingCurrent {
 				for i := range modes {
 					modes[i] |= primaryMode
@@ -2042,7 +2092,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				bitCountProof.matches(ctx.GetContext(), item, ast, item.expr)
 			if proveBitCount {
 				dependency = tableDumpDefaultSession{observeBitCount: true}
-				_, err := bind(0, tableDumpBindingCurrent, zone, locale)
+				_, err := bind(0, primaryMode&tableDumpBindingPreRadixMagnitude, zone, locale)
 				if err != nil {
 					stmt.Free()
 					return false, err
@@ -2271,6 +2321,16 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 										return false, fatal
 									}
 									proof.matched = currentErr == nil && sameTableDumpBoundExpression(want, current)
+									if !proof.matched && recovery != nil && visit.hasRadixCast {
+										dependency = tableDumpDefaultSession{}
+										current, currentErr = bind(increment, mode&^(releasedModes|tableDumpBindingPreRadixMagnitude), zone, locale)
+										dependency = legacyDependency
+										if fatal != nil {
+											stmt.Free()
+											return false, fatal
+										}
+										proof.matched = currentErr == nil && sameTableDumpBoundExpression(want, current)
+									}
 								}
 								matched = matched || proof.matched
 							}
@@ -2307,6 +2367,25 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 							if !unixV1 && !sameDDLScope {
 								sensitive = true
 							}
+						}
+					}
+					if recovery != nil && visit.hasRadixCast && !matched && err == nil && releasedModes == 0 &&
+						!sameTableDumpBoundExpression(want, candidate) {
+						// LOAD into an explicitly created, same-declaration target
+						// can encounter its magnitude-authored tree. A v1 archive
+						// still owns the old coefficient. Prove the target's full
+						// current tree before selecting the historical witness.
+						legacyDependency := dependency
+						dependency = tableDumpDefaultSession{}
+						current, currentErr := bind(increment, mode&^tableDumpBindingPreRadixMagnitude, zone, locale)
+						dependency = legacyDependency
+						if fatal != nil {
+							stmt.Free()
+							return false, fatal
+						}
+						if currentErr == nil && sameTableDumpBoundExpression(want, current) {
+							recovery.expressions[i] = candidate
+							matched = true
 						}
 					}
 					if !matched {
