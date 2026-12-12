@@ -207,3 +207,62 @@ func TestJSONLineObjectProjectionRejectsMissingColumnDefinition(t *testing.T) {
 		context.Background(), `{"c":"three"}`, attrs, nil)
 	require.ErrorContains(t, err, "missing external column definition")
 }
+
+func TestJSONLineBinaryFields(t *testing.T) {
+	attrs := []plan.ExternAttr{{ColName: "b"}}
+	for _, tc := range []struct {
+		name    string
+		typ     types.T
+		value   string
+		legacy  bool
+		want    string
+		null    bool
+		wantErr string
+	}{
+		{"wrapped", types.T_varbinary, `{"$binary":"AP8="}`, false, "\x00\xff", false, ""},
+		{"fixed", types.T_binary, `{"$binary":"qwA="}`, false, "\xab\x00", false, ""},
+		{"empty", types.T_blob, `{"$binary":""}`, false, "", false, ""},
+		{"sentinel bytes", types.T_blob, `{"$binary":"XE4="}`, false, `\N`, false, ""},
+		{"null", types.T_varbinary, `null`, false, "", true, ""},
+		{"plain", types.T_varbinary, `"test"`, false, "test", false, ""},
+		{"bare Base64", types.T_binary, `"AP8="`, false, "AP8=", false, ""},
+		{"plain non-Base64", types.T_blob, `"not-base64!"`, false, "not-base64!", false, ""},
+		{"literal backslash N", types.T_varbinary, `"\\N"`, false, `\N`, false, ""},
+		{"extra key", types.T_blob, `{"$binary":"AP8=","x":1}`, false, "map[$binary:AP8= x:1]", false, ""},
+		{"text", types.T_text, `"AP8="`, true, "AP8=", false, ""},
+		{"varchar", types.T_varchar, `{"$binary":"AP8="}`, false, "map[$binary:AP8=]", false, ""},
+		{"bad payload", types.T_blob, `{"$binary":"AP8=!"}`, false, "", false, "invalid base64"},
+		{"bad type", types.T_binary, `{"$binary":42}`, false, "", false, "must be a string"},
+		{"legacy", types.T_binary, `"AP8="`, true, "\x00\xff", false, ""},
+		{"legacy sentinel", types.T_varbinary, `"XE4="`, true, `\N`, false, ""},
+		{"legacy wrapper", types.T_blob, `{"$binary":"qwA="}`, true, "\xab\x00", false, ""},
+		{"legacy empty", types.T_blob, `""`, true, "", false, ""},
+		{"legacy null", types.T_blob, `null`, true, "", true, ""},
+		{"legacy invalid", types.T_blob, `"!!"`, true, "", false, "invalid base64"},
+		{"legacy non-string", types.T_blob, `123`, true, "", false, "must be a string"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cols := []*plan.ColDef{{Name: "b", Typ: plan.Type{Id: int32(tc.typ)}}}
+			reader := &CsvReader{}
+			if tc.legacy {
+				reader.param = &ExternalParam{ExParamConst: ExParamConst{Extern: &tree.ExternParam{
+					ExParam: tree.ExParam{JsonBinary: plan2.JSONBinaryLegacyBase64},
+				}}}
+			}
+			for _, shape := range []string{tree.OBJECT, tree.ARRAY} {
+				line := `{"b":` + tc.value + `}`
+				if shape == tree.ARRAY {
+					line = "[" + tc.value + "]"
+				}
+				fields, err := reader.transJson2Lines(t.Context(), line, attrs, cols, shape)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr, shape)
+					require.Nil(t, fields)
+					continue
+				}
+				require.NoError(t, err, shape)
+				require.Equal(t, []csvparser.Field{{Val: tc.want, IsNull: tc.null}}, fields, shape)
+			}
+		})
+	}
+}

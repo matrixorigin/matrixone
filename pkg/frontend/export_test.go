@@ -17,6 +17,7 @@ package frontend
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -1240,4 +1241,29 @@ func Test_shouldSplitParquetFile(t *testing.T) {
 			convey.So(result, convey.ShouldBeTrue)
 		})
 	})
+}
+
+func TestJSONLineBinaryExport(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	for _, tc := range []struct {
+		typ  types.T
+		raw  string
+		want string
+	}{
+		{types.T_binary, "\x00\xff", `{"$binary":"AP8="}`},
+		{types.T_varbinary, `\N`, `{"$binary":"XE4="}`},
+		{types.T_blob, "", `{"$binary":""}`},
+		{types.T_varchar, "AP8=", `"AP8="`},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			vec := testutil.NewVector(1, tc.typ.ToType(), mp, false, []string{tc.raw})
+			defer vec.Free(mp)
+			val, err := vectorValueToJSON(vec, 0, nil, nil)
+			require.NoError(t, err)
+			data, err := json.Marshal(val)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, string(data))
+		})
+	}
 }
