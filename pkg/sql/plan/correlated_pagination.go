@@ -801,7 +801,7 @@ func (builder *QueryBuilder) prepareCorrelatedPagination(
 			if outerOnly {
 				return nil, -1, boundary.id, nil
 			}
-			if builder.scalarAggregateNeedsDomain(subID, false) {
+			if builder.aggregateNeedsDomain(subID, subqueryType, false) {
 				// A positive LIMIT cannot discard the implicit group. Let
 				// the aggregate domain own all real matches, including OR.
 				node.Limit, node.Offset = nil, nil
@@ -1054,28 +1054,35 @@ func (builder *QueryBuilder) paginationSubtreeExpressionsSafeExceptProjection(no
 	if node.NodeType == plan.Node_AGG && !allowAggregate {
 		return false
 	}
-	for i, expr := range node.ProjectList {
-		if nodeID == skipProjection && i == 0 {
-			continue
-		}
-		if !paginationExpressionSafe(expr) {
+	if !paginationNodeExpressionsSafe(node, nodeID == skipProjection, paginationExpressionSafe) {
+		return false
+	}
+	for _, child := range node.Children {
+		if !builder.paginationSubtreeExpressionsSafeExceptProjection(child, allowAggregate, skipProjection) {
 			return false
 		}
 	}
-	for _, exprs := range [][]*plan.Expr{node.FilterList, node.OnList, node.GroupBy} {
+	return true
+}
+
+func paginationNodeExpressionsSafe(node *plan.Node, skipFirst bool, safe func(*plan.Expr) bool) bool {
+	for i, expr := range node.ProjectList {
+		if skipFirst && i == 0 {
+			continue
+		}
+		if !safe(expr) {
+			return false
+		}
+	}
+	for _, exprs := range [][]*plan.Expr{node.FilterList, node.BlockFilterList, node.OnList, node.GroupBy} {
 		for _, expr := range exprs {
-			if !paginationExpressionSafe(expr) {
+			if !safe(expr) {
 				return false
 			}
 		}
 	}
 	for _, order := range node.OrderBy {
-		if order == nil || !paginationExpressionSafe(order.Expr) {
-			return false
-		}
-	}
-	for _, child := range node.Children {
-		if !builder.paginationSubtreeExpressionsSafeExceptProjection(child, allowAggregate, skipProjection) {
+		if order == nil || !safe(order.Expr) {
 			return false
 		}
 	}

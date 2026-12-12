@@ -5068,9 +5068,8 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "column %q must appear in the GROUP BY clause or be used in an aggregate function", projectionBinder.boundCols[0])
 			}
 
-			// For MySQL compatibility, wrap bare ColRefs in any_value()
-			for i, proj := range ctx.projects {
-				ctx.projects[i] = builder.wrapBareColRefsInAnyValue(proj, ctx)
+			if err = builder.wrapBareColRefsInAnyValue(ctx); err != nil {
+				return
 			}
 		}
 	}
@@ -5083,8 +5082,12 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	// Flatten aggregate argument subqueries before building the AGG node.
 	allowDemand := boundCountExpr == nil && boundOffsetExpr == nil && rankOption == nil
 	if !ctx.sampleFunc.hasSampleFunc && !ctx.bindingRecurStmt() {
+		// A positive LIMIT applies to completed groups. Aggregate arguments
+		// still consume the filtered input, subject to their CASE guards.
+		limit, literal := getLiteralUint64(boundCountExpr)
+		aggregateDemand := allowDemand || rankOption == nil && literal && limit > 0
 		for i, agg := range ctx.aggregates {
-			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, allowDemand); err != nil {
+			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, aggregateDemand); err != nil {
 				return
 			}
 		}
@@ -5188,8 +5191,24 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			return
 		}
 
+		// Sorting and DISTINCT cannot change the single implicit group.
+		// Leave its result directly above the aggregate so scalar pull-up
+		// can evaluate it after null extension. Preserve any hidden key
+		// that may fail, has a side effect, or carries a parameter.
+		project := builder.qry.Nodes[nodeID]
+		singleton := !isRoot && ctx.isCorrelated && resultLen == 1 && len(ctx.aggregates) > 0 &&
+			(ctx.isDistinct || len(boundOrderBys) > 0) && rankOption == nil &&
+			len(ctx.mysqlSpecialRawProjectPositions) == 0 && builder.isSingletonAggregate(project, ctx) &&
+			!slices.ContainsFunc(project.ProjectList[resultLen:], func(key *plan.Expr) bool {
+				return containsDynamicParam(key) || !existsAggregateExprErrorFree(key)
+			})
+		if singleton {
+			project.ProjectList = project.ProjectList[:resultLen]
+			ctx.projects = project.ProjectList
+		}
+
 		// append DISTINCT node
-		if ctx.isDistinct {
+		if ctx.isDistinct && !singleton {
 			nodeID = builder.appendDistinctNode(ctx, nodeID)
 			if len(boundOrderBys) > 0 {
 				if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
@@ -5199,7 +5218,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 
 		// append SORT node (include limit, offset)
-		if len(boundOrderBys) > 0 {
+		if len(boundOrderBys) > 0 && !singleton {
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 
