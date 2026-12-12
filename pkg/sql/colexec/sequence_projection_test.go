@@ -33,26 +33,33 @@ func TestSequenceProjectionBatchAndReset(t *testing.T) {
 	defer proc.Free()
 	typ := plan.Type{Id: int32(types.T_varchar)}
 	seq := &plan.Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "s"}}}}
-	call := func(name string) *plan.Expr {
-		fn, err := function.GetFunctionByName(proc.Ctx, name, []types.Type{types.T_varchar.ToType()})
+	call := func(name string, args ...*plan.Expr) *plan.Expr {
+		t.Helper()
+		params := make([]types.Type, len(args))
+		for i := range params {
+			params[i] = types.T_varchar.ToType()
+		}
+		fn, err := function.GetFunctionByName(proc.Ctx, name, params)
 		require.NoError(t, err)
 		return &plan.Expr{Typ: typ, Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: name}, Args: []*plan.Expr{seq},
+			Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: name}, Args: args,
 		}}}
 	}
 
 	// Simulate a vectorized allocation without a storage engine. Reading
 	// before the write requires row order and the preceding row's state.
 	for _, before := range []bool{false, true} {
-		p := Projection{ProjectList: []*plan.Expr{call("nextval"), call("currval")}}
+		p := Projection{ProjectList: []*plan.Expr{call("nextval", seq), call("currval", seq)}}
 		write, read := 0, 1
 		if before {
 			p.ProjectList[0], p.ProjectList[1] = p.ProjectList[1], p.ProjectList[0]
 			write, read = 1, 0
+		} else {
+			// A pure wrapper must not turn one allocation into one per row.
+			p.ProjectList = append(p.ProjectList, call("concat", seq, call("currval", seq)))
 		}
 		base := proc.Mp().CurrNB()
 		require.NoError(t, p.PrepareProjection(proc))
-		require.Equal(t, before, p.sequence != nil)
 		calls, value := 0, 0
 		for _, size := range []int{4, 2} {
 			writer := p.ProjectExecutors[write].(*FunctionExpressionExecutor)
@@ -84,6 +91,8 @@ func TestSequenceProjectionBatchAndReset(t *testing.T) {
 				want := start + i + 1
 				if before {
 					want--
+				} else {
+					require.Equal(t, "s"+strconv.Itoa(want), string(out.Vecs[2].GetBytesAt(i)))
 				}
 				require.Equal(t, strconv.Itoa(want), string(out.Vecs[read].GetBytesAt(i)))
 			}
@@ -118,24 +127,19 @@ func TestSequenceProjectionTemporalScale(t *testing.T) {
 	})
 	require.NoError(t, err)
 	p := &SequenceProjection{columns: []int{0}, values: make([]*vector.Vector, 1)}
-	for _, tc := range []struct {
-		scales []int64
-		want   int32
-	}{
-		{[]int64{1, 6, 3}, 6},
-		{[]int64{2, 1}, 2},
-		{[]int64{0}, 0},
-	} {
+	// Only the second batch needs all six digits, but a consumer may
+	// already have taken its output type from the first batch.
+	for _, scales := range [][]int64{{1, 2}, {6, 3}, {0}} {
 		in := batch.NewWithSize(1)
 		in.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-		require.NoError(t, vector.AppendFixedList(in.Vecs[0], tc.scales, nil, proc.Mp()))
-		in.SetRowCount(len(tc.scales))
+		require.NoError(t, vector.AppendFixedList(in.Vecs[0], scales, nil, proc.Mp()))
+		in.SetRowCount(len(scales))
 		require.NoError(t, p.evalRows(proc, in, []ExpressionExecutor{exec}))
 		got := p.values[0]
-		require.Equal(t, tc.want, got.GetType().Scale)
-		require.Equal(t, len(tc.scales), got.Length())
+		require.Equal(t, int32(6), got.GetType().Scale)
+		require.Equal(t, len(scales), got.Length())
 		values := vector.MustFixedColWithTypeCheck[types.Timestamp](got)
-		for i, scale := range tc.scales {
+		for i, scale := range scales {
 			require.Equal(t, types.UnixNanoToTimestamp(proc.GetUnixTime()).TruncateToScale(int32(scale)), values[i])
 		}
 		exec.ResetForNextQuery()

@@ -64,15 +64,27 @@ create sequence precision_seq start 1;
 prepare precision_stmt from 'select length(cast(t as char)) as width, cast(t as char)=rpad(expected,length(cast(t as char)),''0'') as same_value from (select now(cast(nextval(''precision_seq'') as signed)) as t, cast(now(cast(currval(''precision_seq'') as signed)) as char) as expected from src limit 3) q';
 execute precision_stmt;
 ➤ width[-5,64,0]  ¦  same_value[-7,1,0]  𝄀
-23  ¦  1  𝄀
-23  ¦  1  𝄀
-23  ¦  1
+26  ¦  1  𝄀
+26  ¦  1  𝄀
+26  ¦  1
 execute precision_stmt;
 ➤ width[-5,64,0]  ¦  same_value[-7,1,0]  𝄀
 26  ¦  1  𝄀
 26  ¦  1  𝄀
 26  ¦  1
 deallocate prepare precision_stmt;
+create sequence top_seq increment by 5 start with 1;
+select k, n, prec, length(cast(t as char)) as width, cast(t as char)=expected as same_value,
+length(cast(d as char)) as cast_width from (
+select result as k, if(result in (1,8192),nextval('top_seq'),null) as n,
+lastval() as prec,
+date_add(now(cast(if(result=8192,'1',lastval()) as signed)), interval 1 second) as t,
+cast(date_add(now(6), interval 1 second) as char) as expected,
+cast(now(cast(lastval() as signed)) as datetime(2)) as d
+from generate_series(1,8193) g order by k desc limit 1
+) q;
+➤ k[-5,64,0]  ¦  n[12,-1,0]  ¦  prec[12,-1,0]  ¦  width[-5,64,0]  ¦  same_value[-7,1,0]  ¦  cast_width[-5,64,0]  𝄀
+8193  ¦  null  ¦  6  ¦  26  ¦  1  ¦  22
 create sequence large_seq start 1;
 truncate table dst;
 insert into dst select result, nextval('large_seq'), currval('large_seq'), lastval() from generate_series(1,16385) g;

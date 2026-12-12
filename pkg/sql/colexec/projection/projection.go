@@ -54,7 +54,7 @@ func (projection *Projection) Prepare(proc *process.Process) (err error) {
 		if err != nil {
 			return err
 		}
-		projection.ctr.sequence = colexec.PrepareSequenceProjection(projection.ProjectList, projection.ctr.projExecutors)
+		projection.ctr.sequence = colexec.PrepareSequenceProjection(projection.ctr.projExecutors)
 		projection.ctr.buf = batch.NewWithSize(len(projection.ProjectList))
 	}
 	return err

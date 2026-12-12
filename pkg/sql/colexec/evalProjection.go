@@ -40,7 +40,7 @@ func (projection *Projection) PrepareProjection(proc *process.Process) (err erro
 		}
 	}
 	if projection.projectBat == nil {
-		projection.sequence = PrepareSequenceProjection(projection.ProjectList, projection.ProjectExecutors)
+		projection.sequence = PrepareSequenceProjection(projection.ProjectExecutors)
 		projection.projectBat = batch.NewOffHeapWithSize(len(projection.ProjectList))
 	}
 
