@@ -17,6 +17,7 @@ package function
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -24,6 +25,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBranchCatalogTablesUseCallerAccount(t *testing.T) {
+	require.False(t, isClusterTable(catalog.MO_CATALOG, catalog.MO_BRANCH_ORIGIN))
+	require.False(t, isClusterTable(catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA))
+	require.True(t, isClusterTable(catalog.MO_CATALOG, catalog.MO_ISCP_LOG))
+}
 
 func TestCastIndexToValueDisplaysEnumErrorMemberAsEmptyString(t *testing.T) {
 	proc := testutil.NewProcess(t)
