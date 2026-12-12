@@ -114,6 +114,12 @@ func (a *AnalyticAllocation) FreeMetadata() {
 	a.budget, a.metadata = nil, 0
 }
 
+// AnalyticSliceBytes returns the backing capacity charged by GrowAnalyticSlice.
+func AnalyticSliceBytes[T any](slice []T) uint64 {
+	var item T
+	return uint64(cap(slice)) * uint64(unsafe.Sizeof(item))
+}
+
 // GrowAnalyticSlice keeps pointer-bearing directories on the Go heap while
 // charging their actual capacity, including the copy peak on expansion.
 func GrowAnalyticSlice[T any](old []T, length int, proc *process.Process, a *AnalyticAllocation) ([]T, error) {
@@ -141,7 +147,7 @@ func GrowAnalyticSlice[T any](old []T, length int, proc *process.Process, a *Ana
 	}
 	next := make([]T, length, capacity)
 	copy(next, old)
-	a.ReleaseMetadata(uint64(cap(old)) * width)
+	a.ReleaseMetadata(AnalyticSliceBytes(old))
 	return next, nil
 }
 

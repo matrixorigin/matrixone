@@ -448,12 +448,13 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 	}
 
 	b.insideAgg = true
+	distinct := astExpr.Type == tree.FUNC_TYPE_DISTINCT
 	var expr *plan.Expr
 	var err error
 	if spec, ok := orderedSetAggregateSpecFor(funcName, astExpr.WithinGroup); ok {
 		expr, err = b.bindOrderedSetAggregate(funcName, astExpr, spec, depth, isRoot)
 	} else {
-		expr, err = b.bindPreparedNumericFuncExpr(funcName, astExpr.Exprs, depth)
+		expr, err = b.bindPreparedNumericFuncExpr(funcName, astExpr.Exprs, depth, distinct)
 	}
 	if err != nil {
 		b.insideAgg = false
@@ -471,7 +472,7 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 	// it unexpanded would let downstream either nil-deref, error as NYI, or
 	// silently collapse to the subquery's first column. Reject it explicitly.
 	f := expr.GetF()
-	if funcName == "count" && astExpr.Type == tree.FUNC_TYPE_DISTINCT &&
+	if funcName == "count" && distinct &&
 		len(f.Args) == 1 && f.Args[0].Typ.Id == int32(types.T_tuple) {
 		list := f.Args[0].GetList()
 		if list == nil {
@@ -481,7 +482,7 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 		f.Args = list.List
 	}
 
-	if astExpr.Type == tree.FUNC_TYPE_DISTINCT {
+	if distinct {
 		if funcName != "max" && funcName != "min" && funcName != "any_value" {
 			expr.GetF().Func.Obj = int64(uint64(expr.GetF().Func.Obj) | function.Distinct)
 		}

@@ -53,7 +53,7 @@ func (b *stubWindowBinder) bindFuncExprImplByAstExpr(name string, args []tree.Ex
 	return b.bindFuncExprFunc(name, args, depth)
 }
 
-func (b *stubWindowBinder) bindPreparedNumericFuncExpr(name string, args []tree.Expr, depth int32) (*planpb.Expr, error) {
+func (b *stubWindowBinder) bindPreparedNumericFuncExpr(name string, args []tree.Expr, depth int32, _ bool) (*planpb.Expr, error) {
 	return b.bindFuncExprImplByAstExpr(name, args, depth)
 }
 
@@ -1906,7 +1906,7 @@ func TestBindWindowFuncExprValidationAndHelpers(t *testing.T) {
 		require.ErrorContains(t, err, "window function result in another window function")
 	})
 
-	t.Run("distinct window func is rejected", func(t *testing.T) {
+	t.Run("multi-argument DISTINCT COUNT window is rejected", func(t *testing.T) {
 		binder := &stubWindowBinder{
 			bindExprFunc: func(tree.Expr, int32, bool) (*planpb.Expr, error) {
 				return makePlan2Int64ConstExprWithType(1), nil
@@ -1923,9 +1923,9 @@ func TestBindWindowFuncExprValidationAndHelpers(t *testing.T) {
 		_, err := bindWindowFuncExpr(
 			binder,
 			ctx,
-			"sum",
+			"count",
 			testWindowFuncExpr(
-				"sum",
+				"count",
 				tree.FUNC_TYPE_DISTINCT,
 				&tree.WindowSpec{
 					OrderBy:  tree.OrderBy{tree.NewOrder(testNumVal(1), tree.Ascending, tree.DefaultNullsPosition, false)},
@@ -1940,12 +1940,12 @@ func TestBindWindowFuncExprValidationAndHelpers(t *testing.T) {
 						},
 					},
 				},
-				testNumVal(1),
+				testNumVal(1), testNumVal(2),
 			),
 			0,
 			true,
 		)
-		require.Error(t, err)
+		require.ErrorContains(t, err, "DISTINCT in window function")
 	})
 
 	t.Run("groups frame is rejected", func(t *testing.T) {
@@ -2395,6 +2395,44 @@ func TestNtileRequiresRowIndependentBuckets(t *testing.T) {
 // same encoding constructWindow reads), while every other DISTINCT window
 // aggregate (here sum, covered also by the validation subtests above)
 // stays NYI.
+func TestScalarDistinctWindowBinding(t *testing.T) {
+	for _, tc := range []struct {
+		call string
+		id   int32
+		typ  types.T
+	}{
+		{"count(distinct n_name)", function.COUNT, types.T_int64},
+		{"count(distinct '*')", function.COUNT, types.T_int64},
+		{"sum(distinct cast(n_nationkey as double))", function.SUM, types.T_float64},
+		{"avg(distinct cast(n_nationkey as double))", function.AVG, types.T_float64},
+	} {
+		t.Run(tc.call, func(t *testing.T) {
+			query, err := buildNamedWindowPlan(t, "select "+tc.call+` over w from nation
+				window w as (order by n_nationkey rows between 2 preceding and 1 following)`)
+			require.NoError(t, err)
+			w := firstWindowSpec(t, query)
+			require.Equal(t, int32(tc.typ), w.WindowFunc.Typ.Id)
+			f := w.WindowFunc.GetF()
+			require.Len(t, f.Args, 1)
+			require.NotZero(t, uint64(f.Func.Obj)&function.Distinct)
+			id, _ := function.DecodeOverloadID(int64(uint64(f.Func.Obj) & function.DistinctMask))
+			require.Equal(t, tc.id, id)
+		})
+	}
+
+	for _, call := range []string{
+		"min(distinct n_nationkey)",
+		"count(distinct n_nationkey, n_regionkey)",
+		"count(distinct (n_nationkey, n_regionkey))",
+		"count(distinct (select n_nationkey, n_regionkey from nation limit 1))",
+	} {
+		t.Run(call, func(t *testing.T) {
+			_, err := buildNamedWindowPlan(t, "select "+call+" over () from nation")
+			require.ErrorContains(t, err, "DISTINCT in window function")
+		})
+	}
+}
+
 func TestQuantileExactWeightedDistinctWindowBinding(t *testing.T) {
 	const quantileObj = int64(1234)
 	quantileWindowFunc := func() *planpb.Expr {

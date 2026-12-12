@@ -614,6 +614,49 @@ func TestAppendCanonicalValueSizeMatchesEncoding(t *testing.T) {
 	}
 }
 
+func TestBindCanonicalValueMatchesScalar(t *testing.T) {
+	mxfp8, err := types.AppendBlockScaled(nil, types.BlockScaledMXFP8, []float32{1, 2})
+	require.NoError(t, err)
+	nvfp4, err := types.AppendBlockScaled(nil, types.BlockScaledNVFP4, []float32{1, 2})
+	require.NoError(t, err)
+	scaled := types.T_float32.ToType()
+	scaled.Scale = 1
+	collated := types.NewWithCharset(types.T_char, 32, 0, types.CharsetUTF8MB4UnicodeCI)
+
+	for _, tc := range []struct {
+		name   string
+		typ    types.Type
+		values [][]byte
+	}{
+		{"raw", types.T_varchar.ToType(), [][]byte{[]byte("raw "), nil}},
+		{"collated char", collated, [][]byte{[]byte("Straße "), {0xff}}},
+		{"pad space", types.T_char.ToType(), [][]byte{[]byte("a  "), []byte(" ")}},
+		{"json", types.T_json.ToType(), [][]byte{mustEncodeJSON(t, "[1.0,2]"), {0xff}}},
+		{"scaled float", scaled, [][]byte{types.EncodeFixed(float32(1.24)), {1}}},
+		{"double", types.T_float64.ToType(), [][]byte{types.EncodeFixed(math.Copysign(0, -1)), {1}}},
+		{"vecf32", types.T_array_float32.ToType(), [][]byte{types.ArrayToBytes([]float32{float32(math.Copysign(0, -1))}), {1}}},
+		{"vecf64", types.T_array_float64.ToType(), [][]byte{types.ArrayToBytes([]float64{math.Copysign(0, -1)}), {1}}},
+		{"vecbf16", types.T_array_bf16.ToType(), [][]byte{{0, 0x80}, {1}}},
+		{"vecf16", types.T_array_float16.ToType(), [][]byte{{0, 0x80}, {1}}},
+		{"vecf8", types.T_array_float8.ToType(), [][]byte{mxfp8, {1}}},
+		{"vecf4", types.T_array_float4.ToType(), [][]byte{nvfp4, {1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codec := BindCanonicalValue(tc.typ)
+			for _, value := range tc.values {
+				size := codec.Size(value)
+				require.Equal(t, CanonicalValueSize(tc.typ, value), size)
+				dst := make([]byte, 1, 1+size)
+				dst[0] = 0x42
+				got := codec.Append(dst, value)
+				require.Equal(t, 1+size, len(got))
+				require.Equal(t, AppendCanonicalValue([]byte{0x42}, tc.typ, value), got)
+				require.Same(t, &dst[0], &got[0], "append must reuse the reserved capacity")
+			}
+		})
+	}
+}
+
 func TestCanonicalValuesEqualDoesNotMaterializeCanonicalPayload(t *testing.T) {
 	tests := []struct {
 		name  string

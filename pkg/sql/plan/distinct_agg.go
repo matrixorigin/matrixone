@@ -237,25 +237,23 @@ func normalizeUnrewrittenDistinctAggArguments(ctx context.Context, node *plan.No
 		}
 		for i := range f.Args {
 			var err error
-			if functionID == function.COUNT {
-				var key *plan.Expr
-				var isEnum bool
-				key, isEnum, err = enumEqualityKey(ctx, f.Args[i])
-				if err != nil {
-					return err
-				}
-				if isEnum {
-					f.Args[i] = key
-					continue
-				}
-			}
-			f.Args[i], err = appendPadSpaceComparisonCastIfNeeded(ctx, f.Args[i])
+			f.Args[i], err = normalizeDistinctAggArgument(ctx, functionID, f.Args[i])
 			if err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func normalizeDistinctAggArgument(ctx context.Context, functionID int32, arg *plan.Expr) (*plan.Expr, error) {
+	if functionID == function.COUNT {
+		key, isEnum, err := enumEqualityKey(ctx, arg)
+		if err != nil || isEnum {
+			return key, err
+		}
+	}
+	return appendPadSpaceComparisonCastIfNeeded(ctx, arg)
 }
 
 // A semantic equality key is not a functional dependency proof. A rewritten
