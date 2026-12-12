@@ -314,3 +314,90 @@ func TestAdmissionProcessPoolBlockedByExclusive(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, next.Release()) })
 }
+
+// admissionWaitContext exposes the first retry wait, after an unsuccessful
+// lock attempt. It lets tests order contenders without scheduling sleeps.
+type admissionWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *admissionWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestWaitingExclusiveAdmissionStopsNewPoolMembers(t *testing.T) {
+	t.Setenv(ProcessPoolSizeEnv, "2")
+	for _, cancelExclusive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%v", cancelExclusive), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			path := filepath.Join(t.TempDir(), "cluster.lock")
+			first, err := NewManager(path, time.Millisecond).Acquire(ctx, AllowConcurrentProcesses)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, first.Release()) })
+
+			type acquisition struct {
+				waiting chan struct{}
+				done    chan struct{}
+				cancel  context.CancelFunc
+				lease   *Lease
+				err     error
+			}
+			start := func(mode Mode) *acquisition {
+				child, stop := context.WithCancel(ctx)
+				a := &acquisition{waiting: make(chan struct{}), done: make(chan struct{}), cancel: stop}
+				observed := &admissionWaitContext{Context: child, waiting: a.waiting}
+				go func() {
+					a.lease, a.err = NewManager(path, time.Millisecond).Acquire(observed, mode)
+					close(a.done)
+				}()
+				t.Cleanup(func() {
+					stop()
+					<-a.done
+					if a.lease != nil {
+						require.NoError(t, a.lease.Release())
+					}
+				})
+				return a
+			}
+			waitForRetry := func(a *acquisition) {
+				select {
+				case <-a.waiting:
+				case <-a.done:
+					t.Fatalf("contender bypassed admission wait: %v", a.err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			finish := func(a *acquisition) {
+				select {
+				case <-a.done:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+
+			exclusive := start(Exclusive)
+			waitForRetry(exclusive) // The existing pool member still holds the gate.
+			late := start(AllowConcurrentProcesses)
+			waitForRetry(late) // Slot 1 is free, but the exclusive waiter owns admission.
+			if cancelExclusive {
+				exclusive.cancel()
+				finish(exclusive)
+				require.ErrorIs(t, exclusive.err, context.Canceled)
+				require.Nil(t, exclusive.lease)
+			} else {
+				require.NoError(t, first.Release())
+				finish(exclusive)
+				require.NoError(t, exclusive.err)
+				require.NoError(t, exclusive.lease.Release())
+			}
+			finish(late)
+			require.NoError(t, late.err)
+			require.NotNil(t, late.lease)
+		})
+	}
+}
