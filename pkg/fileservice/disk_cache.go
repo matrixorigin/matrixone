@@ -434,6 +434,11 @@ func (d *DiskCache) read(
 		if err != nil {
 			return openedDiskCacheFile{}, false, nil
 		}
+		// A path wait or an open can span Close and directory reuse.
+		if d.async.ctx.Err() != nil {
+			_ = diskFile.Close()
+			return openedDiskCacheFile{}, false, nil
+		}
 		opened = openedDiskCacheFile{
 			file:       diskFile,
 			generation: generation,
@@ -567,15 +572,8 @@ func (d *DiskCache) read(
 			if err != nil {
 				return err, nil
 			}
-			if doneReindex, ok := d.tryStartReadReindex(diskPath, opened.generation); ok {
-				var reindexErr error
-				func() {
-					defer func() { reindexErr = doneReindex() }()
-					d.cache.Set(ctx, diskPath, struct{}{}, fileSize(stat))
-				}()
-				if reindexErr != nil {
-					return reindexErr, nil
-				}
+			if err := d.reindexRead(ctx, diskPath, opened.generation, fileSize(stat)); err != nil {
+				return err, nil
 			}
 		}
 		LogEvent(ctx, str_disk_cache_update_states_end)
@@ -785,6 +783,13 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 				d.releaseAsyncFileFinalizeReservation(diskPath)
 			}
 		}()
+	} else if claimPublication == nil {
+		// The async worker already holds an admission. Synchronous range
+		// and whole-file fills must also finish cleanup before directory reuse.
+		if !d.async.beginForeground() {
+			return false, nil
+		}
+		defer d.async.endForeground()
 	}
 
 	// Register after the admission release so quota recovery and its unlink
@@ -1143,6 +1148,20 @@ func (d *DiskCache) invalidatePathReadsLocked(path string) {
 	delete(d.updatingPaths.readGenerations, path)
 }
 
+// Reindexing can inherit an eviction or deletion. Release ownership
+// before calling the reader's decoder or stream destination.
+func (d *DiskCache) reindexRead(ctx context.Context, path string, generation uint64, size int64) (err error) {
+	if !d.async.beginForeground() {
+		return nil
+	}
+	defer d.async.endForeground()
+	if done, ok := d.tryStartReadReindex(path, generation); ok {
+		defer func() { err = done() }()
+		d.cache.Set(ctx, path, struct{}{}, size)
+	}
+	return nil
+}
+
 func (d *DiskCache) tryStartReadReindex(
 	path string,
 	generationID uint64,
@@ -1376,6 +1395,10 @@ func (d *DiskCache) DeletePaths(
 // First revoke publication for queued fills and transfer physical removal to
 // the current path owner. Readers cannot open that path until removal finishes.
 func (d *DiskCache) deletePathsAfterStorage(ctx context.Context, canonical []string) error {
+	if !d.async.beginForeground() {
+		return os.ErrClosed
+	}
+	defer d.async.endForeground()
 	d.reads.invalidate(canonical)
 	targets, err := d.diskPathsForDelete(canonical)
 	deletions := make([]*diskCachePathDeletion, 0, len(targets))
@@ -1437,7 +1460,26 @@ func (d *DiskCache) unlinkDiskPath(path string) error {
 }
 
 func (d *DiskCache) Evict(ctx context.Context, done chan int64) {
-	d.cache.Evict(ctx, done, 0)
+	if !d.async.beginForeground() {
+		if done != nil {
+			done <- max(d.cache.Capacity(), 0)
+		}
+		return
+	}
+
+	// Capacity can change during eviction. Forward the LRU's actual target
+	// after releasing the directory, even if the caller is not receiving yet.
+	var result chan int64
+	if done != nil {
+		result = make(chan int64, 1)
+	}
+	func() {
+		defer d.async.endForeground()
+		d.cache.Evict(ctx, result, 0)
+	}()
+	if done != nil {
+		done <- <-result
+	}
 }
 
 func fileSize(info fs.FileInfo) int64 {

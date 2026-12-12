@@ -33,9 +33,6 @@ var perProviderReads = runtime.GOMAXPROCS(0)
 var localReads = newReadBudget(perProviderReads)
 var blockingReads = newReadBudget(perProviderReads)
 
-// Optional cache reads share one source distinct from filesystem paths.
-const diskCacheReadSource = "\x00"
-
 // Only admitted workers have entries. A waiter releases its shared permit
 // before waiting for room at its source.
 type readBudget struct {
@@ -109,7 +106,7 @@ func (b *readBudget) release(source string) {
 	b.slots.Release(1)
 }
 
-func readDatalink[T any](proc *process.Process, source Datalink, cachedRange bool, read func(context.Context, fileservice.FileService) (T, error)) (T, error) {
+func readDatalink[T any](proc *process.Process, source Datalink, read func(context.Context, fileservice.FileService) (T, error)) (T, error) {
 	ctx, fs := proc.Ctx, proc.GetFileService()
 	if err := ctx.Err(); err != nil {
 		var zero T
@@ -123,7 +120,7 @@ func readDatalink[T any](proc *process.Process, source Datalink, cachedRange boo
 		var zero T
 		return zero, err
 	}
-	mode, key := fileservice.SQLReadModeForPath(fs, source.MoPath, path, cachedRange, false)
+	mode, key := fileservice.SQLReadModeForPath(fs, source.MoPath, path, false, false)
 	return readClassifiedDatalink(proc, mode, key, read, nil)
 }
 
@@ -147,13 +144,6 @@ func readClassifiedDatalink[T any](proc *process.Process, mode fileservice.SQLRe
 	switch mode {
 	case fileservice.SQLReadLocal:
 		releaseIO, err = localReads.acquire(ctx, source, true)
-	case fileservice.SQLReadDiskCache:
-		releaseIO, err = localReads.acquire(ctx, diskCacheReadSource, false)
-		if releaseIO != nil {
-			releaseIO = sync.OnceFunc(releaseIO)
-		} else {
-			ctx = fileservice.WithSQLDiskCacheRead(ctx, nil)
-		}
 	case fileservice.SQLReadBlocking:
 		releaseIO, err = blockingReads.acquire(ctx, source, true)
 	}
@@ -180,9 +170,6 @@ func readClassifiedDatalink[T any](proc *process.Process, mode fileservice.SQLRe
 	started := time.Now()
 	result, err = async.Await(ctx, releaseIO, func(worker context.Context) (T, error) {
 		worker = fileservice.WithSQLFileAccess(worker, account, role)
-		if mode == fileservice.SQLReadDiskCache {
-			worker = fileservice.WithSQLDiskCacheRead(worker, releaseIO)
-		}
 		worker = perfcounter.WithCounterSet(worker, counters)
 		worker = statistic.ContextWithStatsInfo(worker, stats)
 		return read(worker, fs)
