@@ -174,6 +174,7 @@ type tunnel struct {
 		phase                    responsePhase
 		legacyResultEOFSeen      bool
 		prepareMetadataRemaining uint32
+		commitSet                func() // at most one SET, cleared on every request reset
 		// pendingLongData records whether a later backend response has fenced
 		// each statement's most recent COM_STMT_SEND_LONG_DATA. An unfenced
 		// entry cannot be reconciled through the query service because the
@@ -699,6 +700,7 @@ func (t *tunnel) resetTrackedRequestLocked() {
 	// gated until the final packet is forwarded. A valid backend response only
 	// arrives after both substates have already closed.
 	t.requestBoundary.inFlight = false
+	t.requestBoundary.commitSet = nil
 	t.requestBoundary.command = 0
 	t.requestBoundary.statementID = 0
 	t.requestBoundary.statementIDValid = false
@@ -872,6 +874,9 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		return
 	}
 	if status, ok := okPacketStatus(msg); ok {
+		if s.commitSet != nil && status&frontend.SERVER_MORE_RESULTS_EXISTS == 0 {
+			s.commitSet()
+		}
 		t.finishTrackedResponseLocked(status, true)
 		return
 	}

@@ -2980,44 +2980,31 @@ func Test_connectToBackend_UsesRouteSelectedOnlyForFirstLogin(t *testing.T) {
 	require.Greater(t, router.routeForTransferCalls, 0, "migration must use RouteForTransfer when available")
 }
 
+func trackSetForTest(t *testing.T, cc *clientConn, sql string) {
+	t.Helper()
+	packet := packetToBytes(&frontend.Packet{Payload: append([]byte{byte(frontend.COM_QUERY)}, sql...)})
+	cc.tun.trackClientRequest(packet)
+	event, consumed := makeEvent(packet, &msgBuf{})
+	require.False(t, consumed)
+	require.IsType(t, &setVarEvent{}, event)
+	event.(*setVarEvent).waitC = make(chan struct{}, 1)
+	require.NoError(t, cc.HandleEvent(t.Context(), event, nil))
+	event.wait()
+	require.True(t, cc.tun.hasUntransferableClientState())
+}
+
 func TestHandleSetVar(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	var cc clientConn
-	cc.migration.setVarStmtMap = make(map[string]struct{})
-	e0 := &setVarEvent{
-		baseEvent:  baseEvent{waitC: make(chan struct{}, 5)},
-		stmt:       "set autocommit=0",
-		systemStmt: "set autocommit = 0",
+	cc := &clientConn{tun: &tunnel{}}
+	for _, value := range []string{"0", "0", "1", "0", "1"} {
+		stmt := "set autocommit=" + value
+		trackSetForTest(t, cc, stmt)
+		cc.tun.trackServerResponse([]byte{7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0})
+		require.False(t, cc.tun.hasUntransferableClientState())
+		require.Equal(t, stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
 	}
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 1, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 1, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 1, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 1, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	e1 := &setVarEvent{
-		baseEvent:  baseEvent{waitC: make(chan struct{}, 5)},
-		stmt:       "set autocommit=1",
-		systemStmt: "set autocommit = 1",
-	}
-	require.NoError(t, cc.handleSetVar(e1))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e1.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e1))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e1.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
+	require.Len(t, cc.migration.setVarStmtMap, 2)
+	require.Equal(t, []string{"set autocommit=0", "set autocommit=1"}, cc.migration.setVarStmts)
 	require.Equal(t, []string{"set autocommit = 0", "set autocommit = 1"}, cc.migration.systemSetVarStmts)
 }
 

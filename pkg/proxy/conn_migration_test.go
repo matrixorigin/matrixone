@@ -490,6 +490,33 @@ func TestQueryServiceMigrateToRejectsTemporaryTablesForPreV38Target(t *testing.T
 	})
 }
 
+func TestRejectedSetMigration(t *testing.T) {
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
+	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
+		assert.Equal(t, []string{"set autocommit = 1"}, req.MigrateConnToRequest.SetVarStmts)
+		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{PrincipalVerified: true, Success: true}
+		return nil
+	}
+	runTestWithQueryServiceHandler(t, cn, handler, func(cc *clientConn, _ string) {
+		cc.tun = &tunnel{}
+		trackSetForTest(t, cc, "set names latin1")
+		require.Empty(t, cc.migration.setVarStmts)
+		cc.tun.trackServerResponse([]byte{4, 0, 0, 1, 0xff, 0x5b, 4, 'x'})
+		require.False(t, cc.tun.hasUntransferableClientState())
+		require.Empty(t, cc.migration.systemSetVarStmts)
+		trackSetForTest(t, cc, "set autocommit=1")
+		require.Empty(t, cc.migration.setVarStmts)
+		cc.tun.trackServerResponse([]byte{7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0})
+		require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
+		local, remote := net.Pipe()
+		defer remote.Close()
+		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
+		defer sc.Close()
+		info := &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{}, UserDefinedVarsExported: true, UserLevelLockReleaseSupported: true, LastInsertIDExported: true}
+		require.NoError(t, cc.migrateConnTo(sc, info))
+	})
+}
+
 func TestQueryServiceMigrateToCarriesTypedUserVariables(t *testing.T) {
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
 	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {

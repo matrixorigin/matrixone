@@ -758,9 +758,22 @@ func (c *clientConn) KillCurrentBackendConn(sc ServerConn) error {
 	return nil
 }
 
-// handleSetVar handles the set variable event.
+// The event runs before the request is forwarded. Publish the journal entry
+// with the corresponding CN response, before the tunnel can admit migration.
 func (c *clientConn) handleSetVar(e *setVarEvent) error {
 	defer e.notify()
+	if c.tun != nil {
+		s := &c.tun.requestBoundary
+		s.Lock()
+		defer s.Unlock()
+		if s.inFlight && !s.ambiguous && s.command == frontend.COM_QUERY && !s.localInfileUpload && !s.requestContinuation {
+			s.commitSet = func() { c.recordSuccessfulSet(e) }
+		}
+	}
+	return nil
+}
+
+func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 	if c.migration.setVarStmtMap == nil {
 		c.migration.setVarStmtMap = make(map[string]struct{})
 	}
@@ -771,7 +784,6 @@ func (c *clientConn) handleSetVar(e *setVarEvent) error {
 	if e.systemStmt != "" {
 		recordSetVarStmt(&c.migration.systemSetVarStmts, c.migration.systemSetVarStmtMap, e.systemStmt)
 	}
-	return nil
 }
 
 func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string) {

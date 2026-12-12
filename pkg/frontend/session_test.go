@@ -840,7 +840,7 @@ func TestSession_Migrate(t *testing.T) {
 					Value: plan2.MakePlan2StringConstExprWithType("ONLY_FULL_GROUP_BY"),
 				},
 			},
-			SetVarStmts: []string{"set sql_mode = @mode"},
+			SetVarStmts: []string{"set sql_mode = 'ONLY_FULL_GROUP_BY'"},
 			PrepareStmts: []*query.PrepareStmt{
 				{Name: "p1", SQL: `select ?`},
 				{Name: "p2", SQL: `select ?`},
@@ -904,6 +904,27 @@ func TestSession_Migrate(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
 		require.Equal(t, uint64(9), s.GetLastInsertID())
 		require.Equal(t, uint64(9), s.GetProc().GetLastInsertID())
+	})
+
+	t.Run("partial snapshot rejects dependent system assignment", func(t *testing.T) {
+		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
+		runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
+		InitServerLevelVars(sid)
+		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
+		target := genSession(gomock.NewController(t), "d1", nil)
+		defer target.Close()
+		before, err := target.GetSessionSysVar("time_zone")
+		require.NoError(t, err)
+		// Source executed SET @z = '+01:00', SET time_zone = @z, then SET @z = '+02:00'.
+		err = Migrate(t.Context(), target, &query.MigrateConnToRequest{
+			Principal: principal, LastInsertIDExported: true, UserDefinedVarsExported: true,
+			UserDefinedVars: []*query.MigrateUserDefinedVar{{Name: "z", Value: plan2.MakePlan2StringConstExprWithType("+02:00")}},
+			SetVarStmts:     []string{"set time_zone = @z"},
+		})
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+		after, err := target.GetSessionSysVar("time_zone")
+		require.NoError(t, err)
+		require.Equal(t, before, after)
 	})
 
 	t.Run("typed user variables", func(t *testing.T) {

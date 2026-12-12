@@ -357,12 +357,9 @@ func migrationSystemSet(ctx context.Context, ses *Session, sql string) (*tree.Se
 		if !assignment.System && !assignment.SetNames {
 			continue
 		}
-		// A direct SET sql_mode = @mode reads the already installed
-		// snapshot. An expression depending on a user variable may have
-		// observed an earlier value and cannot be reconstructed.
-		variable, direct := assignment.Value.(*tree.VarExpr)
-		if assignment.Global || (!assignment.SetNames && !(direct && !variable.System) &&
-			!migrationReplayableSetValue(assignment.Value)) {
+		// The user snapshot only records final values. Even a bare @var
+		// may have changed since this system assignment was evaluated.
+		if assignment.Global || (!assignment.SetNames && !migrationReplayableSetValue(assignment.Value)) {
 			stmt.Free()
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
