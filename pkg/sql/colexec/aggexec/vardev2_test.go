@@ -397,7 +397,6 @@ func TestVarianceFiniteRange(t *testing.T) {
 					t.Helper()
 					state, ok := agg.(*varStdDevExec[float64, float64])
 					require.True(t, ok)
-					require.False(t, state.legacyState)
 					require.Len(t, state.state, 1)
 					wantTypes := []types.Type{types.T_int64.ToType(), param, param, types.T_int64.ToType()}
 					require.Equal(t, wantTypes, state.aggInfo.stateTypes)
@@ -685,56 +684,6 @@ func BenchmarkUpdateVarianceStateNormalRange(b *testing.B) {
 	}
 }
 
-func TestLegacyVarianceStateKeepsPreV35WireLayout(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	param := types.New(types.T_decimal128, 38, 20)
-
-	legacy := makeVarPopExec(mp, AggIdOfVarPop, false, param, true).(*varStdDevExec[float64, types.Decimal128])
-	defer legacy.Free()
-	require.True(t, legacy.legacyState)
-	require.Len(t, legacy.aggInfo.stateTypes, 3)
-
-	stable := makeVarPopExec(mp, AggIdOfVarPop, false, param).(*varStdDevExec[float64, types.Decimal128])
-	defer stable.Free()
-	require.False(t, stable.legacyState)
-	require.Len(t, stable.aggInfo.stateTypes, 5)
-
-	stableInt := makeVarPopExec(mp, AggIdOfVarPop, false, types.T_int64.ToType()).(*varStdDevExec[float64, int64])
-	defer stableInt.Free()
-	require.Len(t, stableInt.aggInfo.stateTypes, 5)
-	require.Equal(t, types.T_int64, stableInt.aggInfo.stateTypes[4].Oid)
-
-	stableUint := makeVarPopExec(mp, AggIdOfVarPop, false, types.T_uint64.ToType()).(*varStdDevExec[float64, uint64])
-	defer stableUint.Free()
-	require.Len(t, stableUint.aggInfo.stateTypes, 5)
-	require.Equal(t, types.T_uint64, stableUint.aggInfo.stateTypes[4].Oid)
-
-	stableFloat := makeVarPopExec(mp, AggIdOfVarPop, false, types.T_float64.ToType()).(*varStdDevExec[float64, float64])
-	defer stableFloat.Free()
-	require.Len(t, stableFloat.aggInfo.stateTypes, 4)
-
-	stableInt32 := makeVarPopExec(mp, AggIdOfVarPop, false, types.T_int32.ToType()).(*varStdDevExec[float64, int32])
-	defer stableInt32.Free()
-	require.Len(t, stableInt32.aggInfo.stateTypes, 4)
-
-	stableBit := makeVarPopExec(mp, AggIdOfVarPop, false, types.T_bit.ToType()).(*varStdDevExec[float64, uint64])
-	defer stableBit.Free()
-	require.Len(t, stableBit.aggInfo.stateTypes, 5)
-	require.Equal(t, types.T_bit, stableBit.aggInfo.stateTypes[4].Oid)
-
-	legacyDecimal256 := makeVarPopExec(mp, AggIdOfVarPop, false,
-		types.New(types.T_decimal256, 65, 0), true).(*varStdDevExec[float64, types.Decimal256])
-	defer legacyDecimal256.Free()
-	require.Len(t, legacyDecimal256.aggInfo.stateTypes, 3)
-
-	stableDecimal256 := makeVarPopExec(mp, AggIdOfVarPop, false,
-		types.New(types.T_decimal256, 65, 0)).(*varStdDevExec[float64, types.Decimal256])
-	defer stableDecimal256.Free()
-	require.Len(t, stableDecimal256.aggInfo.stateTypes, 5)
-	require.Equal(t, types.T_decimal256, stableDecimal256.aggInfo.stateTypes[4].Oid)
-}
-
 func TestVarianceIntermediateStateWireLayouts(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -823,139 +772,30 @@ func TestVarianceIntermediateStateWireLayouts(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		for _, legacy := range []bool{true, false} {
-			layout := "v35"
-			if legacy {
-				layout = "legacy"
-			}
-			t.Run(tc.name+"/"+layout, func(t *testing.T) {
-				input := vector.NewVec(tc.param, mp)
-				defer input.Free(mp)
-				tc.append(t, input)
+		t.Run(tc.name, func(t *testing.T) {
+			input := vector.NewVec(tc.param, mp)
+			defer input.Free(mp)
+			tc.append(t, input)
 
-				source := makeVarPopExec(mp, AggIdOfVarPop, false, tc.param, legacy)
-				defer source.Free()
-				require.NoError(t, source.GroupGrow(1))
-				require.NoError(t, source.BulkFill(0, []*vector.Vector{input}))
+			source := makeVarPopExec(mp, AggIdOfVarPop, false, tc.param)
+			defer source.Free()
+			require.NoError(t, source.GroupGrow(1))
+			require.NoError(t, source.BulkFill(0, []*vector.Vector{input}))
 
-				var wire bytes.Buffer
-				require.NoError(t, source.SaveIntermediateResult(
-					1, [][]uint8{{1}}, &wire))
+			var wire bytes.Buffer
+			require.NoError(t, source.SaveIntermediateResult(
+				1, [][]uint8{{1}}, &wire))
 
-				restored := makeVarPopExec(mp, AggIdOfVarPop, false, tc.param, legacy)
-				defer restored.Free()
-				require.NoError(t, restored.UnmarshalFromReader(
-					bytes.NewReader(wire.Bytes()), mp))
-				results, err := restored.Flush()
-				require.NoError(t, err)
-				defer results[0].Free(results[0].MPool())
-				require.InEpsilon(t, 5.0, tc.read(results[0]), 1e-12)
-
-				mismatched := makeVarPopExec(mp, AggIdOfVarPop, false, tc.param, !legacy)
-				defer mismatched.Free()
-				require.Error(t, mismatched.UnmarshalFromReader(
-					bytes.NewReader(wire.Bytes()), mp),
-					"the protocol gate must prevent unlike state layouts from decoding")
-			})
-		}
+			restored := makeVarPopExec(mp, AggIdOfVarPop, false, tc.param)
+			defer restored.Free()
+			require.NoError(t, restored.UnmarshalFromReader(
+				bytes.NewReader(wire.Bytes()), mp))
+			results, err := restored.Flush()
+			require.NoError(t, err)
+			defer results[0].Free(results[0].MPool())
+			require.InEpsilon(t, 5.0, tc.read(results[0]), 1e-12)
+		})
 	}
-}
-
-func TestVarianceMergeRejectsDifferentWireLayouts(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	param := types.T_float64.ToType()
-
-	stable := makeVarPopExec(mp, AggIdOfVarPop, false, param)
-	legacy := makeVarPopExec(mp, AggIdOfVarPop, false, param, true)
-	defer stable.Free()
-	defer legacy.Free()
-	require.NoError(t, stable.GroupGrow(1))
-	require.NoError(t, legacy.GroupGrow(1))
-	require.ErrorContains(t, stable.Merge(legacy, 0, 0), "different wire layouts")
-	require.ErrorContains(t, legacy.Merge(stable, 0, 0), "different wire layouts")
-}
-
-func TestLegacyVarianceExecFillMergeAndFlush(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	param := types.T_float64.ToType()
-
-	makeInput := func(values ...float64) *vector.Vector {
-		input := vector.NewVec(param, mp)
-		for _, value := range values {
-			require.NoError(t, vector.AppendFixed(input, value, false, mp))
-		}
-		return input
-	}
-	flushFloat := func(t *testing.T, exec AggFuncExec) *vector.Vector {
-		t.Helper()
-		vecs, err := exec.Flush()
-		require.NoError(t, err)
-		require.Len(t, vecs, 1)
-		return vecs[0]
-	}
-
-	t.Run("merge-population", func(t *testing.T) {
-		leftInput := makeInput(2, 4)
-		rightInput := makeInput(6, 8)
-		defer leftInput.Free(mp)
-		defer rightInput.Free(mp)
-
-		left := makeVarPopExec(mp, AggIdOfVarPop, false, param, true)
-		right := makeVarPopExec(mp, AggIdOfVarPop, false, param, true)
-		defer left.Free()
-		defer right.Free()
-		require.NoError(t, left.GroupGrow(1))
-		require.NoError(t, right.GroupGrow(1))
-		require.NoError(t, left.BulkFill(0, []*vector.Vector{leftInput}))
-		require.NoError(t, right.BatchFill(0, []uint64{1, 1}, []*vector.Vector{rightInput}))
-		require.NoError(t, left.Merge(right, 0, 0))
-
-		result := flushFloat(t, left)
-		defer result.Free(result.MPool())
-		require.InEpsilon(t, 5.0, vector.MustFixedColNoTypeCheck[float64](result)[0], 1e-15)
-	})
-
-	t.Run("distinct-sample", func(t *testing.T) {
-		input := makeInput(2, 2, 4)
-		defer input.Free(mp)
-		exec := makeVarSampleExec(mp, AggIdOfVarSample, true, param, true)
-		defer exec.Free()
-		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
-
-		result := flushFloat(t, exec)
-		defer result.Free(result.MPool())
-		require.InEpsilon(t, 2.0, vector.MustFixedColNoTypeCheck[float64](result)[0], 1e-15)
-	})
-
-	t.Run("stddev-sample", func(t *testing.T) {
-		input := makeInput(2, 4)
-		defer input.Free(mp)
-		exec := makeStdDevSampleExec(mp, AggIdOfStdDevSample, false, param, true)
-		defer exec.Free()
-		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
-
-		result := flushFloat(t, exec)
-		defer result.Free(result.MPool())
-		require.InEpsilon(t, math.Sqrt(2), vector.MustFixedColNoTypeCheck[float64](result)[0], 1e-15)
-	})
-
-	t.Run("empty-and-singleton", func(t *testing.T) {
-		input := makeInput(7)
-		defer input.Free(mp)
-		exec := makeVarPopExec(mp, AggIdOfVarPop, false, param, true)
-		defer exec.Free()
-		require.NoError(t, exec.GroupGrow(2))
-		require.NoError(t, exec.Fill(1, 0, []*vector.Vector{input}))
-
-		result := flushFloat(t, exec)
-		defer result.Free(result.MPool())
-		require.True(t, result.IsNull(0))
-		require.Equal(t, 0.0, vector.MustFixedColNoTypeCheck[float64](result)[1])
-	})
 }
 
 func TestDecimalDeviationToFloat64Branches(t *testing.T) {
@@ -1017,15 +857,9 @@ func TestVarianceWideDecimalResults(t *testing.T) {
 	}
 	// Variance 8.1e35 is finite in DOUBLE even though the former
 	// DECIMAL(38,20) result could not represent it.
-	for _, mode := range []string{"resident", "distinct", "legacy"} {
+	for _, mode := range []string{"resident", "distinct"} {
 		t.Run("finite-variance/"+mode, func(t *testing.T) {
-			var exec AggFuncExec
-			if mode == "legacy" {
-				exec = makeVarPopExec(mp, AggIdOfVarPop, false, param, true)
-				t.Cleanup(exec.Free)
-			} else {
-				exec = varianceExec(t, mp, AggIdOfVarPop, mode == "distinct", param)
-			}
+			exec := varianceExec(t, mp, AggIdOfVarPop, mode == "distinct", param)
 			require.NoError(t, exec.GroupGrow(3))
 			require.NoError(t, exec.BulkFill(1, []*vector.Vector{leftInput}))
 			require.NoError(t, exec.BulkFill(2, []*vector.Vector{input}))
@@ -1216,14 +1050,9 @@ func TestVarianceDecimalFractionalResults(t *testing.T) {
 				{"var-pop", AggIdOfVarPop, true, true}, {"var-sample", AggIdOfVarSample, false, true},
 				{"stddev-pop", AggIdOfStdDevPop, true, false}, {"stddev-sample", AggIdOfStdDevSample, false, false},
 			} {
-				for _, mode := range []string{"resident", "distinct", "merge", "wire-merge", "legacy-wire"} {
+				for _, mode := range []string{"resident", "distinct", "merge", "wire-merge"} {
 					t.Run(agg.name+"/"+mode, func(t *testing.T) {
 						makeExec := func() AggFuncExec {
-							if mode == "legacy-wire" {
-								exec := makeVarStdDevExec(mp, agg.isVar, agg.pop, agg.id, false, tc.param, true)
-								t.Cleanup(exec.Free)
-								return exec
-							}
 							return varianceExec(t, mp, agg.id, mode == "distinct", tc.param)
 						}
 						exec := makeExec()
@@ -1231,7 +1060,7 @@ func TestVarianceDecimalFractionalResults(t *testing.T) {
 						// empty, NULL-only, singleton, and the three distinct tiny values.
 						require.NoError(t, exec.Fill(1, 3, []*vector.Vector{input}))
 						require.NoError(t, exec.Fill(2, 0, []*vector.Vector{input}))
-						if mode == "merge" || mode == "wire-merge" || mode == "legacy-wire" {
+						if mode == "merge" || mode == "wire-merge" {
 							require.NoError(t, exec.BatchFill(0, []uint64{4, 4}, []*vector.Vector{input}))
 							if mode != "merge" {
 								var wire bytes.Buffer

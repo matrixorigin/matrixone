@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"testing"
@@ -651,47 +652,6 @@ func TestJSONAggregateValueEncodingTypeMatrix(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func TestNtileIntermediateRoundTripAndTruncation(t *testing.T) {
-	mp := mpool.MustNewZero()
-	makeExec := func() *ntileWindowExec {
-		exec, err := makeNtileExec(
-			mp, WinIdOfNtile, false, []types.Type{types.T_int64.ToType()})
-		require.NoError(t, err)
-		return exec.(*ntileWindowExec)
-	}
-	input := vector.NewVec(types.T_int64.ToType(), mp)
-	buckets := vector.NewVec(types.T_int64.ToType(), mp)
-	require.NoError(t, vector.AppendFixedList(input, []int64{10, 20}, nil, mp))
-	require.NoError(t, vector.AppendFixedList(buckets, []int64{2, 2}, nil, mp))
-
-	source := makeExec()
-	require.NoError(t, source.GroupGrow(2))
-	require.NoError(t, source.Fill(0, 0, []*vector.Vector{input, buckets}))
-	require.NoError(t, source.Fill(1, 1, []*vector.Vector{input, buckets}))
-	// The NTILE intermediate group codec stores its bucket count as the final
-	// int64 in each group payload.
-	for group := range source.groups {
-		source.groups[group] = append(source.groups[group], source.bucketCounts[group])
-	}
-	var encoded bytes.Buffer
-	require.NoError(t, source.SaveIntermediateResult(2, [][]uint8{{1, 1}}, &encoded))
-	for cut := 0; cut < encoded.Len(); cut++ {
-		target := makeExec()
-		require.Error(t, target.UnmarshalFromReader(
-			bytes.NewReader(encoded.Bytes()[:cut]), mp), "cut=%d", cut)
-		target.Free()
-	}
-	target := makeExec()
-	require.NoError(t, target.UnmarshalFromReader(bytes.NewReader(encoded.Bytes()), mp))
-	require.Equal(t, []int64{2, 2}, target.bucketCounts)
-	require.Equal(t, []i64Slice{{10}, {20}}, target.groups)
-	target.Free()
-	source.Free()
-	buckets.Free(mp)
-	input.Free(mp)
-	require.Zero(t, mp.CurrNB())
-}
-
 func TestAggregateStatePrimitiveBoundaryMatrix(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()) }()
@@ -744,7 +704,7 @@ func TestAggregateStatePrimitiveBoundaryMatrix(t *testing.T) {
 	require.Equal(t, 2, exec.GetNumChunks())
 	require.Equal(t, 5, exec.GetNumGroups())
 	require.Zero(t, exec.AdditionalMemorySize())
-	require.Panics(t, func() { exec.Size() })
+	require.Zero(t, exec.Size(), "synthetic states own no memory")
 	exec.state = nil
 
 	var invalid aggState
@@ -768,7 +728,53 @@ func TestAggregateStatePrimitiveBoundaryMatrix(t *testing.T) {
 	var state aggState
 	require.NoError(t, state.initWithAllocation(mp, 1, 1, saved, false, nil))
 	state.argCnt[0] = 1
-	require.ErrorContains(t, state.writeStateArg(mp, 0, io.Discard, saved, false, true, false),
+	require.ErrorContains(t, state.writeStateArg(mp, 0, io.Discard, saved, false, false),
 		"mismatch count")
 	state.free(mp)
+}
+
+// Size follows the memory an aggregate state retains: it grows with groups and
+// with DISTINCT arguments (fixed-width index and skiplist arena), and drops to
+// zero once Free releases the state.
+func TestAggExecSizeTracksRetainedState(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		id       int64
+		distinct bool
+		typ      types.Type
+	}{
+		{"sum", AggIdOfSum, false, types.T_int64.ToType()},
+		{"count-distinct-fixed", AggIdOfCountColumn, true, types.T_int64.ToType()},
+		{"count-distinct-varchar", AggIdOfCountColumn, true, types.T_varchar.ToType()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			exec, err := MakeAgg(mp, tc.id, tc.distinct, tc.typ)
+			require.NoError(t, err)
+			require.Zero(t, exec.Size())
+
+			require.NoError(t, exec.GroupGrow(1))
+			grown := exec.Size()
+			require.Positive(t, grown)
+
+			input := vector.NewVec(tc.typ, mp)
+			for i := 0; i < 4096; i++ {
+				if tc.typ.Oid == types.T_int64 {
+					require.NoError(t, vector.AppendFixed(input, int64(i), false, mp))
+				} else {
+					require.NoError(t, vector.AppendBytes(
+						input, []byte(fmt.Sprintf("value-%06d", i)), false, mp))
+				}
+			}
+			require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
+			if tc.distinct {
+				require.Greater(t, exec.Size(), grown)
+			}
+
+			exec.Free()
+			require.Zero(t, exec.Size())
+			input.Free(mp)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
 }

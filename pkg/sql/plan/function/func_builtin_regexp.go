@@ -1750,6 +1750,9 @@ func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result
 }
 
 func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	op.regMap.replacementTemplateCacheEnabled = parameters[2].IsConst()
+	defer func() { op.regMap.replacementTemplateCacheEnabled = false }()
+
 	p1 := vector.GenerateFunctionStrParameter(parameters[0]) // expr
 	p2 := vector.GenerateFunctionStrParameter(parameters[1]) // pat
 	p3 := vector.GenerateFunctionStrParameter(parameters[2]) // repl
@@ -2172,10 +2175,12 @@ func regexpMatchDomainBinary(parameters []*vector.Vector, result vector.Function
 }
 
 type regexpSet struct {
-	mp            map[regexpCacheKey]*regexp.Regexp
-	mayMatchEmpty map[regexpCacheKey]bool
-	icu           map[regexpCacheKey]*regexp2Matcher
-	icuBytes      int
+	mp                              map[regexpCacheKey]*regexp.Regexp
+	mayMatchEmpty                   map[regexpCacheKey]bool
+	icu                             map[regexpCacheKey]*regexp2Matcher
+	icuBytes                        int
+	replacementTemplateCacheEnabled bool
+	replacementTemplateCache        regexpReplacementTemplateCache
 }
 
 func (rs *regexpSet) requiresRegexp2(pat, matchType string, binary bool) bool {

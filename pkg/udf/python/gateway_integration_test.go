@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/udf/protocol"
 	"github.com/stretchr/testify/require"
@@ -45,7 +46,7 @@ func TestGatewayExecutesAgainstRealPythonWorker(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the real worker contract test")
 	workerPath := realWorkerPath(t)
-	port := freeTCPPort(t)
+	port := realWorkerPort(t)
 
 	cmd := startRealWorker(t, python, workerPath, port)
 	artifactFS, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
@@ -248,7 +249,7 @@ func TestSupervisorExecutesAgainstRealPythonWorker(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the Supervisor integration test")
 	workerPath := realWorkerPath(t)
-	port := freeTCPPort(t)
+	port := realWorkerPort(t)
 	supervisor, err := NewSupervisor(Config{
 		Address: "127.0.0.1:" + strconv.Itoa(port),
 		Path:    filepath.Dir(workerPath),
@@ -321,7 +322,7 @@ func TestGatewayRejectsThePreviousWorkerLeaseAfterRestart(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the real worker contract test")
 	workerPath := realWorkerPath(t)
-	port := freeTCPPort(t)
+	port := realWorkerPort(t)
 	first := startRealWorker(t, python, workerPath, port)
 
 	cfg := ClientConfig{
@@ -378,7 +379,7 @@ func TestGatewayReadinessRefreshesLeaseAfterWorkerRestart(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the real worker contract test")
 	workerPath := realWorkerPath(t)
-	port := freeTCPPort(t)
+	port := realWorkerPort(t)
 	first := startRealWorker(t, python, workerPath, port)
 
 	gateway, err := NewGateway(ClientConfig{
@@ -426,7 +427,7 @@ func TestGatewayCloseCancelsAnInFlightExchange(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the real worker contract test")
 	workerPath := realWorkerPath(t)
-	port := freeTCPPort(t)
+	port := realWorkerPort(t)
 	worker := startRealWorker(t, python, workerPath, port)
 
 	marker := filepath.Join(t.TempDir(), "handler-started")
@@ -527,7 +528,7 @@ func BenchmarkGatewayRealPythonWorkerBurst(b *testing.B) {
 		b.Skip("python3 is required for the real worker benchmark")
 	}
 	workerPath := realWorkerPath(b)
-	port := freeTCPPort(b)
+	port := realWorkerPort(b)
 	worker := startRealWorker(b, python, workerPath, port)
 	defer stopRealWorker(worker)
 
@@ -629,7 +630,7 @@ func BenchmarkGatewayRealPythonWorkerLargeBatch(b *testing.B) {
 		b.Skip("python3 is required for the real worker benchmark")
 	}
 	workerPath := realWorkerPath(b)
-	port := freeTCPPort(b)
+	port := realWorkerPort(b)
 	worker := startRealWorker(b, python, workerPath, port)
 	defer stopRealWorker(worker)
 
@@ -707,8 +708,16 @@ func realWorkerPath(t testing.TB) string {
 	return path
 }
 
-func freeTCPPort(t testing.TB) int {
+// realWorkerPort admits the complete worker fixture before selecting its port.
+// Arrow/Flight startup and handler subprocesses share the runner with embedded
+// clusters; account for them before starting the existing readiness deadline.
+func realWorkerPort(t testing.TB) int {
 	t.Helper()
+	lease, err := clusteradmission.Acquire(t.Context(), clusteradmission.Exclusive)
+	require.NoError(t, err)
+	// Registered before each worker's cleanup, so capacity is released only
+	// after workers (including both generations of restart tests) are stopped.
+	t.Cleanup(func() { require.NoError(t, lease.Release()) })
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listener.Close()
@@ -874,7 +883,7 @@ func routineDefinitionForIntegration(invocation *udf.Invocation) *udf.RoutineDef
 func TestRealWorkerStopRecordsCompletion(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err)
-	cmd := startRealWorker(t, python, realWorkerPath(t), freeTCPPort(t))
+	cmd := startRealWorker(t, python, realWorkerPath(t), realWorkerPort(t))
 	stopRealWorker(cmd)
 	// Process.Wait alone does not publish this state on Cmd, so delayed cleanup
 	// could send a second signal to a process group whose ID has been reused.
