@@ -203,6 +203,35 @@ func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) in
 	}
 }
 
+// A write may copy its read-side joins, but only over the statement's
+// original table bindings. aggregateDomainFilters separately proves that
+// the graph is repeatable and lock-free before copying any of it.
+func (builder *QueryBuilder) aggregateWriteSourceSafe(root int32, ctx *BindContext, subID int32) bool {
+	for _, filter := range ctx.whereFilters {
+		current, other := correlatedScalarDomainSubqueries(filter, subID)
+		if other || !current && !paginationExpressionSafeWithLiteralCasts(filter, true) {
+			return false
+		}
+	}
+	scans := 0
+	unsafe := builder.subtreeContains(root, func(node *plan.Node) bool {
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN:
+			if len(node.BindingTags) != 1 {
+				return true
+			}
+			scans++
+			binding := ctx.bindingByTag[node.BindingTags[0]]
+			return binding == nil || binding.nodeId != node.NodeId
+		case plan.Node_FILTER, plan.Node_JOIN:
+			return false
+		default:
+			return true
+		}
+	})
+	return !unsafe && scans == len(ctx.bindings)
+}
+
 // Group real matches by the complete parameter tuple and the original
 // GROUP BY keys. Attach the result as a scalar, an existence test or a
 // quantified comparison.
@@ -357,11 +386,9 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 		return unsupported()
 	}
 	outerInput := builder.aggregateDomainInput(outerID, ctx)
-	// For writes, only copy a single table scan for aggregate comparisons.
-	// Never copy a locking scan or the write operator itself.
 	isWrite := builder.legacyDMLSource || builder.qry.StmtType != plan.Query_SELECT
 	if builder.isForUpdate || isWrite &&
-		(!scalar && !quantified || !builder.simpleAggregateOuterScan(outerInput, ctx, false, subID)) {
+		(!scalar && !quantified || !builder.aggregateWriteSourceSafe(outerInput, ctx, subID)) {
 		return unsupported()
 	}
 	outerTags, outerFilters, ok := builder.aggregateDomainFilters(outerInput, ctx, columns, subID, selective, errorFree, demand)

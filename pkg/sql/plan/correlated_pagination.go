@@ -1521,7 +1521,7 @@ func (builder *QueryBuilder) rewriteScalarPaginationExtremum(
 	if !nullsLast && !scan.TableDef.Cols[col.ColPos].Typ.NotNullable {
 		return false, nil
 	}
-	if !builder.simpleAggregateOuterScan(outerID, outerCtx, postJoin, -1) {
+	if !builder.simpleAggregateOuterScan(outerID, outerCtx, postJoin) {
 		return false, nil
 	}
 	name := "min"
@@ -1553,18 +1553,11 @@ func (builder *QueryBuilder) rewriteScalarPaginationExtremum(
 
 // Copy only a direct scan with repeatable filters. For the top-one
 // extremum rewrite, also require the narrow post-join input it replaces.
-func (builder *QueryBuilder) simpleAggregateOuterScan(nodeID int32, ctx *BindContext, postJoin bool, subID int32) bool {
+func (builder *QueryBuilder) simpleAggregateOuterScan(nodeID int32, ctx *BindContext, postJoin bool) bool {
 	if len(ctx.bindings) != 1 {
 		return false
 	}
 	for _, filter := range ctx.whereFilters {
-		// The domain never copies its own subquery predicate. Validate the
-		// other filters here and let aggregateDomainFilters check demand.
-		if subID >= 0 {
-			if current, other := correlatedScalarDomainSubqueries(filter, subID); current && !other {
-				continue
-			}
-		}
 		if !paginationExpressionSafeWithLiteralCasts(filter, true) {
 			return false
 		}

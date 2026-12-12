@@ -51,6 +51,22 @@ begin;
 update lhs set flag=1 where w in (select count(*) from rhs where rhs.k<lhs.k);
 select k,flag from lhs order by k;
 rollback;
+-- A joined write must use the same outer rows as its SELECT. Duplicate
+-- matches cannot multiply COUNT, and a missing key can survive HAVING.
+create table pick (k int);
+insert into pick values (1),(2),(2),(3);
+select distinct l.k from lhs l join pick p on p.k=l.k
+where l.w in (select count(*) from rhs r where r.k=l.k having count(*)>0) order by l.k;
+begin;
+update lhs l join pick p on p.k=l.k set l.flag=1
+where l.w in (select count(*) from rhs r where r.k=l.k having count(*)>0);
+select k,flag from lhs order by k;
+delete l from lhs l join pick p on p.k=l.k
+where l.w not in (select max(x) from rhs r where r.k=l.k having count(*)=0);
+select k,flag from lhs order by k;
+rollback;
+select k,flag from lhs order by k;
+
 -- GROUP BY g combines both matched keys, while GROUP BY x keeps them separate.
 select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by g) order by k;
 select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by x%2) order by k;
