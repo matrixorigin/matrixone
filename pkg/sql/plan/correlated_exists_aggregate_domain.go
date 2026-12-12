@@ -551,6 +551,12 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 		if err != nil {
 			return 0, nil, err
 		}
+		if subCtx.aggregateInputRebound {
+			pred, err = builder.argumentMarkPredicate(pred, selective)
+			if err != nil {
+				return 0, nil, err
+			}
+		}
 		replaceColRefTag(pred, subCtx.rootTag(), resultTag)
 		negate := kind == plan.SubqueryRef_NOT_IN || kind == plan.SubqueryRef_ALL
 		return builder.insertMarkJoin(outerID, right, []*plan.Expr{match}, pred, negate, ctx)

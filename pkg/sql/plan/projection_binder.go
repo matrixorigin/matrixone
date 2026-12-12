@@ -132,8 +132,10 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 }
 
 func (b *ProjectionBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
-	aggregateInput := depth > 0 && b.havingBinder != nil && b.havingBinder.insideAgg
-	return b.resolveColRef(astExpr, depth, isRoot, aggregateInput)
+	if depth > 0 && b.havingBinder != nil && b.havingBinder.insideAgg {
+		return b.resolveColRef(astExpr, depth, isRoot, b.ctx.bindingSubquery)
+	}
+	return b.baseBindColRef(astExpr, depth, isRoot)
 }
 
 func (b *ProjectionBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {

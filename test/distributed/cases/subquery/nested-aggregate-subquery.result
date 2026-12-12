@@ -1,9 +1,9 @@
 drop table if exists nested_agg_outer;
 drop table if exists nested_agg_inner;
 create table nested_agg_outer (id int, grp int, name varchar(10));
-create table nested_agg_inner (outer_id int);
+create table nested_agg_inner (outer_id int, amount decimal(38,0));
 insert into nested_agg_outer values (1, 1, 'c'), (2, 1, 'a'), (3, 2, 'b');
-insert into nested_agg_inner values (1), (1), (2);
+insert into nested_agg_inner values (1, 99999999999999999999999999999999999999), (1, 99999999999999999999999999999999999999), (2, 2);
 select o.grp, cast(avg((select count(*) from nested_agg_inner i where i.outer_id = o.id)) as decimal(10, 2)) as avg_matches from nested_agg_outer o group by o.grp order by o.grp;
 grp	avg_matches
 1	1.50
@@ -27,5 +27,107 @@ select o.grp from nested_agg_outer o group by o.grp
 having sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp)) > 1;
 grp
 1
+insert into nested_agg_outer values (4, 3, 'd'), (5, 3, 'e');
+select o.grp, sum((select coalesce(max(i.outer_id), 7) from nested_agg_inner i where i.outer_id = o.grp)) as plain_total
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	plain_total
+1	2
+2	2
+3	14
+select o.grp, sum((select coalesce(max(i.outer_id), 7) from nested_agg_inner i where i.outer_id = o.grp order by 1)) as sorted_total
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	sorted_total
+1	2
+2	2
+3	14
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id > o.grp order by count(*) + 1 limit 1)) as paged_total
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	paged_total
+1	2
+2	0
+3	0
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp group by i.outer_id)) as grouped_total
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	grouped_total
+1	4
+2	1
+3	null
+select o.grp, sum(case when 0 in (select count(*) from nested_agg_inner i where i.outer_id = o.grp) then 1 else 0 end) as empty_count
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	empty_count
+1	0
+2	0
+3	2
+select o.grp, sum(case when o.grp in
+(select row_number() over (order by v.id) from nested_agg_outer v where v.id > o.grp)
+then 1 else 0 end) as ranked_total
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	ranked_total
+1	2
+2	1
+3	0
+select sum(case when o.grp in (select sum(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp) then 1 else 0 end) as sum_matches,
+sum(case when o.grp in (select avg(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp) then 1 else 0 end) as avg_matches
+from nested_agg_outer o;
+sum_matches	avg_matches
+1	3
+select sum(case when o.grp in
+(select sum(i.outer_id) over (partition by i.outer_id) from nested_agg_inner i where i.outer_id = o.grp)
+then 1 else 0 end) as window_matches
+from nested_agg_outer o;
+window_matches
+1
+select sum(case when o.grp = 2 then
+cast(o.grp in (select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp) as signed)
+else 0 end) as guarded_matches
+from nested_agg_outer o group by o.grp order by o.grp;
+guarded_matches
+0
+1
+0
+select sum(case when o.grp not in
+(select avg(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp order by 1 limit 1)
+then 1 else 0 end) as avg_misses
+from nested_agg_outer o group by o.grp order by o.grp limit 1 offset 2;
+avg_misses
+0
+select sum(case when o.grp = (select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp)
+then 1 else 0 end) as filtered_matches
+from nested_agg_outer o where o.grp = 2 group by o.grp;
+filtered_matches
+1
+select sum(case when o.grp in (select sum(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp)
+then 1 else 0 end) as empty_page
+from nested_agg_outer o limit 0;
+empty_page
+select sum(case when o.grp in (select sum(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp)
+then 1 else 0 end) as skipped_group
+from nested_agg_outer o limit 1 offset 1;
+skipped_group
+select o.grp, sum(case when o.id in
+(select sum(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp)
+then 1 else 0 end) as page_matches
+from nested_agg_outer o group by o.grp order by o.grp limit 1;
+grp	page_matches
+1	1
+select sum(case when o.grp in (select sum(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp)
+then case when o.grp in (select avg(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp)
+then 1 else 0 end else 0 end) as nested_matches
+from nested_agg_outer o;
+nested_matches
+1
+set @nested_agg_filter = 2;
+select sum(case when o.grp in (select sum(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp)
+then 1 else 0 end) as variable_matches
+from nested_agg_outer o where o.grp = @nested_agg_filter;
+variable_matches
+1
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp)
++ case when o.id in (select sum(i.outer_id) from nested_agg_inner i where i.outer_id = o.id)
+then 1 else 0 end) as mixed_inputs
+from nested_agg_outer o where o.id = @nested_agg_filter group by o.grp;
+grp	mixed_inputs
+1	3
+set @nested_agg_filter = null;
 drop table nested_agg_inner;
 drop table nested_agg_outer;

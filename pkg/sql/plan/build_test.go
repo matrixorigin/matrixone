@@ -5742,6 +5742,12 @@ func TestAggregateArgumentScalarSubqueryFlattened(t *testing.T) {
 		 FROM NATION n
 		 GROUP BY n.N_REGIONKEY
 		 ORDER BY SUM((SELECT MAX(r.R_REGIONKEY) FROM REGION r WHERE r.R_REGIONKEY = n.N_REGIONKEY))`,
+		`SELECT n.N_REGIONKEY, SUM((SELECT COUNT(*) FROM REGION r
+		     WHERE r.R_REGIONKEY = n.N_REGIONKEY ORDER BY COUNT(*) + 1))
+		 FROM NATION n GROUP BY n.N_REGIONKEY`,
+		`SELECT n.N_REGIONKEY, SUM((SELECT COALESCE(MAX(r.R_REGIONKEY), 7) FROM REGION r
+		     WHERE r.R_REGIONKEY > n.N_REGIONKEY ORDER BY 1 LIMIT 1))
+		 FROM NATION n GROUP BY n.N_REGIONKEY`,
 		`WITH stats AS (
 		     SELECT n.N_REGIONKEY,
 		            SUM((SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY = n.N_NATIONKEY)) AS total_regions
@@ -5767,6 +5773,38 @@ func TestAggregateArgumentScalarSubqueryFlattened(t *testing.T) {
 		}
 		require.True(t, foundAgg, sql)
 	}
+}
+
+func TestAggregateArgumentWindowPartition(t *testing.T) {
+	const prefix = `SELECT n.n_regionkey, SUM(CASE WHEN n.n_regionkey IN (
+		SELECT ROW_NUMBER() OVER (`
+	const suffix = `) FROM region r WHERE r.r_regionkey > n.n_regionkey)
+		THEN 1 ELSE 0 END) FROM nation n GROUP BY n.n_regionkey`
+	for _, tc := range []struct {
+		spec string
+		keys int
+	}{
+		{"order by r.r_regionkey", 1},
+		{"partition by r.r_name order by r.r_regionkey", 2},
+	} {
+		logicPlan, err := runOneStmt(NewMockOptimizer(false), t, prefix+tc.spec+suffix)
+		require.NoError(t, err)
+		query := logicPlan.GetQuery()
+		found := false
+		for _, node := range query.Nodes {
+			if node.NodeType != plan.Node_WINDOW {
+				continue
+			}
+			found = true
+			require.Len(t, node.WinSpecList[0].GetW().PartitionBy, tc.keys)
+			part := query.Nodes[node.Children[0]]
+			require.Equal(t, plan.Node_PARTITION, part.NodeType)
+			require.Len(t, part.OrderBy, tc.keys)
+		}
+		require.True(t, found)
+	}
+	_, err := runOneStmt(NewMockOptimizer(false), t, prefix+"order by rand()"+suffix)
+	require.ErrorContains(t, err, "without a safe partition")
 }
 
 func TestIssue23154VectorScalarSubqueryFlattenedEverywhere(t *testing.T) {
