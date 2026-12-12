@@ -789,6 +789,17 @@ const (
 	TimeWindowEnd   = "_wend"
 )
 
+// pageStarOrdinal resolves a generated page star reference through its
+// pointer identity only; an ordinary written column reference never enters
+// the registry and keeps the normal name-bound ambiguity below.
+func (b *baseBinder) pageStarOrdinal(astExpr *tree.UnresolvedName) (ordinal syntheticStarOrdinal, registered bool) {
+	if b.builder == nil {
+		return syntheticStarOrdinal{}, false
+	}
+	ordinal, registered = b.builder.syntheticStarOrdinals[astExpr]
+	return ordinal, registered
+}
+
 func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (expr *plan.Expr, err error) {
 	if b.ctx == nil {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", astExpr.ColNameOrigin())
@@ -831,7 +842,39 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	// branch below.
 	var joinOnUnresolved error
 
-	if len(table) == 0 {
+	deferred, hasDeferred := b.ctx.paginationCarryLookup[paginationCarryName{database: db, table: table, column: col}]
+	hasDeferred = hasDeferred && (depth > 0 || b.ctx.bindingPageOrder && (db != "" || table != "" && deferred.projectedOnly))
+	if ordinal, registered := b.pageStarOrdinal(astExpr); registered && b.ctx != nil {
+		// The wrap's generated page star reference: bind positionally to the
+		// sole derived binding's column by relation tag and ordinal. A
+		// user-written reference to an authored duplicate name never enters
+		// this map: it keeps the ordinary name-bound ambiguity below.
+		resolvedBinding = ordinal.binding
+		relPos = ordinal.binding.tag
+		colPos = ordinal.colPos
+		typ = DeepCopyType(ordinal.binding.types[colPos])
+		table = ordinal.binding.table
+	} else if hasDeferred {
+		// A nested binder reaches this fallback only after attempting
+		// its own FROM bindings. A direct ORDER reference on the
+		// synthetic page can use the same fully qualified subject
+		// identity. Neither path renames an authored local SQL name.
+		if deferred.ambiguousTable {
+			return nil, moerr.NewInvalidInputf(localErrCtx, "ambiguous table reference '%s'", table)
+		}
+		if deferred.ambiguous {
+			return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+		}
+		if deferred.unprojected {
+			return nil, moerr.NewBadFieldError(localErrCtx, astExpr.ColNameOrigin(), "order clause")
+		}
+		resolvedBinding = deferred.binding
+		relPos = deferred.binding.tag
+		colPos = deferred.pos
+		typ = DeepCopyType(deferred.binding.types[colPos])
+		table = deferred.binding.table
+		col = deferred.binding.cols[colPos]
+	} else if len(table) == 0 {
 		if binding, ok := b.ctx.bindingByCol[col]; ok {
 			if binding != nil {
 				resolvedBinding = binding
@@ -1041,10 +1084,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		return
 	}
 
-	parent := b.ctx.parent
-	for parent != nil && parent.binder == nil {
-		parent = parent.parent
-	}
+	parent := b.ctx.parentQuery()
 
 	if parent == nil {
 		if err != nil {
@@ -1216,7 +1256,7 @@ func (b *baseBinder) corrColRefTargetContext(corr *plan.CorrColRef) *BindContext
 	}
 	ctx := b.ctx
 	for depth := int32(0); depth < corr.Depth && ctx != nil; depth++ {
-		ctx = ctx.parent
+		ctx = ctx.parentQuery()
 	}
 	return ctx
 }
@@ -2799,10 +2839,7 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 		if typ, found, stop := b.numericColumnTypeInContext(ctx, astExpr); found || stop {
 			return typ, found
 		}
-		ctx = ctx.parent
-		for ctx != nil && ctx.binder == nil {
-			ctx = ctx.parent
-		}
+		ctx = ctx.parentQuery()
 	}
 	return Type{}, false
 }
@@ -3674,6 +3711,12 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if function.IsScriptUdfBuiltin(funcName) {
+		// These run whatever body they are given. Only bindScriptUdf, after
+		// resolving the catalog revision and recording it as a plan
+		// dependency, may call them.
+		return nil, moerr.NewNotSupportedf(b.GetContext(), "function or operator '%s'", funcName)
+	}
 	if strings.EqualFold(funcName, "values") {
 		// VALUES in a nested ODKU subquery still names the incoming row of
 		// that assignment owner. Count query blocks, skipping binderless
@@ -4930,6 +4973,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			var err error
 			previousSuppressDefaultValueBindType := b.suppressDefaultValueBindType
 			previousInetNtoaNumericLiteralContext := b.inetNtoaNumericLiteralContext
+			if literal, ok := arg.(*tree.NumVal); ok && (literal.ValType == tree.P_int64 || literal.ValType == tree.P_uint64) {
+				switch name {
+				case "current_timestamp", "now", "localtime", "localtimestamp":
+					// The precision literal has its own integer domain, even for VARCHAR destinations.
+					b.suppressDefaultValueBindType = true
+				}
+			}
 			if strings.EqualFold(name, "inet_ntoa") && isDirectInetNtoaNumericLiteral(arg) {
 				// The destination type of a DEFAULT/CTAS expression must not turn
 				// a compile-time numeric literal into VARCHAR before INET_NTOA
@@ -6388,6 +6438,12 @@ func bindFuncExprImplUdf(
 			return nil, err
 		}
 		return expr, nil
+	case string(tree.STARLARK), string(tree.JQ):
+		expr, err := b.bindScriptUdf(udf, boundArgs)
+		if err != nil {
+			return nil, err
+		}
+		return validateBoundResult(expr)
 	default:
 		return nil, moerr.NewInvalidArg(b.GetContext(), "function language", udf.Language)
 	}
@@ -6608,7 +6664,11 @@ func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, 
 			}
 			return expr, true
 		}
-		depth++
+		// Preserve argument lookup even on a default-binder scope, while
+		// declaration-only ancestors do not add a correlated query level.
+		if ctx == b.ctx || ctx.binder != nil {
+			depth++
+		}
 	}
 	return nil, false
 }
@@ -6671,6 +6731,51 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 
 	rewrite(expr)
 	return expr, correlated
+}
+
+// bindScriptUdf binds a Starlark or jq function call to its built-in
+// (function.ScriptUdfFunctionName): (catalog body, NULL of the return type, arguments cast to the
+// declared types). The revision enters the plan's routine dependencies, so a
+// cached plan is rebuilt after REPLACE or DROP.
+func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.Expr, error) {
+	ctx := b.GetContext()
+	label := function.ScriptLanguageLabel(udf.Language)
+	name, err := function.ScriptUdfFunctionName(udf.Language)
+	if err != nil {
+		return nil, err
+	}
+	routineCall, err := udf.GetRoutineCall()
+	if err != nil {
+		return nil, moerr.NewInvalidInputf(ctx, "%s routine is not executable: %v", label, err)
+	}
+	if b.builder != nil {
+		if err := b.builder.assignRoutineCallsite(routineCall); err != nil {
+			return nil, moerr.NewInvalidInputf(ctx, "%v", err)
+		}
+		if err := b.builder.recordRoutinePlanDependency(routineCall); err != nil {
+			return nil, moerr.NewInvalidInputf(ctx, "%v", err)
+		}
+	}
+	argTypes := udf.GetArgsType()
+	if len(argTypes) != len(args) {
+		return nil, moerr.NewInvalidInputf(ctx, "%s routine expects %d arguments, got %d", label, len(argTypes), len(args))
+	}
+	retType := udf.GetRetType()
+	carrier, err := appendCastBeforeExpr(ctx, makePlan2NullConstExprWithType(), makePlan2Type(&retType))
+	if err != nil {
+		return nil, err
+	}
+	callArgs := make([]*plan.Expr, 0, len(args)+2)
+	callArgs = append(callArgs, makePlan2StringConstExprWithType(udf.Body), carrier)
+	for i, arg := range args {
+		if !makeTypeByPlan2Expr(arg).Eq(argTypes[i]) {
+			if arg, err = appendCastBeforeExpr(ctx, arg, makePlan2Type(&argTypes[i])); err != nil {
+				return nil, err
+			}
+		}
+		callArgs = append(callArgs, arg)
+	}
+	return BindFuncExprImplByPlanExpr(ctx, name, callArgs)
 }
 
 func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
@@ -10253,6 +10358,11 @@ func bindFuncExprImplByPlanExpr(
 			if fsp, ok := temporalFunctionFSPFromPlanExpr(args[0]); ok {
 				returnType.Scale = fsp
 			} else if returnType.Oid == types.T_timestamp {
+				returnType.Scale = 6
+			}
+		} else if len(args) == 0 && ctx.Value(tableDumpLegacyClockKey{}) != nil {
+			switch name {
+			case "current_timestamp", "now", "localtime", "localtimestamp":
 				returnType.Scale = 6
 			}
 		}

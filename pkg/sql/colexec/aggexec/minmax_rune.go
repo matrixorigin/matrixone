@@ -23,8 +23,8 @@ import (
 // newRuneMinMaxExec is MIN / MAX of a RuneX column, in the order of the
 // column's collation, as for the CHAR / VARCHAR it stands for: a bytewise
 // collation compares the slots, any other the UTF-8 text.
-func newRuneMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type, legacyTextComparator bool) AggFuncExec {
-	order := textMinMaxOrder(param, legacyTextComparator)
+func newRuneMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
+	order := textMinMaxOrder(param)
 	switch param.Oid {
 	case types.T_rune1:
 		return newRuneMinMaxExecOf(mp, aggID, isMin, param, runeOrder[types.Rune1](order, param))

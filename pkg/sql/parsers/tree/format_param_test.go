@@ -27,3 +27,13 @@ func TestParamExprFormattingKeepsOffsetsOptIn(t *testing.T) {
 	require.Equal(t, "?", String(param, dialect.MYSQL))
 	require.Equal(t, "?7", StringWithOpts(param, dialect.MYSQL, WithParamExprOffset()))
 }
+
+func TestLimitFormattingPreservesParameterOrder(t *testing.T) {
+	first, second := NewParamExpr(1), NewParamExpr(2)
+	page := NewLimit(first, second)
+	require.Equal(t, "limit ?, ?", String(page, dialect.MYSQL))
+	require.Equal(t, 2, ParameterCount(page))
+	page.Offset = &ParenExpr{Expr: first}
+	require.Equal(t, "limit (?1), ?2", StringWithOpts(page, dialect.MYSQL, WithParamExprOffset()))
+	require.Equal(t, "limit ?1 offset ?2", StringWithOpts(NewLimit(second, first), dialect.MYSQL, WithParamExprOffset()))
+}

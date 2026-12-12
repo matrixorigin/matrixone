@@ -220,6 +220,27 @@ func TestPersistedVerificationStillAdmitsLegacyNumericWidthDefault(t *testing.T)
 	}
 }
 
+func TestCurrentTimestampDefaultPrecisionAuthoringAndReplay(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	column := parseDDLDefaultColumn(t, "v timestamp(3) default current_timestamp(6)")
+	typ, err := getTypeFromAst(t.Context(), column.Type)
+	require.NoError(t, err)
+
+	_, err = buildDefaultExpr(proc.Ctx, column, typ, proc)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidDefault), "got %v", err)
+
+	stored, err := buildDefaultExprWithColumnsObserved(proc.Ctx, column, typ, proc, nil, defaultExprForPersistedVerification, nil)
+	require.NoError(t, err)
+	replayed, err := getDefaultExpr(proc.Ctx, &ColDef{Name: "v", Typ: typ, Default: stored}, "")
+	require.NoError(t, err)
+	require.Equal(t, int32(3), replayed.Typ.Scale)
+
+	expression, err := buildDDLColumnDefault(t, proc, "v timestamp(3) default (current_timestamp(6))")
+	require.NoError(t, err)
+	require.True(t, proto.Equal(replayed, expression.Expr))
+}
+
 // Neighbouring default contracts keep their owners: expression defaults keep
 // the inner error, existing string-width and typed-domain admissions keep
 // ER_INVALID_DEFAULT, volatile defaults stay unevaluated, non-CHAR/VARCHAR
