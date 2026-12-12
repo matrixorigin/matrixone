@@ -348,6 +348,7 @@ func (d Datalink) newReadCloser(ctx context.Context, fs fileservice.FileService)
 	// without invalidating this service's caches.
 	if release == nil {
 		vec.Policy = fileservice.SkipAllCache
+		ctx = fileservice.WithHDFSReadCancellation(ctx, etl)
 	}
 	err = etl.Read(ctx, &vec)
 	if err == nil {

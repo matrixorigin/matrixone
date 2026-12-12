@@ -1861,6 +1861,53 @@ func TestDiskCacheWriterToSourceErrorAndExpiredAdmission(t *testing.T) {
 	require.Empty(t, files)
 }
 
+func TestDiskCacheEvictionReportsActualTarget(t *testing.T) {
+	// Keep the process-wide allocator outside the synctest bubble.
+	_ = DefaultCacheDataAllocator()
+	synctest.Test(t, func(t *testing.T) {
+		var vary atomic.Bool
+		var samples atomic.Int32
+		capacity := func() int64 {
+			if vary.Load() && samples.Add(1) == 1 {
+				return 0
+			}
+			return 1 << 20
+		}
+		cache, err := NewDiskCache(context.Background(), t.TempDir(), capacity, nil, false, nil, "")
+		require.NoError(t, err)
+		t.Cleanup(func() { cache.Close(context.Background()) })
+		require.NoError(t, cache.SetFile(context.Background(), "victim", func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("old")), nil
+		}))
+		path := cache.pathForFile("victim")
+		require.FileExists(t, path)
+		vary.Store(true)
+
+		notification := make(chan int64)
+		evicted := make(chan struct{})
+		go func() { cache.Evict(context.Background(), notification); close(evicted) }()
+		synctest.Wait() // Evict is blocked sending the notification.
+		closeCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		closed := make(chan struct{})
+		go func() { cache.Close(closeCtx); close(closed) }()
+		synctest.Wait()
+		returned := false
+		select {
+		case <-closed:
+			returned = true
+		default:
+			cancel() // Release a broken Close before failing the test.
+		}
+		target := <-notification
+		<-evicted
+		<-closed
+		require.True(t, returned, "Close waited on an unread eviction notification")
+		require.Zero(t, target)
+		require.NoFileExists(t, path, "reported zero target but eviction kept the file")
+	})
+}
+
 func TestDiskCacheQuotaEvictionDrainsBeforeClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), diskCacheLifecycleTestTimeout)
 	defer cancel()

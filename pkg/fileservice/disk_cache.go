@@ -1460,14 +1460,25 @@ func (d *DiskCache) unlinkDiskPath(path string) error {
 }
 
 func (d *DiskCache) Evict(ctx context.Context, done chan int64) {
-	// Release directory ownership before notifying the caller.
-	if done != nil {
-		target := max(d.cache.Capacity(), 0)
-		defer func() { done <- target }()
+	if !d.async.beginForeground() {
+		if done != nil {
+			done <- max(d.cache.Capacity(), 0)
+		}
+		return
 	}
-	if d.async.beginForeground() {
+
+	// Capacity can change during eviction. Forward the LRU's actual target
+	// after releasing the directory, even if the caller is not receiving yet.
+	var result chan int64
+	if done != nil {
+		result = make(chan int64, 1)
+	}
+	func() {
 		defer d.async.endForeground()
-		d.cache.Evict(ctx, nil, 0)
+		d.cache.Evict(ctx, result, 0)
+	}()
+	if done != nil {
+		done <- <-result
 	}
 }
 
