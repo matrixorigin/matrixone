@@ -1267,9 +1267,11 @@ func buildDefaultExprWithColumnsForceDomain(
 	}
 
 	if defaultFunc := planExpr.GetF(); defaultFunc != nil {
-		// The automatic DEFAULT clause requires the column's declared precision.
-		// Parenthesized expression defaults use ordinary assignment conversion.
-		if purpose == defaultExprForDDL && !isExpressionDefault &&
+		// Enforce the declared precision at DDL authoring. Archive CREATE
+		// reconstructs historical origins (including the no-arg spelling of
+		// implicit defaults) and verifies the schema and bindings separately.
+		_, archiveReplay := TableDumpSchemaReplay(bindCtx)
+		if purpose == defaultExprForDDL && !archiveReplay && !isExpressionDefault &&
 			(typ.Id == int32(types.T_timestamp) || typ.Id == int32(types.T_datetime)) {
 			id, _ := function.DecodeOverloadID(defaultFunc.Func.Obj)
 			if id == function.CURRENT_TIMESTAMP || id == function.LOCALTIME {

@@ -19,6 +19,7 @@ remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_nn/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_nn/objects/*';
+remove files from stage if exists 'stage://table_dump_load_stage/timestamp_precision/*';
 
 create table src (id int primary key, value varchar(32));
 insert into src values (1, 'one'), (2, 'two'), (3, 'three');
@@ -335,6 +336,22 @@ insert into restored_narrow values (3, 1, 256);
 select id, n, bytes from restored_narrow order by id;
 drop stage table_dump_narrow_random_stage;
 
+-- Empty-target archive replay preserves legacy implicit DEFAULT and ON UPDATE bindings.
+set @dump_explicit_timestamp_defaults = @@explicit_defaults_for_timestamp;
+set explicit_defaults_for_timestamp = off;
+create table timestamp_src (id int primary key, v timestamp(3), payload int);
+set explicit_defaults_for_timestamp = on;
+dump table timestamp_src to 'stage://table_dump_load_stage/timestamp_precision' metadata only;
+load table timestamp_dst from 'stage://table_dump_load_stage/timestamp_precision';
+set timestamp = 1704888000.123456;
+insert into timestamp_dst (id, payload) values (1, 10);
+select id, payload, unix_timestamp(v) = 1704888000.123 as exact_time from timestamp_dst;
+set timestamp = 1704888001.456789;
+update timestamp_dst set payload = 20 where id = 1;
+select id, payload, unix_timestamp(v) = 1704888001.457 as exact_time from timestamp_dst;
+set timestamp = 0;
+set explicit_defaults_for_timestamp = @dump_explicit_timestamp_defaults;
+
 drop database table_dump_load_bvt;
 remove files from stage if exists 'stage://table_dump_load_stage/full/*';
 remove files from stage if exists 'stage://table_dump_load_stage/full/objects/*';
@@ -352,4 +369,5 @@ remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_nn/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_nn/objects/*';
+remove files from stage if exists 'stage://table_dump_load_stage/timestamp_precision/*';
 drop stage table_dump_load_stage;
