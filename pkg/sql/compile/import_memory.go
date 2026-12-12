@@ -155,6 +155,12 @@ func (c *Compile) localMemoryManifest(unit int64) (MemoryManifest, error) {
 }
 
 func (c *Compile) beginStatementImportMemory(ctx context.Context, throttler rscthrottler.WorkingSetThrottler) error {
+	// A SELECT can have the same bounded CSV source as INSERT ... SELECT,
+	// but has no import writer. Do not wait for an import working set just
+	// because projection or LIMIT happens to preserve the source bounds.
+	if c.pn.GetQuery().GetStmtType() == plan.Query_SELECT {
+		return nil
+	}
 	if c.isPrepare || c.importMemoryPrepared || !c.hasBoundedImportSource() {
 		return nil
 	}
