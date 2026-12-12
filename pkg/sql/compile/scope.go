@@ -391,6 +391,12 @@ func (s *Scope) Run(c *Compile) (err error) {
 			if len(s.DataSource.RecvMsgList) > 0 {
 				tag = s.DataSource.RecvMsgList[0].MsgTag
 			}
+			// For a SELECT, Compile sets needLockMeta only for a pessimistic
+			// plan with LOCK_OP. Refresh on every run, including prepared reuse.
+			if ts, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {
+				q := c.pn.GetQuery()
+				ts.PreferSmallExtentReads = c.IsTpQuery() && c.needLockMeta && q != nil && q.StmtType == plan.Query_SELECT
+			}
 			s.ScopeAnalyzer.Stop()
 			_, err = p.RunWithReader(s.DataSource.R, tag, s.Proc)
 		}
