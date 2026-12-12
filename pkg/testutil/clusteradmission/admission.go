@@ -176,6 +176,15 @@ func (m *Manager) Acquire(ctx context.Context, mode Mode) (*Lease, error) {
 		m.references.Retain()
 		return &Lease{manager: m, requested: requested, acquired: time.Now()}, nil
 	}
+	// Invalid pool configuration must fail before waiting on another cluster.
+	var poolSize int
+	var err error
+	if mode&AllowConcurrentProcesses != 0 {
+		poolSize, err = processPoolSize()
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Serialize admission attempts, not cluster lifetimes. An exclusive waiter
 	// keeps this turn while existing pool members drain, preventing new shared
 	// gate holders from indefinitely handing capacity to one another. Release
@@ -186,9 +195,8 @@ func (m *Manager) Acquire(ctx context.Context, mode Mode) (*Lease, error) {
 	}
 
 	var lock, gate *flock.Flock
-	var err error
 	if mode&AllowConcurrentProcesses != 0 {
-		lock, gate, err = m.acquireFromProcessPool(ctx)
+		lock, gate, err = m.acquireFromProcessPool(ctx, poolSize)
 	} else {
 		lock = flock.New(m.path)
 		if _, err = lock.TryLockContext(ctx, m.retryDelay); err != nil {
@@ -215,11 +223,7 @@ func (m *Manager) Acquire(ctx context.Context, mode Mode) (*Lease, error) {
 	return &Lease{manager: m, requested: requested, acquired: time.Now()}, nil
 }
 
-func (m *Manager) acquireFromProcessPool(ctx context.Context) (*flock.Flock, *flock.Flock, error) {
-	poolSize, err := processPoolSize()
-	if err != nil {
-		return nil, nil, err
-	}
+func (m *Manager) acquireFromProcessPool(ctx context.Context, poolSize int) (*flock.Flock, *flock.Flock, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
