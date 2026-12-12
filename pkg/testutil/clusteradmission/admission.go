@@ -176,32 +176,53 @@ func (m *Manager) Acquire(ctx context.Context, mode Mode) (*Lease, error) {
 		m.references.Retain()
 		return &Lease{manager: m, requested: requested, acquired: time.Now()}, nil
 	}
-	if mode&AllowConcurrentProcesses != 0 {
-		return m.acquireFromProcessPool(ctx, requested)
+	// Serialize admission attempts, not cluster lifetimes. An exclusive waiter
+	// keeps this turn while existing pool members drain, preventing new shared
+	// gate holders from indefinitely handing capacity to one another. Release
+	// never needs the turn, and process death releases it through flock.
+	turn := flock.New(m.path + ".admission")
+	if _, err := turn.TryLockContext(ctx, m.retryDelay); err != nil {
+		return nil, errors.Join(err, turn.Close())
 	}
 
-	lock := flock.New(m.path)
-	// TryLockContext succeeds with a held lock or returns an error after the
-	// dependency has cleaned up the unheld handle. Publish only a real owner.
-	if _, err := lock.TryLockContext(ctx, m.retryDelay); err != nil {
-		return nil, errors.Join(
-			moerr.NewInternalErrorNoCtxf("acquire test cluster admission %s", m.path),
-			err,
-		)
+	var lock, gate *flock.Flock
+	var err error
+	if mode&AllowConcurrentProcesses != 0 {
+		lock, gate, err = m.acquireFromProcessPool(ctx)
+	} else {
+		lock = flock.New(m.path)
+		if _, err = lock.TryLockContext(ctx, m.retryDelay); err != nil {
+			err = errors.Join(
+				moerr.NewInternalErrorNoCtxf("acquire test cluster admission %s", m.path),
+				err,
+			)
+		}
 	}
-	m.lock = lock
+	// Publish ownership only after releasing the admission turn. Failed
+	// acquisition or turn cleanup must not strand an unreturned lease.
+	err = errors.Join(err, turn.Close())
+	if err != nil {
+		if lock != nil {
+			err = errors.Join(err, lock.Close())
+		}
+		if gate != nil {
+			err = errors.Join(err, gate.Close())
+		}
+		return nil, err
+	}
+	m.lock, m.gate = lock, gate
 	m.references = 1
 	return &Lease{manager: m, requested: requested, acquired: time.Now()}, nil
 }
 
-func (m *Manager) acquireFromProcessPool(ctx context.Context, requested time.Time) (*Lease, error) {
+func (m *Manager) acquireFromProcessPool(ctx context.Context) (*flock.Flock, *flock.Flock, error) {
 	poolSize, err := processPoolSize()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		// Shared gate admission excludes ordinary Exclusive leases while
@@ -209,7 +230,7 @@ func (m *Manager) acquireFromProcessPool(ctx context.Context, requested time.Tim
 		gate := flock.New(m.path)
 		locked, err := gate.TryRLock()
 		if err != nil {
-			return nil, errors.Join(
+			return nil, nil, errors.Join(
 				moerr.NewInternalErrorNoCtxf("acquire test cluster admission gate %s", m.path),
 				err,
 			)
@@ -217,7 +238,7 @@ func (m *Manager) acquireFromProcessPool(ctx context.Context, requested time.Tim
 		if !locked {
 			_ = gate.Close()
 			if err := waitAdmissionRetry(ctx, m.retryDelay); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			continue
 		}
@@ -229,7 +250,7 @@ func (m *Manager) acquireFromProcessPool(ctx context.Context, requested time.Tim
 			if err != nil {
 				_ = slot.Close()
 				_ = gate.Close()
-				return nil, errors.Join(
+				return nil, nil, errors.Join(
 					moerr.NewInternalErrorNoCtxf("acquire test cluster admission slot %s", slotPath),
 					err,
 				)
@@ -238,15 +259,12 @@ func (m *Manager) acquireFromProcessPool(ctx context.Context, requested time.Tim
 				_ = slot.Close()
 				continue
 			}
-			m.gate = gate
-			m.lock = slot
-			m.references = 1
-			return &Lease{manager: m, requested: requested, acquired: time.Now()}, nil
+			return slot, gate, nil
 		}
 
 		_ = gate.Close()
 		if err := waitAdmissionRetry(ctx, m.retryDelay); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 }
