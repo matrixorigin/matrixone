@@ -15,9 +15,11 @@
 package databranchutils
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"runtime"
@@ -412,6 +414,62 @@ func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
 	appendRow(bucket, "e", "5")
 	require.Equal(t, map[string]string{"e": "5"}, collect(bucket))
 	require.Equal(t, map[string]string{"x": "8", "y": "9"}, collect(otherBucket))
+}
+
+func TestSpillNestedReadsAcrossSealedSegments(t *testing.T) {
+	store, err := newSpillStore(t.TempDir(), 1, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.close()) })
+	store.budget = newLimitedAllocator(0)
+
+	rows := make([]spillEntry, 32)
+	for i := range rows {
+		key := []byte{byte(i)}
+		rows[i] = spillEntry{hash: hashKey(key), key: key, value: bytes.Repeat(key, 8<<10)}
+	}
+	_, err = store.appendEntries(t.Context(), 0, rows)
+	require.NoError(t, err)
+
+	// Nested point reads must not overwrite the outer scan's borrowed
+	// bytes. Remove a later row from each pair while the first is live.
+	var scan spillScanBuffer
+	defer scan.close()
+	next := 0
+	require.NoError(t, store.forEachEntry(t.Context(), 0, &scan, func(key, value []byte) error {
+		require.Equal(t, rows[next].key, key)
+		victim := rows[next+1]
+		var popped [][]byte
+		require.NoError(t, store.collect(t.Context(), 0, victim.hash, victim.key, &popped, newRemovalPlan(false), true, scanReasonPop))
+		require.Equal(t, [][]byte{victim.value}, popped)
+		require.Equal(t, rows[next].value, value)
+		next += 2
+		return nil
+	}))
+	require.Equal(t, len(rows), next)
+	next = 0
+	require.NoError(t, store.forEachEntry(t.Context(), 0, &scan, func(key, value []byte) error {
+		require.Equal(t, rows[next].key, key)
+		require.Equal(t, rows[next].value, value)
+		next += 2
+		return nil
+	}))
+	require.Equal(t, len(rows), next)
+}
+
+func TestSpillReadErrorReleasesReservation(t *testing.T) {
+	store, err := newSpillStore(t.TempDir(), 1, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.close()) })
+	budget := newLimitedAllocator(1 << 20)
+	store.budget = budget
+	key := []byte("key")
+	row := spillEntry{hash: hashKey(key), key: key, value: make([]byte, 128<<10)}
+	_, err = store.appendEntries(t.Context(), 0, []spillEntry{row, row})
+	require.NoError(t, err)
+	tail := store.buckets[0].tail
+	require.NoError(t, store.file.Truncate(tail.offset+tail.size-1))
+	require.ErrorIs(t, store.collect(t.Context(), 0, row.hash, key, nil, nil, false, scanReasonGet), io.ErrUnexpectedEOF)
+	require.Zero(t, limitedAllocatorUsed(budget))
 }
 
 func TestBranchHashmapSpillWriteFailureRejectsReads(t *testing.T) {
@@ -924,8 +982,7 @@ func TestBranchHashmapMigrateCancelsBeforeRemovedSpillRecord(t *testing.T) {
 
 	// An attempted read after cancellation would return EOF instead of the
 	// cancellation error. The first two segments are still readable.
-	segments := shard.spill.buckets[0].segments
-	require.NoError(t, os.Truncate(shard.spill.file.Name(), segments[len(segments)-1].offset))
+	require.NoError(t, os.Truncate(shard.spill.file.Name(), shard.spill.buckets[0].tail.offset))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -2197,7 +2254,7 @@ func TestSpillPointRemovalStopsBeforeRemovedRecordOnCancellation(t *testing.T) {
 		newValueRemovalPlan(true, []byte("deleted")), false, scanReasonPopValue))
 	// The trailing deleted record must not be read once the first match
 	// cancels the request. Reading it would return EOF.
-	require.NoError(t, os.Truncate(store.file.Name(), bucket.segments[1].offset))
+	require.NoError(t, os.Truncate(store.file.Name(), bucket.tail.offset))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

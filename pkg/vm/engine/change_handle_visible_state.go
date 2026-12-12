@@ -66,7 +66,8 @@ type VisibleStateStore interface {
 	// for the rows. writeValue writes exactly ValueSize bytes for SourceRow.
 	PutBatch(ctx context.Context, entries []VisibleStateEntry, writeValue func(row int, dst io.Writer) error) error
 	// PopBatch reports each found value once with its index in keys. The
-	// callback receives a detached value and can be called in any order.
+	// value is borrowed for the callback. Only successful visits remove a row.
+	// Callbacks may run in any order.
 	PopBatch(ctx context.Context, keys [][]byte, found func(index int, value []byte) error) error
 	// Drain visits up to maxEntries of the remaining rows. Key and value
 	// are borrowed for the callback. Returning false or an error leaves the

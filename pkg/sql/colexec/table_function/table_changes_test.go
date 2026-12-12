@@ -15,6 +15,7 @@
 package table_function
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"testing"
@@ -284,7 +285,7 @@ func TestTableChangesStartAndCallSuccess(t *testing.T) {
 			}))
 		var value []byte
 		require.NoError(t, store.PopBatch(ctx, [][]byte{key}, func(_ int, row []byte) error {
-			value = row
+			value = bytes.Clone(row)
 			return nil
 		}))
 		require.Equal(t, []byte("row"), value)

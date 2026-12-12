@@ -204,13 +204,15 @@ func (s *branchHashmapVisibleStateStore) PopBatch(
 		return moerr.NewInternalErrorNoCtx("visible-state store is closed")
 	}
 	seen := make([]bool, len(keys))
-	return s.hashmap.PopByEncodedKeysStream(ctx, keys, true, func(index int, value []byte) error {
+	_, err := s.hashmap.RemoveEncodedKeysMatching(ctx, keys, func(index int, value []byte) (bool, error) {
 		if seen[index] {
-			return moerr.NewInternalErrorNoCtx("visible-state store found multiple rows for one primary key")
+			return false, moerr.NewInternalErrorNoCtx("visible-state store found multiple rows for one primary key")
 		}
 		seen[index] = true
-		return found(index, value)
+		err := found(index, value)
+		return err == nil, err
 	})
+	return err
 }
 
 func (s *branchHashmapVisibleStateStore) Drain(
@@ -226,6 +228,7 @@ func (s *branchHashmapVisibleStateStore) Drain(
 	}
 	drained := 0
 	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
+	defer scan.close()
 	for drained < maxEntries && s.drainShard < len(s.hashmap.shards) {
 		if err := ctx.Err(); err != nil {
 			return drained, err
@@ -270,7 +273,7 @@ func (s *branchHashmapVisibleStateStore) drainShardRows(
 		return drained, false, nil
 	}
 	for s.drainBucket < shard.spill.bucketCount {
-		err := shard.spill.scanBucket(ctx, s.drainBucket, scanReasonForEach, scan, func(row *spillScanRow) (bool, error) {
+		err := shard.spill.scanBucket(ctx, s.drainBucket, scanReasonForEach, scan, nil, func(row *spillScanRow) (bool, error) {
 			consume, err := visit(row.key, row.value)
 			if err != nil || !consume {
 				stop = true
