@@ -339,6 +339,8 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			var generated uint64
 			insert, isInsert := st.(*tree.Insert)
 			switch {
+			case isInsert && insert.IsIgnore():
+				res.lastInsertId, generated = execCtx.proc.IgnoreInsertIDs(rspLen)
 			case !isInsert || len(insert.OnDuplicateUpdate) != 0:
 				res.lastInsertId, generated = execCtx.proc.ConflictInsertIDs(!isInsert)
 			case insert.ReportsFirstGeneratedID():

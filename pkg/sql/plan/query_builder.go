@@ -9077,7 +9077,7 @@ func appendSelectList(
 	for _, selectExpr := range exprs {
 		switch expr := selectExpr.Expr.(type) {
 		case tree.UnqualifiedStar:
-			cols, names, err := ctx.unfoldStar(builder.GetContext(), "", accountId == catalog.System_Account)
+			cols, names, err := ctx.unfoldStar(builder.GetContext(), "", "", accountId == catalog.System_Account)
 			if err != nil {
 				return nil, err
 			}
@@ -9120,7 +9120,8 @@ func appendSelectList(
 
 		case *tree.UnresolvedName:
 			if expr.Star {
-				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.ColName(), accountId == catalog.System_Account)
+				// Star names omit the '*' part, so db.table.* occupies slots 1 and 0.
+				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.TblName(), expr.ColName(), accountId == catalog.System_Account)
 				if err != nil {
 					return nil, err
 				}

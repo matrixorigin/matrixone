@@ -54,7 +54,25 @@ func checkReadOnlyTransaction(ses *Session, execCtx *ExecCtx, input *UserInput, 
 			return err
 		}
 	}
-	if !ses.GetTxnHandler().isReadOnlyAccessMode() {
+	// Reject unsupported completion modes before finishTxnFunc can end the
+	// current transaction. Otherwise the next statement silently autocommits.
+	switch st := stmt.(type) {
+	case *tree.CommitTransaction:
+		if st.Type == tree.COMPLETION_TYPE_CHAIN {
+			return moerr.NewNotSupported(execCtx.reqCtx, "COMMIT AND CHAIN")
+		}
+	case *tree.RollbackTransaction:
+		if st.Type == tree.COMPLETION_TYPE_CHAIN {
+			return moerr.NewNotSupported(execCtx.reqCtx, "ROLLBACK AND CHAIN")
+		}
+	}
+	handler := ses.GetTxnHandler()
+	if !handler.isReadOnlyAccessMode() {
+		// A top-level CALL currently owns a separate transaction. Do not let
+		// its changes escape the caller's rollback, even with autocommit off.
+		if _, ok := stmt.(*tree.CallStmt); ok && handler.InMultiStmtTransactionMode() {
+			return moerr.NewNotSupported(execCtx.reqCtx, "CALL in a multi-statement transaction")
+		}
 		return nil
 	}
 	db := ses.GetDatabaseName()
@@ -130,6 +148,11 @@ func readOnlyStatementWrites(ses *Session, stmt tree.Statement, db string) bool 
 	switch st := stmt.(type) {
 	case *tree.PrepareStmt:
 		return st.Stmt != nil && readOnlyStatementWrites(ses, st.Stmt, db)
+	case *tree.CallStmt:
+		return true
+	case *tree.Select:
+		// The parser also propagates locking reads inside nested query blocks.
+		return st.HasLockingRead || st.SelectLockInfo != nil && st.SelectLockInfo.LockType != tree.SelectLockNone
 	case *tree.Insert:
 		return !allReadOnlyTargetsTemporary(ses, db, tree.TableExprs{st.Table})
 	case *tree.Replace:

@@ -77,6 +77,18 @@ func TestIssue29903InsertIDOkPacket(t *testing.T) {
 			require.Equal(t, int64(100), insertID("insert into t_pk values (100, 2)"))
 			require.Equal(t, int64(1), lastInsertID())
 
+			// Only the explicit row survives. The discarded generated tail
+			// determines the OK packet but leaves the session register alone.
+			exec("create table t_ignore(id bigint auto_increment primary key, k int unique)")
+			exec("insert into t_ignore values (1,100)")
+			require.Equal(t, int64(10), insertID("insert ignore into t_ignore values (9,2),(null,100)"))
+			require.Equal(t, int64(1), lastInsertID())
+			require.Zero(t, insertID("insert ignore into t_ignore values (null,100)"))
+			require.Equal(t, int64(1), lastInsertID())
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t_ignore where id in (1,9)").Scan(&count))
+			require.Equal(t, 2, count)
+
 			// a hidden-index fake primary key does not surface
 			exec("create table t_ft(id bigint auto_increment primary key, body varchar(40), fulltext(body))")
 			require.Equal(t, int64(1), insertID("insert into t_ft(body) values ('alpha')"))

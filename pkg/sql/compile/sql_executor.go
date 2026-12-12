@@ -673,6 +673,8 @@ func (exec *txnExecutor) Exec(
 	case *tree.Insert:
 		if st.ReportsFirstGeneratedID() {
 			result.LastInsertID, _ = proc.PlainInsertIDs()
+		} else if st.IsIgnore() {
+			result.LastInsertID, _ = proc.IgnoreInsertIDs(runResult.AffectRows)
 		} else if len(st.OnDuplicateUpdate) != 0 {
 			result.LastInsertID, _ = proc.ConflictInsertIDs(false)
 		}

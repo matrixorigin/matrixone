@@ -1155,6 +1155,18 @@ func TestODKUSystematicSQL(t *testing.T) {
 				})
 			}
 
+			t.Run("generated parent keys cannot leave orphan rows", func(t *testing.T) {
+				exec(t, "create table generated_parent(id int primary key,v int,g int as(v*10) stored,unique key uk(g),note int)")
+				exec(t, "insert into generated_parent(id,v,note) values(1,1,7)")
+				exec(t, "create table generated_child(g int,foreign key(g) references generated_parent(g) on update cascade)")
+				exec(t, "insert into generated_child values(10)")
+				_, err := conn.ExecContext(ctx, "insert into generated_parent(id,v) values(1,3) on duplicate key update v=values(v)")
+				constraintError(t, err, 20313, "update unique key on duplicate on a referenced table")
+				affected(t, 2, "insert into generated_parent(id,v,note) values(1,1,8) on duplicate key update note=values(note)")
+				require.Equal(t, []string{"1|10|8"}, rowsFrom(t, reader, "select id,g,note from generated_parent force index(uk) where g=10"))
+				require.Equal(t, []string{"10"}, rowsFrom(t, reader, "select g from generated_child"))
+			})
+
 			exec(t, "set @odku_direct_saved_hints=@@session.optimizer_hints")
 			defer func() { _, _ = conn.ExecContext(ctx, "set session optimizer_hints=@odku_direct_saved_hints") }()
 			for i, parts := range []string{"g,u", "u,g"} {

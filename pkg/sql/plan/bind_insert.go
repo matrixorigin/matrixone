@@ -49,7 +49,7 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	bindCtx.bindInsertRoleRules(stmt)
 	// INSERT IGNORE (OnDuplicateUpdate == [nil]) downgrades over-length
 	// CHAR/VARCHAR writes to truncation instead of rejection.
-	builder.isInsertIgnore = len(stmt.OnDuplicateUpdate) == 1 && stmt.OnDuplicateUpdate[0] == nil
+	builder.isInsertIgnore = stmt.IsIgnore()
 	dmlCtx := NewDMLContext()
 	// Allow FK tables on the modern insert path: bypass the generic FK-table
 	// rejection in ResolveTables via IgnoreForeignKey, then enforce parent
@@ -2101,7 +2101,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	}
 
 	keyMayChange := pkMayChange
-	checkParentKeys := false
 	idxNeedUpdate := make([]bool, len(tableDef.Indexes))
 	for i, idxDef := range tableDef.Indexes {
 		// Every hidden index row carries the base PK, even when none of the
@@ -2113,9 +2112,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				idx, exists := tableDef.Name2ColIndex[resolved]
 				generated := exists && tableDef.Cols[idx].GeneratedCol != nil
 				if idxDef.Unique {
-					// Ordered upserts maintain the unique index but do not apply
-					// parent-side foreign key actions for an explicit key move.
-					checkParentKeys = checkParentKeys || !generated
 					keyMayChange = keyMayChange || affectedCols[resolved]
 				}
 				if !generated || affectedCols[resolved] {
@@ -2125,7 +2121,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
-	if checkParentKeys && len(tableDef.RefChildTbls) != 0 {
+	// Generated keys can move indirectly when an input column changes.
+	if keyMayChange && len(tableDef.RefChildTbls) != 0 {
 		changesParent, err := builder.changesReferencedKey(bindCtx, tableDef, func(name string) bool {
 			return affectedCols[name]
 		})

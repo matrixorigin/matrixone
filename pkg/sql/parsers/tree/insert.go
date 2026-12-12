@@ -35,12 +35,17 @@ type Insert struct {
 	Returning         SelectExprs
 }
 
+// IsIgnore distinguishes INSERT IGNORE from an ON DUPLICATE KEY UPDATE list.
+func (node *Insert) IsIgnore() bool {
+	return len(node.OnDuplicateUpdate) == 1 && node.OnDuplicateUpdate[0] == nil
+}
+
 func (node *Insert) Format(ctx *FmtCtx) {
 	if node.With != nil {
 		node.With.Format(ctx)
 		ctx.WriteByte(' ')
 	}
-	ignore := len(node.OnDuplicateUpdate) == 1 && node.OnDuplicateUpdate[0] == nil
+	ignore := node.IsIgnore()
 	if node.Overwrite {
 		ctx.WriteString("insert overwrite ")
 	} else if ignore {

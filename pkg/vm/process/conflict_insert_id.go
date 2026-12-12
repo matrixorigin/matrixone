@@ -169,6 +169,24 @@ func (proc *Process) PlainInsertIDs() (packet, generated uint64) {
 	return proc.Base.statementWrittenIDs.Explicit, 0
 }
 
+// IgnoreInsertIDs returns the first generated value actually inserted. When
+// only explicit rows survived, MySQL uses the final input's auto-increment
+// value for the OK packet, even if that candidate was discarded. It must
+// never advance the session register or escape an all-ignored statement.
+func (proc *Process) IgnoreInsertIDs(affected uint64) (packet, generated uint64) {
+	if affected == 0 {
+		return 0, 0
+	}
+	written := proc.GetWrittenInsertIDs()
+	if written.Inserted != 0 {
+		return written.Inserted, written.Inserted
+	}
+	if written.Explicit != 0 {
+		return written.Explicit, 0
+	}
+	return proc.GetStatementLastInsertID(), 0
+}
+
 // ConflictInsertIDs separates the OK packet from the session register.
 // Allocated candidates can be discarded even when the statement succeeds.
 func (proc *Process) ConflictInsertIDs(replace bool) (packet, generated uint64) {

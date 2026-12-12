@@ -59,6 +59,9 @@ func TestReadOnlyTransactionWriteAdmission(t *testing.T) {
 		reject bool
 	}{
 		{"select * from t", false},
+		{"select * from t for update", true},
+		{"prepare s from select * from t for update", true},
+		{"call debit()", true},
 		{"set @x = 1", false},
 		{"start transaction read write", false},
 		{"commit", false},
@@ -240,6 +243,27 @@ func TestReadOnlyTransactionBooleanAssignments(t *testing.T) {
 	require.Equal(t, int64(0), normalizeReadOnlyVariableBoolean(ses, ec, falseStmt.Assignments[0], false))
 	ec.input.isInternalInput = true
 	require.Equal(t, true, normalizeReadOnlyVariableBoolean(ses, ec, sysStmt.Assignments[0], true))
+}
+
+func TestTransactionAdmissionUnsupportedBoundaries(t *testing.T) {
+	ses := readOnlyTestSession()
+	ses.txnHandler.readOnly = false
+	ec := &ExecCtx{reqCtx: context.Background(), ses: ses}
+	check := func(sql string) error {
+		return checkReadOnlyTransaction(ses, ec, &UserInput{}, parseReadOnlyTestStatement(t, sql))
+	}
+	require.NoError(t, check("call debit()"))
+	ses.txnHandler.SetOptionBits(OPTION_BEGIN)
+	original := ses.txnHandler.GetTxn()
+	for _, sql := range []string{"commit and chain", "rollback and chain", "call debit()"} {
+		require.True(t, moerr.IsMoErrCode(check(sql), moerr.ErrNotSupported), sql)
+		require.Same(t, original, ses.txnHandler.GetTxn())
+	}
+	require.NoError(t, check("commit and no chain"))
+	require.NoError(t, check("rollback"))
+	ses.txnHandler.optionBits = 0
+	ses.txnHandler.SetOptionBits(OPTION_NOT_AUTOCOMMIT)
+	require.Error(t, check("call debit()"))
 }
 
 func TestReadOnlyTransactionModeLifetime(t *testing.T) {

@@ -46,6 +46,16 @@ func NewDMLContext() *DMLContext {
 	}
 }
 
+// Both UPDATE planners resolve SET targets by alias. Validate the database
+// before discarding the qualifier and building the assignment map.
+func checkUpdateTargetDatabase(ctx CompilerContext, column *tree.UnresolvedName, ref *ObjectRef) error {
+	if db := column.DbName(); db != "" && !matchesBindingDatabase(db, ref.SchemaName, ctx.GetLowerCaseTableNames()) {
+		name := column.DbNameOrigin() + "." + column.TblNameOrigin() + "." + column.ColNameOrigin()
+		return moerr.NewBadFieldError(ctx.GetContext(), name, "field list")
+	}
+	return nil
+}
+
 func (dmlCtx *DMLContext) ResolveUpdateTables(ctx CompilerContext, stmt *tree.Update) error {
 	err := dmlCtx.resolveTables(ctx, stmt.Tables, stmt.With, nil, foreignKeyResolveDeferred)
 	if err != nil {
@@ -79,7 +89,10 @@ func (dmlCtx *DMLContext) ResolveUpdateTables(ctx CompilerContext, stmt *tree.Up
 		if parts.NumParts > 1 {
 			colName := parts.ColName()
 			tblName := parts.TblName()
-			if _, tblExists := dmlCtx.aliasMap[tblName]; tblExists {
+			if idx, tblExists := dmlCtx.aliasMap[tblName]; tblExists {
+				if err := checkUpdateTargetDatabase(ctx, parts, dmlCtx.objRefs[idx]); err != nil {
+					return err
+				}
 				if allColumns[tblName][colName] {
 					appendToTbl(tblName, colName, expr)
 				} else {

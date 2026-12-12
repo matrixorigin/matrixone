@@ -297,7 +297,10 @@ func getUpdateTableInfo(ctx CompilerContext, stmt *tree.Update) (*dmlTableInfo, 
 		if parts.NumParts > 1 {
 			colName := parts.ColName()
 			tblName := parts.TblName()
-			if _, tblExists := tblInfo.alias[tblName]; tblExists {
+			if idx, tblExists := tblInfo.alias[tblName]; tblExists {
+				if err := checkUpdateTargetDatabase(ctx, parts, tblInfo.objRef[idx]); err != nil {
+					return nil, err
+				}
 				if _, colExists := allColumns[tblName][colName]; colExists {
 					skip, err := checkSetGeneratedCol(tblName, colName, expr)
 					if err != nil {

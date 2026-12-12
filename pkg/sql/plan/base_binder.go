@@ -1965,8 +1965,7 @@ func (b *baseBinder) numericColumnTypeInContext(
 func (b *baseBinder) resolveTableBinding(ctx *BindContext, db, table string) *Binding {
 	binding := ctx.bindingByTable[table]
 	// Derived aliases and CTEs have no database namespace of their own.
-	if binding != nil && (db == "" || binding.db == "" || db == binding.db || db == tree.NewCStr(binding.db, ctx.lower).Compare() ||
-		(slices.Contains(mysqlparser.CaseInsensitiveDbs, binding.db) && strings.EqualFold(db, binding.db))) {
+	if binding != nil && (binding.db == "" || matchesBindingDatabase(db, binding.db, ctx.lower)) {
 		return binding
 	}
 	if ctx.remapOption != nil {
@@ -1976,6 +1975,11 @@ func (b *baseBinder) resolveTableBinding(ctx *BindContext, db, table string) *Bi
 		return ctx.bindingByTable[db+"."+table]
 	}
 	return nil
+}
+
+func matchesBindingDatabase(db, actual string, lower int64) bool {
+	return db == "" || db == actual || db == tree.NewCStr(actual, lower).Compare() ||
+		(slices.Contains(mysqlparser.CaseInsensitiveDbs, actual) && strings.EqualFold(db, actual))
 }
 
 func bindingColumnType(binding *Binding, col string) (Type, bool) {

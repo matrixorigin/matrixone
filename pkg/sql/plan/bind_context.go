@@ -502,7 +502,7 @@ func (bc *BindContext) addUsingColForCrossL2(col string, typ plan.Node_JoinType,
 	return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in left or right table", col)
 }
 
-func (bc *BindContext) unfoldStar(ctx context.Context, table string, isSysAccount bool) ([]tree.SelectExpr, []string, error) {
+func (bc *BindContext) unfoldStar(ctx context.Context, db, table string, isSysAccount bool) ([]tree.SelectExpr, []string, error) {
 	if len(table) == 0 {
 		// unfold *
 		var exprs []tree.SelectExpr
@@ -516,6 +516,10 @@ func (bc *BindContext) unfoldStar(ctx context.Context, table string, isSysAccoun
 		binding, ok := bc.bindingByTable[table]
 		if !ok {
 			return nil, nil, moerr.NewInvalidInputf(ctx, "missing FROM-clause entry for table '%s'", table)
+		}
+
+		if !matchesBindingDatabase(db, binding.db, bc.lower) {
+			return nil, nil, moerr.NewNoSuchTable(ctx, db, table)
 		}
 
 		displayCols := binding.originCols
