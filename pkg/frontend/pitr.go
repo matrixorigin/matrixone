@@ -1011,6 +1011,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 	defer func() {
+		if err == nil {
+			err = flushRestoredBranchOrigins(ctx, bh)
+		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 	if err = lockRestoreLineageOwnerLifecycle(ctx, bh, stmt.Level); err != nil {
@@ -1071,6 +1074,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, err
 		}
 		if err = preflightIcebergAccountRestore(ctx, bh, ts, uint32(accountRecord.accountId), targetAccount, targetExists); err != nil {
+			return stats, err
+		}
+		if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
 			return stats, err
 		}
 
@@ -1150,6 +1156,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, moerr.NewInternalErrorf(ctx, "account `%s` does not exists at timestamp: %v", tenantInfo.GetTenant(), nanoTimeFormat(ts))
 	}
 	if restoreLevel == tree.RESTORELEVELCLUSTER {
+		if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
+			return stats, err
+		}
 		ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelCluster)
 		if err = restoreToCluster(ctx, ses, bh, pitrName, ts, &retiredMongoDBAccountIDs); err != nil {
 			return stats, err
@@ -1170,6 +1179,11 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err = preflightIcebergAccountRestore(ctx, bh, ts, tenantInfo.TenantID, tenantInfo.TenantID, true); err != nil {
 			return stats, err
 		}
+	}
+	if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
+		return stats, err
+	}
+	if restoreLevel == tree.RESTORELEVELACCOUNT {
 		if err = invalidateAccountViewMetadata(ctx, ses, bh, tenantInfo.TenantID); err != nil {
 			return stats, err
 		}
@@ -1230,6 +1244,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 
 	// collect views and tables during table restoration
 	viewMap := make(map[string]*tableInfo)
+	databaseRecreated := false
 
 	// restore according the restore level
 	switch restoreLevel {
@@ -1241,7 +1256,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, tenantInfo.TenantID)
 	case tree.RESTORELEVELDATABASE:
 		ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelDatabase)
-		if err = restoreToDatabaseWithPitr(ctx, ses.GetService(), bh, pitrName, ts, dbName, fkTableMap, viewMap, tenantInfo.TenantID, source); err != nil {
+		if databaseRecreated, err = restoreToDatabaseWithPitr(ctx, ses.GetService(), bh, pitrName, ts, dbName, fkTableMap, viewMap, tenantInfo.TenantID, source); err != nil {
 			return
 		}
 	case tree.RESTORELEVELTABLE:
@@ -1256,6 +1271,14 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 
 	if len(fkTableMap) > 0 {
 		if err = restoreTablesWithFkByPitr(ctx, ses.GetService(), bh, pitrName, ts, sortedFkTbls, fkTableMap); err != nil {
+			return
+		}
+	}
+
+	// A database restore that left the database alone must leave its graphs
+	// alone too.
+	if restoreLevel == tree.RESTORELEVELACCOUNT || (restoreLevel == tree.RESTORELEVELDATABASE && databaseRecreated) {
+		if err = restorePropertyGraphs(ctx, bh, ts, tenantInfo.TenantID, tenantInfo.TenantID, dbName); err != nil {
 			return
 		}
 	}
@@ -1385,7 +1408,7 @@ func restoreToAccountWithPitr(
 
 	// restore dbs
 	for _, dbName := range restoreDBNames {
-		if err = restoreToDatabaseWithPitr(
+		if _, err = restoreToDatabaseWithPitr(
 			ctx,
 			sid,
 			bh,
@@ -1423,15 +1446,15 @@ func restoreToDatabaseWithPitr(
 	viewMap map[string]*tableInfo,
 	curAccount uint32,
 	source *partialRestoreSource,
-) (err error) {
+) (databaseRecreated bool, err error) {
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to restore db: '%s', restore timestamp: %d", pitrName, dbName, ts))
 
 	var databaseExist bool
 	if databaseExist, err = doCheckDatabaseExistsInPitrRestore(ctx, sid, bh, pitrName, ts, dbName); err != nil {
-		return err
+		return false, err
 	}
 	if !databaseExist {
-		return moerr.NewInternalErrorf(ctx, "database '%s' does not exists at timestamp: %v", dbName, nanoTimeFormat(ts))
+		return false, moerr.NewInternalErrorf(ctx, "database '%s' does not exists at timestamp: %v", dbName, nanoTimeFormat(ts))
 	}
 
 	return restoreToDatabaseOrTableWithPitr(
@@ -1469,7 +1492,7 @@ func restoreToTableWithPitr(
 	if !TableExist {
 		return moerr.NewInternalErrorf(ctx, "database '%s' table '%s' does not exists at timestamp: %v", dbName, tblName, nanoTimeFormat(ts))
 	}
-	return restoreToDatabaseOrTableWithPitr(
+	_, err = restoreToDatabaseOrTableWithPitr(
 		ctx,
 		sid,
 		bh,
@@ -1480,8 +1503,14 @@ func restoreToTableWithPitr(
 		fkTableMap,
 		viewMap,
 		curAccount, source)
+	return err
 }
 
+// restoreToDatabaseOrTableWithPitr reports whether it recreated the database.
+// It leaves a database alone, without an error, when the database is a system
+// one, is referenced by foreign keys from another database, or subscribes to a
+// publication that is gone. Objects that are replayed after it, such as
+// property graphs, belong only in a database it recreated.
 func restoreToDatabaseOrTableWithPitr(
 	ctx context.Context,
 	sid string,
@@ -1494,7 +1523,7 @@ func restoreToDatabaseOrTableWithPitr(
 	viewMap map[string]*tableInfo,
 	curAccount uint32,
 	source *partialRestoreSource,
-) (err error) {
+) (databaseRecreated bool, err error) {
 	if needSkipDb(dbName) {
 		getLogger(sid).Info(fmt.Sprintf("[%s] skip restore db: '%v'", pitrName, dbName))
 		return
@@ -1525,7 +1554,7 @@ func restoreToDatabaseOrTableWithPitr(
 		return
 	}
 	if isSubDb && restoreToTbl {
-		return moerr.NewInternalError(ctx, "can't restore to table for sub db")
+		return databaseRecreated, moerr.NewInternalError(ctx, "can't restore to table for sub db")
 	}
 
 	// if restore to db, delete the same name db first
@@ -1534,7 +1563,7 @@ func restoreToDatabaseOrTableWithPitr(
 		var isMasterDb bool
 		isMasterDb, err = checkDatabaseIsMaster(ctx, sid, bh, pitrName, dbName)
 		if err != nil {
-			return err
+			return databaseRecreated, err
 		}
 		if isMasterDb {
 			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", pitrName, dbName))
@@ -1557,7 +1586,7 @@ func restoreToDatabaseOrTableWithPitr(
 		var isPubExist bool
 		isPubExist, err = checkPubExistOrNot(ctx, sid, bh, pitrName, dbName, ts)
 		if err != nil {
-			return err
+			return databaseRecreated, err
 		}
 		if !isPubExist {
 			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore db: %v, no publication", pitrName, dbName))
@@ -1569,7 +1598,7 @@ func restoreToDatabaseOrTableWithPitr(
 		if err = execRestoreCreateDatabase(ctx, bh, dbName, createDbSql); err != nil {
 			return
 		}
-
+		databaseRecreated = !restoreToTbl
 		return
 	} else {
 		createDbSql = appendDatabaseDefaultsSQL(createDatabaseIfNotExistsSQL(dbName), definition.defaults)
@@ -1578,6 +1607,7 @@ func restoreToDatabaseOrTableWithPitr(
 		if err = execRestoreCreateDatabase(ctx, bh, dbName, createDbSql); err != nil {
 			return
 		}
+		databaseRecreated = !restoreToTbl
 	}
 
 	if source != nil {
@@ -1592,9 +1622,9 @@ func restoreToDatabaseOrTableWithPitr(
 	// if restore to table, expect only one table here
 	if restoreToTbl {
 		if len(tableInfos) == 0 {
-			return moerr.NewInternalErrorf(ctx, "table '%s' not exists at pitr '%s'", tblName, pitrName)
+			return databaseRecreated, moerr.NewInternalErrorf(ctx, "table '%s' not exists at pitr '%s'", tblName, pitrName)
 		} else if len(tableInfos) != 1 {
-			return moerr.NewInternalErrorf(ctx, "find %v tableInfos by name '%s' at pitr '%s', expect only 1", len(tableInfos), tblName, pitrName)
+			return databaseRecreated, moerr.NewInternalErrorf(ctx, "find %v tableInfos by name '%s' at pitr '%s', expect only 1", len(tableInfos), tblName, pitrName)
 		}
 	}
 
@@ -1609,7 +1639,7 @@ func restoreToDatabaseOrTableWithPitr(
 		// external table data is stored outside MO and cannot be restored by clone.
 		if shouldSkipRestoreTableInBulk(tblInfo) {
 			if restoreToTbl {
-				return newExternalTableRestoreError(ctx, tblInfo, "pitr")
+				return databaseRecreated, newExternalTableRestoreError(ctx, tblInfo, "pitr")
 			}
 			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore external table: %v.%v", pitrName, tblInfo.dbName, tblInfo.tblName))
 			continue
@@ -1731,15 +1761,25 @@ func reCreateTableWithPitr(
 		return
 	}
 
+	accountID, accountErr := defines.GetAccountId(ctx)
+	if accountErr != nil {
+		return accountErr
+	}
 	// insert data
 	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, ts)
 	beginTime := time.Now()
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to insert select table: '%v', insert sql: %s", pitrName, tblInfo.tblName, insertIntoSql))
-	if err = bh.Exec(ctx, insertIntoSql); err != nil {
+	receipt, err := executeRestoreTableClone(ctx, tblInfo.dbName, func(cloneCtx context.Context) error {
+		return bh.Exec(cloneCtx, insertIntoSql)
+	})
+	if err != nil {
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
 
+	if err = recordRestoredBranchOrigin(ctx, bh, accountID, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
+		return err
+	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }
 

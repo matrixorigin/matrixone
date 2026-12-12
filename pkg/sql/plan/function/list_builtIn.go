@@ -2868,6 +2868,48 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `__mo_starlark_udf`: a CREATE FUNCTION ... LANGUAGE starlark
+	// call. Arguments are the catalog body, a NULL of the return type and the
+	// declared arguments; the result has the return type.
+	{
+		functionId: STARLARK_UDF,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    scriptUdfTypeCheck(StarlarkTypeSupported),
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				volatile:   true,
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[1]
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpStarlarkUdf().eval
+				},
+			},
+		},
+	},
+
+	// function `__mo_jq_udf`: a CREATE FUNCTION ... LANGUAGE jq call
+	{
+		functionId: JQ_UDF,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    scriptUdfTypeCheck(JqTypeSupported),
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				volatile:   true,
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[1]
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpJqUdf().eval
+				},
+			},
+		},
+	},
+
 	// function `llm_chat`
 	{
 		functionId: LLM_CHAT,
@@ -7910,9 +7952,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newXCallFunction(XCALL_L2DISTANCE_F32).XCall
-				},
+				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_F32),
 			},
 			{
 				overloadId: 1,
@@ -7920,9 +7960,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newXCallFunction(XCALL_L2DISTANCE_F64).XCall
-				},
+				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_F64),
 			},
 		},
 	},
@@ -7996,9 +8034,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newXCallFunction(XCALL_L2DISTANCE_SQ_F32).XCall
-				},
+				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_SQ_F32),
 			},
 			{
 				overloadId: 1,
@@ -8006,9 +8042,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newXCallFunction(XCALL_L2DISTANCE_SQ_F64).XCall
-				},
+				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_SQ_F64),
 			},
 		},
 	},
@@ -13361,6 +13395,29 @@ var supportedControlBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return FaultInject
+				},
+			},
+		},
+	},
+
+	// function `mo_logtail_applied_time`
+	{
+		functionId: MO_LOGTAIL_APPLIED_TIME,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+
+		Overloads: []overload{
+			{
+				overloadId:      0,
+				args:            []types.T{},
+				volatile:        true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return moLogtailAppliedTime
 				},
 			},
 		},

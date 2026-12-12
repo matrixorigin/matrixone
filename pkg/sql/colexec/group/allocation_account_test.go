@@ -1988,6 +1988,8 @@ func canonicalAggregateValue(vec *vector.Vector, row int) string {
 }
 
 func TestAccountedSupportedAggregateFamiliesResidentAndSpillMatch(t *testing.T) {
+	// Initialize the shared runtime before parallel subtests create processes.
+	testutil.SetupAutoIncrService("")
 	type argument struct {
 		column int32
 		typ    types.Type
@@ -2079,6 +2081,7 @@ func TestAccountedSupportedAggregateFamiliesResidentAndSpillMatch(t *testing.T) 
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			resident, residentRecords, residentReloads := run(t, tc, 1<<30)
 			spilled, spillRecords, spillReloads := run(t, tc, 16)
 			require.Len(t, resident, 64)
@@ -3382,12 +3385,15 @@ func TestStreamingGroupDrainsCapacitySpill(t *testing.T) {
 // Partial producers must preserve DISTINCT identities across generic spill,
 // resumed input, and workers; exact-key leaves contribute neutral COUNT/SUM.
 func TestStreamingGroupMixedDistinctSpill(t *testing.T) {
+	// Initialize the shared runtime before parallel subtests create processes.
+	testutil.SetupAutoIncrService("")
 	for _, tc := range []struct {
 		name        string
 		batches     int
 		cancelReset bool
 	}{{"eof", 2, false}, {"resume", 3, false}, {"cancel-reset", 2, true}} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			proc := testutil.NewProcess(t)
 			defer proc.Free()
 			baseContext := proc.Ctx

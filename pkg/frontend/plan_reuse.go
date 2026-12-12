@@ -40,9 +40,22 @@ func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
 		// authorization. A table version alone cannot validate these inputs.
 		// The AST identifies both forms even when WHERE produces a SELECT plan.
 		return false
+	case *tree.CreatePropertyGraph, *tree.DropPropertyGraph:
+		// The plan holds what binding found: whether the declaration fits its
+		// element tables, and whether a persistent graph of the name exists.
+		// Another session can change either without changing anything the
+		// plan depends on, so EXECUTE binds the statement again.
+		return false
 	default:
 		return planReuse(false, p, preparedLogicalPlan).reusable
 	}
+}
+
+// A graph's declaration is a catalog row. Dropping or recreating it, or
+// changing a base table so that it no longer fits, need not change the
+// version of any table the plan reads, so every reuse layer binds again.
+func planDependsOnPropertyGraph(q *plan.Query) bool {
+	return len(q.GetGraphAccesses()) > 0
 }
 
 // planReuse is the cache owner's policy for its three distinct reuse layers.
@@ -61,7 +74,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 			if query == nil || query.Query == nil {
 				return planReuseDecision{}
 			}
-			return planReuseDecision{valid: true, reusable: !query.Query.ExecutionDependentAccess}
+			return planReuseDecision{valid: true, reusable: !query.Query.ExecutionDependentAccess && !planDependsOnPropertyGraph(query.Query)}
 		}
 		return allow
 	case preparedLogicalPlan:
@@ -83,7 +96,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 			}
 		}
 		query := p.GetQuery()
-		if query != nil && (query.GetHasForeignKeyAction() ||
+		if query != nil && (planDependsOnPropertyGraph(query) || query.GetHasForeignKeyAction() ||
 			query.GetViewMetadataDependsOnUdf() || plan2.PreparedPlanDependsOnSubscriptionMetadata(p) ||
 			plan2.PreparedPlanDependsOnIndexCoverage(p)) {
 			return deny
@@ -109,7 +122,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 				return deny
 			}
 		}
-		return planReuseDecision{valid: true, reusable: !query.GetHasForeignKeyAction()}
+		return planReuseDecision{valid: true, reusable: !query.GetHasForeignKeyAction() && !planDependsOnPropertyGraph(query)}
 	default:
 		return planReuseDecision{}
 	}

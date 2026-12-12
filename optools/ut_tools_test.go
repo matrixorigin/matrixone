@@ -225,10 +225,16 @@ cat > "$UT_REPORT" <<'EOF'
 {"Action":"run","Package":"example/summary","Test":"TestSummary"}
 {"Action":"pause","Package":"example/summary","Test":"TestSummary"}
 {"Action":"cont","Package":"example/summary","Test":"TestSummary"}
-{"Action":"pass","Package":"example/summary","Test":"TestSummary"}
+{"Action":"run","Package":"example/summary","Test":"TestSummary/slow"}
+{"Action":"pass","Package":"example/summary","Test":"TestSummary/slow","Elapsed":1.5}
+{"Action":"pass","Package":"example/summary","Test":"TestSummary","Elapsed":2.75}
+{"Action":"run","Package":"example/summary","Test":"TestFast"}
+{"Action":"pass","Package":"example/summary","Test":"TestFast","Elapsed":0.1}
 {"Action":"pass","Package":"example/summary"}
 EOF
+printf 'prior checkpoint\n' > "$UT_CHECKPOINT"
 ut_summary
+[[ "$(cat "$UT_CHECKPOINT")" == $'prior checkpoint\nevent=root-cost\texample/summary\tTestSummary\t2750' ]] || exit 92
 [[ ! -e "$BUILD_WKSP/ut-report/failed/outputs/stale" ]] || exit 93
 [[ -n $(find "$G_WKSP" -path '*previous-failed*/failed/outputs/stale' -type f -print -quit) ]] || exit 94
 `
@@ -736,6 +742,12 @@ func TestSummarizeUTSetupReportsCumulativePhases(t *testing.T) {
 	}
 	if !strings.Contains(text, "fixture=shared-cluster phase=hour-start count=1 total=62.05m max=62.05m") {
 		t.Fatalf("missing hour duration summary: %s", text)
+	}
+	if !strings.Contains(text, "slow phase fixture=shared-cluster phase=hour-start duration=62.05m status=ready package=example/cluster test=TestCluster4 pid=? cluster=?") {
+		t.Fatalf("slow phase owner missing: %s", text)
+	}
+	if count := strings.Count(text, "[ut_setup] slow phase "); count != 5 {
+		t.Fatalf("slow phase output is not bounded to five records: got %d: %s", count, text)
 	}
 	if !strings.Contains(text, "fixture=issue26875 phase=database-create count=1 total=100.00ms max=100.00ms errors=1") {
 		t.Fatalf("missing setup error summary: %s", text)

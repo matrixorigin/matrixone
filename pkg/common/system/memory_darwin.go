@@ -14,27 +14,11 @@
 
 package system
 
-/*
-#include <mach/mach.h>
-#include <mach/mach_host.h>
-#include <mach/vm_page_size.h>
-
-static kern_return_t mo_host_memory(vm_statistics_data_t *stats) {
-	mach_port_t host = mach_host_self();
-	mach_msg_type_number_t count = HOST_VM_INFO_COUNT;
-	kern_return_t status = host_statistics(host, HOST_VM_INFO,
-		(host_info_t)stats, &count);
-	mach_port_deallocate(mach_task_self(), host);
-	return status;
-}
-*/
-import "C"
-
 import (
 	"github.com/elastic/gosigar"
 	"golang.org/x/sys/unix"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/xcall"
 )
 
 // Read Mach counts directly: gosigar@40aab500bfac hard-codes <<12, which
@@ -44,10 +28,9 @@ func hostMemoryStats() (gosigar.Mem, error) {
 	if err != nil {
 		return gosigar.Mem{}, err
 	}
-	var stats C.vm_statistics_data_t
-	if status := C.mo_host_memory(&stats); status != C.KERN_SUCCESS {
-		return gosigar.Mem{}, moerr.NewInternalErrorNoCtxf("host_statistics error=%d", status)
+	free, inactive, pageSize, err := xcall.HostVMPages()
+	if err != nil {
+		return gosigar.Mem{}, err
 	}
-	return memoryStatsFromPages(total, uint64(stats.free_count),
-		uint64(stats.inactive_count), uint64(C.vm_kernel_page_size))
+	return memoryStatsFromPages(total, free, inactive, pageSize)
 }

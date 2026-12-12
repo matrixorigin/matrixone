@@ -75,6 +75,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	switch exprImpl := astExpr.(type) {
+	case *graphPropertyNull:
+		// A GRAPH_TABLE property the branch's element table does not expose.
+		expr = makePlan2NullConstExprWithType()
+		expr.Typ = exprImpl.typ
+		expr.Typ.NotNullable = false
 	case *tree.NumVal:
 		expr, err = b.bindNumVal(exprImpl, b.numValDefaultBindType(exprImpl))
 	case *tree.TimeUnitExpr:
@@ -1036,10 +1041,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		return
 	}
 
-	parent := b.ctx.parent
-	for parent != nil && parent.binder == nil {
-		parent = parent.parent
-	}
+	parent := b.ctx.parentQuery()
 
 	if parent == nil {
 		if err != nil {
@@ -1211,7 +1213,7 @@ func (b *baseBinder) corrColRefTargetContext(corr *plan.CorrColRef) *BindContext
 	}
 	ctx := b.ctx
 	for depth := int32(0); depth < corr.Depth && ctx != nil; depth++ {
-		ctx = ctx.parent
+		ctx = ctx.parentQuery()
 	}
 	return ctx
 }
@@ -2794,10 +2796,7 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 		if typ, found, stop := b.numericColumnTypeInContext(ctx, astExpr); found || stop {
 			return typ, found
 		}
-		ctx = ctx.parent
-		for ctx != nil && ctx.binder == nil {
-			ctx = ctx.parent
-		}
+		ctx = ctx.parentQuery()
 	}
 	return Type{}, false
 }
@@ -3669,6 +3668,12 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if function.IsScriptUdfBuiltin(funcName) {
+		// These run whatever body they are given. Only bindScriptUdf, after
+		// resolving the catalog revision and recording it as a plan
+		// dependency, may call them.
+		return nil, moerr.NewNotSupportedf(b.GetContext(), "function or operator '%s'", funcName)
+	}
 	if strings.EqualFold(funcName, "values") {
 		// VALUES in a nested ODKU subquery still names the incoming row of
 		// that assignment owner. Count query blocks, skipping binderless
@@ -6383,6 +6388,12 @@ func bindFuncExprImplUdf(
 			return nil, err
 		}
 		return expr, nil
+	case string(tree.STARLARK), string(tree.JQ):
+		expr, err := b.bindScriptUdf(udf, boundArgs)
+		if err != nil {
+			return nil, err
+		}
+		return validateBoundResult(expr)
 	default:
 		return nil, moerr.NewInvalidArg(b.GetContext(), "function language", udf.Language)
 	}
@@ -6603,7 +6614,11 @@ func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, 
 			}
 			return expr, true
 		}
-		depth++
+		// Preserve argument lookup even on a default-binder scope, while
+		// declaration-only ancestors do not add a correlated query level.
+		if ctx == b.ctx || ctx.binder != nil {
+			depth++
+		}
 	}
 	return nil, false
 }
@@ -6666,6 +6681,51 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 
 	rewrite(expr)
 	return expr, correlated
+}
+
+// bindScriptUdf binds a Starlark or jq function call to its built-in
+// (function.ScriptUdfFunctionName): (catalog body, NULL of the return type, arguments cast to the
+// declared types). The revision enters the plan's routine dependencies, so a
+// cached plan is rebuilt after REPLACE or DROP.
+func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.Expr, error) {
+	ctx := b.GetContext()
+	label := function.ScriptLanguageLabel(udf.Language)
+	name, err := function.ScriptUdfFunctionName(udf.Language)
+	if err != nil {
+		return nil, err
+	}
+	routineCall, err := udf.GetRoutineCall()
+	if err != nil {
+		return nil, moerr.NewInvalidInputf(ctx, "%s routine is not executable: %v", label, err)
+	}
+	if b.builder != nil {
+		if err := b.builder.assignRoutineCallsite(routineCall); err != nil {
+			return nil, moerr.NewInvalidInputf(ctx, "%v", err)
+		}
+		if err := b.builder.recordRoutinePlanDependency(routineCall); err != nil {
+			return nil, moerr.NewInvalidInputf(ctx, "%v", err)
+		}
+	}
+	argTypes := udf.GetArgsType()
+	if len(argTypes) != len(args) {
+		return nil, moerr.NewInvalidInputf(ctx, "%s routine expects %d arguments, got %d", label, len(argTypes), len(args))
+	}
+	retType := udf.GetRetType()
+	carrier, err := appendCastBeforeExpr(ctx, makePlan2NullConstExprWithType(), makePlan2Type(&retType))
+	if err != nil {
+		return nil, err
+	}
+	callArgs := make([]*plan.Expr, 0, len(args)+2)
+	callArgs = append(callArgs, makePlan2StringConstExprWithType(udf.Body), carrier)
+	for i, arg := range args {
+		if !makeTypeByPlan2Expr(arg).Eq(argTypes[i]) {
+			if arg, err = appendCastBeforeExpr(ctx, arg, makePlan2Type(&argTypes[i])); err != nil {
+				return nil, err
+			}
+		}
+		callArgs = append(callArgs, arg)
+	}
+	return BindFuncExprImplByPlanExpr(ctx, name, callArgs)
 }
 
 func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {

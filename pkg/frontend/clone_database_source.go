@@ -69,6 +69,7 @@ type cloneDatabaseSource struct {
 	srcTblInfos        []*tableInfo
 	userDefinedFuncs   []userDefinedFunctionDefinition
 	storedProcedures   []storedProcedureDefinition
+	graphs             []storedPropertyGraph
 	viewMap            map[string]*tableInfo
 	sortedFkTbls       []string
 	fkTableMap         map[string]*tableInfo
@@ -632,6 +633,12 @@ func collectCloneDatabaseSource(
 	if err != nil {
 		return source, err
 	}
+	// Publications scope tables only, as for routines.
+	if subMeta == nil {
+		if source.graphs, err = loadStoredPropertyGraphs(ctx, bh, sourceTS, sourceAccountID, srcDBName); err != nil {
+			return source, err
+		}
+	}
 	fkDeps, err := getFkDeps(ctx, bh, snapshot, srcDBName, "")
 	if err != nil {
 		return source, err
@@ -733,6 +740,16 @@ func validateCloneUserDefinedFunctions(functions []userDefinedFunctionDefinition
 				definition.lang,
 				definition.name,
 			)
+		}
+		if language := strings.ToLower(definition.lang); function.IsScriptLanguage(language) {
+			if err := function.DecodeScriptRoutineBody(language, definition.body); err != nil {
+				return moerr.NewNotSupportedNoCtxf(
+					"CREATE DATABASE CLONE with unsupported %s function %s is not supported: %v",
+					definition.lang,
+					definition.name,
+					err,
+				)
+			}
 		}
 		if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
 			if _, err := function.DecodePythonRoutineBody(definition.body); err != nil {

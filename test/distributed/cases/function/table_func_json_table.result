@@ -120,8 +120,42 @@ select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n 
 ➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
 5  ¦  5  𝄀
 6  ¦  null
+select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
+➤ n[4,32,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1287  ¦  Specifying an ON EMPTY clause after the ON ERROR clause in a JSON_TABLE column definition is deprecated syntax and will be removed in a future release. Specify ON EMPTY before ON ERROR instead.
 select jt.n from json_table('[]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
-not supported: JSON_TABLE reversed policies require parse-time diagnostics
+➤ n[4,32,0]
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1287  ¦  Specifying an ON EMPTY clause after the ON ERROR clause in a JSON_TABLE column definition is deprecated syntax and will be removed in a future release. Specify ON EMPTY before ON ERROR instead.
+select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on empty null on error)) jt;
+➤ n[4,32,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]
+select jt.n,jt.v from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty, nested path '$' columns(v int path '$' null on error null on empty))) jt;
+➤ n[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+2
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1287  ¦  Specifying an ON EMPTY clause after the ON ERROR clause in a JSON_TABLE column definition is deprecated syntax and will be removed in a future release. Specify ON EMPTY before ON ERROR instead.  𝄀
+Warning  ¦  1287  ¦  Specifying an ON EMPTY clause after the ON ERROR clause in a JSON_TABLE column definition is deprecated syntax and will be removed in a future release. Specify ON EMPTY before ON ERROR instead.
+prepare jt_policy from 'select jt.n from json_table(''[1]'', ''$[*]'' columns(n int path ''$'' null on error null on empty)) jt';
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1287  ¦  Specifying an ON EMPTY clause after the ON ERROR clause in a JSON_TABLE column definition is deprecated syntax and will be removed in a future release. Specify ON EMPTY before ON ERROR instead.
+execute jt_policy;
+➤ n[4,32,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]
+deallocate prepare jt_policy;
 create view jt_values_view as select * from json_table('[1]', '$[*]' columns(`a-b` int path '$')) jt;
 select `a-b` as n from jt_values_view;
 ➤ n[4,32,0]  𝄀

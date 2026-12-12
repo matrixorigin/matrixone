@@ -223,6 +223,8 @@ shared nodes, correlation, source steps or unsupported dependencies. Existing
 scan-filter edges must point from an ancestor build to its probe subtree,
 never into the producing build. Tree depth is below 128, node count at most
 4096, and each ordinary-node expression inspection has a 4096-visit budget.
+UNION ALL may appear in the tree: its branches are disjoint, so each pair stays
+inside one branch. A lazy UNION ALL still loses its pairs at compilation.
 
 Lineage crosses only INNER joins and transparent FILTERs, with total predicates
 and no LIMIT/OFFSET. It cannot cross PROJECT, AGG, SORT, outer/SEMI/ANTI/SINGLE

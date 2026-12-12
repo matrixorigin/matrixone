@@ -31,12 +31,37 @@ type deepRuntimeFilterTree struct {
 	enter, leave map[int32]int
 }
 
+// newDeepRuntimeFilterTree returns the tree of one step: root is a step root.
 func newDeepRuntimeFilterTree(query *planpb.Query, root int32) *deepRuntimeFilterTree {
-	if query == nil || query.StmtType != planpb.Query_SELECT || len(query.Steps) != 1 ||
+	return newSelectRuntimeFilterTree(query, root, deepRuntimeFilterTreeNode)
+}
+
+func newSelectRuntimeFilterTree(query *planpb.Query, root int32, allowed func(*planpb.Node) bool) *deepRuntimeFilterTree {
+	if query == nil || query.StmtType != planpb.Query_SELECT ||
 		query.Correlation != nil || len(query.Params) != 0 || len(query.BackgroundQueries) != 0 {
 		return nil
 	}
-	return newRuntimeFilterTree(query, root, deepRuntimeFilterOrdinaryNode)
+	return newRuntimeFilterTree(query, runtimeFilterTreeRoot(query, root), allowed)
+}
+
+// runtimeFilterTreeRoot returns where a step's runtime-filter tree starts. A
+// step that stores its rows for later steps ends in a SINK, and its tree is the
+// subtree below it. The SINK stores every row it receives, and a filter in that
+// subtree only rejects rows a join there drops, so neither the stored rows nor
+// any later step change. Each step's tree is proved on its own: a SINK_SCAN is
+// not an ordinary node, so no tree reaches into another step, and no filter
+// waits across steps.
+func runtimeFilterTreeRoot(query *planpb.Query, root int32) int32 {
+	if root < 0 || int(root) >= len(query.Nodes) || query.Nodes[root] == nil {
+		return root
+	}
+	node := query.Nodes[root]
+	// ExtraOptions only marks how the rows are stored.
+	if node.NodeType == planpb.Node_SINK && len(node.Children) == 1 && !node.RecursiveSink &&
+		!node.RecursiveCte && len(node.SourceStep) == 0 && len(node.LockTargets) == 0 {
+		return node.Children[0]
+	}
+	return root
 }
 
 // newRuntimeFilterTree validates a single, unshared plan tree and its existing
@@ -74,6 +99,16 @@ func newRuntimeFilterTree(query *planpb.Query, root int32, allowed func(*planpb.
 	return tree
 }
 
+// deepRuntimeFilterTreeNode admits UNION ALL besides the ordinary nodes. Its
+// branches are disjoint subtrees, and a filter never crosses it: a join above
+// it finds no scan below it, so every wait stays inside one branch.
+func deepRuntimeFilterTreeNode(node *planpb.Node) bool {
+	if node.NodeType != planpb.Node_UNION_ALL {
+		return deepRuntimeFilterOrdinaryNode(node)
+	}
+	return len(node.Children) == 2 && len(node.SendMsgList) == 0 && deepRuntimeFilterPlainNode(node)
+}
+
 func deepRuntimeFilterOrdinaryNode(node *planpb.Node) bool {
 	switch node.NodeType {
 	case planpb.Node_TABLE_SCAN:
@@ -91,15 +126,19 @@ func deepRuntimeFilterOrdinaryNode(node *planpb.Node) bool {
 	default:
 		return false
 	}
-	if !runtimeFilterOrdinaryContext(node) || len(node.LockTargets) != 0 || len(node.UpdateCtxList) != 0 {
-		return false
-	}
 	for _, header := range node.SendMsgList {
 		if node.NodeType != planpb.Node_JOIN || header.MsgType != int32(message.MsgJoinMap) {
 			return false
 		}
 	}
-	return runtimeFilterExpressionsIndependent(node)
+	return deepRuntimeFilterPlainNode(node)
+}
+
+// deepRuntimeFilterPlainNode rejects state and expressions that tie a node to
+// anything outside its own subtree.
+func deepRuntimeFilterPlainNode(node *planpb.Node) bool {
+	return runtimeFilterOrdinaryContext(node) && len(node.LockTargets) == 0 && len(node.UpdateCtxList) == 0 &&
+		runtimeFilterExpressionsIndependent(node)
 }
 
 func runtimeFilterOrdinaryContext(node *planpb.Node) bool {
@@ -237,7 +276,8 @@ func DeepOrdinaryRuntimeFilterTags(query *planpb.Query) ([]int32, bool) {
 	}
 	seen := make(map[int32]bool)
 	var tags []int32
-	for _, node := range query.Nodes {
+	var owners []int32
+	for id, node := range query.Nodes {
 		if node == nil || node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_INNER ||
 			node.IsRightJoin || len(node.Children) != 2 || node.GetStats().GetHashmapStats().GetShuffle() ||
 			node.Children[0] < 0 || int(node.Children[0]) >= len(query.Nodes) || query.Nodes[node.Children[0]] == nil ||
@@ -248,6 +288,7 @@ func DeepOrdinaryRuntimeFilterTags(query *planpb.Query) ([]int32, bool) {
 			if ordinaryRuntimeFilterSpec(spec) && !seen[spec.Tag] {
 				seen[spec.Tag] = true
 				tags = append(tags, spec.Tag)
+				owners = append(owners, int32(id))
 			}
 		}
 	}
@@ -255,5 +296,20 @@ func DeepOrdinaryRuntimeFilterTags(query *planpb.Query) ([]int32, bool) {
 	if len(tags) == 0 {
 		return nil, true
 	}
-	return tags, len(query.Steps) == 1 && newDeepRuntimeFilterTree(query, query.Steps[0]) != nil
+	// Each pair must lie in a proved step tree; one unproved owner makes the
+	// whole set unsafe, as a single unproved tree did before.
+	proved := make(map[int32]bool)
+	for _, step := range query.Steps {
+		if tree := newDeepRuntimeFilterTree(query, step); tree != nil {
+			for _, id := range tree.order {
+				proved[id] = true
+			}
+		}
+	}
+	for _, owner := range owners {
+		if !proved[owner] {
+			return tags, false
+		}
+	}
+	return tags, true
 }

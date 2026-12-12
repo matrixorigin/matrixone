@@ -1456,3 +1456,30 @@ func (proc *Process) GetWarningSink() any {
 	}
 	return proc.Session
 }
+
+// EnableHugePagesVariable is the session variable that lets a statement's
+// hash tables map their large cell blocks on huge pages (see
+// hashtable.Int64HashMap.SetHugePages). It is off by default.
+const EnableHugePagesVariable = "enable_huge_pages"
+
+// HugePagesEnabled reports whether the statement asked for huge pages. A
+// process that cannot resolve the session's variables, such as a remote
+// fragment's, uses the default: off.
+func (proc *Process) HugePagesEnabled() bool {
+	if proc == nil || proc.Base == nil || proc.Base.resolveVariableFunc == nil {
+		return false
+	}
+	v, err := proc.Base.resolveVariableFunc(EnableHugePagesVariable, true, false)
+	if err != nil {
+		return false
+	}
+	switch x := v.(type) {
+	case int8:
+		return x == 1
+	case int64:
+		return x == 1
+	case bool:
+		return x
+	}
+	return false
+}

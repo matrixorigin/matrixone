@@ -349,6 +349,7 @@ const (
 	MO_INDEX_UPDATE = "mo_index_update"
 
 	MO_BRANCH_METADATA  = "mo_branch_metadata"
+	MO_BRANCH_ORIGIN    = "mo_branch_restore_origin"
 	MO_FEATURE_LIMIT    = "mo_feature_limit"
 	MO_FEATURE_REGISTRY = "mo_feature_registry"
 
@@ -484,10 +485,13 @@ const (
 	SystemPersistRel   = "p"
 	SystemTransientRel = "t"
 
-	SystemOrdinaryRel     = "r"
-	SystemIndexRel        = "i"
-	SystemSequenceRel     = "S"
-	SystemViewRel         = "v"
+	SystemOrdinaryRel = "r"
+	SystemIndexRel    = "i"
+	SystemSequenceRel = "S"
+	SystemViewRel     = "v"
+	// SystemGraphRel is a SQL/PGQ property graph: a catalog-only relation
+	// whose rel_createsql holds its declaration.
+	SystemGraphRel        = "g"
 	SystemMaterializedRel = "m"
 	SystemExternalRel     = plan.SystemExternalRel
 	// Keep the former source relation kind as a catalog tombstone so legacy

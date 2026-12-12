@@ -432,6 +432,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		FilterIsBarrier:        node.FilterIsBarrier,
 		PartitionByCount:       node.PartitionByCount,
 		PartitionAlgorithm:     node.PartitionAlgorithm,
+		PartitionTopNWithTies:  node.PartitionTopNWithTies,
 		DedupInputKeysUnique:   node.DedupInputKeysUnique,
 		EmitCompressedRowCount: node.EmitCompressedRowCount,
 		VectorQuerySourceId:    node.VectorQuerySourceId,
@@ -991,6 +992,17 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 			if reference != nil {
 				newQry.ViewReferences[i] = &plan.ViewReference{
 					ViewPath: DeepCopyViewPath(reference.ViewPath),
+				}
+			}
+		}
+	}
+	if qry.GraphAccesses != nil {
+		newQry.GraphAccesses = make([]*plan.GraphAccess, len(qry.GraphAccesses))
+		for i, access := range qry.GraphAccesses {
+			if access != nil {
+				newQry.GraphAccesses[i] = &plan.GraphAccess{
+					DatabaseName: access.DatabaseName, RelationName: access.RelationName,
+					ViewPath: DeepCopyViewPath(access.ViewPath),
 				}
 			}
 		}

@@ -270,6 +270,7 @@ func TestAvgFromSumRoundsAtAvgScale(t *testing.T) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%s/rows%d/%v", arg.String(), rows, value), func(t *testing.T) {
+					t.Parallel()
 					mp := mpool.MustNewZero()
 					t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
 					input := vector.NewVec(arg, mp)

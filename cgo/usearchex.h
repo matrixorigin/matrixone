@@ -15,9 +15,6 @@
 #ifndef _USEARCH_EXTEND_H
 #define _USEARCH_EXTEND_H
 
-#include "bloom.h"
-#include "cbitmap.h"
-#include "croaring.h"
 #include "membership.h"
 #include "usearch.h"
 

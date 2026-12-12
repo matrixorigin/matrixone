@@ -128,3 +128,106 @@ func TestDeepRuntimeFilterRejectsCyclicScanWait(t *testing.T) {
 	_, safe = DeepOrdinaryRuntimeFilterTags(b.qry)
 	require.True(t, safe)
 }
+
+// A deep pair is planned and reported safe inside a step that stores its rows;
+// it is unsafe when its join lies in a step whose tree cannot be proved.
+func TestDeepRuntimeFilterPerStep(t *testing.T) {
+	setPlanTestGlobalVariable(t, "", "runtime_filter_limit_in", int64(3))
+	b := newDeepRuntimeFilterTestBuilder(t)
+	asSinkProducerStep(b.qry)
+	b.generateRuntimeFilters(b.qry.Steps[0])
+	outer, scan := b.qry.Nodes[2], b.qry.Nodes[0]
+	require.Len(t, outer.RuntimeFilterBuildList, 1)
+	require.Len(t, scan.RuntimeFilterProbeList, 1)
+	tags, safe := DeepOrdinaryRuntimeFilterTags(b.qry)
+	require.True(t, safe)
+	require.Equal(t, []int32{outer.RuntimeFilterBuildList[0].Tag}, tags)
+
+	// The same pair in a step that also reads stored rows is not proved.
+	b.qry.Nodes[3].NodeType, b.qry.Nodes[3].SourceStep = planpb.Node_SINK_SCAN, []int32{0}
+	b.qry.Steps = []int32{b.qry.Steps[0], 2}
+	b.qry.Nodes[b.qry.Steps[0]].Children = []int32{1}
+	_, safe = DeepOrdinaryRuntimeFilterTags(b.qry)
+	require.False(t, safe)
+}
+
+// addUnionAllBranch makes the tree under root the left branch of a UNION ALL,
+// whose right branch scans another table, and returns the UNION ALL's node ID.
+func addUnionAllBranch(q *planpb.Query, root int32) int32 {
+	id := int32(len(q.Nodes))
+	other := DeepCopyNode(q.Nodes[1])
+	other.NodeId, other.BindingTags = id, []int32{id}
+	union := &planpb.Node{NodeId: id + 1, NodeType: planpb.Node_UNION_ALL, Children: []int32{root, id},
+		BindingTags: []int32{id + 1}, Stats: &planpb.Stats{Outcnt: 1000000}}
+	q.Nodes = append(q.Nodes, other, union)
+	return union.NodeId
+}
+
+// UNION ALL keeps the deep filters inside its branches. No filter crosses it,
+// and one that depends on anything outside its subtree still stops them all.
+func TestDeepRuntimeFilterUnderUnionAll(t *testing.T) {
+	setPlanTestGlobalVariable(t, "", "runtime_filter_limit_in", int64(3))
+	for _, tc := range []struct {
+		name string
+		edit func(b *QueryBuilder) int32 // returns the step root
+		want bool
+	}{
+		{name: "join in a branch", want: true, edit: func(b *QueryBuilder) int32 {
+			return addUnionAllBranch(b.qry, 2)
+		}},
+		{name: "nested", want: true, edit: func(b *QueryBuilder) int32 {
+			return addUnionAllBranch(b.qry, addUnionAllBranch(b.qry, 2))
+		}},
+		{name: "between the join and the scan", edit: func(b *QueryBuilder) int32 {
+			b.qry.Nodes[2].Children[0] = addUnionAllBranch(b.qry, 5)
+			return 2
+		}},
+		{name: "branch shared with the other one", edit: func(b *QueryBuilder) int32 {
+			root := addUnionAllBranch(b.qry, 2)
+			b.qry.Nodes[root].Children[1] = 1
+			return root
+		}},
+		{name: "barrier", edit: func(b *QueryBuilder) int32 {
+			root := addUnionAllBranch(b.qry, 2)
+			b.qry.Nodes[root].FilterIsBarrier = true
+			return root
+		}},
+		{name: "reads another step", edit: func(b *QueryBuilder) int32 {
+			root := addUnionAllBranch(b.qry, 2)
+			b.qry.Nodes[root].SourceStep = []int32{0}
+			return root
+		}},
+		{name: "unproved node in the other branch", edit: func(b *QueryBuilder) int32 {
+			root := addUnionAllBranch(b.qry, 2)
+			b.qry.Nodes[b.qry.Nodes[root].Children[1]].NodeType = planpb.Node_FUNCTION_SCAN
+			return root
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newDeepRuntimeFilterTestBuilder(t)
+			root := tc.edit(b)
+			b.qry.Steps = []int32{root}
+			b.generateRuntimeFilters(root)
+			join, scan := b.qry.Nodes[2], b.qry.Nodes[0]
+			if !tc.want {
+				require.Empty(t, join.RuntimeFilterBuildList)
+				require.Empty(t, scan.RuntimeFilterProbeList)
+				return
+			}
+			require.Len(t, join.RuntimeFilterBuildList, 1)
+			require.Len(t, scan.RuntimeFilterProbeList, 1)
+			require.Equal(t, join.RuntimeFilterBuildList[0].Tag, scan.RuntimeFilterProbeList[0].Tag)
+			tags, safe := DeepOrdinaryRuntimeFilterTags(b.qry)
+			require.True(t, safe)
+			require.Equal(t, []int32{join.RuntimeFilterBuildList[0].Tag}, tags)
+		})
+	}
+}
+
+// Admitting UNION ALL for deep filters does not admit it for local domains.
+func TestLocalDomainProofRejectsUnionAll(t *testing.T) {
+	q := localDomainTestQuery()
+	root := q.Steps[0]
+	require.NotNil(t, newLocalDomainProof(q, root))
+	require.Nil(t, newLocalDomainProof(q, addUnionAllBranch(q, root)))
+}

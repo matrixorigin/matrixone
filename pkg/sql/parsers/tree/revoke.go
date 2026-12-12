@@ -136,6 +136,10 @@ type PrivilegeLevel struct {
 	DbName      string
 	TabName     string
 	RoutineName string
+	// PropertyGraph is set when the statement named the relation ON PROPERTY
+	// GRAPH. The grant is then a table grant, and the relation that is locked
+	// for it must be a property graph.
+	PropertyGraph bool
 }
 
 func (node *PrivilegeLevel) Format(ctx *FmtCtx) {
@@ -221,6 +225,8 @@ func (node *ObjectType) String() string {
 		return "procedure"
 	case OBJECT_TYPE_VIEW:
 		return "view"
+	case OBJECT_TYPE_PROPERTY_GRAPH:
+		return "property graph"
 	case OBJECT_TYPE_ACCOUNT:
 		return "account"
 	case OBJECT_TYPE_DATABASE:
@@ -238,6 +244,7 @@ const (
 	OBJECT_TYPE_PROCEDURE
 	OBJECT_TYPE_VIEW
 	OBJECT_TYPE_ACCOUNT
+	OBJECT_TYPE_PROPERTY_GRAPH
 )
 
 type PrivilegeType int

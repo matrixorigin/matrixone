@@ -988,7 +988,13 @@ const (
 	PREFIX_IN_ROW = 655
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 656
+
+	MO_LOGTAIL_APPLIED_TIME = 659
+	// STARLARK_UDF evaluates a CREATE FUNCTION ... LANGUAGE starlark call.
+	STARLARK_UDF = 660
+	// JQ_UDF evaluates a CREATE FUNCTION ... LANGUAGE jq call.
+	JQ_UDF              = 661
+	FUNCTION_END_NUMBER = 662
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1418,6 +1424,7 @@ var functionIdRegister = map[string]int32{
 	"mo_enable_memory_usage_detail":  MO_ENABLE_MEMORY_USAGE_DETAIL,
 	"mo_disable_memory_usage_detail": MO_DISABLE_MEMORY_USAGE_DETAIL,
 	"mo_ctl":                         MO_CTL,
+	"mo_logtail_applied_time":        MO_LOGTAIL_APPLIED_TIME,
 	"mo_show_visible_bin":            MO_SHOW_VISIBLE_BIN,
 	"mo_show_visible_bin_enum":       MO_SHOW_VISIBLE_BIN_ENUM,
 	"mo_index_sub_part":              MO_INDEX_SUB_PART,
@@ -1665,6 +1672,10 @@ var functionIdRegister = map[string]int32{
 	// starlark function
 	"starlark":     STARLARK,
 	"try_starlark": TRY_STARLARK,
+	// Bound only from a Starlark function call; see StarlarkUdfFunctionName.
+	StarlarkUdfFunctionName: STARLARK_UDF,
+	// Bound only from a jq function call; see JqUdfFunctionName.
+	JqUdfFunctionName: JQ_UDF,
 
 	// llm function
 	"llm_chat":      LLM_CHAT,
