@@ -15,6 +15,8 @@
 package colexec
 
 import (
+	"errors"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -32,6 +34,10 @@ type Batches struct {
 	// pool is the pool every vector in Buf was created with: allocation, or
 	// the process pool when unaccounted. Buf is freed with it.
 	pool *mpool.MPool
+	// noSpeculation stops whole-batch reservations for the rest of the build,
+	// once a copy was refused for capacity or a bounded copy closed a batch
+	// early.
+	noSpeculation bool
 }
 
 // Pool returns the pool the retained batches were created with, or nil when
@@ -67,6 +73,7 @@ func (bs *Batches) Clean(mp *mpool.MPool) {
 	bs.MemSize = 0
 	bs.allocation = nil
 	bs.pool = nil
+	bs.noSpeculation = false
 }
 
 // Allocation returns the MPool view the retained batches allocate through,
@@ -82,6 +89,7 @@ func (bs *Batches) CleanOnlyData() {
 	bs.Buf = nil
 	bs.MemSize = 0
 	bs.pool = nil
+	bs.noSpeculation = false
 }
 
 // Reset forgets Buf without freeing it; its owner frees it with Pool().
@@ -91,6 +99,7 @@ func (bs *Batches) Reset() {
 	}
 	bs.MemSize = 0
 	bs.pool = nil
+	bs.noSpeculation = false
 }
 
 // copy from input batch into batches
@@ -133,7 +142,51 @@ func (bs *Batches) CopyIntoBoundedBatches(
 	return bs.copyWithAllocation(src, proc, selection, mpool.MaxAllocationSize())
 }
 
+// copyWithAllocation copies src, reserving whole batches speculatively. A
+// copy refused for capacity is retried once without speculation: the
+// refused attempt is rolled back, the unused capacity of the retained
+// batches is returned, and no batch is reserved whole for the rest of the
+// build. src and the rows retained before the call are kept either way.
 func (bs *Batches) copyWithAllocation(
+	src *batch.Batch,
+	proc *process.Process,
+	selection *mpool.MPool,
+	allocationLimit int64,
+) error {
+	err := bs.copyOnce(src, proc, selection, allocationLimit)
+	if err == nil || bs.noSpeculation || !mpool.IsRetryableAllocationCapacity(err) {
+		return err
+	}
+	bs.noSpeculation = true
+	if fitErr := bs.fitRetained(); fitErr != nil &&
+		!mpool.IsRetryableAllocationCapacity(fitErr) {
+		return errors.Join(err, fitErr)
+	}
+	return bs.copyOnce(src, proc, selection, allocationLimit)
+}
+
+// fitRetained returns the fixed-width capacity of the retained batches past
+// their rows. A vector that cannot be refitted for capacity keeps its buffer,
+// and the others are still refitted; any other error stops at once.
+func (bs *Batches) fitRetained() (err error) {
+	for _, bat := range bs.Buf {
+		for _, vec := range bat.Vecs {
+			if vec == nil || vec.IsReadOnly() {
+				continue
+			}
+			if fitErr := vec.FitData(bs.pool); fitErr != nil {
+				err = fitErr
+				if !mpool.IsRetryableAllocationCapacity(fitErr) {
+					return err
+				}
+			}
+		}
+	}
+	return err
+}
+
+// copyOnce copies src, restoring the batches as they were if it fails.
+func (bs *Batches) copyOnce(
 	src *batch.Batch,
 	proc *process.Process,
 	selection *mpool.MPool,
@@ -258,6 +311,9 @@ func (bs *Batches) copyIntoBatches(
 				if rows == 0 {
 					bs.MemSize += int64(tmp.Size())
 					tmp = nil
+					// Each batch closed early would keep its unused
+					// capacity, so reserve no more whole batches.
+					bs.noSpeculation = true
 				}
 			}
 		}
@@ -269,23 +325,17 @@ func (bs *Batches) copyIntoBatches(
 					return mpool.ErrAllocationAllocatorLimit
 				}
 			}
-			// After a full batch, size the next for a whole batch: sized for this
-			// input alone, it would grow by reallocation, copying its rows again
-			// each time, as later inputs fill it. A batch closed early by the
-			// allocation limit is followed by one sized for its rows only, so each
-			// batch left partly empty by a whole-batch reservation follows a full
-			// batch.
+			// After the first batch, size the next for a whole batch: sized for
+			// this input alone, it would grow by reallocation, copying its rows
+			// again each time, as later inputs fill it. The reservation is
+			// speculative; copyWithAllocation withdraws it if the budget refuses
+			// the copy. Only the last batch, or the one batch a bounded copy
+			// closed early, can hold unused capacity.
 			capacity := rows
-			if lenBuf > 0 && bs.Buf[lenBuf-1].RowCount() == DefaultBatchSize {
+			if lenBuf > 0 && !bs.noSpeculation {
 				capacity = DefaultBatchSize
 			}
 			tmp, err = proc.NewBatchFromSrcWithAllocation(src, capacity, selection)
-			if err != nil && capacity > rows && mpool.IsRetryableAllocationCapacity(err) {
-				// The whole-batch reservation is speculative. When the budget
-				// cannot admit it, reserve only what this input needs; the
-				// failed attempt has already freed its vectors.
-				tmp, err = proc.NewBatchFromSrcWithAllocation(src, rows, selection)
-			}
 			if err != nil {
 				return err
 			}

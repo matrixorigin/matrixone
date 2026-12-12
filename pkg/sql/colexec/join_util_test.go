@@ -32,6 +32,7 @@ import (
 type testAppendCapacityController struct {
 	limit atomic.Uint64
 	used  atomic.Uint64
+	peak  atomic.Uint64
 }
 
 func (c *testAppendCapacityController) AcquireAllocationCapacity(size uint64) error {
@@ -42,6 +43,11 @@ func (c *testAppendCapacityController) AcquireAllocationCapacity(size uint64) er
 			return mpool.ErrAllocationAccountCapacity
 		}
 		if c.used.CompareAndSwap(used, used+size) {
+			for peak := c.peak.Load(); used+size > peak; peak = c.peak.Load() {
+				if c.peak.CompareAndSwap(peak, used+size) {
+					break
+				}
+			}
 			return nil
 		}
 	}
@@ -220,11 +226,171 @@ func TestCopyIntoBatchesWholeBatchReservationFallsBack(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestBoundedCopyReservesWholeBatchOnlyAfterFullBatch checks a bounded copy
-// whose variable-width area closes batches before DefaultBatchSize rows: only
-// the batch after a full batch is reserved whole, and the batches after one
-// closed early are sized for their rows.
-func TestBoundedCopyReservesWholeBatchOnlyAfterFullBatch(t *testing.T) {
+// accountedCopy is one Batches copying through an accounted pool view whose
+// controller tracks the peak admitted capacity.
+type accountedCopy struct {
+	controller *testAppendCapacityController
+	registry   *mpool.AllocationAccountRegistry
+	account    *mpool.AllocationAccount
+	selection  *mpool.MPool
+	batches    Batches
+}
+
+func newAccountedCopy(t *testing.T, mp *mpool.MPool, noSpeculation bool) *accountedCopy {
+	c := &accountedCopy{controller: &testAppendCapacityController{}}
+	c.controller.limit.Store(1 << 60)
+	var err error
+	c.registry, err = mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	c.account, err = c.registry.OpenWithController(1<<60, c.controller)
+	require.NoError(t, err)
+	c.selection, err = mp.WithAccount(c.account, 1, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	c.batches.noSpeculation = noSpeculation
+	return c
+}
+
+// close frees the batches and checks that every byte returns to the account.
+func (c *accountedCopy) close(t *testing.T, mp *mpool.MPool) {
+	c.batches.Clean(mp)
+	require.Zero(t, c.account.Snapshot().Used)
+	require.Zero(t, c.controller.used.Load())
+	_, _, err := c.registry.CompleteTerminal(c.account)
+	require.NoError(t, err)
+}
+
+// newKeyValueInput returns rows of (key int64, value varchar): keys count up
+// from first, and every value is size bytes.
+func newKeyValueInput(t *testing.T, mp *mpool.MPool, first int64, rows, size int) *batch.Batch {
+	bat := batch.NewWithSize(2)
+	bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), mp))
+	bat.SetVector(1, vector.NewVec(types.T_varchar.ToType(), mp))
+	value := make([]byte, size)
+	for row := range rows {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], first+int64(row), false, mp))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[1], value, false, mp))
+	}
+	bat.SetRowCount(rows)
+	return bat
+}
+
+// requireKeyValueRows checks that the retained keys count up from 0 and the
+// value lengths follow sizes, one entry per input.
+func requireKeyValueRows(t *testing.T, batches *Batches, inputs []*batch.Batch) {
+	total := 0
+	for _, in := range inputs {
+		total += in.RowCount()
+	}
+	want := make([]int64, 0, total)
+	wantSize := make([]int, 0, total)
+	for _, in := range inputs {
+		want = append(want, vector.MustFixedColNoTypeCheck[int64](in.Vecs[0])...)
+		for row := range in.RowCount() {
+			wantSize = append(wantSize, len(in.Vecs[1].GetBytesAt(row)))
+		}
+	}
+	got := 0
+	for _, bat := range batches.Buf {
+		keys := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])
+		for row := range bat.RowCount() {
+			require.Equal(t, want[got], keys[row])
+			require.Len(t, bat.Vecs[1].GetBytesAt(row), wantSize[got])
+			got++
+		}
+	}
+	require.Equal(t, len(want), got)
+}
+
+// TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy runs copies that
+// fit a budget when every batch is sized for its rows, and checks that they
+// also fit with whole-batch reservations: a refused copy withdraws them and
+// retries, keeping its input and the rows retained before it.
+func TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy(t *testing.T) {
+	const wide = 8 << 10
+	// One whole batch of (int64, varchar) descriptors.
+	wholeBatch := uint64(DefaultBatchSize * (8 + 24))
+	cases := []struct {
+		name string
+		// inputs are (rows, value size); the budget applies from tightenAt.
+		inputs    [][2]int
+		tightenAt int
+	}{
+		{
+			// The whole batch opened for the second input fits, then its
+			// out-of-line payload is refused.
+			name:   "payload after a whole batch",
+			inputs: [][2]int{{DefaultBatchSize, 8}, {40, wide}},
+		},
+		{
+			// A whole batch retained from the second input holds the room
+			// the third input's payload needs.
+			name:      "tail from an earlier input",
+			inputs:    [][2]int{{DefaultBatchSize, 8}, {10, 8}, {40, wide}},
+			tightenAt: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			defer proc.Free()
+			var inputs []*batch.Batch
+			first := int64(0)
+			for _, in := range tc.inputs {
+				bat := newKeyValueInput(t, proc.Mp(), first, in[0], in[1])
+				defer bat.Clean(proc.Mp())
+				inputs = append(inputs, bat)
+				first += int64(in[0])
+			}
+			run := func(c *accountedCopy, from int) error {
+				for _, in := range inputs[from:] {
+					if err := c.batches.CopyIntoBatchesWithAllocation(in, proc, c.selection); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			// The peak with every batch sized for its rows is the budget.
+			required := newAccountedCopy(t, proc.Mp(), true)
+			require.NoError(t, run(required, 0))
+			budget := required.controller.peak.Load()
+			required.close(t, proc.Mp())
+
+			// Unlimited, whole-batch reservations need more than the budget.
+			unlimited := newAccountedCopy(t, proc.Mp(), false)
+			require.NoError(t, run(unlimited, 0))
+			require.Greater(t, unlimited.controller.peak.Load(), budget)
+			unlimited.close(t, proc.Mp())
+
+			c := newAccountedCopy(t, proc.Mp(), false)
+			warm := max(tc.tightenAt, 1)
+			for _, in := range inputs[:warm] {
+				require.NoError(t, c.batches.CopyIntoBatchesWithAllocation(in, proc, c.selection))
+			}
+			if tc.tightenAt == 0 {
+				// The whole batch fits the budget, so the refusal comes
+				// after it opens.
+				require.GreaterOrEqual(t, budget-c.controller.used.Load(), wholeBatch)
+			} else {
+				tail := c.batches.Buf[len(c.batches.Buf)-1]
+				require.Less(t, tail.RowCount(), DefaultBatchSize)
+				require.Equal(t, DefaultBatchSize, tail.Vecs[0].Capacity(),
+					"the tail holds a whole batch when the budget applies")
+			}
+			c.controller.limit.Store(budget)
+			require.NoError(t, run(c, warm))
+			require.True(t, c.batches.noSpeculation)
+			requireKeyValueRows(t, &c.batches, inputs)
+			c.close(t, proc.Mp())
+		})
+	}
+}
+
+// TestBoundedCopyReservesOneBatchSpeculatively checks a bounded copy whose
+// variable-width area closes batches before DefaultBatchSize rows, in the
+// order early-closed, full, early-closed: only the batch reserved before the
+// first early closure holds unused capacity.
+func TestBoundedCopyReservesOneBatchSpeculatively(t *testing.T) {
 	const (
 		limit     = 1 << 20
 		valueSize = 100 << 10
@@ -232,51 +398,39 @@ func TestBoundedCopyReservesWholeBatchOnlyAfterFullBatch(t *testing.T) {
 	)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
-	makeInput := func(rows, size int) *batch.Batch {
-		bat := batch.NewWithSize(2)
-		bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), proc.Mp()))
-		bat.SetVector(1, vector.NewVec(types.T_varchar.ToType(), proc.Mp()))
-		value := make([]byte, size)
-		for row := range rows {
-			require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(row), false, proc.Mp()))
-			require.NoError(t, vector.AppendBytes(bat.Vecs[1], value, false, proc.Mp()))
-		}
-		bat.SetRowCount(rows)
-		return bat
-	}
-	full := makeInput(DefaultBatchSize, 8)
+	full := newKeyValueInput(t, proc.Mp(), 0, DefaultBatchSize, 8)
 	defer full.Clean(proc.Mp())
-	wide := makeInput(wideRows, valueSize)
+	wide := newKeyValueInput(t, proc.Mp(), DefaultBatchSize, wideRows, valueSize)
 	defer wide.Clean(proc.Mp())
+	// Fills the last early-closed batch's successor to a full batch.
+	perBatch := limit / valueSize
+	tailRows := wideRows % perBatch
+	fill := newKeyValueInput(t, proc.Mp(), DefaultBatchSize+wideRows, DefaultBatchSize-tailRows, 8)
+	defer fill.Clean(proc.Mp())
+	wideAgain := newKeyValueInput(t, proc.Mp(), int64(2*DefaultBatchSize+wideRows-tailRows), wideRows, valueSize)
+	defer wideAgain.Clean(proc.Mp())
 
 	var batches Batches
 	defer batches.Clean(proc.Mp())
-	require.NoError(t, batches.copyWithAllocation(full, proc, nil, limit))
-	require.NoError(t, batches.copyWithAllocation(wide, proc, nil, limit))
+	inputs := []*batch.Batch{full, wide, fill, wideAgain}
+	for _, in := range inputs {
+		require.NoError(t, batches.copyWithAllocation(in, proc, nil, limit))
+	}
 
-	perBatch := limit / valueSize
-	require.Len(t, batches.Buf, 1+(wideRows+perBatch-1)/perBatch)
-	require.Equal(t, DefaultBatchSize, batches.Buf[0].RowCount())
-	for _, vec := range batches.Buf[1].Vecs {
-		require.Equal(t, DefaultBatchSize, vec.Capacity(),
-			"the batch after a full batch is reserved whole")
-	}
-	rows := 0
-	for i, bat := range batches.Buf[1:] {
+	reserved := 0
+	sawFull := false
+	for i, bat := range batches.Buf {
 		require.LessOrEqual(t, int64(len(bat.Vecs[1].GetArea())), int64(limit))
-		if i > 0 {
-			for _, vec := range bat.Vecs {
-				require.Less(t, vec.Capacity(), DefaultBatchSize,
-					"a batch after one closed early is sized for its rows")
-			}
+		if i > 0 && bat.RowCount() == DefaultBatchSize {
+			sawFull = true
 		}
-		values := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])
-		for row := range bat.RowCount() {
-			require.Equal(t, int64(rows), values[row])
-			rows++
+		if bat.RowCount() < DefaultBatchSize && bat.Vecs[0].Capacity() == DefaultBatchSize {
+			reserved++
 		}
 	}
-	require.Equal(t, wideRows, rows)
+	require.True(t, sawFull, "a full batch sits between the early-closed batches")
+	require.Equal(t, 1, reserved, "only one batch holds a whole-batch reservation")
+	requireKeyValueRows(t, &batches, inputs)
 }
 
 func TestAppendableRowsReorderedVarlen(t *testing.T) {

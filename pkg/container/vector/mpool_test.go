@@ -250,3 +250,62 @@ func finalizeTestVectorAllocationAccount(
 	_, err := state.registry.Finalize(state.account)
 	require.NoError(t, err)
 }
+
+// FitData returns a flat vector's fixed-width capacity past its length to its
+// pool, keeping its values, nulls and area; other vectors are left alone.
+func TestVectorFitData(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+
+	vec := NewVec(types.T_varchar.ToType(), mp)
+	require.NoError(t, vec.PreExtend(8192, mp))
+	long := make([]byte, 100)
+	for i := range 10 {
+		value := []byte("short")
+		if i%3 == 0 {
+			value = long
+		}
+		require.NoError(t, AppendBytes(vec, value, i == 4, mp))
+	}
+	area := len(vec.GetArea())
+	before := mp.CurrNB()
+	require.NoError(t, vec.FitData(mp))
+	require.Equal(t, 10, vec.Capacity())
+	require.Equal(t, before-int64((8192-10)*types.T_varchar.ToType().TypeSize()), mp.CurrNB())
+	require.Equal(t, area, len(vec.GetArea()))
+	for i := range 10 {
+		require.Equal(t, i == 4, vec.IsNull(uint64(i)))
+		if i == 4 {
+			continue
+		}
+		if i%3 == 0 {
+			require.Equal(t, long, vec.GetBytesAt(i))
+		} else {
+			require.Equal(t, []byte("short"), vec.GetBytesAt(i))
+		}
+	}
+	// Appending after a fit grows the vector again.
+	require.NoError(t, AppendBytes(vec, []byte("next"), false, mp))
+	require.Equal(t, []byte("next"), vec.GetBytesAt(10))
+	require.NoError(t, vec.FitData(mp))
+	require.Equal(t, 11, vec.Capacity())
+	require.Error(t, vec.FitData(mpool.MustNewZero()))
+	vec.Free(mp)
+
+	empty := NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, empty.PreExtend(16, mp))
+	require.NoError(t, empty.FitData(mp))
+	require.Zero(t, empty.Capacity())
+	require.NoError(t, AppendFixed(empty, int64(7), false, mp))
+	require.Equal(t, []int64{7}, MustFixedColNoTypeCheck[int64](empty))
+	empty.Free(mp)
+
+	constant, err := NewConstFixed(types.T_int64.ToType(), int64(1), 8192, mp)
+	require.NoError(t, err)
+	require.NoError(t, constant.FitData(mp))
+	require.Equal(t, 8192, constant.Length())
+	constant.Free(mp)
+
+	readOnly := NewVec(types.T_int64.ToType(), nil)
+	require.Error(t, readOnly.FitData(nil))
+}

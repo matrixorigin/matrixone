@@ -6540,6 +6540,32 @@ func (v *Vector) alloc(mp *mpool.MPool, size int) ([]byte, error) {
 	return v.mp.Alloc(size, true)
 }
 
+// FitData returns the fixed-width capacity of a flat vector past its length
+// to mp, the vector's own pool. It allocates a buffer of exactly Length()
+// entries before it frees the old one, so it needs room for the entries the
+// vector holds; on failure the vector is unchanged. The area and the null
+// bitmap are not changed. Other classes are left as they are.
+func (v *Vector) FitData(mp *mpool.MPool) error {
+	if err := v.checkPool(mp); err != nil {
+		return err
+	}
+	size := v.length * v.typ.TypeSize()
+	if v.class != FLAT || size >= cap(v.data) {
+		return nil
+	}
+	var data []byte
+	if size > 0 {
+		var err error
+		if data, err = v.mp.Alloc(size, true); err != nil {
+			return err
+		}
+		copy(data, v.data[:size])
+	}
+	v.mp.Free(v.data)
+	v.data = data[:cap(data)]
+	return nil
+}
+
 func (v *Vector) growData(mp *mpool.MPool, size int) ([]byte, error) {
 	return v.growOwned(mp, v.data, size)
 }
