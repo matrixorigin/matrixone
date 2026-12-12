@@ -227,7 +227,7 @@ func inferViewColumns(
 	forAuthoring bool,
 ) (*viewColumnInference, error) {
 	stored, hasStoredDefinition := ctx.(*viewRegenerationContext)
-	if hasStoredDefinition || !forAuthoring {
+	{
 		previous := ctx.GetContext()
 		if hasStoredDefinition {
 			// The scoped getter above advertises the authored-generation ambient;
@@ -235,7 +235,7 @@ func inferViewColumns(
 			// owner's exact context object instead.
 			previous = stored.CompilerContext.GetContext()
 		}
-		binding := previous
+		binding := function.WithPersistedRadixBinding(previous, hasStoredDefinition && !stored.radixMagnitude)
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
 			// The definition's own generation preserves its binding ambient:
@@ -428,6 +428,10 @@ func genViewTableDef(
 	checkOption string,
 	forAuthoring bool,
 ) (*plan.TableDef, error) {
+	radixMagnitude := true
+	if stored, ok := ctx.(*viewRegenerationContext); ok {
+		radixMagnitude = stored.radixMagnitude
+	}
 	inferred, err := inferViewColumns(ctx, stmt, colNames, viewDatabase, viewName, forAuthoring)
 	if err != nil {
 		return nil, err
@@ -487,6 +491,7 @@ func genViewTableDef(
 		LowerCaseTableNames:     &lowerCaseTableNames,
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
+		RadixMagnitude:          radixMagnitude,
 		RequiredProtocolVersion: persistedRequiredProtocol,
 		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
 		// stamps the current CTE lexical generation; only definitions written
@@ -2841,6 +2846,7 @@ func bindLegacyChecks(
 	tableDef *plan.TableDef,
 	sqlMode string,
 ) ([]*plan.CheckDef, bool, error) {
+	binding := function.WithPersistedRadixBinding(ctx.GetContext(), true)
 	stmt, err := parsers.ParseOneWithSQLMode(
 		ctx.GetContext(),
 		dialect.MYSQL,
@@ -2878,7 +2884,7 @@ func bindLegacyChecks(
 					"NOT ENFORCED CHECK constraints",
 				)
 			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
+			if err := bindCheckDef(ctx, binding, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -2910,7 +2916,7 @@ func bindLegacyChecks(
 						"NOT ENFORCED CHECK constraints",
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
+				if err := bindCheckDef(ctx, binding, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
 					return nil, true, err
 				}
 			}
@@ -5195,45 +5201,60 @@ func appendCheckDef(
 	columnPos int,
 	generatedOrdinal uint32,
 ) error {
-	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
+	_, err := retryTableDumpRadixBinding(ctx.GetContext(), func(binding context.Context) (struct{}, error) {
+		return struct{}{}, bindCheckDef(ctx, binding, tableDef, name, astExpr, columnPos, generatedOrdinal)
+	})
+	return err
+}
+
+func bindCheckDef(
+	ctx CompilerContext,
+	binding context.Context,
+	tableDef *TableDef,
+	name string,
+	astExpr tree.Expr,
+	columnPos int,
+	generatedOrdinal uint32,
+) error {
+	if err := requireCheckConstraintProtocol(binding, ctx.GetProcess()); err != nil {
 		return err
 	}
 	checkName := name
 	if checkName == "" {
 		checkName = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
-	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil {
+	if replay := ddlReplayForTable(binding, tableDef.Name); replay != nil {
 		if preserved := replay.checks[strings.ToLower(checkName)]; preserved != nil {
 			if containsLegacyCRC32(preserved.Check) {
-				if err := RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), preserved.Check); err != nil {
+				if err := RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), preserved.Check); err != nil {
 					return err
 				}
 			}
 			for _, check := range tableDef.Checks {
 				if strings.EqualFold(check.Name, checkName) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate check constraint name '%s'", checkName)
+					return moerr.NewInvalidInputf(binding, "duplicate check constraint name '%s'", checkName)
 				}
 			}
 			copy := proto.Clone(preserved).(*plan.CheckDef)
 			// a copied check stays bound to the source's column types
 			var err error
-			if copy.Check, err = adaptReplayedExpr(ctx.GetContext(), copy.Check, replay.typeChanges(tableDef.Cols), nil); err != nil {
+			if copy.Check, err = adaptReplayedExpr(binding, copy.Check, replay.typeChanges(tableDef.Cols), nil); err != nil {
 				return err
 			}
-			if err := validateCheckExpr(WithLegacyTableExpressionReplay(ctx.GetContext()), tableDef, copy.Check, columnPos); err != nil {
+			if err := validateCheckExpr(WithLegacyTableExpressionReplay(binding), tableDef, copy.Check, columnPos); err != nil {
 				return err
 			}
 			tableDef.Checks = append(tableDef.Checks, copy)
 			return nil
 		}
 	}
-	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil && replay.target != nil {
+	if replay := ddlReplayForTable(binding, tableDef.Name); replay != nil && replay.target != nil {
 		for _, check := range replay.target.Checks {
 			if strings.EqualFold(check.Name, checkName) {
 				generatedOrdinal = check.GeneratedNameOrdinal
 				// Raw catalog coordinates belong to the old schema. Only replay
 				// can preserve them after a reorder and verify input compatibility.
-				if err := retainedCheckReplayError(ctx.GetContext(), check); err != nil {
+				if err := retainedCheckReplayError(binding, check); err != nil {
 					return err
 				}
 			}
@@ -5251,7 +5272,7 @@ func appendCheckDef(
 
 	originSQL := formatCheckConstraintExpr(astExpr)
 	canonicalStmt, err := parsers.ParseOne(
-		ctx.GetContext(),
+		binding,
 		dialect.MYSQL,
 		"select "+originSQL,
 		1,
@@ -5262,16 +5283,20 @@ func appendCheckDef(
 	defer canonicalStmt.Free()
 	canonicalSelect, ok := canonicalStmt.(*tree.Select)
 	if !ok {
-		return moerr.NewInternalError(ctx.GetContext(), "invalid canonical check constraint")
+		return moerr.NewInternalError(binding, "invalid canonical check constraint")
 	}
 	canonicalClause, ok := canonicalSelect.Select.(*tree.SelectClause)
 	if !ok || len(canonicalClause.Exprs) != 1 {
-		return moerr.NewInternalError(ctx.GetContext(), "invalid canonical check constraint expression")
+		return moerr.NewInternalError(binding, "invalid canonical check constraint expression")
 	}
 
-	binder := NewGeneratedColBinder(ddlExpressionContext(ctx, ctx.GetContext()), colNames, colTypes)
+	bindCtx := ddlExpressionContext(ctx, binding)
+	if legacy, explicit := function.PersistedRadixBinding(binding); explicit {
+		bindCtx = function.WithPersistedRadixBinding(bindCtx, legacy)
+	}
+	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
-	if !tableDumpEnumSetOrdinalBinding(ctx.GetContext()) {
+	if !tableDumpEnumSetOrdinalBinding(binding) {
 		binder.enableDisplayMySQLSpecialTypes()
 	}
 	checkExpr, err := binder.bindPersistedExpr(canonicalClause.Exprs[0].Expr, 0, true)
@@ -5284,7 +5309,7 @@ func appendCheckDef(
 	// every no-opt-in binder pass through unchanged.
 	if binder.displayMySQLSpecialTypes {
 		var walkErr error
-		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(ctx.GetContext(), checkExpr)
+		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(binding, checkExpr)
 		if walkErr != nil {
 			return walkErr
 		}
@@ -5297,18 +5322,18 @@ func appendCheckDef(
 	if raw, unwrapped := bareColumnDisplayRootToStorageRef(canonicalClause.Exprs[0].Expr, checkExpr, colNames, colTypes); unwrapped {
 		checkExpr = raw
 	}
-	if err = preservePersistedFormatCompatibility(ctx.GetContext(), checkExpr); err != nil {
+	if err = preservePersistedFormatCompatibility(binding, checkExpr); err != nil {
 		return err
 	}
-	if err = RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), checkExpr); err != nil {
+	if err = RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), checkExpr); err != nil {
 		return err
 	}
-	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
+	if err = validateCheckExpr(binding, tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
 	if checkExpr.Typ.Id != int32(types.T_bool) {
 		checkExpr, err = makePlan2CastExpr(
-			ctx.GetContext(),
+			binding,
 			checkExpr,
 			plan.Type{Id: int32(types.T_bool)},
 		)
@@ -5319,12 +5344,12 @@ func appendCheckDef(
 	if name == "" {
 		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
-	if err := validateIdentifier(ctx.GetContext(), name); err != nil {
+	if err := validateIdentifier(binding, name); err != nil {
 		return err
 	}
 	for _, check := range tableDef.Checks {
 		if check.Name == name {
-			return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate check constraint name '%s'", name)
+			return moerr.NewInvalidInputf(binding, "duplicate check constraint name '%s'", name)
 		}
 	}
 	tableDef.Checks = append(tableDef.Checks, &plan.CheckDef{
