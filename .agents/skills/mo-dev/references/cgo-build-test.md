@@ -59,7 +59,7 @@ CGO_OPTS := CGO_CFLAGS="-I$(CGO_DIR) -I$(THIRDPARTIES_INSTALL_DIR)/include"
 GOLDFLAGS := -ldflags="-extldflags '-L$(CGO_DIR) -lmo -L$(THIRDPARTIES_INSTALL_DIR)/lib $(RPATH)'"
 ```
 
-Note: Makefile does **not** set `CGO_LDFLAGS`; `libmo` link flags all go through `-ldflags` -> `-extldflags`. `CGO_LDFLAGS` only needs to put the intended thirdparty directory on the search path. The test wrapper is different: because it injects `-lmo` even when the target does not import `cgo/lib.go`, it queries that package's `CgoLDFLAGS` with `go list` and appends the declared native dependency graph after `-lmo`. Do not maintain a second hard-coded dependency list in the wrapper; it will drift when `libmo` gains or removes a native dependency.
+Note: Makefile does **not** set `CGO_LDFLAGS`; `libmo` link flags all go through `-ldflags` -> `-extldflags`. `CGO_LDFLAGS` only needs to put the intended thirdparty directory on the search path. The test wrapper is different: because it injects `-lmo` even when the target does not import `pkg/vectorindex/usearchex` (libmo's only Go caller), it queries that package's `CgoLDFLAGS` with `go list` and appends the declared native dependency graph after `-lmo`. Do not maintain a second hard-coded dependency list in the wrapper; it will drift when `libmo` gains or removes a native dependency.
 
 ### macOS vs Linux
 
@@ -355,7 +355,7 @@ What `MO_CL_CUDA=1` flips:
 | `cgo/` compiler | `gcc`/`clang` | Pixi `bin/nvcc` with Pixi host compiler |
 | `libmo` objects | C objects only | + `cuda/*.o` + `cuvs/*.o` |
 | Runtime sidecar | none | `mocl_kernel64.fatbin` beside `mo-service` |
-| Link flags | `-lusearch_c -lroaring` | + `-lcuvs -lcuvs_c -lcudart -lcuda -lrmm -lstdc++` |
+| Link flags | `-lusearch_c` | + `-lcuvs -lcuvs_c -lcudart -lcuda -lrmm -lstdc++` |
 | Header/lib roots | thirdparties only | + Pixi `include/lib` and `targets/x86_64-linux/include/lib` |
 
 Guardrails:

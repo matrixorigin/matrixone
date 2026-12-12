@@ -20,8 +20,7 @@
 
 extern "C" 
 {
-#include "../xcall.h"
-#include "../bitmap.h"
+#include "../xcall/xcall_cuda.h"
 }
 
 #include <string.h>
@@ -141,6 +140,31 @@ CudaEnv *newCudaEnv(uint8_t *errBuf) {
 static uint8_t gErrBuf[256]; 
 static CudaEnv *gCudaEnv = newCudaEnv(gErrBuf);
 
+// MOCL_CHECK_GOTO is MOCL_CHECK_RET for code that owns device memory: it
+// records the error and jumps to the cleanup label instead of returning.
+#ifndef TEST_RUN
+#define MOCL_CHECK_GOTO(_x, _code, _errBuf, _rc, _label) if (true) {     \
+    CUresult cuErr = (_x);                                              \
+    if (cuErr != CUDA_SUCCESS) {                                        \
+        mocl_set_err(_errBuf, cuErr);                                   \
+        _rc = _code;                                                    \
+        goto _label;                                                    \
+    }                                                                   \
+} else
+#else
+#define MOCL_CHECK_GOTO(x, code, errBuf, rc, label) checkCudaErrors(x)
+#endif
+
+static void mocl_set_err(uint8_t *errBuf, CUresult cuErr) {
+    const char *errStr = NULL;
+    cuGetErrorString(cuErr, &errStr);
+    int nbErr = snprintf((char *) errBuf+1, 255, "CUDA error %d: %s", cuErr, errStr);
+    if (nbErr > 255) {
+        nbErr = 255;
+    }
+    errBuf[0] = (uint8_t) nbErr;
+}
+
 int32_t cuda_l2distance_impl(uint8_t *errBuf, double *pres, int n, int vecsz, bool sq,
         varlena_t *p1, uint8_t *area1, bool isconst1,
         varlena_t *p2, uint8_t *area2, bool isconst2,
@@ -152,73 +176,73 @@ int32_t cuda_l2distance_impl(uint8_t *errBuf, double *pres, int n, int vecsz, bo
         return -1111;
     }
 
-    // Allocate device memory.
-    CUdeviceptr d_pres, d_p1, d_p2, d_a1, d_a2;
+    MOCL_CHECK_RET(cuCtxSetCurrent(gCudaEnv->cuContext), -1999, errBuf); ;
+
+    // Device memory. A CONST side has no varlena array on the device, so its
+    // pointer stays 0; only what was allocated is freed, on every exit path.
+    CUdeviceptr d_pres = 0, d_p1 = 0, d_p2 = 0, d_a1 = 0, d_a2 = 0;
     ptrlen_t c1, c2;
+    int32_t rc = 0;
+    int threadsPerBlock = CUDA_THREADS_PER_BLOCK;
+    int blocksPerGrid = (n + threadsPerBlock - 1) / threadsPerBlock;
+    CUfunction fn;
 
-    MOCL_CHECK_RET(cuCtxSetCurrent(gCudaEnv->cuContext), -1999, errBuf); ;   
-
-    MOCL_CHECK_RET(cuMemAlloc(&d_pres, n * sizeof(double)), -2000, errBuf);
+    MOCL_CHECK_GOTO(cuMemAlloc(&d_pres, n * sizeof(double)), -2000, errBuf, rc, done);
     if (isconst1) {
         varlena_get_ptrlen(p1, area1, &c1);
-        MOCL_CHECK_RET(cuMemAlloc(&d_a1, vecsz), -2001, errBuf);
-        MOCL_CHECK_RET(cuMemcpyHtoD(d_a1, c1.ptr, vecsz), -2002, errBuf);
+        MOCL_CHECK_GOTO(cuMemAlloc(&d_a1, vecsz), -2001, errBuf, rc, done);
+        MOCL_CHECK_GOTO(cuMemcpyHtoD(d_a1, c1.ptr, vecsz), -2002, errBuf, rc, done);
     } else {
-        MOCL_CHECK_RET(cuMemAlloc(&d_p1, n * VARLENA_SZ), -2003, errBuf);
-        MOCL_CHECK_RET(cuMemAlloc(&d_a1, n * vecsz), -2003, errBuf);
-        MOCL_CHECK_RET(cuMemcpyHtoD(d_p1, (void *)p1, n * VARLENA_SZ), -2003, errBuf);
-        MOCL_CHECK_RET(cuMemcpyHtoD(d_a1, (void *)area1, n * vecsz), -2003, errBuf);
+        MOCL_CHECK_GOTO(cuMemAlloc(&d_p1, n * VARLENA_SZ), -2003, errBuf, rc, done);
+        MOCL_CHECK_GOTO(cuMemAlloc(&d_a1, n * vecsz), -2003, errBuf, rc, done);
+        MOCL_CHECK_GOTO(cuMemcpyHtoD(d_p1, (void *)p1, n * VARLENA_SZ), -2003, errBuf, rc, done);
+        MOCL_CHECK_GOTO(cuMemcpyHtoD(d_a1, (void *)area1, n * vecsz), -2003, errBuf, rc, done);
     }
 
     if (isconst2) {
         varlena_get_ptrlen(p2, area2, &c2);
-        MOCL_CHECK_RET(cuMemAlloc(&d_a2, vecsz), -2004, errBuf);
-        MOCL_CHECK_RET(cuMemcpyHtoD(d_a2, c2.ptr, vecsz), -2004, errBuf);
+        MOCL_CHECK_GOTO(cuMemAlloc(&d_a2, vecsz), -2004, errBuf, rc, done);
+        MOCL_CHECK_GOTO(cuMemcpyHtoD(d_a2, c2.ptr, vecsz), -2004, errBuf, rc, done);
     } else {
-        MOCL_CHECK_RET(cuMemAlloc(&d_p2, n * VARLENA_SZ), -2005, errBuf);
-        MOCL_CHECK_RET(cuMemAlloc(&d_a2, n * vecsz), -2005, errBuf);
-        MOCL_CHECK_RET(cuMemcpyHtoD(d_p2, (void *)p2, n * VARLENA_SZ), -2005, errBuf);
-        MOCL_CHECK_RET(cuMemcpyHtoD(d_a2, (void *)area2, n * vecsz), -2005, errBuf);
+        MOCL_CHECK_GOTO(cuMemAlloc(&d_p2, n * VARLENA_SZ), -2005, errBuf, rc, done);
+        MOCL_CHECK_GOTO(cuMemAlloc(&d_a2, n * vecsz), -2005, errBuf, rc, done);
+        MOCL_CHECK_GOTO(cuMemcpyHtoD(d_p2, (void *)p2, n * VARLENA_SZ), -2005, errBuf, rc, done);
+        MOCL_CHECK_GOTO(cuMemcpyHtoD(d_a2, (void *)area2, n * vecsz), -2005, errBuf, rc, done);
     }
 
-    int threadsPerBlock = CUDA_THREADS_PER_BLOCK;   
-    int blocksPerGrid = (n + threadsPerBlock - 1) / threadsPerBlock;
-
-    if (nbits == 32) {
-        if (isconst1) {
-            // swap p1 and p2, leave const the last arg.
-            void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p2, &d_a2, &d_a1};
-            MOCL_CHECK_RET(cuLaunchKernel(gCudaEnv->l2distance_f32_const, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2009, errBuf);
-        } else if (isconst2) {
-            void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p1, &d_a1, &d_a2};
-            MOCL_CHECK_RET(cuLaunchKernel(gCudaEnv->l2distance_f32_const, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2010, errBuf);
-        } else {
-            void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p1, &d_a1, &d_p2, &d_a2};
-            MOCL_CHECK_RET(cuLaunchKernel(gCudaEnv->l2distance_f32, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2011, errBuf);
-        } 
+    if (isconst1 || isconst2) {
+        fn = nbits == 32 ? gCudaEnv->l2distance_f32_const : gCudaEnv->l2distance_f64_const;
     } else {
-        if (isconst1) {
-            // swap p1 and p2, leave const the last arg.
-            void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p2, &d_a2, &d_a1};
-            MOCL_CHECK_RET(cuLaunchKernel(gCudaEnv->l2distance_f64_const, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2009, errBuf);
-        } else if (isconst2) {
-            void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p1, &d_a1, &d_a2};
-            MOCL_CHECK_RET(cuLaunchKernel(gCudaEnv->l2distance_f64_const, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2010, errBuf);
-        } else {
-            void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p1, &d_a1, &d_p2, &d_a2};
-            MOCL_CHECK_RET(cuLaunchKernel(gCudaEnv->l2distance_f64, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2011, errBuf);
-        } 
+        fn = nbits == 32 ? gCudaEnv->l2distance_f32 : gCudaEnv->l2distance_f64;
+    }
+    if (isconst1) {
+        // swap p1 and p2, leave const the last arg.
+        void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p2, &d_a2, &d_a1};
+        MOCL_CHECK_GOTO(cuLaunchKernel(fn, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2009, errBuf, rc, done);
+    } else if (isconst2) {
+        void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p1, &d_a1, &d_a2};
+        MOCL_CHECK_GOTO(cuLaunchKernel(fn, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2010, errBuf, rc, done);
+    } else {
+        void *args[] = {&d_pres, &n, &vecsz, &sq, &d_p1, &d_a1, &d_p2, &d_a2};
+        MOCL_CHECK_GOTO(cuLaunchKernel(fn, blocksPerGrid, 1, 1, threadsPerBlock, 1, 1, 0, NULL, args, NULL), -2011, errBuf, rc, done);
     }
 
-    MOCL_CHECK_RET(cuMemcpyDtoH(pres, d_pres, n * sizeof(double)), -2015, errBuf);
+    MOCL_CHECK_GOTO(cuMemcpyDtoH(pres, d_pres, n * sizeof(double)), -2015, errBuf, rc, done);
 
-    MOCL_CHECK_RET(cuMemFree(d_pres), -2016, errBuf);
-    MOCL_CHECK_RET(cuMemFree(d_p1), -2017, errBuf);
-    MOCL_CHECK_RET(cuMemFree(d_p2), -2018, errBuf);
-    MOCL_CHECK_RET(cuMemFree(d_a1), -2017, errBuf);
-    MOCL_CHECK_RET(cuMemFree(d_a2), -2018, errBuf);
-
-    return 0;
+done:
+    // Free all of them even after an error; report the first failure only.
+    CUdeviceptr owned[] = {d_pres, d_p1, d_p2, d_a1, d_a2};
+    for (CUdeviceptr d : owned) {
+        if (d == 0) {
+            continue;
+        }
+        CUresult cuErr = cuMemFree(d);
+        if (cuErr != CUDA_SUCCESS && rc == 0) {
+            mocl_set_err(errBuf, cuErr);
+            rc = -2016;
+        }
+    }
+    return rc;
 }
 
 extern "C"

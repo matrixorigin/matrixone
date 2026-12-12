@@ -1016,6 +1016,7 @@ var (
 		catalog.MO_ISCP_LOG:             0,
 		catalog.MO_INDEX_UPDATE:         0,
 		catalog.MO_BRANCH_METADATA:      0,
+		catalog.MO_BRANCH_ORIGIN:        0,
 		catalog.MO_FEATURE_LIMIT:        0,
 		catalog.MO_FEATURE_REGISTRY:     0,
 		catalog.MO_ROLE_RULE:            0,
@@ -1077,6 +1078,7 @@ var (
 		MoCatalogMoISCPLogDDL,
 		MoCatalogMoIndexUpdateDDL,
 		MoCatalogBranchMetadataDDL,
+		MoCatalogBranchRestoreOriginDDL,
 		MoCatalogMoCcprLogDDL,
 		MoCatalogMoCcprTablesDDL,
 		MoCatalogMoCcprDbsDDL,
@@ -7999,6 +8001,15 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 		return nil, nil, err
 	}
 	pts = append(pts, lockTips...)
+	// A GRAPH_TABLE needs SELECT on its graph and on every base table its
+	// pattern matched, whether or not a scan of the table is left in the plan.
+	// A graph's grants are table grants on its relation. Each is checked under
+	// the view path it was bound in, as a scan is, so that a view which runs
+	// as its definer reads a graph with the definer's privileges.
+	for _, access := range p.GetQuery().GetGraphAccesses() {
+		pts = append(pts, privilegeTips{typ: PrivilegeTypeSelect, objType: objectTypeTable,
+			databaseName: access.GetDatabaseName(), tableName: access.GetRelationName(), viewPath: access.GetViewPath()})
+	}
 	tips, err := appendLogicalViewPrivilegeTips(pts, p.GetQuery())
 	return tips, insertTarget, err
 }
@@ -11986,7 +11997,8 @@ func isSysOnlyCatalogRelationSQL(sql string) bool {
 	if strings.HasPrefix(sql, fmt.Sprintf("CREATE TABLE mo_catalog.%s", catalog.MO_INDEX_UPDATE)) {
 		return true
 	}
-	if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) {
+	if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) ||
+		strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_ORIGIN)) {
 		return true
 	}
 

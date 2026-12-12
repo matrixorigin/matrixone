@@ -44,10 +44,12 @@ const (
 // that rebuilds the index keeps the rows it ignores in a local file. More than limit rows in
 // the table stop the job with a permanent error.
 type ignoredRows struct {
-	db     string
-	tbl    string
-	table  string
-	pkType *types.Type
+	db        string
+	tbl       string
+	table     string
+	tableID   uint64
+	indexName string
+	pkType    *types.Type
 	// serial reports that the key is the serial of a composite key.
 	serial bool
 	// pkEnum are the members of an ENUM key.
@@ -139,14 +141,16 @@ func newIgnoredRows(dbName string, tableDef *plan.TableDef, indexdefs []*plan.In
 			}
 		}
 		return &ignoredRows{
-			db:      dbName,
-			tbl:     idx.IndexTableName,
-			table:   sqlquote.QualifiedIdent(dbName, idx.IndexTableName),
-			pkType:  pkType,
-			serial:  tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName,
-			pkEnum:  members,
-			limit:   limit,
-			changes: make(map[any]ignoredChange),
+			db:        dbName,
+			tbl:       idx.IndexTableName,
+			table:     sqlquote.QualifiedIdent(dbName, idx.IndexTableName),
+			tableID:   tableDef.TblId,
+			indexName: idx.IndexName,
+			pkType:    pkType,
+			serial:    tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName,
+			pkEnum:    members,
+			limit:     limit,
+			changes:   make(map[any]ignoredChange),
 		}, nil
 	}
 	return nil, nil
@@ -256,6 +260,13 @@ func (g *ignoredRows) flush(ctx context.Context, service string, txn client.TxnO
 			return err
 		}
 		if g.count > 0 {
+			limit, err := g.currentLimit(ctx, service, txn, indexName)
+			if err != nil {
+				return err
+			}
+			if g.count > limit {
+				return NewPermanentError(moerr.NewIndexTooManyBadRecordsNoCtx(limit, g.pkString(g.firstPk), g.firstErr.Error()))
+			}
 			logutil.Warn("ISCP-Task index ignored rows",
 				zap.String("index", indexName),
 				zap.Int64("ignored", g.count),
@@ -318,9 +329,13 @@ func (g *ignoredRows) flush(ctx context.Context, service string, txn client.TxnO
 		if err != nil {
 			return err
 		}
-		if n > g.limit {
+		limit, err := g.currentLimit(ctx, service, txn, indexName)
+		if err != nil {
+			return err
+		}
+		if n > limit {
 			c := g.changes[ignored[0]]
-			return NewPermanentError(moerr.NewIndexTooManyBadRecordsNoCtx(g.limit, g.pkString(c.pk), moerr.MessageOf(c.code)))
+			return NewPermanentError(moerr.NewIndexTooManyBadRecordsNoCtx(limit, g.pkString(c.pk), moerr.MessageOf(c.code)))
 		}
 	}
 
@@ -351,4 +366,42 @@ func (g *ignoredRows) rowCount(ctx context.Context, service string, txn client.T
 		}
 	}
 	return 0, nil
+}
+
+// currentLimit re-reads the committed max_bad_records bound of this index from
+// mo_catalog.mo_indexes with a shared lock. Callers invoke it only after writing
+// the ignored hidden table so the lock order (hidden tables -> mo_indexes) matches
+// ALTER TABLE ... ALTER REINDEX and prevents deadlocks while serializing concurrent
+// MERGE bound changes with in-flight ISCP commits.
+func (g *ignoredRows) currentLimit(ctx context.Context, service string, txn client.TxnOperator, indexName string) (int64, error) {
+	name := g.indexName
+	if name == "" {
+		name = indexName
+	}
+	sql := fmt.Sprintf(
+		"SELECT `%s` FROM `%s`.`%s` WHERE `table_id` = %d AND `name` = %s AND `%s` = %s LOCK IN SHARE MODE",
+		catalog.IndexAlgoParams,
+		catalog.MO_CATALOG,
+		catalog.MO_INDEXES,
+		g.tableID,
+		sqlquote.String(name),
+		catalog.IndexAlgoTableType,
+		sqlquote.String(catalog.IndexIgnored_TblType),
+	)
+	res, err := ExecWithResult(ctx, sql, service, txn)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Close()
+	for _, b := range res.Batches {
+		if b == nil || b.RowCount() == 0 {
+			continue
+		}
+		var params string
+		if !b.Vecs[0].IsNull(0) {
+			params = b.Vecs[0].GetStringAt(0)
+		}
+		return catalog.IndexParamMaxBadRecords(params)
+	}
+	return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
@@ -58,7 +59,13 @@ type LocalDomainSnapshot struct {
 // LocalDomain owns one complete integer domain for one execution generation.
 // Compile closes it only after every source and probe scope has stopped.
 type LocalDomain struct {
-	mu            sync.Mutex
+	// mu guards the domain's state. Sources add keys to the filter under its
+	// read lock, all at once (see LocalDomainSource.AddVector); every state
+	// change takes the write lock, so none overlaps an add.
+	mu sync.RWMutex
+	// locks, set when the domain has more than one source, lets the sources
+	// add to the filter at the same time.
+	locks         *bloomfilter.BlockedFilterLocks
 	typ           types.T
 	peak          uint64
 	estimatedRows int64
@@ -85,10 +92,14 @@ type LocalDomain struct {
 	sealed     bool
 	closed     bool
 	err        error
-	nonempty   bool
-	buildRows  int64
-	buildTime  time.Duration
-	done       chan struct{}
+	// nonempty, buildRows and buildTime are updated by sources under the read
+	// lock. buildTime is the sum over sources of the time each spent adding,
+	// waits for stripe locks included, plus the seal: with sources that add
+	// at the same time it exceeds the elapsed time.
+	nonempty  atomic.Bool
+	buildRows atomic.Int64
+	buildTime atomic.Int64 // nanoseconds
+	done      chan struct{}
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -107,6 +118,10 @@ type LocalDomainBinding struct {
 type LocalDomainSource struct {
 	owner    *LocalDomain
 	complete bool
+	// scratch is this source's working memory for striped adds, from its
+	// first add until it completes. The domain's peak accounts for one per
+	// source.
+	scratch *bloomfilter.BlockedFilterScratch
 }
 
 func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
@@ -130,6 +145,11 @@ func NewSizedLocalDomain(typ types.T, rows, filterKeys int64, sources, probes in
 		return nil, 0
 	}
 	peak := bytes + uint64(probes)*(LocalDomainBatchRows*9+256) + uint64(sources)*128
+	if sources > 1 {
+		// Sources that add at the same time share the stripe locks, and each
+		// holds a scratch of its own while it adds.
+		peak += bloomfilter.BlockedFilterLocksBytes + uint64(sources)*bloomfilter.BlockedFilterScratchBytes
+	}
 	if peak > LocalDomainQueryCap {
 		return nil, 0
 	}
@@ -390,6 +410,9 @@ func (d *LocalDomain) Begin(proc *process.Process, id, count int) (*LocalDomainS
 	if d.expected == 0 {
 		d.expected = count
 		d.sources = make([]*LocalDomainSource, count)
+		if count > 1 {
+			d.locks = new(bloomfilter.BlockedFilterLocks)
+		}
 	} else if d.expected != count {
 		return nil, moerr.NewInvalidStateNoCtx("inconsistent local domain source count")
 	}
@@ -423,44 +446,67 @@ func (p *LocalDomainSource) AddVector(ctx context.Context, vec *vector.Vector, r
 		return context.Cause(ctx)
 	}
 	d := p.owner
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	// The sources of a domain (the copies of a join's hash build) add their
+	// keys at the same time: under the read lock, each stripe of the filter
+	// under its own lock, so one source's adds seldom wait for another's
+	// (TPC-H Q7's 10 builds of 1.2M keys each into one 16 MiB filter).
+	d.mu.RLock()
+	reason, err := p.addVectorShared(vec, rows)
+	d.mu.RUnlock()
+	if reason != LocalDomainActive {
+		d.mu.Lock()
+		if !d.closed {
+			d.disableLocked(reason)
+		}
+		d.mu.Unlock()
+	}
+	return err
+}
+
+// addVectorShared adds vec's keys under the domain's read lock. It returns the
+// reason to disable the domain for, or LocalDomainActive.
+func (p *LocalDomainSource) addVectorShared(vec *vector.Vector, rows int) (LocalDomainPassReason, error) {
+	d := p.owner
 	if p.complete || d.closed {
-		return moerr.NewInvalidStateNoCtx("local domain source is complete")
+		return LocalDomainActive, moerr.NewInvalidStateNoCtx("local domain source is complete")
 	}
 	if d.pass {
-		return nil
+		return LocalDomainActive, nil
 	}
 	if vec == nil || vec.GetType().Oid != d.typ || rows < 0 || rows > LocalDomainBatchRows ||
 		(!vec.IsConst() && vec.Length() != rows) || (vec.IsConst() && rows > 0 && vec.Length() == 0) {
-		d.disableLocked(LocalDomainUnsupported)
-		return nil
+		return LocalDomainUnsupported, nil
 	}
 	if rows == 0 || vec.IsConstNull() {
-		return nil
+		return LocalDomainActive, nil
 	}
 	keys := rows
 	if !vec.IsConst() {
 		keys -= vec.GetNulls().CountRange(0, uint64(rows))
 	}
-	d.buildRows += int64(keys)
-	if float64(d.buildRows)/d.maxProbeNDV >= d.maxPass {
+	if float64(d.buildRows.Add(int64(keys)))/d.maxProbeNDV >= d.maxPass {
 		// PASS needs no complete-domain proof. Stop optional work as soon
 		// as every target is already unprofitable; normal query work continues.
-		d.disableLocked(LocalDomainUnprofitable)
-		return nil
+		return LocalDomainUnprofitable, nil
 	}
 	start := time.Now()
-	added := d.bloom.AddVector(vec)
-	d.buildTime += time.Since(start)
+	var added bool
+	if d.locks == nil {
+		added = d.bloom.AddVector(vec)
+	} else {
+		if p.scratch == nil {
+			p.scratch = new(bloomfilter.BlockedFilterScratch)
+		}
+		added = d.bloom.AddVectorStriped(vec, d.locks, p.scratch)
+	}
+	d.buildTime.Add(int64(time.Since(start)))
 	if !added {
-		d.disableLocked(LocalDomainUnsupported)
-		return nil
+		return LocalDomainUnsupported, nil
 	}
 	if keys > 0 {
-		d.nonempty = true
+		d.nonempty.Store(true)
 	}
-	return nil
+	return LocalDomainActive, nil
 }
 
 func (p *LocalDomainSource) Complete(pass bool) {
@@ -474,6 +520,7 @@ func (p *LocalDomainSource) Complete(pass bool) {
 		return
 	}
 	p.complete = true
+	p.scratch = nil
 	d.finished++
 	if pass {
 		d.disableLocked(LocalDomainPartial)
@@ -482,14 +529,14 @@ func (p *LocalDomainSource) Complete(pass bool) {
 		// The filter was sized from the planner's estimate before any key
 		// arrived; fit it to the keys added, so probes touch less memory.
 		start := time.Now()
-		d.bloom.Shrink(d.buildRows)
+		d.bloom.Shrink(d.buildRows.Load())
 		// More keys than the filter was sized for leave it passing absent
 		// keys too: the domain passes its keys plus that share of the rest.
 		// It must still pass under maxPass, as AddVector requires of the
 		// keys alone.
-		keys := min(1, float64(d.buildRows)/d.maxProbeNDV)
+		keys := min(1, float64(d.buildRows.Load())/d.maxProbeNDV)
 		fpr := d.bloom.FalsePositiveRate()
-		d.buildTime += time.Since(start)
+		d.buildTime.Add(int64(time.Since(start)))
 		if keys+fpr*(1-keys) >= d.maxPass {
 			d.disableLocked(LocalDomainUnprofitable)
 			return
@@ -513,13 +560,16 @@ func (d *LocalDomain) Wait(ctx context.Context) (*bloomfilter.BlockedFilter, boo
 	if d.closed || d.pass {
 		return nil, false, d.err
 	}
-	return d.bloom, !d.nonempty, nil
+	return d.bloom, !d.nonempty.Load(), nil
 }
 
+// Stats returns the keys observed, the build time summed over the sources
+// (not elapsed time: concurrent sources each count their own, see buildTime)
+// and the reserved bytes.
 func (d *LocalDomain) Stats() (rows int64, buildTime time.Duration, bytes uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.buildRows, d.buildTime, d.peak
+	return d.buildRows.Load(), time.Duration(d.buildTime.Load()), d.peak
 }
 
 // ProbeEligible must only authorize use of completed immutable membership.
@@ -528,7 +578,7 @@ func (d *LocalDomain) ProbeEligible(ndv float64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return ndv > 1 && !math.IsNaN(ndv) && !math.IsInf(ndv, 0) && !d.closed && !d.pass &&
-		d.expected > 0 && d.finished == d.expected && float64(d.buildRows)/ndv < d.maxPass
+		d.expected > 0 && d.finished == d.expected && float64(d.buildRows.Load())/ndv < d.maxPass
 }
 
 func (d *LocalDomain) Snapshot() LocalDomainSnapshot {
@@ -538,7 +588,7 @@ func (d *LocalDomain) Snapshot() LocalDomainSnapshot {
 	if d.bloom != nil {
 		bytes = d.bloom.Bytes()
 	}
-	return LocalDomainSnapshot{EstimatedRows: d.estimatedRows, ObservedRows: d.buildRows,
+	return LocalDomainSnapshot{EstimatedRows: d.estimatedRows, ObservedRows: d.buildRows.Load(),
 		FilterBytes: bytes, PeakBytes: d.peak, Expected: d.expected, Finished: d.finished, PassReason: d.passReason}
 }
 

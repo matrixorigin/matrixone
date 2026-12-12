@@ -318,8 +318,9 @@ func TestDataBranchMergeAfterSystemAccountRestore(t *testing.T) {
 	sys.SetMaxOpenConns(1)
 	execSQLDB(t, ctx, sys, "set role moadmin")
 
-	// RESTORE ACCOUNT sys recreates the shared lineage catalog. Using a
-	// different account keeps the original physical branch tables in place.
+	// A system-account restore must preserve lineage for tenant tables.
+	// Create the tenant's branches after the snapshot to verify that their
+	// live lineage remains available.
 	const tenantName = "restore_merge_tenant"
 	tenantID := uint32(testutils.CreateAccount(t, c, tenantName, "111"))
 	defer execSQLDB(t, ctx, sys, "drop account "+tenantName)
@@ -329,6 +330,7 @@ func TestDataBranchMergeAfterSystemAccountRestore(t *testing.T) {
 	tenant.SetMaxOpenConns(1)
 	execSQLDB(t, ctx, tenant, "create database merge_restore_case")
 	execSQLDB(t, ctx, tenant, "use merge_restore_case")
+	execSQLDB(t, ctx, sys, "create snapshot sys_before_branch_catalog_restore for account sys")
 	execSQLDB(t, ctx, tenant, "create table parent_table (id int primary key, name varchar(32))")
 	execSQLDB(t, ctx, tenant, "insert into parent_table values (1,'shared'),(2,'before')")
 	execSQLDB(t, ctx, tenant, "data branch create table preview_dst from parent_table")
@@ -351,11 +353,10 @@ func TestDataBranchMergeAfterSystemAccountRestore(t *testing.T) {
 	)
 	edges := queryStringRows(t, ctx, sys, edgesSQL)
 	require.NotEmpty(t, edges)
-	execSQLDB(t, ctx, sys, "create snapshot sys_before_branch_catalog_restore for account sys")
 	execSQLDB(t, ctx, sys, "restore account sys {snapshot='sys_before_branch_catalog_restore'}")
 	execSQLDB(t, ctx, sys, "drop snapshot sys_before_branch_catalog_restore")
 	require.NoError(t, sys.QueryRowContext(ctx, catalogSQL).Scan(&newCatalogID))
-	require.NotEqual(t, oldCatalogID, newCatalogID)
+	require.Equal(t, oldCatalogID, newCatalogID)
 	require.Equal(t, tables, queryStringRows(t, ctx, tenant, tablesSQL))
 	require.Equal(t, edges, queryStringRows(t, ctx, sys, edgesSQL))
 
