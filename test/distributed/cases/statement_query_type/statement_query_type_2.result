@@ -34,7 +34,7 @@ test_view  ¦  create view `test_view` as select `test_table`.`col1` as `col1`, 
 ➤ 1[-5,64,0]
 /* cloud_user */ show plugins;
 ➤ Name[12,21,0]  ¦  Status[12,6,0]  ¦  Type[12,14,0]  ¦  Library[12,64,0]  ¦  License[12,3,0]  𝄀
-InnoDB  ¦  ACTIVE  ¦  STORAGE ENGINE  ¦  null  ¦  GPL  𝄀
+Tae  ¦  ACTIVE  ¦  STORAGE ENGINE  ¦  null  ¦  GPL  𝄀
 mysql_native_password  ¦  ACTIVE  ¦  AUTHENTICATION  ¦  null  ¦  GPL
 /* cloud_user */ show profiles;
 ➤ 1[-5,64,0]

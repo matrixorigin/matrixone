@@ -13,5 +13,5 @@ drop user if exists php34278_u2;
 
 -- #34280 (SHOW PLUGINS part): MySQL's five columns instead of a column named 1.
 show plugins;
-show plugins like 'Inno%';
+show plugins like 'T%';
 show plugins where Type = 'AUTHENTICATION';

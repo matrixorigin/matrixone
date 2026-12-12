@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,12 +46,12 @@ func buildShowPluginsPlan(t *testing.T, sql string, prepare bool) (*Plan, error)
 }
 
 // SHOW PLUGINS is a metadata result: the session's sql_select_limit must not
-// cap it (with sql_select_limit=0 the InnoDB capability row would vanish).
+// cap it (with sql_select_limit=0 the storage engine capability row would vanish).
 func TestShowPluginsIgnoresSessionSelectLimit(t *testing.T) {
 	for _, sql := range []string{
 		"show plugins",
-		"show plugins like 'Inno%'",
-		"show plugins where Name = 'InnoDB'",
+		"show plugins like 'T%'",
+		"show plugins where Name = 'Tae'",
 	} {
 		p, err := buildShowPluginsPlan(t, sql, false)
 		require.NoError(t, err, sql)
@@ -72,4 +73,24 @@ func TestShowPluginsFilterKeepsPrepareMode(t *testing.T) {
 		require.NotNil(t, p.GetQuery(), sql)
 		require.False(t, p.GetQuery().ApplySqlSelectLimit, sql)
 	}
+}
+
+// The owner decided that SHOW PLUGINS reports the engine MatrixOne actually
+// runs (Tae, the name SHOW TABLE STATUS reports) instead of advertising
+// InnoDB. The row keeps MySQL's five columns and the GPL license of the
+// other row.
+func TestShowPluginsReportsTaeStorageEngine(t *testing.T) {
+	for _, sql := range []string{
+		"show plugins",
+		"show plugins where Type = 'STORAGE ENGINE'",
+		"show plugins like 'T%'",
+	} {
+		p, err := buildShowPluginsPlan(t, sql, false)
+		require.NoError(t, err, sql)
+		wire, err := p.Marshal()
+		require.NoError(t, err)
+		require.True(t, bytes.Contains(wire, []byte("Tae")), "%s: plan does not report Tae", sql)
+		require.False(t, bytes.Contains(wire, []byte("InnoDB")), "%s: plan still advertises InnoDB", sql)
+	}
+	require.Contains(t, showPluginsSQL, "SELECT 'Tae' AS `Name`, 'ACTIVE' AS `Status`, 'STORAGE ENGINE' AS `Type`")
 }

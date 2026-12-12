@@ -37,7 +37,7 @@ show events;
 ➤ 1[-5,64,0]
 show plugins;
 ➤ Name[12,21,0]  ¦  Status[12,6,0]  ¦  Type[12,14,0]  ¦  Library[12,64,0]  ¦  License[12,3,0]  𝄀
-InnoDB  ¦  ACTIVE  ¦  STORAGE ENGINE  ¦  null  ¦  GPL  𝄀
+Tae  ¦  ACTIVE  ¦  STORAGE ENGINE  ¦  null  ¦  GPL  𝄀
 mysql_native_password  ¦  ACTIVE  ¦  AUTHENTICATION  ¦  null  ¦  GPL
 show profiles;
 ➤ 1[-5,64,0]
@@ -135,7 +135,7 @@ show events;
 ➤ 1[-5,64,0]
 show plugins;
 ➤ Name[12,21,0]  ¦  Status[12,6,0]  ¦  Type[12,14,0]  ¦  Library[12,64,0]  ¦  License[12,3,0]  𝄀
-InnoDB  ¦  ACTIVE  ¦  STORAGE ENGINE  ¦  null  ¦  GPL  𝄀
+Tae  ¦  ACTIVE  ¦  STORAGE ENGINE  ¦  null  ¦  GPL  𝄀
 mysql_native_password  ¦  ACTIVE  ¦  AUTHENTICATION  ¦  null  ¦  GPL
 show profiles;
 ➤ 1[-5,64,0]

@@ -1042,7 +1042,7 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext, isPrepareStmt b
 		return buildShowTriggers(stmt, ctx)
 	case tree.ShowPlugins:
 		// MySQL's five SHOW PLUGINS columns (#34280). MatrixOne has no
-		// loadable plugins; it reports the storage engine name it accepts in
+		// loadable plugins; it reports the storage engine name it actually uses in
 		// DDL and the authentication method its handshake implements.
 		return buildShowPlugins(stmt, ctx, isPrepareStmt)
 	default:
@@ -1054,7 +1054,7 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext, isPrepareStmt b
 // buildShowPlugins plans SHOW PLUGINS [LIKE | WHERE]. The authored filter is
 // bound in the statement's own prepare mode so a native prepare can bind a `?`
 // in it, and the result is exempt from the session's sql_select_limit: the
-// rows are capability metadata that clients probe (the InnoDB row), not user
+// rows are capability metadata that clients probe (the storage engine row), not user
 // data that the row cap is meant to bound.
 func buildShowPlugins(stmt *tree.ShowTarget, ctx CompilerContext, isPrepareStmt bool) (*Plan, error) {
 	if stmt.Like != nil && stmt.Where != nil {
@@ -1083,7 +1083,7 @@ func buildShowPlugins(stmt *tree.ShowTarget, ctx CompilerContext, isPrepareStmt 
 }
 
 const showPluginsSQL = "SELECT `Name`, `Status`, `Type`, `Library`, `License` FROM (" +
-	"SELECT 'InnoDB' AS `Name`, 'ACTIVE' AS `Status`, 'STORAGE ENGINE' AS `Type`, " +
+	"SELECT 'Tae' AS `Name`, 'ACTIVE' AS `Status`, 'STORAGE ENGINE' AS `Type`, " +
 	"CAST(NULL AS VARCHAR(64)) AS `Library`, 'GPL' AS `License` " +
 	"UNION ALL SELECT 'mysql_native_password', 'ACTIVE', 'AUTHENTICATION', " +
 	"CAST(NULL AS VARCHAR(64)), 'GPL') AS `plugins`"
