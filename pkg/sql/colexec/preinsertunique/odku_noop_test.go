@@ -377,7 +377,7 @@ func stageDirectNoop(t *testing.T, fresh bool, configure ...func(*plan.OdkuActio
 	for i, key := range c.Constraints {
 		a.keys.Vecs[i] = source.Vecs[key.InputKey.GetCol().ColPos]
 	}
-	require.NoError(t, arg.initODKUActionRows(proc, a.incoming, a.keys, a.old, c.RowIdColumn, odkuMutableColumns(c)))
+	require.NoError(t, arg.initODKUActionRows(proc, c, a.keys, odkuMutableColumns(c)))
 	require.NoError(t, arg.prepareODKUTarget(proc))
 	if !fresh {
 		// Construct an existing owner through the ordinary action path;

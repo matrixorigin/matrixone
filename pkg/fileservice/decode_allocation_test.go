@@ -50,22 +50,20 @@ func TestIneligibleDecodeRetainsWarmMemoryEntry(t *testing.T) {
 		data.Bytes()[0] = raw[0]
 		return data, nil
 	}
-	read := func(path, format string) *IOVector {
+	checkRead := func(path, format string, wantHit bool) {
 		t.Helper()
 		v := &IOVector{FilePath: path, Entries: []IOEntry{{
 			Size: 1, CachedDataSize: size, ToCacheData: CacheDataConstructor{Format: format, Decode: decode},
 		}}}
-		t.Cleanup(v.ReleaseReadResultOnError)
+		defer v.Release()
 		require.NoError(t, fs.Read(ctx, v))
 		require.Equal(t, byte('x'), v.Entries[0].CachedData.Bytes()[0])
-		return v
+		require.Equal(t, wantHit, v.Entries[0].WasFromCache())
 	}
-	read("warm", "expanded").ReleaseReadResultOnError()
+	checkRead("warm", "expanded", false)
 	for _, format := range []string{"", "", strings.Repeat("x", maxDecodeCodecBytes+1)} {
-		oneShot := read("transient", format)
-		require.False(t, oneShot.Entries[0].WasFromCache())
-		oneShot.ReleaseReadResultOnError()
-		require.True(t, read("warm", "expanded").Entries[0].WasFromCache())
+		checkRead("transient", format, false)
+		checkRead("warm", "expanded", true)
 	}
 }
 

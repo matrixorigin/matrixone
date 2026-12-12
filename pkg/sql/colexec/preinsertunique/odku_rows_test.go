@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -51,21 +52,25 @@ func newODKUActionRowsFixtureWithOrigin(t *testing.T, originType types.Type, mut
 	keys := batch.NewWithSize(2)
 	keys.Vecs[0] = vector.NewVec(types.T_int64.ToType())
 	keys.Vecs[1] = vector.NewVec(types.T_varchar.ToType())
-	origins := batch.NewWithSize(2)
-	origins.Vecs[0] = vector.NewVec(originType)
-	origins.Vecs[1] = vector.NewVec(types.T_Rowid.ToType())
+	column := func(typ types.Type) *plan.Expr {
+		return &plan.Expr{Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}}
+	}
+	layout := &plan.OdkuActionCtx{
+		SourceColumns: []*plan.Expr{column(*image.Vecs[0].GetType()), column(*image.Vecs[1].GetType())},
+		OldColumns:    []*plan.Expr{column(originType), column(types.T_Rowid.ToType())},
+		RowIdColumn:   1,
+	}
 	t.Cleanup(func() {
 		a.Reset(proc, true, nil)
 		a.Free(proc, true, nil)
 		image.Clean(mp)
 		keys.Clean(mp)
-		origins.Clean(mp)
 		proc.Free()
 		require.Zero(t, account.Snapshot().Used)
 		require.Zero(t, mp.CurrNB())
 		require.NoError(t, a.ClearAllocationAccount(account))
 	})
-	require.NoError(t, a.initODKUActionRows(proc, image, keys, origins, 1, mutable))
+	require.NoError(t, a.initODKUActionRows(proc, layout, keys, mutable))
 	return a, proc, image, keys
 }
 
