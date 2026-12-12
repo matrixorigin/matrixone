@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/petermattis/goid"
@@ -74,6 +75,20 @@ func (c *clientConn) migrateConnFromContext(
 	return r, nil
 }
 
+// The request boundary serializes the event handler, CN responses and
+// migration. Never hold it during a control read or RPC.
+func (c *clientConn) migrationReplay() ([]string, error) {
+	if c.tun != nil {
+		s := &c.tun.requestBoundary
+		s.Lock()
+		defer s.Unlock()
+		if s.inFlight || s.ambiguous || s.replayUnsafe {
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+	}
+	return slices.Clone(c.migration.setVarStmts), nil
+}
+
 func (c *clientConn) migrateConnTo(sc ServerConn, info *query.MigrateConnFromResponse) error {
 	return c.migrateConnToContext(c.ctx, sc, info)
 }
@@ -85,6 +100,10 @@ func (c *clientConn) migrateConnToContext(
 ) error {
 	if parent == nil {
 		parent = context.Background()
+	}
+	statements, err := c.migrationReplay()
+	if err != nil {
+		return err
 	}
 	// Before migrate session info with RPC, we need to execute some
 	// SQLs to initialize the session and account in handler.
@@ -120,7 +139,7 @@ func (c *clientConn) migrateConnToContext(
 	req.MigrateConnToRequest = &query.MigrateConnToRequest{
 		ConnID:           c.connID,
 		DB:               info.DB,
-		SetVarStmts:      c.migration.setVarStmts,
+		SetVarStmts:      statements,
 		PrepareStmts:     info.PrepareStmts,
 		LastAffectedRows: info.LastAffectedRows,
 		RoleState:        info.RoleState,
@@ -143,6 +162,9 @@ func (c *clientConn) migrateConnToContext(
 }
 
 func (c *clientConn) migrationSourceContext(ctx context.Context, prevAddr string) (*query.MigrateConnFromResponse, error) {
+	if _, err := c.migrationReplay(); err != nil {
+		return nil, err
+	}
 	resp, err := c.migrateConnFromContext(ctx, prevAddr)
 	if err != nil {
 		return nil, err

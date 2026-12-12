@@ -161,6 +161,8 @@ type tunnel struct {
 		phase                    responsePhase
 		legacyResultEOFSeen      bool
 		prepareMetadataRemaining uint32
+		pendingSet               pendingSet
+		replayUnsafe             bool
 	}
 	clientDeprecatesEOF bool
 
@@ -390,8 +392,33 @@ func (t *tunnel) hasInFlightClientRequest() bool {
 	return t.requestBoundary.inFlight
 }
 
+// The sequential protocol needs only one pending SET per tunnel. A failed
+// packet may have applied a prefix, so its journal is unsafe for the
+// remainder of this client session, even after later commands succeed.
+type pendingSet struct {
+	journal   *migration
+	stmt      string
+	remaining int
+}
+
 func (t *tunnel) finishTrackedResponseLocked(status uint16) {
-	if status&frontend.SERVER_MORE_RESULTS_EXISTS != 0 {
+	s := &t.requestBoundary
+	more := status&frontend.SERVER_MORE_RESULTS_EXISTS != 0
+	if pending := &s.pendingSet; pending.journal != nil {
+		pending.remaining--
+		if more != (pending.remaining > 0) {
+			// A premature terminal response or extra result doesn't prove
+			// which statements the CN executed.
+			s.replayUnsafe = true
+		}
+		if !more || s.replayUnsafe {
+			if !s.replayUnsafe && pending.stmt != "" {
+				pending.journal.recordSetVar(pending.stmt)
+			}
+			s.pendingSet = pendingSet{}
+		}
+	}
+	if more {
 		t.requestBoundary.phase = responsePhaseFirst
 		t.requestBoundary.legacyResultEOFSeen = false
 		return
@@ -414,6 +441,10 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
 	s := &t.requestBoundary
+	if s.pendingSet.journal != nil && isErrPacket(msg) {
+		s.replayUnsafe = true
+		s.pendingSet = pendingSet{}
+	}
 	if !s.inFlight || s.ambiguous {
 		return
 	}
@@ -1118,6 +1149,13 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 		} else {
 			if len(tempBuf) >= preRecvLen && tempBuf[3] == 0 {
 				command, hasCommand = frontend.CommandType(tempBuf[4]), true
+				if command == frontend.COM_QUERY && !p.src.canInspectPacket(packetSize-len(tempBuf)) {
+					// A streamed tail can contain a SET, including one before
+					// a later error. Forward it but keep this session on its CN.
+					p.tun.requestBoundary.Lock()
+					p.tun.requestBoundary.replayUnsafe = true
+					p.tun.requestBoundary.Unlock()
+				}
 			}
 			if isEmptyPacket(tempBuf) {
 				p.logger.Warn("there comes an empty packet from client")

@@ -100,6 +100,13 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		sql := getStatement(msg)
 		stmts, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 0)
 		if err != nil {
+			// The CN can use a different SQL mode. A parse failure here
+			// cannot rule out a partially executed multi-statement SET.
+			if strings.Contains(sql, ";") {
+				e := makeSetVarEvent("")
+				e.unsupported = true
+				return e, false
+			}
 			return nil, false
 		}
 		defer func() {
@@ -108,16 +115,33 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 			}
 		}()
 		if len(stmts) != 1 {
-			// The destination accepts individual SET statements only. Never
-			// replay the other commands in a multi-statement COM_QUERY.
+			// Replay only the final constant access mode, never the other
+			// commands in the packet. Track all SETs through their final
+			// response, even when there is no session assignment to replay.
 			var replay string
+			var hasSet, unsupported bool
 			for _, stmt := range stmts {
 				if sql := sessionAccessModeSQL(stmt); sql != "" {
-					replay = sql
+					replay, hasSet = sql, true
+					continue
+				}
+				switch st := stmt.(type) {
+				case *tree.SetVar:
+					hasSet = true
+					for _, a := range st.Assignments {
+						if a.System && !a.Global {
+							unsupported = true
+						}
+					}
+				case *tree.SetTransaction:
+					hasSet = true
 				}
 			}
-			if replay != "" {
-				return makeSetVarEvent(replay), false
+			if hasSet {
+				e := makeSetVarEvent(replay)
+				e.statements = len(stmts)
+				e.unsupported = unsupported
+				return e, false
 			}
 			return nil, false
 		}
@@ -205,17 +229,19 @@ func (e *killEvent) wait() {}
 // then keep the variable and its value to clientConn.
 type setVarEvent struct {
 	baseEvent
-	// stmt is the statement that will be sent to server.
-	stmt string
+	stmt        string
+	statements  int
+	unsupported bool
 }
 
 // makeSetVarEvent creates an event with TypeSetVar type.
-func makeSetVarEvent(stmt string) IEvent {
+func makeSetVarEvent(stmt string) *setVarEvent {
 	e := &setVarEvent{
 		baseEvent: baseEvent{
 			waitC: make(chan struct{}),
 		},
-		stmt: stmt,
+		stmt:       stmt,
+		statements: 1,
 	}
 	e.typ = TypeSetVar
 	return e

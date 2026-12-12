@@ -763,22 +763,37 @@ func (c *clientConn) handleKill(
 	return c.connAndExec(ctx, cn, e.stmt, resp, protocolMemoryCritical)
 }
 
-// handleSetVar handles the set variable event.
+// Event acknowledgement only releases the client pipe to send the query.
+// The server pipe owns publication after a successful terminal response.
 func (c *clientConn) handleSetVar(e *setVarEvent) error {
 	defer e.notify()
-	_, ok := c.migration.setVarStmtMap[e.stmt]
-	if ok {
-		for i := 0; i < len(c.migration.setVarStmts); i++ {
-			if c.migration.setVarStmts[i] == e.stmt {
-				c.migration.setVarStmts = append(c.migration.setVarStmts[:i], c.migration.setVarStmts[i+1:]...)
-				i--
+	if c.tun == nil {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	s := &c.tun.requestBoundary
+	s.Lock()
+	defer s.Unlock()
+	if !s.inFlight || s.command != frontend.COM_QUERY || s.ambiguous || e.unsupported {
+		s.replayUnsafe = true
+	}
+	if !s.replayUnsafe {
+		s.pendingSet = pendingSet{journal: &c.migration, stmt: e.stmt, remaining: e.statements}
+	}
+	return nil
+}
+
+func (m *migration) recordSetVar(stmt string) {
+	if _, ok := m.setVarStmtMap[stmt]; ok {
+		for i, old := range m.setVarStmts {
+			if old == stmt {
+				m.setVarStmts = append(m.setVarStmts[:i], m.setVarStmts[i+1:]...)
+				break
 			}
 		}
 	} else {
-		c.migration.setVarStmtMap[e.stmt] = struct{}{}
+		m.setVarStmtMap[stmt] = struct{}{}
 	}
-	c.migration.setVarStmts = append(c.migration.setVarStmts, e.stmt)
-	return nil
+	m.setVarStmts = append(m.setVarStmts, stmt)
 }
 
 func (c *clientConn) handleQuitEvent(ctx context.Context) error {

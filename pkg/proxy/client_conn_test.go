@@ -2534,40 +2534,15 @@ func Test_connectToBackend_UsesRouteSelectedOnlyForFirstLogin(t *testing.T) {
 
 func TestHandleSetVar(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	var cc clientConn
+	cc := &clientConn{tun: &tunnel{}}
 	cc.migration.setVarStmtMap = make(map[string]struct{})
-	e0 := &setVarEvent{
-		baseEvent: baseEvent{waitC: make(chan struct{}, 5)},
-		stmt:      "set autocommit=0",
+	const off, on = "set autocommit=0", "set autocommit=1"
+	for _, want := range [][]string{{off}, {off}, {off, on}, {on, off}, {off, on}} {
+		stageSetPacket(t, cc, want[len(want)-1])
+		cc.tun.trackServerResponse(makeOKPacket(8))
+		require.Len(t, cc.migration.setVarStmtMap, len(want))
+		require.Equal(t, want, cc.migration.setVarStmts)
 	}
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 1, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 1, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 1, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 1, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	e1 := &setVarEvent{
-		baseEvent: baseEvent{waitC: make(chan struct{}, 5)},
-		stmt:      "set autocommit=1",
-	}
-	require.NoError(t, cc.handleSetVar(e1))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e1.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e1))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e1.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
 }
 
 // testTimeoutRouter is a router that simulates timeout errors for all CN servers.

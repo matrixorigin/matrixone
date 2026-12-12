@@ -17,11 +17,14 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/gob"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -448,6 +451,25 @@ func TestMigrateConnSourceRefusalStopsBeforeRouting(t *testing.T) {
 	require.Zero(t, router.cnt)
 }
 
+func stageSetPacket(t *testing.T, cc *clientConn, sql string) {
+	t.Helper()
+	packet := makeSimplePacket(sql)
+	cc.tun.trackClientRequest(packet)
+	event, consumed := makeEvent(packet, nil)
+	require.False(t, consumed)
+	require.IsType(t, &setVarEvent{}, event)
+	set := event.(*setVarEvent)
+	set.waitC = make(chan struct{}, 1)
+	require.NoError(t, cc.HandleEvent(t.Context(), set, nil))
+	require.Len(t, set.waitC, 1)
+}
+
+func moreResultsOK() []byte {
+	packet := makeOKPacket(7)
+	binary.LittleEndian.PutUint16(packet[7:9], frontend.SERVER_MORE_RESULTS_EXISTS)
+	return packet
+}
+
 func TestReviewReadOnlyMigration(t *testing.T) {
 	for sql, want := range map[string]string{
 		"SET SESSION transaction_read_only=1; SELECT 1":                            "1",
@@ -460,12 +482,11 @@ func TestReviewReadOnlyMigration(t *testing.T) {
 	} {
 		event, consumed := makeEvent(makeSimplePacket(sql), nil)
 		require.False(t, consumed)
-		if want == "" {
-			require.Nil(t, event, sql)
-			continue
+		if want != "" {
+			want = "set session transaction_read_only=" + want
 		}
 		require.IsType(t, &setVarEvent{}, event, sql)
-		require.Equal(t, "set session transaction_read_only="+want, event.(*setVarEvent).stmt, sql)
+		require.Equal(t, want, event.(*setVarEvent).stmt, sql)
 	}
 	handler := func(_ context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
 		assert.Equal(t, []string{"set session transaction_read_only=1"}, req.MigrateConnToRequest.SetVarStmts)
@@ -473,16 +494,90 @@ func TestReviewReadOnlyMigration(t *testing.T) {
 		return nil
 	}
 	runTestWithQueryServiceHandler(t, metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}, handler, func(cc *clientConn, addr string) {
-		event, _ := makeEvent(makeSimplePacket("set session transaction_read_only=1; select 1"), nil)
-		set := event.(*setVarEvent)
-		// Collect the event acknowledgement synchronously, without a tunnel.
-		set.waitC = make(chan struct{}, 1)
-		require.NoError(t, cc.handleSetVar(set))
+		cc.tun = &tunnel{}
+		stageSetPacket(t, cc, "SET SESSION transaction_read_only=1; SELECT 1")
+		require.Empty(t, cc.migration.setVarStmts)
+		cc.tun.trackServerResponse(moreResultsOK())
+		cc.tun.trackServerResponse([]byte{1, 0, 0, 2, 1}) // column count
+		cc.tun.trackServerResponse(makeLegacyEOFPacket(0))
+		cc.tun.trackServerResponse([]byte{2, 0, 0, 5, 1, '1'})
+		require.Empty(t, cc.migration.setVarStmts)
+		_, err := cc.migrationSourceContext(t.Context(), addr)
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+		cc.tun.trackServerResponse(makeLegacyEOFPacket(0))
 		source, err := cc.migrationSourceContext(t.Context(), addr)
 		require.NoError(t, err)
 		local, remote := net.Pipe()
 		defer local.Close()
 		defer remote.Close()
-		require.NoError(t, cc.migrateConnTo(newMockServerConn(local), source))
+		sc := newMockServerConn(local)
+		require.NoError(t, cc.migrateConnTo(sc, source))
+
+		stageSetPacket(t, cc, "INSERT INTO p VALUES(7); SET SESSION transaction_read_only=0")
+		denied := makeErrPacket(9)
+		binary.LittleEndian.PutUint16(denied[5:7], 1792)
+		copy(denied[7:], "#25006")
+		cc.tun.trackServerResponse(denied)
+		require.False(t, cc.tun.hasInFlightClientRequest())
+		require.Equal(t, []string{"set session transaction_read_only=1"}, cc.migration.setVarStmts)
+		_, err = cc.migrationSourceContext(t.Context(), addr)
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+		require.ErrorIs(t, cc.migrateConnTo(sc, source), moerr.GetOkExpectedNotSafeToStartTransfer())
 	})
+}
+
+func TestUnconfirmedSetRefusesMigration(t *testing.T) {
+	for _, tt := range []struct {
+		name, sql string
+		responses [][]byte
+	}{
+		{"failed single", "SET SESSION transaction_read_only=0", [][]byte{makeErrPacket(9)}},
+		{"partial success", "SET SESSION transaction_read_only=1; SELECT missing", [][]byte{moreResultsOK(), makeErrPacket(9)}},
+		{"partial failure", "SET SESSION transaction_read_only=1; SELECT missing; SET SESSION transaction_read_only=0", [][]byte{moreResultsOK(), makeErrPacket(9)}},
+		{"early terminal", "SELECT 1; SET SESSION transaction_read_only=0", [][]byte{makeOKPacket(7)}},
+		{"unsupported assignment", "SET SESSION transaction_read_only=ON; SELECT 1", [][]byte{moreResultsOK(), makeOKPacket(7)}},
+		{"unparsed", "SET SESSION transaction_read_only=1; SELECT '", [][]byte{makeErrPacket(9)}},
+		{"pipelined", "SET SESSION transaction_read_only=0", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			cc.migration.setVarStmtMap = make(map[string]struct{})
+			stageSetPacket(t, cc, tt.sql)
+			for _, response := range tt.responses {
+				cc.tun.trackServerResponse(response)
+			}
+			// A later successful command cannot confirm an earlier SET.
+			cc.tun.trackClientRequest(makeSimplePacket("do 1"))
+			cc.tun.trackServerResponse(makeOKPacket(7))
+			require.Empty(t, cc.migration.setVarStmts)
+			_, err := cc.migrationSourceContext(t.Context(), "pipe")
+			require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+		})
+	}
+}
+
+type migrationPacketSink struct {
+	net.Conn
+	data bytes.Buffer
+}
+
+func (s *migrationPacketSink) Write(p []byte) (int, error) { return s.data.Write(p) }
+
+func TestStreamedQueryRefusesSetReplay(t *testing.T) {
+	tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), newCounterSet())
+	defer tun.ctxCancel()
+	packet := makeSimplePacket("SET SESSION transaction_read_only=1;" + strings.Repeat(" ", defaultBufLen+defaultExtraBufLen) + "SELECT missing")
+	src := newMySQLConn(connClientName, nil, 0, nil, nil, false, 1)
+	src.src = bytes.NewReader(packet)
+	sink := &migrationPacketSink{}
+	dst := newMySQLConn(connServerName, sink, 0, nil, nil, false, 2)
+	csp := tun.newPipe(pipeClientToServer, src, dst)
+	require.ErrorIs(t, csp.kickoff(t.Context(), nil), io.EOF)
+	require.Equal(t, packet, sink.data.Bytes())
+	tun.trackServerResponse(moreResultsOK())
+	tun.trackServerResponse(makeErrPacket(9))
+	require.False(t, tun.hasInFlightClientRequest())
+	cc := &clientConn{tun: tun}
+	_, err := cc.migrationSourceContext(t.Context(), "pipe")
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
 }
