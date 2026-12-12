@@ -88,12 +88,13 @@ cannot preempt the timer under test. Verify the operation reached the
 intended phase and which timer fired. Allow extra time for the outer
 hang guard and fail if it fires.
 
-**Completion.** Receiving bytes can precede a background fill releasing its
-slot. Observe the owner's completion signal before checking eventual cleanup.
-If release is required by return, check immediately. Adding a wait there
-would hide a defect. When no deterministic hook exists, bound polling and
-name the observable condition that proves completion. A sleep cannot
-establish readiness.
+**Synchronization.** Imagine pausing the sender just after it signals.
+Could the receiver change the conditions before the operation reaches
+the state under test? Observe that state at its owner before proceeding.
+Receiving bytes can precede a background fill releasing its slot.
+For eventual cleanup, wait for the owner's completion signal or, if
+unavailable, poll a specific condition with a deadline. A sleep cannot
+establish readiness. Check release immediately when required by return.
 
 **Fail-fast behavior.** Check the rejection reason and any forbidden work,
 such as backend creation. To prove independent progress, hold the dependency
@@ -127,15 +128,15 @@ alone cannot establish either claim.
 Logical scenarios must remain independently identifiable, but expensive setup
 does not have to be repeated:
 
-1. Before adding `TestXxx`, search existing tests by changed symbol, invariant,
-   error, and public surface. Extend an existing table/subtest suite when it has
-   the same contract and fixture; a different issue number alone is not a new
-   semantic cell.
+1. Before reporting a coverage gap or adding a test, check existing cases
+   by changed symbol, invariant, error and public surface. Assess coverage
+   across the suite. Extend a table or subtest when it shares the contract
+   and fixture. A different issue number alone adds no coverage.
 2. Before starting a cluster, engine, account, catalog, file service, or large
    data fixture, search the owning package for an equivalent fixture/helper.
 3. Share setup only when topology, configuration, lifecycle generation, and
-   initial state are compatible. Preserve scenarios as named subtests or table
-   rows so a failure still identifies one contract.
+   initial state are compatible. Keep failures attributable to a specific
+   scenario. Use stable, descriptive names for cases targeted individually.
 4. Reset every mutable boundary between scenarios: database/catalog rows,
    accounts, sessions, globals, runtime hooks, clocks, failpoints, caches, and
    object providers. Register cleanup immediately so `FailNow` and panic paths
@@ -162,6 +163,12 @@ A parent's `defer` can run before a child resumes from `t.Parallel()`.
 For fixtures shared with parallel children, use the owning parent's
 `t.Cleanup` to release them after all descendants finish. Keep cleanup
 local to the case for resources it owns alone.
+
+Go cancels `t.Context()` before that test's cleanup callbacks run. This
+can signal workers to stop. Adding a timeout to a canceled context cannot
+revive it. If teardown needs a live context, create one at cleanup time
+with an independent deadline, preserve required values such as tenant
+identity and verify completion.
 
 When cases may share state, compare the affected test alone with the
 smallest suspect sequence, starting each run clean in the same mode.

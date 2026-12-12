@@ -100,10 +100,10 @@ flags and runtime arguments. For example, `-short` or `-test.short` can
 change fixture timeouts, topology or assertions through `testing.Short()`.
 Report mismatches and limit conclusions to the mode exercised.
 
-For a claim about a specific case, match the **package and full test name**,
-including the requested subtest. `go list` and `go test -list` only discover
-candidates. Go can exit successfully when the child is missing or skipped
-and only its parent passes.
+Match the **package and full test name**, including the requested subtest.
+If a name depends on row order, confirm the input from this run's table
+or output. A suffix like `#01` can select a different case after reordering.
+Neither `go test -list` nor a passing parent proves that the child ran.
 
 ```bash
 GOWORK=off go test -mod=readonly -json -count=1 -timeout=120s \
