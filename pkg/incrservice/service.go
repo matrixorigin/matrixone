@@ -44,6 +44,16 @@ type privateResetKey struct {
 
 type privateResetRegistration struct {
 	ready chan struct{}
+	// Updated with each replacement under service.mu. The callback is
+	// registered only once, even for multiple ALTERs in one transaction.
+	resetEpoch uint32
+}
+
+// Keep the epoch fence only while there are builders that could have
+// observed the pre-commit state. Reload still fences every generation.
+type generationBuilds struct {
+	count    uint64
+	minEpoch uint32
 }
 
 type privateResetCallback struct {
@@ -72,7 +82,7 @@ type service struct {
 		destroyed        map[uint64]deleteCtx
 		tables           map[uint64]incrTableCache
 		generation       map[uint64]uint64
-		generationBuilds map[uint64]uint64
+		generationBuilds map[uint64]generationBuilds
 		private          map[privateResetKey]incrTableCache
 		privateCallbacks map[privateResetKey]*privateResetRegistration
 		createdResets    map[privateResetKey]incrTableCache
@@ -100,7 +110,7 @@ func NewIncrService(
 	s.mu.destroyed = make(map[uint64]deleteCtx)
 	s.mu.tables = make(map[uint64]incrTableCache, 1024)
 	s.mu.generation = make(map[uint64]uint64, 1024)
-	s.mu.generationBuilds = make(map[uint64]uint64)
+	s.mu.generationBuilds = make(map[uint64]generationBuilds)
 	s.mu.private = make(map[privateResetKey]incrTableCache)
 	s.mu.privateCallbacks = make(map[privateResetKey]*privateResetRegistration)
 	s.mu.createdResets = make(map[privateResetKey]incrTableCache)
@@ -565,23 +575,27 @@ func (s *service) ownsCreateLocked(txnKey string, tableID uint64) bool {
 }
 
 func (s *service) startGenerationBuildLocked(tableID uint64) uint64 {
-	s.mu.generationBuilds[tableID]++
+	builds := s.mu.generationBuilds[tableID]
+	builds.count++
+	s.mu.generationBuilds[tableID] = builds
 	return s.mu.generation[tableID]
 }
 
 func (s *service) finishGenerationBuild(tableID uint64) {
 	s.mu.Lock()
-	if s.mu.generationBuilds[tableID] <= 1 {
+	builds := s.mu.generationBuilds[tableID]
+	if builds.count <= 1 {
 		delete(s.mu.generationBuilds, tableID)
 		delete(s.mu.generation, tableID)
 	} else {
-		s.mu.generationBuilds[tableID]--
+		builds.count--
+		s.mu.generationBuilds[tableID] = builds
 	}
 	s.mu.Unlock()
 }
 
 func (s *service) bumpGenerationLocked(tableID uint64) uint64 {
-	if s.mu.generationBuilds[tableID] == 0 {
+	if s.mu.generationBuilds[tableID].count == 0 {
 		delete(s.mu.generation, tableID)
 		return 0
 	}
@@ -683,7 +697,7 @@ func (s *service) Close() {
 	s.mu.privateCallbacks = make(map[privateResetKey]*privateResetRegistration)
 	s.mu.createdResets = make(map[privateResetKey]incrTableCache)
 	s.mu.generation = make(map[uint64]uint64)
-	s.mu.generationBuilds = make(map[uint64]uint64)
+	s.mu.generationBuilds = make(map[uint64]generationBuilds)
 	s.mu.Unlock()
 	for _, tc := range tables {
 		tc.retire()
@@ -770,6 +784,8 @@ func (s *service) installPrivateReset(
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	old := s.mu.private[key]
+	view, _ := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
+	registration.resetEpoch = view.epoch
 	s.mu.private[key] = private
 	s.mu.Unlock()
 	if owner {
@@ -813,9 +829,20 @@ func (s *service) privateResetClosed(
 	var stale incrTableCache
 	if private != nil && event.Txn.Status == txn.TxnStatus_Committed {
 		id := callback.key.tableID
-		s.bumpGenerationLocked(id)
-		stale = s.mu.tables[id]
-		delete(s.mu.tables, id)
+		epoch := callback.registration.resetEpoch
+		// Unlock precedes ClosedEvent. Another transaction can already be
+		// building or using the successor's range on this CN.
+		if epoch == 0 {
+			// Callers without a catalog epoch require a full invalidation.
+			s.bumpGenerationLocked(id)
+		} else if builds, ok := s.mu.generationBuilds[id]; ok {
+			builds.minEpoch = max(builds.minEpoch, epoch)
+			s.mu.generationBuilds[id] = builds
+		}
+		if c := s.mu.tables[id]; c != nil && (epoch == 0 || c.epoch() < epoch) {
+			stale = c
+			delete(s.mu.tables, id)
+		}
 	}
 	if s.mu.privateCallbacks[callback.key] == callback.registration {
 		delete(s.mu.privateCallbacks, callback.key)
@@ -909,6 +936,11 @@ func (s *service) getCommittedTableCache(
 	return c, nil
 }
 
+func (s *service) staleBuildLocked(tableID, generation uint64, epoch uint32) bool {
+	return s.mu.closed || s.mu.generation[tableID] != generation ||
+		epoch < s.mu.generationBuilds[tableID].minEpoch
+}
+
 func (s *service) getCommittedTableCacheForEpoch(
 	ctx context.Context,
 	tableID uint64,
@@ -966,7 +998,7 @@ func (s *service) getCommittedTableCacheForEpoch(
 	}
 
 	s.mu.Lock()
-	if s.mu.closed || s.mu.generation[tableID] != generation {
+	if s.staleBuildLocked(tableID, generation, autoIncrEpoch) {
 		s.mu.Unlock()
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
@@ -1014,7 +1046,7 @@ func (s *service) getCommittedTableCacheForEpoch(
 	}
 
 	s.mu.Lock()
-	if s.mu.closed || s.mu.generation[tableID] != generation {
+	if s.staleBuildLocked(tableID, generation, autoIncrEpoch) {
 		s.mu.Unlock()
 		_ = replacement.close()
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
