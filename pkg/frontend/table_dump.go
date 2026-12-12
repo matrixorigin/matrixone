@@ -2353,7 +2353,7 @@ func tableDumpMatchesReleasedCompositeShow(ctx context.Context, target *plan.Tab
 	}
 	witness := *target
 	witness.DefaultCharset = uint32(types.CharsetUTF8MB4Bin)
-	sql, _, err := sqlplan.ConstructCreateTableSQL(nil, &witness, nil, false, nil)
+	sql, err := sqlplan.ConstructCreateTableSQLForReleasedDumpShow(&witness)
 	if err != nil {
 		return false
 	}

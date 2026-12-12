@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -356,6 +357,7 @@ func restoreToAccountFromTS(
 		snapshotTs,
 		restoreAccount,
 		toAccountId,
+		isRestoreCluster,
 	); err != nil {
 		return
 	}
@@ -686,10 +688,16 @@ func recreateTableFromTS(
 	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
 	beginTime := time.Now()
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to insert select table: %v, insert sql: %s", restoreAccount, snapshotTs, tblInfo.tblName, insertIntoSql))
-	if err = bh.ExecRestore(ctx, insertIntoSql, restoreAccount, toAccountId); err != nil {
+	receipt, err := executeRestoreTableClone(ctx, tblInfo.dbName, func(cloneCtx context.Context) error {
+		return bh.ExecRestore(cloneCtx, insertIntoSql, restoreAccount, toAccountId)
+	})
+	if err != nil {
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] insert select table: %v, cost: %v", restoreAccount, snapshotTs, tblInfo.tblName, time.Since(beginTime)))
+	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
+		return err
+	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }
 
@@ -700,7 +708,7 @@ func restoreSystemDatabaseFromTS(
 	snapshotTs int64,
 	restoreAccount uint32,
 	toAccountId uint32,
-
+	isRestoreCluster bool,
 ) (err error) {
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to restore system database: %s", restoreAccount, snapshotTs, moCatalog))
 	var (
@@ -714,7 +722,10 @@ func restoreSystemDatabaseFromTS(
 	}
 
 	for _, tblInfo := range tableInfos {
-		if needSkipSystemTable(toAccountId, tblInfo) {
+		// Only a cluster restore can replace the shared lineage catalog.
+		restoreBranchMetadata := isRestoreCluster && toAccountId == sysAccountID &&
+			tblInfo.dbName == moCatalog && tblInfo.tblName == catalog.MO_BRANCH_METADATA
+		if !restoreBranchMetadata && needSkipSystemTable(toAccountId, tblInfo) {
 			// TODO skip tables which should not to be restored
 			getLogger(sid).Info(fmt.Sprintf("[%d:%d] skip restore system table: %v.%v, table type: %v", restoreAccount, snapshotTs, moCatalog, tblInfo.tblName, tblInfo.typ))
 			continue

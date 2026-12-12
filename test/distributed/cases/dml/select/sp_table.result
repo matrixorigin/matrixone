@@ -5,6 +5,7 @@ select relname,relkind from mo_catalog.mo_tables where reldatabase = 'mo_catalog
 relname    relkind
 mo_account    r
 mo_branch_metadata    r
+mo_branch_restore_origin    r
 mo_cache    v
 mo_ccpr_dbs    r
 mo_ccpr_log    r

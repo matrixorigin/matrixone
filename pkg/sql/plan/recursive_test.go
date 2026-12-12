@@ -54,6 +54,76 @@ func TestSplitRecursiveMember(t *testing.T) {
 	require.False(t, distinct)
 }
 
+func TestRecursiveCTEParenthesizedRecursiveOperandLimit(t *testing.T) {
+	sql := `with recursive r(n) as (
+		select 1 union all (select n+1 from r where n<10 limit 3)
+	) select n from r`
+	statements, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	cte := statements[0].(*tree.Select).With.CTEs[0]
+	stmt := cte.Stmt.(*tree.Select).Select
+	builder := &QueryBuilder{}
+	var members []tree.SelectStatement
+	_, _, err = builder.splitRecursiveMember(&stmt, string(cte.Name.Alias), &members)
+	require.NoError(t, err)
+	require.Len(t, members, 1)
+	member, ok := members[0].(*tree.ParenSelect)
+	require.True(t, ok, "the original wrapper must survive recursive-member discovery")
+	require.NotNil(t, member.Select.Limit)
+
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	require.NoError(t, err)
+	hasLimit := false
+	for _, node := range logicPlan.GetQuery().Nodes {
+		if node.Limit != nil {
+			hasLimit = true
+			break
+		}
+	}
+	require.True(t, hasLimit, "the parenthesized recursive member must retain its LIMIT")
+}
+
+func TestRecursiveCTEParenthesizedRecursiveOperandPlan(t *testing.T) {
+	tests := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "both operands",
+			sql: `WITH RECURSIVE r(n) AS (
+				(SELECT 1) UNION ALL (SELECT n+1 FROM r WHERE n<3)
+			) SELECT n FROM r ORDER BY n`,
+		},
+		{
+			name: "right operand",
+			sql: `WITH RECURSIVE r(n) AS (
+				SELECT 1 UNION ALL (SELECT n+1 FROM r WHERE n<3)
+			) SELECT n FROM r ORDER BY n`,
+		},
+		{
+			name: "nested right operand parentheses",
+			sql: `WITH RECURSIVE r(n) AS (
+				SELECT 1 UNION ALL ((SELECT n+1 FROM r WHERE n<3))
+			) SELECT n FROM r ORDER BY n`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			require.NoError(t, err)
+			require.NotNil(t, logicPlan.GetQuery())
+			var recursiveNode *planpb.Node
+			for _, node := range logicPlan.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_RECURSIVE_CTE {
+					recursiveNode = node
+					break
+				}
+			}
+			require.NotNil(t, recursiveNode, "parenthesized operand must be planned as a recursive member")
+		})
+	}
+}
+
 func TestRecursiveUnionDistinctPlan(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -534,4 +604,60 @@ func recursiveSequenceSQL(query string) string {
 			select n + 1 from seq where n < 3
 		)
 	` + query
+}
+
+func splitRecursiveMembersForTest(t *testing.T, sql string) []tree.SelectStatement {
+	t.Helper()
+	statements, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	cte := statements[0].(*tree.Select).With.CTEs[0]
+	stmt := cte.Stmt.(*tree.Select).Select
+	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	builder := NewQueryBuilder(planpb.Query_SELECT, opt.CurrentContext(), false, true)
+	var members []tree.SelectStatement
+	_, _, err = builder.splitRecursiveMember(&stmt, string(cte.Name.Alias), &members)
+	require.NoError(t, err)
+	return members
+}
+
+func TestRecursiveCTEQualifiedTablesAreNotRecursiveReferences(t *testing.T) {
+	// A parenthesized member that joins qualified physical tables sharing the
+	// CTE's name binds them to the physical tables, never to the CTE, so the
+	// member is nonrecursive: no rejection, no recursive-member split.
+	members := splitRecursiveMembersForTest(t,
+		"with recursive t(n) as (select 1 union all (select a.x from db1.t a join db2.t b on a.x = b.x)) select n from t")
+	require.Empty(t, members, "qualified physical tables must not be counted as recursive references")
+
+	// Control: a genuine unqualified self-reference still splits the member.
+	members = splitRecursiveMembersForTest(t,
+		"with recursive t(n) as (select 1 union all (select n+1 from t where n < 3)) select n from t")
+	require.Len(t, members, 1, "an unqualified reference to the CTE itself is a recursive member")
+}
+
+func TestRecursiveCTEMemberLocalWithShadowsOuterName(t *testing.T) {
+	// A member-local WITH declaring the same name shadows the outer recursive
+	// CTE for the whole member, so the inner reference resolves locally and
+	// the member is nonrecursive.
+	members := splitRecursiveMembersForTest(t,
+		"with recursive t(n) as (select 1 union all (with t as (select 2) select * from t)) select n from t")
+	require.Empty(t, members, "a member-local WITH shadowing the outer name must not be counted as a recursive reference")
+
+	// WITH can belong to an outer Select wrapper (with its own LIMIT),
+	// rather than the innermost SelectClause. It still hides the outer CTE.
+	for _, member := range []string{
+		"(with t as (select 5 as n) (select a.n from t a join t b on a.n=b.n) limit 1)",
+		"((with t as (select 5 as n) (select a.n from t a join t b on a.n=b.n) limit 1))",
+	} {
+		t.Run(member, func(t *testing.T) {
+			members := splitRecursiveMembersForTest(t,
+				"with recursive t(n) as (select 1 union all "+member+") select n from t")
+			require.Empty(t, members, "WITH scopes survive every parenthesized query wrapper")
+		})
+	}
+
+	// Control: a local WITH declaring a different name leaves the genuine
+	// outer self-reference intact.
+	members = splitRecursiveMembersForTest(t,
+		"with recursive t(n) as (select 1 union all (with u as (select 2) select n+1 from t where n < 3)) select n from t")
+	require.Len(t, members, 1, "a local WITH with a different name must not disable recursion")
 }

@@ -207,21 +207,29 @@ func TestTemporalIntegerCastRoleIsolation(t *testing.T) {
 	proc.GetSessionInfo().TimeZone = time.UTC
 	dt := types.DatetimeFromClock(2024, 2, 29, 23, 59, 59, 500000)
 	for _, tc := range []struct {
-		input FunctionTestInput
-		want  int64
+		input                FunctionTestInput
+		ordinary, assignment int64
 	}{
-		{NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{dt}, nil), 20240229235959},
-		{NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{dt.ToTimestamp(time.UTC)}, nil), 20240229235959},
-		{NewFunctionTestInput(types.T_date.ToType(), []types.Date{dt.ToDate()}, nil), 20240229},
-		{NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{types.TimeFromClock(false, 12, 59, 59, 500000)}, nil), 125959},
+		{NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{dt}, nil), 20240229235959, 20240301000000},
+		{NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{dt.ToTimestamp(time.UTC)}, nil), 20240229235959, 20240229235959},
+		{NewFunctionTestInput(types.T_date.ToType(), []types.Date{dt.ToDate()}, nil), 20240229, 20240229},
+		{NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{types.TimeFromClock(false, 12, 59, 59, 500000)}, nil), 125959, 130000},
 	} {
-		for _, fn := range []executeLogicOfOverload{NewCast, NewAssignCast, NewComparisonCast, NewSetOperationCast} {
+		for _, op := range []struct {
+			fn                   executeLogicOfOverload
+			signedBigIntExpected int64
+		}{
+			{NewCast, tc.ordinary},
+			{NewAssignCast, tc.assignment},
+			{NewComparisonCast, tc.ordinary},
+			{NewSetOperationCast, tc.ordinary},
+		} {
 			for _, target := range []types.T{types.T_int64, types.T_uint64} {
-				var empty, want any = []int64{}, []int64{tc.want}
+				var empty, want any = []int64{}, []int64{op.signedBigIntExpected}
 				if target == types.T_uint64 {
-					empty, want = []uint64{}, []uint64{uint64(tc.want)}
+					empty, want = []uint64{}, []uint64{uint64(tc.ordinary)}
 				}
-				test := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(target.ToType(), empty, nil)}, NewFunctionTestResult(target.ToType(), false, want, nil), fn)
+				test := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(target.ToType(), empty, nil)}, NewFunctionTestResult(target.ToType(), false, want, nil), op.fn)
 				ok, info := test.RunAndFree()
 				require.True(t, ok, info)
 			}

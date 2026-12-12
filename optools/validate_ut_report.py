@@ -39,7 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -65,11 +65,8 @@ class Validation:
     incomplete: int = 0
     implicit_terminals: int = 0
     incomplete_packages: int = 0
-    errors: Optional[List[str]] = None
-
-    def __post_init__(self) -> None:
-        if self.errors is None:
-            self.errors = []
+    errors: List[str] = field(default_factory=list)
+    costs: List[str] = field(default_factory=list)
 
 
 def _event_fields(event: object) -> Optional[Tuple[str, str, str]]:
@@ -183,6 +180,21 @@ def validate(report_path: Path, require_complete: bool = False) -> Validation:
                         result.implicit_terminals += 1
                 completed.add(key)
 
+                # Collect once per scheduling unit, not once per subtest.
+                if require_complete and action == "pass" and previous and "/" not in test:
+                    elapsed = event.get("Elapsed")
+                    # The profile accepts positive, at most ten-digit millisecond
+                    # costs. Ignore sub-second noise and non-TSV identifiers.
+                    if (
+                        type(elapsed) in (int, float)
+                        and 1 <= elapsed <= 9_999_999
+                        and package.isprintable() and " " not in package
+                        and test.isidentifier()
+                    ):
+                        result.costs.append(
+                            f"event=root-cost\t{package}\t{test}\t{round(elapsed * 1000)}\n"
+                        )
+
     result.incomplete = len(active)
     result.incomplete_packages = sum(active_packages.values())
     if require_complete:
@@ -254,6 +266,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--require-complete", action="store_true")
     mode.add_argument("--emit-analyzer-input", action="store_true")
+    parser.add_argument("--cost-checkpoint", type=Path)
     parser.add_argument("report", type=Path)
     arguments = parser.parse_args(argv)
     if not arguments.report.is_file():
@@ -266,6 +279,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     result = validate(arguments.report, arguments.require_complete)
     _print_result(result)
+    if not result.errors and arguments.cost_checkpoint and result.costs:
+        try:
+            with arguments.cost_checkpoint.open("a", encoding="utf-8") as checkpoint:
+                checkpoint.writelines(result.costs)
+        except OSError as error:
+            print(f"[ut_report] WARNING cannot save root costs: {error}", file=sys.stderr)
     return 1 if result.errors else 0
 
 

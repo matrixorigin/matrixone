@@ -91,7 +91,9 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
-	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
+	if ordinals, archiveReplay := TableDumpSchemaReplay(ctx.GetContext()); archiveReplay {
+		bound = WithTableDumpSchemaReplay(bound, ordinals)
+	} else if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
 		bound = WithLegacyTableExpressionReplay(bound)
 	}
 	if function.LegacyFloatStringBounds(ctx.GetContext()) {
@@ -6497,9 +6499,19 @@ func (builder *QueryBuilder) bindCte(
 	var stmts []tree.SelectStatement
 	var distinct bool
 	if cteRef.declaredRecursive {
+		// LIMIT hoisting belongs to this binding. Other query blocks can bind
+		// the same declaration again, so never write the bound into its AST.
+		localSelect := *s
+		s = &localSelect
 		left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
 		if err != nil {
 			return 0, err
+		}
+		for i, stmt := range stmts {
+			stmts[i], err = builder.hoistRecursiveMemberLimit(stmt, &s.Limit)
+			if err != nil {
+				return 0, err
+			}
 		}
 	}
 	isR := len(stmts) > 0
@@ -6704,8 +6716,12 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				effectiveSelectLockInfo = stmt.SelectLockInfo
 			}
 
-			//stmt may be replaced above.
-			//do preprocess CTEs again
+			// Parentheses share the query block, but each WITH introduces
+			// a lexical declaration layer. Preserve the enclosing map before
+			// preprocessCte replaces it, including its declaration identities.
+			if stmt.With != nil && len(ctx.cteByName) != 0 {
+				ctx.parent = newCTEDeclarationContext(builder, ctx)
+			}
 			err = builder.preprocessCte(stmt, ctx)
 			if err != nil {
 				return 0, err
@@ -13370,6 +13386,12 @@ func (builder *QueryBuilder) rewriteRightJoinToLeftJoin(nodeID int32) {
 }
 
 func (builder *QueryBuilder) buildFrom(stmt tree.TableExprs, ctx *BindContext, isRoot bool) (int32, error) {
+	for factor, name := range graphTableImplicitNames(stmt) {
+		if builder.graphNames == nil {
+			builder.graphNames = make(map[*tree.AliasedTableExpr]string)
+		}
+		builder.graphNames[factor] = name
+	}
 	if len(stmt) == 1 {
 		nodeID, _, err := builder.buildTable(stmt[0], ctx, nil)
 		return nodeID, err
@@ -13412,6 +13434,36 @@ func (builder *QueryBuilder) splitRecursiveMemberWithMode(
 	return builder.splitRecursiveMemberWithMode(left, name, stmts, distinctMode)
 }
 
+// hoistRecursiveMemberLimit moves a parenthesized recursive member's
+// LIMIT/OFFSET to the CTE result window instead of applying it per iteration.
+// Copy the wrappers so their other query-block clauses still reach bindSelect
+// and the original member remains reusable by a later CTE binding.
+func (builder *QueryBuilder) hoistRecursiveMemberLimit(
+	stmt tree.SelectStatement,
+	cteLimit **tree.Limit,
+) (tree.SelectStatement, error) {
+	paren, ok := stmt.(*tree.ParenSelect)
+	if !ok {
+		return stmt, nil
+	}
+	if paren.Select.Limit != nil {
+		if *cteLimit != nil {
+			return nil, moerr.NewSyntaxError(builder.GetContext(), "multiple LIMIT clauses not allowed")
+		}
+		*cteLimit = paren.Select.Limit
+	}
+	member, err := builder.hoistRecursiveMemberLimit(paren.Select.Select, cteLimit)
+	if err != nil {
+		return nil, err
+	}
+	localSelect := *paren.Select
+	localSelect.Select = member
+	localSelect.Limit = nil
+	localParen := *paren
+	localParen.Select = &localSelect
+	return &localParen, nil
+}
+
 func (builder *QueryBuilder) checkRecursiveCTE(
 	left *tree.SelectStatement,
 	name string,
@@ -13422,12 +13474,25 @@ func (builder *QueryBuilder) checkRecursiveCTE(
 			return false, left, false, nil
 		}
 
-		rt, ok := u.Right.(*tree.SelectClause)
+		right := u.Right
+		shadowed := false
+		for {
+			paren, ok := right.(*tree.ParenSelect)
+			if !ok {
+				break
+			}
+			// bindSelect establishes a scope at every Select wrapper.
+			// WITH may wrap another parenthesized SELECT with LIMIT or
+			// ORDER BY, so inspecting only the innermost Select loses it.
+			shadowed = shadowed || withDeclares(paren.Select.With, name)
+			right = paren.Select.Select
+		}
+		rt, ok := right.(*tree.SelectClause)
 		if !ok {
 			return false, left, false, nil
 		}
 
-		count, err := builder.checkRecursiveTable(rt.From.Tables[0], name)
+		count, err := builder.checkRecursiveTable(rt.From.Tables[0], name, shadowed)
 		if err != nil && count > 0 {
 			return false, left, false, err
 		}
@@ -13437,18 +13502,44 @@ func (builder *QueryBuilder) checkRecursiveCTE(
 		if count > 1 {
 			return false, left, false, moerr.NewParseErrorf(builder.GetContext(), "unsupport multiple recursive table expr in recursive CTE: %T", left)
 		}
+		// Preserve the wrapper so bindCte can hoist a parenthesized
+		// LIMIT/OFFSET to the recursive CTE result window.
 		*stmts = append(*stmts, u.Right)
 		return true, &u.Left, !u.All, nil
 	}
 	return false, left, false, nil
 }
 
-func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name string) (int, error) {
+// withDeclares reports whether a member-local WITH clause declares a CTE with
+// the given name. Such a declaration shadows an identically named outer CTE
+// for every unqualified reference inside the member, so those references
+// resolve to the local declaration instead of recursing.
+func withDeclares(with *tree.With, name string) bool {
+	if with == nil {
+		return false
+	}
+	for _, cte := range with.CTEs {
+		if string(cte.Name.Alias) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name string, shadowed bool) (int, error) {
 	switch tbl := stmt.(type) {
 	case *tree.Select:
 		return 0, moerr.NewParseErrorf(builder.GetContext(), "unsupport SUBQUERY in recursive CTE: %T", stmt)
 
 	case *tree.TableName:
+		// Binding resolves a CTE only for schema-less names, and a
+		// member-local WITH declaring the same name shadows the outer
+		// declaration for the whole member. A qualified or shadowed
+		// reference therefore resolves to a physical table or to the
+		// local CTE - it is not a recursive self-reference.
+		if shadowed || len(tbl.SchemaName) != 0 {
+			return 0, nil
+		}
 		table := string(tbl.ObjectName)
 		if table == name {
 			return 1, nil
@@ -13460,8 +13551,8 @@ func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name strin
 		if tbl.JoinType == tree.JOIN_TYPE_LEFT || tbl.JoinType == tree.JOIN_TYPE_RIGHT || tbl.JoinType == tree.JOIN_TYPE_FULL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_FULL {
 			err0 = moerr.NewParseErrorf(builder.GetContext(), "unsupport outer join (LEFT/RIGHT/FULL) in recursive CTE: %T", stmt)
 		}
-		c1, err1 := builder.checkRecursiveTable(tbl.Left, name)
-		c2, err2 := builder.checkRecursiveTable(tbl.Right, name)
+		c1, err1 := builder.checkRecursiveTable(tbl.Left, name, shadowed)
+		c2, err2 := builder.checkRecursiveTable(tbl.Right, name, shadowed)
 		if err0 != nil {
 			err = err0
 		} else if err1 != nil {
@@ -13476,10 +13567,10 @@ func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name strin
 		return 0, nil
 
 	case *tree.ParenTableExpr:
-		return builder.checkRecursiveTable(tbl.Expr, name)
+		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
 	case *tree.AliasedTableExpr:
-		return builder.checkRecursiveTable(tbl.Expr, name)
+		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
 	default:
 		return 0, nil
@@ -14123,6 +14214,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 	}
 	defer leaveBinding()
 	switch tbl := stmt.(type) {
+	case *tree.GraphTable:
+		nodeID, err = builder.bindGraphTable(tbl, ctx)
+		return
 	case *tree.Select:
 		subCtx := NewBindContext(builder, ctx)
 		// Nested SELECT must not inherit FOR UPDATE: the outer collectLockTargets
@@ -14406,6 +14500,8 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		var obj *ObjectRef
 		var tableDef *TableDef
 		var borrow *BorrowedTable
+		_, generated := builder.graphScans[tbl]
+		persistent, viewBinding := builder.compCtx.(persistentRelationResolver)
 		if ctx.publishedViewSource != nil {
 			if tbl.AtTsExpr != nil {
 				return 0, "", moerr.NewNotSupported(builder.GetContext(), "time travel in a table-level published View")
@@ -14416,6 +14512,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if err == nil && tbl.IcebergRef != nil && tableDef != nil && tableDef.TableType != catalog.SystemExternalRel {
 				return 0, "", moerr.NewInvalidInput(builder.GetContext(), "FOR ICEBERG requires an Iceberg external table")
 			}
+		} else if generated && viewBinding {
+			// A View's metadata context records every relation it resolves.
+			// Ask it for the persistent table the graph was bound to, so a
+			// temporary table of the session with that name is not recorded.
+			obj, tableDef, err = persistent.ResolvePersistentRelation(catalogDatabase, table, snapshot)
 		} else if parent != nil {
 			obj, tableDef, err = builder.compCtx.ResolveIndexTableByRef(parent, table, snapshot, nil)
 		} else if resolver := builder.borrowingCompiler(); resolver != nil {
@@ -14424,6 +14525,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			borrow = resolved.Borrow
 		} else {
 			obj, tableDef, err = resolveIndexMaintenanceSource(builder.compCtx, tbl, catalogDatabase, table, snapshot, nil)
+		}
+		if generated && !viewBinding && err == nil && tableDef != nil && tableDef.IsTemporary {
+			// The graph was bound to the persistent table of this name.
+			borrow = nil
+			obj, tableDef, err = resolveWithoutTemporaryTable(builder.compCtx, catalogDatabase, table, snapshot)
 		}
 		if err != nil {
 			return 0, "", err
@@ -14838,7 +14944,15 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 		}
 
-		err = builder.addBinding(nodeID, tbl.As, ctx, sqlDatabase)
+		bindingAlias := tbl.As
+		if _, isGraph := tbl.Expr.(*tree.GraphTable); isGraph && bindingAlias.Alias == "" {
+			name, named := builder.graphNames[tbl]
+			if !named {
+				return 0, "", moerr.NewInternalError(builder.GetContext(), "GRAPH_TABLE outside a FROM clause")
+			}
+			bindingAlias.Alias = tree.Identifier(name)
+		}
+		err = builder.addBinding(nodeID, bindingAlias, ctx, sqlDatabase)
 		if err != nil {
 			return
 		}

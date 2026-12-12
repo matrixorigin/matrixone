@@ -36,7 +36,7 @@ func TestBitwiseAggregateRejectsOversizedBinaryOperand(t *testing.T) {
 			types.New(types.T_blob, 512, 0),
 			types.New(types.T_blob, 65535, 0),
 		} {
-			exec, ok, err := makeSpecialAggExec(mp, aggID, false, false, false, false, false, typ)
+			exec, ok, err := makeSpecialAggExec(mp, aggID, false, typ)
 			require.True(t, ok)
 			require.Nil(t, exec)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidBitwiseAggregateOperandsSize), "%v", err)

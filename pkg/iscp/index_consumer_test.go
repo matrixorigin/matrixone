@@ -55,6 +55,7 @@ func stubIndexConsumerTxnRunner() *gostub.Stubs {
 		resolveVariableFunc func(string, bool, bool) (interface{}, error),
 		data any,
 		fn func(*sqlexec.SqlProcess, any) error,
+		_ ...client.TxnOption,
 	) error {
 		txnCtx := context.WithValue(ctx, defines.TenantIDKey{}, accountID)
 		txnCtx, cancel := context.WithTimeout(txnCtx, duration)
@@ -538,6 +539,7 @@ func TestRunIndexBeforeExecCtxFaultReturnsContextError(t *testing.T) {
 				resolveVariableFunc func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error),
 				cbdata any,
 				f func(sqlproc *sqlexec.SqlProcess, data any) error,
+				_ ...client.TxnOption,
 			) error {
 				sqlproc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, cnUUID, nil, accountID, resolveVariableFunc))
 				return f(sqlproc, cbdata)
@@ -593,6 +595,7 @@ func TestIndexConsumerWorkerErrorCancelsBlockedNext(t *testing.T) {
 		resolveVariableFunc func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error),
 		cbdata any,
 		f func(sqlproc *sqlexec.SqlProcess, data any) error,
+		_ ...client.TxnOption,
 	) error {
 		sqlproc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, cnUUID, nil, accountID, resolveVariableFunc))
 		return f(sqlproc, cbdata)
@@ -1010,6 +1013,7 @@ func TestIndexConsumerTailProducerErrorRollsBackPartialSQL(t *testing.T) {
 		resolveVariableFunc func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error),
 		cbdata any,
 		f func(sqlproc *sqlexec.SqlProcess, data any) error,
+		_ ...client.TxnOption,
 	) error {
 		sqlproc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, cnUUID, nil, accountID, resolveVariableFunc))
 		callbackErr = f(sqlproc, cbdata)

@@ -535,6 +535,7 @@ func (c *Compile) dropDatabaseRelations(
 	}()
 
 	s := &Scope{}
+	var retiredBranchOrigins []uint64
 	for _, table := range tables {
 		if table == nil || table.Table == "" || table.TableDef == nil ||
 			table.IsView || table.TableDef.ViewSql != nil ||
@@ -560,6 +561,7 @@ func (c *Compile) dropDatabaseRelations(
 			nil,
 			nil,
 			nil,
+			&retiredBranchOrigins,
 			true,
 		); err != nil {
 			return err
@@ -572,7 +574,7 @@ func (c *Compile) dropDatabaseRelations(
 			}
 		}
 	}
-	return nil
+	return c.reclaimDroppedBranchOrigins(retiredBranchOrigins)
 }
 
 func logAndSkipMissingRelationByNameForDropDatabase(c *Compile, dbName, rel, msg string, err error) bool {
@@ -934,6 +936,20 @@ func alterTableAddsForeignKey(actions []*plan.AlterTable_Action) bool {
 	return false
 }
 
+func alterTableReindexMergeIndex(actions []*plan.AlterTable_Action, indexName string) bool {
+	for _, action := range actions {
+		if action == nil {
+			continue
+		}
+		if reindex := action.GetAlterReindex(); reindex != nil &&
+			reindex.Merge &&
+			plan2.IndexNamesEqual(reindex.IndexName, indexName) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 	cleanup := newAlterAutoIncrementResetCleanup(c)
 	defer cleanup.finish(&err)
@@ -1076,7 +1092,21 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		return err
 	}
 
-	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
+	pessimistic := c.proc.GetTxnOperator().Txn().IsPessimistic()
+	if !pessimistic {
+		// The frontend already selects pessimistic mode for ALTER TABLE.
+		// Internal SQL must also lock the ignored table before publishing a
+		// new bound. Scheduled compaction leaves MAX_BAD_RECORDS untouched.
+		for _, idx := range qry.TableDef.Indexes {
+			if idx.TableExist && idx.IndexAlgoTableType == catalog.IndexIgnored_TblType &&
+				alterTableReindexMergeIndex(qry.Actions, idx.IndexName) {
+				if _, changesLimit := reindexSpecifiedParams(c.stmt, idx.IndexName)[catalog.IndexAlgoParamMaxBadRecords]; changesLimit {
+					return moerr.NewNotSupported(c.proc.Ctx, "ALTER REINDEX MERGE with MAX_BAD_RECORDS requires a pessimistic transaction")
+				}
+			}
+		}
+	}
+	if pessimistic {
 		var retryErr error
 		// 0. lock origin database metadata in catalog
 		if err = lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
@@ -1120,7 +1150,16 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		if qry.TableDef.Indexes != nil {
 			for _, indexdef := range qry.TableDef.Indexes {
 				if indexdef.TableExist {
-					if err = lockIndexTableForAlter(
+					// ALTER REINDEX MERGE validates existing ignored rows against the
+					// updated MAX_BAD_RECORDS bound without rebuilding from source.
+					// Advance an RC snapshot past any commit on the ignored table
+					// before CheckIgnoredRowLimit counts it (and reject stale SI).
+					lockIdx := lockIndexTable
+					if indexdef.IndexAlgoTableType == catalog.IndexIgnored_TblType &&
+						alterTableReindexMergeIndex(qry.Actions, indexdef.IndexName) {
+						lockIdx = lockIndexTableForSnapshotRefresh
+					}
+					if err = lockIndexTableForAlterWithLock(
 						c.proc.Ctx,
 						dbSource,
 						c.e,
@@ -1129,6 +1168,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 						qry.TableDef.TblId,
 						indexdef,
 						retryErr != nil,
+						lockIdx,
 					); err != nil {
 						if !moerr.IsMoErrCode(err, moerr.ErrParseError) &&
 							!moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) &&
@@ -4959,18 +4999,25 @@ func (s *Scope) dropTable(c *Compile) (retErr error) {
 			return nil
 		}
 	}
+	var retiredBranchOrigins []uint64
+	var originRetirement *[]uint64
+	// Internal COPY/TRUNCATE drops use ignorePublish and keep the logical ID.
+	// A DROP DATABASE owns its own collection of retired logical IDs.
+	if !c.ignorePublish {
+		originRetirement = &retiredBranchOrigins
+	}
 	for _, entry := range tables {
 		if entry == nil {
 			continue
 		}
 		if err := s.dropTableSingleResolved(
 			c, plan2.DeepCopyDropTable(entry), &lifecycleAdmitted,
-			lifecycleAdmitted, nil, nil, admitPersistent, temporaryRetire, reclaimPersistent, false,
+			lifecycleAdmitted, nil, nil, admitPersistent, temporaryRetire, reclaimPersistent, originRetirement, false,
 		); err != nil {
 			return err
 		}
 	}
-	return nil
+	return c.reclaimDroppedBranchOrigins(retiredBranchOrigins)
 }
 
 func (s *Scope) dropTableSingleResolved(
@@ -4983,6 +5030,7 @@ func (s *Scope) dropTableSingleResolved(
 	admitPersistent func() error,
 	temporaryRetire *temporaryDropRetireStage,
 	reclaimPersistent func(uint64) error,
+	retiredBranchOrigins *[]uint64,
 	// The database caller deletes all of its index catalog rows in this same
 	// transaction after retiring the relations.
 	databaseOwnsIndexCatalogCleanup bool,
@@ -5316,6 +5364,10 @@ func (s *Scope) dropTableSingleResolved(
 
 	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
+	}
+	if retiredBranchOrigins != nil && !isTemp && !isView && !needSkipDbs[dbName] &&
+		!droppedTableDef.GetIsTemporary() && droppedTableDef.GetTableType() != catalog.SystemTemporaryTable {
+		*retiredBranchOrigins = append(*retiredBranchOrigins, droppedObjectID)
 	}
 	if !isTemp && !needSkipDbs[dbName] {
 		if err = c.deleteRolePrivilegesForDroppedRelation(droppedObjectID); err != nil {
@@ -5669,6 +5721,18 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	return nil
 }
 
+// RestoreCloneReceipt identifies the source generation bound by the clone plan.
+type RestoreCloneReceipt struct {
+	SourcePhysicalID uint64
+	SourceLogicalID  uint64
+}
+
+type restoreCloneReceiptKey struct{}
+
+func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) context.Context {
+	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
+}
+
 func (s *Scope) TableClone(c *Compile) error {
 	var (
 		err     error
@@ -5709,7 +5773,15 @@ func (s *Scope) TableClone(c *Compile) error {
 	}
 
 	defer gotrace.StartRegion(c.proc.Ctx, "clone restore data").End()
-	return s.RestoreTable(c, clonePlan)
+	if err := s.RestoreTable(c, clonePlan); err != nil {
+		return err
+	}
+	if receipt, ok := c.proc.Ctx.Value(restoreCloneReceiptKey{}).(*RestoreCloneReceipt); ok {
+		source := clonePlan.GetSrcTableDef()
+		receipt.SourcePhysicalID = source.GetTblId()
+		receipt.SourceLogicalID = plan2.SnapshotTableID(source)
+	}
+	return nil
 }
 
 // RestoreTable is the clone/restore-path twin of cloneUnaffectedIndexes
@@ -6647,6 +6719,14 @@ var lockIndexTable = func(ctx context.Context, dbSource engine.Database, eng eng
 	return doLockTable(eng, proc, rel, defChanged)
 }
 
+var lockIndexTableForSnapshotRefresh = func(ctx context.Context, dbSource engine.Database, eng engine.Engine, proc *process.Process, tableName string, defChanged bool) error {
+	rel, err := dbSource.Relation(ctx, tableName, nil)
+	if err != nil {
+		return err
+	}
+	return doLockTableForSnapshotRefresh(ctx, eng, proc, rel, defChanged)
+}
+
 func lockIndexTableForAlter(
 	ctx context.Context,
 	dbSource engine.Database,
@@ -6657,10 +6737,34 @@ func lockIndexTableForAlter(
 	plannedIndex *plan.IndexDef,
 	parentDefinitionChanged bool,
 ) error {
+	return lockIndexTableForAlterWithLock(
+		ctx,
+		dbSource,
+		eng,
+		proc,
+		parentTableName,
+		plannedParentTableID,
+		plannedIndex,
+		parentDefinitionChanged,
+		lockIndexTable,
+	)
+}
+
+func lockIndexTableForAlterWithLock(
+	ctx context.Context,
+	dbSource engine.Database,
+	eng engine.Engine,
+	proc *process.Process,
+	parentTableName string,
+	plannedParentTableID uint64,
+	plannedIndex *plan.IndexDef,
+	parentDefinitionChanged bool,
+	lockFn func(context.Context, engine.Database, engine.Engine, *process.Process, string, bool) error,
+) error {
 	if plannedIndex == nil {
 		return moerr.NewInternalError(ctx, "nil index definition while locking ALTER TABLE index")
 	}
-	err := lockIndexTable(ctx, dbSource, eng, proc, plannedIndex.IndexTableName, true)
+	err := lockFn(ctx, dbSource, eng, proc, plannedIndex.IndexTableName, true)
 	if err == nil || !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 		return err
 	}

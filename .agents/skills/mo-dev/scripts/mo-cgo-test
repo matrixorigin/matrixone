@@ -374,14 +374,15 @@ if [ -n "$cuda_fatbin" ]; then
     export MO_CUDA_FATBIN_PATH="$cuda_fatbin"
 fi
 
-# cgo/lib.go owns libmo's native dependency declaration. Query that metadata
+# pkg/vectorindex/usearchex (libmo's only Go caller) owns libmo's native
+# dependency declaration. Query that metadata
 # instead of duplicating a library list here; newly added CPU dependencies then
 # flow into this wrapper automatically. The repository-path check above makes
 # the space-delimited result safe to append to extldflags.
 cgo_link_flags=$(go -C "$repo_root" list -mod=readonly \
-    -f '{{join .CgoLDFLAGS " "}}' ./cgo)
+    -f '{{join .CgoLDFLAGS " "}}' ./pkg/vectorindex/usearchex)
 if [ -z "$cgo_link_flags" ]; then
-    echo "MatrixOne's cgo package declared no native link flags" >&2
+    echo "pkg/vectorindex/usearchex declared no native link flags" >&2
     exit 1
 fi
 
@@ -396,7 +397,7 @@ fi
 # absolute rpaths; package-relative rpaths belong to distributable binaries.
 #
 # The wrapper injects libmo even when the requested package does not import
-# cgo/lib.go, so it must also close libmo's dependency graph. Keep the queried
+# pkg/vectorindex/usearchex, so it must also close libmo's dependency graph. Keep the queried
 # flags after -lmo: archive resolution is order-sensitive on common linkers.
 external_flags="$platform_link_flags${cuda_ldflags:+ $cuda_ldflags} -L$artifact_cgo_dir -lmo -L$lib_dir $cgo_link_flags -Wl,-rpath,$artifact_cgo_dir -Wl,-rpath,$lib_dir${cuda_rpaths:+ $cuda_rpaths}$sirius_link_flags"
 ldflags="${sirius_extld}-extldflags '$external_flags'"

@@ -2907,6 +2907,27 @@ func TestTableDumpReleasedCompositeShowDeclaration(t *testing.T) {
 	require.NotNil(t, changed)
 	defer changed.Free()
 	require.False(t, tableDumpMatchesReleasedCompositeShow(t.Context(), target, changed))
+	t.Run("historical temporal default", func(t *testing.T) {
+		withDefault := proto.Clone(target).(*plan.TableDef)
+		typ := plan.Type{Id: int32(types.T_timestamp), Width: 3, Scale: 3}
+		precision := &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 6}}},
+		}
+		source, err := sqlplan.BindFuncExprImplByPlanExpr(t.Context(), "current_timestamp", []*plan.Expr{precision})
+		require.NoError(t, err)
+		bound, err := sqlplan.MakePlan2AssignmentCastExpr(t.Context(), source, typ)
+		require.NoError(t, err)
+		withDefault.Cols = append(withDefault.Cols, &plan.ColDef{
+			Name: "v", Typ: typ,
+			Default: &plan.Default{OriginString: "CURRENT_TIMESTAMP(6)", Expr: bound},
+		})
+		oldShow := strings.Replace(show, "  PRIMARY KEY", "  `v` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n  PRIMARY KEY", 1)
+		oldDDL := parseTableDumpCreateDeclaration(t.Context(), oldShow, "")
+		require.NotNil(t, oldDDL)
+		defer oldDDL.Free()
+		require.True(t, tableDumpMatchesReleasedCompositeShow(t.Context(), withDefault, oldDDL))
+	})
 	_, _, err = tableDumpRestoredExpressionsWithCheckAliases(target, payload, digest, nil, false)
 	require.ErrorContains(t, err, "column does not match")
 	column := sqlplan.FindColumn(target.Cols, "b")

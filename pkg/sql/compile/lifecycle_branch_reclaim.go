@@ -257,6 +257,55 @@ func (c *Compile) runExactBranchMutationRC(sql string) error {
 	return c.runSqlWithSystemTenant(sql)
 }
 
+// reclaimDroppedBranchOrigins runs once per DROP statement in its transaction.
+// Probe the origin catalog by logical ID so ordinary tables incur no mutation.
+func (c *Compile) reclaimDroppedBranchOrigins(retired []uint64) error {
+	if len(retired) == 0 {
+		return nil
+	}
+	slices.Sort(retired)
+	retired = slices.Compact(retired)
+	batchSize := 256
+	if c.isLifecycleRC() {
+		batchSize = min(batchSize, max(1, int(c.proc.GetLockService().GetConfig().MaxLockRowCount)))
+	}
+	for start := 0; start < len(retired); start += batchSize {
+		ids := retired[start:min(start+batchSize, len(retired))]
+		query := fmt.Sprintf("select logical_id from mo_catalog.%s where logical_id in (%s)",
+			catalog.MO_BRANCH_ORIGIN, branchReclaimIDList(ids))
+		res, err := c.runSqlWithResultAndOptions(query, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
+		if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			// The catalog can be absent before the cluster upgrade.
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var present []uint64
+		res.ReadRows(func(n int, cols []*vector.Vector) bool {
+			if n > 0 {
+				present = append(present, vector.MustFixedColWithTypeCheck[uint64](cols[0])...)
+			}
+			return true
+		})
+		res.Close()
+		if len(present) == 0 {
+			continue
+		}
+		sql := fmt.Sprintf("delete from mo_catalog.%s where logical_id in (%s)",
+			catalog.MO_BRANCH_ORIGIN, branchReclaimIDList(present))
+		if c.isLifecycleRC() {
+			err = c.runExactBranchMutationRC(sql)
+		} else {
+			err = c.runSqlWithSystemTenant(sql)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func branchReclaimIDList(ids []uint64) string {
 	var b strings.Builder
 	for i, id := range ids {
