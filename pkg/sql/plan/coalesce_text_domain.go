@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // MySQL types COALESCE(txt, bin) as binary, yet the value it returns keeps the
@@ -140,18 +141,25 @@ func reachMixedDomainCoalesce(expr *Expr) *Expr {
 // returns: the first argument of a forwarding function, or the value of
 // NULLIF, which the binder spells case when a = b then null else a end.
 func forwardedArgument(expr *Expr) *Expr {
+	if index := forwardedArgumentIndex(expr); index >= 0 {
+		return expr.GetF().Args[index]
+	}
+	return nil
+}
+
+func forwardedArgumentIndex(expr *Expr) int {
 	name := funcName(expr)
 	args := expr.GetF().GetArgs()
 	if textDomainForwarders[name] && len(args) > 0 {
-		return args[0]
+		return 0
 	}
 	if name == "case" && len(args) == 3 && isNullLiteralExpr(stripImplicitCasts(args[1])) {
 		if cond := args[0]; funcName(cond) == "=" && len(cond.GetF().Args) == 2 &&
 			sameValueShape(cond.GetF().Args[0], args[2]) {
-			return args[2]
+			return 2
 		}
 	}
-	return nil
+	return -1
 }
 
 // sameValueShape compares two bindings of one SQL expression, ignoring binder
@@ -290,7 +298,7 @@ func (r *textDomainRewriter) distributeOverCoalesce(consumer, target *Expr) (*Ex
 		if !isStaticTextString(value) {
 			value = arg
 		}
-		branch, err := substituteAndRebind(r.ctx, consumer, target, value)
+		branch, err := substituteForwardedValue(r.ctx, consumer, target, value)
 		if err != nil {
 			return nil, err
 		}
@@ -323,7 +331,7 @@ func (r *textDomainRewriter) distributeOverCoalesce(consumer, target *Expr) (*Ex
 // case when xt is not null then consumer(..xt..) else consumer(..x..) end,
 // where xt is x restricted to rows whose selected value is text.
 func (r *textDomainRewriter) distributeOverTextColumn(consumer, column, text *Expr) (*Expr, error) {
-	branch, err := substituteAndRebind(r.ctx, consumer, column, text)
+	branch, err := substituteForwardedValue(r.ctx, consumer, column, text)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +387,7 @@ func (r *textDomainRewriter) textColumn(col *plan.ColRef, depth int) (*Expr, err
 		if err != nil {
 			return nil, err
 		}
-		if text, err = substituteAndRebind(r.ctx, definition, target, restricted); err != nil {
+		if text, err = substituteForwardedValue(r.ctx, definition, target, restricted); err != nil {
 			return nil, err
 		}
 		if !isStaticTextString(text) {
@@ -425,43 +433,42 @@ func textOnlyCoalesce(ctx context.Context, target *Expr) (*Expr, error) {
 	return BindFuncExprImplByPlanExpr(ctx, "case", caseArgs)
 }
 
-// substituteAndRebind replaces target with value inside expr and rebinds each
-// function on the path, so overloads are chosen for the substituted type.
-func substituteAndRebind(ctx context.Context, expr, target, value *Expr) (*Expr, error) {
-	if exprStructurallyEqual(expr, target) {
+// substituteForwardedValue rebinds only the path that supplied target. Other
+// operands, including NULLIF's comparison, retain their original binding.
+func substituteForwardedValue(ctx context.Context, expr, target, value *Expr) (*Expr, error) {
+	if expr == target {
 		return DeepCopyExpr(value), nil
 	}
-	fn := expr.GetF()
-	if fn == nil {
+	index := 0
+	if !textDomainConsumers[funcName(expr)] {
+		index = forwardedArgumentIndex(expr)
+	}
+	if index < 0 {
 		return DeepCopyExpr(expr), nil
 	}
-	changed := false
+	fn := expr.GetF()
+	input := fn.Args[index]
+	rewritten, err := substituteForwardedValue(ctx, input, target, value)
+	if err != nil {
+		return nil, err
+	}
+	functionID, _ := function.DecodeOverloadID(fn.Func.Obj)
+	if (functionID == function.UPPER || functionID == function.LOWER) && isStaticBinaryString(input) {
+		// Binary case conversion preserves bytes and NULLs. Keep that behavior
+		// while forwarding the selected branch's domain to the outer consumer.
+		return rewritten, nil
+	}
 	args := make([]*Expr, len(fn.Args))
 	for i, arg := range fn.Args {
-		rewritten, err := substituteAndRebind(ctx, arg, target, value)
-		if err != nil {
-			return nil, err
+		if i == index {
+			args[i] = rewritten
+		} else {
+			args[i] = DeepCopyExpr(arg)
 		}
-		args[i] = rewritten
-		changed = changed || !exprStructurallyEqual(rewritten, arg)
 	}
-	if !changed {
-		return DeepCopyExpr(expr), nil
-	}
-	if isBinderConversion(expr) {
-		// A binder conversion of the substituted operand is chosen again by
-		// rebinding its consumer for the operand's own type.
-		return args[0], nil
-	}
-	for i, arg := range args {
-		if !exprStructurallyEqual(arg, fn.Args[i]) {
-			continue
-		}
-		args[i] = fn.Args[i]
-		if source := stripImplicitCasts(arg); isNullLiteralExpr(source) {
-			// A typed NULL takes its type from the rebound function.
-			args[i] = source
-		}
+	if index == 2 {
+		// NULLIF's NULL arm takes its type from the rebound result arm.
+		args[1] = stripImplicitCasts(args[1])
 	}
 	return BindFuncExprImplByPlanExpr(ctx, fn.Func.ObjName, args)
 }

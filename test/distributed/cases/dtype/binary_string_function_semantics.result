@@ -18,6 +18,31 @@ select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binar
 1  ¦  E4  𝄀
 2  ¦  E4  𝄀
 3  ¦  null
+select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
+➤ id[4,32,0]  ¦  r[-1,16383,0]  ¦  s[-1,16383,0]  ¦  rev[-1,16383,0]  𝄀
+1  ¦  61  ¦  61  ¦  61E4B8AD  𝄀
+2  ¦  61  ¦  B8  ¦  61ADB8E4  𝄀
+3  ¦  null  ¦  null  ¦  null
+select id, hex(right(lower(coalesce(upper(txt), cast(bin as binary))), 1)) as r, hex(substring(lcase(coalesce(upper(txt), cast(bin as binary))), 2, 1)) as s, hex(reverse(to_lower(coalesce(upper(txt), cast(bin as binary))))) as rev from coalesce_left order by id;
+➤ id[4,32,0]  ¦  r[-1,16383,0]  ¦  s[-1,16383,0]  ¦  rev[-1,16383,0]  𝄀
+1  ¦  41  ¦  41  ¦  41E4B8AD  𝄀
+2  ¦  61  ¦  B8  ¦  61ADB8E4  𝄀
+3  ¦  null  ¦  null  ¦  null
+select id, hex(reverse(x)) as rev from (select id, upper(coalesce(txt, cast(bin as binary))) as x from coalesce_left) d order by id;
+➤ id[4,32,0]  ¦  rev[-1,16383,0]  𝄀
+1  ¦  61E4B8AD  𝄀
+2  ¦  61ADB8E4  𝄀
+3  ¦  null
+select id, hex(left(x, 1)) as h, hex(right(x, 1)) as r from (select id, lower(coalesce(upper(txt), cast(bin as binary))) as x from coalesce_left limit 3) d order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  ¦  r[12,2,0]  𝄀
+1  ¦  E4  ¦  41  𝄀
+2  ¦  E4  ¦  61  𝄀
+3  ¦  null  ¦  null
+select id, hex(left(coalesce(txt, cast(bin as binary)), if(hex(upper(coalesce(txt, cast(bin as binary)))) = 'E4B8AD61', 2, 0))) as h from coalesce_left order by id;
+➤ id[4,32,0]  ¦  h[-1,16383,0]  𝄀
+1  ¦  E4B8AD61  𝄀
+2  ¦  E4B8  𝄀
+3  ¦  null
 select length('你a'), char_length('你a'), length(X'e4bda061'), char_length(X'e4bda061'),
 ord('你a'), ord(X'e4bda061');
 ➤ length(你a)[-5,64,0]  ¦  char_length(你a)[-5,64,0]  ¦  length(0xe4bda061)[-5,64,0]  ¦  char_length(0xe4bda061)[-5,64,0]  ¦  ord(你a)[-5,64,0]  ¦  ord(0xe4bda061)[-5,64,0]  𝄀

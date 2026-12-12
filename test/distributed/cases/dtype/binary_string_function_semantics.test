@@ -17,6 +17,17 @@ select id, hex(left(coalesce(txt, cast(bin as binary)), 1)) as h, if(hex(left(co
 select id, hex(left(cast(coalesce(txt, cast(bin as binary)) as binary(4)), 1)) as h from coalesce_left order by id;
 select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) d order by id;
 
+-- Binary UPPER keeps its bytes while the outer consumers use the selected character domain.
+select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
+-- UPPER on a declared text value converts case. Binary LOWER and its aliases preserve it.
+select id, hex(right(lower(coalesce(upper(txt), cast(bin as binary))), 1)) as r, hex(substring(lcase(coalesce(upper(txt), cast(bin as binary))), 2, 1)) as s, hex(reverse(to_lower(coalesce(upper(txt), cast(bin as binary))))) as rev from coalesce_left order by id;
+-- A mergeable projection forwards the selected value's domain through UPPER.
+select id, hex(reverse(x)) as rev from (select id, upper(coalesce(txt, cast(bin as binary))) as x from coalesce_left) d order by id;
+-- A materialized projection exposes only the binary declaration.
+select id, hex(left(x, 1)) as h, hex(right(x, 1)) as r from (select id, lower(coalesce(upper(txt), cast(bin as binary))) as x from coalesce_left limit 3) d order by id;
+-- The length expression keeps its own binding even when it contains the same COALESCE.
+select id, hex(left(coalesce(txt, cast(bin as binary)), if(hex(upper(coalesce(txt, cast(bin as binary)))) = 'E4B8AD61', 2, 0))) as h from coalesce_left order by id;
+
 select length('你a'), char_length('你a'), length(X'e4bda061'), char_length(X'e4bda061'),
        ord('你a'), ord(X'e4bda061');
 select hex(left('你a', 1)), hex(left(X'e4bda061', 1)),
