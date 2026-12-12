@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -36,6 +37,59 @@ type blockList struct {
 
 func (b *blockList) DataCnt() int                          { return len(b.blocks) }
 func (b *blockList) GetBlockInfo(i int) objectio.BlockInfo { return b.blocks[i] }
+
+func TestOversizedEntriesUseDiskCache(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	diskPath := filepath.Join(dir, "disk-cache")
+	disk, index := toml.ByteSize(64<<20), toml.ByteSize(1<<20)
+	var counts perfcounter.CounterSet
+	fs, err := fileservice.NewS3FS(ctx, fileservice.ObjectStorageArguments{
+		Name: defines.SharedFileServiceName, Endpoint: "disk", Bucket: filepath.Join(dir, "bucket"),
+	}, fileservice.CacheConfig{
+		DiskPath: &diskPath, DiskCapacity: &disk, IndexFileDiskCapacity: &index,
+		IndexFileCacheEnabled: true,
+	}, []*perfcounter.CounterSet{&counts}, false, false)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.False(t, preferTableCache(nil, 1, 1))
+	require.False(t, preferTableCache(fs, 0, 1))
+	require.False(t, preferTableCache(fs, 2*int64(index), 2))
+	require.True(t, preferTableCache(fs, 2*int64(index)+1, 2))
+	require.True(t, preferTableCache(fs, int64(disk), 0))
+	require.False(t, preferTableCache(fs, int64(disk)+1, 1))
+
+	// Each object fits on its own, but cycling over the three evicts the next
+	// one from the dedicated cache. The second pass must need no more GETs.
+	const size = 512 << 10
+	names := []string{"first", "second", "third"}
+	for i, name := range names {
+		data := make([]byte, size)
+		data[size-1] = byte(i + 1)
+		require.NoError(t, fs.Write(ctx, fileservice.IOVector{FilePath: name, Policy: fileservice.SkipAllCache,
+			Entries: []fileservice.IOEntry{{Size: size, Data: data}}}))
+	}
+	policy := fileservice.Policy(fileservice.NarrowRead | fileservice.SkipMemoryCache)
+	if !preferTableCache(fs, int64(size*len(names)), 1) {
+		policy |= fileservice.IndexFileObject
+	}
+	read := func() {
+		t.Helper()
+		for i, name := range names {
+			v := &fileservice.IOVector{FilePath: name, Policy: policy,
+				Entries: []fileservice.IOEntry{{Offset: size - 1, Size: 1}}}
+			require.NoError(t, fs.Read(ctx, v))
+			require.Equal(t, []byte{byte(i + 1)}, v.Entries[0].Data)
+			v.Release()
+		}
+		fs.FlushCache(ctx)
+	}
+	read()
+	first := counts.FileService.S3.Get.Load()
+	require.Positive(t, first)
+	read()
+	require.Equal(t, first, counts.FileService.S3.Get.Load())
+}
 
 // The objects of a scan's blocks are opened from the index-file cache once each, the
 // in-memory block skipped. An object the cache does not hold is not waited for: the

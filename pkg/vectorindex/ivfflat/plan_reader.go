@@ -106,6 +106,7 @@ func NewPlanReader(proc *process.Process, spec *plan.IndexSearchScan, req search
 		r.executionStats = new(vectorindex.IvfExecutionDiagnostic)
 	}
 	r.scanner = &relationScanner{
+		useTableCache:  preferTableCache(proc.GetFileService(), opts.EstimatedEntryBytes, req.Identity.PartitionCount),
 		proc:           proc,
 		partitionCount: req.Identity.PartitionCount,
 		partitionIndex: req.Identity.PartitionIndex,
@@ -747,10 +748,11 @@ func (r *planReader) sortAndLimit(candidateLimit uint64) {
 // relationScanner executes typed hidden-table reads in the caller's current
 // transaction. It is the direct-engine replacement for sqlexec.RunSql.
 type relationScanner struct {
-	proc       *process.Process
-	generation *planSearchGeneration
-	accountID  *uint32
-	snapshot   *plan.Snapshot
+	useTableCache bool
+	proc          *process.Process
+	generation    *planSearchGeneration
+	accountID     *uint32
+	snapshot      *plan.Snapshot
 	// 只在本 reader 的执行代际内复用；Close 释放 scanner，不写入共享 Process。
 	snapshotTxn    client.TxnOperator
 	partitionCount int32
@@ -761,6 +763,15 @@ type relationScanner struct {
 }
 
 var _ sqlexec.RelationScanExecutor = (*relationScanner)(nil)
+
+// Entries are shuffled by object across CNs. This is a sizing hint only:
+// neither membership nor which objects belong to this CN depends on it.
+func preferTableCache(fs fileservice.FileService, total int64, partitions int32) bool {
+	if total <= 0 {
+		return false
+	}
+	return fileservice.PreferDiskForIndexObjects(fs, 1+(total-1)/int64(max(partitions, 1)))
+}
 
 // openRelation opens table of schema in the scan's transaction, with policy added to the
 // read policy of the scan's context.
@@ -810,7 +821,8 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 		return res, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", req.Schema, req.Table)
 	}
 	ctx = fileservice.WithPreloadGroup(ctx, tableDef.TblId)
-	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
+	useIndexCache := !s.useTableCache && tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries
+	if useIndexCache {
 		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|fileservice.IndexFileObject)
 	}
 	var statsStart time.Time
@@ -852,7 +864,7 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 	if relData != nil {
 		selectedBlocks = relData.DataCnt()
 	}
-	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries && relData != nil {
+	if useIndexCache && relData != nil {
 		defer releaseIndexObjects(holdIndexObjects(s.proc.GetFileService(), indexObjectNames(relData)))
 	}
 	readers, err := rel.BuildReaders(

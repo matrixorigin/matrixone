@@ -22,9 +22,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -175,6 +178,131 @@ func (c *scanWorkCompilerContext) StatsWithTableDef(obj *plan.ObjectRef, table *
 	require.Equal(c.t, c.snapshot, snapshot)
 	require.Equal(c.t, c.source.PubInfo, obj.PubInfo)
 	return c.stats, c.statsErr
+}
+
+func TestIvfEntryCacheHintRequiresObservedRows(t *testing.T) {
+	// A real 1,000-row table and the planner's fallback have the same TableCnt.
+	observed := &statsinfo.StatsInfo{TableName: "t_include_modes", TableCnt: 1000, BlockNumber: 1}
+	for _, tc := range []struct {
+		name   string
+		stats  *statsinfo.StatsInfo
+		cached *statsinfo.StatsInfo
+		err    error
+		want   int64
+	}{
+		{"missing", nil, nil, nil, 0},
+		{"failed refresh", nil, observed, errors.New("statistics unavailable"), 0},
+		{"evicted", observed, nil, nil, 0},
+		{"unpublished", observed, &statsinfo.StatsInfo{TableCnt: 1000}, nil, 0},
+		{"changed", observed, &statsinfo.StatsInfo{TableName: observed.TableName, TableCnt: 999}, nil, 0},
+		{"observed", observed, observed, nil, 1000 * 768 * 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _, scan, scanID, indexes := newIvfIncludeModeTestBuilder(t)
+			builder.skipStats = false
+			scan.TableDef.TblId, scan.ObjRef.Obj = 42, 42
+			scan.TableDef.Cols[1].Typ.Width = 768
+			cache := NewStatsCache()
+			if tc.cached != nil {
+				cache.Set(scan.TableDef.TblId, tc.cached)
+			}
+			builder.compCtx = &scanWorkCompilerContext{CompilerContext: builder.compCtx, t: t,
+				source: scan.ObjRef, table: scan.TableDef, stats: tc.stats, statsErr: tc.err, statsCache: cache}
+			scan.Stats = calcScanStats(scan, builder)
+			require.Equal(t, float64(1000), scan.Stats.TableCnt)
+			if tc.stats != nil {
+				// A selective query still shares the cache with probes of every list.
+				scan.Stats.Selectivity, scan.Stats.Outcnt = 0.01, 10
+			}
+			vc := newIvfIncludeModeVectorSortContext(scan, scanID, "post", 0)
+			_, err := builder.applyIndicesForSortUsingIvfflat(scanID, vc, indexes, nil, nil)
+			require.NoError(t, err)
+			search := findIvfTableFunctionNode(builder, vc.projNode.Children[0])
+			require.NotNil(t, search)
+			require.Equal(t, tc.want, testIvfScanOptions(t, search.IndexSearchScan).EstimatedEntryBytes)
+			if tc.want == 0 {
+				require.NotContains(t, string(search.IndexSearchScan.AlgoOptions), "estimated_entry_bytes")
+			}
+		})
+	}
+}
+
+func TestIndexOnlyIvfCacheHintOnPlanReuse(t *testing.T) {
+	path := t.TempDir()
+	disk, index := toml.ByteSize(4<<20), toml.ByteSize(1<<20)
+	fs, err := fileservice.NewS3FS(t.Context(), fileservice.ObjectStorageArguments{
+		Name: defines.SharedFileServiceName, Endpoint: "disk", Bucket: t.TempDir(),
+	}, fileservice.CacheConfig{
+		DiskPath: &path, DiskCapacity: &disk, IndexFileDiskCapacity: &index, IndexFileCacheEnabled: true,
+	}, nil, false, false)
+	require.NoError(t, err)
+	defer fs.Close(t.Context())
+
+	build := func(rows float64) (*plan.Plan, *scanWorkCompilerContext, int64) {
+		builder, _, scan, scanID, indexes := newIvfIncludeModeTestBuilder(t)
+		builder.skipStats = false
+		scan.TableDef.TblId, scan.ObjRef.Obj = 42, 42
+		scan.TableDef.Cols[1].Typ.Width = 768
+		ctx := &scanWorkCompilerContext{CompilerContext: builder.compCtx, t: t,
+			source: scan.ObjRef, table: scan.TableDef, statsCache: NewStatsCache()}
+		if rows > 0 {
+			ctx.stats = &statsinfo.StatsInfo{TableName: scan.TableDef.Name, TableCnt: rows, BlockNumber: 1}
+			ctx.statsCache.Set(42, ctx.stats)
+		}
+		builder.compCtx = ctx
+		scan.Stats = calcScanStats(scan, builder)
+		vc := newIvfIncludeModeVectorSortContext(scan, scanID, "post", 0)
+		_, err := builder.applyIndicesForSortUsingIvfflat(scanID, vc, indexes, nil, nil)
+		require.NoError(t, err)
+		search := findIvfTableFunctionNode(builder, vc.projNode.Children[0])
+		require.NotNil(t, search)
+		// Only the rewritten index scan survives in the reusable generation.
+		ctx.table = search.IndexSearchScan.SourceTableDef
+		q := &plan.Query{Nodes: []*plan.Node{search}, Steps: []int32{0}}
+		return &plan.Plan{Plan: &plan.Plan_Query{Query: q}}, ctx, testIvfScanOptions(t, search.IndexSearchScan).EstimatedEntryBytes
+	}
+	// 1,000 rows fit a 4 MiB ordinary cache but 1,500 do not, despite
+	// being below the general twofold cardinality drift threshold.
+	for _, tc := range []struct {
+		from, to         float64
+		rebuild, useDisk bool
+	}{
+		{1000, 1000, false, true},
+		{1000, 1500, true, false},
+		{1500, 1000, true, true},
+		{1000, 0, true, false},
+		{0, 1000, true, true},
+		{0, 0, false, false},
+	} {
+		p, ctx, before := build(tc.from)
+		_, fresh, after := build(tc.to)
+		ctx.stats, ctx.statsCache = fresh.stats, fresh.statsCache
+		changed, err := CachedPlanStatsChanged(p, ctx)
+		require.NoError(t, err)
+		require.Equal(t, tc.rebuild, changed, "source rows %v -> %v", tc.from, tc.to)
+		require.Equal(t, tc.useDisk, fileservice.PreferDiskForIndexObjects(fs, after))
+		require.Equal(t, before, testIvfScanOptions(t, p.GetQuery().Nodes[0].IndexSearchScan).EstimatedEntryBytes)
+	}
+
+	p, ctx, _ := build(1000)
+	ctx.statsErr = errors.New("refresh failed")
+	changed, err := CachedPlanStatsChanged(p, ctx)
+	require.NoError(t, err)
+	require.True(t, changed, "the old observation must not mask a failed refresh")
+
+	p, ctx, _ = build(0)
+	spec := p.GetQuery().Nodes[0].IndexSearchScan
+	_, fresh, _ := build(1000)
+	ctx.stats, ctx.statsCache = fresh.stats, fresh.statsCache
+	spec.ScanSnapshot = &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+	changed, err = CachedPlanStatsChanged(p, ctx)
+	require.NoError(t, err)
+	require.False(t, changed, "historical reads must not acquire a current hint")
+	spec.ScanSnapshot = nil
+	spec.Index.IndexAlgoParams = `{"quantization":"int8"}`
+	changed, err = CachedPlanStatsChanged(p, ctx)
+	require.NoError(t, err)
+	require.False(t, changed, "lossy entries never use the source width")
 }
 
 func TestIvfScanWorkLookupIdentityAndErrors(t *testing.T) {

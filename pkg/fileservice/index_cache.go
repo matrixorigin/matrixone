@@ -1629,6 +1629,18 @@ func (s *S3FS) cachesIndexObjects() bool {
 	return s.indexFileCache != nil && s.diskCache != nil
 }
 
+// PreferDiskForIndexObjects reports whether an estimated local working set
+// exceeds the dedicated whole-object cache but fits the ordinary disk cache.
+// Unknown sizes and configurations without both tiers keep their old policy.
+func PreferDiskForIndexObjects(fs FileService, size int64) bool {
+	if size <= 0 {
+		return false
+	}
+	s, err := Get[*S3FS](fs, defines.SharedFileServiceName)
+	return err == nil && s.cachesIndexObjects() &&
+		size > s.indexFileCache.disk.capacityFunc() && size <= s.diskCache.capacityFunc()
+}
+
 // indexObject reports whether policy marks a read of an object the index-file cache keeps.
 func (s *S3FS) indexObject(policy Policy) bool {
 	return policy.Any(IndexFileObject) && s.cachesIndexObjects()
