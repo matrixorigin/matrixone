@@ -1267,6 +1267,22 @@ func buildDefaultExprWithColumnsForceDomain(
 	}
 
 	if defaultFunc := planExpr.GetF(); defaultFunc != nil {
+		// The automatic DEFAULT clause requires the column's declared precision.
+		// Parenthesized expression defaults use ordinary assignment conversion.
+		if purpose == defaultExprForDDL && !isExpressionDefault &&
+			(typ.Id == int32(types.T_timestamp) || typ.Id == int32(types.T_datetime)) {
+			id, _ := function.DecodeOverloadID(defaultFunc.Func.Obj)
+			if id == function.CURRENT_TIMESTAMP || id == function.LOCALTIME {
+				var scale int32
+				knownScale := len(defaultFunc.Args) == 0
+				if len(defaultFunc.Args) == 1 {
+					scale, knownScale = temporalFunctionFSPFromPlanExpr(defaultFunc.Args[0])
+				}
+				if knownScale && scale != typ.Scale {
+					return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
+				}
+			}
+		}
 		if int(typ.Id) != int(types.T_uuid) && defaultFunc.Func.ObjName == "uuid" && !isExpressionDefault {
 			return nil, moerr.NewInvalidInputf(bindCtx, "invalid default value for column '%s'", colNameOrigin)
 		}
