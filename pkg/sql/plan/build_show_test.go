@@ -229,6 +229,31 @@ func TestShowKeysUsesMySQLIndexOrder(t *testing.T) {
 	}
 }
 
+func TestShowEventsResultColumns(t *testing.T) {
+	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+	want := []string{
+		"Db", "Name", "Definer", "Time zone", "Type", "Execute at", "Interval value",
+		"Interval field", "Starts", "Ends", "Status", "Originator",
+		"character_set_client", "collation_connection", "Database Collation",
+	}
+	for _, sql := range []string{"show events", "show events from tpch", "show events in tpch"} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+			cols := GetResultColumnsFromPlan(p)
+			names := make([]string, len(cols))
+			for i, col := range cols {
+				names[i] = col.Name
+			}
+			require.Equal(t, want, names)
+		})
+	}
+}
+
 func TestCoverage_buildShowFunctionStatus(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 
