@@ -1909,7 +1909,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		return err
 	}
 	if err = c.reconcileAlterCopyAutoIncrement(
-		dbName, qry.TableDef.TblId, sourceAutoCols, qry.CopyTableDef, newRel, cleanup,
+		dbName, qry.TableDef, sourceAutoCols, qry.CopyTableDef, newRel, cleanup,
 	); err != nil {
 		return err
 	}
@@ -2224,7 +2224,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 // a reused name.
 func (c *Compile) reconcileAlterCopyAutoIncrement(
 	dbName string,
-	srcTableID uint64,
+	source *plan.TableDef,
 	sourceNames map[int32]string,
 	copyDef *plan.TableDef,
 	newRel engine.Relation,
@@ -2244,11 +2244,12 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 		)
 	}
 
+	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
 	sourceOffsets := make(map[string]uint64)
 	if len(sourceNames) > 0 {
 		sql := fmt.Sprintf(
 			"select col_index, offset from mo_catalog.mo_increment_columns where table_id = %d",
-			srcTableID,
+			source.TblId,
 		)
 		result, err := c.runSqlWithResultAndOptions(
 			sql,
@@ -2266,7 +2267,8 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 				offsets := vector.MustFixedColWithTypeCheck[uint64](cols[1])
 				for i := 0; i < rows; i++ {
 					if name, ok := sourceNames[colIndexes[i]]; ok {
-						sourceOffsets[name] = offsets[i]
+						sourceOffsets[name] = incrservice.AlterCopyOffset(
+							svc, source.TblId, source.AutoIncrEpoch, colIndexes[i], offsets[i])
 					}
 				}
 				return true
@@ -2275,7 +2277,6 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 	}
 
 	tableID := newRel.GetTableID(c.proc.Ctx)
-	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
 	for _, col := range autoCols {
 		if err := c.proc.Ctx.Err(); err != nil {
 			return err

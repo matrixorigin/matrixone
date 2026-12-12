@@ -651,7 +651,7 @@ func TestReconcileAlterCopyAutoIncrementUsesStableIdentityAndSafeBounds(t *testi
 
 	cleanup := newAlterCopyAutoIncrementCleanup(c)
 	require.NoError(t, c.reconcileAlterCopyAutoIncrement(
-		"test", srcDef.TblId, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, cleanup,
+		"test", srcDef, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, cleanup,
 	))
 	require.Equal(t, []string{sourceOffsetSQL, reusedMaxSQL, renamedMaxSQL}, spyExec.executedSQLs)
 	require.Zero(t, resultMP.CurrNB(), "all internal SQL results must be closed")
@@ -677,7 +677,7 @@ func TestReconcileAlterCopyAutoIncrementRejectsLegacyTN(t *testing.T) {
 	}}}
 
 	err := c.reconcileAlterCopyAutoIncrement(
-		"test", 0, nil, copyDef,
+		"test", nil, nil, copyDef,
 		mock_frontend.NewMockRelation(ctrl),
 		newAlterCopyAutoIncrementCleanup(c),
 	)
@@ -704,7 +704,7 @@ func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t 
 		setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 		require.NoError(t, c.reconcileAlterCopyAutoIncrement(
-			"test", 0, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+			"test", nil, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 		))
 		require.Empty(t, spyExec.executedSQLs)
 	})
@@ -732,7 +732,7 @@ func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t 
 		setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 		err := c.reconcileAlterCopyAutoIncrement(
-			"test", srcDef.TblId, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+			"test", srcDef, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 		)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
 		require.Zero(t, resultMP.CurrNB(), "all internal SQL results must be closed")
@@ -772,7 +772,7 @@ func TestReconcileAlterCopyAutoIncrementStopsAfterCancellation(t *testing.T) {
 	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 	err := c.reconcileAlterCopyAutoIncrement(
-		"test", 0, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+		"test", nil, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 	)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, []string{firstMaxSQL}, spyExec.executedSQLs)
