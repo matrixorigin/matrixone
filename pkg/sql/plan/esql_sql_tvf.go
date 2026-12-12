@@ -99,10 +99,7 @@ func (builder *QueryBuilder) buildForeignTVF(tvfName, kind string, tbl *tree.Tab
 		noSchema = false
 	}
 	if noSchema {
-		cols = []*plan.ColDef{{
-			Name: "result",
-			Typ:  makeSimplePlan2Type(types.T_json),
-		}}
+		cols = foreignTVFDefaultColDefs()
 	}
 
 	// Runtime arguments the operator evaluates: the query (0) and, if present,
@@ -209,4 +206,8 @@ func isNullConstExpr(e *plan.Expr) bool {
 		return lit.Isnull
 	}
 	return false
+}
+
+func foreignTVFDefaultColDefs() []*plan.ColDef {
+	return []*plan.ColDef{{Name: "result", Typ: makeSimplePlan2Type(types.T_json)}}
 }

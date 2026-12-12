@@ -27,6 +27,7 @@ import (
 
 func TestTableDumpBindingModeFlagsAreIndependent(t *testing.T) {
 	flags := []tableDumpBindingMode{
+		tableDumpBindingLegacyJapaneseMonthAbbrev,
 		tableDumpBindingPreTemporalNullability,
 		tableDumpBindingPreUnixTimestampDatetime,
 		tableDumpBindingPreJSON,
@@ -41,13 +42,17 @@ func TestTableDumpBindingModeFlagsAreIndependent(t *testing.T) {
 		tableDumpBindingLegacyFloatFormatting,
 		tableDumpBindingFrozenFloatDefaults,
 		tableDumpBindingPreJSONFolding,
+		tableDumpBindingPrePowerNullResults,
+		tableDumpBindingPreUnixTimestampBounds,
+		tableDumpBindingLegacyClock,
+		tableDumpBindingPreEnumSetLabelDisplay,
 	}
 	var seen tableDumpBindingMode
 	for _, flag := range flags {
 		require.NotZero(t, flag)
 		require.Zero(t, flag&(flag-1), "an era flag must select one policy")
-		require.Zero(t, seen&flag, "independent decimal and float eras must not alias")
-		require.Zero(t, flag&0x3f, "era flags must not replace a base binding mode")
+		require.Zero(t, seen&flag, "independent binding eras must not alias")
+		require.Zero(t, flag&0x1f, "era flags must not replace a base binding mode")
 		seen |= flag
 	}
 }

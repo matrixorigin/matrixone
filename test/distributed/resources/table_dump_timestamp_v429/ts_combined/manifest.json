@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_clock",
+  "source_table": "ts_combined",
+  "create_sql": "create table ts_combined (id int primary key, mixed bigint default (ifnull(unix_timestamp('1969-12-31 23:59:59'), microsecond(current_timestamp))), epoch_value bigint default (unix_timestamp('1969-12-31 23:59:59')), clock_value int default (microsecond(current_timestamp)), seconds_value decimal(38,6) default (unix_timestamp(current_timestamp)))",
+  "schema_hash": "993d9f1c3d191148e745ea6599c365ab7c52a2b9e03e9630406aa23dce3c3e4d",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "ts_combined",
+      "schema_hash": "993d9f1c3d191148e745ea6599c365ab7c52a2b9e03e9630406aa23dce3c3e4d",
+      "objects": [
+        {
+          "name": "01a26aa5-a967-73ca-b2ab-4ffdf06facc0_00000",
+          "stats": "AaJqpalnc8qyq0/98G+swAAAMDFhMjZhYTUtYTk2Ny03M2NhLWIyYWItNGZmZGYwNmZhY2MwXzAwMDAwAU8CAADFAQAAHwgAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FlQEAAC7CwAAAg==",
+          "tombstone": false,
+          "size": 1108,
+          "sha256": "cc381503e8f94814b3912cbaa1c470a3bbb98d61efb52e4bd05c1918cefcb5cc",
+          "fixture_path": "objects/01a26aa5-a967-73ca-b2ab-4ffdf06facc0_00000"
+        }
+      ]
+    }
+  ]
+}

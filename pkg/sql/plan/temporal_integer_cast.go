@@ -69,6 +69,31 @@ func isTemporalIntegerPolicyCast(expr *Expr) bool {
 	return id == function.CAST && overload == function.TemporalCastIntegerOverload
 }
 
+func unwrapTemporalIntegerWidening(expr *Expr, selectorArm bool) *Expr {
+	for temporalIntegerSource(expr) {
+		cast := expr.GetF()
+		if cast == nil || cast.Func == nil || cast.Func.ObjName != "cast" ||
+			len(cast.Args) != 2 || cast.GetSyntaxExplicitCast() {
+			break
+		}
+		if _, overload := function.DecodeOverloadID(cast.Func.Obj); overload != 0 {
+			break
+		}
+		source := cast.Args[0]
+		// CASE/IF temporarily align DATE arms to the common DATETIME type.
+		// The integer consumer of the selector still uses that arm's DATE policy.
+		if selectorArm && types.T(source.Typ.Id) == types.T_date && types.T(expr.Typ.Id) == types.T_datetime {
+			return source
+		}
+		// Same-type precision widening preserves the underlying policy.
+		if source.Typ.Id != expr.Typ.Id || source.Typ.Scale > expr.Typ.Scale {
+			break
+		}
+		expr = source
+	}
+	return expr
+}
+
 // Lower integer evaluation at its value owner, before selection and subquery
 // materialization erase the distinction between storage values and expressions.
 // A selector forwards one branch's policy; a common-value producer owns its own
@@ -77,6 +102,7 @@ func appendTemporalIntegerCast(ctx context.Context, expr *Expr, target Type, bin
 	if (types.T(target.Id) != types.T_int64 && types.T(target.Id) != types.T_uint64) || !temporalIntegerSource(expr) {
 		return appendCastBeforeExprWithOverload(ctx, expr, target, 1)
 	}
+	expr = unwrapTemporalIntegerWidening(expr, false)
 	if node, subCtx, program := temporalIntegerScalarOutput(expr, binder); node != nil {
 		if len(node.ProjectList) > 0 && subCtx != nil && len(subCtx.results) > 0 {
 			// A final result projection above DISTINCT/SORT is a different owner
@@ -115,22 +141,14 @@ func appendTemporalIntegerCast(ctx context.Context, expr *Expr, target Type, bin
 	fn := expr.GetF()
 	if fn != nil && fn.Func != nil {
 		name := fn.Func.ObjName
-		if name == "cast" && len(fn.Args) == 2 && !isExplicitPreparedCast(expr) {
-			_, id := function.DecodeOverloadID(fn.Func.Obj)
-			source := fn.Args[0]
-			// Representation-only widening inserted by the conditional resolver does
-			// not own a new integer policy. Do not strip narrowing or zone conversions.
-			if id == 0 && source.Typ.Id == expr.Typ.Id && source.Typ.Scale <= expr.Typ.Scale {
-				return appendTemporalIntegerCast(ctx, source, target, binder)
-			}
-		}
 		if isExplicitPreparedCast(expr) || name == "coalesce" || name == "least" || name == "greatest" || expr.GetPreparedNumeric().GetIfnullCommonValue() {
 			return appendCastBeforeExprWithOverload(ctx, expr, target, function.TemporalCastIntegerOverload)
 		}
 		if name == "case" || name == "if" || name == "iff" {
 			args := append([]*Expr(nil), fn.Args...)
 			for _, i := range controlFlowValueIndexes(name, len(args)) {
-				converted, err := appendTemporalIntegerCast(ctx, args[i], target, binder)
+				source := unwrapTemporalIntegerWidening(args[i], true)
+				converted, err := appendTemporalIntegerCast(ctx, source, target, binder)
 				if err != nil {
 					return nil, err
 				}
