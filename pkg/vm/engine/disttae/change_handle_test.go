@@ -105,12 +105,22 @@ func TestPartitionChangesHandleSpillsReplayRangeAtCapacity(t *testing.T) {
 		{data: makeBufferedTestBatch(t, mp, 8), tombstone: makeBufferedTestBatch(t, mp, 3), hint: engine.ChangesHandle_Tail_wip},
 		{tombstone: makeBufferedTestBatch(t, mp, 9), hint: engine.ChangesHandle_Tail_done},
 	}
+	// Only one value is visible, but the second batch still owns a large
+	// backing allocation. It must spill the prefix, not just its logical row.
+	require.NoError(t, input[1].data.Vecs[0].PreExtend(8192, mp))
 	resources := newTestVisibleStateResources()
-	resources.reserveErr = moerr.NewMPoolCapacityNoCtxf("test visible-state buffer limit")
-	resources.failAt = 2
+	resources.limit = 16 * mpool.KB
+	require.Greater(t, int64(input[1].data.Allocated()), resources.limit)
+	var prefix, afterSpill int64
 	handle := &PartitionChangesHandle{
 		mp: mp, visibleResources: resources, snapshotReadPolicy: engine.SnapshotReadPolicyVisibleState,
 		currentChangeHandle: &stubChangesHandle{next: func(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+			switch len(input) {
+			case 2:
+				prefix = resources.reserved
+			case 1:
+				afterSpill = resources.reserved
+			}
 			if len(input) == 0 {
 				return nil, nil, engine.ChangesHandle_Tail_done, nil
 			}
@@ -144,6 +154,8 @@ func TestPartitionChangesHandleSpillsReplayRangeAtCapacity(t *testing.T) {
 		check(data, expected.data)
 		check(tombstone, expected.tombstone)
 	}
+	require.Positive(t, prefix)
+	require.Zero(t, afterSpill)
 	require.Zero(t, resources.reserved)
 	require.Equal(t, baseline, mp.CurrNB())
 }
