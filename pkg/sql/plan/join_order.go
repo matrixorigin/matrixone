@@ -730,7 +730,28 @@ func shouldChangeParent(self, currentParent, nextParent int32, vertices []*joinV
 		}
 	}
 	// self is the biggest node
-	return compareStats(nextParentStats, currentParentStats) < 0
+	return compareStatsValues(
+		selectivityAsParent(nextParent, currentParent, self, vertices), nextParentStats.Outcnt,
+		selectivityAsParent(currentParent, nextParent, self, vertices), currentParentStats.Outcnt) < 0
+}
+
+// selectivityAsParent returns how selective a parent is when it competes with
+// rival for a dimension. A UNION always reports 1, so a few keys would lose to
+// any lightly filtered fact table, whose rows would then all be joined before
+// the keys apply. Joined on a unique key, the UNION keeps at most one dimension
+// row for each of its own rows. A rival that is reduced by another dimension
+// keeps its priority.
+func selectivityAsParent(parent, rival, dimension int32, vertices []*joinVertex) float64 {
+	node := vertices[parent].node
+	if node.NodeType != plan.Node_UNION {
+		return node.Stats.Selectivity
+	}
+	for child := range vertices[rival].children {
+		if child != dimension && findSelectivityInChildren(child, vertices) {
+			return node.Stats.Selectivity
+		}
+	}
+	return min(node.Stats.Selectivity, safeSelectivityRatio(node.Stats.Outcnt, vertices[dimension].node.Stats.Outcnt))
 }
 
 // appendOrderedJoin transfers applicable predicates before appendNode computes
