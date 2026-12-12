@@ -1,0 +1,16 @@
+# Issue #34357. The generated INSERT must retain MINUTE as a keyword.
+DROP DATABASE IF EXISTS timestampadd_ctas_34357;
+CREATE DATABASE timestampadd_ctas_34357;
+USE timestampadd_ctas_34357;
+SET @timestampadd_ctas_tz = @@session.time_zone;
+SET time_zone = '+00:00';
+CREATE TABLE source (dt DATETIME(6), ts TIMESTAMP(6), offmin INT);
+INSERT INTO source VALUES ('2024-03-01 07:59:58.250001', '2024-03-01 07:59:58.250001', 480);
+CREATE TABLE target AS
+SELECT TIMESTAMPADD(MINUTE, -offmin, dt) AS utc, TIMESTAMPADD(MINUTE, -offmin, ts) AS ts_utc
+FROM source;
+SHOW CREATE TABLE target;
+SELECT utc, ts_utc FROM target;
+SET time_zone = @timestampadd_ctas_tz;
+USE mo_catalog;
+DROP DATABASE timestampadd_ctas_34357;

@@ -5081,6 +5081,37 @@ func TestCreateSQLTaskPreservesTimestampUnits(t *testing.T) {
 	require.Contains(t, formatted, "INTERVAL 1 hour")
 }
 
+func TestTimestampAddUnitRoundTrip(t *testing.T) {
+	for _, unit := range []string{"MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR"} {
+		t.Run(unit, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "select timestampadd("+unit+", -offmin, ts), 'marker' from p", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			prefix := "timestampadd(" + strings.ToLower(unit) + ","
+			require.Contains(t, tree.String(stmt, dialect.MYSQL), prefix)
+			for _, mode := range []struct {
+				name    string
+				option  tree.FmtCtxOption
+				literal string
+			}{
+				{"double_quotes", tree.WithQuoteString(true), `"marker"`},
+				{"single_quotes", tree.WithSingleQuoteString(), "'marker'"},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					formatted := tree.StringWithOpts(stmt, dialect.MYSQL, mode.option, tree.WithQuoteIdentifier())
+					require.Contains(t, formatted, prefix)
+					require.Contains(t, formatted, mode.literal)
+					reparsed, err := ParseOne(t.Context(), formatted, 1)
+					require.NoError(t, err, "%s", formatted)
+					defer reparsed.Free()
+					require.Equal(t, formatted, tree.StringWithOpts(reparsed, dialect.MYSQL, mode.option, tree.WithQuoteIdentifier()))
+				})
+			}
+		})
+	}
+}
+
 func TestCreateSQLTaskPreservesComplexTimestampUnits(t *testing.T) {
 	stmt, err := ParseOne(context.TODO(), `create task task_time_complex as begin
 insert into silver_fiix_offline_tracker
