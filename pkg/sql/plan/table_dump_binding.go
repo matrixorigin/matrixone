@@ -306,6 +306,7 @@ const (
 	tableDumpBindingLegacyClock               tableDumpBindingMode = 1 << 23
 	tableDumpBindingPreRadixMagnitude         tableDumpBindingMode = 1 << 26
 	tableDumpBindingReleasedRadixMetadata     tableDumpBindingMode = 1 << 27
+	tableDumpBindingLegacyTemporalSelector    tableDumpBindingMode = 1 << 28
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -563,6 +564,10 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	if mode&tableDumpBindingLegacyClock != 0 {
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
+	}
+	if mode&tableDumpBindingLegacyTemporalSelector != 0 {
+		bindCtx = context.WithValue(bindCtx, legacyTemporalSelectorIntegerBindingKey{}, true)
+		mode &^= tableDumpBindingLegacyTemporalSelector
 	}
 	if mode&tableDumpBindingReleasedRadixMetadata != 0 {
 		// Actual v4.2 radix casts predate the binary-literal provenance
@@ -1769,9 +1774,10 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		if supplied != nil {
 			want = sourceItems[i].expr
 		}
-		var previousRegistry, hasBoundLegacyClock, hasWholeSecondsUnix bool
+		var previousRegistry, hasBoundLegacyClock, hasWholeSecondsUnix, hasBoundLegacyTemporalSelector bool
 		_ = planpb.VisitExprTree(want, func(node *planpb.Expr) error {
 			hasBoundLegacyClock = hasBoundLegacyClock || legacyNoArgCurrentTimestamp(node) != nil
+			hasBoundLegacyTemporalSelector = hasBoundLegacyTemporalSelector || hasLegacyTemporalSelectorIntegerArm(node)
 			if fn := node.GetF(); fn != nil && fn.Func != nil && fn.RoutineCall == nil {
 				previousRegistry = previousRegistry || currentCatalogCallID(ctx.GetContext(), fn) != fn.Func.Obj
 				// Only a saved whole-second call on a fractional input can
@@ -2020,6 +2026,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						legacy := mode | tableDumpBindingPreRadixMagnitude
 						modes = append(modes, legacy, legacy|tableDumpBindingReleasedRadixMetadata)
 					}
+				}
+			}
+			if recovery == nil && hasBoundLegacyTemporalSelector {
+				// Bound archives can predate DATE policy propagation through
+				// selectors. Rebind the full SQL under that policy, including
+				// every applicable radix era, before accepting a supplied tree.
+				for _, mode := range modes {
+					modes = append(modes, mode|tableDumpBindingLegacyTemporalSelector)
 				}
 			}
 			if primaryMode != tableDumpBindingCurrent {
