@@ -70,8 +70,8 @@ update composite_child c join fk_source_b b on c.id+1=b.id set c.k=b.k;
 Cannot add or update a child row: a foreign key constraint fails
 select id,k,cast(t as char) as t_text from composite_child order by id;
 ➤ id[4,32,0]  ¦  k[4,32,0]  ¦  t_text[12,65535,0]  𝄀
-1  ¦  null  ¦  01:02:03.000
-11  ¦  null  ¦  01:02:03.000
+1  ¦  null  ¦  01:02:03.000  𝄀
+11  ¦  null  ¦  01:02:03.000  𝄀
 21  ¦  null  ¦  01:02:03.000
 create table existing_child(id int primary key, pid time(3));
 insert into existing_child values(1,'01:02:03');
