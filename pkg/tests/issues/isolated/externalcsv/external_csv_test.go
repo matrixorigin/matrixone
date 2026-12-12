@@ -33,15 +33,9 @@ import (
 )
 
 func TestExternalCSVSelect34397(t *testing.T) {
-	for _, n := range []int{1, 2} {
-		t.Run(fmt.Sprintf("%dCN", n), func(t *testing.T) {
-			testExternalCSVSelect(t, n)
-		})
-	}
-}
-
-func testExternalCSVSelect(t *testing.T, n int) {
-	c, err := embed.StartTestCluster(embed.WithDataPath(t.TempDir()), embed.WithCNCount(n),
+	// The invalid RSS sample replaces the throttler for every session on this
+	// CN. Keep it off the shared cluster and run all cases on one local CN.
+	c, err := embed.StartTestCluster(embed.WithDataPath(t.TempDir()), embed.WithCNCount(1),
 		embed.WithPreStart(func(s embed.ServiceOperator) {
 			if s.ServiceType() == metadata.ServiceType_CN {
 				s.Adjust(func(cfg *embed.ServiceConfig) {
@@ -73,6 +67,7 @@ func testExternalCSVSelect(t *testing.T, n int) {
 		require.NoError(t, err, q)
 	}
 	exec(t, "create database extscan_repro")
+	exec(t, "create table extscan_repro.dst (id int, v varchar(12))")
 	exec(t, "create stage csv34397 url="+sqlquote.String("file://"+dir+"/"))
 
 	// An unavailable physical sample prevents granting any import ticket.
@@ -151,6 +146,19 @@ func testExternalCSVSelect(t *testing.T, n int) {
 			got, err = read(q)
 			require.NoError(t, err)
 			require.ElementsMatch(t, want, got)
+
+			t.Run("write_admission", func(t *testing.T) {
+				// With no first row to sample, the planner uses its large estimate
+				// and selects the S3 writer. BEGIN makes admission fail without waiting.
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				tx, err := db.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				_, err = tx.ExecContext(ctx, "insert into extscan_repro.dst "+sel+"_empty")
+				require.ErrorContains(t, err, "import minimum working layout needs")
+				require.ErrorContains(t, err, "available 0")
+			})
 		})
 	}
 }
