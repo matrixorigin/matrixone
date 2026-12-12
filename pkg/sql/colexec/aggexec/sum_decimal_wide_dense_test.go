@@ -92,6 +92,9 @@ func wideDenseAggExec(t *testing.T, exec AggFuncExec) *aggExec {
 func requireWideDenseStateEqual(t *testing.T, actual, expected AggFuncExec) {
 	t.Helper()
 	a, e := wideDenseAggExec(t, actual), wideDenseAggExec(t, expected)
+	// Compare the sums, not how each executor stores them.
+	require.NoError(t, a.widenIfNarrow())
+	require.NoError(t, e.widenIfNarrow())
 	require.Equal(t, len(e.state), len(a.state))
 	for c := range e.state {
 		for v := range e.state[c].vecs {

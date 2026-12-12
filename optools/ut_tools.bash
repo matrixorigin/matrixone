@@ -119,19 +119,20 @@ function install_go_ut_analysis() {
 
 # Partition roots from the exact race binary. Keep each root indivisible so
 # subtests, fuzz seeds and internal stress loops retain their ordinary selection.
-# Callers own shard_patterns, shard_counts and test_count in their local scope.
+# Callers own shard_patterns, shard_counts and test_count in their local scope;
+# cost-lpt also returns profiled_count.
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
-    local inventory=$1 groups=$2 layout=$3 isolated_root=${4:-}
+    local inventory=$1 groups=$2 layout=$3 package=${4:-} profile=${5:-}
     local name escaped meta index=0 group width duplicates priority hint alternatives
-    local isolated=0
-    local -a names=() ranked_names=()
+    local cost
+    local -a names=() ranked_names=() costs=() ranked_costs=() group_costs=() group_unknown=()
 
     shard_patterns=()
     shard_counts=()
     test_count=0
     if ! [[ "${groups}" =~ ^[1-9][0-9]*$ ]] || (( groups > 64 )) ||
-        [[ "${layout}" != roundrobin && "${layout}" != contiguous && "${layout}" != cost-roundrobin ]] ||
+        [[ "${layout}" != roundrobin && "${layout}" != contiguous && "${layout}" != cost-roundrobin && "${layout}" != cost-lpt ]] ||
         [[ ! -r "${inventory}" ]]; then
         return 2
     fi
@@ -149,15 +150,6 @@ function partition_race_test_inventory() {
         echo "duplicate runnable test names: ${duplicates}" >&2
         return 2
     fi
-    for name in "${names[@]}"; do
-        if [[ -n "${isolated_root}" && "${name}" == "${isolated_root}" ]]; then isolated=1; fi
-    done
-    if (( isolated == 1 )); then
-        # Reserve one existing process generation for a measured long root.
-        # Never split its subtests or enlarge the caller's process/CPU budget.
-        (( groups > 1 )) && [[ "${layout}" == roundrobin ]] || return 2
-    fi
-
     if [[ "${layout}" == cost-roundrobin ]]; then
         # Coarse race-UT timings balance the existing SQL-integration processes.
         # Hints only place roots discovered from the binary; unknown roots remain.
@@ -180,18 +172,69 @@ function partition_race_test_inventory() {
         names=("${ranked_names[@]}")
     fi
 
+    if [[ "${layout}" == cost-lpt ]]; then
+        # Profile costs are positive milliseconds. An unprofiled root has
+        # cost zero and stays after measured roots in binary order. Read the
+        # profile once so a growing test inventory does not make this quadratic.
+        profiled_count=0
+        [[ -n "${package}" && -f "${profile}" && -r "${profile}" ]] || return 2
+        local ranked_rows
+        ranked_rows=$(
+            set -o pipefail
+            printf '%s\n' "${names[@]}" | LC_ALL=C awk -F '\t' -v package="${package}" '
+                FILENAME == "-" { roots[++count] = $0; wanted[$0] = 1; next }
+                $1 == package && ($2 in wanted) {
+                    if (NF != 3 || $3 !~ /^[1-9][0-9]*$/ || length($3) > 10 || ($2 in recorded)) {
+                        failed = 1
+                        exit 2
+                    }
+                    recorded[$2] = $3
+                }
+                END {
+                    if (failed) exit 2
+                    for (i = 1; i <= count; i++) {
+                        name = roots[i]
+                        printf "%s\t%d\t%s\n", (name in recorded) ? recorded[name] : "0", i-1, name
+                    }
+                }
+            ' - "${profile}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2n
+        ) || return 2
+        ranked_names=()
+        ranked_costs=()
+        while IFS=$'\t' read -r cost index name; do
+            ranked_names+=("${name}")
+            ranked_costs+=("${cost}")
+            if [[ "${cost}" != 0 ]]; then profiled_count=$((profiled_count + 1)); fi
+        done <<< "${ranked_rows}"
+        (( ${#ranked_names[@]} == ${#names[@]} )) || return 2
+        names=("${ranked_names[@]}")
+        costs=("${ranked_costs[@]}")
+        index=0
+    fi
+
     width=$(( (${#names[@]} + groups - 1) / groups ))
     for (( group=0; group<groups; group++ )); do
         shard_patterns[group]=''
         shard_counts[group]=0
+        group_costs[group]=0
+        group_unknown[group]=0
     done
     for name in "${names[@]}"; do
-        if (( isolated == 1 )); then
-            if [[ "${name}" == "${isolated_root}" ]]; then
-                group=0
-            else
-                group=$(( 1 + index % (groups - 1) ))
-            fi
+        if [[ "${layout}" == cost-lpt ]]; then
+            group=0
+            for (( priority=group+1; priority<groups; priority++ )); do
+                if (( costs[index] == 0 )); then
+                    # A partial profile says nothing about the cost of new
+                    # roots. Spread them first by count so an old profile
+                    # cannot funnel all new tests into one slow batch.
+                    if (( group_unknown[priority] < group_unknown[group] ||
+                          (group_unknown[priority] == group_unknown[group] && group_costs[priority] < group_costs[group]) )); then
+                        group=${priority}
+                    fi
+                elif (( group_costs[priority] < group_costs[group] )); then
+                    group=${priority}
+                fi
+            done
         else
             group=$(( index % groups ))
         fi
@@ -204,18 +247,38 @@ function partition_race_test_inventory() {
         if (( shard_counts[group] > 0 )); then shard_patterns[group]+=$'\n'; fi
         shard_patterns[group]+="${escaped}"
         shard_counts[group]=$(( shard_counts[group] + 1 ))
-        if (( isolated == 0 )) || [[ "${name}" != "${isolated_root}" ]]; then
-            index=$((index + 1))
+        if [[ "${layout}" == cost-lpt ]]; then
+            group_costs[group]=$(( group_costs[group] + costs[index] ))
+            if (( costs[index] == 0 )); then
+                group_unknown[group]=$(( group_unknown[group] + 1 ))
+            fi
         fi
+        index=$((index + 1))
     done
     for (( group=0; group<groups; group++ )); do
-        # Go's regexp compiler factors adjacent common prefixes. Sort within
-        # the assigned shard so large planner filters match subtests cheaply.
+        # Factor the leading word of sorted literal roots. Large packages
+        # approach Linux's per-argument limit even with multiple shards.
+        # Stream the join rather than repeatedly rewriting a growing pattern.
         alternatives=${shard_patterns[group]}
         if (( shard_counts[group] > 1 )); then
-            alternatives=$(LC_ALL=C sort <<< "${alternatives}") || return 2
+            local sorted
+            sorted=$(LC_ALL=C sort <<< "${alternatives}") || return 2
+            alternatives=$(LC_ALL=C awk '
+                {
+                    match($0, /^(Test|Example|Fuzz)[A-Z]?[a-z]*/)
+                    prefix = substr($0, 1, RLENGTH)
+                    if (prefix != previous) {
+                        printf "%s%s(", (NR == 1 ? "" : ")|"), prefix
+                        previous = prefix
+                    } else {
+                        printf "|"
+                    }
+                    printf "%s", substr($0, RLENGTH+1)
+                }
+                END { if (NR) printf ")" }
+            ' <<< "${sorted}") || alternatives=$(paste -sd '|' - <<< "${sorted}") || return 2
         fi
-        shard_patterns[group]="^(${alternatives//$'\n'/|})$"
+        shard_patterns[group]="^(${alternatives})$"
     done
     test_count=${#names[@]}
 }

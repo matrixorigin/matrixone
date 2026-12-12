@@ -77,7 +77,7 @@ func (dm *Int64DirectMap) Size() int64 {
 func (dm *Int64DirectMap) Free() {
 	for i, page := range dm.pages {
 		if page != nil {
-			freeHashTableCellSlice(dm.mp, page[:])
+			freeHashTableCellSlice(dm.mp, page[:], false)
 			dm.pages[i] = nil
 		}
 	}
@@ -241,10 +241,10 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 	}
 	for i, page := range missing[:missingCnt] {
 		cells, err := makeHashTableCellSlice[uint32](
-			directPageSlots, dm.mp, dm.account, dm.cellSite())
+			directPageSlots, dm.mp, dm.account, dm.cellSite(), false)
 		if err != nil {
 			for _, done := range missing[:i] {
-				freeHashTableCellSlice(dm.mp, pages[done-newBase][:])
+				freeHashTableCellSlice(dm.mp, pages[done-newBase][:], false)
 				pages[done-newBase] = nil
 			}
 			if len(pages) != len(dm.pages) || newBase != dm.basePage {

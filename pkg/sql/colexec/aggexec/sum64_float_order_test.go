@@ -100,6 +100,7 @@ func TestGroupSumAddsFloatsPerFill(t *testing.T) {
 				for _, mode := range []string{"plain", "nulls", "sparse", "constant"} {
 					name := fmt.Sprintf("%s/groups=%d/%s/%s", arg.typ.String(), groups, order, mode)
 					t.Run(name, func(t *testing.T) {
+						t.Parallel()
 						mp := mpool.MustNewZero()
 						// Two batches cover cross-batch fills; large group counts still
 						// exercise multiple state chunks and every chunk size.
@@ -266,16 +267,150 @@ func TestGroupSumDoubleCancellation(t *testing.T) {
 	}
 }
 
+// Compare small live-group tables with the original full table, including
+// fill boundaries, unmatched rows, and bit patterns of non-finite results.
+func TestGroupSumFloatSmallTables(t *testing.T) {
+	for _, arg := range []struct {
+		name  string
+		typ   types.Type
+		value func(int) any
+	}{
+		{"float32", types.T_float32.ToType(), func(row int) any {
+			return []float32{0, float32(math.Copysign(0, -1)), -1.25, 2.5,
+				math.MaxFloat32, -math.MaxFloat32, float32(math.Inf(1)), float32(math.Inf(-1)),
+				math.Float32frombits(0x7fc01234), math.Float32frombits(0x7f801234)}[row%10]
+		}},
+		{"float64", types.T_float64.ToType(), func(row int) any {
+			return []float64{math.Copysign(0, -1), math.SmallestNonzeroFloat64, -1.25, 2.5,
+				1e308, -1e308, math.Inf(1), math.Inf(-1),
+				math.Float64frombits(0x7ff8000000001234), math.Float64frombits(0x7ff0000000001234)}[row%10]
+		}},
+	} {
+		for _, groupCount := range []int{1, 2, 16, 17, 64, 65} {
+			for _, mode := range []string{"plain", "nulls", "all-null", "constant", "const-null", "dict"} {
+				t.Run(fmt.Sprintf("%s/groups=%d/%s", arg.name, groupCount, mode), func(t *testing.T) {
+					mp := mpool.MustNewZero()
+					defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
+					inputMode := mode
+					if mode == "dict" {
+						inputMode = "nulls"
+					}
+					b := sumInput(t, mp, arg.typ, arg.value, groupCount, 2*hashmap.UnitLimit+19, "random", inputMode)[0]
+					defer b.vec.Free(mp)
+					gotVec, oldVec := b.vec, b.vec
+					if mode == "dict" {
+						gotVec, oldVec = vector.NewVec(arg.typ, mp), vector.NewVec(arg.typ, mp)
+						defer gotVec.Free(mp)
+						defer oldVec.Free(mp)
+						ok, err := vector.EncodeDict(gotVec, b.vec, mp)
+						require.NoError(t, err)
+						require.True(t, ok)
+						ok, err = vector.EncodeDict(oldVec, b.vec, mp)
+						require.NoError(t, err)
+						require.True(t, ok)
+					}
+					got, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
+					require.NoError(t, err)
+					defer got.Free()
+					old, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
+					require.NoError(t, err)
+					defer old.Free()
+					require.NoError(t, got.GroupGrow(groupCount))
+					require.NoError(t, old.GroupGrow(groupCount))
+					for _, span := range [][2]int{{0, 7}, {7, len(b.groups)}} {
+						groups := b.groups[span[0]:span[1]]
+						require.NoError(t, got.BatchFill(span[0], groups, []*vector.Vector{gotVec}))
+						if oldVec.IsConstNull() {
+							continue
+						}
+						for start := 0; start < len(groups); start += hashmap.UnitLimit {
+							end := min(start+hashmap.UnitLimit, len(groups))
+							var table [hashmap.UnitLimit]floatFillGroup
+							switch exec := old.(type) {
+							case *sum64Exec[float32, float64]:
+								exec.floatFill(span[0]+start, groups[start:end], oldVec, table[:0])
+							case *sum64Exec[float64, float64]:
+								exec.floatFill(span[0]+start, groups[start:end], oldVec, table[:0])
+							default:
+								t.Fatal("unexpected SUM executor")
+							}
+						}
+					}
+					gotOut, err := got.Flush()
+					require.NoError(t, err)
+					defer gotOut[0].Free(mp)
+					oldOut, err := old.Flush()
+					require.NoError(t, err)
+					defer oldOut[0].Free(mp)
+					require.Equal(t, groupCount, gotOut[0].Length())
+					for row := range groupCount {
+						require.Equal(t, oldOut[0].IsNull(uint64(row)), gotOut[0].IsNull(uint64(row)), "row %d", row)
+						if !oldOut[0].IsNull(uint64(row)) {
+							require.Equal(t,
+								math.Float64bits(vector.GetFixedAtNoTypeCheck[float64](oldOut[0], row)),
+								math.Float64bits(vector.GetFixedAtNoTypeCheck[float64](gotOut[0], row)), "row %d", row)
+						}
+					}
+				})
+			}
+		}
+	}
+	t.Run("non-finite-across-fills", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			values []float64
+		}{
+			{"opposite-infinities", []float64{math.Inf(1), math.Inf(-1)}},
+			{"nan-payloads", []float64{math.Float64frombits(0x7ff8000000001234), math.Float64frombits(0x7ff8000000005678)}},
+			{"signaling-nan", []float64{math.Float64frombits(0x7ff0000000001234), 1}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mp := mpool.MustNewZero()
+				defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
+				vec := vector.NewVec(types.T_float64.ToType(), mp)
+				defer vec.Free(mp)
+				require.NoError(t, vector.AppendFixedList(vec, tc.values, nil, mp))
+				got := newSum64Exec[float64, float64](mp, AggIdOfSum, types.T_float64.ToType())
+				defer got.Free()
+				old := newSum64Exec[float64, float64](mp, AggIdOfSum, types.T_float64.ToType())
+				defer old.Free()
+				require.NoError(t, got.GroupGrow(1))
+				require.NoError(t, old.GroupGrow(1))
+				for row := range tc.values {
+					groups := []uint64{1}
+					require.NoError(t, got.BatchFill(row, groups, []*vector.Vector{vec}))
+					var table [hashmap.UnitLimit]floatFillGroup
+					old.floatFill(row, groups, vec, table[:0])
+				}
+				gotOut, err := got.Flush()
+				require.NoError(t, err)
+				defer gotOut[0].Free(mp)
+				oldOut, err := old.Flush()
+				require.NoError(t, err)
+				defer oldOut[0].Free(mp)
+				gotValue := vector.GetFixedAtNoTypeCheck[float64](gotOut[0], 0)
+				oldValue := vector.GetFixedAtNoTypeCheck[float64](oldOut[0], 0)
+				require.True(t, math.IsNaN(gotValue))
+				require.Equal(t, math.Float64bits(oldValue), math.Float64bits(gotValue))
+			})
+		}
+	})
+}
+
 // TestGroupSumFloatFillHoldsNoMemory: a float BatchFill keeps the sums of
 // its groups in a table on the stack, so even the first fill over groups
 // that have sums allocates nothing, and the executor holds nothing beyond
 // its state, whatever the fill's length; a fill longer than
 // hashmap.UnitLimit rows takes the same path in pieces.
 func TestGroupSumFloatFillHoldsNoMemory(t *testing.T) {
-	for _, rows := range []int{1, 16, 17, 64, 65, hashmap.UnitLimit, hashmap.UnitLimit + 44} {
-		t.Run(fmt.Sprintf("rows=%d", rows), func(t *testing.T) {
+	for _, tc := range []struct{ rows, groups int }{
+		{1, 1}, {16, 16}, {17, 17}, {64, 64}, {65, 65},
+		{hashmap.UnitLimit, hashmap.UnitLimit}, {hashmap.UnitLimit + 44, hashmap.UnitLimit + 44},
+		{hashmap.UnitLimit, 1},
+	} {
+		t.Run(fmt.Sprintf("rows=%d/groups=%d", tc.rows, tc.groups), func(t *testing.T) {
 			mp := mpool.MustNewZero()
-			batches := sumInput(t, mp, types.T_float64.ToType(), func(row int) any { return mixedFloat(row) }, rows, rows, "random", "nulls")
+			batches := sumInput(t, mp, types.T_float64.ToType(), func(row int) any { return mixedFloat(row) }, tc.groups, tc.rows, "random", "nulls")
 			b := batches[0]
 			vectors := []*vector.Vector{b.vec}
 			// AllocsPerRun runs the fill once more than it counts: one fresh
@@ -285,7 +420,7 @@ func TestGroupSumFloatFillHoldsNoMemory(t *testing.T) {
 			for i := range execs {
 				exec, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, types.T_float64.ToType())
 				require.NoError(t, err)
-				require.NoError(t, exec.GroupGrow(rows))
+				require.NoError(t, exec.GroupGrow(tc.groups))
 				// Values for the groups, added one row at a time: the fill
 				// below is the first BatchFill over groups with sums.
 				for row, group := range b.groups {

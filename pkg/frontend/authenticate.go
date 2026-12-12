@@ -1016,6 +1016,7 @@ var (
 		catalog.MO_ISCP_LOG:             0,
 		catalog.MO_INDEX_UPDATE:         0,
 		catalog.MO_BRANCH_METADATA:      0,
+		catalog.MO_BRANCH_ORIGIN:        0,
 		catalog.MO_FEATURE_LIMIT:        0,
 		catalog.MO_FEATURE_REGISTRY:     0,
 		catalog.MO_ROLE_RULE:            0,
@@ -1077,6 +1078,7 @@ var (
 		MoCatalogMoISCPLogDDL,
 		MoCatalogMoIndexUpdateDDL,
 		MoCatalogBranchMetadataDDL,
+		MoCatalogBranchRestoreOriginDDL,
 		MoCatalogMoCcprLogDDL,
 		MoCatalogMoCcprTablesDDL,
 		MoCatalogMoCcprDbsDDL,
@@ -5510,6 +5512,11 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 	if err != nil {
 		return err
 	}
+	if database, graph := propertyGraphLevelDatabase(ses, *rp.Level); graph {
+		if err = requireLockedPropertyGraph(ctx, bh, database, rp.Level.TabName, objId); err != nil {
+			return err
+		}
+	}
 
 	// step 3: delete the granted privilege
 	for _, privType = range checkedPrivilegeTypes {
@@ -6029,6 +6036,11 @@ func checkPrivilegeObjectTypeAndPrivilegeLevelForGrant(ctx context.Context, ses 
 		}
 		if err = checkLockedGrantRelation(ctx, bh, dbName, pl.TabName, objID); err != nil {
 			return 0, 0, err
+		}
+		if _, graph := propertyGraphLevelDatabase(ses, pl); graph {
+			if err = requireLockedPropertyGraph(ctx, bh, dbName, pl.TabName, objID); err != nil {
+				return 0, 0, err
+			}
 		}
 	}
 	if err == nil || ot != tree.OBJECT_TYPE_TABLE || !isMissingPrivilegeObjectError(err) ||
@@ -6985,6 +6997,18 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeShowTables, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
 		canExecInRestricted = true
+	case *tree.ShowPropertyGraphs:
+		// Listing and showing a graph need SHOW TABLES on the database the
+		// statement names, which need not be the current one.
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeShowTables, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		dbName = st.DBName
+		canExecInRestricted = true
+	case *tree.ShowCreatePropertyGraph:
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeShowTables, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		dbName = string(st.Name.SchemaName)
+		canExecInRestricted = true
 	case *tree.CreateTable:
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateTable, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
@@ -6996,6 +7020,19 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 			clusterTableOperation = clusterTableCreate
 		}
 		dbName = string(st.Table.SchemaName)
+	case *tree.CreatePropertyGraph:
+		// A graph is created and dropped under the privileges of a view.
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		writeDatabaseAndTableDirectly = true
+		appendWriteTableNameDatabaseName(st.Name)
+		dbName = string(st.Name.SchemaName)
+	case *tree.DropPropertyGraph:
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeDropView, PrivilegeTypeDropObject, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		writeDatabaseAndTableDirectly = true
+		appendWriteTableNameDatabaseName(st.Name)
+		dbName = string(st.Name.SchemaName)
 	case *tree.CreateView:
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
@@ -7964,6 +8001,15 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 		return nil, nil, err
 	}
 	pts = append(pts, lockTips...)
+	// A GRAPH_TABLE needs SELECT on its graph and on every base table its
+	// pattern matched, whether or not a scan of the table is left in the plan.
+	// A graph's grants are table grants on its relation. Each is checked under
+	// the view path it was bound in, as a scan is, so that a view which runs
+	// as its definer reads a graph with the definer's privileges.
+	for _, access := range p.GetQuery().GetGraphAccesses() {
+		pts = append(pts, privilegeTips{typ: PrivilegeTypeSelect, objType: objectTypeTable,
+			databaseName: access.GetDatabaseName(), tableName: access.GetRelationName(), viewPath: access.GetViewPath()})
+	}
 	tips, err := appendLogicalViewPrivilegeTips(pts, p.GetQuery())
 	return tips, insertTarget, err
 }
@@ -11951,7 +11997,8 @@ func isSysOnlyCatalogRelationSQL(sql string) bool {
 	if strings.HasPrefix(sql, fmt.Sprintf("CREATE TABLE mo_catalog.%s", catalog.MO_INDEX_UPDATE)) {
 		return true
 	}
-	if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) {
+	if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) ||
+		strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_ORIGIN)) {
 		return true
 	}
 

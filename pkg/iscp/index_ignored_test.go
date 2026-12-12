@@ -37,6 +37,7 @@ import (
 
 func newTestHnswIgnoredTableDef(quantization string, maxBadRecords int) *plan.TableDef {
 	tabledef := newTestTableDef("pk", types.T_int64, "vec", types.T_array_float32, 2)
+	tabledef.TblId = 1001
 	params := fmt.Sprintf(`{"m":"16","ef_construction":"200","ef_search":"100","op_type":"vector_l2_ops","quantization":"%s","max_bad_records":"%d"}`, quantization, maxBadRecords)
 	for _, idx := range tabledef.Indexes {
 		idx.IndexAlgoParams = params
@@ -53,25 +54,41 @@ func newTestHnswIgnoredTableDef(quantization string, maxBadRecords int) *plan.Ta
 	return tabledef
 }
 
-// captureIgnoredSql records the statements run, and answers a COUNT(*) with *count rows.
-func captureIgnoredSql(t *testing.T) (*[]string, *int64) {
+// captureIgnoredSqlWithLimit records the statements run, answers COUNT(*) with *count rows,
+// and answers mo_catalog.mo_indexes algo_params reads with *limit.
+func captureIgnoredSqlWithLimit(t *testing.T, initialLimit int64) (*[]string, *int64, *int64) {
 	var sqls []string
 	var count int64
+	limit := initialLimit
 	mp := mpool.MustNewZero()
 	old := ExecWithResult
 	ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		sqls = append(sqls, sql)
-		if !strings.HasPrefix(sql, "SELECT COUNT(*)") {
-			return executor.Result{}, nil
+		if strings.HasPrefix(sql, "SELECT COUNT(*)") {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], count, false, mp))
+			bat.SetRowCount(1)
+			return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
 		}
-		bat := batch.NewWithSize(1)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
-		require.NoError(t, vector.AppendFixed(bat.Vecs[0], count, false, mp))
-		bat.SetRowCount(1)
-		return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
+		if strings.HasPrefix(sql, "SELECT `algo_params` FROM `mo_catalog`.`mo_indexes`") {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
+			params := fmt.Sprintf(`{"max_bad_records":"%d"}`, limit)
+			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(params), false, mp))
+			bat.SetRowCount(1)
+			return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
+		}
+		return executor.Result{}, nil
 	}
 	t.Cleanup(func() { ExecWithResult = old })
-	return &sqls, &count
+	return &sqls, &count, &limit
+}
+
+// captureIgnoredSql records the statements run, and answers a COUNT(*) with *count rows.
+func captureIgnoredSql(t *testing.T) (*[]string, *int64) {
+	sqls, count, _ := captureIgnoredSqlWithLimit(t, 10)
+	return sqls, count
 }
 
 func outOfRange(detail string) error { return moerr.NewIndexVectorOutOfRangeNoCtx(detail) }
@@ -109,6 +126,7 @@ func TestHnswWriterIgnoresUnstorableVectors(t *testing.T) {
 		fmt.Sprintf("REPLACE INTO `test_db`.`ignored_tbl` (`__mo_index_pk`, `__mo_index_code`, `__mo_index_reason`, `__mo_index_ts`) VALUES (2, %d, NULL, 7), (3, %d, NULL, 7)",
 			moerr.ErrIndexVectorOutOfRange, moerr.ErrIndexVectorOutOfRange),
 		"SELECT COUNT(*) FROM `test_db`.`ignored_tbl`",
+		"SELECT `algo_params` FROM `mo_catalog`.`mo_indexes` WHERE `table_id` = 1001 AND `name` = 'hnsw_idx' AND `algo_table_type` = 'ignored' LOCK IN SHARE MODE",
 	}, *sqls)
 }
 
@@ -133,6 +151,7 @@ func TestIgnoredRowsTransitions(t *testing.T) {
 		"DELETE FROM `db`.`ignored_tbl` WHERE `__mo_index_pk` IN (2)",
 		fmt.Sprintf("REPLACE INTO `db`.`ignored_tbl` (`__mo_index_pk`, `__mo_index_code`, `__mo_index_reason`, `__mo_index_ts`) VALUES (1, %d, NULL, 0)", moerr.ErrIndexVectorNonFinite),
 		"SELECT COUNT(*) FROM `db`.`ignored_tbl`",
+		"SELECT `algo_params` FROM `mo_catalog`.`mo_indexes` WHERE `table_id` = 1001 AND `name` = 'hnsw_idx' AND `algo_table_type` = 'ignored' LOCK IN SHARE MODE",
 	}, *sqls)
 
 	// nothing changed: no statement
@@ -150,6 +169,7 @@ func TestIgnoredRowsTransitions(t *testing.T) {
 	require.Equal(t, []string{
 		"DELETE FROM `db`.`ignored_tbl` WHERE TRUE",
 		fmt.Sprintf("REPLACE INTO `db`.`ignored_tbl` (`__mo_index_pk`, `__mo_index_code`, `__mo_index_reason`, `__mo_index_ts`) VALUES (3, %d, NULL, 0)", moerr.ErrIndexVectorOutOfRange),
+		"SELECT `algo_params` FROM `mo_catalog`.`mo_indexes` WHERE `table_id` = 1001 AND `name` = 'hnsw_idx' AND `algo_table_type` = 'ignored' LOCK IN SHARE MODE",
 	}, *sqls)
 }
 
@@ -255,17 +275,21 @@ func TestIgnoredRowsLimit(t *testing.T) {
 	require.Empty(t, files, "the spill is removed")
 
 	// an incremental sync: the table after the changes decides
-	sqls, count := captureIgnoredSql(t)
+	sqls, count, limit := captureIgnoredSqlWithLimit(t, 1)
 	require.NoError(t, ignored.load(ctx, "", nil, false, ""))
 	require.NoError(t, ignored.ignore(int64(5), outOfRange("e")))
 	require.NoError(t, ignored.ignore(int64(6), outOfRange("f")))
 	*count = 1
 	require.NoError(t, ignored.flush(ctx, "", nil, "idx"))
-	require.Equal(t, "SELECT COUNT(*) FROM `db`.`ignored_tbl`", (*sqls)[len(*sqls)-1])
+	require.Equal(t, "SELECT COUNT(*) FROM `db`.`ignored_tbl`", (*sqls)[len(*sqls)-2])
+	require.Equal(t,
+		"SELECT `algo_params` FROM `mo_catalog`.`mo_indexes` WHERE `table_id` = 1001 AND `name` = 'hnsw_idx' AND `algo_table_type` = 'ignored' LOCK IN SHARE MODE",
+		(*sqls)[len(*sqls)-1],
+	)
 	*count = 2
 	tooMany(ignored.flush(ctx, "", nil, "idx"))
 
-	// only removals cannot add rows: no count
+	// only removals cannot add rows: no count or mo_indexes check
 	require.NoError(t, ignored.load(ctx, "", nil, false, ""))
 	ignored.stored = true
 	ignored.indexed(int64(5))
@@ -285,6 +309,7 @@ func TestIgnoredRowsLimit(t *testing.T) {
 	tooMany(writer.Upsert(ctx, []any{int64(2), []float32{100000, 1}, nil}))
 
 	// a rebuild that stores none of its rows stops the job, within the limit
+	*limit = 10
 	tabledef = newTestHnswIgnoredTableDef("float16", 10)
 	ignored, err = newIgnoredRows("db", tabledef, tabledef.Indexes)
 	require.NoError(t, err)
@@ -371,4 +396,110 @@ func TestIgnoredRowsPkString(t *testing.T) {
 	defer ignored.close()
 	err = ignored.ignore(p.GetBuf(), outOfRange("c"))
 	require.ErrorContains(t, err, "row "+vectorindex.SerialPkString(p.GetBuf())+": ")
+}
+
+func TestIgnoredRowsCurrentLimitFromMoIndexes(t *testing.T) {
+	ctx := context.Background()
+	tabledef := newTestHnswIgnoredTableDef("float16", 2)
+	tabledef.Indexes[len(tabledef.Indexes)-1].IndexName = `ix'q\name`
+
+	t.Run("lowered committed limit rejects buffered row", func(t *testing.T) {
+		g, err := newIgnoredRows("db", tabledef, tabledef.Indexes)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), g.limit)
+		require.NoError(t, g.ignore(int64(5), outOfRange("bad")))
+
+		sqls, count, limit := captureIgnoredSqlWithLimit(t, 0)
+		*count = 1
+		*limit = 0
+		err = g.flush(ctx, "", nil, g.indexName)
+		require.True(t, isPermanentError(err), "%v", err)
+		var me *moerr.Error
+		require.True(t, errors.As(err, &me))
+		require.Equal(t, moerr.ErrIndexTooManyBadRecords, me.ErrorCode())
+		require.ErrorContains(t, err, "max_bad_records = 0 rows; row 5: ")
+		require.Equal(t,
+			"SELECT `algo_params` FROM `mo_catalog`.`mo_indexes` WHERE `table_id` = 1001 AND `name` = 'ix''q\\\\name' AND `algo_table_type` = 'ignored' LOCK IN SHARE MODE",
+			(*sqls)[len(*sqls)-1],
+		)
+	})
+
+	t.Run("raised committed limit allows buffered row", func(t *testing.T) {
+		td0 := newTestHnswIgnoredTableDef("float16", 0)
+		g, err := newIgnoredRows("db", td0, td0.Indexes)
+		require.NoError(t, err)
+		require.NoError(t, g.ignore(int64(5), outOfRange("bad")))
+
+		_, count, limit := captureIgnoredSqlWithLimit(t, 2)
+		*count = 1
+		*limit = 2
+		require.NoError(t, g.flush(ctx, "", nil, g.indexName))
+	})
+
+	t.Run("rebuild flush also enforces lowered committed limit", func(t *testing.T) {
+		g, err := newIgnoredRows("db", tabledef, tabledef.Indexes)
+		require.NoError(t, err)
+		require.NoError(t, g.load(ctx, "", nil, true, t.TempDir()))
+		defer g.close()
+		g.indexed(int64(1))
+		require.NoError(t, g.ignore(int64(2), outOfRange("bad")))
+
+		_, _, _ = captureIgnoredSqlWithLimit(t, 0)
+		err = g.flush(ctx, "", nil, g.indexName)
+		require.True(t, isPermanentError(err), "%v", err)
+		require.ErrorContains(t, err, "max_bad_records = 0 rows; row 2: ")
+	})
+
+	t.Run("NULL algo_params means limit 0", func(t *testing.T) {
+		g, err := newIgnoredRows("db", tabledef, tabledef.Indexes)
+		require.NoError(t, err)
+		require.NoError(t, g.ignore(int64(5), outOfRange("bad")))
+		mp := mpool.MustNewZero()
+		old := ExecWithResult
+		ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+			if strings.HasPrefix(sql, "SELECT COUNT(*)") {
+				bat := batch.NewWithSize(1)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, mp))
+				bat.SetRowCount(1)
+				return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
+			}
+			if strings.HasPrefix(sql, "SELECT `algo_params` FROM `mo_catalog`.`mo_indexes`") {
+				bat := batch.NewWithSize(1)
+				bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
+				require.NoError(t, vector.AppendBytes(bat.Vecs[0], nil, true, mp))
+				bat.SetRowCount(1)
+				return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
+			}
+			return executor.Result{}, nil
+		}
+		t.Cleanup(func() { ExecWithResult = old })
+
+		err = g.flush(ctx, "", nil, g.indexName)
+		require.True(t, isPermanentError(err), "%v", err)
+		require.ErrorContains(t, err, "max_bad_records = 0 rows")
+	})
+
+	t.Run("missing mo_indexes row returns retryable def-changed error instead of stale limit", func(t *testing.T) {
+		g, err := newIgnoredRows("db", tabledef, tabledef.Indexes)
+		require.NoError(t, err)
+		require.NoError(t, g.ignore(int64(5), outOfRange("bad")))
+		mp := mpool.MustNewZero()
+		old := ExecWithResult
+		ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+			if strings.HasPrefix(sql, "SELECT COUNT(*)") {
+				bat := batch.NewWithSize(1)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, mp))
+				bat.SetRowCount(1)
+				return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
+			}
+			return executor.Result{}, nil
+		}
+		t.Cleanup(func() { ExecWithResult = old })
+
+		err = g.flush(ctx, "", nil, g.indexName)
+		require.False(t, isPermanentError(err), "%v", err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	})
 }

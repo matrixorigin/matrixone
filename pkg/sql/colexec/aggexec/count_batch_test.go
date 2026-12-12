@@ -15,6 +15,7 @@
 package aggexec
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -147,7 +148,11 @@ func TestCountFillMatchesRowCount(t *testing.T) {
 				}
 				for _, order := range []string{"mixed", "runs", "long runs"} {
 					for _, tc := range unmatchedOffsets {
-						checkCountFill(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						name := fmt.Sprintf("%s/groups=%d/rows=%d/%s/unmatched=%t/offset=%d", mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						t.Run(name, func(t *testing.T) {
+							t.Parallel()
+							checkCountFill(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						})
 					}
 				}
 			}

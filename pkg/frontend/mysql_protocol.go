@@ -243,6 +243,8 @@ type MysqlProtocolImpl struct {
 
 	//joint capability shared by the server and the client
 	capability uint32
+	// The Proxy cache and migration handshake use the original bit.
+	loginMultiStatements uint32
 
 	//collation id
 	collationID int
@@ -889,7 +891,8 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	}
 	paramTypes := dcPrepare.Prepare.ParamTypes
 	numParams := len(paramTypes)
-	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(mp.GetSession()))
+	ses := mp.GetSession()
+	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(ses))
 	directIntegerLengths := directIntegerResultLengths(stmt.PrepareStmt, columns)
 	numColumns := len(columns)
 	switch stmt.PrepareStmt.(type) {
@@ -912,7 +915,7 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	// filter [00]
 	data = append(data, 0)
 	// warning count
-	data = append(data, 0, 0) // TODO support warning count
+	data = mp.io.AppendUint16(data, ses.warningCount())
 	if err := mp.appendPacket(data); err != nil {
 		return err
 	}
@@ -1893,6 +1896,7 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 		mp.username.Store(resp320.username)
 		mp.database.Store(resp320.database)
 	}
+	mp.loginMultiStatements = mp.capability & CLIENT_MULTI_STATEMENTS
 	return false, nil
 }
 

@@ -51,6 +51,7 @@ COPY --from=builder /matrixone/mocl_kernel64.fatbin /mocl_kernel64.fatbin
 COPY --from=builder /matrixone/etc /etc
 COPY --from=builder /matrixone/thirdparties/install/lib/*.so /usr/local/lib/
 COPY --from=builder /matrixone/cgo/*.so /usr/local/lib/
+COPY --from=builder /matrixone/cgo/xcall/*.so /usr/local/lib/
 COPY --from=builder /matrixone/pkg/monlp/tokenizer/dict /usr/local/share/jieba
 COPY --from=builder /gpu-runtime/ /usr/local/lib/
 

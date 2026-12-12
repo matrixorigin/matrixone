@@ -598,6 +598,20 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		}
 		if isEquiCond(expr, leftTags, rightTags) {
 			args := expr.GetF().Args
+			// IVF joins back through serialized row identities, but storage
+			// prunes the original float PK. Only peel the lossless pair for
+			// this optional filter, never for the authoritative ON predicate.
+			if !deep && node.JoinType == plan.Node_INNER && len(node.OnList) == 1 {
+				left, right := function.SerialFloatColumn(args[0]), function.SerialFloatColumn(args[1])
+				if left != nil && right != nil && makeTypeByPlan2Expr(left) == makeTypeByPlan2Expr(right) {
+					col := right.GetCol()
+					id, ok := builder.tag2NodeID[col.RelPos]
+					if ok && col.ColPos == 0 && builder.qry.Nodes[id].IndexSearchScan != nil {
+						probeExprs, buildExprs = append(probeExprs, left), append(buildExprs, right)
+						continue
+					}
+				}
+			}
 			if !ExprIsZonemappable(builder.GetContext(), args[0]) &&
 				serializedRuntimeFilterComponentCol(args[0]) == nil {
 				return

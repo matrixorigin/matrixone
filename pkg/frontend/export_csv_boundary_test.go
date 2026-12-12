@@ -88,6 +88,9 @@ func TestOutfileBITCSVAllBytes(t *testing.T) {
 						Symbol:     [][]byte{[]byte(format.field), []byte(format.line)},
 						ColumnFlag: []bool{false, force},
 					}
+					// Exercise the default backslash dialect, including when the
+					// enclosure is also a backslash.
+					ep.userConfig.Fields.EscapedBy = nil
 					var data []byte
 					if resultSet {
 						ep.mrs = &MysqlResultSet{}

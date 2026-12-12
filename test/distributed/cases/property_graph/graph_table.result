@@ -1,0 +1,155 @@
+drop database if exists pgq_query;
+create database pgq_query;
+use pgq_query;
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+insert into employee values
+(1, 'Robin', 6), (2, 'Alice', 1), (3, 'Alice', 1),
+(4, 'Alice', NULL), (5, 'Alice', 99), (6, 'Dana', 7),
+(7, 'Lee', NULL), (8, 'Alice', 9), (9, 'Kim', 10),
+(10, 'Pat', 99), (11, 'Sol', 11);
+create property graph org_graph
+vertex tables (employee as people key (id) label person properties (id, name))
+edge tables (employee as reports key (id)
+source key (id) references people (id)
+destination key (manager_id) references people (id)
+label reports_to no properties);
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name;
+➤ manager_name[12,32,0]  𝄀
+Kim  𝄀
+Robin  𝄀
+Robin
+select m.name as manager_name from employee e join employee m on m.id = e.manager_id where e.name = 'Alice' order by manager_name;
+➤ manager_name[12,32,0]  𝄀
+Kim  𝄀
+Robin  𝄀
+Robin
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m1 is person)-[is reports_to]->(m2 is person) columns (m2.name as manager_name)) order by manager_name;
+➤ manager_name[12,32,0]  𝄀
+Dana  𝄀
+Dana  𝄀
+Pat
+select m2.name as manager_name from employee e join employee m1 on m1.id = e.manager_id join employee m2 on m2.id = m1.manager_id where e.name = 'Alice' order by manager_name;
+➤ manager_name[12,32,0]  𝄀
+Dana  𝄀
+Dana  𝄀
+Pat
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m1 is person)-[is reports_to]->(m2 is person)-[is reports_to]->(m3 is person) columns (m3.name as manager_name)) order by manager_name;
+➤ manager_name[12,32,0]  𝄀
+Lee  𝄀
+Lee
+select * from graph_table(org_graph match (m is person where m.name = 'Robin')<-[is reports_to]-(e is person) columns (e.id as id, e.name as name)) order by id;
+➤ id[-5,64,0]  ¦  name[12,32,0]  𝄀
+2  ¦  Alice  𝄀
+3  ¦  Alice
+select * from graph_table(org_graph match (a is person where a.name = 'Sol')-[is reports_to]-(b is person) columns (a.name as a_name, b.name as b_name));
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Sol  ¦  Sol
+select * from graph_table(org_graph match (a is person where a.id = 6)-[is reports_to]-(b is person) columns (b.name as name)) order by name;
+➤ name[12,32,0]  𝄀
+Lee  𝄀
+Robin
+select * from graph_table(org_graph match (a is person)-[is reports_to]->(a) columns (a.name as name));
+➤ name[12,32,0]  𝄀
+Sol
+select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) where e.name <> m.name and m.id < 7 columns (concat(e.name, ' -> ', m.name) as edge)) order by edge;
+➤ edge[12,68,0]  𝄀
+Alice -> Robin  𝄀
+Alice -> Robin  𝄀
+Robin -> Dana
+select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (count(*) as edges, count(distinct m.id) as managers));
+➤ edges[-5,64,0]  ¦  managers[-5,64,0]  𝄀
+7  ¦  6
+select g.manager_name, count(*) as reports from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (m.name as manager_name)) g group by g.manager_name order by reports desc, g.manager_name;
+➤ manager_name[12,32,0]  ¦  reports[-5,64,0]  𝄀
+Robin  ¦  2  𝄀
+Dana  ¦  1  𝄀
+Kim  ¦  1  𝄀
+Lee  ¦  1  𝄀
+Pat  ¦  1  𝄀
+Sol  ¦  1
+select e.id, g.manager_name from employee e left join graph_table(org_graph match (x is person)-[is reports_to]->(m is person) columns (x.id as id, m.name as manager_name)) g on g.id = e.id where e.id <= 5 order by e.id;
+➤ id[-5,64,0]  ¦  manager_name[12,32,0]  𝄀
+1  ¦  Dana  𝄀
+2  ¦  Robin  𝄀
+3  ¦  Robin  𝄀
+4  ¦  null  𝄀
+5  ¦  null
+create table company (id bigint primary key, name varchar(32));
+create table owns (id bigint primary key, owner bigint, owned bigint);
+insert into company values (10, 'Acme'), (11, 'Globex');
+insert into owns values (1, 2, 10), (2, 3, 10), (3, 6, 11), (4, 99, 11);
+create property graph ownership
+vertex tables (
+employee as person key (id) label party properties (name) label human properties (id, name),
+company as company key (id) label party properties (name) label firm properties (name))
+edge tables (owns as owns key (id)
+source key (owner) references person (id)
+destination key (owned) references company (id)
+label owns no properties);
+select * from graph_table(ownership match (v is firm) columns (v.name as name)) order by name;
+➤ name[12,32,0]  𝄀
+Acme  𝄀
+Globex
+select * from graph_table(ownership match (v is party) columns (count(*) as parties));
+➤ parties[-5,64,0]  𝄀
+13
+select * from graph_table(ownership match (p is human)-[is owns]->(c is firm|party) columns (p.name as owner, c.name as owned)) order by owner, owned;
+➤ owner[12,32,0]  ¦  owned[12,32,0]  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Acme  𝄀
+Dana  ¦  Globex
+select * from graph_table(ownership match (c is firm)<-[is owns]-(p is human) where c.name = 'Acme' columns (p.id as id)) order by id;
+➤ id[-5,64,0]  𝄀
+2  𝄀
+3
+prepare managers from 'select * from graph_table(org_graph match (e is person where e.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name';
+set @who = 'Alice';
+execute managers using @who;
+➤ manager_name[12,32,0]  𝄀
+Kim  𝄀
+Robin  𝄀
+Robin
+set @who = 'Robin';
+execute managers using @who;
+➤ manager_name[12,32,0]  𝄀
+Dana
+deallocate prepare managers;
+create view managers as select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (e.id as id, m.name as manager_name));
+select * from managers where id < 4 order by id;
+➤ id[-5,64,0]  ¦  manager_name[12,32,0]  𝄀
+1  ¦  Dana  𝄀
+2  ¦  Robin  𝄀
+3  ¦  Robin
+select * from graph_table(org_graph match (a is person)-[is reports_to]->{2}(b is person) columns (b.name as name));
+not supported: GRAPH_TABLE quantified edge patterns
+select * from graph_table(org_graph match (a is person)->(b is person) columns (b.name as name));
+not supported: GRAPH_TABLE abbreviated edge patterns
+select * from graph_table(org_graph match (a is person), (b is person) columns (b.name as name));
+not supported: GRAPH_TABLE with more than one path pattern
+select * from graph_table(org_graph match (a is person)-[is nosuch]->(b is person) columns (b.name as name));
+invalid input: unknown edge label nosuch
+select * from graph_table(org_graph match (a is person) columns (a.nosuch as x));
+invalid input: unknown graph property a.nosuch
+select * from graph_table(nosuch match (a is person) columns (a.name as name));
+invalid input: unknown property graph pgq_query.nosuch
+select * from graph_table(employee match (a is person) columns (a.name as name));
+invalid input: unknown property graph pgq_query.employee
+alter table employee rename column name to full_name;
+select * from graph_table(org_graph match (a is person where a.id = 1) columns (a.name as name));
+invalid input: property graph pgq_query.org_graph is invalid: invalid input: unknown graph property column employee.name
+alter table employee rename column full_name to name;
+select * from graph_table(org_graph match (a is person where a.id = 1) columns (a.name as name));
+➤ name[12,32,0]  𝄀
+Robin
+update employee set manager_id = 7 where id = 2;
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name;
+➤ manager_name[12,32,0]  𝄀
+Kim  𝄀
+Lee  𝄀
+Robin
+drop property graph org_graph;
+select * from graph_table(org_graph match (a is person) columns (a.name as name));
+invalid input: unknown property graph pgq_query.org_graph
+select * from managers;
+invalid input: unknown property graph pgq_query.org_graph
+drop database pgq_query;

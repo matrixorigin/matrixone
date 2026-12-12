@@ -175,6 +175,12 @@ func (rt *Routine) requestRunningLongerThan(nowValue int64, minimum time.Duratio
 		return false
 	}
 	startedAt := rt.requestStartedAt.Load()
+	if rt.mc != nil {
+		pendingAt := rt.mc.exportRequestStartedAt.Load()
+		if pendingAt != 0 && (startedAt == 0 || pendingAt < startedAt) {
+			startedAt = pendingAt
+		}
+	}
 	if startedAt == 0 {
 		return false
 	}
@@ -804,7 +810,13 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp *query.MigrateConnFromResponse,
 	preparedStatementProtocolSupported ...bool,
 ) error {
-	operationCtx, ok := rt.mc.beginOperationWithContext(ctx)
+	var operationCtx context.Context
+	var ok bool
+	if action == query.MigrateConnFromAction_MigrateConnFromExport {
+		operationCtx, ok = rt.mc.beginExportWithContext(ctx)
+	} else {
+		operationCtx, ok = rt.mc.beginOperationWithContext(ctx)
+	}
 	if !ok {
 		if ctx != nil {
 			if cause := context.Cause(ctx); cause != nil {
@@ -836,6 +848,14 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	tenant := ses.GetTenantInfo()
 	if tenant == nil || resp == nil {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	// The target only replays the original handshake. Keep the current
+	// connection on this CN while its runtime option differs from that login.
+	if source := rt.protocol.Load(); source != nil {
+		if protocol, ok := source.value.(*MysqlProtocolImpl); ok && protocol.IsEstablished() &&
+			protocol.GetCapability()&CLIENT_MULTI_STATEMENTS != protocol.loginMultiStatements {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
 	}
 	principal := tenant.migrationPrincipal()
 	resp.Principal = &principal
@@ -1161,7 +1181,7 @@ func (rt *Routine) resetSessionWithAdmission(
 	baseServiceID string,
 	resp *query.ResetSessionResponse,
 	waitForRequest bool,
-	preserveDatabase bool,
+	wireReset bool,
 ) error {
 	var operationCtx context.Context
 	var ok bool
@@ -1198,7 +1218,7 @@ func (rt *Routine) resetSessionWithAdmission(
 	// COM_RESET_CONNECTION contract preserves it across a session reset.
 	protocol := rt.getProtocol()
 	previousDB := protocol.GetStr(DBNAME)
-	if !preserveDatabase {
+	if !wireReset {
 		protocol.SetStr(DBNAME, "")
 	}
 
@@ -1228,6 +1248,15 @@ func (rt *Routine) resetSessionWithAdmission(
 	// some cleanups in the routine.
 	rt.killQuery(false, "")
 
+	if !wireReset {
+		// The cached physical connection will serve a new client whose login
+		// capabilities are part of the cache key.
+		if mysqlProtocol, ok := protocol.(*MysqlProtocolImpl); ok {
+			mysqlProtocol.m.Lock()
+			mysqlProtocol.capability = mysqlProtocol.capability&^CLIENT_MULTI_STATEMENTS | mysqlProtocol.loginMultiStatements
+			mysqlProtocol.m.Unlock()
+		}
+	}
 	// reset the new session in other instances.
 	protocol.Reset(newSession)
 	rt.setSession(newSession)

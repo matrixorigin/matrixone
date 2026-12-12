@@ -1704,6 +1704,13 @@ func handleCloneDatabaseWithSource(
 	}
 	applyCloneDatabaseOmissionSet(&source, omissions, lowerCaseTableNames)
 
+	// Graphs bind the cloned tables and must exist before views that query them.
+	if err = replayPropertyGraphs(ctx1, bh, source.toAccountId, source.graphs, func(string) string {
+		return stmt.DstDatabase.String()
+	}); err != nil {
+		return
+	}
+
 	if len(source.viewMap) != 0 {
 		viewSnapshot := prepareCloneViewSnapshot(source.snapshot, restoreSnapshotTS)
 		fromAccount := source.opAccountId
@@ -2049,7 +2056,9 @@ func updateBranchMetaTable(
 		return nil
 	}
 	prefix := fmt.Sprintf(insertIntoBranchMetadataSql, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
-	return execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
+	type originClone struct{ source, target uint64 }
+	clonesBySnapshot := make(map[types.TS][]originClone)
+	if err := execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
 		resolved, err := resolveBranchCloneSource(ctx, ses, bh,
 			branchCloneSource{receipt.srcAccount, receipt.srcDb, receipt.srcTbl, receipt.snapshot})
 		if err != nil {
@@ -2070,11 +2079,43 @@ func updateBranchMetaTable(
 		if receipt.snapshot != nil {
 			receipt.snapshotTS = receipt.snapshot.TS.PhysicalTime
 		}
+		var at types.TS
+		if receipt.snapshot != nil && receipt.snapshot.TS != nil {
+			at = types.TimestampToTS(*receipt.snapshot.TS)
+		}
+		dstDef := dstRel.GetTableDef(dstCtx)
+		clonesBySnapshot[at] = append(clonesBySnapshot[at], originClone{
+			plan.SnapshotTableID(resolved.def), plan.SnapshotTableID(dstDef),
+		})
 		receipt.srcTableID = resolved.def.TblId
-		receipt.dstTableID = dstRel.GetTableDef(dstCtx).TblId
+		receipt.dstTableID = dstDef.TblId
 		return fmt.Sprintf("(%d, %d, %d, %d, '%s', false)", receipt.dstTableID,
 			receipt.snapshotTS, receipt.srcTableID, receipt.toAccount, level), nil
-	})
+	}); err != nil {
+		return err
+	}
+	for at, clones := range clonesBySnapshot {
+		for batch := range slices.Chunk(clones, dataBranchMetadataIDBatchSize) {
+			ids := make([]uint64, len(batch))
+			for i, clone := range batch {
+				ids[i] = clone.source
+			}
+			origins, err := readBranchRestoreOrigins(ctx, bh, at, ids...)
+			if err != nil {
+				return err
+			}
+			var values []string
+			for i, origin := range origins {
+				if origin.present {
+					values = append(values, fmt.Sprintf("(%d,%d)", batch[i].target, origin.root))
+				}
+			}
+			if err = writeBranchRestoreOrigins(ctx, bh, values); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Routine publication must share RENAME USER's pessimistic-RC creator exclusion.

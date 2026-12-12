@@ -3802,7 +3802,7 @@ func resetPreparePlan(
 
 	switch pp := preparePlan.Plan.(type) {
 	case *plan.Plan_Tcl:
-		return nil, nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot prepare TCL and DCL statement")
+		return nil, nil, moerr.NewUnsupportedPS(ctx.GetContext())
 	case *plan.Plan_Dcl:
 		switch pp.Dcl.GetDclType() {
 		case plan.DataControl_CREATE_ACCOUNT,
@@ -8641,6 +8641,13 @@ func refreshPreparedPlanProjectionTypes(
 			}
 			if err := refreshExprList(node.FilterList); err != nil {
 				return err
+			}
+			// ODKU assignments execute in the dedup join and may contain dependent
+			// programs. Refresh their captures and outputs alongside join predicates.
+			if node.DedupJoinCtx != nil {
+				if err := refreshExprList(node.DedupJoinCtx.UpdateColExprList); err != nil {
+					return err
+				}
 			}
 		}
 		if setOperationSpecialized {
