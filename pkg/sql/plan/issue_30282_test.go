@@ -174,6 +174,21 @@ func TestIssue30282TrustedForeignKeyLayoutRebuild(t *testing.T) {
 	runTestShouldPass(mockRebuild, t, []string{sql}, false, false)
 }
 
+func TestIssue33668TrustedForeignKeyLayoutRebuild(t *testing.T) {
+	sql := "create table t33668_legacy (id int primary key, a int, " +
+		"pid int generated always as (a) stored, " +
+		"constraint fk_legacy foreign key (pid) references nation (n_nationkey) on delete set null)"
+
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	_, err := runOneStmt(mock, t, sql)
+	var fkErr *moerr.Error
+	require.ErrorAs(t, err, &fkErr)
+	require.Equal(t, moerr.ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, fkErr.MySQLCode())
+
+	mock.ctxt.SetContext(context.WithValue(t.Context(), defines.TrustedForeignKeyLayout{}, true))
+	runTestShouldPass(mock, t, []string{sql}, false, false)
+}
+
 // Review follow-up (#30282): unresolved declarations admitted under
 // foreign_key_checks=0 must face the same nullability rule when they bind.
 // BindForwardForeignKey is the shared binding point of the planner preview and
