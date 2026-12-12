@@ -76,7 +76,7 @@ func PrepareSequenceProjection(exprs []*plan.Expr, execs []ExpressionExecutor) *
 func bindSequenceReaders(exprs []*plan.Expr, execs []ExpressionExecutor, cols []int) bool {
 	var producer *FunctionExpressionExecutor
 	var name string
-	var readers []*FunctionExpressionExecutor
+	readers := make([]*FunctionExpressionExecutor, 0, len(cols))
 	for _, col := range cols {
 		expr, exec := exprs[col], execs[col]
 		fn, ok := exec.(*FunctionExpressionExecutor)
