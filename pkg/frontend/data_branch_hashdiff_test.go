@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -444,6 +446,16 @@ func TestCheckConflictAndAppendToBat(t *testing.T) {
 }
 
 func TestDiffDataHelper_Basic(t *testing.T) {
+	t.Run("in memory", func(t *testing.T) {
+		testDiffDataHelperBasic(t, false)
+	})
+	t.Run("spilled destination", func(t *testing.T) {
+		testDiffDataHelperBasic(t, true)
+	})
+}
+
+func testDiffDataHelperBasic(t *testing.T, spillBase bool) {
+	t.Helper()
 	ses := newValidateSession(t)
 	mp := ses.proc.Mp()
 	ctrl := gomock.NewController(t)
@@ -461,6 +473,18 @@ func TestDiffDataHelper_Basic(t *testing.T) {
 	defer func() {
 		require.NoError(t, tarHashmap.Close())
 	}()
+	var baseOptions []databranchutils.BranchHashmapOption
+	if spillBase {
+		allocator := &branchHashmapAllocator{
+			upstream: &trackingHashmapAllocator{},
+			throttler: rscthrottler.NewMemThrottler(t.Name(), 1,
+				rscthrottler.WithConstLimit(1), rscthrottler.WithMemorySampleForTesting(1, 0)),
+		}
+		baseOptions = append(baseOptions,
+			databranchutils.WithBranchHashmapAllocator(allocator),
+			databranchutils.WithBranchHashmapSpillRoot(t.TempDir()),
+		)
+	}
 	baseHashmap := buildTestBranchHashmap(
 		t, mp, tblStuff.def.colTypes,
 		[][]any{
@@ -468,10 +492,12 @@ func TestDiffDataHelper_Basic(t *testing.T) {
 			{int64(3), "old", "h4"},
 			{int64(4), "base-only", "h5"},
 		},
+		baseOptions...,
 	)
 	defer func() {
 		require.NoError(t, baseHashmap.Close())
 	}()
+	require.Equal(t, !spillBase, baseHashmap.CanProbeInMemory())
 
 	got := make(map[string][][]any)
 	var mu sync.Mutex
@@ -610,6 +636,208 @@ func TestDiffDataHelperFakePKUsesCommonVisibleColumnsAsKey(t *testing.T) {
 	require.Empty(t, got)
 }
 
+func TestDataBranchFiltersSnapshotKeysFromSpilledRowsAndTombstones(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	newBudget := func(limit int64) *branchHashmapAllocator {
+		return &branchHashmapAllocator{
+			upstream: &trackingHashmapAllocator{},
+			throttler: rscthrottler.NewMemThrottler(t.Name(), 1,
+				rscthrottler.WithConstLimit(limit), rscthrottler.WithMemorySampleForTesting(limit, 0)),
+		}
+	}
+	data, err := databranchutils.NewBranchHashmap(
+		databranchutils.WithBranchHashmapAllocator(newBudget(800)),
+		databranchutils.WithBranchHashmapSpillRoot(t.TempDir()),
+		databranchutils.WithBranchHashmapSpillBucketCount(8),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, data.Close()) })
+	tombstones, err := databranchutils.NewBranchHashmap()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, tombstones.Close()) })
+
+	for _, id := range []int64{-1, 7, 15} {
+		func() {
+			pk := vector.NewVec(types.T_int64.ToType())
+			defer pk.Free(mp)
+			value := vector.NewVec(types.T_varchar.ToType())
+			defer value.Free(mp)
+			require.NoError(t, vector.AppendFixed(pk, id, false, mp))
+			require.NoError(t, vector.AppendBytes(value, []byte(strings.Repeat("payload", 48)), false, mp))
+			require.NoError(t, data.PutByVectors([]*vector.Vector{pk, value}, []int{0}))
+		}()
+	}
+	require.False(t, data.CanProbeInMemory())
+	deleted := vector.NewVec(types.T_int64.ToType())
+	defer deleted.Free(mp)
+	require.NoError(t, vector.AppendFixedList(deleted, []int64{7, 21}, nil, mp))
+	require.NoError(t, tombstones.PutByVectors([]*vector.Vector{deleted}, []int{0}))
+
+	keys := dataBranchKeySet{data, tombstones}
+	allowed := newBudget(mpool.MB)
+	filter, err := keys.buildSpilledKeyFilter(t.Context(), &dataBranchVisibleStateRecoveryResources{allocator: allowed})
+	require.NoError(t, err)
+	require.NotNil(t, filter)
+	t.Cleanup(filter.close)
+	require.Less(t, allowed.Available(), int64(mpool.MB))
+	probes := vector.NewVec(types.T_int64.ToType())
+	defer probes.Free(mp)
+	require.NoError(t, vector.AppendFixedList(probes, []int64{21, 8, 15, -1, 7, 42}, nil, mp))
+	selected, err := filter.selectRows(probes)
+	require.NoError(t, err)
+	for _, row := range []int64{0, 2, 3, 4} {
+		require.Contains(t, selected, row)
+	}
+	filter.close()
+	require.Equal(t, int64(mpool.MB), allowed.Available())
+
+	// Updates have both a source row and a tombstone for the same key.
+	updated := vector.NewVec(types.T_int64.ToType())
+	defer updated.Free(mp)
+	values := vector.NewVec(types.T_varchar.ToType())
+	defer values.Free(mp)
+	for id := int64(1000); id < 1650; id++ {
+		require.NoError(t, vector.AppendFixed(updated, id, false, mp))
+		require.NoError(t, vector.AppendBytes(values, []byte("updated"), false, mp))
+	}
+	require.NoError(t, data.PutByVectors([]*vector.Vector{updated, values}, []int{0}))
+	require.NoError(t, tombstones.PutByVectors([]*vector.Vector{updated}, []int{0}))
+
+	const limitedBytes = 64 * mpool.KB
+	limited := newBudget(limitedBytes)
+	resources := &dataBranchVisibleStateRecoveryResources{allocator: limited}
+	filter, err = keys.buildSpilledKeyFilter(t.Context(), resources)
+	require.NoError(t, err)
+	require.NotNil(t, filter)
+	t.Cleanup(filter.close)
+	probes.CleanOnlyData()
+	require.NoError(t, vector.AppendFixedList(probes, []int64{999, 1000, 1649, 1650, 21, -1}, nil, mp))
+	selected, err = filter.selectRows(probes)
+	require.NoError(t, err)
+	for _, row := range []int64{1, 2, 4, 5} {
+		require.Contains(t, selected, row)
+	}
+	filter.close()
+	require.Equal(t, int64(limitedBytes), limited.Available())
+
+	const deniedBytes = 1
+	denied := newBudget(deniedBytes)
+	filter, err = keys.buildSpilledKeyFilter(t.Context(), &dataBranchVisibleStateRecoveryResources{allocator: denied})
+	require.NoError(t, err)
+	require.Nil(t, filter)
+	require.Equal(t, int64(deniedBytes), denied.Available())
+}
+
+func TestDataBranchReconcilesSpilledVersionsByCommitTime(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		spillData       bool
+		spillTombstones bool
+	}{
+		{name: "spilled data", spillData: true},
+		{name: "spilled tombstones", spillTombstones: true},
+		{name: "both spilled", spillData: true, spillTombstones: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testDataBranchReconcilesVersions(t, tc.spillData, tc.spillTombstones)
+		})
+	}
+}
+
+func testDataBranchReconcilesVersions(t *testing.T, spillData, spillTombstones bool) {
+	t.Helper()
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	newHashmap := func(name string, spill bool) databranchutils.BranchHashmap {
+		var options []databranchutils.BranchHashmapOption
+		if spill {
+			allocator := &branchHashmapAllocator{
+				upstream: &trackingHashmapAllocator{},
+				throttler: rscthrottler.NewMemThrottler(t.Name()+"/"+name, 1,
+					rscthrottler.WithConstLimit(1), rscthrottler.WithMemorySampleForTesting(1, 0)),
+			}
+			options = append(options,
+				databranchutils.WithBranchHashmapAllocator(allocator),
+				databranchutils.WithBranchHashmapSpillRoot(t.TempDir()),
+			)
+		}
+		hashmap, err := databranchutils.NewBranchHashmap(options...)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, hashmap.Close()) })
+		return hashmap
+	}
+	data := newHashmap("data", spillData)
+	tombstones := newHashmap("tombstones", spillTombstones)
+
+	ts1, ts2, ts3 := commitTSBytes(types.BuildTS(1, 0)), commitTSBytes(types.BuildTS(2, 0)), commitTSBytes(types.BuildTS(3, 0))
+	dataRows := buildHashDiffDataBatch(t, mp, [][]any{
+		{int64(1), "intermediate update", "", ts1},
+		{int64(1), "latest update", "", ts3},
+		{int64(2), "intermediate insert", "", ts1},
+		{int64(2), "intermediate replacement", "", ts2},
+		{int64(2), "latest insert", "", ts3},
+		{int64(4), "deleted on the branch", "", ts1},
+	})
+	defer dataRows.Clean(mp)
+	tombstoneRows := buildHashDiffTombstoneBatch(t, mp, [][]any{
+		{int64(1), ts2},
+		{int64(1), ts3},
+		{int64(1), ts3},
+		{int64(2), ts2},
+		{int64(2), ts3},
+		{int64(3), ts3},
+		{int64(4), ts3},
+	})
+	defer tombstoneRows.Clean(mp)
+	require.NoError(t, data.PutByVectors(dataRows.Vecs, []int{1}))
+	require.NoError(t, tombstones.PutByVectors(tombstoneRows.Vecs, []int{1}))
+	require.Equal(t, !spillData, data.CanProbeInMemory())
+	require.Equal(t, !spillTombstones, tombstones.CanProbeInMemory())
+
+	keys := vector.NewVec(types.T_int64.ToType())
+	defer keys.Free(mp)
+	require.NoError(t, vector.AppendFixedList(keys, []int64{1, 2, 3, 4}, nil, mp))
+	before, err := tombstones.GetByVectors([]*vector.Vector{keys})
+	require.NoError(t, err)
+	var firstLatest []byte
+	for _, row := range before[0].Rows {
+		tuple, _, err := tombstones.DecodeRow(row)
+		require.NoError(t, err)
+		if bytes.Equal(ts3, tuple[2].([]byte)) {
+			firstLatest = bytes.Clone(row)
+			break
+		}
+	}
+	require.NotEmpty(t, firstLatest)
+
+	require.NoError(t, reconcileDataBranchTombstones(t.Context(), data, tombstones, 2))
+
+	live, err := data.GetByVectors([]*vector.Vector{keys})
+	require.NoError(t, err)
+	for i, want := range []string{"latest update", "latest insert"} {
+		require.True(t, live[i].Exists)
+		require.Len(t, live[i].Rows, 1)
+		tuple, _, err := data.DecodeRow(live[i].Rows[0])
+		require.NoError(t, err)
+		require.Equal(t, []byte(want), tuple[2])
+	}
+	require.False(t, live[2].Exists)
+	require.False(t, live[3].Exists)
+	deleted, err := tombstones.GetByVectors([]*vector.Vector{keys})
+	require.NoError(t, err)
+	for _, i := range []int{0, 2} {
+		require.True(t, deleted[i].Exists)
+		require.Len(t, deleted[i].Rows, 1)
+		tuple, _, err := tombstones.DecodeRow(deleted[i].Rows[0])
+		require.NoError(t, err)
+		require.Equal(t, ts3, tuple[2])
+	}
+	require.Equal(t, firstLatest, deleted[0].Rows[0])
+	require.False(t, deleted[1].Exists)
+	require.False(t, deleted[3].Exists)
+}
+
 func TestBuildHashmapForTableProjectsBaseRowsBeforeKeying(t *testing.T) {
 	ses := newValidateSession(t)
 	ctrl := gomock.NewController(t)
@@ -680,8 +908,8 @@ func TestBuildHashmapForTableProjectsBaseRowsBeforeKeying(t *testing.T) {
 	}()
 
 	require.NoError(t, targetDataHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-		return cursor.ForEach(func(key []byte, _ []byte) error {
-			ret, err := baseDataHashmap.PopByEncodedKey(key, false)
+		return cursor.ForEach(t.Context(), func(key []byte, _ []byte) error {
+			ret, err := baseDataHashmap.PopByEncodedKey(t.Context(), key, false)
 			require.NoError(t, err)
 			require.True(t, ret.Exists)
 			require.Len(t, ret.Rows, 1)
@@ -840,6 +1068,10 @@ type closeTrackingBranchHashmap struct {
 	closeCalls         int
 }
 
+func (h *closeTrackingBranchHashmap) PutByVectorsWithContext(_ context.Context, vecs []*vector.Vector, keyCols []int) error {
+	return h.PutByVectors(vecs, keyCols)
+}
+
 func (h *closeTrackingBranchHashmap) PutByVectors(_ []*vector.Vector, _ []int) error {
 	return nil
 }
@@ -848,31 +1080,47 @@ func (h *closeTrackingBranchHashmap) GetByVectors(_ []*vector.Vector) ([]databra
 	return nil, nil
 }
 
-func (h *closeTrackingBranchHashmap) GetByEncodedKey(_ []byte) (databranchutils.GetResult, error) {
+func (h *closeTrackingBranchHashmap) GetByVectorsWithContext(_ context.Context, _ []*vector.Vector) ([]databranchutils.GetResult, error) {
+	return nil, nil
+}
+
+func (h *closeTrackingBranchHashmap) GetByEncodedKey(_ context.Context, _ []byte) (databranchutils.GetResult, error) {
 	return databranchutils.GetResult{}, nil
+}
+
+func (h *closeTrackingBranchHashmap) RemoveEncodedKeysMatching(
+	_ context.Context, _ [][]byte, _ func(int, []byte) (bool, error),
+) ([]int, error) {
+	return nil, nil
 }
 
 func (h *closeTrackingBranchHashmap) PopByVectors(_ []*vector.Vector, _ bool) ([]databranchutils.GetResult, error) {
 	return nil, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByVectorsStream(_ []*vector.Vector, _ bool, _ func(idx int, key []byte, row []byte) error) (int, error) {
+func (h *closeTrackingBranchHashmap) PopByVectorsStream(_ context.Context, _ []*vector.Vector, _ bool, _ func(idx int, key []byte, row []byte) error) (int, error) {
 	return 0, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByEncodedKey(_ []byte, _ bool) (databranchutils.GetResult, error) {
+func (h *closeTrackingBranchHashmap) PopByEncodedKey(_ context.Context, _ []byte, _ bool) (databranchutils.GetResult, error) {
 	return databranchutils.GetResult{}, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByEncodedKeyValue(_ []byte, _ []byte, _ bool) (int, error) {
+func (h *closeTrackingBranchHashmap) PopByEncodedKeysStream(
+	_ context.Context, _ [][]byte, _ bool, _ func(int, []byte) error,
+) error {
+	return nil
+}
+
+func (h *closeTrackingBranchHashmap) PopByEncodedKeyValue(_ context.Context, _ []byte, _ []byte, _ bool) (int, error) {
 	return 0, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByEncodedFullValue(_ []byte, _ bool) (databranchutils.GetResult, error) {
+func (h *closeTrackingBranchHashmap) PopByEncodedFullValue(_ context.Context, _ []byte, _ bool) (databranchutils.GetResult, error) {
 	return databranchutils.GetResult{}, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByEncodedFullValueExact(_ []byte, _ bool) (int, error) {
+func (h *closeTrackingBranchHashmap) PopByEncodedFullValueExact(_ context.Context, _ []byte, _ bool) (int, error) {
 	return 0, nil
 }
 
@@ -884,7 +1132,7 @@ func (h *closeTrackingBranchHashmap) Project(_ []int, _ int) (databranchutils.Br
 	return h.migrated, nil
 }
 
-func (h *closeTrackingBranchHashmap) Migrate(keyCols []int, parallelism int) (databranchutils.BranchHashmap, error) {
+func (h *closeTrackingBranchHashmap) Migrate(_ context.Context, keyCols []int, parallelism int) (databranchutils.BranchHashmap, error) {
 	h.migrateCalls++
 	h.migrateKeyCols = append([]int(nil), keyCols...)
 	h.migrateParallelism = parallelism
@@ -893,6 +1141,10 @@ func (h *closeTrackingBranchHashmap) Migrate(keyCols []int, parallelism int) (da
 
 func (h *closeTrackingBranchHashmap) ItemCount() int64 {
 	return 0
+}
+
+func (h *closeTrackingBranchHashmap) CanProbeInMemory() bool {
+	return true
 }
 
 func (h *closeTrackingBranchHashmap) ShardCount() int {
@@ -1360,6 +1612,7 @@ func buildTestBranchHashmap(
 	mp *mpool.MPool,
 	colTypes []types.Type,
 	rows [][]any,
+	options ...databranchutils.BranchHashmapOption,
 ) databranchutils.BranchHashmap {
 	t.Helper()
 
@@ -1375,7 +1628,8 @@ func buildTestBranchHashmap(
 		}
 	}
 
-	hm, err := databranchutils.NewBranchHashmap(databranchutils.WithBranchHashmapShardCount(1))
+	options = append([]databranchutils.BranchHashmapOption{databranchutils.WithBranchHashmapShardCount(1)}, options...)
+	hm, err := databranchutils.NewBranchHashmap(options...)
 	require.NoError(t, err)
 	require.NoError(t, hm.PutByVectors(vecs, []int{0}))
 	return hm
@@ -1921,6 +2175,12 @@ func TestHandleDelsOnLCA_SQLPaths(t *testing.T) {
 	})
 }
 
+func openTestDataBranchChanges(handles []engine.ChangesHandle) dataBranchChangeOpener {
+	return func(context.Context) ([]engine.ChangesHandle, error) {
+		return handles, nil
+	}
+}
+
 func TestHashDiff_NoLCAWithStubHandles(t *testing.T) {
 	ses := newValidateSession(t)
 	ctrl := gomock.NewController(t)
@@ -1975,11 +2235,11 @@ func TestHashDiff_NoLCAWithStubHandles(t *testing.T) {
 				tombstone: tarTombstone,
 			}},
 		}},
-		[]engine.ChangesHandle{&stubEngineChangesHandle{
+		openTestDataBranchChanges([]engine.ChangesHandle{&stubEngineChangesHandle{
 			responses: []stubEngineChangesHandleResponse{{
 				data: baseData,
 			}},
-		}},
+		}}),
 		nil, // no pickKeyHashmap for DIFF test
 	)
 	require.NoError(t, err)
@@ -2039,9 +2299,9 @@ func TestHashDiff_NoLCABoundedUpdateKeepsLatestRow(t *testing.T) {
 		[]engine.ChangesHandle{&stubEngineChangesHandle{responses: []stubEngineChangesHandleResponse{{
 			data: tarData, tombstone: tarTombstone,
 		}}}},
-		[]engine.ChangesHandle{&stubEngineChangesHandle{responses: []stubEngineChangesHandleResponse{{
+		openTestDataBranchChanges([]engine.ChangesHandle{&stubEngineChangesHandle{responses: []stubEngineChangesHandleResponse{{
 			data: baseData,
-		}}}},
+		}}}}),
 		nil,
 	)
 	require.NoError(t, err)
@@ -2172,7 +2432,7 @@ func TestHashDiff_HasLCANoopUpdateFiltering(t *testing.T) {
 						tombstone: tarTombstone,
 					}},
 				}},
-				nil,
+				openTestDataBranchChanges(nil),
 				nil,
 			)
 			require.NoError(t, err)
@@ -2278,7 +2538,7 @@ func TestHashDiff_HasLCAUpdateIgnoresTargetOnlyColumns(t *testing.T) {
 				tombstone: tarTombstone,
 			}},
 		}},
-		nil,
+		openTestDataBranchChanges(nil),
 		nil,
 	)
 	require.NoError(t, err)
@@ -2369,7 +2629,7 @@ func TestHashDiff_HasLCAFakePKUpdateIsNotNoop(t *testing.T) {
 				tombstone: tarTombstone,
 			}},
 		}},
-		nil,
+		openTestDataBranchChanges(nil),
 		nil,
 	)
 	require.NoError(t, err)
@@ -2415,9 +2675,9 @@ func TestHashDiff_FakePKClosesMigratedHashmaps(t *testing.T) {
 		[]engine.ChangesHandle{&stubEngineChangesHandle{
 			responses: []stubEngineChangesHandleResponse{{data: tarData}},
 		}},
-		[]engine.ChangesHandle{&stubEngineChangesHandle{
+		openTestDataBranchChanges([]engine.ChangesHandle{&stubEngineChangesHandle{
 			responses: []stubEngineChangesHandleResponse{{data: baseData}},
-		}},
+		}}),
 		nil,
 	)
 	require.NoError(t, err)

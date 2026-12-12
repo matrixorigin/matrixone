@@ -1446,6 +1446,28 @@ func assertTablesEqual(t *testing.T, ctx context.Context, db *sql.DB, schema, le
 	check(fmt.Sprintf("select * from %s.%s except select * from %s.%s", schema, right, schema, left))
 }
 
+func openBranchTestDatabase(t *testing.T, c embed.Cluster) (*sql.DB, string) {
+	t.Helper()
+	cn, err := c.GetCNService(0)
+	require.NoError(t, err)
+	dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port)
+	admin, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, admin.Close()) })
+	name := strings.ToLower(strings.ReplaceAll(testutils.GetDatabaseName(t), "/", "_"))
+	execSQLDB(t, t.Context(), admin, "create database `"+name+"`")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		execSQLDB(t, ctx, admin, "drop database `"+name+"`")
+	})
+	// Select the schema on every pooled connection.
+	db, err := sql.Open("mysql", dsn+name)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	return db, name
+}
+
 func execSQLDB(t *testing.T, ctx context.Context, db *sql.DB, stmt string) {
 	t.Helper()
 	_, err := db.ExecContext(ctx, stmt)

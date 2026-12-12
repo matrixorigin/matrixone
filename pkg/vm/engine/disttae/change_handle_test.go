@@ -48,19 +48,22 @@ func TestPartitionChangesHandleClose_CleansBufferedBatches(t *testing.T) {
 	tombstone.SetRowCount(1)
 
 	stub := &stubChangesHandle{}
+	resources := newTestVisibleStateResources()
+	resources.reserved = 123
 	handle := &PartitionChangesHandle{
 		mp:                  mp,
+		visibleResources:    resources,
 		currentChangeHandle: stub,
-		bufferedBatches: []queuedChangeBatch{{
-			data:      data,
-			tombstone: tombstone,
-		}},
+		stagedRange: &changeRangeBuffer{resources: resources, queued: []queuedChangeBatch{{
+			data: data, tombstone: tombstone, reservedBytes: 123,
+		}}},
 	}
 
 	require.NoError(t, handle.Close())
 	require.True(t, stub.closed)
 	require.Nil(t, handle.currentChangeHandle)
-	require.Nil(t, handle.bufferedBatches)
+	require.Nil(t, handle.stagedRange)
+	require.Zero(t, resources.reserved)
 }
 
 func TestPartitionChangesHandleNextWithSnapshotRecovery_UsesBufferedBatch(t *testing.T) {
@@ -73,12 +76,14 @@ func TestPartitionChangesHandleNextWithSnapshotRecovery_UsesBufferedBatch(t *tes
 	data.SetRowCount(1)
 	defer data.Clean(mp)
 
+	resources := newTestVisibleStateResources()
+	resources.reserved = 77
 	handle := &PartitionChangesHandle{
 		snapshotReadPolicy: engine.SnapshotReadPolicyVisibleState,
-		bufferedBatches: []queuedChangeBatch{{
-			data: data,
-			hint: engine.ChangesHandle_Snapshot,
-		}},
+		visibleResources:   resources,
+		stagedRange: &changeRangeBuffer{resources: resources, queued: []queuedChangeBatch{{
+			data: data, hint: engine.ChangesHandle_Snapshot, reservedBytes: 77,
+		}}},
 	}
 
 	gotData, gotTombstone, hint, err := handle.Next(context.Background(), mp)
@@ -86,7 +91,61 @@ func TestPartitionChangesHandleNextWithSnapshotRecovery_UsesBufferedBatch(t *tes
 	require.Same(t, data, gotData)
 	require.Nil(t, gotTombstone)
 	require.Equal(t, engine.ChangesHandle_Snapshot, hint)
-	require.Empty(t, handle.bufferedBatches)
+	require.False(t, handle.stagedRange.hasNext())
+	require.Zero(t, resources.reserved)
+}
+
+func TestPartitionChangesHandleSpillsReplayRangeAtCapacity(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	baseline := mp.CurrNB()
+
+	input := []queuedChangeBatch{
+		{data: makeBufferedTestBatch(t, mp, 7), hint: engine.ChangesHandle_Snapshot},
+		{data: makeBufferedTestBatch(t, mp, 8), tombstone: makeBufferedTestBatch(t, mp, 3), hint: engine.ChangesHandle_Tail_wip},
+		{tombstone: makeBufferedTestBatch(t, mp, 9), hint: engine.ChangesHandle_Tail_done},
+	}
+	resources := newTestVisibleStateResources()
+	resources.reserveErr = moerr.NewMPoolCapacityNoCtxf("test visible-state buffer limit")
+	resources.failAt = 2
+	handle := &PartitionChangesHandle{
+		mp: mp, visibleResources: resources, snapshotReadPolicy: engine.SnapshotReadPolicyVisibleState,
+		currentChangeHandle: &stubChangesHandle{next: func(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+			if len(input) == 0 {
+				return nil, nil, engine.ChangesHandle_Tail_done, nil
+			}
+			item := input[0]
+			input = input[1:]
+			return item.data, item.tombstone, item.hint, nil
+		}},
+	}
+	defer func() { require.NoError(t, handle.Close()) }()
+	check := func(bat *batch.Batch, expected []int64) {
+		t.Helper()
+		if expected == nil {
+			require.Nil(t, bat)
+			return
+		}
+		require.NotNil(t, bat)
+		defer bat.Clean(mp)
+		require.Equal(t, expected, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+	}
+	for _, expected := range []struct {
+		data, tombstone []int64
+		hint            engine.ChangesHandle_Hint
+	}{
+		{data: []int64{7}, hint: engine.ChangesHandle_Snapshot},
+		{data: []int64{8}, tombstone: []int64{3}, hint: engine.ChangesHandle_Tail_wip},
+		{tombstone: []int64{9}, hint: engine.ChangesHandle_Tail_done},
+	} {
+		data, tombstone, hint, err := handle.Next(t.Context(), mp)
+		require.NoError(t, err)
+		require.Equal(t, expected.hint, hint)
+		check(data, expected.data)
+		check(tombstone, expected.tombstone)
+	}
+	require.Zero(t, resources.reserved)
+	require.Equal(t, baseline, mp.CurrNB())
 }
 
 func TestPartitionChangesHandleRejectsInvalidInputs(t *testing.T) {
@@ -124,15 +183,24 @@ func TestPartitionChangesHandleBufferCurrentRangeCleansBatchReturnedWithError(t 
 	require.Positive(t, mp.CurrNB())
 
 	wantErr := moerr.NewInternalErrorNoCtx("partial change batch")
+	resources := newTestVisibleStateResources()
+	resources.reserveErr = moerr.NewMPoolCapacityNoCtxf("test visible-state buffer limit")
+	first := true
 	handle := &PartitionChangesHandle{
+		visibleResources: resources,
 		currentChangeHandle: &stubChangesHandle{
 			next: func(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+				if first {
+					first = false
+					return makeBufferedTestBatch(t, mp, 7), nil, engine.ChangesHandle_Tail_wip, nil
+				}
 				return data, nil, engine.ChangesHandle_Tail_wip, wantErr
 			},
 		},
 	}
 
 	require.ErrorIs(t, handle.bufferCurrentRange(context.Background(), mp), wantErr)
+	require.Zero(t, resources.reserved)
 	require.Zero(t, mp.CurrNB())
 }
 
@@ -150,10 +218,10 @@ func TestPartitionChangesHandleCloseUsesQueuedBatchAllocator(t *testing.T) {
 
 	handle := &PartitionChangesHandle{
 		mp: handleMP,
-		bufferedBatches: []queuedChangeBatch{{
+		stagedRange: &changeRangeBuffer{queued: []queuedChangeBatch{{
 			data: data,
 			mp:   batchMP,
-		}},
+		}}},
 	}
 	require.NoError(t, handle.Close())
 	require.Zero(t, batchMP.CurrNB())
@@ -192,9 +260,83 @@ func TestPartitionChangesHandleLoadCheckpointEntriesRejectsMalformedResponse(t *
 	}
 }
 
+func TestInitializeVisibleStateRangeRecoversConstructorFileNotFound(t *testing.T) {
+	fileNotFound := moerr.NewFileNotFoundNoCtx("gc-ed-object")
+	visibleStateCalls := 0
+	usedVisibleState, err := initializeVisibleStateRange(
+		func() error {
+			return fileNotFound
+		},
+		func(snapshotErr error) error {
+			visibleStateCalls++
+			require.Equal(t, fileNotFound, snapshotErr)
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	require.True(t, usedVisibleState)
+	require.Equal(t, 1, visibleStateCalls)
+}
+
+func TestInitializeVisibleStateRangePreservesNonRecoveryError(t *testing.T) {
+	initErr := moerr.NewInternalErrorNoCtx("snapshot initialization failed")
+	visibleStateCalls := 0
+	usedVisibleState, err := initializeVisibleStateRange(
+		func() error {
+			return initErr
+		},
+		func(error) error {
+			visibleStateCalls++
+			return nil
+		},
+	)
+	require.Equal(t, initErr, err)
+	require.False(t, usedVisibleState)
+	require.Zero(t, visibleStateCalls)
+}
+
+func TestInitializeVisibleStateRangeKeepsSnapshotReaderOnSuccess(t *testing.T) {
+	visibleStateCalls := 0
+	usedVisibleState, err := initializeVisibleStateRange(
+		func() error {
+			return nil
+		},
+		func(error) error {
+			visibleStateCalls++
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	require.False(t, usedVisibleState)
+	require.Zero(t, visibleStateCalls)
+}
+
+func TestInitializeVisibleStateRangePropagatesRecoveryFailure(t *testing.T) {
+	visibleStateErr := moerr.NewInternalErrorNoCtx("visible-state initialization failed")
+	usedVisibleState, err := initializeVisibleStateRange(
+		func() error {
+			return moerr.NewFileNotFoundNoCtx("gc-ed-object")
+		},
+		func(error) error {
+			return visibleStateErr
+		},
+	)
+	require.Equal(t, visibleStateErr, err)
+	require.True(t, usedVisibleState)
+}
+
 type stubChangesHandle struct {
 	closed bool
 	next   func(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error)
+}
+
+func makeBufferedTestBatch(t *testing.T, mp *mpool.MPool, value int64) *batch.Batch {
+	t.Helper()
+	data := batch.NewWithSize(1)
+	data.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	require.NoError(t, vector.AppendFixed(data.Vecs[0], value, false, mp))
+	data.SetRowCount(1)
+	return data
 }
 
 func (s *stubChangesHandle) Next(ctx context.Context, mp *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {

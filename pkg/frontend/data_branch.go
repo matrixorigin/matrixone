@@ -43,10 +43,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/panjf2000/ants/v2"
 	"go.uber.org/zap"
@@ -54,23 +54,8 @@ import (
 
 const dataBranchMetadataIDBatchSize = 512
 
-func isDataBranchUserVisibleColumn(col *plan.ColDef) bool {
-	if col == nil {
-		return false
-	}
-	if col.Hidden {
-		return false
-	}
-	switch col.Name {
-	case catalog.Row_ID, catalog.FakePrimaryKeyColName, catalog.CPrimaryKeyColName:
-		return false
-	default:
-		return true
-	}
-}
-
 func isDataBranchWritableColumn(col *plan.ColDef) bool {
-	return isDataBranchUserVisibleColumn(col) && col.GeneratedCol == nil
+	return catalog.IsUserVisibleColumn(col) && col.GeneratedCol == nil
 }
 
 func dataBranchGeneratedColumnsEqual(left, right *plan.GeneratedCol) bool {
@@ -134,7 +119,7 @@ func dataBranchGeneratedExprColumn(tblDef *plan.TableDef, pos int32) *plan.ColDe
 	// definitions may prefix rowid or contain other internal hidden columns.
 	var generatedExprPos int32
 	for _, col := range tblDef.Cols {
-		if !isDataBranchUserVisibleColumn(col) {
+		if !catalog.IsUserVisibleColumn(col) {
 			continue
 		}
 		if generatedExprPos == pos {
@@ -191,7 +176,7 @@ func dataBranchFakePKColIdxes(tblDef *plan.TableDef) []int {
 		if col.Name == catalog.Row_ID {
 			continue
 		}
-		if isDataBranchUserVisibleColumn(col) {
+		if catalog.IsUserVisibleColumn(col) {
 			idxes = append(idxes, dataIdx)
 		}
 		dataIdx++
@@ -208,6 +193,39 @@ func newBranchHashmapAllocator(limitRate float64) *branchHashmapAllocator {
 	return &branchHashmapAllocator{
 		upstream:  malloc.GetDefault(nil),
 		throttler: throttler,
+	}
+}
+
+type dataBranchVisibleStateRecoveryResources struct {
+	allocator *branchHashmapAllocator
+}
+
+func (r *dataBranchVisibleStateRecoveryResources) NewVisibleStateStore() (engine.VisibleStateStore, error) {
+	if r == nil || r.allocator == nil {
+		return nil, moerr.NewInternalErrorNoCtx("data branch visible-state recovery requires an allocator")
+	}
+	return databranchutils.NewVisibleStateStore(r.allocator, r.allocator.throttler)
+}
+
+func (r *dataBranchVisibleStateRecoveryResources) ReserveBuffer(bytes int64) error {
+	if bytes <= 0 {
+		return nil
+	}
+	if r == nil || r.allocator == nil || r.allocator.throttler == nil {
+		return moerr.NewInternalErrorNoCtx("data branch visible-state recovery requires a memory throttler")
+	}
+	if _, ok := r.allocator.throttler.Acquire(bytes); !ok {
+		return moerr.NewMPoolCapacityNoCtxf(
+			"data branch visible-state recovery cannot reserve %d buffered bytes",
+			bytes,
+		)
+	}
+	return nil
+}
+
+func (r *dataBranchVisibleStateRecoveryResources) ReleaseBuffer(bytes int64) {
+	if bytes > 0 && r != nil && r.allocator != nil && r.allocator.throttler != nil {
+		r.allocator.throttler.Release(bytes)
 	}
 }
 
@@ -856,6 +874,12 @@ func diffMergeAgency(
 			}
 		}
 	}
+	ctx = logtailreplay.WithCheckpointObjectReuse(ctx)
+	catalogHistory := &branchCatalogHistory{
+		dbLowerBounds: make(map[dbCreatedTimeLowerBoundKey]types.TS),
+		tableCTS:      make(map[tableCreationCommitTSKey]types.TS),
+	}
+	ctx = context.WithValue(ctx, branchCatalogHistoryKey{}, catalogHistory)
 
 	if diffStmt != nil {
 		if diffStmt.OutputOpt != nil && len(diffStmt.OutputOpt.DirPath) != 0 {
@@ -871,6 +895,7 @@ func diffMergeAgency(
 			return
 		}
 	} else if mergeStmt != nil {
+		copt.merge = true
 		copt.conflictOpt = mergeStmt.ConflictOpt
 		copt.expandUpdate = true
 		if tblStuff, err = getTableStuff(
@@ -898,11 +923,14 @@ func diffMergeAgency(
 	}
 	defer tblStuff.worker.Release()
 
-	if dagInfo, err = decideLCABranchTSFromBranchDAG(
-		ctx, ses, bh, tblStuff,
-	); err != nil {
+	dag, err := constructBranchDAG(ctx, ses, bh)
+	if err != nil {
+		return err
+	}
+	if dagInfo, err = decideLCABranchTSFromBranchDAG(ctx, tblStuff, dag); err != nil {
 		return
 	}
+	catalogHistory.setLineageTables(dag, dagInfo)
 	if err = reconcileDataBranchEndpointSchema(ctx, ses, bh, &tblStuff, &dagInfo); err != nil {
 		return
 	}
@@ -1182,7 +1210,7 @@ func getTableStuff(
 		tblStuff.def.colNames = append(tblStuff.def.colNames, col.Name)
 		tblStuff.def.colTypes = append(tblStuff.def.colTypes, t)
 
-		if isDataBranchUserVisibleColumn(col) {
+		if catalog.IsUserVisibleColumn(col) {
 			tblStuff.def.visibleIdxes = append(tblStuff.def.visibleIdxes, len(tblStuff.def.colNames)-1)
 		}
 		if isDataBranchWritableColumn(col) {
@@ -1250,7 +1278,7 @@ func reconcileDataBranchEndpointSchema(
 	tarDef := tables.tarRel.GetTableDef(ctx)
 	baseDef := tables.baseRel.GetTableDef(ctx)
 	resolveBaseColumn := dataBranchEndpointColumnResolver(func(tarCol *plan.ColDef) *plan.ColDef {
-		return dataBranchColumnDefByLogicalName(baseDef, tarCol)
+		return catalog.FindLineageColumnByName(baseDef, tarCol)
 	})
 
 	if tables.tarRel.GetTableID(ctx) == tables.baseRel.GetTableID(ctx) {
@@ -1259,19 +1287,34 @@ func reconcileDataBranchEndpointSchema(
 		}
 	} else if dagInfo.hasLCA() {
 		tarSP, baseSP := tables.resolvedSnapshots(ses)
-		tarDefs, err := dataBranchPathTableDefs(
+		tarDefs, tarLCAVisibleAt, err := dataBranchPathTableDefs(
 			ctx, ses, bh, tables.tarRel, tarSP,
 			dagInfo.pathFromLCAToTar, dagInfo.pathFromLCAToTarTS,
 		)
 		if err != nil {
 			return err
 		}
-		baseDefs, err := dataBranchPathTableDefs(
+		baseDefs, baseLCAVisibleAt, err := dataBranchPathTableDefs(
 			ctx, ses, bh, tables.baseRel, baseSP,
 			dagInfo.pathFromLCAToBase, dagInfo.pathFromLCAToBaseTS,
 		)
 		if err != nil {
 			return err
+		}
+		// An endpoint opened at a named snapshot already proves that its
+		// physical table was committed at that snapshot.
+		if tables.tarSnap != nil && tables.tarSnap.TS != nil && tables.tarRel.GetTableID(ctx) == dagInfo.lcaTableId {
+			tarLCAVisibleAt = tarSP
+		}
+		if tables.baseSnap != nil && tables.baseSnap.TS != nil && tables.baseRel.GetTableID(ctx) == dagInfo.lcaTableId {
+			baseLCAVisibleAt = baseSP
+		}
+		tables.lcaStart = dagInfo.lcaStartFromVisibility(tarSP, baseSP, tarLCAVisibleAt, baseLCAVisibleAt)
+		if !tables.lcaStart.IsEmpty() {
+			logutil.Info("DataBranch-LCA-VisibleStart",
+				zap.Uint64("table-id", dagInfo.lcaTableId),
+				zap.String("snapshot-ts", tables.lcaStart.ToString()),
+			)
 		}
 		endpointColumns, err := dataBranchLineageEndpointColumns(
 			tarDefs, dagInfo.pathFromLCAToTarLineageOnly,
@@ -1300,8 +1343,8 @@ func reconcileDataBranchEndpointSchema(
 			if baseCol := endpointColumns[strings.ToLower(tarCol.Name)]; baseCol != nil {
 				return baseCol
 			}
-			if !isDataBranchUserVisibleColumn(tarCol) {
-				return dataBranchColumnDefByLogicalName(baseDef, tarCol)
+			if !catalog.IsUserVisibleColumn(tarCol) {
+				return catalog.FindLineageColumnByName(baseDef, tarCol)
 			}
 			return nil
 		}
@@ -1385,28 +1428,9 @@ func diffOnBase(
 		wg.Done()
 	}()
 
-	var (
-		tarHandle  []engine.ChangesHandle
-		baseHandle []engine.ChangesHandle
-	)
-
-	closeHandle := func() {
-		for _, h := range tarHandle {
-			if h != nil {
-				_ = h.Close()
-			}
-		}
-		for _, h := range baseHandle {
-			if h != nil {
-				_ = h.Close()
-			}
-		}
-		tarHandle = nil
-		baseHandle = nil
-	}
-
+	var tarHandle []engine.ChangesHandle
 	defer func() {
-		closeHandle()
+		closeDataBranchChangeHandles(tarHandle)
 	}()
 
 	if dagInfo.hasLCA() {
@@ -1439,7 +1463,7 @@ func diffOnBase(
 				}
 				for _, endpointCreationTS := range endpointCTS {
 					var zeroHistory bool
-					tblStuff.lcaRel, tblStuff.lcaCTS, zeroHistory, err =
+					tblStuff.lcaRel, tblStuff.lcaStart, zeroHistory, err =
 						resolveSameTransactionDataBranchRelation(
 							ctx, ses, bh, dagInfo.lcaTableId, lcaProbe,
 							endpointCreationTS, historicalErr,
@@ -1455,8 +1479,8 @@ func diffOnBase(
 				}
 			}
 		}
-		if !tblStuff.lcaHasZeroHistory {
-			if tblStuff.lcaCTS.IsEmpty() {
+		if !tblStuff.lcaHasZeroHistory && tblStuff.tarRel.GetTableID(ctx) != tblStuff.baseRel.GetTableID(ctx) {
+			if tblStuff.lcaStart.IsEmpty() {
 				lcaCTS, ctsErr := getTablesCreationCommitTS(
 					ctx, ses, tblStuff.lcaRel, tblStuff.lcaRel,
 					[]types.TS{lcaProbe, lcaProbe},
@@ -1470,36 +1494,42 @@ func diffOnBase(
 						dagInfo.lcaTableId,
 					)
 				}
-				tblStuff.lcaCTS = lcaCTS[0]
+				tblStuff.lcaStart = lcaCTS[0]
 			}
-			if tblStuff.lcaCTS.GT(&tarSp) || tblStuff.lcaCTS.GT(&baseSp) {
+			if tblStuff.lcaStart.GT(&tarSp) || tblStuff.lcaStart.GT(&baseSp) {
 				return moerr.NewInternalErrorNoCtxf(
 					"data branch: LCA table %d was created after an endpoint snapshot",
 					dagInfo.lcaTableId,
 				)
 			}
-		} else {
+		} else if tblStuff.lcaHasZeroHistory {
 			logutil.Info("DataBranch-LCA-ZeroHistory",
 				zap.Uint64("table-id", dagInfo.lcaTableId),
 			)
 		}
 	}
 
-	if tarHandle, baseHandle, err = constructChangeHandle(
+	var openBase dataBranchChangeOpener
+	if tarHandle, openBase, err = constructChangeHandle(
 		ctx, ses, bh, tblStuff, &dagInfo, pkFilter, betweenFrom, betweenTo,
 	); err != nil {
 		return
 	}
 
-	if err = hashDiff(
+	return hashDiff(
 		ctx, ses, bh, tblStuff, dagInfo,
-		copt, emit, tarHandle, baseHandle, pickKeyHashmap,
-	); err != nil {
-		return
-	}
+		copt, emit, tarHandle, openBase, pickKeyHashmap,
+	)
+}
 
-	closeHandle()
-	return
+type dataBranchChangeOpener func(context.Context) ([]engine.ChangesHandle, error)
+
+func closeDataBranchChangeHandles(handles []engine.ChangesHandle) {
+	for _, h := range handles {
+		if h != nil {
+			_ = h.Close()
+		}
+	}
 }
 
 func isSchemaEquivalent(leftDef, rightDef *plan.TableDef) bool {
@@ -1544,7 +1574,7 @@ func checkDataBranchPrimaryKeyCompatibilityWithResolver(
 	compatible := tarKind == baseKind && len(tarNames) == len(baseNames)
 	if compatible && tarKind != fakeKind {
 		for i := range tarNames {
-			tarCol := dataBranchColumnDefByName(tarDef, tarNames[i])
+			tarCol := catalog.FindColumnByName(tarDef, tarNames[i])
 			if tarCol == nil {
 				compatible = false
 				break
@@ -1579,7 +1609,7 @@ func checkSchemaCompatibility(tarDef, baseDef *plan.TableDef) (commonIdxes, comm
 	return checkSchemaCompatibilityWithResolver(
 		tarDef, baseDef,
 		func(tarCol *plan.ColDef) *plan.ColDef {
-			return dataBranchColumnDefByLogicalName(baseDef, tarCol)
+			return catalog.FindLineageColumnByName(baseDef, tarCol)
 		},
 	)
 }
@@ -1600,7 +1630,7 @@ func checkSchemaCompatibilityWithResolver(
 			continue
 		}
 		name := strings.ToLower(col.Name)
-		if isDataBranchUserVisibleColumn(col) {
+		if catalog.IsUserVisibleColumn(col) {
 			baseVisibleColMap[name] = col
 		}
 	}
@@ -1647,7 +1677,7 @@ func checkSchemaCompatibilityWithResolver(
 				commonIdxes = append(commonIdxes, dataIdx)
 				commonColNameSet[name] = true
 				commonColNameSet[strings.ToLower(baseCol.Name)] = true
-				if isDataBranchUserVisibleColumn(tarCol) {
+				if catalog.IsUserVisibleColumn(tarCol) {
 					commonVisibleIdxes = append(commonVisibleIdxes, dataIdx)
 				}
 				delete(baseVisibleColMap, strings.ToLower(baseCol.Name))
@@ -1659,7 +1689,7 @@ func checkSchemaCompatibilityWithResolver(
 				return
 			}
 		} else {
-			if isDataBranchUserVisibleColumn(tarCol) {
+			if catalog.IsUserVisibleColumn(tarCol) {
 				tarOnlyIdxes = append(tarOnlyIdxes, dataIdx)
 			}
 		}
@@ -1915,7 +1945,7 @@ func constructChangeHandle(
 	betweenFrom, betweenTo *types.TS,
 ) (
 	tarHandle []engine.ChangesHandle,
-	baseHandle []engine.ChangesHandle,
+	openBase dataBranchChangeOpener,
 	err error,
 ) {
 	var (
@@ -1928,7 +1958,7 @@ func constructChangeHandle(
 	defer func() {
 		fields := []zap.Field{
 			zap.Int("target-handle-cnt", len(tarHandle)),
-			zap.Int("base-handle-cnt", len(baseHandle)),
+			zap.Int("base-range-cnt", len(baseRange.rel)),
 			zap.Duration("duration", time.Since(start)),
 		}
 		if err != nil {
@@ -1953,12 +1983,17 @@ func constructChangeHandle(
 		bFrom := betweenFrom.Next()
 		bTo := *betweenTo
 		j := 0
+		boundaries := make([]engine.Relation, 0, len(tarRange.rel))
 		for i := range tarRange.rel {
+			startBoundary := tarRange.startBoundary(i)
 			// Intersect: from = max(original, bFrom), end = min(original, bTo)
 			f := tarRange.from[i]
 			e := tarRange.end[i]
 			if bFrom.GT(&f) {
 				f = bFrom
+				// The lineage boundary represents the state immediately before
+				// the original range, not an arbitrary BETWEEN lower bound.
+				startBoundary = nil
 			}
 			if bTo.LT(&e) {
 				e = bTo
@@ -1967,12 +2002,14 @@ func constructChangeHandle(
 				tarRange.from[j] = f
 				tarRange.end[j] = e
 				tarRange.rel[j] = tarRange.rel[i]
+				boundaries = append(boundaries, startBoundary)
 				j++
 			}
 		}
 		tarRange.from = tarRange.from[:j]
 		tarRange.end = tarRange.end[:j]
 		tarRange.rel = tarRange.rel[:j]
+		tarRange.startBoundaryRel = boundaries
 	}
 	tarHydrationRel := tables.tarRel
 	tarHydrationSnapshot := tarSnapshot
@@ -1984,6 +2021,8 @@ func constructChangeHandle(
 		tarHydrationSnapshot = *betweenTo
 	}
 	targetDef := tables.tarRel.GetTableDef(ctx)
+	resources := &dataBranchVisibleStateRecoveryResources{allocator: tables.hashmapAllocator}
+	ctx = engine.WithVisibleStateRecoveryResources(ctx, resources)
 
 	// collectFn dispatches to the PK-filtered or plain CollectChanges variant.
 	collectFn := func(
@@ -2017,8 +2056,14 @@ func constructChangeHandle(
 				sourceMapping, len(tables.def.colNames),
 			)
 		}
+		collectCtx := ctx
+		if startBoundary := tarRange.startBoundary(i); startBoundary != nil {
+			collectCtx = engine.WithVisibleStateStartRelation(
+				collectCtx, startBoundary,
+			)
+		}
 		if handle, err = collectFn(
-			ctx,
+			collectCtx,
 			tarRange.rel[i],
 			tarRange.from[i],
 			tarRange.end[i],
@@ -2052,42 +2097,48 @@ func constructChangeHandle(
 		}
 	}
 
-	for i := range baseRange.rel {
-		collectStart := time.Now()
-		var (
-			sourceMapping   []int
-			needsProjection bool
-		)
-		if baseRange.rel[i].GetTableID(ctx) != tables.baseRel.GetTableID(ctx) {
-			if sourceMapping, err = dataBranchSourceColToTargetIdx(
-				baseRange.rel[i].GetTableDef(ctx), targetDef, tables.def.colNames,
-				tables.def.tarOnlyIdxes,
-			); err != nil {
-				return
-			}
-			needsProjection = dataBranchNeedsHistoricalProjection(
-				sourceMapping, len(tables.def.colNames),
+	// A MERGE can derive its destination scope from the source delta before
+	// opening the destination, which may reconstruct historical snapshots.
+	openBase = func(ctx context.Context) (handles []engine.ChangesHandle, err error) {
+		ctx = engine.WithVisibleStateRecoveryResources(ctx, resources)
+		for i := range baseRange.rel {
+			collectStart := time.Now()
+			var (
+				sourceMapping   []int
+				needsProjection bool
 			)
-		}
-		if handle, err = collectFn(
-			ctx,
-			baseRange.rel[i],
-			baseRange.from[i],
-			baseRange.end[i],
-			ses.proc.Mp(),
-		); err != nil {
-			return
-		}
-		logutil.Info("DataBranch-CollectChanges-Open",
-			zap.String("side", "base"),
-			zap.Uint64("table-id", baseRange.rel[i].GetTableID(ctx)),
-			zap.String("from", baseRange.from[i].ToString()),
-			zap.String("to", baseRange.end[i].ToString()),
-			zap.Bool("has-handle", handle != nil),
-			zap.Duration("duration", time.Since(collectStart)),
-		)
-
-		if handle != nil {
+			if baseRange.rel[i].GetTableID(ctx) != tables.baseRel.GetTableID(ctx) {
+				if sourceMapping, err = dataBranchSourceColToTargetIdx(
+					baseRange.rel[i].GetTableDef(ctx), targetDef, tables.def.colNames,
+					tables.def.tarOnlyIdxes,
+				); err != nil {
+					return
+				}
+				needsProjection = dataBranchNeedsHistoricalProjection(
+					sourceMapping, len(tables.def.colNames),
+				)
+			}
+			collectCtx := ctx
+			if startBoundary := baseRange.startBoundary(i); startBoundary != nil {
+				collectCtx = engine.WithVisibleStateStartRelation(collectCtx, startBoundary)
+			}
+			handle, err := collectFn(
+				collectCtx, baseRange.rel[i], baseRange.from[i], baseRange.end[i], ses.proc.Mp(),
+			)
+			if err != nil {
+				return handles, err
+			}
+			logutil.Info("DataBranch-CollectChanges-Open",
+				zap.String("side", "base"),
+				zap.Uint64("table-id", baseRange.rel[i].GetTableID(ctx)),
+				zap.String("from", baseRange.from[i].ToString()),
+				zap.String("to", baseRange.end[i].ToString()),
+				zap.Bool("has-handle", handle != nil),
+				zap.Duration("duration", time.Since(collectStart)),
+			)
+			if handle == nil {
+				continue
+			}
 			if needsProjection {
 				handle = &historicalDataBranchChangesHandle{
 					inner:            handle,
@@ -2096,17 +2147,19 @@ func constructChangeHandle(
 					ses:              ses,
 					endpointRel:      tables.baseRel,
 					endpointSnapshot: baseSnapshot,
-					hydrate: baseRange.rel[i].GetTableID(ctx) !=
-						tables.baseRel.GetTableID(ctx),
+					hydrate:          baseRange.rel[i].GetTableID(ctx) != tables.baseRel.GetTableID(ctx),
 				}
 			}
-			baseHandle = append(baseHandle, handle)
+			handles = append(handles, handle)
 		}
+		return
 	}
 
 	return
 }
 
+// dataBranchPathTableDefs returns the schema at each lineage edge and the
+// snapshot where the first ancestor was opened with its physical ID.
 func dataBranchPathTableDefs(
 	ctx context.Context,
 	ses *Session,
@@ -2115,43 +2168,46 @@ func dataBranchPathTableDefs(
 	endpointSP types.TS,
 	path []uint64,
 	pathTS []types.TS,
-) ([]*plan.TableDef, error) {
+) (defs []*plan.TableDef, ancestorVisibleAt types.TS, err error) {
 	if len(path) == 0 || len(path) != len(pathTS) {
-		return nil, moerr.NewInternalErrorNoCtx("data branch: invalid schema lineage path")
+		return nil, types.TS{}, moerr.NewInternalErrorNoCtx("data branch: invalid schema lineage path")
 	}
-	defs := make([]*plan.TableDef, len(path))
-	var endpointCTS types.TS
+	defs = make([]*plan.TableDef, len(path))
+	childRel, childSnapshot := endpointRel, endpointSP
+	var childCreation types.TS
 	for i := len(path) - 1; i >= 0; i-- {
 		nodeID := path[i]
 		if i == len(path)-1 {
 			defs[i] = endpointRel.GetTableDef(ctx)
 			continue
 		}
-		snapshot := dataBranchCollectRelationSnapshot(endpointSP, pathTS[i+1], false).ToTimestamp()
+		snapshotTS := dataBranchCollectRelationSnapshot(endpointSP, pathTS[i+1], false)
+		snapshot := snapshotTS.ToTimestamp()
 		rel, err := getRelationById(
 			ctx, ses, bh, nodeID, &plan.Snapshot{
 				Tenant: &plan.SnapshotTenant{TenantID: ses.GetAccountId()},
 				TS:     &snapshot,
 			},
 		)
+		var nodeCreation types.TS
 		if err != nil {
 			historicalErr := err
-			if endpointCTS.IsEmpty() {
+			if childCreation.IsEmpty() {
 				cts, ctsErr := getTablesCreationCommitTS(
-					ctx, ses, endpointRel, endpointRel,
-					[]types.TS{endpointSP, endpointSP},
+					ctx, ses, childRel, childRel,
+					[]types.TS{childSnapshot, childSnapshot},
 				)
 				if ctsErr != nil || len(cts) == 0 {
-					return nil, historicalErr
+					return nil, types.TS{}, historicalErr
 				}
-				endpointCTS = cts[0]
+				childCreation = cts[0]
 			}
 			var zeroHistory bool
-			rel, _, zeroHistory, err = resolveSameTransactionDataBranchRelation(
-				ctx, ses, bh, nodeID, pathTS[i+1], endpointCTS, historicalErr,
+			rel, nodeCreation, zeroHistory, err = resolveSameTransactionDataBranchRelation(
+				ctx, ses, bh, nodeID, pathTS[i+1], childCreation, historicalErr,
 			)
 			if err != nil {
-				return nil, err
+				return nil, types.TS{}, err
 			}
 			if zeroHistory {
 				// The child clone materializes the source schema. A parent with no
@@ -2160,10 +2216,18 @@ func dataBranchPathTableDefs(
 				defs[i] = defs[i+1]
 				continue
 			}
+			if nodeCreation.GT(&snapshotTS) {
+				snapshotTS = nodeCreation
+			}
+		} else if i == 0 && rel.GetTableID(ctx) == nodeID {
+			// getRelationById opens an independent snapshot workspace.
+			// A same-transaction recovery above cannot prove visibility here.
+			ancestorVisibleAt = snapshotTS
 		}
+		childRel, childSnapshot, childCreation = rel, snapshotTS, nodeCreation
 		defs[i] = rel.GetTableDef(ctx)
 	}
-	return defs, nil
+	return defs, ancestorVisibleAt, nil
 }
 
 func resolveSameTransactionDataBranchRelation(
@@ -2175,13 +2239,28 @@ func resolveSameTransactionDataBranchRelation(
 	endpointCTS types.TS,
 	historicalErr error,
 ) (rel engine.Relation, nodeCTS types.TS, zeroHistory bool, err error) {
-	fallbackSnapshotPB := endpointCTS.ToTimestamp()
-	rel, err = getRelationById(
-		ctx, ses, bh, nodeID, &plan2.Snapshot{
+	history, _ := ctx.Value(branchCatalogHistoryKey{}).(*branchCatalogHistory)
+	var provenCreation types.TS
+	if history != nil {
+		provenCreation = history.creationFromVisibility[nodeID]
+	}
+
+	openAt := func(snap types.TS) (engine.Relation, error) {
+		ts := snap.ToTimestamp()
+		return getRelationById(ctx, ses, bh, nodeID, &plan2.Snapshot{
 			Tenant: &plan.SnapshotTenant{TenantID: ses.GetAccountId()},
-			TS:     &fallbackSnapshotPB,
-		},
-	)
+			TS:     &ts,
+		})
+	}
+	if provenCreation.GT(&nodeSnapshot) && provenCreation.LE(&endpointCTS) {
+		rel, err = openAt(provenCreation)
+		if err != nil {
+			return nil, types.TS{}, false, err
+		}
+		return rel, provenCreation, false, nil
+	}
+
+	rel, err = openAt(endpointCTS)
 	if err != nil {
 		if isMissingDataBranchRelationByID(historicalErr) &&
 			isMissingDataBranchRelationByID(err) &&
@@ -2198,6 +2277,31 @@ func resolveSameTransactionDataBranchRelation(
 		err = historicalErr
 		return
 	}
+	if isMissingDataBranchRelationByID(historicalErr) && nodeSnapshot.LT(&endpointCTS) {
+		// If the same physical table becomes visible exactly at this commit,
+		// the commit is its creation boundary even if the original catalog
+		// row is no longer available to a snapshot reader.
+		beforeCommit := endpointCTS.Prev()
+		beforeErr := historicalErr
+		if beforeCommit != nodeSnapshot {
+			_, beforeErr = openAt(beforeCommit)
+		}
+		if isMissingDataBranchRelationByID(beforeErr) {
+			if history != nil {
+				if history.creationFromVisibility == nil {
+					history.creationFromVisibility = make(map[uint64]types.TS)
+				}
+				history.creationFromVisibility[nodeID] = endpointCTS
+			}
+			logutil.Info("DataBranch-TableCTS-Resolve-Done",
+				zap.Uint64("table-id", nodeID),
+				zap.String("path", "SnapshotVisibility"),
+				zap.String("commit-ts", endpointCTS.ToString()),
+			)
+			return rel, endpointCTS, false, nil
+		}
+	}
+
 	ctsList, ctsErr := getTablesCreationCommitTS(
 		ctx, ses, rel, rel, []types.TS{endpointCTS, endpointCTS},
 	)
@@ -2220,24 +2324,24 @@ func dataBranchColumnReachesLCA(
 	}
 	current := endpointCol
 	for i := len(pathDefs) - 2; i >= 0; i-- {
-		previous := dataBranchColumnDefByName(pathDefs[i], current.Name)
+		previous := catalog.FindColumnByName(pathDefs[i], current.Name)
 		if previous == nil && !lineageOnly[i+1] {
 			// An in-place rename on an ordinary clone edge can keep OriginName,
 			// which links the descendant name back to its ancestor column.
-			previous = dataBranchColumnDefByLogicalName(pathDefs[i], current)
+			previous = catalog.FindLineageColumnByName(pathDefs[i], current)
 		}
 		if previous == nil {
 			// COPY ALTER may not retain OriginName, but a pure rename preserves
 			// the stable physical identity for the whole visible schema. COPY
 			// ALTER coordinates are table-local, so a partial identity match is
 			// not sufficient: ADD/reorder can reuse another column's old pair.
-			previous = dataBranchColumnDefByRenameIdentity(
+			previous = catalog.FindRenamedLineageColumn(
 				pathDefs[i], pathDefs[i+1], current,
 			)
 		}
 		if previous == nil {
 			for j := i - 1; j >= 0; j-- {
-				if dataBranchColumnDefByLogicalName(pathDefs[j], endpointCol) != nil {
+				if catalog.FindLineageColumnByName(pathDefs[j], endpointCol) != nil {
 					return false, nil, true
 				}
 			}
@@ -2248,62 +2352,16 @@ func dataBranchColumnReachesLCA(
 	return true, current, false
 }
 
-func dataBranchColumnDefByRenameIdentity(
-	previousDef *plan.TableDef,
-	currentDef *plan.TableDef,
-	currentCol *plan.ColDef,
-) *plan.ColDef {
-	previousCol := dataBranchColumnDefByIdentity(previousDef, currentCol)
-	if previousCol == nil || strings.EqualFold(previousCol.Name, currentCol.Name) ||
-		dataBranchColumnDefByName(currentDef, previousCol.Name) != nil {
-		return nil
-	}
-
-	previousVisible := 0
-	currentVisible := 0
-	matchedPrevious := make(map[*plan.ColDef]struct{})
-	for _, col := range previousDef.Cols {
-		if isDataBranchUserVisibleColumn(col) {
-			previousVisible++
-		}
-	}
-	for _, col := range currentDef.Cols {
-		if !isDataBranchUserVisibleColumn(col) {
-			continue
-		}
-		currentVisible++
-		matched := dataBranchColumnDefByIdentity(previousDef, col)
-		if matched == nil || !isDataBranchUserVisibleColumn(matched) {
-			return nil
-		}
-		if _, duplicate := matchedPrevious[matched]; duplicate {
-			return nil
-		}
-		matchedPrevious[matched] = struct{}{}
-		if sameName := dataBranchColumnDefByName(previousDef, col.Name); sameName != nil {
-			if sameName != matched {
-				return nil
-			}
-		} else if dataBranchColumnDefByName(currentDef, matched.Name) != nil {
-			return nil
-		}
-	}
-	if previousVisible != currentVisible {
-		return nil
-	}
-	return previousCol
-}
-
 func dataBranchLCASchemaContainsColumn(lcaDef *plan.TableDef, col *plan.ColDef) bool {
 	if lcaDef == nil || col == nil {
 		return false
 	}
-	if dataBranchColumnDefByName(lcaDef, col.Name) != nil {
+	if catalog.FindColumnByName(lcaDef, col.Name) != nil {
 		return true
 	}
 	originName := col.GetOriginCaseName()
 	return !strings.EqualFold(originName, col.Name) &&
-		dataBranchColumnDefByName(lcaDef, originName) != nil
+		catalog.FindColumnByName(lcaDef, originName) != nil
 }
 
 func validateDataBranchColumnLineage(
@@ -2331,20 +2389,20 @@ func dataBranchLineageEndpointColumns(
 	baseEndpoint := baseDefs[len(baseDefs)-1]
 	endpointColumns := make(map[string]*plan.ColDef, len(tarEndpoint.Cols))
 	for _, tarCol := range tarEndpoint.Cols {
-		if !isDataBranchUserVisibleColumn(tarCol) {
+		if !catalog.IsUserVisibleColumn(tarCol) {
 			continue
 		}
 		tarReachesLCA, tarLCACol, tarRedefined := dataBranchColumnReachesLCA(
 			tarDefs, tarLineageOnly, tarCol,
 		)
-		baseCol := dataBranchColumnDefByLogicalName(baseEndpoint, tarCol)
+		baseCol := catalog.FindLineageColumnByName(baseEndpoint, tarCol)
 		if baseCol == nil && tarReachesLCA && !tarRedefined {
 			// A rename without OriginName can only be proved by both endpoint
 			// columns reaching the same logical LCA column. Endpoint-local
 			// ColId/Seqnum values alone are insufficient because sibling ALTERs
 			// and hidden columns can independently reuse them.
 			for _, candidate := range baseEndpoint.Cols {
-				if !isDataBranchUserVisibleColumn(candidate) {
+				if !catalog.IsUserVisibleColumn(candidate) {
 					continue
 				}
 				candidateReachesLCA, candidateLCACol, candidateRedefined :=
@@ -2362,7 +2420,7 @@ func dataBranchLineageEndpointColumns(
 				baseCol = candidate
 			}
 		}
-		if baseCol == nil || !isDataBranchUserVisibleColumn(baseCol) {
+		if baseCol == nil || !catalog.IsUserVisibleColumn(baseCol) {
 			continue
 		}
 		baseReachesLCA, baseLCACol, baseRedefined := dataBranchColumnReachesLCA(
@@ -2404,27 +2462,9 @@ func decideCollectRange(
 	err error,
 ) {
 
-	var (
-		tarCTS  types.TS
-		baseCTS types.TS
-
-		tblCommitTS []types.TS
-
-		tarTableID  = tables.tarRel.GetTableID(ctx)
-		baseTableID = tables.baseRel.GetTableID(ctx)
-	)
-
+	tarTableID := tables.tarRel.GetTableID(ctx)
+	baseTableID := tables.baseRel.GetTableID(ctx)
 	tarSp, baseSp := tables.resolvedSnapshots(ses)
-
-	if tblCommitTS, err = getTablesCreationCommitTS(
-		ctx, ses, tables.tarRel, tables.baseRel,
-		[]types.TS{tarSp, baseSp},
-	); err != nil {
-		return
-	}
-
-	tarCTS = tblCommitTS[0]
-	baseCTS = tblCommitTS[1]
 
 	// ============================================================
 	// Running example used throughout the comments below.
@@ -2488,6 +2528,35 @@ func decideCollectRange(
 			}
 			// base collect nothing
 		}
+		return
+	}
+
+	explicitTxn := ses.GetTxnHandler().InMultiStmtTransactionMode()
+	resolveEndpoint := func(rel engine.Relation, tableID uint64, snap types.TS, path []uint64) (types.TS, error) {
+		// An explicit transaction can see uncommitted catalog writes. Check its
+		// endpoints before CollectChanges reads their committed history.
+		if !explicitTxn && !dagInfo.hasLCA() && len(path) == 1 {
+			// This side reads from the beginning of its physical history.
+			return types.TS{}, nil
+		}
+		// The resolved LCA boundary also bounds changes for the endpoint
+		// that is the same physical table.
+		if tableID == dagInfo.lcaTableId && !tables.lcaStart.IsEmpty() && tables.lcaStart.LE(&snap) {
+			return tables.lcaStart, nil
+		}
+		timestamps, err := getTablesCreationCommitTS(ctx, ses, rel, rel, []types.TS{snap, snap})
+		if err != nil {
+			return types.TS{}, err
+		}
+		return timestamps[0], nil
+	}
+
+	tarCTS, err := resolveEndpoint(tables.tarRel, tarTableID, tarSp, dagInfo.pathFromLCAToTar)
+	if err != nil {
+		return
+	}
+	baseCTS, err := resolveEndpoint(tables.baseRel, baseTableID, baseSp, dagInfo.pathFromLCAToBase)
+	if err != nil {
 		return
 	}
 
@@ -2575,8 +2644,8 @@ func decideCollectRange(
 	//
 	// Concretely for `diff t9 against t0`: tar's LCA window is
 	// (t0.CTS, t1.CloneTS]. Base IS the LCA, so otherFork = baseSP
-	// (= "now"); since baseSP > t1.CloneTS, the clamp does not move
-	// windowFrom and the full window is collected. Conversely for
+	// (= "now"); since baseSP > t1.CloneTS, the clamp makes the
+	// target's LCA window empty. Conversely for
 	// base (which is the LCA), tar's first child is t1, so
 	// otherFork = t1.CloneTS and base collects only
 	// (t1.CloneTS, baseSP] — t0's pre-fork writes that t9 already
@@ -2600,13 +2669,13 @@ func decideCollectRange(
 		)
 		return
 	}
-	tarDefs, err := dataBranchPathTableDefs(
+	tarDefs, _, err := dataBranchPathTableDefs(
 		ctx, ses, bh, tables.tarRel, tarSp, tarPath, tarPathTS,
 	)
 	if err != nil {
 		return tarCollectRange, baseCollectRange, err
 	}
-	baseDefs, err := dataBranchPathTableDefs(
+	baseDefs, _, err := dataBranchPathTableDefs(
 		ctx, ses, bh, tables.baseRel, baseSp, basePath, basePathTS,
 	)
 	if err != nil {
@@ -2680,8 +2749,8 @@ func decideCollectRange(
 //	     windowFrom = t0.CTS + 1
 //	     windowEnd  = t1.CloneTS                       (selfPath[1])
 //	     LCA prune:  otherEndpoint == LCA, so otherFork = otherSP
-//	                 (= baseSP). baseSP > t1.CloneTS so no clamp.
-//	     emit (t0_rel, t0.CTS+1, t1.CloneTS]
+//	                 (= baseSP). baseSP > t1.CloneTS makes the window empty.
+//	     emit no segment
 //
 //	i=1  A = t1 (intermediate)
 //	     windowFrom = t1.CTS + 1
@@ -2719,6 +2788,7 @@ func buildSideCollectRange(
 ) (cr collectRange, hasZeroHistory bool, err error) {
 
 	endpointID := selfPath[len(selfPath)-1]
+	var previousRel engine.Relation
 	for i, nodeID := range selfPath {
 		var (
 			rel             engine.Relation
@@ -2767,12 +2837,18 @@ func buildSideCollectRange(
 			}
 		}
 
-		// Resolve creation commit TS so the window starts after the
-		// clone-materialization commit. Reuse endpointCTS for the
-		// endpoint to avoid a redundant lookup.
-		if nodeID == endpointID {
-			nodeCTS = endpointCTS
-		} else if !nodeCTSResolved {
+		// Start at creation only when the prefix materialized by a clone
+		// must be excluded. A whole-history root has no such prefix.
+		switch {
+		case wholeHistory && i == 0:
+			windowFrom = types.MinTs()
+		case i == 0 && !tables.lcaStart.IsEmpty():
+			windowFrom = tables.lcaStart.Next()
+		case nodeID == endpointID:
+			windowFrom = endpointCTS.Next()
+		case nodeCTSResolved:
+			windowFrom = nodeCTS.Next()
+		default:
 			ctsList, err2 := getTablesCreationCommitTS(
 				ctx, ses, rel, rel,
 				[]types.TS{relationSnapshot, relationSnapshot},
@@ -2786,14 +2862,7 @@ func buildSideCollectRange(
 					"data branch: failed to resolve creation TS for table %d", nodeID)
 				return
 			}
-			nodeCTS = ctsList[0]
-		}
-
-		// Window lower bound.
-		if wholeHistory && i == 0 {
-			windowFrom = types.MinTs()
-		} else {
-			windowFrom = nodeCTS.Next()
+			windowFrom = ctsList[0].Next()
 		}
 
 		// LCA prune (i == 0): clamp to skip the prefix that the
@@ -2812,11 +2881,14 @@ func buildSideCollectRange(
 		}
 
 		if windowFrom.GT(&windowEnd) {
+			previousRel = rel
 			continue
 		}
 		cr.rel = append(cr.rel, rel)
 		cr.from = append(cr.from, windowFrom)
 		cr.end = append(cr.end, windowEnd)
+		cr.startBoundaryRel = append(cr.startBoundaryRel, previousRel)
+		previousRel = rel
 	}
 	return
 }
@@ -2829,9 +2901,8 @@ func dataBranchCollectRelationSnapshot(endpointSP, windowEnd types.TS, endpoint 
 }
 
 // getTablesCreationCommitTS resolves the creation commit timestamp for
-// both tar and base tables.  It tries CollectChanges first (fast,
-// preserves real commit_ts from partition state), falling back to the
-// Reader-based snapshot scan when partition state is unavailable.
+// both tar and base tables, preferring the original catalog row at the
+// requested snapshot and replaying catalog changes when that row is unavailable.
 func getTablesCreationCommitTS(
 	ctx context.Context,
 	ses *Session,
@@ -2840,8 +2911,13 @@ func getTablesCreationCommitTS(
 	snapshot []types.TS,
 ) ([]types.TS, error) {
 	txnSnap := types.TimestampToTS(ses.GetTxnHandler().GetTxn().SnapshotTS())
+	history, _ := ctx.Value(branchCatalogHistoryKey{}).(*branchCatalogHistory)
 	dbLowerBounds := make(map[dbCreatedTimeLowerBoundKey]types.TS)
 	tableCTS := make(map[tableCreationCommitTSKey]types.TS)
+	if history != nil {
+		dbLowerBounds = history.dbLowerBounds
+		tableCTS = history.tableCTS
+	}
 
 	snapFor := func(idx int) types.TS {
 		if idx < len(snapshot) && !snapshot[idx].IsEmpty() {
@@ -2853,6 +2929,25 @@ func getTablesCreationCommitTS(
 	resolve := func(targetRel engine.Relation, snap types.TS) (types.TS, error) {
 		totalStart := time.Now()
 		tableID := targetRel.GetTableID(ctx)
+		if history != nil {
+			if ts, ok := history.creationFromVisibility[tableID]; ok {
+				return ts, nil
+			}
+			creation, err := history.lineageCreationCommit(ctx, ses, tableID, snap, txnSnap)
+			if err != nil {
+				return types.TS{}, err
+			}
+			if !creation.ts.IsEmpty() {
+				logutil.Info("DataBranch-TableCTS-Resolve-Done",
+					zap.Uint64("table-id", tableID),
+					zap.String("snapshot", snap.ToString()),
+					zap.String("path", creation.source),
+					zap.String("commit-ts", creation.ts.ToString()),
+					zap.Duration("total-cost", time.Since(totalStart)),
+				)
+				return creation.ts, nil
+			}
+		}
 		lowerBound, err := getDatabaseCreatedTimeLowerBound(
 			ctx, ses, targetRel, snap, dbLowerBounds,
 		)
@@ -2861,7 +2956,10 @@ func getTablesCreationCommitTS(
 		}
 
 		key := tableCreationCommitTSKey{
+			accountID:  ses.GetAccountId(),
 			tableID:    tableID,
+			database:   targetRel.GetTableDef(ctx).DbName,
+			table:      targetRel.GetTableName(),
 			snapshot:   snap,
 			lowerBound: lowerBound,
 		}
@@ -2869,90 +2967,96 @@ func getTablesCreationCommitTS(
 			return ts, nil
 		}
 
-		collectStart := time.Now()
-		ts, err := getTableCreationCommitTSByCollectChanges(
-			ctx, ses, targetRel, tableID, snap, lowerBound,
-		)
-		if err == nil {
+		readerStart := time.Now()
+		catalogKey := packMoTablesCPKey(key.accountID, key.database, key.table)
+		ts, original, readerErr := readTableCatalogCommitTS(ctx, ses, tableID, snap, catalogKey)
+		readerCost := time.Since(readerStart)
+		var collectCost time.Duration
+		finish := func(ts types.TS, path string) (types.TS, error) {
 			tableCTS[key] = ts
 			logutil.Info("DataBranch-TableCTS-Resolve-Done",
 				zap.Uint64("table-id", tableID),
 				zap.String("snapshot", snap.ToString()),
 				zap.String("lower-bound", lowerBound.ToString()),
-				zap.String("path", "CollectChanges"),
+				zap.String("path", path),
 				zap.String("commit-ts", ts.ToString()),
-				zap.Duration("collectchanges-cost", time.Since(collectStart)),
+				zap.Duration("reader-cost", readerCost),
+				zap.Duration("collectchanges-cost", collectCost),
 				zap.Duration("total-cost", time.Since(totalStart)),
 			)
 			return ts, nil
 		}
-		collectCost := time.Since(collectStart)
+		if readerErr == nil && original && !ts.IsEmpty() && ts.GE(&lowerBound) && ts.LE(&snap) {
+			return finish(ts, "Reader")
+		}
+		if err := ctx.Err(); err != nil {
+			return types.TS{}, err
+		}
+
+		collectStart := time.Now()
+		replayed, collectErr := getTableCreationCommitTSByCollectChanges(
+			ctx, ses, tableID, snap, lowerBound, packMoDatabaseCPKey(key.accountID, key.database), history != nil,
+		)
+		collectCost = time.Since(collectStart)
+		if collectErr == nil {
+			return finish(replayed, "CollectChanges")
+		}
+		if err := ctx.Err(); err != nil {
+			return types.TS{}, err
+		}
+
 		logutil.Warn("getTablesCreationCommitTS: CollectChanges failed, trying Reader fallback",
 			zap.Uint64("table-id", tableID),
 			zap.String("snapshot", snap.ToString()),
 			zap.String("lower-bound", lowerBound.ToString()),
 			zap.Duration("collectchanges-cost", collectCost),
-			zap.Error(err),
+			zap.Error(collectErr),
 		)
-		readerStart := time.Now()
-		ts, readerErr := getTableCreationCommitTSByID(ctx, ses, tableID, snap)
-		if readerErr != nil {
-			// A branch whose parent was created earlier in the same explicit
-			// transaction records a pre-commit clone timestamp.  The parent has
-			// no catalog row at that timestamp, but it is visible at the endpoint
-			// snapshot after commit.  Resolve its real creation timestamp there;
-			// the resulting CTS > clone TS makes the inherited parent window
-			// empty, which is the correct history for a same-commit fork.
-			if snap.LT(&txnSnap) {
-				currentTS, currentErr := getTableCreationCommitTSByID(
-					ctx, ses, tableID, txnSnap,
-				)
-				if currentErr == nil && currentTS.GT(&snap) {
-					logutil.Info("DataBranch-TableCTS-Resolve-Done",
-						zap.Uint64("table-id", tableID),
-						zap.String("snapshot", snap.ToString()),
-						zap.String("fallback-snapshot", txnSnap.ToString()),
-						zap.String("path", "PostCreationSnapshotFallback"),
-						zap.String("commit-ts", currentTS.ToString()),
-						zap.Duration("collectchanges-cost", collectCost),
-						zap.Duration("reader-cost", time.Since(readerStart)),
-						zap.Duration("total-cost", time.Since(totalStart)),
-					)
-					tableCTS[key] = currentTS
-					return currentTS, nil
-				}
-			}
-			logutil.Warn("DataBranch-TableCTS-Resolve-Error",
-				zap.Uint64("table-id", tableID),
-				zap.String("snapshot", snap.ToString()),
-				zap.String("path", "ReaderFallback"),
-				zap.String("lower-bound", lowerBound.ToString()),
-				zap.Duration("collectchanges-cost", collectCost),
-				zap.Duration("reader-cost", time.Since(readerStart)),
-				zap.Duration("total-cost", time.Since(totalStart)),
-				zap.Error(readerErr),
-			)
-			return types.TS{}, readerErr
+		readerStart = time.Now()
+		// Keep the ID-based recovery for historical names and catalog formats
+		// where the compound key lookup cannot resolve the row.
+		ts, _, readerErr = readTableCatalogCommitTS(ctx, ses, tableID, snap, nil)
+		readerCost += time.Since(readerStart)
+		if readerErr == nil && !ts.IsEmpty() {
+			return finish(ts, "ReaderFallback")
 		}
-		logutil.Info("DataBranch-TableCTS-Resolve-Done",
+
+		// A parent created in the same transaction as its branch has no row
+		// at the pre-commit fork timestamp. Its later creation timestamp
+		// makes the inherited parent window empty.
+		if snap.LT(&txnSnap) {
+			readerStart = time.Now()
+			currentTS, _, currentErr := readTableCatalogCommitTS(ctx, ses, tableID, txnSnap, nil)
+			readerCost += time.Since(readerStart)
+			if currentErr == nil && currentTS.GT(&snap) {
+				return finish(currentTS, "PostCreationSnapshotFallback")
+			}
+		}
+		if readerErr == nil {
+			readerErr = moerr.NewInternalErrorNoCtxf("cannot find table %d commit ts at snapshot %s",
+				tableID, snap.ToString())
+		}
+		logutil.Warn("DataBranch-TableCTS-Resolve-Error",
 			zap.Uint64("table-id", tableID),
 			zap.String("snapshot", snap.ToString()),
-			zap.String("path", "ReaderFallback"),
-			zap.String("commit-ts", ts.ToString()),
 			zap.String("lower-bound", lowerBound.ToString()),
 			zap.Duration("collectchanges-cost", collectCost),
-			zap.Duration("reader-cost", time.Since(readerStart)),
+			zap.Duration("reader-cost", readerCost),
 			zap.Duration("total-cost", time.Since(totalStart)),
+			zap.Error(readerErr),
 		)
-		tableCTS[key] = ts
-		return ts, nil
+		return types.TS{}, readerErr
 	}
 
-	tarCTS, err := resolve(tar, snapFor(0))
+	tarSnap, baseSnap := snapFor(0), snapFor(1)
+	tarCTS, err := resolve(tar, tarSnap)
 	if err != nil {
 		return nil, err
 	}
-	baseCTS, err := resolve(base, snapFor(1))
+	if tarSnap == baseSnap && tar.GetTableID(ctx) == base.GetTableID(ctx) {
+		return []types.TS{tarCTS, tarCTS}, nil
+	}
+	baseCTS, err := resolve(base, baseSnap)
 	if err != nil {
 		return nil, err
 	}
@@ -2967,9 +3071,218 @@ type dbCreatedTimeLowerBoundKey struct {
 }
 
 type tableCreationCommitTSKey struct {
+	accountID  uint32
 	tableID    uint64
+	database   string
+	table      string
 	snapshot   types.TS
 	lowerBound types.TS
+}
+
+type branchCatalogHistoryKey struct{}
+
+type branchCreationCommit struct {
+	ts     types.TS
+	source string
+}
+
+// Branch reconciliation and the diff producer resolve catalog history sequentially.
+// Their results are scoped to this statement's transaction.
+type branchCatalogHistory struct {
+	dbLowerBounds          map[dbCreatedTimeLowerBoundKey]types.TS
+	tableCTS               map[tableCreationCommitTSKey]types.TS
+	lineageTables          map[uint64]struct{}
+	lineageCTS             map[uint64]branchCreationCommit
+	creationFromVisibility map[uint64]types.TS
+}
+
+func (h *branchCatalogHistory) setLineageTables(dag *databranchutils.DataBranchDAG, branch branchMetaInfo) {
+	h.lineageTables = make(map[uint64]struct{})
+	for _, path := range [][]uint64{branch.pathFromLCAToTar, branch.pathFromLCAToBase} {
+		for _, id := range path {
+			if dag.HasParent(id) {
+				h.lineageTables[id] = struct{}{}
+			}
+		}
+	}
+}
+
+// Branch creation, copy-and-swap ALTER and table restore insert a live lineage
+// row in the creation transaction. An account restore can replace the catalog
+// containing that row while leaving its companion protection snapshot intact.
+func (h *branchCatalogHistory) lineageCreationCommit(
+	ctx context.Context, ses *Session, tableID uint64, snap, txnSnap types.TS,
+) (branchCreationCommit, error) {
+	if _, ok := h.lineageTables[tableID]; !ok {
+		return branchCreationCommit{}, nil
+	}
+	if h.lineageCTS == nil {
+		ids := make([]uint64, 0, len(h.lineageTables))
+		for id := range h.lineageTables {
+			ids = append(ids, id)
+		}
+		h.lineageCTS = make(map[uint64]branchCreationCommit, len(ids))
+		if err := h.readLineageCommits(ctx, ses, txnSnap, ids); err != nil {
+			return branchCreationCommit{}, err
+		}
+	}
+
+	creation := h.lineageCTS[tableID]
+	// Protection snapshots pin the branch's data, while the auxiliary
+	// catalogs can be compacted and collected independently.
+	if creation.ts.GT(&snap) {
+		return branchCreationCommit{}, nil
+	}
+	return creation, nil
+}
+
+func branchCatalogGenerationAt(
+	ctx context.Context, ses *Session, name string, snap types.TS,
+) (id uint64, since types.TS, err error) {
+	handler := ses.GetTxnHandler()
+	op := handler.GetTxn().CloneSnapshotOp(snap.ToTimestamp())
+	db, err := handler.GetStorage().Database(ctx, catalog.MO_CATALOG, op)
+	if err != nil {
+		return 0, types.TS{}, err
+	}
+	rel, err := db.Relation(ctx, name, nil)
+	if err != nil {
+		return 0, types.TS{}, err
+	}
+	id = rel.GetTableID(ctx)
+	key := packMoTablesCPKey(catalog.System_Account, catalog.MO_CATALOG, name)
+	since, _, err = readTableCatalogCommitTS(ctx, ses, id, snap, key)
+	return
+}
+
+type branchCreationProtection struct {
+	edge   databranchutils.DataBranchMetadata
+	before types.TS
+}
+
+func (h *branchCatalogHistory) readLineageCommits(
+	ctx context.Context, ses *Session, snap types.TS, ids []uint64,
+) error {
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	catalogID, catalogSince, err := branchCatalogGenerationAt(sysCtx, ses, catalog.MO_BRANCH_METADATA, snap)
+	if err != nil {
+		return err
+	}
+	if catalogSince.IsEmpty() || catalogSince.GT(&snap) {
+		return nil
+	}
+
+	mp := ses.proc.Mp()
+	idVec := vector.NewVec(types.T_uint64.ToType())
+	defer idVec.Free(mp)
+	if err := vector.AppendFixedList(idVec, ids, nil, mp); err != nil {
+		return err
+	}
+	filter := readutil.ConstructInExpr(sysCtx, "table_id", idVec)
+	var protections []branchCreationProtection
+	err = scanSnapshotRelationByID(
+		sysCtx, "branch-creation-commit-ts", ses, catalogID, snap,
+		[]string{"table_id", "table_deleted", objectio.DefaultCommitTS_Attr, "p_table_id", "clone_ts"},
+		[]types.Type{types.T_uint64.ToType(), types.T_bool.ToType(), types.T_TS.ToType(), types.T_uint64.ToType(), types.T_int64.ToType()},
+		filter, 1, func(bat *batch.Batch) error {
+			tableIDs := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[0])
+			deleted := vector.MustFixedColWithTypeCheck[bool](bat.Vecs[1])
+			commits := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[2])
+			parentIDs := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[3])
+			forks := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[4])
+			for i, id := range tableIDs {
+				if _, ok := h.lineageTables[id]; !ok {
+					continue
+				}
+				ts := commits[i]
+				if ts.GT(&snap) {
+					continue
+				}
+				hasOriginalCommit := !bat.Vecs[2].IsNull(uint64(i)) && ts.GT(&catalogSince)
+				if hasOriginalCommit && !deleted[i] {
+					h.lineageCTS[id] = branchCreationCommit{ts: ts, source: "BranchMetadata"}
+					continue
+				}
+				// The original protection was written with the child table.
+				// Its commit must precede a drop marker or a catalog copy.
+				before := catalogSince
+				if hasOriginalCommit {
+					before = ts
+				}
+				protections = append(protections, branchCreationProtection{
+					edge:   databranchutils.DataBranchMetadata{TableID: id, PTableID: parentIDs[i], CloneTS: forks[i]},
+					before: before,
+				})
+			}
+			return nil
+		},
+	)
+	if err != nil || len(protections) == 0 {
+		return err
+	}
+	return h.readBranchProtectionCommits(sysCtx, ses, snap, protections)
+}
+
+func (h *branchCatalogHistory) readBranchProtectionCommits(
+	ctx context.Context,
+	ses *Session,
+	snap types.TS,
+	protections []branchCreationProtection,
+) error {
+	catalogID, catalogSince, err := branchCatalogGenerationAt(ctx, ses, catalog.MO_SNAPSHOTS, snap)
+	if err != nil {
+		return err
+	}
+	if catalogSince.IsEmpty() {
+		return nil
+	}
+
+	mp := ses.proc.Mp()
+	names := vector.NewVec(types.T_varchar.ToType())
+	defer names.Free(mp)
+	byName := make(map[string]branchCreationProtection, len(protections))
+	for _, protection := range protections {
+		if catalogSince.GE(&protection.before) {
+			continue
+		}
+		name := branchSnapshotName(protection.edge.TableID)
+		byName[name] = protection
+		if err := vector.AppendBytes(names, []byte(name), false, mp); err != nil {
+			return err
+		}
+	}
+	if len(byName) == 0 {
+		return nil
+	}
+	filter := readutil.ConstructInExpr(ctx, "sname", names)
+
+	// The target snapshot also bounds the result in lineageCreationCommit.
+	// A protection republished after a dropped ancestor was live cannot
+	// establish the creation commit of that generation.
+	return scanSnapshotRelationByID(
+		ctx, "branch-protection-creation-commit-ts", ses, catalogID, snap,
+		[]string{"sname", "kind", "obj_id", "ts", objectio.DefaultCommitTS_Attr},
+		[]types.Type{types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_uint64.ToType(), types.T_int64.ToType(), types.T_TS.ToType()},
+		filter, 1, func(bat *batch.Batch) error {
+			parentIDs := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[2])
+			forks := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[3])
+			commits := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[4])
+			for i, ts := range commits {
+				protection, ok := byName[bat.Vecs[0].UnsafeGetStringAt(i)]
+				edge := protection.edge
+				row := uint64(i)
+				if !ok || bat.Vecs[1].UnsafeGetStringAt(i) != branchSnapshotKind ||
+					bat.Vecs[2].IsNull(row) || parentIDs[i] != edge.PTableID ||
+					bat.Vecs[3].IsNull(row) || forks[i] != edge.CloneTS ||
+					bat.Vecs[4].IsNull(row) || ts.Physical() < edge.CloneTS ||
+					ts.LE(&catalogSince) || ts.GE(&protection.before) || ts.GT(&snap) {
+					continue
+				}
+				h.lineageCTS[edge.TableID] = branchCreationCommit{ts: ts, source: "BranchProtectionSnapshot"}
+			}
+			return nil
+		},
+	)
 }
 
 func getDatabaseCreatedTimeLowerBound(
@@ -3092,42 +3405,64 @@ func databaseCreatedTimeToCollectLowerBound(createdTime types.Timestamp) (types.
 	return types.BuildTS(unixMicros*int64(time.Microsecond), 0).Prev(), nil
 }
 
-// getTableCreationCommitTSByID scans the mo_tables snapshot at the given
-// timestamp and returns the earliest commit_ts for the specified table ID.
-func getTableCreationCommitTSByID(
+// readTableCatalogCommitTS returns the earliest matching catalog commit, or
+// zero if no row with a commit timestamp is visible. The compound key gives a
+// fast lookup for the current name. The original row
+// has version zero: a committed ALTER that reuses the physical ID increments
+// rel_version before replacing its catalog row.
+func readTableCatalogCommitTS(
 	ctx context.Context,
 	ses *Session,
 	tableID uint64,
 	snapshotTS types.TS,
-) (types.TS, error) {
+	catalogKey []byte,
+) (ts types.TS, original bool, err error) {
 	mp := ses.proc.Mp()
 
-	filterVec := vector.NewVec(types.T_uint64.ToType())
-	defer filterVec.Free(mp)
-	if err := vector.AppendFixed(filterVec, tableID, false, mp); err != nil {
-		return types.TS{}, err
+	var filterExpr *plan.Expr
+	if len(catalogKey) != 0 {
+		filterVec := vector.NewVec(types.T_varchar.ToType())
+		defer filterVec.Free(mp)
+		if err := vector.AppendBytes(filterVec, catalogKey, false, mp); err != nil {
+			return types.TS{}, false, err
+		}
+		filterExpr = readutil.ConstructInExpr(ctx, catalog.SystemRelAttr_CPKey, filterVec)
+	} else {
+		filterVec := vector.NewVec(types.T_uint64.ToType())
+		defer filterVec.Free(mp)
+		if err := vector.AppendFixed(filterVec, tableID, false, mp); err != nil {
+			return types.TS{}, false, err
+		}
+		filterExpr = readutil.ConstructInExpr(ctx, catalog.SystemRelAttr_ID, filterVec)
 	}
 
 	attrs := []string{catalog.SystemRelAttr_ID, objectio.DefaultCommitTS_Attr}
 	colTypes := []types.Type{types.T_uint64.ToType(), types.T_TS.ToType()}
-	filterExpr := readutil.ConstructInExpr(ctx, catalog.SystemRelAttr_ID, filterVec)
+	checkVersion := len(catalogKey) != 0
+	if checkVersion {
+		attrs = append(attrs, catalog.SystemRelAttr_Version)
+		colTypes = append(colTypes, types.T_uint32.ToType())
+	}
 
 	found := false
-	result := types.TS{}
-
-	err := scanSnapshotRelationByID(
+	err = scanSnapshotRelationByID(
 		ctx, "table-creation-commit-ts", ses,
 		catalog.MO_TABLES_ID, snapshotTS,
 		attrs, colTypes, filterExpr, 1,
 		func(bat *batch.Batch) error {
 			ids := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[0])
 			cts := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[1])
+			var versions []uint32
+			if checkVersion {
+				versions = vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[2])
+			}
 			for i, id := range ids {
 				if id != tableID || bat.Vecs[1].IsNull(uint64(i)) {
 					continue
 				}
-				if !found || cts[i].LT(&result) {
-					result = cts[i]
+				if !found || cts[i].LT(&ts) {
+					ts = cts[i]
+					original = checkVersion && !bat.Vecs[2].IsNull(uint64(i)) && versions[i] == 0
 				}
 				found = true
 			}
@@ -3135,28 +3470,25 @@ func getTableCreationCommitTSByID(
 		},
 	)
 	if err != nil {
-		return types.TS{}, err
+		return types.TS{}, false, err
 	}
 	if found {
-		return result, nil
+		return ts, original, nil
 	}
-	return types.TS{}, moerr.NewInternalErrorNoCtxf(
-		"cannot find table %d commit ts at snapshot %s",
-		tableID, snapshotTS.ToString(),
-	)
+	return types.TS{}, false, nil
 }
 
-// getTableCreationCommitTSByCollectChanges uses CollectChanges on mo_tables
-// to find the creation commit_ts.  The caller supplies a lower bound derived
-// from the owning database's created_time to avoid scanning the whole catalog
-// history from BuildTS(0,1).
+// getTableCreationCommitTSByCollectChanges finds the earliest catalog insert
+// for the physical table, including inserts under old names. The owning
+// database's creation time bounds the replay window.
 func getTableCreationCommitTSByCollectChanges(
 	ctx context.Context,
 	ses *Session,
-	targetRel engine.Relation,
 	tableID uint64,
 	snapshotTS types.TS,
 	lowerBound types.TS,
+	databaseKey []byte,
+	prefetchObjectMeta bool,
 ) (types.TS, error) {
 	storage := ses.GetTxnHandler().GetStorage()
 	txnOp := ses.GetTxnHandler().GetTxn()
@@ -3166,7 +3498,6 @@ func getTableCreationCommitTSByCollectChanges(
 		found             bool
 		result            types.TS
 		pkFilter          *engine.PKFilter
-		pkFilterFallback  string
 		dataBatchCnt      int
 		dataRowCnt        int
 		tombstoneBatchCnt int
@@ -3186,9 +3517,6 @@ func getTableCreationCommitTSByCollectChanges(
 			zap.Int("tombstone-row-cnt", tombstoneRowCnt),
 			zap.Duration("duration", time.Since(start)),
 		}
-		if pkFilterFallback != "" {
-			fields = append(fields, zap.String("pk-filter-fallback", pkFilterFallback))
-		}
 		if found {
 			fields = append(fields, zap.String("commit-ts", result.ToString()))
 		}
@@ -3200,15 +3528,15 @@ func getTableCreationCommitTSByCollectChanges(
 		return types.TS{}, err
 	}
 
-	pkFilter, pkFilterFallback, err = tryBuildCurrentMoTablesCPKeyFilter(
-		ctx, ses.GetAccountId(), targetRel, rel, mp,
-	)
-	if err != nil {
-		return types.TS{}, err
+	pkFilter = &engine.PKFilter{
+		ObjectZMIsPK:       true,
+		PrefetchObjectMeta: prefetchObjectMeta,
+		CatalogCreation: &engine.CatalogCreationLookup{
+			TableID:        tableID,
+			DatabasePrefix: databaseKey,
+		},
 	}
-	if pkFilter != nil {
-		ctx = engine.WithPKFilter(ctx, pkFilter)
-	}
+	ctx = engine.WithPKFilter(ctx, pkFilter)
 	ctx = engine.WithCollectChangesDebugLabel(ctx, "data-branch-table-cts")
 
 	handle, err := rel.CollectChanges(ctx, lowerBound, snapshotTS, true, mp)
@@ -3263,70 +3591,6 @@ func getTableCreationCommitTSByCollectChanges(
 		"cannot find table %d commit ts at snapshot %s (via CollectChanges)",
 		tableID, snapshotTS.ToString(),
 	)
-}
-
-func tryBuildCurrentMoTablesCPKeyFilter(
-	ctx context.Context,
-	accountID uint32,
-	targetRel engine.Relation,
-	moTablesRel engine.Relation,
-	mp *mpool.MPool,
-) (*engine.PKFilter, string, error) {
-	switch {
-	case targetRel == nil:
-		return nil, "missing-target-rel", nil
-	case moTablesRel == nil:
-		return nil, "missing-mo-tables-rel", nil
-	}
-
-	targetDef := targetRel.GetTableDef(ctx)
-	if targetDef == nil {
-		return nil, "missing-target-table-def", nil
-	}
-	if targetDef.DbName == "" {
-		return nil, "missing-target-db-name", nil
-	}
-	tableName := targetRel.GetTableName()
-	if tableName == "" {
-		return nil, "missing-target-table-name", nil
-	}
-
-	moTablesDef := moTablesRel.GetTableDef(ctx)
-	if moTablesDef == nil {
-		return nil, "missing-mo-tables-table-def", nil
-	}
-
-	cpkeyIdx, ok := moTablesDef.Name2ColIndex[strings.ToLower(catalog.SystemRelAttr_CPKey)]
-	if !ok {
-		cpkeyIdx, ok = moTablesDef.Name2ColIndex[catalog.SystemRelAttr_CPKey]
-	}
-	if !ok || cpkeyIdx < 0 || int(cpkeyIdx) >= len(moTablesDef.Cols) {
-		return nil, "missing-mo-tables-cpkey-col", nil
-	}
-
-	packedKey := packMoTablesCPKey(accountID, targetDef.DbName, tableName)
-	replayPacker := types.NewPacker()
-	defer replayPacker.Close()
-	replayKey := append([]byte(nil), readutil.EncodePrimaryKey(packedKey, replayPacker)...)
-
-	filterVec := vector.NewVec(types.T_varchar.ToType())
-	defer filterVec.Free(mp)
-	if err := vector.AppendBytes(filterVec, packedKey, false, mp); err != nil {
-		return nil, "", err
-	}
-
-	pkFilter := buildPKFilterFromVec(filterVec, types.T_varchar.ToType(), int(moTablesDef.Cols[cpkeyIdx].Seqnum))
-	if pkFilter == nil {
-		return nil, "empty-mo-tables-cpkey-filter", nil
-	}
-	// mo_tables is sorted by this composite PK, unlike cluster-by data tables
-	// and rowid-sorted tombstone objects.
-	pkFilter.ObjectZMIsPK = true
-	pkFilter.ReplaySpec = &engine.PKReplaySpec{
-		Op:   function.EQUAL,
-		Keys: [][]byte{replayKey},
-	}
-	return pkFilter, "", nil
 }
 
 func packMoDatabaseCPKey(accountID uint32, databaseName string) []byte {
@@ -3390,9 +3654,8 @@ func locateColumnsInChangeBatch(data *batch.Batch) (relIDIdx, commitTSIdx int) {
 // case-0 semantics.
 func decideLCABranchTSFromBranchDAG(
 	ctx context.Context,
-	ses *Session,
-	bh BackgroundExec,
 	tblStuff tableStuff,
+	dag *databranchutils.DataBranchDAG,
 ) (
 	branchInfo branchMetaInfo,
 	err error,
@@ -3400,11 +3663,6 @@ func decideLCABranchTSFromBranchDAG(
 
 	tarTableID := tblStuff.tarRel.GetTableID(ctx)
 	baseTableID := tblStuff.baseRel.GetTableID(ctx)
-
-	dag, err := constructBranchDAG(ctx, ses, bh)
-	if err != nil {
-		return
-	}
 
 	tarLineageID, tarLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.tarRel)
 	baseLineageID, baseLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.baseRel)
