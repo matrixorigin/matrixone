@@ -173,16 +173,16 @@ func testCreatePublicationExplicitTargetLockScope(t *testing.T, c Cluster) {
 		}
 		f.exec(f.left, "drop publication pub_recheck")
 		f.exec(f.left, "create table pub_new_src.t (id int primary key)")
-		// The in-flight CREATE refreshes its snapshot from the reader's
-		// applied logtail. Ensure both DDL commits are visible before it
-		// validates the source and checks the publication again.
+		// The paused CREATE is already in an RC transaction. Its next catalog
+		// read can only see commits applied on CN1, including the DROP and DDL.
 		writer, err := c.GetCNService(0)
 		require.NoError(t, err)
-		committedAt := writer.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
-		require.False(t, committedAt.IsEmpty())
-		appliedAt, err := cn.RawService().(cnservice.Service).GetTxnClient().WaitLogTailAppliedAt(f.ctx, committedAt)
+		commitTS := writer.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		require.False(t, commitTS.IsEmpty())
+		reader := cn.RawService().(cnservice.Service).GetTxnClient()
+		applied, err := reader.WaitLogTailAppliedAt(f.ctx, commitTS)
 		require.NoError(t, err)
-		require.True(t, committedAt.Less(appliedAt))
+		require.True(t, commitTS.Less(applied))
 		release()
 
 		err = <-publishing
