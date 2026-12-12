@@ -2901,8 +2901,9 @@ function run_race_test_batches_impl(){
     # when execution starts. The parent consumes only after joining/draining.
     : > "${PREBUILT_RACE_REPORT}" || return 125
     if batched_race_cancel_requested; then return 125; fi
-    if [[ -n "${prebuilt_scope}" && -z "${prebuilt_base}" ]] ||
-        [[ -z "${prebuilt_scope}" && -n "${prebuilt_base}" ]]; then
+    # The base owns compiled binaries. A scope additionally requests dispatch
+    # of the other ordinary packages alongside this package's batches.
+    if [[ -n "${prebuilt_scope}" && -z "${prebuilt_base}" ]]; then
         return 2
     fi
     # Preparation may use the complete ordinary command only before any
@@ -2953,7 +2954,7 @@ function run_race_test_batches_impl(){
     fi
     if batched_race_cancel_requested; then return 125; fi
     if (( status == 0 )); then
-        if [[ -n "${prebuilt_scope}" ]]; then
+        if [[ -n "${prebuilt_base}" ]]; then
             [[ -x "${binary}" ]] || status=1
         else
             env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
@@ -3137,6 +3138,7 @@ function run_embedded_tests(){
     local upgrade_package=github.com/matrixorigin/matrixone/pkg/tests/upgrade
     local multicn_package=github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn
     local -a batched_packages=()
+    local build_scope="" upgrade_binary=""
     if [[ "${UT_EMBEDDED_BATCHES}" == 4 ]]; then
         for package in ${package_scope}; do
             case "${package}" in
@@ -3171,7 +3173,13 @@ function run_embedded_tests(){
             # Start the other long package first; the existing dispatcher then
             # shares four slots between it, upgrade batches and remaining work.
             prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${multicn_package}")"
-            start_embedded_prebuild "${prebuild_scope}" 2 || return $?
+            # Link the audited packages in the same bounded wave. They keep
+            # their separate execution phases and per-package deadlines.
+            build_scope=${prebuild_scope}
+            for package in ${batched_packages[@]+"${batched_packages[@]}"}; do
+                build_scope+=$'\n'"${package}"
+            done
+            start_embedded_prebuild "${build_scope}" 2 || return $?
             if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" ]]; then
                 pooled_ordinary=1
                 finish_embedded_prebuild
@@ -3211,20 +3219,15 @@ function run_embedded_tests(){
                 prebuild_status=1
                 break
             fi
+            if [[ "${package}" == "${upgrade_package}" ]]; then
+                upgrade_binary="${report_base}.package.${package_index}.test"
+            fi
             package_index=$((package_index + 1))
         done <<< "${prebuild_scope}"
     fi
     if (( prebuild_status == 0 )) && [[ -n "${report_base}" ]]; then
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-race-report.out"
         if (( pooled_ordinary )); then
-            local upgrade_binary="" index=0
-            while IFS= read -r package; do
-                [[ -n "${package}" ]] || continue
-                if [[ "${package}" == "${upgrade_package}" ]]; then
-                    upgrade_binary="${report_base}.package.${index}.test"
-                fi
-                index=$((index + 1))
-            done <<< "${prebuild_scope}"
             run_ut_command embedded "pooled embedded-cluster race-test packages" \
                 run_race_test_batches "${upgrade_package}" "${upgrade_binary}" 4 4 2 independent "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
         else
@@ -3236,15 +3239,15 @@ function run_embedded_tests(){
         if (( test_status == 125 )); then return 125; fi
         consume_race_report PREBUILT_RACE_REPORT || test_status=1
         [[ -z "${PREBUILT_RACE_REPORT}" ]] || return 1
-        cleanup_embedded_prebuild || return 1
-        report_base=""
-        if (( ! pooled_ordinary )); then return "${test_status}"; fi
+        if (( ! pooled_ordinary )); then
+            cleanup_embedded_prebuild || return 1
+            return "${test_status}"
+        fi
         ordinary_scope=""
-    fi
-
-    if [[ -n "${report_base}" ]]; then
+    elif [[ -n "${report_base}" ]]; then
         logger "WRN" "embedded prebuild failed with status ${prebuild_status}; use the authoritative complete-scope go test"
         cleanup_embedded_prebuild || return 1
+        report_base=""
     fi
     # Reuse Go's package scheduler and the existing cluster lease pool. Keep
     # the complete wave serial if any owner requires high-footprint exclusion,
@@ -3277,7 +3280,12 @@ function run_embedded_tests(){
         # Publish ownership only after the preceding command has joined. Its
         # nonempty report selects the parent's prebuilt-helper drain protocol.
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-batched-race-report.out"
-        PREBUILT_RACE_TEST_BINARY="${G_WKSP}/${G_TS}-embedded-batched-race.test"
+        if [[ -n "${report_base}" ]]; then
+            PREBUILT_RACE_TEST_BINARY="${report_base}.package.${package_index}.test"
+            package_index=$((package_index + 1))
+        else
+            PREBUILT_RACE_TEST_BINARY="${G_WKSP}/${G_TS}-embedded-batched-race.test"
+        fi
         main_contract=independent
         if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration ]]; then
             main_contract=cleanup-only
@@ -3291,7 +3299,7 @@ function run_embedded_tests(){
             package_batches=8
         fi
         run_ut_command embedded "batched embedded-cluster race-test package ${package}" \
-            run_race_test_batches "${package}" "${PREBUILT_RACE_TEST_BINARY}" "${package_batches}" "${UT_EMBEDDED_PACKAGE_PARALLEL}" 2 "${main_contract}"
+            run_race_test_batches "${package}" "${PREBUILT_RACE_TEST_BINARY}" "${package_batches}" "${UT_EMBEDDED_PACKAGE_PARALLEL}" 2 "${main_contract}" "" "${report_base}"
         package_status=$?
         if (( package_status == 125 )); then return 125; fi
         consume_race_report PREBUILT_RACE_REPORT PREBUILT_RACE_TEST_BINARY || return $?
@@ -3300,6 +3308,7 @@ function run_embedded_tests(){
         [[ -z "${PREBUILT_RACE_REPORT}" && -z "${PREBUILT_RACE_TEST_BINARY}" ]] || return 1
         if (( package_status != 0 )); then test_status=1; fi
     done
+    if [[ -n "${report_base}" ]]; then cleanup_embedded_prebuild || return 1; fi
     return "${test_status}"
 }
 

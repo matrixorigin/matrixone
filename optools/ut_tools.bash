@@ -256,13 +256,29 @@ function partition_race_test_inventory() {
         index=$((index + 1))
     done
     for (( group=0; group<groups; group++ )); do
-        # Go's regexp compiler factors adjacent common prefixes. Sort within
-        # the assigned shard so large planner filters match subtests cheaply.
+        # Factor the leading word of sorted literal roots. Large packages
+        # approach Linux's per-argument limit even with multiple shards.
+        # Stream the join rather than repeatedly rewriting a growing pattern.
         alternatives=${shard_patterns[group]}
         if (( shard_counts[group] > 1 )); then
-            alternatives=$(LC_ALL=C sort <<< "${alternatives}") || return 2
+            local sorted
+            sorted=$(LC_ALL=C sort <<< "${alternatives}") || return 2
+            alternatives=$(LC_ALL=C awk '
+                {
+                    match($0, /^(Test|Example|Fuzz)[A-Z]?[a-z]*/)
+                    prefix = substr($0, 1, RLENGTH)
+                    if (prefix != previous) {
+                        printf "%s%s(", (NR == 1 ? "" : ")|"), prefix
+                        previous = prefix
+                    } else {
+                        printf "|"
+                    }
+                    printf "%s", substr($0, RLENGTH+1)
+                }
+                END { if (NR) printf ")" }
+            ' <<< "${sorted}") || alternatives=$(paste -sd '|' - <<< "${sorted}") || return 2
         fi
-        shard_patterns[group]="^(${alternatives//$'\n'/|})$"
+        shard_patterns[group]="^(${alternatives})$"
     done
     test_count=${#names[@]}
 }

@@ -22,6 +22,7 @@ func TestRaceInventoryPartition(t *testing.T) {
 	t.Parallel()
 	names := []string{
 		"TestFirst", "Example_named", "FuzzSeeds", "Test字面", "TestLiteral.[a]+(b)?",
+		"TestFirstShared", "TestFirstOther", "TestSecondShared",
 		"TestLegacyPartitionColumnLimitCopy", "TestDatabaseDefaultsFailureAndRecovery",
 		"TestHiddenIndexUserAccess", "TestDecimalIntegerDivPublicContracts",
 	}
@@ -29,6 +30,7 @@ func TestRaceInventoryPartition(t *testing.T) {
 		"TestLegacyPartitionColumnLimitCopy", "TestDatabaseDefaultsFailureAndRecovery",
 		"TestHiddenIndexUserAccess", "TestDecimalIntegerDivPublicContracts",
 		"TestFirst", "Example_named", "FuzzSeeds", "Test字面", "TestLiteral.[a]+(b)?",
+		"TestFirstShared", "TestFirstOther", "TestSecondShared",
 	}
 	for _, layout := range []string{"roundrobin", "contiguous", "cost-roundrobin"} {
 		for _, groups := range []int{1, 2, 4, 8, 12} {
@@ -76,6 +78,9 @@ for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[
 					}
 					if fields[1] != strconv.Itoa(matched) {
 						t.Fatalf("pattern/count disagree: %q, matched %d", line, matched)
+					}
+					if re.MatchString("TestSecondOther") || re.MatchString("TestSecond") {
+						t.Fatalf("factoring mixed distinct root families: %q", fields[0])
 					}
 					if re.MatchString("TestLiteralXaab") {
 						t.Fatalf("pattern treated a literal name as an expression: %q", fields[0])
