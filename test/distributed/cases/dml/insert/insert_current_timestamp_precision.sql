@@ -88,4 +88,18 @@ select datetime_precision from information_schema.columns where table_schema = '
 select unix_timestamp(v) = 1704888000.123 as statement_time_matches from t_default_match;
 -- @session}
 
+-- Legacy implicit DEFAULT and ON UPDATE must both retain precision in SHOW CREATE.
+set explicit_defaults_for_timestamp = off;
+create table t_implicit_timestamp (id int primary key, v timestamp(3), payload int);
+set explicit_defaults_for_timestamp = on;
+show create table t_implicit_timestamp;
+create table t_replayed_timestamp (id int primary key, v timestamp(3) not null default current_timestamp(3) on update current_timestamp(3), payload int);
+set timestamp = 1704888000.123456;
+insert into t_replayed_timestamp (id, payload) values (1, 10);
+select id, payload, unix_timestamp(v) = 1704888000.123 as statement_time_matches from t_replayed_timestamp;
+set timestamp = 1704888001.456789;
+update t_replayed_timestamp set payload = 20 where id = 1;
+select id, payload, unix_timestamp(v) = 1704888001.457 as statement_time_matches from t_replayed_timestamp;
+set timestamp = 0;
+
 drop database test_timestamp_precision;

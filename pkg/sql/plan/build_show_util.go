@@ -319,6 +319,7 @@ func constructCreateTableSQLWithCommentFormat(
 		} else if col.Typ.AutoIncr {
 			buf.WriteString(" NOT NULL AUTO_INCREMENT")
 		} else {
+			renderTimestampPrecision := !legacyDumpDefaults && replayOut == nil && col.Typ.Id == int32(types.T_timestamp) && col.Typ.Scale > 0
 			if !col.Default.NullAbility {
 				buf.WriteString(" NOT NULL")
 			}
@@ -335,6 +336,9 @@ func constructCreateTableSQLWithCommentFormat(
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
+				if renderTimestampPrecision {
+					defaultSQL = formatImplicitTimestampPrecision(defaultSQL, col.Default.Expr, col.Typ.Scale)
+				}
 				if legacyDumpDefaults {
 					defaultSQL = formatTableDumpHashDefault(col.Default.OriginString, col.Default.Expr)
 				} else if noBackslashEscapes && strings.Contains(defaultSQL, "\\") {
@@ -347,7 +351,11 @@ func constructCreateTableSQLWithCommentFormat(
 			}
 
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil {
-				buf.WriteString(" ON UPDATE " + col.OnUpdate.OriginString)
+				onUpdateSQL := col.OnUpdate.OriginString
+				if renderTimestampPrecision {
+					onUpdateSQL = formatImplicitTimestampPrecision(onUpdateSQL, col.OnUpdate.Expr, col.Typ.Scale)
+				}
+				buf.WriteString(" ON UPDATE " + onUpdateSQL)
 			}
 		}
 
@@ -2106,6 +2114,28 @@ func formatTableDumpHashDefault(origin string, expr *plan.Expr) string {
 		return origin
 	}
 	return formatStr(origin)
+}
+
+// The legacy implicit TIMESTAMP builder stores CURRENT_TIMESTAMP() as the
+// origin of both clauses, but binds the column scale as an argument. Recover
+// that precision for executable CREATE SQL without changing catalog origins.
+func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int32) string {
+	if origin != "CURRENT_TIMESTAMP()" {
+		return origin
+	}
+	fn := expr.GetF()
+	switch fn.GetFunc().GetObjName() {
+	case "cast", "cast_strict":
+		if len(fn.Args) == 2 && !fn.SyntaxExplicitCast {
+			fn = fn.Args[0].GetF()
+		}
+	}
+	if fn.GetFunc().GetObjName() == "current_timestamp" && len(fn.Args) == 1 {
+		if boundScale, ok := temporalFunctionFSPFromPlanExpr(fn.Args[0]); ok && boundScale == scale {
+			return fmt.Sprintf("CURRENT_TIMESTAMP(%d)", boundScale)
+		}
+	}
+	return origin
 }
 
 // Catalog origins use ordinary backslash escaping regardless of the reader's

@@ -15,9 +15,12 @@
 package plan
 
 import (
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -164,6 +167,67 @@ func TestLegacyFirstTimestampDefinitionPolicy(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, types.UnixNanoToTimestamp(proc.Base.UnixTime), vector.GetFixedAtWithTypeCheck[types.Timestamp](out, 0))
 			}
+		})
+	}
+}
+
+func TestLegacyImplicitTimestampCreateTableSQLReplay(t *testing.T) {
+	for scale := 0; scale <= 6; scale++ {
+		t.Run(fmt.Sprint(scale), func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			proc.GetSessionInfo().TimeZone = time.UTC
+			mock := NewMockOptimizer(false, proc)
+			mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
+				if name == "explicit_defaults_for_timestamp" {
+					return false, nil
+				}
+				return "", nil
+			}
+			stmt, err := mysql.ParseOne(t.Context(), fmt.Sprintf(
+				"create table default_timestamp (id int primary key, v timestamp(%d), payload int)", scale), 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
+			require.NoError(t, err)
+			source := built.GetDdl().GetCreateTable().TableDef
+			// Round-trip the catalog representation before rendering it in a
+			// session where the legacy synthesis policy is disabled.
+			data, err := proto.Marshal(source)
+			require.NoError(t, err)
+			var stored planpb.TableDef
+			require.NoError(t, proto.Unmarshal(data, &stored))
+			mock.ctxt.ResolveVariableFunc = nil
+
+			showSQL, showStmt, _, _, err := ConstructCreateTableSQLWithDependencies(&mock.ctxt, &stored, nil)
+			require.NoError(t, err)
+			defer showStmt.Free()
+			// CDC uses the context-free renderer and qualifies the target.
+			cdcSQL, _, err := ConstructCreateTableSQL(nil, &stored, nil, true, nil)
+			require.NoError(t, err)
+
+			at := time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.UTC)
+			proc.Base.UnixTime = at.UnixNano()
+			want := types.UnixNanoToTimestamp(at.Round(time.Second / time.Duration(math.Pow10(scale))).UnixNano())
+			for _, ddl := range []string{showSQL, cdcSQL} {
+				replay, err := mysql.ParseOne(t.Context(), ddl, 1)
+				require.NoError(t, err)
+				defer replay.Free()
+				built, err := BuildPlan(&mock.ctxt, replay, false, nil)
+				require.NoError(t, err, ddl)
+				col := built.GetDdl().GetCreateTable().TableDef.Cols[1]
+				require.Equal(t, int32(scale), col.Typ.Scale)
+				require.False(t, col.Default.NullAbility)
+				require.NotNil(t, col.OnUpdate)
+				for _, expr := range []*planpb.Expr{col.Default.Expr, col.OnUpdate.Expr} {
+					executor, err := colexec.NewExpressionExecutor(proc, expr)
+					require.NoError(t, err)
+					defer executor.Free()
+					out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+					require.NoError(t, err)
+					require.Equal(t, want, vector.GetFixedAtWithTypeCheck[types.Timestamp](out, 0))
+				}
+			}
+			require.True(t, proto.Equal(source, &stored), "rendering must preserve catalog origins and bindings")
 		})
 	}
 }
