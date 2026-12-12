@@ -1300,7 +1300,7 @@ func yearWindowFrameIntegerDistance(ctx context.Context, proc *process.Process, 
 		// Floor maps every negative offset to a negative distance, so the
 		// executor's non-negative RANGE validation already rejects the
 		// original value.
-		return bindFuncExprImplByPlanExpr(ctx, proc, "floor", []*plan.Expr{e}, true, nil, nil, false)
+		return bindFuncExprImplByPlanExpr(ctx, proc, "floor", []*plan.Expr{e}, true, nil, nil, false, nil)
 	}
 	// Ceiling is the directional reduction for valid offsets, but it lifts
 	// every negative offset in (-1, 0) to zero, which slips past the
@@ -1311,16 +1311,16 @@ func yearWindowFrameIntegerDistance(ctx context.Context, proc *process.Process, 
 	// numeric value" rejection, while valid offsets keep their exact
 	// ceiling.
 	negative, err := bindFuncExprImplByPlanExpr(ctx, proc, "<",
-		[]*plan.Expr{e, makeYearFrameGuardLiteral(0)}, true, nil, nil, false)
+		[]*plan.Expr{e, makeYearFrameGuardLiteral(0)}, true, nil, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
-	ceiling, err := bindFuncExprImplByPlanExpr(ctx, proc, "ceiling", []*plan.Expr{e}, true, nil, nil, false)
+	ceiling, err := bindFuncExprImplByPlanExpr(ctx, proc, "ceiling", []*plan.Expr{e}, true, nil, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
 	return bindFuncExprImplByPlanExpr(ctx, proc, "if",
-		[]*plan.Expr{negative, makeYearFrameGuardLiteral(-1), ceiling}, true, nil, nil, false)
+		[]*plan.Expr{negative, makeYearFrameGuardLiteral(-1), ceiling}, true, nil, nil, false, nil)
 }
 
 // makeYearFrameGuardLiteral builds the signed guard literal for the

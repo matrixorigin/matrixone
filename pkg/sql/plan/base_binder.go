@@ -5461,7 +5461,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	} else {
 		// return bindFuncExprImplByPlanExpr(b.GetContext(), name, args)
 		// first look for builtin func
-		builtinExpr, err := bindFuncExprImplByPlanExprWithNumericInOperand(
+		builtinExpr, err := bindFuncExprImplByPlanExpr(
 			b.GetContext(), nil, name, args, false, nil, nil, findInSetInternalArgs, numericInLeft)
 		if err == nil {
 			if isNullIf {
@@ -6967,7 +6967,7 @@ func bindFuncExprAndConstFoldWithNumericInOperand(
 	// own operator set, so the marker's no-evaluation contract keeps
 	// covering every other function of the definition.
 	foldGeometrySRIDConstArg(proc, name, args)
-	retExpr, err := bindFuncExprImplByPlanExprWithNumericInOperand(
+	retExpr, err := bindFuncExprImplByPlanExpr(
 		ctx, proc, name, args, descendFunctions, nil, nil, allowInternalFunctionArgs, numericInLeft)
 	if err != nil {
 		return nil, err
@@ -8725,7 +8725,7 @@ func preparedRegexpResultStringOperandCount(name string, arity int) int {
 }
 
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
-	return bindFuncExprImplByPlanExpr(ctx, nil, name, args, true, nil, nil, false)
+	return bindFuncExprImplByPlanExpr(ctx, nil, name, args, true, nil, nil, false, nil)
 }
 
 func preparedBetweenHasMixedNumericText(ctx context.Context, args []*Expr) bool {
@@ -8805,24 +8805,10 @@ func rebindFuncExprImplByPlanExpr(
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
 	return bindFuncExprImplByPlanExpr(
-		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs)
+		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
 }
 
 func bindFuncExprImplByPlanExpr(
-	ctx context.Context,
-	proc *process.Process,
-	name string,
-	args []*Expr,
-	descendFunctions bool,
-	stringDomainModes []function.StringDomainCheckMode,
-	originalBoundExpr *Expr,
-	allowInternalFunctionArgs bool,
-) (*plan.Expr, error) {
-	return bindFuncExprImplByPlanExprWithNumericInOperand(
-		ctx, proc, name, args, descendFunctions, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
-}
-
-func bindFuncExprImplByPlanExprWithNumericInOperand(
 	ctx context.Context,
 	proc *process.Process,
 	name string,
@@ -8840,7 +8826,7 @@ func bindFuncExprImplByPlanExprWithNumericInOperand(
 			return nil, err
 		}
 		if rowArgs != nil {
-			return bindFuncExprImplByPlanExpr(ctx, proc, "prefix_in_row", rowArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+			return bindFuncExprImplByPlanExpr(ctx, proc, "prefix_in_row", rowArgs, descendFunctions, nil, nil, allowInternalFunctionArgs, nil)
 		}
 	}
 	// The unsigned-DECIMAL admission entries exist only for the plan-composed
@@ -8879,7 +8865,7 @@ func bindFuncExprImplByPlanExprWithNumericInOperand(
 		if folded != nil {
 			return folded, nil
 		}
-		return bindFuncExprImplByPlanExpr(ctx, proc, newName, newArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+		return bindFuncExprImplByPlanExpr(ctx, proc, newName, newArgs, descendFunctions, nil, nil, allowInternalFunctionArgs, nil)
 	}
 	if strings.EqualFold(name, "crc32") && len(args) == 1 && args[0] != nil &&
 		types.T(args[0].Typ.Id) == types.T_json {
