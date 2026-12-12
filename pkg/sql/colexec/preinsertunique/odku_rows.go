@@ -307,12 +307,69 @@ func (rows *odkuActionRows) hasOrigin(row int) bool {
 	return row < rows.origins.RowCount() && !rows.origins.Vecs[rows.originRowIDColumn].IsNull(uint64(row))
 }
 
+// Runs borrow the source vectors. A single row needs no range or payload scan.
+func appendODKURange(proc *process.Process, dst, src *vector.Vector, start, count int) error {
+	if count == 1 {
+		return dst.UnionOne(src, int64(start), proc.Mp())
+	}
+	return dst.UnionBatch(src, int64(start), count, nil, proc.Mp())
+}
+
+// Append the projected images in owner order. Until the first original is
+// retained, all old images are implicitly NULL.
+func (preInsertUnique *PreInsertUnique) appendODKURun(proc *process.Process, start, count int, originals bool) error {
+	if count == 0 {
+		return nil
+	}
+	a, rows := preInsertUnique.ctr.actions, preInsertUnique.ctr.actionRows
+	owner := rows.images.RowCount()
+	for i, dst := range rows.images.Vecs {
+		if err := context.Cause(proc.Ctx); err != nil {
+			return err
+		}
+		if err := appendODKURange(proc, dst, a.proposed.Vecs[i], start, count); err != nil {
+			return err
+		}
+	}
+	if originals {
+		if prefix := owner - rows.origins.RowCount(); prefix > 0 {
+			if err := rows.appendNullOrigins(proc, a.nullImage, prefix); err != nil {
+				return err
+			}
+		}
+		for i, col := range preInsertUnique.PreInsertCtx.OdkuActions.OldColumns {
+			if err := context.Cause(proc.Ctx); err != nil {
+				return err
+			}
+			if err := appendODKURange(proc, rows.origins.Vecs[i], a.source.Vecs[col.GetCol().ColPos], start, count); err != nil {
+				return err
+			}
+		}
+		if err := preInsertUnique.markODKUWrites(proc, owner, count); err != nil {
+			return err
+		}
+		rows.origins.AddRowCount(count)
+	} else if rows.origins.RowCount() != 0 {
+		if err := rows.appendNullOrigins(proc, a.nullImage, count); err != nil {
+			return err
+		}
+	}
+	rows.images.AddRowCount(count)
+	return nil
+}
+
 func (rows *odkuActionRows) appendNullOrigins(proc *process.Process, nullImage *batch.Batch, count int) error {
 	for i, dst := range rows.origins.Vecs {
 		if err := context.Cause(proc.Ctx); err != nil {
 			return err
 		}
-		if err := dst.UnionMulti(nullImage.Vecs[i], 0, count, proc.Mp()); err != nil {
+		var err error
+		if count == 1 {
+			err = dst.UnionNull(proc.Mp())
+		} else {
+			err = dst.UnionMulti(nullImage.Vecs[i], 0, count, proc.Mp())
+		}
+		if err != nil {
 			return err
 		}
 	}

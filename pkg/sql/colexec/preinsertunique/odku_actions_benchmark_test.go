@@ -29,17 +29,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Match the two bulk SQL workloads in BenchmarkOrderedODKU, isolating the
-// action owner from storage, network and cluster background work. Include
+// Isolate the action owner from storage, network and cluster background
+// work. Compare identical keys in grouped and alternating order. Include
 // Prepare/Call/Reset so per-statement admission and cleanup remain measured.
 func BenchmarkODKUBulkActions(b *testing.B) {
 	for _, tc := range []struct {
 		name                           string
 		width, rows, existing, changed int
+		alternate                      bool
 	}{
-		{"noop_8192", 5, 8192, 8192, 0},
-		{"varlen512_insert_8192", 512, 8192, 0, 0},
-		{"mixed_2", 5, 2, 1, 1},
+		{"noop_8192", 5, 8192, 8192, 0, false},
+		{"varlen512_insert_8192", 512, 8192, 0, 0, false},
+		{"mixed_2", 5, 2, 1, 1, false},
+		{"grouped_8192", 5, 8192, 4096, 4096, false},
+		{"alternating_8192", 5, 8192, 4096, 4096, true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			mp := mpool.MustNewZero()
@@ -100,9 +103,16 @@ func BenchmarkODKUBulkActions(b *testing.B) {
 				input.Vecs[i] = vector.NewVec(types.New(typ, 0, 0))
 			}
 			payload := []byte(strings.Repeat("x", tc.width))
-			for row := int64(1); row <= int64(tc.rows); row++ {
+			for ordinal := int64(1); ordinal <= int64(tc.rows); ordinal++ {
+				row := ordinal
+				if tc.alternate {
+					row = (ordinal + 1) / 2
+					if ordinal%2 == 0 {
+						row += int64(tc.existing)
+					}
+				}
 				missing := int(row) > tc.existing
-				values := []int64{1000000 + row, row * 10, row * 100, 1, 0, row, 0, row, row, row, row * 10, row * 100, 1}
+				values := []int64{1000000 + row, row * 10, row * 100, 1, 0, ordinal, 0, row, row, row, row * 10, row * 100, 1}
 				if int(row) <= tc.changed {
 					values[3]++
 				}
