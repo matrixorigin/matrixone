@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package isolated
+package sqlintegration
 
 import (
 	"context"
@@ -28,11 +28,12 @@ import (
 )
 
 func TestDecimalSortKeyLiteralScale(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(1))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		runDecimalSortKeyLiteralScale(t, cluster)
+	})
+}
+
+func runDecimalSortKeyLiteralScale(t *testing.T, cluster embed.Cluster) {
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -43,6 +44,7 @@ func TestDecimalSortKeyLiteralScale(t *testing.T) {
 	conn, err := db.Conn(ctx)
 	require.NoError(t, err)
 	defer conn.Close()
+	defer cleanupSQLIntegration(t, cn, "drop database if exists decimal_sort_key_scale")
 	for _, q := range []string{
 		"create database decimal_sort_key_scale",
 		"use decimal_sort_key_scale",
