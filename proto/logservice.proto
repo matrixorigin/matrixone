@@ -198,6 +198,8 @@ message CNStoreHeartbeat {
   uint64          PersistedExpressionProtocolVersion = 25;
   CatalogMetadataCapabilities CatalogMetadataCapabilities = 26;
   CatalogMetadataAck CatalogMetadataAck = 27;
+  // Set only on the final heartbeat after the CN has drained SQL sessions.
+  bool SQLSessionsDrained = 28;
 }
 
 // CNAllocateID is the periodic message sent tp the HAKeeper by CN stores.
@@ -766,6 +768,15 @@ message ViewMetadataAdmissionTargets {
   uint64 PersistedExpressionRequiredProtocolVersion = 5;
 }
 
+enum CNSQLSessionState {
+  // Old registration snapshots have no tracked session history.
+  CNSQLSessionUnknown = 0;
+  CNSQLSessionTracked = 1;
+  CNSQLSessionDrained = 2;
+  // The slot has seen a generation whose sessions cannot be accounted for.
+  CNSQLSessionUnresolved = 3;
+}
+
 // CNStoreInfo contains information on a CN store.
 message CNStoreInfo {
   uint64          Tick               = 1;
@@ -800,6 +811,7 @@ message CNStoreInfo {
   uint64 PersistedExpressionProtocolVersion = 27;
   CatalogMetadataCapabilities CatalogMetadataCapabilities = 28;
   CatalogMetadataAck CatalogMetadataAck = 29;
+  CNSQLSessionState SQLSessionState = 30;
 }
 
 // CNState contains all CN details known to the HAKeeper.
@@ -875,6 +887,8 @@ message ClusterDetails {
   repeated ProxyStore ProxyStores = 4 [(gogoproto.nullable) = false];
   repeated DeletedStore DeletedStores = 5 [(gogoproto.nullable) = false];
   ViewMetadataAdmission ViewMetadataAdmission = 6;
+  // A deleted or replaced generation is neither inventoried by a current CN nor known to have drained.
+  bool CNDeletionSessionsUnresolved = 7;
 }
 
 // ClusterInfo provides a global view of all shards in the cluster. It
@@ -958,6 +972,17 @@ message CheckerState {
   uint64 LogStoreTimeoutPolicyTicks = 20;
 }
 
+message CNDeletionSessionEvidence {
+  // Session state at deletion, reconciled if the same generation subsequently drains before replacement.
+  uint64 Generation = 1;
+  CNSQLSessionState State = 2;
+}
+
+message CNDeletionSessionOwner {
+  string UUID = 1;
+  uint64 Generation = 2;
+}
+
 message DeletedStore {
   string UUID = 1;
   // StoreType indicates the type of the store: CN, TN or proxy.
@@ -965,6 +990,8 @@ message DeletedStore {
   string Address = 3;
   int64 UpTime = 4;
   int64 DownTime = 5;
+  // Absent on legacy records and deletions of other store types.
+  CNDeletionSessionEvidence CNDeletionSessionEvidence = 6;
 }
 
 // HAKeeperRSMState contains state maintained by HAKeeper's RSM.
@@ -1057,6 +1084,10 @@ message HAKeeperRSMState {
   // A nonzero term identifies the committed LogStore expiry policy.
   uint64 LogStoreTimeoutPolicyTerm = 47;
   uint64 LogStoreTimeoutPolicyTicks = 48;
+  // Outstanding deleted or replaced generations are independent of the seven-day display history.
+  repeated CNDeletionSessionOwner CNDeletionSessionOwners = 49 [(gogoproto.nullable) = false];
+  // Ownership cannot be reconstructed after losing an unidentifiable or excess generation.
+  bool CNDeletionSessionsUnknown = 50;
 }
 
 // CatalogMetadataBarrierPhase is the durable catalog metadata lifecycle phase.

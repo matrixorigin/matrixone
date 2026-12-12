@@ -280,6 +280,7 @@ func (s *service) withdrawViewMetadataAdmission() error {
 		context.Background(), timeout, moerr.CauseHeartbeat)
 	defer cancel()
 	hb := s.newCNStoreHeartbeat()
+	hb.SQLSessionsDrained = true
 	_, err := s._hakeeperClient.SendCNHeartbeat(ctx, hb)
 	if err != nil {
 		err = moerr.AttachCause(ctx, err)

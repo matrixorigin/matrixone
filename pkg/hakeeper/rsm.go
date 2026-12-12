@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1306,6 +1307,14 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 		panic(err)
 	}
 	previous, registered := s.state.CNState.Stores[hb.UUID]
+	// A final heartbeat can withdraw only the generation already registered
+	// under this UUID, including when view metadata admission is disabled.
+	if hb.SQLSessionsDrained && (!registered || hb.UUID == "" ||
+		!hb.ViewMetadataAdmissionSupported || hb.ViewMetadataIngressReady ||
+		hb.ViewMetadataAdmissionGeneration == 0 ||
+		hb.ViewMetadataAdmissionGeneration != previous.ViewMetadataAdmissionGeneration) {
+		return s.attachViewMetadataAdmission(sm.Result{}, hb.UUID, false)
+	}
 	deliveryReady := s.state.CommandDeliveryCNReady[hb.UUID]
 	admissionReady := s.state.ViewMetadataAdmissionCNReady[hb.UUID]
 	defer func() {
@@ -1329,6 +1338,20 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 	if !s.updateCNViewMetadataAdmission(hb) {
 		return s.attachViewMetadataAdmission(sm.Result{}, hb.UUID, false)
 	}
+	if registered && previous.ViewMetadataAdmissionGeneration != hb.ViewMetadataAdmissionGeneration {
+		// Replacement and deletion both remove a generation from the live
+		// inventory. Preserve its ownership before using the new inventory.
+		s.recordDepartedCNSessions(hb.UUID, previous)
+		if previous.SQLSessionState == pb.CNSQLSessionDrained {
+			s.reconcileReplacedCNDrain(hb.UUID, previous.ViewMetadataAdmissionGeneration)
+		}
+	}
+	sessionState := cnSQLSessionState(previous, registered, hb)
+	if sessionState != previous.SQLSessionState {
+		current := s.state.CNState.Stores[hb.UUID]
+		current.SQLSessionState = sessionState
+		s.state.CNState.Stores[hb.UUID] = current
+	}
 	if s.state.CommandDeliveryPreparing {
 		if s.state.CommandDeliveryCNReady == nil {
 			s.state.CommandDeliveryCNReady = make(map[string]bool)
@@ -1350,6 +1373,24 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 	}
 	result = s.getCommandBatch(hb.UUID)
 	return s.attachViewMetadataAdmission(result, hb.UUID, false)
+}
+
+func cnSQLSessionState(previous pb.CNStoreInfo, registered bool, hb pb.CNStoreHeartbeat) pb.CNSQLSessionState {
+	generation := hb.ViewMetadataAdmissionGeneration
+	if hb.UUID == "" || !hb.ViewMetadataAdmissionSupported || generation == 0 {
+		return pb.CNSQLSessionUnresolved
+	}
+	if !registered || generation != previous.ViewMetadataAdmissionGeneration {
+		return pb.CNSQLSessionTracked
+	}
+	if previous.SQLSessionState != pb.CNSQLSessionTracked && previous.SQLSessionState != pb.CNSQLSessionDrained {
+		return pb.CNSQLSessionUnresolved
+	}
+	if hb.SQLSessionsDrained {
+		return pb.CNSQLSessionDrained
+	}
+	// Any accepted ordinary heartbeat makes this instance relevant again.
+	return pb.CNSQLSessionTracked
 }
 
 func (s *stateMachine) handleTNHeartbeat(cmd []byte) (result sm.Result) {
@@ -1727,6 +1768,9 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 		if downTime <= 0 || (store.DownTime > 0 &&
 			(store.DownTime > downTime || downTime-store.DownTime <= int64(deletedTimeout))) {
 			kept = append(kept, store)
+		} else if store.StoreType == "CN" && store.CNDeletionSessionEvidence == nil {
+			// Legacy records lack a generation that could ever prove retirement.
+			s.markCNDeletionSessionsUnknown()
 		}
 	}
 	s.state.DeletedStores = kept
@@ -1735,6 +1779,7 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 	delete(s.state.ViewMetadataAdmissionCNTargetTicks, uuid)
 	if store, ok := s.state.CNState.Stores[uuid]; ok {
 		delete(s.state.CNState.Stores, uuid)
+		s.recordDepartedCNSessions(uuid, store)
 		var addr string
 		addrItems := strings.Split(store.SQLAddress, ":")
 		if len(addrItems) > 1 {
@@ -1746,9 +1791,78 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 			Address:   addr,
 			UpTime:    store.UpTime,
 			DownTime:  downTime,
+			CNDeletionSessionEvidence: &pb.CNDeletionSessionEvidence{
+				Generation: store.ViewMetadataAdmissionGeneration,
+				State:      store.SQLSessionState,
+			},
 		})
 	}
 	return sm.Result{}
+}
+
+// Bound the replicated safety state even when departed CN generations never return.
+const maxCNDeletionSessionOwners = 1024
+
+func (s *stateMachine) recordDepartedCNSessions(uuid string, store pb.CNStoreInfo) {
+	if s.state.CNDeletionSessionsUnknown {
+		return
+	}
+	generation := store.ViewMetadataAdmissionGeneration
+	if uuid == "" || generation == 0 ||
+		(store.SQLSessionState != pb.CNSQLSessionTracked && store.SQLSessionState != pb.CNSQLSessionDrained) {
+		s.markCNDeletionSessionsUnknown()
+		return
+	}
+	owners := s.state.CNDeletionSessionOwners
+	index := slices.IndexFunc(owners, func(owner pb.CNDeletionSessionOwner) bool {
+		return owner.UUID == uuid && owner.Generation == generation
+	})
+	if store.SQLSessionState == pb.CNSQLSessionDrained {
+		if index >= 0 {
+			s.state.CNDeletionSessionOwners = slices.Delete(owners, index, index+1)
+		}
+		return
+	}
+	if index >= 0 {
+		return
+	}
+	if len(owners) >= maxCNDeletionSessionOwners {
+		s.markCNDeletionSessionsUnknown()
+		return
+	}
+	s.state.CNDeletionSessionOwners = append(owners, pb.CNDeletionSessionOwner{
+		UUID: uuid, Generation: generation,
+	})
+}
+
+func (s *stateMachine) reconcileReplacedCNDrain(uuid string, generation uint64) {
+	// A replacement has no deletion event to carry the confirmed drain.
+	// Reconcile earlier tracked deletions of this same generation in place.
+	for _, deleted := range s.state.DeletedStores {
+		evidence := deleted.CNDeletionSessionEvidence
+		if deleted.StoreType == "CN" && deleted.UUID == uuid && evidence != nil &&
+			evidence.Generation == generation && evidence.State == pb.CNSQLSessionTracked {
+			evidence.State = pb.CNSQLSessionDrained
+		}
+	}
+}
+
+func (s *stateMachine) markCNDeletionSessionsUnknown() {
+	s.state.CNDeletionSessionsUnknown = true
+	s.state.CNDeletionSessionOwners = nil
+}
+
+func (s *stateMachine) cnDeletionSessionsUnresolved() bool {
+	if s.state.CNDeletionSessionsUnknown {
+		return true
+	}
+	for _, owner := range s.state.CNDeletionSessionOwners {
+		store, registered := s.state.CNState.Stores[owner.UUID]
+		if !registered || owner.Generation == 0 || owner.Generation != store.ViewMetadataAdmissionGeneration {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *stateMachine) handleDeleteProxyCmd(uuid string) sm.Result {
@@ -2140,10 +2254,11 @@ func (s *stateMachine) handleScheduleCommandQuery(uuid string) *pb.CommandBatch 
 func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails {
 	cfg.Fill()
 	cd := &pb.ClusterDetails{
-		CNStores:    make([]pb.CNStore, 0, len(s.state.CNState.Stores)),
-		TNStores:    make([]pb.TNStore, 0, len(s.state.TNState.Stores)),
-		LogStores:   make([]pb.LogStore, 0, len(s.state.LogState.Stores)),
-		ProxyStores: make([]pb.ProxyStore, 0, len(s.state.ProxyState.Stores)),
+		CNStores:                     make([]pb.CNStore, 0, len(s.state.CNState.Stores)),
+		TNStores:                     make([]pb.TNStore, 0, len(s.state.TNState.Stores)),
+		LogStores:                    make([]pb.LogStore, 0, len(s.state.LogState.Stores)),
+		ProxyStores:                  make([]pb.ProxyStore, 0, len(s.state.ProxyState.Stores)),
+		CNDeletionSessionsUnresolved: s.cnDeletionSessionsUnresolved(),
 	}
 	if s.viewMetadataAdmissionActive() {
 		cd.ViewMetadataAdmission = &pb.ViewMetadataAdmission{
@@ -2246,13 +2361,20 @@ func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails 
 		})
 	}
 	for _, store := range s.state.DeletedStores {
-		cd.DeletedStores = append(cd.DeletedStores, pb.DeletedStore{
+		deleted := pb.DeletedStore{
 			UUID:      store.UUID,
 			StoreType: store.StoreType,
 			Address:   store.Address,
 			UpTime:    store.UpTime,
 			DownTime:  store.DownTime,
-		})
+		}
+		if evidence := store.CNDeletionSessionEvidence; evidence != nil {
+			deleted.CNDeletionSessionEvidence = &pb.CNDeletionSessionEvidence{
+				Generation: evidence.Generation,
+				State:      evidence.State,
+			}
+		}
+		cd.DeletedStores = append(cd.DeletedStores, deleted)
 	}
 	return cd
 }
