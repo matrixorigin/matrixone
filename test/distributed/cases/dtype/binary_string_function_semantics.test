@@ -16,6 +16,8 @@ insert into coalesce_left values (1, '中a', _binary'xy'), (2, null, X'E4B8AD61'
 select id, hex(left(coalesce(txt, cast(bin as binary)), 1)) as h, if(hex(left(coalesce(txt, cast(bin as binary)), 1)) <=> hex(case when txt is not null then left(txt, 1) else left(cast(bin as binary), 1) end), 1, 0) as same_as_case, charset(left(coalesce(txt, cast(bin as binary)), 1)) as cs, collation(left(coalesce(txt, cast(bin as binary)), 1)) as coll, field(left(coalesce(txt, cast(bin as binary)), 1), '中', X'E4') as pos from coalesce_left order by id;
 select id, hex(left(cast(coalesce(txt, cast(bin as binary)) as binary(4)), 1)) as h from coalesce_left order by id;
 select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) d order by id;
+-- A scalar LIMIT preserves the selected domain even when the projected result is BLOB.
+select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as text_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 2 limit 1), 1)) as binary_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 3 limit 1), 1)) as null_h;
 
 -- Binary UPPER keeps its bytes while the outer consumers use the selected character domain.
 select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;

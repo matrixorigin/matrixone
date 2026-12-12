@@ -122,6 +122,20 @@ func TestCoalesceTextDomainDistributesLeftWithBlobBranch(t *testing.T) {
 	require.True(t, isStaticBinaryString(binaryBranch.GetF().Args[0]), binaryBranch.String())
 }
 
+func TestCoalesceTextDomainDistributesLeftThroughBlobProjectColumn(t *testing.T) {
+	bound := buildTextDomainPlan(t,
+		"select left((select coalesce(n_name, cast(n_comment as binary)) from nation where n_nationkey = 1 limit 1), 1)")
+	expr := rootProjection(t, bound)[0]
+	requireTextBranch(t, expr, "left")
+	require.Equal(t, int32(types.T_blob), expr.Typ.Id)
+
+	textBranch := findConsumer(expr.GetF().Args[1], "left")
+	require.NotNil(t, textBranch.GetF().Args[0].GetCol())
+	binaryBranch := findConsumer(expr.GetF().Args[2], "left")
+	require.NotNil(t, binaryBranch)
+	require.True(t, isStaticBinaryString(binaryBranch.GetF().Args[0]), binaryBranch.String())
+}
+
 func TestCoalesceTextDomainLeavesOtherPlansUnchanged(t *testing.T) {
 	for _, tc := range []struct {
 		name, sql string

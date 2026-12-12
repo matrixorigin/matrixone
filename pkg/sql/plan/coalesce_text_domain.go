@@ -305,15 +305,6 @@ func (r *textDomainRewriter) distributeOverCoalesce(consumer, target *Expr) (*Ex
 		if branch, err = r.distributeTextDomain(branch); err != nil {
 			return nil, err
 		}
-		if types.T(consumer.Typ.Id) == types.T_blob && branch.Typ.Id != consumer.Typ.Id {
-			// CASE can resolve mixed text and BLOB as VARCHAR. Use the
-			// consumer's BLOB type after it has evaluated the branch in
-			// its own domain. Keep this coercion inside the expression.
-			branch, err = appendCastBeforeExpr(r.ctx, branch, consumer.Typ)
-			if err != nil {
-				return nil, err
-			}
-		}
 		if i == len(coalesceArgs)-1 {
 			caseArgs = append(caseArgs, branch)
 			break
@@ -343,6 +334,20 @@ func (r *textDomainRewriter) distributeOverTextColumn(consumer, column, text *Ex
 }
 
 func bindDistributedCase(ctx context.Context, consumer *Expr, caseArgs []*Expr) (*Expr, error) {
+	if types.T(consumer.Typ.Id) == types.T_blob {
+		// CASE can resolve mixed text and BLOB as VARCHAR. Restore the
+		// consumer's BLOB type on each result arm after domain-specific evaluation.
+		for i, arm := range caseArgs {
+			if (i%2 == 0 && i != len(caseArgs)-1) || arm.Typ.Id == consumer.Typ.Id {
+				continue
+			}
+			cast, err := appendCastBeforeExpr(ctx, arm, consumer.Typ)
+			if err != nil {
+				return nil, err
+			}
+			caseArgs[i] = cast
+		}
+	}
 	result, err := BindFuncExprImplByPlanExpr(ctx, "case", caseArgs)
 	if err != nil {
 		return nil, err
