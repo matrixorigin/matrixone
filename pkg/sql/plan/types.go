@@ -1033,9 +1033,8 @@ type orderResolutionMetadata struct {
 }
 
 type BindContext struct {
-	// syntheticPageStar is set only while the projections of one registered
-	// generated page select bind: it restricts the star's ordinal expansion
-	// to the generated page owner's own select.
+	// syntheticPageStar identifies the generated page while binding its
+	// derived input and expanding its projection by ordinal.
 	syntheticPageStar bool
 	// ordinaryVisibleArity is the AUTHORED visible projection count of a
 	// registered synthetic ordered page - the bare positional ORDER items

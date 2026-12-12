@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,64 +30,29 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 )
 
-// TestRequestMultipleCn_Bug1_NodeConnectionFailed verifies that when one CN node
-// fails to connect, RequestMultipleCn correctly returns an error instead of
-// silently ignoring it.
-//
-// This test ensures the fix for Bug #1 works correctly:
-// - When any CN node fails, the function should return an error
-// - Error should indicate which node failed
-// - Error summary is logged with success/failure counts
-// - Prevents silent data loss in distributed queries
-//
-// Note: This test may take up to 2 seconds due to retry logic when connecting
-// to the non-existent node. In slow CI environments, use -timeout=5s or higher.
+// A transport failure must not hide a healthy node's response or turn a
+// partial result into success. A caller deadline would affect both nodes.
 func TestRequestMultipleCn_Bug1_NodeConnectionFailed(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
-	cn := metadata.CNService{ServiceID: "test_multi_cn_bug1"}
-	runTestWithQueryService(t, cn, nil, func(cli client.QueryClient, addr string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	healthy := &pb.Response{GetCacheInfoResponse: &pb.GetCacheInfoResponse{}}
+	cli := cnReplies{
+		"healthy": {resp: healthy},
+		"offline": {err: syscall.ECONNREFUSED},
+	}
+	var valid, invalid []string
+	err := RequestMultipleCn(t.Context(), []string{"healthy", "offline"}, cli, cli.cacheInfoRequest,
+		func(addr string, resp *pb.Response) {
+			assert.Same(t, healthy, resp)
+			valid = append(valid, addr)
+		},
+		func(addr string) { invalid = append(invalid, addr) },
+	)
 
-		// Pre-create backend for node1 to eliminate timing dependency
-		// This ensures the test focuses on error handling, not backend creation timing
-		warmupReq := cli.NewRequest(pb.CmdMethod_GetCacheInfo)
-		warmupReq.GetCacheInfoRequest = &pb.GetCacheInfoRequest{}
-		_, _ = cli.SendMessage(ctx, addr, warmupReq)
-
-		// Use short timeout for the actual test to fail fast on connection errors
-		testCtx, testCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer testCancel()
-
-		// Simulate 2 CN nodes
-		node1 := addr                                                                    // First node (backend already created)
-		node2 := fmt.Sprintf("unix:///tmp/nonexistent-%d.sock", time.Now().Nanosecond()) // Second node (does not exist)
-
-		var successCount int
-		genRequest := func() *pb.Request {
-			req := cli.NewRequest(pb.CmdMethod_GetCacheInfo)
-			req.GetCacheInfoRequest = &pb.GetCacheInfoRequest{}
-			return req
-		}
-
-		handleValidResponse := func(nodeAddr string, rsp *pb.Response) {
-			if rsp != nil && rsp.GetCacheInfoResponse != nil {
-				successCount++
-			}
-		}
-
-		// Execute: node1 succeeds (backend pre-created), node2 fails to connect
-		err := RequestMultipleCn(testCtx, []string{node1, node2}, cli, genRequest, handleValidResponse, nil)
-
-		// Verify correct behavior after fix
-		assert.Error(t, err, "Should return error when node2 connection fails")
-		// Error should indicate failure - either connection error or timeout
-		assert.True(t,
-			strings.Contains(err.Error(), "nonexistent") || strings.Contains(err.Error(), "deadline exceeded"),
-			"Error message should indicate node failure or timeout, got: %s", err.Error())
-		assert.Equal(t, 1, successCount, "Only node1 response should be processed")
-	})
+	assert.ErrorIs(t, err, syscall.ECONNREFUSED)
+	assert.ErrorContains(t, err, "offline")
+	assert.Equal(t, []string{"healthy"}, valid)
+	assert.Equal(t, []string{"offline"}, invalid)
 }
 
 // TestRequestMultipleCn_ContextTimeout verifies that when context times out
@@ -207,63 +173,28 @@ func TestRequestMultipleCn_HandlerPanic(t *testing.T) {
 	})
 }
 
-// TestRequestMultipleCn_MixedFailures verifies correct behavior with multiple
-// failure types across different nodes, and that handleInvalidResponse is called
-// for all failed nodes
 func TestRequestMultipleCn_MixedFailures(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
-	cn := metadata.CNService{ServiceID: "test_mixed_failures"}
-	runTestWithQueryService(t, cn, nil, func(cli client.QueryClient, addr string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		// Pre-create backend
-		warmupReq := cli.NewRequest(pb.CmdMethod_GetCacheInfo)
-		warmupReq.GetCacheInfoRequest = &pb.GetCacheInfoRequest{}
-		_, _ = cli.SendMessage(ctx, addr, warmupReq)
-
-		testCtx, testCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer testCancel()
-
-		// 3 nodes: success, connection fail, handler panic
-		node1 := addr
-		node2 := fmt.Sprintf("unix:///tmp/nonexistent-%d.sock", time.Now().Nanosecond())
-		node3 := addr // Will panic in handler
-
-		var validCallOrder []string
-		var invalidNodes []string
-
-		genRequest := func() *pb.Request {
-			req := cli.NewRequest(pb.CmdMethod_GetCacheInfo)
-			req.GetCacheInfoRequest = &pb.GetCacheInfoRequest{}
-			return req
-		}
-
-		handleValidResponse := func(nodeAddr string, rsp *pb.Response) {
-			validCallOrder = append(validCallOrder, nodeAddr)
-			if nodeAddr == node3 && len(validCallOrder) == 2 {
-				// Second call to node3 panics
+	cli := cnReplies{
+		"healthy": {resp: &pb.Response{}},
+		"offline": {err: syscall.ECONNREFUSED},
+		"panic":   {resp: &pb.Response{}},
+	}
+	var handled, invalid []string
+	err := RequestMultipleCn(t.Context(), []string{"healthy", "offline", "panic"}, cli, cli.cacheInfoRequest,
+		func(addr string, _ *pb.Response) {
+			handled = append(handled, addr)
+			if addr == "panic" {
 				panic("intentional panic")
 			}
-		}
+		},
+		func(addr string) { invalid = append(invalid, addr) },
+	)
 
-		handleInvalidResponse := func(nodeAddr string) {
-			invalidNodes = append(invalidNodes, nodeAddr)
-		}
-
-		// Execute: mixed failures
-		err := RequestMultipleCn(testCtx, []string{node1, node2, node3}, cli, genRequest, handleValidResponse, handleInvalidResponse)
-
-		// Verify error is returned
-		assert.Error(t, err, "Should return error when any node fails")
-		assert.GreaterOrEqual(t, len(validCallOrder), 1, "At least one handler should be called")
-		assert.Equal(t, 2, len(invalidNodes), "Should have 2 invalid nodes (connection fail + panic)")
-		// Verify invalidNodes contains real addresses, not strings like "context timeout"
-		for _, node := range invalidNodes {
-			assert.Contains(t, []string{node2, node3}, node, "Invalid nodes should be real addresses")
-		}
-	})
+	assert.Error(t, err)
+	assert.ElementsMatch(t, []string{"healthy", "panic"}, handled)
+	assert.ElementsMatch(t, []string{"offline", "panic"}, invalid)
 }
 
 // TestRequestMultipleCn_AllNodesFail verifies behavior when all nodes fail
@@ -429,54 +360,6 @@ func TestRequestMultipleCn_NoGoroutineLeak(t *testing.T) {
 		// Unblock node1's response processing (cleanup) in case it's still waiting
 		// Close the channel so any waiting handler goroutines can proceed
 		close(node1ResponseBlocked)
-	})
-}
-
-// TestRequestMultipleCn_InvalidResponseCallback verifies that handleInvalidResponse
-// is called for all types of failures (network error, handler panic, type error)
-func TestRequestMultipleCn_InvalidResponseCallback(t *testing.T) {
-	defer leaktest.AfterTest(t)()
-
-	cn := metadata.CNService{ServiceID: "test_invalid_callback"}
-	runTestWithQueryService(t, cn, nil, func(cli client.QueryClient, addr string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		// Pre-create backend for node1
-		warmupReq := cli.NewRequest(pb.CmdMethod_GetCacheInfo)
-		warmupReq.GetCacheInfoRequest = &pb.GetCacheInfoRequest{}
-		_, _ = cli.SendMessage(ctx, addr, warmupReq)
-
-		// Use short timeout for the actual test
-		testCtx, testCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer testCancel()
-
-		// 2 nodes: one success, one network fail
-		node1 := addr
-		node2 := fmt.Sprintf("unix:///tmp/fail-%d.sock", time.Now().Nanosecond())
-
-		var invalidNodes []string
-		genRequest := func() *pb.Request {
-			req := cli.NewRequest(pb.CmdMethod_GetCacheInfo)
-			req.GetCacheInfoRequest = &pb.GetCacheInfoRequest{}
-			return req
-		}
-
-		handleValidResponse := func(nodeAddr string, rsp *pb.Response) {
-			// Normal processing
-		}
-
-		handleInvalidResponse := func(nodeAddr string) {
-			invalidNodes = append(invalidNodes, nodeAddr)
-		}
-
-		// Execute
-		err := RequestMultipleCn(testCtx, []string{node1, node2}, cli, genRequest, handleValidResponse, handleInvalidResponse)
-
-		// Verify handleInvalidResponse is called for network failure
-		assert.Error(t, err, "Should return error")
-		assert.Equal(t, 1, len(invalidNodes), "Should call handleInvalidResponse for failed node")
-		assert.Equal(t, node2, invalidNodes[0], "Invalid node should be the network failed node")
 	})
 }
 
@@ -665,42 +548,46 @@ func TestRequestMultipleCn_TimeoutOverrideLogging(t *testing.T) {
 	})
 }
 
-type deadlineExceededQueryClient struct{}
-
-var _ client.QueryClient = deadlineExceededQueryClient{}
-
-func (deadlineExceededQueryClient) ServiceID() string { return "deadline-exceeded-test" }
-
-func (deadlineExceededQueryClient) SendMessage(
-	context.Context,
-	string,
-	*pb.Request,
-) (*pb.Response, error) {
-	return nil, context.DeadlineExceeded
+// cnReplies supplies fixed transport outcomes. RequestMultipleCn still
+// dispatches concurrently and processes replies in any order.
+type cnReplies map[string]struct {
+	resp *pb.Response
+	err  error
 }
 
-func (deadlineExceededQueryClient) NewRequest(method pb.CmdMethod) *pb.Request {
+func (cnReplies) ServiceID() string { return "test-multi-cn" }
+
+func (c cnReplies) SendMessage(_ context.Context, addr string, _ *pb.Request) (*pb.Response, error) {
+	reply := c[addr]
+	return reply.resp, reply.err
+}
+
+func (cnReplies) NewRequest(method pb.CmdMethod) *pb.Request {
 	return &pb.Request{CmdMethod: method}
 }
 
-func (deadlineExceededQueryClient) Release(*pb.Response) {}
+func (c cnReplies) cacheInfoRequest() *pb.Request {
+	req := c.NewRequest(pb.CmdMethod_GetCacheInfo)
+	req.GetCacheInfoRequest = &pb.GetCacheInfoRequest{}
+	return req
+}
 
-func (deadlineExceededQueryClient) Close() error { return nil }
+func (cnReplies) Release(*pb.Response) {}
+
+func (cnReplies) Close() error { return nil }
 
 // TestRequestMultipleCn_ResponseErrorWithDeadlineExceeded verifies that a
 // deadline error returned by QueryClient is promoted to the distributed
 // request's deadline error, even when the caller context is still active.
 func TestRequestMultipleCn_ResponseErrorWithDeadlineExceeded(t *testing.T) {
-	qt := deadlineExceededQueryClient{}
+	qt := cnReplies{"deadline-cn": {err: context.DeadlineExceeded}}
 	var successCount int
 
 	err := RequestMultipleCn(
 		context.Background(),
 		[]string{"deadline-cn"},
 		qt,
-		func() *pb.Request {
-			return qt.NewRequest(pb.CmdMethod_GetCacheInfo)
-		},
+		qt.cacheInfoRequest,
 		func(string, *pb.Response) {
 			successCount++
 		},

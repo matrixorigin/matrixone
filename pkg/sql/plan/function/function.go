@@ -716,8 +716,15 @@ func getFunctionByName(
 	} else if LegacyDecimalIntermediatePrecision(ctx) {
 		check = legacyDecimalPrecisionCheck(r.fid, args, check)
 	}
-	if r.fid == UNIX_TIMESTAMP && LegacyUnixTimestampDatetime(ctx) {
-		check = fixedTypeMatch(f.Overloads[:4], args)
+	var unixBinding UnixTimestampBinding
+	if r.fid == UNIX_TIMESTAMP {
+		unixBinding = UnixTimestampBindingFromContext(ctx)
+		switch unixBinding {
+		case UnixTimestampV42, UnixTimestampBeforeDatetime:
+			check = fixedTypeMatch(f.Overloads[:4], args)
+		case UnixTimestampBeforeBounds:
+			check = legacyUnixTimestampTypeMatch(f.Overloads, args)
+		}
 	}
 	if r.fid == POW {
 		if LegacyPowerForTableDump(ctx) {
@@ -799,6 +806,11 @@ func getFunctionByName(
 	if err == nil {
 		if releasedRandomBytes {
 			r.retType.Charset = types.CharsetLegacy
+		}
+		// v4.2 returned whole seconds even for TIMESTAMP(6). A later
+		// registry reused overload 1 with a scale-dependent result.
+		if unixBinding == UnixTimestampV42 && r.overloadId == 1 {
+			r.retType = types.T_int64.ToType()
 		}
 		if LegacyDecimalIntermediatePrecision(ctx) {
 			r.applyLegacyDecimalArithmeticReturnType(args)

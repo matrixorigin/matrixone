@@ -6079,6 +6079,11 @@ func executeStmtWithTxn(ses FeSession,
 		err = dispatchStmt(ses, statsArr, execCtx)
 		recordSessionDDL(ses, execCtx, err)
 	}
+	// Compile resolves EXECUTE to its actual statement. Keep the current
+	// database on a failed DROP, including a rejected commit.
+	if drop, ok := execCtx.stmt.(*tree.DropDatabase); err == nil && ok && string(drop.Name) == ses.GetDatabaseName() {
+		ses.SetDatabaseName("")
+	}
 	return
 }
 
@@ -6547,10 +6552,6 @@ func executeStmt(ses *Session,
 			return
 		}
 		ses.InvalidatePrivilegeCache()
-		// if the droped database is the same as the one in use, database must be reseted to empty.
-		if string(st.Name) == ses.GetDatabaseName() {
-			ses.SetDatabaseName("")
-		}
 	case *tree.ExplainAnalyze:
 		if err = executableExplainLocalLoadReject(execCtx.reqCtx, st); err != nil {
 			return

@@ -1230,11 +1230,6 @@ type ExecCtx struct {
 	// implicitCommitBefore is the generation-level policy for a top-level
 	// implicit-commit statement. It is copied into txnOpt after admission.
 	implicitCommitBefore bool
-	// persistentDropTableTargets captures the per-target classification before
-	// DROP TABLE executes. Temporary aliases are removed during execution, so
-	// post-execution persistent side effects must consume this snapshot instead
-	// of resolving the statement names again.
-	persistentDropTableTargets tree.TableNames
 	//isLastStmt : true denotes the last statement in the query
 	isLastStmt bool
 	// singleStatementQuery is true only for a raw COM_QUERY containing one
@@ -1297,7 +1292,6 @@ func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	if input != nil {
 		execCtx.effectiveTxnDefaultDatabase = input.preparedDefaultDatabase
 	}
-	execCtx.persistentDropTableTargets = nil
 	execCtx.clearDiagnosticCountsSnapshot()
 }
 
@@ -1360,7 +1354,6 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.effectiveTxnDefaultDatabase = ""
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
-	execCtx.persistentDropTableTargets = nil
 	execCtx.singleStatementQuery = false
 	execCtx.clearDiagnosticCountsSnapshot()
 	execCtx.tenant = ""
