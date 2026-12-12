@@ -712,9 +712,11 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   replaces the join's key check or the join keeps it (INCLUDE filters checked by the index, a
   filter applied only by the membership's scan).
 - 2026-12-12 (#34195 review): the sizing bounds, and does not remove, the short page of the
-  2026-12-09 decision (no exact non-integer key set). A page is short only when the matches
-  reach the limit and a false positive ranks above one of them; the expected false positives
-  per query are at most 0.1% of the keys.
+  2026-12-09 decision (no exact non-integer key set). A search with a bloom membership asks for
+  2 candidates beyond its limit, so a page is short only when the matches reach the limit and
+  at least 3 false positives rank above one of them. The expected false positives per query are
+  at most 0.1% of the keys: at 100 keys (the small-set scan) 0.1, and 3 of them occur in at most
+  1.5e-4 of the queries.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped
