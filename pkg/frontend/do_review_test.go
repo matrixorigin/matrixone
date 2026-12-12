@@ -33,6 +33,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -368,4 +370,27 @@ func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
 			SetVarStmts: []string{"set session time_zone = " + value},
 		}), moerr.GetOkExpectedNotSafeToStartTransfer(), value)
 	}
+}
+
+func TestPreparedDoUsesPrepareDatabase(t *testing.T) {
+	ses, _ := newScalarSQLTestSession(t, 50)
+	ses.SetDatabaseName("b")
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	stmt, err := mysql.ParseOne(ctx, "do @x := (select max(id) from t)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	// Stop at catalog lookup to observe name resolution and error cleanup.
+	eng := ses.GetTxnHandler().GetStorage().(*engine.EntireEngine).Engine.(*mock_frontend.MockEngine)
+	eng.EXPECT().Database(gomock.Any(), "a", gomock.Any()).Return(nil, moerr.NewNoDB(ctx)).MinTimes(1)
+	pu := getPu(ses.GetService())
+	old := pu.StorageEngine
+	pu.StorageEngine = eng
+	defer func() { pu.StorageEngine = old }()
+	ec := &ExecCtx{reqCtx: ctx, ses: ses, cw: &TxnComputationWrapper{ifIsExeccute: true},
+		prepareStmt: &PrepareStmt{defaultDatabase: "a"}}
+	defer ec.Close()
+	err = executeDo(ses, ec, stmt.(*tree.Do))
+	require.Error(t, err)
+	require.Equal(t, "b", ses.GetTxnCompileCtx().DefaultDatabase())
+	require.Equal(t, "b", ses.GetDatabaseName())
 }

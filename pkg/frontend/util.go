@@ -289,6 +289,11 @@ func evalScalarExpression(
 		ses:    ses,
 	}
 	if preparedExpression && execCtx.prepareStmt != nil {
+		// An unqualified table in this derived SELECT belongs to the
+		// database in effect at PREPARE, even after USE.
+		compiler := ses.GetTxnCompileCtx()
+		defer compiler.SetDatabase(compiler.GetDatabase())
+		compiler.SetDatabase(execCtx.prepareStmt.defaultDatabase)
 		tempExecCtx.boundUserVariableTypes = execCtx.prepareStmt.userVariableTypes
 		if types, changed := preparedVariableTypes(ses, tempExecCtx.boundUserVariableTypes); changed {
 			tempExecCtx.boundUserVariableTypes = types
