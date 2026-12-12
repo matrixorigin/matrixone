@@ -4994,7 +4994,8 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if resultLen, notCacheable, err = builder.bindProjection(ctx, projectionBinder, selectList, notCacheable); err != nil {
 		return
 	}
-	if isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT {
+	// SHOW defines its own columns. Its internal SELECT must not expose catalog origins.
+	if isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT && builder.showMetadata == nil {
 		builder.qry.ResultOrigins = builder.bindResultOrigins(ctx)
 	}
 	if builder.bindingSetExpression {
