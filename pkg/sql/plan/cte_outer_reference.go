@@ -77,6 +77,11 @@ func (builder *QueryBuilder) hasParameterizedLocalCTEConsumer(expr *plan.Expr) b
 	return found
 }
 
+func (builder *QueryBuilder) newLocalCTEDomain(outerID int32, ctx *BindContext, subType plan.SubqueryRef_Type, guarded bool) *localCTEDomain {
+	return &localCTEDomain{builder: builder, outerID: outerID, ctx: ctx, subType: subType, guarded: guarded,
+		params: make(map[[2]int32]int), nodes: make(map[int32]bool), scans: make(map[int32][]*plan.Expr)}
+}
+
 func (builder *QueryBuilder) parameterizeLocalCTEs(
 	outerID, subID int32, ctx *BindContext, subType plan.SubqueryRef_Type, guarded bool,
 ) (int32, error) {
@@ -87,8 +92,7 @@ func (builder *QueryBuilder) parameterizeLocalCTEs(
 	var admit func(int32) error
 	admit = func(id int32) error {
 		if builder.localCTERoots[id] {
-			d := &localCTEDomain{builder: builder, outerID: outerID, ctx: ctx, subType: subType, guarded: guarded,
-				params: make(map[[2]int32]int), nodes: make(map[int32]bool), scans: make(map[int32][]*plan.Expr)}
+			d := builder.newLocalCTEDomain(outerID, ctx, subType, guarded)
 			d.collect(id)
 			if d.needsDomain() {
 				// These consumers require their own per-identity rewrite. Letting

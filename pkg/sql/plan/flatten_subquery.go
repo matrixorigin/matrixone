@@ -624,7 +624,8 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	if dependent {
 		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
 	} else {
-		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded)
+		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
+			builder.prepareQuantifiedAggregate(nodeID, subquery, ctx, guarded)
 	}
 	if mergeClause {
 		dependent = true
@@ -5085,7 +5086,7 @@ func collectCorrelatedPaginationPartitionKeys(expr *plan.Expr, keys *[]*plan.Exp
 			if exprHasColRef(outerExpr) || !allCorrColsAtDepthOne(outerExpr) {
 				return false
 			}
-			if exprHasColRef(innerExpr) {
+			if keys != nil && exprHasColRef(innerExpr) {
 				*keys = append(*keys, DeepCopyExpr(innerExpr))
 			}
 			return true

@@ -3306,20 +3306,7 @@ func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int3
 						return nil, moerr.NewInvalidInput(b.GetContext(), "subquery returns more than 1 column")
 					}
 				}
-				leftArg, err = b.useStoredMySQLSpecialTypesForNumericSubquery(leftArg, rightArg)
-				if err != nil {
-					return nil, err
-				}
-
-				subquery.Typ = plan.SubqueryRef_IN
-				subquery.Child = leftArg
-
-				rightArg.Typ = plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: leftArg.Typ.NotNullable && rightArg.Typ.NotNullable,
-				}
-
-				return rightArg, nil
+				return b.bindQuantifiedComparison(leftArg, rightArg, plan.SubqueryRef_IN, "=")
 			} else {
 				return BindFuncExprImplByPlanExpr(b.GetContext(), "in", []*plan.Expr{leftArg, rightArg})
 			}
@@ -3359,20 +3346,7 @@ func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int3
 						return nil, moerr.NewInvalidInput(b.GetContext(), "subquery should return 1 column")
 					}
 				}
-				leftArg, err = b.useStoredMySQLSpecialTypesForNumericSubquery(leftArg, rightArg)
-				if err != nil {
-					return nil, err
-				}
-
-				subquery.Typ = plan.SubqueryRef_NOT_IN
-				subquery.Child = leftArg
-
-				rightArg.Typ = plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: leftArg.Typ.NotNullable && rightArg.Typ.NotNullable,
-				}
-
-				return rightArg, nil
+				return b.bindQuantifiedComparison(leftArg, rightArg, plan.SubqueryRef_NOT_IN, "<>")
 			} else {
 				expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), "in", []*plan.Expr{leftArg, rightArg})
 				if err != nil {
@@ -3422,27 +3396,11 @@ func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int3
 					return nil, moerr.NewInvalidInput(b.GetContext(), "subquery should return 1 column")
 				}
 			}
-			child, err = b.useStoredMySQLSpecialTypesForNumericSubquery(child, expr)
-			if err != nil {
-				return nil, err
+			kind := plan.SubqueryRef_ANY
+			if astExpr.SubOp == tree.ALL {
+				kind = plan.SubqueryRef_ALL
 			}
-
-			subquery.Op = op
-			subquery.Child = child
-
-			switch astExpr.SubOp {
-			case tree.ANY, tree.SOME:
-				subquery.Typ = plan.SubqueryRef_ANY
-			case tree.ALL:
-				subquery.Typ = plan.SubqueryRef_ALL
-			}
-
-			expr.Typ = plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: expr.Typ.NotNullable && child.Typ.NotNullable,
-			}
-
-			return expr, nil
+			return b.bindQuantifiedComparison(child, expr, kind, op)
 		} else {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "subquery '%s' is not a quantifying subquery", astExpr.SubOp.ToString())
 		}
@@ -3458,6 +3416,45 @@ func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int3
 		})
 	}
 	return b.bindFuncExprImplByAstExpr(op, args, depth)
+}
+
+func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.SubqueryRef_Type, op string) (*Expr, error) {
+	left, err := b.useStoredMySQLSpecialTypesForNumericSubquery(left, right)
+	if err != nil {
+		return nil, err
+	}
+
+	// All four quantifiers over exactly one row reduce to a comparison,
+	// including UNKNOWN. Bind before decorrelation so the scalar path owns
+	// empty aggregate input and range reaggregation. At most one is not enough.
+	sub := right.GetSub()
+	_, inner := b.subqueryNodeAndContext(right)
+	if sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 && inner != nil && inner.isCorrelated &&
+		left.GetList() == nil && b.builder.exactlyOneRow(sub.NodeId) && !hasSubquery(left) &&
+		quantifiedAggregateInputsSafe(inner.aggregates) && !b.builder.planSubtreeContainsVolatile(sub.NodeId) {
+		// A positive literal LIMIT with no offset cannot discard this row.
+		// Remove it before scalar decorrelation tries to partition the input.
+		for id := sub.NodeId; ; {
+			n := b.builder.qry.Nodes[id]
+			n.Limit, n.Offset = nil, nil
+			if n.NodeType == plan.Node_AGG {
+				break
+			}
+			id = n.Children[0]
+		}
+		return b.builder.generateRowComparisonWithSource(op, left, []*Expr{right}, true, inner)
+	}
+
+	sub.Typ = kind
+	sub.Child = left
+	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL {
+		sub.Op = op
+	}
+	right.Typ = plan.Type{
+		Id:          int32(types.T_bool),
+		NotNullable: left.Typ.NotNullable && right.Typ.NotNullable,
+	}
+	return right, nil
 }
 
 // bindRowScalarSubqueryComparison preserves a direct row comparison until the
@@ -14571,6 +14568,9 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericSubquery(
 	// keep those output slots in sync even when the slices do not alias.
 	if rewrittenProjects != nil {
 		node.ProjectList = rewrittenProjects
+		if rowSize == 1 {
+			subqueryExpr.Typ = rewrittenProjects[0].Typ
+		}
 		if subCtx != nil {
 			var rewrittenResults []*Expr
 			for i := range rewrittenProjects {

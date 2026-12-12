@@ -27,6 +27,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// A correct answer on a tiny table alone would also pass if every quantified
+// comparison were executed by reopening its inner relation for each row.
+func TestQuantifiedAggregatePlans(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		dependent   bool
+	}{
+		{"singleton equality", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"redundant pagination", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY LIMIT 1", false},
+		{"singleton range", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", false},
+		{"equality partition", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"whole groups", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_REGIONKEY", false},
+		{"split groups", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"missing group rejected", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)>0", false},
+		{"missing group retained", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)=0", true},
+		{"throwing argument", "MAX(ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"volatile aggregate", "MAX(RAND()) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "SELECT o.N_NATIONKEY IN (SELECT " + tc.input + ") FROM NATION o"
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.Equal(t, tc.dependent, q.Correlation != nil)
+			if tc.dependent {
+				require.NoError(t, q.ValidateCorrelation())
+			}
+		})
+	}
+}
+
 func TestRangeScalarCompleteRelation(t *testing.T) {
 	for _, tc := range []struct{ name, sql string }{
 		{"guarded row operand", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END FROM NATION o`},

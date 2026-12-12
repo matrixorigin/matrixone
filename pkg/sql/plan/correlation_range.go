@@ -20,6 +20,125 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// Pull-up can evaluate aggregate arguments for unmatched keys, even
+// when a CASE branch is not selected. Keep error-prone expressions local.
+func quantifiedAggregateInputsSafe(aggregates []*plan.Expr) bool {
+	for _, agg := range aggregates {
+		for _, arg := range agg.GetF().GetArgs() {
+			if !isTruncationSafeRowExpr(arg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// prepareQuantifiedAggregate returns true when the original relation must
+// run in its invocation. Otherwise pull-up is safe, possibly after grouping
+// the matching input by outer row identity.
+func (builder *QueryBuilder) prepareQuantifiedAggregate(outerID int32, sub *plan.SubqueryRef, ctx *BindContext, guarded bool) bool {
+	if sub.Child == nil || sub.Typ == plan.SubqueryRef_SCALAR {
+		return false
+	}
+
+	// Follow only the child edges used by pullupCorrelatedPredicates. A
+	// predicate above an independent aggregate does not cross that aggregate.
+	var crossed *plan.Node
+	var split bool
+	inner := builder.ctxByNode[sub.NodeId]
+	var visit func(int32, *plan.Node, bool) bool
+	visit = func(id int32, agg *plan.Node, paginated bool) bool {
+		n := builder.qry.Nodes[id]
+		paginated = paginated || n.Limit != nil || n.Offset != nil
+		if n.NodeType == plan.Node_AGG {
+			if agg != nil {
+				return inner.isCorrelated
+			}
+			agg = n
+		}
+		if n.NodeType == plan.Node_FILTER && agg != nil {
+			for _, pred := range n.FilterList {
+				if !hasCorrCol(pred) {
+					continue
+				}
+				if crossed != nil && crossed != agg {
+					return true
+				}
+				crossed = agg
+				if !collectCorrelatedPaginationPartitionKeys(pred, nil) &&
+					(paginated || !predicateUsesGroupKeys(pred, agg.GroupBy)) {
+					split = true
+				}
+			}
+		}
+		for _, child := range n.Children {
+			if visit(child, agg, paginated) {
+				return true
+			}
+		}
+		return false
+	}
+	if visit(sub.NodeId, nil, false) {
+		return true
+	}
+	if crossed == nil {
+		return false
+	}
+	if IsSortRollupOption(crossed.ExtraOptions) || hasInactiveGroupingColumn(crossed.GroupingFlag) ||
+		!quantifiedAggregateInputsSafe(crossed.AggList) || builder.planSubtreeContainsVolatile(sub.NodeId) {
+		return true
+	}
+
+	// Adding keys to an implicit group loses its empty-input row. Missing
+	// groups are valid only if HAVING already rejects that row.
+	if len(crossed.GroupBy) == 0 {
+		if !inner.hasHaving || len(crossed.BindingTags) != 2 || crossed.BindingTags[1] != inner.aggregateTag {
+			return true
+		}
+		empty := builder.aggregateSpineOriginalEmpty(sub.NodeId, inner)
+		if empty == nil || empty.mayBePresent || empty.unknownFilter {
+			return true
+		}
+	}
+	if !split {
+		return false
+	}
+
+	// A range may span several inner keys in the same group. Reuse the
+	// parameterized input used by local CTEs so only the identity equality
+	// crosses GROUP BY. Do not replay a guarded or non-replayable source.
+	if guarded || builder.qry.StmtType != plan.Query_SELECT || len(crossed.Children) != 1 ||
+		len(builder.localCTERoots) != 0 || len(crossed.BindingTags) != 2 ||
+		crossed.BindingTags[1] != inner.aggregateTag {
+		return true
+	}
+	input := crossed.Children[0]
+	domain := builder.newLocalCTEDomain(outerID, ctx, sub.Typ, guarded)
+	domain.collect(input)
+	if domain.admit() != nil {
+		return true
+	}
+	crossed.Children[0] = domain.lower(input)
+	return false
+}
+
+// A filter on original group keys can only keep or remove whole groups.
+func predicateUsesGroupKeys(pred *plan.Expr, keys []*plan.Expr) bool {
+	covered := true
+	_ = plan.VisitExprTree(pred, func(e *plan.Expr) error {
+		if col := e.GetCol(); col != nil {
+			for _, key := range keys {
+				if k := key.GetCol(); k != nil && col.RelPos == k.RelPos && col.ColPos == k.ColPos {
+					return nil
+				}
+			}
+			covered = false
+		}
+		return nil
+	})
+	return covered
+}
+
 // For one-level candidates not claimed by the existing deep/dependent routing,
 // select complete relation execution before pull-up can split aggregate groups
 // or remove filters. A range predicate above an independent aggregate does not
