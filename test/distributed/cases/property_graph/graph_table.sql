@@ -55,6 +55,28 @@ select * from graph_table(org_graph match (a where a.id <= 2) columns (
     (select a.id as id group by a.id having id = 2) as matching_id)) order by sorted_id;
 select * from graph_table(org_graph match (a) columns ((select a.id + 1 order by id) as x));
 
+-- Grouping sets copy the select list; every copy keeps the implicit heading.
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select t.id from (select a.id group by a.id with rollup) t where t.id is not null) as x)) order by x;
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select t.id from (select a.id as id group by a.id with rollup) t where t.id is not null) as x)) order by x;
+select o.id, (select sum(n) from graph_table(org_graph match (a) columns ((select id from (select a.id group by a.id with rollup) t where id is not null) as n)) g) as total from employee o where o.id <= 2 order by o.id;
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select a.id group by a.id with rollup order by id desc limit 1) as sorted_id,
+    (select a.id group by a.id with rollup having id = 2) as matching_id,
+    (select t.`a.id + 1` from (select a.id + 1 group by a.id with rollup) t where t.`a.id + 1` is not null) as n)) order by sorted_id;
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select a.id as id group by a.id with rollup order by id desc limit 1) as sorted_id,
+    (select a.id as id group by a.id with rollup having id = 2) as matching_id,
+    (select t.n from (select a.id + 1 as n group by a.id with rollup) t where t.n is not null) as n)) order by sorted_id;
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select t.id from (select a.id, row_number() over (order by a.id) as rn group by a.id with rollup order by id) t where t.id is not null) as x)) order by x;
+select * from graph_table(org_graph match (a) columns ((select a.id + 1 group by a.id with rollup order by id limit 1) as x));
+
+-- Binding clones a subquery that an ORDER BY expression refers to.
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select (select t.id from (select a.id) t) as y order by y + 1) as x)) order by x;
+
 -- HAVING resolves the projected column, even when the anonymous expression has the same heading.
 select * from graph_table(org_graph match (a where a.id <= 2)
     where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)

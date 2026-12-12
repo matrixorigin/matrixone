@@ -211,6 +211,40 @@ func TestGraphTableSubqueries(t *testing.T) {
 				bankGraph("(a where a.id <= 2)", "(select f.`a.id + 1` from (select a.id + 1) f) as n"),
 				"select id + 1 from acct where id <= 2",
 				nil, []string{"2", "3"}},
+			{"grouping sets keep the implicit name of a correlated property",
+				bankGraph("(a where a.id <= 2)", "(select t.id from (select a.id group by a.id with rollup) t where t.id is not null) as r, "+
+					"(select t.id from (select a.id group by cube(a.id)) t where t.id is not null) as c, "+
+					"(select t.id from (select a.id group by grouping sets ((a.id), ())) t where t.id is not null) as s"),
+				"select id, id, id from acct where id <= 2",
+				nil, []string{"1|1|1", "2|2|2"}},
+			{"a grouping set derived column shadows the outer id",
+				"select o.id, (select sum(n) from graph_table(bank match (a) columns ((select id from (select a.id group by a.id with rollup) t where id is not null) as n)) g) from acct o where o.id <= 2",
+				"select o.id, (select sum(id) from acct) from acct o where o.id <= 2",
+				nil, []string{"1|21", "2|21"}},
+			{"ORDER BY and HAVING over grouping sets use the implicit name",
+				bankGraph("(a where a.id <= 2)", "(select a.id group by a.id with rollup order by id desc limit 1) as o, "+
+					"(select (a.id) group by a.id with rollup order by id desc limit 1) as p, "+
+					"(select a.id group by a.id with rollup order by grouping(a.id), id + 1 limit 1) as e, "+
+					"(select distinct a.id group by a.id with rollup order by id desc limit 1) as d, "+
+					"(select a.id group by a.id with rollup having id = 2) as h"),
+				"select id, id, id, id, case when id = 2 then id end from acct where id <= 2",
+				nil, []string{"1|1|1|1|NULL", "2|2|2|2|2"}},
+			{"a window over grouping sets keeps implicit names",
+				bankGraph("(a where a.id <= 2)", "(select t.id from (select a.id, row_number() over (order by a.id) as rn group by a.id with rollup order by id) t where t.id is not null) as x, "+
+					"(select t.`a.id + 1` from (select a.id + 1, row_number() over (order by a.id) as rn group by a.id with rollup) t where t.`a.id + 1` is not null) as y"),
+				"select id, id + 1 from acct where id <= 2",
+				nil, []string{"1|2", "2|3"}},
+			{"grouping sets keep an implicit expression heading",
+				bankGraph("(a where a.id <= 2)", "(select t.`a.id + 1` from (select a.id + 1 group by a.id with rollup) t where t.`a.id + 1` is not null) as n"),
+				"select id + 1 from acct where id <= 2",
+				nil, []string{"2", "3"}},
+			// Binding these expressions clones the subquery, with no grouping set.
+			{"a cloned subquery keeps its implicit names",
+				bankGraph("(a where a.id <= 2)", "(select (select t.id from (select a.id) t) as y order by y + 1) as x, "+
+					"(select (select t.`a.id + 1` from (select a.id + 1) t) as y order by y + 1) as z, "+
+					"(select row_number() over (order by (select t.id from (select a.id) t))) as rn"),
+				"select id, id + 1, 1 from acct where id <= 2",
+				nil, []string{"1|2|1", "2|3|1"}},
 			{"HAVING sees the projected column even when an anonymous expression has the same heading",
 				bankGraph("(a where a.id <= 2) where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)", "a.id"),
 				"select a.id from acct a where a.id <= 2 and exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)",
@@ -326,6 +360,10 @@ func TestGraphTableExpressionRejections(t *testing.T) {
 			// alias replaces a direct projection's natural output name.
 			{bankGraph("(a)", "(select a.id + 1 order by id) as x"), "column id does not exist"},
 			{bankGraph("(a)", "(select a.id as renamed order by id) as x"), "column id does not exist"},
+			{bankGraph("(a)", "(select a.id + 1 group by a.id with rollup order by id limit 1) as x"), "column id does not exist"},
+			{bankGraph("(a)", "(select a.id + 1 group by a.id with rollup having id = 2) as x"), "column id does not exist"},
+			{bankGraph("(a)", "(select property_exists(a, name) order by `property_exists(a, name)`) as x"), "column property_exists(a, name) does not exist"},
+			{bankGraph("(a) where exists (select a.id, t.n as id from (select 2 as n) t group by a.id, t.n with rollup order by id)", "a.name"), "Column 'id' in order clause is ambiguous"},
 			{bankGraph("(a) where exists (select a.id, t.n as id from (select 2 as n) t order by id)", "a.name"), "Column 'id' in order clause is ambiguous"},
 			{bankGraph("(a) where exists (select a.id, t.id from (select 2 as id) t having id = 2)", "a.name"), "Column 'id' in having clause is ambiguous"},
 		} {

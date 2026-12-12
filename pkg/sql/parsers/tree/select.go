@@ -1548,6 +1548,16 @@ type SelectExpr struct {
 	exprImpl
 	Expr Expr
 	As   *CStr
+	// ImplicitOutput is set by the planner when it rewrites Expr in a way that
+	// changes the name of an item without an alias. It lives here because
+	// binding copies select items, and every copy must keep the name.
+	ImplicitOutput ImplicitSelectOutput
+}
+
+// ImplicitSelectOutput is the planner's record of the name that a select item
+// without an alias had before its expression was rewritten.
+type ImplicitSelectOutput interface {
+	ImplicitHeading() string
 }
 
 func (node *SelectExpr) Format(ctx *FmtCtx) {
