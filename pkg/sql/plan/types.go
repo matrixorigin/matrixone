@@ -221,6 +221,7 @@ type CompilerContext interface {
 
 	GetProcess() *process.Process
 
+	// An empty path with no error identifies a verified legacy zero-row result.
 	GetQueryResultMeta(uuid string) ([]*ColDef, string, error)
 	SetBuildingAlterView(yesOrNo bool, dbName, viewName string)
 	// is building the alter view or not
@@ -590,6 +591,7 @@ type BindContext struct {
 
 	aliasMap       map[string]*aliasItem
 	aliasFrequency map[string]int
+	outerAliasRefs int // uses of this SELECT's aliases by nested queries
 
 	bindings       []*Binding
 	bindingByTag   map[int32]*Binding //rel_pos
