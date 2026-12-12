@@ -1352,7 +1352,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		delCtx.sourceStep = actionStep
 		delCtx.rowIdPos = int(tableDef.Name2ColIndex[catalog.Row_ID])
 		delCtx.skipTargetDelete = true
-		err := buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx)
+		handled, err := builder.buildCyclicReplaceCascade(bindCtx, delCtx, actionTag, sharedStep)
+		if err == nil && !handled {
+			err = buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx)
+		}
 		putDmlPlanCtx(delCtx)
 		if err != nil {
 			return 0, err
