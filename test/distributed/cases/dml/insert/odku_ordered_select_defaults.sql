@@ -21,3 +21,9 @@ on duplicate key update tally = tally + values(tally);
 select * from dest2 order by id;
 
 drop database odku_ordered_select_defaults;
+
+-- Teardown check: the case database must not survive the case, so a second
+-- run on the same instance starts from the same state (#34329 review).
+select count(*) as leftover_databases from information_schema.schemata
+where schema_name = 'odku_ordered_select_defaults';
+show databases like 'odku_ordered_select_defaults';
