@@ -29,4 +29,13 @@ EXECUTE regexp_replace_34407 USING @regexp_replace_34407;
 SET @regexp_replace_34407 = 'bbb';
 EXECUTE regexp_replace_34407 USING @regexp_replace_34407;
 DEALLOCATE PREPARE regexp_replace_34407;
+
+-- RuneX storage keeps the finite VARCHAR byte bound for an unsized BINARY cast.
+SET @saved_map_short_char_type_34406 = @@session.map_short_char_type;
+SET SESSION map_short_char_type = ON;
+CREATE TABLE regexp_runex_34406 (s VARCHAR(3));
+SET SESSION map_short_char_type = @saved_map_short_char_type_34406;
+INSERT INTO regexp_runex_34406 VALUES ('abc');
+SELECT REGEXP_LIKE(CAST(s AS BINARY),'a') AS v FROM regexp_runex_34406;
+SELECT REGEXP_LIKE(CAST(s AS BINARY),_binary'a') AS v FROM regexp_runex_34406;
 DROP DATABASE regexp_replace_34407;
