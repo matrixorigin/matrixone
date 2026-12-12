@@ -394,7 +394,7 @@ func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpo
 			h.currentRangeDrained = true
 			return nil
 		}
-		if err = staged.add(queuedChangeBatch{data: data, tombstone: tombstone, hint: hint, mp: mp}); err != nil {
+		if err = staged.add(ctx, queuedChangeBatch{data: data, tombstone: tombstone, hint: hint, mp: mp}); err != nil {
 			return err
 		}
 	}
