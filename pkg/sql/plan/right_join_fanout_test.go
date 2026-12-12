@@ -178,3 +178,52 @@ func TestFanoutAwareRows(t *testing.T) {
 	builder = graphPlanBuilder(t, planpb.Node_ANTI, 450_000, 450_000)
 	require.Equal(t, builder.qry.Nodes[3].Stats.Outcnt, builder.fanoutAwareRows(3), "no fan-out, no change")
 }
+
+// Through the whole planner, on SF100 statistics: a LEFT join whose left input
+// is a filtered INNER join, against a filtered part input. On the first pass
+// the left input is estimated well below the part input, so main builds the
+// hash table on it (a RIGHT join). The fan-out check must keep that choice when
+// one key of the INNER join is unique, and override it only when the key
+// repeats on both sides.
+func TestRightJoinBuildSideFanoutThroughPlanner(t *testing.T) {
+	const outer = ") x left join (select p_partkey, p_name from part where p_size = 1) p on p.p_partkey = x.l_partkey"
+	for _, tc := range []struct {
+		name     string
+		inner    string
+		partRows float64 // p_size = 1 keeps 20M / NDV(p_size) parts
+		want     planpb.Node_JoinType
+	}{
+		{
+			// s_suppkey is unique: each lineitem row meets at most one
+			// supplier. With both inputs filtered, the fan-out formula
+			// exceeds the ordinary estimate only because it leaves out the
+			// join selectivity, not because rows repeat.
+			name: "unique supplier key",
+			inner: "select s_suppkey, l_partkey from supplier join lineitem on s_suppkey = l_suppkey " +
+				"where s_nationkey = 1 and l_shipdate = date '1995-03-15'",
+			partRows: 10_000,
+			want:     planpb.Node_RIGHT,
+		},
+		{
+			// ps_suppkey and l_suppkey both repeat: each supplier has 80
+			// partsupp rows and 600 lineitem rows.
+			name: "many-to-many supplier key",
+			inner: "select ps_partkey, l_partkey from partsupp join lineitem on ps_suppkey = l_suppkey " +
+				"where ps_availqty < 10 and l_shipdate = date '1995-03-15'",
+			partRows: 100_000,
+			want:     planpb.Node_LEFT,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := optimizeTPCHWithStats(t, "select p.p_name, x.l_partkey from ("+tc.inner+outer,
+				map[string]float64{"p_size": 20e6 / tc.partRows})
+			var joins []planpb.Node_JoinType
+			for _, n := range query.Nodes {
+				if n.NodeType == planpb.Node_JOIN && n.JoinType != planpb.Node_INNER {
+					joins = append(joins, n.JoinType)
+				}
+			}
+			require.Equal(t, []planpb.Node_JoinType{tc.want}, joins)
+		})
+	}
+}

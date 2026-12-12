@@ -2587,6 +2587,7 @@ func (builder *QueryBuilder) fanoutAwareRowsBeforeLimit(node *plan.Node) float64
 			return rows
 		}
 		domain := 1.0
+		keyCols := make(map[int32][]int32, 2)
 		for _, condition := range node.OnList {
 			ok, first, second := checkStrictJoinPred(condition)
 			if !ok {
@@ -2597,6 +2598,17 @@ func (builder *QueryBuilder) fanoutAwareRowsBeforeLimit(node *plan.Node) float64
 				return rows
 			}
 			domain *= max(firstNDV, secondNDV)
+			keyCols[first.RelPos] = append(keyCols[first.RelPos], first.ColPos)
+			keyCols[second.RelPos] = append(keyCols[second.RelPos], second.ColPos)
+		}
+		// A key that is unique in its table, as join ordering judges it, joins
+		// each row of the other side to at most one row: there is no fan-out to
+		// count. The formula below would still exceed Outcnt there, because it
+		// leaves out the selectivity Outcnt applies to filtered inputs.
+		for tag, cols := range keyCols {
+			if isHighNdvCols(cols, builder.tag2Table[tag], builder) {
+				return rows
+			}
 		}
 		estimate := builder.fanoutAwareRows(node.Children[0]) * builder.fanoutAwareRows(node.Children[1]) / domain
 		if !math.IsNaN(estimate) && !math.IsInf(estimate, 0) {
