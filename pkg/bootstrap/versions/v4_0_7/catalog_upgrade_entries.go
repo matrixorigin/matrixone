@@ -236,3 +236,7 @@ func upgradeInformationSchemaTableConstraints() versions.UpgradeEntry {
 func upgradeInformationSchemaStatistics() versions.UpgradeEntry {
 	return versions.InformationSchemaViewUpgradeEntry("STATISTICS", sysview.InformationSchemaStatisticsPrefixSubPartDDL, defines.MORPCVersion107)
 }
+
+func upgradeInformationSchemaProcesslist() versions.UpgradeEntry {
+	return versions.InformationSchemaViewUpgradeEntry("PROCESSLIST", sysview.InformationSchemaProcesslistWithIDDDL, defines.MORPCVersion126)
+}

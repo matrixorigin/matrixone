@@ -31,7 +31,7 @@ show column_number from profiling;
 18
 show column_number from processlist;
 ➤ Number of columns in processlist[-5,64,0]  𝄀
-19
+20
 show column_number from schemata;
 ➤ Number of columns in schemata[-5,64,0]  𝄀
 6
@@ -369,7 +369,7 @@ show column_number from profiling;
 18
 show column_number from processlist;
 ➤ Number of columns in processlist[-5,64,0]  𝄀
-19
+20
 show column_number from schemata;
 ➤ Number of columns in schemata[-5,64,0]  𝄀
 6

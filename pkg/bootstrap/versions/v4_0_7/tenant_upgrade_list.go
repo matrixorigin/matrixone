@@ -43,6 +43,7 @@ var tenantUpgEntries = append([]versions.UpgradeEntry{
 	upgradeInformationSchemaCollationCharacterSetApplicability(),
 	backfillMoColumnsAttIsUnsigned(),
 	upgradeInformationSchemaStatistics(),
+	upgradeInformationSchemaProcesslist(),
 	addMoRoleGrantGranteeIndex(),
 	versions.InformationSchemaViewsUpgradeEntry(),
 	upgradeInformationSchemaMetadataVisibilityView("PARTITIONS", sysview.InformationSchemaPartitionsDDL),
