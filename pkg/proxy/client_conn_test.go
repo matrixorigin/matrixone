@@ -2777,7 +2777,7 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 		first, firstPeer := handshakeCacheWireBackend(t, deprecateEOF)
 		oldest, oldestPeer := handshakeCacheWireBackend(t, deprecateEOF)
 		wrapped := &protocolMemoryServerConn{ServerConn: first}
-		require.True(t, cache.Push(key, oldest))
+		require.True(t, cache.Push("other-tenant", oldest))
 		require.True(t, cache.Push(key, wrapped))
 
 		var checks []*CNServer
@@ -2858,6 +2858,9 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 		require.Equal(t, 2, cache.Count())
 		require.Empty(t, checks)
 
+		probe, _ := handshakeCacheWireBackend(t, standard)
+		require.False(t, cache.Push(key, probe))
+		require.False(t, oldest.cacheClosed())
 		second, secondPeer := handshakeCacheWireBackend(t, standard)
 		require.True(t, cache.Push(key, second))
 		require.Equal(t, 2, cache.Count())

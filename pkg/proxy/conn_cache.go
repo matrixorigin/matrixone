@@ -15,6 +15,7 @@
 package proxy
 
 import (
+	"container/list"
 	"context"
 	"sync"
 	"time"
@@ -36,6 +37,7 @@ const (
 	defaultMaxNumPerTenant   = 128
 	defaultConnTimeout       = time.Hour * 12
 	cacheMaintenanceInterval = time.Minute
+	minColdReturnHistory     = 64
 	// The SQL used to reset connection ID of the reused connection.
 	// TODO(volgariver6): how to make this SQL could only be
 	// executed by internal request, but not external user?
@@ -160,9 +162,22 @@ func (d *cacheDonor) consider(key cacheKey, store *cacheStore, incoming int, sin
 	}
 }
 
+func (d *cacheDonor) considerOldest(key cacheKey, store *cacheStore) {
+	for profile, queue := range store.queues {
+		if d.queue == nil || queue[0].queuedAt < d.queue[0].queuedAt {
+			*d = cacheDonor{key: key, profile: profile, queue: queue}
+		}
+	}
+}
+
 // cacheKey is the key used to distinguish connections. Connections with
 // same cacheKey is stored in the same bucket.
 type cacheKey = LabelHash
+
+type cacheDemandKey struct {
+	key     cacheKey
+	profile cacheProfile
+}
 
 // ConnCache is the interface which managed the server connections.
 type ConnCache interface {
@@ -195,10 +210,12 @@ type connCache struct {
 	// the cache store.
 	mu struct {
 		sync.Mutex
-		cache    map[cacheKey]*cacheStore
-		allConns map[ServerConn]*serverConnAuth
-		sequence uint64
-		closed   bool
+		cache           map[cacheKey]*cacheStore
+		allConns        map[ServerConn]*serverConnAuth
+		sequence        uint64
+		coldReturns     map[cacheDemandKey]*list.Element
+		coldReturnOrder list.List
+		closed          bool
 	}
 	// Register retirements under mu when detaching entries from allConns.
 	// Close seals admission under mu before waiting for them.
@@ -294,6 +311,7 @@ func newConnCache(
 	cc.resetSessionFunc = cc.resetSession
 	cc.mu.cache = make(map[cacheKey]*cacheStore)
 	cc.mu.allConns = make(map[ServerConn]*serverConnAuth)
+	cc.mu.coldReturns = make(map[cacheDemandKey]*list.Element)
 	for _, opt := range opts {
 		opt(cc)
 	}
@@ -372,6 +390,42 @@ func (c *connCache) donorLocked(key cacheKey, profile cacheProfile) cacheDonor {
 	return donor
 }
 
+func (c *connCache) turnoverDonorLocked(demand cacheDemandKey) cacheDonor {
+	var donor cacheDonor
+	if !demand.profile.negotiated || c.maxNumTotal <= 0 || c.maxNumPerTenant <= 0 {
+		return donor
+	}
+	store := c.mu.cache[demand.key]
+	if store != nil && len(store.queues[demand.profile]) != 0 {
+		return donor
+	}
+	if c.mu.coldReturns[demand] == nil {
+		if len(c.mu.coldReturns) >= max(minColdReturnHistory, c.maxNumTotal) {
+			c.forgetColdReturnLocked(c.mu.coldReturnOrder.Front().Value.(cacheDemandKey))
+		}
+		c.mu.coldReturns[demand] = c.mu.coldReturnOrder.PushBack(demand)
+		// The first observation rejects this Push, so its reset and publish
+		// phases cannot count as two returns.
+		return donor
+	}
+	if store.count() >= c.maxNumPerTenant {
+		donor.considerOldest(demand.key, store)
+		return donor
+	}
+	// At the global limit, even another profile in this bucket can donate.
+	for key, store := range c.mu.cache {
+		donor.considerOldest(key, store)
+	}
+	return donor
+}
+
+func (c *connCache) forgetColdReturnLocked(demand cacheDemandKey) {
+	if element := c.mu.coldReturns[demand]; element != nil {
+		c.mu.coldReturnOrder.Remove(element)
+		delete(c.mu.coldReturns, demand)
+	}
+}
+
 // admit checks capacity before session reset and rechecks when publishing entry.
 func (c *connCache) admit(key cacheKey, profile cacheProfile, sc ServerConn, entry *serverConnAuth) bool {
 	c.mu.Lock()
@@ -398,6 +452,9 @@ func (c *connCache) admit(key cacheKey, profile cacheProfile, sc ServerConn, ent
 	}
 	if c.fullLocked(key) {
 		donor := c.donorLocked(key, profile)
+		if donor.queue == nil {
+			donor = c.turnoverDonorLocked(cacheDemandKey{key: key, profile: profile})
+		}
 		if donor.queue == nil {
 			return false
 		}
@@ -442,6 +499,7 @@ func (c *connCache) enqueueLocked(key cacheKey, profile cacheProfile, sc *server
 	c.mu.sequence++
 	sc.queuedAt = c.mu.sequence
 	store.push(profile, sc)
+	c.forgetColdReturnLocked(cacheDemandKey{key: key, profile: profile})
 }
 
 func (c *connCache) unusable(sc *serverConnAuth) bool {
@@ -761,6 +819,8 @@ func (c *connCache) Close() error {
 	conns := c.mu.allConns
 	c.mu.cache = nil
 	c.mu.allConns = nil
+	c.mu.coldReturns = nil
+	c.mu.coldReturnOrder.Init()
 	c.mu.Unlock()
 	for _, conn := range conns {
 		_ = conn.close()
