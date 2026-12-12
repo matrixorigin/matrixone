@@ -224,9 +224,11 @@ func TestFileServiceReadDestinations(t *testing.T) {
 				v := &IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
 					{Size: 1}, {Offset: 5, Size: 5, ReadCloserForRead: &rc},
 				}}
-				defer v.ReleaseReadResultOnError()
 				err := fs.Read(ctx, v)
-				if err == nil {
+				if err != nil {
+					v.ReleaseReadResultOnError()
+				} else {
+					defer v.Release()
 					require.NotNil(t, rc)
 					defer rc.Close()
 					var b []byte
