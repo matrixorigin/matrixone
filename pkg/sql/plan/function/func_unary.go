@@ -7215,8 +7215,10 @@ func sleepSeconds(proc *process.Process, sec float64) (uint8, error) {
 	select {
 	case <-time.After(sleepNano):
 		return 0, nil
-	case <-proc.Ctx.Done(): //query aborted
-		return 1, nil
+	case <-proc.GetSessionInfo().SleepInterrupt:
+		return 1, proc.Ctx.Err()
+	case <-proc.Ctx.Done():
+		return 0, proc.Ctx.Err()
 	}
 }
 
