@@ -6122,11 +6122,19 @@ func strLengthBinary(xs []byte) uint64 {
 // The width M arrives on the input vector's type; a BIT type without a valid
 // declared width falls back to the value's minimal big-endian byte count.
 func LengthBit(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return bitStorageLength(ivecs, result, proc, length, selectList, 1)
+}
+
+func bitLengthBit(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return bitStorageLength(ivecs, result, proc, length, selectList, 8)
+}
+
+func bitStorageLength(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, unitsPerByte int64) error {
 	width := ivecs[0].GetType().Width
 	if width >= 1 && width <= 64 {
-		widthBytes := int64((width + 7) / 8)
+		size := int64((width+7)/8) * unitsPerByte
 		return opUnaryFixedToFixed[uint64, int64](ivecs, result, proc, length, func(uint64) int64 {
-			return widthBytes
+			return size
 		}, selectList)
 	}
 	return opUnaryFixedToFixed[uint64, int64](ivecs, result, proc, length, func(v uint64) int64 {
@@ -6134,7 +6142,7 @@ func LengthBit(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 		for rest := v; rest >= 0x100; rest >>= 8 {
 			n++
 		}
-		return n
+		return n * unitsPerByte
 	}, selectList)
 }
 

@@ -127,3 +127,22 @@ func TestLengthFamilyKeepsNonBitBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewBitLengthStorageWidth(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for width, want := range map[int32]int64{1: 8, 8: 8, 9: 16, 64: 64} {
+		typ := types.New(types.T_bit, width, 0)
+		fn, err := GetFunctionByName(proc.Ctx, "bit_length", []types.Type{typ})
+		require.NoError(t, err)
+		_, cast := fn.ShouldDoImplicitTypeCast()
+		require.False(t, cast)
+		_, overload := DecodeOverloadID(fn.GetEncodedOverloadID())
+		require.Equal(t, int32(1), overload)
+		nulls := []bool{false, false, true}
+		tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(typ, []uint64{0, 1, 0}, nulls)},
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{want, want, 0}, nulls), bitLengthBit)
+		ok, msg := tc.RunAndFree()
+		require.True(t, ok, "BIT(%d): %s", width, msg)
+	}
+}

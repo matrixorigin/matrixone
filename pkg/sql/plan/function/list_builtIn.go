@@ -303,6 +303,12 @@ var supportedStringBuiltIns = []FuncNew{
 					return BitLengthFunc
 				},
 			},
+			{
+				overloadId: 1,
+				args:       []types.T{types.T_bit},
+				retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+				newOp:      func() executeLogicOfOverload { return bitLengthBit },
+			},
 		},
 	},
 
