@@ -22,6 +22,30 @@ insert into `Post` values (20, 'Only', 2), (30, 'First', 3), (31, null, 3);
 -- Row comparisons lower the correlated result columns at the same scope.
 select a, (a,b) in (select a,b) as matched, (a,b) not in (select a,null) as unknown_value from t1 order by a;
 
+-- An outer alias uses its bound inputs even if the inner table has the same columns.
+select a+1 as num, (select num+2 from t1 limit 1) as n from t1 group by a order by num;
+select distinct a as num, (select num+2) as n, (select num from t2 limit 1) as missing from t1 order by num;
+select a+1 as d, (select d from (select 9 as d) i) as local_d from t1 order by d;
+-- Even when grouping is discovered later, the alias reads the same group value.
+set @saved_sql_mode = @@session.sql_mode;
+set session sql_mode = '';
+select a+1 as num, (select num+2) as n, (select num from t1 limit 1) as paged from t1 group by b order by num;
+select a+1 as num, (select num+2) as n, count(*) as cnt from t1 where a=1;
+select a+1 as num, (select num+2) as n, count(*) as cnt from t1 where a=0;
+set session sql_mode = 'ONLY_FULL_GROUP_BY';
+select a+1 as num, (select num+2) as n from t1 group by b;
+set session sql_mode = @saved_sql_mode;
+-- The value is constant for an outer row, but the inner page can still be empty.
+select a as num, (select num from t1 where b=2 limit 1) as present,
+       (select num from t1 where b=2 limit 1 offset 1) as missing,
+       (select num from t1 limit 2 offset 1) as one_left from t1 order by num;
+select a+1 as num, (select num from t1) as n from t1;
+prepare alias_ref from 'select a+? as num, (select num+? from t1 limit 1) as n from t1 order by num';
+set @x = 1, @y = 2;
+execute alias_ref using @x, @y;
+execute alias_ref using @y, @y;
+deallocate prepare alias_ref;
+
 -- @case
 -- @desc:direct outer column projected by a correlated scalar subquery
 -- @label:bvt
