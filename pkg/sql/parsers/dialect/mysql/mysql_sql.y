@@ -6307,13 +6307,13 @@ drop_view_stmt:
 drop_database_stmt:
     DROP DATABASE exists_opt db_name_ident
     {
-        var name = tree.Identifier($4.Compare())
+        var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName($4.Origin()))
         var ifExists = $3
         $$ = tree.NewDropDatabase(name, ifExists)
     }
 |   DROP SCHEMA exists_opt db_name_ident
     {
-        var name = tree.Identifier($4.Compare())
+        var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName($4.Origin()))
         var ifExists = $3
         $$ = tree.NewDropDatabase(name, ifExists)
     }

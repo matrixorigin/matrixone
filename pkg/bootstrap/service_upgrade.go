@@ -320,9 +320,13 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 			// version. Reject that route before any catalog mutation instead of
 			// repeatedly advancing the tenant counter or hanging recovery. Once
 			// released, further catalog migrations must use a newer version.
-			const mainOffsetBeforeMetricTables = 53
+			const (
+				mainOffsetBeforeMetricTables        = 53
+				mainOffsetBeforeBranchRestoreOrigin = 65
+			)
 			knownV407Source := versions.Compare(final.Version, "4.0.8") >= 0 &&
-				(v.VersionOffset == mainOffsetBeforeMetricTables || v.VersionOffset == v4_0_8.QueryPublicationPreviewOffset)
+				(v.VersionOffset == mainOffsetBeforeMetricTables || v.VersionOffset == v4_0_8.QueryPublicationPreviewOffset) ||
+				versions.Compare(final.Version, "4.0.9") >= 0 && v.VersionOffset == mainOffsetBeforeBranchRestoreOrigin
 			if v.IsReady() && versions.Compare(final.Version, "4.0.7") >= 0 && v.Version == "4.0.7" &&
 				v.VersionOffset != v4_0_7.Handler.Metadata().VersionOffset && !knownV407Source {
 				return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf(

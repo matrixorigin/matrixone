@@ -26,6 +26,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -743,24 +744,50 @@ func TestUpgradeRetryBackoff(t *testing.T) {
 }
 
 func TestV407RejectsDifferentOffsetBeforeCreatingRoute(t *testing.T) {
-	for _, offset := range []uint32{1, 54, 56, 1000} {
-		t.Run(fmt.Sprint(offset), func(t *testing.T) {
+	type recoveryCase struct {
+		name, wantError string
+		offset          uint32
+		state           int32
+		targetV408      bool
+	}
+	historical := [...]recoveryCase{
+		{name: "65 before repair version", wantError: "4.0.7 is frozen", offset: 65, state: versions.StateReady, targetV408: true},
+		{name: "65 in progress", wantError: "because version 4.0.7 is in upgrading", offset: 65, state: versions.StateCreated},
+	}
+	unknownOffsets := [...]uint32{1, 54, 56, 64, 67, 1000}
+	tests := make([]recoveryCase, 0, len(historical)+len(unknownOffsets))
+	tests = append(tests, historical[:]...)
+	for _, offset := range unknownOffsets {
+		tests = append(tests, recoveryCase{
+			name: fmt.Sprint(offset), wantError: "4.0.7 is frozen", offset: offset, state: versions.StateReady,
+		})
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
 			runtime.RunTest("", func(runtime.Runtime) {
-				target := versions.Version{Version: "4.0.7", VersionOffset: offset, State: versions.StateReady}
+				target := versions.Version{Version: "4.0.7", VersionOffset: test.offset, State: test.state}
 				exec := executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
 					switch {
 					case strings.HasPrefix(sql, "SELECT reldatabase, relname, account_id FROM mo_catalog.mo_tables"):
 						return newBootstrapStringResult("mo_catalog"), nil
 					case sql == versions.LatestVersionSQL:
 						return recoveryVersionResult(t, target), nil
+					case test.state != versions.StateReady && strings.Contains(sql, "from mo_catalog.mo_cdc_task"):
+						return executor.Result{}, nil
 					default:
 						return executor.Result{}, fmt.Errorf("unexpected SQL before offset rejection: %s", sql)
 					}
 				}, &testTxnOperator{})
-				s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) { s.initUpgrade() })
+				s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) {
+					if test.targetV408 {
+						s.handles = []VersionHandle{v4_0_7.Handler, v4_0_8.Handler}
+						return
+					}
+					s.initUpgrade()
+				})
 				t.Cleanup(s.stopper.Stop)
 				err := s.doCheckUpgrade(t.Context())
-				require.ErrorContains(t, err, "4.0.7 is frozen")
+				require.ErrorContains(t, err, test.wantError)
 				var terminal *terminalUpgradeError
 				require.ErrorAs(t, err, &terminal)
 				require.False(t, s.upgrade.finalVersionCompleted.Load())

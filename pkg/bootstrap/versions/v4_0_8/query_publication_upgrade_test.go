@@ -20,23 +20,30 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
 func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
-	testQueryPublicationClusterUpgradeColumns(t, v4_0_8.Handler.HandleClusterUpgrade)
+	testQueryPublicationClusterUpgradeColumns(t, v4_0_8.Handler.HandleClusterUpgrade, false)
 }
 
 func TestV409ReconcilesQueryPublicationAndMetricCatalog(t *testing.T) {
-	testQueryPublicationClusterUpgradeColumns(t, v4_0_9.Handler.HandleClusterUpgrade)
+	testQueryPublicationClusterUpgradeColumns(t, v4_0_9.Handler.HandleClusterUpgrade, true)
 }
 
-func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(context.Context, executor.TxnExecutor) error) {
+func testQueryPublicationClusterUpgradeColumns(
+	t *testing.T, upgrade func(context.Context, executor.TxnExecutor) error, reconcileBranchOrigin bool,
+) {
 	t.Helper()
 	const addScope = "alter table mo_catalog.mo_pubs add column scope_kind tinyint unsigned not null default 0"
 	const addDefinition = "alter table mo_catalog.mo_pubs add column query_definition mediumtext default null"
@@ -48,6 +55,7 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 		" revision tinyint not null default 0, primary key (publisher_id, first_seq))"
 	const receiptRow = "saved batch receipt"
 	const progressRow = "saved file progress"
+	createBranchOrigin := frontend.MoCatalogBranchRestoreOriginDDL
 	type column struct {
 		dataType, nullable, defaultValue string
 	}
@@ -56,21 +64,26 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 	mediumText := column{"MEDIUMTEXT", "YES", ""}
 	readErr := errors.New("catalog read failure")
 	ddlErr := errors.New("catalog DDL failure")
-	for _, test := range []struct {
-		name     string
-		scope    column
-		def      column
-		receipt  string
-		progress string
-		changes  []string
-		wrongCol string
-		readErr  error
-		ddlFails string
-	}{
+	type upgradeCase struct {
+		name       string
+		scope      column
+		def        column
+		receipt    string
+		progress   string
+		changes    []string
+		wrongCol   string
+		readErr    error
+		ddlFails   string
+		hasOrigin  bool
+		originRead error
+		originDDL  error
+	}
+	cases := []upgradeCase{
 		{name: "main 4.0.7/53", changes: []string{addScope, addDefinition}},
 		{name: "QUERY preview 4.0.7/55", scope: scope, def: text, changes: []string{widenDefinition}},
 		{name: "main 4.0.7/55", receipt: receiptRow, progress: progressRow, changes: []string{addScope, addDefinition}},
 		{name: "main 4.0.7/65", receipt: receiptRow, progress: progressRow, changes: []string{addScope, addDefinition}},
+		{name: "main 4.0.7/66", receipt: receiptRow, progress: progressRow, changes: []string{addScope, addDefinition}, hasOrigin: true},
 		{name: "QUERY 4.0.8/1", scope: scope, def: mediumText},
 		{name: "QUERY 4.0.8/2", scope: scope, def: mediumText, receipt: receiptRow, progress: progressRow},
 		{name: "receipt table already installed", scope: scope, def: mediumText, receipt: receiptRow},
@@ -89,7 +102,14 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 		{name: "definition DDL fails", scope: scope, def: text, ddlFails: widenDefinition},
 		{name: "receipt DDL fails", scope: scope, def: mediumText, ddlFails: createReceipt},
 		{name: "progress DDL fails", scope: scope, def: mediumText, ddlFails: createProgress},
-	} {
+	}
+	if reconcileBranchOrigin {
+		cases = append(cases,
+			upgradeCase{name: "branch origin check fails", scope: scope, def: mediumText, originRead: readErr},
+			upgradeCase{name: "branch origin DDL fails", scope: scope, def: mediumText, originDDL: ddlErr},
+		)
+	}
+	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			pool := mpool.MustNewZeroNoFixed()
 			t.Cleanup(func() {
@@ -107,7 +127,11 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 			failDDL := test.ddlFails
 			var metricAttempts []string
 			var changes []string
-			txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+			hasOrigin := test.hasOrigin
+			originReads, originCreates := 0, 0
+			txnOperator := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+			txnOperator.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+			tx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
 				if strings.Contains(sql, "FROM mo_catalog.mo_columns") {
 					require.Contains(t, sql, "AND account_id = 0")
 					for name, value := range current {
@@ -137,6 +161,30 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 					require.NoError(t, executor.AppendFixedRows(result, 0, []int8{1}))
 					return result.GetResult(), nil
 				}
+				if strings.HasPrefix(sql, "SELECT reldatabase, relname, account_id FROM mo_catalog.mo_tables") &&
+					strings.HasSuffix(sql, "reldatabase = 'mo_catalog' AND relname = '"+catalog.MO_BRANCH_ORIGIN+"'") {
+					require.True(t, reconcileBranchOrigin)
+					require.Contains(t, sql, "account_id = 0")
+					require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
+					originReads++
+					if test.originRead != nil || !hasOrigin {
+						return executor.Result{}, test.originRead
+					}
+					result := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, pool)
+					result.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendStringRows(result, 0, []string{catalog.MO_BRANCH_ORIGIN}))
+					return result.GetResult(), nil
+				}
+				if sql == createBranchOrigin {
+					require.True(t, reconcileBranchOrigin)
+					require.False(t, hasOrigin, "do not recreate an existing branch origin table")
+					originCreates++
+					if test.originDDL != nil {
+						return executor.Result{}, test.originDDL
+					}
+					hasOrigin = true
+					return executor.Result{}, nil
+				}
 				if sql == failDDL {
 					return executor.Result{}, ddlErr
 				}
@@ -150,11 +198,13 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 				}
 				changes = append(changes, sql)
 				return executor.Result{}, nil
-			}, nil)
-			err := upgrade(t.Context(), txn)
+			}, txnOperator)
+			err := upgrade(t.Context(), tx)
 			if test.ddlFails != "" {
 				require.ErrorIs(t, err, ddlErr)
 				require.Empty(t, changes)
+				require.Zero(t, originReads)
+				require.Zero(t, originCreates)
 				switch test.ddlFails {
 				case createReceipt:
 					require.Equal(t, []string{createReceipt}, metricAttempts)
@@ -168,7 +218,7 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 				}
 				failDDL = ""
 				metricAttempts = nil
-				err = upgrade(t.Context(), txn)
+				err = upgrade(t.Context(), tx)
 			}
 			if test.wrongCol != "" {
 				if test.readErr != nil {
@@ -178,6 +228,20 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 				}
 				require.Empty(t, changes)
 				require.Empty(t, metricAttempts)
+				require.Zero(t, originReads)
+				return
+			}
+			if test.originRead != nil {
+				require.ErrorIs(t, err, test.originRead)
+				require.Equal(t, 1, originReads)
+				require.Zero(t, originCreates)
+				return
+			}
+			if test.originDDL != nil {
+				require.ErrorIs(t, err, test.originDDL)
+				require.Equal(t, 1, originReads)
+				require.Equal(t, 1, originCreates)
+				require.False(t, hasOrigin)
 				return
 			}
 			require.NoError(t, err)
@@ -185,12 +249,23 @@ func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(contex
 			require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
 			wantMetrics := map[string]string{createReceipt: test.receipt, createProgress: test.progress}
 			require.Equal(t, wantMetrics, metricTables)
+			if reconcileBranchOrigin {
+				require.True(t, hasOrigin)
+				require.Equal(t, 1, originReads)
+				if test.hasOrigin {
+					require.Zero(t, originCreates)
+				} else {
+					require.Equal(t, 1, originCreates)
+				}
+			}
 			changes = nil
 			metricAttempts = nil
-			require.NoError(t, upgrade(t.Context(), txn))
+			originCreates = 0
+			require.NoError(t, upgrade(t.Context(), tx))
 			require.Empty(t, changes)
 			require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
 			require.Equal(t, wantMetrics, metricTables)
+			require.Zero(t, originCreates)
 		})
 	}
 }

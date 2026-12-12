@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -45,7 +46,10 @@ func (*versionHandle) Prepare(ctx context.Context, txn executor.TxnExecutor, fin
 
 func (*versionHandle) HandleClusterUpgrade(ctx context.Context, txn executor.TxnExecutor) error {
 	// A ready 4.0.8/1 cluster can lack the metric tables installed by 4.0.8/2.
-	return v4_0_8.Handler.HandleClusterUpgrade(ctx, txn)
+	if err := v4_0_8.Handler.HandleClusterUpgrade(ctx, txn); err != nil {
+		return err
+	}
+	return v4_0_7.EnsureBranchRestoreOrigin(txn)
 }
 
 func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn executor.TxnExecutor) error {

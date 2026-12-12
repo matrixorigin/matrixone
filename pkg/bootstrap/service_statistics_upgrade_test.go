@@ -58,6 +58,7 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 		{name: "main_before_graph_views", offset: 55, route: "4.0.7 4.0.8 4.0.9"},
 		{name: "query_preview", offset: 55, route: "4.0.7 4.0.8 4.0.9"},
 		{name: "main_with_graph_views", offset: 65, route: "4.0.7 4.0.8 4.0.9"},
+		{name: "main_with_branch_restore_origin", offset: 66, route: "4.0.7 4.0.8 4.0.9"},
 		{name: "query_catalog_before_metrics", offset: 1, route: "4.0.8 4.0.9"},
 		{name: "query_catalog_with_metrics", offset: 2, route: "4.0.8 4.0.9"},
 		{name: "already_current", offset: 1, route: "4.0.9"},
@@ -85,7 +86,7 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 				require.Equal(t, "4.0.9", s.GetFinalVersion())
 				require.Equal(t, int32(1), s.GetFinalVersionOffset())
 				require.Equal(t, uint32(2), v4_0_8.Handler.Metadata().VersionOffset)
-				require.Equal(t, uint32(65), v4_0_7.Handler.Metadata().VersionOffset)
+				require.Equal(t, uint32(66), v4_0_7.Handler.Metadata().VersionOffset)
 				require.Equal(t, uint32(5), v4_0_6.Handler.Metadata().VersionOffset)
 				require.NoError(t, s.doCheckUpgrade(t.Context()))
 				require.Len(t, upgrades, len(route)-1)
