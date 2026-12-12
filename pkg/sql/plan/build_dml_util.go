@@ -3576,7 +3576,7 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 
 				parentColumnName := col.Name
 				childColumnName := id2name[fk.Cols[fkIdx]]
-				if !foreignKeyTimeTypesCanMatch(typMap[childColumnName], col.Typ) {
+				if !foreignKeyTypesCanMatch(typMap[childColumnName], col.Typ) {
 					parentFilters = []*plan.Expr{MakeFalseExpr()}
 				}
 
