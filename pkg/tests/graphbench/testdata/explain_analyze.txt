@@ -1,0 +1,22 @@
+Project
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=2 (min=2, max=2) InputSize=48 bytes OutputSize=48 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=48 bytes (min=48 bytes, max=48 bytes)
+  ->  Join
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=4 outputRows=2 (min=2, max=2) InputSize=40 bytes OutputSize=48 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.21 KiB (min=16.06 KiB, max=16.14 KiB)
+        Join Type: INNER
+        Join Cond: (b_2.id = t_1.dst)
+        Runtime Filter Build: #[-1,0]
+        ->  Table Scan on pgq_probe_explain.acct
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1 outputRows=1 (min=1, max=1) InputSize=28 bytes OutputSize=28 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=56 bytes (min=56 bytes, max=56 bytes)
+              Runtime Filter Probe: b_2.id
+        ->  Join
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=4 outputRows=3 (min=3, max=3) InputSize=28 bytes OutputSize=12 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.17 KiB (min=16.06 KiB, max=16.11 KiB)
+              Join Type: INNER   hashOnPK
+              Join Cond: (t_1.src = a_0.id)
+              Runtime Filter Build: #[-1,0]
+              ->  Table Scan on pgq_probe_explain.xfer
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=8 outputRows=3 (min=3, max=3) InputSize=64 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=96 bytes (min=96 bytes, max=96 bytes)
+                    Runtime Filter Probe: t_1.src
+              ->  Table Scan on pgq_probe_explain.acct
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=6 outputRows=1 (min=1, max=1) InputSize=168 bytes OutputSize=4 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=178 bytes (min=178 bytes, max=178 bytes)
+                    Filter Cond: (a_0.name = 'A')
+                    Block Filter Cond: (a_0.name = 'A')

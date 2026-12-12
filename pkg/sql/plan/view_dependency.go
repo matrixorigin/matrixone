@@ -125,6 +125,24 @@ func (c *viewDependencyCaptureContext) ResolveWithoutTemporaryAlias(_ string, _ 
 	return nil, nil, moerr.NewNotSupported(c.GetContext(), "DDL relation resolution while binding View metadata")
 }
 
+// ResolvePersistentRelation resolves a relation that a GRAPH_TABLE in the
+// View reads, its graph or one of the graph's base tables, and records it as
+// Resolve does. These are persistent: a temporary table of the session with
+// the same name does not stand in for them.
+func (c *viewDependencyCaptureContext) ResolvePersistentRelation(
+	schemaName string,
+	tableName string,
+	snapshot *Snapshot,
+) (*ObjectRef, *TableDef, error) {
+	obj, tableDef, err := resolveWithoutTemporaryTable(c.CompilerContext, schemaName, tableName, snapshot)
+	if err == nil && c.depth == 0 && obj != nil && tableDef != nil {
+		if err = c.record(obj, tableDef, snapshot, schemaName, tableName); err != nil {
+			return nil, nil, err
+		}
+	}
+	return obj, tableDef, err
+}
+
 func (c *viewDependencyCaptureContext) Resolve(
 	schemaName string,
 	tableName string,

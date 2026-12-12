@@ -1,10 +1,10 @@
-// Copyright 2022 Matrix Origin
+// Copyright 2021 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//      http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,17 +14,11 @@
 
 package docfilter
 
-/*
-#include <stdlib.h>
-#include "../../../cgo/cbitmap.h"
-*/
-import "C"
-
 import (
-	"runtime"
-	"unsafe"
+	"encoding/binary"
+	"math"
 
-	_ "github.com/matrixorigin/matrixone/cgo"
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -90,42 +84,58 @@ func buildTaggedIntegerFilter(v *vector.Vector) ([]byte, error) {
 	return buildSorted64TaggedBytes(v)
 }
 
-// CbitmapFilter wraps a C dense bitset (cgo/cbitmap) and implements
-// engine.MembershipFilter. Build and probe run entirely in C over the raw column
-// buffer (one cgo call per vector), and it uses CRoaring-style refcounting so
-// the same C bitset can be shared across parallel readers and freed once. It is
-// the fastest exact filter for dense, bounded integer doc_ids.
+// CbitmapFilter is a dense bitset over the integer keys [base, base+nbits). It
+// lives in one native buffer in its wire layout, [base][nbits][words...] as
+// little-endian words, which is also the MO_MEMBERSHIP_CBITMAP layout C reads.
+// Shared readers refcount it; the last Free releases the buffer.
 type CbitmapFilter struct {
-	ptr           unsafe.Pointer
+	buf           []byte
+	words         []uint64
+	base, nbits   uint64
+	dealloc       malloc.Deallocator
 	refcnt        refs.Count
 	memoryRelease func()
 }
 
-func newCbitmapFilter(ptr unsafe.Pointer, release func()) *CbitmapFilter {
-	f := &CbitmapFilter{ptr: ptr, memoryRelease: release}
-	f.refcnt.Store(1)
-	return f
+const cbitmapHeaderBytes = 16
+
+// cbitmapPayloadBytes is the wire (and native) size of a bitset of nbits.
+func cbitmapPayloadBytes(nbits uint64) (int, bool) {
+	words := nbits/64 + min(nbits%64, 1)
+	if words > (math.MaxInt-cbitmapHeaderBytes)/8 {
+		return 0, false
+	}
+	return cbitmapHeaderBytes + int(words)*8, true
 }
 
-func cbitmapSerializeMode(f unsafe.Pointer, tagged bool) ([]byte, error) {
-	clen := C.mo_cbitmap_serialized_size(f)
-	if clen == 0 || uint64(clen) > uint64(^uint(0)>>1) {
-		return nil, moerr.NewInternalErrorNoCtx("cbitmap: serialize failed")
+// newCbitmapFilter allocates an empty native bitset.
+func newCbitmapFilter(base, nbits uint64, release func()) (*CbitmapFilter, error) {
+	size, ok := cbitmapPayloadBytes(nbits)
+	if !ok || (nbits != 0 && base > math.MaxUint64-(nbits-1)) {
+		return nil, moerr.NewInternalErrorNoCtx("cbitmap: range too large")
 	}
-	offset := 0
-	if tagged {
-		offset = 1
+	buf, dealloc, err := allocNative(size)
+	if err != nil {
+		return nil, err
 	}
-	data := make([]byte, int(clen)+offset)
-	if !bool(C.mo_cbitmap_serialize_into(
-		f, (*C.uint8_t)(unsafe.Pointer(&data[offset])), clen)) {
-		return nil, moerr.NewInternalErrorNoCtx("cbitmap: serialize failed")
-	}
-	if tagged {
-		data[0] = TagCbitmap
-	}
-	runtime.KeepAlive(data)
-	return data, nil
+	binary.LittleEndian.PutUint64(buf, base)
+	binary.LittleEndian.PutUint64(buf[8:], nbits)
+	f := &CbitmapFilter{buf: buf, words: nativeWords(buf[cbitmapHeaderBytes:]),
+		base: base, nbits: nbits, dealloc: dealloc, memoryRelease: release}
+	f.refcnt.Store(1)
+	return f, nil
+}
+
+// set adds key, which must lie in [base, base+nbits).
+func (f *CbitmapFilter) set(key uint64) {
+	off := key - f.base
+	f.words[off>>6] |= 1 << (off & 63)
+}
+
+func (f *CbitmapFilter) contains(key uint64) bool {
+	// key - base wraps for a key below base, so one compare checks the span.
+	off := key - f.base
+	return off < f.nbits && f.words[off>>6]&(1<<(off&63)) != 0
 }
 
 // CbitmapUseOffset, when true, bases the dense bitset at min(values) so its size
@@ -142,9 +152,9 @@ func cbitmapSerializeMode(f unsafe.Pointer, tagged bool) ([]byte, error) {
 // way).
 var CbitmapUseOffset = true
 
-// BuildCbitmapBytes builds a dense bitset from an integer doc_id vector (read
-// directly in C) and returns its serialization (no tag). ok=false means the id
-// range is too large for a dense bitmap (caller should use Sorted64 instead).
+// BuildCbitmapBytes builds a dense bitset from an integer doc_id vector and
+// returns its serialization (no tag). ok=false means the id range is too large
+// for a dense bitmap (caller should use Sorted64 instead).
 func BuildCbitmapBytes(v *vector.Vector) (data []byte, ok bool, err error) {
 	return buildCbitmapBytesCapMode(v, cbitmapBitCap(v), CbitmapUseOffset, false)
 }
@@ -232,100 +242,134 @@ func buildCbitmapBytesCap(v *vector.Vector, maxBits uint64, useOffset bool) (dat
 	return buildCbitmapBytesCapMode(v, maxBits, useOffset, false)
 }
 
+// cbitmapSpan is the base and bit count of a bitset over rng; ok=false when
+// the span reaches maxBits. An empty range is an empty bitset.
+func cbitmapSpan(rng integerRange, maxBits uint64, useOffset bool) (base, nbits uint64, ok bool) {
+	if rng.count == 0 {
+		return 0, 0, true
+	}
+	if useOffset {
+		base = rng.min
+	}
+	span := rng.max - base
+	if span >= maxBits {
+		return 0, 0, false
+	}
+	return base, span + 1, true
+}
+
 func buildCbitmapBytesCapMode(
 	v *vector.Vector,
 	maxBits uint64,
 	useOffset bool,
 	tagged bool,
 ) (data []byte, ok bool, err error) {
-	cdata, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-	off := C.int(0)
-	if useOffset {
-		off = 1
-	}
-	var f unsafe.Pointer
-	status := C.mo_cbitmap_build_fixed(cdata, dataLen, elemsz, nitem, nullPtr, nullLen,
-		C.uint64_t(maxBits), off, &f)
-	switch status {
-	case C.MO_CBITMAP_RANGE_TOO_LARGE:
-		// The ONLY status that means "use the sparse exact form": ok=false, no error.
-		return nil, false, nil
-	case C.MO_CBITMAP_OOM:
-		return nil, false, moerr.NewInternalErrorNoCtx("cbitmap: build out of memory")
-	case C.MO_CBITMAP_OK:
-		// proceed below
-	default: // MO_CBITMAP_INVALID_INPUT or any unexpected status
+	rng, ok := integerValueRange(v)
+	if !ok {
 		return nil, false, moerr.NewInternalErrorNoCtx("cbitmap: invalid build input")
 	}
-	defer C.mo_cbitmap_free(f)
-	b, err := cbitmapSerializeMode(f, tagged)
-	if err != nil {
-		return nil, false, err
+	base, nbits, ok := cbitmapSpan(rng, maxBits, useOffset)
+	if !ok {
+		// The ONLY outcome that means "use the sparse exact form": ok=false, no error.
+		return nil, false, nil
 	}
-	return b, true, nil
+	size, sizeOK := cbitmapPayloadBytes(nbits)
+	if !sizeOK {
+		return nil, false, moerr.NewInternalErrorNoCtx("cbitmap: build out of memory")
+	}
+	offset := 0
+	if tagged {
+		offset = 1
+	}
+	data = make([]byte, size+offset)
+	if tagged {
+		data[0] = TagCbitmap
+	}
+	payload := data[offset:]
+	binary.LittleEndian.PutUint64(payload, base)
+	binary.LittleEndian.PutUint64(payload[8:], nbits)
+	bitmap := payload[cbitmapHeaderBytes:]
+	eachIntegerKey(v, func(k uint64) {
+		off := k - base
+		bitmap[off>>3] |= 1 << (off & 7)
+	})
+	return data, true, nil
 }
 
-// NewCbitmapFilter deserializes a dense bitset payload (no tag prefix).
+// NewCbitmapFilter reconstructs a dense bitset from its payload (no tag
+// prefix) into a native buffer. The header must agree exactly with the length:
+// nbits == 0 has no words, else ceil(nbits/64) words.
 func NewCbitmapFilter(data []byte) (*CbitmapFilter, error) {
 	if len(data) == 0 {
 		return nil, moerr.NewInternalErrorNoCtx("cbitmap: empty payload")
 	}
-	ptr := C.mo_cbitmap_deserialize((*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)))
-	if ptr == nil {
+	if len(data) < cbitmapHeaderBytes || (len(data)-cbitmapHeaderBytes)%8 != 0 {
 		return nil, moerr.NewInternalErrorNoCtx("cbitmap: deserialize failed")
 	}
-	return newCbitmapFilter(ptr, nil), nil
+	base := binary.LittleEndian.Uint64(data)
+	nbits := binary.LittleEndian.Uint64(data[8:])
+	nwords := uint64(len(data)-cbitmapHeaderBytes) / 8
+	if nbits == 0 {
+		if nwords != 0 {
+			return nil, moerr.NewInternalErrorNoCtx("cbitmap: deserialize failed")
+		}
+	} else if nwords == 0 || nbits > nwords*64 || nbits <= (nwords-1)*64 {
+		return nil, moerr.NewInternalErrorNoCtx("cbitmap: deserialize failed")
+	}
+	f, err := newCbitmapFilter(base, nbits, nil)
+	if err != nil {
+		return nil, err
+	}
+	copy(f.buf, data)
+	return f, nil
+}
+
+func (f *CbitmapFilter) testKeys(keys []uint64, res []uint8) {
+	base, nbits, words := f.base, f.nbits, f.words
+	for i, k := range keys {
+		off := k - base
+		if off < nbits && words[off>>6]&(1<<(off&63)) != 0 {
+			res[i] = 1
+		}
+	}
 }
 
 // Test reports whether the raw fixed bytes of a single doc_id are present.
 func (f *CbitmapFilter) Test(data []byte) bool {
-	if f == nil || f.ptr == nil {
+	if !f.Valid() {
 		return false
 	}
-	return bool(C.mo_cbitmap_contain(f.ptr, C.uint64_t(rawIntToUint64(data))))
+	return f.contains(rawIntToUint64(data))
 }
 
-// TestVector tests every row of an integer doc_id vector in one cgo call.
+// TestVector tests every row of an integer doc_id vector.
 func (f *CbitmapFilter) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8 {
-	if f == nil || f.ptr == nil {
+	if !f.Valid() {
 		return nil
 	}
-	length := v.Length()
-	res := make([]uint8, length)
-	if length == 0 {
-		return res
-	}
-	data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-	if data != nil {
-		C.mo_cbitmap_test_fixed(f.ptr, data, dataLen, elemsz, nitem, nullPtr, nullLen, unsafe.Pointer(&res[0]))
-	}
-	finalizeVecResults(v, res, cb)
-	return res
+	return probeIntegers(f, v, cb)
 }
 
 // Valid reports whether the filter is usable.
 func (f *CbitmapFilter) Valid() bool {
-	return f != nil && f.ptr != nil
+	return f != nil && f.buf != nil
 }
 
-// SharePointer increments the refcount and returns the same filter, so each
-// parallel reader holds a share and the C bitset is freed exactly once.
+// SharePointer adds a reference and returns the same filter.
 func (f *CbitmapFilter) SharePointer() *CbitmapFilter {
 	f.refcnt.Add(1)
 	return f
 }
 
-// Share implements MembershipFilter (refcounted; returns the same C bitset).
-func (f *CbitmapFilter) Share() MembershipFilter {
-	return f.SharePointer()
-}
+// Share implements MembershipFilter (refcounted; returns the same buffer).
+func (f *CbitmapFilter) Share() MembershipFilter { return f.SharePointer() }
 
-// Free drops one reference; the C bitset is released when the last is freed.
+// Free drops one reference; the buffer is released by the last.
 func (f *CbitmapFilter) Free() {
-	if f != nil && f.ptr != nil {
+	if f != nil && f.buf != nil {
 		if f.refcnt.TryRelease() {
-			C.mo_cbitmap_free(f.ptr)
-			f.ptr = nil
+			f.dealloc.Deallocate()
+			f.buf, f.words, f.dealloc = nil, nil, nil
 			if f.memoryRelease != nil {
 				f.memoryRelease()
 				f.memoryRelease = nil
@@ -334,11 +378,11 @@ func (f *CbitmapFilter) Free() {
 	}
 }
 
-// Exact is true: a dense bitset is an exact membership test (no false positives).
+// Exact is true: a bitset has no false positives.
 func (f *CbitmapFilter) Exact() bool { return true }
 
-// CHandle returns the underlying C dense-bitset handle for the cgo search bridge.
-func (f *CbitmapFilter) CHandle() unsafe.Pointer { return f.ptr }
+// CBytes returns the native buffer for the C search bridge.
+func (f *CbitmapFilter) CBytes() []byte { return f.buf }
 
-// CKind reports the dense-bitset structure tag.
+// CKind reports the cbitmap structure tag.
 func (f *CbitmapFilter) CKind() byte { return TagCbitmap }

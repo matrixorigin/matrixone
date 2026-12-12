@@ -97,7 +97,7 @@ accelerator or optimization changes require at least `rebuild-cgo`.
 
 The environment profiles hash supported compiler/build overrides that can
 change native bytes. The common profile includes `CC`, `CXX`, `AR`, C/C++/link
-flags, MUSL, usearch/croaring/jemalloc overrides, and macOS SDK/deployment
+flags, MUSL, usearch/jemalloc overrides, and macOS SDK/deployment
 selection. Its usearch inputs include both the enabled SIMSIMD dimension and
 the effective `SIMSIMD_TARGET`; changing either owns a full thirdparty
 generation. The accelerator profile additionally includes `CONDA_PREFIX`,

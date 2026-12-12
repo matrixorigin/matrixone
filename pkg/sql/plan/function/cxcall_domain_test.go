@@ -48,7 +48,7 @@ func TestXCallDistanceDomain(t *testing.T) {
 	// distance domain. 1e38 is inside it. 1e300 is outside even the float64 square domain.
 	for _, tc := range []struct {
 		name    string
-		funcId  int64
+		funcId  string
 		vals    []float64
 		wantErr bool
 	}{
@@ -68,7 +68,7 @@ func TestXCallDistanceDomain(t *testing.T) {
 		{"l2sq f64 inf", XCALL_L2DISTANCE_SQ_F64, []float64{math.Inf(1)}, true},
 
 		// an unrelated xcall result is not a distance and is left alone
-		{"other func id", 99, []float64{math.Inf(1)}, false},
+		{"other func id", "test_copy", []float64{math.Inf(1)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := newResult(tc.vals, -1)

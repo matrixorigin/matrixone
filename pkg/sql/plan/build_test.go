@@ -371,6 +371,66 @@ func TestBuildPrepareStringSyntaxErrorIsParseError(t *testing.T) {
 		"expected 1064/42000 for inner syntax error, got: %v", err)
 }
 
+func TestBuildPrepareRejectsUnsupportedStatements(t *testing.T) {
+	for _, sql := range []string{
+		"prepare p from show warnings",
+		"prepare p from 'show count(*) errors'",
+		"prepare p from 'show subscriptions'",
+		"prepare p from 'create role prepare_probe'",
+		"prepare p from 'flush privileges'",
+		"prepare p from 'start transaction'",
+		"prepare p from 'commit'",
+		"prepare p from 'rollback'",
+		"prepare p from 'lock tables missing_table read'",
+		"prepare p from 'unlock tables'",
+		"prepare p from 'execute p'",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			prepared, err := runOneStmt(mock, t, sql)
+			require.Nil(t, prepared)
+			var prepareErr *moerr.Error
+			require.ErrorAs(t, err, &prepareErr)
+			require.Equal(t, uint16(1295), prepareErr.MySQLCode())
+			require.Equal(t, "HY000", prepareErr.SqlState())
+		})
+	}
+}
+
+func TestBuildPrepareRejectsNonStandaloneASTNodes(t *testing.T) {
+	for _, stmt := range []tree.Statement{
+		&tree.BeginCompound{}, &tree.EndCompound{}, &tree.CompoundStmt{},
+		&tree.IfStmt{}, &tree.ElseIfStmt{}, &tree.CaseStmt{}, &tree.WhenStmt{},
+		&tree.RepeatStmt{}, &tree.WhileStmt{}, &tree.LoopStmt{}, &tree.IterateStmt{}, &tree.LeaveStmt{},
+		&tree.GrantPrivilege{}, &tree.GrantRole{}, &tree.GrantProxy{}, &tree.RevokePrivilege{}, &tree.RevokeRole{},
+		&tree.PartitionOption{}, &tree.SubscriptionOption{}, &tree.TableFunction{}, &tree.With{},
+		&tree.SelectClause{}, &tree.UnionClause{}, &tree.ValuesClause{},
+	} {
+		t.Run(fmt.Sprintf("%T", stmt), func(t *testing.T) {
+			var prepareErr *moerr.Error
+			require.ErrorAs(t, CheckPrepareStatement(t.Context(), stmt), &prepareErr)
+			require.Equal(t, uint16(1064), prepareErr.MySQLCode())
+			require.Equal(t, "42000", prepareErr.SqlState())
+		})
+	}
+}
+
+func TestBuildPrepareAdmitsEngineASTNodes(t *testing.T) {
+	ctx := t.Context()
+	stmt, err := mysql.ParseOne(ctx, "load data infile '/unused.csv' into table t", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.IsType(t, &tree.Load{}, stmt)
+	require.NoError(t, CheckPrepareStatement(ctx, stmt))
+
+	stmt, err = mysql.ParseOne(ctx, "(select 1)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	selectStmt := stmt.(*tree.Select)
+	require.IsType(t, &tree.ParenSelect{}, selectStmt.Select)
+	require.NoError(t, CheckPrepareStatement(ctx, selectStmt.Select))
+}
+
 func TestBuildPrepareStringUsesSessionSQLMode(t *testing.T) {
 	ctx := &sqlModeMockCompilerContext{
 		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
@@ -11268,6 +11328,7 @@ func TestExtensionPlansAreNotSupported(t *testing.T) {
 			p, err = buildPrepare(prepared, ctx, nil)
 			require.Nil(t, p)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+			require.ErrorContains(t, err, "extension statements are not supported in MatrixOne")
 		})
 	}
 }

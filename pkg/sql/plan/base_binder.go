@@ -75,6 +75,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	switch exprImpl := astExpr.(type) {
+	case *graphPropertyNull:
+		// A GRAPH_TABLE property the branch's element table does not expose.
+		expr = makePlan2NullConstExprWithType()
+		expr.Typ = exprImpl.typ
+		expr.Typ.NotNullable = false
 	case *tree.NumVal:
 		expr, err = b.bindNumVal(exprImpl, b.numValDefaultBindType(exprImpl))
 	case *tree.TimeUnitExpr:

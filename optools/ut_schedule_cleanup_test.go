@@ -716,7 +716,11 @@ function run_engine_race_shards() {
 }
 function run_embedded_prebuild() {
  export PROBE_REPORT="$CLUSTER_PREBUILD_REPORT" PROBE_BINARY=""
- bash "$CASE_DIR/helper.sh"
+ local helper_status=0; bash "$CASE_DIR/helper.sh" || helper_status=$?
+ # The directory only injects publication failure. Once the compiler is
+ # drained, remove this fixture-owned obstruction before testing fallback.
+ if [[ "$MODE" == drained ]]; then rmdir "$PROBE_REPORT.build.1" || return 125; fi
+ return "$helper_status"
 }
 function cleanup_check() {
  local status=$? pid

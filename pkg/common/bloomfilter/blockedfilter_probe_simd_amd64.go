@@ -45,6 +45,22 @@ func blockedFilterAddAVX2[T blockedFilterInt](blocks [][8]uint32, keys []T, null
 	}
 }
 
+// blockedFilterAddHashes is blockedFilterAdd for keys already hashed.
+func blockedFilterAddHashes(blocks [][8]uint32, hashes []uint64) {
+	if !blockedFilterAVX2 {
+		blockedFilterAddHashesScalar(blocks, hashes)
+		return
+	}
+	mask := uint64(len(blocks) - 1)
+	salt := archsimd.LoadUint32x8Array(&blockedFilterSalt)
+	one := archsimd.BroadcastUint32x8(1)
+	for _, h := range hashes {
+		b := &blocks[(h>>32)&mask]
+		bit := one.ShiftLeft(archsimd.BroadcastUint32x8(uint32(h)).Mul(salt).ShiftAllRight(27))
+		archsimd.LoadUint32x8Array(b).Or(bit).StoreArray(b)
+	}
+}
+
 // blockedFilterTestHashes checks a key's eight words as one AVX2 vector,
 // when the CPU has AVX2, and falls back to the scalar loop otherwise.
 func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8) {

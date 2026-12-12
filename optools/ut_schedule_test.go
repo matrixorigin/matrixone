@@ -547,6 +547,7 @@ func TestHeavyPlanSchedulesEngineBeforeResourceWave(t *testing.T) {
 		{"profile-engine-undrained", "", "8", "1", "2", "125", "0", "0", "1", "6", "linux", "2", "4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			expectedOverlap := "0"
 			effectiveBudget := tc.budget
 			if effectiveBudget == "" {
@@ -869,6 +870,10 @@ ENGINE_RACE_REPORT="$CASE_DIR/engine-report"
 ENGINE_RACE_REPORT_READY="$ENGINE_RACE_REPORT.ready"
 ENGINE_RACE_TEST_BINARY="$CASE_DIR/engine.test"
 function go() { command go "$@"; }
+if [[ "$EXPECTED_SHARDS" == 2 ]]; then
+    UT_RACE_COST_PROFILE="$CASE_DIR/profile"
+    printf 'github.com/matrixorigin/matrixone/pkg/vm/engine/test\tTestEngine6\t5000\n' > "$UT_RACE_COST_PROFILE"
+fi
 if [[ "${CANCEL_SIX:-0}" == 1 ]]; then
  function check_cancelled_children() {
   local status=$? pid
@@ -883,11 +888,16 @@ run_engine_race_shards example/engine "$EXPECTED_SHARDS"
 [[ -s "$ENGINE_RACE_REPORT" ]] || exit 90
 [[ -f "$ENGINE_RACE_REPORT.ready" ]] || exit 91
 [[ "$(grep -c '^engine-shard$' "$ENGINE_RACE_REPORT")" == "$EXPECTED_SHARDS" ]] || { cat "$ENGINE_RACE_REPORT"; exit 92; }
+if [[ "$EXPECTED_SHARDS" == 2 ]]; then
+    first=$(sed -n '2p' "$ENGINE_RACE_REPORT")
+    second=$(sed -n '4p' "$ENGINE_RACE_REPORT")
+    [[ -n "$first" && -n "$second" && TestEngine6 =~ $first && ! TestEngine6 =~ $second ]] || exit 96
+fi
 `
 	mock := `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
 if [[ "$1" == list ]]; then
-    printf '%s\t%s\n' "$CASE_DIR" 'example/engine'
+    printf '%s\t%s\n' "$CASE_DIR" 'github.com/matrixorigin/matrixone/pkg/vm/engine/test'
     exit 0
 fi
 if [[ "$1" == test && "$*" == *' -c '* ]]; then
@@ -904,6 +914,12 @@ if [[ "$1" == test && "$*" == *' -c '* ]]; then
 fi
 if [[ "$1" == tool ]]; then
     printf 'engine-shard\n'
+    if [[ "$EXPECTED_SHARDS" == 2 ]]; then
+        # Record the actual dispatched filters in report order.
+        for arg in "$@"; do
+            if [[ "$arg" == -test.run=* ]]; then printf '%s\n' "${arg#-test.run=}"; fi
+        done
+    fi
     if [[ "${CANCEL_SIX:-0}" == 1 ]]; then
         trap 'exit 143' TERM
         while :; do sleep 0.01; done
@@ -2023,6 +2039,8 @@ exit 0
 	}
 	cases := []lightScheduleCase{
 		{name: "default-off", parallel: "6", lightParallel: "__default__", expectedLightParallel: "6", overlap: "__default__", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
+		{name: "default-eight-slots", parallel: "8", lightParallel: "__default__", expectedLightParallel: "8", overlap: "0", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
+		{name: "explicit-six-slots", parallel: "8", lightParallel: "6", expectedLightParallel: "6", overlap: "0", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
 		{name: "overlap", parallel: "6", lightParallel: "__default__", expectedLightParallel: "2", overlap: "1", overlapParallel: "2", expectOverlap: "1", expected: "hnsw\nserial\nserial-end\nlight\nlight-end", expectedStatus: "0", forceLaunchFailure: "0"},
 		{name: "sequential-explicit-off", parallel: "6", lightParallel: "__default__", expectedLightParallel: "6", overlap: "0", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
 		{name: "sequential-single-slot", parallel: "1", lightParallel: "6", expectedLightParallel: "1", overlap: "0", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
