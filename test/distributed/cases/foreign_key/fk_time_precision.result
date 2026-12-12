@@ -110,7 +110,7 @@ create table duplicate_parent(id int, seq int, primary key(id, seq));
 insert into duplicate_parent values(7,1),(7,2),(7,3);
 create table duplicate_child(id int, a int, b int, foreign key(a) references duplicate_parent(id), foreign key(b) references duplicate_parent(id));
 explain analyze insert into duplicate_child values(1,7,7),(2,7,7) on duplicate key update id=values(id);
--- @regex("(?s)(?:-> +Join[^\n]*\n +Analyze:[^\n]*outputRows=2 [^\n]*\n +Join Type: MARK.*?){2}", true)
+-- @regex("(?s)(?:-> +Join[^\n]*\n +Analyze:[^\n]*outputRows=2 [^\n]*\n +Join Type: LEFT.*?){2}", true)
 TP QUERY PLAN
 insert into duplicate_child values(3,null,7),(4,7,8) on duplicate key update id=values(id);
 Cannot add or update a child row: a foreign key constraint fails
@@ -118,6 +118,20 @@ select id, a, b from duplicate_child order by id;
 ➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  𝄀
 1  ¦  7  ¦  7  𝄀
 2  ¦  7  ¦  7
+create table composite_lookup_parent(k int, t time(3), seq int primary key, unique key lookup_key(k,t,seq));
+insert into composite_lookup_parent values(7,'01:02:03.123',1),(7,'01:02:03.123',2),(7,null,3),(null,'01:02:03.123',4),(8,'02:03:04.234',5);
+create table composite_lookup_child(id int, k int, t time(3), foreign key(k,t) references composite_lookup_parent(k,t));
+explain phyplan insert into composite_lookup_child values(1,8,'02:03:04.234'),(2,7,'01:02:03.123'),(3,7,null),(4,null,'01:02:03.123') on duplicate key update id=values(id);
+-- @regex("(?s)^(?!.*loop join).*hash join.*", true)
+tp query phyplan
+insert into composite_lookup_child values(5,8,'02:03:04.234'),(6,7,'02:03:04.234') on duplicate key update id=values(id);
+Cannot add or update a child row: a foreign key constraint fails
+select id,k,cast(t as char) as t_text from composite_lookup_child order by id;
+➤ id[4,32,0]  ¦  k[4,32,0]  ¦  t_text[12,65535,0]  𝄀
+1  ¦  8  ¦  02:03:04.234  𝄀
+2  ¦  7  ¦  01:02:03.123  𝄀
+3  ¦  7  ¦  null  𝄀
+4  ¦  null  ¦  01:02:03.123
 create table reverse_p(id time(0) primary key);
 create table reverse_c(id int primary key, pid time(3), foreign key(pid) references reverse_p(id) on update cascade on delete cascade);
 create table reverse_same(id int primary key, pid time(0), other_pid time(3), foreign key(pid) references reverse_p(id) on update cascade on delete set null, foreign key(other_pid) references reverse_p(id) on update set null on delete set null);

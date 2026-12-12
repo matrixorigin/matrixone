@@ -89,10 +89,19 @@ select id, cast(pid as char) as pid_text, k from keyless_child order by id;
 create table duplicate_parent(id int, seq int, primary key(id, seq));
 insert into duplicate_parent values(7,1),(7,2),(7,3);
 create table duplicate_child(id int, a int, b int, foreign key(a) references duplicate_parent(id), foreign key(b) references duplicate_parent(id));
--- @regex("(?s)(?:-> +Join[^\n]*\n +Analyze:[^\n]*outputRows=2 [^\n]*\n +Join Type: MARK.*?){2}", true)
+-- @regex("(?s)(?:-> +Join[^\n]*\n +Analyze:[^\n]*outputRows=2 [^\n]*\n +Join Type: LEFT.*?){2}", true)
 explain analyze insert into duplicate_child values(1,7,7),(2,7,7) on duplicate key update id=values(id);
 insert into duplicate_child values(3,null,7),(4,7,8) on duplicate key update id=values(id);
 select id, a, b from duplicate_child order by id;
+
+-- A nullable, non-unique composite parent key still uses hash lookup on the legacy path.
+create table composite_lookup_parent(k int, t time(3), seq int primary key, unique key lookup_key(k,t,seq));
+insert into composite_lookup_parent values(7,'01:02:03.123',1),(7,'01:02:03.123',2),(7,null,3),(null,'01:02:03.123',4),(8,'02:03:04.234',5);
+create table composite_lookup_child(id int, k int, t time(3), foreign key(k,t) references composite_lookup_parent(k,t));
+-- @regex("(?s)^(?!.*loop join).*hash join.*", true)
+explain phyplan insert into composite_lookup_child values(1,8,'02:03:04.234'),(2,7,'01:02:03.123'),(3,7,null),(4,null,'01:02:03.123') on duplicate key update id=values(id);
+insert into composite_lookup_child values(5,8,'02:03:04.234'),(6,7,'02:03:04.234') on duplicate key update id=values(id);
+select id,k,cast(t as char) as t_text from composite_lookup_child order by id;
 
 -- Parent actions ignore old mixed-width rows and still act on a matching same-width child.
 create table reverse_p(id time(0) primary key);

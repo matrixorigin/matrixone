@@ -3524,7 +3524,9 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 			return -1, moerr.NewInternalErrorf(builder.GetContext(), "parent table %d not found", fk.ForeignTbl)
 		}
 		newTableDef := CloneTableDefForPlan(parentTableDef, false)
-		joinConds := make([]*plan.Expr, 0)
+		joinConds := make([]*plan.Expr, 0, len(fk.Cols))
+		parentKeys := make([]*plan.Expr, 0, len(fk.Cols))
+		distinctKeys := make([]*plan.Expr, 0, len(fk.Cols))
 		var parentFilters []*plan.Expr
 		for _, col := range parentTableDef.Cols {
 			if fkIdx, ok := fkeyId2Idx[col.ColId]; ok {
@@ -3561,6 +3563,14 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 				if err != nil {
 					return -1, err
 				}
+				// Group the bound parent operand, including any coercion inserted by
+				// equality binding, so values equal in the join use one build row.
+				parentKey := condExpr.GetF().Args[1]
+				replaceCol(parentKey, 1, int32(rightPos), 0, int32(rightPos))
+				keyPos := int32(len(parentKeys))
+				parentKeys = append(parentKeys, parentKey)
+				distinctKeys = append(distinctKeys, GetColExpr(parentKey.Typ, -2, keyPos))
+				condExpr.GetF().Args[1] = GetColExpr(parentKey.Typ, 1, keyPos)
 				joinConds = append(joinConds, condExpr)
 			}
 		}
@@ -3589,23 +3599,31 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 			FilterList:  parentFilters,
 		}, bindCtx)
 
-		projectList := getProjectionByLastNode(builder, lastNodeId)
-		markPos := int32(len(projectList))
-		markType := plan.Type{Id: int32(types.T_bool)}
-		// A MARK join emits one existence flag per child row, even when
-		// several parent rows have the same referenced key.
-		lastNodeId = builder.appendNode(&plan.Node{
-			NodeType:          plan.Node_JOIN,
-			Children:          []int32{lastNodeId, rightId},
-			JoinType:          plan.Node_MARK,
-			MarkExistenceOnly: true,
-			OnList:            joinConds,
-			ProjectList:       append(projectList, GetColExpr(markType, -1, 0)),
-			SpillMem:          builder.joinSpillMem,
+		// A referenced index can admit repeated keys. Deduplicate the parent
+		// side before the LEFT join to preserve child cardinality while keeping
+		// nullable composite equality keys eligible for hashing.
+		rightId = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_AGG,
+			Children:    []int32{rightId},
+			GroupBy:     parentKeys,
+			ProjectList: distinctKeys,
+			SpillMem:    builder.aggSpillMem,
 		}, bindCtx)
 
-		valid, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue",
-			[]*Expr{GetColExpr(markType, 0, markPos)})
+		projectList := getProjectionByLastNode(builder, lastNodeId)
+		parentPos := int32(len(projectList))
+		parentType := distinctKeys[0].Typ
+		lastNodeId = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_JOIN,
+			Children:    []int32{lastNodeId, rightId},
+			JoinType:    plan.Node_LEFT,
+			OnList:      joinConds,
+			ProjectList: append(projectList, GetColExpr(parentType, 1, 0)),
+			SpillMem:    builder.joinSpillMem,
+		}, bindCtx)
+
+		valid, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull",
+			[]*Expr{GetColExpr(parentType, 0, parentPos)})
 		if err != nil {
 			return -1, err
 		}
