@@ -197,7 +197,6 @@ github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestIssue26640Cluste
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestIssue28012And28013AcceptedCommitDuringStandaloneShutdown	26760
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestIssue29492MultiCNCancellationCleanup	49090
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestIssue31303TaskNameInjectionCannotCrossTenant	63980
-github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestIssue34217MinusAllPreservesProjectionErrors	14650
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestProxyShutdownCancelsInFlightSQL	15000
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestSQLTaskReadinessObservationClosesRows	1
 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated	TestSQLTaskRunBarrierAcrossDropAndRecreate	62030

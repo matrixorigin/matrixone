@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package isolated
+package sqlintegration
 
 import (
 	"context"
@@ -31,26 +31,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func startMinusAllFilterFixture(t testing.TB) (*sql.DB, context.Context) {
+func runMinusAllFilterFixture(t testing.TB, fn func(*sql.DB, context.Context)) {
 	t.Helper()
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(1))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	db.SetMaxOpenConns(1)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	t.Cleanup(cancel)
-	_, err = db.ExecContext(ctx, "create database minus_all_filter")
-	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, "use minus_all_filter")
-	require.NoError(t, err)
-	return db, ctx
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		db.SetMaxOpenConns(1)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		_, err = db.ExecContext(ctx, "create database minus_all_filter")
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database minus_all_filter")
+		_, err = db.ExecContext(ctx, "use minus_all_filter")
+		require.NoError(t, err)
+		fn(db, ctx)
+	})
 }
 
 func minusAllFilterQueries(t testing.TB, db *sql.DB, ctx context.Context, n int) (target, control string) {
@@ -95,7 +93,12 @@ func readMinusAllFilterResult(t testing.TB, rows *sql.Rows) (map[minusAllFilterR
 }
 
 func TestIssue34217MinusAllIntegerFilter(t *testing.T) {
-	db, ctx := startMinusAllFilterFixture(t)
+	runMinusAllFilterFixture(t, func(db *sql.DB, ctx context.Context) {
+		runIssue34217MinusAllIntegerFilter(t, db, ctx)
+	})
+}
+
+func runIssue34217MinusAllIntegerFilter(t *testing.T, db *sql.DB, ctx context.Context) {
 	query := func(t *testing.T, statement string) (map[minusAllFilterRow]int, []string) {
 		t.Helper()
 		rows, err := db.QueryContext(ctx, statement)
@@ -210,7 +213,12 @@ func TestIssue34217MinusAllIntegerFilter(t *testing.T) {
 }
 
 func TestIssue34217MinusAllPreservesProjectionErrors(t *testing.T) {
-	db, ctx := startMinusAllFilterFixture(t)
+	runMinusAllFilterFixture(t, func(db *sql.DB, ctx context.Context) {
+		runIssue34217MinusAllPreservesProjectionErrors(t, db, ctx)
+	})
+}
+
+func runIssue34217MinusAllPreservesProjectionErrors(t *testing.T, db *sql.DB, ctx context.Context) {
 	for _, statement := range []string{
 		"create table projection_left(k int, c char(32), v int)",
 		"create table projection_right(k int, c char(32), v int)",
@@ -242,7 +250,12 @@ func TestIssue34217MinusAllPreservesProjectionErrors(t *testing.T) {
 }
 
 func BenchmarkMinusAllIntegerFilter(b *testing.B) {
-	db, ctx := startMinusAllFilterFixture(b)
+	runMinusAllFilterFixture(b, func(db *sql.DB, ctx context.Context) {
+		runMinusAllIntegerFilter(b, db, ctx)
+	})
+}
+
+func runMinusAllIntegerFilter(b *testing.B, db *sql.DB, ctx context.Context) {
 	for _, n := range []int{8192, 16384} {
 		target, _ := minusAllFilterQueries(b, db, ctx, n)
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
