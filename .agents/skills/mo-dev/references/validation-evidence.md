@@ -101,8 +101,9 @@ change fixture timeouts, topology or assertions through `testing.Short()`.
 Report mismatches and limit conclusions to the mode exercised.
 
 Match the **package and full test name**, including the requested subtest.
-If a name depends on row order, confirm the input from this run's table
-or output. A suffix like `#01` can select a different case after reordering.
+In registration order, Go normally assigns `#00`, `#01` to unnamed siblings
+and `x`, `x#01` to two siblings named `x`. Verify which input actually ran,
+especially when rows move, names collide or registration order varies.
 Neither `go test -list` nor a passing parent proves that the child ran.
 
 ```bash

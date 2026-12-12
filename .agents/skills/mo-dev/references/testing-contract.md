@@ -88,9 +88,11 @@ cannot preempt the timer under test. Verify the operation reached the
 intended phase and which timer fired. Allow extra time for the outer
 hang guard and fail if it fires.
 
-**Synchronization.** Imagine pausing the sender just after it signals.
-Could the receiver change the conditions before the operation reaches
-the state under test? Observe that state at its owner before proceeding.
+**Synchronization.** A worker can signal readiness and pause before the
+call. If the test frees capacity then, every request can succeed without
+ever encountering contention. When testing contention, confirm the worker
+reached the busy path at the resource owner before releasing capacity.
+
 Receiving bytes can precede a background fill releasing its slot.
 For eventual cleanup, wait for the owner's completion signal or, if
 unavailable, poll a specific condition with a deadline. A sleep cannot
@@ -128,10 +130,10 @@ alone cannot establish either claim.
 Logical scenarios must remain independently identifiable, but expensive setup
 does not have to be repeated:
 
-1. Before reporting a coverage gap or adding a test, check existing cases
-   by changed symbol, invariant, error and public surface. Assess coverage
-   across the suite. Extend a table or subtest when it shares the contract
-   and fixture. A different issue number alone adds no coverage.
+1. Judge a focused case against its own claim. Before reporting missing
+   coverage or adding a test, check neighboring cases by symbol, invariant,
+   error and public surface. Extend a table or subtest when it shares the
+   contract and fixture. A different issue number alone adds no coverage.
 2. Before starting a cluster, engine, account, catalog, file service, or large
    data fixture, search the owning package for an equivalent fixture/helper.
 3. Share setup only when topology, configuration, lifecycle generation, and
