@@ -272,6 +272,20 @@ check_platform() {
     esac
     # Test processes load the XCall SDK by name, so the primary's cgo/xcall
     # must lead the loader path, and its thirdparties must be on the rpath.
+    # On a macOS host with System Integrity Protection on (the default), DYLD_*
+    # is stripped when /bin/sh starts, so the fake go (a shell script) sees an
+    # empty DYLD_LIBRARY_PATH; the real go is not a script and keeps it. Only
+    # then, check the rpath alone. Hosts that pass DYLD_* through (Linux, macOS
+    # with SIP off, as on CI runners) still check the full loader path.
+    if [ "$platform" = darwin ] && [ "$(uname -s)" = Darwin ] &&
+       printf '%s\n' "$output" | grep -qx 'DYLD_LIBRARY_PATH='; then
+        case "$output" in
+            *"GO_TEST_ARGS:"*"-Wl,-rpath,$primary/thirdparties/install/lib"*"DYLD_LIBRARY_PATH="*)
+                printf 'ok   %-7s uses %s and the primary artifact rpath (DYLD_LIBRARY_PATH not visible under SIP)\n' \
+                    "$platform" "$artifact_name"
+                return ;;
+        esac
+    fi
     case "$output" in
         *"LIBRARY_PATH=$primary/cgo/xcall:$primary/thirdparties/install/lib"*"-Wl,-rpath,$primary/thirdparties/install/lib"*|\
         *"-Wl,-rpath,$primary/thirdparties/install/lib"*"LIBRARY_PATH=$primary/cgo/xcall:$primary/thirdparties/install/lib"*)
