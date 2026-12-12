@@ -42,6 +42,23 @@ create table c_not_null(id int primary key, pid time(3) not null, foreign key(pi
 insert into c_not_null select 1, cast('01:02:03' as time(3)) where false;
 select count(*) as child_count from c_not_null;
 
+-- Validate only the rows surviving the source query.
+create table composite_parent(k int, t time(0), primary key(k,t));
+insert into composite_parent values(7,'01:02:03');
+create table composite_child(id int primary key, k int, t time(3) default '01:02:03', foreign key(k,t) references composite_parent(k,t));
+create table fk_source_a(id int, k int);
+create table fk_source_b(id int, k int);
+insert into fk_source_a values(1,null),(2,7);
+insert into fk_source_b values(2,7);
+insert into composite_child(id,k) select id,k from fk_source_a except select id,k from fk_source_b;
+insert into composite_child(id,k) select id+10,k from fk_source_a intersect select id+10,k from fk_source_a where id=1;
+insert into composite_child(id,k) select a.id+20,a.k from fk_source_a a join fk_source_b b on a.id+1=b.id;
+insert into composite_child(id,k) select id+30,k from fk_source_b except select id+30,k from fk_source_b;
+insert into composite_child(id,k) select id+40,k from fk_source_a;
+update composite_child c join fk_source_b b on c.id=b.id set c.k=b.k;
+update composite_child c join fk_source_b b on c.id+1=b.id set c.k=b.k;
+select id,k,cast(t as char) as t_text from composite_child order by id;
+
 -- Adding an external foreign key also checks the rows already in the child table.
 create table existing_child(id int primary key, pid time(3));
 insert into existing_child values(1,'01:02:03');

@@ -2592,10 +2592,12 @@ func (builder *QueryBuilder) buildModernChildFkAssert(
 			return 0, 0, err
 		}
 	}
+	// Assert only on write candidates, including when no parent MARK join is needed.
 	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:   plan.Node_FILTER,
-		Children:   []int32{lastNodeID},
-		FilterList: assertConds,
+		NodeType:        plan.Node_FILTER,
+		Children:        []int32{lastNodeID},
+		FilterList:      assertConds,
+		FilterIsBarrier: true,
 	}, bindCtx)
 
 	newTag := builder.genNewBindTag()

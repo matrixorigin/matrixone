@@ -282,10 +282,12 @@ func (builder *QueryBuilder) appendUpdateChildForeignKeyAssertions(
 		}
 	}
 
+	// Assert after UPDATE has selected the target rows and built their new keys.
 	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:   plan.Node_FILTER,
-		Children:   []int32{lastNodeID},
-		FilterList: assertConds,
+		NodeType:        plan.Node_FILTER,
+		Children:        []int32{lastNodeID},
+		FilterList:      assertConds,
+		FilterIsBarrier: true,
 	}, bindCtx)
 
 	validatedTag := builder.genNewBindTag()
