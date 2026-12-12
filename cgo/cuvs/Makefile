@@ -61,7 +61,7 @@ LDFLAGS := -O3 -std=c++17 -Xcompiler "-Wall -Wextra -fPIC -fopenmp"
 # objects on the next make. Overbuilds vs. true compiler-tracked deps (.d
 # files), but doesn't need a prior compile to populate dep info and never
 # misses a header — touch a .hpp and the next `make` rebuilds.
-HEADERS := $(wildcard *.h *.hpp) ../membership.h
+HEADERS := $(wildcard *.h *.hpp) ../membership.h ../pbitmap.h
 
 # Source files
 C_SRCS := brute_force_c.cpp ivf_flat_c.cpp ivf_pq_c.cpp cagra_c.cpp kmeans_c.cpp adhoc_c.cpp distance_c.cpp blockscaled_matmul_c.cpp
@@ -70,6 +70,10 @@ TEST_SRCS := test/main_test.cu test/brute_force_test.cu test/ivf_flat_test.cu te
 
 # Object files
 OBJS := $(C_SRCS:.cpp=.o) $(CPP_SRCS:.cpp=.o)
+# The paged bitmap membership.h calls (cgo/pbitmap.c). libmo.so links it;
+# libmocuvs.so leaves it undefined; the standalone binaries here link this copy.
+MO_C_OBJS := obj/mo_c/pbitmap.o
+MO_C_CFLAGS := -std=c11 -O3 -fPIC
 TEST_OBJS := $(patsubst test/%.cu,obj/test/%.o,$(TEST_SRCS))
 
 .PHONY: all clean debug asan release test
@@ -89,6 +93,7 @@ release: all
 
 debug: override NVCC_FLAGS := $(filter-out -O%,$(NVCC_FLAGS)) -O0 -g -lineinfo
 debug: override LDFLAGS := $(filter-out -O%,$(LDFLAGS)) -O0 -g
+debug: override MO_C_CFLAGS := $(filter-out -O%,$(MO_C_CFLAGS)) -O0 -g
 debug: all
 
 # AddressSanitizer build of the host (CPU) side of every cuvs .cpp/.hpp.
@@ -109,6 +114,7 @@ debug: all
 #     ./cuvs.test -test.run TestIndexInfoComprehensive -test.count=50 -test.v
 asan: NVCC_FLAGS := $(filter-out -O3,$(NVCC_FLAGS)) -O1 -g -lineinfo -Xcompiler "-fsanitize=address -fno-omit-frame-pointer"
 asan: LDFLAGS    := $(filter-out -O3,$(LDFLAGS)) -g -Xcompiler "-fsanitize=address"
+asan: MO_C_CFLAGS := $(filter-out -O3,$(MO_C_CFLAGS)) -O1 -g -fsanitize=address -fno-omit-frame-pointer
 asan: all
 
 libmocuvs.so: $(OBJS)
@@ -123,6 +129,11 @@ obj/test/%.o: test/%.cu $(HEADERS)
 	@echo "NVCC $<"
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
 
+obj/mo_c/%.o: ../%.c ../%.h
+	@mkdir -p $(dir $@)
+	$(CC) $(MO_C_CFLAGS) -c $< -o $@
+
+test_cuvs_worker benchmark_cuvs benchmark_filter test_kmeans test_blockscaled_matmul uint8_quant_bug wiki1m_uint8_bug: $(MO_C_OBJS)
 
 test_cuvs_worker: $(TEST_OBJS) $(OBJS)
 	@echo "Linking $@"
