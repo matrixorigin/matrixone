@@ -16,5 +16,16 @@ with stats as (select o.grp, cast(sum((select count(*) from nested_agg_inner i w
 grp	total_matches
 1	3
 2	0
+select o.grp,
+sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp)) as total,
+(select count(*) from nested_agg_inner i where i.outer_id = o.grp) as per_group
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	total	per_group
+1	4	2
+2	1	1
+select o.grp from nested_agg_outer o group by o.grp
+having sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp)) > 1;
+grp
+1
 drop table nested_agg_inner;
 drop table nested_agg_outer;

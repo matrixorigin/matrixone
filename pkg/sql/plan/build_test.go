@@ -1822,6 +1822,10 @@ func TestOnlyFullGroupByPreservesCorrelatedAggregateNYI(t *testing.T) {
 		       (SELECT COUNT(nation.n_name) FROM nation2) AS c
 		FROM nation
 		GROUP BY n_name`,
+		`SELECT n.N_REGIONKEY
+		 FROM NATION n
+		 GROUP BY n.N_REGIONKEY
+		 HAVING SUM((SELECT SUM(n.N_REGIONKEY) FROM REGION r)) > 0`,
 		`
 		SELECT n_regionkey
 		FROM nation
@@ -5734,6 +5738,10 @@ func TestAggregateArgumentScalarSubqueryFlattened(t *testing.T) {
 		        AVG((SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY = n.N_NATIONKEY))
 		 FROM NATION n
 		 GROUP BY n.N_REGIONKEY`,
+		`SELECT n.N_REGIONKEY
+		 FROM NATION n
+		 GROUP BY n.N_REGIONKEY
+		 ORDER BY SUM((SELECT MAX(r.R_REGIONKEY) FROM REGION r WHERE r.R_REGIONKEY = n.N_REGIONKEY))`,
 		`WITH stats AS (
 		     SELECT n.N_REGIONKEY,
 		            SUM((SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY = n.N_NATIONKEY)) AS total_regions
