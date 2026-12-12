@@ -294,7 +294,9 @@ endif
 ifeq ($(MO_CL_CUDA),1)
 	include $(ROOT_DIR)/cgo/gpu-toolchain.mk
 	CUDA_CFLAGS := $(MO_GPU_CFLAGS)
-	CUDA_LDFLAGS := $(MO_GPU_LDFLAGS)
+	# -rpath-link resolves libmo.so's GPU dependencies (librmm, CUDA runtime) at
+	# link time when a package's #cgo LDFLAGS places -lmo before these flags.
+	CUDA_LDFLAGS := $(MO_GPU_LDFLAGS) $(foreach d,$(subst :, ,$(MO_GPU_RUNTIME_PATH)),-Wl,-rpath-link,$(d))
 	BUILD_TAGS += gpu
 endif
 
