@@ -551,6 +551,18 @@ func (c *protocolMemoryServerConn) ExecStmtContext(
 	return execStmtWithContext(ctx, c.ServerConn, stmt, resp)
 }
 
+func (c *protocolMemoryServerConn) cacheProfile() cacheProfile {
+	return serverConnCacheProfile(c.ServerConn)
+}
+
+func (c *protocolMemoryServerConn) cacheClosed() bool {
+	return serverConnCacheClosed(c.ServerConn)
+}
+
+func (c *protocolMemoryServerConn) checkout(ctx context.Context, connID uint32) ([]byte, error) {
+	return checkoutCachedConnection(ctx, c.ServerConn, connID)
+}
+
 func (c *protocolMemoryServerConn) waitCacheReuseReady(ctx context.Context) error {
 	return waitServerConnCacheReuseReady(ctx, c.ServerConn)
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/insert"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -77,11 +78,29 @@ func TestImportMemoryUnsupportedImportWritersKeepWholeStatementLegacy(t *testing
 	}
 }
 
+func TestImportMemorySkipsCSVSelect(t *testing.T) {
+	c, _ := memoryCSVProjection(t, "v", plan.Type{Id: int32(types.T_varchar), Width: 12})
+	c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT}}}
+	c.scopes[0].setRootOperator(&output.Output{})
+	require.True(t, c.hasBoundedImportSource())
+	for _, parallel := range []int{1, 2} {
+		c.ncpu = parallel
+		m := &compilerMemoryAdmission{failure: errors.New("unexpected import reservation")}
+		require.NoError(t, c.beginStatementImportMemory(t.Context(), m))
+		require.Zero(t, m.candidateCalls)
+		require.Zero(t, m.finalCalls)
+		require.Zero(t, m.tries)
+		require.Nil(t, c.importMemory)
+		require.Nil(t, c.proc.Base.ImportMemory)
+	}
+}
+
 func TestImportMemoryPlainInsertRemainsControlledOnlyWithBoundedSource(t *testing.T) {
 	table := &plan.TableDef{Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int64)}}, {Name: "payload", Typ: plan.Type{Id: int32(types.T_varchar), Width: 1024}}}, Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}}}
 	for _, source := range []bool{false, true} {
 		t.Run(fmt.Sprint(source), func(t *testing.T) {
 			c := memoryCompileFixture(t, 1)
+			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_INSERT}}}
 			if !source {
 				c.scopes = nil
 			}

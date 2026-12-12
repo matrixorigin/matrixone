@@ -608,6 +608,39 @@ func TestIndexHintUseEmptyDisablesRegularIndexChoice(t *testing.T) {
 	require.Empty(t, findFirstIndexScanName(plan))
 }
 
+func TestResultColumnOriginsSurviveCoveringIndex(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	addIndexHintChoiceTableForTest(mock)
+	const query = "select x.a as v from index_hint_t x "
+	base, err := runOneStmt(mock, t, query+"use index() where x.a=5")
+	require.NoError(t, err)
+	covered, err := runOneStmt(mock, t, query+"force index(idx_a) where x.a=5")
+	require.NoError(t, err)
+	require.Nil(t, findFirstIndexScanNode(base))
+	require.Equal(t, "idx_a", findFirstIndexScanName(covered))
+	for _, n := range reachableIndexOrderNodes(covered) {
+		if n.NodeType == planpb.Node_TABLE_SCAN {
+			require.True(t, n.IndexScanInfo.IsIndexScan)
+		}
+	}
+
+	want := base.GetQuery().ResultOrigins
+	require.Len(t, want, 1)
+	require.Equal(t, "index_hint_t", want[0].Table)
+	require.Equal(t, "x", want[0].Alias)
+	require.Equal(t, "a", want[0].Column)
+	require.True(t, want[0].MultipleKey)
+	data, err := DeepCopyPlan(covered).MarshalBinary()
+	require.NoError(t, err)
+	var restored Plan
+	require.NoError(t, restored.UnmarshalBinary(data))
+	require.Equal(t, want, restored.GetQuery().ResultOrigins)
+
+	computed, err := runOneStmt(mock, t, "select a+1 as a from index_hint_t")
+	require.NoError(t, err)
+	require.Empty(t, computed.GetQuery().ResultOrigins)
+}
+
 func TestIndexHintOrderScopeSelectsCoveringIndexWithoutFilter(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	addIndexHintChoiceTableForTest(mock)

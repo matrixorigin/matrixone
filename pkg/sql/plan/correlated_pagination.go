@@ -801,17 +801,15 @@ func (builder *QueryBuilder) prepareCorrelatedPagination(
 			if outerOnly {
 				return nil, -1, boundary.id, nil
 			}
-			if nonEq {
-				// The comparison stays visible through pull-up, so the
-				// existing non-equality aggregate owner will run.
+			if builder.scalarAggregateNeedsDomain(subID, false) {
+				// A positive LIMIT cannot discard the implicit group. Let
+				// the aggregate domain own all real matches, including OR.
 				node.Limit, node.Offset = nil, nil
 				return nil, -1, -1, nil
 			}
 		} else if nonEq && len(subCtx.aggregates) > 0 {
 			if limit, literal := getLiteralUint64(node.Limit); literal && limit > 0 {
-				// The non-equality owner aggregates a synthetic NULL row on
-				// no match; do not fall through without proving it safe.
-				return nil, -1, -1, moerr.NewNYI(builder.GetContext(), "non-equality scalar aggregate without safe NULL extension")
+				return nil, -1, -1, moerr.NewNYI(builder.GetContext(), "correlated aggregate with non-redundant or unsafe pagination")
 			}
 		}
 	}
@@ -936,6 +934,25 @@ func paginationExpressionSafeWithLiteralCasts(expr *plan.Expr, allowLiteralCasts
 			return false
 		}
 		switch item.F.Func.ObjName {
+		case "in", "not_in":
+			// Binding may leave a list of typed literals or fold it into a vector.
+			if len(item.F.Args) != 2 || !paginationExpressionSafeWithLiteralCasts(item.F.Args[0], allowLiteralCasts) {
+				return false
+			}
+			rhs := item.F.Args[1]
+			if rhs.GetVec() != nil {
+				return true
+			}
+			if rhs.GetList() == nil {
+				return false
+			}
+			for _, value := range rhs.GetList().List {
+				if value.GetLit() == nil && !(allowLiteralCasts && paginationIntegerLiteralCastSafe(value)) ||
+					!paginationExpressionSafeWithLiteralCasts(value, allowLiteralCasts) {
+					return false
+				}
+			}
+			return true
 		case moEnumCastIndexToValueFun:
 			return directScalarProjectionCorr(expr) != nil
 		case "cast":
@@ -1208,8 +1225,8 @@ func paginationAggregateMayChangeWhenRepeated(expr *plan.Expr) bool {
 	return exprMayChangeWhenRepeated(expr)
 }
 
-// Prove that pagination cannot remove the single implicit aggregate row and
-// that the existing aggregate owner can handle a synthetic unmatched row.
+// A positive LIMIT with zero OFFSET cannot remove the implicit aggregate
+// row. The aggregate domain, not pagination, owns empty input semantics.
 func (builder *QueryBuilder) paginationRedundantAggregateLimit(subID, boundaryID int32, ctx *BindContext) bool {
 	if subID != boundaryID || len(ctx.groups) != 0 || len(ctx.aggregates) != 1 || len(ctx.results) != 1 {
 		return false
@@ -1236,147 +1253,8 @@ func (builder *QueryBuilder) paginationRedundantAggregateLimit(subID, boundaryID
 	if col == nil || col.RelPos != agg.BindingTags[1] || col.ColPos != 0 {
 		return false
 	}
-	f := agg.AggList[0].GetF()
-	if f == nil || f.Func == nil || len(f.Args) == 0 || !paginationPreservableExpr(agg.AggList[0]) {
-		return false
-	}
-	fid, _ := function.DecodeOverloadID(f.Func.Obj & function.DistinctMask)
-	if f.Func.Obj < 0 && fid != function.COUNT && fid != function.SUM && fid != function.AVG {
-		return false
-	}
-	if len(f.Args) != 1 && (fid != function.COUNT || f.Func.Obj >= 0) {
-		return false
-	}
-	inputID := agg.Children[0]
-	input := builder.qry.Nodes[inputID]
-	if input.Limit != nil || input.Offset != nil || input.RankOption != nil ||
-		!builder.simplePaginationInput(inputID, inputID, true) {
-		return false
-	}
-	for input.NodeType == plan.Node_FILTER && len(input.Children) == 1 {
-		input = builder.qry.Nodes[input.Children[0]]
-	}
-	if input.NodeType != plan.Node_TABLE_SCAN || len(input.BindingTags) != 1 || input.TableDef == nil {
-		return false
-	}
-	if fid == function.STARCOUNT {
-		// The non-equality aggregate owner counts a real scan Row_ID instead
-		// of counting the synthetic NULL row produced by a LEFT JOIN.
-		lit := f.Args[0].GetLit()
-		marker := builder.findRowIDColRef(inputID)
-		return f.Func.ObjName == "starcount" && lit != nil && !lit.Isnull &&
-			marker != nil && types.T(marker.Typ.Id) == types.T_Rowid
-	}
-	if fid != function.MIN && fid != function.MAX && fid != function.SUM &&
-		fid != function.COUNT && fid != function.AVG {
-		return false
-	}
-	hasNull := false
-	for _, arg := range f.Args {
-		safe, alwaysNull := paginationAggregateArgOnNull(arg, input.BindingTags[0], len(input.TableDef.Cols))
-		if !safe {
-			return false
-		}
-		hasNull = hasNull || alwaysNull
-	}
-	return hasNull
-}
-
-// Aggregate arguments are evaluated even for a synthetic unmatched join row.
-// Prove both that evaluation is safe on that row and whether it yields NULL.
-// The generic function STRICT flag is insufficient for SQL AND/OR/COALESCE.
-func paginationAggregateArgOnNull(expr *plan.Expr, scanTag int32, scanCols int) (safe, alwaysNull bool) {
-	if expr == nil {
-		return false, false
-	}
-	if col := expr.GetCol(); col != nil {
-		valid := col.RelPos == scanTag && col.ColPos >= 0 && int(col.ColPos) < scanCols
-		return valid, valid
-	}
-	if lit := expr.GetLit(); lit != nil {
-		return true, lit.Isnull
-	}
-	if expr.GetP() != nil {
-		return true, false
-	}
-	f := expr.GetF()
-	if f == nil || f.Func == nil || f.Func.Obj < 0 {
-		return false, false
-	}
-	fid, overload := function.DecodeOverloadID(f.Func.Obj)
-	args := f.Args
-	switch fid {
-	case function.COALESCE:
-		if len(args) == 0 {
-			return false, false
-		}
-		allNull := true
-		for _, arg := range args {
-			safe, alwaysNull := paginationAggregateArgOnNull(arg, scanTag, scanCols)
-			if !safe {
-				return false, false
-			}
-			allNull = allNull && alwaysNull
-		}
-		return true, allNull
-	case function.ISNULL:
-		if len(args) != 1 {
-			return false, false
-		}
-		safe, _ := paginationAggregateArgOnNull(args[0], scanTag, scanCols)
-		return safe, false
-	case function.CASE:
-		if len(args) < 3 || len(args)%2 == 0 {
-			return false, false
-		}
-		allNull := true
-		for i, arg := range args {
-			safe, alwaysNull := paginationAggregateArgOnNull(arg, scanTag, scanCols)
-			if !safe {
-				return false, false
-			}
-			if i%2 == 1 || i == len(args)-1 {
-				allNull = allNull && alwaysNull
-			}
-		}
-		return true, allNull
-	case function.ABS:
-		if overload < 0 || overload > 5 || len(args) != 1 || args[0] == nil ||
-			!paginationNumericType(types.T(expr.Typ.Id)) || !paginationNumericType(types.T(args[0].Typ.Id)) {
-			return false, false
-		}
-	case function.CAST:
-		if len(args) != 2 || args[1] == nil || args[1].GetT() == nil {
-			return false, false
-		}
-		safe, alwaysNull := paginationAggregateArgOnNull(args[0], scanTag, scanCols)
-		if !safe || alwaysNull {
-			return safe, alwaysNull
-		}
-		return paginationCastConversionSafe(expr), false
-	case function.PLUS, function.MINUS, function.MULTI, function.DIV, function.INTEGER_DIV, function.MOD:
-		if overload != 0 || len(args) != 2 || !paginationNumericType(types.T(expr.Typ.Id)) ||
-			args[0] == nil || !paginationNumericType(types.T(args[0].Typ.Id)) ||
-			args[1] == nil || !paginationNumericType(types.T(args[1].Typ.Id)) {
-			return false, false
-		}
-	default:
-		return false, false
-	}
-	hasNull := false
-	for _, arg := range args {
-		safe, alwaysNull := paginationAggregateArgOnNull(arg, scanTag, scanCols)
-		if !safe {
-			return false, false
-		}
-		hasNull = hasNull || alwaysNull
-	}
-	// A call with no guaranteed NULL argument could still fail when evaluated.
-	return hasNull, hasNull
-}
-
-func paginationNumericType(typ types.T) bool {
-	return typ.IsInteger() || typ.IsFloat() || typ.IsDecimal()
+	input := agg.Children[0]
+	return aggregateDomainSafe(agg.AggList[0]) && builder.simplePaginationInput(input, input, true)
 }
 
 // The post-join rewrite moves a root pagination boundary across only simple,
@@ -1643,7 +1521,7 @@ func (builder *QueryBuilder) rewriteScalarPaginationExtremum(
 	if !nullsLast && !scan.TableDef.Cols[col.ColPos].Typ.NotNullable {
 		return false, nil
 	}
-	if !builder.paginationExtremumOuterSafe(outerID, outerCtx, postJoin) {
+	if !builder.simpleAggregateOuterScan(outerID, outerCtx, postJoin) {
 		return false, nil
 	}
 	name := "min"
@@ -1673,11 +1551,9 @@ func (builder *QueryBuilder) rewriteScalarPaginationExtremum(
 	return true, nil
 }
 
-// The non-equality aggregate owner groups every original outer binding column.
-// Restrict it to one unchanged scan with a physical occurrence ID and cheap
-// integer columns. Also prove outer filters total before the equality owner can
-// copy a point-lookup domain into the inner aggregate input.
-func (builder *QueryBuilder) paginationExtremumOuterSafe(nodeID int32, ctx *BindContext, postJoin bool) bool {
+// Copy only a direct scan with repeatable filters. For the top-one
+// extremum rewrite, also require the narrow post-join input it replaces.
+func (builder *QueryBuilder) simpleAggregateOuterScan(nodeID int32, ctx *BindContext, postJoin bool) bool {
 	if len(ctx.bindings) != 1 {
 		return false
 	}

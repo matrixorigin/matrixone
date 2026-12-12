@@ -126,31 +126,6 @@ func TestPaginationPreservableBoundsAndExpressions(t *testing.T) {
 	require.True(t, paginationPreservableExpr(castParam))
 }
 
-func TestPaginationAggregateArgNestedCasts(t *testing.T) {
-	inputType := plan.Type{Id: int32(types.T_int64)}
-	for _, tc := range []struct {
-		name       string
-		input      *plan.Expr
-		alwaysNull bool
-	}{
-		{"scan column", GetColExpr(inputType, 7, 0), true},
-		{"literal", makePlan2Int64ConstExprWithType(1), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			expr := tc.input
-			for range 64 {
-				expr = &plan.Expr{Typ: inputType, Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(int32(function.CAST), 0), ObjName: "cast"},
-					Args: []*plan.Expr{expr, {Typ: inputType, Expr: &plan.Expr_T{T: &plan.TargetType{}}}},
-				}}}
-			}
-			safe, alwaysNull := paginationAggregateArgOnNull(expr, 7, 1)
-			require.True(t, safe)
-			require.Equal(t, tc.alwaysNull, alwaysNull)
-		})
-	}
-}
-
 func TestContainsCorrelatedNonEqComparison(t *testing.T) {
 	col := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)
 	corr := &plan.Expr{Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{Depth: 1}}}
@@ -386,7 +361,6 @@ func TestCorrelatedPaginationRejectsUnsafeShapes(t *testing.T) {
 		{"erroring group key", `select (select count(*) from tpch.region r where r.r_regionkey=n.n_regionkey group by cast(r.r_name as signed) limit 1) from tpch.nation n`},
 		{"erroring join condition", `select (select r.r_regionkey from tpch.region r join tpch.nation i on cast(i.n_name as signed)=r.r_regionkey where r.r_regionkey=n.n_regionkey order by r.r_regionkey limit 1) from tpch.nation n`},
 		{"outer projection across aggregate", `select (select n.n_nationkey from tpch.region r where r.r_regionkey=n.n_regionkey having count(*)>=0 limit 1) from tpch.nation n`},
-		{"aggregate with disjunction", `select (select count(*) from tpch.region r where r.r_regionkey=n.n_regionkey or r.r_regionkey=n.n_nationkey limit 1) from tpch.nation n`},
 		{"narrowing cast", `select (select cast(r.r_regionkey as tinyint) from tpch.region r where r.r_regionkey=n.n_regionkey order by r.r_regionkey limit 1) from tpch.nation n`},
 		{"empty with dynamic offset", `select (select n.n_nationkey limit 0 offset @pagination_offset) from tpch.nation n`},
 		{"aggregate can overflow before join", `select n.n_nationkey, (select coalesce(sum(r.r_regionkey), 0) from tpch.region r where r.r_regionkey=n.n_regionkey limit 1) from tpch.nation n`},

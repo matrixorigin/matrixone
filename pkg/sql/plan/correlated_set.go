@@ -211,7 +211,7 @@ func correlatedExistenceScan(node *plan.Node) bool {
 // Moving a predicate between the containing row and an existence result
 // can change when the inner input runs. Require total, repeatable expressions
 // and exclude operators that can observe or change that evaluation boundary.
-func (builder *QueryBuilder) totalExistenceInput(id int32) bool {
+func (builder *QueryBuilder) totalExistenceInput(id int32, witnesses bool) bool {
 	node := builder.qry.Nodes[id]
 	if node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
 		len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || node.NotCacheable ||
@@ -224,7 +224,11 @@ func (builder *QueryBuilder) totalExistenceInput(id int32) bool {
 			return false
 		}
 	case plan.Node_JOIN:
-		if node.JoinType != plan.Node_MARK {
+		if node.JoinType != plan.Node_MARK && !(witnesses && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_SEMI)) {
+			return false
+		}
+	case plan.Node_UNION, plan.Node_UNION_ALL:
+		if !witnesses {
 			return false
 		}
 	case plan.Node_FILTER, plan.Node_PROJECT:
@@ -239,7 +243,7 @@ func (builder *QueryBuilder) totalExistenceInput(id int32) bool {
 		}
 	}
 	for _, child := range node.Children {
-		if !builder.totalExistenceInput(child) {
+		if !builder.totalExistenceInput(child, witnesses) {
 			return false
 		}
 	}
@@ -258,8 +262,8 @@ func (builder *QueryBuilder) liftIndependentExistenceMarks(
 	id := right
 	for builder.qry.Nodes[id].NodeType != plan.Node_TABLE_SCAN {
 		node := builder.qry.Nodes[id]
-		_, rowImageFilter := builder.dmlRowFilters[id]
-		if len(node.OriginViews) != 0 || node.DirectView != "" || rowImageFilter {
+		_, rowBoundFilter := builder.rowBoundFilters[id]
+		if len(node.OriginViews) != 0 || node.DirectView != "" || rowBoundFilter {
 			return left, right, gates, predicates, false
 		}
 		switch node.NodeType {
@@ -290,7 +294,7 @@ func (builder *QueryBuilder) liftIndependentExistenceMarks(
 			}
 			filters = append(filters, node)
 		case plan.Node_JOIN:
-			if node.IsRightJoin || len(node.Children) != 2 || len(node.BindingTags) != 1 ||
+			if node.JoinType != plan.Node_MARK || node.IsRightJoin || len(node.Children) != 2 || len(node.BindingTags) != 1 ||
 				len(node.ProjectList) != 0 || len(node.FilterList) != 0 {
 				return left, right, gates, predicates, false
 			}
@@ -804,6 +808,9 @@ func sameCorrelatedSetFilters(filters [][]*Expr) bool {
 			if !hasCorrCol(filter) {
 				continue
 			}
+			if !allCorrColsAtDepthOne(filter) {
+				return false
+			}
 			key, ok := normalizeCorrelatedSetFilter(filter, func(col *plan.ColRef) bool {
 				col.RelPos, col.ColPos, col.Name, col.TblName, col.DbName = 0, ordinal, "", "", ""
 				ordinal++
@@ -831,7 +838,7 @@ func sameCorrelatedSetFilters(filters [][]*Expr) bool {
 }
 
 func normalizeCorrelatedSetFilter(expr *Expr, mapColumn func(*plan.ColRef) bool) (*Expr, bool) {
-	if !correlatedSetEquality(expr) {
+	if !correlatedKeyEquality(expr) {
 		return nil, false
 	}
 	copy := DeepCopyExpr(expr)

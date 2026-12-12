@@ -2476,3 +2476,34 @@ func TestExtractEnumDomainFromMoColumns(t *testing.T) {
 		require.Equal(t, payload, cols[0].Typ.Enumvalues)
 	}
 }
+
+func TestResultColumnOrigins(t *testing.T) {
+	q := &plan2.Query{ResultOrigins: []plan2.ResultColumnOrigin{
+		{Table: "items", Alias: "a", Column: "e", TypeId: int32(types.T_enum), EnumCollation: types.EnumCollationUTF8Bin},
+		{Table: "items", Alias: "a", Column: "n", TypeId: int32(types.T_uint32), MultipleKey: true},
+		{Table: "items", Alias: "a", Column: "b", TypeId: int32(types.T_varbinary)},
+		{},
+	}}
+	for i, tc := range []struct {
+		name  string
+		typ   defines.MysqlType
+		flags uint32
+	}{
+		{"e", defines.MYSQL_TYPE_STRING, defines.ENUM_FLAG | defines.BINARY_FLAG},
+		{"n", defines.MYSQL_TYPE_LONG, defines.UNSIGNED_FLAG | defines.MULTIPLE_KEY_FLAG},
+		{"b", defines.MYSQL_TYPE_VAR_STRING, defines.BINARY_FLAG},
+	} {
+		col := &plan2.ColDef{Name: "alias", Typ: plan2.Type{Id: q.ResultOrigins[i].TypeId}}
+		c, err := resultMysqlColumn(t.Context(), col, q, i)
+		require.NoError(t, err)
+		require.Equal(t, "a", c.Table())
+		require.Equal(t, "items", c.OrgTable())
+		require.Equal(t, tc.name, c.OrgName())
+		require.Equal(t, tc.typ, c.ColumnType())
+		require.Equal(t, uint16(tc.flags), c.Flag())
+	}
+	c, err := resultMysqlColumn(t.Context(), &plan2.ColDef{Name: "n", Typ: plan2.Type{Id: int32(types.T_uint32)}}, q, 3)
+	require.NoError(t, err)
+	require.Empty(t, c.OrgTable())
+	require.Zero(t, c.Flag()&uint16(defines.MULTIPLE_KEY_FLAG))
+}

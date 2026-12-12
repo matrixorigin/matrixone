@@ -79,3 +79,22 @@ func (s *deadlineRearmingServerConn) ExecStmtContext(
 ) (bool, error) {
 	return s.ExecStmt(stmt, resp)
 }
+
+func (s *deadlineRearmingServerConn) cacheProfile() cacheProfile {
+	return serverConnCacheProfile(s.ServerConn)
+}
+
+func (s *deadlineRearmingServerConn) cacheClosed() bool {
+	return serverConnCacheClosed(s.ServerConn)
+}
+
+func (s *deadlineRearmingServerConn) checkout(ctx context.Context, connID uint32) ([]byte, error) {
+	payload, err := checkoutCachedConnection(ctx, s.ServerConn, connID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.raw.SetReadDeadline(time.Now().Add(time.Hour)); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}

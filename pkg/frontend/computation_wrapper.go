@@ -221,10 +221,10 @@ func (cwft *TxnComputationWrapper) GetProcess() *process.Process {
 	return cwft.proc
 }
 
-func columnsToMysqlColumns(ctx context.Context, cols []*plan2.ColDef) ([]interface{}, error) {
+func columnsToMysqlColumns(ctx context.Context, cols []*plan2.ColDef, query *plan.Query) ([]interface{}, error) {
 	columns := make([]interface{}, len(cols))
 	for i, col := range cols {
-		c, err := colDef2MysqlColumn(ctx, col)
+		c, err := resultMysqlColumn(ctx, col, query, i)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +235,7 @@ func columnsToMysqlColumns(ctx context.Context, cols []*plan2.ColDef) ([]interfa
 
 func (cwft *TxnComputationWrapper) getColumnsWithResultColumns(ctx context.Context) ([]interface{}, []*plan2.ColDef, error) {
 	cols := plan2.GetResultColumnsFromPlan(cwft.plan)
-	columns, err := columnsToMysqlColumns(ctx, cols)
+	columns, err := columnsToMysqlColumns(ctx, cols, cwft.plan.GetQuery())
 	return columns, cols, err
 }
 
@@ -267,7 +267,7 @@ func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{
 			}
 		}
 	}
-	return columnsToMysqlColumns(ctx, cols)
+	return columnsToMysqlColumns(ctx, cols, cwft.plan.GetQuery())
 }
 
 func (cwft *TxnComputationWrapper) GetServerStatus() uint16 {
@@ -950,7 +950,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns)
+		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, newPreparePlan.GetPlan().GetQuery())
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}

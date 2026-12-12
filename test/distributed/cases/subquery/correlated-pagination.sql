@@ -36,7 +36,7 @@ select p.seq,(select count(*) from outer_only_child c where c.value<p.seq limit 
 select p.seq,(select count(*) from outer_only_child c where c.value=p.seq and c.value<=p.seq limit 1) as mixed_count from outer_only_parent p order by p.seq;
 select p.seq,(select count(*) from outer_only_child c where c.value<p.seq and cast(c.text_value as signed)>=0 limit 1) as filtered_count from outer_only_parent p order by p.seq;
 select p.seq,(select count(*) from outer_only_child c where c.value<p.seq or c.seq=p.seq limit 1) as disjunction_count from outer_only_parent p order by p.seq;
-select (select count(*) from outer_only_child c where c.value=p.seq or c.value>1 limit 1) from outer_only_parent p;
+select (select count(*) from outer_only_child c where c.value=p.seq or c.value>1 limit 1) from outer_only_parent p order by p.seq;
 create table aggregate_distinct(k int, value int);
 insert into aggregate_distinct values (1,3),(2,3),(3,null),(4,5);
 select p.seq,(select count(distinct c.value) from aggregate_distinct c where c.k>p.seq limit 1) as distinct_count from outer_only_parent p order by p.seq;
@@ -55,7 +55,7 @@ select p.seq,(select count(distinct c.value,c.k) from aggregate_distinct c where
 select p.seq,(select count(distinct c.value,coalesce(c.k,9)) from aggregate_distinct c where c.k>p.seq limit 1) as coalesced_tuple from outer_only_parent p order by p.seq;
 select p.seq,(select count(distinct ifnull(c.value,9),c.k) from aggregate_distinct c where c.k>p.seq limit 1) as ifnull_tuple from outer_only_parent p order by p.seq;
 select p.seq,(select count(coalesce(c.value,null)) from aggregate_distinct c where c.k>p.seq limit 1) as nullable_count from outer_only_parent p order by p.seq;
-select (select count(distinct coalesce(c.value,9)) from aggregate_distinct c where c.k>p.seq limit 1) from outer_only_parent p;
+select (select count(distinct coalesce(c.value,9)) from aggregate_distinct c where c.k>p.seq limit 1) from outer_only_parent p order by p.seq;
 select (select count(distinct c.value) from aggregate_distinct c where c.k=p.seq limit 1) from outer_only_parent p;
 create table outer_range_overflow(k int, value bigint);
 insert into outer_range_overflow values (1,-9223372036854775808);
@@ -69,7 +69,7 @@ select (select count(distinct c.k,cast(coalesce(abs(c.value),9) as signed)) from
 select p.seq,(select count(*) from outer_only_child c where p.seq>0 limit 1 offset 1) from outer_only_parent p order by p.seq;
 select p.seq,(select count(*) from outer_only_child c where c.value<=p.seq limit 1 offset 1) from outer_only_parent p order by p.seq;
 select p.seq,(select count(*) from outer_only_child c where p.seq=1 limit 1 offset 1) as equal_offset from outer_only_parent p order by p.seq;
--- Non-strict aggregates need separate semantics for unmatched rows.
+-- No matching input means zero rows for COUNT, even with non-strict arguments.
 select (select count(coalesce(abs(c.value),9)) from outer_only_child c where p.seq>100 limit 1) from outer_only_parent p;
 select (select count(coalesce(c.value,9)) from outer_only_child c where p.seq>100 limit 1) from outer_only_parent p;
 insert into outer_only_child values (3,-2147483648,'-2147483648');
