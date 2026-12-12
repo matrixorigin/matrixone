@@ -172,13 +172,17 @@ func (c *lazyPrivateTableCache) insertAutoValues(ctx context.Context, tableID ui
 	defer cache.release()
 	return cache.insertAutoValues(ctx, tableID, vecs, rows, estimate)
 }
-func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64, col string) (uint64, error) {
+func (c *lazyPrivateTableCache) acquireBuiltCache() incrTableCache {
 	c.mu.Lock()
 	cache := c.mu.cache
 	if cache != nil {
 		cache.acquire()
 	}
 	c.mu.Unlock()
+	return cache
+}
+func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64, col string) (uint64, error) {
+	cache := c.acquireBuiltCache()
 	if cache == nil {
 		return nextColumnValue(c.cols, col), nil
 	}
@@ -194,9 +198,11 @@ func (c *lazyPrivateTableCache) getLastAllocateTS(ctx context.Context, colName s
 	return cache.getLastAllocateTS(ctx, colName)
 }
 func (c *lazyPrivateTableCache) adjust(ctx context.Context, cols []AutoColumn) error {
-	cache, err := c.load(ctx)
-	if err != nil {
-		return err
+	cache := c.acquireBuiltCache()
+	if cache == nil {
+		// GetColumns already read the reset offset in this transaction.
+		// Building the old table's cache would reserve an unused block.
+		return nil
 	}
 	defer cache.release()
 	return cache.adjust(ctx, cols)

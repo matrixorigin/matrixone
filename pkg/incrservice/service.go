@@ -199,8 +199,8 @@ func (s *service) Reset(
 		for idx := range cols {
 			cols[idx].Offset = 0
 		}
-	} else if c := s.getTableCache(oldTableID); c != nil {
-		// reuse ids in cache
+	} else if c := s.acquireResetCache(oldTableID, string(txnOp.Txn().ID)); c != nil {
+		defer c.release()
 		if err := c.adjust(ctx, cols); err != nil {
 			return err
 		}
@@ -213,6 +213,22 @@ func (s *service) Reset(
 		cols[idx].TableID = newTableID
 	}
 	return s.Create(ctx, newTableID, cols, txnOp)
+}
+
+// A DELETE rewritten to TRUNCATE carries the transaction's next value to
+// the replacement table. An ALTER in this transaction supersedes the public
+// range even before its first INSERT.
+func (s *service) acquireResetCache(tableID uint64, txnID string) incrTableCache {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.mu.private[privateResetKey{txnID: txnID, tableID: tableID}]
+	if c == nil {
+		c = s.mu.tables[tableID]
+	}
+	if c != nil {
+		c.acquire()
+	}
+	return c
 }
 
 func (s *service) Delete(
@@ -1099,10 +1115,11 @@ func (s *service) handleDeletesLocked(txnMeta txn.TxnMeta) {
 
 	if txnMeta.Status == txn.TxnStatus_Committed {
 		for _, ctx := range tables {
+			// A prior ALTER callback may already have retired the old range.
+			s.mu.destroyed[ctx.tableID] = ctx
 			if tc, ok := s.mu.tables[ctx.tableID]; ok {
 				tc.retire()
 				delete(s.mu.tables, ctx.tableID)
-				s.mu.destroyed[ctx.tableID] = ctx
 				s.logger.Info(
 					"incrservice.cache.deleted",
 					zap.Uint64("table-id", ctx.tableID),

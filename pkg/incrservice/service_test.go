@@ -2258,3 +2258,49 @@ func TestReviewCreatorResetEpoch(t *testing.T) {
 		require.Equal(t, uint64(501), reviewInsertID[int64](t, ctx, s, nil, 1, types.T_int64))
 	})
 }
+
+func TestResetAfterTransactionalAlter(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, tt := range []struct {
+			name         string
+			insert, keep bool
+			want         uint64
+		}{
+			{"delete after alter", false, true, 500},
+			{"delete after private allocation", true, true, 501},
+			{"explicit truncate", true, false, 1},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore()
+				s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+				defer s.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				require.Equal(t, uint64(1), reviewInsertID[int64](t, ctx, s, nil, 0, types.T_int64))
+				op, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer op.Rollback(ctx)
+				require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName, 499, op))
+				if tt.insert {
+					require.Equal(t, uint64(500), reviewInsertID[int64](t, ctx, s, op, 1, types.T_int64))
+				}
+				require.NoError(t, s.Reset(ctx, 0, 1, tt.keep, op))
+				if !tt.insert {
+					cols, err := store.GetColumns(ctx, 0, op)
+					require.NoError(t, err)
+					require.Equal(t, uint64(499), cols[0].Offset)
+				}
+				require.NoError(t, op.Commit(ctx))
+				mp := mpool.MustNewZero()
+				v := vector.NewVec(types.T_int64.ToType())
+				defer v.Free(mp)
+				require.NoError(t, vector.AppendFixed[int64](v, 0, true, mp))
+				id, err := s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{v}, 1, 0)
+				require.NoError(t, err)
+				require.Equal(t, tt.want, id)
+			})
+		}
+	})
+}

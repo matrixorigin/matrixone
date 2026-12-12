@@ -698,3 +698,25 @@ k
 700
 800
 drop table alter_ai;
+drop table if exists alter_ai_delete;
+create table alter_ai_delete (id int auto_increment primary key);
+insert into alter_ai_delete values (null);
+begin;
+alter table alter_ai_delete auto_increment = 500;
+delete from alter_ai_delete;
+commit;
+insert into alter_ai_delete values (null);
+select id from alter_ai_delete;
+id
+500
+delete from alter_ai_delete;
+insert into alter_ai_delete values (null);
+select id from alter_ai_delete;
+id
+501
+truncate table alter_ai_delete;
+insert into alter_ai_delete values (null);
+select id from alter_ai_delete;
+id
+1
+drop table alter_ai_delete;
