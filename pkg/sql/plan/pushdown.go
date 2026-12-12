@@ -1434,13 +1434,86 @@ func collectPositiveExistenceMarkTags(expr *plan.Expr, tags *[]int32) bool {
 	return true
 }
 
+// Before remapAllColRefs, aggregate result len(GroupBy)+i is still identified
+// by (aggregateTag, i). Track these global references through the unary path
+// from EXISTS to its first aggregate. A nil demand means keep every output.
+type existenceDemand struct {
+	owner     *BindContext
+	refs      map[[2]int32]bool
+	discarded [][2]int32
+}
+
+func (d *existenceDemand) volatile(node *plan.Node) (bool, *existenceDemand) {
+	if d == nil || len(node.Children) != 1 || len(node.SourceStep) != 0 ||
+		node.RankOption != nil || node.ExtraOptions != "" || node.SampleFunc != nil {
+		return nodeHasExecutionExpr(node, ContainsVolatileFunction), nil
+	}
+
+	local := *node
+	var outputs []*plan.Expr
+	var tag int32
+	switch {
+	case node.NodeType == plan.Node_PROJECT && len(node.BindingTags) == 1:
+		outputs, tag = node.ProjectList, node.BindingTags[0]
+		local.ProjectList = nil
+	case node.NodeType == plan.Node_AGG && len(node.BindingTags) == 2:
+		outputs, tag = node.AggList, node.BindingTags[1]
+		local.AggList = nil
+	case node.NodeType == plan.Node_FILTER || node.NodeType == plan.Node_SORT:
+	default:
+		// DISTINCT and other opaque consumers may need the complete row.
+		return nodeHasExecutionExpr(node, ContainsVolatileFunction), nil
+	}
+
+	// Local expressions (including HAVING, sort keys and page bounds) can
+	// demand outputs even when the parent discards the entire SELECT list.
+	observe := func(expr *plan.Expr) bool {
+		if ContainsVolatileFunction(expr) {
+			return true
+		}
+		_ = plan.VisitExprTree(expr, func(e *plan.Expr) error {
+			if col := e.GetCol(); col != nil {
+				d.refs[[2]int32{col.RelPos, col.ColPos}] = true
+			}
+			return nil
+		})
+		return false
+	}
+	if nodeHasExecutionExpr(&local, observe) {
+		return true, nil
+	}
+	for i, expr := range outputs {
+		ref := [2]int32{tag, int32(i)}
+		if !d.refs[ref] {
+			if node.NodeType == plan.Node_AGG {
+				d.discarded = append(d.discarded, ref)
+			}
+			continue
+		}
+		if observe(expr) {
+			return true, nil
+		}
+	}
+	if node.NodeType == plan.Node_AGG {
+		return false, nil // Check all inputs below the aggregate.
+	}
+	return false, d
+}
+
 // For aggregate pull-up under EXISTS or NOT EXISTS, only local CTE producers
 // contribute per-invocation volatility. The enclosing block owns publication
 // of its CTEs on the join path.
-func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32, existenceOwner *BindContext) bool {
+func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32, demand *existenceDemand) bool {
+	var uses map[int32]int
+	if demand != nil {
+		demand.refs = make(map[[2]int32]bool)
+		demand.discarded = nil
+		// This subquery has not yet been attached to a statement step.
+		uses = builder.nodeUseCounts(append([]int32{nodeID}, builder.qry.Steps...))
+	}
 	visited := make(map[int32]bool)
-	var visit func(int32) bool
-	visit = func(currentID int32) bool {
+	var visit func(int32, *existenceDemand) bool
+	visit = func(currentID int32, required *existenceDemand) bool {
 		if currentID < 0 || int(currentID) >= len(builder.qry.Nodes) || visited[currentID] {
 			return false
 		}
@@ -1449,19 +1522,15 @@ func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32, existence
 		if node == nil {
 			return false
 		}
-		if existenceOwner != nil && currentID == nodeID && node.NodeType == plan.Node_PROJECT {
-			// EXISTS discards the final output. DISTINCT and ORDER BY consume
-			// lower projections, and HAVING and page bounds have their own
-			// bound expressions. Keep those in the volatility scan.
-			root := *node
-			root.ProjectList = nil
-			node = &root
+		if uses[currentID] > 1 {
+			required = nil
 		}
-		if nodeHasExecutionExpr(node, ContainsVolatileFunction) {
+		volatile, childDemand := required.volatile(node)
+		if volatile {
 			return true
 		}
 		for _, childID := range node.Children {
-			if visit(childID) {
+			if visit(childID, childDemand) {
 				return true
 			}
 		}
@@ -1470,17 +1539,17 @@ func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32, existence
 				continue
 			}
 			producer := builder.qry.Steps[step]
-			if bound := builder.semanticCTESinks[producer]; existenceOwner != nil &&
-				bound != nil && !bound.ref.declaredIn(existenceOwner) {
+			if bound := builder.semanticCTESinks[producer]; demand != nil &&
+				bound != nil && !bound.ref.declaredIn(demand.owner) {
 				continue
 			}
-			if visit(producer) {
+			if visit(producer, nil) {
 				return true
 			}
 		}
 		return false
 	}
-	return visit(nodeID)
+	return visit(nodeID, demand)
 }
 
 func (builder *QueryBuilder) extractExistenceJoinKeys(markNode *plan.Node) ([]existenceJoinKey, bool) {

@@ -3524,6 +3524,7 @@ func TestCorrelatedExistsAggregateVolatility(t *testing.T) {
 		programs                           int
 	}{
 		{name: "having", source: table, having: "COUNT(*) = 1 AND NEXTVAL('s') = '1'", programs: 1},
+		{name: "aggregate in having", source: table, having: "MAX(NEXTVAL('s')) = '1'", programs: 1},
 		{name: "local CTE", with: `WITH r AS (
 			SELECT n_nationkey AS k, n_regionkey AS g FROM nation WHERE NEXTVAL('s') = '1') `,
 			source: "r i JOIN r j ON i.k = j.k", having: "COUNT(*) = 1", programs: 1},
@@ -3565,6 +3566,16 @@ func TestCorrelatedExistsAggregateEnclosingCTE(t *testing.T) {
 		{name: "constant projection", cte: volatile, project: "1", having: stableHaving},
 		{name: "unused UUID projection", cte: volatile, project: "UUID()", having: stableHaving},
 		{name: "unused sequence projection", cte: volatile, project: "NEXTVAL('s')", having: stableHaving},
+		{name: "unused UUID aggregate", cte: volatile, project: "MAX(UUID())", having: stableHaving},
+		{name: "unused sequence aggregate", cte: volatile, project: "MAX(NEXTVAL('s'))", having: stableHaving},
+		{name: "order by another aggregate", cte: volatile, project: "MAX(UUID()) AS m, COUNT(*) AS c",
+			having: stableHaving + " ORDER BY c LIMIT 1"},
+		{name: "aggregate having alias", cte: volatile, project: "MAX(UUID()) AS m",
+			having: stableHaving + " AND m IS NOT NULL", captureError: true},
+		{name: "aggregate order alias", cte: volatile, project: "COUNT(*) AS c, MAX(UUID()) AS m",
+			having: stableHaving + " ORDER BY m LIMIT 1", captureError: true},
+		{name: "distinct aggregate result", cte: volatile, project: "DISTINCT MAX(UUID())",
+			having: stableHaving, captureError: true},
 		{name: "observed UUID alias", cte: volatile, project: "UUID() AS v",
 			having: stableHaving + " AND v <> ''", captureError: true},
 		{name: "plain count", cte: fmt.Sprintf(counted, "n_name"), project: "1", having: effectfulHaving, programs: 1},
@@ -3592,6 +3603,11 @@ func TestCorrelatedExistsAggregateEnclosingCTE(t *testing.T) {
 				require.True(t, reachablePlanHasJoinType(q, plan.Node_MARK) || reachablePlanHasJoinType(q, plan.Node_SEMI))
 				var sourceSteps []int32
 				for _, node := range reachableFlattenSubqueryNodes(q) {
+					if node.NodeType == plan.Node_AGG {
+						for _, agg := range node.AggList {
+							require.False(t, ContainsVolatileFunction(agg), "unused aggregates must not execute")
+						}
+					}
 					if node.NodeType == plan.Node_SINK_SCAN {
 						require.Len(t, node.SourceStep, 1)
 						sourceSteps = append(sourceSteps, node.SourceStep[0])
@@ -3604,6 +3620,36 @@ func TestCorrelatedExistsAggregateEnclosingCTE(t *testing.T) {
 	}
 }
 
+func TestCorrelatedExistsAggregateDemandBoundaries(t *testing.T) {
+	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	random := makeVolatileJoinFilter(t, ctx, nil).GetF().Args[0]
+	maximum, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "max", []*plan.Expr{random})
+	require.NoError(t, err)
+	result := GetColExpr(maximum.Typ, 2, 0)
+	root := &plan.Node{NodeType: plan.Node_PROJECT, BindingTags: []int32{3},
+		Children: []int32{1}, ProjectList: []*plan.Expr{result}}
+	agg := &plan.Node{NodeType: plan.Node_AGG, BindingTags: []int32{1, 2}, Children: []int32{2},
+		GroupBy: []*plan.Expr{GetColExpr(random.Typ, 4, 0)}, AggList: []*plan.Expr{maximum}}
+	builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{root, agg, {NodeType: plan.Node_TABLE_SCAN}}}}
+	volatile := func() bool {
+		return builder.planSubtreeContainsVolatile(0, &existenceDemand{owner: &BindContext{}})
+	}
+	require.False(t, volatile())
+	require.True(t, builder.planSubtreeContainsVolatile(0, nil), "ordinary consumers keep the projection")
+	agg.FilterList = []*plan.Expr{result}
+	require.True(t, volatile(), "HAVING attached directly to AGG")
+	agg.FilterList = nil
+	root.Limit = result
+	require.True(t, volatile(), "page bound")
+	root.Limit, root.Offset = nil, result
+	require.True(t, volatile(), "offset")
+	root.Offset, root.RankOption = nil, &plan.RankOption{}
+	require.True(t, volatile(), "opaque ranking")
+	root.RankOption = nil
+	builder.qry.Steps = []int32{1}
+	require.True(t, volatile(), "aggregate shared by another step")
+}
+
 func TestCorrelatedExistsUnobservedGroups(t *testing.T) {
 	const grouped = `(SELECT MAX(i.n_nationkey) FROM nation i
 		WHERE i.n_nationkey < o.n_nationkey GROUP BY i.n_regionkey`
@@ -3613,6 +3659,7 @@ func TestCorrelatedExistsUnobservedGroups(t *testing.T) {
 	}{
 		{"exists", "EXISTS " + grouped + ")", false},
 		{"not exists", "NOT EXISTS " + grouped + ")", false},
+		{"not exists unused aggregate", "NOT EXISTS (SELECT MAX(UUID()) FROM nation i WHERE i.n_nationkey < o.n_nationkey GROUP BY i.n_regionkey)", false},
 		{"sorted positive limit", "EXISTS " + grouped + " ORDER BY MAX(i.n_nationkey) LIMIT 1)", false},
 		{"limit zero", "EXISTS " + grouped + " LIMIT 0)", false},
 		{"offset", "EXISTS " + grouped + " LIMIT 1 OFFSET 1)", true},

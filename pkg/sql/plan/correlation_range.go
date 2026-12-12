@@ -46,7 +46,7 @@ func (builder *QueryBuilder) existentialAggregateNeedsDependent(sub *plan.Subque
 		needsPagination bool
 	}
 	seen := make(map[path]bool)
-	var checkedVolatility, volatileSubquery bool
+	var crossesAggregate bool
 	var visit func(path) bool
 	visit = func(p path) bool {
 		if seen[p] {
@@ -87,16 +87,7 @@ func (builder *QueryBuilder) existentialAggregateNeedsDependent(sub *plan.Subque
 						p.boundary == groupedAggregate && !collectCorrelatedPaginationPartitionKeys(pred, nil) {
 						return true
 					}
-					// HAVING and other consumers above the aggregate can
-					// also be shared by pull-up. Scan this root once.
-					if !checkedVolatility {
-						owner := builder.ctxByNode[sub.NodeId].queryBlockOwner
-						volatileSubquery = builder.planSubtreeContainsVolatile(sub.NodeId, owner)
-						checkedVolatility = true
-					}
-					if volatileSubquery {
-						return true
-					}
+					crossesAggregate = true
 				}
 			}
 		default:
@@ -111,7 +102,35 @@ func (builder *QueryBuilder) existentialAggregateNeedsDependent(sub *plan.Subque
 		}
 		return false
 	}
-	return visit(path{id: sub.NodeId})
+	if visit(path{id: sub.NodeId}) {
+		return true
+	}
+	if !crossesAggregate {
+		return false
+	}
+
+	// Pull-up can share HAVING and other consumers above the aggregate.
+	// Inspect them once, after every crossing has passed the grouping checks.
+	owner := builder.ctxByNode[sub.NodeId].queryBlockOwner
+	if owner == nil {
+		return builder.planSubtreeContainsVolatile(sub.NodeId, nil)
+	}
+	demand := &existenceDemand{owner: owner}
+	if builder.planSubtreeContainsVolatile(sub.NodeId, demand) {
+		return true
+	}
+
+	// Only the join path relies on ordinary column pruning. Preserve the
+	// discarded slots until it can compact AggList and remap HAVING together.
+	if len(demand.discarded) > 0 {
+		if builder.discardedExistenceAggs == nil {
+			builder.discardedExistenceAggs = make(map[[2]int32]bool)
+		}
+		for _, ref := range demand.discarded {
+			builder.discardedExistenceAggs[ref] = true
+		}
+	}
+	return false
 }
 
 // For one-level candidates not claimed by the existing deep/dependent routing,

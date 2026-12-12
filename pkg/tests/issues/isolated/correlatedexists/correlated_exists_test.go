@@ -246,6 +246,7 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 			count, next                                int
 		}{
 			{name: "having", source: "volatile_inner i", having: "count(*) = 1 and nextval('%s') = '1'", count: 1, next: 3},
+			{name: "having_max", source: "volatile_inner i", having: "max(nextval('%s')) = '1'", count: 1, next: 3},
 			{name: "local_cte", with: cte, source: "r i join r j on i.k = j.k", having: "count(*) = 1", count: 1, next: 3},
 			{name: "values", source: "(values row(3, 1, nextval('%s'))) i(k, g, v)",
 				filter: "and i.v = '1'", having: "count(*) = 1", count: 1, next: 3},
@@ -278,6 +279,23 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 					check(t, volatile+outerQuery+"select "+project+grouped+")", 2)
 				}
 				check(t, "select nextval('unused_projection_seq')", 1)
+			})
+			t.Run("unused-aggregate", func(t *testing.T) {
+				execSQL(t, "create sequence unused_agg_seq increment 1 start with 1 no cycle")
+				check(t, volatile+outerQuery+"select max(uuid())"+grouped+")", 2)
+				check(t, volatile+outerQuery+"select max(nextval('unused_agg_seq'))"+grouped+")", 2)
+				check(t, volatile+"select count(*) from volatile_outer o where not exists ("+
+					"select max(nextval('unused_agg_seq'))"+grouped+")", 0)
+				check(t, volatile+outerQuery+"select max(nextval('unused_agg_seq')) as m, count(*) as c"+
+					grouped+" order by c limit 1)", 2)
+				check(t, "select nextval('unused_agg_seq')", 1)
+			})
+			t.Run("consumed-aggregate", func(t *testing.T) {
+				const query = volatile + outerQuery + "select max(uuid()) as m" + grouped
+				for _, suffix := range []string{" and m is not null", " order by m limit 1"} {
+					err := conn.QueryRowContext(ctx, query+suffix+")").Scan(new(int))
+					require.ErrorContains(t, err, "shared CTE capture across dependent invocations", suffix)
+				}
 			})
 			for _, tc := range []struct{ name, count string }{
 				{"plain", "count(g)"},
