@@ -160,6 +160,7 @@ func restoredViewCreationContext(ctx CompilerContext, database, name string) (Co
 		legacyCTEScope:       data.CTEScopeProtocol == nil,
 		lowerCaseTableNames:  lower,
 		powerNullOnNonFinite: data.PowerNullOnNonFinite,
+		radixMagnitude:       data.RadixMagnitude,
 	}, nil
 }
 
