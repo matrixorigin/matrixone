@@ -2273,6 +2273,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 	}
 
 	if lockForeignKeys {
+	lockFK:
 		for _, fk := range nonSelfFks {
 			parentObjRef, parentTableDef, err := builder.compCtx.ResolveById(fk.ForeignTbl, bindCtx.snapshot)
 			if err != nil {
@@ -2288,7 +2289,8 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			childExprs := make([]*plan.Expr, len(fk.Cols))
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
-				childTyp := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
+				declaredChildType := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
+				childTyp := declaredChildType
 				if pos >= 0 && int(pos) < len(inputTypes) {
 					childTyp = inputTypes[pos]
 				}
@@ -2305,6 +2307,11 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 				if parentCol == nil {
 					return 0, nil, moerr.NewInternalErrorf(builder.GetContext(),
 						"foreign-key parent column %s not found", referencedNames[i])
+				}
+				if !foreignKeyTimeTypesCanMatch(declaredChildType, parentCol.Typ) {
+					// No parent key can match. Keep row validation without
+					// casting or locking a key that cannot reference a parent.
+					continue lockFK
 				}
 				childExprs[i], err = makePlan2AssignmentCastExprForColumn(
 					builder.GetContext(), childExpr, parentCol.Typ, parentCol.Name)
@@ -2396,7 +2403,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 		}
 	}
 
-	if lockForeignKeys {
+	if len(foreignKeyLocks) > 0 {
 		rowProject := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
 		lockTag := builder.genNewBindTag()
 		lockProject := slices.Clone(rowProject)
@@ -2445,14 +2452,6 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 
 		parentTag := builder.genNewBindTag()
 		builder.addNameByColRef(parentTag, parentTableDef)
-		parentScanID := builder.appendNode(&plan.Node{
-			NodeType:     plan.Node_TABLE_SCAN,
-			TableDef:     parentTableDef,
-			ObjRef:       parentObjRef,
-			BindingTags:  []int32{parentTag},
-			ScanSnapshot: bindCtx.snapshot,
-		}, bindCtx)
-
 		parentColId2Pos := make(map[uint64]int, len(parentTableDef.Cols))
 		for i, col := range parentTableDef.Cols {
 			parentColId2Pos[col.ColId] = i
@@ -2460,15 +2459,18 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 
 		joinPreds := make([]*plan.Expr, 0, len(fk.Cols))
 		nullConds := make([]*plan.Expr, 0, len(fk.Cols))
+		canMatch := true
 		for k, childColId := range fk.Cols {
 			childPos := childColPos(id2name[childColId])
 			childColName := id2name[childColId]
-			childTyp := tableDef.Cols[tableDef.Name2ColIndex[childColName]].Typ
+			childDef := tableDef.Cols[tableDef.Name2ColIndex[childColName]]
+			childTyp := childDef.Typ
 			if childPos >= 0 && int(childPos) < len(selectNode.ProjectList) {
 				childTyp = selectNode.ProjectList[childPos].Typ
 			}
 			parentPos := parentColId2Pos[fk.ForeignCols[k]]
 			parentTyp := parentTableDef.Cols[parentPos].Typ
+			canMatch = canMatch && foreignKeyTimeTypesCanMatch(childDef.Typ, parentTyp)
 
 			childExpr := &plan.Expr{Typ: childTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(childPos)}}}
 			// Under statement IGNORE a NULL in this column never reaches the write:
@@ -2476,7 +2478,6 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			// check on that stored value and keep no NULL exemption for it.
 			childNullNeverStored := false
 			if coalesceFilledChildCols {
-				childDef := tableDef.Cols[tableDef.Name2ColIndex[childColName]]
 				if (childDef != nil && childDef.NotNull) ||
 					(childDef != nil && childDef.Default != nil && !childDef.Default.NullAbility) {
 					dflt, mode := implicitFilledChildDefaultExpr(builder.GetContext(), childTyp)
@@ -2499,12 +2500,14 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					}
 				}
 			}
-			parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
-			cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
-			if err != nil {
-				return 0, nil, err
+			if canMatch {
+				parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
+				cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
+				if err != nil {
+					return 0, nil, err
+				}
+				joinPreds = append(joinPreds, cond)
 			}
-			joinPreds = append(joinPreds, cond)
 			if childNullNeverStored {
 				// MATCH SIMPLE never applies: the column cannot store the NULL.
 				continue
@@ -2516,15 +2519,23 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			nullConds = append(nullConds, nullCond)
 		}
 
-		markNodeID, markExpr, err := builder.insertMarkJoin(lastNodeID, parentScanID, joinPreds, nil, false, bindCtx)
-		if err != nil {
-			return 0, nil, err
+		ok := makePlan2BoolConstExprWithType(false)
+		if canMatch {
+			parentScanID := builder.appendNode(&plan.Node{
+				NodeType:     plan.Node_TABLE_SCAN,
+				TableDef:     parentTableDef,
+				ObjRef:       parentObjRef,
+				BindingTags:  []int32{parentTag},
+				ScanSnapshot: bindCtx.snapshot,
+			}, bindCtx)
+			lastNodeID, ok, err = builder.insertMarkJoin(lastNodeID, parentScanID, joinPreds, nil, false, bindCtx)
+			if err != nil {
+				return 0, nil, err
+			}
 		}
-		lastNodeID = markNodeID
 
 		// Row is valid when the parent exists (MARK marker is TRUE) or any FK column is
 		// NULL (constraint not enforced under MATCH SIMPLE).
-		ok := markExpr
 		for _, nc := range nullConds {
 			ok, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{ok, nc})
 			if err != nil {
@@ -2671,6 +2682,9 @@ func (builder *QueryBuilder) bindODKUForeignKey(bindCtx *BindContext, child *pla
 		col := parent.Cols[idx]
 		projection.Cols = append(projection.Cols, col)
 		childPos := check.ColIdxList[i]
+		if !foreignKeyTimeTypesCanMatch(child.Cols[childPos].Typ, col.Typ) {
+			check.ParentScan.FilterList = []*plan.Expr{MakeFalseExpr()}
+		}
 		equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 			GetColExpr(child.Cols[childPos].Typ, 0, int32(i)), GetColExpr(col.Typ, 0, int32(i)),
 		})

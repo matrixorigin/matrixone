@@ -3554,6 +3554,7 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 		}
 		newTableDef := CloneTableDefForPlan(parentTableDef, false)
 		joinConds := make([]*plan.Expr, 0)
+		var parentFilters []*plan.Expr
 		for _, col := range parentTableDef.Cols {
 			if fkIdx, ok := fkeyId2Idx[col.ColId]; ok {
 				rightPos := len(newTableDef.Cols)
@@ -3561,6 +3562,9 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 
 				parentColumnName := col.Name
 				childColumnName := id2name[fk.Cols[fkIdx]]
+				if !foreignKeyTimeTypesCanMatch(typMap[childColumnName], col.Typ) {
+					parentFilters = []*plan.Expr{MakeFalseExpr()}
+				}
 
 				leftExpr := &Expr{
 					Typ: typMap[childColumnName],
@@ -3611,6 +3615,7 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 			ObjRef:      parentObjRef,
 			TableDef:    parentTableDef,
 			ProjectList: scanNodeProject,
+			FilterList:  parentFilters,
 		}, bindCtx)
 
 		projectList := getProjectionByLastNode(builder, lastNodeId)

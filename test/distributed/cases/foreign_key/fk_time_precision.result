@@ -1,0 +1,72 @@
+drop database if exists fk_time_precision;
+create database fk_time_precision;
+use fk_time_precision;
+set foreign_key_checks = 1;
+create table p(id time(0) primary key);
+insert into p values('01:02:03');
+create table c(id int primary key, pid time(3), foreign key(pid) references p(id));
+insert into c values(1,'01:02:03');
+Cannot add or update a child row: a foreign key constraint fails
+insert into c values(2,'02:03:04');
+Cannot add or update a child row: a foreign key constraint fails
+create table same_precision(id int primary key, pid time(0), foreign key(pid) references p(id));
+insert into same_precision values(1,'01:02:03');
+insert into same_precision values(2,'02:03:04');
+Cannot add or update a child row: a foreign key constraint fails
+use fk_time_precision;
+select id, cast(pid as char) as pid_text from c order by id;
+➤ id[4,32,0]  ¦  pid_text[12,65535,0]
+select id, cast(pid as char) as pid_text from same_precision order by id;
+➤ id[4,32,0]  ¦  pid_text[12,65535,0]  𝄀
+1  ¦  01:02:03
+select cast(id as char) as parent_text from p order by id;
+➤ parent_text[12,65535,0]  𝄀
+01:02:03
+insert ignore into c values(3,'01:02:03'),(4,null);
+update c set pid='01:02:03' where id=4;
+Cannot add or update a child row: a foreign key constraint fails
+insert into c values(5,'01:02:03') on duplicate key update pid=values(pid);
+Cannot add or update a child row: a foreign key constraint fails
+insert into c values(4,'01:02:03') on duplicate key update pid=values(pid);
+Cannot add or update a child row: a foreign key constraint fails
+insert into c values(4,'01:02:03') on duplicate key update id=4;
+replace into c values(6,'01:02:03');
+Cannot add or update a child row: a foreign key constraint fails
+select id, cast(pid as char) as pid_text from c order by id;
+➤ id[4,32,0]  ¦  pid_text[12,65535,0]  𝄀
+4  ¦  null
+create table p1(id time(1) primary key);
+insert into p1 values('01:02:03.1');
+create table c2(id int primary key, pid time(2), foreign key(pid) references p1(id));
+insert into c2 values(1,'01:02:03.10');
+insert into c2 values(2,'01:02:03.11');
+Cannot add or update a child row: a foreign key constraint fails
+select id, cast(pid as char) as pid_text from c2 order by id;
+➤ id[4,32,0]  ¦  pid_text[12,65535,0]  𝄀
+1  ¦  01:02:03.10
+select cast('01:02:03' as time(0)) = cast('01:02:03' as time(3)) as time_values_equal;
+➤ time_values_equal[-6,8,0]  𝄀
+1
+create table c_not_null(id int primary key, pid time(3) not null, foreign key(pid) references p(id));
+insert into c_not_null select 1, cast('01:02:03' as time(3)) where false;
+select count(*) as child_count from c_not_null;
+➤ child_count[-5,64,0]  𝄀
+0
+create table existing_child(id int primary key, pid time(3));
+insert into existing_child values(1,'01:02:03');
+alter table existing_child add foreign key(pid) references p(id);
+Cannot add or update a child row: a foreign key constraint fails
+select id, cast(pid as char) as pid_text from existing_child order by id;
+➤ id[4,32,0]  ¦  pid_text[12,65535,0]  𝄀
+1  ¦  01:02:03.000
+create table self_child(id time(0) primary key, pid time(3), foreign key(pid) references self_child(id));
+set foreign_key_checks = 0;
+insert into self_child values('01:02:03',null),('02:03:04','01:02:03');
+set foreign_key_checks = 1;
+insert into self_child values('03:04:05',null);
+select cast(id as char) as self_id, cast(pid as char) as pid_text from self_child order by id;
+➤ self_id[12,65535,0]  ¦  pid_text[12,65535,0]  𝄀
+01:02:03  ¦  null  𝄀
+02:03:04  ¦  01:02:03.000  𝄀
+03:04:05  ¦  null
+drop database fk_time_precision;
