@@ -3546,19 +3546,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	if onDupAction == plan.Node_UPDATE {
 		for _, col := range tableDef.Cols {
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil && updateExprs[col.Name] == nil {
-				newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
-				err = replaceFuncId(builder.GetContext(), newDefExpr)
+				newDefExpr, err := builder.bindUpdateAutomaticValue(col, builder.isInsertIgnore)
 				if err != nil {
 					return 0, err
-				}
-				if isAttributedDecimalPlanType(col.Typ) {
-					// Replay the persisted admission boundary under this
-					// statement's ignore policy instead of reusing the
-					// DDL-authored one verbatim.
-					if newDefExpr, err = rePoliceUnsignedDecimalAssignmentBoundary(
-						builder.GetContext(), newDefExpr, builder.isInsertIgnore, builder.compCtx.GetProcess()); err != nil {
-						return 0, err
-					}
 				}
 
 				updateExprs[col.Name] = newDefExpr

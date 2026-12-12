@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "ts_precision_34394",
+  "source_table": "ts_explicit",
+  "create_sql": "create table ts_explicit(id int primary key, v timestamp(6) null default current_timestamp(3))",
+  "schema_hash": "cf3d9608ad5ceb2f7e919e6f168df62b58e10d0c78988d968771ccbbf1507465",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "ts_explicit",
+      "schema_hash": "cf3d9608ad5ceb2f7e919e6f168df62b58e10d0c78988d968771ccbbf1507465",
+      "objects": [
+        {
+          "name": "01a268de-cf41-7d25-8d44-048b18237dad_00000",
+          "stats": "AaJo3s9BfSWNRASLGCN9rQAAMDFhMjY4ZGUtY2Y0MS03ZDI1LThkNDQtMDQ4YjE4MjM3ZGFkXzAwMDAwAXQBAABOAQAANwUAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FgIDAABlBwAAAg==",
+          "tombstone": false,
+          "size": 770,
+          "sha256": "ad5b97a26387c86888661d307002d3db36efe7c74aeebc55699d9057ad43b532",
+          "fixture_path": "objects/01a268de-cf41-7d25-8d44-048b18237dad_00000"
+        }
+      ]
+    }
+  ]
+}

@@ -502,6 +502,7 @@ func (builder *QueryBuilder) newSequentialUpdateProjectionBinder(
 func (builder *QueryBuilder) bindUpdateAutomaticValue(col *plan.ColDef, ignore bool) (*plan.Expr, error) {
 	ctx := builder.GetContext()
 	expr := DeepCopyExpr(col.OnUpdate.Expr)
+	restoreStoredTemporalPrecision(expr)
 	if err := replaceFuncId(ctx, expr); err != nil {
 		return nil, err
 	}
