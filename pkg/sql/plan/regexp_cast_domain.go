@@ -88,6 +88,14 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 		return typ
 	}
 	name := strings.ToLower(fn.Func.ObjName)
+	if name == "regexp_replace" {
+		// MySQL declares REGEXP_REPLACE with MAX_BLOB_WIDTH. The execution
+		// type still carries the finite bound computed for replacement expansion.
+		if types.StaticStringDomain(typ) == types.StringDomainBinary {
+			return types.T_blob.ToType()
+		}
+		return types.NewWithCharset(types.T_text, 0, 0, typ.Charset)
+	}
 	parameters := make([]types.Type, len(fn.Args))
 	for i, arg := range fn.Args {
 		parameters[i] = regexpDeclaredStringType(arg)

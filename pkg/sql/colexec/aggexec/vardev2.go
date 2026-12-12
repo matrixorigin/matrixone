@@ -29,11 +29,10 @@ type varStdDevExec[
 	T float64 | types.Decimal128,
 	A types.Ints | types.UInts | types.Floats | types.MoYear | types.Decimal64 | types.Decimal128 | types.Decimal256] struct {
 	aggExec
-	isVar       bool
-	isPop       bool
-	legacyState bool
-	a2f         func(A, int32) float64
-	f2t         func(float64, int32) (T, error)
+	isVar bool
+	isPop bool
+	a2f   func(A, int32) float64
+	f2t   func(float64, int32) (T, error)
 }
 
 func numericToFloat64[A types.Ints | types.UInts | types.Floats | types.MoYear](a A, scale int32) float64 {
@@ -76,9 +75,6 @@ func (exec *varStdDevExec[T, A]) BulkFill(groupIndex int, vectors []*vector.Vect
 func (exec *varStdDevExec[T, A]) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
 	if exec.IsDistinct() {
 		return exec.batchFillArgs(offset, groups, vectors, true)
-	}
-	if exec.legacyState {
-		return exec.batchFillLegacy(offset, groups, vectors)
 	}
 
 	vec := vectors[0]
@@ -149,15 +145,8 @@ func (exec *varStdDevExec[T, A]) Merge(next AggFuncExec, groupIdx1, groupIdx2 in
 
 func (exec *varStdDevExec[T, A]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*varStdDevExec[T, A])
-	if exec.legacyState != other.legacyState {
-		return moerr.NewInternalErrorNoCtx(
-			"cannot merge variance aggregate states with different wire layouts")
-	}
 	if exec.IsDistinct() {
 		return exec.batchMergeArgs(&other.aggExec, offset, groups, true)
-	}
-	if exec.legacyState {
-		return exec.batchMergeLegacy(other, offset, groups)
 	}
 
 	hasExactOrigin := hasExactVarianceOrigin(exec.aggInfo.argTypes[0].Oid)
@@ -204,57 +193,6 @@ func (exec *varStdDevExec[T, A]) BatchMerge(next AggFuncExec, offset int, groups
 		variances1[y1] = variance
 		varianceExponents1[y1] = varianceExponent
 		cnts1[y1] = count
-	}
-	return nil
-}
-
-// The legacy representation is count, sum, sum-of-squares. It is retained
-// only while a remote pipeline can still be executed by a pre-v35 CN.
-func (exec *varStdDevExec[T, A]) batchFillLegacy(offset int, groups []uint64, vectors []*vector.Vector) error {
-	vec := vectors[0]
-	scale := exec.aggInfo.argTypes[0].Scale
-	lastX := -1
-	var cnts []int64
-	var sums, sumsqs []float64
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-		idx := uint64(i) + uint64(offset)
-		if vec.IsNull(idx) {
-			continue
-		}
-		x, y := exec.getXY(grp - 1)
-		if x != lastX {
-			lastX = x
-			cnts = vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
-			sums = vector.MustFixedColNoTypeCheck[float64](exec.state[x].vecs[1])
-			sumsqs = vector.MustFixedColNoTypeCheck[float64](exec.state[x].vecs[2])
-		}
-		fv := exec.a2f(vector.GetFixedAtNoTypeCheck[A](vec, int(idx)), scale)
-		sums[y] += fv
-		sumsqs[y] += fv * fv
-		cnts[y]++
-	}
-	return nil
-}
-
-func (exec *varStdDevExec[T, A]) batchMergeLegacy(other *varStdDevExec[T, A], offset int, groups []uint64) error {
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-		x1, y1 := exec.getXY(grp - 1)
-		x2, y2 := other.getXY(uint64(offset + i))
-		cnts1 := vector.MustFixedColNoTypeCheck[int64](exec.state[x1].vecs[0])
-		cnts2 := vector.MustFixedColNoTypeCheck[int64](other.state[x2].vecs[0])
-		sums1 := vector.MustFixedColNoTypeCheck[float64](exec.state[x1].vecs[1])
-		sums2 := vector.MustFixedColNoTypeCheck[float64](other.state[x2].vecs[1])
-		sumsqs1 := vector.MustFixedColNoTypeCheck[float64](exec.state[x1].vecs[2])
-		sumsqs2 := vector.MustFixedColNoTypeCheck[float64](other.state[x2].vecs[2])
-		sums1[y1] += sums2[y2]
-		sumsqs1[y1] += sumsqs2[y2]
-		cnts1[y1] += cnts2[y2]
 	}
 	return nil
 }
@@ -640,38 +578,7 @@ func (exec *varStdDevExec[T, A]) aggregateName() string {
 	}
 }
 
-func (exec *varStdDevExec[T, A]) getLegacyResult(sum, sumsq float64, cnt int64) (T, error) {
-	avg := sum / float64(cnt)
-	denominator := float64(cnt)
-	if !exec.isPop {
-		denominator--
-	}
-	result := sumsq/denominator - avg*avg*float64(cnt)/denominator
-	if result < 0 {
-		result = 0
-	}
-	if !exec.isVar {
-		result = math.Sqrt(result)
-	}
-	// Same out-of-range contract as the modern finalize path (issue 31355):
-	// ER_DATA_OUT_OF_RANGE, never the unrepresentable "+Infinity" token.
-	// A NaN is reachable in this legacy formula with finite same-sign large
-	// inputs: sumsq overflows to +Inf while avg*avg*cnt/denominator is +Inf
-	// as well, so their difference is Inf-Inf (for example VAR_POP over
-	// 1e200, 1e200). NaN likewise cannot be delivered to SQL consumers
-	// (JSON serialization rejects it), so it takes the same error branch.
-	if math.IsInf(result, 0) || math.IsNaN(result) {
-		var z T
-		return z, moerr.NewOutOfRangeNoCtxf("float64",
-			"DOUBLE value is out of range in '%s(...)'", exec.aggregateName())
-	}
-	return exec.f2t(result, exec.aggInfo.retType.Scale)
-}
-
 func (exec *varStdDevExec[T, A]) Flush() (_ []*vector.Vector, retErr error) {
-	if exec.legacyState {
-		return exec.flushLegacy()
-	}
 	resultType := exec.aggInfo.retType
 	vecs := make([]*vector.Vector, len(exec.state))
 	defer func() {
@@ -792,122 +699,50 @@ func (exec *varStdDevExec[T, A]) Flush() (_ []*vector.Vector, retErr error) {
 	return vecs, nil
 }
 
-func (exec *varStdDevExec[T, A]) flushLegacy() (_ []*vector.Vector, retErr error) {
-	resultType := exec.aggInfo.retType
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(exec.mp)
-				}
-			}
-		}
-	}()
-	for i := range vecs {
-		var err error
-		vecs[i], err = exec.allocation.newVector(resultType, exec.mp)
-		if err != nil {
-			return nil, err
-		}
-		if err = vecs[i].PreExtend(int(exec.state[i].length), exec.mp); err != nil {
-			return nil, err
-		}
-	}
-	for i := range vecs {
-		for j := 0; j < int(exec.state[i].length); j++ {
-			var cnt int64
-			if exec.IsDistinct() {
-				cnt = int64(exec.state[i].argCnt[j])
-			} else {
-				cnt = vector.MustFixedColNoTypeCheck[int64](exec.state[i].vecs[0])[j]
-			}
-			if cnt <= 1 {
-				if cnt == 0 || !exec.isPop {
-					if err := vector.AppendNull(vecs[i], exec.mp); err != nil {
-						return nil, err
-					}
-					continue
-				}
-				z, _ := exec.f2t(0, exec.aggInfo.retType.Scale)
-				if err := vector.AppendFixed(vecs[i], z, false, exec.mp); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			sum, sumsq := 0.0, 0.0
-			if exec.IsDistinct() {
-				err := exec.state[i].iterWithValue(uint16(j), func(k, stored []byte) error {
-					value := exec.a2f(*util.UnsafeFromBytes[A](aggPayloadFromKeyValue(&exec.aggInfo, k, stored)), exec.aggInfo.argTypes[0].Scale)
-					sum += value
-					sumsq += value * value
-					return nil
-				})
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				sum = vector.MustFixedColNoTypeCheck[float64](exec.state[i].vecs[1])[j]
-				sumsq = vector.MustFixedColNoTypeCheck[float64](exec.state[i].vecs[2])[j]
-			}
-			result, err := exec.getLegacyResult(sum, sumsq, cnt)
-			if err != nil {
-				return nil, err
-			}
-			if err := vector.AppendFixed(vecs[i], result, false, exec.mp); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return vecs, nil
-}
-
 func makeVarStdDevExec(mp *mpool.MPool,
 	isVar bool, isPop bool,
-	aggID int64, isDistinct bool, param types.Type, legacyStates ...bool) AggFuncExec {
-	legacyState := len(legacyStates) > 0 && legacyStates[0]
+	aggID int64, isDistinct bool, param types.Type) AggFuncExec {
 	switch param.Oid {
 	case types.T_int8:
-		return newVarStdDevExec[float64, int8](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, int8](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_int16:
-		return newVarStdDevExec[float64, int16](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, int16](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_int32:
-		return newVarStdDevExec[float64, int32](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, int32](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_int64:
-		return newVarStdDevExec[float64, int64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, int64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_uint8:
-		return newVarStdDevExec[float64, uint8](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, uint8](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_uint16:
-		return newVarStdDevExec[float64, uint16](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, uint16](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_uint32:
-		return newVarStdDevExec[float64, uint32](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, uint32](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_uint64:
-		return newVarStdDevExec[float64, uint64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, uint64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_bit:
-		return newVarStdDevExec[float64, uint64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, uint64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_year:
-		return newVarStdDevExec[float64, types.MoYear](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, types.MoYear](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_float32:
-		return newVarStdDevExec[float64, float32](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, float32](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_float64:
-		return newVarStdDevExec[float64, float64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, float64](mp, isVar, isPop, aggID, isDistinct, param, numericToFloat64, float64ToResult)
 	case types.T_decimal64:
-		return newVarStdDevExec[float64, types.Decimal64](mp, isVar, isPop, aggID, isDistinct, param, dec64ToF, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, types.Decimal64](mp, isVar, isPop, aggID, isDistinct, param, dec64ToF, float64ToResult)
 	case types.T_decimal128:
-		return newVarStdDevExec[float64, types.Decimal128](mp, isVar, isPop, aggID, isDistinct, param, dec128ToF, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, types.Decimal128](mp, isVar, isPop, aggID, isDistinct, param, dec128ToF, float64ToResult)
 	case types.T_decimal256:
-		return newVarStdDevExec[float64, types.Decimal256](mp, isVar, isPop, aggID, isDistinct, param, dec256ToF, float64ToResult, legacyState)
+		return newVarStdDevExec[float64, types.Decimal256](mp, isVar, isPop, aggID, isDistinct, param, dec256ToF, float64ToResult)
 	default:
 		panic(moerr.NewInternalErrorNoCtxf("unsupported type '%v' for var/stddev", param.Oid))
 	}
 }
 
-func newVarStdDevExec[T float64 | types.Decimal128, A types.Ints | types.UInts | types.Floats | types.MoYear | types.Decimal64 | types.Decimal128 | types.Decimal256](mp *mpool.MPool, isVar bool, isPop bool, aggID int64, isDistinct bool, param types.Type, a2f func(A, int32) float64, f2t func(float64, int32) (T, error), legacyState bool) AggFuncExec {
+func newVarStdDevExec[T float64 | types.Decimal128, A types.Ints | types.UInts | types.Floats | types.MoYear | types.Decimal64 | types.Decimal128 | types.Decimal256](mp *mpool.MPool, isVar bool, isPop bool, aggID int64, isDistinct bool, param types.Type, a2f func(A, int32) float64, f2t func(float64, int32) (T, error)) AggFuncExec {
 	var exec varStdDevExec[T, A]
 	exec.mp = mp
 	exec.isVar = isVar
 	exec.isPop = isPop
-	exec.legacyState = legacyState
 	exec.a2f = a2f
 	exec.f2t = f2t
 
@@ -916,9 +751,7 @@ func newVarStdDevExec[T float64 | types.Decimal128, A types.Ints | types.UInts |
 		types.T_int64.ToType(),
 		types.T_float64.ToType(),
 		types.T_float64.ToType(),
-	}
-	if !legacyState {
-		stateTypes = append(stateTypes, types.T_int64.ToType())
+		types.T_int64.ToType(),
 	}
 	exec.aggInfo = aggInfo{
 		aggId:      aggID,
@@ -929,24 +762,24 @@ func newVarStdDevExec[T float64 | types.Decimal128, A types.Ints | types.UInts |
 		emptyNull:  false,
 		saveArg:    isDistinct,
 	}
-	if !legacyState && hasExactVarianceOrigin(param.Oid) {
+	if hasExactVarianceOrigin(param.Oid) {
 		exec.aggInfo.stateTypes = append(exec.aggInfo.stateTypes, param)
 	}
 	return &exec
 }
 
-func makeVarPopExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type, legacyState ...bool) AggFuncExec {
-	return makeVarStdDevExec(mp, true, true, aggID, isDistinct, param, len(legacyState) > 0 && legacyState[0])
+func makeVarPopExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
+	return makeVarStdDevExec(mp, true, true, aggID, isDistinct, param)
 }
 
-func makeVarSampleExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type, legacyState ...bool) AggFuncExec {
-	return makeVarStdDevExec(mp, true, false, aggID, isDistinct, param, len(legacyState) > 0 && legacyState[0])
+func makeVarSampleExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
+	return makeVarStdDevExec(mp, true, false, aggID, isDistinct, param)
 }
 
-func makeStdDevPopExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type, legacyState ...bool) AggFuncExec {
-	return makeVarStdDevExec(mp, false, true, aggID, isDistinct, param, len(legacyState) > 0 && legacyState[0])
+func makeStdDevPopExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
+	return makeVarStdDevExec(mp, false, true, aggID, isDistinct, param)
 }
 
-func makeStdDevSampleExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type, legacyState ...bool) AggFuncExec {
-	return makeVarStdDevExec(mp, false, false, aggID, isDistinct, param, len(legacyState) > 0 && legacyState[0])
+func makeStdDevSampleExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
+	return makeVarStdDevExec(mp, false, false, aggID, isDistinct, param)
 }

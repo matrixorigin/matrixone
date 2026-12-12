@@ -3490,6 +3490,40 @@ func colIdsToNames(ctx context.Context, colIds []uint64, colDefs []*plan.ColDef)
 	return names, nil
 }
 
+// InnoDB matches TIME foreign keys using the packed index value, which has
+// zero, one, two or three fractional bytes for precisions 0, 1–2, 3–4 and 5–6.
+// Different lengths cannot match. Within a length, the encoding represents
+// the same value on both sides and the ordinary TIME comparison suffices.
+func foreignKeyTimeTypesCanMatch(child, parent plan.Type) bool {
+	return child.Id != int32(types.T_time) || parent.Id != int32(types.T_time) ||
+		(child.Scale+1)/2 == (parent.Scale+1)/2
+}
+
+// A cross-table FK with different packed TIME widths cannot identify any
+// child rows for a parent action. Self references retain their existing rules.
+func foreignKeyReferencesMatchableParent(fk *plan.ForeignKeyDef, child, parent *plan.TableDef) bool {
+	if child.TblId == parent.TblId {
+		return fk.ForeignTbl == 0 || fk.ForeignTbl == parent.TblId
+	}
+	if fk.ForeignTbl == 0 || fk.ForeignTbl != parent.TblId {
+		return false
+	}
+	for i, id := range fk.Cols {
+		for _, col := range child.Cols {
+			if col.ColId != id || col.Typ.Id != int32(types.T_time) {
+				continue
+			}
+			for _, refCol := range parent.Cols {
+				if refCol.ColId == fk.ForeignCols[i] && !foreignKeyTimeTypesCanMatch(col.Typ, refCol.Typ) {
+					return false
+				}
+			}
+			break
+		}
+	}
+	return true
+}
+
 /*
 genSqlForCheckFKConstraints generates the fk constraint checking sql.
 
@@ -3526,9 +3560,24 @@ func genSqlForCheckFKConstraints(ctx context.Context,
 		return "", err
 	}
 
+	if len(fkey.Cols) != len(fkey.ForeignCols) {
+		return "", moerr.NewInternalError(ctx, "foreign key column counts do not match")
+	}
 	childTableClause := sqlquote.QualifiedIdent(childDbName, childTblName)
 	parentTableClause := sqlquote.QualifiedIdent(parentDbName, parentTblName)
 	where := fmt.Sprintf("where %s", makeWhere(childTblName, fkCols))
+	// Self-referencing DML revalidates the entire table through this helper.
+	// Keep its existing comparison so historical rows do not block unrelated writes.
+	if fkey.ForeignTbl != 0 {
+		for i, childID := range fkey.Cols {
+			child := FindColumnByColId(colsOfChild, childID)
+			parent := FindColumnByColId(colsOfParent, fkey.ForeignCols[i])
+			if !foreignKeyTimeTypesCanMatch(child.Typ, parent.Typ) {
+				// A composite foreign key with any NULL is exempt under MATCH SIMPLE.
+				return fmt.Sprintf("select count(*) = 0 from %s %s", childTableClause, where), nil
+			}
+		}
+	}
 	except := fmt.Sprintf("select distinct %s from %s %s except select distinct %s from %s",
 		makeSelectList(childTblName, fkCols),
 		childTableClause,

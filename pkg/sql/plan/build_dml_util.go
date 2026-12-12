@@ -824,8 +824,7 @@ func appendRecursiveCascadeLockNode(
 				builder.GetContext(), "cascade child table %d is unavailable", childTableID)
 		}
 		for _, fk := range childTableDef.Fkeys {
-			selfRefer := fk.ForeignTbl == 0 && childTableDef.TblId == delCtx.tableDef.TblId
-			if fk.ForeignTbl != delCtx.tableDef.TblId && !selfRefer {
+			if !foreignKeyReferencesMatchableParent(fk, childTableDef, delCtx.tableDef) {
 				continue
 			}
 			referencedNames := make([]string, len(fk.ForeignCols))
@@ -1203,6 +1202,15 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			if err := validateTableIndexDefinitions(childTableDef); err != nil {
 				return err
 			}
+			var matchingFks []*plan.ForeignKeyDef
+			for _, fk := range childTableDef.Fkeys {
+				if foreignKeyReferencesMatchableParent(fk, childTableDef, delCtx.tableDef) {
+					matchingFks = append(matchingFks, fk)
+				}
+			}
+			if len(matchingFks) == 0 {
+				continue
+			}
 			resetReferentialDeleteSource := func() {
 				if builder.deleteFKActions == nil && (delCtx.skipTargetDelete || childTableDef.TblId == delCtx.tableDef.TblId) {
 					// Keep a referential-action rewrite or a REPLACE source
@@ -1262,10 +1270,8 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				parentRelPos := builder.genNewBindTag()
 
 				var cascadeMatch *Expr
-				for _, candidateFK := range childTableDef.Fkeys {
-					selfRefer := candidateFK.ForeignTbl == 0 && childTableDef.TblId == delCtx.tableDef.TblId
-					if candidateFK.OnDelete != plan.ForeignKeyDef_CASCADE ||
-						(candidateFK.ForeignTbl != delCtx.tableDef.TblId && !selfRefer) {
+				for _, candidateFK := range matchingFks {
+					if candidateFK.OnDelete != plan.ForeignKeyDef_CASCADE {
 						continue
 					}
 					var fkMatch *Expr
@@ -1330,11 +1336,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			combinedSetNull := make(map[*plan.ForeignKeyDef]struct{})
 			setNullDeleteSourcePending := false
 			if !isUpdate && childScanTag != 0 {
-				setNullFks := make([]*plan.ForeignKeyDef, 0, len(childTableDef.Fkeys))
-				for _, fk := range childTableDef.Fkeys {
-					fkSelfReferCond := fk.ForeignTbl == 0 && childTableDef.TblId == delCtx.tableDef.TblId
-					if (fk.ForeignTbl == delCtx.tableDef.TblId || fkSelfReferCond) &&
-						fk.OnDelete == plan.ForeignKeyDef_SET_NULL {
+				setNullFks := make([]*plan.ForeignKeyDef, 0, len(matchingFks))
+				for _, fk := range matchingFks {
+					if fk.OnDelete == plan.ForeignKeyDef_SET_NULL {
 						setNullFks = append(setNullFks, fk)
 					}
 				}
@@ -1622,8 +1626,8 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 
 			combinedSelfCascade := make(map[*plan.ForeignKeyDef]struct{})
 			if !isUpdate && childTableDef.TblId == delCtx.tableDef.TblId {
-				selfCascadeFks := make([]*plan.ForeignKeyDef, 0, len(childTableDef.Fkeys))
-				for _, fk := range childTableDef.Fkeys {
+				selfCascadeFks := make([]*plan.ForeignKeyDef, 0, len(matchingFks))
+				for _, fk := range matchingFks {
 					if fk.ForeignTbl == 0 && fk.OnDelete == plan.ForeignKeyDef_CASCADE {
 						selfCascadeFks = append(selfCascadeFks, fk)
 						combinedSelfCascade[fk] = struct{}{}
@@ -1686,7 +1690,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				}
 			}
 
-			for _, fk := range childTableDef.Fkeys {
+			for _, fk := range matchingFks {
 				if resolvedUpdate && mutatesForeignKeyOnUpdate(fk) {
 					// These mutations already contributed to their child's resolved row image.
 					continue
@@ -2876,8 +2880,8 @@ func makeOneInsertPlan(
 
 	// if table have fk. then append join node & filter node
 	// sink_scan -> join -> filter
-	if err = appendForeignConstrantPlan(
-		builder, bindCtx, tableDef, objRef, sourceStep, isFkRecursionCall, updateColLength > 0,
+	if err = appendForeignConstraintPlan(
+		builder, bindCtx, tableDef, sourceStep, isFkRecursionCall,
 	); err != nil {
 		return err
 	}
@@ -3490,7 +3494,7 @@ func getHiddenColumnForPreInsert(tableDef *TableDef) ([]Type, []string) {
 	return typs, names
 }
 
-func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext, objRef *ObjectRef, tableDef *TableDef, baseNodeId int32) (int32, error) {
+func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext, tableDef *TableDef, baseNodeId int32) (int32, error) {
 	typMap := make(map[string]plan.Type)
 	id2name := make(map[uint64]string)
 	name2pos := make(map[string]int)
@@ -3499,39 +3503,6 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 		id2name[col.ColId] = col.Name
 		name2pos[col.Name] = i
 	}
-
-	//for stmt:  update c1 set ref_col = null where col > 0;
-	//we will skip foreign key constraint check when set null
-
-	var filterConds []*Expr
-	for _, fk := range tableDef.Fkeys {
-		for _, colId := range fk.Cols {
-			for fIdx, col := range tableDef.Cols {
-				if col.ColId == colId {
-					colExpr := &Expr{
-						Typ: col.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								ColPos: int32(fIdx),
-								Name:   col.Name,
-							},
-						},
-					}
-					condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{colExpr})
-					if err != nil {
-						return -1, err
-					}
-					filterConds = append(filterConds, condExpr)
-				}
-			}
-		}
-	}
-	baseNodeId = builder.appendNode(&Node{
-		NodeType:    plan.Node_FILTER,
-		Children:    []int32{baseNodeId},
-		FilterList:  filterConds,
-		ProjectList: getProjectionByLastNode(builder, baseNodeId),
-	}, bindCtx)
 
 	lastNodeId := baseNodeId
 	for _, fk := range tableDef.Fkeys {
@@ -3553,7 +3524,10 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 			return -1, moerr.NewInternalErrorf(builder.GetContext(), "parent table %d not found", fk.ForeignTbl)
 		}
 		newTableDef := CloneTableDefForPlan(parentTableDef, false)
-		joinConds := make([]*plan.Expr, 0)
+		joinConds := make([]*plan.Expr, 0, len(fk.Cols))
+		parentKeys := make([]*plan.Expr, 0, len(fk.Cols))
+		distinctKeys := make([]*plan.Expr, 0, len(fk.Cols))
+		var parentFilters []*plan.Expr
 		for _, col := range parentTableDef.Cols {
 			if fkIdx, ok := fkeyId2Idx[col.ColId]; ok {
 				rightPos := len(newTableDef.Cols)
@@ -3561,6 +3535,9 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 
 				parentColumnName := col.Name
 				childColumnName := id2name[fk.Cols[fkIdx]]
+				if !foreignKeyTimeTypesCanMatch(typMap[childColumnName], col.Typ) {
+					parentFilters = []*plan.Expr{MakeFalseExpr()}
+				}
 
 				leftExpr := &Expr{
 					Typ: typMap[childColumnName],
@@ -3586,6 +3563,14 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 				if err != nil {
 					return -1, err
 				}
+				// Group the bound parent operand, including any coercion inserted by
+				// equality binding, so values equal in the join use one build row.
+				parentKey := condExpr.GetF().Args[1]
+				replaceCol(parentKey, 1, int32(rightPos), 0, int32(rightPos))
+				keyPos := int32(len(parentKeys))
+				parentKeys = append(parentKeys, parentKey)
+				distinctKeys = append(distinctKeys, GetColExpr(parentKey.Typ, -2, keyPos))
+				condExpr.GetF().Args[1] = GetColExpr(parentKey.Typ, 1, keyPos)
 				joinConds = append(joinConds, condExpr)
 			}
 		}
@@ -3611,28 +3596,62 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 			ObjRef:      parentObjRef,
 			TableDef:    parentTableDef,
 			ProjectList: scanNodeProject,
+			FilterList:  parentFilters,
+		}, bindCtx)
+
+		// A referenced index can admit repeated keys. Deduplicate the parent
+		// side before the LEFT join to preserve child cardinality while keeping
+		// nullable composite equality keys eligible for hashing.
+		rightId = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_AGG,
+			Children:    []int32{rightId},
+			GroupBy:     parentKeys,
+			ProjectList: distinctKeys,
+			SpillMem:    builder.aggSpillMem,
 		}, bindCtx)
 
 		projectList := getProjectionByLastNode(builder, lastNodeId)
-
-		// append project
-		projectList = append(projectList, &Expr{
-			Typ: parentTableDef.Cols[0].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 1,
-					ColPos: 0,
-					Name:   parentTableDef.Cols[0].Name,
-				},
-			},
-		})
-
-		// append join node
+		parentPos := int32(len(projectList))
+		parentType := distinctKeys[0].Typ
 		lastNodeId = builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_JOIN,
 			Children:    []int32{lastNodeId, rightId},
 			JoinType:    plan.Node_LEFT,
 			OnList:      joinConds,
+			ProjectList: append(projectList, GetColExpr(parentType, 1, 0)),
+			SpillMem:    builder.joinSpillMem,
+		}, bindCtx)
+
+		valid, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull",
+			[]*Expr{GetColExpr(parentType, 0, parentPos)})
+		if err != nil {
+			return -1, err
+		}
+		// MATCH SIMPLE exempts only this constraint when one of its columns is NULL.
+		for _, id := range fk.Cols {
+			name := id2name[id]
+			isNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull",
+				[]*Expr{GetColExpr(typMap[name], 0, int32(name2pos[name]))})
+			if err != nil {
+				return -1, err
+			}
+			valid, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*Expr{valid, isNull})
+			if err != nil {
+				return -1, err
+			}
+		}
+		assert, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+			valid,
+			makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails"),
+			makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
+		})
+		if err != nil {
+			return -1, err
+		}
+		lastNodeId = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_FILTER,
+			Children:    []int32{lastNodeId},
+			FilterList:  []*Expr{assert},
 			ProjectList: projectList,
 		}, bindCtx)
 	}

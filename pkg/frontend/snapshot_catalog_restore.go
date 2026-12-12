@@ -484,7 +484,7 @@ func validateRestoredFunctionRevisionCatalog(
 		if err != nil {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored function %d revision %d has an invalid definition schema", functionID, revision)
 		}
-		if row[8] == udf.LanguageSQL {
+		if inProcessRoutineLanguage(row[8]) {
 			if err := validateRestoredSQLFunctionRevision(functionID, revision, row, definitionSchema); err != nil {
 				return err
 			}
@@ -550,20 +550,24 @@ func validateRestoredFunctionRevisionCatalog(
 	})
 }
 
+// validateRestoredSQLFunctionRevision checks a restored SQL, Starlark or jq
+// revision row (the in-process revision contract).
 func validateRestoredSQLFunctionRevision(functionID, revision uint64, row []string, definitionSchema int) error {
-	if definitionSchema != udf.SQLDefinitionSchemaVersion ||
+	language := row[8]
+	expectedSchema, _ := udf.InProcessDefinitionSchemaVersion(language)
+	if definitionSchema != expectedSchema ||
 		row[10] != "" || row[11] != "" || row[12] != "" || row[13] != "" || row[14] != "" ||
 		row[15] != udf.NullCallHandler || !strings.EqualFold(row[16], "VOLATILE") ||
 		!strings.EqualFold(row[19], "DEFINER") {
-		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d revision %d has an unsupported execution contract", functionID, revision)
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d revision %d has an unsupported execution contract", language, functionID, revision)
 	}
 	logicalArgTypes, err := userDefinedFunctionArgumentTypesFromJSON(row[4])
 	if err != nil || logicalArgTypes != row[5] {
-		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d revision %d argument metadata is invalid", functionID, revision)
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d revision %d argument metadata is invalid", language, functionID, revision)
 	}
-	fingerprint, err := function.SQLRoutineFingerprint(row[7], row[5], row[6])
+	fingerprint, err := function.InProcessRoutineFingerprint(language, row[7], row[5], row[6])
 	if err != nil || row[17] == "" || row[17] != fingerprint {
-		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d revision %d fingerprint mismatch", functionID, revision)
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d revision %d fingerprint mismatch", language, functionID, revision)
 	}
 	return nil
 }
@@ -585,7 +589,7 @@ func validateRestoredFunctionCatalogHeads(
 			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
 			signature_fingerprint, language, security_type
 		from mo_catalog.mo_user_defined_function
-		where lower(language) in ("python", "sql")`
+		where lower(language) in ("python", "sql", "starlark", "jq")`
 	const validatePage = `
 		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
 		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),
@@ -661,16 +665,16 @@ func validateRestoredFunctionCatalogHeads(
 			if err != nil || revisionNamespace != namespaceVersion {
 				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d head namespace does not match its revision", language, functionID)
 			}
-			if language == udf.LanguageSQL {
+			if inProcessRoutineLanguage(language) {
 				if row[10] == "" || row[11] == "" {
-					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d has incomplete active revision", functionID)
+					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d has incomplete active revision", language, functionID)
 				}
 				if !strings.EqualFold(row[14], "DEFINER") || !strings.EqualFold(row[15], "DEFINER") {
-					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d has inconsistent security contract", functionID)
+					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d has inconsistent security contract", language, functionID)
 				}
-				expectedFingerprint, fingerprintErr := function.SQLRoutineFingerprint(row[11], row[9], row[10])
+				expectedFingerprint, fingerprintErr := function.InProcessRoutineFingerprint(language, row[11], row[9], row[10])
 				if fingerprintErr != nil || row[13] == "" || row[13] != expectedFingerprint {
-					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d head fingerprint does not match its active revision", functionID)
+					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d head fingerprint does not match its active revision", language, functionID)
 				}
 				continue
 			}
