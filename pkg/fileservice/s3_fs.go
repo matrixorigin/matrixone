@@ -2199,7 +2199,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	wait := ReadWaitTrackerFromContext(ctx)
 	fillCtx, cancelFill := context.WithCancel(withoutReadWaitTracking(context.WithoutCancel(ctx)))
 	if deadline, ok := ctx.Deadline(); ok {
-		fillCtx, cancelFill = context.WithDeadline(fillCtx, deadline)
+		fillCtx, cancelFill = context.WithDeadlineCause(fillCtx, deadline, moerr.CauseReadCache)
 	}
 	stopCancelFill := context.AfterFunc(ctx, cancelFill)
 	defer stopCancelFill()

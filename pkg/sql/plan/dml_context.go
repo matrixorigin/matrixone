@@ -104,7 +104,6 @@ func (dmlCtx *DMLContext) ResolveUpdateTables(ctx CompilerContext, stmt *tree.Up
 	usedTbl := make(map[string]map[string]tree.Expr)
 	updateColOrder := make(map[string][]string)
 	updateAssignments := make(map[string][]UpdateAssignment)
-
 	// Identify provisional write targets from their visible schemas. The FROM
 	// binder checks SET against the exposed columns of all sources.
 	writableColumn := func(alias string, idx int, name string) (writable, found bool) {
@@ -114,7 +113,8 @@ func (dmlCtx *DMLContext) ResolveUpdateTables(ctx CompilerContext, stmt *tree.Up
 		}
 		def := dmlCtx.tableDefs[idx]
 		pos, ok := def.Name2ColIndex[name]
-		return true, ok && !def.Cols[pos].Hidden
+		return true, ok && (!def.Cols[pos].Hidden ||
+			isAuthorizedMaterializedViewHiddenColumn(ctx.GetContext(), def, def.Cols[pos]))
 	}
 
 	appendToTbl := func(table, column string, expr tree.Expr) {

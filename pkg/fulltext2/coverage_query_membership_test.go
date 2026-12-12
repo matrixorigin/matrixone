@@ -163,7 +163,7 @@ func oldLoadedMembershipProbe(seg *Segment, f docfilter.MembershipFilter, ord in
 
 // TestContainsPkTypes exercises the fast per-PK-type encode branches of docFilterMembership.Contains
 // (int64 is covered elsewhere): the uint64 / int32 / uint32 arms must encode byte-identically to the
-// docfilter build so even pks pass and odd pks reject, and an out-of-range ord returns false.
+// docfilter build. Integer filters are exact. Bloom filters can admit non-members.
 func TestContainsPkTypes(t *testing.T) {
 	mp := mpool.MustNewZero()
 
@@ -238,6 +238,26 @@ func TestContainsPkTypes(t *testing.T) {
 		}
 	})
 
+	// Check the real Bloom filter for false negatives. Use the source bytes
+	// as an exact oracle for both the member and its non-member neighbor.
+	checkBloom := func(t *testing.T, seg *Segment, vec *vector.Vector) {
+		t.Helper()
+		defer vec.Free(mp)
+		fb, err := docfilter.Build(vec)
+		require.NoError(t, err)
+		f, err := docfilter.New(fb)
+		require.NoError(t, err)
+		defer f.Free()
+		realFilter := newDocFilterMembership(seg, f)
+		for i := 0; i < vec.Length(); i++ {
+			ord := int64(2 * i)
+			require.Truef(t, realFilter.Contains(ord), "ord %d", ord)
+			exact := newDocFilterMembership(seg, noAllocMembershipFilter{target: vec.GetRawBytesAt(i)})
+			require.Truef(t, exact.Contains(ord), "ord %d", ord)
+			require.Falsef(t, exact.Contains(ord+1), "ord %d", ord+1)
+		}
+	}
+
 	// uuid: probed as the RAW 16 bytes (not the canonical string) — the dedicated arm.
 	t.Run("uuid", func(t *testing.T) {
 		b := NewBuilder("uuid", int32(types.T_uuid))
@@ -251,15 +271,7 @@ func TestContainsPkTypes(t *testing.T) {
 		for i := 0; i < 6; i += 2 {
 			require.NoError(t, vector.AppendFixed(vec, mkUuid(i), false, mp))
 		}
-		fb, err := docfilter.Build(vec)
-		require.NoError(t, err)
-		f, err := docfilter.New(fb)
-		require.NoError(t, err)
-		defer f.Free()
-		dfm := &docFilterMembership{seg: seg, f: f}
-		for i := int64(0); i < 6; i++ {
-			require.Equalf(t, i%2 == 0, dfm.Contains(i), "ord %d", i)
-		}
+		checkBloom(t, seg, vec)
 	})
 
 	// varchar: the default arm (encodePk), not one of the fast integer/uuid cases.
@@ -275,15 +287,7 @@ func TestContainsPkTypes(t *testing.T) {
 		for i := 0; i < 6; i += 2 {
 			require.NoError(t, vector.AppendBytes(vec, []byte(keys[i]), false, mp))
 		}
-		fb, err := docfilter.Build(vec)
-		require.NoError(t, err)
-		f, err := docfilter.New(fb)
-		require.NoError(t, err)
-		defer f.Free()
-		dfm := &docFilterMembership{seg: seg, f: f}
-		for i := int64(0); i < 6; i++ {
-			require.Equalf(t, i%2 == 0, dfm.Contains(i), "ord %d", i)
-		}
+		checkBloom(t, seg, vec)
 	})
 }
 
