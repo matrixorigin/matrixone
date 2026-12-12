@@ -191,6 +191,21 @@ execute guarded_having using @g;
 set @g=1;
 execute guarded_having using @g;
 deallocate prepare guarded_having;
+-- Re-executing the same plan changes both the selected groups and the branch.
+prepare grouped_having from 'select p.b, sum(p.g) as n, if(p.b=?,42,(select max(k) from guard_i where k=p.b having cast(max(s) as signed)>0)) as v from picks p where id<=? group by p.b order by p.b';
+set @g=1, @upto=4;
+execute grouped_having using @g,@upto;
+set @g=2;
+execute grouped_having using @g,@upto;
+set @upto=2;
+execute grouped_having using @g,@upto;
+deallocate prepare grouped_having;
+-- HAVING removes the invalid group before the selected branch runs.
+select p.b, if(count(*)>0,(select max(k) from guard_i where k=p.b having cast(max(s) as signed)>0),42) as v
+from picks p where p.id<4 group by p.b having count(*)>1;
+-- SUM uses the grouped guard without multiplying matches by the group size.
+select p.b, sum(p.g) as n, if(count(*)=2,(select sum(k) from guard_i where k=p.b),42) as v
+from picks p group by p.b order by p.b;
 select p.id, if(g=0,(select max(k) from guard_i where k=p.b and cast(s as signed)>0),42) as v
 from picks p where id in (1,3,4) order by p.id;
 select if(g=1,(select max(k) from guard_i where k=p.a and cast(s as signed)>0),42) as v

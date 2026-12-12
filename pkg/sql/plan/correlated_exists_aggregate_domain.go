@@ -135,7 +135,7 @@ func (builder *QueryBuilder) existsAggregateGroupingSafe(subID int32, selective 
 		innerID = input.Children[0]
 	}
 	if selective {
-		errorFree = errorFree && builder.correlatedSetValueDomainInputSafe(innerID, nil, true)
+		errorFree = errorFree && builder.correlatedSetValueDomainInputSafe(innerID, nil, true, nil)
 	} else if !errorFree {
 		repeatable = repeatable && !builder.scalarSubqueryPlanMayVary(innerID)
 	}
@@ -304,7 +304,7 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 		}
 		if hasCorrCol(expr) {
 			err := visitPlanExprTree(expr, func(item *plan.Expr) error {
-				if ref := item.GetCorr(); ref != nil && (ref.Depth != 1 || ctx.bindingByTag[ref.RelPos] == nil) {
+				if ref := item.GetCorr(); ref != nil && (ref.Depth != 1 || ctx.aggregateParameterType(ref.RelPos, ref.ColPos) == nil) {
 					return moerr.NewNYI(builder.GetContext(), "correlated aggregate reference outside the outer scope")
 				}
 				return nil
@@ -345,22 +345,14 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 		(!scalar || !builder.simpleAggregateOuterScan(outerInput, ctx, false)) {
 		return unsupported()
 	}
-	if !builder.correlatedSetValueDomainInputSafe(outerInput, columns, true) {
+	outerTags, outerFilters, ok := builder.aggregateDomainFilters(outerInput, ctx, columns, subID, selective, errorFree, demand)
+	if !ok {
 		return unsupported()
 	}
-	outerTags := builder.collectBindingTags(builder.qry.Nodes[outerInput])
 	for _, col := range columns {
-		if !outerTags[col.GetCorr().RelPos] {
-			return unsupported()
-		}
 		// A binding from the nullable side of an outer join has the same
 		// storage type, but its domain column can contain NULL.
 		col.Typ.NotNullable = false
-	}
-
-	outerFilters, ok := scalarAggregateDomainFilters(ctx, outerTags, subID, selective, errorFree, demand)
-	if !ok {
-		return unsupported()
 	}
 
 	parameterKey, err := BindFuncExprImplByPlanExpr(builder.GetContext(), function.SerialFullFunctionName, DeepCopyExprList(columns))
