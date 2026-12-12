@@ -204,15 +204,10 @@ func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) in
 }
 
 // A write may copy its read-side joins, but only over the statement's
-// original table bindings. aggregateDomainFilters separately proves that
-// the graph is repeatable and lock-free before copying any of it.
-func (builder *QueryBuilder) aggregateWriteSourceSafe(root int32, ctx *BindContext, subID int32) bool {
-	for _, filter := range ctx.whereFilters {
-		current, other := correlatedScalarDomainSubqueries(filter, subID)
-		if other || !current && !paginationExpressionSafeWithLiteralCasts(filter, true) {
-			return false
-		}
-	}
+// original table bindings. Let aggregateDomainFilters decide which WHERE
+// predicates can be copied or safely omitted, and check the actual graph
+// for locks and non-repeatable expressions.
+func (builder *QueryBuilder) aggregateWriteSourceSafe(root int32, ctx *BindContext) bool {
 	scans := 0
 	unsafe := builder.subtreeContains(root, func(node *plan.Node) bool {
 		switch node.NodeType {
@@ -388,7 +383,7 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	outerInput := builder.aggregateDomainInput(outerID, ctx)
 	isWrite := builder.legacyDMLSource || builder.qry.StmtType != plan.Query_SELECT
 	if builder.isForUpdate || isWrite &&
-		(!scalar && !quantified || !builder.aggregateWriteSourceSafe(outerInput, ctx, subID)) {
+		(!scalar && !quantified || !builder.aggregateWriteSourceSafe(outerInput, ctx)) {
 		return unsupported()
 	}
 	outerTags, outerFilters, ok := builder.aggregateDomainFilters(outerInput, ctx, columns, subID, selective, errorFree, demand)

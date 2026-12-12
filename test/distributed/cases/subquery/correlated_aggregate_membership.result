@@ -124,6 +124,25 @@ select k,flag from lhs order by k;
 2  ¦  0  𝄀
 3  ¦  0  𝄀
 4  ¦  0
+prepare delete_member from 'delete l from lhs l join pick p on p.k=l.k where l.k>? and l.w in (select count(*) from rhs r where r.k=l.k having count(*)>0)';
+set @skip_k=2;
+set @min_k=1;
+begin;
+execute delete_member using @skip_k;
+select k from lhs order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4
+execute delete_member using @min_k;
+select k from lhs order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4
+rollback;
+deallocate prepare delete_member;
 select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by g) order by k;
 ➤ k[4,32,0]  𝄀
 2  𝄀

@@ -67,6 +67,18 @@ select k,flag from lhs order by k;
 rollback;
 select k,flag from lhs order by k;
 
+-- Each execution must apply the current parameter to the joined write.
+prepare delete_member from 'delete l from lhs l join pick p on p.k=l.k where l.k>? and l.w in (select count(*) from rhs r where r.k=l.k having count(*)>0)';
+set @skip_k=2;
+set @min_k=1;
+begin;
+execute delete_member using @skip_k;
+select k from lhs order by k;
+execute delete_member using @min_k;
+select k from lhs order by k;
+rollback;
+deallocate prepare delete_member;
+
 -- GROUP BY g combines both matched keys, while GROUP BY x keeps them separate.
 select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by g) order by k;
 select k from lhs where w in (select count(*) from rhs where rhs.k<lhs.k group by x%2) order by k;
