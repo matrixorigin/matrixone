@@ -2787,6 +2787,18 @@ func (u *executeUserParams) lend(proc *process.Process) {
 	}
 }
 
+// clearExecuteParams ends this execution's borrow. CALL creates a fresh
+// process per statement, while the prepared handle can outlive the procedure.
+func clearExecuteParams(proc *process.Process, cw ComputationWrapper) {
+	proc.SetPrepareParams(nil)
+	if txn, ok := cw.(*TxnComputationWrapper); ok && txn.preparedStmt != nil {
+		u := &txn.preparedStmt.userParams
+		if i := slices.Index(u.borrowers, proc); i >= 0 {
+			u.borrowers = slices.Delete(u.borrowers, i, i+1)
+		}
+	}
+}
+
 func resetSlice[T any](s []T, n int) []T {
 	if cap(s) < n {
 		return make([]T, n)

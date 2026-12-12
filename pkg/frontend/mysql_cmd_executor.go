@@ -6532,7 +6532,7 @@ func executeStmt(ses *Session,
 	ses.EnterFPrint(FPExecStmt)
 	defer ses.ExitFPrint(FPExecStmt)
 	if _, textExecute := execCtx.stmt.(*tree.Execute); textExecute || execCtx.input.isBinaryProtExecute {
-		defer execCtx.proc.SetPrepareParams(nil)
+		defer clearExecuteParams(execCtx.proc, execCtx.cw)
 	}
 	var cmpBegin time.Time
 	var ret interface{}

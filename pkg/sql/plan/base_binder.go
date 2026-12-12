@@ -56,6 +56,11 @@ var kAlwaysFalseExpr = &plan.Expr{
 	},
 }
 
+// StoredProcedureVariablePrefix distinguishes bare procedure locals from
+// @user variables in plan.VarRef and the process variable resolvers. Reserve
+// this internal name when binding explicit variables, including quoted names.
+const StoredProcedureVariablePrefix = "\x00sp:"
+
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
 	leaveBinding, bindErr := enterViewSchemaBinding(b.GetContext())
 	if bindErr != nil {
@@ -185,7 +190,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 							Typ: makePlan2Type(&typ),
 							Expr: &plan.Expr_V{
 								V: &plan.VarRef{
-									Name:   name,
+									Name:   StoredProcedureVariablePrefix + name,
 									System: false,
 									Global: false,
 								},
@@ -637,6 +642,9 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 }
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
+	if strings.HasPrefix(astExpr.Name, StoredProcedureVariablePrefix) {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "invalid variable name")
+	}
 	typ := types.T_text.ToType()
 	var boundStringDomain uint32
 	var nonStringNull bool
@@ -4648,7 +4656,7 @@ func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.Unresolved
 		variable = cast.Args[0]
 	}
 	ref := variable.GetV()
-	return ref != nil && !ref.System && !ref.Global && ref.Name == variableName
+	return ref != nil && !ref.System && !ref.Global && ref.Name == StoredProcedureVariablePrefix+variableName
 }
 
 // coerceBoolNumericAggregateArg gives SUM/AVG over a BOOL argument the MySQL

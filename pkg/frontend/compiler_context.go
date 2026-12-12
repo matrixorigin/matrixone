@@ -1837,7 +1837,8 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 
 	ctx := tcc.execCtx.reqCtx
 
-	// Procedure locals share ordinary variable lookup, never the system namespace.
+	// Only a bare name bound to a procedure local can read lexical scope.
+	// Explicit @variables always use the caller's user-variable map.
 	if !isSystemVar {
 		if val, ok := resolveStoredProcedureVariable(ctx, varName); ok {
 			return val, nil
@@ -2053,6 +2054,10 @@ func resolveStoredProcedureVariable(ctx context.Context, varName string) (interf
 func resolveStoredProcedureVariableWithType(
 	ctx context.Context, varName string,
 ) (value interface{}, declaredType plan.Type, hasDeclaredType, ok bool) {
+	local, marked := strings.CutPrefix(varName, plan2.StoredProcedureVariablePrefix)
+	if !marked {
+		return nil, plan.Type{}, false, false
+	}
 	inSp, _ := ctx.Value(defines.InSp{}).(bool)
 	if !inSp {
 		return nil, plan.Type{}, false, false
@@ -2062,7 +2067,7 @@ func resolveStoredProcedureVariableWithType(
 		return nil, plan.Type{}, false, false
 	}
 	typeScopes, hasTypeScopes := ctx.Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-	name := strings.ToLower(varName)
+	name := strings.ToLower(local)
 	for i := len(*tmpScope) - 1; i >= 0; i-- {
 		if val, ok := (*tmpScope)[i][name]; ok {
 			if hasTypeScopes && typeScopes != nil && i < len(*typeScopes) {

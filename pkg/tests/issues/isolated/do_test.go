@@ -134,6 +134,25 @@ func TestDoExecutionScope(t *testing.T) {
 			check(t, tc.want)
 		})
 	}
+	t.Run("procedure variable scope", func(t *testing.T) {
+		exec(t, "use do_b")
+		exec(t, "set @x=7")
+		exec(t, `create procedure do_a.p_scope() 'begin
+ declare x int default 2;
+ declare i int default 0;
+ do @direct := @x, @bare := x;
+ prepare pd from ''do @bound := ?, @mixed := @x + x'';
+ while i < 5 do
+ execute pd using @x;
+ set i = i + 1;
+ end while;
+ deallocate prepare pd;
+ end'`)
+		exec(t, "call do_a.p_scope()")
+		var direct, bare, bound, mixed int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @direct,@bare,@bound,@mixed").Scan(&direct, &bare, &bound, &mixed))
+		require.Equal(t, []int{7, 2, 7, 9}, []int{direct, bare, bound, mixed})
+	})
 	t.Run("procedure", func(t *testing.T) {
 		exec(t, "use do_b")
 		exec(t, "set @x=0")

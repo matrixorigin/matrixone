@@ -302,12 +302,16 @@ func evalScalarExpression(
 	// Bind both planning and DATABASE() for the lifetime of this expression,
 	// including the type rebind below. Never change the client's selected DB.
 	previousProcDB := proc.Base.SessionInfo.Database
+	// The derived SELECT disables the session limit. A following statement
+	// in the same COM_QUERY reuses this process without rebuilding SessionInfo.
+	previousSelectLimit := proc.Base.SessionInfo.ApplySQLSelectLimit
 	tempExecCtx := ExecCtx{reqCtx: execCtx.reqCtx, ses: execution, proc: proc, remapDb: remap}
 	defer func() {
 		compiler.SetDatabase(previousDB)
 		compiler.SetExecCtx(execCtx)
 		compiler.tcw = previousCW
 		proc.Base.SessionInfo.Database = previousProcDB
+		proc.Base.SessionInfo.ApplySQLSelectLimit = previousSelectLimit
 		tempExecCtx.Close()
 	}()
 	compiler.SetDatabase(database)

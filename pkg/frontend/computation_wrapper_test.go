@@ -5055,15 +5055,26 @@ func TestResolveVariableIsBinHonorsStoredProcedureScope(t *testing.T) {
 	execCtx.reqCtx = context.WithValue(execCtx.reqCtx, defines.VarScopeTypeKey{}, &typeScopes)
 	execCtx.reqCtx = context.WithValue(execCtx.reqCtx, defines.InSp{}, true)
 
-	value, err := ses.txnCompileCtx.ResolveVariable("V1", false, false)
+	const localV1 = plan2.StoredProcedureVariablePrefix + "V1"
+	value, err := ses.txnCompileCtx.ResolveVariable(localV1, false, false)
 	require.NoError(t, err)
 	require.Equal(t, int64(20), value)
-	isBin, err := ses.txnCompileCtx.ResolveVariableIsBin("V1", false, false)
+	isBin, err := ses.txnCompileCtx.ResolveVariableIsBin(localV1, false, false)
 	require.NoError(t, err)
 	require.False(t, isBin)
-	kind, err := ses.txnCompileCtx.ResolveVariablePrepareParamKind("V1", false, false)
+	kind, err := ses.txnCompileCtx.ResolveVariablePrepareParamKind(localV1, false, false)
 	require.NoError(t, err)
 	require.Equal(t, types.StringConversionInteger, kind)
+
+	value, err = ses.txnCompileCtx.ResolveVariable("V1", false, false)
+	require.NoError(t, err)
+	require.Equal(t, "session-binary", value)
+	isBin, err = ses.txnCompileCtx.ResolveVariableIsBin("V1", false, false)
+	require.NoError(t, err)
+	require.True(t, isBin)
+	kind, err = ses.txnCompileCtx.ResolveVariablePrepareParamKind("V1", false, false)
+	require.NoError(t, err)
+	require.Equal(t, types.StringConversionString, kind)
 
 	for _, test := range []struct {
 		name     string
@@ -5074,7 +5085,7 @@ func TestResolveVariableIsBinHonorsStoredProcedureScope(t *testing.T) {
 		{name: "string_value", expected: types.StringConversionString},
 		{name: "declared_only_outer", expected: types.StringConversionString},
 	} {
-		kind, err = ses.txnCompileCtx.ResolveVariablePrepareParamKind(test.name, false, false)
+		kind, err = ses.txnCompileCtx.ResolveVariablePrepareParamKind(plan2.StoredProcedureVariablePrefix+test.name, false, false)
 		require.NoError(t, err)
 		require.Equal(t, test.expected, kind, test.name)
 	}
@@ -5102,7 +5113,7 @@ func TestResolveVariableIsBinHonorsStoredProcedureScope(t *testing.T) {
 	t.Run("system variables keep their namespace", func(t *testing.T) {
 		for _, local := range []interface{}{nil, int64(0), int64(1)} {
 			scopes[1]["mo_pk_check_by_cn"] = local
-			value, err := ses.txnCompileCtx.ResolveVariable("MO_PK_CHECK_BY_CN", false, false)
+			value, err := ses.txnCompileCtx.ResolveVariable(plan2.StoredProcedureVariablePrefix+"MO_PK_CHECK_BY_CN", false, false)
 			require.NoError(t, err)
 			require.Equal(t, local, value, "ordinary local resolution stays intact")
 			for _, enabled := range []int8{0, 1} {
@@ -5125,7 +5136,6 @@ func TestBuildExecuteUserParamsHonorsStoredProcedureScope(t *testing.T) {
 	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnv(t, 105)
 	defer prepareStmt.Close()
 	require.NoError(t, ses.setUserDefinedVar("local_shadow", "session-binary", "", true))
-	require.NoError(t, ses.setUserDefinedVar("session_only", "session-binary", "", true))
 	scopes := []map[string]interface{}{
 		{"local_only": int64(10), "local_shadow": int64(20)},
 	}
@@ -5133,9 +5143,9 @@ func TestBuildExecuteUserParamsHonorsStoredProcedureScope(t *testing.T) {
 	execCtx.reqCtx = context.WithValue(execCtx.reqCtx, defines.InSp{}, true)
 
 	args := []*plan.Expr{
-		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "local_only"}}},
+		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: plan2.StoredProcedureVariablePrefix + "local_only"}}},
+		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: plan2.StoredProcedureVariablePrefix + "local_shadow"}}},
 		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "local_shadow"}}},
-		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "session_only"}}},
 	}
 	params, paramVals, paramIsBin, _, paramKinds, paramTypes, err := buildExecuteUserParamsWithMemberOfPositions(
 		cw.proc, ses.txnCompileCtx.ResolveVariablePrepareParamKind, args, []int32{0, 1, 2}, nil)

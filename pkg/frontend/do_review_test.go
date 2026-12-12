@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"context"
 	"encoding/binary"
 	"testing"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 func newScalarSQLTestSession(t *testing.T, connID uint32) (*Session, *testConn) {
@@ -219,6 +221,77 @@ func TestPreparedDoMigrationDatabase(t *testing.T) {
 			require.NoError(t, rt.migrateConnectionFrom(&query.MigrateConnFromResponse{}))
 		})
 	}
+}
+
+func TestDoRestoresSQLSelectLimit(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 47)
+	ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetCapability(CLIENT_PROTOCOL_41 | CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS)
+	scalarSQL(t, ses, wire, "set sql_select_limit = 1")
+	scalarSQL(t, ses, wire, "prepare d from 'do 1'")
+	const rows = "select 1 union all select 2 order by 1"
+	requireScalarText(t, scalarSQL(t, ses, wire, rows), "1")
+	packets := scalarSQL(t, ses, wire, "execute d; "+rows)
+	require.NotEmpty(t, packets)
+	requireScalarText(t, packets[1:], "1")
+	const bad = "do @bad := st_point(1,2)"
+	scalarSQL(t, ses, wire, "prepare bad from '"+bad+"'")
+	for _, sql := range []string{bad, "execute bad"} {
+		_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+		require.ErrorContains(t, err, "variable type")
+		require.True(t, ses.GetProc().Base.SessionInfo.ApplySQLSelectLimit, sql)
+	}
+}
+
+func scalarProcedureExec(t *testing.T, ctx context.Context, ses *Session) *backExec {
+	t.Helper()
+	back := ses.GetBackgroundExec(ctx).(*backExec)
+	t.Cleanup(back.Close)
+	// Use the same mocked storage as the client transaction handler.
+	back.backSes.txnHandler.storage = ses.GetTxnHandler().GetStorage()
+	return back
+}
+
+func TestProcedureExecuteReleasesBorrowers(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 48)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	scalarSQL(t, ses, wire, "set @x=7")
+	back := scalarProcedureExec(t, ctx, ses)
+	require.NoError(t, back.Exec(ctx, "prepare pd from 'do @y := ?'"))
+	prepared, err := ses.GetPrepareStmt(ctx, "pd")
+	require.NoError(t, err)
+	for range 5 {
+		var proc *process.Process
+		err = back.execWithProcessHook(ctx, "execute pd using @x", func(_ context.Context, p *process.Process) error {
+			proc = p
+			return nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, proc)
+		require.NotNil(t, prepared.userParams.vec, "the statement still owns its reusable buffer")
+		require.Nil(t, proc.GetPrepareParams())
+		require.Nil(t, proc.GetTypedPrepareParams())
+		require.Empty(t, prepared.userParams.borrowers)
+	}
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @y"), "7")
+	require.NoError(t, back.Exec(ctx, "prepare bad from 'do @y := ?, @bad := st_point(1,2)'"))
+	bad, err := ses.GetPrepareStmt(ctx, "bad")
+	require.NoError(t, err)
+	require.ErrorContains(t, back.Exec(ctx, "execute bad using @x"), "variable type")
+	require.Empty(t, bad.userParams.borrowers)
+}
+
+func TestProcedureDoUserVariableScope(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 50)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	scopes := []map[string]any{{"x": int64(2), "unset": int64(9)}}
+	ctx = context.WithValue(ctx, defines.VarScopeKey{}, &scopes)
+	ctx = context.WithValue(ctx, defines.InSp{}, true)
+	scalarSQL(t, ses, wire, "set @x=7")
+	back := scalarProcedureExec(t, ctx, ses)
+	require.NoError(t, back.Exec(ctx, "do @direct := @x, @local := x, @absent := @unset"))
+	require.NoError(t, back.Exec(ctx, "prepare pd from 'do @bound := ?, @mixed := @x + x'"))
+	require.NoError(t, back.Exec(ctx, "execute pd using @x"))
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @direct = 7 and @local = 2 and @absent is null and @bound = 7 and @mixed = 9"), "1")
 }
 
 func TestDoUsesLiveConnectionID(t *testing.T) {

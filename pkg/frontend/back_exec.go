@@ -794,6 +794,11 @@ func executeStmtInBack(backSes *backSession,
 ) (err error) {
 	execCtx.ses.EnterFPrint(FPExecStmtInBack)
 	defer execCtx.ses.ExitFPrint(FPExecStmtInBack)
+	if _, ok := execCtx.stmt.(*tree.Execute); ok {
+		// Compile replaces EXECUTE with its body. Release the outer bindings
+		// only after all of that body's derived expressions have returned.
+		defer clearExecuteParams(execCtx.proc, execCtx.cw)
+	}
 	var cmpBegin time.Time
 	var ret interface{}
 
