@@ -44,6 +44,26 @@ select id, l, r, s, sub, m, bytes_h from projected_blob_slice_hex order by id;
 2  ¦  E4  ¦  E4  ¦  E4  ¦  E4  ¦  E4  ¦  E4  𝄀
 3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
 drop table projected_blob_slice_hex;
+create table projected_blob_hex_depth_7 as select id, hex(left(x, 1)) as h from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d) d) d) d) d) d) d) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_hex_depth_7' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select id, h from projected_blob_hex_depth_7 order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4B8AD  𝄀
+2  ¦  E4  𝄀
+3  ¦  null
+drop table projected_blob_hex_depth_7;
+create table projected_blob_hex_depth_8 as select id, hex(left(x, 1)) as h from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d) d) d) d) d) d) d) d) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_hex_depth_8' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select id, h from projected_blob_hex_depth_8 order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4B8AD  𝄀
+2  ¦  E4  𝄀
+3  ¦  null
+drop table projected_blob_hex_depth_8;
 select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
 ➤ id[4,32,0]  ¦  r[-1,16383,0]  ¦  s[-1,16383,0]  ¦  rev[-1,16383,0]  𝄀
 1  ¦  61  ¦  61  ¦  61E4B8AD  𝄀

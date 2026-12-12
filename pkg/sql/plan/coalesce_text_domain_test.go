@@ -140,6 +140,14 @@ func TestCoalesceTextDomainDistributesLeftThroughBlobProjectColumn(t *testing.T)
 func TestCoalesceTextDomainProjectedBlobSliceHexMetadata(t *testing.T) {
 	const blob = "coalesce(n_name, cast(n_comment as binary))"
 	const scalar = "(select " + blob + " from nation where n_nationkey = 1 limit 1)"
+	project := func(source string, depth int) string {
+		for i := 0; i < depth; i++ {
+			source = "select x from (" + source + ") d"
+		}
+		return " from (" + source + ") d"
+	}
+	mixed := "select " + blob + " x from nation"
+	binary := "select cast(n_comment as binary(20)) x from nation"
 	for _, slice := range []string{"left(%s, 1)", "right(%s, 1)", "substring(%s, 1, 1)", "substr(%s, 1, 1)", "mid(%s, 1, 1)"} {
 		t.Run(slice, func(t *testing.T) {
 			for _, tc := range []struct {
@@ -147,9 +155,16 @@ func TestCoalesceTextDomainProjectedBlobSliceHexMetadata(t *testing.T) {
 				width       int32
 			}{
 				{scalar, "", 8},
-				{"x", " from (select " + blob + " x from nation) d", 8},
+				{"x", project(mixed, 0), 8},
+				{"x", project(mixed, 7), 8},
+				{"x", project(mixed, 8), 8},
+				{"x", project(mixed, 12), 8},
+				{"(select x" + project(mixed, 8) + " limit 1)", "", 8},
 				{"cast(" + scalar + " as binary(20))", "", 2},
-				{"x", " from (select " + blob + " x from nation limit 3) d", 2},
+				{"cast(x as binary(20))", project(mixed, 8), 2},
+				{"x", project(mixed+" limit 3", 0), 2},
+				{"x", project(mixed+" limit 3", 8), 2},
+				{"x", project(binary, 8), 2},
 			} {
 				sql := "select hex(" + fmt.Sprintf(slice, tc.input) + ")" + tc.from
 				result := rootProjection(t, buildTextDomainPlan(t, sql))[0]

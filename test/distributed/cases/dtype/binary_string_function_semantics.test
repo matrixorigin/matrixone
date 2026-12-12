@@ -31,6 +31,16 @@ select column_name, data_type, character_maximum_length from information_schema.
 select id, l, r, s, sub, m, bytes_h from projected_blob_slice_hex order by id;
 drop table projected_blob_slice_hex;
 
+-- Exercise both sides of the former projection cutoff in CTAS.
+create table projected_blob_hex_depth_7 as select id, hex(left(x, 1)) as h from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d) d) d) d) d) d) d) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_hex_depth_7' and column_name = 'h';
+select id, h from projected_blob_hex_depth_7 order by id;
+drop table projected_blob_hex_depth_7;
+create table projected_blob_hex_depth_8 as select id, hex(left(x, 1)) as h from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d) d) d) d) d) d) d) d) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_hex_depth_8' and column_name = 'h';
+select id, h from projected_blob_hex_depth_8 order by id;
+drop table projected_blob_hex_depth_8;
+
 -- Binary UPPER keeps its bytes while the outer consumers use the selected character domain.
 select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
 -- UPPER on a declared text value converts case. Binary LOWER and its aliases preserve it.

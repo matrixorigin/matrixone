@@ -227,13 +227,14 @@ func (b *baseBinder) preserveProjectedTextHexWidth(expr *Expr) {
 }
 
 func (b *baseBinder) projectedMixedCoalesce(source *Expr) bool {
-	// Follow only the value path the rewrite can distribute over. The depth
-	// limit also bounds projection alias chains during CTE rebinding.
-	for depth := 0; source != nil && depth <= 8; depth++ {
+	// The optimizer can inline arbitrarily deep transparent projections.
+	// Track output identities to stop CTE back-references during rebinding.
+	visited := make(map[[2]int32]struct{})
+	for first := true; source != nil; first = false {
 		for next := forwardedArgument(source); next != nil; next = forwardedArgument(source) {
 			source = next
 		}
-		if depth == 0 && b.stringSourceHasDeclarationBoundary(source, nil, nil) {
+		if first && b.stringSourceHasDeclarationBoundary(source, nil, nil) {
 			return false
 		}
 		if isMixedDomainCoalesce(source) {
@@ -259,6 +260,11 @@ func (b *baseBinder) projectedMixedCoalesce(source *Expr) bool {
 		if node == nil || node.NodeType != plan.Node_PROJECT || int(pos) >= len(node.ProjectList) {
 			return false
 		}
+		key := [2]int32{nodeID, pos}
+		if _, seen := visited[key]; seen {
+			return false
+		}
+		visited[key] = struct{}{}
 		source = node.ProjectList[pos]
 	}
 	return false
