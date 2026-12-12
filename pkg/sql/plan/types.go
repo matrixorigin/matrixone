@@ -397,6 +397,16 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
+	// It is allocated by the first GRAPH_TABLE the statement binds.
+	graphBudget *graphPlanBudget
+	// graphScans holds the table references a GRAPH_TABLE generated for its
+	// base tables. A graph is declared over persistent tables, so such a
+	// reference never binds to a session temporary table of the same name.
+	graphScans map[*tree.TableName]struct{}
+	// graphNames holds the binding names of the GRAPH_TABLE factors written
+	// without an alias, assigned per FROM clause.
+	graphNames        map[*tree.AliasedTableExpr]string
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// mixedDomainCoalesce is set when the statement binds a binary-typed
@@ -1388,6 +1398,7 @@ type OndupUpdateBinder struct {
 	scanTag             int32
 	selectTag           int32
 	tableDef            *plan.TableDef
+	rowAlias            *insertRowAliasBinding
 	targetDBName        string
 	targetTableName     string
 	lowerCaseTableNames int64

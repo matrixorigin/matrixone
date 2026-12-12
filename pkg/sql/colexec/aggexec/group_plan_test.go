@@ -157,6 +157,7 @@ func TestPlanGroupAggregates(t *testing.T) {
 		}, "nulls(1) sum(3) nulls(3) max(1) starcount(1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			run := PlanGroupAggregates(tc.aggs, groupPlanRepeatable)
 			require.Equal(t, strings.Join(strings.Fields(tc.run), " "), groupPlanNames(run.Run))
 			require.Equal(t, groupPlanNames(run.Run) != groupPlanNames(tc.aggs), run.Derived())

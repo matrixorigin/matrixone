@@ -1146,6 +1146,7 @@ func TestMetricPublicationRetryBufferFull(t *testing.T) {
 	} {
 		for _, scenario := range []string{"healthy_key", "recovered_key", "canceled"} {
 			t.Run(capacity.name+"/"+scenario, func(t *testing.T) {
+				t.Parallel()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				base, err := fileservice.NewLocalETLFS("etl", t.TempDir())

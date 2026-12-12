@@ -266,8 +266,10 @@ func (m *lruModel) remove(k string) {
 }
 
 func (m *lruModel) evict() {
-	for i := len(m.keys) - 1; i >= 0 && m.used() > m.capacity; i-- {
+	used := m.used()
+	for i := len(m.keys) - 1; i >= 0 && used > m.capacity; i-- {
 		if k := m.keys[i]; !m.held[k] {
+			used -= m.sizes[k]
 			m.remove(k)
 		}
 	}

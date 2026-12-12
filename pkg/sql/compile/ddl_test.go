@@ -2652,6 +2652,143 @@ func TestAlterTableAddForeignKeyLocksDistinctParentData(t *testing.T) {
 	require.Equal(t, []engine.Relation{child, parentOne, parentTwo}, storageLocks)
 }
 
+func TestAlterTableReindexMergeIndex(t *testing.T) {
+	require.False(t, alterTableReindexMergeIndex(nil, "ix"))
+	require.False(t, alterTableReindexMergeIndex([]*plan2.AlterTable_Action{
+		nil,
+		{Action: &plan2.AlterTable_Action_AlterReindex{AlterReindex: &plan2.AlterTableAlterReIndex{IndexName: "ix", Merge: false}}},
+		{Action: &plan2.AlterTable_Action_AlterReindex{AlterReindex: &plan2.AlterTableAlterReIndex{IndexName: "other", Merge: true}}},
+	}, "ix"))
+	require.True(t, alterTableReindexMergeIndex([]*plan2.AlterTable_Action{
+		{Action: &plan2.AlterTable_Action_AlterReindex{AlterReindex: &plan2.AlterTableAlterReIndex{IndexName: "IX", Merge: true}}},
+	}, "ix"))
+}
+
+func TestAlterTableReindexMergeLocksIgnoredTableWithSnapshotRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		merge            bool
+		optimistic       bool
+		wantErr          uint16
+		wantPlainLocks   []string
+		wantRefreshLocks []string
+	}{
+		{
+			name:             "merge refreshes ignored table snapshot",
+			merge:            true,
+			wantErr:          moerr.ErrTxnNeedRetryWithDefChanged,
+			wantPlainLocks:   []string{"__ft2_store", "__ft2_meta", "__other_ign"},
+			wantRefreshLocks: []string{"__ft2_ign"},
+		},
+		{
+			name:             "rebuild keeps ordinary table lock",
+			merge:            false,
+			wantErr:          moerr.ErrTxnNeedRetryWithDefChanged,
+			wantPlainLocks:   []string{"__ft2_store", "__ft2_meta", "__ft2_ign", "__other_ign"},
+			wantRefreshLocks: nil,
+		},
+		{
+			name:       "optimistic internal merge is rejected before locking",
+			merge:      true,
+			optimistic: true,
+			wantErr:    moerr.ErrNotSupported,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			txnClient, txnOp := newTestTxnClientAndOpWithPessimistic(ctrl)
+			proc.Base.TxnClient = txnClient
+			proc.Base.TxnOperator = txnOp
+			if tc.optimistic {
+				op := mock_frontend.NewMockTxnOperator(ctrl)
+				op.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic}).AnyTimes()
+				op.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+				proc.Base.TxnOperator = op
+			}
+
+			parent := mock_frontend.NewMockRelation(ctrl)
+			parent.EXPECT().GetTableID(gomock.Any()).Return(uint64(10)).AnyTimes()
+			parent.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).AnyTimes()
+
+			db := mock_frontend.NewMockDatabase(ctrl)
+			db.EXPECT().GetDatabaseId(gomock.Any()).Return("1").AnyTimes()
+			db.EXPECT().Relation(gomock.Any(), "t", gomock.Any()).Return(parent, nil).AnyTimes()
+
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).Return(db, nil).AnyTimes()
+
+			getConstraintDef := gostub.Stub(&GetConstraintDef,
+				func(context.Context, engine.Relation) (*engine.ConstraintDef, error) {
+					return &engine.ConstraintDef{}, nil
+				})
+			defer getConstraintDef.Reset()
+			lockDatabaseStub := gostub.Stub(&lockMoDatabase,
+				func(*Compile, string, lock.LockMode) error { return nil })
+			defer lockDatabaseStub.Reset()
+			lockCatalogStub := gostub.Stub(&lockMoTable,
+				func(*Compile, string, string, lock.LockMode) error { return nil })
+			defer lockCatalogStub.Reset()
+			lockOriginStub := gostub.Stub(&lockTable,
+				func(context.Context, engine.Engine, *process.Process, engine.Relation, string, bool) error {
+					return nil
+				})
+			defer lockOriginStub.Reset()
+
+			var plainLocks, refreshLocks []string
+			lockIdxStub := gostub.Stub(&lockIndexTable,
+				func(_ context.Context, _ engine.Database, _ engine.Engine, _ *process.Process, tableName string, defChanged bool) error {
+					require.True(t, defChanged)
+					plainLocks = append(plainLocks, tableName)
+					if tableName == "__other_ign" {
+						return moerr.NewTxnNeedRetryNoCtx()
+					}
+					return nil
+				})
+			defer lockIdxStub.Reset()
+			lockIdxRefreshStub := gostub.Stub(&lockIndexTableForSnapshotRefresh,
+				func(_ context.Context, _ engine.Database, _ engine.Engine, _ *process.Process, tableName string, defChanged bool) error {
+					require.True(t, defChanged)
+					refreshLocks = append(refreshLocks, tableName)
+					return nil
+				})
+			defer lockIdxRefreshStub.Reset()
+
+			alter := &plan2.AlterTable{
+				Database: "db",
+				TableDef: &plan2.TableDef{
+					TblId: 10,
+					Name:  "t",
+					Indexes: []*plan2.IndexDef{
+						{IndexName: "ix", TableExist: true, IndexAlgo: catalog.MoIndexFullText2Algo.ToString(), IndexAlgoTableType: catalog.FullText2Index_TblType_Storage, IndexTableName: "__ft2_store"},
+						{IndexName: "ix", TableExist: true, IndexAlgo: catalog.MoIndexFullText2Algo.ToString(), IndexAlgoTableType: catalog.FullText2Index_TblType_Metadata, IndexTableName: "__ft2_meta"},
+						{IndexName: "ix", TableExist: true, IndexAlgo: catalog.MoIndexFullText2Algo.ToString(), IndexAlgoTableType: catalog.IndexIgnored_TblType, IndexTableName: "__ft2_ign"},
+						{IndexName: "other", TableExist: true, IndexAlgo: catalog.MoIndexFullText2Algo.ToString(), IndexAlgoTableType: catalog.IndexIgnored_TblType, IndexTableName: "__other_ign"},
+					},
+				},
+				Actions: []*plan2.AlterTable_Action{
+					{Action: &plan2.AlterTable_Action_AlterReindex{AlterReindex: &plan2.AlterTableAlterReIndex{
+						IndexName: "ix",
+						Merge:     tc.merge,
+					}}},
+				},
+			}
+			s := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+				Definition: &plan2.DataDefinition_AlterTable{AlterTable: alter},
+			}}}}
+			c := NewCompile("test", "db", "alter table t alter reindex ix fulltext2 merge", "", "", eng, proc, nil, false, nil, time.Now())
+
+			c.stmt = &tree.AlterTable{Options: []tree.AlterTableOption{
+				&tree.AlterOptionAlterReIndex{Name: "ix", Merge: tc.merge, MaxBadRecordsSet: true},
+			}}
+			err := s.AlterTableInplace(c)
+			require.True(t, moerr.IsMoErrCode(err, tc.wantErr), "%v", err)
+			require.Equal(t, tc.wantPlainLocks, plainLocks)
+			require.Equal(t, tc.wantRefreshLocks, refreshLocks)
+		})
+	}
+}
+
 func TestScope_Database(t *testing.T) {
 	dropDbDef := &plan2.DropDatabase{
 		IfExists: false,
