@@ -60,6 +60,19 @@ select k, setval('s',cast(k+50 as varchar)) as n, currval('s') as c, lastval() a
 select currval('s') as c, lastval() as l;
 ➤ c[12,-1,0]  ¦  l[12,-1,0]  𝄀
 53  ¦  53
+create sequence precision_seq start 1;
+prepare precision_stmt from 'select length(cast(t as char)) as width, cast(t as char)=rpad(expected,length(cast(t as char)),''0'') as same_value from (select now(cast(nextval(''precision_seq'') as signed)) as t, cast(now(cast(currval(''precision_seq'') as signed)) as char) as expected from src limit 3) q';
+execute precision_stmt;
+➤ width[-5,64,0]  ¦  same_value[-7,1,0]  𝄀
+23  ¦  1  𝄀
+23  ¦  1  𝄀
+23  ¦  1
+execute precision_stmt;
+➤ width[-5,64,0]  ¦  same_value[-7,1,0]  𝄀
+26  ¦  1  𝄀
+26  ¦  1  𝄀
+26  ¦  1
+deallocate prepare precision_stmt;
 create sequence large_seq start 1;
 truncate table dst;
 insert into dst select result, nextval('large_seq'), currval('large_seq'), lastval() from generate_series(1,16385) g;

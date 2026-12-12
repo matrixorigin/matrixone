@@ -152,11 +152,6 @@ func (p *SequenceProjection) Eval(proc *process.Process, input *batch.Batch, exe
 }
 
 func (p *SequenceProjection) evalRows(proc *process.Process, input *batch.Batch, execs []ExpressionExecutor) error {
-	for _, v := range p.values {
-		if v != nil {
-			v.CleanOnlyData()
-		}
-	}
 	for row := 0; row < input.RowCount(); row++ {
 		window, err := input.Window(row, row+1)
 		if err != nil {
@@ -168,10 +163,19 @@ func (p *SequenceProjection) evalRows(proc *process.Process, input *batch.Batch,
 			if err != nil {
 				return err
 			}
-			if p.values[j] == nil {
-				p.values[j] = vector.NewVec(*v.GetType())
+			dst, typ := p.values[j], v.GetType()
+			if dst == nil {
+				dst = vector.NewVec(*typ)
+				p.values[j] = dst
+			} else if row == 0 {
+				// A new batch or prepared execution can start at a lower scale.
+				dst.Reset(*typ)
+			} else if typ.IsTemporal() && typ.Scale > dst.GetType().Scale {
+				// Temporal values already store microseconds. Widening the
+				// display scale preserves each row's rounded value.
+				dst.SetTypeScale(typ.Scale)
 			}
-			if err = p.values[j].UnionOne(v, 0, proc.Mp()); err != nil {
+			if err = dst.UnionOne(v, 0, proc.Mp()); err != nil {
 				return err
 			}
 		}

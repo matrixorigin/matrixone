@@ -98,3 +98,50 @@ func TestSequenceProjectionBatchAndReset(t *testing.T) {
 		require.Equal(t, base, proc.Mp().CurrNB())
 	}
 }
+
+func TestSequenceProjectionTemporalScale(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.Base.UnixTime = 1_700_000_000_123_456_000
+	base := proc.Mp().CurrNB()
+
+	// Supply the per-row precision directly so the real NOW executor
+	// and the accumulator can be tested without a sequence table.
+	fn, err := function.GetFunctionByName(proc.Ctx, "now", []types.Type{types.T_int64.ToType()})
+	require.NoError(t, err)
+	arg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	exec, err := NewExpressionExecutor(proc, &plan.Expr{
+		Typ: plan.Type{Id: int32(types.T_timestamp), Scale: 6},
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "now"}, Args: []*plan.Expr{arg},
+		}},
+	})
+	require.NoError(t, err)
+	p := &SequenceProjection{columns: []int{0}, values: make([]*vector.Vector, 1)}
+	for _, tc := range []struct {
+		scales []int64
+		want   int32
+	}{
+		{[]int64{1, 6, 3}, 6},
+		{[]int64{2, 1}, 2},
+		{[]int64{0}, 0},
+	} {
+		in := batch.NewWithSize(1)
+		in.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+		require.NoError(t, vector.AppendFixedList(in.Vecs[0], tc.scales, nil, proc.Mp()))
+		in.SetRowCount(len(tc.scales))
+		require.NoError(t, p.evalRows(proc, in, []ExpressionExecutor{exec}))
+		got := p.values[0]
+		require.Equal(t, tc.want, got.GetType().Scale)
+		require.Equal(t, len(tc.scales), got.Length())
+		values := vector.MustFixedColWithTypeCheck[types.Timestamp](got)
+		for i, scale := range tc.scales {
+			require.Equal(t, types.UnixNanoToTimestamp(proc.GetUnixTime()).TruncateToScale(int32(scale)), values[i])
+		}
+		exec.ResetForNextQuery()
+		in.Clean(proc.Mp())
+	}
+	exec.Free()
+	p.Free(proc)
+	require.Equal(t, base, proc.Mp().CurrNB())
+}

@@ -26,6 +26,14 @@ select k, concat(nextval('s'),'-',currval('s'),'-',lastval()) as vals from src o
 select k, setval('s',cast(k+50 as varchar)) as n, currval('s') as c, lastval() as l from src order by k;
 select currval('s') as c, lastval() as l;
 
+-- Each NOW call rounds to its own precision. The output vector must
+-- display enough digits for every row and recompute that scale on reuse.
+create sequence precision_seq start 1;
+prepare precision_stmt from 'select length(cast(t as char)) as width, cast(t as char)=rpad(expected,length(cast(t as char)),''0'') as same_value from (select now(cast(nextval(''precision_seq'') as signed)) as t, cast(now(cast(currval(''precision_seq'') as signed)) as char) as expected from src limit 3) q';
+execute precision_stmt;
+execute precision_stmt;
+deallocate prepare precision_stmt;
+
 -- Cross input batch boundaries and verify all persisted values.
 create sequence large_seq start 1;
 truncate table dst;
