@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"encoding/hex"
 	"fmt"
 	"math"
 	"testing"
@@ -295,6 +296,98 @@ func TestLegacyExplicitTemporalDefaultCreateTableSQLReplay(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReleasedTimestampNoArgDefaultReplay(t *testing.T) {
+	// mo_catalog.mo_columns att_default and attr_update from official v4.2.9
+	// (6c05e42) for TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP() ON UPDATE CURRENT_TIMESTAMP().
+	const catalogOnUpdate = "0a580a0808351001200628063a4c0a142080808080d043420b636173745f73747269637412260a060835100128063a1c0a1a" +
+		"2080808080900b421163757272656e745f74696d657374616d70120c0a0808351001200628065a00121363757272656e745f74696d657374616d702829"
+	updateData, err := hex.DecodeString(catalogOnUpdate)
+	require.NoError(t, err)
+	defaultData, err := hex.DecodeString(catalogOnUpdate + "1801")
+	require.NoError(t, err)
+	var stored planpb.Default
+	require.NoError(t, proto.Unmarshal(defaultData, &stored))
+	var storedUpdate planpb.OnUpdate
+	require.NoError(t, proto.Unmarshal(updateData, &storedUpdate))
+
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
+	proc.Base.UnixTime = at.UnixNano()
+	mock := NewMockOptimizer(false, proc)
+	build := func(sql string) (*planpb.TableDef, error) {
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
+		if err != nil {
+			return nil, err
+		}
+		return p.GetDdl().GetCreateTable().TableDef, nil
+	}
+	assertTimestamp := func(expr *planpb.Expr, want time.Time) {
+		t.Helper()
+		executor, err := colexec.NewExpressionExecutor(proc, expr)
+		require.NoError(t, err)
+		defer executor.Free()
+		out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+		require.NoError(t, err)
+		require.False(t, out.IsNull(0))
+		require.Equal(t, types.UnixNanoToTimestamp(want.UnixNano()), vector.GetFixedAtWithTypeCheck[types.Timestamp](out, 0))
+	}
+
+	assertDefault := func(col *planpb.ColDef, want time.Time) {
+		t.Helper()
+		expr, err := getDefaultExprForAssignment(t.Context(), col, "", proc, false)
+		require.NoError(t, err)
+		assertTimestamp(expr, want)
+	}
+	builder := NewQueryBuilder(planpb.Query_UPDATE, &mock.ctxt, false, false)
+	assertOnUpdate := func(col *planpb.ColDef) {
+		t.Helper()
+		expr, err := builder.bindUpdateAutomaticValue(col, false)
+		require.NoError(t, err)
+		assertTimestamp(expr, at)
+	}
+
+	source, err := build("CREATE TABLE official_default (id INT PRIMARY KEY, v TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6))")
+	require.NoError(t, err)
+	source.Cols[1].Default = &stored
+	source.Cols[1].OnUpdate = &storedUpdate
+	assertDefault(source.Cols[1], at)
+	assertOnUpdate(source.Cols[1])
+
+	show, stmt, _, _, err := ConstructCreateTableSQLWithDependencies(&mock.ctxt, source, nil)
+	require.NoError(t, err)
+	defer stmt.Free()
+	cdc, _, err := ConstructCreateTableSQL(nil, source, nil, true, nil)
+	require.NoError(t, err)
+	for _, sql := range []string{show, cdc} {
+		require.Contains(t, sql, "DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)")
+		replayed, err := build(sql)
+		require.NoError(t, err)
+		assertDefault(replayed.Cols[1], at)
+		assertOnUpdate(replayed.Cols[1])
+	}
+
+	_, err = build("CREATE TABLE rejected (v TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP())")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidDefault), "got %v", err)
+	for _, definition := range []string{
+		"v TIMESTAMP DEFAULT CURRENT_TIMESTAMP()",
+		"v TIMESTAMP(6) DEFAULT (CURRENT_TIMESTAMP())",
+	} {
+		current, err := build("CREATE TABLE current_default (" + definition + ")")
+		require.NoError(t, err)
+		assertDefault(current.Cols[0], at.Truncate(time.Second))
+	}
+	unchanged, err := proto.Marshal(&stored)
+	require.NoError(t, err)
+	require.Equal(t, defaultData, unchanged, "the persisted default must stay unchanged")
+	unchanged, err = proto.Marshal(&storedUpdate)
+	require.NoError(t, err)
+	require.Equal(t, updateData, unchanged, "the persisted ON UPDATE must stay unchanged")
 }
 
 func TestLegacyTimestampZeroAdmissionAndReplay(t *testing.T) {

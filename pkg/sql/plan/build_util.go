@@ -1272,7 +1272,7 @@ func buildDefaultExprWithColumnsForceDomain(
 		// implicit defaults) and verifies the schema and bindings separately.
 		_, archiveReplay := TableDumpSchemaReplay(bindCtx)
 		if purpose == defaultExprForDDL && !archiveReplay && !isExpressionDefault &&
-			(typ.Id == int32(types.T_timestamp) || typ.Id == int32(types.T_datetime)) {
+			acceptsCurrentTimestampDefault(typ) {
 			if scale, ok := currentTimestampDefaultFSP(defaultFunc); ok && scale != typ.Scale {
 				return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
 			}
@@ -1415,6 +1415,11 @@ func buildDefaultExprWithColumnsForceDomain(
 	}, nil
 }
 
+func acceptsCurrentTimestampDefault(typ plan.Type) bool {
+	// typeswitch:partial Only TIMESTAMP and DATETIME accept CURRENT_TIMESTAMP as a bare default clause.
+	return typ.Id == int32(types.T_timestamp) || typ.Id == int32(types.T_datetime)
+}
+
 func currentTimestampDefaultFSP(fn *plan.Function) (int32, bool) {
 	if fn.GetFunc() == nil {
 		return 0, false
@@ -1429,6 +1434,29 @@ func currentTimestampDefaultFSP(fn *plan.Function) (int32, bool) {
 		}
 	}
 	return 0, false
+}
+
+// legacyNoArgCurrentTimestamp recognizes a stored call from the producer
+// that bound an omitted precision as six. Current DDL records zero on the
+// function node, even when an outer assignment cast has a higher scale.
+func legacyNoArgCurrentTimestamp(expr *plan.Expr) *plan.Function {
+	source := temporalDefaultSource(expr)
+	if source == nil || source.Typ.Id != int32(types.T_timestamp) || source.Typ.Scale != 6 {
+		return nil
+	}
+	fn := source.GetF()
+	if scale, ok := currentTimestampDefaultFSP(fn); ok && scale == 0 && len(fn.Args) == 0 {
+		return fn
+	}
+	return nil
+}
+
+func restoreStoredTemporalPrecision(expr *plan.Expr, typ plan.Type) {
+	if acceptsCurrentTimestampDefault(typ) {
+		if fn := legacyNoArgCurrentTimestamp(expr); fn != nil {
+			fn.Args = []*plan.Expr{makePlan2Int64ConstExprWithType(6)}
+		}
+	}
 }
 
 // Admission must precede catalog publication: older VALUE_SCAN consumers cannot
@@ -3298,6 +3326,7 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef, ownerDb string) (*Expr,
 		}, nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
+	restoreStoredTemporalPrecision(newDefExpr, d.Typ)
 	err := replaceFuncId(ctx, newDefExpr)
 	if err != nil {
 		return newDefExpr, err

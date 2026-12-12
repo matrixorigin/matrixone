@@ -347,7 +347,7 @@ func constructCreateTableSQLWithCommentFormat(
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
-				if renderPublicDefault && (col.Typ.Id == int32(types.T_timestamp) || col.Typ.Id == int32(types.T_datetime)) {
+				if renderPublicDefault && acceptsCurrentTimestampDefault(col.Typ) {
 					defaultSQL = formatTemporalDefaultForReplay(defaultSQL, col.Default.Expr, col.Typ)
 				}
 				if legacyDumpDefaults {
@@ -363,8 +363,12 @@ func constructCreateTableSQLWithCommentFormat(
 
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil {
 				onUpdateSQL := col.OnUpdate.OriginString
-				if renderPublicDefault && col.Typ.Id == int32(types.T_timestamp) && col.Typ.Scale > 0 {
-					onUpdateSQL = formatImplicitTimestampPrecision(onUpdateSQL, col.OnUpdate.Expr, col.Typ.Scale)
+				if renderPublicDefault && acceptsCurrentTimestampDefault(col.Typ) {
+					if fn := legacyNoArgCurrentTimestamp(col.OnUpdate.Expr); fn != nil {
+						onUpdateSQL = strings.ToUpper(fn.Func.ObjName) + "(6)"
+					} else if col.Typ.Id == int32(types.T_timestamp) && col.Typ.Scale > 0 {
+						onUpdateSQL = formatImplicitTimestampPrecision(onUpdateSQL, col.OnUpdate.Expr, col.Typ.Scale)
+					}
 				}
 				buf.WriteString(" ON UPDATE " + onUpdateSQL)
 			}
@@ -2127,15 +2131,15 @@ func formatTableDumpHashDefault(origin string, expr *plan.Expr) string {
 	return formatStr(origin)
 }
 
-func temporalDefaultSource(expr *plan.Expr) *plan.Function {
+func temporalDefaultSource(expr *plan.Expr) *plan.Expr {
 	fn := expr.GetF()
 	switch fn.GetFunc().GetObjName() {
 	case "cast", "cast_strict":
 		if len(fn.Args) == 2 && !fn.SyntaxExplicitCast {
-			fn = fn.Args[0].GetF()
+			return fn.Args[0]
 		}
 	}
-	return fn
+	return expr
 }
 
 // The legacy implicit TIMESTAMP builder stores CURRENT_TIMESTAMP() as the
@@ -2145,7 +2149,7 @@ func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int3
 	if origin != "CURRENT_TIMESTAMP()" {
 		return origin
 	}
-	fn := temporalDefaultSource(expr)
+	fn := temporalDefaultSource(expr).GetF()
 	if fn.GetFunc().GetObjName() == "current_timestamp" && len(fn.Args) == 1 {
 		if boundScale, ok := temporalFunctionFSPFromPlanExpr(fn.Args[0]); ok && boundScale == scale {
 			return fmt.Sprintf("CURRENT_TIMESTAMP(%d)", boundScale)
@@ -2155,6 +2159,13 @@ func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int3
 }
 
 func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Type) string {
+	if fn := legacyNoArgCurrentTimestamp(expr); fn != nil {
+		sql := strings.ToUpper(fn.Func.ObjName) + "(6)"
+		if typ.Scale != 6 || strings.HasPrefix(origin, "(") {
+			return "(" + sql + ")"
+		}
+		return sql
+	}
 	if strings.HasPrefix(origin, "(") {
 		return origin
 	}
@@ -2163,7 +2174,7 @@ func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Typ
 	}
 	// Use the existing expression DEFAULT syntax so the function keeps its
 	// stored precision and the normal assignment cast still owns rounding.
-	if scale, ok := currentTimestampDefaultFSP(temporalDefaultSource(expr)); ok && scale != typ.Scale {
+	if scale, ok := currentTimestampDefaultFSP(temporalDefaultSource(expr).GetF()); ok && scale != typ.Scale {
 		return "(" + origin + ")"
 	}
 	return origin
