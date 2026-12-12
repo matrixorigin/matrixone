@@ -210,11 +210,16 @@ choice of which table switches is unchanged.
   bypass these caches. On downgrade, or after a suspected invalidation failure,
   use a fresh disposable cache directory on the stopped instance; never remove
   authoritative storage or another instance's live cache.
-- For authoritative LocalFS/LocalETLFS data, create-only writes require native
-  atomic rename without replacement. Before upgrade, test create, duplicate
-  rejection and read-back on a disposable path on the actual mount. Mounts
-  without that capability reject creates; a plain rename would overwrite the
-  winner. This requirement does not apply to writing objects through the S3 API.
+- For authoritative LocalFS/LocalETLFS data, create-only writes prefer atomic
+  rename without replacement. On unsupported operations (including Linux NFS
+  rejecting rename flags with EINVAL), use 4.2-dev's exclusive hard link and
+  immediately unlink the staging name. Neither path overwrites a winner.
+  A crash between link and unlink, or an unlink failure (logged), can leave a
+  staging link retaining space. Inspect leftovers only with writers stopped;
+  never sweep a live root. An I/O error is not a signal to try another method.
+  Before upgrade, test create, duplicate rejection and read-back on the actual
+  mount. A mount supporting neither method cannot be used for creates.
+  This requirement does not apply to writing objects through the S3 API.
   To check a target mount without modifying live objects, build the candidate's
   `pkg/fileservice` Go test binary for the target OS/arch and run
   `TMPDIR=/disposable/dir/on/the/mount ./fileservice.test -test.v -test.run '^TestPublishLocalFileTransfersStagingName$'`

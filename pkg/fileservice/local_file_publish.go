@@ -15,10 +15,14 @@
 package fileservice
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"go.uber.org/zap"
 )
 
 // Check early so a known duplicate does not consume a caller's input stream.
@@ -35,8 +39,7 @@ func checkLocalFileAbsent(dst, name string) error {
 	}
 }
 
-// publishLocalFile installs a complete, closed staging file and consumes the
-// staging name atomically, including on create-only writes. A directory sync
+// publishLocalFile installs a complete, closed staging file. A directory sync
 // error occurs after publication, so the caller no longer owns the staging name.
 func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
 	dir, err := openLocalDir(filepath.Dir(dst))
@@ -48,15 +51,35 @@ func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
 		if err := os.Rename(staged, dst); err != nil {
 			return false, err
 		}
-	} else if err := renameLocalFileNoReplace(staged, dst); err != nil {
+	} else if err := createLocalFile(staged, dst, renameLocalFileNoReplace); err != nil {
 		if os.IsExist(err) {
 			return false, moerr.NewFileAlreadyExistsNoCtx(name)
 		}
-		// An unsupported filesystem must not fall back to a check-then-rename
-		// (can overwrite a concurrent winner) or link-then-unlink (two owners).
-		return false, &os.LinkError{Op: "atomic rename without replacement", Old: staged, New: dst, Err: err}
+		return false, err
 	}
 	return true, dir.Sync()
+}
+
+func createLocalFile(staged, dst string, renameNoReplace func(string, string) error) error {
+	err := renameNoReplace(staged, dst)
+	if err == nil {
+		return nil
+	}
+	// Linux NFS rejects nonzero rename flags with EINVAL. Only fall back
+	// on unsupported operations, never on an ambiguous I/O failure.
+	if err != syscall.EINVAL && !errors.Is(err, errors.ErrUnsupported) {
+		return &os.LinkError{Op: "atomic rename without replacement", Old: staged, New: dst, Err: err}
+	}
+	// Like 4.2-dev, link the complete file without replacing a winner.
+	// Once linked, do not report a cleanup error as a failed create or
+	// retry removal later: the staging name could have been reused.
+	if err := os.Link(staged, dst); err != nil {
+		return err
+	}
+	if err := os.Remove(staged); err != nil && !os.IsNotExist(err) {
+		logutil.Warn("fileservice: published local file but could not remove staging link", zap.Error(err))
+	}
+	return nil
 }
 
 // Once published, a reused staging name might belong to another writer.

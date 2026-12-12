@@ -17,6 +17,7 @@ package fileservice
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -30,8 +31,7 @@ func TestPublishLocalFileTransfersStagingName(t *testing.T) {
 	published, err := publishLocalFile(staged, dst, "nested/object", false)
 	require.NoError(t, err)
 	require.True(t, published)
-	// No caller cleanup here: even if the writer dies immediately, deleting
-	// dst cannot leave the published contents held by a staging link.
+	// On either path the caller has no staging cleanup left after success.
 	require.NoFileExists(t, staged)
 
 	require.NoError(t, os.WriteFile(staged, []byte("next writer"), 0600))
@@ -47,4 +47,39 @@ func TestPublishLocalFileTransfersStagingName(t *testing.T) {
 	got, err = os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, "winner", string(got))
+}
+
+func TestCreateLocalFileWithoutExclusiveRename(t *testing.T) {
+	for _, reason := range []error{syscall.EINVAL, syscall.ENOSYS, syscall.EOPNOTSUPP} {
+		t.Run(reason.Error(), func(t *testing.T) {
+			root := t.TempDir()
+			staged, dst := filepath.Join(root, ".tmp.test"), filepath.Join(root, "file")
+			unsupported := func(string, string) error { return reason }
+			require.NoError(t, os.WriteFile(staged, []byte("winner"), 0600))
+			require.NoError(t, createLocalFile(staged, dst, unsupported))
+			require.NoFileExists(t, staged)
+
+			require.NoError(t, os.WriteFile(staged, []byte("loser"), 0600))
+			err := createLocalFile(staged, dst, unsupported)
+			require.True(t, os.IsExist(err), "%v", err)
+			got, err := os.ReadFile(dst)
+			require.NoError(t, err)
+			require.Equal(t, "winner", string(got))
+			// The failed caller still owns its staging file.
+			got, err = os.ReadFile(staged)
+			require.NoError(t, err)
+			require.Equal(t, "loser", string(got))
+		})
+	}
+	for _, reason := range []error{syscall.EIO, syscall.EACCES, syscall.EEXIST} {
+		t.Run(reason.Error(), func(t *testing.T) {
+			root := t.TempDir()
+			staged, dst := filepath.Join(root, ".tmp.test"), filepath.Join(root, "file")
+			require.NoError(t, os.WriteFile(staged, []byte("data"), 0600))
+			err := createLocalFile(staged, dst, func(string, string) error { return reason })
+			require.ErrorIs(t, err, reason)
+			require.NoFileExists(t, dst)
+			require.FileExists(t, staged)
+		})
+	}
 }
