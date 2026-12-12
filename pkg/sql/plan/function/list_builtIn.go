@@ -2868,6 +2868,48 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `__mo_starlark_udf`: a CREATE FUNCTION ... LANGUAGE starlark
+	// call. Arguments are the catalog body, a NULL of the return type and the
+	// declared arguments; the result has the return type.
+	{
+		functionId: STARLARK_UDF,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    scriptUdfTypeCheck(StarlarkTypeSupported),
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				volatile:   true,
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[1]
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpStarlarkUdf().eval
+				},
+			},
+		},
+	},
+
+	// function `__mo_jq_udf`: a CREATE FUNCTION ... LANGUAGE jq call
+	{
+		functionId: JQ_UDF,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    scriptUdfTypeCheck(JqTypeSupported),
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				volatile:   true,
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[1]
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpJqUdf().eval
+				},
+			},
+		},
+	},
+
 	// function `llm_chat`
 	{
 		functionId: LLM_CHAT,
