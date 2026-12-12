@@ -1,3 +1,10 @@
+drop view if exists cte_view;
+drop table if exists cte_insert_table;
+drop table if exists MyEmployees;
+drop table if exists product;
+drop table if exists emp;
+drop table if exists employees_mgr;
+
 create table employees_mgr(id int primary key not null,name varchar(25));
 insert into employees_mgr values(333,'ami'),(198,'lucky'),(29,'jack'),(692,'sammi');
 CREATE TABLE emp(id INT PRIMARY KEY NOT NULL,name VARCHAR(100) NOT NULL,manager_id INT NULL,INDEX (manager_id),FOREIGN KEY (manager_id) REFERENCES employees_mgr(id));
@@ -151,7 +158,7 @@ emp_cte as (
     select ec.id,ec.manager_id,ec.name from emp_cte ec join emp e on ec.manager_id = e.id
     )
 SELECT ManagerID, EmployeeID, Title
-FROM DirectReports union all select id,manager_id,name from emp_cte ORDER BY ManagerID;
+FROM DirectReports union all select id,manager_id,name from emp_cte ORDER BY ManagerID, EmployeeID;
 
 -- recursive cte: prepare
 prepare stmt from 'with recursive cte_ab_8(id,manager_id,name) as(select p.id,p.manager_id,p.name from emp p where manager_id is null union all select p.id,p.manager_id,p.name from emp p join cte_ab_8 c on p.manager_id= c.id) select * from cte_ab_8';
@@ -273,3 +280,10 @@ WITH RECURSIVE DirectReports(ManagerID, EmployeeID, Title, EmployeeLevel) AS
         ON e.ManagerID = d.EmployeeID
 )
 update DirectReports set Title='manager assistant' where ManagerID=273;
+
+drop view cte_view;
+drop table cte_insert_table;
+drop table MyEmployees;
+drop table product;
+drop table emp;
+drop table employees_mgr;

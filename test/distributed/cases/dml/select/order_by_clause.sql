@@ -174,3 +174,18 @@ group by cube(id, k)
 order by id + 0, grouping(id), grouping(k), source_k + 0;
 
 drop table order_alias_shadow;
+
+-- Set-operation aliases use case-insensitive lookup and keep their output spelling.
+select 2 as `AliasX` union all select 1 order by `AliasX`;
+select 2 as `AliasX` union distinct select 1 order by aliasx;
+(select 2 as `AliasX` union all select 1) intersect (select 1 union all select 2) order by `ALIASX`;
+(select 2 as `AliasX` union all select 1) except select 3 order by aliasx;
+select 2 as `Älias` union all select 1 order by `älias` + 0;
+
+-- Duplicate set-output names are ambiguous even when their spelling differs.
+select 2 as x, 10 as X union all select 1, 20 order by x;
+select 2 as x, 10 as X union distinct select 1, 20 order by x;
+select 2 as x, 10 as X intersect select 2, 10 order by x;
+select 2 as x, 10 as X except select 1, 20 order by x;
+select 2 as x, 10 as x union all select 1, 20 order by x;
+select 2 as x, 10 as X union all select 1, 20 order by 1;
