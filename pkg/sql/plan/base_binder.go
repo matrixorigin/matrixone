@@ -6885,6 +6885,11 @@ func foldTemporalTextConstant(proc *process.Process, expr *Expr) *Expr {
 	if temporalIntegerSource(expr) && isExplicitPreparedCast(expr) {
 		return expr
 	}
+	return materializeTemporalTextConstant(proc, expr)
+}
+
+// materializeTemporalTextConstant keeps expr when folding fails or would warn.
+func materializeTemporalTextConstant(proc *process.Process, expr *Expr) *Expr {
 	if !function.IsTemporalTextDiagnosticCall(expr) {
 		return expr
 	}
