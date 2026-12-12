@@ -684,8 +684,10 @@ func executeStmtInBack(backSes *backSession,
 	var cmpBegin time.Time
 	var ret interface{}
 
-	if backSes.procedureReadOnly && statementRequiresPersistentWriteAccess(backSes, execCtx.stmt, backSes.GetDatabaseName()) {
-		return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
+	if backSes.procedureReadOnly {
+		if err = checkReadOnlyStatement(backSes, execCtx, nil, execCtx.stmt); err != nil {
+			return err
+		}
 	}
 	if err = checkProcedureProtectedWrites(execCtx.reqCtx, backSes, execCtx.stmt, nil); err != nil {
 		return err

@@ -213,3 +213,47 @@ func TestReviewTemporaryJoinTargets(t *testing.T) {
 		require.Equal(t, write, statementRequiresPersistentWriteAccess(ses, parseReadOnlyStatement(t, sql), "db"), sql)
 	}
 }
+
+func TestReadOnlyProcedureExecute(t *testing.T) {
+	ctx := t.Context()
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	ses.AddTempTable("tmpdb", "p", "tmp_1")
+	th := ses.GetTxnHandler()
+	th.txnOp = newTestTxnOp()
+	th.txnReadOnly = true
+	defer th.invalidateTxnUnsafe()
+
+	child := newBackSession(ses, nil, "tmpdb", nil)
+	defer child.Close()
+	child.respr = &NullResp{database: "tmpdb"}
+	child.upstream = ses
+	child.inheritProcedureAccess(ses)
+	nested := newBackSession(child, nil, "tmpdb", nil)
+	defer nested.Close()
+	nested.respr = &NullResp{database: "tmpdb"}
+	nested.upstream = ses
+	nested.inheritProcedureAccess(child)
+
+	prepare := func(db string) {
+		st, err := parsers.ParseOne(ctx, dialect.MYSQL, "insert into p values(7)", 1)
+		require.NoError(t, err)
+		require.NoError(t, ses.SetPrepareStmt(ctx, "s", &PrepareStmt{Name: "s", PrepareStmt: st, defaultDatabase: db}))
+	}
+	prepare("persistent")
+	execute := parseReadOnlyStatement(t, "execute s")
+	deallocate := parseReadOnlyStatement(t, "deallocate prepare s")
+	for _, back := range []*backSession{child, nested} {
+		ec := &ExecCtx{reqCtx: ctx, ses: back, stmt: execute}
+		err := executeStmtInBack(back, nil, ec)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction), "%v", err)
+		require.Equal(t, uint16(1792), err.(*moerr.Error).MySQLCode())
+		require.NoError(t, checkReadOnlyStatement(back, ec, nil, deallocate))
+	}
+	require.True(t, nested.RemovePrepareStmt("s"))
+	ec := &ExecCtx{reqCtx: ctx, ses: nested, stmt: execute}
+	require.Error(t, executeStmtInBack(nested, nil, ec))
+	prepare("tmpdb")
+	nested.SetDatabaseName("persistent")
+	require.NoError(t, checkReadOnlyStatement(nested, ec, nil, execute))
+}

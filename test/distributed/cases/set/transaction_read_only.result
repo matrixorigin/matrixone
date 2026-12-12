@@ -39,4 +39,31 @@ Cannot execute statement in a READ ONLY transaction.
 rollback;
 set session transaction read write;
 deallocate prepare ro_ins;
+drop procedure if exists ro_dynamic;
+drop procedure if exists ro_nested;
+drop procedure if exists ro_temporary;
+create temporary table txn_ro_tmp (id int);
+create procedure ro_dynamic() 'begin prepare s from ''insert into txn_ro values(7)''; execute s; end';
+create procedure ro_nested() 'begin call ro_dynamic(); end';
+create procedure ro_temporary() 'begin prepare s from ''insert into txn_ro_tmp values(8)''; execute s; deallocate prepare s; end';
+start transaction read only;
+call ro_dynamic();
+Cannot execute statement in a READ ONLY transaction.
+deallocate prepare s;
+call ro_nested();
+Cannot execute statement in a READ ONLY transaction.
+deallocate prepare s;
+call ro_temporary();
+select id from txn_ro_tmp;
+id
+8
+rollback;
+select id from txn_ro order by id;
+id
+1
+2
+drop procedure ro_temporary;
+drop procedure ro_nested;
+drop procedure ro_dynamic;
+drop temporary table txn_ro_tmp;
 drop table txn_ro;

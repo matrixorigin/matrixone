@@ -103,13 +103,30 @@ func enforceReadOnlyTxnAccessMode(ses *Session, execCtx *ExecCtx, input *UserInp
 		return nil
 	}
 
+	err := checkReadOnlyStatement(ses, execCtx, input, stmt)
+	if !active && moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction) {
+		// Admission precedes Create. A rejected implicit write is itself
+		// the next transaction, even though it never opens a workspace.
+		th := ses.GetTxnHandler()
+		th.mu.Lock()
+		th.nextAccessMode = tree.ACCESS_MODE_NONE
+		th.mu.Unlock()
+	}
+	return err
+}
+
+// Procedure EXECUTE and client EXECUTE share the session's prepared statements.
+// Resolve the target before compilation, while the original name is available.
+func checkReadOnlyStatement(ses FeSession, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) error {
 	// Text EXECUTE carries the name. Binary EXECUTE already borrows the
 	// prepared AST. Both must use the database captured at PREPARE time.
 	db := ses.GetDatabaseName()
-	if execute, ok := stmt.(*tree.Execute); ok || input.isBinaryProtExecute {
-		name := input.stmtName
+	if execute, ok := stmt.(*tree.Execute); ok || (input != nil && input.isBinaryProtExecute) {
+		var name string
 		if ok {
 			name = string(execute.Name)
+		} else {
+			name = input.stmtName
 		}
 		prepared, err := ses.GetPrepareStmt(execCtx.reqCtx, name)
 		if err != nil {
@@ -121,14 +138,6 @@ func enforceReadOnlyTxnAccessMode(ses *Session, execCtx *ExecCtx, input *UserInp
 		db = dst
 	}
 	if statementRequiresPersistentWriteAccess(ses, stmt, db) {
-		// Admission precedes Create. A rejected implicit write is itself
-		// the next transaction, even though it never opens a workspace.
-		if !active {
-			th := ses.GetTxnHandler()
-			th.mu.Lock()
-			th.nextAccessMode = tree.ACCESS_MODE_NONE
-			th.mu.Unlock()
-		}
 		return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
 	}
 	return nil
