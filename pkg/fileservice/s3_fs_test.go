@@ -1454,8 +1454,6 @@ func TestS3FSRangeCacheWaitStopsOnCancel(t *testing.T) {
 	}
 }
 
-
-
 func TestS3FSColdLockReadEligibility(t *testing.T) {
 	fs := &S3FS{memCache: &MemCache{}, diskCache: &DiskCache{}}
 	ctx := WithSmallExtentReads(t.Context())
