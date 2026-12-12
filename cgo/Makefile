@@ -13,7 +13,7 @@ OPT_LV := -O3 -ffast-math -ftree-vectorize -funroll-loops
 # into an optimized -O3 build while provenance advertised cpu-debug.
 COMMON_CFLAGS = -g $(OPT_LV) -Wall -Werror -fPIC -I../thirdparties/install/include
 CFLAGS = -std=c11 $(COMMON_CFLAGS)
-OBJS := usearchex.o
+OBJS := usearchex.o pbitmap.o
 CUDA_OBJS :=
 LDFLAGS := -L../thirdparties/install/lib -lusearch_c
 TARGET_LIB := libmo.so

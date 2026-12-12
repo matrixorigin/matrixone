@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	ivfpqplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/stretchr/testify/require"
 )
 
@@ -120,12 +119,6 @@ func TestNewSearchRejectsInvalidScans(t *testing.T) {
 	require.ErrorContains(t, err, "does not match the index base column type")
 	_, err = newSearch(proc, ivfpqSpec(t, types.T_array_float32, params), ivfpqRequest(types.T_array_float64, 1))
 	require.ErrorContains(t, err, "must be a float32 array")
-}
-
-func TestPostFilterBudgetIsPostFilterLimit(t *testing.T) {
-	for _, k := range []uint64{1, 2, 10, 100, 1000} {
-		require.Equal(t, overfetch.PostFilterLimit(k), Hooks{}.PostFilterCandidateBudget(k))
-	}
 }
 
 func TestNewSearchIterative(t *testing.T) {
@@ -249,4 +242,16 @@ func TestNewSearchRejectsUnstorableQuery(t *testing.T) {
 	_, err = newSearch(proc, ivfpqSpec(t, types.T_array_float32, `{"op_type":"vector_l2_ops"}`), req)
 	code, _ = moerr.GetMoErrCode(err)
 	require.Equal(t, moerr.ErrIndexVectorOutOfRange, code, "%v", err)
+}
+
+func TestExplainSettingsIterative(t *testing.T) {
+	opts, err := ivfpqplan.EncodeScanOptions(ivfpqplan.ScanOptions{Iterative: true})
+	require.NoError(t, err)
+	spec := &plan.IndexSearchScan{AlgoOptions: opts, Index: &plan.IndexDef{IndexAlgoParams: `{"op_type":"vector_l2_ops"}`}}
+	settings, err := Hooks{}.ExplainSettings(spec, true)
+	require.NoError(t, err)
+	require.Contains(t, settings, "Iterative: true")
+	settings, err = Hooks{}.ExplainSettings(spec, false)
+	require.NoError(t, err)
+	require.Empty(t, settings, "compact output keeps its text")
 }

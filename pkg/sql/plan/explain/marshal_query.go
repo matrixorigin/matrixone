@@ -268,8 +268,6 @@ func (m MarshalNodeImpl) GetNodeTitle(ctx context.Context, options *ExplainOptio
 		return "postdml", nil
 	case plan.Node_TABLE_CLONE:
 		return "table_clone", nil
-	case plan.Node_ADAPTIVE_TOP:
-		return "adaptive_top", nil
 	case plan.Node_VECTOR_QUERY_TOP:
 		return "vector_query_top", nil
 	case plan.Node_VECTOR_QUERY_SOURCE:
@@ -714,11 +712,6 @@ func (m MarshalNodeImpl) GetNodeLabels(ctx context.Context, options *ExplainOpti
 		labels = append(labels, models.Label{
 			Name:  Label_Table_Clone,
 			Value: []string{},
-		})
-	case plan.Node_ADAPTIVE_TOP:
-		labels = append(labels, models.Label{
-			Name:  Label_Unknown,
-			Value: []string{"post", "pre", "force"},
 		})
 	case plan.Node_VECTOR_QUERY_TOP:
 		labels = append(labels, models.Label{Name: Label_Unknown, Value: []string{"provider", "ann", "null-fallback"}})

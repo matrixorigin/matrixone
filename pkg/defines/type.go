@@ -429,11 +429,6 @@ type VarScopeTypeKey struct{}
 // Determine if it is a stored procedure
 type InSp struct{}
 
-// IvfMembershipFilter carries doc_id membership-filter bytes (tagged docfilter
-// payload) for the ivf entries scan in the internal SQL executor.
-// This key is used by the legacy IVF internal-SQL maintenance/search adapter.
-type IvfMembershipFilter struct{}
-
 // FulltextMembershipFilter carries doc_id membership-filter bytes (tagged
 // docfilter payload) for the fulltext index scan in the internal SQL executor.
 // This key is set on context when invoking internal SQL from fulltext_index_match.

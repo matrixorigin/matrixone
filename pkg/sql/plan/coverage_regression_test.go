@@ -60,7 +60,7 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 	tableFuncNode := findIvfTableFunctionNode(builder, sortNode.Children[0])
 	require.NotNil(t, tableFuncNode)
 	require.Equal(t, uint64(3), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 }
 
 func TestApplyIndicesForSortUsingIvfflat_DistancePredicateOwnership(t *testing.T) {
@@ -128,7 +128,6 @@ func TestApplyIndicesForSortUsingIvfflat_DistancePredicateOwnership(t *testing.T
 				require.Nil(t, findIvfTableFunctionNode(builder, scanNodeID))
 				for _, node := range builder.qry.Nodes {
 					if node != nil {
-						require.NotEqual(t, planpb.Node_ADAPTIVE_TOP, node.NodeType)
 					}
 				}
 				return
@@ -172,7 +171,6 @@ func TestApplyIndicesForSortUsingIvfflat_FallsBackOnResidualDistancePredicate(t 
 			require.Nil(t, findIvfTableFunctionNode(builder, scanNodeID))
 			for _, node := range builder.qry.Nodes {
 				if node != nil {
-					require.NotEqual(t, planpb.Node_ADAPTIVE_TOP, node.NodeType)
 				}
 			}
 			if mode == "auto" {

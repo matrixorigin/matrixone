@@ -19,9 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"sort"
 	"testing"
 	"time"
 
@@ -840,11 +843,11 @@ func TestSearchWithCMembership(t *testing.T) {
 		return f
 	}
 
-	var roaringKeys []int64
+	var sparseKeys []int64
 	for i := int64(500); i < 2000; i += 1 {
-		roaringKeys = append(roaringKeys, i*100)
+		sparseKeys = append(sparseKeys, i*100)
 	}
-	roaring := build(roaringKeys)
+	roaring := build(sparseKeys)
 	defer roaring.Free()
 	require.Equal(t, docfilter.TagSorted64, roaring.(docfilter.CFilter).CKind())
 	keys, _, err := idx.SearchWithMembership([]float32{0, 0, 0}, 5, roaring, false)
@@ -861,6 +864,139 @@ func TestSearchWithCMembership(t *testing.T) {
 	keys, _, err = idx.SearchWithMembership([]float32{0, 0, 0}, 5, sorted, false)
 	require.NoError(t, err)
 	require.Equal(t, []usearch.Key{700 * 100}, keys)
+}
+
+// An exact SearchWithMembership returns the nearest live members by distance, each the
+// usearch distance between the stored query and the stored member rescaled to the base
+// units, bit for bit, for float32 and int8 storage and every exact membership kind.
+func TestSearchWithCMembershipExact(t *testing.T) {
+	const dims = 16
+	const count = 400
+	mp := mpool.MustNewZero()
+	build := func(keys []int64) docfilter.MembershipFilter {
+		v := vector.NewVec(types.T_int64.ToType(), mp)
+		defer v.Free(mp)
+		for _, k := range keys {
+			require.NoError(t, vector.AppendFixed(v, k, false, mp))
+		}
+		f, err := docfilter.NewForC(v, nil)
+		require.NoError(t, err)
+		return f
+	}
+	state := uint32(11)
+	random := func() []float32 {
+		v := make([]float32, dims)
+		for d := range v {
+			state = state*1664525 + 1013904223
+			v[d] = float32(state>>8)/float32(1<<24)*2 - 1
+		}
+		return v
+	}
+	vectors := make(map[int64][]float32, count)
+	sample := make([][]float32, 0, count)
+	for i := int64(0); i < count; i++ {
+		vectors[i*5] = random()
+		sample = append(sample, vectors[i*5])
+	}
+	var sparseKeys []int64
+	for i := int64(0); i < count; i += 3 {
+		sparseKeys = append(sparseKeys, i*5)
+	}
+	for j := int64(0); j < 3000; j++ {
+		sparseKeys = append(sparseKeys, 1<<20+j*100)
+	}
+	memberships := []struct {
+		keys []int64
+		kind byte
+	}{
+		{stride64(0, count*5, 2), docfilter.TagCbitmap},
+		{sparseKeys, docfilter.TagSorted64},
+		{[]int64{0, 5, 50, 55, 1995, 1 << 40}, docfilter.TagSorted64},
+	}
+
+	for _, q := range []usearch.Quantization{usearch.F32, usearch.I8} {
+		for _, m := range []usearch.Metric{usearch.L2sq, usearch.Cosine} {
+			t.Run(q.String()+"/"+m.String(), func(t *testing.T) {
+				cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(dims)}
+				cfg.Usearch.Metric = m
+				cfg.Usearch.Quantization = q
+				idx, err := NewHnswModelForBuild[float32]("exact-test", cfg, 1, count, 0, "")
+				require.NoError(t, err)
+				defer idx.Destroy()
+				if NeedsQuantizeBounds(q) {
+					idx.Bounds = TrainQuantizeBounds(sample)
+				}
+				for i := int64(0); i < count; i++ {
+					require.NoError(t, idx.Add(i*5, vectors[i*5]))
+				}
+				removed := map[int64]bool{}
+				for i := int64(0); i < count; i += 9 {
+					require.NoError(t, idx.Remove(i*5))
+					removed[i*5] = true
+				}
+
+				for _, ms := range memberships {
+					f := build(ms.keys)
+					require.Equal(t, ms.kind, f.(docfilter.CFilter).CKind())
+					for _, limit := range []uint{1, 10, 1000} {
+						query := random()
+						keys, distances, err := idx.SearchWithMembership(query, limit, f, true)
+						require.NoError(t, err)
+
+						qptr, qstored, err := ToStorage(query, q, idx.Bounds)
+						require.NoError(t, err)
+						type hit struct {
+							key  usearch.Key
+							dist float32
+						}
+						var want []hit
+						for _, k := range ms.keys {
+							vec, ok := vectors[k]
+							if !ok || removed[k] {
+								continue
+							}
+							vptr, vstored, err := ToStorage(vec, q, idx.Bounds)
+							require.NoError(t, err)
+							d, err := usearch.DistanceUnsafe(qptr, vptr, dims, m, q)
+							require.NoError(t, err)
+							runtime.KeepAlive(vstored)
+							want = append(want, hit{usearch.Key(k), d})
+						}
+						runtime.KeepAlive(qstored)
+						dists := make([]float32, len(want))
+						for i := range want {
+							dists[i] = want[i].dist
+						}
+						RescaleDistances(dists, q, idx.Bounds)
+						for i := range want {
+							want[i].dist = dists[i]
+						}
+						sort.Slice(want, func(a, b int) bool {
+							if want[a].dist != want[b].dist {
+								return want[a].dist < want[b].dist
+							}
+							return want[a].key < want[b].key
+						})
+						want = want[:min(len(want), int(limit))]
+						require.Len(t, keys, len(want))
+						for i := range want {
+							require.Equal(t, want[i].key, keys[i])
+							require.Equal(t, math.Float32bits(want[i].dist), math.Float32bits(distances[i]))
+						}
+					}
+					f.Free()
+				}
+			})
+		}
+	}
+}
+
+func stride64(from, to, step int64) []int64 {
+	var keys []int64
+	for k := from; k < to; k += step {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 // TestLoadIndex_EmptyChecksum covers the "checksum is empty" guard (lines 657-660).

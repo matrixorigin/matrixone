@@ -35,6 +35,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -57,7 +58,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/adaptivetop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/apply"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
@@ -69,9 +69,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/filter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersectall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergeblock"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
@@ -1733,10 +1735,8 @@ func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Sco
 			}
 		}
 
-		// IVF AUTO fallback is owned by the local ADAPTIVE_TOP region. Unmatched
-		// AUTO shapes execute their exact plan once; enabling Output retry here
-		// would replay the whole statement and can loop when AST rewriting cannot
-		// reach a nested SELECT.
+		// A vector AUTO plan runs once; enabling Output retry here would replay the
+		// whole statement and can loop when AST rewriting cannot reach a nested SELECT.
 		rs.setRootOperator(
 			output.NewArgument().
 				WithFunc(c.resultWriter()).
@@ -2325,22 +2325,6 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		return c.compileVectorQueryTop(step, node, nodes, curNodeIdx)
 	case plan.Node_VECTOR_QUERY_SOURCE:
 		return c.compileVectorQuerySource(node)
-	case plan.Node_ADAPTIVE_TOP:
-		if len(node.Children) < 2 || len(node.Children) > 3 || node.Limit == nil {
-			return nil, moerr.NewInternalErrorNoCtx("invalid adaptive top plan")
-		}
-		branches := make([][]*Scope, len(node.Children))
-		for i, childID := range node.Children {
-			branches[i], err = c.compileProductRegion(step, childID, nodes, false, nil)
-			if err != nil {
-				for j := 0; j < i; j++ {
-					ReleaseScopes(branches[j])
-				}
-				return nil, err
-			}
-		}
-		c.setAnalyzeCurrent(nil, int(curNodeIdx))
-		return c.compileAdaptiveTop(node, branches), nil
 	case plan.Node_UNION_ALL:
 		lazy := streamingUnionAllDemand(node, outerUnionAllDemand)
 		if !lazy && c.pn != nil {
@@ -6601,37 +6585,6 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 	return c.mergeDistinctSetScopes(node, rs, currentFirstFlag)
 }
 
-func (c *Compile) compileAdaptiveTop(node *plan.Node, candidates [][]*Scope) []*Scope {
-	branches := make([]*Scope, len(candidates))
-	for i := range candidates {
-		branches[i] = c.newMergeScope(candidates[i])
-	}
-	rs := c.newMergeScope(branches)
-	rs.LazyPreScopes = true
-	mergeOp, ok := rs.RootOp.(*merge.Merge)
-	if !ok {
-		panic("adaptive top scope has no merge input")
-	}
-	mergeOp.WithPartial(0, 0)
-	op := adaptivetop.NewArgument()
-	op.LimitExpr = plan2.DeepCopyExpr(node.Limit)
-	op.Branches = len(branches)
-	op.SpillConfig = materialized.SpillConfig{
-		FileFactory: func(name string) (*os.File, error) {
-			spillFS, err := c.proc.GetSpillFileService()
-			if err != nil {
-				return nil, err
-			}
-			return spillFS.CreateAndRemoveFile(c.proc.Ctx, name)
-		},
-		Budget: newMaterializedSpillBudget(c.proc),
-	}
-	op.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
-	rs.setRootOperator(op)
-	c.anal.isFirst = false
-	return []*Scope{rs}
-}
-
 func (c *Compile) compileUnionAll(
 	node *plan.Node,
 	leftScopes []*Scope,
@@ -7466,14 +7419,22 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 }
 
 func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildScopes []*Scope) []*Scope {
+	// broadcast join on single cn: the build is constructed first, so collectors are
+	// installed only for a build that takes their keys
+	var build vm.Operator
+	if len(rs) == 1 {
+		build = constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)
+	}
 	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
 		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
+		if hb, ok := build.(*hashbuild.HashBuild); ok && hb.CollectsMembershipKeys() {
+			hb.MembershipGroup = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()), hb.ConsumesMembershipBatches())
+		}
 		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
 	}
 
-	if len(rs) == 1 { // broadcast join on single cn
-		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(
-			c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)))
+	if len(rs) == 1 {
+		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(build))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
 	}
@@ -7557,6 +7518,43 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 	dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	buildScopes[0].setRootOperator(dispatchArg)
 	return rs
+}
+
+// addMembershipCollectors adds a MembershipCollect to each build pipeline of a
+// broadcast hash join on one CN whose hash build publishes a membership of a key column,
+// an integer or another key a bloom filter holds (ApproximateProbeKeys), and returns
+// their group; nil when the join does not qualify or a build pipeline runs on another
+// node than the hash build (the merge scope on buildNode). With consume the collectors
+// keep their batches: the hash build needs only the keys.
+func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope, buildNode engine.Node, consume bool) *membershipcollect.Group {
+	join, ok := probe.RootOp.(*hashjoin.HashJoin)
+	if !ok || join.AsofBuildLeft || len(node.RuntimeFilterBuildList) == 0 || len(join.EqConds) != 2 || len(join.EqConds[1]) != 1 {
+		return nil
+	}
+	spec := node.RuntimeFilterBuildList[0]
+	key := join.EqConds[1][0]
+	col := key.GetCol()
+	if spec == nil || !spec.UseMembershipFilter || col == nil || col.ColPos < 0 {
+		return nil
+	}
+	integer := docfilter.SupportsBitset(types.T(key.Typ.Id).ToType())
+	if !integer && (spec.ApproximateProbeKeys <= 0 || types.T(key.Typ.Id).IsFloat()) {
+		return nil
+	}
+	for _, s := range buildScopes {
+		if s.RootOp == nil || !sameExecutionNode(s.NodeInfo, buildNode) {
+			return nil
+		}
+	}
+	group := membershipcollect.NewGroup(uint64(max(spec.ApproximateProbeKeys, 0)), consume)
+	// A bloom filter that replaces the hash map must be built: the build keeps no batches.
+	required := spec.MustApply || !integer && join.ProbesBuildKeyOnly()
+	for _, s := range buildScopes {
+		op := membershipcollect.NewArgument(col.ColPos, types.T(key.Typ.Id), required, group)
+		op.SetIdx(s.RootOp.GetOperatorBase().GetIdx())
+		s.setRootOperator(op)
+	}
+	return group
 }
 
 // pendingProductBuild owns detached shared HashBuild producers only during compilation.

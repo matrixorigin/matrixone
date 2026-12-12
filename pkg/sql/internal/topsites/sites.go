@@ -51,8 +51,8 @@ const (
 )
 
 const (
-	AdaptiveTopRetainedData mpool.AllocationSite = iota + 96
-	AdaptiveTopRetainedArea
-	_ // reserved: was AdaptiveTopRetainedNulls
-	_ // reserved: was AdaptiveTopRetainedGrouping
+	_ mpool.AllocationSite = iota + 96 // reserved: was AdaptiveTopRetainedData
+	_                                  // reserved: was AdaptiveTopRetainedArea
+	_                                  // reserved: was AdaptiveTopRetainedNulls
+	_                                  // reserved: was AdaptiveTopRetainedGrouping
 )

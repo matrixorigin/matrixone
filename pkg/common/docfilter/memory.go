@@ -193,18 +193,8 @@ func reconstructAllocationBytes(tag byte, payload []byte) (int64, bool) {
 			return 0, false
 		}
 		return int64(len(payload)) * 2, true
-	case TagCRoaring:
-		// Compatibility only: new producers emit Sorted64. The decoded roaring64
-		// bitmap's allocator usage is not exposed, so reserve a deliberately
-		// broad expansion bound that includes the retained wire payload for
-		// mixed-version clusters. This path disappears once all senders use
-		// TagSorted64.
-		const expansion = int64(32)
-		const fixed = int64(64 << 10)
-		if uint64(len(payload)) > uint64((math.MaxInt64-fixed)/expansion) {
-			return 0, false
-		}
-		return int64(len(payload))*expansion + fixed, true
+	case TagPagedBitmap:
+		return pagedBitmapLoadBytes(payload)
 	default:
 		return 0, false
 	}
@@ -228,6 +218,12 @@ func (l *sharedMemoryRelease) share() {
 	if l != nil {
 		l.refs.Add(1)
 	}
+}
+
+// tryShare adds a reference unless the last one is already released; a nil lease has no
+// reference to take.
+func (l *sharedMemoryRelease) tryShare() bool {
+	return l == nil || l.refs.TryRetain()
 }
 
 func (l *sharedMemoryRelease) free() {

@@ -125,8 +125,8 @@ func TestNewErrors(t *testing.T) {
 	// valid tag, corrupt payload (too short to deserialize)
 	_, err = New([]byte{TagCbitmap, 1, 2, 3})
 	require.Error(t, err)
-	_, err = New([]byte{TagCRoaring, 1, 2, 3})
-	require.Error(t, err)
+	_, err = New([]byte{2, 1, 2, 3})
+	require.Error(t, err, "the removed CRoaring tag is unknown")
 	_, err = New([]byte{TagSorted64, 1, 2, 3})
 	require.Error(t, err)
 }
@@ -217,10 +217,4 @@ func TestConcreteFilterEdges(t *testing.T) {
 	require.False(t, cf.Test([]byte{1, 2, 3, 4, 5, 6, 7, 8}))
 	require.Nil(t, cf.TestVector(nil, nil))
 	cf.Free() // must not panic
-
-	var rf *CRoaringFilter
-	require.False(t, rf.Valid())
-	require.False(t, rf.Test([]byte{1, 2, 3, 4, 5, 6, 7, 8}))
-	require.Nil(t, rf.TestVector(nil, nil))
-	rf.Free() // must not panic
 }

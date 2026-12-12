@@ -1,0 +1,65 @@
+drop database if exists vector_ivf_iterative_filter;
+create database vector_ivf_iterative_filter;
+use vector_ivf_iterative_filter;
+set experimental_ivf_index = 1;
+set experimental_hnsw_index = 1;
+create table t(id bigint primary key, category int, tag varchar(20), note int, v vecf32(2));
+insert into t select result, result % 10, if(result in (5, 600, 990), 'RARE', concat('tag', result % 7)), result % 3, cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 1000, 1) g;
+create index i_ivf using ivfflat on t(v) lists = 4 op_type 'vector_l2_ops' include(category, tag);
+select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative_filter', 'nprobe=1') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,11,21,31,41,51,61,71,81,91
+select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,11,21,31,41,51,61,71,81,91
+select group_concat(id order by id) from (select id from t where locate('tag3', tag) > 0 and id > 20 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=iterative_filter', 'nprobe=1') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+24,31,38,45,52
+select group_concat(id order by id) from (select id from t where locate('tag3', tag) > 0 and id > 20 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+24,31,38,45,52
+select group_concat(id order by id) from (select id from t where locate('RARE', tag) > 0 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative_filter', 'nprobe=1') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+5,600,990
+select group_concat(id order by id) from (select id from t where locate('RARE', tag) > 0 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+5,600,990
+explain analyze select id from t where locate('RARE', tag) > 0 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative_filter', 'nprobe=1';
+-- @regex("Index Filter", true)
+-- @regex("round_count=4 buckets_searched=4 bucket_windows=0:1, 1:2, 2:3, 3:4", true)
+-- @regex("selection_rows=0", true)
+-- @regex("Join Type: SEMI", false)
+➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=3 outputRows=3 (min=3, max=3) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=3 outputRows=3 (min=3, max=3) InputSize=48 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Vector Index Scan on i_ivf [l2_distance]  𝄀
+              Analyze: timeConsumed=0ms waitTime=1ms inputRows=3 outputRows=3 (min=3, max=3) InputSize=48 bytes OutputSize=48 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=96 bytes (min=96 bytes, max=96 bytes)  𝄀
+              Vector Index: i_ivf, Metric: l2_distance, Candidate Limit: 10, NProbe: 1, Index Filter: (locate('RARE', __mo_index_include_tag) > 0)  𝄀
+  Vector Index Search Summary: search_count=1 round_count=4 buckets_searched=4 bucket_windows=0:1, 1:2, 2:3, 3:4 row_limits=10, 10, 10, 10 empty_rounds=1  𝄀
+  Vector Index Execution: search_count=1 readers=4 metadata_blocks=1 metadata_rows=1 metadata_time_ns=690875 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=4 entry_blocks_read=0 entry_output_rows=3 entry_time_ns=835458 storage_filter_rows=0:0 vector_rows_scored=3 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=3 output_rows=3 selection_filter_time_ns=0 selection_rows=0 selection_list_time_ns=0 selection_list_rows=0 selection_search_time_ns=0
+select group_concat(id order by id) from (select id from t where locate('RARE', tag) > 0 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative_filter', 'nprobe=1', 'max_nprobe=1') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+5
+select group_concat(id order by id) from (select id from t order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=iterative_filter', 'nprobe=1') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,4,5
+select id from t where note = 1 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=iterative_filter';
+not supported: mode=iterative_filter with a filter on columns not in the INCLUDE list of the vector index
+create table t_plain(id bigint primary key, category int, v vecf32(2));
+insert into t_plain select id, category, v from t;
+create index i_plain using ivfflat on t_plain(v) lists = 4 op_type 'vector_l2_ops';
+select id from t_plain where category = 1 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=iterative_filter';
+not supported: mode=iterative_filter with a filter on columns not in the INCLUDE list of the vector index
+select group_concat(id order by id) from (select id from t_plain order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=iterative_filter') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,4,5
+create table t_hnsw(id bigint primary key, category int, v vecf32(2));
+insert into t_hnsw select id, category, v from t;
+create index i_hnsw using hnsw on t_hnsw(v) op_type 'vector_l2_ops';
+select id from t_hnsw where category = 1 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=iterative_filter';
+not supported: mode=iterative_filter on index type hnsw
+drop database vector_ivf_iterative_filter;

@@ -1,10 +1,11 @@
 -- GPU REQUIRED. Filtered search modes on cagra and ivfpq (#28988). A filter on INCLUDE
 -- columns or the primary key runs inside the GPU search in every mode but force; in pre
 -- and iterative any other filter goes through membership: the primary keys of the rows
--- that pass it are ANDed into the GPU filter mask (the PRE shape). The default mode and
--- post run other filters after the search. mode=pre searches once; mode=iterative widens
--- the search (cagra itopk, ivfpq nprobe) while LIMIT rows have not qualified. mode=post
--- keeps INCLUDE filters after the search; mode=auto tries post, then pre, then force.
+-- that pass it are ANDed into the GPU filter mask (the PRE shape). post runs other
+-- filters after the search. mode=pre searches once; mode=iterative widens the search
+-- (cagra itopk, ivfpq nprobe) while LIMIT rows have not qualified. mode=post keeps INCLUDE
+-- filters after the search. mode=auto, and the default while
+-- enable_vector_auto_mode_by_default is on, runs iterative and never force.
 drop database if exists vector_filtered_search_gpu;
 create database vector_filtered_search_gpu;
 use vector_filtered_search_gpu;
@@ -71,10 +72,13 @@ explain select id from t_cagra where grp = 1 order by l2_distance(v, '[0,0,0,0,0
 -- @regex("Index Filter: [^\n]*category = 1", true)
 -- @regex("Filter Cond: \(t_ivfpq.grp = 1\), \(t_ivfpq.category = 1\)", true)
 explain select id from t_ivfpq where category = 1 and grp = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=pre', 'nprobe=1';
--- the default mode keeps it after the search
+-- the default mode (auto: iterative) reads it through membership; post keeps it after the search
+-- @separator:table
+-- @regex("Join Type: SEMI", true)
+explain select id from t_cagra where grp = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10;
 -- @separator:table
 -- @regex("Join Type: SEMI", false)
-explain select id from t_cagra where grp = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10;
+explain select id from t_cagra where grp = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post';
 -- a distance range predicate runs on the search output, never through membership
 -- @separator:table
 -- @regex("Join Type: SEMI", false)
@@ -94,20 +98,19 @@ insert into t_ref select result from generate_series(991, 1000, 1) g;
 select group_concat(id order by id) from (select id from t_cagra where id in (select id from t_ref) order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10) x;
 select group_concat(id order by id) from (select id from t_ivfpq where id in (select id from t_ref) order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'nprobe=1') x;
 
--- the default mode with a filter the nearest lists do not hold returns no error
+-- the default mode (auto: iterative) with a filter the nearest lists do not hold widens to a full page
 select count(*) from (select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'nprobe=1') x;
 
--- auto: ADAPTIVE_TOP over post, pre and force; the flush gives the planner the table
--- statistics that keep auto from choosing force for a small table
+-- auto: iterative, one index search plan, never force
 select mo_ctl('dn', 'flush', 'vector_filtered_search_gpu.t_ivfpq');
 -- @separator:table
--- @regex("Adaptive Top", true)
-explain select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto', 'nprobe=1';
-select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto', 'nprobe=1';
+-- @regex("Iterative: true", true)
+explain verbose select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto', 'nprobe=1';
+select group_concat(id order by id) as ids from (select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto', 'nprobe=1') x;
 select mo_ctl('dn', 'flush', 'vector_filtered_search_gpu.t_cagra');
 -- @separator:table
--- @regex("Adaptive Top", true)
-explain select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto';
+-- @regex("Iterative: true", true)
+explain verbose select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto';
 -- @ignore:0
 select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto';
 

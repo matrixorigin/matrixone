@@ -16,6 +16,7 @@ package fulltext
 
 import (
 	"context"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -28,9 +29,10 @@ import (
 
 func TestBuildMembershipFilter(t *testing.T) {
 	proc := testutil.NewProc(t)
-	payload, err := BuildMembershipFilter(proc, nil)
+	payload, release, err := BuildMembershipFilter(proc, nil)
 	require.NoError(t, err)
 	require.Nil(t, payload)
+	require.Nil(t, release)
 
 	testutil.AssertInvalidRuntimeKeys(t, []byte{1, 2, 3})
 
@@ -39,9 +41,34 @@ func TestBuildMembershipFilter(t *testing.T) {
 	require.NoError(t, vector.AppendFixed[int64](keys, 7, false, proc.Mp()))
 	data, err := keys.MarshalBinary()
 	require.NoError(t, err)
-	payload, err = BuildMembershipFilter(proc, testutil.RuntimeKeyPayload(t, data))
+	filter, _ := testutil.RuntimeMembership(t, data)
+	payload, release, err = BuildMembershipFilter(proc, filter)
 	require.NoError(t, err)
-	require.NotEmpty(t, payload)
+	if release != nil {
+		defer release()
+	}
+	require.Equal(t, docfilter.TagSorted64, payload[0])
+	reconstructed, err := docfilter.New(payload)
+	require.NoError(t, err)
+	defer reconstructed.Free()
+	require.True(t, reconstructed.Test(types.EncodeFixed(int64(7))))
+	require.False(t, reconstructed.Test(types.EncodeFixed(int64(8))))
+
+	strs := testutil.MakeVarcharVector([]string{"a", "b"}, nil, proc.Mp())
+	defer strs.Free(proc.Mp())
+	data, err = strs.MarshalBinary()
+	require.NoError(t, err)
+	filter, _ = testutil.RuntimeMembership(t, data)
+	payload, release, err = BuildMembershipFilter(proc, filter)
+	require.NoError(t, err)
+	if release != nil {
+		defer release()
+	}
+	require.Equal(t, docfilter.TagBloom, payload[0], "non-integer keys travel as a bloom filter")
+	reconstructed, err = docfilter.New(payload)
+	require.NoError(t, err)
+	defer reconstructed.Free()
+	require.True(t, reconstructed.Test([]byte("a")))
 }
 
 func TestCheckZeroRelevanceGuard(t *testing.T) {

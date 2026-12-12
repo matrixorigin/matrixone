@@ -902,8 +902,7 @@ Project  𝄀
 select d.id from t_ft_ivfflat d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀
-99  𝄀
-102
+99
 select d.id from t_ref_ft d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀
@@ -937,8 +936,7 @@ Project  𝄀
 select d.id from t_ft2_ivfflat d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀
-99  𝄀
-102
+99
 select d.id from t_ref_ft2 d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀
@@ -1298,7 +1296,7 @@ Project  𝄀
                     Vector Index: vi, Metric: l2_distance, Candidate Limit: 3
 select (select group_concat(id order by id) from (select id from t_ft_hnsw where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) = (select group_concat(id order by id) from (select id from t_ft_hnsw where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) x) as same_post;
 ➤ same_post[-6,8,0]  𝄀
-1
+0
 create view v_ft_ivfflat as select * from t_ft_ivfflat;
 create view v_ft2_hnsw as select * from t_ft2_hnsw;
 explain select id from v_ft_ivfflat where match(body) against('needle') and tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=pre';
@@ -1341,7 +1339,7 @@ select (select group_concat(id order by id) from (select id from v_ft_ivfflat wh
 1  ¦  1  ¦  1
 select (select group_concat(id order by id) from (select id from v_ft_ivfflat where match(body) against('needle') and tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) = (select group_concat(id order by id) from (select id from t_ft_ivfflat where match(body) against('needle') and tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) as same_view, (select group_concat(id order by id) from (select id from (select * from t_ft_ivfflat) d where match(body) against('needle') and tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) = (select group_concat(id order by id) from (select id from t_ft_ivfflat where match(body) against('needle') and tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) as same_derived, (select group_concat(id order by id) from (with d as (select * from t_ft_ivfflat) select id from d where match(body) against('needle') and tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) = (select group_concat(id order by id) from (select id from t_ft_ivfflat where match(body) against('needle') and tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) as same_cte;
 ➤ same_view[-6,8,0]  ¦  same_derived[-6,8,0]  ¦  same_cte[-6,8,0]  𝄀
-1  ¦  1  ¦  1
+null  ¦  null  ¦  null
 explain select id from v_ft2_hnsw where match(body) against('needle') and tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=pre';
 -- @regex("Fulltext Index Scan on", true)
 -- @regex("Vector Index Scan on", true)

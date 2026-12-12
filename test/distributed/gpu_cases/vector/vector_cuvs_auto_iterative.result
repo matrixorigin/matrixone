@@ -1,0 +1,225 @@
+set experimental_cagra_index = 1;
+set experimental_ivfpq_index = 1;
+set @saved_auto = @@enable_vector_auto_mode_by_default;
+set session enable_vector_auto_mode_by_default = 1;
+drop database if exists vector_cuvs_auto_iterative;
+create database vector_cuvs_auto_iterative;
+use vector_cuvs_auto_iterative;
+create table t_cagra (id bigint primary key, category int, note int, far int, v vecf32(8));
+insert into t_cagra select if(result < 5000, result + 1, 1000000001 + result - 5000), result % 2, if(result % 50 != 0, 1, 0), if(result >= 9900, 1, 0), cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)) from generate_series(0, 9999) g;
+create index ix using cagra on t_cagra (v) op_type 'vector_l2_ops' intermediate_graph_degree=16 graph_degree=8 INCLUDE (category);
+set @stbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 't_cagra' and reldatabase = 'vector_cuvs_auto_iterative') and name = 'ix' and algo_table_type = 'cagra_index');
+set @q = concat('select count(*) > 0 as has_base from `', @stbl, '` where tag = 0');
+prepare s from @q;
+execute s;
+➤ has_base[-6,8,0]  𝄀
+1
+deallocate prepare s;
+explain verbose select id from t_cagra order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 1000;
+-- @regex("Iterative: true", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project[4] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+  Output: t_cagra.id  𝄀
+  ->  Sort[3] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+        Output: t_cagra.id  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1000  𝄀
+        ->  Join[2] (cost=1.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+              Output: t_cagra.id, #[1,1]  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan[0] on vector_cuvs_auto_iterative.t_cagra (cost=1.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=76.04)  𝄀
+                    Output: t_cagra.id  𝄀
+                    Table: 't_cagra' (0:'id', 1:'v') shuffle: hash(id)  𝄀
+                    Filter Cond: (t_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Vector Index Scan[1] on ix [l2_distance] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0)  𝄀
+                    Output: pkid, score  𝄀
+                    Vector Index: ix, Metric: l2_distance, Candidate Limit: 1000, ThreadsSearch: 0, BatchWindow: 0, GpuMultiSimulation: 0, KeyPartType: 224, Iterative: true
+select count(*) from (select id from t_cagra order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 1000) q;
+➤ count(*)[-5,64,0]  𝄀
+1000
+explain verbose select id from t_cagra where far = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10;
+-- @regex("Join Type: SEMI", true)
+-- @regex("Iterative: true", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project[6] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+  Output: t_cagra.id  𝄀
+  ->  Sort[5] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+        Output: t_cagra.id  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join[4] (cost=10001.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+              Output: t_cagra.id, #[1,1]  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan[0] on vector_cuvs_auto_iterative.t_cagra (cost=1.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=76.04)  𝄀
+                    Output: t_cagra.id  𝄀
+                    Table: 't_cagra' (0:'id', 1:'far', 2:'v') shuffle: hash(id)  𝄀
+                    Filter Cond: (t_cagra.far = 1), (t_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_cagra.far = 1)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Join[3] (cost=10000.00 outcnt=0.00 selectivity=0.0000 dop=0 hashmapSize=5000.00 rowsize=100.00)  𝄀
+                    Output: #[0,0], #[0,1]  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_cagra.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan[1] on ix [l2_distance] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0)  𝄀
+                          Output: pkid, score  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: ix, Metric: l2_distance, Candidate Limit: 10, ThreadsSearch: 0, BatchWindow: 0, GpuMultiSimulation: 0, KeyPartType: 224, Iterative: true  𝄀
+                    ->  Table Scan[2] on vector_cuvs_auto_iterative.t_cagra (cost=10000.00 outcnt=5000.00 selectivity=0.5000 dop=0 blockNum=3 rowsize=76.04)  𝄀
+                          Output: t_cagra.id  𝄀
+                          Table: 't_cagra' (0:'id', 1:'far') shuffle: hash(id)  𝄀
+                          Filter Cond: (t_cagra.far = 1)  𝄀
+                          Block Filter Cond: (t_cagra.far = 1)
+select far = 1 as ok from t_cagra where far = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10;
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1
+select count(*) from (select id from t_cagra where far = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post') q;
+➤ count(*)[-5,64,0]  𝄀
+0
+select note = 1 as ok from t_cagra where note = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1
+select note = 1 as ok from t_cagra where note = 1 order by l2_distance(v, '[5000,5000,5000,5000,5000,5000,5000,5000]') limit 5;
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1
+select id != 1000000001 as excluded from t_cagra where note = 1 order by l2_distance(v, '[5000,5000,5000,5000,5000,5000,5000,5000]') limit 1;
+➤ excluded[-6,8,0]  𝄀
+1
+select id != 1 as excluded from t_cagra where note = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 1;
+➤ excluded[-6,8,0]  𝄀
+1
+create table t_ivfpq (id bigint primary key, category int, note int, far int, v vecf32(8));
+insert into t_ivfpq select if(result < 5000, result + 1, 1000000001 + result - 5000), result % 2, if(result % 50 != 0, 1, 0), if(result >= 9900, 1, 0), cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)) from generate_series(0, 9999) g;
+create index ix using ivfpq on t_ivfpq (v) op_type 'vector_l2_ops' lists=16 m=2 bits_per_code=8 INCLUDE (category);
+set @stbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 't_ivfpq' and reldatabase = 'vector_cuvs_auto_iterative') and name = 'ix' and algo_table_type = 'ivfpq_index');
+set @q = concat('select count(*) > 0 as has_base from `', @stbl, '` where tag = 0');
+prepare s from @q;
+execute s;
+➤ has_base[-6,8,0]  𝄀
+1
+deallocate prepare s;
+explain verbose select id from t_ivfpq order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 1000;
+-- @regex("Iterative: true", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project[4] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+  Output: t_ivfpq.id  𝄀
+  ->  Sort[3] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+        Output: t_ivfpq.id  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1000  𝄀
+        ->  Join[2] (cost=1.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+              Output: t_ivfpq.id, #[1,1]  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan[0] on vector_cuvs_auto_iterative.t_ivfpq (cost=1.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=76.04)  𝄀
+                    Output: t_ivfpq.id  𝄀
+                    Table: 't_ivfpq' (0:'id', 1:'v') shuffle: hash(id)  𝄀
+                    Filter Cond: (t_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Vector Index Scan[1] on ix [l2_distance] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0)  𝄀
+                    Output: pkid, score  𝄀
+                    Vector Index: ix, Metric: l2_distance, Candidate Limit: 1000, NProbe: 5, ThreadsSearch: 0, BatchWindow: 0, GpuMultiSimulation: 0, KeyPartType: 224, Iterative: true
+select count(*) from (select id from t_ivfpq order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 1000) q;
+➤ count(*)[-5,64,0]  𝄀
+1000
+select count(*) < 1000 as post_short from (select id from t_ivfpq order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 1000 by rank with option 'mode=post', 'nprobe=1') q;
+➤ post_short[-6,8,0]  𝄀
+1
+select count(*) from (select id from t_ivfpq order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 1000 by rank with option 'mode=auto', 'nprobe=1') q;
+➤ count(*)[-5,64,0]  𝄀
+1000
+explain verbose select id from t_ivfpq where far = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10;
+-- @regex("Join Type: SEMI", true)
+-- @regex("Iterative: true", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project[6] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+  Output: t_ivfpq.id  𝄀
+  ->  Sort[5] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+        Output: t_ivfpq.id  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join[4] (cost=10001.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+              Output: t_ivfpq.id, #[1,1]  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan[0] on vector_cuvs_auto_iterative.t_ivfpq (cost=1.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=76.04)  𝄀
+                    Output: t_ivfpq.id  𝄀
+                    Table: 't_ivfpq' (0:'id', 1:'far', 2:'v') shuffle: hash(id)  𝄀
+                    Filter Cond: (t_ivfpq.far = 1), (t_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ivfpq.far = 1)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Join[3] (cost=10000.00 outcnt=0.00 selectivity=0.0000 dop=0 hashmapSize=5000.00 rowsize=100.00)  𝄀
+                    Output: #[0,0], #[0,1]  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_ivfpq.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan[1] on ix [l2_distance] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0)  𝄀
+                          Output: pkid, score  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: ix, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, ThreadsSearch: 0, BatchWindow: 0, GpuMultiSimulation: 0, KeyPartType: 224, Iterative: true  𝄀
+                    ->  Table Scan[2] on vector_cuvs_auto_iterative.t_ivfpq (cost=10000.00 outcnt=5000.00 selectivity=0.5000 dop=0 blockNum=3 rowsize=76.04)  𝄀
+                          Output: t_ivfpq.id  𝄀
+                          Table: 't_ivfpq' (0:'id', 1:'far') shuffle: hash(id)  𝄀
+                          Filter Cond: (t_ivfpq.far = 1)  𝄀
+                          Block Filter Cond: (t_ivfpq.far = 1)
+select far = 1 as ok from t_ivfpq where far = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10;
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1
+select count(*) from (select id from t_ivfpq where far = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post') q;
+➤ count(*)[-5,64,0]  𝄀
+0
+select note = 1 as ok from t_ivfpq where note = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1
+select note = 1 as ok from t_ivfpq where note = 1 order by l2_distance(v, '[5000,5000,5000,5000,5000,5000,5000,5000]') limit 5;
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+1
+select id != 1000000001 as excluded from t_ivfpq where note = 1 order by l2_distance(v, '[5000,5000,5000,5000,5000,5000,5000,5000]') limit 1;
+➤ excluded[-6,8,0]  𝄀
+1
+select id != 1 as excluded from t_ivfpq where note = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 1;
+➤ excluded[-6,8,0]  𝄀
+1
+set session enable_vector_auto_mode_by_default = @saved_auto;
+drop database vector_cuvs_auto_iterative;

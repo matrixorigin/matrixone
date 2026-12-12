@@ -18,12 +18,11 @@ import (
 	"context"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
-
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
@@ -41,14 +40,15 @@ func membershipSpec() *plan.IndexSearchScan {
 	return spec
 }
 
-func membershipPayload(t *testing.T, typ types.Type, appendKeys func(*vector.Vector)) *keycodec.KeyPayload {
+// membershipPayload sets the runtime membership filter of req from the keys.
+func membershipPayload(t *testing.T, req *searchplugin.Request, typ types.Type, appendKeys func(*vector.Vector)) {
 	proc := testutil.NewProc(t)
 	v := vector.NewVec(typ, proc.Mp())
 	appendKeys(v)
 	defer v.Free(proc.Mp())
 	payload, err := v.MarshalBinary()
 	require.NoError(t, err)
-	return testutil.RuntimeKeyPayload(t, payload)
+	req.MembershipFilter, req.MembershipCount = testutil.RuntimeMembership(t, payload)
 }
 
 func TestNewReaderMembership(t *testing.T) {
@@ -74,7 +74,7 @@ func TestNewReaderMembership(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	// int64 keys build an exact filter; Close frees it
-	r.MembershipFilter = membershipPayload(t, types.T_int64.ToType(), func(v *vector.Vector) {
+	membershipPayload(t, &r, types.T_int64.ToType(), func(v *vector.Vector) {
 		for _, k := range []int64{3, 1, 2} {
 			require.NoError(t, vector.AppendFixed(v, k, false, v.MPool()))
 		}
@@ -86,20 +86,19 @@ func TestNewReaderMembership(t *testing.T) {
 	require.NoError(t, s.Close())
 	require.Nil(t, s.membership)
 
-	// keys that do not match the primary key type are an error
-	r.MembershipFilter = membershipPayload(t, types.T_varchar.ToType(), func(v *vector.Vector) {
+	// keys that are not an exact C set are an error
+	membershipPayload(t, &r, types.T_varchar.ToType(), func(v *vector.Vector) {
 		require.NoError(t, vector.AppendBytes(v, []byte("a"), false, v.MPool()))
 	})
 	_, err = newSearcher(proc, membershipSpec(), r)
 	require.Error(t, err)
 
-	// a spec without a primary key is an error
-	spec := membershipSpec()
-	spec.SourceTableDef.Pkey = nil
-	r.MembershipFilter = membershipPayload(t, types.T_int64.ToType(), func(v *vector.Vector) {
+	// a released filter is an error
+	membershipPayload(t, &r, types.T_int64.ToType(), func(v *vector.Vector) {
 		require.NoError(t, vector.AppendFixed(v, int64(1), false, v.MPool()))
 	})
-	_, err = newSearcher(proc, spec, r)
+	r.MembershipFilter.Free()
+	_, err = newSearcher(proc, membershipSpec(), r)
 	require.Error(t, err)
 
 	require.True(t, Hooks{}.SupportsMembership())
@@ -112,7 +111,7 @@ func TestNewReaderMembership(t *testing.T) {
 	}{{1, docfilter.TagCbitmap}, {100, docfilter.TagSorted64}, {1 << 32, docfilter.TagSorted64}} {
 		r = req
 		r.HasMembershipFilter, r.MembershipFilterRequired = true, true
-		r.MembershipFilter = membershipPayload(t, types.T_int64.ToType(), func(v *vector.Vector) {
+		membershipPayload(t, &r, types.T_int64.ToType(), func(v *vector.Vector) {
 			for i := int64(0); i < 5000; i++ {
 				require.NoError(t, vector.AppendFixed(v, 7+i*tc.step, false, v.MPool()))
 			}
@@ -130,7 +129,7 @@ func TestNewReaderMembership(t *testing.T) {
 	s, err = newSearcher(proc, membershipSpec(), r)
 	require.NoError(t, err)
 	require.False(t, s.iterative)
-	spec = membershipSpec()
+	spec := membershipSpec()
 	spec.AlgoOptions, err = hnswplan.EncodeScanOptions(hnswplan.ScanOptions{Iterative: true})
 	require.NoError(t, err)
 	s, err = newSearcher(proc, spec, r)

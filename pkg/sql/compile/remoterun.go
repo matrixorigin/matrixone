@@ -628,6 +628,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	if op.OpType() == vm.Dependent {
 		return -1, nil, moerr.NewNotSupportedNoCtx("dependent programs require the coordinator execution owner")
 	}
+	if op.OpType() == vm.MembershipCollect {
+		return -1, nil, moerr.NewNotSupportedNoCtx("membership collectors run with their local hash build")
+	}
 	opBase := op.GetOperatorBase()
 	in := &pipeline.Instruction{
 		Op:      int32(op.OpType()),
@@ -1046,6 +1049,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			DedupColTypes:             t.DedupColTypes,
 			DedupKeyExprs:             t.DedupKeyExprs,
 			AuxiliaryRowIdColIdx:      t.AuxiliaryRowIdColIdx,
+			MembershipProbe:           t.MembershipProbe,
 			DelColIdx:                 t.DelColIdx,
 			DedupDeleteMarkerColIdx:   t.DedupDeleteMarkerColIdx,
 			DedupDeleteKeepColIdxList: t.DedupDeleteKeepColIdxList,
@@ -1703,6 +1707,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := hashbuild.NewArgument()
 		t := opr.GetHashBuild()
 		arg.NeedHashMap = t.NeedHashMap
+		arg.MembershipProbe = t.MembershipProbe
 		arg.HashOnPK = t.HashOnPk
 		arg.NeedBatches = t.NeedBatches
 		arg.NeedAllocateSels = t.NeedAllocateSels

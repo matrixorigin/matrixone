@@ -26,7 +26,7 @@
 //
 // WARNING — transport endianness: the cbitmap payload (TagCbitmap) is serialized
 // as little-endian words ([base][nbits][bitmap words]), as are Sorted64 and the
-// CBloomFilter header; the roaring64 (legacy TagCRoaring) payload is portable.
+// CBloomFilter header.
 // The native buffers C reads (cgo/membership.h) use the same layouts in host
 // order, which every MO target (little-endian) matches.
 package docfilter
@@ -38,7 +38,7 @@ import (
 // TagBloom marks a payload serialized by the CBloomFilter fallback (non-integer
 // PKs). It shares the reader-side transport channel
 // (defines.FulltextMembershipFilter -> FilterHint.MembershipFilterBytes) with
-// TagCRoaring (legacy), TagCbitmap, and TagSorted64; New dispatches on the tag.
+// TagCbitmap, TagSorted64 and TagPagedBitmap; New dispatches on the tag.
 const TagBloom byte = 0
 
 // SupportsBitset reports whether a doc_id column type can be filtered with an

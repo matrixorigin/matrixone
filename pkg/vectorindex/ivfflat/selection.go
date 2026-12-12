@@ -138,6 +138,12 @@ type selectionSearch struct {
 	searchTime   time.Duration
 }
 
+// selectionRowsRecorder removes from the selected rows of the stats the rows a membership
+// does not hold.
+type selectionRowsRecorder interface {
+	removeSelectionRows(uint64)
+}
+
 // selectionSearchRecorder takes the stats of one search over a selection.
 type selectionSearchRecorder interface {
 	recordSearch(selectionSearch)
@@ -168,10 +174,12 @@ func (sel *entrySelection) Close() {
 	}
 }
 
-// selectEntries evaluates filters once over the entries of version. ok is false
-// when the scanner cannot select rows or a filter reads the entry column.
+// selectEntries evaluates filters once over the entries of version and, when membership
+// is not nil, keeps only the entries whose primary key it holds. ok is false when the
+// scanner cannot select rows or a filter reads the entry column.
 func (idx *IvfflatSearchIndex[T]) selectEntries(
 	sqlproc *sqlexec.SqlProcess, tblcfg vectorindex.IndexTableConfig, version int64, filters []*plan.Expr,
+	membership docfilter.MembershipFilter,
 ) (_ *entrySelection, ok bool, err error) {
 	selector, ok := sqlproc.RelationScanner.(sqlexec.RelationSelectExecutor)
 	if !ok {
@@ -205,10 +213,30 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 		memory     []*batch.Batch
 		count      uint64
 		listCounts map[int64]uint64
+		membership docfilter.MembershipFilter
+		kept       []int64
+		// nonMembers is the rows that pass the filters and whose key membership does not hold.
+		nonMembers uint64
 	}
 	parts := make([]part, parallel+1)
 	for i := range parts {
 		parts[i].listCounts = make(map[int64]uint64)
+	}
+	// Each worker tests the primary keys with its own share of membership.
+	defer func() {
+		for i := range parts {
+			if parts[i].membership != nil {
+				parts[i].membership.Free()
+				parts[i].membership = nil
+			}
+		}
+	}()
+	if membership != nil {
+		for i := range parts {
+			if parts[i].membership = docfilter.TryShare(membership); parts[i].membership == nil {
+				return nil, false, moerr.NewInvalidStateNoCtx("IVF membership filter was released")
+			}
+		}
 	}
 	sel := &entrySelection{mp: mp}
 	sel.ledger.admission = docfilter.AdmissionForService(sqlproc.Proc.GetService())
@@ -221,9 +249,14 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 			sel.Close()
 		}
 	}()
-	// A persisted block's passing rows carry the centroid id first and the row id last;
-	// unflushed rows carry columns, the entry column and the row id.
-	memoryCentroidPos := 1
+	// A persisted block's passing rows carry the centroid id first, the primary key next
+	// when membership is set, and the row id last; unflushed rows carry columns, the entry
+	// column and the row id.
+	memoryCentroidPos, memoryPkPos := 1, 2
+	blockColumns := []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_id}
+	if membership != nil {
+		blockColumns = append(blockColumns, catalog.SystemSI_IVFFLAT_TblCol_Entries_pk)
+	}
 	sel.reader, err = selector.SelectRelation(sqlexec.RelationSelectRequest{
 		ReadPolicy:    fileservice.SkipFullFilePreloads,
 		Schema:        tblcfg.DbName,
@@ -231,40 +264,79 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 		Columns:       columns,
 		Filter:        filter,
 		BlockFilters:  []*plan.Expr{prefixFilter},
-		BlockColumns:  []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_id},
+		BlockColumns:  blockColumns,
 		MemoryColumns: []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_entry},
 		Parallel:      parallel,
 		Consume: func(worker int, info *objectio.BlockInfo, offsets []uint32, bat *batch.Batch) error {
 			p := &parts[worker]
-			rows := bat.RowCount()
-			p.count += uint64(rows)
-			centroidPos := 0
+			centroidPos, pkPos := 0, 1
 			if info == nil {
-				centroidPos = memoryCentroidPos
+				centroidPos, pkPos = memoryCentroidPos, memoryPkPos
 			}
+			rows := bat.RowCount()
+			if info != nil && len(offsets) != rows {
+				return moerr.NewInternalErrorNoCtxf("relation select has %d offsets for %d rows", len(offsets), rows)
+			}
+			// members is the rows of bat whose primary key membership holds, nil for every row.
+			var members []int64
+			if p.membership != nil {
+				var (
+					all     bool
+					testErr error
+				)
+				if members, all, testErr = memberRows(p.membership, bat.Vecs[pkPos], p.kept[:0]); testErr != nil {
+					return testErr
+				}
+				p.kept = members
+				p.nonMembers += uint64(rows - len(members))
+				if all {
+					members = nil
+				} else if rows = len(members); rows == 0 {
+					return nil
+				}
+			}
+			row := func(i int) int {
+				if members == nil {
+					return i
+				}
+				return int(members[i])
+			}
+			p.count += uint64(rows)
 			centroids := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[centroidPos])
 			countsBefore := len(p.listCounts)
 			// Rows of one list are consecutive in a sorted block: add each run once.
 			for start := 0; start < rows; {
 				end := start + 1
-				for end < rows && centroids[end] == centroids[start] {
+				for end < rows && centroids[row(end)] == centroids[row(start)] {
 					end++
 				}
-				p.listCounts[centroids[start]] += uint64(end - start)
+				p.listCounts[centroids[row(start)]] += uint64(end - start)
 				start = end
 			}
 			if chargeErr := sel.ledger.charge(int64(len(p.listCounts)-countsBefore) * listCountBytes); chargeErr != nil {
 				return chargeErr
 			}
 			if info == nil {
-				if chargeErr := sel.ledger.charge(int64(bat.Size())); chargeErr != nil {
+				if members == nil {
+					if chargeErr := sel.ledger.charge(int64(bat.Size())); chargeErr != nil {
+						return chargeErr
+					}
+					dup, dupErr := bat.Dup(mp)
+					if dupErr != nil {
+						return dupErr
+					}
+					p.memory = append(p.memory, dup)
+					return nil
+				}
+				kept, keepErr := unionRows(bat, members, mp)
+				if keepErr != nil {
+					return keepErr
+				}
+				if chargeErr := sel.ledger.charge(int64(kept.Size())); chargeErr != nil {
+					kept.Clean(mp)
 					return chargeErr
 				}
-				dup, dupErr := bat.Dup(mp)
-				if dupErr != nil {
-					return dupErr
-				}
-				p.memory = append(p.memory, dup)
+				p.memory = append(p.memory, kept)
 				return nil
 			}
 			var block *entryBlock
@@ -280,17 +352,15 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 				}
 				p.blocks = append(p.blocks, block)
 			}
-			if len(offsets) != rows {
-				return moerr.NewInternalErrorNoCtxf("relation select has %d offsets for %d rows", len(offsets), rows)
-			}
 			listsBefore := cap(block.lists)
-			for i, offset := range offsets {
+			for i := 0; i < rows; i++ {
+				offset, centroid := offsets[row(i)], centroids[row(i)]
 				block.rows.Add(uint64(offset))
-				if n := len(block.lists); n > 0 && block.lists[n-1].centroid == centroids[i] {
+				if n := len(block.lists); n > 0 && block.lists[n-1].centroid == centroid {
 					block.lists[n-1].end = offset + 1
 					continue
 				}
-				block.lists = append(block.lists, listRange{centroid: centroids[i], start: offset, end: offset + 1})
+				block.lists = append(block.lists, listRange{centroid: centroid, start: offset, end: offset + 1})
 			}
 			return sel.ledger.charge(int64(cap(block.lists)-listsBefore) * listRangeBytes)
 		},
@@ -299,8 +369,13 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 		return nil, false, err
 	}
 	partCounts := 0
+	nonMembers := uint64(0)
 	for i := range parts {
 		partCounts += len(parts[i].listCounts)
+		nonMembers += parts[i].nonMembers
+	}
+	if recorder, ok := sel.reader.(selectionRowsRecorder); ok && nonMembers > 0 {
+		recorder.removeSelectionRows(nonMembers)
 	}
 	if err = sel.ledger.charge(int64(partCounts) * listCountBytes); err != nil {
 		return nil, false, err
@@ -317,6 +392,37 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 	}
 	sel.ledger.uncharge(int64(partCounts) * listCountBytes)
 	return sel, true, nil
+}
+
+// memberRows appends to dst the rows of keys that membership holds. all reports that it
+// holds every row. keys are the primary keys of only the rows that pass the filters, so
+// it tests those keys, not every key of the block.
+func memberRows(membership docfilter.MembershipFilter, keys *vector.Vector, dst []int64) (rows []int64, all bool, err error) {
+	mask := membership.TestVector(keys, nil)
+	if len(mask) != keys.Length() {
+		return nil, false, moerr.NewInternalErrorNoCtxf("membership tested %d of %d keys", len(mask), keys.Length())
+	}
+	rows = dst
+	for i, in := range mask {
+		if in != 0 {
+			rows = append(rows, int64(i))
+		}
+	}
+	return rows, len(rows) == len(mask), nil
+}
+
+// unionRows copies the rows sels of bat into a new batch.
+func unionRows(bat *batch.Batch, sels []int64, mp *mpool.MPool) (*batch.Batch, error) {
+	out := batch.NewWithSize(len(bat.Vecs))
+	for i, src := range bat.Vecs {
+		out.Vecs[i] = vector.NewVec(*src.GetType(), mp)
+		if err := out.Vecs[i].Union(src, sels, mp); err != nil {
+			out.Clean(mp)
+			return nil, err
+		}
+	}
+	out.SetRowCount(len(sels))
+	return out, nil
 }
 
 // extendLists extends the lists of cursor's round, in rank order, until they hold at
@@ -360,9 +466,9 @@ func (sel *entrySelection) blocksOf(probed map[int64]struct{}) int {
 // searchSelection returns the limit nearest entries of sel, as scanEntriesInDomain
 // returns them. With exact it searches every passing entry (probed is nil). Otherwise it
 // searches the lists of cursor's round, extended as req asks; it searches exactly instead
-// when those lists cover every list, or when req decides exact and at most req.ExactRows
-// entries pass or the passing entries read no more blocks than the lists, or than
-// req.ExactBlocks. max_nprobe (req.MaxLists) bounds only the lists extended.
+// when those lists cover every list, or when req decides exact and the passing entries
+// read no more blocks than the lists, or than req.ExactBlocks. max_nprobe (req.MaxLists)
+// bounds only the lists extended.
 func (idx *IvfflatSearchIndex[T]) searchSelection(
 	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
 	query []T, sel *entrySelection, req *vectorindex.IvfFilterSelection,
@@ -403,9 +509,6 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	listStart := time.Now()
 	// probed holds the lists the round searches; nil searches every passing entry.
 	var probed map[int64]struct{}
-	if !exact && req.DecideExact && cursor.Round == 1 && sel.count <= req.ExactRows {
-		exact = true
-	}
 	if !exact {
 		need := uint64(0)
 		if req.ExtendLists {

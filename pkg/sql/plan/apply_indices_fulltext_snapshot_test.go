@@ -376,8 +376,8 @@ func TestJoinFulltext2ScoreLimitOnBoundSQL(t *testing.T) {
 			} else {
 				require.Nil(t, fulltextScanLimit(scans[0]))
 			}
-			assert.Equal(t, tc.wantLimit != 0, scans[0].IndexSearchScan.PostFilterOverFetch,
-				"a search bounded below the base-table join over-fetches")
+			assert.False(t, scans[0].IndexSearchScan.PostFilterOverFetch,
+				"a fulltext2 search bounded below the base-table join asks for the limit")
 		})
 	}
 }

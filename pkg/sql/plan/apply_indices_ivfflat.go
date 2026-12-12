@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/quantizer"
 )
 
@@ -142,7 +141,7 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 	}
 
 	// 4. Handle explicitly specified pre/post mode
-	if userMode == "pre" || ivfIterativeMode(userMode) {
+	if userMode == "pre" || ivfIterativeMode(userMode) || userMode == ivfIterativeFilterMode {
 		return "pre", false, false, nil
 	}
 	if userMode == "post" {
@@ -609,7 +608,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		if err != nil {
 			return nodeID, err
 		}
-		autoDecideExact = auto == "iterative" && builder.ivfAutoCovered(vecCtx, autoIncludeColumns)
+		autoDecideExact = auto == "iterative"
 		switch auto {
 		case "force":
 			builder.forceAdaptiveVectorRegion(vecCtx)
@@ -679,7 +678,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// other mode evaluates them in it.
 	if vecCtx.rankOption != nil {
 		switch vecCtx.rankOption.Mode {
-		case "", "pre", "iterative", "auto":
+		case "", "pre", "iterative", "auto", ivfIterativeFilterMode:
 		default:
 			includeAwareColumns = nil
 		}
@@ -744,14 +743,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// unchanged in the reusable plan; execution binding derives any candidate
 	// over-fetch budget after prepared parameters are available.
 	outerResultNeedExpr := DeepCopyExpr(limit)
-	// Both post mode and membership pre mode can discard vector candidates
-	// after the bounded index search. Give either path the same tapered
-	// candidate budget while preserving the semantic outer LIMIT.
-	postFilterOverFetch := len(decisionFilters) > 0
 
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on
 	// a reader that holds the whole search (ScanOptions.Iterative).
+	// mode=iterative_filter runs every filter in each round's lists, so each must read only
+	// INCLUDE columns and the primary key.
+	iterativeFilter := vectorRankMode(vecCtx) == ivfIterativeFilterMode
+	if iterativeFilter && (vecCtx.hasMembership || len(decisionFilters) > 0) {
+		return nodeID, moerr.NewNotSupported(builder.GetContext(),
+			"mode=iterative_filter with a filter on columns not in the INCLUDE list of the vector index")
+	}
 	iterative := ivfIterativeMode(vectorRankMode(vecCtx))
 	bucketExpandStep := uint64(0)
 	if iterative && !vecCtx.hasMembership && len(decisionFilters) == 0 {
@@ -764,17 +766,24 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
 	}
-	// pre and iterative searches whose filters all run in the index search select the
-	// entries that pass them once; iterative rounds extend their lists to the row limit.
-	if ivfCtx.pushdownEnabled && !vecCtx.hasMembership && len(decisionFilters) == 0 && len(typedPreFilters) > 0 {
+	// Searches with filters the index search runs, and iterative or auto searches with
+	// the PRE join's membership, select once the entries that pass the filters and whose
+	// key is in the membership; iterative rounds extend their lists to the row limit. A
+	// pre search with only a membership tests it while reading its probe lists.
+	membershipSelect := (vecCtx.hasMembership || len(decisionFilters) > 0) && (iterative || autoDecideExact)
+	if iterativeFilter {
+		scanOptions = ivfIterativeFilterScanOptions(ivfCtx)
+	} else if ivfCtx.pushdownEnabled && (len(typedPreFilters) > 0 || membershipSelect) {
 		scanOptions.Select = true
 		scanOptions.ExtendLists = iterative
 		scanOptions.DecideExact = autoDecideExact
 		if autoDecideExact {
-			if scanOptions.ExactRows, err = builder.resolveInt64Variable("vector_auto_exact_rows", 10000); err != nil {
+			if scanOptions.ExactBlocks, err = builder.resolveInt64Variable("vector_auto_exact_blocks", 0); err != nil {
 				return nodeID, err
 			}
-			if scanOptions.ExactBlocks, err = builder.resolveInt64Variable("vector_auto_exact_blocks", 0); err != nil {
+		}
+		if len(typedPreFilters) == 0 {
+			if scanOptions.MembershipSelectKeys, err = builder.ivfMembershipSelectKeys(vecCtx); err != nil {
 				return nodeID, err
 			}
 		}
@@ -811,18 +820,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		BindingTags: []int32{tableFuncTag},
 		Children:    vectorSearchProviderChildren(vecCtx),
 		IndexSearchScan: &plan.IndexSearchScan{
-			SourceTable:         DeepCopyObjectRef(scanNode.ObjRef),
-			SourceTableDef:      DeepCopyTableDef(scanNode.TableDef, true),
-			ScanSnapshot:        DeepCopySnapshot(scanNode.ScanSnapshot),
-			Index:               DeepCopyIndexDef(ivfCtx.metaDef),
-			QueryPayload:        DeepCopyExpr(ivfCtx.vecLitArg),
-			DistanceFunction:    ivfCtx.origFuncName,
-			Direction:           vecCtx.sortDirection,
-			DistanceRange:       DeepCopyDistRange(distRange),
-			PreFilters:          typedPreFilters,
-			IncludedColumns:     append([]string(nil), tableFuncIncludeColumns...),
-			AlgoOptions:         algoOptions,
-			PostFilterOverFetch: postFilterOverFetch,
+			SourceTable:      DeepCopyObjectRef(scanNode.ObjRef),
+			SourceTableDef:   DeepCopyTableDef(scanNode.TableDef, true),
+			ScanSnapshot:     DeepCopySnapshot(scanNode.ScanSnapshot),
+			Index:            DeepCopyIndexDef(ivfCtx.metaDef),
+			QueryPayload:     DeepCopyExpr(ivfCtx.vecLitArg),
+			DistanceFunction: ivfCtx.origFuncName,
+			Direction:        vecCtx.sortDirection,
+			DistanceRange:    DeepCopyDistRange(distRange),
+			PreFilters:       typedPreFilters,
+			IncludedColumns:  append([]string(nil), tableFuncIncludeColumns...),
+			AlgoOptions:      algoOptions,
 			HiddenTables: []*plan.IndexHiddenTableRef{
 				{Role: catalog.SystemSI_IVFFLAT_TblType_Metadata, Object: &plan.ObjectRef{SchemaName: scanNode.ObjRef.SchemaName, ObjName: ivfCtx.metaDef.IndexTableName}},
 				{Role: catalog.SystemSI_IVFFLAT_TblType_Centroids, Object: &plan.ObjectRef{SchemaName: scanNode.ObjRef.SchemaName, ObjName: ivfCtx.idxDef.IndexTableName}},
@@ -873,11 +881,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	if lit := limitExpr.GetLit(); lit != nil && !lit.Isnull {
 		if value, ok := lit.Value.(*plan.Literal_U64Val); ok {
-			candidateBudget := value.U64Val
-			if postFilterOverFetch {
-				candidateBudget = overfetch.FilteredPostModeLimit(value.U64Val)
-			}
-			outcnt := float64(candidateBudget)
+			outcnt := float64(value.U64Val)
 			tableFuncNode.Stats.Outcnt = outcnt
 			tableFuncNode.Stats.Selectivity = safeSelectivityRatio(outcnt, tableFuncNode.Stats.TableCnt)
 		}
@@ -1045,6 +1049,23 @@ func vectorRankMode(vecCtx *vectorSortContext) string {
 		return ""
 	}
 	return vecCtx.rankOption.Mode
+}
+
+// ivfMembershipSelectKeys returns vector_membership_ratio of the scanned table's rows,
+// at least 1; -1 when the ratio is 0, and 0 when the table's rows are unknown.
+func (builder *QueryBuilder) ivfMembershipSelectKeys(vecCtx *vectorSortContext) (int64, error) {
+	ratio, err := builder.resolveFloat64Variable("vector_membership_ratio", 0.01)
+	if err != nil {
+		return 0, err
+	}
+	if ratio <= 0 {
+		return -1, nil
+	}
+	stats := vecCtx.scanNode.Stats
+	if stats == nil || stats.TableCnt < 1 {
+		return 0, nil
+	}
+	return max(int64(stats.TableCnt*ratio), 1), nil
 }
 
 func (builder *QueryBuilder) forceAdaptiveVectorRegion(vecCtx *vectorSortContext) {
@@ -1446,4 +1467,20 @@ func resultColumnPositionByName(tableDef *plan.TableDef, name string) (int32, bo
 		found = int32(pos)
 	}
 	return found, found >= 0
+}
+
+// ivfIterativeFilterMode searches the probed lists in rounds, applying the filters on
+// INCLUDE columns to the entries of each round's lists only, and probes the next nprobe
+// lists while the page is short; it selects no entries before the first round.
+const ivfIterativeFilterMode = "iterative_filter"
+
+// ivfIterativeFilterScanOptions returns the scan options of mode=iterative_filter.
+func ivfIterativeFilterScanOptions(ivfCtx *ivfIndexContext) ivfflatplan.ScanOptions {
+	step := uint32(max(ivfCtx.nProbe, 1))
+	return ivfflatplan.ScanOptions{
+		InitialProbeCount: uint32(ivfCtx.nProbe),
+		BucketExpandStep:  step,
+		ThreadsSearch:     ivfCtx.nThread,
+		IterativeFilter:   true,
+	}
 }

@@ -17,12 +17,13 @@
 package vectorscan
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"math"
+
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -202,6 +203,9 @@ func (b *Execution) RequestAt(row int, identity searchplugin.ScanIdentity) (req 
 		resultLimit,
 		identity,
 	)
+	if !b.spec.GetPostFilterOverFetch() {
+		req.CandidateBudget = limitCandidateBudget(&req)
+	}
 	for i, vec := range b.algoVecs {
 		if row >= vec.Length() {
 			return searchplugin.Request{}, false,
@@ -287,7 +291,8 @@ func Identity(
 func RequestFromScalar(
 	spec *plan.IndexSearchScan,
 	identity searchplugin.ScanIdentity,
-	membership *keycodec.KeyPayload,
+	membership docfilter.MembershipFilter,
+	membershipCount uint64,
 	hasMembership bool,
 	membershipRequired bool,
 ) (req searchplugin.Request, ok bool, err error) {
@@ -325,8 +330,12 @@ func RequestFromScalar(
 	req.QueryIsNull = queryLit.Isnull
 	req.CollectExplainDiagnostics = true
 	req.MembershipFilter = membership
+	req.MembershipCount = membershipCount
 	req.HasMembershipFilter = hasMembership
 	req.MembershipFilterRequired = membershipRequired
+	if !spec.GetPostFilterOverFetch() {
+		req.CandidateBudget = limitCandidateBudget(&req)
+	}
 	if len(spec.AlgoExprs) != len(spec.AlgoExprNames) {
 		return searchplugin.Request{}, false,
 			moerr.NewInvalidInputNoCtx("vector index scan algorithm expressions are not all named")
@@ -351,7 +360,7 @@ func requestForValues(
 ) searchplugin.Request {
 	candidateBudget := resultLimit
 	if spec.PostFilterOverFetch {
-		candidateBudget = postFilterCandidateBudget(spec, resultLimit)
+		candidateBudget = overfetch.FilteredPostModeLimit(resultLimit)
 	}
 	return searchplugin.Request{
 		QueryPayload:    query,
@@ -364,15 +373,19 @@ func requestForValues(
 	}
 }
 
-// postFilterCandidateBudget returns the candidate budget the search plugin of
-// spec sizes for a post-filtered result of resultLimit rows.
-func postFilterCandidateBudget(spec *plan.IndexSearchScan, resultLimit uint64) uint64 {
-	if p, ok := indexplugin.Get(spec.GetIndex().GetIndexAlgo()); ok {
-		if searcher, ok := p.(indexplugin.SearchPlugin); ok {
-			if budget, ok := searcher.Search().(searchplugin.CandidateBudgetHooks); ok {
-				return budget.PostFilterCandidateBudget(resultLimit)
-			}
-		}
+// bloomMembershipSlack is the candidates a search asks for beyond its result limit when
+// its membership is a bloom filter, whose false positives the join drops.
+const bloomMembershipSlack = 2
+
+// limitCandidateBudget returns the candidate budget of a search of req that does not
+// over-fetch: its result limit, plus bloomMembershipSlack when its membership is a bloom
+// filter.
+func limitCandidateBudget(req *searchplugin.Request) uint64 {
+	if req.MembershipFilter == nil || req.MembershipFilter.Exact() {
+		return req.ResultLimit
 	}
-	return overfetch.FilteredPostModeLimit(resultLimit)
+	if req.ResultLimit > math.MaxUint64-bloomMembershipSlack {
+		return math.MaxUint64
+	}
+	return req.ResultLimit + bloomMembershipSlack
 }

@@ -33,4 +33,17 @@ size_t usearchex_filtered_search_with_membership(
     void *filter, int filter_kind, int exact,
     usearch_key_t* keys, usearch_distance_t* distances, usearch_error_t* error);
 
+/* Exact search over the keys of a cbitmap, sorted64 or paged bitmap membership: each
+ * membership key the index holds is read with usearch_get in `scalar_kind` and
+ * measured with usearch_distance against `query_vector`, which is already in
+ * `scalar_kind`. Returns the nearest `count` keys ascending by distance; equal
+ * distances are ordered by ascending key. An inexact or unknown `filter_kind`, a
+ * NULL filter or an unsupported `scalar_kind` sets *error. */
+size_t usearchex_exact_search_by_keys(
+    usearch_index_t index,
+    void const* query_vector, usearch_scalar_kind_t scalar_kind,
+    usearch_metric_kind_t metric_kind, size_t count,
+    void *filter, int filter_kind,
+    usearch_key_t* keys, usearch_distance_t* distances, usearch_error_t* error);
+
 #endif

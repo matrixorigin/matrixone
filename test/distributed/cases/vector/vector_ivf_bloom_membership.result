@@ -1,0 +1,41 @@
+drop database if exists vector_ivf_bloom_membership;
+create database vector_ivf_bloom_membership;
+use vector_ivf_bloom_membership;
+set experimental_ivf_index = 1;
+create table t(id varchar(20) primary key, tag int, v vecf32(2));
+insert into t select concat('k', result), if(result > 49997, 1, 0), cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 50000, 1) g;
+create index i_ivf using ivfflat on t(v) lists = 4 op_type 'vector_l2_ops';
+select id from t where tag = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre';
+➤ id[12,20,0]  𝄀
+k49998  𝄀
+k49999  𝄀
+k50000
+select id from t where tag = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=force';
+➤ id[12,20,0]  𝄀
+k49998  𝄀
+k49999  𝄀
+k50000
+select id from t where tag = 1 order by l2_distance(v, '[0,0]') limit 10;
+➤ id[12,20,0]  𝄀
+k49998  𝄀
+k49999  𝄀
+k50000
+create table t2(id varchar(20) primary key, tag int, grp int, v vecf32(2));
+insert into t2 select concat('k', result), result % 2, if(result > 49994, 1, 0), cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 50000, 1) g;
+create index i_ivf2 using ivfflat on t2(v) lists = 4 op_type 'vector_l2_ops' include(tag);
+select id from t2 where tag = 1 and grp = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre';
+➤ id[12,20,0]  𝄀
+k49995  𝄀
+k49997  𝄀
+k49999
+select id from t2 where tag = 1 and grp = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=force';
+➤ id[12,20,0]  𝄀
+k49995  𝄀
+k49997  𝄀
+k49999
+select id from t2 where tag = 1 and grp = 1 order by l2_distance(v, '[0,0]') limit 10;
+➤ id[12,20,0]  𝄀
+k49995  𝄀
+k49997  𝄀
+k49999
+drop database vector_ivf_bloom_membership;

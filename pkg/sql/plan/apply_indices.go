@@ -2203,6 +2203,10 @@ func checkVectorSearchMode(ctx context.Context, vecCtx *vectorSortContext, algo 
 		if !indexplugin.SupportsMembership(algo) && !indexplugin.SupportsIndexFilter(algo) {
 			return moerr.NewNotSupportedf(ctx, "mode=%s on index type %s", mode, algo)
 		}
+	case ivfIterativeFilterMode:
+		if algo != catalog.MoIndexIvfFlatAlgo.ToString() {
+			return moerr.NewNotSupportedf(ctx, "mode=%s on index type %s", mode, algo)
+		}
 	}
 	if err := indexplugin.CheckInternalTopK(ctx, algo, vecCtx.rankOption.Itopk, vecCtx.rankOption.MaxItopk); err != nil {
 		return err

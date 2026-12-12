@@ -62,6 +62,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/loopjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergeblock"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
@@ -180,6 +181,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.HashOnPK = t.HashOnPK
 		op.NeedBatches = t.NeedBatches
 		op.NeedAllocateSels = t.NeedAllocateSels
+		op.MembershipProbe = t.MembershipProbe
 		op.IsShuffle = t.IsShuffle
 		op.Conditions = t.Conditions
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
@@ -807,6 +809,11 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*postdml.PostDml)
 		op := postdml.NewArgument()
 		op.PostDmlCtx = t.PostDmlCtx
+		op.SetInfo(&info)
+		return op
+	case vm.MembershipCollect:
+		t := sourceOp.(*membershipcollect.MembershipCollect)
+		op := membershipcollect.NewArgument(t.KeyCol, t.KeyType, t.Required, t.Group)
 		op.SetInfo(&info)
 		return op
 	}
@@ -3289,6 +3296,9 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
+		ret.MembershipProbe = arg.IsLeftSemi() && arg.ProbesBuildKeyOnly() && !arg.AsofBuildLeft &&
+			len(arg.EqConds[0]) == 1 && len(arg.EqConds[1]) == 1 &&
+			arg.EqConds[0][0].Typ.Id == arg.EqConds[1][0].Typ.Id
 		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]

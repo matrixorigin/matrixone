@@ -267,6 +267,8 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 				return process.ErrExecutionResourceInvalid
 			}
 			joinMapOwned = true
+			jm.SetMembership(ctr.joinMembership)
+			ctr.joinMembership = nil
 			jm.SetPushedRuntimeFilterIn(ctr.runtimeFilterIn)
 		}
 		if spillMode {
@@ -481,6 +483,9 @@ func (hashBuild *HashBuild) build(
 			proc, bat, spillFiles, ctr.spillExprExecs, analyzer, false)
 	}
 
+	if err := hashBuild.startMembershipKeys(proc); err != nil {
+		return err
+	}
 	for {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
@@ -510,6 +515,12 @@ func (hashBuild *HashBuild) build(
 		// particular, a rejected retained-copy admission below must not add the
 		// same upstream batch a second time when it is spilled directly.
 		ctr.hashmapBuilder.InputBatchRowCount += result.Batch.RowCount()
+		if err := hashBuild.collectMembershipKeys(result.Batch); err != nil {
+			return err
+		}
+		if hashBuild.membershipOnly() {
+			continue
+		}
 		// If in spill mode, append this batch to dormant named bucket files.
 		if spillMode {
 			if err := spillDirect(result.Batch); err != nil {
@@ -578,9 +589,22 @@ func (hashBuild *HashBuild) build(
 	// Every input key is in the domain: release its probe scans before the map
 	// is built.
 	hashBuild.completeLocalDomain(false)
+	if err := hashBuild.buildMembershipFromKeys(proc); err != nil {
+		return err
+	}
+	replaced := hashBuild.membershipReplacesHashMap()
+	if !replaced && hashBuild.membershipOnly() {
+		if err := hashBuild.emptyMembershipBuild(); err != nil {
+			return err
+		}
+		replaced = true
+	}
+	if replaced {
+		analyzer.GetOpStats().AddExtraStat("HashBuildMembershipProbe", 1)
+	}
 
 	// If we never entered spill mode, build the hashmap
-	if !spillMode && hashBuild.NeedHashMap {
+	if !spillMode && hashBuild.NeedHashMap && !replaced {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
 		}
@@ -596,8 +620,11 @@ func (hashBuild *HashBuild) build(
 			// declared component slot before retaining the aligned unique-key
 			// vectors needed to evaluate serial/serial_full.
 			if hashBuild.RuntimeFilterSpec.UseMembershipFilter {
+				// An integer column key whose membership is collected from the build keys
+				// (membershipFromKeys) retains no unique keys; any other key does.
 				needUniqueVec = hashBuild.RuntimeFilterSpec.Expr != nil &&
-					hashBuild.RuntimeFilterSpec.Expr.GetF() == nil
+					hashBuild.RuntimeFilterSpec.Expr.GetF() == nil &&
+					!hashBuild.membershipFromKeys()
 			} else {
 				encoding, ok := hashBuild.declaredRuntimeFilterEncoding(proc)
 				needUniqueVec = ok &&
@@ -1016,64 +1043,14 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 		}
 		ctr.hashmapBuilder.uniqueKeySlots = nil
 	}()
+	if spec.UseMembershipFilter {
+		return hashBuild.handleMembershipRuntimeFilter(proc, &runtimeFilter, spec)
+	}
 	// A spilled build has no resident unique-key vector. Treating that absence
 	// as an empty build would publish DROP and incorrectly discard every probe
 	// row, so spill always disables this optional optimization.
 	if ctr.spillBundle != nil {
 		runtimeFilter.Typ = message.RuntimeFilter_PASS
-		hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-		return nil
-	}
-
-	// send the unique join keys (doc_id membership pushdown) when requested
-	if spec.UseMembershipFilter {
-		// currently only support single-column key for this runtime filter;
-		// composite key still uses original IN / PASS logic
-		if spec.Expr != nil && spec.Expr.GetF() != nil {
-			runtimeFilter.Typ = message.RuntimeFilter_PASS
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		if ctr.hashmapBuilder.InputBatchRowCount == 0 {
-			runtimeFilter.Typ = message.RuntimeFilter_DROP
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		if len(ctr.hashmapBuilder.uniqueKeys.first.vecs) == 0 ||
-			ctr.hashmapBuilder.uniqueKeys.first.vecs[0] == nil {
-			// A non-empty build with missing payload state is not evidence that
-			// the membership set is empty. Fail open just like ordinary exact
-			// runtime filters.
-			runtimeFilter.Typ = message.RuntimeFilter_PASS
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		keyVec := ctr.hashmapBuilder.uniqueKeys.first.vecs[0]
-		if keyVec.Length() == 0 {
-			runtimeFilter.Typ = message.RuntimeFilter_DROP
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-		rowCount := ctr.hashmapBuilder.uniqueKeys.count()
-
-		// Always send the unique join keys; the consumer (ivfflat / fulltext
-		// search) decides whether to use them as an exact pk IN filter or to
-		// build a membership filter, based on its own threshold.
-		runtimeFilter.Typ = message.RuntimeFilter_UNIQUEJOINKEYS
-
-		keys, err := ctr.hashmapBuilder.marshalMembershipKeys(proc)
-		if err != nil {
-			if hashBuild.fallbackOptionalRuntimeFilter(err, &runtimeFilter, spec, proc) {
-				return nil
-			}
-			return err
-		}
-		runtimeFilter.Card = int32(rowCount)
-		runtimeFilter.Keys = keys
-		runtimeFilter.SetMemoryRelease(keys.Release)
 		hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
 		return nil
 	}

@@ -1069,8 +1069,12 @@ public:
             // result with (-1, FLT_MAX) sentinels — downstream readers already
             // skip -1 (apply_host_post_filter_locked, map_neighbor_id, the SHARDED
             // merger). See index_base.hpp for the helpers.
+            // Also clamp k to the rows the probed lists hold (ivf_probed_rows_lower_bound).
+            const uint64_t probed_rows = matrixone::ivf_probed_rows_lower_bound(
+                local_index->accum_sorted_sizes().data_handle(), local_index->n_lists(),
+                static_cast<uint32_t>(search_params.n_probes));
             const uint32_t effective_k = matrixone::clamp_k_to_index_size(
-                static_cast<uint32_t>(limit), shard_sz);
+                static_cast<uint32_t>(limit), std::min<uint64_t>(shard_sz, probed_rows));
 
             if (effective_k == 0) {
                 // Empty shard — no GPU work to issue. Post-filter + map_neighbor_id
@@ -1438,8 +1442,12 @@ public:
             // See search_internal above for the rationale: clamp k to shard_sz,
             // run cuVS at effective_k, pad the (num_queries × limit) result with
             // (-1, FLT_MAX). index_base.hpp owns the helpers.
+            // Also clamp k to the rows the probed lists hold (ivf_probed_rows_lower_bound).
+            const uint64_t probed_rows = matrixone::ivf_probed_rows_lower_bound(
+                local_index->accum_sorted_sizes().data_handle(), local_index->n_lists(),
+                static_cast<uint32_t>(search_params.n_probes));
             const uint32_t effective_k = matrixone::clamp_k_to_index_size(
-                static_cast<uint32_t>(limit), shard_sz);
+                static_cast<uint32_t>(limit), std::min<uint64_t>(shard_sz, probed_rows));
 
             if (effective_k == 0) {
                 matrixone::fill_all_sentinel<int64_t>(

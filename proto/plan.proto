@@ -1132,8 +1132,9 @@ message Node {
     MULTI_UPDATE = 54;
     POSTDML = 55;
     TABLE_CLONE = 56;
-    // Coordinator-local selector for bounded POST -> PRE -> FORCE Top-K candidates.
-    ADAPTIVE_TOP = 57;
+    // 57 was ADAPTIVE_TOP, the removed POST -> PRE -> FORCE Top-K selector.
+    reserved 57;
+    reserved "ADAPTIVE_TOP";
     // Coordinator-local scalar query-vector selection and its materialized readers.
     VECTOR_QUERY_TOP = 58;
     VECTOR_QUERY_SOURCE = 59;
@@ -1785,6 +1786,14 @@ message RuntimeFilterSpec {
   // probe-side acceleration. Consumers must reject PASS instead of executing
   // a bounded operation without this input.
   bool must_apply = 12;
+  // Nonzero when the consumer of the producer join re-checks every row: a
+  // membership with false positives (a bloom filter) may then replace the join's
+  // exact key check. It is at least the rows the producer scans; the bloom filter
+  // is sized for the keys the build collects.
+  int64 approximate_probe_keys = 13;
+  // The rows a bloom membership built from the hash map's unique keys is tested
+  // against; the bloom filter is sized for them. Zero when they are unknown.
+  int64 bloom_probe_rows = 14;
 }
 
 message IdList {

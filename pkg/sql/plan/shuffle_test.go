@@ -228,6 +228,32 @@ func TestDetermineShuffleForJoinNDVGuard(t *testing.T) {
 	require.False(t, lowNDVJoin.Stats.HashmapStats.Shuffle)
 }
 
+// A join that builds a membership runtime filter (the vector and fulltext PRE plans)
+// stays on one build however large it is; the same join without one is shuffled.
+func TestDetermineShuffleForJoinKeepsMembershipBuildWhole(t *testing.T) {
+	left := makeShuffleJoinTestChild(1, 1_000)
+	right := makeShuffleJoinTestChild(2, 10_000_000)
+	builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{left, right}}}
+	newJoin := func(build []*plan.RuntimeFilterSpec) *plan.Node {
+		return &plan.Node{
+			NodeType:               plan.Node_JOIN,
+			JoinType:               plan.Node_SEMI,
+			Children:               []int32{0, 1},
+			OnList:                 []*plan.Expr{makeShuffleJoinEquality(t, types.T_int64, -1, 1, 2, 0)},
+			RuntimeFilterBuildList: build,
+			Stats:                  &plan.Stats{HashmapStats: &plan.HashMapStats{HashmapSize: 10_000_000}},
+		}
+	}
+	plain := newJoin([]*plan.RuntimeFilterSpec{{Tag: 1}})
+	determineShuffleForJoin(plain, builder)
+	require.True(t, plain.Stats.HashmapStats.Shuffle)
+	for _, mustApply := range []bool{true, false} {
+		join := newJoin([]*plan.RuntimeFilterSpec{{Tag: 1, UseMembershipFilter: true, MustApply: mustApply}})
+		determineShuffleForJoin(join, builder)
+		require.False(t, join.Stats.HashmapStats.Shuffle, "must apply %v", mustApply)
+	}
+}
+
 func TestDetermineShuffleForJoinSkipsRecursiveSubtrees(t *testing.T) {
 	for _, afterRemap := range []bool{false, true} {
 		for _, recursiveSide := range []string{"left", "right"} {

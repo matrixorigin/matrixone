@@ -528,7 +528,7 @@ func TestApplyIndicesForSortUsingHnswKeepsFiltersOnScan(t *testing.T) {
 	spec := tableFuncNode.IndexSearchScan
 	require.Equal(t, "[0,1,0]", spec.QueryPayload.GetLit().GetVecVal())
 	require.Equal(t, "l2_distance", spec.DistanceFunction)
-	require.True(t, spec.PostFilterOverFetch, "the residual filter drops candidates after the search")
+	require.False(t, spec.PostFilterOverFetch, "a vector search asks for k")
 	require.False(t, tableFuncNode.Stats.ForceOneCN, "an hnsw search must not keep the rest of the query on one CN")
 	require.False(t, IndexSearchScanPartitioned(spec), "an hnsw search reads its whole index once")
 	require.Equal(t, []*plan.IndexHiddenTableRef{
@@ -641,26 +641,24 @@ func applyHnswAndGetSearchNode(t *testing.T, limit *plan.Expr) *plan.Node {
 	return tableFuncNode
 }
 
-// The search node carries the semantic k and the post-filter flag; execution
-// sizes the hnsw candidate budget from them (overfetch.PostFilterLimit, #26869).
-// A prepared k stays an execution-time expression.
-func TestApplyIndicesForSortUsingHnswFlagsPreparedLimitOverFetch(t *testing.T) {
+// The search node carries the semantic k and no post-filter flag. A prepared k stays an
+// execution-time expression.
+func TestApplyIndicesForSortUsingHnswKeepsPreparedLimit(t *testing.T) {
 	paramLimit := &plan.Expr{
 		Typ:  plan.Type{Id: int32(types.T_uint64)},
 		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
 	}
 	tf := applyHnswAndGetSearchNode(t, paramLimit)
-	require.True(t, tf.IndexSearchScan.PostFilterOverFetch)
+	require.False(t, tf.IndexSearchScan.PostFilterOverFetch)
 	require.NotNil(t, tf.IndexSearchScan.CandidateLimit.GetP(), "a prepared k is bound at execution")
 	require.Nil(t, tf.Limit, "the candidate budget is the reader's, not a node limit")
 }
 
-// A literal LIMIT with a filter keeps the literal k; the budget is sized at
-// execution as for a prepared one.
-func TestApplyIndicesForSortUsingHnswLiteralLimitOverFetch(t *testing.T) {
+// A literal LIMIT with a filter keeps the literal k.
+func TestApplyIndicesForSortUsingHnswKeepsLiteralLimit(t *testing.T) {
 	tf := applyHnswAndGetSearchNode(t, makePlan2Uint64ConstExprWithType(2))
-	require.True(t, tf.IndexSearchScan.PostFilterOverFetch)
-	require.Equal(t, uint64(2), tf.IndexSearchScan.CandidateLimit.GetLit().GetU64Val(), "k, not the over-fetched budget")
+	require.False(t, tf.IndexSearchScan.PostFilterOverFetch)
+	require.Equal(t, uint64(2), tf.IndexSearchScan.CandidateLimit.GetLit().GetU64Val())
 	require.Nil(t, tf.Limit)
 }
 
@@ -1012,6 +1010,37 @@ func TestOneVisibleColumnKeepsWholeObjectPolicy(t *testing.T) {
 					"a table with one visible column should keep whole-object prefetch")
 			}
 			require.Equal(t, 1, scans)
+		})
+	}
+}
+
+// The exact threshold is vector_membership_ratio of the table's rows; a ratio of 0 or
+// unknown table rows turn exact search off.
+func TestHnswExactThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ratio float64
+		rows  float64
+		want  int64
+	}{
+		{"the ratio of the rows", 0.01, 1e7, 100000},
+		{"a small table", 0.01, 1e5, 1000},
+		{"no statistics: off", 0.01, 0, 0},
+		{"ratio 0: off", 0, 1e7, 0},
+		{"ratio 1: every member", 1, 1e7, 10000000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
+				if name == "vector_membership_ratio" {
+					return tc.ratio, nil
+				}
+				return nil, nil
+			}
+			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
+			got, err := builder.hnswExactThreshold(&plan.Node{Stats: &plan.Stats{TableCnt: tc.rows}})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
 		})
 	}
 }

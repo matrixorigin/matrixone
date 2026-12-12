@@ -84,7 +84,7 @@ func TestCbitmapNegativeInt32(t *testing.T) {
 	v := buildIntVec(t, mp, types.T_int32.ToType(), present, nil)
 	defer v.Free(mp)
 
-	// Without offset: max ~4.29B >> MaxCbitmapBits -> infeasible -> CRoaring.
+	// Without offset: max ~4.29B >> MaxCbitmapBits -> infeasible -> Sorted64.
 	CbitmapUseOffset = false
 	_, ok, err := buildCbitmapBytesCap(v, MaxCbitmapBits, CbitmapUseOffset)
 	require.NoError(t, err)

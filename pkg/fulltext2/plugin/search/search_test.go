@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -164,7 +163,6 @@ func TestNewReaderSearchesTheCandidateBudget(t *testing.T) {
 			require.Equal(t, tc.want, r.(*reader).plannedLimit)
 		})
 	}
-	require.Equal(t, overfetch.PostFilterLimit(1), Hooks{}.PostFilterCandidateBudget(1))
 }
 
 func TestEmptyScanChecksTheGuard(t *testing.T) {
@@ -211,7 +209,7 @@ func TestApplyMembership(t *testing.T) {
 		wantFilter bool
 	}{
 		{"no membership filter keeps the limit", searchplugin.Request{}, 10, false},
-		{"exact keys filter inside the search", searchplugin.Request{HasMembershipFilter: true, MembershipFilter: testutil.RuntimeKeyPayload(t, data)}, 10, true},
+		{"exact keys filter inside the search", searchplugin.Request{HasMembershipFilter: true, MembershipFilter: testutil.RuntimeMembershipFilter(t, data)}, 10, true},
 		{"a membership filter without keys streams", searchplugin.Request{HasMembershipFilter: true}, 0, false},
 		{"a passed membership filter streams", searchplugin.Request{MembershipFilterPassed: true}, 0, false},
 	} {
@@ -219,7 +217,7 @@ func TestApplyMembership(t *testing.T) {
 			u := &reader{proc: proc, req: tc.req, limit: 10}
 			require.NoError(t, u.applyMembership())
 			require.Equal(t, tc.wantLimit, u.limit)
-			require.Equal(t, tc.wantFilter, len(u.filterBytes) > 0)
+			require.Equal(t, tc.wantFilter, u.filter != nil)
 		})
 	}
 

@@ -15,6 +15,9 @@
 package plan
 
 import (
+	"math"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -55,7 +58,7 @@ func (builder *QueryBuilder) vectorPreFilterReplaySafe(vecCtx *vectorSortContext
 	if vecCtx.hasMembership {
 		root = vecCtx.membershipNodeID
 	}
-	return builder.adaptiveVectorReplaySafe(root)
+	return builder.vectorReplaySafe(root)
 }
 
 // membershipJoinBuildable reports whether the membership join of vecCtx is a SEMI join
@@ -220,8 +223,12 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 	rfTag := builder.genNewMsgTag()
 	buildSpec := MakeRuntimeFilter(rfTag, false, 0, producerKey, false)
 	buildSpec.UseMembershipFilter = true
-	requiredDomain := vecCtx.hasMembership || in.candidateNodeID == in.tableFuncNodeID
+	// A non-integer key gets a bloom membership, which the join completes, so it is optional.
+	requiredDomain := (vecCtx.hasMembership || in.candidateNodeID == in.tableFuncNodeID) &&
+		types.T(in.pkType.Id).IsInteger()
 	buildSpec.MustApply = requiredDomain
+	buildSpec.BloomProbeRows = bloomProbeRows(in, scanNode)
+	buildSpec.ApproximateProbeKeys = approximateProbeKeys(in, scanNode, len(membershipOnlyFilters) == 0)
 	innerJoinNode := builder.qry.Nodes[innerJoinNodeID]
 	innerJoinNode.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
 
@@ -301,4 +308,29 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 
 	// Outer join doesn't add extra project, let global column pruning optimizer handle it
 	return outerJoinNodeID, true, nil
+}
+
+// maxApproximateProbeKeys is the most probe rows a bloom membership is sized for.
+const maxApproximateProbeKeys = 1_000_000_000
+
+// bloomProbeRows returns the rows a bloom membership of the PRE join is tested against:
+// the scanned table's rows, for a key that is not an integer. It is 0 when the table's
+// rows are unknown.
+func bloomProbeRows(in vectorPreFilterInput, scanNode *plan.Node) int64 {
+	if types.T(in.pkType.Id).IsInteger() || scanNode.Stats == nil || scanNode.Stats.TableCnt < 1 {
+		return 0
+	}
+	return int64(math.Min(math.Ceil(scanNode.Stats.TableCnt), maxApproximateProbeKeys))
+}
+
+// approximateProbeKeys returns the bloom probe rows when a bloom membership may replace
+// the PRE join's exact key check: for a key that is neither an integer nor a float, when
+// the row-fetch scan re-checks every filter of the copied scan: no filter is applied only
+// by the copied scan (rowFetchKeepsFilters) or added to it (producerFilters). It is 0
+// otherwise.
+func approximateProbeKeys(in vectorPreFilterInput, scanNode *plan.Node, rowFetchKeepsFilters bool) int64 {
+	if types.T(in.pkType.Id).IsFloat() || in.serializePK || !rowFetchKeepsFilters || len(in.producerFilters) > 0 {
+		return 0
+	}
+	return bloomProbeRows(in, scanNode)
 }

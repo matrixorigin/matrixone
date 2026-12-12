@@ -30,10 +30,11 @@ BY RANK WITH OPTION 'mode=auto';
 的页按原样返回。需要补足 `LIMIT` 时使用 `mode=auto`，需要精确结果时使用 `mode=force`。
 
 IVFFLAT 的 `mode=auto` 只执行一种搜索：无过滤条件时 `post`；过滤条件只涉及 INCLUDE 列和主键时
-用 `iterative`，运行时先选出通过过滤的索引条目；通过过滤的条目不超过 `vector_auto_exact_rows`（默认 10000），或精确搜索读取的数据块不多于第一轮所选列表的数据块（或不多于 `vector_auto_exact_blocks`，默认 0）时，
+用 `iterative`，运行时先选出通过过滤的索引条目；精确搜索读取的数据块不多于第一轮所选列表的数据块（或不多于 `vector_auto_exact_blocks`，默认 0）时，
 一次扫描全部列表做精确搜索，否则按索引轮次搜索，每轮列表扩展到通过过滤的条目达到
 `ivf_candidate_factor`（默认 4）倍本轮行数上限；其他过滤条件用 `iterative`，表行数或估算通过过滤的行数少于 `LIMIT × 2`
-时精确扫描（`force`）。有过滤条件时 `auto` 不使用 `post`。
+时精确扫描（`force`）；此时成员集合的主键数超过表行数的
+`vector_membership_ratio` 比例（默认 0.01，即 1%）时不预先选出条目，而在扫描列表时检查成员集合。有过滤条件时 `auto` 不使用 `post`。
 过滤条件只涉及 INCLUDE 列和主键时，`pre` 和 `iterative` 也先一次性选出通过过滤的索引条目再搜索；
 `pre` 只搜索 `nprobe` 个列表一次，`iterative` 每轮扩展列表直到其中通过过滤的条目达到本轮行数上限。
 `enable_vector_auto_mode_by_default` 默认开启，未指定 `BY RANK` 的 IVFFLAT 查询即按 `auto` 执行。
@@ -42,6 +43,9 @@ AUTO 的回退在对应的 Top-K 子查询内进行，也处理非空但不足 `
 不适合安全重放的查询形状会直接使用精确路径。没有 `OFFSET` 时，若只有
 `m` 行符合条件，最终返回 `min(LIMIT, m)` 行；不足一页本身并不表示错误。
 使用 `OFFSET` 时，还需扣除被跳过的行。
+例外：主键不是整数类型时，成员集合是布隆过滤器，搜索多取 2 个候选以容纳其误判；
+误判的主键由连接剔除，若至少 3 个误判排在符合条件的行之前，结果会少于 `min(LIMIT, m)` 行
+（100 个主键时约每万次查询 1.5 次）。需要完整的页时使用 `mode=force`。
 
 AUTO 可以接受已满页的近似候选，因此“返回 5 行”和“找到了真正最近的 5 行”
 是不同的保证。需要精确召回时使用 `mode=force`。回退到精确扫描可能增加耗时；

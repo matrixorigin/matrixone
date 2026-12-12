@@ -27,6 +27,7 @@
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <set>
+#include <map>
 #include <vector>
 #include <random>
 #include <algorithm>
@@ -1536,4 +1537,89 @@ TEST(GpuIvfPqTest, PreparedBitsetSearch) {
                  std::invalid_argument);
     other.destroy();
     index.destroy();
+}
+
+TEST(IvfProbedRowsLowerBound, SumsTheSmallestLists) {
+    // list sizes 50, 30, 15, 5 summed in descending order
+    const int64_t accum[] = {0, 50, 80, 95, 100};
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 4, 1), 5u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 4, 2), 20u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 4, 4), 100u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 4, 9), 100u);  // n_probes above n_lists
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 0, 1), 0u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound<int64_t>(nullptr, 4, 1), 0u);
+    // empty lists are left out: sizes 50, 30, 15, 5, 0, 0
+    const int64_t with_empty[] = {0, 50, 80, 95, 100, 100, 100};
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 1), 5u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 2), 20u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 6), 100u);
+    const int64_t all_empty[] = {0, 0, 0};
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(all_empty, 2, 1), 0u);
+}
+
+// A k above the rows the probed lists hold returns only neighbors: each with the distance an
+// every-list search gives it, distinct, finite and ascending. Before the k clamp the same
+// searches returned no rows (after smaller searches) or more rows than one list holds.
+TEST(GpuIvfPqTest, KAboveProbedRowsReturnsOnlyNeighbors) {
+    const uint32_t dimension = 8;
+    const uint64_t count = 1000;
+    std::vector<float> dataset(count * dimension, 0.0f);
+    std::vector<int64_t> ids(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        dataset[i * dimension] = static_cast<float>(i + 1) / 100.0f;
+        ids[i] = static_cast<int64_t>(i + 1);
+    }
+    std::vector<int> devices = {0};
+    std::vector<float> query(dimension, 0.0f);
+    for (int order = 0; order < 2; ++order) {
+        ivf_pq_build_params_t bp = ivf_pq_build_params_default();
+        bp.n_lists = 8;
+        bp.m = 8;
+        gpu_ivf_pq_t<float, float> index(dataset.data(), count, dimension, DistanceType_L2Expanded, bp, devices, 1,
+                                         DistributionMode_SINGLE_GPU, ids.data());
+        index.start();
+        index.build();
+
+        ivf_pq_search_params_t all = ivf_pq_search_params_default();
+        all.n_probes = bp.n_lists;
+        auto truth = index.search_quantize(query.data(), 1, dimension, static_cast<uint32_t>(count), all);
+        std::map<int64_t, float> dist_of;
+        for (size_t i = 0; i < truth.neighbors.size(); ++i) {
+            if (truth.neighbors[i] != -1) dist_of[truth.neighbors[i]] = truth.distances[i];
+        }
+        ASSERT_EQ(dist_of.size(), count);
+
+        ivf_pq_search_params_t one = ivf_pq_search_params_default();
+        one.n_probes = 1;
+        if (order == 0) {
+            // the call order that returned no rows: smaller searches first
+            index.search_quantize(query.data(), 1, dimension, 3, one);
+            index.search_quantize(query.data(), 1, dimension, 3, all);
+        }
+        for (uint32_t k : {500u, 1000u, 500u}) {
+            auto r = index.search_quantize(query.data(), 1, dimension, k, one);
+            ASSERT_EQ(r.neighbors.size(), static_cast<size_t>(k));
+            std::set<int64_t> seen;
+            float prev = -std::numeric_limits<float>::max();
+            size_t valid = 0;
+            for (size_t i = 0; i < r.neighbors.size(); ++i) {
+                const int64_t id = r.neighbors[i];
+                if (id == -1) {
+                    ASSERT_EQ(r.distances[i], std::numeric_limits<float>::max());
+                    continue;
+                }
+                ++valid;
+                ASSERT_TRUE(seen.insert(id).second);  // a distinct id
+                ASSERT_TRUE(std::isfinite(r.distances[i]));
+                ASSERT_GE(r.distances[i], prev);
+                prev = r.distances[i];
+                auto it = dist_of.find(id);
+                ASSERT_TRUE(it != dist_of.end());  // an indexed id
+                ASSERT_EQ(r.distances[i], it->second);  // the every-list distance of that id
+            }
+            ASSERT_TRUE(valid > 0);
+            ASSERT_LT(valid, count);  // one list cannot hold every row
+        }
+        index.destroy();
+    }
 }

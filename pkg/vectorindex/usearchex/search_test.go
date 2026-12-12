@@ -15,11 +15,15 @@
 package usearchex
 
 import (
+	"context"
 	"encoding/binary"
+	"math"
+	"math/rand"
 	"sort"
 	"testing"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -68,6 +72,22 @@ func buildMembership(t *testing.T, mp *mpool.MPool, keys []int64) docfilter.Memb
 	return f
 }
 
+// buildPagedMembership builds the paged bitmap membership of keys, as the hash build
+// does for a key span too wide for a cbitmap.
+func buildPagedMembership(t *testing.T, mp *mpool.MPool, keys []int64) docfilter.MembershipFilter {
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendFixedList(v, keys, nil, mp))
+	p, err := docfilter.NewPagedBitmap(nil)
+	require.NoError(t, err)
+	defer p.Free()
+	require.NoError(t, p.Add(v))
+	f, _, err := p.Build(context.Background(), nil)
+	require.NoError(t, err)
+	require.Equal(t, docfilter.TagPagedBitmap, f.(docfilter.CFilter).CKind())
+	return f
+}
+
 // buildBloomMembership builds a CBloomFilter-backed MembershipFilter (the
 // approximate, non-integer-PK path).
 func buildBloomMembership(t *testing.T, mp *mpool.MPool, keys []uint64) docfilter.MembershipFilter {
@@ -78,9 +98,12 @@ func buildBloomMembership(t *testing.T, mp *mpool.MPool, keys []uint64) docfilte
 		binary.LittleEndian.PutUint64(b, k)
 		require.NoError(t, vector.AppendBytes(v, b, false, mp))
 	}
-	payload, err := docfilter.Build(v)
+	// A fixed seed and a wide filter keep a key that was not added from testing present.
+	bf := bloomfilter.NewCBloomFilterWithSeed(1<<16, 3, 0x9e3779b97f4a7c15)
+	defer bf.Free()
+	bf.AddVector(v)
+	payload, err := bf.MarshalWithPrefix(docfilter.TagBloom)
 	require.NoError(t, err)
-	require.Equal(t, docfilter.TagBloom, payload[0])
 	f, err := docfilter.New(payload)
 	require.NoError(t, err)
 	return f
@@ -316,4 +339,196 @@ func sparseKeys(count int64) []int64 {
 		keys = append(keys, k)
 	}
 	return keys
+}
+
+// storageVector returns a random vector of dims scalars in the storage kind q, with
+// finite non-zero values.
+func storageVector(rnd *rand.Rand, q usearch.Quantization, dims int) []byte {
+	var out []byte
+	for i := 0; i < dims; i++ {
+		switch q {
+		case usearch.F64:
+			out = binary.LittleEndian.AppendUint64(out, math.Float64bits(rnd.Float64()*2-1))
+		case usearch.F32:
+			out = binary.LittleEndian.AppendUint32(out, math.Float32bits(rnd.Float32()*2-1))
+		case usearch.F16:
+			h := uint16(rnd.Intn(2))<<15 | uint16(10+rnd.Intn(6))<<10 | uint16(rnd.Intn(1<<10))
+			out = binary.LittleEndian.AppendUint16(out, h)
+		case usearch.BF16:
+			h := uint16(rnd.Intn(2))<<15 | uint16(120+rnd.Intn(8))<<7 | uint16(rnd.Intn(1<<7))
+			out = binary.LittleEndian.AppendUint16(out, h)
+		case usearch.I8:
+			out = append(out, byte(int8(rnd.Intn(255)-127)))
+		case usearch.U8:
+			out = append(out, byte(1+rnd.Intn(255)))
+		}
+	}
+	return out
+}
+
+// requireSameExact checks that an exact search over the membership keys returns what
+// the exact scan of every indexed key returns: the same count and bit-identical
+// distances, each key at its own distance, the same keys below the last distance, and
+// equal distances ordered by ascending key.
+func requireSameExact(t *testing.T, keys, scanKeys []usearch.Key, dists, scanDists []float32, all map[usearch.Key]float32) {
+	require.Equal(t, len(scanKeys), len(keys))
+	seen := map[usearch.Key]bool{}
+	for i, k := range keys {
+		require.Equal(t, math.Float32bits(scanDists[i]), math.Float32bits(dists[i]), "position %d", i)
+		d, ok := all[k]
+		require.True(t, ok, "key %d is not a live member", k)
+		require.Equal(t, math.Float32bits(d), math.Float32bits(dists[i]), "key %d", k)
+		require.False(t, seen[k], "key %d repeated", k)
+		seen[k] = true
+		if i > 0 && dists[i] == dists[i-1] {
+			require.Less(t, keys[i-1], k)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	last := dists[len(dists)-1]
+	for i, k := range scanKeys {
+		if scanDists[i] < last {
+			require.True(t, seen[k], "key %d below the last distance is missing", k)
+		}
+	}
+}
+
+// An exact search with a cbitmap or sorted64 membership measures the members
+// the index holds and equals the exact scan of every indexed key, for every scalar kind
+// and metric, with absent, removed, re-added and free-slot keys in the membership.
+func TestExactSearchByKeysMatchesScan(t *testing.T) {
+	const dims = 24
+	const count = 600
+	mp := mpool.MustNewZero()
+	rnd := rand.New(rand.NewSource(7))
+
+	var sparseKeys []int64
+	for i := int64(0); i < count; i += 7 {
+		sparseKeys = append(sparseKeys, i*3)
+	}
+	for j := int64(0); j < 2000; j++ {
+		sparseKeys = append(sparseKeys, 1<<20+j*100)
+	}
+	paged := stride(0, count*3+100, 2)
+	for j := int64(0); j < 10000; j++ {
+		paged = append(paged, 1<<40+j)
+	}
+	memberships := []struct {
+		name string
+		keys []int64
+		kind byte
+	}{
+		{"paged bitmap", paged, docfilter.TagPagedBitmap},
+		{"cbitmap", stride(0, count*3+100, 2), docfilter.TagCbitmap},
+		{"sparse", sparseKeys, docfilter.TagSorted64},
+		{"sorted64", []int64{-1, 0, 3, 30, 33, 597 * 3, 1 << 40, 2 << 40}, docfilter.TagSorted64},
+		{"absent only", []int64{1, 2, 4, 5}, docfilter.TagCbitmap},
+		{"empty", nil, 0},
+	}
+
+	for _, q := range []usearch.Quantization{usearch.F64, usearch.F32, usearch.F16, usearch.BF16, usearch.I8, usearch.U8} {
+		for _, m := range []usearch.Metric{usearch.L2sq, usearch.Cosine, usearch.InnerProduct} {
+			t.Run(q.String()+"/"+m.String(), func(t *testing.T) {
+				conf := usearch.DefaultConfig(dims)
+				conf.Quantization = q
+				conf.Metric = m
+				index, err := usearch.NewIndex(conf)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, index.Destroy()) }()
+				require.NoError(t, index.Reserve(count))
+				for i := 0; i < count; i++ {
+					v := storageVector(rnd, q, dims)
+					require.NoError(t, index.AddUnsafe(usearch.Key(i*3), unsafe.Pointer(&v[0])))
+				}
+				for i := 0; i < count; i += 10 {
+					require.NoError(t, index.Remove(usearch.Key(i*3)))
+				}
+				readded := storageVector(rnd, q, dims)
+				require.NoError(t, index.AddUnsafe(usearch.Key(30), unsafe.Pointer(&readded[0])))
+
+				for _, ms := range memberships {
+					var f docfilter.MembershipFilter
+					if ms.kind == docfilter.TagPagedBitmap {
+						f = buildPagedMembership(t, mp, ms.keys)
+					} else {
+						f = buildMembership(t, mp, ms.keys)
+					}
+					cm, err := docfilter.CExactMembershipOf(f)
+					require.NoError(t, err)
+					if ms.kind != 0 {
+						require.Equal(t, ms.kind, cm.Kind, ms.name)
+					}
+					require.True(t, byKeys(cm, conf))
+					for _, limit := range []uint{1, 7, 64, 5000} {
+						query := storageVector(rnd, q, dims)
+						qp := unsafe.Pointer(&query[0])
+						keys, dists, err := FilteredSearchUnsafeWithMembership(index, qp, limit, f, true)
+						require.NoError(t, err)
+						scanKeys, scanDists, err := filteredSearch(index, qp, limit, f, true, false)
+						require.NoError(t, err)
+						allKeys, allDists, err := filteredSearch(index, qp, count, f, true, false)
+						require.NoError(t, err)
+						all := make(map[usearch.Key]float32, len(allKeys))
+						for i, k := range allKeys {
+							all[k] = allDists[i]
+						}
+						requireSameExact(t, keys, scanKeys, dists, scanDists, all)
+						if ms.name == "absent only" || ms.name == "empty" {
+							require.Empty(t, keys)
+						}
+						if ms.name == "sorted64" {
+							require.NotContains(t, keys, usearch.Key(0), "removed key")
+							require.NotContains(t, keys, usearch.Key(math.MaxUint64), "free-slot key")
+						}
+					}
+					f.Free()
+				}
+			})
+		}
+	}
+}
+
+// A bloom membership, a multi-vector index and a scalar kind usearch_get does not read
+// keep the exact scan of every indexed key.
+func TestExactSearchByKeysFallsBack(t *testing.T) {
+	mp := mpool.MustNewZero()
+	exactMembership := buildMembership(t, mp, []int64{1, 2, 3})
+	defer exactMembership.Free()
+	cm, err := docfilter.CExactMembershipOf(exactMembership)
+	require.NoError(t, err)
+
+	conf := usearch.DefaultConfig(8)
+	require.True(t, byKeys(cm, conf))
+	require.False(t, byKeys(docfilter.CMembership{}, conf))
+	multi := conf
+	multi.Multi = true
+	require.False(t, byKeys(cm, multi))
+	b1 := conf
+	b1.Quantization = usearch.B1
+	require.False(t, byKeys(cm, b1))
+
+	bloom := buildBloomMembership(t, mp, []uint64{1, 2, 3})
+	defer bloom.Free()
+	bm, err := docfilter.CMembershipOf(bloom)
+	require.NoError(t, err)
+	require.False(t, byKeys(bm, conf))
+
+	const dims = 8
+	index := createTestIndex(t, dims, usearch.F32)
+	defer func() { require.NoError(t, index.Destroy()) }()
+	require.NoError(t, index.Reserve(100))
+	rnd := rand.New(rand.NewSource(3))
+	for i := 0; i < 100; i++ {
+		v := storageVector(rnd, usearch.F32, dims)
+		require.NoError(t, index.AddUnsafe(usearch.Key(i), unsafe.Pointer(&v[0])))
+	}
+	query := storageVector(rnd, usearch.F32, dims)
+	keys, dists, err := FilteredSearchUnsafeWithMembership(index, unsafe.Pointer(&query[0]), 10, bloom, true)
+	require.NoError(t, err)
+	scanKeys, scanDists, err := filteredSearch(index, unsafe.Pointer(&query[0]), 10, bloom, true, false)
+	require.NoError(t, err)
+	require.Equal(t, scanKeys, keys)
+	require.Equal(t, scanDists, dists)
 }

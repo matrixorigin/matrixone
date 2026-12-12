@@ -46,10 +46,10 @@ type Fulltext2Query struct {
 	// BagOfWords and Boolean — the payload must never reach a pattern parser.
 	JSONProbe bool
 	Algo      ScoreAlgo
-	// FilterBytes is the optional serialized docfilter membership — the WHERE-clause
-	// prefilter pushed down as a runtime filter (built in C from the eligible pks),
-	// applied INSIDE the search so a pushed LIMIT bounds the filtered set. nil = none.
-	FilterBytes []byte
+	// Filter is the optional docfilter membership — the WHERE-clause prefilter pushed
+	// down as a runtime filter, borrowed for the search and applied INSIDE it so a
+	// pushed LIMIT bounds the filtered set. nil = none.
+	Filter docfilter.MembershipFilter
 	// ScoreRange is the optional pushed-down relevance interval from a
 	// `MATCH(...) <op> const` predicate. Applied inside the search so out-of-range rows
 	// never cross into the join above. nil = no bound.
@@ -57,7 +57,7 @@ type Fulltext2Query struct {
 	// IncludePredsJSON is the optional pushed-down predicate set on INCLUDE columns
 	// (IncludePredicateSpec JSON), evaluated in Go against the stored per-doc INCLUDE
 	// values INSIDE the search — so a WHERE on an INCLUDE column needs no second base scan.
-	// nil = none. ANDed with FilterBytes.
+	// nil = none. ANDed with Filter.
 	IncludePredsJSON []byte
 }
 
@@ -334,11 +334,12 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 	} else if k <= 0 {
 		k = int(s.idx.NumDocs())
 	}
-	if len(q.FilterBytes) > 0 || len(q.IncludePredsJSON) > 0 || q.ScoreRange != nil {
+	if q.Filter != nil || len(q.IncludePredsJSON) > 0 || q.ScoreRange != nil {
 		pf = &prefilter{scoreRange: q.ScoreRange}
-		if len(q.FilterBytes) > 0 {
-			var filter docfilter.MembershipFilter
-			if filter, err = docfilter.New(q.FilterBytes); err != nil {
+		if q.Filter != nil {
+			filter := docfilter.TryShare(q.Filter)
+			if filter == nil {
+				err = moerr.NewInvalidStateNoCtx("fulltext2 membership filter was released")
 				return
 			}
 			free = filter.Free // freed via the caller's defer, incl. the error paths below

@@ -26,14 +26,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
@@ -1352,9 +1351,10 @@ func localRangesPolicy(node *plan.Node, cnidx int32) engine.DataCollectPolicy {
 }
 
 type receivedRuntimeFilter struct {
-	spec *plan.RuntimeFilterSpec
-	expr *plan.Expr
-	data *keycodec.KeyPayload
+	spec   *plan.RuntimeFilterSpec
+	expr   *plan.Expr
+	filter docfilter.MembershipFilter
+	card   uint64
 }
 
 func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, empty bool, retErr error) {
@@ -1388,16 +1388,8 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				if !ok {
 					panic("expect runtime filter message, receive unknown message!")
 				}
-				var keyGuard *keycodec.KeyPayload
-				if msg.Typ == message.RuntimeFilter_UNIQUEJOINKEYS && msg.Keys != nil {
-					if !msg.Keys.Retain() {
-						return nil, false, moerr.NewInvalidStateNoCtx("runtime keys were released before receipt")
-					}
-					keyGuard = msg.Keys
-				}
 				if spec.MustApply && spec.UseMembershipFilter {
 					if err := validateRequiredVectorMembership(spec, msg); err != nil {
-						keyGuard.Release()
 						return nil, false, err
 					}
 				}
@@ -1414,26 +1406,25 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 					inExpr := util.MakeInExpr(c.proc.Ctx, spec.Expr, msg.Card, msg.Data, spec.MatchPrefix)
 					runtimeFilters = append(runtimeFilters, receivedRuntimeFilter{spec: spec, expr: inExpr})
 					requiredSatisfied = true
-				case message.RuntimeFilter_UNIQUEJOINKEYS:
+				case message.RuntimeFilter_MEMBERSHIP:
 					if spec.UseMembershipFilter {
-						if spec.MustApply && msg.Keys == nil {
-							return nil, false, moerr.NewInternalErrorf(
-								c.proc.Ctx, "required runtime filter %d has an empty key payload", spec.Tag)
-						}
-						if msg.Keys == nil {
+						if msg.Filter == nil {
 							continue
 						}
+						filter := docfilter.TryShare(msg.Filter)
+						if filter == nil {
+							return nil, false, moerr.NewInvalidStateNoCtx("runtime membership filter was released before receipt")
+						}
 						runtimeFilters = append(runtimeFilters, receivedRuntimeFilter{
-							spec: spec,
-							data: msg.Keys,
+							spec:   spec,
+							filter: filter,
+							card:   uint64(msg.Card),
 						})
 						requiredSatisfied = true
-						keyGuard = nil // ownership transferred to runtimeFilters
 					}
 
 					// TODO: implement BETWEEN expression
 				}
-				keyGuard.Release()
 			}
 			if spec.MustApply && !requiredSatisfied {
 				return nil, false, moerr.NewInternalErrorf(
@@ -1450,24 +1441,21 @@ func validateRequiredVectorMembership(spec *plan.RuntimeFilterSpec, msg message.
 		// The caller handles terminal DROP and rejects required PASS.
 		return nil
 	}
-	if msg.Typ != message.RuntimeFilter_UNIQUEJOINKEYS || msg.Card <= 0 || spec.Expr == nil {
+	if msg.Typ != message.RuntimeFilter_MEMBERSHIP || msg.Card <= 0 || spec.Expr == nil {
 		return moerr.NewInvalidStateNoCtx("required vector membership is unavailable or malformed")
 	}
-	if msg.Keys == nil || msg.Keys.Rows() != uint64(msg.Card) ||
-		!types.MembershipKeyTypeCompatible(msg.Keys.Type().Oid, types.T(spec.Expr.Typ.Id)) {
-		return moerr.NewInvalidStateNoCtx("required vector membership has invalid cardinality or key type")
+	if msg.Filter == nil || !msg.Filter.Valid() || !msg.Filter.Exact() ||
+		!types.MembershipKeyTypeCompatible(msg.KeyType, types.T(spec.Expr.Typ.Id)) {
+		return moerr.NewInvalidStateNoCtx("required vector membership is not an exact set of the key type")
 	}
-	return msg.Keys.Visit(context.Background(), func(v *vector.Vector) error {
-		if v.HasNull() {
-			return moerr.NewInvalidStateNoCtx("required vector membership contains NULL")
-		}
-		return nil
-	})
+	return nil
 }
 
 func releaseRuntimeKeyFilters(filters []receivedRuntimeFilter) {
 	for _, filter := range filters {
-		filter.data.Release()
+		if filter.filter != nil {
+			filter.filter.Free()
+		}
 	}
 }
 
@@ -2275,7 +2263,7 @@ func (s *Scope) buildVectorIndexReaders(runtimeFilters []receivedRuntimeFilter, 
 		return nil, moerr.NewNotSupportedNoCtxf("vector index algorithm %q has no scan reader", spec.GetIndex().GetIndexAlgo())
 	}
 
-	membership, hasMembership, membershipRequired := vectorScanMembershipFilter(runtimeFilters)
+	membership, membershipCount, hasMembership, membershipRequired := vectorScanMembershipFilter(runtimeFilters)
 	currentSnapshot := timestamp.Timestamp{}
 	if s.Proc != nil && s.Proc.GetTxnOperator() != nil {
 		currentSnapshot = s.Proc.GetTxnOperator().Txn().SnapshotTS
@@ -2288,7 +2276,7 @@ func (s *Scope) buildVectorIndexReaders(runtimeFilters []receivedRuntimeFilter, 
 	}
 	identity.IsRemote = s.IsRemote
 	req, hasQuery, err := vectorscan.RequestFromScalar(
-		spec, identity, membership, hasMembership, membershipRequired)
+		spec, identity, membership, membershipCount, hasMembership, membershipRequired)
 	if err != nil {
 		return nil, err
 	}
@@ -2347,13 +2335,13 @@ func emptyScanReaders(count int) []engine.Reader {
 	return readers
 }
 
-func vectorScanMembershipFilter(runtimeFilters []receivedRuntimeFilter) (*keycodec.KeyPayload, bool, bool) {
+func vectorScanMembershipFilter(runtimeFilters []receivedRuntimeFilter) (docfilter.MembershipFilter, uint64, bool, bool) {
 	for _, filter := range runtimeFilters {
 		if filter.spec != nil && filter.spec.UseMembershipFilter {
-			return filter.data, true, filter.spec.MustApply
+			return filter.filter, filter.card, true, filter.spec.MustApply
 		}
 	}
-	return nil, false, false
+	return nil, 0, false, false
 }
 
 func (s Scope) TypeName() string {
