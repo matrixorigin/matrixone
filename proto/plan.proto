@@ -1791,6 +1791,9 @@ message RuntimeFilterSpec {
   // exact key check. It is at least the rows the producer scans; the bloom filter
   // is sized for the keys the build collects.
   int64 approximate_probe_keys = 13;
+  // The rows a bloom membership built from the hash map's unique keys is tested
+  // against; the bloom filter is sized for them. Zero when they are unknown.
+  int64 bloom_probe_rows = 14;
 }
 
 message IdList {

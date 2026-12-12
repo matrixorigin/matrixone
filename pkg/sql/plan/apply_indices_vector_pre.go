@@ -227,6 +227,7 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 	requiredDomain := (vecCtx.hasMembership || in.candidateNodeID == in.tableFuncNodeID) &&
 		types.T(in.pkType.Id).IsInteger()
 	buildSpec.MustApply = requiredDomain
+	buildSpec.BloomProbeRows = bloomProbeRows(in, scanNode)
 	buildSpec.ApproximateProbeKeys = approximateProbeKeys(in, scanNode, len(membershipOnlyFilters) == 0)
 	innerJoinNode := builder.qry.Nodes[innerJoinNodeID]
 	innerJoinNode.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
@@ -309,19 +310,27 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 	return outerJoinNodeID, true, nil
 }
 
-// maxApproximateProbeKeys is the most keys a bloom membership is sized for.
+// maxApproximateProbeKeys is the most probe rows a bloom membership is sized for.
 const maxApproximateProbeKeys = 1_000_000_000
 
-// approximateProbeKeys returns the keys a bloom membership of the PRE join is sized for:
-// the scanned table's rows, when a bloom filter may replace the join's exact key check.
-// That holds for a key that is neither an integer nor a float, when the
-// row-fetch scan re-checks every filter of the copied scan: no filter is applied only by
-// the copied scan (rowFetchKeepsFilters) or added to it (producerFilters). It is 0
-// otherwise, and when the table's rows are unknown.
-func approximateProbeKeys(in vectorPreFilterInput, scanNode *plan.Node, rowFetchKeepsFilters bool) int64 {
-	if oid := types.T(in.pkType.Id); oid.IsInteger() || oid.IsFloat() || in.serializePK || !rowFetchKeepsFilters ||
-		len(in.producerFilters) > 0 || scanNode.Stats == nil || scanNode.Stats.TableCnt < 1 {
+// bloomProbeRows returns the rows a bloom membership of the PRE join is tested against:
+// the scanned table's rows, for a key that is not an integer. It is 0 when the table's
+// rows are unknown.
+func bloomProbeRows(in vectorPreFilterInput, scanNode *plan.Node) int64 {
+	if types.T(in.pkType.Id).IsInteger() || scanNode.Stats == nil || scanNode.Stats.TableCnt < 1 {
 		return 0
 	}
 	return int64(math.Min(math.Ceil(scanNode.Stats.TableCnt), maxApproximateProbeKeys))
+}
+
+// approximateProbeKeys returns the bloom probe rows when a bloom membership may replace
+// the PRE join's exact key check: for a key that is neither an integer nor a float, when
+// the row-fetch scan re-checks every filter of the copied scan: no filter is applied only
+// by the copied scan (rowFetchKeepsFilters) or added to it (producerFilters). It is 0
+// otherwise.
+func approximateProbeKeys(in vectorPreFilterInput, scanNode *plan.Node, rowFetchKeepsFilters bool) int64 {
+	if types.T(in.pkType.Id).IsFloat() || in.serializePK || !rowFetchKeepsFilters || len(in.producerFilters) > 0 {
+		return 0
+	}
+	return bloomProbeRows(in, scanNode)
 }

@@ -311,6 +311,32 @@ func TestHashBuildMembershipApproximateProbe(t *testing.T) {
 	require.EqualValues(t, message.RuntimeFilter_PASS, msg.Typ, "an optional bloom filter of another join publishes PASS")
 }
 
+// A bloom filter built from the hash map's unique keys is sized for BloomProbeRows.
+func TestHashBuildMembershipBloomSizedForProbeRows(t *testing.T) {
+	keys := make([]string, 11)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("member-%d", i)
+	}
+	falsePositives := func(spec *plan.RuntimeFilterSpec) int {
+		admission := &countingMembershipAdmission{}
+		_, msg := buildMembershipFilter(t, types.T_varchar.ToType(), varcharKeys(keys...), spec, admission, false)
+		defer func() {
+			msg.Destroy()
+			require.Equal(t, admission.acquired, admission.released)
+		}()
+		require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
+		n := 0
+		for i := 0; i < 200_000; i++ {
+			if msg.Filter.Test([]byte(fmt.Sprintf("other-%d", i))) {
+				n++
+			}
+		}
+		return n
+	}
+	require.Greater(t, falsePositives(&plan.RuntimeFilterSpec{Tag: 196}), 20, "control: unsized")
+	require.Zero(t, falsePositives(&plan.RuntimeFilterSpec{Tag: 197, BloomProbeRows: 1_000_000}))
+}
+
 // The collectors of a group merge their bloom filters of varchar keys.
 func TestHashBuildMembershipBloomFromCollectorGroup(t *testing.T) {
 	typ := types.T_varchar.ToType()

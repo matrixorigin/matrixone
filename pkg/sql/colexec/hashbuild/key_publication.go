@@ -620,7 +620,7 @@ func (hashBuild *HashBuild) membershipFromUniqueKeys(proc *process.Process, spec
 				return fn(zeros)
 			}
 			return nil
-		}, keys.Rows()+uint64(zeros.Length()), uint64(max(spec.ApproximateProbeKeys, 0)), admission)
+		}, keys.Rows()+uint64(zeros.Length()), uint64(max(spec.BloomProbeRows, 0)), admission)
 	}
 }
 

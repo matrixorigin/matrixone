@@ -1277,6 +1277,7 @@ func DeepCopyRuntimeFilterSpec(rf *plan.RuntimeFilterSpec) *plan.RuntimeFilterSp
 		ScalarPredicate:      rf.ScalarPredicate,
 		MustApply:            rf.MustApply,
 		ApproximateProbeKeys: rf.ApproximateProbeKeys,
+		BloomProbeRows:       rf.BloomProbeRows,
 		KeyComponentProbeTypes: slices.Clone(
 			rf.KeyComponentProbeTypes,
 		),

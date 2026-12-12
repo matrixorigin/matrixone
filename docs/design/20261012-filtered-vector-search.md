@@ -437,8 +437,8 @@ publishes no membership when it is optional and fails the statement when it is r
 other key (ivfflat only) gets a bloom filter, and the membership is optional:
 the join removes its false positives, so a page can be short (2026-12-09 decision: no exact
 non-integer key set; the set is as large as the hash table and slow to test). The bloom filter
-is sized for the rows it is tested against (`ApproximateProbeKeys`): its false positives over
-them are at most 0.1% of its keys, and its rate at most 0.1%, with at most 4 hash functions
+is sized for the rows it is tested against, whether or not the join keeps its key check: its
+false positives over them are at most 0.1% of its keys, and its rate at most 0.1%, with at most 4 hash functions
 (2026-12-12). The fulltext
 readers keep their pushed top-K with a bloom membership too: the rows they return are the
 leading rows of the exact answer, and a page can be short (2026-12-09 decision).
@@ -704,7 +704,13 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   an empty page where `force` returned 10 rows. The rate is at most 0.1% and the hash count at
   most 4, so a large key set keeps its size and speed (750K keys over 1M rows: 7.5e-4). Each
   probe position is `fmix64(low + i·high)`: plain double hashing of a small filter shared
-  positions across keys whatever the rate.
+  positions across keys whatever the rate. The same sizing holds whether the bloom filter
+  replaces the join's key check or the join keeps it (INCLUDE filters checked by the index, a
+  filter applied only by the membership's scan).
+- 2026-12-12 (#34195 review): the sizing bounds, and does not remove, the short page of the
+  2026-12-09 decision (no exact non-integer key set). A page is short only when the matches
+  reach the limit and a false positive ranks above one of them; the expected false positives
+  per query are at most 0.1% of the keys.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped
