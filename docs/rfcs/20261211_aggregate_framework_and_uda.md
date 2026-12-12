@@ -344,7 +344,14 @@ implementation.
   SavedArgs{distinct} column. Its Final runs `def.Step` over each group's distinct
   rows into a scratch state, then runs `def.Final`. COUNT(DISTINCT) keeps its exact
   drain and spill path (distinct_spill.go) as the wrapper's specialization for
-  COUNT. Every aggregate gets DISTINCT, including every UDA.
+  COUNT.
+- **Builtins today, made generic.** This is how builtin DISTINCT already works:
+  `aggExec` saves each group's distinct arguments (`saveArg` with `isDistinct`)
+  and folds them at Flush (sumavg2.go:787). The wrapper does the same without
+  per-aggregate code, and the planner treats DISTINCT the same way it does now.
+  Every aggregate gets DISTINCT, and a UDA uses it unchanged:
+  `my_agg(DISTINCT x)` needs no UDA-specific code. It lands in phase 1, because
+  the aggregates ported there (COUNT, SUM, AVG, VAR) already support DISTINCT.
 - **Deleted:** `distinctHash` (distinct.go) and its refusal to merge (D8), the three
   group_concat DISTINCT mechanisms, and the `isDistinct` override on group_concat
   and json agg.
@@ -406,7 +413,7 @@ question about a property or keeps an explicit fid check:
 | `GetEmptyResultKind(aggID)` switch | `Props.EmptyResult` |
 | `aggregateDependsOnInputOrder` name list | `Props.OrderSensitive` |
 | `hasOrderedGroupConcat`, `hasOrderedSetPercentile`, `hasQuantileExactWeighted` (by ObjName) | `Props.SingleStage` |
-| `RequiresSingleStageDistinctAgg` | `Distinct(def)` is combinable, so the gate goes away once the wrapper lands. Until then it becomes a property |
+| `RequiresSingleStageDistinctAgg` | Same rule as today, read from the definition (DISTINCT and not COUNT), so builtins and UDAs get the same plan. Whether a two-phase DISTINCT plan is worth adding is a separate decision |
 | `FullPartitionWindowAggregate` whitelist, window dispatch by name | `Props.WindowMode` |
 | `PlanGroupAggregates` AVG→SUM+COUNT sharing | AVG's definition declares that its state is SUM's state plus COUNT's state. The planner shares identical state columns between aggregates in one node, and `avgFinalFor` goes away |
 
@@ -662,9 +669,10 @@ SORTOP, PARALLEL, ordered-set aggregates and `agg(x ORDER BY y)`.
   `mo_user_defined_function` rows wholesale, so the work is mainly tests plus the
   language-specific queries, such as snapshot_catalog_restore.go's language list.
 - **Privileges.** These reuse the function rules: creating needs the privilege
-  CREATE FUNCTION needs, and calling an aggregate checks `EXECUTE` (object type
-  `objectTypeFunction`) on the aggregate's row. The three functions run with the
-  aggregate's security type.
+  CREATE FUNCTION needs, and calling an aggregate checks the routine-level
+  `EXECUTE` privilege (object type `objectTypeFunction`, authenticate.go:2639) on
+  the aggregate's row. There is no separate `GRANT ... ON AGGREGATE` object type.
+  The three functions run with the aggregate's security type.
 
 ### 5.3 Resolution
 
@@ -827,6 +835,9 @@ with phases 2 and 3.
 **Phase 1: contract, executor and registry, with the fixed-state aggregates ported.**
 
 - Add `AggregateDef`, `States`, `groupAggExec` and the registry.
+- Add the SavedArgs{distinct} state kind and the `Distinct(def)` wrapper (section
+  2.4). The aggregates ported in this phase need them for DISTINCT, as they use
+  `aggExec`'s saved arguments today.
 - Port COUNT, the whole SUM/AVG family (one definition with selected kernels), MIN,
   MAX, ANY_VALUE, MAX_BY, BIT_*, VAR/STDDEV and avg_tw_*. For avg_tw_*, the cache
   state becomes two typed columns instead of the 16-byte CHAR packing.
@@ -836,7 +847,7 @@ with phases 2 and 3.
   - a generic conformance suite that every definition runs: Step then Final versus a
     row-at-a-time oracle; Step split over random partitions and then Combine, versus
     a single Step; save then load round trip; spill and reload; growth accounting;
-    empty input;
+    empty input; DISTINCT through the wrapper;
   - existing BVT;
   - benchmark gate (section 6).
 
@@ -850,13 +861,14 @@ with phases 2 and 3.
 - Tests: planner tests per property, built on counterexamples (a fid that looks like
   a builtin by name but is not one; a UDA-shaped definition with each property).
 
-**Phase 3: Object and SavedArgs state, DISTINCT and ORDER BY wrappers, window
+**Phase 3: Object state, the remaining SavedArgs aggregates, ORDER BY, window
 contract.**
 
 - Port HLL, bitmap, approx_percentile and vector_matmul onto Object columns.
 - Port median, the percentiles, quantileExactWeighted, group_concat and the json
   aggregates onto SavedArgs.
-- `Distinct(def)` replaces per-executor DISTINCT.
+- The remaining per-executor DISTINCT (group_concat, the json aggregates, median)
+  moves onto SavedArgs and `Distinct(def)`.
 - Move rank and value window functions to `WindowFunc`.
 - Delete `distinctHash`, runtime_agg_*.go and result.go, along with the remaining
   executors and `aggExec` itself.
@@ -886,7 +898,7 @@ contract.**
   DROP and REPLACE FUNCTION, the naming rules.
 - `ResolveAggregates` and the statement-level predicate.
 - `BindAggFunc` for UDAs, `plan.UdaDefinition`, the `__mo_uda` registry factory, and
-  the Step adapter.
+  the Step adapter. DISTINCT comes from the phase 1 wrapper.
 - SHOW, clone, snapshot and restore.
 - Tests:
   - unit tests of the Step adapter against a row-at-a-time oracle, with skewed group
@@ -947,12 +959,15 @@ SavedArgs.
 
 # Unresolved Questions
 
-1. Should DISTINCT for UDAs ship in phase 5 on a temporary per-executor path, or wait
-   for the phase 3 wrapper? The proposal is to wait. `my_agg(DISTINCT x)` is an
-   error until then.
-2. Is the routine-level `EXECUTE` privilege (authenticate.go:2639) enough for
-   aggregates, or should `GRANT ... ON AGGREGATE` exist as a separate object type?
-   The proposal is that it is enough.
-3. Function references use a string literal for operators (`SFUNC = '+'`).
-   PostgreSQL uses named functions instead (`int8pl`). Should MO also add named
-   aliases for the arithmetic operators, so references never need quoting?
+None at present.
+
+# Resolved Questions
+
+- **Operators as transition functions** are referenced by a string literal, as in
+  `SFUNC = '+'` (section 5.1). No named aliases (PostgreSQL's `int8pl` style) are
+  added.
+
+- **DISTINCT for UDAs** is handled by the framework, the same way DISTINCT is
+  handled for builtin aggregates today (section 2.4). It ships with phase 5.
+- **Privileges.** The routine-level `EXECUTE` privilege is enough for now. There is
+  no separate aggregate object type (section 5.2).
