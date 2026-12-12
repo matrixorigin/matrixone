@@ -622,6 +622,143 @@ func TestMPoolAccountedReallocZero(t *testing.T) {
 	finalizeTestAllocationAccount(t, registry, account)
 }
 
+// Shrink works on a full account and a full pool: the headroom reserved before
+// admits the second copy, and the recorded peak stays within what was charged.
+func TestMPoolShrink(t *testing.T) {
+	const size, kept = 64 << 10, 40 << 10
+	pattern := func(bs []byte) {
+		for i := range bs {
+			bs[i] = byte(i * 7)
+		}
+	}
+	check := func(bs []byte) {
+		for i := range bs {
+			require.Equal(t, byte(i*7), bs[i])
+		}
+	}
+	for _, noLock := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accounted/noLock=%v", noLock), func(t *testing.T) {
+			registry, account := newTestAllocationAccount(t, size+kept, 1)
+			mp := MustNew("accounted-shrink")
+			if noLock {
+				mp = MustNewNoLock("accounted-shrink")
+				require.NoError(t, mp.BindAllocationAccount(account))
+			}
+			defer DeleteMPool(mp)
+			bs, err := mp.AllocAccounted(size, account, testAllocationOwner, testAllocationSite)
+			require.NoError(t, err)
+			pattern(bs)
+			view, err := mp.WithAccount(account, testAllocationOwner, testAllocationSite, AllocationCapacityClassDefault)
+			require.NoError(t, err)
+			headroom, err := view.ReserveHeadroom(kept)
+			require.NoError(t, err)
+			require.Equal(t, uint64(size), registry.CommittedCapacity(), "headroom has no memory")
+			_, err = view.ReserveHeadroom(1)
+			require.ErrorIs(t, err, ErrAllocationAccountCapacity)
+
+			// Headroom that does not cover the copy is refused.
+			unaccounted, err := mp.ReserveHeadroom(kept)
+			require.NoError(t, err)
+			for _, short := range []*Headroom{nil, {}, &unaccounted} {
+				_, err = mp.Shrink(bs, kept, short)
+				require.Error(t, err)
+			}
+			unaccounted.Release()
+			_, err = mp.Shrink(bs, kept+1, &headroom)
+			require.Error(t, err)
+			check(bs)
+
+			backing := registry.SnapshotBacking()
+			require.Equal(t, uint64(size), backing.RetainedCapacity())
+			epoch := mp.StartResourcePeakEpoch()
+			bs, err = mp.Shrink(bs, kept, &headroom)
+			require.NoError(t, err)
+			peak, ok := mp.EndResourcePeakEpoch(epoch)
+			require.True(t, ok)
+			require.Equal(t, uint64(size+kept), peak, "both copies count")
+			require.Equal(t, uint64(size+kept), account.Snapshot().Peak, "and were charged")
+			require.Zero(t, backing.RetainedCapacity(), "the whole old block is retired")
+			require.Equal(t, uint64(kept), registry.SnapshotBacking().RetainedCapacity(), "the new block is committed")
+			headroom.Release()
+			headroom.Release()
+			require.Len(t, bs, kept)
+			require.Equal(t, kept, cap(bs))
+			check(bs)
+			require.Equal(t, uint64(kept), account.Snapshot().Used)
+			require.Equal(t, uint64(kept), registry.CommittedCapacity())
+			require.Equal(t, uint64(1), registry.LiveAllocationMetadata())
+			require.Equal(t, int64(kept), mp.CurrNB())
+
+			// The block still grows and frees under the same charge.
+			same, err := mp.Shrink(bs, kept, nil)
+			require.NoError(t, err)
+			require.Equal(t, kept, cap(same))
+			mp.Free(bs)
+			require.Zero(t, account.Snapshot().Used)
+			bs, err = mp.AllocAccounted(size, account, testAllocationOwner, testAllocationSite)
+			require.NoError(t, err)
+			bs, err = mp.Shrink(bs, 0, nil)
+			require.NoError(t, err)
+			require.Nil(t, bs)
+			require.Zero(t, mp.CurrNB())
+			finalizeTestAllocationAccount(t, registry, account)
+		})
+	}
+	t.Run("full pool", func(t *testing.T) {
+		mp, err := NewMPool("shrink-full", 1*MB, NoFixed)
+		require.NoError(t, err)
+		defer DeleteMPool(mp)
+		bs, err := mp.Alloc(600<<10, true)
+		require.NoError(t, err)
+		pattern(bs)
+		headroom, err := mp.ReserveHeadroom(1*MB - 600<<10)
+		require.NoError(t, err)
+		_, err = mp.Alloc(1, true)
+		require.Error(t, err)
+		_, err = mp.ReserveHeadroom(1)
+		require.True(t, IsRetryableAllocationCapacity(err))
+		bs, err = mp.Shrink(bs, 400<<10, &headroom)
+		require.NoError(t, err)
+		check(bs)
+		require.Equal(t, int64(400<<10), mp.CurrNB())
+		headroom.Release()
+		more, err := mp.Alloc(1*MB-400<<10, true)
+		require.NoError(t, err, "the released capacity is usable")
+		mp.Free(more)
+
+		other := MustNew("shrink-other")
+		defer DeleteMPool(other)
+		_, err = other.Shrink(bs, 10, nil)
+		require.Error(t, err)
+		_, err = mp.Shrink(bs[:100:200], 10, nil)
+		require.Error(t, err, "only a whole allocation can shrink")
+		_, err = mp.Shrink(bs, -1, nil)
+		require.Error(t, err)
+		mp.Free(bs)
+		require.Zero(t, mp.CurrNB())
+	})
+	t.Run("admitted is left as it is", func(t *testing.T) {
+		mp := MustNew("shrink-admitted")
+		defer DeleteMPool(mp)
+		charged := 0
+		admit := func(n uint64) (func(), error) {
+			charged += int(n)
+			return func() { charged -= int(n) }, nil
+		}
+		view, err := mp.WithAdmission(admit)
+		require.NoError(t, err)
+		_, err = view.ReserveHeadroom(kept)
+		require.ErrorIs(t, err, ErrAllocationAccountInvalid)
+		bs, err := mp.AllocAdmitted(size, admit)
+		require.NoError(t, err)
+		bs, err = mp.Shrink(bs, kept, nil)
+		require.NoError(t, err)
+		require.Equal(t, size, cap(bs))
+		mp.Free(bs)
+		require.Zero(t, charged)
+	})
+}
+
 func TestMPoolAccountedSealRejectsGrowth(t *testing.T) {
 	registry, account := newTestAllocationAccount(t, 512, 2)
 	mp := MustNew("accounted-sealed-growth")
