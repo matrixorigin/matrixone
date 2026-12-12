@@ -1658,6 +1658,15 @@ func (builder *QueryBuilder) existentialJoinPredicatesAreTotal(predicates []*pla
 			if len(node.Children) != 1 {
 				return false
 			}
+		case plan.Node_UNION_ALL:
+			if len(node.BindingTags) != 1 || len(node.Children) != 2 {
+				return false
+			}
+			tag := node.BindingTags[0]
+			if previous := origins[tag]; previous != nil && previous != node {
+				return false
+			}
+			origins[tag] = node
 		case plan.Node_FILTER, plan.Node_SORT, plan.Node_DISTINCT, plan.Node_PARTITION:
 			if len(node.Children) != 1 || len(node.BindingTags) != 0 {
 				return false
@@ -1729,6 +1738,27 @@ func (builder *QueryBuilder) existentialJoinPredicatesAreTotal(predicates []*pla
 
 	proved := make(map[[2]int32]uint8)
 	var inspect func(*plan.Expr) bool
+	// inspectOutput checks one output column of a producer. A UNION ALL forwards
+	// the same position of both branches, while its own list only names the left
+	// one, so it must be followed through its children.
+	var inspectOutput func(*plan.Node, int32) bool
+	inspectOutput = func(node *plan.Node, pos int32) bool {
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN:
+			return int(pos) < len(node.TableDef.Cols)
+		case plan.Node_UNION_ALL:
+			return inspectOutput(builder.qry.Nodes[node.Children[0]], pos) &&
+				inspectOutput(builder.qry.Nodes[node.Children[1]], pos)
+		case plan.Node_PROJECT:
+			if int(pos) >= len(node.ProjectList) {
+				return false
+			}
+			origin := node.ProjectList[pos]
+			return (legacyProof && isTruncationSafePredicateValue(origin) ||
+				builder.existentialValueIsTotal(origin, storedTextIsBounded)) && inspect(origin)
+		}
+		return false
+	}
 	inspect = func(expr *plan.Expr) bool {
 		if col := expr.GetCol(); col != nil {
 			key := [2]int32{col.RelPos, col.ColPos}
@@ -1737,21 +1767,8 @@ func (builder *QueryBuilder) existentialJoinPredicatesAreTotal(predicates []*pla
 			}
 			proved[key] = 1
 			node := origins[col.RelPos]
-			if node == nil || col.ColPos < 0 {
+			if node == nil || col.ColPos < 0 || !inspectOutput(node, col.ColPos) {
 				return false
-			}
-			if node.NodeType == plan.Node_TABLE_SCAN {
-				if int(col.ColPos) >= len(node.TableDef.Cols) {
-					return false
-				}
-			} else {
-				if int(col.ColPos) >= len(node.ProjectList) {
-					return false
-				}
-				origin := node.ProjectList[col.ColPos]
-				if !(legacyProof && isTruncationSafePredicateValue(origin) || builder.existentialValueIsTotal(origin, storedTextIsBounded)) || !inspect(origin) {
-					return false
-				}
 			}
 			proved[key] = 2
 			return true
