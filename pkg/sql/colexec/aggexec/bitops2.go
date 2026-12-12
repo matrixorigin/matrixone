@@ -17,7 +17,6 @@ package aggexec
 import (
 	"bytes"
 	"math"
-	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -44,22 +43,6 @@ const MaxBitwiseAggregateOperandBytes int32 = 511
 func IsBitwiseAggregateOperandTooWide(param types.Type) bool {
 	return (param.Oid == types.T_binary || param.Oid == types.T_varbinary || param.Oid == types.T_blob) &&
 		param.Width > MaxBitwiseAggregateOperandBytes
-}
-
-type bitOpExecFixed[T types.Ints | types.UInts] struct {
-	aggExec
-	op bitOp
-}
-
-type bitOpExecBytes struct {
-	aggExec
-	op bitOp
-	// width is the declared binary-string width. BLOB expressions with an
-	// unknown width use zero and validate operand lengths at runtime.
-	// It drives the length of the neutral value produced for empty or
-	// all-NULL groups so the result preserves the argument's byte length,
-	// matching MySQL binary-string aggregate semantics.
-	width int32
 }
 
 func (op bitOp) compute(a, b uint64) uint64 {
@@ -90,351 +73,234 @@ func (op bitOp) computeBytes(a, b []byte) ([]byte, error) {
 	return a, err
 }
 
-func (exec *bitOpExecFixed[T]) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
+func init() {
+	RegisterAggregate(AggIdOfBitXor, bitOpFactory(bitXor))
+	RegisterAggregate(AggIdOfBitAnd, bitOpFactory(bitAnd))
+	RegisterAggregate(AggIdOfBitOr, bitOpFactory(bitOr))
 }
 
-func (exec *bitOpExecFixed[T]) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return exec.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
-}
-
-func (exec *bitOpExecFixed[T]) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	vec := vectors[0]
-	lastX := -1
-	var aggs []uint64
-	var aggVec *vector.Vector
-
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
+func bitOpFactory(op bitOp) AggregateFactory {
+	return func(args []types.Type) (*AggregateDef, error) {
+		if len(args) != 1 {
+			return nil, moerr.NewInternalErrorNoCtx("bit operations take one argument")
 		}
-		idx := uint64(i) + uint64(offset)
-		if vec.IsNull(idx) {
-			continue
-		}
-
-		x, y := exec.getXY(grp - 1)
-		if x != lastX {
-			lastX = x
-			aggVec = exec.state[x].vecs[0]
-			aggs = vector.MustFixedColNoTypeCheck[uint64](aggVec)
-		}
-
-		value := vector.GetFixedAtNoTypeCheck[T](vec, int(idx))
-		if aggVec.IsNull(uint64(y)) {
-			aggVec.UnsetNull(uint64(y))
-			aggs[y] = uint64(value)
-		} else {
-			aggs[y] = exec.op.compute(aggs[y], uint64(value))
+		param := args[0]
+		switch param.Oid {
+		case types.T_int8:
+			return bitOpFixedDef[int8](param, op), nil
+		case types.T_int16:
+			return bitOpFixedDef[int16](param, op), nil
+		case types.T_int32:
+			return bitOpFixedDef[int32](param, op), nil
+		case types.T_int64:
+			return bitOpFixedDef[int64](param, op), nil
+		case types.T_uint8:
+			return bitOpFixedDef[uint8](param, op), nil
+		case types.T_uint16:
+			return bitOpFixedDef[uint16](param, op), nil
+		case types.T_uint32:
+			return bitOpFixedDef[uint32](param, op), nil
+		case types.T_uint64, types.T_bit:
+			return bitOpFixedDef[uint64](param, op), nil
+		case types.T_binary, types.T_varbinary, types.T_blob:
+			return bitOpBytesDef(param, op), nil
+		default:
+			return nil, moerr.NewInternalErrorNoCtxf(
+				"unsupported parameter type %s for bit operations", param.String())
 		}
 	}
-	return nil
 }
 
-func (exec *bitOpExecFixed[T]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *bitOpExecFixed[T]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*bitOpExecFixed[T])
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-
-		x1, y1 := exec.getXY(grp - 1)
-		x2, y2 := other.getXY(uint64(offset + i))
-		aggs1 := vector.MustFixedColNoTypeCheck[uint64](exec.state[x1].vecs[0])
-		aggs2 := vector.MustFixedColNoTypeCheck[uint64](other.state[x2].vecs[0])
-
-		if other.state[x2].vecs[0].IsNull(uint64(y2)) {
-			continue
-		}
-		if exec.state[x1].vecs[0].IsNull(uint64(y1)) {
-			exec.state[x1].vecs[0].UnsetNull(uint64(y1))
-			aggs1[y1] = aggs2[y2]
-		} else {
-			aggs1[y1] = exec.op.compute(aggs1[y1], aggs2[y2])
-		}
-	}
-	return nil
-}
-
-func (exec *bitOpExecFixed[T]) SetExtraInformation(partialResult any, _ int) error {
-	return nil
-}
-
-func (exec *bitOpExecFixed[T]) Flush() ([]*vector.Vector, error) {
-	// transfer vector to result
-	vecs := make([]*vector.Vector, len(exec.state))
-	for i := range vecs {
-		vecs[i] = exec.state[i].vecs[0]
-		exec.state[i].vecs[0] = nil
-		exec.state[i].length = 0
-		exec.state[i].capacity = 0
-
-		// Replace NULL entries with neutral values per MySQL semantics:
-		// BIT_AND: neutral is all bits set (max uint64)
-		// BIT_OR, BIT_XOR: neutral is 0
-		if exec.op == bitAnd {
-			aggs := vector.MustFixedColNoTypeCheck[uint64](vecs[i])
-			for j := 0; j < vecs[i].Length(); j++ {
-				if vecs[i].IsNull(uint64(j)) {
-					vecs[i].UnsetNull(uint64(j))
-					aggs[j] = math.MaxUint64
+// bitOpFixedDef folds integers into a uint64 state. A group no row reached is
+// NULL in state and the operation's neutral value in the result.
+func bitOpFixedDef[T types.Ints | types.UInts](param types.Type, op bitOp) *AggregateDef {
+	u64 := types.T_uint64.ToType()
+	return &AggregateDef{
+		Args:   []types.Type{param},
+		Result: u64,
+		State:  []StateColumn{{Type: u64, Init: InitNull}},
+		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			vec := args[0]
+			lastX := -1
+			var aggs []uint64
+			var aggVec *vector.Vector
+			for i, grp := range groups {
+				if grp == GroupNotMatched {
+					continue
+				}
+				idx := uint64(i) + uint64(offset)
+				if vec.IsNull(idx) {
+					continue
+				}
+				x, y := s.Pos(grp - 1)
+				if x != lastX {
+					lastX = x
+					aggVec = s.Column(x, 0)
+					aggs = vector.MustFixedColNoTypeCheck[uint64](aggVec)
+				}
+				value := uint64(vector.GetFixedAtNoTypeCheck[T](vec, int(idx)))
+				if aggVec.IsNull(uint64(y)) {
+					aggVec.UnsetNull(uint64(y))
+					aggs[y] = value
+				} else {
+					aggs[y] = op.compute(aggs[y], value)
 				}
 			}
-		} else {
-			aggs := vector.MustFixedColNoTypeCheck[uint64](vecs[i])
-			for j := 0; j < vecs[i].Length(); j++ {
-				if vecs[i].IsNull(uint64(j)) {
-					vecs[i].UnsetNull(uint64(j))
-					aggs[j] = 0
+			return nil
+		},
+		Combine: func(dst *States, groups []uint64, src *States, srcOffset int) error {
+			for i, grp := range groups {
+				if grp == GroupNotMatched {
+					continue
+				}
+				x1, y1 := dst.Pos(grp - 1)
+				x2, y2 := src.Pos(uint64(srcOffset + i))
+				from := src.Column(x2, 0)
+				if from.IsNull(uint64(y2)) {
+					continue
+				}
+				to := dst.Column(x1, 0)
+				value := vector.MustFixedColNoTypeCheck[uint64](from)[y2]
+				aggs := vector.MustFixedColNoTypeCheck[uint64](to)
+				if to.IsNull(uint64(y1)) {
+					to.UnsetNull(uint64(y1))
+					aggs[y1] = value
+				} else {
+					aggs[y1] = op.compute(aggs[y1], value)
 				}
 			}
-		}
-		// The state bitmap was initialized over its full capacity, which can
-		// exceed the number of groups. BIT aggregates never return NULL, so
-		// discard the unused tail as well as the logical rows cleared above.
-		vecs[i].GetNulls().Clear()
-	}
-	return vecs, nil
-}
-
-func (exec *bitOpExecBytes) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (exec *bitOpExecBytes) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return exec.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
-}
-
-// BLOB expressions can have unknown width; validate values before copying or
-// combining them, including partial states restored from serialization.
-func (exec *bitOpExecBytes) validateOperand(value []byte) error {
-	if exec.argTypes[0].Oid == types.T_blob && len(value) > int(MaxBitwiseAggregateOperandBytes) {
-		return moerr.NewInvalidBitwiseAggregateOperandsSizeNoCtx()
-	}
-	return nil
-}
-
-func (exec *bitOpExecBytes) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-
-		idx := uint64(i) + uint64(offset)
-		if vectors[0].IsNull(idx) {
-			continue
-		} else {
-			x, y := exec.getXY(grp - 1)
-			value := vectors[0].GetBytesAt(int(idx))
-			if err := exec.validateOperand(value); err != nil {
-				return err
+			return nil
+		},
+		Final: func(s *States, chunk int) (*vector.Vector, error) {
+			result := s.TakeColumn(chunk, 0)
+			// MySQL: BIT_AND of no rows is all bits set; BIT_OR and BIT_XOR
+			// are 0.
+			var neutral uint64
+			if op == bitAnd {
+				neutral = math.MaxUint64
 			}
-			if exec.state[x].vecs[0].IsNull(uint64(y)) {
-				if err := vector.SetBytesAt(exec.state[x].vecs[0], int(y), value, exec.mp); err != nil {
-					return err
-				}
-				exec.state[x].vecs[0].UnsetNull(uint64(y))
-			} else {
-				oldValue := exec.state[x].vecs[0].GetBytesAt(int(y))
-				// computeBytes will update oldValue in place
-				_, err := exec.op.computeBytes(oldValue, value)
-				if err != nil {
-					return err
+			aggs := vector.MustFixedColNoTypeCheck[uint64](result)
+			for j := 0; j < result.Length(); j++ {
+				if result.IsNull(uint64(j)) {
+					aggs[j] = neutral
 				}
 			}
-		}
+			// The state bitmap covers the chunk's whole capacity, which can
+			// exceed the number of groups; the result is never NULL.
+			result.GetNulls().Clear()
+			return result, nil
+		},
 	}
-	return nil
 }
 
-func (exec *bitOpExecBytes) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *bitOpExecBytes) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*bitOpExecBytes)
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
+// bitOpBytesDef folds binary strings into a state of the argument type. The
+// first value of a group is copied; later values update it in place.
+func bitOpBytesDef(param types.Type, op bitOp) *AggregateDef {
+	isBlob := param.Oid == types.T_blob
+	validate := func(value []byte) error {
+		if isBlob && len(value) > int(MaxBitwiseAggregateOperandBytes) {
+			return moerr.NewInvalidBitwiseAggregateOperandsSizeNoCtx()
 		}
-
-		x1, y1 := exec.getXY(grp - 1)
-		x2, y2 := other.getXY(uint64(offset + i))
-
-		if other.state[x2].vecs[0].IsNull(uint64(y2)) {
-			continue
-		}
-		otherValue := other.state[x2].vecs[0].GetBytesAt(int(y2))
-		if err := exec.validateOperand(otherValue); err != nil {
+		return nil
+	}
+	fold := func(to *vector.Vector, y int, value []byte, mp *mpool.MPool) error {
+		if err := validate(value); err != nil {
 			return err
 		}
-		if exec.state[x1].vecs[0].IsNull(uint64(y1)) {
-			if err := vector.SetBytesAt(exec.state[x1].vecs[0], int(y1), otherValue, exec.mp); err != nil {
+		if to.IsNull(uint64(y)) {
+			if err := vector.SetBytesAt(to, y, value, mp); err != nil {
 				return err
 			}
-			exec.state[x1].vecs[0].UnsetNull(uint64(y1))
-		} else {
-			oldValue := exec.state[x1].vecs[0].GetBytesAt(int(y1))
-			// computeBytes will update oldValue in place
-			_, err := exec.op.computeBytes(oldValue, otherValue)
-			if err != nil {
-				return err
-			}
+			to.UnsetNull(uint64(y))
+			return nil
 		}
+		// computeBytes updates the state in place.
+		_, err := op.computeBytes(to.GetBytesAt(y), value)
+		return err
 	}
-	return nil
-}
-
-func (exec *bitOpExecBytes) SetExtraInformation(partialResult any, _ int) error {
-	return nil
-}
-
-func (exec *bitOpExecBytes) Flush() ([]*vector.Vector, error) {
-	// transfer vector to result
-	vecs := make([]*vector.Vector, len(exec.state))
-	if exec.width < 0 {
-		return nil, moerr.NewInternalErrorNoCtxf(
-			"invalid binary bit aggregate width %d", exec.width)
-	}
-	if int(exec.width) > types.VarlenaInlineSize {
-		for i := range exec.state {
+	return &AggregateDef{
+		Args:   []types.Type{param},
+		Result: param,
+		State:  []StateColumn{{Type: param, Init: InitNull}},
+		Props:  AggregateProps{VarlenaGrowth: GrowthArgBytes},
+		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			for i, grp := range groups {
+				if grp == GroupNotMatched {
+					continue
+				}
+				idx := offset + i
+				if args[0].IsNull(uint64(idx)) {
+					continue
+				}
+				x, y := s.Pos(grp - 1)
+				if err := fold(s.Column(x, 0), y, args[0].GetBytesAt(idx), s.MPool()); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Combine: func(dst *States, groups []uint64, src *States, srcOffset int) error {
+			for i, grp := range groups {
+				if grp == GroupNotMatched {
+					continue
+				}
+				x2, y2 := src.Pos(uint64(srcOffset + i))
+				from := src.Column(x2, 0)
+				if from.IsNull(uint64(y2)) {
+					continue
+				}
+				value := from.GetBytesAt(y2)
+				if dst == src {
+					// SetBytesAt may reallocate the area value points into.
+					value = bytes.Clone(value)
+				}
+				x1, y1 := dst.Pos(grp - 1)
+				if err := fold(dst.Column(x1, 0), y1, value, dst.MPool()); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Final: func(s *States, chunk int) (*vector.Vector, error) {
+			width := param.Width
+			if width < 0 {
+				return nil, moerr.NewInternalErrorNoCtxf(
+					"invalid binary bit aggregate width %d", width)
+			}
+			mp := s.MPool()
+			result := s.Column(chunk, 0)
 			empty := 0
-			for row := 0; row < int(exec.state[i].length); row++ {
-				if exec.state[i].vecs[0].IsNull(uint64(row)) {
+			for row := 0; row < s.Rows(chunk); row++ {
+				if result.IsNull(uint64(row)) {
 					empty++
 				}
 			}
-			if empty != 0 {
-				if int64(empty)*int64(exec.width) > int64(math.MaxInt) {
+			if empty != 0 && int(width) > types.VarlenaInlineSize {
+				if int64(empty)*int64(width) > int64(math.MaxInt) {
 					return nil, mpool.ErrAllocationAllocatorLimit
 				}
-				if err := exec.state[i].vecs[0].PreExtendWithArea(
-					0, empty*int(exec.width), exec.mp); err != nil {
+				if err := result.PreExtendWithArea(0, empty*int(width), mp); err != nil {
 					return nil, err
 				}
 			}
-		}
-	}
-
-	// Neutral values for empty or all-NULL groups, per MySQL binary-string
-	// aggregate semantics. The neutral value has the same byte length as the
-	// argument type (BINARY(N)/VARBINARY(N)), driven by exec.width:
-	//   BIT_AND:          all bits set  -> width bytes of 0xFF
-	//   BIT_OR / BIT_XOR: all bits clear -> width bytes of 0x00
-	var neutral []byte
-	if exec.op == bitAnd {
-		neutral = bytes.Repeat([]byte{0xFF}, int(exec.width))
-	} else {
-		neutral = bytes.Repeat([]byte{0x00}, int(exec.width))
-	}
-
-	for i := range vecs {
-		vecs[i] = exec.state[i].vecs[0]
-		exec.state[i].vecs[0] = nil
-		exec.state[i].length = 0
-		exec.state[i].capacity = 0
-
-		for j := 0; j < vecs[i].Length(); j++ {
-			if vecs[i].IsNull(uint64(j)) {
-				vecs[i].UnsetNull(uint64(j))
-				if err := vector.SetBytesAt(vecs[i], j, neutral, exec.mp); err != nil {
-					// Ownership of vecs[0..i] has been transferred from
-					// exec.state — free them before returning to avoid leaks.
-					for k := 0; k <= i; k++ {
-						if vecs[k] != nil {
-							vecs[k].Free(exec.mp)
-						}
+			// MySQL: the neutral value of an empty group has the argument's
+			// byte length: 0xFF bytes for BIT_AND, 0x00 for BIT_OR and BIT_XOR.
+			fill := byte(0x00)
+			if op == bitAnd {
+				fill = 0xFF
+			}
+			neutral := bytes.Repeat([]byte{fill}, int(width))
+			for j := 0; j < result.Length(); j++ {
+				if result.IsNull(uint64(j)) {
+					result.UnsetNull(uint64(j))
+					if err := vector.SetBytesAt(result, j, neutral, mp); err != nil {
+						return nil, err
 					}
-					return nil, err
 				}
 			}
-		}
-		// The unused capacity remains marked NULL in aggregate state. The
-		// terminal result is non-NULL for every group, including empty ones.
-		vecs[i].GetNulls().Clear()
+			// The unused capacity stays NULL in state; the result has none.
+			result.GetNulls().Clear()
+			return s.TakeColumn(chunk, 0), nil
+		},
 	}
-	return vecs, nil
-}
-
-func makeBitOpExecFixed[T types.Ints | types.UInts](mp *mpool.MPool, id int64, param types.Type, op bitOp) AggFuncExec {
-	var bitOp bitOpExecFixed[T]
-	bitOp.mp = mp
-	bitOp.op = op
-	bitOp.aggInfo = aggInfo{
-		aggId:      id,
-		isDistinct: false,
-		argTypes:   []types.Type{param},
-		retType:    types.T_uint64.ToType(),
-		stateTypes: []types.Type{types.T_uint64.ToType()},
-		emptyNull:  true,
-		saveArg:    false,
-	}
-	return &bitOp
-}
-
-func makeBitOpExecBytes(mp *mpool.MPool, id int64, param types.Type, op bitOp) AggFuncExec {
-	var bitOp bitOpExecBytes
-	bitOp.mp = mp
-	bitOp.op = op
-	bitOp.width = param.Width
-	bitOp.aggInfo = aggInfo{
-		aggId:      id,
-		isDistinct: false,
-		argTypes:   []types.Type{param},
-		retType:    param,
-		stateTypes: []types.Type{param},
-		emptyNull:  true,
-		saveArg:    false,
-	}
-	return &bitOp
-}
-
-func makeBitOpExec(mp *mpool.MPool, id int64, isDistinct bool, param types.Type, op bitOp) AggFuncExec {
-	if isDistinct {
-		// mysql documents says bitop does not support distinct
-		panic(moerr.NewInternalErrorNoCtx("distinct bit operations are not supported"))
-	}
-
-	switch param.Oid {
-	case types.T_int8:
-		return makeBitOpExecFixed[int8](mp, id, param, op)
-	case types.T_int16:
-		return makeBitOpExecFixed[int16](mp, id, param, op)
-	case types.T_int32:
-		return makeBitOpExecFixed[int32](mp, id, param, op)
-	case types.T_int64:
-		return makeBitOpExecFixed[int64](mp, id, param, op)
-	case types.T_uint8:
-		return makeBitOpExecFixed[uint8](mp, id, param, op)
-	case types.T_uint16:
-		return makeBitOpExecFixed[uint16](mp, id, param, op)
-	case types.T_uint32:
-		return makeBitOpExecFixed[uint32](mp, id, param, op)
-	case types.T_uint64:
-		return makeBitOpExecFixed[uint64](mp, id, param, op)
-	case types.T_bit:
-		return makeBitOpExecFixed[uint64](mp, id, param, op)
-	case types.T_binary:
-		return makeBitOpExecBytes(mp, id, param, op)
-	case types.T_varbinary, types.T_blob:
-		return makeBitOpExecBytes(mp, id, param, op)
-	default:
-		panic(moerr.NewInternalErrorNoCtxf("unsupported parameter type %s for bit operations", param.String()))
-	}
-}
-
-func makeBitXorExec(mp *mpool.MPool, id int64, isDistinct bool, param types.Type) AggFuncExec {
-	return makeBitOpExec(mp, id, isDistinct, param, bitXor)
-}
-
-func makeBitAndExec(mp *mpool.MPool, id int64, isDistinct bool, param types.Type) AggFuncExec {
-	return makeBitOpExec(mp, id, isDistinct, param, bitAnd)
-}
-
-func makeBitOrExec(mp *mpool.MPool, id int64, isDistinct bool, param types.Type) AggFuncExec {
-	return makeBitOpExec(mp, id, isDistinct, param, bitOr)
 }

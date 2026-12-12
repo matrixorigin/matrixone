@@ -134,8 +134,8 @@ func TestAggregateSingleRowAndMergeEntryPoints(t *testing.T) {
 		require.NoError(t, vector.AppendFixedList(input, []uint64{3, 5}, nil, mp))
 		defer input.Free(mp)
 
-		left := makeBitOrExec(mp, AggIdOfBitOr, false, types.T_uint64.ToType())
-		right := makeBitOrExec(mp, AggIdOfBitOr, false, types.T_uint64.ToType())
+		left := makeBitAggExec(mp, AggIdOfBitOr, types.T_uint64.ToType())
+		right := makeBitAggExec(mp, AggIdOfBitOr, types.T_uint64.ToType())
 		require.NoError(t, left.GroupGrow(1))
 		require.NoError(t, right.GroupGrow(1))
 		require.NoError(t, left.Fill(0, 0, []*vector.Vector{input}))
@@ -153,8 +153,8 @@ func TestAggregateSingleRowAndMergeEntryPoints(t *testing.T) {
 		require.NoError(t, vector.AppendBytesList(input, [][]byte{{0x0f, 0xf0}, {0xf0, 0x0f}}, nil, mp))
 		defer input.Free(mp)
 
-		left := makeBitXorExec(mp, AggIdOfBitXor, false, typ)
-		right := makeBitXorExec(mp, AggIdOfBitXor, false, typ)
+		left := makeBitAggExec(mp, AggIdOfBitXor, typ)
+		right := makeBitAggExec(mp, AggIdOfBitXor, typ)
 		require.NoError(t, left.GroupGrow(1))
 		require.NoError(t, right.GroupGrow(1))
 		require.NoError(t, left.Fill(0, 0, []*vector.Vector{input}))

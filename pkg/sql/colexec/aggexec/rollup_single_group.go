@@ -19,6 +19,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"math"
+	"slices"
 )
 
 // This optional capability belongs only to fixed-state executors whose result
@@ -358,68 +359,35 @@ func (exec *sumAvgExec[T, A]) appendSingleGroupResult(dst *vector.Vector) error 
 	return nil
 }
 
-func (exec *minMaxExecFixed[T]) singleGroupReuseState() (*aggExec, bool) {
-	if exec == nil || exec.hasExtra || exec.comp == nil || len(exec.state) != 1 ||
-		len(exec.state[0].vecs) != 1 || exec.state[0].vecs[0] == nil ||
-		len(exec.argTypes) != 1 || len(exec.stateTypes) != 1 ||
-		!exec.retType.Eq(exec.stateTypes[0]) || !exec.argTypes[0].Eq(exec.stateTypes[0]) {
+// A definition whose one fixed-width state column is its result can reuse
+// the state: the result is a copy of the state, and resetting the state is
+// writing its initial value.
+func (exec *groupAggExec) singleGroupReuseState() (*aggExec, bool) {
+	if exec == nil || exec.seed != nil || exec.def.Final != nil || len(exec.stateTypes) != 1 ||
+		exec.stateTypes[0].IsVarlen() || len(exec.state) != 1 || exec.state[0].vecs[0] == nil {
 		return nil, false
 	}
 	return &exec.aggExec, true
 }
 
-func (exec *minMaxExecFixed[T]) singleGroupReuseInput(vectors []*vector.Vector) bool {
-	return len(vectors) == 1 && vectors[0] != nil
-}
-
-func (exec *minMaxExecFixed[T]) appendSingleGroupResult(dst *vector.Vector) error {
+func (exec *groupAggExec) appendSingleGroupResult(dst *vector.Vector) error {
 	state := exec.state[0].vecs[0]
 	if err := dst.UnionOne(state, 0, dst.MPool()); err != nil {
 		return err
 	}
-	values := vector.MustFixedColNoTypeCheck[T](state)
-	var zero T
-	values[0] = zero
+	clear(state.GetRawBytesAt(0))
 	state.CleanOnlyData()
 	state.SetLength(1)
-	state.SetNull(0)
+	if exec.emptyNull {
+		state.SetNull(0)
+	}
 	return nil
 }
 
-func (exec *minMaxExecFixed[T]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
-	input := vectors[0]
-	state := exec.state[0].vecs[0]
-	values := vector.MustFixedColNoTypeCheck[T](input)
-	var winner T
-	found := false
-	for i := 0; i < rows; i++ {
-		row := offset + i
-		if input.IsNull(uint64(row)) {
-			continue
-		}
-		if input.IsConst() {
-			row = 0
-		}
-		value := values[row]
-		if !found || exec.comp(value, winner) < 0 {
-			winner = value
-			found = true
-		}
+func (exec *groupAggExec) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
+	exec.bulk = slices.Grow(exec.bulk[:0], rows)[:rows]
+	for i := range exec.bulk {
+		exec.bulk[i] = 1
 	}
-	if !found {
-		return nil
-	}
-	current := vector.MustFixedColNoTypeCheck[T](state)
-	if state.IsNull(0) {
-		state.UnsetNull(0)
-		current[0] = winner
-	} else {
-		switch cmp := exec.comp(winner, current[0]); {
-		case cmp < 0:
-			current[0] = winner
-		case cmp > 0:
-			return nil
-		}
-	}
-	return nil
+	return exec.def.Step(&exec.states, offset, exec.bulk, vectors)
 }

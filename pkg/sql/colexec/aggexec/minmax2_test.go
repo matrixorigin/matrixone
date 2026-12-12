@@ -221,105 +221,30 @@ func TestMinMaxJSONStableAndSpillCodecRoundTrip(t *testing.T) {
 	}
 }
 
-func TestMinMaxJSONExtraUsesAllocationAccount(t *testing.T) {
+// The statistics seed is one group, built when the value arrives and freed at
+// Flush or Free; it is not charged to the account, which ends empty.
+func TestMinMaxJSONSeedWithAllocationAccount(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
 	extra := minMaxJSONBytes(t, int64(1))
 	exec, err := MakeGroupAgg(mp, AggIdOfMin, false, allocation, extra, types.T_json.ToType())
 	require.NoError(t, err)
-	require.Positive(t, account.Snapshot().Used)
+	require.NoError(t, exec.GroupGrow(2))
+	results, err := exec.Flush()
+	require.NoError(t, err)
+	require.Equal(t, extra, results[0].GetBytesAt(0))
+	require.Equal(t, extra, results[0].GetBytesAt(1))
+	results[0].Free(results[0].MPool())
 	exec.Free()
 	require.NoError(t, exec.ClearAllocationAccount(allocation))
 	finishTestAggregateAllocation(t, registry, account)
 	require.Zero(t, mp.CurrNB())
-}
 
-func TestMinMaxJSONExtraFailureAtomicityAndGenerationCleanup(t *testing.T) {
-	newAllocation := func(t *testing.T, failAt int) (*mpool.AllocationAccountRegistry, *mpool.AllocationAccount, *AllocationAccount, *rejectNthAggregateAllocation) {
-		t.Helper()
-		registry, err := mpool.NewAllocationAccountRegistry(1, 512)
-		require.NoError(t, err)
-		controller := &rejectNthAggregateAllocation{failAt: failAt}
-		account, err := registry.OpenWithController(1<<20, controller)
-		require.NoError(t, err)
-		allocation, err := NewAllocationAccount(account, mpool.AllocationOwnerGroup, AllocationAccountSites{
-			VectorData: 1, VectorArea: 2,
-			ArgumentCount: 5, ArgumentArena: 6,
-		})
-		require.NoError(t, err)
-		return registry, account, allocation, controller
-	}
-
-	// Replacing an already accounted extra allocates the new payload first. A
-	// rejected replacement must leave the old payload and account usage intact.
-	{
-		mp := mpool.MustNewZero()
-		registry, account, allocation, controller := newAllocation(t, 2)
-		exec, err := MakeGroupAgg(mp, AggIdOfMin, false, nil, nil, types.T_json.ToType())
-		require.NoError(t, err)
-		owner := exec.(AllocationAccountOwner)
-		oldExtra := minMaxJSONBytes(t, int64(1))
-		require.NoError(t, exec.SetExtraInformation(oldExtra, 0))
-		require.NoError(t, owner.SetAllocationAccount(allocation))
-		usedBefore := account.Snapshot().Used
-		err = exec.SetExtraInformation(minMaxJSONBytes(t, int64(256)), 0)
-		require.Error(t, err)
-		require.True(t, mpool.IsRetryableAllocationCapacity(err))
-		require.Equal(t, usedBefore, account.Snapshot().Used)
-		require.Equal(t, oldExtra, exec.(*minMaxExecBytes).extra)
-		require.True(t, exec.(*minMaxExecBytes).extraAccounted)
-		require.True(t, controller.rejected)
-		require.NoError(t, exec.GroupGrow(1))
-		results, err := exec.Flush()
-		require.NoError(t, err)
-		require.Equal(t, oldExtra, results[0].GetBytesAt(0))
-		results[0].Free(results[0].MPool())
-		exec.Free()
-		exec.Free()
-		require.NoError(t, owner.ClearAllocationAccount(allocation))
-		require.NoError(t, owner.ClearAllocationAccount(allocation))
-		require.Zero(t, account.Snapshot().Used)
-		finishTestAggregateAllocation(t, registry, account)
-		require.Zero(t, mp.CurrNB())
-	}
-
-	// A late attach can fail after the base owner pointer is installed. The
-	// failed attach rolls that pointer back so a different generation can retry.
-	{
-		mp := mpool.MustNewZero()
-		badRegistry, badAccount, badAllocation, badController := newAllocation(t, 1)
-		goodRegistry, goodAccount, goodAllocation := newTestAggregateAllocation(t)
-		otherRegistry, otherAccount, otherAllocation := newTestAggregateAllocation(t)
-		exec, err := MakeGroupAgg(mp, AggIdOfMin, false, nil, nil, types.T_json.ToType())
-		require.NoError(t, err)
-		owner := exec.(AllocationAccountOwner)
-		oldExtra := minMaxJSONBytes(t, int64(1))
-		require.NoError(t, exec.SetExtraInformation(oldExtra, 0))
-		err = owner.SetAllocationAccount(badAllocation)
-		require.Error(t, err)
-		require.True(t, mpool.IsRetryableAllocationCapacity(err))
-		require.True(t, badController.rejected)
-		require.Nil(t, exec.(*minMaxExecBytes).allocation)
-		require.False(t, exec.(*minMaxExecBytes).extraAccounted)
-		require.Zero(t, badAccount.Snapshot().Used)
-		require.NoError(t, owner.SetAllocationAccount(goodAllocation))
-		require.ErrorIs(t, owner.SetAllocationAccount(otherAllocation), mpool.ErrAllocationAccountMismatch)
-		require.ErrorIs(t, owner.ClearAllocationAccount(otherAllocation), mpool.ErrAllocationAccountMismatch)
-		require.NoError(t, exec.GroupGrow(1))
-		require.ErrorIs(t, owner.ClearAllocationAccount(goodAllocation), mpool.ErrAllocationAccountInvariant)
-		results, err := exec.Flush()
-		require.NoError(t, err)
-		require.Equal(t, oldExtra, results[0].GetBytesAt(0))
-		results[0].Free(results[0].MPool())
-		exec.Free()
-		exec.Free()
-		require.NoError(t, owner.ClearAllocationAccount(goodAllocation))
-		require.NoError(t, owner.ClearAllocationAccount(goodAllocation))
-		finishTestAggregateAllocation(t, badRegistry, badAccount)
-		finishTestAggregateAllocation(t, goodRegistry, goodAccount)
-		finishTestAggregateAllocation(t, otherRegistry, otherAccount)
-		require.Zero(t, mp.CurrNB())
-	}
+	// Free without Flush releases the seed too.
+	exec, err = MakeGroupAgg(mp, AggIdOfMax, false, nil, extra, types.T_json.ToType())
+	require.NoError(t, err)
+	exec.Free()
+	require.Zero(t, mp.CurrNB())
 }
 
 func TestMinMaxJSONFixtureOrder(t *testing.T) {
@@ -409,20 +334,18 @@ func TestTextMinMaxUsesGeneralCICollation(t *testing.T) {
 
 func TestTextMinMaxGeneralCIWeights(t *testing.T) {
 	mp := mpool.MustNewZero()
-	exec := newTextMinMaxExec(
-		mp, AggIdOfMin, true, types.New(types.T_varchar, 10, 0),
-	).(*minMaxExecBytes)
-	defer exec.Free()
+	comp := textOrderCompare(textOrderGeneralCI, types.New(types.T_varchar, 10, 0))
+	require.Zero(t, mp.CurrNB())
 
-	require.Zero(t, exec.comp([]byte("A"), []byte("a")))
-	require.Zero(t, exec.comp([]byte("å"), []byte("a")))
-	require.Positive(t, exec.comp([]byte("ａ"), []byte("a")))
-	require.Zero(t, exec.comp([]byte("a "), []byte("a")))
-	require.Zero(t, exec.comp([]byte("ß"), []byte("s")))
-	require.Negative(t, exec.comp([]byte("ß"), []byte("ss")))
-	require.Negative(t, exec.comp([]byte("中"), []byte("文")))
-	require.Zero(t, exec.comp([]byte("😜"), []byte("😃")))
-	require.Positive(t, exec.comp([]byte{0xff}, []byte{0xfe}))
+	require.Zero(t, comp([]byte("A"), []byte("a")))
+	require.Zero(t, comp([]byte("å"), []byte("a")))
+	require.Positive(t, comp([]byte("ａ"), []byte("a")))
+	require.Zero(t, comp([]byte("a "), []byte("a")))
+	require.Zero(t, comp([]byte("ß"), []byte("s")))
+	require.Negative(t, comp([]byte("ß"), []byte("ss")))
+	require.Negative(t, comp([]byte("中"), []byte("文")))
+	require.Zero(t, comp([]byte("😜"), []byte("😃")))
+	require.Positive(t, comp([]byte{0xff}, []byte{0xfe}))
 }
 
 func TestTextMinMaxUTF8mb4BinUsesPadSpace(t *testing.T) {
@@ -483,7 +406,7 @@ func TestTextMaxGeneralCIDoesNotExpandSharpS(t *testing.T) {
 		require.NoError(t, vector.AppendBytes(vec, []byte(value), false, mp))
 	}
 
-	agg := newTextMinMaxExec(mp, AggIdOfMax, false, typ)
+	agg := makeMinMaxExec(mp, AggIdOfMax, false, typ)
 	defer agg.Free()
 	require.NoError(t, agg.GroupGrow(1))
 	require.NoError(t, agg.BulkFill(0, []*vector.Vector{vec}))
@@ -815,7 +738,9 @@ func TestMinMaxJSONLegacyByteExecutorCounterexample(t *testing.T) {
 		for _, value := range []int64{1, 256} {
 			require.NoError(t, vector.AppendBytes(input, minMaxJSONBytes(t, value), false, mp))
 		}
-		legacy := newStrMinMaxExec(mp, id, id == AggIdOfMin, types.T_json.ToType())
+		legacy, err := newGroupAggExec(mp, id,
+			bytesMinMaxDef(types.T_json.ToType(), id == AggIdOfMin, bytes.Compare))
+		require.NoError(t, err)
 		require.NoError(t, legacy.GroupGrow(1))
 		require.NoError(t, legacy.BulkFill(0, []*vector.Vector{input}))
 		result, err := legacy.Flush()
@@ -830,4 +755,17 @@ func TestMinMaxJSONLegacyByteExecutorCounterexample(t *testing.T) {
 		input.Free(mp)
 		require.Zero(t, mp.CurrNB())
 	}
+}
+
+// makeMinMaxExec builds a MIN or MAX executor under any aggregate id.
+func makeMinMaxExec(mp *mpool.MPool, id int64, isMin bool, param types.Type) AggFuncExec {
+	def, err := minMaxDef([]types.Type{param}, isMin)
+	if err != nil {
+		panic(err)
+	}
+	exec, err := newGroupAggExec(mp, id, def)
+	if err != nil {
+		panic(err)
+	}
+	return exec
 }

@@ -477,23 +477,14 @@ func makeSpecialAggExec(
 		IsBitwiseAggregateOperandTooWide(params[0]) {
 		return nil, true, moerr.NewInvalidBitwiseAggregateOperandsSizeNoCtx()
 	}
-	if id == AggIdOfMaxBy && len(params) != 3 {
-		return nil, true, moerr.NewInternalErrorNoCtx("max_by requires value, order, and tie arguments")
-	}
-	if id == AggIdOfMaxByNonNull && len(params) != 3 {
-		return nil, true, moerr.NewInternalErrorNoCtx("max_by_non_null requires value, order, and tie arguments")
+	if exec, ok, err := makeRegisteredAggExec(mp, id, params); ok {
+		return exec, true, err
 	}
 	switch id {
 	case AggIdOfBitmapConstruct:
 		return makeBmpConstructExec(mp, id, params[0]), true, nil
 	case AggIdOfBitmapOr:
 		return makeBmpOrExec(mp, id, params[0]), true, nil
-	case AggIdOfBitXor:
-		return makeBitXorExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfBitAnd:
-		return makeBitAndExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfBitOr:
-		return makeBitOrExec(mp, id, isDistinct, params[0]), true, nil
 	case AggIdOfVarPop:
 		return makeVarPopExec(mp, id, isDistinct, params[0]), true, nil
 	case AggIdOfStdDevPop:
@@ -502,16 +493,6 @@ func makeSpecialAggExec(
 		return makeVarSampleExec(mp, id, isDistinct, params[0]), true, nil
 	case AggIdOfStdDevSample:
 		return makeStdDevSampleExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfAny:
-		return makeAnyValueExec(mp, id, params[0]), true, nil
-	case AggIdOfMin:
-		return makeMinMaxExec(mp, id, true, params[0]), true, nil
-	case AggIdOfMax:
-		return makeMinMaxExec(mp, id, false, params[0]), true, nil
-	case AggIdOfMaxBy:
-		return makeMaxByExec(mp, id, false, params), true, nil
-	case AggIdOfMaxByNonNull:
-		return makeMaxByExec(mp, id, true, params), true, nil
 	case AggIdOfSum:
 		return makeSumAvgExec(mp, true, id, isDistinct, params[0]), true, nil
 	case AggIdOfAvg:
