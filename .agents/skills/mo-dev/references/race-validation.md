@@ -8,16 +8,17 @@ background-work, or timing failure mode. For normal test scope, use
 
 1. Select each new/changed/directly affected concurrency test individually. An
    issue or CI failure naming `TestXxx` makes that exact test mandatory.
-2. Prove the exact selection is non-empty.
-3. Measure the test once under `-race` from its terminal `go test -json` event,
-   excluding first-build time. With budget `B` and duration `T`, use
-   `N = clamp(floor(B/T), 1, 100)`. Default `B=30s`; use `N=100` when `T` is
-   absent/non-positive/below resolution. Override only to cover a known
-   pre-fix occurrence window and record why.
-4. Run each exact test separately:
-   `GOWORK=off go test -mod=readonly -race -count=N -timeout 120s -run '^TestA$' ./pkg/path`.
-   Keep repetitions in one process so leaked global/package state remains
-   observable.
+2. Measure a successful focused run with `-race -json -count=1`. Verify
+   [the target result](validation-evidence.md#go-test-execution) first.
+   Use the top-level test's elapsed time T for that filter so setup and
+   teardown count, excluding build time.
+3. With budget B (default 30s), use `N = clamp(floor(B/T), 1, 100)`.
+   Use 100 for a verified pass below timer resolution. Missing results
+   require diagnosis. Override the budget only for a known pre-fix
+   occurrence window and record why.
+4. The measurement suffices for N=1. Otherwise use the same filter with
+   `-race -json -count=N` in one process so leaked state remains observable.
+   Verify all N results. Reuse equivalent evidence under the rules below.
 
 For production shared state/lifecycle code, then run each affected owning
 package once under `-race`. For test-only local synchronization, the focused

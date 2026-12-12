@@ -68,8 +68,8 @@ Do not run `go list`, `go build`, `go vet`, and `go test` mechanically as four
 checkboxes when valid evidence already proves the same claim. Preserve every
 distinct proof:
 
-- prove package/test selection is non-empty, either with `go list`/`go test
-  -list` or named test output;
+- distinguish discovering a package or test from executing it (see
+  [Go test execution](#go-test-execution)).
 - `go test` compiles the package and linked test binary, but a command/binary,
   build tag, generated artifact, or non-test delivery path may still require a
   separate build;
@@ -89,6 +89,49 @@ unstable or irrelevant: wrong/unresolved review range, missing mandatory design,
 failed design review, or missing generated/delivery input. Otherwise complete
 all applicable mapped closures in the same pass so the next review does not
 rediscover a different blocker.
+
+### Go test execution
+
+For a claim about a specific case, match the **package and full test name**,
+including the requested subtest. `go list` and `go test -list` only discover
+candidates. Go can exit successfully when the child is missing or skipped
+and only its parent passes.
+
+```bash
+GOWORK=off go test -mod=readonly -json -count=1 -timeout=120s \
+  -run '^TestParent$/^case$' ./pkg/target
+```
+
+Use the [CGo wrapper](cgo-build-test.md) where applicable. Require a successful
+command and a terminal `pass` for the intended `Package` and `Test` in the
+same run, or equivalent named evidence. For `-count=N`, verify N passes for
+each target and no skips or failures. Preserve the test exit status when
+capturing output. Reuse qualifying package or CI output. If only a child
+result is missing, check that child before repeating a wider run.
+
+### Go static checks
+
+For Go changes, check formatting of surviving changed Go files with
+`gofmt -l` (any output needs attention) and run `GOWORK=off go vet -mod=readonly`
+on affected packages in the mapped build environment. Include new files and
+the consumers of removed or moved code. For documentation-only changes,
+validate the documents and links directly.
+
+For incremental static analysis, set `REVIEW_BASE` to the verified target
+ref or commit. Run from the repository root with Node and the tools pinned
+by the Makefile.
+
+```bash
+GOWORK=off make static-check-changed STATIC_CHECK_BASE="${REVIEW_BASE:?set the verified target ref or commit}"
+```
+
+The Make target uses the CI selector with committed, staged, unstaged and
+untracked inputs. It follows production and test imports and runs both
+`molint check` and `golangci-lint` on the selected packages. Keep its full
+graph fallback and report the selection and any failure. A discovery failure
+leaves the check incomplete. Do not trim the result to changed directories
+or new lines. Use `make static-check` for the full gate when required.
+Keep formatting and vet separate from those two analyzers.
 
 ### Challenge the claim with one discriminating check
 

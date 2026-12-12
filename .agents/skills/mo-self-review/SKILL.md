@@ -131,9 +131,11 @@ deep tracing, not awareness of in-scope changes that can interact with it.
    finding/fix-or-decision list and final decision. Do not request another broad
    review pass.
 
-On follow-up, check open findings against the current head and re-review their
-affected closures. Record which issues are fixed, accepted, or still open.
-A reply or a green unrelated check does not establish closure.
+On follow-up, compare the reviewed snapshot with the current one, including
+base changes. Check open findings, new changes and affected callers against
+the complete diff. Reuse [still-valid evidence](../mo-dev/references/validation-evidence.md#4-reuse-evidence-by-semantic-validity)
+and reopen any missed path. If the earlier scope is unknown, rebuild the map.
+Record what is fixed, accepted or still open.
 
 If an optional code-review workflow is available, it may help discover
 candidates from the same resolved range. Its output does not replace the change
@@ -179,6 +181,7 @@ Trace only applicable arcs, but trace them to terminal nodes:
 |---|---|
 | persistence/format | follow the changed writer or reader to its consumer, including restore, upgrade or restart when the changed contract reaches it |
 | operator/pipeline | prepare -> call/send -> receive -> reset/cleanup -> error/cancel |
+| index/CDC | create and initialize -> sync -> query -> rebuild -> drop |
 | resource/state machine | create/admit -> transfer/transitions -> fail/retry -> close/reuse generation |
 | config/API/protocol | parse/default -> producer -> every consumer -> compatibility with persisted/external data (no in-cluster old-peer fallback) |
 | shared test fixture | create -> scenario admission -> cleanup after `FailNow` -> reset -> next scenario -> destroy |
@@ -202,11 +205,10 @@ Show how the change affects the assertion and which reachable execution
 rejects a valid result or accepts a regression. Report unrelated CI failures
 separately.
 
-Apply the shared evidence checks to suspected overfit, lost test
-coverage and performance claims. For a proposed optimization, check work and
-results at the real entry point as well as the claimed faster phase.
-For a change in the executable-probes trigger, prove each transition claim by the
-executable-probes proof rule; a finding needs no fix to be reported. Prove a fix by the same rule.
+For a named Go case, verify [the exact test result](../mo-dev/references/validation-evidence.md#go-test-execution).
+Check [static analysis scope](../mo-dev/references/validation-evidence.md#go-static-checks)
+when confirming SCA. Challenge suspected overfit and lost coverage.
+For performance claims, compare work and results at the real entry point.
 
 ## Convergence and decision
 

@@ -160,9 +160,9 @@ every merged or removed scenario.
 
 - Use the change map and package-scope rules in
   [validation-evidence.md](validation-evidence.md#2-assign-risk-per-closure-not-per-pr).
-  Derive owning packages from the final diff. Include each changed or directly
-  affected behavioral test with `-count=1` and verify selection with named test
-  output or `go test -list`. Use bounded, test-appropriate timeouts.
+  Derive owning packages from the final diff. Verify [execution of the affected
+  cases](validation-evidence.md#go-test-execution), including subtests. Use
+  `-count=1` for fresh runs and a timeout appropriate to the work.
 - Apply the adaptive focused race protocol and its conditional owning-package
   run from [race-validation.md](race-validation.md) when shared state,
   concurrency, lifecycle, or timing can fail.

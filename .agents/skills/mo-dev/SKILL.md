@@ -93,7 +93,7 @@ Read a reference when its trigger applies:
 | **G-COUNTEREXAMPLE** | Planner/explain/rewrite correctness or a credible overfit in product behavior | Read the counterexample reference. Define invariant/negation/reachability and use independent public and typed oracles where each proves a distinct claim. Use the shared evidence checks for test or CI selection, assertions, and execution mode. |
 | **G-INDEXPLUGIN** | Index algorithm dispatch/plugin/registry/ISCP paths change | Read the index-plugin reference and its review section. New SQL/catalog per-algorithm dispatch is forbidden. |
 | **G-TYPESWITCH** | Adding a `types.T` constant, writing or editing a `switch` over `types.T`, or a `TestTypeSwitchFamilies` failure | Read [references/type-dispatch.md](references/type-dispatch.md) and `pkg/container/types/testdata/README.md`. A switch that must handle all or almost all types belongs only in `types`/`vector` (traits table, type-ops table); elsewhere use the function they supply, and when one misses a type, remove the switch instead of adding the case. Outside those packages switch on type ids only to pick among a few related ids (an overload). Resolve type and constant decisions once, before any vector loop. Handle every member of the family (or of one subfamily) in an overload switch, or tag it `// typeswitch:partial <reason>`; never add a switch to `typeswitch_baseline.txt`. Regenerate the baseline only to remove fixed/tagged entries, and check its diff only removes lines. |
-| **G-STATIC-INCREMENTAL** | Any Go source/test edit or SCA failure | Derive the changed package closure from the merge base (including local staged/unstaged files), run gofmt/vet/lint only for that closure first, and escalate to the full repository scan only under the rules below. |
+| **G-STATIC-INCREMENTAL** | Go source or test changes, or an SCA failure | Follow the [shared Go static checks](references/validation-evidence.md#go-static-checks) with the verified base. |
 | **G-CI-TRIAGE** | A CI job fails, hangs, is cancelled, or is unexpectedly skipped | Capture the exact job step, SHA, platform/toolchain, and terminal result; classify code/static/test failure separately from network/cache/quota/disk/runner failure before changing code or deciding to rerun. |
 | **G-EVIDENCE** | Before claiming pass/done or attributing a failure | Apply semantic evidence validity. Pending/empty selection/partial output is not a pass; a “pre-existing” claim requires the same failure at the verified clean baseline. |
 
@@ -139,76 +139,6 @@ Read a reference when its trigger applies:
 Use [validation-evidence.md](references/validation-evidence.md) for test
 selection, escalation, evidence reuse and the final delivery record.
 
-### Incremental static checks (default)
-
-Do not run a repository-wide SCA for every edit. Resolve the merge base once,
-include committed and local tracked/untracked Go files, inspect the resulting
-package list, and run the configured checks only on that list:
-
-```bash
-set -euo pipefail
-base_ref=${REVIEW_BASE:-origin/main}
-merge_base=$(git merge-base HEAD "$base_ref")
-tracked_go=$(git diff --name-only "$merge_base" -- '*.go')
-untracked_go=$(git ls-files --others --exclude-standard -- '*.go')
-changed_go=$(printf '%s\n%s\n' "$tracked_go" "$untracked_go" |
-  sort -u | sed '/^$/d')
-existing_go=$(printf '%s\n' "$changed_go" | while IFS= read -r file; do
-  if [ -n "$file" ] && [ -f "$file" ]; then printf '%s\n' "$file"; fi
-done)
-
-if [ -n "$existing_go" ]; then
-  format_files=$(printf '%s\n' "$existing_go" | xargs -r gofmt -l)
-  if [ -n "$format_files" ]; then
-    printf 'gofmt required for:\n%s\n' "$format_files" >&2
-    exit 1
-  fi
-fi
-
-changed_dirs=$(printf '%s\n' "$changed_go" | while IFS= read -r file; do
-  if [ -n "$file" ]; then dirname -- "$file"; fi
-done | sort -u)
-changed_pkgs=$(printf '%s\n' "$changed_dirs" | while IFS= read -r dir; do
-  if [ -z "$dir" ]; then continue; fi
-  if [ ! -d "$dir" ]; then
-    printf 'changed Go directory was removed; select affected consumers explicitly: %s\n' "$dir" >&2
-    exit 1
-  fi
-  if ! find "$dir" -maxdepth 1 -type f -name '*.go' -print -quit | grep -q .; then
-    printf 'changed Go directory has no current Go files; select affected consumers explicitly: %s\n' "$dir" >&2
-    exit 1
-  fi
-  GOWORK=off go list -mod=readonly "./${dir#./}" || exit 1
-done | sort -u)
-if [ -n "$changed_go" ] && [ -z "$changed_pkgs" ]; then
-  printf 'changed Go files exist, but no package was discovered\n' >&2
-  exit 1
-fi
-
-if [ -n "$changed_pkgs" ]; then
-  GOWORK=off go vet -mod=readonly $changed_pkgs
-  GOWORK=off golangci-lint run -c .golangci.yml --new-from-rev "$merge_base" $changed_pkgs
-fi
-```
-
-Use the CGo setup and wrapper from
-[cgo-build-test.md](references/cgo-build-test.md) when the selected closure is
-CGo-direct/transitive. Add directly affected consumers when an exported/API,
-protocol, generated-code, or shared lifecycle contract changed; the package
-list must not be a guessed single leaf. A deleted-only package directory must
-stop this helper and be handled by explicitly selecting its existing consumers;
-do not replace that decision with `./...`. If no Go file changed, run the
-smallest checker for the changed artifact.
-
-`make static-check-analysis`, `make static-check`, `golangci-lint run ./...`,
-and equivalent whole-repository commands are the CI/full-scan path, not the
-default edit loop. Escalate to one only when SCA configuration/toolchain or
-workflow files changed, the affected consumer closure cannot be bounded, a
-release/pre-push gate explicitly requires it, or a CI failure must be
-reproduced. Record incremental and full results separately; a focused pass is
-not evidence that full CI SCA is green. Never suppress a finding or delete
-cleanup merely to make a static check pass.
-
 ### CI and environment diagnosis
 
 When a CI check is red or silent, do not infer the cause from the check name or
@@ -239,20 +169,9 @@ clean only artifacts owned by the test. Report environment failures separately
 from code evidence, and never claim CI green from a pending, skipped, cancelled,
 or unrelated check.
 
-Ordinary pure-Go examples:
-
-```bash
-GOWORK=off go test -mod=readonly -list 'TestXxx' ./pkg/target
-GOWORK=off go test -mod=readonly -v -count=1 -timeout 120s -run '^TestXxx$' ./pkg/target
-GOWORK=off go test -mod=readonly -v -count=1 -timeout 120s ./pkg/target/...
-GOWORK=off go vet -mod=readonly ./pkg/target/...
-```
-
-For CGo-direct/transitive packages, replace `go test` with:
-
-```bash
-.agents/skills/mo-dev/scripts/mo-cgo-test -count=1 -timeout=120s ./pkg/target/...
-```
+For focused Go checks, verify [which tests actually ran](references/validation-evidence.md#go-test-execution).
+Use the [CGo wrapper](references/cgo-build-test.md) for direct or transitive
+native dependencies.
 
 Before delivery, confirm `mo-self-review` has closed the blockers, inspect the
 final diff for unintended or generated artifacts, and follow the GitHub delivery

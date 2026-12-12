@@ -5,12 +5,6 @@ of concurrency, scheduling, caching, admission or budgets, or a read path, and w
 bot review keeps finding new transition bugs. R0 changes, such as comments or
 mechanical renames in those files, don't need it.
 
-The mo-bot reviewer does not stop at reading the code. It **runs probes**: real public
-entry points, a storage fake gated per offset, budgets shrunk to a few units, and a
-passing control next to every failing probe. On one fileservice PR, each review round found 1–4
-new transition bugs this way. Running the same process before the push leaves the bot
-nothing to find.
-
 **Proof rule.** A transition claim, finding or cleared cell, needs the cheapest proof
 that settles it under the shared evidence rules: a source trace under the
 first-principles proof, a qualifying existing test or result, or a focused probe at the
@@ -19,11 +13,12 @@ caller behavior is still uncertain. Severity is calibrated as in the review cont
 
 ## 1. Transition inventory (from the diff, not from memory)
 
-Inventory the **whole PR delta against its base**, not only the hunks of the latest fix.
-The bot re-audits every file each round; a path untouched since an earlier round is
-still in scope.
-
-For each changed function, list:
+Use the [change map](../../mo-dev/references/validation-evidence.md#1-build-one-change-map)
+for the full diff. For each affected transition, follow its producers,
+consumers and shared resources, including unchanged callers. Reuse
+[valid evidence](../../mo-dev/references/validation-evidence.md#4-reuse-evidence-by-semantic-validity)
+on follow-up. Reopen a transition if a relevant input changed, evidence
+conflicts or the earlier review missed a path.
 
 | Item | Question |
 |---|---|
@@ -42,7 +37,10 @@ For each changed function, list:
 
 ## 2. Probe matrix (derive it; do not reuse a remembered case list)
 
-Cross the axes that apply to each item in §1:
+Choose the variations that can change the result, ownership, progress or
+resource bound. Combine them where they interact. For example, cancellation
+before admission and cancellation while holding a slot require different
+cleanup. Independent flags that never affect either path need no cross product.
 
 - **Completion order:** every permutation of 2 producers ("first ends first", "second
   ends first"); with 3 or more, at least first, last and middle stalled.
@@ -61,9 +59,9 @@ Cross the axes that apply to each item in §1:
 - **Scale:** the supported max input. Count goroutines, opens and charged bytes
   against the bound.
 
-Prune a cell only when the code cannot reach it, or when it is equivalent to a cell
-already covered (state the equivalence); never by convenience. Write down why each
-cell was pruned.
+Account for every distinct reachable outcome. Group equivalent cases by
+their common control flow and observable effects. Explain consequential
+exclusions and run a probe when the remaining evidence cannot settle the claim.
 
 ## 3. Probe construction
 
@@ -93,19 +91,13 @@ Every probe:
    such as a direct read that skips the cache, an exact read, or a live variant. If
    the control also fails, the comparison is inconclusive: the fixture or a path both
    share is broken. Check the shared path, or compare both on the base.
-6. **Runs on the revisions its claim needs (§7).**
-   - A **finding** is a probe that fails on the reviewed change, as first reviewed
-     before any fix for it, while its control passes. When the claim is that the PR introduced the defect and the base supports
-     the equivalent operation, the probe also passes on the base; for an entry point the PR
-     adds, the source delta establishes where the behavior came from. A finding needs no
-     fix to be reported.
-   - A **fix** is proven by the same proof rule. When the claim needs the comparison,
-     the finding's probe fails on the revision before the fix and passes on the fixed
-     revision; record both results. Otherwise a source trace of the correction and a
-     passing focused test of the invariant on the fixed revision suffice.
-   - A probe that clears a matrix cell may pass on every revision: it shows the
-     behavior is preserved.
-
+6. **Runs on the revisions the claim needs** (§7). For a failing probe, verify
+   the failure on the reviewed revision with a passing control. To attribute
+   it to the change, compare the same operation on the merge base, or show
+   that the diff introduced the entire path. A finding does not require a fix.
+   To verify a fix, trace the correction and check the invariant on the fixed
+   revision. When the claim depends on the comparison, retain the failing
+   result from before the fix and the passing result after it.
 
 ## 4. Check-then-act windows
 
@@ -120,31 +112,25 @@ unregister), confirm that the move happened, and release the request.
   the producer publishes before it unregisters, look in the registry first and the
   cache second), not with retries; the same gated probe must then pass.
 
-A temporary sleep may help locate a window while exploring; it is not evidence. A rare
-stress failure that runs in milliseconds is usually one of these windows. Do not settle
-for "flaky": find the window, gate it, and fix it.
+A sleep may help locate a window. Establish the actual ordering with an
+observable barrier before using the result as evidence.
 
-## 5. Exit and policy audit (mechanical)
+## 5. Exit and policy audit
 
-- `awk` every `return` of each touched function. Each success exit runs the
-  postconditions the function's contract requires of every success (for example
-  `finishCacheUpdates()`), and each error exit the cleanup its contract requires.
-- For each policy flag, grep its consumers. Each join point or exit added by the diff
-  must check it the same way its siblings do.
+Trace the success and error exits identified in §1. Check required publication,
+cleanup and policy enforcement at each affected join or exit, including early
+returns and deferred work.
 
-## 6. Defect-class sweep
+## 6. Defect classes
 
-Go through [defect-classes.md](defect-classes.md). For each class that matches a §1
-item, write the probe, cite existing evidence that proves its invariant under the
-shared evidence rules, or record why the class cannot occur. The classes come from mo-bot findings on a fileservice PR. Three rounds in a row
-were class **A**.
+Use [defect-classes.md](defect-classes.md) to challenge matching transitions
+in the same inventory. Reuse their proof. Add a case only for a distinct
+failure path or a gap in the evidence.
 
 ## 7. Validation and report
 
-- **Revisions.** Run each probe on exactly the revisions its claim needs (§3.6): the
-  reviewed change (the frozen PR head; in self-review, the full in-scope change,
-  including staged, unstaged and untracked files); the PR's merge-base for a defect
-  the PR introduces; the revision before a fix to prove the fix. Never assume `HEAD~`.
+- **Revisions.** Identify the actual snapshots in §3.6, including in-scope
+  local edits for self-review. Do not assume the previous commit is the base.
 - **Isolation.** Run each revision other than the working tree in its own disposable
   checkout. Before testing, verify that the checkout holds exactly that revision or
   change: the in-scope paths, their contents and their deletions, and nothing else.
@@ -159,9 +145,9 @@ were class **A**.
   evidence.
 - In self mode, keep a probe as a regression test only when it proves a distinct behavior, and fold
   it into the existing table-driven test where it fits.
-- Report the inventory, the matrix with pruned cells and their reasons, and for each
-  finding: inputs and state → observed vs expected, its control, and its result on
-  each revision run.
+- Record proof and material exclusions in the existing change map. For each
+  finding, identify the trigger, expected and observed outcome, and the
+  control and revisions used when probed.
 
 This method adds executable evidence to the change map, closure tracing and
 `unhappy-path-audit` (Q1–Q3); it does not replace them.
