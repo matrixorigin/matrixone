@@ -87,18 +87,11 @@ pkg/objectio/vector_topn.go	newVectorTopAccumulator	vector	1	T_array_float4,T_ar
 pkg/partitionprune/filter.go	getConstantFromBytes	decimal	2	T_decimal256
 pkg/partitionprune/filter.go	getConstantFromBytes	float	2	T_bf16,T_float16,T_float4,T_float8
 pkg/partitionprune/filter.go	getConstantFromBytes	temporal	2	T_year
-pkg/sql/colexec/aggexec/aggState.go	appendDistinctPayloadKey	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/aggState.go	copyCanonicalDistinctArgument	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/aggState.go	distinctArgumentRowsEqual	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/aggState.go	distinctArgumentRowsEqual	vector	1	T_array_int8,T_array_uint8
 pkg/sql/colexec/aggexec/aggState.go	distinctFixedValue	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/aggState.go	distinctFloatArgument	float chain	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/aggState.go	distinctPayloadKeySize	float chain	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/aggState.go	distinctRepresentativeNeedsRaw	float chain	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/aggState.go	fixedDistinctRepresentativeIsNegativeZero	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/aggState.go	normalizeDistinctFixedValue	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/aggState.go	normalizeDistinctPayloadInPlace	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/aggState.go	normalizeSpillDistinctKeyForPolicy	float chain	3	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/aggState.go	readStateArg	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/agg_payload.go	groupConcatFieldBytes	vector	1	T_array_bf16,T_array_float16,T_array_int8,T_array_uint8
 pkg/sql/colexec/aggexec/agg_payload.go	writeGroupConcatArrayData	vector	1	T_array_float4,T_array_float8
@@ -127,8 +120,6 @@ pkg/sql/colexec/aggexec/jsonagg2.go	jsonAggregateValueSize	vector	1	T_array_floa
 pkg/sql/colexec/aggexec/maxby.go	compareVectorValue	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/median2.go		float list	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/median2.go	newMedianExec	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/minmax2.go	makeMinMaxExecWithLegacyText	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/minmax2.go	makeMinMaxExecWithLegacyText	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/sql/colexec/aggexec/minmax2.go	newArrayMinMaxExec	vector	2	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/sql/colexec/aggexec/ordered_percentile.go	makeOrderedPercentileExec	decimal	1	T_decimal256
 pkg/sql/colexec/aggexec/ordered_percentile.go	makeOrderedPercentileExec	float	1	T_bf16,T_float16,T_float4,T_float8
@@ -136,8 +127,6 @@ pkg/sql/colexec/aggexec/sumavg2.go	AvgReturnType	temporal	1	T_date,T_datetime,T_
 pkg/sql/colexec/aggexec/sumavg2.go	SumReturnType	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/sumavg2.go	SumReturnType	temporal	1	T_date,T_datetime,T_time,T_timestamp
 pkg/sql/colexec/aggexec/sumavg2.go	avgIntegerPrecision	temporal	1	T_date,T_datetime,T_time,T_timestamp
-pkg/sql/colexec/aggexec/sumavg2.go	makeSumAvgExecWithLegacyDecimalSumState	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/sumavg2.go	makeSumAvgExecWithLegacyDecimalSumState	temporal	1	T_date,T_datetime,T_time,T_timestamp
 pkg/sql/colexec/aggexec/sumavg2.go	newSumAvgExec	decimal chain	1	T_decimal64
 pkg/sql/colexec/aggexec/sumavg2.go	windowSlidingSupported	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/vardev2.go	makeVarStdDevExec	float	1	T_bf16,T_float16,T_float4,T_float8

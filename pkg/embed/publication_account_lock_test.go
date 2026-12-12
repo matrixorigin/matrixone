@@ -25,6 +25,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -172,6 +173,16 @@ func testCreatePublicationExplicitTargetLockScope(t *testing.T, c Cluster) {
 		}
 		f.exec(f.left, "drop publication pub_recheck")
 		f.exec(f.left, "create table pub_new_src.t (id int primary key)")
+		// The paused CREATE is already in an RC transaction. Its next catalog
+		// read can only see commits applied on CN1, including the DROP and DDL.
+		writer, err := c.GetCNService(0)
+		require.NoError(t, err)
+		commitTS := writer.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		require.False(t, commitTS.IsEmpty())
+		reader := cn.RawService().(cnservice.Service).GetTxnClient()
+		applied, err := reader.WaitLogTailAppliedAt(f.ctx, commitTS)
+		require.NoError(t, err)
+		require.True(t, commitTS.Less(applied))
 		release()
 
 		err = <-publishing

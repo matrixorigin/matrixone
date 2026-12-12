@@ -94,13 +94,6 @@ func makeLegacyHllSketch(
 	return makeHllSketchWithVersion(mp, allocation, hllLegacyVersion)
 }
 
-func makeFloatZeroHllSketch(
-	mp *mpool.MPool,
-	allocation *AllocationAccount,
-) (MarshalerUnmarshaler, error) {
-	return makeHllSketchWithVersion(mp, allocation, hllFloatZeroVersion)
-}
-
 func (s *hllSketch) effectiveWireVersion() byte {
 	if s.wireVersion == 0 {
 		return hllVersion
@@ -563,9 +556,8 @@ func (s *hllSketch) Free() {
 
 type hllStateExec struct {
 	aggExec
-	family             hllStateFamily
-	legacyWireState    bool
-	floatZeroWireState bool
+	family          hllStateFamily
+	legacyWireState bool
 }
 
 type hllStateFamily uint8
@@ -766,45 +758,8 @@ func stableEmptyHLLState(version byte) func(io.Writer) error {
 	}
 }
 
-// ConfigureHLLLegacyState makes a newly constructed remote executor emit the
-// version-2 raw-value hash semantics required by a compatibility peer. It is
-// applied before GroupGrow so lazy and preflight allocations use the same
-// version.
-func ConfigureHLLLegacyState(aggregate AggFuncExec) {
-	if configurable, ok := aggregate.(interface{ setLegacyHLLState() }); ok {
-		configurable.setLegacyHLLState()
-	}
-}
-
-// ConfigureHLLFloatZeroState makes an APPROX_COUNT_DISTINCT executor emit the
-// version-3 hash semantics used by protocol v76: only scalar floating-point
-// signed zero is canonicalized. Non-canonical HLL_ADD_AGG and HLL_MERGE_AGG
-// remain persisted v2 states and are not changed by this remote knob.
-func ConfigureHLLFloatZeroState(aggregate AggFuncExec) {
-	if configurable, ok := aggregate.(interface{ setFloatZeroHLLState() }); ok {
-		configurable.setFloatZeroHLLState()
-	}
-}
-
 type approxCountExec struct {
 	hllStateExec
-}
-
-func (exec *hllStateExec) setLegacyHLLState() {
-	exec.legacyWireState = true
-	exec.floatZeroWireState = false
-	exec.aggInfo.makeMarshalerUnmarshaler = makeLegacyHllSketch
-	exec.aggInfo.stableEmptyOpaqueState = stableEmptyHLLState(hllLegacyVersion)
-}
-
-func (exec *hllStateExec) setFloatZeroHLLState() {
-	if exec.family != hllStateFamilyApproxCount {
-		return
-	}
-	exec.legacyWireState = true
-	exec.floatZeroWireState = true
-	exec.aggInfo.makeMarshalerUnmarshaler = makeFloatZeroHllSketch
-	exec.aggInfo.stableEmptyOpaqueState = stableEmptyHLLState(hllFloatZeroVersion)
 }
 
 func (exec *hllStateExec) makeHLLSketch(
@@ -812,9 +767,6 @@ func (exec *hllStateExec) makeHLLSketch(
 	allocation *AllocationAccount,
 ) (MarshalerUnmarshaler, error) {
 	if exec.legacyWireState {
-		if exec.floatZeroWireState {
-			return makeFloatZeroHllSketch(mp, allocation)
-		}
 		return makeLegacyHllSketch(mp, allocation)
 	}
 	return makeHllSketch(mp, allocation)
@@ -1089,9 +1041,6 @@ func flushHLLSketches(exec *hllStateExec) (_ []*vector.Vector, retErr error) {
 		empty := canonicalEmptyHLL
 		if exec.legacyWireState {
 			empty[0] = hllLegacyVersion
-			if exec.floatZeroWireState {
-				empty[0] = hllFloatZeroVersion
-			}
 		}
 		for row := range int(state.length) {
 			if retErr = vector.AppendBytes(vecs[chunk], empty[:], false, exec.mp); retErr != nil {

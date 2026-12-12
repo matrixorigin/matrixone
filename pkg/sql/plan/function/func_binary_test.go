@@ -2550,6 +2550,17 @@ func TestConvertTz(t *testing.T) {
 	}
 }
 
+func TestConvertTzConstantTimezones(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range initConvertTzTestCase() {
+		tc.inputs[1].isConst = true
+		tc.inputs[2].isConst = true
+		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, ConvertTz)
+		s, info := fcTC.RunAndFree()
+		require.True(t, s, fmt.Sprintf("constant timezone case is '%s', err info is '%s'", tc.info, info))
+	}
+}
+
 func TestConvSemantics(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
