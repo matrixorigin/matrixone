@@ -17,7 +17,9 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,7 +45,8 @@ func TestNewServer(t *testing.T) {
 	listenAddr := fmt.Sprintf("%s/%d.sock", temp, time.Now().Nanosecond())
 	require.NoError(t, os.RemoveAll(listenAddr))
 	cfg := Config{
-		ListenAddress: "unix://" + listenAddr,
+		ListenAddress:    "unix://" + listenAddr,
+		ConnCacheEnabled: true,
 	}
 	hc := &mockHAKeeperClient{}
 	s, err := NewServer(ctx, cfg, WithRuntime(runtime.DefaultRuntime()),
@@ -56,4 +59,26 @@ func TestNewServer(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}()
+	require.NotNil(t, s.handler.connCache)
+}
+
+func TestNewServerBindFailureStopsCacheMaintenance(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	cfg := Config{
+		ListenAddress:    listener.Addr().String(),
+		ConnCacheEnabled: true,
+	}
+	s, err := NewServer(context.Background(), cfg, WithRuntime(runtime.DefaultRuntime()),
+		WithHAKeeperClient(&mockHAKeeperClient{}))
+	if s != nil {
+		defer s.Close()
+	}
+	require.ErrorIs(t, err, syscall.EADDRINUSE)
+	require.Nil(t, s)
 }

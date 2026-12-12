@@ -15,8 +15,10 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -1036,5 +1038,212 @@ func TestTerminalRetirementSkipsBusyLocks(t *testing.T) {
 			require.False(t, retired)
 			require.True(t, routine.retireTerminalConnection(), "the monitor must be able to retry after contention")
 		})
+	}
+}
+
+func mysqlNativePasswordResponse(password, salt []byte) []byte {
+	hash1 := HashSha1(password)
+	hash2 := HashSha1(hash1)
+	digestInput := append(append([]byte(nil), salt...), hash2...)
+	digest := HashSha1(digestInput)
+	for i := range digest {
+		digest[i] ^= hash1[i]
+	}
+	return digest
+}
+
+func writeWirePacket(t *testing.T, conn net.Conn, sequence byte, payload []byte) {
+	t.Helper()
+	header := []byte{byte(len(payload)), byte(len(payload) >> 8), byte(len(payload) >> 16), sequence}
+	for _, data := range [][]byte{header, payload} {
+		for len(data) > 0 {
+			n, err := conn.Write(data)
+			require.NoError(t, err)
+			data = data[n:]
+		}
+	}
+}
+
+func readWirePacket(t *testing.T, conn net.Conn) (byte, []byte) {
+	t.Helper()
+	header := make([]byte, HeaderLengthOfTheProtocol)
+	_, err := io.ReadFull(conn, header)
+	require.NoError(t, err)
+	length := int(header[0]) | int(header[1])<<8 | int(header[2])<<16
+	payload := make([]byte, length)
+	_, err = io.ReadFull(conn, payload)
+	require.NoError(t, err)
+	return header[3], payload
+}
+
+func wireOKPacketStatus(t *testing.T, payload []byte) uint16 {
+	t.Helper()
+	require.GreaterOrEqual(t, len(payload), 5)
+	require.Equal(t, byte(defines.OKHeader), payload[0], "response payload %q", payload)
+	// The focused exchange carries zero affected rows and zero last-insert ID,
+	// both encoded as one byte. The following two bytes are the server status.
+	return binary.LittleEndian.Uint16(payload[3:5])
+}
+
+func wireHandshakeResponseWithAuth(username, plugin string, auth []byte) []byte {
+	payload := make([]byte, 4+4+1+23)
+	binary.LittleEndian.PutUint32(payload, CLIENT_PROTOCOL_41|CLIENT_SECURE_CONNECTION|CLIENT_PLUGIN_AUTH)
+	binary.LittleEndian.PutUint32(payload[4:], 1<<24)
+	payload[8] = Utf8mb4CollationID
+	payload = append(payload, username...)
+	payload = append(payload, 0, byte(len(auth)))
+	payload = append(payload, auth...)
+	payload = append(payload, plugin...)
+	return append(payload, 0)
+}
+
+func TestMySQLWireSessionInitializationStatus(t *testing.T) {
+	const username = "wire_session_status_test"
+	password := []byte("wire-test-password")
+	SetSpecialUser(username, password)
+	t.Cleanup(func() {
+		specialUsers.Lock()
+		delete(specialUsers.users, username)
+		specialUsers.Unlock()
+	})
+
+	previousServerVars, hadServerVars := serverVarsMap.Load("")
+	serverVarsMap.Store("", &ServerLevelVariables{})
+	t.Cleanup(func() {
+		if hadServerVars {
+			serverVarsMap.Store("", previousServerVars)
+		} else {
+			serverVarsMap.Delete("")
+		}
+	})
+
+	GSysVarsMgr.Lock()
+	previousGlobalVars, hadGlobalVars := GSysVarsMgr.accountsGlobalSysVarsMap[sysAccountID]
+	delete(GSysVarsMgr.accountsGlobalSysVarsMap, sysAccountID)
+	GSysVarsMgr.Unlock()
+	t.Cleanup(func() {
+		GSysVarsMgr.Lock()
+		defer GSysVarsMgr.Unlock()
+		if hadGlobalVars {
+			GSysVarsMgr.accountsGlobalSysVarsMap[sysAccountID] = previousGlobalVars
+		} else {
+			delete(GSysVarsMgr.accountsGlobalSysVarsMap, sysAccountID)
+		}
+	})
+
+	parameters := &config.FrontendParameters{}
+	parameters.SetDefaultValues()
+	parameters.KillRountinesInterval = 0
+	setPu("", config.NewParameterUnit(parameters, nil, nil, nil))
+	setSessionAlloc("", NewLeakCheckAllocator())
+	rm, err := NewRoutineManager(t.Context(), "")
+	require.NoError(t, err)
+	t.Cleanup(rm.cancelCtx)
+	setRtMgr("", rm)
+
+	// This wire fixture supplies system variables without a catalog or an
+	// engine. Expose an empty role-rule snapshot for the control statement.
+	rules := gostub.Stub(&captureRoleRuleCache, func(context.Context, *Session) (*roleRuleCache, error) {
+		return &roleRuleCache{}, nil
+	})
+	t.Cleanup(rules.Reset)
+
+	for _, tc := range []struct {
+		name       string
+		globals    [][]interface{}
+		wantStatus uint16
+	}{
+		{"defaults", nil, SERVER_STATUS_AUTOCOMMIT},
+		{"autocommit off", [][]interface{}{{"autocommit", "0"}}, 0},
+		{"no backslash escapes", [][]interface{}{{"sql_mode", "NO_BACKSLASH_ESCAPES"}},
+			SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_NO_BACKSLASH_ESCAPES},
+		{"autocommit off with no backslash escapes",
+			[][]interface{}{{"autocommit", "0"}, {"sql_mode", "NO_BACKSLASH_ESCAPES"}},
+			SERVER_STATUS_NO_BACKSLASH_ESCAPES},
+	} {
+		for _, plugin := range []string{AuthNativePassword, "caching_sha2_password"} {
+			t.Run(tc.name+"/"+plugin, func(t *testing.T) {
+				stubs := gostub.Stub(&ExeSqlInBgSes, func(_ context.Context, _ BackgroundExec, sql string) ([]ExecResult, error) {
+					if sql != getSqlForGetSystemVariablesWithAccount(sysAccountID) {
+						return nil, fmt.Errorf("unexpected catalog query: %s", sql)
+					}
+					return []ExecResult{newMrsForGlobalSystemVariables(tc.globals)}, nil
+				})
+				t.Cleanup(stubs.Reset)
+
+				clientConn, serverConn := net.Pipe()
+				serverDone := make(chan struct{})
+				t.Cleanup(func() {
+					_ = clientConn.Close()
+					<-serverDone
+				})
+				go func() {
+					defer close(serverDone)
+					defer serverConn.Close()
+					startInnerServer(serverConn)
+				}()
+				require.NoError(t, clientConn.SetDeadline(time.Now().Add(5*time.Second)))
+
+				seq, greeting := readWirePacket(t, clientConn)
+				require.Zero(t, seq)
+				require.NotEmpty(t, greeting)
+				versionEnd := bytes.IndexByte(greeting[1:], 0) + 1
+				require.Greater(t, versionEnd, 0)
+				pos := versionEnd + 1
+				require.GreaterOrEqual(t, len(greeting), pos+43)
+				connID := binary.LittleEndian.Uint32(greeting[pos:])
+				salt := append(append([]byte(nil), greeting[pos+4:pos+12]...), greeting[pos+31:pos+43]...)
+				auth := mysqlNativePasswordResponse(password, salt)
+				if plugin != AuthNativePassword {
+					auth = nil
+				}
+
+				writeWirePacket(t, clientConn, 1, wireHandshakeResponseWithAuth(username, plugin, auth))
+				wantSeq := byte(2)
+				if plugin != AuthNativePassword {
+					switchSeq, response := readWirePacket(t, clientConn)
+					require.Equal(t, byte(2), switchSeq)
+					prefix := append([]byte{byte(defines.EOFHeader)}, AuthNativePassword+"\x00"...)
+					require.Len(t, response, len(prefix)+len(salt)+1)
+					require.Equal(t, prefix, response[:len(prefix)])
+					require.Zero(t, response[len(response)-1])
+					auth = mysqlNativePasswordResponse(password, response[len(prefix):len(response)-1])
+					writeWirePacket(t, clientConn, 3, auth)
+					wantSeq = 4
+				}
+
+				seq, response := readWirePacket(t, clientConn)
+				require.Equal(t, wantSeq, seq)
+				require.Equal(t, tc.wantStatus|extendStatus(0), wireOKPacketStatus(t, response))
+				routine := rm.getRoutineByConnID(connID)
+				require.NotNil(t, routine)
+				txnHandler := routine.getSession().GetTxnHandler()
+				autocommit := tc.wantStatus&SERVER_STATUS_AUTOCOMMIT != 0
+				require.Equal(t, autocommit, txnHandler.OptionBitsIsSet(OPTION_AUTOCOMMIT))
+				require.Equal(t, !autocommit, txnHandler.OptionBitsIsSet(OPTION_NOT_AUTOCOMMIT))
+				require.False(t, txnHandler.InActiveTxn())
+
+				writeWirePacket(t, clientConn, 0, []byte{byte(COM_PING)})
+				seq, response = readWirePacket(t, clientConn)
+				require.Equal(t, byte(1), seq)
+				require.Equal(t, tc.wantStatus|extendStatus(0), wireOKPacketStatus(t, response))
+
+				// The Proxy's checkout statement must stay outside a transaction
+				// even when this session inherited autocommit=0.
+				newID := connID + 10000
+				sql := fmt.Sprintf("/* cloud_nonuser */ SET CONNECTION ID TO %d", newID)
+				writeWirePacket(t, clientConn, 0, append([]byte{byte(COM_QUERY)}, sql...))
+				seq, response = readWirePacket(t, clientConn)
+				require.Equal(t, byte(1), seq)
+				require.Equal(t, tc.wantStatus|extendStatus(0), wireOKPacketStatus(t, response))
+				require.False(t, txnHandler.InActiveTxn())
+
+				writeWirePacket(t, clientConn, 0, []byte{byte(COM_PING)})
+				seq, response = readWirePacket(t, clientConn)
+				require.Equal(t, byte(1), seq)
+				require.Equal(t, tc.wantStatus|extendStatus(0), wireOKPacketStatus(t, response))
+				require.Equal(t, newID, routine.getSession().GetConnectionID())
+			})
+		}
 	}
 }
