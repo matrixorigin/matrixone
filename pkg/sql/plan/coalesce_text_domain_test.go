@@ -110,6 +110,18 @@ func TestCoalesceTextDomainThroughProjectColumn(t *testing.T) {
 	require.True(t, isStaticTextString(text), text.String())
 }
 
+func TestCoalesceTextDomainDistributesLeftWithBlobBranch(t *testing.T) {
+	bound := buildTextDomainPlan(t, "select left(coalesce(n_name, cast(n_comment as binary)), 1) from nation")
+	expr := rootProjection(t, bound)[0]
+	requireTextBranch(t, expr, "left")
+	require.Equal(t, int32(types.T_blob), expr.Typ.Id)
+	require.True(t, isStaticBinaryString(expr))
+
+	binaryBranch := findConsumer(expr.GetF().Args[2], "left")
+	require.NotNil(t, binaryBranch)
+	require.True(t, isStaticBinaryString(binaryBranch.GetF().Args[0]), binaryBranch.String())
+}
+
 func TestCoalesceTextDomainLeavesOtherPlansUnchanged(t *testing.T) {
 	for _, tc := range []struct {
 		name, sql string
@@ -119,7 +131,9 @@ func TestCoalesceTextDomainLeavesOtherPlansUnchanged(t *testing.T) {
 		{"non-consumer", "select hex(" + mixedCoalesce + ") from nation"},
 		{"byte-wise consumer", "select locate('a', " + mixedCoalesce + ") from nation"},
 		{"materialized derived table", "select char_length(x) from (select " + mixedCoalesce + " x from nation limit 3) d"},
+		{"materialized blob column", "select left(x, 1) from (select coalesce(n_name, cast(n_comment as binary)) x from nation limit 3) d"},
 		{"volatile argument", "select char_length(coalesce(n_name, cast(uuid() as varbinary))) from nation"},
+		{"volatile blob argument", "select left(coalesce(n_name, cast(uuid() as binary)), 1) from nation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			projection := rootProjection(t, buildTextDomainPlan(t, tc.sql))

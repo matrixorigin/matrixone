@@ -255,6 +255,29 @@ func reachColumn(expr *Expr) *Expr {
 	return nil
 }
 
+// preserveMaterializedBlobOutputs records the declaration on the producing
+// projection. Inlining that projection must not expose a mixed COALESCE to
+// consumers outside the query block.
+func (builder *QueryBuilder) preserveMaterializedBlobOutputs(node *Node, scope *BindContext) error {
+	if !builder.mixedDomainCoalesce || node.NodeType != plan.Node_PROJECT ||
+		!builder.queryBlockOwnsStringDeclaration(node, scope) {
+		return nil
+	}
+	for i, value := range node.ProjectList {
+		if value.Typ.Id != int32(types.T_blob) ||
+			(reachMixedDomainCoalesce(value) == nil && reachColumn(value) == nil) {
+			continue
+		}
+		declared, err := appendCastBeforeExpr(builder.GetContext(), value, value.Typ)
+		if err != nil {
+			return err
+		}
+		declared.Typ = value.Typ
+		node.ProjectList[i] = declared
+	}
+	return nil
+}
+
 // distributeOverCoalesce rewrites consumer(..coalesce(a1..an)..) as
 // case when a1 is not null then consumer(..a1..) ... else consumer(..an..) end.
 // A text argument replaces the COALESCE without its binary conversion, so the
@@ -273,6 +296,15 @@ func (r *textDomainRewriter) distributeOverCoalesce(consumer, target *Expr) (*Ex
 		}
 		if branch, err = r.distributeTextDomain(branch); err != nil {
 			return nil, err
+		}
+		if types.T(consumer.Typ.Id) == types.T_blob && branch.Typ.Id != consumer.Typ.Id {
+			// CASE can resolve mixed text and BLOB as VARCHAR. Use the
+			// consumer's BLOB type after it has evaluated the branch in
+			// its own domain. Keep this coercion inside the expression.
+			branch, err = appendCastBeforeExpr(r.ctx, branch, consumer.Typ)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if i == len(coalesceArgs)-1 {
 			caseArgs = append(caseArgs, branch)
