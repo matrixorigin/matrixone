@@ -92,6 +92,14 @@ rediscover a different blocker.
 
 ### Go test execution
 
+For CI reproduction, trace the job at the tested revision to the actual
+command. For `make ut`, follow the selected stage in `optools/run_ut.sh`.
+Match build tags, instrumentation (race or coverage), flags and process
+grouping relevant to the failure. For prebuilt tests, check both compile
+flags and runtime arguments. For example, `-short` or `-test.short` can
+change fixture timeouts, topology or assertions through `testing.Short()`.
+Report mismatches and limit conclusions to the mode exercised.
+
 For a claim about a specific case, match the **package and full test name**,
 including the requested subtest. `go list` and `go test -list` only discover
 candidates. Go can exit successfully when the child is missing or skipped
@@ -106,8 +114,9 @@ Use the [CGo wrapper](cgo-build-test.md) where applicable. Require a successful
 command and a terminal `pass` for the intended `Package` and `Test` in the
 same run, or equivalent named evidence. For `-count=N`, verify N passes for
 each target and no skips or failures. Preserve the test exit status when
-capturing output. Reuse qualifying package or CI output. If only a child
-result is missing, check that child before repeating a wider run.
+capturing output. Reuse qualifying package or CI results. If evidence is
+missing, narrow the run while preserving the required setup and
+[case order](testing-contract.md#test-isolation).
 
 ### Go static checks
 

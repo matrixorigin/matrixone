@@ -67,10 +67,10 @@ exclusions and run a probe when the remaining evidence cannot settle the claim.
 
 Every probe:
 
-1. **Drives the boundary the proof rule picks**: the owning one, or a public entry
-   point (for example read, prefetch, delete, close, submit, shutdown), in the mode its oracle needs (§7): `-race` for a data-race or
-   ownership oracle; normal mode for a timing, allocation or other
-   instrumentation-sensitive oracle, such as a deadline.
+1. **Exercises the owning boundary** or the public entry point when needed.
+   Match the [execution mode](../../mo-dev/references/validation-evidence.md#go-test-execution)
+   to the claim. Use `-race` for data races. Reproduce timing or allocation
+   failures with the same instrumentation as the original run.
 2. **Synchronizes at the affected transition** so the test, not the scheduler, decides
    the order: one gate per unit, at the seam the change uses, such as a storage fake
    gated per offset, a completion callback, a worker hook or an allocator callback.

@@ -145,10 +145,10 @@ When a CI check is red or silent, do not infer the cause from the check name or
 partial output. Inspect the failing step and terminal log at the exact checked
 SHA, then classify it before editing:
 
-- **Code/static/test:** reproduce the smallest affected package/test locally
-  with the same mode (race, coverage, tags, CGo, platform where possible), and
-  fix the violated contract. Run static checks before an expensive cluster or
-  end-to-end test.
+- **Code/static/test:** reproduce the smallest affected case that preserves
+  the [job's execution mode](references/validation-evidence.md#go-test-execution)
+  and any required setup. Fix the violated contract. Run static checks
+  before an expensive cluster or end-to-end test.
 - **Infrastructure:** network/API fetch failures, rate limits, unavailable
   caches, runner/toolchain setup, disk exhaustion, or a cancelled/evicted job
   do not by themselves prove a product failure. Preserve the log and classify

@@ -156,6 +156,20 @@ look slow only because it waited for another cluster. Optimize repeated setup or
 unnecessary work before increasing parallelism, and retain a coverage map for
 every merged or removed scenario.
 
+### Test isolation
+
+When cases may share state, compare the affected test alone with the
+smallest suspect sequence, starting each run clean in the same mode.
+Run cases that share globals in the same process. For external state,
+preserve the shared resource and process boundaries. Verify the actual
+order and state change. After the fix, check cleanup and replay the sequence.
+
+`-run` filters tests without ordering them. For top-level Go tests,
+`-shuffle=on` can help find a dependency. Record the seed and observed
+order. Replay with `-shuffle=<seed>` on the same test inventory and check
+the order again. For subtests or concurrent work, control the relevant
+transition directly. A seed cannot reproduce goroutine scheduling.
+
 ### UT execution evidence
 
 - Use the change map and package-scope rules in

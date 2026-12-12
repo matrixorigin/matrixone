@@ -6,8 +6,9 @@ background-work, or timing failure mode. For normal test scope, use
 
 ## Focused adaptive stress
 
-1. Select each new/changed/directly affected concurrency test individually. An
-   issue or CI failure naming `TestXxx` makes that exact test mandatory.
+1. Focus on each new, changed or directly affected concurrency test,
+   including the exact case named by CI or the issue. Check the
+   [execution mode](validation-evidence.md#go-test-execution) before stress.
 2. Measure a successful focused run with `-race -json -count=1`. Verify
    [the target result](validation-evidence.md#go-test-execution) first.
    Use the top-level test's elapsed time T for that filter so setup and
@@ -27,10 +28,11 @@ interaction creates a credible broader race; then run the owning package once.
 Use `.agents/skills/mo-dev/scripts/mo-cgo-test` for CGo-direct/transitive
 packages.
 
-Every repeated stress command names one exact test. Never repeat-stress an
-entire package/repository. Race success does not validate a timing, allocation,
-coverage, or instrumentation-sensitive oracle; run the matching mode when that
-property is the claim.
+Keep adaptive stress scoped to one test. For suspected cross-test effects,
+use the [isolation comparison](testing-contract.md#test-isolation) instead
+of increasing the repetition count. Do not repeat a whole package or
+repository. Race results alone cannot establish behavior under different
+instrumentation.
 
 Measurement-only allocation/performance tests may use `//go:build !race` only
 when race bookkeeping invalidates the measurement and a functionally equivalent
