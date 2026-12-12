@@ -352,6 +352,20 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 	})
 }
 
+// Fill the rest of the first history batch in one transaction. The two
+// observed tables still have their own commits on either side of the padding.
+func createRestoreHistoryPadding(t *testing.T, db *sql.DB, database string) {
+	t.Helper()
+	tx, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for i := 0; i < 255; i++ {
+		_, err = tx.ExecContext(t.Context(), fmt.Sprintf("create table %s.pad_%03d(k int primary key)", database, i))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+}
+
 func TestBoundedPickRestoreOriginBatchGap(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
@@ -377,9 +391,7 @@ func TestBoundedPickRestoreOriginBatchGap(t *testing.T) {
 		exec("restore database pick_batch_gap {snapshot=pick_batch_first}")
 		firstID := logicalID("src")
 		require.NotEqual(t, root, firstID)
-		for i := 0; i < 255; i++ {
-			exec(fmt.Sprintf("create table pick_batch_gap.pad_%03d(k int primary key)", i))
-		}
+		createRestoreHistoryPadding(t, db, "pick_batch_gap")
 		exec("create table pick_batch_gap.missing(k int primary key,v int)")
 		lastID := logicalID("missing")
 		require.Equal(t, [][]string{{"257", fmt.Sprint(firstID), fmt.Sprint(lastID)}}, query(
@@ -424,21 +436,23 @@ func TestBoundedPickRestoreParentBatchGap(t *testing.T) {
 		exec, query := branchClearSQL(t, db)
 
 		exec("create database pick_parent_roots")
-		exec("create database pick_parent_restore")
-		var firstID, lateID int64
-		for i := 0; i <= 256; i++ {
-			root, child := fmt.Sprintf("root_%03d", i), fmt.Sprintf("src_%03d", i)
-			exec("create table pick_parent_roots." + root + "(k int primary key,v int)")
-			if i == 0 || i == 256 {
-				exec("insert into pick_parent_roots." + root + " values(2,20)")
-				id := &firstID
-				if i == 256 {
-					id = &lateID
-				}
-				require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_parent_roots' and relname=?", root).Scan(id))
-			}
-			exec("data branch create table pick_parent_restore." + child + " from pick_parent_roots." + root)
+		createRoot := func(name string) int64 {
+			t.Helper()
+			exec("create table pick_parent_roots." + name + "(k int primary key,v int)")
+			exec("insert into pick_parent_roots." + name + " values(2,20)")
+			var id int64
+			require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_parent_roots' and relname=?", name).Scan(&id))
+			return id
 		}
+		firstID := createRoot("root_000")
+		// One database branch gives the 255 padding tables distinct real
+		// parents without 255 separate branch admissions and snapshot commits.
+		exec("create database pick_parent_pad")
+		createRestoreHistoryPadding(t, db, "pick_parent_pad")
+		exec("data branch create database pick_parent_restore from pick_parent_pad")
+		exec("data branch create table pick_parent_restore.src_000 from pick_parent_roots.root_000")
+		lateID := createRoot("root_256")
+		exec("data branch create table pick_parent_restore.src_256 from pick_parent_roots.root_256")
 		require.Equal(t, [][]string{{"257", fmt.Sprint(firstID), fmt.Sprint(lateID)}}, query(
 			"select count(distinct b.p_table_id),min(b.p_table_id),max(b.p_table_id) from mo_catalog.mo_tables t join mo_catalog.mo_branch_metadata b on t.rel_id=b.table_id where t.account_id=0 and t.reldatabase='pick_parent_restore'", 3))
 
@@ -490,6 +504,7 @@ func TestBoundedPickRestoreParentBatchGap(t *testing.T) {
 		exec("drop snapshot pick_parent_state")
 		exec("drop database pick_parent_restore")
 		exec("drop database pick_parent_roots")
+		exec("drop database pick_parent_pad")
 	})
 }
 

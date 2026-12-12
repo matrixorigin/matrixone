@@ -870,6 +870,10 @@ ENGINE_RACE_REPORT="$CASE_DIR/engine-report"
 ENGINE_RACE_REPORT_READY="$ENGINE_RACE_REPORT.ready"
 ENGINE_RACE_TEST_BINARY="$CASE_DIR/engine.test"
 function go() { command go "$@"; }
+if [[ "$EXPECTED_SHARDS" == 2 ]]; then
+    UT_RACE_COST_PROFILE="$CASE_DIR/profile"
+    printf 'github.com/matrixorigin/matrixone/pkg/vm/engine/test\tTestEngine6\t5000\n' > "$UT_RACE_COST_PROFILE"
+fi
 if [[ "${CANCEL_SIX:-0}" == 1 ]]; then
  function check_cancelled_children() {
   local status=$? pid
@@ -884,11 +888,16 @@ run_engine_race_shards example/engine "$EXPECTED_SHARDS"
 [[ -s "$ENGINE_RACE_REPORT" ]] || exit 90
 [[ -f "$ENGINE_RACE_REPORT.ready" ]] || exit 91
 [[ "$(grep -c '^engine-shard$' "$ENGINE_RACE_REPORT")" == "$EXPECTED_SHARDS" ]] || { cat "$ENGINE_RACE_REPORT"; exit 92; }
+if [[ "$EXPECTED_SHARDS" == 2 ]]; then
+    first=$(sed -n '2p' "$ENGINE_RACE_REPORT")
+    second=$(sed -n '4p' "$ENGINE_RACE_REPORT")
+    [[ -n "$first" && -n "$second" && TestEngine6 =~ $first && ! TestEngine6 =~ $second ]] || exit 96
+fi
 `
 	mock := `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
 if [[ "$1" == list ]]; then
-    printf '%s\t%s\n' "$CASE_DIR" 'example/engine'
+    printf '%s\t%s\n' "$CASE_DIR" 'github.com/matrixorigin/matrixone/pkg/vm/engine/test'
     exit 0
 fi
 if [[ "$1" == test && "$*" == *' -c '* ]]; then
@@ -905,6 +914,12 @@ if [[ "$1" == test && "$*" == *' -c '* ]]; then
 fi
 if [[ "$1" == tool ]]; then
     printf 'engine-shard\n'
+    if [[ "$EXPECTED_SHARDS" == 2 ]]; then
+        # Record the actual dispatched filters in report order.
+        for arg in "$@"; do
+            if [[ "$arg" == -test.run=* ]]; then printf '%s\n' "${arg#-test.run=}"; fi
+        done
+    fi
     if [[ "${CANCEL_SIX:-0}" == 1 ]]; then
         trap 'exit 143' TERM
         while :; do sleep 0.01; done
