@@ -157,7 +157,7 @@ func ReadCachedInt32Rows(
 	ioVec := fileservice.IOVector{FilePath: name, Entries: entries[:numCols]}
 	for i := range ioVec.Entries {
 		extent := Extent(block.Extents[i][:])
-		ioVec.Entries[i] = fileservice.IOEntry{Offset: int64(extent.Offset()), Size: int64(extent.Length())}
+		ioVec.Entries[i] = fileservice.IOEntry{Offset: int64(extent.Offset()), Size: int64(extent.Length()), ToCacheData: fileservice.CacheDataConstructor{Format: columnCacheFormat(extent.Alg())}}
 	}
 	defer ioVec.ReleaseReadResultOnError()
 	if !fileservice.TryReadMemoryCache(ctx, fs, &ioVec) {

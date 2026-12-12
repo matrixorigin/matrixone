@@ -57,6 +57,8 @@ type decodedReadKey struct {
 	policy                Policy
 	transient             bool
 	codec                 DecodeSharing
+	format                string
+	source                *cacheRead
 }
 
 type decodedRead struct {
@@ -293,6 +295,7 @@ func (r *decodedReadRegistry) acquire(key decodedReadKey, bytes int64) (lease *d
 	if bytes <= 0 || bytes > limit-r.bytes || r.count >= sharedDecodeMaxEntries {
 		return nil, false, nil
 	}
+	key.source.retain()
 	entry := &decodedRead{key: key, done: make(chan struct{}), participants: 1, bytes: bytes}
 	r.entries[key] = entry
 	r.bytes += bytes
@@ -338,6 +341,7 @@ func (lease *decodedReadLease) release() {
 	data := entry.data
 	entry.data = nil
 	r.mu.Unlock()
+	entry.key.source.release()
 	// Keep quota charged until the retained reference has actually been released.
 	if data != nil {
 		data.Release()
@@ -540,9 +544,9 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 		return nil, nil, false, nil
 	}
 	sharing := entry.DecodeSharing
-	if len(sharing.Codec) > 64 || len(vector.FilePath) > 4096 ||
+	if !cacheableFormat(entry.ToCacheData.Format) || len(sharing.Codec) > 64 || len(vector.FilePath) > 4096 ||
 		entry.Offset < 0 || entry.Size <= 0 || entry.CachedDataSize <= 0 || entry.CachedDataSize > int64(^uint(0)>>1) ||
-		entry.ToCacheData == nil || entry.WriterForRead != nil || entry.ReadCloserForRead != nil || entry.ReaderForWrite != nil ||
+		entry.ToCacheData.Decode == nil || entry.WriterForRead != nil || entry.ReadCloserForRead != nil || entry.ReaderForWrite != nil ||
 		entry.done || entry.Data != nil || entry.CachedData != nil || entry.decodeLease != nil {
 		return nil, nil, false, nil
 	}
@@ -553,7 +557,7 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	if !s.decodedReads.beginRead() {
 		return nil, nil, false, sharedDecodeClosed()
 	}
-	key := decodedReadKey{path: path.File, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
+	key := decodedReadKey{path: cleanObjectPath(path.File), offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing, format: entry.ToCacheData.Format, source: vector.sourceRead}
 	var fill *decodedFillTicket
 	fillAttempted := false
 	if coordinateFill && !sharing.InFlightOnly && (!vector.Policy.Any(SkipDiskCacheReads) && sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) ||
@@ -566,9 +570,9 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 			return nil, nil, false, err
 		}
 	}
-	original := entry.ToCacheData
+	original := entry.ToCacheData.Decode
 	var lease *decodedReadLease
-	entry.ToCacheData = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+	entry.ToCacheData.Decode = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 		if int64(len(data)) != key.size {
 			return original(ctx, reader, data, allocator)
 		}
@@ -587,7 +591,7 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	}
 	return func() {
 		entry := &vector.Entries[index]
-		entry.ToCacheData = original
+		entry.ToCacheData.Decode = original
 		if entry.CachedData != nil {
 			entry.decodeLease = lease
 		} else {

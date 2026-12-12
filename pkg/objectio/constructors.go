@@ -41,7 +41,7 @@ var eventVectorDestinationNotEmpty = logutil.Event{
 	Message: "ObjectIO destination vector must be readonly or empty",
 }
 
-type CacheConstructor = func(ctx context.Context, r io.Reader, buf []byte, allocator fileservice.CacheDataAllocator) (fscache.Data, error)
+type CacheConstructor = fileservice.CacheDataConstructor
 type CacheConstructorFactory = func(size int64, algo uint8) CacheConstructor
 
 // NewColumnReadEntry prepares a physical column read with ObjectIO's cache validator.
@@ -51,11 +51,10 @@ func NewColumnReadEntry(ext Extent) fileservice.IOEntry {
 
 func newColumnIOEntry(ext Extent, factory CacheConstructorFactory) fileservice.IOEntry {
 	return fileservice.IOEntry{
-		Offset:            int64(ext.Offset()),
-		Size:              int64(ext.Length()),
-		CachedDataSize:    int64(ext.OriginSize()),
-		ToCacheData:       factory(int64(ext.OriginSize()), ext.Alg()),
-		ValidateCacheData: validateVectorCacheData,
+		Offset:         int64(ext.Offset()),
+		Size:           int64(ext.Length()),
+		CachedDataSize: int64(ext.OriginSize()),
+		ToCacheData:    factory(int64(ext.OriginSize()), ext.Alg()),
 	}
 }
 
@@ -174,9 +173,18 @@ func vectorCacheDataBytes(data fscache.Data) (buf []byte, trusted bool) {
 
 // use this to replace all other constructors
 func constructorFactory(size int64, algo uint8) CacheConstructor {
-	return func(ctx context.Context, reader io.Reader, data []byte, allocator fileservice.CacheDataAllocator) (cacheData fscache.Data, err error) {
-		return constructCacheData(ctx, reader, data, allocator, size, algo)
+	format := "objectio/lz4"
+	if algo == compress.None {
+		// The logical bytes stay raw, but native split-column backing
+		// must still be constructed when it saves cache capacity.
+		format = fileservice.CacheOriginalData.Format
 	}
+	if algo == compress.Lz4Chunked {
+		format = "objectio/lz4-chunked"
+	}
+	return CacheConstructor{Format: format, Decode: func(ctx context.Context, reader io.Reader, data []byte, allocator fileservice.CacheDataAllocator) (fscache.Data, error) {
+		return constructCacheData(ctx, reader, data, allocator, size, algo)
+	}}
 }
 
 func constructCacheData(ctx context.Context, reader io.Reader, data []byte, allocator fileservice.CacheDataAllocator, size int64, algo uint8) (cacheData fscache.Data, err error) {
@@ -237,7 +245,7 @@ func DecompressColumnExtent(
 			"unsupported object column compression algorithm %d", ext.Alg(),
 		)
 	}
-	return constructorFactory(int64(ext.OriginSize()), ext.Alg())(ctx, nil, data, allocator)
+	return constructorFactory(int64(ext.OriginSize()), ext.Alg()).Decode(ctx, nil, data, allocator)
 }
 
 // columnCacheConstructorFactory validates V2 column data once, after
@@ -245,8 +253,19 @@ func DecompressColumnExtent(
 // then bind an isolated snapshot without repeating linear value scans. Fixed
 // vectors stay unmarked because they do not perform the per-value scan, and
 // copying their payload would make the common empty-bitmap path O(bytes).
+func columnCacheFormat(algo uint8) string {
+	if algo == compress.None {
+		return "objectio/column"
+	}
+	if algo == compress.Lz4Chunked {
+		return "objectio/column-lz4-chunked"
+	}
+	return "objectio/column-lz4"
+}
+
 func columnCacheConstructorFactory(size int64, algo uint8) CacheConstructor {
-	return func(
+	format := columnCacheFormat(algo)
+	return CacheConstructor{Format: format, Validate: validateVectorCacheData, Decode: func(
 		ctx context.Context,
 		reader io.Reader,
 		data []byte,
@@ -264,7 +283,7 @@ func columnCacheConstructorFactory(size int64, algo uint8) CacheConstructor {
 			return nil, err
 		}
 		return validated, nil
-	}
+	}}
 }
 
 func validateVectorCacheData(data fscache.Data) (fscache.Data, error) {

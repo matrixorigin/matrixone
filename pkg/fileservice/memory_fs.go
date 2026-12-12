@@ -234,47 +234,12 @@ func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) (err error) {
 			continue
 		}
 
-		if entry.Size == 0 {
-			return moerr.NewEmptyRangeNoCtx(path.File)
+		data, err := entry.sliceExtent(fsEntry.Data, 0, path.File)
+		if err != nil {
+			return err
 		}
-		if entry.Size < 0 {
-			entry.Size = int64(len(fsEntry.Data)) - entry.Offset
-		}
-		if entry.Size > int64(len(fsEntry.Data)) {
-			return moerr.NewUnexpectedEOFNoCtx(path.File)
-		}
-		data := fsEntry.Data[entry.Offset : entry.Offset+entry.Size]
-
-		setData := true
-
-		if w := vector.Entries[i].WriterForRead; w != nil {
-			setData = false
-			_, err := w.Write(data)
-			if err != nil {
-				return err
-			}
-		}
-
-		if ptr := vector.Entries[i].ReadCloserForRead; ptr != nil {
-			setData = false
-			*ptr = io.NopCloser(bytes.NewReader(data))
-		}
-
-		if setData {
-			if int64(len(entry.Data)) < entry.Size || entry.Size < 0 {
-				entry.Data = data
-				if entry.Size < 0 {
-					entry.Size = int64(len(data))
-				}
-			} else {
-				copy(entry.Data, data)
-			}
-		}
-
-		if !entry.streams() {
-			if err := entry.setCachedData(ctx, DefaultCacheDataAllocator()); err != nil {
-				return err
-			}
+		if err := entry.readFromBytes(ctx, data, DefaultCacheDataAllocator()); err != nil {
+			return err
 		}
 
 		vector.Entries[i] = entry

@@ -66,7 +66,7 @@ func TestMemCacheDecodesUnadmittedMissTransiently(t *testing.T) {
 			require.NoError(t, decodeEntryBytes(ctx, v, []byte("abc"), cache))
 			require.NoError(t, cache.Update(ctx, v, false))
 		}
-		_, cached = cache.cache.(*s3fifo.DataCache).CurrentSeq(fscache.CacheKey{Path: path, Sz: 3})
+		_, cached = cache.cache.(*s3fifo.DataCache).CurrentSeq(fscache.CacheKey{Path: path, Sz: 3, Representation: rawCacheFormat})
 		return cached
 	}
 	for _, path := range []string{"a", "b", "c"} {

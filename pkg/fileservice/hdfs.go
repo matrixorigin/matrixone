@@ -284,6 +284,11 @@ func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (r 
 
 	noteObjectSize(ctx, f.Stat().Size())
 
+	if min != nil && *min >= 0 {
+		if info := f.Stat(); !info.IsDir() && *min > info.Size() {
+			return &readCloser{r: strings.NewReader(""), closeFunc: f.Close}, nil
+		}
+	}
 	reader, err := readObjectRange(f, key, min, max)
 	if err != nil {
 		return nil, err

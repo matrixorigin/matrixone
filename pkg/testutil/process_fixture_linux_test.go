@@ -74,15 +74,11 @@ func TestProcessFixtureFileServiceLifetime(t *testing.T) {
 			t.TempDir()
 			tb := &fixtureDirectoryTB{TB: t}
 			var ownedFS fileservice.FileService
-			var descriptors map[string]string
 			t.Cleanup(func() {
 				if ownedFS == nil {
 					return
 				}
-				for fd, target := range descriptors {
-					current, err := os.Readlink(fd)
-					require.True(t, os.IsNotExist(err) || (err == nil && current != target), "fixture descriptor still open: %s", target)
-				}
+				require.Empty(t, fixtureDescriptors(t, tb.roots), "fixture cleanup must not leave open descriptors")
 				for _, root := range tb.roots {
 					_, err := os.Stat(root)
 					require.NoError(t, err, "service must close before TempDir removal")
@@ -93,8 +89,9 @@ func TestProcessFixtureFileServiceLifetime(t *testing.T) {
 			for _, service := range []string{defines.LocalFileServiceName, defines.SharedFileServiceName, defines.ETLFileServiceName} {
 				require.NoError(t, ownedFS.Write(context.Background(), fileservice.IOVector{FilePath: service + ":owned-probe", Entries: []fileservice.IOEntry{{Size: 1, Data: []byte{1}}}}))
 			}
-			descriptors = fixtureDescriptors(t, tb.roots)
-			require.Len(t, descriptors, 3)
+			// Local file-service directory handles now belong to individual
+			// operations. Each write must release them before returning.
+			require.Empty(t, fixtureDescriptors(t, tb.roots), "writes must not retain directory descriptors")
 			if replace {
 				proc.SetMPool(borrowed)
 				proc.SetFileService(replacement)

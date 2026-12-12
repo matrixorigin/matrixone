@@ -32,7 +32,7 @@ func (i *IOEntry) streams() bool {
 
 // streamsOnly reports whether the entry takes its bytes only as a ReadCloserForRead.
 func (i *IOEntry) streamsOnly() bool {
-	return i.ReadCloserForRead != nil && i.WriterForRead == nil && i.ToCacheData == nil
+	return i.ReadCloserForRead != nil && i.WriterForRead == nil && i.ToCacheData.Decode == nil
 }
 
 // ranged reports whether the entry is not done and reads a known positive size.
@@ -112,7 +112,7 @@ func (i *IOVector) ReleaseReadResultOnError() {
 func (i *IOVector) ReleaseReadBuffers() {
 	for idx := range i.Entries {
 		e := &i.Entries[idx]
-		if e.CachedData == nil || e.ToCacheData == nil || e.streams() {
+		if e.CachedData == nil || e.ToCacheData.Decode == nil || e.streams() {
 			continue
 		}
 		if e.releaseData != nil {
@@ -150,7 +150,7 @@ func (i *IOVector) readMinimalRange() (*int64, *int64) {
 			continue
 		}
 		minOffset = min(minOffset, entry.Offset)
-		if entry.Size < 0 {
+		if entry.Size < 0 || entry.readAtMost && entry.Offset > math.MaxInt64-entry.Size {
 			readToEnd = true
 		}
 		if !readToEnd {
@@ -265,4 +265,15 @@ func (i *IOVector) size() *int64 {
 		ret = max(ret, entry.Offset+entry.Size)
 	}
 	return &ret
+}
+
+func (i *IOVector) restrictAtMostRead() func() {
+	for _, e := range i.Entries {
+		if e.readAtMost {
+			policy := i.Policy
+			i.Policy |= SkipDiskCache | SkipFullFilePreloads
+			return func() { i.Policy = policy }
+		}
+	}
+	return nil
 }

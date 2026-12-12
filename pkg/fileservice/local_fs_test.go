@@ -23,11 +23,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
@@ -42,25 +44,19 @@ type localBlockingDataCache struct {
 	once          sync.Once
 }
 
-func requireDirFilesClosed(
-	t *testing.T,
-	dirFiles map[string]*os.File,
-	closeFn func(),
-) {
+// Linux exposes real open descriptors. Other platforms still exercise repeated
+// close and the recreated-directory regression below.
+func requireNoLocalDirectoryHandles(t *testing.T, root string, closeFn func()) {
 	t.Helper()
-	handles := make([]*os.File, 0, len(dirFiles))
-	for _, file := range dirFiles {
-		handles = append(handles, file)
+	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, entry := range entries {
+			name, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+			if err == nil && (name == root || strings.HasPrefix(name, root+string(os.PathSeparator))) {
+				t.Fatalf("local file service retained descriptor %s", name)
+			}
+		}
 	}
-	require.NotEmpty(t, handles)
-
 	closeFn()
-	require.Empty(t, dirFiles)
-	for _, file := range handles {
-		require.Error(t, file.Sync())
-	}
-
-	// Close must remain safe when cleanup paths are duplicated.
 	closeFn()
 }
 
@@ -80,7 +76,7 @@ func TestLocalFSCanonicalizesEmptyRoot(t *testing.T) {
 	}))
 	_, err = os.Stat(filepath.Join(root, "nested", "file"))
 	require.NoError(t, err)
-	requireDirFilesClosed(t, local.dirFiles, func() { local.Close(ctx) })
+	requireNoLocalDirectoryHandles(t, root, func() { local.Close(ctx) })
 }
 
 func TestLocalFSEmptyRootAcrossFilesystems(t *testing.T) {
@@ -131,14 +127,14 @@ func TestLocalFSEmptyRootAcrossFilesystems(t *testing.T) {
 	require.FileExists(t, filepath.Join(destDir, "stream", "page"))
 }
 
-func (c *localBlockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+func (c *localBlockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data, versions ...fscache.ReadVersion) (bool, error) {
 	c.once.Do(func() { close(c.updateStarted) })
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err()
 	case <-c.releaseUpdate:
 	}
-	return c.memoryCacheBacking.Set(ctx, key, data)
+	return c.memoryCacheBacking.Set(ctx, key, data, versions...)
 }
 
 func TestLocalFSStatFileReturnsNonNotExistError(t *testing.T) {
@@ -532,14 +528,14 @@ func TestLocalFSWithIOVectorCache(t *testing.T) {
 		Entries: []IOEntry{
 			{
 				Size: 8,
-				ToCacheData: func(ctx context.Context, r io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 					cacheData := allocator.AllocateCacheData(ctx, 8)
 					_, err := io.ReadFull(r, cacheData.Bytes())
 					if err != nil {
 						return nil, err
 					}
 					return cacheData, nil
-				},
+				}},
 			},
 		},
 	}
@@ -622,4 +618,121 @@ func TestLocalFSOpenFile(t *testing.T) {
 
 	f2, err = fs.OpenFile(ctx, "aaa2.txt")
 	assert.NotNil(t, err)
+}
+
+func TestLocalFSConcurrentCreatesPublishOnce(t *testing.T) {
+	for _, kind := range []string{"local", "etl"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, root := t.Context(), t.TempDir()
+			const path = "nested/file"
+			var fs FileService
+			var err error
+			if kind == "etl" {
+				fs, err = NewLocalETLFS("test", root)
+			} else {
+				fs, err = NewLocalFS(ctx, "test", root, CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](4096)}, nil)
+			}
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			stream, err := fs.(ReaderWriterFileService).NewWriter(ctx, "test:/nested/./file")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = stream.Close() })
+			_, err = io.WriteString(stream, "bad")
+			require.NoError(t, err)
+			read := func(policy Policy) *IOVector {
+				t.Helper()
+				v := IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+				t.Cleanup(v.Release)
+				require.NoError(t, fs.Read(ctx, &v))
+				return &v
+			}
+			// Publish and read the winner after the outer Write checks the path
+			// but before it finishes staging. The stream is also still open.
+			winner := IOVector{FilePath: path, Entries: []IOEntry{{Size: 3, Data: []byte("win")}}}
+			publish := sync.OnceFunc(func() {
+				require.NoError(t, fs.Write(ctx, winner))
+				require.Equal(t, "win", string(read(0).Entries[0].CachedData.Bytes()))
+			})
+			src := strings.NewReader("bad")
+			loser := readerFunc(func(p []byte) (int, error) {
+				publish()
+				return src.Read(p)
+			})
+			err = fs.Write(ctx, IOVector{FilePath: "test:/nested/./file", Entries: []IOEntry{{Size: 3, ReaderForWrite: loser}}})
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			err = stream.Close()
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			require.ErrorIs(t, stream.Close(), err)
+			_, err = io.WriteString(stream, "late")
+			require.Error(t, err)
+			direct, cached := read(SkipAllCache), read(0)
+			require.Equal(t, "win", string(direct.Entries[0].CachedData.Bytes()))
+			require.Equal(t, direct.Entries[0].CachedData.Bytes(), cached.Entries[0].CachedData.Bytes())
+			if kind == "local" {
+				require.True(t, cached.Entries[0].WasFromCache())
+			}
+			staged, err := filepath.Glob(filepath.Join(root, ".tmp.*"))
+			require.NoError(t, err)
+			require.Empty(t, staged)
+
+			require.NoError(t, fs.Delete(ctx, path))
+			require.NoError(t, os.Symlink("missing", filepath.Join(root, path)))
+			err = fs.Write(ctx, winner)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			require.NoError(t, fs.Delete(ctx, path))
+			require.NoError(t, os.Remove(filepath.Join(root, "nested")))
+			require.NoError(t, fs.Write(ctx, winner), "recreate a removed parent directory")
+		})
+	}
+}
+
+// Failure to sync a directory is distinct from failure to publish the file.
+// A caller can observe the committed link and retry the durability operation.
+func TestLocalFSCreateVisibleAfterDirectorySyncFailure(t *testing.T) {
+	for _, backend := range []string{"local", "etl"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx, root := t.Context(), t.TempDir()
+			var fs FileService
+			var err error
+			if backend == "local" {
+				fs, err = NewLocalFS(ctx, "test", root, DisabledCacheConfig, nil)
+			} else {
+				fs, err = NewLocalETLFS("test", root)
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			parent := filepath.Join(root, "searchable")
+			require.NoError(t, os.Mkdir(parent, 0700))
+			t.Cleanup(func() { require.NoError(t, os.Chmod(parent, 0700)) })
+			require.NoError(t, os.Chmod(parent, 0300))
+			f, err := os.Open(parent)
+			if err == nil {
+				require.NoError(t, f.Close())
+				t.Skip("test user can open a directory without read permission")
+			}
+			require.ErrorIs(t, err, os.ErrPermission)
+
+			const payload = "data"
+			err = fs.Write(ctx, IOVector{FilePath: "searchable/vector", Entries: []IOEntry{{Size: 4, Data: []byte(payload)}}})
+			require.ErrorIs(t, err, os.ErrPermission)
+
+			writer, err := fs.(ReaderWriterFileService).NewWriter(ctx, "searchable/stream")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = writer.Close() })
+			_, err = io.WriteString(writer, payload)
+			require.NoError(t, err)
+			require.ErrorIs(t, writer.Close(), os.ErrPermission)
+			for _, path := range []string{"searchable/vector", "searchable/stream"} {
+				v := IOVector{FilePath: path, Policy: SkipAllCache, Entries: []IOEntry{{Size: 4}}}
+				require.NoError(t, fs.Read(ctx, &v))
+				require.Equal(t, payload, string(v.Entries[0].Data))
+				v.Release()
+				err := fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Size: 4, Data: []byte("lost")}}})
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			}
+			require.NoError(t, os.Chmod(parent, 0700))
+			require.NoError(t, syncLocalDir(parent))
+			requireNoLocalDirectoryHandles(t, root, func() { fs.Close(ctx) })
+		})
+	}
 }

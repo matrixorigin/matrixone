@@ -79,7 +79,7 @@ func BenchmarkSelectedDecode(b *testing.B) {
 				for i := range vectors {
 					vectors[i] = IOVector{FilePath: "columns", Policy: SkipFullFilePreloads, Entries: []IOEntry{
 						{Size: 32, CachedDataSize: 32, ToCacheData: CacheOriginalData},
-						{Offset: 32, Size: int64(n), CachedDataSize: int64(len(raw)), ToCacheData: convert},
+						{Offset: 32, Size: int64(n), CachedDataSize: int64(len(raw)), ToCacheData: CacheDataConstructor{Format: "test/decoded", Decode: convert}},
 						{Offset: int64(32 + n), Size: 128, CachedDataSize: 128, ToCacheData: CacheOriginalData},
 					}}
 					if mode != "unmarked" {

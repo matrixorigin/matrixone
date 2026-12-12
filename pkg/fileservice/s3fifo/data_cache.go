@@ -119,12 +119,12 @@ func (d *DataCache) GetWithPinAdmission(_ context.Context, key fscache.CacheKey,
 }
 
 // Set caches data, retaining it; the caller keeps its own reference.
-func (d *DataCache) Set(_ context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+func (d *DataCache) Set(_ context.Context, key fscache.CacheKey, data fscache.Data, versions ...fscache.ReadVersion) (bool, error) {
 	logicalSize, size := data.Size(), data.Capacity()
 	if logicalSize < 0 || size < logicalSize {
 		panic("cache data reports an invalid logical size or backing capacity")
 	}
-	inserted, rejected := d.c.Set(key, DataValue{Data: data, LogicalSize: logicalSize}, size)
+	inserted, rejected := d.c.Set(key, DataValue{Data: data, LogicalSize: logicalSize}, size, versions...)
 	if rejected {
 		return false, fscache.ErrCacheAdmissionRejected
 	}

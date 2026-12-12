@@ -134,9 +134,8 @@ func BenchmarkMemoryFSWithMemoryCacheLowCapacity(b *testing.B) {
 	fmt.Printf("hit rate: %v / %v = %.4v\n", hit, read, float64(hit)/float64(read))
 }
 
-// A stream entry's Data, which the stream does not read into, is not converted to cached
-// data.
-func TestMemoryFSStreamEntryGetsNoCachedDataFromItsData(t *testing.T) {
+// A streamed conversion uses source bytes, not an unrelated caller buffer.
+func TestMemoryFSStreamEntryDecodesSourceNotCallerBuffer(t *testing.T) {
 	ctx := context.Background()
 	fs, err := NewMemoryFS("memory", DisabledCacheConfig, nil)
 	require.NoError(t, err)
@@ -148,6 +147,6 @@ func TestMemoryFSStreamEntryGetsNoCachedDataFromItsData(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r.Close())
 	require.Equal(t, "ABCD", string(got))
-	require.Nil(t, v.Entries[0].CachedData)
+	require.Equal(t, "ABCD", string(v.Entries[0].CachedData.Bytes()))
 	v.Release()
 }

@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -195,7 +196,11 @@ func (d *diskObjectStorage) Read(ctx context.Context, key string, min *int64, ma
 
 	reader, err := readObjectRange(f, key, min, max)
 	if err != nil {
-		return nil, err
+		info, statErr := f.Stat()
+		if min == nil || !errors.Is(err, syscall.EINVAL) || statErr != nil || !info.Mode().IsRegular() || *min <= info.Size() {
+			return nil, err
+		}
+		reader, err = strings.NewReader(""), nil
 	}
 
 	adviseOffset := int64(0)

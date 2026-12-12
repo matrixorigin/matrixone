@@ -76,7 +76,7 @@ func TestDecodeFromBytesErrors(t *testing.T) {
 		func(v *IOVector) { v.Entries = nil },
 		func(v *IOVector) { v.Caches = []IOVectorCache{nil} },
 		func(v *IOVector) { v.Entries[0].Size++ },
-		func(v *IOVector) { v.Entries[0].ToCacheData = nil },
+		func(v *IOVector) { v.Entries[0].ToCacheData = CacheDataConstructor{} },
 		func(v *IOVector) { v.Entries[0].Data = []byte("abc") },
 	} {
 		v := byteDecodeVector()
@@ -86,7 +86,7 @@ func TestDecodeFromBytesErrors(t *testing.T) {
 	require.Error(t, fs.DecodeFromBytes(t.Context(), nil, nil))
 	for _, resultErr := range []error{nil, errors.New("injected conversion error")} {
 		v := byteDecodeVector()
-		v.Entries[0].ToCacheData = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+		v.Entries[0].ToCacheData.Decode = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 			return nil, resultErr
 		}
 		require.Error(t, DecodeFromBytes(t.Context(), fs, &v, []byte("abc")))
@@ -107,7 +107,7 @@ func TestDecodeFromBytesErrors(t *testing.T) {
 	defer cancel()
 	owned := NewBytes([]byte("abc"))
 	v = byteDecodeVector()
-	v.Entries[0].ToCacheData = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+	v.Entries[0].ToCacheData.Decode = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 		cancel()
 		return owned, nil
 	}
@@ -124,9 +124,9 @@ func TestDecodeFromBytesConcurrent(t *testing.T) {
 	done := make(chan error, len(vectors))
 	for i := range vectors {
 		vectors[i] = byteDecodeVector()
-		vectors[i].Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+		vectors[i].Entries[0].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 			conversions.Add(1)
-			return CacheOriginalData(ctx, r, data, a)
+			return CacheOriginalData.Decode(ctx, r, data, a)
 		}
 		go func() { done <- DecodeFromBytes(t.Context(), fs, &vectors[i], []byte("abc")) }()
 	}
@@ -171,10 +171,10 @@ func testDecodeFromBytesClose(t *testing.T, shared bool) {
 	if !shared {
 		v.Entries[0].DecodeSharing = DecodeSharing{}
 	}
-	v.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+	v.Entries[0].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 		close(entered)
 		<-unblock
-		return CacheOriginalData(ctx, r, data, a)
+		return CacheOriginalData.Decode(ctx, r, data, a)
 	}
 	var readErr error
 	done := make(chan struct{})

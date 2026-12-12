@@ -53,8 +53,8 @@ func (f *blockTopNTestFS) Read(ctx context.Context, v *fileservice.IOVector) err
 }
 
 func (f *blockTopNTestFS) DecodeFromBytes(ctx context.Context, v *fileservice.IOVector, data []byte) error {
-	original := v.Entries[0].ToCacheData
-	v.Entries[0].ToCacheData = func(ctx context.Context, reader io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
+	original := v.Entries[0].ToCacheData.Decode
+	v.Entries[0].ToCacheData.Decode = func(ctx context.Context, reader io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
 		out, err := original(ctx, reader, data, a)
 		if out != nil && v.Entries[0].DecodeSharing.Codec != "" {
 			f.conversions++
@@ -63,7 +63,7 @@ func (f *blockTopNTestFS) DecodeFromBytes(ctx context.Context, v *fileservice.IO
 		}
 		return out, err
 	}
-	defer func() { v.Entries[0].ToCacheData = original }()
+	defer func() { v.Entries[0].ToCacheData.Decode = original }()
 	return fileservice.DecodeFromBytes(ctx, f.FileService, v, data)
 }
 

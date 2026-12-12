@@ -60,6 +60,10 @@ func NewRemoteCache(client client.QueryClient, factory KeyRouterFactory[query.Ca
 }
 
 func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
+	return r.readValues(ctx, vector, true)
+}
+
+func (r *RemoteCache) readValues(ctx context.Context, vector *IOVector, cacheOnly bool) error {
 	if vector.Policy.Any(SkipRemoteCacheReads) {
 		return nil
 	}
@@ -96,11 +100,11 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 			continue
 		}
 
-		cacheKey := fscache.CacheKey{
-			Path:   cleanObjectPath(path.File),
-			Offset: entry.Offset,
-			Sz:     entry.Size,
+		cacheKey, eligible := vector.cacheKey(path.File, i, cacheOnly)
+		if !eligible {
+			continue
 		}
+
 		target := r.keyRouter.Target(cacheKey)
 		if len(target) == 0 {
 			continue
@@ -118,7 +122,8 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 	for target, key := range targetCacheKeys {
 		req := r.client.NewRequest(query.CmdMethod_GetCacheData)
 		req.GetCacheDataRequest = &query.GetCacheDataRequest{
-			RequestCacheKey: key,
+			RequestCacheKey:     key,
+			MatchRepresentation: true,
 		}
 		requestedIndexes := make(map[int]struct{}, len(key))
 		for _, cacheKey := range key {
@@ -137,7 +142,7 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 				return
 			}
 			defer r.client.Release(resp)
-			if resp.GetCacheDataResponse != nil {
+			if resp.GetCacheDataResponse != nil && resp.GetCacheDataResponse.MatchedRepresentation {
 				seen := make(map[int]struct{}, len(requestedIndexes))
 				for _, cacheData := range resp.GetCacheDataResponse.ResponseCacheData {
 					if cacheData == nil || cacheData.Index < 0 {
@@ -164,13 +169,13 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 						}
 
 						var data fscache.Data
-						if entry.ValidateCacheData == nil {
+						if entry.ToCacheData.Validate == nil {
 							data = NewBytes(cacheData.Data)
 						} else {
 							// The RPC response is released below. Give validated cache
 							// representations independent storage before sealing them.
 							owned := entry.allocatorForDecode(r.allocator).CopyToCacheData(ctx, cacheData.Data)
-							validated, validateErr := entry.ValidateCacheData(owned)
+							validated, validateErr := entry.ToCacheData.Validate(owned)
 							if validateErr != nil || validated == nil {
 								owned.Release()
 								continue
@@ -223,7 +228,8 @@ func HandleRemoteRead(
 	first := keys[0].CacheKey
 
 	ioVec := &IOVector{
-		FilePath: first.Path,
+		FilePath:      first.Path,
+		peerCacheKeys: keys,
 	}
 	ioVec.Entries = make([]IOEntry, len(keys))
 	for i, k := range keys {
@@ -232,6 +238,10 @@ func HandleRemoteRead(
 		}
 		ioVec.Entries[i].Offset = k.CacheKey.Offset
 		ioVec.Entries[i].Size = k.CacheKey.Sz
+	}
+	if !req.GetCacheDataRequest.MatchRepresentation {
+		resp.GetCacheDataResponse = &query.GetCacheDataResponse{}
+		return nil
 	}
 	if err := fs.ReadCache(ctx, ioVec); err != nil {
 		ioVec.Release()
@@ -251,7 +261,8 @@ func HandleRemoteRead(
 	}
 
 	resp.GetCacheDataResponse = &query.GetCacheDataResponse{
-		ResponseCacheData: respData,
+		ResponseCacheData:     respData,
+		MatchedRepresentation: true,
 	}
 	resp.ReleaseFunc = func() { ioVec.Release() }
 	return nil

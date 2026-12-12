@@ -1858,9 +1858,9 @@ func TestCloseStopsFillOfSharedDecodeRead(t *testing.T) {
 				require.Equal(t, 1, active)
 				require.Equal(t, 1, opened)
 
-				entry := IOEntry{Size: 3, CachedDataSize: 3, ToCacheData: func(_ context.Context, _ io.Reader, data []byte, _ CacheDataAllocator) (fscache.Data, error) {
+				entry := IOEntry{Size: 3, CachedDataSize: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(_ context.Context, _ io.Reader, data []byte, _ CacheDataAllocator) (fscache.Data, error) {
 					return NewBytes(bytes.Clone(data)), nil
-				}}
+				}}}
 				if share {
 					entry.DecodeSharing = DecodeSharing{Codec: "review-copy"}
 				}
@@ -2254,9 +2254,9 @@ func tieredRead(t *testing.T, fs *S3FS, tier readTier, path string) ([]byte, err
 	ctx := perfcounter.WithCounterSet(context.Background(), counter)
 	entry := IOEntry{Offset: 100, Size: 10}
 	if tier.decode {
-		entry.ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
-			return CacheOriginalData(ctx, r, data, a)
-		}
+		entry.ToCacheData = CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+			return CacheOriginalData.Decode(ctx, r, data, a)
+		}}
 	}
 	vec := &IOVector{FilePath: path, Policy: tier.policy, Entries: []IOEntry{entry}}
 	err := fs.Read(ctx, vec)

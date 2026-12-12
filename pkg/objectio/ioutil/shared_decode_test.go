@@ -53,8 +53,8 @@ func (f *fusedDecodeFS) Read(ctx context.Context, v *fileservice.IOVector) error
 		require.Equal(f.t, 1, i, "the synthetic predecessor must not shift the physical target")
 		require.Len(f.t, v.Entries, 3, "filter, target and deferred column stay in one read")
 		selected = i
-		original := v.Entries[i].ToCacheData
-		v.Entries[i].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
+		original := v.Entries[i].ToCacheData.Decode
+		v.Entries[i].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
 			f.decoded++
 			return original(ctx, r, data, a)
 		}
