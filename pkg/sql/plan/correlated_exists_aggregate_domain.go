@@ -203,28 +203,34 @@ func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) in
 	}
 }
 
-// A write may copy its read-side joins, but only over the statement's
-// original table bindings. Let aggregateDomainFilters decide which WHERE
-// predicates can be copied or safely omitted, and check the actual graph
-// for locks and non-repeatable expressions.
+// Match each visible write source to its original binding. A derived
+// table owns its projection tag and hides the scans below it. The shared
+// domain check still validates the entire tree, including those scans.
 func (builder *QueryBuilder) aggregateWriteSourceSafe(root int32, ctx *BindContext) bool {
-	scans := 0
-	unsafe := builder.subtreeContains(root, func(node *plan.Node) bool {
+	bindings := 0
+	var visit func(int32) bool
+	visit = func(id int32) bool {
+		node := builder.qry.Nodes[id]
 		switch node.NodeType {
-		case plan.Node_TABLE_SCAN:
+		case plan.Node_TABLE_SCAN, plan.Node_PROJECT:
 			if len(node.BindingTags) != 1 {
-				return true
+				return false
 			}
-			scans++
+			bindings++
 			binding := ctx.bindingByTag[node.BindingTags[0]]
-			return binding == nil || binding.nodeId != node.NodeId
+			return binding != nil && binding.nodeId == id
 		case plan.Node_FILTER, plan.Node_JOIN:
-			return false
-		default:
+			for _, child := range node.Children {
+				if !visit(child) {
+					return false
+				}
+			}
 			return true
+		default:
+			return false
 		}
-	})
-	return !unsafe && scans == len(ctx.bindings)
+	}
+	return visit(root) && bindings == len(ctx.bindings)
 }
 
 // Group real matches by the complete parameter tuple and the original
@@ -382,12 +388,11 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	}
 	outerInput := builder.aggregateDomainInput(outerID, ctx)
 	isWrite := builder.legacyDMLSource || builder.qry.StmtType != plan.Query_SELECT
-	if builder.isForUpdate || isWrite &&
-		(!scalar && !quantified || !builder.aggregateWriteSourceSafe(outerInput, ctx)) {
+	if builder.isForUpdate || isWrite && !scalar && !quantified {
 		return unsupported()
 	}
 	outerTags, outerFilters, ok := builder.aggregateDomainFilters(outerInput, ctx, columns, subID, selective, errorFree, demand)
-	if !ok {
+	if !ok || isWrite && !builder.aggregateWriteSourceSafe(outerInput, ctx) {
 		return unsupported()
 	}
 	for _, col := range columns {

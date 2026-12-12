@@ -235,7 +235,18 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 					if !correlatedScalarDomainPredicateSafe(expr) {
 						return false
 					}
-				} else if !repeatableUnionExpr(expr) || !paginationExpressionSafeWithLiteralCasts(expr, true) {
+					continue
+				}
+				if !repeatableUnionExpr(expr) {
+					return false
+				}
+				// A derived source may compute a join key. Use the same
+				// integer range proof as for the outer aggregate filters.
+				if forAggregate && (node.NodeType == plan.Node_PROJECT || node.NodeType == plan.Node_JOIN) {
+					if !correlatedSetExpressionSafe(expr) {
+						return false
+					}
+				} else if !paginationExpressionSafeWithLiteralCasts(expr, true) {
 					return false
 				}
 			}

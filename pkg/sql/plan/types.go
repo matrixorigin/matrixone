@@ -534,6 +534,7 @@ type BindContext struct {
 	isDistinct                   bool
 	normalizeGroupingSetDistinct bool
 	isCorrelated                 bool
+	unpagedQuantifiedSingleton   bool
 	existenceOnly                bool
 	witnessJoin                  bool
 	hasSingleRow                 bool

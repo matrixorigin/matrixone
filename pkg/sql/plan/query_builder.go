@@ -5083,8 +5083,12 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	// Flatten aggregate argument subqueries before building the AGG node.
 	allowDemand := boundCountExpr == nil && boundOffsetExpr == nil && rankOption == nil
 	if !ctx.sampleFunc.hasSampleFunc && !ctx.bindingRecurStmt() {
+		// A positive LIMIT applies to completed groups. Aggregate arguments
+		// still consume the filtered input, subject to their CASE guards.
+		limit, literal := getLiteralUint64(boundCountExpr)
+		aggregateDemand := allowDemand || rankOption == nil && literal && limit > 0
 		for i, agg := range ctx.aggregates {
-			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, allowDemand); err != nil {
+			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, aggregateDemand); err != nil {
 				return
 			}
 		}

@@ -259,6 +259,31 @@ func (builder *QueryBuilder) scalarAggregatePlanTotal(id int32, keys []*Expr) bo
 	}
 }
 
+// An exact quantified lookup already aggregated every inner key before
+// testing membership. If a CASE guard depends on an earlier subquery,
+// preserve that evaluation only for the same direct, repeatable lookup.
+// The scalar result still restores NULL (or zero) for an absent key.
+func (builder *QueryBuilder) eagerQuantifiedLookup(id int32) bool {
+	project := builder.qry.Nodes[id]
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 || len(project.ProjectList) != 1 {
+		return false
+	}
+	agg := builder.qry.Nodes[project.Children[0]]
+	result := project.ProjectList[0].GetCol()
+	if agg.NodeType != plan.Node_AGG || len(agg.BindingTags) != 2 || len(agg.AggList) != 1 ||
+		result == nil || result.RelPos != agg.BindingTags[1] || result.ColPos != 0 ||
+		!aggregateDomainSafe(agg.AggList[0]) {
+		return false
+	}
+	for _, arg := range agg.AggList[0].GetF().Args {
+		if !correlatedSetExpressionSafe(arg) {
+			return false
+		}
+	}
+	safe, _, repeatable := builder.aggregatePullupSafety(id, plan.SubqueryRef_SCALAR, false)
+	return safe && repeatable
+}
+
 // A join above a grouped input is too late to prevent errors such as SUM
 // overflow. Keep each inner row exactly once if any demanded outer row
 // matches. The original aggregate and its empty-input semantics stay intact.

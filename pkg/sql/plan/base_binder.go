@@ -2447,12 +2447,20 @@ func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.Subqu
 		left.GetList() == nil && !hasSubquery(left) && b.builder.isSingletonAggregate(node, ctx) {
 		// A positive literal LIMIT with zero offset cannot affect this row.
 		// Remove it before scalar pagination tries to partition the input.
+		ctx.unpagedQuantifiedSingleton = node.Limit == nil && node.Offset == nil
 		node.Limit, node.Offset = nil, nil
 		if kind == plan.SubqueryRef_NOT_IN {
 			op = "<>"
 		}
+		// Bind against the result column first, just as a MARK join would.
+		// Treating a scalar subquery as a constant can narrow a wide SUM
+		// to the type of an indexed outer column before comparison.
+		comparison, err := b.builder.generateRowComparison(op, left, ctx, false)
+		if err != nil {
+			return nil, err
+		}
 		right.Typ = ctx.results[0].Typ
-		return b.builder.bindSubqueryComparison(op, left, right, ctx)
+		return replaceColRefs(comparison, ctx.rootTag(), []*Expr{right}), nil
 	}
 
 	sub.Typ = kind

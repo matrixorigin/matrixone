@@ -26,6 +26,26 @@ delete from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k);
 select k from lhs order by k;
 rollback;
 
+-- A single-row comparison uses the full result type of SUM. The
+-- missing row still contributes NULL when a second test needs it.
+begin;
+insert into rhs(k,x) values (2,2147483647);
+select k, w in (select sum(x) from rhs r where r.k=lhs.k) as wide_sum,
+    w < any (select sum(x) from rhs r where r.k=lhs.k) as less_than_sum
+from lhs order by k;
+select k, case when w in (select sum(x) from rhs r where r.k=lhs.k)
+    then w not in (select sum(x) from rhs r where r.k=lhs.k and r.x<0)
+    else false end as nested_result
+from lhs order by k;
+select sum(case when w in (select sum(x) from rhs r where r.k=lhs.k)
+    then case when w in (select avg(x) from rhs r where r.k=lhs.k) then 1 else 0 end
+    else 0 end) as nested_matches
+from lhs;
+select sum(case when w in (select sum(x) from rhs r where r.k=lhs.k having count(*)>0)
+    then 1 else 0 end) as page_matches
+from lhs limit 1;
+rollback;
+
 -- These cases can produce an empty set. NOT IN must be true even for a NULL left operand.
 select k from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k group by rhs.k) order by k;
 select k from lhs where w not in (select max(x) from rhs where rhs.k=lhs.k having count(*)>0) order by k;
@@ -62,6 +82,16 @@ update lhs l join pick p on p.k=l.k set l.flag=1
 where l.w in (select count(*) from rhs r where r.k=l.k having count(*)>0);
 select k,flag from lhs order by k;
 delete l from lhs l join pick p on p.k=l.k
+where l.w not in (select max(x) from rhs r where r.k=l.k having count(*)=0);
+select k,flag from lhs order by k;
+rollback;
+
+-- The same writes through a derived table must retain the same matches.
+begin;
+update lhs l join (select k from pick) p on p.k=l.k set l.flag=1
+where l.w in (select count(*) from rhs r where r.k=l.k having count(*)>0);
+select k,flag from lhs order by k;
+delete l from lhs l join (select k from pick) p on p.k=l.k
 where l.w not in (select max(x) from rhs r where r.k=l.k having count(*)=0);
 select k,flag from lhs order by k;
 rollback;

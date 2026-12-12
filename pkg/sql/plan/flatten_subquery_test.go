@@ -2319,13 +2319,20 @@ func TestQuantifiedCorrelatedAggregateCardinality(t *testing.T) {
 func TestLegacyWriteAggregateDomainRequiresRepeatableSource(t *testing.T) {
 	const predicate = " where o.n_regionkey in (select count(*) from tpch.region i where i.r_regionkey < o.n_nationkey)"
 	for _, tc := range []struct {
-		sql      string
-		volatile bool
+		sql    string
+		unsafe bool
 	}{
 		{"update tpch.nation o set o.n_regionkey = 1", false},
 		{"delete from tpch.nation o", false},
 		{"update tpch.nation o join tpch.region r on o.n_regionkey = r.r_regionkey set o.n_regionkey=1", false},
 		{"delete o from tpch.nation o join tpch.region r on o.n_regionkey = r.r_regionkey", false},
+		{"update tpch.nation o join (select r_regionkey from tpch.region) r on o.n_regionkey=r.r_regionkey set o.n_regionkey=1", false},
+		{"delete o from tpch.nation o join (select r_regionkey from tpch.region) r on o.n_regionkey=r.r_regionkey", false},
+		{"update tpch.nation o join (select r_regionkey+0 k from tpch.region) r on o.n_regionkey=r.k set o.n_regionkey=1", false},
+		// A derived table must pass the same repeatability check below its projection.
+		{"delete o from tpch.nation o join (select r_regionkey+9223372036854775807 k from tpch.region) r on o.n_regionkey=r.k", true},
+		{"update tpch.nation o join (select r_regionkey from tpch.region where rand()>0.5) r on o.n_regionkey=r.r_regionkey set o.n_regionkey=1", true},
+		{"delete o from tpch.nation o join (select r_regionkey from tpch.region limit 1) r on o.n_regionkey=r.r_regionkey", true},
 		// Replaying a volatile join could choose different rows for the domain.
 		{"update tpch.nation o join tpch.region r on rand()>0.5 set o.n_regionkey=1", true},
 		{"delete o from tpch.nation o join tpch.region r on rand()>0.5", true},
@@ -2341,11 +2348,34 @@ func TestLegacyWriteAggregateDomainRequiresRepeatableSource(t *testing.T) {
 			case *tree.Delete:
 				_, err = buildDelete(stmt, ctx, false)
 			}
-			if tc.volatile {
+			if tc.unsafe {
 				require.ErrorContains(t, err, "non-equality scalar aggregate shape cannot be safely decorrelated")
 			} else {
 				require.NoError(t, err)
 			}
 		})
+	}
+}
+
+func TestQuantifiedCorrelatedAggregateGuard(t *testing.T) {
+	const prefix = `select sum(case when o.n_regionkey in
+		(select sum(r.r_regionkey) from tpch.region r where r.r_regionkey = o.n_regionkey)
+		then case when o.n_regionkey `
+	const suffix = ` then 1 else 0 end else 0 end) from tpch.nation o`
+	const lookup = "(select sum(i.r_regionkey) from tpch.region i where i.r_regionkey = o.n_regionkey)"
+	for _, op := range []string{"in", "not in", "= any", "<> all"} {
+		_, err := runOneStmt(NewMockOptimizer(true), t, prefix+op+" "+lookup+suffix)
+		require.NoError(t, err, op)
+	}
+	// The original scalar, a computed result and a range do not qualify
+	// for the direct equality lookup used by quantified comparisons.
+	for _, comparison := range []string{
+		"= " + lookup,
+		"in (select sum(i.r_regionkey)+1 from tpch.region i where i.r_regionkey = o.n_regionkey)",
+		"in (select sum(i.r_regionkey) from tpch.region i where i.r_regionkey < o.n_regionkey)",
+		"in (select sum(i.r_regionkey) from tpch.region i where i.r_regionkey = o.n_regionkey limit 1)",
+	} {
+		_, err := runOneStmt(NewMockOptimizer(true), t, prefix+comparison+suffix)
+		require.Error(t, err, comparison)
 	}
 }

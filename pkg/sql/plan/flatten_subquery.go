@@ -937,6 +937,9 @@ func (builder *QueryBuilder) flattenSubquery(
 		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)
 	}
+	// Check the original grouping before pull-up appends correlation keys.
+	eagerLookup := selective && canEvaluateAllRows && subCtx.unpagedQuantifiedSingleton && !partitionedSet &&
+		pagination == nil && builder.eagerQuantifiedLookup(subID)
 	if len(preds) == 0 {
 		options := predicatePullup{
 			empty: rootLimitIsZero,
@@ -963,7 +966,9 @@ func (builder *QueryBuilder) flattenSubquery(
 	conditionalScalar := selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated
 	if scalarAggregate {
 		if conditionalScalar && !guardedPartition && !rootLimitIsZero && !builder.scalarAggregatePlanTotal(subID, joinPreds) {
-			if !canEvaluateAllRows || len(filterPreds) != 0 || !builder.guardScalarAggregateInput(nodeID, subID, ctx, joinPreds, demand) {
+			guarded := canEvaluateAllRows && len(filterPreds) == 0 &&
+				builder.guardScalarAggregateInput(nodeID, subID, ctx, joinPreds, demand)
+			if !guarded && (!eagerLookup || len(filterPreds) != 0 || len(joinPreds) == 0) {
 				return 0, nil, moerr.NewNYI(builder.GetContext(), "conditional scalar aggregate without a safe input domain")
 			}
 		} else {
