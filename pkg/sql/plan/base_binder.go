@@ -7482,8 +7482,11 @@ func bindMixedInListComparison(
 		}
 	}
 	left, right = operands[0], operands[1]
-	if makeTypeByPlan2Expr(right).IsNumeric() || types.T(right.Typ.Id) == types.T_bool {
-		// Numeric candidates compare against ENUM ordinals or SET bitmaps.
+	// Use the stored ordinal or bitmap only when the display call describes
+	// its own storage domain. Explicit conversions may have a different or
+	// nullable member definition that the comparison must preserve.
+	if (makeTypeByPlan2Expr(right).IsNumeric() || types.T(right.Typ.Id) == types.T_bool) &&
+		validMySQLSpecialDisplayCall(left.GetF()) {
 		if raw, ok := storedMySQLSpecialTypeExpr(left); ok {
 			left = raw
 		}

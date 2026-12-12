@@ -210,4 +210,17 @@ execute mixed_set_in_stmt using @mixed_set_num,@mixed_set_text;
 execute mixed_set_not_in_stmt using @mixed_set_num,@mixed_set_text;
 deallocate prepare mixed_set_in_stmt;
 deallocate prepare mixed_set_not_in_stmt;
+
+-- Boolean candidates use the bitmap; both predicate forms preserve SQL NULL.
+select id, cast(s in (true,'Red,green') as signed) as matched, cast(s not in ('Red,green',true) as signed) as missed from set_candidate order by id;
+
+-- Explicit display conversions keep their own member definition and NULL inputs.
+create table explicit_set_display (id int primary key, members varchar(20), bitmap bigint unsigned);
+insert into explicit_set_display values (1,null,1),(2,'7',1),(3,'1',1),(4,'x',1),(5,'1',null);
+select id, cast(cast_index_to_set_value(members,bitmap) in (1,'x') as signed) as matched, cast(cast_index_to_set_value(members,bitmap) not in ('x',1) as signed) as missed from explicit_set_display order by id;
+select id, cast(cast_index_to_set_value(members,bitmap) in ('x',true) as signed) as matched, cast(cast_index_to_set_value(members,bitmap) not in (true,'x') as signed) as missed from explicit_set_display order by id;
+prepare explicit_set_display_stmt from 'select id, cast(cast_index_to_set_value(members,bitmap) in (?,?) as signed) as matched, cast(cast_index_to_set_value(members,bitmap) not in (?,?) as signed) as missed from explicit_set_display order by id';
+set @explicit_set_label='x';
+execute explicit_set_display_stmt using @mixed_set_num,@explicit_set_label,@explicit_set_label,@mixed_set_num;
+deallocate prepare explicit_set_display_stmt;
 drop database mixed_set_in;
