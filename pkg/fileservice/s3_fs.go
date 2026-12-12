@@ -2215,8 +2215,15 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	}
 	started := make(chan admittedDownload, 1)
 	setDone := make(chan error, 1)
+	filePath := vector.FilePath
+	layout := s.prefetchedSize(file, firstNeeded(vector))
+	target := s.fillTarget(vector.Policy, filePath)
 	go func() {
-		err := s.diskCache.fillFileTo(fillCtx, vector.FilePath, func(ctx context.Context) (io.ReadCloser, error) {
+		// The worker owns its context and file lifetime even when the caller
+		// stops waiting for an uninterruptible local writeback.
+		defer stopOnClose()
+		defer cancelFill()
+		err := s.diskCache.fillFileTo(fillCtx, filePath, func(ctx context.Context) (io.ReadCloser, error) {
 			// The reader holds the download's file before any byte is fetched, so the
 			// bytes stay readable whatever the download does next.
 			var admitted admittedDownload
@@ -2231,19 +2238,23 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 			}
 			started <- admitted
 			return &src, nil
-		}, true, storageFill, s.prefetchedSize(file, firstNeeded(vector)), s.fillTarget(vector.Policy, vector.FilePath), nil)
+		}, true, storageFill, layout, target, nil)
 		setDone <- err
 	}()
 	var setErr error
 	setFinished := false
-	waitSet := func(wait *ReadWaitTracker) error {
+	waitSet := func(ctx context.Context, wait *ReadWaitTracker) error {
 		if !setFinished {
 			start := wait.Start()
-			setErr, setFinished = <-setDone, true
+			select {
+			case setErr = <-setDone:
+				setFinished = true
+			case <-ctx.Done():
+				cancelFill()
+				setErr = ctx.Err()
+			}
 			wait.Stop(start)
 		}
-		stopOnClose()
-		cancelFill()
 		return setErr
 	}
 
@@ -2266,7 +2277,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		return sourceStopped(err) && ctx.Err() == nil
 	}
 	if admitted.download == nil {
-		if err := waitSet(wait); err != nil {
+		if err := waitSet(ctx, wait); err != nil {
 			if stopped(err) {
 				return false, nil
 			}
@@ -2286,23 +2297,25 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	captured, captureErr := read.capture(ctx, download, admitted.file, file)
 	if err := ctx.Err(); err != nil {
 		cancelFill()
-		_ = waitSet(wait)
 		return true, err
 	}
 	if captureErr != nil {
 		// The bytes are read elsewhere once the download ends.
-		_ = waitSet(wait)
+		_ = waitSet(ctx, wait)
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
 		return false, nil
 	}
 	if captured && s.server.takeFill(0) {
 		stopCancelFill()
 		go func() {
-			_ = waitSet(nil)
+			_ = waitSet(context.Background(), nil)
 			s.diskCache.endFill()
 		}()
 		return true, read.fillVector(ctx, s, file)
 	}
-	if err := waitSet(wait); err != nil && !captured {
+	if err := waitSet(ctx, wait); err != nil && !captured {
 		if stopped(err) || ctx.Err() == nil && read.failedOutside(download) {
 			return false, nil
 		}
