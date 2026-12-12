@@ -33,12 +33,15 @@ import (
 // action owner from storage, network and cluster background work. Include
 // Prepare/Call/Reset so per-statement admission and cleanup remain measured.
 func BenchmarkODKUBulkActions(b *testing.B) {
-	for _, noop := range []bool{true, false} {
-		name, width := "noop_8192", 5
-		if !noop {
-			name, width = "varlen512_insert_8192", 512
-		}
-		b.Run(name, func(b *testing.B) {
+	for _, tc := range []struct {
+		name                           string
+		width, rows, existing, changed int
+	}{
+		{"noop_8192", 5, 8192, 8192, 0},
+		{"varlen512_insert_8192", 512, 8192, 0, 0},
+		{"mixed_2", 5, 2, 1, 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithMPool(b, "", mp)
 			arg, child := &PreInsertUnique{}, colexec.NewMockOperator()
@@ -96,21 +99,25 @@ func BenchmarkODKUBulkActions(b *testing.B) {
 				}
 				input.Vecs[i] = vector.NewVec(types.New(typ, 0, 0))
 			}
-			payload := []byte(strings.Repeat("x", width))
-			for row := int64(1); row <= 8192; row++ {
+			payload := []byte(strings.Repeat("x", tc.width))
+			for row := int64(1); row <= int64(tc.rows); row++ {
+				missing := int(row) > tc.existing
 				values := []int64{1000000 + row, row * 10, row * 100, 1, 0, row, 0, row, row, row, row * 10, row * 100, 1}
+				if int(row) <= tc.changed {
+					values[3]++
+				}
 				for i, n := range values {
 					if i != 4 {
-						require.NoError(b, vector.AppendFixed(input.Vecs[i], n, i == 6 || (i >= 7 && !noop), mp))
+						require.NoError(b, vector.AppendFixed(input.Vecs[i], n, i == 6 || (i >= 7 && missing), mp))
 					}
 				}
 				require.NoError(b, vector.AppendBytes(input.Vecs[4], payload, false, mp))
-				require.NoError(b, vector.AppendBytes(input.Vecs[13], payload, !noop, mp))
+				require.NoError(b, vector.AppendBytes(input.Vecs[13], payload, missing, mp))
 				var id types.Rowid
 				binary.LittleEndian.PutUint64(id[:], uint64(row))
-				require.NoError(b, vector.AppendFixed(input.Vecs[14], id, !noop, mp))
+				require.NoError(b, vector.AppendFixed(input.Vecs[14], id, missing, mp))
 			}
-			input.SetRowCount(8192)
+			input.SetRowCount(tc.rows)
 			var affected uint64
 			arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
 			b.ReportAllocs()
@@ -126,12 +133,9 @@ func BenchmarkODKUBulkActions(b *testing.B) {
 					}
 					output += out.Batch.RowCount()
 				}
-				want := 8192
-				if noop {
-					want = 0
-				}
-				require.Equal(b, want, output)
-				require.Equal(b, uint64(want), affected)
+				inserts := tc.rows - tc.existing
+				require.Equal(b, inserts+tc.changed, output)
+				require.Equal(b, uint64(inserts+2*tc.changed), affected)
 				arg.Reset(proc, false, nil)
 				child.ResetBatchs()
 				child.Free(proc, false, nil)
