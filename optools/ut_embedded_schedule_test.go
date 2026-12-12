@@ -1126,7 +1126,11 @@ grep -q 'UT runner hard timeout' "$UT_REPORT" || exit 92
 func TestEmbeddedPrebuiltOuterCancellationKillsResistantGroup(t *testing.T) {
 	t.Parallel()
 	for _, parallel := range []string{"1", "2"} {
-		for _, drain := range []string{"complete", "failed", "helper-killed"} {
+		drains := []string{"complete", "failed", "helper-killed"}
+		if parallel == "2" {
+			drains = append(drains, "failed-retention-term")
+		}
+		for _, drain := range drains {
 			t.Run("parallel="+parallel+"/drain="+drain, func(t *testing.T) {
 				script := embeddedSetup + `
 scope=$'example/a\nexample/b'
@@ -1165,7 +1169,28 @@ run_embedded_tests "$scope" 2
 				if drain != "complete" {
 					mode = "execute-cancel"
 				}
-				out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, nil,
+				var transform func(string) string
+				if drain == "failed-retention-term" {
+					transform = func(text string) string {
+						const marker = "function retain_prebuilt_race_failure(){\n"
+						if !strings.Contains(text, marker) {
+							t.Fatal("missing pre-drain retention hook")
+						}
+						return strings.Replace(text, marker, marker+`
+        if [[ "${3:-complete}" == live-potentially-partial ]]; then
+            local retention_term_trap retention_owner
+            retention_term_trap=$(trap -p TERM)
+            [[ "$retention_term_trap" == "trap -- '' SIGTERM" ]] || {
+                printf 'pre-drain retention has a live TERM handler: %s\n' "$retention_term_trap" >&2
+                exit 96
+            }
+            fixture_self_pid retention_owner
+            kill -TERM "$retention_owner"
+        fi
+`, 1)
+					}
+				}
+				out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, transform,
 					"MODE="+mode, "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=",
 					"UT_EMBEDDED_PACKAGE_PARALLEL="+parallel, "DRAIN="+drain)
 				want := 143

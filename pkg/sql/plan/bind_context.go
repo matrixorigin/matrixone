@@ -197,6 +197,19 @@ func newCTEDeclarationContext(builder *QueryBuilder, ctx *BindContext) *BindCont
 	return declarationCtx
 }
 
+// parentQuery follows correlation ancestry. Declaration-only WITH frames have
+// no binder: they participate in lexical lookup, but add no query depth.
+func (bc *BindContext) parentQuery() *BindContext {
+	if bc == nil {
+		return nil
+	}
+	parent := bc.parent
+	for parent != nil && parent.binder == nil {
+		parent = parent.parent
+	}
+	return parent
+}
+
 func (bc *BindContext) rootTag() int32 {
 	if bc.bindingRecurCte() && bc.sinkTag > 0 {
 		return bc.sinkTag
