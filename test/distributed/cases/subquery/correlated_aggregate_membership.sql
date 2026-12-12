@@ -64,7 +64,25 @@ select k, w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k) as plain_r
     w in (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1) as sorted_result,
     w = any (select distinct coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1 limit 1) as page_result
 from lhs order by k;
+-- A scalar sort key adds a join above the aggregate. The empty group
+-- still supplies one value to IN and one NULL to NOT IN.
+select k,
+    w in (select coalesce(max(x),0) from rhs r where r.k=lhs.k order by (select count(*) from rhs s)) as nested_key,
+    w not in (select max(x) from rhs r where r.k=lhs.k order by (select count(*) from rhs s)) as negated,
+    (w,w) in (select count(*),coalesce(max(x),0) from rhs r where r.k=lhs.k) as tuple_result
+from lhs order by k;
+begin;
+update lhs set flag=1 where w in
+    (select coalesce(max(x),0) from rhs r where r.k=lhs.k order by (select count(*) from rhs s));
+delete from lhs where w not in
+    (select max(x) from rhs r where r.k=lhs.k order by (select count(*) from rhs s));
+select k,flag from lhs order by k;
+rollback;
+
 insert into rhs(k,x) values (2,1),(3,null);
+-- A non-scalar result in the sort key must still raise the cardinality error.
+select k from lhs where w in
+    (select max(x) from rhs r where r.k=lhs.k order by (select s.x from rhs s));
 select k, w not in (select count(*)+1 from rhs where rhs.k=lhs.k order by count(*)) as hidden_key,
     w <> all (select coalesce(max(x),0) from rhs where rhs.k=lhs.k order by 1) as different
 from lhs order by k;

@@ -26,16 +26,18 @@ import (
 // HAVING must observe the implicit empty group unless it can be handled
 // by the scalar projection after the join.
 func (builder *QueryBuilder) aggregateNeedsDomain(id int32, kind plan.SubqueryRef_Type, selective bool) bool {
-	having, sorted := false, false
+	having, sortOrJoin := false, false
 	agg := builder.qry.Nodes[id]
 	for agg.NodeType != plan.Node_AGG {
-		// A window is not a transparent aggregate wrapper. Its partition
-		// must also include the parameters that define the aggregate input.
-		if agg.NodeType == plan.Node_WINDOW || len(agg.Children) != 1 {
+		// A window needs its own parameter partition. Projection subqueries
+		// (including hidden ORDER BY keys) attach to the right of a JOIN,
+		// so the aggregate for this query stays on the left.
+		join := agg.NodeType == plan.Node_JOIN && len(agg.Children) == 2
+		if agg.NodeType == plan.Node_WINDOW || !join && len(agg.Children) != 1 {
 			return false
 		}
 		having = having || len(agg.FilterList) > 0
-		sorted = sorted || agg.NodeType == plan.Node_SORT
+		sortOrJoin = sortOrJoin || join || agg.NodeType == plan.Node_SORT
 		agg = builder.qry.Nodes[agg.Children[0]]
 	}
 	if len(agg.Children) != 1 {
@@ -64,10 +66,10 @@ func (builder *QueryBuilder) aggregateNeedsDomain(id int32, kind plan.SubqueryRe
 		}
 		return false
 	})
-	// A retained sort separates the scalar projection from its aggregate.
-	// Complete missing groups before evaluating that projection.
-	sortedScalar := sorted && kind == plan.SubqueryRef_SCALAR && len(agg.GroupBy) == 0
-	return multiple || correlated && (having || fallible || sortedScalar)
+	// Only a direct scalar projection restores an implicit empty group
+	// after pull-up. A MARK join would compare against an empty set.
+	complete := len(agg.GroupBy) == 0 && (kind != plan.SubqueryRef_SCALAR || sortOrJoin)
+	return multiple || correlated && (having || fallible || complete)
 }
 
 // An implicit aggregate produces exactly one row before HAVING. With

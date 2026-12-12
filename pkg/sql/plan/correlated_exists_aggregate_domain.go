@@ -235,10 +235,11 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	errorFree := true
 	agg := builder.qry.Nodes[subID]
 	for agg.NodeType != plan.Node_AGG {
-		if len(agg.Children) != 1 || !existsAggregateWrapperSafe(agg) {
+		safe, total := builder.aggregateDomainWrapperSafety(agg)
+		if !safe {
 			return unsupported()
 		}
-		errorFree = errorFree && existsAggregateWrapperErrorFree(agg)
+		errorFree = errorFree && total
 		if agg.Limit != nil || agg.Offset != nil {
 			if page != nil || agg.NodeType == plan.Node_FILTER {
 				return unsupported()
@@ -552,27 +553,54 @@ func existsAggregateWrapperSafeExceptFilters(node *plan.Node) bool {
 		len(node.LockTargets) == 0 && len(node.WinSpecList) == 0
 }
 
-func existsAggregateWrapperSafe(node *plan.Node) bool {
+// A wrapper must be safe to replay per parameter tuple. Only a total
+// wrapper can also run on tuples that the outer query might skip.
+func (builder *QueryBuilder) aggregateDomainWrapperSafety(node *plan.Node) (safe, total bool) {
 	if !existsAggregateWrapperSafeExceptFilters(node) {
-		return false
+		return false, false
+	}
+	if node.NodeType == plan.Node_JOIN {
+		// A flattened scalar adds one independent right input. Keep that
+		// subtree and its tags intact while rebuilding the left child.
+		if len(node.Children) != 2 || node.IsRightJoin || len(node.BindingTags) != 0 ||
+			len(node.FilterList) != 0 || len(node.ProjectList) != 0 || len(node.OrderBy) != 0 ||
+			node.Limit != nil || node.Offset != nil {
+			return false, false
+		}
+		right := node.Children[1]
+		ctx := builder.ctxByNode[right]
+		if ctx == nil || ctx.isCorrelated || builder.subtreeContains(right, existsAggregateNodeHasCorrelation) {
+			return false, false
+		}
+		if node.JoinType == plan.Node_SINGLE {
+			// Multiple rows must still raise a cardinality error on demand.
+			return true, false
+		}
+		if node.JoinType != plan.Node_LEFT || !ctx.hasSingleRow {
+			return false, false
+		}
+		return true, builder.scalarAggregatePlanTotal(right, nil)
+	}
+
+	if len(node.Children) != 1 {
+		return false, false
 	}
 	switch node.NodeType {
 	case plan.Node_FILTER, plan.Node_SORT, plan.Node_DISTINCT:
 		if len(node.BindingTags) != 0 {
-			return false
+			return false, false
 		}
 	case plan.Node_PROJECT:
 		if len(node.BindingTags) != 1 {
-			return false
+			return false, false
 		}
 	default:
-		return false
+		return false, false
 	}
-	// The tuple domain can evaluate erroring wrappers on demand. A volatile
-	// expression cannot share a result between equal outer tuples.
-	return existsAggregateWrapperExpressionsSafe(node, func(expr *plan.Expr) bool {
+	safe = existsAggregateWrapperExpressionsSafe(node, func(expr *plan.Expr) bool {
 		return correlatedScalarDomainRepeatableExpr(expr) && !hasCorrCol(expr)
 	})
+	return safe, safe && existsAggregateWrapperErrorFree(node)
 }
 
 func existsAggregateWrapperErrorFree(node *plan.Node) bool {
