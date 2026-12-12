@@ -126,6 +126,9 @@ func BenchmarkCopyIntoBatchesPartialInputs(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
+				if err := batches.FinishCopies(); err != nil {
+					b.Fatal(err)
+				}
 				batches.Clean(proc.Mp())
 			}
 		})
@@ -380,14 +383,13 @@ func TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy(t *testing.T) {
 					got, gotErr := run(false, from, limit)
 					if wantErr == nil {
 						require.NoError(t, gotErr, "limit %d from input %d", limit, from)
-						requireKeyValueRows(t, &got.batches, inputs)
-						if got.batches.reserved.bat == nil {
-							require.LessOrEqual(t, got.controller.used.Load(), want.controller.used.Load(),
-								"nothing unused is held after the withdrawal")
-						}
 						if got.batches.noSpeculation && got.batches.reserved.bat == nil {
 							withdrawn++
 						}
+						require.NoError(t, got.batches.FinishCopies(), "limit %d from input %d", limit, from)
+						require.LessOrEqual(t, got.controller.used.Load(), want.controller.used.Load(),
+							"nothing unused is held after the last input")
+						requireKeyValueRows(t, &got.batches, inputs)
 					} else {
 						require.True(t, mpool.IsRetryableAllocationCapacity(wantErr))
 						if gotErr != nil {
@@ -403,10 +405,11 @@ func TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy(t *testing.T) {
 	}
 }
 
-// TestWithdrawReservationWithoutHeadroom fills the account with a reserved
-// tail of many rows. The withdrawal must work although not one more byte can
-// be charged, and leave the buffers sized as without speculation.
-func TestWithdrawReservationWithoutHeadroom(t *testing.T) {
+// TestWithdrawReservationOnFullAccount fills the account with a reserved tail
+// of many rows. The withdrawal must work although not one more byte can be
+// charged, record no more live memory than was charged, and leave the buffers
+// sized as without speculation.
+func TestWithdrawReservationOnFullAccount(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
 	full := newKeyValueInput(t, proc.Mp(), 0, DefaultBatchSize, 8)
@@ -424,8 +427,16 @@ func TestWithdrawReservationWithoutHeadroom(t *testing.T) {
 	require.Greater(t, reserved.controller.used.Load(), rows.controller.used.Load())
 
 	peak := reserved.controller.peak.Load()
-	reserved.controller.limit.Store(reserved.controller.used.Load())
+	charged := reserved.controller.used.Load()
+	reserved.controller.limit.Store(charged)
+	before := reserved.registry.CommittedCapacity()
+	others := uint64(proc.Mp().CurrNB()) - before
+	epoch := proc.Mp().StartResourcePeakEpoch()
 	require.NoError(t, reserved.batches.withdrawReservation())
+	live, ok := proc.Mp().EndResourcePeakEpoch(epoch)
+	require.True(t, ok)
+	require.Greater(t, live-others, before, "a shrink counts both copies")
+	require.LessOrEqual(t, live-others, charged)
 	require.Equal(t, rows.controller.used.Load(), reserved.controller.used.Load())
 	require.Equal(t, peak, reserved.controller.peak.Load(), "nothing more was charged")
 	for i, vec := range reserved.batches.Buf[1].Vecs {
@@ -454,6 +465,58 @@ func TestWithdrawReservationAfterSpill(t *testing.T) {
 	require.Equal(t, DefaultBatchSize, tail.Vecs[0].Capacity())
 	require.Nil(t, c.batches.reserved.bat)
 	tail.Clean(c.batches.Pool())
+	c.close(t, proc.Mp())
+}
+
+// TestHeadroomFollowsReservation checks that headroom is charged exactly while
+// a batch holds a reservation, and that every way to drop the batches returns
+// it.
+func TestHeadroomFollowsReservation(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	// The widest column of a key-value batch is the varchar one.
+	headroom := uint64(DefaultBatchSize * types.T_varchar.ToType().TypeSize())
+	newCopy := func(rows ...int) *accountedCopy {
+		c := newAccountedCopy(t, proc.Mp(), false)
+		for _, rows := range rows {
+			in := newKeyValueInput(t, proc.Mp(), 0, rows, 8)
+			require.NoError(t, c.batches.CopyIntoBatchesWithAllocation(in, proc, c.selection))
+			in.Clean(proc.Mp())
+		}
+		return c
+	}
+	unbacked := func(c *accountedCopy) uint64 {
+		return c.account.Snapshot().Used - c.registry.CommittedCapacity()
+	}
+	for _, tc := range []struct {
+		rows []int
+		want uint64
+	}{
+		{rows: []int{DefaultBatchSize}},
+		{rows: []int{100, 100}},
+		{rows: []int{DefaultBatchSize, 100}, want: headroom},
+		{rows: []int{DefaultBatchSize, 100, DefaultBatchSize}, want: headroom},
+		{rows: []int{DefaultBatchSize, 100, DefaultBatchSize - 100}},
+		{rows: []int{DefaultBatchSize, 100, DefaultBatchSize - 1}, want: headroom},
+	} {
+		c := newCopy(tc.rows...)
+		require.Equal(t, tc.want, unbacked(c), "rows %v", tc.rows)
+		c.close(t, proc.Mp())
+	}
+
+	c := newCopy(DefaultBatchSize, 100)
+	require.NoError(t, c.batches.FinishCopies())
+	require.Zero(t, unbacked(c))
+	require.NoError(t, c.batches.FinishCopies())
+	c.close(t, proc.Mp())
+
+	c = newCopy(DefaultBatchSize, 100)
+	kept, pool := c.batches.Buf, c.batches.Pool()
+	c.batches.Reset()
+	require.Zero(t, unbacked(c))
+	for _, bat := range kept {
+		bat.Clean(pool)
+	}
 	c.close(t, proc.Mp())
 }
 

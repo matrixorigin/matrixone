@@ -6541,18 +6541,18 @@ func (v *Vector) alloc(mp *mpool.MPool, size int) ([]byte, error) {
 }
 
 // ShrinkData cuts the fixed-width buffer of a flat vector down to size bytes
-// and returns the rest to mp, the vector's own pool. It needs no free capacity
-// in mp (see MPool.Shrink). size is raised to what the vector's rows take. The
-// area and the null bitmap are not changed, and neither is a vector of another
-// class. On error the vector is unchanged.
-func (v *Vector) ShrinkData(size int, mp *mpool.MPool) error {
+// and returns the rest to mp, the vector's own pool. headroom covers the copy
+// this may need (see MPool.Shrink). size is raised to what the vector's rows
+// take. The area and the null bitmap are not changed, and neither is a vector
+// of another class. On error the vector is unchanged.
+func (v *Vector) ShrinkData(size int, mp *mpool.MPool, headroom *mpool.Headroom) error {
 	if err := v.checkPool(mp); err != nil {
 		return err
 	}
 	if v.class != FLAT {
 		return nil
 	}
-	data, err := v.mp.Shrink(v.data, max(size, v.length*v.typ.TypeSize()))
+	data, err := v.mp.Shrink(v.data, max(size, v.length*v.typ.TypeSize()), headroom)
 	if err != nil {
 		return err
 	}

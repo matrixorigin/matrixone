@@ -1597,16 +1597,67 @@ func (mp *MPool) Grow(old []byte, sz int, offHeap bool) ([]byte, error) {
 	return mp.reAllocWithDetailK(detailk, old, int64(sz), offHeap, true)
 }
 
+// Headroom is capacity charged to a pool, and to the account of a view, with no
+// memory behind it. It admits ahead of time the second copy that Shrink may
+// need, so that a shrink works later, when the pool or the account is full.
+// The zero value holds nothing. It is not safe for concurrent use.
+type Headroom struct {
+	mp          *MPool
+	size        int64
+	reservation *CapacityReservation
+}
+
+// ReserveHeadroom charges size bytes, as an allocation of that size through mp
+// would be charged. The caller must Release the result. An admission view has
+// no charge that Shrink could split, so it has no headroom either.
+func (mp *MPool) ReserveHeadroom(size int) (Headroom, error) {
+	if mp == nil || size <= 0 || mp.IsAdmissionView() {
+		return Headroom{}, ErrAllocationAccountInvalid
+	}
+	h := Headroom{mp: mp, size: int64(size)}
+	if mp.view != nil {
+		r := mp.view.request
+		var err error
+		h.reservation, err = r.account.ReserveCapacityWithClass(uint64(size), r.capacityClass, r.owner, r.site)
+		if err != nil {
+			return Headroom{}, allocationAccountSiteError(r, err)
+		}
+	}
+	if err := mp.reserveOffHeapCapacity(h.size, false); err != nil {
+		h.reservation.Abort()
+		return Headroom{}, err
+	}
+	return h, nil
+}
+
+// Release returns the capacity. It may be called again.
+func (h *Headroom) Release() {
+	if h.mp != nil {
+		h.mp.releaseOffHeapCapacity(h.size)
+		h.reservation.Abort()
+	}
+	*h = Headroom{}
+}
+
+// admits reports whether h covers a second copy of size bytes of an allocation
+// of mp with this lease.
+func (h *Headroom) admits(mp *MPool, size int64, hdr memHdr, lease *allocationLease) bool {
+	if h == nil || h.mp == nil || h.mp.poolCore != mp.poolCore || size > h.size {
+		return false
+	}
+	return !hdr.isAccounted() || h.reservation != nil && h.reservation.account == lease.account()
+}
+
 // Shrink cuts an off-heap allocation of mp down to its first size bytes and
-// returns the rest to mp and to the account it was charged to. It asks for no
-// capacity, so it also works when the pool or the account is full: the charge
-// only falls. C realloc may move the block, and then holds both copies, the
-// smaller one uncharged, until it has copied size bytes.
+// returns the rest to mp and to the account it was charged to. C realloc may
+// move the block and then holds both copies for a while. headroom must cover
+// the second one, so the live memory never exceeds what is charged. Shrink
+// asks for nothing more, and headroom stays charged, for the next Shrink.
 //
 // bs must be the whole allocation. On error it is unchanged. An allocation
 // whose charge cannot be split (admitted), or that is not off-heap, is
 // returned as it is.
-func (mp *MPool) Shrink(bs []byte, size int) ([]byte, error) {
+func (mp *MPool) Shrink(bs []byte, size int, headroom *Headroom) ([]byte, error) {
 	if size < 0 {
 		return nil, moerr.NewInternalErrorNoCtxf("mpool shrink to negative size %d", size)
 	}
@@ -1628,6 +1679,9 @@ func (mp *MPool) Shrink(bs []byte, size int) ([]byte, error) {
 		return bs, nil
 	}
 	oldSize, newSize := int64(hdr.allocSz), int64(size)
+	if !headroom.admits(mp, newSize, hdr, &lease) {
+		return nil, moerr.NewInternalErrorNoCtxf("mpool shrink to %d bytes without headroom", size)
+	}
 
 	// Retire address-keyed state before realloc can release the address to
 	// another allocator thread. Failure leaves old live and restores its state.
@@ -1658,15 +1712,16 @@ func (mp *MPool) Shrink(bs []byte, size int) ([]byte, error) {
 	newPtr := unsafe.Pointer(&shrunk[0])
 	record(newPtr, newSize)
 
-	// Free before alloc, so that no counter shows a peak.
+	// Alloc before free: both copies may have been live, and headroom admits
+	// the peak that this records.
+	mp.recordOffHeapAlloc(newSize)
+	mp.recordResourcePeak(mp.resource.recordAlloc(newSize))
 	mp.stats.RecordFree(mp.tag, oldSize)
 	globalStats.RecordFree("global", oldSize)
 	mp.resource.recordFree(oldSize)
-	mp.recordOffHeapAlloc(newSize)
-	mp.resource.recordAlloc(newSize)
 	if details := mp.details.Load(); details != nil {
-		details.recordFree(detailk, oldSize)
 		details.recordAlloc(detailk, newSize)
+		details.recordFree(detailk, oldSize)
 	}
 	freed := oldSize - newSize
 	mp.releaseOffHeapCapacity(freed)

@@ -196,10 +196,13 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 		}
 		if input.Batch == nil {
 			hashBuild.completeLocalDomain(false)
+			builder := &hashBuild.ctr.hashmapBuilder
+			if err := builder.Batches.FinishCopies(); err != nil {
+				return false, err
+			}
 			if !hashBuild.NeedHashMap {
 				return true, nil
 			}
-			builder := &hashBuild.ctr.hashmapBuilder
 			defer builder.FreeTemporaryVectors(proc)
 			defer builder.FreeExecutors()
 			err := builder.BuildHashmap(hashBuild.HashOnPK, hashBuild.NeedAllocateSels, false, proc)
@@ -433,6 +436,9 @@ func (hashBuild *HashBuild) build(
 		// Removing it before draining turns its still-live retained batches into
 		// fixed usage for every remaining participant until each physical free.
 		ctr.releaseMemoryGrowthParticipant()
+		if err := ctr.hashmapBuilder.Batches.FinishCopies(); err != nil {
+			return err
+		}
 		// Drain retained copies oldest-first.  Each successful partition is
 		// followed immediately by reservation and mpool release, so the source
 		// batch and one partition scratch are the only simultaneous peaks.
@@ -578,6 +584,9 @@ func (hashBuild *HashBuild) build(
 	// Every input key is in the domain: release its probe scans before the map
 	// is built.
 	hashBuild.completeLocalDomain(false)
+	if err := ctr.hashmapBuilder.Batches.FinishCopies(); err != nil {
+		return err
+	}
 
 	// If we never entered spill mode, build the hashmap
 	if !spillMode && hashBuild.NeedHashMap {

@@ -47,9 +47,31 @@ type Batches struct {
 // and is not full. bat is nil when there is none.
 type batchReservation struct {
 	bat *batch.Batch
+	// headroom is charged with the reservation and admits the copy that
+	// withdrawing it may make of one column. It covers the widest column.
+	headroom mpool.Headroom
 	// rowsCap holds, for each vector, the size in bytes its fixed-width buffer
 	// would have if the batch had been sized for its rows alone.
 	rowsCap []int64
+}
+
+// reserveHeadroom charges what withdrawing a batch with src's columns needs,
+// unless it is charged already.
+func (r *batchReservation) reserveHeadroom(src *batch.Batch, mp *mpool.MPool) (err error) {
+	width := 0
+	for _, vec := range src.Vecs {
+		width = max(width, vec.GetType().TypeSize())
+	}
+	if r.headroom == (mpool.Headroom{}) && width > 0 {
+		r.headroom, err = mp.ReserveHeadroom(width * DefaultBatchSize)
+	}
+	return err
+}
+
+// drop ends the reservation; the batch keeps its buffers.
+func (r *batchReservation) drop() {
+	r.bat = nil
+	r.headroom.Release()
 }
 
 // open starts a reservation for bat.
@@ -107,7 +129,7 @@ func (bs *Batches) Clean(mp *mpool.MPool) {
 	bs.allocation = nil
 	bs.pool = nil
 	bs.noSpeculation = false
-	bs.reserved.bat = nil
+	bs.reserved.drop()
 }
 
 // Allocation returns the MPool view the retained batches allocate through,
@@ -124,7 +146,7 @@ func (bs *Batches) CleanOnlyData() {
 	bs.MemSize = 0
 	bs.pool = nil
 	bs.noSpeculation = false
-	bs.reserved.bat = nil
+	bs.reserved.drop()
 }
 
 // Reset forgets Buf without freeing it; its owner frees it with Pool().
@@ -135,7 +157,7 @@ func (bs *Batches) Reset() {
 	bs.MemSize = 0
 	bs.pool = nil
 	bs.noSpeculation = false
-	bs.reserved.bat = nil
+	bs.reserved.drop()
 }
 
 // copy from input batch into batches
@@ -204,18 +226,25 @@ func (bs *Batches) copyWithAllocation(
 	return err
 }
 
+// FinishCopies says that the input has ended, or that the batches are about to
+// be spilled. It withdraws the reservation, so that what follows runs with the
+// memory the rows need. Copying again is allowed and needs another call.
+func (bs *Batches) FinishCopies() error {
+	return bs.withdrawReservation()
+}
+
 // withdrawReservation cuts the reserved batch down to the buffers it would
-// have without the reservation.
+// have without the reservation. Everything it needs is charged already.
 func (bs *Batches) withdrawReservation() error {
 	// Spilling takes batches out of Buf without telling us.
 	if bat := bs.reserved.bat; bat != nil && slices.Contains(bs.Buf, bat) {
 		for i, vec := range bat.Vecs {
-			if err := vec.ShrinkData(int(bs.reserved.rowsCap[i]), bs.pool); err != nil {
+			if err := vec.ShrinkData(int(bs.reserved.rowsCap[i]), bs.pool, &bs.reserved.headroom); err != nil {
 				return err
 			}
 		}
 	}
-	bs.reserved.bat = nil
+	bs.reserved.drop()
 	return nil
 }
 
@@ -259,6 +288,11 @@ func (bs *Batches) copyOnce(
 		bs.allocation = selection
 		bs.pool = allocationMP(proc, selection)
 	}
+	defer func() {
+		if bs.reserved.bat == nil {
+			bs.reserved.drop()
+		}
+	}()
 	var opened *batch.Batch
 	speculated, opened, err = bs.copyIntoBatches(src, proc, selection, allocationLimit)
 	if err == nil {
@@ -379,9 +413,13 @@ func (bs *Batches) copyIntoBatches(
 			// a copy. Only the last batch, or the one batch a bounded copy
 			// closed early, can hold unused capacity.
 			capacity := rows
-			if lenBuf > 0 && rows < DefaultBatchSize && !bs.noSpeculation {
+			if pool := allocationMP(proc, selection); lenBuf > 0 && rows < DefaultBatchSize &&
+				!bs.noSpeculation && !pool.IsAdmissionView() {
 				capacity = DefaultBatchSize
 				speculated = true
+				if err = bs.reserved.reserveHeadroom(src, pool); err != nil {
+					return speculated, nil, err
+				}
 			}
 			tmp, err = proc.NewBatchFromSrcWithAllocation(src, capacity, selection)
 			if err != nil {
