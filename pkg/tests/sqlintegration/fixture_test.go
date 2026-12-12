@@ -33,7 +33,7 @@ import (
 // These tests share the canonical one-CN configuration and run sequentially.
 // SharedTestCluster owns failure quarantine after scenario cleanup; this
 // wrapper only records the scenario's SQL execution time.
-func runSQLIntegration(t *testing.T, fn func(embed.Cluster)) {
+func runSQLIntegration(t testing.TB, fn func(embed.Cluster)) {
 	t.Helper()
 	embed.RunSingleCNBaseClusterTests(t, func(c embed.Cluster) {
 		started := time.Now()
@@ -83,7 +83,7 @@ func TestMain(m *testing.M) {
 
 // Run synchronously inside the scenario, before releasing the fixture mutex.
 // A fresh context lets cleanup finish even when the scenario timed out.
-func cleanupSQLIntegration(t *testing.T, cn embed.ServiceOperator, statements ...string) {
+func cleanupSQLIntegration(t testing.TB, cn embed.ServiceOperator, statements ...string) {
 	t.Helper()
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	if err != nil {
