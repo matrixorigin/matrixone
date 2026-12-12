@@ -1833,6 +1833,7 @@ func TestScope_CreateTableIfNotExistsAsSelectWhenTableExists(t *testing.T) {
 	)
 
 	assert.NoError(t, s.CreateTable(c))
+	assert.Nil(t, c.createdTable)
 	assert.Equal(t, uint64(0), c.getAffectedRows())
 }
 
