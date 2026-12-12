@@ -1085,6 +1085,9 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		case *plan.AlterTable_Action_AlterReindex:
 			// NOTE: We hold lock (with retry) during alter reindex, as "alter table" takes an exclusive lock
 			//in the beginning for pessimistic mode. We need to see how to reduce the critical section.
+			if err = iscp.GuardInitSQLReindex(c.proc.Ctx, c.proc.GetTxnOperator()); err != nil {
+				return err
+			}
 			hasUpdateConstraints = true
 			tableAlterIndex := act.AlterReindex
 			forceSync := tableAlterIndex.ForceSync

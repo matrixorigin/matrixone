@@ -27,6 +27,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -2093,6 +2094,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		probeSpec.UseMembershipFilter = true
 		probeSpec.MustApply = true
 		tableFuncNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
+		// Only explicit PRE constrains the exact-key search to a fixed set
+		// of lists. AUTO and the implicit prefilter retain their own policy.
+		tblCfg.FixedPreProbe = vecCtx.rankOption.GetMode() == "pre" && !ivfCtx.probesAllLists &&
+			!docfilter.SupportsBitset(types.T(ivfCtx.pkType.Id).ToType())
 		// Keep both ends of the runtime filter on the same CN message board.
 		// Background entries scans can still use distributed execution.
 		tableFuncNode.Stats.ForceOneCN = true

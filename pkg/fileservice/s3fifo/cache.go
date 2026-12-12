@@ -35,8 +35,8 @@
 // true published its value, findable and counted in Used, and made it evictable; a concurrent
 // Delete or eviction may have removed it by then. A Set that returns false cached nothing.
 //
-// Locks are taken evictor, then policy shard, then index shard, then ChargeGuard. A Get takes
-// only its index shard.
+// Locks are taken evictor, then policy shard, then index shard. A Get takes only its index
+// shard.
 package s3fifo
 
 import (
@@ -87,13 +87,11 @@ type Options[K comparable, V Value] struct {
 	// value: a value that would exceed it is rejected unless its key is in the ghost queue,
 	// in which case older values are evicted to make room.
 	Admission func(capacity int64) (target int64, ok bool)
-	// ChargeGuard, when set, is held while a new value's bytes are added to Used, together
-	// with OnCharge, so that a caller reserving capacity outside the cache observes the
-	// reservation and the charge atomically; Guarded, when set, reports the values that need
-	// it. Guarded and OnCharge must not call into the cache.
-	ChargeGuard sync.Locker
-	Guarded     func(value V) bool
-	OnCharge    func(value V)
+	// Reserved, when set, returns the bytes already charged to Used for value by Reserve,
+	// to be claimed when value is cached. Claim, required when Reserved is set, claims that
+	// reservation and returns the bytes claimed. Neither may call into the cache.
+	Reserved func(value V) int64
+	Claim    func(value V) int64
 	// OnInsert and OnRemove are optional notifications. They run after the change, outside
 	// the cache's locks, and while the value is still referenced; they may call into the
 	// cache. A value becomes evictable once OnInsert returns.
@@ -107,8 +105,8 @@ type Cache[K comparable, V Value] struct {
 	index      [IndexShards]indexShard[K, V]
 	policy     [PolicyShards]policyShard[K, V]
 	used       atomic.Int64
-	smallBytes atomic.Int64
-	mainBytes  atomic.Int64
+	smallBytes fifoBytes
+	mainBytes  fifoBytes
 	ghostBytes atomic.Int64
 	seq        atomic.Uint64
 	order      atomic.Uint64
@@ -277,7 +275,8 @@ func (c *Cache[K, V]) set(key K, value V, size int64, version fscache.ReadVersio
 	if c.opts.Admission != nil {
 		if target, ok := c.opts.Admission(capacity); ok {
 			limit = target
-			if c.used.Load()+size > target {
+			// Bytes reserved for value are in Used already.
+			if c.used.Load()+max(size-c.reserved(value), 0) > target {
 				var cached bool
 				cached, ghostHit = c.lookup(ps, ix, key, hash)
 				if cached {
@@ -342,7 +341,15 @@ func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V
 		seq, result := c.publish(ix, e, limit, version)
 		removed, done := buf[:0], false
 		if result == insertRejected {
-			removed, _, done = c.evictBatch(limit-e.size, removed)
+			target := limit - max(e.size-c.reserved(e.value), 0)
+			// Active reservations (and not-yet-queued inserts) live in Used outside
+			// small/main and cannot be evicted. If even evicting every queued entry
+			// cannot reach target, reject immediately instead of draining residents.
+			if _, reachable := c.evictionReachable(target, c.Used); !reachable {
+				c.evictor.Unlock()
+				return 0, insertRejected
+			}
+			removed, _, done = c.evictBatch(target, removed)
 			seq, result = c.publish(ix, e, limit, version)
 		}
 		c.evictor.Unlock()
@@ -391,34 +398,63 @@ func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size
 	}
 }
 
-// charge adds size to Used unless that takes it over limit, together with OnCharge under
-// ChargeGuard for a value that needs it.
-func (c *Cache[K, V]) charge(value V, size, limit int64) bool {
-	guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(value))
-	if guarded {
-		c.opts.ChargeGuard.Lock()
-		defer c.opts.ChargeGuard.Unlock()
+// charge applies the change in resident bytes to Used, less any reservation
+// it claims for value. It rejects increases that would take Used over limit.
+func (c *Cache[K, V]) charge(value V, delta, limit int64) bool {
+	reserved := c.reserved(value)
+	// Do not release bytes based on a reservation that another shard may
+	// claim. Other admissions could use that room before we can restore it.
+	precharged := max(delta-reserved, 0)
+	if !c.Reserve(precharged, limit) {
+		return false
 	}
-	for {
-		used := c.used.Load()
-		if used+size > limit {
-			return false
-		}
-		if c.used.CompareAndSwap(used, used+size) {
-			break
-		}
-	}
-	if guarded && c.opts.OnCharge != nil {
-		committed := false
+	got := int64(0)
+	if reserved > 0 {
+		claimed := false
 		defer func() {
-			if !committed {
-				c.used.Add(-size)
+			if !claimed {
+				c.used.Add(-precharged)
 			}
 		}()
-		c.opts.OnCharge(value)
-		committed = true
+		got = c.opts.Claim(value)
+		claimed = true
+	}
+	extra := delta - got - precharged
+	if extra > 0 && !c.Reserve(extra, limit) {
+		c.used.Add(-(precharged + got))
+		return false
+	}
+	if extra < 0 {
+		c.used.Add(extra)
 	}
 	return true
+}
+
+func (c *Cache[K, V]) reserved(value V) int64 {
+	if c.opts.Reserved == nil {
+		return 0
+	}
+	return c.opts.Reserved(value)
+}
+
+// Reserve charges n bytes to Used for a value to be set later, unless that takes Used over
+// limit, and reports whether it did. The value claims them when it is set; bytes never claimed
+// are given back with Unreserve.
+func (c *Cache[K, V]) Reserve(n, limit int64) bool {
+	for {
+		used := c.used.Load()
+		if n > limit-used {
+			return false
+		}
+		if c.used.CompareAndSwap(used, used+n) {
+			return true
+		}
+	}
+}
+
+// Unreserve gives back n bytes charged by Reserve that no value claimed.
+func (c *Cache[K, V]) Unreserve(n int64) {
+	c.used.Add(-n)
 }
 
 // Replace replaces the value of key, when it is cached, with value of size, retaining it, and
@@ -461,14 +497,23 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 	if e == nil {
 		return r, nil, 0, false, false
 	}
-	delta := size - e.size
-	c.charge(value, max(delta, 0), math.MaxInt64)
-	if delta < 0 {
-		c.used.Add(delta)
-	}
-	if q := ps.queueOf(e); q != nil {
+	q, oldSize := ps.queueOf(e), e.size
+	if q != nil {
 		inMain = q == &ps.main
-		q.forget(e)
+		// Exclude the old bytes from reachability sampling before charge can
+		// decrease Used. Keep the slot in place until the charge succeeds.
+		q.resize(-oldSize)
+		defer func() {
+			if !ok {
+				q.resize(oldSize)
+			}
+		}()
+	}
+	if !c.charge(value, size-oldSize, math.MaxInt64) {
+		return r, nil, 0, false, false
+	}
+	if q != nil {
+		q.unlink(e)
 	}
 	r = removal[K, V]{key: e.key, value: e.value, size: e.size, seq: e.seq, reason: Replaced}
 	e.value, e.size, e.seq = value, size, c.seq.Add(1)
@@ -518,6 +563,46 @@ func (c *Cache[K, V]) DeleteGroup(group string) {
 func (c *Cache[K, V]) EvictTo(ctx context.Context, target int64) int64 {
 	var buf [evictBatch]removal[K, V]
 	return c.evictTo(ctx, target, buf[:0])
+}
+
+// EvictToIfReachable behaves like EvictTo, except it stops before evicting any
+// batch when it cannot show that evicting queued entries can reach target.
+// Used includes active reservations and not-yet-queued inserts, which cannot
+// be evicted.
+func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int64 {
+	var buf [evictBatch]removal[K, V]
+	target = max(target, 0)
+	for {
+		c.evictor.Lock()
+		used, reachable := c.evictionReachable(target, c.Used)
+		if used <= target || !reachable {
+			c.evictor.Unlock()
+			return used
+		}
+		removed, used, done := c.evictBatch(target, buf[:0])
+		c.evictor.Unlock()
+		c.finishAll(removed)
+		clear(removed)
+		if done || ctx.Err() != nil {
+			return used
+		}
+	}
+}
+
+// evictionReachable samples Used between the cumulative queue additions and
+// removals. This bounds the evictable bytes from below at that Used sample:
+// a concurrent enqueue cannot inflate the bound, and a concurrent dequeue
+// can only lower it. The caller holds the evictor, so queue promotions and
+// evictions cannot interleave with the sample.
+func (c *Cache[K, V]) evictionReachable(target int64, sampleUsed func() int64) (used int64, reachable bool) {
+	smallRemoved := c.smallBytes.removed.sample()
+	mainRemoved := c.mainBytes.removed.sample()
+	smallAdded := c.smallBytes.added.Load()
+	mainAdded := c.mainBytes.added.Load()
+	used = sampleUsed()
+	queued := c.smallBytes.lowerBound(smallAdded, smallRemoved) +
+		c.mainBytes.lowerBound(mainAdded, mainRemoved)
+	return used, target >= 0 && used-queued <= target
 }
 
 // evictTo is EvictTo evicting in batches of the capacity of buf.

@@ -305,6 +305,35 @@ func LoadObjectMetaByExtent(
 	return
 }
 
+// TryLoadObjectMeta returns cached metadata without reading storage or waiting
+// for an in-flight load. A miss is left for the normal loader to account for.
+func TryLoadObjectMeta(location Location) (ObjectMeta, bool) {
+	if location.IsEmpty() {
+		return nil, false
+	}
+	v, ok := getMeta(encodeCacheKey(*location.ShortName(), cacheKeyTypeMeta))
+	if !ok {
+		return nil, false
+	}
+	metric.FSReadReadMetaCounter.Inc()
+	metric.FSReadHitMetaCounter.Inc()
+	return MustObjectMeta(v), true
+}
+
+// TryLoadBloomFilter returns a cached Bloom filter without reading storage.
+func TryLoadBloomFilter(location Location) (BloomFilter, bool) {
+	if location.IsEmpty() {
+		return nil, false
+	}
+	v, ok := getMeta(encodeCacheKey(*location.ShortName(), cacheKeyTypeBloomFilter))
+	if !ok {
+		return nil, false
+	}
+	metric.FSReadReadMetaCounter.Inc()
+	metric.FSReadHitMetaCounter.Inc()
+	return v, true
+}
+
 func validateLocation(ctx context.Context, location *Location) error {
 	if location == nil || location.IsEmpty() {
 		return moerr.NewInvalidInput(ctx, "object location is empty")

@@ -17,6 +17,7 @@ package ivfflat
 import (
 	"context"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -539,6 +540,76 @@ func TestIvfSearchSequentialCallsDoNotLeakQueryScopedRuntimeState(t *testing.T) 
 	require.Empty(t, rt2.IncludeResult.Data)
 	require.Empty(t, rt2.IncludeResult.Nulls)
 	require.Equal(t, uint(1), rt2.SearchCursor.Round)
+}
+
+func TestExactPKSearchRespectsExplicitPreProbe(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithMPool(t, "", mp))
+	proc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{UseMembershipFilter: true, MustApply: true}}
+	cfg := vectorindex.IndexConfig{}
+	cfg.Ivfflat.Lists = 2
+	cfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	centroids, err := brute_force.NewCpuBruteForceIndex(
+		[][]float32{{0, 0}, {10, 0}}, 2, metric.Metric_L2sqDistance, 4)
+	require.NoError(t, err)
+	idx := &IvfflatSearchIndex[float32]{Version: 1, Centroids: centroids}
+	t.Cleanup(idx.Destroy)
+	old := runIvfExactSearch
+	t.Cleanup(func() { runIvfExactSearch = old })
+	keys := make([]string, keycodec.SmallMembershipKeyRows+1)
+	for i := range keys {
+		keys[i] = strconv.Itoa(i)
+	}
+	for _, tc := range []struct {
+		fixed bool
+		probe uint
+		x     float32
+		rows  int
+		want  string
+	}{
+		{true, 1, 10, 101, "IN (1)"},
+		{false, 1, 10, 101, ""},
+		{true, 1, 0, 101, "IN (0)"},
+		{true, 2, 0, 101, ""},
+		{true, 1, 10, 100, ""},
+		{true, 1, float32(math.NaN()), 101, ""},
+	} {
+		var chunks [][]byte
+		for _, part := range [][]string{keys[:50], keys[50:tc.rows]} {
+			vec := testutil.MakeVarcharVector(part, nil, mp)
+			data, err := vec.MarshalBinary()
+			vec.Free(mp)
+			require.NoError(t, err)
+			chunks = append(chunks, data)
+		}
+		domain, err := keycodec.NewKeyPayload(t.Context(), chunks, 0, nil)
+		require.NoError(t, err)
+		rt := vectorindex.RuntimeConfig{Probe: tc.probe, Limit: 3, FixedPreProbe: tc.fixed,
+			RuntimeFilterData: domain, SearchCursor: &vectorindex.IvfSearchCursor{}}
+		calls := 0
+		runIvfExactSearch = func(_ *sqlexec.SqlProcess, sql string, encoded []byte) (executor.Result, error) {
+			require.Equal(t, chunks[calls], encoded)
+			calls++
+			require.Contains(t, sql, defines.IvfExactPkInName+"(`__mo_index_pri_col`, ?)")
+			if tc.want != "" {
+				require.Contains(t, sql, "`__mo_index_centroid_fk_id` "+tc.want)
+			} else {
+				require.NotContains(t, sql, "`__mo_index_centroid_fk_id` IN")
+			}
+			return executor.Result{}, nil
+		}
+		got, _, err := idx.Search(proc, cfg, vectorindex.IndexTableConfig{}, []float32{tc.x, 0}, rt, 1)
+		domain.Release()
+		require.NoError(t, err)
+		require.Empty(t, got)
+		require.True(t, rt.SearchCursor.Exhausted)
+		if math.IsNaN(float64(tc.x)) {
+			require.Zero(t, calls)
+		} else {
+			require.Equal(t, 2, calls)
+		}
+	}
 }
 
 func TestRequiredExactBatchesPublishOnlyGlobalTopK(t *testing.T) {

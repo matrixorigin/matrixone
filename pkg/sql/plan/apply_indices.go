@@ -2107,6 +2107,144 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 	return builder.applyIndicesForFiltersRegularIndexCandidates(nodeID, node, colRefCnt, idxColMap, nil, true)
 }
 
+type synthOrRangeBinding struct {
+	origIdx        int
+	allowedIndexes map[string]struct{}
+}
+
+// addUniqueIndexOrRangeFilters exposes a union of bounded ranges to the
+// regular-index matcher. Keep the SQL predicate as an exact residual: in_range
+// is only a candidate-producing predicate, and the original comparisons own
+// SQL evaluation (including NULL and conversion behavior).
+// It returns a map from each synthesized filter index to its original OR filter
+// index and the exact single-column unique indexes allowed to match it.
+func (builder *QueryBuilder) addUniqueIndexOrRangeFilters(node *plan.Node, eligibleIndexes []*IndexDef) map[int]synthOrRangeBinding {
+	if node == nil || node.TableDef == nil || len(eligibleIndexes) == 0 {
+		return nil
+	}
+	var synthBindings map[int]synthOrRangeBinding
+	initial := len(node.FilterList)
+	for i := 0; i < initial; i++ {
+		filter := node.FilterList[i]
+		if filter == nil || filter.GetF() == nil || filter.GetF().Func.ObjName != "or" {
+			continue
+		}
+		candidate, col, ok := builder.indexOrRangeCandidate(filter)
+		if !ok || col == nil || len(node.BindingTags) == 0 || col.RelPos != node.BindingTags[0] ||
+			col.ColPos < 0 || int(col.ColPos) >= len(node.TableDef.Cols) {
+			continue
+		}
+		var allowed map[string]struct{}
+		for _, idx := range eligibleIndexes {
+			if idx != nil && idx.Unique && idx.TableExist && len(idx.Parts) == 1 &&
+				catalog.ResolveAlias(idx.Parts[0]) == node.TableDef.Cols[col.ColPos].Name {
+				if allowed == nil {
+					allowed = make(map[string]struct{})
+				}
+				allowed[idx.IndexName] = struct{}{}
+			}
+		}
+		if len(allowed) == 0 {
+			continue
+		}
+		duplicate := false
+		for _, existing := range node.FilterList {
+			if exprStructuralEqual(existing, candidate) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			candidate.Selectivity = filter.Selectivity
+			synthIdx := len(node.FilterList)
+			node.FilterList = append(node.FilterList, candidate)
+			if synthBindings == nil {
+				synthBindings = make(map[int]synthOrRangeBinding)
+			}
+			synthBindings[synthIdx] = synthOrRangeBinding{
+				origIdx:        i,
+				allowedIndexes: allowed,
+			}
+		}
+	}
+	return synthBindings
+}
+
+// indexOrRangeCandidate accepts only OR arms consisting of two opposing
+// comparisons on the same integer column. Exact domain normalization prevents
+// a comparison's implicit conversion from changing the candidate set.
+func (builder *QueryBuilder) indexOrRangeCandidate(expr *plan.Expr) (*plan.Expr, *plan.ColRef, bool) {
+	if expr == nil || expr.GetF() == nil || expr.GetF().Func == nil {
+		return nil, nil, false
+	}
+	fn := expr.GetF()
+	if fn.Func.ObjName == "or" {
+		if len(fn.Args) < 2 {
+			return nil, nil, false
+		}
+		args := make([]*plan.Expr, len(fn.Args))
+		var column *plan.ColRef
+		for i, arm := range fn.Args {
+			candidate, col, ok := builder.indexOrRangeCandidate(arm)
+			if !ok || column != nil && (col.RelPos != column.RelPos || col.ColPos != column.ColPos) {
+				return nil, nil, false
+			}
+			args[i] = candidate
+			column = col
+		}
+		candidate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", args)
+		return candidate, column, err == nil
+	}
+	if fn.Func.ObjName != "and" || len(fn.Args) != 2 {
+		return nil, nil, false
+	}
+	var lowerFn, upperFn *plan.Function
+	var column *plan.ColRef
+	for _, bound := range fn.Args {
+		boundFn := bound.GetF()
+		col, lower := classifyRangeBound(boundFn)
+		if col == nil || !types.T(indexComparisonColumn(boundFn).Typ.Id).IsInteger() ||
+			column != nil && (col.RelPos != column.RelPos || col.ColPos != column.ColPos) {
+			return nil, nil, false
+		}
+		column = col
+		if lower {
+			if lowerFn != nil {
+				return nil, nil, false
+			}
+			lowerFn = boundFn
+		} else {
+			if upperFn != nil {
+				return nil, nil, false
+			}
+			upperFn = boundFn
+		}
+	}
+	if lowerFn == nil || upperFn == nil {
+		return nil, nil, false
+	}
+	colExpr := indexComparisonColumn(lowerFn)
+	lower, err := normalizeIndexComparisonBound(builder.GetContext(), DeepCopyExpr(rangeFilterConstValue(lowerFn)), colExpr.Typ)
+	if err != nil {
+		return nil, nil, false
+	}
+	upper, err := normalizeIndexComparisonBound(builder.GetContext(), DeepCopyExpr(rangeFilterConstValue(upperFn)), colExpr.Typ)
+	if err != nil {
+		return nil, nil, false
+	}
+	var flag uint8
+	if canonicalRangeOp(lowerFn) == ">" {
+		flag |= 1
+	}
+	if canonicalRangeOp(upperFn) == "<" {
+		flag |= 2
+	}
+	candidate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "in_range", []*plan.Expr{
+		DeepCopyExpr(colExpr), lower, upper, MakePlan2Uint8ConstExprWithType(flag),
+	})
+	return candidate, column, err == nil
+}
+
 func hasOrderedPrimaryKey(table *plan.TableDef) bool {
 	return table.ClusterBy == nil && table.Pkey != nil && !catalog.IsFakePkName(table.Pkey.PkeyColName)
 }
@@ -2171,6 +2309,24 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 		return nodeID
 	}
 
+	originalFilters := node.FilterList
+	origFilterLen := len(originalFilters)
+	synthBindings := builder.addUniqueIndexOrRangeFilters(node, indexes)
+	expandedFilters := node.FilterList
+	var synthOrigins map[int]int
+	if len(synthBindings) > 0 {
+		synthOrigins = make(map[int]int, len(synthBindings))
+		for k, b := range synthBindings {
+			synthOrigins[k] = b.origIdx
+		}
+	}
+	// Keep synthesized or(in_range, ...) out of node.FilterList during point/key-set
+	// matching so unselected candidates can never leak into winning index scans.
+	node.FilterList = originalFilters
+	if len(synthBindings) > 0 {
+		defer func() { node.FilterList = originalFilters }()
+	}
+
 	scanSnapshot := node.ScanSnapshot
 	if scanSnapshot == nil {
 		scanSnapshot = &Snapshot{}
@@ -2178,13 +2334,43 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 
 	// Preserve the sorted-scan preference for covering and range access.
 	if allowCovering && sortedSelectivity == 1 {
-		// Apply unique/secondary indices if only indexed column is referenced
+		// Apply unique/secondary indices if only indexed column is referenced.
+		// Expose each synthesized range union only to the single-column unique
+		// index(es) bound to it so non-unique indexes on the same leading column
+		// cannot pick it up.
 		for i := range indexes {
-			ret := builder.tryIndexOnlyScan(indexes[i], node, colRefCnt, idxColMap, scanSnapshot)
+			idxDef := indexes[i]
+			var idxSynthOrigins map[int]int
+			if len(synthBindings) > 0 {
+				var idxFilters []*plan.Expr
+				for synthIdx := origFilterLen; synthIdx < len(expandedFilters); synthIdx++ {
+					binding, ok := synthBindings[synthIdx]
+					if !ok {
+						continue
+					}
+					if _, allowed := binding.allowedIndexes[idxDef.IndexName]; !allowed {
+						continue
+					}
+					if idxFilters == nil {
+						idxFilters = make([]*plan.Expr, origFilterLen, len(expandedFilters))
+						copy(idxFilters, originalFilters)
+						idxSynthOrigins = make(map[int]int)
+					}
+					idxSynthOrigins[len(idxFilters)] = binding.origIdx
+					idxFilters = append(idxFilters, expandedFilters[synthIdx])
+				}
+				if idxFilters != nil {
+					node.FilterList = idxFilters
+				} else {
+					node.FilterList = originalFilters
+				}
+			}
+			ret := builder.tryIndexOnlyScanWithOrigFilters(idxDef, node, colRefCnt, idxColMap, scanSnapshot, origFilterLen, idxSynthOrigins)
 			if ret != -1 {
 				return ret
 			}
 		}
+		node.FilterList = originalFilters
 		for i := range spatialIndexes {
 			ret := builder.trySpatialIndexOnlyScan(spatialIndexes[i], node, colRefCnt, idxColMap, scanSnapshot)
 			if ret != -1 {
@@ -2319,17 +2505,21 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 	if sortedSelectivity < 1 {
 		return nodeID
 	}
-	idxToChoose, filterIdx = builder.getIndexForNonEquiCond(indexes, node)
+	if len(synthBindings) > 0 {
+		node.FilterList = expandedFilters
+	}
+	idxToChoose, filterIdx = builder.getIndexForNonEquiCondWithSynth(indexes, node, synthBindings)
 	if idxToChoose != -1 {
 		condType := NonEqualIndexCondition
 		if len(filterIdx) == 2 {
 			condType = RangeIndexCondition
 		}
-		retID, idxTableNodeID := builder.applyIndexJoin(indexes[idxToChoose], node, condType, filterIdx, scanSnapshot)
+		retID, idxTableNodeID := builder.applyIndexJoinWithOrigFilters(indexes[idxToChoose], node, condType, filterIdx, scanSnapshot, origFilterLen, synthOrigins)
 		if idxTableNodeID >= 0 {
 			return retID
 		}
 	}
+	node.FilterList = originalFilters
 
 	idxToChoose, filterIdx = builder.getIndexForSpatialCond(spatialIndexes, node)
 	if idxToChoose != -1 {
@@ -2601,11 +2791,31 @@ func (builder *QueryBuilder) regularIndexColumnMap(idxDef *IndexDef, node *plan.
 }
 
 func (builder *QueryBuilder) applyExtraFiltersOnIndex(idxDef *IndexDef, node *plan.Node, idxTableNode *plan.Node, filterIdx []int32) {
+	builder.applyExtraFiltersOnIndexWithOrigFilters(idxDef, node, idxTableNode, filterIdx, len(node.FilterList), nil)
+}
+
+func (builder *QueryBuilder) applyExtraFiltersOnIndexWithOrigFilters(idxDef *IndexDef, node *plan.Node, idxTableNode *plan.Node, filterIdx []int32, origFilterLen int, synthOrigins map[int]int) {
+	if origFilterLen <= 0 || origFilterLen > len(node.FilterList) {
+		origFilterLen = len(node.FilterList)
+	}
+	var coveredOrig map[int]struct{}
+	for _, idx := range filterIdx {
+		if orig, ok := synthOrigins[int(idx)]; ok {
+			if coveredOrig == nil {
+				coveredOrig = make(map[int]struct{})
+			}
+			coveredOrig[orig] = struct{}{}
+		}
+	}
 	var colMap map[[2]int32]*plan.Expr
-	for i, filter := range node.FilterList {
+	for i := 0; i < origFilterLen; i++ {
 		if slices.Contains(filterIdx, int32(i)) {
 			continue
 		}
+		if _, covered := coveredOrig[i]; covered {
+			continue
+		}
+		filter := node.FilterList[i]
 		if colMap == nil {
 			var err error
 			colMap, err = builder.regularIndexColumnMap(idxDef, node, idxTableNode.BindingTags[0], idxTableNode.TableDef)
@@ -3004,6 +3214,13 @@ func literalVectorMayContainNull(literal *plan.LiteralVec) (mayContainNull bool)
 }
 
 func (builder *QueryBuilder) tryIndexOnlyScan(idxDef *IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, scanSnapshot *Snapshot) int32 {
+	return builder.tryIndexOnlyScanWithOrigFilters(idxDef, node, colRefCnt, idxColMap, scanSnapshot, len(node.FilterList), nil)
+}
+
+func (builder *QueryBuilder) tryIndexOnlyScanWithOrigFilters(idxDef *IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, scanSnapshot *Snapshot, origFilterLen int, synthOrigins map[int]int) int32 {
+	if origFilterLen <= 0 || origFilterLen > len(node.FilterList) {
+		origFilterLen = len(node.FilterList)
+	}
 	// check if this index contains all columns needed
 	for i := range node.TableDef.Cols {
 		if colRefCnt[[2]int32{node.BindingTags[0], int32(i)}] > 0 {
@@ -3047,8 +3264,17 @@ func (builder *QueryBuilder) tryIndexOnlyScan(idxDef *IndexDef, node *plan.Node,
 		}
 	}
 
-	missFilterIdx := make([]int, 0, len(node.FilterList))
-	for i := range node.FilterList {
+	var coveredOrig map[int]struct{}
+	for _, j := range leadingPos {
+		if orig, ok := synthOrigins[int(j)]; ok {
+			if coveredOrig == nil {
+				coveredOrig = make(map[int]struct{})
+			}
+			coveredOrig[orig] = struct{}{}
+		}
+	}
+	missFilterIdx := make([]int, 0, origFilterLen)
+	for i := 0; i < origFilterLen; i++ {
 		isLeading := false
 		for _, j := range leadingPos {
 			if i == int(j) {
@@ -3106,7 +3332,7 @@ func (builder *QueryBuilder) tryIndexOnlyScan(idxDef *IndexDef, node *plan.Node,
 			}
 		}
 	}
-	for _, filter := range node.FilterList {
+	for _, filter := range node.FilterList[:origFilterLen] {
 		if !exprUsesOnlyMappedCols(filter, colMap) {
 			return -1
 		}
@@ -3137,7 +3363,12 @@ func (builder *QueryBuilder) tryIndexOnlyScan(idxDef *IndexDef, node *plan.Node,
 		}
 	}
 	for _, idx := range missFilterIdx {
-		newFilterList = append(newFilterList, replaceColumnsForExpr(DeepCopyExpr(node.FilterList[idx]), idxColMap))
+		residual := replaceColumnsForExpr(DeepCopyExpr(node.FilterList[idx]), idxColMap)
+		if _, covered := coveredOrig[idx]; covered {
+			// Lookup already accounts for the synthesized range union's selectivity.
+			residual.Selectivity = 1
+		}
+		newFilterList = append(newFilterList, residual)
 	}
 
 	// recod index table scan info
@@ -3286,7 +3517,12 @@ func classifyRangeBound(fn *plan.Function) (col *plan.ColRef, isLower bool) {
 }
 
 func (builder *QueryBuilder) getIndexForNonEquiCond(indexes []*IndexDef, node *plan.Node) (int, []int32) {
+	return builder.getIndexForNonEquiCondWithSynth(indexes, node, nil)
+}
+
+func (builder *QueryBuilder) getIndexForNonEquiCondWithSynth(indexes []*IndexDef, node *plan.Node, synthBindings map[int]synthOrRangeBinding) (int, []int32) {
 	colPos2Idx := make(map[int32]int)
+	validIdx := make([]bool, len(indexes))
 	for i, idxDef := range indexes {
 		numParts := len(idxDef.Parts)
 		if !idxDef.Unique {
@@ -3302,8 +3538,10 @@ func (builder *QueryBuilder) getIndexForNonEquiCond(indexes []*IndexDef, node *p
 		}
 		if idxDef.Unique && numParts == 1 {
 			colPos2Idx[node.TableDef.Name2ColIndex[idxDef.Parts[0]]] = i
+			validIdx[i] = true
 		} else if !idxDef.Unique && numParts >= 1 {
 			colPos2Idx[node.TableDef.Name2ColIndex[idxDef.Parts[0]]] = i
+			validIdx[i] = true
 		}
 	}
 
@@ -3336,6 +3574,24 @@ func (builder *QueryBuilder) getIndexForNonEquiCond(indexes []*IndexDef, node *p
 		filterType, col := checkIndexFilter(fn)
 		if filterType == NonEqualIndexCondition {
 			idxPos, ok := colPos2Idx[col.ColPos]
+			if binding, isSynth := synthBindings[i]; isSynth {
+				// Synthesized OR-range candidates are bound exclusively to their
+				// approved single-column unique index(es), even if a non-unique
+				// index shares the same leading column.
+				idxPos, ok = -1, false
+				for j, idxDef := range indexes {
+					if !validIdx[j] || !idxDef.Unique || len(idxDef.Parts) != 1 {
+						continue
+					}
+					if _, allowed := binding.allowedIndexes[idxDef.IndexName]; !allowed {
+						continue
+					}
+					if node.TableDef.Name2ColIndex[catalog.ResolveAlias(idxDef.Parts[0])] == col.ColPos {
+						idxPos, ok = j, true
+						break
+					}
+				}
+			}
 			if !ok {
 				continue
 			}
@@ -3599,6 +3855,10 @@ func (builder *QueryBuilder) prepareIndexJoinWithBudget(idxDef *IndexDef, node *
 }
 
 func (builder *QueryBuilder) applyIndexJoin(idxDef *IndexDef, node *plan.Node, filterType int, filterIdx []int32, scanSnapshot *Snapshot) (int32, int32) {
+	return builder.applyIndexJoinWithOrigFilters(idxDef, node, filterType, filterIdx, scanSnapshot, len(node.FilterList), nil)
+}
+
+func (builder *QueryBuilder) applyIndexJoinWithOrigFilters(idxDef *IndexDef, node *plan.Node, filterType int, filterIdx []int32, scanSnapshot *Snapshot, origFilterLen int, synthOrigins map[int]int) (int32, int32) {
 	prepared, err := builder.prepareIndexJoin(idxDef, node, filterType, filterIdx, scanSnapshot)
 	if err != nil {
 		panic(err)
@@ -3606,10 +3866,14 @@ func (builder *QueryBuilder) applyIndexJoin(idxDef *IndexDef, node *plan.Node, f
 	if prepared == nil {
 		return -1, -1
 	}
-	return builder.publishIndexJoin(prepared, node, filterType, filterIdx)
+	return builder.publishIndexJoinWithOrigFilters(prepared, node, filterType, filterIdx, origFilterLen, synthOrigins)
 }
 
 func (builder *QueryBuilder) publishIndexJoin(prepared *preparedIndexJoin, node *plan.Node, filterType int, filterIdx []int32) (int32, int32) {
+	return builder.publishIndexJoinWithOrigFilters(prepared, node, filterType, filterIdx, len(node.FilterList), nil)
+}
+
+func (builder *QueryBuilder) publishIndexJoinWithOrigFilters(prepared *preparedIndexJoin, node *plan.Node, filterType int, filterIdx []int32, origFilterLen int, synthOrigins map[int]int) (int32, int32) {
 	idxDef, idxTag := prepared.idxDef, prepared.idxTag
 	idxObjRef, idxTableDef, idxFilter := prepared.idxObjRef, prepared.idxTableDef, prepared.idxFilter
 	builder.addNameByColRef(idxTag, idxTableDef)
@@ -3637,7 +3901,7 @@ func (builder *QueryBuilder) publishIndexJoin(prepared *preparedIndexJoin, node 
 	// appendNode derives statistics. Publish the complete access predicate so
 	// the scan and its parent join cannot retain a leading-prefix-only estimate.
 	if filterType != SpatialIndexCondition {
-		builder.applyExtraFiltersOnIndex(idxDef, node, idxTableNode, filterIdx)
+		builder.applyExtraFiltersOnIndexWithOrigFilters(idxDef, node, idxTableNode, filterIdx, origFilterLen, synthOrigins)
 	}
 	idxTableNodeID := builder.appendNode(idxTableNode, builder.ctxByNode[node.NodeId])
 	builder.inheritIndexHints(idxTableNodeID, node.NodeId)

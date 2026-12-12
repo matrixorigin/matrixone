@@ -121,6 +121,14 @@ func NewServer(ctx context.Context, config Config, opts ...Option) (*Server, err
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if s.app == nil {
+			// Closing the handler releases any tasks waiting for cluster readiness.
+			_ = h.Close()
+			s.stopper.Stop()
+			stats.Unregister(statsFamilyName)
+		}
+	}()
 
 	if err := runBootstrapTask(ctx, s.stopper, h); err != nil {
 		return nil, err

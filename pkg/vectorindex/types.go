@@ -127,6 +127,7 @@ type IndexTableConfig struct {
 	EntriesTable       string   `json:"entries"`
 	DataSize           int64    `json:"datasize"`
 	Nprobe             uint     `json:"nprobe"`
+	FixedPreProbe      bool     `json:"fixed_pre_probe,omitempty"`
 	PKeyType           int32    `json:"pktype"`
 	KeyPartType        int32    `json:"parttype"`
 	KmeansTrainPercent float64  `json:"kmeans_train_percent"`
@@ -275,6 +276,7 @@ type IndexConfig struct {
 type RuntimeConfig struct {
 	Limit             uint
 	Probe             uint
+	FixedPreProbe     bool // Statement-local: a cached index may serve different rank modes.
 	OrigFuncName      string
 	BackgroundQueries []*plan.Query
 

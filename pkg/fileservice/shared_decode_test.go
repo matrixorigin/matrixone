@@ -907,7 +907,8 @@ func TestS3FSCacheAllocationEvictsBeforeAllocating(t *testing.T) {
 				allocated = fs.AllocateCacheData(ctx, 8)
 			}
 			t.Cleanup(allocated.Release)
-			require.Zero(t, m.cache.Used())
+			require.Zero(t, cachedBytes(m))
+			require.Equal(t, int64(8), m.cache.Used())
 		})
 	}
 }

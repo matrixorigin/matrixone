@@ -475,6 +475,35 @@ func (b *baseBinder) connectionStringCollation() uint8 {
 	return b.builder.connectionCollation
 }
 
+func (b *baseBinder) bindSelectAlias(name string, idx, depth int32) (*plan.Expr, error) {
+	project := b.ctx.projects[idx]
+	if depth == 0 {
+		// A UNION alias already names a column of the set operation.
+		tag, pos := b.ctx.projectTag, idx
+		if col := project.GetCol(); col != nil {
+			tag, pos = col.RelPos, col.ColPos
+		}
+		ref := GetColExpr(project.Typ, tag, pos)
+		ref.GetCol().Name = name
+		return ref, nil
+	}
+
+	// Subqueries are flattened before the outer PROJECT exists. Correlate
+	// the bound inputs, without resolving their names in the inner scope.
+	if b.ctx.aliasFrequency[name] > 1 {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+	}
+	if pb, ok := b.impl.(*ProjectionBinder); ok && pb.havingBinder != nil && pb.havingBinder.insideAgg {
+		return nil, moerr.NewNYI(b.GetContext(), "outer select alias in aggregate argument")
+	}
+	if containsTag(project, b.ctx.projectTag) || scalarResultMayChangeWhenRepeated(project) {
+		return nil, moerr.NewNYI(b.GetContext(), "outer select alias that cannot be evaluated independently")
+	}
+	b.ctx.outerAliasRefs++
+	expr, _ := correlateBoundExpr(project, depth)
+	return expr, nil
+}
+
 const (
 	TimeWindowStart = "_wstart"
 	TimeWindowEnd   = "_wend"
@@ -522,39 +551,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			} else {
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
 			}
-		} else if selectItem, ok := b.ctx.aliasMap[col]; ok {
-			// Handle UNION aliases: aliasMap entry exists but column is not in bindingByCol
-			// This happens when ORDER BY references a UNION result column inside a function
-			if int(selectItem.idx) < len(b.ctx.projects) {
-				// Get the tag from the existing project expression
-				// In UNION context, ctx.projects[i] references the UNION node's output (lastTag)
-				// We need to use the same tag, not ctx.projectTag
-				projExpr := b.ctx.projects[selectItem.idx]
-				if colExpr, ok := projExpr.Expr.(*plan.Expr_Col); ok {
-					return &plan.Expr{
-						Typ: projExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: colExpr.Col.RelPos,
-								ColPos: colExpr.Col.ColPos,
-								Name:   col,
-							},
-						},
-					}, nil
-				}
-				// Fallback to projectTag if the project expression is not a column reference
-				return &plan.Expr{
-					Typ: projExpr.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: b.ctx.projectTag,
-							ColPos: selectItem.idx,
-							Name:   col,
-						},
-					},
-				}, nil
-			}
-			err = moerr.NewInvalidInputf(localErrCtx, "column %s does not exist", name)
+		} else if item := b.ctx.aliasMap[col]; item != nil && int(item.idx) < len(b.ctx.projects) {
+			return b.bindSelectAlias(col, item.idx, depth)
 		} else {
 			err = moerr.NewInvalidInputf(localErrCtx, "column %s does not exist", name)
 		}
@@ -646,6 +644,9 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
 			expr, err = makeEnumOrSetDisplayValue(b.GetContext(), expr)
+			if err == nil {
+				b.builder.rememberEnumDomainWidth(typ, expr)
+			}
 		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
@@ -709,6 +710,7 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		return nil, moerr.NewInvalidInput(b.GetContext(), "field reference doesn't support SUBQUERY")
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
+	subCtx.existenceOnly = astExpr.Exists
 	zeroScalarSourceSafe := !astExpr.Exists && zeroLimitScalarSourceSafe(astExpr.Select, subCtx)
 	udfResolutionCount := uint64(0)
 	udfExpansionDepth := uint32(0)
@@ -734,6 +736,7 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	var err error
 	zeroScalarGeneration := b.builder.zeroScalarRewriteGeneration
 	zeroScalarRetention := b.builder.zeroScalarRetentionGeneration
+	aliasRefs := b.ctx.outerAliasRefs
 	switch subquery := astExpr.Select.(type) {
 	case *tree.ParenSelect:
 		nodeID, err = b.builder.bindSelect(subquery.Select, subCtx, false)
@@ -748,6 +751,11 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 
 	default:
 		return nil, moerr.NewNYIf(b.GetContext(), "unsupported select statement: %s", tree.String(astExpr, dialect.MYSQL))
+	}
+	// Even a constant alias can be the only reference to the outer query.
+	// Check its input before decorrelation loses that dependency.
+	if aliasRefs != b.ctx.outerAliasRefs && !b.builder.scalarProjectionInputSafe(nodeID, subCtx.projectTag, false) {
+		return nil, moerr.NewNYI(b.GetContext(), "unsafe subquery input for outer select alias")
 	}
 	if b.builder.zeroScalarRewriteGeneration != zeroScalarGeneration ||
 		b.builder.zeroScalarRetentionGeneration != zeroScalarRetention {
@@ -3495,7 +3503,7 @@ func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, 
 	depth := int32(0)
 	for ctx := b.ctx; ctx != nil; ctx = ctx.parent {
 		if arg, ok := ctx.sqlUdfArgs[argName]; ok {
-			expr, correlated := correlateSQLUdfArgument(arg, depth)
+			expr, correlated := correlateBoundExpr(arg, depth)
 			if correlated {
 				for inner := b.ctx; inner != nil && inner != ctx; inner = inner.parent {
 					inner.isCorrelated = true
@@ -3508,16 +3516,11 @@ func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, 
 	return nil, false
 }
 
-func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
+func correlateBoundExpr(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 	expr := DeepCopyExpr(arg)
 	correlated := false
 
-	var rewrite func(*plan.Expr)
-	rewrite = func(current *plan.Expr) {
-		if current == nil {
-			return
-		}
-
+	_ = visitPlanExprTree(expr, func(current *plan.Expr) error {
 		switch item := current.Expr.(type) {
 		case *plan.Expr_Col:
 			if depth > 0 {
@@ -3531,40 +3534,9 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 		case *plan.Expr_Corr:
 			item.Corr.Depth += depth
 			correlated = true
-		case *plan.Expr_Lit:
-			rewrite(item.Lit.Src)
-		case *plan.Expr_F:
-			for _, child := range item.F.Args {
-				rewrite(child)
-			}
-		case *plan.Expr_W:
-			rewrite(item.W.WindowFunc)
-			for _, child := range item.W.PartitionBy {
-				rewrite(child)
-			}
-			for _, orderBy := range item.W.OrderBy {
-				if orderBy != nil {
-					rewrite(orderBy.Expr)
-				}
-			}
-			if item.W.Frame != nil {
-				if item.W.Frame.Start != nil {
-					rewrite(item.W.Frame.Start.Val)
-				}
-				if item.W.Frame.End != nil {
-					rewrite(item.W.Frame.End.Val)
-				}
-			}
-		case *plan.Expr_Sub:
-			rewrite(item.Sub.Child)
-		case *plan.Expr_List:
-			for _, child := range item.List.List {
-				rewrite(child)
-			}
 		}
-	}
-
-	rewrite(expr)
+		return nil
+	})
 	return expr, correlated
 }
 
@@ -5452,6 +5424,10 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 // or SET bitmap.  Keep this narrowly structural: only the wrappers made by
 // makeEnumOrSetDisplayValue are unwrapped.
 func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
+	return storedMySQLSpecialTypeExprForBuilder(expr, nil)
+}
+
+func storedMySQLSpecialTypeExprForBuilder(expr *Expr, builder *QueryBuilder) (*Expr, bool) {
 	if isSetDisplayValueExpr(expr) {
 		return storedSetBitmapExpr(expr)
 	}
@@ -5459,7 +5435,7 @@ func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
 		return expr, false
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCall(fn) {
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCallForBuilder(fn, builder) {
 		return expr, false
 	}
 	return DeepCopyExpr(fn.Args[1]), true
@@ -5668,11 +5644,17 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			// Keep the ordinal available until the comparison is bound.
 			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
 		case (op == "=" || op == "<>" || op == "!=") && enumPlainTextLiteral(leftItems[i]):
-			selected, found := enumComparisonCollation([]*Expr{leftItems[i], project}, subCtx)
+			// Resolve a direct display wrapper once. Both collation selection and
+			// ordinal recovery otherwise validate the same member domain.
+			comparisonProject := project
+			if raw, ok := storedMySQLSpecialTypeExprForBuilder(project, b.builder); ok && isEnumPlanType(&raw.Typ) {
+				comparisonProject = raw
+			}
+			selected, found := enumComparisonCollation([]*Expr{leftItems[i], comparisonProject}, subCtx)
 			if !found || selected.identity != types.EnumCollationGeneralCI {
 				continue
 			}
-			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
+			recovered, changed, err = enumComparisonOrdinal(comparisonProject, subCtx, b.builder)
 		default:
 			continue
 		}

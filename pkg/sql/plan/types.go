@@ -312,9 +312,13 @@ type QueryBuilder struct {
 	preserveInsertProjection         map[int32]struct{}
 	preserveScanProjection           map[int32]struct{}
 	positionalSinkScans              map[int32]struct{}
-	dmlRowFilters                    map[int32]struct{}
+	rowBoundFilters                  map[int32]struct{}
 	repeatedUpdateStats              map[int32]repeatedUpdateStatsHint
 	equalityRowBounds                map[*plan.Expr]float64
+
+	// Domain metadata is reused only while this statement is being planned.
+	enumDomains    map[enumDomainKey]*enumDomainInfo
+	lastEnumDomain *enumDomainInfo
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32
@@ -528,6 +532,8 @@ type BindContext struct {
 	isDistinct                   bool
 	normalizeGroupingSetDistinct bool
 	isCorrelated                 bool
+	existenceOnly                bool
+	witnessJoin                  bool
 	hasSingleRow                 bool
 	isGroupingSet                bool
 
@@ -581,6 +587,7 @@ type BindContext struct {
 
 	aliasMap       map[string]*aliasItem
 	aliasFrequency map[string]int
+	outerAliasRefs int // uses of this SELECT's aliases by nested queries
 
 	bindings       []*Binding
 	bindingByTag   map[int32]*Binding //rel_pos
