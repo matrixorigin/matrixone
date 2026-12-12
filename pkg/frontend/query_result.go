@@ -219,6 +219,15 @@ func saveBatch(ctx context.Context, ses *Session, bat *batch.Batch) error {
 		return err
 	}
 	n := uint64(bat.RowCount())
+	if n == 0 {
+		for _, vec := range bat.Vecs {
+			if vec.GetType().Oid == types.T_any {
+				// A zero-row NULL projection can be read from its saved
+				// column metadata. The object writer requires concrete types.
+				return nil
+			}
+		}
+	}
 	ses.queryRowCount += n
 
 	s := ses.curResultSize + float64(bat.Size())/(1024*1024)
@@ -395,10 +404,8 @@ func saveQueryResult2(execCtx *ExecCtx, crs *perfcounter.CounterSet, bat *batch.
 	if canSaveQueryResult(execCtx.reqCtx, ses) {
 		newCtx := perfcounter.AttachS3RequestKey(execCtx.reqCtx, crs)
 		if bat == nil {
-			// A query that produced zero rows sends no data batches, so the
-			// meta would have no block file to reference and result_scan
-			// rejects the saved result (issue #30553). Stage one typed empty
-			// block first, mirroring the cursor path's FinishStage handling.
+			// Mirror FinishStage by staging an empty block for a zero-row
+			// result. saveBatch leaves untyped NULL in the column metadata.
 			if ses.queryRowCount == 0 && ses.blockIdx == 0 && ses.rs != nil && len(ses.rs.ResultCols) > 0 {
 				empty := batch.NewWithSize(len(ses.rs.ResultCols))
 				for i, col := range ses.rs.ResultCols {

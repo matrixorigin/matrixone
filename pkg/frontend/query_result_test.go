@@ -151,6 +151,36 @@ func TestReadSavedLegacyEmptyQueryResult(t *testing.T) {
 	}
 }
 
+func TestSaveUntypedEmptyQueryResultUsesMetadata(t *testing.T) {
+	ctx := t.Context()
+	ses := newValidateSession(t)
+	fs := installReturningAccountingFileService(t, ses)
+	owner := &TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID}
+	ses.SetTenantInfo(owner)
+	id := uuid.New()
+	ses.SetStmtId(id)
+	ses.limitResultSize = 1
+	ses.createdTime = time.Now()
+	ses.expiredTime = ses.createdTime.Add(time.Hour)
+	ses.rs = &plan.ResultColDef{ResultCols: []*plan.ColDef{
+		{Name: "typed", Typ: plan.Type{Id: int32(types.T_int64)}},
+		{Name: "untyped", Typ: plan.Type{Id: int32(types.T_any)}},
+	}}
+	empty := batch.NewWithSize(len(ses.rs.ResultCols))
+	for i, col := range ses.rs.ResultCols {
+		empty.Vecs[i] = vector.NewVec(vector.ProtoTypeToType(col.Typ))
+	}
+	defer empty.Clean(ses.GetMemPool())
+
+	require.NoError(t, saveBatch(ctx, ses, empty))
+	require.Zero(t, ses.blockIdx)
+	require.NoError(t, saveMeta(ctx, ses))
+	cols, path, err := readSavedQueryResult(ctx, fs, owner.Tenant, owner, id.String())
+	require.NoError(t, err)
+	require.Empty(t, path)
+	require.Equal(t, ses.rs.ResultCols, cols)
+}
+
 // Tests that seed a synthetic role policy can use it without a storage engine
 // or a logtail subscription. Empty seeds are meaningful for protocol fixtures.
 func stubSeededRoleRuleCache(t *testing.T) {
