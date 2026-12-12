@@ -302,10 +302,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		}
 	}
 
-	if autoIncrement != nil {
-		if !tableHasAutoIncrementColumn(copyTableDef) {
-			return nil, moerr.NewInvalidInputf(ctx, "Table '%s' does not have an AUTO_INCREMENT column", tableDef.Name)
-		}
+	if autoIncrement != nil && tableHasAutoIncrementColumn(copyTableDef) {
 		copyTableDef.AutoIncrOffset = autoIncrement.GetAlterAutoIncrement().NewOffset
 		alterTablePlan.Actions = append(alterTablePlan.Actions, autoIncrement)
 	}
@@ -583,10 +580,28 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if algorithm == plan.AlterTable_COPY {
+		// A lone ignored option must not rebuild the table, even with a COPY hint.
+		if !tableHasAutoIncrementColumn(tableDef) && onlyAutoIncrementOptions(stmt.Options) {
+			return buildAlterTableInplace(stmt, ctx)
+		}
 		return buildAlterTableCopy(stmt, ctx)
 	} else {
 		return buildAlterTableInplace(stmt, ctx)
 	}
+}
+
+func onlyAutoIncrementOptions(options []tree.AlterTableOption) bool {
+	reset := false
+	for _, opt := range options {
+		switch opt.(type) {
+		case *tree.TableOptionAutoIncrement:
+			reset = true
+		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+		default:
+			return false
+		}
+	}
+	return reset
 }
 
 // allowTempTableAlterForIndex returns true if the alter table statement
@@ -628,6 +643,12 @@ func ResolveAlterTableAlgorithm(
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
 	algorithm = plan.AlterTable_COPY
 
+	// INPLACE still addresses allocator rows by the old column name.
+	// COPY seeds a replacement row under the final name after copying data.
+	reset := slices.ContainsFunc(validAlterSpecs, func(opt tree.AlterTableOption) bool {
+		_, ok := opt.(*tree.TableOptionAutoIncrement)
+		return ok
+	})
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
 Loop:
 	for _, spec := range validAlterSpecs {
@@ -687,6 +708,12 @@ Loop:
 		case *tree.AlterTableChangeColumnClause:
 			algorithm = plan.AlterTable_COPY
 		case *tree.AlterTableRenameColumnClause:
+			if reset && tableDef != nil {
+				if col := FindColumn(tableDef.Cols, option.OldColumnName.ColName()); col != nil && col.Typ.AutoIncr && !col.Hidden {
+					algorithm = plan.AlterTable_COPY
+					break Loop
+				}
+			}
 			requiresRebuild, err := renameColumnRequiresPluginIndexRebuild(tableDef, option.OldColumnName.ColName())
 			if err != nil {
 				return plan.AlterTable_DEFAULT, err

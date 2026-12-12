@@ -61,7 +61,7 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		autoIncrCol := getTableAutoIncrCol(engineDefs)
 		if autoIncrCol != "" {
 			autoIncrement, err := getCurrentValue(
-				proc.Ctx,
+				incrservice.WithAutoIncrementEpoch(proc.Ctx, relation.GetTableDef(proc.Ctx).GetAutoIncrEpoch(), proc.GetTxnOperator()),
 				proc.GetService(),
 				tableId,
 				autoIncrCol,

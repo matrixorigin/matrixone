@@ -589,6 +589,10 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 	if err != nil {
 		return err
 	}
+	// An ignored option still requires the target relation to exist.
+	if len(qry.Actions) == 0 && qry.AlterPartition == nil {
+		return nil
+	}
 	tblId := rel.GetTableID(c.proc.Ctx)
 	extra := rel.GetExtraInfo()
 
@@ -5105,6 +5109,12 @@ func (c *Compile) appendAlterAutoIncrementReqs(
 	}
 
 	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
+	epoch := tableDef.AutoIncrEpoch
+	for _, req := range *reqs {
+		if req.GetUpdateAutoIncrement() != nil {
+			epoch++
+		}
+	}
 	for _, col := range incrservice.GetUserAutoColumnFromDef(tableDef) {
 		targetCol := plan2.FindColumnByColId(
 			targetTableDef.Cols,
@@ -5132,8 +5142,9 @@ func (c *Compile) appendAlterAutoIncrementReqs(
 		); err != nil {
 			return err
 		}
+		epoch++
 		if err = svc.SetOffset(
-			c.proc.Ctx,
+			incrservice.WithAutoIncrementEpoch(c.proc.Ctx, epoch, c.proc.GetTxnOperator()),
 			tid,
 			targetCol.Name,
 			offset,

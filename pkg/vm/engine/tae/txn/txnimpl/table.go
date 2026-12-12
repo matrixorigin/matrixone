@@ -124,7 +124,10 @@ type txnTable struct {
 	// legitimately use both the committed version and the version created by
 	// its own ALTER TABLE.
 	expectedAutoIncrEpochs map[uint32]struct{}
-	autoIncrementAlter     bool
+	// Repeated ALTERs coalesce into one MVCC node. Remember every epoch
+	// actually installed by this transaction, including intermediate ones.
+	localAutoIncrEpochs map[uint32]struct{}
+	autoIncrementAlter  bool
 }
 
 func (tbl *txnTable) validateAutoIncrementDMLOrder() error {
@@ -191,7 +194,8 @@ func (tbl *txnTable) validateAutoIncrEpoch() error {
 		tbl.entry.RUnlock()
 
 		for expected := range tbl.expectedAutoIncrEpochs {
-			if expected != baseEpoch && (!hasLocalEpoch || expected != localEpoch) {
+			_, produced := tbl.localAutoIncrEpochs[expected]
+			if expected != baseEpoch && (!hasLocalEpoch || (expected != localEpoch && !produced)) {
 				return moerr.NewTxnNeedRetryWithDefChangedNoCtx()
 			}
 		}
@@ -1183,6 +1187,10 @@ func (tbl *txnTable) AlterTable(ctx context.Context, req *apipb.AlterTableReq) e
 	}
 	if req.Kind == apipb.AlterKind_UpdateAutoIncrement {
 		tbl.autoIncrementAlter = true
+		if tbl.localAutoIncrEpochs == nil {
+			tbl.localAutoIncrEpochs = make(map[uint32]struct{})
+		}
+		tbl.localAutoIncrEpochs[newSchema.Extra.AutoIncrEpoch] = struct{}{}
 	}
 
 	tbl.dataTable.schema = newSchema // update new schema to txn local schema

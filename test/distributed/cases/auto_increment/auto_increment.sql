@@ -450,4 +450,7 @@ select id from alter_ai order by id;
 alter table alter_ai auto_increment = 700, algorithm = copy;
 insert into alter_ai values (null);
 select id from alter_ai order by id;
+alter table alter_ai rename column id to k, auto_increment = 800;
+insert into alter_ai values (null);
+select k from alter_ai order by k;
 drop table alter_ai;

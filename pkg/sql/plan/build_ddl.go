@@ -4701,10 +4701,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 				updateSqls = append(updateSqls, getSqlForRenameTable(databaseName, oldName, newName)...)
 			}
 		case *tree.TableOptionAutoIncrement:
-			if !tableHasAutoIncrementColumn(tableDef) {
-				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "Table '%s' does not have an AUTO_INCREMENT column", tableDef.Name)
+			if tableHasAutoIncrementColumn(tableDef) {
+				alterTable.Actions[i] = alterAutoIncrementAction(opt.Value)
 			}
-			alterTable.Actions[i] = alterAutoIncrementAction(opt.Value)
 		case *tree.AlterOptionAlgorithm:
 			// algorithm hint already consumed by ResolveAlterTableAlgorithm
 			alterTable.Actions[i] = nil
@@ -4822,6 +4821,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 		}
 	}
 
+	alterTable.Actions = slices.DeleteFunc(alterTable.Actions, func(action *plan.AlterTable_Action) bool { return action == nil })
 	if alterTable.CopyTableDef != nil {
 		alterTable.Actions = append(alterTable.Actions, &plan.AlterTable_Action{
 			Action: &plan.AlterTable_Action_AlterReplaceDef{

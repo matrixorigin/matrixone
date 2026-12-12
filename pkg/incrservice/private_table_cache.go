@@ -173,9 +173,14 @@ func (c *lazyPrivateTableCache) insertAutoValues(ctx context.Context, tableID ui
 	return cache.insertAutoValues(ctx, tableID, vecs, rows, estimate)
 }
 func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64, col string) (uint64, error) {
-	cache, err := c.load(ctx)
-	if err != nil {
-		return 0, err
+	c.mu.Lock()
+	cache := c.mu.cache
+	if cache != nil {
+		cache.acquire()
+	}
+	c.mu.Unlock()
+	if cache == nil {
+		return nextColumnValue(c.cols, col), nil
 	}
 	defer cache.release()
 	return cache.currentValue(ctx, tableID, col)

@@ -28,6 +28,7 @@ import (
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -791,8 +792,8 @@ func TestSetOffsetRollbackKeepsCommittedOffsetAndSafelyRebuildsCache(t *testing.
 		input = newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		lastAfterRollback, err := s.InsertValues(ctx, 0, autoIncrEpoch, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Greater(t, lastAfterRollback, committedOffset)
-		require.Greater(t, lastAfterRollback, lastBeforeAlter)
+		require.Equal(t, lastBeforeAlter+1, lastAfterRollback)
+		require.LessOrEqual(t, lastAfterRollback, committedOffset)
 	})
 }
 
@@ -2163,4 +2164,97 @@ func TestInsertValuesReportsFirstGeneratedUserColumn(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint64(22), last, "first explicit: the later generated column")
 		})
+}
+
+func reviewInsertID[T int8 | int64](t *testing.T, ctx context.Context, s *service, op client.TxnOperator, epoch uint32, typ types.T) uint64 {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	v := vector.NewVec(typ.ToType())
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendFixed[T](v, 0, true, mp))
+	id, err := s.InsertValues(ctx, 0, epoch, op, []*vector.Vector{v}, 1, 0)
+	require.NoError(t, err)
+	return id
+}
+
+func TestReviewAutoIncrementMetadata(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		store := NewMemStore()
+		warm := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer warm.Close()
+		cold := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer cold.Close()
+		def := newTestTableDef(1)
+		require.NoError(t, store.Create(ctx, 0, def, nil))
+		require.Equal(t, uint64(1), reviewInsertID[int64](t, ctx, warm, nil, 0, types.T_int64))
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		require.NoError(t, cold.SetOffset(ctx, 0, def[0].ColName, 499, op))
+		v, err := cold.CurrentValue(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName)
+		require.NoError(t, err)
+		require.Equal(t, uint64(500), v)
+		require.NoError(t, op.Commit(ctx))
+		for _, s := range []*service{cold, warm, cold} {
+			v, err = s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName)
+			require.NoError(t, err)
+			require.Equal(t, uint64(500), v)
+		}
+		require.Nil(t, cold.getTableCache(0))
+		require.Equal(t, uint64(500), reviewInsertID[int64](t, ctx, cold, nil, 1, types.T_int64))
+		v, err = cold.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName)
+		require.NoError(t, err)
+		require.Equal(t, uint64(501), v)
+	})
+}
+
+func TestReviewTinyIntRollback(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		store := NewMemStore()
+		s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer s.Close()
+		def := newTestTableDef(1)
+		require.NoError(t, store.Create(ctx, 0, def, nil))
+		require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, s, nil, 0, types.T_int8))
+		original := s.getTableCache(0)
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		require.NoError(t, s.SetOffset(ctx, 0, def[0].ColName, 49, op))
+		require.NoError(t, op.Rollback(ctx))
+		require.Same(t, original, s.getTableCache(0))
+		require.Equal(t, uint64(2), reviewInsertID[int8](t, ctx, s, nil, 0, types.T_int8))
+		op, err = tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		require.NoError(t, s.SetOffset(ctx, 0, def[0].ColName, 49, op))
+		require.NoError(t, op.Commit(ctx))
+		require.Nil(t, s.getTableCache(0))
+		require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+	})
+}
+
+func TestReviewCreatorResetEpoch(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		s := NewIncrService("", NewMemStore(), Config{CountPerAllocate: 10000}).(*service)
+		defer s.Close()
+		def := newTestTableDef(1)
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		require.NoError(t, s.Create(ctx, 0, def, op))
+		require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName, 499, op))
+		_, err = s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
+		require.Equal(t, uint64(500), reviewInsertID[int64](t, ctx, s, op, 1, types.T_int64))
+		require.NoError(t, op.Commit(ctx))
+		require.Equal(t, uint32(1), s.getTableCache(0).epoch())
+		require.Equal(t, uint64(501), reviewInsertID[int64](t, ctx, s, nil, 1, types.T_int64))
+	})
 }

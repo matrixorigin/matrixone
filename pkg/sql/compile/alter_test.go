@@ -626,7 +626,7 @@ func TestAppendAlterAutoIncrementReqsRespectsMax(t *testing.T) {
 	}
 	autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
 	autoSvc.EXPECT().SetOffset(
-		c.proc.Ctx,
+		incrservice.WithAutoIncrementEpoch(c.proc.Ctx, 1, c.proc.GetTxnOperator()),
 		tableDef.TblId,
 		"id",
 		uint64(140),
@@ -697,7 +697,7 @@ func TestAppendAlterAutoIncrementReqsDiscardsResetAfterCancellation(t *testing.T
 	}}}
 	autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
 	autoSvc.EXPECT().SetOffset(
-		ctx, tableDef.TblId, "id", uint64(99), c.proc.GetTxnOperator(),
+		incrservice.WithAutoIncrementEpoch(ctx, 1, c.proc.GetTxnOperator()), tableDef.TblId, "id", uint64(99), c.proc.GetTxnOperator(),
 	).DoAndReturn(func(context.Context, uint64, string, uint64, client.TxnOperator) error {
 		cancel()
 		return nil

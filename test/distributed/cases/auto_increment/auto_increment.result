@@ -689,4 +689,12 @@ id
 500
 501
 700
+alter table alter_ai rename column id to k, auto_increment = 800;
+insert into alter_ai values (null);
+select k from alter_ai order by k;
+k
+500
+501
+700
+800
 drop table alter_ai;

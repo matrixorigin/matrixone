@@ -103,10 +103,42 @@ func TestAlterTableAutoIncrementPlan(t *testing.T) {
 	}
 }
 
-func TestAlterTableAutoIncrementRejectsTableWithoutUserAutoColumn(t *testing.T) {
-	_, err := buildSingleStmt(NewMockOptimizer(false), t,
-		`ALTER TABLE constraint_test.t1 AUTO_INCREMENT = 100;`)
-	require.ErrorContains(t, err, "does not have an AUTO_INCREMENT column")
+func TestReviewAutoIncrementNoUserColumn(t *testing.T) {
+	for _, suffix := range []string{"", ", algorithm=copy", ", comment='keep'", ", add column extra int"} {
+		mock := newAutoIncrementAlterOptimizer()
+		mock.ctxt.tables["auto_incr_t"].Cols[0].Typ.AutoIncr = false
+		p, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t auto_increment=10"+suffix)
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		for _, a := range alter.Actions {
+			require.Nil(t, a.GetAlterAutoIncrement())
+		}
+		switch suffix {
+		case ", add column extra int":
+			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+			require.NotNil(t, FindColumn(alter.CopyTableDef.Cols, "extra"))
+		case ", comment='keep'":
+			require.Len(t, alter.Actions, 1)
+			require.Equal(t, "keep", alter.Actions[0].GetAlterComment().NewComment)
+		default:
+			require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			require.Empty(t, alter.Actions)
+		}
+	}
+}
+
+func TestReviewRenameAutoIncrementCopy(t *testing.T) {
+	for _, options := range []string{"rename column id to k, auto_increment=500", "auto_increment=500, rename column id to k"} {
+		mock := newAutoIncrementAlterOptimizer()
+		mock.ctxt.tables["auto_incr_t"].Cols[0].OriginName = "id"
+		p, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t "+options)
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+		require.True(t, FindColumn(alter.CopyTableDef.Cols, "k").Typ.AutoIncr)
+		require.Equal(t, uint64(499), alter.CopyTableDef.AutoIncrOffset)
+		require.Contains(t, alter.InsertTmpDataSql, "`id`")
+	}
 }
 
 func TestAlterTable1(t *testing.T) {
