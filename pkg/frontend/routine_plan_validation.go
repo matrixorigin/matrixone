@@ -357,8 +357,8 @@ func validateRoutinePlanDependencies(ctx context.Context, ses FeSession, p *plan
 			if language == udf.LanguagePython && !strings.EqualFold(revisionSecurityType, "INVOKER") {
 				return false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine catalog security type is not INVOKER")
 			}
-			if language == udf.LanguageSQL && !strings.EqualFold(revisionSecurityType, "DEFINER") {
-				return false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL routine catalog security type is not DEFINER")
+			if inProcessRoutineLanguage(language) && !strings.EqualFold(revisionSecurityType, "DEFINER") {
+				return false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine catalog security type is not DEFINER", language)
 			}
 			identityValid := routinePlanCatalogIdentityValidForLanguage(
 				language,
@@ -424,11 +424,11 @@ func routinePlanCatalogIdentityValidForLanguage(
 	definitionSchema int64,
 	revisionABI, revisionAdapter, revisionSDK, revisionNullPolicy string,
 ) bool {
-	if language == udf.LanguageSQL {
-		expectedFingerprint, err := function.SQLRoutineFingerprint(rawBody, revisionArgTypes, revisionRetType)
+	if schemaVersion, inProcess := udf.InProcessDefinitionSchemaVersion(language); inProcess {
+		expectedFingerprint, err := function.InProcessRoutineFingerprint(language, rawBody, revisionArgTypes, revisionRetType)
 		return err == nil &&
 			fingerprint == expectedFingerprint &&
-			definitionSchema == int64(udf.SQLDefinitionSchemaVersion) &&
+			definitionSchema == int64(schemaVersion) &&
 			revisionABI == "" && revisionAdapter == "" && revisionSDK == "" &&
 			revisionNullPolicy == udf.NullCallHandler
 	}
@@ -517,12 +517,12 @@ func validateRoutinePlanDependencyShape(dependency *planpb.RoutinePlanDependency
 		if !udf.IsSHA256Digest(dependency.ArtifactDigest) || !udf.IsSHA256Digest(dependency.EnvironmentDigest) {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine plan dependency integrity is incomplete")
 		}
-	case udf.LanguageSQL:
+	case udf.LanguageSQL, udf.LanguageStarlark:
 		if dependency.SecurityMode == "" {
-			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL routine plan dependency has no security mode")
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine plan dependency has no security mode", dependency.Language)
 		}
 		if dependency.ArtifactDigest != "" || dependency.EnvironmentDigest != "" {
-			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL routine plan dependency has external integrity fields")
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine plan dependency has external integrity fields", dependency.Language)
 		}
 	default:
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: routine plan dependency language %q is unsupported", dependency.Language)

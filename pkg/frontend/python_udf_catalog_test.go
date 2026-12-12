@@ -847,6 +847,75 @@ func TestPersistSQLReplacePublishesNextImmutableRevision(t *testing.T) {
 	require.Contains(t, bh.executedSqls[6], "active_revision = 3, namespace_version = 6")
 }
 
+// A Starlark function publishes revisions under the same in-process contract
+// as SQL, with its own fingerprint; the language must match on both sides.
+func TestReadSQLRevisionReadsStarlarkRevisions(t *testing.T) {
+	const functionID = int64(94)
+	const args = `[{"name":"value","type":"bigint"}]`
+	const argTypes = `["bigint"]`
+	const retType = "bigint"
+	body, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
+	require.NoError(t, err)
+	fingerprint, err := function.StarlarkRoutineFingerprint(body, argTypes, retType)
+	require.NoError(t, err)
+	sqlFingerprint, err := function.SQLRoutineFingerprint(body, argTypes, retType)
+	require.NoError(t, err)
+	baseSQL := fmt.Sprintf("select active_revision, namespace_version, security_type from mo_catalog.mo_user_defined_function where function_id = %d;", functionID)
+	revisionSQL := fmt.Sprintf("select revision, args, arg_types, body, rettype, language, definition_schema_version, definition_fingerprint, volatility, null_policy, security_type from mo_catalog.mo_function_revisions where function_id = %d and revision = 1 and namespace_version = 1;", functionID)
+	setup := func(language, candidateFingerprint string) *backgroundExecTest {
+		base := &MysqlResultSet{}
+		for _, name := range []string{"active_revision", "namespace_version", "security_type"} {
+			column := &MysqlColumn{}
+			column.SetName(name)
+			column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+			if name == "security_type" {
+				column.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+			}
+			base.AddColumn(column)
+		}
+		base.AddRow([]interface{}{int64(1), int64(1), "DEFINER"})
+		revision := &MysqlResultSet{}
+		for _, name := range []string{"revision", "args", "arg_types", "body", "rettype", "language", "definition_schema_version", "definition_fingerprint", "volatility", "null_policy", "security_type"} {
+			column := &MysqlColumn{}
+			column.SetName(name)
+			column.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+			if name == "revision" || name == "definition_schema_version" {
+				column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+			}
+			revision.AddColumn(column)
+		}
+		revision.AddRow([]interface{}{int64(1), args, argTypes, body, retType, language, int64(udf.StarlarkDefinitionSchemaVersion), candidateFingerprint, "VOLATILE", udf.NullCallHandler, "DEFINER"})
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2result[baseSQL] = base
+		bh.sql2result[revisionSQL] = revision
+		return bh
+	}
+
+	got, found, err := readSQLRevision(context.Background(), setup(udf.LanguageStarlark, fingerprint), functionID, udf.LanguageStarlark, nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, body, got.Body)
+	require.Equal(t, udf.LanguageStarlark, got.Language)
+	require.Equal(t, fingerprint, got.DefinitionFingerprint)
+
+	// A SQL fingerprint does not authenticate a Starlark body.
+	_, found, err = readSQLRevision(context.Background(), setup(udf.LanguageStarlark, sqlFingerprint), functionID, udf.LanguageStarlark, nil)
+	require.ErrorContains(t, err, "Starlark function 94 revision fingerprint mismatch")
+	require.False(t, found)
+
+	// A revision of one language never serves an identity of the other.
+	_, found, err = readSQLRevision(context.Background(), setup(udf.LanguageStarlark, fingerprint), functionID, udf.LanguageSQL, nil)
+	require.ErrorContains(t, err, "revision contract is not supported")
+	require.False(t, found)
+	_, found, err = readSQLRevision(context.Background(), setup(udf.LanguageSQL, fingerprint), functionID, udf.LanguageStarlark, nil)
+	require.ErrorContains(t, err, "revision contract is not supported")
+	require.False(t, found)
+
+	_, _, err = readSQLRevision(context.Background(), setup(udf.LanguageStarlark, fingerprint), functionID, udf.LanguagePython, nil)
+	require.ErrorContains(t, err, "no in-process revision contract")
+}
+
 func TestReadSQLRevisionBindsActiveHeadAndRejectsTampering(t *testing.T) {
 	const functionID = int64(93)
 	const args = `[{"name":"value","type":"bigint"}]`
@@ -892,7 +961,7 @@ func TestReadSQLRevisionBindsActiveHeadAndRejectsTampering(t *testing.T) {
 	bh.init()
 	bh.sql2result[baseSQL] = newBase()
 	bh.sql2result[revisionSQL] = newRevision(body, fingerprint)
-	got, found, err := readSQLRevision(context.Background(), bh, functionID, nil)
+	got, found, err := readSQLRevision(context.Background(), bh, functionID, udf.LanguageSQL, nil)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(1), got.Revision)
@@ -902,7 +971,7 @@ func TestReadSQLRevisionBindsActiveHeadAndRejectsTampering(t *testing.T) {
 	bh.init()
 	bh.sql2result[baseSQL] = newBase()
 	bh.sql2result[revisionSQL] = newRevision(body, strings.Repeat("a", 64))
-	_, found, err = readSQLRevision(context.Background(), bh, functionID, nil)
+	_, found, err = readSQLRevision(context.Background(), bh, functionID, udf.LanguageSQL, nil)
 	require.ErrorContains(t, err, "fingerprint mismatch")
 	require.False(t, found)
 
@@ -1003,7 +1072,7 @@ func TestReadSQLRevisionBindsActiveHeadAndRejectsTampering(t *testing.T) {
 				tc.mutateVersion(version)
 			}
 			background.sql2result[revisionSQL] = version
-			_, found, err := readSQLRevision(context.Background(), background, functionID, nil)
+			_, found, err := readSQLRevision(context.Background(), background, functionID, udf.LanguageSQL, nil)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				require.False(t, found)
@@ -1243,7 +1312,7 @@ const restoredHeadPageFixtureQuery = `with head_page as (
 			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
 			signature_fingerprint, language, security_type
 		from mo_catalog.mo_user_defined_function
-		where lower(language) in ("python", "sql") order by function_id limit 128)
+		where lower(language) in ("python", "sql", "starlark") order by function_id limit 128)
 		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
 		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),
 		f.canonical_input_descriptor, f.return_descriptor,
@@ -1400,6 +1469,44 @@ func TestValidateRestoredSharedCatalogHeadsChecksSQLRevision(t *testing.T) {
 		validateRestoredFunctionCatalogHeads(context.Background(), b, context.Background()),
 		"head fingerprint does not match",
 	)
+}
+
+func TestValidateRestoredSharedCatalogHeadsChecksStarlarkRevision(t *testing.T) {
+	argTypes := `["bigint"]`
+	retType := "bigint"
+	body, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
+	require.NoError(t, err)
+	fingerprint, err := function.StarlarkRoutineFingerprint(body, argTypes, retType)
+	require.NoError(t, err)
+	sqlFingerprint, err := function.SQLRoutineFingerprint(body, argTypes, retType)
+	require.NoError(t, err)
+	newResult := func(body, digest, security string) *MysqlResultSet {
+		result := &MysqlResultSet{}
+		for index := 0; index < 16; index++ {
+			column := &MysqlColumn{}
+			column.SetName(fmt.Sprintf("column_%d", index))
+			column.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+			result.AddColumn(column)
+		}
+		result.AddRow([]interface{}{
+			"46", "1", "1", "1", "1", "", "", "0", "",
+			argTypes, retType, body, string(tree.STARLARK), digest,
+			security, security,
+		})
+		return result
+	}
+	validate := func(result *MysqlResultSet) error {
+		b := &backgroundExecTest{}
+		b.init()
+		b.sql2result[restoredHeadPageFixtureQuery] = result
+		return validateRestoredFunctionCatalogHeads(context.Background(), b, context.Background())
+	}
+
+	require.NoError(t, validate(newResult(body, fingerprint, "DEFINER")))
+	require.ErrorContains(t, validate(newResult(body, sqlFingerprint, "DEFINER")),
+		"restored starlark function 46 head fingerprint does not match")
+	require.ErrorContains(t, validate(newResult(body, fingerprint, "INVOKER")),
+		"inconsistent security contract")
 }
 
 func TestReadPythonRevisionRequiresPersistedIdentitySignature(t *testing.T) {

@@ -165,8 +165,9 @@ func (node *FunctionName) Free() {
 type FunctionLanguage string
 
 const (
-	SQL    FunctionLanguage = "sql"
-	PYTHON FunctionLanguage = "python"
+	SQL      FunctionLanguage = "sql"
+	PYTHON   FunctionLanguage = "python"
+	STARLARK FunctionLanguage = "starlark"
 )
 
 type CreateFunction struct {
@@ -210,6 +211,14 @@ func (node *CreateFunction) Valid() error {
 	case string(SQL):
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("import")
+		}
+		if node.Mode != "" || node.NullPolicy != "" {
+			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
+		}
+		return nil
+	case string(STARLARK):
+		if node.Import {
+			return moerr.NewInvalidInputNoCtx("Starlark functions take an inline body; IMPORT is not supported")
 		}
 		if node.Mode != "" || node.NullPolicy != "" {
 			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")

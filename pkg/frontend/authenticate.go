@@ -12808,8 +12808,41 @@ func canonicalPythonInputDescriptor(
 	return inputDescriptor, err
 }
 
+// newStarlarkFunctionBody returns the catalog body of a Starlark CREATE
+// FUNCTION after checking its signature and running its top level once.
+func newStarlarkFunctionBody(ctx context.Context, cf *tree.CreateFunction) (string, error) {
+	argTypes := make([]types.Type, len(cf.Args))
+	for i, arg := range cf.Args {
+		decl, ok := arg.(*tree.FunctionArgDecl)
+		if !ok {
+			return "", moerr.NewInvalidInputNoCtxf("Starlark function argument %d has no type", i+1)
+		}
+		typ, err := plan2.GetFunctionTypeFromAst(decl.Type)
+		if err != nil {
+			return "", err
+		}
+		argTypes[i] = typ
+	}
+	retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
+	if err != nil {
+		return "", err
+	}
+	if err := function.CheckStarlarkSignature(argTypes, retType); err != nil {
+		return "", err
+	}
+	body, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody(cf.Handler, cf.Body))
+	if err != nil {
+		return "", moerr.NewInvalidInputNoCtxf("%v", err)
+	}
+	if err := function.ValidateStarlarkRoutine(ctx, body, len(argTypes)); err != nil {
+		return "", err
+	}
+	return body, nil
+}
+
 func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.CreateFunction) (err error) {
 	isPython := strings.EqualFold(cf.Language, string(tree.PYTHON))
+	isStarlark := strings.EqualFold(cf.Language, string(tree.STARLARK))
 	var retTypeStr string
 	var dbName string
 	var dbExists bool
@@ -12906,7 +12939,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 
 	sqlMode := sessionSQLModeForParser(ses)
 	var body string
-	if !isPython {
+	if isStarlark {
+		// Check the whole definition before the catalog transaction: the
+		// types must map to Starlark, and the body must run and define a
+		// handler that takes every argument. A failed CREATE writes nothing.
+		body, err = newStarlarkFunctionBody(execCtx.reqCtx, cf)
+		if err != nil {
+			return err
+		}
+	} else if !isPython {
 		body = encodeSQLUdfDefinitionBody(cf.Body, sqlMode)
 	} else {
 		if cf.Import {
@@ -13343,6 +13384,11 @@ func persistUserDefinedFunction(
 		if err != nil {
 			return err
 		}
+		if !revisionCatalogReady && strings.EqualFold(definition.lang, string(tree.STARLARK)) {
+			// Only SQL keeps a revision-less legacy path. A Starlark function
+			// runs from its revision, so it needs the revision catalog.
+			return moerr.NewNotSupportedNoCtx("Starlark functions before the function revision catalog upgrade")
+		}
 	}
 	if functionID != nil {
 		previousLanguage, err := readUserDefinedFunctionLanguage(ctx, bh, *functionID)
@@ -13674,10 +13720,17 @@ func insertPythonRevision(ctx context.Context, bh BackgroundExec, definition use
 	return bh.Exec(ctx, sql)
 }
 
+// insertSQLRevision publishes a revision of a SQL or Starlark function: both
+// use the in-process revision contract.
 func insertSQLRevision(ctx context.Context, bh BackgroundExec, definition userDefinedFunctionDefinition, functionID int64, revision, namespace uint64) error {
-	fingerprint, err := function.SQLRoutineFingerprint(definition.body, definition.argTypes, definition.retType)
+	language := strings.ToLower(definition.lang)
+	schemaVersion, ok := udf.InProcessDefinitionSchemaVersion(language)
+	if !ok {
+		return moerr.NewInvalidInputNoCtxf("UNSUPPORTED_ROUTINE_VERSION: %s function has no in-process revision contract", definition.lang)
+	}
+	fingerprint, err := function.InProcessRoutineFingerprint(language, definition.body, definition.argTypes, definition.retType)
 	if err != nil {
-		return moerr.NewInvalidInputNoCtxf("SQL definition rejected before publication: %v", err)
+		return moerr.NewInvalidInputNoCtxf("%s definition rejected before publication: %v", definition.lang, err)
 	}
 	quote := func(value string) string { return escapeSQLStringForDoubleQuotes(value) }
 	created := types.CurrentTimestamp().String2(time.UTC, 0)
@@ -13689,7 +13742,7 @@ func insertSQLRevision(ctx context.Context, bh BackgroundExec, definition userDe
 		%d, %d, %d, "%s", "%s", "%s", "%s", "%s", "%s", %d, "", "", "", "", "", "%s", "VOLATILE", "%s", "%s", "DEFINER");`,
 		functionID, revision, namespace, quote(definition.name), quote(definition.args),
 		quote(definition.argTypes), quote(definition.retType), quote(definition.body), quote(definition.lang),
-		udf.SQLDefinitionSchemaVersion, quote(udf.NullCallHandler), quote(fingerprint), created,
+		schemaVersion, quote(udf.NullCallHandler), quote(fingerprint), created,
 	)
 	return bh.Exec(ctx, sql)
 }

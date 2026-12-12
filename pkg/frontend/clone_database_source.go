@@ -741,6 +741,16 @@ func validateCloneUserDefinedFunctions(functions []userDefinedFunctionDefinition
 				definition.name,
 			)
 		}
+		if strings.EqualFold(definition.lang, string(tree.STARLARK)) {
+			if _, err := function.DecodeStarlarkRoutineBody(definition.body); err != nil {
+				return moerr.NewNotSupportedNoCtxf(
+					"CREATE DATABASE CLONE with unsupported %s function %s is not supported: %v",
+					definition.lang,
+					definition.name,
+					err,
+				)
+			}
+		}
 		if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
 			if _, err := function.DecodePythonRoutineBody(definition.body); err != nil {
 				return moerr.NewNotSupportedNoCtxf(

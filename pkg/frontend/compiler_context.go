@@ -1232,8 +1232,10 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 					udf.Revision = revision.Revision
 					udf.NamespaceVersion = revision.NamespaceVersion
 				}
-			} else if udf.Language == string(tree.SQL) {
-				revision, found, revisionErr := readSQLRevision(queryCtx, bh, functionID, tcc.GetSnapshot())
+			} else if inProcessRoutineLanguage(udf.Language) {
+				// SQL and Starlark. A Starlark row without a revision keeps
+				// Revision 0, which the binder rejects.
+				revision, found, revisionErr := readSQLRevision(queryCtx, bh, functionID, udf.Language, tcc.GetSnapshot())
 				if revisionErr != nil {
 					return nil, revisionErr
 				}
@@ -1482,12 +1484,31 @@ type sqlRevisionCatalogRow struct {
 // catalog or snapshot without revision columns retains SQL compatibility through
 // its legacy row. A non-zero head with a missing or malformed revision is a
 // hard catalog error; it is never synthesized from that row.
+// inProcessRoutineLanguage reports whether language publishes revisions under
+// the in-process contract (SQL and Starlark).
+func inProcessRoutineLanguage(language string) bool {
+	_, ok := udf.InProcessDefinitionSchemaVersion(language)
+	return ok
+}
+
+// readSQLRevision reads the active revision of a function that uses the
+// in-process revision contract (SQL or Starlark) and checks that it is a
+// revision of language.
 func readSQLRevision(
 	ctx context.Context,
 	bh BackgroundExec,
 	functionID int64,
+	language string,
 	snapshot *plan2.Snapshot,
 ) (sqlRevisionCatalogRow, bool, error) {
+	expectedSchema, ok := udf.InProcessDefinitionSchemaVersion(language)
+	if !ok {
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d has no in-process revision contract", language, functionID)
+	}
+	label := "SQL"
+	if language == udf.LanguageStarlark {
+		label = "Starlark"
+	}
 
 	baseTable := "mo_catalog.mo_user_defined_function"
 	revisionTable := "mo_catalog.mo_function_revisions"
@@ -1509,13 +1530,13 @@ func readSQLRevision(
 			(snapshot != nil && snapshot.TS != nil && errors.As(err, &catalogErr) && catalogErr.ErrorCode() == moerr.ErrBadFieldError) {
 			return sqlRevisionCatalogRow{}, false, nil
 		}
-		return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision head is unavailable", functionID)
+		return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: %s function %d revision head is unavailable", label, functionID)
 	}
 	rows, err := getResultSet(ctx, bh)
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
-	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("SQL function %d revision head", functionID))
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("%s function %d revision head", label, functionID))
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
@@ -1535,7 +1556,7 @@ func readSQLRevision(
 		return sqlRevisionCatalogRow{}, false, nil
 	}
 	if activeRevision <= 0 || namespaceVersion <= 0 {
-		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL function %d has an invalid revision head", functionID)
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d has an invalid revision head", label, functionID)
 	}
 
 	bh.ClearExecResultSet()
@@ -1546,15 +1567,15 @@ func readSQLRevision(
 		revisionTable, functionID, activeRevision, namespaceVersion,
 	)); err != nil {
 		if isMissingCatalogObjectError(err) {
-			return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision table is unavailable", functionID)
+			return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: %s function %d revision table is unavailable", label, functionID)
 		}
-		return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision is unavailable", functionID)
+		return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: %s function %d revision is unavailable", label, functionID)
 	}
 	rows, err = getResultSet(ctx, bh)
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
-	row, err = exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("SQL function %d active revision", functionID))
+	row, err = exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("%s function %d active revision", label, functionID))
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
@@ -1579,7 +1600,7 @@ func readSQLRevision(
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
-	language, err := getString(5)
+	revisionLanguage, err := getString(5)
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
@@ -1604,20 +1625,20 @@ func readSQLRevision(
 		return sqlRevisionCatalogRow{}, false, err
 	}
 	if revisionValue <= 0 || uint64(revisionValue) != uint64(activeRevision) ||
-		language != string(tree.SQL) ||
-		definitionSchema != udf.SQLDefinitionSchemaVersion ||
+		revisionLanguage != language ||
+		definitionSchema != int64(expectedSchema) ||
 		volatility != "VOLATILE" || nullPolicy != udf.NullCallHandler ||
 		!strings.EqualFold(securityType, "DEFINER") ||
 		!strings.EqualFold(baseSecurityType, securityType) {
-		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision contract is not supported", functionID)
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d revision contract is not supported", label, functionID)
 	}
 	logicalArgTypes, err := userDefinedFunctionArgumentTypesFromJSON(args)
 	if err != nil || logicalArgTypes != argTypes {
-		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision argument metadata is invalid", functionID)
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d revision argument metadata is invalid", label, functionID)
 	}
-	expectedFingerprint, err := function.SQLRoutineFingerprint(body, argTypes, retType)
+	expectedFingerprint, err := function.InProcessRoutineFingerprint(language, body, argTypes, retType)
 	if err != nil || fingerprint == "" || fingerprint != expectedFingerprint {
-		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision fingerprint mismatch", functionID)
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d revision fingerprint mismatch", label, functionID)
 	}
 	return sqlRevisionCatalogRow{
 		Args: args, ArgTypes: argTypes, Body: body, Language: language, RetType: retType,

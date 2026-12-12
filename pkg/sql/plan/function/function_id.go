@@ -990,7 +990,9 @@ const (
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
 
 	MO_LOGTAIL_APPLIED_TIME = 659
-	FUNCTION_END_NUMBER     = 660
+	// STARLARK_UDF evaluates a CREATE FUNCTION ... LANGUAGE starlark call.
+	STARLARK_UDF        = 660
+	FUNCTION_END_NUMBER = 661
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1668,6 +1670,8 @@ var functionIdRegister = map[string]int32{
 	// starlark function
 	"starlark":     STARLARK,
 	"try_starlark": TRY_STARLARK,
+	// Bound only from a Starlark function call; see StarlarkUdfFunctionName.
+	StarlarkUdfFunctionName: STARLARK_UDF,
 
 	// llm function
 	"llm_chat":      LLM_CHAT,
