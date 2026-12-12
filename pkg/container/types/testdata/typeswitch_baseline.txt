@@ -224,7 +224,6 @@ pkg/sql/plan/apply_indices.go	isFloatIndexFilterExpr	float chain	1	T_bf16,T_floa
 pkg/sql/plan/apply_indices.go	regularIndexCursorTypeMatches	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/apply_indices_fulltext.go	castPreservesZero	decimal	1	T_decimal256
 pkg/sql/plan/apply_indices_fulltext.go	castPreservesZero	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/plan/apply_indices_ivfflat.go	prepareIvfIndexContext	vector chain	1	T_array_bf16,T_array_float16,T_array_float32,T_array_float4,T_array_float64,T_array_float8
 pkg/sql/plan/apply_indices_vector.go	vecElemByteSize	vector	1	T_array_float4,T_array_float8
 pkg/sql/plan/apply_indices_vector.go	vecTextToBytes	vector	1	T_array_float4,T_array_float8
 pkg/sql/plan/asof_join.go	isAsofTemporalType	temporal	1	T_year

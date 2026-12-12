@@ -80,6 +80,7 @@ func observedIvfEntryBytes(ctx CompilerContext, tableID uint64, part plan.Type, 
 
 func ivfEntriesLossy(quantization string, source types.T) bool {
 	entry, quantized := quantizer.ToVectorType(quantization)
+	// typeswitch:partial only INT8 and UINT8 use trained scalar quantization even when the entry and source types match.
 	return quantized && (entry != source || entry == types.T_array_int8 || entry == types.T_array_uint8)
 }
 
