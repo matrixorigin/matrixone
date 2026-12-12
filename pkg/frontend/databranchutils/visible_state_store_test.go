@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -185,7 +186,7 @@ func TestVisibleStateStoreBoundaryErrors(t *testing.T) {
 	}))
 	var value []byte
 	require.NoError(t, store.PopBatch(t.Context(), [][]byte{{}}, func(_ int, row []byte) error {
-		value = row
+		value = bytes.Clone(row)
 		return nil
 	}))
 	require.Equal(t, []byte("empty-key row"), value)
@@ -266,7 +267,7 @@ func TestVisibleStateStoresShareBudget(t *testing.T) {
 	}{{before, first}, {after, second}} {
 		var found []byte
 		require.NoError(t, test.store.PopBatch(t.Context(), [][]byte{test.row.Key}, func(_ int, value []byte) error {
-			found = value
+			found = bytes.Clone(value)
 			return nil
 		}))
 		require.Equal(t, test.row.Value, found)
@@ -305,7 +306,7 @@ func TestVisibleStateStoreStopsWritingAfterCancellation(t *testing.T) {
 			require.ErrorIs(t, err, context.Canceled)
 			var found []byte
 			require.NoError(t, store.PopBatch(t.Context(), [][]byte{key}, func(_ int, value []byte) error {
-				found = value
+				found = bytes.Clone(value)
 				return nil
 			}))
 			if test.limit == 0 {
@@ -316,4 +317,61 @@ func TestVisibleStateStoreStopsWritingAfterCancellation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVisibleStateNestedSpillReadback(t *testing.T) {
+	const limit = 1 << 20
+	budget := newLimitedAllocator(limit)
+	row := visibleStateTestRow{Key: []byte("same-key"), Value: bytes.Repeat([]byte("v"), 128<<10)}
+	spill := func() engine.VisibleStateStore {
+		store, err := NewVisibleStateStore(budget, budget)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		require.NoError(t, putVisibleStateTestRows(t.Context(), store, []visibleStateTestRow{row}))
+		require.True(t, store.Spilled())
+		return store
+	}
+	_, ok := budget.Acquire(limit)
+	require.True(t, ok)
+	before, after := spill(), spill()
+	budget.Release(limit)
+
+	// A failed visit must release both scanners and leave the row retriable.
+	visitErr := moerr.NewInternalErrorNoCtx("comparison failed")
+	drain := func(fail bool) (int, error) {
+		return after.Drain(t.Context(), 1, func(key, value []byte) (bool, error) {
+			outer := limitedAllocatorUsed(budget)
+			if fail {
+				assert.GreaterOrEqual(t, outer, uint64(len(value)))
+			}
+			err := before.PopBatch(t.Context(), [][]byte{key}, func(_ int, old []byte) error {
+				assert.Equal(t, row.Value, old)
+				if fail {
+					assert.GreaterOrEqual(t, limitedAllocatorUsed(budget), outer+uint64(len(old)))
+					return visitErr
+				}
+				return nil
+			})
+			assert.Equal(t, outer, limitedAllocatorUsed(budget))
+			assert.Equal(t, row.Value, value)
+			return err == nil, err
+		})
+	}
+	n, err := drain(true)
+	require.ErrorIs(t, err, visitErr)
+	require.Zero(t, n)
+	require.Zero(t, limitedAllocatorUsed(budget))
+	require.EqualValues(t, 1, before.Len())
+	require.EqualValues(t, 1, after.Len())
+
+	// Neither side can retain scratch, but a borrowed comparison still progresses.
+	_, ok = budget.Acquire(limit)
+	require.True(t, ok)
+	n, err = drain(false)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Zero(t, before.Len())
+	require.Zero(t, after.Len())
+	budget.Release(limit)
+	require.Zero(t, limitedAllocatorUsed(budget))
 }

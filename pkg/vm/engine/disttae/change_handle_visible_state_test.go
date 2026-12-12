@@ -101,10 +101,10 @@ func (s *testVisibleStateStore) PopBatch(ctx context.Context, keys [][]byte, fou
 		if !ok {
 			continue
 		}
-		delete(s.rows, string(key))
-		if err := found(i, append([]byte(nil), value...)); err != nil {
+		if err := found(i, value); err != nil {
 			return err
 		}
+		delete(s.rows, string(key))
 	}
 	return nil
 }
