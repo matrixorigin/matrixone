@@ -178,9 +178,12 @@ func (s *cacheStore) count() int {
 	return len(s.connections)
 }
 
-// cacheKey is the key used to distinguish connections. Connections with
-// same cacheKey is stored in the same bucket.
-type cacheKey = LabelHash
+// ResetSession preserves the backend handshake. Keep its row-count mode out
+// of the routing hash, but require the same mode for backend reuse.
+type cacheKey struct {
+	hash      LabelHash
+	foundRows bool
+}
 
 // ConnCache is the interface which managed the server connections.
 type ConnCache interface {
@@ -356,8 +359,14 @@ func (c *connCache) canPushLocked(key cacheKey, sc ServerConn) bool {
 	if _, ok := c.mu.allConns[sc]; ok {
 		return false
 	}
-	store := c.mu.cache[key]
-	return store == nil || len(store.connections) < c.maxNumPerTenant
+	return c.hasTenantSpaceLocked(key.hash)
+}
+
+// The two handshake profiles share the existing per-label quota, including
+// when a failed authentication returns a reserved connection to the cache.
+func (c *connCache) hasTenantSpaceLocked(hash LabelHash) bool {
+	return c.mu.cache[cacheKey{hash: hash}].count()+
+		c.mu.cache[cacheKey{hash: hash, foundRows: true}].count() < c.maxNumPerTenant
 }
 
 // Push implements the ConnCache interface.
@@ -451,6 +460,9 @@ func (c *connCache) PopContext(
 		}
 		store := c.mu.cache[key]
 		sc := connOperator[c.opStrategy].pop(store, nil)
+		if sc != nil && store.count() == 0 {
+			delete(c.mu.cache, key)
+		}
 		c.mu.Unlock()
 		if sc == nil {
 			return nil
@@ -519,7 +531,7 @@ func (c *connCache) PopContext(
 			// Before use the connection, we have to check the authentication.
 			if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
 				c.logger.Error("authenticate failed",
-					zap.String("hash key", string(key)),
+					zap.String("hash key", string(key.hash)),
 					zap.Uint32("conn ID", connID),
 				)
 				// Preserve the existing behavior of keeping the connection reusable
@@ -531,12 +543,12 @@ func (c *connCache) PopContext(
 					c.mu.Unlock()
 					return nil
 				}
-				store = c.mu.cache[key]
-				if store == nil {
-					store = newCacheStore()
-					c.mu.cache[key] = store
-				}
-				if len(store.connections) < c.maxNumPerTenant {
+				if c.hasTenantSpaceLocked(key.hash) {
+					store = c.mu.cache[key]
+					if store == nil {
+						store = newCacheStore()
+						c.mu.cache[key] = store
+					}
 					connOperator[c.opStrategy].push(store, sc, nil)
 					c.mu.Unlock()
 					return nil

@@ -2404,6 +2404,69 @@ func Test_connectToBackend_BindsOnlyAuthenticatedTenant(t *testing.T) {
 	})
 }
 
+func TestBackendCacheFoundRows(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		found bool
+	}{
+		{"found then default", true},
+		{"default then found", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runTestWithNewConnCacheWithMaxNum(t, 2, 1, func(cache ConnCache) {
+				login := func(found bool) *clientConn {
+					cc, cleanup := createNewClientConn(t)
+					t.Cleanup(cleanup)
+					c := cc.(*clientConn)
+					c.tun = &tunnel{}
+					c.connCache = cache
+					c.mysqlProto.UseConn(&writeCountingConn{Conn: c.RawConn()})
+					payload := makeClientHandshakeResp()[4:]
+					if found {
+						payload[0] |= byte(frontend.CLIENT_FOUND_ROWS)
+					}
+					_, err := c.mysqlProto.HandleHandshake(context.Background(), payload)
+					require.NoError(t, err)
+					require.Equal(t, found, c.GetCapability()&frontend.CLIENT_FOUND_ROWS != 0)
+					require.NoError(t, c.clientInfo.parse(c.mysqlProto.GetUserName()))
+					c.clientInfo.hash, err = c.clientInfo.getHash()
+					require.NoError(t, err)
+					return c
+				}
+
+				first := login(tc.found)
+				backend := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil), connResponse: makeOKPacket(8)[4:]}
+				first.sc = backend
+				require.NoError(t, first.handleQuitCommand(context.Background()))
+				require.True(t, first.isConnCached())
+
+				second := login(!tc.found)
+				require.Equal(t, first.clientInfo.hash, second.clientInfo.hash)
+				fresh := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
+				second.router = &shortHandshakeRouter{response: makeOKPacket(8), sc: fresh}
+				got, err := second.connectToBackend("")
+				require.NoError(t, err)
+				require.Same(t, fresh, got, "opposite mode must log in to a fresh backend")
+				require.Equal(t, 1, cache.Count())
+				second.sc = got
+				require.NoError(t, second.handleQuitCommand(context.Background()))
+				require.False(t, second.isConnCached(), "both modes share the per-tenant limit")
+				require.Equal(t, 1, fresh.closeCount)
+
+				third := login(tc.found)
+				// Exercise the Pop fallback as well as PopContext above.
+				third.connCache = struct{ ConnCache }{cache}
+				third.router = &routeErrRouter{}
+				got, err = third.connectToBackend("")
+				require.NoError(t, err)
+				defer got.Close()
+				require.Same(t, backend, got)
+				require.Zero(t, cache.Count())
+			})
+		})
+	}
+}
+
 func Test_connectToBackend_SkipCacheOnMigration(t *testing.T) {
 	rt := runtime.DefaultRuntime()
 	logger := rt.Logger()

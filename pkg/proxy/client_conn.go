@@ -396,6 +396,13 @@ func (c *clientConn) GetCapability() uint32 {
 	return c.mysqlProto.GetCapability()
 }
 
+func (c *clientConn) cacheKey() cacheKey {
+	return cacheKey{
+		hash:      c.clientInfo.hash,
+		foundRows: c.mysqlProto != nil && c.GetCapability()&frontend.CLIENT_FOUND_ROWS != 0,
+	}
+}
+
 // RawConn implements the ClientConn interface.
 func (c *clientConn) RawConn() net.Conn {
 	if c != nil {
@@ -848,7 +855,7 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		}
 		// c2s is terminal and s2c is paused, so no pipe from the originating
 		// generation can issue a command or consume a reset response after Push.
-		if !c.connCache.Push(c.clientInfo.hash, c.sc) {
+		if !c.connCache.Push(c.cacheKey(), c.sc) {
 			discardBackend()
 		} else {
 			c.quit.cached = true
@@ -996,7 +1003,7 @@ func (c *clientConn) connectToBackendContext(
 			cacheCtx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
 			sc = contextual.PopContext(
 				cacheCtx,
-				c.clientInfo.hash,
+				c.cacheKey(),
 				c.connID,
 				c.mysqlProto.GetSalt(),
 				c.mysqlProto.GetAuthResponse(),
@@ -1005,7 +1012,7 @@ func (c *clientConn) connectToBackendContext(
 			cancel()
 		} else {
 			sc = c.connCache.Pop(
-				c.clientInfo.hash,
+				c.cacheKey(),
 				c.connID,
 				c.mysqlProto.GetSalt(),
 				c.mysqlProto.GetAuthResponse(),

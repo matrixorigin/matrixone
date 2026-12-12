@@ -261,8 +261,8 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithMaxNum(t, 10, 3, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
-			assert.False(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(cacheKey{hash: "k100"}, mockConn1))
+			assert.False(t, cc.Push(cacheKey{hash: "k100"}, mockConn1))
 		})
 	})
 
@@ -272,9 +272,9 @@ func TestConnCache(t *testing.T) {
 				tempC, _ := net.Pipe()
 				tempMockConn := newMockServerConn(tempC)
 				if i < 10 {
-					assert.True(t, cc.Push(cacheKey(fmt.Sprintf("k%d", i)), tempMockConn))
+					assert.True(t, cc.Push(cacheKey{hash: LabelHash(fmt.Sprintf("k%d", i))}, tempMockConn))
 				} else {
-					assert.False(t, cc.Push(cacheKey(fmt.Sprintf("k%d", i)), tempMockConn))
+					assert.False(t, cc.Push(cacheKey{hash: LabelHash(fmt.Sprintf("k%d", i))}, tempMockConn))
 				}
 			}
 		})
@@ -286,9 +286,9 @@ func TestConnCache(t *testing.T) {
 				tempC, _ := net.Pipe()
 				tempMockConn := newMockServerConn(tempC)
 				if i < 3 {
-					assert.True(t, cc.Push("k1", tempMockConn))
+					assert.True(t, cc.Push(cacheKey{hash: "k1"}, tempMockConn))
 				} else {
-					assert.False(t, cc.Push("k1", tempMockConn))
+					assert.False(t, cc.Push(cacheKey{hash: "k1"}, tempMockConn))
 				}
 			}
 		})
@@ -298,10 +298,10 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(cacheKey{hash: "k100"}, mockConn1))
 			assert.Equal(t, 1, cc.Count())
 
-			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
+			sc := cc.Pop(cacheKey{hash: "k100"}, 1, nil, nil, clientInfo{})
 			assert.NotNil(t, sc)
 			assert.Equal(t, 0, cc.Count())
 		})
@@ -319,11 +319,11 @@ func TestConnCache(t *testing.T) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
 			mockConn1.setCN(&CNServer{uuid: "bad-cn"})
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(cacheKey{hash: "k100"}, mockConn1))
 			assert.Equal(t, 1, cc.Count())
 
 			login := clientInfo{username: "ordinary"}
-			sc := cc.Pop("k100", 1, nil, nil, login)
+			sc := cc.Pop(cacheKey{hash: "k100"}, 1, nil, nil, login)
 			assert.Nil(t, sc)
 			assert.Equal(t, 0, cc.Count())
 			assert.Equal(t, login.username, checkedClient.username)
@@ -336,10 +336,10 @@ func TestConnCache(t *testing.T) {
 			mockConn1 := newMockServerConn(c1)
 			// mock server error
 			mockConn1.setReturnErr(context.DeadlineExceeded)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(cacheKey{hash: "k100"}, mockConn1))
 			assert.Equal(t, 1, cc.Count())
 
-			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
+			sc := cc.Pop(cacheKey{hash: "k100"}, 1, nil, nil, clientInfo{})
 			assert.Nil(t, sc)
 			assert.Equal(t, 0, cc.Count())
 		})
@@ -349,10 +349,10 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithAuthConstructor(t, newPwdAuthenticator, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(cacheKey{hash: "k100"}, mockConn1))
 			assert.Equal(t, 1, cc.Count())
 
-			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
+			sc := cc.Pop(cacheKey{hash: "k100"}, 1, nil, nil, clientInfo{})
 			assert.Nil(t, sc)
 			assert.Equal(t, 1, cc.Count())
 		})
@@ -362,10 +362,10 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithConnTimeout(t, 0, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(cacheKey{hash: "k100"}, mockConn1))
 			assert.Equal(t, 1, cc.Count())
 
-			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
+			sc := cc.Pop(cacheKey{hash: "k100"}, 1, nil, nil, clientInfo{})
 			// cannot get conn as timeout.
 			assert.Nil(t, sc)
 			// count is 0 because the connection has been removed.
@@ -377,18 +377,18 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(cacheKey{hash: "k100"}, mockConn1))
 			assert.Equal(t, 1, cc.Count())
 
 			assert.NoError(t, cc.Close())
 			assert.Equal(t, 0, cc.Count())
 
-			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
+			sc := cc.Pop(cacheKey{hash: "k100"}, 1, nil, nil, clientInfo{})
 			assert.Nil(t, sc)
 
 			c2, _ := net.Pipe()
 			mockConn2 := newMockServerConn(c2)
-			assert.False(t, cc.Push("k100", mockConn2))
+			assert.False(t, cc.Push(cacheKey{hash: "k100"}, mockConn2))
 		})
 	})
 }
@@ -402,9 +402,9 @@ func TestConnCachePopClearsReadDeadlineAfterConnectionID(t *testing.T) {
 			ServerConn: newMockServerConn(raw),
 			raw:        raw,
 		}
-		assert.True(t, cc.Push("tenant-a", sc))
+		assert.True(t, cc.Push(cacheKey{hash: "tenant-a"}, sc))
 
-		popped := cc.Pop("tenant-a", 1, nil, nil, clientInfo{})
+		popped := cc.Pop(cacheKey{hash: "tenant-a"}, 1, nil, nil, clientInfo{})
 		require.Same(t, sc, popped)
 		require.True(t, raw.readDeadline().IsZero(),
 			"cache Pop must clear the deadline armed by SET CONNECTION ID")
@@ -421,9 +421,9 @@ func TestConnCachePopDiscardsReadDeadlineClearFailure(t *testing.T) {
 			ServerConn: newMockServerConn(raw),
 			raw:        raw,
 		}
-		assert.True(t, cc.Push("tenant-a", sc))
+		assert.True(t, cc.Push(cacheKey{hash: "tenant-a"}, sc))
 
-		assert.Nil(t, cc.Pop("tenant-a", 1, nil, nil, clientInfo{}))
+		assert.Nil(t, cc.Pop(cacheKey{hash: "tenant-a"}, 1, nil, nil, clientInfo{}))
 		assert.Zero(t, cc.Count(),
 			"a backend whose handoff deadline cannot be cleared must be discarded")
 		assert.False(t, raw.readDeadline().IsZero())
@@ -441,11 +441,11 @@ func TestConnCacheBlockedPopDoesNotBlockOtherTenantsOrClose(t *testing.T) {
 	clientSide, serverSide := net.Pipe()
 	defer clientSide.Close()
 	blocked := newBlockingContextServerConn(serverSide)
-	require.True(t, cache.Push("tenant-a", blocked))
+	require.True(t, cache.Push(cacheKey{hash: "tenant-a"}, blocked))
 
 	popDone := make(chan ServerConn, 1)
 	go func() {
-		popDone <- cache.Pop("tenant-a", 1, nil, nil, clientInfo{})
+		popDone <- cache.Pop(cacheKey{hash: "tenant-a"}, 1, nil, nil, clientInfo{})
 	}()
 	select {
 	case <-blocked.entered:
@@ -458,7 +458,7 @@ func TestConnCacheBlockedPopDoesNotBlockOtherTenantsOrClose(t *testing.T) {
 	other := newMockServerConn(otherServer)
 	pushDone := make(chan bool, 1)
 	go func() {
-		pushDone <- cache.Push("tenant-b", other)
+		pushDone <- cache.Push(cacheKey{hash: "tenant-b"}, other)
 	}()
 	select {
 	case pushed := <-pushDone:
@@ -493,12 +493,12 @@ func TestConnCachePopContextCancelsBackendValidation(t *testing.T) {
 	clientSide, serverSide := net.Pipe()
 	defer clientSide.Close()
 	blocked := newBlockingContextServerConn(serverSide)
-	require.True(t, cache.Push("tenant-a", &protocolMemoryServerConn{ServerConn: blocked}))
+	require.True(t, cache.Push(cacheKey{hash: "tenant-a"}, &protocolMemoryServerConn{ServerConn: blocked}))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	popDone := make(chan ServerConn, 1)
 	go func() {
-		popDone <- cache.(*connCache).PopContext(ctx, "tenant-a", 1, nil, nil, clientInfo{})
+		popDone <- cache.(*connCache).PopContext(ctx, cacheKey{hash: "tenant-a"}, 1, nil, nil, clientInfo{})
 	}()
 	select {
 	case <-blocked.entered:
@@ -535,7 +535,7 @@ func TestConnCacheCloseDoesNotWaitForPushReset(t *testing.T) {
 	conn := newMockServerConn(serverSide)
 	pushDone := make(chan bool, 1)
 	go func() {
-		pushDone <- cache.Push("tenant-a", conn)
+		pushDone <- cache.Push(cacheKey{hash: "tenant-a"}, conn)
 	}()
 	select {
 	case <-resetEntered:
@@ -576,12 +576,12 @@ func TestConnCachePopWaitsForOriginGenerationCleanup(t *testing.T) {
 
 	backend := newCacheReuseBarrierServerConn()
 	t.Cleanup(backend.releaseOrigin)
-	require.True(t, cache.Push("tenant-a", backend))
+	require.True(t, cache.Push(cacheKey{hash: "tenant-a"}, backend))
 
 	result := make(chan ServerConn, 1)
 	go func() {
 		result <- cache.(*connCache).PopContext(
-			context.Background(), "tenant-a", 1, nil, nil, clientInfo{},
+			context.Background(), cacheKey{hash: "tenant-a"}, 1, nil, nil, clientInfo{},
 		)
 	}()
 	select {
@@ -606,12 +606,12 @@ func TestConnCachePopWaitsForOriginGenerationCleanup(t *testing.T) {
 
 	blocked := newCacheReuseBarrierServerConn()
 	t.Cleanup(blocked.releaseOrigin)
-	require.True(t, cache.Push("tenant-b", blocked))
+	require.True(t, cache.Push(cacheKey{hash: "tenant-b"}, blocked))
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	canceledResult := make(chan ServerConn, 1)
 	go func() {
 		canceledResult <- cache.(*connCache).PopContext(
-			cancelCtx, "tenant-b", 2, nil, nil, clientInfo{},
+			cancelCtx, cacheKey{hash: "tenant-b"}, 2, nil, nil, clientInfo{},
 		)
 	}()
 	select {
