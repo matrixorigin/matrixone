@@ -914,6 +914,11 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		if st == nil || st.rewritePolicyInvalidated.Load() {
 			continue
 		}
+		// MigrateConnTo re-prepares every handle under the one exported DB.
+		// It cannot restore a different prepare-time database or a remap.
+		if st.defaultDatabase != resp.DB || len(st.remapDb) != 0 {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
 		features, err := plan.RequiredRemoteExpressionFeatures(st.PreparePlan)
 		if err != nil {
 			return err

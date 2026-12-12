@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -172,6 +173,52 @@ func TestDoRestoresAutocommitInOKPacket(t *testing.T) {
 	status := binary.LittleEndian.Uint16(packets[0][3:5])
 	require.Zero(t, status&SERVER_STATUS_AUTOCOMMIT)
 	require.Equal(t, optionBits, ses.GetTxnHandler().GetOptionBits())
+}
+
+func TestPreparedDoMigrationDatabase(t *testing.T) {
+	for _, protocol := range []string{"sql", "binary"} {
+		t.Run(protocol, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 46)
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(ses)
+			ses.SetDatabaseName("a")
+			const sql = "do @x := database()"
+			name := "d"
+			if protocol == "sql" {
+				scalarSQL(t, ses, wire, "prepare d from '"+sql+"'")
+			} else {
+				packets, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte(sql))
+				require.NoError(t, err)
+				require.NotEmpty(t, packets)
+				require.GreaterOrEqual(t, len(packets[0]), 5)
+				name = GetPrepareStmtName(binary.LittleEndian.Uint32(packets[0][1:5]))
+			}
+			ses.SetTenantInfo(&TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName})
+			prepared, err := ses.GetPrepareStmt(t.Context(), name)
+			require.NoError(t, err)
+			require.Equal(t, "a", prepared.defaultDatabase)
+			// No catalog is attached to the scalar fixture. Export from an
+			// idle compiler so database defaults use the session fallback.
+			ses.GetTxnCompileCtx().SetExecCtx(nil)
+			snapshot := &query.MigrateConnFromResponse{}
+			require.NoError(t, rt.migrateConnectionFrom(snapshot))
+			require.Len(t, snapshot.PrepareStmts, 1)
+
+			reject := func() {
+				t.Helper()
+				resp := &query.MigrateConnFromResponse{}
+				require.ErrorIs(t, rt.migrateConnectionFrom(resp), moerr.GetOkExpectedNotSafeToStartTransfer())
+				require.Empty(t, resp.PrepareStmts)
+			}
+			ses.SetDatabaseName("b")
+			reject()
+			ses.SetDatabaseName("a")
+			prepared.remapDb = map[string]string{"a": "c"}
+			reject()
+			require.True(t, ses.RemovePrepareStmt(name))
+			require.NoError(t, rt.migrateConnectionFrom(&query.MigrateConnFromResponse{}))
+		})
+	}
 }
 
 func TestDoUsesLiveConnectionID(t *testing.T) {

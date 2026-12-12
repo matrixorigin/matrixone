@@ -21,7 +21,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,6 +57,40 @@ func TestDoExecutionScope(t *testing.T) {
 		exec(t, "create table "+name+".t(id int primary key)")
 		exec(t, fmt.Sprintf("insert into %s.t values (%d)", name, i+1))
 	}
+	var connID uint32
+	require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connID))
+	view := clusterservice.GetMOCluster(cn.ServiceID())
+	var address string
+	require.Eventually(t, func() bool {
+		view.GetCNService(clusterservice.NewSelector().SelectByServiceID(cn.ServiceID()), func(service metadata.CNService) bool {
+			address = service.QueryAddress
+			return false
+		})
+		return address != ""
+	}, 15*time.Second, 100*time.Millisecond)
+	rpc, err := qclient.NewQueryClient(cn.ServiceID(), morpc.Config{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rpc.Close()) }()
+	checkExport := func(t *testing.T, allowed bool) {
+		t.Helper()
+		req := rpc.NewRequest(query.CmdMethod_MigrateConnFrom)
+		req.MigrateConnFromRequest = &query.MigrateConnFromRequest{
+			ConnID:                             connID,
+			TempTableMigrationSupported:        true,
+			LastInsertIDMigrationSupported:     true,
+			PreparedStatementProtocolSupported: true,
+		}
+		resp, err := rpc.SendMessage(ctx, address, req)
+		if resp != nil {
+			defer rpc.Release(resp)
+		}
+		if !allowed {
+			require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer), "export returned %v", err)
+			return
+		}
+		require.NoError(t, err)
+		require.Len(t, resp.MigrateConnFromResponse.PrepareStmts, 1)
+	}
 	check := func(t *testing.T, want int) {
 		t.Helper()
 		var value, current int
@@ -60,7 +100,7 @@ func TestDoExecutionScope(t *testing.T) {
 		require.Equal(t, "do_b", database)
 		require.Equal(t, 2, current)
 	}
-	const query = "do @x := (select max(id) from t)"
+	const doSQL = "do @x := (select max(id) from t)"
 	for _, tc := range []struct {
 		name, hint string
 		want       int
@@ -71,15 +111,24 @@ func TestDoExecutionScope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			exec(t, "use do_a")
 			exec(t, "set enable_remap_hint=1")
-			exec(t, tc.hint+"prepare d from '"+query+"'")
-			defer exec(t, "deallocate prepare d")
-			native, err := conn.PrepareContext(ctx, tc.hint+query)
-			require.NoError(t, err)
-			defer native.Close()
+			// Export each handle in isolation. A refusal must leave the
+			// original statement usable with its prepare-time binding.
+			exec(t, tc.hint+"prepare d from '"+doSQL+"'")
+			checkExport(t, tc.hint == "")
 			exec(t, "use do_b")
+			checkExport(t, false)
 			exec(t, "execute d")
 			check(t, tc.want)
+			exec(t, "deallocate prepare d")
+
+			exec(t, "use do_a")
 			exec(t, "set @x=0")
+			native, err := conn.PrepareContext(ctx, tc.hint+doSQL)
+			require.NoError(t, err)
+			defer native.Close()
+			checkExport(t, tc.hint == "")
+			exec(t, "use do_b")
+			checkExport(t, false)
 			_, err = native.ExecContext(ctx)
 			require.NoError(t, err)
 			check(t, tc.want)
@@ -107,9 +156,9 @@ func TestDoExecutionScope(t *testing.T) {
 	})
 	t.Run("execution error", func(t *testing.T) {
 		exec(t, "use do_a")
-		exec(t, "prepare broken from '"+query+"'")
+		exec(t, "prepare broken from '"+doSQL+"'")
 		defer exec(t, "deallocate prepare broken")
-		native, err := conn.PrepareContext(ctx, query)
+		native, err := conn.PrepareContext(ctx, doSQL)
 		require.NoError(t, err)
 		defer native.Close()
 		exec(t, "use do_b")
