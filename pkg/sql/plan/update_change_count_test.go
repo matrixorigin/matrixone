@@ -15,14 +15,71 @@
 package plan
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/geo"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUpdateStoredChangeWeight(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true), false, true)
+	for _, oid := range slices.Compact(slices.Sorted(maps.Values(types.Types))) {
+		if oid == types.T_interval || oid == types.T_TS || oid == types.T_Blockid {
+			continue // expression-only or internal storage types
+		}
+		t.Run(oid.String(), func(t *testing.T) {
+			typ := Type{Id: int32(oid)}
+			table := &TableDef{Cols: []*ColDef{{Name: "v", Typ: typ}}}
+			weight, err := builder.updateChangeWeight(table, []*Expr{{Typ: typ}, {Typ: typ}}, 0,
+				func(int, string) (int32, int32, bool) { return 0, 1, true })
+			require.NoError(t, err)
+			require.NotNil(t, weight)
+			if !isGeometryPlanType(&typ) {
+				return
+			}
+			encode := geo.WriteWKB
+			if oid == types.T_geometry32 {
+				encode = geo.WriteWKBFloat32
+			}
+			a, err := geo.ParseWKT("POINT(1 2)")
+			require.NoError(t, err)
+			b, err := geo.ParseWKT("POINT(1 9)")
+			require.NoError(t, err)
+			old, changed := encode(a), encode(b)
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			input := batch.NewWithSize(2)
+			defer input.Clean(proc.Mp())
+			for i, values := range [][][]byte{
+				{old, old, old, nil, nil},
+				{old, changed, nil, old, nil},
+			} {
+				input.Vecs[i] = vector.NewVec(oid.ToType())
+				for _, value := range values {
+					require.NoError(t, vector.AppendBytes(input.Vecs[i], value, value == nil, proc.Mp()))
+				}
+			}
+			input.SetRowCount(5)
+			exec, err := colexec.NewExpressionExecutor(proc, weight)
+			require.NoError(t, err)
+			defer exec.Free()
+			out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			require.False(t, out.GetNulls().Any())
+			require.Equal(t, []uint64{0, 1, 1, 1, 0}, vector.MustFixedColWithTypeCheck[uint64](out))
+		})
+	}
+}
 
 func TestUpdateChangeCountProjection(t *testing.T) {
 	ctx := NewMockCompilerContext(true)

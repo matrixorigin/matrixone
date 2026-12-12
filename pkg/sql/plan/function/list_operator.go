@@ -70,6 +70,12 @@ func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
 }
 
 func nullSafeEqualityTypeCheck(_ []overload, inputs []types.Type) checkResult {
+	// UPDATE compares the stored WKB, so both operands must use the same
+	// coordinate width. Ordinary spatial comparisons have separate semantics.
+	if len(inputs) == 2 && inputs[0].Oid == inputs[1].Oid &&
+		(inputs[0].Oid == types.T_geometry || inputs[0].Oid == types.T_geometry32) {
+		return newCheckResultWithSuccess(0)
+	}
 	return comparisonEqualityTypeCheck(inputs, enumNumericComparisonCastRule)
 }
 
