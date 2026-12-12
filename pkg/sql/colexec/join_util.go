@@ -269,15 +269,23 @@ func (bs *Batches) copyIntoBatches(
 					return mpool.ErrAllocationAllocatorLimit
 				}
 			}
-			// Once a batch has been retained, size the next for a whole batch:
-			// sized for this input alone, it would grow by reallocation, copying
-			// its rows again each time, as later inputs fill it. Only the last
-			// batch can be left partly empty.
+			// After a full batch, size the next for a whole batch: sized for this
+			// input alone, it would grow by reallocation, copying its rows again
+			// each time, as later inputs fill it. A batch closed early by the
+			// allocation limit is followed by one sized for its rows only, so each
+			// batch left partly empty by a whole-batch reservation follows a full
+			// batch.
 			capacity := rows
-			if lenBuf > 0 {
+			if lenBuf > 0 && bs.Buf[lenBuf-1].RowCount() == DefaultBatchSize {
 				capacity = DefaultBatchSize
 			}
 			tmp, err = proc.NewBatchFromSrcWithAllocation(src, capacity, selection)
+			if err != nil && capacity > rows && mpool.IsRetryableAllocationCapacity(err) {
+				// The whole-batch reservation is speculative. When the budget
+				// cannot admit it, reserve only what this input needs; the
+				// failed attempt has already freed its vectors.
+				tmp, err = proc.NewBatchFromSrcWithAllocation(src, rows, selection)
+			}
 			if err != nil {
 				return err
 			}

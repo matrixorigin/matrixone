@@ -173,6 +173,112 @@ func TestCopyIntoBatchesSizesLaterBatchesWhole(t *testing.T) {
 	require.Equal(t, next, want)
 }
 
+// TestCopyIntoBatchesWholeBatchReservationFallsBack checks that the
+// whole-batch reservation after a full batch is speculative: a budget that
+// admits the rows of the input, but not a whole batch, still retains them.
+func TestCopyIntoBatchesWholeBatchReservationFallsBack(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	controller := &testAppendCapacityController{}
+	controller.limit.Store(1 << 60)
+	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	account, err := registry.OpenWithController(1<<60, controller)
+	require.NoError(t, err)
+	selection, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+
+	typesInTail := []types.Type{types.T_int64.ToType(), types.T_int64.ToType()}
+	full := testutil.NewBatch(typesInTail, true, DefaultBatchSize, proc.Mp())
+	defer full.Clean(proc.Mp())
+	var batches Batches
+	require.NoError(t, batches.CopyIntoBatchesWithAllocation(full, proc, selection))
+	require.Len(t, batches.Buf, 1)
+
+	// Leave room for one input's rows, but less than one column of a whole
+	// batch.
+	wholeColumn := DefaultBatchSize * types.T_int64.ToType().TypeSize()
+	controller.limit.Store(controller.used.Load() + uint64(wholeColumn/2))
+	const tailRows = 3
+	tail := testutil.NewBatch(typesInTail, true, tailRows, proc.Mp())
+	defer tail.Clean(proc.Mp())
+	require.NoError(t, batches.CopyIntoBatchesWithAllocation(tail, proc, selection))
+	require.Len(t, batches.Buf, 2)
+	require.Equal(t, DefaultBatchSize+tailRows, batches.RowCount())
+	for _, vec := range batches.Buf[1].Vecs {
+		require.Less(t, vec.Capacity(), DefaultBatchSize)
+	}
+	for i := range typesInTail {
+		want := vector.MustFixedColNoTypeCheck[int64](tail.Vecs[i])
+		require.Equal(t, want, vector.MustFixedColNoTypeCheck[int64](batches.Buf[1].Vecs[i]))
+	}
+
+	batches.Clean(proc.Mp())
+	require.Zero(t, account.Snapshot().Used)
+	require.Zero(t, controller.used.Load())
+	_, _, err = registry.CompleteTerminal(account)
+	require.NoError(t, err)
+}
+
+// TestBoundedCopyReservesWholeBatchOnlyAfterFullBatch checks a bounded copy
+// whose variable-width area closes batches before DefaultBatchSize rows: only
+// the batch after a full batch is reserved whole, and the batches after one
+// closed early are sized for their rows.
+func TestBoundedCopyReservesWholeBatchOnlyAfterFullBatch(t *testing.T) {
+	const (
+		limit     = 1 << 20
+		valueSize = 100 << 10
+		wideRows  = 35
+	)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	makeInput := func(rows, size int) *batch.Batch {
+		bat := batch.NewWithSize(2)
+		bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), proc.Mp()))
+		bat.SetVector(1, vector.NewVec(types.T_varchar.ToType(), proc.Mp()))
+		value := make([]byte, size)
+		for row := range rows {
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(row), false, proc.Mp()))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[1], value, false, proc.Mp()))
+		}
+		bat.SetRowCount(rows)
+		return bat
+	}
+	full := makeInput(DefaultBatchSize, 8)
+	defer full.Clean(proc.Mp())
+	wide := makeInput(wideRows, valueSize)
+	defer wide.Clean(proc.Mp())
+
+	var batches Batches
+	defer batches.Clean(proc.Mp())
+	require.NoError(t, batches.copyWithAllocation(full, proc, nil, limit))
+	require.NoError(t, batches.copyWithAllocation(wide, proc, nil, limit))
+
+	perBatch := limit / valueSize
+	require.Len(t, batches.Buf, 1+(wideRows+perBatch-1)/perBatch)
+	require.Equal(t, DefaultBatchSize, batches.Buf[0].RowCount())
+	for _, vec := range batches.Buf[1].Vecs {
+		require.Equal(t, DefaultBatchSize, vec.Capacity(),
+			"the batch after a full batch is reserved whole")
+	}
+	rows := 0
+	for i, bat := range batches.Buf[1:] {
+		require.LessOrEqual(t, int64(len(bat.Vecs[1].GetArea())), int64(limit))
+		if i > 0 {
+			for _, vec := range bat.Vecs {
+				require.Less(t, vec.Capacity(), DefaultBatchSize,
+					"a batch after one closed early is sized for its rows")
+			}
+		}
+		values := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])
+		for row := range bat.RowCount() {
+			require.Equal(t, int64(rows), values[row])
+			rows++
+		}
+	}
+	require.Equal(t, wideRows, rows)
+}
+
 func TestAppendableRowsReorderedVarlen(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)

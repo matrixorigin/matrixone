@@ -205,7 +205,12 @@ func TestHashmapBuilderAccountedBatchCopyOneByteShortRollsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, probe.Peak)
 	require.Positive(t, metadataPeak)
-	rejected, _, err := measure(probe.Peak-1, 128)
+	// The second batch's whole-batch reservation sets the unlimited peak. It
+	// is speculative: one byte short, the copy reserves only the rows it needs.
+	required, _, err := measure(probe.Peak-1, 128)
+	require.NoError(t, err)
+	require.Less(t, required.Peak, probe.Peak)
+	rejected, _, err := measure(required.Peak-1, 128)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 	require.Zero(t, rejected.Used)
 	rejected, _, err = measure(budgetCap, metadataPeak-1)
