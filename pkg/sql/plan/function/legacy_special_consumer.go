@@ -55,6 +55,34 @@ func LegacyPowerForTableDump(ctx context.Context) bool {
 	return legacy
 }
 
+type persistedRadixContextKey struct{}
+
+// WithPersistedRadixBinding scopes explicit radix-to-DECIMAL binding to the
+// owner of the stored SQL text or the archive expression being verified.
+func WithPersistedRadixBinding(ctx context.Context, legacy bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, persistedRadixContextKey{}, legacy)
+}
+
+// LegacyPersistedRadixBinding reports the historical coefficient policy.
+// Direct SQL and newly authored definitions use the magnitude by default.
+func LegacyPersistedRadixBinding(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	legacy, _ := PersistedRadixBinding(ctx)
+	return legacy
+}
+
+func PersistedRadixBinding(ctx context.Context) (legacy, present bool) {
+	if ctx != nil {
+		legacy, present = ctx.Value(persistedRadixContextKey{}).(bool)
+	}
+	return
+}
+
 type persistedPowerContextKey struct{}
 
 // WithPersistedPowerBinding scopes POW binding to one stored SQL definition.

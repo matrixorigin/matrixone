@@ -159,6 +159,9 @@ func starlarkOutputExpr(ctx context.Context, value starlark.Value) (tree.Expr, e
 }
 
 func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg bool) (err error) {
+	// CALL arguments are authored by the caller, not the stored Starlark
+	// body. Preserve the caller's binding and lexical variable context.
+	argumentCtx := interpreter.ctx
 	// preamble
 	interpreter.bh.ClearExecResultSet()
 	// use current database
@@ -214,7 +217,7 @@ func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg
 			if interpreter.argsAttr[k] == tree.TYPE_OUT || interpreter.argsAttr[k] == tree.TYPE_INOUT {
 				return moerr.NewInvalidInput(interpreter.ctx, "OUT or INOUT parameter must be passed in as an @variable")
 			}
-			value, err := interpreter.GetSimpleExprValueWithSpVar(v)
+			value, err := interpreter.evaluateExprInContext(argumentCtx, v, nil)
 			if err != nil {
 				return err
 			}

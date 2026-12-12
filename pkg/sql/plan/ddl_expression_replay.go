@@ -30,6 +30,25 @@ import (
 
 type persistedDDLReplayKey struct{}
 type legacyTableExpressionReplayKey struct{}
+type tableDumpRadixReplayKey struct{}
+type releasedRadixMetadataKey struct{}
+
+// WithTableDumpRadixReplay starts archive DDL under the historical radix
+// policy. Bound archives may recreate an expression under the other policy
+// when the historical scaffold fails. The supplied expression still has to
+// pass the independent, complete bound-expression verification before LOAD.
+func WithTableDumpRadixReplay(ctx context.Context, boundArchive bool) context.Context {
+	return context.WithValue(function.WithPersistedRadixBinding(ctx, true), tableDumpRadixReplayKey{}, boundArchive)
+}
+
+func retryTableDumpRadixBinding[T any](ctx context.Context, bind func(context.Context) (T, error)) (T, error) {
+	value, err := bind(ctx)
+	if err == nil || ctx.Err() != nil || ctx.Value(tableDumpRadixReplayKey{}) != true ||
+		!function.LegacyPersistedRadixBinding(ctx) {
+		return value, err
+	}
+	return bind(function.WithPersistedRadixBinding(ctx, false))
+}
 
 // WithLegacyTableExpressionReplay permits historical RANDOM_BYTES in
 // generated columns and CHECK constraints while a persisted definition is

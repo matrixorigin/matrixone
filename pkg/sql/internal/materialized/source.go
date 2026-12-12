@@ -336,6 +336,16 @@ func (s *Source) ReaderMP() *mpool.MPool {
 	return s.mp
 }
 
+// HasRecord reports whether Next can read the requested logical record
+// without waiting for the producer. One producer batch can publish multiple
+// spilled records, so callers must not count Append calls as reader positions.
+func (s *Source) HasRecord(position int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return position >= 0 && (position < len(s.batches) ||
+		position >= s.spillStartPosition && position < s.spillStartPosition+s.spillBatchCount)
+}
+
 func (s *Source) Next(ctx context.Context, readerID, position int) (bat *batch.Batch, end bool, err error) {
 	if s == nil {
 		return nil, true, moerr.NewInternalErrorNoCtx("nil materialized sink source")
@@ -839,6 +849,22 @@ func (s *Source) Finish(err error) {
 	}
 	s.producerReleased = true
 	s.tryCleanLocked()
+}
+
+// RewindReader allows a serial dependent cursor to replay retained batches,
+// including spilled records, from position zero. It must not race an active
+// read or a released reader. The source and bytes remain owned by their
+// statement or invocation until that owner's final Close.
+func (s *Source) RewindReader(readerID int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.active || readerID < 0 || readerID >= len(s.readerReleased) ||
+		s.readerReleased[readerID] || s.spillReadersActive[readerID] {
+		return moerr.NewInternalErrorNoCtx("invalid materialized sink reader rewind")
+	}
+	s.spillReadOffsets[readerID] = 0
+	s.spillReadPositions[readerID] = 0
+	return nil
 }
 
 func (s *Source) ReleaseReader(readerID int) {

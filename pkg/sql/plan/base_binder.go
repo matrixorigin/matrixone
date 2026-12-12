@@ -235,6 +235,73 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return
 		}
+		if types.T(typ.Id).IsDecimal() && !function.LegacyPersistedRadixBinding(b.GetContext()) {
+			// A syntax-owned HEX/BIT operand denotes an unsigned magnitude in
+			// a new explicit DECIMAL cast. Historical stored definitions choose
+			// their own coefficient policy independently of FORMAT and ENUM/SET
+			// compatibility. Opaque binary values, columns, parameters and
+			// non-DECIMAL casts keep their ordinary binding.
+			if src := decimalRadixAssignmentSource(exprImpl.Expr); src != nil {
+				// Normalize only the radix operand's magnitude. The explicit
+				// CAST keeps its own declared precision and scale: a magnitude
+				// that fits the declared (w,s) binds to a typed decimal
+				// constant carrying the cast's target type - a folded constant
+				// carries the declared type, not a syntax flag - so every
+				// consumer, projected destination column, intervening function
+				// or DML write, sees the exact typed value.
+				digits := src.GetLit().GetSval()
+				// typeswitch:partial the radix-literal folding runs only through the measured DECIMAL64/128 parse-and-bind paths; DECIMAL256 keeps the general cast/assignment of the already-normalized source, skipping only the constant folding
+				switch types.T(typ.Id) {
+				case types.T_decimal64, types.T_decimal128:
+					// The magnitude is unsigned integer digits, so it fits the
+					// declared precision exactly when its digit count fits the
+					// integer-digit budget width - scale.
+					if int32(len(digits)) <= typ.Width-typ.Scale {
+						if types.T(typ.Id) == types.T_decimal64 {
+							if d, perr := types.ParseDecimal64(digits, typ.Width, typ.Scale); perr == nil {
+								expr = MakePlan2Decimal64ExprWithType(d, &typ)
+								// A folded magnitude constant can never be
+								// NULL: keep NOT NULL metadata for inquiry
+								// results and CTAS columns, matching the
+								// ordinary literal cast convention.
+								expr.Typ.NotNullable = true
+								return
+							}
+						} else if d, perr := types.ParseDecimal128(digits, typ.Width, typ.Scale); perr == nil {
+							expr = MakePlan2Decimal128ExprWithType(d, &typ)
+							expr.Typ.NotNullable = true
+							return
+						}
+					}
+				}
+				// An overflowing magnitude in a DML write stays under the
+				// existing assignment-aware conversion owner: the same
+				// ignore/strict-aware cast the radix VALUES route uses
+				// (forceAssignmentCastExprWithProcess) enforces this cast's
+				// own declared bounds with the statement's write policy -
+				// strict DML rejects atomically, INSERT IGNORE and loose
+				// sessions keep the established single out-of-range warning
+				// and the clipped value. Outside DML a standalone query keeps
+				// the typed overflow rejection over the magnitude operand.
+				if b.builder != nil && b.builder.isBindingDMLWrite && b.builder.compCtx != nil {
+					if proc := b.builder.compCtx.GetProcess(); proc != nil {
+						// The statement actually being bound is a write
+						// (bindInsert/bindUpdate forward paths record the
+						// kind on the builder, also when PREPARE builds the
+						// same write plan), so this cast rides the write's
+						// own conversion policy instead of the outer process
+						// profile. Statement-ignore provenance: INSERT IGNORE
+						// and UPDATE IGNORE each record their own bit.
+						statementIgnore := b.builder.isInsertIgnore || b.builder.isUpdateIgnore
+						expr, err = forceAssignmentCastExprWithProcess(
+							b.GetContext(), src, typ, statementIgnore, proc)
+						return
+					}
+				}
+				expr, err = appendSyntaxExplicitCastBeforeExpr(b.GetContext(), src, typ)
+				return
+			}
+		}
 		if castType, ok := exprImpl.Type.(*tree.T); ok && castType.InternalType.CastCharsetSpecified {
 			// Reuse the existing CONVERT USING charset owner for conversion and
 			// result metadata, then use the explicit CAST overload to enforce the
@@ -6369,12 +6436,12 @@ func bindFuncExprImplUdf(
 		// The call arguments already belong to the caller. Only the SQL body
 		// receives the UDF's persisted policy, including its child query binder.
 		caller := b.sysCtx
-		b.sysCtx = function.WithPersistedPowerBinding(caller, udf.LegacyPower)
+		b.sysCtx = function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(caller, udf.LegacyPower), !udf.RadixMagnitude)
 		defer func() { b.sysCtx = caller }()
 		if b.builder != nil && b.builder.compCtx != nil {
 			cc := b.builder.compCtx
 			previous := cc.GetContext()
-			cc.SetContext(function.WithPersistedPowerBinding(previous, udf.LegacyPower))
+			cc.SetContext(function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude))
 			defer cc.SetContext(previous)
 		}
 		if !queryBody {
@@ -6576,6 +6643,218 @@ func SQLUdfBodyReferencesPower(body, sqlMode string) bool {
 		// identifier can be followed by a parenthesized column list.
 		powerName = token == mysqlparser.ID && lastToken != '.' && lastToken != mysqlparser.WITH && lastToken != mysqlparser.RECURSIVE &&
 			(strings.EqualFold(name, "pow") || strings.EqualFold(name, "power"))
+	}
+}
+
+// SQLBodyReferencesRadix conservatively detects SQL text that could own a
+// radix DECIMAL cast. Marking an extra literal is harmless; missing one would
+// make a new stored body rebind as a historical definition. Scan the complete
+// body (including multi-statement procedures) with its authoring SQL mode.
+func SQLBodyReferencesRadix(body, sqlMode string) bool {
+	return sqlBodyReferencesRadix(body, sqlMode, false)
+}
+
+// SQLProcedureBodyReferencesRadix also covers dynamic PREPARE: the inner SQL
+// may be quoted, computed, or supplied by a caller at runtime. The authoring
+// policy must not depend on whether its text is visible to the outer scanner.
+func SQLProcedureBodyReferencesRadix(body, sqlMode string) bool {
+	return sqlBodyReferencesRadix(body, sqlMode, true)
+}
+
+func sqlBodyReferencesRadix(body, sqlMode string, allowPrepare bool) bool {
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	previousToken := 0
+	for {
+		token, _ := scanSQLToken(scanner, &previousToken)
+		switch token {
+		case 0:
+			return false
+		case mysqlparser.HEXNUM, mysqlparser.BIT_LITERAL, mysqlparser.LEX_ERROR:
+			return true
+		case mysqlparser.PREPARE:
+			if allowPrepare {
+				return true
+			}
+		}
+	}
+}
+
+// SQLMayReplayDifferentRadixCast is the narrow migration guard for retained
+// historical SQL. Only a syntax-owned HEX/BIT operand of a decimal CAST is
+// interpreted differently by the new binder. Cover CAST, CONVERT and native
+// :: syntax, including a parenthesized literal. A lexical error is unknown,
+// so retain the source handle instead of guessing its replay semantics.
+//
+// This intentionally does not classify quoted strings, comments, a standalone
+// radix value, or a cast of an ordinary value as a historical radix cast.
+func SQLMayReplayDifferentRadixCast(body, sqlMode string) bool {
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	// The historical coefficient denotes magnitude * 10^-scale,
+	// while current binding denotes the magnitude itself. Their exact
+	// values agree iff the scale or magnitude is zero. Require a valid
+	// target and a nonempty literal (empty binary follows another path).
+	// A nonzero magnitude also must fit the declared precision; otherwise
+	// the two conversion/error policies need not be replay-equivalent.
+	lossless := func(raw string, width, scale int) bool {
+		if scale < 0 || width <= 0 || width > 65 || scale > width || len(raw) <= 2 {
+			return false
+		}
+		base, limit := 16, 64
+		if raw[1] == 'b' || raw[1] == 'B' {
+			base, limit = 2, 256
+		}
+		digits := strings.TrimLeft(raw[2:], "0")
+		if len(digits) > limit {
+			return false
+		}
+		var magnitude big.Int
+		if digits != "" {
+			if _, ok := magnitude.SetString(digits, base); !ok {
+				return false
+			}
+		}
+		if magnitude.Sign() == 0 {
+			return true
+		}
+		return scale == 0 && len(magnitude.String()) <= width
+	}
+	// Preserve lexical lookahead (including executable comments) in the
+	// same token stream rather than indexing raw SQL around a token.
+	type scannedToken struct {
+		kind, previous int
+		value          string
+	}
+	var lookahead *scannedToken
+	previousToken := 0
+	next := func() scannedToken {
+		if lookahead != nil {
+			t := *lookahead
+			lookahead = nil
+			return t
+		}
+		last := previousToken
+		token, value := scanSQLToken(scanner, &previousToken)
+		return scannedToken{kind: token, previous: last, value: value}
+	}
+	// Read exactly the DECIMAL target's optional length/scale grammar.
+	// Its balanced parentheses do not alter the enclosing expression stack.
+	decimalTarget := func(raw string) bool {
+		width, scale := 10, 0
+		t := next()
+		if t.kind != '(' {
+			lookahead = &t
+			return lossless(raw, width, scale)
+		}
+		w := next()
+		var err error
+		if w.kind != mysqlparser.INTEGRAL {
+			return false
+		}
+		width, err = strconv.Atoi(w.value)
+		if err != nil {
+			return false
+		}
+		t = next()
+		if t.kind == ',' {
+			n := next()
+			if n.kind != mysqlparser.INTEGRAL {
+				return false
+			}
+			scale, err = strconv.Atoi(n.value)
+			if err != nil {
+				return false
+			}
+			t = next()
+		}
+		return t.kind == ')' && lossless(raw, width, scale)
+	}
+	const (
+		empty = iota
+		radix
+		other
+	)
+	type frame struct {
+		kind, content int
+		literal       string
+	}
+	var stack []frame
+	note := func(content int, literal string) {
+		if len(stack) == 0 {
+			return
+		}
+		f := &stack[len(stack)-1]
+		if f.content == empty {
+			f.content = content
+			f.literal = literal
+		} else {
+			f.content = other
+			f.literal = ""
+		}
+	}
+	operand, target := "", ""
+	for {
+		t := next()
+		token, last := t.kind, t.previous
+		switch token {
+		case 0:
+			return len(stack) != 0
+		case mysqlparser.LEX_ERROR:
+			return true
+		}
+		if target != "" && (token == mysqlparser.DECIMAL || token == mysqlparser.NUMERIC) {
+			if !decimalTarget(target) {
+				return true
+			}
+			target, operand = "", ""
+			note(other, "")
+			continue
+		}
+		target = ""
+		switch token {
+		case '(':
+			stack = append(stack, frame{kind: last})
+			operand = ""
+		case ')':
+			if len(stack) == 0 {
+				return true // unknown syntax
+			}
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			operand = ""
+			if f.content == radix && f.kind != mysqlparser.CAST && f.kind != mysqlparser.CONVERT && f.kind != mysqlparser.ID {
+				operand = f.literal
+				note(radix, operand)
+			} else {
+				note(other, "")
+			}
+		case mysqlparser.HEXNUM, mysqlparser.BIT_LITERAL:
+			operand = ""
+			if last != mysqlparser.UNDERSCORE_BINARY {
+				operand = t.value
+				note(radix, operand)
+			} else {
+				note(other, "")
+			}
+		case mysqlparser.AS, ',':
+			if len(stack) > 0 {
+				f := stack[len(stack)-1]
+				if f.content == radix && ((token == mysqlparser.AS && f.kind == mysqlparser.CAST) ||
+					(token == ',' && f.kind == mysqlparser.CONVERT)) {
+					target = f.literal
+				}
+			}
+			note(other, "")
+			operand = ""
+		case mysqlparser.TYPECAST:
+			target = operand
+			note(other, "")
+			operand = ""
+		default:
+			note(other, "")
+			operand = ""
+		}
 	}
 }
 
@@ -13357,7 +13636,16 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		isBin := form == plan.StringLiteralForm_STRING_LITERAL_HEX ||
 			form == plan.StringLiteralForm_STRING_LITERAL_BIT
 		expr := makePlan2StringConstExprWithType(val, isBin)
-		expr.GetLit().LiteralForm = form
+		ctx := b.GetContext()
+		if isBin && ctx != nil && ctx.Value(releasedRadixMetadataKey{}) != nil {
+			// Released radix literals carried IsBin but no charset or
+			// literal-form provenance. Scope this reconstruction to a
+			// table-dump proof of the actual historical syntax.
+			expr.Typ.Charset = 0
+			expr.GetLit().LiteralForm = plan.StringLiteralForm_STRING_LITERAL_NONE
+		} else {
+			expr.GetLit().LiteralForm = form
+		}
 		if !typ.IsEmpty() {
 			isFloat := types.T(typ.Id).IsFloat()
 			return appendCastBeforeExpr(b.GetContext(), expr, typ, isBin, isFloat)

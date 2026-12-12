@@ -13102,13 +13102,13 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	)
 }
 
-// Store definition metadata only when the body binds POW itself. Calls to
-// other SQL functions are bound with the callee's own persisted policy.
+// Calls to other SQL functions bind with the callee's own persisted policy.
 func encodeSQLUdfDefinitionBody(body, sqlMode string) string {
+	radix := plan2.SQLBodyReferencesRadix(body, sqlMode)
 	if plan2.SQLUdfBodyReferencesPower(body, sqlMode) {
-		return function.EncodeSQLUdfBody(body)
+		body = function.EncodeSQLUdfBody(body)
 	}
-	return body
+	return function.EncodeSQLRadixBody(body, radix)
 }
 
 func escapeSQLStringForDoubleQuotes(s string) string {
@@ -13843,6 +13843,9 @@ func newStoredProcedureDefinition(ctx context.Context, ses *Session, cp *tree.Cr
 		return storedProcedureDefinition{}, err
 	}
 	definition.args = string(argsJSON)
+	if definition.lang == string(tree.SQL) {
+		definition.body = function.EncodeSQLRadixBody(definition.body, plan2.SQLProcedureBodyReferencesRadix(definition.body, definition.sqlMode))
+	}
 	return definition, nil
 }
 
@@ -14356,6 +14359,7 @@ func doInterpretCall(
 
 	switch spLang {
 	case "sql":
+		spBody, interpreter.radixMagnitude = function.DecodeSQLRadixBody(spBody)
 		stmt, err := parseStoredProcedureBody(ctx, ses, spBody, spSQLMode)
 		if err != nil {
 			return nil, err

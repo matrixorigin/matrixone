@@ -383,6 +383,7 @@ type ViewData struct {
 	Dependencies        []ViewDependency `json:"dependencies,omitempty"`
 	// Views without this marker retain the released POW error behavior.
 	PowerNullOnNonFinite bool `json:"power_null_on_non_finite,omitempty"`
+	RadixMagnitude       bool `json:"radix_magnitude,omitempty"`
 	// RequiredProtocolVersion records the minimum protocol needed to bind the
 	// persisted view expression on a local CN. It is a defense-in-depth marker;
 	// cluster admission remains the authoritative old-CN re-entry fence.
@@ -409,6 +410,7 @@ type QueryBuilder struct {
 	graphNames        map[*tree.AliasedTableExpr]string
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
+
 	// mixedDomainCoalesce is set when the statement binds a binary-typed
 	// COALESCE that can return a text value; see coalesce_text_domain.go.
 	mixedDomainCoalesce bool
@@ -600,9 +602,15 @@ type QueryBuilder struct {
 	isRestoreByTs         bool
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
-	isODKU                bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
-	deleteSteps           map[deleteSourceKey]int32
-	deleteFKActions       *deleteForeignKeyActions
+	isUpdateIgnore        bool // UPDATE IGNORE: assignment conversions keep the statement's ignore policy
+	// isBindingDMLWrite records that the statement this QueryBuilder owns is
+	// an INSERT/REPLACE/UPDATE write. It is the statement-kind provenance for
+	// shared expression binding, independent of any process profile, so a
+	// PREPARE building the same write plan routes conversions identically.
+	isBindingDMLWrite bool
+	isODKU            bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
+	deleteSteps       map[deleteSourceKey]int32
+	deleteFKActions   *deleteForeignKeyActions
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
@@ -969,7 +977,12 @@ type orderResolutionMetadata struct {
 }
 
 type BindContext struct {
-	builder *QueryBuilder
+	// SCRATCH glm80 (review #6031303617): MERGE clause-payload slot
+	// registration OWNED BY THIS BIND CONTEXT (the merge select itself), and
+	// a per-expression active flag set only around one expression's flatten.
+	icebergMergeClauseSlots  map[int]bool
+	icebergMergeClauseActive bool
+	builder                  *QueryBuilder
 	// Internal UPDATE/DELETE target projections need the persisted value for
 	// old secondary-index keys. The user predicate in the same SELECT still
 	// observes the session's virtual-column value.

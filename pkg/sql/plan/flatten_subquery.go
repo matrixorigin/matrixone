@@ -609,6 +609,12 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		return 0, nil, moerr.NewInvalidInput(builder.GetContext(), "subquery should return 1 column")
 	}
 
+	mergeClause := ctx != nil && ctx.icebergMergeClauseActive
+	if mergeClause {
+		// Lowering an EXISTS to a mark join would open its source below
+		// the winner instead of under the clause's expression guard.
+		consumer = existentialIneligible
+	}
 	if id, expr, handled, err := builder.tryDeepExistential(nodeID, subquery, ctx, consumer); handled {
 		return id, expr, err
 	}
@@ -619,6 +625,9 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
 	} else {
 		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded)
+	}
+	if mergeClause {
+		dependent = true
 	}
 	rootZeroDependent := builder.scalarRootZeroNeedsDependent(subquery)
 	if rootZeroDependent {
@@ -650,7 +659,11 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				return 0, nil, err
 			}
 		}
-		bound, err := builder.bindDependentSubquery(subquery)
+		var statementOwner *BindContext
+		if mergeClause {
+			statementOwner = ctx.queryBlockOwner
+		}
+		bound, err := builder.bindDependentSubquery(subquery, statementOwner)
 		if err == nil && rootZeroDependent {
 			if bound.GetDependent() == nil {
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "missing root-zero dependent program")

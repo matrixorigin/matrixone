@@ -20001,3 +20001,65 @@ func TestUnusedTableChangesWindowDiagnosticsAndCatalogValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredSQLRadixDefinitionPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		body, mode   string
+		radix, power bool
+	}{
+		{"cast(X'41' as decimal(6,4))", "", true, false},
+		{"select power(cast(b'1000001' as decimal(6,4)), 1)", "", true, true},
+		{"select cast(0x0041 as decimal(6,4))", "", true, false},
+		{"select CAST(0b1000001 AS DECIMAL(6,4))", "", true, false},
+		{"select \"cast(X'41' as decimal(6,4))\"", "", false, false},
+		{"select `a`.`x` from t as a", "", false, false},
+		{"/* X'41' */ select $1", "", false, false},
+		{"select 1; select cast(X'41' as decimal(6,4))", "", true, false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			raw := encodeSQLUdfDefinitionBody(tc.body, tc.mode)
+			sql, power, radix := function.DecodeSQLUdfBodyWithRadix(raw)
+			require.Equal(t, tc.body, sql)
+			require.Equal(t, tc.power, power)
+			require.Equal(t, tc.radix, radix)
+			if !tc.power && !tc.radix {
+				require.Equal(t, tc.body, raw)
+			}
+			sql, legacyPower, magnitude := function.DecodeUdfCatalogBodyWithRadix("sql", raw)
+			require.Equal(t, tc.body, sql)
+			require.Equal(t, !tc.power, legacyPower)
+			require.Equal(t, tc.radix, magnitude)
+			sql, legacyPower, magnitude = function.DecodeUdfCatalogBodyWithRadix("sql", tc.body)
+			require.Equal(t, tc.body, sql)
+			require.True(t, legacyPower)
+			require.False(t, magnitude)
+		})
+	}
+}
+
+func TestStoredProcedureRadixDefinitionPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		body, mode string
+		magnitude  bool
+	}{
+		{"begin prepare s from 'select cast(0x41 as decimal(6,4))'; execute s; end", "", true},
+		{"begin prepare s from @runtime_sql; execute s; end", "", true},
+		{"begin select cast(x'41' as decimal(6,4)); end", "", true},
+		{"begin select 'prepare s from @sql'; end", "", false},
+		{"/* prepare */ begin select 1; end", "", false},
+		// BEGIN followed by a comment yields a scanner error; keep the
+		// existing conservative marker instead of risking a false negative.
+		{"begin /* prepare */ select 1; end", "", true},
+		{"begin execute retained; end", "", false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			encoded := function.EncodeSQLRadixBody(tc.body, plan2.SQLProcedureBodyReferencesRadix(tc.body, tc.mode))
+			body, magnitude := function.DecodeSQLRadixBody(encoded)
+			require.Equal(t, tc.body, body)
+			require.Equal(t, tc.magnitude, magnitude)
+			// Released catalog text remains marker-free.
+			_, historicalMagnitude := function.DecodeSQLRadixBody(tc.body)
+			require.False(t, historicalMagnitude)
+		})
+	}
+}

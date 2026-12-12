@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 )
 
 // AST for the expression
@@ -1484,10 +1485,36 @@ type CastExpr struct {
 }
 
 func (node *CastExpr) Format(ctx *FmtCtx) {
-	ctx.WriteString("cast(")
-	node.Expr.Format(ctx)
-	ctx.WriteString(" as ")
 	typ := node.Type.(*T).InternalType
+	ctx.WriteString("cast(")
+	emptyRadix := ""
+	if typ.Oid == uint32(defines.MYSQL_TYPE_DECIMAL) {
+		// Bare 0x/0b is an identifier when reparsed, not the scanner's
+		// empty quoted literal. Preserve the DECIMAL cast's operand through
+		// catalog SQL, including transparent parentheses. Other cast
+		// targets retain their existing formatting and result headings.
+		operand := node.Expr
+		for {
+			wrapper, ok := operand.(*ParenExpr)
+			if !ok {
+				break
+			}
+			operand = wrapper.Expr
+		}
+		if num, ok := operand.(*NumVal); ok {
+			if num.ValType == P_hexnum && num.origString == "0x" {
+				emptyRadix = "X''"
+			} else if num.ValType == P_bit && num.origString == "0b" {
+				emptyRadix = "B''"
+			}
+		}
+	}
+	if emptyRadix != "" {
+		ctx.WriteString(emptyRadix)
+	} else {
+		node.Expr.Format(ctx)
+	}
+	ctx.WriteString(" as ")
 	if !typ.CastCharsetSpecified {
 		typ.Format(ctx)
 	} else {

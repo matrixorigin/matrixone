@@ -75,6 +75,186 @@ func WalkQueryNodes(q *Query, visit func(int32, *Node) error) error {
 	return nil
 }
 
+// StatementSharedCTEClosure proves that the nonrecursive publication
+// boundary has no row-dependent captures or nested dependent programs.
+// A recursive producer inside the closure may keep its own round-local
+// frontier: only its exact member feedback edge is excluded from the DAG
+// traversal, never a general source cycle or another invocation's frontier.
+func (q *Query) StatementSharedCTEClosure(root int32) bool {
+	return q.ProveStatementSharedCTEClosure(root, nil)
+}
+
+// ProveStatementSharedCTEClosure also permits a planner-supplied proof of
+// ownership for an as-yet unmarked publication read by a recursive member.
+// Wire validation never supplies this proof: the committed plan must already
+// carry the ownership markers. The callback must not change the graph.
+func (q *Query) ProveStatementSharedCTEClosure(root int32, admit func(int32) bool) bool {
+	return q.proveSharedCTEClosure(root, false, admit)
+}
+
+// ProveInvocationSharedCTEClosure uses the same capture/feedback proof for
+// a seed whose lifetime is the dependent invocation rather than the statement.
+func (q *Query) ProveInvocationSharedCTEClosure(root int32, admit func(int32) bool) bool {
+	return q.proveSharedCTEClosure(root, true, admit)
+}
+
+func (q *Query) proveSharedCTEClosure(root int32, invocation bool, admit func(int32) bool) bool {
+	if q == nil || root < 0 || int(root) >= len(q.Nodes) || q.Nodes[root] == nil {
+		return false
+	}
+	if n := q.Nodes[root]; n.NodeType != Node_SINK || n.RecursiveSink || n.RecursiveCte {
+		return false
+	}
+	type visitKey struct {
+		id, frontier int32
+	}
+	seen := make(map[visitKey]bool)
+	active := make(map[int32]bool)
+	nodeAtStep := func(step int32) *Node {
+		if step < 0 || int(step) >= len(q.Steps) {
+			return nil
+		}
+		id := q.Steps[step]
+		if id < 0 || int(id) >= len(q.Nodes) {
+			return nil
+		}
+		return q.Nodes[id]
+	}
+	var walk func(int32, int32) bool
+	walk = func(id, frontier int32) bool {
+		if id < 0 || int(id) >= len(q.Nodes) || q.Nodes[id] == nil || active[id] {
+			return false
+		}
+		key := visitKey{id, frontier}
+		if seen[key] {
+			return true
+		}
+		active[id] = true
+		defer delete(active, id)
+		n := q.Nodes[id]
+		ok := true
+		err := VisitExpressionsInOwner(n, func(e *Expr) error {
+			return VisitExprTree(e, func(e *Expr) error {
+				if e.GetSub() != nil || e.GetCorr() != nil || e.GetSlot() != nil || e.GetDependent() != nil {
+					ok = false
+				}
+				return nil
+			})
+		})
+		if err != nil || !ok {
+			return false
+		}
+		if n.NodeType == Node_RECURSIVE_SCAN {
+			// A recursive cursor reads its round's private frontier, not the
+			// statement output source. The owning recursive CTE is already
+			// on this traversal path via the member's source step.
+			return frontier >= 0 && len(n.Children) == 0 &&
+				len(n.SourceStep) == 1 && n.SourceStep[0] == frontier
+		}
+		if n.RecursiveSink && (n.NodeType != Node_SINK || len(n.Children) != 1) {
+			return false
+		}
+		if n.RecursiveCte && (n.NodeType != Node_SINK || frontier < 0) {
+			return false
+		}
+		for _, child := range n.Children {
+			if !walk(child, frontier) {
+				return false
+			}
+		}
+		memberFrontier := int32(-1)
+		if n.NodeType == Node_RECURSIVE_CTE {
+			if len(n.SourceStep) < 2 {
+				return false
+			}
+			// Match the exact frontier owner used by openRecursive. The
+			// sink must be in the closure already, not another publication.
+			for step, sinkID := range q.Steps {
+				sink := nodeAtStep(int32(step))
+				if sink != nil && sink.NodeType == Node_SINK && sink.RecursiveSink &&
+					len(sink.Children) == 1 && sink.Children[0] == id {
+					if memberFrontier >= 0 || !active[sinkID] {
+						return false
+					}
+					memberFrontier = int32(step)
+				}
+			}
+			if memberFrontier < 0 {
+				return false
+			}
+		}
+		for i, step := range n.SourceStep {
+			target := nodeAtStep(step)
+			if target == nil {
+				return false
+			}
+			// A member executes in a fresh round region. An ordinary
+			// materialized source read there is only statement-owned if
+			// its publication was explicitly marked; otherwise there is
+			// no proof that fresh per-round copies preserve its values.
+			sourceFrontier := frontier
+			if n.NodeType == Node_SINK_SCAN {
+				shared := target.StatementSharedCte || invocation && target.InvocationSharedCte
+				if frontier >= 0 && !shared && admit != nil {
+					shared = admit(q.Steps[step])
+				}
+				if frontier >= 0 && !shared {
+					return false
+				}
+				if shared {
+					// The producer executes outside the caller's round,
+					// in its statement or invocation. Its closure cannot claim
+					// that round's private feedback edge.
+					if target.NodeType != Node_SINK || target.RecursiveSink || target.RecursiveCte {
+						return false
+					}
+					sourceFrontier = -1
+				}
+			}
+			if memberFrontier >= 0 && i > 0 {
+				if !target.RecursiveCte {
+					return false
+				}
+				sourceFrontier = memberFrontier
+			}
+			if !walk(q.Steps[step], sourceFrontier) {
+				return false
+			}
+		}
+		seen[key] = true
+		return true
+	}
+	return walk(root, -1)
+}
+
+// IsStatementSharedCTEStep identifies a once-run CTE source explicitly
+// admitted by MERGE binding. The step owner remains region zero even if
+// every reader is in a dependent invocation.
+func (q *Query) IsStatementSharedCTEStep(step int32) bool {
+	if q == nil || q.StmtType != Query_MERGE || q.Correlation == nil ||
+		step < 0 || int(step) >= len(q.Steps) || int(step) >= len(q.Correlation.StepOwners) ||
+		q.Correlation.StepOwners[step] != 0 {
+		return false
+	}
+	id := q.Steps[step]
+	return id >= 0 && int(id) < len(q.Nodes) && q.Nodes[id] != nil &&
+		q.Nodes[id].NodeType == Node_SINK && q.Nodes[id].StatementSharedCte
+}
+
+// IsInvocationSharedCTEStep identifies an invocation-owned source that
+// recursive rounds read through independent cursors. It never crosses a
+// dependent program boundary or becomes a statement-wide cache.
+func (q *Query) IsInvocationSharedCTEStep(step int32) bool {
+	if q == nil || q.StmtType != Query_MERGE || q.Correlation == nil ||
+		step < 0 || int(step) >= len(q.Steps) || int(step) >= len(q.Correlation.StepOwners) ||
+		q.Correlation.StepOwners[step] == 0 {
+		return false
+	}
+	id := q.Steps[step]
+	return id >= 0 && int(id) < len(q.Nodes) && q.Nodes[id] != nil &&
+		q.Nodes[id].NodeType == Node_SINK && q.Nodes[id].InvocationSharedCte
+}
+
 // ValidateCorrelation checks a complete, bound descriptor before publication or
 // compilation. Programs and stages use dense one-based ids, while region zero
 // is the main statement. Runtime state and SQL text never supply missing links.
@@ -108,6 +288,24 @@ func (q *Query) ValidateCorrelation() error {
 		return invalid("main output step")
 	}
 	programCount := len(spec.Programs)
+	sharedRoots := make(map[int32]bool)
+	invocationRoots := make(map[int32]bool)
+	for step := range q.Steps {
+		if q.IsStatementSharedCTEStep(int32(step)) {
+			root := q.Steps[step]
+			if !q.StatementSharedCTEClosure(root) {
+				return invalid("statement shared CTE source closure")
+			}
+			sharedRoots[root] = true
+		}
+		if q.IsInvocationSharedCTEStep(int32(step)) {
+			root := q.Steps[step]
+			if !q.ProveInvocationSharedCTEClosure(root, nil) {
+				return invalid("invocation shared CTE source closure")
+			}
+			invocationRoots[root] = true
+		}
+	}
 	owners := make([]int32, len(q.Nodes))
 	for i := range owners {
 		owners[i] = -1
@@ -147,10 +345,22 @@ func (q *Query) ValidateCorrelation() error {
 			}
 			owners[id] = int32(r.owner)
 			n := q.Nodes[id]
+			if n.StatementSharedCte && (r.owner != 0 || !sharedRoots[id]) {
+				return invalid("invalid statement shared CTE owner")
+			}
+			if n.InvocationSharedCte && (r.owner == 0 || !invocationRoots[id] || n.StatementSharedCte) {
+				return invalid("invalid invocation shared CTE owner")
+			}
 			pending = append(pending, n.Children...)
 			for _, step := range n.SourceStep {
-				if step < 0 || int(step) >= len(q.Steps) || spec.StepOwners[step] != r.owner {
-					return invalid("cross-region source step %d", step)
+				if step < 0 || int(step) >= len(q.Steps) {
+					return invalid("source step %d", step)
+				}
+				if spec.StepOwners[step] != r.owner {
+					if n.NodeType != Node_SINK_SCAN || !q.IsStatementSharedCTEStep(step) {
+						return invalid("cross-region source step %d", step)
+					}
+					continue
 				}
 				pending = append(pending, q.Steps[step])
 			}

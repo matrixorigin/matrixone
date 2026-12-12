@@ -208,7 +208,7 @@ func TestCreateCompileTemporalDriftPreservesRequestState(t *testing.T) {
 	cw.proc.SetMessageBoard(message.NewMessageBoard())
 	oldRequest, oldTop, oldBoard := execCtx.reqCtx, cw.proc.GetTopContext(), cw.proc.GetMessageBoard()
 	compiled, err := createCompile(execCtx, ses, cw.proc, ses.GetDatabaseName(), false, statementSQL, statementSQL,
-		nil, statement, candidate, nil, false, nil, false, nil, nil, 0, &intent)
+		nil, statement, candidate, nil, false, nil, false, nil, nil, 0, &intent, nil)
 	require.Nil(t, compiled)
 	require.ErrorIs(t, err, compile.ErrExecutionIntentDrift)
 	require.Same(t, oldRequest, execCtx.reqCtx)

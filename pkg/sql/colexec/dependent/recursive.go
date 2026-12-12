@@ -166,6 +166,10 @@ func (t *recursivePull) step(ctx context.Context) (vm.ContinuationStep, error) {
 					s.roundProc = nil
 					return vm.ContinuationStep{}, err
 				}
+				s.round.invocation = r.invocation
+				if s.round.invocation == nil {
+					s.round.invocation = r
+				}
 				s.round.frontier, s.round.frontierStep = s.frontier, s.frontierStep
 			}
 			child, err := s.round.pull(r.execution.template.query.Steps[n.SourceStep[s.member]])
@@ -183,7 +187,7 @@ func (t *recursivePull) step(ctx context.Context) (vm.ContinuationStep, error) {
 				s.frontier.close()
 				s.frontier = nil
 			}
-			if s.next == nil || s.next.count == 0 {
+			if s.next == nil || !s.next.source.HasRecord(0) {
 				s.done = true
 				break
 			}

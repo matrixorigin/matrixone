@@ -319,6 +319,49 @@ func TestSharedMaterializedSourcePublishesProducerErrorAfterBufferedData(t *test
 	require.Equal(t, int64(0), mp.CurrNB())
 }
 
+func TestStatementSharedMaterializedReaderRewindSpill(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	first := testInt64Batch(t, mp, 11)
+	second := testInt64Batch(t, mp, 22)
+	defer first.Clean(mp)
+	defer second.Clean(mp)
+	inputMemory := mp.CurrNB()
+	source := newSource(2, int64(max(first.Size(), first.Allocated())))
+	defer source.Close()
+	budget := newTestSpillBudget(math.MaxUint64, math.MaxUint64, 1)
+	require.NoError(t, source.Begin(mp, budget.config(testSpillFactory(t.TempDir()))))
+	require.NoError(t, source.Append(first))
+	require.NoError(t, source.Append(second))
+	require.Positive(t, source.spillBytes)
+	source.Finish(nil)
+	for pass := 0; pass < 3; pass++ {
+		for reader := 0; reader < 2; reader++ {
+			require.NoError(t, source.RewindReader(reader))
+			for pos, want := range []int64{11, 22} {
+				got, end, err := source.Next(t.Context(), reader, pos)
+				require.NoError(t, err)
+				require.False(t, end)
+				require.Equal(t, want, vector.GetFixedAtNoTypeCheck[int64](got.Vecs[0], 0))
+				got.Clean(source.BatchMP())
+			}
+			_, end, err := source.Next(t.Context(), reader, 2)
+			require.NoError(t, err)
+			require.True(t, end)
+		}
+	}
+	source.ReleaseReader(0)
+	require.Error(t, source.RewindReader(0))
+	source.ReleaseReader(1)
+	require.Nil(t, source.spillFile)
+	require.Equal(t, inputMemory, mp.CurrNB())
+	mem, disk, fd := budget.usage()
+	require.Zero(t, mem)
+	require.Zero(t, disk)
+	require.Zero(t, fd)
+	require.Error(t, source.RewindReader(2))
+}
+
 func TestSharedMaterializedSourceUnderestimatedFixedWidthProducerSpills(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
