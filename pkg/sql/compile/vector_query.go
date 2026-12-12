@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
 )
 
@@ -138,7 +139,7 @@ func (s *Scope) runVectorQueryScope(c *Compile) (err error) {
 		}
 		branch := s.PreScopes[i]
 		failStart := func(err error) {
-			terminal, _ := normalizeScopeRunError(err, branch.Proc.Ctx, scopeRunQueryContext(branch.Proc))
+			terminal, _ := process.ResolvePipelineError(err, branch.Proc.Ctx, branch.Proc.QueryContext())
 			cleanUnstartedVectorScope(branch, c, err)
 			finish(i, terminal)
 		}

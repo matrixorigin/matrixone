@@ -240,6 +240,12 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 // deferring publication until Reset could deadlock a pipeline scheduler that
 // waits for those consumers before cleanup.
 func (hashBuild *HashBuild) finalizeBuildFailure(proc *process.Process, err error) {
+	// Resolve only the JoinMap error here. Call returns the original error
+	// so the scope can observe a query cancellation or deadline that arrives
+	// after publication. Even a local stop must wake consumers with an error.
+	if resolved, _ := process.ResolvePipelineError(err, proc.Ctx, proc.QueryContext()); resolved != nil {
+		err = resolved
+	}
 	hashBuild.ctr.terminalMu.Lock()
 	defer hashBuild.ctr.terminalMu.Unlock()
 	hashBuild.publishBuildError(proc, err)

@@ -599,9 +599,8 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 	runtimeSucceed := hashBuild.ctr.state > HandleRuntimeFilter
 	mapSucceed := hashBuild.ctr.state == SendSucceed
 
-	// Call does not publish pipeline terminal signals.  Reset owns dependency
-	// finalization and is intentionally non-blocking: publication only appends
-	// one immutable value to the current-CN MessageBoard.
+	// Call normally publishes the terminal result. Reset covers paths that
+	// skipped publication. The terminal gate preserves the first result.
 	if !mapSucceed {
 		if pipelineFailed || err != nil {
 			if err == nil {

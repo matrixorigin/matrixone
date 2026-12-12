@@ -555,7 +555,7 @@ func newScopeRunResultForProcess(err error, proc *process.Process) scopeRunResul
 		return result
 	}
 	result.ctx = proc.Ctx
-	result.queryCtx = scopeRunQueryContext(proc)
+	result.queryCtx = proc.QueryContext()
 	return result
 }
 
@@ -564,7 +564,7 @@ func (r scopeRunResult) resolveCancelCause() (scopeRunResult, bool) {
 		return r, r.err != nil
 	}
 	var normalized bool
-	r.err, normalized = normalizeScopeRunError(r.err, r.ctx, r.queryCtx)
+	r.err, normalized = process.ResolvePipelineError(r.err, r.ctx, r.queryCtx)
 	return r, normalized
 }
 
@@ -589,7 +589,7 @@ func preferPrimaryScopeResult(current, candidate scopeRunResult) scopeRunResult 
 	// was secondary. A mixed error tree is substantive, however, and must not be
 	// rejected merely because one leaf is context.Canceled.
 	if !candidateNormalized &&
-		isScopeCancellationFrom(candidate.err, context.Canceled) {
+		process.IsCancellationFrom(candidate.err, context.Canceled) {
 		return current
 	}
 	return candidate

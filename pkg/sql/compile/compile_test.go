@@ -901,7 +901,7 @@ func TestJoinMapCancellationScopeCause(t *testing.T) {
 	require.True(t, ok)
 	independentPipeline, stopPipeline := context.WithCancel(query)
 	stopPipeline()
-	gotErr, _ := normalizeScopeRunError(deadlineErr, independentPipeline, query)
+	gotErr, _ := process.ResolvePipelineError(deadlineErr, independentPipeline, query)
 	require.True(t, moerr.IsMoErrCode(gotErr, moerr.ErrRPCTimeout), gotErr)
 }
 
