@@ -95,6 +95,8 @@ func toError(ctx context.Context, resp pb.Response) error {
 	} else if resp.ErrorCode == uint32(moerr.ErrInternal) {
 		// internal error
 		return moerr.NewInternalError(ctx, resp.ErrorMessage)
+	} else if resp.ErrorCode == uint32(moerr.ErrNotSupported) {
+		return moerr.NewNotSupported(ctx, resp.ErrorMessage)
 	} else {
 		// will logger.Panicf panic?
 		panic(moerr.NewInternalErrorf(ctx, "unknown error code: %d", resp.ErrorCode))

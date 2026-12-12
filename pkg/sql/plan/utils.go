@@ -2727,7 +2727,7 @@ func getSuitableDBName(dbName1 string, dbName2 string) string {
 	return dbName1
 }
 
-func detectedExprWhetherTimeRelated(expr *plan.Expr) bool {
+func detectedExprWhetherTimeRelated(expr *plan.Expr, builder *QueryBuilder) bool {
 	if ef, ok := expr.Expr.(*plan.Expr_F); !ok {
 		return false
 	} else {
@@ -2739,13 +2739,13 @@ func detectedExprWhetherTimeRelated(expr *plan.Expr) bool {
 		}
 		// Rendering a stored ENUM column depends only on that column and its
 		// literal domain, including when the column comes from an outer group.
-		if f.IsRealTimeRelated() && enumDisplayColumn(expr) == nil {
+		if f.IsRealTimeRelated() && enumDisplayColumnForBuilder(expr, builder) == nil {
 			return true
 		}
 
 		// current_timestamp() + 1
 		for _, arg := range ef.F.Args {
-			if detectedExprWhetherTimeRelated(arg) {
+			if detectedExprWhetherTimeRelated(arg, builder) {
 				return true
 			}
 		}

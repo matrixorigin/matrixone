@@ -37,6 +37,7 @@ type serviceType string
 const (
 	tn  serviceType = "DN"
 	cn  serviceType = "CN"
+	log serviceType = "LOG"
 	all serviceType = "ALL"
 )
 

@@ -67,6 +67,14 @@ func (c Policy) CacheFullFile() bool {
 
 type contextKeyPolicy struct{}
 
+type smallExtentReadsKey struct{}
+
+// WithSmallExtentReads lets a TP locking scan fetch a small, late extent
+// directly on a cold miss. It does not change cache reads or admission policy.
+func WithSmallExtentReads(ctx context.Context) context.Context {
+	return context.WithValue(ctx, smallExtentReadsKey{}, struct{}{})
+}
+
 type freshObjectWriteKey struct{}
 
 type freshObjectWrite struct {

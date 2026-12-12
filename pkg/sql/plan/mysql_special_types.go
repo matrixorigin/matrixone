@@ -79,10 +79,18 @@ func distinctEnumRawProject(ctx *BindContext, visible int32) (int32, bool, error
 // enumDisplayColumn recognizes a read of one stored ordinal with a fixed
 // domain. A computed operand or a sourced literal can have other dependencies.
 func enumDisplayColumn(expr *plan.Expr) *plan.Expr {
-	if !isEnumDisplayValueExpr(expr) {
+	return enumDisplayColumnForBuilder(expr, nil)
+}
+
+func enumDisplayColumnForBuilder(expr *plan.Expr, builder *QueryBuilder) *plan.Expr {
+	if expr == nil {
 		return nil
 	}
 	f := expr.GetF()
+	if f == nil || f.Func == nil || f.Func.ObjName != moEnumCastIndexToValueFun ||
+		!validMySQLSpecialDisplayCallForBuilder(f, builder) {
+		return nil
+	}
 	id, overload := function.DecodeOverloadID(f.Func.Obj)
 	if id != function.CAST_INDEX_TO_VALUE || overload != int32(len(f.Args)-2) ||
 		f.Args[0].GetLit().Src != nil || (len(f.Args) == 3 && f.Args[2].GetLit().Src != nil) {
@@ -1341,10 +1349,82 @@ func isNullLiteralExpr(expr *Expr) bool {
 	return ok && lit.Lit != nil && lit.Lit.Isnull
 }
 
+type enumDomainKey struct {
+	values   string
+	encoding uint32
+}
+
+type enumDomainInfo struct {
+	key              enumDomainKey
+	valid, validated bool
+	width            int32
+	widthKnown       bool
+}
+
+func (builder *QueryBuilder) enumDomain(values string, encoding uint32, create bool) *enumDomainInfo {
+	if builder == nil {
+		return nil
+	}
+	key := enumDomainKey{values: values, encoding: encoding}
+	// A statement often revisits the same large definition. Check the last
+	// entry first to avoid repeatedly hashing the complete encoded domain.
+	if info := builder.lastEnumDomain; info != nil && info.key == key {
+		return info
+	}
+	info := builder.enumDomains[key]
+	if info == nil && create {
+		info = &enumDomainInfo{key: key}
+		if builder.enumDomains == nil {
+			builder.enumDomains = make(map[enumDomainKey]*enumDomainInfo)
+		}
+		builder.enumDomains[key] = info
+	}
+	builder.lastEnumDomain = info
+	return info
+}
+
+func (builder *QueryBuilder) validEnumDomain(values string, encoding uint32) bool {
+	if builder == nil {
+		return types.ValidateEnumMembers(values, encoding) == nil
+	}
+	info := builder.enumDomain(values, encoding, true)
+	if info.validated {
+		return info.valid
+	}
+	info.valid = types.ValidateEnumMembers(values, encoding) == nil
+	info.validated = true
+	return info.valid
+}
+
+// rememberEnumDomainWidth is called only for a freshly bound display wrapper,
+// whose domain literal width was calculated by the normal literal constructor.
+func (builder *QueryBuilder) rememberEnumDomainWidth(typ *plan.Type, display *plan.Expr) {
+	if builder == nil || !isEnumPlanType(typ) || display == nil || display.GetF() == nil || len(display.GetF().Args) == 0 {
+		return
+	}
+	info := builder.enumDomain(typ.Enumvalues, typ.EnumEncoding, true)
+	if info.widthKnown {
+		return
+	}
+	info.width = display.GetF().Args[0].Typ.Width
+	info.widthKnown = true
+}
+
+func (builder *QueryBuilder) enumDomainLiteral(typ *plan.Type) *plan.Expr {
+	if info := builder.enumDomain(typ.Enumvalues, typ.EnumEncoding, false); info != nil && info.widthKnown {
+		return makePlan2StringConstExprWithWidth(typ.Enumvalues, info.width)
+	}
+	return makePlan2StringConstExprWithType(typ.Enumvalues)
+}
+
 // validMySQLSpecialDisplayCall recognizes only a well-formed presentation
 // wrapper for its stored operand. Dynamic or mismatched definitions must still
 // execute their conversion and cannot be unwrapped to bypass an error.
 func validMySQLSpecialDisplayCall(fn *plan.Function) bool {
+	return validMySQLSpecialDisplayCallForBuilder(fn, nil)
+}
+
+func validMySQLSpecialDisplayCallForBuilder(fn *plan.Function, builder *QueryBuilder) bool {
 	if fn == nil || fn.Func == nil || (len(fn.Args) != 2 && len(fn.Args) != 3) ||
 		fn.Args[0] == nil || fn.Args[1] == nil {
 		return false
@@ -1400,5 +1480,5 @@ func validMySQLSpecialDisplayCall(fn *plan.Function) bool {
 	if encoding != typ.EnumEncoding {
 		return false
 	}
-	return types.ValidateEnumMembers(value.Sval, encoding) == nil
+	return builder.validEnumDomain(value.Sval, encoding)
 }

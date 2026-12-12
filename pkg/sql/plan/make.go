@@ -612,7 +612,10 @@ func makePlan2StringConstExpr(v string, isBin ...bool) *plan.Expr_Lit {
 var MakePlan2StringConstExprWithType = makePlan2StringConstExprWithType
 
 func makePlan2StringConstExprWithType(v string, isBin ...bool) *plan.Expr {
-	width := int32(utf8.RuneCountInString(v))
+	return makePlan2StringConstExprWithWidth(v, int32(utf8.RuneCountInString(v)), isBin...)
+}
+
+func makePlan2StringConstExprWithWidth(v string, width int32, isBin ...bool) *plan.Expr {
 	id := int32(types.T_varchar)
 	if width == 0 {
 		id = int32(types.T_char)
