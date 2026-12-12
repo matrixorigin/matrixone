@@ -581,3 +581,97 @@ func TestStreamedQueryRefusesSetReplay(t *testing.T) {
 	_, err := cc.migrationSourceContext(t.Context(), "pipe")
 	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
 }
+
+func TestSilentCommandErrorCannotConfirmSet(t *testing.T) {
+	tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), newCounterSet())
+	defer tun.ctxCancel()
+	cc := &clientConn{tun: tun}
+	cc.migration.setVarStmtMap = make(map[string]struct{})
+	stageSetPacket(t, cc, "SET SESSION transaction_read_only=1")
+	tun.trackServerResponse(makeOKPacket(7))
+
+	// CLOSE normally has no response. Its unknown-statement error arrives
+	// after the proxy has already forwarded the next COM_QUERY.
+	closeStmt := []byte{5, 0, 0, 0, byte(frontend.COM_STMT_CLOSE), 99, 0, 0, 0}
+	packets := append(closeStmt, makeSimplePacket("SELECT 1; SELECT 2")...)
+	src := newMySQLConn(connClientName, nil, 0, nil, nil, false, 1)
+	src.src = bytes.NewReader(packets)
+	sink := &migrationPacketSink{}
+	dst := newMySQLConn(connServerName, sink, 0, nil, nil, false, 2)
+	require.ErrorIs(t, tun.newPipe(pipeClientToServer, src, dst).kickoff(t.Context(), nil), io.EOF)
+	require.Equal(t, packets, sink.data.Bytes())
+	require.True(t, tun.hasInFlightClientRequest())
+	unknown := makeErrPacket(9)
+	binary.LittleEndian.PutUint16(unknown[5:7], 1243)
+	tun.trackServerResponse(unknown)
+	stageSetPacket(t, cc, "INSERT INTO p VALUES(7); SET SESSION transaction_read_only=0")
+	for _, status := range []uint16{frontend.SERVER_MORE_RESULTS_EXISTS, 0} {
+		tun.trackServerResponse([]byte{1, 0, 0, 1, 1})
+		tun.trackServerResponse(makeLegacyEOFPacket(0))
+		tun.trackServerResponse([]byte{2, 0, 0, 4, 1, '1'})
+		tun.trackServerResponse(makeLegacyEOFPacket(status))
+	}
+	want := []string{"set session transaction_read_only=1"}
+	require.Equal(t, want, cc.migration.setVarStmts)
+	_, err := cc.migrationReplay()
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	denied := makeErrPacket(9)
+	binary.LittleEndian.PutUint16(denied[5:7], 1792)
+	tun.trackServerResponse(denied)
+	require.Equal(t, want, cc.migration.setVarStmts)
+	_, err = cc.migrationSourceContext(t.Context(), "pipe")
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+}
+
+func TestSilentCommandOrdering(t *testing.T) {
+	for _, cmd := range []frontend.CommandType{frontend.COM_STMT_CLOSE, frontend.COM_STMT_SEND_LONG_DATA} {
+		cc := &clientConn{tun: &tunnel{}}
+		cc.migration.setVarStmtMap = make(map[string]struct{})
+		silent := []byte{7, 0, 0, 0, byte(cmd), 1, 0, 0, 0, 0, 0}
+		cc.tun.trackClientRequest(silent)
+		stageSetPacket(t, cc, "SET SESSION transaction_read_only=1")
+		cc.tun.trackServerResponse(makeOKPacket(7))
+		replay, err := cc.migrationReplay()
+		require.NoError(t, err)
+		require.Equal(t, []string{"set session transaction_read_only=1"}, replay)
+
+		// A silent command pipelined behind a SET invalidates the pending entry.
+		stageSetPacket(t, cc, "SET SESSION transaction_read_only=0")
+		cc.tun.trackClientRequest(silent)
+		cc.tun.trackServerResponse(makeOKPacket(7))
+		require.Equal(t, replay, cc.migration.setVarStmts)
+		_, err = cc.migrationReplay()
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	}
+}
+
+func TestIndirectSetPinsMigration(t *testing.T) {
+	for _, sql := range []string{
+		"SET SESSION transaction_read_only=0; EXECUTE s; DEALLOCATE PREPARE s",
+		"EXECUTE s", "SELECT 1; EXECUTE s", "CALL p()", "SELECT 1; CALL p()",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			cc.migration.setVarStmtMap = make(map[string]struct{})
+			cc.tun.trackClientRequest(makeSimplePacket("PREPARE s FROM 'SET SESSION transaction_read_only=1'"))
+			cc.tun.trackServerResponse(makeOKPacket(7))
+			stageSetPacket(t, cc, sql)
+			for i := 0; i < strings.Count(sql, ";"); i++ {
+				cc.tun.trackServerResponse(moreResultsOK())
+			}
+			cc.tun.trackServerResponse(makeOKPacket(7))
+			require.False(t, cc.tun.hasInFlightClientRequest())
+			require.Empty(t, cc.migration.setVarStmts)
+			_, err := cc.migrationReplay()
+			require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+		})
+	}
+	t.Run("binary execute", func(t *testing.T) {
+		cc := &clientConn{tun: &tunnel{}}
+		cc.tun.trackClientRequest([]byte{10, 0, 0, 0, byte(frontend.COM_STMT_EXECUTE), 1, 0, 0, 0, 0, 1, 0, 0, 0})
+		cc.tun.trackServerResponse(makeOKPacket(7))
+		require.False(t, cc.tun.hasInFlightClientRequest())
+		_, err := cc.migrationReplay()
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	})
+}

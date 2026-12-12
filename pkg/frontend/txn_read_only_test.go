@@ -257,3 +257,49 @@ func TestReadOnlyProcedureExecute(t *testing.T) {
 	nested.SetDatabaseName("persistent")
 	require.NoError(t, checkReadOnlyStatement(nested, ec, nil, execute))
 }
+
+func TestReadOnlyProcedureExecuteRemap(t *testing.T) {
+	for _, tt := range []struct {
+		temporary string
+		denied    bool
+	}{
+		{"src", true},
+		{"dst", false},
+	} {
+		t.Run("temporary_"+tt.temporary, func(t *testing.T) {
+			ctx := t.Context()
+			ses := newTestSession(t, gomock.NewController(t))
+			defer ses.Close()
+			ses.AddTempTable(tt.temporary, "t", "temp_1")
+			back := newBackSession(ses, nil, "caller", nil)
+			defer back.Close()
+			back.respr = &NullResp{database: "caller"}
+			back.upstream = ses
+			back.procedureReadOnly = true
+			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "insert into t values(7)", 1)
+			require.NoError(t, err)
+			prepared := &PrepareStmt{Name: "s", PrepareStmt: stmt, defaultDatabase: "src", remapDb: map[string]string{"src": "dst"}}
+			require.NoError(t, ses.SetPrepareStmt(ctx, "s", prepared))
+			ec := &ExecCtx{reqCtx: ctx, ses: back, stmt: parseReadOnlyStatement(t, "execute s")}
+			err = checkReadOnlyStatement(back, ec, nil, ec.stmt)
+			if tt.denied {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction), "%v", err)
+				require.Equal(t, uint16(1792), err.(*moerr.Error).MySQLCode())
+				err = executeStmtInBack(back, nil, ec)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction), "%v", err)
+			} else {
+				require.NoError(t, err)
+			}
+			ec.remapDb = map[string]string{"caller": "other"}
+			compiler := back.GetTxnCompileCtx()
+			compiler.SetExecCtx(ec)
+			compiler.SetDatabase("caller")
+			err = withPreparedPlanningContext(ec, compiler, prepared, func() error {
+				require.Equal(t, "dst", compiler.DefaultDatabase())
+				return context.Canceled
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, "other", compiler.DefaultDatabase())
+		})
+	}
+}

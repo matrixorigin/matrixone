@@ -102,10 +102,9 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		if err != nil {
 			// The CN can use a different SQL mode. A parse failure here
 			// cannot rule out a partially executed multi-statement SET.
-			if strings.Contains(sql, ";") {
-				e := makeSetVarEvent("")
-				e.unsupported = true
-				return e, false
+			lower := strings.ToLower(sql)
+			if strings.Contains(sql, ";") || strings.Contains(lower, "execute") || strings.Contains(lower, "call") {
+				return unsupportedSetEvent(), false
 			}
 			return nil, false
 		}
@@ -114,6 +113,14 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 				st.Free()
 			}
 		}()
+		// Indirect execution can change session state without a visible SET.
+		// A later DEALLOCATE can erase the only trace of the prepared SQL.
+		for _, stmt := range stmts {
+			switch stmt.(type) {
+			case *tree.Execute, *tree.CallStmt:
+				return unsupportedSetEvent(), false
+			}
+		}
 		if len(stmts) != 1 {
 			// Replay only the final constant access mode, never the other
 			// commands in the packet. Track all SETs through their final
@@ -244,6 +251,12 @@ func makeSetVarEvent(stmt string) *setVarEvent {
 		statements: 1,
 	}
 	e.typ = TypeSetVar
+	return e
+}
+
+func unsupportedSetEvent() *setVarEvent {
+	e := makeSetVarEvent("")
+	e.unsupported = true
 	return e
 }
 

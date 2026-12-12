@@ -120,7 +120,7 @@ func enforceReadOnlyTxnAccessMode(ses *Session, execCtx *ExecCtx, input *UserInp
 func checkReadOnlyStatement(ses FeSession, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) error {
 	// Text EXECUTE carries the name. Binary EXECUTE already borrows the
 	// prepared AST. Both must use the database captured at PREPARE time.
-	db := ses.GetDatabaseName()
+	db, remap := ses.GetDatabaseName(), execCtx.remapDb
 	if execute, ok := stmt.(*tree.Execute); ok || (input != nil && input.isBinaryProtExecute) {
 		var name string
 		if ok {
@@ -132,9 +132,9 @@ func checkReadOnlyStatement(ses FeSession, execCtx *ExecCtx, input *UserInput, s
 		if err != nil {
 			return err
 		}
-		stmt, db = prepared.PrepareStmt, prepared.defaultDatabase
+		stmt, db, remap = prepared.PrepareStmt, prepared.defaultDatabase, prepared.remapDb
 	}
-	if dst, ok := execCtx.remapDb[db]; ok {
+	if dst, ok := remap[db]; ok {
 		db = dst
 	}
 	if statementRequiresPersistentWriteAccess(ses, stmt, db) {

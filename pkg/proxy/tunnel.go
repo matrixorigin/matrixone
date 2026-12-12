@@ -157,6 +157,7 @@ type tunnel struct {
 		sync.Mutex
 		inFlight                 bool
 		ambiguous                bool
+		silentPending            bool
 		command                  frontend.CommandType
 		phase                    responsePhase
 		legacyResultEOFSeen      bool
@@ -363,24 +364,32 @@ func (t *tunnel) trackClientRequest(msg []byte) {
 		return
 	}
 	cmd := frontend.CommandType(msg[4])
-	if commandHasNoResponse(cmd) {
-		return
-	}
-
-	t.requestBoundary.Lock()
-	defer t.requestBoundary.Unlock()
-	if t.requestBoundary.inFlight {
+	s := &t.requestBoundary
+	s.Lock()
+	defer s.Unlock()
+	if s.inFlight {
 		// MySQL commands are sequential. Once a peer pipelines two commands we
 		// keep this generation non-cacheable instead of retaining an unbounded
 		// command queue or guessing which response belongs to which request.
-		t.requestBoundary.ambiguous = true
+		s.ambiguous = true
+		s.pendingSet = pendingSet{}
 		return
 	}
-	t.requestBoundary.inFlight = true
-	t.requestBoundary.command = cmd
-	t.requestBoundary.phase = responsePhaseFirst
-	t.requestBoundary.legacyResultEOFSeen = false
-	t.requestBoundary.prepareMetadataRemaining = 0
+	if commandHasNoResponse(cmd) {
+		// CLOSE and SEND_LONG_DATA can still produce an error. The next
+		// response-bearing command must establish ordering before replay.
+		s.silentPending = true
+		return
+	}
+	if cmd == frontend.COM_STMT_EXECUTE {
+		// Binary execution has no SQL for the session journal to inspect.
+		s.replayUnsafe = true
+	}
+	s.inFlight = true
+	s.command = cmd
+	s.phase = responsePhaseFirst
+	s.legacyResultEOFSeen = false
+	s.prepareMetadataRemaining = 0
 }
 
 func (t *tunnel) hasInFlightClientRequest() bool {
@@ -441,14 +450,22 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
 	s := &t.requestBoundary
-	if s.pendingSet.journal != nil && isErrPacket(msg) {
-		s.replayUnsafe = true
-		s.pendingSet = pendingSet{}
-	}
-	if !s.inFlight || s.ambiguous {
+	if s.ambiguous {
 		return
 	}
+	if !s.inFlight || (s.silentPending && isErrPacket(msg)) {
+		// A delayed error may belong to a silent command. Never use it to
+		// release the following request or let its results confirm a SET.
+		s.ambiguous = true
+		s.pendingSet = pendingSet{}
+		return
+	}
+	s.silentPending = false
 	if isErrPacket(msg) {
+		if s.pendingSet.journal != nil {
+			s.replayUnsafe = true
+			s.pendingSet = pendingSet{}
+		}
 		t.finishTrackedResponseLocked(0)
 		return
 	}
@@ -1163,11 +1180,10 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 			if isCmdQuit(tempBuf) {
 				p.tun.markExpectedClientQuit()
 				stopAfterSend = true
+			} else {
+				p.tun.trackClientRequest(tempBuf)
 			}
 			if !isEmptyPacket(tempBuf) && !isDeallocatePacket(tempBuf) {
-				if !isCmdQuit(tempBuf) {
-					p.tun.trackClientRequest(tempBuf)
-				}
 				p.mu.lastCmdTime = time.Now()
 			}
 		}

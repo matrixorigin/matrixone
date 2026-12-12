@@ -672,11 +672,14 @@ func preparedVariableTypes(ses FeSession, bindings []userVariableTypeDependency)
 func withPreparedPlanningContext(execCtx *ExecCtx, compilerCtx *TxnCompilerContext, prepared *PrepareStmt, fn func() error) error {
 	return execCtx.withRootSQL(prepared.Sql, prepared.schedulingSQLMode, func() error {
 		previousDB := compilerCtx.GetDatabase()
+		previousRemap := execCtx.remapDb
+		execCtx.remapDb = prepared.remapDb
 		previousVariables := execCtx.boundUserVariableTypes
 		execCtx.boundUserVariableTypes = prepared.userVariableTypes
 		compilerCtx.SetDatabase(prepared.defaultDatabase)
 		defer func() {
 			execCtx.boundUserVariableTypes = previousVariables
+			execCtx.remapDb = previousRemap
 			compilerCtx.SetDatabase(previousDB)
 		}()
 		return fn()
