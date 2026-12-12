@@ -24,11 +24,12 @@ import (
 // SequenceState belongs to the process base shared by a statement's local
 // pipelines. Its zero value is usable, including by background processes.
 type SequenceState struct {
-	mu      sync.RWMutex
-	current map[uint64]string
-	added   map[uint64]string
-	deleted []uint64
-	last    string
+	mu          sync.RWMutex
+	current     map[uint64]string
+	added       map[uint64]string
+	deleted     []uint64
+	last        string
+	initialLast string
 
 	// A metadata read/modify/write may block in SQL, so it cannot hold mu.
 	// The gate serializes those operations within the shared transaction and
@@ -52,6 +53,17 @@ func (proc *Process) InitSeq(current map[uint64]string, last string) {
 	s.added = nil
 	s.deleted = nil
 	s.last = last
+	s.initialLast = last
+}
+
+// ResetForRetry discards values published by the rolled-back attempt.
+// The original session snapshot is unchanged for the entire statement.
+func (s *SequenceState) ResetForRetry() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.added = nil
+	s.deleted = nil
+	s.last = s.initialLast
 }
 
 // AcquireSequence serializes a complete sequence operation among sibling

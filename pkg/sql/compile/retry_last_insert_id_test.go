@@ -45,3 +45,25 @@ func TestRetryRestoresStatementStartLastInsertID(t *testing.T) {
 	require.Equal(t, uint64(7), c.proc.GetLastInsertID())
 	require.Zero(t, c.proc.GetStatementLastInsertID())
 }
+
+func TestSequenceResetForRetry(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	_, txnOp := newTestTxnClientAndOp(ctrl)
+	c := NewMockCompile(t)
+	proc := c.proc
+	proc.Base.TxnOperator = txnOp
+	proc.InitSeq(map[uint64]string{1: "10"}, "10")
+	state := proc.Sequence()
+	state.RecordValue(1, "11")
+	state.RecordValue(2, "20")
+	state.SetLastValue("20")
+	state.MarkDeleted(1)
+	var wait time.Duration
+	require.NoError(t, c.prepareRetryTransition(&wait))
+	v, ok := state.Value(1)
+	require.True(t, ok)
+	require.Equal(t, "10", v)
+	require.Equal(t, "10", state.LastValue())
+	require.Empty(t, state.AddedValues())
+	require.Empty(t, state.DeletedKeys())
+}
