@@ -834,7 +834,7 @@ func TestApproxPercentileExec_ExactMinimumAfterCompactionAndMerge(t *testing.T) 
 	defer rightVec.Free(mp)
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{leftVec}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{rightVec}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	ret, err := left.Flush()
 	require.NoError(t, err)
@@ -1082,7 +1082,7 @@ func TestApproxPercentileExec_DescMergeAndIntermediateRoundTrip(t *testing.T) {
 	defer rightVec.Free(mp)
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{leftVec}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{rightVec}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	ret, err := left.Flush()
 	require.NoError(t, err)
@@ -1120,7 +1120,7 @@ func TestApproxPercentileExec_DescMergeAndIntermediateRoundTrip(t *testing.T) {
 	defer sourceVec.Free(mp)
 	require.NoError(t, destination.BulkFill(0, []*vector.Vector{destinationVec}))
 	require.NoError(t, source.BulkFill(0, []*vector.Vector{sourceVec}))
-	require.ErrorIs(t, destination.Merge(source, 0, 0), mpool.ErrAllocationAccountMismatch)
+	require.ErrorIs(t, destination.BatchMerge(source, 0, []uint64{1}), mpool.ErrAllocationAccountMismatch)
 	ret, err = destination.Flush()
 	require.NoError(t, err)
 	require.Equal(t, 2.0, vector.GetFixedAtNoTypeCheck[float64](ret[0], 0))
@@ -1310,7 +1310,7 @@ func TestApproxPercentileExec_Merge(t *testing.T) {
 
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{vecLeft}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{vecRight}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	ret, err := left.Flush()
 	require.NoError(t, err)
@@ -1344,7 +1344,7 @@ func TestApproxPercentileExec_BatchMerge_DifferentPercentile(t *testing.T) {
 
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{vecLeft}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{vecRight}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	ret, err := left.Flush()
 	require.NoError(t, err)
@@ -1422,7 +1422,7 @@ func TestApproxPercentileExec_Float64InfiniteMergeRoundTrip(t *testing.T) {
 			defer rightVec.Free(mp)
 			require.NoError(t, left.BulkFill(0, []*vector.Vector{leftVec}))
 			require.NoError(t, right.BulkFill(0, []*vector.Vector{rightVec}))
-			require.NoError(t, left.Merge(right, 0, 0))
+			require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 			var buf bytes.Buffer
 			require.NoError(t, left.SaveIntermediateResult(1, [][]uint8{{1}}, &buf))
@@ -1468,7 +1468,7 @@ func TestApproxPercentileExec_DecimalMerge(t *testing.T) {
 
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{vecLeft}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{vecRight}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	ret, err := left.Flush()
 	require.NoError(t, err)
@@ -1589,7 +1589,7 @@ func TestApproxPercentileExec_Decimal128Merge(t *testing.T) {
 
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{vecLeft}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{vecRight}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	ret, err := left.Flush()
 	require.NoError(t, err)
@@ -1712,7 +1712,7 @@ func TestApproxPercentileExec_BoundedSketchPartialMerge10K(t *testing.T) {
 	}()
 
 	for part := 1; part < parts; part++ {
-		require.NoError(t, execs[0].Merge(execs[part], 0, 0))
+		require.NoError(t, execs[0].BatchMerge(execs[part], 0, []uint64{1}))
 	}
 	impl := execs[0].(*approxPercentileNumericExec[int64])
 	sketch := impl.state[0].mobs[0].(*quantileSketch[int64])
@@ -1761,7 +1761,7 @@ func TestApproxPercentileExec_RejectsDifferentMergeConfig(t *testing.T) {
 	require.NoError(t, right.GroupGrow(1))
 	require.NoError(t, left.SetExtraInformation([]byte("0.95"), 0))
 	require.NoError(t, right.SetExtraInformation([]byte("0.99"), 0))
-	require.ErrorContains(t, left.Merge(right, 0, 0), "different percentile configurations")
+	require.ErrorContains(t, left.BatchMerge(right, 0, []uint64{1}), "different percentile configurations")
 }
 
 func TestQuantileSketchMPoolLifecycle(t *testing.T) {

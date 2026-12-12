@@ -147,12 +147,9 @@ type AggFuncExec interface {
 	// BatchCapacityPreflight before publishing the batch.
 	BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error
 
-	// XXX: WTF.
-	Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error
-
-	// BatchMerge combines the aggregation result of multiple couples.
-	// next: offset + i
-	// self: groups[i] - 1
+	// BatchMerge folds group offset+i of next into group groups[i]-1 (zero
+	// skips). It leaves next unchanged, and next may be the executor itself:
+	// the window operator merges a running prefix into its output groups.
 	BatchMerge(next AggFuncExec, offset int, groups []uint64) error
 
 	// SetExtraInformation sets additional information for the aggregation executor,
@@ -400,9 +397,9 @@ func makeGroupAgg(
 	// A group operator's SUM keeps no count.
 	switch {
 	case groupSum128(aggID, isDistinct, param):
-		exec = newGroupSum128Exec(mg, aggID, param[0])
+		exec, err = newGroupAggExec(mg, aggID, groupSum128Def(param[0]), false)
 	case groupSum64(aggID, isDistinct, param):
-		exec = newGroupSum64Exec(mg, aggID, param[0])
+		exec, err = newGroupAggExec(mg, aggID, groupSum64Def(param[0]), false)
 	default:
 		exec, err = makeAgg(mg, aggID, isDistinct, param...)
 	}
@@ -477,49 +474,14 @@ func makeSpecialAggExec(
 		IsBitwiseAggregateOperandTooWide(params[0]) {
 		return nil, true, moerr.NewInvalidBitwiseAggregateOperandsSizeNoCtx()
 	}
-	if id == AggIdOfMaxBy && len(params) != 3 {
-		return nil, true, moerr.NewInternalErrorNoCtx("max_by requires value, order, and tie arguments")
-	}
-	if id == AggIdOfMaxByNonNull && len(params) != 3 {
-		return nil, true, moerr.NewInternalErrorNoCtx("max_by_non_null requires value, order, and tie arguments")
+	if exec, ok, err := makeRegisteredAggExec(mp, id, isDistinct, params); ok {
+		return exec, true, err
 	}
 	switch id {
 	case AggIdOfBitmapConstruct:
 		return makeBmpConstructExec(mp, id, params[0]), true, nil
 	case AggIdOfBitmapOr:
 		return makeBmpOrExec(mp, id, params[0]), true, nil
-	case AggIdOfBitXor:
-		return makeBitXorExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfBitAnd:
-		return makeBitAndExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfBitOr:
-		return makeBitOrExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfVarPop:
-		return makeVarPopExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfStdDevPop:
-		return makeStdDevPopExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfVarSample:
-		return makeVarSampleExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfStdDevSample:
-		return makeStdDevSampleExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfAny:
-		return makeAnyValueExec(mp, id, params[0]), true, nil
-	case AggIdOfMin:
-		return makeMinMaxExec(mp, id, true, params[0]), true, nil
-	case AggIdOfMax:
-		return makeMinMaxExec(mp, id, false, params[0]), true, nil
-	case AggIdOfMaxBy:
-		return makeMaxByExec(mp, id, false, params), true, nil
-	case AggIdOfMaxByNonNull:
-		return makeMaxByExec(mp, id, true, params), true, nil
-	case AggIdOfSum:
-		return makeSumAvgExec(mp, true, id, isDistinct, params[0]), true, nil
-	case AggIdOfAvg:
-		return makeSumAvgExec(mp, false, id, isDistinct, params[0]), true, nil
-	case AggIdOfCountColumn, AggIdOfCountNullRows:
-		return makeCount(mp, false, id, isDistinct, params), true, nil
-	case AggIdOfCountStar:
-		return makeCount(mp, true, id, isDistinct, params), true, nil
 	case AggIdOfMedian:
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
@@ -557,12 +519,6 @@ func makeSpecialAggExec(
 		return exec, true, err
 	case AggIdOfJsonObjectAgg:
 		exec, err := makeJsonObjectAgg(mp, id, isDistinct, params)
-		return exec, true, err
-	case AggIdOfAvgTwCache:
-		exec, err := makeAvgTwCacheExec(mp, id, params[0])
-		return exec, true, err
-	case AggIdOfAvgTwResult:
-		exec, err := makeAvgTwResultExec(mp, id, params[0])
 		return exec, true, err
 	}
 	return nil, false, nil

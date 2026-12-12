@@ -1180,7 +1180,7 @@ func TestGroupConcatDistinctMergeError(t *testing.T) {
 	require.NoError(t, left.Fill(0, 0, []*vector.Vector{vec}))
 	require.NoError(t, right.Fill(0, 0, []*vector.Vector{vec}))
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{vec}))
-	require.Error(t, left.Merge(right, 0, 0))
+	require.Error(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	err := left.BatchMerge(right, 0, []uint64{1})
 	require.Error(t, err)
@@ -1401,7 +1401,7 @@ func TestGroupConcatOrderedDistinctCanMerge(t *testing.T) {
 
 	require.NoError(t, left.Fill(0, 0, []*vector.Vector{leftValue, leftKey}))
 	require.NoError(t, right.Fill(0, 0, []*vector.Vector{rightValue, rightKey}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	result, err := left.Flush()
 	require.NoError(t, err)
 	require.Equal(t, "a|b", string(result[0].GetBytesAt(0)))

@@ -118,7 +118,7 @@ func TestSumAvgNumericCoercionExecAndMerge(t *testing.T) {
 						require.NoError(t, other.SaveIntermediateResult(1, [][]uint8{{1}}, &wire))
 						restored := makeExec()
 						require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
-						require.NoError(t, exec.Merge(restored, 0, 0))
+						require.NoError(t, exec.BatchMerge(restored, 0, []uint64{1}))
 					} else {
 						require.NoError(t, exec.BulkFill(0, []*vector.Vector{values}))
 					}

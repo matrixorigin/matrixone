@@ -1529,10 +1529,6 @@ func (exec *approxPercentileNumericExec[T]) PreflightBatchMerge(
 		&other.approxPercentileExecBase, offset, groups)
 }
 
-func (exec *approxPercentileNumericExec[T]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.merge(&next.(*approxPercentileNumericExec[T]).approxPercentileExecBase, groupIdx1, groupIdx2)
-}
-
 func (exec *approxPercentileNumericExec[T]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	return exec.batchMerge(&next.(*approxPercentileNumericExec[T]).approxPercentileExecBase, offset, groups)
 }
@@ -1598,10 +1594,6 @@ func (exec *approxPercentileDecimalExec[T, R]) PreflightBatchMerge(
 	}
 	return exec.preflightBatchMerge(
 		&other.approxPercentileExecBase, offset, groups)
-}
-
-func (exec *approxPercentileDecimalExec[T, R]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.merge(&next.(*approxPercentileDecimalExec[T, R]).approxPercentileExecBase, groupIdx1, groupIdx2)
 }
 
 func (exec *approxPercentileDecimalExec[T, R]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {

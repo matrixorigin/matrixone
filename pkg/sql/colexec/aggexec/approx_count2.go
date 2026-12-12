@@ -853,10 +853,6 @@ func (exec *hllStateExec) BatchFill(offset int, groups []uint64, vectors []*vect
 	return nil
 }
 
-func (exec *approxCountExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (exec *approxCountExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*approxCountExec)
 	return mergeHLLStates(&exec.hllStateExec, &other.hllStateExec, offset, groups)
@@ -928,10 +924,6 @@ func hllAddUsesCanonicalTypedKey(arg types.Type) bool {
 	}
 }
 
-func (exec *hllAddExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (exec *hllAddExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*hllAddExec)
 	return mergeHLLStates(&exec.hllStateExec, &other.hllStateExec, offset, groups)
@@ -985,10 +977,6 @@ func (exec *hllMergeExec) BatchFill(offset int, groups []uint64, vectors []*vect
 		}
 	}
 	return nil
-}
-
-func (exec *hllMergeExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
 }
 
 func (exec *hllMergeExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
