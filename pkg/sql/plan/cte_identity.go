@@ -216,7 +216,7 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 	_ = planpb.VisitExpressionsInOwner(&executable, func(expr *planpb.Expr) error {
 		return planpb.VisitExprTree(expr, func(expr *planpb.Expr) error {
 			if fn := expr.GetF(); fn != nil {
-				unstable, known := function.GetFunctionValueUnstableByID(fn.Func.Obj)
+				unstable, known := function.GetFunctionValueUnstableByID(fn.Func.Obj & function.DistinctMask)
 				evaluation.valueUnstable = evaluation.valueUnstable || !known || unstable
 			}
 			if expr.GetCorr() != nil || expr.GetSlot() != nil {
@@ -243,9 +243,20 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 	return evaluation
 }
 
-// A dependent invocation owns its own sources. It cannot capture a statement's
-// unstable materialized value or carry that value through fresh recursive rounds.
-// Validate before dependent binding substitutes any correlated expression.
+func (ref *CTERef) declaredIn(owner *BindContext) bool {
+	for ctx := ref.declarationCtx; ctx != nil; ctx = ctx.parent {
+		if ctx.queryBlockOwner == owner {
+			return true
+		}
+	}
+	return false
+}
+
+// SourceStep edges stay within their correlation region. Each dependent
+// invocation creates its own source buffers and runs the producer on demand.
+// Reject cross-owner capture of unstable CTEs before slot substitution would
+// claim the producer for the program and replay it per invocation. Recursive
+// rounds likewise require a producer declared in the current round.
 func (builder *QueryBuilder) validateCTEInvocation(root int32) error {
 	if len(builder.semanticCTESinks) == 0 {
 		return nil
@@ -266,14 +277,7 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32) error {
 		node := builder.qry.Nodes[id]
 		if bound := builder.semanticCTESinks[id]; bound != nil && bound.evaluation.valueUnstable {
 			ref := bound.ref
-			local := false
-			for ctx := ref.declarationCtx; ctx != nil; ctx = ctx.parent {
-				if ctx.queryBlockOwner == owner {
-					local = true
-					break
-				}
-			}
-			if !local {
+			if !ref.declaredIn(owner) {
 				return moerr.NewNYI(builder.GetContext(), "shared CTE capture across dependent invocations")
 			}
 			if round != nil {

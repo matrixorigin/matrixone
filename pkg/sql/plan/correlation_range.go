@@ -25,6 +25,8 @@ import (
 // it can inspect its values or count its rows. Otherwise, pull-up needs an
 // equality partition that preserves each group. An empty-input group must be
 // evaluated for each invocation even when its correlation uses equality.
+// Sharing the subquery also changes how often its volatile expressions run
+// after the correlated conjunct is pulled up.
 func (builder *QueryBuilder) existentialAggregateNeedsDependent(sub *plan.SubqueryRef) bool {
 	if sub.Typ != plan.SubqueryRef_EXISTS && sub.Typ != plan.SubqueryRef_NOT_EXISTS {
 		return false
@@ -44,6 +46,7 @@ func (builder *QueryBuilder) existentialAggregateNeedsDependent(sub *plan.Subque
 		needsPagination bool
 	}
 	seen := make(map[path]bool)
+	var checkedVolatility, volatileSubquery bool
 	var visit func(path) bool
 	visit = func(p path) bool {
 		if seen[p] {
@@ -77,10 +80,21 @@ func (builder *QueryBuilder) existentialAggregateNeedsDependent(sub *plan.Subque
 		case plan.Node_FILTER:
 			if p.boundary != noAggregate {
 				for _, pred := range n.FilterList {
-					// Even an unobserved group must preserve the number
-					// of evaluations of a volatile input predicate.
-					if hasCorrCol(pred) && (p.boundary == invocationAggregate || containsVolatileFunction(pred) ||
-						p.boundary == groupedAggregate && !collectCorrelatedPaginationPartitionKeys(pred, nil)) {
+					if !hasCorrCol(pred) {
+						continue
+					}
+					if p.boundary == invocationAggregate || containsVolatileFunction(pred) ||
+						p.boundary == groupedAggregate && !collectCorrelatedPaginationPartitionKeys(pred, nil) {
+						return true
+					}
+					// HAVING and other consumers above the aggregate can
+					// also be shared by pull-up. Scan this root once.
+					if !checkedVolatility {
+						owner := builder.ctxByNode[sub.NodeId].queryBlockOwner
+						volatileSubquery = builder.planSubtreeContainsVolatile(sub.NodeId, owner)
+						checkedVolatility = true
+					}
+					if volatileSubquery {
 						return true
 					}
 				}

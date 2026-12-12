@@ -116,6 +116,33 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 		t.Log(physical)
 	})
 
+	t.Run("observed-ordered-page", func(t *testing.T) {
+		for _, consumer := range []struct{ name, query string }{
+			{"filter", "select 1 from (%s) d where d.k < o.k - 1"},
+			{"having", "select count(*) from (%s) d having min(d.k) < o.k - 1"},
+		} {
+			for _, order := range []struct {
+				direction string
+				want      []int
+			}{
+				{"asc", []int{3, 4}},
+				{"desc", nil},
+			} {
+				t.Run(consumer.name+"/"+order.direction, func(t *testing.T) {
+					// Mixed JSON/boolean equality selects the dependent path for both consumers.
+					page := "select i.k from inner_t i where i.k < o.k and cast(i.g as json) <=> (o.k > 1) " +
+						"order by i.k * 2 " + order.direction + " limit 1"
+					query := "select o.k from outer_t o where exists (" +
+						fmt.Sprintf(consumer.query, page) + ") order by o.k"
+					explain, err := testutils.QueryText(ctx, conn, "explain verbose "+query)
+					require.NoError(t, err)
+					require.Contains(t, explain, "reducer=EXISTS")
+					check(t, query, order.want...)
+				})
+			}
+		}
+	})
+
 	t.Run("plain-groups", func(t *testing.T) {
 		const plain = "exists (select max(i.k) from inner_t i where i.k < o.k group by i.g)"
 		check(t, "select o.k from outer_t o where "+plain+" order by o.k", 2, 3, 4)
@@ -197,6 +224,82 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 		check(t, prefix+" limit 1) order by id", 3, 4, 5, 6, 7, 8, 9)
 		check(t, prefix+" limit 1 offset 1) order by id", 7, 8, 9)
 		check(t, prefix+" having count(*) >= 2 limit 1 offset 1) order by id", 9)
+	})
+
+	t.Run("volatile-aggregate-sibling", func(t *testing.T) {
+		execSQL(t, "create table volatile_outer(k int)")
+		execSQL(t, "insert into volatile_outer values (3),(3)")
+		execSQL(t, "create table volatile_inner(k int, g int)")
+		execSQL(t, "insert into volatile_inner values (3,1)")
+		execSQL(t, "create sequence aggregate_sibling_seq increment 1 start with 1 no cycle")
+		// Both outer rows have k=3. Exactly one invocation sees the first sequence value.
+		check(t, `select count(*) from volatile_outer o where exists
+			(select max(i.k) from volatile_inner i where i.k = o.k
+			and nextval('aggregate_sibling_seq') = '1' group by i.g having count(*) = 1)`, 1)
+		check(t, "select nextval('aggregate_sibling_seq')", 3)
+
+		const aggregate = "select max(i.k) from %s where i.k = o.k %s group by i.g having %s"
+		const outerQuery = "select count(*) from volatile_outer o where exists ("
+		const cte = "with r as (select k, g from volatile_inner where nextval('%s') = '1') "
+		for _, tc := range []struct {
+			name, prefix, with, source, filter, having string
+			count, next                                int
+		}{
+			{name: "having", source: "volatile_inner i", having: "count(*) = 1 and nextval('%s') = '1'", count: 1, next: 3},
+			{name: "local_cte", with: cte, source: "r i join r j on i.k = j.k", having: "count(*) = 1", count: 1, next: 3},
+			{name: "values", source: "(values row(3, 1, nextval('%s'))) i(k, g, v)",
+				filter: "and i.v = '1'", having: "count(*) = 1", count: 1, next: 3},
+			{name: "window", source: "(select k, g, first_value(nextval('%s')) over (order by k) as v from volatile_inner) i",
+				filter: "and i.v = '1'", having: "count(*) = 1", count: 1, next: 3},
+			{name: "outer_cte", prefix: cte, source: "r i join r j on i.k = j.k", having: "count(*) = 1", count: 2, next: 2},
+			{name: "count_distinct", source: "volatile_inner i", having: "count(distinct i.k) = 1", count: 2},
+			{name: "sum_distinct", source: "volatile_inner i", having: "sum(distinct i.k) > 0", count: 2},
+			{name: "volatile_distinct", source: "volatile_inner i", having: "count(distinct nextval('%s')) = 1", count: 2, next: 3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				query := tc.prefix + outerQuery + tc.with + fmt.Sprintf(aggregate, tc.source, tc.filter, tc.having) + ")"
+				seq := "aggregate_" + tc.name + "_seq"
+				if tc.next != 0 {
+					execSQL(t, "create sequence "+seq+" increment 1 start with 1 no cycle")
+					query = fmt.Sprintf(query, seq)
+				}
+				check(t, query, tc.count)
+				if tc.next != 0 {
+					check(t, "select nextval('"+seq+"')", tc.next)
+				}
+			})
+		}
+		t.Run("enclosing-cte", func(t *testing.T) {
+			const volatile = "with e as (select k, g from volatile_inner where rand() >= 0) "
+			const grouped = " from e i join e j on i.k = j.k where i.k = o.k group by i.g having count(*) = 1"
+			t.Run("unused-projection", func(t *testing.T) {
+				execSQL(t, "create sequence unused_projection_seq increment 1 start with 1 no cycle")
+				for _, project := range []string{"1", "uuid()", "nextval('unused_projection_seq')"} {
+					check(t, volatile+outerQuery+"select "+project+grouped+")", 2)
+				}
+				check(t, "select nextval('unused_projection_seq')", 1)
+			})
+			for _, tc := range []struct{ name, count string }{
+				{"plain", "count(g)"},
+				{"distinct", "count(distinct g)"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					seq := "count_" + tc.name + "_seq"
+					execSQL(t, "create sequence "+seq+" increment 1 start with 1 no cycle")
+					cte := "with e as (select k, g, " + tc.count + " c from volatile_inner group by k, g) "
+					check(t, cte+outerQuery+"select 1"+grouped+
+						" and max(i.c) = 1 and max(j.c) = 1 and nextval('"+seq+"') = '1')", 1)
+					check(t, "select nextval('"+seq+"')", 3)
+				})
+			}
+			t.Run("volatile-capture", func(t *testing.T) {
+				execSQL(t, "create sequence rejected_capture_seq increment 1 start with 1 no cycle")
+				err := conn.QueryRowContext(ctx, volatile+outerQuery+"select 1"+grouped+
+					" and nextval('rejected_capture_seq') = '1')").Scan(new(int))
+				require.ErrorContains(t, err, "shared CTE capture across dependent invocations")
+				check(t, "select nextval('rejected_capture_seq')", 1)
+			})
+		})
 	})
 
 	t.Run("flattened-null-safe-equality", func(t *testing.T) {

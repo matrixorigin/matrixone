@@ -1398,7 +1398,7 @@ func (builder *QueryBuilder) rewriteOneFilteringOrOfExists(
 
 	branchKeys := make([][]existenceJoinKey, len(markNodes))
 	for i, markNode := range markNodes {
-		if builder.planSubtreeContainsVolatile(markNode.Children[1]) {
+		if builder.planSubtreeContainsVolatile(markNode.Children[1], nil) {
 			return nodeID, false
 		}
 		keys, ok := builder.extractExistenceJoinKeys(markNode)
@@ -1434,7 +1434,10 @@ func collectPositiveExistenceMarkTags(expr *plan.Expr, tags *[]int32) bool {
 	return true
 }
 
-func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32) bool {
+// For aggregate pull-up under EXISTS or NOT EXISTS, only local CTE producers
+// contribute per-invocation volatility. The enclosing block owns publication
+// of its CTEs on the join path.
+func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32, existenceOwner *BindContext) bool {
 	visited := make(map[int32]bool)
 	var visit func(int32) bool
 	visit = func(currentID int32) bool {
@@ -1443,45 +1446,35 @@ func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32) bool {
 		}
 		visited[currentID] = true
 		node := builder.qry.Nodes[currentID]
-		expressions := [][]*plan.Expr{
-			node.OnList,
-			node.FilterList,
-			node.ProjectList,
-			node.GroupBy,
-			node.AggList,
-			node.WinSpecList,
-			node.TblFuncExprList,
-			node.BlockFilterList,
-			node.FillVal,
-			node.OnUpdateExprs,
-			node.TimeWindowPartitionBy,
+		if node == nil {
+			return false
 		}
-		for _, list := range expressions {
-			for _, expr := range list {
-				if ContainsVolatileFunction(expr) {
-					return true
-				}
-			}
+		if existenceOwner != nil && currentID == nodeID && node.NodeType == plan.Node_PROJECT {
+			// EXISTS discards the final output. DISTINCT and ORDER BY consume
+			// lower projections, and HAVING and page bounds have their own
+			// bound expressions. Keep those in the volatility scan.
+			root := *node
+			root.ProjectList = nil
+			node = &root
 		}
-		for _, expr := range []*plan.Expr{
-			node.Limit,
-			node.Offset,
-			node.Interval,
-			node.Sliding,
-			node.Timestamp,
-			node.WEnd,
-		} {
-			if expr != nil && ContainsVolatileFunction(expr) {
-				return true
-			}
-		}
-		for _, orderBy := range node.OrderBy {
-			if ContainsVolatileFunction(orderBy.Expr) {
-				return true
-			}
+		if nodeHasExecutionExpr(node, ContainsVolatileFunction) {
+			return true
 		}
 		for _, childID := range node.Children {
 			if visit(childID) {
+				return true
+			}
+		}
+		for _, step := range node.SourceStep {
+			if step < 0 || int(step) >= len(builder.qry.Steps) {
+				continue
+			}
+			producer := builder.qry.Steps[step]
+			if bound := builder.semanticCTESinks[producer]; existenceOwner != nil &&
+				bound != nil && !bound.ref.declaredIn(existenceOwner) {
+				continue
+			}
+			if visit(producer) {
 				return true
 			}
 		}
