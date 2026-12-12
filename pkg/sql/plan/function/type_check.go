@@ -191,6 +191,20 @@ const (
 	matchFailed   matchCheckStatus = 2
 )
 
+// SHA2 reads bytes directly from every MySQL string type. Matching those
+// inputs as VARCHAR would narrow TEXT/BLOB to 65535 bytes before hashing.
+// Keep normal scalar conversion and the independent digest-size cast.
+func sha2TypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	if len(inputs) != 2 || !inputs[0].Oid.IsMySQLString() {
+		return fixedTypeMatch(overloads, inputs)
+	}
+	result := fixedTypeMatch(overloads, []types.Type{types.T_varchar.ToType(), inputs[1]})
+	if result.status == succeedWithCast {
+		result.finalType[0] = inputs[0]
+	}
+	return result
+}
+
 // a fixed type match method.
 func fixedTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	minIndex := -1
