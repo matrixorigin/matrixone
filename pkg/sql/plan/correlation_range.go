@@ -17,14 +17,32 @@ package plan
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// Pull-up can evaluate aggregate arguments for unmatched keys, even
-// when a CASE branch is not selected. Keep error-prone expressions local.
-func quantifiedAggregateInputsSafe(aggregates []*plan.Expr) bool {
+// The scalar rewrite must be able to restore every missing group.
+func canRestoreAggregateResults(aggregates []*plan.Expr) bool {
 	for _, agg := range aggregates {
-		for _, arg := range agg.GetF().GetArgs() {
+		fn := agg.GetF()
+		if fn == nil || fn.Func == nil ||
+			aggexec.GetEmptyResultKind(fn.Func.Obj&function.DistinctMask) == aggexec.EmptyResultUnsupported {
+			return false
+		}
+	}
+	return true
+}
+
+// Pull-up can evaluate unmatched groups and unselected CASE branches.
+// Require both the aggregate and its arguments to be safe to evaluate.
+func (builder *QueryBuilder) aggregateEvaluationIsTotal(aggregates []*plan.Expr) bool {
+	for _, agg := range aggregates {
+		fn := agg.GetF()
+		if fn == nil || fn.Func == nil ||
+			(!aggregateOperationIsTotal(fn.Func.Obj&function.DistinctMask, fn.Args) && !builder.groupedMeasureTotalSum(agg)) {
+			return false
+		}
+		for _, arg := range fn.Args {
 			if !isTruncationSafeRowExpr(arg) {
 				return false
 			}
@@ -33,11 +51,20 @@ func quantifiedAggregateInputsSafe(aggregates []*plan.Expr) bool {
 	return true
 }
 
-// prepareQuantifiedAggregate returns true when the original relation must
+// prepareCorrelatedAggregate returns true when the original relation must
 // run in its invocation. Otherwise pull-up is safe, possibly after grouping
 // the matching input by outer row identity.
-func (builder *QueryBuilder) prepareQuantifiedAggregate(outerID int32, sub *plan.SubqueryRef, ctx *BindContext, guarded bool) bool {
-	if sub.Child == nil || sub.Typ == plan.SubqueryRef_SCALAR {
+func (builder *QueryBuilder) prepareCorrelatedAggregate(outerID int32, sub *plan.SubqueryRef, ctx *BindContext, guarded bool) bool {
+	inner := builder.ctxByNode[sub.NodeId]
+	scalar := sub.Typ == plan.SubqueryRef_SCALAR
+	if scalar {
+		if inner == nil || !inner.needsMatchedAggregateInput {
+			return false
+		}
+		if guarded {
+			return true
+		}
+	} else if sub.Child == nil {
 		return false
 	}
 
@@ -45,7 +72,6 @@ func (builder *QueryBuilder) prepareQuantifiedAggregate(outerID int32, sub *plan
 	// predicate above an independent aggregate does not cross that aggregate.
 	var crossed *plan.Node
 	var split bool
-	inner := builder.ctxByNode[sub.NodeId]
 	var visit func(int32, *plan.Node, bool) bool
 	visit = func(id int32, agg *plan.Node, paginated bool) bool {
 		n := builder.qry.Nodes[id]
@@ -85,13 +111,13 @@ func (builder *QueryBuilder) prepareQuantifiedAggregate(outerID int32, sub *plan
 		return false
 	}
 	if IsSortRollupOption(crossed.ExtraOptions) || hasInactiveGroupingColumn(crossed.GroupingFlag) ||
-		!quantifiedAggregateInputsSafe(crossed.AggList) || builder.planSubtreeContainsVolatile(sub.NodeId) {
+		builder.planSubtreeContainsVolatile(sub.NodeId) {
 		return true
 	}
 
 	// Adding keys to an implicit group loses its empty-input row. Missing
 	// groups are valid only if HAVING already rejects that row.
-	if len(crossed.GroupBy) == 0 {
+	if !scalar && len(crossed.GroupBy) == 0 {
 		if !inner.hasHaving || len(crossed.BindingTags) != 2 || crossed.BindingTags[1] != inner.aggregateTag {
 			return true
 		}
@@ -100,13 +126,13 @@ func (builder *QueryBuilder) prepareQuantifiedAggregate(outerID int32, sub *plan
 			return true
 		}
 	}
-	if !split {
+	if !scalar && !split && builder.aggregateEvaluationIsTotal(crossed.AggList) {
 		return false
 	}
 
-	// A range may span several inner keys in the same group. Reuse the
-	// parameterized input used by local CTEs so only the identity equality
-	// crosses GROUP BY. Do not replay a guarded or non-replayable source.
+	// Group only actual matches when a range splits groups or evaluating
+	// an unmatched group could throw. Reuse the local CTE input so only
+	// the identity equality crosses GROUP BY.
 	if guarded || builder.qry.StmtType != plan.Query_SELECT || len(crossed.Children) != 1 ||
 		len(builder.localCTERoots) != 0 || len(crossed.BindingTags) != 2 ||
 		crossed.BindingTags[1] != inner.aggregateTag {
@@ -118,8 +144,41 @@ func (builder *QueryBuilder) prepareQuantifiedAggregate(outerID int32, sub *plan
 	if domain.admit() != nil {
 		return true
 	}
+	if !split && domain.restrictAggregateKeys(input) {
+		return false
+	}
 	crossed.Children[0] = domain.lower(input)
 	return false
+}
+
+// An equality partition can be aggregated once for all matching outer rows.
+// Filter it by the outer domain without multiplying rows by the number of
+// occurrences. Normal pull-up still owns the original correlation predicate.
+func (d *localCTEDomain) restrictAggregateKeys(input int32) bool {
+	b := d.builder
+	n := b.qry.Nodes[input]
+	if n.NodeType != plan.Node_FILTER || len(n.Children) != 1 ||
+		b.qry.Nodes[n.Children[0]].NodeType != plan.Node_TABLE_SCAN || !localCTEReplaySafeNode(n, false) {
+		return false
+	}
+	var on []*plan.Expr
+	for _, pred := range n.FilterList {
+		if hasCorrCol(pred) {
+			if !collectCorrelatedPaginationPartitionKeys(pred, nil) {
+				return false
+			}
+			on = append(on, DeepCopyExpr(pred))
+		}
+	}
+	if len(on) == 0 {
+		return false
+	}
+	domain, values := d.cloneDomain()
+	semi := &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
+		Children: []int32{n.Children[0], domain}, OnList: on, SpillMem: b.joinSpillMem}
+	d.replace(semi, values)
+	n.Children[0] = b.appendNode(semi, b.ctxByNode[input])
+	return true
 }
 
 // A filter on original group keys can only keep or remove whole groups.

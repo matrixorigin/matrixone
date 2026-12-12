@@ -43,7 +43,10 @@ func TestQuantifiedAggregatePlans(t *testing.T) {
 		{"split groups", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_NAME", false},
 		{"missing group rejected", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)>0", false},
 		{"missing group retained", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)=0", true},
-		{"throwing argument", "MAX(ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"unsupported empty value", "BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(CAST(i.N_NATIONKEY AS UNSIGNED))) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"matched groups", "JSON_LENGTH(JSON_OBJECTAGG(i.N_NAME,i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"matched argument", "MAX(ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"matched aggregate", "AVG(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
 		{"volatile aggregate", "MAX(RAND()) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

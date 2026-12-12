@@ -254,8 +254,6 @@ pkg/sql/plan/build_load.go	isDirectParallelLoadType	vector chain	1	T_array_bf16,
 pkg/sql/plan/build_util.go	buildDefaultExprWithColumnsForceDomain	temporal	1	T_time,T_year
 pkg/sql/plan/build_util.go	zeroTemporalDefaultLiteral	temporal	1	T_time,T_year
 pkg/sql/plan/build_vector_index_util.go	ivfEntryRewritePlan	vector chain	1	T_array_bf16,T_array_float16,T_array_float32,T_array_float4,T_array_float64,T_array_float8
-pkg/sql/plan/cte_reuse.go	cteAggregateIsTotal	decimal	1	T_decimal256
-pkg/sql/plan/cte_reuse.go	cteAggregateIsTotal	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/expr_opt.go	compositeRangeOrderPreserving	temporal	1	T_year
 pkg/sql/plan/expr_opt.go	numericComparisonWitness	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/arithmetic.go	divOperatorSupports	float	1	T_bf16,T_float16,T_float4,T_float8

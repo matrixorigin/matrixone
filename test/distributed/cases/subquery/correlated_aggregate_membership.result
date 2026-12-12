@@ -95,6 +95,23 @@ select id, case when id<0 then w in (select max(abs(x)) from bounds where bounds
 6  ¦  1
 select id from a where w in (select max(abs(x)) from bounds where bounds.k>a.k) order by id;
 Data truncation: data out of range: data type int, '-9223372036854775808'
+create table special(k int, v bigint unsigned, name varchar(8));
+insert into special values (2,7,null);
+select id, 1 in (select bitmap_count(bitmap_construct_agg(v)) from special s where s.k=a.k) as bitmap_match
+from a where id in (1,2) order by id;
+➤ id[4,32,0]  ¦  bitmap_match[-6,8,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  1
+select id, case when id<0 then 1 in (select json_length(json_objectagg(name,v)) from special s where s.k=a.k) else 1 end as guarded
+from a where id=2;
+➤ id[4,32,0]  ¦  guarded[-5,64,0]  𝄀
+2  ¦  1
+select id, 1 in (select json_length(json_objectagg(name,v)) from special s where s.k=a.k) as unmatched from a where id=1;
+➤ id[4,32,0]  ¦  unmatched[-6,8,0]  𝄀
+1  ¦  null
+select id, case when id>0 then 1 in (select json_length(json_objectagg(name,v)) from special s where s.k=a.k) else 1 end as demanded
+from a where id=2;
+invalid input: json_objectagg key cannot be NULL
 select count(*) from a;
 ➤ count(*)[-5,64,0]  𝄀
 6

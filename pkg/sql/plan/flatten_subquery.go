@@ -625,7 +625,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
 	} else {
 		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
-			builder.prepareQuantifiedAggregate(nodeID, subquery, ctx, guarded)
+			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
 	}
 	if mergeClause {
 		dependent = true

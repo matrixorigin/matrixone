@@ -46,5 +46,18 @@ insert into bounds values (1,7),(99,-9223372036854775808);
 select id from a where w in (select max(abs(x)) from bounds where bounds.k=a.k) order by id;
 select id, case when id<0 then w in (select max(abs(x)) from bounds where bounds.k>a.k) else true end as guarded from a order by id;
 select id from a where w in (select max(abs(x)) from bounds where bounds.k>a.k) order by id;
+
+-- A non-scalar empty result must come from the original aggregate.
+create table special(k int, v bigint unsigned, name varchar(8));
+insert into special values (2,7,null);
+select id, 1 in (select bitmap_count(bitmap_construct_agg(v)) from special s where s.k=a.k) as bitmap_match
+from a where id in (1,2) order by id;
+
+-- The aggregate itself can throw even when all its arguments are columns.
+select id, case when id<0 then 1 in (select json_length(json_objectagg(name,v)) from special s where s.k=a.k) else 1 end as guarded
+from a where id=2;
+select id, 1 in (select json_length(json_objectagg(name,v)) from special s where s.k=a.k) as unmatched from a where id=1;
+select id, case when id>0 then 1 in (select json_length(json_objectagg(name,v)) from special s where s.k=a.k) else 1 end as demanded
+from a where id=2;
 select count(*) from a;
 drop database correlated_aggregate_membership;

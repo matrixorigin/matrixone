@@ -3431,7 +3431,8 @@ func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.Subqu
 	_, inner := b.subqueryNodeAndContext(right)
 	if sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 && inner != nil && inner.isCorrelated &&
 		left.GetList() == nil && b.builder.exactlyOneRow(sub.NodeId) && !hasSubquery(left) &&
-		quantifiedAggregateInputsSafe(inner.aggregates) && !b.builder.planSubtreeContainsVolatile(sub.NodeId) {
+		canRestoreAggregateResults(inner.aggregates) && !b.builder.planSubtreeContainsVolatile(sub.NodeId) {
+		inner.needsMatchedAggregateInput = !b.builder.aggregateEvaluationIsTotal(inner.aggregates)
 		// A positive literal LIMIT with no offset cannot discard this row.
 		// Remove it before scalar decorrelation tries to partition the input.
 		for id := sub.NodeId; ; {
