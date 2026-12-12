@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -303,7 +304,10 @@ type sdkFuncs struct {
 	strError uintptr
 	// errDetail is XCall_ErrDetail, or 0 for an SDK built without it.
 	errDetail uintptr
-	runtimes  uint64
+	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
+	// without it.
+	usearchSearch uintptr
+	runtimes      uint64
 	// funcs holds the XCall_* symbols resolved so far. It is never written
 	// once published; Lookup publishes a copy with the new symbol.
 	funcs map[string]uintptr
@@ -314,7 +318,8 @@ type sdkFuncs struct {
 //
 // With no path configured it tries lib/<LibName> beside the running binary,
 // where make stages it, then <LibName> on the dynamic loader's search path,
-// where the images install it.
+// where the images install it. A test binary tries the source tree's SDK
+// last.
 func LoadAtStartup(cfg Config) {
 	startupOnce.Do(func() { loadAtStartup(cfg) })
 }
@@ -331,6 +336,9 @@ func loadAtStartup(cfg Config) {
 			candidates = append(candidates, filepath.Join(filepath.Dir(exe), "lib", LibName()))
 		}
 		candidates = append(candidates, LibName())
+		if testing.Testing() {
+			candidates = append(candidates, SourceTreeSDKPath())
+		}
 	}
 	var errs []error
 	for _, path := range candidates {
@@ -404,6 +412,9 @@ func Load(path string) (err error) {
 	}
 	if p, err := purego.Dlsym(h, "XCall_ErrDetail"); err == nil {
 		f.errDetail = p
+	}
+	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
+		f.usearchSearch = p
 	}
 	ok = true
 	sdk.err = nil

@@ -31,7 +31,7 @@ MO test execution has four independent layers. Diagnose them in order:
 
 1. **Module resolution** — `go.mod`, vendor metadata, replacements, build tags.
 2. **Compilation** — C/C++ headers and compiler flags.
-3. **Linking** — `libmo`, third-party libraries, and external-linker flags.
+3. **Linking** — third-party libraries (and `libmocuvs` on GPU) and external-linker flags.
 4. **Runtime loading** — the test executable must locate every dynamic library.
 
 Passing one layer does not prove the next one.
@@ -51,26 +51,26 @@ Platform handling is a contract, not a collection of machine-specific fixes:
 
 ```makefile
 # Makefile -- header paths for compilation
-CGO_OPTS := CGO_CFLAGS="-I$(CGO_DIR) -I$(THIRDPARTIES_INSTALL_DIR)/include"
+CGO_OPTS := CGO_CFLAGS="-I$(THIRDPARTIES_INSTALL_DIR)/include"
 
-# Makefile -- link libmo (rpath varies by OS)
+# Makefile -- thirdparty search path and rpath (rpath varies by OS)
 # Linux:   -Wl,-rpath,$$ORIGIN/lib
 # macOS:   -Wl,-rpath,@executable_path/lib
-GOLDFLAGS := -ldflags="-extldflags '-L$(CGO_DIR) -lmo -L$(THIRDPARTIES_INSTALL_DIR)/lib $(RPATH)'"
+GOLDFLAGS := -ldflags="-extldflags '-L$(THIRDPARTIES_INSTALL_DIR)/lib $(RPATH)'"
 ```
 
-Note: Makefile does **not** set `CGO_LDFLAGS`; `libmo` link flags all go through `-ldflags` -> `-extldflags`. `CGO_LDFLAGS` only needs to put the intended thirdparty directory on the search path. The test wrapper is different: because it injects `-lmo` even when the target does not import `pkg/vectorindex/usearchex` (libmo's only Go caller), it queries that package's `CgoLDFLAGS` with `go list` and appends the declared native dependency graph after `-lmo`. Do not maintain a second hard-coded dependency list in the wrapper; it will drift when `libmo` gains or removes a native dependency.
+Note: Makefile does **not** set `CGO_LDFLAGS`; the link flags go through `-ldflags` -> `-extldflags`. `CGO_LDFLAGS` only needs to put the intended thirdparty directory on the search path. MatrixOne links no library of its own on a CPU build: the libraries come from the CGo packages' own `#cgo LDFLAGS` (usearch's `-lusearch_c`; on GPU, `pkg/cuvs`'s `-lmocuvs`). The XCall SDK (`cgo/xcall/xcall_sdk.so`), which also carries the usearch filtered search, is loaded at run time with purego: lib/ beside mo-service, else by name on the loader path. Test processes find it through the wrapper's `cgo/xcall` loader path, or the source tree's copy.
 
 ### macOS vs Linux
 
 | Aspect | macOS | Linux |
 |--------|-------|-------|
-| Dynamic library | `libmo.dylib` | `libmo.so` |
+| XCall SDK | `cgo/xcall/xcall_sdk.dylib` | `cgo/xcall/xcall_sdk.so` |
 | Runtime path env | `DYLD_LIBRARY_PATH` | `LD_LIBRARY_PATH` |
 | Packaged-binary rpath | `-Wl,-rpath,@executable_path/lib` | `-Wl,-rpath,\$ORIGIN/lib` |
-| Temporary `go test` rpath | absolute repository `cgo/` and thirdparty lib paths | same |
+| Temporary `go test` rpath | absolute repository thirdparty lib path | same |
 | CPU external-link addition | none | `-fopenmp` |
-| C header flags | `CGO_CFLAGS="-I{root}/cgo -I{root}/thirdparties/install/include"` | Same |
+| C header flags | `CGO_CFLAGS="-I{root}/thirdparties/install/include"` | Same |
 | usearch search flags | `CGO_LDFLAGS="-L{root}/thirdparties/install/lib"` | Same |
 
 ### Controlled local CPU test command
@@ -83,7 +83,7 @@ Prefer the repository wrapper for arbitrary packages and test flags:
 ```
 
 Linked worktrees do not contain ignored build artifacts. When the current
-worktree lacks `cgo/libmo.dylib` on macOS or `cgo/libmo.so` on Linux (or lacks
+worktree lacks `cgo/xcall/xcall_sdk.dylib` on macOS or `cgo/xcall/xcall_sdk.so` on Linux (or lacks
 `thirdparties/install`), the wrapper automatically considers the primary
 worktree's platform-matched artifacts. It reuses them only when `Makefile`,
 `cgo/`, and `thirdparties/` are clean and identical at both revisions and the
@@ -154,24 +154,22 @@ supplement, not the sole proof of loadability.
 macOS:
 
 ```bash
-export CGO_CFLAGS="-I$(pwd)/cgo -I$(pwd)/thirdparties/install/include"
+export CGO_CFLAGS="-I$(pwd)/thirdparties/install/include"
 export CGO_LDFLAGS="-L$(pwd)/thirdparties/install/lib"
-export DYLD_LIBRARY_PATH="$(pwd)/cgo:$(pwd)/thirdparties/install/lib"
+export DYLD_LIBRARY_PATH="$(pwd)/cgo/xcall:$(pwd)/thirdparties/install/lib"
 export GOWORK=off
-libmo_deps=$(go list -mod=readonly -f '{{join .CgoLDFLAGS " "}}' ./cgo)
-go test -mod=readonly -ldflags="-extldflags '-L$(pwd)/cgo -lmo $libmo_deps -Wl,-rpath,$(pwd)/cgo -Wl,-rpath,$(pwd)/thirdparties/install/lib'" \
+go test -mod=readonly -ldflags="-extldflags '-Wl,-rpath,$(pwd)/thirdparties/install/lib'" \
   -v -count=1 -timeout 120s ./pkg/target/...
 ```
 
 Linux:
 
 ```bash
-export CGO_CFLAGS="-I$(pwd)/cgo -I$(pwd)/thirdparties/install/include"
+export CGO_CFLAGS="-I$(pwd)/thirdparties/install/include"
 export CGO_LDFLAGS="-L$(pwd)/thirdparties/install/lib"
-export LD_LIBRARY_PATH="$(pwd)/cgo:$(pwd)/thirdparties/install/lib"
+export LD_LIBRARY_PATH="$(pwd)/cgo/xcall:$(pwd)/thirdparties/install/lib"
 export GOWORK=off
-libmo_deps=$(go list -mod=readonly -f '{{join .CgoLDFLAGS " "}}' ./cgo)
-go test -mod=readonly -ldflags="-extldflags '-fopenmp -L$(pwd)/cgo -lmo $libmo_deps -Wl,-rpath,$(pwd)/cgo -Wl,-rpath,$(pwd)/thirdparties/install/lib'" \
+go test -mod=readonly -ldflags="-extldflags '-fopenmp -Wl,-rpath,$(pwd)/thirdparties/install/lib'" \
   -v -count=1 -timeout 120s ./pkg/target/...
 ```
 
@@ -181,10 +179,10 @@ go test -mod=readonly -ldflags="-extldflags '-fopenmp -L$(pwd)/cgo -lmo $libmo_d
 |---------|-----------------|------------|
 | `fatal error: 'xxhash.h' file not found` | `CGO_CFLAGS` | Compiler cannot find thirdparties headers |
 | `Undefined symbols: _usearch_hardware_acceleration_*` (macOS) or `undefined symbol:` (Linux) | `CGO_LDFLAGS` | usearch module's `#cgo LDFLAGS` found old `libusearch_c` |
-| `ld: library 'mo' not found` (macOS) or `cannot find -lmo` (Linux) | `-ldflags="-extldflags '-L... -lmo'"` | Linker cannot find `libmo` |
-| Native symbols are unresolved from `libmo` | declared dependencies absent or placed before `-lmo` in `-extldflags` | A forced `libmo` link did not close its ordered dependency graph |
+| `cannot find -lmocuvs` (GPU) | `MO_CL_CUDA=1 make cgo` not run | `cgo/cuvs/libmocuvs.so` is not built |
+| `xcall sdk not loaded` from a vector search | loader path | The process found no `xcall_sdk.so`: build it with `make cgo`, use the wrapper, or set `[xcall] sdk-path` |
 | Loader searches `go-build.../lib` | Test used packaged-binary relative rpath | Temporary executable resolves relative to its own directory |
-| `dyld: Library not loaded` / `error while loading shared libraries` | Runtime path/rpath | Runtime cannot find a dynamic library; inspect every dependency, not only `libmo` |
+| `dyld: Library not loaded` / `error while loading shared libraries` | Runtime path/rpath | Runtime cannot find a dynamic library; inspect every dependency |
 | Inconsistent vendoring | Module mode/vendor metadata | Do not regenerate vendor or silently switch modes as a side effect of testing; use `GOWORK=off -mod=readonly` and report the mismatch |
 
 ## 3. Layered Testing Strategy
@@ -206,8 +204,8 @@ GOWORK=off go list -mod=readonly \
 | Layer | Example Packages | CGo Behavior | Variables Needed |
 |-------|------------------|--------------|------------------|
 | **Pure Go** | `pkg/common/moerr`, `pkg/pb/timestamp` | Zero CGo in transitive closure | None |
-| **CGo-transitive** | `optools/testdata/mo_cgo_transitive`, `pkg/txn/client` | Target has no CGo files, but its test/dependencies force an external link | CGo compile/search flags plus any forcibly linked library closure |
-| **CGo-direct** | `cgo`, packages reported with their own `CgoFiles` | Target itself compiles CGo and declares native libraries | All compile, ordered link, and runtime-load layers |
+| **CGo-transitive** | `pkg/vectorindex/usearchex`, `pkg/txn/client` | Target has no CGo files, but its test/dependencies force an external link | CGo compile/search flags plus any forcibly linked library closure |
+| **CGo-direct** | `pkg/common/malloc`, packages reported with their own `CgoFiles` | Target itself compiles CGo and declares native libraries | All compile, ordered link, and runtime-load layers |
 | **Integration** | `pkg/frontend`, cmd packages | Full MO binary, needs external services | All + services |
 
 Layer 1, pure Go:
@@ -220,7 +218,7 @@ Layer 2, CGo-transitive:
 
 ```bash
 .agents/skills/mo-dev/scripts/mo-cgo-test \
-  -v -count=1 -timeout 120s ./optools/testdata/mo_cgo_transitive
+  -v -count=1 -timeout 120s ./pkg/vectorindex/usearchex
 ```
 
 Layer 3, CGo-direct:
@@ -234,8 +232,8 @@ Layer 3, CGo-direct:
 |----------|--------------|-------------|
 | `CGO_CFLAGS` | Tells C compiler where to find headers | Package in transitive closure has CGo C code |
 | `CGO_LDFLAGS` | Supplies deterministic native-library search roots to CGo packages | A dependency resolves native libraries outside system roots |
-| `-ldflags "-extldflags ..."` | Tells external linker where to find `libmo`, closes its ordered CPU dependencies, and sets rpath | Package directly or forcibly links `libmo` |
-| `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` | Tells OS runtime loader where to find `.dylib` / `.so` | Test binary loads `libmo` at runtime |
+| `-ldflags "-extldflags ..."` | Adds `-fopenmp` on Linux and the thirdparty rpath | Package links a native library |
+| `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` | Tells OS runtime loader where to find `.dylib` / `.so`, the XCall SDK included | Test binary loads a native library at runtime |
 
 Bottom-up testing matters: pure Go tests finish in seconds with zero env setup. If they fail, the problem is in code, not CGo.
 
@@ -334,7 +332,7 @@ cannot erase the evidence before comparison.
 
 ## 6. GPU Build (`MO_CL_CUDA=1`) -- cuVS / CUDA
 
-GPU support compiles the CUDA-backed vector index algorithms (**CAGRA**, **IVF-PQ**) into `libmo` and turns on the `gpu` Go build tag. Linux x86_64 only. The macOS Makefile branch carries no CUDA flags, so macOS builds are CPU-only. Do not try to enable it on Darwin.
+GPU support compiles the CUDA-backed vector index algorithms (**CAGRA**, **IVF-PQ**) into `cgo/cuvs/libmocuvs.so`, which `pkg/cuvs` links, and turns on the `gpu` Go build tag. Linux x86_64 only. The macOS Makefile branch carries no CUDA flags, so macOS builds are CPU-only. Do not try to enable it on Darwin.
 
 GPU builds use the frozen Pixi profile in `optools/gpu/pixi.toml`; system
 CUDA/Conda and a separate GPU toolchain manifest are not providers. CPU-only
@@ -353,7 +351,7 @@ What `MO_CL_CUDA=1` flips:
 |-------|-----------|----------------------------|
 | Go build tag | none | `-tags gpu` -- registers CAGRA + IVF-PQ, compiles `*_gpu.go` |
 | `cgo/` compiler | `gcc`/`clang` | Pixi `bin/nvcc` with Pixi host compiler |
-| `libmo` objects | C objects only | + `cuda/*.o` + `cuvs/*.o` |
+| Native libraries | `xcall_sdk.so` | + `cuda/*.o` in `xcall_sdk.so`, + `libmocuvs.so` (staged into `lib/`) |
 | Runtime sidecar | none | `mocl_kernel64.fatbin` beside `mo-service` |
 | Link flags | `-lusearch_c` | + `-lcuvs -lcuvs_c -lcudart -lcuda -lrmm -lstdc++` |
 | Header/lib roots | thirdparties only | + Pixi `include/lib` and `targets/x86_64-linux/include/lib` |
@@ -370,7 +368,7 @@ Guardrails:
   `CMAKE_GENERATOR=Ninja`; the error means the build ran without it. Do not pass
   `--jobserver-style=pipe`: ninja ignores a pipe jobserver and schedules
   outside the outer `-j` budget.
-- `libmo` is re-linked on every GPU build deliberately because `mo-service` loads `libmo.so` dynamically. A stale `.so` silently runs old C++.
+- `mo-service` loads `libmocuvs.so` dynamically, and the provenance stamp binds its content: a stale `.so` would silently run old C++.
 - Use the top-level build owner. It content-binds and atomically stages
   `mocl_kernel64.fatbin` beside `mo-service`; direct `make -C cgo` does not
   produce a complete distributable GPU generation.
@@ -378,7 +376,7 @@ Guardrails:
 
 The `gpu` tag gates index-plugin registration. CAGRA and IVF-PQ register only under `//go:build gpu` (`pkg/indexplugin/all/all_gpu.go`). On a CPU binary their plugins are absent from the registry, so `CREATE INDEX ... USING ivfpq|cagra` fails cleanly at plan-build with `unsupported index type: <algo>` before hidden table creation. Do not move those imports into `all.go`.
 
-The linked `libmo` must itself be GPU-built:
+`libmocuvs.so` and the GPU XCall SDK come from a GPU native build:
 
 ```bash
 cd optools/gpu
@@ -418,7 +416,7 @@ Two consequences for anyone running GPU tests:
    forbidden there for reasons that apply verbatim here, and `git checkout HEAD~1 -- <paths>`
    is worse: it rewrites the index AND the working tree, so an interrupted or mistyped
    invocation silently discards uncommitted work. A GPU build in the worktree needs its own
-   `MO_CL_CUDA=1 make -j8 cgo`, since `cgo/libmo.so` is a build artifact and is not checked
+   `MO_CL_CUDA=1 make -j8 cgo`, since `cgo/cuvs/libmocuvs.so` is a build artifact and is not checked
    out with it.
 
    Once the failure is shown to predate your change, find out who owns it before touching it:
@@ -441,7 +439,7 @@ It skipped it until August 2026, on the reasoning that `go test` keeps only the 
 and appending would discard the caller's. The effect was a false green:
 `MO_CL_CUDA=1 mo-cgo-test -tags typecheck ./pkg/vectorindex/metric/` compiled **0** of that
 package's 2 GPU test files while reporting a pass. `mo-cgo-test-tags-test` pins every form
-and needs no GPU, CUDA toolkit or built libmo.
+and needs no GPU, CUDA toolkit or built native library.
 
 Go test executables run from temporary directories, so they cannot find the
 production sidecar beside the repository's `mo-service`. The wrapper verifies
@@ -451,8 +449,8 @@ into Go's temporary build directories.
 
 Stubbing `go` is not enough to earn that, and the first version of the test wrongly
 claimed it: the wrapper resolves its repository from its own location and rejects the run
-unless `cgo/libmo.so` and `thirdparties/install/include` exist there, before it would ever
-reach the stub. Pointed at the real checkout the test passed only where libmo happened to
+unless `cgo/xcall/xcall_sdk.so` and `thirdparties/install/include` exist there, before it would ever
+reach the stub. Pointed at the real checkout the test passed only where they happened to
 be built, and in a clean worktree reported all seven cases as `<no -tags at all>` -- a
 wrapper that never ran, misread as a wrapper that dropped the tag. It now copies the real
 wrapper into a throwaway git repo with empty stand-ins for both prerequisites, and checks
@@ -460,7 +458,7 @@ each invocation exited zero before parsing its stdout, so a setup fault reports 
 `harness broken` instead of as seven tag failures.
 
 The wrapper's CUDA support is itself branch-dependent: a checkout whose `mo-cgo-test`
-predates it ignores `MO_CL_CUDA` entirely and fails to link a GPU-built `libmo` with
+predates it ignores `MO_CL_CUDA` entirely and fails to link the GPU build with
 `undefined reference to cuMemcpyHtoD_v2` and `libcuda.so.1 not found`. Check with
 `grep -c MO_CL_CUDA .agents/skills/mo-dev/scripts/mo-cgo-test` before concluding the tree is
 broken; borrow a newer copy into the repo root if needed (it derives the repo from its own

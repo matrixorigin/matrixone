@@ -317,12 +317,13 @@ The kernels are `XCall_l2distance_f32`, `_f64`, `_sq_f32`, `_sq_f64`, and the sa
   `xcall_types.h` (generated), `xcall_sdk.c` (`XCall_AbiInfo`, `XCall_FreeVec`,
   `XCall_StrError`, input check, output helpers), `l2distance.c`, `l2distance_cuda.c` and
   `xcall_cuda.h` (CUDA builds), and `xcall_test_kernels.c` (`XCall_test_copy`,
-  `XCall_test_inc_i64`, `XCall_test_fail`, used by the Go tests). Its Makefile builds
-  `xcall_sdk.so`; with `MO_CL_CUDA=1` it links `cgo/cuda/cuda.o`, which no longer goes into
-  `libmo`.
-- `make -C cgo` builds it after `libmo`. The top `Makefile` stages it into `lib/` beside
-  `libmo`, and `build-with-prebuilt-native` requires it. The images copy it to
-  `/usr/local/lib`; the CI native caches carry `cgo/xcall/xcall_sdk.so`.
+  `XCall_test_inc_i64`, `XCall_test_fail`, used by the Go tests), and `usearch_search.c`
+  with `xcall_usearch.h` (the usearch filtered search, below). Its Makefile builds
+  `xcall_sdk.so`, linked with `libusearch_c`; with `MO_CL_CUDA=1` it also links
+  `cgo/cuda/cuda.o`.
+- `make -C cgo` builds it. The top `Makefile` stages it into `lib/`, and
+  `build-with-prebuilt-native` requires it. The images copy it to `/usr/local/lib`; the CI
+  native caches carry `cgo/xcall/xcall_sdk.so`.
 
 ## Removed
 
@@ -334,8 +335,8 @@ The kernels are `XCall_l2distance_f32`, `_f64`, `_sq_f32`, `_sq_f64`, and the sa
 - The cgo block of `pkg/sql/plan/function/cxcall.go` (the package has no cgo left) and
   `vector.FillRawPtrLen`.
 - The `cl_host` system variable.
-- The cgo smoke fixture `optools/testdata/mo_cgo_native` called `Bitmap_Contains`; it now
-  counts bits through libmo's usearch filtered search.
+- The cgo smoke fixture `optools/testdata/mo_cgo_native` called `Bitmap_Contains`. It went
+  with libmo (below); the UT smoke step runs `pkg/vectorindex/usearchex` instead.
 
 ## The doc_id filters (pure Go)
 
@@ -351,15 +352,43 @@ single-key `Test` 28 to 36 ns (one cgo call) to 1 to 7 ns.
   words. `CFilter.CBytes` returns that buffer; `docfilter/filter.go` is the one file that
   turns it into a pointer.
 - `cgo/membership.h` is header-only readers. usearch has its own bloom reader in
-  `usearchex.c`; cuVS reads only the exact kinds.
+  `cgo/xcall/usearch_search.c`; cuVS reads only the exact kinds.
 - The bloom wire format and hash are unchanged (seeded XXH3-128, 1/2/4-byte keys
   sign-extended to int64): a golden test holds payloads the C code produced.
 - Native builders (`NewForC`) now pick cbitmap or sorted64; roaring is only read, from
   legacy `TagCRoaring` payloads, with the Go roaring64 library (same portable format).
 - Deleted: `cgo/bloom.c`, `cbitmap.c`, `croaring.c`, `sorted64.c`, their headers,
-  `bitmap.h`, `varlena.h`, `cgo/test`, and the vendored CRoaring build. libmo is now
-  `usearchex.o` alone; `pkg/vectorindex/usearchex` declares its link closure, which the
-  `mo-cgo-test` wrapper reads.
+  `bitmap.h`, `varlena.h`, `cgo/test`, and the vendored CRoaring build. That left libmo
+  with `usearchex.o` alone, which then moved into the SDK (below).
+
+## The usearch filtered search, and no libmo
+
+An HNSW search with a doc_id filter runs usearch's `usearch_filtered_search`, which calls a
+predicate for every candidate key while it walks the graph. The predicate tests the key
+against the filter's native buffer (bloom, cbitmap or sorted64), so it is C, and Go is not
+called back during a search.
+
+It lives in the SDK: `cgo/xcall/usearch_search.c` exports `XCUsearch_FilteredSearch`. It is
+not an XCall function (the SQL `_xc` builtins resolve only `XCall_*`), and its request,
+`XCUsearchSearch` in `xcall_usearch.h`, is eight 8-byte fields with no Go pointers; the query
+and the result slots are separate arguments. The caller passes its `sizeof(XCUsearchSearch)`;
+an SDK built with another layout refuses the call without touching the request.
+`pkg/common/xcall` resolves the symbol at `Load`, and `xcall.UsearchFilteredSearch` makes
+one call per search.
+`pkg/vectorindex/usearchex` builds the request and no longer uses cgo.
+
+The SDK links `libusearch_c` with run path `$ORIGIN` (lib/ of an install) and the source
+tree's thirdparties. A process that already loaded `libusearch_c` (mo-service, through
+`usearch/golang`) shares that copy by soname, so the index handle Go holds is valid in the
+SDK. A process that has not loaded the SDK when it first searches (an embedded service, a
+test) loads it from the default places then; a test binary also tries the source tree's
+copy.
+
+With that, MatrixOne links no library of its own on a CPU build: `libmo`, `-lmo`, the
+`mo-cgo-test` link-closure query and the `optools/testdata/mo_cgo_*` fixtures are gone. On a
+GPU build `pkg/cuvs` links `cgo/cuvs/libmocuvs.so` itself (`#cgo LDFLAGS`), which `make`
+stages into `lib/` and the GPU images ship. The native provenance stamp (format 8) binds the
+SDK, and `libmocuvs.so` on GPU, in place of libmo.
 
 ## The rest of cgo
 
@@ -369,20 +398,21 @@ After phase 1 these still use cgo. Each gets its own PR; the target is the right
 |---|---|---|
 | `pkg/common/malloc` | libc / jemalloc | stays cgo (the one exception) |
 | `pkg/common/bloomfilter`, `pkg/common/docfilter` | none | done: pure Go (above) |
-| `pkg/vectorindex/usearchex` + `usearch/golang` dependency | `usearch_c` | purego binding over `libusearch_c.so` |
+| `pkg/vectorindex/usearchex` | none | done: the filtered search is in the SDK (above) |
+| `usearch/golang` dependency | `usearch_c` | purego binding over `libusearch_c.so` |
 | `pkg/cuvs` (`gpu` tag) | `libmocuvs.so` | purego over the same C wrapper |
 | `pkg/sql/compile/siriusbridge` (`sirius` tag) | `sirius_c.h` | purego |
 | `pkg/common/system/memory_darwin.go` | none | done: `xcall.HostVMPages` (purego into libSystem) |
 | `yalue/onnxruntime_go` dependency | onnxruntime | evaluate: purego binding or keep behind a build tag |
 
-When the last one is done, `libmo` and the `-lmo` link flags go away, and only
+`libmo` and the `-lmo` link flags are gone already. When the last one is done, only
 `pkg/common/malloc` needs `CGO_CFLAGS`/`CGO_LDFLAGS`.
 
 `make static-check` enforces the rule on MatrixOne's own code with
 `optools/check-native-boundary` (`make native-boundary-check`). It parses every Go file
 regardless of build tags. `import "C"` is allowed only in `pkg/common/malloc`, and purego
 only in `pkg/common/xcall`. The packages in the table above that still use cgo are listed
-in the checker's `cgoPending`, together with the `optools/testdata/mo_cgo_native` fixture.
+in the checker's `cgoPending`.
 A new cgo user fails the check, and so does a listed package that no longer uses cgo, so
 the list only shrinks. Third-party modules are out of its scope.
 
@@ -426,8 +456,8 @@ run.
    the `_xc` builtins, dead C, `cgo/lib.go` and `cl_host` removed.
 2. Bloom filter and docfilter to pure Go (done in the same PR as phase 1; see "The
    doc_id filters").
-3. usearch, cuvs, sirius, darwin memory, onnxruntime to purego, one PR each; then remove
-   `libmo`.
+3. usearch, cuvs, sirius, darwin memory, onnxruntime to purego, one PR each. `libmo` is
+   already removed: the usearch filtered search moved into the SDK.
 
 ## Decisions
 

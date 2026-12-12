@@ -16,7 +16,7 @@
 
 # Verifies that mo-cgo-test can safely reuse untracked native artifacts from a
 # primary checkout when invoked in a linked worktree. Both supported platforms
-# are simulated; no compiler, libmo build, CUDA toolkit, or third-party library
+# are simulated; no compiler, native library build, CUDA toolkit, or third-party library
 # is required.
 
 set -eu
@@ -30,7 +30,7 @@ work=$(CDPATH= cd -P "$work" && pwd)
 
 primary="$work/primary"
 linked="$work/linked"
-mkdir -p "$primary/.agents/skills/mo-dev/scripts" "$primary/cgo" \
+mkdir -p "$primary/.agents/skills/mo-dev/scripts" "$primary/cgo/xcall" "$primary/cgo/cuvs" \
     "$primary/thirdparties" "$work/bin"
 git -C "$primary" init --quiet
 cp "$wrapper" "$primary/.agents/skills/mo-dev/scripts/mo-cgo-test"
@@ -40,8 +40,9 @@ cp "$script_dir/../../../../cgo/mo-gpu-env" "$primary/cgo/mo-gpu-env"
 chmod +x "$primary/cgo/mo-native-provenance"
 
 cat > "$primary/.gitignore" <<'EOF'
-cgo/libmo.so
-cgo/libmo.dylib
+cgo/xcall/xcall_sdk.so
+cgo/xcall/xcall_sdk.dylib
+cgo/cuvs/libmocuvs.so
 cgo/cuda/*.fatbin
 cgo/.mo-native-provenance
 cgo/.mo-native-provenance.pending
@@ -67,8 +68,8 @@ git -C "$primary" -c user.name=test -c user.email=test@example.com \
 
 mkdir -p "$primary/thirdparties/install/include" \
     "$primary/thirdparties/install/lib"
-: > "$primary/cgo/libmo.so"
-: > "$primary/cgo/libmo.dylib"
+: > "$primary/cgo/xcall/xcall_sdk.so"
+: > "$primary/cgo/xcall/xcall_sdk.dylib"
 git -C "$primary" worktree add --quiet -b linked-test "$linked"
 
 cat > "$work/bin/go" <<'EOF'
@@ -84,7 +85,6 @@ while [ $# -gt 0 ]; do
                 *) echo "" ;;
             esac
             exit 0 ;;
-        list) echo "-lusearch_c -lroaring"; exit 0 ;;
         test)
             shift
             echo "GO_TEST_ARGS: $*"
@@ -170,12 +170,14 @@ record_provenance() {
     case "$action" in
         rebuild-all)
             rm -rf "$primary/thirdparties/install"
-            rm -f "$primary/cgo/libmo.so" "$primary/cgo/libmo.dylib" \
+            rm -f "$primary/cgo/xcall/xcall_sdk.so" "$primary/cgo/xcall/xcall_sdk.dylib" \
+                "$primary/cgo/cuvs/libmocuvs.so" \
                 "$primary/cgo/cuda/mocl_kernel64.fatbin" \
                 "$primary/mocl_kernel64.fatbin"
             ;;
         rebuild-cgo)
-            rm -f "$primary/cgo/libmo.so" "$primary/cgo/libmo.dylib" \
+            rm -f "$primary/cgo/xcall/xcall_sdk.so" "$primary/cgo/xcall/xcall_sdk.dylib" \
+                "$primary/cgo/cuvs/libmocuvs.so" \
                 "$primary/cgo/cuda/mocl_kernel64.fatbin" \
                 "$primary/mocl_kernel64.fatbin"
             ;;
@@ -188,8 +190,8 @@ record_provenance() {
         "$primary/thirdparties/install/lib"
     printf 'header\n' > "$primary/thirdparties/install/include/native.h"
     printf 'library\n' > "$primary/thirdparties/install/lib/libnative.a"
-    printf '%s library\n' "$platform" > "$primary/cgo/libmo.so"
-    printf '%s library\n' "$platform" > "$primary/cgo/libmo.dylib"
+    printf '%s library\n' "$platform" > "$primary/cgo/xcall/xcall_sdk.so"
+    printf '%s library\n' "$platform" > "$primary/cgo/xcall/xcall_sdk.dylib"
     env FAKE_GOOS="$platform" PATH="$work/bin:$PATH" \
         "$primary/cgo/mo-native-provenance" record "$primary" cpu release 0
 }
@@ -200,12 +202,14 @@ record_gpu_provenance() {
     case "$action" in
         rebuild-all)
             rm -rf "$primary/thirdparties/install"
-            rm -f "$primary/cgo/libmo.so" "$primary/cgo/libmo.dylib" \
+            rm -f "$primary/cgo/xcall/xcall_sdk.so" "$primary/cgo/xcall/xcall_sdk.dylib" \
+                "$primary/cgo/cuvs/libmocuvs.so" \
                 "$primary/cgo/cuda/mocl_kernel64.fatbin" \
                 "$primary/mocl_kernel64.fatbin"
             ;;
         rebuild-cgo)
-            rm -f "$primary/cgo/libmo.so" "$primary/cgo/libmo.dylib" \
+            rm -f "$primary/cgo/xcall/xcall_sdk.so" "$primary/cgo/xcall/xcall_sdk.dylib" \
+                "$primary/cgo/cuvs/libmocuvs.so" \
                 "$primary/cgo/cuda/mocl_kernel64.fatbin" \
                 "$primary/mocl_kernel64.fatbin"
             ;;
@@ -218,7 +222,8 @@ record_gpu_provenance() {
         "$primary/thirdparties/install/lib" "$primary/cgo/cuda"
     printf 'header\n' > "$primary/thirdparties/install/include/native.h"
     printf 'library\n' > "$primary/thirdparties/install/lib/libnative.a"
-    printf 'linux gpu library\n' > "$primary/cgo/libmo.so"
+    printf 'linux gpu library\n' > "$primary/cgo/xcall/xcall_sdk.so"
+    printf 'linux cuvs library\n' > "$primary/cgo/cuvs/libmocuvs.so"
     printf 'gpu kernel\n' > "$primary/cgo/cuda/mocl_kernel64.fatbin"
     cp "$primary/cgo/cuda/mocl_kernel64.fatbin" \
         "$primary/mocl_kernel64.fatbin"
@@ -265,17 +270,20 @@ check_platform() {
             failures=$((failures + 1))
             return ;;
     esac
+    # Test processes load the XCall SDK by name, so the primary's cgo/xcall
+    # must lead the loader path, and its thirdparties must be on the rpath.
     case "$output" in
-        *"-Wl,-rpath,$primary/cgo"*)
-            printf 'ok   %-7s uses %s and the primary artifact rpath\n' "$platform" "$artifact_name" ;;
+        *"LIBRARY_PATH=$primary/cgo/xcall:$primary/thirdparties/install/lib"*"-Wl,-rpath,$primary/thirdparties/install/lib"*|\
+        *"-Wl,-rpath,$primary/thirdparties/install/lib"*"LIBRARY_PATH=$primary/cgo/xcall:$primary/thirdparties/install/lib"*)
+            printf 'ok   %-7s uses %s and the primary artifact paths\n' "$platform" "$artifact_name" ;;
         *)
-            printf 'FAIL %-7s wrong artifact rpath: %s\n' "$platform" "$output"
+            printf 'FAIL %-7s wrong artifact paths: %s\n' "$platform" "$output"
             failures=$((failures + 1)) ;;
     esac
 }
 
-check_platform darwin libmo.dylib
-check_platform linux libmo.so
+check_platform darwin xcall_sdk.dylib
+check_platform linux xcall_sdk.so
 
 # The linked worktree keeps the old SDK pin. Native artifacts must still
 # verify after the primary advances its gitlink and dirties its SDK checkout.

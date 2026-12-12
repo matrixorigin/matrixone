@@ -57,7 +57,7 @@ revision, link inputs, and artifact hashes; it does not claim to record a Pixi
 lock identity. The MO bridge checks that those compilers belong to the active
 Sirius `mo` Pixi prefix and records that prefix and its lockfile digest in its
 own prepared provenance, without changing C ABI version 1. It records the
-actual ELF dependency closure of the SDK consumer and `libmo`; release builds
+actual ELF dependency closure of the SDK consumer and `libmocuvs.so`; release builds
 also verify MO native provenance. Packaging rechecks source hashes and stages
 the closure, including `libcuvs_c.so`. Different sources for the same SONAME
 are rejected.

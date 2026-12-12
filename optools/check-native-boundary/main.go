@@ -46,10 +46,8 @@ var puregoPackages = []string{"pkg/common/xcall"}
 
 // cgoPending lists MatrixOne packages that still use cgo, keyed by directory.
 var cgoPending = map[string]string{
-	"pkg/vectorindex/usearchex":      "usearch filtered search (libmo): purego binding over libusearch_c",
-	"pkg/cuvs":                       "cuVS indexes (gpu tag): purego over libmocuvs.so",
-	"pkg/sql/compile/siriusbridge":   "Sirius engine (sirius tag): purego over sirius_c.h",
-	"optools/testdata/mo_cgo_native": "mo-cgo-test wrapper fixture: goes with libmo",
+	"pkg/cuvs":                     "cuVS indexes (gpu tag): purego over libmocuvs.so",
+	"pkg/sql/compile/siriusbridge": "Sirius engine (sirius tag): purego over sirius_c.h",
 }
 
 // sourceFile is one Go file of the module and the paths it imports.

@@ -1,0 +1,69 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package xcall
+
+import (
+	"testing"
+	"unsafe"
+
+	"github.com/stretchr/testify/require"
+)
+
+// UsearchSearch must match XCUsearchSearch (cgo/xcall/xcall_usearch.h).
+func TestUsearchSearchLayout(t *testing.T) {
+	var s UsearchSearch
+	require.Equal(t, uintptr(64), unsafe.Sizeof(s))
+	require.Equal(t, uintptr(16), unsafe.Offsetof(s.QueryKind))
+	require.Equal(t, uintptr(40), unsafe.Offsetof(s.Count))
+	require.Equal(t, uintptr(48), unsafe.Offsetof(s.found))
+	require.Equal(t, uintptr(56), unsafe.Offsetof(s.err))
+}
+
+func TestUsearchSearchNeedsSlots(t *testing.T) {
+	var s UsearchSearch
+	_, err := UsearchFilteredSearch(&s, nil, nil, nil)
+	require.ErrorContains(t, err, "needs result slots")
+	_, err = UsearchFilteredSearch(&s, nil, make([]uint64, 2), make([]float32, 1))
+	require.ErrorContains(t, err, "needs result slots")
+}
+
+// withFuncs runs fn with the loaded SDK's entry points changed by edit.
+func withFuncs(t *testing.T, edit func(*sdkFuncs), fn func()) {
+	mustLoad(t)
+	saved := sdk.loaded.Load()
+	changed := *saved
+	edit(&changed)
+	sdk.loaded.Store(&changed)
+	defer sdk.loaded.Store(saved)
+	fn()
+}
+
+func TestUsearchSearchWithoutTheSymbol(t *testing.T) {
+	withFuncs(t, func(f *sdkFuncs) { f.usearchSearch = 0 }, func() {
+		var s UsearchSearch
+		_, err := UsearchFilteredSearch(&s, nil, make([]uint64, 1), make([]float32, 1))
+		require.ErrorContains(t, err, "has no XCUsearch_FilteredSearch")
+	})
+}
+
+// An SDK built with a different XCUsearchSearch refuses the call before it
+// touches the struct.
+func TestUsearchSearchLayoutMismatch(t *testing.T) {
+	mustLoad(t)
+	s := UsearchSearch{found: 7}
+	rc := callC(sdk.loaded.Load().usearchSearch, Ptr(&s), Int(unsafe.Sizeof(s)+8), Arg{}, Arg{}, Arg{})
+	require.NotZero(t, int32(rc))
+	require.Equal(t, uint64(7), s.found)
+}

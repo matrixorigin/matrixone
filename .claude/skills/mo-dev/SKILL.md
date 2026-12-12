@@ -70,7 +70,7 @@ pkg/container/         <- Batch/Vector/pSpool and other base data structures
 pkg/frontend/          <- MySQL protocol compatibility layer
 pkg/txn/               <- transaction management and MVCC
 pkg/sql/plan/          <- query plan construction
-cgo/                   <- CGo adapter layer (libmo.dylib / libmo.so)
+cgo/                   <- native code: XCall SDK (xcall/), cuVS (cuvs/, GPU), CUDA (cuda/)
 ```
 
 Operator file convention under `pkg/sql/colexec/<op>/`:
@@ -116,11 +116,8 @@ remain caller-owned inputs and must be recorded when relevant:
 ```
 
 `MO_CL_CUDA=1` selects the GPU build, the same switch `make` uses: it adds the
-CUDA/cuvs link flags and implies `-tags gpu`. It is required both for gpu-tagged
-packages AND for any package once `cgo/libmo.so` has been built with CUDA, since
-a CUDA libmo carries undefined `cu*` symbols that every test binary linking it
-must resolve. The wrapper detects that libmo and says so rather than letting the
-linker emit a page of `undefined reference to cuInit`. GPU runs need the Pixi
+CUDA/cuvs link flags and implies `-tags gpu`, under which `pkg/cuvs` links
+`cgo/cuvs/libmocuvs.so`. GPU runs need the Pixi
 environment from `optools/gpu` (`pixi run --frozen`, or a shell activated with
 `pixi shell-hook`; see [cgo-build-test.md](references/cgo-build-test.md) section 6):
 
@@ -235,7 +232,7 @@ Hard rule: never claim a failure is "pre-existing" without reproducing it at the
 | Primary CN waits in `receiveMsgAndForward` while remote CNs wait in `GetProcByUuid` | Trace scope placement and dispatch ownership through `PutProcIntoUuidMap`; compare exact cross-CN fan-out counts. Read [operator-pipeline.md](references/operator-pipeline.md). |
 | `fatal error: 'xxhash.h' file not found` | `CGO_CFLAGS`; read [cgo-build-test.md](references/cgo-build-test.md). |
 | `Undefined symbols` / `undefined symbol:` | Inspect the ordered native dependency graph and artifact freshness; read [cgo-build-test.md](references/cgo-build-test.md). |
-| `cannot find -lmo` / `ld: library 'mo' not found` | Use the wrapper; for manual links, place `cgo` package `CgoLDFLAGS` after `-lmo`. Read [cgo-build-test.md](references/cgo-build-test.md). |
+| `cannot find -lmocuvs` (GPU) / `xcall sdk not loaded` | Build the native libraries with `make cgo` (`MO_CL_CUDA=1` for GPU) and use the wrapper. Read [cgo-build-test.md](references/cgo-build-test.md). |
 | `dyld`/loader searches a temporary `go-build.../lib` directory | A package-relative rpath was used for a temporary test binary; use the CGo test wrapper or absolute test rpaths. |
 | Only linker warnings appear, no PASS/FAIL | Check the returned session and live test process; do not infer success from partial output. |
 | `unsupported index type: ivfpq|cagra` | CPU binary lacks GPU plugin registration; read [index-plugin.md](references/index-plugin.md) and GPU notes. |
