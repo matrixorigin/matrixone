@@ -47,11 +47,29 @@ select id from a where w in (select max(abs(x)) from bounds where bounds.k=a.k) 
 select id, case when id<0 then w in (select max(abs(x)) from bounds where bounds.k>a.k) else true end as guarded from a order by id;
 select id from a where w in (select max(abs(x)) from bounds where bounds.k>a.k) order by id;
 
+-- The aggregate is safe, but its result is only needed for selected keys.
+select id from a where w in (select abs(min(x)) from bounds where bounds.k=a.k group by bounds.k) order by id;
+select o.k, case when o.k=1 then 7 in (select abs(min(i.x)) from bounds i where i.k=o.k group by i.k) else 0 end as guarded
+from bounds o order by o.k;
+select o.k, case when o.k=99 then 7 in (select abs(min(i.x)) from bounds i where i.k=o.k group by i.k) else 0 end as demanded
+from bounds o order by o.k;
+
+-- A pushed input filter must not evaluate the bad key before correlation.
+select id from a where w in (select min(x) from bounds where bounds.k=a.k and abs(x)>0) order by id;
+-- The correlated predicate can be inside the CTE rather than its consumer.
+select id from a where 0 in (with q as (select x from b where b.k=a.k) select count(*) from q) order by id;
+
 -- A non-scalar empty result must come from the original aggregate.
 create table special(k int, v bigint unsigned, name varchar(8));
-insert into special values (2,7,null);
+insert into special values (2,7,null),(3,1,'bad');
 select id, 1 in (select bitmap_count(bitmap_construct_agg(v)) from special s where s.k=a.k) as bitmap_match
 from a where id in (1,2) order by id;
+
+-- The comparison can introduce a conversion after the result is bound.
+select id, case when id=2 then id in (select min(name) from special s where s.k=a.k group by s.k) else 0 end as guarded
+from a where id in (2,3) order by id;
+select id, case when id=3 then id in (select min(name) from special s where s.k=a.k group by s.k) else 0 end as demanded
+from a where id=3;
 
 -- The aggregate itself can throw even when all its arguments are columns.
 select id, case when id<0 then 1 in (select json_length(json_objectagg(name,v)) from special s where s.k=a.k) else 1 end as guarded

@@ -33,22 +33,57 @@ func canRestoreAggregateResults(aggregates []*plan.Expr) bool {
 	return true
 }
 
-// Pull-up can evaluate unmatched groups and unselected CASE branches.
-// Require both the aggregate and its arguments to be safe to evaluate.
-func (builder *QueryBuilder) aggregateEvaluationIsTotal(aggregates []*plan.Expr) bool {
-	for _, agg := range aggregates {
+// Pull-up can evaluate a whole group before the outer row asks for it.
+// Check the expressions feeding and consuming the aggregate as well as the
+// operation itself. A total MIN, for example, does not make ABS(MIN(x)) total.
+func (builder *QueryBuilder) aggregateEvaluationIsTotal(n *plan.Node) bool {
+	if len(n.WinSpecList) != 0 {
+		return false
+	}
+	valueTotal := func(expr *plan.Expr) bool {
+		return builder.existentialValueIsTotal(expr, nil) || localCTEWidenedAbsIsTotal(expr)
+	}
+	for _, list := range [][]*plan.Expr{n.ProjectList, n.GroupBy} {
+		for _, expr := range list {
+			if !valueTotal(expr) {
+				return false
+			}
+		}
+	}
+	for _, list := range [][]*plan.Expr{n.FilterList, n.OnList} {
+		for _, expr := range list {
+			if !builder.aggregatePredicateIsTotal(correlationProofExpr(expr)) {
+				return false
+			}
+		}
+	}
+	for _, order := range n.OrderBy {
+		if !valueTotal(order.Expr) {
+			return false
+		}
+	}
+	for _, agg := range n.AggList {
 		fn := agg.GetF()
 		if fn == nil || fn.Func == nil ||
 			(!aggregateOperationIsTotal(fn.Func.Obj&function.DistinctMask, fn.Args) && !builder.groupedMeasureTotalSum(agg)) {
 			return false
 		}
 		for _, arg := range fn.Args {
-			if !isTruncationSafeRowExpr(arg) {
+			if !valueTotal(arg) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func (builder *QueryBuilder) aggregatePredicateIsTotal(expr *plan.Expr) bool {
+	// Null-safe equality has the same non-NULL operand domain as equality.
+	if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "<=>" {
+		return len(fn.Args) == 2 && fn.Args[0].Typ.Id == fn.Args[1].Typ.Id &&
+			isTruncationSafeComparison(function.EQUAL, fn.Args)
+	}
+	return builder.existentialPredicateIsTotal(expr, nil) || localCTEGuardedPredicateSafe(expr)
 }
 
 // prepareCorrelatedAggregate returns true when the original relation must
@@ -57,34 +92,31 @@ func (builder *QueryBuilder) aggregateEvaluationIsTotal(aggregates []*plan.Expr)
 func (builder *QueryBuilder) prepareCorrelatedAggregate(outerID int32, sub *plan.SubqueryRef, ctx *BindContext, guarded bool) bool {
 	inner := builder.ctxByNode[sub.NodeId]
 	scalar := sub.Typ == plan.SubqueryRef_SCALAR
-	if scalar {
-		if inner == nil || !inner.needsMatchedAggregateInput {
-			return false
-		}
-		if guarded {
-			return true
-		}
-	} else if sub.Child == nil {
+	if inner == nil || (scalar && !inner.scalarizedQuantifier) || (!scalar && sub.Child == nil) {
 		return false
 	}
 
 	// Follow only the child edges used by pullupCorrelatedPredicates. A
 	// predicate above an independent aggregate does not cross that aggregate.
 	var crossed *plan.Node
-	var split bool
+	var split, hasAggregate, correlatedAbove bool
+	total := true
 	var visit func(int32, *plan.Node, bool) bool
 	visit = func(id int32, agg *plan.Node, paginated bool) bool {
 		n := builder.qry.Nodes[id]
 		paginated = paginated || n.Limit != nil || n.Offset != nil
+		input := agg != nil
 		if n.NodeType == plan.Node_AGG {
-			if agg != nil {
-				return inner.isCorrelated
-			}
 			agg = n
+			hasAggregate = true
 		}
-		if n.NodeType == plan.Node_FILTER && agg != nil {
+		if n.NodeType == plan.Node_FILTER {
 			for _, pred := range n.FilterList {
 				if !hasCorrCol(pred) {
+					continue
+				}
+				if agg == nil {
+					correlatedAbove = true
 					continue
 				}
 				if crossed != nil && crossed != agg {
@@ -102,13 +134,37 @@ func (builder *QueryBuilder) prepareCorrelatedAggregate(outerID int32, sub *plan
 				return true
 			}
 		}
+		if (crossed == nil && !correlatedAbove) || !hasAggregate {
+			return false
+		}
+		// Only the scalar result is restored after the join. Extra
+		// projections such as ORDER BY keys still run inside.
+		if scalar && id == sub.NodeId && n.NodeType == plan.Node_PROJECT && len(n.ProjectList) == 1 {
+			return false
+		}
+		// Filters below the aggregate can be pushed below a domain join.
+		// Restricting group keys cannot protect a throwing input filter.
+		if input {
+			// A second aggregate is independent only if no predicate
+			// was pulled through it on the way to the enclosing group.
+			return n == crossed || !builder.aggregateEvaluationIsTotal(n)
+		}
+		total = total && builder.aggregateEvaluationIsTotal(n)
 		return false
 	}
 	if visit(sub.NodeId, nil, false) {
 		return true
 	}
-	if crossed == nil {
+	if !hasAggregate || (crossed == nil && !correlatedAbove) {
 		return false
+	}
+	// MARK evaluates the bound comparison, including implicit casts.
+	if !scalar && total {
+		comparison, err := builder.quantifiedMarkComparison(sub, inner, DeepCopyExpr(sub.Child))
+		total = err == nil && builder.aggregatePredicateIsTotal(comparison)
+	}
+	if crossed == nil {
+		return !total
 	}
 	if IsSortRollupOption(crossed.ExtraOptions) || hasInactiveGroupingColumn(crossed.GroupingFlag) ||
 		builder.planSubtreeContainsVolatile(sub.NodeId) {
@@ -117,8 +173,9 @@ func (builder *QueryBuilder) prepareCorrelatedAggregate(outerID int32, sub *plan
 
 	// Adding keys to an implicit group loses its empty-input row. Missing
 	// groups are valid only if HAVING already rejects that row.
+	ownsGroup := len(crossed.BindingTags) == 2 && crossed.BindingTags[1] == inner.aggregateTag
 	if !scalar && len(crossed.GroupBy) == 0 {
-		if !inner.hasHaving || len(crossed.BindingTags) != 2 || crossed.BindingTags[1] != inner.aggregateTag {
+		if !inner.hasHaving || !ownsGroup {
 			return true
 		}
 		empty := builder.aggregateSpineOriginalEmpty(sub.NodeId, inner)
@@ -126,16 +183,15 @@ func (builder *QueryBuilder) prepareCorrelatedAggregate(outerID int32, sub *plan
 			return true
 		}
 	}
-	if !scalar && !split && builder.aggregateEvaluationIsTotal(crossed.AggList) {
+	if total && (scalar || !split) {
 		return false
 	}
 
 	// Group only actual matches when a range splits groups or evaluating
 	// an unmatched group could throw. Reuse the local CTE input so only
 	// the identity equality crosses GROUP BY.
-	if guarded || builder.qry.StmtType != plan.Query_SELECT || len(crossed.Children) != 1 ||
-		len(builder.localCTERoots) != 0 || len(crossed.BindingTags) != 2 ||
-		crossed.BindingTags[1] != inner.aggregateTag {
+	if guarded || correlatedAbove || !ownsGroup || builder.qry.StmtType != plan.Query_SELECT ||
+		len(crossed.Children) != 1 || len(builder.localCTERoots) != 0 {
 		return true
 	}
 	input := crossed.Children[0]
@@ -158,7 +214,7 @@ func (d *localCTEDomain) restrictAggregateKeys(input int32) bool {
 	b := d.builder
 	n := b.qry.Nodes[input]
 	if n.NodeType != plan.Node_FILTER || len(n.Children) != 1 ||
-		b.qry.Nodes[n.Children[0]].NodeType != plan.Node_TABLE_SCAN || !localCTEReplaySafeNode(n, false) {
+		b.qry.Nodes[n.Children[0]].NodeType != plan.Node_TABLE_SCAN {
 		return false
 	}
 	var on []*plan.Expr

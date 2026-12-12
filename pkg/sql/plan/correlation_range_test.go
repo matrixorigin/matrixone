@@ -31,26 +31,30 @@ import (
 // comparison were executed by reopening its inner relation for each row.
 func TestQuantifiedAggregatePlans(t *testing.T) {
 	for _, tc := range []struct {
-		name, input string
-		dependent   bool
+		name, subquery string
+		dependent      bool
 	}{
-		{"singleton equality", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
-		{"redundant pagination", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY LIMIT 1", false},
-		{"singleton range", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", false},
-		{"distinct range", "COUNT(DISTINCT i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", true},
-		{"equality partition", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
-		{"whole groups", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_REGIONKEY", false},
-		{"split groups", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_NAME", false},
-		{"missing group rejected", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)>0", false},
-		{"missing group retained", "MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)=0", true},
-		{"unsupported empty value", "BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(CAST(i.N_NATIONKEY AS UNSIGNED))) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
-		{"matched groups", "JSON_LENGTH(JSON_OBJECTAGG(i.N_NAME,i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
-		{"matched argument", "MAX(ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
-		{"matched aggregate", "AVG(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
-		{"volatile aggregate", "MAX(RAND()) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"singleton equality", "SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"independent grouped input", "SELECT MAX(t.m) FROM (SELECT N_REGIONKEY, MIN(N_NATIONKEY) m FROM NATION GROUP BY N_REGIONKEY) t WHERE t.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"redundant pagination", "SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY LIMIT 1", false},
+		{"singleton range", "SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", false},
+		{"distinct range", "SELECT COUNT(DISTINCT i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", true},
+		{"group in CTE", "WITH q AS (SELECT MIN(i.N_NATIONKEY) m FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_REGIONKEY) SELECT m FROM q", false},
+		{"null-safe partition", "SELECT MIN(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<=>o.N_REGIONKEY GROUP BY i.N_REGIONKEY", false},
+		{"equality partition", "SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"whole groups", "SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_REGIONKEY", false},
+		{"split groups", "SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"missing group rejected", "SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)>0", false},
+		{"missing group retained", "SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)=0", true},
+		{"unsupported empty value", "SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(CAST(i.N_NATIONKEY AS UNSIGNED))) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"matched groups", "SELECT JSON_LENGTH(JSON_OBJECTAGG(i.N_NAME,i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"matched result", "SELECT ABS(MIN(i.L_ORDERKEY)) FROM LINEITEM i WHERE i.L_SUPPKEY=o.N_REGIONKEY GROUP BY i.L_SUPPKEY", false},
+		{"matched argument", "SELECT MAX(ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"matched aggregate", "SELECT AVG(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"volatile aggregate", "SELECT MAX(RAND()) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sql := "SELECT o.N_NATIONKEY IN (SELECT " + tc.input + ") FROM NATION o"
+			sql := "SELECT o.N_NATIONKEY IN (" + tc.subquery + ") FROM NATION o"
 			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
 			require.NoError(t, err)
 			q := p.GetQuery()

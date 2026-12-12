@@ -1177,7 +1177,7 @@ type BindContext struct {
 	groupingFuncAllowed       bool
 	// A quantified comparison reduced to a scalar still must not aggregate
 	// unmatched keys if doing so could introduce a data error.
-	needsMatchedAggregateInput bool
+	scalarizedQuantifier bool
 	// sortRollup is set only for the single-query-block ROLLUP fast path. The
 	// normal grouping-set rewrite remains available for all other forms.
 	sortRollup bool
