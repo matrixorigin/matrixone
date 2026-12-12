@@ -526,6 +526,37 @@ func TestScopeResetKeepsReusableRelationHandle(t *testing.T) {
 	require.Same(t, rel, s.DataSource.Rel)
 }
 
+func TestScopeSmallExtentReadsOnlyForTPLockingSelect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		execType   plan2.ExecType
+		stmt       plan.Query_StatementType
+		lock, want bool
+	}{
+		{"TP locking select", plan2.ExecTypeTP, plan.Query_SELECT, true, true},
+		{"TP plain select", plan2.ExecTypeTP, plan.Query_SELECT, false, false},
+		{"AP locking select", plan2.ExecTypeAP_ONECN, plan.Query_SELECT, true, false},
+		{"TP DML", plan2.ExecTypeTP, plan.Query_UPDATE, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.BuildPipelineContext(t.Context())
+			c := &Compile{proc: proc, execType: tc.execType, needLockMeta: tc.lock,
+				pn: &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: tc.stmt}}}}
+			scan := table_scan.NewArgument()
+			scan.PreferSmallExtentReads = !tc.want
+			called := false
+			reader := &mockReaderForParallelOrderBy{onRead: func() {
+				called = true
+				require.Equal(t, tc.want, scan.PreferSmallExtentReads)
+			}}
+			scope := &Scope{Proc: proc, RootOp: scan, DataSource: &Source{R: reader}}
+			require.NoError(t, scope.Run(c))
+			require.True(t, called)
+		})
+	}
+}
+
 func TestPreparedScopeRunReleasesCompletedReader(t *testing.T) {
 	for _, outcome := range []string{"success", "read error", "read panic"} {
 		t.Run(outcome, func(t *testing.T) {

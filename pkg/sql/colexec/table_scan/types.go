@@ -55,11 +55,12 @@ type TableScan struct {
 	TopValueMsgTag int32
 	Reader         engine.Reader
 	// letter case: origin
-	Attrs              []string
-	Types              []plan.Type
-	TableID            uint64
-	FilterExprs        []*plan.Expr // static inline filters (from plan.Node.FilterList, set at compile time)
-	RuntimeFilterExprs []*plan.Expr // runtime inline filters (set by handleRuntimeFilters before Prepare)
+	Attrs                  []string
+	Types                  []plan.Type
+	TableID                uint64
+	FilterExprs            []*plan.Expr // static inline filters (from plan.Node.FilterList, set at compile time)
+	RuntimeFilterExprs     []*plan.Expr // runtime inline filters (set by handleRuntimeFilters before Prepare)
+	PreferSmallExtentReads bool
 
 	vm.OperatorBase
 	colexec.Projection
