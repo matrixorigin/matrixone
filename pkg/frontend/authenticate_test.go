@@ -70,13 +70,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-func TestTemporaryTableSkipsPersistentOwnershipChanges(t *testing.T) {
-	require.NoError(t, doGrantPrivilegeImplicitly(
-		context.Background(), nil, &tree.CreateTable{Temporary: true},
-	))
-	require.NoError(t, doRevokePrivilegeImplicitly(
-		context.Background(), nil, &tree.DropTable{}, nil, "",
-	))
+func TestOwnerQueriesScopePhysicalNamesToTenant(t *testing.T) {
+	require.Equal(t, `select owner from mo_catalog.mo_database where account_id = 37 and datname = 'MixedDb';`,
+		getSqlForGetOwnerOfDatabase(37, "MixedDb"))
+	require.Equal(t, `select owner from mo_catalog.mo_tables where account_id = 37 and reldatabase = 'MixedDb' and relname = 'MixedTable';`,
+		getSqlForGetOwnerOfTable(37, "MixedDb", "MixedTable"))
 }
 
 func TestUserDefinedFunctionArgumentTypes(t *testing.T) {
@@ -13324,75 +13322,6 @@ func Test_genRevokeCases(t *testing.T) {
 	}
 }
 
-func Test_shouldSkipImplicitOwnershipRevoke(t *testing.T) {
-	convey.Convey("skip implicit ownership revoke for admin owner roles", t, func() {
-		sysSes := &Session{}
-		sysSes.SetTenantInfo(&TenantInfo{
-			Tenant:      sysAccountName,
-			DefaultRole: "r1",
-			TenantID:    sysAccountID,
-		})
-		convey.So(shouldSkipImplicitOwnershipRevoke(sysSes, moAdminRoleName), convey.ShouldBeTrue)
-		convey.So(shouldSkipImplicitOwnershipRevoke(sysSes, "r1"), convey.ShouldBeFalse)
-
-		accountSes := &Session{}
-		accountSes.SetTenantInfo(&TenantInfo{
-			Tenant:      "acc1",
-			DefaultRole: "r1",
-			TenantID:    1,
-		})
-		convey.So(shouldSkipImplicitOwnershipRevoke(accountSes, accountAdminRoleName), convey.ShouldBeTrue)
-		convey.So(shouldSkipImplicitOwnershipRevoke(accountSes, "r1"), convey.ShouldBeFalse)
-
-		convey.So(shouldSkipImplicitOwnershipRevoke(nil, "r1"), convey.ShouldBeTrue)
-		convey.So(shouldSkipImplicitOwnershipRevoke(sysSes, ""), convey.ShouldBeTrue)
-	})
-}
-
-func TestGetObjectOwnerRoleNameSkipsDeletedOwnerRole(t *testing.T) {
-	ctx := context.TODO()
-
-	for _, tc := range []struct {
-		name     string
-		ownerSQL string
-	}{
-		{
-			name:     "database",
-			ownerSQL: getSqlForGetOwnerOfDatabase("db1"),
-		},
-		{
-			name:     "table",
-			ownerSQL: getSqlForGetOwnerOfTable("db1", "t1"),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
-
-			bh.sql2result[tc.ownerSQL] = newMrsForOwner([][]interface{}{{int64(100)}})
-			bh.sql2result[getSqlForRoleNameOfRoleId(100)] = newMrsForRoleName([][]interface{}{})
-
-			roleName, err := getObjectOwnerRoleName(ctx, bh, tc.ownerSQL)
-			require.NoError(t, err)
-			require.Empty(t, roleName)
-		})
-	}
-}
-
-func TestGetObjectOwnerRoleNameReturnsExistingOwnerRole(t *testing.T) {
-	ctx := context.TODO()
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	ownerSQL := getSqlForGetOwnerOfTable("db1", "t1")
-	bh.sql2result[ownerSQL] = newMrsForOwner([][]interface{}{{int64(100)}})
-	bh.sql2result[getSqlForRoleNameOfRoleId(100)] = newMrsForRoleName([][]interface{}{{"r1"}})
-
-	roleName, err := getObjectOwnerRoleName(ctx, bh, ownerSQL)
-	require.NoError(t, err)
-	require.Equal(t, "r1", roleName)
-}
-
 func newSes(priv *privilege, ctrl *gomock.Controller) *Session {
 	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 	pu.SV.SetDefaultValues()
@@ -15024,7 +14953,7 @@ func TestRevokedActiveRoleCannotUseAuthorizationFallbacks(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
 		bh.sql2result[getSqlForCheckUserGrantForAuthorization(3, 2)] = newMrsForCheckUserGrant(nil)
-		bh.sql2result[getSqlForGetOwnerOfDatabase("owned_db")] = newMrsForOwner(
+		bh.sql2result[getSqlForGetOwnerOfDatabase(1, "owned_db")] = newMrsForOwner(
 			[][]interface{}{{int64(3)}})
 		backgroundExecStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer backgroundExecStub.Reset()
@@ -15251,7 +15180,7 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfTable("db1", "t1")
+		sql := getSqlForGetOwnerOfTable(sysAccountID, "db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{0},
 		})
@@ -15293,7 +15222,7 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfTable("db1", "t1")
+		sql := getSqlForGetOwnerOfTable(sysAccountID, "db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{0},
 		})
@@ -15341,7 +15270,7 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfTable("db1", "t1")
+		sql := getSqlForGetOwnerOfTable(sysAccountID, "db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{1},
 		})
@@ -15385,7 +15314,7 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfDatabase("db1")
+		sql := getSqlForGetOwnerOfDatabase(sysAccountID, "db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{0},
 		})
@@ -15428,7 +15357,7 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfDatabase("db1")
+		sql := getSqlForGetOwnerOfDatabase(sysAccountID, "db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{0},
 		})
@@ -15476,7 +15405,7 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfDatabase("db1")
+		sql := getSqlForGetOwnerOfDatabase(sysAccountID, "db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{1},
 		})

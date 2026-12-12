@@ -834,7 +834,7 @@ func requiresPessimisticObjectLifecycleTxn(
 		// Ordinary DROP TABLE can resolve to a session temporary alias only after
 		// parsing. Classify every target before admission so temp-only statements
 		// do not inherit the persistent catalog protocol.
-		return len(capturePersistentDropTableTargets(ses, st, defaultDatabase)) > 0
+		return dropsPersistentTable(ses, st, defaultDatabase)
 	case *tree.CreateView:
 		return st.Replace
 	default:
