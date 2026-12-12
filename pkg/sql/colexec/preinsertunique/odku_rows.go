@@ -41,6 +41,23 @@ type odkuActionRows struct {
 
 const odkuDeadAreaSlack = 64 << 10
 
+func (preInsertUnique *PreInsertUnique) newODKUBatchLike(proc *process.Process, template *batch.Batch) (*batch.Batch, error) {
+	b := batch.NewWithSize(len(template.Vecs))
+	for i, v := range template.Vecs {
+		if v == nil {
+			b.Clean(proc.Mp())
+			return nil, moerr.NewInternalError(proc.Ctx, "nil ODKU action vector")
+		}
+		var e error
+		b.Vecs[i], e = vector.NewOffHeapVecWithTypeAndAllocation(*v.GetType(), preInsertUnique.retainedAllocation)
+		if e != nil {
+			b.Clean(proc.Mp())
+			return nil, e
+		}
+	}
+	return b, nil
+}
+
 // initODKUActionRows initializes an empty action state using the actual typed
 // expression results. The origin layout contains the writer's old physical
 // identities and a canonical RowID at originRowIDColumn. The
@@ -77,23 +94,7 @@ func (preInsertUnique *PreInsertUnique) initODKUActionRows(proc *process.Process
 			rows.mutable = append(rows.mutable, col)
 		}
 	}
-	newBatch := func(template *batch.Batch) (*batch.Batch, error) {
-		b := batch.NewWithSize(len(template.Vecs))
-		for i, v := range template.Vecs {
-			if v == nil {
-				b.Clean(proc.Mp())
-				return nil, moerr.NewInternalError(proc.Ctx, "nil ODKU action vector")
-			}
-			var e error
-			b.Vecs[i], e = vector.NewOffHeapVecWithTypeAndAllocation(*v.GetType(), preInsertUnique.retainedAllocation)
-			if e != nil {
-				b.Clean(proc.Mp())
-				return nil, e
-			}
-		}
-		return b, nil
-	}
-	if rows.images, err = newBatch(image); err != nil {
+	if rows.images, err = preInsertUnique.newODKUBatchLike(proc, image); err != nil {
 		return err
 	}
 	if preInsertUnique.ctr.actions == nil || !preInsertUnique.ctr.actions.staticKeys {
@@ -101,11 +102,11 @@ func (preInsertUnique *PreInsertUnique) initODKUActionRows(proc *process.Process
 		for i := range rows.keyColumns {
 			rows.keyColumns[i] = int32(i)
 		}
-		if rows.keys, err = newBatch(keys); err != nil {
+		if rows.keys, err = preInsertUnique.newODKUBatchLike(proc, keys); err != nil {
 			return err
 		}
 	}
-	if rows.origins, err = newBatch(origins); err != nil {
+	if rows.origins, err = preInsertUnique.newODKUBatchLike(proc, origins); err != nil {
 		return err
 	}
 	// INSERT-only statements do not need an original-identity map. Keep its
@@ -306,12 +307,69 @@ func (rows *odkuActionRows) hasOrigin(row int) bool {
 	return row < rows.origins.RowCount() && !rows.origins.Vecs[rows.originRowIDColumn].IsNull(uint64(row))
 }
 
+// Runs borrow the source vectors. A single row needs no range or payload scan.
+func appendODKURange(proc *process.Process, dst, src *vector.Vector, start, count int) error {
+	if count == 1 {
+		return dst.UnionOne(src, int64(start), proc.Mp())
+	}
+	return dst.UnionBatch(src, int64(start), count, nil, proc.Mp())
+}
+
+// Append the projected images in owner order. Until the first original is
+// retained, all old images are implicitly NULL.
+func (preInsertUnique *PreInsertUnique) appendODKURun(proc *process.Process, start, count int, originals bool) error {
+	if count == 0 {
+		return nil
+	}
+	a, rows := preInsertUnique.ctr.actions, preInsertUnique.ctr.actionRows
+	owner := rows.images.RowCount()
+	for i, dst := range rows.images.Vecs {
+		if err := context.Cause(proc.Ctx); err != nil {
+			return err
+		}
+		if err := appendODKURange(proc, dst, a.proposed.Vecs[i], start, count); err != nil {
+			return err
+		}
+	}
+	if originals {
+		if prefix := owner - rows.origins.RowCount(); prefix > 0 {
+			if err := rows.appendNullOrigins(proc, a.nullImage, prefix); err != nil {
+				return err
+			}
+		}
+		for i, col := range preInsertUnique.PreInsertCtx.OdkuActions.OldColumns {
+			if err := context.Cause(proc.Ctx); err != nil {
+				return err
+			}
+			if err := appendODKURange(proc, rows.origins.Vecs[i], a.source.Vecs[col.GetCol().ColPos], start, count); err != nil {
+				return err
+			}
+		}
+		if err := preInsertUnique.markODKUWrites(proc, owner, count); err != nil {
+			return err
+		}
+		rows.origins.AddRowCount(count)
+	} else if rows.origins.RowCount() != 0 {
+		if err := rows.appendNullOrigins(proc, a.nullImage, count); err != nil {
+			return err
+		}
+	}
+	rows.images.AddRowCount(count)
+	return nil
+}
+
 func (rows *odkuActionRows) appendNullOrigins(proc *process.Process, nullImage *batch.Batch, count int) error {
 	for i, dst := range rows.origins.Vecs {
 		if err := context.Cause(proc.Ctx); err != nil {
 			return err
 		}
-		if err := dst.UnionMulti(nullImage.Vecs[i], 0, count, proc.Mp()); err != nil {
+		var err error
+		if count == 1 {
+			err = dst.UnionNull(proc.Mp())
+		} else {
+			err = dst.UnionMulti(nullImage.Vecs[i], 0, count, proc.Mp())
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -410,6 +468,29 @@ func (rows *odkuActionRows) copyInto(proc *process.Process, dst, src *batch.Batc
 	if inserting {
 		dst.AddRowCount(1)
 	}
+	return nil
+}
+
+// moveOutput transfers both images to the writer without charging a second
+// copy. The two batches share the same allocation account and column types.
+// Detach each vector so that Reset always has exactly one owner.
+func (rows *odkuActionRows) moveOutput(proc *process.Process, out *batch.Batch) error {
+	count := rows.images.RowCount()
+	if rows.origins.RowCount() == 0 {
+		for _, v := range rows.origins.Vecs {
+			if err := vector.SetConstNull(v, count, proc.Mp()); err != nil {
+				return err
+			}
+		}
+	}
+	if err := context.Cause(proc.Ctx); err != nil {
+		return err
+	}
+	out.Vecs = append(rows.images.Vecs, rows.origins.Vecs...)
+	rows.images.Vecs, rows.origins.Vecs = nil, nil
+	rows.images.SetRowCount(0)
+	rows.origins.SetRowCount(0)
+	out.SetRowCount(count)
 	return nil
 }
 
