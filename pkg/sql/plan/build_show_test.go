@@ -231,7 +231,12 @@ func TestShowKeysUsesMySQLIndexOrder(t *testing.T) {
 }
 
 func TestShowEventsResultColumns(t *testing.T) {
-	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	ddl, err := buildSingleStmt(mock, t, sysview.InformationSchemaEventsDDL)
+	require.NoError(t, err)
+	mock.ctxt.tables["events"] = ddl.GetDdl().GetCreateTable().GetTableDef()
+	mock.ctxt.objects["events"] = &ObjectRef{SchemaName: "information_schema", ObjName: "events"}
+	ctx := mock.CurrentContext()
 	want := []string{
 		"Db", "Name", "Definer", "Time zone", "Type", "Execute at", "Interval value",
 		"Interval field", "Starts", "Ends", "Status", "Originator",

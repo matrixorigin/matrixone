@@ -1041,13 +1041,13 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) 
 	case tree.ShowTriggers:
 		return buildShowTriggers(stmt, ctx)
 	case tree.ShowEvents:
-		// The event scheduler is unsupported, but clients still expect the result schema.
-		sql = "select " +
-			"'' as `Db`, '' as `Name`, '' as `Definer`, '' as `Time zone`, '' as `Type`, " +
-			"cast(null as datetime) as `Execute at`, '' as `Interval value`, '' as `Interval field`, " +
-			"cast(null as datetime) as `Starts`, cast(null as datetime) as `Ends`, " +
-			"'' as `Status`, cast(0 as unsigned) as `Originator`, " +
-			"'' as `character_set_client`, '' as `collation_connection`, '' as `Database Collation` where 0"
+		// Reuse the catalog types even while the event scheduler is unsupported.
+		sql = "select EVENT_SCHEMA as `Db`, EVENT_NAME as `Name`, `DEFINER` as `Definer`, " +
+			"TIME_ZONE as `Time zone`, EVENT_TYPE as `Type`, EXECUTE_AT as `Execute at`, " +
+			"INTERVAL_VALUE as `Interval value`, INTERVAL_FIELD as `Interval field`, " +
+			"STARTS as `Starts`, ENDS as `Ends`, STATUS as `Status`, ORIGINATOR as `Originator`, " +
+			"CHARACTER_SET_CLIENT as `character_set_client`, COLLATION_CONNECTION as `collation_connection`, " +
+			"DATABASE_COLLATION as `Database Collation` from information_schema.events where 0"
 	default:
 		sql = "select 1 where 0"
 	}
