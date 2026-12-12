@@ -15,6 +15,8 @@
 package incrservice
 
 import (
+	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -49,4 +51,25 @@ func TestAlterCopyOffset(t *testing.T) {
 			require.Zero(t, table.lifecycle.users)
 		})
 	}
+}
+
+func TestAlterCopyOffsetTerminal(t *testing.T) {
+	const last = uint64(math.MaxUint64)
+	cc := &columnCache{col: AutoColumn{Step: 1}, committed: true,
+		terminal: true, terminalValue: last,
+		ranges: &ranges{step: 1, values: []uint64{last - 1, last}}}
+	require.Equal(t, last-2, cc.alterCopyOffset(last))
+	// A stale catalog bound cannot prove ownership.
+	require.Equal(t, last-1, cc.alterCopyOffset(last-1))
+	issue := func(want uint64) {
+		t.Helper()
+		var issued uint64
+		require.NoError(t, cc.applyAutoValues(context.Background(), 1, 1, nil,
+			func(int) bool { return false }, func(_ int, v uint64) error { issued = v; return nil }, nil))
+		require.Equal(t, want, issued)
+	}
+	issue(last - 1)
+	require.Equal(t, last-1, cc.alterCopyOffset(last))
+	issue(last)
+	require.Equal(t, last, cc.alterCopyOffset(last))
 }
