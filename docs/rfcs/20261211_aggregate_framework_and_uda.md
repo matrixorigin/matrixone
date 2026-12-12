@@ -8,8 +8,8 @@
 
 # Summary
 
-`CREATE AGGREGATE` lets users define an aggregate from user-defined functions, as in
-PostgreSQL:
+`CREATE AGGREGATE` lets users define an aggregate from functions, as in
+PostgreSQL. The functions can be user-defined or builtin:
 
 ```sql
 CREATE [OR REPLACE] AGGREGATE name (input_type [, ...]) (
@@ -47,9 +47,18 @@ Decisions already taken:
 
 - COMBINEFUNC is mandatory. Without it an aggregate can neither spill nor run in two
   phases (partial, then merge).
-- STYPE may be several columns.
-- A function may return several values, declared `RETURNS (int, double)`. This is a
-  `CREATE FUNCTION` feature, not something private to aggregates.
+- STYPE may be several columns. With `STYPE = (t1, t2, t3)`, COMBINEFUNC is
+  `f(x1, x2, x3, y1, y2, y3) RETURNS (t1, t2, t3)`.
+- A function may return several values, declared `RETURNS (int, double)` or, with
+  optional names, `RETURNS (sum double, cnt bigint)`. This is a `CREATE FUNCTION`
+  feature, not something private to aggregates. Its purpose is the multi-column
+  state, and `f(x).1` or `f(x).sum` extracts one value, for testing and debugging.
+- SFUNC, COMBINEFUNC and FINALFUNC resolve to exactly the functions general SQL
+  exposes, UDFs or builtins, provided the types fit: `SFUNC = '+'` and
+  `SFUNC = 'GREATEST'` work, and `'PLUS'` does not. Strict functions follow
+  PostgreSQL's NULL rules.
+- DISTINCT is handled by the framework for every aggregate, as it is for builtins
+  today. The routine-level `EXECUTE` privilege covers aggregates.
 
 # Motivation
 
