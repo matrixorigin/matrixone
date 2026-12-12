@@ -1,0 +1,28 @@
+drop stage if exists correlated_stage_list;
+create stage correlated_stage_list url='file://$resources';
+select n.result, substring_index(f.file, '/', -1) as file_name
+from generate_series(1, 5) n cross apply stage_list(
+case n.result
+when 1 then 'stage://correlated_stage_list/load_data/jsonline_array.jl*'
+when 3 then 'stage://correlated_stage_list/json_table/input.json*'
+when 4 then 'stage://correlated_stage_list/load_data/jsonline_array.jl*'
+else CAST(NULL AS VARCHAR) end) f
+order by n.result, file_name;
+result    file_name
+1    jsonline_array.jl
+1    jsonline_array.jl.bz2
+1    jsonline_array.jl.gz
+3    input.json
+4    jsonline_array.jl
+4    jsonline_array.jl.bz2
+4    jsonline_array.jl.gz
+select n.result, count(*) as files from generate_series(1, 2) n
+cross apply stage_list('stage://correlated_stage_list/json_table/input.json*') f
+group by n.result order by n.result;
+result    files
+1    1
+2    1
+select count(*) as files from stage_list(NULL) f;
+files
+0
+drop stage correlated_stage_list;

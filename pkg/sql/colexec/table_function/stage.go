@@ -50,11 +50,14 @@ func (s *stagelistState) start(tf *TableFunction, proc *process.Process, nthRow 
 	)
 
 	v := tf.ctr.argVecs[0]
+	if v.IsNull(uint64(nthRow)) {
+		return nil
+	}
 	if v.GetType().Oid != types.T_varchar {
 		return moerr.NewInvalidInput(proc.Ctx, fmt.Sprintf("stage_list: filepath must be string, but got %s", v.GetType().String()))
 	}
 
-	filepath := v.UnsafeGetStringAt(0)
+	filepath := v.UnsafeGetStringAt(nthRow)
 
 	err = stageList(proc, tf, filepath, s.batch)
 	if err != nil {
