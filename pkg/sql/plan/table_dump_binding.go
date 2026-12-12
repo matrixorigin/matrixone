@@ -1450,8 +1450,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			}
 			proveReleasedRandomBytes := hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesReleased
 			proveReleasedPower := recoverPowerOwner && visit.hasPower
-			proveReleasedClock := recovery != nil && recovery.verifiedRelease && visit.hasNoArgClock &&
-				(item.kind == "default" || item.kind == "on_update")
+			hasClockBinding := visit.hasNoArgClock && (item.kind == "default" || item.kind == "on_update")
+			proveReleasedClock := hasClockBinding && recovery != nil && recovery.verifiedRelease
+			// The same no-argument clock SQL can bind at scale zero or six.
+			// A v1 fingerprint only records the SQL. New dumps must store
+			// the bound expression, and a v1 restore needs producer proof.
+			if hasClockBinding && !proveReleasedClock {
+				sensitive = true
+			}
 			var releasedModes tableDumpBindingMode
 			if proveReleasedClock {
 				verifiedClock = true
