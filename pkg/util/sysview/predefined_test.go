@@ -80,3 +80,8 @@ func TestInformationSchemaCharacterSetsData(t *testing.T) {
 	assert.GreaterOrEqual(t, ddlIndex, 0)
 	assert.Equal(t, ddlIndex+1, dataIndex)
 }
+
+func TestSysViewProcesslistConnectionID(t *testing.T) {
+	assert.NotContains(t, InformationSchemaProcesslistDDL, "conn_id AS ID")
+	assert.Equal(t, strings.Replace(InformationSchemaProcesslistDDL, "proxy_host from", "proxy_host, conn_id AS ID from", 1), InformationSchemaProcesslistWithIDDDL)
+}

@@ -47,6 +47,19 @@ func TestUnionKeepsBothVolatileOperands(t *testing.T) {
 	require.Equal(t, []plan.Node_NodeType{plan.Node_UNION}, operators)
 }
 
+func TestPrepareDoExpressionParameters(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "prepare p from 'do @answer := cast(? as signed), abs(?)'", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+
+	p, err := BuildPlan(NewEmptyCompilerContext(), stmt, false)
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.NotNil(t, prepared)
+	require.Len(t, prepared.GetParamTypes(), 2)
+	require.Empty(t, GetResultColumnsFromPlan(prepared.GetPlan()))
+}
+
 func TestNormalizePrepareParamRefsIsIdempotentAcrossVisitedAliases(t *testing.T) {
 	newParam := func(pos int32) *plan.Expr {
 		return &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: pos}}}

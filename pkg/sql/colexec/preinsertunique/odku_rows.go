@@ -361,12 +361,21 @@ func (preInsertUnique *PreInsertUnique) lookupODKUOrigin(proc *process.Process, 
 	return owner, found, nil
 }
 
+// Literal VARCHAR defaults can retain the executor's default width. Row
+// copies preserve the bytes while using the destination's declared width.
+func odkuImageTypeEqual(a, b types.Type) bool {
+	if a.Oid == types.T_varchar && b.Oid == types.T_varchar {
+		a.Width = b.Width
+	}
+	return odkuKeyTypeEqual(a, b)
+}
+
 func validateODKUActionRow(proc *process.Process, dst, src *batch.Batch, sourceRows int) error {
 	if src == nil || src.RowCount() != sourceRows || len(dst.Vecs) != len(src.Vecs) {
 		return moerr.NewInternalError(proc.Ctx, "invalid ODKU action image")
 	}
 	for i, v := range src.Vecs {
-		if v == nil || v.Length() != sourceRows || !odkuKeyTypeEqual(*dst.Vecs[i].GetType(), *v.GetType()) {
+		if v == nil || v.Length() != sourceRows || !odkuImageTypeEqual(*dst.Vecs[i].GetType(), *v.GetType()) {
 			return moerr.NewInternalError(proc.Ctx, "invalid ODKU action column")
 		}
 	}

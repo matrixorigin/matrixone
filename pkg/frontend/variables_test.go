@@ -15,11 +15,13 @@
 package frontend
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
 )
@@ -46,6 +48,37 @@ func TestLockWaitTimeoutDefaultIsBounded(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(got, convey.ShouldEqual, defaultLockWaitTimeoutSeconds)
 	})
+}
+
+func TestInnoDBLockWaitTimeoutAlias(t *testing.T) {
+	ctx := context.Background()
+	const native = "lock_wait_timeout"
+	const alias = "innodb_lock_wait_timeout"
+	var ses Session
+	def := gSysVarsDefs[native]
+	def.Name = alias
+	require.Equal(t, def, gSysVarsDefs[alias])
+	value, err := ses.GetSessionSysVar(alias)
+	require.NoError(t, err)
+	require.Equal(t, defaultLockWaitTimeoutSeconds, value)
+
+	ses.gSysVars = &SystemVariables{mp: map[string]interface{}{native: int64(7)}}
+	ses.sesSysVars = ses.gSysVars.Clone()
+	require.NoError(t, ses.SetSessionSysVar(ctx, "InnoDB_LOCK_WAIT_TIMEOUT", int64(1)))
+	value, err = ses.GetSessionSysVar(native)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), value)
+	value, err = ses.GetGlobalSysVar(alias)
+	require.NoError(t, err)
+	require.Equal(t, int64(7), value)
+
+	require.NoError(t, ses.SetSessionSysVar(ctx, native, int64(31536000)))
+	for _, invalid := range []interface{}{int64(0), int64(31536001), "bad", nil} {
+		require.Error(t, ses.SetSessionSysVar(ctx, alias, invalid))
+	}
+	value, err = ses.GetSessionSysVar(alias)
+	require.NoError(t, err)
+	require.Equal(t, int64(31536000), value)
 }
 
 func TestGroupConcatMaxLenDefault(t *testing.T) {

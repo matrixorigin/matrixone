@@ -988,6 +988,34 @@ func doSetVar(
 	}
 
 	for _, assign := range sv.Assignments {
+		if execCtx.replayingMigrationSet && !assign.SetNames {
+			if !assign.System || assign.Global {
+				continue
+			}
+			if !migrationReplayableSetValue(assign.Value) {
+				return moerr.GetOkExpectedNotSafeToStartTransfer()
+			}
+		}
+		if assign.SetNames {
+			var charset string
+			if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
+				value, err := ses.GetGlobalSysVar("character_set_client")
+				if err != nil {
+					return err
+				}
+				charset, _ = value.(string)
+			} else {
+				charset = assign.Value.String()
+			}
+			var collation string
+			if assign.Reserved != nil {
+				collation = assign.Reserved.String()
+			}
+			if err := ses.setNames(execCtx.reqCtx, charset, collation, assign.Reserved != nil); err != nil {
+				return err
+			}
+			continue
+		}
 		name := assign.Name
 		var value interface{}
 		userVarValueType = types.Type{}
@@ -999,26 +1027,15 @@ func doSetVar(
 			return err
 		}
 
-		if systemVar, ok := gSysVarsDefs[name]; ok {
-			if isDefault, ok := value.(bool); ok && isDefault {
-				value = systemVar.Default
+		if assign.System {
+			if systemVar, ok := gSysVarsDefs[name]; ok {
+				if isDefault, ok := value.(bool); ok && isDefault {
+					value = systemVar.Default
+				}
 			}
 		}
 
-		//TODO : fix SET NAMES after parser is ready
-		if name == "names" {
-			//replaced into three system variable:
-			//character_set_client, character_set_connection, and character_set_results
-			replacedBy := []string{
-				"character_set_client", "character_set_connection", "character_set_results",
-			}
-			for _, rb := range replacedBy {
-				err = setVarFunc(assign.System, assign.Global, rb, value, sql)
-				if err != nil {
-					return err
-				}
-			}
-		} else if name == "clear_privilege_cache" {
+		if name == "clear_privilege_cache" {
 			//if it is global variable, it does nothing.
 			if !assign.Global {
 				//if the value is 'on or off', just invalidate the privilege cache
@@ -1087,6 +1104,30 @@ func doSetVar(
 /*
 handle setvar
 */
+func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
+	prepared := preparedSetExpression(execCtx)
+	if !prepared && stmt.HasParameterMarkers {
+		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
+	}
+	for _, item := range stmt.Exprs {
+		var valueType types.Type
+		var resultType *types.Type
+		if item.Target != nil {
+			resultType = &valueType
+		}
+		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, item.Target == nil, resultType)
+		if err != nil {
+			return err
+		}
+		if item.Target != nil {
+			if err := ses.setUserDefinedVarWithType(item.Target.Name, value, execCtx.sqlOfStmt, valueType); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func handleSetVar(ses FeSession, execCtx *ExecCtx, sv *tree.SetVar, sql string) error {
 	err := doSetVar(
 		ses.(*Session), execCtx, sv, sql, preparedSetExpression(execCtx))
@@ -4654,6 +4695,9 @@ func executeStmt(ses *Session,
 	defer ses.ExitFPrint(FPExecStmt)
 	defer execCtx.closeShowMetadataAuthorizationView(ses)
 	ses.GetTxnCompileCtx().tcw = execCtx.cw
+	if _, textExecute := execCtx.stmt.(*tree.Execute); textExecute || execCtx.input.isBinaryProtExecute {
+		defer execCtx.proc.SetPrepareParams(nil)
+	}
 
 	var cmpBegin time.Time
 	var ret interface{}
@@ -5491,6 +5535,10 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 
 		return resp, nil
+	case COM_STATISTICS:
+		stats := ses.getRoutineManager().statisticsText(time.Now())
+		return NewResponse(StatisticsResponse, 0, 0, 0, 0, int(COM_STATISTICS), stats), nil
+
 	case COM_PING:
 		setRowCount(ses, ses.GetProc(), 0)
 		resp = NewGeneralOkResponse(COM_PING, ses.GetTxnHandler().GetServerStatus())

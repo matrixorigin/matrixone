@@ -141,6 +141,8 @@ type SessionInfo struct {
 	// SqlMode is captured on the initiating CN and used when a remote process has
 	// no session variable resolver.
 	SqlMode string
+	// BlockEncryptionMode carries the initiating session setting to remote CNs.
+	BlockEncryptionMode string
 	// CNLabels is the immutable compute-pool selector captured from the parent
 	// statement and carried to remote and nested execution.
 	CNLabels              map[string]string
@@ -629,7 +631,7 @@ func (proc *Process) SetFileService(fs fileservice.FileService) {
 }
 
 func (proc *Process) GetPrepareParamsAt(i int) ([]byte, error) {
-	if i < 0 || i >= proc.Base.prepareParams.Length() {
+	if i < 0 || proc.Base.prepareParams == nil || i >= proc.Base.prepareParams.Length() {
 		return nil, moerr.NewInternalErrorf(proc.Ctx, "get prepare params error, index %d not exists", i)
 	}
 	if proc.Base.prepareParams.IsNull(uint64(i)) {

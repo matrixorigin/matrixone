@@ -215,6 +215,10 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err != nil {
 			return
 		}
+	case *tree.Do:
+		if err = executeDo(ses, execCtx, st); err != nil {
+			return
+		}
 	case *tree.SetVar:
 		ses.EnterFPrint(FPSetVar)
 		defer ses.ExitFPrint(FPSetVar)

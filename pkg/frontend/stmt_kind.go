@@ -157,7 +157,31 @@ func NeedToBeCommittedInActiveTransaction(stmt tree.Statement) bool {
 	if stmt == nil {
 		return false
 	}
-	return IsCreateDropSequence(stmt) || IsAdministrativeStatement(stmt) || IsParameterModificationStatement(stmt) || isLockTableStatement(stmt)
+	if set, ok := stmt.(*tree.SetVar); ok {
+		return !setsLockWaitTimeoutWithoutAutocommit(set)
+	}
+	return IsCreateDropSequence(stmt) || IsAdministrativeStatement(stmt) || isLockTableStatement(stmt)
+}
+
+// A lock-wait timeout can be changed while a transaction is open. A
+// mixed SET that changes autocommit still follows the normal SET policy.
+func setsLockWaitTimeoutWithoutAutocommit(set *tree.SetVar) bool {
+	if set == nil {
+		return false
+	}
+	hasTimeout := false
+	for _, assignment := range set.Assignments {
+		if assignment == nil || !assignment.System {
+			continue
+		}
+		switch canonicalSystemVariableName(assignment.Name) {
+		case "autocommit":
+			return false
+		case "lock_wait_timeout":
+			hasTimeout = true
+		}
+	}
+	return hasTimeout
 }
 
 func isLockTableStatement(stmt tree.Statement) bool {
@@ -272,7 +296,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 		return preparedSQLCanBeExecutedInUncommittedTransaction(ctx, ses, prepareSQL)
 	case *tree.Execute:
 		preName := string(st.Name)
-		preStmt, err := ses.GetPrepareStmt(ctx, preName)
+		preStmt, err := getSQLExecutePreparedStmt(ctx, ses, preName)
 		if err != nil {
 			return false, err
 		}
@@ -293,7 +317,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 	case *tree.DropSequence: //Case1, Case3 above
 		//background transaction can execute the DROPxxx in one transaction
 		return ses.IsBackgroundSession() || !ses.GetTxnHandler().OptionBitsIsSet(OPTION_BEGIN), nil
-	case *tree.SetVar:
+	case *tree.SetVar, *tree.Do:
 		return true, nil
 	case *tree.CloneTable,
 		*tree.CloneDatabase,

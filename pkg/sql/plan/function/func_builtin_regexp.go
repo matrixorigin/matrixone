@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
@@ -1018,9 +1020,14 @@ func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64
 }
 
 func (rs *regexpSet) regularReplace(pat string, str string, repl string, pos, occurrence int64) (r string, err error) {
-	// check position
-	if pos < 1 || pos > int64(len(str)) {
-		return "", moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, len(str))
+	// Convert the character position to a byte offset in the original input.
+	start := 0
+	for character := int64(1); character < pos && start < len(str); character++ {
+		_, width := utf8.DecodeRuneInString(str[start:])
+		start += width
+	}
+	if pos < 1 || start == len(str) {
+		return "", moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
 	// check occurrence
 	if occurrence < 0 {
@@ -1033,38 +1040,95 @@ func (rs *regexpSet) regularReplace(pat string, str string, repl string, pos, oc
 		return "", moerr.NewInvalidArgNoCtx("regexp_replace have invalid regexp pattern arg", pat)
 	}
 
-	//match result indexs
-	matchRes := reg.FindAllStringIndex(str, -1)
-	if matchRes == nil {
-		return str, nil
-	} //find the match position
-	index := 0
-	for int64(matchRes[index][0]) < pos-1 {
-		index++
-		if index == len(matchRes) {
+	expand := strings.ContainsAny(repl, "$\\")
+	if !expand && occurrence == 0 {
+		return reg.ReplaceAllLiteralStringFrom(str, repl, start), nil
+	}
+	limit := -1
+	if occurrence > 0 {
+		if occurrence-1 > int64(len(str)-start) {
 			return str, nil
 		}
+		limit = int(occurrence)
 	}
-	matchRes = matchRes[index:]
-	if int64(len(matchRes)) < occurrence {
+	matches := reg.FindAllStringSubmatchIndexFrom(str, start, limit)
+	if len(matches) == 0 || occurrence > int64(len(matches)) {
 		return str, nil
 	}
-	if occurrence == 0 {
-		return reg.ReplaceAllLiteralString(str, repl), nil
-	} else if occurrence == int64(len(matchRes)) {
-		// the string won't be replaced
-		notRepl := str[:matchRes[occurrence-1][0]]
-		// the string will be replaced
-		replace := str[matchRes[occurrence-1][0]:]
-		return notRepl + reg.ReplaceAllLiteralString(replace, repl), nil
-	} else {
-		// the string won't be replaced
-		notRepl := str[:matchRes[occurrence-1][0]]
-		// the string will be replaced
-		replace := str[matchRes[occurrence-1][0]:matchRes[occurrence][0]]
-		left := str[matchRes[occurrence][0]:]
-		return notRepl + reg.ReplaceAllLiteralString(replace, repl) + left, nil
+	if occurrence > 0 {
+		matches = matches[occurrence-1 : occurrence]
 	}
+	if expand {
+		repl, err = regexpReplacementTemplate(repl, reg)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	var result []byte
+	end := 0
+	for _, match := range matches {
+		result = append(result, str[end:match[0]]...)
+		if expand {
+			result = reg.ExpandString(result, repl, str, match)
+		} else {
+			result = append(result, repl...)
+		}
+		end = match[1]
+	}
+	return string(append(result, str[end:]...)), nil
+}
+
+// regexpReplacementTemplate translates ICU replacement references into the
+// braced numeric references accepted by Go's regexp expander.
+func regexpReplacementTemplate(replacement string, reg *regexp.Regexp) (string, error) {
+	var template strings.Builder
+	maxGroup := reg.NumSubexp()
+	for i := 0; i < len(replacement); {
+		switch replacement[i] {
+		case '\\':
+			i++
+			if i < len(replacement) {
+				if replacement[i] == '$' {
+					template.WriteByte('$')
+				}
+				template.WriteByte(replacement[i])
+				i++
+			}
+		case '$':
+			i++
+			group := -1
+			if i < len(replacement) && replacement[i] == '{' {
+				end := strings.IndexByte(replacement[i+1:], '}')
+				if end >= 0 {
+					group = reg.SubexpIndex(replacement[i+1 : i+1+end])
+					i += end + 2
+				}
+			} else if i < len(replacement) && replacement[i] >= '0' && replacement[i] <= '9' {
+				group = int(replacement[i] - '0')
+				i++
+				// ICU consumes another digit only if it can name a group.
+				for i < len(replacement) && replacement[i] >= '0' && replacement[i] <= '9' {
+					digit := int(replacement[i] - '0')
+					if digit > maxGroup || group > (maxGroup-digit)/10 {
+						break
+					}
+					group = group*10 + digit
+					i++
+				}
+			}
+			if group < 0 || group > maxGroup {
+				return "", moerr.NewInvalidInputNoCtx("regexp_replace: invalid replacement template")
+			}
+			template.WriteString("${")
+			template.WriteString(strconv.Itoa(group))
+			template.WriteByte('}')
+		default:
+			template.WriteByte(replacement[i])
+			i++
+		}
+	}
+	return template.String(), nil
 }
 
 // regularInstr return an index indicating the starting or ending position of the match.

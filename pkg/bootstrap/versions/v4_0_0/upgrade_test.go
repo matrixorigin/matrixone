@@ -31,7 +31,6 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
-	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
 func mockTenantUpgrade(t *testing.T) {
@@ -191,8 +190,9 @@ func Test_upg_columns_view_check_match(t *testing.T) {
 }
 
 func Test_upg_statistics_view_check_match(t *testing.T) {
+	require.Equal(t, versions.HistoricalStatisticsDDL, upg_information_schema_statistics.UpgSql)
 	stubs := gostub.Stub(&versions.CheckViewDefinition, func(txn executor.TxnExecutor, accountId uint32, schema string, viewName string) (bool, string, error) {
-		return true, sysview.InformationSchemaStatisticsDDL, nil
+		return true, versions.HistoricalStatisticsDDL, nil
 	})
 	defer stubs.Reset()
 	ok, err := upg_information_schema_statistics.CheckFunc(nil, 0)

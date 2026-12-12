@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	motestutil "github.com/matrixorigin/matrixone/pkg/testutil"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -157,6 +158,25 @@ func (panicWorkStateCluster) GetCNServiceWithoutWorkingState(
 	func(metadata.CNService) bool,
 ) {
 	panic("local execution should not read current CN work state")
+}
+
+func TestScheduleSessionAESStaysOnCoordinator(t *testing.T) {
+	for _, functionID := range []int64{function.AES_ENCRYPT, function.AES_DECRYPT} {
+		c := NewMockCompile(t)
+		c.addr, c.ncpu = "coordinator:6001", 6
+		c.proc.Base.SessionInfo.BlockEncryptionMode = "aes-128-cbc"
+		e := &schedulerTestEngine{nodes: engine.Nodes{{Addr: "ecb-only:6001", Mcpu: 6}}}
+		c.e = e
+		query := &plan.Query{Nodes: []*plan.Node{{ProjectList: []*plan.Expr{makeBuiltinExpr(functionID)}}}}
+		baseType := plan2.GetExecType(query, false, false)
+		require.Equal(t, plan2.ExecTypeAP_MULTICN, baseType)
+		c.execType = queryExecutionType(baseType, query)
+		workers, err := c.scheduleQueryWorkers()
+		require.NoError(t, err)
+		require.Equal(t, engine.Nodes{{Addr: c.addr, Mcpu: c.ncpu}}, workers)
+		require.Zero(t, e.calls)
+		require.True(t, nodeHasCoordinatorOnlyFunction(query.Nodes[0]))
+	}
 }
 
 func TestScheduleQueryWorkersKeepsLocalExecTypesLocal(t *testing.T) {

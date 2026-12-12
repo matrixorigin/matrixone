@@ -419,13 +419,18 @@ func (ses *Session) setUserDefinedVarWithType(
 
 // GetUserDefinedVar gets value of the user defined variable
 func (ses *Session) GetUserDefinedVar(name string) (*UserDefinedVar, error) {
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	val, ok := ses.userDefinedVars[sqlcompat.ToLower(name)]
-	if !ok {
+	val, _ := ses.lookupUserDefinedVar(name)
+	if val == nil {
 		return nil, moerr.NewInternalErrorNoCtxf(errorUserVariableDoesNotExist(), name)
 	}
 	return val, nil
+}
+
+// A missing variable has no stored type or value until it is assigned.
+func (ses *Session) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	return ses.userDefinedVars[sqlcompat.ToLower(name)], nil
 }
 
 // AddTempTable adds the temporary table to the session
@@ -1558,6 +1563,15 @@ func (ses *Session) GetPrepareStmt(ctx context.Context, name string) (*PrepareSt
 	return nil, moerr.NewInvalidStatef(ctx, "prepared statement '%s' does not exist", name)
 }
 
+// SQL EXECUTE has a wire-level diagnostic distinct from the internal lookup.
+func getSQLExecutePreparedStmt(ctx context.Context, ses FeSession, name string) (*PrepareStmt, error) {
+	stmt, err := ses.GetPrepareStmt(ctx, name)
+	if moerr.IsMoErrCode(err, moerr.ErrInvalidState) {
+		return nil, moerr.NewUnknownStmtHandler(ctx, sqlcompat.ToLower(name), "EXECUTE")
+	}
+	return stmt, err
+}
+
 func (ses *Session) GetPrepareStmts() []*PrepareStmt {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
@@ -2511,6 +2525,11 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
+	}
+	// Restore final values after the SET journal and before preparing statements
+	// that may bind user-variable type metadata.
+	if err := restoreMigrationUserVars(ses, req.UserDefinedVars); err != nil {
+		return err
 	}
 	return replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts)
 }

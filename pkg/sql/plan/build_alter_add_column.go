@@ -18,8 +18,10 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
+	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -442,63 +444,134 @@ func checkVisibleColumnCnt(ctx context.Context, tblInfo *TableDef, addCount, dro
 	return moerr.NewErrCantRemoveAllFields(ctx)
 }
 
+// dropIndexColumnPart removes the key and its associated direction and
+// prefix metadata. The implicit primary-key alias has no direction.
+func dropIndexColumnPart(index *IndexDef, colName string) error {
+	isDropped := func(part string) bool {
+		return catalog.ResolveAlias(part) == colName
+	}
+	if !slices.ContainsFunc(index.Parts, isDropped) {
+		return nil
+	}
+
+	algoParams := []byte(index.IndexAlgoParams)
+	orderValue, orderErr := sonic.Get(algoParams, catalog.IndexAlgoParamKeyPartOrder)
+	_, legacyPrefixErr := sonic.Get(algoParams, catalog.IndexAlgoParamPrefixLengths)
+	_, prefixErr := sonic.Get(algoParams, catalog.IndexAlgoParamPrefixLengthsV2)
+	if orderErr == nil || legacyPrefixErr == nil || prefixErr == nil {
+		params, err := catalog.IndexParamsStringToMap(index.IndexAlgoParams)
+		if err != nil {
+			return err
+		}
+		if orderErr == nil {
+			order, err := orderValue.StrictString()
+			if err != nil {
+				return err
+			}
+			surviving := make([]byte, 0, len(order))
+			ordinal := 0
+			for _, part := range index.Parts {
+				if catalog.IsAlias(part) {
+					continue
+				}
+				if !isDropped(part) {
+					direction := byte('A')
+					if ordinal < len(order) {
+						direction = order[ordinal]
+					}
+					surviving = append(surviving, direction)
+				}
+				ordinal++
+			}
+			if len(surviving) == 0 {
+				delete(params, catalog.IndexAlgoParamKeyPartOrder)
+			} else {
+				params[catalog.IndexAlgoParamKeyPartOrder] = string(surviving)
+			}
+		}
+		if legacyPrefixErr == nil || prefixErr == nil {
+			prefixes, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
+			if err != nil {
+				return err
+			}
+			for name := range prefixes {
+				if sqlcompat.EqualFold(name, colName) {
+					delete(prefixes, name)
+				}
+			}
+			if err := catalog.SetIndexPrefixLengthsInParamMap(params, prefixes); err != nil {
+				return err
+			}
+		}
+		sessionVars, err := catalog.IndexParamsSessionVars(index.IndexAlgoParams)
+		if err != nil {
+			return err
+		}
+		if len(params) == 0 && len(sessionVars) == 0 {
+			index.IndexAlgoParams = ""
+		} else {
+			index.IndexAlgoParams, err = catalog.IndexParamsMapToJsonStringWithSessionVars(params, sessionVars)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	index.Parts = RemoveIf(index.Parts, isDropped)
+	return nil
+}
+
 func handleDropColumnWithIndex(ctx context.Context, colName string, tbInfo *TableDef) error {
 	for i := 0; i < len(tbInfo.Indexes); i++ {
-		indexInfo := tbInfo.Indexes[i]
-		indexInfo.Parts = RemoveIf[string](indexInfo.Parts, func(t string) bool {
-			return catalog.ResolveAlias(t) == colName
-		})
+		index := tbInfo.Indexes[i]
+		if err := dropIndexColumnPart(index, colName); err != nil {
+			return err
+		}
 
-		if indexInfo.Unique {
-			// handle unique index
-			if len(indexInfo.Parts) == 0 {
-				tbInfo.Indexes = append(tbInfo.Indexes[:i], tbInfo.Indexes[i+1:]...)
-			}
-		} else if !indexInfo.Unique {
-			// handle secondary index
-			algo := catalog.ToLower(indexInfo.IndexAlgo)
+		dropIndex := len(index.Parts) == 0
+		if !index.Unique {
+			algo := catalog.ToLower(index.IndexAlgo)
 			switch algo {
 			case catalog.MoIndexDefaultAlgo.ToString(), catalog.MoIndexBTreeAlgo.ToString(), catalog.MoIndexRTreeAlgo.ToString():
-				// regular secondary index
-				if len(indexInfo.Parts) == 1 &&
-					(catalog.IsAlias(indexInfo.Parts[0]) ||
-						indexInfo.Parts[0] == catalog.FakePrimaryKeyColName ||
-						indexInfo.Parts[0] == catalog.CPrimaryKeyColName) {
-					// Handles deleting the secondary index when there is no more user defined secondary keys.
-
-					//NOTE: if the last SK column is an __mo_alias or __mo_fake or __mo_cp, then the index will be deleted.
-					// There is no way that user can add __mo_alias or __mo_fake or __mo_cp as the SK column.
-					tbInfo.Indexes = append(tbInfo.Indexes[:i], tbInfo.Indexes[i+1:]...)
-				} else if len(indexInfo.Parts) == 0 {
-					tbInfo.Indexes = append(tbInfo.Indexes[:i], tbInfo.Indexes[i+1:]...)
+				// Remove regular secondary indexes left with only an implicit key.
+				if len(index.Parts) == 1 {
+					part := index.Parts[0]
+					dropIndex = catalog.IsAlias(part) || part == catalog.FakePrimaryKeyColName || part == catalog.CPrimaryKeyColName
 				}
 			case catalog.MOIndexMasterAlgo.ToString():
-				if len(indexInfo.Parts) == 0 {
-					// TODO: verify this
-					tbInfo.Indexes = append(tbInfo.Indexes[:i], tbInfo.Indexes[i+1:]...)
-				}
 			default:
-				// Plugin-registered indexes may span multiple hidden IndexDefs;
-				// remove all entries sharing the logical index name when the key
-				// columns are gone or plugin-owned metadata depends on this column.
-				if p, ok := indexplugin.Get(algo); ok {
-					dropIndex := len(indexInfo.Parts) == 0
-					if alterHooks, ok := p.Plan().(planplugin.AlterColumnHooks); ok {
-						affected, err := alterHooks.HandleAlterDropColumn(tbInfo, indexInfo, colName)
-						if err != nil {
-							return err
-						}
-						dropIndex = dropIndex || affected
-					}
-					if !dropIndex {
-						continue
-					}
-					tbInfo.Indexes = RemoveIf[*IndexDef](tbInfo.Indexes, func(def *IndexDef) bool {
-						return def.IndexName == indexInfo.IndexName
-					})
-					i--
+				// Plugin-registered indexes may span multiple hidden IndexDefs.
+				p, ok := indexplugin.Get(algo)
+				if !ok {
+					continue
 				}
+				if hooks, ok := p.Plan().(planplugin.AlterColumnHooks); ok {
+					affected, err := hooks.HandleAlterDropColumn(tbInfo, index, colName)
+					if err != nil {
+						return err
+					}
+					dropIndex = dropIndex || affected
+				}
+				if dropIndex {
+					// Some members of this logical index may already have been visited.
+					remaining := tbInfo.Indexes[:0]
+					next := 0
+					for j, def := range tbInfo.Indexes {
+						if def.IndexName != index.IndexName {
+							remaining = append(remaining, def)
+							if j < i {
+								next++
+							}
+						}
+					}
+					tbInfo.Indexes = remaining
+					i = next - 1
+				}
+				continue
 			}
+		}
+		if dropIndex {
+			tbInfo.Indexes = slices.Delete(tbInfo.Indexes, i, i+1)
+			i--
 		}
 	}
 	return nil

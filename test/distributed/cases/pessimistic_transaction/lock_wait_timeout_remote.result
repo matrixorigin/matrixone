@@ -8,7 +8,10 @@ global_timeout    session_timeout
 120    120
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';
 begin;
-set session lock_wait_timeout = 1;
+set session innodb_lock_wait_timeout = 1;
+select @@session.lock_wait_timeout as native_timeout, @@session.innodb_lock_wait_timeout as innodb_timeout;
+native_timeout    innodb_timeout
+1    1
 use lock_wait_timeout_remote_db;
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';
 begin;
@@ -23,17 +26,16 @@ create table timeout_rollback(a int primary key, b varchar(64));
 insert into timeout_rollback values (1, 'original-1'), (2, 'original-2');
 set session lock_wait_timeout = 1;
 begin;
-update timeout_rollback set b = 'must-be-rolled-back' where a = 1;
+update timeout_rollback set b = 'keep-earlier-write' where a = 1;
 begin;
 update timeout_rollback set b = 'holder' where a = 2;
 update timeout_rollback set b = 'waiter' where a = 2;
 Lock wait timeout exceeded; try restarting transaction
-begin;
 commit;
 rollback;
 select * from timeout_rollback order by a;
 a    b
-1    original-1
+1    keep-earlier-write
 2    original-2
 set @@sql_mode = default;
 drop database lock_wait_timeout_remote_db;

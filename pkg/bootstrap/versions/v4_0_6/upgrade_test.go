@@ -31,7 +31,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 5)
+	require.Len(t, tenantUpgEntries, 7)
 	require.Len(t, clusterUpgEntries, 1)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
@@ -58,11 +58,24 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, versions.MODIFY_VIEW, columnCharset.UpgType)
 	require.Equal(t, sysview.InformationSchemaColumnsUTF8MB4DDL(), columnCharset.UpgSql)
 
+	statistics := tenantUpgEntries[5]
+	require.Equal(t, sysview.InformationDBConst, statistics.Schema)
+	require.Equal(t, "STATISTICS", statistics.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, statistics.UpgType)
+	require.Equal(t, sysview.InformationSchemaStatisticsDDL, statistics.UpgSql)
+
+	processlist := tenantUpgEntries[6]
+	require.Equal(t, sysview.InformationDBConst, processlist.Schema)
+	require.Equal(t, "PROCESSLIST", processlist.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, processlist.UpgType)
+	require.Equal(t, sysview.InformationSchemaProcesslistWithIDDDL, processlist.UpgSql)
+	require.NotContains(t, sysview.InformationSchemaProcesslistDDL, "conn_id AS ID")
+
 	meta := Handler.Metadata()
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(6), meta.VersionOffset)
+	require.Equal(t, uint32(7), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -89,6 +102,36 @@ func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
 
 	require.NoError(t, entry.Upgrade(txn, 42))
 	require.Equal(t, []string{entry.PreSql, entry.UpgSql}, ddl)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
+}
+
+func TestUpgradeStatisticsViewReplacesFrozenDefinitionOnce(t *testing.T) {
+	entry := upgradeStatisticsCollationView()
+	definition := versions.HistoricalStatisticsDDL
+	var ddl []string
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		switch {
+		case strings.Contains(sql, "tbl.relname = 'statistics'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{definition})
+			return res.GetResult(), nil
+		case sql == entry.PreSql:
+			ddl = append(ddl, sql)
+		case sql == entry.UpgSql:
+			ddl = append(ddl, sql)
+			definition = sql
+		default:
+			t.Fatalf("unexpected upgrade SQL %s", sql)
+		}
+		return executor.Result{}, nil
+	}, nil)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Equal(t, []string{entry.PreSql, sysview.InformationSchemaStatisticsDDL}, ddl)
+	require.Contains(t, definition, sysview.IndexCollationExpr+" AS `COLLATION`")
 
 	require.NoError(t, entry.Upgrade(txn, 42))
 	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")

@@ -38,3 +38,10 @@ func TestExtractToDateReturnTypePrecision(t *testing.T) {
 	require.Equal(t, types.T_date, tp)
 	require.Equal(t, 0, fsp)
 }
+
+func TestExtractToDateReturnTypeOrdinal(t *testing.T) {
+	tp, _ := ExtractToDateReturnType("%j")
+	require.Equal(t, types.T_date, tp)
+	tp, _ = ExtractToDateReturnType("%j %H")
+	require.Equal(t, types.T_datetime, tp)
+}

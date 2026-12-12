@@ -298,3 +298,6 @@ to_date(09:22:23.33, %H:%i:%s.%f)
 SELECT to_date('09:22', '%H:%i');
 to_date(09:22, %H:%i)
 09:22:00
+SELECT STR_TO_DATE('2024 366', '%Y %j') AS ordinal_date, STR_TO_DATE('366 2023', '%j %Y') AS rollover;
+ordinal_date    rollover
+2024-12-31    2024-01-01

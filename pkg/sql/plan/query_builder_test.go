@@ -745,6 +745,17 @@ func TestWrongCases(t *testing.T) {
 	}
 }
 
+func TestMissingBaseTableUsesNoSuchTableError(t *testing.T) {
+	testutil.NewProc(t)
+	_, err := runOneStmt(NewMockOptimizer(false), t, "select * from mo_odbc_missing_state")
+	var detail *moerr.Error
+	require.ErrorAs(t, err, &detail)
+	require.Equal(t, moerr.ErrNoSuchTable, detail.ErrorCode())
+	require.Equal(t, moerr.ER_NO_SUCH_TABLE, detail.MySQLCode())
+	require.Equal(t, "42S02", detail.SqlState())
+	require.EqualError(t, detail, `SQL parser error: table "mo_odbc_missing_state" does not exist`)
+}
+
 func TestDefaultBigStats(t *testing.T) {
 	stats := DefaultBigStats()
 	require.Greater(t, stats.BlockNum, int32(BlockThresholdForOneCN))

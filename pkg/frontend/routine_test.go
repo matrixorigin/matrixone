@@ -429,7 +429,7 @@ func TestMigrateConnectionFromRejectsClosedRoutineBeforeReadingSession(t *testin
 	t.Cleanup(routine.cancelRoutineFunc)
 	routine.mc.waitAndClose()
 
-	err := routine.migrateConnectionFromWithContext(context.Background(), &query.MigrateConnFromResponse{})
+	err := routine.migrateConnectionFromWithContext(context.Background(), &query.MigrateConnFromResponse{}, false)
 	require.Error(t, err)
 }
 

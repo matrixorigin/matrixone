@@ -99,3 +99,4 @@ SELECT DATE_ADD(to_date('9999-12-30 23:59:00','%Y-%m-%d %H:%i:%s'), INTERVAL 1 M
 SELECT to_date('09:22', '%H:%i');
 SELECT to_date('09:22:23.33', '%H:%i:%s.%f');
 SELECT to_date('09:22', '%H:%i');
+SELECT STR_TO_DATE('2024 366', '%Y %j') AS ordinal_date, STR_TO_DATE('366 2023', '%j %Y') AS rollover;

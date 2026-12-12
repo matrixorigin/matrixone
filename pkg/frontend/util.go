@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,6 +231,20 @@ func getExprValueWithPrepareMeta(
 		return v.ColName(), nil
 	}
 
+	return evalScalarExpression(e, ses, execCtx, preparedExpression, false, valueType, isBin...)
+}
+
+// evalScalarExpression uses SELECT semantics for scalar expressions, including
+// subquery privileges. The SET-only bare name handling stays with its caller.
+func evalScalarExpression(
+	e tree.Expr,
+	ses *Session,
+	execCtx *ExecCtx,
+	preparedExpression bool,
+	discard bool,
+	valueType *types.Type,
+	isBin ...*bool,
+) (interface{}, error) {
 	var err error
 
 	table := &tree.TableName{}
@@ -262,9 +277,13 @@ func getExprValueWithPrepareMeta(
 		return nil, err
 	}
 
-	//run the statement in the same session
-	ses.ClearResultBatches()
-	//!!!different ExecCtx
+	output := discardExpressionResult
+	if !discard {
+		ses.ClearResultBatches()
+		defer ses.ClearResultBatches()
+		output = batchFetcher
+	}
+
 	tempExecCtx := ExecCtx{
 		reqCtx: execCtx.reqCtx,
 		ses:    ses,
@@ -281,8 +300,8 @@ func getExprValueWithPrepareMeta(
 		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}()
 	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression)
-	if err != nil {
+		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, output)
+	if err != nil || discard {
 		return nil, err
 	}
 
@@ -461,17 +480,17 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_text, types.T_blob, types.T_datalink:
 		return vec.GetStringAt(0), nil
 	case types.T_array_float32:
-		return vector.GetArrayAt[float32](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[float32](vec, 0)), nil
 	case types.T_array_float64:
-		return vector.GetArrayAt[float64](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[float64](vec, 0)), nil
 	case types.T_array_bf16:
-		return vector.GetArrayAt[types.BF16](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[types.BF16](vec, 0)), nil
 	case types.T_array_float16:
-		return vector.GetArrayAt[types.Float16](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[types.Float16](vec, 0)), nil
 	case types.T_array_int8:
-		return vector.GetArrayAt[int8](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[int8](vec, 0)), nil
 	case types.T_array_uint8:
-		return vector.GetArrayAt[uint8](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[uint8](vec, 0)), nil
 	case types.T_decimal64:
 		val := vector.GetFixedAtNoTypeCheck[types.Decimal64](vec, 0)
 		return val.Format(vec.GetType().Scale), nil
@@ -1689,6 +1708,8 @@ func setMysqlColumnTypeInfo(ctx context.Context, typ types.Type, col *MysqlColum
 	return nil
 }
 
+const mysqlDecimalNotSpecified = 0x1f
+
 func setMysqlColumnTypeMetadata(col *MysqlColumn, typ types.Type) {
 	if typ.IsDecimal() {
 		// DECIMAL display length depends on scale and signedness, not just precision.
@@ -1698,6 +1719,12 @@ func setMysqlColumnTypeMetadata(col *MysqlColumn, typ types.Type) {
 		col.SetLength(uint32(types.MaxVarcharLen))
 	} else {
 		setColLength(col, typ.Width)
+	}
+	// Clients use MySQL's unspecified scale when decoding binary FLOAT and DOUBLE.
+	if (typ.Oid == types.T_float32 || typ.Oid == types.T_float64) &&
+		(typ.Scale < 0 || typ.Width == 0 && typ.Scale == 0) {
+		col.SetDecimal(mysqlDecimalNotSpecified)
+		return
 	}
 	// Text scale can carry a charset selector. The wire decimals field is
 	// reserved for numeric and temporal precision.
@@ -1719,7 +1746,6 @@ var errCodeRollbackWholeTxn = map[uint16]bool{
 	moerr.ErrDeadlockCheckBusy:        false,
 	moerr.ErrLockConflict:             false,
 	moerr.ErrRemoteLockWaitTimeout:    false,
-	moerr.ErrLockWaitTimeout:          false,
 	moerr.ErrTxnUnknown:               false,
 	moerr.ErrBackendClosed:            false,
 	moerr.ErrNoAvailableBackend:       false,
@@ -1731,8 +1757,8 @@ var errCodeRollbackWholeTxn = map[uint16]bool{
 // statement alone.
 //
 // The static errCodeRollbackWholeTxn set above is infrastructure -- deadlock,
-// lock timeout, a backend that went away -- failures after which the
-// transaction genuinely cannot continue, and it is only twelve of the ~240
+// owner-side lock timeout, a backend that went away -- failures after which the
+// transaction genuinely cannot continue, and it is only eleven of the ~240
 // error codes MO defines. Every other error, from a syntax error to a
 // constraint violation, rolls back the statement alone and leaves the
 // transaction open, which is MySQL's behaviour and MO's default. An
@@ -1804,8 +1830,6 @@ func newErrorRollbackWholeTxn(code uint16) error {
 		return moerr.NewLockConflictNoCtx()
 	case moerr.ErrRemoteLockWaitTimeout:
 		return moerr.NewRemoteLockWaitTimeoutNoCtx()
-	case moerr.ErrLockWaitTimeout:
-		return moerr.NewLockWaitTimeoutNoCtx()
 	case moerr.ErrTxnUnknown:
 		return moerr.NewTxnUnknown(context.Background(), "test")
 	case moerr.ErrBackendClosed:

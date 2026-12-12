@@ -120,6 +120,7 @@ func (proc *Process) BuildProcessInfo(
 			LockWaitTimeoutSet:    proc.Base.SessionInfo.LockWaitTimeoutSet,
 			MatrixoneNativeMode:   proc.Base.SessionInfo.MatrixOneNativeMode,
 			SqlMode:               ResolveSQLMode(proc),
+			BlockEncryptionMode:   ResolveBlockEncryptionMode(proc),
 			CnLabels:              maps.Clone(proc.Base.SessionInfo.CNLabels),
 			QuerySchedulingIntent: encodeQuerySchedulingIntent(proc.Base.SessionInfo.QuerySchedulingIntent),
 			CurrentRoleContext:    encodeCurrentRoleContext(proc.Base.SessionInfo.CurrentRoleContext),
@@ -353,6 +354,7 @@ func ConvertToProcessSessionInfo(
 		MatrixOneNativeMode:                 sei.MatrixoneNativeMode,
 		ExplicitZeroTemporalCastReturnsNull: sei.ExplicitZeroTemporalCastReturnsNull,
 		SqlMode:                             sei.SqlMode,
+		BlockEncryptionMode:                 sei.BlockEncryptionMode,
 		CNLabels:                            maps.Clone(sei.CnLabels),
 		QuerySchedulingIntent:               decodeQuerySchedulingIntent(sei.QuerySchedulingIntent),
 		CurrentRoleContext:                  decodeCurrentRoleContext(sei.CurrentRoleContext),
@@ -400,6 +402,22 @@ func decodeQuerySchedulingIntent(intent *pipeline.QuerySchedulingIntent) schedul
 			AlgorithmVersion: intent.AlgorithmVersion,
 		},
 	}
+}
+
+// ResolveBlockEncryptionMode reads the live setting locally and the snapshot
+// carried by the pipeline protocol on a remote CN.
+func ResolveBlockEncryptionMode(proc *Process) string {
+	if proc == nil {
+		return ""
+	}
+	if resolve := proc.GetResolveVariableFunc(); resolve != nil {
+		if value, err := resolve("block_encryption_mode", true, false); err == nil {
+			if mode, ok := value.(string); ok {
+				return mode
+			}
+		}
+	}
+	return proc.Base.SessionInfo.BlockEncryptionMode
 }
 
 // ResolveSQLMode returns the initiating session mode or its serialized value on a remote CN.

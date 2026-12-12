@@ -79,6 +79,8 @@ func sqlTaskInt64(v any) int64 {
 }
 
 %union {
+    doExpr tree.DoExpr
+    doExprs []tree.DoExpr
     statement tree.Statement
     statements []tree.Statement
 
@@ -638,6 +640,8 @@ func sqlTaskInt64(v any) int64 {
 %type <statement> prepare_stmt prepareable_stmt deallocate_stmt execute_stmt reset_stmt
 %type <statement> replace_stmt
 %type <statement> do_stmt perform_stmt
+%type <doExpr> do_expression
+%type <doExprs> do_expression_list
 %type <statement> declare_stmt
 %type <statement> values_stmt
 %type <statement> call_stmt
@@ -3011,21 +3015,21 @@ var_assignment:
 |   NAMES charset_name
     {
         $$ = &tree.VarAssignmentExpr{
-            Name: strings.ToLower($1),
+            Name: strings.ToLower($1), SetNames: true,
             Value: tree.NewNumVal($2, $2, false, tree.P_char),
         }
     }
 |   NAMES charset_name COLLATE DEFAULT
     {
         $$ = &tree.VarAssignmentExpr{
-            Name: strings.ToLower($1),
+            Name: strings.ToLower($1), SetNames: true,
             Value: tree.NewNumVal($2, $2, false, tree.P_char),
         }
     }
 |   NAMES charset_name COLLATE name_string
     {
         $$ = &tree.VarAssignmentExpr{
-            Name: strings.ToLower($1),
+            Name: strings.ToLower($1), SetNames: true,
             Value: tree.NewNumVal($2, $2, false, tree.P_char),
             Reserved: tree.NewNumVal($4, $4, false, tree.P_char),
         }
@@ -3033,7 +3037,7 @@ var_assignment:
 |   NAMES DEFAULT
     {
         $$ = &tree.VarAssignmentExpr{
-            Name: strings.ToLower($1),
+            Name: strings.ToLower($1), SetNames: true,
             Value: &tree.DefaultVal{},
         }
     }
@@ -3409,6 +3413,7 @@ prepareable_stmt:
 |   drop_stmt
 |   show_stmt
 |   update_stmt
+|   do_stmt
 |   perform_stmt
 |   select_stmt
     {
@@ -14773,11 +14778,29 @@ char_type:
 }
 
 do_stmt:
-    DO expression_list
+    DO do_expression_list
     {
-        $$ = &tree.Do {
-            Exprs: $2,
-        }
+        $$ = &tree.Do{Exprs: $2}
+    }
+
+do_expression_list:
+    do_expression
+    {
+        $$ = []tree.DoExpr{$1}
+    }
+|   do_expression_list ',' do_expression
+    {
+        $$ = append($1, $3)
+    }
+
+do_expression:
+    expression
+    {
+        $$ = tree.DoExpr{Expr: $1}
+    }
+|   user_variable ASSIGNMENT expression
+    {
+        $$ = tree.DoExpr{Target: $1, Expr: $3}
     }
 
 perform_stmt:

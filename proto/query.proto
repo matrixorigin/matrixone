@@ -109,6 +109,8 @@ enum CmdMethod {
   MongoDBClientRetire = 39;
   // Uses the wire number assigned on main.
   CountCachedObjectFiles = 47;
+  // Old destinations must reject this command before replaying session SQL.
+  MigrateConnToSnapshot = 49;
 }
 
 // QueryRequest is the common query request. It contains the query
@@ -559,6 +561,8 @@ message MigrateConnFromRequest {
   uint32 ConnID = 1;
   MigrateConnFromAction Action = 2;
   reserved 3;
+  // The proxy requires and forwards the evaluated user-variable snapshot.
+  bool UserDefinedVarsSupported = 4;
 }
 
 message MigrateConnFromResponse {
@@ -568,6 +572,8 @@ message MigrateConnFromResponse {
   repeated UserLevelLock UserLevelLocks = 4;
   bool UserLevelLockReleaseSupported = 5;
   MigrateConnRoleState RoleState = 6;
+  // Snapshot of the source CN's evaluated user-defined variable state.
+  bytes UserDefinedVars = 7;
 }
 
 message MigrateConnToRequest {
@@ -578,6 +584,7 @@ message MigrateConnToRequest {
   int64 LastAffectedRows = 5;
   repeated UserLevelLock UserLevelLocks = 6;
   MigrateConnRoleState RoleState = 7;
+  bytes UserDefinedVars = 8;
 }
 
 // Source authorization identity and table-name comparison mode. The

@@ -246,30 +246,30 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 // key and ordinal columns need not be part of the copied incoming image.
 func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process, b *batch.Batch) error {
 	c := preInsertUnique.PreInsertCtx.OdkuActions
-	validate := func(e *plan.Expr) error {
+	validate := func(e *plan.Expr, equal func(types.Type, types.Type) bool) error {
 		p := e.GetCol().ColPos
 		if p < 0 || int(p) >= len(b.Vecs) || b.Vecs[p] == nil || b.Vecs[p].Length() != b.RowCount() ||
-			!odkuKeyTypeEqual(*b.Vecs[p].GetType(), odkuType(e.Typ)) {
+			!equal(*b.Vecs[p].GetType(), odkuType(e.Typ)) {
 			return moerr.NewInternalError(proc.Ctx, "invalid ODKU source vector layout")
 		}
 		return nil
 	}
 	for _, list := range [][]*plan.Expr{c.SourceColumns, c.OldColumns} {
 		for _, e := range list {
-			if err := validate(e); err != nil {
+			if err := validate(e, odkuImageTypeEqual); err != nil {
 				return err
 			}
 		}
 	}
 	for _, key := range c.Constraints {
-		if err := validate(key.InputKey); err != nil {
+		if err := validate(key.InputKey, odkuKeyTypeEqual); err != nil {
 			return err
 		}
-		if err := validate(key.PriorTarget); err != nil {
+		if err := validate(key.PriorTarget, odkuKeyTypeEqual); err != nil {
 			return err
 		}
 	}
-	return validate(c.SourceOrdinal)
+	return validate(c.SourceOrdinal, odkuKeyTypeEqual)
 }
 
 // Child batches and prior-view rows are validated at their input boundaries;

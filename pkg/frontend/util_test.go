@@ -869,6 +869,59 @@ func TestGetExprValue(t *testing.T) {
 			}
 		}
 
+		t.Run("SET NAMES with explicit collation", func(t *testing.T) {
+			const sql = "SET NAMES utf8mb4 COLLATE 'utf8mb4_0900_ai_ci'"
+			want := map[string]string{
+				"character_set_client":     "utf8mb4",
+				"character_set_connection": "utf8mb4",
+				"character_set_results":    "utf8mb4",
+				"collation_connection":     "utf8mb4_0900_ai_ci",
+			}
+			for name := range want {
+				require.NoError(t, ses.SetSessionSysVar(ctx, name, "latin1"))
+			}
+			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.NoError(t, handleSetVar(ses, ec, stmt.(*tree.SetVar), sql))
+			for name, expected := range want {
+				actual, err := ses.GetSessionSysVar(name)
+				require.NoError(t, err)
+				require.Equal(t, expected, actual, name)
+			}
+		})
+
+		const timeout = "innodb_lock_wait_timeout"
+		for _, tc := range []struct {
+			sql    string
+			system bool
+			want   any
+		}{
+			{sql: "SET @innodb_lock_wait_timeout=TRUE", want: true},
+			{sql: "SET SESSION innodb_lock_wait_timeout=DEFAULT", system: true, want: int64(120)},
+			{sql: "SET SESSION innodb_lock_wait_timeout=TRUE", system: true, want: int64(120)},
+		} {
+			t.Run(tc.sql, func(t *testing.T) {
+				if tc.system {
+					require.NoError(t, ses.SetSessionSysVar(ctx, timeout, int64(1)))
+				}
+				stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				require.NoError(t, handleSetVar(ses, ec, stmt.(*tree.SetVar), tc.sql))
+				if tc.system {
+					value, err := ses.GetSessionSysVar(timeout)
+					require.NoError(t, err)
+					require.Equal(t, tc.want, value)
+				} else {
+					value, err := ses.GetUserDefinedVar(timeout)
+					require.NoError(t, err)
+					require.Equal(t, tc.want, value.Value)
+					require.Equal(t, types.T_bool, value.Type.Oid)
+				}
+			})
+		}
+
 	})
 
 	cvey.Convey("", t, func() {
@@ -1257,7 +1310,7 @@ func (t testErr) Error() string {
 func Test_isErrorRollbackWholeTxn(t *testing.T) {
 	assert.Equal(t, false, isErrorRollbackWholeTxn(nil))
 	assert.Equal(t, false, isErrorRollbackWholeTxn(&testError{}))
-	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewLockWaitTimeoutNoCtx()))
+	assert.False(t, isErrorRollbackWholeTxn(moerr.NewLockWaitTimeoutNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewRetryForCNRollingRestart()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewDeadLockDetectedNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewLockTableBindChangedNoCtx()))

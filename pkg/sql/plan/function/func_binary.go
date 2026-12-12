@@ -12345,18 +12345,22 @@ type aesModeInfo struct {
 	useCBC  bool
 }
 
-func getAESMode(proc *process.Process) (aesModeInfo, error) {
-	mode := "aes-128-ecb"
-	if proc != nil && proc.GetResolveVariableFunc() != nil {
-		if v, err := proc.GetResolveVariableFunc()("block_encryption_mode", true, false); err == nil && v != nil {
-			if s, ok := v.(string); ok && s != "" {
-				mode = s
-			}
-		}
+func validateAESIV(functionName string, modeInfo aesModeInfo, hasIV, nullIV bool, iv []byte) error {
+	if !modeInfo.needsIV {
+		return nil
 	}
-	mode = strings.ToLower(mode)
-	switch mode {
-	case "aes-128-ecb":
+	if !hasIV {
+		return moerr.NewWrongParamCountToNativeFctNoCtx(functionName)
+	}
+	if nullIV || len(iv) < aes.BlockSize {
+		return moerr.NewAESInvalidIVNoCtx(functionName, aes.BlockSize)
+	}
+	return nil
+}
+
+func getAESMode(proc *process.Process) (aesModeInfo, error) {
+	switch strings.ToLower(process.ResolveBlockEncryptionMode(proc)) {
+	case "", "aes-128-ecb":
 		return aesModeInfo{keyLen: 16, needsIV: false, useCBC: false}, nil
 	case "aes-256-cbc":
 		return aesModeInfo{keyLen: 32, needsIV: true, useCBC: true}, nil
@@ -12400,11 +12404,8 @@ func AESEncrypt(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 			}
 			continue
 		}
-		if modeInfo.needsIV && (!hasIV || nullIV || len(iv) < aes.BlockSize) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+		if err := validateAESIV("aes_encrypt", modeInfo, hasIV, nullIV, iv); err != nil {
+			return err
 		}
 
 		aesKey, keyErr := generateAESKey(key, modeInfo.keyLen)
@@ -12473,11 +12474,8 @@ func AESDecrypt(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 			}
 			continue
 		}
-		if modeInfo.needsIV && (!hasIV || nullIV || len(iv) < aes.BlockSize) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+		if err := validateAESIV("aes_decrypt", modeInfo, hasIV, nullIV, iv); err != nil {
+			return err
 		}
 
 		aesKey, keyErr := generateAESKey(key, modeInfo.keyLen)

@@ -102,6 +102,7 @@ func (s *service) initQueryCommandHandler() {
 	s.addQueryCommandHandler(query.CmdMethod_GetPipelineInfo, s.handleGetPipelineInfo)
 	s.addQueryCommandHandler(query.CmdMethod_MigrateConnFrom, s.handleMigrateConnFrom)
 	s.addQueryCommandHandler(query.CmdMethod_MigrateConnTo, s.handleMigrateConnTo)
+	s.addQueryCommandHandler(query.CmdMethod_MigrateConnToSnapshot, s.handleMigrateConnTo)
 	s.addQueryCommandHandler(query.CmdMethod_ReloadAutoIncrementCache, s.handleReloadAutoIncrementCache)
 	s.addQueryCommandHandler(query.CmdMethod_GetReplicaCount, s.handleGetReplicaCount)
 	s.addQueryCommandHandler(query.CmdMethod_CtlReader, s.handleCtlReader)
@@ -662,6 +663,11 @@ func (s *service) handleMigrateConnTo(
 ) error {
 	if req.MigrateConnToRequest == nil {
 		return moerr.NewInternalError(ctx, "bad request")
+	}
+	// A legacy proxy may have exported from a CN that cannot report user
+	// variables. Refuse before replaying any SQL when no snapshot arrived.
+	if len(req.MigrateConnToRequest.UserDefinedVars) == 0 {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	rm := s.mo.GetRoutineManager()
 	if err := rm.MigrateConnectionTo(ctx, req.MigrateConnToRequest); err != nil {

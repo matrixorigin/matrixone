@@ -13,6 +13,7 @@ select id, v from t_shadow order by id;
 
 -- IF EXISTS must not drop the permanent table when no temporary table exists.
 drop temporary table if exists t_shadow;
+drop temporary table t_shadow;
 select id, v from t_shadow order by id;
 
 drop database drop_temporary_table_db;

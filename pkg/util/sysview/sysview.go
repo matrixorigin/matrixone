@@ -44,7 +44,7 @@ var (
 		InformationSchemaKeyColumnUsageDDL,
 		InformationSchemaColumnsUTF8MB4DDL(),
 		InformationSchemaProfilingDDL,
-		InformationSchemaProcesslistDDL,
+		InformationSchemaProcesslistWithIDDDL,
 		InformationSchemaUserPrivilegesDDL,
 		InformationSchemaSchemataDDL,
 		InformationSchemaCharacterSetsDDL,

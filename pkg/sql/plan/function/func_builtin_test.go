@@ -893,20 +893,25 @@ func TestBuiltInMoShowVisibleBinDefaultNulls(t *testing.T) {
 	cases := []struct {
 		origin string
 		shown  string
+		column string
 		null   bool
 	}{
 		{origin: "", null: true},
-		{origin: "'null'", shown: "null"},
+		{origin: "'null'", shown: "null", column: "null"},
 		{origin: "null", null: true},
 		{origin: "''", shown: ""},
 		{origin: "NULL", null: true},
-		{origin: "'NULL'", shown: "NULL"},
+		{origin: "'NULL'", shown: "NULL", column: "NULL"},
 		{origin: "NuLl", null: true},
-		{origin: "'hello'", shown: "hello"},
-		{origin: "'it''s'", shown: "it''''s"},
-		{origin: "9", shown: "9"},
-		{origin: "current_timestamp()", shown: "current_timestamp()"},
-		{origin: "(json_array())", shown: "(json_array())"},
+		{origin: "'hello'", shown: "hello", column: "hello"},
+		{origin: "'it''s'", shown: "it''''s", column: "it's"},
+		{origin: "('draft') collate utf8mb4_general_ci", shown: "(''draft'') collate utf8mb4_general_ci", column: "draft"},
+		{origin: "'draft' COLLATE binary", shown: "''draft'' COLLATE binary", column: "draft"},
+		{origin: "('draft' + 'x') collate utf8mb4_bin", shown: "(''draft'' + ''x'') collate utf8mb4_bin", column: "('draft' + 'x') collate utf8mb4_bin"},
+		{origin: "('draft') collate utf8mb4_bin + 1", shown: "(''draft'') collate utf8mb4_bin + 1", column: "('draft') collate utf8mb4_bin + 1"},
+		{origin: "9", shown: "9", column: "9"},
+		{origin: "current_timestamp()", shown: "current_timestamp()", column: "current_timestamp()"},
+		{origin: "(json_array())", shown: "(json_array())", column: "(json_array())"},
 	}
 	for _, mode := range []struct {
 		name string
@@ -931,6 +936,8 @@ func TestBuiltInMoShowVisibleBinDefaultNulls(t *testing.T) {
 					payload, err = types.Encode(&plan.Default{OriginString: tc.origin, NullAbility: true})
 					if mode.id == defExprInShowColumns {
 						want = tc.shown
+					} else {
+						want = tc.column
 					}
 				}
 				require.NoError(t, err)

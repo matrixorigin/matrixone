@@ -143,7 +143,7 @@ func TestShowPitrPreservesTenantRouting(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "select * from mo_catalog.mo_pitr")
 			var sqlErr *mysql.MySQLError
 			require.ErrorAs(t, err, &sqlErr)
-			require.Equal(t, uint16(moerr.ER_PARSE_ERROR), sqlErr.Number)
+			require.Equal(t, uint16(moerr.ER_NO_SUCH_TABLE), sqlErr.Number)
 			require.Contains(t, sqlErr.Message, `table "mo_pitr" does not exist`, "a later direct query must use the tenant catalog")
 		}
 	})

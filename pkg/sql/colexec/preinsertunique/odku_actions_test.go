@@ -115,6 +115,80 @@ func odkuActionInput(t *testing.T, proc *process.Process, rows [][9]int64) *batc
 	return b
 }
 
+func TestODKUValidateSourceVarcharWidth(t *testing.T) {
+	arg, proc, _, _ := odkuActionFixture(t, 16<<20)
+	b := odkuActionInput(t, proc, [][9]int64{{1, 10, 0, 1}, {2, 20, 0, 2}})
+	c := arg.PreInsertCtx.OdkuActions
+	c.SourceColumns[2].Typ = plan.Type{Id: int32(types.T_varchar), Width: 12}
+
+	for _, tc := range []struct {
+		name    string
+		typ     types.T
+		length  int
+		key     bool
+		wantErr bool
+	}{
+		{name: "default varchar", typ: types.T_varchar, length: 2},
+		{name: "key keeps strict layout", typ: types.T_varchar, length: 2, key: true, wantErr: true},
+		{name: "wrong type", typ: types.T_char, length: 2, wantErr: true},
+		{name: "wrong row count", typ: types.T_varchar, length: 1, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vec, err := vector.NewConstBytes(tc.typ.ToType(), []byte("destination"), tc.length, proc.Mp())
+			require.NoError(t, err)
+			defer vec.Free(proc.Mp())
+			image := b.Vecs[2]
+			b.Vecs[2] = vec
+			defer func() { b.Vecs[2] = image }()
+			key := c.Constraints[0].InputKey
+			if tc.key {
+				c.Constraints[0].InputKey = c.SourceColumns[2]
+				defer func() { c.Constraints[0].InputKey = key }()
+			}
+
+			err = arg.validateODKUSource(proc, b)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "invalid ODKU source vector layout")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestODKUActionsCopySourceVarcharIntoRetainedImage(t *testing.T) {
+	arg, proc, child, _ := odkuActionFixture(t, 16<<20)
+	b := odkuActionInput(t, proc, [][9]int64{{1, 10, 8, 1, 1, 1, 1, 10, 10}, {2, 20, 24, 2}})
+	const note = "destination"
+	literal, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(note), 2, proc.Mp())
+	require.NoError(t, err)
+	column := int32(len(b.Vecs))
+	b.Vecs = append(b.Vecs, literal)
+	actions := arg.PreInsertCtx.OdkuActions
+	actions.SourceColumns = append(actions.SourceColumns, &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_varchar), Width: 12},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: column}},
+	})
+	child.WithBatchs([]*batch.Batch{b})
+
+	var affected uint64
+	arg.PublishAffectedRows = func(count uint64) error { affected = count; return nil }
+	require.NoError(t, arg.Prepare(proc))
+	require.True(t, arg.ctr.actions.directInsert)
+	out, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, 2, out.Batch.RowCount())
+	require.Equal(t, []int64{18, 24}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[2]))
+	got := out.Batch.Vecs[len(actions.SourceColumns)-1]
+	require.Equal(t, int32(12), got.GetType().Width)
+	require.Equal(t, note, got.GetStringAt(0))
+	require.Equal(t, note, got.GetStringAt(1))
+	out, err = arg.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, out.Batch)
+	require.Equal(t, uint64(3), affected)
+}
+
 func TestODKUActionsOrderPriorityAndReset(t *testing.T) {
 	a, proc, child, account := odkuActionFixture(t, 16<<20)
 	for attempt := range 2 {

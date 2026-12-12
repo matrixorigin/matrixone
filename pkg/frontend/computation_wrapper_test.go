@@ -188,8 +188,9 @@ func TestInitExecuteStmtParamPreservesBinaryFlagPerUserVariable(t *testing.T) {
 	isBin, err = ses.txnCompileCtx.ResolveVariableIsBin("system_var", true, false)
 	require.NoError(t, err)
 	require.False(t, isBin)
-	_, err = ses.txnCompileCtx.ResolveVariableIsBin("missing", false, false)
-	require.Error(t, err)
+	isBin, err = ses.txnCompileCtx.ResolveVariableIsBin("missing", false, false)
+	require.NoError(t, err)
+	require.False(t, isBin)
 	cw.proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 		variable, err := ses.GetUserDefinedVar(name)
 		if err != nil {
@@ -362,6 +363,49 @@ func TestPreparedSetExpressionParamsAfterInit(t *testing.T) {
 	first.Free(cw.proc.Mp())
 	require.Equal(t, "9", cw.proc.GetPrepareParams().GetStringAt(0))
 	require.Same(t, second, prepareStmt.params)
+}
+
+func TestExecuteWithUndefinedUserVariable(t *testing.T) {
+	ses, prepareStmt, cw, _ := newPreparedExecuteEnvForSQL(t, 103, "select ?")
+	defer prepareStmt.Close()
+
+	arg := &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "unassigned"}}}
+	params, values, binary, kinds, err := buildExecuteUserParams(cw.proc, []*plan.Expr{arg})
+	require.NoError(t, err)
+	defer params.Free(cw.proc.Mp())
+	require.True(t, params.IsNull(0))
+	require.Equal(t, []any{plan2.ParamValue{Value: nil}}, values)
+	require.Equal(t, []bool{false}, binary)
+	require.Equal(t, []vector.PrepareParamKind{vector.PrepareParamNone}, kinds)
+
+	// SQL reads must not create a variable or change strict internal lookups.
+	_, err = ses.GetUserDefinedVar("unassigned")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+}
+
+func TestSQLExecuteUnknownStatement(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQL(t, 104, "select 1")
+	defer prepared.Close()
+	name := "missing_stmt"
+	_, err := ses.GetPrepareStmt(execCtx.reqCtx, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
+
+	check := func(err error) {
+		t.Helper()
+		var sqlErr *moerr.Error
+		require.ErrorAs(t, err, &sqlErr)
+		require.Equal(t, moerr.ErrUnknownStmtHandler, sqlErr.ErrorCode())
+		require.Equal(t, moerr.ER_UNKNOWN_STMT_HANDLER, sqlErr.MySQLCode())
+		require.Equal(t, "HY000", sqlErr.SqlState())
+	}
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, &plan.Execute{Name: name}, "")
+	check(err)
+	can, err := statementCanBeExecutedInUncommittedTransaction(execCtx.reqCtx, ses, tree.NewExecute(tree.Identifier(name)))
+	require.False(t, can)
+	check(err)
+
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
 }
 
 func TestInitExecuteStmtParamFreesParamsOnResolveError(t *testing.T) {

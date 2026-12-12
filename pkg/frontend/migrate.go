@@ -18,14 +18,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/json"
+	"maps"
 	"slices"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // migrateController is created in Routine and used to serialize lifecycle
@@ -198,6 +202,89 @@ func migrationRoleState(ses *Session) *query.MigrateConnRoleState {
 	}
 }
 
+func init() {
+	// Gob already handles the scalar and array values with built-in Go types.
+	gob.Register(types.Enum(0))
+	gob.Register([]types.BF16{})
+	gob.Register([]types.Float16{})
+}
+
+// The query service carries this snapshot only between CNs in the same
+// cluster. Values and their SQL types are copied without formatting SQL.
+func exportMigrationUserVars(ses *Session, supported bool) ([]byte, error) {
+	ses.mu.Lock()
+	if !supported {
+		hasUserVars := len(ses.userDefinedVars) != 0
+		ses.mu.Unlock()
+		if hasUserVars {
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		return nil, nil
+	}
+	vars := maps.Clone(ses.userDefinedVars)
+	ses.mu.Unlock()
+	// Even an empty snapshot proves the source CN understands this protocol.
+	var data bytes.Buffer
+	if err := gob.NewEncoder(&data).Encode(vars); err != nil {
+		return nil, err
+	}
+	return data.Bytes(), nil
+}
+
+func restoreMigrationUserVars(ses *Session, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	vars := make(map[string]*UserDefinedVar)
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&vars); err != nil {
+		return err
+	}
+	ses.mu.Lock()
+	ses.userDefinedVars = vars
+	ses.mu.Unlock()
+	return nil
+}
+
+// Replay expressions computed from literals and session system variables.
+// Builtins must be known to compute their results from their arguments.
+func migrationReplayableSetValue(expr tree.Expr) bool {
+	switch e := expr.(type) {
+	case *tree.NumVal, *tree.StrVal, *tree.DefaultVal, *tree.UnresolvedName:
+		return true
+	case *tree.VarExpr:
+		return e.System && !e.Global
+	case *tree.ParenExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.UnaryExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.BinaryExpr:
+		return migrationReplayableSetValue(e.Left) && migrationReplayableSetValue(e.Right)
+	case *tree.CastExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.FuncExpr:
+		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
+		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
+			e.AggType != 0 || e.WindowSpec != nil || len(e.OrderBy) != 0 {
+			return false
+		}
+		name := ref.ColName()
+		if !function.IsRowLocalDataBuiltin(name) && !slices.Contains([]string{
+			"concat", "concat_ws", "coalesce", "if", "ifnull", "replace",
+			"substr", "substring", "trim", "ltrim", "rtrim",
+		}, name) {
+			return false
+		}
+		for _, arg := range e.Exprs {
+			if !migrationReplayableSetValue(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 // Replay client SQL after role equivalence is established on the destination.
 func replayMigrationVariables(ctx context.Context, ses *Session, statements []string) error {
 	for _, sql := range statements {
@@ -211,7 +298,7 @@ func replayMigrationVariables(ctx context.Context, ses *Session, statements []st
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 
-		ec := &ExecCtx{reqCtx: ctx, ses: ses, inMigration: true}
+		ec := &ExecCtx{reqCtx: ctx, ses: ses, inMigration: true, replayingMigrationSet: true}
 		resp, err := ExecRequest(ses, ec, &Request{cmd: COM_QUERY, data: []byte(sql)})
 		ec.Close()
 		if err != nil {

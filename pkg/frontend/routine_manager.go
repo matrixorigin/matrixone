@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -42,6 +43,8 @@ import (
 )
 
 type RoutineManager struct {
+	startedAt              time.Time
+	questions              atomic.Uint64
 	lockReadLimiter        *motrace.LockReadLimiter
 	mu                     sync.RWMutex
 	ctx                    context.Context
@@ -469,6 +472,10 @@ func (rm *RoutineManager) Handler(rs *Conn, msg []byte) error {
 	ses := routine.getSession()
 
 	req := ToRequest(payload)
+	switch req.cmd {
+	case COM_QUERY, COM_STMT_EXECUTE, COM_INIT_DB:
+		rm.questions.Add(1)
+	}
 	//handle request
 	err = routine.handleRequest(req)
 	if routine.isTerminalRetired() && (err == nil || skipClientQuit(err.Error())) {
@@ -558,12 +565,12 @@ func (rm *RoutineManager) MigrateConnectionFromWithContext(
 		if states := function.UserLevelLocksForMigration(routine.getSession().proc); len(states) > 0 {
 			return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
 		}
-		return routine.migrateConnectionFromWithContext(ctx, nil)
+		return routine.migrateConnectionFromWithContext(ctx, nil, false)
 	case query.MigrateConnFromAction_MigrateConnFromEnableUserLevelLockRelease:
 		routine.getSession().userLevelLocksMigrated = false
 		return nil
 	default:
-		return routine.migrateConnectionFromWithContext(ctx, resp)
+		return routine.migrateConnectionFromWithContext(ctx, resp, req.UserDefinedVarsSupported)
 	}
 }
 
@@ -666,6 +673,7 @@ func NewRoutineManager(ctx context.Context, service string) (*RoutineManager, er
 	}
 	sqlTaskCtx, cancelSQLTasks := context.WithCancel(ctx)
 	rm := &RoutineManager{
+		startedAt:        time.Now(),
 		lockReadLimiter:  motrace.NewLockReadLimiter(),
 		ctx:              ctx,
 		sqlTaskCtx:       sqlTaskCtx,

@@ -429,6 +429,13 @@ func constructCreateTableSQLWithFormat(
 				if err != nil {
 					return "", nil, err
 				}
+				order := ""
+				if value, err := sonic.Get([]byte(indexdef.IndexAlgoParams), catalog.IndexAlgoParamKeyPartOrder); err == nil {
+					order, err = value.StrictString()
+					if err != nil {
+						return "", nil, err
+					}
+				}
 				indexStr += "("
 				rewriteIndexStr += "("
 				i := 0
@@ -448,6 +455,10 @@ func constructCreateTableSQLWithFormat(
 						prefixLength := fmt.Sprintf("(%d)", length)
 						indexStr += prefixLength
 						rewriteIndexStr += prefixLength
+					}
+					if i < len(order) && order[i] == 'D' {
+						indexStr += " DESC"
+						rewriteIndexStr += " DESC"
 					}
 					i++
 				}
