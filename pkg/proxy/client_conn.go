@@ -397,10 +397,11 @@ func (c *clientConn) GetCapability() uint32 {
 }
 
 func (c *clientConn) cacheKey() cacheKey {
-	return cacheKey{
-		hash:      c.clientInfo.hash,
-		foundRows: c.mysqlProto != nil && c.GetCapability()&frontend.CLIENT_FOUND_ROWS != 0,
+	key := cacheKey{hash: c.clientInfo.hash}
+	if c.mysqlProto != nil {
+		key.capabilities = c.GetCapability() & (frontend.CLIENT_FOUND_ROWS | frontend.CLIENT_DEPRECATE_EOF)
 	}
+	return key
 }
 
 // RawConn implements the ClientConn interface.

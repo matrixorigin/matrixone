@@ -178,11 +178,11 @@ func (s *cacheStore) count() int {
 	return len(s.connections)
 }
 
-// ResetSession preserves the backend handshake. Keep its row-count mode out
-// of the routing hash, but require the same mode for backend reuse.
+// ResetSession preserves the backend handshake. Reuse requires compatible
+// affected-row and result framing modes, independent of the routing hash.
 type cacheKey struct {
-	hash      LabelHash
-	foundRows bool
+	hash         LabelHash
+	capabilities uint32
 }
 
 // ConnCache is the interface which managed the server connections.
@@ -216,7 +216,7 @@ type connCache struct {
 	// the cache store.
 	mu struct {
 		sync.Mutex
-		cache    map[cacheKey]*cacheStore
+		cache    map[LabelHash]map[uint32]*cacheStore
 		allConns map[ServerConn]*serverConnAuth
 		closed   bool
 	}
@@ -311,7 +311,7 @@ func newConnCache(
 	}
 	// Set the default resetSession function.
 	cc.resetSessionFunc = cc.resetSession
-	cc.mu.cache = make(map[cacheKey]*cacheStore)
+	cc.mu.cache = make(map[LabelHash]map[uint32]*cacheStore)
 	cc.mu.allConns = make(map[ServerConn]*serverConnAuth)
 	for _, opt := range opts {
 		opt(cc)
@@ -362,11 +362,28 @@ func (c *connCache) canPushLocked(key cacheKey, sc ServerConn) bool {
 	return c.hasTenantSpaceLocked(key.hash)
 }
 
-// The two handshake profiles share the existing per-label quota, including
+// All handshake profiles share the existing per-label quota, including
 // when a failed authentication returns a reserved connection to the cache.
 func (c *connCache) hasTenantSpaceLocked(hash LabelHash) bool {
-	return c.mu.cache[cacheKey{hash: hash}].count()+
-		c.mu.cache[cacheKey{hash: hash, foundRows: true}].count() < c.maxNumPerTenant
+	n := 0
+	for _, store := range c.mu.cache[hash] {
+		n += store.count()
+	}
+	return n < c.maxNumPerTenant
+}
+
+func (c *connCache) pushLocked(key cacheKey, sc *serverConnAuth) {
+	profiles := c.mu.cache[key.hash]
+	if profiles == nil {
+		profiles = make(map[uint32]*cacheStore)
+		c.mu.cache[key.hash] = profiles
+	}
+	store := profiles[key.capabilities]
+	if store == nil {
+		store = newCacheStore()
+		profiles[key.capabilities] = store
+	}
+	connOperator[c.opStrategy].push(store, sc, func() { c.mu.allConns[sc.ServerConn] = sc })
 }
 
 // Push implements the ConnCache interface.
@@ -398,16 +415,7 @@ func (c *connCache) Push(key cacheKey, sc ServerConn) bool {
 	if !c.canPushLocked(key, sc) {
 		return false
 	}
-	store := c.mu.cache[key]
-	if store == nil {
-		store = newCacheStore()
-		c.mu.cache[key] = store
-	}
-	connOperator[c.opStrategy].push(
-		store,
-		scWithAuth,
-		func() { c.mu.allConns[sc] = scWithAuth },
-	)
+	c.pushLocked(key, scWithAuth)
 	return true
 }
 
@@ -458,10 +466,14 @@ func (c *connCache) PopContext(
 			c.mu.Unlock()
 			return nil
 		}
-		store := c.mu.cache[key]
+		profiles := c.mu.cache[key.hash]
+		store := profiles[key.capabilities]
 		sc := connOperator[c.opStrategy].pop(store, nil)
 		if sc != nil && store.count() == 0 {
-			delete(c.mu.cache, key)
+			delete(profiles, key.capabilities)
+			if len(profiles) == 0 {
+				delete(c.mu.cache, key.hash)
+			}
 		}
 		c.mu.Unlock()
 		if sc == nil {
@@ -544,12 +556,7 @@ func (c *connCache) PopContext(
 					return nil
 				}
 				if c.hasTenantSpaceLocked(key.hash) {
-					store = c.mu.cache[key]
-					if store == nil {
-						store = newCacheStore()
-						c.mu.cache[key] = store
-					}
-					connOperator[c.opStrategy].push(store, sc, nil)
+					c.pushLocked(key, sc)
 					c.mu.Unlock()
 					return nil
 				}
