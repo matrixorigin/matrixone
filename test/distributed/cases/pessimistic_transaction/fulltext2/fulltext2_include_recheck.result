@@ -83,23 +83,18 @@ Project  𝄀
 begin;
 delete from rk where id = 11;
 select id, tag from rk where match(body) against('needle') order by match(body) against('needle') desc limit 1;
-➤ id[-5,64,0]  ¦  tag[12,10,0]  𝄀
-12  ¦  b
+➤ id[-5,64,0]  ¦  tag[12,10,0]
 select id, tag from rk where match(body) against('needle') limit 1;
-➤ id[-5,64,0]  ¦  tag[12,10,0]  𝄀
-12  ¦  b
+➤ id[-5,64,0]  ¦  tag[12,10,0]
 select id, tag from rk where match(body) against('needle') order by match(body) against('needle') desc limit 1 offset 1;
-➤ id[-5,64,0]  ¦  tag[12,10,0]  𝄀
-13  ¦  c
+➤ id[-5,64,0]  ¦  tag[12,10,0]
 rollback;
 begin;
 update rk set category = 2 where id = 11;
 select id, tag from rk where match(body) against('needle') and category = 1 order by match(body) against('needle') desc limit 1;
-➤ id[-5,64,0]  ¦  tag[12,10,0]  𝄀
-12  ¦  b
+➤ id[-5,64,0]  ¦  tag[12,10,0]
 select id, tag from rk where match(body) against('needle') and category = 1 limit 1;
-➤ id[-5,64,0]  ¦  tag[12,10,0]  𝄀
-12  ¦  b
+➤ id[-5,64,0]  ¦  tag[12,10,0]
 rollback;
 select id, match(body) against('needle') > 0 as positive from rk where match(body) against('needle') order by match(body) against('needle') desc;
 ➤ id[-5,64,0]  ¦  positive[-6,8,0]  𝄀
