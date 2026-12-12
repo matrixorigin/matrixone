@@ -179,9 +179,8 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		node.Children[0] = childID
 
 	case plan.Node_FILTER:
-		// CHECK and Datalink admission consume the exact row image at this
-		// point. Keep filters on their own side of that boundary.
-		if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
+		// Validation and guarded expressions must see exactly their input rows.
+		if _, boundToInput := builder.rowBoundFilters[nodeID]; boundToInput {
 			childID, residual := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)
 			if len(residual) > 0 {
 				childID = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{childID}, FilterList: residual}, nil)

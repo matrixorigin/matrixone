@@ -1574,9 +1574,8 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 	case plan.Node_FILTER:
 		node.Stats.Cost = childStats.Cost
 		node.Stats.BlockNum = childStats.BlockNum
-		if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
-			// Every input row can pass write validation. Size the downstream
-			// operators for that case, including when IGNORE can skip a row.
+		if _, boundToInput := builder.rowBoundFilters[nodeID]; boundToInput {
+			// Any input row can pass. Size downstream operators for that case.
 			node.Stats.Outcnt = childStats.Outcnt
 			node.Stats.Selectivity = 1
 			break

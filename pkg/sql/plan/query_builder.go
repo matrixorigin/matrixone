@@ -2565,7 +2565,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 		}
 
-		if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
+		if _, boundToInput := builder.rowBoundFilters[nodeID]; boundToInput {
 			// Discard the binding-time projection before adding the remapped columns.
 			node.ProjectList = node.ProjectList[:0]
 		}
@@ -9091,13 +9091,13 @@ func (builder *QueryBuilder) appendStep(nodeID int32) int32 {
 	return int32(stepPos)
 }
 
-// appendDMLRowFilter keeps validation on the row image that the write consumes.
-func (builder *QueryBuilder) appendDMLRowFilter(bindCtx *BindContext, input int32, filters, projection []*plan.Expr) int32 {
-	if builder.dmlRowFilters == nil {
-		builder.dmlRowFilters = make(map[int32]struct{})
+// Keep the predicate on the exact input rows that require evaluation.
+func (builder *QueryBuilder) appendRowBoundFilter(bindCtx *BindContext, input int32, filters, projection []*plan.Expr) int32 {
+	if builder.rowBoundFilters == nil {
+		builder.rowBoundFilters = make(map[int32]struct{})
 	}
 	// Register the next node before appendNode calculates its statistics.
-	builder.dmlRowFilters[int32(len(builder.qry.Nodes))] = struct{}{}
+	builder.rowBoundFilters[int32(len(builder.qry.Nodes))] = struct{}{}
 	return builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_FILTER,
 		Children:    []int32{input},

@@ -2955,7 +2955,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 						return 0, err
 					}
 				}
-				lastNodeID = builder.appendDMLRowFilter(bindCtx, lastNodeID, assertConds, nil)
+				lastNodeID = builder.appendRowBoundFilter(bindCtx, lastNodeID, assertConds, nil)
 				selectNode = builder.qry.Nodes[lastNodeID]
 			}
 		}

@@ -17,171 +17,46 @@ package plan
 import (
 	"slices"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// flattenScalarSubqueryWithNonEqAggDomain computes one safe aggregate result
-// per distinct correlated parameter tuple, then attaches it to the original
-// outer relation. Keeping that relation on the left preserves all outer
-// bindings and duplicate rows; grouping the aggregate by the serialized tuple
-// avoids inventing row identity for joined or derived outer inputs.
-func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
-	outerID, subID, innerID int32,
-	aggNode *plan.Node,
-	subCtx, outerCtx *BindContext,
-	joinPreds []*plan.Expr,
-	selective, canEvaluateAllRows bool,
-	demand *plan.Expr,
-) (int32, *plan.Expr, bool, error) {
-	if subID < 0 || int(subID) >= len(builder.qry.Nodes) || aggNode == nil ||
-		subCtx == nil || outerCtx == nil || len(subCtx.results) != 1 ||
-		len(aggNode.AggList) == 0 || len(aggNode.FilterList) != 0 || len(aggNode.BlockFilterList) != 0 ||
-		builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
-		return 0, nil, false, nil
-	}
-	if !builder.correlatedScalarAggregateInputSafe(innerID) {
-		return 0, nil, false, nil
-	}
-
-	resultPos := int32(0)
-	if builder.qry.Nodes[subID] != aggNode {
-		projection := builder.qry.Nodes[subID]
-		if projection == nil || len(projection.Children) != 1 ||
-			projection.Children[0] < 0 || int(projection.Children[0]) >= len(builder.qry.Nodes) {
-			return 0, nil, false, nil
+// Pull-up groups by every inner operand of a correlated predicate. This
+// preserves one implicit group only when the outer row fixes each key.
+// HAVING observes the implicit group even on empty input, before the scalar
+// join can restore COUNT or NULL, so it also needs the complete domain.
+func (builder *QueryBuilder) scalarAggregateNeedsDomain(id int32, selective bool) bool {
+	having := false
+	agg := builder.qry.Nodes[id]
+	for agg.NodeType != plan.Node_AGG {
+		if len(agg.Children) != 1 {
+			return false
 		}
-		if projection.NodeType != plan.Node_PROJECT || len(projection.ProjectList) == 0 ||
-			len(projection.BindingTags) == 0 ||
-			builder.qry.Nodes[projection.Children[0]] != aggNode {
-			return 0, nil, false, nil
+		having = having || len(agg.FilterList) > 0
+		agg = builder.qry.Nodes[agg.Children[0]]
+	}
+	if len(agg.Children) != 1 {
+		return false
+	}
+	// A skipped branch must not evaluate its local predicates on an
+	// independent scan. Ordinary equality lookups keep normal WHERE pushdown.
+	correlated, fallible := false, false
+	multiple := builder.subtreeContains(agg.Children[0], func(node *plan.Node) bool {
+		for _, pred := range splitTotalCorrelatedConjunctions(node.FilterList) {
+			if !hasCorrCol(pred) {
+				fallible = fallible || selective && !correlatedSetExpressionSafe(pred)
+				continue
+			}
+			correlated = true
+			if exprHasColRef(pred) {
+				if key, _ := correlatedEqualityOperand(pred); key == nil {
+					return true
+				}
+			}
 		}
-		result := projection.ProjectList[0].GetCol()
-		if result == nil || len(aggNode.BindingTags) < 2 || result.RelPos != aggNode.BindingTags[1] ||
-			result.ColPos < 0 || int(result.ColPos) >= len(aggNode.AggList) {
-			return 0, nil, false, nil
-		}
-		resultPos = result.ColPos
-	}
-
-	for _, aggregate := range aggNode.AggList {
-		if !correlatedScalarDomainAggregateSafe(aggregate) {
-			return 0, nil, false, nil
-		}
-	}
-	outerTags := make(map[int32]bool, len(outerCtx.bindings))
-	for _, binding := range outerCtx.bindings {
-		if binding == nil {
-			return 0, nil, false, nil
-		}
-		outerTags[binding.tag] = true
-	}
-	columns, ok := correlatedScalarDomainColumns(joinPreds, outerCtx)
-	if !ok || len(columns) == 0 {
-		return 0, nil, false, nil
-	}
-	for _, column := range columns {
-		if !function.SerialTypeSupported(types.T(column.Typ.Id)) {
-			return 0, nil, false, nil
-		}
-	}
-	if !builder.correlatedSetValueDomainSafe(outerID, columns) {
-		return 0, nil, false, nil
-	}
-	total := builder.correlatedScalarAggregateTotal(innerID, aggNode.AggList, joinPreds)
-	// A projection before LIMIT/OFFSET can be evaluated for rows that never
-	// reach the caller. Do so only if the whole aggregate is total.
-	if !canEvaluateAllRows && !total {
-		return 0, nil, false, nil
-	}
-	outerFilters, ok := scalarAggregateDomainFilters(outerCtx, outerTags, subID, selective, total, demand)
-	if !ok {
-		return 0, nil, false, nil
-	}
-	for _, predicate := range joinPreds {
-		if predicate == nil || hasSubquery(predicate) || !correlatedScalarDomainPredicateSafe(predicate) {
-			return 0, nil, false, nil
-		}
-	}
-
-	parameterKey, err := BindFuncExprImplByPlanExpr(
-		builder.GetContext(), function.SerialFullFunctionName, DeepCopyExprList(columns),
-	)
-	if err != nil {
-		return 0, nil, true, err
-	}
-	parameterKey.Typ.NotNullable = true
-	outerKeyArgs := make([]*plan.Expr, len(columns))
-	for i, column := range columns {
-		ref := column.GetCorr()
-		outerKeyArgs[i] = GetColExpr(column.Typ, ref.RelPos, ref.ColPos)
-	}
-	outerKey, err := BindFuncExprImplByPlanExpr(
-		builder.GetContext(), function.SerialFullFunctionName, outerKeyArgs,
-	)
-	if err != nil {
-		return 0, nil, true, err
-	}
-	outerKey.Typ.NotNullable = true
-
-	aggregates := DeepCopyExprList(aggNode.AggList)
-
-	domainID, domainKey, mapping := builder.copyCorrelatedSetValueDomain(
-		outerID, outerCtx, outerFilters, columns, parameterKey,
-	)
-
-	joinPredicates := DeepCopyExprList(joinPreds)
-	for _, predicate := range joinPredicates {
-		if !remapCorrelatedScalarDomainPredicate(predicate, outerTags, mapping) {
-			return 0, nil, true, moerr.NewInternalError(builder.GetContext(),
-				"correlated scalar aggregate domain lost a parameter column")
-		}
-	}
-	// Aggregate only real matches. An outer join here would create a synthetic
-	// row and make, for example, MIN(1) non-NULL for an empty input.
-	matchedRows := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_JOIN,
-		Children: []int32{domainID, innerID},
-		JoinType: plan.Node_INNER,
-		OnList:   joinPredicates,
-		SpillMem: builder.joinSpillMem,
-	}, outerCtx)
-
-	groupTag, aggregateTag := builder.genNewBindTag(), builder.genNewBindTag()
-	aggregateRoot := builder.appendNode(&plan.Node{
-		NodeType:    plan.Node_AGG,
-		Children:    []int32{matchedRows},
-		GroupBy:     []*plan.Expr{domainKey},
-		AggList:     aggregates,
-		BindingTags: []int32{groupTag, aggregateTag},
-		SpillMem:    builder.aggSpillMem,
-	}, outerCtx)
-
-	aggregateKey := GetColExpr(domainKey.Typ, groupTag, 0)
-	match, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{outerKey, aggregateKey})
-	if err != nil {
-		return 0, nil, true, err
-	}
-	root := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_JOIN,
-		Children: []int32{outerID, aggregateRoot},
-		JoinType: plan.Node_SINGLE,
-		OnList:   []*plan.Expr{match},
-		SpillMem: builder.joinSpillMem,
-	}, outerCtx)
-
-	result := GetColExpr(aggregates[resultPos].Typ, aggregateTag, resultPos)
-	result.Typ = *DeepCopyType(&subCtx.results[0].Typ)
-	result.Typ.NotNullable = false
-	// A missing group represents an empty aggregate input; COUNT returns zero
-	// while the other supported aggregates return NULL.
-	result, err = builder.restoreAggregateEmptyResult(result, aggregates[resultPos], aggregates[resultPos].GetF().Func.ObjName)
-	if err != nil {
-		return 0, nil, true, err
-	}
-	return root, result, true, nil
+		return false
+	})
+	return multiple || correlated && (having || fallible)
 }
 
 func scalarAggregateDomainFilters(outerCtx *BindContext, outerTags map[int32]bool, subID int32, selective, total bool, demand *plan.Expr) ([]*plan.Expr, bool) {
@@ -200,6 +75,9 @@ func scalarAggregateDomainFilters(outerCtx *BindContext, outerTags map[int32]boo
 		}
 		if filter == nil || hasCorrCol(filter) || !containsOnlyTags(filter, outerTags) ||
 			!correlatedScalarDomainPredicateSafe(filter) {
+			if total {
+				continue
+			}
 			return nil, false
 		}
 		outerFilters = append(outerFilters, filter)
@@ -217,6 +95,40 @@ func scalarAggregateDomainFilters(outerCtx *BindContext, outerTags map[int32]boo
 	return outerFilters, true
 }
 
+// A total aggregate can still have a fallible WHERE, HAVING or projection.
+// Check the wrappers as well as the input before eliding the demand guard.
+func (builder *QueryBuilder) scalarAggregatePlanTotal(id int32, keys []*Expr) bool {
+	for _, key := range keys {
+		if !correlatedSetExpressionSafe(key) {
+			return false
+		}
+	}
+	for {
+		node := builder.qry.Nodes[id]
+		if len(node.Children) != 1 || !existsAggregateWrapperExpressionsSafe(node, correlatedSetExpressionSafe) {
+			return false
+		}
+		switch node.NodeType {
+		case plan.Node_PROJECT, plan.Node_FILTER:
+			id = node.Children[0]
+		case plan.Node_AGG:
+			for _, group := range node.GroupBy {
+				if !correlatedSetExpressionSafe(group) {
+					return false
+				}
+			}
+			for _, agg := range node.AggList {
+				if !correlatedScalarDomainAggregateTotal(agg) {
+					return false
+				}
+			}
+			return builder.correlatedScalarAggregateInputSafeWithPredicate(node.Children[0], correlatedSetExpressionSafe)
+		default:
+			return false
+		}
+	}
+}
+
 // A join above a grouped input is too late to prevent errors such as SUM
 // overflow. Keep each inner row exactly once if any demanded outer row
 // matches. The original aggregate and its empty-input semantics stay intact.
@@ -224,6 +136,7 @@ func (builder *QueryBuilder) guardScalarAggregateInput(outerID, subID int32, ctx
 	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
 		return false
 	}
+	outerID = builder.aggregateDomainInput(outerID, ctx)
 	outerTags := builder.collectBindingTags(builder.qry.Nodes[outerID])
 	filters, ok := scalarAggregateDomainFilters(ctx, outerTags, subID, true, false, demand)
 	if !ok {
@@ -241,6 +154,9 @@ func (builder *QueryBuilder) guardScalarAggregateInput(outerID, subID int32, ctx
 	}
 	columns, ok := correlatedScalarDomainColumns(keys, ctx)
 	if !ok || !builder.correlatedSetValueDomainSafe(outerID, columns) {
+		return false
+	}
+	if !builder.correlatedScalarAggregateInputSafe(agg.Children[0]) {
 		return false
 	}
 	input, tags := builder.copyCorrelatedDomainInput(outerID, ctx, filters, columns)
@@ -269,53 +185,8 @@ func correlatedScalarDomainSubqueries(expr *plan.Expr, nodeID int32) (bool, bool
 	return current, other
 }
 
-func correlatedScalarDomainAggregateSafe(expr *plan.Expr) bool {
-	if expr == nil {
-		return false
-	}
-	fn := expr.GetF()
-	if fn == nil || fn.Func == nil {
-		return false
-	}
-	switch fn.Func.ObjName {
-	case "count", "starcount", "min", "max", "sum", "avg":
-	default:
-		return false
-	}
-	for _, arg := range fn.Args {
-		if arg == nil || hasCorrCol(arg) || !correlatedScalarDomainExprSafe(arg) {
-			return false
-		}
-	}
-	return true
-}
-
-func scalarAggregatesTotal(aggregates []*Expr) bool {
-	for _, agg := range aggregates {
-		if !correlatedScalarDomainAggregateTotal(agg) {
-			return false
-		}
-	}
-	return true
-}
-
 func correlatedScalarDomainAggregateTotal(expr *plan.Expr) bool {
-	fn := expr.GetF()
-	if fn.GetFunc() == nil {
-		return false
-	}
-	switch fn.Func.ObjName {
-	case "count", "starcount", "min", "max":
-		for _, arg := range fn.Args {
-			if !correlatedSetExpressionSafe(arg) {
-				return false
-			}
-		}
-		return true
-	default:
-		// SUM and AVG can overflow even when their input expressions cannot.
-		return false
-	}
+	return aggregateHasSafeInputs(expr, correlatedSetExpressionSafe)
 }
 
 func correlatedScalarDomainExprSafe(expr *plan.Expr) bool {
@@ -352,59 +223,14 @@ func correlatedScalarDomainPredicateSafe(expr *plan.Expr) bool {
 	return true
 }
 
-// Prepared parameters have one value for the whole execution. They can be
-// reused while building a scalar aggregate domain, provided every surrounding
-// expression is otherwise repeatable. This is narrower than changing the
-// shared repeatability contract used by UNION reuse.
-func correlatedScalarDomainRepeatableExpr(expr *plan.Expr) bool {
-	if expr == nil {
-		return false
-	}
-	valid, hasParameter := true, false
-	_ = visitPlanExprTree(expr, func(node *plan.Expr) error {
-		parameter, ok := node.Expr.(*plan.Expr_P)
-		if !ok {
-			return nil
-		}
-		if parameter.P == nil {
-			valid = false
-			return nil
-		}
-		hasParameter = true
-		return nil
-	})
-	if !valid {
-		return false
-	}
-	if !hasParameter {
-		return repeatableUnionExpr(expr)
-	}
-	copy := DeepCopyExpr(expr)
-	_ = visitPlanExprTree(copy, func(node *plan.Expr) error {
-		if parameter, ok := node.Expr.(*plan.Expr_P); ok && parameter.P != nil {
-			node.Expr = &plan.Expr_Lit{Lit: &plan.Literal{}}
-		}
-		return nil
-	})
-	return repeatableUnionExpr(copy)
+// A parameter is stable within one execution. Unlike cross-branch UNION
+// reuse, building this statement's parameter domain need not reject it.
+func correlatedScalarDomainRepeatableExpr(expr *Expr) bool {
+	return !scalarResultMayChangeWhenRepeated(expr)
 }
 
 func (builder *QueryBuilder) correlatedScalarAggregateInputSafe(root int32) bool {
 	return builder.correlatedScalarAggregateInputSafeWithPredicate(root, correlatedScalarDomainPredicateSafe)
-}
-
-// A skipped aggregate may run without a guard only if neither its input,
-// its join predicates nor the aggregate itself can raise an error.
-func (builder *QueryBuilder) correlatedScalarAggregateTotal(innerID int32, aggregates, predicates []*plan.Expr) bool {
-	if !scalarAggregatesTotal(aggregates) {
-		return false
-	}
-	for _, predicate := range predicates {
-		if !correlatedSetExpressionSafe(predicate) {
-			return false
-		}
-	}
-	return builder.correlatedScalarAggregateInputSafeWithPredicate(innerID, correlatedSetExpressionSafe)
 }
 
 func (builder *QueryBuilder) correlatedScalarAggregateInputSafeWithPredicate(

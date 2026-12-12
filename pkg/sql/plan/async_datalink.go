@@ -138,5 +138,5 @@ func appendAsyncDatalinkAdmission(builder *QueryBuilder, bindCtx *BindContext, t
 		}
 		filters = append(filters, check)
 	}
-	return builder.appendDMLRowFilter(bindCtx, nodeID, filters, nil), nil
+	return builder.appendRowBoundFilter(bindCtx, nodeID, filters, nil), nil
 }

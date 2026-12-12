@@ -262,8 +262,8 @@ func (builder *QueryBuilder) liftIndependentExistenceMarks(
 	id := right
 	for builder.qry.Nodes[id].NodeType != plan.Node_TABLE_SCAN {
 		node := builder.qry.Nodes[id]
-		_, rowImageFilter := builder.dmlRowFilters[id]
-		if len(node.OriginViews) != 0 || node.DirectView != "" || rowImageFilter {
+		_, rowBoundFilter := builder.rowBoundFilters[id]
+		if len(node.OriginViews) != 0 || node.DirectView != "" || rowBoundFilter {
 			return left, right, gates, predicates, false
 		}
 		switch node.NodeType {

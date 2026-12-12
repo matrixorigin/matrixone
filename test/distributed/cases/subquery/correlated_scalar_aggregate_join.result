@@ -256,6 +256,65 @@ select o.k, (select min(i.k) from i where i.k<o.k) as v
 from o join a on true where a.k=3 and o.k is not null order by o.k limit 1;
 ➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  null
+create table picks (id int, a int, b int, g int);
+insert into picks values (1,1,2,0),(2,1,2,1),(3,1,1,1),(4,3,null,1);
+select p.id, if(g=1,(select max(k) from overflow_i where k=p.a or k=p.b),42) as m,
+(select count(1) from overflow_i where k=p.a or k=p.b limit 1) as c
+from picks p order by p.id;
+➤ id[4,32,0]  ¦  m[-5,64,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  42  ¦  2  𝄀
+2  ¦  2  ¦  2  𝄀
+3  ¦  1  ¦  1  𝄀
+4  ¦  null  ¦  0
+prepare multi_sum from 'select if(g=?,(select sum(n) from overflow_i where k=p.a or k=p.b),42) as v from picks p where id=1';
+set @g=1;
+execute multi_sum using @g;
+➤ v[3,38,0]  𝄀
+42
+set @g=0;
+execute multi_sum using @g;
+invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
+deallocate prepare multi_sum;
+select p.id, (select max(k)+1 from overflow_i where k<p.b having max(k)>0) as v
+from picks p order by p.id;
+➤ id[4,32,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  2  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select if(g=1,(select max(k) from overflow_i where k=p.a or k=p.b group by k),42) as v
+from picks p where id=1;
+➤ v[-5,64,0]  𝄀
+42
+select if(g=1,(select max(k) from overflow_i where k=p.a or k=p.b group by k),42) as v
+from picks p where id=2;
+Subquery returns more than 1 row
+create table guard_i (k int, s varchar(8));
+insert into guard_i values (1,'bad'),(2,'5');
+prepare guarded_having from 'select if(g=?,(select max(k) from guard_i where k=p.a having cast(max(s) as signed)>0),42) as v from picks p where id=1';
+execute guarded_having using @g;
+invalid argument cast to int, bad value bad
+set @g=1;
+execute guarded_having using @g;
+➤ v[-5,64,0]  𝄀
+42
+deallocate prepare guarded_having;
+select p.id, if(g=0,(select max(k) from guard_i where k=p.b and cast(s as signed)>0),42) as v
+from picks p where id in (1,3,4) order by p.id;
+➤ id[4,32,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  2  𝄀
+3  ¦  42  𝄀
+4  ¦  42
+select if(g=1,(select max(k) from guard_i where k=p.a and cast(s as signed)>0),42) as v
+from picks p where id=2;
+invalid argument cast to int, bad value bad
+select p.id, (select count(*) from guard_i where k=p.a or k=p.b having count(*)=0) as c
+from picks p order by p.id;
+➤ id[4,32,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  0
 insert into overflow_i values (2,99999999999999999999999999999999999999);
 prepare guarded_sum from 'select o.k, if(o.k=?, (select sum(n) from overflow_i i where i.k=o.k), 42) as v from o order by o.k';
 set @k=1;
