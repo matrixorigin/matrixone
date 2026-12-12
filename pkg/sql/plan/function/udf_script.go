@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -48,6 +49,14 @@ func ScriptUdfFunctionName(language string) (string, error) {
 		return JqUdfFunctionName, nil
 	}
 	return "", udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %q is not a script language", language)
+}
+
+// IsScriptUdfBuiltin reports whether name is the built-in of a script
+// language. Those built-ins run whatever body they are given, so only the
+// routine binder may call them; SQL text may not.
+func IsScriptUdfBuiltin(name string) bool {
+	name = strings.ToLower(name)
+	return name == StarlarkUdfFunctionName || name == JqUdfFunctionName
 }
 
 // ScriptLanguageLabel is the language's name in messages.
@@ -165,6 +174,13 @@ func scriptRoutineFingerprint(domain string, schemaVersion int, body, argTypes, 
 	digest.Write([]byte(domain + "\x00"))
 	digest.Write(encoded)
 	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// scriptFloatInRange reports whether f is a finite value within max. A
+// script's integer may exceed every float (it converts to infinity), and a
+// script can compute infinity or NaN; SQL FLOAT and DOUBLE hold neither.
+func scriptFloatInRange(f, max float64) bool {
+	return !math.IsNaN(f) && math.Abs(f) <= max
 }
 
 // decodeStrictJSON decodes the one JSON value in raw into v, rejecting

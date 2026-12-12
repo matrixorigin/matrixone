@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -114,7 +115,10 @@ func TestValidateStarlarkRoutine(t *testing.T) {
 		{"def main(a, b=1): return a", 1, true},
 		{"def main(*args): return len(args)", 3, true},
 		{"def main(a, *args, k=1): return a", 2, true},
-		{"main = len", 1, true},
+		{"main = lambda a: a", 1, true},
+		// A builtin's arity cannot be checked at CREATE.
+		{"main = len", 1, false},
+		{"main = jq", 2, false},
 		{"def main(a, b): return a", 1, false},
 		{"def main(a): return a", 2, false},
 		{"def main(a, *, k): return a", 1, false},
@@ -211,6 +215,36 @@ def main(a, b):
 	runStarlarkUdfCase(t, "float32", `def main(a): return a * 2`,
 		[]FunctionTestInput{NewFunctionTestInput(types.T_float32.ToType(), []float32{1.25}, nil)},
 		NewFunctionTestResult(types.T_float32.ToType(), false, []float32{2.5}, nil))
+
+	// FLOAT and DOUBLE results are finite and in range; the finite
+	// boundaries themselves are accepted.
+	f32, f64 := types.T_float32.ToType(), types.T_float64.ToType()
+	for _, c := range []struct {
+		info, source string
+		typ          types.Type
+		want         any
+	}{
+		{"max float32", `def main(): return 3.4028234663852886e38`, f32, []float32{math.MaxFloat32}},
+		{"max float64", `def main(): return 1.7976931348623157e308`, f64, []float64{math.MaxFloat64}},
+		{"lowest float64", `def main(): return -1.7976931348623157e308`, f64, []float64{-math.MaxFloat64}},
+		{"integer as float64", `def main(): return 9007199254740993`, f64, []float64{9007199254740992}},
+	} {
+		runStarlarkUdfCase(t, c.info, c.source, nil, NewFunctionTestResult(c.typ, false, c.want, nil))
+	}
+	for _, c := range []struct {
+		info, source string
+		typ          types.Type
+	}{
+		{"float32 overflow", `def main(): return 3.5e38`, f32},
+		{"integer beyond float32", `def main(): return 1000000000000000000000000000000000000000`, f32},
+		{"integer beyond float64", `def main(): return int("1" + "0" * 400)`, f64},
+		{"integer beyond float64 into float32", `def main(): return int("1" + "0" * 400)`, f32},
+		{"infinity", `def main(): return float("inf")`, f64},
+		{"negative infinity", `def main(): return float("-inf")`, f32},
+		{"NaN", `def main(): return float("nan")`, f64},
+	} {
+		runStarlarkUdfCase(t, c.info, c.source, nil, NewFunctionTestResult(c.typ, true, nil, nil))
+	}
 
 	runStarlarkUdfCase(t, "int8 out of range", `def main(a): return a * 100`,
 		[]FunctionTestInput{NewFunctionTestInput(types.T_int8.ToType(), []int8{1, 2}, nil)},

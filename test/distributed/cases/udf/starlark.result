@@ -62,7 +62,7 @@ invalid input: Starlark handler "main" cannot be called with 1 arguments
 create function sl_bad2(a int) returns int language starlark as 'def other(a): return a';
 invalid input: Starlark function body does not define handler "main"
 create function sl_bad3(a int) returns int language starlark as 'main = 1';
-invalid input: Starlark handler "main" is a int, not a function
+invalid input: Starlark handler "main" is a int, not a function defined by def or lambda
 create function sl_bad4(a int) returns int language starlark as 'def main(a) return a';
 invalid input: Starlark function main: <starlark udf>:1:19: got return, want ':'
 create function sl_bad5(a int) returns int language starlark as 'x = 1 // 0';
@@ -90,6 +90,19 @@ execute s1 using @a, @b;
 ➤ sl_add(?, ?)[4,32,0]  𝄀
 12
 deallocate prepare s1;
+create function sl_big(a int) returns double language starlark as 'def main(a): return int("1" + "0" * 400) if a else float("inf")';
+select sl_big(1);
+Data truncation: data out of range: data type DOUBLE, Starlark function main returned 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+select sl_big(0);
+Data truncation: data out of range: data type DOUBLE, Starlark function main returned +inf
+create function sl_len(s varchar(10)) returns int language starlark as 'main = len';
+invalid input: Starlark handler "main" is a builtin_function_or_method, not a function defined by def or lambda
+create function sl_lambda(s varchar(10)) returns int language starlark as 'main = lambda s: len(s)';
+select sl_lambda('abc');
+➤ sl_lambda(abc)[4,32,0]  𝄀
+3
+select __mo_starlark_udf('{"definition_schema_version":1,"handler":"main","source":"def main(): return 1"}', cast(null as bigint));
+not supported: function or operator '__mo_starlark_udf'
 create function sl_jq(doc varchar(200), q varchar(50)) returns text language starlark as 'def main(doc, q): return None if doc == None else jq(q, doc)';
 create function sl_total(doc varchar(200)) returns double language starlark as 'def main(doc):\n    d = json.decode(doc)\n    return d["price"] * d["qty"]';
 create function sl_keys(doc varchar(200)) returns varchar(100) language starlark as 'def main(doc): return ",".join(json.decode(jq("keys", doc)))';
@@ -106,11 +119,13 @@ Error in jq: unexpected EOF
 select name, language from mo_catalog.mo_user_defined_function where db = 'udf_starlark' order by name;
 ➤ name[12,100,0]  ¦  language[12,20,0]  𝄀
 sl_add  ¦  starlark  𝄀
+sl_big  ¦  starlark  𝄀
 sl_div  ¦  starlark  𝄀
 sl_flag  ¦  starlark  𝄀
 sl_half  ¦  starlark  𝄀
 sl_jq  ¦  starlark  𝄀
 sl_keys  ¦  starlark  𝄀
+sl_lambda  ¦  starlark  𝄀
 sl_none  ¦  starlark  𝄀
 sl_rep  ¦  starlark  𝄀
 sl_state  ¦  starlark  𝄀

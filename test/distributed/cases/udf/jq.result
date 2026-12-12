@@ -81,6 +81,13 @@ invalid input: jq function returned a string, expected INT
 create function jq_err(a int) returns int language jq as 'error("boom")';
 select jq_err(1);
 invalid input: jq function: error: boom
+create function jq_inf(a int) returns double language jq as 'if $a == 0 then infinite else 1e308 * 10 end';
+select jq_inf(0);
+Data truncation: data out of range: data type DOUBLE, jq function returned +Inf
+select jq_inf(1);
+Data truncation: data out of range: data type DOUBLE, jq function returned +Inf
+select __mo_jq_udf('{"definition_schema_version":1,"source":"1","arg_names":[]}', cast(null as bigint));
+not supported: function or operator '__mo_jq_udf'
 create function bad_syntax(a int) returns int language jq as '. +';
 invalid input: jq function: unexpected EOF
 create function bad_var(a int) returns int language jq as '$nope';
@@ -114,6 +121,7 @@ jq_args  ¦  jq  𝄀
 jq_err  ¦  jq  𝄀
 jq_flag  ¦  jq  𝄀
 jq_half  ¦  jq  𝄀
+jq_inf  ¦  jq  𝄀
 jq_mod  ¦  jq  𝄀
 jq_none  ¦  jq  𝄀
 jq_or  ¦  jq  𝄀

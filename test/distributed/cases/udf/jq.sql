@@ -61,6 +61,13 @@ select jq_str(1);
 create function jq_err(a int) returns int language jq as 'error("boom")';
 select jq_err(1);
 
+create function jq_inf(a int) returns double language jq as 'if $a == 0 then infinite else 1e308 * 10 end';
+select jq_inf(0);
+select jq_inf(1);
+
+-- The built-in behind a jq function is not callable from SQL.
+select __mo_jq_udf('{"definition_schema_version":1,"source":"1","arg_names":[]}', cast(null as bigint));
+
 -- The body is checked at CREATE; a rejected CREATE writes nothing.
 create function bad_syntax(a int) returns int language jq as '. +';
 create function bad_var(a int) returns int language jq as '$nope';

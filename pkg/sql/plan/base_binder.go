@@ -3674,6 +3674,12 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if function.IsScriptUdfBuiltin(funcName) {
+		// These run whatever body they are given. Only bindScriptUdf, after
+		// resolving the catalog revision and recording it as a plan
+		// dependency, may call them.
+		return nil, moerr.NewNotSupportedf(b.GetContext(), "function or operator '%s'", funcName)
+	}
 	if strings.EqualFold(funcName, "values") {
 		// VALUES in a nested ODKU subquery still names the incoming row of
 		// that assignment owner. Count query blocks, skipping binderless

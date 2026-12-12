@@ -174,7 +174,7 @@ var starlarkUdfFileOptions = syntax.FileOptions{
 // one value may be called from several threads.
 type starlarkRoutine struct {
 	handler string
-	fn      starlark.Callable
+	fn      *starlark.Function
 }
 
 // starlarkCtxKey holds the query context in a thread, for builtins that run
@@ -214,35 +214,35 @@ func compileStarlarkRoutine(ctx context.Context, body StarlarkRoutineBody, nargs
 	if !ok {
 		return nil, moerr.NewInvalidInputf(ctx, "Starlark function body does not define handler %q", body.Handler)
 	}
-	fn, ok := value.(starlark.Callable)
+	// Only a def or lambda declares a signature that CREATE can check; a
+	// builtin or other callable would fail on the first row instead.
+	def, ok := value.(*starlark.Function)
 	if !ok {
-		return nil, moerr.NewInvalidInputf(ctx, "Starlark handler %q is a %s, not a function", body.Handler, value.Type())
+		return nil, moerr.NewInvalidInputf(ctx, "Starlark handler %q is a %s, not a function defined by def or lambda", body.Handler, value.Type())
 	}
-	if def, ok := fn.(*starlark.Function); ok {
-		positional := def.NumParams() - def.NumKwonlyParams()
-		if def.HasVarargs() {
-			positional--
-		}
-		if def.HasKwargs() {
-			positional--
-		}
-		required := 0
-		for i := 0; i < positional; i++ {
-			if def.ParamDefault(i) == nil {
-				required++
-			}
-		}
-		for i := positional; i < positional+def.NumKwonlyParams(); i++ {
-			if def.ParamDefault(i) == nil {
-				// Calls pass arguments by position only.
-				return nil, moerr.NewInvalidInputf(ctx, "Starlark handler %q has a required keyword-only parameter", body.Handler)
-			}
-		}
-		if required > nargs || (positional < nargs && !def.HasVarargs()) {
-			return nil, moerr.NewInvalidInputf(ctx, "Starlark handler %q cannot be called with %d arguments", body.Handler, nargs)
+	positional := def.NumParams() - def.NumKwonlyParams()
+	if def.HasVarargs() {
+		positional--
+	}
+	if def.HasKwargs() {
+		positional--
+	}
+	required := 0
+	for i := 0; i < positional; i++ {
+		if def.ParamDefault(i) == nil {
+			required++
 		}
 	}
-	return &starlarkRoutine{handler: body.Handler, fn: fn}, nil
+	for i := positional; i < positional+def.NumKwonlyParams(); i++ {
+		if def.ParamDefault(i) == nil {
+			// Calls pass arguments by position only.
+			return nil, moerr.NewInvalidInputf(ctx, "Starlark handler %q has a required keyword-only parameter", body.Handler)
+		}
+	}
+	if required > nargs || (positional < nargs && !def.HasVarargs()) {
+		return nil, moerr.NewInvalidInputf(ctx, "Starlark handler %q cannot be called with %d arguments", body.Handler, nargs)
+	}
+	return &starlarkRoutine{handler: body.Handler, fn: def}, nil
 }
 
 // ValidateStarlarkRoutine checks a catalog body the way the first call will:
@@ -462,7 +462,7 @@ func newStarlarkResultWriter(ctx context.Context, handler string, result vector.
 			if !ok {
 				return mismatch(value)
 			}
-			if !math.IsInf(f, 0) && !math.IsNaN(f) && math.Abs(f) > math.MaxFloat32 {
+			if !scriptFloatInRange(f, math.MaxFloat32) {
 				return outOfRange(value)
 			}
 			return rs.Append(float32(f), false)
@@ -476,6 +476,9 @@ func newStarlarkResultWriter(ctx context.Context, handler string, result vector.
 			f, ok := starlark.AsFloat(value)
 			if !ok {
 				return mismatch(value)
+			}
+			if !scriptFloatInRange(f, math.MaxFloat64) {
+				return outOfRange(value)
 			}
 			return rs.Append(f, false)
 		}, nil

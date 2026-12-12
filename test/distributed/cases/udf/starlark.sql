@@ -62,6 +62,19 @@ execute s1 using @a, @b;
 create or replace function sl_add(a int, b int) returns int language starlark as 'def main(a, b): return a * b';
 execute s1 using @a, @b;
 deallocate prepare s1;
+-- FLOAT and DOUBLE results are finite and in range.
+create function sl_big(a int) returns double language starlark as 'def main(a): return int("1" + "0" * 400) if a else float("inf")';
+select sl_big(1);
+select sl_big(0);
+
+-- A handler must be a def or lambda, whose arity CREATE can check.
+create function sl_len(s varchar(10)) returns int language starlark as 'main = len';
+create function sl_lambda(s varchar(10)) returns int language starlark as 'main = lambda s: len(s)';
+select sl_lambda('abc');
+
+-- The built-in behind a Starlark function is not callable from SQL.
+select __mo_starlark_udf('{"definition_schema_version":1,"handler":"main","source":"def main(): return 1"}', cast(null as bigint));
+
 -- json and jq(query, json_text) are available; jq returns JSON text.
 create function sl_jq(doc varchar(200), q varchar(50)) returns text language starlark as 'def main(doc, q): return None if doc == None else jq(q, doc)';
 create function sl_total(doc varchar(200)) returns double language starlark as 'def main(doc):\n    d = json.decode(doc)\n    return d["price"] * d["qty"]';

@@ -376,7 +376,7 @@ func newJqResultWriter(ctx context.Context, result vector.FunctionResultWrapper)
 			if !ok {
 				return mismatch(value)
 			}
-			if !math.IsInf(f, 0) && !math.IsNaN(f) && math.Abs(f) > math.MaxFloat32 {
+			if !scriptFloatInRange(f, math.MaxFloat32) {
 				return outOfRange(value)
 			}
 			return rs.Append(float32(f), false)
@@ -390,6 +390,9 @@ func newJqResultWriter(ctx context.Context, result vector.FunctionResultWrapper)
 			f, ok := jqFloat(value)
 			if !ok {
 				return mismatch(value)
+			}
+			if !scriptFloatInRange(f, math.MaxFloat64) {
+				return outOfRange(value)
 			}
 			return rs.Append(f, false)
 		}, nil

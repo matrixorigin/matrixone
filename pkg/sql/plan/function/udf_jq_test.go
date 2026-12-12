@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -220,6 +221,31 @@ func TestJqUdfEval(t *testing.T) {
 	runJqUdfCase(t, "fraction into int", `$a / 2`, []string{"a"},
 		[]FunctionTestInput{NewFunctionTestInput(i64, []int64{3}, nil)},
 		NewFunctionTestResult(i64, true, nil, nil))
+
+	f32, f64 := types.T_float32.ToType(), types.T_float64.ToType()
+	for _, c := range []struct {
+		info, source string
+		typ          types.Type
+		want         any
+	}{
+		{"max float32", `3.4028234663852886e38`, f32, []float32{math.MaxFloat32}},
+		{"max float64", `1.7976931348623157e308`, f64, []float64{math.MaxFloat64}},
+		{"big integer as float64", `100000000000000000000`, f64, []float64{1e20}},
+	} {
+		runJqUdfCase(t, c.info, c.source, nil, nil, NewFunctionTestResult(c.typ, false, c.want, nil))
+	}
+	for _, c := range []struct {
+		info, source string
+		typ          types.Type
+	}{
+		{"float32 overflow", `3.5e38`, f32},
+		{"float64 overflow", `1.7976931348623157e308 * 10`, f64},
+		{"big integer beyond float32", `1000000000000000000000000000000000000000`, f32},
+		{"infinity", `infinite`, f64},
+		{"NaN", `nan`, f64},
+	} {
+		runJqUdfCase(t, c.info, c.source, nil, nil, NewFunctionTestResult(c.typ, true, nil, nil))
+	}
 
 	runJqUdfCase(t, "int8 out of range", `$a * 100`, []string{"a"},
 		[]FunctionTestInput{NewFunctionTestInput(types.T_int8.ToType(), []int8{2}, nil)},
