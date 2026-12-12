@@ -18,8 +18,6 @@ import (
 	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -215,19 +213,15 @@ func windowRowIsNull(vec *vector.Vector, row int) bool {
 }
 
 type sumAvgExec[T float64 | int64 | uint64, A types.Ints | types.UInts | types.Floats | types.MoYear] struct {
-	aggExec
-	isSum              bool
-	exactAvg           bool
-	ofCheck            func(T, T, T) error
-	windowNonNullCount int64
+	*aggExec
+	isSum    bool
+	exactAvg bool
+	ofCheck  func(T, T, T) error
+	// live counts the non-NULL rows of a sliding window frame.
+	live *int64
 }
 
-func (*sumAvgExec[T, A]) sourcePreservingMerge() {}
-
 func (exec *sumAvgExec[T, A]) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-	}
 	vec := vectors[0]
 	if groupIndex == -1 || vec.IsNull(uint64(row)) {
 		return nil
@@ -258,20 +252,6 @@ func (exec *sumAvgExec[T, A]) Fill(groupIndex int, row int, vectors []*vector.Ve
 	return nil
 }
 
-func (exec *sumAvgExec[T, A]) windowSlidingSupported() bool {
-	if exec.IsDistinct() {
-		return false
-	}
-	// Floating subtraction can change results for infinities and accumulate
-	// rounding drift. Keep those inputs on the ordinary frame evaluator.
-	switch exec.aggInfo.argTypes[0].Oid {
-	case types.T_float32, types.T_float64:
-		return false
-	default:
-		return true
-	}
-}
-
 func (exec *sumAvgExec[T, A]) addWindowRow(row int, vectors []*vector.Vector) error {
 	vec := vectors[0]
 	if windowRowIsNull(vec, row) {
@@ -292,7 +272,7 @@ func (exec *sumAvgExec[T, A]) addWindowRow(row int, vectors []*vector.Vector) er
 	} else {
 		vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])[0]++
 	}
-	exec.windowNonNullCount++
+	*exec.live++
 	return nil
 }
 
@@ -301,7 +281,7 @@ func (exec *sumAvgExec[T, A]) removeWindowRow(row int, vectors []*vector.Vector)
 	if windowRowIsNull(vec, row) {
 		return nil
 	}
-	if exec.windowNonNullCount <= 0 {
+	if *exec.live <= 0 {
 		return moerr.NewInternalErrorNoCtx("sliding SUM/AVG state is empty")
 	}
 	if vec.IsConst() {
@@ -310,7 +290,7 @@ func (exec *sumAvgExec[T, A]) removeWindowRow(row int, vectors []*vector.Vector)
 	value := T(vector.MustFixedColNoTypeCheck[A](vec)[row])
 	sums := chunkArr[T](exec.state[0].vecs[0])
 	sums[0] -= value
-	exec.windowNonNullCount--
+	*exec.live--
 	if !exec.isSum {
 		counts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
 		if counts[0] <= 0 {
@@ -318,27 +298,13 @@ func (exec *sumAvgExec[T, A]) removeWindowRow(row int, vectors []*vector.Vector)
 		}
 		counts[0]--
 	}
-	if exec.windowNonNullCount == 0 {
+	if *exec.live == 0 {
 		sums[0] = 0
 		if exec.isSum {
 			exec.state[0].vecs[0].SetNull(0)
 		}
 	}
 	return nil
-}
-
-func (exec *sumAvgExec[T, A]) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.bulkFillDistinctArgs(groupIndex, vectors)
-	}
-	if exec.isSum {
-		return exec.bulkFillSumSingleGroup(groupIndex, vectors)
-	}
-	return exec.bulkFillAvgSingleGroup(groupIndex, vectors)
-}
-
-func (exec *sumAvgExec[T, A]) bulkFillSumSingleGroup(groupIndex int, vectors []*vector.Vector) error {
-	return exec.bulkFillSumRange(groupIndex, 0, vectors[0].Length(), vectors)
 }
 
 func (exec *sumAvgExec[T, A]) bulkFillSumRange(groupIndex, offset, n int, vectors []*vector.Vector) error {
@@ -402,10 +368,6 @@ func (exec *sumAvgExec[T, A]) bulkFillSumRange(groupIndex, offset, n int, vector
 	return nil
 }
 
-func (exec *sumAvgExec[T, A]) bulkFillAvgSingleGroup(groupIndex int, vectors []*vector.Vector) error {
-	return exec.bulkFillAvgRange(groupIndex, 0, vectors[0].Length(), vectors)
-}
-
 func (exec *sumAvgExec[T, A]) bulkFillAvgRange(groupIndex, offset, n int, vectors []*vector.Vector) error {
 	vec := vectors[0]
 	if n == 0 {
@@ -467,9 +429,6 @@ func (exec *sumAvgExec[T, A]) bulkFillAvgRange(groupIndex, offset, n int, vector
 }
 
 func (exec *sumAvgExec[T, A]) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.batchFillArgs(offset, groups, vectors, true)
-	}
 	if exec.isSum {
 		return exec.batchFillSum(offset, groups, vectors)
 	}
@@ -690,15 +649,7 @@ func (exec *sumAvgExec[T, A]) batchFillAvg(offset int, groups []uint64, vectors 
 	return nil
 }
 
-func (exec *sumAvgExec[T, A]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *sumAvgExec[T, A]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*sumAvgExec[T, A])
-	if exec.IsDistinct() {
-		return exec.batchMergeArgs(&other.aggExec, offset, groups, true)
-	}
+func (exec *sumAvgExec[T, A]) BatchMerge(other *aggExec, offset int, groups []uint64) error {
 
 	for i, grp := range groups {
 		if grp == GroupNotMatched {
@@ -740,122 +691,6 @@ func (exec *sumAvgExec[T, A]) BatchMerge(next AggFuncExec, offset int, groups []
 		}
 	}
 	return nil
-}
-
-func (exec *sumAvgExec[T, A]) SetExtraInformation(partialResult any, _ int) error {
-	return nil
-}
-
-func (exec *sumAvgExec[T, A]) Flush() (_ []*vector.Vector, retErr error) {
-	if exec.exactAvg {
-		return exec.flushExactAvg()
-	}
-
-	resultType := exec.aggInfo.retType
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(exec.mp)
-				}
-			}
-		}
-	}()
-
-	if exec.IsDistinct() {
-		for i := range vecs {
-			var err error
-			vecs[i], err = exec.allocation.newVector(resultType, exec.mp)
-			if err != nil {
-				return nil, err
-			}
-			if err := vecs[i].PreExtend(int(exec.state[i].length), exec.mp); err != nil {
-				return nil, err
-			}
-		}
-		for i := range vecs {
-			for j := 0; j < int(exec.state[i].length); j++ {
-				if exec.state[i].argCnt[j] == 0 {
-					if err := vector.AppendNull(vecs[i], exec.mp); err != nil {
-						return nil, err
-					}
-					continue
-				} else {
-					sum := T(0)
-					xcnt := 0
-					err := exec.state[i].iterWithValue(uint16(j), func(k, stored []byte) error {
-						ptr := util.UnsafeFromBytes[A](aggPayloadFromKeyValue(&exec.aggInfo, k, stored))
-						tmp := sum + T(*ptr)
-						if err := exec.ofCheck(sum, T(*ptr), tmp); err != nil {
-							return err
-						}
-						sum = tmp
-						xcnt++
-						return nil
-					})
-
-					if err != nil {
-						return nil, err
-					}
-					if int(exec.state[i].argCnt[j]) != xcnt {
-						panic(moerr.NewInternalErrorNoCtxf("invalid count: %d for y: %d, expected: %d", xcnt, j, exec.state[i].argCnt[j]))
-					}
-
-					if exec.isSum {
-						if err := vector.AppendFixed(vecs[i], sum, false, exec.mp); err != nil {
-							return nil, err
-						}
-					} else {
-						if err := vector.AppendFixed(vecs[i], float64(sum)/float64(exec.state[i].argCnt[j]), false, exec.mp); err != nil {
-							return nil, err
-						}
-					}
-				}
-			}
-		}
-	} else {
-		for i := range vecs {
-			sumVec := exec.state[i].vecs[0]
-			sums := vector.MustFixedColNoTypeCheck[T](sumVec)
-
-			// transfer sumVec
-			vecs[i] = resultRows(sumVec)
-			exec.state[i].vecs[0] = nil
-
-			if !exec.isSum {
-				// hack: avgs will reuse sums slice, float64 and int64 are the same size.
-				avgs := util.UnsafeSliceCast[float64](sums)
-				cntVec := exec.state[i].vecs[1]
-				cnts := vector.MustFixedColNoTypeCheck[int64](cntVec)
-				if err := preflightNullsForZeroCounts(sumVec, cnts, exec.mp); err != nil {
-					return nil, err
-				}
-				for j, cnt := range cnts {
-					if cnt == 0 {
-						sumVec.SetNull(uint64(j))
-					} else {
-						avg := float64(sums[j]) / float64(cnt)
-						avgs[j] = avg
-					}
-				}
-				// free cntVec
-				cntVec.Free(exec.mp)
-				exec.state[i].vecs[1] = nil
-			}
-
-			// Fix result type.   note that for avg, the result type is
-			// float64, for any int/uint type, the sum type is int64/uint64.
-			// they are different types but SAME SIZE.   Let's just fix the
-			// result type and be happy.
-			*sumVec.GetType() = resultType
-
-			// done transfer,
-			exec.state[i].length = 0
-			exec.state[i].capacity = 0
-		}
-	}
-	return vecs, nil
 }
 
 func decimal128FromNativeSum[T float64 | int64 | uint64](sum T) types.Decimal128 {
@@ -942,187 +777,6 @@ func nativeIntegerAvg128[T float64 | int64 | uint64](sum T, count int64, resultT
 		return decAvg(decimal128FromNativeSum(sum), count, 0, resultType)
 	}
 	return avg, nil
-}
-
-// flushExactAvg converts the native integer accumulator to the declared
-// Decimal128/Decimal256 result only once per group. Row and batch filling stay
-// on the compact integer path, which is important for the common INT AVG
-// workload while still producing exact, scale-aware results.
-func (exec *sumAvgExec[T, A]) flushExactAvg() (_ []*vector.Vector, retErr error) {
-	resultType := exec.aggInfo.retType
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, vec := range vecs {
-				if vec != nil {
-					vec.Free(exec.mp)
-				}
-			}
-		}
-	}()
-
-	if exec.IsDistinct() {
-		for i := range vecs {
-			var err error
-			vecs[i], err = exec.allocation.newVector(resultType, exec.mp)
-			if err != nil {
-				return nil, err
-			}
-			if err = vecs[i].PreExtend(int(exec.state[i].length), exec.mp); err != nil {
-				return nil, err
-			}
-			for j := 0; j < int(exec.state[i].length); j++ {
-				count := exec.state[i].argCnt[j]
-				if count == 0 {
-					if err = vector.AppendNull(vecs[i], exec.mp); err != nil {
-						return nil, err
-					}
-					continue
-				}
-				var sum T
-				xcnt := 0
-				err = exec.state[i].iterWithValue(uint16(j), func(k, stored []byte) error {
-					ptr := util.UnsafeFromBytes[A](aggPayloadFromKeyValue(&exec.aggInfo, k, stored))
-					value := T(*ptr)
-					result := sum + value
-					if err := exec.ofCheck(sum, value, result); err != nil {
-						return err
-					}
-					sum = result
-					xcnt++
-					return nil
-				})
-				if err != nil {
-					return nil, err
-				}
-				if int(count) != xcnt {
-					panic(moerr.NewInternalErrorNoCtxf("invalid count: %d for y: %d, expected: %d", xcnt, j, count))
-				}
-				var avg any
-				if resultType.Oid == types.T_decimal256 {
-					avg, err = decAvg[types.Decimal256](
-						decimal256FromNativeSum(sum), int64(count), 0, resultType)
-				} else {
-					var avg128 types.Decimal128
-					avg128, err = decimal128NativeIntegerAvg(sum, int64(count), resultType.Scale)
-					if err != nil {
-						avg128, err = decAvg[types.Decimal128](
-							decimal128FromNativeSum(sum), int64(count), 0, resultType)
-					}
-					avg = avg128
-				}
-				if err != nil {
-					return nil, err
-				}
-				if err = appendNativeAvgResult(vecs[i], avg, exec.mp); err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else {
-		for i := range vecs {
-			sumVec := exec.state[i].vecs[0]
-			sums := vector.MustFixedColNoTypeCheck[T](sumVec)
-			cntVec := exec.state[i].vecs[1]
-			cnts := vector.MustFixedColNoTypeCheck[int64](cntVec)
-
-			var err error
-			vecs[i], err = exec.allocation.newVector(resultType, exec.mp)
-			if err != nil {
-				return nil, err
-			}
-			if err = vecs[i].PreExtend(int(exec.state[i].length), exec.mp); err != nil {
-				return nil, err
-			}
-			// Build the whole fixed-width result in one append so the common
-			// non-DISTINCT path does not pay per-group vector metadata/allocation
-			// overhead. Wide integer constant expressions use Decimal256 here;
-			// their native accumulator is still kept on the compact integer path.
-			if resultType.Oid == types.T_decimal128 {
-				values := make([]types.Decimal128, exec.state[i].length)
-				nulls := make([]bool, exec.state[i].length)
-				for j, count := range cnts {
-					if count == 0 {
-						nulls[j] = true
-						continue
-					}
-					avg, avgErr := nativeIntegerAvg128(sums[j], count, resultType)
-					if avgErr != nil {
-						return nil, avgErr
-					}
-					values[j] = avg
-				}
-				if err = vector.AppendFixedList(vecs[i], values, nulls, exec.mp); err != nil {
-					return nil, err
-				}
-				sumVec.Free(exec.mp)
-				cntVec.Free(exec.mp)
-				exec.state[i].vecs[0] = nil
-				exec.state[i].vecs[1] = nil
-				exec.state[i].length = 0
-				exec.state[i].capacity = 0
-				continue
-			}
-			if resultType.Oid == types.T_decimal256 {
-				values := make([]types.Decimal256, exec.state[i].length)
-				nulls := make([]bool, exec.state[i].length)
-				for j, count := range cnts {
-					if count == 0 {
-						nulls[j] = true
-						continue
-					}
-					values[j], err = decAvg[types.Decimal256](
-						decimal256FromNativeSum(sums[j]), count, 0, resultType)
-					if err != nil {
-						return nil, err
-					}
-				}
-				if err = vector.AppendFixedList(vecs[i], values, nulls, exec.mp); err != nil {
-					return nil, err
-				}
-				sumVec.Free(exec.mp)
-				cntVec.Free(exec.mp)
-				exec.state[i].vecs[0] = nil
-				exec.state[i].vecs[1] = nil
-				exec.state[i].length = 0
-				exec.state[i].capacity = 0
-				continue
-			}
-			for j, count := range cnts {
-				if count == 0 {
-					err = vector.AppendNull(vecs[i], exec.mp)
-				} else {
-					var avg any
-					avg, err = decAvg[types.Decimal128](
-						decimal128FromNativeSum(sums[j]), count, 0, resultType)
-					if err == nil {
-						err = appendNativeAvgResult(vecs[i], avg, exec.mp)
-					}
-				}
-				if err != nil {
-					return nil, err
-				}
-			}
-			sumVec.Free(exec.mp)
-			cntVec.Free(exec.mp)
-			exec.state[i].vecs[0] = nil
-			exec.state[i].vecs[1] = nil
-			exec.state[i].length = 0
-			exec.state[i].capacity = 0
-		}
-	}
-	return vecs, nil
-}
-
-func appendNativeAvgResult(vec *vector.Vector, value any, mp *mpool.MPool) error {
-	switch value := value.(type) {
-	case types.Decimal128:
-		return vector.AppendFixed(vec, value, false, mp)
-	case types.Decimal256:
-		return vector.AppendFixed(vec, value, false, mp)
-	default:
-		return moerr.NewInternalErrorNoCtxf("unsupported native AVG result type %T", value)
-	}
 }
 
 type sumAvgDecimalArg interface {
@@ -1213,19 +867,15 @@ func decimalStateMinus[S sumAvgDecimalState](value S) S {
 }
 
 type sumAvgDecExec[A sumAvgDecimalArg, S sumAvgDecimalState] struct {
-	aggExec
-	isSum              bool
-	localAddSafe       bool // true when state type is wider than arg type (overflow impossible in local buffer)
-	narrowAvgResult    bool // AVG: Decimal256 state with a declared Decimal128 result
-	windowNonNullCount int64
+	*aggExec
+	isSum           bool
+	localAddSafe    bool // true when state type is wider than arg type (overflow impossible in local buffer)
+	narrowAvgResult bool // AVG: Decimal256 state with a declared Decimal128 result
+	// live counts the non-NULL rows of a sliding window frame.
+	live *int64
 }
 
-func (*sumAvgDecExec[A, S]) sourcePreservingMerge() {}
-
 func (exec *sumAvgDecExec[A, S]) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-	}
 	if err := exec.widenIfNarrow(); err != nil {
 		return err
 	}
@@ -1256,10 +906,6 @@ func (exec *sumAvgDecExec[A, S]) Fill(groupIndex int, row int, vectors []*vector
 	return nil
 }
 
-func (exec *sumAvgDecExec[A, S]) windowSlidingSupported() bool {
-	return !exec.IsDistinct() && exec.localAddSafe
-}
-
 func (exec *sumAvgDecExec[A, S]) addWindowRow(row int, vectors []*vector.Vector) error {
 	if err := exec.widenIfNarrow(); err != nil {
 		return err
@@ -1283,7 +929,7 @@ func (exec *sumAvgDecExec[A, S]) addWindowRow(row int, vectors []*vector.Vector)
 	} else {
 		vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])[0]++
 	}
-	exec.windowNonNullCount++
+	*exec.live++
 	return nil
 }
 
@@ -1295,7 +941,7 @@ func (exec *sumAvgDecExec[A, S]) removeWindowRow(row int, vectors []*vector.Vect
 	if windowRowIsNull(vec, row) {
 		return nil
 	}
-	if exec.windowNonNullCount <= 0 {
+	if *exec.live <= 0 {
 		return moerr.NewInternalErrorNoCtx("sliding SUM/AVG state is empty")
 	}
 	if vec.IsConst() {
@@ -1305,7 +951,7 @@ func (exec *sumAvgDecExec[A, S]) removeWindowRow(row int, vectors []*vector.Vect
 		vector.MustFixedColNoTypeCheck[A](vec)[row], exec.aggInfo.argTypes[0].Scale)
 	sums := chunkArr[S](exec.state[0].vecs[0])
 	sums[0] = decimalStateAddUnchecked(sums[0], decimalStateMinus(value))
-	exec.windowNonNullCount--
+	*exec.live--
 	if !exec.isSum {
 		counts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
 		if counts[0] <= 0 {
@@ -1313,7 +959,7 @@ func (exec *sumAvgDecExec[A, S]) removeWindowRow(row int, vectors []*vector.Vect
 		}
 		counts[0]--
 	}
-	if exec.windowNonNullCount == 0 {
+	if *exec.live == 0 {
 		var zero S
 		sums[0] = zero
 		if exec.isSum {
@@ -1321,23 +967,6 @@ func (exec *sumAvgDecExec[A, S]) removeWindowRow(row int, vectors []*vector.Vect
 		}
 	}
 	return nil
-}
-
-func (exec *sumAvgDecExec[A, S]) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.bulkFillDistinctArgs(groupIndex, vectors)
-	}
-	if err := exec.widenIfNarrow(); err != nil {
-		return err
-	}
-	if exec.isSum {
-		return exec.bulkFillSumSingleGroup(groupIndex, vectors)
-	}
-	return exec.bulkFillAvgSingleGroup(groupIndex, vectors)
-}
-
-func (exec *sumAvgDecExec[A, S]) bulkFillSumSingleGroup(groupIndex int, vectors []*vector.Vector) error {
-	return exec.bulkFillSumRange(groupIndex, 0, vectors[0].Length(), vectors)
 }
 
 func (exec *sumAvgDecExec[A, S]) bulkFillSumRange(groupIndex, offset, n int, vectors []*vector.Vector) error {
@@ -1403,10 +1032,6 @@ func (exec *sumAvgDecExec[A, S]) bulkFillSumRange(groupIndex, offset, n int, vec
 		return err
 	}
 	return nil
-}
-
-func (exec *sumAvgDecExec[A, S]) bulkFillAvgSingleGroup(groupIndex int, vectors []*vector.Vector) error {
-	return exec.bulkFillAvgRange(groupIndex, 0, vectors[0].Length(), vectors)
 }
 
 func (exec *sumAvgDecExec[A, S]) bulkFillAvgRange(groupIndex, offset, n int, vectors []*vector.Vector) error {
@@ -1484,7 +1109,7 @@ func (exec *sumAvgDecExec[A, S]) denseFillApplies(groups []uint64) bool {
 // BatchFillCounted is BatchFill taking the rows of each group from counts
 // on its narrow path.
 func (exec *sumAvgDecExec[A, S]) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
-	if !exec.IsDistinct() && exec.denseFillApplies(groups) && !vectors[0].IsConstNull() && len(groups) > 0 {
+	if exec.denseFillApplies(groups) && !vectors[0].IsConstNull() && len(groups) > 0 {
 		if done, err := exec.batchFillNarrowCounted(offset, groups, vectors[0], counts); done {
 			return err
 		}
@@ -1493,9 +1118,6 @@ func (exec *sumAvgDecExec[A, S]) BatchFillCounted(offset int, groups []uint64, v
 }
 
 func (exec *sumAvgDecExec[A, S]) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.batchFillArgs(offset, groups, vectors, true)
-	}
 	if exec.denseFillApplies(groups) {
 		return exec.batchFillDense(offset, groups, vectors[0])
 	}
@@ -1725,16 +1347,8 @@ func (exec *sumAvgDecExec[A, S]) batchFillAvg(offset int, groups []uint64, vecto
 	return nil
 }
 
-func (exec *sumAvgDecExec[A, S]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *sumAvgDecExec[A, S]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
+func (exec *sumAvgDecExec[A, S]) BatchMerge(other *aggExec, offset int, groups []uint64) error {
 	var err error
-	other := next.(*sumAvgDecExec[A, S])
-	if exec.IsDistinct() {
-		return exec.batchMergeArgs(&other.aggExec, offset, groups, true)
-	}
 	if err = exec.widenIfNarrow(); err != nil {
 		return err
 	}
@@ -1777,10 +1391,6 @@ func (exec *sumAvgDecExec[A, S]) BatchMerge(next AggFuncExec, offset int, groups
 			cnts1[y1] += cnts2[y2]
 		}
 	}
-	return nil
-}
-
-func (exec *sumAvgDecExec[A, S]) SetExtraInformation(partialResult any, _ int) error {
 	return nil
 }
 
@@ -2028,294 +1638,184 @@ func sumAvgDecimalArgScale(typ types.Type) int32 {
 		return typ.Scale
 	}
 }
-
-func preflightNullsForZeroCounts(
-	result *vector.Vector,
-	counts []int64,
-	mp *mpool.MPool,
-) error {
-	for _, count := range counts {
-		if count == 0 {
-			return result.PreExtendNulls(len(counts), mp)
-		}
-	}
-	return nil
+func init() {
+	RegisterAggregate(AggIdOfSum, func(args []types.Type) (*AggregateDef, error) {
+		return sumAvgDef(true, args)
+	})
+	RegisterAggregate(AggIdOfAvg, func(args []types.Type) (*AggregateDef, error) {
+		return sumAvgDef(false, args)
+	})
 }
 
-func (exec *sumAvgDecExec[A, S]) Flush() (_ []*vector.Vector, retErr error) {
-	if err := exec.widenIfNarrow(); err != nil {
-		return nil, err
+// sumAvgDef picks the SUM or AVG kernels for the argument type.
+func sumAvgDef(isSum bool, args []types.Type) (*AggregateDef, error) {
+	if len(args) != 1 {
+		return nil, moerr.NewInternalErrorNoCtx("sum and avg take one argument")
 	}
-	var err error
-	resultType := exec.aggInfo.retType
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(exec.mp)
-				}
-			}
-		}
-	}()
-
-	if exec.IsDistinct() {
-		for i := range vecs {
-			var err error
-			vecs[i], err = exec.allocation.newVector(resultType, exec.mp)
-			if err != nil {
-				return nil, err
-			}
-			if err := vecs[i].PreExtend(int(exec.state[i].length), exec.mp); err != nil {
-				return nil, err
-			}
-		}
-
-		for i := range vecs {
-			for j := 0; j < int(exec.state[i].length); j++ {
-				if exec.state[i].argCnt[j] == 0 {
-					if err := vector.AppendNull(vecs[i], exec.mp); err != nil {
-						return nil, err
-					}
-					continue
-				} else {
-					var sum S
-					xcnt := 0
-
-					err = exec.state[i].iterWithValue(uint16(j), func(k, stored []byte) error {
-						ptr := util.UnsafeFromBytes[A](aggPayloadFromKeyValue(&exec.aggInfo, k, stored))
-						val := decimalStateFromArg[A, S](*ptr, exec.aggInfo.argTypes[0].Scale)
-						var fnerr error
-						if sum, fnerr = decimalStateAdd[S](sum, val); fnerr != nil {
-							return fnerr
-						}
-						xcnt++
-						return nil
-					})
-
-					if err != nil {
-						return nil, err
-					}
-					if int(exec.state[i].argCnt[j]) != xcnt {
-						panic(moerr.NewInternalErrorNoCtxf("invalid count: %d for y: %d, expected: %d", xcnt, j, exec.state[i].argCnt[j]))
-					}
-
-					if exec.isSum {
-						if err := validateDecimal256SumResult(sum, resultType); err != nil {
-							return nil, err
-						}
-						if err := vector.AppendFixed(vecs[i], sum, false, exec.mp); err != nil {
-							return nil, err
-						}
-					} else if exec.narrowAvgResult {
-						avg, err := narrowDecimal256Avg(
-							any(sum).(types.Decimal256), int64(exec.state[i].argCnt[j]),
-							sumAvgDecimalArgScale(exec.aggInfo.argTypes[0]), resultType)
-						if err != nil {
-							return nil, err
-						}
-						if err := vector.AppendFixed(vecs[i], avg, false, exec.mp); err != nil {
-							return nil, err
-						}
-					} else {
-						avg, err := decAvg(sum, int64(exec.state[i].argCnt[j]), sumAvgDecimalArgScale(exec.aggInfo.argTypes[0]), resultType)
-						if err != nil {
-							return nil, err
-						}
-						if err := vector.AppendFixed(vecs[i], avg, false, exec.mp); err != nil {
-							return nil, err
-						}
-					}
-				}
-			}
-		}
-	} else {
-		for i := range vecs {
-			sumVec := exec.state[i].vecs[0]
-			sums := vector.MustFixedColNoTypeCheck[S](sumVec)
-
-			if exec.isSum && resultType.Oid == types.T_decimal256 {
-				for j, sum := range sums {
-					if sumVec.IsNull(uint64(j)) {
-						continue
-					}
-					if err := validateDecimal256SumResult(sum, resultType); err != nil {
-						return nil, err
-					}
-				}
-			}
-
-			if !exec.isSum {
-				cntVec := exec.state[i].vecs[1]
-				cnts := vector.MustFixedColNoTypeCheck[int64](cntVec)
-				if exec.narrowAvgResult {
-					// A Decimal256 state cannot back the Decimal128 result
-					// vector; emit the narrowed mean into a fresh result.
-					resultVec, err := exec.allocation.newVector(resultType, exec.mp)
-					if err != nil {
-						return nil, err
-					}
-					for j, sum := range sums {
-						if cnts[j] == 0 {
-							if err := vector.AppendNull(resultVec, exec.mp); err != nil {
-								resultVec.Free(exec.mp)
-								return nil, err
-							}
-							continue
-						}
-						avg, err := narrowDecimal256Avg(
-							any(sum).(types.Decimal256), cnts[j],
-							sumAvgDecimalArgScale(exec.aggInfo.argTypes[0]), resultType)
-						if err != nil {
-							resultVec.Free(exec.mp)
-							return nil, err
-						}
-						if err := vector.AppendFixed(resultVec, avg, false, exec.mp); err != nil {
-							resultVec.Free(exec.mp)
-							return nil, err
-						}
-					}
-					sumVec.Free(exec.mp)
-					cntVec.Free(exec.mp)
-					exec.state[i].vecs[0] = nil
-					exec.state[i].vecs[1] = nil
-					exec.state[i].length = 0
-					exec.state[i].capacity = 0
-					vecs[i] = resultVec
-					continue
-				}
-				if err := preflightNullsForZeroCounts(sumVec, cnts, exec.mp); err != nil {
-					return nil, err
-				}
-				for j, cnt := range cnts {
-					if cnt == 0 {
-						sumVec.SetNull(uint64(j))
-					} else {
-						avg, err := decAvg(sums[j], cnt, sumAvgDecimalArgScale(exec.aggInfo.argTypes[0]), resultType)
-						if err != nil {
-							return nil, err
-						}
-						vector.SetFixedAtNoTypeCheck(sumVec, j, avg)
-					}
-				}
-				cntVec.Free(exec.mp)
-				exec.state[i].vecs[1] = nil
-			}
-
-			*sumVec.GetType() = resultType
-
-			// transfer sumVec
-			vecs[i] = resultRows(sumVec)
-			exec.state[i].vecs[0] = nil
-			exec.state[i].length = 0
-			exec.state[i].capacity = 0
-		}
-	}
-	return vecs, nil
-}
-
-func makeSumAvgExec(
-	mp *mpool.MPool, isSum bool,
-	aggID int64, isDistinct bool,
-	param types.Type) AggFuncExec {
-
+	param := args[0]
 	// typeswitch:partial sumAvgTypeCheck widens bf16/float16/float8/float4 to float32 and
 	// casts date/time/datetime/timestamp to decimal128 before binding; only year stays native
 	switch param.Oid {
 	case types.T_int8:
-		return newSumAvgExec[int64, int8](mp, int64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[int64, int8](int64OfCheck, isSum, param), nil
 	case types.T_int16:
-		return newSumAvgExec[int64, int16](mp, int64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[int64, int16](int64OfCheck, isSum, param), nil
 	case types.T_year:
-		return newSumAvgExec[int64, types.MoYear](mp, int64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[int64, types.MoYear](int64OfCheck, isSum, param), nil
 	case types.T_int32:
 		if isSum {
-			return newSumAvgDecExec[int32, types.Decimal128](mp, isSum, aggID, isDistinct, param)
+			return sumAvgDecDef[int32, types.Decimal128](isSum, param), nil
 		}
-		return newSumAvgExec[int64, int32](mp, int64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[int64, int32](int64OfCheck, isSum, param), nil
 	case types.T_int64:
 		if !isSum && AvgReturnType([]types.Type{param}).Oid == types.T_decimal256 {
-			return newSumAvgDecExec[int64, types.Decimal256](mp, isSum, aggID, isDistinct, param)
+			return sumAvgDecDef[int64, types.Decimal256](isSum, param), nil
 		}
-		return newSumAvgDecExec[int64, types.Decimal128](mp, isSum, aggID, isDistinct, param)
+		return sumAvgDecDef[int64, types.Decimal128](isSum, param), nil
 	case types.T_uint8:
-		return newSumAvgExec[uint64, uint8](mp, uint64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[uint64, uint8](uint64OfCheck, isSum, param), nil
 	case types.T_uint16:
-		return newSumAvgExec[uint64, uint16](mp, uint64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[uint64, uint16](uint64OfCheck, isSum, param), nil
 	case types.T_uint32:
-		return newSumAvgExec[uint64, uint32](mp, uint64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[uint64, uint32](uint64OfCheck, isSum, param), nil
 	case types.T_uint64:
 		if !isSum && AvgReturnType([]types.Type{param}).Oid == types.T_decimal256 {
-			return newSumAvgDecExec[uint64, types.Decimal256](mp, isSum, aggID, isDistinct, param)
+			return sumAvgDecDef[uint64, types.Decimal256](isSum, param), nil
 		}
-		return newSumAvgDecExec[uint64, types.Decimal128](mp, isSum, aggID, isDistinct, param)
+		return sumAvgDecDef[uint64, types.Decimal128](isSum, param), nil
 	case types.T_bit:
-		return newSumAvgExec[uint64, uint64](mp, uint64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[uint64, uint64](uint64OfCheck, isSum, param), nil
 	case types.T_float32:
-		return newSumAvgExec[float64, float32](mp, float64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[float64, float32](float64OfCheck, isSum, param), nil
 	case types.T_float64:
-		return newSumAvgExec[float64, float64](mp, float64OfCheck, isSum, aggID, isDistinct, param)
+		return sumAvgNativeDef[float64, float64](float64OfCheck, isSum, param), nil
 	case types.T_decimal64:
 		if isSum && SumReturnType([]types.Type{param}).Oid == types.T_decimal256 {
-			return newSumAvgDecExec[types.Decimal64, types.Decimal256](mp, isSum, aggID, isDistinct, param)
+			return sumAvgDecDef[types.Decimal64, types.Decimal256](isSum, param), nil
 		}
-		return newSumDecimal64FastExec(mp, isSum, aggID, isDistinct, param)
+		return sumDecimal64FastDef(isSum, param), nil
 	case types.T_decimal128:
 		if isSum && SumReturnType([]types.Type{param}).Oid == types.T_decimal256 {
-			return newSumAvgDecExec[types.Decimal128, types.Decimal256](mp, isSum, aggID, isDistinct, param)
+			return sumAvgDecDef[types.Decimal128, types.Decimal256](isSum, param), nil
 		}
 		if !isSum && avgDecimal128UsesWideSumState(param) {
-			return newSumAvgDecExec[types.Decimal128, types.Decimal256](mp, isSum, aggID, isDistinct, param)
+			return sumAvgDecDef[types.Decimal128, types.Decimal256](isSum, param), nil
 		}
-		return newSumDecimal128FastExec(mp, isSum, aggID, isDistinct, param)
+		return sumDecimal128FastDef(isSum, param), nil
 	case types.T_decimal256:
-		return newSumAvgDecExec[types.Decimal256, types.Decimal256](mp, isSum, aggID, isDistinct, param)
-	default:
-		panic(moerr.NewInternalErrorNoCtxf("unsupported type '%v' for sum/avg", param.Oid))
+		return sumAvgDecDef[types.Decimal256, types.Decimal256](isSum, param), nil
 	}
+	return nil, moerr.NewInternalErrorNoCtxf("unsupported type '%v' for sum/avg", param.Oid)
 }
 
-func newSumAvgExec[T float64 | int64 | uint64, A types.Ints | types.UInts | types.Floats | types.MoYear](mp *mpool.MPool, ofCheck func(T, T, T) error, isSum bool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
-	var exec sumAvgExec[T, A]
-	exec.mp = mp
-	exec.isSum = isSum
-	exec.ofCheck = ofCheck
-	var rt types.Type
+// sumAvgNativeDef is SUM or AVG of an integer, YEAR, BIT or float argument,
+// summed in T. A SUM keeps the sum, NULL until a row reaches the group,
+// which is the result. An AVG keeps the sum and the count, from 0; an
+// integer AVG is a decimal, made from them once per group.
+func sumAvgNativeDef[T float64 | int64 | uint64, A types.Ints | types.UInts | types.Floats | types.MoYear](
+	ofCheck func(T, T, T) error, isSum bool, param types.Type,
+) *AggregateDef {
 	sumTyp := SumReturnType([]types.Type{param})
-	avgTyp := AvgReturnType([]types.Type{param})
+	def := &AggregateDef{Name: "sum_avg_native", Args: []types.Type{param}}
+	exactAvg := false
 	if isSum {
-		rt = sumTyp
+		def.Result = sumTyp
+		def.State = []StateColumn{{Type: sumTyp, Init: InitNull}}
 	} else {
-		rt = avgTyp
-		exec.exactAvg = rt.Oid == types.T_decimal128 || rt.Oid == types.T_decimal256
-	}
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		isDistinct: isDistinct,
-		argTypes:   []types.Type{param},
-		retType:    rt,
-		emptyNull:  isSum,
-		saveArg:    isDistinct,
-	}
-
-	if isSum {
-		exec.aggInfo.stateTypes = []types.Type{sumTyp}
-	} else {
+		def.Result = AvgReturnType([]types.Type{param})
+		exactAvg = def.Result.Oid.IsDecimal()
 		// AVG keeps its native integer accumulator even when SUM of the same
 		// argument exposes a DECIMAL result.
 		stateType := sumTyp
 		if param.Oid == types.T_int32 {
 			stateType = types.T_int64.ToType()
 		}
-		exec.aggInfo.stateTypes = []types.Type{stateType, types.T_int64.ToType()}
+		def.State = []StateColumn{
+			{Type: stateType, Init: InitZero},
+			{Type: types.T_int64.ToType(), Init: InitZero},
+		}
 	}
-	return &exec
+	kernel := func(s *States) sumAvgExec[T, A] {
+		return sumAvgExec[T, A]{aggExec: s.ae, isSum: isSum, exactAvg: exactAvg, ofCheck: ofCheck}
+	}
+	def.Step = func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+		exec := kernel(s)
+		if len(groups) == 1 {
+			return exec.Fill(int(groups[0])-1, offset, args)
+		}
+		return exec.BatchFill(offset, groups, args)
+	}
+	def.Combine = func(dst *States, groups []uint64, src *States, srcOffset int) error {
+		exec := kernel(dst)
+		return exec.BatchMerge(src.ae, srcOffset, groups)
+	}
+	def.Kernels.StepGroup = func(s *States, group uint64, offset, n int, args []*vector.Vector) error {
+		exec := kernel(s)
+		if isSum {
+			return exec.bulkFillSumRange(int(group), offset, n, args)
+		}
+		return exec.bulkFillAvgRange(int(group), offset, n, args)
+	}
+	// Floating subtraction can change results for infinities and accumulate
+	// rounding drift. Keep those inputs on the ordinary frame evaluator.
+	if !param.Oid.IsFloat() {
+		def.Kernels.SlidingAdd = func(s *States, row int, args []*vector.Vector, live *int64) error {
+			exec := kernel(s)
+			exec.live = live
+			return exec.addWindowRow(row, args)
+		}
+		def.Kernels.SlidingRemove = func(s *States, row int, args []*vector.Vector, live *int64) error {
+			exec := kernel(s)
+			exec.live = live
+			return exec.removeWindowRow(row, args)
+		}
+	}
+	if isSum {
+		return def
+	}
+	resultType := def.Result
+	def.Final = func(s *States, chunk int, out *vector.Vector) error {
+		st := &s.ae.state[chunk]
+		sums := vector.MustFixedColNoTypeCheck[T](st.vecs[0])
+		cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
+		n := int(st.length)
+		// typeswitch:partial an integer AVG is DECIMAL128 or DECIMAL256 (AvgReturnType)
+		switch {
+		case !exactAvg:
+			return appendFinal(out, n, func(j int) (float64, bool, error) {
+				if cnts[j] == 0 {
+					return 0, false, nil
+				}
+				return float64(sums[j]) / float64(cnts[j]), true, nil
+			})
+		case resultType.Oid == types.T_decimal128:
+			return appendFinal(out, n, func(j int) (types.Decimal128, bool, error) {
+				if cnts[j] == 0 {
+					return types.Decimal128{}, false, nil
+				}
+				avg, err := nativeIntegerAvg128(sums[j], cnts[j], resultType)
+				return avg, true, err
+			})
+		default:
+			return appendFinal(out, n, func(j int) (types.Decimal256, bool, error) {
+				if cnts[j] == 0 {
+					return types.Decimal256{}, false, nil
+				}
+				avg, err := decAvg[types.Decimal256](decimal256FromNativeSum(sums[j]), cnts[j], 0, resultType)
+				return avg, true, err
+			})
+		}
+	}
+	return def
 }
 
-func newSumAvgDecExec[A sumAvgDecimalArg, S sumAvgDecimalState](mp *mpool.MPool, isSum bool, aggID int64, isDistinct bool, param types.Type) AggFuncExec {
-	var exec sumAvgDecExec[A, S]
-	exec.mp = mp
-	exec.isSum = isSum
+// sumAvgDecDef is SUM or AVG summed in the decimal S: of an integer whose
+// SUM is a decimal, and of a decimal whose SUM or AVG needs a wider state
+// than the fast executors keep. A SUM keeps the sum, NULL until a row
+// reaches the group; an AVG keeps the sum and the count, from 0. Sums of
+// arguments that fit an int64 are kept in int64 until one does not
+// (narrow_state.go).
+func sumAvgDecDef[A sumAvgDecimalArg, S sumAvgDecimalState](isSum bool, param types.Type) *AggregateDef {
 	// Local buffer overflow is impossible when sizeof(S) > sizeof(A):
 	//   Int64/Uint64→Decimal128: 255 × 10^20 < 10^38 ✓
 	//   Decimal64→Decimal128: 255 × 10^18 < 10^38 ✓
@@ -2325,45 +1825,124 @@ func newSumAvgDecExec[A sumAvgDecimalArg, S sumAvgDecimalState](mp *mpool.MPool,
 	// [Decimal64,Decimal128], [Decimal128,Decimal256], [Decimal256,Decimal256].
 	// If a [Decimal128,Decimal128] instantiation is ever added, this must be updated.
 	var a A
+	localAddSafe := false
 	switch any(a).(type) {
 	case int32, int64, uint64, types.Decimal64, types.Decimal128:
-		exec.localAddSafe = true
-	default:
-		exec.localAddSafe = false
+		localAddSafe = true
 	}
-
-	var rt types.Type
 	sumTyp := SumReturnType([]types.Type{param})
-	avgTyp := AvgReturnType([]types.Type{param})
+	def := &AggregateDef{Name: "sum_avg_decimal", Args: []types.Type{param}}
+	narrowAvgResult := false
 	if isSum {
-		rt = sumTyp
+		def.Result = sumTyp
+		def.State = []StateColumn{{Type: sumTyp, Init: InitNull}}
 	} else {
-		rt = avgTyp
+		def.Result = AvgReturnType([]types.Type{param})
 		var state S
-		if _, wideState := any(state).(types.Decimal256); wideState && rt.Oid == types.T_decimal128 {
-			exec.narrowAvgResult = true
+		if _, wideState := any(state).(types.Decimal256); wideState && def.Result.Oid == types.T_decimal128 {
+			narrowAvgResult = true
+		}
+		def.State = []StateColumn{
+			{Type: sumAvgDecimalStateType[S](sumAvgDecimalArgScale(param)), Init: InitZero},
+			{Type: types.T_int64.ToType(), Init: InitZero},
 		}
 	}
-
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		isDistinct: isDistinct,
-		argTypes:   []types.Type{param},
-		retType:    rt,
-		emptyNull:  isSum,
-		saveArg:    isDistinct,
+	def.Props.NarrowState = narrowDecimalArgument[A]()
+	kernel := func(s *States) sumAvgDecExec[A, S] {
+		return sumAvgDecExec[A, S]{aggExec: s.ae, isSum: isSum,
+			localAddSafe: localAddSafe, narrowAvgResult: narrowAvgResult}
 	}
-
-	exec.narrowState = narrowDecimalArgument[A](isDistinct)
-	exec.mayHoldNarrow = exec.narrowState
-	if isSum {
-		exec.aggInfo.stateTypes = []types.Type{sumTyp}
-	} else {
-		exec.aggInfo.stateTypes = []types.Type{
-			sumAvgDecimalStateType[S](sumAvgDecimalArgScale(param)),
-			types.T_int64.ToType(),
+	// Not Fill for one row: Fill widens a narrow state for good.
+	def.Step = func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+		exec := kernel(s)
+		return exec.BatchFill(offset, groups, args)
+	}
+	def.Combine = func(dst *States, groups []uint64, src *States, srcOffset int) error {
+		exec := kernel(dst)
+		return exec.BatchMerge(src.ae, srcOffset, groups)
+	}
+	def.Kernels = AggregateKernels{
+		StepGroup: func(s *States, group uint64, offset, n int, args []*vector.Vector) error {
+			exec := kernel(s)
+			if err := exec.widenIfNarrow(); err != nil {
+				return err
+			}
+			if isSum {
+				return exec.bulkFillSumRange(int(group), offset, n, args)
+			}
+			return exec.bulkFillAvgRange(int(group), offset, n, args)
+		},
+		StepCounted: func(s *States, offset int, groups []uint64, args []*vector.Vector, counts *[RowCountSlots]int64) error {
+			exec := kernel(s)
+			return exec.BatchFillCounted(offset, groups, args, counts)
+		},
+		PrefersInt64: func(s *States) bool {
+			exec := kernel(s)
+			return exec.PrefersInt64Input()
+		},
+		StepInt64: func(s *States, offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error {
+			exec := kernel(s)
+			return exec.BatchFillInt64(offset, groups, vals, counts)
+		},
+	}
+	if localAddSafe {
+		def.Kernels.SlidingAdd = func(s *States, row int, args []*vector.Vector, live *int64) error {
+			exec := kernel(s)
+			exec.live = live
+			return exec.addWindowRow(row, args)
+		}
+		def.Kernels.SlidingRemove = func(s *States, row int, args []*vector.Vector, live *int64) error {
+			exec := kernel(s)
+			exec.live = live
+			return exec.removeWindowRow(row, args)
 		}
 	}
-
-	return &exec
+	argScale := sumAvgDecimalArgScale(param)
+	resultType := def.Result
+	// typeswitch:partial only a DECIMAL256 SUM result needs its range checked at Final
+	switch {
+	case isSum && resultType.Oid == types.T_decimal256:
+		def.Final = func(s *States, chunk int, out *vector.Vector) error {
+			st := &s.ae.state[chunk]
+			sumVec := st.vecs[0]
+			sums := vector.MustFixedColNoTypeCheck[S](sumVec)
+			return appendFinal(out, int(st.length), func(j int) (S, bool, error) {
+				if sumVec.IsNull(uint64(j)) {
+					return sums[j], false, nil
+				}
+				return sums[j], true, validateDecimal256SumResult(sums[j], resultType)
+			})
+		}
+	case isSum:
+		// The sum column is the result.
+	case narrowAvgResult:
+		// A Decimal256 state with a declared Decimal128 result.
+		def.Final = func(s *States, chunk int, out *vector.Vector) error {
+			st := &s.ae.state[chunk]
+			sums := vector.MustFixedColNoTypeCheck[S](st.vecs[0])
+			cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
+			return appendFinal(out, int(st.length), func(j int) (types.Decimal128, bool, error) {
+				if cnts[j] == 0 {
+					return types.Decimal128{}, false, nil
+				}
+				avg, err := narrowDecimal256Avg(any(sums[j]).(types.Decimal256), cnts[j], argScale, resultType)
+				return avg, true, err
+			})
+		}
+	default:
+		def.Final = func(s *States, chunk int, out *vector.Vector) error {
+			st := &s.ae.state[chunk]
+			sums := vector.MustFixedColNoTypeCheck[S](st.vecs[0])
+			cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
+			return appendFinal(out, int(st.length), func(j int) (S, bool, error) {
+				if cnts[j] == 0 {
+					var zero S
+					return zero, false, nil
+				}
+				avg, err := decAvg(sums[j], cnts[j], argScale, resultType)
+				return avg, true, err
+			})
+		}
+	}
+	return def
 }

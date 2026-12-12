@@ -94,6 +94,35 @@ func unwrapTemporalIntegerWidening(expr *Expr, selectorArm bool) *Expr {
 	return expr
 }
 
+type legacyTemporalSelectorIntegerBindingKey struct{}
+
+// A historical integer selector can retain the implicit DATE-to-DATETIME
+// alignment below an integer cast. The archive verifier uses this shape to
+// decide whether to prove the older binding against the full declaration.
+func hasLegacyTemporalSelectorIntegerArm(expr *Expr) bool {
+	selector := expr.GetF()
+	if selector == nil || selector.Func == nil {
+		return false
+	}
+	name := selector.Func.ObjName
+	if name != "case" && name != "if" && name != "iff" {
+		return false
+	}
+	for _, index := range controlFlowValueIndexes(name, len(selector.Args)) {
+		arm := selector.Args[index]
+		cast := arm.GetF()
+		if cast == nil || cast.Func == nil || cast.Func.ObjName != "cast" || len(cast.Args) != 2 ||
+			(types.T(arm.Typ.Id) != types.T_int64 && types.T(arm.Typ.Id) != types.T_uint64) {
+			continue
+		}
+		source := unwrapTemporalIntegerWidening(cast.Args[0], false)
+		if unwrapTemporalIntegerWidening(source, true) != source {
+			return true
+		}
+	}
+	return false
+}
+
 // Lower integer evaluation at its value owner, before selection and subquery
 // materialization erase the distinction between storage values and expressions.
 // A selector forwards one branch's policy; a common-value producer owns its own
@@ -146,8 +175,12 @@ func appendTemporalIntegerCast(ctx context.Context, expr *Expr, target Type, bin
 		}
 		if name == "case" || name == "if" || name == "iff" {
 			args := append([]*Expr(nil), fn.Args...)
+			legacyAlignment := ctx.Value(legacyTemporalSelectorIntegerBindingKey{}) != nil
 			for _, i := range controlFlowValueIndexes(name, len(args)) {
-				source := unwrapTemporalIntegerWidening(args[i], true)
+				source := args[i]
+				if !legacyAlignment {
+					source = unwrapTemporalIntegerWidening(source, true)
+				}
 				converted, err := appendTemporalIntegerCast(ctx, source, target, binder)
 				if err != nil {
 					return nil, err

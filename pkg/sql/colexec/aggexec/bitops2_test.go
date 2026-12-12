@@ -44,19 +44,14 @@ func TestBitwiseAggregateRejectsOversizedBinaryOperand(t *testing.T) {
 	}
 }
 
-// makeBitAggExec creates a bit aggregate exec directly without going through
-// the function registry (which is not set up in unit tests).
+// makeBitAggExec creates a bit aggregate executor through the aggregate
+// registry.
 func makeBitAggExec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
-	switch aggID {
-	case AggIdOfBitAnd:
-		return makeBitAndExec(mp, aggID, false, param)
-	case AggIdOfBitOr:
-		return makeBitOrExec(mp, aggID, false, param)
-	case AggIdOfBitXor:
-		return makeBitXorExec(mp, aggID, false, param)
-	default:
-		panic("unknown bit agg id")
+	exec, err := MakeAgg(mp, aggID, false, param)
+	if err != nil {
+		panic(err)
 	}
+	return exec
 }
 
 func TestBitOpsInt64(t *testing.T) {
@@ -415,7 +410,7 @@ func TestBitOpsBytes(t *testing.T) {
 		require.NoError(t, exec2.BulkFill(0, []*vector.Vector{nullVec}))
 
 		// merge exec2's group 0 into exec1's group 0
-		require.NoError(t, exec1.Merge(exec2, 0, 0))
+		require.NoError(t, exec1.BatchMerge(exec2, 0, []uint64{1}))
 
 		results, err := exec1.Flush()
 		require.NoError(t, err)
@@ -490,7 +485,7 @@ func TestBitOpsBytes(t *testing.T) {
 				require.Error(t, err, "BulkFill should fail when SetBytesAt cannot allocate")
 
 				// Verify the state slot is still NULL directly.
-				require.True(t, exec.(*bitOpExecBytes).state[0].vecs[0].IsNull(0),
+				require.True(t, exec.(*groupAggExec).state[0].vecs[0].IsNull(0),
 					"state slot must remain NULL after failed SetBytesAt")
 			})
 		}
@@ -556,11 +551,11 @@ func TestBitOpsBytes(t *testing.T) {
 					}
 				}
 
-				err = exec1.Merge(exec2, 0, 0)
+				err = exec1.BatchMerge(exec2, 0, []uint64{1})
 				require.Error(t, err, "Merge should fail when SetBytesAt cannot allocate")
 
 				// Verify the state slot is still NULL directly.
-				require.True(t, exec1.(*bitOpExecBytes).state[0].vecs[0].IsNull(0),
+				require.True(t, exec1.(*groupAggExec).state[0].vecs[0].IsNull(0),
 					"target slot must remain NULL after failed Merge SetBytesAt")
 			})
 		}
@@ -641,18 +636,18 @@ func TestBitOpsBlobPartialRoundTrip(t *testing.T) {
 			require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
 			target := newExec()
 			require.NoError(t, target.GroupGrow(1))
-			require.NoError(t, target.Merge(restored, 0, 0))
+			require.NoError(t, target.BatchMerge(restored, 0, []uint64{1}))
 			second := newExec()
 			require.NoError(t, second.GroupGrow(1))
 			require.NoError(t, second.Fill(0, 1, []*vector.Vector{input}))
-			require.NoError(t, target.Merge(second, 0, 0))
+			require.NoError(t, target.BatchMerge(second, 0, []uint64{1}))
 			result, err := target.Flush()
 			require.NoError(t, err)
 			for _, v := range result {
 				t.Cleanup(func() { v.Free(mp) })
 			}
 			require.Equal(t, []byte{tc.want}, result[0].GetBytesAt(0))
-			require.Equal(t, []byte{15}, restored.(*bitOpExecBytes).state[0].vecs[0].GetBytesAt(0), "merge must copy partial bytes")
+			require.Equal(t, []byte{15}, restored.(*groupAggExec).state[0].vecs[0].GetBytesAt(0), "merge must copy partial bytes")
 		})
 	}
 }
@@ -691,45 +686,42 @@ func TestBitOpsBlobOperandValidation(t *testing.T) {
 	}
 }
 
-func TestBitOpsBlobPreflightValidation(t *testing.T) {
+// A BLOB operand wider than MySQL's limit fails the statement, whether it
+// arrives as input or in a partial state being merged.
+func TestBitOpsBlobOperandWidthRejected(t *testing.T) {
 	for _, initialized := range []bool{false, true} {
 		t.Run(fmt.Sprintf("initialized=%t", initialized), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
-			registry, account, allocation := newTestAggregateAllocation(t)
-			t.Cleanup(func() { finishTestAggregateAllocation(t, registry, account) })
 			typ := types.T_blob.ToType()
-			exec := makeBitAggExec(mp, AggIdOfBitOr, typ).(*bitOpExecBytes)
-			require.NoError(t, exec.SetAllocationAccount(allocation))
-			t.Cleanup(func() { exec.Free(); require.NoError(t, exec.ClearAllocationAccount(allocation)) })
-			require.NoError(t, exec.GroupGrow(1))
 			input := vector.NewVec(typ, mp)
 			t.Cleanup(func() { input.Free(mp) })
 			require.NoError(t, vector.AppendBytesList(input, [][]byte{make([]byte, 511), make([]byte, 512)}, nil, mp))
+			for _, groups := range [][]uint64{{1}, {1, 1}} {
+				exec := makeBitAggExec(mp, AggIdOfBitOr, typ)
+				require.NoError(t, exec.GroupGrow(1))
+				if initialized {
+					require.NoError(t, exec.Fill(0, 0, []*vector.Vector{input}))
+				}
+				err := exec.BatchFill(2-len(groups), groups, []*vector.Vector{input})
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidBitwiseAggregateOperandsSize), "%v", err)
+				exec.Free()
+			}
+			// A restored partial that violates the producer invariant.
+			exec := makeBitAggExec(mp, AggIdOfBitOr, typ)
+			t.Cleanup(exec.Free)
+			require.NoError(t, exec.GroupGrow(1))
 			if initialized {
 				require.NoError(t, exec.Fill(0, 0, []*vector.Vector{input}))
 			}
-			used := account.Snapshot().Used
-			for _, groups := range [][]uint64{{1}, {1, 1}} {
-				offset := 2 - len(groups)
-				err := exec.PreflightBatchFill(offset, groups, []*vector.Vector{input})
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidBitwiseAggregateOperandsSize), "%v", err)
-				require.Equal(t, used, account.Snapshot().Used, "reject before area reservation")
-			}
-			// Simulate a restored partial violating the new producer invariant.
-			source := makeBitAggExec(mp, AggIdOfBitOr, typ).(*bitOpExecBytes)
+			source := makeBitAggExec(mp, AggIdOfBitOr, typ).(*groupAggExec)
 			t.Cleanup(source.Free)
 			require.NoError(t, source.GroupGrow(2))
 			for row, value := range [][]byte{make([]byte, 511), make([]byte, 512)} {
 				require.NoError(t, vector.SetBytesAt(source.state[0].vecs[0], row, value, mp))
 				source.state[0].vecs[0].UnsetNull(uint64(row))
 			}
-			for _, groups := range [][]uint64{{1}, {1, 1}} {
-				err := exec.PreflightBatchMerge(source, 2-len(groups), groups)
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidBitwiseAggregateOperandsSize), "%v", err)
-				require.Equal(t, used, account.Snapshot().Used)
-			}
-			err := exec.Merge(source, 0, 1)
+			err := exec.BatchMerge(source, 1, []uint64{1})
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidBitwiseAggregateOperandsSize), "%v", err)
 		})
 	}

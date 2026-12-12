@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func assertDecimal64StateEqual(t *testing.T, actual, expected *sumDecimal64FastExec) {
+func assertDecimal64StateEqual(t *testing.T, actual, expected *groupAggExec) {
 	t.Helper()
 	// Compare the sums, not how each executor stores them.
 	require.NoError(t, actual.widenIfNarrow())
@@ -56,16 +56,16 @@ func TestDecimal64DenseBatchMatchesRowFill(t *testing.T) {
 				if !sum {
 					id = AggIdOfAvg
 				}
-				actual := newSumDecimal64FastExec(mp, sum, id, false, typ).(*sumDecimal64FastExec)
+				actual := newSumDecimal64FastExec(mp, sum, id, false, typ).(*groupAggExec)
 				defer actual.Free()
-				expected := newSumDecimal64FastExec(mp, sum, id, false, typ).(*sumDecimal64FastExec)
+				expected := newSumDecimal64FastExec(mp, sum, id, false, typ).(*groupAggExec)
 				defer expected.Free()
 				require.NoError(t, actual.GroupGrow(groups))
 				require.NoError(t, expected.GroupGrow(groups))
 				require.NoError(t, actual.BatchFill(0, nil, []*vector.Vector{input}))
 				assertDecimal64StateEqual(t, actual, expected)
 				if groups == 0 {
-					for _, exec := range []*sumDecimal64FastExec{actual, expected} {
+					for _, exec := range []*groupAggExec{actual, expected} {
 						func() {
 							results, err := exec.Flush()
 							defer func() {
@@ -124,9 +124,9 @@ func TestDecimal64DenseBatchMatchesRowFill(t *testing.T) {
 					if !sum {
 						id = AggIdOfAvg
 					}
-					actual := newSumDecimal64FastExec(mp, sum, id, false, typ).(*sumDecimal64FastExec)
+					actual := newSumDecimal64FastExec(mp, sum, id, false, typ).(*groupAggExec)
 					defer actual.Free()
-					expected := newSumDecimal64FastExec(mp, sum, id, false, typ).(*sumDecimal64FastExec)
+					expected := newSumDecimal64FastExec(mp, sum, id, false, typ).(*groupAggExec)
 					defer expected.Free()
 					require.NoError(t, actual.GroupGrow(groups))
 					require.NoError(t, expected.GroupGrow(groups))
@@ -203,9 +203,9 @@ func TestDecimal64BatchConstNullPreservesState(t *testing.T) {
 					if !sum {
 						id = AggIdOfAvg
 					}
-					actual := newSumDecimal64FastExec(mp, sum, id, distinct, typ).(*sumDecimal64FastExec)
+					actual := newSumDecimal64FastExec(mp, sum, id, distinct, typ).(*groupAggExec)
 					defer actual.Free()
-					expected := newSumDecimal64FastExec(mp, sum, id, distinct, typ).(*sumDecimal64FastExec)
+					expected := newSumDecimal64FastExec(mp, sum, id, distinct, typ).(*groupAggExec)
 					defer expected.Free()
 					require.NoError(t, actual.GroupGrow(groups))
 					require.NoError(t, expected.GroupGrow(groups))
@@ -265,9 +265,9 @@ func TestDecimal64DenseBatchGrowthBoundary(t *testing.T) {
 	for i := 0; i < 513; i++ {
 		require.NoError(t, vector.AppendFixed(input, types.Decimal64(i-256), false, mp))
 	}
-	actual := newSumDecimal64FastExec(mp, true, AggIdOfSum, false, typ).(*sumDecimal64FastExec)
+	actual := newSumDecimal64FastExec(mp, true, AggIdOfSum, false, typ).(*groupAggExec)
 	defer actual.Free()
-	expected := newSumDecimal64FastExec(mp, true, AggIdOfSum, false, typ).(*sumDecimal64FastExec)
+	expected := newSumDecimal64FastExec(mp, true, AggIdOfSum, false, typ).(*groupAggExec)
 	defer expected.Free()
 	require.NoError(t, actual.GroupGrow(256))
 	require.NoError(t, expected.GroupGrow(256))
@@ -341,16 +341,16 @@ func TestDecimal64DenseBatchPreservesUncheckedPrefixSemantics(t *testing.T) {
 			if !isSum {
 				id = AggIdOfAvg
 			}
-			actual := newSumDecimal64FastExec(mp, isSum, id, false, param).(*sumDecimal64FastExec)
+			actual := newSumDecimal64FastExec(mp, isSum, id, false, param).(*groupAggExec)
 			defer actual.Free()
-			expected := newSumDecimal64FastExec(mp, isSum, id, false, param).(*sumDecimal64FastExec)
+			expected := newSumDecimal64FastExec(mp, isSum, id, false, param).(*groupAggExec)
 			defer expected.Free()
 			require.NoError(t, actual.GroupGrow(1))
 			require.NoError(t, expected.GroupGrow(1))
 			one := types.Decimal128FromInt64(1)
 			nearMax, err := types.Decimal128Max.Sub128(one)
 			require.NoError(t, err)
-			for _, exec := range []*sumDecimal64FastExec{actual, expected} {
+			for _, exec := range []*groupAggExec{actual, expected} {
 				// The seed needs the declared Decimal128 state.
 				require.NoError(t, exec.widenIfNarrow())
 				chunkArr[types.Decimal128](exec.state[0].vecs[0])[0] = nearMax

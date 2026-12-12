@@ -326,11 +326,12 @@ func TestGroupSumFloatSmallTables(t *testing.T) {
 						for start := 0; start < len(groups); start += hashmap.UnitLimit {
 							end := min(start+hashmap.UnitLimit, len(groups))
 							var table [hashmap.UnitLimit]floatFillGroup
-							switch exec := old.(type) {
-							case *sum64Exec[float32, float64]:
-								exec.floatFill(span[0]+start, groups[start:end], oldVec, table[:0])
-							case *sum64Exec[float64, float64]:
-								exec.floatFill(span[0]+start, groups[start:end], oldVec, table[:0])
+							ae := &old.(*groupAggExec).aggExec
+							switch ae.argTypes[0].Oid {
+							case types.T_float32:
+								(&sum64Exec[float32, float64]{ae}).floatFill(span[0]+start, groups[start:end], oldVec, table[:0])
+							case types.T_float64:
+								(&sum64Exec[float64, float64]{ae}).floatFill(span[0]+start, groups[start:end], oldVec, table[:0])
 							default:
 								t.Fatal("unexpected SUM executor")
 							}
@@ -370,9 +371,9 @@ func TestGroupSumFloatSmallTables(t *testing.T) {
 				vec := vector.NewVec(types.T_float64.ToType(), mp)
 				defer vec.Free(mp)
 				require.NoError(t, vector.AppendFixedList(vec, tc.values, nil, mp))
-				got := newSum64Exec[float64, float64](mp, AggIdOfSum, types.T_float64.ToType())
+				got := newDefExec(mp, AggIdOfSum, sum64Def[float64, float64](types.T_float64.ToType()))
 				defer got.Free()
-				old := newSum64Exec[float64, float64](mp, AggIdOfSum, types.T_float64.ToType())
+				old := newDefExec(mp, AggIdOfSum, sum64Def[float64, float64](types.T_float64.ToType()))
 				defer old.Free()
 				require.NoError(t, got.GroupGrow(1))
 				require.NoError(t, old.GroupGrow(1))
@@ -380,7 +381,7 @@ func TestGroupSumFloatSmallTables(t *testing.T) {
 					groups := []uint64{1}
 					require.NoError(t, got.BatchFill(row, groups, []*vector.Vector{vec}))
 					var table [hashmap.UnitLimit]floatFillGroup
-					old.floatFill(row, groups, vec, table[:0])
+					(&sum64Exec[float64, float64]{&old.aggExec}).floatFill(row, groups, vec, table[:0])
 				}
 				gotOut, err := got.Flush()
 				require.NoError(t, err)

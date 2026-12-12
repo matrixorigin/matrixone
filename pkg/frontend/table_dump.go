@@ -3007,6 +3007,7 @@ func createTableDumpTarget(
 	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease bool,
 ) (string, error) {
 	ctx = sqlplan.WithTableDumpSchemaReplay(ctx, manifest.CheckOrdinals)
+	ctx = sqlplan.WithTableDumpRadixReplay(ctx, manifest.Version != tableDumpFormatVersion)
 	// The archive's objects are copied as they are, so the target stores
 	// every column as the source did. The CREATE TABLE text declares short
 	// CHAR / VARCHAR columns but not whether the source stored them as RuneX

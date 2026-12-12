@@ -656,7 +656,7 @@ func TestBitmapConstructExec(t *testing.T) {
 		err = execb2.UnmarshalFromReader(r2, mp)
 		require.NoError(t, err)
 
-		execb1.Merge(execb2, 0, 0)
+		execb1.BatchMerge(execb2, 0, []uint64{1})
 		results, err := execb1.Flush()
 		require.NoError(t, err)
 		require.Len(t, results, 1)
