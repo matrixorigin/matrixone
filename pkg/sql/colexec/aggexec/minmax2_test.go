@@ -739,7 +739,7 @@ func TestMinMaxJSONLegacyByteExecutorCounterexample(t *testing.T) {
 			require.NoError(t, vector.AppendBytes(input, minMaxJSONBytes(t, value), false, mp))
 		}
 		legacy, err := newGroupAggExec(mp, id,
-			bytesMinMaxDef(types.T_json.ToType(), id == AggIdOfMin, bytes.Compare))
+			bytesMinMaxDef(types.T_json.ToType(), id == AggIdOfMin, bytes.Compare), false)
 		require.NoError(t, err)
 		require.NoError(t, legacy.GroupGrow(1))
 		require.NoError(t, legacy.BulkFill(0, []*vector.Vector{input}))
@@ -763,7 +763,7 @@ func makeMinMaxExec(mp *mpool.MPool, id int64, isMin bool, param types.Type) Agg
 	if err != nil {
 		panic(err)
 	}
-	exec, err := newGroupAggExec(mp, id, def)
+	exec, err := newGroupAggExec(mp, id, def, false)
 	if err != nil {
 		panic(err)
 	}

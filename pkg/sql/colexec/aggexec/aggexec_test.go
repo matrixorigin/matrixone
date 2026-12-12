@@ -193,13 +193,13 @@ func TestAggExecUnmarshalReplacesExistingState(t *testing.T) {
 	defer func() {
 		require.Equal(t, int64(0), mp.CurrNB())
 	}()
-	newExec := func() *countColumnExec {
+	newExec := func() *groupAggExec {
 		return newCountColumnExec(
 			mp,
 			AggIdOfCountColumn,
 			false,
 			[]types.Type{types.T_int64.ToType()},
-		).(*countColumnExec)
+		).(*groupAggExec)
 	}
 
 	t.Run("empty", func(t *testing.T) {
@@ -246,13 +246,13 @@ func TestAggExecSpillDecodeUsesExactSourceCapacity(t *testing.T) {
 	defer func() {
 		require.Zero(t, mp.CurrNB())
 	}()
-	newExec := func() *countColumnExec {
+	newExec := func() *groupAggExec {
 		return newCountColumnExec(
 			mp,
 			AggIdOfCountColumn,
 			false,
 			[]types.Type{types.T_int64.ToType()},
-		).(*countColumnExec)
+		).(*groupAggExec)
 	}
 
 	source := newExec()
@@ -329,13 +329,13 @@ func TestAggExecSpillDecodeUsesExactSourceCapacity(t *testing.T) {
 func TestAggExecSpillDecodeReusesLargeSmallLargeCapacity(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()) }()
-	newExec := func() *countColumnExec {
+	newExec := func() *groupAggExec {
 		return newCountColumnExec(
 			mp,
 			AggIdOfCountColumn,
 			false,
 			[]types.Type{types.T_int64.ToType()},
-		).(*countColumnExec)
+		).(*groupAggExec)
 	}
 	encode := func(rows int) []byte {
 		source := newExec()
@@ -378,7 +378,7 @@ func TestAggExecSpillRejectsSelectionBeyondStateRows(t *testing.T) {
 		AggIdOfCountColumn,
 		false,
 		[]types.Type{types.T_int64.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 
 	var encoded bytes.Buffer
@@ -403,13 +403,13 @@ func TestAggExecUnmarshalRejectsCorruptFramingWithoutPanic(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()) }()
 
-	newExec := func() *countColumnExec {
+	newExec := func() *groupAggExec {
 		return newCountColumnExec(
 			mp,
 			AggIdOfCountColumn,
 			false,
 			[]types.Type{types.T_int64.ToType()},
-		).(*countColumnExec)
+		).(*groupAggExec)
 	}
 	source := newExec()
 	require.NoError(t, source.GroupGrow(1))

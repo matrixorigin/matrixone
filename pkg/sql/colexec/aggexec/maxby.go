@@ -25,12 +25,12 @@ import (
 )
 
 func init() {
-	RegisterAggregate(AggIdOfMaxBy, func(args []types.Type) (*AggregateDef, error) {
+	RegisterAggregate(AggIdOfMaxBy, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
 		return maxByDef(args, false)
-	})
-	RegisterAggregate(AggIdOfMaxByNonNull, func(args []types.Type) (*AggregateDef, error) {
+	}))
+	RegisterAggregate(AggIdOfMaxByNonNull, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
 		return maxByDef(args, true)
-	})
+	}))
 }
 
 // maxByDef keeps value, order and tie of the winning row in three state
@@ -116,9 +116,6 @@ func maxByDef(args []types.Type, nonNullValue bool) (*AggregateDef, error) {
 				}
 			}
 			return nil
-		},
-		Final: func(s *States, chunk int) (*vector.Vector, error) {
-			return resultRows(s.TakeColumn(chunk, 0)), nil
 		},
 	}
 	if slices.ContainsFunc(args, types.Type.IsVarlen) {

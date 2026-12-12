@@ -25,12 +25,12 @@ import (
 )
 
 func init() {
-	RegisterAggregate(AggIdOfMin, func(args []types.Type) (*AggregateDef, error) {
+	RegisterAggregate(AggIdOfMin, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
 		return minMaxDef(args, true)
-	})
-	RegisterAggregate(AggIdOfMax, func(args []types.Type) (*AggregateDef, error) {
+	}))
+	RegisterAggregate(AggIdOfMax, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
 		return minMaxDef(args, false)
-	})
+	}))
 }
 
 // pick returns asc for MIN and desc for MAX.

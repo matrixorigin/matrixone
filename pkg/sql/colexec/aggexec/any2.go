@@ -21,12 +21,12 @@ import (
 )
 
 func init() {
-	RegisterAggregate(AggIdOfAny, func(args []types.Type) (*AggregateDef, error) {
+	RegisterAggregate(AggIdOfAny, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
 		if len(args) != 1 {
 			return nil, moerr.NewInternalErrorNoCtx("any_value takes one argument")
 		}
 		return anyValueDef(args[0]), nil
-	})
+	}))
 }
 
 // anyValueDef keeps the first non-NULL value of each group.

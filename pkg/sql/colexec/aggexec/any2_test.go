@@ -110,7 +110,7 @@ func cleanupLimitedAnyValueExec(exec *groupAggExec, mp *mpool.MPool, filler []by
 
 // makeAnyValueExec builds an ANY_VALUE executor under any aggregate id.
 func makeAnyValueExec(mp *mpool.MPool, id int64, param types.Type) AggFuncExec {
-	exec, err := newGroupAggExec(mp, id, anyValueDef(param))
+	exec, err := newGroupAggExec(mp, id, anyValueDef(param), false)
 	if err != nil {
 		panic(err)
 	}

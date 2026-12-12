@@ -24,13 +24,6 @@ type windowPrefixState interface {
 	windowPrefixState() *aggExec
 }
 
-func (exec *countStarExec) windowPrefixState() *aggExec         { return &exec.aggExec }
-func (exec *countColumnExec) windowPrefixState() *aggExec       { return &exec.aggExec }
-func (exec *sumAvgExec[T, A]) windowPrefixState() *aggExec      { return &exec.aggExec }
-func (exec *sumAvgDecExec[A, S]) windowPrefixState() *aggExec   { return &exec.aggExec }
-func (exec *sumDecimal64FastExec) windowPrefixState() *aggExec  { return &exec.aggExec }
-func (exec *sumDecimal128FastExec) windowPrefixState() *aggExec { return &exec.aggExec }
-
 func SupportsWindowPrefixSnapshot(exec AggFuncExec) bool {
 	p, ok := exec.(windowPrefixState)
 	return ok && p.windowPrefixState() != nil && !exec.IsDistinct()

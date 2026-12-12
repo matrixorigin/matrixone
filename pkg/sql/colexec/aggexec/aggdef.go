@@ -27,6 +27,9 @@ import (
 // accounting and preflight), so an aggregate is only this value.
 // See docs/rfcs/20261211_aggregate_framework_and_uda.md, section 1.
 type AggregateDef struct {
+	// Name names the definition, or a builtin's choice of kernels for its
+	// argument types, in errors and tests.
+	Name   string
 	Args   []types.Type
 	Result types.Type
 	State  []StateColumn
@@ -39,12 +42,40 @@ type AggregateDef struct {
 	// (GroupNotMatched skips). It must leave src unchanged; dst and src may
 	// be the same States.
 	Combine CombineFunc
-	// Final returns the result vector of one state chunk. A nil Final means
-	// the aggregate has one state column of the result type, which is the
-	// result.
+	// Final appends the result of each group of one state chunk to out, in
+	// group order, growing out through out.MPool(). A nil Final means state
+	// column 0, of the result type, is the result.
 	Final FinalFunc
 
+	// Kernels are faster forms of Step for particular calls.
+	Kernels AggregateKernels
+
 	Props AggregateProps
+}
+
+// AggregateKernels are optional forms of Step. Each must leave the state as
+// Step would for the same rows. The factory builds a definition per
+// executor, and picks the kernels for its argument types.
+type AggregateKernels struct {
+	// StepGroup folds rows offset to offset+n-1 into the zero-based group.
+	// BulkFill and single-group execution call it, instead of Step with a
+	// vector of one group id.
+	StepGroup func(s *States, group uint64, offset, n int, args []*vector.Vector) error
+	// StepCounted is Step given counts[g], the number of rows of group id g
+	// (CountGroupRows), which a group operator counts once for all its
+	// aggregates.
+	StepCounted func(s *States, offset int, groups []uint64, args []*vector.Vector, counts *[RowCountSlots]int64) error
+	// StepInt64 is Step given a decimal argument as the int64 coefficients
+	// of its values, none NULL, when PrefersInt64 says the state takes it on
+	// its fastest path (Int64DecimalFiller). counts may be nil.
+	PrefersInt64 func(s *States) bool
+	StepInt64    func(s *States, offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error
+	// SlidingAdd adds a row to group 0, and SlidingRemove removes one that
+	// was added, so a window can slide its frame instead of evaluating each
+	// one. live is the executor's count for the kernel of the rows in the
+	// frame; it is zero when the state is. Nil: the window evaluates frames.
+	SlidingAdd    func(s *States, row int, args []*vector.Vector, live *int64) error
+	SlidingRemove func(s *States, row int, args []*vector.Vector, live *int64) error
 }
 
 // InitKind is the value a state column holds for a group that no row has
@@ -85,11 +116,26 @@ type AggregateProps struct {
 	// of this aggregate. The executor combines it into every group when it
 	// flushes. Nil: the aggregate takes no statistics partial.
 	StatsSeed func(seed *States, value any) error
+	// DistinctInsensitive: DISTINCT does not change the result (MIN, MAX),
+	// so the executor ignores it.
+	DistinctInsensitive bool
+	// CountsDistinct: under DISTINCT the result is the number of distinct
+	// argument tuples (COUNT). The executor returns it without running Step,
+	// and supports the exact COUNT(DISTINCT) spill (distinct_spill.go).
+	CountsDistinct bool
+	// RowsOnly: Step reads the number of rows, never the arguments
+	// (COUNT(*)).
+	RowsOnly bool
+	// NarrowState: state column 0 is a decimal sum that new chunks keep in
+	// an int64 while it fits (narrow_state.go). Kernels widen it before an
+	// add that would overflow; the executor widens it before anything else
+	// reads it.
+	NarrowState bool
 }
 
 type StepFunc func(s *States, offset int, groups []uint64, args []*vector.Vector) error
 type CombineFunc func(dst *States, groups []uint64, src *States, srcOffset int) error
-type FinalFunc func(s *States, chunk int) (*vector.Vector, error)
+type FinalFunc func(s *States, chunk int, out *vector.Vector) error
 
 // States is an aggregate's view of its state columns. Groups are stored in
 // chunks of AggBatchSize; resolve the chunk once per change of chunk, not
@@ -123,15 +169,6 @@ func (s *States) Rows(chunk int) int { return int(s.ae.state[chunk].length) }
 // MPool is the pool state vectors are allocated from.
 func (s *States) MPool() *mpool.MPool { return s.ae.mp }
 
-// TakeColumn detaches state column col of chunk and returns it: the caller
-// owns it from then on. Final uses it to return a state column as the
-// result.
-func (s *States) TakeColumn(chunk, col int) *vector.Vector {
-	v := s.ae.state[chunk].vecs[col]
-	s.ae.state[chunk].vecs[col] = nil
-	return v
-}
-
 // AggregateFactory builds the definition of an aggregate for its argument
 // types.
 type AggregateFactory func(args []types.Type) (*AggregateDef, error)
@@ -147,10 +184,21 @@ func RegisterAggregate(id int64, factory AggregateFactory) {
 	aggregateRegistry[id] = factory
 }
 
+// ignoresDistinct marks the definitions of factory DistinctInsensitive.
+func ignoresDistinct(factory AggregateFactory) AggregateFactory {
+	return func(args []types.Type) (*AggregateDef, error) {
+		def, err := factory(args)
+		if def != nil {
+			def.Props.DistinctInsensitive = true
+		}
+		return def, err
+	}
+}
+
 // makeRegisteredAggExec builds the executor of a registered aggregate. ok is
 // false when id has no registration.
 func makeRegisteredAggExec(
-	mp *mpool.MPool, id int64, params []types.Type,
+	mp *mpool.MPool, id int64, distinct bool, params []types.Type,
 ) (exec AggFuncExec, ok bool, err error) {
 	factory, ok := aggregateRegistry[id]
 	if !ok {
@@ -160,6 +208,6 @@ func makeRegisteredAggExec(
 	if err != nil {
 		return nil, true, err
 	}
-	exec, err = newGroupAggExec(mp, id, def)
+	exec, err = newGroupAggExec(mp, id, def, distinct)
 	return exec, true, err
 }

@@ -583,7 +583,7 @@ func makeMaxByExec(mp *mpool.MPool, id int64, nonNullValue bool, params []types.
 	if err != nil {
 		panic(err)
 	}
-	exec, err := newGroupAggExec(mp, id, def)
+	exec, err := newGroupAggExec(mp, id, def, false)
 	if err != nil {
 		panic(err)
 	}

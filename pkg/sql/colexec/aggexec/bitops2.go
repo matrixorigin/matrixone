@@ -171,24 +171,25 @@ func bitOpFixedDef[T types.Ints | types.UInts](param types.Type, op bitOp) *Aggr
 			}
 			return nil
 		},
-		Final: func(s *States, chunk int) (*vector.Vector, error) {
-			result := s.TakeColumn(chunk, 0)
+		Final: func(s *States, chunk int, out *vector.Vector) error {
 			// MySQL: BIT_AND of no rows is all bits set; BIT_OR and BIT_XOR
-			// are 0.
+			// are 0. The result is never NULL.
 			var neutral uint64
 			if op == bitAnd {
 				neutral = math.MaxUint64
 			}
-			aggs := vector.MustFixedColNoTypeCheck[uint64](result)
-			for j := 0; j < result.Length(); j++ {
-				if result.IsNull(uint64(j)) {
-					aggs[j] = neutral
+			state := s.Column(chunk, 0)
+			aggs := vector.MustFixedColNoTypeCheck[uint64](state)
+			for j := range s.Rows(chunk) {
+				value := aggs[j]
+				if state.IsNull(uint64(j)) {
+					value = neutral
+				}
+				if err := vector.AppendFixed(out, value, false, out.MPool()); err != nil {
+					return err
 				}
 			}
-			// The state bitmap covers the chunk's whole capacity, which can
-			// exceed the number of groups; the result is never NULL.
-			result.GetNulls().Clear()
-			return result, nil
+			return nil
 		},
 	}
 }
@@ -261,46 +262,31 @@ func bitOpBytesDef(param types.Type, op bitOp) *AggregateDef {
 			}
 			return nil
 		},
-		Final: func(s *States, chunk int) (*vector.Vector, error) {
+		Final: func(s *States, chunk int, out *vector.Vector) error {
 			width := param.Width
 			if width < 0 {
-				return nil, moerr.NewInternalErrorNoCtxf(
+				return moerr.NewInternalErrorNoCtxf(
 					"invalid binary bit aggregate width %d", width)
-			}
-			mp := s.MPool()
-			result := s.Column(chunk, 0)
-			empty := 0
-			for row := 0; row < s.Rows(chunk); row++ {
-				if result.IsNull(uint64(row)) {
-					empty++
-				}
-			}
-			if empty != 0 && int(width) > types.VarlenaInlineSize {
-				if int64(empty)*int64(width) > int64(math.MaxInt) {
-					return nil, mpool.ErrAllocationAllocatorLimit
-				}
-				if err := result.PreExtendWithArea(0, empty*int(width), mp); err != nil {
-					return nil, err
-				}
 			}
 			// MySQL: the neutral value of an empty group has the argument's
 			// byte length: 0xFF bytes for BIT_AND, 0x00 for BIT_OR and BIT_XOR.
+			// The result is never NULL.
 			fill := byte(0x00)
 			if op == bitAnd {
 				fill = 0xFF
 			}
 			neutral := bytes.Repeat([]byte{fill}, int(width))
-			for j := 0; j < result.Length(); j++ {
-				if result.IsNull(uint64(j)) {
-					result.UnsetNull(uint64(j))
-					if err := vector.SetBytesAt(result, j, neutral, mp); err != nil {
-						return nil, err
-					}
+			state := s.Column(chunk, 0)
+			for j := range s.Rows(chunk) {
+				value := neutral
+				if !state.IsNull(uint64(j)) {
+					value = state.GetBytesAt(j)
+				}
+				if err := vector.AppendBytes(out, value, false, out.MPool()); err != nil {
+					return err
 				}
 			}
-			// The unused capacity stays NULL in state; the result has none.
-			result.GetNulls().Clear()
-			return s.TakeColumn(chunk, 0), nil
+			return nil
 		},
 	}
 }

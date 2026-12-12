@@ -128,12 +128,7 @@ func newNarrowTestExec(t *testing.T, mp *mpool.MPool, id int64, param types.Type
 }
 
 func narrowTestChunks(t *testing.T, exec AggFuncExec) []aggState {
-	switch e := exec.(type) {
-	case *sumAvgDecExec[types.Decimal64, types.Decimal256]:
-		return e.state
-	case *sumAvgDecExec[types.Decimal128, types.Decimal256]:
-		return e.state
-	case *sumDecimal64FastExec:
+	if e, ok := exec.(*groupAggExec); ok {
 		return e.state
 	}
 	t.Fatalf("unexpected executor %T", exec)
@@ -295,7 +290,7 @@ func TestNarrowSumStateReleasesItsAccount(t *testing.T) {
 	var spill bytes.Buffer
 	before := account.Snapshot().Used
 	require.NoError(t, exec.SaveSpillIntermediateRows(0, []int64{0, 1}, &spill))
-	require.NotNil(t, exec.(*sumAvgDecExec[types.Decimal128, types.Decimal256]).wireScratch)
+	require.NotNil(t, exec.(*groupAggExec).wireScratch)
 	require.Greater(t, account.Snapshot().Used, before, "the scratch is charged")
 	exec.Free()
 	require.NoError(t, exec.ClearAllocationAccount(allocation))

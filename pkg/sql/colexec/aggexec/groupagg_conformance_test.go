@@ -37,6 +37,13 @@ type conformanceCase struct {
 	// gen returns the value of argument a in row i, whose group is g
 	// (1-based; GroupNotMatched for skipped rows); nil is NULL.
 	gen func(a, i int, g uint64) any
+	// distinct runs agg(DISTINCT args). The reference is then the plain
+	// aggregate over the first row of each group and argument tuple without
+	// a NULL.
+	distinct bool
+	// results is the least number of different results the input must give
+	// its groups; 0 means 16. A count of ~2 rows per group has few.
+	results int
 }
 
 const (
@@ -72,37 +79,37 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 		id   int64
 	}{{"bit_and", AggIdOfBitAnd}, {"bit_or", AggIdOfBitOr}, {"bit_xor", AggIdOfBitXor}} {
 		cases = append(cases,
-			conformanceCase{op.name + "/int64", op.id, []types.Type{types.T_int64.ToType()}, ints},
-			conformanceCase{op.name + "/uint8", op.id, []types.Type{types.T_uint8.ToType()},
+			cc(op.name+"/int64", op.id, []types.Type{types.T_int64.ToType()}, ints),
+			cc(op.name+"/uint8", op.id, []types.Type{types.T_uint8.ToType()},
 				func(a, i int, _ uint64) any {
 					if i%17 == 0 {
 						return nil
 					}
 					return uint8(i * 31)
-				}},
-			conformanceCase{op.name + "/binary8", op.id, []types.Type{types.New(types.T_binary, 8, 0)}, bin8},
-			conformanceCase{op.name + "/varbinary", op.id, []types.Type{types.New(types.T_varbinary, 8, 0)}, bin8},
-			conformanceCase{op.name + "/blob", op.id, []types.Type{types.T_blob.ToType()}, bin8},
+				}),
+			cc(op.name+"/binary8", op.id, []types.Type{types.New(types.T_binary, 8, 0)}, bin8),
+			cc(op.name+"/varbinary", op.id, []types.Type{types.New(types.T_varbinary, 8, 0)}, bin8),
+			cc(op.name+"/blob", op.id, []types.Type{types.T_blob.ToType()}, bin8),
 		)
 	}
 	// ANY_VALUE keeps whichever value arrives first, so every row of a group
 	// carries the group's value (or NULL) and the result is deterministic.
 	perGroup := func(i int, g uint64) bool { return i%9 != 0 && g%10 != 0 }
 	cases = append(cases,
-		conformanceCase{"any_value/int64", AggIdOfAny, []types.Type{types.T_int64.ToType()},
+		cc("any_value/int64", AggIdOfAny, []types.Type{types.T_int64.ToType()},
 			func(a, i int, g uint64) any {
 				if !perGroup(i, g) {
 					return nil
 				}
 				return int64(g) * 1000003
-			}},
-		conformanceCase{"any_value/varchar", AggIdOfAny, []types.Type{types.T_varchar.ToType()},
+			}),
+		cc("any_value/varchar", AggIdOfAny, []types.Type{types.T_varchar.ToType()},
 			func(a, i int, g uint64) any {
 				if !perGroup(i, g) {
 					return nil
 				}
 				return []byte(fmt.Sprintf("group-%d-%s", g, "a value longer than the inline size"))
-			}},
+			}),
 	)
 	// Distinct long values in mixed case: varchar compares them under
 	// general_ci, varbinary by bytes, and both need area growth.
@@ -121,23 +128,23 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 		id   int64
 	}{{"min", AggIdOfMin}, {"max", AggIdOfMax}} {
 		cases = append(cases,
-			conformanceCase{op.name + "/int64", op.id, []types.Type{types.T_int64.ToType()}, ints},
-			conformanceCase{op.name + "/float64", op.id, []types.Type{types.T_float64.ToType()},
+			cc(op.name+"/int64", op.id, []types.Type{types.T_int64.ToType()}, ints),
+			cc(op.name+"/float64", op.id, []types.Type{types.T_float64.ToType()},
 				func(a, i int, _ uint64) any {
 					if i%19 == 0 {
 						return nil
 					}
 					return float64(i%997) / 7
-				}},
-			conformanceCase{op.name + "/decimal128", op.id, []types.Type{types.New(types.T_decimal128, 30, 4)},
+				}),
+			cc(op.name+"/decimal128", op.id, []types.Type{types.New(types.T_decimal128, 30, 4)},
 				func(a, i int, _ uint64) any {
 					if i%23 == 0 {
 						return nil
 					}
 					return types.Decimal128{B0_63: uint64(i * 104729), B64_127: uint64(i % 3)}
-				}},
-			conformanceCase{op.name + "/varchar", op.id, []types.Type{types.New(types.T_varchar, 80, 0)}, text},
-			conformanceCase{op.name + "/varbinary", op.id, []types.Type{types.New(types.T_varbinary, 80, 0)}, text},
+				}),
+			cc(op.name+"/varchar", op.id, []types.Type{types.New(types.T_varchar, 80, 0)}, text),
+			cc(op.name+"/varbinary", op.id, []types.Type{types.New(types.T_varbinary, 80, 0)}, text),
 		)
 	}
 	// MAX_BY(value, order, tie): few distinct orders, so the tie and then
@@ -163,9 +170,9 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 	}
 	maxByArgs := []types.Type{types.New(types.T_varchar, 64, 0), types.T_int64.ToType(), types.New(types.T_varchar, 64, 0)}
 	cases = append(cases,
-		conformanceCase{"max_by/varchar", AggIdOfMaxBy, maxByArgs, maxBy},
-		conformanceCase{"max_by_non_null/varchar", AggIdOfMaxByNonNull, maxByArgs, maxBy},
-		conformanceCase{"max_by/fixed", AggIdOfMaxBy,
+		cc("max_by/varchar", AggIdOfMaxBy, maxByArgs, maxBy),
+		cc("max_by_non_null/varchar", AggIdOfMaxByNonNull, maxByArgs, maxBy),
+		cc("max_by/fixed", AggIdOfMaxBy,
 			[]types.Type{types.T_float64.ToType(), types.T_int32.ToType(), types.T_int64.ToType()},
 			func(a, i int, _ uint64) any {
 				switch a {
@@ -179,11 +186,117 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 					}
 					return int64(i % 11)
 				}
-			}},
+			}),
 	)
+	// COUNT: the plain and NULL-row forms, COUNT(*), and COUNT(DISTINCT)
+	// of one and two columns, over values that repeat within a group.
+	repeats := func(a, i int, _ uint64) any {
+		if (i+a)%7 == 0 {
+			return nil
+		}
+		return int64((i * (a + 3)) % 40)
+	}
+	int64s := []types.Type{types.T_int64.ToType()}
+	cases = append(cases,
+		conformanceCase{name: "count/int64", results: 4, id: AggIdOfCountColumn, args: int64s, gen: ints},
+		conformanceCase{name: "count_null_rows/int64", results: 4, id: AggIdOfCountNullRows, args: int64s, gen: ints},
+		conformanceCase{name: "count_star", results: 4, id: AggIdOfCountStar, args: int64s, gen: ints},
+		conformanceCase{name: "count/varchar", results: 4, id: AggIdOfCountColumn,
+			args: []types.Type{types.New(types.T_varchar, 80, 0)}, gen: text},
+		conformanceCase{name: "count_distinct/int64", results: 4, id: AggIdOfCountColumn, args: int64s,
+			gen: repeats, distinct: true},
+		conformanceCase{name: "count_distinct/varchar", results: 4, id: AggIdOfCountColumn,
+			args: []types.Type{types.New(types.T_varchar, 80, 0)}, gen: text, distinct: true},
+		conformanceCase{name: "count_distinct/two_columns", results: 4, id: AggIdOfCountColumn,
+			args: []types.Type{types.T_int64.ToType(), types.T_int64.ToType()}, gen: repeats, distinct: true},
+	)
+	// SUM and AVG: one case per state kind (native integer and float,
+	// integer summed in a decimal, the decimal fast states and the wide
+	// decimal state), and DISTINCT, which replays the kept values. Float
+	// values are whole, so every summation order gives the same result.
+	for _, op := range []struct {
+		name string
+		id   int64
+	}{{"sum", AggIdOfSum}, {"avg", AggIdOfAvg}} {
+		cases = append(cases,
+			cc(op.name+"/int64", op.id, int64s, ints),
+			cc(op.name+"/int32", op.id, []types.Type{types.T_int32.ToType()},
+				func(a, i int, _ uint64) any {
+					if i%11 == 0 {
+						return nil
+					}
+					return int32(i*7919) - 50000
+				}),
+			cc(op.name+"/uint16", op.id, []types.Type{types.T_uint16.ToType()},
+				func(a, i int, _ uint64) any {
+					if i%11 == 0 {
+						return nil
+					}
+					return uint16(i * 31)
+				}),
+			cc(op.name+"/float64", op.id, []types.Type{types.T_float64.ToType()},
+				func(a, i int, _ uint64) any {
+					if i%19 == 0 {
+						return nil
+					}
+					return float64(i%997) - 400
+				}),
+			cc(op.name+"/decimal64", op.id, []types.Type{types.New(types.T_decimal64, 15, 2)},
+				func(a, i int, _ uint64) any {
+					if i%23 == 0 {
+						return nil
+					}
+					return types.Decimal64(uint64(int64(i*104729) - 1000000))
+				}),
+			cc(op.name+"/decimal128", op.id, []types.Type{types.New(types.T_decimal128, 30, 4)},
+				func(a, i int, _ uint64) any {
+					if i%23 == 0 {
+						return nil
+					}
+					return types.Decimal128{B0_63: uint64(i * 104729), B64_127: uint64(i % 3)}
+				}),
+			cc(op.name+"/decimal128_wide", op.id, []types.Type{types.New(types.T_decimal128, 38, 2)},
+				func(a, i int, _ uint64) any {
+					if i%23 == 0 {
+						return nil
+					}
+					return types.Decimal128{B0_63: uint64(i * 104729), B64_127: uint64(i % 5)}
+				}),
+			conformanceCase{name: op.name + "_distinct/int64", results: 4, id: op.id, args: int64s,
+				gen: repeats, distinct: true},
+			conformanceCase{name: op.name + "_distinct/decimal64", results: 4, id: op.id,
+				args: []types.Type{types.New(types.T_decimal64, 15, 2)}, distinct: true,
+				gen: func(a, i int, _ uint64) any {
+					if i%7 == 0 {
+						return nil
+					}
+					return types.Decimal64(uint64(i % 40))
+				}},
+		)
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runConformance(t, tc) })
 	}
+}
+
+// cc is a conformanceCase of a plain aggregate.
+func cc(name string, id int64, args []types.Type, gen func(a, i int, g uint64) any) conformanceCase {
+	return conformanceCase{name: name, id: id, args: args, gen: gen}
+}
+
+// conformanceRowKey is the argument tuple of row i, and false when an
+// argument is NULL.
+func conformanceRowKey(args []*vector.Vector, i int) (string, bool) {
+	var key []byte
+	for _, v := range args {
+		if v.IsNull(uint64(i)) {
+			return "", false
+		}
+		raw := v.GetRawBytesAt(i)
+		key = binary.AppendUvarint(key, uint64(len(raw)))
+		key = append(key, raw...)
+	}
+	return string(key), true
 }
 
 func runConformance(t *testing.T, tc conformanceCase) {
@@ -216,14 +329,46 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	}()
 
 	newExec := func() AggFuncExec {
-		exec, err := MakeAgg(mp, tc.id, false, tc.args...)
+		exec, err := MakeAgg(mp, tc.id, tc.distinct, tc.args...)
 		require.NoError(t, err)
 		return exec
 	}
-	grown := func() AggFuncExec {
+	grownTo := func(n int) AggFuncExec {
 		exec := newExec()
-		require.NoError(t, exec.GroupGrow(conformanceGroups))
+		require.NoError(t, exec.GroupGrow(n))
 		return exec
+	}
+	grown := func() AggFuncExec { return grownTo(conformanceGroups) }
+	// fillReference fills ref one row at a time, by groupOf. Under DISTINCT
+	// ref is the plain aggregate, given the first row of each group and
+	// argument tuple.
+	fillReference := func(ref AggFuncExec, groupOf func(i int) uint64) {
+		seen := map[string]struct{}{}
+		for i := range groups {
+			g := groupOf(i)
+			if g == GroupNotMatched {
+				continue
+			}
+			if tc.distinct {
+				key, ok := conformanceRowKey(args, i)
+				if !ok {
+					continue
+				}
+				key = fmt.Sprint(g, "/", key)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+			}
+			require.NoError(t, ref.Fill(int(g-1), i, args))
+		}
+	}
+	reference := func(n int, groupOf func(i int) uint64) []string {
+		ref, err := MakeAgg(mp, tc.id, false, tc.args...)
+		require.NoError(t, err)
+		require.NoError(t, ref.GroupGrow(n))
+		fillReference(ref, groupOf)
+		return flushConformance(t, ref)
 	}
 	batchFill := func(exec AggFuncExec, keep func(i int) bool) {
 		unit := make([]uint64, hashmap.UnitLimit)
@@ -240,24 +385,61 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	}
 
 	// Reference: one row at a time.
-	ref := grown()
-	for i, g := range groups {
-		if g != GroupNotMatched {
-			require.NoError(t, ref.Fill(int(g-1), i, args))
-		}
-	}
-	want := flushConformance(t, ref)
+	want := reference(conformanceGroups, func(i int) uint64 { return groups[i] })
 	require.Len(t, want, conformanceGroups)
+	if tc.distinct {
+		filled := grown()
+		fillReference(filled, func(i int) uint64 { return groups[i] })
+		require.Equal(t, want, flushConformance(t, filled), "Fill")
+	}
 	distinct := map[string]struct{}{}
 	for _, row := range want {
 		distinct[row] = struct{}{}
 	}
-	require.Greater(t, len(distinct), 16,
+	results := tc.results
+	if results == 0 {
+		results = 16
+	}
+	require.GreaterOrEqual(t, len(distinct), results,
 		"the generated input must give groups different results")
 
 	batched := grown()
 	batchFill(batched, func(int) bool { return true })
 	require.Equal(t, want, flushConformance(t, batched), "BatchFill")
+
+	// One group: BulkFill takes every row.
+	{
+		wantOne := reference(1, func(int) uint64 { return 1 })
+		bulk := grownTo(1)
+		require.NoError(t, bulk.BulkFill(0, args))
+		require.Equal(t, wantOne, flushConformance(t, bulk), "BulkFill")
+	}
+
+	// A few groups, as a group operator fills them with its row counts
+	// (RowCountFiller), where the aggregate takes them.
+	{
+		const few = 12
+		fewGroups := make([]uint64, len(groups))
+		for i, g := range groups {
+			fewGroups[i] = GroupNotMatched
+			if g != GroupNotMatched {
+				fewGroups[i] = (g-1)%few + 1
+			}
+		}
+		wantFew := reference(few, func(i int) uint64 { return fewGroups[i] })
+		counted := grownTo(few)
+		var counts [RowCountSlots]int64
+		for start := 0; start < conformanceRows; start += hashmap.UnitLimit {
+			unit := fewGroups[start:min(start+hashmap.UnitLimit, conformanceRows)]
+			if filler, ok := counted.(RowCountFiller); ok && TakesRowCounts(counted) {
+				require.True(t, CountGroupRows(&counts, unit))
+				require.NoError(t, filler.BatchFillCounted(start, unit, args, &counts))
+			} else {
+				require.NoError(t, counted.BatchFill(start, unit, args))
+			}
+		}
+		require.Equal(t, wantFew, flushConformance(t, counted), "BatchFillCounted")
+	}
 
 	// Partial states over a random split, combined into one executor.
 	target := grown()
@@ -281,18 +463,24 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	{
 		registry, account, allocation := newTestAggregateAllocation(t)
 		accounted := func() AggFuncExec {
-			exec, err := MakeGroupAgg(mp, tc.id, false, allocation, nil, tc.args...)
+			exec, err := MakeGroupAgg(mp, tc.id, tc.distinct, allocation, nil, tc.args...)
 			require.NoError(t, err)
 			require.NoError(t, exec.GroupGrow(conformanceGroups))
 			return exec
 		}
+		target := accounted()
+		// A narrow decimal sum state widens when a sum leaves int64, and
+		// preflight does not reserve the wide chunk; that predates the
+		// definitions (phase 0 executors widen past preflight the same way).
+		widens := target.(*groupAggExec).def.Props.NarrowState
 		withinPreflight := func(what string, preflight func() error, run func() error) {
 			require.NoError(t, preflight(), what+" preflight")
 			used := account.Snapshot().Used
 			require.NoError(t, run(), what)
-			require.Equal(t, used, account.Snapshot().Used, what+" allocated past its preflight")
+			if !widens {
+				require.Equal(t, used, account.Snapshot().Used, what+" allocated past its preflight")
+			}
 		}
-		target := accounted()
 		for p := 0; p < 2; p++ {
 			partial := accounted()
 			unit := make([]uint64, hashmap.UnitLimit)

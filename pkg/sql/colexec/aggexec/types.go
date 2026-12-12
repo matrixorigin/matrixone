@@ -400,9 +400,9 @@ func makeGroupAgg(
 	// A group operator's SUM keeps no count.
 	switch {
 	case groupSum128(aggID, isDistinct, param):
-		exec = newGroupSum128Exec(mg, aggID, param[0])
+		exec, err = newGroupAggExec(mg, aggID, groupSum128Def(param[0]), false)
 	case groupSum64(aggID, isDistinct, param):
-		exec = newGroupSum64Exec(mg, aggID, param[0])
+		exec, err = newGroupAggExec(mg, aggID, groupSum64Def(param[0]), false)
 	default:
 		exec, err = makeAgg(mg, aggID, isDistinct, param...)
 	}
@@ -477,7 +477,7 @@ func makeSpecialAggExec(
 		IsBitwiseAggregateOperandTooWide(params[0]) {
 		return nil, true, moerr.NewInvalidBitwiseAggregateOperandsSizeNoCtx()
 	}
-	if exec, ok, err := makeRegisteredAggExec(mp, id, params); ok {
+	if exec, ok, err := makeRegisteredAggExec(mp, id, isDistinct, params); ok {
 		return exec, true, err
 	}
 	switch id {
@@ -493,14 +493,6 @@ func makeSpecialAggExec(
 		return makeVarSampleExec(mp, id, isDistinct, params[0]), true, nil
 	case AggIdOfStdDevSample:
 		return makeStdDevSampleExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfSum:
-		return makeSumAvgExec(mp, true, id, isDistinct, params[0]), true, nil
-	case AggIdOfAvg:
-		return makeSumAvgExec(mp, false, id, isDistinct, params[0]), true, nil
-	case AggIdOfCountColumn, AggIdOfCountNullRows:
-		return makeCount(mp, false, id, isDistinct, params), true, nil
-	case AggIdOfCountStar:
-		return makeCount(mp, true, id, isDistinct, params), true, nil
 	case AggIdOfMedian:
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
