@@ -331,18 +331,20 @@ func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
 		var key string
 		if pg.front() == '"' {
 			pg.next()
-			str, isEnd := pg.nextUtil(func(b byte) bool {
-				if b == '\\' {
-					pg.next()
-					return true
+			start := pg.pos
+			for pg.hasNext() && pg.front() != '"' {
+				if pg.next() == '\\' {
+					if !pg.hasNext() {
+						return nil, false
+					}
+					pg.next() // escaped byte, including an escaped quote
 				}
-				return b != '"'
-			})
-			if isEnd {
+			}
+			if !pg.hasNext() {
 				return nil, false
 			}
+			key = pg.pathStr[start:pg.pos]
 			pg.next()
-			key = str
 			quoted = true
 		} else {
 			key, _ = pg.nextUtil(func(b byte) bool {

@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -1675,6 +1676,21 @@ func TestJsonArrayAppend(t *testing.T) {
 		require.Equal(t, `{"arr": [null]}`, jsonVectorRowString(t, vec, 0))
 		require.False(t, vec.IsNull(1))
 		require.Equal(t, `null`, jsonVectorRowString(t, vec, 1))
+	})
+
+	t.Run("incomplete quoted path escape", func(t *testing.T) {
+		tc := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"abc":[]}`}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`$."abc\`}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{1}, nil),
+		}, NewFunctionTestResult(types.T_json.ToType(), true, nil, nil), newOpBuiltInJsonSet().buildJsonArrayAppend)
+		defer tc.Free()
+		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+		err := tc.fn(tc.parameters, tc.result, tc.proc, tc.fnLength, nil)
+		var pathErr *moerr.Error
+		require.ErrorAs(t, err, &pathErr)
+		require.Equal(t, uint16(3143), pathErr.MySQLCode())
+		require.Equal(t, "42000", pathErr.SqlState())
 	})
 
 	t.Run("rejects wildcard paths", func(t *testing.T) {
