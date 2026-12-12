@@ -46,7 +46,9 @@ func TestStreamingRowNumberOwnershipAndBoundaries(t *testing.T) {
 	arg.AppendChild(child)
 	registry, e := mpool.NewAllocationAccountRegistry(1, 128)
 	require.NoError(t, e)
-	account, e := registry.Open(1 << 20)
+	// A full batch of non-null ordinals fits in one int64 buffer.
+	const rows = 8192
+	account, e := registry.Open(rows * 8)
 	require.NoError(t, e)
 	require.NoError(t, arg.SetAllocationAccount(account))
 	t.Cleanup(func() {
@@ -67,21 +69,30 @@ func TestStreamingRowNumberOwnershipAndBoundaries(t *testing.T) {
 		b.SetRowCount(n)
 		return b
 	}
-	for range 2 {
-		a, b := makeBatch(8192), makeBatch(1)
-		child.WithBatchs([]*batch.Batch{a, b})
+	for _, sizes := range [][]int{{rows, 1}, {1, rows, 1}} {
+		var inputs []*batch.Batch
+		for _, n := range sizes {
+			inputs = append(inputs, makeBatch(n))
+		}
+		child.WithBatchs(inputs)
 		require.NoError(t, arg.Prepare(proc))
-		out, e := arg.Call(proc)
-		require.NoError(t, e)
-		require.Same(t, a.Vecs[0], out.Batch.Vecs[0])
-		require.Nil(t, arg.ctr.bat)
-		require.Equal(t, int64(8192), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[1], 8191))
-		out, e = arg.Call(proc)
-		require.NoError(t, e)
-		require.Same(t, b.Vecs[0], out.Batch.Vecs[0])
-		require.Equal(t, int64(8193), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[1], 0))
-		require.Equal(t, []byte("borrowed"), a.Vecs[0].GetBytesAt(0))
+		var ordinal int64
+		for _, input := range inputs {
+			out, err := arg.Call(proc)
+			require.NoError(t, err)
+			require.Same(t, input.Vecs[0], out.Batch.Vecs[0])
+			nums := vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[1])
+			require.Len(t, nums, input.RowCount())
+			for _, got := range nums {
+				ordinal++
+				if got != ordinal {
+					t.Fatalf("got row number %d, want %d", got, ordinal)
+				}
+			}
+		}
+		require.ErrorIs(t, arg.ClearAllocationAccount(account), mpool.ErrAllocationAccountInvariant)
 		arg.Reset(proc, false, nil)
+		require.Equal(t, []byte("borrowed"), inputs[0].Vecs[0].GetBytesAt(0))
 		child.Free(proc, false, nil)
 		require.Zero(t, account.Snapshot().Used)
 	}
@@ -93,14 +104,20 @@ func TestStreamingRowNumberOwnershipAndBoundaries(t *testing.T) {
 	arg.Reset(proc, true, e)
 	child.Free(proc, false, nil)
 	ctx, cancel := context.WithCancel(proc.Ctx)
-	cancel()
+	defer cancel()
 	proc.Ctx = ctx
+	child.WithBatchs([]*batch.Batch{makeBatch(1)}).WithBatchCallback(func(int) { cancel() })
+	require.NoError(t, arg.Prepare(proc))
+	out, e := arg.Call(proc)
+	require.ErrorIs(t, e, context.Canceled)
+	require.Nil(t, out.Batch)
+	require.Zero(t, account.Snapshot().Used)
 	_, e = arg.Call(proc)
 	require.ErrorIs(t, e, context.Canceled)
 }
 
 func TestStreamingRowNumberMultipleWideBorrowAndBudget(t *testing.T) {
-	for _, limit := range []uint64{1, 64 << 10} {
+	for _, limit := range []uint64{1, 8, 64 << 10} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithMPool(t, "", mp)
@@ -137,8 +154,12 @@ func TestStreamingRowNumberMultipleWideBorrowAndBudget(t *testing.T) {
 			child.WithBatchs([]*batch.Batch{b})
 			require.NoError(t, arg.Prepare(proc))
 			out, e := arg.Call(proc)
-			if limit == 1 {
+			if limit <= 8 {
 				require.True(t, moerr.IsMoErrCode(e, moerr.ErrOOM), "%v", e)
+				require.Nil(t, out.Batch)
+				if limit == 8 {
+					require.Equal(t, limit, account.Snapshot().Used, "only the first ordinal fits")
+				}
 				return
 			}
 			require.NoError(t, e)

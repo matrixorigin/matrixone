@@ -177,23 +177,6 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 	if a.fkChanges, err = odkueval.CompileFKChanges(c.ForeignKeyChecks, left, right, proc, preInsertUnique.allocationAccount); err != nil {
 		return err
 	}
-	newBatch := func(ts []types.Type) (*batch.Batch, error) {
-		b := batch.NewWithSize(len(ts))
-		for i, t := range ts {
-			b.Vecs[i], err = vector.NewOffHeapVecWithTypeAndAllocation(t, preInsertUnique.retainedAllocation)
-			if err != nil {
-				b.Clean(proc.Mp())
-				return nil, err
-			}
-		}
-		return b, nil
-	}
-	if a.incoming, err = newBatch(right); err != nil {
-		return err
-	}
-	if a.old, err = newBatch(left); err != nil {
-		return err
-	}
 	a.nullImage = batch.NewWithSize(len(left))
 	for i, typ := range left {
 		a.nullImage.Vecs[i], err = vector.NewConstNullWithAllocation(typ, 1, preInsertUnique.retainedAllocation)
@@ -203,11 +186,9 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 	}
 	a.nullImage.SetRowCount(1)
 	if c.ActionFinalColumn >= 0 {
-		ts := make([]types.Type, len(c.ForeignKeyChecks))
-		for i := range ts {
-			ts[i] = types.T_bool.ToType()
-		}
-		if a.lastFKEligibility, err = newBatch(ts); err != nil {
+		if a.lastFKEligibility, err = preInsertUnique.newODKUBatch(proc, len(c.ForeignKeyChecks), func(int) types.Type {
+			return types.T_bool.ToType()
+		}); err != nil {
 			return err
 		}
 	}
@@ -231,14 +212,31 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 			}
 		}
 	}
-	a.image, a.before = batch.NewWithSize(len(left)), batch.NewWithSize(len(left))
 	a.proposed, a.keys = batch.NewWithSize(len(right)), batch.NewWithSize(len(keys))
-	for _, b := range []*batch.Batch{a.image, a.before, a.proposed, a.keys} {
-		b.SetRowCount(1)
-	}
-	a.updateInputs = [2]*batch.Batch{a.image, a.incoming}
+	a.proposed.SetRowCount(1)
+	a.keys.SetRowCount(1)
 	a.noopOrdinal = directNoopOrdinal(c, a)
 	return nil
+}
+
+// Direct actions borrow the source batch. Only scalar evaluation needs
+// private one-row copies and mutable views of the before and after images.
+func (preInsertUnique *PreInsertUnique) loadODKUIncoming(proc *process.Process) error {
+	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
+	if a.incoming == nil {
+		var err error
+		if a.incoming, err = preInsertUnique.newODKUImage(proc, c.SourceColumns); err != nil {
+			return err
+		}
+		if a.old, err = preInsertUnique.newODKUImage(proc, c.OldColumns); err != nil {
+			return err
+		}
+		a.image, a.before = batch.NewWithSize(len(c.OldColumns)), batch.NewWithSize(len(c.OldColumns))
+		a.image.SetRowCount(1)
+		a.before.SetRowCount(1)
+		a.updateInputs = [2]*batch.Batch{a.image, a.incoming}
+	}
+	return preInsertUnique.copyODKURow(proc, a.incoming, a.source, a.sourceRow, c.SourceColumns)
 }
 
 // Validate the complete prefetched layout before indexed reads. In particular,
@@ -420,7 +418,7 @@ func (preInsertUnique *PreInsertUnique) prepareODKUTarget(proc *process.Process)
 		return moerr.NewInternalError(proc.Ctx, "ODKU source ordinals must be positive and strictly increasing")
 	}
 	if !a.directInsert {
-		if err := preInsertUnique.copyODKURow(proc, a.incoming, a.source, a.sourceRow, c.SourceColumns); err != nil {
+		if err := preInsertUnique.loadODKUIncoming(proc); err != nil {
 			return err
 		}
 		// An input error belongs to this ordinal, not to the entire source
@@ -492,7 +490,7 @@ func (preInsertUnique *PreInsertUnique) prepareODKUTarget(proc *process.Process)
 func (preInsertUnique *PreInsertUnique) loadODKUUpdate(proc *process.Process) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	if a.directInsert {
-		if err := preInsertUnique.copyODKURow(proc, a.incoming, a.source, a.sourceRow, c.SourceColumns); err != nil {
+		if err := preInsertUnique.loadODKUIncoming(proc); err != nil {
 			return err
 		}
 	}
@@ -533,7 +531,7 @@ func (preInsertUnique *PreInsertUnique) applyODKUAction(proc *process.Process) e
 			// Only revisiting a retained owner needs a mutable current row.
 			if a.current == nil {
 				var err error
-				a.current, err = preInsertUnique.newODKUBatchLike(proc, a.incoming)
+				a.current, err = preInsertUnique.newODKUImage(proc, c.SourceColumns)
 				if err != nil {
 					return err
 				}
@@ -1062,7 +1060,7 @@ func (preInsertUnique *PreInsertUnique) callODKUActions(proc *process.Process) (
 					for i, key := range c.Constraints {
 						a.keys.Vecs[i] = child.Batch.Vecs[key.InputKey.GetCol().ColPos]
 					}
-					if err := preInsertUnique.initODKUActionRows(proc, a.incoming, a.keys, a.old, c.RowIdColumn, odkuMutableColumns(c)); err != nil {
+					if err := preInsertUnique.initODKUActionRows(proc, c, a.keys, odkuMutableColumns(c)); err != nil {
 						return vm.CancelResult, err
 					}
 				}
