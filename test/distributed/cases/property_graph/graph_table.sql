@@ -39,6 +39,28 @@ select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is p
 select g.manager_name, count(*) as reports from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (m.name as manager_name)) g group by g.manager_name order by reports desc, g.manager_name;
 select e.id, g.manager_name from employee e left join graph_table(org_graph match (x is person)-[is reports_to]->(m is person) columns (x.id as id, m.name as manager_name)) g on g.id = e.id where e.id <= 5 order by e.id;
 
+-- Derived tables and UNION expose the original implicit headings after graph binding.
+select o.id, (select sum(n) from graph_table(org_graph match (a) columns ((select id from (select a.id) t) as n)) g) as total from employee o where o.id <= 2 order by o.id;
+select o.id, (select sum(id) from employee) as total from employee o where o.id <= 2 order by o.id;
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select a.id union all select 0 order by id desc limit 1) as hi,
+    (select f.`a.id + 1` from (select a.id + 1) f) as n)) order by hi;
+
+-- HAVING resolves the projected column, even when the anonymous expression has the same heading.
+select * from graph_table(org_graph match (a where a.id <= 2)
+    where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)
+    columns (a.id)) order by id;
+
+-- Generated slots must leave outer references visible and missing columns unresolved.
+select f.graph_match, (select count(*) from graph_table(org_graph match (a) where (select graph_match) = 2 columns (1 as dummy)) g) as matches
+    from (select id as graph_match from employee where id <= 2) f order by f.graph_match;
+select * from graph_table(org_graph match (a) columns (a.id, (select `a.id`) as x));
+select * from graph_table(org_graph match (a) columns ((select sum(n) from graph_table(org_graph match (b) columns ((select graph_match) as n)) i) as x));
+
+-- Temporal units in an element predicate and in COLUMNS, crossing leap day.
+select * from graph_table(org_graph match (a where timestampdiff(day, date '2024-02-28', date '2024-03-01') = a.id)
+    columns (extract(year from date '2024-02-28') as yr, date_add(date '2024-02-28', interval a.id day) as d));
+
 -- several labels and tables
 create table company (id bigint primary key, name varchar(32));
 create table owns (id bigint primary key, owner bigint, owned bigint);

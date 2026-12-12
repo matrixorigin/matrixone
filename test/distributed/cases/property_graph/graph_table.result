@@ -74,6 +74,39 @@ select e.id, g.manager_name from employee e left join graph_table(org_graph matc
 3  ¦  Robin  𝄀
 4  ¦  null  𝄀
 5  ¦  null
+select o.id, (select sum(n) from graph_table(org_graph match (a) columns ((select id from (select a.id) t) as n)) g) as total from employee o where o.id <= 2 order by o.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  66  𝄀
+2  ¦  66
+select o.id, (select sum(id) from employee) as total from employee o where o.id <= 2 order by o.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  66  𝄀
+2  ¦  66
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select a.id union all select 0 order by id desc limit 1) as hi,
+(select f.`a.id + 1` from (select a.id + 1) f) as n)) order by hi;
+➤ hi[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  3
+select * from graph_table(org_graph match (a where a.id <= 2)
+where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)
+columns (a.id)) order by id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
+select f.graph_match, (select count(*) from graph_table(org_graph match (a) where (select graph_match) = 2 columns (1 as dummy)) g) as matches
+from (select id as graph_match from employee where id <= 2) f order by f.graph_match;
+➤ graph_match[-5,64,0]  ¦  matches[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  11
+select * from graph_table(org_graph match (a) columns (a.id, (select `a.id`) as x));
+invalid input: column a.id does not exist
+select * from graph_table(org_graph match (a) columns ((select sum(n) from graph_table(org_graph match (b) columns ((select graph_match) as n)) i) as x));
+invalid input: column graph_match does not exist
+select * from graph_table(org_graph match (a where timestampdiff(day, date '2024-02-28', date '2024-03-01') = a.id)
+columns (extract(year from date '2024-02-28') as yr, date_add(date '2024-02-28', interval a.id day) as d));
+➤ yr[-5,64,0]  ¦  d[91,10,0]  𝄀
+2024  ¦  2024-03-01
 create table company (id bigint primary key, name varchar(32));
 create table owns (id bigint primary key, owner bigint, owned bigint);
 insert into company values (10, 'Acme'), (11, 'Globex');

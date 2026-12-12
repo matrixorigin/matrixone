@@ -4,7 +4,9 @@ create database pgq_views;
 use pgq_views;
 create table member (id int primary key, name varchar(8), age int);
 create table dept (org int, id int, name varchar(8), primary key (org, id));
-create table assign (id int primary key, member_id int, org int, dept_id int, since date);
+-- The graph declares the mixed-case physical column in lowercase.
+create table assign (id int primary key, member_id int, org int, dept_id int, Since date);
+select column_name, data_type from information_schema.columns where table_schema = 'pgq_views' and table_name = 'assign' and lower(column_name) = 'since';
 create property graph staffing vertex tables (
         member as member key (id) label person properties (name, age) label named properties (name),
         dept as dept key (org, id) label named properties (name))

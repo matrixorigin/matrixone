@@ -48,6 +48,10 @@ create property graph employee vertex tables (employee as e key (id) label perso
 create property graph if not exists org_graph vertex tables (employee as people key (id) label person no properties);
 show create property graph org_graph;
 
+-- Reject 65-character element aliases and labels before publishing graph metadata.
+create property graph g vertex tables (employee as v1234567890123456789012345678901234567890123456789012345678901234 key (id) label person no properties);
+create property graph g vertex tables (employee as v key (id) label l1234567890123456789012345678901234567890123456789012345678901234 no properties);
+
 -- the declaration is checked against the base tables
 create property graph g vertex tables (nosuch as v key (id) label person no properties);
 create property graph g vertex tables (employee as v key (name) label person no properties);
