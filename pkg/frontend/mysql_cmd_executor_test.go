@@ -3234,6 +3234,41 @@ func TestCreatePrepareStmtRestoresCurrentExecCtx(t *testing.T) {
 	require.True(t, checked)
 }
 
+func TestCreatePrepareStmtChecksLegacyResultPrivileges(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	ses := newTestSession(t, gomock.NewController(t))
+	t.Cleanup(func() { ses.Close() })
+	ses.ruleCache = &roleRuleCache{first: map[string]string{
+		"db.t": "select * from db.t where id > 0",
+	}}
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, proc: testutil.NewProc(t), resper: ses.respr}
+	const id = "00000000-0000-0000-0000-000000000001"
+	const sql = "select * from result_scan('" + id + "') as r"
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	prepare := tree.NewPrepareString("legacy_result", sql)
+	defer prepare.Free()
+
+	// Supply the bound scan. The test exercises PREPARE's saved-result privilege
+	// check independently of metadata storage and ordinary outer-plan checks.
+	originalBuild := buildPlanWithAuthorization
+	t.Cleanup(func() { buildPlanWithAuthorization = originalBuild })
+	buildPlanWithAuthorization = func(context.Context, FeSession, plan.CompilerContext, tree.Statement) (*plan.Plan, error) {
+		query := &plan0.Plan{Plan: &plan0.Plan_Query{Query: &plan0.Query{Nodes: []*plan0.Node{{
+			NodeType:   plan0.Node_EXTERNAL_SCAN,
+			ExternScan: &plan0.ExternScan{Type: int32(plan0.ExternType_RESULT_SCAN)},
+			TableDef:   &plan0.TableDef{Name: id, TableType: "query_result", Createsql: `{"Filepath":""}`},
+		}}}}}
+		return &plan0.Plan{Plan: &plan0.Plan_Dcl{Dcl: &plan0.DataControl{Control: &plan0.DataControl_Prepare{
+			Prepare: &plan0.Prepare{Name: "legacy_result", Plan: query},
+		}}}}, nil
+	}
+	prepared, err := createPrepareStmt(execCtx, ses, sql, prepare, stmt)
+	require.Nil(t, prepared, "PREPARE must reject the saved result before returning its columns")
+	require.ErrorContains(t, err, "saved result cannot enforce the active role rule policy")
+}
+
 type preparedViewCompilerContext struct {
 	plan.CompilerContext
 }

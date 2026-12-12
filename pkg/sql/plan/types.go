@@ -221,6 +221,7 @@ type CompilerContext interface {
 
 	GetProcess() *process.Process
 
+	// An empty path with no error identifies a verified legacy zero-row result.
 	GetQueryResultMeta(uuid string) ([]*ColDef, string, error)
 	SetBuildingAlterView(yesOrNo bool, dbName, viewName string)
 	// is building the alter view or not

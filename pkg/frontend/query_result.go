@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -218,6 +219,15 @@ func saveBatch(ctx context.Context, ses *Session, bat *batch.Batch) error {
 		return err
 	}
 	n := uint64(bat.RowCount())
+	if n == 0 {
+		for _, vec := range bat.Vecs {
+			if vec.GetType().Oid == types.T_any {
+				// A zero-row NULL projection can be read from its saved
+				// column metadata. The object writer requires concrete types.
+				return nil
+			}
+		}
+	}
 	ses.queryRowCount += n
 
 	s := ses.curResultSize + float64(bat.Size())/(1024*1024)
@@ -394,10 +404,8 @@ func saveQueryResult2(execCtx *ExecCtx, crs *perfcounter.CounterSet, bat *batch.
 	if canSaveQueryResult(execCtx.reqCtx, ses) {
 		newCtx := perfcounter.AttachS3RequestKey(execCtx.reqCtx, crs)
 		if bat == nil {
-			// A query that produced zero rows sends no data batches, so the
-			// meta would have no block file to reference and result_scan
-			// rejects the saved result (issue #30553). Stage one typed empty
-			// block first, mirroring the cursor path's FinishStage handling.
+			// Mirror FinishStage by staging an empty block for a zero-row
+			// result. saveBatch leaves untyped NULL in the column metadata.
 			if ses.queryRowCount == 0 && ses.blockIdx == 0 && ses.rs != nil && len(ses.rs.ResultCols) > 0 {
 				empty := batch.NewWithSize(len(ses.rs.ResultCols))
 				for i, col := range ses.rs.ResultCols {
@@ -498,6 +506,44 @@ func isResultQuery(proc *process.Process, p *plan.Plan) ([]string, error) {
 		}
 	}
 	return uuids, nil
+}
+
+func legacyEmptyResultScanIDs(p *plan.Plan) ([]string, error) {
+	var ids []string
+	for _, n := range p.GetQuery().GetNodes() {
+		if n.GetNodeType() != plan.Node_EXTERNAL_SCAN || n.GetExternScan().GetType() != int32(plan.ExternType_RESULT_SCAN) {
+			continue
+		}
+		table := n.GetTableDef()
+		var source tree.ExternParam
+		if err := json.Unmarshal([]byte(table.GetCreatesql()), &source); err != nil {
+			return nil, err
+		}
+		if source.Filepath == "" {
+			ids = append(ids, table.GetName())
+		}
+	}
+	return ids, nil
+}
+
+func revalidatePreparedLegacyResults(ctx context.Context, fs fileservice.FileService, tenant *TenantInfo, p *plan.Plan) error {
+	ids, err := legacyEmptyResultScanIDs(p)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	if tenant == nil {
+		return moerr.NewResultFileNotFound(ctx, ids[0])
+	}
+	for _, id := range ids {
+		_, path, err := readSavedQueryResult(ctx, fs, tenant.GetTenant(), tenant, id)
+		if err != nil {
+			return err
+		}
+		if path != "" {
+			return moerr.NewInvalidInput(ctx, "saved query result changed since preparation")
+		}
+	}
+	return nil
 }
 
 func checkPrivilege(sid string, uuids []string, reqCtx context.Context, ses *Session) (statistic.StatsArray, error) {
@@ -719,22 +765,32 @@ type resultFileInfo struct {
 // doDumpQueryResult reads data from the query result, converts it into csv and saves it into
 // the file designated by the path.
 func doDumpQueryResult(ctx context.Context, ses *Session, eParam *tree.ExportParam) (err error) {
-	var columnDefs *plan.ResultColDef
 	var reader *ioutil.BlockReader
 	var blocks []objectio.BlockObject
-	var files []resultFileInfo
 
-	//step1: open file handler
-	if columnDefs, err = openResultMeta(ctx, ses, eParam.QueryId); err != nil {
+	columnDefs, path, err := openResultMeta(ctx, ses, eParam.QueryId)
+	if err != nil {
 		return err
 	}
+	// Even a header-only export exposes the original query's columns.
+	if path == "" {
+		authStats, err := checkPrivilege(ses.GetService(), []string{eParam.QueryId}, ctx, ses)
+		if err != nil {
+			return err
+		}
+		if stats := statistic.StatsInfoFromContext(ctx); stats != nil {
+			stats.PermissionAuth.Add(&authStats)
+		}
+	}
 
-	if files, err = getResultFiles(ctx, ses, eParam.QueryId); err != nil {
+	fs := getPu(ses.GetService()).FileService
+	files, err := getResultFiles(ctx, fs, eParam.QueryId, path)
+	if err != nil {
 		return err
 	}
 
 	//step2: read every batch from the query result
-	columnCount := len(columnDefs.ResultCols)
+	columnCount := len(columnDefs)
 	indexes := make([]uint16, columnCount)
 	for i := range indexes {
 		indexes[i] = uint16(i)
@@ -749,7 +805,7 @@ func doDumpQueryResult(ctx context.Context, ses *Session, eParam *tree.ExportPar
 	//prepare result set
 	mrs := &MysqlResultSet{}
 	typs := make([]types.Type, columnCount)
-	for i, c := range columnDefs.ResultCols {
+	for i, c := range columnDefs {
 		typs[i] = types.New(types.T(c.Typ.Id), c.Typ.Width, c.Typ.Scale)
 		mcol := &MysqlColumn{}
 		mcol.SetName(c.GetName())
@@ -772,7 +828,7 @@ func doDumpQueryResult(ctx context.Context, ses *Session, eParam *tree.ExportPar
 	//prepare output queue
 	//prepare export param
 	exportParam.DefaultBufSize = getPu(exportParam.service).SV.ExportDataDefaultFlushSize
-	exportParam.FileService = getPu(exportParam.service).FileService
+	exportParam.FileService = fs
 	exportParam.Ctx = ctx
 	exportParam.ctx, exportParam.cancel = context.WithCancel(ctx)
 	defer func() { err = exportParam.finish(err) }()
@@ -840,58 +896,168 @@ func doDumpQueryResult(ctx context.Context, ses *Session, eParam *tree.ExportPar
 	return err
 }
 
-// openResultMeta checks the query result of the queryId exists or not
-func openResultMeta(ctx context.Context, ses *Session, queryId string) (*plan.ResultColDef, error) {
+func openResultMeta(ctx context.Context, ses *Session, queryID string) ([]*plan.ColDef, string, error) {
 	account := ses.GetTenantInfo()
 	if account == nil {
-		return nil, moerr.NewInternalError(ctx, "modump does not work without the account info")
+		return nil, "", moerr.NewInternalError(ctx, "modump does not work without the account info")
 	}
-	metaFile := catalog.BuildQueryResultMetaPath(account.GetTenant(), queryId)
-	// read meta's meta
-	reader, err := ioutil.NewFileReader(getPu(ses.GetService()).FileService, metaFile)
-	if err != nil {
-		return nil, err
-	}
-	idxs := make([]uint16, 1)
-	idxs[0] = catalog.COLUMNS_IDX
-	// read meta's data
-	bats, closeCB, err := reader.LoadAllColumns(ctx, idxs, ses.GetMemPool())
-	if err != nil {
-		if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-			return nil, moerr.NewResultFileNotFound(ctx, queryId)
-		}
-		return nil, err
-	}
-	defer func() {
-		if closeCB != nil {
-			closeCB()
-		}
-	}()
-	vec := bats[0].Vecs[0]
-	def := vec.UnsafeGetStringAt(0)
-	r := &plan.ResultColDef{}
-	if err = r.Unmarshal([]byte(def)); err != nil {
-		return nil, err
-	}
-	return r, err
+	return readSavedQueryResult(ctx, getPu(ses.GetService()).FileService, account.GetTenant(), account, queryID)
 }
 
-// getResultFiles lists all result files of queryId
-func getResultFiles(ctx context.Context, ses *Session, queryId string) ([]resultFileInfo, error) {
-	_, str, err := ses.GetTxnCompileCtx().GetQueryResultMeta(queryId)
+// A successful read without a data path denotes a verified legacy zero-row result.
+func readSavedQueryResult(ctx context.Context, fs fileservice.FileService, account string, tenant *TenantInfo, queryID string) ([]*plan.ColDef, string, error) {
+	reader, err := ioutil.NewFileReader(fs, catalog.BuildQueryResultMetaPath(account, queryID))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	fileList := strings.Split(str, ",")
+	blocks, err := reader.LoadAllBlocks(ctx, nil)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			return nil, "", moerr.NewResultFileNotFound(ctx, queryID)
+		}
+		return nil, "", err
+	}
+	if len(blocks) != 1 || blocks[0].GetRows() != 1 {
+		return nil, "", moerr.NewInvalidInput(ctx, "invalid saved query result metadata")
+	}
+	block := blocks[0]
+	load := func(idxs []uint16) (*batch.Batch, func(), error) {
+		for _, idx := range idxs {
+			if idx > block.GetMaxSeqnum() || block.ColumnMeta(idx).DataType() != uint8(catalog.MetaColTypes[idx].Oid) {
+				return nil, nil, moerr.NewInvalidInput(ctx, "invalid saved query result metadata column")
+			}
+		}
+		bat, release, err := reader.LoadColumns(ctx, idxs, nil, 0, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		if bat == nil {
+			return nil, nil, moerr.NewInvalidInput(ctx, "missing saved query result metadata")
+		}
+		for i, vec := range bat.Vecs {
+			if vec.Length() != 1 || vec.GetType().Oid != catalog.MetaColTypes[idxs[i]].Oid || vec.IsNull(0) {
+				release()
+				return nil, nil, moerr.NewInvalidInput(ctx, "invalid saved query result metadata value")
+			}
+		}
+		return bat, release, nil
+	}
+	bat, release, err := load([]uint16{catalog.COLUMNS_IDX, catalog.RESULT_PATH_IDX})
+	if err != nil {
+		return nil, "", err
+	}
+	defer release()
+	var result plan.ResultColDef
+	encodedColumns := bat.Vecs[0].GetBytesAt(0)
+	if err = result.Unmarshal(encodedColumns); err != nil {
+		return nil, "", err
+	}
+	path := bat.Vecs[1].GetStringAt(0)
+	if path != "" {
+		return result.ResultCols, path, nil
+	}
+	attrs, releaseAttrs, err := load([]uint16{
+		catalog.QUERY_ID_IDX, catalog.ACCOUNT_ID_IDX, catalog.USER_ID_IDX, catalog.CREATE_TIME_IDX,
+		catalog.EXPIRED_TIME_IDX, catalog.RESULT_SIZE_IDX, catalog.SAVED_ROW_COUNT_IDX, catalog.QUERY_ROW_COUNT_IDX,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	defer releaseAttrs()
+	id, err := types.ParseUuid(queryID)
+	if err != nil {
+		return nil, "", err
+	}
+	vecs := attrs.Vecs
+	if tenant == nil || account != tenant.GetTenant() || vector.GetFixedAtWithTypeCheck[types.Uuid](vecs[0], 0) != id ||
+		vector.GetFixedAtWithTypeCheck[uint32](vecs[1], 0) != tenant.GetTenantID() ||
+		vector.GetFixedAtWithTypeCheck[uint32](vecs[2], 0) != tenant.GetUserID() {
+		return nil, "", moerr.NewResultFileNotFound(ctx, queryID)
+	}
+	created := vector.GetFixedAtWithTypeCheck[types.Timestamp](vecs[3], 0)
+	expires := vector.GetFixedAtWithTypeCheck[types.Timestamp](vecs[4], 0)
+	now := types.UnixToTimestamp(time.Now().Unix())
+	if created <= 0 || created > now || expires <= created || expires <= now {
+		return nil, "", moerr.NewResultFileNotFound(ctx, queryID)
+	}
+	if len(result.ResultCols) == 0 || vector.GetFixedAtWithTypeCheck[float64](vecs[5], 0) != 0 ||
+		vector.GetFixedAtWithTypeCheck[uint64](vecs[6], 0) != 0 || vector.GetFixedAtWithTypeCheck[uint64](vecs[7], 0) != 0 {
+		return nil, "", moerr.NewInvalidInput(ctx, "empty query result")
+	}
+	if !validLegacyResultColumnTypes(result.ResultCols, encodedColumns) {
+		return nil, "", moerr.NewInvalidInput(ctx, "invalid saved query result column type")
+	}
+	return result.ResultCols, "", nil
+}
+
+func validLegacyResultColumnTypes(columns []*plan.ColDef, encoded []byte) bool {
+	hasUntypedNull := false
+	for _, col := range columns {
+		if col == nil {
+			return false
+		}
+		id := col.Typ.Id
+		if id == int32(types.T_any) {
+			hasUntypedNull = true
+			continue
+		}
+		oid := types.T(id)
+		if int32(oid) != id || oid.OidString() == "unknown_type" {
+			return false
+		}
+	}
+	// Both an absent ColDef.typ and a present, empty Type decode to ID 0.
+	// The 4.2.8 writer always serialized typ, including for an untyped NULL.
+	return !hasUntypedNull || savedResultColumnTypesPresent(encoded)
+}
+
+func savedResultColumnTypesPresent(encoded []byte) bool {
+	const resultColsField, columnTypeField = 1, 5 // ResultColDef.resultCols and ColDef.typ.
+	for len(encoded) > 0 {
+		field, wire, size := protowire.ConsumeField(encoded)
+		if size < 0 {
+			return false
+		}
+		if field == resultColsField && wire == protowire.BytesType {
+			_, _, tagSize := protowire.ConsumeTag(encoded)
+			column, _ := protowire.ConsumeBytes(encoded[tagSize:size])
+			if !savedResultColumnTypePresent(column, columnTypeField) {
+				return false
+			}
+		}
+		encoded = encoded[size:]
+	}
+	return true
+}
+
+func savedResultColumnTypePresent(encoded []byte, typeField protowire.Number) bool {
+	for len(encoded) > 0 {
+		field, wire, size := protowire.ConsumeField(encoded)
+		if size < 0 {
+			return false
+		}
+		if field == typeField && wire == protowire.BytesType {
+			return true
+		}
+		encoded = encoded[size:]
+	}
+	return false
+}
+
+func getResultFiles(ctx context.Context, fs fileservice.FileService, queryID, path string) ([]resultFileInfo, error) {
+	if path == "" {
+		return nil, nil
+	}
+	fileList := strings.Split(path, ",")
 	for i := range fileList {
 		fileList[i] = strings.TrimSpace(fileList[i])
 	}
 	rti := make([]resultFileInfo, 0, len(fileList))
 	for i, file := range fileList {
-		e, err := getPu(ses.GetService()).FileService.StatFile(ctx, file)
+		e, err := fs.StatFile(ctx, file)
 		if err != nil {
 			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-				return nil, moerr.NewResultFileNotFound(ctx, queryId)
+				return nil, moerr.NewResultFileNotFound(ctx, queryID)
 			}
 			return nil, err
 		}
