@@ -131,9 +131,10 @@ func TestNewErrors(t *testing.T) {
 	require.Error(t, err)
 }
 
-// TestCFilterBridge covers the cgo bridge methods (CHandle/CKind) on
+// TestCFilterBridge covers the C bridge methods (CBytes/CKind) on
 // MembershipFilter used by the usearch filtered search, for every structure
-// produced by Build.
+// produced by Build. A sorted64 reconstructed by New aliases the Go payload, so
+// it has no native buffer to lend C.
 func TestCFilterBridge(t *testing.T) {
 	mp := mpool.MustNewZero()
 
@@ -160,11 +161,15 @@ func TestCFilterBridge(t *testing.T) {
 			require.NoError(t, err)
 			defer f.Free()
 
-			// CHandle/CKind live on the C-bridge adapter, not the probe interface.
+			// CBytes/CKind live on the C-bridge adapter, not the probe interface.
 			cf, ok := f.(CFilter)
 			require.True(t, ok, "New result must satisfy CFilter")
 			require.Equal(t, tc.wantKind, cf.CKind())
-			require.NotNil(t, cf.CHandle())
+			if tc.wantKind == TagSorted64 {
+				require.Empty(t, cf.CBytes())
+			} else {
+				require.NotEmpty(t, cf.CBytes())
+			}
 		})
 	}
 }

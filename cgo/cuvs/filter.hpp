@@ -93,7 +93,7 @@ struct HostIdsView {
 // on it is an error. A NULL filter is no membership.
 inline bool membership_active(const mo_membership_t& m) { return m.filter != nullptr; }
 
-// validate_membership throws for a kind the mask cannot test (cbitmap, CRoaring and
+// validate_membership throws for a kind the mask cannot test (cbitmap and
 // sorted64 only): an unknown membership must not run unfiltered.
 inline void validate_membership(const mo_membership_t& m) {
     if (!membership_active(m)) return;

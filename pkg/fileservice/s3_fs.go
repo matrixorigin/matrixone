@@ -467,6 +467,17 @@ func (s *S3FS) StatFile(ctx context.Context, filePath string) (*DirEntry, error)
 	}, nil
 }
 
+// SupportsConcurrentIfMatchReads reports whether the stream backend supports
+// context-cancellable reads of the current object with an If-Match condition.
+func (s *S3FS) SupportsConcurrentIfMatchReads() bool {
+	switch s.streams.(type) {
+	case *AwsSDKv2, *QCloudSDK:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *S3FS) StatFileIdentity(ctx context.Context, filePath string) (ObjectIdentity, error) {
 	if err := ctx.Err(); err != nil {
 		return ObjectIdentity{}, err

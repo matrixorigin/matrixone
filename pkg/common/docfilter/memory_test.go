@@ -248,7 +248,7 @@ func TestReconstructAllocationCoversWireAndLiveFilter(t *testing.T) {
 		tag  byte
 		want int64
 	}{
-		{name: "cbitmap", tag: TagCbitmap, want: 2*payloadBytes + 8},
+		{name: "cbitmap", tag: TagCbitmap, want: 2 * payloadBytes},
 		{name: "sorted64", tag: TagSorted64, want: payloadBytes},
 		{name: "bloom", tag: TagBloom, want: 2 * payloadBytes},
 		{name: "legacy croaring", tag: TagCRoaring, want: 32*payloadBytes + 64<<10},

@@ -31,7 +31,7 @@ jobs:
       "cs-jed-nc-n0-pr-v1","cs-jed-nc-n1-pr-v1","cs-jed-nc-n2-pr-v1",
       "cs-mnl2-nc-n0-pr-v1","cs-mnl2-nc-n1-pr-v1","cs-mnl2-nc-n2-pr-v1",
       "cs-ruh-nc-n0-pr-v1","cs-ruh-nc-n1-pr-v1","cs-ruh-nc-n2-pr-v1"]'), fromJSON(inputs.ticket).scale_set)))
-    uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@7fd858f2c3cd75bf896c5836644cb7d1bec57ee1
+    uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@f24c24d141a9b836ee9ccf183ada60a9b284cd9b
     with:
       runner_label: ${{ fromJSON(inputs.ticket).scale_set || 'cs-node-cache-7c14g' }}
       group: ${{ fromJSON(inputs.ticket).group }}
@@ -49,7 +49,7 @@ jobs:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.pool == 'idc' &&
       !fromJSON(inputs.ticket).site && !fromJSON(inputs.ticket).scale_set
-    uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@7fd858f2c3cd75bf896c5836644cb7d1bec57ee1
+    uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@f24c24d141a9b836ee9ccf183ada60a9b284cd9b
     with:
       runner_label: amd64-mo-shanghai-ut-safe
       group: ${{ fromJSON(inputs.ticket).group }}

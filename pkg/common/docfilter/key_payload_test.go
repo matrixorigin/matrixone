@@ -33,7 +33,7 @@ func TestChunkedIntegerMembership(t *testing.T) {
 		rows int
 	}{
 		{"dense", 1, TagCbitmap, 33},
-		{"clustered", 0, TagCRoaring, 1024},
+		{"clustered", 0, TagSorted64, 1024},
 		{"sparse", 1 << 40, TagSorted64, 33},
 	} {
 		t.Run(test.name, func(t *testing.T) {

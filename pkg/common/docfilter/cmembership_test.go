@@ -32,29 +32,30 @@ func TestCMembershipOf(t *testing.T) {
 	keys := buildIntVec(t, mp, types.T_int64.ToType(), []int64{3, 9, 27}, nil)
 	defer keys.Free(mp)
 
-	// a C-built membership is accepted
+	// a natively built membership is accepted
 	f, err := NewForC(keys, nil)
 	require.NoError(t, err)
 	m, err = CMembershipOf(f)
 	require.NoError(t, err)
-	require.Equal(t, f.(CFilter).CHandle(), m.Handle)
+	require.NotNil(t, m.Handle)
+	require.Equal(t, f.(CFilter).CKind(), m.Kind)
 	f.Free()
 	// a freed one is invalid: an error, not no membership
 	_, err = CMembershipOf(f)
 	require.ErrorContains(t, err, "invalid (non-nil) membership filter")
 
-	// a Go-owned sorted64 is not a C membership
+	// a sorted64 aliasing Go bytes is not a C membership
 	payload, err := BuildSorted64Bytes(keys)
 	require.NoError(t, err)
 	gf, err := NewSorted64Filter(payload)
 	require.NoError(t, err)
 	defer gf.Free()
 	_, err = CMembershipOf(gf)
-	require.ErrorContains(t, err, "is not built in C memory")
+	require.ErrorContains(t, err, "is not built in native memory")
 }
 
-// NewForC picks cbitmap first, then the smaller estimate of CRoaring and a C sorted64;
-// the estimate is reserved before the build and released by the last Free.
+// NewForC picks a cbitmap when its span is cheap enough, else a sorted64; the
+// size is reserved before the build and released by the last Free.
 func TestNewForCPicksByEstimate(t *testing.T) {
 	mp := mpool.MustNewZero()
 	keys := func(n int, step int64) ([]int64, func()) {
@@ -70,7 +71,7 @@ func TestNewForCPicksByEstimate(t *testing.T) {
 		kind byte
 	}{
 		{"dense", 1, TagCbitmap},
-		{"one key every 100", 100, TagCRoaring},
+		{"one key every 100", 100, TagSorted64},
 		{"one key every 2^32", 1 << 32, TagSorted64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,7 +84,7 @@ func TestNewForCPicksByEstimate(t *testing.T) {
 			cf, ok := f.(CFilter)
 			require.True(t, ok)
 			require.Equal(t, tc.kind, cf.CKind())
-			require.NotNil(t, cf.CHandle())
+			require.NotEmpty(t, cf.CBytes())
 			require.True(t, f.Exact())
 			require.Len(t, admission.acquired, 1)
 			require.Positive(t, admission.acquired[0])
@@ -130,7 +131,7 @@ func rawInt64(v int64) []byte {
 	return b
 }
 
-// The cuVS mask takes only the three exact C memberships: a C bloom filter is an error.
+// The cuVS mask takes only the exact native memberships: a bloom filter is an error.
 func TestCExactMembershipOf(t *testing.T) {
 	mp := mpool.MustNewZero()
 	keys := buildIntVec(t, mp, types.T_int64.ToType(), []int64{3, 9, 1 << 40}, nil)

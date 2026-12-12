@@ -996,6 +996,17 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 			}
 		}
 	}
+	if qry.GraphAccesses != nil {
+		newQry.GraphAccesses = make([]*plan.GraphAccess, len(qry.GraphAccesses))
+		for i, access := range qry.GraphAccesses {
+			if access != nil {
+				newQry.GraphAccesses[i] = &plan.GraphAccess{
+					DatabaseName: access.DatabaseName, RelationName: access.RelationName,
+					ViewPath: DeepCopyViewPath(access.ViewPath),
+				}
+			}
+		}
+	}
 	if qry.UnresolvedIndexHints != nil {
 		newQry.UnresolvedIndexHints = make([]*plan.UnresolvedIndexHint, len(qry.UnresolvedIndexHints))
 		for idx, hint := range qry.UnresolvedIndexHints {

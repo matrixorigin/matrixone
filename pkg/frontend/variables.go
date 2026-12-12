@@ -1440,14 +1440,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Default:           "utf8mb4",
 	},
 
-	"cl_host": {
-		Name:              "cl_host",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("cl_host"),
-		Default:           "CGO",
-	},
 	"cl_runtime": {
 		Name:              "cl_runtime",
 		Scope:             ScopeBoth,

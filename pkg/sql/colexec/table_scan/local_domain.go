@@ -39,7 +39,10 @@ type localDomainSourceState struct {
 }
 
 type localDomainProbeState struct {
-	domain   *runtimefilter.LocalDomain
+	domain *runtimefilter.LocalDomain
+	// unless is the domain preferred for this target: this probe stands by
+	// while that one filters (see localDomainStandby).
+	unless   *runtimefilter.LocalDomain
 	bloom    *bloomfilter.BlockedFilter
 	column   int
 	mask     []uint8
@@ -100,11 +103,15 @@ func (tableScan *TableScan) prepareLocalDomains(proc *process.Process) error {
 			return err
 		}
 		if !binding.Domain.Enabled() {
-			tableScan.recordLocalDomainSnapshot(binding.Domain.Snapshot(), binding.ProbeNDV)
+			// A replaced domain was never meant to filter this target.
+			if snapshot := binding.Domain.Snapshot(); snapshot.PassReason != runtimefilter.LocalDomainReplaced {
+				tableScan.recordLocalDomainSnapshot(snapshot, binding.ProbeNDV)
+			}
 			continue
 		}
 		tableScan.ctr.domainProbes = append(tableScan.ctr.domainProbes, localDomainProbeState{
-			domain: binding.Domain, column: column, ndv: binding.ProbeNDV, mask: make([]uint8, runtimefilter.LocalDomainBatchRows),
+			domain: binding.Domain, unless: binding.Unless, column: column, ndv: binding.ProbeNDV,
+			mask: make([]uint8, runtimefilter.LocalDomainBatchRows),
 		})
 	}
 	if len(tableScan.ctr.domainProbes) > 0 {
@@ -117,8 +124,8 @@ func (tableScan *TableScan) waitLocalDomains(proc *process.Process) error {
 	if tableScan.ctr.domainsReady {
 		return nil
 	}
-	for i := range tableScan.ctr.domainProbes {
-		p := &tableScan.ctr.domainProbes[i]
+	probes := tableScan.ctr.domainProbes
+	wait := func(p *localDomainProbeState) error {
 		var empty bool
 		var err error
 		p.bloom, empty, err = p.domain.Wait(proc.Ctx)
@@ -133,9 +140,40 @@ func (tableScan *TableScan) waitLocalDomains(proc *process.Process) error {
 		}
 		tableScan.ctr.domainEmpty = tableScan.ctr.domainEmpty || empty
 		p.pass = p.bloom == nil
+		return nil
+	}
+	// A fallback waits too, as it would without the preferred domain: the
+	// scan may need its filter at any batch.
+	for i := range probes {
+		if err := wait(&probes[i]); err != nil {
+			return err
+		}
+	}
+	for i := range probes {
+		tableScan.localDomainStandby(&probes[i])
 	}
 	tableScan.ctr.domainsReady = true
 	return nil
+}
+
+// localDomainStandby reports whether p is a fallback that stays out of the
+// scan because the domain preferred for its target is filtering. It takes over
+// once that domain has no filter for the target or stops applying it: refused
+// its memory, PASS once its source was read, or switched off for rejecting too
+// few rows. The two key sets are not known to contain one another, so the
+// fallback may still reject rows the preferred filter passed.
+func (tableScan *TableScan) localDomainStandby(p *localDomainProbeState) bool {
+	if p.unless == nil {
+		return false
+	}
+	for i := range tableScan.ctr.domainProbes {
+		o := &tableScan.ctr.domainProbes[i]
+		if o.domain == p.unless && o.column == p.column && o.unless == nil && !o.pass {
+			return true
+		}
+	}
+	p.unless = nil
+	return false
 }
 
 func (tableScan *TableScan) applyLocalDomains(proc *process.Process) error {
@@ -170,6 +208,9 @@ func (tableScan *TableScan) selectLocalDomains(proc *process.Process, bat *batch
 	var first *localDomainProbeState
 	for i := range tableScan.ctr.domainProbes {
 		p := &tableScan.ctr.domainProbes[i]
+		if tableScan.localDomainStandby(p) {
+			continue
+		}
 		if p.pass || bat.RowCount() > len(p.mask) {
 			p.bypassed += int64(bat.RowCount())
 			continue
@@ -430,7 +471,8 @@ func (tableScan *TableScan) releaseLocalDomains() {
 		}
 	}
 	for _, probe := range tableScan.ctr.domainProbes {
-		if tableScan.OpAnalyzer != nil {
+		// A fallback that never took over did not filter this scan.
+		if tableScan.OpAnalyzer != nil && probe.unless == nil {
 			tableScan.recordLocalDomainSnapshot(probe.snapshot, probe.ndv)
 			stats := tableScan.OpAnalyzer.GetOpStats()
 			if tableScan.ParallelID == 0 && probe.reason == runtimefilter.LocalDomainUnprofitable {
