@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/binary"
@@ -668,6 +669,48 @@ func (c *Conn) Read() (_ []byte, err error) {
 		copyIndex += len(eachPayload)
 	}
 	return finalPayload, nil
+}
+
+// HasUnreadData reports whether a protocol read has buffered bytes for a
+// subsequent packet. Callers must own the connection's protocol I/O.
+func (c *Conn) HasUnreadData() bool {
+	return c.fixBuf.AvailableDataLen() != 0
+}
+
+// ReadSinglePacket reads one control response with an exact payload size.
+// It validates the header before allocating a payload and rejects read-ahead
+// bytes so the caller can safely hand off the underlying transport.
+func (c *Conn) ReadSinglePacket(sequence uint8, size int) ([]byte, error) {
+	if size < 1 || size > c.fixBuf.BufferLen()-HeaderLengthOfTheProtocol {
+		return nil, moerr.NewInternalErrorNoCtxf("invalid control payload size %d", size)
+	}
+	c.fixBuf.Adjust()
+	for c.fixBuf.AvailableDataLen() < HeaderLengthOfTheProtocol {
+		if err := c.ReadIntoReadBuf(); err != nil {
+			return nil, err
+		}
+	}
+	length, _ := c.GetPayloadLength()
+	if c.sequenceId-1 != sequence {
+		return nil, moerr.NewInternalErrorNoCtxf(
+			"invalid control packet sequence %d, expected %d", c.sequenceId-1, sequence)
+	}
+	if length != size {
+		return nil, moerr.NewInternalErrorNoCtxf(
+			"invalid control payload length %d, expected %d", length, size)
+	}
+	end := HeaderLengthOfTheProtocol + size
+	for c.fixBuf.AvailableDataLen() < end {
+		if err := c.ReadIntoReadBuf(); err != nil {
+			return nil, err
+		}
+	}
+	if c.fixBuf.AvailableDataLen() != end {
+		return nil, moerr.NewInternalErrorNoCtx("trailing bytes after control packet")
+	}
+	payload := bytes.Clone(c.fixBuf.AvailableDataAfterHead())
+	c.fixBuf.ResetIndices()
+	return payload, nil
 }
 
 // GetPayloadLength try to get packet header from read buf

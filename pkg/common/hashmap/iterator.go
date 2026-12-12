@@ -137,6 +137,9 @@ func (itr *strHashmapIterator) Find(start, count int, vecs []*vector.Vector) ([]
 	if err := itr.prepareHashKeys(vecs, start, count); err != nil {
 		return nil, nil, err
 	}
+	if count == 0 {
+		return itr.values[:0], itr.zValues[:0], nil
+	}
 	copy(itr.zValues[:count], OneInt64s[:count])
 	copy(itr.values[:count], zeroUint64[:count])
 	itr.encodeHashKeys(vecs, start, count)
@@ -155,11 +158,11 @@ func (itr *strHashmapIterator) Find(start, count int, vecs []*vector.Vector) ([]
 
 // Insert a row from multiple columns into the hashmap, return true if it is new, otherwise false
 func (itr *strHashmapIterator) DetectDup(vecs []*vector.Vector, row int) (bool, error) {
-	keys := itr.keys
-	defer func() { keys[0] = keys[0][:0] }()
 	if err := itr.prepareHashKeys(vecs, row, 1); err != nil {
 		return false, err
 	}
+	keys := itr.keys
+	defer func() { keys[0] = keys[0][:0] }()
 	itr.encodeHashKeys(vecs, row, 1)
 	if err := itr.mp.hashMap.InsertStringBatch(itr.strHashStates, keys[:1], itr.values[:1]); err != nil {
 		return false, err
@@ -176,6 +179,9 @@ func (itr *strHashmapIterator) Insert(start, count int, vecs []*vector.Vector) (
 
 	if err = itr.prepareHashKeys(vecs, start, count); err != nil {
 		return nil, nil, err
+	}
+	if count == 0 {
+		return itr.values[:0], itr.zValues[:0], nil
 	}
 	defer func() {
 		for i := 0; i < count; i++ {

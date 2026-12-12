@@ -1479,12 +1479,11 @@ func CheckPassword(pwd, salt, auth []byte) bool {
 }
 
 // the server authenticate that the client can connect and use the database
-func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, authResponse []byte) error {
+func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, ses *Session) error {
 	var psw []byte
 	var err error
 	var tenant *TenantInfo
 
-	ses := mp.GetSession()
 	if !mp.SV.SkipCheckUser {
 		ses.Debugf(ctx, "authenticate user 1")
 		psw, err = ses.AuthenticateUser(ctx, mp.GetUserName(), mp.GetDatabaseName(), mp.authResponse, mp.GetSalt(), CheckPassword)
@@ -1498,7 +1497,7 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, authResponse 
 		ses.Debugf(ctx, "authenticate user 2")
 
 		//TO Check password
-		if CheckPassword(psw, mp.GetSalt(), authResponse) {
+		if CheckPassword(psw, mp.GetSalt(), mp.authResponse) {
 			ses.Debugf(ctx, "check password succeeded")
 			bh := ses.GetBackgroundExec(ctx)
 			defer bh.Close()
@@ -1516,16 +1515,8 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, authResponse 
 			return err
 		}
 
-		if ses != nil {
-			ses.SetTenantInfo(tenant)
-
-			//TO Check password
-			if len(psw) == 0 || CheckPassword(psw, mp.GetSalt(), authResponse) {
-				mp.ses.Debug(ctx, "check password succeeded")
-			} else {
-				return moerr.NewInternalError(ctx, "check password failed")
-			}
-		}
+		ses.SetTenantInfo(tenant)
+		ses.Debug(ctx, "check password succeeded")
 	}
 	return nil
 }
@@ -1596,6 +1587,13 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 
 func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 	ses := mp.GetSession()
+	if ses == nil {
+		return moerr.NewInternalError(ctx, "missing session during authentication")
+	}
+	txnHandler := ses.GetTxnHandler()
+	if txnHandler == nil {
+		return moerr.NewInternalError(ctx, "missing transaction handler during authentication")
+	}
 	ses.timestampMap[TSAuthenticateStart] = time.Now()
 	defer func() {
 		ses.timestampMap[TSAuthenticateEnd] = time.Now()
@@ -1603,11 +1601,11 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 	}()
 
 	ses.Debugf(ctx, "authenticate user")
-	if err := mp.authenticateUser(ctx, mp.authResponse); err != nil {
+	if err := mp.authenticateUser(ctx, ses); err != nil {
 		ses.Errorf(ctx, "authenticate user failed.error:%v", err)
 		errorCode, sqlState, msg := RewriteError(err, mp.GetUserName())
 		ses.timestampMap[TSSendErrPacketStart] = time.Now()
-		err2 := mp.sendErrPacket(errorCode, sqlState, msg)
+		err2 := mp.sendErrPacketForSession(ses, errorCode, sqlState, msg)
 		ses.timestampMap[TSSendErrPacketEnd] = time.Now()
 		v2.SendErrPacketDurationHistogram.Observe(ses.timestampMap[TSSendErrPacketEnd].Sub(ses.timestampMap[TSSendErrPacketStart]).Seconds())
 		if err2 != nil {
@@ -1619,7 +1617,8 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 
 	ses.Debugf(ctx, "handle handshake end")
 	ses.timestampMap[TSSendOKPacketStart] = time.Now()
-	err := mp.sendOKPacket(0, 0, mp.responseStatus(0), 0, "")
+	status := sessionResponseStatus(ses, txnHandler.GetServerStatus())
+	err := mp.sendOKPacket(0, 0, status, 0, "")
 	ses.timestampMap[TSSendOKPacketEnd] = time.Now()
 	v2.SendOKPacketDurationHistogram.Observe(ses.timestampMap[TSSendOKPacketEnd].Sub(ses.timestampMap[TSSendOKPacketStart]).Seconds())
 	ses.Debugf(ctx, "handle handshake response ok")
@@ -2000,8 +1999,12 @@ func extendStatus(old uint16) uint16 {
 // SET/reset cannot leave a second cached mode behind. The pre-authentication
 // handshake has no authenticated tenant mode.
 func (mp *MysqlProtocolImpl) responseStatus(status uint16) uint16 {
+	return sessionResponseStatus(mp.GetSession(), status)
+}
+
+func sessionResponseStatus(ses *Session, status uint16) uint16 {
 	status &^= SERVER_STATUS_NO_BACKSLASH_ESCAPES
-	if ses := mp.GetSession(); ses != nil {
+	if ses != nil {
 		value, err := ses.GetSessionSysVar("sql_mode")
 		if mode, ok := value.(string); err == nil && ok && mysql.ParseSQLModeFlags(mode)&mysql.SQLModeFlags(mysql.SQLModeNoBackslashEscapes) != 0 {
 			status |= SERVER_STATUS_NO_BACKSLASH_ESCAPES
@@ -2114,8 +2117,12 @@ Error information includes several elements: an error code, SQLSTATE value, and 
 	Message string: This string provides a textual description of the error.
 */
 func (mp *MysqlProtocolImpl) sendErrPacket(errorCode uint16, sqlState, errorMessage string) error {
-	if mp.ses != nil {
-		mp.ses.appendErrorDiagnostic(errorCode, errorMessage)
+	return mp.sendErrPacketForSession(mp.ses, errorCode, sqlState, errorMessage)
+}
+
+func (mp *MysqlProtocolImpl) sendErrPacketForSession(ses *Session, errorCode uint16, sqlState, errorMessage string) error {
+	if ses != nil {
+		ses.appendErrorDiagnostic(errorCode, errorMessage)
 	}
 	errPkt := mp.makeErrPayload(errorCode, sqlState, errorMessage)
 	return mp.writePackets(errPkt)
