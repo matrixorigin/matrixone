@@ -160,22 +160,38 @@ func (panicWorkStateCluster) GetCNServiceWithoutWorkingState(
 	panic("local execution should not read current CN work state")
 }
 
-func TestScheduleSessionAESStaysOnCoordinator(t *testing.T) {
-	for _, functionID := range []int64{function.AES_ENCRYPT, function.AES_DECRYPT} {
-		c := NewMockCompile(t)
-		c.addr, c.ncpu = "coordinator:6001", 6
-		c.proc.Base.SessionInfo.BlockEncryptionMode = "aes-128-cbc"
-		e := &schedulerTestEngine{nodes: engine.Nodes{{Addr: "ecb-only:6001", Mcpu: 6}}}
-		c.e = e
-		query := &plan.Query{Nodes: []*plan.Node{{ProjectList: []*plan.Expr{makeBuiltinExpr(functionID)}}}}
-		baseType := plan2.GetExecType(query, false, false)
-		require.Equal(t, plan2.ExecTypeAP_MULTICN, baseType)
-		c.execType = queryExecutionType(baseType, query)
-		workers, err := c.scheduleQueryWorkers()
-		require.NoError(t, err)
-		require.Equal(t, engine.Nodes{{Addr: c.addr, Mcpu: c.ncpu}}, workers)
-		require.Zero(t, e.calls)
-		require.True(t, nodeHasCoordinatorOnlyFunction(query.Nodes[0]))
+func TestScheduleSessionAESKeepsDistributedWorkers(t *testing.T) {
+	for _, mode := range []string{"", "aes-128-ecb", "aes-128-cbc"} {
+		for _, id := range []int64{function.AES_ENCRYPT, function.AES_DECRYPT} {
+			c := NewMockCompile(t)
+			c.addr, c.ncpu = "coordinator:6001", 6
+			c.proc.Base.SessionInfo.BlockEncryptionMode = mode
+			peer := "current"
+			if mode == "" || mode == "aes-128-ecb" {
+				peer = "older"
+			}
+			c.e = &schedulerProviderTestEngine{
+				schedulerTestEngine: &schedulerTestEngine{},
+				candidates: engine.QueryCandidates{
+					{Service: metadata.CNService{ServiceID: "cn-a", PipelineServiceAddress: "a:6001", CommitID: "current"}, Mcpu: 4},
+					{Service: metadata.CNService{ServiceID: "cn-b", PipelineServiceAddress: "b:6001", CommitID: peer}, Mcpu: 8},
+				},
+				resolvedNodes: engine.Nodes{
+					{Id: "cn-a", Addr: "a:6001", Mcpu: 4},
+					{Id: "cn-b", Addr: "b:6001", Mcpu: 8},
+				},
+			}
+			node := &plan.Node{ProjectList: []*plan.Expr{makeBuiltinExpr(id)}}
+			q := &plan.Query{Nodes: []*plan.Node{node}}
+			c.execType = vectorQueryExecType(plan2.GetExecType(q, false, false), q)
+			require.Equal(t, plan2.ExecTypeAP_MULTICN, c.execType, mode)
+			require.False(t, nodeHasCoordinatorOnlyFunction(node), mode)
+			workers, err := c.scheduleQueryWorkers()
+			require.NoError(t, err)
+			require.Len(t, workers, 2)
+			require.Equal(t, "a:6001", workers[0].Addr)
+			require.Equal(t, "b:6001", workers[1].Addr)
+		}
 	}
 }
 

@@ -467,7 +467,7 @@ func TestCodecCarriesExecutionBlockEncryptionMode(t *testing.T) {
 		}
 		return nil, nil
 	})
-	for _, nextMode := range []string{"aes-256-cbc", "aes-128-ecb"} {
+	for _, nextMode := range []string{"", "aes-128-cbc", "aes-256-cbc", "aes-128-ecb"} {
 		mode = nextMode
 		data, err := codec.Encode(proc, "select aes_encrypt('x','k')")
 		require.NoError(t, err)
