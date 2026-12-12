@@ -1477,15 +1477,15 @@ func isProjIndexPosition(projids []int32, i int32) bool {
 
 // coveredFulltext2ScoreLimit is called only after exact predicate and projection
 // coverage has been proved. OFFSET remains on the outer sort; the search keeps
-// LIMIT+OFFSET score-ranked candidates, including legal arbitrary cutoff ties. Keys after
-// a leading score DESC key only order those candidates.
+// LIMIT+OFFSET score-ranked candidates, including legal arbitrary cutoff ties. A sort
+// with any key after score DESC declines, because that key picks among the ties.
 func (builder *QueryBuilder) coveredFulltext2ScoreLimit(nodeID int32, projNode, sortNode, scanNode *plan.Node,
 	projids []int32, limit, offset *plan.Expr) *plan.Expr {
 	if limit == nil || builder.sqlCalcFoundRows || projNode.RankOption != nil || scanNode.RankOption != nil {
 		return nil
 	}
 	if sortNode != nil {
-		if sortNode.RankOption != nil || len(sortNode.OrderBy) == 0 || !fulltext2ScoreDescending(sortNode.OrderBy[0]) {
+		if sortNode.RankOption != nil || !fulltext2ScoreOnlyOrder(sortNode.OrderBy) {
 			return nil
 		}
 		col := sortNode.OrderBy[0].Expr.GetCol()
@@ -1503,7 +1503,7 @@ func (builder *QueryBuilder) coveredFulltext2ScoreLimit(nodeID int32, projNode, 
 }
 
 // pushCoveredFulltext2ScoreLimitFromSort handles the bound SQL shape where the
-// explicit ORDER BY score DESC [, more keys] LIMIT is above the covered projection. Only a direct
+// explicit ORDER BY score DESC LIMIT is above the covered projection. Only a direct
 // column projection and, when present, an equivalent implicit score sort may
 // separate the outer sort from the search; joins and residual filters decline.
 func (builder *QueryBuilder) pushCoveredFulltext2ScoreLimitFromSort(sortNode *plan.Node) {
@@ -1512,7 +1512,7 @@ func (builder *QueryBuilder) pushCoveredFulltext2ScoreLimitFromSort(sortNode *pl
 		return
 	}
 	bound, ok := buildCandidateLimit(sortNode.Limit, sortNode.Offset)
-	if !ok || !fulltext2ScoreDescending(sortNode.OrderBy[0]) {
+	if !ok || !fulltext2ScoreOnlyOrder(sortNode.OrderBy) {
 		return
 	}
 	keyCol := sortNode.OrderBy[0].Expr.GetCol()
@@ -1566,8 +1566,8 @@ func (builder *QueryBuilder) pushCoveredFulltext2ScoreLimitFromSort(sortNode *pl
 
 // pushJoinFulltext2ScoreLimitFromSort bounds the fulltext2 search under an explicit
 // `ORDER BY score DESC LIMIT k` that sits above the fulltext rewrite's base-table join, by
-// the same rule the rewrite applies to the implicit relevance order. The first ORDER BY key
-// must be the score DESC; later keys only order the bounded candidates. Only plain PROJECT
+// the same rule the rewrite applies to the implicit relevance order. The score DESC must be
+// the only ORDER BY key; a later key picks among cutoff ties, so it declines. Only plain PROJECT
 // and SORT nodes may separate the sort from that join; a user join, filter, aggregate or
 // second match declines.
 func (builder *QueryBuilder) pushJoinFulltext2ScoreLimitFromSort(sortNode *plan.Node) {
@@ -1575,7 +1575,7 @@ func (builder *QueryBuilder) pushJoinFulltext2ScoreLimitFromSort(sortNode *plan.
 		len(sortNode.Children) != 1 || len(sortNode.OrderBy) == 0 || len(sortNode.FilterList) != 0 {
 		return
 	}
-	if !fulltext2ScoreDescending(sortNode.OrderBy[0]) {
+	if !fulltext2ScoreOnlyOrder(sortNode.OrderBy) {
 		return
 	}
 	keyCol := sortNode.OrderBy[0].Expr.GetCol()
@@ -1639,6 +1639,15 @@ func (builder *QueryBuilder) probeSpineNodeIDs(nodeID int32) map[int32]bool {
 		}
 		nodeID = n.Children[0]
 	}
+}
+
+// fulltext2ScoreOnlyOrder reports whether orderBy is exactly one score DESC key. The
+// fulltext2 search breaks ties at its LIMIT cutoff arbitrarily, which is legal only when
+// nothing else orders the rows. A later key such as `ORDER BY score DESC, id` decides which
+// of the tied rows the page keeps, so bounding the search could drop the row that key
+// selects (#34344).
+func fulltext2ScoreOnlyOrder(orderBy []*plan.OrderBySpec) bool {
+	return len(orderBy) == 1 && fulltext2ScoreDescending(orderBy[0])
 }
 
 func fulltext2ScoreDescending(key *plan.OrderBySpec) bool {
