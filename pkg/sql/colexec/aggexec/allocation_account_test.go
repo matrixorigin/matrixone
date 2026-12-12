@@ -1190,7 +1190,7 @@ func TestDistinctFillPreflightUsesPublishedNodeFootprints(t *testing.T) {
 				input, int64(i), false, mp))
 		}
 		require.NoError(t, exec.GroupGrow(1))
-		state := &exec.(*countColumnExec).state[0]
+		state := &exec.(*groupAggExec).state[0]
 		initialArenaCapacity := state.argSkl.Arena().Capacity()
 		err = exec.(BatchCapacityPreflight).PreflightBatchFill(
 			0, groups, []*vector.Vector{input})

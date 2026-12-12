@@ -120,11 +120,9 @@ func TestVarianceStateLargeOffset(t *testing.T) {
 	require.InEpsilon(t, 4.0, variance, 1e-15)
 	require.Zero(t, varianceExponent)
 
-	varPop := &varStdDevExec[float64, float64]{isVar: true, isPop: true, f2t: float64ToResult}
-	stddevPop := &varStdDevExec[float64, float64]{isVar: false, isPop: true, f2t: float64ToResult}
-	result, err := varPop.getResult(variance, varianceExponent, count)
+	result, err := varianceOf(true, true, variance, varianceExponent, count)
 	require.NoError(t, err)
-	stddev, err := stddevPop.getResult(variance, varianceExponent, count)
+	stddev, err := varianceOf(false, true, variance, varianceExponent, count)
 	require.NoError(t, err)
 	require.InEpsilon(t, 4.0, result, 1e-15)
 	require.InEpsilon(t, 2.0, stddev, 1e-15)
@@ -199,7 +197,7 @@ func TestVarianceDecimalResults(t *testing.T) {
 					require.NoError(t, left.SaveIntermediateResult(1, [][]byte{{1}}, &wire))
 					restored := varianceExec(t, mp, AggIdOfVarPop, false, param)
 					require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
-					require.NoError(t, restored.Merge(right, 0, 0))
+					require.NoError(t, restored.BatchMerge(right, 0, []uint64{1}))
 					result := varianceResult(t, mp, restored, types.T_float64.ToType(), []bool{false})
 					require.InEpsilon(t, 680202686800.6666, vector.MustFixedColWithTypeCheck[float64](result)[0], 1e-15)
 				})
@@ -318,7 +316,7 @@ func TestVarianceLargeOffset(t *testing.T) {
 						require.NoError(t, right.GroupGrow(1))
 						require.NoError(t, exec.BulkFill(0, []*vector.Vector{leftInput}))
 						require.NoError(t, right.BulkFill(0, []*vector.Vector{rightInput}))
-						require.NoError(t, exec.Merge(right, 0, 0))
+						require.NoError(t, exec.BatchMerge(right, 0, []uint64{1}))
 						// The merged result must survive donor destruction.
 						right.Free()
 					} else {
@@ -390,12 +388,12 @@ func TestVarianceFiniteRange(t *testing.T) {
 				require.NoError(t, right.GroupGrow(1))
 				require.NoError(t, exec.BulkFill(0, []*vector.Vector{inputs[0]}))
 				require.NoError(t, right.BulkFill(0, []*vector.Vector{inputs[1]}))
-				require.NoError(t, exec.Merge(right, 0, 0))
+				require.NoError(t, exec.BatchMerge(right, 0, []uint64{1}))
 			case "wire":
 				require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
 				exponentOf := func(agg AggFuncExec) int64 {
 					t.Helper()
-					state, ok := agg.(*varStdDevExec[float64, float64])
+					state, ok := agg.(*groupAggExec)
 					require.True(t, ok)
 					require.Len(t, state.state, 1)
 					wantTypes := []types.Type{types.T_int64.ToType(), param, param, types.T_int64.ToType()}
@@ -555,7 +553,7 @@ func TestVarianceExactOrigins(t *testing.T) {
 							require.NoError(t, right.GroupGrow(1))
 							require.NoError(t, exec.BulkFill(0, []*vector.Vector{leftInput}))
 							require.NoError(t, right.BulkFill(0, []*vector.Vector{rightInput}))
-							require.NoError(t, exec.Merge(right, 0, 0))
+							require.NoError(t, exec.BatchMerge(right, 0, []uint64{1}))
 						} else {
 							require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
 						}
@@ -582,7 +580,7 @@ func TestVarianceExactOrigins(t *testing.T) {
 						right := varianceExec(t, mp, AggIdOfVarPop, false, inputCase.param)
 						require.NoError(t, right.GroupGrow(1))
 						require.NoError(t, right.BulkFill(0, []*vector.Vector{rightInput}))
-						require.NoError(t, restored.Merge(right, 0, 0))
+						require.NoError(t, restored.BatchMerge(right, 0, []uint64{1}))
 					}
 					check(t, restored, 1.25)
 				})
@@ -847,7 +845,7 @@ func TestVarianceWideDecimalResults(t *testing.T) {
 				require.NoError(t, right.GroupGrow(1))
 				require.NoError(t, exec.BulkFill(0, []*vector.Vector{leftInput}))
 				require.NoError(t, right.BulkFill(0, []*vector.Vector{rightInput}))
-				require.NoError(t, exec.Merge(right, 0, 0))
+				require.NoError(t, exec.BatchMerge(right, 0, []uint64{1}))
 			} else {
 				require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
 			}
@@ -995,7 +993,7 @@ func TestVarianceDecimal256Conversion(t *testing.T) {
 					require.NoError(t, right.GroupGrow(1))
 					require.NoError(t, exec.BulkFill(0, []*vector.Vector{leftInput}))
 					require.NoError(t, right.BulkFill(0, []*vector.Vector{rightInput}))
-					require.NoError(t, exec.Merge(right, 0, 0))
+					require.NoError(t, exec.BatchMerge(right, 0, []uint64{1}))
 				} else {
 					require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
 				}
@@ -1072,7 +1070,7 @@ func TestVarianceDecimalFractionalResults(t *testing.T) {
 							right := makeExec()
 							require.NoError(t, right.GroupGrow(4))
 							require.NoError(t, right.BatchFill(2, []uint64{4, 4}, []*vector.Vector{input}))
-							require.NoError(t, exec.Merge(right, 3, 3))
+							require.NoError(t, exec.BatchMerge(right, 3, []uint64{4}))
 							right.Free()
 						} else {
 							selected := input
