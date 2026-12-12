@@ -3994,7 +3994,7 @@ func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, 
 	defer func() {
 		bh.SetRestore(true)
 	}()
-	created, accountID, err = initGeneralTenantWithOutcome(ctx, bh, ses, stmt)
+	created, accountID, err = initGeneralTenantWithOutcome(ctx, bh, ses, stmt, true)
 	if err != nil {
 		return 0, false, err
 	}

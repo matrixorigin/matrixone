@@ -11510,11 +11510,11 @@ type createAccount struct {
 
 // InitGeneralTenant initializes the application level tenant
 func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) error {
-	_, _, err := initGeneralTenantWithOutcome(ctx, bh, ses, ca)
+	_, _, err := initGeneralTenantWithOutcome(ctx, bh, ses, ca, false)
 	return err
 }
 
-func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) (created bool, accountID uint32, err error) {
+func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount, lookupExistingID bool) (created bool, accountID uint32, err error) {
 	var exists bool
 	var existingAccountID uint32
 	var newTenant *TenantInfo
@@ -11608,7 +11608,9 @@ func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *S
 			if !ca.IfNotExists { // do nothing
 				return moerr.NewInternalErrorf(ctx, "the tenant %s exists", ca.Name)
 			}
-			existingAccountID, rtnErr = getAccountId(ctx, bh, ca.Name)
+			if lookupExistingID {
+				existingAccountID, rtnErr = getAccountId(ctx, bh, ca.Name)
+			}
 			return rtnErr
 		} else {
 			newTenant, newTenantCtx, rtnErr = createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
