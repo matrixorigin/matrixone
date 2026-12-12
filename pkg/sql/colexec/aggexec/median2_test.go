@@ -603,14 +603,14 @@ func TestGroupedAccountedMedianDoesNotMaterializePerGroupVectors(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func TestLegacyMedianConstructorRespectsStaticGroupBound(t *testing.T) {
+func TestMedianConstructorRespectsStaticGroupBound(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
 
-	grouped, err := MakeGroupAggWithLegacyTextMinMax(
+	grouped, err := MakeGroupAgg(
 		mp, AggIdOfMedian, false, allocation, nil, types.T_int64.ToType())
 	require.NoError(t, err)
-	single, err := MakeSingleGroupAggWithLegacyTextMinMax(
+	single, err := MakeSingleGroupAgg(
 		mp, AggIdOfMedian, false, allocation, nil, types.T_int64.ToType())
 	require.NoError(t, err)
 	require.False(t,

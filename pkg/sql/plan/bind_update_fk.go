@@ -282,10 +282,12 @@ func (builder *QueryBuilder) appendUpdateChildForeignKeyAssertions(
 		}
 	}
 
+	// Assert after UPDATE has selected the target rows and built their new keys.
 	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:   plan.Node_FILTER,
-		Children:   []int32{lastNodeID},
-		FilterList: assertConds,
+		NodeType:        plan.Node_FILTER,
+		Children:        []int32{lastNodeID},
+		FilterList:      assertConds,
+		FilterIsBarrier: true,
 	}, bindCtx)
 
 	validatedTag := builder.genNewBindTag()
@@ -557,9 +559,7 @@ func (builder *QueryBuilder) updateMayDependOnForeignKeys(
 					builder.GetContext(), "foreign-key child table %d not found", childTableID)
 			}
 			for _, fk := range childTableDef.Fkeys {
-				referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
-					(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
-				if !referencesCurrentTable {
+				if !foreignKeyReferencesMatchableParent(fk, childTableDef, tableDef) {
 					continue
 				}
 				for _, parentColID := range fk.ForeignCols {
@@ -1248,9 +1248,7 @@ func (builder *QueryBuilder) collectUpdateForeignKeyEdges(
 		}
 
 		for _, fk := range childTableDef.Fkeys {
-			referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
-				(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
-			if !referencesCurrentTable || mutationsOnly && !mutatesForeignKeyOnUpdate(fk) {
+			if !foreignKeyReferencesMatchableParent(fk, childTableDef, tableDef) || mutationsOnly && !mutatesForeignKeyOnUpdate(fk) {
 				continue
 			}
 			for _, parentColID := range fk.ForeignCols {

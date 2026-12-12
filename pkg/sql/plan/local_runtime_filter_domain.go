@@ -110,7 +110,8 @@ func newLocalDomainProof(q *planpb.Query, root int32) *localDomainProof {
 	if !slices.ContainsFunc(q.Nodes, func(n *planpb.Node) bool { return n != nil && n.NodeType == planpb.Node_JOIN }) {
 		return nil
 	}
-	tree := newDeepRuntimeFilterTree(q, root)
+	// Unlike a deep filter, a domain is not planned in a tree with UNION ALL.
+	tree := newSelectRuntimeFilterTree(q, root, deepRuntimeFilterOrdinaryNode)
 	if tree == nil {
 		return nil
 	}

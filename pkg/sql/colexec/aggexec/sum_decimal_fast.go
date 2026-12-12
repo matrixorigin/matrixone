@@ -45,8 +45,7 @@ func decimal128FastSumType(param, sumType types.Type) types.Type {
 
 type sumDecimal64FastExec struct {
 	aggExec
-	isSum          bool
-	widenSumResult bool
+	isSum bool
 }
 
 func (*sumDecimal64FastExec) sourcePreservingMerge() {}
@@ -128,21 +127,6 @@ func newSumDecimal64FastExec(mp *mpool.MPool, isSum bool, aggID int64, isDistinc
 	exec.narrowState = !isDistinct
 	exec.mayHoldNarrow = exec.narrowState
 	return &exec
-}
-
-// newSumDecimal64LegacyStateExec retains the pre-v65 two-vector partial state.
-// A new coordinator still requests the widened result, while a final Group
-// decoded from an old coordinator must preserve that coordinator's Decimal128
-// result contract.
-func newSumDecimal64LegacyStateExec(
-	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type, legacyResult bool,
-) AggFuncExec {
-	exec := newSumDecimal64FastExec(mp, true, aggID, isDistinct, param).(*sumDecimal64FastExec)
-	if !legacyResult {
-		exec.aggInfo.retType = SumReturnType([]types.Type{param})
-		exec.widenSumResult = true
-	}
-	return exec
 }
 
 func (exec *sumDecimal64FastExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
@@ -532,11 +516,7 @@ func (exec *sumDecimal64FastExec) Flush() (_ []*vector.Vector, retErr error) {
 					return nil, err
 				}
 				if exec.isSum {
-					if exec.widenSumResult {
-						if err := vector.AppendFixed(vecs[i], types.Decimal256FromDecimal128(sum), false, exec.mp); err != nil {
-							return nil, err
-						}
-					} else if err := vector.AppendFixed(vecs[i], sum, false, exec.mp); err != nil {
+					if err := vector.AppendFixed(vecs[i], sum, false, exec.mp); err != nil {
 						return nil, err
 					}
 				} else {
@@ -557,31 +537,6 @@ func (exec *sumDecimal64FastExec) Flush() (_ []*vector.Vector, retErr error) {
 			sums := vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec)
 			cntVec := exec.state[i].vecs[1]
 			cnts := vector.MustFixedColNoTypeCheck[int64](cntVec)
-			if exec.isSum && exec.widenSumResult {
-				resultVec, err := exec.allocation.newVector(resultType, exec.mp)
-				if err != nil {
-					return nil, err
-				}
-				for j, sum := range sums {
-					if cnts[j] == 0 {
-						if err := vector.AppendNull(resultVec, exec.mp); err != nil {
-							resultVec.Free(exec.mp)
-							return nil, err
-						}
-					} else if err := vector.AppendFixed(resultVec, types.Decimal256FromDecimal128(sum), false, exec.mp); err != nil {
-						resultVec.Free(exec.mp)
-						return nil, err
-					}
-				}
-				sumVec.Free(exec.mp)
-				cntVec.Free(exec.mp)
-				exec.state[i].vecs[0] = nil
-				exec.state[i].vecs[1] = nil
-				exec.state[i].length = 0
-				exec.state[i].capacity = 0
-				vecs[i] = resultVec
-				continue
-			}
 			if err := preflightNullsForZeroCounts(sumVec, cnts, exec.mp); err != nil {
 				return nil, err
 			}
@@ -624,9 +579,8 @@ func (exec *sumDecimal64FastExec) Flush() (_ []*vector.Vector, retErr error) {
 
 type sumDecimal128FastExec struct {
 	aggExec
-	isSum          bool
-	overflowCheck  bool // true when input precision > 28 (SUM can overflow)
-	widenSumResult bool
+	isSum         bool
+	overflowCheck bool // true when input precision > 28 (SUM can overflow)
 }
 
 func (*sumDecimal128FastExec) sourcePreservingMerge() {}
@@ -659,19 +613,6 @@ func newSumDecimal128FastExec(mp *mpool.MPool, isSum bool, aggID int64, isDistin
 	// and row count for AVG division. This avoids per-row null checks on accumulator.
 	exec.aggInfo.stateTypes = []types.Type{fastSumTyp, types.T_int64.ToType()}
 	return &exec
-}
-
-// newSumDecimal128LegacyStateExec is the Decimal128-input counterpart of
-// newSumDecimal64LegacyStateExec.
-func newSumDecimal128LegacyStateExec(
-	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type, legacyResult bool,
-) AggFuncExec {
-	exec := newSumDecimal128FastExec(mp, true, aggID, isDistinct, param).(*sumDecimal128FastExec)
-	if !legacyResult {
-		exec.aggInfo.retType = SumReturnType([]types.Type{param})
-		exec.widenSumResult = true
-	}
-	return exec
 }
 
 func (exec *sumDecimal128FastExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
@@ -1007,11 +948,7 @@ func (exec *sumDecimal128FastExec) Flush() (_ []*vector.Vector, retErr error) {
 					return nil, err
 				}
 				if exec.isSum {
-					if exec.widenSumResult {
-						if err := vector.AppendFixed(vecs[i], types.Decimal256FromDecimal128(sum), false, exec.mp); err != nil {
-							return nil, err
-						}
-					} else if err := vector.AppendFixed(vecs[i], sum, false, exec.mp); err != nil {
+					if err := vector.AppendFixed(vecs[i], sum, false, exec.mp); err != nil {
 						return nil, err
 					}
 				} else {
@@ -1032,31 +969,6 @@ func (exec *sumDecimal128FastExec) Flush() (_ []*vector.Vector, retErr error) {
 			sums := vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec)
 			cntVec := exec.state[i].vecs[1]
 			cnts := vector.MustFixedColNoTypeCheck[int64](cntVec)
-			if exec.isSum && exec.widenSumResult {
-				resultVec, err := exec.allocation.newVector(resultType, exec.mp)
-				if err != nil {
-					return nil, err
-				}
-				for j, sum := range sums {
-					if cnts[j] == 0 {
-						if err := vector.AppendNull(resultVec, exec.mp); err != nil {
-							resultVec.Free(exec.mp)
-							return nil, err
-						}
-					} else if err := vector.AppendFixed(resultVec, types.Decimal256FromDecimal128(sum), false, exec.mp); err != nil {
-						resultVec.Free(exec.mp)
-						return nil, err
-					}
-				}
-				sumVec.Free(exec.mp)
-				cntVec.Free(exec.mp)
-				exec.state[i].vecs[0] = nil
-				exec.state[i].vecs[1] = nil
-				exec.state[i].length = 0
-				exec.state[i].capacity = 0
-				vecs[i] = resultVec
-				continue
-			}
 			if err := preflightNullsForZeroCounts(sumVec, cnts, exec.mp); err != nil {
 				return nil, err
 			}
