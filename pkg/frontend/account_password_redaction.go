@@ -80,7 +80,6 @@ func redactAccountPasswordLiteralsAt(text string, depth int) string {
 				pending = 2
 				continue
 			}
-			pending = 0
 		}
 		if typ == mysql.IDENTIFIED {
 			pending = 1
