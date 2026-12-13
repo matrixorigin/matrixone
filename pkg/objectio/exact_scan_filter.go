@@ -18,7 +18,6 @@ import (
 	"context"
 	"math/bits"
 	"slices"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -72,13 +71,12 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 }
 
 // ExactScanStats is metadata only. InputBytes describes visible fixed-width
-// values, not allocated cache backing. FilterTime excludes I/O and output copies.
+// values, not allocated cache backing.
 type ExactScanStats struct {
 	Applied    bool
 	InputRows  int
 	InputBytes int64
 	OutputRows int
-	FilterTime time.Duration
 	// Published reports that the destinations hold the block's physical
 	// rows (ExactScanOutput.Publish). Selection then marks the kept ones, or
 	// is nil when every row is kept. It is a read-only view of the state's
@@ -210,9 +208,7 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 		if err = ctx.Err(); err != nil {
 			return stats, err
 		}
-		start := time.Now()
 		kept, count = state.selectRows(selection, n)
-		stats.FilterTime = time.Since(start)
 		stats.Applied = true
 	}
 	if kept != nil && count == n {

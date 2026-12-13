@@ -15,8 +15,6 @@
 package table_scan
 
 import (
-	"time"
-
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -53,7 +51,6 @@ type container struct {
 	filterLateMaterialized    bool
 	membershipPrepared        bool
 	membershipApplied         bool
-	filterActiveDuration      time.Duration
 	readerFilter              *engine.ReaderFilterRequest
 	columnUses                []engine.ReaderColumnUse
 	columnUsesReady           bool
@@ -247,7 +244,6 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 	tableScan.ctr.lateColumns = tableScan.ctr.lateColumns[:0]
 	tableScan.ctr.filterReadMetrics = false
 	tableScan.ctr.filterLateMaterialized = false
-	tableScan.ctr.filterActiveDuration = 0
 	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
 		tableScan.ctr.readerFilter.Exact.Close()
 	}
@@ -319,7 +315,6 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.ctr.lateColumns = nil
 	tableScan.ctr.filterReadMetrics = false
 	tableScan.ctr.filterLateMaterialized = false
-	tableScan.ctr.filterActiveDuration = 0
 	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
 		tableScan.ctr.readerFilter.Exact.Close()
 	}

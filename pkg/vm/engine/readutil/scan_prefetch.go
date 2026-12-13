@@ -177,7 +177,8 @@ func (p *ScanPrefetch) PrefetchColumns(
 
 // PrefetchColumnsAhead makes the prefetch of PrefetchColumns on the scan's goroutine of
 // prefetches ahead, so the scan does not wait for the object's metadata. It drops the
-// prefetch when aheadPrefetches prefetches wait for the goroutine.
+// prefetch when aheadPrefetches prefetches wait for the goroutine. The scan works while the
+// goroutine waits, so that wait is not reported as the scan's.
 func (p *ScanPrefetch) PrefetchColumnsAhead(
 	ctx context.Context, fs fileservice.FileService, blk *objectio.BlockInfo, seqNums []uint16, due int64,
 ) {
@@ -188,6 +189,7 @@ func (p *ScanPrefetch) PrefetchColumnsAhead(
 		p.ahead = new(aheadWorker)
 		p.ahead.stop, p.ahead.cancel = context.WithCancel(context.Background())
 	}
+	ctx = fileservice.WithoutReadWaitTracking(ctx)
 	p.ahead.add(aheadPrefetch{ctx: ctx, fs: fs, blk: *blk, seqNums: seqNums, due: due, scan: p.Scan()})
 }
 
