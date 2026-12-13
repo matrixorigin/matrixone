@@ -16,7 +16,6 @@ package fileservice
 
 import (
 	"errors"
-	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -57,7 +56,7 @@ func claimExclusiveStage(dir, base string, start, slots int) (*os.File, error) {
 			return f, err
 		}
 	}
-	return nil, fmt.Errorf("fileservice: no free exclusive staging slot found in %q; check concurrent writes and retained temporary files", dir)
+	return nil, moerr.NewInternalErrorNoCtxf("fileservice: no free exclusive staging slot found in %q; check concurrent writes and retained temporary files", dir)
 }
 
 // publishExclusive takes ownership of the staged name on entry, including
