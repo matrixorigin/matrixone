@@ -56,11 +56,13 @@ func TestLockOpRetryBeforeOutput(t *testing.T) {
 		retry      bool
 		definition bool
 		childError error
+		feedback   bool
 		cancel     bool
 	}{
 		{name: "streaming without conflict", limit: 1},
 		{name: "retry without limit", retry: true},
 		{name: "retry with limit", limit: 1, retry: true},
+		{name: "retry at feedback round boundary", retry: true, feedback: true},
 		{name: "definition change overrides row retry", limit: 1, retry: true, definition: true},
 		{name: "child error while draining", limit: 1, retry: true, childError: assert.AnError},
 		{name: "cancellation while draining", limit: 1, retry: true, cancel: true},
@@ -82,6 +84,14 @@ func TestLockOpRetryBeforeOutput(t *testing.T) {
 					if key == 0 {
 						batches = append(batches, batch.EmptyBatch)
 					}
+				}
+				if tc.feedback {
+					marker := batch.NewWithSize(1)
+					marker.Vecs[0] = testutil.MakeVarcharVector([]string{"round marker"}, nil, proc.Mp())
+					marker.SetRowCount(1)
+					marker.SetLast()
+					defer marker.Clean(proc.Mp())
+					batches = append(batches, marker)
 				}
 				pulled, ended := 0, false
 				child := &lockRetryErrorChild{MockOperator: colexec.NewMockOperator().WithBatchs(batches).
@@ -163,7 +173,7 @@ func TestLockOpRetryBeforeOutput(t *testing.T) {
 					require.Equal(t, 1, locks)
 					lockedKeys = lockedKeys[:1]
 				} else {
-					require.True(t, ended)
+					require.Equal(t, !tc.feedback, ended)
 					require.Equal(t, len(batches), pulled, "finish locking the input before retrying")
 					require.Equal(t, 2, locks)
 				}
