@@ -164,4 +164,60 @@ drop table alt_child_np;
 drop table alt_child_c;
 drop table alt_child_n;
 drop table alt_parent;
+create table generated_fk_parent (a int primary key, source_id int, g int generated always as (source_id) stored, unique key uk_g (g));
+insert into generated_fk_parent (a, source_id) values (1, 10), (2, 20);
+create table generated_fk_delete (id int primary key, a int, pid int generated always as (a) stored, constraint fk_gen_delete foreign key (pid) references generated_fk_parent (a) on delete set null);
+Cannot define foreign key with SET NULL clause on a generated column.
+create table generated_fk_virtual (id int primary key, a int, pid int generated always as (a) virtual, constraint fk_gen_virtual foreign key (pid) references generated_fk_parent (a) on delete set null);
+Cannot define foreign key with SET NULL clause on a generated column.
+create table generated_fk_update (id int primary key, a int, pid int generated always as (a) stored, constraint fk_gen_update foreign key (pid) references generated_fk_parent (a) on update set null);
+Cannot define foreign key with SET NULL clause on a generated column.
+create table generated_fk_alter (id int primary key, a int, stored_pid int generated always as (a) stored, virtual_pid int generated always as (a) virtual);
+alter table generated_fk_alter add constraint fk_gen_inplace_s foreign key (stored_pid) references generated_fk_parent (a) on delete set null;
+Cannot define foreign key with SET NULL clause on a generated column.
+alter table generated_fk_alter add constraint fk_gen_inplace_v foreign key (virtual_pid) references generated_fk_parent (a) on delete set null;
+Cannot define foreign key with SET NULL clause on a generated column.
+alter table generated_fk_alter add column extra int, add constraint fk_gen_copy foreign key (stored_pid) references generated_fk_parent (a) on delete set null;
+Cannot define foreign key with SET NULL clause on a generated column.
+set foreign_key_checks = 0;
+create table generated_fk_forward (id int primary key, a int, pid int generated always as (a) stored, constraint fk_gen_forward foreign key (pid) references missing_fk_parent (a) on delete set null);
+Cannot define foreign key with SET NULL clause on a generated column.
+set foreign_key_checks = 1;
+select count(*) as invalid_table_count from information_schema.tables where table_schema = 'fk_issue_30282' and table_name in ('generated_fk_delete', 'generated_fk_virtual', 'generated_fk_update', 'generated_fk_forward');
+invalid_table_count
+0
+select count(*) as invalid_fk_count from information_schema.table_constraints where constraint_schema = 'fk_issue_30282' and table_name = 'generated_fk_alter' and constraint_type = 'FOREIGN KEY';
+invalid_fk_count
+0
+select count(*) as copy_extra_count from information_schema.columns where table_schema = 'fk_issue_30282' and table_name = 'generated_fk_alter' and column_name = 'extra';
+copy_extra_count
+0
+alter table generated_fk_alter add constraint fk_gen_restrict foreign key (stored_pid) references generated_fk_parent (a) on delete restrict;
+insert into generated_fk_alter (id, a) values (1, 2);
+select id, a, stored_pid from generated_fk_alter;
+id    a    stored_pid
+1    2    2
+create table ordinary_fk_child (id int primary key, a int, pid int, constraint fk_ordinary_null foreign key (pid) references generated_fk_parent (g) on delete set null);
+alter table ordinary_fk_child modify column pid int generated always as (a) virtual;
+Cannot define foreign key with SET NULL clause on a generated column.
+insert into ordinary_fk_child values (1, 10, 10);
+delete from generated_fk_parent where a = 1;
+select id, pid from ordinary_fk_child;
+id    pid
+1    null
+set foreign_key_checks = 0;
+create table generated_fk_pending_child (id int primary key, a int, pid int, constraint fk_gen_pending foreign key (pid) references generated_fk_pending_parent (id) on update set null);
+alter table generated_fk_pending_child modify column pid int generated always as (a) virtual;
+set foreign_key_checks = 1;
+create table generated_fk_pending_parent (id int primary key);
+Cannot define foreign key with SET NULL clause on a generated column.
+select count(*) as pending_parent_count from information_schema.tables where table_schema = 'fk_issue_30282' and table_name = 'generated_fk_pending_parent';
+pending_parent_count
+0
+drop table generated_fk_pending_child;
+create table generated_fk_pending_parent (id int primary key);
+drop table generated_fk_pending_parent;
+drop table ordinary_fk_child;
+drop table generated_fk_alter;
+drop table generated_fk_parent;
 drop database fk_issue_30282;
