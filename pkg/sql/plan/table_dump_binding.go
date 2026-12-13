@@ -2179,13 +2179,19 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			var sessions []tableDumpSessionCandidate
 			var probes []*legacyFloatSessionProbe
 			probeKeys := make(map[string]int)
-			for increment := int64(0); increment <= maxIncrement && (!exactRelease || !matched); increment++ {
+			// A regular verification needs one complete match per expression
+			// and one reason to capture bindings for the whole table. Release
+			// recovery and POWER detection also need independent era evidence.
+			complete := func() bool {
+				return matched && (exactRelease || sensitive && recovery == nil && matchedReleasedPower == nil)
+			}
+			for increment := int64(0); increment <= maxIncrement && !complete(); increment++ {
 				if err := ctx.GetContext().Err(); err != nil {
 					stmt.Free()
 					return false, err
 				}
 				needsIncompleteEra := true
-				for modeIndex := 0; modeIndex < len(modes) && (!exactRelease || !matched); modeIndex++ {
+				for modeIndex := 0; modeIndex < len(modes) && !complete(); modeIndex++ {
 					mode := modes[modeIndex]
 					if item.kind == "default" && mode&tableDumpBindingPreIncompleteTemporal != 0 && !needsIncompleteEra {
 						continue
@@ -2336,7 +2342,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						sensitive = true
 					} else if first == nil {
 						first = candidate
-					} else if !sameTableDumpBoundExpression(first, candidate) {
+					} else if (!sensitive || recovery != nil) && !sameTableDumpBoundExpression(first, candidate) {
 						if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 && recovery != nil && enumSetLabelDisplay {
 							// A SQL-only v1 manifest predates the label change, and
 							// the shipping writer never emits an ambiguous SQL-only
@@ -2421,10 +2427,13 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 							sameTableDumpBoundType(candidate.Typ, want.Typ)
 						if typeCanMatch && (folded || stored || dependency.folded || err != nil && (dependency.timeZone || dependency.locale)) {
 							sensitive = true
+							if matched {
+								continue
+							}
 							flags := tableDumpDefaultSession{timeZone: dependency.timeZone, locale: dependency.locale, folded: dependency.folded}
 							search := tableDumpSessionCandidate{increment, mode, flags, folded, stored}
 							sessions = append(sessions, search)
-							if !matched && dependency.floatFormatting {
+							if dependency.floatFormatting {
 								if err := addLegacyFloatSessionProbe(ctx, want, candidate, dependency.unfolded, search, &probes, probeKeys, budget); err != nil {
 									stmt.Free()
 									return false, err
