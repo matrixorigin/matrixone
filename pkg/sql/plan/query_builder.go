@@ -92,6 +92,12 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if legacy, explicit := function.PersistedRadixBinding(ctx.GetContext()); explicit {
+		bound = function.WithPersistedRadixBinding(bound, legacy)
+	}
+	if archive, ok := ctx.GetContext().Value(tableDumpRadixReplayKey{}).(bool); ok {
+		bound = context.WithValue(bound, tableDumpRadixReplayKey{}, archive)
+	}
 	if ordinals, archiveReplay := TableDumpSchemaReplay(ctx.GetContext()); archiveReplay {
 		bound = WithTableDumpSchemaReplay(bound, ordinals)
 	} else if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
@@ -4598,6 +4604,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		// internal and overrides global limit-pushdown settings for this query.
 		builder.optimizerHints.pushDownLimitToScan = 1
 		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
+	}
+	if standaloneSelect && !builder.sqlCalcFoundRows && !builder.isForUpdate && len(builder.qry.Steps) == 1 {
+		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
 	}
 	builder.deduplicateRangeScalarKeys()
 	pointBudget := uint64(maxCompositePointBytes)
@@ -14537,6 +14546,11 @@ func groupingSetSelectListMayExposeName(selectList tree.SelectExprs, name string
 // unaliased source column and no explicit alias shadows it. Such expressions
 // can stay above the UNION; all uncertain cases are resolved in real branches.
 func groupingSetOrderCanBindAboveUnion(selectList tree.SelectExprs, astExpr tree.Expr) bool {
+	// ORDER BY aggregates must read the rows of each grouping set. A column
+	// with the same name above the UNION only holds the grouped output value.
+	if exprHasPendingAggregate(astExpr) {
+		return false
+	}
 	naturalOutputs := make(map[string]int)
 	explicitAliases := make(map[string]struct{})
 	for _, selectExpr := range selectList {
@@ -15817,18 +15831,21 @@ func (builder *QueryBuilder) appendProjectionNode(
 	notCacheable bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
+		// Restrict Iceberg MERGE clause demand to this projection slot.
+		savedActive := ctx.icebergMergeClauseActive
+		ctx.icebergMergeClauseActive = ctx.icebergMergeClauseSlots != nil && ctx.icebergMergeClauseSlots[i]
 		if ctx.bitCountScalarForward && len(ctx.projects) == 1 {
 			nodeID, proj, _, err = builder.flattenSubqueriesWithConsumerAndChange(
 				nodeID, proj, ctx, false, existentialIneligible, ctx.outerPaginationPending, true)
 		} else {
 			nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx)
 		}
+		ctx.icebergMergeClauseActive = savedActive
 		if err != nil {
 			return
 		}
 		ctx.projects[i] = proj
 	}
-
 	nodeID = builder.appendNode(&plan.Node{
 		NodeType:     plan.Node_PROJECT,
 		ProjectList:  ctx.projects,
@@ -17123,6 +17140,7 @@ func (builder *QueryBuilder) bindView(
 	}()
 	previousWarningContext := builder.compCtx.GetContext()
 	storedViewContext := function.WithPersistedPowerBinding(previousWarningContext, !viewData.PowerNullOnNonFinite)
+	storedViewContext = function.WithPersistedRadixBinding(storedViewContext, !viewData.RadixMagnitude)
 	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
 		defines.WithPersistentViewBinding(storedViewContext), JSONMergeWarningStoredView))
 	defer builder.compCtx.SetContext(previousWarningContext)

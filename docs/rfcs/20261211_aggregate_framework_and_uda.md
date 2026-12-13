@@ -361,6 +361,13 @@ implementation.
   Every aggregate gets DISTINCT, and a UDA uses it unchanged:
   `my_agg(DISTINCT x)` needs no UDA-specific code. It lands in phase 1, because
   the aggregates ported there (COUNT, SUM, AVG, VAR) already support DISTINCT.
+- **Phase 1 runs the wrapper in the executor.** The `Distinct(def)` definition needs
+  the SavedArgs state kind, which lands in phase 3. Until then `groupAggExec` keeps
+  each group's distinct arguments itself and, at Flush, does the wrapper's work:
+  it runs `def.Step` over the group's distinct rows into a scratch state sized to
+  the chunk's groups, then `def.Final` (`flushDistinct`, groupagg.go). COUNT
+  counts the saved rows. Phase 3 moves this into `Distinct(def)` unchanged in
+  behavior.
 - **Deleted:** `distinctHash` (distinct.go) and its refusal to merge (D8), the three
   group_concat DISTINCT mechanisms, and the `isDistinct` override on group_concat
   and json agg.

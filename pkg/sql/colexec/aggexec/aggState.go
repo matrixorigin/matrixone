@@ -2051,11 +2051,14 @@ type aggExec struct {
 	mp     *mpool.MPool
 	baseMP *mpool.MPool
 	aggInfo
-	chunkSize              int
-	state                  []aggState
-	standby                []aggState
-	allocation             *AllocationAccount
-	distinctFixedAdmission distinctFixedAdmissionPlan
+	chunkSize  int
+	state      []aggState
+	standby    []aggState
+	allocation *AllocationAccount
+	// distinctFixedAdmission is the fixed-width DISTINCT preflight's plan for
+	// the following BatchFill, about 4.4 KiB. Only a DISTINCT executor makes
+	// one, at its first preflight.
+	distinctFixedAdmission *distinctFixedAdmissionPlan
 	// wireScratch holds a narrow chunk's first state vector in its wire type
 	// while a writer reads it (wireChunk). It is created on the first such
 	// write, reused, and freed with the executor.
@@ -2231,6 +2234,32 @@ func (ae *aggExec) GroupGrow(more int) error {
 			return err
 		}
 		ae.state = append(ae.state, next)
+	}
+	return nil
+}
+
+// growExact gives an executor without groups one chunk of exactly rows
+// groups, at most AggBatchSize. GroupGrow reserves a full chunk; a DISTINCT
+// finalization replays each chunk into a scratch executor and sizes it to the
+// chunk's groups.
+func (ae *aggExec) growExact(rows int) error {
+	if len(ae.state) != 0 || rows > AggBatchSize {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if rows == 0 {
+		return nil
+	}
+	ae.state = make([]aggState, 1)
+	if err := ae.state[0].initWithAllocation(
+		ae.mp, 0, int32(rows), &ae.aggInfo, true, ae.allocation,
+	); err != nil {
+		ae.state = nil
+		return err
+	}
+	if _, _, err := ae.state[0].grow(ae.mp, int32(rows), true); err != nil {
+		ae.state[0].free(ae.mp)
+		ae.state = nil
+		return err
 	}
 	return nil
 }
@@ -2685,7 +2714,7 @@ func (ag *aggState) size() int64 {
 }
 
 func (ae *aggExec) Free() {
-	ae.distinctFixedAdmission.reset()
+	ae.distinctFixedAdmission = nil
 	for _, st := range ae.state {
 		st.free(ae.mp)
 	}
@@ -2854,7 +2883,7 @@ func (ae *aggExec) batchFillFixedDistinctArgs(
 	width int,
 ) error {
 	if ae.distinctFixedAdmission.matches(offset, groups, vec) {
-		plan := &ae.distinctFixedAdmission
+		plan := ae.distinctFixedAdmission
 		plan.valid = false
 		for i, group := range groups {
 			if !plan.publish[i] {

@@ -227,12 +227,12 @@ class SDKTest(unittest.TestCase):
             root = Path(directory)
             repo = root / "mo"
             prefix = root / "sirius/.pixi/envs/mo"
-            (repo / "cgo").mkdir(parents=True)
+            (repo / "cgo/cuvs").mkdir(parents=True)
             (repo / "lib").mkdir()
             (repo / "thirdparties/install/lib").mkdir(parents=True)
             (prefix / "lib").mkdir(parents=True)
-            (repo / "cgo/libmo.so").write_bytes(b"libmo")
-            (repo / "lib/libmo.so").write_bytes(b"libmo")
+            (repo / "cgo/cuvs/libmocuvs.so").write_bytes(b"libmocuvs")
+            (repo / "lib/libmocuvs.so").write_bytes(b"libmocuvs")
             names = ("libcuvs.so", "libcuvs_c.so", "libcudart.so.13")
             for name in names:
                 (prefix / "lib" / name).write_bytes(name.encode())
@@ -251,7 +251,7 @@ class SDKTest(unittest.TestCase):
             self.assertIn(str(prefix / f"targets/{cuda_target}-linux/lib"),
                           command.call_args.kwargs["env"]["LD_LIBRARY_PATH"].split(":"))
             self.assertEqual(set(got["runtime_libraries"]), set(names))
-            self.assertEqual(got["libmo_sha256"], sirius_sdk.digest(repo / "cgo/libmo.so"))
+            self.assertEqual(got["library_sha256"], sirius_sdk.digest(repo / "cgo/cuvs/libmocuvs.so"))
 
             outside = root / "external/libcuvs_c.so"
             outside.parent.mkdir()
@@ -270,7 +270,7 @@ class SDKTest(unittest.TestCase):
             repo = Path(directory)
             (repo / "cgo").mkdir()
             stamp = repo / "cgo/.mo-native-provenance"
-            mo_gpu = {"libmo": str(repo / "cgo/libmo.so")}
+            mo_gpu = {"library": str(repo / "cgo/cuvs/libmocuvs.so")}
             for machine, arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
                 with self.subTest(arch=arch), \
                      patch.object(sirius_sdk.platform, "system", return_value="Linux"), \
@@ -317,7 +317,7 @@ class SDKTest(unittest.TestCase):
         originals = {}
         for name, mode in (
             ("mo-service", 0o755),
-            ("libmo.so", 0o751),
+            ("libmocuvs.so", 0o751),
             ("libusearch.so", 0o755),
             ("libgomp.so.1", 0o555),
         ):
@@ -327,7 +327,7 @@ class SDKTest(unittest.TestCase):
             originals[name] = path.read_bytes()
         # Packaging must detach both hardlinks and symlinks before patchelf.
         os.link(source / "mo-service", bundle / "mo-service")
-        os.link(source / "libmo.so", output / "libmo.so")
+        os.link(source / "libmocuvs.so", output / "libmocuvs.so")
         (output / "libusearch.so").symlink_to(source / "libusearch.so")
         provenance = {
             "sdk": str(sdk),
@@ -345,7 +345,7 @@ class SDKTest(unittest.TestCase):
             "mo_gpu": None,
             "mo_baseline": {
                 name: {"source": str(source / name), "sha256": sirius_sdk.digest(source / name)}
-                for name in ("libmo.so", "libusearch.so")
+                for name in ("libmocuvs.so", "libusearch.so")
             },
             "runtime_libraries": {
                 "libgomp.so.1": {
@@ -376,10 +376,10 @@ class SDKTest(unittest.TestCase):
             local = all(
                 (args.output / name).is_file()
                 and b"|rpath=$ORIGIN" in (args.output / name).read_bytes()
-                for name in ("libmo.so", "libusearch.so")
+                for name in ("libmocuvs.so", "libusearch.so")
             )
             paths = {
-                "libmo.so": args.output / "libmo.so",
+                "libmocuvs.so": args.output / "libmocuvs.so",
                 "libusearch.so": args.output / "libusearch.so" if local else None,
                 "libgomp.so.1": (args.output if local else source) / "libgomp.so.1",
             }
@@ -389,7 +389,7 @@ class SDKTest(unittest.TestCase):
                     gpu_staged if gpu_staged.is_file() else gpu_source
                 )
             if force_external:
-                paths["libmo.so"] = source / "libmo.so"
+                paths["libmocuvs.so"] = source / "libmocuvs.so"
             return "\n".join(
                 (
                     f"{name} => {path} (0x1)"
@@ -420,11 +420,11 @@ class SDKTest(unittest.TestCase):
                 self.assertFalse(staged.is_symlink())
             report = json.loads((args.output / "sirius-provenance.json").read_text())
             self.assertEqual(
-                set(report["baseline_input_sha256"]), {"libmo.so", "libusearch.so"}
+                set(report["baseline_input_sha256"]), {"libmocuvs.so", "libusearch.so"}
             )
             self.assertEqual(
                 set(report["packaged_sha256"]),
-                {"libmo.so", "libusearch.so", "libgomp.so.1"},
+                {"libmocuvs.so", "libusearch.so", "libgomp.so.1"},
             )
             self.assertEqual(report["binary_sha256"], sirius_sdk.digest(args.binary))
             self.assertNotEqual(report["linked_binary_sha256"], report["binary_sha256"])
@@ -490,8 +490,8 @@ class SDKTest(unittest.TestCase):
             staged = args.output / "libcudart.so.13"
             staged.write_bytes(b"\x7fELF stale prior provider")
             provenance["mo_gpu"] = {
-                "libmo": str(source / "libmo.so"),
-                "libmo_sha256": sirius_sdk.digest(source / "libmo.so"),
+                "library": str(source / "libmocuvs.so"),
+                "library_sha256": sirius_sdk.digest(source / "libmocuvs.so"),
                 "runtime_libraries": {
                     "libcudart.so.13": {
                         "source": str(cudart),
@@ -526,8 +526,8 @@ class SDKTest(unittest.TestCase):
             cudart = stubs / "libcudart.so.13"
             cudart.write_bytes(b"\x7fELF forbidden stub")
             provenance["mo_gpu"] = {
-                "libmo": str(source / "libmo.so"),
-                "libmo_sha256": sirius_sdk.digest(source / "libmo.so"),
+                "library": str(source / "libmocuvs.so"),
+                "library_sha256": sirius_sdk.digest(source / "libmocuvs.so"),
                 "runtime_libraries": {
                     "libcudart.so.13": {
                         "source": str(cudart),

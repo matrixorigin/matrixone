@@ -183,7 +183,7 @@ func TestMedianDistinctAndErrorPaths(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, other.GroupGrow(1))
 	require.NoError(t, other.Fill(0, 0, []*vector.Vector{vec}))
-	require.NoError(t, exec.Merge(other, 0, 0))
+	require.NoError(t, exec.BatchMerge(other, 0, []uint64{1}))
 	require.NoError(t, exec.BatchMerge(other, 0, []uint64{1}))
 	ret, err := exec.Flush()
 	require.NoError(t, err)
@@ -695,7 +695,7 @@ func TestAccountedMedianDirectFillAndMergeMethods(t *testing.T) {
 
 	// Exercise both direct Merge and the scheduler's preflight + BatchMerge
 	// pair. The not-matched entry must not publish or copy a group.
-	require.NoError(t, leftExec.Merge(rightExec, 0, 0))
+	require.NoError(t, leftExec.BatchMerge(rightExec, 0, []uint64{1}))
 	require.NoError(t, leftExec.(BatchCapacityPreflight).PreflightBatchMerge(
 		rightExec, 0, []uint64{1}))
 	require.NoError(t, leftExec.BatchMerge(
@@ -744,7 +744,7 @@ func TestSingleGroupMedianRejectsGroupedStateMerge(t *testing.T) {
 	require.NoError(t, dense.GroupGrow(1))
 	require.NoError(t, grouped.GroupGrow(1))
 
-	require.ErrorIs(t, dense.Merge(grouped, 0, 0),
+	require.ErrorIs(t, dense.BatchMerge(grouped, 0, []uint64{1}),
 		mpool.ErrAllocationAccountMismatch)
 	require.ErrorIs(t, dense.(BatchCapacityPreflight).PreflightBatchMerge(
 		grouped, 0, []uint64{1}), mpool.ErrAllocationAccountMismatch)
@@ -1309,7 +1309,7 @@ func TestMedianDecimalDistinctMerge(t *testing.T) {
 
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{vecLeft}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{vecRight}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	ret, err := left.Flush()
 	require.NoError(t, err)
