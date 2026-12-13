@@ -42,7 +42,7 @@ func TestCheckSources(t *testing.T) {
 		t.Errorf("used = %v", used)
 	}
 	stale := stale(cgoPending, used, "package")
-	if !slices.ContainsFunc(stale, func(s string) bool { return strings.Contains(s, "pkg/vectorindex/usearchex") }) ||
+	if !slices.ContainsFunc(stale, func(s string) bool { return strings.Contains(s, "pkg/sql/compile/siriusbridge ") }) ||
 		slices.ContainsFunc(stale, func(s string) bool { return strings.Contains(s, "pkg/cuvs ") }) {
 		t.Errorf("stale = %q", stale)
 	}

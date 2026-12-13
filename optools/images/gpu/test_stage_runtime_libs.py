@@ -62,6 +62,22 @@ class RuntimeLibraryStagingTest(unittest.TestCase):
             (self.runtime / real.name).stat().st_ino,
         )
 
+    def test_arm64_cuda_target_root_is_staged(self):
+        self.cuda_lib.rmdir()
+        sbsa = self.prefix / "targets/sbsa-linux/lib"
+        sbsa.mkdir(parents=True)
+        (sbsa / "libcudart.so.13").write_bytes(b"CUDA runtime")
+
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.runtime / "libcudart.so.13").read_bytes(), b"CUDA runtime")
+
+    def test_two_cuda_target_roots_are_rejected(self):
+        (self.prefix / "targets/sbsa-linux/lib").mkdir(parents=True)
+        result = self.stage()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("more than one CUDA target root", result.stderr)
+
     def test_different_bytes_with_one_basename_are_rejected(self):
         (self.top_lib / "libcollision.so").write_bytes(b"first")
         (self.cuda_lib / "libcollision.so").write_bytes(b"second")
