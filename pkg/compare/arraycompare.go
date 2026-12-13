@@ -58,13 +58,13 @@ func (c arrayCompare) Compare(veci, vecj int, vi, vj int64) int {
 
 	switch c.vs[veci].GetType().Oid {
 	case types.T_array_float32:
-		return types.CompareArrayFromBytes[float32](_x, _y, c.desc)
+		return compareFloatArray[float32](_x, _y, c.desc, c.sqlOrder)
 	case types.T_array_float64:
-		return types.CompareArrayFromBytes[float64](_x, _y, c.desc)
+		return compareFloatArray[float64](_x, _y, c.desc, c.sqlOrder)
 	case types.T_array_bf16:
-		return types.CompareArrayElementFromBytes[types.BF16](_x, _y, c.desc)
+		return compareFloatArray[types.BF16](_x, _y, c.desc, c.sqlOrder)
 	case types.T_array_float16:
-		return types.CompareArrayElementFromBytes[types.Float16](_x, _y, c.desc)
+		return compareFloatArray[types.Float16](_x, _y, c.desc, c.sqlOrder)
 	case types.T_array_int8:
 		return types.CompareArrayElementFromBytes[int8](_x, _y, c.desc)
 	case types.T_array_uint8:
@@ -72,4 +72,11 @@ func (c arrayCompare) Compare(veci, vecj int, vi, vj int64) int {
 	default:
 		panic("Compare Not supported")
 	}
+}
+
+func compareFloatArray[T types.ArrayElement](left, right []byte, desc, sqlOrder bool) int {
+	if sqlOrder {
+		return types.ArrayOrderCompare(types.BytesToArray[T](left), types.BytesToArray[T](right), desc)
+	}
+	return types.CompareArrayElementFromBytes[T](left, right, desc)
 }
