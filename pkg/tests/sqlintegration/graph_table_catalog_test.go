@@ -188,6 +188,41 @@ func TestGraphTableFollowsTheCatalog(t *testing.T) {
 	})
 }
 
+// The index diagnostics depend on a table outside the graph declaration.
+func TestGraphTableIndexStatsInvalidation(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const database = "pgq_index_stats"
+		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port)
+		reader := pgOpen(t, ctx, dsn)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)
+		pgExec(t, ctx, reader, "create database "+database, "use "+database,
+			pgEmployeeTable, "insert into employee values (1, 'Robin', null)", pgOrgGraph,
+			"create table stats_source (id int primary key, a int, b int, index idx(a))",
+			"insert into stats_source values (1, 10, 20)")
+		const query = `select g.name, s.index_type
+			from graph_table(org_graph match (p is person) columns (p.name as name)) g
+			cross join mo_index_stats('` + database + `', 'stats_source', 'idx') s`
+		// Exercise the initial bind and reuse on the same connection.
+		for range 2 {
+			require.Equal(t, []string{"Robin|secondary"}, pgRows(t, ctx, reader, query))
+		}
+
+		// Keep the reader's plan warm. The writer binds this query for the
+		// first time after replacing the index under the same name.
+		writer := pgOpen(t, ctx, dsn+database)
+		pgExec(t, ctx, writer, "drop index idx on stats_source", "create unique index idx on stats_source(b)")
+		fresh := pgRows(t, ctx, writer, query)
+		require.Equal(t, []string{"Robin|unique"}, fresh)
+		for range 2 {
+			require.Equal(t, fresh, pgRows(t, ctx, reader, query))
+		}
+	})
+}
+
 // A view over GRAPH_TABLE is bound again whenever it is read, like any view,
 // so it follows its graph: dropped, recreated over another table with other
 // column types, made INVALID and fitting again. The view's stored definition
