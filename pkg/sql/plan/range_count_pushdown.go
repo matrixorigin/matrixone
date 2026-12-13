@@ -33,7 +33,7 @@ func (builder *QueryBuilder) pushRangeCount(agg, join *plan.Node, parents map[in
 	count := agg.AggList[0]
 	f := count.GetF()
 	if f == nil || f.Func == nil || len(f.Args) != 1 || uint64(f.Func.Obj)&function.Distinct != 0 ||
-		len(f.AggConfig) != 0 || f.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE ||
+		f.AggConfig != nil ||
 		types.T(count.Typ.Id) != types.T_int64 || !count.Typ.NotNullable {
 		return false
 	}
