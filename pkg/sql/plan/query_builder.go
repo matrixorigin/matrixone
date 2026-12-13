@@ -5651,6 +5651,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		ctx.projectSemanticKeys = make([]string, resultLen)
 		first := subCtxList[0]
 		ctx.sampledProjectFields = first.sampleFunc.hasSampleFunc || first.sampledProjectFields
+		ctx.graphOutputColumns = first.graphOutputColumns
 		for _, field := range first.projectByAst {
 			if field.pos < 0 || int(field.pos) >= resultLen {
 				continue
@@ -12135,6 +12136,9 @@ func rollupWindowOutputAliasWithProvenance(selectExpr tree.SelectExpr) (*tree.CS
 	if selectExpr.As != nil && !selectExpr.As.Empty() {
 		return selectExpr.As, headingProvenance{}
 	}
+	if output, ok := graphSelectOutputOf(&selectExpr); ok {
+		return tree.NewCStr(output.heading, 1), output.provenance
+	}
 	if colName, ok := rollupWindowBareColumnName(selectExpr.Expr); ok {
 		return tree.NewCStr(colName, 1), headingProvenance{}
 	}
@@ -14544,7 +14548,8 @@ func groupingSetOrderMatchesSelectExpr(
 }
 
 func groupingSetSelectListMayExposeName(selectList tree.SelectExprs, name string) bool {
-	for _, selectExpr := range selectList {
+	for i := range selectList {
+		selectExpr := &selectList[i]
 		if selectExpr.As != nil && !selectExpr.As.Empty() {
 			if selectExpr.As.Compare() == name {
 				return true
@@ -14555,7 +14560,10 @@ func groupingSetSelectListMayExposeName(selectList tree.SelectExprs, name string
 		case tree.UnqualifiedStar:
 			return true
 		case *tree.UnresolvedName:
-			if expr.Star || expr.ColName() == name {
+			if expr.Star {
+				return true
+			}
+			if natural, ok := naturalSelectColumn(selectExpr); ok && natural == name {
 				return true
 			}
 		}
@@ -14575,14 +14583,14 @@ func groupingSetOrderCanBindAboveUnion(selectList tree.SelectExprs, astExpr tree
 	}
 	naturalOutputs := make(map[string]int)
 	explicitAliases := make(map[string]struct{})
-	for _, selectExpr := range selectList {
+	for i := range selectList {
+		selectExpr := &selectList[i]
 		if selectExpr.As != nil && !selectExpr.As.Empty() {
 			explicitAliases[selectExpr.As.Compare()] = struct{}{}
 			continue
 		}
-		name, ok := unwrapParenExpr(selectExpr.Expr).(*tree.UnresolvedName)
-		if ok && !name.Star {
-			naturalOutputs[name.ColName()]++
+		if name, ok := naturalSelectColumn(selectExpr); ok {
+			naturalOutputs[name]++
 		}
 	}
 
@@ -14687,6 +14695,7 @@ func cloneTreeSelectExprs(exprs tree.SelectExprs) tree.SelectExprs {
 	cloned := make(tree.SelectExprs, len(exprs))
 	for i := range exprs {
 		cloned[i].Expr = cloneTreeExpr(exprs[i].Expr)
+		cloned[i].ImplicitOutput = exprs[i].ImplicitOutput
 		if exprs[i].As != nil {
 			cloned[i].As = tree.NewCStr(exprs[i].As.Origin(), 1)
 		}
@@ -16409,6 +16418,15 @@ func appendSelectListWithGroupingOrder(
 			})
 		}
 
+		// Export the heading separately from the natural column name used by
+		// ORDER BY and HAVING. Neither belongs in the explicit alias map.
+		if output, ok := graphSelectOutputOf(&selectExpr); ok {
+			ctx.setHeading(selectStart, output.heading, output.provenance)
+			if ctx.graphOutputColumns == nil {
+				ctx.graphOutputColumns = make(map[int32]string)
+			}
+			ctx.graphOutputColumns[int32(selectStart)] = output.columnName
+		}
 		if groupingOrderHiddenCount > 0 && !generatedOrderExpr && selectExpr.As != nil && !selectExpr.As.Empty() {
 			if len(selectList)-selectStart != 1 {
 				return nil, moerr.NewInternalError(builder.GetContext(), "aliased select expression did not produce exactly one column")
