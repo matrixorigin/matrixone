@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
@@ -2601,28 +2602,28 @@ func strTypeToOthers(proc *process.Process,
 		return strToBit(ctx, proc, source, rs, int(toType.Width), length, selectList)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return strToSigned(ctx, source, rs, 8, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 8, length, selectList, explicit)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return strToSigned(ctx, source, rs, 16, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 16, length, selectList, explicit)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return strToSigned(ctx, source, rs, 32, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 32, length, selectList, explicit)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return strToSigned(ctx, source, rs, 64, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 64, length, selectList, explicit)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return strToUnsigned(ctx, source, rs, 8, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 8, length, selectList, explicit)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return strToUnsigned(ctx, source, rs, 16, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 16, length, selectList, explicit)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return strToUnsigned(ctx, source, rs, 32, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 32, length, selectList, explicit)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return strToUnsigned(ctx, source, rs, 64, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 64, length, selectList, explicit)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		return strToFloat(ctx, CompatibilityModeFromProcess(proc), source, rs, 32, length, selectList)
@@ -6005,10 +6006,12 @@ func decimalStringToBit(ctx context.Context, proc *process.Process, value string
 }
 
 func strToSigned[T constraints.Signed](
-	ctx context.Context,
+	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit ...bool) error {
+	length int, selectList *FunctionSelectList, explicit bool) error {
+	ctx := proc.Ctx
+	warnings := proc.GetWarningDiagnosticBatch()
 	var i uint64
 	var l = uint64(length)
 	isBinary := from.GetSourceVector().GetIsBin()
@@ -6016,7 +6019,7 @@ func strToSigned[T constraints.Signed](
 	var result T
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
-		if null {
+		if null || (explicit && functionRowSkipped(selectList, i)) {
 			if err := to.Append(0, true); err != nil {
 				return err
 			}
@@ -6044,8 +6047,8 @@ func strToSigned[T constraints.Signed](
 				s := strings.TrimSpace(convertByteSliceToString(v))
 				var r int64
 				var err error
-				if len(explicit) > 0 && explicit[0] {
-					r, err = parseSignedExplicitCastString(s, bitSize)
+				if explicit {
+					r, err = parseSignedExplicitCastString(s, bitSize, warnings)
 				} else {
 					r, err = parseSignedCastString(s, bitSize)
 				}
@@ -6372,19 +6375,49 @@ func leadingDecimalIntegerPrefix(s string) string {
 	return s[:end]
 }
 
-func explicitIntegerCastInput(s string) string {
+func explicitIntegerCastInput(s string) (prefix string, truncated bool) {
 	_, body, _, _ := splitCastNumericSign(s)
 	if len(body) >= 2 && body[0] == '0' {
 		switch body[1] {
 		case 'b', 'B', 'o', 'O', 'x', 'X':
-			return s
+			return s, false
 		}
 	}
-	return leadingDecimalIntegerPrefix(s)
+	prefix = leadingDecimalIntegerPrefix(s)
+	return prefix, prefix != "" && prefix != s
 }
 
-func parseSignedExplicitCastString(s string, bitSize int) (int64, error) {
-	parseInput := explicitIntegerCastInput(s)
+// MayWarnOnIntegerCast keeps a potentially lossy explicit cast in the
+// execution attempt that owns its diagnostics. Lossless literals can still fold.
+func MayWarnOnIntegerCast(fn *plan.Function) bool {
+	if fn.GetFunc().GetObj() != encodeOverloadID(CAST, 1) || len(fn.Args) != 2 ||
+		!types.T(fn.Args[0].Typ.Id).IsMySQLString() || !types.T(fn.Args[1].Typ.Id).IsInteger() {
+		return false
+	}
+	lit := fn.Args[0].GetLit()
+	if lit == nil {
+		return true
+	}
+	if lit.Isnull || lit.IsBin {
+		return false
+	}
+	_, truncated := explicitIntegerCastInput(strings.TrimSpace(lit.GetSval()))
+	return truncated
+}
+
+func checkedIntegerCastInput(s string, warnings *process.WarningDiagnosticBatch) string {
+	prefix, truncated := explicitIntegerCastInput(s)
+	// A missing prefix still follows the existing conversion error path.
+	if warnings != nil && truncated {
+		warnings.AddWarning(moerr.ER_TRUNCATED_WRONG_VALUE, func() string {
+			return fmt.Sprintf("Truncated incorrect INTEGER value: '%.128s'", s)
+		})
+	}
+	return prefix
+}
+
+func parseSignedExplicitCastString(s string, bitSize int, warnings *process.WarningDiagnosticBatch) (int64, error) {
+	parseInput := checkedIntegerCastInput(s, warnings)
 	value, err := parseSignedCastString(parseInput, bitSize)
 	if err == nil || !errors.Is(err, strconv.ErrRange) {
 		return value, err
@@ -6418,8 +6451,8 @@ func parseSignedExplicitCastString(s string, bitSize int) (int64, error) {
 	return int64(unsigned), nil
 }
 
-func parseUnsignedExplicitCastString(s string, bitSize int) (uint64, error) {
-	parseInput := explicitIntegerCastInput(s)
+func parseUnsignedExplicitCastString(s string, bitSize int, warnings *process.WarningDiagnosticBatch) (uint64, error) {
+	parseInput := checkedIntegerCastInput(s, warnings)
 	value, err := parseUnsignedCastString(parseInput, bitSize)
 	if err == nil {
 		return value, nil
@@ -6445,10 +6478,12 @@ func parseUnsignedExplicitCastString(s string, bitSize int) (uint64, error) {
 }
 
 func strToUnsigned[T constraints.Unsigned](
-	ctx context.Context,
+	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit ...bool) error {
+	length int, selectList *FunctionSelectList, explicit bool) error {
+	ctx := proc.Ctx
+	warnings := proc.GetWarningDiagnosticBatch()
 	var i uint64
 	var l = uint64(length)
 	isBinary := from.GetSourceVector().GetIsBin()
@@ -6457,7 +6492,7 @@ func strToUnsigned[T constraints.Unsigned](
 	var tErr error
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
-		if null {
+		if null || (explicit && functionRowSkipped(selectList, i)) {
 			if err := to.Append(0, true); err != nil {
 				return err
 			}
@@ -6470,8 +6505,8 @@ func strToUnsigned[T constraints.Unsigned](
 			} else {
 				s := strings.TrimSpace(convertByteSliceToString(v))
 				res = &s
-				if len(explicit) > 0 && explicit[0] {
-					val, tErr = parseUnsignedExplicitCastString(s, bitSize)
+				if explicit {
+					val, tErr = parseUnsignedExplicitCastString(s, bitSize, warnings)
 				} else {
 					val, tErr = parseUnsignedCastString(s, bitSize)
 				}

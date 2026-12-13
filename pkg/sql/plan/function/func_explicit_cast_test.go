@@ -20,8 +20,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -98,10 +100,46 @@ func TestExplicitCastStringIntegerPrefix(t *testing.T) {
 		})
 	}
 
-	_, err := parseSignedExplicitCastString("0x", 64)
+	_, err := parseSignedExplicitCastString("0x", 64, nil)
 	require.Error(t, err)
-	_, err = parseUnsignedExplicitCastString("-0b", 64)
+	_, err = parseUnsignedExplicitCastString("-0b", 64, nil)
 	require.Error(t, err)
+}
+
+func TestExplicitIntegerCastWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		target      types.T
+		empty, want any
+	}{
+		{types.T_int64, []int64{}, []int64{5, 8, 42, 0, 0, 7}},
+		{types.T_uint64, []uint64{}, []uint64{5, 8, 42, 0, 0, 7}},
+	} {
+		t.Run(tc.target.String(), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			budget := process.NewWarningDiagnosticBudget(4096)
+			warnings := process.NewWarningDiagnosticBatch(1, true, budget)
+			proc.SetWarningDiagnosticBatch(warnings)
+			defer warnings.Discard()
+			typ := tc.target.ToType()
+			check := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"5x", "  +8  ", "0x2a", "4x", "bad", "7.3"},
+					[]bool{false, false, false, true, false, false}),
+				NewFunctionTestInput(typ, tc.empty, nil),
+			}, NewFunctionTestResult(typ, false, tc.want, []bool{false, false, false, true, true, false}), NewExplicitCast).
+				WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, true, false, true}})
+			ok, info := check.RunAndFree()
+			require.True(t, ok, info)
+			total, records, owner, charge, _ := warnings.Take()
+			owner.Release(charge)
+			require.Zero(t, budget.Used())
+			require.EqualValues(t, 2, total)
+			require.Equal(t, []process.WarningDiagnostic{{
+				Level: "Warning", Code: moerr.ER_TRUNCATED_WRONG_VALUE,
+				Message: "Truncated incorrect INTEGER value: '5x'",
+			}}, records)
+		})
+	}
 }
 
 func TestExplicitCastFloatToUnsigned(t *testing.T) {
@@ -601,13 +639,13 @@ func TestExplicitCastOverflowHelperBoundaries(t *testing.T) {
 	_, err = decimalInt64Explicit("not-a-number")
 	require.Error(t, err)
 
-	value, err := parseSignedExplicitCastString("255", 8)
+	value, err := parseSignedExplicitCastString("255", 8, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(-1), value)
-	value, err = parseSignedExplicitCastString("129", 8)
+	value, err = parseSignedExplicitCastString("129", 8, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(-127), value)
-	value, err = parseSignedExplicitCastString("-129", 8)
+	value, err = parseSignedExplicitCastString("-129", 8, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(-128), value)
 
@@ -649,9 +687,9 @@ func TestOrdinaryCastOverflowRemainsStrict(t *testing.T) {
 	_, err = parseDecimal64CastString("9999999.99", 6, 2)
 	require.Error(t, err)
 
-	_, err = parseSignedExplicitCastString("not-a-number", 64)
+	_, err = parseSignedExplicitCastString("not-a-number", 64, nil)
 	require.Error(t, err)
-	_, err = parseUnsignedExplicitCastString("not-a-number", 64)
+	_, err = parseUnsignedExplicitCastString("not-a-number", 64, nil)
 	require.Error(t, err)
 	_, err = clampDecimal64CastString("not-a-number", 6, 2)
 	require.Error(t, err)

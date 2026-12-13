@@ -352,6 +352,10 @@ type QueryBuilder struct {
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
 
+	// Only a SELECT can request expression warnings independently of the
+	// write policy. Legacy DML also starts with a Query_SELECT plan.
+	collectSelectWarnings bool
+
 	deleteNode map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
 
 	// spill memory for aggregate function

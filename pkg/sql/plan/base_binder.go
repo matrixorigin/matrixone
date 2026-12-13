@@ -235,6 +235,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		if useExplicitCastOverload(exprImpl.Type) {
 			expr, err = appendExplicitCastBeforeExpr(b.GetContext(), expr, typ)
+			if err == nil && b.builder != nil && b.builder.collectSelectWarnings && function.MayWarnOnIntegerCast(expr.GetF()) {
+				b.builder.qry.WarningExpressionCount++
+			}
 		} else {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, typ)
 		}

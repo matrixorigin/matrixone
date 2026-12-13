@@ -2712,8 +2712,9 @@ func BenchmarkCast(b *testing.B) {
 }
 
 func Test_strToSigned_Binary(t *testing.T) {
-	ctx := context.Background()
-	mp := mpool.MustNewZero()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	mp := proc.Mp()
 
 	tests := []struct {
 		name      string
@@ -2775,7 +2776,7 @@ func Test_strToSigned_Binary(t *testing.T) {
 			err := to.PreExtendAndReset(len(tt.inputs))
 			require.NoError(t, err)
 
-			err = strToSigned(ctx, from, to, tt.bitSize, len(tt.inputs), nil)
+			err = strToSigned(proc, from, to, tt.bitSize, len(tt.inputs), nil, false)
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -2813,8 +2814,9 @@ func Test_strToSigned_Binary(t *testing.T) {
 }
 
 func Test_strToUnsigned_BinaryIntroducedHexText(t *testing.T) {
-	ctx := context.Background()
-	mp := mpool.MustNewZero()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	mp := proc.Mp()
 
 	run := func(t *testing.T, isBin bool, want uint64) {
 		inputVec := testutil.MakeVarlenaVector([][]byte{[]byte("12")}, nil, types.T_varbinary.ToType(), mp)
@@ -2826,7 +2828,7 @@ func Test_strToUnsigned_BinaryIntroducedHexText(t *testing.T) {
 		defer to.Free()
 		require.NoError(t, to.PreExtendAndReset(1))
 
-		require.NoError(t, strToUnsigned(ctx, from, to, 64, 1, nil))
+		require.NoError(t, strToUnsigned(proc, from, to, 64, 1, nil, false))
 
 		resultVec := to.GetResultVector()
 		result := vector.GenerateFunctionFixedTypeParameter[uint64](resultVec)
@@ -2853,8 +2855,9 @@ func contains(slice []uint64, item uint64) bool {
 }
 
 func Benchmark_strToSigned_Binary(b *testing.B) {
-	ctx := context.Background()
-	mp := mpool.MustNewZero()
+	proc := testutil.NewProcess(b)
+	defer proc.Free()
+	mp := proc.Mp()
 
 	benchCases := []struct {
 		name    string
@@ -2910,7 +2913,7 @@ func Benchmark_strToSigned_Binary(b *testing.B) {
 
 				from := vector.GenerateFunctionStrParameter(inputVec)
 
-				err = strToSigned(ctx, from, to, bc.bitSize, len(bc.inputs), nil)
+				err = strToSigned(proc, from, to, bc.bitSize, len(bc.inputs), nil, false)
 				if err != nil {
 					b.Fatalf("strToSigned failed: %v", err)
 				}

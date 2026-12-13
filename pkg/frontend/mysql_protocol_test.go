@@ -2476,6 +2476,49 @@ func splitProtocolPackets(t *testing.T, data []byte) [][]byte {
 	return packets
 }
 
+func TestStatementClosePreservesExecutionWarnings(t *testing.T) {
+	ses := &Session{errInfo: &errInfo{total: 1}}
+	ses.SetCmd(COM_STMT_CLOSE)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Deallocate{})
+	require.EqualValues(t, 1, ses.statementWarningCount())
+
+	// An explicit SQL DEALLOCATE is a new client statement.
+	ses.SetCmd(COM_QUERY)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Deallocate{})
+	require.Zero(t, ses.statementWarningCount())
+}
+
+func TestSelectResultTerminatorWarningCount(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	defer ses.Close()
+	wire := &prepareResponseCaptureConn{}
+	ioSession, err := NewIOSession(wire, getPu(""), "")
+	require.NoError(t, err)
+	defer ioSession.Close()
+	proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
+	proto.SetSession(ses)
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	exec := &ExecCtx{reqCtx: proc.Ctx, stmt: &tree.Select{}, proc: proc, isLastStmt: true}
+	resp := NewMysqlResp(proto)
+	for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF} {
+		proto.capability = cap
+		offset := 1
+		if cap&CLIENT_DEPRECATE_EOF != 0 {
+			offset = 5
+		}
+		for _, total := range []uint64{0, 0x102, 65536} {
+			ses.errInfo = &errInfo{total: total}
+			wire.writes = nil
+			require.NoError(t, resp.respStreamResultRow(ses, exec))
+			packets := splitProtocolPackets(t, wire.writes)
+			require.Len(t, packets, 1)
+			require.Equal(t, byte(0xfe), packets[0][0])
+			require.EqualValues(t, min(total, 65535), binary.LittleEndian.Uint16(packets[0][offset:]))
+		}
+	}
+}
+
 func readPrepareLenEncString(t *testing.T, data []byte, pos *int) string {
 	t.Helper()
 	if *pos >= len(data) {

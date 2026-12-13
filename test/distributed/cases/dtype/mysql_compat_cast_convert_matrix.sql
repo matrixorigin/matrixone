@@ -10,6 +10,13 @@ create database mysql_compat_cast_convert_matrix;
 use mysql_compat_cast_convert_matrix;
 set time_zone = '+00:00';
 
+set session sql_mode = 'STRICT_TRANS_TABLES';
+select cast('5x' as unsigned) as unsigned_prefix, cast('-7z' as signed) as signed_prefix;
+show warnings;
+select case when false then cast('1x' as signed) else cast('  42 ' as signed) end as clean;
+show warnings;
+set session sql_mode = default;
+
 select cast('  -12' as signed) as signed_ws,
        cast('0012' as unsigned) as unsigned_leading_zero,
        cast('12.75' as decimal(6,2)) as decimal_scale,
