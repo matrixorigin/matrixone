@@ -226,28 +226,21 @@ func (l *remoteLockTable) lock(
 		cb(pb.Result{}, ErrTxnNotFound)
 		return
 	}
-	if first {
+	// Keep a redirected request visible to the bind fence until the allocator
+	// refresh below completes. NewBind itself may already be out of date.
+	if first && (err != nil || resp.NewBind == nil) {
 		h := txn.lockHolders[l.bind.Group]
 		intent := h.tableBindIntents[l.bind.Table]
-		if !txn.bindChanged && err == nil && resp.NewBind != nil {
-			opts.firstRemoteBind.releaseRedirectedBind(txn, l.bind)
-			if (intent.ownerRestarted || restartedOwner(l.bind, *resp.NewBind)) && txn.hasOtherBindOnOwnerLocked(l.bind) {
-				txn.markBindChangedLocked(l.logger)
-			}
-		}
-		if _, retained := h.tableBindIntents[l.bind.Table]; retained {
-			intent.awaitingReply = false
-			h.tableBindIntents[l.bind.Table] = intent
-			if intent.ownerRestarted {
-				// No definite rejection: preserve the cleanup route even for a lost
-				// response, and never expose a grant from the previous incarnation.
-				txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
-				trackErr := txn.ensureRemoteLockTableTracked(l.bind.Group, l.bind, req.Lock.Rows, req.Lock.Options, false, l.logger)
-				txn.markBindChangedLocked(l.logger)
-				if trackErr != nil {
-					cb(pb.Result{}, errors.Join(ErrLockTableBindChanged, trackErr))
-					return
-				}
+		intent.awaitingReply = false
+		h.tableBindIntents[l.bind.Table] = intent
+		if txn.restartFences != nil && txn.restartFences[makeRemoteBindKey(l.bind)] != 0 {
+			// A stale grant or ambiguous reply still requires cleanup.
+			txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
+			trackErr := txn.ensureRemoteLockTableTracked(l.bind.Group, l.bind, req.Lock.Rows, req.Lock.Options, false, l.logger)
+			txn.markBindChangedLocked(l.logger)
+			if trackErr != nil {
+				cb(pb.Result{}, errors.Join(ErrLockTableBindChanged, trackErr))
+				return
 			}
 		}
 	}
@@ -318,6 +311,9 @@ func (l *remoteLockTable) lock(
 				!bytes.Equal(req.Lock.TxnID, txn.txnID) {
 				cb(pb.Result{}, ErrTxnNotFound)
 				return
+			}
+			if first && !txn.bindChanged {
+				opts.firstRemoteBind.releaseRedirectedBind(txn, l.bind)
 			}
 			if txn.bindChanged {
 				cb(pb.Result{}, ErrLockTableBindChanged)

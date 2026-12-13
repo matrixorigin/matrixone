@@ -1602,9 +1602,16 @@ func (s *service) releaseRedirectedBind(txn *activeTxn, bind pb.LockTable) {
 	if _, held := h.tableBinds[bind.Table]; held || txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
 		return
 	}
-	if h.tableBindIntents[bind.Table].shared {
+	intent := h.tableBindIntents[bind.Table]
+	// The owner reply proves refusal, not the current generation. Only a
+	// confirmed restart observed during publication can justify a retry.
+	key := makeRemoteBindKey(bind)
+	restartTS := txn.restartFences[key]
+	if intent.shared || restartTS == 0 || txn.hasStaleOwnerDependencyLocked(bind, restartTS) {
+		txn.markBindChangedLocked(s.logger)
 		return
 	}
+	delete(txn.restartFences, key)
 	delete(h.tableBindIntents, bind.Table)
 	s.mu.Lock()
 	s.releaseRemoteBindRefLocked(bind)

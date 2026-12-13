@@ -3395,6 +3395,8 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 			case "other table":
 				other := bind
 				other.Table++
+				other.ServiceID = "healthy-owner"
+				txn.restartFences = map[remoteBindKey]int64{makeRemoteBindKey(bind): 2}
 				require.True(t, s.acquireRemoteTxnBindRef(txn, other, &lockAdmission{}))
 				s.releaseRedirectedBind(txn, bind)
 				require.NotContains(t, h.tableBindIntents, bind.Table)
@@ -3426,12 +3428,16 @@ type delayedRestartClient struct {
 	Client
 	arrived, resume chan struct{}
 	outcome         string
+	staleOwner      string
 }
 
 func (c *delayedRestartClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
 	resp, err := c.Client.Send(ctx, req)
 	if req.Method != pb.Method_Lock || string(req.Lock.TxnID) != "slow" || err != nil || resp.NewBind == nil {
 		return resp, err
+	}
+	if c.staleOwner != "" {
+		resp.NewBind.ServiceID = c.staleOwner
 	}
 	close(c.arrived)
 	select {
@@ -3532,5 +3538,102 @@ func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 				require.Equal(t, old, txn.lockHolders[0].tableBinds[1])
 			})
 		})
+	}
+}
+
+// TN can still report a valid bind for the prior table when only the
+// redirected table has been rebound. A negative reply cannot save that grant.
+func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		for _, prior := range []string{"granted", "cross-group", "uncertain", "pending", "healthy", "earlier-grant", "earlier-uncertain", "earlier-pending", "intermediate", "current", "stale-grant", "stale-uncertain", "stale-pending"} {
+			t.Run(fmt.Sprintf("delayed=%t/%s", delayed, prior), func(t *testing.T) {
+				runLockServiceTests(t, []string{"owner", "origin", "healthy"}, func(alloc *lockTableAllocator, services []*service) {
+					owner, origin, healthy := services[0], services[1], services[2]
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+					ts, uuid := parseServiceID(owner.serviceID)
+					old := alloc.Get(getServiceIdentifier(uuid, ts-2), 0, 1, 1, pb.Sharding_None)
+					remote := origin.createLockTableByBind(old).(*remoteLockTable)
+					client := &delayedRestartClient{Client: remote.client, arrived: make(chan struct{}), resume: make(chan struct{})}
+					if delayed {
+						remote.client = client
+					}
+					origin.tableGroups.set(0, 1, remote)
+					id := []byte("slow")
+					defer func() { assert.NoError(t, origin.Unlock(ctx, id, timestamp.Timestamp{})) }()
+					opts := pb.LockOptions{Granularity: pb.Granularity_Row, Mode: pb.LockMode_Exclusive, Policy: pb.WaitPolicy_Wait}
+					// Seed the origin ledger as it would stand immediately after a crash.
+					group, table := uint32(0), uint64(2)
+					if prior == "cross-group" {
+						group, table = 1, 1
+					}
+					serviceID := old.ServiceID
+					switch prior {
+					case "healthy":
+						serviceID = healthy.serviceID
+					case "earlier-grant", "earlier-uncertain", "earlier-pending":
+						serviceID = getServiceIdentifier(uuid, ts-3)
+					case "intermediate", "stale-grant", "stale-uncertain", "stale-pending":
+						serviceID = getServiceIdentifier(uuid, ts-1)
+						if prior != "intermediate" {
+							// Owner reported t1 but TN already knows about t2.
+							client.staleOwner = serviceID
+							remote.client = client
+							if !delayed {
+								close(client.resume)
+							}
+						}
+					case "current":
+						serviceID = owner.serviceID
+					}
+					previous := alloc.Get(serviceID, group, table, table, pb.Sharding_None)
+					origin.tableGroups.set(group, table, origin.createLockTableByBind(previous))
+					txn := origin.activeTxnHolder.getActiveTxn(id, true, "")
+					func() {
+						origin.bindChangeMu.RLock()
+						defer origin.bindChangeMu.RUnlock()
+						txn.Lock()
+						defer txn.Unlock()
+						require.True(t, origin.acquireRemoteTxnBindRef(txn, previous, &lockAdmission{}))
+						if prior != "pending" && prior != "earlier-pending" && prior != "stale-pending" {
+							txn.markRemoteUnlockRequiredLocked(group, table)
+							require.NoError(t, txn.ensureRemoteLockTableTracked(group, previous, [][]byte{{1}}, opts, prior != "uncertain" && prior != "earlier-uncertain" && prior != "stale-uncertain", origin.logger))
+						}
+					}()
+					lock := func(txnID []byte) error {
+						_, err := origin.Lock(ctx, 1, [][]byte{txnID}, txnID, opts)
+						return err
+					}
+					if delayed {
+						done := make(chan error, 1)
+						go func() { done <- lock(id) }()
+						select {
+						case <-client.arrived:
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+						fast := []byte("fast")
+						defer func() { assert.NoError(t, origin.Unlock(ctx, fast, timestamp.Timestamp{})) }()
+						err := lock(fast)
+						close(client.resume)
+						require.ErrorIs(t, <-done, ErrLockTableBindChanged)
+						require.ErrorIs(t, err, ErrLockTableBindChanged)
+					} else {
+						require.ErrorIs(t, lock(id), ErrLockTableBindChanged)
+					}
+					require.Equal(t, previous, alloc.GetLatest(group, table))
+					require.Equal(t, owner.serviceID, alloc.GetLatest(0, 1).ServiceID)
+					if prior == "healthy" || prior == "current" {
+						require.NoError(t, lock(id))
+						return
+					}
+					require.ErrorIs(t, lock(id), ErrLockTableBindChanged)
+					txn.Lock()
+					defer txn.Unlock()
+					require.True(t, txn.bindChanged)
+					require.Equal(t, previous, txn.lockHolders[group].tableBindIntents[table].LockTable)
+				})
+			})
+		}
 	}
 }
