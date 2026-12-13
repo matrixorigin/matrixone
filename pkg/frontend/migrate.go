@@ -245,11 +245,31 @@ func restoreMigrationUserVars(ses *Session, data []byte) error {
 	return nil
 }
 
+// Validate the whole SET before applying any assignments. In particular,
+// DEFAULT late in a list must not leave earlier session or CN changes behind.
+func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error) {
+	assignments := make([]*tree.VarAssignmentExpr, 0, len(sv.Assignments))
+	for _, assign := range sv.Assignments {
+		if !assign.SetNames && (!assign.System || assign.Global) {
+			continue
+		}
+		if !migrationReplayableSetValue(assign.Value) {
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		assignments = append(assignments, assign)
+	}
+	return assignments, nil
+}
+
 // Replay expressions computed from literals and session system variables.
 // Builtins must be known to compute their results from their arguments.
 func migrationReplayableSetValue(expr tree.Expr) bool {
 	switch e := expr.(type) {
-	case *tree.NumVal, *tree.StrVal, *tree.DefaultVal, *tree.UnresolvedName:
+	case *tree.DefaultVal:
+		// The SET journal retains only the keyword. The global value may
+		// have changed since the source session resolved DEFAULT.
+		return false
+	case *tree.NumVal, *tree.StrVal, *tree.UnresolvedName:
 		return true
 	case *tree.VarExpr:
 		return e.System && !e.Global

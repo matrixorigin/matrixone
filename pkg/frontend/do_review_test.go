@@ -372,6 +372,38 @@ func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
 	}
 }
 
+func TestMigrationRefusesUnresolvedSessionDefault(t *testing.T) {
+	stubSeededRoleRuleCache(t)
+	src, wire := newScalarSQLTestSession(t, 55)
+	src.gSysVars.Set("lock_wait_timeout", int64(33))
+	const reset = "set session innodb_lock_wait_timeout = default"
+	scalarSQL(t, src, wire, reset)
+	src.gSysVars.Set("lock_wait_timeout", int64(60))
+	src.SetTenantInfo(getDefaultAccount())
+
+	dst, _ := newScalarSQLTestSession(t, 56)
+	dst.SetTenantInfo(getDefaultAccount())
+	dst.ruleCache = &roleRuleCache{}
+	dst.gSysVars.Set("lock_wait_timeout", int64(60))
+	for _, sql := range []string{
+		reset,
+		"set session lock_wait_timeout = default",
+		"set names default",
+		"set session lock_wait_timeout = 5, session innodb_lock_wait_timeout = default",
+	} {
+		err := Migrate(t.Context(), dst, &query.MigrateConnToRequest{
+			ConnID: 56, RoleState: migrationRoleState(src), SetVarStmts: []string{sql},
+		})
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer(), sql)
+	}
+	value, err := src.GetSessionSysVar("lock_wait_timeout")
+	require.NoError(t, err)
+	require.Equal(t, int64(33), value)
+	value, err = dst.GetSessionSysVar("lock_wait_timeout")
+	require.NoError(t, err)
+	require.Equal(t, defaultLockWaitTimeoutSeconds, value)
+}
+
 func TestPreparedDoUsesPrepareDatabase(t *testing.T) {
 	ses, _ := newScalarSQLTestSession(t, 50)
 	ses.SetDatabaseName("b")

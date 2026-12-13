@@ -939,15 +939,15 @@ func doSetVar(
 	sql string,
 	preparedExpression bool,
 ) error {
-	for _, assign := range sv.Assignments {
-		if execCtx.replayingMigrationSet && !assign.SetNames {
-			if !assign.System || assign.Global {
-				continue
-			}
-			if !migrationReplayableSetValue(assign.Value) {
-				return moerr.GetOkExpectedNotSafeToStartTransfer()
-			}
+	assignments := sv.Assignments
+	if execCtx.replayingMigrationSet {
+		var err error
+		assignments, err = migrationSetAssignments(sv)
+		if err != nil {
+			return err
 		}
+	}
+	for _, assign := range assignments {
 		if assign.SetNames {
 			var charset string
 			if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
