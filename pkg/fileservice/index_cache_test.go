@@ -2011,25 +2011,59 @@ func TestIndexFileCacheLoadWithUnknownTrash(t *testing.T) {
 				reached := make(chan struct{})
 				release := make(chan struct{})
 				putDone := make(chan struct{})
+				var putErr error
+				var putStarted atomic.Bool
+				var startPut sync.Once
+				var holdsPublications bool
+				var indexHookCalled bool
+				releaseWriter := sync.OnceFunc(func() { close(release) })
+				joinPut := func() {
+					if putStarted.Load() {
+						<-putDone
+					}
+				}
+				defer func() {
+					releaseWriter()
+					joinPut()
+				}()
 				c.disk.hooks.beforeFilePublication = func() {
 					close(reached)
 					<-release
 				}
 				c.disk.hooks.beforeRemoveUnlistedDir = func(string) {
-					go func() {
-						defer close(putDone)
-						_, err := c.Put(ctx, "fresh", files())
-						require.NoError(t, err)
-					}()
-					<-reached
+					startPut.Do(func() {
+						putStarted.Store(true)
+						go func() {
+							defer close(putDone)
+							_, putErr = c.Put(ctx, "fresh", files())
+						}()
+					})
+					select {
+					case <-reached:
+					case <-putDone:
+					}
 				}
 				c.disk.hooks.beforeIndexLoadedDirs = func() {
-					require.True(t, c.disk.trashHoldsPublications(), "the load holds publications")
-					close(release)
-					<-putDone
+					indexHookCalled = true
+					holdsPublications = c.disk.trashHoldsPublications()
+					releaseWriter()
+					joinPut()
 				}
 				c.disk.loadCache(ctx)
+				releaseWriter()
+				joinPut()
 				c.disk.hooks = diskCacheHooks{}
+				publicationReached := false
+				select {
+				case <-reached:
+					publicationReached = true
+				default:
+				}
+				require.True(t, putStarted.Load(), "the publication was started")
+				require.NoError(t, putErr)
+				require.True(t, publicationReached, "the publication reached its hook")
+				require.True(t, indexHookCalled, "the load indexes its directories")
+				require.True(t, holdsPublications, "the load holds publications")
 				require.True(t, c.disk.cache.Contains(kept))
 				require.False(t, c.disk.cache.Contains(fresh), "published while the load holds publications")
 			case "replacement", "replacement control":
