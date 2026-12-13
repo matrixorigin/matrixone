@@ -977,8 +977,10 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 		if err != nil {
 			return err
 		}
-		if _, err := s.server.Do(ctx, publishRequest{key: key, tempPath: tempPath}); err != nil {
-			_ = os.Remove(tempPath)
+		if res, err := s.server.Do(ctx, publishRequest{key: key, tempPath: tempPath}); err != nil {
+			if !res.ok { // The request was never admitted.
+				_ = os.Remove(tempPath)
+			}
 			return err
 		}
 		return nil
@@ -2198,7 +2200,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	// The download worker's own reads can overlap that wait or continue
 	// after this request has returned.
 	wait := ReadWaitTrackerFromContext(ctx)
-	fillCtx, cancelFill := context.WithCancel(withoutReadWaitTracking(context.WithoutCancel(ctx)))
+	fillCtx, cancelFill := context.WithCancel(WithoutReadWaitTracking(context.WithoutCancel(ctx)))
 	if deadline, ok := ctx.Deadline(); ok {
 		fillCtx, cancelFill = context.WithDeadline(fillCtx, deadline)
 	}
