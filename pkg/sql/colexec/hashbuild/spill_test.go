@@ -16,6 +16,7 @@ package hashbuild
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -89,12 +90,18 @@ func TestSpillWriterAccountedCacheHandoff(t *testing.T) {
 			if tc.pressure {
 				require.NoError(t, h.budget.UpdateAggregateCap(1))
 			}
-			payload := []byte("complete-record")
+			payload := bytes.Repeat([]byte("ab"), 64<<10)
 			for range 2 {
 				require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
 			}
 			entry := h.op.ctr.spillBundle.entries[0]
 			require.Nil(t, entry.file)
+			require.Zero(t, h.generation.Used(), "the default window covers the first 256 KiB")
+			require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
+			if tc.pressure {
+				// A refused grant must not be retried on every subsequent append.
+				require.NoError(t, h.budget.UpdateAggregateCap(tc.limit))
+			}
 			require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
 			require.Nil(t, entry.file)
 			require.Zero(t, h.generation.SpillFDUsed())
@@ -124,7 +131,7 @@ func TestSpillWriterAccountedCacheHandoff(t *testing.T) {
 			require.NoError(t, err)
 			actual, err := io.ReadAll(fd)
 			require.NoError(t, err)
-			require.Equal(t, strings.Repeat(string(payload), 3), string(actual))
+			require.Equal(t, bytes.Repeat(payload, 4), actual)
 			require.NoError(t, files[0].Close())
 			require.NoError(t, files[0].Close())
 			token.Release()
@@ -172,12 +179,13 @@ func TestSpillWriterHandoffUnderFDPressure(t *testing.T) {
 	g, err := h.budget.OpenGenerationWithSpillCaps(2, 1<<30, 1<<20, 2)
 	require.NoError(t, err)
 	h.op.ctr.hashmapBuilder.setBudget(g)
-	for bucket := range 3 {
-		require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, bucket, []byte{byte(bucket)}, 1, nil))
+	payloads := [][]byte{[]byte("small"), bytes.Repeat([]byte{1}, (256<<10)+1), bytes.Repeat([]byte{2}, 256<<10)}
+	for bucket, payload := range payloads {
+		require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, bucket, payload, 1, nil))
 	}
 	bundle := h.op.ctr.spillBundle
-	for bucket := range 3 {
-		require.NotNil(t, bundle.entries[bucket].cacheToken)
+	require.Equal(t, uint64(4<<20), g.Used(), "only the oversized first write needs a grant")
+	for bucket := range payloads {
 		require.Nil(t, bundle.entries[bucket].file)
 	}
 	reader, err := g.ReserveSpillFD(1)
@@ -205,7 +213,7 @@ func TestSpillWriterHandoffUnderFDPressure(t *testing.T) {
 			defer func() { require.NoError(t, files[bucket].Close()) }()
 			actual, err := io.ReadAll(file)
 			require.NoError(t, err)
-			require.Equal(t, []byte{byte(bucket)}, actual)
+			require.Equal(t, payloads[bucket], actual)
 		}()
 	}
 	require.Zero(t, g.SpillDiskUsed())
@@ -288,7 +296,8 @@ func TestSpillWriterFailedAdmissionReturnsResources(t *testing.T) {
 				_, err = h.op.ctr.spillBundle.accountedFiles(h.proc.Ctx, h.generation)
 				require.ErrorContains(t, err, "corrupted spill file size")
 			case "handoff-open":
-				require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, []byte("ok"), 1, nil))
+				require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, make([]byte, (256<<10)+1), 1, nil))
+				require.Positive(t, h.generation.Used())
 				entry := h.op.ctr.spillBundle.entries[0]
 				require.Nil(t, entry.file)
 				require.NoError(t, fs.RemoveFile(h.proc.Ctx, entry.name))
