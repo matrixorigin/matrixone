@@ -664,8 +664,8 @@ func (ctr *container) newAggregateExecutor(
 			exec.Free()
 		}
 	}()
-	if config := ag.GetExtraInformation(); config != nil {
-		if err = exec.SetExtraInformation(config, 0); err != nil {
+	if config := ag.GetExtraConfig(); config != nil {
+		if err = exec.Configure(config); err != nil {
 			return nil, err
 		}
 	}

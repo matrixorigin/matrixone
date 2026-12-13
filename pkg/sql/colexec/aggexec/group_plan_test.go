@@ -426,7 +426,7 @@ func TestRunPartialsOfSharedCounts(t *testing.T) {
 				require.NoError(t, exec.GroupGrow(1))
 				require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{inputs[expr.argExpressions[0].GetCol().ColPos]}))
 				if values[i] != nil {
-					require.NoError(t, exec.SetExtraInformation(values[i], 0))
+					require.NoError(t, exec.SeedStatistics(values[i]))
 				}
 				results[i], err = exec.Flush()
 				require.NoError(t, err)

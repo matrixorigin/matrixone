@@ -68,8 +68,7 @@ func makeWeightedExecForTest(
 		AggIdOfQuantileExactWeighted, distinct,
 		[]types.Type{valueType, weightType})
 	require.NoError(t, err)
-	require.NoError(t, exec.SetExtraInformation(
-		EncodeQuantileExactWeightedConfig([]byte(level)), 0))
+	require.NoError(t, exec.Configure(EncodeQuantileExactWeightedConfig([]byte(level))))
 	return exec.(*quantileExactWeightedExec)
 }
 
@@ -106,8 +105,7 @@ func TestQuantileExactWeightedIssueFixture(t *testing.T) {
 	control, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont,
 		false, types.T_float64.ToType(), orderedPercentileContinuous)
 	require.NoError(t, err)
-	require.NoError(t, control.SetExtraInformation(
-		EncodeOrderedPercentileConfig([]byte("0.5"), false), 0))
+	require.NoError(t, control.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
 	require.NoError(t, control.GroupGrow(1))
 	require.NoError(t, control.BulkFill(0, []*vector.Vector{controlVec}))
 	controlResults, err := control.Flush()
@@ -1240,10 +1238,9 @@ func TestQuantileExactWeightedDispatchAndConfigGuards(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		raw  any
+		raw  []byte
 	}{
 		{name: "empty", raw: []byte(nil)},
-		{name: "wrong type", raw: "0.5"},
 		{name: "out of range", raw: []byte("1.5")},
 		{name: "negative", raw: []byte("-0.5")},
 		{name: "not numeric", raw: []byte("abc")},

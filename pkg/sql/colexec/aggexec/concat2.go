@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	mosort "github.com/matrixorigin/matrixone/pkg/sort"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -640,7 +639,7 @@ func (exec *groupConcatExec) SetAllocationAccount(
 }
 
 // setAccountedDistinctMode selects the accounted DISTINCT representation from the ORDER BY
-// configuration. SetAllocationAccount and SetExtraInformation both call it, in either order.
+// configuration. SetAllocationAccount and Configure both call it, in either order.
 func (exec *groupConcatExec) setAccountedDistinctMode() {
 	// The saved-argument arena provides the exact DISTINCT set in accounted
 	// Group mode. It replaces the auxiliary Go hash and uses the same bounded
@@ -1244,8 +1243,11 @@ func (exec *groupConcatExec) BatchMerge(next AggFuncExec, offset int, groups []u
 	return exec.maybeSpillOrdered()
 }
 
-func (exec *groupConcatExec) SetExtraInformation(partialResult any, _ int) error {
-	if config, ok := partialResult.([]byte); ok {
+// Configure takes the separator and max length, or, with an ORDER BY, the
+// ordered configuration; their headers tell them apart.
+func (exec *groupConcatExec) Configure(config []byte) error {
+	if !(len(config) >= groupConcatOrderedConfigHeaderSize &&
+		bytes.Equal(config[:len(groupConcatOrderedConfigMagic)], groupConcatOrderedConfigMagic)) {
 		exec.concatArgCnt = len(exec.argTypes)
 		exec.orderArgCnt = 0
 		exec.orderArgIndexes = nil
@@ -1264,19 +1266,10 @@ func (exec *groupConcatExec) SetExtraInformation(partialResult any, _ int) error
 		}
 		return nil
 	}
-	typedConfig, ok := partialResult.(AggregateConfig)
-	if !ok || typedConfig.Type != plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
-		return moerr.NewInternalErrorNoCtx("invalid group_concat config type")
-	}
-
-	config := typedConfig.Data
-	if len(config) >= groupConcatOrderedConfigHeaderSize &&
-		bytes.Equal(config[:len(groupConcatOrderedConfigMagic)], groupConcatOrderedConfigMagic) {
-		exec.maxLen = binary.LittleEndian.Uint64(
-			config[len(groupConcatOrderedConfigMagic):groupConcatOrderedConfigHeaderSize],
-		)
-		config = config[groupConcatOrderedConfigHeaderSize:]
-	}
+	exec.maxLen = binary.LittleEndian.Uint64(
+		config[len(groupConcatOrderedConfigMagic):groupConcatOrderedConfigHeaderSize],
+	)
+	config = config[groupConcatOrderedConfigHeaderSize:]
 	concatArgCnt, orderArgIndexes, orderDesc, orderNullsLast, separator, err :=
 		decodeGroupConcatOrderConfig(config)
 	if err != nil {

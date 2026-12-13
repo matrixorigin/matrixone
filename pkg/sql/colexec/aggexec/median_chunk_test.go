@@ -162,7 +162,7 @@ func TestPreallocatedMedianAndPercentileChunks(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(exec.Free)
 			if tc.ordered {
-				require.NoError(t, exec.SetExtraInformation(EncodeOrderedPercentileConfig([]byte("0.5"), false), 0))
+				require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
 			}
 			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, 4)
 			require.NoError(t, exec.PreAllocateGroups(12))

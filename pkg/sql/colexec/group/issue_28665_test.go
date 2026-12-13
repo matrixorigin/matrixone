@@ -43,10 +43,8 @@ func issueOrderedGroupConcatAgg(separator string, maxLen uint64) aggexec.AggFunc
 		aggexec.AggIdOfGroupConcat,
 		false,
 		[]*plan.Expr{colExpr(1, types.T_varchar), colExpr(2, types.T_int64)},
-		config,
-		plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+		aggexec.EncodeGroupConcatOrderedConfig(config, maxLen),
 	)
-	agg.SetExtraConfig(aggexec.EncodeGroupConcatOrderedConfig(config, maxLen))
 	return agg
 }
 
@@ -56,7 +54,7 @@ func TestGroupedGroupConcatWarningRowsUseInputOrdinalAcrossPartialMerge(t *testi
 	proc.Session = session
 	makeAgg := func() aggexec.AggFuncExecExpression {
 		agg := orderedGroupConcatAgg(false)
-		agg.SetExtraConfig(aggexec.EncodeGroupConcatOrderedConfig(agg.GetExtraConfig(), 4))
+		agg.SetExtraConfig(aggexec.RefreshGroupConcatConfigMaxLen(agg.GetExtraConfig(), 4))
 		return agg
 	}
 
@@ -112,7 +110,7 @@ func TestGroupedGroupConcatPartialProducersShareInputOrdinal(t *testing.T) {
 	proc.Session = session
 	makeAgg := func() aggexec.AggFuncExecExpression {
 		agg := orderedGroupConcatAgg(false)
-		agg.SetExtraConfig(aggexec.EncodeGroupConcatOrderedConfig(agg.GetExtraConfig(), 4))
+		agg.SetExtraConfig(aggexec.RefreshGroupConcatConfigMaxLen(agg.GetExtraConfig(), 4))
 		return agg
 	}
 	makePartial := func(value string, orderKey int64) *batch.Batch {
@@ -175,7 +173,7 @@ func TestGroupedGroupConcatWarningsPublishOnceAcrossSpillBuckets(t *testing.T) {
 	input.SetRowCount(rows)
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
 	agg := orderedGroupConcatAgg(false)
-	agg.SetExtraConfig(aggexec.EncodeGroupConcatOrderedConfig(agg.GetExtraConfig(), 4))
+	agg.SetExtraConfig(aggexec.RefreshGroupConcatConfigMaxLen(agg.GetExtraConfig(), 4))
 	g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_int32)},
 		[]aggexec.AggFuncExecExpression{agg})
 	g.SpillMem = 2
