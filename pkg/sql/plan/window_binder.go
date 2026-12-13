@@ -264,8 +264,9 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	w.WindowFunc = windowFunc
 	w.Name = funcName
 
-	isWinValueFunc := function.GetFunctionIsWinValueFunByName(funcName)
-	if isWinValueFunc && !ws.HasFrame {
+	// LAG and LEAD address the partition. Value functions such as
+	// LAST_VALUE must retain the parser's default frame through the current peer.
+	if function.GetFunctionIgnoresWindowFrameByName(funcName) && !ws.HasFrame {
 		ws.Frame = &tree.FrameClause{Type: tree.Rows}
 		ws.Frame.Start = &tree.FrameBound{Type: tree.Preceding, UnBounded: true}
 		ws.Frame.End = &tree.FrameBound{Type: tree.Following, UnBounded: true}
