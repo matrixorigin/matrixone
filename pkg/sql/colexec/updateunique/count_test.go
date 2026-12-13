@@ -145,3 +145,30 @@ func TestCountPublishesOnceOnlyAfterSuccess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []uint64{3}, totals)
 }
+
+func TestCountOrderedRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, col := range []int{0, 1} {
+		b := batch.NewWithSize(1)
+		var err error
+		b.Vecs[0], err = vector.NewConstFixed(types.T_int64.ToType(), int64(2), 1, proc.Mp())
+		require.NoError(t, err)
+		b.SetRowCount(1)
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{b})
+		defer child.Free(proc, false, nil)
+		published := false
+		observed := false
+		op := &Count{Mode: CountRows, Column: col, Publish: func(uint64) { published = true }, Observe: func(v *vector.Vector) error {
+			require.Same(t, b.Vecs[0], v)
+			observed = true
+			return moerr.NewTxnNeedRetry(proc.Ctx)
+		}}
+		op.AppendChild(child)
+		require.NoError(t, op.Prepare(proc))
+		_, err = op.Call(proc)
+		require.Error(t, err)
+		require.Equal(t, col == 0, observed)
+		require.False(t, published)
+	}
+}

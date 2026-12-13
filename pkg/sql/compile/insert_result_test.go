@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -123,4 +125,81 @@ func TestInvalidInsertActionCounts(t *testing.T) {
 	r.source.Store(math.MaxUint64)
 	require.Error(t, c.finishInsertRows(&util.RunResult{}))
 	require.Nil(t, c.warningBatch.Load())
+}
+
+func TestInsertIgnoreWarningsInSourceOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		limit                     int
+		records                   uint64
+		checked, referenced, kept []int64
+		codes                     []uint16
+	}{
+		{"first duplicate before CHECK", 1, 2, []int64{1}, nil, nil, []uint16{1062}},
+		{"zero retained", 0, 6, []int64{1, 3, 4, 6}, []int64{1, 4, 6}, []int64{4}, nil},
+		{"truncated", 2, 6, []int64{1, 3, 4, 6}, []int64{1, 4, 6}, []int64{4}, []uint16{1062, 3819}},
+		{"all phases", 8, 6, []int64{1, 3, 4, 6}, []int64{1, 4, 6}, []int64{4}, []uint16{1062, 3819, 1452, 3819, 1062}},
+		{"all rejected", 4, 4, []int64{1, 2, 4}, []int64{2}, nil, []uint16{1452, 1062, 3819, 1452}},
+		{"bounded gap", 1, 1000000, []int64{1000000}, nil, nil, []uint16{3819}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newRunLifecycleCompile(t)
+			defer c.Release()
+			parent := process.NewWarningDiagnosticBatch(tc.limit, true, process.NewWarningDiagnosticBudget(4096))
+			defer parent.Discard()
+			c.proc.SetWarningDiagnosticBatch(parent)
+			r := &c.insertCounts
+			r.source = &atomic.Uint64{}
+			r.source.Store(tc.records)
+			observe := func(rows []int64) (*atomic.Uint64, *ordinalGaps) {
+				n := &atomic.Uint64{}
+				n.Store(uint64(len(rows)))
+				g := &ordinalGaps{}
+				// Split each stream at every row to cover gaps across batches.
+				for _, row := range rows {
+					v, err := vector.NewConstFixed(types.T_int64.ToType(), row, 1, c.proc.Mp())
+					require.NoError(t, err)
+					require.NoError(t, g.observe(v, tc.limit))
+					v.Free(c.proc.Mp())
+				}
+				return n, g
+			}
+			r.afterChecks, r.checkGaps = observe(tc.checked)
+			if tc.referenced != nil {
+				r.afterFK, r.fkGaps = observe(tc.referenced)
+			}
+			r.afterUnique, r.allGaps = observe(tc.kept)
+			result := &util.RunResult{AffectRows: uint64(len(tc.kept))}
+			require.NoError(t, c.finishInsertRows(result))
+			c.finishWarnings(true)
+			total, retained, budget, charge, _ := parent.Take()
+			budget.Release(charge)
+			require.Equal(t, tc.records-result.AffectRows, total)
+			var codes []uint16
+			for _, record := range retained {
+				codes = append(codes, record.Code)
+			}
+			require.Equal(t, tc.codes, codes)
+			candidates := len(tc.checked)
+			if tc.referenced != nil {
+				candidates = len(tc.referenced)
+			}
+			require.Equal(t, &util.InsertRows{Records: tc.records, Duplicates: uint64(candidates - len(tc.kept))}, result.Insert)
+			require.LessOrEqual(t, len(r.allGaps.missing), tc.limit)
+			r.reset()
+			require.Equal(t, ordinalGaps{}, *r.allGaps)
+			require.Zero(t, r.afterUnique.Load())
+		})
+	}
+}
+
+func TestInsertIgnoreInvalidOrdinal(t *testing.T) {
+	c, _ := newRunLifecycleCompile(t)
+	defer c.Release()
+	g := &ordinalGaps{}
+	v, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 2, c.proc.Mp())
+	require.NoError(t, err)
+	defer v.Free(c.proc.Mp())
+	require.Error(t, g.observe(v, 2))
+	require.Error(t, g.observe(vector.NewConstNull(types.T_int64.ToType(), 1, c.proc.Mp()), 2))
 }

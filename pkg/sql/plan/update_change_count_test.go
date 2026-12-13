@@ -242,7 +242,7 @@ func TestReplaceIntersectingKeys(t *testing.T) {
 func TestInsertIgnoreFilterCounts(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	addPositiveCheck(t, mock, "emp", "empno")
-	p, err := runOneStmt(mock, t, "insert ignore into emp(empno,deptno) select -1,10")
+	p, err := runOneStmt(mock, t, "insert ignore into emp(empno,deptno) values (-1,10),(2,20)")
 	require.NoError(t, err)
 	q := p.GetQuery()
 	var stages []int32
@@ -259,5 +259,5 @@ func TestInsertIgnoreFilterCounts(t *testing.T) {
 	for _, step := range q.Steps {
 		visit(step)
 	}
-	require.Equal(t, []int32{CountSourceRows, CountAfterChecks, CountAfterForeignKeys}, stages)
+	require.Equal(t, []int32{CountSourceRows, CountOrderedChecks, CountAfterForeignKeys, CountAfterUniqueKeys}, stages)
 }

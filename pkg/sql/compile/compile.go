@@ -1413,18 +1413,14 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
 		if node.UpdateCountCtx != nil {
-			counter := &atomic.Uint64{}
-			switch node.UpdateCountCtx.Column {
-			case plan2.CountSourceRows:
-				c.insertCounts.source = counter
-			case plan2.CountAfterChecks:
-				c.insertCounts.afterChecks = counter
-			case plan2.CountAfterForeignKeys:
-				c.insertCounts.afterFK = counter
-			default:
-				return nil, moerr.NewInternalErrorNoCtx("invalid DML row count stage")
+			ordinal := -1
+			if node.UpdateCountCtx.Column == plan2.CountOrderedChecks {
+				ordinal = len(node.ProjectList) - 1
 			}
-			ss = c.compileDMLCount(ss, &updateunique.Count{Mode: updateunique.CountRows, Publish: counter.Store})
+			ss, err = c.compileInsertCount(ss, node.UpdateCountCtx.Column, ordinal)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return ss, nil
 	case plan.Node_AGG:
@@ -1515,7 +1511,17 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-		ss = c.compileProjection(node, c.compileRestrict(node, c.compileSort(node, ss)))
+		ss = c.compileSort(node, ss)
+		if node.UpdateCountCtx != nil {
+			if len(node.OrderBy) != 1 || node.OrderBy[0].Expr.GetCol() == nil {
+				return nil, moerr.NewInternalErrorNoCtx("missing INSERT IGNORE source ordinal")
+			}
+			ss, err = c.compileInsertCount(ss, node.UpdateCountCtx.Column, int(node.OrderBy[0].Expr.GetCol().ColPos))
+			if err != nil {
+				return nil, err
+			}
+		}
+		ss = c.compileProjection(node, c.compileRestrict(node, ss))
 		return ss, nil
 	case plan.Node_PARTITION:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)

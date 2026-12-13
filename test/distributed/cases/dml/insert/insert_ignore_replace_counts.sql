@@ -24,6 +24,15 @@ insert ignore into mix values(2,1,-1),(3,2,1),(1,1,1),(4,null,null);
 show warnings;
 select id from mix order by id;
 
+-- Retain the earliest conditions across all rejection stages.
+set @saved_max_error_count=@@session.max_error_count;
+set session max_error_count=1;
+insert ignore into mix values(1,1,1),(5,1,-1);
+show warnings;
+set session max_error_count=@saved_max_error_count;
+insert ignore into mix values(1,1,1),(6,2,1),(5,1,-1),(4,1,1);
+show warnings;
+
 -- REPLACE reports logical insertions and deletions, including earlier inputs.
 create table repl(id int primary key, v int);
 replace into repl values(1,10),(1,20);

@@ -36,6 +36,20 @@ select id from mix order by id;
 id
 1
 4
+set @saved_max_error_count=@@session.max_error_count;
+set session max_error_count=1;
+insert ignore into mix values(1,1,1),(5,1,-1);
+show warnings;
+Level    Code    Message
+Warning    1062    Duplicate entry ignored
+set session max_error_count=@saved_max_error_count;
+insert ignore into mix values(1,1,1),(6,2,1),(5,1,-1),(4,1,1);
+show warnings;
+Level    Code    Message
+Warning    1062    Duplicate entry ignored
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+Warning    3819    Check constraint is violated
+Warning    1062    Duplicate entry ignored
 create table repl(id int primary key, v int);
 replace into repl values(1,10),(1,20);
 select row_count() as affected;

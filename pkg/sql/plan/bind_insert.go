@@ -52,6 +52,8 @@ const (
 	CountAfterChecks
 	CountAfterForeignKeys
 	CountDistinctReplaceDeletes
+	CountOrderedChecks
+	CountAfterUniqueKeys
 )
 
 func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext) (int32, error) {
@@ -993,6 +995,19 @@ func (builder *QueryBuilder) appendDMLSourceOrdinal(ctx *BindContext, input int3
 		}}}},
 	}, ctx)
 	return id, GetColExpr(fn.Typ, tag, 0), nil
+}
+
+// MARK and DEDUP joins can reorder their outputs. Sort on the input
+// ordinal before observing gaps, while it is still available as a sort key.
+func (builder *QueryBuilder) appendIgnoreOrder(ctx *BindContext, id, tag, pos, stage int32) int32 {
+	return builder.appendNode(&plan.Node{
+		NodeType: plan.Node_SORT, Children: []int32{id}, SpillMem: builder.sortSpillMem,
+		OrderBy: []*plan.OrderBySpec{{
+			Expr: GetColExpr(makePlan2Int64ConstExprWithType(1).Typ, tag, pos),
+			Flag: plan.OrderBySpec_ASC | plan.OrderBySpec_INTERNAL,
+		}},
+		UpdateCountCtx: &plan.UpdateCountCtx{Column: stage},
+	}, ctx)
 }
 
 // buildODKUInput prefetches snapshot conflicts and the first eligible original
@@ -2084,6 +2099,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// INSERT IGNORE applies CHECK constraints as a FILTER. Materialize unique-key
 	// lock columns before that filter so its pass-through projection preserves the
 	// physical vectors consumed by LockOp.
+	ignoreOrdinal := int32(-1)
 	lockKeysMaterializedBeforeChecks := false
 	if onDupAction == plan.Node_IGNORE && len(tableDef.Checks) > 0 {
 		needsLockKeyProjection, err := hasMaterializedInsertUniqueLockKey(tableDef, skipUniqueIdx)
@@ -2118,6 +2134,29 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			selectNode = builder.qry.Nodes[lastNodeID]
 		}
 	} else if onDupAction == plan.Node_IGNORE {
+		fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
+		if err != nil {
+			return 0, err
+		}
+		// Stage totals suffice for a singleton or a single rejection class.
+		// Otherwise carry one source ordinal through all the filters.
+		hasChecks := len(tableDef.Checks) != 0
+		hasUnique := !isFakePK || firstUniqueIdxPos >= 0
+		mixed := hasChecks && fkEnabled || (hasChecks || fkEnabled) && hasUnique
+		if mixed && !builder.odkuSourceAtMostOne(lastNodeID) {
+			project := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
+			var ordinal *plan.Expr
+			lastNodeID, ordinal, err = builder.appendDMLSourceOrdinal(bindCtx, lastNodeID)
+			if err != nil {
+				return 0, err
+			}
+			ignoreOrdinal = int32(len(project))
+			selectTag = builder.genNewBindTag()
+			lastNodeID = builder.appendNode(&plan.Node{
+				NodeType: plan.Node_PROJECT, Children: []int32{lastNodeID},
+				ProjectList: append(project, ordinal), BindingTags: []int32{selectTag},
+			}, bindCtx)
+		}
 		beforeChecks := lastNodeID
 		lastNodeID, err = appendCheckConstraintPlan(
 			builder,
@@ -2134,17 +2173,21 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		selectNode = builder.qry.Nodes[lastNodeID]
 		if lastNodeID != beforeChecks {
 			selectNode.UpdateCountCtx = &plan.UpdateCountCtx{Column: CountAfterChecks}
+			if ignoreOrdinal >= 0 {
+				// The CHECK filter preserves the numbering window's order.
+				selectNode.UpdateCountCtx.Column = CountOrderedChecks
+			}
 		}
 
-		fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
-		if err != nil {
-			return 0, err
-		}
 		if fkEnabled {
 			if lastNodeID, selectTag, err = builder.buildInsertIgnoreFkFilter(bindCtx, tableDef, lastNodeID, selectTag, colName2Idx); err != nil {
 				return 0, err
 			}
 			selectNode = builder.qry.Nodes[lastNodeID]
+			if ignoreOrdinal >= 0 {
+				selectNode.UpdateCountCtx = nil
+				lastNodeID = builder.appendIgnoreOrder(bindCtx, lastNodeID, selectTag, ignoreOrdinal, CountAfterForeignKeys)
+			}
 		}
 	}
 	if onDupAction == plan.Node_FAIL && (len(irregularIndexes) > 0 || builder.returningRequested) {
@@ -2744,6 +2787,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			}, bindCtx)
 
 		}
+	}
+
+	if ignoreOrdinal >= 0 {
+		lastNodeID = builder.appendIgnoreOrder(bindCtx, lastNodeID, selectTag, ignoreOrdinal, CountAfterUniqueKeys)
 	}
 
 	var deferredKeep *plan.Expr

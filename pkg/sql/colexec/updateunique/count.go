@@ -45,6 +45,9 @@ type Count struct {
 	Mode    CountMode
 	Column  int
 	Publish func(uint64)
+	// Observe is optional for CountRows. It borrows the ordered source
+	// column for this call only, before projection can drop it.
+	Observe func(*vector.Vector) error
 
 	total    uint64
 	finished bool
@@ -133,6 +136,14 @@ func (op *Count) Call(proc *process.Process) (vm.CallResult, error) {
 	}
 	if op.Mode != SumWeights {
 		n := input.Batch.RowCount()
+		if op.Observe != nil {
+			if op.Column >= len(input.Batch.Vecs) || input.Batch.Vecs[op.Column] == nil || input.Batch.Vecs[op.Column].Length() != n {
+				return vm.CancelResult, moerr.NewInternalErrorNoCtx("invalid DML ordinal column")
+			}
+			if err := op.Observe(input.Batch.Vecs[op.Column]); err != nil {
+				return vm.CancelResult, err
+			}
+		}
 		if op.Mode != CountRows {
 			if op.Column >= len(input.Batch.Vecs) || input.Batch.Vecs[op.Column] == nil ||
 				input.Batch.Vecs[op.Column].Length() != n {
