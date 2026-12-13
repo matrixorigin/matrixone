@@ -550,6 +550,46 @@ func TestMakeTimeReturnScale(t *testing.T) {
 	require.Equal(t, types.T_time.ToTypeWithScale(6), defaultFloatResult.retType)
 }
 
+func TestUnixTimestampTemporalReturnScale(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+
+	integerResult, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{
+		types.T_timestamp.ToType(),
+	})
+	require.NoError(t, err)
+	require.False(t, integerResult.needCast)
+	require.Equal(t, types.T_int64.ToType(), integerResult.retType)
+
+	fractionalTimestampResult, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{
+		types.T_timestamp.ToTypeWithScale(6),
+	})
+	require.NoError(t, err)
+	require.False(t, fractionalTimestampResult.needCast)
+	require.Equal(t, types.New(types.T_decimal128, 38, 6), fractionalTimestampResult.retType)
+
+	fractionalDatetimeResult, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{
+		types.T_datetime.ToTypeWithScale(6),
+	})
+	require.NoError(t, err)
+	require.True(t, fractionalDatetimeResult.needCast)
+	require.Equal(t, []types.Type{types.T_timestamp.ToTypeWithScale(6)}, fractionalDatetimeResult.targetTypes)
+	require.Equal(t, types.New(types.T_decimal128, 38, 6), fractionalDatetimeResult.retType)
+
+	roundTrip, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{fractionalDatetimeResult.retType})
+	require.NoError(t, err)
+	require.True(t, roundTrip.needCast)
+	require.Len(t, roundTrip.targetTypes, 1)
+	require.Equal(t, types.T_decimal256, roundTrip.targetTypes[0].Oid)
+	require.EqualValues(t, 6, roundTrip.targetTypes[0].Scale)
+	require.Equal(t, types.T_datetime, roundTrip.retType.Oid)
+	require.EqualValues(t, 6, roundTrip.retType.Scale)
+
+	integral, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{integerResult.retType})
+	require.NoError(t, err)
+	require.EqualValues(t, 0, integral.retType.Scale)
+}
+
 func TestMakeTimeDecimalHourMinuteUseExactOverloads(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	decimalType := types.New(types.T_decimal128, 30, 20)

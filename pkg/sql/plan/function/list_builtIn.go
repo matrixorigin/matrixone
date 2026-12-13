@@ -9414,7 +9414,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		functionId: FROM_UNIXTIME,
 		class:      plan.Function_STRICT | plan.Function_ZONEMAPPABLE,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    fromUnixTimeTypeCheck,
 
 		Overloads: []overload{
 			{
@@ -9451,6 +9451,10 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 3,
 				args:       []types.T{types.T_decimal256},
 				retType: func(parameters []types.Type) types.Type {
+					// Native clients use the declared scale for the round trip.
+					if exactUnixTimeFraction(parameters) {
+						return types.New(types.T_datetime, 0, 6)
+					}
 					return types.T_datetime.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
@@ -10756,6 +10760,9 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_timestamp},
 				retType: func(parameters []types.Type) types.Type {
+					if len(parameters) > 0 && parameters[0].Scale > 0 {
+						return types.New(types.T_decimal128, 38, 6)
+					}
 					return types.T_int64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
@@ -11213,6 +11220,26 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			},
 		},
 	},
+}
+
+// UNIX_TIMESTAMP emits elapsed microseconds. Prefer exact arithmetic for
+// fractions that fit in DATETIME, retaining the existing rounding policy for
+// higher precision decimals and the formatted two-argument overloads.
+func exactUnixTimeFraction(inputs []types.Type) bool {
+	return len(inputs) == 1 && inputs[0].Oid.IsDecimal() && inputs[0].Scale > 0 && inputs[0].Scale <= 6
+}
+
+func fromUnixTimeTypeCheck(overloads []overload, inputs []types.Type) checkResult {
+	if exactUnixTimeFraction(inputs) {
+		for i, candidate := range overloads {
+			if len(candidate.args) == len(inputs) && candidate.args[0] == types.T_decimal256 {
+				matched := fixedTypeMatch(overloads[i:i+1], inputs)
+				matched.idx = i
+				return matched
+			}
+		}
+	}
+	return fixedTypeMatch(overloads, inputs)
 }
 
 func makeTimeReturnType(parameters []types.Type) types.Type {
