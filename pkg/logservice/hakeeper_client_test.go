@@ -1523,6 +1523,33 @@ func TestNewManagedHAKeeperClientNormalizesInitialConnectionError(t *testing.T) 
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF))
 }
 
+func TestGetClusterStateRaftTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &sync.Pool{}
+		pool.New = func() any { return &RPCRequest{pool: pool} }
+		transport := &countingErrorRPCClient{err: dragonboat.ErrTimeout}
+		client := &managedHAKeeperClient{}
+		client.mu.client = &hakeeperClient{pool: pool, client: transport}
+		defer client.Close()
+
+		// The caller can expire during backoff without losing the shared client.
+		short, cancel := context.WithTimeout(t.Context(), hakeeperClientRetryInterval/2)
+		defer cancel()
+		_, err := client.GetClusterState(short)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, int32(1), transport.sends.Load())
+		require.Zero(t, transport.closes.Load())
+
+		// A persistently stalled endpoint must still be evicted after one retry.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		_, err = client.GetClusterState(ctx)
+		require.ErrorIs(t, err, dragonboat.ErrTimeout)
+		require.Equal(t, int32(3), transport.sends.Load())
+		require.Equal(t, int32(1), transport.closes.Load())
+	})
+}
+
 func TestHAKeeperClientRetryableError(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
@@ -1541,6 +1568,7 @@ func TestHAKeeperClientRetryableError(t *testing.T) {
 		{name: "connection reset text is not a transport error", err: errors.New("connection reset by peer"), want: false},
 		{name: "context canceled", err: context.Canceled, want: false},
 		{name: "context deadline", err: context.DeadlineExceeded, want: false},
+		{name: "raft timeout", err: dragonboat.ErrTimeout, want: false},
 		{name: "invalid input", err: moerr.NewInvalidInput(ctx, "invalid"), want: false},
 	}
 
