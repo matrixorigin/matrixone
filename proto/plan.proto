@@ -372,6 +372,14 @@ message DependentExpr {
   repeated Expr inputs = 5;
   repeated Expr lhs = 6;
   Expr comparison = 7;
+  // Plan-owned guarded-payload admission stamp (default-off): set ONLY by the
+  // specialized Iceberg MERGE rewrite on the occurrence and producer it
+  // coordinates, and consumed by the dependent runtime as exact memoization
+  // membership. Every other consumer-visible subquery stays unset.
+  bool guarded_merge_payload = 8;
+  // A capture-free EXISTS/NOT EXISTS in the guarded WHEN winner.
+  // The runtime may memoize only after a successful per-program purity audit.
+  bool guarded_merge_when = 9;
 }
 
 message CorrelationProgram {
@@ -1418,6 +1426,12 @@ message Node {
 
   // TABLE_SCAN only: the fileservice.Policy bits the scan adds to its reads.
   uint64 read_policy = 98;
+  // MERGE statement-owned CTE sink admitted for lazy dependent clause reads.
+  // Its once-run producer belongs to region zero, not a row invocation.
+  bool statement_shared_cte = 99;
+  // A guarded MERGE invocation's capture-free CTE seed can be read by
+  // its recursive rounds without re-evaluating the declaration.
+  bool invocation_shared_cte = 100;
 }
 
 message SnapshotExtraInfo {

@@ -269,12 +269,6 @@ func (exec *orderedPercentileDiscreteExec) BatchFill(
 	return exec.batchFillArgs(offset, groups, vectors, false)
 }
 
-func (exec *orderedPercentileDiscreteExec) Merge(
-	next AggFuncExec, groupIdx1, groupIdx2 int,
-) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (exec *orderedPercentileDiscreteExec) BatchMerge(
 	next AggFuncExec, offset int, groups []uint64,
 ) error {
@@ -512,30 +506,6 @@ func decodeOrderedPercentileConfig(partialResult any) (*big.Rat, bool, error) {
 			"ordered percentile: invalid percentile %q", text)
 	}
 	return p, descending, nil
-}
-
-func (exec *orderedPercentileExec[T, R]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	other := next.(*orderedPercentileExec[T, R])
-	if exec.percentile != nil && other.percentile != nil && exec.percentile.Cmp(other.percentile) != 0 {
-		return moerr.NewInvalidInputNoCtx("ordered percentile: cannot merge different percentile configurations")
-	}
-	if exec.descending != other.descending {
-		return moerr.NewInvalidInputNoCtx("ordered percentile: cannot merge different sort directions")
-	}
-	if other.hasSpillRuns() {
-		return moerr.NewInternalErrorNoCtx("spilled ordered percentile cannot be merged as a partial result")
-	}
-	if exec.accounted != nil || other.accounted != nil {
-		if exec.accounted == nil || other.accounted == nil ||
-			exec.mode != other.mode || !exec.argType.Eq(other.argType) ||
-			!exec.retType.Eq(other.retType) {
-			return mpool.ErrAllocationAccountMismatch
-		}
-	}
-	if err := exec.medianColumnExecSelf.Merge(&other.medianColumnExecSelf, groupIdx1, groupIdx2); err != nil {
-		return err
-	}
-	return exec.maybeSpillOrdered()
 }
 
 func (exec *orderedPercentileExec[T, R]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {

@@ -98,8 +98,7 @@ debug: all
 # memory. -O1 (not -O0) keeps it bearable. Use this together with a libasan
 # loaded into the process (see below) or the __asan_* symbols won't resolve.
 #
-#   make -C cgo/cuvs asan
-#   make -C cgo            # relink libmo.so against the asan'd cuvs objects
+#   make -C cgo/cuvs asan  # libmocuvs.so from the asan'd objects
 #                          # (shared libs allow undefined __asan_* — resolved at runtime)
 #
 # Then either build the Go test binary with `-asan` (which links libasan), or
@@ -112,7 +111,7 @@ asan: LDFLAGS    := $(filter-out -O3,$(LDFLAGS)) -g -Xcompiler "-fsanitize=addre
 asan: all
 
 libmocuvs.so: $(OBJS)
-	$(NVCC) $(LDFLAGS) -shared -o $@ $^ $(LIBS)
+	$(NVCC) $(LDFLAGS) -shared -Xlinker -soname -Xlinker libmocuvs.so -o $@ $^ $(LIBS)
 
 %.o: %.cpp $(HEADERS)
 	@echo "Compiling $< with NVCC"

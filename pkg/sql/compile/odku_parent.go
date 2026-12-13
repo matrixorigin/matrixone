@@ -15,6 +15,8 @@
 package compile
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -22,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/fklookup"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -41,6 +44,7 @@ func (c *Compile) compileODKUParents(checks []plan.ODKUForeignKeyCheck) []fklook
 		if check.ParentScan == nil {
 			continue
 		}
+		emptyParent := slices.ContainsFunc(check.ParentScan.FilterList, plan2.IsFalseExpr)
 		sourceFactory := c.compileTableSource(check.ParentScan)
 		input := make([]int32, len(check.OfferedCols))
 		for j, ref := range check.OfferedCols {
@@ -50,8 +54,11 @@ func (c *Compile) compileODKUParents(checks []plan.ODKUForeignKeyCheck) []fklook
 			Index: i, Cols: check.ColIdxList,
 			OfferedCols: input,
 			ParentKeys:  check.ParentKeys, ChildKeys: check.ChildKeys,
-			PointLookup: canProbeODKUParentKey(check),
+			PointLookup: !emptyParent && canProbeODKUParentKey(check),
 			Visit: func(proc *process.Process, mp *mpool.MPool, account *mpool.AllocationAccount, key *vector.Vector, visit func(*batch.Batch) error) (err error) {
+				if emptyParent {
+					return nil
+				}
 				var filter *plan.Expr
 				if key != nil {
 					filter, err = readutil.ConstructInExpr(proc.Ctx, check.ParentScan.TableDef.Cols[0].Name, key)

@@ -126,9 +126,7 @@ USEARCH_CMAKE_FLAG := -DUSEARCH_BUILD_BENCH_CPP=OFF -DUSEARCH_BUILD_TEST_C=OFF -
 AVX512FP16 :=
 
 ifeq ($(UNAME_S),linux)
-  ifeq ($(MUSL),)
 	USEARCH_CMAKE_FLAG += -DUSEARCH_USE_OPENMP=1
-  endif
 endif
 
 install/include/usearch.h: install/include/fp16.h install/include/stringzilla/stringzilla.h | init

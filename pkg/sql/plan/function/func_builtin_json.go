@@ -272,6 +272,9 @@ func (op *opBuiltInJsonContains) jsonContains(parameters []*vector.Vector, resul
 	if hasPath {
 		pathWrapper = vector.GenerateFunctionStrParameter(parameters[2])
 	}
+	constantPath := hasPath && parameters[2].IsConst()
+	var cachedPath bytejson.Path
+	pathCached := false
 
 	for i := uint64(0); i < uint64(length); i++ {
 		targetBytes, targetNull := targetWrapper.GetStrValue(i)
@@ -300,9 +303,18 @@ func (op *opBuiltInJsonContains) jsonContains(parameters []*vector.Vector, resul
 				}
 				continue
 			}
-			path, err := types.ParseStringToPath(string(pathBytes))
-			if err != nil || !path.IsSimple() {
-				return moerr.NewInvalidArg(proc.Ctx, "json_contains", "invalid path expression")
+			var path bytejson.Path
+			if constantPath && pathCached {
+				path = cachedPath
+			} else {
+				path, err = types.ParseStringToPath(string(pathBytes))
+				if err != nil || !path.IsSimple() {
+					return moerr.NewInvalidArg(proc.Ctx, "json_contains", "invalid path expression")
+				}
+				if constantPath {
+					cachedPath = path
+					pathCached = true
+				}
 			}
 			var exists bool
 			target, exists = target.QuerySimpleContainPath(&path)

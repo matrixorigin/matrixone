@@ -32,7 +32,9 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 	if expr == nil {
 		return types.T_any.ToType()
 	}
-	typ := makeTypeByPlan2Expr(expr)
+	// RuneX is a storage representation of short CHAR and VARCHAR columns.
+	// Compatibility uses the SQL declaration and its finite character width.
+	typ := makeTypeByPlan2Expr(expr).DeclaredType()
 	if isExplicitPreparedCast(expr) && typ.Oid == types.T_binary {
 		if typ.Width >= 0 {
 			return regexpBinaryTypeForBound(uint64(typ.Width), true)
@@ -88,6 +90,14 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 		return typ
 	}
 	name := strings.ToLower(fn.Func.ObjName)
+	if name == "regexp_replace" {
+		// MySQL declares REGEXP_REPLACE with MAX_BLOB_WIDTH. The execution
+		// type still carries the finite bound computed for replacement expansion.
+		if types.StaticStringDomain(typ) == types.StringDomainBinary {
+			return types.T_blob.ToType()
+		}
+		return types.NewWithCharset(types.T_text, 0, 0, typ.Charset)
+	}
 	parameters := make([]types.Type, len(fn.Args))
 	for i, arg := range fn.Args {
 		parameters[i] = regexpDeclaredStringType(arg)

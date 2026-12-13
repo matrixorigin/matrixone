@@ -133,6 +133,8 @@ func formatIntegerPrecision(ivecs []*vector.Vector, result vector.FunctionResult
 				// #30217: MySQL warns (1649) on a NULL locale, then falls
 				// back to en_US.
 				appendLocaleUnknownWarning(proc, "NULL")
+			case functionUtil.QuickBytesToStr(value) == "en_US":
+				// The explicit default locale needs no repeated validation.
 			case isValidLocale(functionUtil.QuickBytesToStr(value)):
 				localeValue = string(value)
 			default:

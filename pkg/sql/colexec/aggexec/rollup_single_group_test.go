@@ -64,9 +64,6 @@ func TestSingleGroupReuseMatchesBulkFlush(t *testing.T) {
 					continue
 				}
 			}
-			if tc.typ.Oid == types.T_decimal64 && id == AggIdOfAvg {
-				continue // independent decimal64 fast executor remains fallback
-			}
 			if tc.typ.Oid == types.T_varchar && id != AggIdOfCountColumn && id != AggIdOfCountStar {
 				continue
 			}
@@ -187,7 +184,6 @@ func TestSingleGroupReuseRejectsUnsupported(t *testing.T) {
 		extra              any
 	}{
 		{"distinct", AggIdOfCountColumn, true, false, types.T_int32.ToType(), nil},
-		{"decimal-avg", AggIdOfAvg, false, false, types.T_decimal64.ToType(), nil},
 		{"min-bytes", AggIdOfMin, false, false, types.T_varchar.ToType(), nil},
 		{"min-extra", AggIdOfMin, false, false, types.T_int32.ToType(), int32(2)},
 		{"extra", AggIdOfCountColumn, false, false, types.T_int32.ToType(), int64(2)},
@@ -227,7 +223,7 @@ func TestSingleGroupReuseRejectsUnsupported(t *testing.T) {
 		require.NoError(t, agg.GroupGrow(1))
 		require.False(t, SupportsSingleGroupReuse([]GroupAggFuncExec{supported, agg}))
 	}
-	var typedNil *countStarExec
+	var typedNil *groupAggExec
 	require.False(t, SupportsSingleGroupReuse([]GroupAggFuncExec{typedNil}))
 }
 
@@ -239,7 +235,7 @@ func TestSingleGroupReuseRangeErrorsAndOverflow(t *testing.T) {
 	defer input.Free(mp)
 	// Integer SUM now uses a DECIMAL128 state; the int64 overflow path
 	// exercised here belongs to AVG's native accumulator.
-	exec := newSumAvgExec[int64, int32](mp, int64OfCheck, false, AggIdOfAvg, false, types.T_int32.ToType()).(*sumAvgExec[int64, int32])
+	exec := newSumAvgExec[int64, int32](mp, int64OfCheck, false, AggIdOfAvg, false, types.T_int32.ToType()).(*groupAggExec)
 	defer exec.Free()
 	exec.modifyChunkSize(1)
 	require.NoError(t, exec.GroupGrow(1))

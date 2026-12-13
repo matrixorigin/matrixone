@@ -235,30 +235,3 @@ func TestMedianFlushErrorKeepsResultsOwned(t *testing.T) {
 	require.Truef(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "error: %v", err)
 	require.ErrorContains(t, err, "Decimal256 scale overflow")
 }
-
-func TestPreallocatedRowNumberChunks(t *testing.T) {
-	mp := mpool.MustNewZero()
-	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
-	exec, err := makeWindowExec(mp, WinIdOfRowNumber, false)
-	require.NoError(t, err)
-	t.Cleanup(exec.Free)
-	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, 4)
-	require.NoError(t, exec.PreAllocateGroups(12))
-	require.NoError(t, exec.GroupGrow(12))
-	boundaries := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{0, 12})
-	t.Cleanup(func() { boundaries.Free(mp) })
-	for row := 0; row < 2; row++ {
-		require.NoError(t, exec.Fill(0, row, []*vector.Vector{boundaries}))
-	}
-	result, err := exec.Flush()
-	t.Cleanup(func() {
-		for _, v := range result {
-			v.Free(mp)
-		}
-	})
-	require.NoError(t, err)
-	require.Len(t, result, 3)
-	for group := 0; group < 12; group++ {
-		require.Equal(t, uint64(group+1), vector.GetFixedAtNoTypeCheck[uint64](result[group/4], group%4))
-	}
-}

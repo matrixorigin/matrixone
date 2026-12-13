@@ -1,0 +1,112 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/stretchr/testify/require"
+)
+
+func makeRedundantJoinCondEquality(t *testing.T, leftRel, rightRel int32) *planpb.Expr {
+	colType := types.T_int32.ToType().PlanType()
+	expr, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+		GetColExpr(colType, leftRel, 0),
+		GetColExpr(colType, rightRel, 0),
+	})
+	require.NoError(t, err)
+	return expr
+}
+
+func makeRedundantJoinCondPlan(t *testing.T, childType, parentType planpb.Node_JoinType, reversed bool) (*QueryBuilder, *planpb.Node) {
+	ac := makeRedundantJoinCondEquality(t, 0, 2)
+	bc := makeRedundantJoinCondEquality(t, 1, 2)
+	if reversed {
+		ac, bc = bc, ac
+	}
+	root := &planpb.Node{
+		NodeId: 0, NodeType: planpb.Node_JOIN, JoinType: parentType,
+		Children: []int32{1, 2}, OnList: []*planpb.Expr{ac, bc},
+	}
+	child := &planpb.Node{
+		NodeId: 1, NodeType: planpb.Node_JOIN, JoinType: childType,
+		Children: []int32{3, 4}, OnList: []*planpb.Expr{makeRedundantJoinCondEquality(t, 0, 1)},
+	}
+	nodes := []*planpb.Node{
+		root,
+		child,
+		{NodeId: 2, NodeType: planpb.Node_TABLE_SCAN},
+		{NodeId: 3, NodeType: planpb.Node_TABLE_SCAN},
+		{NodeId: 4, NodeType: planpb.Node_TABLE_SCAN},
+	}
+	return &QueryBuilder{qry: &planpb.Query{Nodes: nodes}}, root
+}
+
+func TestRemoveRedundantJoinCondDoesNotCrossOuterJoin(t *testing.T) {
+	joinTypes := []planpb.Node_JoinType{
+		planpb.Node_LEFT,
+		planpb.Node_RIGHT,
+		planpb.Node_OUTER,
+		planpb.Node_ASOF_LEFT,
+		planpb.Node_SINGLE,
+	}
+	for _, joinType := range joinTypes {
+		for _, reversed := range []bool{false, true} {
+			name := joinType.String() + "/forward"
+			if reversed {
+				name = joinType.String() + "/reversed"
+			}
+			t.Run(name, func(t *testing.T) {
+				builder, root := makeRedundantJoinCondPlan(t, joinType, planpb.Node_LEFT, reversed)
+				builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+				require.Len(t, root.OnList, 2, "NULL-rejecting predicate must not be removed")
+			})
+		}
+	}
+}
+
+func TestRemoveRedundantJoinCondKeepsInnerJoinClosure(t *testing.T) {
+	builder, root := makeRedundantJoinCondPlan(t, planpb.Node_INNER, planpb.Node_INNER, false)
+	builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+	require.Len(t, root.OnList, 1, "INNER join transitive redundancy should still be removed")
+}
+
+func TestRemoveRedundantJoinCondWithinOuterJoinOnList(t *testing.T) {
+	root := &planpb.Node{
+		NodeId: 0, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_LEFT,
+		OnList: []*planpb.Expr{
+			makeRedundantJoinCondEquality(t, 0, 1),
+			makeRedundantJoinCondEquality(t, 0, 2),
+			makeRedundantJoinCondEquality(t, 1, 2),
+		},
+	}
+	builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{root}}}
+	builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+	require.Len(t, root.OnList, 2, "deduplication within the same ON clause should be preserved")
+}
+
+func TestRemoveRedundantJoinCondDoesNotCrossOuterJoinWithoutOnList(t *testing.T) {
+	builder, root := makeRedundantJoinCondPlan(t, planpb.Node_LEFT, planpb.Node_LEFT, false)
+	builder.qry.Nodes[1].OnList = nil
+	builder.qry.Nodes[3] = &planpb.Node{
+		NodeId: 3, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER,
+		OnList: []*planpb.Expr{makeRedundantJoinCondEquality(t, 0, 1)},
+	}
+	builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+	require.Len(t, root.OnList, 2, "an early return must not leak the child equality closure")
+}
