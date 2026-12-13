@@ -219,7 +219,13 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 		publish = func(bat *batch.Batch) error { return coalescer.add(pipelineCtx, input, bat) }
 	}
 	root.setRootOperator(output.NewArgument().WithBlock(false).WithFunc(func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-		return publish(bat)
+		// Both publishers copy the batch, so its RuneX text is freed on return.
+		text, free, err := siriusRuneText(bat, proc.Mp())
+		if err != nil {
+			return err
+		}
+		defer free()
+		return publish(text)
 	}))
 	c.scopes = []*Scope{root}
 	setContextForParallelScope(root, proc.Ctx, proc.Cancel)
