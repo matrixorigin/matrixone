@@ -300,9 +300,9 @@ func TestRemoteStatsSampleVisibility(t *testing.T) {
 	require.NotEmpty(t, observation.ByteRangeMap)
 }
 
-// A reader of a remote shard waits for the whole request. Reads of a local
-// replica are part of that time and must not be added to it.
-func TestForwardReadTracksShardWait(t *testing.T) {
+// The shard service reports the time a forwarded read blocks. The rest of the
+// request, such as decoding the response, must not become wait on the way.
+func TestForwardReadAddsNoWait(t *testing.T) {
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	origin := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	op := txn.op.(*mock_frontend.MockTxnOperator)
@@ -316,21 +316,21 @@ func TestForwardReadTracksShardWait(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		for _, want := range []error{nil, failure} {
-			tbl.shard.service = pkReadTestTransport{read: func(ctx context.Context, _ shardservice.ReadRequest) error {
+			tbl.shard.service = pkReadTestTransport{read: func(ctx context.Context, req shardservice.ReadRequest) error {
 				wait := fileservice.ReadWaitTrackerFromContext(ctx)
 				start := wait.Start()
 				time.Sleep(time.Second)
 				wait.Stop(start)
-				time.Sleep(2 * time.Second)
+				req.Apply(nil)
 				return want
 			}}
-			read := func(ctx context.Context) error {
-				return tbl.forwardRead(ctx, shardservice.ReadNext, func(*shard.ReadParam) {}, func([]byte) {})
-			}
 			ctx, tracker := fileservice.WithReadWaitTracking(context.Background())
-			require.ErrorIs(t, read(ctx), want)
-			require.Equal(t, 3*time.Second, tracker.Elapsed())
-			require.ErrorIs(t, read(context.Background()), want) // not tracked
+			start := time.Now()
+			err := tbl.forwardRead(ctx, shardservice.ReadNext, func(*shard.ReadParam) {},
+				func([]byte) { time.Sleep(2 * time.Second) })
+			require.ErrorIs(t, err, want)
+			require.Equal(t, time.Second, tracker.Elapsed())
+			require.Equal(t, 3*time.Second, time.Since(start))
 		}
 	})
 }
