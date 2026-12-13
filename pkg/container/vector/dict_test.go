@@ -638,3 +638,119 @@ func TestDictMarshalSizeEstimate(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyDictKeepsCodes(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	src := NewVec(types.T_varchar.ToType(), mp)
+	defer src.Free(mp)
+	long := strings.Repeat("x", 40) // a dictionary entry stored out of line
+	for i := range 500 {
+		require.NoError(t, AppendBytes(src, []byte([]string{"AIR", long, "MAIL"}[i%3]), i%7 == 3, mp))
+	}
+	coded := NewVec(*src.GetType(), mp)
+	defer coded.Free(mp)
+	ok, err := EncodeDict(coded, src, mp)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	dst := NewVec(*src.GetType(), mp)
+	defer dst.Free(mp)
+	ok, err = CopyDict(dst, src, mp)
+	require.NoError(t, err)
+	require.False(t, ok, "a FLAT source is not copied")
+	require.Zero(t, dst.Length())
+
+	for range 2 {
+		dst.CleanOnlyData()
+		ok, err = CopyDict(dst, coded, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.True(t, dst.IsDict())
+		require.Equal(t, coded.DictCodes(), dst.DictCodes())
+		for i := range src.Length() {
+			require.Equal(t, src.IsNull(uint64(i)), dst.IsNull(uint64(i)))
+			require.Equal(t, src.GetBytesAt(i), dst.GetBytesAt(i))
+		}
+	}
+	_, err = CopyDict(dst, coded, mp)
+	require.Error(t, err, "the destination holds rows")
+	// The copy owns its bytes: flattening it leaves the source coded.
+	require.NoError(t, dst.Flatten())
+	require.True(t, coded.IsDict())
+	require.Equal(t, long, dst.GetStringAt(1))
+}
+
+// A copy into a vector that held a larger block, flat or coded, keeps none of
+// that block's capacity: the destination holds exactly the new copy.
+func TestCopyDictRetiresLargerCapacity(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	coded := func(rows int, entries []string) *Vector {
+		flat := NewVec(types.T_varchar.ToType(), mp)
+		defer flat.Free(mp)
+		for i := range rows {
+			require.NoError(t, AppendBytes(flat, []byte(entries[i%len(entries)]), false, mp))
+		}
+		v := NewVec(*flat.GetType(), mp)
+		ok, err := EncodeDict(v, flat, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return v
+	}
+	wide := make([]string, 0, 150)
+	for i := range 150 { // under the 2% distinct-value bound of 8192 rows
+		wide = append(wide, fmt.Sprintf("%04d%s", i, strings.Repeat("w", 1000)))
+	}
+	large := coded(8192, wide)
+	defer large.Free(mp)
+	small := coded(500, []string{"AIR", "MAIL", "SHIP"})
+	defer small.Free(mp)
+	requireExact := func(t *testing.T, dst *Vector) {
+		t.Helper()
+		require.Equal(t, small.Length(), cap(dst.data))
+		require.Equal(t, len(small.area), cap(dst.area))
+		require.Equal(t, small.DictCodes(), dst.DictCodes())
+	}
+
+	t.Run("after a larger dictionary", func(t *testing.T) {
+		dst := NewVec(*large.GetType(), mp)
+		defer dst.Free(mp)
+		ok, err := CopyDict(dst, large, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		dst.CleanOnlyData()
+		before := mp.CurrNB()
+		ok, err = CopyDict(dst, small, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		requireExact(t, dst)
+		require.Less(t, mp.CurrNB(), before)
+	})
+	t.Run("after a flat block", func(t *testing.T) {
+		dst := NewVec(*large.GetType(), mp)
+		defer dst.Free(mp)
+		for i := range 8192 {
+			require.NoError(t, AppendBytes(dst, []byte(wide[i%len(wide)]), false, mp))
+		}
+		dst.CleanOnlyData()
+		ok, err := CopyDict(dst, small, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		requireExact(t, dst)
+	})
+	t.Run("same size reuses", func(t *testing.T) {
+		dst := NewVec(*small.GetType(), mp)
+		defer dst.Free(mp)
+		ok, err := CopyDict(dst, small, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		data, area := &dst.data[0], &dst.area[0]
+		dst.CleanOnlyData()
+		ok, err = CopyDict(dst, small, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Same(t, data, &dst.data[0])
+		require.Same(t, area, &dst.area[0])
+	})
+}
