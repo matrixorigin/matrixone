@@ -110,7 +110,7 @@ func (p *graphPatternPlanner) build() (int32, error) {
 		// aggregation or window, and the final projection. Numbering matches
 		// adds a window and a projection.
 		cost := 4
-		if p.exprs.matchNumber {
+		if p.exprs.matchNumber != "" {
 			cost += 2
 		}
 		if err := budget.charge(ctx, &budget.nodes, cost, "plan node"); err != nil {
