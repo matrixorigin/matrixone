@@ -48,6 +48,8 @@ type conformanceCase struct {
 	// approx compares DOUBLE results to a relative 1e-9: a variance's
 	// rounding depends on the order its partial states combine in.
 	approx bool
+	// config is the aggregate's configuration, or nil.
+	config []byte
 }
 
 const (
@@ -420,6 +422,32 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 		cc("bitmap_construct/uint64", AggIdOfBitmapConstruct, []types.Type{types.T_uint64.ToType()}, positions),
 		cc("bitmap_or/varbinary", AggIdOfBitmapOr, []types.Type{types.T_varbinary.ToType()}, smallBitmaps),
 	)
+	// Groups hold too few rows for a sketch to compact, so the percentile
+	// is exact and the same in any order; one or a few groups compact, in
+	// the same row order as their references.
+	floats := func(a, i int, _ uint64) any {
+		if i%17 == 0 {
+			return nil
+		}
+		return float64((i*7919)%10007) / 7
+	}
+	decimals := func(a, i int, _ uint64) any {
+		if i%17 == 0 {
+			return nil
+		}
+		return types.Decimal128{B0_63: uint64((i * 7919) % 100003)}
+	}
+	approxPercentile := func(name string, arg types.Type, gen func(a, i int, g uint64) any, config []byte) conformanceCase {
+		tc := cc(name, AggIdOfApproxPercentile, []types.Type{arg}, gen)
+		tc.config = config
+		return tc
+	}
+	cases = append(cases,
+		approxPercentile("approx_percentile/float64", types.T_float64.ToType(), floats, []byte("0.3")),
+		approxPercentile("approx_percentile/float64/desc", types.T_float64.ToType(), floats,
+			EncodeApproxPercentileConfig([]byte("0.9"), true)),
+		approxPercentile("approx_percentile/decimal128", types.New(types.T_decimal128, 20, 2), decimals, []byte("0.5")),
+	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runConformance(t, tc) })
 	}
@@ -477,6 +505,9 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	newExec := func() AggFuncExec {
 		exec, err := MakeAgg(mp, tc.id, tc.distinct, tc.args...)
 		require.NoError(t, err)
+		if tc.config != nil {
+			require.NoError(t, exec.Configure(tc.config))
+		}
 		return exec
 	}
 	grownTo := func(n int) AggFuncExec {
@@ -512,6 +543,9 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	reference := func(n int, groupOf func(i int) uint64) []string {
 		ref, err := MakeAgg(mp, tc.id, false, tc.args...)
 		require.NoError(t, err)
+		if tc.config != nil {
+			require.NoError(t, ref.Configure(tc.config))
+		}
 		require.NoError(t, ref.GroupGrow(n))
 		fillReference(ref, groupOf)
 		return flushConformance(t, ref)
@@ -611,7 +645,7 @@ func runConformance(t *testing.T, tc conformanceCase) {
 		// of 16 KiB sketches in each of three executors.
 		registry, account, allocation := newSizedTestAggregateAllocation(t, 1<<16, 1<<30)
 		accounted := func() AggFuncExec {
-			exec, err := MakeGroupAgg(mp, tc.id, tc.distinct, allocation, nil, tc.args...)
+			exec, err := MakeGroupAgg(mp, tc.id, tc.distinct, allocation, tc.config, tc.args...)
 			require.NoError(t, err)
 			require.NoError(t, exec.GroupGrow(conformanceGroups))
 			return exec

@@ -15,6 +15,7 @@
 package aggexec
 
 import (
+	"bytes"
 	"math"
 	"slices"
 
@@ -50,6 +51,20 @@ type groupAggExec struct {
 	// distinctContributions[chunk][row] are the counts a COUNT(DISTINCT)
 	// spill added to a group (distinct_spill.go).
 	distinctContributions []*vector.Vector
+	// config is the configuration def.Configure took.
+	config []byte
+}
+
+// Configure gives the definition its configuration.
+func (exec *groupAggExec) Configure(config []byte) error {
+	if exec.def.Configure == nil {
+		return exec.aggExec.Configure(config)
+	}
+	if err := exec.def.Configure(config); err != nil {
+		return err
+	}
+	exec.config = append(exec.config[:0], config...)
+	return nil
 }
 
 type compactThresholds [len(vectorAreaChunkCapacity{}.bytes)]int
@@ -70,6 +85,9 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 			"aggregate %d needs a Final: its state is not its result", id)
 	}
 	distinct = distinct && !def.Props.DistinctInsensitive
+	if distinct && def.Props.NoDistinct {
+		return nil, moerr.NewNotSupportedNoCtxf("%s in distinct mode", def.Name)
+	}
 	if distinct && !def.Props.CountsDistinct && len(def.Args) != 1 {
 		return nil, moerr.NewNotSupportedNoCtxf(
 			"DISTINCT aggregate %d of %d arguments", id, len(def.Args))
@@ -252,8 +270,13 @@ func (exec *groupAggExec) removeWindowRow(row int, vectors []*vector.Vector) err
 func (exec *groupAggExec) mergeSource(next AggFuncExec) (*groupAggExec, error) {
 	other, ok := next.(*groupAggExec)
 	if !ok || other.aggId != exec.aggId || other.IsDistinct() != exec.IsDistinct() ||
-		!slices.EqualFunc(other.stateTypes, exec.stateTypes, types.Type.Eq) {
+		!slices.EqualFunc(other.stateTypes, exec.stateTypes, types.Type.Eq) ||
+		!slices.EqualFunc(other.argTypes, exec.argTypes, types.Type.Eq) ||
+		!other.retType.Eq(exec.retType) {
 		return nil, moerr.NewInternalErrorNoCtx("cannot merge incompatible aggregate states")
+	}
+	if len(exec.config) > 0 && len(other.config) > 0 && !bytes.Equal(exec.config, other.config) {
+		return nil, moerr.NewInvalidInputNoCtx("cannot merge aggregate states of different configurations")
 	}
 	return other, nil
 }

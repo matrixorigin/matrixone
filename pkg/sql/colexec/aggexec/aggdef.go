@@ -48,6 +48,10 @@ type AggregateDef struct {
 	// group order, growing out through out.MPool(). A nil Final means state
 	// column 0, of the result type, is the result.
 	Final FinalFunc
+	// Configure takes the aggregate's configuration, the plan's encoded
+	// AggregateConfig, before any row. Nil: the aggregate takes none. The
+	// executor merges only states of the same configuration.
+	Configure func(config []byte) error
 
 	// Kernels are faster forms of Step for particular calls.
 	Kernels AggregateKernels
@@ -176,6 +180,8 @@ type AggregateProps struct {
 	// DistinctInsensitive: the executor ignores DISTINCT, because it does
 	// not change the result (MIN, MAX) or the aggregate never took it.
 	DistinctInsensitive bool
+	// NoDistinct: the aggregate does not take DISTINCT.
+	NoDistinct bool
 	// CountsDistinct: under DISTINCT the result is the number of distinct
 	// argument tuples (COUNT). The executor returns it without running Step,
 	// and supports the exact COUNT(DISTINCT) spill (distinct_spill.go).

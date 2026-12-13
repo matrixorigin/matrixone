@@ -1152,261 +1152,177 @@ func approxPercentileCompare[T quantileValue](compare func(T, T) int, descending
 	}
 }
 
-type approxPercentileExecBase[T quantileValue] struct {
-	aggExec
+func init() {
+	RegisterAggregate(AggIdOfApproxPercentile, approxPercentileDef)
+}
+
+// approxPercentileDef is APPROX_PERCENTILE over args: a quantile sketch per
+// group, NULL until a non-NULL row reaches it. Its configuration is the
+// percentile and the order (EncodeApproxPercentileConfig).
+func approxPercentileDef(args []types.Type) (*AggregateDef, error) {
+	if len(args) != 1 {
+		return nil, moerr.NewInternalErrorNoCtx("approx_percentile takes one argument")
+	}
+	arg, result := args[0], ApproxPercentileReturnType(args)
+	switch arg.Oid {
+	case types.T_bit, types.T_uint64:
+		return approxPercentileNumericDef(arg, result, orderedCompare[uint64]), nil
+	case types.T_int8:
+		return approxPercentileNumericDef(arg, result, orderedCompare[int8]), nil
+	case types.T_int16:
+		return approxPercentileNumericDef(arg, result, orderedCompare[int16]), nil
+	case types.T_int32:
+		return approxPercentileNumericDef(arg, result, orderedCompare[int32]), nil
+	case types.T_int64:
+		return approxPercentileNumericDef(arg, result, orderedCompare[int64]), nil
+	case types.T_uint8:
+		return approxPercentileNumericDef(arg, result, orderedCompare[uint8]), nil
+	case types.T_uint16:
+		return approxPercentileNumericDef(arg, result, orderedCompare[uint16]), nil
+	case types.T_uint32:
+		return approxPercentileNumericDef(arg, result, orderedCompare[uint32]), nil
+	case types.T_float32:
+		return approxPercentileNumericDef(arg, result, orderedCompare[float32]), nil
+	case types.T_float64:
+		return approxPercentileNumericDef(arg, result, orderedCompare[float64]), nil
+	case types.T_decimal64:
+		return approxPercentileDecimalDef(arg, result,
+			func(a, b types.Decimal64) int { return a.Compare(b) },
+			func(s *percentileArithmeticScratch, lo, hi types.Decimal64, f percentileFraction, scale int32) (types.Decimal128, error) {
+				return s.interpolateDecimal(FromD64ToD128(lo), FromD64ToD128(hi), f, scale)
+			}), nil
+	case types.T_decimal128:
+		return approxPercentileDecimalDef(arg, result,
+			func(a, b types.Decimal128) int { return a.Compare(b) },
+			(*percentileArithmeticScratch).interpolateDecimal), nil
+	case types.T_decimal256:
+		return approxPercentileDecimalDef(arg, result,
+			func(a, b types.Decimal256) int { return a.Compare(b) },
+			(*percentileArithmeticScratch).interpolateDecimal256), nil
+	default:
+		return nil, moerr.NewInternalErrorNoCtx("unsupported type for approx_percentile()")
+	}
+}
+
+// approxPercentile is the configuration and scratch of one executor's
+// APPROX_PERCENTILE.
+type approxPercentile[T quantileValue] struct {
 	percentile *big.Rat
-	ascCompare func(T, T) int
-	compare    func(T, T) int
-	descending bool
+	// compare orders the sketches: ascCompare, or its reverse for DESC.
+	ascCompare, compare func(T, T) int
+	descending          bool
+	// made: a sketch was made, so the order can no longer change.
+	made       bool
 	arithmetic percentileArithmeticScratch
+	// first maps a group to the index of its first row or plan in a
+	// preflight; counts and plans are indexed by it.
+	first  map[uint64]int
+	counts []int
+	plans  []quantileCapacityPlan[T]
 }
 
-func (exec *approxPercentileExecBase[T]) PreflightBatchFill(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
-	if exec.allocation == nil {
-		return nil
-	}
-	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
-		return err
-	}
-	var targetGroups [hashmap.UnitLimit]uint64
-	var counts [hashmap.UnitLimit]int
-	targetCount := 0
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		row := offset + i
-		if vectors[0].IsConst() {
-			row = 0
-		}
-		if vectors[0].IsNull(uint64(row)) {
-			continue
-		}
-		_, _, _, err := exec.validatePreflightTarget(group)
-		if err != nil {
-			return err
-		}
-		found := -1
-		for index := 0; index < targetCount; index++ {
-			if targetGroups[index] == group {
-				found = index
-				break
-			}
-		}
-		if found < 0 {
-			found = targetCount
-			targetGroups[targetCount] = group
-			targetCount++
-		}
-		counts[found]++
-	}
-	for index := 0; index < targetCount; index++ {
-		sketch, err := exec.preflightSketch(targetGroups[index] - 1)
-		if err != nil {
-			return err
-		}
-		if err = sketch.preflightAdd(counts[index]); err != nil {
-			return err
-		}
-	}
-	return nil
+func approxPercentileNumericDef[T numeric](arg, result types.Type, compare func(T, T) int) *AggregateDef {
+	ap := &approxPercentile[T]{ascCompare: compare, compare: compare}
+	return ap.def(arg, result, func(s *States, chunk int, out *vector.Vector) error {
+		return ap.final(s, chunk, out, func(lo, hi T, fraction percentileFraction) error {
+			value := interpolateNumericWithScratch(&ap.arithmetic, lo, hi, fraction)
+			return vector.AppendFixed(out, value, false, out.MPool())
+		})
+	})
 }
 
-func (exec *approxPercentileExecBase[T]) preflightBatchMerge(
-	other *approxPercentileExecBase[T],
-	offset int,
-	groups []uint64,
-) error {
-	if exec.allocation == nil {
-		return nil
-	}
-	if other == nil || !exec.mergeCompatible(other) ||
-		len(groups) > hashmap.UnitLimit || offset < 0 ||
-		offset > other.GetNumGroups()-len(groups) {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if exec.percentile != nil && other.percentile != nil &&
-		exec.percentile.Cmp(other.percentile) != 0 {
-		return moerr.NewInvalidInputNoCtx(
-			"approx_percentile: cannot merge different percentile configurations")
-	}
-	type mergeNeed struct {
-		target *quantileSketch[T]
-		plan   quantileCapacityPlan[T]
-	}
-	var needs [hashmap.UnitLimit]mergeNeed
-	needCount := 0
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		sx, sy := other.getXY(uint64(offset + i))
-		if sx >= len(other.state) || int(sy) >= len(other.state[sx].mobs) {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		source, _ := other.state[sx].mobs[sy].(*quantileSketch[T])
-		if source == nil || source.count == 0 {
-			continue
-		}
-		_, _, _, err := exec.validatePreflightTarget(group)
-		if err != nil {
-			return err
-		}
-		found := -1
-		for index := 0; index < needCount; index++ {
-			x, y := exec.getXY(group - 1)
-			if exec.preflightStateAt(x) != nil &&
-				exec.preflightStateAt(x).mobs[y] == needs[index].target {
-				found = index
-				break
-			}
-		}
-		if found < 0 {
-			target, sketchErr := exec.preflightSketch(group - 1)
-			if sketchErr != nil {
-				return sketchErr
-			}
-			found = needCount
-			needs[needCount].target = target
-			needs[needCount].plan = newQuantileCapacityPlan(target)
-			needCount++
-		}
-		if err = needs[found].plan.merge(source); err != nil {
-			return err
-		}
-	}
-	for index := 0; index < needCount; index++ {
-		if err := needs[index].plan.reserve(needs[index].target); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func newApproxPercentileExecBase[T quantileValue](mp *mpool.MPool, info singleAggInfo, compare func(T, T) int) approxPercentileExecBase[T] {
-	exec := approxPercentileExecBase[T]{ascCompare: compare, compare: compare}
-	exec.mp = mp
-	exec.aggInfo = aggInfo{
-		aggId:      info.aggID,
-		isDistinct: info.distinct,
-		argTypes:   []types.Type{info.argType},
-		retType:    info.retType,
-		emptyNull:  true,
-		saveArg:    false,
-		makeMarshalerUnmarshaler: func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error) {
-			return newQuantileSketch(mp, compare, allocation), nil
-		},
-		boundedOpaqueState: true,
-		stableEmptyOpaqueState: func(writer io.Writer) error {
-			empty := newQuantileSketch[T](nil, compare, nil)
-			if err := types.WriteInt32(writer, int32(empty.MarshaledSize())); err != nil {
+func approxPercentileDecimalDef[T types.Decimal64 | types.Decimal128 | types.Decimal256, R types.Decimal128 | types.Decimal256](
+	arg, result types.Type, compare func(T, T) int,
+	interpolate func(*percentileArithmeticScratch, T, T, percentileFraction, int32) (R, error),
+) *AggregateDef {
+	ap := &approxPercentile[T]{ascCompare: compare, compare: compare}
+	scaleDelta := result.Scale - arg.Scale
+	return ap.def(arg, result, func(s *States, chunk int, out *vector.Vector) error {
+		return ap.final(s, chunk, out, func(lo, hi T, fraction percentileFraction) error {
+			value, err := interpolate(&ap.arithmetic, lo, hi, fraction, scaleDelta)
+			if err != nil {
 				return err
 			}
-			return empty.MarshalTo(writer)
-		},
-	}
-	return exec
+			return vector.AppendFixed(out, value, false, out.MPool())
+		})
+	})
 }
 
-func (exec *approxPercentileExecBase[T]) ensureSketch(group uint64) (*quantileSketch[T], error) {
-	x, y := exec.getXY(group)
-	if exec.state[x].mobs[y] == nil {
-		mob, err := exec.makeMarshalerUnmarshaler(exec.mp, exec.allocation)
-		if err != nil {
-			return nil, err
-		}
-		exec.state[x].mobs[y] = mob
+func (ap *approxPercentile[T]) def(arg, result types.Type, final FinalFunc) *AggregateDef {
+	return &AggregateDef{
+		Name:   "approx_percentile",
+		Args:   []types.Type{arg},
+		Result: result,
+		State: []StateColumn{{
+			Kind: StateObject,
+			Init: InitNull,
+			Object: &ObjectSpec{
+				New: func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
+					ap.made = true
+					return newQuantileSketch(mp, ap.compare, allocation), nil
+				},
+				Strict:       true,
+				ReserveFill:  ap.reserveFill,
+				ReserveMerge: ap.reserveMerge,
+			},
+		}},
+		Step:      ap.step,
+		Combine:   ap.combine,
+		Final:     final,
+		Configure: ap.configure,
+		Props:     AggregateProps{NoDistinct: true},
 	}
-	return exec.state[x].mobs[y].(*quantileSketch[T]), nil
 }
 
-func (exec *approxPercentileExecBase[T]) preflightSketch(
-	group uint64,
-) (*quantileSketch[T], error) {
-	x, y := exec.getXY(group)
-	state := exec.preflightStateAt(x)
-	if state == nil || int(y) >= len(state.mobs) {
-		return nil, mpool.ErrAllocationAccountInvariant
-	}
-	if state.mobs[y] == nil {
-		mob, err := exec.makeMarshalerUnmarshaler(exec.mp, exec.allocation)
-		if err != nil {
-			return nil, err
-		}
-		state.mobs[y] = mob
-	}
-	sketch, ok := state.mobs[y].(*quantileSketch[T])
-	if !ok {
-		return nil, mpool.ErrAllocationAccountInvariant
-	}
-	return sketch, nil
-}
-
-func (exec *approxPercentileExecBase[T]) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	if vectors[0].IsNull(uint64(row)) {
-		return nil
-	}
-	if vectors[0].IsConst() {
-		row = 0
-	}
-	sketch, err := exec.ensureSketch(uint64(groupIndex))
+func (ap *approxPercentile[T]) configure(config []byte) error {
+	percentile, descending, err := parsePercentileConfig(config)
 	if err != nil {
 		return err
 	}
-	return sketch.Add(vector.MustFixedColWithTypeCheck[T](vectors[0])[row])
-}
-
-func (exec *approxPercentileExecBase[T]) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if vectors[0].IsConstNull() {
-		return nil
-	}
-	sketch, err := exec.ensureSketch(uint64(groupIndex))
-	if err != nil {
-		return err
-	}
-	values := vector.MustFixedColWithTypeCheck[T](vectors[0])
-	if vectors[0].IsConst() {
-		for range vectors[0].Length() {
-			if err := sketch.Add(values[0]); err != nil {
-				return err
-			}
+	if ap.descending != descending {
+		if ap.made {
+			return moerr.NewInvalidInputNoCtx(
+				"approx_percentile: order direction cannot change after sketch state is initialized")
 		}
-		return nil
+		ap.descending = descending
+		ap.compare = approxPercentileCompare(ap.ascCompare, descending)
 	}
-	for row, value := range values {
-		if vectors[0].IsNull(uint64(row)) {
-			continue
-		}
-		if err := sketch.Add(value); err != nil {
-			return err
-		}
-	}
+	ap.percentile = percentile
 	return nil
 }
 
-func (exec *approxPercentileExecBase[T]) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if vectors[0].IsConstNull() {
+func sketchAt[T quantileValue](s *States, group uint64) (*quantileSketch[T], error) {
+	chunk, row := s.Pos(group - 1)
+	obj, err := s.Object(chunk, row)
+	if err != nil {
+		return nil, err
+	}
+	return obj.(*quantileSketch[T]), nil
+}
+
+func (ap *approxPercentile[T]) step(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	vec := args[0]
+	if vec.IsConstNull() {
 		return nil
 	}
-	values := vector.MustFixedColWithTypeCheck[T](vectors[0])
+	values := vector.MustFixedColNoTypeCheck[T](vec)
+	isConst := vec.IsConst()
+	var sketch *quantileSketch[T]
+	last := uint64(GroupNotMatched)
 	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
 		row := offset + i
-		if vectors[0].IsConst() {
+		if isConst {
 			row = 0
 		}
-		if vectors[0].IsNull(uint64(row)) {
+		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
 			continue
 		}
-		sketch, err := exec.ensureSketch(group - 1)
-		if err != nil {
-			return err
+		if group != last {
+			var err error
+			if sketch, err = sketchAt[T](s, group); err != nil {
+				return err
+			}
+			last = group
 		}
 		if err := sketch.Add(values[row]); err != nil {
 			return err
@@ -1415,237 +1331,134 @@ func (exec *approxPercentileExecBase[T]) BatchFill(offset int, groups []uint64, 
 	return nil
 }
 
-func (exec *approxPercentileExecBase[T]) merge(other *approxPercentileExecBase[T], groupIdx1, groupIdx2 int) error {
-	if !exec.mergeCompatible(other) {
-		return mpool.ErrAllocationAccountMismatch
+// index returns the index of group's first appearance in this preflight,
+// and whether it is new.
+func (ap *approxPercentile[T]) index(group uint64, next int) (int, bool) {
+	if ap.first == nil {
+		ap.first = make(map[uint64]int)
 	}
-	if exec.percentile != nil && other.percentile != nil && exec.percentile.Cmp(other.percentile) != 0 {
-		return moerr.NewInvalidInputNoCtx("approx_percentile: cannot merge different percentile configurations")
+	if i, ok := ap.first[group]; ok {
+		return i, false
 	}
-	x2, y2 := other.getXY(uint64(groupIdx2))
-	if other.state[x2].mobs[y2] == nil {
-		return nil
-	}
-	target, err := exec.ensureSketch(uint64(groupIdx1))
-	if err != nil {
-		return err
-	}
-	return target.Merge(other.state[x2].mobs[y2].(*quantileSketch[T]))
+	ap.first[group] = next
+	return next, true
 }
 
-func (exec *approxPercentileExecBase[T]) mergeCompatible(
-	other *approxPercentileExecBase[T],
-) bool {
-	return exec != nil && other != nil &&
-		exec.aggId == other.aggId &&
-		exec.isDistinct == other.isDistinct &&
-		exec.descending == other.descending &&
-		len(exec.argTypes) == 1 && len(other.argTypes) == 1 &&
-		exec.argTypes[0].Eq(other.argTypes[0]) &&
-		exec.retType.Eq(other.retType)
-}
-
-func (exec *approxPercentileExecBase[T]) batchMerge(other *approxPercentileExecBase[T], offset int, groups []uint64) error {
-	if !exec.mergeCompatible(other) {
-		return mpool.ErrAllocationAccountMismatch
-	}
+// reserveFill grows each sketch for the rows routed to it.
+func (ap *approxPercentile[T]) reserveFill(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	vec := args[0]
+	clear(ap.first)
+	ap.counts = ap.counts[:0]
+	var targets [hashmap.UnitLimit]uint64
 	for i, group := range groups {
-		if group == GroupNotMatched {
+		row := offset + i
+		if vec.IsConst() {
+			row = 0
+		}
+		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
 			continue
 		}
-		if err := exec.merge(other, int(group-1), offset+i); err != nil {
+		index, isNew := ap.index(group, len(ap.counts))
+		if isNew {
+			targets[index] = group
+			ap.counts = append(ap.counts, 0)
+		}
+		ap.counts[index]++
+	}
+	for index, count := range ap.counts {
+		obj, err := s.ReservedObject(targets[index])
+		if err != nil {
+			return err
+		}
+		if err = obj.(*quantileSketch[T]).preflightAdd(count); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (exec *approxPercentileExecBase[T]) Configure(config []byte) error {
-	percentile, descending, err := parsePercentileConfig(config)
-	if err != nil {
-		return err
-	}
-	if exec.descending != descending && exec.hasSketchState() {
-		return moerr.NewInvalidInputNoCtx(
-			"approx_percentile: order direction cannot change after sketch state is initialized")
-	}
-	if exec.descending != descending {
-		exec.descending = descending
-		exec.compare = approxPercentileCompare(exec.ascCompare, descending)
-		compare := exec.compare
-		exec.aggInfo.makeMarshalerUnmarshaler = func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error) {
-			return newQuantileSketch(mp, compare, allocation), nil
+// reserveMerge grows each sketch for the sketches merged into it.
+func (ap *approxPercentile[T]) reserveMerge(dst *States, groups []uint64, src *States, srcOffset int) error {
+	clear(ap.first)
+	ap.plans = ap.plans[:0]
+	var targets [hashmap.UnitLimit]*quantileSketch[T]
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		from := src.PeekObject(src.Pos(uint64(srcOffset + i)))
+		if from == nil || from.(*quantileSketch[T]).count == 0 {
+			continue
+		}
+		index, isNew := ap.index(group, len(ap.plans))
+		if isNew {
+			obj, err := dst.ReservedObject(group)
+			if err != nil {
+				return err
+			}
+			targets[index] = obj.(*quantileSketch[T])
+			ap.plans = append(ap.plans, newQuantileCapacityPlan(targets[index]))
+		}
+		if err := ap.plans[index].merge(from.(*quantileSketch[T])); err != nil {
+			return err
 		}
 	}
-	exec.percentile = percentile
+	for index := range ap.plans {
+		if err := ap.plans[index].reserve(targets[index]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (exec *approxPercentileExecBase[T]) hasSketchState() bool {
-	for _, state := range exec.state {
-		for _, mob := range state.mobs {
-			if mob != nil {
-				return true
-			}
+func (ap *approxPercentile[T]) combine(dst *States, groups []uint64, src *States, srcOffset int) error {
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
 		}
-	}
-	return false
-}
-
-func (exec *approxPercentileExecBase[T]) Size() int64 {
-	var size int64
-	for _, state := range exec.state {
-		size += int64(cap(state.mobs)) * 8
-		for _, mob := range state.mobs {
-			if mob != nil {
-				size += mob.(*quantileSketch[T]).Size()
-			}
+		from := src.PeekObject(src.Pos(uint64(srcOffset + i)))
+		if from == nil {
+			continue
 		}
-	}
-	return size
-}
-
-func (exec *approxPercentileExecBase[T]) Free() {
-	exec.aggExec.Free()
-	exec.state = nil
-}
-
-type approxPercentileNumericExec[T numeric] struct {
-	approxPercentileExecBase[T]
-}
-
-func (exec *approxPercentileNumericExec[T]) PreflightBatchMerge(
-	next AggFuncExec, offset int, groups []uint64,
-) error {
-	other, ok := next.(*approxPercentileNumericExec[T])
-	if !ok {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	return exec.preflightBatchMerge(
-		&other.approxPercentileExecBase, offset, groups)
-}
-
-func (exec *approxPercentileNumericExec[T]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	return exec.batchMerge(&next.(*approxPercentileNumericExec[T]).approxPercentileExecBase, offset, groups)
-}
-
-func (exec *approxPercentileNumericExec[T]) Flush() (_ []*vector.Vector, retErr error) {
-	if exec.percentile == nil {
-		return nil, moerr.NewInternalErrorNoCtx("approx_percentile: percentile configuration is not set")
-	}
-	results := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, result := range results {
-				if result != nil {
-					result.Free(exec.mp)
-				}
-			}
-		}
-	}()
-	for x, state := range exec.state {
-		result, err := exec.allocation.newVector(exec.retType, exec.mp)
+		sketch, err := sketchAt[T](dst, group)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		results[x] = result
-		if err := result.PreExtend(int(state.length), exec.mp); err != nil {
-			return nil, err
-		}
-		if err := result.PreExtendNulls(int(state.length), exec.mp); err != nil {
-			return nil, err
-		}
-		result.SetLength(int(state.length))
-		values := vector.MustFixedColNoTypeCheck[float64](result)
-		for y := 0; y < int(state.length); y++ {
-			if state.mobs[y] == nil || state.mobs[y].(*quantileSketch[T]).count == 0 {
-				result.SetNull(uint64(y))
-				continue
-			}
-			loRank, hiRank, fraction := exec.arithmetic.ranks(
-				state.mobs[y].(*quantileSketch[T]).count, exec.percentile)
-			lo, hi, err := state.mobs[y].(*quantileSketch[T]).QuantileAtRanks(
-				loRank, hiRank)
-			if err != nil {
-				return nil, err
-			}
-			values[y] = interpolateNumericWithScratch(
-				&exec.arithmetic, lo, hi, fraction)
+		if err = sketch.Merge(from.(*quantileSketch[T])); err != nil {
+			return err
 		}
 	}
-	return results, nil
+	return nil
 }
 
-type approxPercentileDecimalExec[T types.Decimal64 | types.Decimal128 | types.Decimal256, R types.Decimal128 | types.Decimal256] struct {
-	approxPercentileExecBase[T]
-	interpolate func(*percentileArithmeticScratch, T, T, percentileFraction, int32) (R, error)
-}
-
-func (exec *approxPercentileDecimalExec[T, R]) PreflightBatchMerge(
-	next AggFuncExec, offset int, groups []uint64,
+// final appends the percentile of each group of chunk with value, NULL for
+// a group without rows.
+func (ap *approxPercentile[T]) final(
+	s *States, chunk int, out *vector.Vector,
+	value func(lo, hi T, fraction percentileFraction) error,
 ) error {
-	other, ok := next.(*approxPercentileDecimalExec[T, R])
-	if !ok {
-		return mpool.ErrAllocationAccountInvalid
+	if ap.percentile == nil {
+		return moerr.NewInternalErrorNoCtx("approx_percentile: percentile configuration is not set")
 	}
-	return exec.preflightBatchMerge(
-		&other.approxPercentileExecBase, offset, groups)
-}
-
-func (exec *approxPercentileDecimalExec[T, R]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	return exec.batchMerge(&next.(*approxPercentileDecimalExec[T, R]).approxPercentileExecBase, offset, groups)
-}
-
-func (exec *approxPercentileDecimalExec[T, R]) Flush() (_ []*vector.Vector, retErr error) {
-	if exec.percentile == nil {
-		return nil, moerr.NewInternalErrorNoCtx("approx_percentile: percentile configuration is not set")
-	}
-	results := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, result := range results {
-				if result != nil {
-					result.Free(exec.mp)
-				}
+	for row := range s.Rows(chunk) {
+		obj := s.PeekObject(chunk, row)
+		if obj == nil || obj.(*quantileSketch[T]).count == 0 {
+			if err := vector.AppendNull(out, out.MPool()); err != nil {
+				return err
 			}
+			continue
 		}
-	}()
-	for x, state := range exec.state {
-		result, err := exec.allocation.newVector(exec.retType, exec.mp)
+		sketch := obj.(*quantileSketch[T])
+		loRank, hiRank, fraction := ap.arithmetic.ranks(sketch.count, ap.percentile)
+		lo, hi, err := sketch.QuantileAtRanks(loRank, hiRank)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		results[x] = result
-		if err := result.PreExtend(int(state.length), exec.mp); err != nil {
-			return nil, err
-		}
-		if err := result.PreExtendNulls(int(state.length), exec.mp); err != nil {
-			return nil, err
-		}
-		result.SetLength(int(state.length))
-		values := vector.MustFixedColNoTypeCheck[R](result)
-		for y := 0; y < int(state.length); y++ {
-			if state.mobs[y] == nil || state.mobs[y].(*quantileSketch[T]).count == 0 {
-				result.SetNull(uint64(y))
-				continue
-			}
-			loRank, hiRank, fraction := exec.arithmetic.ranks(
-				state.mobs[y].(*quantileSketch[T]).count, exec.percentile)
-			lo, hi, err := state.mobs[y].(*quantileSketch[T]).QuantileAtRanks(
-				loRank, hiRank)
-			if err != nil {
-				return nil, err
-			}
-			values[y], err = exec.interpolate(
-				&exec.arithmetic, lo, hi, fraction,
-				exec.retType.Scale-exec.argTypes[0].Scale,
-			)
-			if err != nil {
-				return nil, err
-			}
+		if err = value(lo, hi, fraction); err != nil {
+			return err
 		}
 	}
-	return results, nil
+	return nil
 }
 
 func interpolateDecimal(lo, hi types.Decimal128, frac *big.Rat, scaleDelta int32) (types.Decimal128, error) {
@@ -1656,58 +1469,6 @@ func interpolateDecimal(lo, hi types.Decimal128, frac *big.Rat, scaleDelta int32
 			numerator: frac.Num(), denominator: frac.Denom(),
 		},
 		scaleDelta)
-}
-
-func newApproxPercentileExec(mp *mpool.MPool, info singleAggInfo) (AggFuncExec, error) {
-	if info.distinct {
-		return nil, moerr.NewNotSupportedNoCtx("approx_percentile in distinct mode")
-	}
-	switch info.argType.Oid {
-	case types.T_bit:
-		return &approxPercentileNumericExec[uint64]{newApproxPercentileExecBase[uint64](mp, info, orderedCompare[uint64])}, nil
-	case types.T_int8:
-		return &approxPercentileNumericExec[int8]{newApproxPercentileExecBase[int8](mp, info, orderedCompare[int8])}, nil
-	case types.T_int16:
-		return &approxPercentileNumericExec[int16]{newApproxPercentileExecBase[int16](mp, info, orderedCompare[int16])}, nil
-	case types.T_int32:
-		return &approxPercentileNumericExec[int32]{newApproxPercentileExecBase[int32](mp, info, orderedCompare[int32])}, nil
-	case types.T_int64:
-		return &approxPercentileNumericExec[int64]{newApproxPercentileExecBase[int64](mp, info, orderedCompare[int64])}, nil
-	case types.T_uint8:
-		return &approxPercentileNumericExec[uint8]{newApproxPercentileExecBase[uint8](mp, info, orderedCompare[uint8])}, nil
-	case types.T_uint16:
-		return &approxPercentileNumericExec[uint16]{newApproxPercentileExecBase[uint16](mp, info, orderedCompare[uint16])}, nil
-	case types.T_uint32:
-		return &approxPercentileNumericExec[uint32]{newApproxPercentileExecBase[uint32](mp, info, orderedCompare[uint32])}, nil
-	case types.T_uint64:
-		return &approxPercentileNumericExec[uint64]{newApproxPercentileExecBase[uint64](mp, info, orderedCompare[uint64])}, nil
-	case types.T_float32:
-		return &approxPercentileNumericExec[float32]{newApproxPercentileExecBase[float32](mp, info, orderedCompare[float32])}, nil
-	case types.T_float64:
-		return &approxPercentileNumericExec[float64]{newApproxPercentileExecBase[float64](mp, info, orderedCompare[float64])}, nil
-	case types.T_decimal64:
-		compare := func(a, b types.Decimal64) int { return a.Compare(b) }
-		return &approxPercentileDecimalExec[types.Decimal64, types.Decimal128]{
-			newApproxPercentileExecBase[types.Decimal64](mp, info, compare),
-			func(s *percentileArithmeticScratch, lo, hi types.Decimal64, f percentileFraction, scale int32) (types.Decimal128, error) {
-				return s.interpolateDecimal(FromD64ToD128(lo), FromD64ToD128(hi), f, scale)
-			},
-		}, nil
-	case types.T_decimal128:
-		compare := func(a, b types.Decimal128) int { return a.Compare(b) }
-		return &approxPercentileDecimalExec[types.Decimal128, types.Decimal128]{
-			newApproxPercentileExecBase[types.Decimal128](mp, info, compare),
-			(*percentileArithmeticScratch).interpolateDecimal,
-		}, nil
-	case types.T_decimal256:
-		compare := func(a, b types.Decimal256) int { return a.Compare(b) }
-		return &approxPercentileDecimalExec[types.Decimal256, types.Decimal256]{
-			newApproxPercentileExecBase[types.Decimal256](mp, info, compare),
-			(*percentileArithmeticScratch).interpolateDecimal256,
-		}, nil
-	default:
-		return nil, moerr.NewInternalErrorNoCtx("unsupported type for approx_percentile()")
-	}
 }
 
 func interpolateFloat64(lo, hi, fraction float64) float64 {
