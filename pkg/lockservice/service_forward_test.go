@@ -56,6 +56,15 @@ func TestForwardLock(t *testing.T) {
 			require.NotNil(t, txn)
 			require.Equal(t, l1.serviceID, txn.remoteService)
 			require.True(t, l2.activeTxnHolder.hasRemoteLockBind(l1.serviceID, l2.tableGroups.get(0, tableID).getBind(), time.Second))
+
+			// An exact re-entry must carry a grant from the actual owner even
+			// when the transaction already holds this row.
+			opts := newTestRowExclusiveOptions().WithExactRows()
+			opts.ForwardTo = "s2"
+			result, err := l1.Lock(ctx, tableID, [][]byte{row1}, txn1, opts)
+			require.NoError(t, err)
+			require.True(t, result.ExactRowsLocked)
+			require.False(t, result.NewLockAdd)
 		},
 	)
 }

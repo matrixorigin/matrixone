@@ -344,6 +344,8 @@ func performLock(
 		if len(group) > 1 {
 			hasNewVersionInRangeFunc = lockOp.hasNewVersionInRangeForTargets(group)
 		}
+		opts := DefaultLockOptions(lockOp.ctr.parker)
+		opts.requireExactRows = target.requireExactRows
 		locked, defChanged, refreshTS, err := doLock(
 			proc.Ctx,
 			lockOp.engine,
@@ -355,7 +357,7 @@ func performLock(
 			target.primaryColumnIndexInBatch,
 			target.primaryColumnType,
 			target.partitionColumnIndexInBatch,
-			DefaultLockOptions(lockOp.ctr.parker).
+			opts.
 				WithLockMode(target.mode).
 				WithFetchLockRowsFunc(fetchRows).
 				WithMaxBytesPerLock(int(proc.GetLockService().GetConfig().MaxLockRowCount)).
@@ -522,7 +524,7 @@ func LockTableForSnapshotRefreshWithContext(
 	return lockTableWithModeAndContext(ctx, eng, proc, tableID, pkType, mode, changeDef, false)
 }
 
-// LockRow lock rows in table, rows will be locked, and wait current txn closed.
+// LockRows locks rows for the lifetime of the current transaction. Exact row locks are sent in batches within the configured request limit.
 func LockRows(
 	eng engine.Engine,
 	proc *process.Process,
@@ -535,13 +537,46 @@ func LockRows(
 	sharding lock.Sharding,
 	group uint32,
 ) error {
+	return lockRowsWithContext(proc.Ctx, eng, proc, rel, tableID, bat, idx, pkType,
+		lockMode, sharding, group, false, true)
+}
+
+// LockCatalogRowsWithContext acquires exact row locks in the default SQL lock
+// group. The caller validates catalog state under the locks it acquires.
+func LockCatalogRowsWithContext(
+	ctx context.Context,
+	eng engine.Engine,
+	proc *process.Process,
+	rel engine.Relation,
+	bat *batch.Batch,
+	pkType types.Type,
+	mode lock.LockMode,
+) error {
+	return lockRowsWithContext(ctx, eng, proc, rel, rel.GetTableID(ctx), bat, 0, pkType,
+		mode, lock.Sharding_None, 0, true, false)
+}
+
+func lockRowsWithContext(
+	ctx context.Context,
+	eng engine.Engine,
+	proc *process.Process,
+	rel engine.Relation,
+	tableID uint64,
+	bat *batch.Batch,
+	idx int32,
+	pkType types.Type,
+	lockMode lock.LockMode,
+	sharding lock.Sharding,
+	group uint32,
+	exactRows, retryOnRefresh bool,
+) error {
 	txnOp := proc.GetTxnOperator()
 	if !txnOp.Txn().IsPessimistic() {
 		return nil
 	}
 
 	if faultInjected, _ := objectio.LogCNNeedRetryErrorInjected(
-		rel.GetTableDef(proc.Ctx).DbName, rel.GetTableName(),
+		rel.GetTableDef(ctx).DbName, rel.GetTableName(),
 	); faultInjected {
 		return retryWithDefChangedError
 	}
@@ -549,7 +584,7 @@ func LockRows(
 	parker := types.NewPacker()
 	defer parker.Close()
 
-	stats := statistic.StatsInfoFromContext(proc.Ctx)
+	stats := statistic.StatsInfoFromContext(ctx)
 	analyzer := process.NewTempAnalyzer()
 	defer func() {
 		waitLockTime := analyzer.GetOpStats().GetMetricByKey(process.OpWaitLockTime)
@@ -570,8 +605,9 @@ func LockRows(
 		WithLockMode(lockMode).
 		WithLockGroup(group).
 		WithFetchLockRowsFunc(GetFetchRowsFunc(pkType))
+	opts.requireExactRows = exactRows
 	_, defChanged, refreshTS, err := doLock(
-		proc.Ctx,
+		ctx,
 		eng,
 		analyzer,
 		rel,
@@ -587,12 +623,70 @@ func LockRows(
 	}
 	// If the returned timestamp is not empty, we should return a retry error,
 	if !refreshTS.IsEmpty() {
-		if !defChanged {
+		if defChanged {
+			return retryWithDefChangedError
+		}
+		if retryOnRefresh {
 			return retryError
 		}
-		return retryWithDefChangedError
 	}
 	return nil
+}
+
+// doLockExactRowBatches keeps the input batch's lock budget and accumulates
+// the refresh required by all key windows. The transaction owns the acquired
+// locks, including when a later batch requires a retry or fails.
+func doLockExactRowBatches(
+	ctx context.Context,
+	eng engine.Engine,
+	analyzer process.Analyzer,
+	rel engine.Relation,
+	tableID uint64,
+	proc *process.Process,
+	bat *batch.Batch,
+	idx int32,
+	pkType types.Type,
+	partitionIdx int32,
+	opts LockOptions,
+) (bool, bool, timestamp.Timestamp, error) {
+	opts.lockWaitDeadline = lockRequestDeadline(proc, proc.GetTxnOperator())
+	lockWindow := func(start, end int) (bool, bool, timestamp.Timestamp, error) {
+		keys := batch.NewWithSize(len(bat.Vecs))
+		defer keys.Clean(proc.Mp())
+		// The version check uses the primary key and its partition column.
+		for _, col := range [2]int32{idx, partitionIdx} {
+			if col < 0 || keys.GetVector(col) != nil || bat.GetVector(col) == nil {
+				continue
+			}
+			window, err := bat.GetVector(col).Window(start, end)
+			if err != nil {
+				return false, false, timestamp.Timestamp{}, err
+			}
+			keys.SetVector(col, window)
+		}
+		keys.SetRowCount(end - start)
+		windowOpts := opts
+		if opts.filter != nil {
+			windowOpts.filter = func(row int, cols []int32) bool { return opts.filter(start+row, cols) }
+		}
+		return doLock(ctx, eng, analyzer, rel, tableID, proc, keys, idx, pkType, partitionIdx, windowOpts)
+	}
+
+	var locked, defChanged bool
+	var refreshTS timestamp.Timestamp
+	n := bat.GetVector(idx).Length()
+	for start := 0; start < n; start += opts.maxCountPerLock {
+		partLocked, partChanged, ts, err := lockWindow(start, min(start+opts.maxCountPerLock, n))
+		if err != nil {
+			return false, false, timestamp.Timestamp{}, err
+		}
+		locked = locked || partLocked
+		defChanged = defChanged || partChanged
+		if refreshTS.Less(ts) {
+			refreshTS = ts
+		}
+	}
+	return locked, defChanged, refreshTS, nil
 }
 
 // doLock locks a set of data so that no other transaction can modify it.
@@ -618,6 +712,15 @@ func doLock(
 
 	if !txnOp.Txn().IsPessimistic() {
 		return false, false, timestamp.Timestamp{}, nil
+	}
+
+	if opts.maxCountPerLock == 0 {
+		opts.maxCountPerLock = int(lockService.GetConfig().MaxLockRowCount)
+	}
+	if opts.requireExactRows && !opts.lockTable && bat != nil && opts.maxCountPerLock > 0 {
+		if keys := bat.GetVector(idx); keys != nil && keys.Length() > opts.maxCountPerLock {
+			return doLockExactRowBatches(ctx, eng, analyzer, rel, tableID, proc, bat, idx, pkType, partitionIdx, opts)
+		}
 	}
 
 	if runtime.InTesting(proc.GetService()) {
@@ -660,9 +763,6 @@ func doLock(
 		}
 	}
 
-	if opts.maxCountPerLock == 0 {
-		opts.maxCountPerLock = int(lockService.GetConfig().MaxLockRowCount)
-	}
 	fetchFunc := opts.fetchFunc
 	if fetchFunc == nil {
 		fetchFunc = GetFetchRowsFunc(pkType)
@@ -680,6 +780,12 @@ func doLock(
 		return false, false, timestamp.Timestamp{}, nil
 	}
 
+	// An internal catalog statement with a bounded key set must never acquire
+	// a covering range, even if an unexpected plan asks for a table lock.
+	if g != lock.Granularity_Row && opts.requireExactRows {
+		return false, false, timestamp.Timestamp{}, moerr.NewLockNeedUpgradeNoCtx()
+	}
+
 	if g == lock.Granularity_Row && len(rows) > 1 {
 		rows = dedupLockRows(rows)
 	}
@@ -694,6 +800,9 @@ func doLock(
 		Group:           opts.group,
 		SnapShotTs:      txnOp.CreateTS(),
 	}
+	if opts.requireExactRows {
+		options = options.WithExactRows()
+	}
 	if txn.Mirror {
 		options.ForwardTo = txn.LockService
 		if options.ForwardTo == "" {
@@ -706,13 +815,14 @@ func doLock(
 		}
 	}
 
-	// Attach the current statement/session lock_wait_timeout to the lock options.
-	if d := lockWaitTimeout(proc, txnOp); d > 0 {
-		options.LockWaitDeadline = time.Now().Add(d).UnixNano()
-		options, err = refreshLockWaitOptions(options)
-		if err != nil {
-			return false, false, timestamp.Timestamp{}, err
-		}
+	// An exact locking read can issue several requests under one deadline.
+	options.LockWaitDeadline = opts.lockWaitDeadline
+	if options.LockWaitDeadline == 0 {
+		options.LockWaitDeadline = lockRequestDeadline(proc, txnOp)
+	}
+	options, err = refreshLockWaitOptions(options)
+	if err != nil {
+		return false, false, timestamp.Timestamp{}, err
 	}
 
 	start := time.Now()
@@ -997,6 +1107,13 @@ func lockWaitTimeout(proc *process.Process, txnOp client.TxnOperator) time.Durat
 	return txnTimeout
 }
 
+func lockRequestDeadline(proc *process.Process, txnOp client.TxnOperator) int64 {
+	if wait := lockWaitTimeout(proc, txnOp); wait > 0 {
+		return time.Now().Add(wait).UnixNano()
+	}
+	return 0
+}
+
 func refreshLockWaitOptions(options lock.LockOptions) (lock.LockOptions, error) {
 	if options.LockWaitDeadline <= 0 {
 		return options, nil
@@ -1072,7 +1189,7 @@ func LockWithMayUpgrade(
 		return lock.Result{}, err
 	}
 	result, err := lockService.Lock(ctx, tableID, rows, txnID, options)
-	if !moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
+	if !moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) || opts.requireExactRows {
 		return result, err
 	}
 
@@ -1384,6 +1501,7 @@ func (lockOp *LockOp) CopyToPipelineTarget() []*pipeline.LockTarget {
 			Mode:                 target.mode,
 			LockRows:             plan.DeepCopyExpr(target.lockRows),
 			LockTableAtTheEnd:    target.lockTableAtTheEnd,
+			RequireExactRows:     target.requireExactRows,
 			ObjRef:               plan.DeepCopyObjectRef(target.objRef),
 			PartitionColIdxInBat: target.partitionColumnIndexInBatch,
 		}
@@ -1414,6 +1532,7 @@ func (lockOp *LockOp) CopyTargetsFrom(src *LockOp) {
 			mode:                         t.mode,
 			lockRows:                     plan.DeepCopyExpr(t.lockRows),
 			lockTableAtTheEnd:            t.lockTableAtTheEnd,
+			requireExactRows:             t.requireExactRows,
 		}
 	}
 }
@@ -1438,6 +1557,15 @@ func (lockOp *LockOp) AddLockTarget(
 		refreshTimestampIndexInBatch,
 		lockRows,
 		lockTableAtTheEnd)
+}
+
+// RequireExactRows confines locks for this target to individual keys.
+func (lockOp *LockOp) RequireExactRows(tableID uint64) {
+	for i := range lockOp.targets {
+		if lockOp.targets[i].tableID == tableID {
+			lockOp.targets[i].requireExactRows = true
+		}
+	}
 }
 
 // AddLockTargetWithMode add lock target with lock mode
@@ -1721,6 +1849,9 @@ func lockTalbeIfLockCountIsZero(
 		} else {
 			if !target.lockTableAtTheEnd {
 				continue
+			}
+			if target.requireExactRows {
+				return moerr.NewLockNeedUpgradeNoCtx()
 			}
 			err := LockTableWithMode(
 				lockOp.engine, proc, target.tableID, target.primaryColumnType, target.mode, false)

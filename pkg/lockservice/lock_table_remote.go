@@ -184,7 +184,14 @@ func (l *remoteLockTable) lock(
 			return
 		}
 
-		err = txn.lockAdded(l.bind.Group, l.bind, rows, l.logger)
+		if err = checkExactRowGrant(ctx, opts.ExactRows, &resp.Lock.Result); err != nil {
+			// The owner may have taken a weaker lock. Retain its binding so
+			// rollback still sends an unlock, just as for a lost response.
+			_ = txn.recordRemoteLocks(l.bind, rows, l.logger, false, true)
+			cb(pb.Result{}, err)
+			return
+		}
+		err = txn.recordRemoteLocks(l.bind, rows, l.logger, true, opts.ExactRows)
 		logRemoteLockAdded(l.logger, txn, rows, opts, l.bind)
 		cb(resp.Lock.Result, err)
 		return
@@ -193,7 +200,7 @@ func (l *remoteLockTable) lock(
 	// The request may have reached the remote owner and acquired locks even if
 	// the response was lost or the client-side context timed out. Keep local
 	// bookkeeping so normal transaction close can send the remote unlock.
-	_ = txn.lockAddedForCleanup(l.bind.Group, l.bind, rows, l.logger)
+	_ = txn.recordRemoteLocks(l.bind, rows, l.logger, false, opts.ExactRows)
 	logRemoteLockFailed(l.logger, txn, rows, opts, l.bind, err)
 	if moerr.IsMoErrCode(err, moerr.ErrRemoteLockWaitTimeout) {
 		cb(pb.Result{}, err)
