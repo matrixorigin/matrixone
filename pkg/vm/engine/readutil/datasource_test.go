@@ -16,7 +16,6 @@ package readutil
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"math/rand"
 	"slices"
@@ -388,88 +387,55 @@ func TestFastApplyDeletesByRowIds2(t *testing.T) {
 }
 
 func TestFastApplyDeletesByRowIdsRandom(t *testing.T) {
-	// obj, bid, offset
-	rootRowId := types.RandomRowid()
-
-	const canLen = 1000
-	var row types.Rowid
-	var off int
-
-	rowIds := make([]types.Rowid, 0, canLen)
-	for i := 0; i < canLen; i++ {
-		obj := rand.Intn(5) + 1
-		blk := rand.Intn(5) + 1
-
-		copy(row[:], rootRowId[:])
-		row.SetObjOffset(uint16(obj))
-		row.SetBlkOffset(uint16(blk))
-		row.SetRowOffset(uint32(off))
-
-		off++
-
-		rowIds = append(rowIds, row)
+	const count = 1000
+	root := types.RandomRowid()
+	rows := make([]types.Rowid, count)
+	for i := range rows {
+		rows[i] = root
+		rows[i].SetObjOffset(uint16(rand.Intn(5) + 1))
+		rows[i].SetBlkOffset(uint16(rand.Intn(5) + 1))
+		rows[i].SetRowOffset(uint32(i))
 	}
+	slices.SortFunc(rows, func(a, b types.Rowid) int { return a.Compare(&b) })
 
-	slices.SortFunc(rowIds, func(a, b types.Rowid) int { return a.Compare(&b) })
-	rowIds = slices.CompactFunc(rowIds, func(a types.Rowid, b types.Rowid) bool { return a.EQ(&b) })
+	for range 20 {
+		n := rand.Intn(count/2) + 10
+		m := rand.Intn(count/2) + 10
+		for i := range 100 {
+			start := rand.Intn(len(rows) - m + 1)
+			deletes := rows[start : start+m]
+			block := deletes[rand.Intn(m)].CloneBlockID()
 
-	foo := func(leftRowsLen, deletedRowIdsLen int) {
-		require.LessOrEqual(t, deletedRowIdsLen, len(rowIds))
-
-		for i := 0; i < canLen/10; i++ {
-			l := rand.Intn(len(rowIds) - deletedRowIdsLen)
-			deletedRowIds := rowIds[l : l+deletedRowIdsLen]
-
-			checkBid := deletedRowIds[rand.Intn(len(deletedRowIds))].CloneBlockID()
-
-			leftRows := make([]int64, 0, leftRowsLen)
-			for j := 0; j < deletedRowIdsLen; j++ {
-				leftRows = append(leftRows, int64(deletedRowIds[j].GetRowOffset()))
+			// Use full row IDs so offsets belonging to another block survive.
+			deleted := make(map[types.Rowid]struct{}, m)
+			offsets := make([]int64, 0, max(n, m))
+			for _, row := range deletes {
+				deleted[row] = struct{}{}
+				offsets = append(offsets, int64(row.GetRowOffset()))
 			}
-
-			slices.Sort(leftRows)
-
-			if len(leftRows) >= leftRowsLen {
-				leftRows = leftRows[:leftRowsLen]
-			} else {
-				s := leftRows[len(leftRows)-1]
-				for j := leftRowsLen - len(leftRows); j >= 0; j-- {
-					leftRows = append(leftRows, s+1)
-					s++
+			slices.Sort(offsets)
+			for len(offsets) < n {
+				offsets = append(offsets, offsets[len(offsets)-1]+1)
+			}
+			offsets = offsets[:n]
+			want := make([]int64, 0, n)
+			for _, off := range offsets {
+				if _, found := deleted[types.NewRowid(&block, uint32(off))]; !found {
+					want = append(want, off)
 				}
 			}
 
-			old := make([]int64, len(leftRows))
-			copy(old, leftRows)
-
-			sorted := slices.IsSortedFunc(deletedRowIds, func(a, b types.Rowid) int { return a.Compare(&b) })
-			require.True(t, sorted)
-
-			FastApplyDeletesByRowIds(&checkBid, &leftRows, nil, deletedRowIds, i%2 == 0)
-
-			for j := range leftRows {
-				x := types.NewRowid(&checkBid, uint32(leftRows[j]))
-				idx := slices.IndexFunc(deletedRowIds, func(a types.Rowid) bool { return x.EQ(&a) })
-				if idx != -1 {
-					fmt.Println(x.String())
-					fmt.Println(len(leftRows), leftRows)
-					fmt.Println(len(old), old)
-					fmt.Println()
-
-					for k := range deletedRowIds {
-						fmt.Println(k, deletedRowIds[k])
-					}
-				}
-				require.Equal(t, -1, idx)
+			// Exercise the merge and lookup paths against the same oracle.
+			got := slices.Clone(offsets)
+			FastApplyDeletesByRowIds(&block, &got, nil, deletes, true)
+			require.Equal(t, want, got, "sorted deletes, block %v, rows=%d, deletes=%d", block, n, m)
+			if i%2 == 0 {
+				deletes = slices.Clone(deletes)
+				rand.Shuffle(m, func(a, b int) { deletes[a], deletes[b] = deletes[b], deletes[a] })
 			}
+			FastApplyDeletesByRowIds(&block, &offsets, nil, deletes, false)
+			require.Equal(t, want, offsets, "lookup deletes, block %v, rows=%d, deletes=%d", block, n, m)
 		}
-	}
-
-	for i := 0; i < 20; i++ {
-		x := rand.Intn(canLen/2) + 10
-		y := rand.Intn(canLen/2) + 10
-
-		foo(x, y)
 	}
 }
 
@@ -509,7 +475,7 @@ func TestFastApplyDeletesByRowOffsets(t *testing.T) {
 
 			for j := range leftRows {
 				_, ok := mm[leftRows[j]]
-				require.False(t, ok, fmt.Sprintf("\nhit: %v\noffsets: %v\nleftRows: %v;", leftRows[j], offsets, leftRows))
+				require.Falsef(t, ok, "hit: %v, offsets: %v, leftRows: %v", leftRows[j], offsets, leftRows)
 			}
 		}
 	}
