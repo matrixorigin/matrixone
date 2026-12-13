@@ -55,4 +55,17 @@ PREPARE regexp_extrema_34408_stmt FROM 'SELECT REGEXP_LIKE(?,LEAST(CAST(b AS BIN
 SET @regexp_extrema_34408_pattern = 'a';
 EXECUTE regexp_extrema_34408_stmt USING @regexp_extrema_34408_pattern;
 DEALLOCATE PREPARE regexp_extrema_34408_stmt;
+
+-- Bounded TEXT also keeps its large-object declaration in a binary extremum.
+CREATE TABLE regexp_extrema_text_input (s TINYTEXT, v VARCHAR(3));
+INSERT INTO regexp_extrema_text_input VALUES ('a','a');
+SELECT REGEXP_LIKE(GREATEST(s,CAST(s AS BINARY(1))),'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE(LEAST(CAST(s AS BINARY(1)),s),'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE('a',GREATEST(CAST(s AS BINARY(1)),v,s)) AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE(LEAST(s,CAST('a' AS CHAR(1)),CAST(s AS BINARY(1))),_binary'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE(SUBSTRING(GREATEST(s,CAST(s AS BINARY(1))),1,1),_binary'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE(SUBSTRING(LEAST(CAST(s AS BINARY(1)),s),256),_binary'a') AS v FROM regexp_extrema_text_input;
+PREPARE regexp_extrema_34408_text_stmt FROM 'SELECT REGEXP_LIKE(?,LEAST(s,CAST(s AS BINARY(1)),v)) AS v FROM regexp_extrema_text_input';
+EXECUTE regexp_extrema_34408_text_stmt USING @regexp_extrema_34408_pattern;
+DEALLOCATE PREPARE regexp_extrema_34408_text_stmt;
 DROP DATABASE regexp_extrema_34408;

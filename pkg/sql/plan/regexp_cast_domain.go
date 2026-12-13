@@ -315,9 +315,9 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 	return typ
 }
 
-// An extremum's declaration includes every argument. Retain a known width
-// for a downstream slice and preserve the BLOB family in a binary domain,
-// even when a mixed string extremum resolves to a VARCHAR execution type.
+// An extremum's declaration includes every argument. Keep TEXT and BLOB
+// operands in the BLOB family when the result domain is binary, retaining
+// their known byte bounds for downstream slices.
 func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) types.Type {
 	binary := types.StaticStringDomain(typ) == types.StringDomainBinary
 	fixedBinary := typ.Oid == types.T_binary
@@ -333,7 +333,7 @@ func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) t
 		var bound uint64
 		if binary {
 			fixedBinary = fixedBinary && parameter.Oid == types.T_binary
-			blob = blob || parameter.Oid == types.T_blob
+			blob = blob || parameter.Oid == types.T_blob || parameter.Oid == types.T_text
 			bound, known = function.StringResultByteBound(parameter)
 		} else {
 			bound, known = regexpDeclaredCharacterBound(parameter)
