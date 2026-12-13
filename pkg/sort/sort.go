@@ -328,47 +328,17 @@ func sortByVector(desc, nullsLast, hasNull bool, os []int64, vec *vector.Vector,
 			genericSort(col, os, varlenaGreater)
 		}
 	case types.T_array_float32:
-		col := vector.MustArrayCol[float32](vec)
-		if !desc {
-			genericSort(col, os, arrayLess[float32])
-		} else {
-			genericSort(col, os, arrayGreater[float32])
-		}
+		genericSort(vector.MustArrayCol[float32](vec), os, arrayLess[float32](desc, sqlOrder))
 	case types.T_array_float64:
-		col := vector.MustArrayCol[float64](vec)
-		if !desc {
-			genericSort(col, os, arrayLess[float64])
-		} else {
-			genericSort(col, os, arrayGreater[float64])
-		}
+		genericSort(vector.MustArrayCol[float64](vec), os, arrayLess[float64](desc, sqlOrder))
 	case types.T_array_bf16:
-		col := vector.MustArrayCol[types.BF16](vec)
-		if !desc {
-			genericSort(col, os, arrayElementLess[types.BF16])
-		} else {
-			genericSort(col, os, arrayElementGreater[types.BF16])
-		}
+		genericSort(vector.MustArrayCol[types.BF16](vec), os, arrayLess[types.BF16](desc, sqlOrder))
 	case types.T_array_float16:
-		col := vector.MustArrayCol[types.Float16](vec)
-		if !desc {
-			genericSort(col, os, arrayElementLess[types.Float16])
-		} else {
-			genericSort(col, os, arrayElementGreater[types.Float16])
-		}
+		genericSort(vector.MustArrayCol[types.Float16](vec), os, arrayLess[types.Float16](desc, sqlOrder))
 	case types.T_array_int8:
-		col := vector.MustArrayCol[int8](vec)
-		if !desc {
-			genericSort(col, os, arrayElementLess[int8])
-		} else {
-			genericSort(col, os, arrayElementGreater[int8])
-		}
+		genericSort(vector.MustArrayCol[int8](vec), os, arrayLess[int8](desc, false))
 	case types.T_array_uint8:
-		col := vector.MustArrayCol[uint8](vec)
-		if !desc {
-			genericSort(col, os, arrayElementLess[uint8])
-		} else {
-			genericSort(col, os, arrayElementGreater[uint8])
-		}
+		genericSort(vector.MustArrayCol[uint8](vec), os, arrayLess[uint8](desc, false))
 	case types.T_TS:
 		col := vector.MustFixedColNoTypeCheck[types.TS](vec)
 		if !desc {
@@ -551,26 +521,25 @@ func uuidLess(data []types.Uuid, i, j int64) bool {
 	return data[i].Compare(data[j]) < 0
 }
 
-func arrayLess[T types.RealNumbers](data [][]T, i, j int64) bool {
-	return types.ArrayCompare[T](data[i], data[j]) < 0
-}
-
 func uuidGreater(data []types.Uuid, i, j int64) bool {
 	return data[i].Compare(data[j]) > 0
 }
 
-func arrayGreater[T types.RealNumbers](data [][]T, i, j int64) bool {
-	return types.ArrayCompare[T](data[i], data[j]) > 0
-}
-
-// Narrow vector element types (bf16/f16/int8) order through the float32 bridge
-// so bf16/f16 sign bits do not corrupt the ordering.
-func arrayElementLess[T types.ArrayElement](data [][]T, i, j int64) bool {
-	return types.ArrayElementCompare[T](data[i], data[j]) < 0
-}
-
-func arrayElementGreater[T types.ArrayElement](data [][]T, i, j int64) bool {
-	return types.ArrayElementCompare[T](data[i], data[j]) > 0
+// Select the relation once per sort. Integer vectors have no NaN or signed zero.
+func arrayLess[T types.ArrayElement](desc, sqlOrder bool) func([][]T, int64, int64) bool {
+	if sqlOrder {
+		return func(data [][]T, i, j int64) bool {
+			return types.ArrayOrderCompare(data[i], data[j], desc) < 0
+		}
+	}
+	if desc {
+		return func(data [][]T, i, j int64) bool {
+			return types.ArrayElementCompare(data[i], data[j]) > 0
+		}
+	}
+	return func(data [][]T, i, j int64) bool {
+		return types.ArrayElementCompare(data[i], data[j]) < 0
+	}
 }
 
 func genericLess[T types.OrderedT](data []T, i, j int64) bool {

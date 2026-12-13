@@ -295,3 +295,27 @@ func TestPartitionAccumulatesDiffs(t *testing.T) {
 		require.Equal(t, []int64{0, 1, 2}, ps)
 	})
 }
+
+func TestPartitionForOrderArraySignedZero(t *testing.T) {
+	checkArrayOrderPeers(t, types.T_array_float32, float32(math.Copysign(0, -1)))
+	checkArrayOrderPeers(t, types.T_array_float64, math.Copysign(0, -1))
+	checkArrayOrderPeers(t, types.T_array_bf16, types.BF16(0x8000))
+	checkArrayOrderPeers(t, types.T_array_float16, types.Float16(0x8000))
+}
+
+func checkArrayOrderPeers[T types.ArrayElement](t *testing.T, oid types.T, negativeZero T) {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(types.New(oid, 2, 0))
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendArrayList(vec, [][]T{
+		{0, negativeZero}, {0, 0}, {0, 0}, {0, 1}, nil, nil,
+	}, []bool{false, false, false, false, true, true}, mp))
+	sels := []int64{1, 0, 2, 3, 4, 5}
+	require.Equal(t, []int64{0, 1, 2, 3, 4}, Partition(sels, make([]bool, len(sels)), nil, vec))
+	diffs := make([]bool, len(sels))
+	diffs[2] = true // An earlier sort key already separated these rows.
+	require.Equal(t, []int64{0, 2, 3, 4}, PartitionForOrder(sels, diffs, nil, vec), oid)
+	vec.GetNulls().Reset()
+	require.Equal(t, []int64{0, 3}, PartitionForOrder(sels[:4], make([]bool, 4), nil, vec), oid)
+}
