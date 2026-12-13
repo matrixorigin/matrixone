@@ -980,6 +980,97 @@ func TestDiskCacheAsyncSetFileFinalizeErrorIsFailOpenAndObservable(t *testing.T)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+// Close stops new foreground fills and drains a fill admitted before the seal.
+func TestDiskCacheCloseDrainsForeground(t *testing.T) {
+	// The process-wide allocator must not be initialized inside a bubble.
+	_ = DefaultCacheDataAllocator()
+	synctest.Test(t, func(t *testing.T) {
+		cache := newLifecycleTestDiskCache(t)
+		update := func(key string) error {
+			return cache.Update(t.Context(), &IOVector{
+				FilePath: key,
+				Entries:  []IOEntry{{Size: 3, Data: []byte("old")}},
+			}, false)
+		}
+		started, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		var syncs atomic.Int32
+		cache.fileSync = func(*os.File) error {
+			if syncs.Add(1) == 1 {
+				close(started)
+				<-resume
+			}
+			return nil
+		}
+		writer := make(chan error, 1)
+		go func() {
+			writer <- update("admitted")
+		}()
+		<-started
+
+		expired, expire := context.WithCancel(context.Background())
+		expire()
+		cache.Close(expired)
+		lateUpdateErr := update("late")
+		opened := false
+		lateSetErr := cache.SetFile(context.Background(), "late-file", func(context.Context) (io.ReadCloser, error) {
+			opened = true
+			return io.NopCloser(strings.NewReader("old")), nil
+		})
+		closed := make(chan struct{})
+		go func() {
+			cache.Close(context.Background())
+			close(closed)
+		}()
+		synctest.Wait()
+		returned := false
+		select {
+		case <-closed:
+			returned = true
+		default:
+		}
+		release()
+		require.NoError(t, <-writer)
+		<-closed
+
+		require.NoError(t, lateUpdateErr)
+		require.NoError(t, lateSetErr)
+		require.False(t, returned, "Close returned before the admitted Update released its temporary file")
+		require.False(t, opened, "SetFile opened its source after Close started")
+		require.EqualValues(t, 1, syncs.Load(), "a late foreground fill reached file sync")
+
+		second, err := NewDiskCache(context.Background(), cache.path, fscache.ConstCapacity(1<<20), nil, false, nil, "")
+		require.NoError(t, err)
+		t.Cleanup(func() { second.Close(context.Background()) })
+		for _, key := range []string{"late", "late-file"} {
+			v := &IOVector{FilePath: key, Entries: []IOEntry{{Size: 3}}}
+			err := second.Read(context.Background(), v)
+			hit := v.Entries[0].WasFromCache()
+			v.Release()
+			require.NoError(t, err)
+			require.False(t, hit, "%s survived directory handoff", key)
+		}
+	})
+}
+
+func TestDiskCacheForegroundCallbackMayClose(t *testing.T) {
+	cache := newLifecycleTestDiskCache(t)
+	closeCtx, cancel := context.WithTimeout(t.Context(), diskCacheLifecycleTestTimeout)
+	defer cancel()
+	called := false
+	ctx := OnDiskCacheWritten(t.Context(), func(string, IOEntry) {
+		cache.Close(closeCtx)
+		called = true
+	})
+	require.NoError(t, cache.Update(ctx, &IOVector{
+		FilePath: "key",
+		Entries:  []IOEntry{{Size: 3, Data: []byte("old")}},
+	}, false))
+	require.True(t, called)
+	require.NoError(t, closeCtx.Err(), "callback waited for its own Update")
+}
+
 func TestDiskCacheCloseDrainsQueuedFileFinalize(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
 	syncStarted, unblock := installBlockedDiskCacheFileSync(cache)
@@ -1124,6 +1215,13 @@ func TestDiskCacheCloseOwnsAsyncLoaderGeneration(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { newCache.Close(context.Background()) })
 	require.True(t, newCache.cache.Contains(diskPath))
+
+	// Late calls on the retired cache must leave the replacement file alone.
+	require.ErrorIs(t, oldCache.DeletePaths(t.Context(), []string{"foo"}), os.ErrClosed)
+	target := make(chan int64, 1)
+	oldCache.Evict(t.Context(), target)
+	require.Len(t, target, 1)
+	require.Zero(t, <-target)
 	data, err := os.ReadFile(diskPath)
 	require.NoError(t, err)
 	require.Equal(t, []byte("new"), data)
@@ -1768,6 +1866,53 @@ func TestDiskCacheWriterToSourceErrorAndExpiredAdmission(t *testing.T) {
 	files, err := os.ReadDir(cache.path)
 	require.NoError(t, err)
 	require.Empty(t, files)
+}
+
+func TestDiskCacheEvictionReportsActualTarget(t *testing.T) {
+	// Keep the process-wide allocator outside the synctest bubble.
+	_ = DefaultCacheDataAllocator()
+	synctest.Test(t, func(t *testing.T) {
+		var vary atomic.Bool
+		var samples atomic.Int32
+		capacity := func() int64 {
+			if vary.Load() && samples.Add(1) == 1 {
+				return 0
+			}
+			return 1 << 20
+		}
+		cache, err := NewDiskCache(context.Background(), t.TempDir(), capacity, nil, false, nil, "")
+		require.NoError(t, err)
+		t.Cleanup(func() { cache.Close(context.Background()) })
+		require.NoError(t, cache.SetFile(context.Background(), "victim", func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("old")), nil
+		}))
+		path := cache.pathForFile("victim")
+		require.FileExists(t, path)
+		vary.Store(true)
+
+		notification := make(chan int64)
+		evicted := make(chan struct{})
+		go func() { cache.Evict(context.Background(), notification); close(evicted) }()
+		synctest.Wait() // Evict is blocked sending the notification.
+		closeCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		closed := make(chan struct{})
+		go func() { cache.Close(closeCtx); close(closed) }()
+		synctest.Wait()
+		returned := false
+		select {
+		case <-closed:
+			returned = true
+		default:
+			cancel() // Release a broken Close before failing the test.
+		}
+		target := <-notification
+		<-evicted
+		<-closed
+		require.True(t, returned, "Close waited on an unread eviction notification")
+		require.Zero(t, target)
+		require.NoFileExists(t, path, "reported zero target but eviction kept the file")
+	})
 }
 
 func TestDiskCacheQuotaEvictionDrainsBeforeClose(t *testing.T) {

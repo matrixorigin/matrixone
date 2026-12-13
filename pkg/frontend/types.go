@@ -1863,7 +1863,7 @@ type MysqlWriter interface {
 }
 
 type MysqlHelper interface {
-	MakeColumnDefData(context.Context, []*plan.ColDef) ([][]byte, error)
+	MakeColumnDefData(context.Context, []*plan.ColDef, *plan.Query) ([][]byte, error)
 }
 
 type MysqlRrWr interface {

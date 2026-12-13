@@ -16,47 +16,156 @@ package function
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
 )
 
-// Sequence metadata SQL shares the caller's transaction. Check cancellation
-// before and after the call, before publishing its result to session state.
-func sequenceSQL(proc *process.Process, sql string) ([][]interface{}, error) {
+// Lock and update in the caller's statement. Only the outer compiler may
+// roll back its workspace and retry after a conflicting commit.
+func sequenceSQL(proc *process.Process, db, sql string) ([]any, error) {
+	if proc.GetTxnOperator() == nil {
+		return nil, moerr.NewInternalError(proc.Ctx, "sequence: txn operator is nil")
+	}
 	if err := proc.Ctx.Err(); err != nil {
 		return nil, err
 	}
-	result, err := proc.GetSessionInfo().SqlHelper.ExecSqlWithCtx(proc.Ctx, sql)
+	accountID, err := defines.GetAccountId(proc.Ctx)
 	if err != nil {
 		return nil, err
 	}
+	v, _ := runtime.ServiceRuntime(proc.GetService()).GetGlobalVariables(runtime.InternalSQLExecutor)
+	exec, ok := v.(executor.SQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(proc.Ctx, "sequence: internal SQL executor is unavailable")
+	}
+	lowerCaseTableNames := int64(1)
+	if resolve := proc.GetResolveVariableFunc(); resolve != nil {
+		if value, resolveErr := resolve("lower_case_table_names", true, false); resolveErr == nil {
+			if resolved, ok := value.(int64); ok {
+				lowerCaseTableNames = resolved
+			}
+		}
+	}
+	opts := executor.Options{}.WithTxn(proc.GetTxnOperator()).
+		WithDisableIncrStatement().WithAccountID(accountID).WithDatabase(db).
+		WithLowerCaseTableNames(&lowerCaseTableNames).
+		WithTimeZone(proc.GetSessionInfo().TimeZone).
+		WithResolveVariableFunc(proc.GetResolveVariableFunc()).WithFrontend(proc.Base.IsFrontend)
+	if proc.GetSessionInfo().LockWaitTimeoutSet {
+		opts = opts.WithLockWaitTimeout(time.Duration(proc.GetSessionInfo().LockWaitTimeout) * time.Second)
+	}
+	// Only the validated sequence metadata write may bypass the frontend DML guard.
+	ctx := context.WithValue(proc.Ctx, defines.BgKey{}, true)
+	res, err := exec.Exec(ctx, sql, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
 	if err := proc.Ctx.Err(); err != nil {
 		return nil, err
 	}
-	return result, nil
+	return sequenceMetadata(proc.Ctx, res)
 }
 
-func readSequenceMetadata(proc *process.Process, db, table string) ([]interface{}, error) {
-	rows, err := sequenceSQL(proc, fmt.Sprintf("select * from `%s`.`%s`", db, table))
+// A write has no result. A metadata read has one row, with four sequence
+// values of the declared integer type followed by increment, cycle and called.
+func sequenceMetadata(ctx context.Context, res executor.Result) ([]any, error) {
+	var row []any
+	var err error
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows == 0 {
+			return true
+		}
+		if rows != 1 || row != nil || len(cols) < 7 {
+			err = moerr.NewInternalError(ctx, "invalid sequence metadata shape")
+			return false
+		}
+		row = make([]any, 7)
+		for i, col := range cols[:7] {
+			if col == nil || col.Length() != 1 || col.IsConstNull() || col.GetNulls().Contains(0) {
+				err = moerr.NewInternalError(ctx, "null sequence metadata")
+				return false
+			}
+			typ := col.GetType().Oid
+			if (i < 4 && typ != cols[0].GetType().Oid) || (i == 4 && typ != types.T_int64) || (i >= 5 && typ != types.T_bool) {
+				err = moerr.NewInternalError(ctx, "invalid sequence metadata type")
+				return false
+			}
+			if i == 0 {
+				switch typ {
+				case types.T_int16, types.T_int32, types.T_int64, types.T_uint16, types.T_uint32, types.T_uint64:
+				default:
+					err = moerr.NewInternalError(ctx, "invalid sequence value type")
+					return false
+				}
+			}
+			row[i] = vector.GetAny(col, 0, false)
+		}
+		return true
+	})
+	return row, err
+}
+
+func sequenceTableName(db, table string) string {
+	return "`" + strings.ReplaceAll(db, "`", "``") + "`.`" + strings.ReplaceAll(table, "`", "``") + "`"
+}
+
+// requireSequence verifies the catalog-owned relation kind before a sequence
+// function reads or writes the relation's sequence-shaped row. The property
+// list is metadata, not an API with a fixed order, so inspect the relkind key
+// explicitly and fail closed on missing or conflicting markers.
+func requireSequence(ctx context.Context, rel engine.Relation) error {
+	td, err := rel.TableDefs(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if len(rows) != 1 || len(rows[0]) < 7 {
+
+	var foundSequence, foundOther bool
+	for _, def := range td {
+		properties, ok := def.(*engine.PropertiesDef)
+		if !ok || properties == nil {
+			continue
+		}
+		for _, property := range properties.Properties {
+			if property.Key != catalog.SystemRelAttr_Kind {
+				continue
+			}
+			if property.Value == catalog.SystemSequenceRel {
+				foundSequence = true
+			} else {
+				foundOther = true
+			}
+		}
+	}
+	if !foundSequence || foundOther {
+		return moerr.NewInternalError(ctx, "Table input is not a sequence")
+	}
+	return nil
+}
+
+func readSequenceMetadata(proc *process.Process, db, table string) ([]any, error) {
+	row, err := sequenceSQL(proc, db, "select * from "+sequenceTableName(db, table)+" for update")
+	if err == nil && row == nil {
 		return nil, moerr.NewInternalError(proc.Ctx, "Failed to get sequence meta data.")
 	}
-	return rows[0], nil
+	return row, err
 }
 
 // Nextval advances each sequence in the caller's transaction and publishes its
@@ -118,12 +227,8 @@ func nextval(tblname string, count int, rs *vector.FunctionResult[types.Varlena]
 		return err
 	}
 
-	td, err := rel.TableDefs(proc.Ctx)
-	if err != nil {
+	if err := requireSequence(proc.Ctx, rel); err != nil {
 		return err
-	}
-	if td[len(td)-1].(*engine.PropertiesDef).Properties[0].Value != catalog.SystemSequenceRel {
-		return moerr.NewInternalError(proc.Ctx, "Table input is not a sequence")
 	}
 	if err := proc.GetSessionInfo().SqlHelper.CheckDatabaseWrite(proc.Ctx, db); err != nil {
 		return err
@@ -200,13 +305,13 @@ func nextvalValues[T constraints.Integer](values []interface{}, count int, tooWi
 
 	var query string
 	if !initiallyCalled && count == 1 {
-		query = fmt.Sprintf("update `%s`.`%s` set is_called = true", db, tbl)
+		query = fmt.Sprintf("update %s set is_called = true", sequenceTableName(db, tbl))
 	} else if !initiallyCalled {
-		query = fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d, is_called = true", db, tbl, last)
+		query = fmt.Sprintf("update %s set last_seq_num = %d, is_called = true", sequenceTableName(db, tbl), last)
 	} else {
-		query = fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d", db, tbl, last)
+		query = fmt.Sprintf("update %s set last_seq_num = %d", sequenceTableName(db, tbl), last)
 	}
-	if _, err := sequenceSQL(proc, query); err != nil {
+	if _, err := sequenceSQL(proc, db, query); err != nil {
 		return err
 	}
 	proc.Sequence().RecordValue(rel.GetTableID(proc.Ctx), value)
@@ -272,6 +377,9 @@ func setval(tblname, setnum string, iscalled bool, proc *process.Process, txn cl
 	}
 	rel, err := dbHandler.Relation(proc.Ctx, tblname, nil)
 	if err != nil {
+		return "", err
+	}
+	if err := requireSequence(proc.Ctx, rel); err != nil {
 		return "", err
 	}
 	if err := proc.GetSessionInfo().SqlHelper.CheckDatabaseWrite(proc.Ctx, db); err != nil {
@@ -356,7 +464,7 @@ func setval(tblname, setnum string, iscalled bool, proc *process.Process, txn cl
 }
 
 func setVal[T constraints.Integer](proc *process.Process, setv T, setisCalled bool, rel engine.Relation, db, tbl string) (string, error) {
-	_, err := sequenceSQL(proc, fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d", db, tbl, setv))
+	_, err := sequenceSQL(proc, db, fmt.Sprintf("update %s set last_seq_num = %d", sequenceTableName(db, tbl), setv))
 	if err != nil {
 		return "", err
 	}

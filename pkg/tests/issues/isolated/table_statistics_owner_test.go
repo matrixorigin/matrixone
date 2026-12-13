@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,7 +84,7 @@ func TestMoTableStatsAfterOtherClusterCloses(t *testing.T) {
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	conn, err := db.Conn(ctx)
+	conn, err := testutils.WaitForSQLConn(ctx, db)
 	require.NoError(t, err)
 	defer conn.Close()
 	for _, statement := range []string{

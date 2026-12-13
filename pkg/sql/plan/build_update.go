@@ -99,6 +99,7 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 
 	// new logic
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
+	builder.legacyDMLSource = true
 	builder.roleRuleRowLocalWrite = stmt.RewriteOption != nil && len(stmt.RewriteOption.RoleRules) != 0
 	queryBindCtx := NewBindContext(builder, nil)
 	if hasRepeatedUpdateTarget(tblInfo) {
@@ -590,7 +591,7 @@ func appendGeneratedOutgoingFKChecks(
 	if rowTag != 0 {
 		projection = nil // column remapping builds the executable projection
 	}
-	return builder.appendDMLRowFilter(bindCtx, last, assertions, projection), nil
+	return builder.appendRowBoundFilter(bindCtx, last, assertions, projection), nil
 }
 
 func generatedOutgoingFKUnchanged(ctx context.Context, table *TableDef, fk *plan.ForeignKeyDef, projection []*Expr, rowPositions []int) (*Expr, error) {
@@ -655,7 +656,7 @@ func appendGeneratedOutgoingFKLookup(builder *QueryBuilder, bindCtx *BindContext
 			return -1, rowTag, err
 		}
 	}
-	last = builder.appendDMLRowFilter(bindCtx, last, assertions, nil)
+	last = builder.appendRowBoundFilter(bindCtx, last, assertions, nil)
 	newTag := builder.genNewBindTag()
 	last = builder.appendNode(&Node{
 		NodeType: plan.Node_PROJECT, Children: []int32{last}, BindingTags: []int32{newTag}, ProjectList: projection,
@@ -721,7 +722,7 @@ func appendUnchangedGeneratedKeyCheck(
 	if rowTag != 0 {
 		projection = nil // column remapping builds the executable projection
 	}
-	return builder.appendDMLRowFilter(bindCtx, last, []*Expr{assert}, projection), nil
+	return builder.appendRowBoundFilter(bindCtx, last, []*Expr{assert}, projection), nil
 }
 
 func unsupportedGeneratedKeyChange(update *dmlPlanCtx, col *ColDef, changesPK bool) string {
@@ -766,7 +767,7 @@ func appendRejectedForeignKeyUpdate(
 	if err != nil {
 		return -1, err
 	}
-	builder.appendStep(builder.appendDMLRowFilter(bindCtx, last, []*Expr{assert}, projection))
+	builder.appendStep(builder.appendRowBoundFilter(bindCtx, last, []*Expr{assert}, projection))
 	return -1, nil
 }
 

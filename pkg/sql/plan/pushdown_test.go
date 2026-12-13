@@ -113,7 +113,7 @@ func TestDMLRowFilterKeepsFinalImage(t *testing.T) {
 		Stats:       &plan.Stats{Outcnt: 100},
 	}}
 	check := GetColExpr(Type{Id: int32(types.T_bool)}, tag, 0)
-	id := builder.appendDMLRowFilter(nil, 0, []*plan.Expr{check}, nil)
+	id := builder.appendRowBoundFilter(nil, 0, []*plan.Expr{check}, nil)
 	parent := makePlan2BoolConstExprWithType(false)
 
 	require.Equal(t, float64(100), builder.qry.Nodes[id].Stats.Outcnt)

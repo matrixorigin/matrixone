@@ -1263,6 +1263,39 @@ func (ctr *container) processOrder(idx int, ap *Window, bat *batch.Batch, proc *
 	return false, nil
 }
 
+// searchIntegerRange returns a lower or exclusive upper insertion point.
+// CURRENT ROW has a zero offset. An out-of-domain bound belongs beyond
+// every key on that side, even when the nearest representable key has peers.
+func searchIntegerRange[T types.Ints | types.UInts](start, end, row int, vec *vector.Vector, offset T, subtract, desc, upper bool) int {
+	col := vector.MustFixedColNoTypeCheck[T](vec)
+	value := col[row]
+	// Ordered unique keys need no search for the end of CURRENT ROW.
+	// Keep binary search for large groups of peers.
+	if upper && offset == 0 && row >= start && row < end && (row+1 == end || col[row+1] != value) {
+		return row + 1
+	}
+	target := value + offset
+	if subtract {
+		target = value - offset
+	}
+	// A wrapped sum or difference moves in the opposite direction.
+	above := (offset > 0 && !subtract) || (offset < 0 && subtract)
+	if (above && target < value) || (!above && target > value) {
+		if above != desc {
+			return end
+		}
+		return start
+	}
+	greater := genericGreater[T]
+	if desc {
+		greater = genericLess[T]
+	}
+	if upper {
+		return genericSearchRight(start, end-1, col, target, genericEqual[T], greater) + 1
+	}
+	return genericSearchLeft(start, end-1, col, target, genericEqual[T], greater)
+}
+
 func searchLeft(start, end, rowIdx int, vec *vector.Vector, expr *plan.Expr, plus bool, desc bool) (int, error) {
 	if vec.GetNulls().Contains(uint64(rowIdx)) {
 		// NULL order-key rows are peers; find the start of the NULL peer group
@@ -1290,165 +1323,22 @@ func searchLeft(start, end, rowIdx int, vec *vector.Vector, expr *plan.Expr, plu
 
 	var left int
 	switch vec.GetType().Oid {
-	case types.T_bit:
-		col := vector.MustFixedColNoTypeCheck[uint64](vec)
-		cmpl := genericGreater[uint64]
-		if desc {
-			cmpl = genericLess[uint64]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[uint64], cmpl)
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U64Val).U64Val
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[uint64], cmpl)
-			} else {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[uint64], cmpl)
-			}
-		}
 	case types.T_int8:
-		col := vector.MustFixedColNoTypeCheck[int8](vec)
-		cmpl := genericGreater[int8]
-		if desc {
-			cmpl = genericLess[int8]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[int8], cmpl)
-		} else {
-			c := int8(expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I8Val).I8Val)
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[int8], cmpl)
-			} else {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[int8], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, int8(expr.GetLit().GetI8Val()), !plus, desc, false), nil
 	case types.T_int16:
-		col := vector.MustFixedColNoTypeCheck[int16](vec)
-		cmpl := genericGreater[int16]
-		if desc {
-			cmpl = genericLess[int16]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[int16], cmpl)
-		} else {
-			c := int16(expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I16Val).I16Val)
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[int16], cmpl)
-			} else {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[int16], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, int16(expr.GetLit().GetI16Val()), !plus, desc, false), nil
 	case types.T_int32:
-		col := vector.MustFixedColNoTypeCheck[int32](vec)
-		cmpl := genericGreater[int32]
-		if desc {
-			cmpl = genericLess[int32]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[int32], cmpl)
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I32Val).I32Val
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[int32], cmpl)
-			} else {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[int32], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, expr.GetLit().GetI32Val(), !plus, desc, false), nil
 	case types.T_int64:
-		col := vector.MustFixedColNoTypeCheck[int64](vec)
-		cmpl := genericGreater[int64]
-		if desc {
-			cmpl = genericLess[int64]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[int64], cmpl)
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I64Val).I64Val
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[int64], cmpl)
-			} else {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[int64], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, expr.GetLit().GetI64Val(), !plus, desc, false), nil
 	case types.T_uint8:
-		col := vector.MustFixedColNoTypeCheck[uint8](vec)
-		cmpl := genericGreater[uint8]
-		if desc {
-			cmpl = genericLess[uint8]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[uint8], cmpl)
-		} else {
-			c := uint8(expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U8Val).U8Val)
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[uint8], cmpl)
-			} else {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[uint8], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, uint8(expr.GetLit().GetU8Val()), !plus, desc, false), nil
 	case types.T_uint16:
-		col := vector.MustFixedColNoTypeCheck[uint16](vec)
-		cmpl := genericGreater[uint16]
-		if desc {
-			cmpl = genericLess[uint16]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[uint16], cmpl)
-		} else {
-			c := uint16(expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U16Val).U16Val)
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[uint16], cmpl)
-			} else {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[uint16], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, uint16(expr.GetLit().GetU16Val()), !plus, desc, false), nil
 	case types.T_uint32:
-		col := vector.MustFixedColNoTypeCheck[uint32](vec)
-		cmpl := genericGreater[uint32]
-		if desc {
-			cmpl = genericLess[uint32]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[uint32], cmpl)
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U32Val).U32Val
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[uint32], cmpl)
-			} else {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[uint32], cmpl)
-			}
-		}
-	case types.T_uint64:
-		col := vector.MustFixedColNoTypeCheck[uint64](vec)
-		cmpl := genericGreater[uint64]
-		if desc {
-			cmpl = genericLess[uint64]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[uint64], cmpl)
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U64Val).U64Val
-			if plus {
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]+c, genericEqual[uint64], cmpl)
-			} else {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				left = genericSearchLeft(start, end-1, col, col[rowIdx]-c, genericEqual[uint64], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, expr.GetLit().GetU32Val(), !plus, desc, false), nil
+	case types.T_bit, types.T_uint64:
+		return searchIntegerRange(start, end, rowIdx, vec, expr.GetLit().GetU64Val(), !plus, desc, false), nil
 	case types.T_float32:
 		col := vector.MustFixedColNoTypeCheck[float32](vec)
 		cmpl := float32OrderAscGreater
@@ -1697,14 +1587,16 @@ func searchRight(start, end, rowIdx int, vec *vector.Vector, expr *plan.Expr, su
 		return right, nil
 	}
 
-	// Confine the binary search to the non-NULL data range within [start, end).
-	// When NULLs sort last, the raw-value array is not monotonically sorted,
-	// so binary search must operate on the non-NULL subrange only.
+	// The left bound may already point at the trailing NULL peers.
+	// Trim the suffix first so an empty frame ends at that insertion point.
+	for end > start && vec.GetNulls().Contains(uint64(end-1)) {
+		end--
+	}
 	for start < end && vec.GetNulls().Contains(uint64(start)) {
 		start++
 	}
-	for end > start && vec.GetNulls().Contains(uint64(end-1)) {
-		end--
+	if start >= end {
+		return start, nil
 	}
 
 	// For DESC, swap the arithmetic direction.
@@ -1714,165 +1606,22 @@ func searchRight(start, end, rowIdx int, vec *vector.Vector, expr *plan.Expr, su
 
 	var right int
 	switch vec.GetType().Oid {
-	case types.T_bit:
-		col := vector.MustFixedColNoTypeCheck[uint64](vec)
-		cmpl := genericGreater[uint64]
-		if desc {
-			cmpl = genericLess[uint64]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[uint64])
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U64Val).U64Val
-			if sub {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[uint64], cmpl)
-			} else {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[uint64], cmpl)
-			}
-		}
 	case types.T_int8:
-		col := vector.MustFixedColNoTypeCheck[int8](vec)
-		cmpl := genericGreater[int8]
-		if desc {
-			cmpl = genericLess[int8]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[int8])
-		} else {
-			c := int8(expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I8Val).I8Val)
-			if sub {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[int8], cmpl)
-			} else {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[int8], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, int8(expr.GetLit().GetI8Val()), sub, desc, true), nil
 	case types.T_int16:
-		col := vector.MustFixedColNoTypeCheck[int16](vec)
-		cmpl := genericGreater[int16]
-		if desc {
-			cmpl = genericLess[int16]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[int16])
-		} else {
-			c := int16(expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I16Val).I16Val)
-			if sub {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[int16], cmpl)
-			} else {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[int16], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, int16(expr.GetLit().GetI16Val()), sub, desc, true), nil
 	case types.T_int32:
-		col := vector.MustFixedColNoTypeCheck[int32](vec)
-		cmpl := genericGreater[int32]
-		if desc {
-			cmpl = genericLess[int32]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[int32])
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I32Val).I32Val
-			if sub {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[int32], cmpl)
-			} else {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[int32], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, expr.GetLit().GetI32Val(), sub, desc, true), nil
 	case types.T_int64:
-		col := vector.MustFixedColNoTypeCheck[int64](vec)
-		cmpl := genericGreater[int64]
-		if desc {
-			cmpl = genericLess[int64]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[int64])
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I64Val).I64Val
-			if sub {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[int64], cmpl)
-			} else {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[int64], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, expr.GetLit().GetI64Val(), sub, desc, true), nil
 	case types.T_uint8:
-		col := vector.MustFixedColNoTypeCheck[uint8](vec)
-		cmpl := genericGreater[uint8]
-		if desc {
-			cmpl = genericLess[uint8]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[uint8])
-		} else {
-			c := uint8(expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U8Val).U8Val)
-			if sub {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[uint8], cmpl)
-			} else {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[uint8], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, uint8(expr.GetLit().GetU8Val()), sub, desc, true), nil
 	case types.T_uint16:
-		col := vector.MustFixedColNoTypeCheck[uint16](vec)
-		cmpl := genericGreater[uint16]
-		if desc {
-			cmpl = genericLess[uint16]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[uint16])
-		} else {
-			c := uint16(expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U16Val).U16Val)
-			if sub {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[uint16], cmpl)
-			} else {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[uint16], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, uint16(expr.GetLit().GetU16Val()), sub, desc, true), nil
 	case types.T_uint32:
-		col := vector.MustFixedColNoTypeCheck[uint32](vec)
-		cmpl := genericGreater[uint32]
-		if desc {
-			cmpl = genericLess[uint32]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[uint32])
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U32Val).U32Val
-			if sub {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[uint32], cmpl)
-			} else {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[uint32], cmpl)
-			}
-		}
-	case types.T_uint64:
-		col := vector.MustFixedColNoTypeCheck[uint64](vec)
-		cmpl := genericGreater[uint64]
-		if desc {
-			cmpl = genericLess[uint64]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[uint64])
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U64Val).U64Val
-			if sub {
-				right = genericSearchRight(start, end-1, col, col[rowIdx]-c, genericEqual[uint64], cmpl)
-			} else {
-				if col[rowIdx] <= c {
-					return start, nil
-				}
-				right = genericSearchRight(start, end-1, col, col[rowIdx]+c, genericEqual[uint64], cmpl)
-			}
-		}
+		return searchIntegerRange(start, end, rowIdx, vec, expr.GetLit().GetU32Val(), sub, desc, true), nil
+	case types.T_bit, types.T_uint64:
+		return searchIntegerRange(start, end, rowIdx, vec, expr.GetLit().GetU64Val(), sub, desc, true), nil
 	case types.T_float32:
 		col := vector.MustFixedColNoTypeCheck[float32](vec)
 		cmpl := float32OrderAscGreater

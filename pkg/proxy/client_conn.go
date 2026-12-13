@@ -396,14 +396,6 @@ func (c *clientConn) GetCapability() uint32 {
 	return c.mysqlProto.GetCapability()
 }
 
-func (c *clientConn) cacheKey() cacheKey {
-	key := cacheKey{hash: c.clientInfo.hash}
-	if c.mysqlProto != nil {
-		key.capabilities = c.GetCapability() & (frontend.CLIENT_FOUND_ROWS | frontend.CLIENT_DEPRECATE_EOF)
-	}
-	return key
-}
-
 // RawConn implements the ClientConn interface.
 func (c *clientConn) RawConn() net.Conn {
 	if c != nil {
@@ -856,7 +848,7 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		}
 		// c2s is terminal and s2c is paused, so no pipe from the originating
 		// generation can issue a command or consume a reset response after Push.
-		if !c.connCache.Push(c.cacheKey(), c.sc) {
+		if !c.connCache.Push(c.clientInfo.hash, c.sc) {
 			discardBackend()
 		} else {
 			c.quit.cached = true
@@ -1004,7 +996,7 @@ func (c *clientConn) connectToBackendContext(
 			cacheCtx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
 			sc = contextual.PopContext(
 				cacheCtx,
-				c.cacheKey(),
+				c.clientInfo.hash,
 				c.connID,
 				c.mysqlProto.GetSalt(),
 				c.mysqlProto.GetAuthResponse(),
@@ -1013,7 +1005,7 @@ func (c *clientConn) connectToBackendContext(
 			cancel()
 		} else {
 			sc = c.connCache.Pop(
-				c.cacheKey(),
+				c.clientInfo.hash,
 				c.connID,
 				c.mysqlProto.GetSalt(),
 				c.mysqlProto.GetAuthResponse(),
@@ -1032,11 +1024,12 @@ func (c *clientConn) connectToBackendContext(
 				_ = sc.Close()
 				return nil, err
 			}
-			// get the response from the cn server.
-			re := sc.GetConnResponse()
-			if err := c.sendPacketToClient(re, sc); err != nil {
+			// Frame the cached CN's current OK payload using the client sequence
+			// left by login, TLS negotiation or an authentication switch.
+			if err := c.sendPacketToClient(sc.GetConnResponse(), sc); err != nil {
 				return nil, err
 			}
+			v2.ProxyConnectCacheHitCounter.Inc()
 			v2.ProxyConnectSuccessCounter.Inc()
 			return sc, nil
 		}
@@ -1184,9 +1177,6 @@ skipConnCache:
 					return nil, err
 				}
 			}
-
-			// set the response from the cn server.
-			sc.SetConnResponse(r[4:])
 
 			// whatever the response is, we always send it to client.
 			if err := c.sendPacketToClient(r[4:], sc); err != nil {

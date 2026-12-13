@@ -161,8 +161,11 @@ func TestODKURepeatedInsertKeyAcrossBatches(t *testing.T) {
 	mixed := odkuActionInput(t, proc, [][9]int64{{6, 60, 1, 6}, {8, 80, 2, 7, 8, 0, 8, 80, 10}, {5, 50, 99, 8}})
 	batch.SetLength(mixed, 2)
 	child.WithBatchs([]*batch.Batch{first, second, mixed})
-	var affected uint64
-	arg.PublishAffectedRows = func(n, _, _ uint64) error { affected = n; return nil }
+	var affected, records, duplicates uint64
+	arg.PublishAffectedRows = func(n, inputs, updated uint64) error {
+		affected, records, duplicates = n, inputs, updated
+		return nil
+	}
 	require.NoError(t, arg.Prepare(proc))
 	out, err := arg.Call(proc)
 	require.NoError(t, err)
@@ -172,6 +175,8 @@ func TestODKURepeatedInsertKeyAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, out.Batch)
 	require.Equal(t, uint64(10), affected)
+	require.EqualValues(t, 7, records)
+	require.EqualValues(t, 3, duplicates)
 }
 
 func TestODKURepeatedKeyAtCapacityNeedsNoHashGrowth(t *testing.T) {
@@ -295,25 +300,31 @@ func TestODKUActionsCheckFailureThenReset(t *testing.T) {
 }
 
 func TestODKUBulkAdmissionFailureAfterKeyClaims(t *testing.T) {
-	for _, workload := range []string{"single key insert", "multiple key insert", "snapshot update"} {
-		t.Run(workload, func(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		keys, originals int
+	}{
+		{"single key insert", 1, 0},
+		{"multiple key insert", 2, 0},
+		{"snapshot update", 2, 2},
+		{"update and insert", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			a, proc, child, account := odkuActionFixture(t, 256<<10)
 			c := a.PreInsertCtx.OdkuActions
-			existing := workload == "snapshot update"
-			if workload == "single key insert" {
-				c.Constraints = c.Constraints[:1]
-			}
+			c.Constraints = c.Constraints[:tc.keys]
 			varchar := types.T_varchar.ToType()
 			textType := plan.Type{Id: int32(varchar.Oid), Width: varchar.Width, Scale: varchar.Scale}
 			c.SourceColumns[2].Typ, c.OldColumns[2].Typ = textType, textType
 			c.UpdateExprs[0] = &plan.Expr{Typ: textType, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 2}}}
 			rows := [][9]int64{{1, 10, 0, 1}, {2, 20, 0, 2}}
-			if existing {
-				rows = [][9]int64{{1, 10, 0, 1, 1, 1, 1, 10}, {2, 20, 0, 2, 2, 2, 2, 20}}
+			for i := range tc.originals {
+				k := int64(i + 1)
+				rows[i] = [9]int64{k, 10 * k, 0, k, k, k, k, 10 * k}
 			}
 			input := odkuActionInput(t, proc, rows)
-			if existing {
-				require.NoError(t, vector.SetFixedAtNoTypeCheck(input.Vecs[9], 1, types.Rowid{0: 4}))
+			for i := range tc.originals {
+				require.NoError(t, vector.SetFixedAtNoTypeCheck(input.Vecs[9], i, types.Rowid{0: byte(i + 1)}))
 			}
 			input.Vecs[2].Free(proc.Mp())
 			input.Vecs[2] = vector.NewVec(varchar)
@@ -328,12 +339,14 @@ func TestODKUBulkAdmissionFailureAfterKeyClaims(t *testing.T) {
 			out, err := a.Call(proc)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM), "%v", err)
 			require.Nil(t, out.Batch)
-			if existing {
-				require.Equal(t, uint64(2), a.ctr.actionRows.originKey.index.GroupCount())
+			if tc.originals > 0 {
+				require.NotNil(t, a.ctr.actionRows.originKey.index)
+				require.Equal(t, uint64(tc.originals), a.ctr.actionRows.originKey.index.GroupCount())
 			} else {
-				for i := range c.Constraints {
-					require.Equal(t, uint64(2), a.ctr.acceptedKeys[i].index.GroupCount())
-				}
+				require.Nil(t, a.ctr.actionRows.originKey.index)
+			}
+			for i := range c.Constraints {
+				require.Equal(t, uint64(len(rows)-tc.originals), a.ctr.acceptedKeys[i].index.GroupCount())
 			}
 			require.Zero(t, a.ctr.actionRows.images.RowCount())
 			_, err = a.Call(proc)
