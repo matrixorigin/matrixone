@@ -15,6 +15,7 @@
 package aggexec
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 
@@ -158,6 +159,17 @@ type AggRuntime interface {
 	Free()
 }
 
+// AggSpiller is an AggRuntime that may move its executor's saved arguments
+// to disk, for an executor whose result no partial state carries on (the
+// group operator's last stage, a window). The executor calls Grown after
+// each batch it takes, and refuses to save a state, or merge from one, that
+// Spilled; its Sync, before Flush, may move the rest to disk too.
+type AggSpiller interface {
+	AggRuntime
+	Grown(s *States) error
+	Spilled() bool
+}
+
 // batchGroups numbers the groups of a preflight's batch in the order they
 // first appear, for a ReserveFill or ReserveMerge that sums per group.
 type batchGroups struct {
@@ -254,6 +266,17 @@ type FinalFunc func(s *States, chunk int, out *vector.Vector) error
 // per row.
 type States struct {
 	ae *aggExec
+	// ctx is the context of the Flush running, for a Final to stop on.
+	ctx context.Context
+}
+
+// Context is, during Final, the context of the Flush: a long Final checks
+// it now and then.
+func (s *States) Context() context.Context {
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
 }
 
 // Pos returns the chunk and the row in that chunk of a zero-based group.
@@ -357,6 +380,26 @@ func SplitSaved(row []byte, args [][]byte) error {
 		return moerr.NewInternalErrorNoCtx("aggregate has an invalid saved row")
 	}
 	return nil
+}
+
+// savedBytes is the memory the saved arguments take.
+func (s *States) savedBytes() int64 {
+	var n int64
+	for i := range s.ae.state {
+		st := &s.ae.state[i]
+		n += st.denseVals.size()
+		if st.argSkl != nil {
+			n += int64(st.argSkl.Arena().Size())
+		}
+	}
+	return n
+}
+
+// clearSaved drops every group's saved arguments, keeping the groups.
+func (s *States) clearSaved() error {
+	n := s.ae.GetNumGroups()
+	s.ae.Free()
+	return s.ae.GroupGrow(n)
 }
 
 // Scratch returns n bytes of the executor's scratch buffer, growing it when

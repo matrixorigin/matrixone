@@ -27,6 +27,9 @@ import (
 // denseMaxValue is the widest value a denseArgs holds (DECIMAL256).
 const denseMaxValue = 32
 
+// MaxVectorLength is the rows of a dense segment.
+const MaxVectorLength = 262144
+
 // denseArgs holds the saved arguments of the one group of a single-group
 // executor, of one fixed-width argument (aggInfo.denseArgs), in value
 // segments of at most MaxVectorLength rows. Appending is a copy and Final

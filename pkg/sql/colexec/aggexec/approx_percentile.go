@@ -1479,28 +1479,3 @@ func interpolateFloat64(lo, hi, fraction float64) float64 {
 	}
 	return lo + (hi-lo)*fraction
 }
-
-func PercentileDecimal128(vs *Vectors[types.Decimal128], p float64, argScale int32) (types.Decimal128, error) {
-	argWidth := approxPercentileDecimalWidth
-	if len(vs.vecs) > 0 {
-		argWidth = vs.vecs[0].GetType().Width
-	}
-	return percentileDecimal128Vals(collectMedianValues(vs), p, argWidth, argScale)
-}
-
-func percentileDecimal128Vals(values []types.Decimal128, p float64, argWidth, argScale int32) (types.Decimal128, error) {
-	if len(values) == 0 || p < 0 || p > 1 {
-		return types.Decimal128{}, nil
-	}
-	rat, _, err := parsePercentileConfig([]byte(strconv.FormatFloat(p, 'g', -1, 64)))
-	if err != nil {
-		return types.Decimal128{}, err
-	}
-	loRank, hiRank, frac := percentileRanks(uint64(len(values)), rat)
-	compare := func(a, b types.Decimal128) int { return a.Compare(b) }
-	lo := selectKthFunc(values, int(loRank), compare)
-	hi := selectKthFunc(values, int(hiRank), compare)
-	argType := types.New(types.T_decimal128, argWidth, argScale)
-	resultType := ApproxPercentileReturnType([]types.Type{argType})
-	return interpolateDecimal(lo, hi, frac, resultType.Scale-argScale)
-}

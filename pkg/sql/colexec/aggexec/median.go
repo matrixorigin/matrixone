@@ -15,11 +15,19 @@
 package aggexec
 
 import (
+	"math"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
+
+var MedianSupportedType = []types.T{
+	types.T_bit, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+	types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+	types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128, types.T_decimal256,
+}
 
 // medianDef is MEDIAN of args: a SavedArgs aggregate whose Final selects
 // each group's middle values.
@@ -111,7 +119,8 @@ func medianDecimalDef[T types.Decimal64 | types.Decimal128 | types.Decimal256, R
 }
 
 // medianPair returns the values of rank (n-1)/2 and n/2 of the n values in
-// segs, which it reorders; bounds has room for medianBounds(segs).
+// segs, which it reorders; bounds has room for selectBoundsWidth per
+// segment.
 func medianPair[T any](segs [][]T, n int, compare func(a, b T) int, bounds []int) (T, T) {
 	v2 := selectKthSegments(segs, n>>1, compare, bounds)
 	if n&1 == 1 {
@@ -303,4 +312,157 @@ func partitionSegment[T any](values []T, left, right int, pivot T, compare func(
 		}
 	}
 	return lt, gt
+}
+
+func MedianReturnType(args []types.Type) types.Type {
+	if args[0].IsDecimal() {
+		if args[0].Oid == types.T_decimal256 || args[0].Width >= 38 {
+			return types.New(types.T_decimal256, max(39, min(args[0].Width+1, 76)), min(args[0].Scale+1, 76))
+		}
+		return types.New(types.T_decimal128, 38, args[0].Scale+1)
+	}
+	return types.T_float64.ToType()
+}
+
+func medianNumericMidpoint[T numeric](
+	v1, v2 T, arithmetic *percentileArithmeticScratch,
+) float64 {
+	if arithmetic == nil {
+		arithmetic = new(percentileArithmeticScratch)
+	}
+	switch first := any(v1).(type) {
+	case int8:
+		return interpolateNumericWithScratch(arithmetic, first, any(v2).(int8), arithmetic.medianHalfFraction())
+	case int16:
+		return interpolateNumericWithScratch(arithmetic, first, any(v2).(int16), arithmetic.medianHalfFraction())
+	case int32:
+		return interpolateNumericWithScratch(arithmetic, first, any(v2).(int32), arithmetic.medianHalfFraction())
+	case int64:
+		return interpolateNumericWithScratch(arithmetic, first, any(v2).(int64), arithmetic.medianHalfFraction())
+	case uint8:
+		return interpolateNumericWithScratch(arithmetic, first, any(v2).(uint8), arithmetic.medianHalfFraction())
+	case uint16:
+		return interpolateNumericWithScratch(arithmetic, first, any(v2).(uint16), arithmetic.medianHalfFraction())
+	case uint32:
+		return interpolateNumericWithScratch(arithmetic, first, any(v2).(uint32), arithmetic.medianHalfFraction())
+	case uint64:
+		return interpolateNumericWithScratch(arithmetic, first, any(v2).(uint64), arithmetic.medianHalfFraction())
+	case float32:
+		return medianFloatMidpoint(float64(first), float64(any(v2).(float32)))
+	case float64:
+		return medianFloatMidpoint(first, any(v2).(float64))
+	default:
+		panic("unsupported median numeric type")
+	}
+}
+
+func medianFloatMidpoint(v1, v2 float64) float64 {
+	sum := v1 + v2
+	if math.IsInf(sum, 0) && !math.IsInf(v1, 0) && !math.IsInf(v2, 0) {
+		return v1/2 + v2/2
+	}
+	return sum / 2
+}
+
+func medianNumericComparator[T numeric]() func(a, b T) int {
+	var zero T
+	switch any(zero).(type) {
+	case float32:
+		return func(a, b T) int {
+			return types.Float32OrderAscCompare(
+				any(a).(float32), any(b).(float32))
+		}
+	case float64:
+		return func(a, b T) int {
+			return types.Float64OrderAscCompare(
+				any(a).(float64), any(b).(float64))
+		}
+	default:
+		return func(a, b T) int {
+			if a < b {
+				return -1
+			}
+			if a > b {
+				return 1
+			}
+			return 0
+		}
+	}
+}
+
+func averageMedianDecimal(
+	v1, v2 types.Decimal128,
+) (types.Decimal128, error) {
+	ret, err := v1.Add128(v2)
+	if err != nil {
+		return types.Decimal128{}, err
+	}
+	// The result has one extra decimal place, so its coefficient is 5*(v1+v2).
+	// Scaling the sum by ten before halving can overflow for valid inputs.
+	ret, _, err = ret.Mul(types.Decimal128{B0_63: 5}, 0, 0)
+	return ret, err
+}
+
+func averageMedianDecimalWide(v1, v2 types.Decimal256) (types.Decimal256, error) {
+	ret, err := v1.Add256(v2)
+	if err != nil {
+		return types.Decimal256{}, err
+	}
+	if ret.Sign() {
+		ret, err = ret.Minus().Scale(1)
+		if err != nil {
+			return types.Decimal256{}, err
+		}
+		return ret.Right(1).Minus(), nil
+	}
+	ret, err = ret.Scale(1)
+	if err != nil {
+		return types.Decimal256{}, err
+	}
+	return ret.Right(1), nil
+}
+
+func selectKthFunc[T any](vals []T, k int, compare func(a, b T) int) T {
+	left, right := 0, len(vals)-1
+	for {
+		if left == right {
+			return vals[left]
+		}
+
+		lt, gt := partitionAroundPivot(vals, left, right, (left+right)>>1, compare)
+		switch {
+		case k < lt:
+			right = lt - 1
+		case k > gt:
+			left = gt + 1
+		default:
+			return vals[k]
+		}
+	}
+}
+
+func partitionAroundPivot[T any](vals []T, left, right, pivot int, compare func(a, b T) int) (int, int) {
+	pivotValue := vals[pivot]
+	vals[pivot], vals[right] = vals[right], vals[pivot]
+	lt, i, gt := left, left, right
+	for i <= gt {
+		switch cmp := compare(vals[i], pivotValue); {
+		case cmp < 0:
+			vals[lt], vals[i] = vals[i], vals[lt]
+			lt++
+			i++
+		case cmp > 0:
+			vals[i], vals[gt] = vals[gt], vals[i]
+			gt--
+		default:
+			i++
+		}
+	}
+	return lt, gt
+}
+
+func (scratch *percentileArithmeticScratch) medianHalfFraction() percentileFraction {
+	scratch.one.SetUint64(1)
+	scratch.two.SetUint64(2)
+	return percentileFraction{numerator: &scratch.one, denominator: &scratch.two}
 }

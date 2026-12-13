@@ -461,16 +461,16 @@ func makeSpecialAggExec(
 		if len(params) != 1 {
 			return nil, true, moerr.NewInternalErrorNoCtx("percentile_cont requires one value argument")
 		}
-		exec, err := makeOrderedPercentileExec(mp, id, isDistinct, params[0], orderedPercentileContinuous)
+		exec, err := makePercentile(mp, id, isDistinct, params[0], orderedPercentileContinuous)
 		return exec, true, err
 	case AggIdOfPercentileDisc:
 		if len(params) != 1 {
 			return nil, true, moerr.NewInternalErrorNoCtx("percentile_disc requires one value argument")
 		}
-		exec, err := makeOrderedPercentileExec(mp, id, isDistinct, params[0], orderedPercentileDiscrete)
+		exec, err := makePercentile(mp, id, isDistinct, params[0], orderedPercentileDiscrete)
 		return exec, true, err
 	case AggIdOfQuantileExactWeighted:
-		exec, err := makeQuantileExactWeightedExec(mp, id, isDistinct, params)
+		exec, err := makeQuantileExactWeighted(mp, id, isDistinct, params)
 		return exec, true, err
 	case AggIdOfJsonArrayAgg:
 		exec, err := makeJsonArrayAgg(mp, id, isDistinct, params)
@@ -531,6 +531,24 @@ func makeJsonObjectAgg(
 		emptyNull: true,
 	}
 	return newJsonObjectAggExec(mp, info), nil
+}
+
+func makePercentile(
+	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type, mode orderedPercentileMode) (AggFuncExec, error) {
+	def, err := percentileDef([]types.Type{param}, mode)
+	if err != nil {
+		return nil, err
+	}
+	return newGroupAggExec(mp, aggID, def, isDistinct)
+}
+
+func makeQuantileExactWeighted(
+	mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type) (AggFuncExec, error) {
+	def, err := quantileExactWeightedDef(params)
+	if err != nil {
+		return nil, err
+	}
+	return newGroupAggExec(mp, aggID, def, isDistinct)
 }
 
 func makeMedian(

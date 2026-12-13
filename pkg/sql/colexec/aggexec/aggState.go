@@ -84,7 +84,7 @@ type aggInfo struct {
 	// denseArgs: a single-group executor of one fixed-width saved argument
 	// keeps its group's arguments in a denseArgs, not the skiplist.
 	denseArgs bool
-	opaqueArg   bool
+	opaqueArg bool
 	// preserveDistinctInputOrder stores the first-seen ordinal in each DISTINCT
 	// saved-argument node. When distinctInputOrderSourceRow is set, the source
 	// row is kept alongside that ordinal and is carried by a negotiated opaque
@@ -98,11 +98,6 @@ type aggInfo struct {
 	groupConcatSourceRowWire           bool
 	groupConcatSourceRowTrusted        bool
 	groupConcatSourceRowProvenanceWire bool
-	// preserveStringMetadata keeps row-level string domain metadata with
-	// saved aggregate arguments. Aggregates whose result is a selected input
-	// value (currently discrete percentile) need this because saveArg otherwise
-	// retains only raw bytes and loses the selected value's runtime semantics.
-	preserveStringMetadata bool
 	// makeObject makes the object of a group of an Object state column
 	// (AggregateDef); nil when the aggregate has none.
 	makeObject func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error)
@@ -1530,49 +1525,6 @@ func (ag *aggState) fillArg(mp *mpool.MPool, y uint16, val []byte, distinct bool
 	return ag.fillArgPayload(mp, y, val, distinct)
 }
 
-const (
-	aggStringMetadataMagic0     byte = 0xf1
-	aggStringMetadataMagic1     byte = 0x53 // 'S'
-	aggStringMetadataMagic2     byte = 0x4d // 'M'
-	aggStringMetadataVersion    byte = 1
-	aggStringMetadataHeaderSize      = 6
-)
-
-func (ag *aggState) fillArgWithStringMetadata(
-	mp *mpool.MPool,
-	y uint16,
-	val []byte,
-	domain types.RuntimeStringDomain,
-	distinct bool,
-) error {
-	header := kAggArgPrefixSz
-	if !distinct {
-		header += kAggArgOrdinalSz
-	}
-	if len(val) > math.MaxInt-header-aggStringMetadataHeaderSize {
-		return mpool.ErrAllocationAllocatorLimit
-	}
-	k, err := ag.resizeArgScratch(mp, header+aggStringMetadataHeaderSize+len(val))
-	if err != nil {
-		return err
-	}
-	binary.BigEndian.PutUint16(k[:kAggArgPrefixSz], y)
-	payload := k[header:]
-	payload[0] = aggStringMetadataMagic0
-	payload[1] = aggStringMetadataMagic1
-	payload[2] = aggStringMetadataMagic2
-	payload[3] = aggStringMetadataVersion
-	payload[4] = byte(domain)
-	// Byte 5 used to carry a string source. It is always written as 0 (the
-	// default source), which every reader accepts as "no source".
-	payload[5] = 0
-	copy(payload[aggStringMetadataHeaderSize:], val)
-	if !distinct {
-		binary.BigEndian.PutUint32(k[kAggArgPrefixSz:kAggArgPrefixSz+kAggArgOrdinalSz], ag.argCnt[y])
-	}
-	return ag.insertPreparedArg(mp, y, k, distinct)
-}
-
 func (ag *aggState) fillArgPayload(mp *mpool.MPool, y uint16, val []byte, distinct bool) error {
 	header := kAggArgPrefixSz
 	if !distinct {
@@ -1593,33 +1545,6 @@ func (ag *aggState) fillArgPayload(mp *mpool.MPool, y uint16, val []byte, distin
 		copy(k[kAggArgPrefixSz+kAggArgOrdinalSz:], val)
 	}
 	return ag.insertPreparedArg(mp, y, k, distinct)
-}
-
-func decodeAggStringMetadata(payload []byte) (
-	raw []byte,
-	domain types.RuntimeStringDomain,
-	encoded bool,
-	error error,
-) {
-	if len(payload) < aggStringMetadataHeaderSize ||
-		payload[0] != aggStringMetadataMagic0 ||
-		payload[1] != aggStringMetadataMagic1 ||
-		payload[2] != aggStringMetadataMagic2 {
-		return nil, types.RuntimeStringInherit, false,
-			moerr.NewInvalidInputNoCtx("aggregate string metadata envelope is missing")
-	}
-	if payload[3] != aggStringMetadataVersion {
-		return nil, types.RuntimeStringInherit, false,
-			moerr.NewInvalidInputNoCtx("invalid aggregate string metadata version")
-	}
-	domain = types.RuntimeStringDomain(payload[4])
-	// Wire compatibility: older writers stored a string source in byte 5.
-	// Validate it so corrupt envelopes are still rejected, then drop it.
-	if !domain.Valid() || !types.StringSource(payload[5]).Valid() {
-		return nil, types.RuntimeStringInherit, false,
-			moerr.NewInvalidInputNoCtx("invalid aggregate string metadata")
-	}
-	return payload[aggStringMetadataHeaderSize:], domain, true, nil
 }
 
 func (ag *aggState) fillDistinctArgWithValue(
@@ -3113,19 +3038,7 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 				}
 				continue
 			}
-			bs := vectors[0].GetRawBytesAt(row)
-			var fillErr error
-			if ae.preserveStringMetadata && vectors[0].GetType().Oid.IsMySQLString() {
-				// Every retained string carries the envelope, including rows with
-				// default metadata. Otherwise raw user bytes beginning with the
-				// metadata magic are indistinguishable from an encoded payload.
-				// The domain byte is retired: it is always INHERIT.
-				fillErr = ae.state[x].fillArgWithStringMetadata(
-					ae.mp, y, bs, types.RuntimeStringInherit, distinct)
-			} else {
-				fillErr = ae.state[x].fillArg(ae.mp, y, bs, distinct)
-			}
-			if err := fillErr; err != nil {
+			if err := ae.state[x].fillArg(ae.mp, y, vectors[0].GetRawBytesAt(row), distinct); err != nil {
 				return err
 			}
 			continue
@@ -3353,9 +3266,16 @@ func (ae *aggExec) batchFillOpaqueArgs(offset int, groups []uint64, payloads [][
 }
 
 func (ae *aggExec) batchMergeArgs(next *aggExec, offset int, groups []uint64, distinct bool) error {
+	if offset < 0 || offset > next.GetNumGroups()-len(groups) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	numGroups := uint64(ae.GetNumGroups())
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
+		}
+		if group > numGroups {
+			return mpool.ErrAllocationAccountInvariant
 		}
 
 		x, y := ae.getXY(group - 1)
