@@ -28,10 +28,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -238,6 +240,52 @@ type borrowedDatalinkService struct {
 }
 
 func (f *borrowedDatalinkService) Close(context.Context) { f.closes++ }
+
+func TestNamedDatalinkRangeAfterPeerReplacement(t *testing.T) {
+	ctx := t.Context()
+	args := fileservice.ObjectStorageArguments{Name: "shared", Endpoint: "disk", Bucket: t.TempDir()}
+	root := t.TempDir()
+	mem, disk := toml.ByteSize(fileservice.DisableCacheCapacity), toml.ByteSize(1<<20)
+	reader, err := fileservice.NewS3FS(ctx, args, fileservice.CacheConfig{
+		DiskPath: &root, DiskCapacity: &disk, MemoryCapacity: &mem,
+	}, nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { reader.Close(context.Background()) })
+	reader.SetAsyncUpdate(false)
+	writer, err := fileservice.NewS3FS(ctx, args, fileservice.DisabledCacheConfig, nil, true, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { writer.Close(context.Background()) })
+	write := func(value string) {
+		t.Helper()
+		require.NoError(t, writer.Write(ctx, fileservice.IOVector{FilePath: "key",
+			Entries: []fileservice.IOEntry{{Data: []byte(value), Size: int64(len(value))}}}))
+	}
+	write("01234")
+	for _, hit := range []bool{false, true} {
+		func() {
+			// Warm the canonical path: this tests the named DATALINK guard
+			// independently of FileService's alternate-spelling bypass.
+			v := fileservice.IOVector{FilePath: "key", Policy: fileservice.SkipFullFilePreloads, Entries: []fileservice.IOEntry{{Offset: 1, Size: 3}}}
+			defer v.Release()
+			require.NoError(t, reader.Read(ctx, &v))
+			require.Equal(t, "123", string(v.Entries[0].Data))
+			require.Equal(t, hit, v.Entries[0].WasFromCache())
+		}()
+	}
+	proc := &process.Process{Base: &process.BaseProcess{FileService: reader,
+		SessionInfo: process.SessionInfo{Account: "sys", Role: "moadmin"}}}
+	proc.ReplaceTopCtx(ctx)
+	proc.BuildPipelineContext(ctx)
+	dl, err := NewDatalink("file://shared:/key?offset=1&size=3", proc)
+	require.NoError(t, err)
+	require.NoError(t, writer.Delete(ctx, "key"))
+	_, err = dl.GetBytes(proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "expected a deleted external file, got %v", err)
+	write("abcde")
+	got, err := dl.GetBytes(proc)
+	require.NoError(t, err)
+	require.Equal(t, "bcd", string(got))
+}
 
 func TestDatalinkNamedReadRechecksCurrentIdentity(t *testing.T) {
 	ctx := context.Background()

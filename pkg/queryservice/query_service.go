@@ -71,11 +71,11 @@ func NewQueryService(serviceID string, address string, cfg morpc.Config) (QueryS
 			resp := m.(*pb.Response)
 			if resp.CmdMethod == pb.CmdMethod_GetCacheData {
 				qs.mu.Lock()
-				defer qs.mu.Unlock()
-				release, ok := qs.mu.releaser[resp]
-				if ok {
+				release := qs.mu.releaser[resp]
+				delete(qs.mu.releaser, resp)
+				qs.mu.Unlock()
+				if release != nil {
 					release()
-					delete(qs.mu.releaser, resp)
 				}
 			}
 			pool.ReleaseResponse(resp)
@@ -96,6 +96,9 @@ func (s *queryService) AddHandleFunc(method pb.CmdMethod, h func(context.Context
 
 // SetReleaseFunc implements the QueryService interface.
 func (s *queryService) SetReleaseFunc(resp *pb.Response, f func()) {
+	if f == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.mu.releaser[resp] = f

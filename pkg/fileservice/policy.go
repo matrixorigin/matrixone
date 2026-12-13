@@ -32,6 +32,11 @@ const (
 	// their Data slices, and backing owners valid and unchanged until Write
 	// returns. ReaderForWrite remains a one-shot stream.
 	ReplayDataForDiskCache
+	// MemoryCacheNoEvict allows late reads to allocate only unused cache capacity.
+	MemoryCacheNoEvict
+	// PinnedObjectLifetime allows a late file read to use shared caches. The caller
+	// holds the object's lifetime through the read, and its name is write-once.
+	PinnedObjectLifetime
 )
 
 const (

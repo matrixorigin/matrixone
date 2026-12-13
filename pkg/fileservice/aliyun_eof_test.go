@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -36,6 +37,7 @@ import (
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/aliyun/credentials-go/credentials"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -992,8 +994,10 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 		name       string
 		replayable bool
 		fresh      bool
+		diskCache  bool
 	}{
 		{name: "fresh key with stable entries confirms", replayable: true, fresh: true},
+		{name: "confirmed fresh PUT fills disk cache", replayable: true, fresh: true, diskCache: true},
 		{name: "stable entries without ownership panic on EOF", replayable: true},
 		{name: "one-shot entry on fresh key returns internal error", fresh: true},
 	} {
@@ -1044,7 +1048,17 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 				rawStorage: sdk,
 				storage:    newObjectStorageHTTPTrace(newObjectStorageMetrics(newObjectStorageSemaphore(sdk, 1), "s3")),
 			}
-			ctx := aliyunEOFContext(t)
+			// The 64 MiB transfer and synchronous cache fsync share this context.
+			// The deadline guards against hangs, not slow I/O on a race build.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			if tc.diskCache {
+				cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(2*totalSize), nil, false, nil, "")
+				require.NoError(t, err)
+				require.NotNil(t, cache)
+				fs.diskCache = cache
+				t.Cleanup(func() { fs.Close(context.Background()) })
+			}
 			if tc.fresh {
 				ctx = WithFreshObjectWrite(ctx, "object")
 			}
@@ -1058,6 +1072,17 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 			switch {
 			case wantConfirmation:
 				require.NoError(t, write())
+				if tc.diskCache {
+					require.NoError(t, ctx.Err(), "cache fill needs a live write context")
+					file, err := os.Open(fs.diskCache.pathForFile("object"))
+					require.NoError(t, err)
+					defer file.Close()
+					cachedCRC := crc64.New(table)
+					n, err := io.Copy(cachedCRC, file)
+					require.NoError(t, err)
+					require.EqualValues(t, totalSize, n)
+					require.Equal(t, wantSum, cachedCRC.Sum64())
+				}
 			case tc.fresh:
 				err := write()
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), "got %v", err)
