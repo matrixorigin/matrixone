@@ -269,7 +269,7 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   (`apply_host_post_filter_locked`) replaces each of them with a sentinel whenever a filter is
   present, so a filter the probed lists do not hold returns no row instead of an error.
 - Knob mapping: `n_probes = nprobe`; `k` = the candidate budget, at most the rows the probed
-  lists hold: the sum of the `n_probes` smallest non-empty lists (`ivf_probed_rows_lower_bound`,
+  lists hold: the sum of the `n_probes` smallest lists, empty ones included (`ivf_probed_rows_lower_bound`,
   `cgo/cuvs/index_base.hpp`; also the GPU ivf_flat index). Asked for more, cuVS returned slots that
   are not neighbors: none at all after smaller searches, rows with valid-looking ids beyond one
   list's rows with garbage distances, or duplicate ids on ivf_flat; the intermittent "vector
@@ -739,11 +739,11 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   limit or by the vector dimension, are ordinary allocations: the hnsw result keys and
   distances (`LIMIT` entries) and the exact search's one stored-vector buffer (at most
   dimension × 8 bytes, freed when the search returns).
-- 2026-12-13 (#34195 review): the GPU IVF cap leaves empty lists out of its sum because a
-  GPU IVF index has none. cuVS selects lists by centroid distance whatever their size, so an
-  empty list among the probed ones would make the cap exceed the rows probed. Both GPU builds
-  require at least `n_lists` rows, and cuVS trains its centers with balanced k-means, which
-  gives every center its share of the training rows, so no list is left empty; no code change.
+- 2026-12-13 (#34195 review): the GPU IVF cap counts empty lists in its sum. cuVS selects lists
+  by centroid distance whatever their size and assigns the rows to the trained centers in a
+  separate step, so a list may be empty and be probed; leaving it out of the sum let the cap
+  exceed the rows probed. Balanced k-means makes empty lists rare, so counting them costs
+  nothing in practice; a search whose probes include empty lists is capped lower.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped
