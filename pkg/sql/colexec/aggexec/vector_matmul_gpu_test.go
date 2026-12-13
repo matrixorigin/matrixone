@@ -61,7 +61,7 @@ func vmGPURun(t *testing.T, mp *mpool.MPool, vt types.Type, toCell func([]float3
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(groups))
-		require.NoError(t, exec.SetExtraInformation(cfg, 0))
+		require.NoError(t, exec.Configure(cfg))
 		return exec.(*vectorMatmulExec)
 	}
 	build := func(lo, hi int) []*vector.Vector {

@@ -52,7 +52,7 @@ func vmExec(t *testing.T, mp *mpool.MPool, idType types.Type, groups int, cfg []
 	exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{idType, vmVecType()})
 	require.NoError(t, err)
 	require.NoError(t, exec.GroupGrow(groups))
-	require.NoError(t, exec.SetExtraInformation(cfg, 0))
+	require.NoError(t, exec.Configure(cfg))
 	return exec.(*vectorMatmulExec)
 }
 
@@ -236,7 +236,7 @@ func TestVectorMatmulIntermediateRoundTrip(t *testing.T) {
 	dst, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vmVecType()})
 	require.NoError(t, err)
 	defer dst.Free()
-	require.NoError(t, dst.SetExtraInformation(cfg, 0))
+	require.NoError(t, dst.Configure(cfg))
 	require.NoError(t, dst.UnmarshalFromReader(bytes.NewReader(buf.Bytes()), mp))
 	require.Equal(t, want, vmFlush(t, mp, dst))
 	require.Equal(t, []string{`[[["8",-2],["7",-1],["9",0]]]`, `[[]]`}, want)
@@ -256,7 +256,7 @@ func TestVectorMatmulAccountedFill(t *testing.T) {
 
 	exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_varchar.ToType(), vmVecType()})
 	require.NoError(t, err)
-	require.NoError(t, exec.SetExtraInformation(vmConfig(2, [][]float32{{1, 0, 0, 0}}), 0))
+	require.NoError(t, exec.Configure(vmConfig(2, [][]float32{{1, 0, 0, 0}})))
 	require.NoError(t, exec.(AllocationAccountOwner).SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(1))
 
@@ -418,7 +418,6 @@ func TestVectorMatmulConfigErrors(t *testing.T) {
 	mp := mpool.MustNewZero()
 	exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 	require.NoError(t, err)
-	require.Error(t, exec.SetExtraInformation("not bytes", 0))
 	_, err = exec.Flush()
 	require.ErrorContains(t, err, "configuration is not set")
 	exec.Free()
@@ -449,7 +448,7 @@ func TestVectorMatmulAccountedMerge(t *testing.T) {
 	mk := func() *vectorMatmulExec {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vmVecType()})
 		require.NoError(t, err)
-		require.NoError(t, exec.SetExtraInformation(cfg, 0))
+		require.NoError(t, exec.Configure(cfg))
 		require.NoError(t, exec.(AllocationAccountOwner).SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(2))
 		return exec.(*vectorMatmulExec)
@@ -504,7 +503,7 @@ func TestVectorMatmulEmptyIDSharesOffset(t *testing.T) {
 			mk := func(topk int) *vectorMatmulExec {
 				exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_varchar.ToType(), vmVecType()})
 				require.NoError(t, err)
-				require.NoError(t, exec.SetExtraInformation(vmConfig(topk, query), 0))
+				require.NoError(t, exec.Configure(vmConfig(topk, query)))
 				if accounted {
 					require.NoError(t, exec.(AllocationAccountOwner).SetAllocationAccount(allocation))
 				}
@@ -646,7 +645,7 @@ func TestVectorMatmulLaneOverflowScoresExactDistance(t *testing.T) {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.SetExtraInformation(EncodeVectorMatmulConfig(int64(topk), string(q), "", false), 0))
+		require.NoError(t, exec.Configure(EncodeVectorMatmulConfig(int64(topk), string(q), "", false)))
 		return exec.(*vectorMatmulExec)
 	}
 	idv := vector.NewVec(types.T_int64.ToType(), mp)
@@ -857,7 +856,7 @@ func TestVectorMatmulPreflightMergeAdmitsOrder(t *testing.T) {
 				agg, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vmVecType()})
 				require.NoError(t, err)
 				exec := agg.(*vectorMatmulExec)
-				require.NoError(t, exec.SetExtraInformation(cfg, 0))
+				require.NoError(t, exec.Configure(cfg))
 				if err := exec.SetAllocationAccount(allocation); err != nil {
 					exec.Free()
 					return nil, err
@@ -984,7 +983,7 @@ func TestVectorMatmulPlainTypes(t *testing.T) {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.SetExtraInformation(EncodeVectorMatmulConfig(k, string(q), "", false), 0))
+		require.NoError(t, exec.Configure(EncodeVectorMatmulConfig(k, string(q), "", false)))
 		idv := vector.NewVec(types.T_int64.ToType(), mp)
 		vv := vector.NewVec(vt, mp)
 		for i, row := range rows {
@@ -1060,7 +1059,7 @@ func TestVectorMatmulConfigShared(t *testing.T) {
 		wg.Add(1)
 		go func(e *vectorMatmulExec) {
 			defer wg.Done()
-			require.NoError(t, e.SetExtraInformation(cfg, 0))
+			require.NoError(t, e.Configure(cfg))
 		}(execs[i])
 	}
 	wg.Wait()
@@ -1068,7 +1067,7 @@ func TestVectorMatmulConfigShared(t *testing.T) {
 		require.Same(t, execs[0].cfg, e.cfg)
 	}
 	// setting the configuration again keeps one hold per executor
-	require.NoError(t, execs[0].SetExtraInformation(cfg, 0))
+	require.NoError(t, execs[0].Configure(cfg))
 	vectorMatmulConfigs.Lock()
 	require.Len(t, vectorMatmulConfigs.m, 1)
 	vectorMatmulConfigs.Unlock()
@@ -1076,7 +1075,7 @@ func TestVectorMatmulConfigShared(t *testing.T) {
 	// another column type is another entry
 	other, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), types.New(types.T_array_float4, vmDim, 0)})
 	require.NoError(t, err)
-	require.NoError(t, other.SetExtraInformation(cfg, 0))
+	require.NoError(t, other.Configure(cfg))
 	require.NotSame(t, execs[0].cfg, other.(*vectorMatmulExec).cfg)
 	other.Free()
 
@@ -1090,7 +1089,7 @@ func TestVectorMatmulConfigShared(t *testing.T) {
 	bad := vmConfig(0, [][]float32{{1, 0, 0, 0}})
 	for i := 0; i < 2; i++ {
 		e := mk()
-		require.Error(t, e.SetExtraInformation(bad, 0))
+		require.Error(t, e.Configure(bad))
 		e.Free()
 	}
 	vectorMatmulConfigs.Lock()
@@ -1157,7 +1156,7 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 		agg, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vmVecType()})
 		require.NoError(t, err)
 		exec := agg.(*vectorMatmulExec)
-		require.NoError(t, exec.SetExtraInformation(gpuCfg, 0))
+		require.NoError(t, exec.Configure(gpuCfg))
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(1))
 		vecs := vmVectors(t, mp, []int64{1, 2}, [][]float32{{1, 0, 0, 0}, {2, 0, 0, 0}})
@@ -1315,7 +1314,7 @@ func TestVectorMatmulMetrics(t *testing.T) {
 			require.NoError(t, err)
 			exec := agg.(*vectorMatmulExec)
 			require.NoError(t, exec.GroupGrow(1))
-			require.NoError(t, exec.SetExtraInformation(cfg, 0))
+			require.NoError(t, exec.Configure(cfg))
 			idv, vv := vector.NewVec(types.T_int64.ToType(), mp), vector.NewVec(vt, mp)
 			for i, r := range rows {
 				require.NoError(t, vector.AppendFixed(idv, int64(i), false, mp))
@@ -1729,10 +1728,10 @@ func TestVectorMatmulConfigAdmission(t *testing.T) {
 		exec := ag.(*vectorMatmulExec)
 		freeExec := releaser(t, exec.Free)
 		// a larger configuration replaces the charge; one beyond the account releases it
-		require.NoError(t, exec.SetExtraInformation(EncodeVectorMatmulBinaryConfig(1, types.ArrayToBytes(ones(64)), "", false), 0))
+		require.NoError(t, exec.Configure(EncodeVectorMatmulBinaryConfig(1, types.ArrayToBytes(ones(64)), "", false)))
 		require.Equal(t, exec.configBytes(), account.Snapshot().Used)
 		big := EncodeVectorMatmulBinaryConfig(1, types.ArrayToBytes(ones(4*4000)), "", false)
-		require.ErrorIs(t, exec.SetExtraInformation(big, 0), mpool.ErrAllocationAccountCapacity)
+		require.ErrorIs(t, exec.Configure(big), mpool.ErrAllocationAccountCapacity)
 		require.Nil(t, exec.cfg)
 		require.Zero(t, account.Snapshot().Used)
 		freeExec()
@@ -1750,7 +1749,7 @@ func TestVectorMatmulQueryNarrowsToInfinity(t *testing.T) {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), types.New(oid, 1, 0)})
 		require.NoError(t, err)
 		defer exec.Free()
-		return exec.SetExtraInformation(cfg, 0)
+		return exec.Configure(cfg)
 	}
 	for _, gpu := range []bool{false, true} {
 		for _, tc := range []struct {
@@ -1910,7 +1909,7 @@ func TestVectorMatmulFillIDNotCopied(t *testing.T) {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_text.ToType(), vmVecType()})
 		require.NoError(t, err)
 		ex := exec.(*vectorMatmulExec)
-		require.NoError(t, ex.SetExtraInformation(cfg, 0))
+		require.NoError(t, ex.Configure(cfg))
 		require.NoError(t, ex.SetAllocationAccount(vmAllocation(t)))
 		require.NoError(t, ex.GroupGrow(1))
 		long := strings.Repeat("x", size)
@@ -1931,7 +1930,7 @@ func TestVectorMatmulFillIDNotCopied(t *testing.T) {
 	require.NoError(t, err)
 	ex := exec.(*vectorMatmulExec)
 	defer ex.Free()
-	require.NoError(t, ex.SetExtraInformation(vmConfig(2, [][]float32{{1, 0, 0, 0}}), 0))
+	require.NoError(t, ex.Configure(vmConfig(2, [][]float32{{1, 0, 0, 0}})))
 	require.NoError(t, ex.GroupGrow(1))
 	u := types.Uuid{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}
 	idv := vector.NewVec(types.T_uuid.ToType(), mp)
@@ -1991,7 +1990,7 @@ func vmFlushGoAllocation(t *testing.T, scale float32) {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_varchar.ToType(), vmVecType()})
 		require.NoError(t, err)
 		ex := exec.(*vectorMatmulExec)
-		require.NoError(t, ex.SetExtraInformation(vmConfig(topk, queries), 0))
+		require.NoError(t, ex.Configure(vmConfig(topk, queries)))
 		require.NoError(t, ex.SetAllocationAccount(vmAllocation(t)))
 		require.NoError(t, ex.GroupGrow(2))
 		ids := make([]string, 2*topk)

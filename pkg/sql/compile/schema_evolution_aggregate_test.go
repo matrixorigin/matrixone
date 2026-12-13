@@ -53,7 +53,7 @@ func TestSchemaEvolutionAggregateOracle(t *testing.T) {
 	node := &plan.Node{TableDef: def}
 	for _, name := range []string{"starcount", "count", "min", "max"} {
 		node.AggList = append(node.AggList, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name}, Args: []*plan.Expr{flag},
+			Func: testAggObjectRef(name), Args: []*plan.Expr{flag},
 		}}})
 	}
 	write := func(id int64, hasFlag, isNull bool) objectio.BlockInfo {

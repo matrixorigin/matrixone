@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/binary"
 	"strings"
 	"testing"
 
@@ -250,13 +249,10 @@ func requireSingleGroupConcatOrderKeyType(t *testing.T, logicPlan *planpb.Plan, 
 			if fn == nil || fn.Func == nil || fn.Func.ObjName != NameGroupConcat {
 				continue
 			}
-			require.Equal(t, planpb.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER, fn.AggConfigType)
-			require.GreaterOrEqual(t, len(fn.AggConfig), 14)
-			require.Equal(t, groupConcatOrderConfigVersion, fn.AggConfig[0])
-			orderCount := int(binary.BigEndian.Uint32(fn.AggConfig[5:9]))
-			require.Equal(t, 1, orderCount)
-			indexOffset := 9 + orderCount
-			argIndex := int(binary.BigEndian.Uint32(fn.AggConfig[indexOffset : indexOffset+4]))
+			require.True(t, isGroupConcatOrdered(fn))
+			order := fn.AggConfig.GetGroupConcat().Order
+			require.Len(t, order, 1)
+			argIndex := int(order[0].ArgIndex)
 			require.Less(t, argIndex, len(fn.Args))
 			found = append(found, fn.Args[argIndex])
 		}

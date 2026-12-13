@@ -614,7 +614,7 @@ func (e *exporter) aggregate(n *planpb.Node) (*spb.Rel, error) {
 		if f == nil || f.Func == nil {
 			return nil, moerr.NewInternalErrorNoCtxf("substrait: aggregate %d is not a function", i)
 		}
-		if uint64(f.Func.Obj)&function.Distinct != 0 || len(f.AggConfig) != 0 {
+		if uint64(f.Func.Obj)&function.Distinct != 0 || f.AggConfig != nil {
 			return nil, notEligiblef(EligibilityOperator, "unsupported aggregate form %q", f.Func.ObjName)
 		}
 		name, ok := aggregateName(f.Func.ObjName)

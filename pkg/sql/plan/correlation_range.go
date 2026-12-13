@@ -26,7 +26,7 @@ func canRestoreAggregateResults(aggregates []*plan.Expr) bool {
 	for _, agg := range aggregates {
 		fn := agg.GetF()
 		if fn == nil || fn.Func == nil ||
-			aggexec.GetEmptyResultKind(fn.Func.Obj&function.DistinctMask) == aggexec.EmptyResultUnsupported {
+			aggexec.TraitsOf(fn.Func.Obj&function.DistinctMask).EmptyResult == aggexec.EmptyResultUnsupported {
 			return false
 		}
 	}

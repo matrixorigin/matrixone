@@ -97,17 +97,3 @@ func SnapshotWindowPrefix(dst, src AggFuncExec, dstGroup, srcGroup int) error {
 	}
 	return nil
 }
-
-// FullPartitionWindowAggregate identifies aggregates without per-output-row
-// side effects when every output row sees the same complete frame.
-func FullPartitionWindowAggregate(id int64) bool {
-	switch id {
-	case AggIdOfCountStar, AggIdOfCountColumn, AggIdOfSum, AggIdOfAvg, AggIdOfMin, AggIdOfMax:
-		return true
-	case AggIdOfBitmapOr:
-		return true
-	case AggIdOfBitmapConstruct:
-		return true
-	}
-	return false
-}

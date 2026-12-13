@@ -3166,7 +3166,7 @@ func (builder *QueryBuilder) aggOutputInvariantToMatcherFilter(aggNode *plan.Nod
 	}
 	for _, agg := range aggNode.AggList {
 		fn := agg.GetF()
-		if fn == nil || fn.Func == nil || !safeAggForFullTextDriver(fn.Func.ObjName) || len(fn.Args) != 1 {
+		if !safeAggForFullTextDriver(fn) || len(fn.Args) != 1 {
 			return false
 		}
 		m, safe := wrappedMatchDropSafe(fn.Args[0])
@@ -3200,8 +3200,8 @@ func (builder *QueryBuilder) aggOutputInvariantToMatcherFilter(aggNode *plan.Nod
 // an absent/0 relevance, changing neither the max nor the sum). MIN/AVG/COUNT do NOT -- MIN(match)>0
 // means EVERY row in the group matches, and AVG/COUNT change value once the non-matchers are dropped
 // -- so those are left to raise 20105 rather than being silently filtered to matchers.
-func safeAggForFullTextDriver(name string) bool {
-	return name == "max" || name == "sum"
+func safeAggForFullTextDriver(fn *plan.Function) bool {
+	return IsBuiltinFunction(fn, function.MAX, function.SUM)
 }
 
 // getFullTextMatchFromAggHaving collects the fulltext_match inside a MAX/SUM aggregate that a
@@ -3235,7 +3235,7 @@ func (builder *QueryBuilder) getFullTextMatchFromAggHaving(havingPreds []*plan.E
 				aggfn = unwrapMonotoneScalar(aggNode.AggList[col.ColPos]).GetF()
 			}
 		}
-		if aggfn == nil || aggfn.Func == nil || !safeAggForFullTextDriver(aggfn.Func.ObjName) || len(aggfn.Args) != 1 {
+		if !safeAggForFullTextDriver(aggfn) || len(aggfn.Args) != 1 {
 			return nil
 		}
 		return monotoneWrappedFullTextMatch(aggfn.Args[0])

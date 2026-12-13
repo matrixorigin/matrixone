@@ -131,8 +131,9 @@ message Aggregate {
   int64 op = 1;
   bool dist = 2;
   repeated plan.Expr expr = 3;
+  // The configuration compile evaluated; its header says which kind.
   bytes config = 4;
-  plan.AggregateConfigType config_type = 5;
+  reserved 5;
   // Required for decimal statistical descriptors whose final result ABI changed.
   // Absence identifies a legacy sender; partial-state encoding is unchanged.
   plan.Type result_type = 6;

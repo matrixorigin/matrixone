@@ -6687,8 +6687,7 @@ func canPreserveParallelUnionAllBranches(node *plan.Node) bool {
 }
 
 func (c *Compile) canCompileParallelUnionAllAggregate(node *plan.Node) bool {
-	return !hasOrderedGroupConcat(node) && !hasOrderedSetPercentile(node) &&
-		!hasQuantileExactWeighted(node) &&
+	return !hasSingleStageAggregate(node) &&
 		!plan2.RequiresSingleStageDistinctAgg(node)
 }
 
@@ -8469,8 +8468,7 @@ func (c *Compile) compileGroupWithoutShuffle(
 	ns []*plan.Node,
 	distinctRequiresSingleStage bool,
 ) []*Scope {
-	if hasOrderedGroupConcat(node) || hasOrderedSetPercentile(node) ||
-		hasQuantileExactWeighted(node) {
+	if hasSingleStageAggregate(node) {
 		return c.compileOrderedAggregateSingleStage(node, ss, ns)
 	}
 	if c.IsSingleScope(ss) {
@@ -8727,38 +8725,20 @@ func (c *Compile) compileOrderedAggregateSingleStage(
 	return []*Scope{rs}
 }
 
-func hasOrderedGroupConcat(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil &&
-			fn.Func.ObjName == plan2.NameGroupConcat &&
-			fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
-			return true
-		}
-	}
-	return false
-}
-
-func hasOrderedSetPercentile(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil {
-			switch fn.Func.ObjName {
-			case plan2.NamePercentileCont, plan2.NamePercentileDisc:
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hasQuantileExactWeighted reports whether this aggregate node evaluates the
-// exact weighted percentile aggregate anywhere in its list.
-func hasQuantileExactWeighted(node *plan.Node) bool {
+// hasSingleStageAggregate reports whether an aggregate of node runs in one
+// stage: its traits say so, or it has an ORDER BY (an ordered GROUP_CONCAT),
+// whose partial states cannot be merged in order.
+func hasSingleStageAggregate(node *plan.Node) bool {
 	if node == nil {
 		return false
 	}
 	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil &&
-			strings.EqualFold(fn.Func.ObjName, plan2.NameQuantileExactWeighted) {
+		fn := agg.GetF()
+		if fn == nil || fn.Func == nil {
+			continue
+		}
+		if fn.GetAggConfig().GetGroupConcat().GetConcatArgCount() > 0 ||
+			aggexec.TraitsOf(int64(uint64(fn.Func.Obj)&function.DistinctMask)).SingleStage {
 			return true
 		}
 	}
@@ -10509,13 +10489,13 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 	columnMap := make(map[int]int)
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
-		name := agg.F.Func.ObjName
+		fid, _ := plan2.BuiltinFunctionID(agg.F)
 		args := agg.F.Args[0]
-		switch name {
-		case "starcount":
+		switch fid {
+		case function.STARCOUNT:
 			partialResults[i] = int64(0)
 			partialResultTypes[i] = types.T_int64
-		case "count":
+		case function.COUNT:
 			if (uint64(agg.F.Func.Obj) & function.Distinct) != 0 {
 				return nil, nil, nil
 			} else {
@@ -10554,7 +10534,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 					columnMap[colPos] = int(node.TableDef.Cols[colPos].Seqnum)
 				}
 			}
-		case "min", "max":
+		case function.MIN, function.MAX:
 			partialResults[i] = nil
 			col, ok := args.Expr.(*plan.Expr_Col)
 			if !ok {
@@ -10579,7 +10559,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 }
 
 func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int, readSpec *objectio.ColumnReadSpec) error {
-	if len(node.AggList) == 1 && node.AggList[0].Expr.(*plan.Expr_F).F.Func.ObjName == "starcount" {
+	if len(node.AggList) == 1 && plan2.IsBuiltinFunction(node.AggList[0].GetF(), function.STARCOUNT) {
 		partialResults[0] = partialResults[0].(int64) + int64(blk.MetaLocation().Rows())
 		return nil
 	}
@@ -10595,34 +10575,34 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	blkMeta := objMeta.MustDataMeta().GetBlockMeta(uint32(location.ID()))
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
-		name := agg.F.Func.ObjName
+		fid, _ := plan2.BuiltinFunctionID(agg.F)
 		var colMeta objectio.ColumnMeta
 		var zm objectio.ZoneMap
-		if name != "starcount" {
+		if fid != function.STARCOUNT {
 			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
 			colMeta, err = objectio.ResolveColumnMeta(readSpec, blkMeta, uint16(columnMap[int(col.Col.ColPos)]))
 			if err != nil {
 				return err
 			}
-			if name != "count" {
+			if fid != function.COUNT {
 				zm = colMeta.ZoneMap()
 				if !zm.IsInited() && colMeta.NullCnt() == blkMeta.GetRows() {
 					continue
 				}
-				if !zm.IsInited() || name == "max" && !colMeta.HasExactZoneMapMax() {
+				if !zm.IsInited() || fid == function.MAX && !colMeta.HasExactZoneMapMax() {
 					return moerr.NewInternalErrorNoCtx("aggregate requires exact zone map bounds")
 				}
 			}
 		}
-		switch name {
-		case "starcount":
+		switch fid {
+		case function.STARCOUNT:
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-		case "count":
+		case function.COUNT:
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
 			nullCnt := colMeta.NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
-		case "min", "max":
-			if err := mergeZoneMapPartial(name == "min", zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+		case function.MIN, function.MAX:
+			if err := mergeZoneMapPartial(fid == function.MIN, zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
 				return err
 			}
 		}
