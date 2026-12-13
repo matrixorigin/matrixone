@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -300,9 +301,7 @@ func TestRemoteStatsSampleVisibility(t *testing.T) {
 	require.NotEmpty(t, observation.ByteRangeMap)
 }
 
-// The shard service reports the time a forwarded read blocks. The rest of the
-// request, such as decoding the response, must not become wait on the way.
-func TestForwardReadAddsNoWait(t *testing.T) {
+func newForwardReadTableForTest(t *testing.T) *txnTableDelegate {
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	origin := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	op := txn.op.(*mock_frontend.MockTxnOperator)
@@ -311,7 +310,13 @@ func TestForwardReadAddsNoWait(t *testing.T) {
 	origin.remoteWorkspace = true
 	txn.proc.Base.TxnOperator = op
 	origin.proc.Store(txn.proc)
-	tbl := &txnTableDelegate{origin: origin}
+	return &txnTableDelegate{origin: origin}
+}
+
+// The shard service reports the time a forwarded read blocks. The rest of the
+// request, such as decoding the response, must not become wait on the way.
+func TestForwardReadAddsNoWait(t *testing.T) {
+	tbl := newForwardReadTableForTest(t)
 	failure := errors.New("shard unavailable")
 
 	synctest.Test(t, func(t *testing.T) {
@@ -333,4 +338,101 @@ func TestForwardReadAddsNoWait(t *testing.T) {
 			require.Equal(t, 3*time.Second, time.Since(start))
 		}
 	})
+}
+
+// The read that ends a remote stream also closes it, so the wait of the close
+// request is a wait of that read. The sleeps run on a fake clock, so the sums
+// are exact.
+func TestShardingReaderReportsCloseWait(t *testing.T) {
+	const (
+		buildWait = 1 * time.Second
+		nextWait  = 2 * time.Second
+		closeWait = 4 * time.Second
+		work      = 8 * time.Second // encoding by a local replica
+	)
+	failure := errors.New("shard unavailable")
+	ended := true
+	endOfStream := types.EncodeBool(&ended)
+
+	for _, tc := range []struct {
+		name               string
+		buildErr, nextErr  error
+		response           []byte
+		cancelled, badData bool
+		wait, work         time.Duration
+	}{
+		{name: "end of stream", response: endOfStream,
+			wait: buildWait + nextWait + closeWait, work: work},
+		{name: "read fails", nextErr: failure,
+			wait: buildWait + nextWait + closeWait, work: work},
+		{name: "read is cancelled", nextErr: context.Canceled, cancelled: true,
+			wait: buildWait + nextWait + closeWait, work: work},
+		{name: "response is truncated", badData: true,
+			wait: buildWait + nextWait + closeWait, work: work},
+		{name: "build fails", buildErr: failure,
+			wait: buildWait + closeWait},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := newForwardReadTableForTest(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				closes := 0
+				block := func(ctx context.Context, d time.Duration) {
+					wait := fileservice.ReadWaitTrackerFromContext(ctx)
+					defer wait.Stop(wait.Start())
+					time.Sleep(d)
+				}
+				tbl.shard.service = pkReadTestTransport{read: func(ctx context.Context, req shardservice.ReadRequest) error {
+					switch req.Method {
+					case shardservice.ReadBuildReader:
+						block(ctx, buildWait)
+						if tc.buildErr != nil {
+							return tc.buildErr
+						}
+						req.Apply(make([]byte, 16))
+					case shardservice.ReadNext:
+						block(ctx, nextWait)
+						time.Sleep(work)
+						if tc.cancelled {
+							cancel()
+						}
+						if tc.nextErr != nil {
+							return tc.nextErr
+						}
+						req.Apply(tc.response)
+					case shardservice.ReadClose:
+						closes++
+						// The close has its own time limit and outlives the read's cancellation.
+						require.NoError(t, ctx.Err())
+						deadline, ok := ctx.Deadline()
+						require.True(t, ok)
+						require.Equal(t, 10*time.Second, time.Until(deadline))
+						block(ctx, closeWait)
+					}
+					return nil
+				}}
+				reader := &shardingLocalReader{
+					tblDelegate:   tbl,
+					remoteRelData: readutil.NewBlockListRelationData(1),
+				}
+
+				ctx, tracker := fileservice.WithReadWaitTracking(ctx)
+				start := time.Now()
+				isEnd, err := reader.Read(ctx, nil, nil, nil, nil)
+				switch {
+				case tc.badData:
+					require.ErrorContains(t, err, "truncated sharding read response")
+				case tc.buildErr != nil:
+					require.ErrorIs(t, err, tc.buildErr)
+				default:
+					require.ErrorIs(t, err, tc.nextErr)
+				}
+				require.Equal(t, err == nil, isEnd)
+				require.Equal(t, 1, closes)
+				require.Equal(t, tc.wait, tracker.Elapsed())
+				require.Equal(t, tc.wait+tc.work, time.Since(start))
+			})
+		})
+	}
 }

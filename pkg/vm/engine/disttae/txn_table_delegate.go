@@ -1451,7 +1451,7 @@ func (r *shardingLocalReader) Read(
 ) (isEnd bool, err error) {
 	defer func() {
 		if err != nil || isEnd {
-			r.close()
+			r.close(ctx)
 		}
 	}()
 
@@ -1524,16 +1524,19 @@ func (r *shardingLocalReader) Read(
 }
 
 func (r *shardingLocalReader) Close() error {
-	return r.close()
+	return r.close(context.Background())
 }
 
-func (r *shardingLocalReader) close() error {
+// close releases the reader. It keeps the values of ctx, so a read that ends the
+// stream also reports the wait of the close request. It does not keep the
+// cancellation: a cancelled read must still release the remote stream.
+func (r *shardingLocalReader) close(ctx context.Context) error {
 	if !r.closed {
 		if r.lrd != nil {
 			r.lrd.Close()
 		}
 		if r.remoteRelData != nil {
-			ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second*10, moerr.CauseShardingLocalReader)
+			ctx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), time.Second*10, moerr.CauseShardingLocalReader)
 			defer cancel()
 
 			err := r.tblDelegate.forwardRead(
