@@ -4605,6 +4605,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.optimizerHints.pushDownLimitToScan = 1
 		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
 	}
+	if standaloneSelect && !builder.sqlCalcFoundRows && !builder.isForUpdate && len(builder.qry.Steps) == 1 {
+		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
+	}
 	builder.deduplicateRangeScalarKeys()
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
@@ -14543,6 +14546,11 @@ func groupingSetSelectListMayExposeName(selectList tree.SelectExprs, name string
 // unaliased source column and no explicit alias shadows it. Such expressions
 // can stay above the UNION; all uncertain cases are resolved in real branches.
 func groupingSetOrderCanBindAboveUnion(selectList tree.SelectExprs, astExpr tree.Expr) bool {
+	// ORDER BY aggregates must read the rows of each grouping set. A column
+	// with the same name above the UNION only holds the grouped output value.
+	if exprHasPendingAggregate(astExpr) {
+		return false
+	}
 	naturalOutputs := make(map[string]int)
 	explicitAliases := make(map[string]struct{})
 	for _, selectExpr := range selectList {

@@ -994,10 +994,6 @@ func (e *bmpConstructExec) BatchFill(offset int, groups []uint64, vectors []*vec
 	return nil
 }
 
-func (e *bmpConstructExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return e.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (e *bmpConstructExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*bmpConstructExec)
 	return e.batchMerge(&other.bmpExecCommon, offset, groups)
@@ -1104,10 +1100,6 @@ func (e *bmpOrExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vec
 		}
 	}
 	return nil
-}
-
-func (e *bmpOrExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return e.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
 }
 
 func (e *bmpOrExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {

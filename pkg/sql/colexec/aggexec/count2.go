@@ -15,48 +15,148 @@
 package aggexec
 
 import (
-	"math"
 	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-type countStarExec struct {
-	aggExec
-	extra int64
+func init() {
+	RegisterAggregate(AggIdOfCountStar, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
+		return countStarDef(args), nil
+	}))
+	RegisterAggregate(AggIdOfCountColumn, func(args []types.Type) (*AggregateDef, error) {
+		return countColumnDef(args, false)
+	})
+	RegisterAggregate(AggIdOfCountNullRows, func(args []types.Type) (*AggregateDef, error) {
+		return countColumnDef(args, true)
+	})
 }
 
-func (exec *countStarExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	x, y := exec.getXY(uint64(groupIndex))
-	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
-	vals[y] += 1
-	return nil
-}
-
-func (exec *countStarExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	x, y := exec.getXY(uint64(groupIndex))
-	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
-	vals[y] += int64(vectors[0].Length())
-	return nil
-}
-
-func (exec *countStarExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	exec.countRows(groups)
-	return nil
-}
-
-// BatchFillCounted adds the caller's row counts (CountGroupRows) to a state
-// of a few groups, which then needs no count of its own.
-func (exec *countStarExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
-	if !narrowDenseApplies(exec.state, false) {
-		return exec.BatchFill(offset, groups, vectors)
+// countDef is the part COUNT(*) and COUNT(x) share: one int64 count per
+// group, 0 for a group no row reached, which is the result. A statistics
+// partial result is a count added to every group.
+func countDef(args []types.Type) *AggregateDef {
+	return &AggregateDef{
+		Args:   args,
+		Result: types.T_int64.ToType(),
+		State:  []StateColumn{{Type: types.T_int64.ToType(), Init: InitZero}},
+		Combine: func(dst *States, groups []uint64, src *States, srcOffset int) error {
+			lastX := -1
+			var vals []int64
+			for i, grp := range groups {
+				if grp == GroupNotMatched {
+					continue
+				}
+				x1, y1 := dst.Pos(grp - 1)
+				if x1 != lastX {
+					lastX = x1
+					vals = chunkArr[int64](dst.Column(x1, 0))
+				}
+				x2, y2 := src.Pos(uint64(srcOffset + i))
+				vals[y1] += chunkRows[int64](src.Column(x2, 0))[y2]
+			}
+			return nil
+		},
+		Props: AggregateProps{
+			CountsDistinct: true,
+			StatsSeed: func(seed *States, value any) error {
+				count, ok := value.(int64)
+				if !ok {
+					return moerr.NewInternalErrorNoCtxf("invalid extra information type %T", value)
+				}
+				chunkArr[int64](seed.Column(0, 0))[0] = count
+				return nil
+			},
+		},
 	}
-	exec.addCounts(counts)
-	return nil
+}
+
+// addGroupCount adds n to the count of the zero-based group.
+func addGroupCount(s *States, group uint64, n int) {
+	x, y := s.Pos(group)
+	chunkArr[int64](s.Column(x, 0))[y] += int64(n)
+}
+
+// countStarDef counts rows.
+func countStarDef(args []types.Type) *AggregateDef {
+	def := countDef(args)
+	def.Props.RowsOnly = true
+	def.Step = func(s *States, _ int, groups []uint64, _ []*vector.Vector) error {
+		s.ae.countRows(groups)
+		return nil
+	}
+	def.Kernels.StepGroup = func(s *States, group uint64, _, n int, _ []*vector.Vector) error {
+		addGroupCount(s, group, n)
+		return nil
+	}
+	// A state of a few groups adds the caller's counts and counts nothing.
+	def.Kernels.StepCounted = func(s *States, _ int, groups []uint64, _ []*vector.Vector, counts *[RowCountSlots]int64) error {
+		if narrowDenseApplies(s.ae.state, false) {
+			s.ae.addCounts(counts)
+		} else {
+			s.ae.countRows(groups)
+		}
+		return nil
+	}
+	return def
+}
+
+// countColumnDef counts the rows where args[0] is not NULL, or, for
+// nullRows (AggIdOfCountNullRows), where it is: a COUNT(x) is then the rows
+// of its group less those, and a column without NULLs costs nothing per row.
+// Under DISTINCT it counts distinct argument tuples without a NULL.
+func countColumnDef(args []types.Type, nullRows bool) (*AggregateDef, error) {
+	def := countDef(args)
+	if nullRows {
+		def.Step = func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			vec := args[0]
+			switch {
+			case vec.IsConstNull():
+				s.ae.countRows(groups)
+			case vec.IsConst() || !vec.HasNull():
+			default:
+				s.ae.countNullRows(groups, offset, vec.GetNulls().GetBitmap())
+			}
+			return nil
+		}
+		def.Kernels.StepGroup = func(s *States, group uint64, offset, n int, args []*vector.Vector) error {
+			addGroupCount(s, group, n-nonNullRows(args[0], offset, n))
+			return nil
+		}
+		return def, nil
+	}
+	// A column without NULLs counts as COUNT(*) does. The NULL-aware loop
+	// runs only for a batch that has one. A constant that is not NULL has
+	// none, whatever its bitmap holds.
+	def.Step = func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+		vec := args[0]
+		switch {
+		case vec.IsConstNull():
+		case vec.IsConst() || !vec.HasNull():
+			s.ae.countRows(groups)
+		default:
+			s.ae.countNonNullRows(groups, offset, vec.GetNulls().GetBitmap())
+		}
+		return nil
+	}
+	def.Kernels.StepGroup = func(s *States, group uint64, offset, n int, args []*vector.Vector) error {
+		addGroupCount(s, group, nonNullRows(args[0], offset, n))
+		return nil
+	}
+	// A batch without NULLs, into a state of a few groups, adds the
+	// caller's counts.
+	def.Kernels.StepCounted = func(s *States, offset int, groups []uint64, args []*vector.Vector, counts *[RowCountSlots]int64) error {
+		vec := args[0]
+		if vec.IsConstNull() || (!vec.IsConst() && vec.HasNull()) || !narrowDenseApplies(s.ae.state, false) {
+			return def.Step(s, offset, groups, args)
+		}
+		s.ae.addCounts(counts)
+		return nil
+	}
+	return def, nil
 }
 
 // addCounts adds counts[g] to the count of group g, for every group of the
@@ -68,151 +168,17 @@ func (ae *aggExec) addCounts(counts *[RowCountSlots]int64) {
 	}
 }
 
-func (exec *countStarExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *countStarExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*countStarExec)
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-		g1 := grp - 1
-		g2 := uint64(offset + i)
-		x1 := int(g1 >> aggBatchSizeShift)
-		y1 := g1 & aggBatchSizeMask
-		x2 := int(g2 >> aggBatchSizeShift)
-		y2 := g2 & aggBatchSizeMask
-		vals1 := chunkArr[int64](exec.state[x1].vecs[0])
-		vals2 := chunkRows[int64](other.state[x2].vecs[0])
-		vals1[y1] += vals2[y2]
-	}
-	return nil
-}
-
-func (exec *countStarExec) SetExtraInformation(partialResult any, _ int) error {
-	exec.extra = partialResult.(int64)
-	return nil
-}
-
-func (exec *countStarExec) Flush() ([]*vector.Vector, error) {
-	// transfer vector to result
-	vecs := make([]*vector.Vector, len(exec.state))
-	for i := range vecs {
-		vecs[i] = exec.state[i].vecs[0]
-		exec.state[i].vecs[0] = nil
-		exec.state[i].length = 0
-		exec.state[i].capacity = 0
-
-		if exec.extra != 0 {
-			vals := vector.MustFixedColNoTypeCheck[int64](vecs[i])
-			for j := range vals {
-				vals[j] += exec.extra
-			}
-		}
-	}
-	return vecs, nil
-}
-
-type countColumnExec struct {
-	aggExec
-	extra                 int64
-	distinctContributions []*vector.Vector
-	// nullRows counts the rows where the argument is NULL instead
-	// (AggIdOfCountNullRows): a COUNT(x) is then the rows of its group less
-	// those, and a column without NULLs costs nothing per row.
-	nullRows bool
-	// plain is neither DISTINCT nor nullRows, so a fill of a plain COUNT(x)
-	// tests one flag before it counts, as it did before nullRows.
-	plain bool
-}
-
-func (exec *countColumnExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (exec *countColumnExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	vec := vectors[0]
-	rows := 0
-	if exec.plain {
-		// Every row goes to one group, so the count is its rows that are
-		// not NULL.
-		rows = bulkNonNullRows(vec)
-	} else if exec.IsDistinct() {
-		return exec.bulkFillDistinctArgs(groupIndex, vectors)
-	} else {
-		// nullRows
-		rows = vec.Length() - bulkNonNullRows(vec)
-	}
-	x, y := exec.getXY(uint64(groupIndex))
-	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
-	vals[y] += int64(rows)
-	return nil
-}
-
-// bulkNonNullRows is the number of rows of vec that are not NULL.
-// A constant's rows are all NULL or all not; its bitmap says nothing.
-// SetLength shortens a vector and leaves the NULLs of the rows it drops in
-// the bitmap, so only the NULLs of the rows the vector still has count.
-// A bitmap without NULLs is not read.
-func bulkNonNullRows(vec *vector.Vector) int {
-	rows := vec.Length()
+// nonNullRows is the number of rows offset to offset+n-1 of vec that are
+// not NULL. A constant's rows are all NULL or all not; its bitmap says
+// nothing. A bitmap without NULLs is not read.
+func nonNullRows(vec *vector.Vector, offset, n int) int {
 	switch {
 	case vec.IsConstNull():
-		rows = 0
-	case vec.IsConst():
-	case vec.HasNull():
-		rows -= vec.GetNulls().CountRange(0, uint64(rows))
-	}
-	return rows
-}
-
-func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if !exec.plain {
-		if exec.IsDistinct() {
-			return exec.batchFillArgs(offset, groups, vectors, true)
-		}
-		exec.batchFillNullRows(offset, groups, vectors[0])
-		return nil
-	}
-
-	// A column without NULLs counts as COUNT(*) does. The NULL-aware loop
-	// runs only for a batch that has one. A constant that is not NULL has
-	// none, whatever its bitmap holds.
-	vec := vectors[0]
-	switch {
-	case vec.IsConstNull():
+		return 0
 	case vec.IsConst() || !vec.HasNull():
-		exec.countRows(groups)
-	default:
-		exec.countNonNullRows(groups, offset, vec.GetNulls().GetBitmap())
+		return n
 	}
-	return nil
-}
-
-// batchFillNullRows is BatchFill of a count of NULL rows: a batch without
-// NULLs adds nothing.
-func (exec *countColumnExec) batchFillNullRows(offset int, groups []uint64, vec *vector.Vector) {
-	switch {
-	case vec.IsConstNull():
-		exec.countRows(groups)
-	case vec.IsConst() || !vec.HasNull():
-	default:
-		exec.countNullRows(groups, offset, vec.GetNulls().GetBitmap())
-	}
-}
-
-// BatchFillCounted is BatchFill given the rows of each group: a batch with
-// no NULLs counts them as COUNT(*) does. A count of NULL rows never takes
-// them: BatchFill adds nothing for a batch without NULLs.
-func (exec *countColumnExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
-	vec := vectors[0]
-	if !exec.plain || vec.IsConstNull() || (!vec.IsConst() && vec.HasNull()) || !narrowDenseApplies(exec.state, false) {
-		return exec.BatchFill(offset, groups, vectors)
-	}
-	exec.addCounts(counts)
-	return nil
+	return n - vec.GetNulls().CountRange(uint64(offset), uint64(offset+n))
 }
 
 // countNullRows adds each NULL row to its group, one bitmap word at a time:
@@ -234,10 +200,6 @@ func (ae *aggExec) countNullRows(groups []uint64, offset int, nulls *bitmap.Bitm
 		groups = groups[len(part):]
 		offset += len(part)
 	}
-}
-
-func (exec *countColumnExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
 }
 
 const (
@@ -470,147 +432,4 @@ func countManyGroupsNonNull(vals []int64, groups []uint64, offset int, nulls *bi
 		groups = groups[len(part):]
 		offset += len(part)
 	}
-}
-
-func (exec *countColumnExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	if exec.IsDistinct() {
-		nextExec := next.(*countColumnExec)
-		return exec.batchMergeArgs(&nextExec.aggExec, offset, groups, true)
-	}
-
-	other := next.(*countColumnExec)
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-		g1 := grp - 1
-		g2 := uint64(offset + i)
-		x1 := int(g1 >> aggBatchSizeShift)
-		y1 := g1 & aggBatchSizeMask
-		x2 := int(g2 >> aggBatchSizeShift)
-		y2 := g2 & aggBatchSizeMask
-		vals1 := chunkArr[int64](exec.state[x1].vecs[0])
-		vals2 := chunkRows[int64](other.state[x2].vecs[0])
-		vals1[y1] += vals2[y2]
-	}
-	return nil
-}
-
-func (exec *countColumnExec) SetExtraInformation(partialResult any, _ int) error {
-	exec.extra = partialResult.(int64)
-	return nil
-}
-
-func (exec *countColumnExec) Flush() (_ []*vector.Vector, retErr error) {
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(exec.mp)
-				}
-			}
-		}
-	}()
-	if exec.IsDistinct() {
-		if exec.extra != 0 {
-			panic(moerr.NewInternalErrorNoCtx("extra is not supported for distinct count"))
-		}
-
-		for i := range vecs {
-			var err error
-			vecs[i], err = exec.allocation.newVector(types.T_int64.ToType(), exec.mp)
-			if err != nil {
-				return nil, err
-			}
-			if err := vecs[i].PreExtend(int(exec.state[i].length), exec.mp); err != nil {
-				return nil, err
-			}
-			vecs[i].SetLength(int(exec.state[i].length))
-			vals := vector.MustFixedColNoTypeCheck[int64](vecs[i])
-			for j := range vals {
-				vals[j] += int64(exec.state[i].argCnt[j])
-				if i < len(exec.distinctContributions) &&
-					exec.distinctContributions[i] != nil {
-					contributions := vector.MustFixedColNoTypeCheck[int64](
-						exec.distinctContributions[i])
-					if contributions[j] > math.MaxInt64-vals[j] {
-						return nil, moerr.NewInternalErrorNoCtx(
-							"count distinct result overflow")
-					}
-					vals[j] += contributions[j]
-				}
-			}
-		}
-	} else {
-		for i := range vecs {
-			vecs[i] = exec.state[i].vecs[0]
-			exec.state[i].vecs[0] = nil
-			exec.state[i].length = 0
-			exec.state[i].capacity = 0
-			if exec.extra != 0 {
-				vals := vector.MustFixedColNoTypeCheck[int64](vecs[i])
-				for j := range vals {
-					vals[j] += int64(exec.extra)
-				}
-			}
-		}
-	}
-	return vecs, nil
-}
-
-func (exec *countColumnExec) Free() {
-	if exec == nil {
-		return
-	}
-	for i := range exec.distinctContributions {
-		if exec.distinctContributions[i] != nil {
-			exec.distinctContributions[i].Free(exec.mp)
-			exec.distinctContributions[i] = nil
-		}
-	}
-	exec.distinctContributions = nil
-	exec.aggExec.Free()
-}
-
-func makeCount(
-	mp *mpool.MPool, isStar bool,
-	aggID int64, isDistinct bool,
-	params []types.Type) AggFuncExec {
-	if isStar {
-		return newCountStarExec(mp, aggID, isDistinct, params)
-	}
-	return newCountColumnExec(mp, aggID, isDistinct, params)
-}
-
-func newCountStarExec(mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type) AggFuncExec {
-	var exec countStarExec
-	exec.mp = mp
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		isDistinct: false, // count(*) is does not need to know anything of distinct
-		argTypes:   params,
-		retType:    types.T_int64.ToType(),
-		stateTypes: []types.Type{types.T_int64.ToType()},
-		emptyNull:  false,
-		saveArg:    false,
-	}
-	return &exec
-}
-
-func newCountColumnExec(mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type) AggFuncExec {
-	var exec countColumnExec
-	exec.mp = mp
-	exec.nullRows = aggID == AggIdOfCountNullRows
-	exec.plain = !isDistinct && !exec.nullRows
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		isDistinct: isDistinct,
-		argTypes:   params,
-		retType:    types.T_int64.ToType(),
-		stateTypes: []types.Type{types.T_int64.ToType()},
-		emptyNull:  false,
-		saveArg:    isDistinct,
-	}
-	return &exec
 }
