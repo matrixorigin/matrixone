@@ -142,11 +142,19 @@ func TestPreparedDoStatementContext(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select * from v").Scan(&result))
 			require.Equal(t, "a;b", result)
 		})
+		t.Run("quoted comment in view", func(t *testing.T) {
+			const create = "create view quoted_v as select 'a/*keep*/b' as x"
+			_, err := conn.ExecContext(ctx, "do 1; "+create)
+			require.NoError(t, err)
+			var result string
+			require.NoError(t, conn.QueryRowContext(ctx, "select x from quoted_v").Scan(&result))
+			require.Equal(t, "a/*keep*/b", result)
+		})
 
 		exec("use do_src")
 		exec("set enable_remap_hint=1")
 		exec(`set remap_rewrites='{"remapdb":{"do_src":"do_dst"}}'`)
-		const stmt = "do @x := (select max(id) from t)"
+		const stmt = "do @x := (select max(id) from t), @q := (select max(id) from do_src.t)"
 		exec("prepare d from '" + stmt + "'")
 		binary, err := conn.PrepareContext(ctx, stmt)
 		require.NoError(t, err)
@@ -154,7 +162,7 @@ func TestPreparedDoStatementContext(t *testing.T) {
 		exec("use do_live")
 		for _, protocol := range []string{"execute", "com_stmt_execute"} {
 			t.Run(protocol, func(t *testing.T) {
-				_, err := conn.ExecContext(ctx, "set @x = 0")
+				_, err := conn.ExecContext(ctx, "set @x = 0, @q = 0")
 				require.NoError(t, err)
 				if protocol == "execute" {
 					_, err = conn.ExecContext(ctx, "execute d")
@@ -162,10 +170,11 @@ func TestPreparedDoStatementContext(t *testing.T) {
 					_, err = binary.ExecContext(ctx)
 				}
 				require.NoError(t, err)
-				var x, live int
+				var x, qualified, live int
 				var current string
-				require.NoError(t, conn.QueryRowContext(ctx, "select @x, database(), (select max(id) from t)").Scan(&x, &current, &live))
+				require.NoError(t, conn.QueryRowContext(ctx, "select @x, @q, database(), (select max(id) from t)").Scan(&x, &qualified, &current, &live))
 				require.Equal(t, 3, x)
+				require.Equal(t, 3, qualified)
 				require.Equal(t, "do_live", current)
 				require.Equal(t, 2, live)
 			})

@@ -940,7 +940,7 @@ func doSetVar(
 	preparedExpression bool,
 ) error {
 	assignments := sv.Assignments
-	if execCtx.replayingMigrationSet {
+	if execCtx.migrationRuntimeVars != nil {
 		var err error
 		assignments, err = migrationSetAssignments(sv)
 		if err != nil {
@@ -948,9 +948,10 @@ func doSetVar(
 		}
 	}
 	for _, assign := range assignments {
+		_, useDefault := assign.Value.(*tree.DefaultVal)
 		if assign.SetNames {
 			var charset string
-			if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
+			if useDefault {
 				value, err := ses.sessionSysVarDefault(execCtx.reqCtx, "character_set_client")
 				if err != nil {
 					return err
@@ -960,11 +961,16 @@ func doSetVar(
 				charset = assign.Value.String()
 			}
 			var collation string
-			if assign.Reserved != nil {
+			_, defaultCollation := assign.Reserved.(*tree.DefaultVal)
+			explicitCollation := assign.Reserved != nil && !defaultCollation
+			if explicitCollation {
 				collation = assign.Reserved.String()
 			}
-			if err := ses.setNames(execCtx.reqCtx, charset, collation, assign.Reserved != nil); err != nil {
+			if err := ses.setNames(execCtx.reqCtx, charset, collation, explicitCollation); err != nil {
 				return err
+			}
+			if useDefault || defaultCollation {
+				ses.hasSessionDefault.Store(true)
 			}
 			continue
 		}
@@ -973,7 +979,7 @@ func doSetVar(
 		var userVarValueType types.Type
 		var err error
 
-		if _, useDefault := assign.Value.(*tree.DefaultVal); assign.System && useDefault {
+		if assign.System && useDefault {
 			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
 			if !exists {
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
@@ -1003,13 +1009,15 @@ func doSetVar(
 		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
 			return err
 		}
+		if useDefault && !assign.Global {
+			ses.hasSessionDefault.Store(true)
+		}
 	}
 	return nil
 }
 
 func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
 	name = canonicalSystemVariableName(name)
-	var oldAutocommit bool
 	var vars *SystemVariables
 	if global {
 		if name == "clear_privilege_cache" {
@@ -1023,14 +1031,7 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 		}
 		vars = ses.GetGlobalSysVars()
 	} else {
-		if name == "autocommit" {
-			var err error
-			oldAutocommit, err = autocommitValue(ses)
-			if err != nil {
-				return err
-			}
-		}
-		if err := ses.SetSessionSysVar(execCtx.reqCtx, name, value); err != nil {
+		if err := ses.setSessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
 			return err
 		}
 		vars = ses.GetSessionSysVars()
@@ -1040,14 +1041,10 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 	// A scalar expression (e.g. TRUE) can have a different Go type.
 	switch name {
 	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
-		runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, vars.Get(name))
-	case "autocommit":
-		if !global {
-			on, err := autocommitValue(ses)
-			if err != nil {
-				return err
-			}
-			return ses.GetTxnHandler().SetAutocommit(execCtx, oldAutocommit, on)
+		if execCtx.migrationRuntimeVars != nil {
+			execCtx.migrationRuntimeVars[name] = vars.Get(name)
+		} else {
+			runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, vars.Get(name))
 		}
 	case "clear_privilege_cache", "enable_privilege_cache":
 		on := SystemVariableBoolType{}.IsTrue(vars.Get(name))

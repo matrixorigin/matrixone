@@ -3023,7 +3023,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             Name: strings.ToLower($1), SetNames: true,
-            Value: tree.NewNumVal($2, $2, false, tree.P_char),
+            Value: tree.NewNumVal($2, $2, false, tree.P_char), Reserved: &tree.DefaultVal{},
         }
     }
 |   NAMES charset_name COLLATE name_string

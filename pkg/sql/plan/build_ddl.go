@@ -226,9 +226,8 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 
 	// Check alter and change the viewsql.
 	rootSQL := ctx.GetRootSql()
-	viewSql := rootSQL
-	// remove sql hint
-	viewSql = cleanHint(viewSql)
+	sqlMode := rootSQLModeFromContext(ctx)
+	viewSql := cleanHint(rootSQL, *sqlMode)
 	if len(viewSql) != 0 {
 		if viewSql[0] == 'A' {
 			viewSql = strings.Replace(viewSql, "ALTER", "CREATE", 1)
@@ -241,7 +240,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	viewData, err := json.Marshal(ViewData{
 		Stmt:            viewSql,
 		DefaultDatabase: ctx.DefaultDatabase(),
-		SQLMode:         rootSQLModeFromContext(ctx),
+		SQLMode:         sqlMode,
 		SecurityType:    getViewSecurityTypeFromContext(ctx),
 	})
 	if err != nil {

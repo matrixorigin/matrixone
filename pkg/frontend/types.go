@@ -959,8 +959,9 @@ type ExecCtx struct {
 	input           *UserInput
 	//In the session migration, skip the response to the client
 	inMigration bool
-	// replayingMigrationSet limits the proxy SET journal to session system variables.
-	replayingMigrationSet bool
+	// Non-nil only during SET journal replay. Stage CN-wide side effects
+	// here while subsequent statements read the new session values.
+	migrationRuntimeVars map[string]any
 	// Set only by the MySQL protocol dispatcher, not by internal SQL callers.
 	clientSQLRequest bool
 	// analyzeDerived marks a nested query executed by ANALYZE rather than a client SELECT.
@@ -1019,6 +1020,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.ses = nil
 	execCtx.cws = nil
 	execCtx.input = nil
+	execCtx.migrationRuntimeVars = nil
 	execCtx.executeParamTypes = nil
 	execCtx.resper = nil
 	execCtx.results = nil
@@ -1545,7 +1547,11 @@ func (ses *Session) GetSessionSysVar(name string) (interface{}, error) {
 	return gSysVarsDefs[name].Default, nil
 }
 
-func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val interface{}) (err error) {
+func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val interface{}) error {
+	return ses.setSessionSysVar(ctx, name, val, nil)
+}
+
+func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, execCtx *ExecCtx) (err error) {
 	name = canonicalSystemVariableName(name)
 	oldMatrixOneNative := false
 	oldOptimizerHints := ""
@@ -1605,6 +1611,18 @@ func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val inter
 		}
 	}
 
+	// SQL SET may implicitly commit. Publish the converted value only after
+	// the transition succeeds, so a conflict leaves the next statement in
+	// the previous mode. Session initialization has no statement to commit.
+	if name == "autocommit" && execCtx != nil {
+		old, err := autocommitValue(ses)
+		if err != nil {
+			return err
+		}
+		if err := ses.GetTxnHandler().SetAutocommit(execCtx, old, SystemVariableBoolType{}.IsTrue(val)); err != nil {
+			return err
+		}
+	}
 	vars := ses.sessionVariablesForWrite()
 	if def.UpdateSessVar != nil {
 		err = def.UpdateSessVar(ctx, ses, vars, name, val)

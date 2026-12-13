@@ -28,7 +28,7 @@ import (
 // and would reject a remapped-away database before the planner sees it. It
 // covers SELECT and INSERT/UPDATE/DELETE (including their target tables, read
 // sources, expression containers, INSERT ... SELECT bodies and CTE bodies),
-// table-level DDL, ANALYZE TABLE, and prepared statement bodies.
+// DO expressions, table-level DDL, ANALYZE TABLE, and prepared statement bodies.
 //
 // Only QUALIFIED references are rewritten. An unqualified name may be a CTE or
 // derived-table alias rather than a base table, so attaching a database to it
@@ -62,6 +62,10 @@ func remapDbInStmt(stmt tree.Statement, remap map[string]string) {
 		remapDbInSelect(s, remap)
 	case *tree.ParenSelect:
 		remapDbInSelect(s.Select, remap)
+	case *tree.Do:
+		for _, item := range s.Exprs {
+			remapDbInExpr(item.Expr, remap)
+		}
 	case *tree.Insert:
 		remapDbInWith(s.With, remap)
 		remapDbInTableExpr(s.Table, remap)

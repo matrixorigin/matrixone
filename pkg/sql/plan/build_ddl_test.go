@@ -36,6 +36,7 @@ import (
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
@@ -371,6 +372,37 @@ func TestGenViewTableDefCapturesRootSQLOnce(t *testing.T) {
 		}
 	}
 	require.Equal(t, rootSQL, createSQL)
+}
+
+func TestCreateViewPreservesQuotedComments(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, projection string
+	}{
+		{"single quote", "", "'a/*keep*/b' as x"},
+		{"double quote", "", `"a/*keep*/b" as x`},
+		{"quoted alias", "", "1 as `a``/*keep*/b`"},
+		{"escaped quote", "", `'a\'/*keep*/b' as x`},
+		{"doubled quote", "", "'a''/*keep*/b' as x"},
+		{"no backslash escapes", "NO_BACKSLASH_ESCAPES", `'a\' as x, '/*keep*/' as y`},
+		{"ANSI identifier", "ANSI_QUOTES", `1 as "a""/*keep*/b"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const prefix = "create view v as select"
+			sql := prefix + "/* remove\nhint */" + tc.projection
+			ctx := &rootSQLCompilerContext{MockCompilerContext: NewMockCompilerContext(false), rootSQL: sql}
+			ctx.SetSqlModeOverride(tc.mode)
+			stmt, err := mysql.ParseOneWithSQLMode(t.Context(), sql, 1, tc.mode)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			def := p.GetDdl().GetCreateView().GetTableDef()
+			var data ViewData
+			require.NoError(t, json.Unmarshal([]byte(def.GetViewSql().GetView()), &data))
+			require.Equal(t, prefix+" "+tc.projection, data.Stmt)
+			require.Equal(t, sql, tableDefCreateSQL(def))
+		})
+	}
 }
 
 func TestBuildCreateViewExplicitColumnList(t *testing.T) {

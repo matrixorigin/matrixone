@@ -31,6 +31,7 @@ func applyRemapDbToSQL(t *testing.T, sql string, remap map[string]string) string
 	stmts, err := parsers.Parse(ctx, dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
+	defer stmts[0].Free()
 	applyRemapDb(stmts, remap)
 	return tree.StringWithOpts(stmts[0], dialect.MYSQL, tree.WithSingleQuoteString())
 }
@@ -259,6 +260,12 @@ func TestApplyRemapDbExpressionContainers(t *testing.T) {
 		contains []string
 		absent   []string
 	}{
+		{
+			name:     "discarded and assigned DO expressions",
+			sql:      "do (select max(src.t.a) from src.t), @x := (select max(b) from src.u)",
+			contains: []string{"dst.t.a", "from dst.t", "from dst.u"},
+			absent:   []string{"src."},
+		},
 		{
 			name:     "qualified column in view body",
 			sql:      "create view src.v as select src.t.a from src.t",

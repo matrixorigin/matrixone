@@ -212,6 +212,11 @@ func init() {
 // The query service carries this snapshot only between CNs in the same
 // cluster. Values and their SQL types are copied without formatting SQL.
 func exportMigrationUserVars(ses *Session, supported bool) ([]byte, error) {
+	// Check after the routine's in-flight request gate. A SET in a
+	// multi-statement packet can be absent from the proxy's journal.
+	if ses.hasSessionDefault.Load() {
+		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	ses.mu.Lock()
 	if !supported {
 		hasUserVars := len(ses.userDefinedVars) != 0
@@ -253,7 +258,8 @@ func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error)
 		if !assign.SetNames && (!assign.System || assign.Global) {
 			continue
 		}
-		if !migrationReplayableSetValue(assign.Value) {
+		if !migrationReplayableSetValue(assign.Value) ||
+			(assign.Reserved != nil && !migrationReplayableSetValue(assign.Reserved)) {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		assignments = append(assignments, assign)
@@ -306,29 +312,30 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 }
 
 // Replay client SQL after role equivalence is established on the destination.
-func replayMigrationVariables(ctx context.Context, ses *Session, statements []string) error {
+func replayMigrationVariables(ctx context.Context, ses *Session, statements []string) (map[string]any, error) {
+	pending := make(map[string]any)
 	for _, sql := range statements {
 		stmt, err := mysql.ParseOneWithSQLMode(ctx, sql, parserLowerCaseTableNames(ses), sessionSQLModeForParser(ses))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		_, isSet := stmt.(*tree.SetVar)
 		stmt.Free()
 		if !isSet {
-			return moerr.GetOkExpectedNotSafeToStartTransfer()
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 
-		ec := &ExecCtx{reqCtx: ctx, ses: ses, inMigration: true, replayingMigrationSet: true}
+		ec := &ExecCtx{reqCtx: ctx, ses: ses, inMigration: true, migrationRuntimeVars: pending}
 		resp, err := ExecRequest(ses, ec, &Request{cmd: COM_QUERY, data: []byte(sql)})
 		ec.Close()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if resp != nil && resp.category == ErrorResponse {
-			return resp.GetData().(error)
+			return nil, resp.GetData().(error)
 		}
 	}
-	return nil
+	return pending, nil
 }
 
 // Only verified, unrewritten SQL can currently be replayed without moving

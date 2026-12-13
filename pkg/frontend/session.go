@@ -155,6 +155,9 @@ type Session struct {
 	ep              *ExportConfig
 	showStmtType    ShowStatementType
 	userDefinedVars map[string]*UserDefinedVar
+	// The proxy journals only standalone SETs and cannot reproduce a
+	// DEFAULT resolved on this session. A session reset clears the pin.
+	hasSessionDefault atomic.Bool
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
 	// Key: database and alias, Value: realName
 	tempTables map[tempTableEntry]string
@@ -2533,7 +2536,8 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if len(req.UserLevelLocks) > 0 {
 		return moerr.NewInternalError(ctx, "cannot migrate connection while user-level locks are held")
 	}
-	if err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts); err != nil {
+	pending, err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts)
+	if err != nil {
 		return err
 	}
 
@@ -2555,7 +2559,18 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if err := restoreMigrationUserVars(ses, req.UserDefinedVars); err != nil {
 		return err
 	}
-	return replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts)
+	if err := replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts); err != nil {
+		return err
+	}
+	if cause := context.Cause(migrationCtx); cause != nil {
+		return cause
+	}
+	// A refused transfer discards the destination session. Publish its
+	// CN-wide changes only once all replay and snapshot checks have passed.
+	for name, value := range pending {
+		moruntime.ServiceRuntime(ses.service).SetGlobalVariables(name, value)
+	}
+	return nil
 }
 
 func (ses *Session) GetLogger() SessionLogger {

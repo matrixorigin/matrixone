@@ -16581,7 +16581,7 @@ yydefault:
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
 				Name: strings.ToLower(yyDollar[1].str), SetNames: true,
-				Value: tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
+				Value: tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char), Reserved: &tree.DefaultVal{},
 			}
 		}
 		yyVAL.union = yyLOCAL

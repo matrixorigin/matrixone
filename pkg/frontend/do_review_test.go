@@ -196,6 +196,32 @@ func TestDoRestoresAutocommitInOKPacket(t *testing.T) {
 	require.Equal(t, optionBits, ses.GetTxnHandler().GetOptionBits())
 }
 
+func TestAutocommitDefaultCommitConflict(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 58)
+	require.NoError(t, execTestSetVar(t, ses, "set autocommit=0"))
+	th := ses.GetTxnHandler()
+	op := newTestTxnOp()
+	op.meta.Status = txn.TxnStatus_Active
+	op.commitErr = moerr.NewTxnWriteConflict(t.Context(), "implicit commit")
+	th.txnCtx = defines.AttachAccountId(t.Context(), sysAccountID)
+	th.txnOp = op
+	require.ErrorIs(t, execTestSetVar(t, ses, "set autocommit=default"), op.commitErr)
+	require.Equal(t, 1, op.commitCalls)
+	require.False(t, th.InActiveTxn())
+	require.True(t, th.OptionBitsIsSet(OPTION_NOT_AUTOCOMMIT))
+	require.False(t, th.OptionBitsIsSet(OPTION_AUTOCOMMIT))
+	require.Zero(t, th.GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+	require.Equal(t, int8(0), ses.GetSessionSysVars().Get("autocommit"))
+
+	// A fresh statement must still open a multi-statement transaction.
+	requireScalarText(t, scalarSQL(t, ses, wire, "select 1"), "1")
+	require.True(t, th.InActiveTxn())
+	scalarSQL(t, ses, wire, "set autocommit=default")
+	require.False(t, th.InActiveTxn())
+	require.NotZero(t, th.GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+	require.Equal(t, int8(1), ses.GetSessionSysVars().Get("autocommit"))
+}
+
 func TestDoUsesLiveConnectionID(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 44)
 	require.Len(t, scalarSQL(t, ses, wire, "do @id := connection_id()"), 1)
@@ -403,6 +429,55 @@ func TestMigrationRefusesUnresolvedSessionDefault(t *testing.T) {
 	value, err = dst.GetSessionSysVar("lock_wait_timeout")
 	require.NoError(t, err)
 	require.Equal(t, defaultLockWaitTimeoutSeconds, value)
+}
+
+func TestMigrationPinsMultiStatementDefault(t *testing.T) {
+	for _, packet := range []string{
+		"set lock_wait_timeout=default; do 1",
+		"do 1; set @@session.innodb_lock_wait_timeout=default",
+		"set sql_mode=''; set lock_wait_timeout=default; do 1",
+	} {
+		t.Run(packet, func(t *testing.T) {
+			src, wire := newScalarSQLTestSession(t, 59)
+			src.gSysVars.Set("lock_wait_timeout", int64(33))
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(src)
+			export := func() error {
+				src.SetTenantInfo(getDefaultAccount())
+				defer src.SetTenantInfo(nil)
+				return rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromResponse{}, true)
+			}
+			scalarSQL(t, src, wire, "set lock_wait_timeout=5")
+			scalarSQL(t, src, wire, "do 'default'; do 1")
+			require.NoError(t, export())
+			scalarSQL(t, src, wire, packet)
+			src.gSysVars.Set("lock_wait_timeout", int64(60))
+			require.ErrorIs(t, export(), moerr.GetOkExpectedNotSafeToStartTransfer())
+			requireScalarText(t, scalarSQL(t, src, wire, "select @@lock_wait_timeout"), "33")
+		})
+	}
+}
+
+func TestMigrationRefusesSetNamesCollateDefault(t *testing.T) {
+	stubSeededRoleRuleCache(t)
+	src, wire := newScalarSQLTestSession(t, 60)
+	const reset = "set names utf8mb4 collate default"
+	scalarSQL(t, src, wire, "set names latin1")
+	scalarSQL(t, src, wire, reset)
+	requireScalarText(t, scalarSQL(t, src, wire, "select @@collation_connection"), "utf8mb4_0900_ai_ci")
+	src.SetTenantInfo(getDefaultAccount())
+
+	dst, _ := newScalarSQLTestSession(t, 61)
+	dst.SetTenantInfo(getDefaultAccount())
+	dst.ruleCache = &roleRuleCache{}
+	dst.GetSessionSysVars().Set("default_collation_for_utf8mb4", "utf8mb4_general_ci")
+	before := dst.GetSessionSysVars().Get("collation_connection")
+	req := &query.MigrateConnToRequest{ConnID: 61, RoleState: migrationRoleState(src), SetVarStmts: []string{reset}}
+	require.ErrorIs(t, Migrate(t.Context(), dst, req), moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.Equal(t, before, dst.GetSessionSysVars().Get("collation_connection"))
+	req.SetVarStmts = []string{"set names utf8mb4 collate utf8mb4_bin"}
+	require.NoError(t, Migrate(t.Context(), dst, req))
+	require.Equal(t, "utf8mb4_bin", dst.GetSessionSysVars().Get("collation_connection"))
 }
 
 func TestPreparedDoUsesPrepareDatabase(t *testing.T) {

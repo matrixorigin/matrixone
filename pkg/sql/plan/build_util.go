@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -34,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
@@ -1656,10 +1656,32 @@ func genPreCheckSqlsForReplaceFKSelfRefer(
 	return ret, nil
 }
 
-func cleanHint(originSql string) string {
-	re := regexp.MustCompile(`/\*[^!].*?\*/`)
-	cleanSQL := re.ReplaceAllString(originSql, "")
-	return cleanSQL
+// cleanHint removes ordinary block comments from stored view SQL. Use the
+// original parser mode so quoted text and executable comments survive replay.
+func cleanHint(sql, sqlMode string) string {
+	if !strings.Contains(sql, "/*") {
+		return sql
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(sqlMode))
+	defer mysql.PutScanner(scanner)
+	var out strings.Builder
+	start := 0
+	for {
+		token, comment := scanner.ScanWithComments()
+		if token == 0 || token == mysql.EofChar() || token == mysql.LEX_ERROR {
+			break
+		}
+		if token == mysql.COMMENT && strings.HasPrefix(comment, "/*") {
+			out.WriteString(sql[start : scanner.Pos-len(comment)])
+			out.WriteByte(' ') // Keep adjacent tokens separate.
+			start = scanner.Pos
+		}
+	}
+	if start == 0 {
+		return sql
+	}
+	out.WriteString(sql[start:])
+	return strings.TrimSpace(out.String())
 }
 
 // RewriteCountNotNullColToStarcount rewrites count(not_null_col) to starcount (ObjName + Obj) on node.AggList

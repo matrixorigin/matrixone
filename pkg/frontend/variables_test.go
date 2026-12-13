@@ -23,8 +23,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
@@ -83,18 +85,55 @@ func TestInnoDBLockWaitTimeoutAlias(t *testing.T) {
 	require.Equal(t, int64(31536000), value)
 }
 
+func preserveRuntimeFilterLimit(t *testing.T, rt runtime.Runtime, name string) {
+	t.Helper()
+	old, existed := rt.GetGlobalVariables(name)
+	t.Cleanup(func() {
+		if existed {
+			rt.SetGlobalVariables(name, old)
+		} else if value, ok := rt.GetGlobalVariables(name); ok {
+			rt.CompareAndDeleteGlobalVariables(name, value)
+		}
+	})
+}
+
+func TestMigrationPublishesRuntimeFiltersOnlyOnSuccess(t *testing.T) {
+	stubSeededRoleRuleCache(t)
+	dst, _ := newScalarSQLTestSession(t, 62)
+	dst.SetTenantInfo(getDefaultAccount())
+	dst.ruleCache = &roleRuleCache{}
+	rt := runtime.ServiceRuntime(dst.GetService())
+	for _, name := range []string{"runtime_filter_limit_in", "runtime_filter_limit_bloom_filter"} {
+		preserveRuntimeFilterLimit(t, rt, name)
+		rt.SetGlobalVariables(name, int64(9))
+		check := func(want int64) {
+			t.Helper()
+			got, ok := rt.GetGlobalVariables(name)
+			require.True(t, ok)
+			require.Equal(t, want, got, name)
+		}
+		set := "set " + name + "=17"
+		req := &query.MigrateConnToRequest{ConnID: 62, RoleState: migrationRoleState(dst),
+			SetVarStmts: []string{set, "set lock_wait_timeout=default"}}
+		require.ErrorIs(t, Migrate(t.Context(), dst, req), moerr.GetOkExpectedNotSafeToStartTransfer())
+		check(9)
+		// A later failure outside the SET journal must also discard pending changes.
+		req.SetVarStmts = []string{set}
+		req.UserDefinedVars = []byte("invalid snapshot")
+		require.Error(t, Migrate(t.Context(), dst, req))
+		check(9)
+		req.UserDefinedVars = nil
+		req.SetVarStmts = []string{set, "set " + name + "=true"}
+		require.NoError(t, Migrate(t.Context(), dst, req))
+		check(1)
+	}
+}
+
 func TestSetPublishesConvertedRuntimeFilterLimits(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 53)
 	rt := runtime.ServiceRuntime(ses.GetService())
 	for _, name := range []string{"runtime_filter_limit_in", "runtime_filter_limit_bloom_filter"} {
-		old, existed := rt.GetGlobalVariables(name)
-		t.Cleanup(func() {
-			if existed {
-				rt.SetGlobalVariables(name, old)
-			} else if value, ok := rt.GetGlobalVariables(name); ok {
-				rt.CompareAndDeleteGlobalVariables(name, value)
-			}
-		})
+		preserveRuntimeFilterLimit(t, rt, name)
 		scalarSQL(t, ses, wire, "set session "+name+" = TRUE")
 		value, ok := rt.GetGlobalVariables(name)
 		require.True(t, ok)
