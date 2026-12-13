@@ -638,3 +638,45 @@ func TestDictMarshalSizeEstimate(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyDictKeepsCodes(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	src := NewVec(types.T_varchar.ToType(), mp)
+	defer src.Free(mp)
+	long := strings.Repeat("x", 40) // a dictionary entry stored out of line
+	for i := range 500 {
+		require.NoError(t, AppendBytes(src, []byte([]string{"AIR", long, "MAIL"}[i%3]), i%7 == 3, mp))
+	}
+	coded := NewVec(*src.GetType(), mp)
+	defer coded.Free(mp)
+	ok, err := EncodeDict(coded, src, mp)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	dst := NewVec(*src.GetType(), mp)
+	defer dst.Free(mp)
+	ok, err = CopyDict(dst, src, mp)
+	require.NoError(t, err)
+	require.False(t, ok, "a FLAT source is not copied")
+	require.Zero(t, dst.Length())
+
+	for range 2 {
+		dst.CleanOnlyData()
+		ok, err = CopyDict(dst, coded, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.True(t, dst.IsDict())
+		require.Equal(t, coded.DictCodes(), dst.DictCodes())
+		for i := range src.Length() {
+			require.Equal(t, src.IsNull(uint64(i)), dst.IsNull(uint64(i)))
+			require.Equal(t, src.GetBytesAt(i), dst.GetBytesAt(i))
+		}
+	}
+	_, err = CopyDict(dst, coded, mp)
+	require.Error(t, err, "the destination holds rows")
+	// The copy owns its bytes: flattening it leaves the source coded.
+	require.NoError(t, dst.Flatten())
+	require.True(t, coded.IsDict())
+	require.Equal(t, long, dst.GetStringAt(1))
+}

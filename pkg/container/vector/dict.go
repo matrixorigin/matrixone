@@ -398,6 +398,42 @@ func EncodeDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
 	return true, nil
 }
 
+// CopyDict copies the DICT vector src, owned or borrowed, into dst, an empty
+// vector of mp, as an owned DICT vector of mp: its codes, dictionary and
+// NULLs, without expanding a row. It reports false, leaving dst unchanged,
+// when src is not DICT. dst keeps its buffers' capacity. src is only read.
+func CopyDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
+	if src.class < DICT {
+		return false, nil
+	}
+	if err := dst.checkMP(mp); err != nil {
+		return false, err
+	}
+	if dst.length != 0 {
+		return false, moerr.NewInternalErrorNoCtx("CopyDict into a vector that holds rows")
+	}
+	n := src.length
+	codes, err := mp.Grow(dst.data[:0], n, true)
+	if err != nil {
+		return false, err
+	}
+	dst.data = codes
+	area, err := mp.Grow(dst.area[:0], len(src.area), true)
+	if err != nil {
+		return false, err
+	}
+	dst.area = area
+	copy(dst.data, src.data[:n])
+	copy(dst.area, src.area)
+	dst.nsp.Clear()
+	copyBitmapWithinLength(&dst.nsp, &src.nsp, n)
+	dst.typ = src.typ
+	dst.class = DICT
+	dst.length = n
+	dst.sorted = src.sorted
+	return true, nil
+}
+
 // ---------------------------------------------------------------------------
 // Flattening
 
