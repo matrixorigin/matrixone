@@ -2590,9 +2590,13 @@ func (builder *QueryBuilder) fanoutAwareRowsBeforeLimit(node *plan.Node) float64
 		// each row of the other side to at most one row: there is no fan-out to
 		// count. The formula below would still exceed Outcnt there, because it
 		// leaves out the selectivity Outcnt applies to filtered inputs.
-		domain, unique, known := builder.joinKeyDomain(node)
+		domains, unique, known := builder.joinKeyDomains(node)
 		if !known || unique {
 			return rows
+		}
+		domain := 1.0
+		for _, ndv := range domains {
+			domain *= ndv
 		}
 		estimate := builder.fanoutAwareRows(node.Children[0]) * builder.fanoutAwareRows(node.Children[1]) / domain
 		if !math.IsNaN(estimate) && !math.IsInf(estimate, 0) {
@@ -2602,46 +2606,46 @@ func (builder *QueryBuilder) fanoutAwareRowsBeforeLimit(node *plan.Node) float64
 	return rows
 }
 
-// joinKeyDomain returns the number of distinct join keys, max(NDV(L), NDV(R))
-// for each key column, and whether the key is unique in one of its tables. It
-// is not known when a condition is not a plain column equality or when a column
-// has no NDV.
-func (builder *QueryBuilder) joinKeyDomain(node *plan.Node) (domain float64, unique, known bool) {
-	domain = 1
+// joinKeyDomains returns max(NDV(L), NDV(R)) of each key column, and whether
+// the key is unique in one of its tables. They are not known when a condition
+// is not a plain column equality or when a column has no NDV.
+func (builder *QueryBuilder) joinKeyDomains(node *plan.Node) (domains []float64, unique, known bool) {
 	keyCols := make(map[int32][]int32, 2)
 	for _, condition := range node.OnList {
 		ok, first, second := checkStrictJoinPred(condition)
 		if !ok {
-			return 0, false, false
+			return nil, false, false
 		}
 		firstNDV, secondNDV := builder.getColNdv(first), builder.getColNdv(second)
 		if firstNDV <= 0 || secondNDV <= 0 {
-			return 0, false, false
+			return nil, false, false
 		}
-		domain *= max(firstNDV, secondNDV)
+		domains = append(domains, max(firstNDV, secondNDV))
 		keyCols[first.RelPos] = append(keyCols[first.RelPos], first.ColPos)
 		keyCols[second.RelPos] = append(keyCols[second.RelPos], second.ColPos)
 	}
 	for tag, cols := range keyCols {
 		if isHighNdvCols(cols, builder.tag2Table[tag], builder) {
-			return domain, true, true
+			return domains, true, true
 		}
 	}
-	return domain, false, true
+	return domains, false, true
 }
 
 // fanoutCeilingRows is the size to assume for a node before building a hash
 // table on it against the ordinary choice. fanoutAwareRows keeps Outcnt when
 // the statistics do not give the size; here that would pass a hidden product
-// off as a small input, so such a node counts as +Inf. A literal LIMIT still
-// bounds it.
+// off as a small input. So each operator gets the most rows its inputs allow,
+// and +Inf if that is not known. Only column NDVs and the selectivity of a
+// residual filter are taken as they are estimated. A literal LIMIT is a bound.
 func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 	node := builder.qry.Nodes[nodeID]
-	rows, input, raised := node.Stats.Outcnt, 1.0, false
-	for _, childID := range node.Children {
-		child := builder.fanoutCeilingRows(childID)
-		input *= child
-		raised = raised || child > builder.qry.Nodes[childID].Stats.Outcnt
+	rows, product, raised := node.Stats.Outcnt, 1.0, false
+	inputs := make([]float64, len(node.Children))
+	for i, childID := range node.Children {
+		inputs[i] = builder.fanoutCeilingRows(childID)
+		product *= inputs[i]
+		raised = raised || inputs[i] > builder.qry.Nodes[childID].Stats.Outcnt
 	}
 
 	// Outcnt is derived from the Outcnt of the inputs: it holds only if theirs
@@ -2652,30 +2656,57 @@ func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 	}
 	switch node.NodeType {
 	case plan.Node_FILTER:
-		ceiling = input * estimateAndSelectivity(node.FilterList, builder, nil)
+		ceiling = inputs[0] * estimateAndSelectivity(node.FilterList, builder, nil)
 	case plan.Node_PROJECT, plan.Node_SORT:
-		ceiling = input
+		ceiling = inputs[0]
+		// This projection emits its input once for each grouping set.
+		if sets, ok := DecodeGroupingSetExpandOption(node.ExtraOptions); ok {
+			ceiling *= float64(sets)
+		}
 	case plan.Node_AGG:
 		// There are never more groups than input rows.
 		if raised || len(node.FilterList) > 0 || slices.ContainsFunc(node.GroupBy, func(key *plan.Expr) bool {
 			return getExprNdv(key, builder) <= 0
 		}) {
-			ceiling = input
+			ceiling = inputs[0]
 		}
+	case plan.Node_UNION, plan.Node_UNION_ALL:
+		ceiling = inputs[0] + inputs[1]
+	case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+		ceiling = inputs[0]
 	case plan.Node_JOIN:
 		switch node.JoinType {
+		case plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK:
+			ceiling = inputs[0]
 		case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_OUTER:
 			ceiling = math.Inf(1)
-			if domain, _, known := builder.joinKeyDomain(node); known {
-				ceiling = input / domain
+			if domains, _, known := builder.joinKeyDomains(node); known {
+				// Key columns can be correlated, so only the most selective
+				// one is certain to divide the product.
+				ceiling = product
+				if len(domains) > 0 {
+					ceiling /= slices.Max(domains)
+				}
+			}
+			// An outer join emits every row of its preserved inputs, however
+			// few of them match.
+			switch node.JoinType {
+			case plan.Node_LEFT:
+				ceiling = max(ceiling, inputs[0])
+			case plan.Node_RIGHT:
+				ceiling = max(ceiling, inputs[1])
+			case plan.Node_OUTER:
+				ceiling = max(ceiling, inputs[0]+inputs[1])
 			}
 		}
 	case plan.Node_FUNCTION_SCAN:
 		if len(node.Children) > 0 {
 			ceiling = math.Inf(1)
 		}
-	case plan.Node_APPLY, plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
-		// The rows come from a correlated input or from another step.
+	case plan.Node_APPLY, plan.Node_TIME_WINDOW,
+		plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
+		// The rows come from a correlated input, from the window definition or
+		// from another step.
 		ceiling = math.Inf(1)
 	}
 	if math.IsNaN(ceiling) {

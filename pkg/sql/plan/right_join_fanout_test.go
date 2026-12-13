@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -187,6 +188,29 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 		{"LEFT join without NDVs", stats(1000, 0, 0), joinScans(planpb.Node_LEFT), math.Inf(1), true},
 		{"LEFT join known to be larger", stats(1000, 1, 1), joinScans(planpb.Node_LEFT), 1_000_000, true},
 		{"LEFT join known to be smaller", stats(1000, 1000, 1000), joinScans(planpb.Node_LEFT), 1000, false},
+		// An outer join keeps the 10,000 rows of a known product, however few
+		// of them match the single row on its other side.
+		{"LEFT join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_LEFT), 10_000, true},
+		{"RIGHT join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_RIGHT), 10_000, true},
+		{"FULL join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_OUTER), 10_001, true},
+		{"correlated key columns", stats(1000, 100, 100),
+			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
+				second := DeepCopyExpr(on[0])
+				for _, arg := range second.GetF().Args {
+					arg.GetCol().ColPos = 1 - arg.GetCol().ColPos
+					arg.GetCol().Name = []string{"a", "b"}[arg.GetCol().ColPos]
+				}
+				return joinScans(planpb.Node_INNER)(b, scan, add, append(on, second))
+			}, 10_000, true},
+		{"grouping sets", stats(1000, 1000, 1000),
+			func(_ *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, _ []*planpb.Expr) int32 {
+				return add(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{scan()},
+					ExtraOptions: groupingSetExpandOptionPrefix + "4"})
+			}, 4000, true},
+		{"UNION ALL", stats(1000, 1000, 1000),
+			func(_ *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, _ []*planpb.Expr) int32 {
+				return add(&planpb.Node{NodeType: planpb.Node_UNION_ALL, Children: []int32{scan(), scan()}})
+			}, 2000, false},
 		{"unknown product below a SINGLE join", stats(1000, 0, 0),
 			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
 				return add(&planpb.Node{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_SINGLE, OnList: on,
@@ -257,7 +281,7 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 
 				require.Equal(t, 500.0, builder.qry.Nodes[product].Stats.Outcnt)
 				require.Equal(t, 2500.0, builder.fanoutAwareRows(product))
-				require.Equal(t, 1000.0, builder.qry.Nodes[input].Stats.Outcnt)
+				require.Less(t, 500*1.2, builder.qry.Nodes[input].Stats.Outcnt, "main builds on the left")
 				require.Equal(t, tc.rows, builder.fanoutCeilingRows(input))
 				builder.determineBuildAndProbeSide(join.NodeId, false)
 				require.Equal(t, tc.right, join.IsRightJoin)
@@ -376,35 +400,58 @@ func TestRightJoinBuildSideFanoutThroughPlanner(t *testing.T) {
 	}
 }
 
+// outerJoinOfProduct joins the product of two scans with one row.
+func outerJoinOfProduct(joinType planpb.Node_JoinType) func(
+	*QueryBuilder, func() int32, func(*planpb.Node) int32, []*planpb.Expr) int32 {
+	return func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
+		children := []int32{joinScans(planpb.Node_INNER)(b, scan, add, on), scan()}
+		b.qry.Nodes[children[1]].Stats.Outcnt = 1
+		outer := DeepCopyExpr(on[0])
+		outer.GetF().Args[1].GetCol().RelPos = b.qry.Nodes[children[1]].BindingTags[0]
+		if joinType == planpb.Node_RIGHT {
+			children[0], children[1] = children[1], children[0]
+		}
+		return add(&planpb.Node{NodeType: planpb.Node_JOIN, JoinType: joinType, Children: children, OnList: []*planpb.Expr{outer}})
+	}
+}
+
 // Through the whole planner, on SF100 statistics: the left input is the
 // many-to-many product of the previous test, the right input joins two filtered
 // part inputs on p_retailprice. The ordinary estimates favour the left input as
 // the hash side. Only when the NDV of p_retailprice shows the right input to be
 // the smaller one may the fan-out check change that.
 func TestRightJoinBuildSideNeedsKnownRightInputThroughPlanner(t *testing.T) {
-	const sql = "select p.p_name, x.l_partkey from (" +
-		"select l_partkey from partsupp join lineitem on ps_suppkey = l_suppkey " +
-		"where ps_availqty < 10 and l_shipdate = date '1995-03-15') x left join (" +
-		"select p1.p_partkey, p2.p_name from part p1 join part p2 on p1.p_retailprice = p2.p_retailprice " +
-		"where p1.p_size = 1 and p2.p_size = 1) p on p.p_partkey = x.l_partkey"
+	const (
+		product = "select p.*, x.l_partkey from (" +
+			"select l_partkey from partsupp join lineitem on ps_suppkey = l_suppkey " +
+			"where ps_availqty < 10 and l_shipdate = date '1995-03-15') x left join ("
+		parts = "select p1.p_partkey, p2.p_name%s from part p1 join part p2 on p1.p_retailprice = p2.p_retailprice%s " +
+			"where p1.p_size = 1 and p2.p_size = 1) p on p.p_partkey = x.l_partkey"
+		// Keeps every row of the parts product and joins one customer to it.
+		outer = " left join (select c_custkey, c_name from customer where c_custkey = 7) c on c.c_custkey = p2.p_partkey"
+	)
+	plain, nested := product+fmt.Sprintf(parts, "", ""), product+fmt.Sprintf(parts, ", c.c_name", outer)
 	for _, tc := range []struct {
 		name string
+		sql  string
 		ndv  float64 // of p_retailprice; each side keeps 1M of 20M parts
-		want planpb.Node_JoinType
+		want []planpb.Node_JoinType
 	}{
-		{"no NDV", 0, planpb.Node_RIGHT},
-		{"known to be larger", 1000, planpb.Node_RIGHT},
-		{"known to be smaller", 20e6, planpb.Node_LEFT},
+		{"no NDV", plain, 0, []planpb.Node_JoinType{planpb.Node_RIGHT}},
+		{"known to be larger", plain, 1000, []planpb.Node_JoinType{planpb.Node_RIGHT}},
+		{"known to be smaller", plain, 20e6, []planpb.Node_JoinType{planpb.Node_LEFT}},
+		{"outer join known to be larger", nested, 1000, []planpb.Node_JoinType{planpb.Node_LEFT, planpb.Node_RIGHT}},
+		{"outer join known to be smaller", nested, 20e6, []planpb.Node_JoinType{planpb.Node_LEFT, planpb.Node_LEFT}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			query := optimizeTPCHWithStats(t, sql, map[string]float64{"p_size": 20, "p_retailprice": tc.ndv})
+			query := optimizeTPCHWithStats(t, tc.sql, map[string]float64{"p_size": 20, "p_retailprice": tc.ndv})
 			var joins []planpb.Node_JoinType
 			for _, n := range query.Nodes {
 				if n.NodeType == planpb.Node_JOIN && n.JoinType != planpb.Node_INNER {
 					joins = append(joins, n.JoinType)
 				}
 			}
-			require.Equal(t, []planpb.Node_JoinType{tc.want}, joins)
+			require.Equal(t, tc.want, joins)
 		})
 	}
 }
@@ -435,6 +482,12 @@ func TestFanoutCeilingRowsOfGroupsAndFilters(t *testing.T) {
 			builder.qry.Nodes = append(builder.qry.Nodes, agg)
 			ReCalcNodeStats(6, builder, false, false, false)
 			require.Equal(t, tc.want, builder.fanoutCeilingRows(6))
+
+			// The ordinary estimate of a difference of equal inputs is 0 rows.
+			builder.qry.Nodes = append(builder.qry.Nodes, &planpb.Node{NodeId: 7, NodeType: planpb.Node_MINUS, Children: []int32{4, 4}})
+			ReCalcNodeStats(7, builder, false, false, false)
+			require.Zero(t, builder.qry.Nodes[7].Stats.Outcnt)
+			require.Equal(t, float64(rows), builder.fanoutCeilingRows(7))
 
 			filter.Children[0] = 4
 			ReCalcNodeStats(3, builder, false, false, false)
