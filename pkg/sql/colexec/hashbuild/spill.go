@@ -178,8 +178,7 @@ func (ctr *container) writeOpenSpillPayload(
 	if ctr.hashmapBuilder.budget == nil || ctr.spillBundle == nil {
 		return process.ErrExecutionResourceInvalid
 	}
-	_, _, err := ctr.spillBundle.growDisk(bucket, ctr.hashmapBuilder.budget, uint64(len(payload)))
-	if err != nil {
+	if err := ctr.spillBundle.admitWrite(bucket, ctr.hashmapBuilder.budget, uint64(len(payload))); err != nil {
 		return err
 	}
 	if err := checkHashBuildCanceled(proc); err != nil {
