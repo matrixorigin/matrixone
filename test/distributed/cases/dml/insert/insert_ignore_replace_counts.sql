@@ -33,6 +33,15 @@ set session max_error_count=@saved_max_error_count;
 insert ignore into mix values(1,1,1),(6,2,1),(5,1,-1),(4,1,1);
 show warnings;
 
+-- A skipped self-referencing row cannot supply a parent or reserve a key.
+create table self_child(id int primary key, pid int, foreign key(pid) references self_child(id));
+insert ignore into self_child values(1,null),(2,99);
+show warnings;
+select id,pid from self_child order by id;
+insert ignore into self_child values(2,1),(3,2),(4,99),(5,4),(4,3);
+show warnings;
+select id,pid from self_child order by id;
+
 -- REPLACE reports logical insertions and deletions, including earlier inputs.
 create table repl(id int primary key, v int);
 replace into repl values(1,10),(1,20);

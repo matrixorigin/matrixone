@@ -261,3 +261,43 @@ func TestInsertIgnoreFilterCounts(t *testing.T) {
 	}
 	require.Equal(t, []int32{CountSourceRows, CountOrderedChecks, CountAfterForeignKeys, CountAfterUniqueKeys}, stages)
 }
+
+func TestInsertIgnoreSelfForeignKey(t *testing.T) {
+	for _, tc := range []struct {
+		sql                         string
+		disabled, admission, detect bool
+	}{
+		{"insert ignore into self_ref (id,parent_id) values (1,null),(2,99)", false, true, false},
+		{"insert ignore into self_ref (id,parent_id) select deptno,deptno from dept order by deptno", false, true, false},
+		{"insert ignore into self_ref (id,parent_id) values (2,99)", false, true, false},
+		{"insert ignore into self_ref (id,parent_id) values (1,null),(2,99)", true, false, false},
+		{"insert into self_ref (id,parent_id) values (1,null),(2,99)", false, false, true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			if tc.disabled {
+				mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
+					if name == "foreign_key_checks" {
+						return int64(0), nil
+					}
+					return "", nil
+				}
+			}
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.Equal(t, tc.detect, len(q.DetectSqls) > 0)
+			count := 0
+			for _, n := range q.Nodes {
+				if n.NodeType != planpb.Node_PROJECT || n.UpdateCountCtx == nil || n.UpdateCountCtx.Column < 0 {
+					continue
+				}
+				count++
+				require.Len(t, n.TableDef.Fkeys, 1)
+				require.Zero(t, n.TableDef.Fkeys[0].ForeignTbl, "self metadata must remain unchanged")
+				require.Len(t, n.ProjectList, int(n.UpdateCountCtx.Column)+6, "ordinal, self parent and primary key evidence")
+			}
+			require.Equal(t, tc.admission, count == 1)
+		})
+	}
+}

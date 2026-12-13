@@ -48,6 +48,7 @@ type Count struct {
 	// Observe is optional for CountRows. It borrows the ordered source
 	// column for this call only, before projection can drop it.
 	Observe func(*vector.Vector) error
+	Self    *IgnoreSelfReferences
 
 	total    uint64
 	finished bool
@@ -69,7 +70,7 @@ func (op *Count) ExecProjection(_ *process.Process, input *batch.Batch) (*batch.
 }
 
 func (op *Count) ActivatesAllocationAccountLifecycle() bool {
-	return op.Mode == CountDistinctRowIDs
+	return op.Mode == CountDistinctRowIDs || op.Self != nil
 }
 
 func (op *Count) SetAllocationAccount(account *mpool.AllocationAccount) error {
@@ -90,7 +91,7 @@ func (op *Count) ClearAllocationAccount(account *mpool.AllocationAccount) error 
 	if op.account != nil && op.account != account {
 		return mpool.ErrAllocationAccountMismatch
 	}
-	if op.rowIDs != nil {
+	if op.rowIDs != nil || op.Self != nil && op.Self.sets != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	op.account = nil
@@ -101,7 +102,10 @@ func (op *Count) Prepare(_ *process.Process) error {
 	if op.Publish == nil || op.Column < 0 || op.Mode > CountDistinctRowIDs {
 		return moerr.NewInternalErrorNoCtx("invalid DML count owner")
 	}
-	if op.Mode == CountDistinctRowIDs && op.account == nil {
+	if op.Self != nil && (op.Mode != CountRows || op.Observe != nil || op.Self.ForeignKeys <= 0 || op.Self.Observe == nil) {
+		return moerr.NewInternalErrorNoCtx("invalid INSERT IGNORE self reference owner")
+	}
+	if op.ActivatesAllocationAccountLifecycle() && op.account == nil {
 		return mpool.ErrAllocationAccountInvalid
 	}
 	if op.OpAnalyzer == nil {
@@ -135,6 +139,12 @@ func (op *Count) Call(proc *process.Process) (vm.CallResult, error) {
 		return input, nil
 	}
 	if op.Mode != SumWeights {
+		if op.Self != nil {
+			input.Batch, err = op.Self.filter(proc, op.account, input.Batch, op.Column)
+			if err != nil {
+				return vm.CancelResult, err
+			}
+		}
 		n := input.Batch.RowCount()
 		if op.Observe != nil {
 			if op.Column >= len(input.Batch.Vecs) || input.Batch.Vecs[op.Column] == nil || input.Batch.Vecs[op.Column].Length() != n {
@@ -220,7 +230,10 @@ func (op *Count) countRowIDs(proc *process.Process, ids *vector.Vector) error {
 	return nil
 }
 
-func (op *Count) Reset(_ *process.Process, _ bool, _ error) {
+func (op *Count) Reset(proc *process.Process, _ bool, _ error) {
+	if op.Self != nil {
+		op.Self.reset(proc)
+	}
 	if op.rowIDs != nil {
 		hashmap.IteratorClearOwner(op.iter)
 		op.rowIDs.Free()

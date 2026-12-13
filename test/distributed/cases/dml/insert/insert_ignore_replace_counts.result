@@ -50,6 +50,25 @@ Warning    1062    Duplicate entry ignored
 Warning    1452    Cannot add or update a child row: a foreign key constraint fails
 Warning    3819    Check constraint is violated
 Warning    1062    Duplicate entry ignored
+create table self_child(id int primary key, pid int, foreign key(pid) references self_child(id));
+insert ignore into self_child values(1,null),(2,99);
+show warnings;
+Level    Code    Message
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+select id,pid from self_child order by id;
+id    pid
+1    null
+insert ignore into self_child values(2,1),(3,2),(4,99),(5,4),(4,3);
+show warnings;
+Level    Code    Message
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+select id,pid from self_child order by id;
+id    pid
+1    null
+2    1
+3    2
+4    3
 create table repl(id int primary key, v int);
 replace into repl values(1,10),(1,20);
 select row_count() as affected;

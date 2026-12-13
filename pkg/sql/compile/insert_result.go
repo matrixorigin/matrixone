@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/updateunique"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util"
@@ -57,13 +58,51 @@ func (g *ordinalGaps) observe(v *vector.Vector, limit int) error {
 		return moerr.NewInternalErrorNoCtx("invalid INSERT IGNORE ordinal")
 	}
 	for row := 0; row < v.Length() && len(g.missing) < limit; row++ {
-		n := vector.GetFixedAtNoTypeCheck[int64](v, row)
-		if n <= 0 || uint64(n) <= g.last {
-			return moerr.NewInternalErrorNoCtx("unordered INSERT IGNORE ordinals")
+		if err := g.observeOne(vector.GetFixedAtNoTypeCheck[int64](v, row), limit); err != nil {
+			return err
 		}
-		g.advance(uint64(n), limit)
 	}
 	return nil
+}
+
+func (g *ordinalGaps) observeOne(n int64, limit int) error {
+	if n <= 0 || uint64(n) <= g.last {
+		return moerr.NewInternalErrorNoCtx("unordered INSERT IGNORE ordinals")
+	}
+	g.advance(uint64(n), limit)
+	return nil
+}
+
+// Self parents and uniqueness are decided together. Feed the same ordered
+// diagnostic prefixes as the two independent stages on non-self tables.
+func (c *Compile) compileSelfIgnore(ss []*Scope, node *plan.Node) ([]*Scope, error) {
+	s := &updateunique.IgnoreSelfReferences{}
+	for _, fk := range node.GetTableDef().GetFkeys() {
+		if fk.ForeignTbl == 0 {
+			s.ForeignKeys++
+		}
+	}
+	if s.ForeignKeys == 0 {
+		return nil, moerr.NewInternalErrorNoCtx("missing INSERT IGNORE self references")
+	}
+	r := &c.insertCounts
+	r.afterFK, r.afterUnique = &atomic.Uint64{}, &atomic.Uint64{}
+	r.fkGaps, r.allGaps = &ordinalGaps{}, &ordinalGaps{}
+	s.Observe = func(n int64, duplicate bool) error {
+		limit := ignoreRetentionLimit(c.ensureWarningBatch())
+		if err := r.fkGaps.observeOne(n, limit); err != nil {
+			return err
+		}
+		if duplicate {
+			return nil
+		}
+		return r.allGaps.observeOne(n, limit)
+	}
+	op := &updateunique.Count{Mode: updateunique.CountRows, Column: int(node.UpdateCountCtx.Column), Self: s, Publish: func(n uint64) {
+		r.afterFK.Store(n + s.Duplicates)
+		r.afterUnique.Store(n)
+	}}
+	return c.compileDMLCount(ss, op), nil
 }
 
 func (g *ordinalGaps) contains(ordinal uint64) bool {
