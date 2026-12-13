@@ -452,10 +452,6 @@ func makeSpecialAggExec(
 		return exec, true, err
 	}
 	switch id {
-	case AggIdOfBitmapConstruct:
-		return makeBmpConstructExec(mp, id, params[0]), true, nil
-	case AggIdOfBitmapOr:
-		return makeBmpOrExec(mp, id, params[0]), true, nil
 	case AggIdOfMedian:
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err

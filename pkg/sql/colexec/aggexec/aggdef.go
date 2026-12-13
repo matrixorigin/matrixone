@@ -207,23 +207,45 @@ func (s *States) Pos(group uint64) (chunk int, row int) {
 	return x, int(y)
 }
 
-// Object returns the object of row of chunk in the Object column. A group
-// that has none gets one when the executor has no allocation account; with
-// one, the preflight made it, and a missing object is an error.
+// Object returns the object of row of chunk in the Object column, making it
+// when the group has none. After a preflight the group takes the object the
+// preflight made.
 func (s *States) Object(chunk, row int) (AggObject, error) {
 	st := &s.ae.state[chunk]
 	if obj := st.mobs[row]; obj != nil {
 		return obj.(AggObject), nil
 	}
-	if s.ae.allocation != nil {
-		return nil, mpool.ErrAllocationAccountInvariant
+	if obj, ok := s.ae.pendingObjects[objectKey(chunk, uint16(row))]; ok {
+		delete(s.ae.pendingObjects, objectKey(chunk, uint16(row)))
+		st.mobs[row] = obj
+		return obj, nil
 	}
-	obj, err := s.ae.makeMarshalerUnmarshaler(s.ae.mp, nil)
+	obj, err := s.ae.makeMarshalerUnmarshaler(s.ae.mp, s.ae.allocation)
 	if err != nil {
 		return nil, err
 	}
 	st.mobs[row] = obj
 	return obj.(AggObject), nil
+}
+
+// ReservedObject returns, in a ReserveFill or ReserveMerge, the object of
+// group, a group number as in Step's groups: the executor has made the
+// object of every group a row reaches. Its state chunk may not be grown yet.
+func (s *States) ReservedObject(group uint64) (AggObject, error) {
+	x, y, state, err := s.ae.validatePreflightTarget(group)
+	if err != nil {
+		return nil, err
+	}
+	if state == nil || int(y) >= len(state.mobs) {
+		return nil, mpool.ErrAllocationAccountInvariant
+	}
+	if obj := state.mobs[y]; obj != nil {
+		return obj.(AggObject), nil
+	}
+	if obj, ok := s.ae.pendingObjects[objectKey(x, y)]; ok {
+		return obj, nil
+	}
+	return nil, mpool.ErrAllocationAccountInvariant
 }
 
 // PeekObject returns the object of row of chunk, or nil when the group has

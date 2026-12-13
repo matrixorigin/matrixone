@@ -382,6 +382,44 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 		conformanceCase{name: "hll_merge/varbinary", results: 2, id: AggIdOfHllMerge,
 			args: []types.Type{types.T_varbinary.ToType()}, gen: oneValueSketch},
 	)
+	// Bitmaps: positions in [0, 32767] and the encoded bitmaps of a few
+	// positions each.
+	positions := func(a, i int, _ uint64) any {
+		if i%13 == 0 {
+			return nil
+		}
+		return uint64((i * 7919) % 32768)
+	}
+	wires := make(map[int][]byte)
+	smallBitmaps := func(a, i int, _ uint64) any {
+		if i%11 == 0 {
+			return nil
+		}
+		key := i % 509
+		if b, ok := wires[key]; ok {
+			return b
+		}
+		b, err := makeBmp(mpool.MustNewZero(), nil)
+		if err != nil {
+			panic(err)
+		}
+		defer b.Free()
+		for k := range key%5 + 1 {
+			if err = b.add(uint32((key*131 + k*65537) % (1 << 20))); err != nil {
+				panic(err)
+			}
+		}
+		wire, err := b.MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		wires[key] = wire
+		return wire
+	}
+	cases = append(cases,
+		cc("bitmap_construct/uint64", AggIdOfBitmapConstruct, []types.Type{types.T_uint64.ToType()}, positions),
+		cc("bitmap_or/varbinary", AggIdOfBitmapOr, []types.Type{types.T_varbinary.ToType()}, smallBitmaps),
+	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runConformance(t, tc) })
 	}

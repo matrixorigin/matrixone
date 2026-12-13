@@ -659,7 +659,6 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 			}
 			if tc.name == "bit-fixed" || tc.name == "count-column" ||
 				tc.name == "min-fixed" ||
-				tc.name == "bitmap-construct" || tc.name == "bitmap-or" ||
 				tc.name == "approx-percentile" {
 				require.NoError(t, invalidTargetMerge)
 			} else {

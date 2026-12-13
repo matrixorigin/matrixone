@@ -22,29 +22,30 @@ import (
 	"math/bits"
 	"slices"
 
-	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
+// bmp is the state of BITMAP_CONSTRUCT_AGG and BITMAP_OR_AGG: the sorted,
+// distinct values of a bitmap, allocated from mp and charged to allocation
+// (nil: not charged).
 type bmp struct {
-	legacy     *roaring.Bitmap
 	values     []uint32
 	mp         *mpool.MPool
 	allocation *AllocationAccount
-	reserved   bool // backing exists, but no non-NULL input has been published
 }
 
 func (b *bmp) MarshalBinary() ([]byte, error) {
-	var buffer []byte
-	writer := &appendSliceWriter{data: buffer}
+	writer := &appendSliceWriter{}
 	if err := b.MarshalTo(writer); err != nil {
 		return nil, err
 	}
 	return writer.data, nil
 }
+
 func (b *bmp) UnmarshalBinary(data []byte) error {
 	return b.UnmarshalFromReader(bytes.NewReader(data))
 }
@@ -52,13 +53,6 @@ func (b *bmp) UnmarshalBinary(data []byte) error {
 func (b *bmp) UnmarshalFromReader(r io.Reader) error {
 	if b == nil || r == nil {
 		return mpool.ErrAllocationAccountInvalid
-	}
-	if b.allocation == nil {
-		if b.legacy == nil {
-			b.legacy = roaring.New()
-		}
-		_, err := b.legacy.ReadFrom(r)
-		return err
 	}
 	candidate, err := decodeAccountedBitmap(r, b.mp, b.allocation)
 	if err != nil {
@@ -76,40 +70,17 @@ func makeBmp(mp *mpool.MPool, allocation *AllocationAccount) (*bmp, error) {
 	if mp == nil {
 		return nil, mpool.ErrAllocationAccountInvalid
 	}
-	if allocation == nil {
-		return &bmp{legacy: roaring.New(), mp: mp}, nil
-	}
 	return &bmp{mp: mp, allocation: allocation}, nil
 }
 
-func makeBmpMarshalerUnmarshaler(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error) {
-	return makeBmp(mp, allocation)
-}
-
-type bmpExecCommon struct {
-	aggExec
-}
-
+// add adds value, growing the values when they are full.
 func (b *bmp) add(value uint32) error {
-	if b.allocation == nil {
-		b.legacy.Add(value)
-		return nil
-	}
 	index, found := slices.BinarySearch(b.values, value)
 	if found {
 		return nil
 	}
-	if len(b.values) == cap(b.values) {
-		next, err := makeAccountedScratch[uint32](
-			b.allocation, b.mp, max(1, cap(b.values)*2))
-		if err != nil {
-			return err
-		}
-		copy(next, b.values)
-		if cap(b.values) > 0 {
-			mpool.FreeSlice(b.mp, b.values)
-		}
-		b.values = next[:len(b.values)]
+	if err := b.ensureCapacity(len(b.values) + 1); err != nil {
+		return err
 	}
 	b.values = b.values[:len(b.values)+1]
 	copy(b.values[index+1:], b.values[index:])
@@ -133,11 +104,12 @@ func (b *bmp) normalize() {
 	b.values = b.values[:write]
 }
 
+// ensureCapacity grows the values to hold required, at least doubling.
 func (b *bmp) ensureCapacity(required int) error {
 	if b == nil || required < 0 {
 		return mpool.ErrAllocationAccountInvalid
 	}
-	if b.allocation == nil || required <= cap(b.values) {
+	if required <= cap(b.values) {
 		return nil
 	}
 	capacity := max(1, cap(b.values))
@@ -161,47 +133,7 @@ func (b *bmp) ensureCapacity(required int) error {
 	return nil
 }
 
-func (b *bmp) unionLegacy(other *roaring.Bitmap) error {
-	if b.allocation == nil {
-		b.legacy.Or(other)
-		return nil
-	}
-	cardinality := other.GetCardinality()
-	if cardinality > uint64(math.MaxInt-len(b.values)) {
-		return mpool.ErrAllocationAllocatorLimit
-	}
-	for iterator := other.Iterator(); iterator.HasNext(); {
-		if err := b.add(iterator.Next()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (b *bmp) union(other *bmp) error {
-	if b == nil || other == nil {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if b.allocation == nil {
-		if other.allocation != nil {
-			for _, value := range other.values {
-				b.legacy.Add(value)
-			}
-			return nil
-		}
-		b.legacy.Or(other.legacy)
-		return nil
-	}
-	if other.allocation == nil {
-		return b.unionLegacy(other.legacy)
-	}
-	return b.mergeSorted(other.values)
-}
-
 func (b *bmp) appendSorted(values []uint32) error {
-	if b == nil || b.allocation == nil {
-		return mpool.ErrAllocationAccountInvariant
-	}
 	if len(values) == 0 {
 		return nil
 	}
@@ -228,10 +160,8 @@ func bitmapMergeGrowth(target, source []uint32) int {
 	return additional
 }
 
+// mergeSorted adds the sorted, distinct values.
 func (b *bmp) mergeSorted(values []uint32) error {
-	if b == nil || b.allocation == nil {
-		return mpool.ErrAllocationAccountInvariant
-	}
 	if len(values) == 0 {
 		return nil
 	}
@@ -482,7 +412,7 @@ func decodeAccountedBitmap(
 	mp *mpool.MPool,
 	allocation *AllocationAccount,
 ) (_ []uint32, retErr error) {
-	if r == nil || mp == nil || allocation == nil {
+	if r == nil || mp == nil {
 		return nil, mpool.ErrAllocationAccountInvalid
 	}
 	word, err := readBitmapWord(r, 4)
@@ -641,47 +571,28 @@ func decodeAccountedBitmap(
 	return values, nil
 }
 
-func mergeAccountedBitmapWire(data []byte, target *bmp) error {
-	if target == nil || target.allocation == nil {
-		return mpool.ErrAllocationAccountInvariant
-	}
-	total, err := scanAccountedBitmapWire(data, nil)
-	if err != nil {
-		return err
-	}
-	return appendAccountedBitmapWire(data, target, total)
-}
-
-func appendAccountedBitmapWire(data []byte, target *bmp, total int) error {
+// appendBitmapWire adds the values of the encoded bitmap data, of total
+// values, growing target when it lacks room.
+func appendBitmapWire(data []byte, target *bmp, total int) error {
 	if total > math.MaxInt-len(target.values) {
 		return mpool.ErrAllocationAllocatorLimit
 	}
-	// Admission reserved the final backing storage. Decode into the unpublished
-	// tail, restoring the old logical length if a direct caller skipped
-	// preflight and supplied a malformed wire.
 	start := len(target.values)
-	if start+total > cap(target.values) {
-		return mpool.ErrAllocationAccountInvariant
+	if err := target.ensureCapacity(start + total); err != nil {
+		return err
 	}
+	// Decode into the unpublished tail, restoring the old length when the
+	// wire is malformed.
 	target.values = target.values[:start+total]
 	if _, err := scanAccountedBitmapWire(data, target.values[start:]); err != nil {
 		target.values = target.values[:start]
 		return err
 	}
 	target.normalize()
-	if target.reserved {
-		target.reserved = false
-	}
 	return nil
 }
 
 func (b *bmp) MarshaledSize() int {
-	if b.reserved {
-		return 0 // same wire representation as a nil opaque state
-	}
-	if b.allocation == nil {
-		return int(b.legacy.GetSerializedSizeInBytes())
-	}
 	containers := 0
 	previous := uint32(math.MaxUint32)
 	for _, value := range b.values {
@@ -720,13 +631,6 @@ func writeBitmapFull(writer io.Writer, value []byte) error {
 func (b *bmp) MarshalTo(writer io.Writer) error {
 	if b == nil || writer == nil {
 		return mpool.ErrAllocationAccountInvalid
-	}
-	if b.reserved {
-		return nil
-	}
-	if b.allocation == nil {
-		_, err := b.legacy.WriteTo(writer)
-		return err
 	}
 	containers := 0
 	previous := uint32(math.MaxUint32)
@@ -810,19 +714,12 @@ func (b *bmp) MarshalTo(writer io.Writer) error {
 	return nil
 }
 
-// Size reports the bytes the bitmap retains: the capacity of the accounted
-// sorted values, or the roaring containers of the legacy representation. Each
-// group slot owns its bmp (merges move or union, never share one), so summing
-// the slots counts every bitmap once.
+// Size reports the bytes the bitmap retains: the capacity of its values.
 func (b *bmp) Size() int64 {
 	if b == nil {
 		return 0
 	}
-	size := int64(cap(b.values)) * 4
-	if b.legacy != nil {
-		size += int64(b.legacy.GetSizeInBytes())
-	}
-	return size
+	return int64(cap(b.values)) * 4
 }
 
 func (b *bmp) Free() {
@@ -833,310 +730,258 @@ func (b *bmp) Free() {
 		mpool.FreeSlice(b.mp, b.values)
 	}
 	b.values = nil
-	b.legacy = nil
 }
 
-func (e *bmpExecCommon) batchMerge(other *bmpExecCommon, offset int, groups []uint64) error {
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		x1, y1 := e.getXY(group - 1)
-		x2, y2 := other.getXY(uint64(offset + i))
-		if other.state[x2].mobs[y2] == nil {
-			continue
-		}
-		mob2 := other.state[x2].mobs[y2].(*bmp)
-		if mob2.reserved {
-			continue
-		}
-		state := &e.state[x1]
-		if state.mobs[y1] == nil && e.allocation == nil {
-			state.mobs[y1] = mob2
-			other.state[x2].mobs[y2] = nil
-		} else {
-			mob1, err := e.bitmapForFill(state, y1)
-			if err != nil {
-				return err
-			}
-			if err := mob1.union(mob2); err != nil {
-				if state.mobs[y1] == nil {
-					mob1.Free()
-				}
-				return err
-			}
-			publishBitmap(state, y1, mob1)
-		}
+func init() {
+	RegisterAggregate(AggIdOfBitmapConstruct, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
+		return bitmapDef("bitmap_construct_agg", args, bitmapConstructStep, bitmapConstructReserve)
+	}))
+	RegisterAggregate(AggIdOfBitmapOr, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
+		return bitmapDef("bitmap_or_agg", args, bitmapOrStep, bitmapOrReserve)
+	}))
+}
+
+// bitmapDef is an aggregate whose state is a bitmap per group, NULL until a
+// row reaches it.
+func bitmapDef(
+	name string, args []types.Type, step StepFunc,
+	reserve func(s *States, offset int, groups []uint64, args []*vector.Vector) error,
+) (*AggregateDef, error) {
+	if len(args) != 1 {
+		return nil, moerr.NewInternalErrorNoCtxf("%s takes one argument", name)
 	}
-	return nil
+	return &AggregateDef{
+		Name:   name,
+		Args:   args,
+		Result: types.T_varbinary.ToType(),
+		State: []StateColumn{{
+			Kind: StateObject,
+			Init: InitNull,
+			Object: &ObjectSpec{
+				New: func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
+					return makeBmp(mp, allocation)
+				},
+				Strict:       true,
+				ReserveFill:  reserve,
+				ReserveMerge: bitmapReserveMerge,
+			},
+		}},
+		Step:    step,
+		Combine: bitmapCombine,
+		Final:   bitmapFinal,
+	}, nil
 }
 
-func (e *bmpExecCommon) flush(typ types.Type) (_ []*vector.Vector, retErr error) {
-	vecs := make([]*vector.Vector, len(e.state))
-	var output *mpool.AccountedBuffer
-	if e.allocation != nil {
-		var err error
-		output, err = e.allocation.newArgumentBuffer(e.mp)
-		if err != nil {
-			return nil, err
-		}
-		defer output.Free()
-	}
-	defer func() {
-		if retErr != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(e.mp)
-				}
-			}
-		}
-	}()
-	for i, st := range e.state {
-		var err error
-		vecs[i], err = e.allocation.newVector(typ, e.mp)
-		if err != nil {
-			return nil, err
-		}
-		if err := vecs[i].PreExtend(int(st.length), e.mp); err != nil {
-			return nil, err
-		}
-		for j := 0; j < int(st.length); j++ {
-			if st.mobs[j] == nil || st.mobs[j].(*bmp).reserved {
-				if err := vector.AppendNull(vecs[i], e.mp); err != nil {
-					return nil, err
-				}
-			} else {
-				mob := st.mobs[j].(*bmp)
-				var bs []byte
-				if output != nil {
-					output.Reset()
-					if err := mob.MarshalTo(output); err != nil {
-						return nil, err
-					}
-					bs = output.Bytes()
-				} else {
-					var err error
-					bs, err = mob.MarshalBinary()
-					if err != nil {
-						return nil, err
-					}
-				}
-				if err := vector.AppendBytes(vecs[i], bs, false, e.mp); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-	return vecs, nil
-}
-
-// bitmapForFill gives the caller a target without installing a new object
-// before a potentially rejected allocation.
-func (e *bmpExecCommon) bitmapForFill(state *aggState, row uint16) (*bmp, error) {
-	if state.mobs[row] != nil {
-		return state.mobs[row].(*bmp), nil
-	}
-	return makeBmp(e.mp, e.allocation)
-}
-
-func publishBitmap(state *aggState, row uint16, target *bmp) {
-	if state.mobs[row] == nil {
-		state.mobs[row] = target
-	}
-	if target.reserved {
-		target.reserved = false
-	}
-}
-
-type bmpConstructExec struct {
-	bmpExecCommon
-}
-
-func (e *bmpConstructExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return e.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (e *bmpConstructExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return e.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
-}
-
-func (e *bmpConstructExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-
-		logicalRow := offset + i
-		row := logicalRow
-		if vectors[0].IsConst() {
-			row = 0
-		}
-		if vectors[0].IsNull(uint64(row)) {
-			continue
-		} else {
-			value := vector.GetFixedAtNoTypeCheck[uint64](vectors[0], row)
-			if value > bitmapMaxPosition {
-				return moerr.NewInvalidInputNoCtxf(
-					"bitmap_construct_agg: bit position %d is out of range [0, %d]",
-					value, bitmapMaxPosition)
-			}
-			x, y := e.getXY(group - 1)
-			mob, err := e.bitmapForFill(&e.state[x], y)
-			if err != nil {
-				return err
-			}
-			if err := mob.add(uint32(value)); err != nil {
-				return err
-			}
-			publishBitmap(&e.state[x], y, mob)
-		}
-	}
-	return nil
-}
-
-func (e *bmpConstructExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*bmpConstructExec)
-	return e.batchMerge(&other.bmpExecCommon, offset, groups)
-}
-
-func (e *bmpConstructExec) Flush() ([]*vector.Vector, error) {
-	return e.flush(types.T_varbinary.ToType())
-}
-
-type bmpOrExec struct {
-	bmpExecCommon
-}
-
-func (e *bmpOrExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	if e.allocation == nil || groupIndex == -1 {
-		return e.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-	}
-	vec := vectors[0]
-	if vec.IsConst() {
-		row = 0
-	}
-	if vec.IsNull(uint64(row)) {
-		return nil
-	}
-	data := vec.GetBytesAt(row)
-	cardinality, err := scanAccountedBitmapWire(data, nil)
+// bitmapAt returns the bitmap of the group of a row, making it when the
+// executor has no allocation account.
+func bitmapAt(s *States, group uint64) (*bmp, error) {
+	chunk, row := s.Pos(group - 1)
+	obj, err := s.Object(chunk, row)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	x, y := e.getXY(uint64(groupIndex))
-	mob, err := e.bitmapForFill(&e.state[x], y)
-	if err != nil {
-		return err
-	}
-	if cardinality > math.MaxInt-len(mob.values) {
-		return mpool.ErrAllocationAllocatorLimit
-	}
-	if err := mob.ensureCapacity(len(mob.values) + cardinality); err != nil {
-		return err
-	}
-	if err := appendAccountedBitmapWire(data, mob, cardinality); err != nil {
-		if e.state[x].mobs[y] == nil {
-			mob.Free()
-		}
-		return err
-	}
-	if e.state[x].mobs[y] == nil {
-		e.state[x].mobs[y] = mob
-	}
-	return nil
+	return obj.(*bmp), nil
 }
 
-func (e *bmpOrExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if e.allocation == nil {
-		return e.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
+// reservedBitmap returns, in a preflight, the bitmap of group.
+func reservedBitmap(s *States, group uint64) (*bmp, error) {
+	obj, err := s.ReservedObject(group)
+	if err != nil {
+		return nil, err
 	}
-	for row := range vectors[0].Length() {
-		if err := e.Fill(groupIndex, row, vectors); err != nil {
+	return obj.(*bmp), nil
+}
+
+func bitmapConstructStep(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	vec := args[0]
+	for i, group := range groups {
+		row := offset + i
+		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
+			continue
+		}
+		value := vector.GetFixedAtNoTypeCheck[uint64](vec, row)
+		if value > bitmapMaxPosition {
+			return moerr.NewInvalidInputNoCtxf(
+				"bitmap_construct_agg: bit position %d is out of range [0, %d]",
+				value, bitmapMaxPosition)
+		}
+		b, err := bitmapAt(s, group)
+		if err != nil {
+			return err
+		}
+		if err = b.add(uint32(value)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *bmpOrExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
+// bitmapConstructReserve grows each bitmap by the rows that add a value not
+// in it yet: a value repeated in the batch is counted each time.
+func bitmapConstructReserve(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	vec := args[0]
+	var need [hashmap.UnitLimit]int
 	for i, group := range groups {
-		if group == GroupNotMatched {
+		row := offset + i
+		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
 			continue
 		}
+		b, err := reservedBitmap(s, group)
+		if err != nil {
+			return err
+		}
+		value := uint32(vector.GetFixedAtNoTypeCheck[uint64](vec, row))
+		if _, found := slices.BinarySearch(b.values, value); !found {
+			need[firstOfGroup(groups, i)]++
+		}
+	}
+	return reserveBitmaps(s, groups, &need)
+}
 
-		logicalRow := offset + i
-		row := logicalRow
-		if vectors[0].IsConst() {
-			row = 0
+// firstOfGroup is the first index of groups with the group of index i.
+func firstOfGroup(groups []uint64, i int) int {
+	for j, group := range groups[:i] {
+		if group == groups[i] {
+			return j
 		}
-		if vectors[0].IsNull(uint64(row)) {
+	}
+	return i
+}
+
+// reserveBitmaps grows the bitmap of groups[i] by need[i] values.
+func reserveBitmaps(s *States, groups []uint64, need *[hashmap.UnitLimit]int) error {
+	for i, group := range groups {
+		if need[i] == 0 {
 			continue
-		} else {
-			x, y := e.getXY(group - 1)
-			bs := vectors[0].GetBytesAt(row)
-			if e.allocation != nil {
-				mob, _ := e.state[x].mobs[y].(*bmp)
-				if err := mergeAccountedBitmapWire(bs, mob); err != nil {
-					return err
-				}
-			} else {
-				mob, err := e.bitmapForFill(&e.state[x], y)
-				if err != nil {
-					return err
-				}
-				var mob2 bmp
-				if err := mob2.UnmarshalBinary(bs); err != nil {
-					return err
-				}
-				if err := mob.unionLegacy(mob2.legacy); err != nil {
-					return err
-				}
-				publishBitmap(&e.state[x], y, mob)
-			}
+		}
+		b, err := reservedBitmap(s, group)
+		if err != nil {
+			return err
+		}
+		if need[i] > math.MaxInt-len(b.values) {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		if err = b.ensureCapacity(len(b.values) + need[i]); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (e *bmpOrExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*bmpOrExec)
-	return e.batchMerge(&other.bmpExecCommon, offset, groups)
-}
-
-func (e *bmpOrExec) Flush() ([]*vector.Vector, error) {
-	return e.flush(types.T_varbinary.ToType())
-}
-
-func makeBmpOrExec(mp *mpool.MPool, id int64, param types.Type) *bmpOrExec {
-	var exec bmpOrExec
-	exec.mp = mp
-	exec.aggInfo = aggInfo{
-		aggId:                    id,
-		isDistinct:               false,
-		argTypes:                 []types.Type{param},
-		retType:                  param,
-		stateTypes:               nil,
-		emptyNull:                true,
-		saveArg:                  false,
-		makeMarshalerUnmarshaler: makeBmpMarshalerUnmarshaler,
-		boundedOpaqueState:       true,
+func bitmapOrStep(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	vec := args[0]
+	for i, group := range groups {
+		row := offset + i
+		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
+			continue
+		}
+		data := vec.GetBytesAt(row)
+		total, err := scanAccountedBitmapWire(data, nil)
+		if err != nil {
+			return err
+		}
+		b, err := bitmapAt(s, group)
+		if err != nil {
+			return err
+		}
+		if err = appendBitmapWire(data, b, total); err != nil {
+			return err
+		}
 	}
-	return &exec
+	return nil
 }
 
-func makeBmpConstructExec(mp *mpool.MPool, id int64, param types.Type) *bmpConstructExec {
-	var exec bmpConstructExec
-	exec.mp = mp
-	exec.aggInfo = aggInfo{
-		aggId:                    id,
-		isDistinct:               false,
-		argTypes:                 []types.Type{param},
-		retType:                  types.T_varbinary.ToType(),
-		stateTypes:               nil,
-		emptyNull:                true,
-		saveArg:                  false,
-		makeMarshalerUnmarshaler: makeBmpMarshalerUnmarshaler,
-		boundedOpaqueState:       true,
+// bitmapOrReserve grows each bitmap by the values of the bitmaps routed to
+// it; overlaps make this more than the union needs.
+func bitmapOrReserve(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	vec := args[0]
+	var need [hashmap.UnitLimit]int
+	for i, group := range groups {
+		row := offset + i
+		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
+			continue
+		}
+		total, err := scanAccountedBitmapWire(vec.GetBytesAt(row), nil)
+		if err != nil {
+			return err
+		}
+		first := firstOfGroup(groups, i)
+		if total > math.MaxInt-need[first] {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		need[first] += total
 	}
-	return &exec
+	return reserveBitmaps(s, groups, &need)
+}
+
+func bitmapCombine(dst *States, groups []uint64, src *States, srcOffset int) error {
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		sx, sy := src.Pos(uint64(srcOffset + i))
+		from := src.PeekObject(sx, sy)
+		if from == nil {
+			continue
+		}
+		b, err := bitmapAt(dst, group)
+		if err != nil {
+			return err
+		}
+		if err = b.mergeSorted(from.(*bmp).values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bitmapReserveMerge grows each bitmap by the values the source bitmaps
+// add to it. Earlier sources only add to a target, so counting each source
+// against the target as it is bounds the batch.
+func bitmapReserveMerge(dst *States, groups []uint64, src *States, srcOffset int) error {
+	var need [hashmap.UnitLimit]int
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		sx, sy := src.Pos(uint64(srcOffset + i))
+		from := src.PeekObject(sx, sy)
+		if from == nil {
+			continue
+		}
+		b, err := reservedBitmap(dst, group)
+		if err != nil {
+			return err
+		}
+		need[firstOfGroup(groups, i)] += bitmapMergeGrowth(b.values, from.(*bmp).values)
+	}
+	return reserveBitmaps(dst, groups, &need)
+}
+
+// bitmapFinal encodes each group's bitmap, NULL for a group without one.
+// It encodes through the executor's scratch buffer.
+func bitmapFinal(s *States, chunk int, out *vector.Vector) error {
+	mp := out.MPool()
+	for row := range s.Rows(chunk) {
+		obj := s.PeekObject(chunk, row)
+		if obj == nil {
+			if err := vector.AppendNull(out, mp); err != nil {
+				return err
+			}
+			continue
+		}
+		b := obj.(*bmp)
+		scratch, err := s.Scratch(b.MarshaledSize())
+		if err != nil {
+			return err
+		}
+		writer := &appendSliceWriter{data: scratch[:0]}
+		if err = b.MarshalTo(writer); err != nil {
+			return err
+		}
+		if err = vector.AppendBytes(out, writer.data, false, mp); err != nil {
+			return err
+		}
+	}
+	return nil
 }

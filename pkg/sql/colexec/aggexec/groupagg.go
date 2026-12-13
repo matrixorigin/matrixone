@@ -130,7 +130,20 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 
 func (exec *groupAggExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
 	exec.one[0] = uint64(groupIndex + 1)
+	if exec.preflightsOwnFill() {
+		// The row's preflight undoes what it made if it fails, so a failed
+		// Fill leaves the state as it was.
+		if err := exec.PreflightBatchFill(row, exec.one[:], vectors); err != nil {
+			return err
+		}
+	}
 	return exec.BatchFill(row, exec.one[:], vectors)
+}
+
+// preflightsOwnFill: Fill and BulkFill, which callers run without a
+// preflight, run one first, as an Object column's growth is reserved there.
+func (exec *groupAggExec) preflightsOwnFill() bool {
+	return exec.object != nil && exec.allocation != nil && !exec.IsDistinct()
 }
 
 func (exec *groupAggExec) step(offset int, groups []uint64, vectors []*vector.Vector) error {
@@ -146,6 +159,24 @@ func (exec *groupAggExec) BulkFill(groupIndex int, vectors []*vector.Vector) err
 	n := 0
 	if len(vectors) > 0 {
 		n = vectors[0].Length()
+	}
+	if exec.preflightsOwnFill() {
+		groups := exec.bulk[:0]
+		for start := 0; start < n; start += hashmap.UnitLimit {
+			end := min(start+hashmap.UnitLimit, n)
+			groups = slices.Grow(groups[:0], end-start)[:end-start]
+			for i := range groups {
+				groups[i] = uint64(groupIndex + 1)
+			}
+			if err := exec.PreflightBatchFill(start, groups, vectors); err != nil {
+				return err
+			}
+			if err := exec.step(start, groups, vectors); err != nil {
+				return err
+			}
+		}
+		exec.bulk = groups
+		return nil
 	}
 	return exec.stepGroup(uint64(groupIndex), 0, n, vectors)
 }
@@ -375,6 +406,7 @@ func (exec *groupAggExec) Flush() (_ []*vector.Vector, retErr error) {
 	if exec.IsDistinct() {
 		return exec.flushDistinct()
 	}
+	exec.freePendingObjects()
 	if err := exec.widenIfNarrow(); err != nil {
 		return nil, err
 	}
@@ -753,12 +785,6 @@ func (exec *groupAggExec) preflightArgBytes(
 	return exec.applyVectorAreaCapacity(&needs, needCount)
 }
 
-// objectSlot is a group's place in the Object column.
-type objectSlot struct {
-	state *aggState
-	row   uint16
-}
-
 // preflightObjectFill makes the object of each group a row reaches that has
 // none (for a strict Object column, a row without a NULL argument), then
 // runs the column's ReserveFill. When either fails, it frees the objects it
@@ -817,42 +843,43 @@ func (exec *groupAggExec) preflightObjectMerge(next AggFuncExec, offset int, gro
 }
 
 // makeObjects makes the missing object of each group groups[i] for which
-// reaches(i), then calls reserve. It undoes what it made when either fails.
+// reaches(i), then calls reserve. The objects are pending: a group takes its
+// object when Step or Combine reaches it. Objects an earlier preflight made
+// that no group took are freed first, and when making or reserve fails, the
+// objects made here are freed too.
 func (exec *groupAggExec) makeObjects(groups []uint64, reaches func(i int) bool, reserve func() error) (err error) {
-	var made [hashmap.UnitLimit]objectSlot
-	n := 0
+	exec.freePendingObjects()
 	defer func() {
 		if err != nil {
-			for _, slot := range made[:n] {
-				slot.state.mobs[slot.row].(AggObject).Free()
-				slot.state.mobs[slot.row] = nil
-			}
+			exec.freePendingObjects()
 		}
 	}()
 	if len(groups) > hashmap.UnitLimit {
 		return mpool.ErrAllocationAccountInvalid
 	}
+	if exec.pendingObjects == nil {
+		exec.pendingObjects = make(map[uint64]AggObject, hashmap.UnitLimit)
+	}
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
 		}
-		_, y, state, err := exec.validatePreflightTarget(group)
+		x, y, state, err := exec.validatePreflightTarget(group)
 		if err != nil {
 			return err
 		}
 		if int(y) >= len(state.mobs) {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		if state.mobs[y] != nil || !reaches(i) {
+		key := objectKey(x, y)
+		if _, ok := exec.pendingObjects[key]; ok || state.mobs[y] != nil || !reaches(i) {
 			continue
 		}
 		obj, err := exec.object.New(exec.mp, exec.allocation)
 		if err != nil {
 			return err
 		}
-		state.mobs[y] = obj
-		made[n] = objectSlot{state: state, row: y}
-		n++
+		exec.pendingObjects[key] = obj
 	}
 	return reserve()
 }

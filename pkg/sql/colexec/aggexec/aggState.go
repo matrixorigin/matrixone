@@ -2069,6 +2069,23 @@ type aggExec struct {
 	// objectScratch is the scratch buffer of an Object column's kernels
 	// (States.Scratch).
 	objectScratch []byte
+	// pendingObjects are the objects a preflight made for groups without
+	// one, by objectKey. A group takes its object when Step or Combine
+	// reaches it, so until then the group's value is unchanged: Group may
+	// spill after a preflight and retry the unit.
+	pendingObjects map[uint64]AggObject
+}
+
+func objectKey(chunk int, row uint16) uint64 {
+	return uint64(chunk)<<16 | uint64(row)
+}
+
+// freePendingObjects frees the objects no group took.
+func (ae *aggExec) freePendingObjects() {
+	for _, obj := range ae.pendingObjects {
+		obj.Free()
+	}
+	clear(ae.pendingObjects)
 }
 
 func (ae *aggExec) resizeObjectScratch(n int) ([]byte, error) {
@@ -2146,6 +2163,7 @@ func (ae *aggExec) ClearAllocationAccount(allocation *AllocationAccount) error {
 	// The scratch came from the accounted pool; release it there.
 	ae.freeWireScratch()
 	ae.freeObjectScratch()
+	ae.freePendingObjects()
 	ae.mp, ae.baseMP = ae.baseMP, nil
 	ae.allocation = nil
 	return nil
@@ -2726,6 +2744,9 @@ func (ae *aggExec) Size() int64 {
 	if ae.wireScratch != nil {
 		size += int64(ae.wireScratch.Allocated())
 	}
+	for _, obj := range ae.pendingObjects {
+		size += obj.Size()
+	}
 	return size + int64(cap(ae.objectScratch))
 }
 
@@ -2760,6 +2781,7 @@ func (ae *aggExec) Free() {
 	ae.freeStandby()
 	ae.freeWireScratch()
 	ae.freeObjectScratch()
+	ae.freePendingObjects()
 }
 
 func (ae *aggExec) freeStandby() {
