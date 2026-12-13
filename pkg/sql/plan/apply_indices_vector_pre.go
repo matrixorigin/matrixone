@@ -228,7 +228,9 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 		types.T(in.pkType.Id).IsInteger()
 	buildSpec.MustApply = requiredDomain
 	buildSpec.BloomProbeRows = bloomProbeRows(in, scanNode)
-	buildSpec.ApproximateProbeKeys = approximateProbeKeys(in, scanNode, len(membershipOnlyFilters) == 0)
+	// The row fetch re-checks the copied scan's filters, but not a copied membership join.
+	buildSpec.ApproximateProbeKeys = approximateProbeKeys(in, scanNode,
+		len(membershipOnlyFilters) == 0 && originalMembershipNode == nil)
 	innerJoinNode := builder.qry.Nodes[innerJoinNodeID]
 	innerJoinNode.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
 
@@ -325,9 +327,9 @@ func bloomProbeRows(in vectorPreFilterInput, scanNode *plan.Node) int64 {
 
 // approximateProbeKeys returns the bloom probe rows when a bloom membership may replace
 // the PRE join's exact key check: for a key that is neither an integer nor a float, when
-// the row-fetch scan re-checks every filter of the copied scan: no filter is applied only
-// by the copied scan (rowFetchKeepsFilters) or added to it (producerFilters). It is 0
-// otherwise.
+// the row fetch re-checks every filter of the membership producer: no filter or membership
+// join is applied only by the producer (rowFetchKeepsFilters) or added to it
+// (producerFilters). It is 0 otherwise.
 func approximateProbeKeys(in vectorPreFilterInput, scanNode *plan.Node, rowFetchKeepsFilters bool) int64 {
 	if types.T(in.pkType.Id).IsFloat() || in.serializePK || !rowFetchKeepsFilters || len(in.producerFilters) > 0 {
 		return 0

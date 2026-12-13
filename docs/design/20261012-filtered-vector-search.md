@@ -713,7 +713,12 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   probe position is `fmix64(low + i·high)`: plain double hashing of a small filter shared
   positions across keys whatever the rate. The same sizing holds whether the bloom filter
   replaces the join's key check or the join keeps it (INCLUDE filters checked by the index, a
-  filter applied only by the membership's scan).
+  filter applied only by the membership's scan, or a membership join of the query copied into
+  the producer).
+- 2026-12-12 (#34195 review): a bloom filter replaces the join's key check only when the row
+  fetch re-checks everything the producer applies. A membership join of the query (`IN`/`EXISTS`
+  subquery, SEMI join) copied into the producer is not re-checked by the row fetch, so the join
+  keeps its key check: otherwise a false positive is returned as a row that fails that join.
 - 2026-12-12 (#34195 review): the sizing bounds, and does not remove, the short page of the
   2026-12-09 decision (no exact non-integer key set). A search with a bloom membership asks for
   2 + ⌈`LIMIT`/250⌉ candidates beyond its limit, so a page is short only when the matches reach

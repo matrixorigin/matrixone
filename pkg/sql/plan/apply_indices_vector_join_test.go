@@ -406,6 +406,7 @@ func TestApplyIndicesForSortUsingIvfflat_SemiMembership(t *testing.T) {
 	membershipInput := tc.builder.qry.Nodes[originalMembershipNode.Children[1]]
 	membershipInput.Limit = makePlan2Uint64ConstExprWithType(2)
 	membershipInput.Offset = makePlan2Uint64ConstExprWithType(1)
+	tc.builder.qry.Nodes[tc.mainScanNodeID].Stats = &plan.Stats{TableCnt: 1000}
 
 	pluginCtx, pluginIndex := toPlanplugin(vecCtx, newVectorJoinIvfIndex())
 	newNodeID, applied, err := tc.builder.ApplyIndicesForSortUsingIvfflat(pluginCtx, pluginIndex, tc.projNodeID, planplugin.ApplyForSortOpts{})
@@ -436,6 +437,8 @@ func TestApplyIndicesForSortUsingIvfflat_SemiMembership(t *testing.T) {
 			buildCount++
 			require.True(t, spec.UseMembershipFilter)
 			require.False(t, spec.MustApply)
+			require.Equal(t, int64(1000), spec.BloomProbeRows)
+			require.Zero(t, spec.ApproximateProbeKeys, "the row fetch does not re-check the copied SEMI join")
 		}
 	}
 	require.Equal(t, 1, buildCount)
