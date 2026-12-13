@@ -8,6 +8,9 @@
 -- results, so each section verifies the same ranked output. lists=2 with
 -- probe_limit>=lists probes every centroid, so results are deterministic.
 
+set @ivf_membership_saved_preload = @@session.ivf_preload_entries;
+set @ivf_membership_saved_probe = @@session.probe_limit;
+set @ivf_membership_saved_fulltext = @@session.experimental_fulltext_index;
 set ivf_preload_entries = 0;
 set probe_limit = 5;
 
@@ -193,4 +196,35 @@ drop table ivf_chunk_domain;
 
 set ivf_preload_entries = 0;
 set probe_limit = 5;
+-- #29160: small membership domains must survive persisted entries.
+set experimental_fulltext_index = 1;
+create table persisted_match(id bigint primary key, body text, category varchar(8), v vecf32(3));
+insert into persisted_match values (1,'alpha matrix one','A','[0,0,0]'),(2,'alpha vector search','A','[0.1,0,0]'),(3,'beta storage engine','B','[0.2,0,0]'),(4,'alpha transaction','B','[0.3,0,0]'),(5,'alpha analytics','C','[0.4,0,0]');
+create fulltext index body_idx on persisted_match(body) with parser ngram;
+create index vec_idx using ivfflat on persisted_match(v) lists=2 op_type 'vector_l2_ops';
+-- @wait_expect(1, 30)
+select id from persisted_match where match(body) against('+alpha' in boolean mode) order by id;
+select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=pre';
+select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=post';
+select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=force';
+select id from persisted_match where category='A' order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=pre';
+select id from persisted_match where category='A' order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=post';
+select id from persisted_match where category='A' order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=force';
+set @entries = (select distinct i.index_table_name from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.reldatabase=database() and t.relname='persisted_match' and i.name='vec_idx' and i.algo_table_type='entries');
+-- @ignore:0
+select mo_ctl('dn','flush',concat(database(),'.',@entries));
+set @stats = concat('select table_cnt, accurate_object_number > 0 as persisted from table_stats("',database(),'.',@entries,'","refresh","full") g');
+prepare entry_stats from @stats;
+execute entry_stats;
+deallocate prepare entry_stats;
+select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=pre';
+select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=post';
+select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=force';
+select id from persisted_match where category='A' order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=pre';
+select id from persisted_match where category='A' order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=post';
+select id from persisted_match where category='A' order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=force';
 drop database ivf_membership;
+set session experimental_fulltext_index = @ivf_membership_saved_fulltext;
+set session probe_limit = @ivf_membership_saved_probe;
+set session ivf_preload_entries = @ivf_membership_saved_preload;
+select @@session.experimental_fulltext_index = @ivf_membership_saved_fulltext and @@session.probe_limit = @ivf_membership_saved_probe and @@session.ivf_preload_entries = @ivf_membership_saved_preload as session_settings_restored;

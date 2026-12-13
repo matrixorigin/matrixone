@@ -127,7 +127,7 @@ func TestLocalFSWritesRetireCachedReads(t *testing.T) {
 				v := &IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{
 					Size: 3, ToCacheData: CacheOriginalData,
 				}}}
-				t.Cleanup(v.ReleaseReadResultOnError)
+				t.Cleanup(v.Release)
 				return v
 			}
 			require.NoError(t, fs.Read(ctx, read(0)))

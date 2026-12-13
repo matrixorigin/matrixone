@@ -555,7 +555,7 @@ func newScopeRunResultForProcess(err error, proc *process.Process) scopeRunResul
 		return result
 	}
 	result.ctx = proc.Ctx
-	result.queryCtx = scopeRunQueryContext(proc)
+	result.queryCtx = proc.QueryContext()
 	return result
 }
 
@@ -564,7 +564,7 @@ func (r scopeRunResult) resolveCancelCause() (scopeRunResult, bool) {
 		return r, r.err != nil
 	}
 	var normalized bool
-	r.err, normalized = normalizeScopeRunError(r.err, r.ctx, r.queryCtx)
+	r.err, normalized = process.ResolvePipelineError(r.err, r.ctx, r.queryCtx)
 	return r, normalized
 }
 
@@ -589,7 +589,7 @@ func preferPrimaryScopeResult(current, candidate scopeRunResult) scopeRunResult 
 	// was secondary. A mixed error tree is substantive, however, and must not be
 	// rejected merely because one leaf is context.Canceled.
 	if !candidateNormalized &&
-		isScopeCancellationFrom(candidate.err, context.Canceled) {
+		process.IsCancellationFrom(candidate.err, context.Canceled) {
 		return current
 	}
 	return candidate
@@ -1874,6 +1874,10 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 	param.ExternType = externScan.Type
 	param.FileService = c.proc.Base.FileService
 	param.Ctx = process.SQLFileAccessContext(c.proc.Ctx, c.proc)
+	if param.ExternType == int32(plan.ExternType_RESULT_SCAN) && param.Filepath == "" {
+		// A verified legacy result has no external file to initialize.
+		return param, nil
+	}
 
 	if externScan.Type == int32(plan.ExternType_EXTERNAL_TB) || externScan.Type == int32(plan.ExternType_RESULT_SCAN) {
 		switch param.ScanType {
@@ -1930,6 +1934,11 @@ func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.Extern
 			c.proc.Infof(c.proc.Ctx, "read dir cost %v", time.Since(t))
 		}
 	case int32(plan.ExternType_RESULT_SCAN):
+		// The frontend verified that an empty path is a legacy zero-row result.
+		// Leave the file list empty so the usual no-input scan returns zero rows.
+		if param.Filepath == "" {
+			return nil, nil, nil
+		}
 		fileList = strings.Split(param.Filepath, ",")
 		for i := range fileList {
 			fileList[i] = strings.TrimSpace(fileList[i])
@@ -4702,8 +4711,8 @@ func (c *Compile) compileUnionAll(node *plan.Node, ss []*Scope, children []*Scop
 
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
 	if node.Stats.HashmapStats.Shuffle && scopesContainWindow(probeScopes, buildScopes) {
-		probeScopes = c.singleCoordinatorJoinInput(probeScopes)
-		buildScopes = c.singleCoordinatorJoinInput(buildScopes)
+		probeScopes = c.singleCoordinatorInput(probeScopes)
+		buildScopes = c.singleCoordinatorInput(buildScopes)
 		node.Stats.HashmapStats.Shuffle = false
 		node.Stats.HashmapStats.ShuffleColIdx = -1
 	}
@@ -5417,15 +5426,14 @@ func (c *Compile) compileOrder(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
+	// Keep the window on one coordinator pipeline. An already serial local
+	// input needs neither a connector nor another merge receiver.
+	ss = c.singleCoordinatorInput(ss)
 	arg := constructWindow(c.proc.Ctx, node, c.proc)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {

@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -2090,21 +2091,25 @@ func (s *shortHandshakeServerConn) GetConnResponse() []byte {
 
 type shortHandshakeRouter struct {
 	testRouter
-	response []byte
-	sc       *shortHandshakeServerConn
+	response     []byte
+	sc           *shortHandshakeServerConn
+	connectCalls int
 }
 
 func (r *shortHandshakeRouter) Connect(*CNServer, *frontend.Packet, *tunnel) (ServerConn, []byte, error) {
+	r.connectCalls++
 	return r.sc, r.response, nil
 }
 
 type writeCountingConn struct {
 	net.Conn
 	writeCount int
+	written    []byte
 }
 
 func (c *writeCountingConn) Write(b []byte) (int, error) {
 	c.writeCount++
+	c.written = append(c.written, b...)
 	return len(b), nil
 }
 
@@ -2648,4 +2653,360 @@ func TestBuildConnWithServer_AllCNServersBusy(t *testing.T) {
 		"expected ErrAllCNServersBusy, got: %v", err)
 	// Should have tried both CN servers
 	require.Equal(t, 2, router.callCount)
+}
+
+func TestClientConnCacheCheckoutFallback(t *testing.T) {
+	valid := cacheWireOK(0x0812)
+	wrongSeq := cacheWireOK(0x0812)
+	wrongSeq[3] = 2
+	badCounters := cacheWireOK(0x0812)
+	badCounters[5] = 1
+	unexpected := cacheWireOK(0x0812)
+	unexpected[4] = 0xfb
+	eof := cacheWireOK(0x0812)
+	eof[4] = 0xfe
+	for _, tc := range []struct {
+		name           string
+		capability     uint32
+		reply          []byte
+		expectCheckout bool
+	}{
+		{"short", frontend.CLIENT_PROTOCOL_41, makeOKPacket(7), true},
+		{"oversize", frontend.CLIENT_PROTOCOL_41, []byte{0xff, 0xff, 0xff, 1}, true},
+		{"ERR", frontend.CLIENT_PROTOCOL_41, makeErrPacket(8), true},
+		{"EOF packet", frontend.CLIENT_PROTOCOL_41, eof, true},
+		{"unexpected packet", frontend.CLIENT_PROTOCOL_41, unexpected, true},
+		{"transport EOF", frontend.CLIENT_PROTOCOL_41, nil, true},
+		{"wrong sequence", frontend.CLIENT_PROTOCOL_41, wrongSeq, true},
+		{"trailing byte", frontend.CLIENT_PROTOCOL_41, append(valid[:len(valid):len(valid)], 1), true},
+		{"more results", frontend.CLIENT_PROTOCOL_41, cacheWireOK(0x0812 | frontend.SERVER_MORE_RESULTS_EXISTS), true},
+		{"active transaction", frontend.CLIENT_PROTOCOL_41, cacheWireOK(0x0812 | frontend.SERVER_STATUS_IN_TRANS), true},
+		{"nonzero affected rows", frontend.CLIENT_PROTOCOL_41, badCounters, true},
+		{"legacy protocol", frontend.CLIENT_TRANSACTIONS, nil, false},
+		{"session tracking", frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SESSION_TRACK, nil, false},
+		{"deprecated EOF", frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_DEPRECATE_EOF, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cache ConnCache) {
+				cc, cleanup := createNewClientConn(t)
+				defer cleanup()
+				client := cc.(*clientConn)
+				writer := &writeCountingConn{Conn: client.RawConn()}
+				client.mysqlProto.UseConn(writer)
+				client.mysqlProto.SetSequenceID(2)
+				client.clientInfo.capability = frontend.CLIENT_PROTOCOL_41
+				client.clientInfo.hash = "tenant-a"
+				client.connCache = cache
+				fresh := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
+				freshOK := cacheWireOK(0x0a10)
+				client.router = &shortHandshakeRouter{response: freshOK, sc: fresh}
+
+				cached, peer := newCacheWireBackend(t, tc.capability)
+				require.True(t, cache.Push(client.clientInfo.hash, cached))
+				var done <-chan error
+				if tc.expectCheckout {
+					done = sendCacheCheckoutReply(peer, client.connID, tc.reply)
+				}
+				got, err := client.connectToBackend("")
+				require.NoError(t, err)
+				require.Same(t, fresh, got)
+				require.Equal(t, 1, client.router.(*shortHandshakeRouter).connectCalls)
+				require.Equal(t, append([]byte{8, 0, 0, 2}, freshOK[4:]...), writer.written)
+				if !tc.expectCheckout {
+					require.Equal(t, 1, cache.Count())
+					return
+				}
+				require.Zero(t, cache.Count())
+				require.NoError(t, <-done)
+				if tc.reply != nil {
+					_, err = peer.Read(make([]byte, 1))
+					require.ErrorIs(t, err, io.EOF)
+				}
+			})
+		})
+	}
+}
+
+// handshakeCacheWireBackend feeds a greeting and login OK to the normal
+// backend handshake. The capability bits are set only on the wire response.
+func handshakeCacheWireBackend(t *testing.T, capability uint32) (*serverConn, net.Conn) {
+	t.Helper()
+	sc, peer := newCacheWireBackend(t, 0)
+	sc.cnServer = &CNServer{connID: sc.mysqlProto.ConnectionID()}
+	login := makeMinimalClientHandshakeResp(1, capability)
+	greeting := sc.mysqlProto.MakeHandshakePayload()
+	header := binary.LittleEndian.AppendUint32(nil, uint32(len(greeting)))
+	authOK := cacheWireOK(0x0812)
+	authOK[3] = 2
+
+	done := make(chan error, 1)
+	go func() {
+		if err := writeAll(peer, append(header, greeting...)); err != nil {
+			done <- err
+			return
+		}
+		forwarded := make([]byte, len(login))
+		if _, err := io.ReadFull(peer, forwarded); err != nil {
+			done <- err
+			return
+		}
+		if string(forwarded) != string(login) {
+			done <- fmt.Errorf("backend received handshake %x, want %x", forwarded, login)
+			return
+		}
+		done <- writeAll(peer, authOK)
+	}()
+	payload := login[frontend.PacketHeaderLength:]
+	resp, err := sc.HandleHandshakeContext(t.Context(), &frontend.Packet{
+		Length: int32(len(payload)), SequenceID: 1, Payload: payload,
+	}, 5*time.Second)
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	require.Equal(t, authOK[frontend.PacketHeaderLength:], resp.Payload)
+	require.Equal(t, capability, sc.capability)
+	return sc, peer
+}
+
+func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
+	const standard = frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SECURE_CONNECTION
+	const deprecateEOF = standard | frontend.CLIENT_DEPRECATE_EOF
+	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
+		label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
+		key, err := label.getHash()
+		require.NoError(t, err)
+		first, firstPeer := handshakeCacheWireBackend(t, deprecateEOF)
+		oldest, oldestPeer := handshakeCacheWireBackend(t, deprecateEOF)
+		wrapped := &protocolMemoryServerConn{ServerConn: first}
+		require.True(t, cache.Push("other-tenant", oldest))
+		require.True(t, cache.Push(key, wrapped))
+
+		var checks []*CNServer
+		ccache := cache.(*connCache)
+		ccache.moCluster = nil
+		ccache.canReuseCN = func(cn *CNServer, _ clientInfo) bool {
+			checks = append(checks, cn)
+			return true
+		}
+
+		fresh := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
+		router := &shortHandshakeRouter{sc: fresh, response: cacheWireOK(0x0a10)}
+		login := func(capability uint32, want ServerConn, backendPeer net.Conn, status uint16) {
+			t.Helper()
+			local, peer := net.Pipe()
+			defer local.Close()
+			defer peer.Close()
+			require.NoError(t, peer.SetDeadline(time.Now().Add(5*time.Second)))
+			session := goetty.NewIOSession(
+				goetty.WithSessionConn(1, local),
+				goetty.WithSessionCodec(WithProxyProtocolCodec(frontend.NewSqlCodec())),
+			)
+			defer session.Close()
+			cc, err := newClientConn(t.Context(), &Config{}, runtime.DefaultRuntime().Logger(), newCounterSet(),
+				session, nil, nil, router, nil, nil, nil, cache,
+				withClientConnAllocator(frontend.NewLeakCheckAllocator()))
+			require.NoError(t, err)
+			defer cc.Close()
+
+			var checkoutDone <-chan error
+			if backendPeer != nil {
+				checkoutDone = sendCacheCheckoutReply(backendPeer, cc.ConnID(), cacheWireOK(status))
+			}
+			done := make(chan error, 1)
+			go func() {
+				var header [frontend.PacketHeaderLength]byte
+				if _, err := io.ReadFull(peer, header[:]); err != nil {
+					done <- err
+					return
+				}
+				size, err := packetLen(header[:])
+				if err != nil {
+					done <- err
+					return
+				}
+				if _, err = io.CopyN(io.Discard, peer, int64(size)); err != nil {
+					done <- err
+					return
+				}
+				if err := writeAll(peer, makeMinimalClientHandshakeResp(1, capability)); err != nil {
+					done <- err
+					return
+				}
+				got := make([]byte, 12)
+				if _, err := io.ReadFull(peer, got); err != nil {
+					done <- err
+					return
+				}
+				want := cacheWireOK(status)
+				want[3] = 2
+				if string(got) != string(want) {
+					done <- fmt.Errorf("client received login OK %x, want %x", got, want)
+					return
+				}
+				done <- nil
+			}()
+			got, err := cc.BuildConnWithServer(t.Context(), "")
+			require.NoError(t, err)
+			require.NoError(t, <-done)
+			require.Same(t, want, got)
+			if checkoutDone != nil {
+				require.NoError(t, <-checkoutDone)
+			}
+		}
+
+		login(standard, fresh, nil, 0x0a10)
+		require.Equal(t, 1, router.connectCalls)
+		require.Equal(t, 2, cache.Count())
+		require.Empty(t, checks)
+
+		probe, _ := handshakeCacheWireBackend(t, standard)
+		require.False(t, cache.Push(key, probe))
+		require.False(t, oldest.cacheClosed())
+		second, secondPeer := handshakeCacheWireBackend(t, standard)
+		require.True(t, cache.Push(key, second))
+		require.Equal(t, 2, cache.Count())
+		_, err = oldestPeer.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+		login(standard, second, secondPeer, 0x0812)
+		require.Equal(t, 1, cache.Count())
+		require.Equal(t, 1, router.connectCalls)
+		require.Equal(t, []*CNServer{second.cnServer}, checks)
+
+		login(deprecateEOF, wrapped, firstPeer, 0x0812)
+		require.Zero(t, cache.Count())
+		require.Equal(t, 1, router.connectCalls)
+		require.Len(t, checks, 2)
+		require.Same(t, second.cnServer, checks[0])
+		require.Same(t, first.cnServer, checks[1])
+	})
+}
+
+func TestClientConnCachedLoginSequence(t *testing.T) {
+	cert, err := certGen(t.TempDir())
+	require.NoError(t, err)
+	tlsConfig, err := frontend.ConstructTLSConfig(t.Context(), cert.caFile, cert.certFile, cert.keyFile)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		useTLS     bool
+		authSwitch bool
+		okSequence byte
+	}{
+		{"plaintext", false, false, 2},
+		{"plaintext auth switch", false, true, 4},
+		{"TLS", true, false, 3},
+		{"TLS auth switch", true, true, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cache ConnCache) {
+				local, remote := net.Pipe()
+				defer local.Close()
+				defer remote.Close()
+				require.NoError(t, remote.SetDeadline(time.Now().Add(5*time.Second)))
+				const plugin = "caching_sha2_password\x00"
+				handshakeLimit := minimumClientHandshakePacketLimit + toml.ByteSize(len(plugin))
+				session := goetty.NewIOSession(
+					goetty.WithSessionConn(1, local),
+					goetty.WithSessionCodec(WithProxyProtocolCodec(frontend.NewSqlCodec(
+						frontend.WithSQLCodecMaxPayloadSize(int(handshakeLimit)),
+					))),
+				)
+				defer session.Close()
+				cc, err := newClientConn(
+					t.Context(),
+					&Config{ClientHandshakePacketLimit: handshakeLimit},
+					runtime.DefaultRuntime().Logger(),
+					newCounterSet(),
+					session,
+					nil, nil, nil, nil, nil, nil, nil,
+					withClientConnAllocator(frontend.NewLeakCheckAllocator()),
+				)
+				require.NoError(t, err)
+				defer cc.Close()
+				c := cc.(*clientConn)
+				c.tlsConfig = tlsConfig
+				c.tlsConnectTimeout = 5 * time.Second
+				c.connCache = cache
+				c.router = &testRouter{}
+
+				// CLIENT_TRANSACTIONS has no effect on the 4.1 OK layout.
+				const capabilities = frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SECURE_CONNECTION
+				backend, peer := newCacheWireBackend(t, capabilities|frontend.CLIENT_TRANSACTIONS)
+				backend.SetConnResponse(cacheWireOK(0x0a10)[4:])
+				label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
+				key, err := label.getHash()
+				require.NoError(t, err)
+				require.True(t, cache.Push(key, backend))
+				cnOK := cacheWireOK(0x0812)
+				replyDone := sendCacheCheckoutReply(peer, c.connID, cnOK)
+
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				buildDone := make(chan error, 1)
+				buildExited := make(chan struct{})
+				go func() {
+					defer close(buildExited)
+					selected, err := cc.BuildConnWithServer(ctx, "")
+					if err == nil && selected != backend {
+						err = fmt.Errorf("expected cached backend, got %T", selected)
+					}
+					buildDone <- err
+				}()
+				defer func() {
+					cancel()
+					_ = remote.Close()
+					<-buildExited
+				}()
+				readPacket := func(conn net.Conn) ([]byte, byte) {
+					t.Helper()
+					var header [4]byte
+					_, err := io.ReadFull(conn, header[:])
+					require.NoError(t, err)
+					size, err := packetLen(header[:])
+					require.NoError(t, err)
+					payload := make([]byte, size)
+					_, err = io.ReadFull(conn, payload)
+					require.NoError(t, err)
+					return payload, header[3]
+				}
+				_, seq := readPacket(remote)
+				require.Zero(t, seq)
+
+				wire := remote
+				loginSeq := byte(1)
+				loginCaps := uint32(capabilities)
+				if tc.useTLS {
+					loginCaps |= frontend.CLIENT_SSL
+					require.NoError(t, writeAll(wire, makeClientSSLRequest(1, loginCaps)))
+					tlsClient := tls.Client(wire, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec
+					require.NoError(t, tlsClient.Handshake())
+					wire = tlsClient
+					loginSeq++
+				}
+				if tc.authSwitch {
+					loginCaps |= frontend.CLIENT_PLUGIN_AUTH
+				}
+				login := makeMinimalClientHandshakeResp(loginSeq, loginCaps)
+				if tc.authSwitch {
+					login = append(login, plugin...)
+					login[0] = byte(len(login) - frontend.PacketHeaderLength)
+				}
+				require.NoError(t, writeAll(wire, login))
+				if tc.authSwitch {
+					switchRequest, seq := readPacket(wire)
+					require.Equal(t, loginSeq+1, seq)
+					require.True(t, strings.HasPrefix(string(switchRequest), "\xfe"+frontend.AuthNativePassword+"\x00"))
+					auth := []byte{1, 0, 0, seq + 1, 0x01}
+					require.NoError(t, writeAll(wire, auth))
+				}
+				payload, seq := readPacket(wire)
+				require.Equal(t, tc.okSequence, seq)
+				require.Equal(t, cnOK[4:], payload)
+				require.Equal(t, uint16(0x0812), binary.LittleEndian.Uint16(payload[3:5]))
+				require.NoError(t, <-buildDone)
+				require.NoError(t, <-replyDone)
+				require.Zero(t, cache.Count())
+			})
+		})
+	}
 }

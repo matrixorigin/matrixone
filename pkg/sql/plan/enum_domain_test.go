@@ -16,6 +16,7 @@ package plan
 
 import (
 	"testing"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -116,6 +117,77 @@ func TestEnumDisplayWrapperEncoding(t *testing.T) {
 	invalid := plan.Type{Id: int32(types.T_enum), Enumvalues: "x", EnumEncoding: 257}
 	_, _, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(tree.NewNumVal("x", "x", false, tree.P_char), invalid)
 	require.Error(t, err)
+}
+
+func TestEnumDisplayValidationUsesExactDomain(t *testing.T) {
+	builder := &QueryBuilder{}
+	for _, tc := range []struct {
+		values   string
+		encoding uint32
+		valid    bool
+	}{
+		{"1#1:x", types.EnumEncodingFramed, true},
+		{"1#2:x", types.EnumEncodingFramed, false},
+		// The same bytes have a different meaning in the legacy encoding.
+		{"1#2:x", types.EnumEncodingLegacy, true},
+		{"1#1:x", types.EnumEncodingFramed, true},
+	} {
+		raw := &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: tc.values, EnumEncoding: tc.encoding},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
+		}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
+		require.NoError(t, err)
+		_, unwrapped := storedMySQLSpecialTypeExprForBuilder(display, builder)
+		require.Equal(t, tc.valid, unwrapped, "domain %q encoding %d", tc.values, tc.encoding)
+		require.Equal(t, !tc.valid, detectedExprWhetherTimeRelated(display, builder))
+		if tc.valid {
+			mismatch := DeepCopyExpr(display)
+			mismatch.GetF().Args[0].GetLit().Value = &plan.Literal_Sval{Sval: "different"}
+			_, unwrapped = storedMySQLSpecialTypeExprForBuilder(mismatch, builder)
+			require.False(t, unwrapped, "a cached domain must not hide a mismatched wrapper")
+		}
+	}
+}
+
+func TestMySQLSpecialDisplayKeepsDomainLiteralWidth(t *testing.T) {
+	definition, encoding, err := types.EncodeEnumMembers([]string{"雪,か", "東京"})
+	require.NoError(t, err)
+	for _, typ := range []plan.Type{
+		{Id: int32(types.T_enum), Enumvalues: definition, EnumEncoding: encoding},
+		{Id: int32(types.T_uint64), Enumvalues: "雪,東京"},
+	} {
+		raw := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
+		require.NoError(t, err)
+		domain := display.GetF().Args[0]
+		require.Equal(t, typ.Enumvalues, domain.GetLit().GetSval())
+		require.Equal(t, int32(types.T_varchar), domain.Typ.Id)
+		require.Equal(t, int32(utf8.RuneCountInString(typ.Enumvalues)), domain.Typ.Width)
+	}
+}
+
+func TestEnumDomainLiteralRetainsExactWidth(t *testing.T) {
+	builder := &QueryBuilder{}
+	for _, typ := range []plan.Type{
+		{Id: int32(types.T_enum), Enumvalues: "雪,東京"},
+		{Id: int32(types.T_enum), Enumvalues: "雪,東京", EnumEncoding: types.EnumEncodingFramed},
+		{Id: int32(types.T_enum), Enumvalues: "a\xffb"},
+	} {
+		raw := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
+		require.NoError(t, err)
+		builder.rememberEnumDomainWidth(&typ, display)
+		want := makePlan2StringConstExprWithType(typ.Enumvalues)
+		require.Equal(t, want, builder.enumDomainLiteral(&typ))
+		// Looking up validity must preserve the independently recorded width.
+		builder.validEnumDomain(typ.Enumvalues, typ.EnumEncoding)
+		require.Equal(t, want, builder.enumDomainLiteral(&typ))
+	}
+	other := plan.Type{Id: int32(types.T_enum), Enumvalues: "東京"}
+	require.Equal(t, makePlan2StringConstExprWithType(other.Enumvalues), builder.enumDomainLiteral(&other))
+	var noBuilder *QueryBuilder
+	require.Equal(t, makePlan2StringConstExprWithType(other.Enumvalues), noBuilder.enumDomainLiteral(&other))
 }
 
 func TestInsertDistinctEnumKeepsRepresentativeOrdinal(t *testing.T) {

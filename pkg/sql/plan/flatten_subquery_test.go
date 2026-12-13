@@ -223,7 +223,7 @@ func TestDirectCorrelatedEnumDisplay(t *testing.T) {
 	require.Same(t, ordinal.GetCorr(), directScalarProjectionCorr(display))
 	require.True(t, paginationExpressionSafe(display))
 	require.True(t, emptyCorrelatedScalarResultSafe(display))
-	require.False(t, detectedExprWhetherTimeRelated(display))
+	require.False(t, detectedExprWhetherTimeRelated(display, nil))
 	require.False(t, scalarResultMayChangeWhenRepeated(display))
 
 	for _, mutate := range []func(*plan.Expr){
@@ -1466,6 +1466,7 @@ func TestCorrelatedScalarAggregatePostJoinProjectionEligibility(t *testing.T) {
 		{
 			name: "sorted aggregate",
 			sql:  "select n.n_nationkey, (select coalesce(sum(r.r_regionkey), 0) from tpch.region r where r.r_regionkey = n.n_regionkey order by sum(r.r_regionkey)) from tpch.nation n",
+			want: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2280,5 +2281,125 @@ func TestCorrelatedGroupedExistsExactEqualityDomains(t *testing.T) {
 		arg.Typ.Id = int32(types.T_json)
 		require.False(t, existsAggregateExactEquality(equality))
 		arg.Typ = intType
+	}
+}
+
+func TestQuantifiedCorrelatedAggregateCardinality(t *testing.T) {
+	const inner = "select count(*) from tpch.region i where i.r_regionkey = o.n_nationkey"
+	for _, tc := range []struct {
+		name, suffix        string
+		wantMark, copyOuter bool
+	}{
+		{"implicit group", "", false, false},
+		{"ordered implicit group", " order by 1", false, false},
+		{"ordered positive limit", " order by 1 desc limit 1", false, false},
+		{"ordered empty page", " order by 1 limit 0", true, false},
+		{"explicit groups", " group by i.r_name", true, false},
+		{"zero rejected", " having count(*) > 0", true, false},
+		{"NULL rejected", " having max(i.r_regionkey) > 0", true, false},
+		{"empty group retained", " having count(*) = 0", true, true},
+		{"empty page", " limit 0", true, false},
+		{"positive limit", " limit 1", false, false},
+		{"skipped group", " limit 1 offset 1", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
+			sql := "select o.n_regionkey in (" + inner + tc.suffix + ") from tpch.nation o"
+			stmts, err := mysql.Parse(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			root, err := builder.bindSelect(stmts[0].(*tree.Select), NewBindContext(builder, nil), true)
+			require.NoError(t, err)
+			var mark bool
+			outerScans := 0
+			builder.subtreeContains(root, func(n *plan.Node) bool {
+				mark = mark || n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_MARK
+				if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef.Name == "nation" {
+					outerScans++
+				}
+				return false
+			})
+			require.Equal(t, tc.wantMark, mark)
+			require.Equal(t, tc.copyOuter, outerScans > 1)
+		})
+	}
+}
+
+func TestLegacyWriteAggregateDomainRequiresRepeatableSource(t *testing.T) {
+	const predicate = " where o.n_regionkey in (select count(*) from tpch.region i where i.r_regionkey < o.n_nationkey)"
+	for _, tc := range []struct {
+		sql    string
+		unsafe bool
+	}{
+		{"update tpch.nation o set o.n_regionkey = 1", false},
+		{"delete from tpch.nation o", false},
+		{"update tpch.nation o join tpch.region r on o.n_regionkey = r.r_regionkey set o.n_regionkey=1", false},
+		{"delete o from tpch.nation o join tpch.region r on o.n_regionkey = r.r_regionkey", false},
+		{"update tpch.nation o join (select r_regionkey from tpch.region) r on o.n_regionkey=r.r_regionkey set o.n_regionkey=1", false},
+		{"delete o from tpch.nation o join (select r_regionkey from tpch.region) r on o.n_regionkey=r.r_regionkey", false},
+		{"update tpch.nation o join (select r_regionkey+0 k from tpch.region) r on o.n_regionkey=r.k set o.n_regionkey=1", false},
+		// A derived table must pass the same repeatability check below its projection.
+		{"delete o from tpch.nation o join (select r_regionkey+9223372036854775807 k from tpch.region) r on o.n_regionkey=r.k", true},
+		{"update tpch.nation o join (select r_regionkey from tpch.region where rand()>0.5) r on o.n_regionkey=r.r_regionkey set o.n_regionkey=1", true},
+		{"delete o from tpch.nation o join (select r_regionkey from tpch.region limit 1) r on o.n_regionkey=r.r_regionkey", true},
+		// Replaying a volatile join could choose different rows for the domain.
+		{"update tpch.nation o join tpch.region r on rand()>0.5 set o.n_regionkey=1", true},
+		{"delete o from tpch.nation o join tpch.region r on rand()>0.5", true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmts, err := mysql.Parse(t.Context(), tc.sql+predicate, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			ctx := NewMockCompilerContext(true)
+			switch stmt := stmts[0].(type) {
+			case *tree.Update:
+				_, err = buildTableUpdate(stmt, ctx, false)
+			case *tree.Delete:
+				_, err = buildDelete(stmt, ctx, false)
+			}
+			if tc.unsafe {
+				require.ErrorContains(t, err, "non-equality scalar aggregate shape cannot be safely decorrelated")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestQuantifiedCorrelatedAggregateGuard(t *testing.T) {
+	const prefix = `select sum(case when o.n_regionkey in
+		(select sum(r.r_regionkey) from tpch.region r where r.r_regionkey = o.n_regionkey)
+		then case when o.n_regionkey `
+	const suffix = ` then 1 else 0 end else 0 end) from tpch.nation o`
+	const lookup = "(select sum(i.r_regionkey) from tpch.region i where i.r_regionkey = o.n_regionkey)"
+	for _, op := range []string{"in", "not in", "= any", "<> all"} {
+		_, err := runOneStmt(NewMockOptimizer(true), t, prefix+op+" "+lookup+suffix)
+		require.NoError(t, err, op)
+	}
+	// Grouping by an unrelated column does not rebind either lookup.
+	_, err := runOneStmt(NewMockOptimizer(true), t, prefix+"in "+lookup+suffix+" group by o.n_name")
+	require.NoError(t, err)
+
+	// The EXISTS result controls the aggregate even when the lookup itself
+	// uses a different column. Replaying a volatile guard could change it.
+	for _, guard := range []string{
+		"exists (select 1 from tpch.region g where g.r_regionkey = o.n_nationkey and rand() > 0.5)",
+		"exists (select 1 from tpch.region g where g.r_regionkey = o.n_nationkey) and rand() > 0.5",
+	} {
+		sql := "select sum(case when " + guard + " then case when o.n_regionkey in " + lookup + suffix + " group by o.n_nationkey"
+		_, err := runOneStmt(NewMockOptimizer(true), t, sql)
+		require.ErrorContains(t, err, "without a safe input domain", sql)
+	}
+
+	// The original scalar, a computed result and a range do not qualify
+	// for the direct equality lookup used by quantified comparisons.
+	for _, comparison := range []string{
+		"= " + lookup,
+		"in (select sum(i.r_regionkey)+1 from tpch.region i where i.r_regionkey = o.n_regionkey)",
+		"in (select sum(i.r_regionkey) from tpch.region i where i.r_regionkey < o.n_regionkey)",
+		"in (select sum(i.r_regionkey) from tpch.region i where i.r_regionkey = o.n_regionkey limit 1)",
+	} {
+		_, err := runOneStmt(NewMockOptimizer(true), t, prefix+comparison+suffix)
+		require.Error(t, err, comparison)
 	}
 }

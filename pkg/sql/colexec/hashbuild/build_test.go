@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
@@ -164,6 +165,28 @@ func TestHashBuildRepeatedResetFinalizesRuntimeFilterOnce(t *testing.T) {
 	tc.proc.GetMessageBoard().Reset()
 	tc.proc.Free()
 	require.Zero(t, tc.proc.Mp().CurrNB())
+}
+
+func TestHashBuildLocalStopPublishesCancellation(t *testing.T) {
+	proc := testutil.NewProcess(nil)
+	defer proc.Free()
+	proc.SetMessageBoard(message.NewMessageBoard())
+	proc.BuildPipelineContext(t.Context())
+	defer proc.Cancel(nil)
+	build := &HashBuild{JoinMapTag: 1, JoinMapRefCnt: 1}
+	installTestHashBuildAllocation(t, build)
+	build.AppendChild(colexec.NewMockOperator().WithEndOfDataCallback(func() { proc.Cancel(nil) }))
+	require.NoError(t, build.Prepare(proc))
+	defer build.Free(proc, true, context.Canceled)
+
+	_, err := build.Call(proc)
+	require.ErrorIs(t, err, context.Canceled)
+	// Even if the scope suppresses a local stop, dependencies must observe
+	// cancellation before cleanup can publish a successful empty build.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err = message.ReceiveJoinMap(build.JoinMapTag, false, 0, proc.GetMessageBoard(), ctx)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
