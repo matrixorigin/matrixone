@@ -76,7 +76,7 @@ type BranchHashmap interface {
 	PopByEncodedKey(ctx context.Context, encodedKey []byte, removeAll bool) (GetResult, error)
 	// PopByEncodedKeysStream removes rows matching pre-encoded keys. When
 	// removeAll is false each probe removes at most one row. The callback
-	// receives the probe index and a detached copy of the row.
+	// receives the probe index and borrows the row only for the callback.
 	PopByEncodedKeysStream(ctx context.Context, keys [][]byte, removeAll bool, fn func(int, []byte) error) error
 	// PopByEncodedKeyValue removes rows matching both the encoded key and encoded
 	// value. When removeAll is true it removes all matching rows, otherwise it
@@ -889,7 +889,12 @@ func (bh *branchHashmap) PopByVectorsStream(ctx context.Context, keyVecs []*vect
 	if err != nil {
 		return 0, err
 	}
-	return bh.popProbesStream(ctx, probesByShard, fn)
+	if fn == nil {
+		return bh.popProbesStream(ctx, probesByShard, nil)
+	}
+	return bh.popProbesStream(ctx, probesByShard, func(index int, key, row []byte) error {
+		return fn(index, key, bytes.Clone(row))
+	})
 }
 
 func (bh *branchHashmap) vectorProbes(ctx context.Context, keyVecs []*vector.Vector, removeAll *bool) (map[*hashShard][]*keyProbe, error) {
@@ -2909,13 +2914,11 @@ func (ms *memStore) collectStream(hash uint64, key []byte, plan *removalPlan, fn
 			entry := &ms.entries[cur]
 			if entry.inUse && entry.hash == hash && bytes.Equal(entry.keyBytes(), key) &&
 				plan.matchesValue(entry.valueBytes()) && plan.take() {
-				value := entry.valueBytes()
-				payload := make([]byte, len(value))
-				copy(payload, value)
+				err := fn(entry.valueBytes())
 				removedCount++
 				entryBytes, _ := ms.removeEntry(cur)
 				removedBytes += entryBytes
-				if err := fn(payload); err != nil {
+				if err != nil {
 					return removedBytes, removedCount, err
 				}
 			}
@@ -3764,7 +3767,7 @@ func collectSpillPopStream(
 				store.stats.recordMatch(len(row.value), true)
 				(*removedTotal)++
 				if fn != nil {
-					if err := fn(probe.idx, probe.key, bytes.Clone(row.value)); err != nil {
+					if err := fn(probe.idx, probe.key, row.value); err != nil {
 						return true, err
 					}
 				}

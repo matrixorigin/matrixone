@@ -838,6 +838,156 @@ func testDataBranchReconcilesVersions(t *testing.T, spillData, spillTombstones b
 	require.False(t, deleted[3].Exists)
 }
 
+func TestBranchHashdiffSpillReadChargesStatementBudget(t *testing.T) {
+	ses := newValidateSession(t)
+	tbl := newTestBranchTableStuff(gomock.NewController(t))
+	worker, err := ants.NewPool(1)
+	require.NoError(t, err)
+	t.Cleanup(worker.Release)
+	tbl.worker = worker
+
+	const capacity = 160 * mpool.KB
+	budget := rscthrottler.NewMemThrottler(t.Name(), 1, rscthrottler.WithConstLimit(capacity),
+		rscthrottler.WithMemorySampleForTesting(capacity, 0))
+	tbl.hashmapAllocator = &branchHashmapAllocator{upstream: &trackingHashmapAllocator{}, throttler: budget}
+	_, allowed := budget.Acquire(capacity)
+	require.True(t, allowed)
+	mp := ses.proc.Mp()
+	ts := commitTSBytes(types.BuildTS(12, 0))
+	dataBatch := buildHashDiffDataBatch(t, mp, [][]any{{int64(1), "source", "hidden", ts}, {int64(3), "source", "hidden", ts}})
+	tombstoneBatch := buildHashDiffTombstoneBatch(t, mp, [][]any{{int64(2), ts}, {int64(4), ts}})
+	data, tombstones, err := buildHashmapForTable(t.Context(), mp, &tbl,
+		[]engine.ChangesHandle{&stubEngineChangesHandle{responses: []stubEngineChangesHandleResponse{
+			{data: dataBatch, tombstone: tombstoneBatch},
+		}}}, "target", nil,
+		databranchutils.WithBranchHashmapSpillRoot(t.TempDir()),
+	)
+	budget.Release(capacity)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, data.Close())
+		require.NoError(t, tombstones.Close())
+	})
+
+	for _, tc := range []struct {
+		name    string
+		hashmap databranchutils.BranchHashmap
+		wantIDs []int64
+	}{
+		{"data", data, []int64{1, 3}},
+		{"tombstone", tombstones, []int64{2, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, tc.hashmap.CanProbeInMemory())
+			var gotIDs []int64
+			availableDuringRead := int64(capacity)
+			err := tc.hashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
+				return cursor.ForEach(t.Context(), func(_, row []byte) error {
+					tuple, _, err := tc.hashmap.DecodeRow(row)
+					if err == nil {
+						gotIDs = append(gotIDs, tuple[1].(int64))
+						availableDuringRead = min(availableDuringRead, budget.Available())
+					}
+					return err
+				})
+			}, 1)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.wantIDs, gotIDs)
+			require.Less(t, availableDuringRead, int64(capacity), "a live spill read must charge the statement budget")
+			require.Equal(t, int64(capacity), budget.Available(), "ending the scan must release its reservation")
+		})
+	}
+}
+
+func TestDataBranchSpillInsertComparisonRespectsBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		fillBudget    bool
+		cancelOnMatch bool
+	}{
+		{name: "charge_window"},
+		{name: "borrow_when_full", fillBudget: true},
+		{name: "release_on_cancel", cancelOnMatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const capacity = 96 * mpool.KB
+			const probeLimit = 32 * mpool.KB
+			budget := rscthrottler.NewMemThrottler(t.Name(), 1, rscthrottler.WithConstLimit(capacity),
+				rscthrottler.WithMemorySampleForTesting(capacity, 0))
+			allocator := &branchHashmapAllocator{upstream: &trackingHashmapAllocator{}, throttler: budget}
+			mp := mpool.MustNewZeroNoFixed()
+			t.Cleanup(func() { mpool.DeleteMPool(mp) })
+			cols := []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
+
+			_, allowed := budget.Acquire(capacity)
+			require.True(t, allowed)
+			base := buildTestBranchHashmap(t, mp, cols, [][]any{
+				{int64(1), "existing"},
+				{int64(3), "destination only"},
+			}, databranchutils.WithBranchHashmapAllocator(allocator),
+				databranchutils.WithBranchHashmapMetadataBudget(budget),
+				databranchutils.WithBranchHashmapSpillRoot(t.TempDir()),
+				databranchutils.WithBranchHashmapSpillBucketCount(1))
+			t.Cleanup(func() { require.NoError(t, base.Close()) })
+			require.False(t, base.CanProbeInMemory())
+			if !tc.fillBudget {
+				budget.Release(capacity)
+			}
+			tar := buildTestBranchHashmap(t, mp, cols, [][]any{
+				{int64(1), "updated"},
+				{int64(2), strings.Repeat("inserted", mpool.KB)},
+			})
+			t.Cleanup(func() { require.NoError(t, tar.Close()) })
+
+			availableBefore := budget.Available()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			matches := make(map[int64]string)
+			availableDuringUnmatched := availableBefore
+			err := tar.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
+				return forEachDataBranchInsertMatch(ctx, cursor, base, true, probeLimit, budget,
+					func(row, baseRow []byte) error {
+						tuple, _, err := tar.DecodeRow(row)
+						if err != nil {
+							return err
+						}
+						id := tuple[0].(int64)
+						if baseRow == nil {
+							availableDuringUnmatched = budget.Available()
+							matches[id] = string(tuple[1].([]byte))
+							return nil
+						}
+						other, _, err := base.DecodeRow(baseRow)
+						if err != nil {
+							return err
+						}
+						matches[id] = string(other[1].([]byte)) + "->" + string(tuple[1].([]byte))
+						if tc.cancelOnMatch {
+							cancel()
+						}
+						return nil
+					})
+			}, 1)
+			require.Equal(t, availableBefore, budget.Available(), "finished comparisons must release each window")
+			require.Equal(t, "existing->updated", matches[1])
+			if tc.cancelOnMatch {
+				require.ErrorIs(t, err, context.Canceled)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, strings.Repeat("inserted", mpool.KB), matches[2])
+			if tc.fillBudget {
+				require.Zero(t, availableDuringUnmatched)
+				budget.Release(capacity)
+			} else {
+				// The destination read has ended when an unmatched row is compared.
+				// Only the retained window can account for its encoded copy here.
+				require.GreaterOrEqual(t, availableBefore-availableDuringUnmatched, int64(8*mpool.KB))
+			}
+		})
+	}
+}
+
 func TestBuildHashmapForTableProjectsBaseRowsBeforeKeying(t *testing.T) {
 	ses := newValidateSession(t)
 	ctrl := gomock.NewController(t)

@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1217,7 +1218,7 @@ func hashDiffIfHasLCA(
 			if *keys == nil {
 				store, err := databranchutils.NewBranchHashmap(
 					databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
-					databranchutils.WithBranchHashmapMetadataBudget(tblStuff.hashmapAllocator.throttler),
+					databranchutils.WithBranchHashmapMetadataBudget(tblStuff.hashmapAllocator.metadataBudget()),
 					databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSpillBuckets),
 					databranchutils.WithBranchHashmapStrictCapacity(),
 				)
@@ -2337,6 +2338,7 @@ func diffDataHelper(
 
 	lookupSpilled := !baseDataHashmap.CanProbeInMemory()
 	probeBytes := maxSqlBatchSize / max(1, tarDataHashmap.ShardCount())
+	probeBudget := tblStuff.hashmapAllocator.metadataBudget()
 	if err = tarDataHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
 		var (
 			err2          error
@@ -2354,7 +2356,7 @@ func diffDataHelper(
 			}
 		}()
 
-		if err2 = forEachDataBranchInsertMatch(ctx, cursor, baseDataHashmap, lookupSpilled, probeBytes, func(row, baseRow []byte) error {
+		if err2 = forEachDataBranchInsertMatch(ctx, cursor, baseDataHashmap, lookupSpilled, probeBytes, probeBudget, func(row, baseRow []byte) error {
 			if baseRow != nil && tblStuff.def.pkKind == fakeKind {
 				return nil
 			}
@@ -2531,10 +2533,80 @@ func diffDataHelper(
 	return nil
 }
 
+// A window owns both the encoded copies and their slice backing arrays.
+type dataBranchInsertProbeWindow struct {
+	budget     databranchutils.BranchHashmapMetadataBudget
+	limit      int64
+	used       int64
+	reserved   int64
+	keys, rows [][]byte
+	matched    []bool
+}
+
+var dataBranchInsertProbeSlotBytes = int64(2*reflect.TypeFor[[]byte]().Size() + reflect.TypeFor[bool]().Size())
+
+func (w *dataBranchInsertProbeWindow) append(key, row []byte) bool {
+	if w.budget == nil || len(w.keys) == objectio.BlockMaxRows {
+		return false
+	}
+	oldCap := cap(w.keys)
+	newCap := oldCap
+	if len(w.keys) == oldCap {
+		newCap = max(1, 2*oldCap)
+	}
+	rowBytes := len(key) + len(row)
+	used := w.used + int64(rowBytes) + int64(newCap-oldCap)*dataBranchInsertProbeSlotBytes
+	if used > w.limit {
+		return false
+	}
+	peak := used
+	if newCap > oldCap {
+		// Growing the slice briefly retains both arrays.
+		peak += int64(oldCap) * dataBranchInsertProbeSlotBytes
+	}
+	if missing := peak - w.reserved; missing > 0 {
+		// Reserve in chunks to keep small comparisons off the throttler's hot path.
+		grant := max(missing, min(16*mpool.KB, w.limit-w.reserved))
+		if _, ok := w.budget.Acquire(grant); !ok {
+			if grant == missing {
+				return false
+			}
+			grant = missing
+			if _, ok := w.budget.Acquire(grant); !ok {
+				return false
+			}
+		}
+		w.reserved += grant
+	}
+	if newCap > oldCap {
+		w.keys = append(make([][]byte, 0, newCap), w.keys...)
+		w.rows = append(make([][]byte, 0, newCap), w.rows...)
+		w.matched = append(make([]bool, 0, newCap), w.matched...)
+	}
+
+	encoded := make([]byte, rowBytes)
+	copy(encoded, key)
+	copy(encoded[len(key):], row)
+	w.keys = append(w.keys, encoded[:len(key):len(key)])
+	w.rows = append(w.rows, encoded[len(key):])
+	w.matched = append(w.matched, false)
+	w.used = used
+	return true
+}
+
+func (w *dataBranchInsertProbeWindow) reset() {
+	w.keys, w.rows, w.matched = nil, nil, nil
+	w.used = 0
+	if w.reserved > 0 {
+		w.budget.Release(w.reserved)
+		w.reserved = 0
+	}
+}
+
 // Batch probes keep comparisons of spilled rows local to the requested buckets.
 func forEachDataBranchInsertMatch(
 	ctx context.Context, cursor databranchutils.ShardCursor, base databranchutils.BranchHashmap,
-	spilled bool, probeBytes int, compare func(row, baseRow []byte) error,
+	spilled bool, probeBytes int, budget databranchutils.BranchHashmapMetadataBudget, compare func(row, baseRow []byte) error,
 ) error {
 	if !spilled {
 		return cursor.ForEach(ctx, func(key, row []byte) error {
@@ -2552,13 +2624,9 @@ func forEachDataBranchInsertMatch(
 		})
 	}
 
-	var keys, rows [][]byte
-	var buffered int
-	flush := func() error {
-		if len(keys) == 0 {
-			return nil
-		}
-		matched := make([]bool, len(keys))
+	window := dataBranchInsertProbeWindow{budget: budget, limit: int64(probeBytes)}
+	defer window.reset()
+	compareWindow := func(keys, rows [][]byte, matched []bool) error {
 		if err := base.PopByEncodedKeysStream(ctx, keys, false, func(index int, row []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -2579,27 +2647,34 @@ func forEachDataBranchInsertMatch(
 				return err
 			}
 		}
-		clear(keys)
-		clear(rows)
-		keys = keys[:0]
-		rows = rows[:0]
-		buffered = 0
-		return nil
+		return ctx.Err()
+	}
+	flush := func() error {
+		if len(window.keys) == 0 {
+			return ctx.Err()
+		}
+		defer window.reset()
+		return compareWindow(window.keys, window.rows, window.matched)
 	}
 	err := cursor.ForEachBySpillBucket(ctx, func(key, row []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rowBytes := len(key) + len(row)
-		if len(keys) >= objectio.BlockMaxRows || buffered+rowBytes > probeBytes {
+		if window.append(key, row) {
+			return nil
+		}
+		if len(window.keys) > 0 {
 			if err := flush(); err != nil {
 				return err
 			}
+			if window.append(key, row) {
+				return nil
+			}
 		}
-		keys = append(keys, bytes.Clone(key))
-		rows = append(rows, bytes.Clone(row))
-		buffered += rowBytes
-		return nil
+		// Compare the borrowed row before the cursor advances. A full budget
+		// must not require another retained key or row to make progress.
+		var matched [1]bool
+		return compareWindow([][]byte{key}, [][]byte{row}, matched[:])
 	})
 	if err != nil {
 		return err
@@ -2849,6 +2924,7 @@ func buildHashmapForTable(
 
 	hashmapOptions = append([]databranchutils.BranchHashmapOption{
 		databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
+		databranchutils.WithBranchHashmapMetadataBudget(tblStuff.hashmapAllocator.metadataBudget()),
 	}, hashmapOptions...)
 	if dataHashmap, err = databranchutils.NewBranchHashmap(hashmapOptions...); err != nil {
 		return

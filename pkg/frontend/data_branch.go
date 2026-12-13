@@ -255,6 +255,13 @@ func (r *dataBranchVisibleStateRecoveryResources) ReleaseBuffer(bytes int64) {
 	}
 }
 
+func (a *branchHashmapAllocator) metadataBudget() databranchutils.BranchHashmapMetadataBudget {
+	if a == nil {
+		return nil
+	}
+	return a.throttler
+}
+
 func (a *branchHashmapAllocator) Available() int64 {
 	if a == nil || a.throttler == nil {
 		return 0
