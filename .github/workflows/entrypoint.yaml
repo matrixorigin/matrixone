@@ -25,7 +25,9 @@ jobs:
       pr_valid: ${{ steps.check_pr_valid.outputs.pull_valid }}
       scope: ${{ steps.scope.outputs.scope }}
       sdk_required: ${{ steps.scope.outputs.sdk_required }}
-      shared_ut: ${{ steps.shared_ut.outputs.enabled }}
+      shared_ut: ${{ steps.shared_entry.outputs.allowed }}
+      shared_head: ${{ steps.shared_entry.outputs.head_sha }}
+      shared_source: ${{ steps.shared_entry.outputs.head_repository }}
       compose_group: ${{ steps.plan.outputs.compose_group }}
       launch_group: ${{ steps.plan.outputs.launch_group }}
       generation: ${{ steps.plan.outputs.generation }}
@@ -72,7 +74,7 @@ jobs:
             core.setOutput('sdk_required', String(plan.sdk_required));
             await core.summary.addHeading('CI change scope').addRaw(`Selected: ${plan.scope}; SDK required: ${plan.sdk_required}`).write();
       - id: shared_ut
-        name: Select the reviewed shared CS route only when explicitly enabled
+        name: Check whether to evaluate shared CS eligibility
         if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && steps.scope.outputs.scope == 'full' && contains(fromJSON('["main","4.2-dev"]'), github.base_ref) }}
         env:
           ENABLED: ${{ vars.CS_SHARED_PR_UT_ENABLED }}
@@ -82,6 +84,33 @@ jobs:
           else
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
           fi
+      # Keep this selector at the same revision as coverage-ut below. Only
+      # admitted heads replace the normal Coverage and Race/SCA jobs.
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        if: steps.shared_ut.outputs.enabled == 'true'
+        with:
+          repository: matrixorigin/CI
+          ref: 6a603a47f351e525b612c515def8e7dc69a6872d
+          path: .shared-entry
+          sparse-checkout: scripts/coverage_pr_entry.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        if: steps.shared_ut.outputs.enabled == 'true'
+        with:
+          repository: matrixorigin/CI
+          ref: e926784698ae04035a645f3538f166dbee272414
+          path: .shared-reviewed
+          sparse-checkout: scripts
+          persist-credentials: false
+      - id: shared_entry
+        name: Apply existing Coverage eligibility before selecting shared UT
+        if: steps.shared_ut.outputs.enabled == 'true'
+        env:
+          CS_PR_METADATA_TOKEN: ${{ secrets.TOKEN_ACTION }}
+          CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
+          COVERAGE_ENABLE_4_2_DEV: ${{ github.base_ref == '4.2-dev' }}
+        run: PYTHONPATH="$GITHUB_WORKSPACE/.shared-reviewed/scripts" python3 .shared-entry/scripts/coverage_pr_entry.py
       - id: plan
         name: Assign both BVT groups
         if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && contains(fromJSON('["full","bvt"]'), steps.scope.outputs.scope) && github.base_ref != '3.0-dev' }}
@@ -164,7 +193,7 @@ jobs:
     name: Matrixone SCA alongside shared UT
     needs: [preflight]
     if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && needs.preflight.outputs.shared_ut == 'true' }}
-    uses: matrixorigin/CI/.github/workflows/ci.yaml@1f1beab4cf94c9eaa87f39c27f4eceabb3564f2c
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@4b8413ca5a7428303387bb9479989ce0cdd6c4fd
     with:
       run_ut: false
     secrets: inherit
@@ -177,7 +206,10 @@ jobs:
       contents: read
       actions: write
       pull-requests: read
-    uses: matrixorigin/CI/.github/workflows/shared-pr-ut.yaml@1f1beab4cf94c9eaa87f39c27f4eceabb3564f2c
+    uses: matrixorigin/CI/.github/workflows/shared-pr-ut.yaml@4b8413ca5a7428303387bb9479989ce0cdd6c4fd
+    with:
+      admitted_head: ${{ needs.preflight.outputs.shared_head }}
+      admitted_source: ${{ needs.preflight.outputs.shared_source }}
     secrets: inherit
 
   matrixone-upgrade-ci:

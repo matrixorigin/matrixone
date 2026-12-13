@@ -86,7 +86,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@1f1beab4cf94c9eaa87f39c27f4eceabb3564f2c
+    uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@4b8413ca5a7428303387bb9479989ce0cdd6c4fd
     with:
       runner_label: ${{ fromJSON(inputs.ticket).label }}
       group: ${{ fromJSON(inputs.ticket).group }}
@@ -112,7 +112,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: matrixorigin/CI/.github/workflows/ci.yaml@1f1beab4cf94c9eaa87f39c27f4eceabb3564f2c
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@4b8413ca5a7428303387bb9479989ce0cdd6c4fd
     with:
       cs_race_runner: ${{ fromJSON(inputs.ticket).label }}
       shared_race_ticket: ${{ inputs.ticket }}
