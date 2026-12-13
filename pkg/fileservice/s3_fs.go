@@ -185,6 +185,7 @@ func NewS3FS(
 	// cache
 	if !noCache {
 		if err := fs.initCaches(ctx, cacheConfig); err != nil {
+			fs.Close(ctx)
 			return nil, err
 		}
 		if fs.diskCache != nil {
@@ -2601,6 +2602,11 @@ func (s *S3FS) Close(ctx context.Context) {
 	// the idle connections close and every fill stops, before the caches wait for the
 	// reads in flight, so a read waiting for a fill ends.
 	s.server.close()
+	// Stopping admission cannot interrupt an HDFS Open already in progress.
+	// Close its source before waiting for the fill that owns the request.
+	if closer, ok := s.server.raw.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
+	}
 	s.transports.closeIdleConnections()
 	if s.diskCache != nil {
 		s.diskCache.closePrefetches(ctx)
