@@ -1125,6 +1125,37 @@ func TestH0NeverRequestsGenericGroupSpill(t *testing.T) {
 	}
 }
 
+func TestGroupedConcatWarnsOncePerTruncatedGroup(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	warnings := process.NewWarningDiagnosticBatch(1, true, budget)
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	input := batch.NewWithSize(2)
+	input.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 1, 2, 2}, nil, proc.Mp())
+	input.Vecs[1] = testutil.MakeVarcharVector([]string{"abc", "de", "abc", "de"}, nil, proc.Mp())
+	input.SetRowCount(4)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+	agg := aggexec.MakeAggFunctionExpression(aggexec.AggIdOfGroupConcat, false, []*plan.Expr{colExpr(1, types.T_varchar)}, aggexec.EncodeGroupConcatConfig("", 4))
+	g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_int32)}, []aggexec.AggFuncExecExpression{agg})
+	g.AppendChild(child)
+	t.Cleanup(func() {
+		g.Free(proc, false, nil)
+		child.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	require.NoError(t, g.Prepare(proc))
+	outputs := collectBatches(t, g, proc)
+	require.Len(t, outputs, 1)
+	require.Equal(t, 2, outputs[0].RowCount())
+	total, records, owner, charge, _ := warnings.Take()
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
+	require.EqualValues(t, 2, total)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1260, Message: "Row 2 was cut by GROUP_CONCAT()"}}, records)
+}
+
 func TestH0OrderedGroupConcatSpillsIndependently(t *testing.T) {
 	proc := testutil.NewProcess(t)
 

@@ -587,6 +587,9 @@ type BindContext struct {
 	projectByExpr   map[string]int32
 	timeByAst       map[string]int32
 
+	// Track independent GROUP_CONCAT invocations, including references through aliases.
+	groupConcatByExpr map[*tree.FuncExpr]int32
+
 	projectColByAst map[string]int32
 
 	projectByAst []SelectField

@@ -69,7 +69,7 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
 	}
 
-	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok {
+	if colPos, ok := b.ctx.aggregatePosition(astExpr, astStr); ok {
 		return &plan.Expr{
 			Typ: b.ctx.aggregates[colPos].Typ,
 			Expr: &plan.Expr_Col{

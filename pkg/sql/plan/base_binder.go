@@ -2748,6 +2748,9 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 	astArgs []tree.Expr,
 	depth int32,
 ) (*plan.Expr, error) {
+	if name == NameGroupConcat && b.builder != nil && b.builder.collectSelectWarnings {
+		b.builder.qry.WarningExpressionCount++
+	}
 	if b.builder == nil || !b.builder.isPrepareStatement || !isPreparedNumericAggregate(name, len(astArgs)) {
 		return b.bindFuncExprImplByAstExpr(name, astArgs, depth)
 	}

@@ -2680,6 +2680,39 @@ func TestSelectIntegerCastWarningPlan(t *testing.T) {
 	require.Zero(t, write.GetQuery().GetWarningExpressionCount())
 }
 
+func TestGroupConcatWarningIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		calls int
+	}{
+		{"select group_concat(n_name), hex(group_concat(n_name)) from nation", 2},
+		{"select group_concat(n_name) as g from nation having length(g)>0 order by g", 1},
+		{"select group_concat(n_name order by n_name) as g from nation order by 1", 1},
+		{"select count(*), count(*) from nation", 0},
+	} {
+		logicPlan, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		query := logicPlan.GetQuery()
+		require.EqualValues(t, tc.calls, query.WarningExpressionCount, tc.sql)
+		var calls int
+		for _, node := range query.Nodes {
+			for _, agg := range node.AggList {
+				if agg.GetF().GetFunc().GetObjName() == NameGroupConcat {
+					calls++
+				}
+			}
+		}
+		require.Equal(t, tc.calls, calls, tc.sql)
+	}
+
+	// A warning batch in strict DML can enable conversion of invalid values
+	// during assignment. The write policy must remain in charge of that.
+	write, err := runOneStmt(NewMockOptimizer(true), t,
+		"insert into nation select 1, group_concat(r_name), 2, 'c' from region")
+	require.NoError(t, err)
+	require.Zero(t, write.GetQuery().GetWarningExpressionCount())
+}
+
 func TestGroupConcatOrderByIsBoundPerAggregate(t *testing.T) {
 	logicPlan, err := runOneStmt(
 		NewMockOptimizer(true),
