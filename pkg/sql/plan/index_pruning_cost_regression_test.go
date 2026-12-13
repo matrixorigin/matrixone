@@ -299,9 +299,16 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 		name                     string
 		matches, overlap, sample float64
 		blockSpan, wantPointRows float64
+		pkLayout                 *statspb.ShuffleRange
 		limit, offset, force     bool
 		wantScan                 bool
 	}{
+		{name: "deferred payload with localized probes", matches: 5, overlap: .9, sample: 1, blockSpan: 1, wantPointRows: rows,
+			pkLayout: &statspb.ShuffleRange{Sz: rows, SampleRatio: 1, Overlap: .2, BlockSpanRatio: .08}},
+		{name: "deferred payload with scattered probes", matches: 5, overlap: .9, sample: 1, blockSpan: 1, wantPointRows: rows, wantScan: true,
+			pkLayout: &statspb.ShuffleRange{Sz: rows, SampleRatio: 1, Overlap: .9, BlockSpanRatio: 1}},
+		{name: "different PK sample", matches: 5, overlap: .9, sample: 1, blockSpan: 1, wantPointRows: rows, wantScan: true,
+			pkLayout: &statspb.ShuffleRange{Sz: rows / 2, SampleRatio: .5, BlockSpanRatio: .01}},
 		{name: "few matches across overlapping objects", matches: 5, overlap: 0.9, sample: 1, blockSpan: 1, wantPointRows: rows},
 		{name: "sampled overlapping objects", matches: 5, overlap: 0.8, sample: 0.5, blockSpan: 1, wantPointRows: 500_000},
 		{name: "do not extrapolate two overlapping objects", matches: 50, overlap: 0.5, sample: 0.2, blockSpan: 1, wantPointRows: 200_000, wantScan: true},
@@ -341,6 +348,10 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 			stats.ShuffleRangeMap["tenant_id"] = &statspb.ShuffleRange{
 				Sz: int64(rows * tc.sample), SampleRatio: tc.sample, Overlap: tc.overlap, BlockSpanRatio: tc.blockSpan,
 			}
+			if tc.pkLayout != nil {
+				stats.ShuffleRangeMap[pk] = tc.pkLayout
+				node.TableDef.Cols[2].Typ.Width = 120
+			}
 			cost := builder.newEncodedRegularIndexCostContext(node, refs)
 			if tc.wantPointRows == 0 {
 				require.Equal(t, cost.baseRows, cost.pointBackfillRows)
@@ -370,7 +381,7 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 			node.TableDef.Cols[2].Typ.Id = int32(types.T_text)
 			_, skip, valid = builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 			require.True(t, valid)
-			require.Equal(t, !tc.force, skip)
+			require.Equal(t, tc.wantScan || (tc.pkLayout == nil && !tc.force), skip)
 		})
 	}
 }

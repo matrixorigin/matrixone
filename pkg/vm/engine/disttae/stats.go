@@ -20,7 +20,6 @@ import (
 	"errors"
 	"math"
 	"runtime"
-	"slices"
 	"sync"
 	"time"
 
@@ -2277,19 +2276,7 @@ func collectTableStats(
 	}()
 	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
 	readSpec := objectio.NewColumnReadSpecFromTableDef(req.tableDef)
-	var pointCols []int
-	if catalog.IsFakePkName(req.tableDef.GetPkey().GetPkeyColName()) {
-		for _, idx := range req.tableDef.Indexes {
-			if idx == nil || idx.Unique || !catalog.IsRegularIndexAlgo(idx.IndexAlgo) || len(idx.Parts) == 0 {
-				continue
-			}
-			pos, ok := req.tableDef.Name2ColIndex[idx.Parts[0]]
-			if ok && pos >= 0 && int(pos) < lenCols && types.T(req.tableDef.Cols[pos].Typ.Id).IsInteger() &&
-				!slices.Contains(pointCols, int(pos)) {
-				pointCols = append(pointCols, int(pos))
-			}
-		}
-	}
+	hiddenPK := catalog.IsFakePkName(req.tableDef.GetPkey().GetPkeyColName())
 	fs, fsErr := fileservice.Get[fileservice.FileService](req.fs, defines.SharedFileServiceName)
 	if fsErr != nil {
 		return 0, fsErr
@@ -2492,9 +2479,20 @@ func collectTableStats(
 				}
 			}
 		}
-		for _, idx := range pointCols {
-			if r := info.ShuffleRanges[idx]; r != nil {
-				r.BlockSpanRatio += float64(objectRowCount) * sampledIndexBlockSpan(meta, uint16(req.tableDef.Cols[idx].Seqnum), info.DataTypes[idx])
+		// Statistics can predate CREATE INDEX. Sample integer ranges already
+		// being collected, including the hidden PK, from the same loaded metadata.
+		if hiddenPK {
+			for idx, r := range info.ShuffleRanges {
+				if r == nil || !info.DataTypes[idx].Oid.IsInteger() {
+					continue
+				}
+				col := req.tableDef.Cols[idx]
+				span := sampledIndexBlockSpan(meta, uint16(col.Seqnum), info.DataTypes[idx])
+				// Unknown spans must not make a PK probe cheaper or a scan dearer.
+				if span == 0 && catalog.IsFakePkName(col.Name) {
+					span = 1
+				}
+				r.BlockSpanRatio += float64(objectRowCount) * span
 			}
 		}
 		return nil

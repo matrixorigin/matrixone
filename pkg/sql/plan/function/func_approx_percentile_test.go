@@ -32,7 +32,15 @@ func TestApproxPercentileCheckFn(t *testing.T) {
 	result := check(nil, []types.Type{})
 	require.Equal(t, failedAggParametersWrong, result.status)
 
+	result = check(nil, []types.Type{types.T_int64.ToType(), types.T_float64.ToType(), types.T_float64.ToType()})
+	require.Equal(t, failedAggParametersWrong, result.status)
+
+	// The value alone is the call once the binder took the percentile into
+	// the configuration; it resolves to the same overload.
 	result = check(nil, []types.Type{types.T_int64.ToType()})
+	require.Equal(t, succeedMatched, result.status)
+	require.Equal(t, 0, result.idx)
+	result = check(nil, []types.Type{types.T_varchar.ToType()})
 	require.Equal(t, failedAggParametersWrong, result.status)
 
 	// T_any in arg0 should request cast

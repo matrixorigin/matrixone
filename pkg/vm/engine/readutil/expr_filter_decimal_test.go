@@ -1109,13 +1109,15 @@ func TestCompileFilterExprMalformedVectorDoesNotCompile(t *testing.T) {
 	})
 }
 
-func TestCompileFilterExprPrefixInNullableVectorFailsOpen(t *testing.T) {
+func TestCompileFilterExprPrefixInNullableVector(t *testing.T) {
 	typ := plan.Type{Id: int32(types.T_varchar), Width: 8}
 	proc := testutil.NewProcess(t)
 	vec := vector.NewVec(plan2.MakeTypeByPlan2Type(typ), proc.Mp())
 	defer vec.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(vec, nil, true, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(vec, []byte("00000020"), false, proc.Mp()))
+	unknown := index.NewZM(types.T_varchar, 0)
+	require.False(t, index.PrefixInVector(unknown, vec, types.T_varchar).Known)
 	data, err := vec.MarshalBinary()
 	require.NoError(t, err)
 	expr := sqlutil.MakeInExpr(
@@ -1136,20 +1138,24 @@ func TestCompileFilterExprPrefixInNullableVectorFailsOpen(t *testing.T) {
 	require.True(t, canCompile)
 	require.Nil(t, seek)
 
-	stats := objectio.NewObjectStats()
-	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(
-		stats, sortedUnknownZoneMap(t, typ, "40"),
-	))
-	selected, err := fastFilter(stats)
-	require.NoError(t, err)
-	require.True(t, selected)
+	for _, tc := range []struct {
+		value string
+		match bool
+	}{{"10", false}, {"20", true}, {"40", false}} {
+		zm := sortedUnknownZoneMap(t, typ, tc.value)
+		stats := objectio.NewObjectStats()
+		require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(stats, zm))
+		selected, err := fastFilter(stats)
+		require.NoError(t, err)
+		require.Equal(t, tc.match, selected)
 
-	dataMeta := objectio.BuildMetaData(1, 1)
-	dataMeta.GetBlockMeta(0).MustGetColumn(0).SetZoneMap(sortedUnknownZoneMap(t, typ, "40"))
-	quickBreak, selected, err := blockFilter(0, dataMeta.GetBlockMeta(0), nil)
-	require.NoError(t, err)
-	require.False(t, quickBreak)
-	require.True(t, selected)
+		dataMeta := objectio.BuildMetaData(1, 1)
+		dataMeta.GetBlockMeta(0).MustGetColumn(0).SetZoneMap(zm)
+		quickBreak, selected, err := blockFilter(0, dataMeta.GetBlockMeta(0), nil)
+		require.NoError(t, err)
+		require.False(t, quickBreak)
+		require.Equal(t, tc.match, selected)
+	}
 }
 
 func TestSeekFirstBlockFailsOpenForUnsampledUnknownZoneMap(t *testing.T) {

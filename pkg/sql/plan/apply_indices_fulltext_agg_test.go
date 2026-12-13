@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,10 +28,11 @@ import (
 // placed INSIDE an aggregate the way the binder builds `max(match(...))`.
 func ftAggFn(name string, args ...*planpb.Expr) *planpb.Expr {
 	ftyp := types.T_float32.ToType()
+	fid, _ := function.GetAggregateFunctionIdByName(name)
 	return &planpb.Expr{
 		Typ: makePlan2Type(&ftyp),
 		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name},
+			Func: &planpb.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(fid, 0)},
 			Args: args,
 		}},
 	}
@@ -218,11 +220,17 @@ func TestFullTextAggHavingCoAggregateNotDriven(t *testing.T) {
 }
 
 func TestSafeAggForFullTextDriver(t *testing.T) {
-	require.True(t, safeAggForFullTextDriver("max"))
-	require.True(t, safeAggForFullTextDriver("sum"))
-	for _, n := range []string{"min", "avg", "count", "starcount", "group_concat", ""} {
-		require.False(t, safeAggForFullTextDriver(n), n)
+	call := func(name string, fid int32) *planpb.Function {
+		return &planpb.Function{Func: &planpb.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(fid, 0)}}
 	}
+	require.True(t, safeAggForFullTextDriver(call("max", function.MAX)))
+	require.True(t, safeAggForFullTextDriver(call("sum", function.SUM)))
+	for _, fid := range []int32{function.MIN, function.AVG, function.COUNT, function.STARCOUNT, function.GROUP_CONCAT} {
+		require.False(t, safeAggForFullTextDriver(call("", fid)), fid)
+	}
+	// The id decides, not the name.
+	require.False(t, safeAggForFullTextDriver(call("max", function.MIN)))
+	require.False(t, safeAggForFullTextDriver(nil))
 }
 
 func TestUnwrapMonotoneScalar(t *testing.T) {
