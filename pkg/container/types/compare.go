@@ -210,9 +210,44 @@ func GenericDescCompare[T OrderedT](x, y T) int {
 	return -1
 }
 
-// Compare returns an integer comparing two arrays/vectors lexicographically.
-// TODO: this function might not be correct. we need to compare using tolerance for float values.
-// TODO: need to check if we need len(v1)==len(v2) check.
+// ArrayOrderCompare applies the SQL floating-point order lexicographically.
+// At each position NaNs follow numbers in either direction. Equal NaNs and
+// signed zeros leave the next element to break the tie. Keep this separate
+// from the physical comparators used outside ORDER BY.
+func ArrayOrderCompare[T ArrayElement](x, y []T, desc bool) int {
+	for i := 0; i < min(len(x), len(y)); i++ {
+		if x[i] == y[i] {
+			continue
+		}
+		a, b := arrayOrderValue(x[i]), arrayOrderValue(y[i])
+		var cmp int
+		if desc {
+			cmp = Float64OrderDescCompare(a, b)
+		} else {
+			cmp = Float64OrderAscCompare(a, b)
+		}
+		if cmp != 0 {
+			return cmp
+		}
+	}
+	if desc {
+		return GenericDescCompare(len(x), len(y))
+	}
+	return GenericAscCompare(len(x), len(y))
+}
+
+// All supported elements widen exactly, without allocating a converted slice.
+func arrayOrderValue[T ArrayElement](v T) float64 {
+	switch n := any(v).(type) {
+	case BF16:
+		return float64(n.ToFloat32())
+	case Float16:
+		return float64(n.ToFloat32())
+	default:
+		return float64(v)
+	}
+}
+
 // ArrayElementCompare orders two narrow-typed vectors lexicographically without
 // materializing any []float32 bridge — it is called once per comparison in the
 // sort/merge/scalar-compare/min-max hot paths, so it must be allocation-free.

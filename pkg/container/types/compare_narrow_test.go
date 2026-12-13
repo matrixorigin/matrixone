@@ -15,6 +15,7 @@
 package types
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -116,4 +117,21 @@ func TestCompareArrayElementFromBytes(t *testing.T) {
 	ux := ArrayToBytes[uint8]([]uint8{9})
 	uy := ArrayToBytes[uint8]([]uint8{1})
 	require.Equal(t, 1, CompareArrayElementFromBytes[uint8](ux, uy, false))
+}
+
+func TestArrayOrderCompare(t *testing.T) {
+	nan := math.NaN()
+	otherNaN := math.Float64frombits(0xfff8000000000001)
+	for _, desc := range []bool{false, true} {
+		// Two different NaN payloads tie, so the second element decides.
+		a, b := []float64{nan, 1}, []float64{otherNaN, 2}
+		require.Equal(t, -1, ArrayOrderCompare([]float64{math.Inf(1)}, a, desc))
+		require.Zero(t, ArrayOrderCompare([]float64{nan, math.Copysign(0, -1)}, []float64{otherNaN, 0}, desc))
+		want := -1
+		if desc {
+			want = 1
+		}
+		require.Equal(t, want, ArrayOrderCompare(a, b, desc))
+		require.Equal(t, want, ArrayOrderCompare(a[:1], b, desc))
+	}
 }
