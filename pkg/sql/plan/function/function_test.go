@@ -840,10 +840,10 @@ func TestUnixTimestampDatetimeOverloadDoesNotAdmitTime(t *testing.T) {
 
 	current, err := GetFunctionByName(ctx, "unix_timestamp", []types.Type{types.T_datetime.ToTypeWithScale(6)})
 	require.NoError(t, err)
-	require.Equal(t, int32(4), current.overloadId)
+	require.Equal(t, int32(8), current.overloadId)
 	require.False(t, current.needCast)
 
-	legacy, err := GetFunctionByName(WithLegacyUnixTimestampDatetime(ctx), "unix_timestamp", []types.Type{types.T_datetime.ToTypeWithScale(6)})
+	legacy, err := GetFunctionByName(WithUnixTimestampBinding(ctx, UnixTimestampBeforeDatetime), "unix_timestamp", []types.Type{types.T_datetime.ToTypeWithScale(6)})
 	require.NoError(t, err)
 	require.Equal(t, int32(1), legacy.overloadId)
 	require.True(t, legacy.needCast)
@@ -851,7 +851,7 @@ func TestUnixTimestampDatetimeOverloadDoesNotAdmitTime(t *testing.T) {
 
 	// The verifier's legacy context must not alter ordinary overload families.
 	for _, input := range []types.T{types.T_timestamp, types.T_varchar} {
-		_, err := GetFunctionByName(WithLegacyUnixTimestampDatetime(ctx), "unix_timestamp", []types.Type{input.ToType()})
+		_, err := GetFunctionByName(WithUnixTimestampBinding(ctx, UnixTimestampBeforeDatetime), "unix_timestamp", []types.Type{input.ToType()})
 		require.NoError(t, err)
 	}
 }

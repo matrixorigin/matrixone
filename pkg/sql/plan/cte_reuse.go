@@ -603,35 +603,39 @@ func (builder *QueryBuilder) cteAggregateIsTotal(
 	visiting map[[2]int32]bool,
 ) bool {
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil {
+	if fn == nil || fn.Func == nil || !aggregateOperationIsTotal(fn.Func.Obj, fn.Args) {
 		return false
 	}
-	functionID, _ := function.DecodeOverloadID(fn.Func.Obj)
-	switch functionID {
-	case function.STARCOUNT, function.COUNT, function.ANY_VALUE:
-		for _, arg := range fn.Args {
-			if !builder.cteExprIsTotal(rootID, arg, ctx, visiting) {
-				return false
-			}
-		}
-		return true
-	case function.MIN, function.MAX:
-		return len(fn.Args) == 1 &&
-			builder.cteExprIsTotal(rootID, fn.Args[0], ctx, visiting) &&
-			comparisonEvaluationIsTotal(function.LESS_THAN, fn.Args[0].Typ, fn.Args[0].Typ)
-	case function.SUM:
-		if len(fn.Args) != 1 ||
-			!builder.cteExprIsTotal(rootID, fn.Args[0], ctx, visiting) {
+	for _, arg := range fn.Args {
+		if !builder.cteExprIsTotal(rootID, arg, ctx, visiting) {
 			return false
 		}
-		// Match the executor's data-error contract. Floating SUM permits
-		// infinity, Decimal64 accumulates unchecked into Decimal128, and the
-		// Decimal128 fast path checks overflow only above precision 28.
-		switch types.T(fn.Args[0].Typ.Id) {
+	}
+	return true
+}
+
+// aggregateOperationIsTotal checks the executor itself. Callers must also
+// prove that evaluating each argument is safe in its new domain.
+func aggregateOperationIsTotal(overloadID int64, args []*planpb.Expr) bool {
+	functionID, _ := function.DecodeOverloadID(overloadID)
+	switch functionID {
+	case function.STARCOUNT, function.COUNT, function.ANY_VALUE:
+		return true
+	case function.MIN, function.MAX:
+		return len(args) == 1 && args[0] != nil &&
+			comparisonEvaluationIsTotal(function.LESS_THAN, args[0].Typ, args[0].Typ)
+	case function.SUM:
+		if len(args) != 1 || args[0] == nil {
+			return false
+		}
+		// typeswitch:partial Evaluating SUM on extra rows must not introduce
+		// overflow errors. This guarantee has not been established for
+		// Decimal256 or low-precision float inputs.
+		switch types.T(args[0].Typ.Id) {
 		case types.T_float32, types.T_float64, types.T_decimal64:
 			return true
 		case types.T_decimal128:
-			return validDecimalPlanType(fn.Args[0].Typ) && fn.Args[0].Typ.Width <= 28
+			return validDecimalPlanType(args[0].Typ) && args[0].Typ.Width <= 28
 		default:
 			return false
 		}

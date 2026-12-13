@@ -25,10 +25,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-var _ ExactCountDistinctSpillState = (*countColumnExec)(nil)
+var _ ExactCountDistinctSpillState = (*groupAggExec)(nil)
 
 type countDistinctArgumentDrain struct {
-	exec        *countColumnExec
+	exec        *groupAggExec
 	replacement *AllocationAccount
 	keys        uint64
 	bytes       uint64
@@ -73,11 +73,14 @@ func initBoundedDistinctWorkState(
 	return nil
 }
 
-func (exec *countColumnExec) SupportsExactCountDistinctSpill() bool {
-	return exec != nil && exec.IsDistinct() && exec.aggInfo.saveArg
+// SupportsExactCountDistinctSpill is true for a DISTINCT aggregate whose
+// result is its number of distinct arguments (Props.CountsDistinct).
+func (exec *groupAggExec) SupportsExactCountDistinctSpill() bool {
+	return exec != nil && exec.IsDistinct() && exec.aggInfo.saveArg &&
+		exec.def.Props.CountsDistinct
 }
 
-func (exec *countColumnExec) HasDistinctArguments() (bool, error) {
+func (exec *groupAggExec) HasDistinctArguments() (bool, error) {
 	if !exec.SupportsExactCountDistinctSpill() {
 		return false, moerr.NewInternalErrorNoCtx(
 			"aggregate does not support exact distinct argument spill")
@@ -97,7 +100,7 @@ func (exec *countColumnExec) HasDistinctArguments() (bool, error) {
 	return false, nil
 }
 
-func (exec *countColumnExec) DistinctArgumentStats() (
+func (exec *groupAggExec) DistinctArgumentStats() (
 	keys uint64,
 	retainedBytes uint64,
 	err error,
@@ -145,7 +148,7 @@ func (exec *countColumnExec) DistinctArgumentStats() (
 	return keys, retainedBytes, nil
 }
 
-func (exec *countColumnExec) BeginArgumentDrain(
+func (exec *groupAggExec) BeginArgumentDrain(
 	replacement *AllocationAccount,
 ) (DistinctArgumentDrain, error) {
 	if !exec.SupportsExactCountDistinctSpill() {
@@ -256,14 +259,14 @@ func (d *countDistinctArgumentDrain) Abort() {
 	d.exec = nil
 }
 
-func (exec *countColumnExec) InsertDistinctArgument(
+func (exec *groupAggExec) InsertDistinctArgument(
 	group int,
 	payload []byte,
 ) error {
 	return exec.InsertDistinctArgumentWithRepresentative(group, payload, nil)
 }
 
-func (exec *countColumnExec) InsertDistinctArgumentWithRepresentative(
+func (exec *groupAggExec) InsertDistinctArgumentWithRepresentative(
 	group int,
 	payload []byte,
 	representative []byte,
@@ -285,7 +288,7 @@ func (exec *countColumnExec) InsertDistinctArgumentWithRepresentative(
 		exec.mp, y, payload, representative)
 }
 
-func (exec *countColumnExec) RehomeDistinctArgumentState(
+func (exec *groupAggExec) RehomeDistinctArgumentState(
 	allocation *AllocationAccount,
 ) error {
 	if !exec.SupportsExactCountDistinctSpill() {
@@ -315,7 +318,7 @@ func (exec *countColumnExec) RehomeDistinctArgumentState(
 	return nil
 }
 
-func (exec *countColumnExec) AddDistinctCountContribution(
+func (exec *groupAggExec) AddDistinctCountContribution(
 	group int,
 	count uint64,
 	allocation *AllocationAccount,

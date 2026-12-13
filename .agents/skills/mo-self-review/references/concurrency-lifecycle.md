@@ -114,13 +114,12 @@ when a remembered list of test names is present.
 
 ### Deterministic concurrency tests
 
-- Use channels, callbacks, condition observation, or injected blockers to prove
-  the tested phase has been reached.
-- Do not use `time.Sleep` as the phase barrier.
-- Give the test context a larger budget than the internal timeout being tested.
-- Assert fail-fast latency with a short outer deadline and verify it did not fire.
-- Count irreversible side effects and require exactly once, not merely non-zero.
-- Make test cleanup release blockers even after an assertion fails.
+- Apply the [test determinism checks](../../mo-dev/references/testing-contract.md#test-determinism).
+  Use an observable barrier to reach the target phase before canceling,
+  closing or injecting a failure.
+- Check the exact side-effect count the contract permits, including zero
+  after rejection. Release blockers and join test workers during cleanup,
+  even after an assertion fails.
 - Apply the [shared race protocol](../../mo-dev/references/race-validation.md)
   for focused stress and owning-package coverage.
 

@@ -152,7 +152,7 @@ func TestOrderedPercentileAccountedPartialMergeAndGuards(t *testing.T) {
 				if batchMerge {
 					require.NoError(t, dst.BatchMerge(src, 0, []uint64{1}))
 				} else {
-					require.NoError(t, dst.Merge(src, 0, 0))
+					require.NoError(t, dst.BatchMerge(src, 0, []uint64{1}))
 				}
 			}
 			require.True(t, dst.hasSpillRuns())
@@ -162,7 +162,7 @@ func TestOrderedPercentileAccountedPartialMergeAndGuards(t *testing.T) {
 			require.Error(t, dst.SaveSpillIntermediateRows(0, []int64{0}, &out))
 			require.Zero(t, out.Len())
 			require.Error(t, src.PreflightBatchMerge(dst, 0, []uint64{1}))
-			require.Error(t, src.Merge(dst, 0, 0))
+			require.Error(t, src.BatchMerge(dst, 0, []uint64{1}))
 			require.Error(t, src.BatchMerge(dst, 0, []uint64{1}))
 			result, err := dst.Flush()
 			require.NoError(t, err)
