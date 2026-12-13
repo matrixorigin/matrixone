@@ -98,10 +98,12 @@ metadata and data sockets without closing the borrowed service. Retrying
 another replica preserves the query's cancellation or deadline error.
 Ordinary FileService reads still reuse connections and cache immutable objects.
 
-The first HDFS write opens one additional client shared by all writes on
-that service. Closing the service interrupts reads and stops new writes.
-An admitted write keeps the client until it publishes or removes its
-temporary file. Close can return before a caller finishes supplying bytes.
+Concurrent HDFS writes use separate clients so cancellation can interrupt
+one write's metadata and data connections without disrupting another write.
+The service keeps at most one idle write client for reuse. Closing the service
+interrupts reads and stops new writes. An admitted write can still publish
+or clean up its temporary file after service close. If cancellation interrupts
+cleanup, removal gets one more attempt with a five-second timeout.
 
 SQL statement identity remains the caller's identity, including target DEFAULT
 expressions, source Datalinks, metadata views and deletes.
