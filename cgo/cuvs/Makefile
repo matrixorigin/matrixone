@@ -70,8 +70,9 @@ TEST_SRCS := test/main_test.cu test/brute_force_test.cu test/ivf_flat_test.cu te
 
 # Object files
 OBJS := $(C_SRCS:.cpp=.o) $(CPP_SRCS:.cpp=.o)
-# The paged bitmap membership.h calls: the pbitmap library (thirdparties).
-PBITMAP_LIB := ../../thirdparties/install/lib/libpbitmap.a
+# The paged bitmap membership.h calls: the pbitmap library (thirdparties), linked
+# like the other libraries rather than as a prerequisite, which thirdparties builds.
+LIBS += ../../thirdparties/install/lib/libpbitmap.a
 TEST_OBJS := $(patsubst test/%.cu,obj/test/%.o,$(TEST_SRCS))
 
 .PHONY: all clean debug asan release test
@@ -112,7 +113,7 @@ asan: NVCC_FLAGS := $(filter-out -O3,$(NVCC_FLAGS)) -O1 -g -lineinfo -Xcompiler 
 asan: LDFLAGS    := $(filter-out -O3,$(LDFLAGS)) -g -Xcompiler "-fsanitize=address"
 asan: all
 
-libmocuvs.so: $(OBJS) $(PBITMAP_LIB)
+libmocuvs.so: $(OBJS)
 	$(NVCC) $(LDFLAGS) -shared -Xlinker -soname -Xlinker libmocuvs.so -o $@ $^ $(LIBS)
 
 %.o: %.cpp $(HEADERS)
@@ -124,7 +125,6 @@ obj/test/%.o: test/%.cu $(HEADERS)
 	@echo "NVCC $<"
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
 
-test_cuvs_worker benchmark_cuvs benchmark_filter test_kmeans test_blockscaled_matmul uint8_quant_bug wiki1m_uint8_bug: $(PBITMAP_LIB)
 
 test_cuvs_worker: $(TEST_OBJS) $(OBJS)
 	@echo "Linking $@"
