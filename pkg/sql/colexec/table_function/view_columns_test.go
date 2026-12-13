@@ -331,3 +331,49 @@ func TestViewColumnsStartDerivedInvisibleAndError(t *testing.T) {
 		})
 	}
 }
+
+func TestViewColumnsStartDerivedPrefetchesBatchCandidates(t *testing.T) {
+	s, tf, proc := viewColumnsOutputFixture(t, nil)
+	dbVec := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	defer dbVec.Free(proc.Mp())
+	nameVec := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	defer nameVec.Free(proc.Mp())
+	idVec := vector.NewVec(types.T_uint64.ToType(), proc.Mp())
+	defer idVec.Free(proc.Mp())
+
+	for _, row := range []struct {
+		db   string
+		name string
+		id   uint64
+		null bool
+	}{
+		{db: "app", name: "v1", id: 41},
+		{null: true},
+		{db: "app", name: "v2", id: 42},
+	} {
+		require.NoError(t, vector.AppendBytes(dbVec, []byte(row.db), row.null, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(nameVec, []byte(row.name), row.null, proc.Mp()))
+		require.NoError(t, vector.AppendFixed(idVec, row.id, row.null, proc.Mp()))
+	}
+	tf.ctr.argVecs = []*vector.Vector{dbVec, nameVec, idVec}
+
+	var prefetched []plan.ViewMetadataCandidate
+	var prefetchErr error
+	baseCtx := plan.WithViewMetadataPrefetcher(proc.Ctx, func(_ context.Context, candidates []plan.ViewMetadataCandidate) error {
+		prefetched = append([]plan.ViewMetadataCandidate(nil), candidates...)
+		return prefetchErr
+	})
+	req := plan.NewViewMetadataRequest(baseCtx, &stubInvisibleViewSchemaProvider{authErr: plan.ErrViewSchemaInvisible, proc: proc})
+	defer req.Close()
+	proc.Ctx = req.Context()
+
+	require.NoError(t, s.start(tf, proc, 0, nil))
+	require.Equal(t, []plan.ViewMetadataCandidate{
+		{Database: "app", Name: "v1"},
+		{Database: "app", Name: "v2"},
+	}, prefetched)
+
+	prefetchErr = moerr.NewInternalErrorNoCtx("prefetch failed")
+	err := s.start(tf, proc, 0, nil)
+	require.ErrorContains(t, err, "prefetch failed")
+}

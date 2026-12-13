@@ -570,10 +570,11 @@ func TestCheckSubscriptionShowCoverageRetainsOperationalAndFinishErrors(t *testi
 
 type stubLocalViewDatabase struct {
 	engine.Database
+	isSub bool
 	relFn func(ctx context.Context, name string, proc any) (engine.Relation, error)
 }
 
-func (d *stubLocalViewDatabase) IsSubscription(context.Context) bool { return false }
+func (d *stubLocalViewDatabase) IsSubscription(context.Context) bool { return d.isSub }
 func (d *stubLocalViewDatabase) Relation(ctx context.Context, name string, proc any) (engine.Relation, error) {
 	return d.relFn(ctx, name, proc)
 }
@@ -1000,4 +1001,79 @@ func TestAdmitViewSurfaceRejectsHistoricalLocalViewAuthorizedByReplacementSubscr
 	out, err := AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "shared_name", "v_local", 301, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}})
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionInvisible, out)
+}
+
+func TestCandidateMatchesSubscriptionNamespaceEdges(t *testing.T) {
+	ses, eng, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "r1",
+		DefaultRoleID: 9,
+	})
+
+	// Nil/uninitialized txn returns true safely.
+	ok, err := candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
+	var dbErr error
+	var relErr error
+	var isSub bool
+	var relID uint64
+	stubEng := &stubSubscriptionEngine{
+		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			if dbErr != nil {
+				return nil, dbErr
+			}
+			return &stubLocalViewDatabase{
+				isSub: isSub,
+				relFn: func(_ context.Context, _ string, _ any) (engine.Relation, error) {
+					if relErr != nil {
+						return nil, relErr
+					}
+					return &stubLocalViewRelation{tableID: relID, logicalID: relID}, nil
+				},
+			}, nil
+		},
+	}
+	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
+
+	// BadDB -> false, nil
+	dbErr = moerr.NewBadDB(t.Context(), "sub_db")
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Unexpected DB error -> propagated
+	dbErr = moerr.NewInternalErrorNoCtx("rpc down")
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	require.ErrorContains(t, err, "rpc down")
+	require.False(t, ok)
+	dbErr = nil
+
+	// Subscription DB + missing table -> false, nil
+	isSub = true
+	relErr = moerr.NewNoSuchTable(t.Context(), "sub_db", "v1")
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Subscription DB + mismatched relID -> false, nil
+	relErr = nil
+	relID = 20
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Subscription DB + matching relID -> true, nil
+	relID = 10
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}})
+	require.NoError(t, err)
+	require.True(t, ok)
+	_ = eng
 }
