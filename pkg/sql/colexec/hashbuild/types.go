@@ -485,6 +485,9 @@ func validateSpillFileSize(file *os.File, expected uint64) error {
 }
 
 type HashBuild struct {
+	// LocalDedupSpill is a coordinator-only proof. It does not change
+	// JoinMap routing and is deliberately absent from remote pipelines.
+	LocalDedupSpill bool
 	// DirectInput consumes a same-lane batch-only build through ExecYield
 	// checkpoints. Hash and spill builds keep their existing pipeline contract.
 	DirectInput                   bool

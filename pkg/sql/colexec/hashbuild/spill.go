@@ -930,8 +930,13 @@ func (ctr *container) memUsed() int64 {
 	return sz
 }
 
+func (hashBuild *HashBuild) canSpill() bool {
+	return hashBuild.NeedHashMap && (hashBuild.IsShuffle ||
+		hashBuild.LocalDedupSpill && hashBuild.JoinMapRefCnt == 1 && !hashBuild.DirectInput)
+}
+
 func (hashBuild *HashBuild) shouldSpillBatches() bool {
-	if !hashBuild.IsShuffle || !hashBuild.NeedHashMap {
+	if !hashBuild.canSpill() {
 		return false
 	}
 	ctr := &hashBuild.ctr
@@ -947,7 +952,7 @@ func (hashBuild *HashBuild) shouldSpillBeforeRetain(
 	inputBatchSize int64,
 	input *batch.Batch,
 ) (bool, error) {
-	if !hashBuild.IsShuffle || !hashBuild.NeedHashMap {
+	if !hashBuild.canSpill() {
 		return false, nil
 	}
 	ctr := &hashBuild.ctr

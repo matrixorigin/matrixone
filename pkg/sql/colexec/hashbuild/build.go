@@ -82,7 +82,8 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	hashBuild.ctr.spillUUID = fmt.Sprintf("hb_%d", hashBuildSpillSequence.Add(1))
 
 	var budget *process.ExecutionResourceGeneration
-	if hashBuild.IsShuffle && hashBuild.NeedHashMap {
+	spillable := hashBuild.canSpill()
+	if spillable {
 		budget, err = proc.GetExecutionResourceBudget()
 		if err != nil {
 			return TerminalBudgetError(proc.Ctx, err)
@@ -101,7 +102,7 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	if !hashBuild.NeedHashMap {
 		return nil
 	}
-	if hashBuild.IsShuffle {
+	if spillable {
 		if err = hashBuild.installRecoveryCapacity(budget); err != nil {
 			return TerminalBudgetError(proc.Ctx, err)
 		}
@@ -347,7 +348,8 @@ func (hashBuild *HashBuild) build(
 	analyzer process.Analyzer,
 ) (retErr error) {
 	ctr := &hashBuild.ctr
-	if ctr.autoSpill && hashBuild.IsShuffle && hashBuild.NeedHashMap {
+	spillable := hashBuild.canSpill()
+	if ctr.autoSpill && spillable {
 		if ctr.memoryGrowthParticipant != nil {
 			return process.ErrExecutionResourceInvalid
 		}
@@ -362,18 +364,6 @@ func (hashBuild *HashBuild) build(
 	spillMode := false
 	var spillFiles []*os.File
 	bundleTransferred := false
-
-	ensureRecovery := func(projection recoveryBatchProjection) error {
-		if !hashBuild.IsShuffle {
-			return nil
-		}
-		return ctr.ensureRecoveryCapacity(
-			proc,
-			hashBuild.Conditions,
-			projection,
-			analyzer,
-		)
-	}
 
 	defer func() {
 		observeExecutionResourceBudget(analyzer, proc.ExecutionResourceSnapshot())
@@ -410,7 +400,7 @@ func (hashBuild *HashBuild) build(
 			return err
 		}
 		// The current spill protocol moves one physical build payload into one
-		// SpillEngine. Broadcast JoinMaps are ref-counted shared objects and
+		// SpillEngine. Shared JoinMaps have several consumers and
 		// require a separate bucket/task exchange before they can spill safely.
 		// Keep that unsupported topology fail-fast at the producer boundary.
 		if hashBuild.JoinMapRefCnt != 1 {
@@ -542,17 +532,17 @@ func (hashBuild *HashBuild) build(
 		// Store original batch
 		retainedMemBefore := ctr.hashmapBuilder.Batches.MemSize
 		var projection recoveryBatchProjection
-		if hashBuild.IsShuffle {
+		if spillable {
 			projection, err = ctr.hashmapBuilder.projectRetainedRecovery(result.Batch)
 			if err == nil {
-				err = ensureRecovery(projection)
+				err = ctr.ensureRecoveryCapacity(proc, hashBuild.Conditions, projection, analyzer)
 			}
 		}
 		if err == nil {
 			err = ctr.hashmapBuilder.copyBuildBatch(result.Batch, proc)
 		}
 		if err != nil {
-			if hashBuild.IsShuffle && IsRetryableMemoryCapacity(err) {
+			if spillable && IsRetryableMemoryCapacity(err) {
 				// The source batch is still owned by the upstream operator.  Do
 				// not retry CopyIntoBatches (or increment row count again); enter
 				// spill recovery and write this batch directly.
@@ -563,7 +553,7 @@ func (hashBuild *HashBuild) build(
 			}
 			return err
 		}
-		if hashBuild.IsShuffle {
+		if spillable {
 			ctr.hashmapBuilder.retainedSpillTailSelected =
 				projection.nextTailSelected
 		}
@@ -678,7 +668,7 @@ func (hashBuild *HashBuild) build(
 				"HashBuildRuntimeFilterCollectionFallbacks", 1)
 		}
 		if err != nil {
-			if !hashBuild.IsShuffle || !IsRetryableMemoryCapacity(err) {
+			if !spillable || !IsRetryableMemoryCapacity(err) {
 				return err
 			}
 			if !rebuildSafe {
