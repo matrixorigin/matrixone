@@ -968,7 +968,9 @@ func executeStmtInSameSession(
 	defer ses.ReplaceDerivedStmt(prevDerivedStmt)
 	ses.Debug(ctx, "query trace(ExecStmtInSameSession)",
 		logutil.ConnectionIdField(ses.GetConnectionID()))
-	//3. execute the statement
+	// The generated SELECT has no SQL text of its own. Restore the outer
+	// request even when evaluation fails.
+	defer ses.SetSql(ses.GetSql())
 	return doComQuery(ses, execCtx, &UserInput{
 		stmt:                 stmt,
 		remapDb:              execCtx.remapDb,

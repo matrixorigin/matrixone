@@ -5222,7 +5222,17 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntentForStatement(ses, schedulingSQL)
 
 		refreshStatementScopedSessionInfo(ses, proc)
-		err = executeStmtWithResponse(ses, execCtx)
+		_, createView := stmt.(*tree.CreateView)
+		_, alterView := stmt.(*tree.AlterView)
+		if !singleStatement && (createView || alterView) {
+			// View definitions are parsed again on read. Persist the raw
+			// statement fragment, without preceding or following statements.
+			err = execCtx.withRootSQL(schedulingSQL, sessionSQLModeForParser(ses), func() error {
+				return executeStmtWithResponse(ses, execCtx)
+			})
+		} else {
+			err = executeStmtWithResponse(ses, execCtx)
+		}
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err

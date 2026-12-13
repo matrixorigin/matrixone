@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,6 +120,29 @@ func TestPreparedDoStatementContext(t *testing.T) {
 			exec("create table " + name + ".t(id int)")
 			exec(fmt.Sprintf("insert into %s.t values (%d)", name, i+1))
 		}
+		exec("use do_live")
+		t.Run("view", func(t *testing.T) {
+			_, err := conn.ExecContext(ctx, "prepare noop from 'do 1'")
+			require.NoError(t, err)
+			const create = "create view v as select 1"
+			_, err = conn.ExecContext(ctx, "execute noop; "+create)
+			require.NoError(t, err)
+			var value int
+			require.NoError(t, conn.QueryRowContext(ctx, "select * from v").Scan(&value))
+			require.Equal(t, 1, value)
+			var name, ddl, charset, collation string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create view v").Scan(&name, &ddl, &charset, &collation))
+			require.Equal(t, "v", name)
+			require.Equal(t, create, strings.TrimSuffix(ddl, ";"))
+
+			// Keep a quoted semicolon inside the view and exclude the trailing DO.
+			_, err = conn.ExecContext(ctx, "execute noop; alter view v as select 'a;b' as x; do 2")
+			require.NoError(t, err)
+			var result string
+			require.NoError(t, conn.QueryRowContext(ctx, "select * from v").Scan(&result))
+			require.Equal(t, "a;b", result)
+		})
+
 		exec("use do_src")
 		exec("set enable_remap_hint=1")
 		exec(`set remap_rewrites='{"remapdb":{"do_src":"do_dst"}}'`)

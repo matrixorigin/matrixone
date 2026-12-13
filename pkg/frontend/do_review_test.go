@@ -146,6 +146,7 @@ func TestPreparedDoKeepsBothProtocolBindings(t *testing.T) {
 	scalarSQL(t, ses, wire, "prepare d from '"+sql+"'")
 	scalarSQL(t, ses, wire, "set @p = 11, @q = 22")
 	scalarSQL(t, ses, wire, "execute d using @p, @q")
+	require.Equal(t, "execute d using @p, @q", ses.GetSql())
 	require.Nil(t, ses.GetProc().GetPrepareParams())
 	requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 11 and @b = 22"), "1")
 
@@ -415,6 +416,7 @@ func TestPreparedDoUsesPrepareDatabase(t *testing.T) {
 		t.Run(tc.database, func(t *testing.T) {
 			ses, _ := newScalarSQLTestSession(t, 50)
 			ses.SetDatabaseName("b")
+			ses.SetSql("execute d")
 			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 			stmt, err := mysql.ParseOne(ctx, "do @x := (select max(id) from t)", 1)
 			require.NoError(t, err)
@@ -432,6 +434,7 @@ func TestPreparedDoUsesPrepareDatabase(t *testing.T) {
 			defer ec.Close()
 			err = executeDo(ses, ec, stmt.(*tree.Do))
 			require.Error(t, err)
+			require.Equal(t, "execute d", ses.GetSql())
 			require.Equal(t, map[string]string{"other": "caller"}, ec.remapDb)
 			require.Equal(t, "b", ses.GetTxnCompileCtx().DefaultDatabase())
 			require.Equal(t, "b", ses.GetDatabaseName())
