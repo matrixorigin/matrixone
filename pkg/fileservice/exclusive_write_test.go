@@ -404,6 +404,27 @@ func TestWriteExclusiveCancellation(t *testing.T) {
 	require.NoError(t, WriteExclusive(context.Background(), fs, publicationVector("manifest.json", "B")))
 }
 
+func TestExclusiveDiskPublishOwnership(t *testing.T) {
+	root := t.TempDir()
+	fs := &S3FS{server: newObjectStorageServer(&diskObjectStorage{path: root}, 1)}
+	ctx := context.WithValue(t.Context(), exclusiveWriteKey{}, true)
+	write := func(key, value string) error {
+		return fs.writeObject(ctx, key, strings.NewReader(value), nil, nil, nil, false)
+	}
+	require.NoError(t, write("object", "winner"))
+	require.True(t, moerr.IsMoErrCode(write("object", "loser"), moerr.ErrFileAlreadyExists))
+	// When the server rejects the request after staging, the caller still
+	// owns the temporary file and must discard it.
+	fs.server.close()
+	require.ErrorIs(t, write("rejected", "value"), errServerClosed)
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	data, err := os.ReadFile(filepath.Join(root, "object"))
+	require.NoError(t, err)
+	require.Equal(t, "winner", string(data))
+}
+
 // TestDiskObjectStorageWriteFailuresLeaveNoFile checks that a write the disk backend cannot
 // stage or publish returns an error and leaves neither the object nor a temporary file.
 func TestDiskObjectStorageWriteFailuresLeaveNoFile(t *testing.T) {
