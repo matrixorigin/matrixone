@@ -74,6 +74,38 @@ func TestEnumAssignmentWarningsAndNumericBoundaries(t *testing.T) {
 	}
 }
 
+func TestEnumAssignmentResolvesModeOnlyForTruncation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	mode, lookups := "", 0
+	proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+		require.Equal(t, "sql_mode", name)
+		lookups++
+		return mode, nil
+	})
+	test := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b", "a,b", "a,b"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "bad", "bad"}, nil),
+	}, NewFunctionTestResult(types.T_enum.ToType(), false, nil, nil), CastValueToIndex)
+	defer test.result.Free()
+	for _, v := range test.parameters {
+		defer v.Free(proc.Mp())
+	}
+	eval := func(selection *FunctionSelectList) error {
+		require.NoError(t, test.result.PreExtendAndReset(test.fnLength))
+		return CastValueToIndex(test.parameters, test.result, proc, test.fnLength, selection)
+	}
+	require.NoError(t, eval(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, false}}))
+	require.Zero(t, lookups)
+	require.NoError(t, eval(nil))
+	require.Equal(t, []types.Enum{1, 0, 0}, vector.MustFixedColWithTypeCheck[types.Enum](test.result.GetResultVector()))
+	require.Equal(t, 1, lookups)
+	mode = "STRICT_TRANS_TABLES"
+	require.ErrorContains(t, eval(nil), "bad")
+	require.Equal(t, 2, lookups)
+}
+
 func TestEnumAssignmentStrictError(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	test := NewFunctionTestCase(proc, []FunctionTestInput{

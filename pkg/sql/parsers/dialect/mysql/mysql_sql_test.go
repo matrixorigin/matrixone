@@ -610,6 +610,30 @@ func TestVarianceWindowSpec(t *testing.T) {
 	require.Len(t, window.PartitionBy, 1)
 }
 
+func TestBitXorWindowSpec(t *testing.T) {
+	stmt, err := ParseOne(context.Background(),
+		"select bit_xor(v) over (partition by grp order by id rows between unbounded preceding and current row) from t",
+		1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	fn, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "bit_xor", fn.Func.FunctionReference.(*tree.UnresolvedName).ColName())
+	require.NotNil(t, fn.WindowSpec)
+	require.Len(t, fn.WindowSpec.PartitionBy, 1)
+	require.Len(t, fn.WindowSpec.OrderBy, 1)
+	require.True(t, fn.WindowSpec.HasFrame)
+
+	identifierStmt, err := ParseOne(context.Background(), "select bit_xor from t", 1)
+	require.NoError(t, err)
+	defer identifierStmt.Free()
+
+	identifier, ok := firstSelectExpr(t, identifierStmt).(*tree.UnresolvedName)
+	require.True(t, ok)
+	require.Equal(t, "bit_xor", identifier.ColName())
+}
+
 func firstColumnType(t *testing.T, stmt tree.Statement) tree.InternalType {
 	t.Helper()
 	createTable, ok := stmt.(*tree.CreateTable)
@@ -5079,6 +5103,37 @@ func TestCreateSQLTaskPreservesTimestampUnits(t *testing.T) {
 	require.Contains(t, formatted, "timestampdiff(hour, current_timestamp(), current_timestamp())")
 	require.Contains(t, formatted, "extract(hour, current_timestamp())")
 	require.Contains(t, formatted, "INTERVAL 1 hour")
+}
+
+func TestTimestampAddUnitRoundTrip(t *testing.T) {
+	for _, unit := range []string{"MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR"} {
+		t.Run(unit, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "select timestampadd("+unit+", -offmin, ts), 'marker' from p", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			prefix := "timestampadd(" + strings.ToLower(unit) + ","
+			require.Contains(t, tree.String(stmt, dialect.MYSQL), prefix)
+			for _, mode := range []struct {
+				name    string
+				option  tree.FmtCtxOption
+				literal string
+			}{
+				{"double_quotes", tree.WithQuoteString(true), `"marker"`},
+				{"single_quotes", tree.WithSingleQuoteString(), "'marker'"},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					formatted := tree.StringWithOpts(stmt, dialect.MYSQL, mode.option, tree.WithQuoteIdentifier())
+					require.Contains(t, formatted, prefix)
+					require.Contains(t, formatted, mode.literal)
+					reparsed, err := ParseOne(t.Context(), formatted, 1)
+					require.NoError(t, err, "%s", formatted)
+					defer reparsed.Free()
+					require.Equal(t, formatted, tree.StringWithOpts(reparsed, dialect.MYSQL, mode.option, tree.WithQuoteIdentifier()))
+				})
+			}
+		})
+	}
 }
 
 func TestCreateSQLTaskPreservesComplexTimestampUnits(t *testing.T) {

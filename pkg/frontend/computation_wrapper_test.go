@@ -51,6 +51,64 @@ type mockCompile struct {
 	releaseFunc func()
 }
 
+func TestShowResultMetadata(t *testing.T) {
+	compiler := plan2.NewMockOptimizer(false).CurrentContext()
+	ctx := compiler.GetContext()
+	build := func(sql string) *TxnComputationWrapper {
+		t.Helper()
+		stmt, err := mysql.ParseOne(ctx, sql, 1)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		p, err := plan2.BuildPlan(compiler, stmt, false)
+		require.NoError(t, err)
+		return &TxnComputationWrapper{stmt: stmt, plan: p}
+	}
+
+	for _, tc := range []struct {
+		sql   string
+		names []string
+	}{
+		{"show columns from nation", []string{"Field", "Type", "Null", "Key", "Default", "Extra", "Comment"}},
+		{"show full columns from nation", []string{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"}},
+	} {
+		cw := build(tc.sql)
+		cols, err := cw.GetColumns(ctx)
+		require.NoError(t, err)
+		defs := getPreparedResultColumnsFor(cw.stmt, cw.plan, false)
+		prepared, err := columnsToMysqlColumns(ctx, defs, cw.plan.GetQuery())
+		require.NoError(t, err)
+		for _, result := range [][]any{cols, prepared} {
+			require.Len(t, result, len(tc.names))
+			for i, name := range tc.names {
+				col := result[i].(*MysqlColumn)
+				require.Equal(t, name, col.Name())
+				require.Equal(t, name, col.OrgName())
+				require.Empty(t, col.Schema())
+				require.Empty(t, col.Table())
+				require.Empty(t, col.OrgTable())
+			}
+		}
+	}
+
+	// SHOW TABLES uses a separate rewrite for catalog visibility.
+	cw := build("show tables from tpch")
+	cols, err := cw.GetColumns(ctx)
+	require.NoError(t, err)
+	col := cols[0].(*MysqlColumn)
+	require.Equal(t, "Tables_in_tpch", col.OrgName())
+	require.Equal(t, "tbl", col.OrgTable())
+
+	// A client selecting the same catalog column still gets its origin.
+	cw = build("select col.attname as `Field` from mo_catalog.mo_columns col")
+	cols, err = cw.GetColumns(ctx)
+	require.NoError(t, err)
+	col = cols[0].(*MysqlColumn)
+	require.Equal(t, "mo_catalog", col.Schema())
+	require.Equal(t, "col", col.Table())
+	require.Equal(t, "mo_columns", col.OrgTable())
+	require.Equal(t, "attname", col.OrgName())
+}
+
 func TestResourceAttemptOwnerEligible(t *testing.T) {
 	require.True(t, resourceAttemptOwnerEligible(&Session{}))
 	require.False(t, resourceAttemptOwnerEligible(&backSession{}))

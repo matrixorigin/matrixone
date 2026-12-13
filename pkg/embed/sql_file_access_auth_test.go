@@ -262,9 +262,10 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 				}
 			}
 		}
-		waitCDC := func(t *testing.T, table, index string) {
+		writer := cn.RawService().(cnservice.Service)
+		waitCDC := func(t *testing.T, table, index string, target types.TS) {
 			t.Helper()
-			waitFulltext2CDC(t, c, cn.RawService().(cnservice.Service), tenant, table, index)
+			waitFulltext2CDC(t, c, target, tenant, table, index)
 		}
 		mustExec(t, tenant, "use "+dbName)
 		mustExec(t, tenant, fmt.Sprintf("create stage sql_file_access_local_stage URL='file://%s'", dir))
@@ -501,10 +502,18 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		})
 
 		mustExec(t, tenant, "create table documents (id bigint primary key, fpath datalink, fulltext2 ftidx(fpath))")
+		emptyTarget := fulltext2CDCTarget(writer)
+		// Preserve the async content-update oracle on a fresh search object.
+		mustExec(t, tenant, "create table mutation_documents (id bigint primary key, fpath datalink, fulltext2 mutation_ftidx(fpath))")
+		mustExec(t, tenant, "insert into mutation_documents values (4, 'stage://sql_file_access_stage/mo.pdf')")
+		waitCDC(t, "mutation_documents", "mutation_ftidx", fulltext2CDCTarget(writer))
+		mustExec(t, tenant, "update mutation_documents set fpath='stage://sql_file_access_stage/file-sample_100kB.docx' where id=4")
+		mutationTarget := fulltext2CDCTarget(writer)
+
 		if !t.Run("empty snapshot does not fence a later write", func(t *testing.T) {
 			// Force the initial empty snapshot to complete before the insert. Its
 			// tail used to make the test proceed while the insert was still pending.
-			waitCDC(t, "documents", "ftidx")
+			waitCDC(t, "documents", "ftidx", emptyTarget)
 			queryCtx, stopQueries := context.WithTimeout(t.Context(), 30*time.Second)
 			defer stopQueries()
 			var accountID uint32
@@ -531,7 +540,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			}()
 			_, err = tenant.ExecContext(queryCtx, "insert into documents values (1, 'stage://sql_file_access_stage/content.txt'), (2, 'stage://sql_file_access_stage/mo.pdf'), (3, 'stage://sql_file_access_stage/chinese.pdf')")
 			require.NoError(t, err)
-			target := types.TimestampToTS(cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS())
+			target := fulltext2CDCTarget(writer)
 			var currentTail int64
 			require.NoError(t, tenant.QueryRowContext(queryCtx, tailSQL).Scan(&currentTail))
 			require.Equal(t, emptyTail, currentTail)
@@ -558,7 +567,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, removed, "documents CDC fault must remain installed")
 			removeFault = nil
-			waitCDC(t, "documents", "ftidx")
+			waitCDC(t, "documents", "ftidx", target)
 
 			// An unrelated commit can advance the CN-wide target. The job must
 			// also pass clean intervals without waiting for a durable tail write.
@@ -568,9 +577,9 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			defer stopOther()
 			_, err = tenant.ExecContext(otherCtx, "create table cdc_progress_unrelated (id bigint)")
 			require.NoError(t, err)
-			target = types.TimestampToTS(cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS())
+			target = fulltext2CDCTarget(writer)
 			require.True(t, before.LT(&target))
-			waitCDC(t, "documents", "ftidx")
+			waitCDC(t, "documents", "ftidx", target)
 		}) {
 			return
 		}
@@ -585,15 +594,23 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		require.NoError(t, tenant.QueryRowContext(matchCtx, "select id from documents where id=3 and match(fpath) against('慢慢地' in natural language mode)").Scan(&documentID))
 		require.Equal(t, int64(3), documentID)
 
-		// Preserve the async content-update oracle on a fresh search object.
-		mustExec(t, tenant, "create table mutation_documents (id bigint primary key, fpath datalink, fulltext2 mutation_ftidx(fpath))")
-		mustExec(t, tenant, "insert into mutation_documents values (4, 'stage://sql_file_access_stage/mo.pdf')")
-		waitCDC(t, "mutation_documents", "mutation_ftidx")
-		mustExec(t, tenant, "update mutation_documents set fpath='stage://sql_file_access_stage/file-sample_100kB.docx' where id=4")
-		waitCDC(t, "mutation_documents", "mutation_ftidx")
+		waitCDC(t, "mutation_documents", "mutation_ftidx", mutationTarget)
 		require.NoError(t, tenant.QueryRow("select id from mutation_documents where match(fpath) against('Nulla facilisi' in natural language mode)").Scan(&documentID))
 		require.Equal(t, int64(4), documentID)
 		require.ErrorIs(t, tenant.QueryRow("select id from mutation_documents where match(fpath) against('matrixone')").Scan(&documentID), sql.ErrNoRows)
+
+		// Exercise the server-owned spill-file path with a non-empty CREATE and a
+		// later compaction. Owned artifacts are persisted as binary parameters
+		// while generated SQL retains the tenant session identity.
+		mustExec(t, tenant, "create table build_documents (id bigint primary key, body text)")
+		mustExec(t, tenant, "insert into build_documents values (1, 'initial storage build')")
+		mustExec(t, tenant, "create fulltext2 index build_ftidx on build_documents(body)")
+		var id int64
+		require.NoError(t, tenant.QueryRow("select id from build_documents where match(body) against('initial')").Scan(&id))
+		require.Equal(t, int64(1), id)
+
+		mustExec(t, tenant, "insert into build_documents values (2, 'compaction storage build')")
+		buildTarget := fulltext2CDCTarget(writer)
 
 		for _, parser := range []string{fulltext2.ParserJSON, fulltext2.ParserJSONValue} {
 			t.Run("DATALINK with NULL sibling "+parser, func(t *testing.T) {
@@ -617,7 +634,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 				_, err = tx.ExecContext(t.Context(), "insert into "+table+" values (4,"+insertLink+",NULL,NULL)")
 				require.NoError(t, err)
 				require.NoError(t, tx.Commit())
-				waitCDC(t, table, "ftidx")
+				waitCDC(t, table, "ftidx", fulltext2CDCTarget(writer))
 
 				assertMatches := func() {
 					t.Helper()
@@ -646,18 +663,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			})
 		}
 
-		// Exercise the server-owned spill-file path with a non-empty CREATE and a
-		// later compaction. Owned artifacts are persisted as binary parameters
-		// while generated SQL retains the tenant session identity.
-		mustExec(t, tenant, "create table build_documents (id bigint primary key, body text)")
-		mustExec(t, tenant, "insert into build_documents values (1, 'initial storage build')")
-		mustExec(t, tenant, "create fulltext2 index build_ftidx on build_documents(body)")
-		var id int64
-		require.NoError(t, tenant.QueryRow("select id from build_documents where match(body) against('initial')").Scan(&id))
-		require.Equal(t, int64(1), id)
-
-		mustExec(t, tenant, "insert into build_documents values (2, 'compaction storage build')")
-		waitCDC(t, "build_documents", "build_ftidx")
+		waitCDC(t, "build_documents", "build_ftidx", buildTarget)
 		var store, meta string
 		require.NoError(t, tenant.QueryRow("select index_table_name from mo_catalog.mo_indexes where name = 'build_ftidx' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'build_documents') limit 1").Scan(&store))
 		require.NoError(t, tenant.QueryRow("select index_table_name from mo_catalog.mo_indexes where name = 'build_ftidx' and algo_table_type = 'ftv2_meta' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'build_documents') limit 1").Scan(&meta))

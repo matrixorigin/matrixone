@@ -1822,6 +1822,10 @@ func TestOnlyFullGroupByPreservesCorrelatedAggregateNYI(t *testing.T) {
 		       (SELECT COUNT(nation.n_name) FROM nation2) AS c
 		FROM nation
 		GROUP BY n_name`,
+		`SELECT n.N_REGIONKEY
+		 FROM NATION n
+		 GROUP BY n.N_REGIONKEY
+		 HAVING SUM((SELECT SUM(n.N_REGIONKEY) FROM REGION r)) > 0`,
 		`
 		SELECT n_regionkey
 		FROM nation
@@ -5649,10 +5653,13 @@ func TestSubQuery(t *testing.T) {
 				l_partkey = p_partkey
 		);`, //tpch q17
 		"select * from nation where n_regionkey in (select r_regionkey from region) and n_nationkey not in (1,2) and n_nationkey = some (select n_nationkey from nation2)",
-		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where R_REGIONKEY < N_REGIONKEY)",                     // non-eq agg scalar subquery
-		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where N_NAME = R_NAME and R_REGIONKEY < N_REGIONKEY)", // mixed eq + non-eq predicates -> two pullup-added GroupBy entries
-		"SELECT * FROM NATION where (select count(*) from REGION where N_NAME = R_NAME and R_REGIONKEY < N_REGIONKEY) = 1",                   // count(*) with mixed eq + non-eq predicates
-		"SELECT * FROM NATION where (select avg(R_REGIONKEY) from REGION where N_NAME = R_NAME and R_REGIONKEY < N_REGIONKEY) = 1",           // avg with mixed eq + non-eq predicates
+		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where R_REGIONKEY < N_REGIONKEY group by R_NAME)",             // non-eq agg scalar subquery with GROUP BY
+		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where R_REGIONKEY < N_REGIONKEY having max(R_REGIONKEY) > 0)", // non-eq agg scalar subquery with HAVING
+		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) + 1 from REGION where R_REGIONKEY < N_REGIONKEY)",                         // non-eq agg scalar subquery with computed projection
+		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where R_REGIONKEY < N_REGIONKEY)",                             // non-eq agg scalar subquery
+		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where N_NAME = R_NAME and R_REGIONKEY < N_REGIONKEY)",         // mixed eq + non-eq predicates -> two pullup-added GroupBy entries
+		"SELECT * FROM NATION where (select count(*) from REGION where N_NAME = R_NAME and R_REGIONKEY < N_REGIONKEY) = 1",                           // count(*) with mixed eq + non-eq predicates
+		"SELECT * FROM NATION where (select avg(R_REGIONKEY) from REGION where N_NAME = R_NAME and R_REGIONKEY < N_REGIONKEY) = 1",                   // avg with mixed eq + non-eq predicates
 		`SELECT * FROM NATION n1 WHERE EXISTS (
 			SELECT 1 FROM NATION n2 WHERE EXISTS (
 				SELECT 1 FROM NATION n3
@@ -5703,11 +5710,8 @@ func TestSubQuery(t *testing.T) {
 
 	// should error
 	sqls = []string{
-		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION222)",                                                          // table not exist
-		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where R_REGIONKEY < N_REGIONKEY222)",                          // column not exist
-		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where R_REGIONKEY < N_REGIONKEY group by R_NAME)",             // non-eq agg scalar subquery with GROUP BY
-		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where R_REGIONKEY < N_REGIONKEY having max(R_REGIONKEY) > 0)", // non-eq agg scalar subquery with HAVING
-		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) + 1 from REGION where R_REGIONKEY < N_REGIONKEY)",                         // non-eq agg scalar subquery with computed projection
+		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION222)",                                 // table not exist
+		"SELECT * FROM NATION where N_REGIONKEY > (select max(R_REGIONKEY) from REGION where R_REGIONKEY < N_REGIONKEY222)", // column not exist
 	}
 	runTestShouldError(mock, t, sqls)
 
@@ -5734,6 +5738,16 @@ func TestAggregateArgumentScalarSubqueryFlattened(t *testing.T) {
 		        AVG((SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY = n.N_NATIONKEY))
 		 FROM NATION n
 		 GROUP BY n.N_REGIONKEY`,
+		`SELECT n.N_REGIONKEY
+		 FROM NATION n
+		 GROUP BY n.N_REGIONKEY
+		 ORDER BY SUM((SELECT MAX(r.R_REGIONKEY) FROM REGION r WHERE r.R_REGIONKEY = n.N_REGIONKEY))`,
+		`SELECT n.N_REGIONKEY, SUM((SELECT COUNT(*) FROM REGION r
+		     WHERE r.R_REGIONKEY = n.N_REGIONKEY ORDER BY COUNT(*) + 1))
+		 FROM NATION n GROUP BY n.N_REGIONKEY`,
+		`SELECT n.N_REGIONKEY, SUM((SELECT COALESCE(MAX(r.R_REGIONKEY), 7) FROM REGION r
+		     WHERE r.R_REGIONKEY > n.N_REGIONKEY ORDER BY 1 LIMIT 1))
+		 FROM NATION n GROUP BY n.N_REGIONKEY`,
 		`WITH stats AS (
 		     SELECT n.N_REGIONKEY,
 		            SUM((SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY = n.N_NATIONKEY)) AS total_regions
@@ -5759,6 +5773,80 @@ func TestAggregateArgumentScalarSubqueryFlattened(t *testing.T) {
 		}
 		require.True(t, foundAgg, sql)
 	}
+}
+
+func TestAggregateArgumentScalarInputDomain(t *testing.T) {
+	const query = `SELECT n.n_regionkey, SUM((SELECT SUM(r.r_regionkey)
+		FROM region r WHERE r.r_regionkey = n.n_regionkey))
+		FROM nation n %s GROUP BY n.n_regionkey`
+	for _, filter := range []string{
+		"",
+		"WHERE n.n_name = 'keep'",
+		"WHERE LOWER(n.n_name) = 'keep'",
+		"WHERE UPPER(n.n_name) = 'KEEP' AND LENGTH(n.n_name) = 4",
+		"WHERE n.n_name LIKE 'kee%'",
+		"WHERE CHAR_LENGTH(n.n_name) = 4",
+		"WHERE LOWER(n.n_name) IN ('keep', 'also')",
+	} {
+		sql := fmt.Sprintf(query, filter)
+		logicPlan, err := runOneStmt(NewMockOptimizer(false), t, sql)
+		require.NoError(t, err, sql)
+		nodes := logicPlan.GetQuery().Nodes
+		// A join above the inner SUM cannot protect it from an unused key.
+		require.True(t, slices.ContainsFunc(nodes, func(node *plan.Node) bool {
+			if node.NodeType != plan.Node_AGG || len(node.Children) != 1 {
+				return false
+			}
+			input := nodes[node.Children[0]]
+			return input.NodeType == plan.Node_JOIN && input.JoinType == plan.Node_SEMI
+		}), sql)
+	}
+
+	_, err := runOneStmt(NewMockOptimizer(false), t, "prepare p from '"+fmt.Sprintf(query, "WHERE LOWER(n.n_name) = ?")+"'")
+	require.NoError(t, err)
+
+	// Copying volatile or fallible predicates could select a different key
+	// or raise an error on a row that would otherwise escape evaluation.
+	for _, filter := range []string{
+		"WHERE RAND() > 0.5",
+		"WHERE LOWER(n.n_name) = 'keep' AND RAND() > 0.5",
+		"WHERE LOWER(CAST(CAST(n.n_name AS SIGNED) AS CHAR)) = '1'",
+	} {
+		_, err := runOneStmt(NewMockOptimizer(false), t, fmt.Sprintf(query, filter))
+		require.ErrorContains(t, err, "without a safe input domain", filter)
+	}
+}
+
+func TestAggregateArgumentWindowPartition(t *testing.T) {
+	const prefix = `SELECT n.n_regionkey, SUM(CASE WHEN n.n_regionkey IN (
+		SELECT ROW_NUMBER() OVER (`
+	const suffix = `) FROM region r WHERE r.r_regionkey > n.n_regionkey)
+		THEN 1 ELSE 0 END) FROM nation n GROUP BY n.n_regionkey`
+	for _, tc := range []struct {
+		spec string
+		keys int
+	}{
+		{"order by r.r_regionkey", 1},
+		{"partition by r.r_name order by r.r_regionkey", 2},
+	} {
+		logicPlan, err := runOneStmt(NewMockOptimizer(false), t, prefix+tc.spec+suffix)
+		require.NoError(t, err)
+		query := logicPlan.GetQuery()
+		found := false
+		for _, node := range query.Nodes {
+			if node.NodeType != plan.Node_WINDOW {
+				continue
+			}
+			found = true
+			require.Len(t, node.WinSpecList[0].GetW().PartitionBy, tc.keys)
+			part := query.Nodes[node.Children[0]]
+			require.Equal(t, plan.Node_PARTITION, part.NodeType)
+			require.Len(t, part.OrderBy, tc.keys)
+		}
+		require.True(t, found)
+	}
+	_, err := runOneStmt(NewMockOptimizer(false), t, prefix+"order by rand()"+suffix)
+	require.ErrorContains(t, err, "without a safe partition")
 }
 
 func TestIssue23154VectorScalarSubqueryFlattenedEverywhere(t *testing.T) {

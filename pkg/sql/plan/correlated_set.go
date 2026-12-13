@@ -211,7 +211,7 @@ func correlatedExistenceScan(node *plan.Node) bool {
 // Moving a predicate between the containing row and an existence result
 // can change when the inner input runs. Require total, repeatable expressions
 // and exclude operators that can observe or change that evaluation boundary.
-func (builder *QueryBuilder) totalExistenceInput(id int32) bool {
+func (builder *QueryBuilder) totalExistenceInput(id int32, witnesses bool) bool {
 	node := builder.qry.Nodes[id]
 	if node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
 		len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || node.NotCacheable ||
@@ -224,7 +224,11 @@ func (builder *QueryBuilder) totalExistenceInput(id int32) bool {
 			return false
 		}
 	case plan.Node_JOIN:
-		if node.JoinType != plan.Node_MARK {
+		if node.JoinType != plan.Node_MARK && !(witnesses && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_SEMI)) {
+			return false
+		}
+	case plan.Node_UNION, plan.Node_UNION_ALL:
+		if !witnesses {
 			return false
 		}
 	case plan.Node_FILTER, plan.Node_PROJECT:
@@ -239,7 +243,7 @@ func (builder *QueryBuilder) totalExistenceInput(id int32) bool {
 		}
 	}
 	for _, child := range node.Children {
-		if !builder.totalExistenceInput(child) {
+		if !builder.totalExistenceInput(child, witnesses) {
 			return false
 		}
 	}
@@ -258,8 +262,8 @@ func (builder *QueryBuilder) liftIndependentExistenceMarks(
 	id := right
 	for builder.qry.Nodes[id].NodeType != plan.Node_TABLE_SCAN {
 		node := builder.qry.Nodes[id]
-		_, rowImageFilter := builder.dmlRowFilters[id]
-		if len(node.OriginViews) != 0 || node.DirectView != "" || rowImageFilter {
+		_, rowBoundFilter := builder.rowBoundFilters[id]
+		if len(node.OriginViews) != 0 || node.DirectView != "" || rowBoundFilter {
 			return left, right, gates, predicates, false
 		}
 		switch node.NodeType {
@@ -290,7 +294,7 @@ func (builder *QueryBuilder) liftIndependentExistenceMarks(
 			}
 			filters = append(filters, node)
 		case plan.Node_JOIN:
-			if node.IsRightJoin || len(node.Children) != 2 || len(node.BindingTags) != 1 ||
+			if node.JoinType != plan.Node_MARK || node.IsRightJoin || len(node.Children) != 2 || len(node.BindingTags) != 1 ||
 				len(node.ProjectList) != 0 || len(node.FilterList) != 0 {
 				return left, right, gates, predicates, false
 			}
@@ -342,7 +346,7 @@ func (builder *QueryBuilder) flattenCorrelatedSetExists(outerID int32, inputs []
 	marks := make([]*Expr, 0, len(inputs))
 	hasGates := false
 	for _, id := range inputs {
-		inner, preds, err := builder.pullupCorrelatedPredicates(id, ctx, kind, false, false, false, nil, -1, -1)
+		inner, preds, err := builder.pullupCorrelatedPredicates(id, ctx, kind, false, predicatePullup{byteKeyBoundary: -1, preserveBoundary: -1})
 		if err != nil {
 			return 0, nil, err
 		}
@@ -655,7 +659,7 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 	}
 	marks := make([]*Expr, 0, len(arms))
 	for _, armID := range arms {
-		arm, preds, pullErr := builder.pullupCorrelatedPredicates(armID, ctx, subquery.Typ, false, false, false, nil, -1, -1)
+		arm, preds, pullErr := builder.pullupCorrelatedPredicates(armID, ctx, subquery.Typ, false, predicatePullup{byteKeyBoundary: -1, preserveBoundary: -1})
 		if pullErr != nil {
 			return 0, nil, false, pullErr
 		}
@@ -804,6 +808,9 @@ func sameCorrelatedSetFilters(filters [][]*Expr) bool {
 			if !hasCorrCol(filter) {
 				continue
 			}
+			if !allCorrColsAtDepthOne(filter) {
+				return false
+			}
 			key, ok := normalizeCorrelatedSetFilter(filter, func(col *plan.ColRef) bool {
 				col.RelPos, col.ColPos, col.Name, col.TblName, col.DbName = 0, ordinal, "", "", ""
 				ordinal++
@@ -831,7 +838,7 @@ func sameCorrelatedSetFilters(filters [][]*Expr) bool {
 }
 
 func normalizeCorrelatedSetFilter(expr *Expr, mapColumn func(*plan.ColRef) bool) (*Expr, bool) {
-	if !correlatedSetEquality(expr) {
+	if !correlatedKeyEquality(expr) {
 		return nil, false
 	}
 	copy := DeepCopyExpr(expr)
@@ -966,7 +973,7 @@ func (builder *QueryBuilder) hasCorrelatedDerivedSetBoundary(id int32) bool {
 // Deduplicating on the inner key before filtering would count those keys as
 // separate scalar results. Join each set operand to the outer row domain
 // before its DISTINCT or GROUP BY, and carry the row identity in the set key.
-func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind plan.SubqueryRef_Type, ctx *BindContext, selective bool, demand *Expr, strictKeys bool) (int32, *plan.Expr, bool, bool, error) {
+func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind plan.SubqueryRef_Type, ctx *BindContext, selective bool, demand *Expr, strictKeys bool) (int32, *plan.Expr, bool, bool, error) {
 	// Prove the inner boundary before copying any outer input. Spectator outer
 	// rows must not introduce errors or repeat side effects.
 	var columns []*Expr
@@ -975,7 +982,7 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 	rootDistinct := false
 	correlationNeedsDomain := false
 	hasUngrouped := false
-	foundSet := false
+	foundSet, foundWindow, fallibleWindow := false, false, false
 	unsafeEquality := false
 	unsafeSetValues := false
 	var scans []int32
@@ -984,7 +991,7 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 	var check func(int32, bool) bool
 	check = func(id int32, inSet bool) bool {
 		node := builder.qry.Nodes[id]
-		if node.Limit != nil || node.Offset != nil || len(node.OrderBy) > 0 ||
+		if node.Limit != nil || node.Offset != nil || len(node.OrderBy) > 0 && node.NodeType != plan.Node_PARTITION && node.NodeType != plan.Node_SORT ||
 			node.RankOption != nil || node.NotCacheable || len(node.SourceStep) > 0 {
 			return false
 		}
@@ -1001,6 +1008,26 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 			// The common-key pull-up handles UNION only. Membership set
 			// operators must retain the per-outer-row domain as a set key.
 			needsPartitioning = needsPartitioning || (node.NodeType != plan.Node_UNION && node.NodeType != plan.Node_UNION_ALL)
+		case node.NodeType == plan.Node_WINDOW:
+			repeatable, total := windowInputSafety(node)
+			if !repeatable {
+				return false
+			}
+			foundWindow = true
+			fallibleWindow = fallibleWindow || !total
+		case node.NodeType == plan.Node_SORT:
+			if len(builder.ctxByNode[subID].windows) == 0 {
+				return false
+			}
+			for _, order := range node.OrderBy {
+				if paginationHasCorrCol(order.Expr) || !correlatedSetExpressionSafe(order.Expr) {
+					return false
+				}
+			}
+		case node.NodeType == plan.Node_PARTITION:
+			if len(node.Children) != 1 {
+				return false
+			}
 		case node.NodeType == plan.Node_TABLE_SCAN:
 			if !correlatedSetScan(node) {
 				return false
@@ -1080,14 +1107,28 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 			needsPartitioning = needsPartitioning || correlationNeedsDomain
 		}
 		for _, child := range node.Children {
-			if !check(child, inSet || set || distinct) {
+			if !check(child, inSet || set || distinct || node.NodeType == plan.Node_WINDOW) {
 				return false
 			}
 		}
 		return true
 	}
-	if !check(subID, false) || !foundSet || len(columns) == 0 {
+	if !check(subID, false) || !(foundSet || foundWindow) || len(columns) == 0 {
 		return subID, nil, false, false, nil
+	}
+	if foundWindow {
+		// Appending a GROUP BY key would lose the implicit empty group.
+		needsPartitioning = needsPartitioning || hasUngrouped || fallibleWindow
+		// An exact inner equality key needs no copy of the outer input.
+		// All other correlations must filter each parameter's rows first.
+		for _, filters := range filtersByScan {
+			if _, ok := correlatedWindowKeys(filters); !ok {
+				needsPartitioning = true
+			}
+		}
+		if !foundSet && !needsPartitioning {
+			return subID, nil, false, false, nil
+		}
 	}
 	// Consider the input below pagination as a candidate domain. The checks
 	// below must prove it safe before copying it; the final join still
@@ -1162,6 +1203,12 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 			outerTags = scanTags
 		}
 	}
+	// Repeated parameters must not multiply the rows sorted by a window.
+	// Keep a scan identity when it is already part of the parameter tuple.
+	if foundWindow && scanDomain && !columnSet[[2]int32{sourceTag, outerKey.GetCol().ColPos}] &&
+		builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate && builder.correlatedSetValueDomainSafe(outerScan.NodeId, columns) {
+		outerID, scanDomain, valueDomainSafe = outerScan.NodeId, false, true
+	}
 	if !scanDomain && outerKey != nil {
 		ref := outerKey.GetCol()
 		if !columnSet[[2]int32{ref.RelPos, ref.ColPos}] {
@@ -1204,7 +1251,7 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 	guarded := selective
 	if guarded && (demand == nil || hasCorrCol(demand) || !containsOnlyTags(demand, outerTags) ||
 		!paginationExpressionSafeWithLiteralCasts(demand, true)) {
-		if strictKeys || hasUngrouped || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
+		if strictKeys || hasUngrouped || fallibleWindow || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
 			return subID, nil, false, false, nil
 		}
 		// The existing total non-equality domain does not require the new
@@ -1246,6 +1293,12 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 	for _, filter := range whereFilters {
 		safe := containsOnlyTags(filter, outerTags) && !hasCorrCol(filter) &&
 			paginationExpressionSafeWithLiteralCasts(filter, true)
+		if fallibleWindow && !safe {
+			current, other := correlatedScalarDomainSubqueries(filter, subID)
+			if !current || other {
+				return subID, nil, false, false, nil
+			}
+		}
 		if guarded && !safe {
 			return subID, nil, false, false, moerr.NewNYI(builder.GetContext(), "conditional correlated set without a safe outer filter")
 		}
@@ -1334,6 +1387,8 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 					return 0, nil, nil, err
 				}
 			}
+		case plan.Node_WINDOW:
+			builder.addWindowPartitionKeys(node, []*Expr{key}, ctx)
 		case plan.Node_AGG:
 			ungrouped := len(node.GroupBy) == 0
 			key = builder.pullupThroughAgg(ctx, node, node.BindingTags[0], key)
@@ -1409,7 +1464,9 @@ func (builder *QueryBuilder) completeCorrelatedSetAggregate(id int32, groupKey *
 	node.BindingTags[1] = newTag
 	builder.tag2NodeID[newTag] = id
 	domainID, domainKey := domain()
-	on, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{domainKey, groupKey})
+	// The join and the projection above it remap column references
+	// independently. Keep their copies of the parameter key separate.
+	on, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{DeepCopyExpr(domainKey), groupKey})
 	if err != nil {
 		return 0, nil, err
 	}

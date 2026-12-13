@@ -317,24 +317,38 @@ func (ses *Session) GetMySQLParser() *mysql.MySQLParser {
 	return &ses.mysqlParser
 }
 
-func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) (err error) {
-	var sv *SystemVariables
-	if sv, err = GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh); err != nil {
-		return
+func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) error {
+	sv, err := GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh)
+	if err != nil {
+		return err
+	}
+	sessionVars := sv.Clone()
+	// Derive runtime state from the same snapshot that is exposed by @@session.
+	initialAutocommit := sessionVars.Get("autocommit")
+	if initialAutocommit == nil {
+		initialAutocommit = gSysVarsDefs["autocommit"].Default
+	}
+	autocommit, err := valueIsBoolTrue(initialAutocommit)
+	if err != nil {
+		return err
 	}
 	ses.mu.Lock()
-	defer ses.mu.Unlock()
 	ses.gSysVars = sv
-	ses.sesSysVars = ses.gSysVars.Clone()
+	ses.sesSysVars = sessionVars
 	atomic.StoreInt32(&ses.sqlModeNoAutoValueOnZero, -1)
 
-	// Initialize rewriteEnabled cache
-	if v := ses.sesSysVars.Get("enable_remap_hint"); v != nil {
+	// Initialize rewriteEnabled cache.
+	if v := sessionVars.Get("enable_remap_hint"); v != nil {
 		if on, convErr := valueIsBoolTrue(v); convErr == nil {
 			ses.rewriteEnabled.Store(on)
 		}
 	}
-	return
+	txnHandler := ses.txnHandler
+	ses.mu.Unlock()
+	if txnHandler != nil {
+		txnHandler.initAutocommit(autocommit)
+	}
+	return nil
 }
 
 func (ses *Session) GetTxnHandler() *TxnHandler {

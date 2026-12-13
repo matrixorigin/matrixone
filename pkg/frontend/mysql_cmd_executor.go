@@ -2088,6 +2088,19 @@ func createPrepareStmtInSession(
 		owner, originSQL, sqlMode)
 	var comp *compile.Compile
 	prepareControl := preparePlan.GetDcl().GetPrepare()
+	legacyIDs, err := legacyEmptyResultScanIDs(prepareControl.GetPlan())
+	if err != nil {
+		return nil, err
+	}
+	if len(legacyIDs) != 0 {
+		// PREPARE exposes the saved column definitions before EXECUTE runs the
+		// ordinary result-scan privilege check.
+		authStats, err := checkPrivilege(owner.GetService(), legacyIDs, execCtx.reqCtx, owner)
+		if err != nil {
+			return nil, err
+		}
+		statistic.StatsInfoFromContext(execCtx.reqCtx).PermissionAuth.Add(&authStats)
+	}
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
 	var roleRules *roleRuleCache
 	var optionalRewrites bool
@@ -2149,7 +2162,7 @@ func createPrepareStmtInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns); err != nil {
+		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns, preparePlan.GetDcl().GetPrepare().GetPlan().GetQuery()); err != nil {
 			logutil.Errorf("Error make column def data for prepare statement: %v", err)
 		}
 	}
@@ -4379,6 +4392,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error
+	finishTxn := true
 	//derived stmt shares the same txn with ancestor.
 	//it only executes select statements.
 
@@ -4398,7 +4412,9 @@ func executeStmtWithWorkspace(ses FeSession,
 		if finishMaxExecutionTimer != nil {
 			err = finishMaxExecutionTimer(err)
 		}
-		err = finishTxnFunc(ses, err, execCtx)
+		if finishTxn {
+			err = finishTxnFunc(ses, err, execCtx)
+		}
 	}()
 
 	if session, ok := ses.(*Session); ok {
@@ -4415,6 +4431,11 @@ func executeStmtWithWorkspace(ses FeSession,
 	beginStmt := false
 	execCtx.txnOpt.Close()
 	switch execCtx.stmt.(type) {
+	case *tree.SetConnectionID:
+		// This session control statement has no workspace to start or finish.
+		// doComQuery has already enforced the active-transaction policy.
+		finishTxn = false
+		return dispatchStmt(ses, statsArr, execCtx)
 	case *tree.BeginTransaction:
 		execCtx.txnOpt.byBegin = true
 		beginStmt = true
