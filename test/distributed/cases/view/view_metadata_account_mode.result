@@ -1,8 +1,14 @@
 DROP ACCOUNT IF EXISTS bvt_view_mode_acc;
+DROP PUBLICATION IF EXISTS bvt_view_mode_pub;
+DROP DATABASE IF EXISTS bvt_view_mode_pub_db;
 CREATE ACCOUNT bvt_view_mode_acc ADMIN_NAME 'root' IDENTIFIED BY '111';
 SELECT account_name, view_metadata_version FROM mo_catalog.mo_account WHERE account_name = 'bvt_view_mode_acc';
 ➤ account_name[12,300,0]  ¦  view_metadata_version[5,16,0]  𝄀
 bvt_view_mode_acc  ¦  0
+CREATE DATABASE bvt_view_mode_pub_db;
+CREATE TABLE bvt_view_mode_pub_db.pub_t (id INT, note VARCHAR(10));
+CREATE VIEW bvt_view_mode_pub_db.pub_v AS SELECT id, note FROM bvt_view_mode_pub_db.pub_t;
+CREATE PUBLICATION bvt_view_mode_pub DATABASE bvt_view_mode_pub_db ACCOUNT bvt_view_mode_acc;
 BEGIN;
 ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
 internal error: administrative command is unsupported in transactions
@@ -15,6 +21,11 @@ CREATE TABLE t (a INT, b VARCHAR(10));
 INSERT INTO t VALUES (1, 'hello');
 CREATE VIEW v AS SELECT a, b FROM t;
 CREATE VIEW v_star AS SELECT * FROM t;
+CREATE DATABASE sub_app FROM sys PUBLICATION bvt_view_mode_pub;
+SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'sub_app' AND table_name = 'pub_v' ORDER BY ordinal_position;
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+id  ¦  int  𝄀
+note  ¦  varchar(10)
 ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
 internal error: do not have privilege to execute the statement
 ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
@@ -22,6 +33,7 @@ ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
 SELECT account_name, view_metadata_version FROM mo_catalog.mo_account WHERE account_name = 'bvt_view_mode_acc';
 ➤ account_name[12,300,0]  ¦  view_metadata_version[5,16,0]  𝄀
 bvt_view_mode_acc  ¦  1
+ALTER TABLE bvt_view_mode_pub_db.pub_t MODIFY COLUMN note VARCHAR(40);
 USE app;
 ALTER TABLE app.t MODIFY COLUMN b VARCHAR(50);
 ALTER TABLE app.t ADD COLUMN c INT DEFAULT 7;
@@ -40,6 +52,10 @@ b  ¦  varchar(50)
 SELECT count(*) FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'v_star';
 ➤ count(*)[-5,64,0]  𝄀
 2
+SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'sub_app' AND table_name = 'pub_v' ORDER BY ordinal_position;
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+id  ¦  int  𝄀
+note  ¦  varchar(40)
 CREATE TABLE app.sink (a INT, b VARCHAR(50));
 INSERT INTO app.sink SELECT a, b FROM app.v;
 SELECT a, b FROM app.sink ORDER BY a;
@@ -51,3 +67,5 @@ SELECT column_name, column_type FROM information_schema.columns WHERE table_sche
 a  ¦  int  𝄀
 b  ¦  varchar(50)
 DROP ACCOUNT bvt_view_mode_acc;
+DROP PUBLICATION bvt_view_mode_pub;
+DROP DATABASE bvt_view_mode_pub_db;

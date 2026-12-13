@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -161,7 +162,7 @@ func AdmitViewSurfaceWithCandidate(
 			}
 			return ViewAdmissionDenied, moerr.NewInternalError(catalogCtx, "do not have privilege to execute the statement")
 		}
-		covered, isSub, subErr := checkSubscriptionShowCoverageWithOrigin(catalogCtx, ses, database, name)
+		covered, isSub, subMeta, subErr := checkSubscriptionShowCoverageWithMeta(catalogCtx, ses, database, name)
 		if subErr != nil {
 			return ViewAdmissionDenied, subErr
 		}
@@ -169,7 +170,7 @@ func AdmitViewSurfaceWithCandidate(
 			return ViewAdmissionInvisible, nil
 		}
 		if isSub {
-			matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot)
+			matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot, subMeta)
 			if matchErr != nil {
 				return ViewAdmissionDenied, matchErr
 			}
@@ -204,7 +205,7 @@ func AdmitViewSurfaceWithCandidate(
 			}
 			return ViewAdmissionInvisible, nil
 		}
-		covered, isSub, subErr := checkSubscriptionShowCoverageWithOrigin(catalogCtx, ses, database, name)
+		covered, isSub, subMeta, subErr := checkSubscriptionShowCoverageWithMeta(catalogCtx, ses, database, name)
 		if subErr != nil {
 			return ViewAdmissionDenied, subErr
 		}
@@ -212,7 +213,7 @@ func AdmitViewSurfaceWithCandidate(
 			return ViewAdmissionInvisible, nil
 		}
 		if isSub {
-			matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot)
+			matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot, subMeta)
 			if matchErr != nil {
 				return ViewAdmissionDenied, matchErr
 			}
@@ -269,7 +270,7 @@ func admitInfoSchemaFromEpoch(
 		if res.subConfirmedAbsent || (res.subMeta != nil && !subscriptionCoversTable(res.subMeta, name)) {
 			return ViewAdmissionInvisible, nil
 		}
-		matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot)
+		matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot, res.subMeta)
 		if matchErr != nil {
 			return ViewAdmissionDenied, matchErr
 		}
@@ -294,6 +295,7 @@ func candidateMatchesSubscriptionNamespace(
 	database, name string,
 	candidateID uint64,
 	snapshot *plan.Snapshot,
+	subMeta *plan.SubscriptionMeta,
 ) (bool, error) {
 	if err := catalogCtx.Err(); err != nil {
 		return false, err
@@ -325,7 +327,24 @@ func candidateMatchesSubscriptionNamespace(
 		return false, nil
 	}
 	if candidateID != 0 && name != "" {
-		rel, relErr := dbMeta.Relation(catalogCtx, name, nil)
+		if subMeta == nil || subMeta.DbName == "" {
+			return false, nil
+		}
+		// Subscription relations are virtual in the subscriber's alias database;
+		// validate candidateID against the authorized publication's source catalog.
+		pubCtx := defines.AttachAccountId(catalogCtx, uint32(subMeta.AccountId))
+		pubDB, pubErr := pu.StorageEngine.Database(pubCtx, subMeta.DbName, txnOp)
+		if pubErr != nil {
+			if moerr.IsMoErrCode(pubErr, moerr.OkExpectedEOB) ||
+				moerr.IsMoErrCode(pubErr, moerr.ErrBadDB) {
+				return false, nil
+			}
+			return false, pubErr
+		}
+		if pubDB == nil {
+			return false, nil
+		}
+		rel, relErr := pubDB.Relation(pubCtx, name, nil)
 		if relErr != nil {
 			if moerr.IsMoErrCode(relErr, moerr.OkExpectedEOB) ||
 				moerr.IsMoErrCode(relErr, moerr.ErrNoSuchTable) {
@@ -333,7 +352,7 @@ func candidateMatchesSubscriptionNamespace(
 			}
 			return false, relErr
 		}
-		if rel == nil || rel.GetTableID(catalogCtx) != candidateID {
+		if rel == nil || rel.GetTableID(pubCtx) != candidateID {
 			return false, nil
 		}
 	}

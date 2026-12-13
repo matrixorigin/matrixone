@@ -1015,28 +1015,54 @@ func TestCandidateMatchesSubscriptionNamespaceEdges(t *testing.T) {
 		DefaultRoleID: 9,
 	})
 
+	subMeta := &plan.SubscriptionMeta{
+		AccountId: 23,
+		DbName:    "pub_db",
+		SubName:   "sub1",
+		Tables:    "*",
+	}
+
 	// Nil/uninitialized txn returns true safely.
-	ok, err := candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	ok, err := candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil, subMeta)
 	require.NoError(t, err)
 	require.True(t, ok)
 
 	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
 	var dbErr error
+	var pubDBErr error
 	var relErr error
 	var isSub bool
 	var relID uint64
 	stubEng := &stubSubscriptionEngine{
 		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			if name == "pub_db" {
+				if pubDBErr != nil {
+					return nil, pubDBErr
+				}
+				accID, accErr := defines.GetAccountId(ctx)
+				if accErr != nil || accID != 23 {
+					return nil, moerr.NewBadDB(ctx, name)
+				}
+				return &stubLocalViewDatabase{
+					relFn: func(relCtx context.Context, _ string, _ any) (engine.Relation, error) {
+						accID, accErr := defines.GetAccountId(relCtx)
+						if accErr != nil || accID != 23 {
+							return nil, moerr.NewNoSuchTable(relCtx, name, "v1")
+						}
+						if relErr != nil {
+							return nil, relErr
+						}
+						return &stubLocalViewRelation{tableID: relID, logicalID: relID}, nil
+					},
+				}, nil
+			}
 			if dbErr != nil {
 				return nil, dbErr
 			}
 			return &stubLocalViewDatabase{
 				isSub: isSub,
-				relFn: func(_ context.Context, _ string, _ any) (engine.Relation, error) {
-					if relErr != nil {
-						return nil, relErr
-					}
-					return &stubLocalViewRelation{tableID: relID, logicalID: relID}, nil
+				relFn: func(relCtx context.Context, _ string, _ any) (engine.Relation, error) {
+					return nil, moerr.NewNoSuchTable(relCtx, name, "v1")
 				},
 			}, nil
 		},
@@ -1045,34 +1071,52 @@ func TestCandidateMatchesSubscriptionNamespaceEdges(t *testing.T) {
 
 	// BadDB -> false, nil
 	dbErr = moerr.NewBadDB(t.Context(), "sub_db")
-	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil, subMeta)
 	require.NoError(t, err)
 	require.False(t, ok)
 
 	// Unexpected DB error -> propagated
 	dbErr = moerr.NewInternalErrorNoCtx("rpc down")
-	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil, subMeta)
 	require.ErrorContains(t, err, "rpc down")
 	require.False(t, ok)
 	dbErr = nil
 
-	// Subscription DB + missing table -> false, nil
+	// Missing subMeta with non-zero candidateID -> fail closed
 	isSub = true
-	relErr = moerr.NewNoSuchTable(t.Context(), "sub_db", "v1")
-	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil, nil)
 	require.NoError(t, err)
 	require.False(t, ok)
 
-	// Subscription DB + mismatched relID -> false, nil
+	// Publisher BadDB -> false, nil
+	pubDBErr = moerr.NewBadDB(t.Context(), "pub_db")
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil, subMeta)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Publisher unexpected DB error -> propagated
+	pubDBErr = moerr.NewInternalErrorNoCtx("pub rpc down")
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil, subMeta)
+	require.ErrorContains(t, err, "pub rpc down")
+	require.False(t, ok)
+	pubDBErr = nil
+
+	// Publisher missing table -> false, nil
+	relErr = moerr.NewNoSuchTable(t.Context(), "pub_db", "v1")
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil, subMeta)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Publisher mismatched relID -> false, nil
 	relErr = nil
 	relID = 20
-	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil)
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, nil, subMeta)
 	require.NoError(t, err)
 	require.False(t, ok)
 
-	// Subscription DB + matching relID -> true, nil
+	// Publisher matching relID under publisher account -> true, nil (even though alias dbMeta.Relation would fail)
 	relID = 10
-	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}})
+	ok, err = candidateMatchesSubscriptionNamespace(t.Context(), ses, "sub_db", "v1", 10, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}}, subMeta)
 	require.NoError(t, err)
 	require.True(t, ok)
 	_ = eng

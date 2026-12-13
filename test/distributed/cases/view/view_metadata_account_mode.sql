@@ -2,8 +2,15 @@
 -- @case
 -- Verify per-account view_metadata_version defaults, activation guardrails, and DERIVED metadata behavior.
 DROP ACCOUNT IF EXISTS bvt_view_mode_acc;
+DROP PUBLICATION IF EXISTS bvt_view_mode_pub;
+DROP DATABASE IF EXISTS bvt_view_mode_pub_db;
 CREATE ACCOUNT bvt_view_mode_acc ADMIN_NAME 'root' IDENTIFIED BY '111';
 SELECT account_name, view_metadata_version FROM mo_catalog.mo_account WHERE account_name = 'bvt_view_mode_acc';
+
+CREATE DATABASE bvt_view_mode_pub_db;
+CREATE TABLE bvt_view_mode_pub_db.pub_t (id INT, note VARCHAR(10));
+CREATE VIEW bvt_view_mode_pub_db.pub_v AS SELECT id, note FROM bvt_view_mode_pub_db.pub_t;
+CREATE PUBLICATION bvt_view_mode_pub DATABASE bvt_view_mode_pub_db ACCOUNT bvt_view_mode_acc;
 
 -- Reject activation inside an explicit transaction.
 BEGIN;
@@ -21,6 +28,10 @@ INSERT INTO t VALUES (1, 'hello');
 CREATE VIEW v AS SELECT a, b FROM t;
 CREATE VIEW v_star AS SELECT * FROM t;
 
+-- Compat-mode subscription control before DERIVED activation.
+CREATE DATABASE sub_app FROM sys PUBLICATION bvt_view_mode_pub;
+SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'sub_app' AND table_name = 'pub_v' ORDER BY ordinal_position;
+
 -- Non-sys tenant cannot activate DERIVED mode.
 ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
 
@@ -28,6 +39,7 @@ ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
 ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
 ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
 SELECT account_name, view_metadata_version FROM mo_catalog.mo_account WHERE account_name = 'bvt_view_mode_acc';
+ALTER TABLE bvt_view_mode_pub_db.pub_t MODIFY COLUMN note VARCHAR(40);
 
 -- @session:id=1&user=bvt_view_mode_acc:root&password=111
 USE app;
@@ -38,6 +50,7 @@ DESC app.v;
 SHOW COLUMNS FROM app.v;
 SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'v' ORDER BY ordinal_position;
 SELECT count(*) FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'v_star';
+SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'sub_app' AND table_name = 'pub_v' ORDER BY ordinal_position;
 
 CREATE TABLE app.sink (a INT, b VARCHAR(50));
 INSERT INTO app.sink SELECT a, b FROM app.v;
@@ -48,3 +61,5 @@ SELECT column_name, column_type FROM information_schema.columns WHERE table_sche
 
 -- @session
 DROP ACCOUNT bvt_view_mode_acc;
+DROP PUBLICATION bvt_view_mode_pub;
+DROP DATABASE bvt_view_mode_pub_db;
