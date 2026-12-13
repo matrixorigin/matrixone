@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	moerr "github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -164,6 +166,9 @@ func (shuffle *Shuffle) Call(proc *process.Process) (vm.CallResult, error) {
 
 func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, error) {
 	analyzer := shuffle.OpAnalyzer
+	defer func() {
+		process.StopAnalyzerWaitDuration(analyzer, shuffle.takeLockWait(), resource.WaitOther)
+	}()
 
 	// Put old buf back to pool after cleaning data
 	if shuffle.ctr.buf != nil {
@@ -172,9 +177,12 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 		shuffle.ctr.buf = nil
 	}
 
-	getFull := shuffle.ctr.shufflePool.getAnyFullBatch
-	getLast := shuffle.ctr.shufflePool.getAnyStoppedBatch
-	wait := func() { shuffle.ctr.shufflePool.waitAnyBatchOrEnd(proc) }
+	getFull := func() *batch.Batch { return shuffle.ctr.shufflePool.getAnyFullBatch(&shuffle.ctr.lockWait) }
+	getLast := func() *batch.Batch { return shuffle.ctr.shufflePool.getAnyStoppedBatch(&shuffle.ctr.lockWait) }
+	wait := func() {
+		defer analyzer.WaitStop(time.Now())
+		shuffle.ctr.shufflePool.waitAnyBatchOrEnd(proc)
+	}
 
 	for {
 		result := vm.NewCallResult()
@@ -205,10 +213,7 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 				result.Batch = tmpBat
 				return result, nil
 			}
-			select {
-			case <-spaceWaiter:
-			case <-shuffle.ctr.shufflePool.endingWaiter:
-			case <-proc.Ctx.Done():
+			if !shuffle.waitSpace(proc, spaceWaiter) {
 				return vm.CancelResult, nil
 			}
 			continue
@@ -274,15 +279,33 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 	}
 }
 
+// waitSpace blocks until the pool has room for the pending batch or is ending.
+// It returns false when the pipeline is canceled.
+func (shuffle *Shuffle) waitSpace(proc *process.Process, spaceWaiter <-chan struct{}) bool {
+	defer shuffle.OpAnalyzer.WaitStop(time.Now())
+	select {
+	case <-spaceWaiter:
+	case <-shuffle.ctr.shufflePool.endingWaiter:
+	case <-proc.Ctx.Done():
+		return false
+	}
+	return true
+}
+
 // callLocal is the consumer half of the fixed-bucket local exchange. Its
 // producer runs independently, so bounded pool writes cannot prevent this
 // goroutine from draining its bucket, including when local shuffles nest.
 func (shuffle *Shuffle) callLocal(proc *process.Process) (vm.CallResult, error) {
+	// ctr.lockWait belongs to the producer goroutine.
+	var lockWait time.Duration
+	defer func() {
+		process.StopAnalyzerWaitDuration(shuffle.OpAnalyzer, lockWait, resource.WaitOther)
+	}()
 	shuffle.releasePreviousLocalBatch(proc)
 	shuffle.startLocalProducer(proc)
 
 	for {
-		if bat := shuffle.ctr.shufflePool.getFullBatch(shuffle.CurrentShuffleIdx); bat != nil {
+		if bat := shuffle.ctr.shufflePool.getFullBatch(shuffle.CurrentShuffleIdx, &lockWait); bat != nil {
 			return shuffle.returnLocalBatch(proc, bat, true)
 		}
 
@@ -290,24 +313,38 @@ func (shuffle *Shuffle) callLocal(proc *process.Process) (vm.CallResult, error) 
 			if err := shuffle.ctr.shufflePool.terminalError(); err != nil {
 				return vm.CancelResult, err
 			}
-			if bat := shuffle.ctr.shufflePool.getStoppedBatch(shuffle.CurrentShuffleIdx); bat != nil {
+			if bat := shuffle.ctr.shufflePool.getStoppedBatch(shuffle.CurrentShuffleIdx, &lockWait); bat != nil {
 				return shuffle.returnLocalBatch(proc, bat, true)
 			}
 			return vm.CancelResult, nil
 		}
 
-		select {
-		case handoff := <-shuffle.ctr.directBatches:
+		handoff, stopped, err := shuffle.waitLocalBatch(proc)
+		if stopped {
+			return vm.CancelResult, err
+		}
+		if handoff.bat != nil {
 			shuffle.ctr.directAck = handoff.ack
 			return shuffle.returnLocalBatch(proc, handoff.bat, false)
-		case <-shuffle.ctr.shufflePool.batchWaiters[shuffle.CurrentShuffleIdx]:
-		case <-shuffle.ctr.shufflePool.endingWaiters[shuffle.CurrentShuffleIdx]:
-		case <-shuffle.ctr.consumerDone:
-			return vm.CancelResult, nil
-		case <-proc.Ctx.Done():
-			return vm.CancelResult, context.Cause(proc.Ctx)
 		}
 	}
+}
+
+// waitLocalBatch blocks until this bucket has a batch or the pool is ending.
+// The producer runs concurrently, so the time spent here is wait time, not
+// work of this operator. handoff is empty when the batch is in the pool.
+func (shuffle *Shuffle) waitLocalBatch(proc *process.Process) (handoff directHandoff, stopped bool, err error) {
+	defer shuffle.OpAnalyzer.WaitStop(time.Now())
+	select {
+	case handoff = <-shuffle.ctr.directBatches:
+	case <-shuffle.ctr.shufflePool.batchWaiters[shuffle.CurrentShuffleIdx]:
+	case <-shuffle.ctr.shufflePool.endingWaiters[shuffle.CurrentShuffleIdx]:
+	case <-shuffle.ctr.consumerDone:
+		return handoff, true, nil
+	case <-proc.Ctx.Done():
+		return handoff, true, context.Cause(proc.Ctx)
+	}
+	return handoff, false, nil
 }
 
 func (shuffle *Shuffle) returnLocalBatch(proc *process.Process, bat *batch.Batch, fromPool bool) (vm.CallResult, error) {
@@ -366,7 +403,9 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 
 	for {
 		if shuffle.ctr.pendingBat != nil {
+			start := time.Now()
 			done, waiter, err := shuffle.flushPending(proc)
+			shuffle.ctr.producerActive += time.Since(start) - shuffle.takeLockWait()
 			if err != nil {
 				shuffle.failLocalProducer(proc, err)
 				return
@@ -406,6 +445,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 			continue
 		}
 
+		start := time.Now()
 		if shuffle.ctr.exprExec != nil {
 			bat, err = shuffle.evalAndShuffle(bat, proc)
 		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Hash) {
@@ -413,6 +453,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
 			bat, err = rangeShuffle(shuffle, bat, proc)
 		}
+		shuffle.ctr.producerActive += time.Since(start) - shuffle.takeLockWait()
 		if err != nil {
 			shuffle.failLocalProducer(proc, err)
 			return
@@ -469,6 +510,7 @@ func (shuffle *Shuffle) flushPending(proc *process.Process) (bool, <-chan struct
 		shuffle.ctr.pendingPosition,
 		shuffle.ctr.pendingOffset,
 		shuffle.ctr.pendingWholeBucket,
+		&shuffle.ctr.lockWait,
 		proc,
 	)
 	shuffle.ctr.pendingPosition = nextBucket
@@ -480,6 +522,13 @@ func (shuffle *Shuffle) flushPending(proc *process.Process) (bool, <-chan struct
 		shuffle.ctr.pendingWholeBucket = false
 	}
 	return done, waiter, err
+}
+
+// takeLockWait returns the time added to ctr.lockWait since the last call.
+func (shuffle *Shuffle) takeLockWait() time.Duration {
+	wait := shuffle.ctr.lockWait
+	shuffle.ctr.lockWait = 0
+	return wait
 }
 
 func (shuffle *Shuffle) enqueueBySels(bat *batch.Batch, proc *process.Process) error {
