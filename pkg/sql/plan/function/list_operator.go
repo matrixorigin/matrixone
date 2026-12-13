@@ -72,9 +72,20 @@ func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
 func nullSafeEqualityTypeCheck(_ []overload, inputs []types.Type) checkResult {
 	// UPDATE compares the stored WKB, so both operands must use the same
 	// coordinate width. Ordinary spatial comparisons have separate semantics.
-	if len(inputs) == 2 && inputs[0].Oid == inputs[1].Oid &&
-		(inputs[0].Oid == types.T_geometry || inputs[0].Oid == types.T_geometry32) {
-		return newCheckResultWithSuccess(0)
+	if len(inputs) == 2 {
+		g, other := inputs[0], inputs[1]
+		if g.Oid == types.T_any {
+			g, other = other, g
+		}
+		if g.Oid == types.T_geometry || g.Oid == types.T_geometry32 {
+			if other.Oid == types.T_any {
+				// Give a literal NULL its peer's WKB width and SRID metadata.
+				return newCheckResultWithCast(0, []types.Type{g, g})
+			}
+			if other.Oid == g.Oid {
+				return newCheckResultWithSuccess(0)
+			}
+		}
 	}
 	return comparisonEqualityTypeCheck(inputs, enumNumericComparisonCastRule)
 }

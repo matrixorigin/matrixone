@@ -77,6 +77,27 @@ func TestUpdateStoredChangeWeight(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, out.GetNulls().Any())
 			require.Equal(t, []uint64{0, 1, 1, 1, 0}, vector.MustFixedColWithTypeCheck[uint64](out))
+			for _, side := range []string{"g <=> NULL", "NULL <=> g"} {
+				t.Run(side, func(t *testing.T) {
+					col := &Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}
+					args := []*Expr{col, makePlan2NullConstExprWithType()}
+					if side == "NULL <=> g" {
+						slices.Reverse(args)
+					}
+					eq, err := BindFuncExprImplByPlanExpr(t.Context(), "<=>", args)
+					require.NoError(t, err)
+					for _, arg := range eq.GetF().Args {
+						require.Equal(t, typ.Id, arg.Typ.Id)
+					}
+					comparison, err := colexec.NewExpressionExecutor(proc, eq)
+					require.NoError(t, err)
+					defer comparison.Free()
+					got, err := comparison.Eval(proc, []*batch.Batch{input}, nil)
+					require.NoError(t, err)
+					require.False(t, got.GetNulls().Any())
+					require.Equal(t, []bool{false, false, false, true, true}, vector.MustFixedColWithTypeCheck[bool](got))
+				})
+			}
 		})
 	}
 }
