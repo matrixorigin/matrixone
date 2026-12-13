@@ -1436,10 +1436,8 @@ func (p *ReusableBufferPool) Release(proc *process.Process) {
 type SpillEngineConfig struct {
 	BuildKeyExprs  []*plan.Expr // key exprs for hash partitioning during re-spill
 	ProbeKeyExprs  []*plan.Expr // probe keys admitted before expression evaluation
-	SpillThreshold int64        // memory threshold for re-spill; 0 disables
-	// AdaptiveMemory additionally bounds rebuild growth by the live statement,
-	// CN, and physical-memory headroom. SpillThreshold remains an independent
-	// early bound; adaptive policy can only make re-spill earlier.
+	SpillThreshold int64        // explicit row/byte threshold, or per-CPU baseline in auto mode
+	// AdaptiveMemory uses the same live share as the initial hash build.
 	AdaptiveMemory          bool
 	NeedsProbeForEmptyBuild bool // keep probe file when build is empty (left outer/anti)
 	NeedsBuildForEmptyProbe bool // keep build sub-buckets when probe is empty (right/full outer)
@@ -1834,13 +1832,6 @@ func spillRowCountMismatch(
 	)
 }
 
-// builderMemSize computes total memory used by a HashmapBuilder during the
-// rebuild loop. GetSize covers hashmap structures and Batches.MemSize covers
-// the raw accumulated batches maintained by the builder's copy API.
-func builderMemSize(builder *hashbuild.HashmapBuilder) int64 {
-	return builder.GetSize() + builder.Batches.MemSize
-}
-
 func shouldReSpillBeforeRetain(
 	builder *hashbuild.HashmapBuilder,
 	bat *batch.Batch,
@@ -1850,43 +1841,19 @@ func shouldReSpillBeforeRetain(
 	if builder == nil {
 		return false, false, nil
 	}
-	retainedBytes := builderMemSize(builder)
-	if retainedBytes < 0 {
-		return false, false, process.ErrExecutionResourceInvalid
-	}
-	predictedBytes := retainedBytes
-	predictedRows := int64(builder.InputBatchRowCount)
+	var incomingBytes int64
+	rows := int64(builder.InputBatchRowCount)
 	if bat != nil {
-		batchBytes := int64(bat.Size())
-		if batchBytes < 0 || predictedBytes > math.MaxInt64-batchBytes {
-			predictedBytes = math.MaxInt64
-		} else {
-			predictedBytes += batchBytes
-		}
+		incomingBytes = int64(bat.Size())
 		batchRows := int64(bat.RowCount())
-		if batchRows < 0 || predictedRows > math.MaxInt64-batchRows {
-			predictedRows = math.MaxInt64
+		if batchRows < 0 || rows > math.MaxInt64-batchRows {
+			rows = math.MaxInt64
 		} else {
-			predictedRows += batchRows
+			rows += batchRows
 		}
 	}
-	spill = colexec.ShouldSpill(predictedBytes, predictedRows, threshold)
-	if participant == nil {
-		return spill, false, nil
-	}
-	limit, err := participant.RetainedLimit(uint64(retainedBytes))
-	if err != nil {
-		return false, false, err
-	}
-	projectedBuild, err := builder.EstimatedResidentBuildBytesForInput(
-		uint64(predictedBytes),
-		predictedRows,
-	)
-	if err != nil {
-		return false, false, err
-	}
-	adaptive = projectedBuild > limit
-	return spill || adaptive, adaptive, nil
+	spill, _, err = builder.ShouldSpillBuild(incomingBytes, rows, threshold, participant)
+	return spill, spill && participant != nil, err
 }
 
 // RebuildHashmap rebuilds the hashmap for the next bucket in the queue.

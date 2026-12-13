@@ -358,10 +358,12 @@ type tableDumpV1BindingRecovery struct {
 }
 
 type tableDumpDefaultSession struct {
-	timeZone, locale, folded       bool
-	observed, incompleteTemporal   bool
-	unfolded                       *planpb.Expr
-	budget                         *tableDumpBindingBudget
+	timeZone, locale, folded     bool
+	observed, incompleteTemporal bool
+	unfolded                     *planpb.Expr
+	budget                       *tableDumpBindingBudget
+	// The initial bind discovers candidate modes and session dependencies.
+	// Rebinding a known candidate only needs the resulting expression.
 	captureUnfolded                bool
 	floatFormatting                bool
 	opaqueJSONFolding              bool
@@ -738,6 +740,9 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 			columns = nil
 		}
 		bound, err := buildDefaultExprWithColumnsObserved(bindCtx, col, item.col.Typ, floatStringProofProcess(bindCtx, proc), columns, purpose, func(source, assigned *planpb.Expr) {
+			if !session.captureUnfolded {
+				return
+			}
 			// Observe before assignment/folding can fail in the reading zone.
 			// Inspect the resolved source, not the assignment cast's target type:
 			// a plain NULL/zero TIMESTAMP needs no timezone reconstruction.
@@ -760,11 +765,11 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		if err != nil {
 			return nil, err
 		}
-		if (session.timeZone || session.locale) && !sameTableDumpBoundExpression(unfolded, bound.Expr) {
-			session.folded = true
-		}
 		if session.captureUnfolded {
 			session.unfolded = unfolded
+			if (session.timeZone || session.locale) && !sameTableDumpBoundExpression(unfolded, bound.Expr) {
+				session.folded = true
+			}
 		}
 		return bound.Expr, nil
 	case "on_update":
@@ -851,6 +856,13 @@ func tableDumpBoundExpressionNeedsNormalization(expr *planpb.Expr) bool {
 func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
 	if a == nil || b == nil {
 		return a == b
+	}
+	// Session candidates often differ only in a folded string. Neither
+	// lineage nor TIME width normalization can change its value.
+	if x, ok := a.GetLit().GetValue().(*planpb.Literal_Sval); ok && x != nil {
+		if y, ok := b.GetLit().GetValue().(*planpb.Literal_Sval); ok && y != nil && x.Sval != y.Sval {
+			return false
+		}
 	}
 	// Preserve the allocation-free protobuf path for canonical trees.
 	if !tableDumpBoundExpressionNeedsNormalization(a) && !tableDumpBoundExpressionNeedsNormalization(b) {
@@ -2179,13 +2191,19 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			var sessions []tableDumpSessionCandidate
 			var probes []*legacyFloatSessionProbe
 			probeKeys := make(map[string]int)
-			for increment := int64(0); increment <= maxIncrement && (!exactRelease || !matched); increment++ {
+			// A regular verification needs one complete match per expression
+			// and one reason to capture bindings for the whole table. Release
+			// recovery and POWER detection also need independent era evidence.
+			complete := func() bool {
+				return matched && (exactRelease || sensitive && recovery == nil && matchedReleasedPower == nil)
+			}
+			for increment := int64(0); increment <= maxIncrement && !complete(); increment++ {
 				if err := ctx.GetContext().Err(); err != nil {
 					stmt.Free()
 					return false, err
 				}
 				needsIncompleteEra := true
-				for modeIndex := 0; modeIndex < len(modes) && (!exactRelease || !matched); modeIndex++ {
+				for modeIndex := 0; modeIndex < len(modes) && !complete(); modeIndex++ {
 					mode := modes[modeIndex]
 					if item.kind == "default" && mode&tableDumpBindingPreIncompleteTemporal != 0 && !needsIncompleteEra {
 						continue
@@ -2336,7 +2354,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						sensitive = true
 					} else if first == nil {
 						first = candidate
-					} else if !sameTableDumpBoundExpression(first, candidate) {
+					} else if (!sensitive || recovery != nil) && !sameTableDumpBoundExpression(first, candidate) {
 						if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 && recovery != nil && enumSetLabelDisplay {
 							// A SQL-only v1 manifest predates the label change, and
 							// the shipping writer never emits an ambiguous SQL-only
@@ -2421,10 +2439,13 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 							sameTableDumpBoundType(candidate.Typ, want.Typ)
 						if typeCanMatch && (folded || stored || dependency.folded || err != nil && (dependency.timeZone || dependency.locale)) {
 							sensitive = true
+							if matched {
+								continue
+							}
 							flags := tableDumpDefaultSession{timeZone: dependency.timeZone, locale: dependency.locale, folded: dependency.folded}
 							search := tableDumpSessionCandidate{increment, mode, flags, folded, stored}
 							sessions = append(sessions, search)
-							if !matched && dependency.floatFormatting {
+							if dependency.floatFormatting {
 								if err := addLegacyFloatSessionProbe(ctx, want, candidate, dependency.unfolded, search, &probes, probeKeys, budget); err != nil {
 									stmt.Free()
 									return false, err

@@ -624,7 +624,8 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	if dependent {
 		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
 	} else {
-		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded)
+		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
+			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
 	}
 	if mergeClause {
 		dependent = true
@@ -663,7 +664,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if mergeClause {
 			statementOwner = ctx.queryBlockOwner
 		}
+		var domain *localCTEDomain
+		if !mergeClause && !rootZeroDependent {
+			domain = builder.rankingDomain(nodeID, subquery, ctx)
+		}
 		bound, err := builder.bindDependentSubquery(subquery, statementOwner)
+		if err == nil && domain != nil {
+			return domain.rankDistinct(bound)
+		}
 		if err == nil && rootZeroDependent {
 			if bound.GetDependent() == nil {
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "missing root-zero dependent program")
@@ -1239,61 +1247,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
 		return nodeID, markExpr, nil
 
-	case plan.SubqueryRef_IN:
-		outerPred, err := builder.generateRowComparison("=", subquery.Child, subCtx, false, false)
+	case plan.SubqueryRef_IN, plan.SubqueryRef_NOT_IN, plan.SubqueryRef_ANY, plan.SubqueryRef_ALL:
+		outerPred, err := builder.quantifiedMarkComparison(subquery, subCtx, subquery.Child)
 		if err != nil {
 			return 0, nil, err
 		}
-
+		negate := subquery.Typ == plan.SubqueryRef_NOT_IN || subquery.Typ == plan.SubqueryRef_ALL
 		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, false, ctx)
-		if err != nil {
-			return 0, nil, err
-		}
-		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
-		return nodeID, markExpr, nil
-
-	case plan.SubqueryRef_NOT_IN:
-		outerPred, err := builder.generateRowComparison("=", subquery.Child, subCtx, false, false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, true, ctx)
-		if err != nil {
-			return 0, nil, err
-		}
-		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
-		return nodeID, markExpr, nil
-
-	case plan.SubqueryRef_ANY:
-		outerPred, err := builder.generateRowComparison(subquery.Op, subquery.Child, subCtx, false, false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, false, ctx)
-		if err != nil {
-			return 0, nil, err
-		}
-		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
-		return nodeID, markExpr, nil
-
-	case plan.SubqueryRef_ALL:
-		outerPred, err := builder.generateRowComparison(subquery.Op, subquery.Child, subCtx, false, false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		outerPred, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{outerPred})
-		if err != nil {
-			return 0, nil, err
-		}
-
-		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, true, ctx)
+		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, negate, ctx)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1937,6 +1898,18 @@ func getProjectExpr(idx int, ctx *BindContext, strip bool) *plan.Expr {
 			},
 		}
 	}
+}
+
+func (builder *QueryBuilder) quantifiedMarkComparison(sub *plan.SubqueryRef, ctx *BindContext, left *plan.Expr) (*plan.Expr, error) {
+	op := sub.Op
+	if sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_NOT_IN {
+		op = "="
+	}
+	pred, err := builder.generateRowComparison(op, left, ctx, false, false)
+	if err != nil || sub.Typ != plan.SubqueryRef_ALL {
+		return pred, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{pred})
 }
 
 func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, ctx *BindContext, strip, guardVolatile bool) (*plan.Expr, error) {
@@ -4654,29 +4627,13 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		}
 
 	case plan.Node_WINDOW:
-		// A mixed equality cannot define an inner partition for an outer
-		// correlation value. Skipping key extraction would still move its
-		// predicate above a global window, so reject before that pull-up.
-		for _, pred := range preds {
-			if err := plan.VisitExprTree(pred, func(expr *plan.Expr) error {
-				f := expr.GetF()
-				if f != nil && f.Func != nil && (f.Func.ObjName == "=" || f.Func.ObjName == "<=>") &&
-					isJSONNumericComparisonArgs(f.Args) && exprHasColRef(expr) {
-					return moerr.NewNYI(builder.GetContext(), "correlated window with mixed JSON/numeric predicates")
-				}
-				return nil
-			}); err != nil {
-				return 0, nil, err
-			}
-		}
 		// A window is evaluated independently for every correlated input
 		// row. The partition operator, as well as the window specification,
 		// must receive the identity key so the physical input is grouped.
 		for _, pred := range preds {
 			innerKey, ok := correlatedWindowIdentityKey(pred)
 			if !ok {
-				// Other correlated predicates retain the existing pull-up path.
-				continue
+				return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated filter cannot cross window")
 			}
 			for _, spec := range node.WinSpecList {
 				if w := spec.GetW(); w != nil {
@@ -5085,7 +5042,7 @@ func collectCorrelatedPaginationPartitionKeys(expr *plan.Expr, keys *[]*plan.Exp
 			if exprHasColRef(outerExpr) || !allCorrColsAtDepthOne(outerExpr) {
 				return false
 			}
-			if exprHasColRef(innerExpr) {
+			if keys != nil && exprHasColRef(innerExpr) {
 				*keys = append(*keys, DeepCopyExpr(innerExpr))
 			}
 			return true

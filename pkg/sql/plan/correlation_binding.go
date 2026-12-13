@@ -374,8 +374,9 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 	// WalkQueryNodes walks the global directory; this selection is restricted
 	// to the candidate relation and its source dependencies.
 	type candidate struct {
-		id       int32
-		setInput bool
+		id          int32
+		setInput    bool
+		windowInput bool
 	}
 	pending := []candidate{{id: root}}
 	seen := make(map[candidate]bool)
@@ -393,6 +394,17 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 		n := q.Nodes[id]
 		if builder.dependentRelations[id] {
 			return true
+		}
+		// Pulling a predicate above a window is safe only when the inner
+		// equality key can partition both the window and its physical input.
+		if current.windowInput {
+			for _, pred := range n.FilterList {
+				if hasCorrCol(pred) {
+					if _, ok := correlatedWindowIdentityKey(pred); !ok {
+						return true
+					}
+				}
+			}
 		}
 		// Legacy pull-up only extracts filter predicates. Correlated ON
 		// predicates on JOIN and APPLY must stay at the row matching boundary.
@@ -422,14 +434,15 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 			return true
 		}
 		setInput := current.setInput || isSetOperation(n.NodeType)
+		windowInput := current.windowInput || n.NodeType == plan.Node_WINDOW
 		for _, child := range n.Children {
-			pending = append(pending, candidate{id: child, setInput: setInput})
+			pending = append(pending, candidate{id: child, setInput: setInput, windowInput: windowInput})
 		}
 		for _, step := range n.SourceStep {
 			if step < 0 || int(step) >= len(q.Steps) {
 				return true
 			}
-			pending = append(pending, candidate{id: q.Steps[step], setInput: setInput})
+			pending = append(pending, candidate{id: q.Steps[step], setInput: setInput, windowInput: windowInput})
 		}
 	}
 	return false

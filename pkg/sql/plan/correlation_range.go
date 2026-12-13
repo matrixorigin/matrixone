@@ -17,8 +17,305 @@ package plan
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
+
+// The scalar rewrite must be able to restore every missing group.
+func canRestoreAggregateResults(aggregates []*plan.Expr) bool {
+	for _, agg := range aggregates {
+		fn := agg.GetF()
+		if fn == nil || fn.Func == nil ||
+			aggexec.GetEmptyResultKind(fn.Func.Obj&function.DistinctMask) == aggexec.EmptyResultUnsupported {
+			return false
+		}
+	}
+	return true
+}
+
+// Pull-up can evaluate a whole group before the outer row asks for it.
+// Check the expressions feeding and consuming the aggregate as well as the
+// operation itself. A total MIN, for example, does not make ABS(MIN(x)) total.
+func (builder *QueryBuilder) aggregateEvaluationIsTotal(n *plan.Node) bool {
+	if len(n.WinSpecList) != 0 {
+		return false
+	}
+	valueTotal := func(expr *plan.Expr) bool {
+		return builder.existentialValueIsTotal(expr, nil) || localCTEWidenedAbsIsTotal(expr)
+	}
+	for _, list := range [][]*plan.Expr{n.ProjectList, n.GroupBy} {
+		for _, expr := range list {
+			if !valueTotal(expr) {
+				return false
+			}
+		}
+	}
+	for _, list := range [][]*plan.Expr{n.FilterList, n.OnList} {
+		for _, expr := range list {
+			if !builder.aggregatePredicateIsTotal(correlationProofExpr(expr)) {
+				return false
+			}
+		}
+	}
+	for _, order := range n.OrderBy {
+		if !valueTotal(order.Expr) {
+			return false
+		}
+	}
+	for _, agg := range n.AggList {
+		fn := agg.GetF()
+		if fn == nil || fn.Func == nil ||
+			(!aggregateOperationIsTotal(fn.Func.Obj&function.DistinctMask, fn.Args) && !builder.groupedMeasureTotalSum(agg)) {
+			return false
+		}
+		for _, arg := range fn.Args {
+			if !valueTotal(arg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (builder *QueryBuilder) aggregatePredicateIsTotal(expr *plan.Expr) bool {
+	// Null-safe equality has the same non-NULL operand domain as equality.
+	if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "<=>" {
+		return len(fn.Args) == 2 && fn.Args[0].Typ.Id == fn.Args[1].Typ.Id &&
+			isTruncationSafeComparison(function.EQUAL, fn.Args)
+	}
+	return builder.existentialPredicateIsTotal(expr, nil) || localCTEGuardedPredicateSafe(expr)
+}
+
+// prepareCorrelatedAggregate returns true when the original relation must
+// run in its invocation. Otherwise pull-up is safe, possibly after grouping
+// the matching input by outer row identity.
+func (builder *QueryBuilder) prepareCorrelatedAggregate(outerID int32, sub *plan.SubqueryRef, ctx *BindContext, guarded bool) bool {
+	inner := builder.ctxByNode[sub.NodeId]
+	scalar := sub.Typ == plan.SubqueryRef_SCALAR
+	if inner == nil || (scalar && !inner.scalarizedQuantifier) || (!scalar && sub.Child == nil) {
+		return false
+	}
+
+	// Follow only the child edges used by pullupCorrelatedPredicates. A
+	// predicate above an independent aggregate does not cross that aggregate.
+	var crossed *plan.Node
+	var split, hasAggregate, correlatedAbove bool
+	total := true
+	var visit func(int32, *plan.Node, bool) bool
+	visit = func(id int32, agg *plan.Node, paginated bool) bool {
+		n := builder.qry.Nodes[id]
+		paginated = paginated || n.Limit != nil || n.Offset != nil
+		input := agg != nil
+		if n.NodeType == plan.Node_AGG {
+			agg = n
+			hasAggregate = true
+		}
+		if n.NodeType == plan.Node_FILTER {
+			for _, pred := range n.FilterList {
+				if !hasCorrCol(pred) {
+					continue
+				}
+				if agg == nil {
+					correlatedAbove = true
+					continue
+				}
+				if crossed != nil && crossed != agg {
+					return true
+				}
+				crossed = agg
+				if !collectCorrelatedPaginationPartitionKeys(pred, nil) &&
+					(paginated || !predicateUsesGroupKeys(pred, agg.GroupBy)) {
+					split = true
+				}
+			}
+		}
+		for _, child := range n.Children {
+			if visit(child, agg, paginated) {
+				return true
+			}
+		}
+		if (crossed == nil && !correlatedAbove) || !hasAggregate {
+			return false
+		}
+		// Only the scalar result is restored after the join. Extra
+		// projections such as ORDER BY keys still run inside.
+		if scalar && id == sub.NodeId && n.NodeType == plan.Node_PROJECT && len(n.ProjectList) == 1 {
+			return false
+		}
+		// Filters below the aggregate can be pushed below a domain join.
+		// Restricting group keys cannot protect a throwing input filter.
+		if input {
+			// A second aggregate is independent only if no predicate
+			// was pulled through it on the way to the enclosing group.
+			return n == crossed || !builder.aggregateEvaluationIsTotal(n)
+		}
+		total = total && builder.aggregateEvaluationIsTotal(n)
+		return false
+	}
+	if visit(sub.NodeId, nil, false) {
+		return true
+	}
+	if !hasAggregate || (crossed == nil && !correlatedAbove) {
+		return false
+	}
+	// MARK evaluates the bound comparison, including implicit casts.
+	if !scalar && total {
+		comparison, err := builder.quantifiedMarkComparison(sub, inner, DeepCopyExpr(sub.Child))
+		total = err == nil && builder.aggregatePredicateIsTotal(comparison)
+	}
+	if crossed == nil {
+		return !total
+	}
+	if IsSortRollupOption(crossed.ExtraOptions) || hasInactiveGroupingColumn(crossed.GroupingFlag) ||
+		builder.planSubtreeContainsVolatile(sub.NodeId) {
+		return true
+	}
+
+	// Adding keys to an implicit group loses its empty-input row. Missing
+	// groups are valid only if HAVING already rejects that row.
+	ownsGroup := len(crossed.BindingTags) == 2 && crossed.BindingTags[1] == inner.aggregateTag
+	if !scalar && len(crossed.GroupBy) == 0 {
+		if !inner.hasHaving || !ownsGroup {
+			return true
+		}
+		empty := builder.aggregateSpineOriginalEmpty(sub.NodeId, inner)
+		if empty == nil || empty.mayBePresent || empty.unknownFilter {
+			return true
+		}
+	}
+	if total && (scalar || !split) {
+		return false
+	}
+
+	// Group only actual matches when a range splits groups or evaluating
+	// an unmatched group could throw. Reuse the local CTE input so only
+	// the identity equality crosses GROUP BY.
+	if guarded || correlatedAbove || !ownsGroup || builder.qry.StmtType != plan.Query_SELECT ||
+		len(crossed.Children) != 1 || len(builder.localCTERoots) != 0 {
+		return true
+	}
+	input := crossed.Children[0]
+	domain := builder.newLocalCTEDomain(outerID, ctx, sub.Typ, guarded)
+	domain.collect(input)
+	if domain.admit() != nil {
+		return true
+	}
+	if !split && domain.restrictAggregateKeys(input) {
+		return false
+	}
+	crossed.Children[0] = domain.lower(input)
+	return false
+}
+
+// An equality partition can be aggregated once for all matching outer rows.
+// Filter it by the outer domain without multiplying rows by the number of
+// occurrences. Normal pull-up still owns the original correlation predicate.
+func (d *localCTEDomain) restrictAggregateKeys(input int32) bool {
+	b := d.builder
+	n := b.qry.Nodes[input]
+	if n.NodeType != plan.Node_FILTER || len(n.Children) != 1 ||
+		b.qry.Nodes[n.Children[0]].NodeType != plan.Node_TABLE_SCAN {
+		return false
+	}
+	var on []*plan.Expr
+	for _, pred := range n.FilterList {
+		if hasCorrCol(pred) {
+			if !collectCorrelatedPaginationPartitionKeys(pred, nil) {
+				return false
+			}
+			on = append(on, DeepCopyExpr(pred))
+		}
+	}
+	if len(on) == 0 {
+		return false
+	}
+	domain, values := d.cloneDomain()
+	semi := &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
+		Children: []int32{n.Children[0], domain}, OnList: on, SpillMem: b.joinSpillMem}
+	d.replace(semi, values)
+	n.Children[0] = b.appendNode(semi, b.ctxByNode[input])
+	return true
+}
+
+// A filter on original group keys can only keep or remove whole groups.
+func predicateUsesGroupKeys(pred *plan.Expr, keys []*plan.Expr) bool {
+	covered := true
+	_ = plan.VisitExprTree(pred, func(e *plan.Expr) error {
+		if col := e.GetCol(); col != nil {
+			for _, key := range keys {
+				if k := key.GetCol(); k != nil && col.RelPos == k.RelPos && col.ColPos == k.ColPos {
+					return nil
+				}
+			}
+			covered = false
+		}
+		return nil
+	})
+	return covered
+}
+
+// rangeGroupPositions drops undemanded payload columns only for synthetic
+// reaggregation. Each outer occurrence has a native row identity, so removing
+// the payload cannot merge duplicates. Compute positions before the join adds
+// demand for its own predicate columns.
+func (builder *QueryBuilder) rangeGroupPositions(n *plan.Node, refs map[[2]int32]int) ([]int32, int32) {
+	size := int32(len(n.GroupBy))
+	aliases, synthetic := builder.scalarReaggAliases[n.NodeId]
+	if !synthetic || len(n.GroupingFlag) != 0 || len(n.PhysicalEqualityKeyList) != 0 {
+		return nil, size
+	}
+	marker := builder.findPreservedOuterRowIDColRef(n.NodeId)
+	if marker == nil || marker.GetCol().RelPos != n.BindingTags[0] {
+		return nil, size
+	}
+	positions := make([]int32, size)
+	positions[marker.GetCol().ColPos] = 1
+	for _, alias := range aliases {
+		if alias.groupPos < 0 || alias.groupPos >= size {
+			return nil, size
+		}
+		if refs[alias.ref] > 0 {
+			positions[alias.groupPos] = 1
+		}
+	}
+	// The distribution pass has already picked its key. Keep the same
+	// column and translate its ordinal, just like the physical hash keys.
+	for _, pos := range n.GroupByHashKey {
+		if pos < 0 || pos >= size {
+			return nil, size
+		}
+		positions[pos] = 1
+	}
+	hash := n.GetStats().GetHashmapStats()
+	if hash.GetShuffle() {
+		if hash.ShuffleColIdx < 0 || hash.ShuffleColIdx >= size {
+			return nil, size
+		}
+		positions[hash.ShuffleColIdx] = 1
+	}
+	var next int32
+	for i, g := range n.GroupBy {
+		if positions[i] == 0 && refs[[2]int32{n.BindingTags[0], int32(i)}] == 0 && g.GetCol() != nil {
+			positions[i] = -1
+			continue
+		}
+		positions[i] = next
+		next++
+	}
+	if next == size {
+		return nil, size
+	}
+	if int32(len(n.GroupByHashKey)) == next {
+		n.GroupByHashKey = nil // All remaining columns are keys.
+	}
+	for i, pos := range n.GroupByHashKey {
+		n.GroupByHashKey[i] = positions[pos]
+	}
+	if hash.GetShuffle() {
+		hash.ShuffleColIdx = positions[hash.ShuffleColIdx]
+	}
+	return positions, next
+}
 
 // For one-level candidates not claimed by the existing deep/dependent routing,
 // select complete relation execution before pull-up can split aggregate groups
