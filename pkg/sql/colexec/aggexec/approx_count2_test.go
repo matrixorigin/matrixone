@@ -44,7 +44,7 @@ func TestAccountedHllLazilyActivatesNonNullGroups(t *testing.T) {
 	require.Equal(t, baseline, account.Snapshot().Used)
 	require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{nulls}))
 	for _, state := range exec.state {
-		for _, mob := range state.mobs {
+		for _, mob := range state.objects {
 			require.Nil(t, mob)
 		}
 	}

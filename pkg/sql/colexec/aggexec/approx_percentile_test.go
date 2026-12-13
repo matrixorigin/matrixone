@@ -1044,7 +1044,7 @@ func TestApproxPercentileExec_DirectionChangesAfterNullRows(t *testing.T) {
 	defer vec.Free(mp)
 	require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
 	// NULL rows make no sketch, so the order may still change.
-	require.Nil(t, exec.(*groupAggExec).state[0].mobs[0])
+	require.Nil(t, exec.(*groupAggExec).state[0].objects[0])
 	require.NoError(t, exec.Configure(EncodeApproxPercentileConfig([]byte("0.5"), true)))
 }
 
@@ -1703,7 +1703,7 @@ func TestApproxPercentileExec_BoundedSketchPartialMerge10K(t *testing.T) {
 		require.NoError(t, execs[0].BatchMerge(execs[part], 0, []uint64{1}))
 	}
 	impl := execs[0].(*groupAggExec)
-	sketch := impl.state[0].mobs[0].(*quantileSketch[int64])
+	sketch := impl.state[0].objects[0].(*quantileSketch[int64])
 	require.Equal(t, uint64(len(exact)), sketch.count)
 	require.Less(t, sketch.retained(), 1_000, "retained state must stay bounded well below input rows")
 

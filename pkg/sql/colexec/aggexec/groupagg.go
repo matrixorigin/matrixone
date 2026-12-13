@@ -186,10 +186,9 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		saveArg:    distinct,
 	}
 	if object != nil && !distinct {
-		exec.aggInfo.makeMarshalerUnmarshaler = func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error) {
+		exec.aggInfo.makeObject = func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
 			return object.New(mp, allocation)
 		}
-		exec.aggInfo.boundedOpaqueState = true
 	}
 	if !distinct {
 		// A DISTINCT executor keeps arguments, not state columns.
@@ -925,7 +924,7 @@ func (exec *groupAggExec) preflightObjectMerge(next AggFuncExec, offset int, gro
 	}
 	return exec.makeObjects(groups, func(i int) bool {
 		x, y := other.getXY(uint64(offset + i))
-		return other.state[x].mobs[y] != nil
+		return other.state[x].objects[y] != nil
 	}, func() error {
 		if exec.object.ReserveMerge == nil {
 			return nil
@@ -960,11 +959,11 @@ func (exec *groupAggExec) makeObjects(groups []uint64, reaches func(i int) bool,
 		if err != nil {
 			return err
 		}
-		if int(y) >= len(state.mobs) {
+		if int(y) >= len(state.objects) {
 			return mpool.ErrAllocationAccountInvariant
 		}
 		key := objectKey(x, y)
-		if _, ok := exec.pendingObjects[key]; ok || state.mobs[y] != nil || !reaches(i) {
+		if _, ok := exec.pendingObjects[key]; ok || state.objects[y] != nil || !reaches(i) {
 			continue
 		}
 		obj, err := exec.object.New(exec.mp, exec.allocation)

@@ -131,11 +131,6 @@ type AggObject interface {
 	// Size is the number of bytes the object retains.
 	Size() int64
 	Free()
-
-	// MarshalBinary and UnmarshalBinary are the executor's older object
-	// codec, which objects not yet made AggObjects still use.
-	MarshalBinary() ([]byte, error)
-	UnmarshalBinary([]byte) error
 }
 
 // AggRuntime is what an executor of a definition holds outside its groups:
@@ -264,19 +259,19 @@ func (s *States) Pos(group uint64) (chunk int, row int) {
 // preflight made.
 func (s *States) Object(chunk, row int) (AggObject, error) {
 	st := &s.ae.state[chunk]
-	if obj := st.mobs[row]; obj != nil {
+	if obj := st.objects[row]; obj != nil {
 		return obj.(AggObject), nil
 	}
 	if obj, ok := s.ae.pendingObjects[objectKey(chunk, uint16(row))]; ok {
 		delete(s.ae.pendingObjects, objectKey(chunk, uint16(row)))
-		st.mobs[row] = obj
+		st.objects[row] = obj
 		return obj, nil
 	}
-	obj, err := s.ae.makeMarshalerUnmarshaler(s.ae.mp, s.ae.allocation)
+	obj, err := s.ae.makeObject(s.ae.mp, s.ae.allocation)
 	if err != nil {
 		return nil, err
 	}
-	st.mobs[row] = obj
+	st.objects[row] = obj
 	return obj.(AggObject), nil
 }
 
@@ -288,10 +283,10 @@ func (s *States) ReservedObject(group uint64) (AggObject, error) {
 	if err != nil {
 		return nil, err
 	}
-	if state == nil || int(y) >= len(state.mobs) {
+	if state == nil || int(y) >= len(state.objects) {
 		return nil, mpool.ErrAllocationAccountInvariant
 	}
-	if obj := state.mobs[y]; obj != nil {
+	if obj := state.objects[y]; obj != nil {
 		return obj.(AggObject), nil
 	}
 	if obj, ok := s.ae.pendingObjects[objectKey(x, y)]; ok {
@@ -303,7 +298,7 @@ func (s *States) ReservedObject(group uint64) (AggObject, error) {
 // PeekObject returns the object of row of chunk, or nil when the group has
 // none.
 func (s *States) PeekObject(chunk, row int) AggObject {
-	if obj := s.ae.state[chunk].mobs[row]; obj != nil {
+	if obj := s.ae.state[chunk].objects[row]; obj != nil {
 		return obj.(AggObject)
 	}
 	return nil

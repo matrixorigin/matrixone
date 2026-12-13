@@ -53,37 +53,13 @@ const (
 var _ [0]struct{} = [AggBatchSize & aggBatchSizeMask]struct{}{}       // mask == size-1
 var _ [1]struct{} = [1 << aggBatchSizeShift / AggBatchSize]struct{}{} // shift matches size
 
-type MarshalerUnmarshaler interface {
-	MarshalBinary() ([]byte, error)
-	UnmarshalBinary([]byte) error
-	UnmarshalFromReader(io.Reader) error
-}
-
-// boundedMarshalerUnmarshaler is an opaque aggregate state whose encoded
-// representation can be written without first materializing a second copy.
-// Implementations admitted by aggInfo.boundedOpaqueState must also own every
-// data-scaled allocation through the aggregate allocation account.
-type boundedMarshalerUnmarshaler interface {
-	MarshalerUnmarshaler
-	MarshaledSize() int
-	MarshalTo(io.Writer) error
-}
-
-type freeableMarshalerUnmarshaler interface {
-	Free()
-}
-
-func writeBoundedOpaqueState(
-	state MarshalerUnmarshaler,
+// writeObject writes the size of an object's encoding, then the encoding.
+func writeObject(
+	state AggObject,
 	writer io.Writer,
 	aggregateID int64,
 ) error {
-	stream, ok := state.(boundedMarshalerUnmarshaler)
-	if !ok {
-		return moerr.NewInternalErrorNoCtxf(
-			"aggregate %d opaque state is not streamable", aggregateID)
-	}
-	size := stream.MarshaledSize()
+	size := state.MarshaledSize()
 	if size < 0 || uint64(size) > math.MaxInt32 {
 		return moerr.NewInvalidInputNoCtxf(
 			"aggregate %d opaque state size %d is invalid", aggregateID, size)
@@ -91,7 +67,7 @@ func writeBoundedOpaqueState(
 	if err := types.WriteInt32(writer, int32(size)); err != nil {
 		return err
 	}
-	return stream.MarshalTo(writer)
+	return state.MarshalTo(writer)
 }
 
 type aggInfo struct {
@@ -102,11 +78,10 @@ type aggInfo struct {
 	stateTypes []types.Type
 	// narrowState makes new chunks store their first state vector as int64
 	// (narrowStateType) instead of stateTypes[0]; see narrow_state.go.
-	narrowState        bool
-	emptyNull          bool
-	saveArg            bool
-	opaqueArg          bool
-	boundedOpaqueState bool
+	narrowState bool
+	emptyNull   bool
+	saveArg     bool
+	opaqueArg   bool
 	// preserveDistinctInputOrder stores the first-seen ordinal in each DISTINCT
 	// saved-argument node. When distinctInputOrderSourceRow is set, the source
 	// row is kept alongside that ordinal and is carried by a negotiated opaque
@@ -125,11 +100,9 @@ type aggInfo struct {
 	// value (currently discrete percentile) need this because saveArg otherwise
 	// retains only raw bytes and loses the selected value's runtime semantics.
 	preserveStringMetadata bool
-	// stableEmptyOpaqueState preserves an aggregate's historical partial-result
-	// representation when its resident implementation can now omit empty state.
-	// Private spill records deliberately keep the compact zero-size marker.
-	stableEmptyOpaqueState   func(io.Writer) error
-	makeMarshalerUnmarshaler func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error)
+	// makeObject makes the object of a group of an Object state column
+	// (AggregateDef); nil when the aggregate has none.
+	makeObject func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error)
 }
 
 func (a *aggInfo) String() string {
@@ -191,10 +164,9 @@ type aggState struct {
 	distinctIndex         distinctFixedIndex
 	// vecs are for agg state.
 	vecs []*vector.Vector
-	// MarshalerUnmarshaler, for state entries.
-	// Note that using this, means we pretty much give up memory management
-	// for the state entries.
-	mobs []MarshalerUnmarshaler
+	// objects are the groups' objects of an Object state column
+	// (AggregateDef); nil for a group without one.
+	objects []AggObject
 
 	// argbuf is buffer to the arena for skiplist
 	argCnt []uint32
@@ -277,8 +249,8 @@ func (ag *aggState) initWithAllocation(
 				ag.vecs[i].SetAllNulls(int(c))
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
-			ag.mobs = make([]MarshalerUnmarshaler, int(c))
+		if info.makeObject != nil {
+			ag.objects = make([]AggObject, int(c))
 		}
 	} else {
 		if ag.argCnt, err = allocation.makeArgumentCounts(mp, int(c)); err != nil {
@@ -868,26 +840,16 @@ func (ag *aggState) writeStateToBuf(mp *mpool.MPool, info *aggInfo, flags []uint
 			}
 		}
 
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for i := range flags {
 				if flags[i] != 0 {
-					if ag.mobs[i] == nil {
-						if err := writeStableEmptyOpaqueState(info, writer); err != nil {
+					if ag.objects[i] == nil {
+						// A group without an object: a zero-size encoding.
+						if err := types.WriteInt32(writer, 0); err != nil {
 							return err
 						}
-					} else if info.boundedOpaqueState {
-						if err := writeBoundedOpaqueState(
-							ag.mobs[i], writer, info.aggId); err != nil {
-							return err
-						}
-					} else {
-						if bs, err := ag.mobs[i].MarshalBinary(); err != nil {
-							return err
-						} else {
-							if err := types.WriteSizeBytes(bs, writer); err != nil {
-								return err
-							}
-						}
+					} else if err := writeObject(ag.objects[i], writer, info.aggId); err != nil {
+						return err
 					}
 				}
 			}
@@ -933,26 +895,22 @@ func (ag *aggState) writeSpillStateRows(
 	if cnt == 0 {
 		return 0, nil
 	}
-	if info.makeMarshalerUnmarshaler != nil && !info.boundedOpaqueState {
-		return 0, moerr.NewNotSupportedNoCtxf(
-			"aggregate %d has opaque spill state", info.aggId)
-	}
 	if !info.saveArg {
 		for _, vec := range ag.vecs {
 			if err := vec.MarshalSelectedRowsTo(writer, rows); err != nil {
 				return 0, err
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for _, row := range rows {
-				if ag.mobs[row] == nil {
+				if ag.objects[row] == nil {
 					if err := types.WriteInt32(writer, 0); err != nil {
 						return 0, err
 					}
 					continue
 				}
-				if err := writeBoundedOpaqueState(
-					ag.mobs[row], writer, info.aggId); err != nil {
+				if err := writeObject(
+					ag.objects[row], writer, info.aggId); err != nil {
 					return 0, err
 				}
 			}
@@ -984,10 +942,6 @@ func (ag *aggState) readSpillState(
 		return 0, moerr.NewInvalidInputNoCtxf(
 			"invalid aggregate spill count %d", cnt)
 	}
-	if info.makeMarshalerUnmarshaler != nil && !info.boundedOpaqueState {
-		return 0, moerr.NewNotSupportedNoCtxf(
-			"aggregate %d has opaque spill state", info.aggId)
-	}
 	if cnt == 0 {
 		ag.free(mp)
 		return 0, nil
@@ -1003,11 +957,11 @@ func (ag *aggState) readSpillState(
 		if err := ag.initWithAllocation(mp, 0, cnt, info, false, allocation); err != nil {
 			return 0, err
 		}
-	} else if info.makeMarshalerUnmarshaler != nil {
+	} else if info.makeObject != nil {
 		// Spill records reuse the vector backing when the incoming record fits.
 		// Opaque states are independent account-backed allocations, so release
 		// every state from the previous record before replacing or omitting it.
-		ag.freeOpaqueStates()
+		ag.freeObjects()
 	}
 	if !info.saveArg {
 		for _, vec := range ag.vecs {
@@ -1015,7 +969,7 @@ func (ag *aggState) readSpillState(
 				return 0, err
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for row := range cnt {
 				sz, err := types.ReadInt32(reader)
 				if err != nil {
@@ -1028,11 +982,11 @@ func (ag *aggState) readSpillState(
 				if sz == 0 {
 					continue
 				}
-				if ag.mobs[row], err = info.makeMarshalerUnmarshaler(mp, allocation); err != nil {
+				if ag.objects[row], err = info.makeObject(mp, allocation); err != nil {
 					return 0, err
 				}
 				limited := &io.LimitedReader{R: reader, N: int64(sz)}
-				if err := ag.mobs[row].UnmarshalFromReader(limited); err != nil {
+				if err := ag.objects[row].UnmarshalFromReader(limited); err != nil {
 					return 0, err
 				}
 				if limited.N != 0 {
@@ -1070,8 +1024,8 @@ func (ag *aggState) writeAllStatesToBuf(
 				return err
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
-			for _, entry := range ag.mobs[:ag.length] {
+		if info.makeObject != nil {
+			for _, entry := range ag.objects[:ag.length] {
 				/*
 					for gap between groups like:
 					group 0 , group 1(gap), group 2.
@@ -1080,22 +1034,11 @@ func (ag *aggState) writeAllStatesToBuf(
 					group 1 does not have data. there is no marshal for group 1.
 				*/
 				if entry == nil {
-					if err := writeStableEmptyOpaqueState(info, writer); err != nil {
+					if err := types.WriteInt32(writer, 0); err != nil {
 						return err
 					}
-				} else if info.boundedOpaqueState {
-					if err := writeBoundedOpaqueState(
-						entry, writer, info.aggId); err != nil {
-						return err
-					}
-				} else {
-					if bs, err := entry.MarshalBinary(); err != nil {
-						return err
-					} else {
-						if err := types.WriteSizeBytes(bs, writer); err != nil {
-							return err
-						}
-					}
+				} else if err := writeObject(entry, writer, info.aggId); err != nil {
+					return err
 				}
 			}
 		}
@@ -1141,13 +1084,6 @@ func marshalStateRows(vec *vector.Vector, writer io.Writer) error {
 	return rows.MarshalBinaryTo(writer)
 }
 
-func writeStableEmptyOpaqueState(info *aggInfo, writer io.Writer) error {
-	if info != nil && info.stableEmptyOpaqueState != nil {
-		return info.stableEmptyOpaqueState(writer)
-	}
-	return types.WriteSizeBytes(nil, writer)
-}
-
 func (ag *aggState) readState(
 	mp *mpool.MPool,
 	reader io.Reader,
@@ -1167,7 +1103,7 @@ func (ag *aggState) readStateWithAllocation(
 		return 0, err
 	}
 	if cnt == 0 {
-		if !info.saveArg && info.makeMarshalerUnmarshaler == nil {
+		if !info.saveArg && info.makeObject == nil {
 			ag.length = 0
 			for _, vec := range ag.vecs {
 				if vec != nil {
@@ -1185,7 +1121,7 @@ func (ag *aggState) readStateWithAllocation(
 	if cnt < 0 || cnt > AggBatchSize {
 		return 0, moerr.NewInternalErrorNoCtxf("invalid count: %d", cnt)
 	}
-	reuseVectors := !info.saveArg && info.makeMarshalerUnmarshaler == nil &&
+	reuseVectors := !info.saveArg && info.makeObject == nil &&
 		len(ag.vecs) == len(info.stateTypes) && ag.capacity >= cnt &&
 		ag.storesStateTypes(info)
 	if reuseVectors {
@@ -1213,7 +1149,7 @@ func (ag *aggState) readStateWithAllocation(
 					vec.Length(), cnt)
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for i := range cnt {
 				sz, err := types.ReadInt32(reader)
 				if err != nil {
@@ -1225,11 +1161,11 @@ func (ag *aggState) readStateWithAllocation(
 				}
 				if sz > 0 {
 					//only need marshal for size > 0.
-					if ag.mobs[i], err = info.makeMarshalerUnmarshaler(mp, allocation); err != nil {
+					if ag.objects[i], err = info.makeObject(mp, allocation); err != nil {
 						return 0, err
 					}
 					lr := &io.LimitedReader{R: reader, N: int64(sz)}
-					if err := ag.mobs[i].UnmarshalFromReader(lr); err != nil {
+					if err := ag.objects[i].UnmarshalFromReader(lr); err != nil {
 						return 0, err
 					}
 					remaining := lr.N
@@ -1281,10 +1217,10 @@ func (ag *aggState) appendFromStateArg(mp *mpool.MPool, otherOffset int32, other
 				return 0, err
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for i := int32(0); i < end-start; i++ {
-				ag.mobs[ag.length+i] = other.mobs[otherOffset+i]
-				other.mobs[otherOffset+i] = nil
+				ag.objects[ag.length+i] = other.objects[otherOffset+i]
+				other.objects[otherOffset+i] = nil
 			}
 		}
 		ag.length += end - start
@@ -2022,25 +1958,23 @@ func (ag *aggState) free(mp *mpool.MPool) {
 		vec.Free(mp)
 	}
 	ag.vecs = nil
-	ag.freeOpaqueStates()
-	ag.mobs = nil
+	ag.freeObjects()
+	ag.objects = nil
 	ag.length = 0
 	ag.capacity = 0
 	ag.allocation = nil
 }
 
-// freeOpaqueStates releases bounded aggregate states before a spill record is
+// freeObjects releases bounded aggregate states before a spill record is
 // replaced in a reusable aggState. Spill decoding reuses the physical vectors,
 // but opaque states own independent account-backed memory and cannot be
 // overwritten without first releasing the old owner.
-func (ag *aggState) freeOpaqueStates() {
-	for _, mob := range ag.mobs {
-		if freeable, ok := mob.(freeableMarshalerUnmarshaler); ok {
-			freeable.Free()
+func (ag *aggState) freeObjects() {
+	for i, obj := range ag.objects {
+		if obj != nil {
+			obj.Free()
+			ag.objects[i] = nil
 		}
-	}
-	for i := range ag.mobs {
-		ag.mobs[i] = nil
 	}
 }
 
@@ -2123,10 +2057,6 @@ func (ae *aggExec) SetAllocationAccount(allocation *AllocationAccount) error {
 	}
 	if len(ae.state) != 0 || len(ae.standby) != 0 {
 		return mpool.ErrAllocationAccountInvariant
-	}
-	if ae.aggInfo.makeMarshalerUnmarshaler != nil && !ae.aggInfo.boundedOpaqueState {
-		return moerr.NewNotSupportedNoCtxf(
-			"aggregate %d has opaque allocation state", ae.aggInfo.aggId)
 	}
 	if ae.mp != nil {
 		// The descriptor caches one view per pool, so every state vector of
@@ -2630,7 +2560,7 @@ func (ae *aggExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) (retEr
 				}
 			}
 		}
-		if !ae.aggInfo.saveArg && ae.aggInfo.makeMarshalerUnmarshaler == nil {
+		if !ae.aggInfo.saveArg && ae.aggInfo.makeObject == nil {
 			ae.state[0].capacity = AggBatchSize
 		}
 		return ae.readTrailerAndMagic(reader, mp)
@@ -2759,7 +2689,7 @@ func (ag *aggState) size() int64 {
 	}
 	// Each slot owns its state: merges move a state out of the source slot or
 	// union into the target's, so no state is counted twice.
-	for _, mob := range ag.mobs {
+	for _, mob := range ag.objects {
 		if sized, ok := mob.(interface{ Size() int64 }); ok {
 			size += sized.Size()
 		}

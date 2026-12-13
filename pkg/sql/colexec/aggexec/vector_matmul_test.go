@@ -279,7 +279,7 @@ func TestVectorMatmulAccountedFill(t *testing.T) {
 		require.NoError(t, exec.BatchFill(0, groups, vecs))
 		vmFree(mp, vecs)
 	}
-	s := exec.(*groupAggExec).state[0].mobs[0].(*vectorMatmulState)
+	s := exec.(*groupAggExec).state[0].objects[0].(*vectorMatmulState)
 	require.LessOrEqual(t, len(s.arena), 8<<10)
 	out := vmFlush(t, mp, exec)
 	require.Len(t, out, 1)

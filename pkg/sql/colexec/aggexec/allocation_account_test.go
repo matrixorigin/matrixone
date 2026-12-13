@@ -790,7 +790,7 @@ func TestAccountedOpaqueSpillStateReplacementReleasesPreviousState(t *testing.T)
 
 			// A smaller populated record must release the tail state as well as
 			// replace the first row. This covers the multiple-to-fewer transition
-			// that otherwise leaves an unreachable opaque object in ag.mobs.
+			// that otherwise leaves an unreachable opaque object in ag.objects.
 			require.NoError(t, codec.UnmarshalSpillFromReader(
 				bytes.NewReader(smaller), mp))
 			oneUsed := account.Snapshot().Used
