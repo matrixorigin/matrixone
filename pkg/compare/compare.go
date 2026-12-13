@@ -214,6 +214,7 @@ func newCompareFor(typ types.Type, desc, nullsLast, sqlOrder bool) Compare {
 		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8:
 		//NOTE: Used by merge_order, merge_top, top agg operators.
 		return &arrayCompare{
+			sqlOrder:    sqlOrder,
 			desc:        desc,
 			nullsLast:   nullsLast,
 			vs:          make([]*vector.Vector, 2),
