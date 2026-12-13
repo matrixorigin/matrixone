@@ -39,11 +39,11 @@ func TestAvgNumericContractMergeOrder(t *testing.T) {
 			require.NoError(t, states[i].Fill(0, i, []*vector.Vector{floatInput}))
 		}
 		if rightAssociated {
-			require.NoError(t, states[1].Merge(states[2], 0, 0))
-			require.NoError(t, states[0].Merge(states[1], 0, 0))
+			require.NoError(t, states[1].BatchMerge(states[2], 0, []uint64{1}))
+			require.NoError(t, states[0].BatchMerge(states[1], 0, []uint64{1}))
 		} else {
-			require.NoError(t, states[0].Merge(states[1], 0, 0))
-			require.NoError(t, states[0].Merge(states[2], 0, 0))
+			require.NoError(t, states[0].BatchMerge(states[1], 0, []uint64{1}))
+			require.NoError(t, states[0].BatchMerge(states[2], 0, []uint64{1}))
 		}
 		result, err := states[0].Flush()
 		require.NoError(t, err)
@@ -76,11 +76,11 @@ func TestAvgNumericContractMergeOrder(t *testing.T) {
 			require.NoError(t, states[i].Fill(0, i, []*vector.Vector{decimalInput}))
 		}
 		if rightAssociated {
-			require.NoError(t, states[1].Merge(states[2], 0, 0))
-			require.NoError(t, states[0].Merge(states[1], 0, 0))
+			require.NoError(t, states[1].BatchMerge(states[2], 0, []uint64{1}))
+			require.NoError(t, states[0].BatchMerge(states[1], 0, []uint64{1}))
 		} else {
-			require.NoError(t, states[0].Merge(states[1], 0, 0))
-			require.NoError(t, states[0].Merge(states[2], 0, 0))
+			require.NoError(t, states[0].BatchMerge(states[1], 0, []uint64{1}))
+			require.NoError(t, states[0].BatchMerge(states[2], 0, []uint64{1}))
 		}
 		result, err := states[0].Flush()
 		require.NoError(t, err)

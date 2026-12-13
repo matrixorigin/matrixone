@@ -16,7 +16,6 @@ package aggexec
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -33,10 +32,8 @@ import (
 // Sliding windows, which take rows back out, and DISTINCT stay with the
 // executors makeAgg builds.
 type sum128Exec[A int32 | int64 | uint64] struct {
-	aggExec
+	*aggExec
 }
-
-func (*sum128Exec[A]) sourcePreservingMerge() {}
 
 // groupSum128 reports whether the group operator's SUM over param runs on
 // sum128Exec.
@@ -54,31 +51,44 @@ func groupSum128(aggID int64, isDistinct bool, param []types.Type) bool {
 	return false
 }
 
-// newGroupSum128Exec returns the sum128Exec for param, which groupSum128
+// groupSum128Def returns the definition for param, which groupSum128
 // accepts.
-func newGroupSum128Exec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
+func groupSum128Def(param types.Type) *AggregateDef {
 	// typeswitch:partial the arguments groupSum128 accepts
 	switch param.Oid {
 	case types.T_int32:
-		return newSum128Exec[int32](mp, aggID, param)
+		return sum128Def[int32](param)
 	case types.T_uint64:
-		return newSum128Exec[uint64](mp, aggID, param)
+		return sum128Def[uint64](param)
 	}
-	return newSum128Exec[int64](mp, aggID, param)
+	return sum128Def[int64](param)
 }
 
-func newSum128Exec[A int32 | int64 | uint64](mp *mpool.MPool, aggID int64, param types.Type) *sum128Exec[A] {
-	var exec sum128Exec[A]
-	exec.mp = mp
+func sum128Def[A int32 | int64 | uint64](param types.Type) *AggregateDef {
 	sumType := SumReturnType([]types.Type{param})
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		argTypes:   []types.Type{param},
-		retType:    sumType,
-		stateTypes: []types.Type{sumType},
-		emptyNull:  true,
+	return &AggregateDef{
+		Name:   "sum128",
+		Args:   []types.Type{param},
+		Result: sumType,
+		State:  []StateColumn{{Type: sumType, Init: InitNull}},
+		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			exec := sum128Exec[A]{s.ae}
+			if len(groups) == 1 {
+				return exec.Fill(int(groups[0])-1, offset, args)
+			}
+			return exec.BatchFill(offset, groups, args)
+		},
+		Combine: func(dst *States, groups []uint64, src *States, srcOffset int) error {
+			exec := sum128Exec[A]{dst.ae}
+			return exec.BatchMerge(src.ae, srcOffset, groups)
+		},
+		Kernels: AggregateKernels{
+			StepGroup: func(s *States, group uint64, offset, n int, args []*vector.Vector) error {
+				exec := sum128Exec[A]{s.ae}
+				return exec.bulkFillRange(int(group), offset, n, args)
+			},
+		},
 	}
-	return &exec
 }
 
 // widen128 returns v as a 128-bit integer.
@@ -108,10 +118,6 @@ func (exec *sum128Exec[A]) Fill(groupIndex int, row int, vectors []*vector.Vecto
 	}
 	exec.add(uint64(groupIndex), widen128(vector.GetFixedAtNoTypeCheck[A](vec, row)))
 	return nil
-}
-
-func (exec *sum128Exec[A]) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return exec.bulkFillRange(groupIndex, 0, vectors[0].Length(), vectors)
 }
 
 // bulkFillRange adds the n rows of vectors[0] from offset to the zero-based
@@ -384,12 +390,12 @@ func (exec *sum128Exec[A]) sumChunks(offset int, groups []uint64, vals []A, null
 			continue
 		}
 		if runGroup != GroupNotMatched {
-			chunk.add(&exec.aggExec, runGroup-1, run)
+			chunk.add(exec.aggExec, runGroup-1, run)
 		}
 		runGroup, run = group, v
 	}
 	if runGroup != GroupNotMatched {
-		chunk.add(&exec.aggExec, runGroup-1, run)
+		chunk.add(exec.aggExec, runGroup-1, run)
 	}
 }
 
@@ -415,12 +421,7 @@ func (c *sum128Chunk) add(exec *aggExec, group uint64, v types.Decimal128) {
 	}
 }
 
-func (exec *sum128Exec[A]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *sum128Exec[A]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*sum128Exec[A])
+func (exec *sum128Exec[A]) BatchMerge(other *aggExec, offset int, groups []uint64) error {
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
@@ -433,19 +434,4 @@ func (exec *sum128Exec[A]) BatchMerge(next AggFuncExec, offset int, groups []uin
 		exec.add(group-1, chunkRows[types.Decimal128](state)[from&aggBatchSizeMask])
 	}
 	return nil
-}
-
-func (exec *sum128Exec[A]) SetExtraInformation(any, int) error {
-	return nil
-}
-
-func (exec *sum128Exec[A]) Flush() ([]*vector.Vector, error) {
-	vecs := make([]*vector.Vector, len(exec.state))
-	for i := range vecs {
-		vecs[i] = resultRows(exec.state[i].vecs[0])
-		exec.state[i].vecs[0] = nil
-		exec.state[i].length = 0
-		exec.state[i].capacity = 0
-	}
-	return vecs, nil
 }

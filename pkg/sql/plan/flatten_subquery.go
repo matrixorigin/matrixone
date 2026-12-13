@@ -624,7 +624,8 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	if dependent {
 		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
 	} else {
-		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded)
+		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
+			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
 	}
 	if mergeClause {
 		dependent = true
@@ -663,7 +664,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if mergeClause {
 			statementOwner = ctx.queryBlockOwner
 		}
+		var domain *localCTEDomain
+		if !mergeClause && !rootZeroDependent {
+			domain = builder.rankingDomain(nodeID, subquery, ctx)
+		}
 		bound, err := builder.bindDependentSubquery(subquery, statementOwner)
+		if err == nil && domain != nil {
+			return domain.rankDistinct(bound)
+		}
 		if err == nil && rootZeroDependent {
 			if bound.GetDependent() == nil {
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "missing root-zero dependent program")
@@ -1239,61 +1247,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
 		return nodeID, markExpr, nil
 
-	case plan.SubqueryRef_IN:
-		outerPred, err := builder.generateRowComparison("=", subquery.Child, subCtx, false, false)
+	case plan.SubqueryRef_IN, plan.SubqueryRef_NOT_IN, plan.SubqueryRef_ANY, plan.SubqueryRef_ALL:
+		outerPred, err := builder.quantifiedMarkComparison(subquery, subCtx, subquery.Child)
 		if err != nil {
 			return 0, nil, err
 		}
-
+		negate := subquery.Typ == plan.SubqueryRef_NOT_IN || subquery.Typ == plan.SubqueryRef_ALL
 		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, false, ctx)
-		if err != nil {
-			return 0, nil, err
-		}
-		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
-		return nodeID, markExpr, nil
-
-	case plan.SubqueryRef_NOT_IN:
-		outerPred, err := builder.generateRowComparison("=", subquery.Child, subCtx, false, false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, true, ctx)
-		if err != nil {
-			return 0, nil, err
-		}
-		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
-		return nodeID, markExpr, nil
-
-	case plan.SubqueryRef_ANY:
-		outerPred, err := builder.generateRowComparison(subquery.Op, subquery.Child, subCtx, false, false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, false, ctx)
-		if err != nil {
-			return 0, nil, err
-		}
-		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
-		return nodeID, markExpr, nil
-
-	case plan.SubqueryRef_ALL:
-		outerPred, err := builder.generateRowComparison(subquery.Op, subquery.Child, subCtx, false, false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		outerPred, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{outerPred})
-		if err != nil {
-			return 0, nil, err
-		}
-
-		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, true, ctx)
+		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, outerPred, negate, ctx)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1671,6 +1632,15 @@ func (builder *QueryBuilder) existentialJoinPredicatesAreTotal(predicates []*pla
 			if len(node.Children) != 1 {
 				return false
 			}
+		case plan.Node_UNION_ALL:
+			if len(node.BindingTags) != 1 || len(node.Children) != 2 {
+				return false
+			}
+			tag := node.BindingTags[0]
+			if previous := origins[tag]; previous != nil && previous != node {
+				return false
+			}
+			origins[tag] = node
 		case plan.Node_FILTER, plan.Node_SORT, plan.Node_DISTINCT, plan.Node_PARTITION:
 			if len(node.Children) != 1 || len(node.BindingTags) != 0 {
 				return false
@@ -1742,6 +1712,27 @@ func (builder *QueryBuilder) existentialJoinPredicatesAreTotal(predicates []*pla
 
 	proved := make(map[[2]int32]uint8)
 	var inspect func(*plan.Expr) bool
+	// inspectOutput checks one output column of a producer. A UNION ALL forwards
+	// the same position of both branches, while its own list only names the left
+	// one, so it must be followed through its children.
+	var inspectOutput func(*plan.Node, int32) bool
+	inspectOutput = func(node *plan.Node, pos int32) bool {
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN:
+			return int(pos) < len(node.TableDef.Cols)
+		case plan.Node_UNION_ALL:
+			return inspectOutput(builder.qry.Nodes[node.Children[0]], pos) &&
+				inspectOutput(builder.qry.Nodes[node.Children[1]], pos)
+		case plan.Node_PROJECT:
+			if int(pos) >= len(node.ProjectList) {
+				return false
+			}
+			origin := node.ProjectList[pos]
+			return (legacyProof && isTruncationSafePredicateValue(origin) ||
+				builder.existentialValueIsTotal(origin, storedTextIsBounded)) && inspect(origin)
+		}
+		return false
+	}
 	inspect = func(expr *plan.Expr) bool {
 		if col := expr.GetCol(); col != nil {
 			key := [2]int32{col.RelPos, col.ColPos}
@@ -1750,21 +1741,8 @@ func (builder *QueryBuilder) existentialJoinPredicatesAreTotal(predicates []*pla
 			}
 			proved[key] = 1
 			node := origins[col.RelPos]
-			if node == nil || col.ColPos < 0 {
+			if node == nil || col.ColPos < 0 || !inspectOutput(node, col.ColPos) {
 				return false
-			}
-			if node.NodeType == plan.Node_TABLE_SCAN {
-				if int(col.ColPos) >= len(node.TableDef.Cols) {
-					return false
-				}
-			} else {
-				if int(col.ColPos) >= len(node.ProjectList) {
-					return false
-				}
-				origin := node.ProjectList[col.ColPos]
-				if !(legacyProof && isTruncationSafePredicateValue(origin) || builder.existentialValueIsTotal(origin, storedTextIsBounded)) || !inspect(origin) {
-					return false
-				}
 			}
 			proved[key] = 2
 			return true
@@ -1920,6 +1898,18 @@ func getProjectExpr(idx int, ctx *BindContext, strip bool) *plan.Expr {
 			},
 		}
 	}
+}
+
+func (builder *QueryBuilder) quantifiedMarkComparison(sub *plan.SubqueryRef, ctx *BindContext, left *plan.Expr) (*plan.Expr, error) {
+	op := sub.Op
+	if sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_NOT_IN {
+		op = "="
+	}
+	pred, err := builder.generateRowComparison(op, left, ctx, false, false)
+	if err != nil || sub.Typ != plan.SubqueryRef_ALL {
+		return pred, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{pred})
 }
 
 func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, ctx *BindContext, strip, guardVolatile bool) (*plan.Expr, error) {
@@ -4637,29 +4627,13 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		}
 
 	case plan.Node_WINDOW:
-		// A mixed equality cannot define an inner partition for an outer
-		// correlation value. Skipping key extraction would still move its
-		// predicate above a global window, so reject before that pull-up.
-		for _, pred := range preds {
-			if err := plan.VisitExprTree(pred, func(expr *plan.Expr) error {
-				f := expr.GetF()
-				if f != nil && f.Func != nil && (f.Func.ObjName == "=" || f.Func.ObjName == "<=>") &&
-					isJSONNumericComparisonArgs(f.Args) && exprHasColRef(expr) {
-					return moerr.NewNYI(builder.GetContext(), "correlated window with mixed JSON/numeric predicates")
-				}
-				return nil
-			}); err != nil {
-				return 0, nil, err
-			}
-		}
 		// A window is evaluated independently for every correlated input
 		// row. The partition operator, as well as the window specification,
 		// must receive the identity key so the physical input is grouped.
 		for _, pred := range preds {
 			innerKey, ok := correlatedWindowIdentityKey(pred)
 			if !ok {
-				// Other correlated predicates retain the existing pull-up path.
-				continue
+				return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated filter cannot cross window")
 			}
 			for _, spec := range node.WinSpecList {
 				if w := spec.GetW(); w != nil {
@@ -5068,7 +5042,7 @@ func collectCorrelatedPaginationPartitionKeys(expr *plan.Expr, keys *[]*plan.Exp
 			if exprHasColRef(outerExpr) || !allCorrColsAtDepthOne(outerExpr) {
 				return false
 			}
-			if exprHasColRef(innerExpr) {
+			if keys != nil && exprHasColRef(innerExpr) {
 				*keys = append(*keys, DeepCopyExpr(innerExpr))
 			}
 			return true

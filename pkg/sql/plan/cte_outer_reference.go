@@ -77,6 +77,11 @@ func (builder *QueryBuilder) hasParameterizedLocalCTEConsumer(expr *plan.Expr) b
 	return found
 }
 
+func (builder *QueryBuilder) newLocalCTEDomain(outerID int32, ctx *BindContext, subType plan.SubqueryRef_Type, guarded bool) *localCTEDomain {
+	return &localCTEDomain{builder: builder, outerID: outerID, ctx: ctx, subType: subType, guarded: guarded,
+		params: make(map[[2]int32]int), nodes: make(map[int32]bool), scans: make(map[int32][]*plan.Expr)}
+}
+
 func (builder *QueryBuilder) parameterizeLocalCTEs(
 	outerID, subID int32, ctx *BindContext, subType plan.SubqueryRef_Type, guarded bool,
 ) (int32, error) {
@@ -87,8 +92,7 @@ func (builder *QueryBuilder) parameterizeLocalCTEs(
 	var admit func(int32) error
 	admit = func(id int32) error {
 		if builder.localCTERoots[id] {
-			d := &localCTEDomain{builder: builder, outerID: outerID, ctx: ctx, subType: subType, guarded: guarded,
-				params: make(map[[2]int32]int), nodes: make(map[int32]bool), scans: make(map[int32][]*plan.Expr)}
+			d := builder.newLocalCTEDomain(outerID, ctx, subType, guarded)
 			d.collect(id)
 			if d.needsDomain() {
 				// These consumers require their own per-identity rewrite. Letting
@@ -660,37 +664,40 @@ func (d *localCTEDomain) admit() error {
 	return nil
 }
 
-// Reuse the totality proof from aggregate truncation safety on both sides of
-// the producer boundary. Only the proof copy changes correlated references;
-// the executable expression and its depth remain untouched.
-func localCTEReplaySafeNode(n *plan.Node, consumer bool) bool {
-	proof := func(expr *plan.Expr) *plan.Expr {
-		copy := DeepCopyExpr(expr)
-		walkLocalCTEExpr(copy, func(e *plan.Expr) {
-			if corr := e.GetCorr(); corr != nil {
-				e.Expr = &plan.Expr_Col{Col: &plan.ColRef{RelPos: corr.RelPos, ColPos: corr.ColPos}}
-			}
-		})
-		return copy
+// For totality proofs an outer reference is a typed input column. Keep
+// the executable reference and its correlation depth intact.
+func correlationProofExpr(expr *plan.Expr) *plan.Expr {
+	if !hasCorrCol(expr) {
+		return expr
 	}
+	proof := DeepCopyExpr(expr)
+	walkLocalCTEExpr(proof, func(e *plan.Expr) {
+		if corr := e.GetCorr(); corr != nil {
+			e.Expr = &plan.Expr_Col{Col: &plan.ColRef{RelPos: corr.RelPos, ColPos: corr.ColPos}}
+		}
+	})
+	return proof
+}
+
+func localCTEReplaySafeNode(n *plan.Node, consumer bool) bool {
 	for _, expr := range n.ProjectList {
-		if expr.GetP() == nil && !isTruncationSafeRowExpr(proof(expr)) {
+		if expr.GetP() == nil && !isTruncationSafeRowExpr(correlationProofExpr(expr)) {
 			return false
 		}
 	}
 	for _, expr := range n.FilterList {
-		if !localCTEGuardedPredicateSafe(proof(expr)) {
+		if !localCTEGuardedPredicateSafe(correlationProofExpr(expr)) {
 			return false
 		}
 	}
 	for _, expr := range n.OnList {
-		if !localCTEGuardedPredicateSafe(proof(expr)) {
+		if !localCTEGuardedPredicateSafe(correlationProofExpr(expr)) {
 			return false
 		}
 	}
 	if consumer {
 		for _, expr := range n.GroupBy {
-			if !isTruncationSafeRowExpr(proof(expr)) {
+			if !isTruncationSafeRowExpr(correlationProofExpr(expr)) {
 				return false
 			}
 		}
@@ -701,7 +708,7 @@ func localCTEReplaySafeNode(n *plan.Node, consumer bool) bool {
 				return false
 			}
 			for _, arg := range fn.Args {
-				if !isTruncationSafeRowExpr(proof(arg)) {
+				if !isTruncationSafeRowExpr(correlationProofExpr(arg)) {
 					return false
 				}
 			}

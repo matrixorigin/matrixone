@@ -155,6 +155,32 @@ func TestTableDumpRejectsExpressionsForEmptyTarget(t *testing.T) {
 	require.ErrorContains(t, err, "expression count does not match")
 }
 
+func TestTableDumpCaptureStillVerifiesEveryDefault(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	compiler := NewMockCompilerContext(false, proc)
+	def := tableDumpDDLCreate(t, compiler, "create table t(a datetime default (from_unixtime(1704067200)), b int default (1+1))")
+
+	// The first DEFAULT already requires capture. One current binding per
+	// expression must suffice, but the second still needs its own match.
+	limit := 0
+	for _, item := range tableDumpExpressions(def) {
+		stmt, _, visit, err := parseTableDumpExpression(t.Context(), item.origin, tableDumpParserModes()[0])
+		require.NoError(t, err)
+		limit += visit.nodes
+		stmt.Free()
+	}
+	for _, supplied := range []*planpb.TableDef{nil, def} {
+		capture, err := analyzeTableDumpBindingsWithCandidateVisitLimit(compiler, def, supplied, limit)
+		require.NoError(t, err)
+		require.True(t, capture)
+	}
+	forged := proto.Clone(def).(*planpb.TableDef)
+	require.True(t, tamperTableDumpDefaultValue(tableDumpDDLColumn(t, forged, "b").Default.Expr))
+	_, err := AnalyzeTableDumpBindings(compiler, def, forged)
+	require.ErrorContains(t, err, "cannot verify bound default expression b")
+}
+
 func TestTableDumpDefaultTimeZones(t *testing.T) {
 	for _, tc := range []struct {
 		name, declaration, creationZone string

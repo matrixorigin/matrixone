@@ -16,3 +16,23 @@ with stats as (select o.grp, cast(sum((select count(*) from nested_agg_inner i w
 
 drop table nested_agg_inner;
 drop table nested_agg_outer;
+
+-- @case
+-- @desc: issue #34401 grouped-key scalar correlations in aggregate inputs and group outputs
+-- @label:bvt
+drop database if exists nested_agg_grouped_key;
+create database nested_agg_grouped_key;
+use nested_agg_grouped_key;
+create table o(k int);
+create table s(k int, v int);
+insert into o values (1),(1);
+insert into s values (1,10),(1,20);
+select o.k, sum((select max(s.v) from s where s.k=o.k)) as total from o group by o.k;
+select d.k, sum(d.x) as total from (select o.k, (select max(s.v) from s where s.k=o.k) as x from o) d group by d.k;
+drop table o;
+truncate table s;
+create table o(k int, g int);
+insert into o values (1,0),(1,0),(1,1),(2,0),(null,0),(3,0);
+insert into s values (1,10),(1,20),(null,99),(3,30);
+select o.k, o.g, count(*) as occurrences, sum((select max(s.v) from s where s.k=o.k)) as total, (select min(s.v) from s where s.k=o.k) as per_group from o group by o.k,o.g having coalesce(max((select min(s.v) from s where s.k=o.k)),0)<=10 order by o.k,o.g;
+drop database nested_agg_grouped_key;

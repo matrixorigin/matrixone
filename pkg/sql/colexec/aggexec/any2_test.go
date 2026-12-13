@@ -45,7 +45,7 @@ func TestAnyValueBatchMergeReturnsSetRawBytesAtError(t *testing.T) {
 	defer input.Free(inputMp)
 
 	sourceMp := mpool.MustNewZero()
-	source := makeAnyValueExec(sourceMp, 1, types.T_varchar.ToType()).(*anyExec)
+	source := makeAnyValueExec(sourceMp, 1, types.T_varchar.ToType()).(*groupAggExec)
 	require.NoError(t, source.GroupGrow(1))
 	require.NoError(t, source.BatchFill(0, []uint64{1}, []*vector.Vector{input}))
 	defer source.Free()
@@ -83,13 +83,13 @@ func TestAnyValueIntermediateRoundTripPreservesStringValue(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func newLimitedAnyValueExec(t *testing.T) (*anyExec, *mpool.MPool, []byte) {
+func newLimitedAnyValueExec(t *testing.T) (*groupAggExec, *mpool.MPool, []byte) {
 	t.Helper()
 
 	limitedMp, err := mpool.NewMPool("any-value-limited", 1024*1024, mpool.NoFixed)
 	require.NoError(t, err)
 
-	exec := makeAnyValueExec(limitedMp, 1, types.T_varchar.ToType()).(*anyExec)
+	exec := makeAnyValueExec(limitedMp, 1, types.T_varchar.ToType()).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 
 	remaining := 1024*1024 - limitedMp.CurrNB()
@@ -100,10 +100,19 @@ func newLimitedAnyValueExec(t *testing.T) (*anyExec, *mpool.MPool, []byte) {
 	return exec, limitedMp, filler
 }
 
-func cleanupLimitedAnyValueExec(exec *anyExec, mp *mpool.MPool, filler []byte) {
+func cleanupLimitedAnyValueExec(exec *groupAggExec, mp *mpool.MPool, filler []byte) {
 	if filler != nil {
 		mp.Free(filler)
 	}
 	exec.Free()
 	mpool.DeleteMPool(mp)
+}
+
+// makeAnyValueExec builds an ANY_VALUE executor under any aggregate id.
+func makeAnyValueExec(mp *mpool.MPool, id int64, param types.Type) AggFuncExec {
+	exec, err := newGroupAggExec(mp, id, anyValueDef(param), false)
+	if err != nil {
+		panic(err)
+	}
+	return exec
 }

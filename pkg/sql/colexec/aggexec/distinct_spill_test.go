@@ -143,7 +143,7 @@ func TestCountDistinctArgumentDrainKeepsRepresentative(t *testing.T) {
 
 	exec := newCountColumnExec(
 		mp, AggIdOfCountColumn, true, []types.Type{types.T_json.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{values}))
 
@@ -196,7 +196,7 @@ func TestCountDistinctStateRestoresFloatEquivalencePeers(t *testing.T) {
 			mp := mpool.MustNewZero()
 			exec := newCountColumnExec(
 				mp, AggIdOfCountColumn, true, []types.Type{tc.typ},
-			).(*countColumnExec)
+			).(*groupAggExec)
 			require.NoError(t, exec.GroupGrow(1))
 
 			// This is the pre-canonical fixed-width DISTINCT state: every raw
@@ -231,7 +231,7 @@ func TestCountDistinctRejectsPayloadWithoutCanonicalKey(t *testing.T) {
 	exec := newCountColumnExec(
 		mp, AggIdOfCountColumn, true,
 		[]types.Type{types.New(types.T_varchar, 16, 0)},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 	var wire bytes.Buffer
 	require.NoError(t, types.WriteInt32(&wire, 1))
