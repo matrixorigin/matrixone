@@ -188,7 +188,7 @@ func TestRunUTPreservesInheritedLibraryPath(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			script := `inherited="$LD_LIBRARY_PATH"
 source ./run_ut.sh UT
-expected="$BUILD_WKSP/thirdparties/install/lib:$BUILD_WKSP/cgo${inherited:+:$inherited}"
+expected="$BUILD_WKSP/thirdparties/install/lib:$BUILD_WKSP/cgo/xcall${inherited:+:$inherited}"
 actual=$(bash -c 'printf "%s" "$LD_LIBRARY_PATH"')
 if [[ "$actual" != "$expected" ]]; then
     printf 'child library path: got %s, want %s\n' "$actual" "$expected"

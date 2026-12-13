@@ -60,12 +60,12 @@ fi
 
 case "$goos" in
     darwin)
-        libmo_name=libmo.dylib
+        xcall_sdk_name=xcall_sdk.dylib
         runtime_path_var=DYLD_LIBRARY_PATH
         platform_link_flags=
         ;;
     linux)
-        libmo_name=libmo.so
+        xcall_sdk_name=xcall_sdk.so
         runtime_path_var=LD_LIBRARY_PATH
         platform_link_flags=-fopenmp
         ;;
@@ -76,7 +76,7 @@ case "$goos" in
 esac
 
 # Build artifacts are intentionally untracked, so a linked git worktree normally has
-# neither libmo nor thirdparties/install even when the primary worktree already has a
+# neither the native libraries nor thirdparties/install even when the primary worktree already has a
 # usable build. Reuse that build only when the tracked and untracked native inputs are
 # clean and identical. This keeps worktree tests cheap without letting a branch-specific
 # C/C++ or Makefile change link against a stale library.
@@ -102,7 +102,6 @@ native_inputs_match() {
 
 native_artifact_provenance_matches() {
     candidate_root=$1
-    candidate_lib=$2
     accelerator=cpu
     if [ "${MO_CL_CUDA:-}" = "1" ]; then
         accelerator=gpu
@@ -112,7 +111,7 @@ native_artifact_provenance_matches() {
         simsimd=1
     fi
     "$source_cgo_dir/mo-native-provenance" verify \
-        "$candidate_root" "$candidate_lib" "$goos" "$goarch" \
+        "$candidate_root" "$goos" "$goarch" \
         "$accelerator" release "$simsimd"
 }
 
@@ -121,16 +120,19 @@ artifact_cgo_dir="$artifact_root/cgo"
 thirdparty_dir="$artifact_root/thirdparties/install"
 lib_dir="$thirdparty_dir/lib"
 include_dir="$thirdparty_dir/include"
-libmo="$artifact_cgo_dir/$libmo_name"
+# The XCall SDK, which carries the usearch filtered search. Test processes load
+# it by name from the loader path below (pkg/common/xcall), so a reused
+# primary build serves this worktree's tests too.
+xcall_sdk="$artifact_cgo_dir/xcall/$xcall_sdk_name"
 reuse_rejection=
 
-if [ ! -e "$libmo" ] || [ ! -d "$include_dir" ] || [ ! -d "$lib_dir" ]; then
+if [ ! -e "$xcall_sdk" ] || [ ! -d "$include_dir" ] || [ ! -d "$lib_dir" ]; then
     # Git documents the main worktree as the first porcelain entry. Do not
     # derive it from git-common-dir: repositories created with
     # --separate-git-dir keep that directory outside the primary checkout.
     primary_root=$(git -C "$repo_root" worktree list --porcelain |
         sed -n '1s/^worktree //p')
-    candidate_lib="$primary_root/cgo/$libmo_name"
+    candidate_lib="$primary_root/cgo/xcall/$xcall_sdk_name"
     candidate_thirdparty="$primary_root/thirdparties/install"
     case "$primary_root" in
         *[[:space:]]*) reuse_rejection="primary worktree path contains whitespace" ;;
@@ -141,11 +143,11 @@ if [ ! -e "$libmo" ] || [ ! -d "$include_dir" ] || [ ! -d "$lib_dir" ]; then
             elif [ ! -e "$candidate_lib" ] ||
                [ ! -d "$candidate_thirdparty/include" ] ||
                [ ! -d "$candidate_thirdparty/lib" ]; then
-                reuse_rejection="primary worktree lacks $libmo_name or thirdparties/install"
+                reuse_rejection="primary worktree lacks cgo/xcall/$xcall_sdk_name or thirdparties/install"
             elif ! native_inputs_match "$primary_root"; then
                 reuse_rejection="native inputs differ from or are dirty in the primary worktree"
             elif ! provenance_error=$(native_artifact_provenance_matches \
-                "$primary_root" "$candidate_lib" 2>&1); then
+                "$primary_root" 2>&1); then
                 reuse_rejection="${provenance_error:-native artifact provenance validation failed}"
             else
                 artifact_root="$primary_root"
@@ -153,21 +155,19 @@ if [ ! -e "$libmo" ] || [ ! -d "$include_dir" ] || [ ! -d "$lib_dir" ]; then
                 thirdparty_dir="$artifact_root/thirdparties/install"
                 lib_dir="$thirdparty_dir/lib"
                 include_dir="$thirdparty_dir/include"
-                libmo="$artifact_cgo_dir/$libmo_name"
-                echo "using platform-matched CGo artifacts ($libmo_name) from primary worktree: $artifact_root" >&2
+                xcall_sdk="$artifact_cgo_dir/xcall/$xcall_sdk_name"
+                echo "using platform-matched CGo artifacts ($xcall_sdk_name) from primary worktree: $artifact_root" >&2
             fi
             ;;
     esac
 fi
 
-# MO_CL_CUDA=1 selects the GPU build, exactly as it does for `make`. It is required
-# whenever libmo was built with CUDA -- not only for `-tags gpu` packages -- because a
-# CUDA libmo carries undefined cu* symbols that every test binary linking it must
-# resolve, whatever tags the package itself uses.
+# MO_CL_CUDA=1 selects the GPU build, exactly as it does for `make`: it adds the CUDA
+# flags and `-tags gpu`, and pkg/cuvs links cgo/cuvs/libmocuvs.so.
 #
 # Flags mirror the Makefile's MO_CL_CUDA block; keep the two in step. The rpaths do not:
 # the Makefile ships $ORIGIN/lib for the distributable, while test binaries run from
-# temporary directories and need absolute paths, like the libmo rpath below.
+# temporary directories and need absolute paths, like the thirdparty rpath below.
 cuda_cflags=
 cuda_ldflags=
 cuda_rpaths=
@@ -180,8 +180,11 @@ if [ "${MO_CL_CUDA:-}" = "1" ]; then
         exit 1
     fi
     cuda_cflags=$MO_GPU_CFLAGS
-    cuda_ldflags=$MO_GPU_LDFLAGS
-    cuda_runtime_paths=":$MO_GPU_RUNTIME_PATH"
+    # pkg/cuvs names the source tree's libmocuvs.so; a reused primary build
+    # supplies it from there instead.
+    cuda_ldflags="$MO_GPU_LDFLAGS -L$artifact_cgo_dir/cuvs"
+    cuda_runtime_paths=":$artifact_cgo_dir/cuvs:$MO_GPU_RUNTIME_PATH"
+    cuda_rpaths=" -Wl,-rpath,$artifact_cgo_dir/cuvs"
     gpu_path_ifs=$IFS
     IFS=:
     for gpu_library_directory in $MO_GPU_RUNTIME_PATH; do
@@ -331,7 +334,11 @@ if [ "${MO_SIRIUS:-}" = "1" ]; then
     fi
 fi
 
-for required in "$libmo" "$include_dir" "$lib_dir"; do
+required_libs="$xcall_sdk"
+if [ "${MO_CL_CUDA:-}" = "1" ]; then
+    required_libs="$required_libs $artifact_cgo_dir/cuvs/libmocuvs.so"
+fi
+for required in $required_libs "$include_dir" "$lib_dir"; do
     if [ ! -e "$required" ]; then
         echo "missing MatrixOne CGo prerequisite: $required" >&2
         if [ -n "$reuse_rejection" ]; then
@@ -341,6 +348,15 @@ for required in "$libmo" "$include_dir" "$lib_dir"; do
         exit 1
     fi
 done
+# A CUDA-built XCall SDK needs the CUDA driver and cuVS at dlopen time; a CPU
+# run would only report "xcall sdk not loaded" from the tests that use it.
+if [ "${MO_CL_CUDA:-}" != "1" ] && command -v readelf >/dev/null 2>&1 &&
+    readelf -d "$xcall_sdk" 2>/dev/null | grep -q 'NEEDED.*libcuda'; then
+    echo "$xcall_sdk was built with CUDA but MO_CL_CUDA is not set." >&2
+    echo "re-run as: MO_CL_CUDA=1 $0 $*" >&2
+    echo "or rebuild the CPU CGo libraries with: make clean && make" >&2
+    exit 1
+fi
 if [ -n "$cuda_fatbin" ] && [ ! -f "$cuda_fatbin" ]; then
     echo "missing MatrixOne CUDA runtime sidecar: $cuda_fatbin" >&2
     if [ -n "$reuse_rejection" ]; then
@@ -350,22 +366,10 @@ if [ -n "$cuda_fatbin" ] && [ ! -f "$cuda_fatbin" ]; then
     exit 1
 fi
 
-# A CUDA-built libmo cannot be linked without the CUDA flags, whatever the package under
-# test is. Left alone that surfaces as a page of "undefined reference to cuInit" from the
-# linker, which reads like a code fault; say what it actually is instead.
-if [ -z "$cuda_ldflags" ] && command -v readelf >/dev/null 2>&1; then
-    if readelf -d "$libmo" 2>/dev/null | grep -q 'NEEDED.*libcuda'; then
-        echo "$libmo was built with CUDA but MO_CL_CUDA is not set." >&2
-        echo "re-run as: MO_CL_CUDA=1 $0 $*" >&2
-        echo "or rebuild a CPU libmo with: make clean && make" >&2
-        exit 1
-    fi
-fi
-
 # Match the repository build contract and remove ambient module/CGo flag
 # drift. CC/CXX and other standard toolchain selectors remain caller-owned.
 export GOWORK=off
-export CGO_CFLAGS="'-I$source_cgo_dir' '-I$include_dir'${cuda_cflags:+ $cuda_cflags}$sirius_cflags"
+export CGO_CFLAGS="'-I$include_dir'${cuda_cflags:+ $cuda_cflags}$sirius_cflags"
 export CGO_LDFLAGS="'-L$lib_dir'"
 if [ -n "$cuda_fatbin" ]; then
     # Go test executables live in temporary directories, while production
@@ -374,19 +378,9 @@ if [ -n "$cuda_fatbin" ]; then
     export MO_CUDA_FATBIN_PATH="$cuda_fatbin"
 fi
 
-# pkg/vectorindex/usearchex (libmo's only Go caller) owns libmo's native
-# dependency declaration. Query that metadata
-# instead of duplicating a library list here; newly added CPU dependencies then
-# flow into this wrapper automatically. The repository-path check above makes
-# the space-delimited result safe to append to extldflags.
-cgo_link_flags=$(go -C "$repo_root" list -mod=readonly \
-    -f '{{join .CgoLDFLAGS " "}}' ./pkg/vectorindex/usearchex)
-if [ -z "$cgo_link_flags" ]; then
-    echo "pkg/vectorindex/usearchex declared no native link flags" >&2
-    exit 1
-fi
-
-runtime_paths="$artifact_cgo_dir:$lib_dir$sirius_runtime_paths$cuda_runtime_paths"
+# cgo/xcall leads the loader path, so a test process loads the XCall SDK of
+# the artifact root by name, a reused primary build's included.
+runtime_paths="$artifact_cgo_dir/xcall:$lib_dir$sirius_runtime_paths$cuda_runtime_paths"
 if [ "$runtime_path_var" = DYLD_LIBRARY_PATH ]; then
     export DYLD_LIBRARY_PATH="$runtime_paths"
 else
@@ -395,11 +389,7 @@ fi
 
 # go test executables run from temporary build directories. Use repository
 # absolute rpaths; package-relative rpaths belong to distributable binaries.
-#
-# The wrapper injects libmo even when the requested package does not import
-# pkg/vectorindex/usearchex, so it must also close libmo's dependency graph. Keep the queried
-# flags after -lmo: archive resolution is order-sensitive on common linkers.
-external_flags="$platform_link_flags${cuda_ldflags:+ $cuda_ldflags} -L$artifact_cgo_dir -lmo -L$lib_dir $cgo_link_flags -Wl,-rpath,$artifact_cgo_dir -Wl,-rpath,$lib_dir${cuda_rpaths:+ $cuda_rpaths}$sirius_link_flags"
+external_flags="$platform_link_flags${cuda_ldflags:+ $cuda_ldflags} -L$lib_dir -Wl,-rpath,$lib_dir${cuda_rpaths:+ $cuda_rpaths}$sirius_link_flags"
 ldflags="${sirius_extld}-extldflags '$external_flags'"
 
 cd "$repo_root"

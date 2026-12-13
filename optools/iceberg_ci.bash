@@ -8,10 +8,11 @@ REPORT_DIR="${MO_ICEBERG_REPORT_DIR:-${ROOT_DIR}/test/iceberg/reports/ci_$(date 
 COVER_DIR="${MO_ICEBERG_COVER_DIR:-${ROOT_DIR}/test/iceberg/reports/coverage}"
 THIRDPARTIES_INSTALL_DIR="${ROOT_DIR}/thirdparties/install"
 
-export CGO_CFLAGS="${CGO_CFLAGS:-"-I${ROOT_DIR}/cgo -I${THIRDPARTIES_INSTALL_DIR}/include"}"
-export CGO_LDFLAGS="${CGO_LDFLAGS:-"-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib -Wl,-rpath,${ROOT_DIR}/cgo -L${THIRDPARTIES_INSTALL_DIR}/lib -L${ROOT_DIR}/cgo -lmo -lusearch_c -lm"}"
-export LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${ROOT_DIR}/cgo${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-export DYLD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${ROOT_DIR}/cgo${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
+export CGO_CFLAGS="${CGO_CFLAGS:-"-I${THIRDPARTIES_INSTALL_DIR}/include"}"
+export CGO_LDFLAGS="${CGO_LDFLAGS:-"-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib -L${THIRDPARTIES_INSTALL_DIR}/lib -lusearch_c -lm"}"
+# cgo/xcall puts the XCall SDK on the loader path of test processes.
+export LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${ROOT_DIR}/cgo/xcall${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export DYLD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${ROOT_DIR}/cgo/xcall${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
 
 log() {
   printf '[iceberg-ci] %s\n' "$*"
