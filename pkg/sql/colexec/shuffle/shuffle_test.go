@@ -2097,3 +2097,38 @@ func TestHashShuffleAgreesAcrossVectorShapes(t *testing.T) {
 		})
 	}
 }
+
+func TestGroupHashEarlyStopAndReuse(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	s := NewArgument()
+	defer s.Release()
+	s.BucketNum, s.ShuffleType, s.GroupInputCols = 1, int32(plan.ShuffleType_Hash), 1
+	for _, complete := range []bool{true, false} {
+		proc.SetStringShuffleHashAlgorithm(process.StringShuffleHashLegacy)
+		if complete {
+			proc.SetStringShuffleHashAlgorithm(process.StringShuffleHashComplete)
+		}
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		require.NoError(t, vector.AppendBytes(b.Vecs[0], bytes.Repeat([]byte("k"), 128), false, proc.Mp()))
+		b.SetRowCount(1)
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{b})
+		s.Children = []vm.Operator{child}
+		s.SetShufflePool(NewShufflePool(1, 1, false))
+		require.NoError(t, vm.Prepare(s, proc))
+		r, err := vm.Exec(s, proc)
+		require.NoError(t, err)
+		require.Len(t, b.Vecs, 1)
+		if complete {
+			require.Len(t, r.Batch.Vecs, 2)
+		} else {
+			require.Len(t, r.Batch.Vecs, 1)
+		}
+		// Stop while the producer is waiting for the direct batch acknowledgement.
+		s.Reset(proc, true, context.Canceled)
+		child.Free(proc, false, nil)
+		require.Zero(t, proc.Mp().CurrNB())
+	}
+	s.Free(proc, false, nil)
+}
