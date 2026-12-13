@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "usearchex.h"
+#include "xcall_usearch.h"
+#include "../membership.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -65,24 +66,26 @@ static int filtered_search_membership_cb(usearch_key_t key, void *data) {
     }
 }
 
-size_t usearchex_filtered_search_with_membership(
-    usearch_index_t index,
-    void const* query_vector, usearch_scalar_kind_t query_kind, size_t count,
-    void *filter, int filter_kind, int exact,
-    usearch_key_t* keys, usearch_distance_t* distances, usearch_error_t* error) {
-
+XC_EXPORT int32_t XCUsearch_FilteredSearch(XCUsearchSearch *s, uint64_t size, const void *query,
+                                           usearch_key_t *keys, usearch_distance_t *distances) {
+    if (size != sizeof(XCUsearchSearch)) {
+        return XC_ERR_BAD_VEC;
+    }
     mo_membership_t m;
-    m.filter = filter;
-    m.kind = filter_kind;
+    m.filter = s->filter;
+    m.kind = (int)s->filter_kind;
 
-    return usearch_filtered_search((usearch_index_t)index,
-            query_vector,
-            (usearch_scalar_kind_t)query_kind,
-            count,
+    usearch_error_t error = NULL;
+    s->found = usearch_filtered_search(s->index,
+            query,
+            (usearch_scalar_kind_t)s->query_kind,
+            (size_t)s->count,
             filtered_search_membership_cb,
             &m,
-            exact != 0,
+            s->exact != 0,
             keys,
             distances,
-            error);
+            &error);
+    s->error = error;
+    return XC_OK;
 }

@@ -161,10 +161,11 @@ GO_TEST_BINARY_FLAGS="-ldflags=-w"
 export GOWORK=off
 
 THIRDPARTIES_INSTALL_DIR=${BUILD_WKSP}/thirdparties/install
-CGO_CFLAGS="-I${BUILD_WKSP}/cgo -I${THIRDPARTIES_INSTALL_DIR}/include"
-CGO_LDFLAGS="-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo -L${THIRDPARTIES_INSTALL_DIR}/lib -L${BUILD_WKSP}/cgo -lmo -lusearch_c -lm"
-# Keep the runner's shared libraries available to tools such as setup-python's interpreter.
-LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+CGO_CFLAGS="-I${THIRDPARTIES_INSTALL_DIR}/include"
+CGO_LDFLAGS="-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib -L${THIRDPARTIES_INSTALL_DIR}/lib -lusearch_c -lm"
+# Keep the runner's shared libraries available to tools such as setup-python's
+# interpreter. cgo/xcall puts the XCall SDK on the loader path of test processes.
+LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo/xcall${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 PYTHON_UDF_DEPS_DIR=""
 
@@ -222,8 +223,9 @@ if [[ -n "${MO_CL_CUDA:-}" ]] ; then
     if [[ ${MO_CL_CUDA} == "1" ]] ; then
          . "${BUILD_WKSP}/cgo/mo-gpu-env" || exit 1
          CGO_CFLAGS="${CGO_CFLAGS} ${MO_GPU_CFLAGS}"
-         CGO_LDFLAGS="${CGO_LDFLAGS} ${MO_GPU_LDFLAGS}"
-         LD_LIBRARY_PATH="${MO_GPU_RUNTIME_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+         # pkg/cuvs links cgo/cuvs/libmocuvs.so; test binaries find it here.
+         CGO_LDFLAGS="${CGO_LDFLAGS} ${MO_GPU_LDFLAGS} -Wl,-rpath,${BUILD_WKSP}/cgo/cuvs"
+         LD_LIBRARY_PATH="${BUILD_WKSP}/cgo/cuvs:${MO_GPU_RUNTIME_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 	 TAGS="${TAGS},gpu"
     fi
 fi
@@ -3498,16 +3500,16 @@ function run_tests(){
         return 0
     fi
 
-    # Compile and link a CGo-transitive package through the same deterministic
-    # CPU wrapper documented for local development. This catches drift between
-    # libmo's declared native dependencies and the wrapper before the full UT
-    # matrix obscures it among unrelated package output. GPU builds have a
+    # Link a CGo package and run its search through the XCall SDK with the
+    # same deterministic CPU wrapper documented for local development. This
+    # catches drift between the native build and the wrapper before the full
+    # UT matrix obscures it among unrelated package output. GPU builds have a
     # separate, explicit CUDA/cuVS link contract.
     if [[ "${MO_CL_CUDA:-0}" != "1" ]]; then
         logger "INF" "Smoke test the deterministic CGo test wrapper"
         mark_ut_stage "build" "CGo wrapper smoke test" start
         if ! .agents/skills/mo-dev/scripts/mo-cgo-test \
-            -count=1 -timeout=120s ./optools/testdata/mo_cgo_transitive; then
+            -count=1 -timeout=120s ./pkg/vectorindex/usearchex; then
             logger "ERR" "Deterministic CGo test wrapper smoke failed"
             mark_ut_stage "build" "CGo wrapper smoke test" finish 1
             UT_TEST_STATUS=1

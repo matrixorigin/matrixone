@@ -27,8 +27,8 @@ admits linux/arm64, and SDK packaging checks native provenance against that
 host. The CN lifecycle entry must select the same native architectures as the
 bridge, then create and register the runtime before SQL admission. Its existing
 startup and shutdown paths remain the sole runtime owner. The standalone MO GPU
-profile remains amd64;
-ARM builds use Sirius's shared profile. No runtime fallback or cross-compilation
+profile covers amd64 and arm64 for GPU-only builds; combined builds use
+Sirius's shared profile. No runtime fallback or cross-compilation
 is introduced. Preserve amd64's Haswell host ISA floor; ARM uses ARMv8-A.
 
 The shared profile selects Ninja for MO's CMake dependencies, avoiding system

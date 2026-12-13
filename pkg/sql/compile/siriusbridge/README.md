@@ -48,7 +48,8 @@ Keep the guide's exported `MO_SRC`, `SIRIUS_SRC`, `SIRIUS_SDK`, and `MO_GO_ROOT`
 variables in the shell used for the commands below.
 
 Use `make build` for a source checkout. The `build-with-prebuilt-native`
-target expects a matching `cgo/libmo.so` and `thirdparties/install` from an
+target expects a matching `cgo/xcall/xcall_sdk.so` (and `cgo/cuvs/libmocuvs.so` on GPU)
+and `thirdparties/install` from an
 earlier build stage. To recheck a packaged binary against the same SDK:
 
 ```sh
@@ -170,7 +171,7 @@ checks their hashes, and copies them with their original permissions into the
 binary's adjacent `lib/`. It rewrites the binary search path to `$ORIGIN/lib`
 and every reachable staged library's search path to `$ORIGIN`, including MO's
 baseline native libraries supplied by `mo-stage-native-libs`. A combined GPU
-build records the actual ELF dependency closure of `libmo` after native
+build records the actual ELF dependency closure of `libmocuvs.so` after native
 publication, requires the same active Sirius Pixi prefix, and hashes any
 additional user-space libraries (notably `libcudart` and `libcuvs_c`) before
 Go linking. Packaging rechecks those hashes. Driver libraries, linker stubs,

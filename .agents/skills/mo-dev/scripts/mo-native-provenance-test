@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Exercises the native provenance state machine without compiling libmo. It
+# Exercises the native provenance state machine without compiling native code. It
 # proves that source/variant transitions and interrupted builds cannot publish
 # a reusable stamp until the build owner has performed the required cleanup.
 
@@ -26,7 +26,7 @@ gpu_env_source="$script_dir/../../../../cgo/mo-gpu-env"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 repo="$work/repo"
-mkdir -p "$repo/cgo/cuda" "$repo/cgo/cuvs" "$repo/thirdparties" "$work/bin"
+mkdir -p "$repo/cgo/cuda" "$repo/cgo/cuvs" "$repo/cgo/xcall" "$repo/thirdparties" "$work/bin"
 cp "$provenance_source" "$repo/cgo/mo-native-provenance"
 cp "$gpu_env_source" "$repo/cgo/mo-gpu-env"
 chmod +x "$repo/cgo/mo-native-provenance"
@@ -84,6 +84,10 @@ cgo/*.dylib
 cgo/cuda/*.o
 cgo/cuda/*.fatbin
 cgo/cuvs/*.o
+cgo/cuvs/*.so
+cgo/xcall/*.o
+cgo/xcall/*.so
+cgo/xcall/*.dylib
 cgo/.mo-native-provenance
 cgo/.mo-native-provenance.pending
 cgo/.mo-native-provenance.building
@@ -116,10 +120,10 @@ failures=0
 # Exported source archives have no Git object identity. They must keep normal
 # incremental build behavior and must never receive a cross-worktree stamp.
 exported="$work/exported"
-mkdir -p "$exported/cgo" "$exported/thirdparties/install/include" \
+mkdir -p "$exported/cgo/xcall" "$exported/thirdparties/install/include" \
     "$exported/thirdparties/install/lib"
 cp "$repo/cgo/mo-native-provenance" "$exported/cgo/mo-native-provenance"
-printf 'existing library\n' >"$exported/cgo/libmo.dylib"
+printf 'existing library\n' >"$exported/cgo/xcall/xcall_sdk.dylib"
 exported_action=$(PATH="$work/bin:$PATH" "$exported/cgo/mo-native-provenance" \
     prepare "$exported" cpu release 0)
 if [ "$exported_action" = local ]; then
@@ -174,6 +178,8 @@ clean_cgo() {
     rm -f "$repo"/cgo/*.o "$repo"/cgo/*.a "$repo"/cgo/*.so \
         "$repo"/cgo/*.dylib "$repo"/cgo/cuda/*.o \
         "$repo"/cgo/cuda/*.fatbin "$repo"/cgo/cuvs/*.o \
+        "$repo"/cgo/cuvs/*.so "$repo"/cgo/xcall/*.o \
+        "$repo"/cgo/xcall/*.so "$repo"/cgo/xcall/*.dylib \
         "$repo"/mocl_kernel64.fatbin
 }
 
@@ -187,9 +193,8 @@ expect_failure "unsupported GPU TARGET_SIZE cannot enter a stamped generation" \
     "$repo/cgo/mo-native-provenance" prepare "$repo" gpu release 0
 
 produce_cgo_outputs() {
-    printf 'object\n' >"$repo/cgo/native.o"
-    printf 'dynamic library\n' >"$repo/cgo/libmo.dylib"
-    printf 'static library\n' >"$repo/cgo/libmo.a"
+    printf 'object\n' >"$repo/cgo/xcall/native.o"
+    printf 'dynamic library\n' >"$repo/cgo/xcall/xcall_sdk.dylib"
 }
 
 produce_outputs() {
@@ -200,6 +205,7 @@ produce_outputs() {
     printf 'installed library\n' >"$repo/thirdparties/install/lib/libnative.a"
     produce_cgo_outputs
     if [ "$output_accelerator" = gpu ]; then
+        printf 'cuvs library\n' >"$repo/cgo/cuvs/libmocuvs.so"
         printf 'gpu kernel fatbin\n' >"$repo/cgo/cuda/mocl_kernel64.fatbin"
         cp "$repo/cgo/cuda/mocl_kernel64.fatbin" \
             "$repo/mocl_kernel64.fatbin"
@@ -221,7 +227,7 @@ expect_failure "a stale no-op cannot begin the first stamped build" \
     native begin "$repo" cpu release 0
 clean_all
 finish_build cpu release 0
-native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu release 0
+native verify "$repo" darwin amd64 cpu release 0
 echo "ok   a cleaned first build publishes a verifiable stamp"
 
 # Marker publication owns and recycles its temporary even when the atomic
@@ -263,9 +269,8 @@ expect_action cpu release 0 rebuild-cgo
 clean_cgo
 finish_build cpu release 0
 expect_failure "Git status failure at verify rejects reusable state" \
-    native_with_status_failure verify "$repo" "$repo/cgo/libmo.dylib" \
-        darwin amd64 cpu release 0
-native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu release 0
+    native_with_status_failure verify "$repo" darwin amd64 cpu release 0
+native verify "$repo" darwin amd64 cpu release 0
 echo "ok   every post-prepare Git inspection fails closed"
 
 # `local` is a non-reusability state, not evidence that an interrupted build
@@ -290,12 +295,12 @@ clean_all
 finish_build cpu release 0
 echo "ok   a corrupt stamp requires a full native rebuild"
 
-printf 'DYNAMIC LIBRARY\n' >"$repo/cgo/libmo.dylib"
-touch -r "$repo/cgo/.mo-native-provenance" "$repo/cgo/libmo.dylib"
+printf 'DYNAMIC LIBRARY\n' >"$repo/cgo/xcall/xcall_sdk.dylib"
+touch -r "$repo/cgo/.mo-native-provenance" "$repo/cgo/xcall/xcall_sdk.dylib"
 expect_action cpu release 0 rebuild-cgo
 clean_cgo
 finish_build cpu release 0
-echo "ok   a same-size/mtime libmo change requires a CGo rebuild"
+echo "ok   a same-size/mtime XCall SDK change requires a CGo rebuild"
 
 printf 'INSTALLED HEADER\n' >"$repo/thirdparties/install/include/native.h"
 touch -r "$repo/cgo/.mo-native-provenance" \
@@ -310,7 +315,7 @@ expect_failure "record cannot publish without a build-generation marker" \
 
 expect_action cpu release 0 reuse
 expect_failure "a prepared generation is not reusable before completion" \
-    native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu release 0
+    native verify "$repo" darwin amd64 cpu release 0
 native begin "$repo" cpu release 0
 native record "$repo" cpu release 0
 echo "ok   unchanged inputs keep the incremental no-clean path"
@@ -320,7 +325,7 @@ echo "ok   unchanged inputs keep the incremental no-clean path"
 # CGo cleanup before it can publish again.
 expect_action cpu release 0 reuse
 native begin "$repo" cpu release 0
-printf 'changed while building\n' >>"$repo/cgo/libmo.dylib"
+printf 'changed while building\n' >>"$repo/cgo/xcall/xcall_sdk.dylib"
 expect_failure "reuse rejects an artifact changed during the build" \
     native record "$repo" cpu release 0
 expect_action cpu release 0 rebuild-cgo
@@ -346,7 +351,7 @@ touch -r "$repo/cgo/.mo-native-provenance" \
 expect_action cpu release 0 rebuild-all
 clean_all
 finish_build cpu release 0
-native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu release 0
+native verify "$repo" darwin amd64 cpu release 0
 echo "ok   interrupted recovery cannot downgrade current thirdparty corruption"
 
 printf '#define VALUE 2\n' >"$repo/cgo/native.h"
@@ -354,7 +359,7 @@ git -C "$repo" add cgo/native.h
 git -C "$repo" -c user.name=test -c user.email=test@example.com \
     commit --quiet -m 'header-only native change'
 expect_action cpu release 0 rebuild-cgo
-expect_failure "header-only source drift cannot relabel the old libmo" \
+expect_failure "header-only source drift cannot relabel the old native libraries" \
     native begin "$repo" cpu release 0
 clean_cgo
 native begin "$repo" cpu release 0
@@ -363,17 +368,17 @@ expect_failure "artifact hashing failure cannot publish a malformed stamp" \
     env PATH="$work/bin:$PATH" FAIL_NATIVE_ARTIFACT_HASH=1 \
     "$repo/cgo/mo-native-provenance" record "$repo" cpu release 0
 expect_failure "failed artifact hashing leaves the generation incomplete" \
-    native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu release 0
+    native verify "$repo" darwin amd64 cpu release 0
 expect_action cpu release 0 rebuild-cgo
 clean_cgo
 finish_build cpu release 0
-native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu release 0
+native verify "$repo" darwin amd64 cpu release 0
 echo "ok   header-only drift requires and records a CGo rebuild"
 
 expect_action cpu debug 0 rebuild-cgo
 clean_cgo
 finish_build cpu debug 0
-native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu debug 0
+native verify "$repo" darwin amd64 cpu debug 0
 echo "ok   release/debug switching cannot reuse the previous objects"
 
 # SIMSIMD changes the usearch CMake flags and therefore the thirdparty artifact
@@ -381,7 +386,7 @@ echo "ok   release/debug switching cannot reuse the previous objects"
 expect_action cpu debug 1 rebuild-all
 clean_all
 finish_build cpu debug 1
-native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu debug 1
+native verify "$repo" darwin amd64 cpu debug 1
 echo "ok   SIMSIMD switching cannot reuse thirdparty artifacts"
 
 simsimd_target_action=$(SIMSIMD_TARGET=SKYLAKE \
@@ -494,8 +499,24 @@ clean_all
 (CONDA_PREFIX="$work/gpu-b" native begin "$repo" gpu debug 1)
 produce_outputs gpu
 (CONDA_PREFIX="$work/gpu-b" native record "$repo" gpu debug 1)
-(CONDA_PREFIX="$work/gpu-b" native verify "$repo" \
-    "$repo/cgo/libmo.dylib" darwin amd64 gpu debug 1)
+(CONDA_PREFIX="$work/gpu-b" native verify "$repo" darwin amd64 gpu debug 1)
+
+# libmocuvs.so is part of a GPU generation: its content, not its mtime, binds it.
+printf 'CUVS LIBRARY\n' >"$repo/cgo/cuvs/libmocuvs.so"
+touch -r "$repo/cgo/.mo-native-provenance" "$repo/cgo/cuvs/libmocuvs.so"
+gpu_cuvs_action=$(CONDA_PREFIX="$work/gpu-b" \
+    native prepare "$repo" gpu debug 1)
+if [ "$gpu_cuvs_action" = rebuild-cgo ]; then
+    echo "ok   a same-mtime libmocuvs change requires a CGo rebuild"
+else
+    printf 'FAIL changed libmocuvs expected rebuild-cgo, got %s\n' \
+        "$gpu_cuvs_action"
+    failures=$((failures + 1))
+fi
+clean_cgo
+(CONDA_PREFIX="$work/gpu-b" native begin "$repo" gpu debug 1)
+produce_outputs gpu
+(CONDA_PREFIX="$work/gpu-b" native record "$repo" gpu debug 1)
 
 # Both the compiler output and executable-side publication belong to the same
 # GPU generation. Content hashes, not mtimes alone, close restored-time drift.
@@ -536,8 +557,7 @@ produce_outputs gpu
 rm -f "$repo/mocl_kernel64.fatbin"
 expect_failure "missing staged GPU sidecar rejects verification" \
     env PATH="$work/bin:$PATH" CONDA_PREFIX="$work/gpu-b" \
-    "$repo/cgo/mo-native-provenance" verify "$repo" \
-        "$repo/cgo/libmo.dylib" darwin amd64 gpu debug 1
+    "$repo/cgo/mo-native-provenance" verify "$repo" darwin amd64 gpu debug 1
 gpu_missing_action=$(CONDA_PREFIX="$work/gpu-b" \
     native prepare "$repo" gpu debug 1)
 if [ "$gpu_missing_action" = rebuild-cgo ]; then
@@ -599,7 +619,7 @@ expect_action cpu debug 1 rebuild-cgo
 clean_cgo
 native begin "$repo" cpu debug 1
 expect_failure "an interrupted build generation is rejected" \
-    native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu debug 1
+    native verify "$repo" darwin amd64 cpu debug 1
 expect_action cpu debug 1 rebuild-cgo
 clean_cgo
 finish_build cpu debug 1
@@ -610,7 +630,7 @@ expect_action cpu debug 1 rebuild-cgo
 clean_cgo
 finish_build cpu debug 1
 expect_failure "dirty native builds remain local-only" \
-    native verify "$repo" "$repo/cgo/libmo.dylib" darwin amd64 cpu debug 1
+    native verify "$repo" darwin amd64 cpu debug 1
 
 if [ "$failures" -ne 0 ]; then
     printf '\n%d check(s) failed\n' "$failures"

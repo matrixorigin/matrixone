@@ -32,10 +32,10 @@ __pycache__/
 *.egg-info/
 
 # Ignore build artifacts
-cgo/*.o
-cgo/*.a
-cgo/*.so
-cgo/*.dylib
+cgo/**/*.o
+cgo/**/*.a
+cgo/**/*.so
+cgo/**/*.dylib
 /lib/
 /dict/
 /mo-service

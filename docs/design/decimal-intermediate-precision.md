@@ -135,7 +135,7 @@ Use Go 1.27's documented `-funcalign=64` linker option for amd64 executable
 builds. This keeps an unchanged function's instructions at the same cache-line
 offset when unrelated functions change size. Keep other architectures on their
 existing policy. Include the option consistently in the ordinary, prebuilt
-native, Darwin and musl link paths, retaining their existing native and version
+native and Darwin link paths, retaining their existing native and version
 flags. This changes padding, not arithmetic instructions or native libraries.
 The existing native provenance owner must rebuild if editing the Makefile
 invalidates its source receipt.
