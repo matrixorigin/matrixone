@@ -305,6 +305,20 @@ func (s *service) Lock(
 	return result, err
 }
 
+// A successful RPC alone does not prove an exact grant: an owner that
+// ignores ExactRows can report success on re-entry without promoting S to X.
+// Neither a proxy nor a forwarding service can acknowledge on its behalf.
+func checkExactRowGrant(ctx context.Context, exact bool, result *pb.Result) error {
+	if exact && !result.ExactRowsLocked {
+		// ErrLockConflict aborts the whole transaction. A statement-only
+		// rollback could leave the weaker lock live across subsequent DDL.
+		err := moerr.NewLockConflict(ctx)
+		err.SetDetail("exact row locks not confirmed by lock owner")
+		return err
+	}
+	return nil
+}
+
 // applyLockWaitTimeoutCeiling bounds missing or oversized wait budgets and
 // puts the effective absolute deadline in the returned options. Carrying that
 // deadline keeps local-to-remote/forward hops on one budget. Lock receives

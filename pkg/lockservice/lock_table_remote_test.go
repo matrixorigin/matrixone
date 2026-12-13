@@ -512,6 +512,50 @@ func TestLockRemote(t *testing.T) {
 	)
 }
 
+func TestRemoteExactRowsMissingGrantStillUnlocks(t *testing.T) {
+	unlocked := make(chan string, 1)
+	runRemoteLockTableTests(t, pb.LockTable{ServiceID: "s1", Table: 10}, func(s Server) {
+		s.RegisterMethodHandler(pb.Method_Lock, func(
+			_ context.Context, cancel context.CancelFunc, _ *pb.Request, resp *pb.Response, cs morpc.ClientSession,
+		) {
+			// A legacy owner returns success without confirming the requested mode.
+			writeResponse(getLogger(""), cancel, resp, nil, cs)
+		})
+		s.RegisterMethodHandler(pb.Method_Unlock, func(
+			_ context.Context, cancel context.CancelFunc, req *pb.Request, resp *pb.Response, cs morpc.ClientSession,
+		) {
+			unlocked <- string(req.Unlock.TxnID)
+			writeResponse(getLogger(""), cancel, resp, nil, cs)
+		})
+	}, func(l *remoteLockTable, _ Server) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		id := []byte("exact-rollback")
+		txn := newActiveTxn(id, string(id), newFixedSlicePool(32), "")
+		defer reuse.Free(txn, nil)
+		txn.Lock()
+		defer txn.Unlock()
+		opts := LockOptions{LockOptions: newTestRowSharedOptions().WithExactRows()}
+		var lockErr error
+		l.lock(ctx, txn, [][]byte{{1}}, opts, func(_ pb.Result, err error) {
+			lockErr = err
+		})
+		require.True(t, moerr.IsMoErrCode(lockErr, moerr.ErrLockConflict), "unexpected result: %v", lockErr)
+		require.ErrorContains(t, lockErr, "exact row locks not confirmed by lock owner")
+		h := txn.getHoldLocksLocked(l.bind.Group)
+		require.Contains(t, h.uncertainLockKeys[l.bind.Table], string([]byte{1}))
+		require.NoError(t, txn.closeWithoutFreeWithContext(ctx, id, timestamp.Timestamp{}, func(uint32, uint64) (lockTable, error) {
+			return l, nil
+		}, l.logger))
+		select {
+		case got := <-unlocked:
+			require.Equal(t, string(id), got)
+		default:
+			t.Fatal("rollback did not unlock the unconfirmed grant")
+		}
+	}, func(pb.LockTable) {})
+}
+
 func TestLockRemoteChecksBindChangedAfterRPC(t *testing.T) {
 	reqArrived := make(chan struct{})
 	releaseResp := make(chan struct{})

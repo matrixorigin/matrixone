@@ -6709,3 +6709,11 @@ func TestSubqueryInJoinOn(t *testing.T) {
 		"SELECT n_name FROM nation LEFT JOIN region ON r_regionkey = (SELECT MAX(r_regionkey) FROM region)",
 	})
 }
+
+func TestExactSnapshotLockScope(t *testing.T) {
+	for _, table := range []string{catalog.MO_SNAPSHOTS, catalog.MO_FEATURE_REGISTRY} {
+		require.True(t, requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Shared))
+		require.False(t, requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Exclusive))
+		require.False(t, requiresExactLockingReadRows("app", table, lockpb.LockMode_Shared))
+	}
+}
