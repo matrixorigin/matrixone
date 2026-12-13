@@ -119,12 +119,12 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 	t.Run("greater than or equal", func(t *testing.T) {
 		// Column: l_quantity range [1.0, 50.0]
 		// Filter: l_quantity >= 5.0
-		// Expected: (50 - 5 + 1) / (50 - 1) = 46/49 ≈ 0.939
+		// Expected: the proportion of the domain kept, (50 - 5) / (50 - 1) = 45/49 ≈ 0.918
 		expr := makeDecimalComparisonExpr(">=", 5.0, 2)
 
 		result := calcSelectivityByMinMaxForDecimal(">=", 1.0, 50.0, expr)
 
-		expected := (50.0 - 5.0 + 1) / (50.0 - 1.0)
+		expected := (50.0 - 5.0) / (50.0 - 1.0)
 		require.InDelta(t, expected, result, 0.01)
 		require.Greater(t, result, 0.9) // Should be close to 1
 	})
@@ -132,12 +132,12 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 	t.Run("less than or equal", func(t *testing.T) {
 		// Column: l_quantity range [1.0, 50.0]
 		// Filter: l_quantity <= 15.0
-		// Expected: (15 - 1 + 1) / (50 - 1) = 15/49 ≈ 0.306
+		// Expected: the proportion of the domain kept, (15 - 1) / (50 - 1) = 14/49 ≈ 0.286
 		expr := makeDecimalComparisonExpr("<=", 15.0, 2)
 
 		result := calcSelectivityByMinMaxForDecimal("<=", 1.0, 50.0, expr)
 
-		expected := (15.0 - 1.0 + 1) / (50.0 - 1.0)
+		expected := (15.0 - 1.0) / (50.0 - 1.0)
 		require.InDelta(t, expected, result, 0.01)
 	})
 
@@ -287,22 +287,19 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 
 	t.Run("greater than (single >)", func(t *testing.T) {
 		// Test ">" (not ">=")
-		// Note: The current implementation treats ">" and ">=" the same
-		// Both use: (max - val1 + 1) / (max - min)
+		// ">" and ">=" keep the same proportion of a continuous domain: (max - val1) / (max - min)
 		expr := makeDecimalComparisonExpr(">", 5.0, 2)
 		result := calcSelectivityByMinMaxForDecimal(">", 1.0, 50.0, expr)
-		// Actual implementation uses same formula as >=
-		expected := (50.0 - 5.0 + 1) / (50.0 - 1.0)
+		expected := (50.0 - 5.0) / (50.0 - 1.0)
 		require.InDelta(t, expected, result, 0.01)
 	})
 
 	t.Run("less than (single <)", func(t *testing.T) {
 		// Test "<" (not "<=")
-		// Note: The current implementation treats "<" and "<=" the same
+		// "<" and "<=" keep the same proportion of a continuous domain: (val1 - min) / (max - min)
 		expr := makeDecimalComparisonExpr("<", 15.0, 2)
 		result := calcSelectivityByMinMaxForDecimal("<", 1.0, 50.0, expr)
-		// Actual implementation uses same formula as <=
-		expected := (15.0 - 1.0 + 1) / (50.0 - 1.0)
+		expected := (15.0 - 1.0) / (50.0 - 1.0)
 		require.InDelta(t, expected, result, 0.01)
 	})
 
@@ -676,8 +673,8 @@ func TestDecimalLiteralScaleBugScenario(t *testing.T) {
 			"BUG: Selectivity for 'l_quantity >= 5' should be >50%%, got %.6f", result)
 		require.Less(t, result, 1.0)
 
-		// More precise check
-		expected := (max - 5.0 + 1) / (max - min)
+		// More precise check: the proportion of the domain kept
+		expected := (max - 5.0) / (max - min)
 		require.InDelta(t, expected, result, 0.01,
 			"Expected selectivity %.4f, got %.4f", expected, result)
 	})

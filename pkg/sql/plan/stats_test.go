@@ -849,6 +849,7 @@ func newStatsTestBuilderWithNDV(colName string, ndv float64) *QueryBuilder {
 func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 	statsCache := NewStatsCache()
 	stats := NewStatsInfo()
+	stats.TableName = "lineitem" // published statistics: bounds may prove a range keeps every row
 	stats.TableCnt = 300_000
 	stats.DataTypeMap["price"] = uint64(types.T_decimal64)
 	stats.MinValMap["price"] = 0.09
@@ -908,7 +909,8 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 	require.InDelta(t, wantInterval, estimateExprSelectivity(overlapping, builder, stats), 1e-12)
 
 	strongerLowerBound := and(decimalRange(0, ">=", 3500), decimalRange(0, ">=", 3600))
-	wantLowerBound := (99.99 - 36.0 + 1) / (99.99 - 0.09)
+	// A one-sided decimal range keeps the proportion of the domain past its bound (#34577).
+	wantLowerBound := (99.99 - 36.0) / (99.99 - 0.09)
 	require.InDelta(t, wantLowerBound, estimateExprSelectivity(strongerLowerBound, builder, stats), 1e-12)
 
 	contradictory := and(decimalRange(0, ">=", 5000), decimalRange(0, "<=", 4500))
@@ -921,8 +923,8 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 	// Predicates on different columns remain independent.
 	independent := and(decimalRange(0, ">=", 3600), decimalRange(1, "<=", 4500))
 	wantIndependent := andSelectivity(
-		(99.99-36.0+1)/(99.99-0.09),
-		(45.0-0.09+1)/(99.99-0.09),
+		(99.99-36.0)/(99.99-0.09),
+		(45.0-0.09)/(99.99-0.09),
 	)
 	require.InDelta(t, wantIndependent, estimateExprSelectivity(independent, builder, stats), 1e-12)
 
@@ -1019,24 +1021,24 @@ func TestRangeSelectivityClipsToDomain(t *testing.T) {
 func TestOneSidedRangeSelectivityClipsToDomain(t *testing.T) {
 	const empty = 1e-8
 	// [0, 100]: an integer column counts the kept values out of 101; a decimal column
-	// takes the interval estimate clipped to the domain.
+	// takes the proportion of the domain the bound keeps.
 	for _, tc := range []struct {
 		op           string
 		val          float64
 		integer, dec float64
 	}{
-		{"<", 50, 50.0 / 101, 0.51},
+		{"<", 50, 50.0 / 101, 0.5},
 		{"<", 100, 100.0 / 101, 1},
 		{"<", 150, 1, 1},
 		{"<=", 100, 1, 1},
-		{"<=", 0, 1.0 / 101, 0.01},
+		{"<=", 0, 1.0 / 101, empty},
 		{"<", 0, empty, empty},
 		{"<", -10, empty, empty},
-		{">", 50, 50.0 / 101, 0.51},
+		{">", 50, 50.0 / 101, 0.5},
 		{">", 0, 100.0 / 101, 1},
 		{">", -10, 1, 1},
 		{">=", 0, 1, 1},
-		{">=", 100, 1.0 / 101, 0.01},
+		{">=", 100, 1.0 / 101, empty},
 		{">", 100, empty, empty},
 		{">", 150, empty, empty},
 	} {
@@ -1047,7 +1049,7 @@ func TestOneSidedRangeSelectivityClipsToDomain(t *testing.T) {
 				calcSelectivityByMinMaxForDecimal(tc.op, 0, 100, makeDecimalComparisonExpr(tc.op, tc.val, 2)), 1e-12)
 		})
 	}
-	// A float column has no integer count: the interval estimate.
+	// A float column has no integer count: the proportion of the domain.
 	fl := func(op string, v float64) float64 {
 		return calcSelectivityByMinMax(op, 0, 100, types.T_float64, []*planpb.Literal{{Value: &planpb.Literal_Dval{Dval: v}}})
 	}

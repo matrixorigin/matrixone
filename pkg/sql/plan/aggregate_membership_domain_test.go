@@ -702,11 +702,15 @@ func TestAggregateMembershipCostsOnlyPublishedIntegerBounds(t *testing.T) {
 				NullCntMap:  tc.nullCounts,
 				DataTypeMap: map[string]uint64{"part": uint64(types.T_int32)},
 			})
-			// Ordinary scan costing counts the integer values the bound keeps (#34577);
-			// without an upper bound it keeps the default.
+			// Ordinary scan costing counts the integer values the bound keeps over the
+			// non-NULL rows (#34577). Without an upper bound, or with transient statistics
+			// whose bounds may not cover the counted rows, it keeps the default.
 			ordinary := 0.1
-			if tc.upperBounds != nil {
+			if tc.upperBounds != nil && tc.tableName != "" {
 				ordinary = 1
+				if nulls, ok := tc.nullCounts["part"]; ok && float64(nulls) <= 100000 {
+					ordinary = 1 - float64(nulls)/100000
+				}
 			}
 			require.Equal(t, ordinary, estimateNonEqualitySelectivity(DeepCopyExpr(expr), ">=", b), "ordinary scan costing")
 			expr.Selectivity = 0.1 // The ordinary scan has already priced this predicate.
