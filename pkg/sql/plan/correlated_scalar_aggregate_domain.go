@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // Pull-up groups by every inner operand of a correlated predicate. This
@@ -179,11 +180,14 @@ func domainNeedsOnlyGroupKeys(node *plan.Node, filters []*Expr) bool {
 func (builder *QueryBuilder) aggregateDomainFilters(
 	root int32, ctx *BindContext, columns []*Expr, subID int32, selective, total bool, demand *Expr,
 ) (map[int32]bool, []*Expr, bool) {
-	outerTags := builder.collectBindingTags(builder.qry.Nodes[root])
+	input := builder.qry.Nodes[root]
+	outerTags := builder.collectBindingTags(input)
 	var outerConditions []*Expr
 	if outerTags[ctx.groupTag] {
 		outerTags = map[int32]bool{ctx.groupTag: true, ctx.aggregateTag: true}
-	} else {
+	} else if input.NodeType != plan.Node_FILTER || !slices.Equal(input.FilterList, ctx.whereFilters) {
+		// While binding WHERE the filter is still pending. Once attached,
+		// its predicates are already checked and copied with the input.
 		outerConditions = splitPlanConjunctions(ctx.whereFilters)
 	}
 	for _, col := range columns {
@@ -290,11 +294,12 @@ func (builder *QueryBuilder) eagerQuantifiedLookup(id int32) bool {
 // A join above a grouped input is too late to prevent errors such as SUM
 // overflow. Keep each inner row exactly once if any demanded outer row
 // matches. The original aggregate and its empty-input semantics stay intact.
-func (builder *QueryBuilder) guardScalarAggregateInput(outerID, subID int32, ctx *BindContext, predicates []*Expr, demand *Expr) bool {
+func (builder *QueryBuilder) guardScalarAggregateInput(
+	outerID, subID int32, ctx *BindContext, predicates []*Expr, selective bool, demand *Expr,
+) bool {
 	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
 		return false
 	}
-	outerID = builder.aggregateDomainInput(outerID, ctx)
 	keys := DeepCopyExprList(predicates)
 	agg := builder.unwindScalarPredicates(subID, keys)
 	if agg == nil || agg.NodeType != plan.Node_AGG {
@@ -309,7 +314,7 @@ func (builder *QueryBuilder) guardScalarAggregateInput(outerID, subID int32, ctx
 	if !ok {
 		return false
 	}
-	_, filters, ok := builder.aggregateDomainFilters(outerID, ctx, columns, subID, true, false, demand)
+	_, filters, ok := builder.aggregateDomainFilters(outerID, ctx, columns, subID, selective, false, demand)
 	if !ok {
 		return false
 	}
@@ -357,17 +362,47 @@ func correlatedScalarDomainPredicateSafe(expr *plan.Expr) bool {
 	if expr == nil || !correlatedScalarDomainRepeatableExpr(expr) {
 		return false
 	}
-	if correlatedSetExpressionSafe(expr) {
+	// The aggregate proof also covers widening casts of string literals
+	// inserted by the binder and LIKE with a validated escape.
+	if existsAggregateExprErrorFree(expr) {
 		return true
 	}
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil {
 		return false
 	}
-	if fn.Func.ObjName == "cast" && len(fn.Args) == 2 && fn.Args[0] != nil &&
-		fn.Args[0].GetP() != nil && fn.Args[1] != nil && fn.Args[1].GetT() != nil {
-		_, _, integerTarget := integerTypeWidth(types.T(expr.Typ.Id))
-		return integerTarget
+	id, overload := function.DecodeOverloadID(fn.Func.Obj)
+	switch id {
+	case function.LOWER, function.UPPER, function.LENGTH, function.LENGTH_UTF8, function.REVERSE:
+		// These operations are total on strings. Their operands may still fail.
+		return hasNonNilFunctionArgs(fn, 1) && types.T(fn.Args[0].Typ.Id).IsMySQLString() &&
+			correlatedScalarDomainPredicateSafe(fn.Args[0])
+	case function.IN, function.NOT_IN:
+		// A bound list of text literals can contain the same widening casts
+		// as an equality. Keep nonconstant lists out of the copied input.
+		if !hasNonNilFunctionArgs(fn, 2) || !correlatedScalarDomainPredicateSafe(fn.Args[0]) {
+			return false
+		}
+		if list := fn.Args[1].GetList(); list != nil {
+			for _, item := range list.List {
+				if stripConstLiteralCasts(item).GetLit() == nil || !existsAggregateExprErrorFree(item) {
+					return false
+				}
+			}
+			return true
+		}
+		return fn.Args[1].GetVec() != nil
+	case function.CAST:
+		if integerComparisonPromotion(expr) {
+			return correlatedScalarDomainPredicateSafe(fn.Args[0])
+		}
+		if !hasNonNilFunctionArgs(fn, 2) || fn.Args[0].GetP() == nil || fn.Args[1].GetT() == nil {
+			return false
+		}
+		// Bound comparison parameters are fixed for this execution.
+		target := types.T(expr.Typ.Id)
+		return target.IsInteger() || overload == 0 && target == types.T_varchar &&
+			types.T(fn.Args[0].Typ.Id) == types.T_text && expr.Typ.Width == types.MaxVarcharLen
 	}
 	if !paginationBooleanOperator(fn.Func.ObjName) {
 		return false

@@ -208,8 +208,15 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				return false
 			}
 		case plan.Node_JOIN:
-			if len(node.Children) != 2 || len(node.BindingTags) != 0 || len(node.ProjectList) != 0 ||
-				(node.JoinType != plan.Node_INNER && node.JoinType != plan.Node_LEFT && node.JoinType != plan.Node_RIGHT) {
+			// The branch must use the marker. Its children and predicates
+			// still have to pass the usual safety checks.
+			mark := forAggregate && node.JoinType == plan.Node_MARK &&
+				!node.IsRightJoin && !node.IsEnd && len(node.BindingTags) == 1 &&
+				len(node.FilterList) == 0 && len(node.BlockFilterList) == 0 &&
+				slices.ContainsFunc(filters, func(e *Expr) bool { return containsTag(e, node.BindingTags[0]) })
+			ordinary := len(node.BindingTags) == 0 &&
+				(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT)
+			if len(node.Children) != 2 || len(node.ProjectList) != 0 || !mark && !ordinary {
 				return false
 			}
 		case plan.Node_AGG:

@@ -2376,6 +2376,21 @@ func TestQuantifiedCorrelatedAggregateGuard(t *testing.T) {
 		_, err := runOneStmt(NewMockOptimizer(true), t, prefix+op+" "+lookup+suffix)
 		require.NoError(t, err, op)
 	}
+	// Grouping by an unrelated column does not rebind either lookup.
+	_, err := runOneStmt(NewMockOptimizer(true), t, prefix+"in "+lookup+suffix+" group by o.n_name")
+	require.NoError(t, err)
+
+	// The EXISTS result controls the aggregate even when the lookup itself
+	// uses a different column. Replaying a volatile guard could change it.
+	for _, guard := range []string{
+		"exists (select 1 from tpch.region g where g.r_regionkey = o.n_nationkey and rand() > 0.5)",
+		"exists (select 1 from tpch.region g where g.r_regionkey = o.n_nationkey) and rand() > 0.5",
+	} {
+		sql := "select sum(case when " + guard + " then case when o.n_regionkey in " + lookup + suffix + " group by o.n_nationkey"
+		_, err := runOneStmt(NewMockOptimizer(true), t, sql)
+		require.ErrorContains(t, err, "without a safe input domain", sql)
+	}
+
 	// The original scalar, a computed result and a range do not qualify
 	// for the direct equality lookup used by quantified comparisons.
 	for _, comparison := range []string{

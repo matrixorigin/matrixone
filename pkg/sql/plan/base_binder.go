@@ -509,7 +509,13 @@ const (
 	TimeWindowEnd   = "_wend"
 )
 
-func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (expr *plan.Expr, err error) {
+func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
+	return b.resolveColRef(astExpr, depth, isRoot, nil)
+}
+
+// A subquery in an aggregate argument runs before grouping. Its outer
+// columns belong to the input, even when they are also GROUP BY keys.
+func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool, aggregateInput *BindContext) (expr *plan.Expr, err error) {
 	if b.ctx == nil {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", astExpr.ColNameOrigin())
 	}
@@ -585,12 +591,17 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 	}
 
-	if groupPos, ok := b.correlatedGroupByColPos(depth, name, table, col); ok {
-		if err != nil {
-			errutil.ReportError(b.GetContext(), err)
-			return nil, err
+	if depth > 0 {
+		if groupPos, ok := b.correlatedGroupByColPos(name, table, col); ok {
+			if err != nil {
+				errutil.ReportError(b.GetContext(), err)
+				return nil, err
+			}
+			if aggregateInput == nil {
+				return b.groupedColumnRef(groupPos, depth)
+			}
+			aggregateInput.aggregateInputRebound = true
 		}
-		return b.groupedColumnRef(groupPos, depth)
 	}
 
 	if colPos != NotFound {
@@ -601,7 +612,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 		// Display-wrapped special columns historically do not participate in
 		// this binder's bare-column accounting.
-		if rawSpecial || !isEnumOrSetPlanType(typ) {
+		if aggregateInput == nil && (rawSpecial || !isEnumOrSetPlanType(typ)) {
 			b.boundCols = append(b.boundCols, table+"."+col)
 		}
 		if !rawSpecial {
@@ -675,8 +686,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	return
 }
 
-func (b *baseBinder) correlatedGroupByColPos(depth int32, astName, table, col string) (int32, bool) {
-	if depth == 0 || b.ctx == nil || len(b.ctx.groupByAst) == 0 {
+func (b *baseBinder) correlatedGroupByColPos(astName, table, col string) (int32, bool) {
+	if len(b.ctx.groupByAst) == 0 {
 		return 0, false
 	}
 	if pos, ok := b.ctx.groupByAst[astName]; ok && int(pos) < len(b.ctx.groups) {
@@ -728,7 +739,10 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	// also specifies FOR UPDATE.
 	savedIsForUpdate := b.builder.isForUpdate
 	b.builder.isForUpdate = false
+	previous := b.ctx.bindingSubquery
+	b.ctx.bindingSubquery = subCtx
 	defer func() {
+		b.ctx.bindingSubquery = previous
 		b.builder.isForUpdate = savedIsForUpdate
 	}()
 
