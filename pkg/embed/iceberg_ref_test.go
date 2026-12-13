@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/catalog"
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
@@ -39,8 +40,18 @@ import (
 
 type embeddedIcebergPublishSQL struct {
 	sqliceberg.InternalSQLExecutorAdapter
+	loseNextAdmission  atomic.Bool
 	failNextFinish     atomic.Bool
 	loseFinishResponse bool
+}
+
+func (e *embeddedIcebergPublishSQL) ExecTxn(ctx context.Context, fn func(sqliceberg.SQLExecutor) error) error {
+	loseResponse := e.loseNextAdmission.Swap(false)
+	err := e.InternalSQLExecutorAdapter.ExecTxn(ctx, fn)
+	if err != nil || !loseResponse {
+		return err
+	}
+	return moerr.NewTxnUnknown(ctx, "committed-publish-admission")
 }
 
 func (e *embeddedIcebergPublishSQL) Exec(ctx context.Context, stmt string) (uint64, error) {
@@ -281,6 +292,47 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	if deleteRows {
 		stmt = "delete from " + main + " where id = 1"
 	}
+	jobs := fmt.Sprintf(" from mo_catalog.mo_iceberg_publish_jobs where account_id = %d and target_catalog_id = %d", fixture.accountID, fixture.catalogID)
+	otherJob := model.PublishJob{
+		JobID: "unrelated-publish", AccountID: uint32(fixture.accountID), TargetCatalogID: fixture.catalogID,
+		TargetNamespace: "sales", TargetTable: "typed_refs", Status: "running", Version: 1,
+	}
+	require.NoError(t, store.InsertPublishJob(ctx, otherJob))
+	// A second registration of the same job must leave its current owner in place.
+	require.Error(t, store.InsertPublishJob(ctx, otherJob))
+
+	failedWrites := []string{stmt}
+	if deleteRows {
+		stage := fixture.databaseName + ".ref_stage"
+		require.NoError(t, exec("create table "+stage+" (id bigint, hidden_key bigint, bucket bigint, amount bigint)"))
+		require.NoError(t, exec("insert into "+stage+" values (2,20,2,200)"))
+		failedWrites = append(failedWrites,
+			"update "+main+" set amount = amount + 100 where id = 2",
+			"merge into "+main+" as t using "+stage+" as s on t.id = s.id when matched then update set hidden_key = s.hidden_key, bucket = s.bucket, amount = s.amount",
+			"insert overwrite "+main+" select id, hidden_key, bucket, amount from "+stage)
+	}
+
+	var count int
+	for _, failedWrite := range failedWrites {
+		auditSQL.loseNextAdmission.Store(true)
+		// An unknown outcome can leave this connection's transaction unusable.
+		// Each failure exercises the statement from a fresh SQL connection.
+		failedDB := openIcebergRootTestDB(t, c)
+		_, err := failedDB.ExecContext(ctx, failedWrite)
+		require.NoError(t, failedDB.Close())
+		require.ErrorContains(t, err, "committed-publish-admission", failedWrite)
+		require.False(t, auditSQL.loseNextAdmission.Load())
+		require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running' and job_id <> 'unrelated-publish'").Scan(&count))
+		require.Zero(t, count, failedWrite)
+	}
+	mu.Lock()
+	commitCount = commits
+	mu.Unlock()
+	require.Equal(t, 1, commitCount, "admission failures must never reach the external catalog")
+	require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running' and job_id = 'unrelated-publish'").Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, store.RemoveRunningPublishJob(ctx, otherJob))
+
 	writeDone := make(chan error, 1)
 	go func() {
 		_, err := frontendDB.ExecContext(ctx, stmt)
@@ -308,8 +360,6 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	_, err = observer.ExecContext(ctx, drop)
 	require.ErrorContains(t, err, "still has dependent metadata: publish jobs")
 
-	var count int
-	jobs := fmt.Sprintf(" from mo_catalog.mo_iceberg_publish_jobs where account_id = %d and target_catalog_id = %d", fixture.accountID, fixture.catalogID)
 	require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running'").Scan(&count))
 	require.Equal(t, 1, count)
 	require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'committed'").Scan(&count))

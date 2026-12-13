@@ -16,8 +16,11 @@ package iceberg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
@@ -386,10 +389,39 @@ func (d *DAO) InsertPublishJob(ctx context.Context, job model.PublishJob) error 
 	if err := ValidatePublishJob(ctx, job); err != nil {
 		return err
 	}
-	return d.publishCatalogDependency(ctx, job.AccountID, job.TargetCatalogID, func(exec SQLExecutor) error {
-		_, err := exec.Exec(ctx, InsertPublishJobSQL(job))
+	// Before an external commit is attempted, the running job's otherwise empty
+	// commit ID holds an admission token. Terminal audit replaces it with the
+	// external result. A duplicate job ID cannot confer ownership of the row.
+	var admissionToken string
+	if job.Status == "running" && defaultVersion(job.Version) == 1 && job.CommitID == "" {
+		admissionToken = "mo-admission:" + uuid.NewString()
+		job.CommitID = admissionToken
+	}
+	inserted := false
+	err := d.publishCatalogDependency(ctx, job.AccountID, job.TargetCatalogID, func(exec SQLExecutor) error {
+		affected, err := exec.Exec(ctx, InsertPublishJobSQL(job))
+		inserted = err == nil && affected == 1
 		return err
 	})
+	if err == nil || admissionToken == "" || !inserted {
+		return err
+	}
+
+	// The INSERT succeeded inside the transaction but commit or its visibility
+	// wait failed. Acquire the same catalog lock in a fresh transaction to
+	// order cleanup after that admission resolves. The token keeps zero-row
+	// retries safe even if a different attempt has acquired the same job ID.
+	cleanupErr := retryPublishJobFinalization(ctx, func(ctx context.Context) error {
+		return d.publishCatalogDependency(ctx, job.AccountID, job.TargetCatalogID, func(exec SQLExecutor) error {
+			_, err := exec.Exec(ctx, fmt.Sprintf("delete from mo_catalog.%s where %s and commit_id = %s",
+				TablePublishJobs, runningPublishJobPredicate(job), quoteSQLString(admissionToken)))
+			return err
+		})
+	})
+	if cleanupErr != nil {
+		return errors.Join(err, fmt.Errorf("clean up unacknowledged Iceberg publish admission: %w", cleanupErr))
+	}
+	return err
 }
 
 func (d *DAO) FinishPublishJob(ctx context.Context, job model.PublishJob) error {

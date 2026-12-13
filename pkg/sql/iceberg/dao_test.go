@@ -16,6 +16,7 @@ package iceberg
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/dml"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
@@ -67,6 +69,53 @@ type transactionalFakeExec struct {
 func (f *transactionalFakeExec) ExecTxn(ctx context.Context, fn func(SQLExecutor) error) error {
 	f.txnCalls++
 	return fn(f)
+}
+
+type ambiguousPublishExec struct {
+	fakeExec
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (e *ambiguousPublishExec) ExecTxn(ctx context.Context, fn func(SQLExecutor) error) error {
+	e.calls++
+	if e.calls == 2 {
+		return errors.New("injected transient cleanup transaction failure")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := fn(&e.fakeExec); err != nil {
+		return err
+	}
+	if e.calls == 1 {
+		e.cancel()
+		return moerr.NewTxnUnknown(ctx, "publish-admission")
+	}
+	return nil
+}
+
+func TestInsertPublishJobRetriesCompensationAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	job := model.PublishJob{
+		JobID: "job-1", TargetCatalogID: 7, TargetNamespace: "sales", TargetTable: "orders",
+		Status: "running", Version: 1,
+	}
+	exec := &ambiguousPublishExec{cancel: cancel}
+	err := NewDAO(exec).InsertPublishJob(ctx, job)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.NotNil(t, moerr.FindTxnUnknown(err))
+	require.ErrorContains(t, err, "publish-admission")
+	require.NotContains(t, err.Error(), "cleanup transaction failure")
+	require.Equal(t, 3, exec.calls)
+	require.Len(t, exec.sqls, 4)
+	require.Equal(t, exec.sqls[0], exec.sqls[2])
+	require.Contains(t, exec.sqls[0], "for update")
+	require.Contains(t, exec.sqls[3], "job_id = 'job-1' and status = 'running' and version = 1 and commit_id = 'mo-admission:")
+	_, token, found := strings.Cut(exec.sqls[3], "commit_id = ")
+	require.True(t, found)
+	require.Contains(t, exec.sqls[1], token)
 }
 
 type zeroAffectedExec struct {
