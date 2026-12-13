@@ -1343,6 +1343,17 @@ func TestDirectCorrelatedScalarProjectionUsesMatchMarker(t *testing.T) {
 	}
 }
 
+func TestReboundScalarAggregateRedundantLimit(t *testing.T) {
+	for _, clause := range []string{"limit 1", "order by 1 limit 1", "order by 1 limit 2 offset 0"} {
+		t.Run(clause, func(t *testing.T) {
+			_, err := runOneStmt(NewMockOptimizer(true), t,
+				"select n.n_regionkey, sum((select sum(r.r_regionkey) from tpch.region r "+
+					"where r.r_regionkey = n.n_regionkey "+clause+")) from tpch.nation n group by n.n_regionkey")
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestCorrelatedScalarAggregateProjectionRunsAfterJoin(t *testing.T) {
 	logicPlan, err := runOneStmt(NewMockOptimizer(true), t,
 		"select n.n_nationkey, (select coalesce(sum(r.r_regionkey), 0) from tpch.region r where r.r_regionkey = n.n_regionkey) as total from tpch.nation n")
