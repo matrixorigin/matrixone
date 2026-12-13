@@ -115,7 +115,9 @@ func claimStageSlot(path string, flock stageFlock) (*os.File, error) {
 // locking: a reclaimer may have unlinked the name between open and flock.
 func lockStage(path string, flags int, flock stageFlock) (*os.File, error) {
 	f, err := os.OpenFile(path, flags|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
-	if os.IsNotExist(err) && flags == 0 {
+	// An occupied slot may disappear or be private to another writer.
+	// Only a reopen can skip it. Creation errors belong to this writer.
+	if flags == 0 && (os.IsNotExist(err) || os.IsPermission(err)) {
 		return nil, nil
 	}
 	if err != nil {

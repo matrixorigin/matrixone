@@ -135,6 +135,31 @@ func TestExclusiveStageCleanup(t *testing.T) {
 	})
 }
 
+func TestExclusiveStagePermissions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can bypass file permissions")
+	}
+	dir := t.TempDir()
+	occupied := filepath.Join(dir, ".tmp.mo+0.mofstemp")
+	require.NoError(t, os.WriteFile(occupied, []byte("other writer"), 0400))
+
+	// With two slots the next probe must reach the free slot.
+	s, err := claimExclusiveStage(dir, 0, 2)
+	require.NoError(t, err)
+	defer s.discard()
+	require.NotEqual(t, occupied, s.file.Name())
+	data, err := os.ReadFile(occupied)
+	require.NoError(t, err)
+	require.Equal(t, "other writer", string(data))
+
+	// Failure to create a new file is a directory error, not contention.
+	blocked := t.TempDir()
+	require.NoError(t, os.Chmod(blocked, 0500))
+	defer os.Chmod(blocked, 0700)
+	_, err = claimExclusiveStage(blocked, 0, 2)
+	require.ErrorIs(t, err, os.ErrPermission)
+}
+
 func TestExclusiveStageRestart(t *testing.T) {
 	if dir := os.Getenv("MO_TEST_STAGE_DIR"); dir != "" {
 		s, err := claimExclusiveStage(dir, 0, 1)
