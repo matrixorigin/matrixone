@@ -29,6 +29,14 @@ select o.grp, sum((select coalesce(max(i.outer_id), 7) from nested_agg_inner i w
 from nested_agg_outer o group by o.grp order by o.grp;
 select o.grp, sum((select coalesce(max(i.outer_id), 7) from nested_agg_inner i where i.outer_id = o.grp order by 1)) as sorted_total
 from nested_agg_outer o group by o.grp order by o.grp;
+-- The skipped key overflows, and the missing key must still contribute NULL.
+select o.grp, sum((select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp order by 1 limit 1)) as limited_sum
+from nested_agg_outer o where o.grp > 1 group by o.grp order by o.grp;
+-- HAVING can reject the implicit row. Without HAVING, COUNT returns zero.
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp having count(*) > 0 limit 1)) as filtered_count
+from nested_agg_outer o group by o.grp order by o.grp;
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp order by 1 limit 2 offset 0)) as kept_count
+from nested_agg_outer o group by o.grp order by o.grp;
 select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id > o.grp order by count(*) + 1 limit 1)) as paged_total
 from nested_agg_outer o group by o.grp order by o.grp;
 

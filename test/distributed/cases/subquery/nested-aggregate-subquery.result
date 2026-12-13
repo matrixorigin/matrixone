@@ -40,6 +40,23 @@ grp	sorted_total
 1	2
 2	2
 3	14
+select o.grp, sum((select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp order by 1 limit 1)) as limited_sum
+from nested_agg_outer o where o.grp > 1 group by o.grp order by o.grp;
+grp	limited_sum
+2	2
+3	null
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp having count(*) > 0 limit 1)) as filtered_count
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	filtered_count
+1	4
+2	1
+3	null
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp order by 1 limit 2 offset 0)) as kept_count
+from nested_agg_outer o group by o.grp order by o.grp;
+grp	kept_count
+1	4
+2	1
+3	0
 select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id > o.grp order by count(*) + 1 limit 1)) as paged_total
 from nested_agg_outer o group by o.grp order by o.grp;
 grp	paged_total
