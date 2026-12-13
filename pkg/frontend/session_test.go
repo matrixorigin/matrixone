@@ -1344,8 +1344,14 @@ func TestSession_Migrate(t *testing.T) {
 			err := Migrate(t.Context(), s, &query.MigrateConnToRequest{
 				Principal: principal, DB: db, LastInsertIDExported: true,
 				UserDefinedVarsExported: true,
-				SetVarStmts:             []string{"set sql_mode = 'NO_BACKSLASH_ESCAPES'", `set optimizer_hints='a\qb'`},
-				PrepareStmts:            []*query.PrepareStmt{{Name: "d", SQL: "do @x := database()"}},
+				UserDefinedVars: []*query.MigrateUserDefinedVar{{
+					Name: "color", Value: plan2.MakePlan2StringConstExprWithType("snapshot"),
+				}},
+				SetVarStmts: []string{
+					"SET sql_mode='NO_BACKSLASH_ESCAPES'", `SET optimizer_hints='a\qb'`,
+					"SET sql_mode='NO_BACKSLASH_ESCAPES'", `SET @dir='C:\', sql_select_limit=7, @color='#fff'`,
+				},
+				PrepareStmts: []*query.PrepareStmt{{Name: "d", SQL: "do @x := database()"}},
 			})
 			if db != "" {
 				// USE normalizes the system database to "mysql".
@@ -1361,6 +1367,14 @@ func TestSession_Migrate(t *testing.T) {
 			hints, err := s.GetSessionSysVar("optimizer_hints")
 			require.NoError(t, err)
 			require.Equal(t, `a\qb`, hints)
+			limit, err := s.GetSessionSysVar("sql_select_limit")
+			require.NoError(t, err)
+			require.Equal(t, uint64(7), limit)
+			color, err := s.GetUserDefinedVar("color")
+			require.NoError(t, err)
+			require.Equal(t, "snapshot", color.Value)
+			_, err = s.GetUserDefinedVar("dir")
+			require.ErrorContains(t, err, "does not exist")
 		}
 	})
 

@@ -15,6 +15,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"strings"
 
@@ -93,6 +94,41 @@ func sendRespContext(ctx context.Context, r []byte, c chan<- []byte) {
 	}
 }
 
+// needsQueryCapture checks a fragmented client command. ALTER ACCOUNT CONFIG
+// can also produce a SetVar, and UPGRADE must be intercepted before forwarding.
+func needsQueryCapture(msg []byte) bool {
+	if !isCmdQuery(msg) {
+		return false
+	}
+	sql := bytes.TrimLeft(msg[preRecvLen:], " \t\r\n;")
+	if len(sql) > 0 && (sql[0] == '/' || sql[0] == '-' || sql[0] == '#') {
+		// Let the MySQL scanner distinguish executable and ordinary comments.
+		s := mysql.NewScanner(dialect.MYSQL, string(sql))
+		defer mysql.PutScanner(s)
+		token, word := s.Scan()
+		for token == ';' {
+			token, word = s.Scan()
+		}
+		if token == mysql.LEX_ERROR {
+			return true
+		}
+		sql = []byte(word)
+	}
+	// The read may have ended before or in the middle of the keyword.
+	if len(sql) == 0 {
+		return true
+	}
+	for _, keyword := range [...]string{"set", "alter", "upgrade"} {
+		n := min(len(sql), len(keyword))
+		if bytes.EqualFold(sql[:n], []byte(keyword[:n])) {
+			return true
+		}
+	}
+	return false
+}
+
+const noBackslashEscapes = "NO_BACKSLASH_ESCAPES"
+
 // makeEvent parses an event from message bytes. If we got no
 // supported event, just return nil. If the second return value
 // is true, means that the message has been consumed completely,
@@ -109,11 +145,10 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 			// A trailing backslash can hide a closing quote in the default mode.
 			// Only recover a single SET. Never consume a command on this fallback.
 			if strings.Contains(sql, "\\") {
-				const mode = "NO_BACKSLASH_ESCAPES"
-				if stmt, err := mysql.ParseOneWithSQLMode(context.Background(), sql, 0, mode); err == nil {
+				if stmt, err := mysql.ParseOneWithSQLMode(context.Background(), sql, 0, noBackslashEscapes); err == nil {
 					defer stmt.Free()
 					if set, ok := stmt.(*tree.SetVar); ok {
-						return makeSetVarEvent(sql, set, mode), false
+						return makeSetVarEvent(sql, set, noBackslashEscapes), false
 					}
 				}
 			}
@@ -171,15 +206,45 @@ type setVarEvent struct {
 	// Only the target's system-assignment filter may replay systemStmt,
 	// after it installs the evaluated user variables.
 	systemStmt string
+	// A change of SQL mode controls how subsequent journal entries parse.
+	changesSQLMode bool
 }
 
 // makeSetVarEvent creates an event with TypeSetVar type.
 func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
-	return &setVarEvent{
-		baseEvent:  baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
-		stmt:       stmt,
-		systemStmt: systemSetSQL(stmt, parsed.Assignments, mode),
+	e := &setVarEvent{
+		baseEvent:      baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
+		stmt:           stmt,
+		systemStmt:     systemSetSQL(stmt, parsed.Assignments, mode),
+		changesSQLMode: setsSQLMode(parsed),
 	}
+	// A successful default parse can still hide assignments inside a
+	// string. If the projections disagree, let migrationSystemSet split
+	// the original SQL under the destination's restored mode.
+	if mode != "" || (!strings.Contains(stmt, `\'`) && !strings.Contains(stmt, `\"`)) {
+		return e
+	}
+	other, err := mysql.ParseOneWithSQLMode(context.Background(), stmt, 0, noBackslashEscapes)
+	if err != nil {
+		return e
+	}
+	defer other.Free()
+	if set, ok := other.(*tree.SetVar); ok {
+		e.changesSQLMode = e.changesSQLMode || setsSQLMode(set)
+		if systemSetSQL(stmt, set.Assignments, noBackslashEscapes) != e.systemStmt {
+			e.systemStmt = stmt
+		}
+	}
+	return e
+}
+
+func setsSQLMode(set *tree.SetVar) bool {
+	for _, a := range set.Assignments {
+		if a.System && strings.EqualFold(a.Name, "sql_mode") {
+			return true
+		}
+	}
+	return false
 }
 
 // The proxy doesn't know the session's SQL mode. Keep literal bytes intact

@@ -545,11 +545,13 @@ func TestSetPacketCaptureMigration(t *testing.T) {
 }
 
 func TestRejectedSetMigration(t *testing.T) {
+	const mode = "SET sql_mode='NO_BACKSLASH_ESCAPES'"
+	const mixed = `SET @dir='C:\', sql_select_limit=7, @color='#fff'`
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
 	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
 		assert.Equal(t, []string{
 			"set autocommit=1", "set time_zone = '+01:00'",
-			"set sql_mode = 'NO_BACKSLASH_ESCAPES'", `SET optimizer_hints='a\qb'`,
+			mode, `SET optimizer_hints='a\qb'`, mode, mixed,
 		}, req.MigrateConnToRequest.SetVarStmts)
 		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{PrincipalVerified: true, Success: true}
 		return nil
@@ -567,7 +569,7 @@ func TestRejectedSetMigration(t *testing.T) {
 		require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
 		for _, stmt := range []string{
 			"set @skip=1, time_zone = '+01:00'",
-			"set sql_mode = 'NO_BACKSLASH_ESCAPES'", `SET optimizer_hints='a\qb'`,
+			mode, `SET optimizer_hints='a\qb'`, mode, mixed,
 		} {
 			trackSetForTest(t, cc, stmt)
 			cc.tun.trackServerResponse(makeOKPacket(8))

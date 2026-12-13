@@ -15,9 +15,12 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"math"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/lni/goutils/leaktest"
@@ -118,6 +121,63 @@ func TestMySQLConnPreRecv(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 13, size)
 	})
+}
+
+type gatedPacketTail func([]byte) (int, error)
+
+func (read gatedPacketTail) Read(p []byte) (int, error) { return read(p) }
+
+func TestSplitClientCommandStreaming(t *testing.T) {
+	const split = 11
+	for _, tc := range []struct {
+		cmd    MySQLCmd
+		sql    string
+		size   int
+		stream bool
+	}{
+		{cmdQuery, "SELECT 1", 2059, true},
+		{cmdQuery, "SET autocommit=0", 2059, false},
+		{cmdQuery, "  SeLeCt 1", 2058, true},
+		{cmdQuery, "#\nSELECT 1", 2059, true},
+		{cmdQuery, "    sEt autocommit=0", 2058, false},
+		{cmdQuery, "/* client */ SET @x=1", 2059, false},
+		{cmdQuery, "/*! SET @x=1 */", 2059, false},
+		{cmdQuery, "upgrade account all", 2059, false},
+		{cmdStmtPrepare, "SET @prepared=1", 2059, true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			wire := makeSimplePacket(tc.sql + strings.Repeat(" ", tc.size-preRecvLen-len(tc.sql)))
+			wire[mysqlHeadLen] = byte(tc.cmd)
+			var dst bytes.Buffer
+			// Only release the tail after checking what the backend has already
+			// received. Read and Write run on the same goroutine.
+			tail := bytes.NewReader(wire[split:])
+			reader := io.MultiReader(bytes.NewReader(wire[:split]), gatedPacketTail(func(p []byte) (int, error) {
+				if tc.stream {
+					require.Equal(t, wire[:len(wire)-tail.Len()], dst.Bytes())
+				} else {
+					require.Zero(t, dst.Len())
+				}
+				return tail.Read(p)
+			}))
+			src := newMsgBuf(connClientName, reader, 0, nil, nil, false, 1)
+			size, err := src.preRecv()
+			require.NoError(t, err)
+			require.Equal(t, tc.size, size)
+			if tc.stream {
+				require.Equal(t, wire[:split], src.readAvailBuf())
+			} else {
+				require.Equal(t, wire, src.readAvailBuf(), "capture before request tracking")
+			}
+			tun := &tunnel{}
+			commit := tun.trackClientRequest(src.readAvailBuf())
+			handled, err := src.sendTo(t.Context(), &dst, commit.singlePacket)
+			require.NoError(t, err)
+			require.False(t, handled)
+			require.Equal(t, wire, dst.Bytes())
+			require.False(t, tun.journalIncomplete.Load())
+		})
+	}
 }
 
 func TestMySQLConnReceive(t *testing.T) {

@@ -451,9 +451,14 @@ func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
 		t.markAmbiguousLocked()
 		return commit
 	}
-	commit.singlePacket = mysqlPacketPayloadLength(msg) < int(frontend.MaxPayloadSize)
-	if !commit.singlePacket || len(msg) < mysqlHeadLen+mysqlPacketPayloadLength(msg) {
+	payloadLen := mysqlPacketPayloadLength(msg)
+	commit.singlePacket = payloadLen < int(frontend.MaxPayloadSize)
+	if !commit.singlePacket || (len(msg) < mysqlHeadLen+payloadLen && needsQueryCapture(msg)) {
 		t.journalIncomplete.Store(true)
+	}
+	// An oversized query cannot be inspected for administrative statements.
+	if t.connCacheEnabled && isCmdQuery(msg) && mysqlHeadLen+payloadLen > defaultBufLen+defaultExtraBufLen {
+		t.markCacheIdentityChanged()
 	}
 	if !commit.singlePacket {
 		s.requestContinuation = true
@@ -1534,21 +1539,11 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe, ready <-chan struct{}) (
 		}
 		packetSize, re := p.src.preRecv()
 		// A fragmented packet may leave only its four-byte header in the buffer.
-		// c2s needs the command and prepared-statement identifiers for request
-		// tracking. s2c needs a bounded prefix containing both length-encoded OK
-		// fields and its status flags;
-		// otherwise a fragmented terminal response would never release request
-		// ownership and every later clean QUIT would unnecessarily miss cache.
-		if re == nil && packetSize >= preRecvLen {
-			var prefixLen int
-			if p.name == pipeServerToClient {
-				const responseTrackingPrefixLen = mysqlHeadLen + 1 + 9 + 9 + 2
-				prefixLen = min(packetSize, responseTrackingPrefixLen)
-			} else {
-				const requestTrackingPrefixLen = mysqlHeadLen + 1 + 4 + 2
-				prefixLen = min(packetSize, requestTrackingPrefixLen)
-			}
-			re = p.src.receiveAtLeast(prefixLen)
+		// A fragmented terminal response still needs both length-encoded OK
+		// fields and its status flags to release request ownership.
+		if re == nil && packetSize >= preRecvLen && p.name == pipeServerToClient {
+			const responseTrackingPrefixLen = mysqlHeadLen + 1 + 9 + 9 + 2
+			re = p.src.receiveAtLeast(min(packetSize, responseTrackingPrefixLen))
 		}
 		p.mu.Lock()
 		defer p.mu.Unlock()

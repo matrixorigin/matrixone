@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -195,11 +196,17 @@ func (b *msgBuf) preRecv() (int, error) {
 	}
 
 	size := bodyLen + mysqlHeadLen
-	// Capture the whole command before request tracking. Larger packets keep
-	// the streaming path and cannot be relied on for SET replay.
-	if b.readAvail() < size && size <= len(b.buf) && b.name == connClientName && b.buf[b.begin+3] == 0 {
-		if err := b.receiveAtLeast(size); err != nil {
+	if b.name == connClientName && b.readAvail() < size {
+		// Request tracking needs the command, statement ID and parameter ID.
+		// Use that same prefix to decide whether the event needs the whole SQL.
+		const requestTrackingPrefixLen = preRecvLen + 4 + 2
+		if err := b.receiveAtLeast(min(size, requestTrackingPrefixLen, len(b.buf))); err != nil {
 			return 0, err
+		}
+		if b.readAvail() < size && size <= len(b.buf) && b.buf[b.begin+3] == 0 && needsQueryCapture(b.readAvailBuf()) {
+			if err := b.receiveAtLeast(size); err != nil {
+				return 0, err
+			}
 		}
 	}
 	return size, nil
@@ -278,9 +285,10 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 		panic(fmt.Sprintf("%d bytes have to be read", mysqlHeadLen))
 	}
 
-	// Try to consume the message synchronously.
+	// Client events were captured before request tracking. Stream all other
+	// client packets immediately, including tails smaller than extraLen.
 	extraLen := 0
-	if dataLeft > 0 && dataLeft < b.extraLen {
+	if b.name != connClientName && dataLeft > 0 && dataLeft < b.extraLen {
 		// If the available part can hold the left data, receive it and save
 		// the data at the position of writePos.
 		extraLen, err = io.ReadFull(b.src, b.buf[writePos:writePos+dataLeft])
@@ -297,14 +305,23 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 	// add debug logs
 	b.debugLogs(b.buf[readPos:writePos], dataLeft)
 
-	if singlePacketRequest && dataLeft == 0 && b.name == connClientName {
-		handled, err = b.consumeClient(ctx, b.buf[readPos:writePos])
-		if err != nil {
-			return false, err
-		}
-		// means the query has been handled
-		if handled {
-			return true, nil
+	var streamedQuery *bytes.Buffer
+	if singlePacketRequest && b.name == connClientName {
+		if dataLeft == 0 {
+			handled, err = b.consumeClient(ctx, b.buf[readPos:writePos])
+			if err != nil || handled {
+				return handled, err
+			}
+		} else if b.connCacheEnabled && l <= len(b.buf) && isCmdQuery(b.buf[readPos:writePos]) {
+			// A later statement may change identity even after a SELECT.
+			// Mirror the stream into the drained buffer without delaying the
+			// prefix. Check it after unlocking, before the next client command.
+			streamedQuery = bytes.NewBuffer(b.buf[:0])
+			defer func() {
+				if err == nil {
+					_, err = b.consumeClient(ctx, streamedQuery.Bytes())
+				}
+			}()
 		}
 	}
 
@@ -316,6 +333,9 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 	w := dst
 	if b.bufDst != nil {
 		w = b.bufDst
+	}
+	if streamedQuery != nil {
+		w = io.MultiWriter(w, streamedQuery)
 	}
 
 	// Write the data in buffer.

@@ -2186,7 +2186,7 @@ func forwardClientCommand(t *testing.T, cc *clientConn, reader io.Reader, wire [
 	tun := cc.tun
 	var forwarded bytes.Buffer
 	forwarded.Grow(len(wire))
-	src := newMsgBuf(connClientName, reader, 0, tun.reqC, nil, false, 1)
+	src := newMsgBuf(connClientName, reader, 0, tun.reqC, nil, tun.connCacheEnabled, 1)
 	src.bufDst = bufio.NewWriter(&forwarded)
 	csp := tun.newPipe(pipeClientToServer, &MySQLConn{msgBuf: src}, &MySQLConn{})
 	done := make(chan error, 1)
@@ -2199,6 +2199,27 @@ func forwardClientCommand(t *testing.T, cc *clientConn, reader io.Reader, wire [
 		require.ErrorIs(t, err, io.EOF)
 	}
 	require.True(t, bytes.Equal(wire, forwarded.Bytes()), "forward the entire request unchanged")
+}
+
+func TestStreamedQueryCacheIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		sql     string
+		discard bool
+	}{
+		{"select 1", false},
+		{"select 1; set role analyst", true},
+		{"select 1; select 2", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil, withConnCacheEnabled(true))
+			defer tun.Close()
+			wire := makeSimplePacket(tc.sql)
+			reader := io.MultiReader(bytes.NewReader(wire[:11]), bytes.NewReader(wire[11:]))
+			forwardClientCommand(t, &clientConn{tun: tun}, reader, wire)
+			require.Equal(t, tc.discard, tun.hasCacheIdentityChanged())
+			require.False(t, tun.journalIncomplete.Load())
+		})
+	}
 }
 
 func TestSplitQueryDoesNotJournalComment(t *testing.T) {

@@ -191,6 +191,51 @@ func TestMakeEvent(t *testing.T) {
 	})
 }
 
+func TestSetJournalAmbiguousQuotes(t *testing.T) {
+	const sql = `SET @dir='C:\', sql_select_limit=7, @color='#fff'`
+	cc := &clientConn{tun: &tunnel{}}
+	trackSetForTest(t, cc, sql)
+	cc.tun.trackServerResponse(makeOKPacket(8))
+	// The default parser sees only @dir. The target must filter the
+	// assignments under the SQL mode in effect when the SET was issued.
+	require.Equal(t, []string{sql}, cc.migration.setVarStmts)
+	require.Equal(t, []string{sql}, cc.migration.systemSetVarStmts)
+}
+
+func TestSetJournalSQLModeOrder(t *testing.T) {
+	const (
+		hints  = `SET optimizer_hints='a\qb'`
+		mode   = "SET sql_mode='NO_BACKSLASH_ESCAPES'"
+		scoped = "SET @@session.SQL_MODE='NO_BACKSLASH_ESCAPES'"
+		hidden = `SET @dir='C:\', sql_mode=DEFAULT, @color='#fff'`
+	)
+	for _, tc := range []struct{ sql, system string }{
+		{mode, mode},
+		{scoped, scoped},
+		{"SET @skip=1, SESSION sql_mode='NO_BACKSLASH_ESCAPES'", "set SESSION sql_mode='NO_BACKSLASH_ESCAPES'"},
+		{hidden, hidden},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			want := []string{tc.sql, hints, tc.sql}
+			for _, sql := range want {
+				trackSetForTest(t, cc, sql)
+				cc.tun.trackServerResponse(makeOKPacket(8))
+			}
+			require.Equal(t, want, cc.migration.setVarStmts)
+			require.Equal(t, []string{tc.system, hints, tc.system}, cc.migration.systemSetVarStmts)
+			// Repeating the same literal in the new mode can only replace
+			// its most recent occurrence in that mode.
+			for range 2 {
+				trackSetForTest(t, cc, hints)
+				cc.tun.trackServerResponse(makeOKPacket(8))
+			}
+			require.Equal(t, append(want, hints), cc.migration.setVarStmts)
+			require.Equal(t, []string{tc.system, hints, tc.system, hints}, cc.migration.systemSetVarStmts)
+		})
+	}
+}
+
 func TestSystemSetJournalPreservesLiterals(t *testing.T) {
 	const noEscapes = "NO_BACKSLASH_ESCAPES"
 	for _, tc := range []struct{ sql, variable, want, mode string }{

@@ -780,6 +780,12 @@ func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 	if c.migration.systemSetVarStmtMap == nil {
 		c.migration.systemSetVarStmtMap = make(map[string]struct{})
 	}
+	if e.changesSQLMode {
+		// Deduplicate only within one SQL mode. Moving an earlier SET past
+		// this boundary can change how the destination parses its literals.
+		clear(c.migration.setVarStmtMap)
+		clear(c.migration.systemSetVarStmtMap)
+	}
 	recordSetVarStmt(&c.migration.setVarStmts, c.migration.setVarStmtMap, e.stmt)
 	if e.systemStmt != "" {
 		recordSetVarStmt(&c.migration.systemSetVarStmts, c.migration.systemSetVarStmtMap, e.systemStmt)
@@ -788,7 +794,8 @@ func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 
 func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string) {
 	if _, ok := stmtMap[stmt]; ok {
-		for i := 0; i < len(*stmts); i++ {
+		// An identical statement before the last mode change must stay put.
+		for i := len(*stmts) - 1; i >= 0; i-- {
 			if (*stmts)[i] == stmt {
 				*stmts = append((*stmts)[:i], (*stmts)[i+1:]...)
 				break
