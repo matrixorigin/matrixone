@@ -3434,6 +3434,9 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	// if the input is an option ast, we should use it directly
 	if execCtx.input.getStmt() != nil {
 		stmts = append(stmts, execCtx.input.getStmt())
+		// A derived SELECT arrives as an AST, without a SQL hint to parse.
+		// Carry its parent's policy through installStatementRemap as well.
+		statementRemaps = []map[string]string{execCtx.input.remapDb}
 	} else if isCmdFieldListSql(execCtx.input.getSql()) {
 		cmdFieldStmt, err = parseCmdFieldList(execCtx.reqCtx, execCtx.input.getSql())
 		if err != nil {

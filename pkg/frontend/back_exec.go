@@ -971,6 +971,7 @@ func executeStmtInSameSession(
 	//3. execute the statement
 	return doComQuery(ses, execCtx, &UserInput{
 		stmt:                 stmt,
+		remapDb:              execCtx.remapDb,
 		isInternalInput:      true,
 		isSetExpression:      true,
 		isPreparedExpression: preparedExpression,

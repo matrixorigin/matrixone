@@ -405,24 +405,37 @@ func TestMigrationRefusesUnresolvedSessionDefault(t *testing.T) {
 }
 
 func TestPreparedDoUsesPrepareDatabase(t *testing.T) {
-	ses, _ := newScalarSQLTestSession(t, 50)
-	ses.SetDatabaseName("b")
-	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
-	stmt, err := mysql.ParseOne(ctx, "do @x := (select max(id) from t)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	// Stop at catalog lookup to observe name resolution and error cleanup.
-	eng := ses.GetTxnHandler().GetStorage().(*engine.EntireEngine).Engine.(*mock_frontend.MockEngine)
-	eng.EXPECT().Database(gomock.Any(), "a", gomock.Any()).Return(nil, moerr.NewNoDB(ctx)).MinTimes(1)
-	pu := getPu(ses.GetService())
-	old := pu.StorageEngine
-	pu.StorageEngine = eng
-	defer func() { pu.StorageEngine = old }()
-	ec := &ExecCtx{reqCtx: ctx, ses: ses, cw: &TxnComputationWrapper{ifIsExeccute: true},
-		prepareStmt: &PrepareStmt{defaultDatabase: "a"}}
-	defer ec.Close()
-	err = executeDo(ses, ec, stmt.(*tree.Do))
-	require.Error(t, err)
-	require.Equal(t, "b", ses.GetTxnCompileCtx().DefaultDatabase())
-	require.Equal(t, "b", ses.GetDatabaseName())
+	for _, tc := range []struct {
+		database string
+		remap    map[string]string
+	}{
+		{"a", nil},
+		{"c", map[string]string{"a": "c"}},
+	} {
+		t.Run(tc.database, func(t *testing.T) {
+			ses, _ := newScalarSQLTestSession(t, 50)
+			ses.SetDatabaseName("b")
+			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+			stmt, err := mysql.ParseOne(ctx, "do @x := (select max(id) from t)", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			// Stop at catalog lookup to observe name resolution and error cleanup.
+			eng := ses.GetTxnHandler().GetStorage().(*engine.EntireEngine).Engine.(*mock_frontend.MockEngine)
+			eng.EXPECT().Database(gomock.Any(), tc.database, gomock.Any()).Return(nil, moerr.NewNoDB(ctx)).MinTimes(1)
+			pu := getPu(ses.GetService())
+			old := pu.StorageEngine
+			pu.StorageEngine = eng
+			defer func() { pu.StorageEngine = old }()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses, cw: &TxnComputationWrapper{ifIsExeccute: true},
+				remapDb:     map[string]string{"other": "caller"},
+				prepareStmt: &PrepareStmt{defaultDatabase: "a", remapDb: tc.remap}}
+			defer ec.Close()
+			err = executeDo(ses, ec, stmt.(*tree.Do))
+			require.Error(t, err)
+			require.Equal(t, map[string]string{"other": "caller"}, ec.remapDb)
+			require.Equal(t, "b", ses.GetTxnCompileCtx().DefaultDatabase())
+			require.Equal(t, "b", ses.GetDatabaseName())
+			require.Same(t, ec, ses.GetTxnCompileCtx().execCtx)
+		})
+	}
 }

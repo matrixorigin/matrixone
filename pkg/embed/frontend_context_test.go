@@ -90,6 +90,65 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 	})
 }
 
+func TestPreparedDoStatementContext(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(s string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, s)
+			require.NoError(t, err, s)
+		}
+		for i, name := range []string{"do_src", "do_live", "do_dst"} {
+			exec("create database " + name)
+			defer func() {
+				cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+				defer stop()
+				if _, err := db.ExecContext(cleanup, "drop database "+name); err != nil {
+					t.Error(err)
+				}
+			}()
+			exec("create table " + name + ".t(id int)")
+			exec(fmt.Sprintf("insert into %s.t values (%d)", name, i+1))
+		}
+		exec("use do_src")
+		exec("set enable_remap_hint=1")
+		exec(`set remap_rewrites='{"remapdb":{"do_src":"do_dst"}}'`)
+		const stmt = "do @x := (select max(id) from t)"
+		exec("prepare d from '" + stmt + "'")
+		binary, err := conn.PrepareContext(ctx, stmt)
+		require.NoError(t, err)
+		defer binary.Close()
+		exec("use do_live")
+		for _, protocol := range []string{"execute", "com_stmt_execute"} {
+			t.Run(protocol, func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, "set @x = 0")
+				require.NoError(t, err)
+				if protocol == "execute" {
+					_, err = conn.ExecContext(ctx, "execute d")
+				} else {
+					_, err = binary.ExecContext(ctx)
+				}
+				require.NoError(t, err)
+				var x, live int
+				var current string
+				require.NoError(t, conn.QueryRowContext(ctx, "select @x, database(), (select max(id) from t)").Scan(&x, &current, &live))
+				require.Equal(t, 3, x)
+				require.Equal(t, "do_live", current)
+				require.Equal(t, 2, live)
+			})
+		}
+	})
+}
+
 // SHOW PITR reads a system-owned catalog while filtering on the requesting
 // tenant. Planning must preserve that read scope through compilation without
 // carrying it into the next frontend request.

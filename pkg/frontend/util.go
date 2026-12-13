@@ -285,8 +285,9 @@ func evalScalarExpression(
 	}
 
 	tempExecCtx := ExecCtx{
-		reqCtx: execCtx.reqCtx,
-		ses:    ses,
+		reqCtx:  execCtx.reqCtx,
+		ses:     ses,
+		remapDb: execCtx.remapDb,
 	}
 	if preparedExpression && execCtx.prepareStmt != nil {
 		// An unqualified table in this derived SELECT belongs to the
@@ -294,6 +295,7 @@ func evalScalarExpression(
 		compiler := ses.GetTxnCompileCtx()
 		defer compiler.SetDatabase(compiler.GetDatabase())
 		compiler.SetDatabase(execCtx.prepareStmt.defaultDatabase)
+		tempExecCtx.remapDb = execCtx.prepareStmt.remapDb
 		tempExecCtx.boundUserVariableTypes = execCtx.prepareStmt.userVariableTypes
 		if types, changed := preparedVariableTypes(ses, tempExecCtx.boundUserVariableTypes); changed {
 			tempExecCtx.boundUserVariableTypes = types
