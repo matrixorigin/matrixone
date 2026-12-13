@@ -3068,10 +3068,18 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		for _, expr := range node.WinSpecList {
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
-		_, partitionTopN := builder.partitionTopNWindowNodes[nodeID]
-		if partitionTopN {
+		_, remapPartitionKeys := builder.partitionTopNWindowNodes[nodeID]
+		// A partition key references the input of PARTITION. Its projection
+		// may drop or reorder columns before WINDOW refreshes its own types.
+		// Keep the two owners' bindings independent through remapping.
+		separatePartition := builder.qry.Correlation != nil && builder.qry.Nodes[node.Children[0]].NodeType == plan.Node_PARTITION
+		remapPartitionKeys = remapPartitionKeys || separatePartition
+		if remapPartitionKeys {
 			for _, expr := range node.WinSpecList {
-				for _, partitionExpr := range expr.GetW().PartitionBy {
+				for i, partitionExpr := range expr.GetW().PartitionBy {
+					if separatePartition {
+						expr.GetW().PartitionBy[i] = DeepCopyExpr(partitionExpr)
+					}
 					increaseRefCnt(partitionExpr, 1, colRefCnt)
 				}
 			}
@@ -3082,7 +3090,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if err != nil {
 			return nil, err
 		}
-		if partitionTopN {
+		if remapPartitionKeys {
 			for _, expr := range node.WinSpecList {
 				for _, partitionExpr := range expr.GetW().PartitionBy {
 					increaseRefCnt(partitionExpr, -1, colRefCnt)
@@ -3141,7 +3149,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			if err != nil {
 				return nil, err
 			}
-			if _, ok := builder.partitionTopNWindowNodes[nodeID]; ok {
+			if remapPartitionKeys {
 				for _, partitionExpr := range expr.GetW().PartitionBy {
 					if err = builder.remapColRefForExpr(partitionExpr, childRemapping.globalToLocal, &remapInfo); err != nil {
 						return nil, err
