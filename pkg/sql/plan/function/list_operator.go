@@ -2807,6 +2807,11 @@ var supportedOperators = []FuncNew{
 					return NewExplicitCast
 				},
 			},
+			ExactDecimalCastOverload: {
+				overloadId: int(ExactDecimalCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				newOp:      func() executeLogicOfOverload { return exactDecimal256To128 },
+			},
 		},
 	},
 
