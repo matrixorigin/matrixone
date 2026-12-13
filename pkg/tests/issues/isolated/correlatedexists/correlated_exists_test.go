@@ -282,7 +282,9 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 			})
 			t.Run("unused-aggregate", func(t *testing.T) {
 				execSQL(t, "create sequence unused_agg_seq increment 1 start with 1 no cycle")
-				check(t, volatile+outerQuery+"select max(uuid())"+grouped+")", 2)
+				for _, project := range []string{"max(uuid())", "max(uuid()), row_number() over ()", "row_number() over (partition by max(uuid()) order by count(*))"} {
+					check(t, volatile+outerQuery+"select "+project+grouped+")", 2)
+				}
 				check(t, volatile+outerQuery+"select max(nextval('unused_agg_seq'))"+grouped+")", 2)
 				check(t, volatile+"select count(*) from volatile_outer o where not exists ("+
 					"select max(nextval('unused_agg_seq'))"+grouped+")", 0)

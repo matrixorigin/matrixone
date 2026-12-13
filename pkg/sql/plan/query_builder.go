@@ -1573,6 +1573,24 @@ func (builder *QueryBuilder) remapSetOperation(node *plan.Node, step int32, colR
 	return nil
 }
 
+// Demand analysis and column remapping must agree on which window inputs
+// execute. An unused removable window also drops its dedicated partition.
+func (builder *QueryBuilder) prunedWindowInput(node *plan.Node, used bool) (int32, bool) {
+	if used {
+		return 0, false
+	}
+	for _, expr := range node.WinSpecList {
+		if !exprCanRemoveProject(expr) {
+			return 0, false
+		}
+	}
+	id := node.Children[0]
+	if child := builder.qry.Nodes[id]; child.NodeType == plan.Node_PARTITION && len(child.Children) == 1 {
+		id = child.Children[0]
+	}
+	return id, true
+}
+
 func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt map[[2]int32]int, colRefBool map[[2]int32]bool, sinkColRef map[[2]int32]int) (*ColRefRemapping, error) {
 	return builder.remapAllColRefsForConsumer(
 		nodeID, step, colRefCnt, colRefBool, sinkColRef, false)
@@ -3000,23 +3018,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		windowTag := node.BindingTags[0]
 		windowRef := [2]int32{windowTag, node.GetWindowIdx()}
-		canPruneWindow := colRefCnt[windowRef] == 0
-		for _, expr := range node.WinSpecList {
-			if !exprCanRemoveProject(expr) {
-				canPruneWindow = false
-				break
-			}
-		}
-		if canPruneWindow {
-			// The window result is neither projected nor consumed by a post-window
-			// filter. Bypass both the window and its dedicated PARTITION node so
-			// partition/order-only columns do not reach the scan.
-			childID := node.Children[0]
-			child := builder.qry.Nodes[childID]
-			if child.NodeType == plan.Node_PARTITION && len(child.Children) == 1 {
-				childID = child.Children[0]
-				node.Children[0] = childID
-			}
+		if childID, ok := builder.prunedWindowInput(node, colRefCnt[windowRef] != 0); ok {
+			node.Children[0] = childID
 			childRemapping, err := builder.remapAllColRefs(childID, step, colRefCnt, colRefBool, sinkColRef)
 			if err != nil {
 				return nil, err

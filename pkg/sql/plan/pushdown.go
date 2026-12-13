@@ -1455,6 +1455,19 @@ type existenceDemand struct {
 	discarded [][2]int32
 }
 
+func (d *existenceDemand) observe(expr *plan.Expr) bool {
+	if ContainsVolatileFunction(expr) {
+		return true
+	}
+	_ = plan.VisitExprTree(expr, func(e *plan.Expr) error {
+		if col := e.GetCol(); col != nil {
+			d.refs[[2]int32{col.RelPos, col.ColPos}] = true
+		}
+		return nil
+	})
+	return false
+}
+
 func (d *existenceDemand) volatile(node *plan.Node) (bool, *existenceDemand) {
 	if d == nil || len(node.Children) != 1 || len(node.SourceStep) != 0 ||
 		node.RankOption != nil || node.ExtraOptions != "" || node.SampleFunc != nil {
@@ -1471,7 +1484,10 @@ func (d *existenceDemand) volatile(node *plan.Node) (bool, *existenceDemand) {
 	case node.NodeType == plan.Node_AGG && len(node.BindingTags) == 2:
 		outputs, tag = node.AggList, node.BindingTags[1]
 		local.AggList = nil
-	case node.NodeType == plan.Node_FILTER || node.NodeType == plan.Node_SORT:
+	case node.NodeType == plan.Node_WINDOW && len(node.BindingTags) == 1:
+		// Check the window result after local filters have registered their references.
+		local.WinSpecList = nil
+	case node.NodeType == plan.Node_FILTER || node.NodeType == plan.Node_SORT || node.NodeType == plan.Node_PARTITION:
 	default:
 		// DISTINCT and other opaque consumers may need the complete row.
 		return nodeHasExecutionExpr(node, ContainsVolatileFunction), nil
@@ -1479,19 +1495,7 @@ func (d *existenceDemand) volatile(node *plan.Node) (bool, *existenceDemand) {
 
 	// Local expressions (including HAVING, sort keys and page bounds) can
 	// demand outputs even when the parent discards the entire SELECT list.
-	observe := func(expr *plan.Expr) bool {
-		if ContainsVolatileFunction(expr) {
-			return true
-		}
-		_ = plan.VisitExprTree(expr, func(e *plan.Expr) error {
-			if col := e.GetCol(); col != nil {
-				d.refs[[2]int32{col.RelPos, col.ColPos}] = true
-			}
-			return nil
-		})
-		return false
-	}
-	if nodeHasExecutionExpr(&local, observe) {
+	if nodeHasExecutionExpr(&local, d.observe) {
 		return true, nil
 	}
 	for i, expr := range outputs {
@@ -1502,7 +1506,7 @@ func (d *existenceDemand) volatile(node *plan.Node) (bool, *existenceDemand) {
 			}
 			continue
 		}
-		if observe(expr) {
+		if d.observe(expr) {
 			return true, nil
 		}
 	}
@@ -1540,6 +1544,15 @@ func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32, demand *e
 		volatile, childDemand := required.volatile(node)
 		if volatile {
 			return true
+		}
+		if childDemand != nil && node.NodeType == plan.Node_WINDOW {
+			ref := [2]int32{node.BindingTags[0], node.WindowIdx}
+			if input, ok := builder.prunedWindowInput(node, childDemand.refs[ref]); ok {
+				return visit(input, childDemand)
+			}
+			if anyExecutionExpr(childDemand.observe, node.WinSpecList...) {
+				return true
+			}
 		}
 		for _, childID := range node.Children {
 			if visit(childID, childDemand) {
