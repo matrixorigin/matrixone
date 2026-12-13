@@ -34,6 +34,30 @@ type narrowFiller interface {
 	batchFillNarrow(offset int, groups []uint64, vec *vector.Vector) (bool, error)
 }
 
+// narrowFillerOf returns the kernel that runs exec's decimal SUM or AVG.
+func narrowFillerOf(t *testing.T, exec AggFuncExec, isSum bool) narrowFiller {
+	g, ok := exec.(*groupAggExec)
+	require.True(t, ok, "%T runs no definition", exec)
+	ae := &g.aggExec
+	fast := g.def.Name != "sum_avg_decimal"
+	switch g.argTypes[0].Oid {
+	case types.T_decimal64:
+		if fast {
+			return &sumDecimal64FastExec{aggExec: ae, isSum: isSum}
+		}
+		return &sumAvgDecExec[types.Decimal64, types.Decimal256]{aggExec: ae, isSum: isSum}
+	case types.T_decimal128:
+		if fast {
+			return &sumDecimal128FastExec{aggExec: ae, isSum: isSum, overflowCheck: g.argTypes[0].Width > 28}
+		}
+		return &sumAvgDecExec[types.Decimal128, types.Decimal256]{aggExec: ae, isSum: isSum}
+	case types.T_decimal256:
+		return &sumAvgDecExec[types.Decimal256, types.Decimal256]{aggExec: ae, isSum: isSum}
+	}
+	t.Fatalf("no narrow path for %s", g.argTypes[0])
+	return nil
+}
+
 func int128Big(lo, hi uint64) *big.Int {
 	v := new(big.Int).SetUint64(hi)
 	v.Lsh(v, 64)
@@ -266,8 +290,7 @@ func testNarrowDenseMatchesFill(
 		return exec
 	}
 	probe := newExec()
-	narrow, ok := probe.(narrowFiller)
-	require.True(t, ok, "%T has no narrow path", probe)
+	narrow := narrowFillerOf(t, probe, isSum)
 	taken, _ := narrow.batchFillNarrow(offset, groups, vec)
 	require.Equal(t, wantNarrow, taken)
 

@@ -258,7 +258,12 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 		counter.FileService.S3.Put.Add(1)
 	}, d.perfCounterSets...)
 
-	tempFile, err := os.CreateTemp(d.path, "*.mofstemp")
+	var tempFile *os.File
+	if exclusiveWrite(ctx) {
+		tempFile, err = newExclusiveStage(d.path, key)
+	} else {
+		tempFile, err = os.CreateTemp(d.path, "*.mofstemp")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -297,11 +302,11 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 	return tempFile.Name(), nil
 }
 
-// publish moves the file stage wrote at tempPath to key.
+// publish takes ownership of tempPath on entry, including on failure.
 func (d *diskObjectStorage) publish(ctx context.Context, key, tempPath string) (err error) {
-	renamed := false
+	owned := true
 	defer func() {
-		if !renamed {
+		if owned {
 			if removeErr := os.Remove(tempPath); removeErr != nil && !os.IsNotExist(removeErr) {
 				err = errors.Join(err, removeErr)
 			}
@@ -312,17 +317,12 @@ func (d *diskObjectStorage) publish(ctx context.Context, key, tempPath string) (
 		return err
 	}
 	if exclusiveWrite(ctx) {
-		if err := os.Link(tempPath, path); err != nil {
-			if os.IsExist(err) {
-				return moerr.NewFileAlreadyExistsNoCtx(key)
-			}
-			return err
-		}
-		return nil
+		owned = false
+		return publishExclusive(tempPath, path, key)
 	}
 	if err := os.Rename(tempPath, path); err != nil {
 		return err
 	}
-	renamed = true
+	owned = false
 	return nil
 }

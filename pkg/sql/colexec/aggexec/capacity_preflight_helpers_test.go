@@ -47,18 +47,6 @@ func TestCapacityPreflightMetadataHelperBoundaries(t *testing.T) {
 	require.ErrorIs(t, addVectorAreaCapacity(
 		&areaNeeds, &areaCount, 1, 0, long), mpool.ErrAllocationAccountInvalid)
 
-	var winners [hashmap.UnitLimit]preflightGroupWinner
-	winnerCount := 0
-	winner, err := winnerForGroup(&winners, &winnerCount, 7)
-	require.NoError(t, err)
-	require.Equal(t, -1, winner.winner)
-	again, err := winnerForGroup(&winners, &winnerCount, 7)
-	require.NoError(t, err)
-	require.Same(t, winner, again)
-	winnerCount = len(winners)
-	_, err = winnerForGroup(&winners, &winnerCount, 9)
-	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvalid)
-
 	require.True(t, typesEqual(nil, nil))
 	require.False(t, typesEqual([]types.Type{types.T_int64.ToType()}, nil))
 	require.False(t, typesEqual(

@@ -64,7 +64,7 @@ func TestVarianceOutOfRangeFinalize(t *testing.T) {
 		require.NoError(t, right.GroupGrow(1))
 		require.NoError(t, left.BulkFill(0, []*vector.Vector{leftVal}))
 		require.NoError(t, right.BulkFill(0, []*vector.Vector{rightVal}))
-		require.NoError(t, left.Merge(right, 0, 0))
+		require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 		results, err := left.Flush()
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "expected 1690, got %v", err)

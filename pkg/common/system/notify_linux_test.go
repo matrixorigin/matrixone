@@ -38,12 +38,27 @@ func cgroupWatchDirectory(t *testing.T) string {
 	return dir
 }
 
-func waitCgroupWatcher(t *testing.T, done <-chan struct{}) {
+// This is a hang guard. Allow Stopper's 30s stuck-task report to fire on
+// busy runners, and leave time for cleanup under shorter test deadlines.
+func waitCgroupWatcher[T any](t *testing.T, ch <-chan T, phase string) T {
 	t.Helper()
+	timeout := time.Minute
+	if deadline, ok := t.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)/2)
+	}
 	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("cgroup watcher did not stop after cancellation")
+	case v := <-ch:
+		return v
+	case <-time.After(timeout):
+		// Both cases can be ready when the test resumes.
+		select {
+		case v := <-ch:
+			return v
+		default:
+			t.Fatalf("timed out after %s waiting for cgroup watcher %s", timeout, phase)
+			var zero T
+			return zero
+		}
 	}
 }
 
@@ -54,7 +69,7 @@ func stopCgroupWatcher(t *testing.T, st *stopper.Stopper) {
 		st.Stop()
 		close(done)
 	}()
-	waitCgroupWatcher(t, done)
+	waitCgroupWatcher(t, done, "Stop to return")
 }
 
 // Count only inotify descriptors, so unrelated runtime/network descriptors do
@@ -102,12 +117,7 @@ func TestCgroupWatcherEvents(t *testing.T) {
 		_, err = file.WriteAt([]byte("100\n"), 0)
 		require.NoError(t, file.Close())
 		require.NoError(t, err)
-		select {
-		case got := <-events:
-			require.Equal(t, name, got)
-		case <-time.After(5 * time.Second):
-			t.Fatalf("missing %s event", name)
-		}
+		require.Equal(t, name, waitCgroupWatcher(t, events, name+" event"))
 	}
 	for _, name := range []string{cgroupv2CPULimit, cgroupv2MemLimit} {
 		modify(name)
@@ -146,20 +156,20 @@ func TestCgroupWatcherCancelDuringEvent(t *testing.T) {
 		close(cancelled)
 	}))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, cgroupv2CPULimit), []byte("100\n"), 0o600))
-	waitCgroupWatcher(t, entered)
+	waitCgroupWatcher(t, entered, "callback entry")
 	done := make(chan struct{})
 	go func() {
 		st.Stop()
 		close(done)
 	}()
-	waitCgroupWatcher(t, cancelled)
+	waitCgroupWatcher(t, cancelled, "context cancellation")
 	select {
 	case <-done:
 		t.Fatal("Stop returned while an event callback was still running")
 	default:
 	}
 	releaseEvent()
-	waitCgroupWatcher(t, done)
+	waitCgroupWatcher(t, done, "Stop to return")
 	require.Equal(t, before, inotifyDescriptors(t))
 }
 

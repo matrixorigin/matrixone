@@ -16,9 +16,17 @@ package aggexec
 
 import "github.com/matrixorigin/matrixone/pkg/container/vector"
 
-// CommittedStarCount is a read-only view of a live standard COUNT(*) group.
-// Its one-based id is the published Group.BatchFill id, not a global index.
-func (exec *countStarExec) CommittedStarCount(id uint64) int64 {
-	chunk, row := exec.getXY(id - 1)
-	return vector.MustFixedColNoTypeCheck[int64](exec.state[chunk].vecs[0])[row]
+// StarCounter returns a read-only view of the live counts of agg when it
+// is a COUNT(*) (Props.RowsOnly) that is not DISTINCT. The view takes the
+// one-based id of a published Group.BatchFill, not a global index, and does
+// not include a statistics partial result.
+func StarCounter(agg AggFuncExec) (func(id uint64) int64, bool) {
+	exec, ok := agg.(*groupAggExec)
+	if !ok || !exec.def.Props.RowsOnly || exec.IsDistinct() {
+		return nil, false
+	}
+	return func(id uint64) int64 {
+		chunk, row := exec.getXY(id - 1)
+		return vector.MustFixedColNoTypeCheck[int64](exec.state[chunk].vecs[0])[row]
+	}, true
 }

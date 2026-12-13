@@ -70,6 +70,10 @@ create property graph if not exists org_graph vertex tables (employee as people 
 show create property graph org_graph;
 ➤ Property Graph[12,9,0]  ¦  Create Property Graph[12,303,0]  𝄀
 org_graph  ¦  create property graph `org_graph` vertex tables (`employee` as `people` key (`id`) label `person` properties (`name`)) edge tables (`employee` as `reports` key (`id`) source key (`id`) references `people` (`id`) destination key (`manager_id`) references `people` (`id`) label `reports_to` no properties)
+create property graph g vertex tables (employee as v1234567890123456789012345678901234567890123456789012345678901234 key (id) label person no properties);
+Identifier name 'v1234567890123456789012345678901234567890123456789012345678901234' is too long
+create property graph g vertex tables (employee as v key (id) label l1234567890123456789012345678901234567890123456789012345678901234 no properties);
+Identifier name 'l1234567890123456789012345678901234567890123456789012345678901234' is too long
 create property graph g vertex tables (nosuch as v key (id) label person no properties);
 no such table pgq_ddl.nosuch
 create property graph g vertex tables (employee as v key (name) label person no properties);

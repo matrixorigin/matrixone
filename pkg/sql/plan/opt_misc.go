@@ -636,19 +636,24 @@ func (builder *QueryBuilder) remapHavingClause(
 	expr *plan.Expr,
 	groupTag, aggregateTag int32,
 	groupSize, aggregateSize int32,
-	aggPos []int32,
+	groupPos, aggPos []int32,
 ) error {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		if exprImpl.Col.RelPos == groupTag {
-			if exprImpl.Col.ColPos < 0 || exprImpl.Col.ColPos >= groupSize {
-				return moerr.NewInternalErrorf(
-					builder.GetContext(),
-					"invalid group column %d in HAVING during column pruning",
-					exprImpl.Col.ColPos,
-				)
+			oldPos := exprImpl.Col.ColPos
+			pos := oldPos
+			if groupPos != nil {
+				if oldPos < 0 || int(oldPos) >= len(groupPos) {
+					return moerr.NewInternalErrorf(builder.GetContext(), "invalid group column %d in HAVING during column pruning", oldPos)
+				}
+				pos = groupPos[oldPos]
 			}
-			exprImpl.Col.Name = builder.nameByColRef[[2]int32{groupTag, exprImpl.Col.ColPos}]
+			if pos < 0 || pos >= groupSize {
+				return moerr.NewInternalErrorf(builder.GetContext(), "invalid group column %d in HAVING during column pruning", oldPos)
+			}
+			exprImpl.Col.ColPos = pos
+			exprImpl.Col.Name = builder.nameByColRef[[2]int32{groupTag, oldPos}]
 			exprImpl.Col.RelPos = -1
 		} else if exprImpl.Col.RelPos == aggregateTag {
 			oldPos := exprImpl.Col.ColPos
@@ -683,14 +688,14 @@ func (builder *QueryBuilder) remapHavingClause(
 
 	case *plan.Expr_F:
 		for _, arg := range exprImpl.F.Args {
-			if err := builder.remapHavingClause(arg, groupTag, aggregateTag, groupSize, aggregateSize, aggPos); err != nil {
+			if err := builder.remapHavingClause(arg, groupTag, aggregateTag, groupSize, aggregateSize, groupPos, aggPos); err != nil {
 				return err
 			}
 		}
 
 	case *plan.Expr_List:
 		for _, item := range exprImpl.List.List {
-			if err := builder.remapHavingClause(item, groupTag, aggregateTag, groupSize, aggregateSize, aggPos); err != nil {
+			if err := builder.remapHavingClause(item, groupTag, aggregateTag, groupSize, aggregateSize, groupPos, aggPos); err != nil {
 				return err
 			}
 		}

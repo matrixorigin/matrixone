@@ -105,6 +105,46 @@ func TestExpressionOwnerBoundaryValidationInContainers(t *testing.T) {
 	}
 }
 
+func TestExpressionOwnerLayoutUsesCurrentValues(t *testing.T) {
+	type payload struct {
+		Value  any
+		hidden *Expr
+	}
+	type owner struct {
+		Name     string
+		Inline   payload
+		Children []owner
+	}
+	// The same recursive layout can carry an expression, metadata without
+	// expressions, or neither. Each walk must observe its own values.
+	expr := &Expr{}
+	for _, tc := range []struct {
+		name     string
+		value    any
+		want     []*Expr
+		tracking bool
+	}{
+		{"absent", nil, nil, false},
+		{"metadata", &PreInsertCtx{TrackOdkuResult: true}, nil, true},
+		{"expression", expr, []*Expr{expr}, false},
+		{"private wrapper", struct{ hidden *Expr }{expr}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := owner{Children: []owner{{Inline: payload{Value: tc.value, hidden: expr}}}}
+			var got []*Expr
+			require.NoError(t, VisitExpressionsInOwner(root, func(e *Expr) error {
+				got = append(got, e)
+				return nil
+			}))
+			require.Equal(t, tc.want, got)
+			features, err := RequiredRemoteExpressionFeatures(root)
+			require.NoError(t, err)
+			require.Equal(t, tc.tracking, features.ODKUStatementResult)
+		})
+	}
+}
+
 func BenchmarkVisitExpressionsInOwner(b *testing.B) {
 	b.Run("expression", func(b *testing.B) {
 		owner := &Expr{}

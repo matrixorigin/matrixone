@@ -1201,10 +1201,6 @@ func (exec *groupConcatExec) selectOrderedDistinctCandidates(
 	return nil
 }
 
-func (exec *groupConcatExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (exec *groupConcatExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*groupConcatExec)
 	if !other.aggInfo.groupConcatSourceRowTrusted {
