@@ -3452,7 +3452,7 @@ func (c *delayedRestartClient) Send(ctx context.Context, req *pb.Request) (*pb.R
 }
 
 func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
-	for _, outcome := range []string{"redirect", "lost", "grant"} {
+	for _, outcome := range []string{"redirect", "lost", "grant", "prior grant", "prior intent", "different owner"} {
 		t.Run(outcome, func(t *testing.T) {
 			runLockServiceTests(t, []string{"owner", "origin"}, func(alloc *lockTableAllocator, services []*service) {
 				owner, origin := services[0], services[1]
@@ -3471,6 +3471,32 @@ func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 				for _, id := range []string{"slow", "fast", "fresh"} {
 					defer func() { assert.NoError(t, origin.Unlock(ctx, []byte(id), timestamp.Timestamp{})) }()
 				}
+				// Table 2 keeps its original binding while table 1 moves. Exercise
+				// both reply orders with the same pre-existing transaction state.
+				prior := outcome == "prior grant" || outcome == "prior intent"
+				if prior || outcome == "different owner" {
+					sid := old.ServiceID
+					if !prior {
+						sid = getServiceIdentifier("other", ts)
+					}
+					other := alloc.Get(sid, 1, 2, 2, pb.Sharding_None)
+					for _, id := range []string{"slow", "fast"} {
+						if id == "fast" && outcome == "prior intent" {
+							// Let fast publish the replacement before slow receives its reply.
+							continue
+						}
+						txn := origin.activeTxnHolder.getActiveTxn([]byte(id), true, "")
+						origin.bindChangeMu.RLock()
+						txn.Lock()
+						ok := origin.acquireRemoteTxnBindRef(txn, other, &lockAdmission{})
+						if ok && outcome == "prior grant" {
+							txn.lockHolders[1].tableBinds[2] = other
+						}
+						txn.Unlock()
+						origin.bindChangeMu.RUnlock()
+						require.True(t, ok)
+					}
+				}
 				done := make(chan error, 1)
 				go func() { done <- lock("slow") }()
 				select {
@@ -3482,9 +3508,18 @@ func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 				close(client.resume)
 				require.ErrorIs(t, <-done, ErrLockTableBindChanged)
 				require.ErrorIs(t, fast, ErrLockTableBindChanged)
+				if prior {
+					if outcome == "prior grant" {
+						require.ErrorIs(t, lock("fast"), ErrLockTableBindChanged)
+					} else {
+						require.NoError(t, lock("fast"))
+					}
+					require.ErrorIs(t, lock("slow"), ErrLockTableBindChanged)
+					return
+				}
 				require.NoError(t, lock("fast"))
 				require.NoError(t, lock("fresh"))
-				if outcome == "redirect" {
+				if outcome == "redirect" || outcome == "different owner" {
 					require.NoError(t, lock("slow"))
 					return
 				}

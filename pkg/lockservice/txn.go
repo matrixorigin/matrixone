@@ -1400,6 +1400,24 @@ func (txn *activeTxn) fenceByBindChanged(bind pb.LockTable, logger *log.MOLogger
 	return txn.fenceByBindChangedLocked(bind, logger)
 }
 
+func restartedOwner(old, next pb.LockTable) bool {
+	oldTS, oldID := parseServiceID(old.ServiceID)
+	newTS, newID := parseServiceID(next.ServiceID)
+	return oldTS > 0 && newTS > oldTS && oldID == newID
+}
+
+// A restart loses all locks on that owner, even if the allocator has
+// refreshed only one table. A redirect settles only the request it rejects.
+func (txn *activeTxn) hasOtherBindOnOwnerLocked(old pb.LockTable) bool {
+	found := false
+	txn.iterLockTableBindsLocked(func(group uint32, table uint64, bind pb.LockTable) {
+		if (group != old.Group || table != old.Table) && bind.ServiceID == old.ServiceID {
+			found = true
+		}
+	})
+	return found
+}
+
 func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MOLogger) bool {
 	h, ok := txn.lockHolders[bind.Group]
 	if !ok {
@@ -1416,14 +1434,11 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	// reply arrives. Let that RPC settle its intent under txn.Lock before
 	// publishing any result. Other ownership changes still cancel immediately.
 	if !actualOK && intent.awaitingReply && !intent.shared && bind.Valid &&
-		intent.AllocatorID == bind.AllocatorID && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
-		oldTS, oldID := parseServiceID(intent.ServiceID)
-		newTS, newID := parseServiceID(bind.ServiceID)
-		if oldTS > 0 && newTS > oldTS && oldID == newID {
-			intent.ownerRestarted = true
-			h.tableBindIntents[bind.Table] = intent
-			return false
-		}
+		intent.AllocatorID == bind.AllocatorID && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) &&
+		restartedOwner(intent.LockTable, bind) && !txn.hasOtherBindOnOwnerLocked(intent.LockTable) {
+		intent.ownerRestarted = true
+		h.tableBindIntents[bind.Table] = intent
+		return false
 	}
 	txn.markBindChangedLocked(logger)
 	return true

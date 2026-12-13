@@ -231,6 +231,9 @@ func (l *remoteLockTable) lock(
 		intent := h.tableBindIntents[l.bind.Table]
 		if !txn.bindChanged && err == nil && resp.NewBind != nil {
 			opts.firstRemoteBind.releaseRedirectedBind(txn, l.bind)
+			if (intent.ownerRestarted || restartedOwner(l.bind, *resp.NewBind)) && txn.hasOtherBindOnOwnerLocked(l.bind) {
+				txn.markBindChangedLocked(l.logger)
+			}
 		}
 		if _, retained := h.tableBindIntents[l.bind.Table]; retained {
 			intent.awaitingReply = false
