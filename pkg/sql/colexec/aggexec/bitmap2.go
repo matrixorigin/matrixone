@@ -22,7 +22,6 @@ import (
 	"math/bits"
 	"slices"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -734,10 +733,12 @@ func (b *bmp) Free() {
 
 func init() {
 	RegisterAggregate(AggIdOfBitmapConstruct, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
-		return bitmapDef("bitmap_construct_agg", args, bitmapConstructStep, bitmapConstructReserve)
+		r := &bitmapReserve{}
+		return bitmapDef("bitmap_construct_agg", args, bitmapConstructStep, r.construct, r.merge)
 	}))
 	RegisterAggregate(AggIdOfBitmapOr, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
-		return bitmapDef("bitmap_or_agg", args, bitmapOrStep, bitmapOrReserve)
+		r := &bitmapReserve{}
+		return bitmapDef("bitmap_or_agg", args, bitmapOrStep, r.or, r.merge)
 	}))
 }
 
@@ -746,6 +747,7 @@ func init() {
 func bitmapDef(
 	name string, args []types.Type, step StepFunc,
 	reserve func(s *States, offset int, groups []uint64, args []*vector.Vector) error,
+	reserveMerge func(dst *States, groups []uint64, src *States, srcOffset int) error,
 ) (*AggregateDef, error) {
 	if len(args) != 1 {
 		return nil, moerr.NewInternalErrorNoCtxf("%s takes one argument", name)
@@ -763,7 +765,7 @@ func bitmapDef(
 				},
 				Strict:       true,
 				ReserveFill:  reserve,
-				ReserveMerge: bitmapReserveMerge,
+				ReserveMerge: reserveMerge,
 			},
 		}},
 		Step:    step,
@@ -816,11 +818,56 @@ func bitmapConstructStep(s *States, offset int, groups []uint64, args []*vector.
 	return nil
 }
 
-// bitmapConstructReserve grows each bitmap by the rows that add a value not
-// in it yet: a value repeated in the batch is counted each time.
-func bitmapConstructReserve(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+// bitmapReserve sums, in a preflight, the values each group's bitmap grows
+// by: need[i] for the group batch numbers i.
+type bitmapReserve struct {
+	batch batchGroups
+	need  []int
+}
+
+func (r *bitmapReserve) reset() {
+	r.batch.reset()
+	r.need = r.need[:0]
+}
+
+// add adds n to the need of group.
+func (r *bitmapReserve) add(group uint64, n int) error {
+	i, isNew := r.batch.add(group)
+	if isNew {
+		r.need = append(r.need, 0)
+	}
+	if n > math.MaxInt-r.need[i] {
+		return mpool.ErrAllocationAllocatorLimit
+	}
+	r.need[i] += n
+	return nil
+}
+
+// grow grows each group's bitmap by its need.
+func (r *bitmapReserve) grow(s *States) error {
+	for i, need := range r.need {
+		if need == 0 {
+			continue
+		}
+		b, err := reservedBitmap(s, r.batch.groups[i])
+		if err != nil {
+			return err
+		}
+		if need > math.MaxInt-len(b.values) {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		if err = b.ensureCapacity(len(b.values) + need); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// construct grows each bitmap by the rows that add a value not in it yet:
+// a value repeated in the batch is counted each time.
+func (r *bitmapReserve) construct(s *States, offset int, groups []uint64, args []*vector.Vector) error {
 	vec := args[0]
-	var need [hashmap.UnitLimit]int
+	r.reset()
 	for i, group := range groups {
 		row := offset + i
 		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
@@ -832,40 +879,12 @@ func bitmapConstructReserve(s *States, offset int, groups []uint64, args []*vect
 		}
 		value := uint32(vector.GetFixedAtNoTypeCheck[uint64](vec, row))
 		if _, found := slices.BinarySearch(b.values, value); !found {
-			need[firstOfGroup(groups, i)]++
+			if err = r.add(group, 1); err != nil {
+				return err
+			}
 		}
 	}
-	return reserveBitmaps(s, groups, &need)
-}
-
-// firstOfGroup is the first index of groups with the group of index i.
-func firstOfGroup(groups []uint64, i int) int {
-	for j, group := range groups[:i] {
-		if group == groups[i] {
-			return j
-		}
-	}
-	return i
-}
-
-// reserveBitmaps grows the bitmap of groups[i] by need[i] values.
-func reserveBitmaps(s *States, groups []uint64, need *[hashmap.UnitLimit]int) error {
-	for i, group := range groups {
-		if need[i] == 0 {
-			continue
-		}
-		b, err := reservedBitmap(s, group)
-		if err != nil {
-			return err
-		}
-		if need[i] > math.MaxInt-len(b.values) {
-			return mpool.ErrAllocationAllocatorLimit
-		}
-		if err = b.ensureCapacity(len(b.values) + need[i]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return r.grow(s)
 }
 
 func bitmapOrStep(s *States, offset int, groups []uint64, args []*vector.Vector) error {
@@ -891,11 +910,11 @@ func bitmapOrStep(s *States, offset int, groups []uint64, args []*vector.Vector)
 	return nil
 }
 
-// bitmapOrReserve grows each bitmap by the values of the bitmaps routed to
-// it; overlaps make this more than the union needs.
-func bitmapOrReserve(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+// or grows each bitmap by the values of the bitmaps routed to it; overlaps
+// make this more than the union needs.
+func (r *bitmapReserve) or(s *States, offset int, groups []uint64, args []*vector.Vector) error {
 	vec := args[0]
-	var need [hashmap.UnitLimit]int
+	r.reset()
 	for i, group := range groups {
 		row := offset + i
 		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
@@ -905,13 +924,11 @@ func bitmapOrReserve(s *States, offset int, groups []uint64, args []*vector.Vect
 		if err != nil {
 			return err
 		}
-		first := firstOfGroup(groups, i)
-		if total > math.MaxInt-need[first] {
-			return mpool.ErrAllocationAllocatorLimit
+		if err = r.add(group, total); err != nil {
+			return err
 		}
-		need[first] += total
 	}
-	return reserveBitmaps(s, groups, &need)
+	return r.grow(s)
 }
 
 func bitmapCombine(dst *States, groups []uint64, src *States, srcOffset int) error {
@@ -935,11 +952,11 @@ func bitmapCombine(dst *States, groups []uint64, src *States, srcOffset int) err
 	return nil
 }
 
-// bitmapReserveMerge grows each bitmap by the values the source bitmaps
-// add to it. Earlier sources only add to a target, so counting each source
-// against the target as it is bounds the batch.
-func bitmapReserveMerge(dst *States, groups []uint64, src *States, srcOffset int) error {
-	var need [hashmap.UnitLimit]int
+// merge grows each bitmap by the values the source bitmaps add to it.
+// Earlier sources only add to a target, so counting each source against the
+// target as it is bounds the batch.
+func (r *bitmapReserve) merge(dst *States, groups []uint64, src *States, srcOffset int) error {
+	r.reset()
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
@@ -953,9 +970,11 @@ func bitmapReserveMerge(dst *States, groups []uint64, src *States, srcOffset int
 		if err != nil {
 			return err
 		}
-		need[firstOfGroup(groups, i)] += bitmapMergeGrowth(b.values, from.(*bmp).values)
+		if err = r.add(group, bitmapMergeGrowth(b.values, from.(*bmp).values)); err != nil {
+			return err
+		}
 	}
-	return reserveBitmaps(dst, groups, &need)
+	return r.grow(dst)
 }
 
 // bitmapFinal encodes each group's bitmap, NULL for a group without one.

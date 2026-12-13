@@ -1742,7 +1742,7 @@ func (c *bitmapReloadCapacityController) AcquireAllocationCapacity(size uint64) 
 				c.publicationRequests++
 				return mpool.ErrAllocationAccountCapacity
 			}
-			if strings.HasSuffix(frame.Function, ".bitmapReserveMerge") {
+			if strings.HasSuffix(frame.Function, ".(*bitmapReserve).merge") {
 				if c.rejections == 0 {
 					c.rejections++
 					return mpool.ErrAllocationAccountCapacity
