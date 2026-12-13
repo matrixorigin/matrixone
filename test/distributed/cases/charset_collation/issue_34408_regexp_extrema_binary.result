@@ -55,4 +55,22 @@ v
 SELECT REGEXP_LIKE(CAST(LEAST('x',payload) AS BINARY),'a') AS v FROM regexp_extrema_input;
 v
 1
+CREATE TABLE regexp_extrema_blob_input (b TINYBLOB, wide_value MEDIUMBLOB);
+INSERT INTO regexp_extrema_blob_input VALUES (_binary'a',_binary'a');
+SELECT REGEXP_LIKE(GREATEST(b,CAST(b AS BINARY(1))),'a') AS v FROM regexp_extrema_blob_input;
+v
+1
+SELECT REGEXP_LIKE(LEAST(CAST(b AS BINARY(1)),b),'a') AS v FROM regexp_extrema_blob_input;
+v
+1
+SELECT REGEXP_LIKE(GREATEST(b,CAST(b AS BINARY(1))),_binary'a') AS v FROM regexp_extrema_blob_input;
+v
+1
+SELECT REGEXP_LIKE(CAST(SUBSTRING(wide_value,16711681) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' in call to regexp_like.
+SELECT REGEXP_LIKE(CAST(SUBSTRING(GREATEST(wide_value,wide_value),16711681) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' in call to regexp_like.
+SELECT REGEXP_LIKE(CAST(SUBSTRING(LEAST(wide_value,wide_value),16711680) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+v
+0
 DROP DATABASE regexp_extrema_34408;

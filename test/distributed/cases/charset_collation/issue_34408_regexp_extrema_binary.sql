@@ -34,4 +34,14 @@ INSERT INTO regexp_extrema_input VALUES ('abc','abc');
 SELECT REGEXP_LIKE(CAST(GREATEST(s,'x') AS BINARY),'a') AS v FROM regexp_extrema_input;
 SELECT REGEXP_LIKE(CAST(GREATEST(payload,'x') AS BINARY),'a') AS v FROM regexp_extrema_input;
 SELECT REGEXP_LIKE(CAST(LEAST('x',payload) AS BINARY),'a') AS v FROM regexp_extrema_input;
+
+-- Preserve the BLOB family and the finite width used by a downstream slice.
+CREATE TABLE regexp_extrema_blob_input (b TINYBLOB, wide_value MEDIUMBLOB);
+INSERT INTO regexp_extrema_blob_input VALUES (_binary'a',_binary'a');
+SELECT REGEXP_LIKE(GREATEST(b,CAST(b AS BINARY(1))),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(LEAST(CAST(b AS BINARY(1)),b),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(GREATEST(b,CAST(b AS BINARY(1))),_binary'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(CAST(SUBSTRING(wide_value,16711681) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(CAST(SUBSTRING(GREATEST(wide_value,wide_value),16711681) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(CAST(SUBSTRING(LEAST(wide_value,wide_value),16711680) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
 DROP DATABASE regexp_extrema_34408;

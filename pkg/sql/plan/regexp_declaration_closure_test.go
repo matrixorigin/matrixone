@@ -21,6 +21,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,5 +117,43 @@ func TestRegexpDeclarationClosure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRegexpExtremumDeclaredStringType(t *testing.T) {
+	binary := func(oid types.T, width int32) types.Type {
+		return types.NewWithCharset(oid, width, 0, types.CharsetBinary)
+	}
+	text := func(oid types.T, width int32) types.Type {
+		return types.NewWithCharset(oid, width, 0, types.CharsetUTF8)
+	}
+
+	fixed := binary(types.T_binary, 3)
+	varying := binary(types.T_varbinary, 8)
+	tinyBlob := binary(types.T_blob, 255)
+	mediumBlob := binary(types.T_blob, types.MaxMediumTextLen)
+	unknownBlob := types.T_blob.ToType()
+	unknownText := text(types.T_text, 0)
+	shortText := text(types.T_varchar, 3)
+	for _, tc := range []struct {
+		name       string
+		result     types.Type
+		parameters []types.Type
+		want       types.Type
+	}{
+		{"fixed binary with bare NULL", fixed, []types.Type{types.T_any.ToType(), fixed}, fixed},
+		{"mixed binary widths", varying, []types.Type{fixed, varying}, varying},
+		{"small BLOB", unknownBlob, []types.Type{tinyBlob, fixed}, tinyBlob},
+		{"wide BLOB", unknownBlob, []types.Type{tinyBlob, mediumBlob}, mediumBlob},
+		{"unknown BLOB", unknownBlob, []types.Type{tinyBlob, unknownBlob, fixed}, unknownBlob},
+		{"finite text", shortText, []types.Type{text(types.T_char, 1), shortText}, shortText},
+		{"unbounded text", shortText, []types.Type{shortText, unknownText}, unknownText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := regexpExtremumDeclaredStringType(tc.result, tc.parameters)
+			require.Equal(t, tc.want.Oid, got.Oid)
+			require.Equal(t, tc.want.Width, got.Width)
+			require.Equal(t, tc.want.Charset, got.Charset)
+		})
 	}
 }

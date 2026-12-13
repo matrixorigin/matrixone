@@ -316,8 +316,8 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 }
 
 // An extremum's declaration includes every argument. Use the resolved domain
-// and retain a known character width even if a later BINARY cast would require
-// BLOB: an intervening slice may reduce that width.
+// and retain a known width for a downstream slice. A BLOB result keeps its
+// declaration even when its width would fit in VARBINARY.
 func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) types.Type {
 	binary := types.StaticStringDomain(typ) == types.StringDomainBinary
 	fixedBinary := typ.Oid == types.T_binary
@@ -342,10 +342,16 @@ func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) t
 		width = max(width, bound)
 	}
 	if binary {
-		if fixedBinary && known && width <= uint64(types.MaxBinaryLen) {
+		if !known || width > math.MaxInt32 {
+			return types.T_blob.ToType()
+		}
+		if typ.Oid == types.T_blob || width > uint64(types.MaxVarBinaryLen) {
+			return types.NewWithCharset(types.T_blob, int32(width), 0, types.CharsetBinary)
+		}
+		if fixedBinary && width <= uint64(types.MaxBinaryLen) {
 			return types.NewWithCharset(types.T_binary, int32(width), 0, types.CharsetBinary)
 		}
-		return regexpBinaryTypeForBound(width, known)
+		return regexpBinaryTypeForBound(width, true)
 	}
 	if known && width <= uint64(types.MaxVarcharLen) {
 		return types.NewWithCharset(types.T_varchar, int32(width), 0, typ.Charset)
