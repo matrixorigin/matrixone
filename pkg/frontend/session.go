@@ -2137,6 +2137,30 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 	return
 }
 
+// sessionSysVarDefault resolves a dual-scope variable at SET time. An
+// established session's account cache can predate a SET GLOBAL on another CN.
+func (ses *Session) sessionSysVarDefault(ctx context.Context, name string) (any, error) {
+	name = canonicalSystemVariableName(name)
+	if ses.GetTenantInfo() == nil {
+		// Embedded sessions can have a sparse account map and no catalog.
+		value, err := ses.GetGlobalSysVar(name)
+		if err == nil && value == nil {
+			value = gSysVarsDefs[name].Default
+		}
+		return value, err
+	}
+
+	// Read the typed catalog snapshot directly. A concurrent local SET
+	// GLOBAL can prevent publication of a refresh in the shared cache.
+	bh := ses.GetBackgroundExec(ctx)
+	defer bh.Close()
+	vars, err := ses.getGlobalSysVars(ctx, bh)
+	if err != nil {
+		return nil, err
+	}
+	return vars[name], nil
+}
+
 func (ses *Session) refreshGlobalSysVars(ctx context.Context, bh BackgroundExec) (err error) {
 	var sv *SystemVariables
 	if sv, err = GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh); err != nil {

@@ -290,7 +290,7 @@ func execTestSetVar(t *testing.T, ses *Session, sql string) error {
 func TestSetTimeoutDefaultUsesCurrentGlobal(t *testing.T) {
 	ses, _ := newScalarSQLTestSession(t, 49)
 	ses.SetTenantInfo(getDefaultAccount())
-	stubGlobalSysVarPersistence(t,
+	bh := stubGlobalSysVarPersistence(t,
 		sysVarSet{"lock_wait_timeout", int64(33)},
 		sysVarSet{"lock_wait_timeout", defaultLockWaitTimeoutSeconds},
 	)
@@ -306,7 +306,13 @@ func TestSetTimeoutDefaultUsesCurrentGlobal(t *testing.T) {
 			require.Equal(t, want, v, name)
 		}
 	}
-	run("set global innodb_lock_wait_timeout = 33")
+	// A second CN's pre-existing session has an independent account cache.
+	writer, _ := newScalarSQLTestSession(t, 57)
+	writer.SetTenantInfo(getDefaultAccount())
+	require.NoError(t, execTestSetVar(t, writer, "set global innodb_lock_wait_timeout = 33"))
+	catalogSQL := getSqlForGetSystemVariablesWithAccount(sysAccountID)
+	bh.sql2result[catalogSQL] = newMrsForGlobalSystemVariables([][]interface{}{{"lock_wait_timeout", "33"}})
+	require.Equal(t, int64(120), ses.gSysVars.Get("lock_wait_timeout"))
 	for _, name := range []string{"innodb_lock_wait_timeout", "lock_wait_timeout"} {
 		run("set session " + name + " = 5")
 		check(5)
@@ -317,7 +323,12 @@ func TestSetTimeoutDefaultUsesCurrentGlobal(t *testing.T) {
 		run("set session " + name + " = (2 > 1)")
 		check(1)
 	}
-	run("set global lock_wait_timeout = default")
+	bh.sql2err[catalogSQL] = context.Canceled
+	require.ErrorIs(t, execTestSetVar(t, ses, "set session lock_wait_timeout = default"), context.Canceled)
+	check(1)
+	delete(bh.sql2err, catalogSQL)
+	require.NoError(t, execTestSetVar(t, writer, "set global lock_wait_timeout = default"))
+	bh.sql2result[catalogSQL] = newMrsForGlobalSystemVariables(nil)
 	check(1)
 	run("set @@session.innodb_lock_wait_timeout = default")
 	check(defaultLockWaitTimeoutSeconds)

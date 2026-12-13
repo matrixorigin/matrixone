@@ -951,7 +951,7 @@ func doSetVar(
 		if assign.SetNames {
 			var charset string
 			if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
-				value, err := ses.GetGlobalSysVar("character_set_client")
+				value, err := ses.sessionSysVarDefault(execCtx.reqCtx, "character_set_client")
 				if err != nil {
 					return err
 				}
@@ -978,16 +978,11 @@ func doSetVar(
 			if !exists {
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 			}
-			// Only a session reset of a dual-scope variable inherits the
-			// current account global. A sparse global map uses the built-in value.
 			value = def.Default
 			if !assign.Global && def.Scope == ScopeBoth {
-				global, err := ses.GetGlobalSysVar(name)
+				value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
 				if err != nil {
 					return err
-				}
-				if global != nil {
-					value = global
 				}
 			}
 		} else {
