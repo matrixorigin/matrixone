@@ -299,9 +299,16 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 		name                     string
 		matches, overlap, sample float64
 		blockSpan, wantPointRows float64
+		pkLayout                 *statspb.ShuffleRange
 		limit, offset, force     bool
 		wantScan                 bool
 	}{
+		{name: "deferred payload with localized probes", matches: 5, overlap: .9, sample: 1, blockSpan: 1, wantPointRows: rows,
+			pkLayout: &statspb.ShuffleRange{Sz: rows, SampleRatio: 1, Overlap: .2, BlockSpanRatio: .08}},
+		{name: "deferred payload with scattered probes", matches: 5, overlap: .9, sample: 1, blockSpan: 1, wantPointRows: rows, wantScan: true,
+			pkLayout: &statspb.ShuffleRange{Sz: rows, SampleRatio: 1, Overlap: .9, BlockSpanRatio: 1}},
+		{name: "different PK sample", matches: 5, overlap: .9, sample: 1, blockSpan: 1, wantPointRows: rows, wantScan: true,
+			pkLayout: &statspb.ShuffleRange{Sz: rows / 2, SampleRatio: .5, BlockSpanRatio: .01}},
 		{name: "few matches across overlapping objects", matches: 5, overlap: 0.9, sample: 1, blockSpan: 1, wantPointRows: rows},
 		{name: "sampled overlapping objects", matches: 5, overlap: 0.8, sample: 0.5, blockSpan: 1, wantPointRows: 500_000},
 		{name: "do not extrapolate two overlapping objects", matches: 50, overlap: 0.5, sample: 0.2, blockSpan: 1, wantPointRows: 200_000, wantScan: true},
@@ -341,6 +348,10 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 			stats.ShuffleRangeMap["tenant_id"] = &statspb.ShuffleRange{
 				Sz: int64(rows * tc.sample), SampleRatio: tc.sample, Overlap: tc.overlap, BlockSpanRatio: tc.blockSpan,
 			}
+			if tc.pkLayout != nil {
+				stats.ShuffleRangeMap[pk] = tc.pkLayout
+				node.TableDef.Cols[2].Typ.Width = 120
+			}
 			cost := builder.newEncodedRegularIndexCostContext(node, refs)
 			if tc.wantPointRows == 0 {
 				require.Equal(t, cost.baseRows, cost.pointBackfillRows)
@@ -370,7 +381,61 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 			node.TableDef.Cols[2].Typ.Id = int32(types.T_text)
 			_, skip, valid = builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 			require.True(t, valid)
-			require.Equal(t, !tc.force, skip)
+			require.Equal(t, tc.wantScan || (tc.pkLayout == nil && !tc.force), skip)
+		})
+	}
+}
+
+func TestHiddenPKInBackfillScatteredSample(t *testing.T) {
+	// The row filter looks cheap (four estimated blocks), but the sampled
+	// block ranges are wide. Only the longer CHAR column is deferred.
+	const rows = 10_000_000
+	for _, tc := range []struct {
+		name                           string
+		matches, sample, overlap, span float64
+		wantScan                       bool
+	}{
+		{"scattered sample", 36, .112, .863, .881, false},
+		{"just below near-complete coverage", 36, .8, .99, .949, false},
+		{"just above near-complete coverage", 36, .8, .99, .951, false},
+		{"near complete overlap", 319, .8, .988, .999, false},
+		{"local ordering", 36, .112, .863, .1, true},
+		{"payload touches most sampled blocks", 150, .112, .863, .881, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := makeIntInFilterExpr(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+			filter.Selectivity = tc.matches / rows
+			pk := catalog.FakePrimaryKeyColName
+			builder, scan, index, refs := newEncodedIndexCostTestCase(t,
+				[]string{"tenant_id", catalog.CreateAlias(pk)}, []*planpb.Expr{filter},
+				&planpb.Stats{TableCnt: rows, Outcnt: tc.matches, Cost: 32768, BlockNum: 4},
+				map[int32]int{0: 2, 1: 1, 2: 1, 3: 1}, false)
+			node := builder.qry.Nodes[scan]
+			filter.GetF().Args[0].GetCol().RelPos = node.BindingTags[0]
+			td := node.TableDef
+			delete(td.Name2ColIndex, td.Cols[4].Name)
+			td.Cols[4] = &planpb.ColDef{Name: pk, Typ: planpb.Type{Id: int32(types.T_uint64)}, Hidden: true}
+			td.Name2ColIndex[pk] = 4
+			td.Pkey = &planpb.PrimaryKeyDef{PkeyColName: pk, Names: []string{pk}}
+			td.Cols[2].Typ = planpb.Type{Id: int32(types.T_char), Width: 120}
+			td.Cols[3].Typ = planpb.Type{Id: int32(types.T_char), Width: 60}
+			stats := builder.getStatsInfoByTableID(td.TblId).GetStats()
+			stats.TableCnt, stats.AccurateObjectNumber, stats.BlockNumber = rows, 125, 1250
+			for i, width := range []uint64{4, 8, 143, 83, 8} {
+				stats.SizeMap[td.Cols[i].Name] = rows * width
+			}
+			stats.ShuffleRangeMap["tenant_id"] = &statspb.ShuffleRange{
+				Sz: int64(rows * tc.sample), SampleRatio: tc.sample, Overlap: tc.overlap, BlockSpanRatio: tc.span,
+			}
+			cost := builder.newEncodedRegularIndexCostContext(node, refs)
+			require.LessOrEqual(t, cost.pointBackfillRows, rows*tc.sample)
+			if !tc.wantScan {
+				probes, _ := cost.backfillReadRows(tc.matches, cost.pointBackfillRows, false, false)
+				require.Equal(t, cost.pointBackfillRows, probes)
+			}
+			_, skip, valid := cost.score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
+			require.True(t, valid)
+			require.Equal(t, tc.wantScan, skip)
 		})
 	}
 }

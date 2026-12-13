@@ -767,6 +767,7 @@ func makeRequest(ctx context.Context, raw ObjectStorage, req request) (res resul
 	case putRequest:
 		err = raw.Write(ctx, q.key, io.NewSectionReader(q.body, 0, q.size), &q.size, q.expire)
 	case publishRequest:
+		res.ok = true // publish takes ownership of the staged name even on failure.
 		err = raw.(*diskObjectStorage).publish(ctx, q.key, q.tempPath)
 	case createMultipartRequest:
 		res.id, err = raw.(multipartStorage).createMultipart(ctx, q.key, q.expire)
