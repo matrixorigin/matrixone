@@ -52,6 +52,9 @@ func TestQuantifiedAggregatePlans(t *testing.T) {
 		{"matched argument", "SELECT MAX(ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
 		{"matched aggregate", "SELECT AVG(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
 		{"volatile aggregate", "SELECT MAX(RAND()) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"range ranking", "SELECT ROW_NUMBER() OVER (ORDER BY i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY", false},
+		{"fallible ranking", "SELECT RANK() OVER (ORDER BY ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY", true},
+		{"paged ranking", "SELECT DENSE_RANK() OVER (ORDER BY i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY LIMIT 1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sql := "SELECT o.N_NATIONKEY IN (" + tc.subquery + ") FROM NATION o"
