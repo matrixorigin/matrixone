@@ -32,7 +32,7 @@ import (
 )
 
 func TestDoExecutionScope(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(1))
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
 	if cluster != nil {
 		defer func() { require.NoError(t, cluster.Close()) }()
 	}
@@ -60,18 +60,23 @@ func TestDoExecutionScope(t *testing.T) {
 	var connID uint32
 	require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connID))
 	view := clusterservice.GetMOCluster(cn.ServiceID())
-	var address string
-	require.Eventually(t, func() bool {
-		view.GetCNService(clusterservice.NewSelector().SelectByServiceID(cn.ServiceID()), func(service metadata.CNService) bool {
-			address = service.QueryAddress
-			return false
-		})
-		return address != ""
-	}, 15*time.Second, 100*time.Millisecond)
+	queryAddress := func(t *testing.T, serviceID string) string {
+		t.Helper()
+		var address string
+		require.Eventually(t, func() bool {
+			view.GetCNService(clusterservice.NewSelector().SelectByServiceID(serviceID), func(service metadata.CNService) bool {
+				address = service.QueryAddress
+				return false
+			})
+			return address != ""
+		}, 15*time.Second, 100*time.Millisecond)
+		return address
+	}
+	address := queryAddress(t, cn.ServiceID())
 	rpc, err := qclient.NewQueryClient(cn.ServiceID(), morpc.Config{})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rpc.Close()) }()
-	checkExport := func(t *testing.T, allowed bool) {
+	export := func(t *testing.T, connID uint32, allowed bool) *query.MigrateConnFromResponse {
 		t.Helper()
 		req := rpc.NewRequest(query.CmdMethod_MigrateConnFrom)
 		req.MigrateConnFromRequest = &query.MigrateConnFromRequest{
@@ -82,14 +87,19 @@ func TestDoExecutionScope(t *testing.T) {
 		}
 		resp, err := rpc.SendMessage(ctx, address, req)
 		if resp != nil {
-			defer rpc.Release(resp)
+			t.Cleanup(func() { rpc.Release(resp) })
 		}
 		if !allowed {
 			require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer), "export returned %v", err)
-			return
+			return nil
 		}
 		require.NoError(t, err)
 		require.Len(t, resp.MigrateConnFromResponse.PrepareStmts, 1)
+		return resp.MigrateConnFromResponse
+	}
+	checkExport := func(t *testing.T, allowed bool) {
+		t.Helper()
+		export(t, connID, allowed)
 	}
 	check := func(t *testing.T, want int) {
 		t.Helper()
@@ -189,5 +199,48 @@ func TestDoExecutionScope(t *testing.T) {
 		_, err = native.ExecContext(ctx)
 		require.Error(t, err)
 		check(t, 8)
+	})
+	t.Run("database dropped after export", func(t *testing.T) {
+		exec(t, "create table if not exists do_a.t(id int primary key)")
+		exec(t, "select mo_ctl('cn','synccommit','')")
+		login := func(cn embed.ServiceOperator) (*sql.Conn, uint32) {
+			t.Helper()
+			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/do_b", cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			c, err := db.Conn(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			var id uint32
+			var maxID int
+			require.NoError(t, c.QueryRowContext(ctx, "select connection_id(), (select max(id) from t)").Scan(&id, &maxID))
+			require.Equal(t, 2, maxID)
+			return c, id
+		}
+		source, sourceID := login(cn)
+		_, err := source.ExecContext(ctx, "use do_a")
+		require.NoError(t, err)
+		_, err = source.ExecContext(ctx, "prepare d from '"+doSQL+"'")
+		require.NoError(t, err)
+		snapshot := export(t, sourceID, true)
+		require.Equal(t, "do_a", snapshot.DB)
+		exec(t, "drop database do_a")
+		exec(t, "select mo_ctl('cn','synccommit','')")
+
+		dst, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		target, targetID := login(dst)
+		req := rpc.NewRequest(query.CmdMethod_MigrateConnTo)
+		req.MigrateConnToRequest = &query.MigrateConnToRequest{
+			ConnID: targetID, Principal: snapshot.Principal, DB: snapshot.DB,
+			LastInsertIDExported: snapshot.LastInsertIDExported, PrepareStmts: snapshot.PrepareStmts,
+		}
+		resp, err := rpc.SendMessage(ctx, queryAddress(t, dst.ServiceID()), req)
+		if resp != nil {
+			defer rpc.Release(resp)
+		}
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadDB), "import returned %v", err)
+		_, err = target.ExecContext(ctx, "execute d")
+		require.ErrorContains(t, err, "Unknown prepared statement handler (d)")
 	})
 }

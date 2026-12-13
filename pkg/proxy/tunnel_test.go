@@ -2181,6 +2181,26 @@ func TestTunnelIdentityChangeDisablesCachePublication(t *testing.T) {
 	require.True(t, tun.hasCacheIdentityChanged())
 }
 
+func forwardClientCommand(t *testing.T, cc *clientConn, reader io.Reader, wire []byte) {
+	t.Helper()
+	tun := cc.tun
+	var forwarded bytes.Buffer
+	forwarded.Grow(len(wire))
+	src := newMsgBuf(connClientName, reader, 0, tun.reqC, nil, false, 1)
+	src.bufDst = bufio.NewWriter(&forwarded)
+	csp := tun.newPipe(pipeClientToServer, &MySQLConn{msgBuf: src}, &MySQLConn{})
+	done := make(chan error, 1)
+	go func() { done <- csp.kickoff(tun.ctx, &pipe{}, nil) }()
+	select {
+	case e := <-tun.reqC:
+		require.NoError(t, cc.HandleEvent(tun.ctx, e, nil))
+		require.ErrorIs(t, <-done, io.EOF)
+	case err := <-done:
+		require.ErrorIs(t, err, io.EOF)
+	}
+	require.True(t, bytes.Equal(wire, forwarded.Bytes()), "forward the entire request unchanged")
+}
+
 func TestSplitQueryDoesNotJournalComment(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -2209,21 +2229,7 @@ func TestSplitQueryDoesNotJournalComment(t *testing.T) {
 					tun.trackClientRequest([]byte{0xff, 0xff, 0xff, byte(i)})
 				}
 			}
-			var forwarded bytes.Buffer
-			forwarded.Grow(len(wire))
-			src := newMsgBuf(connClientName, bytes.NewReader(wire), 0, tun.reqC, nil, false, 1)
-			src.bufDst = bufio.NewWriter(&forwarded)
-			csp := tun.newPipe(pipeClientToServer, &MySQLConn{msgBuf: src}, &MySQLConn{})
-			done := make(chan error, 1)
-			go func() { done <- csp.kickoff(tun.ctx, &pipe{}, nil) }()
-			select {
-			case e := <-tun.reqC:
-				require.NoError(t, cc.HandleEvent(tun.ctx, e, nil))
-				require.ErrorIs(t, <-done, io.EOF)
-			case err := <-done:
-				require.ErrorIs(t, err, io.EOF)
-			}
-			require.True(t, bytes.Equal(wire, forwarded.Bytes()), "forward the entire request unchanged")
+			forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
 			ok := makeOKPacket(8)
 			ok[3] = tail[3] + 1
 			tun.trackServerResponse(ok)

@@ -15,10 +15,13 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -490,10 +493,64 @@ func TestQueryServiceMigrateToRejectsTemporaryTablesForPreV38Target(t *testing.T
 	})
 }
 
+func TestSetPacketCaptureMigration(t *testing.T) {
+	const limit = defaultBufLen + defaultExtraBufLen
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
+	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
+		for _, size := range []int{2059, limit, limit + 1} {
+			t.Run(fmt.Sprint(size), func(t *testing.T) {
+				cc.migration = migration{}
+				cc.tun = newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
+				defer cc.tun.Close()
+				const stmt = "set autocommit = 0"
+				sql := stmt + strings.Repeat(" ", size-preRecvLen-len(stmt))
+				wire := makeSimplePacket(sql)
+				// Exactly the tracking prefix is available on the first TCP read.
+				reader := io.MultiReader(bytes.NewReader(wire[:11]), bytes.NewReader(wire[11:]))
+				forwardClientCommand(t, cc, reader, wire)
+				require.Empty(t, cc.migration.setVarStmts)
+				cc.tun.trackServerResponse(makeOKPacket(8))
+
+				local, remote := net.Pipe()
+				defer remote.Close()
+				sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
+				defer sc.Close()
+				info := &pb.MigrateConnFromResponse{
+					Principal: &pb.MigrateSessionPrincipal{}, LastInsertIDExported: true, LastAffectedRows: 7,
+				}
+				if size <= limit {
+					require.Equal(t, []string{sql}, cc.migration.setVarStmts)
+					require.Equal(t, []string{sql}, cc.migration.systemSetVarStmts)
+					require.NoError(t, cc.migrateConnTo(sc, info))
+					require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;", sql}, sc.statements)
+					return
+				}
+				require.Empty(t, cc.migration.setVarStmts)
+				require.Empty(t, cc.migration.systemSetVarStmts)
+				// A later OK cannot fill a gap in either journal.
+				trackSetForTest(t, cc, "set time_zone = '+01:00'")
+				cc.tun.trackServerResponse(makeOKPacket(8))
+				require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+				info.UserDefinedVarsExported = true
+				require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+				info.UserDefinedVarsExported, info.SystemVariablesExported = false, true
+				require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+				require.Empty(t, sc.statements)
+				info.UserDefinedVarsExported = true
+				require.NoError(t, cc.migrateConnTo(sc, info))
+				require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements)
+			})
+		}
+	})
+}
+
 func TestRejectedSetMigration(t *testing.T) {
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
 	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
-		assert.Equal(t, []string{"set autocommit = 1", "set time_zone = '+01:00'"}, req.MigrateConnToRequest.SetVarStmts)
+		assert.Equal(t, []string{
+			"set autocommit=1", "set time_zone = '+01:00'",
+			"set sql_mode = 'NO_BACKSLASH_ESCAPES'", `SET optimizer_hints='a\qb'`,
+		}, req.MigrateConnToRequest.SetVarStmts)
 		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{PrincipalVerified: true, Success: true}
 		return nil
 	}
@@ -508,8 +565,13 @@ func TestRejectedSetMigration(t *testing.T) {
 		require.Empty(t, cc.migration.setVarStmts)
 		cc.tun.trackServerResponse([]byte{7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0})
 		require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
-		trackSetForTest(t, cc, "set @skip=1, time_zone = '+01:00'")
-		cc.tun.trackServerResponse(makeOKPacket(8))
+		for _, stmt := range []string{
+			"set @skip=1, time_zone = '+01:00'",
+			"set sql_mode = 'NO_BACKSLASH_ESCAPES'", `SET optimizer_hints='a\qb'`,
+		} {
+			trackSetForTest(t, cc, stmt)
+			cc.tun.trackServerResponse(makeOKPacket(8))
+		}
 		local, remote := net.Pipe()
 		defer remote.Close()
 		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
@@ -645,6 +707,12 @@ func TestQueryServiceMigrateToFallsBackForPreV22Target(t *testing.T) {
 			"/* cloud_nonuser */ set transferred=1;",
 			"set @mode = 'PIPES_AS_CONCAT'",
 		}, sc.statements)
+
+		// Even two snapshots require a complete raw journal on a pre-v22 target.
+		cc.tun = &tunnel{}
+		cc.tun.journalIncomplete.Store(true)
+		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+		require.Len(t, sc.statements, 2)
 	})
 }
 

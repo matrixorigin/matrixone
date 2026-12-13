@@ -4491,6 +4491,8 @@ func (d *dbMigration) Migrate(ctx context.Context, ses *Session) error {
 	ses.EnterFPrint(FPMigrateDB)
 	defer ses.ExitFPrint(FPMigrateDB)
 	if d.db == "" {
+		// The destination may still have the database from the login packet.
+		ses.SetDatabaseName("")
 		return nil
 	}
 	tempExecCtx := &ExecCtx{
@@ -4499,7 +4501,7 @@ func (d *dbMigration) Migrate(ctx context.Context, ses *Session) error {
 		ses:         ses,
 	}
 	defer tempExecCtx.Close()
-	return doComQuery(ses, tempExecCtx, &UserInput{sql: "use `" + d.db + "`"})
+	return doComQuery(ses, tempExecCtx, &UserInput{sql: "use " + sqlquote.Ident(d.db)})
 }
 
 type prepareStmtMigration struct {
@@ -4775,9 +4777,7 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		if cause := context.Cause(migrationCtx); cause != nil {
 			return cause
 		}
-		ses.Warnf(migrationCtx, "the database %s may have been deleted, "+
-			"so continue to mirgrate session, conn ID: %d, err: %v",
-			req.DB, req.ConnID, err)
+		return err
 	}
 	if len(req.UserDefinedVars) > 0 && !req.UserDefinedVarsExported {
 		return moerr.NewInternalError(ctx, "user variables were provided without a typed migration snapshot")
@@ -4918,6 +4918,11 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		}
 	}
 
+	// PREPARE binds unqualified names against the compiler's database.
+	// Neither that binding nor DATABASE() may drift from the exported DB.
+	if ses.GetDatabaseName() != req.DB || ses.GetTxnCompileCtx().GetDatabase() != req.DB {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	var maxStmtID uint32
 	for _, p := range req.PrepareStmts {
 		if p == nil {

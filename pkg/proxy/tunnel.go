@@ -155,6 +155,9 @@ type tunnel struct {
 	// COM_CHANGE_USER and SET ROLE alter CN-side identity that ResetSession does
 	// not reconstruct from the original handshake.
 	cacheIdentityChanged atomic.Bool
+	// A streamed command may have changed variables without a SET event.
+	// This gap lasts for the client connection, even across backend changes.
+	journalIncomplete atomic.Bool
 	// requestBoundary is the authoritative request/response ownership state.
 	// It deliberately becomes permanently unsafe for this tunnel generation if
 	// a client pipelines commands: the MySQL command protocol is sequential and
@@ -449,6 +452,9 @@ func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
 		return commit
 	}
 	commit.singlePacket = mysqlPacketPayloadLength(msg) < int(frontend.MaxPayloadSize)
+	if !commit.singlePacket || len(msg) < mysqlHeadLen+mysqlPacketPayloadLength(msg) {
+		t.journalIncomplete.Store(true)
+	}
 	if !commit.singlePacket {
 		s.requestContinuation = true
 		s.requestNextSequence = 1

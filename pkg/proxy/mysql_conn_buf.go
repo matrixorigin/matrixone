@@ -104,11 +104,8 @@ type msgBuf struct {
 	src  io.Reader
 
 	// buf keeps message which is read from src. It can contain multiple messages.
-	// The default available part of buffer is only [0:defaultBufLen]. The rest part
-	// [defaultBufLen:] is used to save data to handle events when the first part is full.
-	//
-	// TODO(volgariver6): As a result, only the event statement whose length is less
-	// than defaultExtraBufLen is supported.
+	// Normal reads use availLen. A client command may use the entire buffer
+	// so that event capture does not depend on TCP read boundaries.
 	buf []byte
 	// availLen is the available length of the buffer.
 	availLen int
@@ -197,8 +194,15 @@ func (b *msgBuf) preRecv() (int, error) {
 		return 0, moerr.NewInternalErrorNoCtxf("mysql protocol error: body length %d", bodyLen)
 	}
 
-	// Data length does not count header length, so header length is added to it.
-	return bodyLen + mysqlHeadLen, nil
+	size := bodyLen + mysqlHeadLen
+	// Capture the whole command before request tracking. Larger packets keep
+	// the streaming path and cannot be relied on for SET replay.
+	if b.readAvail() < size && size <= len(b.buf) && b.name == connClientName && b.buf[b.begin+3] == 0 {
+		if err := b.receiveAtLeast(size); err != nil {
+			return 0, err
+		}
+	}
+	return size, nil
 }
 
 // consumeMsg consumes the MySQL packet in the buffer, handles it by event
@@ -379,7 +383,7 @@ func (b *msgBuf) receive() ([]byte, error) {
 }
 
 func (b *msgBuf) receiveAtLeast(n int) error {
-	if n < 0 || n > b.availLen {
+	if n < 0 || n > len(b.buf) {
 		return moerr.NewInternalErrorNoCtxf("invalid receive bytes size %d", n)
 	}
 	// Buffer already has n bytes.
@@ -387,11 +391,11 @@ func (b *msgBuf) receiveAtLeast(n int) error {
 		return nil
 	}
 	minReadSize := n - b.readAvail()
-	if b.writeAvail() < minReadSize {
+	if b.begin != 0 && b.writeAvail() < minReadSize {
 		b.end = copy(b.buf, b.buf[b.begin:b.end])
 		b.begin = 0
 	}
-	c, err := io.ReadAtLeast(b.src, b.buf[b.end:b.availLen], minReadSize)
+	c, err := io.ReadAtLeast(b.src, b.buf[b.end:max(b.availLen, n)], minReadSize)
 	b.end += c
 	return err
 }

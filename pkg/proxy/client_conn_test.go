@@ -3005,7 +3005,7 @@ func TestHandleSetVar(t *testing.T) {
 	}
 	require.Len(t, cc.migration.setVarStmtMap, 2)
 	require.Equal(t, []string{"set autocommit=0", "set autocommit=1"}, cc.migration.setVarStmts)
-	require.Equal(t, []string{"set autocommit = 0", "set autocommit = 1"}, cc.migration.systemSetVarStmts)
+	require.Equal(t, []string{"set autocommit=0", "set autocommit=1"}, cc.migration.systemSetVarStmts)
 }
 
 // testTimeoutRouter is a router that simulates timeout errors for all CN servers.

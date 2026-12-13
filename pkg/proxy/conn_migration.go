@@ -179,6 +179,11 @@ func (c *clientConn) migrateConnToContext(
 				"cannot migrate typed user variables because the snapshot exceeds the connection migration size limit")
 		}
 	}
+	// Only two authoritative snapshots can bypass both SET journals.
+	if c.tun != nil && c.tun.journalIncomplete.Load() &&
+		(!typedMigrationSupported || !info.UserDefinedVarsExported || !info.SystemVariablesExported) {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	if !typedMigrationSupported {
 		if info.UserDefinedVarsSnapshotTooLarge && !info.UserDefinedVarsReplayable {
 			return moerr.NewInternalError(ctx,

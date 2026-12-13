@@ -140,7 +140,7 @@ func TestMakeEvent(t *testing.T) {
 		require.False(t, r)
 		setEvent := e.(*setVarEvent)
 		require.Equal(t, mixed, setEvent.stmt)
-		require.Equal(t, "set time_zone = @seed", setEvent.systemStmt)
+		require.Equal(t, "set @@session.time_zone = @seed", setEvent.systemStmt)
 
 		e, r = makeEvent(makeSimplePacket("set names 'utf8mb4' collate 'utf8mb4_bin'"), nil)
 		require.NotNil(t, e)
@@ -151,6 +151,12 @@ func TestMakeEvent(t *testing.T) {
 		require.NotNil(t, e)
 		require.False(t, r)
 		require.Equal(t, "set @@transaction_isolation = 'READ-COMMITTED'", e.(*setVarEvent).systemStmt)
+
+		mixed = "set @skip=concat('x,y', 'z'), time_zone='+01:00' # keep newline\n, optimizer_hints='a''b'"
+		e, r = makeEvent(makeSimplePacket(mixed), nil)
+		require.False(t, r)
+		require.IsType(t, &setVarEvent{}, e)
+		require.Equal(t, "set time_zone='+01:00' # keep newline\n, optimizer_hints='a''b'", e.(*setVarEvent).systemStmt)
 
 		userOnly := "set @ts0 = (select updated_at from src limit 1)"
 		e, r = makeEvent(makeSimplePacket(userOnly), nil)
@@ -186,11 +192,15 @@ func TestMakeEvent(t *testing.T) {
 }
 
 func TestSystemSetJournalPreservesLiterals(t *testing.T) {
-	for _, tc := range []struct{ sql, variable, want string }{
-		{"set time_zone = '+01:00'", "time_zone", "+01:00"},
-		{"set @skip=1, optimizer_hints = 'a''b, ; \"q\"'", "optimizer_hints", "a'b, ; \"q\""},
-		{"set @skip=1, optimizer_hints = 'a\\\\b\\nend'", "optimizer_hints", "a\\b\nend"},
-		{"set optimizer_hints = ''", "optimizer_hints", ""},
+	const noEscapes = "NO_BACKSLASH_ESCAPES"
+	for _, tc := range []struct{ sql, variable, want, mode string }{
+		{"set time_zone = '+01:00'", "time_zone", "+01:00", ""},
+		{"set @skip=1, optimizer_hints = 'a''b, ; \"q\"'", "optimizer_hints", "a'b, ; \"q\"", ""},
+		{"set @skip=1, optimizer_hints = 'a\\\\b\\nend'", "optimizer_hints", "a\\b\nend", ""},
+		{"set optimizer_hints = ''", "optimizer_hints", "", ""},
+		{`SET optimizer_hints='a\qb'`, "optimizer_hints", `a\qb`, noEscapes},
+		{`set @skip=concat('x', 'y'), optimizer_hints='a\q,b''c', @other=2`, "optimizer_hints", `a\q,b'c`, noEscapes},
+		{`set optimizer_hints='tail\'`, "optimizer_hints", `tail\`, noEscapes},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			cc := &clientConn{tun: &tunnel{}}
@@ -198,7 +208,7 @@ func TestSystemSetJournalPreservesLiterals(t *testing.T) {
 			cc.tun.trackServerResponse(makeOKPacket(8))
 			require.Equal(t, []string{tc.sql}, cc.migration.setVarStmts)
 			require.Len(t, cc.migration.systemSetVarStmts, 1)
-			replayed, err := mysql.ParseOne(t.Context(), cc.migration.systemSetVarStmts[0], 1)
+			replayed, err := mysql.ParseOneWithSQLMode(t.Context(), cc.migration.systemSetVarStmts[0], 1, tc.mode)
 			require.NoError(t, err)
 			defer replayed.Free()
 			assignments := replayed.(*tree.SetVar).Assignments

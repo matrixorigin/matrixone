@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -105,6 +106,17 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		sql := getStatement(msg)
 		stmts, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 0)
 		if err != nil {
+			// A trailing backslash can hide a closing quote in the default mode.
+			// Only recover a single SET. Never consume a command on this fallback.
+			if strings.Contains(sql, "\\") {
+				const mode = "NO_BACKSLASH_ESCAPES"
+				if stmt, err := mysql.ParseOneWithSQLMode(context.Background(), sql, 0, mode); err == nil {
+					defer stmt.Free()
+					if set, ok := stmt.(*tree.SetVar); ok {
+						return makeSetVarEvent(sql, set, mode), false
+					}
+				}
+			}
 			return nil, false
 		}
 		// A multi-statement packet is forwarded as one request, so inspect every
@@ -122,7 +134,7 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		switch s := stmts[0].(type) {
 		case *tree.SetVar:
 			// This event should be sent to dst, so return false,
-			return makeSetVarEvent(sql, s), false
+			return makeSetVarEvent(sql, s, ""), false
 		case *tree.UpgradeStatement:
 			return makeUpgradeEvent(sql), true
 		default:
@@ -156,73 +168,81 @@ type setVarEvent struct {
 	baseEvent
 	// stmt is the statement that will be sent to server.
 	stmt string
-	// systemStmt excludes user-variable assignments. On protocol v22 it is
-	// replayed only after the target CN has installed the evaluated user values.
+	// Only the target's system-assignment filter may replay systemStmt,
+	// after it installs the evaluated user variables.
 	systemStmt string
 }
 
 // makeSetVarEvent creates an event with TypeSetVar type.
-func makeSetVarEvent(stmt string, parsed *tree.SetVar) IEvent {
-	systemAssignments := make([]*tree.VarAssignmentExpr, 0, len(parsed.Assignments))
-	for _, assignment := range parsed.Assignments {
-		if assignment.System || assignment.SetNames {
-			systemAssignments = append(systemAssignments, assignment)
-		}
-	}
-	systemStmt := ""
-	if len(systemAssignments) > 0 {
-		systemStmt = formatSystemSetVarStmt(systemAssignments)
-	}
-	e := &setVarEvent{
-		baseEvent: baseEvent{
-			waitC: make(chan struct{}),
-		},
+func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
+	return &setVarEvent{
+		baseEvent:  baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
 		stmt:       stmt,
-		systemStmt: systemStmt,
+		systemStmt: systemSetSQL(stmt, parsed.Assignments, mode),
 	}
-	e.typ = TypeSetVar
-	return e
 }
 
-func formatSystemSetVarStmt(assignments []*tree.VarAssignmentExpr) string {
-	// This projection is executable SQL. Display formatting drops quotes
-	// and can turn a literal into a different expression on the target.
-	format := func(node tree.NodeFormatter) string {
-		return tree.StringWithOpts(node, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithPreserveBinaryHexLiterals())
-	}
-	parts := make([]string, 0, len(assignments))
-	for _, assignment := range assignments {
-		if assignment.SetNames {
-			part := "names"
-			if assignment.Value != nil {
-				part += " " + format(assignment.Value)
-			}
-			if assignment.Reserved != nil {
-				part += " collate " + format(assignment.Reserved)
-			}
-			parts = append(parts, part)
-			continue
+// The proxy doesn't know the session's SQL mode. Keep literal bytes intact
+// so the destination parses them after replaying preceding sql_mode changes.
+func systemSetSQL(sql string, assignments []*tree.VarAssignmentExpr, mode string) string {
+	systems := 0
+	for _, a := range assignments {
+		if a.System || a.SetNames {
+			systems++
 		}
-
-		copy := *assignment
-		if strings.EqualFold(strings.TrimPrefix(copy.Name, "@@"), "transaction_isolation") ||
-			strings.EqualFold(strings.TrimPrefix(copy.Name, "@@"), "tx_isolation") {
-			name := strings.TrimPrefix(copy.Name, "@@")
-			switch copy.TxnScope {
-			case tree.TransactionScopeNext:
-				copy.Name = "@@" + name
-			case tree.TransactionScopeSession:
-				copy.Name = "session " + name
-			case tree.TransactionScopeGlobal:
-				copy.Global = true
-			}
-		}
-		parts = append(parts, format(&copy))
 	}
-	if len(parts) == 0 {
+	if systems == 0 {
 		return ""
 	}
-	return "set " + strings.Join(parts, ", ")
+	if systems == len(assignments) {
+		return sql
+	}
+
+	// Only mixed SETs need slicing. Match top-level commas to the parsed
+	// assignments, ignoring commas inside strings, comments and arguments.
+	// If a boundary crosses an executable comment, leave the entire statement
+	// to the destination's migrationSystemSet, which also filters user writes.
+	s := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(mode))
+	defer mysql.PutScanner(s)
+	if token, _ := s.Scan(); token != mysql.SET || s.CommentFlag {
+		return sql
+	}
+	parts := make([]string, 0, systems)
+	start, depth, i := s.Pos, 0, 0
+	for {
+		token, _ := s.Scan()
+		switch token {
+		case mysql.LEX_ERROR:
+			return sql
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',', 0, mysql.EofChar():
+			if token == ',' && depth != 0 {
+				continue
+			}
+			if s.CommentFlag || i >= len(assignments) {
+				return sql
+			}
+			end := len(sql)
+			if token == ',' {
+				end = s.Pos - 1
+			}
+			if a := assignments[i]; a.System || a.SetNames {
+				// Keep trailing newlines that terminate line comments.
+				parts = append(parts, strings.TrimLeft(sql[start:end], " \t\r\n"))
+			}
+			i++
+			if token != ',' {
+				if i != len(assignments) {
+					return sql
+				}
+				return "set " + strings.Join(parts, ", ")
+			}
+			start = s.Pos
+		}
+	}
 }
 
 type quitEvent struct {
