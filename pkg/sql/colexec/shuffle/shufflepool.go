@@ -19,6 +19,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -746,8 +747,11 @@ func (sp *ShufflePool) publishReady(bucket int32, count int) {
 	}
 }
 
-func (sp *ShufflePool) getFullBatch(shuffleIDX int32) *batch.Batch {
-	sp.batchLocks[shuffleIDX].Lock()
+// The functions that take batches out of the pool add the time they were
+// blocked on bucket locks to lockWait, as tryWriteMode does.
+
+func (sp *ShufflePool) getFullBatch(shuffleIDX int32, lockWait *time.Duration) *batch.Batch {
+	sp.lockBucket(int(shuffleIDX), lockWait)
 	var bat *batch.Batch
 	if !sp.closed[shuffleIDX] {
 		bat = sp.popReadyBatchLocked(shuffleIDX)
@@ -759,7 +763,7 @@ func (sp *ShufflePool) getFullBatch(shuffleIDX int32) *batch.Batch {
 	return bat
 }
 
-func (sp *ShufflePool) getAnyFullBatch() *batch.Batch {
+func (sp *ShufflePool) getAnyFullBatch(lockWait *time.Duration) *batch.Batch {
 	if !sp.drainAll {
 		return nil
 	}
@@ -769,7 +773,7 @@ func (sp *ShufflePool) getAnyFullBatch() *batch.Batch {
 		case <-sp.anyBatchWaiter:
 		default:
 		}
-		bat := sp.popReadyBatch(bucket)
+		bat := sp.popReadyBatch(bucket, lockWait)
 		if len(sp.readyBuckets) > 0 {
 			sp.notifyAnyBatch()
 		}
@@ -779,8 +783,8 @@ func (sp *ShufflePool) getAnyFullBatch() *batch.Batch {
 	}
 }
 
-func (sp *ShufflePool) popReadyBatch(bucket int32) *batch.Batch {
-	sp.batchLocks[bucket].Lock()
+func (sp *ShufflePool) popReadyBatch(bucket int32, lockWait *time.Duration) *batch.Batch {
+	sp.lockBucket(int(bucket), lockWait)
 	bat := sp.popReadyBatchLocked(bucket)
 	sp.batchLocks[bucket].Unlock()
 	if bat == nil {
@@ -806,8 +810,8 @@ func (sp *ShufflePool) popReadyBatchLocked(bucket int32) *batch.Batch {
 	return bat
 }
 
-func (sp *ShufflePool) getLastBatch(shuffleIDX int32) *batch.Batch {
-	sp.batchLocks[shuffleIDX].Lock()
+func (sp *ShufflePool) getLastBatch(shuffleIDX int32, lockWait *time.Duration) *batch.Batch {
+	sp.lockBucket(int(shuffleIDX), lockWait)
 	defer sp.batchLocks[shuffleIDX].Unlock()
 	if sp.closed[shuffleIDX] {
 		return nil
@@ -823,28 +827,28 @@ func (sp *ShufflePool) getLastBatch(shuffleIDX int32) *batch.Batch {
 	return nil
 }
 
-func (sp *ShufflePool) getStoppedBatch(shuffleIDX int32) *batch.Batch {
+func (sp *ShufflePool) getStoppedBatch(shuffleIDX int32, lockWait *time.Duration) *batch.Batch {
 	// The caller's earlier ready check can race with the final publication.
 	// Once all producers stop, recheck ready batches before draining tails.
-	if bat := sp.getFullBatch(shuffleIDX); bat != nil {
+	if bat := sp.getFullBatch(shuffleIDX, lockWait); bat != nil {
 		return bat
 	}
-	return sp.getLastBatch(shuffleIDX)
+	return sp.getLastBatch(shuffleIDX, lockWait)
 }
 
-func (sp *ShufflePool) getAnyStoppedBatch() *batch.Batch {
+func (sp *ShufflePool) getAnyStoppedBatch(lockWait *time.Duration) *batch.Batch {
 	// Claim the ready token normally; getAnyLastBatch must not steal a full
 	// batch whose token another consumer has already claimed.
-	if bat := sp.getAnyFullBatch(); bat != nil {
+	if bat := sp.getAnyFullBatch(lockWait); bat != nil {
 		return bat
 	}
-	return sp.getAnyLastBatch()
+	return sp.getAnyLastBatch(lockWait)
 }
 
 // getLastPartialBatch claims only a non-ready tail. Full batches remain owned
 // by their ready queue tokens, including tokens already claimed by a consumer.
-func (sp *ShufflePool) getLastPartialBatch(shuffleIDX, producer int32) *batch.Batch {
-	sp.batchLocks[shuffleIDX].Lock()
+func (sp *ShufflePool) getLastPartialBatch(shuffleIDX, producer int32, lockWait *time.Duration) *batch.Batch {
+	sp.lockBucket(int(shuffleIDX), lockWait)
 	defer sp.batchLocks[shuffleIDX].Unlock()
 	bs := sp.batchSets[shuffleIDX][producer]
 	if bs.Length() == bs.ReadyCount() {
@@ -855,7 +859,7 @@ func (sp *ShufflePool) getLastPartialBatch(shuffleIDX, producer int32) *batch.Ba
 	return bat
 }
 
-func (sp *ShufflePool) getAnyLastBatch() *batch.Batch {
+func (sp *ShufflePool) getAnyLastBatch(lockWait *time.Duration) *batch.Batch {
 	producerLanes := uint32(max(1, int(sp.maxHolders)))
 	if sp.producerBatchMaxRows < objectio.BlockMaxRows {
 		producerLanes++ // include the shared same-provenance tail
@@ -868,7 +872,7 @@ func (sp *ShufflePool) getAnyLastBatch() *batch.Batch {
 		}
 		bucket := int32(idx / producerLanes)
 		producer := int32(idx % producerLanes)
-		if bat := sp.getLastPartialBatch(bucket, producer); bat != nil {
+		if bat := sp.getLastPartialBatch(bucket, producer, lockWait); bat != nil {
 			return bat
 		}
 	}
@@ -899,15 +903,32 @@ func (sp *ShufflePool) tryWrite(
 	startOffset int,
 	proc *process.Process,
 ) (nextPosition int, nextOffset int, wait <-chan struct{}, done bool, err error) {
-	return sp.tryWriteMode(srcBatch, sels, producer, startPosition, startOffset, false, proc)
+	return sp.tryWriteMode(srcBatch, sels, producer, startPosition, startOffset, false, nil, proc)
 }
 
+// lockBucket locks a bucket and adds the time it was blocked to lockWait,
+// unless that is nil. Producers copy rows under this lock, so they can block
+// each other and the bucket's consumer. An uncontended lock costs no clock
+// read.
+func (sp *ShufflePool) lockBucket(bucket int, lockWait *time.Duration) {
+	if sp.batchLocks[bucket].TryLock() {
+		return
+	}
+	start := time.Now()
+	sp.batchLocks[bucket].Lock()
+	if lockWait != nil {
+		*lockWait += time.Since(start)
+	}
+}
+
+// tryWriteMode adds the time it was blocked on bucket locks to lockWait.
 func (sp *ShufflePool) tryWriteMode(
 	srcBatch *batch.Batch,
 	sels [][]int64,
 	producer int32,
 	startPosition, startOffset int,
 	wholeBucket bool,
+	lockWait *time.Duration,
 	proc *process.Process,
 ) (nextPosition int, nextOffset int, wait <-chan struct{}, done bool, err error) {
 	if producer < 0 || len(sp.batchSets) == 0 {
@@ -967,7 +988,7 @@ func (sp *ShufflePool) tryWriteMode(
 				// between steps. Producer-local lanes use a smaller maximum at
 				// high DOP.
 				end := min(offset+maxRows, count)
-				sp.batchLocks[bucket].Lock()
+				sp.lockBucket(bucket, lockWait)
 				if sp.closed[bucket] {
 					sp.batchLocks[bucket].Unlock()
 					break
