@@ -214,6 +214,9 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 		}
 		rowIDPos := getRowIdPos(table.def)
 		if table.def.TblId == root.tableDef.TblId {
+			// The conflict planner stripped the graph root's irregular indexes.
+			// The action definition retains them for indirect cascade victims.
+			table.def = root.tableDef
 			rows, err = appendExcludeSelfReferCascadeRoots(builder, bindCtx, rows, tag, int32(rowIDPos),
 				root.sourceStep, rootTag, int32(root.rowIdPos))
 			if err != nil {

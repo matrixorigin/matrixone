@@ -93,4 +93,35 @@ use fk_issue_33667;
 select * from x order by id;
 select * from y order by k, seq;
 -- @session}
+
+-- A cycle can delete a different row of the indexed REPLACE target.
+set experimental_fulltext_index = 1;
+set experimental_ivf_index = 1;
+set session foreign_key_checks = 0;
+create table indexed_root (id int primary key, child_id int, body text, label varchar(20), v vecf32(3), foreign key (child_id) references indexed_child(id) on delete cascade);
+create table indexed_child (id int primary key, root_id int, foreign key (root_id) references indexed_root(id) on delete cascade);
+insert into indexed_root values (1, null, 'original', 'old', '[1,0,0]'), (2, 10, 'cascade', 'victim', '[0,1,0]'), (3, null, 'survivor', 'kept', '[0,0,1]');
+insert into indexed_child values (10, 1), (30, 3);
+set session foreign_key_checks = 1;
+create fulltext index root_ft on indexed_root(body);
+create index root_ivf using ivfflat on indexed_root(v) lists = 1 op_type 'vector_l2_ops';
+create index root_master using master on indexed_root(label);
+replace into indexed_root values (1, null, 'replacement', 'new', '[1,1,0]');
+-- @session:id=1{
+use fk_issue_33667;
+select id, child_id, body, label from indexed_root order by id;
+select id, root_id from indexed_child order by id;
+set @root_table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'indexed_root');
+set @root_ft = (select index_table_name from mo_catalog.mo_indexes where table_id = @root_table_id and name = 'root_ft');
+set @root_ivf = (select index_table_name from mo_catalog.mo_indexes where table_id = @root_table_id and name = 'root_ivf' and algo_table_type = 'entries');
+set @root_master = (select distinct index_table_name from mo_catalog.mo_indexes where table_id = @root_table_id and name = 'root_master');
+set @check_root_sql = concat('select ''fulltext'' as idx, doc_id as id from `', @root_ft, '` union distinct select ''ivfflat'', __mo_index_pri_col from `', @root_ivf, '` union distinct select ''master'', __mo_index_pri_col from `', @root_master, '` order by idx, id');
+prepare check_root from @check_root_sql;
+execute check_root;
+deallocate prepare check_root;
+set @check_words_sql = concat('select doc_id, word from `', @root_ft, '` where word in (''original'', ''cascade'', ''survivor'', ''replacement'') order by doc_id, word');
+prepare check_words from @check_words_sql;
+execute check_words;
+deallocate prepare check_words;
+-- @session}
 drop database fk_issue_33667;
