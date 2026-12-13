@@ -16,6 +16,7 @@ package fileservice
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -26,14 +27,15 @@ import (
 
 func TestExclusiveStageCleanup(t *testing.T) {
 	unsupported := func(string, string) error { return syscall.EOPNOTSUPP }
-	stage := func(t *testing.T, dir string) string {
+	stage := func(t *testing.T, dir string) *os.File {
 		t.Helper()
-		f, err := claimExclusiveStage(dir, "dst", 0, 2)
+		s, err := claimExclusiveStage(dir, 0, 1)
 		require.NoError(t, err)
-		_, err = f.WriteString("winner")
+		t.Cleanup(func() { s.guard.Close() })
+		_, err = s.file.WriteString("winner")
 		require.NoError(t, err)
-		require.NoError(t, f.Close())
-		return f.Name()
+		require.NoError(t, s.file.Close())
+		return s.guard
 	}
 	read := func(t *testing.T, path string) string {
 		t.Helper()
@@ -46,15 +48,15 @@ func TestExclusiveStageCleanup(t *testing.T) {
 		dir := t.TempDir()
 		dst := filepath.Join(dir, "dst")
 		src := stage(t, dir)
-		require.NoError(t, publishExclusive(src, dst, "dst"))
-		require.NoFileExists(t, src)
+		require.NoError(t, publishExclusiveWith(src, dst, "dst", renameNoReplace, os.Remove))
+		require.NoFileExists(t, src.Name())
 		for _, rename := range []func(string, string) error{renameNoReplace, unsupported} {
-			require.Equal(t, src, stage(t, dir))
-			require.NoError(t, os.WriteFile(src, []byte("loser"), 0600))
+			src = stage(t, dir)
+			require.NoError(t, os.WriteFile(src.Name(), []byte("loser"), 0600))
 			err := publishExclusiveWith(src, dst, "dst", rename, os.Remove)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
 			require.Equal(t, "winner", read(t, dst))
-			require.NoFileExists(t, src)
+			require.NoFileExists(t, src.Name())
 		}
 	})
 
@@ -64,7 +66,7 @@ func TestExclusiveStageCleanup(t *testing.T) {
 		err := publishExclusiveWith(src, dst, "dst", func(string, string) error { return syscall.EIO }, os.Remove)
 		require.ErrorIs(t, err, syscall.EIO)
 		require.NoFileExists(t, dst)
-		require.NoFileExists(t, src)
+		require.NoFileExists(t, src.Name())
 	})
 
 	t.Run("rename succeeded but reply lost", func(t *testing.T) {
@@ -77,18 +79,7 @@ func TestExclusiveStageCleanup(t *testing.T) {
 		}, os.Remove)
 		require.ErrorIs(t, err, syscall.EIO)
 		require.Equal(t, "winner", read(t, dst))
-		require.Equal(t, "new writer", read(t, src))
-	})
-
-	t.Run("skip destination and occupied slots", func(t *testing.T) {
-		dir := t.TempDir()
-		other := stage(t, dir)
-		dst := ".tmp.mo-1.mofstemp"
-		f, err := claimExclusiveStage(dir, dst, 0, 2)
-		require.Error(t, err)
-		require.Nil(t, f)
-		require.NoFileExists(t, filepath.Join(dir, dst))
-		require.Equal(t, "winner", read(t, other))
+		require.Equal(t, "new writer", read(t, src.Name()))
 	})
 
 	t.Run("reclaim after destination deletion", func(t *testing.T) {
@@ -106,7 +97,7 @@ func TestExclusiveStageCleanup(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, 2, calls)
-		require.NoFileExists(t, src)
+		require.NoFileExists(t, src.Name())
 		require.NoFileExists(t, dst)
 	})
 
@@ -123,34 +114,92 @@ func TestExclusiveStageCleanup(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "winner", read(t, dst))
 		require.Equal(t, 1, calls)
-		require.Equal(t, "other", read(t, src))
+		require.Equal(t, "other", read(t, src.Name()))
 	})
 
-	t.Run("persistent failure bounds retained names across reopen", func(t *testing.T) {
+	t.Run("reclaim a retained link without truncating its destination", func(t *testing.T) {
 		dir := t.TempDir()
 		dst := filepath.Join(dir, "dst")
-		retained := make([]string, 0, 2)
-		for range 2 {
-			src := stage(t, dir)
-			calls := 0
-			err := publishExclusiveWith(src, dst, "dst", unsupported, func(string) error {
-				calls++
-				return syscall.EACCES
-			})
-			require.NoError(t, err)
-			require.Equal(t, 3, calls)
-			require.Equal(t, "winner", read(t, dst))
-			require.NoError(t, os.Remove(dst))
-			retained = append(retained, src)
-		}
-		// No in-process registry: another opener sees both occupied names.
-		f, err := claimExclusiveStage(dir, "dst", 1, 2)
-		require.ErrorContains(t, err, "no free exclusive staging slot")
-		require.Nil(t, f)
-		for _, path := range retained {
-			require.Equal(t, "winner", read(t, path))
-		}
-		require.NoError(t, os.Remove(retained[0]))
-		require.Equal(t, retained[0], stage(t, dir))
+		src := stage(t, dir)
+		calls := 0
+		err := publishExclusiveWith(src, dst, "dst", unsupported, func(string) error { calls++; return syscall.EACCES })
+		require.NoError(t, err)
+		require.Equal(t, 3, calls)
+		require.NoError(t, src.Close())
+		next, err := claimExclusiveStage(dir, 0, 1)
+		require.NoError(t, err)
+		defer next.discard()
+		_, err = next.file.WriteString("next")
+		require.NoError(t, err)
+		require.Equal(t, "winner", read(t, dst))
 	})
+}
+
+func TestExclusiveStageRestart(t *testing.T) {
+	if dir := os.Getenv("MO_TEST_STAGE_DIR"); dir != "" {
+		s, err := claimExclusiveStage(dir, 0, 1)
+		require.NoError(t, err)
+		_, err = s.file.WriteString("abandoned")
+		require.NoError(t, err)
+		os.Exit(0)
+	}
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExclusiveStageRestart$")
+	cmd.Env = append(os.Environ(), "MO_TEST_STAGE_DIR="+dir)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	s, err := claimExclusiveStage(dir, 0, 1)
+	require.NoError(t, err)
+	defer s.discard()
+	info, err := s.file.Stat()
+	require.NoError(t, err)
+	require.Zero(t, info.Size())
+	_, err = s.file.WriteString("live")
+	require.NoError(t, err)
+	require.NoError(t, s.file.Close())
+	_, err = claimExclusiveStage(dir, 0, 1)
+	require.ErrorContains(t, err, "no free exclusive staging slot")
+	dst := filepath.Join(dir, "dst")
+	_, err = s.publish(dst, "dst")
+	require.NoError(t, err)
+	data, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "live", string(data))
+}
+
+func TestExclusiveStageWithoutFlock(t *testing.T) {
+	for _, cause := range []error{syscall.EOPNOTSUPP, syscall.ENOLCK, syscall.EIO} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "slot")
+			lock := func(int, int) error { return cause }
+			f, err := claimStageSlot(path, lock)
+			if cause == syscall.EIO {
+				require.ErrorIs(t, err, cause)
+				return
+			}
+			require.NoError(t, err)
+			_, err = f.WriteString("live")
+			require.NoError(t, err)
+			_, err = claimStageSlot(path, lock)
+			require.ErrorIs(t, err, os.ErrExist)
+			dst := path + ".published"
+			require.NoError(t, publishExclusiveWith(f, dst, "dst", func(string, string) error { return syscall.EOPNOTSUPP }, os.Remove))
+			require.NoError(t, f.Close())
+			// The same lockless slot is reusable after successful publication.
+			f, err = claimStageSlot(path, lock)
+			require.NoError(t, err)
+			defer f.Close()
+			_, err = f.WriteString("next")
+			require.NoError(t, err)
+			next, err := claimStageSlot(path, syscall.Flock)
+			require.NoError(t, err)
+			defer next.Close()
+			data, err := os.ReadFile(f.Name())
+			require.NoError(t, err)
+			require.Equal(t, "next", string(data))
+			data, err = os.ReadFile(dst)
+			require.NoError(t, err)
+			require.Equal(t, "live", string(data))
+		})
+	}
 }

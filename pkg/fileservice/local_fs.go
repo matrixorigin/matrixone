@@ -370,18 +370,12 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	}
 
 	// write
-	var f *os.File
-	if replace {
-		f, err = os.CreateTemp(l.rootPath, ".tmp.*")
-	} else {
-		f, err = newExclusiveStage(l.rootPath, nativePath)
-	}
+	stage, err := newLocalStage(l.rootPath, replace)
 	if err != nil {
 		return 0, err
 	}
-	owned := true
-	defer discardUnpublishedStage(f, &owned)
-	defer f.Close()
+	defer stage.discard()
+	f := stage.file
 
 	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
 	defer put.Put()
@@ -415,8 +409,7 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 		return 0, err
 	}
 
-	owned = false
-	published, err := publishLocalFile(f.Name(), nativePath, path.File, replace)
+	published, err := stage.publish(nativePath, path.File)
 	if !published {
 		return 0, err
 	}
@@ -981,25 +974,23 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 		return nil, err
 	}
 
-	f, err := newExclusiveStage(l.rootPath, nativePath)
+	stage, err := newLocalStage(l.rootPath, false)
 	if err != nil {
 		return nil, err
 	}
+	f := stage.file
 	return &writeCloser{
 		w: l.newChecksumFile(ctx, f),
 		closeFunc: sync.OnceValue(func() error {
-			owned := true
-			defer discardUnpublishedStage(f, &owned)
+			defer stage.discard()
 			if err := f.Sync(); err != nil {
-				_ = f.Close()
 				return err
 			}
 			fadviseDontNeed(f, 0, 0)
 			if err := f.Close(); err != nil {
 				return err
 			}
-			owned = false
-			_, err := publishLocalFile(f.Name(), nativePath, path.File, false)
+			_, err := stage.publish(nativePath, path.File)
 			return err
 		}),
 	}, nil

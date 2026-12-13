@@ -35,22 +35,24 @@ func checkLocalFileAbsent(dst, name string) error {
 	}
 }
 
-// publishLocalFile takes ownership of staged on entry. The result reports
+// publish takes ownership of staged on entry. The result reports
 // publication separately from errors syncing the parent directory.
-func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
+func (s *localStage) publish(dst, name string) (bool, error) {
+	staged := s.file.Name()
+	s.file = nil
 	dir, err := openLocalDir(filepath.Dir(dst))
 	if err != nil {
 		_ = os.Remove(staged)
 		return false, err
 	}
 	defer dir.Close()
-	if replace {
+	if s.guard == nil {
 		err = os.Rename(staged, dst)
 		if err != nil {
 			_ = os.Remove(staged)
 		}
 	} else {
-		err = publishExclusive(staged, dst, name)
+		err = publishExclusiveWith(s.guard, dst, name, renameNoReplace, os.Remove)
 	}
 	if err != nil {
 		return false, err
@@ -58,9 +60,13 @@ func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
 	return true, dir.Sync()
 }
 
-func discardUnpublishedStage(f *os.File, owned *bool) {
-	if *owned {
-		_ = os.Remove(f.Name())
+func (s *localStage) discard() {
+	if s.file != nil {
+		_ = s.file.Close()
+		_ = os.Remove(s.file.Name())
+	}
+	if s.guard != nil {
+		_ = s.guard.Close()
 	}
 }
 

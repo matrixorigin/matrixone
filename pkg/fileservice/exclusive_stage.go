@@ -20,64 +20,134 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
 
-// A link can survive a crash or persistent unlink errors. Limit the names
-// that can own such a link, including across restarts and other processes
-// using the root. Never reclaim a slot by age: it may be an active writer.
-// Use both existing staging conventions so local and disk-object lists
-// ignore these files. This bounds file count, not the size of a write.
+// A crash or an unlink failure can leave a staging link. Bound the number
+// of names and reclaim them on demand, never by age.
 const exclusiveStageSlots = 4096
 
-func newExclusiveStage(dir, dst string) (*os.File, error) {
-	return claimExclusiveStage(dir, filepath.Base(dst), rand.IntN(exclusiveStageSlots), exclusiveStageSlots)
+type localStage struct {
+	file *os.File
+	// Keep the lock and inode alive across the writer's checked Close and publication.
+	guard *os.File
 }
 
-func claimExclusiveStage(dir, base string, start, slots int) (*os.File, error) {
+func newLocalStage(dir string, replace bool) (*localStage, error) {
+	if replace {
+		f, err := os.CreateTemp(dir, ".tmp.*")
+		if err != nil {
+			return nil, err
+		}
+		return &localStage{file: f}, nil
+	}
+	return claimExclusiveStage(dir, rand.IntN(exclusiveStageSlots), exclusiveStageSlots)
+}
+
+func claimExclusiveStage(dir string, start, slots int) (*localStage, error) {
 	if dir == "" {
 		dir = os.TempDir()
 	}
-	// Bound filesystem calls under contention. An odd stride spreads probes
-	// across the power-of-two namespace without retrying an occupied name.
+	// Odd strides visit distinct slots in the power-of-two pool.
 	step := rand.IntN(slots) | 1
+	var cleanupErr error
 	for i := range min(slots, 64) {
-		name := ".tmp.mo-" + strconv.Itoa((start+i*step)%slots) + ".mofstemp"
-		if strings.EqualFold(name, base) {
+		// '+' cannot occur in a fileservice path. Never reclaim a user destination.
+		path := filepath.Join(dir, ".tmp.mo+"+strconv.Itoa((start+i*step)%slots)+".mofstemp")
+		guard, err := claimStageSlot(path, unix.Flock)
+		if os.IsExist(err) {
 			continue
 		}
-		f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-		if !os.IsExist(err) {
-			return f, err
+		if err != nil {
+			if pe, ok := err.(*os.PathError); ok && pe.Op == "remove" {
+				cleanupErr = err
+				continue
+			}
+			return nil, err
+		}
+		if guard == nil {
+			continue
+		}
+		f, err := os.OpenFile(guard.Name(), os.O_RDWR|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			guard.Close()
+			return nil, err
+		}
+		return &localStage{file: f, guard: guard}, nil
+	}
+	if cleanupErr != nil {
+		return nil, cleanupErr
+	}
+	return nil, moerr.NewInternalErrorNoCtxf("fileservice: no free exclusive staging slot found in %q", dir)
+}
+
+type stageFlock func(fd, how int) error
+
+func claimStageSlot(path string, flock stageFlock) (*os.File, error) {
+	const create = os.O_CREATE | os.O_EXCL
+	f, err := lockStage(path, create, flock)
+	if os.IsExist(err) {
+		f, err = lockStage(path, 0, flock)
+		if err == nil && f != nil {
+			// Never truncate an orphan: it may still alias a published file.
+			err = os.Remove(path)
+			f.Close()
+			if err != nil {
+				return nil, err
+			}
+			f, err = lockStage(path, create, flock)
 		}
 	}
-	return nil, moerr.NewInternalErrorNoCtxf("fileservice: no free exclusive staging slot found in %q; check concurrent writes and retained temporary files", dir)
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, unix.ENOLCK) || errors.Is(err, unix.ENOSYS) {
+		// Without a lock we cannot prove abandonment. Use a disjoint,
+		// create-only slot even if another client can acquire locks.
+		return os.OpenFile(path+".nolock.mofstemp", os.O_RDWR|create, 0600)
+	}
+	return f, err
 }
 
-// publishExclusive takes ownership of the staged name on entry, including
-// on failure. The caller must not unlink it again after a failed directory
-// sync, a lost rename response, or another writer reusing the slot.
-func publishExclusive(staged, dst, logical string) error {
-	return publishExclusiveWith(staged, dst, logical, renameNoReplace, os.Remove)
-}
-
-func publishExclusiveWith(staged, dst, logical string, rename func(string, string) error, remove func(string) error) error {
-	// Pin the inode through cleanup. A failed rename or unlink may already
-	// have taken effect and freed the name for another writer.
-	f, err := os.Open(staged)
+// A nil file without error means another writer won. Check identity after
+// locking: a reclaimer may have unlinked the name between open and flock.
+func lockStage(path string, flags int, flock stageFlock) (*os.File, error) {
+	f, err := os.OpenFile(path, flags|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	if os.IsNotExist(err) && flags == 0 {
+		return nil, nil
+	}
 	if err != nil {
-		if !os.IsNotExist(err) {
-			_ = remove(staged)
-		}
-		return err
+		return nil, err
 	}
-	defer f.Close()
-	err = rename(staged, dst)
+	if err = flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	current, err := os.Lstat(path)
+	if os.IsNotExist(err) || (err == nil && (!info.Mode().IsRegular() || !os.SameFile(info, current))) {
+		f.Close()
+		return nil, nil
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func publishExclusiveWith(f *os.File, dst, logical string, rename func(string, string) error, remove func(string) error) error {
+	staged := f.Name()
+	err := rename(staged, dst)
 	if err == nil {
 		return nil
 	}
