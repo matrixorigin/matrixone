@@ -370,14 +370,17 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	}
 
 	// write
-	f, err := os.CreateTemp(
-		l.rootPath,
-		".tmp.*",
-	)
+	var f *os.File
+	if replace {
+		f, err = os.CreateTemp(l.rootPath, ".tmp.*")
+	} else {
+		f, err = newExclusiveStage(l.rootPath, nativePath)
+	}
 	if err != nil {
 		return 0, err
 	}
-	defer os.Remove(f.Name())
+	owned := true
+	defer discardUnpublishedStage(f, &owned)
 	defer f.Close()
 
 	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
@@ -412,6 +415,7 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 		return 0, err
 	}
 
+	owned = false
 	published, err := publishLocalFile(f.Name(), nativePath, path.File, replace)
 	if !published {
 		return 0, err
@@ -977,17 +981,15 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 		return nil, err
 	}
 
-	f, err := os.CreateTemp(
-		l.rootPath,
-		".tmp.*",
-	)
+	f, err := newExclusiveStage(l.rootPath, nativePath)
 	if err != nil {
 		return nil, err
 	}
 	return &writeCloser{
 		w: l.newChecksumFile(ctx, f),
 		closeFunc: sync.OnceValue(func() error {
-			defer os.Remove(f.Name())
+			owned := true
+			defer discardUnpublishedStage(f, &owned)
 			if err := f.Sync(); err != nil {
 				_ = f.Close()
 				return err
@@ -996,6 +998,7 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 			if err := f.Close(); err != nil {
 				return err
 			}
+			owned = false
 			_, err := publishLocalFile(f.Name(), nativePath, path.File, false)
 			return err
 		}),
