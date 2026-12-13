@@ -3559,8 +3559,8 @@ func colIdsToNames(ctx context.Context, colIds []uint64, colDefs []*plan.ColDef)
 }
 
 // InnoDB compares packed index values in foreign key lookups. TIME and
-// DECIMAL keys with different packed lengths cannot match.
-func foreignKeyTypesCanMatch(child, parent plan.Type) bool {
+// cross-table DECIMAL keys with different packed lengths cannot match.
+func foreignKeyTypesCanMatch(child, parent plan.Type, selfReference bool) bool {
 	if child.Id != parent.Id {
 		return true
 	}
@@ -3569,7 +3569,9 @@ func foreignKeyTypesCanMatch(child, parent plan.Type) bool {
 		// Precisions 0, 1–2, 3–4 and 5–6 use 0, 1, 2 and 3 fractional bytes.
 		return (child.Scale+1)/2 == (parent.Scale+1)/2
 	}
-	if !oid.IsDecimal() || child.Width == parent.Width && child.Scale == parent.Scale {
+	// Legacy self FKs can reach row-level validation with the physical table ID.
+	// Keep the existing numeric DECIMAL comparison for those checks.
+	if selfReference || !oid.IsDecimal() || child.Width == parent.Width && child.Scale == parent.Scale {
 		return true
 	}
 	childBytes, parentBytes := mysqlDecimalPackedBytes(child), mysqlDecimalPackedBytes(parent)
@@ -3605,7 +3607,7 @@ func foreignKeyReferencesMatchableParent(fk *plan.ForeignKeyDef, child, parent *
 			continue
 		}
 		refCol := FindColumnByColId(parent.Cols, fk.ForeignCols[i])
-		if refCol != nil && !foreignKeyTypesCanMatch(col.Typ, refCol.Typ) {
+		if refCol != nil && !foreignKeyTypesCanMatch(col.Typ, refCol.Typ, false) {
 			return false
 		}
 	}
@@ -3660,7 +3662,7 @@ func genSqlForCheckFKConstraints(ctx context.Context,
 		for i, childID := range fkey.Cols {
 			child := FindColumnByColId(colsOfChild, childID)
 			parent := FindColumnByColId(colsOfParent, fkey.ForeignCols[i])
-			if !foreignKeyTypesCanMatch(child.Typ, parent.Typ) {
+			if !foreignKeyTypesCanMatch(child.Typ, parent.Typ, false) {
 				// A composite foreign key with any NULL is exempt under MATCH SIMPLE.
 				return fmt.Sprintf("select count(*) = 0 from %s %s", childTableClause, where), nil
 			}
