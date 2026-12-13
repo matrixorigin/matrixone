@@ -1153,18 +1153,18 @@ func (s *fakeAppendRuntimeStore) ListResidencyPolicies(ctx context.Context, acco
 	}}, nil
 }
 
-func (s *fakeAppendRuntimeStore) InsertPublishJob(_ context.Context, job model.PublishJob) error {
+func (s *fakeAppendRuntimeStore) AdmitPublishJob(_ context.Context, job model.PublishJob) (string, error) {
 	if s.insertPublishErr != nil {
-		return s.insertPublishErr
+		return "", s.insertPublishErr
 	}
 	if s.runningPublishJobs == nil {
 		s.runningPublishJobs = make(map[string]model.PublishJob)
 	}
 	s.runningPublishJobs[job.JobID] = job
-	return nil
+	return "append-admission", nil
 }
 
-func (s *fakeAppendRuntimeStore) FinishPublishJob(ctx context.Context, job model.PublishJob) error {
+func (s *fakeAppendRuntimeStore) FinishPublishJob(ctx context.Context, job model.PublishJob, token string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1177,7 +1177,7 @@ func (s *fakeAppendRuntimeStore) FinishPublishJob(ctx context.Context, job model
 	return nil
 }
 
-func (s *fakeAppendRuntimeStore) RemoveRunningPublishJob(ctx context.Context, job model.PublishJob) error {
+func (s *fakeAppendRuntimeStore) RemoveRunningPublishJob(ctx context.Context, job model.PublishJob, token string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

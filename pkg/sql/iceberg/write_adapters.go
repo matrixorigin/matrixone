@@ -68,19 +68,20 @@ func publishJobFromAudit(audit icebergwrite.PublishAudit) model.PublishJob {
 // SQL writers admit the job before any object write. Terminal audit
 // updates that row in place so there is no unprotected gap before publication.
 type publishJobStore interface {
-	PublishJobInserter
-	FinishPublishJob(context.Context, model.PublishJob) error
-	RemoveRunningPublishJob(context.Context, model.PublishJob) error
+	AdmitPublishJob(context.Context, model.PublishJob) (string, error)
+	FinishPublishJob(context.Context, model.PublishJob, string) error
+	RemoveRunningPublishJob(context.Context, model.PublishJob, string) error
 }
 
 type runningPublishAuditRecorder struct {
 	store publishJobStore
+	token string
 }
 
 func (r runningPublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwrite.PublishAudit) error {
 	job := publishJobFromAudit(audit)
 	return retryPublishJobFinalization(ctx, func(ctx context.Context) error {
-		return r.store.FinishPublishJob(ctx, job)
+		return r.store.FinishPublishJob(ctx, job, r.token)
 	})
 }
 
@@ -106,9 +107,9 @@ func retryPublishJobFinalization(ctx context.Context, finalize func(context.Cont
 	return err
 }
 
-func removeRunningPublishJob(ctx context.Context, store publishJobStore, job model.PublishJob) error {
+func removeRunningPublishJob(ctx context.Context, store publishJobStore, job model.PublishJob, token string) error {
 	return retryPublishJobFinalization(ctx, func(ctx context.Context) error {
-		return store.RemoveRunningPublishJob(ctx, job)
+		return store.RemoveRunningPublishJob(ctx, job, token)
 	})
 }
 

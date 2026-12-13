@@ -127,6 +127,7 @@ func (e DMLActionExecutor) execute(ctx context.Context, base dml.CommitBase, ope
 	build func(*dmlMaterializedObjectTracker) (*dml.ActionStream, error),
 ) (DMLCommitActionStreamResult, error) {
 	var job model.PublishJob
+	var token string
 	if e.publishStore != nil {
 		job = model.PublishJob{
 			AccountID:       e.Catalog.Catalog.AccountID,
@@ -138,14 +139,16 @@ func (e DMLActionExecutor) execute(ctx context.Context, base dml.CommitBase, ope
 			Status:          "running",
 			Version:         1,
 		}
-		if err := e.publishStore.InsertPublishJob(ctx, job); err != nil {
+		var err error
+		token, err = e.publishStore.AdmitPublishJob(ctx, job)
+		if err != nil {
 			return DMLCommitActionStreamResult{}, api.ToMOErr(ctx, err)
 		}
-		e.Workflow.AuditRecorder = runningPublishAuditRecorder{store: e.publishStore}
+		e.Workflow.AuditRecorder = runningPublishAuditRecorder{store: e.publishStore, token: token}
 	}
 	tracker := newDMLMaterializedObjectTracker()
 	prepareFailed := func(err error) error {
-		return e.recordDMLBuildFailureWithJob(ctx, err, tableLocation, base, tracker.paths(), job)
+		return e.recordDMLBuildFailureWithJob(ctx, err, tableLocation, base, tracker.paths(), job, token)
 	}
 	stream, err := build(tracker)
 	if err != nil {
@@ -164,14 +167,14 @@ func effectiveDMLInitialMemory(configured int64, budget *dmlMemoryBudget) int64 
 	return configured
 }
 
-func (e DMLActionExecutor) recordDMLBuildFailureWithJob(ctx context.Context, buildErr error, tableLocation string, base dml.CommitBase, paths []string, job model.PublishJob) error {
+func (e DMLActionExecutor) recordDMLBuildFailureWithJob(ctx context.Context, buildErr error, tableLocation string, base dml.CommitBase, paths []string, job model.PublishJob, token string) error {
 	recoveryCtx, cancel := icebergwrite.NewRecoveryContext(ctx)
 	defer cancel()
 	recordErr := e.recordMaterializedOrphans(recoveryCtx, tableLocation, base, paths)
-	if recordErr == nil && e.publishStore != nil {
+	if recordErr == nil && token != "" {
 		// Any attempted objects now have durable orphan records. If that
 		// write failed, retain the running dependency.
-		recordErr = removeRunningPublishJob(ctx, e.publishStore, job)
+		recordErr = removeRunningPublishJob(ctx, e.publishStore, job, token)
 	}
 	return joinDMLBuildAndOrphanRecordErrors(buildErr, recordErr)
 }

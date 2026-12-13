@@ -43,6 +43,7 @@ type embeddedIcebergPublishSQL struct {
 	loseNextAdmission  atomic.Bool
 	failNextFinish     atomic.Bool
 	loseFinishResponse bool
+	afterDelete        func()
 }
 
 func (e *embeddedIcebergPublishSQL) ExecTxn(ctx context.Context, fn func(sqliceberg.SQLExecutor) error) error {
@@ -55,6 +56,15 @@ func (e *embeddedIcebergPublishSQL) ExecTxn(ctx context.Context, fn func(sqliceb
 }
 
 func (e *embeddedIcebergPublishSQL) Exec(ctx context.Context, stmt string) (uint64, error) {
+	if e.afterDelete != nil && strings.HasPrefix(stmt, "delete from mo_catalog.mo_iceberg_publish_jobs where") {
+		afterDelete := e.afterDelete
+		e.afterDelete = nil
+		if _, err := e.InternalSQLExecutorAdapter.Exec(ctx, stmt); err != nil {
+			return 0, err
+		}
+		afterDelete()
+		return 0, errors.New("injected loss of committed publish cleanup response")
+	}
 	if !strings.HasPrefix(stmt, "update mo_catalog.mo_iceberg_publish_jobs set snapshot_id") || !e.failNextFinish.CompareAndSwap(true, false) {
 		return e.InternalSQLExecutorAdapter.Exec(ctx, stmt)
 	}
@@ -294,12 +304,15 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	}
 	jobs := fmt.Sprintf(" from mo_catalog.mo_iceberg_publish_jobs where account_id = %d and target_catalog_id = %d", fixture.accountID, fixture.catalogID)
 	otherJob := model.PublishJob{
-		JobID: "unrelated-publish", AccountID: uint32(fixture.accountID), TargetCatalogID: fixture.catalogID,
+		JobID: fmt.Sprintf("unrelated-publish-%d", fixture.catalogID), AccountID: uint32(fixture.accountID), TargetCatalogID: fixture.catalogID,
 		TargetNamespace: "sales", TargetTable: "typed_refs", Status: "running", Version: 1,
 	}
-	require.NoError(t, store.InsertPublishJob(ctx, otherJob))
+	token, err := store.AdmitPublishJob(ctx, otherJob)
+	require.NoError(t, err)
 	// A second registration of the same job must leave its current owner in place.
-	require.Error(t, store.InsertPublishJob(ctx, otherJob))
+	duplicateToken, err := store.AdmitPublishJob(ctx, otherJob)
+	require.Error(t, err)
+	require.Empty(t, duplicateToken)
 
 	failedWrites := []string{stmt}
 	if deleteRows {
@@ -322,16 +335,16 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 		require.NoError(t, failedDB.Close())
 		require.ErrorContains(t, err, "committed-publish-admission", failedWrite)
 		require.False(t, auditSQL.loseNextAdmission.Load())
-		require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running' and job_id <> 'unrelated-publish'").Scan(&count))
+		require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running' and job_id <> ?", otherJob.JobID).Scan(&count))
 		require.Zero(t, count, failedWrite)
 	}
 	mu.Lock()
 	commitCount = commits
 	mu.Unlock()
 	require.Equal(t, 1, commitCount, "admission failures must never reach the external catalog")
-	require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running' and job_id = 'unrelated-publish'").Scan(&count))
+	require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running' and job_id = ?", otherJob.JobID).Scan(&count))
 	require.Equal(t, 1, count)
-	require.NoError(t, store.RemoveRunningPublishJob(ctx, otherJob))
+	require.NoError(t, store.RemoveRunningPublishJob(ctx, otherJob, token))
 
 	writeDone := make(chan error, 1)
 	go func() {
@@ -379,6 +392,31 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	commitCount = commits
 	mu.Unlock()
 	require.Equal(t, 2, commitCount, "terminal metadata retry must not repeat the external commit")
+	token, err = store.AdmitPublishJob(ctx, otherJob)
+	require.NoError(t, err)
+	var replacementToken string
+	auditSQL.afterDelete = func() {
+		replacementToken, err = store.AdmitPublishJob(ctx, otherJob)
+		require.NoError(t, err)
+	}
+
+	require.ErrorContains(t, store.RemoveRunningPublishJob(ctx, otherJob, token), "committed publish cleanup response")
+	require.NoError(t, store.RemoveRunningPublishJob(ctx, otherJob, token))
+	require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running' and job_id = ?", otherJob.JobID).Scan(&count))
+	require.Equal(t, 1, count, "a delayed cleanup must preserve a new registration of the same job")
+	_, err = observer.ExecContext(ctx, drop)
+	require.ErrorContains(t, err, "still has dependent metadata: publish jobs")
+	require.NotEmpty(t, replacementToken)
+	require.NotEqual(t, token, replacementToken)
+	require.ErrorContains(t, store.UpdatePublishJobStatus(ctx, otherJob.AccountID, otherJob.JobID, "committed", "", 1), "ICEBERG_COMMIT_CONFLICT")
+	terminalJob := otherJob
+	terminalJob.Status = "committed"
+	terminalJob.CommitID = "replacement-commit"
+	require.ErrorContains(t, store.FinishPublishJob(ctx, terminalJob, token), "ICEBERG_COMMIT_CONFLICT")
+	require.NoError(t, store.FinishPublishJob(ctx, terminalJob, replacementToken))
+	require.ErrorContains(t, store.FinishPublishJob(ctx, terminalJob, token), "ICEBERG_COMMIT_CONFLICT")
+	require.NoError(t, store.FinishPublishJob(ctx, terminalJob, replacementToken))
+
 	_, err = observer.ExecContext(ctx, drop)
 	require.NoError(t, err)
 	err = observer.QueryRowContext(ctx, fmt.Sprintf("select catalog_id from mo_catalog.mo_iceberg_catalogs where account_id = %d and catalog_id = %d", fixture.accountID, fixture.catalogID)).Scan(&count)

@@ -103,7 +103,8 @@ func TestInsertPublishJobRetriesCompensationAfterCancel(t *testing.T) {
 		Status: "running", Version: 1,
 	}
 	exec := &ambiguousPublishExec{cancel: cancel}
-	err := NewDAO(exec).InsertPublishJob(ctx, job)
+	token, err := NewDAO(exec).AdmitPublishJob(ctx, job)
+	require.Empty(t, token)
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	require.NotNil(t, moerr.FindTxnUnknown(err))
 	require.ErrorContains(t, err, "publish-admission")
@@ -112,8 +113,9 @@ func TestInsertPublishJobRetriesCompensationAfterCancel(t *testing.T) {
 	require.Len(t, exec.sqls, 4)
 	require.Equal(t, exec.sqls[0], exec.sqls[2])
 	require.Contains(t, exec.sqls[0], "for update")
-	require.Contains(t, exec.sqls[3], "job_id = 'job-1' and status = 'running' and version = 1 and commit_id = 'mo-admission:")
-	_, token, found := strings.Cut(exec.sqls[3], "commit_id = ")
+	require.Contains(t, exec.sqls[3], "job_id = 'job-1' and admission_token = ")
+	_, predicate, found := strings.Cut(exec.sqls[3], "admission_token = ")
+	token, _, _ = strings.Cut(predicate, " and status")
 	require.True(t, found)
 	require.Contains(t, exec.sqls[1], token)
 }
@@ -135,12 +137,12 @@ func TestFinishPublishJobRetryChecksTerminalPayload(t *testing.T) {
 	}
 	exec := &zeroAffectedExec{fakeExec{row: staticRow{values: []any{uint64(1)}}}}
 	dao := NewDAO(exec)
-	require.NoError(t, dao.FinishPublishJob(ctx, job))
+	require.NoError(t, dao.FinishPublishJob(ctx, job, "admission-1"))
 	require.Contains(t, exec.sqls[0], "status = 'running' and version = 1")
-	require.Contains(t, exec.sqls[1], "version = 2 and snapshot_id <=> '45' and commit_id <=> 'commit-45' and row_count = 2 and file_count = 1 and status = 'committed' and error_category <=> null")
+	require.Contains(t, exec.sqls[1], "admission_token = 'admission-1' and version = 2 and snapshot_id <=> '45' and commit_id <=> 'commit-45' and row_count = 2 and file_count = 1 and status = 'committed' and error_category <=> null")
 	exec.row = staticRow{values: []any{uint64(0)}}
-	require.ErrorContains(t, dao.FinishPublishJob(ctx, job), "ICEBERG_COMMIT_CONFLICT")
-	require.NoError(t, dao.RemoveRunningPublishJob(ctx, job))
+	require.ErrorContains(t, dao.FinishPublishJob(ctx, job, "admission-1"), "ICEBERG_COMMIT_CONFLICT")
+	require.NoError(t, dao.RemoveRunningPublishJob(ctx, job, "admission-1"))
 	require.Contains(t, exec.sqls[len(exec.sqls)-1], "status = 'running' and version = 1")
 }
 

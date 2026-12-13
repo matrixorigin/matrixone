@@ -254,7 +254,6 @@ func (f AppendRuntimeCoordinatorFactory) newCoordinator(ctx context.Context, req
 		Committer:        client,
 		Verifier:         commitVerifier,
 		OrphanRecorder:   OrphanFileRecorder{DAO: f.opts.Store},
-		AuditRecorder:    runningPublishAuditRecorder{store: f.opts.Store},
 		CacheInvalidator: f.opts.CacheInvalidator,
 		MetricsReporter:  appendMetricsReporter(f.opts.MetricsReporter, client),
 		Now:              f.opts.Now,
@@ -844,7 +843,7 @@ type AppendRuntimeCoordinator struct {
 	workflow     icebergwritecore.AppendWorkflow
 	publishStore publishJobStore
 	publishJob   model.PublishJob
-	publishOpen  bool
+	publishToken string
 	closed       bool
 	committed    bool
 	memoryBudget *dmlMemoryBudget
@@ -867,13 +866,15 @@ func (c *AppendRuntimeCoordinator) Append(ctx context.Context, bat *batch.Batch)
 	if err != nil {
 		return api.ToMOErr(ctx, err)
 	}
-	if visible != nil && visible.RowCount() > 0 && !c.publishOpen {
-		// InsertPublishJob shares DROP's catalog row lock. If DROP won
+	if visible != nil && visible.RowCount() > 0 && c.publishToken == "" {
+		// AdmitPublishJob shares DROP's catalog row lock. If DROP won
 		// admission, the insert fails before any external write can occur.
-		if err := c.publishStore.InsertPublishJob(ctx, c.publishJob); err != nil {
+		token, err := c.publishStore.AdmitPublishJob(ctx, c.publishJob)
+		if err != nil {
 			return api.ToMOErr(ctx, err)
 		}
-		c.publishOpen = true
+		c.publishToken = token
+		c.workflow.AuditRecorder = runningPublishAuditRecorder{store: c.publishStore, token: token}
 	}
 	return api.ToMOErr(ctx, c.writer.WriteBatch(ctx, c.req.Attrs, visible))
 }
@@ -949,13 +950,13 @@ func (c *AppendRuntimeCoordinator) Abort(ctx context.Context, cause error) error
 }
 
 func (c *AppendRuntimeCoordinator) removeRunningJob(ctx context.Context) error {
-	if !c.publishOpen {
+	if c.publishToken == "" {
 		return nil
 	}
-	if err := removeRunningPublishJob(ctx, c.publishStore, c.publishJob); err != nil {
+	if err := removeRunningPublishJob(ctx, c.publishStore, c.publishJob, c.publishToken); err != nil {
 		return err
 	}
-	c.publishOpen = false
+	c.publishToken = ""
 	return nil
 }
 

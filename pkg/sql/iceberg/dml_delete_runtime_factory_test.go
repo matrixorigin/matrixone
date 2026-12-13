@@ -1021,15 +1021,19 @@ func (s *fakeDMLDeleteRuntimeStore) ListResidencyPolicies(ctx context.Context, a
 	}}, nil
 }
 
-func (s *fakeDMLDeleteRuntimeStore) InsertPublishJob(ctx context.Context, job model.PublishJob) error {
+func (s *fakeDMLDeleteRuntimeStore) InsertPublishJob(context.Context, model.PublishJob) error {
 	return nil
 }
 
-func (s *fakeDMLDeleteRuntimeStore) FinishPublishJob(context.Context, model.PublishJob) error {
+func (s *fakeDMLDeleteRuntimeStore) AdmitPublishJob(ctx context.Context, job model.PublishJob) (string, error) {
+	return "dml-admission", nil
+}
+
+func (s *fakeDMLDeleteRuntimeStore) FinishPublishJob(context.Context, model.PublishJob, string) error {
 	return nil
 }
 
-func (s *fakeDMLDeleteRuntimeStore) RemoveRunningPublishJob(context.Context, model.PublishJob) error {
+func (s *fakeDMLDeleteRuntimeStore) RemoveRunningPublishJob(context.Context, model.PublishJob, string) error {
 	return nil
 }
 
