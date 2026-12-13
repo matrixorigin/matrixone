@@ -27,6 +27,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Ranking must see a single invocation's matches, even when all outer
+// parameters are distinct. Only the reduced decision is joined back.
+func TestQuantifiedRankingDomain(t *testing.T) {
+	sql := `SELECT o.N_NATIONKEY IN (SELECT ROW_NUMBER() OVER (ORDER BY i.N_NATIONKEY)
+        FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY) FROM NATION o`
+	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+	require.NoError(t, err)
+	q := p.GetQuery()
+	require.NoError(t, q.ValidateCorrelation())
+	require.NotNil(t, q.Correlation)
+	require.Len(t, q.Correlation.Programs, 1)
+	outer := &planpb.Query{Nodes: q.Nodes, Steps: []int32{q.Steps[q.Correlation.MainOutputStep]}}
+	require.Zero(t, reachableNodeTypeCount(outer, planpb.Node_WINDOW))
+	inner := &planpb.Query{Nodes: q.Nodes, Steps: []int32{q.Correlation.Programs[0].RootNode}}
+	require.Equal(t, 1, reachableNodeTypeCount(inner, planpb.Node_WINDOW))
+	require.Zero(t, reachableNodeTypeCount(inner, planpb.Node_JOIN))
+	require.Equal(t, 1, reachableNodeTypeCount(outer, planpb.Node_AGG))
+}
+
 // A correct answer on a tiny table alone would also pass if every quantified
 // comparison were executed by reopening its inner relation for each row.
 func TestQuantifiedAggregatePlans(t *testing.T) {
@@ -52,6 +71,8 @@ func TestQuantifiedAggregatePlans(t *testing.T) {
 		{"matched argument", "SELECT MAX(ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
 		{"matched aggregate", "SELECT AVG(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
 		{"volatile aggregate", "SELECT MAX(RAND()) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"fallible ranking", "SELECT RANK() OVER (ORDER BY ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY", true},
+		{"paged ranking", "SELECT DENSE_RANK() OVER (ORDER BY i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY LIMIT 1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sql := "SELECT o.N_NATIONKEY IN (" + tc.subquery + ") FROM NATION o"
