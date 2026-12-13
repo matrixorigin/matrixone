@@ -948,6 +948,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	}
 
 	sourcer := window.MakeFilesReader(ctx, c.fs)
+	defer sourcer.Close()
 	bf, err := BuildBloomfilter(
 		ctx,
 		Default_Coarse_EstimateRows,
@@ -957,6 +958,11 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		memoryBuffer,
 		c.mp,
 	)
+	if err != nil {
+		// A partial filter would silently omit retained objects from the merge.
+		extraErrMsg = "BuildBloomfilter failed"
+		return err
+	}
 
 	if deleteFiles, tmpNewFiles, newCkp, newCkpData, err = MergeCheckpoint(
 		ctx,
