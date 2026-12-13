@@ -1428,10 +1428,13 @@ func (tbl *txnTableDelegate) forwardRead(
 
 type shardingLocalReader struct {
 	iteratePhase ReaderPhase
-	closed       bool
 	lrd          engine.Reader
 	tblDelegate  *txnTableDelegate
-	streamID     types.Uuid
+	// streamID is the open remote stream. It is zero before the stream is built
+	// and after it is closed.
+	streamID types.Uuid
+	// readCtx is the context of the last read, see Close.
+	readCtx context.Context
 	//relation data to distribute to remote CN which holds shard's partition state.
 	remoteRelData         engine.RelData
 	remoteTombApplyPolicy engine.TombstoneApplyPolicy
@@ -1449,9 +1452,12 @@ func (r *shardingLocalReader) Read(
 	mp *mpool.MPool,
 	bat *batch.Batch,
 ) (isEnd bool, err error) {
+	r.readCtx = ctx
 	defer func() {
 		if err != nil || isEnd {
-			r.close(ctx)
+			// Close can be called again if this fails, and the remote replica
+			// drops a stream that stays unused.
+			_ = r.Close()
 		}
 	}()
 
@@ -1523,36 +1529,35 @@ func (r *shardingLocalReader) Read(
 
 }
 
+// Close releases the reader and its remote stream. The stream stays open if the
+// close request fails, so another Close tries again; otherwise it sends nothing.
+//
+// A merge reader closes its children inside its own read. The request therefore
+// keeps the values of the last read's context, so that read reports its wait. It
+// does not keep the cancellation: a cancelled read must still release the stream.
 func (r *shardingLocalReader) Close() error {
-	return r.close(context.Background())
-}
-
-// close releases the reader. It keeps the values of ctx, so a read that ends the
-// stream also reports the wait of the close request. It does not keep the
-// cancellation: a cancelled read must still release the remote stream.
-func (r *shardingLocalReader) close(ctx context.Context) error {
-	if !r.closed {
-		if r.lrd != nil {
-			r.lrd.Close()
-		}
-		if r.remoteRelData != nil {
-			ctx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), time.Second*10, moerr.CauseShardingLocalReader)
-			defer cancel()
-
-			err := r.tblDelegate.forwardRead(
-				ctx,
-				shardservice.ReadClose,
-				func(param *shard.ReadParam) {
-					param.ReadCloseParam.Uuid = types.EncodeUuid(&r.streamID)
-				},
-				func(resp []byte) {
-				},
-			)
-			if err != nil {
-				return moerr.AttachCause(ctx, err)
-			}
-		}
+	if r.lrd != nil {
+		r.lrd.Close()
 	}
+	if r.streamID == (types.Uuid{}) {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeoutCause(context.WithoutCancel(r.readCtx), time.Second*10, moerr.CauseShardingLocalReader)
+	defer cancel()
+	err := r.tblDelegate.forwardRead(
+		ctx,
+		shardservice.ReadClose,
+		func(param *shard.ReadParam) {
+			param.ReadCloseParam.Uuid = types.EncodeUuid(&r.streamID)
+		},
+		func(resp []byte) {
+		},
+	)
+	if err != nil {
+		return moerr.AttachCause(ctx, err)
+	}
+	r.streamID = types.Uuid{}
 	return nil
 }
 
