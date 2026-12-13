@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -231,6 +232,7 @@ func TestStalledProviderLeavesCapacityForAnotherProvider(t *testing.T) {
 }
 
 func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
+	var replaced atomic.Bool
 	n := 2*perProviderReads + 1
 	started := make(chan struct{}, n)
 	release := make(chan struct{})
@@ -238,7 +240,11 @@ func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
 		started <- struct{}{}
 		select {
 		case <-release:
-			http.ServeContent(w, r, "object", time.Time{}, strings.NewReader("data"))
+			value := "data"
+			if replaced.Load() {
+				value = "next"
+			}
+			http.ServeContent(w, r, "object", time.Time{}, strings.NewReader(value))
 		case <-r.Context().Done():
 		}
 	}))
@@ -284,7 +290,7 @@ func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
 			t.Fatal("responsive read stalled before reaching the backend")
 		}
 	}
-	// All disk probes missed and every GET is still pending.
+	// Every GET is still pending.
 	localCtx, stop := context.WithTimeout(ctx, time.Second)
 	defer stop()
 	path := filepath.Join(t.TempDir(), "data")
@@ -306,24 +312,23 @@ func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
 	require.Positive(t, stats.IOAccessTimeConsumption)
 	fs.SetAsyncUpdate(false)
 	require.NoError(t, fs.PrefetchFile(ctx, "s3:object"))
+	// Prove an ordinary reader hits the prefetched file, then replace it
+	// behind the same name. A bounded DATALINK must fetch the new bytes.
+	vec := fileservice.IOVector{FilePath: "s3:object", Entries: []fileservice.IOEntry{{Offset: 1, Size: 2}}}
+	defer vec.Release()
+	require.NoError(t, fs.Read(proc.Ctx, &vec))
+	require.True(t, vec.Entries[0].WasFromCache())
+	require.Equal(t, "at", string(vec.Entries[0].Data))
 	reads := counters.FileService.S3.Get.Load()
+	hits := counters.FileService.Cache.Disk.Hit.Load()
+	require.Positive(t, hits)
+	replaced.Store(true)
 	link := Datalink{MoPath: "s3:object", Offset: 1, Size: 2}
 	data, err := link.GetBytes(proc)
 	require.NoError(t, err)
-	require.Equal(t, "at", string(data))
-	require.EqualValues(t, reads, counters.FileService.S3.Get.Load())
-	require.Positive(t, counters.FileService.Cache.Disk.Hit.Load())
-
-	// A cached range goes to the origin when cache lookups reach their own cap.
-	for range perProviderReads {
-		release, err := localReads.acquire(ctx, diskCacheReadSource, true)
-		require.NoError(t, err)
-		defer release()
-	}
-	data, err = link.GetBytes(proc)
-	require.NoError(t, err)
-	require.Equal(t, "at", string(data))
+	require.Equal(t, "ex", string(data))
 	require.EqualValues(t, reads+1, counters.FileService.S3.Get.Load())
+	require.Equal(t, hits, counters.FileService.Cache.Disk.Hit.Load())
 }
 
 func TestDetachedReadMergesAccountingBeforeCallerReturns(t *testing.T) {

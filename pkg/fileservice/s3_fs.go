@@ -480,7 +480,12 @@ func (s *S3FS) PrefetchFile(ctx context.Context, filePath string) error {
 		return nil
 	}
 
-	// load to disk cache
+	// Close waits for this fill. Cancel its storage request (including a
+	// wait for a read permit) when the cache stops accepting downloads.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.diskCache.downloadContext, cancel)
+	defer stop()
 	if err := s.diskCache.setFile(
 		ctx, path.File,
 		func(ctx context.Context) (io.ReadCloser, error) {
@@ -1665,13 +1670,15 @@ func (s *S3FS) Close(ctx context.Context) {
 	} else {
 		closeMemory()
 	}
+	// HDFS Open cannot observe the request context. Interrupt the backend
+	// before waiting for cache fills that may be blocked in it.
+	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
+	}
 	// Only the memory cache is leased by shared decoders. Join the disk
 	// generation on every Close so a caller can retry with a live context.
 	if s.diskCache != nil {
 		s.diskCache.Close(ctx)
-	}
-	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
-		_ = closer.Close(ctx)
 	}
 }
 
