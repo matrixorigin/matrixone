@@ -192,6 +192,17 @@ func (builder *QueryBuilder) buildPropertyGraphMetadata(ctx *BindContext, exprs 
 		}
 		args[i] = arg
 	}
+	node := &planpb.Node{NodeType: planpb.Node_FUNCTION_SCAN, Stats: &planpb.Stats{},
+		TableDef: &TableDef{TableType: "func_table", Cols: propertyGraphMetadataColDefs(),
+			TblFunc: &planpb.TableFunction{Name: PropertyGraphMetadataFunctionName, IsSingle: true}},
+		BindingTags: []int32{builder.genNewBindTag()}, Children: children, TblFuncExprList: args,
+		// The declarations come from a catalog scan at this snapshot, and
+		// each is described against the tables of the same snapshot.
+		ScanSnapshot: DeepCopySnapshot(ctx.snapshot)}
+	return builder.appendNode(node, ctx), nil
+}
+
+func propertyGraphMetadataColDefs() []*ColDef {
 	defs := make([]*ColDef, len(propertyGraphMetadataColumns))
 	for i, c := range propertyGraphMetadataColumns {
 		typ := Type{Id: int32(c.typ)}
@@ -200,12 +211,5 @@ func (builder *QueryBuilder) buildPropertyGraphMetadata(ctx *BindContext, exprs 
 		}
 		defs[i] = &ColDef{Name: c.name, Typ: typ}
 	}
-	node := &planpb.Node{NodeType: planpb.Node_FUNCTION_SCAN, Stats: &planpb.Stats{},
-		TableDef: &TableDef{TableType: "func_table", Cols: defs,
-			TblFunc: &planpb.TableFunction{Name: PropertyGraphMetadataFunctionName, IsSingle: true}},
-		BindingTags: []int32{builder.genNewBindTag()}, Children: children, TblFuncExprList: args,
-		// The declarations come from a catalog scan at this snapshot, and
-		// each is described against the tables of the same snapshot.
-		ScanSnapshot: DeepCopySnapshot(ctx.snapshot)}
-	return builder.appendNode(node, ctx), nil
+	return defs
 }

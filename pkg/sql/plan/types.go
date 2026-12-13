@@ -372,6 +372,8 @@ type BaseOptimizer struct {
 	ctx              CompilerContext
 }
 
+const currentCTEScopeProtocol int64 = 1
+
 type ViewData struct {
 	Stmt                string
 	Definition          string `json:"definition,omitempty"`
@@ -383,10 +385,20 @@ type ViewData struct {
 	Dependencies        []ViewDependency `json:"dependencies,omitempty"`
 	// Views without this marker retain the released POW error behavior.
 	PowerNullOnNonFinite bool `json:"power_null_on_non_finite,omitempty"`
+	RadixMagnitude       bool `json:"radix_magnitude,omitempty"`
 	// RequiredProtocolVersion records the minimum protocol needed to bind the
 	// persisted view expression on a local CN. It is a defense-in-depth marker;
 	// cluster admission remains the authoritative old-CN re-entry fence.
 	RequiredProtocolVersion *int64 `json:"required_protocol_version,omitempty"`
+	// CTEScopeProtocol records the CTE lexical-resolution generation this
+	// definition was authored under. It follows the same persisted-marker
+	// contract as RequiredProtocolVersion: definitions persisted before the
+	// corrected displaced-declaration visibility carry no field (the released
+	// writers omitted it) and rebind under the released legacy masking, while
+	// every fresh CREATE/ALTER/CREATE-OR-REPLACE writer stamps the current
+	// generation below so authored and upgraded deployments keep their
+	// results without any definition rewrite.
+	CTEScopeProtocol *int64 `json:"cte_scope_protocol,omitempty"`
 }
 
 // updateTargetScope borrows the existing target-side binding while UPDATE FROM
@@ -409,6 +421,33 @@ type QueryBuilder struct {
 	graphNames        map[*tree.AliasedTableExpr]string
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
+	// syntheticPageSelects marks the exact *tree.Select nodes the ordinary
+	// pagination wrap generated as internal page stages: pointer identity of
+	// the generated page owner, not any alias spelling or shared flag.
+	syntheticPageClauses map[*tree.SelectClause]bool
+	// syntheticPageVisibleArity records the authored visible arity per
+	// registered ordered page; lazily initialized by the wrap.
+	syntheticPageVisibleArity map[*tree.SelectClause]int
+	// clauseCorrespondence maps the cloned SelectClause pointers produced by the
+	// pagination wrap copy back to the authored counterparts. The view star
+	// expansion capture keys its freeze by the clause being bound: for a
+	// paginated view that clause is a clone, while the catalog formatter
+	// walks the authored statement, so the capture records the authored key.
+	clauseCorrespondence map[*tree.SelectClause]*tree.SelectClause
+	// routedRootSelect records the first select this builder binds for the
+	// plan - the authored statement the executor actually routed. The
+	// pagination helpers treat the routed root as the one authored position
+	// an assignment or export clause may ride through the composition,
+	// while every nested body (CTE bodies, view sources, set members)
+	// stays subject to the plain duplicate-owner validation.
+	routedRootSelect *tree.Select
+
+	// syntheticStarOrdinals carries, for the wrap's generated star refs
+	// only, the sole derived binding's visible column by relation tag and
+	// ordinal, so duplicate authored headings bind positionally while a
+	// user-written reference to the same name keeps its typed ambiguity.
+	syntheticStarOrdinals map[*tree.UnresolvedName]syntheticStarOrdinal
+
 	// mixedDomainCoalesce is set when the statement binds a binary-typed
 	// COALESCE that can return a text value; see coalesce_text_domain.go.
 	mixedDomainCoalesce bool
@@ -600,9 +639,15 @@ type QueryBuilder struct {
 	isRestoreByTs         bool
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
-	isODKU                bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
-	deleteSteps           map[deleteSourceKey]int32
-	deleteFKActions       *deleteForeignKeyActions
+	isUpdateIgnore        bool // UPDATE IGNORE: assignment conversions keep the statement's ignore policy
+	// isBindingDMLWrite records that the statement this QueryBuilder owns is
+	// an INSERT/REPLACE/UPDATE write. It is the statement-kind provenance for
+	// shared expression binding, independent of any process profile, so a
+	// PREPARE building the same write plan routes conversions identically.
+	isBindingDMLWrite bool
+	isODKU            bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
+	deleteSteps       map[deleteSourceKey]int32
+	deleteFKActions   *deleteForeignKeyActions
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
@@ -817,7 +862,34 @@ type OptimizerHints struct {
 	rollupSort int
 }
 
+// cteOwnerNode keeps one immutable snapshot of the CTE whose body region a
+// lookup runs inside. Nodes are appended at region entry and never rewritten
+// in place, so nested CTE body regions compose their restrictions instead of
+// overwriting each other.
+type cteOwnerNode struct {
+	cte  *CTERef
+	next *cteOwnerNode
+}
+
+// pendingCTE reports whether cte is the later same-WITH declaration of any
+// region owner on the chain: a name is withheld only when it belongs to that
+// owner's pending declarations and the candidate entry
+// carries the same WITH identity, so legal earlier siblings stay visible.
+func (n *cteOwnerNode) pendingCTE(name string, cte *CTERef) bool {
+	for node := n; node != nil; node = node.next {
+		if node.cte == nil || cte == nil || cte.withClause == nil {
+			continue
+		}
+		if node.cte.blockByName[name] == cte && cte.position > node.cte.position {
+			return true
+		}
+	}
+	return false
+}
+
 type CTERef struct {
+	shadowedOuter *CTERef
+	withClause    *tree.With
 	// The declaration flag survives classification of a nonrecursive member.
 	declaredRecursive bool
 	isRecursive       bool
@@ -969,7 +1041,29 @@ type orderResolutionMetadata struct {
 }
 
 type BindContext struct {
-	builder *QueryBuilder
+	// syntheticPageStar identifies the generated page while binding its
+	// derived input and expanding its projection by ordinal.
+	syntheticPageStar bool
+	// ordinaryVisibleArity is the AUTHORED visible projection count of a
+	// registered synthetic ordered page - the bare positional ORDER items
+	// validate against it, never against the hidden carried columns the
+	// composition appends under the star.
+	ordinaryVisibleArity int
+	// Deferred original-subject lookups used when a nested binder reaches
+	// a synthetic page after its own local lookup, or when that page binds
+	// a fully qualified direct ORDER expression.
+	paginationCarryLookup map[paginationCarryName]paginationCarryBinding
+	// DISTINCT carries refer to existing output positions, never added
+	// projections. Only the synthetic page that asks for them consumes these.
+	paginationProjectedCarry map[paginationCarryName]paginationCarryBinding
+	bindingPageOrder         bool
+
+	// SCRATCH glm80 (review #6031303617): MERGE clause-payload slot
+	// registration OWNED BY THIS BIND CONTEXT (the merge select itself), and
+	// a per-expression active flag set only around one expression's flatten.
+	icebergMergeClauseSlots  map[int]bool
+	icebergMergeClauseActive bool
+	builder                  *QueryBuilder
 	// Internal UPDATE/DELETE target projections need the persisted value for
 	// old secondary-index keys. The user predicate in the same SELECT still
 	// observes the session's virtual-column value.
@@ -1043,7 +1137,21 @@ type BindContext struct {
 	//cteByName saves all cte definitions in the current stmt
 	cteByName map[string]*CTERef
 	//cteState records state of binding cte
-	cteState                     CteBindState
+	cteState      CteBindState
+	cteOwnerChain *cteOwnerNode
+	// legacyCTEScope is set only on the isolated binding context of a
+	// persisted view definition authored before the corrected displaced-
+	// declaration visibility (a missing CTEScopeProtocol marker). Children
+	// inherit it, and it restores the released masking behavior for that
+	// binding alone: masked names fall through to the enclosing catalog and
+	// displaced links are never consulted.
+	legacyCTEScope bool
+	// releasedTimeWindowPlacement marks a legacy-generation persisted relation whose
+	// ordinary expansion keeps the released TimeWindow ownership: the incoming root
+	// clause stays authoritative and peeled-wrapper TimeWindow clauses are neither
+	// adopted nor duplicate-checked. It mirrors the same per-definition marker as
+	// legacyCTEScope and inherits only through NewBindContext.
+	releasedTimeWindowPlacement  bool
 	sliding                      bool
 	explicitSliding              bool
 	isDistinct                   bool
@@ -1481,6 +1589,15 @@ const (
 	NotFound      int32 = math.MaxInt32
 	AmbiguousName int32 = math.MinInt32
 )
+
+// syntheticStarOrdinal binds one generated page star reference to its
+// sole derived binding's visible column by ordinal: the authored display
+// name still travels on the heading, the type and tag stay owned by the
+// binding itself.
+type syntheticStarOrdinal struct {
+	binding *Binding
+	colPos  int32
+}
 
 type Binding struct {
 	tag    int32

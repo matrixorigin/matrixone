@@ -147,12 +147,9 @@ type AggFuncExec interface {
 	// BatchCapacityPreflight before publishing the batch.
 	BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error
 
-	// XXX: WTF.
-	Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error
-
-	// BatchMerge combines the aggregation result of multiple couples.
-	// next: offset + i
-	// self: groups[i] - 1
+	// BatchMerge folds group offset+i of next into group groups[i]-1 (zero
+	// skips). It leaves next unchanged, and next may be the executor itself:
+	// the window operator merges a running prefix into its output groups.
 	BatchMerge(next AggFuncExec, offset int, groups []uint64) error
 
 	// SetExtraInformation sets additional information for the aggregation executor,
@@ -173,6 +170,7 @@ type AggFuncExec interface {
 	SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error
 	UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) error
 
+	// Size reports the bytes the executor's state currently retains.
 	Size() int64
 
 	// Free clean the resource and reuse the aggregation if possible.
@@ -266,32 +264,6 @@ type GroupAggFuncExec interface {
 	ResultVectorForChunk(chunk int) *vector.Vector
 }
 
-// RequiresCanonicalDistinctKeyWire reports whether an aggregate's saved
-// DISTINCT argument state uses the canonical opaque-key wire grammar. Group
-// uses this to keep the marker-bearing format away from pre-compatible peers.
-func RequiresCanonicalDistinctKeyWire(agg AggFuncExec) bool {
-	if configurable, ok := agg.(interface {
-		requiresCanonicalDistinctKeyWire() bool
-	}); ok {
-		return configurable.requiresCanonicalDistinctKeyWire()
-	}
-	return false
-}
-
-// RequiresModernDistinctFloatKeyWire reports whether an aggregate was built
-// with the modern FLOAT DISTINCT membership policy. A producer must not send
-// that state to a pre-v79 peer after a capability downgrade: the legacy peer
-// compares fixed-width float bytes and the modern state may already have
-// collapsed distinct NaN payloads.
-func RequiresModernDistinctFloatKeyWire(agg AggFuncExec) bool {
-	if configurable, ok := agg.(interface {
-		requiresModernDistinctFloatKeyWire() bool
-	}); ok {
-		return configurable.requiresModernDistinctFloatKeyWire()
-	}
-	return false
-}
-
 // AllocationAccountOwner is implemented by aggregate executors whose complete
 // retained state can participate in an operator's physical allocation
 // account.  It is deliberately separate from AggFuncExec: callers that do not
@@ -377,7 +349,7 @@ func MakeAgg(
 	aggID int64, isDistinct bool,
 	param ...types.Type,
 ) (AggFuncExec, error) {
-	return makeAgg(mg, aggID, isDistinct, false, false, false, false, param...)
+	return makeAgg(mg, aggID, isDistinct, param...)
 }
 
 // MakeGroupAgg constructs an aggregate that satisfies Group's complete static
@@ -390,7 +362,7 @@ func MakeGroupAgg(
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, false, false, false, false, false, allocation, extraInformation, param...)
+		mg, aggID, isDistinct, false, allocation, extraInformation, param...)
 }
 
 // MakeSingleGroupAgg constructs an aggregate for an execution path whose
@@ -405,44 +377,7 @@ func MakeSingleGroupAgg(
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, false, false, false, false, true, allocation, extraInformation, param...)
-}
-
-// MakeAggWithLegacyTextMinMax is used only while decoding a remote pipeline
-// during the MORPC v10 -> v11 rollout. It preserves the old bytewise text
-// MIN/MAX comparator without changing the argument or result type metadata.
-func MakeAggWithLegacyTextMinMax(
-	mg *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param ...types.Type,
-) (AggFuncExec, error) {
-	return makeAgg(mg, aggID, isDistinct, true, false, false, false, param...)
-}
-
-// MakeGroupAggWithLegacyTextMinMax is the Group-specific counterpart of
-// MakeAggWithLegacyTextMinMax for mixed-version remote pipelines.
-func MakeGroupAggWithLegacyTextMinMax(
-	mg *mpool.MPool,
-	aggID int64, isDistinct bool,
-	allocation *AllocationAccount,
-	extraInformation any,
-	param ...types.Type,
-) (GroupAggFuncExec, error) {
-	return makeGroupAgg(
-		mg, aggID, isDistinct, true, false, false, false, false, allocation, extraInformation, param...)
-}
-
-// MakeSingleGroupAggWithLegacyTextMinMax combines the static single-group
-// contract with mixed-version text MIN/MAX compatibility.
-func MakeSingleGroupAggWithLegacyTextMinMax(
-	mg *mpool.MPool,
-	aggID int64, isDistinct bool,
-	allocation *AllocationAccount,
-	extraInformation any,
-	param ...types.Type,
-) (GroupAggFuncExec, error) {
-	return makeGroupAgg(
-		mg, aggID, isDistinct, true, false, false, false, true, allocation, extraInformation, param...)
+		mg, aggID, isDistinct, true, allocation, extraInformation, param...)
 }
 
 type singleGroupAggregate interface {
@@ -452,10 +387,6 @@ type singleGroupAggregate interface {
 func makeGroupAgg(
 	mg *mpool.MPool,
 	aggID int64, isDistinct bool,
-	legacyTextMinMax bool,
-	legacyVarianceState bool,
-	legacyDecimalSumState bool,
-	legacyDecimalSumResult bool,
 	singleGroup bool,
 	allocation *AllocationAccount,
 	extraInformation any,
@@ -465,14 +396,12 @@ func makeGroupAgg(
 	var err error
 	// A group operator's SUM keeps no count.
 	switch {
-	case !legacyDecimalSumState && !legacyDecimalSumResult && groupSum128(aggID, isDistinct, param):
-		exec = newGroupSum128Exec(mg, aggID, param[0])
+	case groupSum128(aggID, isDistinct, param):
+		exec, err = newGroupAggExec(mg, aggID, groupSum128Def(param[0]), false)
 	case groupSum64(aggID, isDistinct, param):
-		exec = newGroupSum64Exec(mg, aggID, param[0])
+		exec, err = newGroupAggExec(mg, aggID, groupSum64Def(param[0]), false)
 	default:
-		exec, err = makeAgg(
-			mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
-			legacyDecimalSumState, legacyDecimalSumResult, param...)
+		exec, err = makeAgg(mg, aggID, isDistinct, param...)
 	}
 	if err != nil {
 		return nil, err
@@ -511,10 +440,6 @@ func makeGroupAgg(
 func makeAgg(
 	mg *mpool.MPool,
 	aggID int64, isDistinct bool,
-	legacyTextMinMax bool,
-	legacyVarianceState bool,
-	legacyDecimalSumState bool,
-	legacyDecimalSumResult bool,
 	param ...types.Type,
 ) (AggFuncExec, error) {
 	// Compact spill vectors inherit their type from this execution contract;
@@ -524,9 +449,7 @@ func makeAgg(
 			return nil, err
 		}
 	}
-	exec, ok, err := makeSpecialAggExec(
-		mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
-		legacyDecimalSumState, legacyDecimalSumResult, param...)
+	exec, ok, err := makeSpecialAggExec(mg, aggID, isDistinct, param...)
 	if err != nil {
 		return nil, err
 	}
@@ -539,8 +462,7 @@ func makeAgg(
 
 func makeSpecialAggExec(
 	mp *mpool.MPool,
-	id int64, isDistinct bool, legacyTextMinMax bool, legacyVariance bool,
-	legacyDecimalSumState bool, legacyDecimalSumResult bool, params ...types.Type,
+	id int64, isDistinct bool, params ...types.Type,
 ) (AggFuncExec, bool, error) {
 	if isDistinct &&
 		(id == AggIdOfBitAnd || id == AggIdOfBitOr || id == AggIdOfBitXor) {
@@ -552,50 +474,14 @@ func makeSpecialAggExec(
 		IsBitwiseAggregateOperandTooWide(params[0]) {
 		return nil, true, moerr.NewInvalidBitwiseAggregateOperandsSizeNoCtx()
 	}
-	if id == AggIdOfMaxBy && len(params) != 3 {
-		return nil, true, moerr.NewInternalErrorNoCtx("max_by requires value, order, and tie arguments")
-	}
-	if id == AggIdOfMaxByNonNull && len(params) != 3 {
-		return nil, true, moerr.NewInternalErrorNoCtx("max_by_non_null requires value, order, and tie arguments")
+	if exec, ok, err := makeRegisteredAggExec(mp, id, isDistinct, params); ok {
+		return exec, true, err
 	}
 	switch id {
 	case AggIdOfBitmapConstruct:
 		return makeBmpConstructExec(mp, id, params[0]), true, nil
 	case AggIdOfBitmapOr:
 		return makeBmpOrExec(mp, id, params[0]), true, nil
-	case AggIdOfBitXor:
-		return makeBitXorExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfBitAnd:
-		return makeBitAndExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfBitOr:
-		return makeBitOrExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfVarPop:
-		return makeVarPopExec(mp, id, isDistinct, params[0], legacyVariance), true, nil
-	case AggIdOfStdDevPop:
-		return makeStdDevPopExec(mp, id, isDistinct, params[0], legacyVariance), true, nil
-	case AggIdOfVarSample:
-		return makeVarSampleExec(mp, id, isDistinct, params[0], legacyVariance), true, nil
-	case AggIdOfStdDevSample:
-		return makeStdDevSampleExec(mp, id, isDistinct, params[0], legacyVariance), true, nil
-	case AggIdOfAny:
-		return makeAnyValueExec(mp, id, params[0]), true, nil
-	case AggIdOfMin:
-		return makeMinMaxExecWithLegacyText(mp, id, true, params[0], legacyTextMinMax), true, nil
-	case AggIdOfMax:
-		return makeMinMaxExecWithLegacyText(mp, id, false, params[0], legacyTextMinMax), true, nil
-	case AggIdOfMaxBy:
-		return makeMaxByExec(mp, id, false, params), true, nil
-	case AggIdOfMaxByNonNull:
-		return makeMaxByExec(mp, id, true, params), true, nil
-	case AggIdOfSum:
-		return makeSumAvgExecWithLegacyDecimalSumState(
-			mp, true, id, isDistinct, params[0], legacyDecimalSumState, legacyDecimalSumResult), true, nil
-	case AggIdOfAvg:
-		return makeSumAvgExec(mp, false, id, isDistinct, params[0]), true, nil
-	case AggIdOfCountColumn, AggIdOfCountNullRows:
-		return makeCount(mp, false, id, isDistinct, params), true, nil
-	case AggIdOfCountStar:
-		return makeCount(mp, true, id, isDistinct, params), true, nil
 	case AggIdOfMedian:
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
@@ -633,27 +519,6 @@ func makeSpecialAggExec(
 		return exec, true, err
 	case AggIdOfJsonObjectAgg:
 		exec, err := makeJsonObjectAgg(mp, id, isDistinct, params)
-		return exec, true, err
-	case AggIdOfAvgTwCache:
-		exec, err := makeAvgTwCacheExec(mp, id, params[0])
-		return exec, true, err
-	case AggIdOfAvgTwResult:
-		exec, err := makeAvgTwResultExec(mp, id, params[0])
-		return exec, true, err
-	case WinIdOfRowNumber, WinIdOfRank, WinIdOfDenseRank:
-		exec, err := makeWindowExec(mp, id, isDistinct)
-		return exec, true, err
-	case WinIdOfPercentRank:
-		exec, err := makePercentRankExec(mp, id, isDistinct)
-		return exec, true, err
-	case WinIdOfNtile:
-		exec, err := makeNtileExec(mp, id, isDistinct, params)
-		return exec, true, err
-	case WinIdOfCumeDist:
-		exec, err := makeWindowExec(mp, id, isDistinct)
-		return exec, true, err
-	case WinIdOfLag, WinIdOfLead, WinIdOfFirstValue, WinIdOfLastValue, WinIdOfNthValue:
-		exec, err := makeValueWindowExec(mp, id, isDistinct, params)
 		return exec, true, err
 	}
 	return nil, false, nil
@@ -725,85 +590,6 @@ func makeApproxPercentile(
 	}
 	info.retType = ApproxPercentileReturnType([]types.Type{param})
 	return newApproxPercentileExec(mp, info)
-}
-
-func makeWindowExec(
-	mp *mpool.MPool, aggID int64, isDistinct bool) (AggFuncExec, error) {
-	if isDistinct {
-		return nil, moerr.NewInternalErrorNoCtx("window function does not support `distinct`")
-	}
-
-	if aggID == WinIdOfCumeDist {
-		info := singleAggInfo{
-			aggID:     aggID,
-			distinct:  false,
-			argType:   types.T_int64.ToType(),
-			retType:   types.T_float64.ToType(),
-			emptyNull: false,
-		}
-		return makeCumeDist(mp, info), nil
-	}
-
-	info := singleAggInfo{
-		aggID:     aggID,
-		distinct:  false,
-		argType:   types.T_int64.ToType(),
-		retType:   types.T_uint64.ToType(),
-		emptyNull: false,
-	}
-	return makeRankDenseRankRowNumber(mp, info), nil
-}
-
-func makeValueWindowExec(
-	mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type) (AggFuncExec, error) {
-	if isDistinct {
-		return nil, moerr.NewInternalErrorNoCtx("window function does not support `distinct`")
-	}
-
-	// Determine the return type based on the first parameter
-	var retType types.Type
-	if len(params) > 0 {
-		retType = params[0]
-	} else {
-		retType = types.T_any.ToType()
-	}
-
-	info := singleAggInfo{
-		aggID:     aggID,
-		distinct:  false,
-		argType:   retType,
-		retType:   retType,
-		emptyNull: true,
-	}
-	return makeValueWindowExecInternal(mp, info), nil
-}
-
-func makeValueWindowExecInternal(mp *mpool.MPool, info singleAggInfo) AggFuncExec {
-	return &valueWindowExec{
-		singleAggInfo:      info,
-		mp:                 mp,
-		frameValues:        make([][]*valueEntry, 0),
-		currentRowPosition: make([]int, 0),
-	}
-}
-
-func makeNtileExec(
-	mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type) (AggFuncExec, error) {
-	if isDistinct {
-		return nil, moerr.NewInternalErrorNoCtx("window function does not support `distinct`")
-	}
-	if len(params) != 1 {
-		return nil, moerr.NewInternalErrorNoCtx("ntile requires exactly one argument")
-	}
-
-	info := singleAggInfo{
-		aggID:     aggID,
-		distinct:  false,
-		argType:   params[0],
-		retType:   types.T_int64.ToType(),
-		emptyNull: false,
-	}
-	return makeNtileWindowExec(mp, info), nil
 }
 
 func (ag *AggFuncExecExpression) UnmarshalFromReader(r io.Reader) error {

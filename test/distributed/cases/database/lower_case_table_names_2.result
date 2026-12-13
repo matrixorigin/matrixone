@@ -1,0 +1,115 @@
+set @mode2_previous = @@global.lower_case_table_names;
+set global lower_case_table_names = 2;
+select @@session.lower_case_table_names;
+➤ @@lower_case_table_names[-5,64,0]  𝄀
+2
+drop publication if exists qa_mode2_issue29418_pub;
+drop database if exists QaMode2Issue29418;
+drop database if exists qamode2issue29418;
+create database QaMode2Issue29418;
+select datname from mo_catalog.mo_database where account_id = 0 and datname = 'QaMode2Issue29418';
+➤ datname[12,5000,0]  𝄀
+QaMode2Issue29418
+set @first_id = (select dat_id from mo_catalog.mo_database where account_id = 0 and datname = 'QaMode2Issue29418');
+drop database QaMode2Issue29418;
+select count(*) from mo_catalog.mo_database where account_id = 0 and dat_id = @first_id;
+➤ count(*)[-5,64,0]  𝄀
+0
+create database QaMode2Issue29418;
+set @new_id = (select dat_id from mo_catalog.mo_database where account_id = 0 and datname = 'QaMode2Issue29418');
+select @new_id <> @first_id as new_database;
+➤ new_database[-6,8,0]  𝄀
+1
+create publication qa_mode2_issue29418_pub database QaMode2Issue29418 account all;
+drop database if exists `QaMode2Issue29418`;
+internal error: can not drop database 'QaMode2Issue29418' which is publishing
+select d.dat_id = @new_id as same_target from mo_catalog.mo_pubs p join mo_catalog.mo_database d
+on p.account_id = d.account_id and p.database_id = d.dat_id where p.account_id = 0 and p.pub_name = 'qa_mode2_issue29418_pub';
+➤ same_target[-6,8,0]  𝄀
+1
+drop publication qa_mode2_issue29418_pub;
+drop schema if exists `QaMode2Issue29418`;
+select count(*) from mo_catalog.mo_database where account_id = 0 and dat_id = @new_id;
+➤ count(*)[-5,64,0]  𝄀
+0
+drop user if exists qa29418owner;
+drop role if exists qa29418role;
+drop role if exists qa29418spare;
+create role qa29418spare;
+create role qa29418role;
+grant create database on account * to qa29418role;
+create user qa29418owner identified by 'test123' default role qa29418role;
+create database QaMode2Issue29418;
+drop database QaMode2Issue29418;
+set global lower_case_table_names = 0;
+create database qamode2issue29418;
+create database QaMode2Issue29418;
+set @lower_id = (select dat_id from mo_catalog.mo_database where account_id = 0 and datname = 'qamode2issue29418');
+select count(distinct d.dat_id) as owned_databases from mo_catalog.mo_database d join mo_catalog.mo_role_privs p on d.dat_id = p.obj_id
+where d.account_id = 0 and lower(d.datname) = 'qamode2issue29418' and p.role_name = 'qa29418role' and p.privilege_name = 'database ownership';
+➤ owned_databases[-5,64,0]  𝄀
+2
+set global lower_case_table_names = 2;
+drop database QaMode2Issue29418;
+select count(*) from mo_catalog.mo_database where account_id = 0 and datname = 'QaMode2Issue29418';
+➤ count(*)[-5,64,0]  𝄀
+0
+drop schema if exists `QaMode2Issue29418`;
+select datname, dat_id = @lower_id as original_id from mo_catalog.mo_database where account_id = 0 and lower(datname) = 'qamode2issue29418';
+➤ datname[12,5000,0]  ¦  original_id[-6,8,0]  𝄀
+qamode2issue29418  ¦  1
+select count(*) from mo_catalog.mo_role_privs where role_name = 'qa29418role' and privilege_name = 'database ownership' and obj_id = @lower_id;
+➤ count(*)[-5,64,0]  𝄀
+1
+use qamode2issue29418;
+create publication qa_mode2_issue29418_pub database qamode2issue29418 account all;
+drop database if exists qamode2issue29418;
+internal error: can not drop database 'qamode2issue29418' which is publishing
+select database() = 'qamode2issue29418' as still_selected;
+➤ still_selected[-6,8,0]  𝄀
+1
+drop publication qa_mode2_issue29418_pub;
+use qamode2issue29418;
+prepare qa_drop from 'drop schema qamode2issue29418';
+execute qa_drop;
+select database() is null as cleared;
+➤ cleared[-6,8,0]  𝄀
+1
+deallocate prepare qa_drop;
+drop account if exists qa29422acc;
+create account qa29422acc admin_name 'admin' identified by 'test123';
+set global lower_case_table_names = 2;
+create database QaShared29422;
+create table QaShared29422.Marker(id int);
+insert into QaShared29422.Marker values (71);
+create database QaShared29422;
+create table QaShared29422.Marker(id int);
+select count(*) as owned_tables from mo_catalog.mo_role_privs p join mo_catalog.mo_tables t on t.rel_logical_id = p.obj_id
+where t.account_id = 0 and t.reldatabase = 'QaShared29422' and t.relname = 'Marker' and p.role_name = 'qa29418role' and p.privilege_name = 'table ownership';
+➤ owned_tables[-5,64,0]  𝄀
+1
+drop database QaShared29422;
+select count(*) as remaining_grants from mo_catalog.mo_role_privs where role_name = 'qa29418role' and privilege_name in ('database ownership', 'table ownership');
+➤ remaining_grants[-5,64,0]  𝄀
+0
+select id from QaShared29422.Marker;
+➤ id[4,32,0]  𝄀
+71
+drop database QaShared29422;
+drop account qa29422acc;
+drop database if exists QaExisting29422;
+create database QaExisting29422;
+create table QaExisting29422.ExistingT(id int);
+grant create table on database QaExisting29422 to qa29418role;
+create database if not exists QaExisting29422;
+create table if not exists QaExisting29422.ExistingT(id int);
+create table if not exists QaExisting29422.NewT(id int);
+select p.privilege_name, t.relname from mo_catalog.mo_role_privs p left join mo_catalog.mo_tables t on t.account_id = 0 and t.rel_logical_id = p.obj_id
+where p.role_name = 'qa29418role' and p.privilege_name in ('database ownership', 'table ownership') order by p.privilege_name, t.relname;
+➤ privilege_name[12,100,0]  ¦  relname[12,5000,0]  𝄀
+table ownership  ¦  NewT
+drop database QaExisting29422;
+drop user qa29418owner;
+drop role qa29418role;
+drop role qa29418spare;
+set global lower_case_table_names = @mode2_previous;

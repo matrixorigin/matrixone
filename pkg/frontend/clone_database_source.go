@@ -482,6 +482,8 @@ func collectCloneRoutineReferences(
 
 	if isFunction {
 		body, _ = function.DecodeSQLUdfBody(body)
+	} else {
+		body, _ = function.DecodeSQLRadixBody(body)
 	}
 	statements, parseAsExpression, err := parseCloneRoutineBody(ctx, body, sqlMode, lowerCaseTableNames, isFunction)
 	if err != nil {
@@ -741,6 +743,16 @@ func validateCloneUserDefinedFunctions(functions []userDefinedFunctionDefinition
 				definition.name,
 			)
 		}
+		if language := strings.ToLower(definition.lang); function.IsScriptLanguage(language) {
+			if err := function.DecodeScriptRoutineBody(language, definition.body); err != nil {
+				return moerr.NewNotSupportedNoCtxf(
+					"CREATE DATABASE CLONE with unsupported %s function %s is not supported: %v",
+					definition.lang,
+					definition.name,
+					err,
+				)
+			}
+		}
 		if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
 			if _, err := function.DecodePythonRoutineBody(definition.body); err != nil {
 				return moerr.NewNotSupportedNoCtxf(
@@ -983,9 +995,10 @@ func rewriteCloneStoredProcedureBodies(
 		if !strings.EqualFold(rewritten[i].lang, string(tree.SQL)) {
 			continue
 		}
+		sql, magnitude := function.DecodeSQLRadixBody(rewritten[i].body)
 		body, err := rewriteCloneSQLRoutineBody(
 			ctx,
-			rewritten[i].body,
+			sql,
 			rewritten[i].sqlMode,
 			srcDBName,
 			dstDBName,
@@ -995,7 +1008,7 @@ func rewriteCloneStoredProcedureBodies(
 		if err != nil {
 			return nil, err
 		}
-		rewritten[i].body = body
+		rewritten[i].body = function.EncodeSQLRadixBody(body, magnitude)
 	}
 	return rewritten, nil
 }
@@ -1036,7 +1049,7 @@ func rewriteCloneSQLFunctionBody(
 	dstDBName string,
 	lowerCaseTableNames int64,
 ) (string, error) {
-	sql, nullOnNonFinite := function.DecodeSQLUdfBody(body)
+	sql, nullOnNonFinite, magnitude := function.DecodeSQLUdfBodyWithRadix(body)
 	rewritten, err := plan2.RewriteSQLUdfBodyPreservingArguments(sql, sqlMode, dstDBName, func(protected string) (string, error) {
 		return rewriteCloneSQLRoutineBody(ctx, protected, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, true)
 	})
@@ -1046,7 +1059,7 @@ func rewriteCloneSQLFunctionBody(
 	if nullOnNonFinite {
 		rewritten = function.EncodeSQLUdfBody(rewritten)
 	}
-	return rewritten, nil
+	return function.EncodeSQLRadixBody(rewritten, magnitude), nil
 }
 
 func rewriteCloneSQLRoutineBody(

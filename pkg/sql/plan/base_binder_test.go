@@ -1257,6 +1257,13 @@ func TestExpandSQLUdfArgumentsAvoidsIdentifierCollision(t *testing.T) {
 	boundArgument, err := binder.BindExpr(argumentName, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, int64(42), boundArgument.GetLit().GetI64Val())
+	// A default binder may own arguments before a query binder is installed.
+	// Descendant lookup must retain that scope even though it has no binder.
+	nested := NewDefaultBinder(context.Background(), builder, &BindContext{parent: bindCtx}, plan.Type{}, nil)
+	nestedArgument, err := nested.BindExpr(argumentName, 0, false)
+	require.NoError(t, err)
+	require.Equal(t, int64(42), nestedArgument.GetLit().GetI64Val())
+
 }
 
 func TestReplaceSQLUdfArgMarkers(t *testing.T) {
@@ -1423,6 +1430,25 @@ func TestCorrelateSQLUdfArgumentTraversesNestedExpressions(t *testing.T) {
 	require.NotSame(t, localOriginal, localExpr)
 	require.Equal(t, int32(10), localExpr.GetCol().RelPos)
 	require.Equal(t, int32(11), localExpr.GetCol().ColPos)
+	for frames := 0; frames <= 2; frames++ {
+		t.Run(fmt.Sprintf("declaration_frames_%d", frames), func(t *testing.T) {
+			outer := NewBindContext(nil, nil)
+			outer.binder = NewDefaultBinder(context.Background(), nil, outer, plan.Type{}, nil)
+			outer.sqlUdfArgs = map[string]*plan.Expr{"arg": column(10, 11)}
+			parent := outer
+			for range frames {
+				parent = &BindContext{parent: parent} // declaration-only frame
+			}
+			inner := &BindContext{parent: parent}
+			binder := NewDefaultBinder(context.Background(), nil, inner, plan.Type{}, nil)
+			expr, ok := binder.bindSQLUdfArgument(tree.NewUnresolvedColName("arg"))
+			require.True(t, ok)
+			require.NotNil(t, expr.GetCorr())
+			require.Equal(t, int32(1), expr.GetCorr().Depth)
+			require.Same(t, outer, binder.corrColRefTargetContext(expr.GetCorr()))
+			require.NotNil(t, outer.sqlUdfArgs["arg"].GetCol(), "the caller-owned argument stays local")
+		})
+	}
 }
 
 func queryContainsCrossRelationEquality(query *plan.Query) bool {

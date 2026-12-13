@@ -2156,7 +2156,7 @@ func (exec *vectorMatmulExec) mergeCompatible(other *vectorMatmulExec) bool {
 		exec.argTypes[0].Eq(other.argTypes[0]) && exec.argTypes[1].Eq(other.argTypes[1])
 }
 
-func (exec *vectorMatmulExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
+func (exec *vectorMatmulExec) mergeGroup(next AggFuncExec, groupIdx1, groupIdx2 int) error {
 	other, ok := next.(*vectorMatmulExec)
 	if !ok || !exec.mergeCompatible(other) {
 		return mpool.ErrAllocationAccountMismatch
@@ -2180,7 +2180,7 @@ func (exec *vectorMatmulExec) BatchMerge(next AggFuncExec, offset int, groups []
 		if group == GroupNotMatched {
 			continue
 		}
-		if err := exec.Merge(next, int(group-1), offset+i); err != nil {
+		if err := exec.mergeGroup(next, int(group-1), offset+i); err != nil {
 			return err
 		}
 	}

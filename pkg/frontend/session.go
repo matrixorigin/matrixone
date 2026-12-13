@@ -3270,6 +3270,12 @@ func (ses *Session) getPrepareStmtsForMigration() ([]*PrepareStmt, bool) {
 	ret := make([]*PrepareStmt, 0, len(ses.prepareStmts))
 	for _, stmt := range ses.prepareStmts {
 		if stmt != nil {
+			// SQL replay lacks the stored procedure's radix policy. Keep a
+			// historical handle locally only when its retained SQL could bind
+			// a syntax-owned radix DECIMAL cast differently on the target.
+			if stmt.legacyRadixBinding && plan2.SQLMayReplayDifferentRadixCast(stmt.Sql, stmt.schedulingSQLMode) {
+				return nil, true
+			}
 			// Migration replays only SQL and cannot prove the policy of an
 			// untagged handle. Fail closed rather than exporting a handle that
 			// would bypass later generation checks.

@@ -63,6 +63,7 @@ type Udf struct {
 	NullPolicy                      string       `json:"null_policy,omitempty"`
 	SQLMode                         *string      `json:"-"`
 	LegacyPower                     bool         `json:"-"`
+	RadixMagnitude                  bool         `json:"-"`
 	ArgsType                        []types.Type `json:"-"`
 	// PythonArgTypes and PythonReturnType preserve the exact SQL declaration
 	// for Python's Arrow contract. The legacy catalog's args/rettype columns
@@ -80,20 +81,46 @@ func EncodeSQLUdfBody(body string) string {
 	return sqlUdfPowerNullHeader + body
 }
 
-// DecodeSQLUdfBody returns the SQL text and whether it was authored with
-// row-local NULL results for POW.
-func DecodeSQLUdfBody(body string) (string, bool) {
-	return strings.CutPrefix(body, sqlUdfPowerNullHeader)
+// The radix marker is independent of POW, and also applies to saved SQL
+// procedure text. Neither marker can be confused with executable SQL.
+const sqlRadixMagnitudeHeader = "{mo_sql_radix_magnitude_v1}\n"
+
+func EncodeSQLRadixBody(body string, magnitude bool) string {
+	if magnitude {
+		return sqlRadixMagnitudeHeader + body
+	}
+	return body
 }
 
-// DecodeUdfCatalogBody returns the executable body and its legacy POW binding.
-// Other languages keep their own body format.
-func DecodeUdfCatalogBody(language, body string) (string, bool) {
+func DecodeSQLRadixBody(body string) (string, bool) {
+	return strings.CutPrefix(body, sqlRadixMagnitudeHeader)
+}
+
+// DecodeSQLUdfBodyWithRadix returns the SQL and its two independent policies.
+// The outer radix marker wraps the optional older POW marker.
+func DecodeSQLUdfBodyWithRadix(body string) (sql string, nullOnNonFinite, magnitude bool) {
+	body, magnitude = DecodeSQLRadixBody(body)
+	sql, nullOnNonFinite = strings.CutPrefix(body, sqlUdfPowerNullHeader)
+	return
+}
+
+func DecodeSQLUdfBody(body string) (string, bool) {
+	sql, nullOnNonFinite, _ := DecodeSQLUdfBodyWithRadix(body)
+	return sql, nullOnNonFinite
+}
+
+// DecodeUdfCatalogBodyWithRadix leaves non-SQL bodies opaque.
+func DecodeUdfCatalogBodyWithRadix(language, body string) (string, bool, bool) {
 	if language != string(tree.SQL) {
-		return body, false
+		return body, false, false
 	}
-	sql, nullOnNonFinite := DecodeSQLUdfBody(body)
-	return sql, !nullOnNonFinite
+	sql, nullOnNonFinite, magnitude := DecodeSQLUdfBodyWithRadix(body)
+	return sql, !nullOnNonFinite, magnitude
+}
+
+func DecodeUdfCatalogBody(language, body string) (string, bool) {
+	sql, legacyPower, _ := DecodeUdfCatalogBodyWithRadix(language, body)
+	return sql, legacyPower
 }
 
 // ParseSQLUdfBody parses either a complete query or a scalar expression.
@@ -434,8 +461,8 @@ func (u *Udf) GetRoutineCall() (*plan.RoutineCall, error) {
 	if u == nil {
 		return nil, udferr.Newf("routine call requires a non-nil routine")
 	}
-	if u.Language == udf.LanguageSQL {
-		return u.getSQLRoutineCall()
+	if _, ok := udf.InProcessDefinitionSchemaVersion(u.Language); ok {
+		return u.getInProcessRoutineCall()
 	}
 	if u.Language != udf.LanguagePython {
 		return nil, udferr.Newf("routine call has unsupported language %q", u.Language)
@@ -497,16 +524,18 @@ func (u *Udf) GetRoutineCall() (*plan.RoutineCall, error) {
 	}, nil
 }
 
-// getSQLRoutineCall builds the common catalog envelope for a current SQL
-// revision. SQL's existing expression lowering still expands the body at
-// bind time, but the exact revision and integrity key are retained in the
-// plan dependency so replace/drop cannot silently reuse the old definition.
-func (u *Udf) getSQLRoutineCall() (*plan.RoutineCall, error) {
+// getInProcessRoutineCall builds the common catalog envelope for a current
+// SQL, Starlark or jq revision. The binder expands a SQL body and turns a
+// script call into a built-in call, but the exact revision and integrity
+// key are retained in the plan dependency so replace/drop cannot silently
+// reuse the old definition.
+func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
+	schemaVersion, _ := udf.InProcessDefinitionSchemaVersion(u.Language)
 	if u.FunctionID <= 0 || u.DatabaseID == 0 || u.Revision == 0 || u.NamespaceVersion == 0 {
-		return nil, udferr.Newf("SQL routine has no stable catalog identity or revision")
+		return nil, udferr.Newf("%s routine has no stable catalog identity or revision", u.Language)
 	}
-	if u.SemanticDefinitionSchemaVersion != udf.SQLDefinitionSchemaVersion || !udf.IsSHA256Digest(u.DefinitionFingerprint) {
-		return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL routine has no supported semantic definition")
+	if u.SemanticDefinitionSchemaVersion != schemaVersion || !udf.IsSHA256Digest(u.DefinitionFingerprint) {
+		return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine has no supported semantic definition", u.Language)
 	}
 	argTypes := u.GetArgsType()
 	arguments := make([]*plan.Type, len(argTypes))
@@ -532,7 +561,7 @@ func (u *Udf) getSQLRoutineCall() (*plan.RoutineCall, error) {
 			AccountId:        u.AccountID,
 			DatabaseId:       u.DatabaseID,
 		},
-		Language:      udf.LanguageSQL,
+		Language:      u.Language,
 		ArgumentTypes: arguments,
 		ReturnType:    *returnType,
 		Volatility:    volatility,
@@ -540,6 +569,8 @@ func (u *Udf) getSQLRoutineCall() (*plan.RoutineCall, error) {
 		MayError:      true,
 		SecurityMode:  "DEFINER",
 		Leakproof:     false,
+		// Script languages carry their fingerprint in the same in-process
+		// implementation record; Language tells them apart.
 		Implementation: &plan.RoutineCall_Sql{Sql: &plan.SqlRoutineImplementation{
 			DefinitionFingerprint:           []byte(u.DefinitionFingerprint),
 			SemanticDefinitionSchemaVersion: int32(u.SemanticDefinitionSchemaVersion),
@@ -584,12 +615,19 @@ func (u *Udf) GetRetType() types.Type {
 	return types.Types[u.RetType].ToType()
 }
 
+// isInProcess reports whether the routine runs in the CN under the
+// in-process revision contract (SQL, Starlark, jq).
+func (u *Udf) isInProcess() bool {
+	_, ok := udf.InProcessDefinitionSchemaVersion(u.Language)
+	return ok
+}
+
 // LoadPythonTypeContract loads the exact type metadata persisted in the Python
 // routine body. Python execution has one ABI, so an incomplete body is
 // rejected instead of being reinterpreted through the legacy logical-type
 // columns.
 func (u *Udf) LoadPythonTypeContract() error {
-	if u == nil || u.Language == udf.LanguageSQL {
+	if u == nil || u.isInProcess() {
 		return nil
 	}
 	if u.Language != udf.LanguagePython {
@@ -612,7 +650,7 @@ func (u *Udf) LoadPythonTypeContract() error {
 // before that decode during lookup, so this second check closes the only point
 // where an argument list and its exact ABI could otherwise diverge.
 func (u *Udf) ValidatePythonTypeContract() error {
-	if u == nil || u.Language == udf.LanguageSQL {
+	if u == nil || u.isInProcess() {
 		return nil
 	}
 	if u.Language != udf.LanguagePython {
@@ -639,7 +677,7 @@ func (u *Udf) ValidatePythonTypeContract() error {
 // they still must agree on the logical OID or a damaged catalog row could be
 // selected by overload resolution and dispatched with a different ABI.
 func (u *Udf) ValidatePythonCatalogSignature() error {
-	if u == nil || u.Language == udf.LanguageSQL {
+	if u == nil || u.isInProcess() {
 		return nil
 	}
 	if u.Language != udf.LanguagePython {

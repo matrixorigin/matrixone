@@ -728,8 +728,8 @@ type cacheFill struct {
 	splitAt int64
 	joined  []*cacheFill
 	// queued is set on a fill a prefetch made; running once it started; background while
-	// the server counts it among its background fills; counted while it is counted among
-	// the runs the closing of the cache waits for.
+	// the server counts it among its background fills. When counted is set, endLocked
+	// calls reads.Done. A queued whole fill tracks its worker separately instead.
 	queued, running, background, counted bool
 	// prefetched is set on a whole fill PrefetchFile made.
 	prefetched bool

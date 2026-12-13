@@ -11,6 +11,8 @@
 
 """Focused tests for the opt-in Sirius-to-MO Pixi upgrade helper."""
 
+import contextlib
+import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,23 +25,40 @@ SIRIUS = """[feature.mo.dependencies]
 cuda-version = "13.3.*"
 libcuvs = "==26.08.01"
 librmm = "26.08.*"
+patchelf = "*"
+
+[feature.mo.target.linux-64.dependencies]
 gcc_linux-64 = "14.*"
 gxx_linux-64 = "14.*"
-patchelf = "*"
+
+[feature.mo.target.linux-aarch64.dependencies]
+gcc_linux-aarch64 = "14.*"
+gxx_linux-aarch64 = "14.*"
 """
 
 MO = """[workspace]
-platforms = [{ name = "linux-64-cuda13", platform = "linux-64", cuda = "13.3" }]
+platforms = [
+  { name = "linux-64-cuda13", platform = "linux-64", cuda = "13.3" },
+  { name = "linux-aarch64-cuda13", platform = "linux-aarch64", cuda = "13.3" },
+]
 
 [dependencies]
 cuda-version = "13.3.*"
 libcuvs = "==26.08.01"
 librmm = "26.08.*"
-gcc_linux-64 = "14.*"
-gxx_linux-64 = "14.*"
 patchelf = "*"
 cuda-nvcc = "13.3.*"
 libraft = "26.08.*"
+
+[target.linux-64.dependencies]
+gcc_linux-64 = "14.*"
+gxx_linux-64 = "14.*"
+sysroot_linux-64 = "2.28.*"
+
+[target.linux-aarch64.dependencies]
+gcc_linux-aarch64 = "14.*"
+gxx_linux-aarch64 = "14.*"
+sysroot_linux-aarch64 = "2.28.*"
 """
 
 
@@ -65,16 +84,35 @@ class SiriusToolchainSyncTest(unittest.TestCase):
             check=True,
         )
 
-    def test_platform_compilers_select_x86_for_standalone_mo(self):
-        compilers = 'gcc_linux-64 = "14.*"\ngxx_linux-64 = "14.*"\n'
-        self.sirius.write_text(
-            SIRIUS.replace(compilers, "")
-            + "\n[feature.mo.target.linux-64.dependencies]\n" + compilers
-            + '\n[feature.mo.target.linux-aarch64.dependencies]\ngcc_linux-aarch64 = "15.*"\n'
-        )
+    def test_compilers_stay_with_their_platform(self):
         desired = sync_sirius_mo.desired_constraints(self.sirius)
-        self.assertEqual(desired["gcc_linux-64"], "14.*")
-        self.assertNotIn("gcc_linux-aarch64", desired)
+        self.assertEqual(
+            desired["target.linux-aarch64.dependencies"],
+            {"gcc_linux-aarch64": "14.*", "gxx_linux-aarch64": "14.*"},
+        )
+        self.assertNotIn("gcc_linux-64", desired["dependencies"])
+
+    def test_compiler_upgrade_rewrites_only_that_platform(self):
+        self.sirius.write_text(SIRIUS.replace('gcc_linux-aarch64 = "14.*"', 'gcc_linux-aarch64 = "15.*"'))
+        with patch.object(sync_sirius_mo.subprocess, "run") as run:
+            status = sync_sirius_mo.main(["--sirius-manifest", str(self.sirius)], self.mo)
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            self.mo.read_text(),
+            MO.replace('gcc_linux-aarch64 = "14.*"', 'gcc_linux-aarch64 = "15.*"'),
+        )
+        run.assert_called_with(["pixi", "lock", "--manifest-path", str(self.mo)], check=True)
+
+    def test_missing_platform_compiler_fails_closed(self):
+        self.sirius.write_text(SIRIUS.replace('gxx_linux-aarch64 = "14.*"\n', ""))
+        with self.assertRaisesRegex(ValueError, "missing linux-aarch64 MO compilers"):
+            sync_sirius_mo.desired_constraints(self.sirius)
+
+    def test_platforms_must_share_one_cuda_version(self):
+        self.mo.write_text(MO.replace('platform = "linux-aarch64", cuda = "13.3"',
+                                      'platform = "linux-aarch64", cuda = "13.4"'))
+        with self.assertRaisesRegex(ValueError, "one __cuda version"):
+            sync_sirius_mo.declared_cuda(self.mo)
 
     def test_check_reports_cuda_and_cuvs_upgrade_without_writes(self):
         self.sirius.write_text(
@@ -92,7 +130,7 @@ class SiriusToolchainSyncTest(unittest.TestCase):
         )
         self.assertEqual(self.mo.read_text(), MO)
 
-    def test_update_asks_pixi_to_resolve_mo_lock_once(self):
+    def test_update_rewrites_constraints_and_relocks_once(self):
         self.sirius.write_text(SIRIUS.replace("26.08.01", "26.10.02"))
         with patch.object(sync_sirius_mo.subprocess, "run") as run:
             status = sync_sirius_mo.main(
@@ -105,20 +143,23 @@ class SiriusToolchainSyncTest(unittest.TestCase):
              str(self.sirius)],
             check=True,
         )
-        run.assert_any_call(
-            ["pixi", "add", "--no-install", "--manifest-path", str(self.mo),
-             "libcuvs==26.10.02", "libraft=26.10.*"],
-            check=True,
+        run.assert_any_call(["pixi", "lock", "--manifest-path", str(self.mo)], check=True)
+        self.assertEqual(
+            self.mo.read_text(),
+            MO.replace("==26.08.01", "==26.10.02").replace('libraft = "26.08.*"', 'libraft = "26.10.*"'),
         )
 
     def test_cuda_upgrade_requires_explicit_virtual_platform_edit(self):
         self.sirius.write_text(SIRIUS.replace("13.3.*", "13.4.*"))
-        with patch.object(sync_sirius_mo.subprocess, "run") as run:
+        stderr = io.StringIO()
+        with patch.object(sync_sirius_mo.subprocess, "run") as run, \
+                contextlib.redirect_stderr(stderr):
             status = sync_sirius_mo.main(
                 ["--sirius-manifest", str(self.sirius)], self.mo
             )
         self.assertEqual(status, 2)
         self.assertEqual(run.call_count, 1)
+        self.assertIn("linux-aarch64-cuda13", stderr.getvalue())
         self.assertEqual(self.mo.read_text(), MO)
 
     def test_missing_shared_dependency_fails_closed(self):

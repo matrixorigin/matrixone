@@ -161,10 +161,11 @@ GO_TEST_BINARY_FLAGS="-ldflags=-w"
 export GOWORK=off
 
 THIRDPARTIES_INSTALL_DIR=${BUILD_WKSP}/thirdparties/install
-CGO_CFLAGS="-I${BUILD_WKSP}/cgo -I${THIRDPARTIES_INSTALL_DIR}/include"
-CGO_LDFLAGS="-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo -L${THIRDPARTIES_INSTALL_DIR}/lib -L${BUILD_WKSP}/cgo -lmo -lusearch_c -lm"
-# Keep the runner's shared libraries available to tools such as setup-python's interpreter.
-LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+CGO_CFLAGS="-I${THIRDPARTIES_INSTALL_DIR}/include"
+CGO_LDFLAGS="-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib -L${THIRDPARTIES_INSTALL_DIR}/lib -lusearch_c -lm"
+# Keep the runner's shared libraries available to tools such as setup-python's
+# interpreter. cgo/xcall puts the XCall SDK on the loader path of test processes.
+LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo/xcall${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 PYTHON_UDF_DEPS_DIR=""
 
@@ -222,8 +223,9 @@ if [[ -n "${MO_CL_CUDA:-}" ]] ; then
     if [[ ${MO_CL_CUDA} == "1" ]] ; then
          . "${BUILD_WKSP}/cgo/mo-gpu-env" || exit 1
          CGO_CFLAGS="${CGO_CFLAGS} ${MO_GPU_CFLAGS}"
-         CGO_LDFLAGS="${CGO_LDFLAGS} ${MO_GPU_LDFLAGS}"
-         LD_LIBRARY_PATH="${MO_GPU_RUNTIME_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+         # pkg/cuvs links cgo/cuvs/libmocuvs.so; test binaries find it here.
+         CGO_LDFLAGS="${CGO_LDFLAGS} ${MO_GPU_LDFLAGS} -Wl,-rpath,${BUILD_WKSP}/cgo/cuvs"
+         LD_LIBRARY_PATH="${BUILD_WKSP}/cgo/cuvs:${MO_GPU_RUNTIME_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 	 TAGS="${TAGS},gpu"
     fi
 fi
@@ -1654,9 +1656,46 @@ function handle_ut_termination(){
     exit "${termination_status}"
 }
 
+# Engine and embedded workers use the same measured partition and recovery
+# path. The inventory remains authoritative even if a profile goes stale.
+# Like shard_patterns and shard_counts, partition_layout belongs to the caller.
+function partition_race_batches(){
+    local inventory=$1 package=$2 batches=$3 parallel=$4 prebuilt_scope=${5:-}
+    local profile=${UT_RACE_COST_PROFILE:-}
+    partition_layout=contiguous
+    if (( 10#${parallel} > 1 )); then
+        partition_layout=roundrobin
+        case "${package}" in
+            github.com/matrixorigin/matrixone/pkg/tests/issues|\
+            github.com/matrixorigin/matrixone/pkg/embed|\
+            github.com/matrixorigin/matrixone/pkg/tests/dml|\
+            github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
+            github.com/matrixorigin/matrixone/pkg/vm/engine/test) ;;
+            github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
+                if [[ "${batches}" == 4 && "${parallel}" == 4 ]]; then
+                    partition_layout=cost-roundrobin
+                fi
+                ;;
+            github.com/matrixorigin/matrixone/pkg/tests/upgrade)
+                [[ -n "${prebuilt_scope}" ]] || profile="" ;;
+            *) profile="" ;;
+        esac
+        if [[ -f "${profile}" && -r "${profile}" ]]; then
+            if partition_race_test_inventory "${inventory}" "${batches}" cost-lpt "${package}" "${profile}"; then
+                partition_layout=cost-lpt
+                return 0
+            fi
+            if batched_race_cancel_requested; then return 125; fi
+            logger "WRN" "${package} cost profile unavailable or invalid; use ${partition_layout} batches" >&2
+        fi
+    fi
+    partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}"
+}
+
 function run_engine_race_shards(){
     local engine_package=$1
     local engine_race_shards=$2
+    local partition_layout profiled_count=0
     local test_list="${G_WKSP}/${G_TS}-engine-race-tests.out"
     local build_log="${G_WKSP}/${G_TS}-engine-race-build.out"
     local metadata_file="${G_WKSP}/${G_TS}-engine-race-package.out"
@@ -1808,7 +1847,7 @@ function run_engine_race_shards(){
         return "${list_status}"
     fi
 
-    if ! partition_race_test_inventory "${test_list}" "${engine_race_shards}" roundrobin; then
+    if ! partition_race_batches "${test_list}" "${engine_package_import}" "${engine_race_shards}" "${engine_race_shards}"; then
         logger "ERR" "Invalid or empty test inventory for ${engine_package}"
         restore_ut_term_trap "${previous_term_trap}"
         set +m
@@ -1822,7 +1861,7 @@ function run_engine_race_shards(){
         race_binaries+=("${ENGINE_RACE_TEST_BINARY}")
         race_patterns+=("${shard_patterns[shard]}")
     done
-    logger "INF" "Run ${test_count} tests in ${engine_package} across ${engine_race_shards} fresh race-detector processes"
+    logger "INF" "Run ${test_count} tests in ${engine_package} across ${engine_race_shards} fresh race-detector processes (${partition_layout}, profiled=${profiled_count}/${test_count})"
     run_prebuilt_race_commands engine "${ENGINE_RACE_REPORT}" "${engine_race_shards}" "$((10#${UT_TIMEOUT} * 60 + 120))"
     shard_status=$?
     if (( shard_status == 125 )); then restore_ut_term_trap "${previous_term_trap}"; return 125; fi
@@ -2968,46 +3007,11 @@ function run_race_test_batches_impl(){
         deadline=$(( $(date +%s) + 10#${UT_TIMEOUT} * 60 ))
         run_race_inventory_with_deadline "${directory}" "${binary}" "${inventory}" "${deadline}" || status=$?
     fi
-    local partition_layout=contiguous fallback_layout=contiguous partition_profile=""
-    if (( status == 0 && 10#${parallel} > 1 )); then
-        partition_layout=roundrobin
-        if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration &&
-            "${batches}" == 4 && "${parallel}" == 4 ]]; then
-            partition_layout=cost-roundrobin
-        fi
-        fallback_layout=${partition_layout}
-        if [[ -n "${UT_RACE_COST_PROFILE:-}" && -f "${UT_RACE_COST_PROFILE}" && -r "${UT_RACE_COST_PROFILE}" ]]; then
-            case "${package}" in
-                github.com/matrixorigin/matrixone/pkg/tests/issues|\
-                github.com/matrixorigin/matrixone/pkg/embed|\
-                github.com/matrixorigin/matrixone/pkg/tests/dml|\
-                github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
-                github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
-                    partition_layout=cost-lpt
-                    partition_profile=${UT_RACE_COST_PROFILE}
-                    ;;
-                github.com/matrixorigin/matrixone/pkg/tests/upgrade)
-                    if [[ -n "${prebuilt_scope}" ]]; then
-                        partition_layout=cost-lpt
-                        partition_profile=${UT_RACE_COST_PROFILE}
-                    fi
-                    ;;
-            esac
-        fi
-    fi
+    local partition_layout
     if (( status == 0 )); then
-        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" "${package}" "${partition_profile}" || status=$?
+        partition_race_batches "${inventory}" "${package}" "${batches}" "${parallel}" "${prebuilt_scope}" || status=$?
     fi
-    if batched_race_cancel_requested; then status=125; fi
-    if (( status != 0 && status != 125 )) && [[ "${partition_layout}" == cost-lpt ]]; then
-        # Profile errors should not turn a bounded batched run into a slow
-        # single-process run. Discovery is checked again by the fallback.
-        logger "WRN" "${package} cost profile unavailable or invalid; use ${fallback_layout} batches" >&2
-        partition_layout=${fallback_layout}
-        status=0
-        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" || status=$?
-        if batched_race_cancel_requested; then status=125; fi
-    fi
+    if batched_race_cancel_requested; then return 125; fi
     if (( status == 124 || status == 125 )); then
         if (( status == 124 )); then
             logger "ERR" "${package} batching discovery exhausted its shared timeout" >&2
@@ -3098,8 +3102,11 @@ function run_race_test_batches_impl(){
             race_deadlines+=("${deadline}")
         done
     fi
+    # LPT seeds batches with the most expensive roots first. Applying the
+    # round-robin hints again can push a newly measured long test to the tail.
     if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
-          "${batches}" == 8 && "${parallel}" == 4 ]]; then
+          "${batches}" == 8 && "${parallel}" == 4 &&
+          ( "${partition_layout}" != cost-lpt || "${profiled_count}" == 0 ) ]]; then
         # All command fields except the root filter are identical in this pool.
         prioritize_slow_embed_batches
     fi
@@ -3493,16 +3500,16 @@ function run_tests(){
         return 0
     fi
 
-    # Compile and link a CGo-transitive package through the same deterministic
-    # CPU wrapper documented for local development. This catches drift between
-    # libmo's declared native dependencies and the wrapper before the full UT
-    # matrix obscures it among unrelated package output. GPU builds have a
+    # Link a CGo package and run its search through the XCall SDK with the
+    # same deterministic CPU wrapper documented for local development. This
+    # catches drift between the native build and the wrapper before the full
+    # UT matrix obscures it among unrelated package output. GPU builds have a
     # separate, explicit CUDA/cuVS link contract.
     if [[ "${MO_CL_CUDA:-0}" != "1" ]]; then
         logger "INF" "Smoke test the deterministic CGo test wrapper"
         mark_ut_stage "build" "CGo wrapper smoke test" start
         if ! .agents/skills/mo-dev/scripts/mo-cgo-test \
-            -count=1 -timeout=120s ./optools/testdata/mo_cgo_transitive; then
+            -count=1 -timeout=120s ./pkg/vectorindex/usearchex; then
             logger "ERR" "Deterministic CGo test wrapper smoke failed"
             mark_ut_stage "build" "CGo wrapper smoke test" finish 1
             UT_TEST_STATUS=1
@@ -3945,7 +3952,7 @@ function ut_summary(){
   # plan shards.  A failed/cancelled run may end with a truncated report, so
   # completeness is required only when the test command itself succeeded.
   if (( UT_TEST_STATUS == 0 )); then
-    report_validation_args+=(--require-complete)
+    report_validation_args+=(--require-complete --cost-checkpoint "${UT_CHECKPOINT}")
   fi
   report_validation=$(python3 "${BUILD_WKSP}/optools/validate_ut_report.py" \
     "${report_validation_args[@]}" "${UT_REPORT}" 2>&1)

@@ -61,6 +61,7 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
 	}
 
 	if node.NodeType == plan.Node_AGG {
+		builder.removeUniqueColumnCountDistinct(node)
 		// Pair deduplication on complete grouping keys cannot implement
 		// DISTINCT at every ROLLUP prefix, and hash pairs destroy input order.
 		// Keep all arities on the prefix executor's independent DISTINCT states.
