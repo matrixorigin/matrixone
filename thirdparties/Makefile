@@ -37,6 +37,8 @@ FP16_TAR=fp16.tar.gz
 XXHASH_DIR=xxHash-0.8.3
 XXHASH_TAR=$(XXHASH_DIR).tar.gz
 XXHASH_TMP=_xxhash_build
+PBITMAP_DIR=_pbitmap_build
+PBITMAP_TAR=pbitmap-20261213.tar.gz
 JEMALLOC_DIR=_jemalloc_build
 JEMALLOC_TAR=jemalloc-5.3.1.tar.bz2
 JEMALLOC_SHA256=3826bc80232f22ed5c4662f3034f799ca316e819103bdc7bb99018a421706f92
@@ -90,7 +92,7 @@ else ifeq ($(UNAME_S)_$(UNAME_M),linux_arm64)
   ONNX_SHA256=115ecb838e703d390262b8b4d07d5248e6693c67658d4c98c48f94905ab27af4
 endif
 
-all: init usearch xxhash jemalloc onnxruntime
+all: init usearch xxhash jemalloc pbitmap onnxruntime
 
 init:
 	mkdir -p install
@@ -164,6 +166,27 @@ endif
 	rm -rf $(STRINGZILLA_DIR)
 	rm -rf $(USEARCH_DIR)
 
+# pbitmap (github.com/cpegeric/pbitmap, tag v20261213) is the paged bitmap of the
+# exact integer membership. It is built with -fPIC: the XCall SDK and libmocuvs
+# link it into shared libraries. Its target CPU is that of cgo/ and the XCall SDK:
+# haswell on x86_64, the compiler's default on arm64 (armv8-a for Linux), never
+# the build host's CPU.
+ifeq ($(UNAME_M),x86_64)
+PBITMAP_MARCH := -march=haswell
+else
+PBITMAP_MARCH :=
+endif
+pbitmap: install/lib/libpbitmap.a
+
+install/lib/libpbitmap.a: $(PBITMAP_TAR) | init
+	rm -rf $(PBITMAP_DIR)
+	mkdir -p $(PBITMAP_DIR)
+	tar xzf $(PBITMAP_TAR) -C $(PBITMAP_DIR) --strip-components=1
+	$(CC) $(CFLAGS) -O3 -std=gnu11 -fPIC $(PBITMAP_MARCH) -I$(PBITMAP_DIR)/include -c $(PBITMAP_DIR)/src/pbitmap.c -o $(PBITMAP_DIR)/pbitmap.o
+	$(AR) rcs install/lib/libpbitmap.a $(PBITMAP_DIR)/pbitmap.o
+	cp $(PBITMAP_DIR)/include/pbitmap.h install/include/pbitmap.h
+	rm -rf $(PBITMAP_DIR)
+
 jemalloc: install/lib/libjemalloc.a
 
 # jemalloc is statically linked into mo-service and all public symbols are
@@ -207,6 +230,6 @@ test-download:
 	$(PWD)/download_test
 
 clean:
-	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(FP16_DIR) $(JEMALLOC_DIR)
+	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(FP16_DIR) $(JEMALLOC_DIR) $(PBITMAP_DIR)
 
-.PHONY: usearch stringzilla fp16 init jemalloc onnxruntime test-download
+.PHONY: usearch stringzilla fp16 init jemalloc pbitmap onnxruntime test-download

@@ -25,7 +25,7 @@
 //   MO_MEMBERSHIP_SORTED64  [count][v0 < v1 < ...]    count sorted distinct values
 //   MO_MEMBERSHIP_BLOOM     "XXBF"[k u32][nbits][seed][words...]  (approximate;
 //                           read by cgo/usearchex.c, never by cuVS)
-//   MO_MEMBERSHIP_PBITMAP   a paged bitmap handle, read through cgo/pbitmap.h
+//   MO_MEMBERSHIP_PBITMAP   a paged bitmap handle, read through pbitmap.h (thirdparties)
 //
 // The cuVS C++ tests build these buffers by hand, so a change to the Go-side
 // layout does not fail them. The tests that hand Go-built buffers to the C
@@ -97,7 +97,7 @@ static inline bool mo_membership_exact_contains(const mo_membership_t *m, uint64
     case MO_MEMBERSHIP_CBITMAP:
         return mo_cbitmap_contain(m->filter, key);
     case MO_MEMBERSHIP_PBITMAP:
-        return mo_pbitmap_contains(m->filter, key);
+        return pbitmap_contains(m->filter, key);
     default:
         return mo_sorted64_contains(m->filter, key);
     }
@@ -134,7 +134,7 @@ static inline bool mo_membership_foreach_key(const mo_membership_t *m,
         return true;
     }
     case MO_MEMBERSHIP_PBITMAP:
-        return mo_pbitmap_foreach(m->filter, fn, state) == MO_PBITMAP_OK;
+        return pbitmap_foreach(m->filter, fn, state) == PBITMAP_OK;
     default:
         return false;
     }
@@ -161,7 +161,7 @@ static inline uint64_t mo_membership_count(const mo_membership_t *m) {
         return n;
     }
     case MO_MEMBERSHIP_PBITMAP:
-        return mo_pbitmap_count(m->filter);
+        return pbitmap_count(m->filter);
     default:
         return UINT64_MAX;
     }

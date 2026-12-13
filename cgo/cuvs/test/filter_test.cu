@@ -913,16 +913,16 @@ TEST(EvalFilterMembershipTest, PagedBitmapNarrowAndWideSpan) {
         for (uint64_t i = 0; i < nrows; ++i) ids[i] = 1000 + step * static_cast<int64_t>(i);
         std::vector<int64_t> keys = {ids[3], ids[31], ids[32], ids[64], ids[150], ids[199], 5};
         void* pb = nullptr;
-        ASSERT_EQ(mo_pbitmap_create(&pb, 0, 0), MO_PBITMAP_OK);
-        ASSERT_EQ(mo_pbitmap_add_fixed(pb, keys.data(), keys.size() * 8, 8, keys.size(), nullptr, 0),
-                  MO_PBITMAP_OK);
+        ASSERT_EQ(pbitmap_create(&pb, 0, 0), PBITMAP_OK);
+        ASSERT_EQ(pbitmap_add_fixed(pb, keys.data(), keys.size() * 8, 8, keys.size(), nullptr, 0),
+                  PBITMAP_OK);
         const mo_membership_t mem{pb, MO_MEMBERSHIP_PBITMAP};
         std::vector<uint32_t> del((nrows + 31) / 32, 0xFFFFFFFFu);
         del[150 / 32] &= ~(1u << (150 % 32));
         uint64_t pc = 0;
         auto mask = eval_filter_bitmap_cpu_fused(fs, parse_preds("[{\"col\":1,\"op\":\"!=\",\"val\":1}]"),
                                                  0, nrows, &del, view_of(ids), mem, pc);
-        mo_pbitmap_free(pb);
+        pbitmap_free(pb);
         uint64_t want_pc = 0;
         for (uint64_t row = 0; row < nrows; ++row) {
             const bool member = row == 3 || row == 31 || row == 32 || row == 64 || row == 150 || row == 199;

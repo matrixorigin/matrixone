@@ -3,8 +3,9 @@
 Owner issue: #34106. Builds on `20261012-filtered-vector-search.md` (the PRE plan shape and
 its membership join).
 
-Status: implemented in #34195 (`cgo/pbitmap.c`, `cgo/pbitmap.h`): the library of
-github.com/cpegeric/pbitmap with an `mo_` prefix on its names.
+Status: implemented in #34195 with the pbitmap library, github.com/cpegeric/pbitmap, tag
+`v20261213`, built from `thirdparties/pbitmap-20261213.tar.gz` into `libpbitmap.a` and linked
+statically by `pkg/common/docfilter`, the usearch search and `libmocuvs`.
 
 ## Problem
 
@@ -113,7 +114,7 @@ A finalized set is immutable; any number of readers may test it at once. A test 
 key's page: a bitmap or a range bitmap tests a bit, a segment binary-searches its sorted
 offsets, and a key of a page without storage is looked up through the bucket index. Iteration
 visits the pages in slot order and allocates nothing, so a reader charges no memory for it
-(2026-12-12, #34195 review); the key list (`mo_pbitmap_keys`) and serialization are in
+(2026-12-12, #34195 review); the key list (`pbitmap_keys`) and serialization are in
 ascending key order.
 
 ### Serialization
@@ -123,7 +124,7 @@ them: a header of 10 words (magic, page table size, pages, 16-bit offsets, bitma
 words, flat keys, buckets, bucket base and shift), the page table as it is hashed, the sorted
 offsets of the segments (padded to 8 bytes), the bitmaps, the range words (per range page its
 word count, then its words), the flat keys in ascending order and the buckets' first keys.
-`mo_pbitmap_load` copies them into one block and checks them once: every count bounded by the
+`pbitmap_load` copies them into one block and checks them once: every count bounded by the
 length, each page found by its own lookup, sorted offsets within the page, bitmaps and range
 words not empty at their ends, range pages within their page with their key count, sorted flat
 keys in their buckets and on no page with storage. Bytes that fail are rejected. A loaded set
@@ -146,7 +147,7 @@ than a sorted key array (a dense set), else the paged bitmap itself.
 
 Every call that allocates (`add`, `finish`, `merge_all`, `finalize`) takes a byte budget: it
 makes room for an operation before changing anything, and when the room would exceed the
-budget it stops with `MO_PBITMAP_BUDGET`, the memory it needs, and for `add` the first row not
+budget it stops with `PBITMAP_BUDGET`, the memory it needs, and for `add` the first row not
 added. Repeating the call with that budget completes it. A serialized set is reserved before it
 is loaded at twice its size (the bytes held by the reader and their copy) plus its header. The
 Go owner (`docfilter.PagedBitmap`)
@@ -229,11 +230,11 @@ counter each, and `finalize` copies the 2M flat keys although they arrive in ord
 
 ## Validation
 
-- `cgo/test/test_pbitmap.c`: thresholds and their validation, dense, sparse, mixed, duplicated
+- `tests/test_pbitmap.c` (pbitmap repository): thresholds and their validation, dense, sparse, mixed, duplicated
   and clustered keys, NULL rows and narrow types, budget stops and resumes (dense and mixed),
   merges, serialization and its validation; each case checks count, range, keys, lookups and
   a serialization round trip.
-- `cgo/test/test_pbitmap_comb.c`: the design, checked against a sorted reference on eight key
+- `tests/test_pbitmap_comb.c` (pbitmap repository): the design, checked against a sorted reference on eight key
   shapes with one and eight collectors, and timed against a sorted64 build.
 - `pkg/common/docfilter/cbitmap_test.go` (`TestPagedBitmap*`, including the reservation bound of
   a merge), `pkg/sql/colexec/membershipcollect/collect_test.go`,
