@@ -16,8 +16,10 @@ package incrservice
 
 import (
 	"context"
-	"go.uber.org/zap"
+	"errors"
 	"sync"
+
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -58,6 +60,9 @@ type tableCache struct {
 	tableID uint64
 	epochID uint32
 	cols    []AutoColumn
+	// Number of columns with usable grants. After publication writers hold
+	// both service.mu (admission) and c.mu (metadata). Readers hold either.
+	reserved int
 
 	lifecycle struct {
 		sync.Mutex
@@ -90,31 +95,35 @@ func newTableCache(
 		epochID: epoch,
 		cols:    cols,
 	}
-	c.mu.cols = make(map[string]*columnCache, 1)
+	c.mu.cols = make(map[string]*columnCache, len(cols))
 	c.mu.txnOp = txnOp
 	c.mu.committed = committed
 	for _, col := range cols {
 		col.epoch = epoch
-		cc, err := newColumnCache(
-			ctx,
-			sid,
-			tableID,
-			col,
-			cfg,
-			committed,
-			allocator,
-			txnOp,
-		)
-		if err != nil {
-			for _, created := range c.mu.cols {
-				created.retire()
-				_ = created.close()
-			}
+		c.mu.cols[col.ColName] = newColumnCache(sid, col, cfg, committed, allocator)
+	}
+	var err error
+	c.reserved, err = c.reserveColumns(ctx, txnOp)
+	if err != nil {
+		_, pending := errors.AsType[*pendingAllocation](err)
+		if !committed || (c.reserved == 0 && !pending) {
+			c.retire()
 			return nil, err
 		}
-		c.mu.cols[col.ColName] = cc
 	}
-	return c, nil
+	return c, err
+}
+
+// Each public column commits independently. On failure, retry only the
+// missing suffix before allowing a single row to consume any of the grants.
+func (c *tableCache) reserveColumns(ctx context.Context, txnOp client.TxnOperator) (int, error) {
+	for i := c.reserved; i < len(c.cols); i++ {
+		col := c.mu.cols[c.cols[i].ColName]
+		if err := col.reserve(ctx, c.tableID, txnOp); err != nil {
+			return i, err
+		}
+	}
+	return len(c.cols), nil
 }
 
 func (c *tableCache) commit() {
@@ -201,9 +210,15 @@ func (c *tableCache) currentValue(
 	ctx context.Context,
 	tableID uint64,
 	targetCol string) (uint64, error) {
-	for _, col := range c.cols {
+	for i, col := range c.cols {
 		if col.ColName == targetCol {
-			cc := c.getColumnCache(col.ColName)
+			c.mu.RLock()
+			reserved := i < c.reserved
+			cc := c.mu.cols[col.ColName]
+			c.mu.RUnlock()
+			if !reserved {
+				return getNext(col.Offset, 1, int(col.Step)), nil
+			}
 			if cc == nil {
 				panic("column cache should not be nil, " + col.ColName)
 			}
@@ -285,7 +300,7 @@ func (c *tableCache) adjust(
 	cols []AutoColumn) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for idx := range c.cols {
+	for idx := range c.cols[:c.reserved] {
 		v, err := c.mu.cols[c.cols[idx].ColName].current(ctx)
 		if err != nil {
 			return err

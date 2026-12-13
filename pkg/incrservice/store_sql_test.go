@@ -15,8 +15,10 @@ package incrservice
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -972,4 +974,119 @@ func TestAllocateChecksLockedCatalogEpoch(t *testing.T) {
 			require.Zero(t, mp.CurrNB())
 		})
 	}
+}
+
+func TestColdReservationSurvivesCommitVisibilityError(t *testing.T) {
+	t.Run("detached wait succeeds", func(t *testing.T) { testReservationVisibility(t, false) })
+	t.Run("retry after detached wait fails", func(t *testing.T) { testReservationVisibility(t, true) })
+}
+
+func testReservationVisibility(t *testing.T, failWait bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 12), 10*time.Second)
+	defer cancel()
+	commitTS := timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 1}
+	ctrl := gomock.NewController(t)
+	exec := mock_executor.NewMockSQLExecutor(ctrl)
+	te := mock_executor.NewMockTxnExecutor(ctrl)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	cols := executor.NewMemResult([]types.Type{
+		types.T_varchar.ToType(), types.T_int32.ToType(), types.T_uint64.ToType(), types.T_uint64.ToType(),
+	}, mp)
+	cols.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendStringRows(cols, 0, []string{"id"}))
+	require.NoError(t, executor.AppendFixedRows(cols, 1, []int32{0}))
+	require.NoError(t, executor.AppendFixedRows(cols, 2, []uint64{49}))
+	require.NoError(t, executor.AppendFixedRows(cols, 3, []uint64{1}))
+	exec.EXPECT().Exec(gomock.Any(), gomock.Any(), gomock.Any()).Return(cols.GetResult(), nil)
+	locked, lockMP := newOffsetStepResult(t, [][]uint64{{49}}, [][]uint64{{1}})
+	defer mpool.DeleteMPool(lockMP)
+	epoch := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
+	epoch.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendBytesRows(epoch, 0, [][]byte{api.MustMarshalTblExtra(&api.SchemaExtra{AutoIncrEpoch: 1})}))
+	gomock.InOrder(
+		te.EXPECT().Txn().Return(&testTxnOperator{}),
+		te.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(locked, nil),
+		te.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(epoch.GetResult(), nil),
+		te.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(sql string, _ executor.StatementOption) (executor.Result, error) {
+			if !strings.Contains(sql, "set offset = 10049") {
+				return executor.Result{}, errors.New("unexpected allocation")
+			}
+			return executor.Result{AffectedRows: 1}, nil
+		}),
+	)
+	committed := make(chan struct{})
+	returnWaitError := make(chan struct{})
+	exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+			if err := fn(te); err != nil {
+				return err
+			}
+			if !opts.WaitCommittedLogApplied() || opts.HasExistsTxn() {
+				return errors.New("expected an independent allocation with a visibility wait")
+			}
+			close(committed)
+			<-ctx.Done()
+			<-returnWaitError
+			return &executor.CommitVisibilityError{CommitTS: commitTS, Err: ctx.Err()}
+		})
+	var waits atomic.Int32
+	waitErr := errors.New("logtail temporarily unavailable")
+	store := &sqlStore{exec: exec, waitLogtail: func(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
+		if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || !ts.Equal(commitTS) {
+			return timestamp.Timestamp{}, errors.New("visibility retry needs a fresh deadline and the original commit timestamp")
+		}
+		if waits.Add(1) == 1 && failWait {
+			return timestamp.Timestamp{}, waitErr
+		}
+		return ts, nil
+	}}
+	s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+	defer s.Close()
+	release := sync.OnceFunc(func() { close(returnWaitError) })
+	defer release()
+	leader, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.GetLastAllocateTS(leader, 0, 1, nil, "id")
+		done <- err
+	}()
+	select {
+	case <-committed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	waiter := waitForEpochPublication(t, ctx, s, "id")
+	stop()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	release()
+	if failWait {
+		err := <-waiter
+		require.ErrorIs(t, err, waitErr)
+		var visibility *executor.CommitVisibilityError
+		require.ErrorAs(t, err, &visibility)
+		require.Equal(t, commitTS, visibility.CommitTS)
+	} else {
+		require.NoError(t, <-waiter)
+	}
+	require.Equal(t, int32(1), waits.Load())
+	ts, err := s.GetLastAllocateTS(ctx, 0, 1, nil, "id")
+	require.NoError(t, err)
+	require.Equal(t, commitTS, ts)
+	require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+	require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+	if failWait {
+		require.Equal(t, int32(2), waits.Load())
+	} else {
+		require.Equal(t, int32(1), waits.Load())
+	}
+	require.Zero(t, mp.CurrNB())
+	require.Zero(t, lockMP.CurrNB())
 }

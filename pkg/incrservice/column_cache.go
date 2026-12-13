@@ -16,6 +16,7 @@ package incrservice
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -46,6 +47,7 @@ type columnCache struct {
 	allocator     valueAllocator
 	allocating    bool
 	allocatingC   chan error
+	pending       *pendingAllocation
 	overflow      bool
 	terminal      bool
 	terminalValue uint64
@@ -64,16 +66,13 @@ type columnCache struct {
 }
 
 func newColumnCache(
-	ctx context.Context,
 	sid string,
-	tableID uint64,
 	col AutoColumn,
 	cfg Config,
 	committed bool,
 	allocator valueAllocator,
-	txnOp client.TxnOperator,
-) (*columnCache, error) {
-	item := &columnCache{
+) *columnCache {
+	return &columnCache{
 		logger:    getLogger(sid).Named("incrservice"),
 		col:       col,
 		cfg:       cfg,
@@ -82,27 +81,35 @@ func newColumnCache(
 		ranges:    &ranges{step: col.Step, values: make([]uint64, 0, 1)},
 		committed: committed,
 	}
-	item.preAllocate(ctx, tableID, cfg.CountPerAllocate, txnOp)
-	// The cache is still private. Consume its first completion even if the
+}
+
+func (col *columnCache) reserve(ctx context.Context, tableID uint64, txnOp client.TxnOperator) error {
+	col.Lock()
+	if col.pending != nil {
+		defer col.Unlock()
+		return col.waitPrevAllocatingLocked(ctx)
+	}
+	col.preAllocateLocked(ctx, tableID, col.cfg.CountPerAllocate, txnOp)
+	done := col.allocatingC
+	col.Unlock()
+	// No DML can use this column yet. Consume its first completion even if the
 	// worker already cleared allocating, or a fast epoch rejection is lost.
-	if done := item.allocatingC; done != nil {
+	if done != nil {
 		// Public callers wait separately and may cancel at any time. The
 		// allocator also receives ctx, but its transaction can commit just
 		// before cancellation. Always collect that result for publication.
 		var canceled <-chan struct{}
-		if !committed {
+		if txnOp != nil {
 			canceled = ctx.Done()
 		}
 		select {
 		case err := <-done:
-			if err != nil {
-				return nil, err
-			}
+			return err
 		case <-canceled:
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
-	return item, nil
+	return nil
 }
 
 func (col *columnCache) current(ctx context.Context) (uint64, error) {
@@ -280,10 +287,16 @@ func (col *columnCache) insertAutoValues(
 	}
 }
 
-func (col *columnCache) lockDo(fn func()) {
+func (col *columnCache) withVisibleRanges(ctx context.Context, fn func()) error {
 	col.Lock()
 	defer col.Unlock()
+	// Reconcile a committed refill before excluding explicit IDs. Otherwise
+	// a late grant could reintroduce an ID already supplied by this row.
+	if err := col.waitPrevAllocatingLocked(ctx); err != nil {
+		return err
+	}
 	fn()
+	return nil
 }
 
 func (col *columnCache) updateTo(
@@ -400,6 +413,10 @@ func (col *columnCache) preAllocate(
 	txnOp client.TxnOperator) {
 	col.Lock()
 	defer col.Unlock()
+	col.preAllocateLocked(ctx, tableID, count, txnOp)
+}
+
+func (col *columnCache) preAllocateLocked(ctx context.Context, tableID uint64, count int, txnOp client.TxnOperator) {
 	if col.retired {
 		return
 	}
@@ -408,7 +425,7 @@ func (col *columnCache) preAllocate(
 		return
 	}
 
-	if col.allocating ||
+	if col.allocating || col.pending != nil ||
 		col.overflow {
 		return
 	}
@@ -470,7 +487,8 @@ func (col *columnCache) allocateLocked(
 			count*n,
 			txnOp)
 		col.allocateCount.Add(1)
-		if err == nil || moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged) {
+		_, pending := errors.AsType[*pendingAllocation](err)
+		if err == nil || pending || moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged) {
 			break
 		}
 
@@ -480,6 +498,9 @@ func (col *columnCache) allocateLocked(
 			zap.String("col", col.col.ColName))
 	}
 	col.applyAllocateLocked(from, to, allocateAt, err)
+	if err == nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	return err
 }
 
@@ -525,6 +546,9 @@ func (col *columnCache) applyAllocateLocked(
 	allocateAt timestamp.Timestamp,
 	err error) {
 	if err != nil {
+		if grant, ok := errors.AsType[*pendingAllocation](err); ok {
+			col.pending = grant
+		}
 		select {
 		case col.allocatingC <- err:
 		default:
@@ -556,27 +580,36 @@ func (col *columnCache) oldestAllocateAtLocked() timestamp.Timestamp {
 }
 
 func (col *columnCache) waitPrevAllocatingLocked(ctx context.Context) error {
-	for {
-		if !col.allocating {
-			return nil
-		}
+	for col.allocating {
 		c := col.allocatingC
-		// we must unlock here, because we may wait for a long time. And Lock will added
-		// before return, because the caller holds the lock and call this method and use
-		// defer to unlock.
 		col.Unlock()
 		select {
 		case <-ctx.Done():
 			col.Lock()
 			return ctx.Err()
 		case err := <-c:
+			col.Lock()
 			if err != nil {
-				col.Lock()
 				return err
 			}
 		}
-		col.Lock()
 	}
+	if grant := col.pending; grant != nil {
+		// Reuse the allocation barrier while retrying only visibility. Never
+		// issue IDs or reserve a second block until this grant is visible.
+		col.allocating = true
+		col.allocatingC = make(chan error, 1)
+		col.Unlock()
+		err := grant.await(ctx)
+		col.Lock()
+		if err != nil {
+			col.applyAllocateLocked(0, 0, timestamp.Timestamp{}, err)
+			return err
+		}
+		col.pending = nil
+		col.applyAllocateLocked(grant.from, grant.to, grant.CommitTS, nil)
+	}
+	return nil
 }
 
 func (col *columnCache) close() error {
@@ -608,7 +641,7 @@ func insertAutoValues[T constraints.Integer](
 		skipped = &ranges{step: col.col.Step}
 		manuals := roaring64.NewBitmap()
 		maxValue := uint64(0)
-		col.lockDo(func() {
+		if err := col.withVisibleRanges(ctx, func() {
 			for i, v := range vs {
 				// vector maybe has some invalid value, must use null bitmap to check the manual value
 				if !nulls.Contains(vec.GetNulls(), uint64(i)) && v > 0 {
@@ -627,7 +660,9 @@ func insertAutoValues[T constraints.Integer](
 					col.ranges.setManual(maxValue, skipped)
 				}
 			}
-		})
+		}); err != nil {
+			return 0, err
+		}
 		if maxValue > 0 {
 			if err := col.updateTo(
 				ctx,

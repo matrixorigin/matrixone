@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/constraints"
@@ -70,6 +71,33 @@ func TestColumnCacheAllocate(t *testing.T) {
 			assert.Equal(t, 300, c.ranges.left())
 		},
 	)
+	t.Run("manual ID in a committed refill", func(t *testing.T) {
+		ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		vec := vector.NewVec(types.T_int8.ToType())
+		defer vec.Free(mp)
+		require.NoError(t, vector.AppendFixed[int8](vec, 50, false, mp))
+		require.NoError(t, vector.AppendFixed[int8](vec, 0, true, mp))
+
+		alloc := &countingAllocator{asyncErr: context.DeadlineExceeded}
+		col := newColumnCache("", AutoColumn{ColName: "id", Step: 1}, Config{CountPerAllocate: 10000}, true, alloc)
+		ts := timestamp.Timestamp{PhysicalTime: 42}
+		col.pending = &pendingAllocation{
+			CommitVisibilityError: &executor.CommitVisibilityError{CommitTS: ts, Err: context.Canceled},
+			from:                  50,
+			to:                    10050,
+			wait: func(_ context.Context, at timestamp.Timestamp) (timestamp.Timestamp, error) {
+				require.Equal(t, ts, at)
+				return at, nil
+			},
+		}
+		id, err := col.insertAutoValues(ctx, 0, vec, 2, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(51), id)
+		require.Equal(t, []int8{50, 51}, vector.MustFixedColWithTypeCheck[int8](vec))
+		require.Zero(t, alloc.asyncCalls.Load())
+	})
 }
 
 func TestColumnCacheInsert(t *testing.T) {
@@ -535,8 +563,8 @@ func runColumnCacheTestsWithInitOffset(
 						0,
 						[]AutoColumn{col},
 						nil)
-					cc, err := newColumnCache(ctx, sid, 0, col, Config{CountPerAllocate: capacity}, true, a, nil)
-					require.NoError(t, err)
+					cc := newColumnCache(sid, col, Config{CountPerAllocate: capacity}, true, a)
+					require.NoError(t, cc.reserve(ctx, 0, nil))
 					fn(ctx, cc)
 				},
 			)

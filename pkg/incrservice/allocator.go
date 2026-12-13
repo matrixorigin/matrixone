@@ -102,9 +102,15 @@ func (a *allocator) allocate(
 	if err != nil {
 		return 0, 0, timestamp.Timestamp{}, err
 	}
+	// Public reservations may commit concurrently with caller cancellation.
+	// Collect the bounded worker's result so the column can retain the grant.
+	var canceled <-chan struct{}
+	if txnOp != nil {
+		canceled = ctx.Done()
+	}
 	select {
 	case <-c:
-	case <-ctx.Done():
+	case <-canceled:
 		return 0, 0, timestamp.Timestamp{}, context.Cause(ctx)
 	case <-a.done:
 		return 0, 0, timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)

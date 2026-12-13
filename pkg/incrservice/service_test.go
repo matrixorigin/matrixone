@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lni/goutils/leaktest"
@@ -2891,4 +2892,128 @@ func TestColdReservationSurvivesLeaderCancellation(t *testing.T) {
 	require.NoError(t, <-waiter)
 	require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
 	require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+}
+
+type failHiddenKeyStore struct {
+	IncrValueStore
+	failure error
+}
+
+func (s *failHiddenKeyStore) Allocate(ctx context.Context, id uint64, col string, count int, op client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	if col == catalog.FakePrimaryKeyColName && s.failure != nil {
+		err := s.failure
+		s.failure = nil
+		return 0, 0, timestamp.Timestamp{}, err
+	}
+	return s.IncrValueStore.Allocate(ctx, id, col, count, op)
+}
+
+func TestColdReservationSurvivesHiddenKeyFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+	defer cancel()
+	failure := errors.New("hidden key allocation failed")
+	store := &failHiddenKeyStore{IncrValueStore: NewMemStore(), failure: failure}
+	s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+	defer s.Close()
+	require.NoError(t, store.Create(ctx, 0, []AutoColumn{
+		{ColName: "id", ColIndex: 0, Step: 1, Offset: 49},
+		{ColName: catalog.FakePrimaryKeyColName, ColIndex: 1, Step: 1, isInternal: true},
+	}, nil))
+
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	id := vector.NewVec(types.T_int8.ToType())
+	defer id.Free(mp)
+	hidden := vector.NewVec(types.T_uint64.ToType())
+	defer hidden.Free(mp)
+	require.NoError(t, vector.AppendFixed[int8](id, 0, true, mp))
+	require.NoError(t, vector.AppendFixed[uint64](hidden, 0, true, mp))
+	insert := func() (uint64, error) {
+		return s.InsertValues(ctx, 0, 1, nil, []*vector.Vector{id, hidden}, 1, 0)
+	}
+	_, err := insert()
+	require.ErrorIs(t, err, failure)
+	require.True(t, id.IsNull(0), "a partial reservation must not consume a row")
+	cols, err := store.GetColumns(ctx, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10049), cols[0].Offset)
+	require.Zero(t, cols[1].Offset)
+	next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, "id")
+	require.NoError(t, err)
+
+	last, err := insert()
+	require.NoError(t, err)
+	require.Equal(t, uint64(50), next)
+	require.Equal(t, uint64(50), last)
+	require.Equal(t, int8(50), vector.MustFixedColWithTypeCheck[int8](id)[0])
+	require.Equal(t, uint64(1), vector.MustFixedColWithTypeCheck[uint64](hidden)[0])
+	cols, err = store.GetColumns(ctx, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10049), cols[0].Offset)
+	require.Equal(t, uint64(10000), cols[1].Offset)
+}
+
+func TestCurrentValueRechecksColdReservation(t *testing.T) {
+	for _, scenario := range []string{"installed", "pending", "newer epoch", "reload"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := &blockingGetColumnsStore{IncrValueStore: NewMemStore()}
+				reservation := &delayedReservationStore{IncrValueStore: store, reserved: make(chan struct{}), resume: make(chan struct{})}
+				s := NewIncrService("", reservation, Config{CountPerAllocate: 10000}).(*service)
+				defer s.Close()
+				resume := sync.OnceFunc(func() { close(reservation.resume) })
+				defer resume()
+				require.NoError(t, store.Create(ctx, 0, []AutoColumn{{ColName: "id", Step: 1, Offset: 49}}, nil))
+				started, gate := store.blockNext()
+				release := sync.OnceFunc(func() { close(gate) })
+				defer release()
+				type result struct {
+					value uint64
+					err   error
+				}
+				done := make(chan result, 1)
+				go func() {
+					next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, "id")
+					done <- result{next, err}
+				}()
+				<-started
+				want := uint64(51)
+				switch scenario {
+				case "installed":
+					resume()
+					require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+				case "pending":
+					// Storage has advanced, but publication is still in progress.
+					reserved := make(chan error, 1)
+					go func() {
+						_, err := s.GetLastAllocateTS(ctx, 0, 1, nil, "id")
+						reserved <- err
+					}()
+					<-reservation.reserved
+					release()
+					synctest.Wait()
+					require.Empty(t, done, "SHOW must join the in-flight reservation")
+					resume()
+					require.NoError(t, <-reserved)
+					want = 50
+				case "newer epoch":
+					resume()
+					require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 2, types.T_int8))
+				case "reload":
+					require.NoError(t, s.Reload(ctx, 0))
+				}
+				release()
+				got := <-done
+				if scenario == "newer epoch" || scenario == "reload" {
+					require.True(t, moerr.IsMoErrCode(got.err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", got.err)
+					return
+				}
+				require.NoError(t, got.err)
+				require.Equal(t, want, got.value)
+				require.Equal(t, want, reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+			})
+		})
+	}
 }

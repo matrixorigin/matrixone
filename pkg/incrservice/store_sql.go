@@ -16,6 +16,7 @@ package incrservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -54,6 +55,30 @@ type sqlStore struct {
 	ls          lockservice.LockService
 	exec        executor.SQLExecutor
 	waitLogtail func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
+}
+
+// A failed visibility wait cannot roll back an independent allocation.
+// Keep the grant and its waiter, never the transaction or caller context.
+type pendingAllocation struct {
+	*executor.CommitVisibilityError
+	from, to uint64
+	wait     func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
+}
+
+func (g *pendingAllocation) Unwrap() error { return g.CommitVisibilityError }
+
+func (g pendingAllocation) await(ctx context.Context) error {
+	if g.wait == nil {
+		return &g
+	}
+	ctx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, moerr.CauseAllocate)
+	defer cancel()
+	if _, err := g.wait(ctx, g.CommitTS); err != nil {
+		// The previous error may still be held by another waiter.
+		g.CommitVisibilityError = &executor.CommitVisibilityError{CommitTS: g.CommitTS, Err: moerr.AttachCause(ctx, err)}
+		return &g
+	}
+	return nil
 }
 
 func NewSQLStore(
@@ -108,8 +133,6 @@ func (s *sqlStore) Allocate(
 	var current, next, step uint64
 	view, fenced := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
 	fenced = fenced && txnOp == nil
-	ok := false
-
 	fetchSQL := fmt.Sprintf(`select offset, step from %s where table_id = %d and col_name = '%s' for update`,
 		incrTableName,
 		tableID,
@@ -133,10 +156,10 @@ func (s *sqlStore) Allocate(
 			return false
 		}
 	}
-	retry := false
 	retryCnt := 3
 	for {
-		retry = false
+		retry := false
+		ok := false
 		err := s.exec.ExecTxn(
 			ctx,
 			func(te executor.TxnExecutor) error {
@@ -234,6 +257,17 @@ func (s *sqlStore) Allocate(
 			},
 			opts)
 		if err != nil {
+			committed, durable := errors.AsType[*executor.CommitVisibilityError](err)
+			if ok && !opts.HasExistsTxn() && durable && !committed.CommitTS.IsEmpty() {
+				from, to := getNextRange(current, next, int(step))
+				grant := pendingAllocation{CommitVisibilityError: committed, from: from, to: to, wait: s.waitLogtail}
+				// The caller may have canceled during the executor's wait.
+				// Retry only visibility, even if the original error is retryable.
+				if err := grant.await(context.WithoutCancel(ctx)); err != nil {
+					return 0, 0, timestamp.Timestamp{}, err
+				}
+				return from, to, committed.CommitTS, nil
+			}
 			// retry ww conflict if the txn is not pessimistic
 			if retry ||
 				(txnOp != nil && !txnOp.Txn().IsPessimistic() &&

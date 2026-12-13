@@ -347,58 +347,77 @@ func WithAutoIncrementEpoch(ctx context.Context, epoch uint32, op client.TxnOper
 
 func (s *service) CurrentValue(ctx context.Context, tableID uint64, col string) (uint64, error) {
 	view, known := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
+	var cols []AutoColumn
 	s.mu.Lock()
-	if s.mu.closed {
+	key := cacheBuildKey{tableID: tableID, generation: s.mu.generation[tableID], epoch: view.epoch}
+	cache, build, err := s.lookupCurrentLocked(ctx, key, view.txnID, known)
+	if cache == nil && build == nil && err == nil {
+		// Keep the epoch and reload fences live across the unlocked read.
+		// A concurrent INSERT can advance the store by an entire block.
+		s.startGenerationBuildLocked(tableID)
+		s.builders.Add(1)
 		s.mu.Unlock()
-		return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
-	}
-	owner, creating := s.mu.creators[tableID]
-	if _, deleted := s.mu.destroyed[tableID]; deleted || (creating && owner != view.txnID) {
-		s.mu.Unlock()
-		return 0, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
-	}
-	cache := s.mu.private[privateResetKey{txnID: view.txnID, tableID: tableID}]
-	if cache == nil {
-		cache = s.mu.tables[tableID]
-		if cache != nil && known && cache.epoch() != view.epoch {
-			if cache.epoch() > view.epoch || creating {
-				s.mu.Unlock()
-				return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
-			}
-			cache = nil
+		cols, err = s.store.GetColumns(ctx, tableID, nil)
+		s.mu.Lock()
+		if err == nil {
+			cache, build, err = s.lookupCurrentLocked(ctx, key, view.txnID, known)
 		}
+		s.finishGenerationBuildLocked(tableID)
+		s.builders.Done()
 	}
 	if cache != nil {
 		cache.acquire()
-		s.mu.Unlock()
-		defer cache.release()
-		return cache.currentValue(ctx, tableID, col)
 	}
-	// A committed reservation may already have advanced the stored offset.
-	// Join its publication, but never reserve a block just to read metadata.
-	if known {
-		key := cacheBuildKey{tableID: tableID, generation: s.mu.generation[tableID], epoch: view.epoch}
-		if build := s.mu.coldBuilds[key]; build != nil {
-			s.mu.Unlock()
-			cache, err := s.waitForBuild(ctx, tableID, build)
-			if err != nil {
-				return 0, err
-			}
-			defer cache.release()
-			return cache.currentValue(ctx, tableID, col)
-		}
-	}
-	s.builders.Add(1)
 	s.mu.Unlock()
-	defer s.builders.Done()
-	cols, err := s.store.GetColumns(ctx, tableID, nil)
 	if err != nil {
 		return 0, err
+	}
+	if build != nil {
+		cache, err = s.waitForBuild(ctx, tableID, build)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if cache != nil {
+		defer cache.release()
+		return cache.currentValue(ctx, tableID, col)
 	}
 	if len(cols) == 0 {
 		return 0, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
 	}
 	return nextColumnValue(cols, col), nil
+}
+
+// Metadata may join an existing reservation but must never start one.
+func (s *service) lookupCurrentLocked(ctx context.Context, key cacheBuildKey, txnID string, known bool) (incrTableCache, *tableCacheBuild, error) {
+	id := key.tableID
+	if s.mu.closed || s.mu.generation[id] != key.generation {
+		return nil, nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	owner, creating := s.mu.creators[id]
+	if _, deleted := s.mu.destroyed[id]; deleted || (creating && owner != txnID) {
+		return nil, nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", id))
+	}
+	if private := s.mu.private[privateResetKey{txnID: txnID, tableID: id}]; private != nil {
+		return private, nil, nil
+	}
+	cache := s.mu.tables[id]
+	if !known {
+		return cache, nil, nil
+	}
+	if key.epoch < s.mu.generationBuilds[id].minEpoch {
+		return nil, nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if cache != nil && cache.epoch() != key.epoch {
+		if cache.epoch() > key.epoch || creating {
+			return nil, nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		cache = nil
+	}
+	if build := s.mu.coldBuilds[key]; build != nil {
+		return nil, build, nil
+	}
+	return cache, nil, nil
 }
 
 func nextColumnValue(cols []AutoColumn, name string) uint64 {
@@ -967,10 +986,15 @@ func (s *service) acquireTableCacheForEpoch(
 		return cache, nil
 	}
 	c, ok := s.mu.tables[tableID]
+	var partial *tableCache
 	if ok && c.epoch() == autoIncrEpoch {
-		c.acquire()
-		s.mu.Unlock()
-		return c, nil
+		if tc, ok := c.(*tableCache); ok && tc.reserved < len(tc.cols) {
+			partial = tc
+		} else {
+			c.acquire()
+			s.mu.Unlock()
+			return c, nil
+		}
 	}
 	if ok && c.epoch() > autoIncrEpoch {
 		s.mu.Unlock()
@@ -989,6 +1013,9 @@ func (s *service) acquireTableCacheForEpoch(
 	}
 	build := &tableCacheBuild{ready: make(chan struct{})}
 	s.mu.coldBuilds[key] = build
+	if partial != nil {
+		partial.acquire()
+	}
 	s.startGenerationBuildLocked(tableID)
 	s.builders.Add(1)
 	s.mu.Unlock()
@@ -996,7 +1023,12 @@ func (s *service) acquireTableCacheForEpoch(
 	// is completing. Let the service own publication until the store replies.
 	go func() {
 		defer s.builders.Done()
-		build.cache, build.err = s.buildCommittedTableCache(ctx, key)
+		if partial != nil {
+			defer partial.release()
+			build.cache, build.err = s.resumeTableCache(ctx, key, partial)
+		} else {
+			build.cache, build.err = s.buildCommittedTableCache(ctx, key)
+		}
 		s.mu.Lock()
 		s.finishBuildLocked(key)
 		s.mu.Unlock()
@@ -1037,6 +1069,23 @@ func (s *service) checkBuildLocked(ctx context.Context, key cacheBuildKey) (incr
 	return nil, nil
 }
 
+func (s *service) resumeTableCache(ctx context.Context, key cacheBuildKey, cache *tableCache) (incrTableCache, error) {
+	reserved, err := cache.reserveColumns(ctx, nil)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, checkErr := s.checkBuildLocked(ctx, key)
+	if checkErr != nil {
+		return nil, checkErr
+	}
+	if current != cache {
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	cache.mu.Lock()
+	cache.reserved = reserved
+	cache.mu.Unlock()
+	return cache, err
+}
+
 func (s *service) buildCommittedTableCache(ctx context.Context, key cacheBuildKey) (incrTableCache, error) {
 	cols, err := s.store.GetColumns(ctx, key.tableID, nil)
 	if err != nil {
@@ -1057,7 +1106,7 @@ func (s *service) buildCommittedTableCache(ctx context.Context, key cacheBuildKe
 	// transaction. Rolling back the calling DML must not retire its block.
 	replacement, err := newTableCache(
 		ctx, s.sid, key.tableID, key.epoch, cols, s.cfg, s.allocator, nil, true)
-	if err != nil {
+	if replacement == nil {
 		return nil, err
 	}
 
@@ -1073,7 +1122,7 @@ func (s *service) buildCommittedTableCache(ctx context.Context, key cacheBuildKe
 	if old != nil {
 		old.retire()
 	}
-	return replacement, nil
+	return replacement, err
 }
 
 func (s *service) txnClosed(ctx context.Context, txnOp client.TxnOperator, event client.TxnEvent, v any) error {
