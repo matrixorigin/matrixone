@@ -108,4 +108,19 @@ create sequence s_force start with 1;
 select id from t_seq where nextval('s_force') = '1' order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=force';
 select currval('s_force');
 
+-- a secondary index on the filtered column: the row fetch reads only the candidate rows
+-- (candidate-key runtime filter on the base scan), never a join through the index
+create table t_sec(id bigint primary key, category int not null, v vecf32(2), key k_cat(category));
+insert into t_sec select result, result % 50, cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 5000, 1) g;
+create index i_sec using hnsw on t_sec(v) op_type 'vector_l2_ops';
+-- @separator:table
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_sec.id", true)
+explain select category, id, l2_distance(v, '[0,0]') as d from t_sec where category = 3 order by d limit 5 by rank with option 'mode=post';
+-- @separator:table
+-- @regex("Join Type: INDEX", false)
+explain select category, id, l2_distance(v, '[0,0]') as d from t_sec where category = 3 order by d limit 5 by rank with option 'mode=pre';
+select group_concat(id order by id) from (select id from t_sec where category = 3 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=pre') x;
+select group_concat(id order by id) from (select id from t_sec where category = 3 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=force') x;
+
 drop database vector_filtered_search_hnsw;

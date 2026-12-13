@@ -248,10 +248,11 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 	}
 
 	// The original scan was guarded during the recursive planner pass so the vector rewrite
-	// could see the raw table scan shape. Once the IVF subtree is constructed, we can
-	// temporarily suspend that protection and apply regular secondary-index optimization
-	// to the row-fetch side of the outer join.
+	// could see the raw table scan shape. Once the vector subtree is constructed, the
+	// row-fetch scan may still be replaced by an index-only scan; a join through a
+	// secondary index is not applied (markVectorRowFetchScan).
 	outerScanNodeID := scanNode.NodeId
+	builder.markVectorRowFetchScan(scanNode.NodeId)
 	if builder.canApplyRegularIndex(scanNode) {
 		var err error
 		builder.withSuspendedScanProtection(scanNode.NodeId, func() {

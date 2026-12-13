@@ -498,6 +498,13 @@ primary-key predicates run inside it: every index entry carries the key (`__mo_i
 ivfflat, `host_ids` on cagra and ivfpq). A short `post` page is filled by `iterative`, or by
 `auto`.
 
+### Row fetch
+
+Both shapes read the result rows from the base table by key: the candidate keys reach the
+row-fetch scan as a runtime filter, so the scan reads only the candidate rows. A secondary
+index on a filtered column replaces that scan only when it covers the query (an index-only
+scan); a join through the index is not planned on it, on every index (2026-12-13).
+
 ### End-to-end flow (iterative on cagra)
 
 1. The planner serializes the filters on INCLUDE columns and the primary key to `FilterJSON`
@@ -759,6 +766,13 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   and no per-query bound is computed. Acceptance on such an index is that a search neither
   crashes nor errors and returns no slot that is not a neighbor; a short page, or an empty one
   when every probed list is empty, is accepted.
+- 2026-12-13: the row-fetch scan of a vector search takes a secondary index only as an
+  index-only scan. A join through the index carried the index's runtime filter in place of the
+  candidate keys, so the scan read every row the filter matched, with its vector: on wiki 1M,
+  hnsw with a 2% `file_id` filter read 2.9 GiB per query (9.6 QPS at concurrency 8 in `pre`,
+  67 after; 10 to 145 in `post`). hnsw, cagra and ivfpq always read the vector (their row fetch
+  checks it is not NULL), so a non-covering index never helps them; ivfflat keeps an index that
+  covers the query.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

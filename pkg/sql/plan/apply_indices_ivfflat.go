@@ -1021,6 +1021,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		// The join reads only the candidate rows of the base table.
 		readColumnRanges(scanNode)
+		builder.markVectorRowFetchScan(scanNode.NodeId)
 
 		outerKey, err := builder.vectorPKIdentity(outerPkExpr, serializePK)
 		if err != nil {

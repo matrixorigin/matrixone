@@ -368,7 +368,10 @@ func TestApplyIndicesForSortUsingIvfflat_PushdownOptimization(t *testing.T) {
 	})
 }
 
-func TestApplyIndicesForSortUsingIvfflat_OuterScanRegularIndexPreservesProtection(t *testing.T) {
+// The row-fetch scan of a vector join keeps the candidate runtime filter: a secondary
+// index that does not cover the scan is not joined in, in the PRE row fetch or in a later
+// regular-index pass over the scan (the post shape).
+func TestApplyIndicesForSortUsingIvfflat_OuterScanSecondaryIndexJoinNotApplied(t *testing.T) {
 	baseMockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
@@ -520,10 +523,19 @@ func TestApplyIndicesForSortUsingIvfflat_OuterScanRegularIndexPreservesProtectio
 
 	require.Equal(t, plan.Node_SORT, sortNode.NodeType)
 	require.Equal(t, plan.Node_JOIN, outerJoinNode.NodeType)
-	assert.Equal(t, plan.Node_JOIN, outerLeft.NodeType)
-	assert.Equal(t, plan.Node_INDEX, outerLeft.JoinType)
+	assert.Equal(t, plan.Node_TABLE_SCAN, outerLeft.NodeType)
+	assert.Equal(t, scanNode.NodeId, outerLeft.NodeId)
 	assert.Equal(t, 2, builder.protectedScans[scanNode.NodeId])
 	assert.Empty(t, scanNode.RuntimeFilterProbeList)
+
+	// A later regular-index pass over the unprotected scan leaves it as it is.
+	delete(builder.protectedScans, scanNode.NodeId)
+	nodes := len(builder.qry.Nodes)
+	got, err := builder.applyIndicesForFilters(scanNodeID, scanNode, colRefCnt, idxColMap)
+	require.NoError(t, err)
+	assert.Equal(t, scanNodeID, got)
+	assert.Len(t, builder.qry.Nodes, nodes)
+	assert.False(t, builder.indexOnlyAccess)
 }
 
 func TestApplyIndicesForSortUsingIvfflat_OuterScanIndexOnlyUsesOptimizedPk(t *testing.T) {
