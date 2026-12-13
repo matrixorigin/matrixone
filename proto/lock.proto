@@ -62,6 +62,8 @@ message LockOptions {
   timestamp.Timestamp SnapShotTs        = 9 [(gogoproto.nullable) = false];
   int64               LockWaitTimeout   = 10;
   int64               LockWaitDeadline  = 11;
+  // Internal catalog DDL must acquire individual rows even under contention.
+  bool                ExactRows         = 12;
 }
 
 // LockTable describes which CN manages a Table's Locks.

@@ -57,10 +57,7 @@ func historicalAlterLineageEdgeSQL() string {
 }
 
 func historicalSnapshotSourceSQL() string {
-	return fmt.Sprintf(
-		"select ts, level, account_name, database_name, table_name, obj_id from %s.%s where kind = 'user'",
-		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
-	)
+	return databranchutils.HistoricalSnapshotSourceSQL()
 }
 
 func historicalPitrSourceSQL() string {
@@ -182,10 +179,9 @@ func loadHistoricalAlterLineageEdges(
 	return edges, nil
 }
 
-func loadHistoricalSources(
+func loadHistoricalSnapshots(
 	ctx context.Context,
 	bh BackgroundExec,
-	now time.Time,
 ) ([]databranchutils.HistoricalSource, error) {
 	snapshotRows, err := historicalLineageQuery(ctx, bh, historicalSnapshotSourceSQL())
 	if err != nil {
@@ -202,10 +198,22 @@ func loadHistoricalSources(
 			if err != nil {
 				return nil, err
 			}
+			source.UserSnapshot = true
 			sources = append(sources, source)
 		}
 	}
+	return sources, nil
+}
 
+func loadHistoricalSources(
+	ctx context.Context,
+	bh BackgroundExec,
+	now time.Time,
+) ([]databranchutils.HistoricalSource, error) {
+	sources, err := loadHistoricalSnapshots(ctx, bh)
+	if err != nil {
+		return nil, err
+	}
 	pitrRows, err := historicalLineageQuery(ctx, bh, historicalPitrSourceSQL())
 	if err != nil {
 		return nil, err
@@ -232,6 +240,66 @@ func loadHistoricalSources(
 		}
 	}
 	return sources, nil
+}
+
+func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+	results, err := historicalLineageQuery(ctx, bh, databranchutils.LineageSnapshotAccountsSQL(accounts, branchOwners...))
+	if err != nil {
+		return nil, err
+	}
+	var ids []uint32
+	for _, er := range results {
+		for row := uint64(0); row < er.GetRowCount(); row++ {
+			accountID, err := er.GetInt64(ctx, row, 0)
+			if err != nil {
+				return nil, err
+			}
+			ids = append(ids, uint32(accountID))
+		}
+	}
+	var sources []databranchutils.HistoricalSource
+	for _, id := range ids {
+		snapshots, err := loadHistoricalSnapshots(defines.AttachAccountId(ctx, id), bh)
+		if err != nil {
+			return nil, err
+		}
+		sources = append(sources, snapshots...)
+	}
+	return sources, nil
+}
+
+func loadHistoricalSnapshotTables(
+	ctx context.Context, bh BackgroundExec, sources []databranchutils.HistoricalSource, tableIDs []uint64,
+) ([]databranchutils.HistoricalSnapshotTable, error) {
+	var tables []databranchutils.HistoricalSnapshotTable
+	for _, query := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs, 0) {
+		results, err := historicalLineageQuery(ctx, bh, query)
+		if err != nil {
+			return nil, err
+		}
+		for _, result := range results {
+			for row := uint64(0); row < result.GetRowCount(); row++ {
+				ts, err := result.GetInt64(ctx, row, 0)
+				if err != nil {
+					return nil, err
+				}
+				accountID, err := result.GetUint64(ctx, row, 1)
+				if err != nil {
+					return nil, err
+				}
+				dbID, err := result.GetUint64(ctx, row, 2)
+				if err != nil {
+					return nil, err
+				}
+				tableID, err := result.GetUint64(ctx, row, 3)
+				if err != nil {
+					return nil, err
+				}
+				tables = append(tables, databranchutils.HistoricalSnapshotTable{SnapshotTS: ts, AccountID: accountID, DatabaseID: dbID, TableID: tableID})
+			}
+		}
+	}
+	return tables, nil
 }
 
 func historicalSourceFromResult(
@@ -288,9 +356,16 @@ func compactHistoricalAlterLineageWithBH(
 	if err != nil {
 		return err
 	}
-	plan := databranchutils.ComputeAlterLineageCompactionPlan(dag, edges, sources)
-	if len(plan.TableIDs) == 0 {
-		return nil
+	plan, err := databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources,
+		func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+			return loadLineageTenantSnapshots(sysCtx, bh, accounts, branchOwners)
+		},
+		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]databranchutils.HistoricalSnapshotTable, error) {
+			return loadHistoricalSnapshotTables(sysCtx, bh, sources, tableIDs)
+		},
+	)
+	if err != nil || len(plan.TableIDs) == 0 {
+		return err
 	}
 	for _, sql := range []string{
 		databranchutils.BuildAlterLineageSnapshotDeleteSQL(plan.SnapshotNames),

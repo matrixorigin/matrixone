@@ -49,7 +49,9 @@ type FetchLockRowsFunc func(
 
 // LockOptions lock operation options
 type LockOptions struct {
+	requireExactRows         bool
 	maxCountPerLock          int
+	lockWaitDeadline         int64
 	mode                     lock.LockMode
 	sharding                 lock.Sharding
 	group                    uint32
@@ -104,6 +106,7 @@ func (lockOp *LockOp) Release() {
 }
 
 type lockTarget struct {
+	requireExactRows             bool
 	tableID                      uint64
 	objRef                       *plan.ObjectRef
 	primaryColumnIndexInBatch    int32

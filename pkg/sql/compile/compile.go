@@ -357,11 +357,13 @@ func (c *Compile) clear() {
 	c.hasMergeOp = false
 	c.needBlock = false
 	c.ignorePublish = false
+	c.alterCopyLineageReplacement = false
 	c.adjustTableExtraFunc = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
+	c.skipIndexTaskRegistration = false
 	c.icebergScanPlanner = nil
 
 	c.freeFilterExprExecutors()
@@ -5965,6 +5967,9 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	lockRows := make([]*plan.LockTarget, 0, len(node.LockTargets))
 	for _, tbl := range node.LockTargets {
+		if tbl.RequireExactRows && tbl.LockTable {
+			return nil, moerr.NewLockNeedUpgradeNoCtx()
+		}
 		if c.shouldPrePipelineLockTable(tbl) {
 			c.lockTables[tbl.TableId] = tbl
 		} else {

@@ -221,6 +221,58 @@ func TestCloseLocalLockTableNotifiesOutsideTableMutex(t *testing.T) {
 	)
 }
 
+func TestExactRowDoesNotJoinSharedRange(t *testing.T) {
+	const table = uint64(15)
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {
+			runner := getRunner(remote)
+			runner(t, table, func(ctx context.Context, s *service, _ *localLockTable) {
+				rangeOpts := pb.LockOptions{Granularity: pb.Granularity_Range, Mode: pb.LockMode_Shared}
+				rangeTxn := newTestTxnID(4)
+				_, err := s.Lock(ctx, table, [][]byte{{1}, {5}}, rangeTxn, rangeOpts)
+				require.NoError(t, err)
+				pointOpts := newTestRowSharedOptions().WithExactRows()
+				pointOpts.Policy = pb.WaitPolicy_FastFail
+				for _, key := range []byte{1, 3, 5} {
+					txn := newTestTxnID(key + 10)
+					_, err := s.Lock(ctx, table, [][]byte{{key}}, txn, pointOpts)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "key %d: %v", key, err)
+					require.NoError(t, s.Unlock(ctx, txn, timestamp.Timestamp{}))
+				}
+				require.NoError(t, s.Unlock(ctx, rangeTxn, timestamp.Timestamp{}))
+				pointTxn := newTestTxnID(20)
+				_, err = s.Lock(ctx, table, [][]byte{{3}}, pointTxn, pointOpts)
+				require.NoError(t, err)
+				peer := newTestTxnID(22)
+				_, err = s.Lock(ctx, table, [][]byte{{3}}, peer, pointOpts)
+				require.NoError(t, err)
+				require.NoError(t, s.Unlock(ctx, peer, timestamp.Timestamp{}))
+				gapTxn := newTestTxnID(21)
+				_, err = s.Lock(ctx, table, [][]byte{{4}}, gapTxn, newTestRowExclusiveOptions())
+				require.NoError(t, err)
+				require.NoError(t, s.Unlock(ctx, gapTxn, timestamp.Timestamp{}))
+				require.NoError(t, s.Unlock(ctx, pointTxn, timestamp.Timestamp{}))
+			})
+		})
+	}
+}
+
+func TestExactRowWireMode(t *testing.T) {
+	for _, mode := range []pb.LockMode{pb.LockMode_Shared, pb.LockMode_Exclusive} {
+		for _, exact := range []bool{false, true} {
+			sent := pb.LockOptions{Mode: mode, ExactRows: exact}
+			for _, method := range []pb.Method{pb.Method_Lock, pb.Method_ForwardLock} {
+				req := pb.Request{Method: method, Lock: pb.LockRequest{Options: sent}}
+				payload, err := req.Marshal()
+				require.NoError(t, err)
+				var received pb.Request
+				require.NoError(t, received.Unmarshal(payload))
+				require.Equal(t, sent, received.Lock.Options)
+			}
+		}
+	}
+}
+
 func TestRemoveLocalLockTableClosesOutsideHolderMutex(t *testing.T) {
 	runtime.RunTest(
 		"",
@@ -2277,6 +2329,183 @@ func TestExclusiveHolderMustBlockSharedRequests(t *testing.T) {
 			require.NoError(t, s.Unlock(ctx, txn3, timestamp.Timestamp{}))
 		},
 	)
+}
+
+func TestExactSharedRowLockPromotion(t *testing.T) {
+	const table = uint64(10)
+	getRunner(false)(t, table, func(ctx context.Context, s *service, _ *localLockTable) {
+		rows := newTestRows(1)
+		a, b, c := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		shared := pb.LockOptions{
+			Granularity: pb.Granularity_Row,
+			ExactRows:   true,
+			Mode:        pb.LockMode_Shared,
+			Policy:      pb.WaitPolicy_FastFail,
+		}
+		exclusive := shared
+		exclusive.Mode = pb.LockMode_Exclusive
+		unlock := func(txn []byte) {
+			require.NoError(t, s.Unlock(ctx, txn, timestamp.Timestamp{}))
+		}
+
+		_, err := s.Lock(ctx, table, rows, a, shared)
+		require.NoError(t, err)
+		defer unlock(a)
+		_, err = s.Lock(ctx, table, rows, b, shared)
+		require.NoError(t, err)
+		defer unlock(b)
+
+		_, err = s.Lock(ctx, table, rows, a, exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "promotion while another reader holds the key: %v", err)
+		unlock(b)
+
+		_, err = s.Lock(ctx, table, rows, a, exclusive)
+		require.NoError(t, err)
+		_, err = s.Lock(ctx, table, rows, a, shared)
+		require.NoError(t, err)
+		_, err = s.Lock(ctx, table, rows, c, shared)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "a shared re-entry must preserve exclusivity: %v", err)
+		unlock(a)
+
+		_, err = s.Lock(ctx, table, rows, c, shared)
+		require.NoError(t, err)
+		unlock(c)
+	})
+}
+
+func TestExactRowPromotionBehindQueuedPublisher(t *testing.T) {
+	const table = uint64(10)
+	a, b, committedReader := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+	publisher := newTestTxnID(4)
+	transactions := [][]byte{publisher, a, b, committedReader}
+	readers := transactions[1:]
+	runLockServiceTestsWithAdjustConfig(t, []string{"owner", "source"}, 10*time.Second, func(_ *lockTableAllocator, services []*service) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		ownerService, s := services[0], services[1]
+		defer func() {
+			cancel()
+			for _, id := range transactions {
+				require.NoError(t, s.Unlock(context.Background(), id, timestamp.Timestamp{}))
+			}
+		}()
+		rows := newTestRows(1)
+		shared := newTestRowSharedOptions().WithExactRows()
+		exclusive := newTestRowExclusiveOptions().WithExactRows()
+		// Establish the lock table on another CN before the source transaction starts.
+		pin := newTestTxnID(5)
+		_, err := ownerService.Lock(ctx, table, rows, pin, exclusive)
+		require.NoError(t, err)
+		require.NoError(t, ownerService.Unlock(ctx, pin, timestamp.Timestamp{}))
+		lockTable, err := ownerService.getLockTable(ctx, 0, table)
+		require.NoError(t, err)
+		owner := lockTable.(*localLockTable)
+		var commit timestamp.Timestamp
+		for _, id := range readers {
+			result, err := s.Lock(ctx, table, rows, id, shared)
+			require.NoError(t, err)
+			commit = result.Timestamp.Next()
+		}
+		published := make(chan error, 1)
+		go func() {
+			_, err := s.Lock(ctx, table, rows, publisher, exclusive)
+			published <- err
+		}()
+		require.NoError(t, waitLocalWaiters(owner, rows[0], 1))
+		type outcome struct {
+			result pb.Result
+			err    error
+		}
+		promoted := make(chan outcome, 1)
+		go func() {
+			result, err := s.Lock(ctx, table, rows, a, exclusive)
+			promoted <- outcome{result, err}
+		}()
+		require.NoError(t, waitLocalWaiters(owner, rows[0], 2))
+		found, waiting, err := s.GetWaitingList(ctx, a)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.NotEmpty(t, waiting)
+		for _, w := range waiting {
+			require.Equal(t, publisher, w.TxnID, "a promoter cannot be waiting on itself")
+		}
+		_, err = s.Lock(ctx, table, rows, b, exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrDeadLockDetected), "second simultaneous promotion: %v", err)
+		require.NoError(t, s.Unlock(ctx, b, timestamp.Timestamp{}))
+		require.NoError(t, s.Unlock(ctx, committedReader, commit))
+		select {
+		case p := <-promoted:
+			require.NoError(t, p.err)
+			require.True(t, p.result.HasPrevCommit)
+			require.Equal(t, commit, p.result.Timestamp)
+		case <-ctx.Done():
+			t.Fatal("last shared holder did not promote")
+		}
+		require.NoError(t, s.Unlock(ctx, a, timestamp.Timestamp{}))
+		select {
+		case err := <-published:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("publisher did not acquire the row after promotion released it")
+		}
+	}, func(cfg *Config) {
+		// The raw lockservice fixture has no frontend transaction client.
+		if cfg.ServiceID == "source" {
+			cfg.TxnIterFunc = func(visit func([]byte) bool) {
+				for _, id := range transactions {
+					if !visit(id) {
+						break
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestExactSharedReadersResumeWhenQueuedWriterCancels(t *testing.T) {
+	const table = uint64(10)
+	getRunner(false)(t, table, func(ctx context.Context, s *service, owner *localLockTable) {
+		ctx, cancel := context.WithCancel(ctx)
+		holder, writer := newTestTxnID(1), newTestTxnID(2)
+		readers := [][]byte{newTestTxnID(3), newTestTxnID(4)}
+		defer func() {
+			cancel()
+			for _, id := range append(readers, holder, writer) {
+				require.NoError(t, s.Unlock(context.Background(), id, timestamp.Timestamp{}))
+			}
+		}()
+		rows := newTestRows(1)
+		shared := newTestRowSharedOptions().WithExactRows()
+		_, err := s.Lock(ctx, table, rows, holder, shared)
+		require.NoError(t, err)
+
+		writerCtx, cancelWriter := context.WithCancel(ctx)
+		defer cancelWriter()
+		published := make(chan error, 1)
+		go func() {
+			_, err := s.Lock(writerCtx, table, rows, writer, newTestRowExclusiveOptions().WithExactRows())
+			published <- err
+		}()
+		require.NoError(t, waitLocalWaiters(owner, rows[0], 1))
+
+		read := make(chan error, len(readers))
+		for i, id := range readers {
+			go func() {
+				_, err := s.Lock(ctx, table, rows, id, shared)
+				read <- err
+			}()
+			require.NoError(t, waitLocalWaiters(owner, rows[0], i+2))
+		}
+		cancelWriter()
+		require.ErrorIs(t, <-published, context.Canceled)
+		for range readers {
+			select {
+			case err := <-read:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal("readers did not share the row after the queued writer canceled")
+			}
+		}
+	})
 }
 
 // TestSharedAfterExclusiveRelease verifies that when an Exclusive holder

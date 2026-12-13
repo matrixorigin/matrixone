@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -43,6 +44,12 @@ import (
 // 	return nodeID
 // }
 
+// Capture snapshot ownership at individual keys so COPY can reuse the locks.
+func requiresExactLockingReadRows(database, table string, mode lock.LockMode) bool {
+	return mode == lock.LockMode_Shared && database == catalog.MO_CATALOG &&
+		(table == catalog.MO_SNAPSHOTS || table == catalog.MO_FEATURE_REGISTRY)
+}
+
 // reCheckifNeedLockWholeTable checks if the whole table needs to be locked based on the last node's statistics.
 // It returns true if the out count of the last node is greater than the maximum lock count, otherwise it returns false.
 func reCheckifNeedLockWholeTable(builder *QueryBuilder) {
@@ -51,22 +58,30 @@ func reCheckifNeedLockWholeTable(builder *QueryBuilder) {
 		// MockCompilerContext
 		return
 	}
-	lockconfig := lockService.GetConfig()
+	maxRows := float64(lockService.GetConfig().MaxLockRowCount)
 
 	for _, n := range builder.qry.Nodes {
 		if n.NodeType != plan.Node_LOCK_OP {
 			continue
 		}
-		if !n.LockTargets[0].LockTable {
-			reCheckIfNeed := n.Stats.Outcnt > float64(lockconfig.MaxLockRowCount)
-			if reCheckIfNeed {
-				logutil.Infof("Row lock upgraded to table lock for SQL : %s", builder.compCtx.GetRootSql())
-				logutil.Infof("the outcnt stats is %f", n.Stats.Outcnt)
-				for _, target := range n.LockTargets {
-					target.LockTable = reCheckIfNeed
-				}
-			}
+		builder.upgradeEstimatedRowLocks(n, maxRows)
+	}
+}
+
+func (builder *QueryBuilder) upgradeEstimatedRowLocks(node *plan.Node, maxRows float64) {
+	if node.LockTargets[0].LockTable || !(node.Stats.Outcnt > maxRows) {
+		return
+	}
+	upgraded := false
+	for _, target := range node.LockTargets {
+		if !target.LockTable && !target.RequireExactRows {
+			target.LockTable = true
+			upgraded = true
 		}
+	}
+	if upgraded {
+		logutil.Infof("Row lock upgraded to table lock for SQL : %s", builder.compCtx.GetRootSql())
+		logutil.Infof("the outcnt stats is %f", node.Stats.Outcnt)
 	}
 }
 

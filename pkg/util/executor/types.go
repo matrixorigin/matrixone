@@ -97,20 +97,22 @@ type StatementOption struct {
 	// accountName and roleName carry the trusted session identity for
 	// synchronous child SQL.  Numeric account/role overrides above remain
 	// catalog execution scope and must not be used as SQL file authority.
-	accountName              string
-	roleName                 string
-	disableLog               bool
-	ignoreForeignKey         bool
-	ignorePublish            bool
-	ignoreCheckExperimental  bool
-	params                   []string
-	paramNulls               []bool
-	alterCopyOpt             *plan.AlterCopyOpt
-	disableDropAutoIncrement bool
-	keepAutoIncrement        uint64
-	keepLogicalId            uint64
-	inheritedEnums           map[string]plan.Type
-	disableLock              bool
+	accountName                 string
+	roleName                    string
+	disableLog                  bool
+	ignoreForeignKey            bool
+	ignorePublish               bool
+	ignoreCheckExperimental     bool
+	params                      []string
+	paramNulls                  []bool
+	alterCopyOpt                *plan.AlterCopyOpt
+	disableDropAutoIncrement    bool
+	keepAutoIncrement           uint64
+	keepLogicalId               uint64
+	inheritedEnums              map[string]plan.Type
+	disableLock                 bool
+	skipIndexTaskRegistration   bool
+	alterCopyLineageReplacement bool
 }
 
 // Result exec sql result
