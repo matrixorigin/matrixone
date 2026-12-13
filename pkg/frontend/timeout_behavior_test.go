@@ -276,6 +276,17 @@ func TestSessionTimeoutNegativeInput(t *testing.T) {
 	require.Error(t, ses.SetSessionSysVar(context.Background(), "interactive_timeout", int64(-1)))
 }
 
+func execTestSetVar(t *testing.T, ses *Session, sql string) error {
+	t.Helper()
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	stmt, err := mysql.ParseOne(ctx, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	ec := &ExecCtx{reqCtx: ctx, ses: ses}
+	defer ec.Close()
+	return handleSetVar(ses, ec, stmt.(*tree.SetVar), sql)
+}
+
 func TestSetTimeoutDefaultUsesCurrentGlobal(t *testing.T) {
 	ses, _ := newScalarSQLTestSession(t, 49)
 	ses.SetTenantInfo(getDefaultAccount())
@@ -283,15 +294,9 @@ func TestSetTimeoutDefaultUsesCurrentGlobal(t *testing.T) {
 		sysVarSet{"lock_wait_timeout", int64(33)},
 		sysVarSet{"lock_wait_timeout", defaultLockWaitTimeoutSeconds},
 	)
-	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 	run := func(sql string) {
 		t.Helper()
-		stmt, err := mysql.ParseOne(ctx, sql, 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		ec := &ExecCtx{reqCtx: ctx, ses: ses}
-		defer ec.Close()
-		require.NoError(t, handleSetVar(ses, ec, stmt.(*tree.SetVar), sql), sql)
+		require.NoError(t, execTestSetVar(t, ses, sql), sql)
 	}
 	check := func(want int64) {
 		t.Helper()

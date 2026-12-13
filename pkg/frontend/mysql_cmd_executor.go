@@ -939,54 +939,6 @@ func doSetVar(
 	sql string,
 	preparedExpression bool,
 ) error {
-	var err error = nil
-	var ok bool
-	var userVarValueType types.Type
-	setVarFunc := func(system, global bool, name string, value interface{}, sql string) error {
-		var oldValueRaw interface{}
-		if system {
-			if global {
-				if err = doCheckRole(execCtx.reqCtx, ses); err != nil {
-					return err
-				}
-				if err = ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
-					return err
-				}
-			} else {
-				if strings.ToLower(name) == "autocommit" {
-					if oldValueRaw, err = ses.GetSessionSysVar("autocommit"); err != nil {
-						return err
-					}
-				}
-				if err = ses.SetSessionSysVar(execCtx.reqCtx, name, value); err != nil {
-					return err
-				}
-				if strings.ToLower(name) == "autocommit" {
-					var oldValue, newValue bool
-
-					if oldValue, err = valueIsBoolTrue(oldValueRaw); err != nil {
-						return err
-					}
-
-					if newValue, err = valueIsBoolTrue(value); err != nil {
-						return err
-					}
-
-					if err = ses.GetTxnHandler().SetAutocommit(execCtx, oldValue, newValue); err != nil {
-						return err
-					}
-				}
-			}
-		} else {
-			err = ses.setUserDefinedVarWithType(
-				name, value, sql, userVarValueType)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
 	for _, assign := range sv.Assignments {
 		if execCtx.replayingMigrationSet && !assign.SetNames {
 			if !assign.System || assign.Global {
@@ -1018,7 +970,8 @@ func doSetVar(
 		}
 		name := assign.Name
 		var value interface{}
-		userVarValueType = types.Type{}
+		var userVarValueType types.Type
+		var err error
 
 		if _, useDefault := assign.Value.(*tree.DefaultVal); assign.System && useDefault {
 			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
@@ -1046,70 +999,72 @@ func doSetVar(
 			}
 		}
 
+		if !assign.System {
+			if err := ses.setUserDefinedVarWithType(name, value, sql, userVarValueType); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
+	name = canonicalSystemVariableName(name)
+	var oldAutocommit bool
+	var vars *SystemVariables
+	if global {
 		if name == "clear_privilege_cache" {
-			//if it is global variable, it does nothing.
-			if !assign.Global {
-				//if the value is 'on or off', just invalidate the privilege cache
-				ok, err = valueIsBoolTrue(value)
-				if err != nil {
-					return err
-				}
-
-				if ok {
-					cache := ses.GetPrivilegeCache()
-					if cache != nil {
-						cache.invalidate()
-					}
-				}
-				err = setVarFunc(assign.System, assign.Global, name, value, sql)
-				if err != nil {
-					return err
-				}
-			}
-		} else if name == "enable_privilege_cache" {
-			ok, err = valueIsBoolTrue(value)
-			if err != nil {
-				return err
-			}
-
-			//disable privilege cache. clean the cache.
-			if !ok {
-				cache := ses.GetPrivilegeCache()
-				if cache != nil {
-					cache.invalidate()
-				}
-			}
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-		} else if name == "runtime_filter_limit_in" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			runtime.ServiceRuntime(ses.service).SetGlobalVariables("runtime_filter_limit_in", value)
-		} else if name == "runtime_filter_limit_bloom_filter" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			runtime.ServiceRuntime(ses.service).SetGlobalVariables("runtime_filter_limit_bloom_filter", value)
-		} else if name == "disable_agg_statement" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			boolVal := InitSystemVariableBoolType("_")
-			ses.disableAgg = boolVal.IsTrue(value)
-		} else {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
+			return nil
+		}
+		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
+			return err
+		}
+		if err := ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
+			return err
+		}
+		vars = ses.GetGlobalSysVars()
+	} else {
+		if name == "autocommit" {
+			var err error
+			oldAutocommit, err = autocommitValue(ses)
 			if err != nil {
 				return err
 			}
 		}
+		if err := ses.SetSessionSysVar(execCtx.reqCtx, name, value); err != nil {
+			return err
+		}
+		vars = ses.GetSessionSysVars()
 	}
-	return err
+
+	// Side effects must observe the value accepted by the variable's setter.
+	// A scalar expression (e.g. TRUE) can have a different Go type.
+	switch name {
+	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
+		runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, vars.Get(name))
+	case "autocommit":
+		if !global {
+			on, err := autocommitValue(ses)
+			if err != nil {
+				return err
+			}
+			return ses.GetTxnHandler().SetAutocommit(execCtx, oldAutocommit, on)
+		}
+	case "clear_privilege_cache", "enable_privilege_cache":
+		on := SystemVariableBoolType{}.IsTrue(vars.Get(name))
+		if (name == "clear_privilege_cache" && on) || (name == "enable_privilege_cache" && !on) {
+			if cache := ses.GetPrivilegeCache(); cache != nil {
+				cache.invalidate()
+			}
+		}
+	case "disable_agg_statement":
+		ses.disableAgg = SystemVariableBoolType{}.IsTrue(vars.Get(name))
+	}
+	return nil
 }
 
 /*

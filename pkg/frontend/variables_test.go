@@ -23,7 +23,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 func TestEventSchedulerDefaultDisabled(t *testing.T) {
@@ -79,6 +81,48 @@ func TestInnoDBLockWaitTimeoutAlias(t *testing.T) {
 	value, err = ses.GetSessionSysVar(alias)
 	require.NoError(t, err)
 	require.Equal(t, int64(31536000), value)
+}
+
+func TestSetPublishesConvertedRuntimeFilterLimits(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 53)
+	rt := runtime.ServiceRuntime(ses.GetService())
+	for _, name := range []string{"runtime_filter_limit_in", "runtime_filter_limit_bloom_filter"} {
+		old, existed := rt.GetGlobalVariables(name)
+		t.Cleanup(func() {
+			if existed {
+				rt.SetGlobalVariables(name, old)
+			} else if value, ok := rt.GetGlobalVariables(name); ok {
+				rt.CompareAndDeleteGlobalVariables(name, value)
+			}
+		})
+		scalarSQL(t, ses, wire, "set session "+name+" = TRUE")
+		value, ok := rt.GetGlobalVariables(name)
+		require.True(t, ok)
+		require.Equal(t, int64(1), value, name)
+
+		// Neither a rejected assignment nor a same-named user variable may
+		// replace a limit read by the planner on every connection.
+		_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte("set session "+name+" = FALSE"))
+		require.Error(t, err)
+		scalarSQL(t, ses, wire, "set @"+name+" = 'user'")
+		value, ok = rt.GetGlobalVariables(name)
+		require.True(t, ok)
+		require.Equal(t, int64(1), value, name)
+	}
+	require.Equal(t, int32(1), plan.GetInFilterCardLimit(ses.GetService()))
+
+	scalarSQL(t, ses, wire, "set session disable_agg_statement = '1'")
+	require.True(t, ses.disableAgg)
+	scalarSQL(t, ses, wire, "set @disable_agg_statement = 0")
+	require.True(t, ses.disableAgg)
+
+	// A GLOBAL assignment must publish the converted global value even
+	// when this session has a different override.
+	ses.SetTenantInfo(getDefaultAccount())
+	stubGlobalSysVarPersistence(t, sysVarSet{"runtime_filter_limit_in", int64(17)})
+	require.NoError(t, execTestSetVar(t, ses, "set global runtime_filter_limit_in = '17'"))
+	require.Equal(t, int32(17), plan.GetInFilterCardLimit(ses.GetService()))
+	require.Equal(t, int64(1), ses.GetSessionSysVars().Get("runtime_filter_limit_in"))
 }
 
 func TestGroupConcatMaxLenDefault(t *testing.T) {
