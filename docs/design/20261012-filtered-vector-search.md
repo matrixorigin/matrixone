@@ -269,10 +269,11 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   (`apply_host_post_filter_locked`) replaces each of them with a sentinel whenever a filter is
   present, so a filter the probed lists do not hold returns no row instead of an error.
 - Knob mapping: `n_probes = nprobe`; `k` = the candidate budget, at most the rows the probed
-  lists hold: the sum of the `n_probes` smallest lists, empty ones included (`ivf_probed_rows_lower_bound`,
-  `cgo/cuvs/index_base.hpp`; also the GPU ivf_flat index). Asked for more, cuVS returned slots that
-  are not neighbors: none at all after smaller searches, rows with valid-looking ids beyond one
-  list's rows with garbage distances, or duplicate ids on ivf_flat; the intermittent "vector
+  lists hold: the sum of the `n_probes` smallest lists, empty ones included, or the smallest
+  non-empty list when that sum is 0 (`ivf_probed_rows_lower_bound`, `cgo/cuvs/index_base.hpp`;
+  also the GPU ivf_flat index). Asked for more, cuVS returned slots that are not neighbors: none
+  at all after smaller searches, real ids with wrong distances on ivf_pq, or an id repeated with
+  an infinite distance on ivf_flat; the intermittent "vector
   magnitude is too large" error was seen only on such searches (2026-12-09). The cap is computed
   per search from its `n_probes`: a larger `nprobe`, and each `iterative` round, raises it. Being a
   lower bound, it can return fewer rows than the probed lists hold; `post` may then be short,
@@ -741,9 +742,23 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   dimension × 8 bytes, freed when the search returns).
 - 2026-12-13 (#34195 review): the GPU IVF cap counts empty lists in its sum. cuVS selects lists
   by centroid distance whatever their size and assigns the rows to the trained centers in a
-  separate step, so a list may be empty and be probed; leaving it out of the sum let the cap
-  exceed the rows probed. Balanced k-means makes empty lists rare, so counting them costs
-  nothing in practice; a search whose probes include empty lists is capped lower.
+  separate step (`kmeans::predict`, not balanced), so a list is empty when its center coincides
+  with another, as with duplicate rows, and may be probed; leaving it out of the sum let the
+  cap exceed the rows probed. With `n_probes` or more empty lists that sum is 0, which returned
+  no row at all, so a sum of 0 becomes the smallest non-empty list: a search whose probes hold
+  a non-empty list gets at most the rows it probes, and a search whose probes are all empty
+  lists returns no row (ivf_flat; ivf_pq broke such ties toward the non-empty list in every
+  probe run). The cap works around a cuVS bug: cuVS documents that a k above the rows its
+  probed lists hold fills the rest with `kOutOfBoundsRecord` (`ivf_common.cuh`), which MO maps
+  to no row, but ivf_flat enqueues the slots past a list's end with an index inside the next
+  probed list, so they come back as a repeated real id with an infinite distance, and ivf_pq
+  returns real ids with wrong distances, or none, depending on the searches before. The cap is
+  kept until cuVS returns `kOutOfBoundsRecord` for those slots. The GPU IVF search is
+  designed and measured against the wiki 1M baseline; empty lists come from toy indexes
+  (duplicate rows, few rows per list), for which the floor only keeps a page from being empty
+  and no per-query bound is computed. Acceptance on such an index is that a search neither
+  crashes nor errors and returns no slot that is not a neighbor; a short page, or an empty one
+  when every probed list is empty, is accepted.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

@@ -1548,14 +1548,17 @@ TEST(IvfProbedRowsLowerBound, SumsTheSmallestLists) {
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 4, 9), 100u);  // n_probes above n_lists
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 0, 1), 0u);
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound<int64_t>(nullptr, 4, 1), 0u);
-    // empty lists count: sizes 50, 30, 15, 5, 0, 0
+    // empty lists count: sizes 50, 30, 15, 5, 0, 0; a sum of 0 is the smallest non-empty list
     const int64_t with_empty[] = {0, 50, 80, 95, 100, 100, 100};
-    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 1), 0u);
-    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 2), 0u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 1), 5u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 2), 5u);
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 3), 5u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 4), 20u);
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 6), 100u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 0), 0u);
     // sizes 100, 3, 0: two probes may select the 3-row and the empty list
     const int64_t one_empty[] = {0, 100, 103, 103};
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(one_empty, 3, 1), 3u);
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(one_empty, 3, 2), 3u);
     const int64_t all_empty[] = {0, 0, 0};
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(all_empty, 2, 1), 0u);
@@ -1626,4 +1629,93 @@ TEST(GpuIvfPqTest, KAboveProbedRowsReturnsOnlyNeighbors) {
         }
         index.destroy();
     }
+}
+
+// Two groups of identical rows leave lists empty: trained centers coincide and every row goes
+// to one of them. Two probes return a full page of the group's rows; with the probed-rows cap
+// at 0 they returned none.
+TEST(GpuIvfPqTest, EmptyListsKeepAFullPage) {
+    const uint32_t dimension = 8;
+    const uint64_t half = 60, count = 2 * half;
+    std::vector<float> dataset(count * dimension, 0.0f);
+    std::vector<int64_t> ids(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        dataset[i * dimension] = i < half ? 0.0f : 10.0f;
+        ids[i] = static_cast<int64_t>(i + 1);
+    }
+    std::vector<int> devices = {0};
+    std::vector<float> query(dimension, 0.0f);
+    ivf_pq_build_params_t bp = ivf_pq_build_params_default();
+    bp.n_lists = 4;
+    bp.m = 8;
+    gpu_ivf_pq_t<float, float> index(dataset.data(), count, dimension, DistanceType_L2Expanded, bp, devices, 1,
+                                     DistributionMode_SINGLE_GPU, ids.data());
+    index.start();
+    index.build();
+    ivf_pq_search_params_t all = ivf_pq_search_params_default();
+    all.n_probes = bp.n_lists;
+    auto truth = index.search_quantize(query.data(), 1, dimension, static_cast<uint32_t>(count), all);
+    std::map<int64_t, float> dist_of;
+    for (size_t i = 0; i < truth.neighbors.size(); ++i) {
+        if (truth.neighbors[i] != -1) dist_of[truth.neighbors[i]] = truth.distances[i];
+    }
+    ivf_pq_search_params_t sp = ivf_pq_search_params_default();
+    sp.n_probes = 2;
+    auto r = index.search_quantize(query.data(), 1, dimension, 10, sp);
+    std::set<int64_t> seen;
+    for (size_t i = 0; i < r.neighbors.size(); ++i) {
+        ASSERT_TRUE(r.neighbors[i] >= 1 && r.neighbors[i] <= static_cast<int64_t>(half));
+        ASSERT_TRUE(seen.insert(r.neighbors[i]).second);
+        ASSERT_EQ(r.distances[i], dist_of.at(r.neighbors[i]));
+    }
+    ASSERT_EQ(seen.size(), 10u);
+    index.destroy();
+}
+
+// One probe on an index with empty lists selects either the list holding the query's group or
+// an empty list whose center coincides with it. Either way every returned slot is a row of the
+// group at its every-list distance: a full page from the non-empty list, no row from the empty one.
+TEST(GpuIvfPqTest, EmptyListsOneProbeReturnsOnlyNeighbors) {
+    const uint32_t dimension = 8;
+    const uint64_t half = 60, count = 2 * half;
+    std::vector<float> dataset(count * dimension, 0.0f);
+    std::vector<int64_t> ids(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        dataset[i * dimension] = i < half ? 0.0f : 10.0f;
+        ids[i] = static_cast<int64_t>(i + 1);
+    }
+    std::vector<int> devices = {0};
+    ivf_pq_build_params_t bp = ivf_pq_build_params_default();
+    bp.n_lists = 4;
+    bp.m = 8;
+    gpu_ivf_pq_t<float, float> index(dataset.data(), count, dimension, DistanceType_L2Expanded, bp, devices, 1,
+                                     DistributionMode_SINGLE_GPU, ids.data());
+    index.start();
+    index.build();
+    ivf_pq_search_params_t all = ivf_pq_search_params_default();
+    all.n_probes = bp.n_lists;
+    ivf_pq_search_params_t sp = ivf_pq_search_params_default();
+    sp.n_probes = 1;
+    for (int group = 0; group < 2; ++group) {
+        std::vector<float> query(dimension, 0.0f);
+        query[0] = group == 0 ? 0.0f : 10.0f;
+        const int64_t lo = group == 0 ? 1 : static_cast<int64_t>(half) + 1;
+        auto truth = index.search_quantize(query.data(), 1, dimension, static_cast<uint32_t>(count), all);
+        std::map<int64_t, float> dist_of;
+        for (size_t i = 0; i < truth.neighbors.size(); ++i) {
+            if (truth.neighbors[i] != -1) dist_of[truth.neighbors[i]] = truth.distances[i];
+        }
+        for (uint32_t k : {10u, 1u, 100u}) {
+            auto r = index.search_quantize(query.data(), 1, dimension, k, sp);
+            std::set<int64_t> seen;
+            for (size_t i = 0; i < r.neighbors.size(); ++i) {
+                if (r.neighbors[i] == -1) continue;
+                ASSERT_TRUE(r.neighbors[i] >= lo && r.neighbors[i] < lo + static_cast<int64_t>(half));
+                ASSERT_TRUE(seen.insert(r.neighbors[i]).second);
+                ASSERT_EQ(r.distances[i], dist_of.at(r.neighbors[i]));
+            }
+            ASSERT_TRUE(seen.empty() || seen.size() == std::min<size_t>(k, half));
+        }
+    }
+    index.destroy();
 }
