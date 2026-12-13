@@ -1025,6 +1025,14 @@ func (s *fakeDMLDeleteRuntimeStore) InsertPublishJob(ctx context.Context, job mo
 	return nil
 }
 
+func (s *fakeDMLDeleteRuntimeStore) FinishPublishJob(context.Context, model.PublishJob) error {
+	return nil
+}
+
+func (s *fakeDMLDeleteRuntimeStore) RemoveRunningPublishJob(context.Context, model.PublishJob) error {
+	return nil
+}
+
 func (s *fakeDMLDeleteRuntimeStore) InsertOrphanFile(ctx context.Context, file model.OrphanFile) error {
 	return nil
 }

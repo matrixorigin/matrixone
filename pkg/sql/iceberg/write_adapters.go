@@ -65,20 +65,51 @@ func publishJobFromAudit(audit icebergwrite.PublishAudit) model.PublishJob {
 	}
 }
 
-// The append runtime admits the job before any object write. Terminal audit
+// SQL writers admit the job before any object write. Terminal audit
 // updates that row in place so there is no unprotected gap before publication.
-type appendPublishJobStore interface {
+type publishJobStore interface {
 	PublishJobInserter
-	FinishAppendPublishJob(context.Context, model.PublishJob) error
-	RemoveRunningAppendPublishJob(context.Context, model.PublishJob) error
+	FinishPublishJob(context.Context, model.PublishJob) error
+	RemoveRunningPublishJob(context.Context, model.PublishJob) error
 }
 
-type appendPublishAuditRecorder struct {
-	store appendPublishJobStore
+type runningPublishAuditRecorder struct {
+	store publishJobStore
 }
 
-func (r appendPublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwrite.PublishAudit) error {
-	return r.store.FinishAppendPublishJob(ctx, publishJobFromAudit(audit))
+func (r runningPublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwrite.PublishAudit) error {
+	job := publishJobFromAudit(audit)
+	return retryPublishJobFinalization(ctx, func(ctx context.Context) error {
+		return r.store.FinishPublishJob(ctx, job)
+	})
+}
+
+// Retry only the local, idempotent metadata mutation. Replaying the external
+// commit after a local transaction error could publish an extra snapshot.
+// Give finalization its own budget so verification or orphan registration
+// cannot use the entire deadline before the first metadata attempt.
+func retryPublishJobFinalization(ctx context.Context, finalize func(context.Context) error) error {
+	recoveryCtx, cancel := icebergwrite.NewRecoveryContext(ctx)
+	defer cancel()
+	var err error
+	for attempt := 0; attempt < 3 && recoveryCtx.Err() == nil; attempt++ {
+		attemptCtx, cancelAttempt := context.WithTimeout(recoveryCtx, icebergwrite.DefaultRecoveryTimeout/3)
+		err = finalize(attemptCtx)
+		cancelAttempt()
+		if err == nil {
+			return nil
+		}
+	}
+	if err == nil {
+		err = context.Cause(recoveryCtx)
+	}
+	return err
+}
+
+func removeRunningPublishJob(ctx context.Context, store publishJobStore, job model.PublishJob) error {
+	return retryPublishJobFinalization(ctx, func(ctx context.Context) error {
+		return store.RemoveRunningPublishJob(ctx, job)
+	})
 }
 
 type OrphanFileRecorder struct {

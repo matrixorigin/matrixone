@@ -47,7 +47,7 @@ type ResidencyPolicyLister interface {
 type AppendRuntimeCoordinatorStore interface {
 	CatalogByNameGetter
 	TableMappingGetter
-	appendPublishJobStore
+	publishJobStore
 	OrphanFileInserter
 }
 
@@ -254,7 +254,7 @@ func (f AppendRuntimeCoordinatorFactory) newCoordinator(ctx context.Context, req
 		Committer:        client,
 		Verifier:         commitVerifier,
 		OrphanRecorder:   OrphanFileRecorder{DAO: f.opts.Store},
-		AuditRecorder:    appendPublishAuditRecorder{store: f.opts.Store},
+		AuditRecorder:    runningPublishAuditRecorder{store: f.opts.Store},
 		CacheInvalidator: f.opts.CacheInvalidator,
 		MetricsReporter:  appendMetricsReporter(f.opts.MetricsReporter, client),
 		Now:              f.opts.Now,
@@ -842,7 +842,7 @@ type AppendRuntimeCoordinator struct {
 	appendReq    api.AppendRequest
 	writer       *icebergwritecore.FanoutParquetDataWriter
 	workflow     icebergwritecore.AppendWorkflow
-	publishStore appendPublishJobStore
+	publishStore publishJobStore
 	publishJob   model.PublishJob
 	publishOpen  bool
 	closed       bool
@@ -906,15 +906,11 @@ func (c *AppendRuntimeCoordinator) Commit(ctx context.Context) error {
 	}
 	files, err := c.writer.Close(ctx)
 	if err != nil {
-		recoveryCtx, cancel := icebergwritecore.NewRecoveryContext(ctx)
-		defer cancel()
-		return api.ToMOErr(ctx, errors.Join(err, c.Abort(recoveryCtx, err)))
+		return api.ToMOErr(ctx, errors.Join(err, c.Abort(ctx, err)))
 	}
 	c.closed = true
 	if len(files) == 0 {
-		recoveryCtx, cancel := icebergwritecore.NewRecoveryContext(ctx)
-		defer cancel()
-		if err := c.removeRunningJob(recoveryCtx); err != nil {
+		if err := c.removeRunningJob(ctx); err != nil {
 			return api.ToMOErr(ctx, err)
 		}
 		c.committed = true
@@ -939,8 +935,10 @@ func (c *AppendRuntimeCoordinator) Abort(ctx context.Context, cause error) error
 	if c == nil || c.writer == nil || c.closed || c.committed {
 		return nil
 	}
-	abortErr := c.writer.Abort(ctx)
-	recordErr := c.workflow.RecordOrphanPaths(ctx, c.appendReq, c.writer.OrphanPaths(), true)
+	recoveryCtx, cancel := icebergwritecore.NewRecoveryContext(ctx)
+	defer cancel()
+	abortErr := c.writer.Abort(recoveryCtx)
+	recordErr := c.workflow.RecordOrphanPaths(recoveryCtx, c.appendReq, c.writer.OrphanPaths(), true)
 	c.closed = true
 	if recordErr == nil {
 		// Any uploaded files are now independently protected by orphan
@@ -954,7 +952,7 @@ func (c *AppendRuntimeCoordinator) removeRunningJob(ctx context.Context) error {
 	if !c.publishOpen {
 		return nil
 	}
-	if err := c.publishStore.RemoveRunningAppendPublishJob(ctx, c.publishJob); err != nil {
+	if err := removeRunningPublishJob(ctx, c.publishStore, c.publishJob); err != nil {
 		return err
 	}
 	c.publishOpen = false

@@ -78,6 +78,23 @@ func (f *zeroAffectedExec) Exec(ctx context.Context, sql string) (uint64, error)
 	return 0, nil
 }
 
+func TestFinishPublishJobRetryChecksTerminalPayload(t *testing.T) {
+	ctx := context.Background()
+	job := model.PublishJob{
+		JobID: "job-1", TargetCatalogID: 7, TargetNamespace: "sales", TargetTable: "orders",
+		SnapshotID: "45", CommitID: "commit-45", RowCount: 2, FileCount: 1, Status: "committed",
+	}
+	exec := &zeroAffectedExec{fakeExec{row: staticRow{values: []any{uint64(1)}}}}
+	dao := NewDAO(exec)
+	require.NoError(t, dao.FinishPublishJob(ctx, job))
+	require.Contains(t, exec.sqls[0], "status = 'running' and version = 1")
+	require.Contains(t, exec.sqls[1], "version = 2 and snapshot_id <=> '45' and commit_id <=> 'commit-45' and row_count = 2 and file_count = 1 and status = 'committed' and error_category <=> null")
+	exec.row = staticRow{values: []any{uint64(0)}}
+	require.ErrorContains(t, dao.FinishPublishJob(ctx, job), "ICEBERG_COMMIT_CONFLICT")
+	require.NoError(t, dao.RemoveRunningPublishJob(ctx, job))
+	require.Contains(t, exec.sqls[len(exec.sqls)-1], "status = 'running' and version = 1")
+}
+
 func TestDAOOptimisticUpdateRejectsVersionConflict(t *testing.T) {
 	exec := &zeroAffectedExec{}
 	err := NewDAO(exec).UpdateOrphanFileCleanupStatus(context.Background(), 7, "job-1", "path-hash", OrphanCleanupStatusDeleted, 3)

@@ -392,24 +392,60 @@ func (d *DAO) InsertPublishJob(ctx context.Context, job model.PublishJob) error 
 	})
 }
 
-func (d *DAO) FinishAppendPublishJob(ctx context.Context, job model.PublishJob) error {
+func (d *DAO) FinishPublishJob(ctx context.Context, job model.PublishJob) error {
+	if d.exec == nil {
+		return moerr.NewInvalidInput(ctx, "iceberg DAO executor is nil")
+	}
 	if err := ValidatePublishJob(ctx, job); err != nil {
 		return err
 	}
-	return d.execOptimistic(ctx, "append publish job completion", fmt.Sprintf(
+	if job.Status != "committed" && job.Status != "failed" && job.Status != "unknown" {
+		return moerr.NewInvalidInput(ctx, "iceberg publish job requires a terminal status")
+	}
+	snapshot := nullOrSQLString(job.SnapshotID)
+	commit := nullOrSQLString(job.CommitID)
+	status := quoteSQLString(job.Status)
+	category := nullOrSQLString(job.ErrorCategory)
+	affected, err := d.exec.Exec(ctx, fmt.Sprintf(
 		"update mo_catalog.%s set snapshot_id = %s, commit_id = %s, row_count = %d, file_count = %d, status = %s, error_category = %s, status_updated_at = utc_timestamp, updated_at = utc_timestamp, version = version + 1 where %s",
-		TablePublishJobs, nullOrSQLString(job.SnapshotID), nullOrSQLString(job.CommitID),
-		job.RowCount, job.FileCount, quoteSQLString(job.Status), nullOrSQLString(job.ErrorCategory),
-		runningAppendPublishJobPredicate(job)))
+		TablePublishJobs, snapshot, commit, job.RowCount, job.FileCount, status, category, runningPublishJobPredicate(job)))
+	if err != nil || affected == 1 {
+		return err
+	}
+	if affected != 0 {
+		return moerr.NewInternalError(ctx, "iceberg publish completion matched multiple jobs")
+	}
+	// A successful commit with a lost response also affects zero rows on
+	// retry. Check the exact terminal payload before accepting that outcome.
+	var count uint64
+	err = d.exec.QueryRow(ctx, fmt.Sprintf(
+		"select count(*) from mo_catalog.%s where %s and version = 2 and snapshot_id <=> %s and commit_id <=> %s and row_count = %d and file_count = %d and status = %s and error_category <=> %s",
+		TablePublishJobs, publishJobIdentityPredicate(job), snapshot, commit, job.RowCount, job.FileCount, status, category)).Scan(&count)
+	if err != nil || count == 1 {
+		return err
+	}
+	return api.ToMOErr(ctx, api.NewError(api.ErrCommitConflict, "Iceberg publish job did not match the expected state", nil))
 }
 
-func (d *DAO) RemoveRunningAppendPublishJob(ctx context.Context, job model.PublishJob) error {
-	return d.execOptimistic(ctx, "append publish job removal", fmt.Sprintf(
-		"delete from mo_catalog.%s where %s", TablePublishJobs, runningAppendPublishJobPredicate(job)))
+func (d *DAO) RemoveRunningPublishJob(ctx context.Context, job model.PublishJob) error {
+	if err := ValidatePublishJob(ctx, job); err != nil {
+		return err
+	}
+	if d.exec == nil {
+		return moerr.NewInvalidInput(ctx, "iceberg DAO executor is nil")
+	}
+	// Deleting zero rows is safe on retry. The predicate never removes a
+	// terminal audit or a job owned by a different catalog.
+	return d.execSQL(ctx, fmt.Sprintf("delete from mo_catalog.%s where %s",
+		TablePublishJobs, runningPublishJobPredicate(job)))
 }
 
-func runningAppendPublishJobPredicate(job model.PublishJob) string {
-	return fmt.Sprintf("account_id = %d and target_catalog_id = %d and job_id = %s and status = 'running' and version = 1",
+func runningPublishJobPredicate(job model.PublishJob) string {
+	return publishJobIdentityPredicate(job) + " and status = 'running' and version = 1"
+}
+
+func publishJobIdentityPredicate(job model.PublishJob) string {
+	return fmt.Sprintf("account_id = %d and target_catalog_id = %d and job_id = %s",
 		job.AccountID, job.TargetCatalogID, quoteSQLString(job.JobID))
 }
 
