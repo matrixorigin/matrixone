@@ -120,6 +120,9 @@ type container struct {
 	// producerActive is the producer's own partitioning time. The analyzer
 	// belongs to the consumer goroutine, so Reset adds it after the join.
 	producerActive time.Duration
+	// lockWait is the time flushPending was blocked on bucket locks, until
+	// takeLockWait accounts for it.
+	lockWait time.Duration
 
 	directBatches chan directHandoff
 	directAck     chan struct{}
@@ -290,6 +293,7 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 	shuffle.ctr.producerRows = 0
 	shuffle.ctr.producerSize = 0
 	shuffle.ctr.producerActive = 0
+	shuffle.ctr.lockWait = 0
 	shuffle.ctr.directBatches = nil
 	shuffle.ctr.directAck = nil
 	shuffle.ctr.consumerDone = nil

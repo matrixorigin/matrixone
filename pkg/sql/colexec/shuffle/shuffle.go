@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -165,6 +166,9 @@ func (shuffle *Shuffle) Call(proc *process.Process) (vm.CallResult, error) {
 
 func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, error) {
 	analyzer := shuffle.OpAnalyzer
+	defer func() {
+		process.StopAnalyzerWaitDuration(analyzer, shuffle.takeLockWait(), resource.WaitOther)
+	}()
 
 	// Put old buf back to pool after cleaning data
 	if shuffle.ctr.buf != nil {
@@ -396,7 +400,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 		if shuffle.ctr.pendingBat != nil {
 			start := time.Now()
 			done, waiter, err := shuffle.flushPending(proc)
-			shuffle.ctr.producerActive += time.Since(start)
+			shuffle.ctr.producerActive += time.Since(start) - shuffle.takeLockWait()
 			if err != nil {
 				shuffle.failLocalProducer(proc, err)
 				return
@@ -444,7 +448,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
 			bat, err = rangeShuffle(shuffle, bat, proc)
 		}
-		shuffle.ctr.producerActive += time.Since(start)
+		shuffle.ctr.producerActive += time.Since(start) - shuffle.takeLockWait()
 		if err != nil {
 			shuffle.failLocalProducer(proc, err)
 			return
@@ -501,6 +505,7 @@ func (shuffle *Shuffle) flushPending(proc *process.Process) (bool, <-chan struct
 		shuffle.ctr.pendingPosition,
 		shuffle.ctr.pendingOffset,
 		shuffle.ctr.pendingWholeBucket,
+		&shuffle.ctr.lockWait,
 		proc,
 	)
 	shuffle.ctr.pendingPosition = nextBucket
@@ -512,6 +517,14 @@ func (shuffle *Shuffle) flushPending(proc *process.Process) (bool, <-chan struct
 		shuffle.ctr.pendingWholeBucket = false
 	}
 	return done, waiter, err
+}
+
+// takeLockWait returns the time flushPending was blocked on other producers
+// since the last call.
+func (shuffle *Shuffle) takeLockWait() time.Duration {
+	wait := shuffle.ctr.lockWait
+	shuffle.ctr.lockWait = 0
+	return wait
 }
 
 func (shuffle *Shuffle) enqueueBySels(bat *batch.Batch, proc *process.Process) error {

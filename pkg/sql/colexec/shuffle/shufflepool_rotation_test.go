@@ -16,6 +16,7 @@ package shuffle
 
 import (
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -133,13 +134,13 @@ func TestShufflePoolWholeResumeKeepsPhysicalBucket(t *testing.T) {
 		got = append(got, vector.MustFixedColNoTypeCheck[int64](output.Vecs[0])...)
 		sp.discardBatch(output, proc.Mp())
 	}
-	position, offset, waiter, done, err := sp.tryWriteMode(input, nil, 1, 2, 0, true, proc)
+	position, offset, waiter, done, err := sp.tryWriteMode(input, nil, 1, 2, 0, true, new(time.Duration), proc)
 	require.NoError(t, err)
 	for !done {
 		require.Equal(t, 2, position)
 		require.NotNil(t, waiter)
 		consume(sp.getFullBatch(2))
-		position, offset, waiter, done, err = sp.tryWriteMode(input, nil, 1, position, offset, true, proc)
+		position, offset, waiter, done, err = sp.tryWriteMode(input, nil, 1, position, offset, true, new(time.Duration), proc)
 		require.NoError(t, err)
 	}
 	for output := sp.getFullBatch(2); output != nil; output = sp.getFullBatch(2) {

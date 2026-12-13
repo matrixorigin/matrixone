@@ -253,7 +253,7 @@ func TestShufflePoolWholeBucketResumesWithoutSelection(t *testing.T) {
 	require.True(t, sp.hold())
 	input := testutil.NewBatch([]types.Type{types.T_int64.ToType()}, false, objectio.BlockMaxRows*4, proc.Mp())
 	defer input.Clean(proc.Mp())
-	bucket, offset, waiter, done, err := sp.tryWriteMode(input, nil, 0, 0, 0, true, proc)
+	bucket, offset, waiter, done, err := sp.tryWriteMode(input, nil, 0, 0, 0, true, new(time.Duration), proc)
 	require.NoError(t, err)
 	require.False(t, done)
 	require.Equal(t, objectio.BlockMaxRows*2, offset)
@@ -268,7 +268,7 @@ func TestShufflePoolWholeBucketResumesWithoutSelection(t *testing.T) {
 		default:
 			t.Fatal("freeing a ready batch did not wake the range writer")
 		}
-		bucket, offset, waiter, done, err = sp.tryWriteMode(input, nil, 0, bucket, offset, true, proc)
+		bucket, offset, waiter, done, err = sp.tryWriteMode(input, nil, 0, bucket, offset, true, new(time.Duration), proc)
 		require.NoError(t, err)
 	}
 	for ready := sp.getAnyFullBatch(); ready != nil; ready = sp.getAnyFullBatch() {

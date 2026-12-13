@@ -19,6 +19,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -899,15 +900,29 @@ func (sp *ShufflePool) tryWrite(
 	startOffset int,
 	proc *process.Process,
 ) (nextPosition int, nextOffset int, wait <-chan struct{}, done bool, err error) {
-	return sp.tryWriteMode(srcBatch, sels, producer, startPosition, startOffset, false, proc)
+	return sp.tryWriteMode(srcBatch, sels, producer, startPosition, startOffset, false, new(time.Duration), proc)
 }
 
+// lockBucket locks a bucket for a write and adds the time it was blocked to
+// lockWait. Producers copy rows under this lock, so they can wait on each
+// other. An uncontended lock costs no clock read.
+func (sp *ShufflePool) lockBucket(bucket int, lockWait *time.Duration) {
+	if sp.batchLocks[bucket].TryLock() {
+		return
+	}
+	start := time.Now()
+	sp.batchLocks[bucket].Lock()
+	*lockWait += time.Since(start)
+}
+
+// tryWriteMode adds the time it was blocked on bucket locks to lockWait.
 func (sp *ShufflePool) tryWriteMode(
 	srcBatch *batch.Batch,
 	sels [][]int64,
 	producer int32,
 	startPosition, startOffset int,
 	wholeBucket bool,
+	lockWait *time.Duration,
 	proc *process.Process,
 ) (nextPosition int, nextOffset int, wait <-chan struct{}, done bool, err error) {
 	if producer < 0 || len(sp.batchSets) == 0 {
@@ -967,7 +982,7 @@ func (sp *ShufflePool) tryWriteMode(
 				// between steps. Producer-local lanes use a smaller maximum at
 				// high DOP.
 				end := min(offset+maxRows, count)
-				sp.batchLocks[bucket].Lock()
+				sp.lockBucket(bucket, lockWait)
 				if sp.closed[bucket] {
 					sp.batchLocks[bucket].Unlock()
 					break

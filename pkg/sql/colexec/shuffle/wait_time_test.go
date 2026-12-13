@@ -50,14 +50,18 @@ func (c *slowChild) Call(proc *process.Process) (vm.CallResult, error) {
 	return c.MockOperator.Call(proc)
 }
 
-// slowKey is a key expression that takes delay to evaluate column 0.
+// slowKey is a key expression that takes delay to evaluate column 0. It
+// reports lockWait of that as time blocked on a bucket lock: a goroutine
+// blocked on a mutex would stop the fake clock.
 type slowKey struct {
 	colexec.ExpressionExecutor
-	delay time.Duration
+	shuffle         *Shuffle
+	delay, lockWait time.Duration
 }
 
 func (e *slowKey) Eval(_ *process.Process, bats []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	time.Sleep(e.delay)
+	e.shuffle.ctr.lockWait += e.lockWait
 	return bats[0].Vecs[0], nil
 }
 
@@ -125,7 +129,7 @@ func drainRows(t *testing.T, arg *Shuffle, proc *process.Process) (rows int) {
 // A local shuffle's consumer is idle while its producer runs the child, and
 // the producer's partitioning is the shuffle's only work.
 func TestLocalShuffleSeparatesWaitFromWork(t *testing.T) {
-	const childDelay, keyDelay = time.Second, 3 * time.Second
+	const childDelay, keyDelay, lockWait = time.Second, 5 * time.Second, 2 * time.Second
 
 	for _, tc := range []struct {
 		name   string
@@ -145,7 +149,7 @@ func TestLocalShuffleSeparatesWaitFromWork(t *testing.T) {
 				}
 				pool := NewShufflePool(2, 1, false)
 				arg := newHashShuffle(2, 0, pool, child)
-				arg.ctr.exprExec = &slowKey{delay: keyDelay}
+				arg.ctr.exprExec = &slowKey{shuffle: arg, delay: keyDelay, lockWait: lockWait}
 				require.NoError(t, vm.Prepare(arg, proc))
 
 				require.Equal(t, tc.rows, drainRows(t, arg, proc))
@@ -156,7 +160,7 @@ func TestLocalShuffleSeparatesWaitFromWork(t *testing.T) {
 				wait := 2*childDelay + keyDelay
 				require.Equal(t, int64(wait), stats.WaitTimeConsumed)
 				require.Equal(t, int64(wait), stats.ResourceWaitNS[resource.WaitOther])
-				require.Equal(t, int64(keyDelay), stats.TimeConsumed)
+				require.Equal(t, int64(keyDelay-lockWait), stats.TimeConsumed)
 				require.Zero(t, stats.ResourceQuality)
 
 				child.Reset(proc, false, nil)
@@ -235,6 +239,28 @@ func TestSynchronousShuffleSeparatesWaitFromWork(t *testing.T) {
 		})
 	})
 
+	t.Run("bucket lock", func(t *testing.T) {
+		onFakeClock(t, 1, func(t *testing.T, mp *mpool.MPool, procs []*process.Process) {
+			proc := procs[0]
+			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{newKeyBatch(mp, []int64{1, 2})})
+			arg := newHashShuffle(1, 0, NewShufflePool(1, 1, true), child)
+			arg.DrainAllBuckets = true
+			arg.ctr.exprExec = &slowKey{shuffle: arg, delay: 5 * time.Second, lockWait: 2 * time.Second}
+			require.NoError(t, vm.Prepare(arg, proc))
+			require.Equal(t, 2, drainRows(t, arg, proc))
+
+			stats := arg.OpAnalyzer.GetOpStats()
+			require.Equal(t, int64(2*time.Second), stats.WaitTimeConsumed)
+			require.Equal(t, int64(3*time.Second), stats.TimeConsumed)
+
+			arg.Reset(proc, false, nil)
+			child.Reset(proc, false, nil)
+			arg.Free(proc, false, nil)
+			child.Free(proc, false, nil)
+			arg.Release()
+		})
+	})
+
 	t.Run("room in the pool", func(t *testing.T) {
 		onFakeClock(t, 1, func(t *testing.T, _ *mpool.MPool, procs []*process.Process) {
 			arg := newHashShuffle(1, 0, NewShufflePool(1, 1, true), colexec.NewMockOperator())
@@ -251,4 +277,26 @@ func TestSynchronousShuffleSeparatesWaitFromWork(t *testing.T) {
 			require.Zero(t, stats.TimeConsumed)
 		})
 	})
+}
+
+// Only a contended bucket lock is measured. A blocked mutex cannot be observed
+// from outside, so the holder keeps it longer until the writer ran into it.
+func TestLockBucketMeasuresContention(t *testing.T) {
+	pool := NewShufflePool(1, 1, true)
+	var wait time.Duration
+	pool.lockBucket(0, &wait)
+	require.Zero(t, wait)
+
+	for hold := time.Millisecond; wait == 0 && hold < 5*time.Second; hold *= 2 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pool.lockBucket(0, &wait)
+		}()
+		time.Sleep(hold)
+		pool.batchLocks[0].Unlock()
+		<-done
+	}
+	pool.batchLocks[0].Unlock()
+	require.Positive(t, wait)
 }
