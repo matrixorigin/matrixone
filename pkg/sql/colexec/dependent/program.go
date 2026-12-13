@@ -1328,9 +1328,8 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 				count++
 			}
 			for c.boundPC < count {
-				value, err := c.boundFrame.Value(c.boundPC)
-				if err != nil {
-					task, err := c.boundFrame.Task(c.boundPC)
+				value, task, err := c.boundFrame.ValueOrTask(c.boundPC)
+				if err != nil || task != nil {
 					return vm.ContinuationStep{Child: task}, err
 				}
 				if value.Length() != 1 || value.IsNull(0) || value.GetType().Oid != types.T_uint64 {
@@ -1486,9 +1485,8 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 			continue
 		}
 		if c.expr < nexprs {
-			value, err := c.frame.Value(c.expr)
-			if err != nil {
-				child, err := c.frame.Task(c.expr)
+			value, child, err := c.frame.ValueOrTask(c.expr)
+			if err != nil || child != nil {
 				return vm.ContinuationStep{Child: child}, err
 			}
 			if c.expr < nfilters && (value.IsNull(0) || !vector.GetFixedAtNoTypeCheck[bool](value, 0)) {

@@ -498,19 +498,20 @@ func TestRemapHavingClause(t *testing.T) {
 	b := &QueryBuilder{
 		compCtx: &MockCompilerContext{ctx: context.Background()},
 		nameByColRef: map[[2]int32]string{
-			{1, 0}: "group_key",
+			{1, 1}: "group_key",
 			{2, 2}: "kept_aggregate",
 		},
 	}
 
-	t.Run("remaps compacted aggregate inside list", func(t *testing.T) {
+	t.Run("remaps compacted groups and aggregates inside list", func(t *testing.T) {
 		expr := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
-			GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0),
+			GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 1),
 			GetColExpr(plan.Type{Id: int32(types.T_int64)}, 2, 2),
 		}}}}
 
-		err := b.remapHavingClause(expr, 1, 2, 1, 3, []int32{-1, -1, 0})
+		err := b.remapHavingClause(expr, 1, 2, 1, 3, []int32{-1, 0}, []int32{-1, -1, 0})
 		require.NoError(t, err)
+		require.Equal(t, "group_key", expr.GetList().List[0].GetCol().Name)
 		require.Equal(t, int32(-1), expr.GetList().List[0].GetCol().RelPos)
 		require.Equal(t, int32(0), expr.GetList().List[0].GetCol().ColPos)
 		require.Equal(t, int32(-2), expr.GetList().List[1].GetCol().RelPos)
@@ -539,14 +540,14 @@ func TestRemapHavingClause(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := b.remapHavingClause(tc.expr, 1, 2, 1, 3, []int32{-1, -1, 0})
+			err := b.remapHavingClause(tc.expr, 1, 2, 1, 3, nil, []int32{-1, -1, 0})
 			require.Error(t, err)
 		})
 	}
 
 	t.Run("rejects inconsistent aggregate position map", func(t *testing.T) {
 		expr := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 2, 2)
-		err := b.remapHavingClause(expr, 1, 2, 1, 3, []int32{0})
+		err := b.remapHavingClause(expr, 1, 2, 1, 3, nil, []int32{0})
 		require.Error(t, err)
 	})
 }

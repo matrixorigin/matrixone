@@ -4061,8 +4061,11 @@ func CachedPlanStatsChanged(p *plan.Plan, ctx CompilerContext) (bool, error) {
 		return false, nil
 	}
 	strict := cachedPlanRequiresExactStats(qry)
-	checkedHints := false
+	checkedHints, skipTableStats := false, false
 	for _, node := range qry.Nodes {
+		if node.NodeType == plan.Node_INDEX_SEARCH_SCAN && ivfCacheHintChanged(ctx, node.IndexSearchScan) {
+			return true, nil
+		}
 		if node.NodeType != plan.Node_TABLE_SCAN || node.Stats == nil || node.TableDef == nil ||
 			InternalTable(node.TableDef) {
 			continue
@@ -4070,10 +4073,12 @@ func CachedPlanStatsChanged(p *plan.Plan, ctx CompilerContext) (bool, error) {
 		if !checkedHints {
 			builder := &QueryBuilder{qry: qry, compCtx: ctx}
 			builder.parseOptimizeHints()
-			if builder.optimizerHints != nil && builder.optimizerHints.execType != 0 {
-				return false, nil
-			}
+			// execType overrides scan costs, not the IVF cache hint on a later node.
+			skipTableStats = builder.optimizerHints != nil && builder.optimizerHints.execType != 0
 			checkedHints = true
+		}
+		if skipTableStats {
+			continue
 		}
 		stats, err := statsForTableDef(ctx, node.ObjRef, node.TableDef, node.ScanSnapshot)
 		if err != nil {
