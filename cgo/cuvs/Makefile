@@ -61,7 +61,7 @@ LDFLAGS := -O3 -std=c++17 -Xcompiler "-Wall -Wextra -fPIC -fopenmp"
 # objects on the next make. Overbuilds vs. true compiler-tracked deps (.d
 # files), but doesn't need a prior compile to populate dep info and never
 # misses a header — touch a .hpp and the next `make` rebuilds.
-HEADERS := $(wildcard *.h *.hpp) ../membership.h ../../thirdparties/install/include/pbitmap.h
+HEADERS := $(wildcard *.h *.hpp ../../thirdparties/install/include/pbitmap.h) ../membership.h
 
 # Source files
 C_SRCS := brute_force_c.cpp ivf_flat_c.cpp ivf_pq_c.cpp cagra_c.cpp kmeans_c.cpp adhoc_c.cpp distance_c.cpp blockscaled_matmul_c.cpp
