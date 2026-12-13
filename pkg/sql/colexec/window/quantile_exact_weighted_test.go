@@ -78,7 +78,7 @@ func makeWeightedPartition(
 // TestWindowQuantileExactWeightedFullPartitionBroadcasts drives the window
 // operator end to end over two partitions and asserts the exact weighted
 // percentile each partition broadcasts: the full-partition fast path admits
-// the aggregate through the orderedSetWindowAggregate name gate.
+// the aggregate through its WindowAllPartitions window mode.
 func TestWindowQuantileExactWeightedFullPartitionBroadcasts(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer func() {

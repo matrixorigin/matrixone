@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -105,7 +106,7 @@ func TestPreparedGroupConcatMetadataOutputSelection(t *testing.T) {
 			q := &plan.Query{Steps: []int32{0, 1}, HasReturning: tc.returning, ReturningStep: tc.returningStep,
 				Nodes: []*plan.Node{
 					{ProjectList: []*plan.Expr{{}}},
-					{ProjectList: []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: "group_concat"}}}}}},
+					{ProjectList: []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: "group_concat", Obj: function.EncodeOverloadID(function.GROUP_CONCAT, 0)}}}}}},
 				}}
 			if tc.correlated {
 				q.Correlation = &plan.CorrelationSpec{MainOutputStep: tc.main}

@@ -419,6 +419,26 @@ func RegisterAggregate(fid int32, f AggregateFactory)
   Combine.
 - **`SetExtraInformation` is deleted.**
 
+Phase 2 implements this as follows:
+
+- `plan.Function.agg_config` is an `AggregateConfig` message with a oneof:
+  group_concat (separator, ORDER BY keys), percentile (fraction, direction,
+  whether written WITHIN GROUP), quantile level, vector_matmul (topk, queries,
+  options) and ewm (decay and policies). `AggregateConfigType` is gone.
+- The config holds expressions, not values. A fraction or a decay can be a
+  prepared parameter, a variable or a real-time expression, and
+  `group_concat_max_len` and the GPU mode are session state. Compile evaluates the
+  config once per execution and encodes the bytes the pipeline ships; the
+  executor's `Configure([]byte)` decodes them. Plan walkers that reach
+  parameters (`VisitExprTree`, the parameter rules) and expression identity
+  (structural hash and equality) include the config.
+- The binder resolves a call with all its arguments, then moves the config out
+  (`SplitAggregateConfig`). From then on `Args` are the data arguments. Planner
+  rewrites rebind a function from its name and `Args`, so the catalog resolves
+  each configured aggregate from its data arguments too, to the same overload and
+  return type.
+- Statistics seeding is `SeedStatistics(value)` on the executor.
+
 ### 3.3 Properties instead of name rules
 
 Each planner and compile rule in D6 that asks "is this aggregate X" either becomes a
@@ -433,10 +453,36 @@ question about a property or keeps an explicit fid check:
 | `FullPartitionWindowAggregate` whitelist, window dispatch by name | `Props.WindowMode` |
 | `PlanGroupAggregates` AVG→SUM+COUNT sharing | AVG's definition declares that its state is SUM's state plus COUNT's state. The planner shares identical state columns between aggregates in one node, and `avgFinalFor` goes away |
 
+Phase 2 keeps these properties in a table keyed by aggregate id
+(`aggexec.TraitsOf`), not in an `AggregateDef`: the definition arrives with the
+Object/SavedArgs port in phase 3, and the table moves into it then.
+
+AVG state sharing is done in phase 2 without waiting for that. AVG's definition
+keeps SUM's state, in SUM's type for every argument type, plus a count, so AVG and
+SUM overflow alike. Before, AVG chose its own accumulator: int64 for INT where SUM
+uses Decimal128, Decimal128 for DECIMAL(17..28) where SUM uses Decimal256, and
+Decimal256 for an integer with a constant expression's precision. `finishAvg` is
+AVG's one finalization, and `avgFinalFor` is gone. Since the states are the same,
+a group operator may finish an AVG without DISTINCT from a SUM and a COUNT
+(`PlanGroupAggregates`), and does so where that is faster: when SUM over the
+argument has a count-free executor (`groupSum64`, `groupSum128`), or when the query
+already has that SUM. Otherwise the AVG executor, which fills the sum and the
+count in one pass, is faster; it fills a decimal sum in an int64 until the sum
+overflows, as SUM's executor does. BenchmarkAvgQuery compares both for each
+argument type. AVG over DECIMAL(17..28) now pays for SUM's Decimal256 state.
+
 Rewrites that are semantically about one builtin stay. Examples are COUNT(*)
 witness, MIN/MAX via statistics and `left_join_count`. They switch on **fid**, not
 on ObjName, so a UDA can never be mistaken for them. CREATE AGGREGATE also refuses
 builtin function names (section 5.2).
+
+Phase 2 implements this with `plan.BuiltinFunctionID` and `plan.IsBuiltinFunction`.
+They read the id from `Func.Obj` and refuse a routine call. Rules that look at an
+unbound call, such as the rollup cost estimates, resolve the name once with
+`function.GetAggregateFunctionIdByName` and switch on the id, so aliases (`std`,
+`variance`) share one answer. Name checks that remain are the binder's, before a call
+is resolved, and the switches over scalar and aggregate names together that decide
+result types.
 
 ## 4. Multi-value returns in CREATE FUNCTION
 

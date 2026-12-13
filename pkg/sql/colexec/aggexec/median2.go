@@ -1281,9 +1281,16 @@ func (exec *medianColumnExecSelf[T, R]) mergeCompatible(
 		exec.retType.Eq(other.retType)
 }
 
-func (exec *medianColumnExecSelf[T, R]) SetExtraInformation(partialResult any, groupIndex int) error {
+// Configure rejects a configuration: MEDIAN takes none.
+func (exec *medianColumnExecSelf[T, R]) Configure(config []byte) error {
+	if len(config) != 0 {
+		return moerr.NewInternalErrorNoCtxf("aggregate %d takes no configuration", exec.aggID)
+	}
 	return nil
 }
+
+// SeedStatistics ignores a statistics partial result.
+func (exec *medianColumnExecSelf[T, R]) SeedStatistics(any) error { return nil }
 
 func (exec *medianColumnExecSelf[T, R]) SetAllocationAccount(
 	allocation *AllocationAccount,
