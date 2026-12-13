@@ -17,6 +17,8 @@ package embed
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +34,26 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
+
+func TestIcebergSQLEngineEmbeddedTypedRefsAndAppendDrop(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		rootDB := openIcebergRootTestDB(t, c)
+		defer rootDB.Close()
+		fixture := newEmbeddedIcebergFixture(t, c)
+		defer fixture.Close()
+		var userID, roleID uint32
+		require.NoError(t, rootDB.QueryRow("select current_user_id(), current_role_id()").Scan(&userID, &roleID))
+		fixture.userID, fixture.roleID = uint64(userID), uint64(roleID)
+		mustExec(t, rootDB, "create database "+fixture.databaseName)
+		mustExec(t, rootDB, fmt.Sprintf(
+			"create iceberg catalog %s with ('uri'='%s','warehouse'='s3://warehouse/embed')",
+			fixture.catalogName, fixture.catalogURI))
+		require.NoError(t, rootDB.QueryRow("select catalog_id from mo_catalog.mo_iceberg_catalogs where name = ?", fixture.catalogName).Scan(&fixture.catalogID))
+		installEmbeddedIcebergAccessRows(t, c, fixture, true, true)
+		db := newEmbeddedSQLSession(t, c, "sys", 0, userID, roleID)
+		runIcebergSQLEngineEmbeddedTypedRefs(t, c, db, fixture)
+	})
+}
 
 // #30522 and #30523: keep SQL compilation, runtime ref routing, native metadata
 // planning, Parquet reads and append coordination real. Only catalog storage and
@@ -73,6 +95,10 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	}
 	var mu sync.Mutex
 	commits := 0
+	commitReady := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	unblockCommit := sync.OnceFunc(func() { close(releaseCommit) })
+	defer unblockCommit()
 	client := &catalog.MockClient{
 		GetConfigFunc: func(context.Context, api.GetConfigRequest) (*api.ConfigResponse, error) {
 			return &api.ConfigResponse{Prefix: "main|s3://warehouse", Overrides: map[string]string{"nessie.is-nessie-catalog": "true"}}, nil
@@ -87,9 +113,17 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 			payload = bytes.Replace(payload, []byte(`"Refs":`), []byte(`"refs":`), 1)
 			return &api.LoadTableResponse{MetadataLocation: base + "metadata.json", MetadataJSON: payload, Capabilities: api.CatalogCapabilities{Commit: true}}, nil
 		},
-		CommitTableFunc: func(_ context.Context, req api.CommitRequest) (*api.CommitResult, error) {
+		CommitTableFunc: func(ctx context.Context, req api.CommitRequest) (*api.CommitResult, error) {
 			mu.Lock()
 			defer mu.Unlock()
+			if commits == 1 {
+				close(commitReady)
+				select {
+				case <-releaseCommit:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
 			for _, update := range req.Updates {
 				if update.Type == "add-snapshot" {
 					meta.Snapshots = append(meta.Snapshots, *update.Snapshot)
@@ -131,13 +165,13 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	appendFactory := sqliceberg.NewAppendRuntimeCoordinatorFactoryFromInternalSQLExecutor(
 		cn0.(*operator).reset.svc.(cnservice.Service).GetSQLExecutor(), sqliceberg.AppendRuntimeCoordinatorFactoryOptions{
 			CatalogFactory: factory, Config: cfg, ObjectIOProvider: provider, ScopeForLocation: scope,
-			SnapshotID: func(time.Time, *api.TableMetadata) int64 { return 303 },
+			SnapshotID: func(_ time.Time, meta *api.TableMetadata) int64 { return *meta.CurrentSnapshotID + 1 },
 		})
 	installEmbeddedIcebergWriteCoordinator(t, c, &appendFactory)
 	main := createEmbeddedIcebergTableWithRefModes(t, db, fixture, "ref_main", "typed_refs", "main", model.ReadModeAppendOnly, model.WriteModeAppendOnly)
 	branch := createEmbeddedIcebergTableWithRefModes(t, db, fixture, "ref_branch", "typed_refs", "branch:main", model.ReadModeAppendOnly, model.WriteModeAppendOnly)
 	pin := createEmbeddedIcebergTableWithRefModes(t, db, fixture, "ref_pin", "typed_refs", "snapshot:101", model.ReadModeAppendOnly, model.WriteModeAppendOnly)
-	frontendDB := openIcebergTenantFrontendDB(t, c, db.accountName)
+	frontendDB := openIcebergRootTestDB(t, c)
 	t.Cleanup(func() { require.NoError(t, frontendDB.Close()) })
 	frontendDB.SetMaxOpenConns(1)
 	// The real frontend supplies the statement identity required by the append
@@ -194,4 +228,55 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	require.Equal(t, 1, commitCount, "the rejected write must not commit")
 	require.Equal(t, int64(150), sum(branch))
 	require.Equal(t, int64(30), sum(pin))
+
+	observer := openIcebergRootTestDB(t, c)
+	defer observer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	appendDone := make(chan error, 1)
+	go func() {
+		_, err := frontendDB.ExecContext(ctx, "insert into "+branch+" values (6,60,3,60)")
+		appendDone <- err
+	}()
+	defer func() {
+		unblockCommit()
+		select {
+		case <-appendDone:
+		case <-ctx.Done():
+		}
+	}()
+	select {
+	case <-commitReady:
+	case <-ctx.Done():
+		t.Fatal("append did not reach the catalog commit")
+	}
+
+	// Isolate publish jobs from the other DROP dependencies while INSERT is
+	// paused. Remove only fixture metadata, bypassing table-DDL locks.
+	execEmbeddedIcebergSystemSQL(t, c, fixture, fmt.Sprintf(
+		"delete from mo_catalog.mo_iceberg_tables where account_id = %d and catalog_id = %d", fixture.accountID, fixture.catalogID))
+	installEmbeddedIcebergAccessRows(t, c, fixture, false, false)
+	drop := "drop iceberg catalog " + fixture.catalogName
+	_, err = observer.ExecContext(ctx, drop)
+	require.ErrorContains(t, err, "still has dependent metadata: publish jobs")
+
+	var count int
+	jobs := fmt.Sprintf(" from mo_catalog.mo_iceberg_publish_jobs where account_id = %d and target_catalog_id = %d", fixture.accountID, fixture.catalogID)
+	require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'running'").Scan(&count))
+	require.Equal(t, 1, count)
+
+	unblockCommit()
+	select {
+	case err := <-appendDone:
+		close(appendDone)
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("append did not finish after release")
+	}
+	_, err = observer.ExecContext(ctx, drop)
+	require.NoError(t, err)
+	err = observer.QueryRowContext(ctx, fmt.Sprintf("select catalog_id from mo_catalog.mo_iceberg_catalogs where account_id = %d and catalog_id = %d", fixture.accountID, fixture.catalogID)).Scan(&count)
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'committed' and row_count = 1 and snapshot_id is not null and commit_id is not null").Scan(&count))
+	require.Equal(t, 2, count)
 }

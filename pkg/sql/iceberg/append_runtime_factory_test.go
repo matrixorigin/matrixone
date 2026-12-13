@@ -17,6 +17,7 @@ package iceberg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -264,6 +265,23 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 			require.Equal(t, expectedLimit, inner.memoryBudget.limit)
 		})
 	}
+	t.Run("publish_admission_failure_prevents_upload", func(t *testing.T) {
+		admissionErr := errors.New("catalog disappeared before append admission")
+		store.insertPublishErr = admissionErr
+		t.Cleanup(func() { store.insertPublishErr = nil })
+		f := NewAppendRuntimeCoordinatorFactory(factory.opts)
+		f.opts.TargetFileSizeBytes = 1
+		coord, err := f.NewCoordinator(ctx, request)
+		require.NoError(t, err)
+		require.NoError(t, coord.Begin(ctx, request))
+		bat, mp := appendGoldKPIBatch(t)
+		defer bat.Clean(mp)
+		require.ErrorContains(t, coord.Append(ctx, bat), admissionErr.Error())
+		require.NoError(t, coord.Abort(ctx, admissionErr))
+		require.Empty(t, store.runningPublishJobs)
+		require.Empty(t, store.orphanFiles)
+		require.Empty(t, commitReq.Updates)
+	})
 	t.Run("append_budget_failure_then_new_statement", func(t *testing.T) {
 		f := NewAppendRuntimeCoordinatorFactory(factory.opts)
 		f.opts.Config.Write.DMLMaxMemory = weight
@@ -393,6 +411,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 				t.Fatal("the first upload did not complete before the second upload")
 			}
 			uncertainPath = "s3://" + uncertain
+			require.Equal(t, "running", store.runningPublishJobs[req.StatementID].Status)
 			publishedMin = int64(2048+3*(8<<10)+1024) +
 				4*int64(len(firstPath)+len(api.RedactPath(firstPath))+len(api.PathHash(firstPath))+len("region")+len("p0"))
 			// The upload blocks inside closeActive. Inspect the other
@@ -432,6 +451,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		require.NoError(t, coord.Abort(context.Background(), context.Canceled))
 		require.True(t, inner.closed)
 		require.Empty(t, f.shared.entries)
+		require.NotContains(t, store.runningPublishJobs, req.StatementID)
 		require.Len(t, store.orphanFiles, 2)
 		require.ElementsMatch(t, []string{firstPath, uncertainPath}, []string{store.orphanFiles[0].FilePath, store.orphanFiles[1].FilePath})
 		used := inner.memoryBudget.usedBytes()
@@ -1041,11 +1061,13 @@ func appendRuntimeMemoryPath(location string) string {
 }
 
 type fakeAppendRuntimeStore struct {
-	catalog           model.Catalog
-	mapping           model.TableMapping
-	principalMaps     []model.PrincipalMap
-	residencyPolicies []model.ResidencyPolicy
-	orphanFiles       []model.OrphanFile
+	catalog            model.Catalog
+	mapping            model.TableMapping
+	principalMaps      []model.PrincipalMap
+	residencyPolicies  []model.ResidencyPolicy
+	orphanFiles        []model.OrphanFile
+	insertPublishErr   error
+	runningPublishJobs map[string]model.PublishJob
 }
 
 func (s *fakeAppendRuntimeStore) GetCatalogByName(ctx context.Context, accountID uint32, name string) (model.Catalog, error) {
@@ -1098,7 +1120,24 @@ func (s *fakeAppendRuntimeStore) ListResidencyPolicies(ctx context.Context, acco
 	}}, nil
 }
 
-func (s *fakeAppendRuntimeStore) InsertPublishJob(ctx context.Context, job model.PublishJob) error {
+func (s *fakeAppendRuntimeStore) InsertPublishJob(_ context.Context, job model.PublishJob) error {
+	if s.insertPublishErr != nil {
+		return s.insertPublishErr
+	}
+	if s.runningPublishJobs == nil {
+		s.runningPublishJobs = make(map[string]model.PublishJob)
+	}
+	s.runningPublishJobs[job.JobID] = job
+	return nil
+}
+
+func (s *fakeAppendRuntimeStore) FinishAppendPublishJob(_ context.Context, job model.PublishJob) error {
+	delete(s.runningPublishJobs, job.JobID)
+	return nil
+}
+
+func (s *fakeAppendRuntimeStore) RemoveRunningAppendPublishJob(_ context.Context, job model.PublishJob) error {
+	delete(s.runningPublishJobs, job.JobID)
 	return nil
 }
 

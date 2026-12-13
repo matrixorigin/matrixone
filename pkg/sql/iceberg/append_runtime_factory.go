@@ -47,7 +47,8 @@ type ResidencyPolicyLister interface {
 type AppendRuntimeCoordinatorStore interface {
 	CatalogByNameGetter
 	TableMappingGetter
-	DMLCommitWorkflowStore
+	appendPublishJobStore
+	OrphanFileInserter
 }
 
 type AppendRuntimeSnapshotIDFunc func(time.Time, *api.TableMetadata) int64
@@ -253,7 +254,7 @@ func (f AppendRuntimeCoordinatorFactory) newCoordinator(ctx context.Context, req
 		Committer:        client,
 		Verifier:         commitVerifier,
 		OrphanRecorder:   OrphanFileRecorder{DAO: f.opts.Store},
-		AuditRecorder:    PublishAuditRecorder{DAO: f.opts.Store},
+		AuditRecorder:    appendPublishAuditRecorder{store: f.opts.Store},
 		CacheInvalidator: f.opts.CacheInvalidator,
 		MetricsReporter:  appendMetricsReporter(f.opts.MetricsReporter, client),
 		Now:              f.opts.Now,
@@ -299,6 +300,17 @@ func (f AppendRuntimeCoordinatorFactory) newCoordinator(ctx context.Context, req
 		appendReq:    appendReq,
 		writer:       writer,
 		workflow:     workflow,
+		publishStore: f.opts.Store,
+		publishJob: model.PublishJob{
+			AccountID:       appendReq.Catalog.AccountID,
+			JobID:           api.FirstNonEmptyTrimmed(appendReq.PublishAuditHint.JobID, appendReq.StatementID, appendReq.IdempotencyKey),
+			TargetCatalogID: appendReq.Catalog.CatalogID,
+			TargetNamespace: strings.Join(appendReq.Namespace, "."),
+			TargetTable:     appendReq.Table,
+			SourceBatch:     api.FirstNonEmptyTrimmed(appendReq.PublishAuditHint.SourceBatch, appendReq.SourceBatch),
+			Status:          "running",
+			Version:         1,
+		},
 		closed:       false,
 		committed:    false,
 		memoryBudget: appendWriteBudget,
@@ -830,6 +842,9 @@ type AppendRuntimeCoordinator struct {
 	appendReq    api.AppendRequest
 	writer       *icebergwritecore.FanoutParquetDataWriter
 	workflow     icebergwritecore.AppendWorkflow
+	publishStore appendPublishJobStore
+	publishJob   model.PublishJob
+	publishOpen  bool
 	closed       bool
 	committed    bool
 	memoryBudget *dmlMemoryBudget
@@ -851,6 +866,14 @@ func (c *AppendRuntimeCoordinator) Append(ctx context.Context, bat *batch.Batch)
 	visible, err := appendRuntimeVisibleBatch(c.req.Attrs, bat)
 	if err != nil {
 		return api.ToMOErr(ctx, err)
+	}
+	if visible != nil && visible.RowCount() > 0 && !c.publishOpen {
+		// InsertPublishJob shares DROP's catalog row lock. If DROP won
+		// admission, the insert fails before any external write can occur.
+		if err := c.publishStore.InsertPublishJob(ctx, c.publishJob); err != nil {
+			return api.ToMOErr(ctx, err)
+		}
+		c.publishOpen = true
 	}
 	return api.ToMOErr(ctx, c.writer.WriteBatch(ctx, c.req.Attrs, visible))
 }
@@ -883,13 +906,17 @@ func (c *AppendRuntimeCoordinator) Commit(ctx context.Context) error {
 	}
 	files, err := c.writer.Close(ctx)
 	if err != nil {
-		abortErr := c.writer.Abort(ctx)
-		recordErr := c.workflow.RecordOrphanPaths(ctx, c.appendReq, c.writer.OrphanPaths(), true)
-		c.closed = true
-		return api.ToMOErr(ctx, errors.Join(err, abortErr, recordErr))
+		recoveryCtx, cancel := icebergwritecore.NewRecoveryContext(ctx)
+		defer cancel()
+		return api.ToMOErr(ctx, errors.Join(err, c.Abort(recoveryCtx, err)))
 	}
 	c.closed = true
 	if len(files) == 0 {
+		recoveryCtx, cancel := icebergwritecore.NewRecoveryContext(ctx)
+		defer cancel()
+		if err := c.removeRunningJob(recoveryCtx); err != nil {
+			return api.ToMOErr(ctx, err)
+		}
 		c.committed = true
 		return nil
 	}
@@ -915,7 +942,23 @@ func (c *AppendRuntimeCoordinator) Abort(ctx context.Context, cause error) error
 	abortErr := c.writer.Abort(ctx)
 	recordErr := c.workflow.RecordOrphanPaths(ctx, c.appendReq, c.writer.OrphanPaths(), true)
 	c.closed = true
+	if recordErr == nil {
+		// Any uploaded files are now independently protected by orphan
+		// metadata. If recording failed, keep the running row fail-closed.
+		recordErr = c.removeRunningJob(ctx)
+	}
 	return api.ToMOErr(ctx, errors.Join(abortErr, recordErr))
+}
+
+func (c *AppendRuntimeCoordinator) removeRunningJob(ctx context.Context) error {
+	if !c.publishOpen {
+		return nil
+	}
+	if err := c.publishStore.RemoveRunningAppendPublishJob(ctx, c.publishJob); err != nil {
+		return err
+	}
+	c.publishOpen = false
+	return nil
 }
 
 type appendManifestWritingBuilder struct {

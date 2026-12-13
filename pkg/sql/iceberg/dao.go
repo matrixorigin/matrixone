@@ -392,6 +392,27 @@ func (d *DAO) InsertPublishJob(ctx context.Context, job model.PublishJob) error 
 	})
 }
 
+func (d *DAO) FinishAppendPublishJob(ctx context.Context, job model.PublishJob) error {
+	if err := ValidatePublishJob(ctx, job); err != nil {
+		return err
+	}
+	return d.execOptimistic(ctx, "append publish job completion", fmt.Sprintf(
+		"update mo_catalog.%s set snapshot_id = %s, commit_id = %s, row_count = %d, file_count = %d, status = %s, error_category = %s, status_updated_at = utc_timestamp, updated_at = utc_timestamp, version = version + 1 where %s",
+		TablePublishJobs, nullOrSQLString(job.SnapshotID), nullOrSQLString(job.CommitID),
+		job.RowCount, job.FileCount, quoteSQLString(job.Status), nullOrSQLString(job.ErrorCategory),
+		runningAppendPublishJobPredicate(job)))
+}
+
+func (d *DAO) RemoveRunningAppendPublishJob(ctx context.Context, job model.PublishJob) error {
+	return d.execOptimistic(ctx, "append publish job removal", fmt.Sprintf(
+		"delete from mo_catalog.%s where %s", TablePublishJobs, runningAppendPublishJobPredicate(job)))
+}
+
+func runningAppendPublishJobPredicate(job model.PublishJob) string {
+	return fmt.Sprintf("account_id = %d and target_catalog_id = %d and job_id = %s and status = 'running' and version = 1",
+		job.AccountID, job.TargetCatalogID, quoteSQLString(job.JobID))
+}
+
 func (d *DAO) UpdatePublishJobStatus(ctx context.Context, accountID uint32, jobID, status, errorCategory string, expectedVersion uint64) error {
 	if d.exec == nil {
 		return moerr.NewInvalidInput(ctx, "iceberg DAO executor is nil")

@@ -39,7 +39,11 @@ func (r PublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwr
 	if r.DAO == nil {
 		return moerr.NewInvalidInput(ctx, "iceberg publish audit recorder requires a DAO")
 	}
-	return r.DAO.InsertPublishJob(ctx, model.PublishJob{
+	return r.DAO.InsertPublishJob(ctx, publishJobFromAudit(audit))
+}
+
+func publishJobFromAudit(audit icebergwrite.PublishAudit) model.PublishJob {
+	return model.PublishJob{
 		AccountID:       audit.AccountID,
 		JobID:           audit.JobID,
 		SourceDB:        audit.SourceDB,
@@ -58,7 +62,23 @@ func (r PublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwr
 		Status:          audit.Status,
 		ErrorCategory:   audit.ErrorCategory,
 		Version:         1,
-	})
+	}
+}
+
+// The append runtime admits the job before any object write. Terminal audit
+// updates that row in place so there is no unprotected gap before publication.
+type appendPublishJobStore interface {
+	PublishJobInserter
+	FinishAppendPublishJob(context.Context, model.PublishJob) error
+	RemoveRunningAppendPublishJob(context.Context, model.PublishJob) error
+}
+
+type appendPublishAuditRecorder struct {
+	store appendPublishJobStore
+}
+
+func (r appendPublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwrite.PublishAudit) error {
+	return r.store.FinishAppendPublishJob(ctx, publishJobFromAudit(audit))
 }
 
 type OrphanFileRecorder struct {
