@@ -123,7 +123,7 @@ func floatOrderPartition[T types.FixedSizeT](
 	return partitions
 }
 
-func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.Vector, charset uint8) []int64 {
+func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.Vector, equal func([]byte, []byte) bool) []int64 {
 	partitions = partitions[:0]
 	if len(sels) == 0 {
 		return partitions
@@ -138,16 +138,14 @@ func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.
 
 		vs, area := vector.MustVarlenaRawData(vec)
 		nsp := vec.GetNulls()
-		if charset == types.CharsetUTF8 || charset == types.CharsetUTF8MB4Bin {
-			collatedBytesDiffs(sels, diffs, vs, area, nsp, charset)
-		} else if nsp.Any() {
+		if nsp.Any() {
 			for i, sel := range sels {
 				w := vs[sel].GetByteSlice(area)
 				isNull := nulls.Contains(nsp, uint64(sel))
 				if n != isNull {
 					diffs[i] = true
 				} else if !isNull {
-					diffs[i] = diffs[i] || !bytes.Equal(v, w)
+					diffs[i] = diffs[i] || !equal(v, w)
 				}
 				// else: both NULL → equal, preserve diffs[i]
 				n = isNull
@@ -156,7 +154,7 @@ func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.
 		} else {
 			for i, sel := range sels {
 				w := vs[sel].GetByteSlice(area)
-				diffs[i] = diffs[i] || !bytes.Equal(v, w)
+				diffs[i] = diffs[i] || !equal(v, w)
 				v = w
 			}
 		}
@@ -169,33 +167,6 @@ func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.
 	}
 
 	return partitions
-}
-
-func collatedBytesDiffs(sels []int64, diffs []bool, values []types.Varlena, area []byte, nsp *nulls.Nulls, charset uint8) {
-	equal := generalCIBytesEqual
-	if charset == types.CharsetUTF8MB4Bin {
-		equal = utf8BinBytesEqual
-	}
-	var previous []byte
-	var previousNull bool
-	if nsp.Any() {
-		for i, sel := range sels {
-			current := values[sel].GetByteSlice(area)
-			isNull := nulls.Contains(nsp, uint64(sel))
-			if previousNull != isNull {
-				diffs[i] = true
-			} else if !isNull {
-				diffs[i] = diffs[i] || !equal(previous, current)
-			}
-			previous, previousNull = current, isNull
-		}
-		return
-	}
-	for i, sel := range sels {
-		current := values[sel].GetByteSlice(area)
-		diffs[i] = diffs[i] || !equal(previous, current)
-		previous = current
-	}
 }
 
 // Partitions will return the rowSels; vs[rowSel] != vs[last_rowSel].
@@ -258,14 +229,16 @@ func Partition(sels []int64, diffs []bool, partitions []int64, vec *vector.Vecto
 		types.T_array_float32, types.T_array_float64,
 		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
 		types.T_datalink:
-		var charset uint8
+		equal := bytes.Equal
 		if vec.GetType().Oid.IsMySQLString() {
-			charset = vec.GetType().Charset
+			switch vec.GetType().Charset {
+			case types.CharsetUTF8:
+				equal = generalCIBytesEqual
+			case types.CharsetUTF8MB4Bin:
+				equal = utf8BinBytesEqual
+			}
 		}
-		return bytesPartition(sels, diffs, partitions, vec, charset)
-		//Used by ORDER_BY SQL clause.
-		//Byte partition logic doesn't use byte.Compare or Str.
-		//Hence, we can use bytesPartition here.
+		return bytesPartition(sels, diffs, partitions, vec, equal)
 	default:
 		panic(moerr.NewNotSupportedNoCtx(vec.GetType().Oid.String()))
 	}
@@ -285,15 +258,31 @@ func utf8BinBytesEqual(left, right []byte) bool {
 	return bytes.Equal(left, right)
 }
 
+func arrayOrderEqual[T types.ArrayElement](left, right []byte) bool {
+	return types.CompareArrayElementFromBytes[T](left, right, false) == 0
+}
+
 // PartitionForOrder returns peer-group boundaries for SQL ORDER BY. Generic
 // Partition intentionally retains value-identity semantics for GROUP BY,
-// PARTITION BY, and storage callers; only scalar NaN equality differs here.
+// PARTITION BY, and storage callers. ORDER BY uses numeric equality for array
+// elements, including differently encoded positive and negative zero.
 func PartitionForOrder(sels []int64, diffs []bool, partitions []int64, vec *vector.Vector) []int64 {
 	switch vec.GetType().Oid {
 	case types.T_float32:
 		return floatOrderPartition(sels, diffs, partitions, vec, types.Float32OrderAscCompare)
 	case types.T_float64:
 		return floatOrderPartition(sels, diffs, partitions, vec, types.Float64OrderAscCompare)
+	case types.T_array_float32:
+		return bytesPartition(sels, diffs, partitions, vec, arrayOrderEqual[float32])
+	case types.T_array_float64:
+		return bytesPartition(sels, diffs, partitions, vec, arrayOrderEqual[float64])
+	case types.T_array_bf16:
+		return bytesPartition(sels, diffs, partitions, vec, arrayOrderEqual[types.BF16])
+	case types.T_array_float16:
+		return bytesPartition(sels, diffs, partitions, vec, arrayOrderEqual[types.Float16])
+	case types.T_array_int8, types.T_array_uint8:
+		// Integer elements have a unique encoding for each value.
+		return Partition(sels, diffs, partitions, vec)
 	default:
 		return Partition(sels, diffs, partitions, vec)
 	}

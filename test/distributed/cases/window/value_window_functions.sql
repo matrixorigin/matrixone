@@ -20,6 +20,20 @@ select id, year_col, revenue, LAST_VALUE(revenue) over (order by year_col rows b
 -- Test NTH_VALUE function
 select id, year_col, revenue, NTH_VALUE(revenue, 1) over (order by year_col) as first_revenue from test_value_window where category = 'A';
 
+-- The implicit frame ends at the current peer group.
+select id, last_value(id) over (order by id) as last_id,
+       nth_value(id, 2) over (order by id) as second_id,
+       bit_xor(id) over (order by id) as running_xor
+from test_value_window where category = 'A' order by id;
+
+-- Tied rows have no fixed relative order. Check peer agreement and frame size.
+create table signed_zero_peers (k vecf32(1), v int);
+insert into signed_zero_peers values ('[0]', 10), ('[-0]', 20);
+select count(distinct last_v) as last_values, count(second_v) as second_rows
+from (select last_value(v) over (order by k) as last_v,
+             nth_value(v, 2) over (order by k) as second_v from signed_zero_peers) w;
+drop table signed_zero_peers;
+
 -- Test LAG with partition
 select id, year_col, revenue, category, LAG(revenue) over (partition by category order by year_col) as prev_revenue from test_value_window order by category, year_col;
 
