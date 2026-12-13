@@ -35,6 +35,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -563,7 +564,7 @@ func (output *diffOutputTable) createSQL(ctx context.Context, tblStuff tableStuf
 	for i, name := range projectedNames {
 		colDef := outputColDefs[i]
 		if colDef.Typ.Id == int32(types.T_enum) {
-			source := dataBranchColumnDefByName(targetTableDef, name)
+			source := catalog.FindColumnByName(targetTableDef, name)
 			if source == nil {
 				return "", moerr.NewInternalErrorNoCtxf("DATA BRANCH source column %q is unavailable", name)
 			}
@@ -598,60 +599,16 @@ func (output *diffOutputTable) createSQL(ctx context.Context, tblStuff tableStuf
 	return fmt.Sprintf("create table %s (%s)", output.qualifiedName(), strings.Join(columnDefs, ",")), nil
 }
 
-func dataBranchColumnDefByName(tableDef *plan2.TableDef, name string) *plan2.ColDef {
-	for _, colDef := range tableDef.Cols {
-		if colDef != nil && strings.EqualFold(colDef.Name, name) {
-			return colDef
-		}
-	}
-	return nil
-}
-
-func dataBranchColumnDefByIdentity(tableDef *plan2.TableDef, sourceColDef *plan2.ColDef) *plan2.ColDef {
-	if tableDef == nil || sourceColDef == nil || sourceColDef.ColId == 0 {
-		return nil
-	}
-	for _, colDef := range tableDef.Cols {
-		if colDef != nil &&
-			colDef.ColId == sourceColDef.ColId &&
-			colDef.Seqnum == sourceColDef.Seqnum {
-			return colDef
-		}
-	}
-	return nil
-}
-
-func dataBranchColumnDefByLogicalName(tableDef *plan2.TableDef, sourceColDef *plan2.ColDef) *plan2.ColDef {
-	if tableDef == nil || sourceColDef == nil {
-		return nil
-	}
-	if colDef := dataBranchColumnDefByName(tableDef, sourceColDef.Name); colDef != nil {
-		return colDef
-	}
-	if originName := sourceColDef.GetOriginCaseName(); !strings.EqualFold(originName, sourceColDef.Name) {
-		if colDef := dataBranchColumnDefByName(tableDef, originName); colDef != nil {
-			return colDef
-		}
-	}
-	for _, colDef := range tableDef.Cols {
-		if colDef != nil && !strings.EqualFold(colDef.GetOriginCaseName(), colDef.Name) &&
-			strings.EqualFold(colDef.GetOriginCaseName(), sourceColDef.Name) {
-			return colDef
-		}
-	}
-	return nil
-}
-
 func dataBranchEndpointColumnDef(tableDef *plan2.TableDef, sourceColDef *plan2.ColDef) *plan2.ColDef {
-	if colDef := dataBranchColumnDefByLogicalName(tableDef, sourceColDef); colDef != nil {
+	if colDef := catalog.FindLineageColumnByName(tableDef, sourceColDef); colDef != nil {
 		return colDef
 	}
 	// A rename on an ordinary clone keeps the physical identity even when the
 	// endpoint definition no longer carries OriginName. Later path validation
 	// still rejects DROP/ADD discontinuities before DIFF or MERGE reads data.
-	colDef := dataBranchColumnDefByIdentity(tableDef, sourceColDef)
+	colDef := catalog.FindColumnByIdentity(tableDef, sourceColDef)
 	if colDef == nil ||
-		isDataBranchUserVisibleColumn(colDef) != isDataBranchUserVisibleColumn(sourceColDef) ||
+		catalog.IsUserVisibleColumn(colDef) != catalog.IsUserVisibleColumn(sourceColDef) ||
 		!isDataBranchLogicalTypeEquivalent(colDef.Typ, sourceColDef.Typ) ||
 		colDef.NotNull != sourceColDef.NotNull {
 		return nil
@@ -680,13 +637,13 @@ func dataBranchOutputColumnDefs(
 	outputColDefs := make([]*plan2.ColDef, len(sourceColumnNames))
 	targetOnly := make([]bool, len(sourceColumnNames))
 	for i, sourceColumnName := range sourceColumnNames {
-		sourceColDef := dataBranchColumnDefByName(sourceTableDef, sourceColumnName)
+		sourceColDef := catalog.FindColumnByName(sourceTableDef, sourceColumnName)
 		if sourceColDef == nil {
 			return nil, nil, moerr.NewInternalErrorNoCtxf(
 				"DATA BRANCH source column %q is unavailable", sourceColumnName,
 			)
 		}
-		outputColDefs[i] = dataBranchColumnDefByIdentity(destinationTableDef, sourceColDef)
+		outputColDefs[i] = catalog.FindColumnByIdentity(destinationTableDef, sourceColDef)
 		if outputColDefs[i] == nil {
 			if !sourceTargetOnly[i] {
 				return nil, nil, moerr.NewInternalErrorNoCtxf(

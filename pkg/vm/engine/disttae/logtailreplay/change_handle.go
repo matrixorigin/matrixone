@@ -16,7 +16,9 @@ package logtailreplay
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -294,75 +296,88 @@ func (h *CNObjectHandle) IsEmpty() bool {
 	return len(h.objects) == 0
 }
 func (h *CNObjectHandle) Next(ctx context.Context, bat **batch.Batch, mp *mpool.MPool) (err error) {
-	if h.isEnd() {
-		return moerr.GetOkExpectedEOF()
-	}
-	if len(h.cache) == 0 {
-		err = h.prefetch(ctx)
-		if err != nil {
-			return
-		}
-	}
-	data := h.cache[0]
-	var blk *types.Blockid
-	if len(h.blks) > 0 {
-		blk = &h.blks[0]
-	}
-	ts := h.TSs[0]
-	t0 := time.Now()
-	if h.isTombstone {
-		if err = updateCNTombstoneBatch(
-			data,
-			ts,
-			blk,
-			h.base.changesHandle.retainRowID,
-			h.mp,
-		); err != nil {
-			return err
-		}
-	} else {
-		if err = updateCNDataBatch(
-			data,
-			ts,
-			blk,
-			h.base.changesHandle.retainRowID,
-			h.mp,
-		); err != nil {
-			return err
-		}
-	}
-	h.base.changesHandle.updateDuration += time.Since(t0)
-	t0 = time.Now()
-	if *bat == nil {
-		*bat = batch.NewWithSize(0)
-		(*bat).Attrs = append((*bat).Attrs, data.Attrs...)
-		for _, vec := range data.Vecs {
-			newVec := vector.NewVec(*vec.GetType())
+	for !h.isEnd() {
+		if len(h.cache) == 0 {
+			err = h.prefetch(ctx)
 			if err != nil {
+				return
+			}
+		}
+		if len(h.cache) == 0 {
+			continue
+		}
+		data := h.cache[0]
+		var blk *types.Blockid
+		if len(h.blks) > 0 {
+			blk = &h.blks[0]
+		}
+		ts := h.TSs[0]
+		t0 := time.Now()
+		if h.isTombstone {
+			if err = updateCNTombstoneBatch(
+				data,
+				ts,
+				blk,
+				h.base.changesHandle.retainRowID,
+				h.mp,
+			); err != nil {
 				return err
 			}
-			(*bat).Vecs = append((*bat).Vecs, newVec)
+		} else {
+			if err = updateCNDataBatch(
+				data,
+				ts,
+				blk,
+				h.base.changesHandle.retainRowID,
+				h.mp,
+			); err != nil {
+				return err
+			}
 		}
-	} else if !batchesShareAppendSchema(*bat, data) {
-		return moerr.GetOkExpectedEOB()
+		if h.base.filterCatalogCreationRows(data, h.isTombstone) && data.RowCount() == 0 {
+			h.consumeCachedBatch()
+			data.Clean(h.mp)
+			continue
+		}
+		h.base.changesHandle.updateDuration += time.Since(t0)
+		t0 = time.Now()
+		if *bat == nil {
+			*bat = batch.NewWithSize(0)
+			(*bat).Attrs = append((*bat).Attrs, data.Attrs...)
+			for _, vec := range data.Vecs {
+				newVec := vector.NewVec(*vec.GetType())
+				if err != nil {
+					return err
+				}
+				(*bat).Vecs = append((*bat).Vecs, newVec)
+			}
+		} else if !batchesShareAppendSchema(*bat, data) {
+			return moerr.GetOkExpectedEOB()
+		}
+		h.consumeCachedBatch()
+		srcLen := data.Vecs[0].Length()
+		sels := make([]int64, srcLen)
+		for j := 0; j < srcLen; j++ {
+			sels[j] = int64(j)
+		}
+		for i, vec := range (*bat).Vecs {
+			src := data.Vecs[i]
+			vec.Union(src, sels, mp)
+		}
+		(*bat).SetRowCount((*bat).Vecs[0].Length())
+		h.base.changesHandle.copyDuration += time.Since(t0)
+		return nil
 	}
+	return moerr.GetOkExpectedEOF()
+}
+
+func (h *CNObjectHandle) consumeCachedBatch() {
+	h.cache[0] = nil
 	h.cache = h.cache[1:]
 	if len(h.blks) > 0 {
 		h.blks = h.blks[1:]
 	}
 	h.TSs = h.TSs[1:]
-	srcLen := data.Vecs[0].Length()
-	sels := make([]int64, srcLen)
-	for j := 0; j < srcLen; j++ {
-		sels[j] = int64(j)
-	}
-	for i, vec := range (*bat).Vecs {
-		src := data.Vecs[i]
-		vec.Union(src, sels, mp)
-	}
-	(*bat).SetRowCount((*bat).Vecs[0].Length())
-	h.base.changesHandle.copyDuration += time.Since(t0)
-	return
 }
 
 func (h *CNObjectHandle) QuickNext(ctx context.Context, data **batch.Batch, mp *mpool.MPool) (err error) {
@@ -394,20 +409,25 @@ type AObjectHandle struct {
 	cache              []*batch.Batch
 	blks               []types.Blockid
 	p                  *baseHandle
+	coalesceReads      bool
 
 	// blockPlans caches block-level commit-ts overlap decisions for objects.
 	// It is only populated when checkpoint-range mode enables block pruning.
-	blockPlans map[string]*aobjBlockPlan
+	snapshotReadPolicy engine.SnapshotReadPolicy
+	blockPlans         map[string]*aobjBlockPlan
 }
 
 type aobjBlockPlan struct {
 	initialized      bool
+	err              error
 	evaluable        bool
 	shouldReadByBlks []bool
 	totalBlocks      int
 	evaluableBlocks  int
 	overlapBlocks    int
 	prunedBlocks     int
+	readRanges       []blockReadRange
+	lastReadBlock    int
 	// nonEvaluableReasons counts why a block cannot be pruned by commit-ts
 	// zonemap, for example missing metadata or unsupported tail column type.
 	nonEvaluableReasons map[string]int
@@ -417,18 +437,38 @@ type aobjBlockPlan struct {
 	evaluableSamples []string
 }
 
+type commitTSBlockNotEvaluableError struct {
+	object string
+}
+
+func (e *commitTSBlockNotEvaluableError) Error() string {
+	return fmt.Sprintf("commit-ts block metadata is not evaluable for object %s", e.object)
+}
+
+// IsCommitTSBlockNotEvaluable reports that exact range replay cannot recover
+// row commit timestamps from a compacted TN object. Callers that require net
+// visible-state semantics may rebuild the range from its boundary snapshots.
+func IsCommitTSBlockNotEvaluable(err error) bool {
+	var target *commitTSBlockNotEvaluableError
+	return errors.As(err, &target)
+}
+
 func NewAObjectHandle(ctx context.Context, p *baseHandle, isTombstone bool, start, end types.TS, objects []*objectio.ObjectEntry, fs fileservice.FileService, mp *mpool.MPool) *AObjectHandle {
+	snapshotReadPolicy := engine.SnapshotReadPolicyFromContext(ctx)
 	handle := &AObjectHandle{
-		isTombstone: isTombstone,
-		start:       start,
-		end:         end,
-		objects:     objects,
-		fs:          fs,
-		mp:          mp,
-		p:           p,
-		cache:       make([]*batch.Batch, 0),
-		blks:        make([]types.Blockid, 0),
-		blockPlans:  make(map[string]*aobjBlockPlan),
+		snapshotReadPolicy: snapshotReadPolicy,
+		isTombstone:        isTombstone,
+		start:              start,
+		end:                end,
+		objects:            objects,
+		fs:                 fs,
+		mp:                 mp,
+		p:                  p,
+		cache:              make([]*batch.Batch, 0),
+		blks:               make([]types.Blockid, 0),
+		blockPlans:         make(map[string]*aobjBlockPlan),
+		coalesceReads: engine.PKFilterFromContext(ctx) != nil ||
+			snapshotReadPolicy == engine.SnapshotReadPolicyVisibleState,
 	}
 	return handle
 }
@@ -438,13 +478,29 @@ func NewAObjectHandle(ctx context.Context, p *baseHandle, isTombstone bool, star
 // commit-ts zonemap at block granularity before loading block data.
 func (h *AObjectHandle) nextPrefetchTarget(
 	ctx context.Context,
+	metadata *aobjPlanPrefetch,
 ) (obj *objectio.ObjectEntry, blk uint16, ok bool, err error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, false, err
+		}
 		if h.objectOffsetCursor >= len(h.objects) {
 			return nil, 0, false, nil
 		}
 		obj = h.objects[h.objectOffsetCursor]
+		if obj == nil || obj.BlkCnt() == 0 {
+			h.objectOffsetCursor++
+			h.blkOffsetCursor = 0
+			continue
+		}
 		blk = uint16(h.blkOffsetCursor)
+		changes := h.p.changesHandle
+		if metadata != nil && blk == 0 && changes.enableCommitTSBlockPrune &&
+			changes.pkFilter != nil && changes.pkFilter.PrefetchObjectMeta && h.needsBlockPlan(obj) {
+			if err := h.awaitBlockPlan(ctx, metadata, obj); err != nil {
+				return nil, 0, false, err
+			}
+		}
 		h.blkOffsetCursor++
 		if h.blkOffsetCursor >= int(obj.BlkCnt()) {
 			h.blkOffsetCursor = 0
@@ -460,13 +516,88 @@ func (h *AObjectHandle) nextPrefetchTarget(
 	}
 }
 
+type aobjPlanRead struct {
+	plan *aobjBlockPlan
+	done chan struct{}
+}
+
+// aobjPlanPrefetch belongs to one payload prefetch call. Its workers only
+// write their own plans. The replay cursor publishes completed plans.
+type aobjPlanPrefetch struct {
+	cancel  context.CancelFunc
+	pending map[string]aobjPlanRead
+}
+
+func (h *AObjectHandle) awaitBlockPlan(ctx context.Context, prefetch *aobjPlanPrefetch, obj *objectio.ObjectEntry) error {
+	key := obj.ObjectShortName().ShortString()
+	if _, ok := h.blockPlans[key]; ok {
+		return nil
+	}
+	read, pending := prefetch.pending[key]
+	if !pending {
+		h.finishBlockPlanPrefetch(prefetch)
+		readCtx, cancel := context.WithCancel(ctx)
+		prefetch.cancel = cancel
+		first := h.objectOffsetCursor
+		last := min(first+LoadParallism, len(h.objects))
+		prefetch.pending = make(map[string]aobjPlanRead, last-first)
+		for _, candidate := range h.objects[first:last] {
+			if candidate == nil || candidate.BlkCnt() == 0 || !h.needsBlockPlan(candidate) {
+				continue
+			}
+			candidateKey := candidate.ObjectShortName().ShortString()
+			if _, ok := h.blockPlans[candidateKey]; ok {
+				continue
+			}
+			if _, ok := prefetch.pending[candidateKey]; ok {
+				continue
+			}
+			entry := aobjPlanRead{plan: &aobjBlockPlan{}, done: make(chan struct{})}
+			prefetch.pending[candidateKey] = entry
+			go func() {
+				entry.plan.err = h.buildBlockPlan(readCtx, candidate, entry.plan)
+				close(entry.done)
+			}()
+		}
+		read = prefetch.pending[key]
+	}
+
+	// A later speculative plan may still be loading. Only the current
+	// plan is required to choose and dispatch the next payload.
+	select {
+	case <-read.done:
+		h.blockPlans[key] = read.plan
+		delete(prefetch.pending, key)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *AObjectHandle) finishBlockPlanPrefetch(prefetch *aobjPlanPrefetch) {
+	if prefetch.cancel == nil {
+		return
+	}
+	prefetch.cancel()
+	for key, read := range prefetch.pending {
+		<-read.done
+		// Keep useful read-ahead across payload windows. A speculative
+		// failure may be the cancellation above, so retry it when needed.
+		if read.plan.err == nil {
+			h.blockPlans[key] = read.plan
+		}
+	}
+	*prefetch = aobjPlanPrefetch{}
+}
+
 // shouldReadBlock decides whether one block may contain rows in [start, end].
 //
 // For checkpoint-range recovery of TN-created non-appendable objects, this
-// method uses commit-ts zonemap to skip irrelevant blocks. PK column zonemaps
-// can also prune persisted data and tombstone blocks. If strict commit-ts mode
-// is enabled and its zonemap is unavailable, it returns ErrFileNotFound so the
-// caller can fall back to exact visible-state reconstruction.
+// method uses commit-ts zonemap to skip irrelevant blocks. When strict replay
+// cannot determine commit timestamps, checkpoint consumers retain their
+// history-gap recovery signal. Visible-state consumers can distinguish the
+// missing metadata and reconstruct changes from their boundary snapshots.
+// PK column zonemaps can also prune persisted data and tombstone blocks.
 func (h *AObjectHandle) shouldReadBlock(
 	ctx context.Context,
 	obj *objectio.ObjectEntry,
@@ -475,10 +606,9 @@ func (h *AObjectHandle) shouldReadBlock(
 	if obj == nil {
 		return false, nil
 	}
-	changes := h.p.changesHandle
 	// Appendable objects do not use commit-TS block pruning, but persisted
 	// appendable objects in a checkpoint can still be pruned by their PK column.
-	if !h.pruneByCommitTS(obj) && (changes.pkFilter == nil || len(changes.pkFilter.Segments) == 0) {
+	if !h.needsBlockPlan(obj) {
 		return true, nil
 	}
 	key := obj.ObjectShortName().ShortString()
@@ -488,12 +618,13 @@ func (h *AObjectHandle) shouldReadBlock(
 		h.blockPlans[key] = plan
 	}
 	if !plan.initialized {
-		if err := h.buildBlockPlan(ctx, obj, plan); err != nil {
-			return false, err
-		}
+		plan.err = h.buildBlockPlan(ctx, obj, plan)
+	}
+	if plan.err != nil {
+		return false, plan.err
 	}
 	if !plan.evaluable {
-		if h.pruneByCommitTS(obj) && changes.strictCommitTSBlockPrune {
+		if h.pruneByCommitTS(obj) && h.p.changesHandle.strictCommitTSBlockPrune {
 			logutil.Warn(
 				"ChangesHandle-CommitTSBlockPlan strict fallback",
 				zap.String("object", obj.ObjectShortName().ShortString()),
@@ -509,6 +640,9 @@ func (h *AObjectHandle) shouldReadBlock(
 				zap.Strings("non-evaluable-samples", plan.nonEvaluableSamples),
 				zap.Strings("evaluable-samples", plan.evaluableSamples),
 			)
+			if h.snapshotReadPolicy == engine.SnapshotReadPolicyVisibleState {
+				return false, &commitTSBlockNotEvaluableError{object: obj.ObjectName().String()}
+			}
 			return false, moerr.NewFileNotFoundNoCtx(obj.ObjectName().String())
 		}
 		return true, nil
@@ -521,6 +655,11 @@ func (h *AObjectHandle) shouldReadBlock(
 
 func (h *AObjectHandle) pruneByCommitTS(obj *objectio.ObjectEntry) bool {
 	return h.p.changesHandle.enableCommitTSBlockPrune && !obj.GetAppendable() && !obj.GetCNCreated()
+}
+
+func (h *AObjectHandle) needsBlockPlan(obj *objectio.ObjectEntry) bool {
+	filter := h.p.changesHandle.pkFilter
+	return h.pruneByCommitTS(obj) || (filter != nil && (len(filter.Segments) > 0 || filter.CatalogCreation != nil))
 }
 
 func (h *AObjectHandle) buildBlockPlan(
@@ -575,26 +714,15 @@ func (h *AObjectHandle) buildBlockPlan(
 					fmt.Sprintf("blk=%d reason=%s %s", i, reason, detail),
 				)
 			}
-			// Even for non-evaluable blocks, PK pruning can still skip them.
-			if pkf != nil && len(pkf.Segments) > 0 {
-				pkZM := blk.MustGetColumn(pkSeqnum).ZoneMap()
-				if pkZM.IsInited() && !index.AnySegmentOverlaps(pkZM, pkf.Segments) {
-					plan.shouldReadByBlks[i] = false
-					plan.prunedBlocks++
-				}
+			if !replayBlockMayMatch(blk, pkf, pkSeqnum) {
+				plan.shouldReadByBlks[i] = false
+				plan.prunedBlocks++
 			}
 			continue
 		}
 		evaluableBlockCnt++
+		overlap = overlap && replayBlockMayMatch(blk, pkf, pkSeqnum)
 		plan.shouldReadByBlks[i] = overlap
-		// Apply PK pruning as a secondary filter on blocks that survived commit-TS check.
-		if overlap && pkf != nil && len(pkf.Segments) > 0 {
-			pkZM := blk.MustGetColumn(pkSeqnum).ZoneMap()
-			if pkZM.IsInited() && !index.AnySegmentOverlaps(pkZM, pkf.Segments) {
-				plan.shouldReadByBlks[i] = false
-				overlap = false
-			}
-		}
 		if overlap {
 			overlapBlockCnt++
 		} else {
@@ -612,6 +740,15 @@ func (h *AObjectHandle) buildBlockPlan(
 	plan.evaluable = evaluableBlockCnt > 0
 	plan.evaluableBlocks = evaluableBlockCnt
 	plan.overlapBlocks = overlapBlockCnt
+	if h.coalesceReads && plan.evaluable && plan.totalBlocks-plan.prunedBlocks > 1 {
+		plan.readRanges = make([]blockReadRange, obj.BlkCnt())
+		for id, read := range plan.shouldReadByBlks {
+			if read {
+				plan.readRanges[id] = physicalBlockReadRange(dataMeta.GetBlockMeta(uint32(id)), dataMeta.BlockHeader().ColumnCount())
+				plan.lastReadBlock = id
+			}
+		}
+	}
 	if evaluableBlockCnt == 0 {
 		fields := []zap.Field{
 			zap.String("object", obj.ObjectShortName().ShortString()),
@@ -645,6 +782,21 @@ func (h *AObjectHandle) buildBlockPlan(
 		logutil.Info("ChangesHandle-CommitTSBlockPlan summary", fields...)
 	}
 	return nil
+}
+
+func replayBlockMayMatch(blk objectio.BlockObject, filter *engine.PKFilter, pkSeqnum uint16) bool {
+	if filter == nil {
+		return true
+	}
+	if lookup := filter.CatalogCreation; lookup != nil {
+		zm := blk.MustGetColumn(catalog.MO_TABLES_REL_ID_IDX).ZoneMap()
+		return !zm.IsInited() || zm.GetType() != types.T_uint64 || zm.Contains(lookup.TableID)
+	}
+	if len(filter.Segments) == 0 {
+		return true
+	}
+	zm := blk.MustGetColumn(pkSeqnum).ZoneMap()
+	return !zm.IsInited() || index.AnySegmentOverlaps(zm, filter.Segments)
 }
 
 // blockCommitTSOverlapsRange checks whether one block's commit-ts zonemap
@@ -699,44 +851,182 @@ func calcPruneRate(pruned, total int) float64 {
 	return float64(pruned) / float64(total)
 }
 
-func (h *AObjectHandle) prefetch(ctx context.Context) (err error) {
+// Overlapping ranges are fetched only when the combined compressed read
+// stays within this bound. A large block still uses the original single read.
+const maxCoalescedBlockReadBytes = 8 << 20
+
+type blockReadRange struct {
+	start, end uint64
+}
+
+func physicalBlockReadRange(block objectio.BlockObject, columns uint16) blockReadRange {
+	if columns == 0 || columns > block.GetMetaColumnCount() {
+		return blockReadRange{}
+	}
+	first, last := uint64(^uint64(0)), uint64(0)
+	for col := range columns {
+		loc := block.ColumnMeta(col).Location()
+		if loc.Length() == 0 {
+			return blockReadRange{}
+		}
+		first = min(first, uint64(loc.Offset()))
+		last = max(last, uint64(loc.Offset())+uint64(loc.Length()))
+	}
+	if last-first > maxCoalescedBlockReadBytes {
+		return blockReadRange{}
+	}
+	return blockReadRange{start: first, end: last}
+}
+
+func (r blockReadRange) coalesce(next blockReadRange) (blockReadRange, bool) {
+	if r.end <= r.start || next.end <= next.start {
+		return blockReadRange{}, false
+	}
+	merged := blockReadRange{start: min(r.start, next.start), end: max(r.end, next.end)}
+	overlapEnd, overlapStart := min(r.end, next.end), max(r.start, next.start)
+	if merged.end-merged.start > maxCoalescedBlockReadBytes || overlapEnd <= overlapStart {
+		return blockReadRange{}, false
+	}
+	smaller := min(r.end-r.start, next.end-next.start)
+	return merged, overlapEnd-overlapStart >= (smaller+1)/2
+}
+
+type aObjectReadGroup struct {
+	object     *objectio.ObjectEntry
+	first, end int
+	span       blockReadRange
+}
+
+func (h *AObjectHandle) prefetch(ctx context.Context) error {
 	t0 := time.Now()
-	jobs := make([]*tasks.Job, 0)
-	blks := make([]types.Blockid, 0)
-	for i := 0; i < LoadParallism; i++ {
-		obj, blk, ok, targetErr := h.nextPrefetchTarget(ctx)
-		if targetErr != nil {
-			err = targetErr
-			h.p.changesHandle.readDuration += time.Since(t0)
+	defer func() {
+		h.p.changesHandle.readDuration += time.Since(t0)
+	}()
+
+	readCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var metadata aobjPlanPrefetch
+	defer h.finishBlockPlanPrefetch(&metadata)
+
+	var blockIDs [LoadParallism]uint16
+	var groups [LoadParallism]aObjectReadGroup
+	var jobs [LoadParallism]*tasks.Job
+	schedule := func(i int) {
+		if readCtx.Err() != nil {
 			return
+		}
+		group := groups[i]
+		stats := group.object.ObjectStats
+		ids := blockIDs[group.first:group.end]
+		job := getJob(readCtx, stats.ObjectName().String(), JTCDCLoad, func(ctx context.Context) (result *tasks.JobResult) {
+			// Results are drained in replay order. Cancel at the point of
+			// failure so an earlier pending read cannot delay recovery.
+			defer func() {
+				if result != nil && result.Err != nil {
+					cancel(result.Err)
+				}
+			}()
+			loc := stats.BlockLocation(ids[0], objectio.BlockMaxRows)
+			if len(ids) == 1 {
+				bat, _, err := ioutil.LoadOneBlock(ctx, h.fs, loc, objectio.SchemaData)
+				return &tasks.JobResult{Res: []*batch.Batch{bat}, Err: err}
+			}
+			batches, err := ioutil.LoadBlocks(ctx, h.fs, loc, ids, h.mp)
+			return &tasks.JobResult{Res: batches, Err: err}
+		})
+		if err := h.p.changesHandle.scheduler.Schedule(job); err != nil {
+			cancel(err)
+			job.DoneWithErr(err)
+		}
+		jobs[i] = job
+	}
+
+	groupCount := 0
+	for i := range blockIDs {
+		if readCtx.Err() != nil {
+			break
+		}
+		obj, blk, ok, targetErr := h.nextPrefetchTarget(readCtx, &metadata)
+		if targetErr != nil {
+			cancel(targetErr)
+			break
 		}
 		if !ok {
 			break
 		}
-		stats := obj.ObjectStats
-		job := prefetchObjects(ctx, uint32(blk), h.fs, &stats, h.p.changesHandle.scheduler)
-		jobs = append(jobs, job)
-		blks = append(blks, objectio.NewBlockidWithObjectID(stats.ObjectName().ObjectId(), blk))
-	}
-	for i, job := range jobs {
-		res := job.GetResult()
-		if res.Err != nil {
-			err = res.Err
-			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-				logutil.Info("ChangesHandle-FileNotFound",
-					zap.String("err", err.Error()))
+		blockIDs[i] = blk
+		var span blockReadRange
+		lastInObject := false
+		if h.coalesceReads {
+			if plan := h.blockPlans[obj.ObjectShortName().ShortString()]; plan != nil && int(blk) < len(plan.readRanges) {
+				span = plan.readRanges[blk]
+				lastInObject = int(blk) == plan.lastReadBlock
 			}
-			h.p.changesHandle.readDuration += time.Since(t0)
-			return
 		}
-		putJob(job)
-		bat := res.Res.(*batch.Batch)
-		h.cache = append(h.cache, bat)
-		h.blks = append(h.blks, blks[i])
+		if groupCount > 0 && jobs[groupCount-1] == nil {
+			last := &groups[groupCount-1]
+			if last.object == obj {
+				if union, ok := last.span.coalesce(span); ok {
+					last.end, last.span = i+1, union
+					if lastInObject {
+						schedule(groupCount - 1)
+					}
+					continue
+				}
+			}
+			schedule(groupCount - 1)
+		}
+		groups[groupCount] = aObjectReadGroup{object: obj, first: i, end: i + 1, span: span}
+		// Submit a finished group before looking for blocks in other objects.
+		if span.end <= span.start || lastInObject {
+			schedule(groupCount)
+		}
+		groupCount++
 	}
-	h.p.changesHandle.readDuration += time.Since(t0)
-	return
+	if groupCount > 0 && jobs[groupCount-1] == nil {
+		schedule(groupCount - 1)
+	}
+
+	cacheStart, blocksStart := len(h.cache), len(h.blks)
+	for i, job := range jobs[:groupCount] {
+		if job == nil {
+			continue
+		}
+		res := job.GetResult()
+		putJob(job)
+		if res.Err != nil {
+			continue
+		}
+		batches := res.Res.([]*batch.Batch)
+		if readCtx.Err() != nil {
+			for _, bat := range batches {
+				bat.Clean(h.mp)
+			}
+			continue
+		}
+		group := groups[i]
+		name := group.object.ObjectName()
+		objID := name.ObjectId()
+		for j, bat := range batches {
+			h.cache = append(h.cache, bat)
+			h.blks = append(h.blks, objectio.NewBlockidWithObjectID(objID, blockIDs[group.first+j]))
+		}
+	}
+	err := context.Cause(readCtx)
+	if err != nil {
+		for _, bat := range h.cache[cacheStart:] {
+			bat.Clean(h.mp)
+		}
+		clear(h.cache[cacheStart:])
+		h.cache = h.cache[:cacheStart]
+		h.blks = h.blks[:blocksStart]
+		if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			logutil.Info("ChangesHandle-FileNotFound", zap.String("err", err.Error()))
+		}
+	}
+	return err
 }
+
 func (h *AObjectHandle) init(ctx context.Context, quick bool) (err error) {
 	h.quick = quick
 	err = h.getNextAObject(ctx)
@@ -786,11 +1076,15 @@ func (h *AObjectHandle) getNextAObject(ctx context.Context) (err error) {
 				return err
 			}
 		}
+		h.p.filterCatalogCreationRows(h.currentBatch, h.isTombstone)
 		h.p.changesHandle.updateDuration += time.Since(t0)
 		h.batchLength = h.currentBatch.Vecs[0].Length()
 		if h.batchLength > 0 {
 			return
 		}
+		h.currentBatch.Clean(h.mp)
+		h.currentBatch = nil
+		h.rowOffsetCursor = 0
 	}
 }
 func (h *AObjectHandle) isEnd() bool {
@@ -885,6 +1179,11 @@ const (
 )
 
 func NewBaseHandler(state *PartitionState, changesHandle *ChangeHandler, start, end types.TS, mp *mpool.MPool, tombstone bool, fs fileservice.FileService, ctx context.Context) (p *baseHandle, err error) {
+	// Creation lookups use insert commits. Omitting tombstones also keeps
+	// filterBatch from folding earlier versions of the same catalog row.
+	if filter := changesHandle.pkFilter; tombstone && filter != nil && filter.CatalogCreation != nil {
+		return NewBaseHandlerWithObjEntries(ctx, changesHandle, start, end, nil, nil, true, mp, fs)
+	}
 	p = &baseHandle{
 		skipTS:        make(map[types.TS]struct{}),
 		changesHandle: changesHandle,
@@ -1106,12 +1405,24 @@ func (p *baseHandle) getBatchesFromRowIterator(
 	mp *mpool.MPool,
 ) (bat *batch.Batch) {
 	var scanned, tsMatched, emitted int
+	var catalogLookup *engine.CatalogCreationLookup
+	if filter := p.changesHandle.pkFilter; filter != nil {
+		catalogLookup = filter.CatalogCreation
+	}
 	for iter.Next() {
 		scanned++
 		entry := iter.Entry()
 		if checkTS(start, end, entry.Time) {
 			tsMatched++
 			if !entry.Deleted && !tombstone {
+				if catalogLookup != nil {
+					// The in-memory row begins with row ID and commit timestamp.
+					ids := catalogTableIDVector(entry.Batch, 2+catalog.MO_TABLES_REL_ID_IDX)
+					if ids != nil && (ids.IsNull(uint64(entry.Offset)) ||
+						vector.GetFixedAtNoTypeCheck[uint64](ids, int(entry.Offset)) != catalogLookup.TableID) {
+						continue
+					}
+				}
 				fillInInsertBatch(&bat, entry, p.changesHandle.retainRowID, mp)
 				emitted++
 			}
@@ -1142,6 +1453,45 @@ func (p *baseHandle) getBatchesFromRowIterator(
 	}
 	return
 }
+func catalogTableIDVector(bat *batch.Batch, idx int) *vector.Vector {
+	if idx < 0 || idx >= len(bat.Vecs) {
+		return nil
+	}
+	vec := bat.Vecs[idx]
+	if vec == nil || vec.GetType().Oid != types.T_uint64 {
+		return nil
+	}
+	return vec
+}
+
+// filterCatalogCreationRows narrows a persisted batch after its row layout
+// and commit timestamp have been normalized.
+func (p *baseHandle) filterCatalogCreationRows(bat *batch.Batch, tombstone bool) bool {
+	filter := p.changesHandle.pkFilter
+	if tombstone || filter == nil || filter.CatalogCreation == nil {
+		return false
+	}
+	idx := catalog.MO_TABLES_REL_ID_IDX
+	if len(bat.Vecs) > 0 && bat.Vecs[0] != nil && bat.Vecs[0].GetType().Oid == types.T_Rowid {
+		idx++
+	}
+	ids := catalogTableIDVector(bat, idx)
+	if ids == nil {
+		return false
+	}
+	bat.SetRowCount(ids.Length())
+	var discarded []int64
+	for row := 0; row < ids.Length(); row++ {
+		if ids.IsNull(uint64(row)) || vector.GetFixedAtNoTypeCheck[uint64](ids, row) != filter.CatalogCreation.TableID {
+			discarded = append(discarded, int64(row))
+		}
+	}
+	if len(discarded) != 0 {
+		bat.Shrink(discarded, true)
+	}
+	return true
+}
+
 func (p *baseHandle) getObjectEntries(
 	objIter btree.IterG[objectio.ObjectEntry],
 	start, end types.TS,
@@ -1247,7 +1597,20 @@ func (p *baseHandle) getObjectEntries(
 // Unknown object zonemaps stay eligible; block pruning can still inspect the
 // actual PK column before loading row data.
 func objectMayMatchPK(obj objectio.ObjectEntry, filter *engine.PKFilter, tombstone bool) bool {
-	if tombstone || filter == nil || !filter.ObjectZMIsPK || len(filter.Segments) == 0 {
+	if filter == nil {
+		return true
+	}
+	if lookup := filter.CatalogCreation; lookup != nil {
+		if tombstone {
+			return false
+		}
+		if !filter.ObjectZMIsPK || len(lookup.DatabasePrefix) == 0 {
+			return true
+		}
+		zm := obj.SortKeyZoneMap()
+		return !zm.IsInited() || !zm.IsString() || zm.MaxTruncated() || zm.PrefixEq(lookup.DatabasePrefix)
+	}
+	if tombstone || !filter.ObjectZMIsPK || len(filter.Segments) == 0 {
 		return true
 	}
 	zm := obj.SortKeyZoneMap()
@@ -1849,6 +2212,62 @@ func logRangeReplaySelection(
 	)
 }
 
+type checkpointObjectCacheKey struct{}
+
+type checkpointObjectIdentity struct {
+	service, filesystem, location string
+	tableID                       uint64
+	version                       uint32
+}
+
+type checkpointObject struct {
+	entry       objectio.ObjectEntry
+	isTombstone bool
+}
+
+// Checkpoint files are immutable. Reuse decoded table entries within a single
+// statement, then apply each reader's time range and PK filter independently.
+type checkpointObjectCache struct {
+	mu      sync.Mutex
+	entries map[checkpointObjectIdentity][]checkpointObject
+	objects int
+}
+
+const (
+	maxCachedCheckpointEntries = 64
+	maxCachedCheckpointObjects = 4096
+)
+
+// WithCheckpointObjectReuse scopes checkpoint object metadata reuse to the
+// lifetime of the statement using the returned context.
+func WithCheckpointObjectReuse(ctx context.Context) context.Context {
+	return context.WithValue(ctx, checkpointObjectCacheKey{}, new(checkpointObjectCache))
+}
+
+func (c *checkpointObjectCache) lookup(key checkpointObjectIdentity) ([]checkpointObject, bool, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	objects, ok := c.entries[key]
+	if ok || len(c.entries) >= maxCachedCheckpointEntries {
+		return objects, ok, 0
+	}
+	return nil, false, maxCachedCheckpointObjects - c.objects
+}
+
+func (c *checkpointObjectCache) store(key checkpointObjectIdentity, objects []checkpointObject) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[key]; ok || len(c.entries) >= maxCachedCheckpointEntries ||
+		c.objects+len(objects) > maxCachedCheckpointObjects {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[checkpointObjectIdentity][]checkpointObject)
+	}
+	c.entries[key] = objects
+	c.objects += len(objects)
+}
+
 func getObjectsFromCheckpointEntries(
 	ctx context.Context,
 	tid uint64,
@@ -1867,46 +2286,94 @@ func getObjectsFromCheckpointEntries(
 	tombstoneAobjMap := make(map[string]*objectio.ObjectEntry)
 	tombstoneCNObjMap := make(map[string]*objectio.ObjectEntry)
 	pkFilter := engine.PKFilterFromContext(ctx)
-	readers := make([]checkpointEntryReader, 0)
-	for _, entry := range checkpoint {
-		reader := newCKPReaderWithTableID(entry.GetVersion(), entry.GetLocation(), tid, mp, fs)
-		readers = append(readers, reader)
-		if loc := entry.GetLocation(); !loc.IsEmpty() {
+	visit := func(obj objectio.ObjectEntry, isTombstone bool) {
+		if !objectMayMatchPK(obj, pkFilter, isTombstone) {
+			return
+		}
+		switch classifyCheckpointObject(obj, isTombstone, start, end, selection) {
+		case checkpointObjectKindRowCommitTS:
+			if isTombstone {
+				tombstoneAobjMap[obj.ObjectShortName().ShortString()] = &obj
+			} else {
+				dataAobjMap[obj.ObjectShortName().ShortString()] = &obj
+			}
+		case checkpointObjectKindConstantCommitTS:
+			if isTombstone {
+				tombstoneCNObjMap[obj.ObjectShortName().ShortString()] = &obj
+			} else {
+				dataCNObjMap[obj.ObjectShortName().ShortString()] = &obj
+			}
+		}
+	}
+	cache, _ := ctx.Value(checkpointObjectCacheKey{}).(*checkpointObjectCache)
+	type checkpointRead struct {
+		reader checkpointEntryReader
+		key    checkpointObjectIdentity
+		cached []checkpointObject
+		budget int
+	}
+	reads := make([]checkpointRead, len(checkpoint))
+	for i, entry := range checkpoint {
+		loc, version := entry.GetLocation(), entry.GetVersion()
+		read := &reads[i]
+		if cache != nil && fs != nil && !loc.IsEmpty() {
+			read.key = checkpointObjectIdentity{
+				service: sid, filesystem: fs.Name(), location: string(loc),
+				tableID: tid, version: version,
+			}
+			cached, ok, budget := cache.lookup(read.key)
+			if ok {
+				read.cached = cached
+				continue
+			}
+			read.budget = budget
+		}
+		read.reader = newCKPReaderWithTableID(version, loc, tid, mp, fs)
+		if !loc.IsEmpty() {
 			ioutil.Prefetch(sid, fs, loc)
 		}
 	}
-	for _, reader := range readers {
-		if err = reader.ReadMeta(ctx); err != nil {
+	for _, read := range reads {
+		if read.reader == nil {
+			continue
+		}
+		if err = read.reader.ReadMeta(ctx); err != nil {
 			return
 		}
-		reader.PrefetchData(sid)
+		read.reader.PrefetchData(sid)
 	}
 
-	for _, reader := range readers {
-		if err = reader.ConsumeCheckpointWithTableID(
+	for _, read := range reads {
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		if read.reader == nil {
+			for _, obj := range read.cached {
+				visit(obj.entry, obj.isTombstone)
+			}
+			continue
+		}
+		var objects []checkpointObject
+		budget := read.budget
+		if err = read.reader.ConsumeCheckpointWithTableID(
 			ctx,
-			func(ctx context.Context, fs fileservice.FileService, obj objectio.ObjectEntry, isTombstone bool) (err error) {
-				if !objectMayMatchPK(obj, pkFilter, isTombstone) {
-					return nil
-				}
-				switch classifyCheckpointObject(obj, isTombstone, start, end, selection) {
-				case checkpointObjectKindRowCommitTS:
-					if isTombstone {
-						tombstoneAobjMap[obj.ObjectShortName().ShortString()] = &obj
+			func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, isTombstone bool) error {
+				if budget > 0 {
+					if len(objects) < budget {
+						objects = append(objects, checkpointObject{obj, isTombstone})
 					} else {
-						dataAobjMap[obj.ObjectShortName().ShortString()] = &obj
-					}
-				case checkpointObjectKindConstantCommitTS:
-					if isTombstone {
-						tombstoneCNObjMap[obj.ObjectShortName().ShortString()] = &obj
-					} else {
-						dataCNObjMap[obj.ObjectShortName().ShortString()] = &obj
+						// Keep streaming the oversized checkpoint without retaining it.
+						objects, budget = nil, 0
 					}
 				}
-				return
+				visit(obj, isTombstone)
+				return nil
 			},
 		); err != nil {
 			return
+		}
+		if budget > 0 {
+			cache.store(read.key, objects)
 		}
 	}
 	sortByCreateTime := selection == checkpointObjectSelectionRange
@@ -2155,152 +2622,102 @@ func filterBatch(data, tombstone *batch.Batch, primarySeqnum int, skipDeletes bo
 		isDelete bool
 	}
 
-	// Build maps for data and tombstone batches
-	rowInfoMap := make(map[any][]rowInfo)
-
-	// Process data batch
 	dataPKIdx := primarySeqnum
 	if len(data.Vecs) > 0 && data.Vecs[0] != nil && data.Vecs[0].GetType().Oid == types.T_Rowid {
 		dataPKIdx++
 	}
-	pkVec := data.Vecs[dataPKIdx]
-	tsVec := data.Vecs[len(data.Vecs)-1]
-	timestamps := vector.MustFixedColWithTypeCheck[types.TS](tsVec)
-	for i := 0; i < pkVec.Length(); i++ {
-		pkVal := vector.GetAny(pkVec, i, false)
-		if _, ok := pkVal.([]byte); ok {
-			pkVal = string(pkVal.([]byte))
-		}
-		rowInfoMap[pkVal] = append(rowInfoMap[pkVal], rowInfo{
-			row:      i,
-			ts:       timestamps[i],
-			isDelete: false,
-		})
-	}
-
-	// Process tombstone batch
 	tombstonePKIdx := 0
-	tombstoneTSIdx := 1
 	if len(tombstone.Vecs) > 0 && tombstone.Vecs[0] != nil && tombstone.Vecs[0].GetType().Oid == types.T_Rowid {
 		tombstonePKIdx = 1
-		tombstoneTSIdx = 2
 	}
-	pkVec = tombstone.Vecs[tombstonePKIdx]
-	tsVec = tombstone.Vecs[tombstoneTSIdx]
-	timestamps = vector.MustFixedColWithTypeCheck[types.TS](tsVec)
-	for i := 0; i < pkVec.Length(); i++ {
-		pkVal := vector.GetAny(pkVec, i, false)
-		if _, ok := pkVal.([]byte); ok {
-			pkVal = string(pkVal.([]byte))
+	dataPK, tombstonePK := data.Vecs[dataPKIdx], tombstone.Vecs[tombstonePKIdx]
+	dataTS := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[len(data.Vecs)-1])
+	tombstoneTS := vector.MustFixedColWithTypeCheck[types.TS](tombstone.Vecs[tombstonePKIdx+1])
+	dataRows := dataPK.Length()
+
+	// Index rows from both batches in one slice. Each entry links to the
+	// previous occurrence of the key. Index zero marks the end of a chain.
+	previous := make([]int, 1+dataRows+tombstonePK.Length())
+	lastByKey := make(map[any]int)
+	indexKeys := func(pk *vector.Vector, offset int) {
+		for i := range pk.Length() {
+			key := vector.GetAny(pk, i, false)
+			if keyBytes, ok := key.([]byte); ok {
+				key = string(keyBytes)
+			}
+			row := offset + i + 1
+			previous[row] = lastByKey[key]
+			lastByKey[key] = row
 		}
-		rowInfoMap[pkVal] = append(rowInfoMap[pkVal], rowInfo{
-			row:      i,
-			ts:       timestamps[i],
-			isDelete: true,
-		})
 	}
+	indexKeys(dataPK, 0)
+	indexKeys(tombstonePK, dataRows)
 
 	dataRowsToDelete := make([]int64, 0)
 	tombstoneRowsToDelete := make([]int64, 0)
 
-	for _, rowInfos := range rowInfoMap {
-		// Sort by timestamp
-		goSort.Slice(rowInfos, func(i, j int) bool {
-			if rowInfos[i].ts.EQ(&rowInfos[j].ts) {
-				if rowInfos[i].isDelete && !rowInfos[j].isDelete {
-					return true
-				}
-				return false
-			}
-			return rowInfos[i].ts.LT(&rowInfos[j].ts)
-		})
-
-		if len(rowInfos) <= 1 {
+	// Deletes precede inserts at the same timestamp.
+	less := func(left, right rowInfo) bool {
+		if left.ts.EQ(&right.ts) {
+			return left.isDelete && !right.isDelete
+		}
+		return left.ts.LT(&right.ts)
+	}
+	var rowInfos []rowInfo
+	for _, lastRow := range lastByKey {
+		if previous[lastRow] == 0 {
 			continue
 		}
-
-		first := rowInfos[0]
-		last := rowInfos[len(rowInfos)-1]
-
-		// Case 1: First is delete
-		if first.isDelete {
-			if !last.isDelete {
-				if skipDeletes {
-					// Keep only last insert
-					for _, ri := range rowInfos[0 : len(rowInfos)-1] {
-						if ri.isDelete {
-							tombstoneRowsToDelete = append(tombstoneRowsToDelete, int64(ri.row))
-						} else {
-							dataRowsToDelete = append(dataRowsToDelete, int64(ri.row))
-						}
-					}
-				} else {
-					// Keep first delete and last insert
-					for _, ri := range rowInfos[1 : len(rowInfos)-1] {
-						if ri.isDelete {
-							tombstoneRowsToDelete = append(tombstoneRowsToDelete, int64(ri.row))
-						} else {
-							dataRowsToDelete = append(dataRowsToDelete, int64(ri.row))
-						}
-					}
-				}
+		rowInfos = rowInfos[:0]
+		for ref := lastRow; ref != 0; ref = previous[ref] {
+			row := ref - 1
+			if row < dataRows {
+				rowInfos = append(rowInfos, rowInfo{row: row, ts: dataTS[row]})
 			} else {
-				// Keep only last delete
-				for _, ri := range rowInfos[:len(rowInfos)-1] {
-					if ri.isDelete {
-						tombstoneRowsToDelete = append(tombstoneRowsToDelete, int64(ri.row))
-					} else {
-						dataRowsToDelete = append(dataRowsToDelete, int64(ri.row))
-					}
-				}
+				row -= dataRows
+				rowInfos = append(rowInfos, rowInfo{row: row, ts: tombstoneTS[row], isDelete: true})
+			}
+		}
+		// Restore the original input order for changes with equal timestamps.
+		slices.Reverse(rowInfos)
+		if len(rowInfos) == 2 {
+			if less(rowInfos[1], rowInfos[0]) {
+				rowInfos[0], rowInfos[1] = rowInfos[1], rowInfos[0]
 			}
 		} else {
-			// Case 2: First is insert
-			if !last.isDelete {
-				// Keep only last insert
-				for _, ri := range rowInfos[:len(rowInfos)-1] {
-					if ri.isDelete {
-						tombstoneRowsToDelete = append(tombstoneRowsToDelete, int64(ri.row))
-					} else {
-						dataRowsToDelete = append(dataRowsToDelete, int64(ri.row))
-					}
-				}
+			goSort.Slice(rowInfos, func(i, j int) bool {
+				return less(rowInfos[i], rowInfos[j])
+			})
+		}
+
+		first, last := rowInfos[0], rowInfos[len(rowInfos)-1]
+		// Keep the latest change. A delete followed by an insert can also
+		// retain the initial delete. A matching insert and delete cancel out
+		// during normal replay, while recovery must deliver the final delete.
+		removeFrom, removeTo := 0, len(rowInfos)-1
+		if first.isDelete && !last.isDelete && !skipDeletes {
+			removeFrom++
+		}
+		if !first.isDelete && last.isDelete && !isRecoveryMode {
+			removeTo++
+		}
+		for _, row := range rowInfos[removeFrom:removeTo] {
+			if row.isDelete {
+				tombstoneRowsToDelete = append(tombstoneRowsToDelete, int64(row.row))
 			} else {
-				// Case 2.2: First is insert, last is delete
-				if isRecoveryMode {
-					// Recovery mode (e.g., CDC restart): Keep the last delete
-					// This ensures that if the insert was already sent to downstream
-					// before CDC restart, the delete will still be sent to maintain consistency.
-					for _, ri := range rowInfos[:len(rowInfos)-1] {
-						if ri.isDelete {
-							tombstoneRowsToDelete = append(tombstoneRowsToDelete, int64(ri.row))
-						} else {
-							dataRowsToDelete = append(dataRowsToDelete, int64(ri.row))
-						}
-					}
-				} else {
-					// Normal mode: Delete all rows (both insert and delete)
-					// Net effect: PK was created and deleted in this range, so no change to report
-					for _, ri := range rowInfos {
-						if ri.isDelete {
-							tombstoneRowsToDelete = append(tombstoneRowsToDelete, int64(ri.row))
-						} else {
-							dataRowsToDelete = append(dataRowsToDelete, int64(ri.row))
-						}
-					}
-				}
+				dataRowsToDelete = append(dataRowsToDelete, int64(row.row))
 			}
 		}
 	}
 
-	goSort.Slice(tombstoneRowsToDelete, func(i, j int) bool {
-		return tombstoneRowsToDelete[i] < tombstoneRowsToDelete[j]
-	})
-	goSort.Slice(dataRowsToDelete, func(i, j int) bool {
-		return dataRowsToDelete[i] < dataRowsToDelete[j]
-	})
-	tombstone.Shrink(tombstoneRowsToDelete, true)
-	data.Shrink(dataRowsToDelete, true)
+	if len(tombstoneRowsToDelete) > 0 {
+		slices.Sort(tombstoneRowsToDelete)
+		tombstone.Shrink(tombstoneRowsToDelete, true)
+	}
+	if len(dataRowsToDelete) > 0 {
+		slices.Sort(dataRowsToDelete)
+		data.Shrink(dataRowsToDelete, true)
+	}
 	return
 }
 func (p *ChangeHandler) Next(ctx context.Context, mp *mpool.MPool) (data, tombstone *batch.Batch, hint engine.ChangesHandle_Hint, err error) {
