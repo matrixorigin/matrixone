@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -149,6 +150,130 @@ func TestRightJoinBuildSideFanoutNeverChoosesRight(t *testing.T) {
 	}
 }
 
+// When the check removes a right-sided choice, the right input becomes the hash
+// side. The left input here is always a product of 2,500 rows that its ordinary
+// estimate puts at 500, and the ordinary estimate of the right input is larger,
+// so main builds on the left. Only a right input whose size is known, and which
+// is still the smaller one, may change that.
+func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
+	const left, right = graphTableID, graphTableID + 1
+	typ := planpb.Type{Id: int32(types.T_int64)}
+	stats := func(rows, ndvA, ndvB float64) *statsinfo.StatsInfo {
+		info := &statsinfo.StatsInfo{TableCnt: rows, AccurateObjectNumber: 1, NdvMap: map[string]float64{}}
+		for name, ndv := range map[string]float64{"a": ndvA, "b": ndvB} {
+			if ndv > 0 {
+				info.NdvMap[name] = ndv
+			}
+		}
+		return info
+	}
+	col := func(tag, pos int32) *planpb.Expr {
+		expr := GetColExpr(typ, tag, pos)
+		expr.GetCol().Name = []string{"a", "b"}[pos]
+		return expr
+	}
+	for _, tc := range []struct {
+		name  string
+		stats *statsinfo.StatsInfo // of both 1,000-row tables on the right; nil is none
+		build func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32
+		rows  float64 // what the check must assume for the right input
+		right bool
+	}{
+		// The right input joins its two tables on b = a.
+		{"no key has an NDV", stats(1000, 0, 0), joinScans(planpb.Node_INNER), math.Inf(1), true},
+		{"one key has an NDV", stats(1000, 1, 0), joinScans(planpb.Node_INNER), math.Inf(1), true},
+		{"known to be larger", stats(1000, 1, 1), joinScans(planpb.Node_INNER), 1_000_000, true},
+		{"known to be smaller", stats(1000, 1000, 1000), joinScans(planpb.Node_INNER), 1000, false},
+		{"LEFT join without NDVs", stats(1000, 0, 0), joinScans(planpb.Node_LEFT), math.Inf(1), true},
+		{"LEFT join known to be larger", stats(1000, 1, 1), joinScans(planpb.Node_LEFT), 1_000_000, true},
+		{"LEFT join known to be smaller", stats(1000, 1000, 1000), joinScans(planpb.Node_LEFT), 1000, false},
+		{"unknown product below a SINGLE join", stats(1000, 0, 0),
+			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
+				return add(&planpb.Node{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_SINGLE, OnList: on,
+					Children: []int32{joinScans(planpb.Node_INNER)(b, scan, add, on), scan()}})
+			}, math.Inf(1), true},
+		{"unknown product below a LIMIT", stats(1000, 0, 0),
+			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
+				id := joinScans(planpb.Node_INNER)(b, scan, add, on)
+				return add(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{id},
+					Limit: makePlan2Uint64ConstExprWithType(2000)})
+			}, 2000, false},
+		{"scan", stats(1000, 0, 0),
+			func(_ *QueryBuilder, scan func() int32, _ func(*planpb.Node) int32, _ []*planpb.Expr) int32 {
+				return scan()
+			}, 1000, false},
+		{"scan without statistics", nil,
+			func(b *QueryBuilder, scan func() int32, _ func(*planpb.Node) int32, _ []*planpb.Expr) int32 {
+				id := scan()
+				b.qry.Nodes[id].Stats = DefaultStats()
+				return id
+			}, math.Inf(1), true},
+		{"shared CTE", stats(1000, 1000, 1000),
+			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, _ []*planpb.Expr) int32 {
+				id := scan()
+				b.qry.Steps = []int32{id}
+				return add(&planpb.Node{NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{0},
+					BindingTags: b.qry.Nodes[id].BindingTags})
+			}, math.Inf(1), true},
+	} {
+		for _, joinType := range []planpb.Node_JoinType{
+			planpb.Node_LEFT, planpb.Node_SEMI, planpb.Node_ANTI, planpb.Node_SINGLE,
+		} {
+			t.Run(joinType.String()+"/"+tc.name, func(t *testing.T) {
+				ctx := &statsCacheCompilerContext{
+					MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache()}
+				builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
+				ctx.statsCache.Set(left, stats(500, 100, 100))
+				if tc.stats != nil {
+					ctx.statsCache.Set(right, tc.stats)
+				}
+				add := func(node *planpb.Node) int32 {
+					node.NodeId = int32(len(builder.qry.Nodes))
+					builder.qry.Nodes = append(builder.qry.Nodes, node)
+					ReCalcNodeStats(node.NodeId, builder, false, false, false)
+					return node.NodeId
+				}
+				scan := func(tableID uint64, rows float64) int32 {
+					tag := int32(len(builder.qry.Nodes) + 1)
+					table := &planpb.TableDef{TblId: tableID, Cols: []*planpb.ColDef{{Name: "a", Typ: typ}, {Name: "b", Typ: typ}}}
+					builder.tag2Table[tag] = table
+					return add(&planpb.Node{NodeType: planpb.Node_TABLE_SCAN, TableDef: table, BindingTags: []int32{tag},
+						Stats: &planpb.Stats{Outcnt: rows, Selectivity: 1, HashmapStats: &planpb.HashMapStats{}}})
+				}
+				// A scan's tag is its node ID plus one.
+				equal := func(leftTag, leftPos, rightTag, rightPos int32) []*planpb.Expr {
+					expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=",
+						[]*planpb.Expr{col(leftTag, leftPos), col(rightTag, rightPos)})
+					require.NoError(t, err)
+					return []*planpb.Expr{expr}
+				}
+
+				product := add(&planpb.Node{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER,
+					Children: []int32{scan(left, 500), scan(left, 500)}, OnList: equal(1, 1, 2, 0)})
+				first := int32(len(builder.qry.Nodes) + 1)
+				input := tc.build(builder, func() int32 { return scan(right, 1000) }, add, equal(first, 1, first+1, 0))
+				join := builder.qry.Nodes[add(&planpb.Node{NodeType: planpb.Node_JOIN, JoinType: joinType,
+					Children: []int32{product, input}, OnList: equal(1, 0, first, 0)})]
+
+				require.Equal(t, 500.0, builder.qry.Nodes[product].Stats.Outcnt)
+				require.Equal(t, 2500.0, builder.fanoutAwareRows(product))
+				require.Equal(t, 1000.0, builder.qry.Nodes[input].Stats.Outcnt)
+				require.Equal(t, tc.rows, builder.fanoutCeilingRows(input))
+				builder.determineBuildAndProbeSide(join.NodeId, false)
+				require.Equal(t, tc.right, join.IsRightJoin)
+			})
+		}
+	}
+}
+
+func joinScans(joinType planpb.Node_JoinType) func(
+	*QueryBuilder, func() int32, func(*planpb.Node) int32, []*planpb.Expr) int32 {
+	return func(_ *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
+		return add(&planpb.Node{NodeType: planpb.Node_JOIN, JoinType: joinType,
+			Children: []int32{scan(), scan()}, OnList: on})
+	}
+}
+
 func TestFanoutAwareRows(t *testing.T) {
 	builder := graphPlanBuilder(t, planpb.Node_ANTI, 450_000, 10_000)
 	require.Equal(t, 450_000.0, builder.fanoutAwareRows(0), "a scan keeps its estimate")
@@ -247,6 +372,74 @@ func TestRightJoinBuildSideFanoutThroughPlanner(t *testing.T) {
 				}
 			}
 			require.Equal(t, []planpb.Node_JoinType{tc.want}, joins)
+		})
+	}
+}
+
+// Through the whole planner, on SF100 statistics: the left input is the
+// many-to-many product of the previous test, the right input joins two filtered
+// part inputs on p_retailprice. The ordinary estimates favour the left input as
+// the hash side. Only when the NDV of p_retailprice shows the right input to be
+// the smaller one may the fan-out check change that.
+func TestRightJoinBuildSideNeedsKnownRightInputThroughPlanner(t *testing.T) {
+	const sql = "select p.p_name, x.l_partkey from (" +
+		"select l_partkey from partsupp join lineitem on ps_suppkey = l_suppkey " +
+		"where ps_availqty < 10 and l_shipdate = date '1995-03-15') x left join (" +
+		"select p1.p_partkey, p2.p_name from part p1 join part p2 on p1.p_retailprice = p2.p_retailprice " +
+		"where p1.p_size = 1 and p2.p_size = 1) p on p.p_partkey = x.l_partkey"
+	for _, tc := range []struct {
+		name string
+		ndv  float64 // of p_retailprice; each side keeps 1M of 20M parts
+		want planpb.Node_JoinType
+	}{
+		{"no NDV", 0, planpb.Node_RIGHT},
+		{"known to be larger", 1000, planpb.Node_RIGHT},
+		{"known to be smaller", 20e6, planpb.Node_LEFT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := optimizeTPCHWithStats(t, sql, map[string]float64{"p_size": 20, "p_retailprice": tc.ndv})
+			var joins []planpb.Node_JoinType
+			for _, n := range query.Nodes {
+				if n.NodeType == planpb.Node_JOIN && n.JoinType != planpb.Node_INNER {
+					joins = append(joins, n.JoinType)
+				}
+			}
+			require.Equal(t, []planpb.Node_JoinType{tc.want}, joins)
+		})
+	}
+}
+
+// Groups never outnumber the input rows: that is the size to assume when the
+// group estimate is a guess. A residual filter keeps what its condition keeps,
+// not the 5% of the ordinary estimate.
+func TestFanoutCeilingRowsOfGroupsAndFilters(t *testing.T) {
+	const rows = 450_000
+	for _, tc := range []struct {
+		name   string
+		ndv    float64
+		having bool
+		want   float64
+	}{
+		{"known groups", 10_000, false, 10_000},
+		{"no NDV for the group key", 0, false, rows},
+		{"HAVING", 10_000, true, rows},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := graphPlanBuilder(t, planpb.Node_ANTI, rows, tc.ndv)
+			filter := builder.qry.Nodes[3]
+			agg := &planpb.Node{NodeId: 6, NodeType: planpb.Node_AGG, Children: []int32{4},
+				GroupBy: []*planpb.Expr{DeepCopyExpr(builder.qry.Nodes[5].OnList[0].GetF().Args[1])}}
+			if tc.having {
+				agg.FilterList = filter.FilterList
+			}
+			builder.qry.Nodes = append(builder.qry.Nodes, agg)
+			ReCalcNodeStats(6, builder, false, false, false)
+			require.Equal(t, tc.want, builder.fanoutCeilingRows(6))
+
+			filter.Children[0] = 4
+			ReCalcNodeStats(3, builder, false, false, false)
+			require.InDelta(t, rows*0.05, filter.Stats.Outcnt, 1)
+			require.InDelta(t, rows*0.9, builder.fanoutCeilingRows(3), 1)
 		})
 	}
 }

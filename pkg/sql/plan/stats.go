@@ -2586,29 +2586,13 @@ func (builder *QueryBuilder) fanoutAwareRowsBeforeLimit(node *plan.Node) float64
 		if node.JoinType != plan.Node_INNER || len(node.OnList) == 0 {
 			return rows
 		}
-		domain := 1.0
-		keyCols := make(map[int32][]int32, 2)
-		for _, condition := range node.OnList {
-			ok, first, second := checkStrictJoinPred(condition)
-			if !ok {
-				return rows
-			}
-			firstNDV, secondNDV := builder.getColNdv(first), builder.getColNdv(second)
-			if firstNDV <= 0 || secondNDV <= 0 {
-				return rows
-			}
-			domain *= max(firstNDV, secondNDV)
-			keyCols[first.RelPos] = append(keyCols[first.RelPos], first.ColPos)
-			keyCols[second.RelPos] = append(keyCols[second.RelPos], second.ColPos)
-		}
 		// A key that is unique in its table, as join ordering judges it, joins
 		// each row of the other side to at most one row: there is no fan-out to
 		// count. The formula below would still exceed Outcnt there, because it
 		// leaves out the selectivity Outcnt applies to filtered inputs.
-		for tag, cols := range keyCols {
-			if isHighNdvCols(cols, builder.tag2Table[tag], builder) {
-				return rows
-			}
+		domain, unique, known := builder.joinKeyDomain(node)
+		if !known || unique {
+			return rows
 		}
 		estimate := builder.fanoutAwareRows(node.Children[0]) * builder.fanoutAwareRows(node.Children[1]) / domain
 		if !math.IsNaN(estimate) && !math.IsInf(estimate, 0) {
@@ -2616,6 +2600,93 @@ func (builder *QueryBuilder) fanoutAwareRowsBeforeLimit(node *plan.Node) float64
 		}
 	}
 	return rows
+}
+
+// joinKeyDomain returns the number of distinct join keys, max(NDV(L), NDV(R))
+// for each key column, and whether the key is unique in one of its tables. It
+// is not known when a condition is not a plain column equality or when a column
+// has no NDV.
+func (builder *QueryBuilder) joinKeyDomain(node *plan.Node) (domain float64, unique, known bool) {
+	domain = 1
+	keyCols := make(map[int32][]int32, 2)
+	for _, condition := range node.OnList {
+		ok, first, second := checkStrictJoinPred(condition)
+		if !ok {
+			return 0, false, false
+		}
+		firstNDV, secondNDV := builder.getColNdv(first), builder.getColNdv(second)
+		if firstNDV <= 0 || secondNDV <= 0 {
+			return 0, false, false
+		}
+		domain *= max(firstNDV, secondNDV)
+		keyCols[first.RelPos] = append(keyCols[first.RelPos], first.ColPos)
+		keyCols[second.RelPos] = append(keyCols[second.RelPos], second.ColPos)
+	}
+	for tag, cols := range keyCols {
+		if isHighNdvCols(cols, builder.tag2Table[tag], builder) {
+			return domain, true, true
+		}
+	}
+	return domain, false, true
+}
+
+// fanoutCeilingRows is the size to assume for a node before building a hash
+// table on it against the ordinary choice. fanoutAwareRows keeps Outcnt when
+// the statistics do not give the size; here that would pass a hidden product
+// off as a small input, so such a node counts as +Inf. A literal LIMIT still
+// bounds it.
+func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
+	node := builder.qry.Nodes[nodeID]
+	rows, input, raised := node.Stats.Outcnt, 1.0, false
+	for _, childID := range node.Children {
+		child := builder.fanoutCeilingRows(childID)
+		input *= child
+		raised = raised || child > builder.qry.Nodes[childID].Stats.Outcnt
+	}
+
+	// Outcnt is derived from the Outcnt of the inputs: it holds only if theirs
+	// does. A leaf without statistics has a made-up one.
+	ceiling := rows
+	if raised || len(node.Children) == 0 && IsDefaultStats(node.Stats) {
+		ceiling = math.Inf(1)
+	}
+	switch node.NodeType {
+	case plan.Node_FILTER:
+		ceiling = input * estimateAndSelectivity(node.FilterList, builder, nil)
+	case plan.Node_PROJECT, plan.Node_SORT:
+		ceiling = input
+	case plan.Node_AGG:
+		// There are never more groups than input rows.
+		if raised || len(node.FilterList) > 0 || slices.ContainsFunc(node.GroupBy, func(key *plan.Expr) bool {
+			return getExprNdv(key, builder) <= 0
+		}) {
+			ceiling = input
+		}
+	case plan.Node_JOIN:
+		switch node.JoinType {
+		case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_OUTER:
+			ceiling = math.Inf(1)
+			if domain, _, known := builder.joinKeyDomain(node); known {
+				ceiling = input / domain
+			}
+		}
+	case plan.Node_FUNCTION_SCAN:
+		if len(node.Children) > 0 {
+			ceiling = math.Inf(1)
+		}
+	case plan.Node_APPLY, plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
+		// The rows come from a correlated input or from another step.
+		ceiling = math.Inf(1)
+	}
+	if math.IsNaN(ceiling) {
+		ceiling = math.Inf(1)
+	}
+	if node.Limit != nil {
+		if limit, ok := literalUint64ForStats(node.Limit, builder); ok {
+			ceiling = min(ceiling, float64(limit))
+		}
+	}
+	return max(ceiling, rows)
 }
 
 func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive bool) {
@@ -2751,12 +2822,14 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		// A right-sided join builds its hash table on the left input. Joins on
 		// non-unique keys multiply rows, which Outcnt does not model. When the
 		// left input is such a product, compare fan-out aware sizes and keep the
-		// product on the probe side unless it is still the smaller input. This
-		// check only ever removes a right-sided choice, on the estimates of the
-		// current pass; it never makes one.
+		// product on the probe side unless it is still the smaller input. The
+		// right input then becomes the hash side, so its size must be known too:
+		// otherwise the ordinary choice stands. This check only ever removes a
+		// right-sided choice, on the estimates of the current pass; it never
+		// makes one.
 		if node.IsRightJoin {
 			if leftFanout := builder.fanoutAwareRows(node.Children[0]); leftFanout > leftBuildRows &&
-				leftFanout*1.2 >= builder.fanoutAwareRows(node.Children[1]) {
+				leftFanout*1.2 >= builder.fanoutCeilingRows(node.Children[1]) {
 				node.IsRightJoin = false
 			}
 		}
