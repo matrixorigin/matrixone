@@ -374,6 +374,16 @@ func TestGenViewTableDefCapturesRootSQLOnce(t *testing.T) {
 	require.Equal(t, rootSQL, createSQL)
 }
 
+func TestCleanHint(t *testing.T) {
+	const view = "create view v as select 1"
+	assert.Equal(t, " "+view, cleanHint("/* hint */ "+view, ""))
+	assert.Equal(t, "SELECT 1", cleanHint("SELECT/*c*/1", ""))
+	assert.Equal(t, "SELECT \t1\n", cleanHint("SELECT /*c*/\t1\n/*end*/", ""))
+	assert.Equal(t, "SELECT 1", cleanHint("/*a*//*b*/SELECT/*c*//*d*/1", ""))
+	assert.Equal(t, "SELECT 'a/*keep*/b'", cleanHint("SELECT /*c*/'a/*keep*/b'", ""))
+	assert.Equal(t, "SELECT 'a\\', /*!50001 1 */", cleanHint("SELECT 'a\\', /*c*//*!50001 1 */", "NO_BACKSLASH_ESCAPES"))
+}
+
 func TestCreateViewPreservesQuotedComments(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, projection string
@@ -668,7 +678,7 @@ func TestBuildAlterView(t *testing.T) {
 		table *TableDef
 	}
 
-	sql1 := "alter view v as select a from a"
+	sql1 := "/* hint */ alter view v as select a from a"
 	sql2 := "alter view v as select a from v"
 	sql3 := "alter view v as select a from vx"
 
@@ -754,8 +764,11 @@ func TestBuildAlterView(t *testing.T) {
 	ctx.EXPECT().GetRootSql().Return(sql1).AnyTimes()
 	stmt1, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql1, 1)
 	assert.NoError(t, err)
-	_, err = buildAlterView(stmt1.(*tree.AlterView), ctx)
-	assert.NoError(t, err)
+	p, err := buildAlterView(stmt1.(*tree.AlterView), ctx)
+	require.NoError(t, err)
+	var data ViewData
+	require.NoError(t, json.Unmarshal([]byte(p.GetDdl().GetAlterView().TableDef.ViewSql.View), &data))
+	require.Equal(t, " create view v as select a from a", data.Stmt)
 	require.Equal(t, ctx.GetAccountName(), "")
 
 	//direct recursive refrence
@@ -2166,6 +2179,23 @@ func TestAlterCopyRemovesNullDefaultOnPromotion(t *testing.T) {
 			require.True(t, j.Default.Expr.GetLit().GetIsnull())
 		})
 	}
+}
+
+func TestAlterCopySetDefaultOnAutoIncrement(t *testing.T) {
+	const folded = "C7C594CA6690A3FD6861111945A9C1F5"
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock,
+		"create table dept(deptno int unsigned auto_increment primary key, dname varchar(32) default '"+folded+"')")
+	require.NoError(t, err)
+	FindColumn(source.Cols, "dname").Default.OriginString = "(hex(aes_encrypt('x', 'k')))"
+	cols := reconstructColumnDefaults(t, mock, source, "alter column deptno set default 10")
+	key := FindColumn(cols, "deptno")
+	require.True(t, key.Primary)
+	require.True(t, key.Typ.AutoIncr)
+	require.False(t, key.Default.NullAbility)
+	require.Nil(t, key.Default.Expr)
+	require.Empty(t, key.Default.OriginString)
+	require.Equal(t, folded, FindColumn(cols, "dname").Default.Expr.GetLit().GetSval())
 }
 
 func TestReconstructionKeepsBoundColumnDefault(t *testing.T) {

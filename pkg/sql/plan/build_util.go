@@ -1665,6 +1665,14 @@ func cleanHint(sql, sqlMode string) string {
 	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(sqlMode))
 	defer mysql.PutScanner(scanner)
 	var out strings.Builder
+	isSpace := func(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+	// Join retained spans so adjacent comments introduce at most one separator.
+	writePart := func(part string) {
+		if n := out.Len(); n > 0 && part != "" && !isSpace(out.String()[n-1]) && !isSpace(part[0]) {
+			out.WriteByte(' ')
+		}
+		out.WriteString(part)
+	}
 	start := 0
 	for {
 		token, comment := scanner.ScanWithComments()
@@ -1672,16 +1680,15 @@ func cleanHint(sql, sqlMode string) string {
 			break
 		}
 		if token == mysql.COMMENT && strings.HasPrefix(comment, "/*") {
-			out.WriteString(sql[start : scanner.Pos-len(comment)])
-			out.WriteByte(' ') // Keep adjacent tokens separate.
+			writePart(sql[start : scanner.Pos-len(comment)])
 			start = scanner.Pos
 		}
 	}
 	if start == 0 {
 		return sql
 	}
-	out.WriteString(sql[start:])
-	return strings.TrimSpace(out.String())
+	writePart(sql[start:])
+	return out.String()
 }
 
 // RewriteCountNotNullColToStarcount rewrites count(not_null_col) to starcount (ObjName + Obj) on node.AggList

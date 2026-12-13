@@ -973,7 +973,9 @@ type CreateTable struct {
 func InheritedDefaults(table *planpb.TableDef) map[string]*planpb.Default {
 	var defaults map[string]*planpb.Default
 	for _, col := range table.GetCols() {
-		if col == nil || col.Hidden || col.Default.GetExpr() == nil {
+		// The reconstructed CREATE omits DEFAULT for AUTO_INCREMENT, even
+		// when ALTER COLUMN SET DEFAULT bound an expression on the target.
+		if col == nil || col.Hidden || col.Typ.AutoIncr || col.Default.GetExpr() == nil {
 			continue
 		}
 		if defaults == nil {
