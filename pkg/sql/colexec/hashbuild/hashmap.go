@@ -1332,6 +1332,9 @@ func (hb *HashmapBuilder) keepDiscardedRowsForDelete(proc *process.Process) erro
 	if err := hb.copyBuildBatch(deleteOnlyBat, proc); err != nil {
 		return err
 	}
+	if err := hb.Batches.FinishCopies(); err != nil {
+		return err
+	}
 
 	newRows := activeCount + len(discardedWithDeletes)
 	if hb.DelRows == nil {

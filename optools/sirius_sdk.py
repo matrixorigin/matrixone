@@ -226,18 +226,18 @@ def runtime_source(source, prefix):
 
 
 def mo_gpu_runtime(provider, sdk_libraries, repo=None):
-    """Record the actual GPU dependency closure selected by the built libmo."""
+    """Record the actual GPU dependency closure selected by the built libmocuvs."""
     repo = Path(__file__).resolve().parents[1] if repo is None else Path(repo)
-    libmo = repo / "cgo/libmo.so"
-    staged = repo / "lib/libmo.so"
-    if not libmo.is_file() or not staged.is_file() or digest(libmo) != digest(staged):
+    library = repo / "cgo/cuvs/libmocuvs.so"
+    staged = repo / "lib/libmocuvs.so"
+    if not library.is_file() or not staged.is_file() or digest(library) != digest(staged):
         raise ValueError("MO GPU native library is missing or not staged")
     prefix = Path(provider["prefix"])
     search = [
         str(prefix / "lib"),
         str(prefix / f"targets/{native_architecture()[1]}-linux/lib"),
         str(repo / "thirdparties/install/lib"),
-        str(repo / "cgo"),
+        str(repo / "cgo/cuvs"),
         str(repo / "lib"),
     ]
     environment = dict(os.environ)
@@ -245,11 +245,11 @@ def mo_gpu_runtime(provider, sdk_libraries, repo=None):
         search + ([environment["LD_LIBRARY_PATH"]] if environment.get("LD_LIBRARY_PATH") else [])
     )
     output = subprocess.run(
-        ["ldd", str(libmo)], check=True, capture_output=True, text=True, env=environment
+        ["ldd", str(library)], check=True, capture_output=True, text=True, env=environment
     ).stdout
     libraries = runtime_libraries(output, provider_prefix=prefix)
     gpu = {}
-    baseline_roots = (repo / "thirdparties/install/lib", repo / "cgo", repo / "lib")
+    baseline_roots = (repo / "thirdparties/install/lib", repo / "cgo/cuvs", repo / "lib")
     for name, path in libraries.items():
         if path.is_relative_to(prefix):
             source = runtime_source(path, prefix)
@@ -265,7 +265,7 @@ def mo_gpu_runtime(provider, sdk_libraries, repo=None):
     for required in ("libcuvs.so", "libcuvs_c.so", "libcudart.so.13"):
         if required not in gpu and required not in sdk_libraries:
             raise ValueError("MO GPU runtime dependency is missing: " + required)
-    return {"libmo": str(libmo), "libmo_sha256": digest(libmo), "runtime_libraries": gpu}
+    return {"library": str(library), "library_sha256": digest(library), "runtime_libraries": gpu}
 
 
 def verify_mo_native_generation(mode, mo_gpu, repo=None):
@@ -291,7 +291,6 @@ def verify_mo_native_generation(mode, mo_gpu, repo=None):
         str(repo / "cgo/mo-native-provenance"),
         "verify",
         str(repo),
-        mo_gpu["libmo"],
         "linux",
         goarch,
         "gpu",
@@ -323,7 +322,7 @@ def verify_pixi_provider(provider):
 def mo_baseline_libraries(repo=None):
     """Bind only native libraries freshly staged by MO's build owner."""
     repo = Path(__file__).resolve().parents[1] if repo is None else Path(repo)
-    sources = [repo / "cgo/libmo.so"]
+    sources = [repo / "cgo/cuvs/libmocuvs.so"]
     sources.extend((repo / "thirdparties/install/lib").glob("*.so*"))
     baseline = {}
     for source in sources:
@@ -469,8 +468,8 @@ def package(args):
     mo_gpu = provenance.get("mo_gpu")
     gpu_libraries = mo_gpu["runtime_libraries"] if mo_gpu is not None else {}
     if mo_gpu is not None:
-        expected = mo_gpu["libmo_sha256"]
-        if digest(mo_gpu["libmo"]) != expected or digest(output / "libmo.so") != expected:
+        expected = mo_gpu["library_sha256"]
+        if digest(mo_gpu["library"]) != expected or digest(output / "libmocuvs.so") != expected:
             raise ValueError("MO GPU native library changed while linking")
         for name, item in gpu_libraries.items():
             source = runtime_source(item["source"], prefix)
@@ -566,7 +565,7 @@ def verify_package(args):
             raise ValueError("MO baseline native library changed after packaging: " + name)
     mo_gpu = prepared.get("mo_gpu")
     if mo_gpu is not None:
-        if digest(mo_gpu["libmo"]) != mo_gpu["libmo_sha256"]:
+        if digest(mo_gpu["library"]) != mo_gpu["library_sha256"]:
             raise ValueError("MO GPU native library changed after packaging")
         prefix = Path(prepared["pixi_provider"]["prefix"])
         for name, item in mo_gpu["runtime_libraries"].items():

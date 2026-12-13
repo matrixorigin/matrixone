@@ -18,6 +18,52 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+// graphSelectOutput records how a select item without an alias was named before
+// its graph references became slots. columnName is the name ORDER BY and HAVING
+// may use for a direct column; it is empty for any other expression. The value
+// is immutable, so copies of the item share it.
+type graphSelectOutput struct {
+	heading    string
+	provenance headingProvenance
+	columnName string
+}
+
+func (o *graphSelectOutput) ImplicitHeading() string { return o.heading }
+
+func newGraphSelectOutput(expr tree.Expr) *graphSelectOutput {
+	output := &graphSelectOutput{}
+	output.heading, output.provenance = implicitSelectHeading(expr)
+	// HAVING also recognizes columns wrapped in unary plus. ORDER BY applies
+	// its own, narrower direct-column rule when resolving names.
+	if column, ok := havingDirectColumnExpr(expr); ok {
+		output.columnName = column.ColName()
+	}
+	return output
+}
+
+// graphSelectOutputOf returns the original name of a rewritten item. An
+// explicit alias replaces it.
+func graphSelectOutputOf(item *tree.SelectExpr) (*graphSelectOutput, bool) {
+	if item.As != nil && !item.As.Empty() {
+		return nil, false
+	}
+	output, ok := item.ImplicitOutput.(*graphSelectOutput)
+	return output, ok
+}
+
+// naturalSelectColumn returns the column name that a direct-column item
+// without an alias exposes to ORDER BY.
+func naturalSelectColumn(item *tree.SelectExpr) (string, bool) {
+	column, ok := unwrapParenExpr(item.Expr).(*tree.UnresolvedName)
+	if !ok || column.Star {
+		return "", false
+	}
+	if output, rewritten := graphSelectOutputOf(item); rewritten {
+		return output.columnName, output.columnName != ""
+	}
+	return column.ColName(), true
+}
+
 // subquery rewrites correlated graph references inside a SELECT statement.
 func (r *graphExprRewriter) subquery(s tree.SelectStatement) error {
 	switch v := s.(type) {
@@ -102,15 +148,41 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 			}
 		}
 	}
+	_, replacingSlots := r.values.(graphSlotValues)
 	for i := range c.Exprs {
-		if _, star := c.Exprs[i].Expr.(tree.UnqualifiedStar); star {
+		item := &c.Exprs[i]
+		if isGraphStar(item.Expr) {
 			continue
 		}
-		rewritten, err := r.expr(c.Exprs[i].Expr)
+		// A derived table or UNION exposes this heading to its consumers.
+		// Save it before rewriting in place, so SELECT a.id still exports id
+		// even when it becomes a reference to the slot named "a.id".
+		var before *graphSelectOutput
+		_, bareColumn := item.Expr.(*tree.UnresolvedName)
+		if replacingSlots && (item.As == nil || item.As.Empty()) {
+			before = newGraphSelectOutput(item.Expr)
+		}
+		rewritten, err := r.expr(item.Expr)
 		if err != nil {
 			return err
 		}
-		c.Exprs[i].Expr = rewritten
+		item.Expr = rewritten
+		if before == nil {
+			continue
+		}
+		after := newGraphSelectOutput(rewritten)
+		if after.heading == before.heading && after.columnName == before.columnName {
+			continue
+		}
+		if bareColumn {
+			// SELECT a.id names its output id both inside and outside this
+			// block, which is what SELECT a.id AS id means.
+			item.As = tree.NewCStr(before.heading, 1)
+			continue
+		}
+		// The heading of any other item is not a name its own block can use:
+		// an alias would let HAVING resolve a.id + 1 as a column.
+		item.ImplicitOutput = before
 	}
 	for _, w := range []*tree.Where{c.Where, c.Having} {
 		if w == nil {

@@ -550,7 +550,8 @@ func TestPropertyGraphInformationSchema(t *testing.T) {
 		pgExec(t, ctx, conn, "create database "+database, "use "+database,
 			"create table member (id int primary key, name varchar(8), age int)",
 			"create table dept (org int, id int, name varchar(8), primary key (org, id))",
-			"create table assign (id int primary key, member_id int, org int, dept_id int, since date)",
+			// COLUMNS preserves the base column's case, while the graph stores "since".
+			"create table assign (id int primary key, member_id int, org int, dept_id int, Since date)",
 			"create property graph staffing vertex tables ("+
 				"member as member key (id) label person properties (name, age) label named properties (name), "+
 				"dept as dept key (org, id) label named properties (name)) "+

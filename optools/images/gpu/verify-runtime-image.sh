@@ -31,7 +31,7 @@ fail() {
 
 [ -f /mo-service ] || fail "missing mo-service"
 [ -f /mocl_kernel64.fatbin ] || fail "missing CUDA fatbin"
-[ -f /usr/local/lib/libmo.so ] || fail "missing libmo.so"
+[ -f /usr/local/lib/libmocuvs.so ] || fail "missing libmocuvs.so"
 [ -f /usr/local/lib/xcall_sdk.so ] || fail "missing xcall_sdk.so"
 [ -d /usr/local/share/jieba ] || fail "missing jieba dictionary"
 [ "${MO_JIEBA_DICT_DIR:-}" = /usr/local/share/jieba ] || fail "wrong jieba dictionary path"
