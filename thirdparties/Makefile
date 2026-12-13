@@ -38,7 +38,7 @@ XXHASH_DIR=xxHash-0.8.3
 XXHASH_TAR=$(XXHASH_DIR).tar.gz
 XXHASH_TMP=_xxhash_build
 PBITMAP_DIR=_pbitmap_build
-PBITMAP_TAR=pbitmap-20261213.tar.gz
+PBITMAP_TAR=pbitmap-20261213.1.tar.gz
 JEMALLOC_DIR=_jemalloc_build
 JEMALLOC_TAR=jemalloc-5.3.1.tar.bz2
 JEMALLOC_SHA256=3826bc80232f22ed5c4662f3034f799ca316e819103bdc7bb99018a421706f92
@@ -164,24 +164,18 @@ endif
 	rm -rf $(STRINGZILLA_DIR)
 	rm -rf $(USEARCH_DIR)
 
-# pbitmap (github.com/cpegeric/pbitmap, tag v20261213) is the paged bitmap of the
-# exact integer membership. It is built with -fPIC: the XCall SDK and libmocuvs
-# link it into shared libraries. Its target CPU is that of cgo/ and the XCall SDK:
-# haswell on x86_64, the compiler's default on arm64 (armv8-a for Linux), never
-# the build host's CPU.
-ifeq ($(UNAME_M),x86_64)
-PBITMAP_MARCH := -march=haswell
-else
-PBITMAP_MARCH :=
-endif
+# pbitmap (github.com/cpegeric/pbitmap, tag v20261213.1) is the paged bitmap of
+# the exact integer membership, built by its own Makefile: -fPIC (the XCall SDK and
+# libmocuvs link it into shared libraries), -march=haswell on x86_64 and
+# -march=armv8-a on arm64.
 pbitmap: install/lib/libpbitmap.a
 
 install/lib/libpbitmap.a: $(PBITMAP_TAR) | init
 	rm -rf $(PBITMAP_DIR)
 	mkdir -p $(PBITMAP_DIR)
 	tar xzf $(PBITMAP_TAR) -C $(PBITMAP_DIR) --strip-components=1
-	$(CC) $(CFLAGS) -O3 -std=gnu11 -fPIC $(PBITMAP_MARCH) -I$(PBITMAP_DIR)/include -c $(PBITMAP_DIR)/src/pbitmap.c -o $(PBITMAP_DIR)/pbitmap.o
-	$(AR) rcs install/lib/libpbitmap.a $(PBITMAP_DIR)/pbitmap.o
+	$(MAKE) -C $(PBITMAP_DIR) lib CC="$(CC)"
+	cp $(PBITMAP_DIR)/build/libpbitmap.a install/lib/libpbitmap.a
 	cp $(PBITMAP_DIR)/include/pbitmap.h install/include/pbitmap.h
 	rm -rf $(PBITMAP_DIR)
 
