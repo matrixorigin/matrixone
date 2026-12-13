@@ -288,6 +288,11 @@ func (s graphScope) property(ctx context.Context, name *tree.UnresolvedName) (tr
 	return &graphPropertyNull{UnresolvedName: name, typ: typ}, nil
 }
 
+// A table rewrite or view binding can change the visible key or its multiplicity.
+func (builder *QueryBuilder) canShareGraphScan(ctx *BindContext) bool {
+	return ctx.remapOption == nil && len(ctx.viewPath) == 0 && builder.GetContext().Value(viewSchemaContextKey{}) == nil
+}
+
 // graphEdgeUsesVertexRow proves that an edge endpoint reads the very row of
 // the vertex it joins: the same ordinary base table in the same database and
 // snapshot, with the endpoint columns equal to the complete non-null primary
@@ -296,8 +301,7 @@ func (builder *QueryBuilder) graphEdgeUsesVertexRow(ctx *BindContext, database s
 	if endpoint.vertex != vertex || edge.table != vertex.table || len(vertex.key) == 0 || len(vertex.key) != len(endpoint.columns) {
 		return false, nil
 	}
-	// A table rewrite or view binding can change the visible key or its multiplicity.
-	if ctx.remapOption != nil || len(ctx.viewPath) != 0 || builder.GetContext().Value(viewSchemaContextKey{}) != nil {
+	if !builder.canShareGraphScan(ctx) {
 		return false, nil
 	}
 	for i, key := range vertex.key {

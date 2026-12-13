@@ -697,6 +697,9 @@ func TestLegacyFloatSessionProjectionMatchesBinding(t *testing.T) {
 						compiler.GetProcess().GetSessionInfo().LCTimeNames = lc
 						bound, err := bindTableDumpExpression(compiler, source, item, ast, search.increment, search.mode, &tableDumpDefaultSession{})
 						require.NoError(t, err, "precision=%d format=%d zone=%v locale=%s", precision, format, tz, lc)
+						if tz == time.UTC && lc == "en_US" {
+							require.True(t, proto.Equal(folded, bound), "session replay changed the discovery binding at precision=%d format=%d", precision, format)
+						}
 						possible, err := probe.matches(compiler, budget)
 						require.NoError(t, err, "precision=%d format=%d zone=%v locale=%s", precision, format, tz, lc)
 						require.Equal(t, sameLegacyFloatOrigin(item.expr, bound), possible, "precision=%d sql=%s format=%d zone=%v locale=%s", precision, sql, format, tz, lc)
