@@ -75,13 +75,13 @@ func TestCanonicalDistinctSpillRestorePreservesMembershipKey(t *testing.T) {
 			duplicateValues := tc.newValues(t, mp)
 			source := newCountColumnExec(
 				mp, AggIdOfCountColumn, true, tc.argTypes,
-			).(*countColumnExec)
+			).(*groupAggExec)
 			decoded := newCountColumnExec(
 				mp, AggIdOfCountColumn, true, tc.argTypes,
-			).(*countColumnExec)
+			).(*groupAggExec)
 			restored := newCountColumnExec(
 				mp, AggIdOfCountColumn, true, tc.argTypes,
-			).(*countColumnExec)
+			).(*groupAggExec)
 			defer func() {
 				source.Free()
 				decoded.Free()

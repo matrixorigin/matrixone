@@ -1,24 +1,32 @@
 # The XCall SDK: xcall_sdk.so, loaded by mo-service with purego.
 # See docs/sql/xcall-sdk.md. Nothing here links into Go.
+#
+# It also carries the usearch filtered search (usearch_search.c), so it links
+# libusearch_c. Its run path finds that library beside it (lib/ of an install)
+# or in the source tree's thirdparties; a process that already loaded
+# libusearch_c (mo-service does) shares that copy by soname.
 
 UNAME_M := $(shell uname -m)
 UNAME_S := $(shell uname -s)
 CC ?= gcc
 XC_CC = $(CC)
 
-# Same optimization as the kernels had in libmo; the result's domain is
+# The kernels' optimization; the result's domain is
 # checked in Go, so IEEE strictness is not needed here.
 OPT_LV := -O3 -ffast-math -ftree-vectorize -funroll-loops
-CFLAGS = -std=c11 -g $(OPT_LV) -Wall -Werror -fPIC -fvisibility=hidden
-OBJS := xcall_sdk.o l2distance.o xcall_test_kernels.o
-LDFLAGS := -lm
+THIRDPARTY_DIR := ../../thirdparties/install
+CFLAGS = -std=c11 -g $(OPT_LV) -Wall -Werror -fPIC -fvisibility=hidden -I$(THIRDPARTY_DIR)/include
+OBJS := xcall_sdk.o l2distance.o xcall_test_kernels.o usearch_search.o
+LDFLAGS := -lm -L$(THIRDPARTY_DIR)/lib -lusearch_c
 TARGET_LIB := xcall_sdk.so
 
 ifeq ($(UNAME_S),Darwin)
 	TARGET_LIB := xcall_sdk.dylib
 	LDFLAGS += -dynamiclib -install_name @rpath/$(TARGET_LIB)
+	RPATH_FLAGS := -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/$(THIRDPARTY_DIR)/lib
 else
 	LDFLAGS += -shared
+	RPATH_FLAGS := -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,'$$ORIGIN/$(THIRDPARTY_DIR)/lib'
 endif
 
 ifeq ($(UNAME_M), x86_64)
@@ -28,10 +36,11 @@ endif
 ifeq ($(MO_CL_CUDA),1)
 	include ../gpu-toolchain.mk
 	XC_CC = $(MO_GPU_NVCC) -ccbin $(MO_GPU_CXX)
-	CFLAGS = -m64 -Xcompiler -fPIC -Xcompiler -fvisibility=hidden -DMO_CL_CUDA $(MO_GPU_CFLAGS) -O3
+	CFLAGS = -m64 -Xcompiler -fPIC -Xcompiler -fvisibility=hidden -DMO_CL_CUDA $(MO_GPU_CFLAGS) -O3 -I$(THIRDPARTY_DIR)/include
 	OBJS += l2distance_cuda.o
 	CUDA_OBJS := ../cuda/cuda.o
 	LDFLAGS += $(MO_GPU_LDFLAGS) -ldl
+	RPATH_FLAGS := -Xlinker -rpath -Xlinker '$$ORIGIN' -Xlinker -rpath -Xlinker '$$ORIGIN/$(THIRDPARTY_DIR)/lib'
 endif
 
 .PHONY: all clean debug cuda_objs
@@ -46,9 +55,9 @@ cuda_objs:
 endif
 
 $(TARGET_LIB): $(OBJS) $(CUDA_OBJS)
-	$(XC_CC) $(OBJS) $(CUDA_OBJS) $(LDFLAGS) -o $@
+	$(XC_CC) $(OBJS) $(CUDA_OBJS) $(LDFLAGS) $(RPATH_FLAGS) -o $@
 
-%.o: %.c xcall_sdk.h xcall_types.h l2distance.h xcall_cuda.h
+%.o: %.c xcall_sdk.h xcall_types.h l2distance.h xcall_cuda.h xcall_usearch.h ../membership.h
 	$(XC_CC) $(CFLAGS) -c $< -o $@
 
 debug: override OPT_LV := -O0

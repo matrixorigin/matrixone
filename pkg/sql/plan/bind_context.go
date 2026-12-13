@@ -96,6 +96,10 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		bc.mysqlConditionalBooleanContractsValid = parent.mysqlConditionalBooleanContractsValid
 		bc.existentialBlock = parent.existentialBlock
 		bc.subqueryNestingDepth = parent.subqueryNestingDepth
+		// Like parentQuery, skip scopes without a binder (set operations, WITH).
+		if parent.binder == nil {
+			bc.aggregateInputParent = parent.aggregateInputParent
+		}
 		bc.lower = parent.lower
 		bc.defaultDatabase = parent.defaultDatabase
 		bc.cteName = parent.cteName

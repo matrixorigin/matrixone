@@ -79,10 +79,7 @@ var wideDenseArgs = []wideDenseArg{
 
 func wideDenseAggExec(t *testing.T, exec AggFuncExec) *aggExec {
 	t.Helper()
-	switch e := exec.(type) {
-	case *sumAvgDecExec[types.Decimal128, types.Decimal256]:
-		return &e.aggExec
-	case *sumAvgDecExec[types.Decimal256, types.Decimal256]:
+	if e, ok := exec.(*groupAggExec); ok && e.def.Name == "sum_avg_decimal" {
 		return &e.aggExec
 	}
 	t.Fatalf("unexpected executor %T", exec)

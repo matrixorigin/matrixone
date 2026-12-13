@@ -16,6 +16,7 @@ package dependent_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -57,7 +59,7 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, previous)
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion119)
 	optimizer := plan2.NewMockOptimizer(true, proc)
-	stmts, err := mysql.Parse(proc.Ctx, `SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1`, 1)
+	stmts, err := mysql.Parse(proc.Ctx, `SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1 LIMIT 5`, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
 	p, err := plan2.BuildPlan(optimizer.CurrentContext(), stmts[0], false, nil)
@@ -105,6 +107,10 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Empty(t, opened)
+	// Demanding a limit or row expression for the first time is not an error.
+	var reports atomic.Int64
+	defer errutil.SetErrorReporter(errutil.GetReportErrorFunc())
+	errutil.SetErrorReporter(func(context.Context, error, int) { reports.Add(1) })
 	for range 2 {
 		func() {
 			op := &dependent.Operator{Template: template}
@@ -146,4 +152,5 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 		}()
 	}
 	require.Equal(t, map[int32]int{0: 2, 1: 8, 3: 6}, opened)
+	require.Zero(t, reports.Load())
 }

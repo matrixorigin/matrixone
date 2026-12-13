@@ -25,10 +25,13 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	// The compressed descriptor must agree with both generated Go contracts.
 	// Resolving a descriptor-only conflict by choosing either side loses one.
 	want := map[string]map[string]int32{
-		"Type":           {"numeric_attributes": 14},
-		"Function":       {"routine_call": 6},
-		"HashMapStats":   {"ranges": 11, "stringRanges": 12},
-		"Node":           {"dedup_key_exprs": 95, "mark_existence_only": 96, "unused1": 97, "read_policy": 98, "query_publication_ref": 200},
+		"Type":         {"numeric_attributes": 14},
+		"Function":     {"routine_call": 6},
+		"HashMapStats": {"ranges": 11, "stringRanges": 12},
+		"Node": {
+			"dedup_key_exprs": 95, "mark_existence_only": 96, "unused1": 97, "read_policy": 98,
+			"statement_shared_cte": 99, "invocation_shared_cte": 100, "query_publication_ref": 200,
+		},
 		"PreInsertUkCtx": {"key_diagnostic_exprs": 19},
 		"Query": {
 			"correlation": 19, "integer_precision": 20, "select_lock_references": 21,
@@ -48,23 +51,16 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	file := decodePlanDescriptor(t, proto.FileDescriptor("plan.proto"))
 	for _, message := range file.GetMessageType() {
 		if message.GetName() == "Node" {
-			for _, field := range []struct {
-				name   string
-				number int32
-			}{
-				{"adaptive_top_fallback_on_empty", 92},
-				{"query_publication_output", 99},
-			} {
-				require.Contains(t, message.GetReservedName(), field.name)
-				reserved := false
-				for _, span := range message.GetReservedRange() {
-					if span.GetStart() <= field.number && field.number < span.GetEnd() {
-						reserved = true
-						break
-					}
+			require.Contains(t, message.GetReservedName(), "adaptive_top_fallback_on_empty")
+			require.Contains(t, message.GetReservedName(), "query_publication_output")
+			reserved := false
+			for _, span := range message.GetReservedRange() {
+				if span.GetStart() <= 92 && 92 < span.GetEnd() {
+					reserved = true
+					break
 				}
-				require.True(t, reserved, "Node must reserve former %s tag %d", field.name, field.number)
 			}
+			require.True(t, reserved, "Node must reserve former adaptive_top_fallback_on_empty tag 92")
 		}
 		if message.GetName() == "Expr" || message.GetName() == "FoldVal" {
 			for _, field := range message.GetField() {
@@ -87,18 +83,24 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	require.Empty(t, want, "missing merged message descriptors")
 }
 
-func TestNodeReadPolicyAndQueryPublicationWireTags(t *testing.T) {
-	var readPolicy Node
-	// Field 98 is the upstream uint64 read policy. 528 combines SkipFullFilePreloads and ColumnPrefetch.
-	require.NoError(t, readPolicy.Unmarshal([]byte{0x90, 0x06, 0x90, 0x04}))
-	require.Equal(t, uint64(528), readPolicy.ReadPolicy)
-	require.Zero(t, readPolicy.QueryPublicationRef)
-
-	var publication Node
-	// Field 200 is the uint32 query publication reference. Use fixed wire bytes to lock the tag.
-	require.NoError(t, publication.Unmarshal([]byte{0xc0, 0x0c, 0x01}))
-	require.Equal(t, uint32(1), publication.QueryPublicationRef)
-	require.Zero(t, publication.ReadPolicy)
+func TestNodeMergedWireTags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire []byte
+		want Node
+	}{
+		// Read policy 528 combines SkipFullFilePreloads and ColumnPrefetch.
+		{"read_policy_98", []byte{0x90, 0x06, 0x90, 0x04}, Node{ReadPolicy: 528}},
+		{"statement_shared_cte_99", []byte{0x98, 0x06, 0x01}, Node{StatementSharedCte: true}},
+		{"invocation_shared_cte_100", []byte{0xa0, 0x06, 0x01}, Node{InvocationSharedCte: true}},
+		{"query_publication_ref_200", []byte{0xc0, 0x0c, 0x01}, Node{QueryPublicationRef: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var decoded Node
+			require.NoError(t, decoded.Unmarshal(tc.wire))
+			require.Equal(t, tc.want, decoded)
+		})
+	}
 }
 
 func TestMergedQueryMetadataRoundTrip(t *testing.T) {

@@ -35,7 +35,7 @@ func TestSumFullLocalTablePreservesGroups(t *testing.T) {
 					param := types.New(types.T_decimal128, 38, 0)
 					exec := makeSumAvgExec(mp, true, AggIdOfSum, false, param)
 					t.Cleanup(exec.Free)
-					require.IsType(t, &sumAvgDecExec[types.Decimal128, types.Decimal256]{}, exec)
+					requireKernel(t, exec, "sum_avg_decimal", types.T_decimal256)
 					require.NoError(t, exec.GroupGrow(901))
 					groups := make([]uint64, distinctGroups, distinctGroups+8)
 					for i := range groups {
@@ -167,7 +167,7 @@ func TestSumFullLocalTablePreservesDeferredOverflowOrder(t *testing.T) {
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) })
 	param := types.New(types.T_decimal256, 65, 0)
-	exec := makeSumAvgExec(mp, true, AggIdOfSum, false, param).(*sumAvgDecExec[types.Decimal256, types.Decimal256])
+	exec := makeSumAvgExec(mp, true, AggIdOfSum, false, param).(*groupAggExec)
 	t.Cleanup(exec.Free)
 	require.NoError(t, exec.GroupGrow(901))
 	// Inject a physically reachable wide partial accumulator without building

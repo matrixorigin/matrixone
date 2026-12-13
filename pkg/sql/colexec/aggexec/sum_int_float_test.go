@@ -165,9 +165,9 @@ func TestGroupSumMatchesTheCountingExecutor(t *testing.T) {
 							got, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
 							require.NoError(t, err)
 							if arg.wide {
-								require.IsType(t, newGroupSum128Exec(mp, AggIdOfSum, arg.typ), got)
+								require.Equal(t, "sum128", defName(got))
 							} else {
-								require.IsType(t, newGroupSum64Exec(mp, AggIdOfSum, arg.typ), got)
+								require.Equal(t, "sum64", defName(got))
 							}
 							require.NoError(t, got.GroupGrow(groups))
 							return got
@@ -296,8 +296,7 @@ func TestGroupSumOutOfRange(t *testing.T) {
 					groups = AggBatchSize + 1
 				}
 				require.NoError(t, exec.GroupGrow(groups))
-				base, ok := exec.(interface{ singleGroupReuseState() (*aggExec, bool) }).singleGroupReuseState()
-				require.True(t, ok)
+				base := &exec.(*groupAggExec).aggExec
 				state := base.state[0].vecs[0]
 				tc.start(state)
 				state.UnsetNull(0)
@@ -382,8 +381,7 @@ func TestGroupSumFillAddsAGroupOnce(t *testing.T) {
 					groups = AggBatchSize + 1
 				}
 				require.NoError(t, exec.GroupGrow(groups))
-				base, ok := exec.(interface{ singleGroupReuseState() (*aggExec, bool) }).singleGroupReuseState()
-				require.True(t, ok)
+				base := &exec.(*groupAggExec).aggExec
 				state := base.state[0].vecs[0]
 				vector.MustFixedColNoTypeCheck[int64](state)[0] = tc.start
 				state.UnsetNull(0)
@@ -435,8 +433,7 @@ func TestGroupSumFillAddsAGroupOnce(t *testing.T) {
 		exec, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, typ)
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(2))
-		base, ok := exec.(interface{ singleGroupReuseState() (*aggExec, bool) }).singleGroupReuseState()
-		require.True(t, ok)
+		base := &exec.(*groupAggExec).aggExec
 		state := base.state[0].vecs[0]
 		vector.MustFixedColNoTypeCheck[uint64](state)[0] = math.MaxUint64 - 5
 		state.UnsetNull(0)
