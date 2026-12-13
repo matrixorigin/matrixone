@@ -98,14 +98,20 @@ func (preInsertUnique *PreInsertUnique) initBuf(bat *batch.Batch, uniqueColumnPo
 
 func (preInsertUnique *PreInsertUnique) Call(proc *process.Process) (vm.CallResult, error) {
 	analyzer := preInsertUnique.OpAnalyzer
-	if preInsertUnique.PreInsertCtx.GetOdkuActions() != nil && preInsertUnique.ctr.failed {
-		return vm.CancelResult, moerr.NewInternalError(proc.Ctx, "ODKU actions require Reset after a failed attempt")
-	}
 	if preInsertUnique.PreInsertCtx.GetOdkuActions() != nil {
-		result, err := preInsertUnique.callODKUActions(proc)
-		if err != nil {
-			preInsertUnique.ctr.failed = true
+		if preInsertUnique.ctr.failed {
+			return vm.CancelResult, moerr.NewInternalError(proc.Ctx, "ODKU actions require Reset after a failed attempt")
 		}
+		// An error or panic can leave key claims ahead of their images.
+		// Only a successful Call may resume the ordered action stream.
+		completed := false
+		defer func() {
+			if !completed {
+				preInsertUnique.ctr.failed = true
+			}
+		}()
+		result, err := preInsertUnique.callODKUActions(proc)
+		completed = err == nil
 		if mpool.AllocationFailureReasonOf(err) == mpool.AllocationFailureCapacity && !mpool.IsMPoolCapacityFailure(err) {
 			err = moerr.NewResourceExhaustedf(proc.Ctx, "ODKU statement memory budget exceeded")
 		}

@@ -121,12 +121,15 @@ func TestODKUActionsOrderPriorityAndReset(t *testing.T) {
 		first := odkuActionInput(t, proc, [][9]int64{{1, 10, 3, 1}, {99, 10, 5, 2}})
 		second := odkuActionInput(t, proc, [][9]int64{{3, 30, 11, 3, 3, 3, 3, 30, 7}, {1, 30, 2, 4, 0, 3, 3, 30, 7}})
 		child.WithBatchs([]*batch.Batch{first, second})
+		var retained uint64
+		child.WithEndOfDataCallback(func() { retained = account.Snapshot().Used })
 		require.NoError(t, a.Prepare(proc))
 		out, err := a.Call(proc)
 		require.NoError(t, err)
 		require.NotNil(t, out.Batch)
 		require.Len(t, out.Batch.Vecs, len(a.PreInsertCtx.OdkuActions.SourceColumns)+len(a.PreInsertCtx.OdkuActions.OldColumns))
 		require.Equal(t, 2, out.Batch.RowCount())
+		require.Equal(t, retained, account.Snapshot().Used, "a complete final result requires no second allocation")
 		require.Equal(t, []int64{1, 3}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[0]))
 		require.Equal(t, []int64{10, 30}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[1]))
 		require.Equal(t, []int64{10, 18}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[2]))
@@ -292,25 +295,31 @@ func TestODKUActionsCheckFailureThenReset(t *testing.T) {
 }
 
 func TestODKUBulkAdmissionFailureAfterKeyClaims(t *testing.T) {
-	for _, workload := range []string{"single key insert", "multiple key insert", "snapshot update"} {
-		t.Run(workload, func(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		keys, originals int
+	}{
+		{"single key insert", 1, 0},
+		{"multiple key insert", 2, 0},
+		{"snapshot update", 2, 2},
+		{"update and insert", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			a, proc, child, account := odkuActionFixture(t, 256<<10)
 			c := a.PreInsertCtx.OdkuActions
-			existing := workload == "snapshot update"
-			if workload == "single key insert" {
-				c.Constraints = c.Constraints[:1]
-			}
+			c.Constraints = c.Constraints[:tc.keys]
 			varchar := types.T_varchar.ToType()
 			textType := plan.Type{Id: int32(varchar.Oid), Width: varchar.Width, Scale: varchar.Scale}
 			c.SourceColumns[2].Typ, c.OldColumns[2].Typ = textType, textType
 			c.UpdateExprs[0] = &plan.Expr{Typ: textType, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 2}}}
 			rows := [][9]int64{{1, 10, 0, 1}, {2, 20, 0, 2}}
-			if existing {
-				rows = [][9]int64{{1, 10, 0, 1, 1, 1, 1, 10}, {2, 20, 0, 2, 2, 2, 2, 20}}
+			for i := range tc.originals {
+				k := int64(i + 1)
+				rows[i] = [9]int64{k, 10 * k, 0, k, k, k, k, 10 * k}
 			}
 			input := odkuActionInput(t, proc, rows)
-			if existing {
-				require.NoError(t, vector.SetFixedAtNoTypeCheck(input.Vecs[9], 1, types.Rowid{0: 4}))
+			for i := range tc.originals {
+				require.NoError(t, vector.SetFixedAtNoTypeCheck(input.Vecs[9], i, types.Rowid{0: byte(i + 1)}))
 			}
 			input.Vecs[2].Free(proc.Mp())
 			input.Vecs[2] = vector.NewVec(varchar)
@@ -325,12 +334,14 @@ func TestODKUBulkAdmissionFailureAfterKeyClaims(t *testing.T) {
 			out, err := a.Call(proc)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM), "%v", err)
 			require.Nil(t, out.Batch)
-			if existing {
-				require.Equal(t, uint64(2), a.ctr.actionRows.originKey.index.GroupCount())
+			if tc.originals > 0 {
+				require.NotNil(t, a.ctr.actionRows.originKey.index)
+				require.Equal(t, uint64(tc.originals), a.ctr.actionRows.originKey.index.GroupCount())
 			} else {
-				for i := range c.Constraints {
-					require.Equal(t, uint64(2), a.ctr.acceptedKeys[i].index.GroupCount())
-				}
+				require.Nil(t, a.ctr.actionRows.originKey.index)
+			}
+			for i := range c.Constraints {
+				require.Equal(t, uint64(len(rows)-tc.originals), a.ctr.acceptedKeys[i].index.GroupCount())
 			}
 			require.Zero(t, a.ctr.actionRows.images.RowCount())
 			_, err = a.Call(proc)
@@ -1010,6 +1021,11 @@ func TestODKUFinalOutputFailureNeverPublishesPartialColumns(t *testing.T) {
 	for row := range input {
 		input[row] = [9]int64{int64(row + 1), int64(row + 1), 1, int64(row + 1)}
 	}
+	// An unchanged original must be filtered out, so the writer needs a
+	// selected prefix even when the whole retained batch fits its quota.
+	want := len(input)
+	id := int64(want + 1)
+	input = append(input, [9]int64{id, id, 0, id, id, id, id, id, 7})
 	child.WithBatchs([]*batch.Batch{odkuActionInput(t, proc, input)})
 	var filler []byte
 	t.Cleanup(func() {
@@ -1020,7 +1036,8 @@ func TestODKUFinalOutputFailureNeverPublishesPartialColumns(t *testing.T) {
 	child.WithEndOfDataCallback(func() {
 		// All actions have finished, but final output has not begun. Admit
 		// its first column and deny the next, using the real native budget.
-		require.NoError(t, a.ctr.buf.Vecs[0].PreExtend(len(input), proc.Mp()))
+		require.NoError(t, a.initODKUOutput())
+		require.NoError(t, a.ctr.buf.Vecs[0].PreExtend(want, proc.Mp()))
 		used := account.Snapshot().Used
 		var err error
 		filler, err = proc.Mp().AllocAccounted(int(limit-used-64), account, mpool.AllocationOwnerMin, preInsertUniqueAllocationSiteRetainedData)
@@ -1030,7 +1047,7 @@ func TestODKUFinalOutputFailureNeverPublishesPartialColumns(t *testing.T) {
 	out, err := a.Call(proc)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM), "%v", err)
 	require.Nil(t, out.Batch)
-	require.Equal(t, len(input), a.ctr.buf.Vecs[0].Length(), "the failure is after a successful column")
+	require.Equal(t, want, a.ctr.buf.Vecs[0].Length(), "the failure is after a successful column")
 	require.Zero(t, a.ctr.buf.RowCount(), "publication occurs only after every column succeeds")
 	require.Zero(t, a.ctr.actions.finalRow)
 	_, err = a.Call(proc)
@@ -1044,7 +1061,7 @@ func TestODKUFinalOutputFailureNeverPublishesPartialColumns(t *testing.T) {
 	require.NoError(t, a.Prepare(proc))
 	out, err = a.Call(proc)
 	require.NoError(t, err)
-	require.Equal(t, len(input), out.Batch.RowCount(), "reset permits a clean successful attempt")
+	require.Equal(t, want, out.Batch.RowCount(), "reset permits a clean successful attempt")
 }
 
 func TestODKUOutputBitmapAdmissionUsesSelectedRows(t *testing.T) {
@@ -1090,6 +1107,7 @@ func TestODKUOutputBitmapAdmissionUsesSelectedRows(t *testing.T) {
 					require.False(t, v.IsNull(first-1))
 					require.True(t, v.IsNull(first))
 				}
+				require.NoError(t, a.initODKUOutput())
 				for _, v := range a.ctr.buf.Vecs {
 					require.NoError(t, v.PreExtend(first, proc.Mp()))
 				}

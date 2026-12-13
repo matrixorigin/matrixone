@@ -15,8 +15,8 @@
 package proxy
 
 import (
+	"container/list"
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -27,82 +27,26 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 )
 
 const (
-	defaultMaxNumTotal     = 1024
-	defaultMaxNumPerTenant = 128
-	defaultConnTimeout     = time.Hour * 12
+	defaultMaxNumTotal       = 1024
+	defaultMaxNumPerTenant   = 128
+	defaultConnTimeout       = time.Hour * 12
+	cacheMaintenanceInterval = time.Minute
+	minColdReturnHistory     = 64
+	// At balanced capacity, remember a cold return through five maintenance
+	// ticks (normally five minutes) so spaced reconnects can earn a slot.
+	// The bounded history may evict a key sooner under distinct-key churn.
+	coldReturnWindow = 5
 	// The SQL used to reset connection ID of the reused connection.
 	// TODO(volgariver6): how to make this SQL could only be
 	// executed by internal request, but not external user?
 	setConnectionIDSQL = "/* cloud_nonuser */ SET CONNECTION ID TO %d"
 )
-
-// OpStrategy is the strategy to the operation of the connection on the store.
-type OpStrategy uint8
-
-const (
-	// OpFIFO means that pop the connection entry which is pushed firstly.
-	OpFIFO OpStrategy = 0
-)
-
-// EntryOperation contains the operations of the entry in the store.
-// Locked is required before the operations are called.
-type EntryOperation interface {
-	// push is the operator to push the connection entry into the store.
-	push(store *cacheStore, conn *serverConnAuth, postPush func())
-	// pop is the operator to pop the connection entry from the store.
-	pop(store *cacheStore, postPop func()) *serverConnAuth
-	// peek is the operator to peek the connection entry in the store.
-	peek(store *cacheStore) *serverConnAuth
-}
-
-// entryOpFIFO is the first-in-first-out operator of the connection entry.
-type entryOpFIFO struct{}
-
-// push implements the EntryOperation interface.
-func (o *entryOpFIFO) push(store *cacheStore, conn *serverConnAuth, postPush func()) {
-	if store == nil {
-		return
-	}
-	store.connections = append(store.connections, conn)
-	if postPush != nil {
-		postPush()
-	}
-}
-
-// pop implements the EntryOperation interface.
-func (o *entryOpFIFO) pop(store *cacheStore, postPop func()) *serverConnAuth {
-	if store == nil || len(store.connections) == 0 {
-		return nil
-	}
-	sc := store.connections[0]
-	store.connections = store.connections[1:]
-	if postPop != nil {
-		postPop()
-	}
-	return sc
-}
-
-// peek implements the EntryOperation interface.
-func (o *entryOpFIFO) peek(store *cacheStore) *serverConnAuth {
-	if store == nil || len(store.connections) == 0 {
-		return nil
-	}
-	return store.connections[0]
-}
-
-// ConnOperator is the type of connection operator. It is a map
-// which key is operation strategy and value is the entry operation.
-type ConnOperator map[OpStrategy]EntryOperation
-
-// connOperator contains all strategies of operators.
-var connOperator ConnOperator = map[OpStrategy]EntryOperation{
-	OpFIFO: &entryOpFIFO{},
-}
 
 // Authenticator is used to check if the connection is ok to use,
 // which is mainly password-check for now.
@@ -134,6 +78,7 @@ type serverConnAuth struct {
 	ServerConn
 	Authenticator
 	closeOnce sync.Once
+	queuedAt  uint64
 }
 
 // newServerConnAuth creates a new server connection entry with authenticator.
@@ -152,35 +97,96 @@ func (s *serverConnAuth) close() error {
 	return err
 }
 
-func (s *serverConnAuth) ExecStmtContext(
-	ctx context.Context,
-	stmt internalStmt,
-	resp chan<- []byte,
-) (bool, error) {
-	return execStmtWithContext(ctx, s.ServerConn, stmt, resp)
-}
-
-// cacheStore is the storage which stores the cached connections.
+// cacheStore holds the idle FIFO queues for a single tenant and label hash.
 type cacheStore struct {
-	connections []*serverConnAuth
+	queues map[cacheProfile][]*serverConnAuth
+	size   int
 }
 
-// newCacheStore creates a new cacheStore.
-func newCacheStore() *cacheStore {
-	return &cacheStore{}
-}
-
-// count returns the connection number in the store.
 func (s *cacheStore) count() int {
 	if s == nil {
 		return 0
 	}
-	return len(s.connections)
+	return s.size
+}
+
+func (s *cacheStore) push(profile cacheProfile, sc *serverConnAuth) {
+	s.queues[profile] = append(s.queues[profile], sc)
+	s.size++
+}
+
+func (s *cacheStore) pop(profile cacheProfile) *serverConnAuth {
+	queue := s.queues[profile]
+	sc := queue[0]
+	queue[0] = nil
+	if len(queue) == 1 {
+		delete(s.queues, profile)
+	} else {
+		s.queues[profile] = queue[1:]
+	}
+	s.size--
+	return sc
+}
+
+func (s *cacheStore) checkout(profile cacheProfile) *serverConnAuth {
+	if s == nil {
+		return nil
+	}
+	queue, unprofiled := s.queues[profile], s.queues[cacheProfile{}]
+	// Preserve FIFO for ServerConn implementations without a negotiated profile.
+	if len(unprofiled) > 0 && (len(queue) == 0 || unprofiled[0].queuedAt < queue[0].queuedAt) {
+		return s.pop(cacheProfile{})
+	}
+	if len(queue) > 0 {
+		return s.pop(profile)
+	}
+	return nil
+}
+
+// cacheDonor identifies the queue to evict from.
+type cacheDonor struct {
+	key     cacheKey
+	profile cacheProfile
+	queue   []*serverConnAuth
+}
+
+// consider selects the largest eligible profile queue within a bucket.
+func (d *cacheDonor) consider(key cacheKey, store *cacheStore, incoming int, singleSlot bool) {
+	for other, queue := range store.queues {
+		// A move that only swaps the larger queue would be reversed by the
+		// next return. A cache (or bucket) with one slot must be able to switch.
+		if !other.negotiated || len(queue) <= incoming ||
+			(len(queue) == incoming+1 && !singleSlot) {
+			continue
+		}
+		if len(queue) > len(d.queue) ||
+			(len(queue) == len(d.queue) && queue[0].queuedAt < d.queue[0].queuedAt) {
+			*d = cacheDonor{key: key, profile: other, queue: queue}
+		}
+	}
+}
+
+func (d *cacheDonor) considerOldest(key cacheKey, store *cacheStore) {
+	for profile, queue := range store.queues {
+		if d.queue == nil || queue[0].queuedAt < d.queue[0].queuedAt {
+			*d = cacheDonor{key: key, profile: profile, queue: queue}
+		}
+	}
 }
 
 // cacheKey is the key used to distinguish connections. Connections with
 // same cacheKey is stored in the same bucket.
 type cacheKey = LabelHash
+
+type cacheDemandKey struct {
+	key     cacheKey
+	profile cacheProfile
+}
+
+type coldReturn struct {
+	epoch  uint8
+	recent *list.Element
+}
 
 // ConnCache is the interface which managed the server connections.
 type ConnCache interface {
@@ -213,17 +219,22 @@ type connCache struct {
 	// the cache store.
 	mu struct {
 		sync.Mutex
-		cache    map[cacheKey]*cacheStore
-		allConns map[ServerConn]*serverConnAuth
-		closed   bool
+		cache             map[cacheKey]*cacheStore
+		allConns          map[ServerConn]*serverConnAuth
+		sequence          uint64
+		coldReturns       map[cacheDemandKey]coldReturn
+		coldReturnEpoch   uint8
+		recentColdReturns list.List
+		closed            bool
 	}
+	// Register retirements under mu when detaching entries from allConns.
+	// Close seals admission under mu before waiting for them.
+	retiringWG sync.WaitGroup
+	closeDone  chan struct{}
 	// resetSessionFunc is the function used to reset session.
 	resetSessionFunc func(ServerConn) ([]byte, error)
 	// connTimeout is the timeout for all connections in cache.
 	connTimeout time.Duration
-	// OpStrategy is the strategy to operate a connection on the store.
-	// There is only one strategy for now, which is OpFirst.
-	opStrategy OpStrategy
 	// moCluster is the cluster service instance.
 	moCluster clusterservice.MOCluster
 	// queryClient is the client which could send RPC request to
@@ -290,7 +301,7 @@ func withCanReuseCN(f func(*CNServer, clientInfo) bool) connCacheOption {
 
 func newConnCache(
 	ctx context.Context, sid string, logger *log.MOLogger, opts ...connCacheOption,
-) ConnCache {
+) *connCache {
 	var mc clusterservice.MOCluster
 	v, ok := runtime.ServiceRuntime(sid).GetGlobalVariables(runtime.ClusterService)
 	if ok {
@@ -302,14 +313,15 @@ func newConnCache(
 		maxNumTotal:     defaultMaxNumTotal,
 		maxNumPerTenant: defaultMaxNumPerTenant,
 		connTimeout:     defaultConnTimeout,
-		opStrategy:      OpFIFO,
 		moCluster:       mc,
 		authConstructor: newPwdAuthenticator,
+		closeDone:       make(chan struct{}),
 	}
 	// Set the default resetSession function.
 	cc.resetSessionFunc = cc.resetSession
 	cc.mu.cache = make(map[cacheKey]*cacheStore)
 	cc.mu.allConns = make(map[ServerConn]*serverConnAuth)
+	cc.mu.coldReturns = make(map[cacheDemandKey]coldReturn)
 	for _, opt := range opts {
 		opt(cc)
 	}
@@ -346,75 +358,342 @@ func (c *connCache) resetSession(sc ServerConn) ([]byte, error) {
 	return resp.ResetSessionResponse.AuthString, nil
 }
 
-// canPushLocked reports whether sc can be added to key. c.mu must be held.
-// Push checks this both before and after resetSession because the network call
-// deliberately runs without the cache mutex.
-func (c *connCache) canPushLocked(key cacheKey, sc ServerConn) bool {
-	if c.mu.closed || len(c.mu.allConns) >= c.maxNumTotal {
-		return false
-	}
-	if _, ok := c.mu.allConns[sc]; ok {
-		return false
+func (c *connCache) canPushLocked(sc ServerConn) bool {
+	_, present := c.mu.allConns[sc]
+	return !c.mu.closed && !present
+}
+
+func (c *connCache) fullLocked(key cacheKey) bool {
+	return len(c.mu.allConns) >= c.maxNumTotal || c.mu.cache[key].count() >= c.maxNumPerTenant
+}
+
+func (c *connCache) donorLocked(key cacheKey, profile cacheProfile) cacheDonor {
+	var donor cacheDonor
+	if !profile.negotiated || c.maxNumTotal <= 0 || c.maxNumPerTenant <= 0 {
+		return donor
 	}
 	store := c.mu.cache[key]
-	return store == nil || len(store.connections) < c.maxNumPerTenant
+	if store != nil {
+		donor.consider(key, store, len(store.queues[profile]), c.maxNumPerTenant == 1 || c.maxNumTotal == 1)
+		if donor.queue != nil || store.count() >= c.maxNumPerTenant {
+			return donor
+		}
+	}
+
+	// At the global limit, compare bucket totals across all profiles. A
+	// transfer must reduce the imbalance unless the cache only has one slot.
+	incoming := store.count()
+	largest := 0
+	for otherKey, otherStore := range c.mu.cache {
+		size := otherStore.count()
+		if otherKey == key || size < largest || size <= incoming ||
+			(size == incoming+1 && c.maxNumTotal != 1) {
+			continue
+		}
+		for otherProfile, queue := range otherStore.queues {
+			if size > largest || queue[0].queuedAt < donor.queue[0].queuedAt {
+				donor = cacheDonor{key: otherKey, profile: otherProfile, queue: queue}
+				largest = size
+			}
+		}
+	}
+	return donor
+}
+
+func (c *connCache) turnoverDonorLocked(demand cacheDemandKey) cacheDonor {
+	var donor cacheDonor
+	if !demand.profile.negotiated || c.maxNumTotal <= 0 || c.maxNumPerTenant <= 0 {
+		return donor
+	}
+	store := c.mu.cache[demand.key]
+	if store != nil && len(store.queues[demand.profile]) != 0 {
+		return donor
+	}
+	if _, seen := c.mu.coldReturns[demand]; !seen {
+		c.rememberColdReturnLocked(demand)
+		return donor
+	}
+	if store.count() >= c.maxNumPerTenant {
+		donor.considerOldest(demand.key, store)
+		return donor
+	}
+	// At the global limit, even another profile in this bucket can donate.
+	for key, store := range c.mu.cache {
+		donor.considerOldest(key, store)
+	}
+	return donor
+}
+
+func (c *connCache) rememberColdReturnLocked(demand cacheDemandKey) {
+	// Keep the full recent window for newcomers. Hold up to half that many
+	// older keys until maintenance so a burst of first returns cannot
+	// immediately erase earlier demand. Neither queue owns connections.
+	limit := max(minColdReturnHistory, c.maxNumTotal)
+	recent := &c.mu.recentColdReturns
+	if recent.Len() == limit {
+		oldest := recent.Front()
+		key := oldest.Value.(cacheDemandKey)
+		if len(c.mu.coldReturns)-recent.Len() < limit/2 {
+			entry := c.mu.coldReturns[key]
+			entry.recent = nil
+			c.mu.coldReturns[key] = entry
+			recent.Remove(oldest)
+		} else {
+			c.forgetColdReturnLocked(key)
+		}
+	}
+	c.mu.coldReturns[demand] = coldReturn{
+		epoch:  c.mu.coldReturnEpoch,
+		recent: recent.PushBack(demand),
+	}
+}
+
+func (c *connCache) forgetColdReturnLocked(demand cacheDemandKey) {
+	if element := c.mu.coldReturns[demand].recent; element != nil {
+		c.mu.recentColdReturns.Remove(element)
+	}
+	delete(c.mu.coldReturns, demand)
+}
+
+// admit checks capacity before session reset and rechecks when publishing entry.
+func (c *connCache) admit(key cacheKey, profile cacheProfile, sc ServerConn, entry *serverConnAuth) bool {
+	c.mu.Lock()
+	if !c.canPushLocked(sc) {
+		c.mu.Unlock()
+		return false
+	}
+	var working map[string]bool
+	cutoff := c.mu.sequence
+	if c.fullLocked(key) && c.moCluster != nil && len(c.mu.cache) > 0 {
+		c.mu.Unlock()
+		working = c.workingCNs(c.ctx)
+		c.mu.Lock()
+		if !c.canPushLocked(sc) {
+			c.mu.Unlock()
+			return false
+		}
+	}
+
+	var retiring []*serverConnAuth
+	defer func() { c.unlockAndRetire(retiring) }()
+	if c.fullLocked(key) {
+		retiring = c.reclaimLocked(key, len(c.mu.allConns) >= c.maxNumTotal, working, cutoff)
+	}
+	if c.fullLocked(key) {
+		donor := c.donorLocked(key, profile)
+		if donor.queue == nil {
+			donor = c.turnoverDonorLocked(cacheDemandKey{key: key, profile: profile})
+		}
+		if donor.queue == nil {
+			return false
+		}
+		if entry != nil {
+			store := c.mu.cache[donor.key]
+			victim := store.pop(donor.profile)
+			if store.count() == 0 {
+				delete(c.mu.cache, donor.key)
+			}
+			delete(c.mu.allConns, victim.ServerConn)
+			retiring = append(retiring, victim)
+		}
+	}
+	if entry != nil {
+		c.enqueueLocked(key, profile, entry)
+		c.mu.allConns[sc] = entry
+	}
+	return true
+}
+
+// unlockAndRetire registers the detached entries before releasing mu.
+// Closing the backends and releasing the retirement require no cache lock.
+func (c *connCache) unlockAndRetire(entries []*serverConnAuth) {
+	if len(entries) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	c.retiringWG.Add(1)
+	c.mu.Unlock()
+	defer c.retiringWG.Done()
+	for _, entry := range entries {
+		c.closeBackend(entry)
+	}
+}
+
+func (c *connCache) enqueueLocked(key cacheKey, profile cacheProfile, sc *serverConnAuth) {
+	store := c.mu.cache[key]
+	if store == nil {
+		store = &cacheStore{queues: make(map[cacheProfile][]*serverConnAuth)}
+		c.mu.cache[key] = store
+	}
+	c.mu.sequence++
+	sc.queuedAt = c.mu.sequence
+	store.push(profile, sc)
+	c.forgetColdReturnLocked(cacheDemandKey{key: key, profile: profile})
+}
+
+func (c *connCache) unusable(sc *serverConnAuth) bool {
+	return time.Since(sc.CreateTime()) >= c.connTimeout || serverConnCacheClosed(sc.ServerConn)
 }
 
 // Push implements the ConnCache interface.
 func (c *connCache) Push(key cacheKey, sc ServerConn) bool {
-	c.mu.Lock()
-	if !c.canPushLocked(key, sc) {
-		c.mu.Unlock()
+	profile := serverConnCacheProfile(sc)
+	if !c.admit(key, profile, sc, nil) {
 		return false
 	}
-	c.mu.Unlock()
 
-	var err error
 	var authString []byte
 	if c.resetSessionFunc != nil {
+		var err error
 		if authString, err = c.resetSessionFunc(sc); err != nil {
 			return false
 		}
 	}
 
-	var scWithAuth *serverConnAuth
+	var auth Authenticator
 	if c.authConstructor != nil {
-		scWithAuth = newServerConnAuth(sc, c.authConstructor(authString))
-	} else {
-		scWithAuth = newServerConnAuth(sc, nil)
+		auth = c.authConstructor(authString)
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.canPushLocked(key, sc) {
-		return false
-	}
-	store := c.mu.cache[key]
-	if store == nil {
-		store = newCacheStore()
-		c.mu.cache[key] = store
-	}
-	connOperator[c.opStrategy].push(
-		store,
-		scWithAuth,
-		func() { c.mu.allConns[sc] = scWithAuth },
-	)
-	return true
+	return c.admit(key, profile, sc, newServerConnAuth(sc, auth))
 }
 
 // closeCachedConnection terminates a connection without protocol I/O. The
 // wrapper's closeOnce lets this race safely with Close, which also owns every
 // connection that has been removed from a store but not handed to a caller.
 func (c *connCache) closeCachedConnection(sc *serverConnAuth) {
+	c.closeBackend(sc)
+	c.mu.Lock()
+	delete(c.mu.allConns, sc.ServerConn)
+	c.mu.Unlock()
+}
+
+func (c *connCache) closeBackend(sc *serverConnAuth) {
 	if err := sc.close(); err != nil {
 		c.logger.Error("failed to close cached server connection",
 			zap.Uint32("conn ID", sc.ConnID()),
 			zap.Error(err),
 		)
 	}
+}
+
+func (c *connCache) workingCNs(ctx context.Context) map[string]bool {
+	if c.moCluster == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
+	defer cancel()
+	working := make(map[string]bool)
+	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(
+		ctx, c.moCluster, clusterservice.NewSelector(), func(cn metadata.CNService) bool {
+			working[cn.ServiceID] = canRouteToCN(cn)
+			return true
+		})
+	if err != nil {
+		return nil
+	}
+	return working
+}
+
+func (c *connCache) reclaimLocked(key cacheKey, all bool, working map[string]bool, cutoff uint64) []*serverConnAuth {
+	if !all {
+		return c.reclaimStoreLocked(key, c.mu.cache[key], working, cutoff, nil)
+	}
+	var stale []*serverConnAuth
+	for key, store := range c.mu.cache {
+		stale = c.reclaimStoreLocked(key, store, working, cutoff, stale)
+	}
+	return stale
+}
+
+func (c *connCache) reclaimStoreLocked(
+	key cacheKey, store *cacheStore, working map[string]bool, cutoff uint64, stale []*serverConnAuth,
+) []*serverConnAuth {
+	if store == nil {
+		return stale
+	}
+	for profile, queue := range store.queues {
+		kept := queue[:0]
+		for _, sc := range queue {
+			unavailable := false
+			// A connection published after discovery started may have used a
+			// newer view. Check its local state and leave discovery to a later pass.
+			if working != nil && sc.queuedAt <= cutoff {
+				cn := sc.GetCNServer()
+				unavailable = cn != nil && !working[cn.uuid]
+			}
+			if c.unusable(sc) || unavailable {
+				delete(c.mu.allConns, sc.ServerConn)
+				stale = append(stale, sc)
+				store.size--
+				continue
+			}
+			kept = append(kept, sc)
+		}
+		clear(queue[len(kept):])
+		if len(kept) == 0 {
+			delete(store.queues, profile)
+		} else {
+			store.queues[profile] = kept
+		}
+	}
+	if store.count() == 0 {
+		delete(c.mu.cache, key)
+	}
+	return stale
+}
+
+func (c *connCache) runMaintenance(ctx context.Context) {
+	ticker := time.NewTicker(cacheMaintenanceInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.closeDone:
+			return
+		case <-ticker.C:
+			c.reclaimExpired(ctx)
+		}
+	}
+}
+
+func (c *connCache) reclaimExpired(ctx context.Context) {
 	c.mu.Lock()
-	delete(c.mu.allConns, sc.ServerConn)
+	for demand, entry := range c.mu.coldReturns {
+		if c.mu.coldReturnEpoch-entry.epoch >= coldReturnWindow {
+			c.forgetColdReturnLocked(demand)
+		}
+	}
+	// Age after the sweep so a return just before a tick gets the full
+	// window. Unsigned subtraction above also works across counter wrap.
+	c.mu.coldReturnEpoch++
+	idle := len(c.mu.cache) > 0
+	cutoff := c.mu.sequence
 	c.mu.Unlock()
+	if !idle {
+		return
+	}
+	working := c.workingCNs(ctx)
+	c.mu.Lock()
+	if c.mu.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.unlockAndRetire(c.reclaimLocked("", true, working, cutoff))
+}
+
+// unavailableCN checks just the dequeued backend before waiting for its origin.
+func (c *connCache) unavailableCN(ctx context.Context, cn *CNServer) bool {
+	if c.moCluster == nil || cn == nil {
+		return false
+	}
+	working := false
+	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(
+		ctx, c.moCluster, clusterservice.NewServiceIDSelector(cn.uuid), func(service metadata.CNService) bool {
+			working = canRouteToCN(service)
+			return false
+		})
+	return err == nil && !working
 }
 
 // Pop implements the ConnCache interface.
@@ -437,38 +716,34 @@ func (c *connCache) PopContext(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	profile := cacheProfile{shape: cacheProtocolShape(client.capability), negotiated: true}
+	if operationContextCause(ctx) != nil {
+		return nil
+	}
 	for {
 		if operationContextCause(ctx) != nil {
 			return nil
 		}
-		// Reserve one available connection by removing it from the store. Keep
-		// it in allConns until it is handed to the caller so Close can terminate
-		// an in-flight SET CONNECTION ID that is blocked in backend I/O.
 		c.mu.Lock()
-		if c.mu.closed {
-			c.mu.Unlock()
-			return nil
-		}
 		store := c.mu.cache[key]
-		sc := connOperator[c.opStrategy].pop(store, nil)
+		sc := store.checkout(profile)
+		if store.count() == 0 {
+			delete(c.mu.cache, key)
+		}
 		c.mu.Unlock()
 		if sc == nil {
 			return nil
 		}
-
-		// Push is initiated by the originating tunnel's event handler. The cache
-		// entry can therefore become visible before that old handler and its pipes
-		// have finished cleanup. Never issue SET CONNECTION ID or authentication
-		// against the backend until the old generation has released it.
+		if c.unusable(sc) || c.unavailableCN(ctx, sc.GetCNServer()) {
+			c.closeCachedConnection(sc)
+			continue
+		}
 		if err := waitServerConnCacheReuseReady(ctx, sc.ServerConn); err != nil {
 			c.closeCachedConnection(sc)
-			return nil
+			continue
 		}
 
-		// Before using a cached connection for a fresh login, ensure its CN is
-		// still eligible under the current login's route and health policy. This
-		// avoids executing SET CONNECTION ID against a CN that a fresh Route()
-		// would reject.
+		// Recheck current routing eligibility before issuing SET CONNECTION ID.
 		if c.canReuseCN != nil && !c.canReuseCN(sc.GetCNServer(), client) {
 			cnUUID := ""
 			if cn := sc.GetCNServer(); cn != nil {
@@ -482,83 +757,80 @@ func (c *connCache) PopContext(
 			continue
 		}
 
-		// Check if the connection is expired.
-		if time.Since(sc.CreateTime()) < c.connTimeout {
-			ok, err := execStmtWithContext(ctx, sc, internalStmt{
-				cmdType: cmdQuery,
-				s:       fmt.Sprintf(setConnectionIDSQL, connID),
-			}, nil)
-			if err != nil || !ok {
-				if operationContextCause(ctx) != nil {
-					c.logger.Debug("set conn id canceled",
-						zap.Uint32("conn ID", sc.ConnID()),
-						zap.Error(err),
-					)
-				} else {
-					c.logger.Error("failed to set conn id",
-						zap.Uint32("conn ID", sc.ConnID()),
-						zap.Error(err),
-					)
-				}
-				c.closeCachedConnection(sc)
-				continue
-			}
-			// SET CONNECTION ID is the final protocol read before this cached
-			// backend is handed to a new tunnel. IOSession re-arms SessionTimeout
-			// for that read, so do not return a connection with a stale absolute
-			// deadline that can terminate active traffic later.
-			if err := clearServerConnReadDeadline(sc); err != nil {
-				c.logger.Error("failed to clear cached backend read deadline",
+		// The entry could have expired while waiting for its origin to release it.
+		if time.Since(sc.CreateTime()) >= c.connTimeout {
+			c.closeCachedConnection(sc)
+			continue
+		}
+		payload, err := checkoutCachedConnection(ctx, sc.ServerConn, connID)
+		if err != nil {
+			if operationContextCause(ctx) != nil {
+				c.logger.Debug("set conn id canceled",
 					zap.Uint32("conn ID", sc.ConnID()),
 					zap.Error(err),
 				)
-				c.closeCachedConnection(sc)
-				continue
-			}
-
-			// Before use the connection, we have to check the authentication.
-			if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
-				c.logger.Error("authenticate failed",
-					zap.String("hash key", string(key)),
-					zap.Uint32("conn ID", connID),
+			} else {
+				c.logger.Error("failed to set conn id",
+					zap.Uint32("conn ID", sc.ConnID()),
+					zap.Error(err),
 				)
-				// Preserve the existing behavior of keeping the connection reusable
-				// after an authentication mismatch. A concurrent Push may have filled
-				// the freed tenant slot; in that case discard this connection instead
-				// of exceeding the configured bound.
-				c.mu.Lock()
-				if c.mu.closed {
-					c.mu.Unlock()
-					return nil
-				}
-				store = c.mu.cache[key]
-				if store == nil {
-					store = newCacheStore()
-					c.mu.cache[key] = store
-				}
-				if len(store.connections) < c.maxNumPerTenant {
-					connOperator[c.opStrategy].push(store, sc, nil)
-					c.mu.Unlock()
-					return nil
-				}
-				c.mu.Unlock()
-				c.closeCachedConnection(sc)
-				return nil
 			}
+			c.closeCachedConnection(sc)
+			continue
+		}
+		if payload == nil {
+			c.closeCachedConnection(sc)
+			continue
+		}
+		// SET CONNECTION ID is the final protocol read before this cached
+		// backend is handed to a new tunnel. IOSession re-arms SessionTimeout
+		// for that read, so do not return a connection with a stale absolute
+		// deadline that can terminate active traffic later.
+		if err := clearServerConnReadDeadline(sc); err != nil {
+			c.logger.Error("failed to clear cached backend read deadline",
+				zap.Uint32("conn ID", sc.ConnID()),
+				zap.Error(err),
+			)
+			c.closeCachedConnection(sc)
+			continue
+		}
 
-			// Transfer ownership to the caller. If Close linearized first, it
-			// already owns and closes this in-flight connection, so do not return it.
+		// Before use the connection, we have to check the authentication.
+		if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
+			c.logger.Error("authenticate failed",
+				zap.String("hash key", string(key)),
+				zap.Uint32("conn ID", connID),
+			)
+			// Preserve the existing behavior of keeping the connection reusable
+			// after an authentication mismatch. A concurrent Push may have filled
+			// the freed tenant slot; in that case discard this connection instead
+			// of exceeding the configured bound.
 			c.mu.Lock()
 			if c.mu.closed {
 				c.mu.Unlock()
 				return nil
 			}
-			delete(c.mu.allConns, sc.ServerConn)
+			if c.mu.cache[key].count() < c.maxNumPerTenant {
+				c.enqueueLocked(key, serverConnCacheProfile(sc.ServerConn), sc)
+				c.mu.Unlock()
+				return nil
+			}
 			c.mu.Unlock()
-			return sc.ServerConn
-		} else {
 			c.closeCachedConnection(sc)
+			return nil
 		}
+
+		// Transfer ownership to the caller. If Close linearized first, it
+		// already owns and closes this in-flight connection, so do not return it.
+		c.mu.Lock()
+		if c.mu.closed {
+			c.mu.Unlock()
+			return nil
+		}
+		delete(c.mu.allConns, sc.ServerConn)
+		c.mu.Unlock()
+		sc.SetConnResponse(payload)
+		return sc.ServerConn
 	}
 }
 
@@ -577,15 +849,20 @@ func (c *connCache) Close() error {
 	c.mu.Lock()
 	if c.mu.closed {
 		c.mu.Unlock()
+		<-c.closeDone
 		return nil
 	}
 	c.mu.closed = true
 	conns := c.mu.allConns
 	c.mu.cache = nil
 	c.mu.allConns = nil
+	c.mu.coldReturns = nil
+	c.mu.recentColdReturns.Init()
 	c.mu.Unlock()
 	for _, conn := range conns {
 		_ = conn.close()
 	}
+	c.retiringWG.Wait()
+	close(c.closeDone)
 	return nil
 }

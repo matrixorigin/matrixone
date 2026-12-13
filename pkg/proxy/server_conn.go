@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -62,11 +64,9 @@ type ServerConn interface {
 	ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, error)
 	// GetCNServer returns the cn server instance of the server connection.
 	GetCNServer() *CNServer
-	// SetConnResponse sets the login response which is returned from a cn server.
-	// It is mainly used in connection cache. When a connection is reused, the response
-	// will be sent to client.
+	// SetConnResponse stores the connection-ID OK payload from cache checkout.
 	SetConnResponse(r []byte)
-	// GetConnResponse returns the connection response which is got from a cn server.
+	// GetConnResponse returns that payload for framing as the client's login OK.
 	GetConnResponse() []byte
 	// CreateTime return the creation time of the server connection.
 	CreateTime() time.Time
@@ -97,8 +97,11 @@ type serverConn struct {
 		tun    *tunnel
 		closed bool
 	}
-	// connResp is the response bytes which is got from cn server when
-	// connect to the cn.
+	// capability is the negotiated backend mask, fixed at authentication.
+	capability uint32
+	// checkoutMu keeps Close from freeing IOSession buffers during checkout.
+	checkoutMu sync.Mutex
+	// connResp is the OK payload validated during the current cache checkout.
 	connResp []byte
 	// createTime is the creation time of this connection.
 	createTime time.Time
@@ -707,6 +710,129 @@ func (s *serverConn) ExecStmtContext(
 	return ok, err
 }
 
+type cacheCheckoutServerConn interface {
+	checkout(context.Context, uint32) ([]byte, error)
+}
+
+func checkoutCachedConnection(ctx context.Context, sc ServerConn, connID uint32) ([]byte, error) {
+	if reusable, ok := sc.(cacheCheckoutServerConn); ok {
+		return reusable.checkout(ctx, connID)
+	}
+	return nil, nil
+}
+
+// cacheProfile distinguishes negotiated protocol shapes from ServerConn
+// implementations without capability information.
+type cacheProfile struct {
+	shape      uint32
+	negotiated bool
+}
+
+type cacheProfileServerConn interface {
+	cacheProfile() cacheProfile
+	cacheClosed() bool
+}
+
+func serverConnCacheProfile(sc ServerConn) cacheProfile {
+	if profiled, ok := sc.(cacheProfileServerConn); ok {
+		return profiled.cacheProfile()
+	}
+	return cacheProfile{}
+}
+
+func serverConnCacheClosed(sc ServerConn) bool {
+	if profiled, ok := sc.(cacheProfileServerConn); ok {
+		return profiled.cacheClosed()
+	}
+	return false
+}
+
+func cacheProtocolShape(capability uint32) uint32 {
+	if capability&frontend.CLIENT_PROTOCOL_41 != 0 {
+		// Protocol 4.1 carries status and warnings regardless of CLIENT_TRANSACTIONS.
+		capability &^= frontend.CLIENT_TRANSACTIONS
+	}
+	return capability & (frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_TRANSACTIONS |
+		frontend.CLIENT_SESSION_TRACK | frontend.CLIENT_DEPRECATE_EOF)
+}
+
+func (s *serverConn) cacheProfile() cacheProfile {
+	return cacheProfile{shape: cacheProtocolShape(s.capability), negotiated: true}
+}
+
+func (s *serverConn) cacheClosed() bool {
+	s.tunnelOwner.Lock()
+	defer s.tunnelOwner.Unlock()
+	return s.tunnelOwner.closed
+}
+
+// checkout returns the CN's current status using the single SET CONNECTION ID
+// exchange after the cache has selected this backend for the client's protocol.
+func (s *serverConn) checkout(ctx context.Context, connID uint32) ([]byte, error) {
+	s.checkoutMu.Lock()
+	defer s.checkoutMu.Unlock()
+	s.tunnelOwner.Lock()
+	closed := s.tunnelOwner.closed
+	s.tunnelOwner.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	if cause := operationContextCause(ctx); cause != nil {
+		return nil, cause
+	}
+	joinInterrupt := interruptConnectionOnDone(ctx, s.conn)
+	defer joinInterrupt()
+	payload, err := s.setConnectionID(connID)
+	joinInterrupt()
+	if cause := operationContextCause(ctx); cause != nil {
+		return nil, errors.Join(err, cause)
+	}
+	return payload, err
+}
+
+func (s *serverConn) setConnectionID(connID uint32) ([]byte, error) {
+	conn := s.mysqlProto.GetTcpConnection()
+	// Writing in IOSession resets the shared buffer. A leftover response
+	// from an earlier phase must cause eviction, even before the new query.
+	if conn.HasUnreadData() {
+		return nil, moerr.NewInternalErrorNoCtx("unread bytes before SET CONNECTION ID")
+	}
+	s.mysqlProto.SetSequenceID(0)
+	request := fmt.Appendf([]byte{byte(cmdQuery)}, setConnectionIDSQL, connID)
+	if err := s.mysqlProto.WritePacket(request); err != nil {
+		return nil, err
+	}
+
+	// 4.2-dev emits zero affected rows, insert ID and warnings, and an
+	// empty length-encoded message when session tracking is disabled.
+	statusSize := 0
+	switch {
+	case s.capability&frontend.CLIENT_PROTOCOL_41 != 0:
+		statusSize = 4
+	case s.capability&frontend.CLIENT_TRANSACTIONS != 0:
+		statusSize = 2
+	}
+	size := 3 + statusSize
+	if s.capability&frontend.CLIENT_SESSION_TRACK == 0 {
+		size++
+	}
+	payload, err := conn.ReadSinglePacket(1, size)
+	if err != nil {
+		return nil, err
+	}
+	if payload[0] != defines.OKHeader || payload[1] != 0 || payload[2] != 0 ||
+		(s.capability&frontend.CLIENT_SESSION_TRACK == 0 && payload[size-1] != 0) {
+		return nil, moerr.NewInternalErrorNoCtx("invalid SET CONNECTION ID OK payload")
+	}
+	if statusSize != 0 {
+		status := binary.LittleEndian.Uint16(payload[3:5])
+		if status&(frontend.SERVER_MORE_RESULTS_EXISTS|frontend.SERVER_STATUS_IN_TRANS) != 0 {
+			return nil, moerr.NewInternalErrorNoCtx("invalid SET CONNECTION ID status")
+		}
+	}
+	return payload, nil
+}
+
 // GetCNServer implements the ServerConn interface.
 func (s *serverConn) GetCNServer() *CNServer {
 	return s.cnServer
@@ -744,6 +870,12 @@ func (s *serverConn) Quit() error {
 func (s *serverConn) Close() error {
 	s.closeOnce.Do(func() {
 		s.closeTunnelOwnership()
+		if !s.checkoutMu.TryLock() {
+			// Interrupt checkout before waiting for its buffer access to finish.
+			_ = s.conn.Close()
+			s.checkoutMu.Lock()
+		}
+		defer s.checkoutMu.Unlock()
 		if s.mysqlProto != nil {
 			tcpConn := s.mysqlProto.GetTcpConnection()
 			if tcpConn != nil {

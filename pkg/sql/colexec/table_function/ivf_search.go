@@ -342,6 +342,7 @@ func (u *ivfSearchState) start(tf *TableFunction, proc *process.Process, nthRow 
 		if len(cfgstr) == 0 {
 			return moerr.NewInternalError(proc.Ctx, "IndexTableConfig is empty")
 		}
+		u.tblcfg.FixedPreProbe = false
 		err := sonic.Unmarshal([]byte(cfgstr), &u.tblcfg)
 		if err != nil {
 			return err
@@ -635,6 +636,7 @@ func runIvfSearchQuery[T types.RealNumbers](tf *TableFunction, u *ivfSearchState
 	rt := vectorindex.RuntimeConfig{
 		Limit:                   rtLimit,
 		Probe:                   uint(u.tblcfg.Nprobe),
+		FixedPreProbe:           u.tblcfg.FixedPreProbe,
 		OrigFuncName:            u.tblcfg.OrigFuncName,
 		BackgroundQueries:       make([]*plan.Query, 1),
 		RuntimeFilterData:       u.runtimeFilterData,

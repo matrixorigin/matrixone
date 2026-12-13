@@ -53,6 +53,30 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 		return nodeID
 	}
 
+	// Only TRUE matches in a SEMI join. Expose exact nullable keys for
+	// hashing after join simplification: an outer join's equality does
+	// not hold for its null-extended rows and cannot imply these keys.
+	if node.JoinType == plan.Node_SEMI {
+		var left, right map[int32]bool
+		for i, pred := range node.OnList {
+			fn := pred.GetF()
+			if fn.GetFunc().GetObjName() != "istrue" || len(fn.Args) != 1 {
+				continue
+			}
+			eq := fn.Args[0]
+			if ok, _, _ := checkStrictJoinPred(eq); !ok {
+				continue
+			}
+			if left == nil {
+				left = builder.collectBindingTags(builder.qry.Nodes[node.Children[0]])
+				right = builder.collectBindingTags(builder.qry.Nodes[node.Children[1]])
+			}
+			if safeCorrelatedIntegerHashEquality(eq, left, right) {
+				node.OnList[i] = eq
+			}
+		}
+	}
+
 	var targetNode *plan.Node
 	var targetSide int32
 
@@ -267,6 +291,36 @@ func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predi
 		if !IsEqualFunc(fn.Func.Obj) || len(fn.Args) != 2 ||
 			!exactHashJoinEquality(fn.Args[0], fn.Args[1]) ||
 			!valueNotNull(fn.Args[0]) || !valueNotNull(fn.Args[1]) {
+			return false
+		}
+	}
+	return true
+}
+
+// CanBatchProbeFilter accepts only probe-local, repeatable predicates.
+// A parameter conversion may fail, so evaluate only after the first hit.
+func CanBatchProbeFilter(expr *plan.Expr) bool {
+	if HasColExpr(expr, -1) != 0 {
+		return false
+	}
+	if correlatedSetExpressionSafe(expr) {
+		return true
+	}
+	f := expr.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 {
+		return false
+	}
+	if op := f.Func.ObjName; op != "=" && op != "<=>" && !isNonEqComparison(op) {
+		return false
+	}
+	for _, arg := range f.Args {
+		if paginationExpressionSafeWithLiteralCasts(arg, true) {
+			continue
+		}
+		for arg.GetF().GetFunc().GetObjName() == "cast" && len(arg.GetF().Args) == 2 {
+			arg = arg.GetF().Args[0]
+		}
+		if arg.GetP() == nil {
 			return false
 		}
 	}
@@ -707,6 +761,35 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32)
 
 		vertex.node = builder.qry.Nodes[nodeID]
 	}
+}
+
+// coversUniqueKey requires every part of a declared key to be fixed by
+// ordinary equality. NULL-safe comparisons do not prove nullable uniqueness.
+func coversUniqueKey(table *plan.TableDef, fixed func(int32) bool) bool {
+	covered := func(names []string) bool {
+		for _, name := range names {
+			pos, ok := table.Name2ColIndex[catalog.ResolveAlias(name)]
+			if !ok || !fixed(pos) {
+				return false
+			}
+		}
+		return len(names) > 0
+	}
+	if pk := table.Pkey; pk != nil {
+		names := pk.Names
+		if len(names) == 0 && pk.PkeyColName != "" {
+			names = []string{pk.PkeyColName}
+		}
+		if covered(names) {
+			return true
+		}
+	}
+	for _, idx := range table.Indexes {
+		if idx.Unique && covered(idx.Parts) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsAllPKs(cols []int32, tableDef *plan.TableDef) bool {

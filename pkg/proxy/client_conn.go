@@ -1024,11 +1024,12 @@ func (c *clientConn) connectToBackendContext(
 				_ = sc.Close()
 				return nil, err
 			}
-			// get the response from the cn server.
-			re := sc.GetConnResponse()
-			if err := c.sendPacketToClient(re, sc); err != nil {
+			// Frame the cached CN's current OK payload using the client sequence
+			// left by login, TLS negotiation or an authentication switch.
+			if err := c.sendPacketToClient(sc.GetConnResponse(), sc); err != nil {
 				return nil, err
 			}
+			v2.ProxyConnectCacheHitCounter.Inc()
 			v2.ProxyConnectSuccessCounter.Inc()
 			return sc, nil
 		}
@@ -1176,9 +1177,6 @@ skipConnCache:
 					return nil, err
 				}
 			}
-
-			// set the response from the cn server.
-			sc.SetConnResponse(r[4:])
 
 			// whatever the response is, we always send it to client.
 			if err := c.sendPacketToClient(r[4:], sc); err != nil {

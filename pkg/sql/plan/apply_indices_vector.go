@@ -563,38 +563,9 @@ func tableScanHasSingleRowFilter(node *plan.Node) bool {
 	if node == nil || node.TableDef == nil || len(node.BindingTags) == 0 {
 		return false
 	}
-	tag := node.BindingTags[0]
-	if node.TableDef.Pkey != nil {
-		pkCols := node.TableDef.Pkey.Names
-		if len(pkCols) == 0 && node.TableDef.Pkey.PkeyColName != "" {
-			pkCols = []string{node.TableDef.Pkey.PkeyColName}
-		}
-		if filterListHasConstEqualityOnCols(node.FilterList, node.TableDef, tag, pkCols) {
-			return true
-		}
-	}
-	for _, idx := range node.TableDef.Indexes {
-		if idx.Unique && filterListHasConstEqualityOnCols(node.FilterList, node.TableDef, tag, idx.Parts) {
-			return true
-		}
-	}
-	return false
-}
-
-func filterListHasConstEqualityOnCols(filters []*plan.Expr, tableDef *plan.TableDef, tag int32, colNames []string) bool {
-	if len(colNames) == 0 {
-		return false
-	}
-	for _, colName := range colNames {
-		colPos, ok := tableDef.Name2ColIndex[catalog.ResolveAlias(colName)]
-		if !ok {
-			return false
-		}
-		if !filterListHasConstEqualityOnCol(filters, tag, colPos) {
-			return false
-		}
-	}
-	return true
+	return coversUniqueKey(node.TableDef, func(pos int32) bool {
+		return filterListHasConstEqualityOnCol(node.FilterList, node.BindingTags[0], pos)
+	})
 }
 
 func filterListHasConstEqualityOnCol(filters []*plan.Expr, tag int32, colPos int32) bool {

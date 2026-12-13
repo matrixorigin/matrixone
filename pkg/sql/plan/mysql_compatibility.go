@@ -16,32 +16,71 @@ package plan
 
 import "github.com/matrixorigin/matrixone/pkg/pb/plan"
 
-func (builder *QueryBuilder) wrapBareColRefsInAnyValue(expr *plan.Expr, ctx *BindContext) *plan.Expr {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		if exprImpl.Col.RelPos == ctx.groupTag || exprImpl.Col.RelPos == ctx.aggregateTag {
-			return expr
-		}
-		newExpr, _ := BindFuncExprImplByPlanExpr(builder.compCtx.GetContext(), "any_value", []*plan.Expr{expr})
-		colPos := len(ctx.aggregates)
-		ctx.aggregates = append(ctx.aggregates, newExpr)
-		return &plan.Expr{
-			Typ: ctx.aggregates[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: ctx.aggregateTag,
-					ColPos: int32(colPos),
-				},
-			},
-		}
+// A SELECT alias may already have been copied into a subquery when a later
+// aggregate makes the SELECT grouped. Bind all uses of a bare input column to
+// the same ANY_VALUE output before building the AGG node.
+type groupedProjection struct {
+	builder *QueryBuilder
+	ctx     *BindContext
+	slots   map[[2]int32]int32
+}
 
-	case *plan.Expr_F:
-		for i, arg := range exprImpl.F.Args {
-			exprImpl.F.Args[i] = builder.wrapBareColRefsInAnyValue(arg, ctx)
+func (builder *QueryBuilder) wrapBareColRefsInAnyValue(ctx *BindContext) error {
+	rule := &groupedProjection{builder: builder, ctx: ctx, slots: make(map[[2]int32]int32)}
+	for _, project := range ctx.projects {
+		if err := visitExecutablePlanExprTree(project, rule.bindColumn); err != nil {
+			return err
 		}
-		return expr
-
-	default:
-		return expr
 	}
+	return nil
+}
+
+func (*groupedProjection) MatchNode(*Node) bool  { return false }
+func (*groupedProjection) IsApplyExpr() bool     { return true }
+func (*groupedProjection) ApplyNode(*Node) error { return nil }
+
+func (g *groupedProjection) ApplyExpr(expr *Expr) (*Expr, error) {
+	return expr, visitExecutablePlanExprTree(expr, g.bindColumn)
+}
+
+func (g *groupedProjection) bindColumn(expr *Expr) error {
+	if sub := expr.GetSub(); sub != nil {
+		qry := g.builder.qry
+		visitor := NewVisitPlan(nil, []VisitPlanRule{g})
+		return visitor.visitNode(g.builder.GetContext(), qry, qry.Nodes[sub.NodeId], sub.NodeId)
+	}
+
+	var tag, pos int32
+	switch ref := expr.Expr.(type) {
+	case *plan.Expr_Col:
+		tag, pos = ref.Col.RelPos, ref.Col.ColPos
+	case *plan.Expr_Corr:
+		tag, pos = ref.Corr.RelPos, ref.Corr.ColPos
+	default:
+		return nil
+	}
+	// Only the source bindings of this query block cross its aggregation.
+	// Inner columns, other ancestors and already grouped expressions stay put.
+	if g.ctx.bindingByTag[tag] == nil {
+		return nil
+	}
+	key := [2]int32{tag, pos}
+	slot, ok := g.slots[key]
+	if !ok {
+		input := GetColExpr(expr.Typ, tag, pos)
+		agg, err := BindFuncExprImplByPlanExpr(g.builder.GetContext(), "any_value", []*Expr{input})
+		if err != nil {
+			return err
+		}
+		slot = int32(len(g.ctx.aggregates))
+		g.ctx.aggregates = append(g.ctx.aggregates, agg)
+		g.slots[key] = slot
+	}
+	expr.Typ = g.ctx.aggregates[slot].Typ
+	if corr := expr.GetCorr(); corr != nil {
+		corr.RelPos, corr.ColPos = g.ctx.aggregateTag, slot
+	} else {
+		expr.Expr = &plan.Expr_Col{Col: &plan.ColRef{RelPos: g.ctx.aggregateTag, ColPos: slot}}
+	}
+	return nil
 }

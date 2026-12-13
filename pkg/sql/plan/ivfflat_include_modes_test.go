@@ -514,6 +514,12 @@ func TestIvfScalarPrefilterOwnsQualification(t *testing.T) {
 			search := findIvfTableFunctionNode(builder, root)
 			require.NotNil(t, search)
 			require.Len(t, search.TblFuncExprList, 2) // no predicate SQL in the entries search
+			cfg := search.TblFuncExprList[0].GetLit().GetSval()
+			if mode == "pre" {
+				require.Contains(t, cfg, `"fixed_pre_probe":true`)
+			} else {
+				require.NotContains(t, cfg, `"fixed_pre_probe"`)
+			}
 			var owners []*plan.Node
 			for id := range reachableVectorJoinNodeIDs(builder.qry, root) {
 				node := builder.qry.Nodes[id]

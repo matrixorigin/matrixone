@@ -1486,6 +1486,9 @@ message Query {
 
   // Number of expression occurrences that may report a statement warning.
   uint32 warning_expression_count = 27;
+
+  // Logical SELECT sources aligned with headings, independent of access path.
+  repeated ResultColumnOrigin result_origins = 28 [(gogoproto.nullable) = false];
 }
 
 message TransationControl {
@@ -2173,4 +2176,18 @@ message OdkuForeignKeyCheck {
  repeated ColRef columns = 1 [(gogoproto.nullable) = false];
  Expr eligibility = 2;
  bool check_updates = 3;
+}
+
+// Only direct column reads have a logical source. Do not retain table definitions
+// or execution expressions just to describe the result on the wire.
+message ResultColumnOrigin {
+  option (gogoproto.goproto_sizecache) = false;
+  option (gogoproto.goproto_unrecognized) = false;
+  string schema = 1;
+  string table = 2;
+  string alias = 3;
+  string column = 4;
+  int32 type_id = 5;
+  uint32 enum_collation = 6;
+  bool multiple_key = 7;
 }

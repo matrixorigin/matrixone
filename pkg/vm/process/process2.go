@@ -197,6 +197,18 @@ func (proc *Process) doPrepareForRunningWithoutPipeline() {
 	proc.Ctx = proc.Base.sqlContext.outerContext
 }
 
+// QueryContext returns the statement context used to distinguish a caller
+// cancellation from a local pipeline stop, falling back to the outer context.
+func (proc *Process) QueryContext() context.Context {
+	if proc == nil || proc.Base == nil {
+		return nil
+	}
+	if ctx := proc.Base.sqlContext.queryContext; ctx != nil {
+		return ctx
+	}
+	return proc.GetTopContext()
+}
+
 // GetQueryCtxFromProc returns the query context and its cancel function.
 // just for easy access.
 func GetQueryCtxFromProc(proc *Process) (context.Context, context.CancelFunc) {
