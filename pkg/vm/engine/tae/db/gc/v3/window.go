@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -139,6 +141,19 @@ func (w *GCWindow) MakeFilesReader(
 	ctx context.Context,
 	fs fileservice.FileService,
 ) engine.Reader {
+	// Keep the existing path for single-block windows. Only persisted,
+	// non-appendable GC objects can be read without MVCC filtering.
+	multi := false
+	for i := range w.files {
+		if w.files[i].GetAppendable() || w.files[i].BlkCnt() == 0 {
+			multi = false
+			break
+		}
+		multi = multi || w.files[i].BlkCnt() > 1
+	}
+	if multi {
+		return &windowReader{fs: fs, files: slices.Clone(w.files)}
+	}
 	return readutil.SimpleMultiObjectsReader(
 		ctx,
 		fs,
@@ -211,6 +226,7 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	}
 	w.files = filesNotGC
 	sourcer = w.MakeFilesReader(ctx, fs)
+	defer sourcer.Close()
 	bf, err = BuildBloomfilter(
 		ctx,
 		Default_Coarse_EstimateRows,
@@ -740,6 +756,7 @@ func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMe
 	bat := buffer.Fetch()
 	defer buffer.Putback(bat, mp)
 	sourcer := w.MakeFilesReader(ctx, w.fs)
+	defer sourcer.Close()
 
 	details := make(map[uint32]*TableStats)
 	objects := make(map[string]map[uint64]*ObjectEntry)
