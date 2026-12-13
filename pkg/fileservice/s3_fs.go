@@ -2200,7 +2200,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	// The download worker's own reads can overlap that wait or continue
 	// after this request has returned.
 	wait := ReadWaitTrackerFromContext(ctx)
-	fillCtx, cancelFill := context.WithCancel(withoutReadWaitTracking(context.WithoutCancel(ctx)))
+	fillCtx, cancelFill := context.WithCancel(WithoutReadWaitTracking(context.WithoutCancel(ctx)))
 	if deadline, ok := ctx.Deadline(); ok {
 		fillCtx, cancelFill = context.WithDeadline(fillCtx, deadline)
 	}
