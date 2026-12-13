@@ -655,11 +655,11 @@ func affectedRowsForStatement(execCtx *ExecCtx) int64 {
 
 // Only the procedure executor inherits user constraints. Background catalog
 // work has its own transaction and does not execute the caller's statements.
-func (back *backSession) inheritProcedureAccess(caller FeSession) {
+func (backSes *backSession) inheritProcedureAccess(caller FeSession) {
 	if parent, ok := caller.(*backSession); ok {
-		back.procedureReadOnly = parent.procedureReadOnly
+		backSes.procedureReadOnly = parent.procedureReadOnly
 	} else if th := caller.GetTxnHandler(); th != nil {
-		_, back.procedureReadOnly = th.readOnlyMode()
+		_, backSes.procedureReadOnly = th.readOnlyMode()
 	}
 }
 
