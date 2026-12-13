@@ -1,4 +1,4 @@
-# COPY ALTER admission on 4.2.9-hotfix (revision 1)
+# COPY ALTER admission on 4.2.9-hotfix (revision 2)
 
 Scope: #28319, #29208, upstream #33759 (906309a4b0), hotfix series
 `fix/429-copy-alter-33759` on ebd6e677c7. No new storage format, table,
@@ -49,11 +49,22 @@ shared holder. In 4.2.9, even the physical copy holds the global writer.
 
 Use existing 4.2-dev protobuf field numbers (LockOptions.ExactRows 12,
 plan.LockTarget.require_exact_rows 18, pipeline.LockTarget.require_exact_rows 13).
-Absent fields do not request exact semantics. Older owners cannot enforce
-the flag: no mixed CN operation. Quiesce clients and background DDL, drain
-transactions and replace all CN together in either direction. No WAL or
-checkpoint migration. Verify old readers and GC after downgrade, including
-tenant-only snapshots; do not assume safe reclamation from startup alone.
+Absent fields do not request exact semantics. An old lock owner can report
+success on promotion while retaining shared mode (old hotfix reproduced
+three times). Require an explicit owner acknowledgement for exact locks
+(Result.ExactRowsLocked, wire field 11), set only on completed acquisition.
+After recording possible locks for cleanup, reject unacknowledged success
+as a transaction conflict, including forwarded locks. Never retry as a
+non-exact request. Do not require this acknowledgement for ordinary locks.
+
+This check protects the lock RPC, not arbitrary mixed-version plans or
+old background lineage collectors. During upgrades and rollback drain DDL
+and transactions, isolate the old cohort from the new one before admitting
+work, and finish CN replacement before TN. Allow a maintenance interruption.
+Test mixed owner rejection/recovery as a defense against accidental overlap,
+not as an endorsement of serving mixed DDL. No WAL or checkpoint migration.
+Verify old readers and GC after downgrade, including tenant-only snapshots;
+do not assume safe reclamation from startup alone.
 
 One lock record per distinct owner key, bounded batches, transaction-owned
 storage. Lineage scans scale with graph size and historical timestamps.
