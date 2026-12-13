@@ -3930,6 +3930,7 @@ type encodedRegularIndexCostContext struct {
 	statsTableCnt     float64
 	baseRows          float64
 	pointBackfillRows float64
+	pkProbeRowsPerKey float64
 	outputRows        float64
 	baseWidth         float64
 	outputWidth       float64
@@ -4310,7 +4311,7 @@ func (builder *QueryBuilder) newEncodedRegularIndexCostContext(
 		// Stats.Cost. Candidate-only stages below are additive work that the
 		// control does not perform.
 		baseRowWork := ctx.baseWidth + float64(len(node.FilterList))*regularIndexPredicateRowWork
-		ctx.pointBackfillRows = ctx.pointBackfillScanRows(statsInfo)
+		ctx.estimatePointBackfill(statsInfo)
 		ctx.baseWork = ctx.baseRows * baseRowWork
 		ctx.baseUpperWork = max(ctx.baseWork, node.Stats.TableCnt*baseRowWork)
 		ctx.valid = finitePositive(ctx.baseWork) && finitePositive(ctx.baseUpperWork)
@@ -4691,47 +4692,59 @@ func regularIndexBackfillInputRows(scanRows, selectedRows float64) float64 {
 // An IN on a scattered, unordered column can match few rows while its zone
 // maps retain most objects. Use measured overlap to price this alternative
 // to a hidden-PK lookup, not as a change to row selectivity or scan pruning.
-func (ctx *encodedRegularIndexCostContext) pointBackfillScanRows(s *statspb.StatsInfo) float64 {
+func (ctx *encodedRegularIndexCostContext) estimatePointBackfill(s *statspb.StatsInfo) {
+	ctx.pointBackfillRows = ctx.baseRows
 	node := ctx.node
 	if node.Limit != nil || node.Offset != nil || !catalog.IsFakePkName(node.TableDef.Pkey.PkeyColName) || len(node.FilterList) != 1 ||
 		node.FilterList[0].GetF().GetFunc().GetObjName() != "in" {
-		return ctx.baseRows
+		return
 	}
 	col := ctx.filterFacts[0].directCol
 	if col < 0 || sqlutil.GetSortOrder(node.TableDef, col) >= 0 ||
 		ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2 ||
 		!StatsCacheEligible(ctx.builder.compCtx.GetProcess(), node.ScanSnapshot) {
-		return ctx.baseRows
+		return
 	}
 	if !StatsInfoUsableForCache(s) || s.TableCnt != node.Stats.TableCnt ||
 		s.AccurateObjectNumber < 2 || s.AccurateObjectNumber > int64(s.BlockNumber) {
-		return ctx.baseRows
+		return
 	}
 	layout := s.ShuffleRangeMap[node.TableDef.Cols[col].Name]
 	if layout == nil || layout.Sz <= 0 || float64(layout.Sz) > s.TableCnt ||
 		!finitePositive(layout.SampleRatio) || layout.SampleRatio > 1 ||
 		!finitePositive(layout.Overlap) || layout.Overlap > 1 {
-		return ctx.baseRows
+		return
 	}
-	// Overlap excludes the object's own range. Only displace the scan's
-	// ordinary block estimate when almost all object ranges overlap.
+	// Overlap excludes the object's own range.
 	objects := math.Round(float64(s.AccurateObjectNumber) * layout.SampleRatio)
 	if objects < 2 {
-		return ctx.baseRows
+		return
 	}
 	coverage := min(1.0, layout.Overlap+1/objects)
 	// Overlapping objects can each contain locally ordered, easily pruned
 	// blocks. Require independent block evidence before displacing the old
 	// estimate. A paginated scan above also need not exhaust those blocks.
 	if !finitePositive(layout.BlockSpanRatio) || layout.BlockSpanRatio > 1 {
-		return ctx.baseRows
+		return
 	}
 	coverage *= layout.BlockSpanRatio
-	if coverage < overlapThreshold {
-		return ctx.baseRows
+	// Credit only the excess of likely retained over likely pruned blocks.
+	// This leaves localized scans alone and avoids discarding all evidence
+	// just below the near-complete overlap threshold. Sz is sampled rows only.
+	ctx.pointBackfillRows = max(ctx.baseRows, float64(layout.Sz)*(coverage-(1-coverage)))
+	if ctx.pointBackfillRows == ctx.baseRows {
+		return
 	}
-	// Sz counts observed rows; never extrapolate their layout to unsampled objects.
-	return max(ctx.baseRows, float64(layout.Sz)*coverage)
+
+	// The runtime filter probes a different column. Even when the IN column
+	// spans every block, hidden PK zone maps may prune most of them. Use the
+	// same sample and include the key's own object in the overlap estimate.
+	pk := s.ShuffleRangeMap[catalog.FakePrimaryKeyColName]
+	if pk == nil || pk.Sz != layout.Sz || pk.SampleRatio != layout.SampleRatio ||
+		!(pk.Overlap >= 0 && pk.Overlap <= 1) || !finitePositive(pk.BlockSpanRatio) || pk.BlockSpanRatio > 1 {
+		return
+	}
+	ctx.pkProbeRowsPerKey = float64(pk.Sz) * min(1, pk.Overlap+1/objects) * pk.BlockSpanRatio
 }
 
 // backfillReadRows estimates PK probes and reads of the other required columns.
@@ -4759,8 +4772,19 @@ func (ctx *encodedRegularIndexCostContext) backfillReadRows(keys, scanRows float
 		// The base scan still applies the original block filters before
 		// materializing columns for successful probes.
 		lookupBudget = scanRows
+		if scanRows > ctx.baseRows {
+			// Both alternatives retain the same IN block filter. When we
+			// have a physical estimate, price PK probes on those blocks too.
+			probeRows = scanRows
+		}
 	}
-	return probeRows, max(keys, regularIndexBackfillInputRows(lookupBudget, keys))
+	lookupRows = max(keys, regularIndexBackfillInputRows(lookupBudget, keys))
+	if ctx.pkProbeRowsPerKey > 0 {
+		// Sum the per-key footprints without assuming shared blocks. A probe
+		// must read at least the blocks charged for the matching payload.
+		probeRows = min(probeRows, max(lookupRows, math.Ceil(keys)*ctx.pkProbeRowsPerKey))
+	}
+	return probeRows, lookupRows
 }
 
 // localScanReaders estimates local reader count using the same DOP policy as
@@ -5303,11 +5327,15 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 	indexWork, rejectionWork, validWork := calculateWork(candidateRows, hiddenRows, outputCostRows, false)
 	baseComparisonWork := ctx.baseWork
 	if scanRows > ctx.baseRows {
-		// Late output columns are not fetched from additional miss blocks.
+		// Both alternatives materialize deferred columns on matching blocks.
+		// baseWork already includes every column on the original estimate.
+		extraHitRows := max(0, regularIndexBackfillInputRows(scanRows, hiddenRows)-ctx.baseRows)
 		eagerRowWork := regularIndexPredicateRowWork // the single IN predicate
 		for _, pos := range ctx.requiredCols {
 			if ctx.filterRefs[pos] != 0 || !IsLateMaterializationCandidate(ctx.node.TableDef.Cols[pos].Typ) {
 				eagerRowWork += ctx.columnWidths[pos]
+			} else {
+				baseComparisonWork += extraHitRows * ctx.columnWidths[pos]
 			}
 		}
 		baseComparisonWork += (scanRows - ctx.baseRows) * eagerRowWork

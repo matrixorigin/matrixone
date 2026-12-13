@@ -7454,6 +7454,15 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 	}
 
 	if len(rs) == 1 {
+		// Only the ordinary FAIL consumer can replay local partitions without
+		// preserving update order, delete markers or captured old values.
+		if hb, ok := build.(*hashbuild.HashBuild); ok && hb.IsDedup &&
+			hb.OnDuplicateAction == plan.Node_FAIL && node.DedupJoinCtx == nil &&
+			hb.JoinMapRefCnt == 1 && c.joinInputsOnCoordinator(rs, buildScopes) &&
+			(hb.RuntimeFilterSpec == nil || !hb.RuntimeFilterSpec.MustApply && !hb.RuntimeFilterSpec.ScalarPredicate) {
+			hb.LocalDedupSpill = true
+			hb.SpillThreshold = node.SpillMem
+		}
 		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(build))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs

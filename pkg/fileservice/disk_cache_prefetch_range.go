@@ -765,7 +765,7 @@ func (d *DiskCache) newFill(filePath string, start, end int64, src objectSource)
 }
 
 func (p *cacheFill) setContext(ctx context.Context) {
-	ctx, p.cancel = context.WithCancel(withoutReadWaitTracking(ctx))
+	ctx, p.cancel = context.WithCancel(WithoutReadWaitTracking(ctx))
 	p.ctx = context.WithValue(ctx, fillCtxKey{}, p)
 }
 
