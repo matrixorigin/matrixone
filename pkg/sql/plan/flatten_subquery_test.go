@@ -3325,3 +3325,711 @@ func TestValidationCarrierPreservesCatalogIdentity(t *testing.T) {
 	require.Equal(t, "table_changes", carrier.GetTableDef().GetTblFunc().GetName())
 	require.Equal(t, node.ObjRef, carrier.ObjRef)
 }
+
+func TestCorrelatedExistsAggregateBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		reducer  plan.SubqueryRef_Type
+		groups   int
+		captures int
+		having   string
+		offset   bool
+	}{
+		{
+			name: "grouped having",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey < o.n_nationkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+			reducer: plan.SubqueryRef_EXISTS, groups: 1, captures: 1, having: ">=",
+		},
+		{
+			name: "grouped offset and two captures",
+			sql: `SELECT NOT EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i
+				WHERE i.n_regionkey <=> o.n_regionkey AND i.n_nationkey < o.n_nationkey + 1
+				GROUP BY i.n_regionkey LIMIT 1 OFFSET 1) FROM nation o`,
+			reducer: plan.SubqueryRef_NOT_EXISTS, groups: 1, captures: 2, offset: true,
+		},
+		{
+			name: "implicit group and empty input HAVING",
+			sql: `SELECT EXISTS (SELECT COUNT(*) FROM nation i WHERE i.n_nationkey < o.n_nationkey
+				HAVING COUNT(*) = 0) FROM nation o`,
+			reducer: plan.SubqueryRef_EXISTS, captures: 1, having: "=",
+		},
+		{
+			name: "implicit group and empty input without HAVING",
+			sql: `SELECT EXISTS (SELECT COUNT(*) FROM nation i WHERE i.n_nationkey < o.n_nationkey)
+				FROM nation o`,
+			reducer: plan.SubqueryRef_EXISTS, captures: 1,
+		},
+		{
+			name: "grouped equality",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey = o.n_nationkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+		},
+		{
+			name: "grouped null-safe equality",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey <=> o.n_nationkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+		},
+		{
+			name: "grouped expression equality",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey + 1 = o.n_nationkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+		},
+		{
+			name: "grouped two-key equality",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i
+				WHERE i.n_nationkey = o.n_nationkey AND i.n_regionkey = o.n_regionkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+		},
+		{
+			name: "correlation above an independent aggregate",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT d.k FROM (SELECT MAX(i.n_nationkey) AS k FROM nation i) d WHERE d.k < o.n_nationkey)`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			if tc.captures == 0 {
+				require.Empty(t, q.GetCorrelation().GetPrograms())
+				require.True(t, reachablePlanHasNodeType(q, plan.Node_AGG))
+				require.True(t, reachablePlanHasJoinType(q, plan.Node_SEMI) || reachablePlanHasJoinType(q, plan.Node_MARK))
+				return
+			}
+
+			require.NoError(t, q.ValidateCorrelation())
+			programs := q.GetCorrelation().GetPrograms()
+			require.Len(t, programs, 1)
+			program := programs[0]
+			require.Len(t, program.InputTypes, tc.captures)
+			var calls []*plan.DependentExpr
+			require.NoError(t, plan.WalkQueryNodes(q, func(_ int32, node *plan.Node) error {
+				return plan.VisitExpressionsInOwner(node, func(expr *plan.Expr) error {
+					return plan.VisitExprTree(expr, func(e *plan.Expr) error {
+						if call := e.GetDependent(); call != nil {
+							calls = append(calls, call)
+						}
+						return nil
+					})
+				})
+			}))
+			require.Len(t, calls, 1)
+			require.Equal(t, tc.reducer, calls[0].Reducer)
+			require.Len(t, calls[0].Inputs, tc.captures)
+
+			child := func(n *plan.Node) *plan.Node {
+				t.Helper()
+				require.Len(t, n.Children, 1)
+				return q.Nodes[n.Children[0]]
+			}
+			root := q.Nodes[program.RootNode]
+			require.Equal(t, plan.Node_PROJECT, root.NodeType)
+			if tc.offset {
+				limit, ok := getLiteralUint64(root.Limit)
+				require.True(t, ok)
+				require.EqualValues(t, 1, limit)
+				offset, ok := getLiteralUint64(root.Offset)
+				require.True(t, ok)
+				require.EqualValues(t, 1, offset)
+			}
+			agg := child(root)
+			if tc.having != "" {
+				require.Equal(t, plan.Node_FILTER, agg.NodeType)
+				require.Len(t, agg.FilterList, 1)
+				having := agg.FilterList[0].GetF()
+				require.NotNil(t, having)
+				require.Equal(t, tc.having, having.Func.ObjName)
+				require.NotNil(t, having.Args[0].GetCol())
+				agg = child(agg)
+			}
+			require.Equal(t, plan.Node_AGG, agg.NodeType)
+			require.Len(t, agg.GroupBy, tc.groups)
+			if tc.groups != 0 {
+				require.Regexp(t, `(?i)(^|\.)n_regionkey$`, agg.GroupBy[0].GetCol().GetName())
+			}
+			filter := child(agg)
+			require.Equal(t, plan.Node_FILTER, filter.NodeType)
+			require.Equal(t, plan.Node_TABLE_SCAN, child(filter).NodeType)
+			slots := make(map[uint32]bool)
+			var comparisons []string
+			for _, predicate := range filter.FilterList {
+				comparisons = append(comparisons, predicate.GetF().GetFunc().GetObjName())
+				require.NoError(t, plan.VisitExprTree(predicate, func(e *plan.Expr) error {
+					if slot := e.GetSlot(); slot != nil {
+						require.Equal(t, calls[0].ProgramId, slot.ProgramId)
+						slots[slot.Ordinal] = true
+					}
+					return nil
+				}))
+			}
+			require.Len(t, slots, tc.captures)
+			require.Contains(t, comparisons, "<")
+			if tc.captures == 2 {
+				require.Contains(t, comparisons, "<=>")
+			}
+		})
+	}
+}
+
+func TestCorrelatedExistsVolatileAggregateSibling(t *testing.T) {
+	const sql = `SELECT o.k FROM (
+		SELECT n_nationkey AS k FROM nation UNION ALL SELECT n_nationkey FROM nation
+	) o WHERE EXISTS (
+		SELECT MAX(i.n_nationkey) FROM nation i
+		WHERE i.n_nationkey = o.k AND nextval('aggregate_sibling_seq') = '1'
+		GROUP BY i.n_regionkey HAVING COUNT(*) = 1)`
+	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+	require.NoError(t, err)
+	q := p.GetQuery()
+	require.True(t, reachablePlanHasNodeType(q, plan.Node_UNION_ALL))
+	require.NoError(t, q.ValidateCorrelation())
+	programs := q.GetCorrelation().GetPrograms()
+	require.Len(t, programs, 1, "repeated outer keys must invoke the aggregate independently")
+	require.Len(t, programs[0].InputTypes, 1)
+
+	n := q.Nodes[programs[0].RootNode]
+	for n.NodeType != plan.Node_AGG {
+		require.Len(t, n.Children, 1)
+		n = q.Nodes[n.Children[0]]
+	}
+	require.Len(t, n.Children, 1)
+	filter := q.Nodes[n.Children[0]]
+	require.Equal(t, plan.Node_FILTER, filter.NodeType)
+	require.Len(t, filter.FilterList, 2)
+	var sequence, slot bool
+	for _, predicate := range filter.FilterList {
+		sequence = sequence || ContainsSequenceFunction(predicate)
+		require.NoError(t, plan.VisitExprTree(predicate, func(e *plan.Expr) error {
+			slot = slot || e.GetSlot() != nil
+			return nil
+		}))
+	}
+	require.True(t, sequence, "the sequence must stay below the invocation's aggregate")
+	require.True(t, slot, "the equality must stay below the invocation's aggregate")
+}
+
+func TestCorrelatedExistsAggregateVolatility(t *testing.T) {
+	const aggregate = `SELECT MAX(i.k) FROM %s WHERE i.k = o.k %s GROUP BY i.g HAVING %s`
+	const table = `(SELECT n_nationkey AS k, n_regionkey AS g FROM nation) i`
+	for _, tc := range []struct {
+		name, with, source, filter, having string
+		programs                           int
+	}{
+		{name: "having", source: table, having: "COUNT(*) = 1 AND NEXTVAL('s') = '1'", programs: 1},
+		{name: "aggregate in having", source: table, having: "MAX(NEXTVAL('s')) = '1'", programs: 1},
+		{name: "local CTE", with: `WITH r AS (
+			SELECT n_nationkey AS k, n_regionkey AS g FROM nation WHERE NEXTVAL('s') = '1') `,
+			source: "r i JOIN r j ON i.k = j.k", having: "COUNT(*) = 1", programs: 1},
+		{name: "values", source: "(VALUES ROW(3, 1, NEXTVAL('s'))) i(k, g, v)",
+			filter: "AND i.v = '1'", having: "COUNT(*) = 1", programs: 1},
+		{name: "window", source: `(SELECT n_nationkey AS k, n_regionkey AS g,
+			FIRST_VALUE(NEXTVAL('s')) OVER (ORDER BY n_nationkey) AS v FROM nation) i`,
+			filter: "AND i.v = '1'", having: "COUNT(*) = 1", programs: 1},
+		{name: "count distinct", source: table, having: "COUNT(DISTINCT i.k) = 1"},
+		{name: "sum distinct", source: table, having: "SUM(DISTINCT i.k) > 0"},
+		{name: "volatile distinct", source: table, having: "COUNT(DISTINCT NEXTVAL('s')) = 1", programs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := `SELECT o.k FROM (SELECT n_nationkey AS k FROM nation
+				UNION ALL SELECT n_nationkey FROM nation) o WHERE EXISTS (` +
+				tc.with + fmt.Sprintf(aggregate, tc.source, tc.filter, tc.having) + ")"
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.NoError(t, q.ValidateCorrelation())
+			require.Len(t, q.GetCorrelation().GetPrograms(), tc.programs)
+			if tc.programs == 0 {
+				require.True(t, reachablePlanHasJoinType(q, plan.Node_MARK) || reachablePlanHasJoinType(q, plan.Node_SEMI))
+			}
+		})
+	}
+}
+
+func TestCorrelatedExistsAggregateEnclosingCTE(t *testing.T) {
+	const volatile = "SELECT n_nationkey k, n_regionkey g FROM nation WHERE RAND() >= 0"
+	const counted = "SELECT n_nationkey k, n_regionkey g, COUNT(%s) c FROM nation GROUP BY n_nationkey, n_regionkey"
+	const stableHaving = "COUNT(*) = 1"
+	const effectfulHaving = stableHaving + " AND MAX(i.c) = MAX(j.c) AND NEXTVAL('s') = '1'"
+	for _, tc := range []struct {
+		name, cte, project, having string
+		programs                   int
+		captureError               bool
+	}{
+		{name: "constant projection", cte: volatile, project: "1", having: stableHaving},
+		{name: "unused UUID projection", cte: volatile, project: "UUID()", having: stableHaving},
+		{name: "unused sequence projection", cte: volatile, project: "NEXTVAL('s')", having: stableHaving},
+		{name: "unused UUID aggregate", cte: volatile, project: "MAX(UUID())", having: stableHaving},
+		{name: "unused sequence aggregate", cte: volatile, project: "MAX(NEXTVAL('s'))", having: stableHaving},
+		{name: "order by another aggregate", cte: volatile, project: "MAX(UUID()) AS m, COUNT(*) AS c",
+			having: stableHaving + " ORDER BY c LIMIT 1"},
+		{name: "aggregate having alias", cte: volatile, project: "MAX(UUID()) AS m",
+			having: stableHaving + " AND m IS NOT NULL", captureError: true},
+		{name: "aggregate order alias", cte: volatile, project: "COUNT(*) AS c, MAX(UUID()) AS m",
+			having: stableHaving + " ORDER BY m LIMIT 1", captureError: true},
+		{name: "distinct aggregate result", cte: volatile, project: "DISTINCT MAX(UUID())",
+			having: stableHaving, captureError: true},
+		{name: "observed UUID alias", cte: volatile, project: "UUID() AS v",
+			having: stableHaving + " AND v <> ''", captureError: true},
+		{name: "plain count", cte: fmt.Sprintf(counted, "n_name"), project: "1", having: effectfulHaving, programs: 1},
+		{name: "distinct count", cte: fmt.Sprintf(counted, "DISTINCT n_name"), project: "1", having: effectfulHaving, programs: 1},
+		{name: "distinct count volatile input", cte: fmt.Sprintf(counted, "DISTINCT UUID()"),
+			project: "1", having: effectfulHaving, captureError: true},
+		{name: "volatile capture", cte: volatile, project: "1",
+			having: stableHaving + " AND NEXTVAL('s') = '1'", captureError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := fmt.Sprintf(`WITH e AS (%s)
+				SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+					SELECT %s FROM e i JOIN e j ON i.k = j.k WHERE i.k = o.n_nationkey
+					GROUP BY i.g HAVING %s)`, tc.cte, tc.project, tc.having)
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, query)
+			if tc.captureError {
+				require.ErrorContains(t, err, "shared CTE capture across dependent invocations")
+				return
+			}
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.NoError(t, q.ValidateCorrelation())
+			require.Len(t, q.GetCorrelation().GetPrograms(), tc.programs)
+			if tc.programs == 0 {
+				require.True(t, reachablePlanHasJoinType(q, plan.Node_MARK) || reachablePlanHasJoinType(q, plan.Node_SEMI))
+				var sourceSteps []int32
+				for _, node := range reachableFlattenSubqueryNodes(q) {
+					if node.NodeType == plan.Node_AGG {
+						for _, agg := range node.AggList {
+							require.False(t, ContainsVolatileFunction(agg), "unused aggregates must not execute")
+						}
+					}
+					if node.NodeType == plan.Node_SINK_SCAN {
+						require.Len(t, node.SourceStep, 1)
+						sourceSteps = append(sourceSteps, node.SourceStep[0])
+					}
+				}
+				require.Len(t, sourceSteps, 2)
+				require.Equal(t, sourceSteps[0], sourceSteps[1], "both readers must use the same publication")
+			}
+		})
+	}
+}
+
+func TestCorrelatedExistsAggregateDemandBoundaries(t *testing.T) {
+	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	random := makeVolatileJoinFilter(t, ctx, nil).GetF().Args[0]
+	maximum, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "max", []*plan.Expr{random})
+	require.NoError(t, err)
+	result := GetColExpr(maximum.Typ, 2, 0)
+	root := &plan.Node{NodeType: plan.Node_PROJECT, BindingTags: []int32{3},
+		Children: []int32{1}, ProjectList: []*plan.Expr{result}}
+	agg := &plan.Node{NodeType: plan.Node_AGG, BindingTags: []int32{1, 2}, Children: []int32{2},
+		GroupBy: []*plan.Expr{GetColExpr(random.Typ, 4, 0)}, AggList: []*plan.Expr{maximum}}
+	builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{root, agg, {NodeType: plan.Node_TABLE_SCAN}}}}
+	volatile := func() bool {
+		return builder.planSubtreeContainsVolatile(0, &existenceDemand{owner: &BindContext{}})
+	}
+	require.False(t, volatile())
+	require.True(t, builder.planSubtreeContainsVolatile(0, nil), "ordinary consumers keep the projection")
+	agg.FilterList = []*plan.Expr{result}
+	require.True(t, volatile(), "HAVING attached directly to AGG")
+	agg.FilterList = nil
+	root.Limit = result
+	require.True(t, volatile(), "page bound")
+	root.Limit, root.Offset = nil, result
+	require.True(t, volatile(), "offset")
+	root.Offset, root.RankOption = nil, &plan.RankOption{}
+	require.True(t, volatile(), "opaque ranking")
+	root.RankOption = nil
+	builder.qry.Steps = []int32{1}
+	require.True(t, volatile(), "aggregate shared by another step")
+}
+
+func TestCorrelatedExistsUnobservedGroups(t *testing.T) {
+	const grouped = `(SELECT MAX(i.n_nationkey) FROM nation i
+		WHERE i.n_nationkey < o.n_nationkey GROUP BY i.n_regionkey`
+	for _, tc := range []struct {
+		name, predicate string
+		dependent       bool
+	}{
+		{"exists", "EXISTS " + grouped + ")", false},
+		{"not exists", "NOT EXISTS " + grouped + ")", false},
+		{"not exists unused aggregate", "NOT EXISTS (SELECT MAX(UUID()) FROM nation i WHERE i.n_nationkey < o.n_nationkey GROUP BY i.n_regionkey)", false},
+		{"sorted positive limit", "EXISTS " + grouped + " ORDER BY MAX(i.n_nationkey) LIMIT 1)", false},
+		{"limit zero", "EXISTS " + grouped + " LIMIT 0)", false},
+		{"offset", "EXISTS " + grouped + " LIMIT 1 OFFSET 1)", true},
+		{"dynamic offset", "EXISTS " + grouped + " LIMIT 1 OFFSET ?)", true},
+		{"having", "EXISTS " + grouped + " HAVING COUNT(*) >= 2)", true},
+		{"implicit aggregate", "EXISTS (SELECT COUNT(*) FROM nation i WHERE i.n_nationkey < o.n_nationkey)", true},
+		{"rollup", "EXISTS " + grouped + " WITH ROLLUP)", true},
+		{"volatile input filter", "EXISTS (SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey < o.n_nationkey + RAND() GROUP BY i.n_regionkey)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "SELECT o.n_nationkey FROM nation o WHERE " + tc.predicate
+			if tc.name == "dynamic offset" {
+				sql = "PREPARE grouped_page FROM '" + sql + "'"
+			}
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			if tc.name == "dynamic offset" {
+				p = p.GetDcl().GetPrepare().GetPlan()
+			}
+			q := p.GetQuery()
+			if tc.dependent {
+				require.NoError(t, q.ValidateCorrelation())
+				require.Len(t, q.GetCorrelation().GetPrograms(), 1)
+			} else {
+				require.Empty(t, q.GetCorrelation().GetPrograms())
+				if tc.name != "limit zero" {
+					require.True(t, reachablePlanHasJoinType(q, plan.Node_MARK) ||
+						reachablePlanHasJoinType(q, plan.Node_SEMI) || reachablePlanHasJoinType(q, plan.Node_ANTI))
+				}
+			}
+		})
+	}
+}
+
+func TestCorrelatedExistsBoundEqualityDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		inner       plan.Type
+		outer       plan.Type
+		op          string
+		wantProgram bool
+	}{
+		{"JSON and BOOL equality", plan.Type{Id: int32(types.T_json)}, plan.Type{Id: int32(types.T_bool)}, "=", true},
+		{"JSON and BOOL null-safe equality", plan.Type{Id: int32(types.T_json)}, plan.Type{Id: int32(types.T_bool)}, "<=>", true},
+		{"JSON and FLOAT", plan.Type{Id: int32(types.T_json)}, plan.Type{Id: int32(types.T_float32)}, "=", true},
+		{"JSON and VARCHAR", plan.Type{Id: int32(types.T_json)}, plan.Type{Id: int32(types.T_varchar), Width: 32}, "=", false},
+		{"DATETIME and TIMESTAMP equality normalized by the binder", plan.Type{Id: int32(types.T_datetime), Scale: 6}, plan.Type{Id: int32(types.T_timestamp)}, "=", false},
+		{"nullable integers", plan.Type{Id: int32(types.T_int32)}, plan.Type{Id: int32(types.T_int32)}, "<=>", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			nation := opt.ctxt.tables["nation"]
+			for _, col := range nation.Cols {
+				switch col.Name {
+				case "n_name":
+					col.Typ = tc.inner
+				case "n_comment":
+					col.Typ = tc.outer
+				}
+			}
+			p, err := runOneStmt(opt, t, fmt.Sprintf(`SELECT o.n_nationkey FROM nation o
+				WHERE EXISTS (SELECT COUNT(*) FROM nation i WHERE i.n_name %s o.n_comment
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`, tc.op))
+			require.NoError(t, err)
+			q := p.GetQuery()
+			if tc.wantProgram {
+				require.NoError(t, q.ValidateCorrelation())
+				programs := q.GetCorrelation().GetPrograms()
+				require.Len(t, programs, 1)
+				require.Len(t, programs[0].InputTypes, 1)
+				require.Equal(t, tc.outer.Id, programs[0].InputTypes[0].Id)
+			} else {
+				require.Empty(t, q.GetCorrelation().GetPrograms())
+				require.True(t, reachablePlanHasJoinType(q, plan.Node_MARK) || reachablePlanHasJoinType(q, plan.Node_SEMI))
+			}
+		})
+	}
+}
+
+func TestCorrelatedExistsMixedDomainPagination(t *testing.T) {
+	for _, consumer := range []struct {
+		sql     string
+		reducer plan.SubqueryRef_Type
+	}{
+		{"EXISTS", plan.SubqueryRef_EXISTS},
+		{"NOT EXISTS", plan.SubqueryRef_NOT_EXISTS},
+	} {
+		for _, domain := range []struct {
+			name         string
+			inner, outer types.T
+			ops          []string
+		}{
+			{"json-bool", types.T_json, types.T_bool, []string{"=", "<=>"}},
+			{"integer", types.T_int32, types.T_int32, []string{"="}},
+		} {
+			for _, op := range domain.ops {
+				for _, page := range []string{"LIMIT 1", "LIMIT 1 OFFSET 0", "LIMIT 1 OFFSET 1", "LIMIT 0", "LIMIT 0 OFFSET 1"} {
+					t.Run(consumer.sql+"/"+domain.name+"/"+op+"/"+page, func(t *testing.T) {
+						opt := NewMockOptimizer(true, newPlanTestProcess(t))
+						for _, col := range opt.ctxt.tables["nation"].Cols {
+							switch col.Name {
+							case "n_name":
+								col.Typ = plan.Type{Id: int32(domain.inner)}
+							case "n_comment":
+								col.Typ = plan.Type{Id: int32(domain.outer)}
+							}
+						}
+						p, err := runOneStmt(opt, t, fmt.Sprintf(`SELECT o.n_nationkey FROM nation o
+							WHERE %s (SELECT 1 FROM nation i WHERE i.n_name %s o.n_comment %s)`,
+							consumer.sql, op, page))
+						require.NoError(t, err)
+						q := p.GetQuery()
+						nodes := reachableFlattenSubqueryNodes(q)
+						var partitioned bool
+						for _, node := range nodes {
+							for _, expr := range node.WinSpecList {
+								if window := expr.GetW(); window != nil && window.Name == "row_number" && len(window.PartitionBy) > 0 {
+									partitioned = true
+								}
+							}
+						}
+
+						hasPositivePageOffset := page == "LIMIT 1 OFFSET 1"
+						if domain.inner == domain.outer || !hasPositivePageOffset {
+							require.Empty(t, q.GetCorrelation().GetPrograms())
+							require.Equal(t, hasPositivePageOffset, partitioned)
+							assertReachablePlanHasNoCorrelatedExpr(t, q)
+							return
+						}
+
+						require.False(t, partitioned)
+						require.NoError(t, q.ValidateCorrelation())
+						programs := q.GetCorrelation().GetPrograms()
+						require.Len(t, programs, 1)
+						require.Len(t, programs[0].InputTypes, 1)
+						require.Equal(t, int32(domain.outer), programs[0].InputTypes[0].Id)
+						var reducers []plan.SubqueryRef_Type
+						for _, node := range nodes {
+							require.NoError(t, plan.VisitExpressionsInOwner(node, func(expr *plan.Expr) error {
+								return plan.VisitExprTree(expr, func(expr *plan.Expr) error {
+									if call := expr.GetDependent(); call != nil {
+										reducers = append(reducers, call.Reducer)
+									}
+									return nil
+								})
+							}))
+						}
+						require.Equal(t, []plan.SubqueryRef_Type{consumer.reducer}, reducers)
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestCorrelatedRootPaginationWithSharedVolatileCTE(t *testing.T) {
+	emptyPages := []string{"LIMIT 0", "LIMIT 0 OFFSET 2", "LIMIT 0 OFFSET 18446744073709551615", "LIMIT 0 OFFSET ?"}
+	existentialPages := append([]string{"LIMIT 1", "LIMIT 1 OFFSET 0"}, emptyPages...)
+	for _, tc := range []struct {
+		consumer     string
+		pages        []string
+		captureError bool
+	}{
+		{"EXISTS", existentialPages, false},
+		{"NOT EXISTS", existentialPages, false},
+		{"10 IN", emptyPages, false},
+		{"10 NOT IN", emptyPages, false},
+		{"9 < ANY", emptyPages, false},
+		{"19 > ALL", emptyPages, false},
+		{"10 =", emptyPages, true},
+	} {
+		for _, page := range tc.pages {
+			t.Run(tc.consumer+"/"+page, func(t *testing.T) {
+				opt := NewEmptyMockOptimizer(newPlanTestProcess(t))
+				opt.ctxt.dbs = map[string]bool{"tpch": true}
+				opt.ctxt.tables["inner_json"] = &plan.TableDef{TblId: 1, Name: "inner_json", Cols: []*plan.ColDef{
+					{Name: "k", Typ: plan.Type{Id: int32(types.T_json)}},
+					{Name: "g", Typ: plan.Type{Id: int32(types.T_int32)}},
+				}}
+				opt.ctxt.tables["outer_bool"] = &plan.TableDef{TblId: 2, Name: "outer_bool", Cols: []*plan.ColDef{
+					{Name: "k", Typ: plan.Type{Id: int32(types.T_bool)}},
+				}}
+				opt.ctxt.objects["inner_json"] = &plan.ObjectRef{Obj: 1, ObjName: "inner_json"}
+				opt.ctxt.objects["outer_bool"] = &plan.ObjectRef{Obj: 2, ObjName: "outer_bool"}
+				sql := fmt.Sprintf(`WITH shared AS (SELECT k, g, RAND() AS r FROM inner_json)
+					SELECT COUNT(*) FROM outer_bool o WHERE %s
+						(SELECT i.g FROM shared i WHERE i.k <=> o.k AND i.r >= 0 %s)`, tc.consumer, page)
+				prepared := page == "LIMIT 0 OFFSET ?"
+				if prepared {
+					sql = "PREPARE page FROM '" + sql + "'"
+				}
+				p, err := runOneStmt(opt, t, sql)
+				if tc.captureError {
+					require.ErrorContains(t, err, "shared CTE capture across dependent invocations")
+					return
+				}
+				require.NoError(t, err)
+				if prepared {
+					p = p.GetDcl().GetPrepare().GetPlan()
+				}
+				q := p.GetQuery()
+				require.NotNil(t, q)
+				require.Empty(t, q.GetCorrelation().GetPrograms())
+				assertReachablePlanHasNoCorrelatedExpr(t, q)
+			})
+		}
+	}
+}
+
+func TestCorrelatedPaginationBoundsAndCTE(t *testing.T) {
+	const direct = "SELECT 1 FROM nation i WHERE i.n_name <=> o.n_comment "
+	const cte = "WITH matches AS (SELECT i.n_nationkey FROM nation i WHERE i.n_name <=> o.n_comment"
+	for _, tc := range []struct {
+		name, subquery string
+		prepared       bool
+		dependent      bool
+	}{
+		{"parameter limit", direct + "LIMIT ?", true, true},
+		{"parameter offset", direct + "LIMIT 1 OFFSET ?", true, true},
+		{"derived page below literal root", "SELECT * FROM (" + direct + "LIMIT 1 OFFSET 1) d LIMIT 1", false, true},
+		{"CTE page below literal root", cte + " AND RAND() >= 0 LIMIT 1 OFFSET 1) SELECT * FROM matches LIMIT 1", false, true},
+		{"standalone offset", direct + "OFFSET 1", false, true},
+		// RAND forces CTE publication, so admission must follow a source step.
+		{"source step", cte + " AND RAND() >= 0) SELECT * FROM matches LIMIT 1 OFFSET 1", false, true},
+		{"integer CTE", cte + ") SELECT * FROM matches LIMIT 1 OFFSET 1", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner, outer := types.T_int32, types.T_int32
+			if tc.dependent {
+				inner, outer = types.T_json, types.T_bool
+			}
+			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			for _, col := range opt.ctxt.tables["nation"].Cols {
+				switch col.Name {
+				case "n_name":
+					col.Typ = plan.Type{Id: int32(inner)}
+				case "n_comment":
+					col.Typ = plan.Type{Id: int32(outer)}
+				}
+			}
+			sql := "SELECT o.n_nationkey FROM nation o WHERE EXISTS (" + tc.subquery + ")"
+			if tc.prepared {
+				sql = "PREPARE page FROM '" + sql + "'"
+			}
+			p, err := runOneStmt(opt, t, sql)
+			require.NoError(t, err)
+			if tc.prepared {
+				p = p.GetDcl().GetPrepare().GetPlan()
+			}
+			q := p.GetQuery()
+			require.NotNil(t, q)
+			require.NoError(t, q.ValidateCorrelation())
+			programs := q.GetCorrelation().GetPrograms()
+			if tc.dependent {
+				require.Len(t, programs, 1)
+				require.Len(t, programs[0].InputTypes, 1)
+				require.Equal(t, int32(outer), programs[0].InputTypes[0].Id)
+				if tc.name == "source step" || tc.name == "CTE page below literal root" {
+					require.Contains(t, q.GetCorrelation().GetStepOwners(), uint32(1))
+				}
+				return
+			}
+			require.Empty(t, programs)
+			var partitioned bool
+			for _, node := range reachableFlattenSubqueryNodes(q) {
+				for _, expr := range node.WinSpecList {
+					if window := expr.GetW(); window != nil && window.Name == "row_number" && len(window.PartitionBy) > 0 {
+						partitioned = true
+					}
+				}
+			}
+			require.True(t, partitioned)
+		})
+	}
+}
+
+func TestCorrelatedPaginationSourceStepAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		inner, outer            types.T
+		rootLimit, rootOffset   uint64
+		deepPage, throughSource bool
+		wantDependent           bool
+	}{
+		{"mixed with root offset", types.T_json, types.T_bool, 1, 1, false, true, true},
+		{"mixed with only root limit", types.T_json, types.T_bool, 1, 0, false, true, false},
+		{"mixed with source page under root limit", types.T_json, types.T_bool, 1, 0, true, true, true},
+		{"mixed with nested page under zero root limit", types.T_json, types.T_bool, 0, 2, true, false, true},
+		{"same domain with source page under root limit", types.T_int32, types.T_int32, 1, 0, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Isolate the depth-one filter from the deeper lexical references
+			// that can independently make a correlated CTE dependent.
+			inner := GetColExpr(plan.Type{Id: int32(tc.inner)}, 1, 0)
+			outer := &plan.Expr{
+				Typ:  plan.Type{Id: int32(tc.outer)},
+				Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 2, Depth: 1}},
+			}
+			equality, err := BindFuncExprImplByPlanExpr(t.Context(), "<=>", []*plan.Expr{inner, outer})
+			require.NoError(t, err)
+			source := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{1}}
+			if tc.deepPage {
+				source.Limit = MakePlan2Uint64ConstExprWithType(1)
+			}
+			root := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{2}, Limit: MakePlan2Uint64ConstExprWithType(tc.rootLimit)}
+			if tc.throughSource {
+				root.Children[0] = 4
+			}
+			if tc.rootOffset != 0 {
+				root.Offset = MakePlan2Uint64ConstExprWithType(tc.rootOffset)
+			}
+			builder := &QueryBuilder{qry: &plan.Query{
+				Steps: []int32{3},
+				Nodes: []*plan.Node{
+					{NodeType: plan.Node_TABLE_SCAN},
+					{NodeType: plan.Node_FILTER, Children: []int32{0}, FilterList: []*plan.Expr{equality}},
+					source,
+					{NodeType: plan.Node_SINK, Children: []int32{2}},
+					{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}},
+					root,
+				},
+			}}
+			require.Equal(t, tc.wantDependent, builder.subqueryNeedsDependent(&plan.SubqueryRef{
+				NodeId: 5, Typ: plan.SubqueryRef_EXISTS,
+			}))
+		})
+	}
+}
+
+func TestCorrelatedQuantifiedMixedDomainPagination(t *testing.T) {
+	const input = " (SELECT i.n_nationkey FROM nation i WHERE i.n_name <=> o.n_comment "
+	for _, tc := range []struct {
+		name, sql string
+		outer     types.T
+		prepared  bool
+	}{
+		{"in", "SELECT 1 IN (SELECT i.n_nationkey FROM nation i WHERE i.n_name = o.n_comment LIMIT 1) FROM nation o", types.T_bool, false},
+		{"not-in", "SELECT 1 NOT IN" + input + "LIMIT 1 OFFSET 1) FROM nation o", types.T_bool, false},
+		{"any", "SELECT 0 < ANY (SELECT i.n_nationkey FROM nation i WHERE o.n_comment <=> i.n_name LIMIT 1) FROM nation o", types.T_bool, false},
+		{"all", "SELECT 0 < ALL" + input + "LIMIT 1) FROM nation o", types.T_bool, false},
+		{"all with JSON/numeric", "SELECT 0 < ALL (SELECT i.n_nationkey FROM nation i WHERE i.n_name = o.n_comment LIMIT 1 OFFSET 1) FROM nation o", types.T_float32, false},
+		{"scalar", "SELECT (SELECT i.n_nationkey FROM nation i WHERE i.n_name = o.n_comment LIMIT 1 OFFSET 1) FROM nation o", types.T_bool, false},
+		{"scalar with outer projection", "SELECT (SELECT o.n_nationkey + i.n_nationkey FROM nation i WHERE i.n_name <=> o.n_comment LIMIT 2) FROM nation o", types.T_bool, false},
+		{"in with parameter limit", "SELECT 1 IN" + input + "LIMIT ?) FROM nation o", types.T_bool, true},
+		{"any with parameter limit", "SELECT 0 < ANY" + input + "LIMIT ?) FROM nation o", types.T_bool, true},
+		{"all with parameter limit", "SELECT 0 < ALL" + input + "LIMIT ?) FROM nation o", types.T_bool, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			for _, col := range opt.ctxt.tables["nation"].Cols {
+				switch col.Name {
+				case "n_name":
+					col.Typ = plan.Type{Id: int32(types.T_json)}
+				case "n_comment":
+					col.Typ = plan.Type{Id: int32(tc.outer)}
+				}
+			}
+			sql := tc.sql
+			if tc.prepared {
+				sql = "PREPARE page FROM '" + sql + "'"
+			}
+			p, err := runOneStmt(opt, t, sql)
+			require.NoError(t, err)
+			if tc.prepared {
+				p = p.GetDcl().GetPrepare().GetPlan()
+			}
+			q := p.GetQuery()
+			require.NotNil(t, q)
+			require.NoError(t, q.ValidateCorrelation())
+			require.Len(t, q.GetCorrelation().GetPrograms(), 1)
+		})
+	}
+}
