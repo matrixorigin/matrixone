@@ -922,6 +922,9 @@ func (e *exporter) castExpr(result *planpb.Expr, call *planpb.Function, inputs [
 	if len(call.Args) != 2 {
 		return nil, notEligiblef(EligibilityExpression, "cast requires a value and target type descriptor")
 	}
+	if types.T(result.Typ.Id).IsRune() {
+		return e.runeCastExpr(result, call, inputs)
+	}
 	supported, err := e.hasSemanticCapability(semanticScalar, "cast", call.Func, call.Args, &result.Typ)
 	if err != nil {
 		return nil, err
@@ -944,6 +947,37 @@ func (e *exporter) castExpr(result *planpb.Expr, call *planpb.Function, inputs [
 	return &spb.Expression{RexType: &spb.Expression_Cast_{Cast: &spb.Expression_Cast{
 		Type: target, Input: input, FailureBehavior: spb.Expression_Cast_FAILURE_BEHAVIOR_THROW_EXCEPTION,
 	}}}, nil
+}
+
+// runeCastExpr exports a cast to a RuneX type, whose value travels as its text
+// (SiriusType). The binder casts to a RuneX only a text literal the column
+// type holds, as the operand of a RuneX comparison, and the narrower of two
+// RuneX operands of one kind. The literal is packed here as the cast packs it,
+// so a CHAR drops trailing spaces; widening keeps the text. Any other cast is
+// not eligible.
+func (e *exporter) runeCastExpr(result *planpb.Expr, call *planpb.Function, inputs []int) (*spb.Expression, error) {
+	source := call.Args[0]
+	target := types.New(types.T(result.Typ.Id), result.Typ.Width, result.Typ.Scale)
+	if source != nil {
+		from := types.New(types.T(source.Typ.Id), source.Typ.Width, source.Typ.Scale)
+		if from.Oid.IsRune() && from.IsRuneVarchar() == target.IsRuneVarchar() && from.Oid.RuneLen() <= target.Oid.RuneLen() {
+			return e.expr(source, inputs)
+		}
+		if lit := source.GetLit(); lit != nil && isTPCHStringType(from.Oid) {
+			text := SiriusType(result.Typ)
+			if lit.Isnull {
+				return e.literal(lit, &text)
+			}
+			if s, ok := lit.Value.(*planpb.Literal_Sval); ok {
+				slots := make([]rune, target.Oid.RuneLen())
+				if types.PackRunes(slots, []byte(s.Sval), target.IsRuneVarchar()) == nil {
+					packed := &planpb.Literal{Value: &planpb.Literal_Sval{Sval: string(types.AppendRunesUTF8(nil, slots))}}
+					return e.literal(packed, &text)
+				}
+			}
+		}
+	}
+	return nil, notEligiblef(EligibilityExpression, "cast to %s has no declared Sirius semantic equivalence", target.Oid.String())
 }
 
 func (e *exporter) caseExpr(result *planpb.Expr, call *planpb.Function, inputs []int) (*spb.Expression, error) {
@@ -1283,9 +1317,27 @@ func validateExprFields(exprs []*planpb.Expr, inputs []int) error {
 	return nil
 }
 
+// SiriusType returns the type that values of the MatrixOne type t have on the
+// Sirius side. A RuneX travels as the text of the CHAR(N) / VARCHAR(N) it
+// stands for: Sirius has no fixed-width rune type, and the bytewise order of
+// that text is the RuneX order (docs/design/20261204-rune-types.md), so
+// comparison, grouping and sorting agree. Every other type is its own.
+func SiriusType(t planpb.Type) planpb.Type {
+	if !types.T(t.Id).IsRune() {
+		return t
+	}
+	text := types.New(types.T(t.Id), t.Width, t.Scale).RuneStringType()
+	t.Id, t.Width, t.Scale = int32(text.Oid), text.Width, text.Scale
+	return t
+}
+
 func substraitType(t *planpb.Type) (*spb.Type, error) {
 	if t == nil {
 		return nil, moerr.NewInternalErrorNoCtxf("missing type")
+	}
+	if types.T(t.Id).IsRune() {
+		text := SiriusType(*t)
+		t = &text
 	}
 	n := spb.Type_NULLABILITY_NULLABLE
 	if t.NotNullable {
@@ -1833,7 +1885,9 @@ func comparableTPCHArgs(args []*planpb.Expr) bool {
 		return false
 	}
 	family := types.T(args[0].Typ.Id)
-	if family != types.T_date && family != types.T_int32 && family != types.T_int64 && !isTPCHStringType(family) && !isDecimalType(family) {
+	// RuneX operands of one type compare as their text (SiriusType). MO
+	// compares two RuneX only of one type: the binder casts the narrower.
+	if family != types.T_date && family != types.T_int32 && family != types.T_int64 && !isTPCHStringType(family) && !isDecimalType(family) && !family.IsRune() {
 		return false
 	}
 	for _, argument := range args[1:] {
@@ -1860,6 +1914,12 @@ func varcharArgs(args []*planpb.Expr, count int) bool {
 func tpchCastTypes(input, output *planpb.Type) bool {
 	if input == nil || output == nil {
 		return false
+	}
+	// A RuneX source is its text: a VARCHAR(N) one casts as that VARCHAR(N).
+	// A CHAR(N) one stays CHAR, which a cast may pad, and is rejected below.
+	if types.T(input.Id).IsRune() {
+		text := SiriusType(*input)
+		input = &text
 	}
 	source, target := types.T(input.Id), types.T(output.Id)
 	switch target {

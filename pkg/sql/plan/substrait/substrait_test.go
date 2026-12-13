@@ -911,6 +911,10 @@ func TestTPCHCastStringWidthAdmission(t *testing.T) {
 		{name: "varchar narrowing", input: varchar6, output: &planpb.Type{Id: int32(types.T_varchar), Width: 3}, want: false},
 		{name: "char target", input: varchar6, output: &planpb.Type{Id: int32(types.T_char), Width: 25}, want: false},
 		{name: "char source", input: char6, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: false},
+		// A RuneX source casts as the CHAR / VARCHAR it stands for.
+		{name: "rune varchar source", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindVarchar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: true},
+		{name: "rune varchar narrowing", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindVarchar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 1}, want: false},
+		{name: "rune char source", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindChar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, tpchCastTypes(tc.input, tc.output))
