@@ -305,6 +305,43 @@ func TestIndexOnlyIvfCacheHintOnPlanReuse(t *testing.T) {
 	require.False(t, changed, "lossy entries never use the source width")
 }
 
+func TestIvfCacheHintWithExecTypeOverride(t *testing.T) {
+	builder, _, scan, scanID, indexes := newIvfIncludeModeTestBuilder(t)
+	builder.skipStats = false
+	scan.TableDef.TblId, scan.ObjRef.Obj = 42, 42
+	scan.TableDef.Cols[1].Typ.Width = 768
+	ctx := &scanWorkCompilerContext{CompilerContext: builder.compCtx, t: t,
+		source: scan.ObjRef, table: scan.TableDef, statsCache: NewStatsCache(),
+		ctx: context.WithValue(builder.GetContext(), defines.OptimizerHints{}, "execType=2")}
+	publish := func(rows float64) {
+		ctx.stats = &statsinfo.StatsInfo{TableName: scan.TableDef.Name, TableCnt: rows, BlockNumber: 1}
+		ctx.statsCache.Set(42, ctx.stats)
+	}
+	builder.compCtx = ctx
+	publish(1000)
+	scan.Stats = calcScanStats(scan, builder)
+	// Project note, which is not covered by the index, to retain the earlier table scan.
+	vc := newIvfIncludeModeVectorSortContext(scan, scanID, "post", 0, 4)
+	_, err := builder.applyIndicesForSortUsingIvfflat(scanID, vc, indexes, nil, nil)
+	require.NoError(t, err)
+	search := findIvfTableFunctionNode(builder, vc.projNode.Children[0])
+	require.NotNil(t, search)
+	require.Less(t, scanID, search.NodeId)
+	builder.qry.Steps = vc.projNode.Children
+	builder.parseOptimizeHints()
+	builder.hintQueryType()
+	require.Equal(t, DefaultBigStats().TableCnt, scan.Stats.TableCnt)
+	ctx.table = search.IndexSearchScan.SourceTableDef
+	p := &plan.Plan{Plan: &plan.Plan_Query{Query: builder.qry}}
+	changed, err := CachedPlanStatsChanged(p, ctx)
+	require.NoError(t, err)
+	require.False(t, changed, "ignore the synthetic table scan count")
+	publish(1500)
+	changed, err = CachedPlanStatsChanged(p, ctx)
+	require.NoError(t, err)
+	require.True(t, changed, "the override must not hide a stale IVF hint")
+}
+
 func TestIvfScanWorkLookupIdentityAndErrors(t *testing.T) {
 	builder, _, scan, _, _ := newIvfIncludeModeTestBuilder(t)
 	scan.ObjRef.PubInfo = &plan.PubInfo{TenantId: 7}
