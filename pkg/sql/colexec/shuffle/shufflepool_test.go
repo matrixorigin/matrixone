@@ -91,11 +91,11 @@ func TestShufflePoolStopDrainsReadyPublishedAfterEmptyRead(t *testing.T) {
 
 			var readReady, readStopped func() *batch.Batch
 			if tc.drainAll {
-				readReady = sp.getAnyFullBatch
-				readStopped = sp.getAnyStoppedBatch
+				readReady = func() *batch.Batch { return sp.getAnyFullBatch(nil) }
+				readStopped = func() *batch.Batch { return sp.getAnyStoppedBatch(nil) }
 			} else {
-				readReady = func() *batch.Batch { return sp.getFullBatch(0) }
-				readStopped = func() *batch.Batch { return sp.getStoppedBatch(0) }
+				readReady = func() *batch.Batch { return sp.getFullBatch(0, nil) }
+				readStopped = func() *batch.Batch { return sp.getStoppedBatch(0, nil) }
 			}
 
 			// The producer may publish its last full batch after this empty read
@@ -138,12 +138,12 @@ func TestShufflePoolDrainAllBucketsIsFair(t *testing.T) {
 	}
 
 	for expected := int32(0); expected < 3; expected++ {
-		bat := sp.getAnyLastBatch()
+		bat := sp.getAnyLastBatch(nil)
 		require.NotNil(t, bat)
 		require.Equal(t, expected, bat.ShuffleIDX)
 		bat.Clean(proc.Mp())
 	}
-	require.Nil(t, sp.getAnyLastBatch())
+	require.Nil(t, sp.getAnyLastBatch(nil))
 	sp.abort(proc.Mp())
 	require.Equal(t, int64(0), proc.Mp().CurrNB())
 }
@@ -217,7 +217,7 @@ func TestShufflePoolBoundsReadyBatchesAndResumes(t *testing.T) {
 	require.Equal(t, sp.readyLimit, sp.readyCount)
 
 	for !done {
-		first := sp.getAnyFullBatch()
+		first := sp.getAnyFullBatch(nil)
 		require.NotNil(t, first)
 		sp.discardBatch(first, proc.Mp())
 		select {
@@ -232,10 +232,10 @@ func TestShufflePoolBoundsReadyBatchesAndResumes(t *testing.T) {
 	require.True(t, done)
 	require.LessOrEqual(t, sp.readyCount, sp.readyLimit)
 
-	for bat := sp.getAnyFullBatch(); bat != nil; bat = sp.getAnyFullBatch() {
+	for bat := sp.getAnyFullBatch(nil); bat != nil; bat = sp.getAnyFullBatch(nil) {
 		sp.discardBatch(bat, proc.Mp())
 	}
-	last := sp.getAnyLastBatch()
+	last := sp.getAnyLastBatch(nil)
 	if last != nil {
 		sp.discardBatch(last, proc.Mp())
 	}
@@ -253,13 +253,13 @@ func TestShufflePoolWholeBucketResumesWithoutSelection(t *testing.T) {
 	require.True(t, sp.hold())
 	input := testutil.NewBatch([]types.Type{types.T_int64.ToType()}, false, objectio.BlockMaxRows*4, proc.Mp())
 	defer input.Clean(proc.Mp())
-	bucket, offset, waiter, done, err := sp.tryWriteMode(input, nil, 0, 0, 0, true, proc)
+	bucket, offset, waiter, done, err := sp.tryWriteMode(input, nil, 0, 0, 0, true, nil, proc)
 	require.NoError(t, err)
 	require.False(t, done)
 	require.Equal(t, objectio.BlockMaxRows*2, offset)
 	rows := 0
 	for !done {
-		ready := sp.getAnyFullBatch()
+		ready := sp.getAnyFullBatch(nil)
 		require.NotNil(t, ready)
 		rows += ready.RowCount()
 		sp.discardBatch(ready, proc.Mp())
@@ -268,14 +268,14 @@ func TestShufflePoolWholeBucketResumesWithoutSelection(t *testing.T) {
 		default:
 			t.Fatal("freeing a ready batch did not wake the range writer")
 		}
-		bucket, offset, waiter, done, err = sp.tryWriteMode(input, nil, 0, bucket, offset, true, proc)
+		bucket, offset, waiter, done, err = sp.tryWriteMode(input, nil, 0, bucket, offset, true, nil, proc)
 		require.NoError(t, err)
 	}
-	for ready := sp.getAnyFullBatch(); ready != nil; ready = sp.getAnyFullBatch() {
+	for ready := sp.getAnyFullBatch(nil); ready != nil; ready = sp.getAnyFullBatch(nil) {
 		rows += ready.RowCount()
 		sp.discardBatch(ready, proc.Mp())
 	}
-	if last := sp.getAnyLastBatch(); last != nil {
+	if last := sp.getAnyLastBatch(nil); last != nil {
 		rows += last.RowCount()
 		sp.discardBatch(last, proc.Mp())
 	}
@@ -320,14 +320,14 @@ func TestShufflePoolKeepsIndependentProducerTails(t *testing.T) {
 
 	require.Zero(t, sp.readyCount,
 		"switching producers must not publish their independent partial tails")
-	require.Nil(t, sp.getFullBatch(0))
+	require.Nil(t, sp.getFullBatch(0, nil))
 	for range inputs {
-		tail := sp.getLastBatch(0)
+		tail := sp.getLastBatch(0, nil)
 		require.NotNil(t, tail)
 		require.Equal(t, 2, tail.RowCount())
 		sp.discardBatch(tail, mp)
 	}
-	require.Nil(t, sp.getLastBatch(0))
+	require.Nil(t, sp.getLastBatch(0, nil))
 
 	fullSels := make([]int64, objectio.BlockMaxRows)
 	for producer, input := range inputs {
@@ -350,12 +350,12 @@ func TestShufflePoolKeepsIndependentProducerTails(t *testing.T) {
 	}
 	require.Equal(t, 2, sp.readyCount)
 	for range inputs {
-		output := sp.getFullBatch(0)
+		output := sp.getFullBatch(0, nil)
 		require.NotNil(t, output)
 		require.Equal(t, objectio.BlockMaxRows, output.RowCount())
 		sp.discardBatch(output, mp)
 	}
-	require.Nil(t, sp.getFullBatch(0))
+	require.Nil(t, sp.getFullBatch(0, nil))
 	require.Zero(t, sp.readyCount)
 }
 
@@ -373,9 +373,9 @@ func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 			defer proc.Free()
 			sp := NewShufflePool(1, producers, tc.drainAll)
 			defer sp.abort(proc.Mp())
-			getFull := func() *batch.Batch { return sp.getFullBatch(0) }
+			getFull := func() *batch.Batch { return sp.getFullBatch(0, nil) }
 			if tc.drainAll {
-				getFull = sp.getAnyFullBatch
+				getFull = func() *batch.Batch { return sp.getAnyFullBatch(nil) }
 			}
 			input := batch.NewWithTypes([]types.Type{types.T_int64.ToType()}, proc.Mp())
 			defer input.Clean(proc.Mp())
@@ -416,7 +416,7 @@ func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 			sp.discardBatch(output, proc.Mp())
 			output = nil
 			require.Nil(t, getFull())
-			require.Nil(t, sp.getLastBatch(0))
+			require.Nil(t, sp.getLastBatch(0, nil))
 			require.Zero(t, sp.current.Load())
 
 			// The shared tail must also participate in final draining and early close.
@@ -431,15 +431,15 @@ func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 					} else {
 						sp.closeConsumer(0, proc.Mp())
 					}
-					require.Nil(t, sp.getLastBatch(0))
+					require.Nil(t, sp.getLastBatch(0, nil))
 				} else {
-					tail := sp.getAnyLastBatch()
+					tail := sp.getAnyLastBatch(nil)
 					require.NotNil(t, tail)
 					defer func() { sp.discardBatch(tail, proc.Mp()) }()
 					require.Equal(t, 1, tail.RowCount())
 					sp.discardBatch(tail, proc.Mp())
 					tail = nil
-					require.Nil(t, sp.getAnyLastBatch())
+					require.Nil(t, sp.getAnyLastBatch(nil))
 				}
 				require.Zero(t, sp.current.Load())
 			}
@@ -480,7 +480,7 @@ func TestShufflePoolFixedBucketsHaveIndependentBackpressure(t *testing.T) {
 	require.True(t, done)
 	require.Equal(t, 3, sp.readyCount)
 
-	bat := sp.getFullBatch(0)
+	bat := sp.getFullBatch(0, nil)
 	require.NotNil(t, bat)
 	sp.discardBatch(bat, proc.Mp())
 	select {
@@ -490,7 +490,7 @@ func TestShufflePoolFixedBucketsHaveIndependentBackpressure(t *testing.T) {
 	}
 
 	for bucket := int32(0); bucket < sp.bucketNum; bucket++ {
-		for bat = sp.getFullBatch(bucket); bat != nil; bat = sp.getFullBatch(bucket) {
+		for bat = sp.getFullBatch(bucket, nil); bat != nil; bat = sp.getFullBatch(bucket, nil) {
 			sp.discardBatch(bat, proc.Mp())
 		}
 	}
@@ -537,11 +537,11 @@ func TestShufflePoolFinalDrainDoesNotStealClaimedReadyBatch(t *testing.T) {
 				bucket := <-sp.readyBuckets
 				claimed <- bucket
 				<-resume
-				readyBatch <- sp.popReadyBatch(bucket)
+				readyBatch <- sp.popReadyBatch(bucket, nil)
 			}()
 
 			require.Equal(t, int32(0), <-claimed)
-			tail := sp.getAnyStoppedBatch()
+			tail := sp.getAnyStoppedBatch(nil)
 			resume <- struct{}{}
 			full := <-readyBatch
 
@@ -627,7 +627,7 @@ func TestShufflePoolRecycleCacheReusesAcrossBucketLayouts(t *testing.T) {
 				done, err := writeBatchToBucketForTest(sp, input, proc, bucket)
 				require.NoError(t, err)
 				require.True(t, done)
-				output := sp.getLastBatch(bucket)
+				output := sp.getLastBatch(bucket, nil)
 				require.NotNil(t, output)
 				_, reused := pooled[output]
 				require.True(t, reused,
@@ -665,7 +665,7 @@ func TestShufflePoolRecycleCacheFollowsProducerAcrossDestinations(t *testing.T) 
 		done, err := writeBatchToBucketForTest(sp, input, proc, bucket)
 		require.NoError(t, err)
 		require.True(t, done)
-		output := sp.getLastBatch(bucket)
+		output := sp.getLastBatch(bucket, nil)
 		require.NotNil(t, output)
 		if warmed == nil {
 			warmed = output
@@ -870,7 +870,7 @@ func BenchmarkShufflePoolProducerTails(b *testing.B) {
 					b.Fatal("shuffle benchmark was backpressured")
 				}
 				for bucket := range bucketCount {
-					for output := sp.getFullBatch(int32(bucket)); output != nil; output = sp.getFullBatch(int32(bucket)) {
+					for output := sp.getFullBatch(int32(bucket), nil); output != nil; output = sp.getFullBatch(int32(bucket), nil) {
 						output.CleanOnlyData()
 						sp.putBatchToPool(output, mp)
 					}
@@ -933,7 +933,7 @@ func benchmarkShufflePoolTryWrite(
 		if !done {
 			b.Fatal("recycle benchmark was backpressured")
 		}
-		output := sp.getLastBatch(bucket)
+		output := sp.getLastBatch(bucket, nil)
 		if output == nil {
 			b.Fatal("recycle benchmark produced no output")
 		}
@@ -980,7 +980,7 @@ func benchmarkShufflePoolTryWriteParallel(b *testing.B) {
 				if !done {
 					panic("parallel recycle benchmark was backpressured")
 				}
-				output := sp.getLastBatch(bucket)
+				output := sp.getLastBatch(bucket, nil)
 				if output == nil {
 					panic("parallel recycle benchmark produced no output")
 				}

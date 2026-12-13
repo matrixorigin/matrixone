@@ -17,6 +17,7 @@ package plan
 import (
 	"reflect"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1866,14 +1867,23 @@ func walkExpressionsInOwner(owner any, visitor func(*Expr) error, metadataVisito
 		}
 		switch value.Kind() {
 		case reflect.Struct:
-			for field, fieldCount := 0, value.NumField(); field < fieldCount; field++ {
-				child := value.Field(field)
-				// Only exported containers can hold expression roots. Checking
-				// the value avoids copying field metadata for every plan column.
-				if child.CanInterface() && expressionOwnerContainer(child.Kind()) {
+			// For tiny structs (notably oneof wrappers), inspecting the
+			// fields directly costs less than a shared cache lookup.
+			if n := value.NumField(); n <= 2 {
+				for i := range n {
+					child := value.Field(i)
+					if !child.CanInterface() {
+						continue
+					}
 					if err := walk(child); err != nil {
 						return err
 					}
+				}
+				return nil
+			}
+			for _, field := range expressionOwnerFields(value.Type()) {
+				if err := walk(value.Field(field)); err != nil {
+					return err
 				}
 			}
 		case reflect.Slice, reflect.Array:
@@ -1899,6 +1909,41 @@ func walkExpressionsInOwner(owner any, visitor func(*Expr) error, metadataVisito
 		return nil
 	}
 	return walk(reflect.ValueOf(owner))
+}
+
+// Cache only the exported field indices, never values from a particular plan.
+// Every pointer can supply metadata even if it contains no expressions.
+var expressionOwnerFieldCache sync.Map // reflect.Type -> []int
+
+func expressionOwnerFields(t reflect.Type) []int {
+	if cached, ok := expressionOwnerFieldCache.Load(t); ok {
+		return cached.([]int)
+	}
+	var fields []int
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		switch f.Type.Kind() {
+		case reflect.Interface, reflect.Pointer:
+		case reflect.Struct:
+			// Only inline structs recurse. Recursive owner types must cross
+			// a pointer or a container and are handled by the value walk.
+			if len(expressionOwnerFields(f.Type)) == 0 {
+				continue
+			}
+		case reflect.Slice, reflect.Array, reflect.Map:
+			if !expressionOwnerContainer(f.Type.Elem().Kind()) {
+				continue
+			}
+		default:
+			continue
+		}
+		fields = append(fields, i)
+	}
+	expressionOwnerFieldCache.Store(t, fields)
+	return fields
 }
 
 // Scalar payloads cannot contain an expression root, irrespective of their

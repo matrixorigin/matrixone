@@ -2344,12 +2344,13 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		node.ProjectList = nil
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
-		groupSize := int32(len(node.GroupBy))
+
 		// HAVING is evaluated inside the aggregate node, so its output refs are
 		// consumers even when the outer projection does not expose them.
 		for _, expr := range node.FilterList {
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
+		groupPos, groupSize := builder.rangeGroupPositions(node, colRefCnt)
 		// Child remapping consumes input references. Snapshot demand for
 		// passthrough aliases after all aggregate-local consumers are counted.
 		aliasDemand := make(map[[2]int32]bool)
@@ -2399,7 +2400,10 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 		}
 
-		for _, expr := range node.GroupBy {
+		for i, expr := range node.GroupBy {
+			if groupPos != nil && groupPos[i] < 0 {
+				continue
+			}
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
@@ -2435,7 +2439,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		for _, expr := range node.FilterList {
 			increaseRefCnt(expr, -1, colRefCnt)
-			if err = builder.remapHavingClause(expr, groupTag, aggregateTag, groupSize, int32(len(node.AggList)), aggPos); err != nil {
+			if err = builder.remapHavingClause(expr, groupTag, aggregateTag, groupSize, int32(len(node.AggList)), groupPos, aggPos); err != nil {
 				return nil, err
 			}
 		}
@@ -2450,6 +2454,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 		}
 		for idx, expr := range node.GroupBy {
+			pos := int32(idx)
+			if groupPos != nil {
+				pos = groupPos[idx]
+				if pos < 0 {
+					continue
+				}
+				node.GroupBy[pos] = expr
+			}
 			increaseRefCnt(expr, -1, colRefCnt)
 			remapInfo.srcExprIdx = idx
 			err := builder.remapColRefForExpr(expr, childRemapping.globalToLocal, &remapInfo)
@@ -2487,13 +2499,19 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				Expr: &plan.Expr_Col{
 					Col: &ColRef{
 						RelPos: -1,
-						ColPos: int32(idx),
+						ColPos: pos,
 						Name:   builder.nameByColRef[canonicalRef],
 					},
 				},
 			})
 		}
 
+		if groupPos != nil {
+			clear(node.GroupBy[groupSize:])
+			node.GroupBy = node.GroupBy[:groupSize]
+			// Alias positions referred to the global schema consumed above.
+			delete(builder.scalarReaggAliases, nodeID)
+		}
 		remapInfo.tip = "AggList"
 		newAggList := node.AggList[:0]
 		for idx, expr := range node.AggList {
@@ -2535,7 +2553,11 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		if len(node.ProjectList) == 0 {
 			if groupSize > 0 {
-				globalRef := [2]int32{groupTag, 0}
+				var first int32
+				if groupPos != nil {
+					first = int32(slices.Index(groupPos, int32(0)))
+				}
+				globalRef := [2]int32{groupTag, first}
 				remapping.addColRef(globalRef)
 
 				node.ProjectList = append(node.ProjectList, &plan.Expr{
@@ -2650,7 +2672,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		for _, expr := range node.FilterList {
 			increaseRefCnt(expr, -1, colRefCnt)
 			if err = builder.remapHavingClause(
-				expr, groupTag, sampleTag, groupSize, int32(len(node.AggList)), samplePos,
+				expr, groupTag, sampleTag, groupSize, int32(len(node.AggList)), nil, samplePos,
 			); err != nil {
 				return nil, err
 			}
@@ -5628,6 +5650,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		ctx.projectSemanticKeys = make([]string, resultLen)
 		first := subCtxList[0]
 		ctx.sampledProjectFields = first.sampleFunc.hasSampleFunc || first.sampledProjectFields
+		ctx.graphOutputColumns = first.graphOutputColumns
 		for _, field := range first.projectByAst {
 			if field.pos < 0 || int(field.pos) >= resultLen {
 				continue
@@ -12111,6 +12134,9 @@ func rollupWindowOutputAliasWithProvenance(selectExpr tree.SelectExpr) (*tree.CS
 	if selectExpr.As != nil && !selectExpr.As.Empty() {
 		return selectExpr.As, headingProvenance{}
 	}
+	if output, ok := graphSelectOutputOf(&selectExpr); ok {
+		return tree.NewCStr(output.heading, 1), output.provenance
+	}
 	if colName, ok := rollupWindowBareColumnName(selectExpr.Expr); ok {
 		return tree.NewCStr(colName, 1), headingProvenance{}
 	}
@@ -14520,7 +14546,8 @@ func groupingSetOrderMatchesSelectExpr(
 }
 
 func groupingSetSelectListMayExposeName(selectList tree.SelectExprs, name string) bool {
-	for _, selectExpr := range selectList {
+	for i := range selectList {
+		selectExpr := &selectList[i]
 		if selectExpr.As != nil && !selectExpr.As.Empty() {
 			if selectExpr.As.Compare() == name {
 				return true
@@ -14531,7 +14558,10 @@ func groupingSetSelectListMayExposeName(selectList tree.SelectExprs, name string
 		case tree.UnqualifiedStar:
 			return true
 		case *tree.UnresolvedName:
-			if expr.Star || expr.ColName() == name {
+			if expr.Star {
+				return true
+			}
+			if natural, ok := naturalSelectColumn(selectExpr); ok && natural == name {
 				return true
 			}
 		}
@@ -14551,14 +14581,14 @@ func groupingSetOrderCanBindAboveUnion(selectList tree.SelectExprs, astExpr tree
 	}
 	naturalOutputs := make(map[string]int)
 	explicitAliases := make(map[string]struct{})
-	for _, selectExpr := range selectList {
+	for i := range selectList {
+		selectExpr := &selectList[i]
 		if selectExpr.As != nil && !selectExpr.As.Empty() {
 			explicitAliases[selectExpr.As.Compare()] = struct{}{}
 			continue
 		}
-		name, ok := unwrapParenExpr(selectExpr.Expr).(*tree.UnresolvedName)
-		if ok && !name.Star {
-			naturalOutputs[name.ColName()]++
+		if name, ok := naturalSelectColumn(selectExpr); ok {
+			naturalOutputs[name]++
 		}
 	}
 
@@ -14663,6 +14693,7 @@ func cloneTreeSelectExprs(exprs tree.SelectExprs) tree.SelectExprs {
 	cloned := make(tree.SelectExprs, len(exprs))
 	for i := range exprs {
 		cloned[i].Expr = cloneTreeExpr(exprs[i].Expr)
+		cloned[i].ImplicitOutput = exprs[i].ImplicitOutput
 		if exprs[i].As != nil {
 			cloned[i].As = tree.NewCStr(exprs[i].As.Origin(), 1)
 		}
@@ -16385,6 +16416,15 @@ func appendSelectListWithGroupingOrder(
 			})
 		}
 
+		// Export the heading separately from the natural column name used by
+		// ORDER BY and HAVING. Neither belongs in the explicit alias map.
+		if output, ok := graphSelectOutputOf(&selectExpr); ok {
+			ctx.setHeading(selectStart, output.heading, output.provenance)
+			if ctx.graphOutputColumns == nil {
+				ctx.graphOutputColumns = make(map[int32]string)
+			}
+			ctx.graphOutputColumns[int32(selectStart)] = output.columnName
+		}
 		if groupingOrderHiddenCount > 0 && !generatedOrderExpr && selectExpr.As != nil && !selectExpr.As.Empty() {
 			if len(selectList)-selectStart != 1 {
 				return nil, moerr.NewInternalError(builder.GetContext(), "aliased select expression did not produce exactly one column")
