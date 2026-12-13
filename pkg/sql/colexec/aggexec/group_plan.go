@@ -70,10 +70,8 @@ type groupOutput struct {
 // an argument give the same values and diagnostics; both kinds of operator
 // of a query must pass the same function, so that they run the same list.
 //
-// An AVG is finished from a SUM where AvgFromSum can do that, and where the
-// SUM and the COUNT together cost no more per row than the AVG executor did:
-// the query has the SUM anyway, or the SUM runs on an executor with no count
-// and no per-row table of its own (groupSum128, groupSum64).
+// An AVG keeps SUM's state and a count, so it is finished from a SUM and a
+// COUNT, shared with a SUM or COUNT the query has over the same argument.
 // Counts are shared where there are two or more of them (shareCounts).
 // A list with a DISTINCT aggregate runs as it is.
 //
@@ -250,28 +248,14 @@ func repeatableArguments(args []*plan.Expr, repeatable func(*plan.Expr) bool) bo
 	return true
 }
 
-// avgFromSumOf reports whether aggs[i] is an AVG that is finished from a SUM.
-// shared says whether its argument is repeatable, so that a SUM of the query
-// over it is the SUM the AVG would run.
+// avgFromSumOf reports whether aggs[i] is an AVG that is finished from a SUM
+// and a COUNT: every AVG of a list without DISTINCT, since AVG keeps SUM's
+// state and a count, and the SUM and COUNT executors fill no slower than
+// the AVG executor (BenchmarkAvgQuery). shared, whether its argument is
+// repeatable, decides whether the SUM is one the query has anyway.
 func avgFromSumOf(aggs []AggFuncExecExpression, i int, shared bool) bool {
 	agg := &aggs[i]
-	if agg.aggID != AggIdOfAvg || agg.isDistinct || agg.extraConfig != nil || len(agg.argExpressions) != 1 {
-		return false
-	}
-	arg := types.MustTypeFromPlan(agg.argExpressions[0].Typ)
-	if !AvgFromSumSupported(arg) {
-		return false
-	}
-	if sum := []types.Type{arg}; groupSum128(AggIdOfSum, false, sum) || groupSum64(AggIdOfSum, false, sum) {
-		return true
-	}
-	for j := range aggs {
-		if shared && aggs[j].aggID == AggIdOfSum && !aggs[j].isDistinct && aggs[j].extraConfig == nil &&
-			sameArguments(aggs[j].argExpressions, agg.argExpressions) {
-			return true
-		}
-	}
-	return false
+	return agg.aggID == AggIdOfAvg && !agg.isDistinct && agg.extraConfig == nil && len(agg.argExpressions) == 1
 }
 
 // sameArguments reports whether two argument lists are the same expressions.

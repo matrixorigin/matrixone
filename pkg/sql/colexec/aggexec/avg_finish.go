@@ -21,207 +21,150 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-// AVG is SUM divided by COUNT: the group operator accumulates SUM(x) and the
-// number of non-NULL x once each, however many of SUM(x), COUNT(x) and AVG(x)
-// a query asks for, and AvgFromSum finishes AVG from the two. A SQL division
-// would not do: AVG has its own result type and rounds once, at its result
-// scale. AvgFromSum rebuilds the accumulator that the AVG executor keeps from
-// SUM's result and applies that executor's finalization, so it returns the
-// value that executor returns.
+// AVG is SUM divided by COUNT. AVG keeps SUM's state, in SUM's type, and the
+// number of non-NULL arguments, so the two overflow alike, and a group
+// operator that runs SUM(x) and COUNT(x) anyway finishes AVG(x) from them
+// (PlanGroupAggregates). A SQL division would not do: AVG has its own result
+// type and rounds once, at its result scale. finishAvg is AVG's only
+// finalization, used by the AVG executor and by AvgFromSum.
 
-// avgFinal names the finalization of the executor makeSumAvgExec builds for
-// AVG over an argument type.
-type avgFinal uint8
-
-const (
-	avgFinalNone       avgFinal = iota
-	avgFinalFloat               // float64 accumulator: sum / count
-	avgFinalNativeInt           // int64 accumulator, exact decimal result
-	avgFinalNativeUint          // uint64 accumulator, exact decimal result
-	avgFinalDecimal128          // Decimal128 accumulator: decAvg
-	avgFinalNarrow256           // Decimal256 accumulator, Decimal128 result
-	avgFinalDecimal256          // Decimal256 accumulator: decAvg
-)
-
-// avgFromSumMaxDecimal256Width bounds the Decimal256 arguments: SUM checks
-// its result against min(width+22, 65) digits, and 2^63 rows of width-digit
-// values need at most width+19 of them, so SUM can fail only where AVG
-// would fail too.
-const avgFromSumMaxDecimal256Width = 65 - 19
-
-// avgFinalFor returns the finalization of the executor makeSumAvgExec
-// builds for AVG over arg, or avgFinalNone when AvgFromSum cannot reproduce
-// it from SUM's result:
-//   - an integer carrying a constant expression's precision, which only AVG's
-//     binding records (avgIntegerPrecision);
-//   - a Decimal256 argument too wide for SUM's result.
-//
-// Without that precision, AVG over an integer has a Decimal128 result.
-func avgFinalFor(arg types.Type) avgFinal {
-	// Only integers carry it; YEAR's width is its own.
-	exprPrecision := arg.Oid.IsInteger() && arg.Width > 0 && arg.Scale >= 0
-	// typeswitch:partial SUM/AVG binding casts the other numeric types to these
-	switch arg.Oid {
-	case types.T_float32, types.T_float64:
-		return avgFinalFloat
-	case types.T_int8, types.T_int16, types.T_int32, types.T_year:
-		if exprPrecision {
-			return avgFinalNone
-		}
-		return avgFinalNativeInt
-	case types.T_uint8, types.T_uint16, types.T_uint32:
-		if exprPrecision {
-			return avgFinalNone
-		}
-		return avgFinalNativeUint
-	case types.T_int64, types.T_uint64:
-		if exprPrecision {
-			return avgFinalNone
-		}
-		return avgFinalDecimal128
-	case types.T_decimal64:
-		return avgFinalDecimal128
-	case types.T_decimal128:
-		if !avgDecimal128UsesWideSumState(arg) {
-			return avgFinalDecimal128
-		}
-		if AvgReturnType([]types.Type{arg}).Oid == types.T_decimal128 {
-			return avgFinalNarrow256
-		}
-		return avgFinalDecimal256
-	case types.T_decimal256:
-		if arg.Width > avgFromSumMaxDecimal256Width {
-			return avgFinalNone
-		}
-		return avgFinalDecimal256
-	}
-	return avgFinalNone
+// avgTarget is where finishAvg writes: appended to out, or, when inPlace,
+// over the sums where AVG's values are as wide as SUM's. Otherwise an
+// in-place finish allocates out from mp.
+type avgTarget struct {
+	out     *vector.Vector
+	inPlace bool
+	mp      *mpool.MPool
 }
 
-// AvgFromSumSupported reports whether AVG over arg may be computed by
-// AvgFromSum from SUM over the same argument.
-func AvgFromSumSupported(arg types.Type) bool {
-	return avgFinalFor(arg) != avgFinalNone
+// finishAvg finishes AVG over arg from sums, SUM's state over arg (or its
+// result), and counts, the number of non-NULL arguments of each group: NULL
+// where the count is zero.
+func finishAvg(arg types.Type, sums *vector.Vector, counts []int64, t *avgTarget) error {
+	rt := AvgReturnType([]types.Type{arg})
+	scale := sumAvgDecimalArgScale(arg)
+	// typeswitch:partial SUM's state is one of these (SumReturnType); AVG's
+	// result is float64, Decimal128 or Decimal256 (AvgReturnType)
+	switch sumOid := sums.GetType().Oid; {
+	case rt.Oid == types.T_float64 && sumOid == types.T_float64:
+		return runAvg(t, rt, sums, counts, func(sum float64, count int64) (float64, error) {
+			return sum / float64(count), nil
+		})
+	case sumOid == types.T_int64:
+		return finishNativeAvg[int64](t, rt, sums, counts)
+	case sumOid == types.T_uint64:
+		return finishNativeAvg[uint64](t, rt, sums, counts)
+	case sumOid == types.T_decimal128 && rt.Oid == types.T_decimal128:
+		return runAvg(t, rt, sums, counts, func(sum types.Decimal128, count int64) (types.Decimal128, error) {
+			return decAvg(sum, count, scale, rt)
+		})
+	case sumOid == types.T_decimal128 && rt.Oid == types.T_decimal256:
+		// An integer that carries a constant expression's precision.
+		return runAvg(t, rt, sums, counts, func(sum types.Decimal128, count int64) (types.Decimal256, error) {
+			return decAvg(types.Decimal256FromDecimal128(sum), count, scale, rt)
+		})
+	case sumOid == types.T_decimal256 && rt.Oid == types.T_decimal128:
+		return runAvg(t, rt, sums, counts, func(sum types.Decimal256, count int64) (types.Decimal128, error) {
+			return narrowDecimal256Avg(sum, count, scale, rt)
+		})
+	case sumOid == types.T_decimal256 && rt.Oid == types.T_decimal256:
+		return runAvg(t, rt, sums, counts, func(sum types.Decimal256, count int64) (types.Decimal256, error) {
+			return decAvg(sum, count, scale, rt)
+		})
+	}
+	return moerr.NewInternalErrorNoCtxf("AVG of %s: unexpected SUM state %s", arg.String(), sums.GetType().String())
+}
+
+// finishNativeAvg finishes AVG from a native integer sum: a float64 AVG for
+// BIT, an exact decimal otherwise.
+func finishNativeAvg[T int64 | uint64](t *avgTarget, rt types.Type, sums *vector.Vector, counts []int64) error {
+	// typeswitch:partial AvgReturnType of an integer is one of these
+	switch rt.Oid {
+	case types.T_float64:
+		return runAvg(t, rt, sums, counts, func(sum T, count int64) (float64, error) {
+			return float64(sum) / float64(count), nil
+		})
+	case types.T_decimal128:
+		return runAvg(t, rt, sums, counts, func(sum T, count int64) (types.Decimal128, error) {
+			return nativeIntegerAvg128(sum, count, rt)
+		})
+	case types.T_decimal256:
+		return runAvg(t, rt, sums, counts, func(sum T, count int64) (types.Decimal256, error) {
+			return decAvg(decimal256FromNativeSum(sum), count, 0, rt)
+		})
+	}
+	return moerr.NewInternalErrorNoCtxf("AVG: unexpected result type %s", rt.String())
+}
+
+// runAvg writes avg of each row of sums to t, NULL where the count is zero.
+func runAvg[S, R any](t *avgTarget, rt types.Type, sums *vector.Vector, counts []int64, avg func(S, int64) (R, error)) error {
+	sumValues := vector.MustFixedColNoTypeCheck[S](sums)[:len(counts)]
+	if t.inPlace {
+		if values, sameWidth := any(sumValues).([]R); sameWidth {
+			// A failure leaves some rows finished; the caller frees the vector.
+			for i, sum := range sumValues {
+				if counts[i] == 0 {
+					// Growing the NULL bitmap can be refused by the pool.
+					if err := sums.TrySetNull(uint64(i)); err != nil {
+						return err
+					}
+					continue
+				}
+				var err error
+				if values[i], err = avg(sum, counts[i]); err != nil {
+					return err
+				}
+			}
+			*sums.GetType() = rt
+			t.out = sums
+			return nil
+		}
+		t.out = vector.NewVec(rt, t.mp)
+	}
+	return appendFinal(t.out, len(counts), func(j int) (R, bool, error) {
+		if counts[j] == 0 {
+			var zero R
+			return zero, false, nil
+		}
+		v, err := avg(sumValues[j], counts[j])
+		return v, true, err
+	})
+}
+
+// avgFinal is the Final of an AVG over arg whose state columns are SUM's
+// state and the count.
+func avgFinal(arg types.Type) FinalFunc {
+	return func(s *States, chunk int, out *vector.Vector) error {
+		n := s.Rows(chunk)
+		counts := vector.MustFixedColNoTypeCheck[int64](s.Column(chunk, 1))[:n]
+		return finishAvg(arg, s.Column(chunk, 0), counts, &avgTarget{out: out})
+	}
 }
 
 // AvgFromSum returns, for each row of sums, AVG over arg given SUM over arg in
 // sums and the number of non-NULL arguments in counts: NULL when the count is
-// zero, otherwise the value AVG's executor computes from the same sum. The
-// caller owns the result, allocated from mp.
+// zero, otherwise the value the AVG executor returns. The caller owns the
+// result, allocated from mp.
 //
 // With reuse the caller gives sums up: where AVG's values are as wide as
-// SUM's they are written over the sums and sums itself is returned, as the
-// AVG executor returns its own sum vector, and otherwise sums is freed. On an
-// error the caller still owns sums.
+// SUM's they are written over the sums and sums itself is returned, and
+// otherwise sums is freed. On an error the caller still owns sums.
 func AvgFromSum(mp *mpool.MPool, arg types.Type, sums *vector.Vector, counts []int64, reuse bool) (*vector.Vector, error) {
-	if !AvgFromSumSupported(arg) {
-		return nil, moerr.NewInternalErrorNoCtxf("AVG from SUM does not support %s", arg.String())
+	counts = counts[:sums.Length()]
+	t := &avgTarget{inPlace: reuse, mp: mp}
+	if !reuse {
+		t.out = vector.NewVec(AvgReturnType([]types.Type{arg}), mp)
 	}
-	rt := AvgReturnType([]types.Type{arg})
-	scale := sumAvgDecimalArgScale(arg)
-	sumOid := sums.GetType().Oid
-	// typeswitch:partial SumReturnType yields only these result types
-	switch final := avgFinalFor(arg); {
-	case final == avgFinalFloat && sumOid == types.T_float64:
-		return avgFromSumRows(mp, rt, sums, counts, reuse, func(sum float64, count int64) (float64, error) {
-			return sum / float64(count), nil
-		})
-	case final == avgFinalNativeInt && sumOid == types.T_int64:
-		return avgFromNativeSum[int64](mp, rt, sums, counts, reuse)
-	case final == avgFinalNativeInt && sumOid == types.T_decimal128:
-		// INT32: SUM accumulates in Decimal128 where AVG keeps an int64. A
-		// sum outside int64 is one AVG fails on; it gets the exact mean.
-		return avgFromSumRows(mp, rt, sums, counts, reuse, func(sum types.Decimal128, count int64) (types.Decimal128, error) {
-			if native, ok := decimal128ToInt64(sum); ok {
-				return nativeIntegerAvg128(native, count, rt)
-			}
-			return decAvg(sum, count, 0, rt)
-		})
-	case final == avgFinalNativeUint && sumOid == types.T_uint64:
-		return avgFromNativeSum[uint64](mp, rt, sums, counts, reuse)
-	case final == avgFinalDecimal128 && sumOid == types.T_decimal128:
-		return avgFromSumRows(mp, rt, sums, counts, reuse, func(sum types.Decimal128, count int64) (types.Decimal128, error) {
-			return decAvg(sum, count, scale, rt)
-		})
-	case final == avgFinalDecimal128 && sumOid == types.T_decimal256:
-		// SUM widens to Decimal256 where AVG keeps a Decimal128 sum.
-		return avgFromSumRows(mp, rt, sums, counts, reuse, func(sum types.Decimal256, count int64) (types.Decimal128, error) {
-			if narrow, ok := decimal128FromDecimal256(sum); ok {
-				return decAvg(narrow, count, scale, rt)
-			}
-			return narrowDecimal256Avg(sum, count, scale, rt)
-		})
-	case final == avgFinalNarrow256 && sumOid == types.T_decimal256:
-		return avgFromSumRows(mp, rt, sums, counts, reuse, func(sum types.Decimal256, count int64) (types.Decimal128, error) {
-			return narrowDecimal256Avg(sum, count, scale, rt)
-		})
-	case final == avgFinalDecimal256 && sumOid == types.T_decimal256:
-		return avgFromSumRows(mp, rt, sums, counts, reuse, func(sum types.Decimal256, count int64) (types.Decimal256, error) {
-			return decAvg(sum, count, scale, rt)
-		})
-	}
-	return nil, moerr.NewInternalErrorNoCtxf("AVG from SUM: unexpected SUM type %s for %s", sums.GetType().String(), arg.String())
-}
-
-// avgFromNativeSum finishes AVG over an integer argument whose executor
-// keeps a native int64 or uint64 sum, as flushExactAvg does for its
-// Decimal128 result.
-func avgFromNativeSum[T int64 | uint64](mp *mpool.MPool, rt types.Type, sums *vector.Vector, counts []int64, reuse bool) (*vector.Vector, error) {
-	return avgFromSumRows(mp, rt, sums, counts, reuse, func(sum T, count int64) (types.Decimal128, error) {
-		return nativeIntegerAvg128(sum, count, rt)
-	})
-}
-
-// avgFromSumRows builds the result of type rt, one row for each row of sums.
-func avgFromSumRows[S, R any](
-	mp *mpool.MPool, rt types.Type, sums *vector.Vector, counts []int64, reuse bool,
-	avg func(S, int64) (R, error),
-) (*vector.Vector, error) {
-	rows := sums.Length()
-	sumValues := vector.MustFixedColNoTypeCheck[S](sums)[:rows]
-	if values, sameWidth := any(sumValues).([]R); reuse && sameWidth {
-		// A failure leaves some rows finished; the caller frees the vector.
-		for i, sum := range sumValues {
-			if counts[i] == 0 {
-				// Growing the NULL bitmap can be refused by the pool.
-				if err := sums.TrySetNull(uint64(i)); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			var err error
-			if values[i], err = avg(sum, counts[i]); err != nil {
-				return nil, err
-			}
+	if err := finishAvg(arg, sums, counts, t); err != nil {
+		if t.out != nil && t.out != sums {
+			t.out.Free(mp)
 		}
-		*sums.GetType() = rt
-		return sums, nil
-	}
-	result := vector.NewVec(rt, mp)
-	if err := result.PreExtend(rows, mp); err != nil {
-		result.Free(mp)
 		return nil, err
 	}
-	result.SetLength(rows)
-	values := vector.MustFixedColNoTypeCheck[R](result)
-	for i, sum := range sumValues {
-		if counts[i] == 0 {
-			if err := result.TrySetNull(uint64(i)); err != nil {
-				result.Free(mp)
-				return nil, err
-			}
-			continue
-		}
-		var err error
-		if values[i], err = avg(sum, counts[i]); err != nil {
-			result.Free(mp)
-			return nil, err
-		}
-	}
-	if reuse {
+	if reuse && t.out != sums {
 		sums.Free(mp)
 	}
-	return result, nil
+	return t.out, nil
 }
 
 func decimal128ToInt64(value types.Decimal128) (int64, bool) {

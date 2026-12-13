@@ -455,8 +455,19 @@ question about a property or keeps an explicit fid check:
 
 Phase 2 keeps these properties in a table keyed by aggregate id
 (`aggexec.TraitsOf`), not in an `AggregateDef`: the definition arrives with the
-Object/SavedArgs port in phase 3, and the table moves into it then. The AVG state
-sharing row waits for that move too.
+Object/SavedArgs port in phase 3, and the table moves into it then.
+
+AVG state sharing is done in phase 2 without waiting for that. AVG's definition
+keeps SUM's state, in SUM's type for every argument type, plus a count, so AVG and
+SUM overflow alike. Before, AVG chose its own accumulator: int64 for INT where SUM
+uses Decimal128, Decimal128 for DECIMAL(17..28) where SUM uses Decimal256, and
+Decimal256 for an integer with a constant expression's precision. `finishAvg` is
+AVG's one finalization, and `avgFinalFor` is gone. A group operator finishes every
+AVG without DISTINCT from a SUM and a COUNT (`PlanGroupAggregates`), shared with
+the query's own SUM or COUNT of the argument; the AVG executor remains for windows
+and DISTINCT. On 20M rows into 8192 groups, AVG over DECIMAL(18,2) and
+DECIMAL(25,2) costs 5-10% more than before, because it now pays for SUM's
+Decimal256 state; AVG over INT and DECIMAL(15,2) is 5-10% faster.
 
 Rewrites that are semantically about one builtin stay. Examples are COUNT(*)
 witness, MIN/MAX via statistics and `left_join_count`. They switch on **fid**, not

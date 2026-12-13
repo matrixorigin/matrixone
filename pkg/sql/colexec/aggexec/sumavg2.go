@@ -76,21 +76,6 @@ func avgDecimal256ReturnType(typ types.Type) types.Type {
 	return types.New(types.T_decimal256, precision, scale)
 }
 
-// avgDecimal128UsesWideSumState reports whether AVG over a Decimal128
-// argument must accumulate in a Decimal256 sum state even though the
-// promoted result still fits Decimal128. The exact mean of any row count
-// cannot exceed the input range, so the final value stays representable,
-// but the intermediate sum passes 2^127-1 once a group reaches about
-// 1.7*10^(38-width) rows. Width <= 28 keeps the fast Decimal128 state:
-// overflow there needs roughly 17 billion rows in one group, the same
-// accepted bound that keeps unchecked adds in newSumDecimal128FastExec.
-func avgDecimal128UsesWideSumState(param types.Type) bool {
-	if AvgReturnType([]types.Type{param}).Oid == types.T_decimal256 {
-		return true
-	}
-	return param.Width > 28
-}
-
 const (
 	maxDecimal128Precision  int32 = 38
 	maxAvgDecimalPrecision  int32 = 65
@@ -214,9 +199,8 @@ func windowRowIsNull(vec *vector.Vector, row int) bool {
 
 type sumAvgExec[T float64 | int64 | uint64, A types.Ints | types.UInts | types.Floats | types.MoYear] struct {
 	*aggExec
-	isSum    bool
-	exactAvg bool
-	ofCheck  func(T, T, T) error
+	isSum   bool
+	ofCheck func(T, T, T) error
 	// live counts the non-NULL rows of a sliding window frame.
 	live *int64
 }
@@ -868,9 +852,8 @@ func decimalStateMinus[S sumAvgDecimalState](value S) S {
 
 type sumAvgDecExec[A sumAvgDecimalArg, S sumAvgDecimalState] struct {
 	*aggExec
-	isSum           bool
-	localAddSafe    bool // true when state type is wider than arg type (overflow impossible in local buffer)
-	narrowAvgResult bool // AVG: Decimal256 state with a declared Decimal128 result
+	isSum        bool
+	localAddSafe bool // true when state type is wider than arg type (overflow impossible in local buffer)
 	// live counts the non-NULL rows of a sliding window frame.
 	live *int64
 }
@@ -1663,14 +1646,8 @@ func sumAvgDef(isSum bool, args []types.Type) (*AggregateDef, error) {
 	case types.T_year:
 		return sumAvgNativeDef[int64, types.MoYear](int64OfCheck, isSum, param), nil
 	case types.T_int32:
-		if isSum {
-			return sumAvgDecDef[int32, types.Decimal128](isSum, param), nil
-		}
-		return sumAvgNativeDef[int64, int32](int64OfCheck, isSum, param), nil
+		return sumAvgDecDef[int32, types.Decimal128](isSum, param), nil
 	case types.T_int64:
-		if !isSum && AvgReturnType([]types.Type{param}).Oid == types.T_decimal256 {
-			return sumAvgDecDef[int64, types.Decimal256](isSum, param), nil
-		}
 		return sumAvgDecDef[int64, types.Decimal128](isSum, param), nil
 	case types.T_uint8:
 		return sumAvgNativeDef[uint64, uint8](uint64OfCheck, isSum, param), nil
@@ -1679,9 +1656,6 @@ func sumAvgDef(isSum bool, args []types.Type) (*AggregateDef, error) {
 	case types.T_uint32:
 		return sumAvgNativeDef[uint64, uint32](uint64OfCheck, isSum, param), nil
 	case types.T_uint64:
-		if !isSum && AvgReturnType([]types.Type{param}).Oid == types.T_decimal256 {
-			return sumAvgDecDef[uint64, types.Decimal256](isSum, param), nil
-		}
 		return sumAvgDecDef[uint64, types.Decimal128](isSum, param), nil
 	case types.T_bit:
 		return sumAvgNativeDef[uint64, uint64](uint64OfCheck, isSum, param), nil
@@ -1690,15 +1664,12 @@ func sumAvgDef(isSum bool, args []types.Type) (*AggregateDef, error) {
 	case types.T_float64:
 		return sumAvgNativeDef[float64, float64](float64OfCheck, isSum, param), nil
 	case types.T_decimal64:
-		if isSum && SumReturnType([]types.Type{param}).Oid == types.T_decimal256 {
+		if SumReturnType([]types.Type{param}).Oid == types.T_decimal256 {
 			return sumAvgDecDef[types.Decimal64, types.Decimal256](isSum, param), nil
 		}
 		return sumDecimal64FastDef(isSum, param), nil
 	case types.T_decimal128:
-		if isSum && SumReturnType([]types.Type{param}).Oid == types.T_decimal256 {
-			return sumAvgDecDef[types.Decimal128, types.Decimal256](isSum, param), nil
-		}
-		if !isSum && avgDecimal128UsesWideSumState(param) {
+		if SumReturnType([]types.Type{param}).Oid == types.T_decimal256 {
 			return sumAvgDecDef[types.Decimal128, types.Decimal256](isSum, param), nil
 		}
 		return sumDecimal128FastDef(isSum, param), nil
@@ -1717,26 +1688,18 @@ func sumAvgNativeDef[T float64 | int64 | uint64, A types.Ints | types.UInts | ty
 ) *AggregateDef {
 	sumTyp := SumReturnType([]types.Type{param})
 	def := &AggregateDef{Name: "sum_avg_native", Args: []types.Type{param}}
-	exactAvg := false
 	if isSum {
 		def.Result = sumTyp
 		def.State = []StateColumn{{Type: sumTyp, Init: InitNull}}
 	} else {
 		def.Result = AvgReturnType([]types.Type{param})
-		exactAvg = def.Result.Oid.IsDecimal()
-		// AVG keeps its native integer accumulator even when SUM of the same
-		// argument exposes a DECIMAL result.
-		stateType := sumTyp
-		if param.Oid == types.T_int32 {
-			stateType = types.T_int64.ToType()
-		}
 		def.State = []StateColumn{
-			{Type: stateType, Init: InitZero},
+			{Type: sumTyp, Init: InitZero},
 			{Type: types.T_int64.ToType(), Init: InitZero},
 		}
 	}
 	kernel := func(s *States) sumAvgExec[T, A] {
-		return sumAvgExec[T, A]{aggExec: s.ae, isSum: isSum, exactAvg: exactAvg, ofCheck: ofCheck}
+		return sumAvgExec[T, A]{aggExec: s.ae, isSum: isSum, ofCheck: ofCheck}
 	}
 	def.Step = func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
 		exec := kernel(s)
@@ -1770,41 +1733,8 @@ func sumAvgNativeDef[T float64 | int64 | uint64, A types.Ints | types.UInts | ty
 			return exec.removeWindowRow(row, args)
 		}
 	}
-	if isSum {
-		return def
-	}
-	resultType := def.Result
-	def.Final = func(s *States, chunk int, out *vector.Vector) error {
-		st := &s.ae.state[chunk]
-		sums := vector.MustFixedColNoTypeCheck[T](st.vecs[0])
-		cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
-		n := int(st.length)
-		// typeswitch:partial an integer AVG is DECIMAL128 or DECIMAL256 (AvgReturnType)
-		switch {
-		case !exactAvg:
-			return appendFinal(out, n, func(j int) (float64, bool, error) {
-				if cnts[j] == 0 {
-					return 0, false, nil
-				}
-				return float64(sums[j]) / float64(cnts[j]), true, nil
-			})
-		case resultType.Oid == types.T_decimal128:
-			return appendFinal(out, n, func(j int) (types.Decimal128, bool, error) {
-				if cnts[j] == 0 {
-					return types.Decimal128{}, false, nil
-				}
-				avg, err := nativeIntegerAvg128(sums[j], cnts[j], resultType)
-				return avg, true, err
-			})
-		default:
-			return appendFinal(out, n, func(j int) (types.Decimal256, bool, error) {
-				if cnts[j] == 0 {
-					return types.Decimal256{}, false, nil
-				}
-				avg, err := decAvg[types.Decimal256](decimal256FromNativeSum(sums[j]), cnts[j], 0, resultType)
-				return avg, true, err
-			})
-		}
+	if !isSum {
+		def.Final = avgFinal(param)
 	}
 	return def
 }
@@ -1832,16 +1762,11 @@ func sumAvgDecDef[A sumAvgDecimalArg, S sumAvgDecimalState](isSum bool, param ty
 	}
 	sumTyp := SumReturnType([]types.Type{param})
 	def := &AggregateDef{Name: "sum_avg_decimal", Args: []types.Type{param}}
-	narrowAvgResult := false
 	if isSum {
 		def.Result = sumTyp
 		def.State = []StateColumn{{Type: sumTyp, Init: InitNull}}
 	} else {
 		def.Result = AvgReturnType([]types.Type{param})
-		var state S
-		if _, wideState := any(state).(types.Decimal256); wideState && def.Result.Oid == types.T_decimal128 {
-			narrowAvgResult = true
-		}
 		def.State = []StateColumn{
 			{Type: sumAvgDecimalStateType[S](sumAvgDecimalArgScale(param)), Init: InitZero},
 			{Type: types.T_int64.ToType(), Init: InitZero},
@@ -1849,8 +1774,7 @@ func sumAvgDecDef[A sumAvgDecimalArg, S sumAvgDecimalState](isSum bool, param ty
 	}
 	def.Props.NarrowState = narrowDecimalArgument[A]()
 	kernel := func(s *States) sumAvgDecExec[A, S] {
-		return sumAvgDecExec[A, S]{aggExec: s.ae, isSum: isSum,
-			localAddSafe: localAddSafe, narrowAvgResult: narrowAvgResult}
+		return sumAvgDecExec[A, S]{aggExec: s.ae, isSum: isSum, localAddSafe: localAddSafe}
 	}
 	// Not Fill for one row: Fill widens a narrow state for good.
 	def.Step = func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
@@ -1897,7 +1821,6 @@ func sumAvgDecDef[A sumAvgDecimalArg, S sumAvgDecimalState](isSum bool, param ty
 			return exec.removeWindowRow(row, args)
 		}
 	}
-	argScale := sumAvgDecimalArgScale(param)
 	resultType := def.Result
 	// typeswitch:partial only a DECIMAL256 SUM result needs its range checked at Final
 	switch {
@@ -1915,34 +1838,8 @@ func sumAvgDecDef[A sumAvgDecimalArg, S sumAvgDecimalState](isSum bool, param ty
 		}
 	case isSum:
 		// The sum column is the result.
-	case narrowAvgResult:
-		// A Decimal256 state with a declared Decimal128 result.
-		def.Final = func(s *States, chunk int, out *vector.Vector) error {
-			st := &s.ae.state[chunk]
-			sums := vector.MustFixedColNoTypeCheck[S](st.vecs[0])
-			cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
-			return appendFinal(out, int(st.length), func(j int) (types.Decimal128, bool, error) {
-				if cnts[j] == 0 {
-					return types.Decimal128{}, false, nil
-				}
-				avg, err := narrowDecimal256Avg(any(sums[j]).(types.Decimal256), cnts[j], argScale, resultType)
-				return avg, true, err
-			})
-		}
 	default:
-		def.Final = func(s *States, chunk int, out *vector.Vector) error {
-			st := &s.ae.state[chunk]
-			sums := vector.MustFixedColNoTypeCheck[S](st.vecs[0])
-			cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
-			return appendFinal(out, int(st.length), func(j int) (S, bool, error) {
-				if cnts[j] == 0 {
-					var zero S
-					return zero, false, nil
-				}
-				avg, err := decAvg(sums[j], cnts[j], argScale, resultType)
-				return avg, true, err
-			})
-		}
+		def.Final = avgFinal(param)
 	}
 	return def
 }
