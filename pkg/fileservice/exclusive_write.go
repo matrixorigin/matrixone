@@ -60,16 +60,6 @@ func CheckExclusiveWrite(fs FileService) error {
 	return moerr.NewNotSupportedNoCtxf("exclusive publication for %T", fs)
 }
 
-// linkLocalFile publishes a complete temporary file without replacing an
-// existing name, using the filesystem's own alias equivalence.
-func linkLocalFile(tempPath, nativePath, logicalPath string) error {
-	err := os.Link(tempPath, nativePath)
-	if os.IsExist(err) {
-		return moerr.NewFileAlreadyExistsNoCtx(logicalPath)
-	}
-	return err
-}
-
 func localPublicationPaths(fs FileService) (string, func(string) string) {
 	switch f := fs.(type) {
 	case *LocalFS:
