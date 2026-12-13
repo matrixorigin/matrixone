@@ -159,12 +159,12 @@ func TestPartitionChangesCloseOwnership(t *testing.T) {
 	}
 	handle := &PartitionChangesHandle{
 		mp:                  mp,
-		bufferedBatches:     []queuedChangeBatch{{data: newBatch(), tombstone: newBatch(), mp: mp}},
+		stagedRange:         &changeRangeBuffer{queued: []queuedChangeBatch{{data: newBatch(), tombstone: newBatch(), mp: mp}}},
 		currentChangeHandle: &logtailreplay.ChangeHandler{},
 	}
 	require.NoError(t, handle.swapCurrentHandleToSnapshotStateRange(context.Background()))
 	require.NoError(t, handle.Close())
-	require.Empty(t, handle.bufferedBatches)
+	require.Empty(t, handle.stagedRange)
 	require.Nil(t, handle.currentChangeHandle)
 	require.NoError(t, handle.Close())
 	var nilHandle *PartitionChangesHandle

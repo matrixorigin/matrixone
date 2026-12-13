@@ -22,7 +22,7 @@ import (
 // implementations use to prune objects and blocks whose sort-key
 // range does not overlap with the requested PK values.
 //
-// Only the DATA BRANCH PICK path attaches this to the context;
+// DATA BRANCH PICK and catalog history lookups attach this to the context;
 // CDC, ISCP and other callers leave it nil so their behavior is
 // completely unchanged.
 type PKFilter struct {
@@ -50,6 +50,10 @@ type PKFilter struct {
 	// so object-level pruning must fail open in that case.
 	ObjectZMIsPK bool
 
+	// PrefetchObjectMeta allows a bounded read-ahead window for persisted
+	// object metadata during historical range replay.
+	PrefetchObjectMeta bool
+
 	// ReplaySpec carries an optional packed-PK predicate for in-memory row replay.
 	// When present, CollectChanges can use it to avoid scanning the whole
 	// partition-state row tree and instead iterate only the matching PK entries.
@@ -57,6 +61,19 @@ type PKFilter struct {
 	// Unlike Segments, ReplaySpec preserves the original logical predicate
 	// (`Op` + `Keys`) rather than just a coarse ZoneMap approximation.
 	ReplaySpec *PKReplaySpec
+
+	// CatalogCreation selects insert history for one physical mo_tables ID.
+	CatalogCreation *CatalogCreationLookup
+}
+
+// CatalogCreationLookup selects the catalog inserts that can establish a
+// physical table's creation timestamp, including rows written under old names.
+type CatalogCreationLookup struct {
+	TableID uint64
+
+	// DatabasePrefix is the encoded account and database prefix of the catalog
+	// primary key. In-place table renames stay within this database.
+	DatabasePrefix []byte
 }
 
 // PKReplaySpec stores an optional packed primary-key predicate in a form that
@@ -70,7 +87,7 @@ func (f *PKFilter) Valid() bool {
 	if f == nil {
 		return false
 	}
-	if len(f.Segments) > 0 {
+	if f.CatalogCreation != nil || len(f.Segments) > 0 {
 		return true
 	}
 	return f.ReplaySpec != nil && len(f.ReplaySpec.Keys) > 0
@@ -80,8 +97,7 @@ type pkFilterContextKey struct{}
 
 // WithPKFilter attaches a PK filter to the context so that
 // CollectChanges can apply object/block pruning via ZoneMap segments.
-// Passing nil or a filter with no segments is a no-op and returns
-// the original context.
+// A filter must describe a usable replay predicate.
 func WithPKFilter(ctx context.Context, filter *PKFilter) context.Context {
 	if ctx == nil || !filter.Valid() {
 		return ctx
