@@ -302,7 +302,8 @@ type Engine struct {
 
 	packerPool *fileservice.Pool[*types.Packer]
 
-	gcPool *ants.Pool
+	gcPool             *ants.Pool
+	localInsertObjects *colexec.LocalInsertObjectRegistry
 
 	// XXX related to cn push model
 	pClient PushClient
