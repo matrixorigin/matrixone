@@ -135,6 +135,7 @@ func TestRegexpExtremumDeclaredStringType(t *testing.T) {
 	unknownBlob := types.T_blob.ToType()
 	unknownText := text(types.T_text, 0)
 	shortText := text(types.T_varchar, 3)
+	mixedResult := binary(types.T_varchar, 255)
 	for _, tc := range []struct {
 		name       string
 		result     types.Type
@@ -144,6 +145,9 @@ func TestRegexpExtremumDeclaredStringType(t *testing.T) {
 		{"fixed binary with bare NULL", fixed, []types.Type{types.T_any.ToType(), fixed}, fixed},
 		{"mixed binary widths", varying, []types.Type{fixed, varying}, varying},
 		{"small BLOB", unknownBlob, []types.Type{tinyBlob, fixed}, tinyBlob},
+		{"mixed BLOB and VARCHAR", mixedResult, []types.Type{tinyBlob, varying, shortText}, tinyBlob},
+		{"mixed CHAR and BLOB", mixedResult, []types.Type{text(types.T_char, 3), mediumBlob, fixed}, mediumBlob},
+		{"mixed VARCHAR and fixed binary", mixedResult, []types.Type{shortText, fixed}, binary(types.T_varbinary, 12)},
 		{"wide BLOB", unknownBlob, []types.Type{tinyBlob, mediumBlob}, mediumBlob},
 		{"unknown BLOB", unknownBlob, []types.Type{tinyBlob, unknownBlob, fixed}, unknownBlob},
 		{"finite text", shortText, []types.Type{text(types.T_char, 1), shortText}, shortText},

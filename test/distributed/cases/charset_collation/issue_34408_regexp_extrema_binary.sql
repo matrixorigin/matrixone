@@ -44,4 +44,15 @@ SELECT REGEXP_LIKE(GREATEST(b,CAST(b AS BINARY(1))),_binary'a') AS v FROM regexp
 SELECT REGEXP_LIKE(CAST(SUBSTRING(wide_value,16711681) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
 SELECT REGEXP_LIKE(CAST(SUBSTRING(GREATEST(wide_value,wide_value),16711681) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
 SELECT REGEXP_LIKE(CAST(SUBSTRING(LEAST(wide_value,wide_value),16711680) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+
+-- Mixed operands can execute as VARCHAR while retaining their BLOB declaration.
+SELECT REGEXP_LIKE(GREATEST(b,CAST(b AS BINARY(1)),'a'),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(LEAST(CAST(b AS BINARY(1)),CAST('a' AS CHAR(1)),b),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE('a',GREATEST('a',b,CAST(b AS BINARY(1)))) AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(LEAST('a',b,CAST(b AS BINARY(1))),_binary'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(GREATEST(CAST(b AS BINARY(1)),'a'),'a') AS v FROM regexp_extrema_blob_input;
+PREPARE regexp_extrema_34408_stmt FROM 'SELECT REGEXP_LIKE(?,LEAST(CAST(b AS BINARY(1)),''a'',b)) AS v FROM regexp_extrema_blob_input';
+SET @regexp_extrema_34408_pattern = 'a';
+EXECUTE regexp_extrema_34408_stmt USING @regexp_extrema_34408_pattern;
+DEALLOCATE PREPARE regexp_extrema_34408_stmt;
 DROP DATABASE regexp_extrema_34408;

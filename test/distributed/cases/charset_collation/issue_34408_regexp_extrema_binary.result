@@ -73,4 +73,24 @@ Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' i
 SELECT REGEXP_LIKE(CAST(SUBSTRING(LEAST(wide_value,wide_value),16711680) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
 v
 0
+SELECT REGEXP_LIKE(GREATEST(b,CAST(b AS BINARY(1)),'a'),'a') AS v FROM regexp_extrema_blob_input;
+v
+1
+SELECT REGEXP_LIKE(LEAST(CAST(b AS BINARY(1)),CAST('a' AS CHAR(1)),b),'a') AS v FROM regexp_extrema_blob_input;
+v
+1
+SELECT REGEXP_LIKE('a',GREATEST('a',b,CAST(b AS BINARY(1)))) AS v FROM regexp_extrema_blob_input;
+v
+1
+SELECT REGEXP_LIKE(LEAST('a',b,CAST(b AS BINARY(1))),_binary'a') AS v FROM regexp_extrema_blob_input;
+v
+1
+SELECT REGEXP_LIKE(GREATEST(CAST(b AS BINARY(1)),'a'),'a') AS v FROM regexp_extrema_blob_input;
+Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' in call to regexp_like.
+PREPARE regexp_extrema_34408_stmt FROM 'SELECT REGEXP_LIKE(?,LEAST(CAST(b AS BINARY(1)),''a'',b)) AS v FROM regexp_extrema_blob_input';
+SET @regexp_extrema_34408_pattern = 'a';
+EXECUTE regexp_extrema_34408_stmt USING @regexp_extrema_34408_pattern;
+v
+1
+DEALLOCATE PREPARE regexp_extrema_34408_stmt;
 DROP DATABASE regexp_extrema_34408;
