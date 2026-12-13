@@ -15,7 +15,8 @@
 package aggexec
 
 import (
-	"bytes"
+	"hash/maphash"
+	"io"
 	"math"
 	"slices"
 
@@ -51,8 +52,62 @@ type groupAggExec struct {
 	// distinctContributions[chunk][row] are the counts a COUNT(DISTINCT)
 	// spill added to a group (distinct_spill.go).
 	distinctContributions []*vector.Vector
-	// config is the configuration def.Configure took.
-	config []byte
+	// configured says def.Configure took a configuration, whose hash is
+	// configHash: merged states must have the same.
+	configured bool
+	configHash uint64
+}
+
+// configSeed hashes the configurations of the executors of this process.
+var configSeed = maphash.MakeSeed()
+
+// sync folds the rows the definition's runtime buffers into their groups.
+func (exec *groupAggExec) sync() error {
+	if exec.def.Runtime == nil {
+		return nil
+	}
+	return exec.def.Runtime.Sync(&exec.states)
+}
+
+func (exec *groupAggExec) SetAllocationAccount(allocation *AllocationAccount) error {
+	if err := exec.aggExec.SetAllocationAccount(allocation); err != nil {
+		return err
+	}
+	if exec.def.Runtime != nil {
+		return exec.def.Runtime.SetAllocationAccount(allocation)
+	}
+	return nil
+}
+
+func (exec *groupAggExec) ClearAllocationAccount(allocation *AllocationAccount) error {
+	if err := exec.aggExec.ClearAllocationAccount(allocation); err != nil {
+		return err
+	}
+	if exec.def.Runtime != nil {
+		exec.def.Runtime.ClearAllocationAccount()
+	}
+	return nil
+}
+
+func (exec *groupAggExec) SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error {
+	if err := exec.sync(); err != nil {
+		return err
+	}
+	return exec.aggExec.SaveIntermediateResult(cnt, flags, writer)
+}
+
+func (exec *groupAggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error {
+	if err := exec.sync(); err != nil {
+		return err
+	}
+	return exec.aggExec.SaveIntermediateResultOfChunk(chunk, writer)
+}
+
+func (exec *groupAggExec) SaveSpillIntermediateRows(chunk int, rows []int64, writer io.Writer) error {
+	if err := exec.sync(); err != nil {
+		return err
+	}
+	return exec.aggExec.SaveSpillIntermediateRows(chunk, rows, writer)
 }
 
 // Configure gives the definition its configuration.
@@ -63,7 +118,7 @@ func (exec *groupAggExec) Configure(config []byte) error {
 	if err := exec.def.Configure(config); err != nil {
 		return err
 	}
-	exec.config = append(exec.config[:0], config...)
+	exec.configured, exec.configHash = true, maphash.Bytes(configSeed, config)
 	return nil
 }
 
@@ -267,6 +322,8 @@ func (exec *groupAggExec) removeWindowRow(row int, vectors []*vector.Vector) err
 	return exec.def.Kernels.SlidingRemove(&exec.states, row, vectors, &exec.live)
 }
 
+// mergeSource returns next as a source of exec's merge, with its buffered
+// rows in its groups.
 func (exec *groupAggExec) mergeSource(next AggFuncExec) (*groupAggExec, error) {
 	other, ok := next.(*groupAggExec)
 	if !ok || other.aggId != exec.aggId || other.IsDistinct() != exec.IsDistinct() ||
@@ -275,8 +332,11 @@ func (exec *groupAggExec) mergeSource(next AggFuncExec) (*groupAggExec, error) {
 		!other.retType.Eq(exec.retType) {
 		return nil, moerr.NewInternalErrorNoCtx("cannot merge incompatible aggregate states")
 	}
-	if len(exec.config) > 0 && len(other.config) > 0 && !bytes.Equal(exec.config, other.config) {
+	if exec.configured && other.configured && exec.configHash != other.configHash {
 		return nil, moerr.NewInvalidInputNoCtx("cannot merge aggregate states of different configurations")
+	}
+	if err := other.sync(); err != nil {
+		return nil, err
 	}
 	return other, nil
 }
@@ -430,6 +490,9 @@ func (exec *groupAggExec) Flush() (_ []*vector.Vector, retErr error) {
 		return exec.flushDistinct()
 	}
 	exec.freePendingObjects()
+	if err := exec.sync(); err != nil {
+		return nil, err
+	}
 	if err := exec.widenIfNarrow(); err != nil {
 		return nil, err
 	}
@@ -681,12 +744,18 @@ func (exec *groupAggExec) Free() {
 	exec.bulk = nil
 	exec.compactAt = nil
 	exec.live = 0
+	if exec.def.Runtime != nil {
+		exec.def.Runtime.Free()
+	}
 }
 
 func (exec *groupAggExec) Size() int64 {
 	size := exec.aggExec.Size()
 	if exec.seed != nil {
 		size += exec.seed.Size()
+	}
+	if exec.def.Runtime != nil {
+		size += exec.def.Runtime.Size()
 	}
 	return size
 }

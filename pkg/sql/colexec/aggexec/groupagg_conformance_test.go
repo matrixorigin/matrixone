@@ -448,6 +448,28 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 			EncodeApproxPercentileConfig([]byte("0.9"), true)),
 		approxPercentile("approx_percentile/decimal128", types.New(types.T_decimal128, 20, 2), decimals, []byte("0.5")),
 	)
+	// VECTOR_MATMUL: the top 2 ids per group by score against two queries;
+	// ties order by id, so any order of rows and partial states agrees.
+	cells := make([][]byte, 97)
+	for c := range cells {
+		row := []float32{float32(c % 7), float32(c % 5), float32(c % 3), 1}
+		cell, err := types.AppendBlockScaled(nil, types.BlockScaledMXFP8, row)
+		require.NoError(t, err)
+		cells[c] = cell
+	}
+	matmul := cc("vector_matmul/int64", AggIdOfVectorMatmul,
+		[]types.Type{types.T_int64.ToType(), vmVecType()},
+		func(a, i int, _ uint64) any {
+			if i%19 == 0 {
+				return nil
+			}
+			if a == 0 {
+				return int64(i)
+			}
+			return cells[i%97]
+		})
+	matmul.config = vmConfig(2, [][]float32{{1, 0, 0, 0}, {0, 1, 1, 0}})
+	cases = append(cases, matmul)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runConformance(t, tc) })
 	}

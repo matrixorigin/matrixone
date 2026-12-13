@@ -52,6 +52,9 @@ type AggregateDef struct {
 	// AggregateConfig, before any row. Nil: the aggregate takes none. The
 	// executor merges only states of the same configuration.
 	Configure func(config []byte) error
+	// Runtime is what the executor holds for the aggregate outside its
+	// groups. Nil: nothing.
+	Runtime AggRuntime
 
 	// Kernels are faster forms of Step for particular calls.
 	Kernels AggregateKernels
@@ -133,6 +136,49 @@ type AggObject interface {
 	// codec, which objects not yet made AggObjects still use.
 	MarshalBinary() ([]byte, error)
 	UnmarshalBinary([]byte) error
+}
+
+// AggRuntime is what an executor of a definition holds outside its groups:
+// memory charged for its configuration, a device engine, rows Step buffers
+// before they reach their groups. The factory makes one per executor.
+type AggRuntime interface {
+	// SetAllocationAccount charges allocation, the executor's account, for
+	// what the runtime holds; ClearAllocationAccount returns the charge.
+	SetAllocationAccount(allocation *AllocationAccount) error
+	ClearAllocationAccount()
+	// Sync folds buffered rows into their groups. The executor calls it
+	// before it reads its groups: to flush or save them, and as a merge
+	// source.
+	Sync(s *States) error
+	// Size is the number of bytes the runtime retains.
+	Size() int64
+	Free()
+}
+
+// batchGroups numbers the groups of a preflight's batch in the order they
+// first appear, for a ReserveFill or ReserveMerge that sums per group.
+type batchGroups struct {
+	index  map[uint64]int
+	groups []uint64
+}
+
+func (b *batchGroups) reset() {
+	clear(b.index)
+	b.groups = b.groups[:0]
+}
+
+// add returns the number of group, and whether it is new.
+func (b *batchGroups) add(group uint64) (int, bool) {
+	if b.index == nil {
+		b.index = make(map[uint64]int)
+	}
+	if i, ok := b.index[group]; ok {
+		return i, false
+	}
+	i := len(b.groups)
+	b.index[group] = i
+	b.groups = append(b.groups, group)
+	return i, true
 }
 
 // ObjectSpec describes an Object state column. An aggregate has at most one,

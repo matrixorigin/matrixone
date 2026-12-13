@@ -1214,9 +1214,9 @@ type approxPercentile[T quantileValue] struct {
 	// made: a sketch was made, so the order can no longer change.
 	made       bool
 	arithmetic percentileArithmeticScratch
-	// first maps a group to the index of its first row or plan in a
-	// preflight; counts and plans are indexed by it.
-	first  map[uint64]int
+	// batch numbers a preflight's groups; counts and plans are indexed by
+	// their numbers.
+	batch  batchGroups
 	counts []int
 	plans  []quantileCapacityPlan[T]
 }
@@ -1331,25 +1331,11 @@ func (ap *approxPercentile[T]) step(s *States, offset int, groups []uint64, args
 	return nil
 }
 
-// index returns the index of group's first appearance in this preflight,
-// and whether it is new.
-func (ap *approxPercentile[T]) index(group uint64, next int) (int, bool) {
-	if ap.first == nil {
-		ap.first = make(map[uint64]int)
-	}
-	if i, ok := ap.first[group]; ok {
-		return i, false
-	}
-	ap.first[group] = next
-	return next, true
-}
-
 // reserveFill grows each sketch for the rows routed to it.
 func (ap *approxPercentile[T]) reserveFill(s *States, offset int, groups []uint64, args []*vector.Vector) error {
 	vec := args[0]
-	clear(ap.first)
+	ap.batch.reset()
 	ap.counts = ap.counts[:0]
-	var targets [hashmap.UnitLimit]uint64
 	for i, group := range groups {
 		row := offset + i
 		if vec.IsConst() {
@@ -1358,15 +1344,14 @@ func (ap *approxPercentile[T]) reserveFill(s *States, offset int, groups []uint6
 		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
 			continue
 		}
-		index, isNew := ap.index(group, len(ap.counts))
+		index, isNew := ap.batch.add(group)
 		if isNew {
-			targets[index] = group
 			ap.counts = append(ap.counts, 0)
 		}
 		ap.counts[index]++
 	}
 	for index, count := range ap.counts {
-		obj, err := s.ReservedObject(targets[index])
+		obj, err := s.ReservedObject(ap.batch.groups[index])
 		if err != nil {
 			return err
 		}
@@ -1379,7 +1364,7 @@ func (ap *approxPercentile[T]) reserveFill(s *States, offset int, groups []uint6
 
 // reserveMerge grows each sketch for the sketches merged into it.
 func (ap *approxPercentile[T]) reserveMerge(dst *States, groups []uint64, src *States, srcOffset int) error {
-	clear(ap.first)
+	ap.batch.reset()
 	ap.plans = ap.plans[:0]
 	var targets [hashmap.UnitLimit]*quantileSketch[T]
 	for i, group := range groups {
@@ -1390,7 +1375,7 @@ func (ap *approxPercentile[T]) reserveMerge(dst *States, groups []uint64, src *S
 		if from == nil || from.(*quantileSketch[T]).count == 0 {
 			continue
 		}
-		index, isNew := ap.index(group, len(ap.plans))
+		index, isNew := ap.batch.add(group)
 		if isNew {
 			obj, err := dst.ReservedObject(group)
 			if err != nil {
