@@ -40,9 +40,18 @@ func newTestAggregateAllocation(
 	t testing.TB,
 ) (*mpool.AllocationAccountRegistry, *mpool.AllocationAccount, *AllocationAccount) {
 	t.Helper()
-	registry, err := mpool.NewAllocationAccountRegistry(1, 512)
+	return newSizedTestAggregateAllocation(t, 512, 128<<20)
+}
+
+// newSizedTestAggregateAllocation is newTestAggregateAllocation with room for
+// slots live allocations of capBytes in all.
+func newSizedTestAggregateAllocation(
+	t testing.TB, slots uint64, capBytes uint64,
+) (*mpool.AllocationAccountRegistry, *mpool.AllocationAccount, *AllocationAccount) {
+	t.Helper()
+	registry, err := mpool.NewAllocationAccountRegistry(1, slots)
 	require.NoError(t, err)
-	account, err := registry.Open(128 << 20)
+	account, err := registry.Open(capBytes)
 	require.NoError(t, err)
 	allocation, err := NewAllocationAccount(account, mpool.AllocationOwnerGroup, AllocationAccountSites{
 		VectorData:    1,
@@ -941,13 +950,13 @@ func TestAggregatePreflightRejectsConcreteMergeMismatch(t *testing.T) {
 		require.NoError(t, target.PreAllocateGroups(1))
 		before := account.Snapshot().Used
 		for _, source := range []AggFuncExec{
-			makeHllAdd(mp, AggIdOfHllAdd, types.T_int64.ToType()),
-			makeHllMerge(mp, AggIdOfHllMerge, types.T_varbinary.ToType()),
+			testHLLExec(t, mp, AggIdOfHllAdd, types.T_int64.ToType()),
+			testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType()),
 		} {
-			require.ErrorIs(t,
+			require.ErrorContains(t,
 				target.(BatchCapacityPreflight).PreflightBatchMerge(
 					source, 0, []uint64{1}),
-				mpool.ErrAllocationAccountInvalid)
+				"cannot merge incompatible aggregate states")
 			require.Equal(t, before, account.Snapshot().Used)
 			source.Free()
 		}

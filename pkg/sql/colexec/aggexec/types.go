@@ -461,12 +461,6 @@ func makeSpecialAggExec(
 		return exec, true, err
 	case AggIdOfGroupConcat:
 		return makeGroupConcat(mp, id, isDistinct, params, GroupConcatReturnType(params), ","), true, nil
-	case AggIdOfApproxCount, AggIdOfApproxCountDistinct:
-		return makeApproxCount(mp, id, params[0]), true, nil
-	case AggIdOfHllAdd:
-		return makeHllAdd(mp, id, params[0]), true, nil
-	case AggIdOfHllMerge:
-		return makeHllMerge(mp, id, params[0]), true, nil
 	case AggIdOfApproxPercentile:
 		exec, err := makeApproxPercentile(mp, id, isDistinct, params[0])
 		return exec, true, err

@@ -232,7 +232,7 @@ func TestHLLSingleRowAndBulkEntryPoints(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(input, []int64{1, 2, 3}, nil, mp))
 	defer input.Free(mp)
 
-	add := makeHllAdd(mp, AggIdOfHllAdd, types.T_int64.ToType())
+	add := testHLLExec(t, mp, AggIdOfHllAdd, types.T_int64.ToType())
 	require.NoError(t, add.GroupGrow(1))
 	require.NoError(t, add.Fill(0, 0, []*vector.Vector{input}))
 	require.NoError(t, add.BulkFill(0, []*vector.Vector{input}))
@@ -240,7 +240,7 @@ func TestHLLSingleRowAndBulkEntryPoints(t *testing.T) {
 	states := freeDirectAggregate(t, mp, add)
 	require.NotEmpty(t, states[0].GetBytesAt(0))
 
-	merge := makeHllMerge(mp, AggIdOfHllMerge, types.T_varbinary.ToType())
+	merge := testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType())
 	require.NoError(t, merge.GroupGrow(1))
 	require.NoError(t, merge.Fill(0, 0, states))
 	require.NoError(t, merge.BulkFill(0, states))

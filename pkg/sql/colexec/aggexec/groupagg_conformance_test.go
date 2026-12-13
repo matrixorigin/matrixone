@@ -341,6 +341,47 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 				return append(b, types.EncodeInt32(&scale)...)
 			}),
 	)
+	// HLL sketches: APPROX_COUNT, HLL_ADD_AGG in hash versions 2 (int64)
+	// and 4 (float64, varchar is version 2), and HLL_MERGE_AGG over
+	// one-value sketches.
+	sketches := make(map[int64][]byte)
+	oneValueSketch := func(a, i int, _ uint64) any {
+		// A sketch is 16 KiB: keep the input to about 40 MiB.
+		if i%8 != 0 {
+			return nil
+		}
+		v := int64(i % 997)
+		if b, ok := sketches[v]; ok {
+			return b
+		}
+		sketch, err := newHLLSketch(mpool.MustNewZero(), nil, hllVersion)
+		if err != nil {
+			panic(err)
+		}
+		defer sketch.Free()
+		sketch.Insert(types.EncodeInt64(&v))
+		b, err := sketch.MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		sketches[v] = b
+		return b
+	}
+	cases = append(cases,
+		conformanceCase{name: "approx_count/int64", results: 2, id: AggIdOfApproxCount, args: int64s, gen: ints},
+		conformanceCase{name: "approx_count/varchar", results: 2, id: AggIdOfApproxCount,
+			args: []types.Type{types.New(types.T_varchar, 80, 0)}, gen: text},
+		cc("hll_add/int64", AggIdOfHllAdd, int64s, ints),
+		cc("hll_add/float64", AggIdOfHllAdd, []types.Type{types.T_float64.ToType()},
+			func(a, i int, _ uint64) any {
+				if i%19 == 0 {
+					return nil
+				}
+				return float64(i%997) / 7
+			}),
+		conformanceCase{name: "hll_merge/varbinary", results: 2, id: AggIdOfHllMerge,
+			args: []types.Type{types.T_varbinary.ToType()}, gen: oneValueSketch},
+	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runConformance(t, tc) })
 	}
@@ -528,7 +569,9 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	// Under an allocation account, as Group runs it: preflight reserves what
 	// the batch will take, so BatchFill and BatchMerge allocate nothing more.
 	{
-		registry, account, allocation := newTestAggregateAllocation(t)
+		// An Object state allocates per group: room for two state chunks
+		// of 16 KiB sketches in each of three executors.
+		registry, account, allocation := newSizedTestAggregateAllocation(t, 1<<16, 1<<30)
 		accounted := func() AggFuncExec {
 			exec, err := MakeGroupAgg(mp, tc.id, tc.distinct, allocation, nil, tc.args...)
 			require.NoError(t, err)
@@ -650,6 +693,9 @@ func flushConformance(t *testing.T, exec AggFuncExec) []string {
 		for i := 0; i < v.Length(); i++ {
 			if v.IsNull(uint64(i)) {
 				rows = append(rows, "NULL")
+			} else if v.GetType().IsVarlen() {
+				// The bytes, as they are: printing a 16 KiB sketch is slow.
+				rows = append(rows, string(v.GetBytesAt(i)))
 			} else {
 				rows = append(rows, fmt.Sprint(vector.GetAny(v, i, true)))
 			}

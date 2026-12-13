@@ -32,6 +32,8 @@ type groupAggExec struct {
 	aggExec
 	def    *AggregateDef
 	states States
+	// object is the definition's Object state column, or nil.
+	object *ObjectSpec
 	// one and bulk are reused group vectors for the row and whole-vector
 	// forms of fill and merge.
 	one  [1]uint64
@@ -72,12 +74,21 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		return nil, moerr.NewNotSupportedNoCtxf(
 			"DISTINCT aggregate %d of %d arguments", id, len(def.Args))
 	}
-	stateTypes := make([]types.Type, len(def.State))
+	stateTypes := make([]types.Type, 0, len(def.State))
 	var varlena []int
+	var object *ObjectSpec
 	for i, col := range def.State {
 		if col.Init != def.State[0].Init {
 			return nil, moerr.NewNotSupportedNoCtxf(
 				"aggregate %d: state columns with different initial values", id)
+		}
+		if col.Kind == StateObject {
+			if col.Object == nil || col.Object.New == nil || i != len(def.State)-1 {
+				return nil, moerr.NewInternalErrorNoCtxf(
+					"aggregate %d: an Object state column must be the last, with a New", id)
+			}
+			object = col.Object
+			continue
 		}
 		if col.Type.IsVarlen() {
 			// The preflight reserves at most three varlena columns per chunk.
@@ -88,9 +99,9 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 			}
 			varlena = append(varlena, i)
 		}
-		stateTypes[i] = col.Type
+		stateTypes = append(stateTypes, col.Type)
 	}
-	exec := &groupAggExec{def: def}
+	exec := &groupAggExec{def: def, object: object}
 	exec.mp = mp
 	exec.aggInfo = aggInfo{
 		aggId:      id,
@@ -100,6 +111,12 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		stateTypes: stateTypes,
 		emptyNull:  def.State[0].Init == InitNull,
 		saveArg:    distinct,
+	}
+	if object != nil && !distinct {
+		exec.aggInfo.makeMarshalerUnmarshaler = func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error) {
+			return object.New(mp, allocation)
+		}
+		exec.aggInfo.boundedOpaqueState = true
 	}
 	if !distinct {
 		// A DISTINCT executor keeps arguments, not state columns.
@@ -626,7 +643,7 @@ func (*groupAggExec) sourcePreservingMerge() {}
 // windowPrefixState allows window prefix snapshots, which copy state bytes,
 // when every state column is fixed width.
 func (exec *groupAggExec) windowPrefixState() *aggExec {
-	if exec.IsDistinct() {
+	if exec.IsDistinct() || exec.object != nil {
 		return nil
 	}
 	for _, typ := range exec.stateTypes {
@@ -640,6 +657,9 @@ func (exec *groupAggExec) windowPrefixState() *aggExec {
 func (exec *groupAggExec) PreflightBatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
 	if exec.IsDistinct() {
 		return exec.aggExec.PreflightBatchFill(offset, groups, vectors)
+	}
+	if exec.object != nil {
+		return exec.preflightObjectFill(offset, groups, vectors)
 	}
 	if len(exec.varlena) == 0 {
 		// Fixed-width state reserves nothing: aggExec's check, without its
@@ -674,6 +694,9 @@ func (exec *groupAggExec) preflightVarlenaFill(offset int, groups []uint64, vect
 }
 
 func (exec *groupAggExec) PreflightBatchMerge(next AggFuncExec, offset int, groups []uint64) error {
+	if exec.object != nil && !exec.IsDistinct() {
+		return exec.preflightObjectMerge(next, offset, groups)
+	}
 	if len(exec.varlena) == 0 || exec.IsDistinct() {
 		return exec.aggExec.PreflightBatchMerge(next, offset, groups)
 	}
@@ -728,4 +751,108 @@ func (exec *groupAggExec) preflightArgBytes(
 		}
 	}
 	return exec.applyVectorAreaCapacity(&needs, needCount)
+}
+
+// objectSlot is a group's place in the Object column.
+type objectSlot struct {
+	state *aggState
+	row   uint16
+}
+
+// preflightObjectFill makes the object of each group a row reaches that has
+// none (for a strict Object column, a row without a NULL argument), then
+// runs the column's ReserveFill. When either fails, it frees the objects it
+// made, so the state is as it was.
+func (exec *groupAggExec) preflightObjectFill(offset int, groups []uint64, vectors []*vector.Vector) error {
+	if exec.allocation == nil {
+		return nil
+	}
+	if len(vectors) < len(exec.argTypes) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
+		return err
+	}
+	return exec.makeObjects(groups, func(i int) bool {
+		if !exec.object.Strict {
+			return true
+		}
+		for _, vec := range vectors {
+			if vec.IsNull(uint64(offset + i)) {
+				return false
+			}
+		}
+		return true
+	}, func() error {
+		if exec.object.ReserveFill == nil {
+			return nil
+		}
+		return exec.object.ReserveFill(&exec.states, offset, groups, vectors)
+	})
+}
+
+// preflightObjectMerge makes the object of each group a source group that has
+// one merges into, then runs the column's ReserveMerge.
+func (exec *groupAggExec) preflightObjectMerge(next AggFuncExec, offset int, groups []uint64) error {
+	other, err := exec.mergeSource(next)
+	if err != nil {
+		return err
+	}
+	if exec.allocation == nil {
+		return nil
+	}
+	if len(groups) > hashmap.UnitLimit || offset < 0 ||
+		offset > other.GetNumGroups()-len(groups) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	return exec.makeObjects(groups, func(i int) bool {
+		x, y := other.getXY(uint64(offset + i))
+		return other.state[x].mobs[y] != nil
+	}, func() error {
+		if exec.object.ReserveMerge == nil {
+			return nil
+		}
+		return exec.object.ReserveMerge(&exec.states, groups, &other.states, offset)
+	})
+}
+
+// makeObjects makes the missing object of each group groups[i] for which
+// reaches(i), then calls reserve. It undoes what it made when either fails.
+func (exec *groupAggExec) makeObjects(groups []uint64, reaches func(i int) bool, reserve func() error) (err error) {
+	var made [hashmap.UnitLimit]objectSlot
+	n := 0
+	defer func() {
+		if err != nil {
+			for _, slot := range made[:n] {
+				slot.state.mobs[slot.row].(AggObject).Free()
+				slot.state.mobs[slot.row] = nil
+			}
+		}
+	}()
+	if len(groups) > hashmap.UnitLimit {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		_, y, state, err := exec.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		if int(y) >= len(state.mobs) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if state.mobs[y] != nil || !reaches(i) {
+			continue
+		}
+		obj, err := exec.object.New(exec.mp, exec.allocation)
+		if err != nil {
+			return err
+		}
+		state.mobs[y] = obj
+		made[n] = objectSlot{state: state, row: y}
+		n++
+	}
+	return reserve()
 }

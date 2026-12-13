@@ -2066,6 +2066,32 @@ type aggExec struct {
 	wireView    aggState
 	// mayHoldNarrow is set while a chunk may store narrow sums.
 	mayHoldNarrow bool
+	// objectScratch is the scratch buffer of an Object column's kernels
+	// (States.Scratch).
+	objectScratch []byte
+}
+
+func (ae *aggExec) resizeObjectScratch(n int) ([]byte, error) {
+	if n < 0 {
+		return nil, mpool.ErrAllocationAccountInvalid
+	}
+	if cap(ae.objectScratch) >= n {
+		return ae.objectScratch[:n], nil
+	}
+	next, err := ae.allocation.allocArgumentArena(ae.mp, n)
+	if err != nil {
+		return nil, err
+	}
+	ae.freeObjectScratch()
+	ae.objectScratch = next
+	return next[:n], nil
+}
+
+func (ae *aggExec) freeObjectScratch() {
+	if cap(ae.objectScratch) > 0 {
+		ae.mp.Free(ae.objectScratch[:cap(ae.objectScratch)])
+	}
+	ae.objectScratch = nil
 }
 
 func (ae *aggExec) SetAllocationAccount(allocation *AllocationAccount) error {
@@ -2119,6 +2145,7 @@ func (ae *aggExec) ClearAllocationAccount(allocation *AllocationAccount) error {
 	}
 	// The scratch came from the accounted pool; release it there.
 	ae.freeWireScratch()
+	ae.freeObjectScratch()
 	ae.mp, ae.baseMP = ae.baseMP, nil
 	ae.allocation = nil
 	return nil
@@ -2699,7 +2726,7 @@ func (ae *aggExec) Size() int64 {
 	if ae.wireScratch != nil {
 		size += int64(ae.wireScratch.Allocated())
 	}
-	return size
+	return size + int64(cap(ae.objectScratch))
 }
 
 func (ag *aggState) size() int64 {
@@ -2732,6 +2759,7 @@ func (ae *aggExec) Free() {
 	ae.state = nil
 	ae.freeStandby()
 	ae.freeWireScratch()
+	ae.freeObjectScratch()
 }
 
 func (ae *aggExec) freeStandby() {

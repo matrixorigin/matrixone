@@ -15,6 +15,8 @@
 package aggexec
 
 import (
+	"io"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -87,10 +89,65 @@ const (
 	InitZero
 )
 
+// StateKind is how a state column holds a group's state.
+type StateKind uint8
+
+const (
+	// StateTyped: a vector of Type, one row per group.
+	StateTyped StateKind = iota
+	// StateObject: one AggObject per group, made by Object.New the first
+	// time a row or a partial state reaches the group. Before that the
+	// group has none, which is its empty state.
+	StateObject
+)
+
 // StateColumn is one column of an aggregate's per-group state.
 type StateColumn struct {
+	// Type is the column's type. An Object column has none.
 	Type types.Type
 	Init InitKind
+	Kind StateKind
+	// Object describes an Object column.
+	Object *ObjectSpec
+}
+
+// AggObject is the state of one group in an Object column: a sketch, a
+// bitmap, anything that is not a row of a vector. It encodes itself for
+// partial results and spill, and owns memory it took from the executor's
+// pool; Free returns it.
+type AggObject interface {
+	// MarshaledSize is the number of bytes MarshalTo writes.
+	MarshaledSize() int
+	MarshalTo(w io.Writer) error
+	// UnmarshalFromReader reads what MarshalTo wrote, into a new object.
+	UnmarshalFromReader(r io.Reader) error
+	// Size is the number of bytes the object retains.
+	Size() int64
+	Free()
+
+	// MarshalBinary and UnmarshalBinary are the executor's older object
+	// codec, which objects not yet made AggObjects still use.
+	MarshalBinary() ([]byte, error)
+	UnmarshalBinary([]byte) error
+}
+
+// ObjectSpec describes an Object state column. An aggregate has at most one,
+// and it is its last state column.
+type ObjectSpec struct {
+	// New makes the object of a group. It allocates from mp, which is the
+	// executor's pool and, when the executor has an allocation account,
+	// charges it; allocation is that account, or nil.
+	New func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error)
+	// Strict: Step leaves a group alone for a row with a NULL argument, so
+	// such a row does not make its group's object.
+	Strict bool
+	// ReserveFill reserves, before Step runs over the same rows, whatever
+	// Step allocates other than the objects themselves: the executor makes
+	// those first. Step must then not fail for want of memory. Nil: Step
+	// allocates nothing else.
+	ReserveFill func(s *States, offset int, groups []uint64, args []*vector.Vector) error
+	// ReserveMerge is ReserveFill for Combine.
+	ReserveMerge func(dst *States, groups []uint64, src *States, srcOffset int) error
 }
 
 // GrowthKind bounds how Step and Combine grow varlena state, so the executor
@@ -148,6 +205,41 @@ type States struct {
 func (s *States) Pos(group uint64) (chunk int, row int) {
 	x, y := s.ae.getXY(group)
 	return x, int(y)
+}
+
+// Object returns the object of row of chunk in the Object column. A group
+// that has none gets one when the executor has no allocation account; with
+// one, the preflight made it, and a missing object is an error.
+func (s *States) Object(chunk, row int) (AggObject, error) {
+	st := &s.ae.state[chunk]
+	if obj := st.mobs[row]; obj != nil {
+		return obj.(AggObject), nil
+	}
+	if s.ae.allocation != nil {
+		return nil, mpool.ErrAllocationAccountInvariant
+	}
+	obj, err := s.ae.makeMarshalerUnmarshaler(s.ae.mp, nil)
+	if err != nil {
+		return nil, err
+	}
+	st.mobs[row] = obj
+	return obj.(AggObject), nil
+}
+
+// PeekObject returns the object of row of chunk, or nil when the group has
+// none.
+func (s *States) PeekObject(chunk, row int) AggObject {
+	if obj := s.ae.state[chunk].mobs[row]; obj != nil {
+		return obj.(AggObject)
+	}
+	return nil
+}
+
+// Scratch returns n bytes of the executor's scratch buffer, growing it when
+// it is shorter. A ReserveFill grows it, so that Step, asking for no more,
+// does not allocate.
+func (s *States) Scratch(n int) ([]byte, error) {
+	return s.ae.resizeObjectScratch(n)
 }
 
 // Columns returns the state columns of chunk.
