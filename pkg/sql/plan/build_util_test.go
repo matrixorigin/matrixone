@@ -2163,8 +2163,8 @@ func TestForeignKeyDecimalTypesCanMatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.canMatch, foreignKeyTypesCanMatch(tt.child, tt.parent))
-			require.Equal(t, tt.canMatch, foreignKeyTypesCanMatch(tt.parent, tt.child))
+			require.Equal(t, tt.canMatch, foreignKeyTypesCanMatch(tt.child, tt.parent, false))
+			require.Equal(t, tt.canMatch, foreignKeyTypesCanMatch(tt.parent, tt.child, false))
 		})
 	}
 }

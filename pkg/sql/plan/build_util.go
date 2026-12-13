@@ -3765,7 +3765,7 @@ func genSqlForCheckFKConstraints(ctx context.Context,
 		for i, childID := range fkey.Cols {
 			child := FindColumnByColId(colsOfChild, childID)
 			parent := FindColumnByColId(colsOfParent, fkey.ForeignCols[i])
-			if !foreignKeyTypesCanMatch(child.Typ, parent.Typ) {
+			if !foreignKeyTypesCanMatch(child.Typ, parent.Typ, false) {
 				// A composite foreign key with any NULL is exempt under MATCH SIMPLE.
 				return fmt.Sprintf("select count(*) = 0 from %s %s", childTableClause, where), nil
 			}
