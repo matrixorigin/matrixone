@@ -737,6 +737,11 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   limit or by the vector dimension, are ordinary allocations: the hnsw result keys and
   distances (`LIMIT` entries) and the exact search's one stored-vector buffer (at most
   dimension × 8 bytes, freed when the search returns).
+- 2026-12-13 (#34195 review): the GPU IVF cap leaves empty lists out of its sum because a
+  GPU IVF index has none. cuVS selects lists by centroid distance whatever their size, so an
+  empty list among the probed ones would make the cap exceed the rows probed. Both GPU builds
+  require at least `n_lists` rows, and cuVS trains its centers with balanced k-means, which
+  gives every center its share of the training rows, so no list is left empty; no code change.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped
