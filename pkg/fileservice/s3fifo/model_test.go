@@ -215,12 +215,15 @@ func TestMatchesModel(t *testing.T) {
 				c.Set(k, newValue(k, &misuse), size)
 				m.set(k, size)
 			}
-			require.Equal(t, m.used(), c.Used(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, m.smallBytes(), c.smallBytes.Load(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, m.mainBytes(), c.mainBytes.Load(), "capacity %d, op %d", capacity, i)
+			small, main := m.smallBytes(), m.mainBytes()
+			require.Equal(t, small+main, c.Used(), "capacity %d, op %d", capacity, i)
+			require.Equal(t, small, c.smallBytes.Load(), "capacity %d, op %d", capacity, i)
+			require.Equal(t, main, c.mainBytes.Load(), "capacity %d, op %d", capacity, i)
 			require.Equal(t, m.ghostBytes(), c.ghostBytes.Load(), "capacity %d, op %d", capacity, i)
 			for k := 0; k < 400; k++ {
-				require.Equal(t, m.objects[k] != nil, c.Contains(k), "capacity %d, op %d, key %d", capacity, i, k)
+				if got, want := c.Contains(k), m.objects[k] != nil; got != want {
+					t.Fatalf("capacity %d, op %d, key %d: Contains = %t, want %t", capacity, i, k, got, want)
+				}
 			}
 		}
 	}
