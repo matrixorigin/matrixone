@@ -53,14 +53,10 @@ type HDFS struct {
 	closeDone       chan struct{}
 	closeErr        error
 
-	// Reads can be interrupted at shutdown. An admitted write still needs
-	// its own client to complete its lease and rename or remove its file.
-	writer struct {
-		sync.Mutex
-		client *hdfs.Client
-		cancel context.CancelFunc
-		refs   int // the service and each admitted write
-	}
+	// An SDK client serializes NameNode RPCs. Lend it to only one write
+	// at a time so cancellation can interrupt just that write's sockets.
+	writerMu   sync.Mutex
+	idleWriter *hdfsWriter
 }
 
 func (h *HDFS) Close(ctx context.Context) error {
@@ -68,7 +64,9 @@ func (h *HDFS) Close(ctx context.Context) error {
 		h.cancel()
 		go func() {
 			h.closeErr = h.client.Close()
-			h.releaseWriter()
+			if w := h.takeIdleWriter(); w != nil {
+				w.close()
+			}
 			close(h.closeDone)
 		}()
 	})
@@ -263,48 +261,71 @@ func (h *HDFS) newClient(lifetime context.Context) (*hdfs.Client, error) {
 	return hdfs.NewClient(options)
 }
 
-// Share one separate client across writes. The first handshake can still be
-// interrupted by Close. Once admitted, writes outlive the read connections.
-func (h *HDFS) acquireWriter() (*hdfs.Client, error) {
-	w := &h.writer
-	w.Lock()
-	defer w.Unlock()
-	if h.lifetime.Err() != nil {
-		return nil, os.ErrClosed
-	}
-	if w.client == nil {
-		lifetime, cancel := context.WithCancel(context.Background())
-		stop := context.AfterFunc(h.lifetime, cancel)
-		client, err := h.newClient(lifetime)
-		open := stop()
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		if !open {
-			cancel()
-			_ = client.Close()
-			return nil, os.ErrClosed
-		}
-		w.client, w.cancel, w.refs = client, cancel, 1
-	}
-	w.refs++
-	return w.client, nil
+type hdfsWriter struct {
+	client *hdfs.Client
+	cancel context.CancelFunc
 }
 
-// Close may run inside the caller's Reader, so it must not wait for a write.
-func (h *HDFS) releaseWriter() {
-	w := &h.writer
-	w.Lock()
-	defer w.Unlock()
-	if w.client == nil {
-		return
+func (w *hdfsWriter) close() {
+	// Client.Close waits for the RPC lock. Interrupt socket I/O first.
+	w.cancel()
+	_ = w.client.Close()
+}
+
+func (h *HDFS) takeIdleWriter() *hdfsWriter {
+	h.writerMu.Lock()
+	defer h.writerMu.Unlock()
+	w := h.idleWriter
+	h.idleWriter = nil
+	return w
+}
+
+// Close can run inside the source Reader. Only the handshake depends on
+// the service lifetime. An admitted write is governed by its caller.
+func (h *HDFS) acquireWriter(ctx context.Context) (*hdfs.Client, func(), error) {
+	if h.lifetime.Err() != nil {
+		return nil, nil, os.ErrClosed
 	}
-	w.refs--
-	if w.refs == 0 {
-		w.cancel()
-		_ = w.client.Close()
+	w := h.takeIdleWriter()
+	var stop func() bool
+	if w == nil {
+		lifetime, cancel := context.WithCancel(context.Background())
+		stop = context.AfterFunc(ctx, cancel)
+		stopClose := context.AfterFunc(h.lifetime, cancel)
+		client, err := h.newClient(lifetime)
+		stopClose()
+		if err != nil {
+			stop()
+			cancel()
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			return nil, nil, err
+		}
+		w = &hdfsWriter{client: client, cancel: cancel}
+	} else {
+		stop = context.AfterFunc(ctx, w.cancel)
 	}
+	if h.lifetime.Err() != nil {
+		stop()
+		w.close()
+		return nil, nil, os.ErrClosed
+	}
+
+	return w.client, func() {
+		// A cancellation callback that already started may still close
+		// the sockets. Never hand that client to another write.
+		if stop() {
+			h.writerMu.Lock()
+			if h.lifetime.Err() == nil && h.idleWriter == nil {
+				h.idleWriter = w
+				h.writerMu.Unlock()
+				return
+			}
+			h.writerMu.Unlock()
+		}
+		w.close()
+	}, nil
 }
 
 func (h *HDFS) createTemp(ctx context.Context, client *hdfs.Client) (*hdfs.FileWriter, string, error) {
@@ -551,11 +572,16 @@ func (h *HDFS) Write(ctx context.Context, key string, r io.Reader, sizeHint *int
 		counter.FileService.S3.Put.Add(1)
 	}, h.perfCounterSets...)
 
-	client, err := h.acquireWriter()
+	client, release, err := h.acquireWriter(ctx)
 	if err != nil {
 		return err
 	}
-	defer h.releaseWriter()
+	defer release()
+	defer func() {
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}()
 	tempFile, tempFilePath, err := h.createTemp(ctx, client)
 	if err != nil {
 		return err
@@ -563,7 +589,9 @@ func (h *HDFS) Write(ctx context.Context, key string, r io.Reader, sizeHint *int
 	defer func() {
 		if err != nil {
 			_ = tempFile.Close()
-			_ = client.Remove(tempFilePath)
+			if removeErr := client.Remove(tempFilePath); removeErr != nil && ctx.Err() != nil && !os.IsNotExist(removeErr) {
+				h.removeCanceledTemp(tempFilePath)
+			}
 		}
 	}()
 
@@ -605,6 +633,22 @@ func (h *HDFS) Write(ctx context.Context, key string, r io.Reader, sizeHint *int
 	}
 
 	return nil
+}
+
+// Cancellation interrupts the write client's sockets, including a Remove
+// already in progress. Give cleanup one bounded attempt on a fresh client.
+func (h *HDFS) removeCanceledTemp(name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := h.newClient(ctx)
+	if err == nil {
+		err = client.Remove(name)
+		cancel()
+		_ = client.Close()
+	}
+	if err != nil && !os.IsNotExist(err) {
+		logutil.Warn("HDFS: remove canceled write's temporary file", zap.Error(err))
+	}
 }
 
 func (o *ObjectStorageArguments) getKerberosClient() (*krb.Client, error) {
