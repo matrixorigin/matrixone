@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
@@ -6472,19 +6471,11 @@ func TestGroupConcatOrderByIsBoundPerAggregate(t *testing.T) {
 		require.NotNil(t, args[0].GetCol())
 		require.NotNil(t, args[1].GetCol())
 
-		require.Equal(
-			t,
-			plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
-			fn.AggConfigType,
-		)
-		config := fn.AggConfig
-		require.Equal(t, groupConcatOrderConfigVersion, config[0])
-		pos := 1
-		require.Equal(t, uint32(1), binary.BigEndian.Uint32(config[pos:pos+4]))
-		pos += 4
-		require.Equal(t, uint32(1), binary.BigEndian.Uint32(config[pos:pos+4]))
-		pos += 4
-		require.Equal(t, expectedFlags[i], config[pos])
+		config := fn.AggConfig.GetGroupConcat()
+		require.True(t, isGroupConcatOrdered(fn))
+		require.Equal(t, uint32(1), config.ConcatArgCount)
+		require.Len(t, config.Order, 1)
+		require.Equal(t, uint32(expectedFlags[i]), config.Order[0].Flag)
 	}
 }
 

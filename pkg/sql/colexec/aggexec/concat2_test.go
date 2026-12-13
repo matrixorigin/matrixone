@@ -2351,3 +2351,20 @@ func TestGroupConcatAccountedDistinctModeIndependentOfOrder(t *testing.T) {
 		})
 	}
 }
+
+// The payload compile builds from a plan's ordered GROUP_CONCAT config is
+// the one the executor decodes, order keys at any argument index.
+func TestEncodeGroupConcatOrderPayloadRoundTrip(t *testing.T) {
+	flags := []byte{groupConcatOrderDesc | groupConcatOrderNullsLast, 0}
+	payload := EncodeGroupConcatOrderPayload(2, flags, []uint32{1, 2}, "<|>")
+	require.Equal(t, testGroupConcatOrderPayload(2, nil, "")[0], payload[0])
+
+	concatArgCnt, indexes, desc, nullsLast, separator, err := decodeGroupConcatOrderConfig(payload)
+	require.NoError(t, err)
+	require.Equal(t, 2, concatArgCnt)
+	require.Equal(t, []uint32{1, 2}, indexes)
+	require.Equal(t, []bool{true, false}, desc)
+	require.Equal(t, []bool{true, false}, nullsLast)
+	require.Equal(t, "<|>", string(separator))
+	require.True(t, HasGroupConcatOrder(EncodeGroupConcatOrderedConfig(payload, 7)))
+}

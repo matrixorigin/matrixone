@@ -162,7 +162,7 @@ func (builder *QueryBuilder) isPlainMaxStage(node *plan.Node) bool {
 func ordinaryBigintMax(expr *plan.Expr) *plan.Function {
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Func.ObjName != "max" ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.AggConfig) != 0 || fn.AggConfigType != 0 ||
+		uint64(fn.Func.Obj)&function.Distinct != 0 || fn.AggConfig != nil ||
 		expr.Typ.Id != int32(types.T_int64) || fn.Args[0].GetTyp().Id != int32(types.T_int64) {
 		return nil
 	}
@@ -227,7 +227,7 @@ func canRemoveDerivedDistinctBelowScalarMinMax(agg, distinct *plan.Node) bool {
 		if fn == nil || fn.Func == nil || len(fn.Args) != 1 ||
 			(fn.Func.ObjName != "min" && fn.Func.ObjName != "max") ||
 			uint64(fn.Func.Obj)&function.Distinct != 0 ||
-			len(fn.AggConfig) != 0 || fn.AggConfigType != 0 ||
+			fn.AggConfig != nil ||
 			!isTruncationSafeRowExpr(fn.Args[0]) ||
 			!derivedDistinctMinMaxArgument(fn.Args[0], distinct) {
 			return false

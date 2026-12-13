@@ -81,7 +81,7 @@ func plainDomainAggregate(n *plan.Node) bool {
 	for _, agg := range n.AggList {
 		fn := agg.GetF()
 		if fn == nil || fn.Func == nil || uint64(fn.Func.Obj)&function.Distinct != 0 ||
-			len(fn.AggConfig) != 0 || fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE {
+			fn.AggConfig != nil {
 			return false
 		}
 		functionID, _ := function.DecodeOverloadID(fn.Func.Obj)

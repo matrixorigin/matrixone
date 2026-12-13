@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -22,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,13 +38,26 @@ func ewmWindowPlan(call *plan.Expr) *plan.Plan {
 	}}}
 }
 
+// ewmCall is an ewm call as the binder gives it: its value arguments, and
+// its decay and policies in its configuration.
 func ewmCall(name string, args ...*plan.Expr) *plan.Expr {
+	fid := map[string]int32{
+		plan2.NameEwmMean: function.EWM_MEAN,
+		plan2.NameEwmVar:  function.EWM_VAR,
+		plan2.NameEwmStd:  function.EWM_STD,
+		plan2.NameEwmCov:  function.EWM_COV,
+		plan2.NameEwmCorr: function.EWM_CORR,
+	}[name]
+	fn := &plan.Function{
+		Func: &plan.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(fid, 0)},
+		Args: args,
+	}
+	if err := plan2.SplitAggregateConfig(context.Background(), fn); err != nil {
+		panic(err)
+	}
 	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name},
-			Args: args,
-		}},
+		Typ:  plan.Type{Id: int32(types.T_float64)},
+		Expr: &plan.Expr_F{F: fn},
 	}
 }
 

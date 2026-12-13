@@ -419,6 +419,26 @@ func RegisterAggregate(fid int32, f AggregateFactory)
   Combine.
 - **`SetExtraInformation` is deleted.**
 
+Phase 2 implements this as follows:
+
+- `plan.Function.agg_config` is an `AggregateConfig` message with a oneof:
+  group_concat (separator, ORDER BY keys), percentile (fraction, direction,
+  whether written WITHIN GROUP), quantile level, vector_matmul (topk, queries,
+  options) and ewm (decay and policies). `AggregateConfigType` is gone.
+- The config holds expressions, not values. A fraction or a decay can be a
+  prepared parameter, a variable or a real-time expression, and
+  `group_concat_max_len` and the GPU mode are session state. Compile evaluates the
+  config once per execution and encodes the bytes the pipeline ships; the
+  executor's `Configure([]byte)` decodes them. Plan walkers that reach
+  parameters (`VisitExprTree`, the parameter rules) and expression identity
+  (structural hash and equality) include the config.
+- The binder resolves a call with all its arguments, then moves the config out
+  (`SplitAggregateConfig`). From then on `Args` are the data arguments. Planner
+  rewrites rebind a function from its name and `Args`, so the catalog resolves
+  each configured aggregate from its data arguments too, to the same overload and
+  return type.
+- Statistics seeding is `SeedStatistics(value)` on the executor.
+
 ### 3.3 Properties instead of name rules
 
 Each planner and compile rule in D6 that asks "is this aggregate X" either becomes a
@@ -432,6 +452,11 @@ question about a property or keeps an explicit fid check:
 | `RequiresSingleStageDistinctAgg` | Same rule as today, read from the definition (DISTINCT and not COUNT), so builtins and UDAs get the same plan. Whether a two-phase DISTINCT plan is worth adding is a separate decision |
 | `FullPartitionWindowAggregate` whitelist, window dispatch by name | `Props.WindowMode` |
 | `PlanGroupAggregates` AVG→SUM+COUNT sharing | AVG's definition declares that its state is SUM's state plus COUNT's state. The planner shares identical state columns between aggregates in one node, and `avgFinalFor` goes away |
+
+Phase 2 keeps these properties in a table keyed by aggregate id
+(`aggexec.TraitsOf`), not in an `AggregateDef`: the definition arrives with the
+Object/SavedArgs port in phase 3, and the table moves into it then. The AVG state
+sharing row waits for that move too.
 
 Rewrites that are semantically about one builtin stay. Examples are COUNT(*)
 witness, MIN/MAX via statistics and `left_join_count`. They switch on **fid**, not

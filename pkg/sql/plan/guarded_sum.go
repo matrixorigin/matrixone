@@ -44,7 +44,7 @@ func (builder *QueryBuilder) factorDimGuardedSums(agg, dim, fact *plan.Node, fac
 	for _, m := range agg.AggList {
 		f := m.GetF()
 		if m == nil || m.PreparedNumeric != nil || m.AuxId < 0 || f == nil || f.GetFunc().GetObjName() != "sum" ||
-			len(f.AggConfig) != 0 || f.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE ||
+			f.AggConfig != nil ||
 			!hasNonNilFunctionArgs(f, 1) || !canonicalBoundFunction(builder.GetContext(), m, "sum") {
 			return nil, nil
 		}

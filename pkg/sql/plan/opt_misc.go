@@ -1744,8 +1744,7 @@ func (builder *QueryBuilder) singleRowAggregateExpr(
 		return nil, false
 	}
 	fn := agg.GetF()
-	if fn == nil || fn.Func == nil || fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE ||
-		len(fn.AggConfig) != 0 || uint64(fn.Func.Obj)&function.Distinct != 0 {
+	if fn == nil || fn.Func == nil || fn.AggConfig != nil || uint64(fn.Func.Obj)&function.Distinct != 0 {
 		return nil, false
 	}
 	expectedFunctionID, knownAggregate := singleRowAggregateFunctionID(fn.Func.ObjName)

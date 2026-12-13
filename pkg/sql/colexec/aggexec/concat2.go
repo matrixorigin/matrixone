@@ -2851,6 +2851,28 @@ func truncateGroupConcatBytes(value []byte, maxLen uint64, binaryResult bool) []
 	return value
 }
 
+// EncodeGroupConcatOrderPayload encodes an ordered GROUP_CONCAT's
+// configuration: concatArgCount concatenated arguments, then one order key
+// per flag, at its argument index, and the separator.
+// EncodeGroupConcatOrderedConfig adds the runtime header.
+func EncodeGroupConcatOrderPayload(
+	concatArgCount int,
+	orderFlags []byte,
+	orderArgIndexes []uint32,
+	separator string,
+) []byte {
+	config := make([]byte, 0, 13+len(orderFlags)+4*len(orderArgIndexes)+len(separator))
+	config = append(config, groupConcatOrderConfigVersion)
+	config = binary.BigEndian.AppendUint32(config, uint32(concatArgCount))
+	config = binary.BigEndian.AppendUint32(config, uint32(len(orderFlags)))
+	config = append(config, orderFlags...)
+	for _, index := range orderArgIndexes {
+		config = binary.BigEndian.AppendUint32(config, index)
+	}
+	config = binary.BigEndian.AppendUint32(config, uint32(len(separator)))
+	return append(config, separator...)
+}
+
 func decodeGroupConcatOrderConfig(
 	config []byte,
 ) (

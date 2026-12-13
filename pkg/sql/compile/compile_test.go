@@ -146,20 +146,24 @@ func TestBroadcastJoinUsesHashAfterPreparedDiagnosticProof(t *testing.T) {
 }
 
 func TestHasSingleStageAggregate(t *testing.T) {
-	agg := func(name string, id int64, config plan.AggregateConfigType) *plan.Node {
+	agg := func(name string, id int64, config *plan.AggregateConfig) *plan.Node {
 		return &plan.Node{AggList: []*plan.Expr{{
 			Expr: &plan.Expr_F{F: &plan.Function{
-				Func:          &plan.ObjectRef{ObjName: name, Obj: id},
-				AggConfigType: config,
+				Func:      &plan.ObjectRef{ObjName: name, Obj: id},
+				AggConfig: config,
 			}},
 		}}}
 	}
-	none := plan.AggregateConfigType_AGG_CONFIG_NONE
-	ordered := plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER
+	var none *plan.AggregateConfig
+	ordered := testOrderedGroupConcatConfig()
+	unordered := &plan.AggregateConfig{Kind: &plan.AggregateConfig_GroupConcat{
+		GroupConcat: &plan.GroupConcatConfig{Separator: ","},
+	}}
 
 	// GROUP_CONCAT is single-stage only with an ORDER BY.
 	require.True(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, ordered)))
 	require.False(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, none)))
+	require.False(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, unordered)))
 	// Ordered-set aggregates always are, in their DISTINCT form too.
 	for _, id := range []int64{
 		aggexec.AggIdOfPercentileCont, aggexec.AggIdOfPercentileDisc,
@@ -2805,9 +2809,7 @@ func TestCompilePreparedApproxPercentilePreflightsBeforeChildScope(t *testing.T)
 				context.Background(), plan2.NameApproxPercentile,
 				[]*plan.Expr{value, percentile})
 			require.NoError(t, err)
-			if test.descending {
-				bound.GetF().AggConfig = []byte{1}
-			}
+			percentileConfigOf(bound.GetF()).Descending = test.descending
 
 			child := &plan.Node{
 				NodeType:    plan.Node_VALUE_SCAN,
@@ -2928,7 +2930,7 @@ func TestCompileShuffleGroupKeepsOrderedSingleOwnerSingleStage(t *testing.T) {
 			Func: &plan.ObjectRef{
 				ObjName: plan2.NameGroupConcat,
 			},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}}
 	scope := newShuffleGroupInputScope(t, 1)
@@ -2981,7 +2983,7 @@ func TestCompileShuffleGroupSupportsOrderedGroupConcat(t *testing.T) {
 				ObjName: plan2.NameGroupConcat,
 				Obj:     aggexec.AggIdOfGroupConcat,
 			},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}}
 	scope := newShuffleGroupInputScope(t, 1)

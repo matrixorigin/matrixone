@@ -230,8 +230,7 @@ func (builder *QueryBuilder) extractExactAffineSum(
 	}
 	fn := aggregate.GetF()
 	if fn == nil || fn.Func == nil || fn.Func.ObjName != "sum" ||
-		len(fn.Args) != 1 || fn.AggConfigType != planpb.AggregateConfigType_AGG_CONFIG_NONE ||
-		len(fn.AggConfig) != 0 || uint64(fn.Func.Obj)&function.Distinct != 0 ||
+		len(fn.Args) != 1 || fn.AggConfig != nil || uint64(fn.Func.Obj)&function.Distinct != 0 ||
 		!canonicalBoundFunction(builder.GetContext(), aggregate, "sum") {
 		return nil, 0, false
 	}

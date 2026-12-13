@@ -1806,6 +1806,10 @@ func VisitExprTree(expr *Expr, visitor func(*Expr) error) error {
 			}
 		}
 		if fn := current.GetF(); fn != nil {
+			cfg := fn.AggConfig.ConfigExprs()
+			for i := len(cfg) - 1; i >= 0; i-- {
+				pending = append(pending, *cfg[i])
+			}
 			for i := len(fn.Args) - 1; i >= 0; i-- {
 				pending = append(pending, fn.Args[i])
 			}

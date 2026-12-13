@@ -2410,12 +2410,11 @@ func (builder *QueryBuilder) aggregateSpineOriginalEmpty(subID int32, ctx *BindC
 					if i != len(path)-1 && result.mayBePresent {
 						id, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
 						var presentValue *plan.Expr
-						if id == function.STARCOUNT && fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_NONE &&
-							len(fn.AggConfig) == 0 && len(fn.Args) <= 1 &&
+						if id == function.STARCOUNT && fn.AggConfig == nil && len(fn.Args) <= 1 &&
 							(len(fn.Args) == 0 || fn.Args[0].GetLit() != nil && !fn.Args[0].GetLit().Isnull) {
 							presentValue = makePlan2Int64ConstExprWithType(1)
 							presentValue.Typ = agg.Typ
-						} else if len(fn.Args) == 1 && fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_NONE && len(fn.AggConfig) == 0 {
+						} else if len(fn.Args) == 1 && fn.AggConfig == nil {
 							arg, ok := builder.foldAggregateSpineEmptyExpr(fn.Args[0], tag, result.values, &result.newProofUsed)
 							if !ok {
 								return nil

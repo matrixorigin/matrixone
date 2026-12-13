@@ -48,7 +48,7 @@ func TestConstructEwmConfig(t *testing.T) {
 	defer proc.Free()
 
 	// the row-decay forms
-	args, config, err := constructEwmConfig(&plan.Function{
+	args, config, err := constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{
 			ewmValueArg(), plan2.MakePlan2Float64ConstExprWithType(0.5),
@@ -65,7 +65,7 @@ func TestConstructEwmConfig(t *testing.T) {
 	require.Equal(t, int64(0), cfg.MinPeriods)
 
 	// the full policy stack and the adjust=false shape
-	args, config, err = constructEwmConfig(&plan.Function{
+	args, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmStd},
 		Args: []*plan.Expr{
 			ewmValueArg(), plan2.MakePlan2Float64ConstExprWithType(0.5),
@@ -81,7 +81,7 @@ func TestConstructEwmConfig(t *testing.T) {
 	require.Equal(t, int64(3), cfg.MinPeriods)
 
 	// the event-time half-life form (h consumed, arguments trimmed)
-	args, config, err = constructEwmConfig(&plan.Function{
+	args, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmCorr},
 		Args: []*plan.Expr{
 			ewmValueArg(), ewmValueArg(),
@@ -101,7 +101,7 @@ func TestConstructEwmConfig(t *testing.T) {
 	// the event-time tag form with the full policy suffix (the round-5
 	// black-box challenge's five-argument shape): the explicit
 	// adjust/ignoreNA positions shift behind the tag-h pair
-	args, config, err = constructEwmConfig(&plan.Function{
+	args, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{
 			ewmValueArg(),
@@ -120,7 +120,7 @@ func TestConstructEwmConfig(t *testing.T) {
 	require.False(t, cfg.IgnoreNA)
 	require.Equal(t, int64(0), cfg.MinPeriods)
 
-	args, config, err = constructEwmConfig(&plan.Function{
+	args, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{
 			ewmValueArg(),
@@ -138,7 +138,7 @@ func TestConstructEwmConfig(t *testing.T) {
 	require.False(t, cfg.Adjust)
 	require.True(t, cfg.IgnoreNA)
 
-	args, config, err = constructEwmConfig(&plan.Function{
+	args, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmVar},
 		Args: []*plan.Expr{
 			ewmValueArg(),
@@ -160,7 +160,7 @@ func TestConstructEwmConfig(t *testing.T) {
 
 	// a prepared marker may resolve through the text form of a numeric
 	// decay and h; the binder keeps quoted literals away from this path
-	args, config, err = constructEwmConfig(&plan.Function{
+	args, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{
 			ewmValueArg(), plan2.MakePlan2StringConstExprWithType("0.25"),
@@ -174,7 +174,7 @@ func TestConstructEwmConfig(t *testing.T) {
 	require.Equal(t, 0.25, cfg.Alpha)
 	require.Equal(t, int64(0), cfg.MinPeriods)
 
-	args, config, err = constructEwmConfig(&plan.Function{
+	args, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmVar},
 		Args: []*plan.Expr{
 			ewmValueArg(),
@@ -258,7 +258,7 @@ func TestConstructEwmConfig(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := constructEwmConfig(tc.fn, proc)
+			_, _, err := constructTestEwmConfig(tc.fn, proc)
 			require.Error(t, err)
 			require.True(t, strings.Contains(err.Error(), tc.want),
 				"error %q missing %q", err.Error(), tc.want)
@@ -314,7 +314,7 @@ func TestEwmConstantCaseConfigEvaluation(t *testing.T) {
 	constCasePolicy := ewmConstFnTree(t, proc, "case",
 		[]*plan.Expr{boolLit(true), boolLit(false), boolLit(true)},
 		boolType, boolType, boolType)
-	_, config, err := constructEwmConfig(&plan.Function{
+	_, config, err := constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{ewmValueArg(), floatLit(0.5), constCasePolicy},
 	}, proc)
@@ -344,7 +344,7 @@ func TestEwmConstantCaseConfigEvaluation(t *testing.T) {
 	constIfnullPolicy := ewmConstFnTree(t, proc, "case",
 		[]*plan.Expr{isnullNode, boolLit(false), nullBoolLit},
 		boolType, boolType, boolType)
-	_, config, err = constructEwmConfig(&plan.Function{
+	_, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{ewmValueArg(), floatLit(0.5), constIfnullPolicy},
 	}, proc)
@@ -358,7 +358,7 @@ func TestEwmConstantCaseConfigEvaluation(t *testing.T) {
 	constCaseDecay := ewmConstFnTree(t, proc, "case",
 		[]*plan.Expr{boolLit(true), floatLit(0.5), floatLit(0.25)},
 		boolType, floatType, floatType)
-	_, config, err = constructEwmConfig(&plan.Function{
+	_, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmVar},
 		Args: []*plan.Expr{ewmValueArg(), constCaseDecay},
 	}, proc)
@@ -379,7 +379,7 @@ func TestEwmConstantCaseConfigEvaluation(t *testing.T) {
 	varcharCaseDecay := ewmConstFnTree(t, proc, "case",
 		[]*plan.Expr{boolLit(true), stringLit("0.5"), stringLit("0.25")},
 		boolType, varcharType, varcharType)
-	_, config, err = constructEwmConfig(&plan.Function{
+	_, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{ewmValueArg(), varcharCaseDecay, boolLit(false)},
 	}, proc)
@@ -400,7 +400,7 @@ func TestEwmConstantCaseConfigEvaluation(t *testing.T) {
 			plan2.MakePlan2StringConstExprWithType("halflife"),
 			plan2.MakePlan2StringConstExprWithType("x")},
 		boolType, varcharType, varcharType)
-	_, config, err = constructEwmConfig(&plan.Function{
+	_, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmCov},
 		Args: []*plan.Expr{ewmValueArg(), ewmValueArg(), constCaseTag, floatLit(3600)},
 	}, proc)
@@ -445,7 +445,7 @@ func TestEwmDeferredTagFencesBooleanHalfLife(t *testing.T) {
 
 	// TRUE behind the resolved tag is the half-life slot: rejected with
 	// the pinned section-7 message, never silently read as HalfLife=1
-	_, _, err := constructEwmConfig(&plan.Function{
+	_, _, err := constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{ewmValueArg(), condTag, ewmTrue},
 	}, proc)
@@ -458,7 +458,7 @@ func TestEwmDeferredTagFencesBooleanHalfLife(t *testing.T) {
 	condBoolHalfLife := ewmConstFnTree(t, proc, "case",
 		[]*plan.Expr{boolLit(true), boolLit(true), boolLit(false)},
 		boolType, boolType, boolType)
-	_, _, err = constructEwmConfig(&plan.Function{
+	_, _, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmCov},
 		Args: []*plan.Expr{ewmValueArg(), ewmValueArg(), condTag, condBoolHalfLife, ewmTrue},
 	}, proc)
@@ -468,7 +468,7 @@ func TestEwmDeferredTagFencesBooleanHalfLife(t *testing.T) {
 
 	// recovery: the identical statement shape with a numeric half-life
 	// constructs the event-time configuration cleanly
-	_, config, err := constructEwmConfig(&plan.Function{
+	_, config, err := constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmCov},
 		Args: []*plan.Expr{ewmValueArg(), ewmValueArg(), condTag, floatLit(3600), ewmTrue},
 	}, proc)
@@ -484,7 +484,7 @@ func TestEwmDeferredTagFencesBooleanHalfLife(t *testing.T) {
 	numericCondDecay := ewmConstFnTree(t, proc, "case",
 		[]*plan.Expr{boolLit(true), floatLit(0.5), floatLit(0.25)},
 		boolType, floatType, floatType)
-	_, config, err = constructEwmConfig(&plan.Function{
+	_, config, err = constructTestEwmConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 		Args: []*plan.Expr{ewmValueArg(), numericCondDecay, ewmTrue},
 	}, proc)
@@ -570,7 +570,7 @@ func TestValidateEwmWindowConfigsAfterModeResolution(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateAggregateConfigs(tc.node, proc)
+			err := validateTestAggregateConfigs(tc.node, proc)
 			if tc.want == "" {
 				require.NoError(t, err)
 				return
@@ -602,7 +602,7 @@ func TestConstructEwmConfigNonFinitePolicy(t *testing.T) {
 		"-Inf": math.Inf(-1),
 	} {
 		// the row-decay adjust position
-		_, _, err := constructEwmConfig(&plan.Function{
+		_, _, err := constructTestEwmConfig(&plan.Function{
 			Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 			Args: []*plan.Expr{ewmValueArg(),
 				plan2.MakePlan2Float64ConstExprWithType(0.5),
@@ -613,7 +613,7 @@ func TestConstructEwmConfigNonFinitePolicy(t *testing.T) {
 			"ewm statistics require constant adjust and ignoreNA booleans", name)
 
 		// the row-decay ignoreNA position
-		_, _, err = constructEwmConfig(&plan.Function{
+		_, _, err = constructTestEwmConfig(&plan.Function{
 			Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 			Args: []*plan.Expr{ewmValueArg(),
 				plan2.MakePlan2Float64ConstExprWithType(0.5), ewmTrue,
@@ -625,7 +625,7 @@ func TestConstructEwmConfigNonFinitePolicy(t *testing.T) {
 
 		// the tag-form cov family: the policy suffix shifts behind the
 		// tag-h pair; both positions reject there too
-		_, _, err = constructEwmConfig(&plan.Function{
+		_, _, err = constructTestEwmConfig(&plan.Function{
 			Func: &plan.ObjectRef{ObjName: plan2.NameEwmCov},
 			Args: []*plan.Expr{ewmValueArg(), ewmValueArg(),
 				plan2.MakePlan2StringConstExprWithType("halflife"),
@@ -636,7 +636,7 @@ func TestConstructEwmConfigNonFinitePolicy(t *testing.T) {
 		require.Contains(t, err.Error(),
 			"ewm statistics require constant adjust and ignoreNA booleans", name)
 
-		_, _, err = constructEwmConfig(&plan.Function{
+		_, _, err = constructTestEwmConfig(&plan.Function{
 			Func: &plan.ObjectRef{ObjName: plan2.NameEwmCorr},
 			Args: []*plan.Expr{ewmValueArg(), ewmValueArg(),
 				plan2.MakePlan2StringConstExprWithType("halflife"),
@@ -662,7 +662,7 @@ func TestConstructEwmConfigNonFinitePolicy(t *testing.T) {
 		"nonzero finite": {plan2.MakePlan2Float64ConstExprWithType(2),
 			plan2.MakePlan2Float64ConstExprWithType(0.5), true, true},
 	} {
-		_, config, err := constructEwmConfig(&plan.Function{
+		_, config, err := constructTestEwmConfig(&plan.Function{
 			Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
 			Args: []*plan.Expr{ewmValueArg(),
 				plan2.MakePlan2Float64ConstExprWithType(0.5), tc.adj, tc.ina},
@@ -803,7 +803,7 @@ func TestConstructEwmConfigMinPeriodsIntegrality(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := constructEwmConfig(ewmMeanCallWithMinPeriods(tc.mp), proc)
+			_, _, err := constructTestEwmConfig(ewmMeanCallWithMinPeriods(tc.mp), proc)
 			require.Error(t, err, "minPeriods must be rejected in its original domain")
 			require.True(t, strings.Contains(err.Error(),
 				"ewm statistics require minPeriods to be a constant integer >= 0"),
@@ -813,7 +813,7 @@ func TestConstructEwmConfigMinPeriodsIntegrality(t *testing.T) {
 
 	// integral decimal controls resolve at their exact whole-number
 	// thresholds — the §4 integer the declared spelling carries
-	args, config, err := constructEwmConfig(
+	args, config, err := constructTestEwmConfig(
 		ewmMeanCallWithMinPeriods(ewmMinPeriodsDecimal64ConstExpr(t, 20, 18, 1)), proc)
 	require.NoError(t, err)
 	require.Equal(t, 1, len(args))
@@ -821,7 +821,7 @@ func TestConstructEwmConfigMinPeriodsIntegrality(t *testing.T) {
 	require.NoError(t, derr)
 	require.Equal(t, int64(2), int64(cfg.MinPeriods))
 
-	args, config, err = constructEwmConfig(
+	args, config, err = constructTestEwmConfig(
 		ewmMeanCallWithMinPeriods(
 			ewmMinPeriodsDecimal128ConstExpr(t, big.NewInt(1000), 38, 2)), proc)
 	require.NoError(t, err)
@@ -832,7 +832,7 @@ func TestConstructEwmConfigMinPeriodsIntegrality(t *testing.T) {
 
 	// the 256-bit carrier keeps the same rule: an integral spelling is
 	// its exact whole-number threshold
-	args, config, err = constructEwmConfig(
+	args, config, err = constructTestEwmConfig(
 		ewmMeanCallWithMinPeriods(
 			ewmMinPeriodsDecimal256CastConstExpr(t, proc, "2.0", 64, 1)), proc)
 	require.NoError(t, err)
@@ -856,7 +856,7 @@ func TestConstructEwmConfigMinPeriodsUpperBound(t *testing.T) {
 	defer proc.Free()
 
 	decode := func(mp *plan.Expr) aggexec.EwmConfig {
-		args, config, err := constructEwmConfig(ewmMeanCallWithMinPeriods(mp), proc)
+		args, config, err := constructTestEwmConfig(ewmMeanCallWithMinPeriods(mp), proc)
 		require.NoError(t, err)
 		require.Equal(t, 1, len(args))
 		cfg, derr := aggexec.DecodeEwmConfig(config)

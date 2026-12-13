@@ -298,8 +298,7 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 func (builder *QueryBuilder) canPreaggregateMeasure(measure *plan.Expr, factTags map[int32]bool) bool {
 	fn := measure.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Args[0] == nil ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.AggConfig) != 0 ||
-		fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE {
+		uint64(fn.Func.Obj)&function.Distinct != 0 || fn.AggConfig != nil {
 		return false
 	}
 	arg := fn.Args[0]
