@@ -35,26 +35,39 @@ func checkLocalFileAbsent(dst, name string) error {
 	}
 }
 
-// publishLocalFile installs a complete, closed staging file. The caller removes
-// the staging name. A directory sync error occurs after publication.
-func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
+// publish takes ownership of staged on entry. The result reports
+// publication separately from errors syncing the parent directory.
+func (s *localStage) publish(dst, name string) (bool, error) {
+	staged := s.file.Name()
+	s.file = nil
 	dir, err := openLocalDir(filepath.Dir(dst))
 	if err != nil {
+		_ = os.Remove(staged)
 		return false, err
 	}
 	defer dir.Close()
-	if replace {
+	if s.guard == nil {
 		err = os.Rename(staged, dst)
-	} else {
-		err = os.Link(staged, dst)
-		if os.IsExist(err) {
-			return false, moerr.NewFileAlreadyExistsNoCtx(name)
+		if err != nil {
+			_ = os.Remove(staged)
 		}
+	} else {
+		err = publishExclusiveWith(s.guard, dst, name, renameNoReplace, os.Remove)
 	}
 	if err != nil {
 		return false, err
 	}
 	return true, dir.Sync()
+}
+
+func (s *localStage) discard() {
+	if s.file != nil {
+		_ = s.file.Close()
+		_ = os.Remove(s.file.Name())
+	}
+	if s.guard != nil {
+		_ = s.guard.Close()
+	}
 }
 
 // openLocalDir creates missing ancestors durably. The caller owns the handle,
