@@ -1149,7 +1149,7 @@ func TestJsonArrayAggPreAllocateAndSize(t *testing.T) {
 	}
 	exec := newJsonArrayAggExec(mg, info)
 	require.NoError(t, exec.PreAllocateGroups(2))
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	require.NotNil(t, exec.GetOptResult())
 	require.GreaterOrEqual(t, exec.Size(), int64(0))
 	exec.Free()
@@ -1166,7 +1166,7 @@ func TestJsonObjectAggBulkFillAndSize(t *testing.T) {
 	}
 	exec := newJsonObjectAggExec(mg, info)
 	require.NoError(t, exec.GroupGrow(1))
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	require.NotNil(t, exec.GetOptResult())
 
 	keys := buildVarlenVec(t, mg, types.T_varchar.ToType(), []string{"k1", "k2"})

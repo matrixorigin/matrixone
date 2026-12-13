@@ -106,8 +106,7 @@ func TestRefreshGroupConcatMaxLenForPreparedCompileReuse(t *testing.T) {
 			aggexec.AggIdOfGroupConcat,
 			false,
 			nil,
-			aggexec.EncodeGroupConcatOrderedConfig(orderConfig, 1024),
-			plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER)
+			aggexec.EncodeGroupConcatOrderedConfig(orderConfig, 1024))
 	}
 	groupArg := group.NewArgument()
 	groupArg.Aggs = []aggexec.AggFuncExecExpression{

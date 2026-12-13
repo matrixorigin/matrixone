@@ -858,8 +858,6 @@ func (exec *approxCountExec) BatchMerge(next AggFuncExec, offset int, groups []u
 	return mergeHLLStates(&exec.hllStateExec, &other.hllStateExec, offset, groups)
 }
 
-func (exec *hllStateExec) SetExtraInformation(any, int) error { return nil }
-
 func (exec *approxCountExec) Flush() (_ []*vector.Vector, retErr error) {
 	vecs := make([]*vector.Vector, len(exec.state))
 	defer freeAggregateResultsOnError(exec.mp, vecs, &retErr)

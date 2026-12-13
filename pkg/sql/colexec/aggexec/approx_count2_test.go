@@ -710,7 +710,7 @@ func TestApproxCountExecFillMergeFlush(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(rightValues, []int64{3, 4}, nil, mp))
 	require.NoError(t, right.BatchFill(0, []uint64{1, 2}, []*vector.Vector{rightValues}))
 
-	require.NoError(t, left.SetExtraInformation(nil, 0))
+	require.NoError(t, left.Configure(nil))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2}))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.Greater(t, left.Size(), int64(0))
@@ -979,7 +979,7 @@ func TestHllAddExecFillMergeFlush(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(rightValues, []int64{3, 4}, nil, mp))
 	require.NoError(t, right.BatchFill(0, []uint64{1, 2}, []*vector.Vector{rightValues}))
 
-	require.NoError(t, left.SetExtraInformation(nil, 0))
+	require.NoError(t, left.Configure(nil))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2}))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.Greater(t, left.Size(), int64(0))

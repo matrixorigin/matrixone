@@ -158,18 +158,17 @@ func sumDecimal64FastDef(isSum bool, param types.Type) *AggregateDef {
 // is a DECIMAL128 sum and a count.
 func sumCountFinal(ae *aggExec, isSum bool, chunk int, out *vector.Vector) error {
 	st := &ae.state[chunk]
+	n := int(st.length)
+	cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])[:n]
+	if !isSum {
+		return finishAvg(ae.argTypes[0], st.vecs[0], cnts, &avgTarget{out: out})
+	}
 	sums := vector.MustFixedColNoTypeCheck[types.Decimal128](st.vecs[0])
-	cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
-	scale, resultType := ae.argTypes[0].Scale, ae.retType
-	return appendFinal(out, int(st.length), func(j int) (types.Decimal128, bool, error) {
+	return appendFinal(out, n, func(j int) (types.Decimal128, bool, error) {
 		if cnts[j] == 0 {
 			return types.Decimal128{}, false, nil
 		}
-		if isSum {
-			return sums[j], true, nil
-		}
-		avg, err := decAvg[types.Decimal128](sums[j], cnts[j], scale, resultType)
-		return avg, true, err
+		return sums[j], true, nil
 	})
 }
 

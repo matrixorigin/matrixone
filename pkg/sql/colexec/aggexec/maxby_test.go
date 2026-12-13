@@ -603,7 +603,7 @@ func TestMaxByFillAndMergeSkipBranches(t *testing.T) {
 	require.NoError(t, exec.BatchFill(0, []uint64{GroupNotMatched}, inputs))
 	require.NoError(t, exec.Fill(0, 0, inputs))
 	require.NoError(t, exec.BatchMerge(other, 0, []uint64{GroupNotMatched}))
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	require.ErrorContains(t, exec.Fill(0, 0, nil), "three input vectors")
 	require.ErrorContains(t, exec.BatchFill(0, nil, nil), "three input vectors")
 	require.Panics(t, func() { makeMaxByExec(mp, 7011, false, nil) })
