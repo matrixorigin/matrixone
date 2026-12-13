@@ -16,8 +16,11 @@ package process
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -41,6 +44,8 @@ func TestBuildPipelineContext(t *testing.T) {
 		},
 	}
 
+	require.Equal(t, parentCtx, proc.QueryContext())
+
 	// Build pipeline context
 	pipelineCtx := proc.BuildPipelineContext(parentCtx)
 
@@ -59,6 +64,49 @@ func TestBuildPipelineContext(t *testing.T) {
 	// Cancel the context and check if it is canceled
 	proc.Cancel(nil)
 	assert.Error(t, proc.Ctx.Err())
+	err, localStop := ResolvePipelineError(proc.Ctx.Err(), proc.Ctx, proc.QueryContext())
+	require.True(t, localStop)
+	require.NoError(t, err)
+}
+
+func TestResolvePipelineError(t *testing.T) {
+	query, cancelQuery := context.WithCancelCause(t.Context())
+	defer cancelQuery(nil)
+	pipeline, stop := context.WithCancelCause(query)
+	defer stop(nil)
+	input := fmt.Errorf("read: %w", context.Canceled)
+	resolve := func(err, want error, attributed bool) {
+		t.Helper()
+		got, ok := ResolvePipelineError(err, pipeline, query)
+		require.Equal(t, attributed, ok)
+		require.Equal(t, want, got)
+	}
+
+	// Before the pipeline stops a child can be canceled independently.
+	resolve(input, input, false)
+	sibling := moerr.NewBackendClosedNoCtx()
+	stop(sibling)
+	resolve(errors.Join(input, moerr.NewQueryInterrupted(query)), sibling, true)
+	mixed := errors.Join(input, moerr.NewInvalidInputNoCtx("bad input"))
+	resolve(mixed, mixed, false)
+	independent := errors.Join(input, context.DeadlineExceeded)
+	resolve(independent, independent, false)
+
+	caller := moerr.NewQueryInterrupted(query)
+	cancelQuery(caller)
+	resolve(input, caller, true)
+	resolve(mixed, mixed, false)
+	resolve(independent, independent, false)
+
+	// A query deadline wins over cancellation, but never a real child error.
+	deadline, release := context.WithTimeoutCause(t.Context(), 0, moerr.CauseInternalExecutorExec)
+	defer release()
+	got, ok := ResolvePipelineError(input, pipeline, deadline)
+	require.True(t, ok)
+	require.ErrorIs(t, got, context.DeadlineExceeded)
+	got, ok = ResolvePipelineError(mixed, pipeline, deadline)
+	require.False(t, ok)
+	require.Same(t, mixed, got)
 }
 
 func TestNewBatchFromSrcWithUntypedNull(t *testing.T) {

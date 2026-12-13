@@ -34,13 +34,19 @@ func (window *Window) streamingRowNumber() bool {
 	}
 	for _, e := range window.WinSpecList {
 		s := e.GetW()
-		if s == nil || s.Name != "row_number" || s.WindowFunc.GetF() == nil || s.WindowFunc.GetF().Func.ObjName != "row_number" || len(s.WindowFunc.GetF().Args) != 0 || len(s.PartitionBy) != 0 || len(s.OrderBy) != 0 {
+		if s == nil || s.Name != "row_number" || len(s.PartitionBy) != 0 || len(s.OrderBy) != 0 {
+			return false
+		}
+		f := s.WindowFunc.GetF()
+		if f == nil || f.GetFunc().GetObjName() != "row_number" || len(f.Args) != 0 {
 			return false
 		}
 	}
 	return true
 }
+
 func (window *Window) ActivatesAllocationAccountLifecycle() bool { return window.streamingRowNumber() }
+
 func (window *Window) SetAllocationAccount(a *mpool.AllocationAccount) error {
 	if a == nil || a.Handle() == 0 {
 		return mpool.ErrAllocationAccountInvalid
@@ -48,7 +54,7 @@ func (window *Window) SetAllocationAccount(a *mpool.AllocationAccount) error {
 	if window.ordinalAccount != nil && window.ordinalAccount != a {
 		return mpool.ErrAllocationAccountMismatch
 	}
-	if window.ctr.ordinal != nil {
+	if window.ctr.ordinalOutput != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	s, e := vector.NewAllocationAccountSelection(a, mpool.AllocationOwnerMin, 1, 2, 3, 4)
@@ -59,6 +65,7 @@ func (window *Window) SetAllocationAccount(a *mpool.AllocationAccount) error {
 	window.ordinalAllocation = s
 	return nil
 }
+
 func (window *Window) ClearAllocationAccount(a *mpool.AllocationAccount) error {
 	if window.ordinalAccount == nil {
 		return nil
@@ -66,30 +73,48 @@ func (window *Window) ClearAllocationAccount(a *mpool.AllocationAccount) error {
 	if window.ordinalAccount != a {
 		return mpool.ErrAllocationAccountMismatch
 	}
-	if window.ctr.ordinal != nil {
+	if window.ctr.ordinalOutput != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	window.ordinalAccount = nil
 	window.ordinalAllocation = nil
 	return nil
 }
+
 func (ctr *container) clearRowNumber(proc *process.Process) {
-	if ctr.ordinalOutput != nil {
-		clear(ctr.ordinalOutput.Vecs)
+	if out := ctr.ordinalOutput; out != nil {
+		clear(out.Vecs[:ctr.ordinalStart])
+		out.Clean(proc.Mp())
 		ctr.ordinalOutput = nil
 	}
-	if ctr.ordinal != nil {
-		ctr.ordinal.Free(proc.Mp())
-		ctr.ordinal = nil
-	}
-	for _, v := range ctr.ordinalExtras {
-		if v != nil {
-			v.Free(proc.Mp())
-		}
-	}
-	ctr.ordinalExtras = nil
 	ctr.ordinalCount = 0
 }
+
+// The previous batch is dead. If its buffer is too small, growing it
+// would copy obsolete values and charge both buffers to the same account.
+func (window *Window) reserveOrdinal(v *vector.Vector, n int, mp *mpool.MPool) (*vector.Vector, error) {
+	if v != nil && v.Capacity() >= n {
+		v.CleanOnlyData()
+		return v, nil
+	}
+	v.Free(mp)
+	typ := types.T_int64.ToType()
+	if window.ordinalAllocation == nil {
+		v = vector.NewVec(typ)
+	} else {
+		var err error
+		v, err = vector.NewOffHeapVecWithTypeAndAllocation(typ, window.ordinalAllocation)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := v.PreExtend(n, mp); err != nil {
+		v.Free(mp)
+		return nil, err
+	}
+	return v, nil
+}
+
 func (window *Window) callRowNumber(proc *process.Process) (vm.CallResult, error) {
 	c := &window.ctr
 	if err, canceled := vm.CancelCheck(proc); canceled {
@@ -97,15 +122,7 @@ func (window *Window) callRowNumber(proc *process.Process) (vm.CallResult, error
 	}
 	// The wrapper does not own the child columns. Detach before advancing it.
 	if c.ordinalOutput != nil {
-		clear(c.ordinalOutput.Vecs)
-	}
-	if c.ordinal != nil {
-		c.ordinal.CleanOnlyData()
-	}
-	for _, v := range c.ordinalExtras {
-		if v != nil {
-			v.CleanOnlyData()
-		}
+		clear(c.ordinalOutput.Vecs[:c.ordinalStart])
 	}
 	result, err := vm.ChildrenCall(window.GetChildren(0), proc, window.OpAnalyzer)
 	if err != nil || result.Batch == nil || result.Batch.IsEmpty() || result.Batch.Last() {
@@ -116,48 +133,35 @@ func (window *Window) callRowNumber(proc *process.Process) (vm.CallResult, error
 	if int64(n) > math.MaxInt64-c.ordinalCount {
 		return vm.CancelResult, moerr.NewInternalError(proc.Ctx, "ROW_NUMBER exceeds INT64")
 	}
-	if c.ordinal == nil {
-		if window.ordinalAllocation != nil {
-			c.ordinal, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), window.ordinalAllocation)
-		} else {
-			c.ordinal = vector.NewVec(types.T_int64.ToType())
+	if c.ordinalOutput == nil {
+		c.ordinalStart = len(input.Vecs)
+		c.ordinalOutput = batch.NewWithSize(c.ordinalStart + len(window.WinSpecList))
+	}
+	// All specifications produce the same non-null sequence. Each needs
+	// its own storage, but only the first needs to generate the values.
+	ordinals := c.ordinalOutput.Vecs[c.ordinalStart:]
+	for i := range ordinals {
+		if err, canceled := vm.CancelCheck(proc); canceled {
+			return vm.CancelResult, err
 		}
+		ordinals[i], err = window.reserveOrdinal(ordinals[i], n, proc.Mp())
 		if err != nil {
 			return vm.CancelResult, err
 		}
-	}
-	for i := range n {
-		if err := checkCanceled(proc, i); err != nil {
-			return vm.CancelResult, err
-		}
-		if err := vector.AppendFixed(c.ordinal, c.ordinalCount+int64(i)+1, false, proc.Mp()); err != nil {
-			return vm.CancelResult, err
-		}
-	}
-	if c.ordinalOutput == nil {
-		c.ordinalOutput = batch.NewWithSize(len(input.Vecs) + len(window.WinSpecList))
-	}
-	copy(c.ordinalOutput.Vecs, input.Vecs)
-	c.ordinalOutput.Vecs[len(input.Vecs)] = c.ordinal
-	for i := 1; i < len(window.WinSpecList); i++ {
-		if len(c.ordinalExtras) < i {
-			var v *vector.Vector
-			if window.ordinalAllocation != nil {
-				v, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), window.ordinalAllocation)
-			} else {
-				v = vector.NewVec(types.T_int64.ToType())
+		col := vector.MustFixedColAsSlice[int64](ordinals[i], n)
+		if i == 0 {
+			for j := range col {
+				if err := checkCanceled(proc, j); err != nil {
+					return vm.CancelResult, err
+				}
+				col[j] = c.ordinalCount + int64(j) + 1
 			}
-			if err != nil {
-				return vm.CancelResult, err
-			}
-			c.ordinalExtras = append(c.ordinalExtras, v)
+		} else {
+			copy(col, vector.MustFixedColNoTypeCheck[int64](ordinals[0]))
 		}
-		v := c.ordinalExtras[i-1]
-		if err := v.UnionBatch(c.ordinal, 0, n, nil, proc.Mp()); err != nil {
-			return vm.CancelResult, err
-		}
-		c.ordinalOutput.Vecs[len(input.Vecs)+i] = v
+		ordinals[i].SetLength(n)
 	}
+	copy(c.ordinalOutput.Vecs[:c.ordinalStart], input.Vecs)
 	c.ordinalOutput.SetRowCount(n)
 	c.ordinalCount += int64(n)
 	result.Batch = c.ordinalOutput

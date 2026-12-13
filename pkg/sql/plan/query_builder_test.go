@@ -387,6 +387,40 @@ func TestRemoveSimpleProjectionsPreservesNullExtendedLiterals(t *testing.T) {
 	}
 }
 
+func TestWindowPreservesNullExtensionDuringProjectionRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		join       plan.Node_JoinType
+		columnOnly bool
+		keep       bool
+	}{
+		{"single", plan.Node_SINGLE, false, true},
+		{"left", plan.Node_LEFT, false, true},
+		{"inner", plan.Node_INNER, false, false},
+		{"forwarded column", plan.Node_SINGLE, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _ := genBuilderAndCtx()
+			const scan, project, window, join int32 = 1, 2, 3, 4
+			value := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 10, 0)
+			if !tc.columnOnly {
+				var err error
+				value, err = BindFuncExprImplByPlanExpr(context.Background(), "isnull", []*plan.Expr{value})
+				require.NoError(t, err)
+			}
+			builder.qry.Nodes = []*plan.Node{
+				{NodeType: plan.Node_TABLE_SCAN},
+				{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{10}},
+				{NodeType: plan.Node_PROJECT, Children: []int32{scan}, BindingTags: []int32{20}, ProjectList: []*plan.Expr{value}},
+				{NodeType: plan.Node_WINDOW, Children: []int32{project}},
+				{NodeType: plan.Node_JOIN, JoinType: tc.join, Children: []int32{0, window}},
+			}
+			builder.removeSimpleProjections(join, plan.Node_PROJECT, false, map[[2]int32]int{{20, 0}: 1})
+			require.Equal(t, tc.keep, builder.qry.Nodes[window].Children[0] == project)
+		})
+	}
+}
+
 func TestBuildTable_AlterView(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

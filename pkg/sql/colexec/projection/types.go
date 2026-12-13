@@ -66,6 +66,7 @@ func (projection *Projection) Release() {
 
 type container struct {
 	buf           *batch.Batch
+	sequence      *colexec.SequenceProjection
 	projExecutors []colexec.ExpressionExecutor
 }
 
@@ -89,6 +90,8 @@ func (projection *Projection) Free(proc *process.Process, pipelineFailed bool, e
 		}
 	}
 	projection.ctr.projExecutors = nil
+	projection.ctr.sequence.Free(proc)
+	projection.ctr.sequence = nil
 }
 
 func (projection *Projection) ExecProjection(proc *process.Process, input *batch.Batch) (*batch.Batch, error) {

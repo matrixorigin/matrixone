@@ -202,7 +202,13 @@ func newProxyHandler(
 		if checker, ok := ru.(cacheReuseChecker); ok {
 			cacheOpts = append(cacheOpts, withCanReuseCN(checker.CanReuseCachedCN))
 		}
-		h.connCache = newConnCache(ctx, cfg.UUID, rt.Logger(), cacheOpts...)
+		cache := newConnCache(ctx, cfg.UUID, rt.Logger(), cacheOpts...)
+		if err := st.RunNamedTask("proxy connection cache maintenance", cache.runMaintenance); err != nil {
+			_ = cache.Close()
+			_ = qc.Close()
+			return nil, err
+		}
+		h.connCache = cache
 	} else if h.config.ConnCacheEnabled && h.config.Plugin != nil {
 		rt.Logger().Warn("proxy conn cache disabled because plugin routing is enabled")
 	}

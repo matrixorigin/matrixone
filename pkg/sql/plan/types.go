@@ -221,6 +221,7 @@ type CompilerContext interface {
 
 	GetProcess() *process.Process
 
+	// An empty path with no error identifies a verified legacy zero-row result.
 	GetQueryResultMeta(uuid string) ([]*ColDef, string, error)
 	SetBuildingAlterView(yesOrNo bool, dbName, viewName string)
 	// is building the alter view or not
@@ -287,6 +288,9 @@ type QueryBuilder struct {
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool
+	// Legacy UPDATE and DELETE bind their input as a SELECT until the
+	// write operators are attached. It is still a write for scan reuse.
+	legacyDMLSource bool
 	// A statement's string literals use the connection collation at bind time.
 	connectionCollation           uint8
 	connectionCollationResolved   bool
@@ -311,7 +315,7 @@ type QueryBuilder struct {
 	preserveInsertProjection         map[int32]struct{}
 	preserveScanProjection           map[int32]struct{}
 	positionalSinkScans              map[int32]struct{}
-	dmlRowFilters                    map[int32]struct{}
+	rowBoundFilters                  map[int32]struct{}
 	repeatedUpdateStats              map[int32]repeatedUpdateStatsHint
 	equalityRowBounds                map[*plan.Expr]float64
 
@@ -531,8 +535,16 @@ type BindContext struct {
 	isDistinct                   bool
 	normalizeGroupingSetDistinct bool
 	isCorrelated                 bool
+	unpagedQuantifiedSingleton   bool
+	existenceOnly                bool
+	witnessJoin                  bool
 	hasSingleRow                 bool
 	isGroupingSet                bool
+
+	// Record a pre-group reference on the subquery that requested it.
+	// Sibling subqueries, even in the same argument, can use other inputs.
+	bindingSubquery       *BindContext
+	aggregateInputRebound bool
 
 	//cteName denotes the alias of this BindContext.
 	//it may be from view name, cte name or subquery name
@@ -584,6 +596,7 @@ type BindContext struct {
 
 	aliasMap       map[string]*aliasItem
 	aliasFrequency map[string]int
+	outerAliasRefs int // uses of this SELECT's aliases by nested queries
 
 	bindings       []*Binding
 	bindingByTag   map[int32]*Binding //rel_pos

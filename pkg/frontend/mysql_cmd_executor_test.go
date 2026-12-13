@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -3234,6 +3235,41 @@ func TestCreatePrepareStmtRestoresCurrentExecCtx(t *testing.T) {
 	require.True(t, checked)
 }
 
+func TestCreatePrepareStmtChecksLegacyResultPrivileges(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	ses := newTestSession(t, gomock.NewController(t))
+	t.Cleanup(func() { ses.Close() })
+	ses.ruleCache = &roleRuleCache{first: map[string]string{
+		"db.t": "select * from db.t where id > 0",
+	}}
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, proc: testutil.NewProc(t), resper: ses.respr}
+	const id = "00000000-0000-0000-0000-000000000001"
+	const sql = "select * from result_scan('" + id + "') as r"
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	prepare := tree.NewPrepareString("legacy_result", sql)
+	defer prepare.Free()
+
+	// Supply the bound scan. The test exercises PREPARE's saved-result privilege
+	// check independently of metadata storage and ordinary outer-plan checks.
+	originalBuild := buildPlanWithAuthorization
+	t.Cleanup(func() { buildPlanWithAuthorization = originalBuild })
+	buildPlanWithAuthorization = func(context.Context, FeSession, plan.CompilerContext, tree.Statement) (*plan.Plan, error) {
+		query := &plan0.Plan{Plan: &plan0.Plan_Query{Query: &plan0.Query{Nodes: []*plan0.Node{{
+			NodeType:   plan0.Node_EXTERNAL_SCAN,
+			ExternScan: &plan0.ExternScan{Type: int32(plan0.ExternType_RESULT_SCAN)},
+			TableDef:   &plan0.TableDef{Name: id, TableType: "query_result", Createsql: `{"Filepath":""}`},
+		}}}}}
+		return &plan0.Plan{Plan: &plan0.Plan_Dcl{Dcl: &plan0.DataControl{Control: &plan0.DataControl_Prepare{
+			Prepare: &plan0.Prepare{Name: "legacy_result", Plan: query},
+		}}}}, nil
+	}
+	prepared, err := createPrepareStmt(execCtx, ses, sql, prepare, stmt)
+	require.Nil(t, prepared, "PREPARE must reject the saved result before returning its columns")
+	require.ErrorContains(t, err, "saved result cannot enforce the active role rule policy")
+}
+
 type preparedViewCompilerContext struct {
 	plan.CompilerContext
 }
@@ -4582,6 +4618,25 @@ func (*successfulSchedulingPreviewEngine) ResolveQueryCandidatePool(
 	}, nil
 }
 
+// Keep session setup outside the virtual clock. Only a blocked preview should
+// consume its deadline, not a pause while the test runner is descheduled.
+func previewTableScan(t *testing.T, ses *Session) schedule.Trace {
+	t.Helper()
+	var trace schedule.Trace
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		trace = previewQueryScheduling(
+			context.Background(),
+			ses,
+			&plan0.Query{Nodes: []*plan0.Node{{NodeType: plan0.Node_TABLE_SCAN}}},
+			false,
+		)
+		require.Less(t, time.Since(started), time.Second)
+	})
+	require.Len(t, trace.Attempts, 1)
+	return trace
+}
+
 type strictNoSelectorSchedulingPreviewEngine struct {
 	*disttae.Engine
 	candidates engine.QueryCandidates
@@ -4623,14 +4678,8 @@ func TestDirectSessionStrictPoolWithoutLabelSelectorFailsClosed(t *testing.T) {
 	require.Empty(t, ses.getCNLabels())
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), queryPoolStrict, int64(1)))
 
-	trace := previewQueryScheduling(
-		context.Background(),
-		ses,
-		&plan0.Query{Nodes: []*plan0.Node{{NodeType: plan0.Node_TABLE_SCAN}}},
-		false,
-	)
-
-	require.Len(t, trace.Attempts, 1)
+	trace := previewTableScan(t, ses)
+	require.Empty(t, trace.Attempts[0].Failures)
 	require.NotNil(t, trace.Attempts[0].Query)
 	require.Equal(t, schedule.ReasonNoCandidateCN, trace.Attempts[0].Query.Reason)
 	require.False(t, trace.Attempts[0].Query.Satisfied)
@@ -4837,16 +4886,9 @@ func TestSchedulingPreviewHasIndependentTimeout(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	ses.txnHandler.storage = &blockingSchedulingPreviewEngine{}
 
-	started := time.Now()
-	trace := previewQueryScheduling(
-		context.Background(),
-		ses,
-		&plan0.Query{Nodes: []*plan0.Node{{NodeType: plan0.Node_TABLE_SCAN}}},
-		false,
-	)
-
-	require.Less(t, time.Since(started), time.Second)
+	trace := previewTableScan(t, ses)
 	require.Equal(t, schedule.TraceModePreview, trace.Mode)
+	require.Len(t, trace.Attempts[0].Failures, 1)
 	require.Equal(t, "candidate-discovery", trace.Attempts[0].Failures[0].Category)
 }
 
@@ -4875,16 +4917,9 @@ func TestSchedulingPreviewTimeoutBoundsPoolResolution(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	ses.txnHandler.storage = &blockingPoolResolutionPreviewEngine{}
 
-	started := time.Now()
-	trace := previewQueryScheduling(
-		context.Background(),
-		ses,
-		&plan0.Query{Nodes: []*plan0.Node{{NodeType: plan0.Node_TABLE_SCAN}}},
-		false,
-	)
-
-	require.Less(t, time.Since(started), time.Second)
+	trace := previewTableScan(t, ses)
 	require.Equal(t, schedule.TraceModePreview, trace.Mode)
+	require.Len(t, trace.Attempts[0].Failures, 1)
 	require.Equal(t, "pool-resolution", trace.Attempts[0].Failures[0].Category)
 }
 

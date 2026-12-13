@@ -65,7 +65,7 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	require.NoError(t, cluster.Start())
 	c, err := cluster.GetCNService(0)
 	require.NoError(t, err)
-	dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true&readTimeout=25s&writeTimeout=25s", c.GetServiceConfig().CN.Frontend.Port)
+	baseDSN := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?writeTimeout=25s", c.GetServiceConfig().CN.Frontend.Port)
 	const sqlTimeout = 4 * time.Minute
 	ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
 	defer cancel()
@@ -74,7 +74,7 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	connect := func(t *testing.T) {
 		t.Helper()
 		var err error
-		db, err = sql.Open("mysql", dsn)
+		db, err = sql.Open("mysql", baseDSN+"&multiStatements=true&readTimeout=25s")
 		require.NoError(t, err)
 		loginCtx, cancelLogin := context.WithTimeout(ctx, 30*time.Second)
 		defer cancelLogin()
@@ -2223,7 +2223,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		var tableID uint64
 		require.NoError(t, conn.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='csv_set_false'").Scan(&tableID))
 		exec(t, "select mo_ctl('dn','flush','enum_validation_32824.csv_set_false')")
-		exec(t, "select mo_ctl('dn','checkpoint','')")
+		// A checkpoint flushes the whole TN and can outlast the shared
+		// connection's 25s read timeout. Use the existing SQL deadline for
+		// this command and keep the short timeout on the fixture session.
+		checkpointDB, err := sql.Open("mysql", baseDSN)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, checkpointDB.Close()) }()
+		_, err = checkpointDB.ExecContext(ctx, "select mo_ctl('dn','checkpoint','')")
+		require.NoError(t, err)
 		reader, err := checkpointtool.Open(ctx, filepath.Join(path, "s3"), checkpointtool.WithKind(objectio.OfflineKindS3))
 		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, reader.Close()) })

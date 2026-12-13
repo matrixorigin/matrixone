@@ -110,8 +110,11 @@ select p.seq,(select count(*) from outer_only_child c where c.value<p.seq or c.s
 0  ¦  0  𝄀
 1  ¦  1  𝄀
 2  ¦  2
-select (select count(*) from outer_only_child c where c.value=p.seq or c.value>1 limit 1) from outer_only_parent p;
-correlated pagination with expressions or input that cannot be safely decorrelated is not yet implemented
+select (select count(*) from outer_only_child c where c.value=p.seq or c.value>1 limit 1) from outer_only_parent p order by p.seq;
+➤ (select count(*) from outer_only_child as c where c.value = p.seq or c.value > 1 limit 1)[-5,64,0]  𝄀
+2  𝄀
+1  𝄀
+1
 create table aggregate_distinct(k int, value int);
 insert into aggregate_distinct values (1,3),(2,3),(3,null),(4,5);
 select p.seq,(select count(distinct c.value) from aggregate_distinct c where c.k>p.seq limit 1) as distinct_count from outer_only_parent p order by p.seq;
@@ -194,8 +197,11 @@ select p.seq,(select count(coalesce(c.value,null)) from aggregate_distinct c whe
 0  ¦  3  𝄀
 1  ¦  2  𝄀
 2  ¦  1
-select (select count(distinct coalesce(c.value,9)) from aggregate_distinct c where c.k>p.seq limit 1) from outer_only_parent p;
-non-equality scalar aggregate without safe NULL extension is not yet implemented
+select (select count(distinct coalesce(c.value,9)) from aggregate_distinct c where c.k>p.seq limit 1) from outer_only_parent p order by p.seq;
+➤ (select count(distinct coalesce(c.value, 9)) from aggregate_distinct as c where c.k > p.seq limit 1)[-5,64,0]  𝄀
+3  𝄀
+3  𝄀
+2
 select (select count(distinct c.value) from aggregate_distinct c where c.k=p.seq limit 1) from outer_only_parent p;
 correlated pagination with expressions or input that cannot be safely decorrelated is not yet implemented
 create table outer_range_overflow(k int, value bigint);
@@ -216,18 +222,24 @@ select (select count(distinct c.k,cast(coalesce(abs(c.value),9) as signed)) from
 select (select count(distinct c.k,cast(coalesce(abs(c.value),9) as signed)) from outer_range_overflow c where c.k>p.seq limit 1) from outer_only_parent p where p.seq=0;
 Data truncation: data out of range: data type int, '-9223372036854775808'
 select p.seq,(select count(*) from outer_only_child c where p.seq>0 limit 1 offset 1) from outer_only_parent p order by p.seq;
-non-equality scalar aggregate without safe NULL extension is not yet implemented
+correlated aggregate with non-redundant or unsafe pagination is not yet implemented
 select p.seq,(select count(*) from outer_only_child c where c.value<=p.seq limit 1 offset 1) from outer_only_parent p order by p.seq;
-non-equality scalar aggregate without safe NULL extension is not yet implemented
+correlated aggregate with non-redundant or unsafe pagination is not yet implemented
 select p.seq,(select count(*) from outer_only_child c where p.seq=1 limit 1 offset 1) as equal_offset from outer_only_parent p order by p.seq;
 ➤ seq[4,32,0]  ¦  equal_offset[-5,64,0]  𝄀
 0  ¦  null  𝄀
 1  ¦  null  𝄀
 2  ¦  null
 select (select count(coalesce(abs(c.value),9)) from outer_only_child c where p.seq>100 limit 1) from outer_only_parent p;
-non-equality scalar aggregate without safe NULL extension is not yet implemented
+➤ (select count(coalesce(abs(c.value), 9)) from outer_only_child as c where p.seq > 100 limit 1)[-5,64,0]  𝄀
+0  𝄀
+0  𝄀
+0
 select (select count(coalesce(c.value,9)) from outer_only_child c where p.seq>100 limit 1) from outer_only_parent p;
-non-equality scalar aggregate without safe NULL extension is not yet implemented
+➤ (select count(coalesce(c.value, 9)) from outer_only_child as c where p.seq > 100 limit 1)[-5,64,0]  𝄀
+0  𝄀
+0  𝄀
+0
 insert into outer_only_child values (3,-2147483648,'-2147483648');
 select p.seq,(select abs(c.value) from outer_only_child c where p.seq>0 order by c.seq desc limit 1) as abs_min_int,(select c.value+1 from outer_only_child c where p.seq>0 order by c.seq desc limit 1) as incremented from outer_only_parent p order by p.seq;
 ➤ seq[4,32,0]  ¦  abs_min_int[-5,64,0]  ¦  incremented[-5,64,0]  𝄀
@@ -242,7 +254,7 @@ select p.seq,(select c.value from outer_only_child c where p.seq>100 order by c.
 select (select abs(c.value) from outer_only_child c where p.seq>0 order by c.seq limit 2) from outer_only_parent p where p.seq=1;
 Subquery returns more than 1 row
 select (select min(abs(c.value)) from outer_only_child c where p.seq>0 limit 1 offset 1) from outer_only_parent p;
-non-equality scalar aggregate without safe NULL extension is not yet implemented
+correlated aggregate with non-redundant or unsafe pagination is not yet implemented
 select (select uuid() from child c where p.seq>100 order by c.seq limit 1) from outer_only_parent p;
 correlated pagination with expressions or input that cannot be safely decorrelated is not yet implemented
 select (select random_bytes(4) from outer_only_child c where p.seq>0 order by c.seq limit 1) from outer_only_parent p;
@@ -413,7 +425,8 @@ select p.seq, (select case when count(*)=0 then 99 else count(*) end from child 
 1  ¦  99  𝄀
 2  ¦  6
 select p.seq, (select count(*) from child c where c.parent_id=p.id or c.parent_id=p.seq limit 1) from parent p where p.seq=2;
-correlated pagination without a unique outer row or simple inner input is not yet implemented
+➤ seq[4,32,0]  ¦  (select count(*) from child as c where c.parent_id = p.id or c.parent_id = p.seq limit 1)[-5,64,0]  𝄀
+2  ¦  3
 select p.seq, (select count(*) from child c where c.event_idx<=p.ceiling limit 0) as empty_count, (select max(c.event_idx) from child c where c.event_idx<=p.ceiling limit 0) as empty_max from parent p order by p.seq;
 ➤ seq[4,32,0]  ¦  empty_count[-5,64,0]  ¦  empty_max[-5,64,0]  𝄀
 1  ¦  null  ¦  null  𝄀

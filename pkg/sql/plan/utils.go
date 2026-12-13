@@ -934,8 +934,10 @@ func rejectsNull(filter *plan.Expr, proc *process.Process) bool {
 		return true // in is always null rejecting
 	}
 
-	filter = replaceColRefWithNull(DeepCopyExpr(filter))
+	return filterFoldsToFalseOrNull(replaceColRefWithNull(DeepCopyExpr(filter)), proc)
+}
 
+func filterFoldsToFalseOrNull(filter *plan.Expr, proc *process.Process) bool {
 	filter, err := ConstantFold(batch.EmptyForConstFoldBatch, filter, proc, false, true)
 	if err != nil {
 		return false

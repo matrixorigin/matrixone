@@ -303,9 +303,7 @@ func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 			clearBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
 			setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
 		} else {
-			clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
-			setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
-			clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+			th.setAutocommitOffUnsafe()
 		}
 	}
 	return nil
@@ -870,15 +868,35 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 			clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
 			return err
 		}
-		clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
-		setBits(&th.optionBits, OPTION_AUTOCOMMIT)
-		setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+		th.setAutocommitOnUnsafe()
 	} else if old && !on { //on -> off
-		clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
-		clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
-		setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
+		th.setAutocommitOffUnsafe()
 	}
 	return nil
+}
+
+// initAutocommit applies the inherited mode to a fresh session, before it can
+// start a client transaction.
+func (th *TxnHandler) initAutocommit(on bool) {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if on {
+		th.setAutocommitOnUnsafe()
+	} else {
+		th.setAutocommitOffUnsafe()
+	}
+}
+
+func (th *TxnHandler) setAutocommitOnUnsafe() {
+	clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
+	setBits(&th.optionBits, OPTION_AUTOCOMMIT)
+	setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+}
+
+func (th *TxnHandler) setAutocommitOffUnsafe() {
+	clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
+	clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+	setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
 }
 
 // withDerivedAutocommit saves both masks before the derived query changes
@@ -886,9 +904,7 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 func (th *TxnHandler) withDerivedAutocommit() func() {
 	th.mu.Lock()
 	optionBits, serverStatus := th.optionBits, th.serverStatus
-	clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
-	setBits(&th.optionBits, OPTION_AUTOCOMMIT)
-	setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+	th.setAutocommitOnUnsafe()
 	th.mu.Unlock()
 	return func() {
 		th.mu.Lock()

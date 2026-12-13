@@ -47,25 +47,20 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 			require.NoError(t, err)
 			defer dbs[i].Close()
 		}
-		serial := 0
 		for _, representation := range []string{"inline", "unflushed_delete", "persisted_delete"} {
 			for _, surface := range []string{"table_clone", "table_branch", "database_clone", "database_branch"} {
 				for _, indexed := range []bool{false, true} {
-					for _, rollback := range []bool{false, true} {
-						for _, profile := range []struct {
-							seed       int64
-							forceSpill bool
-						}{{seed: 19}, {seed: 71, forceSpill: true}} {
-							name := fmt.Sprintf("%s/%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, surface, indexed, rollback, profile.seed, profile.forceSpill)
-							writerCN := serial % len(services)
-							serial++
-							t.Run(name, func(t *testing.T) {
-								testCloneCommitMutationScenario(t, services, dbs, writerCN, cloneMutationScenario{
-									representation: representation, surface: surface, indexed: indexed, rollback: rollback,
-									seed: profile.seed, forceSpill: profile.forceSpill,
-								})
+					for writerCN, profile := range []struct {
+						seed       int64
+						forceSpill bool
+					}{{seed: 19}, {seed: 71, forceSpill: true}} {
+						name := fmt.Sprintf("%s/%s/index=%t/seed=%d/spill=%t", representation, surface, indexed, profile.seed, profile.forceSpill)
+						t.Run(name, func(t *testing.T) {
+							testCloneCommitMutationScenario(t, services, dbs, writerCN, cloneMutationScenario{
+								representation: representation, surface: surface, indexed: indexed, rollbackThenCommit: true,
+								seed: profile.seed, forceSpill: profile.forceSpill,
 							})
-						}
+						})
 					}
 				}
 			}
@@ -76,7 +71,7 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 			t.Run("commit_failure/"+surface, func(t *testing.T) {
 				testCloneCommitMutationScenario(t, services, dbs, 0, cloneMutationScenario{
 					representation: "unflushed_delete", surface: surface,
-					indexed: true, rollback: true, seed: 19, failCommit: true,
+					indexed: true, seed: 19, failCommit: true,
 				})
 			})
 		}
@@ -88,7 +83,7 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 				t.Run(fmt.Sprintf("many_tables/%s/fail=%t", surface, failCommit), func(t *testing.T) {
 					testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
 						representation: "unflushed_delete", surface: surface, indexed: true,
-						rollback: failCommit, seed: 19, failCommit: failCommit,
+						seed: 19, failCommit: failCommit,
 						additionalTables: 20, forceCommitSpill: true,
 					})
 				})
@@ -97,43 +92,132 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 	})
 }
 
+const cloneMatrixSrcDB, cloneMatrixDstDB = "clone_commit_matrix_src", "clone_commit_matrix_dst"
+
 type cloneMutationScenario struct {
-	representation   string
-	surface          string
-	indexed          bool
-	rollback         bool
-	seed             int64
-	forceSpill       bool
-	failCommit       bool
-	additionalTables int
-	forceCommitSpill bool
+	representation     string
+	surface            string
+	indexed            bool
+	rollbackThenCommit bool
+	seed               int64
+	forceSpill         bool
+	failCommit         bool
+	additionalTables   int
+	forceCommitSpill   bool
 }
 
 func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service, dbs [2]*sql.DB, writerCN int, scenario cloneMutationScenario) {
 	t.Helper()
-	representation, surface := scenario.representation, scenario.surface
-	indexed, rollback, seed := scenario.indexed, scenario.rollback, scenario.seed
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	deadline := time.Now().Add(90 * time.Second)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
 	defer cancel()
 	writer, err := dbs[writerCN].Conn(ctx)
 	require.NoError(t, err)
 	defer writer.Close()
-	const srcDB, dstDB = "clone_commit_matrix_src", "clone_commit_matrix_dst"
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		for _, db := range []string{cloneMatrixDstDB, cloneMatrixSrcDB} {
+			_, err := dbs[writerCN].ExecContext(cleanup, "drop database if exists "+db)
+			assert.NoError(t, err)
+		}
+	}()
+	exec := cloneMutationExec(t, ctx, writer)
+	exec("set session transaction_isolation='READ-COMMITTED'")
+	exec("create database " + cloneMatrixSrcDB)
+	columns := "id int primary key, a int"
+	if scenario.indexed {
+		columns += ", key idx_a(a)"
+	}
+	src := cloneMatrixSrcDB + ".src"
+	exec("create table " + src + "(" + columns + ")")
+	initial := map[int]int{}
+	for first := 1; first <= 16; first += 8 {
+		values := make([]string, 0, 8)
+		for id := first; id < first+8; id++ {
+			initial[id] = id * 11
+			values = append(values, fmt.Sprintf("(%d,%d)", id, initial[id]))
+		}
+		exec("insert into " + src + " values " + strings.Join(values, ","))
+		if scenario.representation != "inline" {
+			exec("select mo_ctl('dn','flush','" + src + "')")
+		}
+	}
+	exec("delete from " + src + " where id in (2,10)")
+	delete(initial, 2)
+	delete(initial, 10)
+	exec("insert into " + src + " values (17,187),(18,198)")
+	initial[17], initial[18] = 187, 198
+	if scenario.representation == "persisted_delete" {
+		exec("select mo_ctl('dn','flush','" + src + "')")
+	}
+	exec("create table " + cloneMatrixSrcDB + ".peer clone " + src)
+	exec("create table " + cloneMatrixSrcDB + ".control(" + columns + ")")
+	exec("insert into " + cloneMatrixSrcDB + ".control select * from " + src)
+	extraNames := make([]string, scenario.additionalTables)
+	for i := range extraNames {
+		extraNames[i] = fmt.Sprintf("extra_%d", i)
+		exec("create table " + cloneMatrixSrcDB + "." + extraNames[i] + " clone " + src)
+	}
+	if !strings.HasPrefix(scenario.surface, "database_") {
+		exec("create database " + cloneMatrixDstDB)
+	}
+	// Charge setup to each scenario, but never charge a sibling transaction.
+	fixture := cloneMutationFixture{
+		txnBudget: time.Until(deadline),
+		services:  services, dbs: dbs, writerCN: writerCN, writer: writer,
+		scenario: scenario, initial: initial, extraNames: extraNames,
+	}
+	if !scenario.rollbackThenCommit {
+		fixture.run(t, scenario.failCommit)
+		return
+	}
+	// Run rollback first so the commit can reuse the verified source rows.
+	// A commit-only selection starts with the same freshly built fixture.
+	if t.Run("rollback=true", func(t *testing.T) { fixture.run(t, true) }) {
+		t.Run("rollback=false", func(t *testing.T) { fixture.run(t, false) })
+	}
+}
+
+type cloneMutationFixture struct {
+	txnBudget  time.Duration
+	services   [2]cnservice.Service
+	dbs        [2]*sql.DB
+	writerCN   int
+	writer     *sql.Conn
+	scenario   cloneMutationScenario
+	initial    map[int]int
+	extraNames []string
+}
+
+func cloneMutationExec(t *testing.T, ctx context.Context, writer *sql.Conn) func(string) {
+	return func(statement string) {
+		t.Helper()
+		_, err := writer.ExecContext(ctx, statement)
+		require.NoError(t, err, statement)
+	}
+}
+
+func (f cloneMutationFixture) run(t *testing.T, rollback bool) {
+	t.Helper()
+	scenario, writer := f.scenario, f.writer
+	initial, extraNames := f.initial, f.extraNames
+	surface, indexed, seed := scenario.surface, scenario.indexed, scenario.seed
+	src := cloneMatrixSrcDB + ".src"
+	isDatabase := strings.HasPrefix(surface, "database_")
+	copyTable := cloneMatrixDstDB + ".copy_t"
+	if isDatabase {
+		copyTable = cloneMatrixDstDB + ".src"
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), f.txnBudget)
+	defer cancel()
+	exec := cloneMutationExec(t, ctx, writer)
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 		defer stop()
 		_, err := writer.ExecContext(cleanup, "rollback")
 		assert.NoError(t, err)
-		for _, db := range []string{dstDB, srcDB} {
-			_, err = dbs[writerCN].ExecContext(cleanup, "drop database if exists "+db)
-			assert.NoError(t, err)
-		}
 	}()
-	exec := func(statement string) {
-		t.Helper()
-		_, err := writer.ExecContext(ctx, statement)
-		require.NoError(t, err, statement)
-	}
 	check := func(conn *sql.Conn, table string, model map[int]int) {
 		t.Helper()
 		queries := []string{"select id,a from " + table + " order by id"}
@@ -156,50 +240,7 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			}()
 		}
 	}
-	exec("set session transaction_isolation='READ-COMMITTED'")
-	exec("create database " + srcDB)
-	columns := "id int primary key, a int"
-	if indexed {
-		columns += ", key idx_a(a)"
-	}
-	src := srcDB + ".src"
-	exec("create table " + src + "(" + columns + ")")
-	initial := map[int]int{}
-	for first := 1; first <= 16; first += 8 {
-		values := make([]string, 0, 8)
-		for id := first; id < first+8; id++ {
-			initial[id] = id * 11
-			values = append(values, fmt.Sprintf("(%d,%d)", id, initial[id]))
-		}
-		exec("insert into " + src + " values " + strings.Join(values, ","))
-		if representation != "inline" {
-			exec("select mo_ctl('dn','flush','" + src + "')")
-		}
-	}
-	exec("delete from " + src + " where id in (2,10)")
-	delete(initial, 2)
-	delete(initial, 10)
-	exec("insert into " + src + " values (17,187),(18,198)")
-	initial[17], initial[18] = 187, 198
-	if representation == "persisted_delete" {
-		exec("select mo_ctl('dn','flush','" + src + "')")
-	}
-	exec("create table " + srcDB + ".peer clone " + src)
-	exec("create table " + srcDB + ".control(" + columns + ")")
-	exec("insert into " + srcDB + ".control select * from " + src)
-	extraNames := make([]string, scenario.additionalTables)
-	for i := range extraNames {
-		extraNames[i] = fmt.Sprintf("extra_%d", i)
-		exec("create table " + srcDB + "." + extraNames[i] + " clone " + src)
-	}
-	isDatabase := strings.HasPrefix(surface, "database_")
-	copyTable := dstDB + ".copy_t"
-	if isDatabase {
-		copyTable = dstDB + ".src"
-	} else {
-		exec("create database " + dstDB)
-	}
-	visibleAt := services[writerCN].GetTxnClient().GetLatestCommitTS()
+	visibleAt := f.services[f.writerCN].GetTxnClient().GetLatestCommitTS()
 	exec("begin")
 	switch surface {
 	case "table_clone":
@@ -207,14 +248,14 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 	case "table_branch":
 		exec("data branch create table " + copyTable + " from " + src)
 	case "database_clone":
-		exec("create database " + dstDB + " clone " + srcDB)
+		exec("create database " + cloneMatrixDstDB + " clone " + cloneMatrixSrcDB)
 	case "database_branch":
-		exec("data branch create database " + dstDB + " from " + srcDB)
+		exec("data branch create database " + cloneMatrixDstDB + " from " + cloneMatrixSrcDB)
 	}
 	models := make([]map[int]int, 1, 2+len(extraNames))
 	models[0] = cloneModelCopy(initial)
 	tables := make([]string, 2, 2+len(extraNames))
-	tables[0], tables[1] = copyTable, dstDB+".chain"
+	tables[0], tables[1] = copyTable, cloneMatrixDstDB+".chain"
 	mutate := func(target int, suffix string, change func(map[int]int)) {
 		t.Helper()
 		func() {
@@ -231,7 +272,7 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			}
 			exec(fmt.Sprintf(suffix, tables[target]))
 			if target == 0 {
-				exec(fmt.Sprintf(suffix, srcDB+".control"))
+				exec(fmt.Sprintf(suffix, cloneMatrixSrcDB+".control"))
 			}
 		}()
 		change(models[target])
@@ -240,14 +281,14 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 	mutate(0, "delete from %s where id=3", func(m map[int]int) { delete(m, 3) })
 	// First rewrite leaves an inherited delete in the other object.
 	check(writer, src, initial)
-	check(writer, srcDB+".peer", initial)
+	check(writer, cloneMatrixSrcDB+".peer", initial)
 	exec("create table " + tables[1] + " clone " + tables[0])
 	models = append(models, cloneModelCopy(models[0]))
 	mutate(1, "delete from %s where id=4", func(m map[int]int) { delete(m, 4) })
 	mutate(0, "insert into %s values(2,2222)", func(m map[int]int) { m[2] = 2222 })
 	mutate(0, "update %s set id=104,a=-44 where id=4", func(m map[int]int) { delete(m, 4); m[104] = -44 })
 	for i, name := range extraNames {
-		tables = append(tables, dstDB+"."+name)
+		tables = append(tables, cloneMatrixDstDB+"."+name)
 		models = append(models, cloneModelCopy(initial))
 		target := len(tables) - 1
 		id := 3 + i%6
@@ -296,6 +337,17 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			require.NoError(t, err)
 		}
 	}
+	checkWrites := func(conn *sql.Conn) {
+		t.Helper()
+		check(conn, cloneMatrixSrcDB+".control", models[0])
+		for i, table := range tables {
+			check(conn, table, models[i])
+		}
+	}
+	if rollback {
+		// After rollback these writes are no longer observable on either CN.
+		checkWrites(writer)
+	}
 	if scenario.failCommit {
 		commit()
 		exec("rollback")
@@ -303,10 +355,10 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 		exec("rollback")
 	} else {
 		commit()
-		visibleAt = services[writerCN].GetTxnClient().GetLatestCommitTS()
+		visibleAt = f.services[f.writerCN].GetTxnClient().GetLatestCommitTS()
 	}
-	for cn, db := range dbs {
-		applied, err := services[cn].GetTxnClient().WaitLogTailAppliedAt(ctx, visibleAt)
+	for cn, db := range f.dbs {
+		applied, err := f.services[cn].GetTxnClient().WaitLogTailAppliedAt(ctx, visibleAt)
 		require.NoError(t, err)
 		require.True(t, visibleAt.Less(applied))
 		func() {
@@ -314,24 +366,21 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			require.NoError(t, err)
 			defer reader.Close()
 			check(reader, src, initial)
-			check(reader, srcDB+".peer", initial)
+			check(reader, cloneMatrixSrcDB+".peer", initial)
 			for _, name := range extraNames {
-				check(reader, srcDB+"."+name, initial)
+				check(reader, cloneMatrixSrcDB+"."+name, initial)
 			}
 			if rollback {
-				check(reader, srcDB+".control", initial)
+				check(reader, cloneMatrixSrcDB+".control", initial)
 				var names string
-				require.NoError(t, reader.QueryRowContext(ctx, "select ifnull(group_concat(relname order by relname),'') from mo_catalog.mo_tables where account_id=0 and reldatabase=?", dstDB).Scan(&names))
+				require.NoError(t, reader.QueryRowContext(ctx, "select ifnull(group_concat(relname order by relname),'') from mo_catalog.mo_tables where account_id=0 and reldatabase=?", cloneMatrixDstDB).Scan(&names))
 				require.Empty(t, names, "rollback must remove every destination table")
 				return
 			}
-			check(reader, srcDB+".control", models[0])
-			for i, table := range tables {
-				check(reader, table, models[i])
-			}
+			checkWrites(reader)
 			if isDatabase {
-				check(reader, dstDB+".peer", initial)
-				check(reader, dstDB+".control", initial)
+				check(reader, cloneMatrixDstDB+".peer", initial)
+				check(reader, cloneMatrixDstDB+".control", initial)
 			}
 		}()
 	}

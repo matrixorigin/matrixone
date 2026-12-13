@@ -1182,7 +1182,7 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	if len(ivecs) == 5 {
 		paramKind = ivecs[4].GetPrepareParamKind()
 	}
-	warnings, allowAdjustment := enumAssignmentWarnings(proc)
+	var truncation enumTruncation
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := target.at(i); err != nil {
 			return err
@@ -1214,7 +1214,7 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 				invalid = !ok
 			}
 			if invalid {
-				if err := RecordEnumTruncation(proc, warnings, allowAdjustment, input); err != nil {
+				if err := truncation.record(proc, input); err != nil {
 					return err
 				}
 				ordinal = 0
@@ -1238,7 +1238,7 @@ func castReleasedValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 	}
 	rs := vector.MustFunctionResult[types.Enum](result)
 	values := vector.GenerateFunctionStrParameter(ivecs[1])
-	warnings, allowAdjustment := enumAssignmentWarnings(proc)
+	var truncation enumTruncation
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := target.at(i); err != nil {
 			return err
@@ -1251,7 +1251,7 @@ func castReleasedValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 			var ok bool
 			ordinal, ok = target.lookup.TryParseReleased(input)
 			if !ok {
-				if err := RecordEnumTruncation(proc, warnings, allowAdjustment, input); err != nil {
+				if err := truncation.record(proc, input); err != nil {
 					return err
 				}
 			}
@@ -1277,7 +1277,7 @@ func castEnumToEnum(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	}
 	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
 	rs := vector.MustFunctionResult[types.Enum](result)
-	warnings, allowAdjustment := enumAssignmentWarnings(proc)
+	var truncation enumTruncation
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := target.at(i); err != nil {
 			return err
@@ -1297,7 +1297,7 @@ func castEnumToEnum(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 			var ok bool
 			ordinal, ok = target.lookup.TryParse(label)
 			if !ok {
-				if err := RecordEnumTruncation(proc, warnings, allowAdjustment, label); err != nil {
+				if err := truncation.record(proc, label); err != nil {
 					return err
 				}
 				ordinal = 0
@@ -1393,7 +1393,7 @@ func castNumericToEnum[T uint16 | int64 | uint64 | float64](ivecs []*vector.Vect
 		return err
 	}
 	values := vector.GenerateFunctionFixedTypeParameter[T](ivecs[1])
-	warnings, allowAdjustment := enumAssignmentWarnings(proc)
+	var truncation enumTruncation
 	for i := uint64(0); i < uint64(length); i++ {
 		members, domainNull, err := domain.get(i)
 		if err != nil {
@@ -1411,7 +1411,7 @@ func castNumericToEnum[T uint16 | int64 | uint64 | float64](ivecs []*vector.Vect
 		// conversion avoids wraparound, overflow, and rounding fractional input.
 		if numeric := float64(value); numeric >= 1 && numeric < float64(len(members)+1) {
 			index = types.Enum(numeric)
-		} else if err := RecordEnumTruncation(proc, warnings, allowAdjustment, value); err != nil {
+		} else if err := truncation.record(proc, value); err != nil {
 			return err
 		}
 		if err := rs.Append(index, false); err != nil {
@@ -1419,6 +1419,23 @@ func castNumericToEnum[T uint16 | int64 | uint64 | float64](ivecs []*vector.Vect
 		}
 	}
 	return nil
+}
+
+// Resolve the session policy only on the first invalid value of this
+// evaluation. VALUES can invoke the cast once per cell, and a prepared
+// expression can run again with a different sql_mode.
+type enumTruncation struct {
+	warnings        *process.WarningDiagnosticBatch
+	allowAdjustment bool
+	resolved        bool
+}
+
+func (t *enumTruncation) record(proc *process.Process, value any) error {
+	if !t.resolved {
+		t.warnings, t.allowAdjustment = enumAssignmentWarnings(proc)
+		t.resolved = true
+	}
+	return RecordEnumTruncation(proc, t.warnings, t.allowAdjustment, value)
 }
 
 func enumAssignmentWarnings(proc *process.Process) (*process.WarningDiagnosticBatch, bool) {

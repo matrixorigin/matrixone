@@ -15,6 +15,7 @@
 package compare
 
 import (
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -89,4 +90,21 @@ func newArrayVec[T types.ArrayElement](t *testing.T, mp *mpool.MPool, oid types.
 		require.NoError(t, vector.AppendBytes(v, types.ArrayToBytes(r), false, mp))
 	}
 	return v
+}
+
+func TestArrayOrderAcrossBatches(t *testing.T) {
+	mp := mpool.MustNewZero()
+	left := newArrayVec(t, mp, types.T_array_float64, [][]float64{{math.NaN()}, {1}})
+	defer left.Free(mp)
+	right := newArrayVec(t, mp, types.T_array_float64, [][]float64{{2}, {math.NaN()}})
+	defer right.Free(mp)
+	for _, desc := range []bool{false, true} {
+		order := NewOrder(*left.GetType(), desc, false)
+		order.Set(0, left)
+		order.Set(1, right)
+		require.Positive(t, order.Compare(0, 1, 0, 0))
+		require.Negative(t, order.Compare(1, 0, 0, 0))
+		require.Zero(t, order.Compare(0, 1, 0, 1))
+		require.Equal(t, desc, order.Compare(0, 1, 1, 0) > 0)
+	}
 }
