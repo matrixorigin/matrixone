@@ -3,8 +3,8 @@
 Owner issue: #34106. Builds on `20261012-filtered-vector-search.md` (the PRE plan shape and
 its membership join).
 
-Status: implemented in #34195 with the pbitmap library, github.com/cpegeric/pbitmap, tag
-`v20261213`, built from `thirdparties/pbitmap-20261213.tar.gz` into `libpbitmap.a` and linked
+Status: implemented in #34195 with the pbitmap library, github.com/cpegeric/pbitmap, release
+`v1.0`, built from `thirdparties/pbitmap-1.0.tar.gz` into `libpbitmap.a` and linked
 statically by `pkg/common/docfilter`, the XCall SDK (usearch search) and `libmocuvs`.
 
 ## Problem
