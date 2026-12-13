@@ -485,6 +485,9 @@ func validateSpillFileSize(file *os.File, expected uint64) error {
 }
 
 type HashBuild struct {
+	// LocalDedupSpill is a coordinator-only proof. It does not change
+	// JoinMap routing and is deliberately absent from remote pipelines.
+	LocalDedupSpill bool
 	// DirectInput consumes a same-lane batch-only build through ExecYield
 	// checkpoints. Hash and spill builds keep their existing pipeline contract.
 	DirectInput                   bool
@@ -961,9 +964,6 @@ func (hb *HashmapBuilder) CleanCopiedBatchAt(idx int, proc *process.Process) err
 			hb.Batches.MemSize += int64(bat.Size())
 		}
 	}
-	if len(hb.Batches.Buf) == 0 {
-		hb.retainedSpillTailSelected = 0
-	}
 	return nil
 }
 
@@ -997,7 +997,6 @@ func (hb *HashmapBuilder) DrainCopiedBatches(
 	}
 	hb.Batches.Buf = nil
 	hb.Batches.MemSize = 0
-	hb.retainedSpillTailSelected = 0
 	return nil
 }
 

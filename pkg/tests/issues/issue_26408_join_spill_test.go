@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -90,6 +90,27 @@ func TestIssue26408JoinSpillSQLRegression(t *testing.T) {
 		execJoinSpillSQL(t, ctx, conn, "set @@max_dop = 1")
 		defer resetOptimizerHintsOnCN(t, port)
 		execJoinSpillSQL(t, ctx, conn, `set session optimizer_hints = "forceOneCN=1"`)
+
+		t.Run("local wide insert #30125", func(t *testing.T) {
+			execJoinSpillSQL(t, ctx, conn, "set join_spill_mem = 1048576")
+			execJoinSpillSQL(t, ctx, conn, "create table src (k bigint, v text)")
+			execJoinSpillSQL(t, ctx, conn, "create table dst (k bigint primary key, v text)")
+			execJoinSpillSQL(t, ctx, conn,
+				"insert into src select result, concat(result,repeat('x',4096)) from generate_series(1,1024) g")
+
+			// The empty target supplies no probe rows. Replay still owes every build row.
+			const insert = "insert into dst select k,v from src"
+			plan := queryJoinSpillText(t, ctx, conn, "explain phyplan analyze "+insert)
+			require.Regexp(t, `hash build [^\n]*SpillSize:[1-9][0-9]*bytes SpillRows:1024\b`, plan)
+			_, err := conn.ExecContext(ctx, insert)
+			var duplicate *mysql.MySQLError
+			require.ErrorAs(t, err, &duplicate)
+			require.Equal(t, uint16(1062), duplicate.Number)
+			var matched int
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select count(*) from dst where v=concat(k,repeat('x',4096))").Scan(&matched))
+			require.Equal(t, 1024, matched)
+		})
 
 		execJoinSpillSQL(t, ctx, conn, "create table probe_keys (k bigint not null, payload bigint not null) cluster by k")
 		execJoinSpillSQL(t, ctx, conn, "create table build_keys (k bigint not null, payload bigint not null) cluster by k")
