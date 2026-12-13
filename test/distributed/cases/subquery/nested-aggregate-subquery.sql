@@ -130,5 +130,16 @@ delete from nested_agg_outer
 where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1 offset 1) = 0;
 select id, name from nested_agg_outer order by id;
 
+-- A retained zero and a retained nonempty count must still select the correct keys.
+begin;
+update nested_agg_outer set name = 'zero'
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) = 0 limit 1) = 0;
+select id from nested_agg_outer where name = 'zero' order by id;
+delete from nested_agg_outer
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1) = 1;
+select id from nested_agg_outer order by id;
+rollback;
+select id, name from nested_agg_outer order by id;
+
 drop table nested_agg_inner;
 drop table nested_agg_outer;
