@@ -727,7 +727,9 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   occurs in about 4e-10 of the queries at `LIMIT` 10, 4e-6 at 100 and 8e-5 at 1000. A fixed 2
   left 8% of `LIMIT` 1000 pages short. Slack for the worst case (every match farther than every
   false positive, 0.1% of the keys) is rejected: at 1M keys a `LIMIT` 10 search would read back
-  about 1,200 candidates.
+  about 1,200 candidates. The public AUTO contract (`docs/cn/vector_search.md`) promises
+  `min(LIMIT, m)` rows for an integer primary key only; for any other key it states this
+  bounded short page.
 - 2026-12-12 (#34195 review): an ivfflat search whose planned membership was not published
   (memory admission refused the bloom filter, or its build failed) fails the statement, as a
   required integer set does. Searching without it fills the candidates with rows that pass the
