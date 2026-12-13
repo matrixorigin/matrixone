@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/explain"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 )
@@ -153,7 +154,7 @@ func preparedExprContainsGroupConcat(expr *plan.Expr) bool {
 		return false
 	}
 	if fn := expr.GetF(); fn != nil {
-		if fn.GetFunc() != nil && fn.GetFunc().GetObjName() == plan2.NameGroupConcat {
+		if plan2.IsBuiltinFunction(fn, function.GROUP_CONCAT) {
 			return true
 		}
 		for _, arg := range fn.Args {
@@ -259,8 +260,8 @@ func isDirectPreparedGroupConcatResult(
 		// still produces a wider value.
 		return false
 	}
-	if fn := expr.GetF(); fn != nil && fn.GetFunc() != nil {
-		return fn.GetFunc().GetObjName() == plan2.NameGroupConcat
+	if fn := expr.GetF(); fn != nil {
+		return plan2.IsBuiltinFunction(fn, function.GROUP_CONCAT)
 	}
 	col := expr.GetCol()
 	if col == nil {

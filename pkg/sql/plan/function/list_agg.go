@@ -522,7 +522,9 @@ var supportedAggInNewFramework = []FuncNew{
 		class:      plan.Function_AGG,
 		layout:     STANDARD_FUNCTION,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) != 2 {
+			// (value, percentile), or (value) once the binder has taken the
+			// percentile into the aggregate's configuration
+			if len(inputs) != 1 && len(inputs) != 2 {
 				return newCheckResultWithFailure(failedAggParametersWrong)
 			}
 
@@ -536,13 +538,15 @@ var supportedAggInNewFramework = []FuncNew{
 			}
 
 			// check Arg[1]: must be a supported integer, float, or decimal type
-			switch finalTypes[1].Oid {
-			case types.T_any:
-				finalTypes[1] = types.T_float64.ToType()
-				needCast = true
-			case types.T_int32, types.T_int64, types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128:
-			default:
-				return newCheckResultWithFailure(failedAggParametersWrong)
+			if len(finalTypes) == 2 {
+				switch finalTypes[1].Oid {
+				case types.T_any:
+					finalTypes[1] = types.T_float64.ToType()
+					needCast = true
+				case types.T_int32, types.T_int64, types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128:
+				default:
+					return newCheckResultWithFailure(failedAggParametersWrong)
+				}
 			}
 
 			if needCast {
@@ -567,7 +571,15 @@ var supportedAggInNewFramework = []FuncNew{
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			// vector_matmul(topk, id, vec, queries [, options]); queries is a JSON array of
 			// vectors or a BLOB of little-endian float32 values, options a JSON object as
-			// text or JSON
+			// text or JSON. Once the binder has taken topk, queries and options into
+			// the aggregate's configuration, the call is (id, vec).
+			if len(inputs) == 2 {
+				if !aggexec.VectorMatmulIDSupported(inputs[0].Oid) ||
+					!aggexec.VectorMatmulVecSupported(inputs[1].Oid) {
+					return newCheckResultWithFailure(failedAggParametersWrong)
+				}
+				return newCheckResultWithSuccess(0)
+			}
 			if len(inputs) != 4 && len(inputs) != 5 {
 				return newCheckResultWithFailure(failedAggParametersWrong)
 			}

@@ -666,7 +666,7 @@ func TestApproxPercentileExecAcrossSupportedTypes(t *testing.T) {
 			require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
 
 			// Set percentile via SetExtraInformation
-			require.NoError(t, exec.SetExtraInformation([]byte(formatFloatConfig(tc.p)), 0))
+			require.NoError(t, exec.Configure([]byte(formatFloatConfig(tc.p))))
 
 			require.GreaterOrEqual(t, exec.Size(), int64(0))
 
@@ -748,7 +748,7 @@ func TestApproxPercentileExec_MaxPrecisionDecimal(t *testing.T) {
 			exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, test.typ)
 			require.NoError(t, err)
 			require.NoError(t, exec.GroupGrow(1))
-			require.NoError(t, exec.SetExtraInformation([]byte(test.p), 0))
+			require.NoError(t, exec.Configure([]byte(test.p)))
 
 			values := make([]types.Decimal128, len(test.values))
 			for i, value := range test.values {
@@ -794,7 +794,7 @@ func TestApproxPercentileExec_DifferentPercentiles(t *testing.T) {
 			vc := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
 			defer vc.Free(mp)
 			require.NoError(t, e.BulkFill(0, []*vector.Vector{vc}))
-			require.NoError(t, e.SetExtraInformation([]byte(formatFloatConfig(tc.p)), 0))
+			require.NoError(t, e.Configure([]byte(formatFloatConfig(tc.p))))
 
 			ret, err := e.Flush()
 			require.NoError(t, err)
@@ -817,7 +817,7 @@ func TestApproxPercentileExec_ExactMinimumAfterCompactionAndMerge(t *testing.T) 
 	defer right.Free()
 	for _, exec := range []AggFuncExec{left, right} {
 		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.SetExtraInformation([]byte("0"), 0))
+		require.NoError(t, exec.Configure([]byte("0")))
 	}
 
 	leftValues := make([]int64, 400)
@@ -858,7 +858,7 @@ func TestApproxPercentileExec_Float64ExtremeInterpolation(t *testing.T) {
 		{percentile: "0.5", want: 0},
 		{percentile: "1", want: math.MaxFloat64},
 	} {
-		require.NoError(t, exec.SetExtraInformation([]byte(test.percentile), 0))
+		require.NoError(t, exec.Configure([]byte(test.percentile)))
 		ret, err := exec.Flush()
 		require.NoError(t, err)
 		require.Equal(t, test.want, vector.GetFixedAtNoTypeCheck[float64](ret[0], 0))
@@ -898,7 +898,7 @@ func TestApproxPercentileExec_Float64InfiniteEndpoints(t *testing.T) {
 			vec := buildFixedVec(t, mp, types.T_float64.ToType(), test.values)
 			defer vec.Free(mp)
 			require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
-			require.NoError(t, exec.SetExtraInformation([]byte(test.percentile), 0))
+			require.NoError(t, exec.Configure([]byte(test.percentile)))
 
 			ret, err := exec.Flush()
 			require.NoError(t, err)
@@ -921,7 +921,7 @@ func TestApproxPercentileExec_Fill(t *testing.T) {
 		require.NoError(t, err)
 		defer exec.Free()
 		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+		require.NoError(t, exec.Configure([]byte("0.5")))
 		vec, err := vector.NewConstFixed(types.T_float64.ToType(), math.Inf(1), 3, mp)
 		require.NoError(t, err)
 		defer vec.Free(mp)
@@ -940,7 +940,7 @@ func TestApproxPercentileExec_Fill(t *testing.T) {
 		require.NoError(t, err)
 		defer exec.Free()
 		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+		require.NoError(t, exec.Configure([]byte("0.5")))
 		vec := vector.NewConstNull(types.T_float64.ToType(), 3, mp)
 		defer vec.Free(mp)
 
@@ -968,32 +968,27 @@ func TestApproxPercentileExec_UnsupportedType(t *testing.T) {
 	require.Contains(t, err.Error(), "unsupported type")
 }
 
-func TestApproxPercentileExec_SetExtraInformation_Invalid(t *testing.T) {
+func TestApproxPercentileExec_Configure_Invalid(t *testing.T) {
 	mp := mpool.MustNewZero()
 
 	exec, err := makeApproxPercentile(mp, 1, false, types.T_int64.ToType())
 	require.NoError(t, err)
 
-	// Not []byte
-	err = exec.SetExtraInformation("not-bytes", 0)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "expected []byte config")
-
 	// Not a valid float
-	err = exec.SetExtraInformation([]byte("not-a-float"), 0)
+	err = exec.Configure([]byte("not-a-float"))
 	require.Error(t, err)
 
 	// Percentile out of range
-	err = exec.SetExtraInformation([]byte("1.5"), 0)
+	err = exec.Configure([]byte("1.5"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "percentile must be in [0,1]")
 
-	err = exec.SetExtraInformation([]byte("-0.5"), 0)
+	err = exec.Configure([]byte("-0.5"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "percentile must be in [0,1]")
 
 	for _, value := range []string{"NaN", "+Inf", "-Inf"} {
-		err = exec.SetExtraInformation([]byte(value), 0)
+		err = exec.Configure([]byte(value))
 		require.Error(t, err, "non-finite percentile %s must be rejected", value)
 	}
 
@@ -1008,8 +1003,7 @@ func TestApproxPercentileExec_DescKeepsNaNsLast(t *testing.T) {
 	require.NoError(t, err)
 	defer exec.Free()
 	require.NoError(t, exec.GroupGrow(1))
-	require.NoError(t, exec.SetExtraInformation(
-		EncodeApproxPercentileConfig([]byte("0"), true), 0))
+	require.NoError(t, exec.Configure(EncodeApproxPercentileConfig([]byte("0"), true)))
 
 	vec := buildFixedVec(t, mp, types.T_float64.ToType(), []float64{-1, 0, 1, math.NaN()})
 	defer vec.Free(mp)
@@ -1020,8 +1014,7 @@ func TestApproxPercentileExec_DescKeepsNaNsLast(t *testing.T) {
 	require.Equal(t, float64(1), vector.GetFixedAtNoTypeCheck[float64](ret[0], 0))
 	ret[0].Free(mp)
 
-	require.NoError(t, exec.SetExtraInformation(
-		EncodeApproxPercentileConfig([]byte("0.5"), true), 0))
+	require.NoError(t, exec.Configure(EncodeApproxPercentileConfig([]byte("0.5"), true)))
 	ret, err = exec.Flush()
 	require.NoError(t, err)
 	require.Equal(t, float64(-0.5), vector.GetFixedAtNoTypeCheck[float64](ret[0], 0))
@@ -1039,8 +1032,7 @@ func TestApproxPercentileExec_RejectsDirectionChangeAfterFill(t *testing.T) {
 	vec := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1})
 	defer vec.Free(mp)
 	require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
-	require.ErrorContains(t, exec.SetExtraInformation(
-		EncodeApproxPercentileConfig([]byte("0.5"), true), 0), "direction cannot change")
+	require.ErrorContains(t, exec.Configure(EncodeApproxPercentileConfig([]byte("0.5"), true)), "direction cannot change")
 }
 
 func TestApproxPercentileExec_RejectsDirectionChangeAfterEmptySketch(t *testing.T) {
@@ -1056,8 +1048,7 @@ func TestApproxPercentileExec_RejectsDirectionChangeAfterEmptySketch(t *testing.
 	defer vec.Free(mp)
 	require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
 	require.NotNil(t, exec.(*approxPercentileNumericExec[int64]).state[0].mobs[0])
-	require.ErrorContains(t, exec.SetExtraInformation(
-		EncodeApproxPercentileConfig([]byte("0.5"), true), 0), "direction cannot change")
+	require.ErrorContains(t, exec.Configure(EncodeApproxPercentileConfig([]byte("0.5"), true)), "direction cannot change")
 }
 
 func TestApproxPercentileExec_DescMergeAndIntermediateRoundTrip(t *testing.T) {
@@ -1073,7 +1064,7 @@ func TestApproxPercentileExec_DescMergeAndIntermediateRoundTrip(t *testing.T) {
 	defer right.Free()
 	for _, exec := range []AggFuncExec{left, right} {
 		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.SetExtraInformation(descConfig, 0))
+		require.NoError(t, exec.Configure(descConfig))
 	}
 
 	leftVec := buildFixedVec(t, mp, types.T_float64.ToType(), []float64{-1, math.NaN()})
@@ -1096,7 +1087,7 @@ func TestApproxPercentileExec_DescMergeAndIntermediateRoundTrip(t *testing.T) {
 	defer restored.Free()
 	// The runtime config is installed before decoding so the state factory
 	// restores the sketch with the DESC comparator.
-	require.NoError(t, restored.SetExtraInformation(descConfig, 0))
+	require.NoError(t, restored.Configure(descConfig))
 	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(intermediate.Bytes()), mp))
 	ret, err = restored.Flush()
 	require.NoError(t, err)
@@ -1112,8 +1103,8 @@ func TestApproxPercentileExec_DescMergeAndIntermediateRoundTrip(t *testing.T) {
 	for _, exec := range []AggFuncExec{destination, source} {
 		require.NoError(t, exec.GroupGrow(1))
 	}
-	require.NoError(t, destination.SetExtraInformation([]byte("0.5"), 0))
-	require.NoError(t, source.SetExtraInformation(EncodeApproxPercentileConfig([]byte("0.5"), true), 0))
+	require.NoError(t, destination.Configure([]byte("0.5")))
+	require.NoError(t, source.Configure(EncodeApproxPercentileConfig([]byte("0.5"), true)))
 	destinationVec := buildFixedVec(t, mp, types.T_float64.ToType(), []float64{2})
 	sourceVec := buildFixedVec(t, mp, types.T_float64.ToType(), []float64{1})
 	defer destinationVec.Free(mp)
@@ -1183,7 +1174,7 @@ func TestApproxPercentileExec_MultipleGroups(t *testing.T) {
 	require.NoError(t, exec.GroupGrow(3))
 
 	// Set percentile config once (shared across groups)
-	require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, exec.Configure([]byte("0.5")))
 
 	// Group 1: values 1,2  -> median 1.5
 	// Group 2: values 10,20 -> median 15
@@ -1213,7 +1204,7 @@ func TestApproxPercentileExec_NullHandling(t *testing.T) {
 	exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, types.T_float64.ToType())
 	require.NoError(t, err)
 	require.NoError(t, exec.GroupGrow(1))
-	require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, exec.Configure([]byte("0.5")))
 
 	vec := vector.NewVec(types.T_float64.ToType(), mp)
 	require.NoError(t, vector.AppendFixedList(vec, []float64{0, 1, 2, 3, 4, 5}, []bool{true, false, true, false, true, false}, mp))
@@ -1239,7 +1230,7 @@ func TestApproxPercentileExec_EmptyGroup(t *testing.T) {
 	exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, types.T_int64.ToType())
 	require.NoError(t, err)
 	require.NoError(t, exec.GroupGrow(1))
-	require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, exec.Configure([]byte("0.5")))
 
 	ret, err := exec.Flush()
 	require.NoError(t, err)
@@ -1264,8 +1255,8 @@ func TestApproxPercentileExec_BatchMerge(t *testing.T) {
 	require.NoError(t, right.GroupGrow(2))
 
 	// Set percentile for both
-	require.NoError(t, left.SetExtraInformation([]byte("0.5"), 0))
-	require.NoError(t, right.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, left.Configure([]byte("0.5")))
+	require.NoError(t, right.Configure([]byte("0.5")))
 
 	vecLeft := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 9, 3, 11})
 	vecRight := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{5, 13, 7, 15})
@@ -1300,8 +1291,8 @@ func TestApproxPercentileExec_Merge(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
-	require.NoError(t, left.SetExtraInformation([]byte("0.5"), 0))
-	require.NoError(t, right.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, left.Configure([]byte("0.5")))
+	require.NoError(t, right.Configure([]byte("0.5")))
 
 	vecLeft := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 9})
 	vecRight := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{5, 13})
@@ -1334,8 +1325,8 @@ func TestApproxPercentileExec_BatchMerge_DifferentPercentile(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
-	require.NoError(t, left.SetExtraInformation([]byte("0.95"), 0))
-	require.NoError(t, right.SetExtraInformation([]byte("0.95"), 0))
+	require.NoError(t, left.Configure([]byte("0.95")))
+	require.NoError(t, right.Configure([]byte("0.95")))
 
 	vecLeft := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 2, 3, 4, 5})
 	vecRight := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{6, 7, 8, 9, 10})
@@ -1365,7 +1356,7 @@ func TestApproxPercentileExec_IntermediateRoundTrip(t *testing.T) {
 	exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, types.T_int64.ToType())
 	require.NoError(t, err)
 	require.NoError(t, exec.GroupGrow(3))
-	require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, exec.Configure([]byte("0.5")))
 
 	vec := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 1, 2, 4, 6, 8, 10})
 	defer vec.Free(mp)
@@ -1377,7 +1368,7 @@ func TestApproxPercentileExec_IntermediateRoundTrip(t *testing.T) {
 	restored, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, types.T_int64.ToType())
 	require.NoError(t, err)
 	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(buf.Bytes()), mp))
-	require.NoError(t, restored.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, restored.Configure([]byte("0.5")))
 
 	ret, err := restored.Flush()
 	require.NoError(t, err)
@@ -1430,7 +1421,7 @@ func TestApproxPercentileExec_Float64InfiniteMergeRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			defer restored.Free()
 			require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(buf.Bytes()), mp))
-			require.NoError(t, restored.SetExtraInformation([]byte(test.percentile), 0))
+			require.NoError(t, restored.Configure([]byte(test.percentile)))
 
 			ret, err := restored.Flush()
 			require.NoError(t, err)
@@ -1458,8 +1449,8 @@ func TestApproxPercentileExec_DecimalMerge(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
-	require.NoError(t, left.SetExtraInformation([]byte("0.5"), 0))
-	require.NoError(t, right.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, left.Configure([]byte("0.5")))
+	require.NoError(t, right.Configure([]byte("0.5")))
 
 	vecLeft := medianTestVector(t, mp, typ, mustDecimal64s(t, "1.00", "3.00", "5.00"))
 	vecRight := medianTestVector(t, mp, typ, mustDecimal64s(t, "3.00", "7.00", "9.00"))
@@ -1488,7 +1479,7 @@ func TestApproxPercentileExec_P95LargerDataset(t *testing.T) {
 	exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, types.T_int64.ToType())
 	require.NoError(t, err)
 	require.NoError(t, exec.GroupGrow(1))
-	require.NoError(t, exec.SetExtraInformation([]byte("0.95"), 0))
+	require.NoError(t, exec.Configure([]byte("0.95")))
 
 	vec := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20})
 	defer vec.Free(mp)
@@ -1513,7 +1504,7 @@ func TestApproxPercentileExec_Decimal128WithP75(t *testing.T) {
 	exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, typ)
 	require.NoError(t, err)
 	require.NoError(t, exec.GroupGrow(1))
-	require.NoError(t, exec.SetExtraInformation([]byte("0.75"), 0))
+	require.NoError(t, exec.Configure([]byte("0.75")))
 
 	vals := mustDecimal128s(t, "10.00", "20.00", "30.00", "40.00")
 	vec := medianTestVector(t, mp, typ, vals)
@@ -1542,8 +1533,8 @@ func TestApproxPercentileExec_DecimalBatchMerge(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, left.GroupGrow(2))
 	require.NoError(t, right.GroupGrow(2))
-	require.NoError(t, left.SetExtraInformation([]byte("0.5"), 0))
-	require.NoError(t, right.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, left.Configure([]byte("0.5")))
+	require.NoError(t, right.Configure([]byte("0.5")))
 
 	vecLeft := medianTestVector(t, mp, typ, mustDecimal64s(t, "1.00", "9.00", "3.00", "11.00"))
 	vecRight := medianTestVector(t, mp, typ, mustDecimal64s(t, "5.00", "13.00", "7.00", "15.00"))
@@ -1579,8 +1570,8 @@ func TestApproxPercentileExec_Decimal128Merge(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
-	require.NoError(t, left.SetExtraInformation([]byte("0.5"), 0))
-	require.NoError(t, right.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, left.Configure([]byte("0.5")))
+	require.NoError(t, right.Configure([]byte("0.5")))
 
 	vecLeft := medianTestVector(t, mp, typ, mustDecimal128s(t, "2.00", "4.00", "6.00"))
 	vecRight := medianTestVector(t, mp, typ, mustDecimal128s(t, "8.00", "10.00", "12.00"))
@@ -1646,7 +1637,7 @@ func TestApproxPercentileExec_LargeDecimalDoesNotUseFloat64(t *testing.T) {
 			exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, test.typ)
 			require.NoError(t, err)
 			require.NoError(t, exec.GroupGrow(1))
-			require.NoError(t, exec.SetExtraInformation([]byte(test.p), 0))
+			require.NoError(t, exec.Configure([]byte(test.p)))
 			vec := medianTestVector(t, mp, test.typ, test.values)
 			require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
 
@@ -1687,7 +1678,7 @@ func TestApproxPercentileExec_BoundedSketchPartialMerge10K(t *testing.T) {
 		exec, err := makeApproxPercentile(mp, AggIdOfApproxPercentile, false, types.T_int64.ToType())
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(1))
-		require.NoError(t, exec.SetExtraInformation([]byte("0.95"), 0))
+		require.NoError(t, exec.Configure([]byte("0.95")))
 		execs[part] = exec
 
 		values := make([]int64, rowCount/parts)
@@ -1727,7 +1718,7 @@ func TestApproxPercentileExec_BoundedSketchPartialMerge10K(t *testing.T) {
 	require.NoError(t, err)
 	defer restored.Free()
 	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(intermediate.Bytes()), mp))
-	require.NoError(t, restored.SetExtraInformation([]byte("0.95"), 0))
+	require.NoError(t, restored.Configure([]byte("0.95")))
 
 	ret, err := restored.Flush()
 	require.NoError(t, err)
@@ -1736,13 +1727,13 @@ func TestApproxPercentileExec_BoundedSketchPartialMerge10K(t *testing.T) {
 	require.InDelta(t, want, got, 25, "bounded sketch rank error exceeded test tolerance")
 	ret[0].Free(mp)
 
-	require.NoError(t, restored.SetExtraInformation([]byte("0"), 0))
+	require.NoError(t, restored.Configure([]byte("0")))
 	ret, err = restored.Flush()
 	require.NoError(t, err)
 	require.Equal(t, 0.0, vector.GetFixedAtNoTypeCheck[float64](ret[0], 0))
 	ret[0].Free(mp)
 
-	require.NoError(t, restored.SetExtraInformation([]byte("1"), 0))
+	require.NoError(t, restored.Configure([]byte("1")))
 	ret, err = restored.Flush()
 	require.NoError(t, err)
 	require.Equal(t, 999.0, vector.GetFixedAtNoTypeCheck[float64](ret[0], 0))
@@ -1759,8 +1750,8 @@ func TestApproxPercentileExec_RejectsDifferentMergeConfig(t *testing.T) {
 	defer right.Free()
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
-	require.NoError(t, left.SetExtraInformation([]byte("0.95"), 0))
-	require.NoError(t, right.SetExtraInformation([]byte("0.99"), 0))
+	require.NoError(t, left.Configure([]byte("0.95")))
+	require.NoError(t, right.Configure([]byte("0.99")))
 	require.ErrorContains(t, left.BatchMerge(right, 0, []uint64{1}), "different percentile configurations")
 }
 
@@ -1841,7 +1832,7 @@ func TestApproxPercentileExec_Decimal256MergeRoundTrip(t *testing.T) {
 	fill := func(exec AggFuncExec, values ...string) {
 		t.Helper()
 		require.NoError(t, exec.GroupGrow(3))
-		require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+		require.NoError(t, exec.Configure([]byte("0.5")))
 		vec := vector.NewVec(typ, mp)
 		defer vec.Free(mp)
 		for _, value := range values {
@@ -1860,7 +1851,7 @@ func TestApproxPercentileExec_Decimal256MergeRoundTrip(t *testing.T) {
 	require.NoError(t, right.SaveIntermediateResult(3, [][]uint8{{1, 1, 1}}, &buf))
 	restored := makeExec()
 	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(buf.Bytes()), mp))
-	require.NoError(t, restored.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, restored.Configure([]byte("0.5")))
 	require.NoError(t, left.BatchMerge(restored, 0, []uint64{1, 2, 3}))
 
 	result, err := left.Flush()

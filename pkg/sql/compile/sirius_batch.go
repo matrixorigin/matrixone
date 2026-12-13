@@ -18,8 +18,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -67,6 +69,39 @@ func publishSiriusBatch(ctx context.Context, input SiriusInput, bat *batch.Batch
 		begin = end
 	}
 	return nil
+}
+
+// siriusRuneText returns bat with every RuneX vector replaced by its text, the
+// CHAR(N) / VARCHAR(N) value the reader publishes (substrait.SiriusType), and
+// a function that frees the text vectors once the batch is published. A CHAR
+// is not padded: its text is the stored value, which comparisons see. A batch
+// without a RuneX vector is returned as is.
+func siriusRuneText(bat *batch.Batch, mp *mpool.MPool) (*batch.Batch, func(), error) {
+	if bat == nil || !slices.ContainsFunc(bat.Vecs, func(v *vector.Vector) bool { return v != nil && v.GetType().Oid.IsRune() }) {
+		return bat, func() {}, nil
+	}
+	text := batch.NewWithSize(len(bat.Vecs))
+	text.SetRowCount(bat.RowCount())
+	var owned []*vector.Vector
+	free := func() {
+		for _, v := range owned {
+			v.Free(mp)
+		}
+	}
+	for i, v := range bat.Vecs {
+		if v == nil || !v.GetType().Oid.IsRune() {
+			text.Vecs[i] = v
+			continue
+		}
+		t, err := vector.RuneTextVector(v, false, mp)
+		if err != nil {
+			free()
+			return nil, nil, err
+		}
+		owned = append(owned, t)
+		text.Vecs[i] = t
+	}
+	return text, free, nil
 }
 
 // validateSiriusBatch checks a non-empty reader batch against its binding

@@ -510,19 +510,20 @@ func sortRollupAggregateOutputProfile(expr tree.Expr) (float64, int, bool) {
 		if !ok || fn.WindowSpec != nil {
 			return true
 		}
-		name := strings.ToLower(sortRollupASTFunctionName(fn))
-		if !function.GetFunctionIsAggregateByName(name) {
+		fid, ok := function.GetAggregateFunctionIdByName(strings.ToLower(sortRollupASTFunctionName(fn)))
+		if !ok {
 			return true
 		}
 		count++
-		switch name {
-		case "count", "count_if", "starcount", "avg", "sum", "bit_and", "bit_or",
-			"bit_xor", "bitagg_and", "bitagg_or", "boolagg_and", "boolagg_or", "min",
-			"max", "any_value", "std", "stddev", "stddev_pop", "stddev_samp", "var_pop",
-			"var_samp", "variance", "corr", "covar_pop", "covar_sample", "approx_count",
-			"approx_count_distinct":
+		switch fid {
+		case function.COUNT, function.COUNT_IF, function.STARCOUNT, function.AVG, function.SUM,
+			function.BIT_AND, function.BIT_OR, function.BIT_XOR, function.BITAGG_AND, function.BITAGG_OR,
+			function.BOOLAGG_AND, function.BOOLAGG_OR, function.MIN, function.MAX, function.ANY_VALUE,
+			function.STDDEV_POP, function.STDDEV_SAMPLE, function.VAR_POP, function.VAR_SAMPLE,
+			function.CORR, function.COVAR_POP, function.COVAR_SAMPLE, function.APPROX_COUNT,
+			function.APPROX_COUNT_DISTINCT:
 			width += rollupOutputAggregateWidth
-		case "hll_add_agg", "hll_add", "hll_merge":
+		case function.HLL_ADD_AGG, function.HLL_MERGE_AGG:
 			width += rollupHLLAggregateWidth
 		default:
 			bounded = false
@@ -743,8 +744,8 @@ func sortRollupExprAggregateProfile(probe *sortRollupProbe, expr tree.Expr) (flo
 		if !ok || fn.WindowSpec != nil {
 			return true
 		}
-		name := strings.ToLower(sortRollupASTFunctionName(fn))
-		if !function.GetFunctionIsAggregateByName(name) {
+		fid, ok := function.GetAggregateFunctionIdByName(strings.ToLower(sortRollupASTFunctionName(fn)))
+		if !ok {
 			return true
 		}
 		foundAggregate = true
@@ -752,15 +753,15 @@ func sortRollupExprAggregateProfile(probe *sortRollupProbe, expr tree.Expr) (flo
 			bounded = false
 			return false
 		}
-		switch name {
-		case "count", "count_if", "starcount":
+		switch fid {
+		case function.COUNT, function.COUNT_IF, function.STARCOUNT:
 			cost += 1
 			stateBytes += 64
-		case "avg", "sum", "bit_and", "bit_or", "bit_xor", "bitagg_and", "bitagg_or",
-			"boolagg_and", "boolagg_or":
+		case function.AVG, function.SUM, function.BIT_AND, function.BIT_OR, function.BIT_XOR,
+			function.BITAGG_AND, function.BITAGG_OR, function.BOOLAGG_AND, function.BOOLAGG_OR:
 			cost += 2
 			stateBytes += 64
-		case "min", "max", "any_value":
+		case function.MIN, function.MAX, function.ANY_VALUE:
 			// A base row width is not a maximum for an expression such as
 			// REPEAT or a variable-width column. Bind the arguments in the
 			// isolated probe and accept only fixed-width result types.
@@ -770,16 +771,16 @@ func sortRollupExprAggregateProfile(probe *sortRollupProbe, expr tree.Expr) (flo
 			}
 			cost += 2
 			stateBytes += 64
-		case "std", "stddev", "stddev_pop", "stddev_samp", "var_pop", "var_samp", "variance",
-			"corr", "covar_pop", "covar_sample":
+		case function.STDDEV_POP, function.STDDEV_SAMPLE, function.VAR_POP, function.VAR_SAMPLE,
+			function.CORR, function.COVAR_POP, function.COVAR_SAMPLE:
 			cost += 4
 			stateBytes += 128
-		case "approx_count", "approx_count_distinct", "hll_add_agg", "hll_add", "hll_merge":
+		case function.APPROX_COUNT, function.APPROX_COUNT_DISTINCT, function.HLL_ADD_AGG, function.HLL_MERGE_AGG:
 			cost += 5
 			stateBytes += 16 * 1024
-		case "group_concat", "json_arrayagg", "json_objectagg", "array_agg", "median",
-			"percentile_cont", "percentile_disc", "approx_percentile", "bitmap_construct_agg",
-			"bitmap_or":
+		case function.GROUP_CONCAT, function.JSON_ARRAYAGG, function.JSON_OBJECTAGG, function.MEDIAN,
+			function.PERCENTILE_CONT, function.PERCENTILE_DISC, function.APPROX_PERCENTILE,
+			function.BITMAP_CONSTRUCT_AGG, function.BITMAP_OR_AGG:
 			// These states can grow with input values or cardinality. The sort
 			// executor materializes all groups, so a fixed slot estimate is not
 			// a safe admission bound.

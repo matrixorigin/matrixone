@@ -911,6 +911,10 @@ func TestTPCHCastStringWidthAdmission(t *testing.T) {
 		{name: "varchar narrowing", input: varchar6, output: &planpb.Type{Id: int32(types.T_varchar), Width: 3}, want: false},
 		{name: "char target", input: varchar6, output: &planpb.Type{Id: int32(types.T_char), Width: 25}, want: false},
 		{name: "char source", input: char6, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: false},
+		// A RuneX source casts as the CHAR / VARCHAR it stands for.
+		{name: "rune varchar source", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindVarchar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: true},
+		{name: "rune varchar narrowing", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindVarchar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 1}, want: false},
+		{name: "rune char source", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindChar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, tpchCastTypes(tc.input, tc.output))
@@ -1089,6 +1093,79 @@ func TestExporterValidationGuards(t *testing.T) {
 		q.Steps[0] = 1
 		_, err = ExportEmbeddedMO(q, NewEmbeddedExportProfile(0))
 		require.Error(t, err)
+	}
+}
+
+// Sirius orders and matches text by its bytes. MO orders utf8mb4_general_ci
+// text, and matches it with LIKE, case-folded ('a' sorts before 'B'); its
+// scalar comparisons and grouping keep the byte domain. Only the folded uses
+// stay on the CPU.
+func TestExportKeepsCaseInsensitiveTextOffSirius(t *testing.T) {
+	for _, tc := range []struct {
+		sql      string
+		eligible bool
+	}{
+		{"select c_name from tpch.customer", true},
+		{"select substring(c_phone, 1, 2) as prefix from tpch.customer", true},
+		{"select c_custkey from tpch.customer order by c_name", false},
+		{"select c_name, count(*) from tpch.customer group by c_name", true},
+		{"select c_name = 'Customer#000000001' as hit from tpch.customer", true},
+		{"select c_name > 'Customer#000000001' as later from tpch.customer", true},
+		{"select c_name like '%#0000000%' as hit from tpch.customer", false},
+		{"select c_name like 'Customer#%' as hit from tpch.customer", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			query := boundSQLQuery(t, tc.sql)
+			// Control: the same plan over bytewise text is eligible.
+			_, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(0))
+			require.NoError(t, err)
+
+			foldText(query)
+			_, err = ExportEmbeddedMO(query, NewEmbeddedExportProfile(0))
+			if tc.eligible {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.True(t, IsNotEligible(err), "%v", err)
+		})
+	}
+}
+
+// foldText gives every text type in query utf8mb4_general_ci.
+func foldText(query *planpb.Query) {
+	fold := func(t *planpb.Type) {
+		switch types.T(t.Id) { // typeswitch:partial the text types TPC-H binds
+		case types.T_char, types.T_varchar:
+			t.Charset = uint32(types.CharsetUTF8)
+		}
+	}
+	var expr func(*planpb.Expr)
+	expr = func(x *planpb.Expr) {
+		if x == nil {
+			return
+		}
+		fold(&x.Typ)
+		if f := x.GetF(); f != nil {
+			for _, arg := range f.Args {
+				expr(arg)
+			}
+		}
+	}
+	for _, n := range query.Nodes {
+		if n.TableDef != nil {
+			for _, c := range n.TableDef.Cols {
+				fold(&c.Typ)
+			}
+		}
+		for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.GroupBy, n.AggList, n.OnList} {
+			for _, x := range list {
+				expr(x)
+			}
+		}
+		for _, o := range n.OrderBy {
+			expr(o.Expr)
+		}
 	}
 }
 

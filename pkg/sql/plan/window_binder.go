@@ -1497,6 +1497,9 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 			return nil, err
 		}
 	}
+	if err := SplitAggregateConfig(b.GetContext(), windowFunc.GetF()); err != nil {
+		return nil, err
+	}
 
 	if colPos, ok := ctx.windowByAst[astStr]; ok {
 		return buildWindowColRefExpr(ctx, ctx.windows[colPos].Typ, colPos), nil
