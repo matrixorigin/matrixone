@@ -917,7 +917,7 @@ func (s *service) unlockRemoteLockTable(
 	}
 	recordedBind, touched := holder.tableBinds[bind.Table]
 	if !touched {
-		recordedBind, touched = holder.tableBindIntents[bind.Table]
+		recordedBind, touched = holder.intentBind(bind.Table)
 	}
 	if !touched {
 		return nil
@@ -1035,7 +1035,7 @@ func (s *service) unlockRemoteLockTables(
 			}
 			recorded, touched := holder.tableBinds[bind.Table]
 			if !touched {
-				recorded, touched = holder.tableBindIntents[bind.Table]
+				recorded, touched = holder.intentBind(bind.Table)
 			}
 			if touched && !recorded.Equal(bind) {
 				return moerr.NewInternalErrorNoCtx(
@@ -1277,7 +1277,7 @@ func (s *service) adoptRemoteHandoffLockTableRefs(
 			recordedBind, holdsTable := holder.tableBinds[bind.Table]
 			_, ownsRef := holder.tableBindIntents[bind.Table]
 			if holdsTable && recordedBind.Equal(bind) && !ownsRef {
-				holder.tableBindIntents[bind.Table] = recordedBind
+				holder.tableBindIntents[bind.Table] = bindIntent{LockTable: recordedBind}
 				adopted = true
 			}
 		}
@@ -1555,7 +1555,7 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 	key := makeRemoteBindKey(bind)
 	if holder := txn.lockHolders[bind.Group]; holder != nil {
 		if recorded, ok := holder.tableBindIntents[bind.Table]; ok {
-			if makeRemoteBindKey(recorded) != key {
+			if makeRemoteBindKey(recorded.LockTable) != key {
 				return false
 			}
 			s.mu.RLock()
@@ -1565,11 +1565,8 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 				return false
 			}
 			if _, held := holder.tableBinds[bind.Table]; !held {
-				extra := holder.ensureExtra()
-				if extra.sharedBindIntents == nil {
-					extra.sharedBindIntents = make(map[uint64]struct{})
-				}
-				extra.sharedBindIntents[bind.Table] = struct{}{}
+				recorded.shared = true
+				holder.tableBindIntents[bind.Table] = recorded
 			}
 			return true
 		}
@@ -1605,10 +1602,8 @@ func (s *service) releaseRedirectedBind(txn *activeTxn, bind pb.LockTable) {
 	if _, held := h.tableBinds[bind.Table]; held || txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
 		return
 	}
-	if h.extra != nil {
-		if _, shared := h.extra.sharedBindIntents[bind.Table]; shared {
-			return
-		}
+	if h.tableBindIntents[bind.Table].shared {
+		return
 	}
 	delete(h.tableBindIntents, bind.Table)
 	s.mu.Lock()

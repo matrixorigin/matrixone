@@ -3399,7 +3399,7 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 				s.releaseRedirectedBind(txn, bind)
 				require.NotContains(t, h.tableBindIntents, bind.Table)
 				require.NotContains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
-				require.Equal(t, other, h.tableBindIntents[other.Table])
+				require.Equal(t, other, h.tableBindIntents[other.Table].LockTable)
 				require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(other))
 				return
 			case "overlap":
@@ -3414,8 +3414,88 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 				txn.closing.Store(true)
 			}
 			s.releaseRedirectedBind(txn, bind)
-			require.Equal(t, bind, h.tableBindIntents[bind.Table])
+			require.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
 			require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
+		})
+	}
+}
+
+// Hold one owner reply until another transaction has published the replacement
+// bind. A delayed grant and a lost reply must both retain the old cleanup route.
+type delayedRestartClient struct {
+	Client
+	arrived, resume chan struct{}
+	outcome         string
+}
+
+func (c *delayedRestartClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	resp, err := c.Client.Send(ctx, req)
+	if req.Method != pb.Method_Lock || string(req.Lock.TxnID) != "slow" || err != nil || resp.NewBind == nil {
+		return resp, err
+	}
+	close(c.arrived)
+	select {
+	case <-c.resume:
+	case <-ctx.Done():
+		releaseResponse(resp)
+		return nil, ctx.Err()
+	}
+	switch c.outcome {
+	case "lost":
+		releaseResponse(resp)
+		return nil, syscall.ECONNRESET
+	case "grant":
+		resp.NewBind = nil
+		resp.Lock.Result.LockedOn = req.LockTable
+	}
+	return resp, nil
+}
+
+func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
+	for _, outcome := range []string{"redirect", "lost", "grant"} {
+		t.Run(outcome, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner", "origin"}, func(alloc *lockTableAllocator, services []*service) {
+				owner, origin := services[0], services[1]
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				ts, uuid := parseServiceID(owner.serviceID)
+				old := alloc.Get(getServiceIdentifier(uuid, ts-1), 0, 1, 1, pb.Sharding_None)
+				remote := origin.createLockTableByBind(old).(*remoteLockTable)
+				client := &delayedRestartClient{Client: remote.client, arrived: make(chan struct{}), resume: make(chan struct{}), outcome: outcome}
+				remote.client = client
+				origin.tableGroups.set(0, 1, remote)
+				lock := func(id string) error {
+					_, err := origin.Lock(ctx, 1, [][]byte{[]byte(id)}, []byte(id), pb.LockOptions{Granularity: pb.Granularity_Row, Mode: pb.LockMode_Exclusive, Policy: pb.WaitPolicy_Wait})
+					return err
+				}
+				for _, id := range []string{"slow", "fast", "fresh"} {
+					defer func() { assert.NoError(t, origin.Unlock(ctx, []byte(id), timestamp.Timestamp{})) }()
+				}
+				done := make(chan error, 1)
+				go func() { done <- lock("slow") }()
+				select {
+				case <-client.arrived:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				fast := lock("fast")
+				close(client.resume)
+				require.ErrorIs(t, <-done, ErrLockTableBindChanged)
+				require.ErrorIs(t, fast, ErrLockTableBindChanged)
+				require.NoError(t, lock("fast"))
+				require.NoError(t, lock("fresh"))
+				if outcome == "redirect" {
+					require.NoError(t, lock("slow"))
+					return
+				}
+				require.ErrorIs(t, lock("slow"), ErrLockTableBindChanged)
+				txn := origin.activeTxnHolder.getActiveTxn([]byte("slow"), false, "")
+				require.NotNil(t, txn)
+				txn.Lock()
+				defer txn.Unlock()
+				require.True(t, txn.isRemoteUnlockRequiredLocked(0, 1))
+				require.Equal(t, old, txn.lockHolders[0].tableBinds[1])
+			})
 		})
 	}
 }

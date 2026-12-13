@@ -46,13 +46,24 @@ type tableLockHolder struct {
 	// doubles the common holder allocation size and regresses Lock+Unlock.
 	extra *tableLockHolderExtra
 	// tableBindIntents is common admission bookkeeping and remains inline.
-	tableBindIntents map[uint64]pb.LockTable
+	tableBindIntents map[uint64]bindIntent
+}
+
+// A bind intent is owned by one transaction and table. Only the first
+// outstanding remote RPC can prove that the intent never became a grant.
+type bindIntent struct {
+	pb.LockTable
+	shared         bool
+	awaitingReply  bool
+	ownerRestarted bool
+}
+
+func (h *tableLockHolder) intentBind(table uint64) (pb.LockTable, bool) {
+	intent, ok := h.tableBindIntents[table]
+	return intent.LockTable, ok
 }
 
 type tableLockHolderExtra struct {
-	// Only overlapping remote attempts without a recorded grant need this
-	// marker. A redirect for one cannot settle another request on that table.
-	sharedBindIntents    map[uint64]struct{}
 	nonCoarsenableTables map[uint64]struct{}
 	// coarsenedTables records authoritative owner tables whose exact Exclusive
 	// ownership has already crossed the cumulative key budget and committed as
@@ -130,7 +141,6 @@ func (h *tableLockHolder) uncertainLockKeys() map[uint64]map[string]struct{} {
 
 func (h *tableLockHolder) clearExtraIfEmpty() {
 	if h.extra != nil &&
-		len(h.extra.sharedBindIntents) == 0 &&
 		len(h.extra.nonCoarsenableTables) == 0 &&
 		len(h.extra.coarsenedTables) == 0 &&
 		len(h.extra.ownerLocalWaitSnapshots) == 0 &&
@@ -1052,7 +1062,7 @@ func (txn *activeTxn) lockTableBindTouched(bind pb.LockTable) bool {
 	if _, ok := h.tableBindIntents[bind.Table]; ok {
 		return false
 	}
-	h.tableBindIntents[bind.Table] = bind
+	h.tableBindIntents[bind.Table] = bindIntent{LockTable: bind}
 	return true
 }
 
@@ -1068,7 +1078,7 @@ func (txn *activeTxn) iterLockTableBindsLocked(
 		}
 		for table, bind := range h.tableBindIntents {
 			if _, ok := h.tableBinds[table]; !ok {
-				fn(group, table, bind)
+				fn(group, table, bind.LockTable)
 			}
 		}
 	}
@@ -1402,6 +1412,19 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 		return false
 	}
 
+	// A concurrent redirect can publish the restarted owner before our own
+	// reply arrives. Let that RPC settle its intent under txn.Lock before
+	// publishing any result. Other ownership changes still cancel immediately.
+	if !actualOK && intent.awaitingReply && !intent.shared && bind.Valid &&
+		intent.AllocatorID == bind.AllocatorID && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
+		oldTS, oldID := parseServiceID(intent.ServiceID)
+		newTS, newID := parseServiceID(bind.ServiceID)
+		if oldTS > 0 && newTS > oldTS && oldID == newID {
+			intent.ownerRestarted = true
+			h.tableBindIntents[bind.Table] = intent
+			return false
+		}
+	}
 	txn.markBindChangedLocked(logger)
 	return true
 }
@@ -1418,11 +1441,15 @@ func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, logger *log.MOLo
 	actual, actualOK := h.tableBinds[bind.Table]
 	intent, intentOK := h.tableBindIntents[bind.Table]
 	actualMatches := actualOK && makeRemoteBindKey(actual) == key
-	intentMatches := intentOK && makeRemoteBindKey(intent) == key
+	intentMatches := intentOK && makeRemoteBindKey(intent.LockTable) == key
 	if !actualMatches && !intentMatches {
 		return false
 	}
 
+	// A duplicate refresh may retire the same old generation again.
+	if !actualOK && intent.ownerRestarted && intent.awaitingReply && !intent.shared {
+		return false
+	}
 	txn.markBindChangedLocked(logger)
 	return true
 }
@@ -1723,7 +1750,7 @@ func (txn *activeTxn) getHoldLocksLocked(group uint32) *tableLockHolder {
 	h = &tableLockHolder{
 		tableKeys:        make(map[uint64]*cowSlice),
 		tableBinds:       make(map[uint64]pb.LockTable),
-		tableBindIntents: make(map[uint64]pb.LockTable),
+		tableBindIntents: make(map[uint64]bindIntent),
 	}
 	txn.lockHolders[group] = h
 	return h

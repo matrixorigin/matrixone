@@ -153,6 +153,13 @@ func (l *remoteLockTable) lock(
 		return
 	}
 	txnGeneration := txn.generation
+	first := opts.firstRemoteBind != nil && req.Method != pb.Method_TryLock
+	if first {
+		h := txn.lockHolders[l.bind.Group]
+		intent := h.tableBindIntents[l.bind.Table]
+		intent.awaitingReply = true
+		h.tableBindIntents[l.bind.Table] = intent
+	}
 
 	// rpc maybe wait too long, to avoid deadlock, we need unlock txn, and lock again
 	// after rpc completed
@@ -219,6 +226,28 @@ func (l *remoteLockTable) lock(
 		cb(pb.Result{}, ErrTxnNotFound)
 		return
 	}
+	if first {
+		h := txn.lockHolders[l.bind.Group]
+		intent := h.tableBindIntents[l.bind.Table]
+		if !txn.bindChanged && err == nil && resp.NewBind != nil {
+			opts.firstRemoteBind.releaseRedirectedBind(txn, l.bind)
+		}
+		if _, retained := h.tableBindIntents[l.bind.Table]; retained {
+			intent.awaitingReply = false
+			h.tableBindIntents[l.bind.Table] = intent
+			if intent.ownerRestarted {
+				// No definite rejection: preserve the cleanup route even for a lost
+				// response, and never expose a grant from the previous incarnation.
+				txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
+				trackErr := txn.ensureRemoteLockTableTracked(l.bind.Group, l.bind, req.Lock.Rows, req.Lock.Options, false, l.logger)
+				txn.markBindChangedLocked(l.logger)
+				if trackErr != nil {
+					cb(pb.Result{}, errors.Join(ErrLockTableBindChanged, trackErr))
+					return
+				}
+			}
+		}
+	}
 	// A complete negative acknowledgement may follow a partial grant. Record
 	// the physical cleanup route before any origin-side bind fence can suppress
 	// it. The table-scoped route is bounded and the owner remains authoritative
@@ -279,9 +308,6 @@ func (l *remoteLockTable) lock(
 
 	if err == nil {
 		if resp.NewBind != nil {
-			if s := opts.firstRemoteBind; s != nil && req.Method != pb.Method_TryLock {
-				s.releaseRedirectedBind(txn, l.bind)
-			}
 			txn.Unlock()
 			err = l.maybeHandleBindChanged(ctx, resp)
 			txn.Lock()

@@ -567,7 +567,7 @@ func TestLockTableBindTouchedTracksFenceIntentOnly(t *testing.T) {
 
 		h := txn.getHoldLocksLocked(bind.Group)
 		assert.Empty(t, h.tableBinds)
-		assert.Equal(t, bind, h.tableBindIntents[bind.Table])
+		assert.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
 
 		refs := make(map[uint32]map[uint64]uint64)
 		txn.incLockTableRef(refs, bind.ServiceID)
