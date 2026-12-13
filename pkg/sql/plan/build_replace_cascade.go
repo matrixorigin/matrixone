@@ -25,14 +25,22 @@ type cascadeTable struct {
 	def *TableDef
 }
 
-// A schema cycle makes a repeated table a new frontier, even when none of its
-// rows are cyclic. In an all-CASCADE graph, discover the complete set of
-// (table ID, row ID) pairs before assigning one delete writer per table.
-// Other action graphs retain their existing planner.
-func (builder *QueryBuilder) buildCyclicReplaceCascade(
-	bindCtx *BindContext, root *dmlPlanCtx, rootTag, replaceStep int32,
-) (bool, error) {
-	tables := []cascadeTable{{root.objRef, root.tableDef}}
+type replaceCascadeGraph struct {
+	tables []cascadeTable
+	edges  map[uint64][]updateParentForeignKey
+}
+
+// Only cross-table cycles made entirely of CASCADE edges use snapshot closure.
+func (builder *QueryBuilder) findCyclicReplaceCascade(
+	bindCtx *BindContext, ref *ObjectRef, def *TableDef,
+) (*replaceCascadeGraph, error) {
+	if len(def.RefChildTbls) == 0 {
+		return nil, nil
+	}
+	if enabled, err := IsForeignKeyChecksEnabled(builder.compCtx); err != nil || !enabled {
+		return nil, err
+	}
+	tables := []cascadeTable{{ref, def}}
 	edges := make(map[uint64][]updateParentForeignKey)
 	active := make(map[uint64]bool)
 	var cycle, otherAction bool
@@ -67,9 +75,65 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 		}
 		return nil
 	}
-	if err := visit(root.tableDef); err != nil || !cycle || otherAction {
-		return false, err
+	if err := visit(def); err != nil || !cycle || otherAction {
+		return nil, err
 	}
+	return &replaceCascadeGraph{tables: tables, edges: edges}, nil
+}
+
+func (builder *QueryBuilder) guardCyclicReplaceSource(bindCtx *BindContext, inputID int32) (int32, error) {
+	ctx := builder.GetContext()
+	count, err := BindFuncExprImplByPlanExpr(ctx, "count", []*Expr{makePlan2Int64ConstExprWithType(1)})
+	if err != nil {
+		return 0, err
+	}
+	tag := builder.genNewBindTag()
+	atMostOne, err := BindFuncExprImplByPlanExpr(ctx, "<=", []*Expr{
+		GetColExpr(count.Typ, tag, 0), makePlan2Int64ConstExprWithType(1),
+	})
+	if err != nil {
+		return 0, err
+	}
+	check, err := BindFuncExprImplByPlanExpr(ctx, "assert", []*Expr{
+		atMostOne,
+		makePlan2StringConstExprWithType("multi-row REPLACE on cyclic foreign key CASCADE"),
+		makePlan2StringConstExprWithType("unsupported_dml"),
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	// Count at most two offered rows before defaults, auto-increment and
+	// conflict lookup. The whole partition must be read before any row passes.
+	// A separate LIMIT preserves pagination already bound on the source.
+	limited := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_SORT, Children: []int32{inputID}, Limit: makePlan2Uint64ConstExprWithType(2),
+	}, bindCtx)
+	window := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_WINDOW, Children: []int32{limited}, BindingTags: []int32{tag},
+		WinSpecList: []*Expr{{
+			Typ: count.Typ,
+			Expr: &plan.Expr_W{W: &plan.WindowSpec{
+				WindowFunc: count,
+				Name:       "count",
+				Frame: &plan.FrameClause{
+					Type:  plan.FrameClause_ROWS,
+					Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true},
+					End:   &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, UnBounded: true},
+				},
+			}},
+		}},
+	}, bindCtx)
+	return builder.appendNode(&plan.Node{
+		NodeType: plan.Node_ASSERT, Children: []int32{window}, FilterList: []*Expr{check},
+	}, bindCtx), nil
+}
+
+// Discover (table ID, row ID) pairs before assigning one delete writer per table.
+func (builder *QueryBuilder) buildCyclicReplaceCascade(
+	bindCtx *BindContext, root *dmlPlanCtx, rootTag, replaceStep int32, graph *replaceCascadeGraph,
+) error {
+	tables, edges := graph.tables, graph.edges
 
 	// These streams feed both discovery and the writes that depend on it.
 	builder.qry.Nodes[builder.qry.Steps[root.sourceStep]].ExtraOptions = materialized.CTESinkOption
@@ -80,7 +144,7 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 	rootID := GetColExpr(rowIDType, rootTag, int32(root.rowIdPos))
 	notNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{DeepCopyExpr(rootID)})
 	if err != nil {
-		return false, err
+		return err
 	}
 	rootScan = builder.appendNode(&Node{
 		NodeType: plan.Node_FILTER, Children: []int32{rootScan}, FilterList: []*Expr{notNull},
@@ -104,14 +168,14 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 			feedback = append(feedback, frontier)
 			parentRows, parentTag, err := builder.appendCascadeTableRows(bindCtx, parent, frontier)
 			if err != nil {
-				return false, err
+				return err
 			}
 			child := cascadeTable{edge.childObjRef, edge.childTableDef}
 			childTag := builder.genNewBindTag()
 			childScan := builder.appendCascadeTableScan(bindCtx, child, childTag)
 			predicates, err := builder.cascadeFKMatch(child.def, childTag, parent.def, parentTag, edge.fk)
 			if err != nil {
-				return false, err
+				return err
 			}
 			// Keep the recursive input on the probe side so its end-of-round batches reach the sink.
 			childRows := builder.appendNode(&Node{
@@ -122,7 +186,7 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 			childRows, err = appendRecursiveCascadeLockNode(builder, bindCtx,
 				&dmlPlanCtx{objRef: child.ref, tableDef: child.def, sourceTag: childTag}, childRows)
 			if err != nil {
-				return false, err
+				return err
 			}
 			member := builder.appendNode(&Node{
 				NodeType: plan.Node_PROJECT, Children: []int32{childRows}, BindingTags: []int32{cteTag},
@@ -146,29 +210,29 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 		reached := builder.appendTaggedSinkScan(bindCtx, reachedStep, builder.genNewBindTag())
 		rows, tag, err := builder.appendCascadeTableRows(bindCtx, table, reached)
 		if err != nil {
-			return false, err
+			return err
 		}
 		rowIDPos := getRowIdPos(table.def)
 		if table.def.TblId == root.tableDef.TblId {
 			rows, err = appendExcludeSelfReferCascadeRoots(builder, bindCtx, rows, tag, int32(rowIDPos),
 				root.sourceStep, rootTag, int32(root.rowIdPos))
 			if err != nil {
-				return false, err
+				return err
 			}
 		}
 		step := builder.appendCascadeMaterialization(bindCtx, rows, tag)
 		if err = builder.checkReplaceCascadeParent(bindCtx, root.tableDef, replaceStep, table, step); err != nil {
-			return false, err
+			return err
 		}
 		if err = buildDeletePlans(builder.compCtx, builder, bindCtx, &dmlPlanCtx{
 			objRef: table.ref, tableDef: table.def, sourceStep: step, sourceTag: tag,
 			rowIdPos: rowIDPos, isFkRecursionCall: true, cascadeClosureResolved: true,
 		}); err != nil {
-			return false, err
+			return err
 		}
 	}
 	builder.qry.HasForeignKeyAction = true
-	return true, nil
+	return nil
 }
 
 func (builder *QueryBuilder) appendCascadeMaterialization(bindCtx *BindContext, rows, tag int32) int32 {

@@ -7,7 +7,27 @@ create table b (id int primary key, a_id int, constraint fk_b_a foreign key (a_i
 insert into a values (1, null), (2, 1);
 insert into b values (1, 1), (2, 2);
 set session foreign_key_checks = 1;
-replace into a values (1, null);
+-- A later replacement would cascade to an earlier replacement image.
+replace into a values (3, 1), (1, null);
+replace into a values (1, null), (1, null);
+prepare cyclic_values from 'replace into a values (?, ?), (?, ?)';
+set @new_id = 3, @parent_id = 1, @root_id = 1, @no_parent = null;
+execute cyclic_values using @new_id, @parent_id, @root_id, @no_parent;
+deallocate prepare cyclic_values;
+create table offered (id int primary key, b_id int);
+insert into offered values (1, null), (3, 1);
+replace into a select * from offered order by id desc;
+prepare cyclic_select from 'replace into a select * from offered where id <= ? order by id desc';
+execute cyclic_select using @new_id;
+set @empty_id = 0;
+execute cyclic_select using @empty_id;
+-- @session:id=1{
+use fk_issue_33667;
+select * from a order by id;
+select * from b order by id;
+-- @session}
+execute cyclic_select using @root_id;
+deallocate prepare cyclic_select;
 -- @session:id=1{
 use fk_issue_33667;
 select * from a order by id;
@@ -53,7 +73,7 @@ create table p (id int primary key, v int);
 create table c (id int primary key, p_id int, foreign key (p_id) references p(id) on delete cascade);
 insert into p values (1, 10), (2, 20);
 insert into c values (1, 1), (2, 2);
-replace into p values (1, 11);
+replace into p values (1, 11), (3, 30);
 -- @session:id=1{
 use fk_issue_33667;
 select * from p order by id;
