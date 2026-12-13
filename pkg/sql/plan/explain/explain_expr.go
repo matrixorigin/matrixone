@@ -17,7 +17,6 @@ package explain
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
@@ -475,11 +474,10 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 
 	switch layout {
 	case function.STANDARD_FUNCTION:
-		if funcExpr.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
+		if funcExpr.GetAggConfig().GetGroupConcat().GetConcatArgCount() > 0 {
 			return explainOrderedGroupConcat(ctx, funcExpr, options, buf)
 		}
-		if funcName == "percentile_cont" || funcName == "percentile_disc" ||
-			(funcName == "approx_percentile" && len(funcExpr.AggConfig) > 0) {
+		if funcExpr.GetAggConfig().GetPercentile().GetWithinGroup() {
 			return explainOrderedPercentile(ctx, funcExpr, options, buf)
 		}
 		buf.WriteString(funcExpr.Func.GetObjName() + "(")
@@ -492,9 +490,9 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 			if err != nil {
 				return err
 			}
-		} else if len(funcExpr.Args) > 0 {
+		} else if args := plan2.AggregateCallArgs(funcExpr); len(args) > 0 {
 			var first = true
-			for _, v := range funcExpr.Args {
+			for _, v := range args {
 				if !first {
 					buf.WriteString(", ")
 				}
@@ -723,19 +721,20 @@ func explainOrderedPercentile(
 	options *ExplainOptions,
 	buf *bytes.Buffer,
 ) error {
-	if len(funcExpr.Args) != 2 {
+	cfg := funcExpr.GetAggConfig().GetPercentile()
+	if len(funcExpr.Args) != 1 || cfg == nil || cfg.Fraction == nil {
 		return moerr.NewInvalidInput(ctx, "invalid ordered percentile arguments")
 	}
 	buf.WriteString(funcExpr.Func.GetObjName())
 	buf.WriteString("(")
-	if err := describeExpr(ctx, funcExpr.Args[1], options, buf); err != nil {
+	if err := describeExpr(ctx, cfg.Fraction, options, buf); err != nil {
 		return err
 	}
 	buf.WriteString(") WITHIN GROUP (ORDER BY ")
 	if err := describeExpr(ctx, funcExpr.Args[0], options, buf); err != nil {
 		return err
 	}
-	if len(funcExpr.AggConfig) > 0 && funcExpr.AggConfig[0] != 0 {
+	if cfg.Descending {
 		buf.WriteString(" DESC")
 	} else {
 		buf.WriteString(" ASC")
@@ -750,16 +749,13 @@ func explainOrderedGroupConcat(
 	options *ExplainOptions,
 	buf *bytes.Buffer,
 ) error {
-	concatArgCount, orderArgIndexes, orderFlags, separator, err :=
-		decodeGroupConcatOrderConfig(funcExpr.AggConfig)
-	if err != nil {
-		return err
-	}
-	if concatArgCount < 1 || len(orderArgIndexes) != len(orderFlags) {
+	cfg := funcExpr.GetAggConfig().GetGroupConcat()
+	concatArgCount := int(cfg.GetConcatArgCount())
+	if concatArgCount < 1 || concatArgCount > len(funcExpr.Args) || len(cfg.Order) == 0 {
 		return moerr.NewInvalidInput(ctx, "invalid group_concat order config")
 	}
-	for _, index := range orderArgIndexes {
-		if int(index) >= len(funcExpr.Args) {
+	for _, key := range cfg.Order {
+		if int(key.ArgIndex) >= len(funcExpr.Args) {
 			return moerr.NewInvalidInput(ctx, "invalid group_concat order argument index")
 		}
 	}
@@ -773,19 +769,19 @@ func explainOrderedGroupConcat(
 		if i > 0 {
 			buf.WriteString(", ")
 		}
-		if err = describeExpr(ctx, funcExpr.Args[i], options, buf); err != nil {
+		if err := describeExpr(ctx, funcExpr.Args[i], options, buf); err != nil {
 			return err
 		}
 	}
 	buf.WriteString(" ORDER BY ")
-	for i, flagByte := range orderFlags {
+	for i, key := range cfg.Order {
 		if i > 0 {
 			buf.WriteString(", ")
 		}
-		if err = describeExpr(ctx, funcExpr.Args[orderArgIndexes[i]], options, buf); err != nil {
+		if err := describeExpr(ctx, funcExpr.Args[key.ArgIndex], options, buf); err != nil {
 			return err
 		}
-		flag := plan.OrderBySpec_OrderByFlag(flagByte)
+		flag := plan.OrderBySpec_OrderByFlag(key.Flag)
 		if flag&plan.OrderBySpec_DESC != 0 {
 			buf.WriteString(" DESC")
 		} else {
@@ -798,55 +794,7 @@ func explainOrderedGroupConcat(
 		}
 	}
 	buf.WriteString(" SEPARATOR '")
-	buf.WriteString(strings.ReplaceAll(separator, "'", "''"))
+	buf.WriteString(strings.ReplaceAll(cfg.Separator, "'", "''"))
 	buf.WriteString("')")
 	return nil
-}
-
-func decodeGroupConcatOrderConfig(config []byte) (int, []uint32, []byte, string, error) {
-	const (
-		fixedFieldSize = 4
-	)
-	if len(config) < 1+3*fixedFieldSize || (config[0] != 1 && config[0] != 2) {
-		return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order config")
-	}
-	offset := 1
-	concatArgCount := int(binary.BigEndian.Uint32(config[offset : offset+fixedFieldSize]))
-	offset += fixedFieldSize
-	orderArgCount := int(binary.BigEndian.Uint32(config[offset : offset+fixedFieldSize]))
-	offset += fixedFieldSize
-	if orderArgCount < 1 || orderArgCount > len(config)-offset-fixedFieldSize {
-		return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order config")
-	}
-	orderFlags := config[offset : offset+orderArgCount]
-	const validFlags = byte(plan.OrderBySpec_ASC | plan.OrderBySpec_DESC |
-		plan.OrderBySpec_NULLS_FIRST | plan.OrderBySpec_NULLS_LAST)
-	for _, flag := range orderFlags {
-		if flag&^validFlags != 0 ||
-			flag&byte(plan.OrderBySpec_ASC) != 0 && flag&byte(plan.OrderBySpec_DESC) != 0 ||
-			flag&byte(plan.OrderBySpec_NULLS_FIRST) != 0 && flag&byte(plan.OrderBySpec_NULLS_LAST) != 0 {
-			return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order flag")
-		}
-	}
-	offset += orderArgCount
-	orderArgIndexes := make([]uint32, orderArgCount)
-	if config[0] == 1 {
-		for i := range orderArgIndexes {
-			orderArgIndexes[i] = uint32(concatArgCount + i)
-		}
-	} else {
-		if orderArgCount > (len(config)-offset-fixedFieldSize)/fixedFieldSize {
-			return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order config")
-		}
-		for i := range orderArgIndexes {
-			orderArgIndexes[i] = binary.BigEndian.Uint32(config[offset : offset+fixedFieldSize])
-			offset += fixedFieldSize
-		}
-	}
-	separatorLen := int(binary.BigEndian.Uint32(config[offset : offset+fixedFieldSize]))
-	offset += fixedFieldSize
-	if separatorLen != len(config)-offset {
-		return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order config")
-	}
-	return concatArgCount, orderArgIndexes, orderFlags, string(config[offset:]), nil
 }

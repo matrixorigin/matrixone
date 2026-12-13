@@ -1045,34 +1045,29 @@ func TestAvgDecimal128WideSumStateBoundary(t *testing.T) {
 	})
 }
 
-func TestAvgDecimal128WideSumStateDispatch(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-
-	// Widths above 28 cannot keep the row-count-realistic intermediate sum
-	// inside a Decimal128 accumulator while the mean stays representable, so
-	// AVG must accumulate in the widened Decimal256 state executor.
-	for _, typeCase := range []struct {
-		width, scale int32
-	}{
-		{29, 0}, {30, 2}, {34, 0},
+// TestAvgKeepsSumState: AVG accumulates in SUM's state type for every
+// argument type, so the two overflow alike and a group operator can finish
+// AVG from SUM and COUNT.
+func TestAvgKeepsSumState(t *testing.T) {
+	for _, typ := range []types.Type{
+		types.T_int8.ToType(), types.T_int16.ToType(), types.T_int32.ToType(), types.T_int64.ToType(),
+		types.T_uint8.ToType(), types.T_uint16.ToType(), types.T_uint32.ToType(), types.T_uint64.ToType(),
+		types.T_bit.ToType(), types.T_year.ToType(), types.T_float32.ToType(), types.T_float64.ToType(),
+		// An integer carrying a constant expression's precision.
+		types.New(types.T_int64, 40, 0),
+		types.New(types.T_decimal64, 10, 2), types.New(types.T_decimal64, 16, 2), types.New(types.T_decimal64, 18, 2),
+		types.New(types.T_decimal128, 20, 2), types.New(types.T_decimal128, 28, 0), types.New(types.T_decimal128, 29, 0),
+		types.New(types.T_decimal128, 38, 0), types.New(types.T_decimal256, 40, 4), types.New(types.T_decimal256, 65, 0),
 	} {
-		typ := types.New(types.T_decimal128, typeCase.width, typeCase.scale)
-		exec := makeAvgExec(t, mp, typ)
-		defer exec.Free()
-		requireKernel(t, exec, "sum_avg_decimal", types.T_decimal256)
-		_, retType := exec.TypesInfo()
-		require.Equal(t, AvgReturnType([]types.Type{typ}), retType)
+		sum, err := sumAvgDef(true, []types.Type{typ})
+		require.NoError(t, err)
+		avg, err := sumAvgDef(false, []types.Type{typ})
+		require.NoError(t, err)
+		require.Equal(t, sum.Name, avg.Name, typ.String())
+		require.Equal(t, sum.State[0].Type.Oid, avg.State[0].Type.Oid, typ.String())
+		require.Equal(t, SumReturnType([]types.Type{typ}).Oid, avg.State[0].Type.Oid, typ.String())
+		require.Equal(t, AvgReturnType([]types.Type{typ}), avg.Result, typ.String())
 	}
-
-	// Widths within the accepted unreachable-overflow band keep the
-	// Decimal128 fast executor and its metadata unchanged.
-	typ := types.New(types.T_decimal128, 28, 0)
-	exec := makeAvgExec(t, mp, typ)
-	defer exec.Free()
-	requireKernel(t, exec, "sum_decimal128_fast", types.T_decimal128)
-	_, retType := exec.TypesInfo()
-	require.Equal(t, types.New(types.T_decimal128, 32, 4), retType)
 }
 
 func TestDecimal128AvgFinalizationRejectsNarrowResult(t *testing.T) {
@@ -2788,10 +2783,9 @@ func testSumAvg(t *testing.T,
 	})
 }
 
-// TestAvgDecimal128WideSumStateDispatchPromotedResult covers the promoted
-// branch of avgDecimal128UsesWideSumState: widths whose promoted AVG result
-// is Decimal256 (widths 35..38 at scale 0) must select the wide executor,
-// and the helper classifies both promotion and the width rule directly.
+// TestAvgDecimal128WideSumStateDispatchPromotedResult: widths whose
+// promoted AVG result is Decimal256 (widths 35..38 at scale 0) select the
+// wide executor.
 func TestAvgDecimal128WideSumStateDispatchPromotedResult(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -2806,9 +2800,6 @@ func TestAvgDecimal128WideSumStateDispatchPromotedResult(t *testing.T) {
 		require.Equal(t, AvgReturnType([]types.Type{typ}), retType)
 	}
 
-	require.True(t, avgDecimal128UsesWideSumState(types.New(types.T_decimal128, 35, 0)))
-	require.True(t, avgDecimal128UsesWideSumState(types.New(types.T_decimal128, 29, 2)))
-	require.False(t, avgDecimal128UsesWideSumState(types.New(types.T_decimal128, 28, 0)))
 }
 
 // TestAvgDecimal128WideSumStateBoundaryPromotedResult runs the boundary

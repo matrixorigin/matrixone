@@ -115,7 +115,7 @@ func (builder *QueryBuilder) readCountReport(id int32, parents []int) (scalarCou
 	f := n.AggList[0].GetF()
 	if f == nil || f.Func == nil ||
 		len(f.Args) != 1 || f.Args[0].GetLit() == nil || f.Args[0].GetLit().Isnull ||
-		f.Args[0].GetLit().Src != nil || len(f.AggConfig) != 0 || f.AggConfigType != 0 {
+		f.Args[0].GetLit().Src != nil || f.AggConfig != nil {
 		return r, false
 	}
 	if fid, overload := function.DecodeOverloadID(f.Func.Obj); fid != function.STARCOUNT || overload != 0 {

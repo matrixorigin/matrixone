@@ -1606,14 +1606,10 @@ func (exec *vectorMatmulExec) newState(mp *mpool.MPool, allocation *AllocationAc
 	return newVectorMatmulState(mp, allocation, exec.cfg.nq, exec.cfg.topk)
 }
 
-// SetExtraInformation parses the configuration. With an account attached, which the
+// Configure parses the configuration. With an account attached, which the
 // aggregate factories attach first, the account admits the bound of the parse before it
 // allocates, and keeps the configuration's charge after it.
-func (exec *vectorMatmulExec) SetExtraInformation(partialResult any, _ int) error {
-	raw, ok := partialResult.([]byte)
-	if !ok {
-		return moerr.NewInternalErrorNoCtxf("vector_matmul: unexpected configuration %T", partialResult)
-	}
+func (exec *vectorMatmulExec) Configure(raw []byte) error {
 	// a new configuration replaces the held one; its charge is returned first
 	exec.releaseConfig()
 	var reservation *mpool.CapacityReservation

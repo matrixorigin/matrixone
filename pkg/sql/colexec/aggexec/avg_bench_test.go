@@ -15,6 +15,7 @@
 package aggexec
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -28,7 +29,8 @@ import (
 // a query before AVG was finished from SUM and COUNT ("before": the query's
 // aggregates as they are) with what it runs now ("after": PlanGroupAggregates).
 // The queries are AVG(x) ("avg") and SUM(x), AVG(x) ("sum,avg") over
-// DECIMAL(15,2), SMALLINT, INT, BIGINT and DOUBLE, on a column with no NULLs
+// DECIMAL(15,2), DECIMAL(18,2), DECIMAL(25,2), SMALLINT, INT, BIGINT and
+// DOUBLE, on a column with no NULLs
 // ("plain") or a NULL every 17th row ("nullable"). Executors come from the
 // constructors the operator uses: MakeSingleGroupAgg without GROUP BY
 // ("groups=1"), MakeGroupAgg otherwise. Each fill of hashmap.UnitLimit rows
@@ -49,7 +51,7 @@ var avgBenchShapes = []avgBenchShape{
 }
 
 var avgBenchTypes = []types.Type{
-	types.New(types.T_decimal64, 15, 2),
+	types.New(types.T_decimal64, 15, 2), types.New(types.T_decimal64, 18, 2), types.New(types.T_decimal128, 25, 2),
 	types.T_int16.ToType(), types.T_int32.ToType(), types.T_int64.ToType(), types.T_float64.ToType(),
 }
 
@@ -63,7 +65,11 @@ type avgBenchCase struct {
 }
 
 func (c avgBenchCase) name() string {
-	return c.typ.String() + "/" + c.mode + "/" + c.shape.name + "/" + c.query + "/" + c.kind
+	typ := c.typ.String()
+	if c.typ.Oid.IsDecimal() {
+		typ += fmt.Sprintf("(%d,%d)", c.typ.Width, c.typ.Scale)
+	}
+	return typ + "/" + c.mode + "/" + c.shape.name + "/" + c.query + "/" + c.kind
 }
 
 // avgBenchCases runs fn for every type, column, shape, query and kind.
@@ -85,10 +91,9 @@ func avgBenchCases(b *testing.B, fn func(b *testing.B, c avgBenchCase)) {
 		for _, mode := range []string{"plain", "nullable"} {
 			for _, shape := range avgBenchShapes {
 				for _, query := range queries {
+					// AVG alone over a type whose SUM has no count-free executor
+					// runs as it is: then before and after are the same.
 					after := PlanGroupAggregates(query.aggs, func(*plan.Expr) bool { return true })
-					if !after.Derived() {
-						b.Fatalf("%s over %s runs as it is", query.name, typ)
-					}
 					for _, kind := range []struct {
 						name string
 						plan GroupAggregates
@@ -264,6 +269,8 @@ func avgBenchValue(typ types.Type, v int) any {
 		return int64(v)
 	case types.T_float64:
 		return float64(v) / 4
+	case types.T_decimal128:
+		return types.Decimal128{B0_63: uint64(v)}
 	}
 	return types.Decimal64(v)
 }

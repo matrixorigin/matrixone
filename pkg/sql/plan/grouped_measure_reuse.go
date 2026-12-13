@@ -88,8 +88,7 @@ func groupedMeasurePlainAggregate(n *plan.Node) bool {
 func (builder *QueryBuilder) groupedMeasureTotalSum(sum *plan.Expr) bool {
 	fn := sum.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Args[0].GetCol() == nil ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.AggConfig) != 0 ||
-		fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE || !canonicalBoundFunction(builder.GetContext(), sum, "sum") {
+		uint64(fn.Func.Obj)&function.Distinct != 0 || fn.AggConfig != nil || !canonicalBoundFunction(builder.GetContext(), sum, "sum") {
 		return false
 	}
 	arg := fn.Args[0].Typ

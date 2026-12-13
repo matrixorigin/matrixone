@@ -38,6 +38,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -4011,7 +4012,7 @@ func queryCanSkipStats(qry *plan.Query) bool {
 		if len(agg.AggList) != 1 || len(agg.GroupBy) != 0 {
 			return false
 		}
-		if agg.AggList[0].GetF() == nil || agg.AggList[0].GetF().Func.ObjName != "starcount" {
+		if !IsBuiltinFunction(agg.AggList[0].GetF(), function.STARCOUNT) {
 			return false
 		}
 		scan := qry.Nodes[agg.Children[0]]

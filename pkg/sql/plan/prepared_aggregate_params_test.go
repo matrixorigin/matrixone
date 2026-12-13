@@ -133,8 +133,8 @@ func TestPreparedPercentilePreservesSupportedDecimalConfigType(t *testing.T) {
 			prepare := buildPreparedAggregatePlan(t, tc.sql)
 			fn := findAggregateByName(prepare.Plan.GetQuery(), tc.name)
 			require.NotNil(t, fn)
-			require.Len(t, fn.Args, 2)
-			percentile := fn.Args[1]
+			require.Len(t, fn.Args, 1)
+			percentile := fn.AggConfig.GetPercentile().GetFraction()
 			require.Equal(t, int32(types.T_decimal128), percentile.Typ.Id)
 			require.Equal(t, int32(19), percentile.Typ.Width)
 			require.Equal(t, int32(18), percentile.Typ.Scale)
@@ -145,7 +145,7 @@ func TestPreparedPercentilePreservesSupportedDecimalConfigType(t *testing.T) {
 			require.NoError(t, err)
 			filledFn := findPlanFunctionExpr(filled, tc.name)
 			require.NotNil(t, filledFn)
-			filledPercentile := filledFn.GetF().Args[1]
+			filledPercentile := filledFn.GetF().AggConfig.GetPercentile().GetFraction()
 			require.Equal(t, int32(types.T_decimal128), filledPercentile.Typ.Id)
 			require.Equal(t, int32(19), filledPercentile.Typ.Width)
 			require.Equal(t, int32(18), filledPercentile.Typ.Scale)
@@ -153,7 +153,7 @@ func TestPreparedPercentilePreservesSupportedDecimalConfigType(t *testing.T) {
 			require.Equal(t, int32(types.T_text), filledPercentile.GetF().Args[0].Typ.Id)
 
 			originalFn := findAggregateByName(prepare.Plan.GetQuery(), tc.name)
-			require.Equal(t, percentile, originalFn.Args[1],
+			require.Equal(t, percentile, originalFn.AggConfig.GetPercentile().GetFraction(),
 				"filling one execution must not mutate the cached plan")
 		})
 	}
@@ -186,6 +186,9 @@ func collectParamPositions(expr *planpb.Expr, positions map[int32]struct{}) {
 	if function := expr.GetF(); function != nil {
 		for _, arg := range function.Args {
 			collectParamPositions(arg, positions)
+		}
+		for _, cfg := range function.AggConfig.ConfigExprs() {
+			collectParamPositions(*cfg, positions)
 		}
 		return
 	}
@@ -1125,7 +1128,8 @@ func TestPreparedQuantileExactWeightedParameters(t *testing.T) {
 		require.True(t, PreparedPlanHasPercentileParams(prepare.Plan))
 		fn := findAggregateByName(prepare.Plan.GetQuery(), NameQuantileExactWeighted)
 		require.NotNil(t, fn)
-		require.Len(t, fn.Args, 3)
+		require.Len(t, fn.Args, 2)
+		require.NotNil(t, fn.AggConfig.GetQuantileExactWeighted().GetLevel())
 	})
 
 	t.Run("literal level keeps the plan cacheable", func(t *testing.T) {
@@ -1134,7 +1138,8 @@ func TestPreparedQuantileExactWeightedParameters(t *testing.T) {
 		require.False(t, PreparedPlanHasPercentileParams(prepare.Plan))
 		fn := findAggregateByName(prepare.Plan.GetQuery(), NameQuantileExactWeighted)
 		require.NotNil(t, fn)
-		require.Len(t, fn.Args, 3)
+		require.Len(t, fn.Args, 2)
+		require.NotNil(t, fn.AggConfig.GetQuantileExactWeighted().GetLevel())
 	})
 
 	t.Run("the level argument must be configuration", func(t *testing.T) {

@@ -96,8 +96,8 @@ func TestEmbeddedSiriusEngineMapsRequestAndDelegates(t *testing.T) {
 		AccountID:   7,
 		QueryID:     []byte("query"),
 		Plan:        []byte("plan"),
-		OutputTypes: []planpb.Type{{Id: int32(types.T_int64), Width: 8, NotNullable: true}},
-		Headings:    []string{"answer"},
+		OutputTypes: []planpb.Type{{Id: int32(types.T_int64), Width: 8, NotNullable: true}, {Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindVarchar}},
+		Headings:    []string{"answer", "flag"},
 		Reads: []compile.SiriusReadDescriptor{{
 			BindingID: 9,
 			Database:  "db",
@@ -118,6 +118,9 @@ func TestEmbeddedSiriusEngineMapsRequestAndDelegates(t *testing.T) {
 	require.Equal(t, request.Plan, recorder.request.Plan)
 	require.Equal(t, []siriusbridge.Column{{
 		OID: uint32(types.T_int64), Width: 8, Nullable: false, Name: "answer",
+	}, {
+		// Sirius holds a RuneX as the text of the VARCHAR(2) it stands for.
+		OID: uint32(types.T_varchar), Width: 2, Nullable: true, Name: "flag",
 	}}, recorder.request.Columns)
 	require.Len(t, recorder.request.Reads, 1)
 	mapped := recorder.request.Reads[0]

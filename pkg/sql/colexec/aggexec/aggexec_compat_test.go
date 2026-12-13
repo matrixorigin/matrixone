@@ -218,7 +218,7 @@ func TestAccountedDistinctGroupConcatLegacyIntermediateUsesSingleFallbackOrdinal
 	newExec := func() *groupConcatExec {
 		exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
 		require.NoError(t, exec.SetAllocationAccount(allocation))
-		require.NoError(t, exec.SetExtraInformation(EncodeGroupConcatConfig("|", 4), 0))
+		require.NoError(t, exec.Configure(EncodeGroupConcatConfig("|", 4)))
 		SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
 		require.NoError(t, exec.GroupGrow(1))
 		return exec
@@ -282,7 +282,7 @@ func TestOrderedGroupConcatIntermediateRoundTrip(t *testing.T) {
 	defer orderKeys.Free(mp)
 
 	exec := newGroupConcatExec(mp, info, ",")
-	require.NoError(t, exec.SetExtraInformation(config, 0))
+	require.NoError(t, exec.Configure(config))
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.BatchFill(
 		0,
@@ -294,7 +294,7 @@ func TestOrderedGroupConcatIntermediateRoundTrip(t *testing.T) {
 	require.NoError(t, exec.SaveIntermediateResult(1, [][]uint8{{1}}, &buf))
 
 	restored := newGroupConcatExec(mp, info, ",")
-	require.NoError(t, restored.SetExtraInformation(config, 0))
+	require.NoError(t, restored.Configure(config))
 	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(buf.Bytes()), mp))
 
 	results, err := restored.Flush()
@@ -328,7 +328,7 @@ func TestGroupConcatUntrustedEmptyPartialForcesFallbackOrdinal(t *testing.T) {
 	require.NoError(t, remote.SaveIntermediateResultOfChunk(0, &encoded))
 
 	target := newGroupConcatExec(mp, info, "|")
-	require.NoError(t, target.SetExtraInformation(EncodeGroupConcatConfig("|", 4), 0))
+	require.NoError(t, target.Configure(EncodeGroupConcatConfig("|", 4)))
 	require.NoError(t, target.UnmarshalFromReader(bytes.NewReader(encoded.Bytes()), mp))
 	require.False(t, GroupConcatSourceRowsTrusted(target))
 	SetGroupConcatMultiGroupContext(target, true)
@@ -338,7 +338,7 @@ func TestGroupConcatUntrustedEmptyPartialForcesFallbackOrdinal(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(values, []byte("bbb"), false, mp))
 	defer values.Free(mp)
 	trusted := newGroupConcatExec(mp, info, "|")
-	require.NoError(t, trusted.SetExtraInformation(EncodeGroupConcatConfig("|", 4), 0))
+	require.NoError(t, trusted.Configure(EncodeGroupConcatConfig("|", 4)))
 	require.NoError(t, trusted.GroupGrow(1))
 	// Deliberately use a disjoint producer namespace. If the receiver ever
 	// treats the mixed state as trusted, the truncation would be reported as
@@ -352,7 +352,7 @@ func TestGroupConcatUntrustedEmptyPartialForcesFallbackOrdinal(t *testing.T) {
 	// first. This is the ordering used by a coordinator that receives local
 	// state before a second CN's empty/NULL-only state.
 	reverse := newGroupConcatExec(mp, info, "|")
-	require.NoError(t, reverse.SetExtraInformation(EncodeGroupConcatConfig("|", 4), 0))
+	require.NoError(t, reverse.Configure(EncodeGroupConcatConfig("|", 4)))
 	require.NoError(t, reverse.GroupGrow(1))
 	SetGroupConcatMultiGroupContext(reverse, true)
 	require.NoError(t, reverse.BatchMerge(trusted, 0, []uint64{1}))
@@ -403,7 +403,7 @@ func TestAccountedDistinctGroupConcatIntermediateKeepsSourceRows(t *testing.T) {
 	newExec := func() *groupConcatExec {
 		exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
 		require.NoError(t, exec.SetAllocationAccount(allocation))
-		require.NoError(t, exec.SetExtraInformation(EncodeGroupConcatConfig("|", 4), 0))
+		require.NoError(t, exec.Configure(EncodeGroupConcatConfig("|", 4)))
 		SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
 		require.NoError(t, exec.GroupGrow(2))
 		return exec
