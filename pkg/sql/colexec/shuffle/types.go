@@ -120,8 +120,8 @@ type container struct {
 	// producerActive is the producer's own partitioning time. The analyzer
 	// belongs to the consumer goroutine, so Reset adds it after the join.
 	producerActive time.Duration
-	// lockWait is the time flushPending was blocked on bucket locks, until
-	// takeLockWait accounts for it.
+	// lockWait is the time a local shuffle's producer, or a synchronous
+	// worker, was blocked on bucket locks, until takeLockWait accounts for it.
 	lockWait time.Duration
 
 	directBatches chan directHandoff

@@ -16,6 +16,8 @@ package shuffle
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -279,24 +282,110 @@ func TestSynchronousShuffleSeparatesWaitFromWork(t *testing.T) {
 	})
 }
 
-// Only a contended bucket lock is measured. A blocked mutex cannot be observed
-// from outside, so the holder keeps it longer until the writer ran into it.
-func TestLockBucketMeasuresContention(t *testing.T) {
-	pool := NewShufflePool(1, 1, true)
-	var wait time.Duration
-	pool.lockBucket(0, &wait)
-	require.Zero(t, wait)
-
-	for hold := time.Millisecond; wait == 0 && hold < 5*time.Second; hold *= 2 {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			pool.lockBucket(0, &wait)
-		}()
+// runWhileLocked runs fn while this goroutine holds lock, until fn reports
+// that it was blocked. A goroutine blocked on a mutex cannot be observed from
+// outside, so a run that came too late for the lock is repeated with a longer
+// hold. Mutexes do not work with the fake clock: this one is real.
+func runWhileLocked(t *testing.T, lock *sync.Mutex, fn func() (blocked time.Duration)) {
+	for hold := time.Millisecond; hold < 5*time.Second; hold *= 2 {
+		lock.Lock()
+		blocked := make(chan time.Duration, 1)
+		go func() { blocked <- fn() }()
 		time.Sleep(hold)
-		pool.batchLocks[0].Unlock()
-		<-done
+		lock.Unlock()
+		if <-blocked > 0 {
+			return
+		}
 	}
-	pool.batchLocks[0].Unlock()
-	require.Positive(t, wait)
+	require.Fail(t, "the time blocked on the bucket lock was not recorded")
+}
+
+// Every user of a bucket lock measures the time it was blocked, and only that.
+func TestBucketLockMeasuresContention(t *testing.T) {
+	pool := NewShufflePool(1, 1, true)
+	for _, tc := range []struct {
+		name string
+		use  func(lockWait *time.Duration)
+	}{
+		{"lockBucket", func(w *time.Duration) { pool.lockBucket(0, w); pool.batchLocks[0].Unlock() }},
+		{"getFullBatch", func(w *time.Duration) { pool.getFullBatch(0, w) }},
+		{"getLastBatch", func(w *time.Duration) { pool.getLastBatch(0, w) }},
+		{"getLastPartialBatch", func(w *time.Duration) { pool.getLastPartialBatch(0, 0, w) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var free time.Duration
+			tc.use(&free)
+			require.Zero(t, free)
+			runWhileLocked(t, &pool.batchLocks[0], func() (blocked time.Duration) {
+				tc.use(&blocked)
+				return blocked
+			})
+		})
+	}
+}
+
+// A consumer that finds its bucket locked by a copying producer is waiting,
+// not working. With the lock free it reports no wait.
+func TestConsumerRecordsBucketLockWait(t *testing.T) {
+	for _, synchronous := range []bool{false, true} {
+		t.Run(fmt.Sprintf("synchronous=%t", synchronous), func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			defer func() {
+				proc.Free()
+				require.Zero(t, mp.CurrNB())
+			}()
+			input := newKeyBatch(mp, make([]int64, objectio.BlockMaxRows))
+			defer input.Clean(mp)
+
+			// take returns the statistics of one call that takes a full batch,
+			// and the time the call took.
+			take := func(lock func(*sync.Mutex, func())) (stats process.OperatorStats, elapsed time.Duration) {
+				pool := NewShufflePool(1, 1, synchronous)
+				child := colexec.NewMockOperator()
+				arg := newHashShuffle(1, 0, pool, child)
+				arg.DrainAllBuckets = synchronous
+				require.NoError(t, vm.Prepare(arg, proc))
+				_, _, _, done, err := pool.tryWriteMode(input, nil, 0, 0, 0, true, nil, proc)
+				require.NoError(t, err)
+				require.True(t, done)
+
+				var result vm.CallResult
+				lock(&pool.batchLocks[0], func() {
+					start := time.Now()
+					result, err = vm.Exec(arg, proc)
+					elapsed = time.Since(start)
+				})
+				require.NoError(t, err)
+				require.Equal(t, input.RowCount(), result.Batch.RowCount())
+				stats = *arg.OpAnalyzer.GetOpStats()
+
+				arg.Reset(proc, false, nil)
+				child.Reset(proc, false, nil)
+				arg.Free(proc, false, nil)
+				child.Free(proc, false, nil)
+				arg.Release()
+				return stats, elapsed
+			}
+
+			free, _ := take(func(_ *sync.Mutex, call func()) { call() })
+			require.Zero(t, free.WaitTimeConsumed)
+
+			var stats process.OperatorStats
+			var elapsed time.Duration
+			for hold := time.Millisecond; stats.WaitTimeConsumed == 0 && hold < 5*time.Second; hold *= 2 {
+				stats, elapsed = take(func(lock *sync.Mutex, call func()) {
+					lock.Lock()
+					timer := time.AfterFunc(hold, lock.Unlock)
+					defer timer.Stop()
+					call()
+				})
+			}
+			require.Positive(t, stats.WaitTimeConsumed)
+			require.Equal(t, stats.WaitTimeConsumed, stats.ResourceWaitNS[resource.WaitOther])
+			// The blocked time is not active time as well.
+			require.LessOrEqual(t, stats.WaitTimeConsumed+stats.TimeConsumed, int64(elapsed))
+			require.Zero(t, stats.ResourceQuality)
+		})
+	}
 }

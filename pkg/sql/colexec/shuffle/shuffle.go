@@ -177,8 +177,8 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 		shuffle.ctr.buf = nil
 	}
 
-	getFull := shuffle.ctr.shufflePool.getAnyFullBatch
-	getLast := shuffle.ctr.shufflePool.getAnyStoppedBatch
+	getFull := func() *batch.Batch { return shuffle.ctr.shufflePool.getAnyFullBatch(&shuffle.ctr.lockWait) }
+	getLast := func() *batch.Batch { return shuffle.ctr.shufflePool.getAnyStoppedBatch(&shuffle.ctr.lockWait) }
 	wait := func() {
 		defer analyzer.WaitStop(time.Now())
 		shuffle.ctr.shufflePool.waitAnyBatchOrEnd(proc)
@@ -296,11 +296,16 @@ func (shuffle *Shuffle) waitSpace(proc *process.Process, spaceWaiter <-chan stru
 // producer runs independently, so bounded pool writes cannot prevent this
 // goroutine from draining its bucket, including when local shuffles nest.
 func (shuffle *Shuffle) callLocal(proc *process.Process) (vm.CallResult, error) {
+	// ctr.lockWait belongs to the producer goroutine.
+	var lockWait time.Duration
+	defer func() {
+		process.StopAnalyzerWaitDuration(shuffle.OpAnalyzer, lockWait, resource.WaitOther)
+	}()
 	shuffle.releasePreviousLocalBatch(proc)
 	shuffle.startLocalProducer(proc)
 
 	for {
-		if bat := shuffle.ctr.shufflePool.getFullBatch(shuffle.CurrentShuffleIdx); bat != nil {
+		if bat := shuffle.ctr.shufflePool.getFullBatch(shuffle.CurrentShuffleIdx, &lockWait); bat != nil {
 			return shuffle.returnLocalBatch(proc, bat, true)
 		}
 
@@ -308,7 +313,7 @@ func (shuffle *Shuffle) callLocal(proc *process.Process) (vm.CallResult, error) 
 			if err := shuffle.ctr.shufflePool.terminalError(); err != nil {
 				return vm.CancelResult, err
 			}
-			if bat := shuffle.ctr.shufflePool.getStoppedBatch(shuffle.CurrentShuffleIdx); bat != nil {
+			if bat := shuffle.ctr.shufflePool.getStoppedBatch(shuffle.CurrentShuffleIdx, &lockWait); bat != nil {
 				return shuffle.returnLocalBatch(proc, bat, true)
 			}
 			return vm.CancelResult, nil
@@ -519,8 +524,7 @@ func (shuffle *Shuffle) flushPending(proc *process.Process) (bool, <-chan struct
 	return done, waiter, err
 }
 
-// takeLockWait returns the time flushPending was blocked on other producers
-// since the last call.
+// takeLockWait returns the time added to ctr.lockWait since the last call.
 func (shuffle *Shuffle) takeLockWait() time.Duration {
 	wait := shuffle.ctr.lockWait
 	shuffle.ctr.lockWait = 0

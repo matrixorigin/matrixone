@@ -16,7 +16,6 @@ package shuffle
 
 import (
 	"testing"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -85,7 +84,7 @@ func TestShufflePoolRotatedMixedResume(t *testing.T) {
 				require.Equal(t, 4, offset)
 				require.NotNil(t, waiter)
 				physical := int32((1 + position) % 3)
-				consume(physical, sp.getFullBatch(physical))
+				consume(physical, sp.getFullBatch(physical, nil))
 				select {
 				case <-waiter:
 				default:
@@ -106,10 +105,10 @@ func TestShufflePoolRotatedMixedResume(t *testing.T) {
 			require.Zero(t, offset)
 			require.Nil(t, waiter)
 			for bucket := int32(0); bucket < 3; bucket++ {
-				for output := sp.getFullBatch(bucket); output != nil; output = sp.getFullBatch(bucket) {
+				for output := sp.getFullBatch(bucket, nil); output != nil; output = sp.getFullBatch(bucket, nil) {
 					consume(bucket, output)
 				}
-				if output := sp.getLastBatch(bucket); output != nil {
+				if output := sp.getLastBatch(bucket, nil); output != nil {
 					consume(bucket, output)
 				}
 				var want []int64
@@ -134,24 +133,24 @@ func TestShufflePoolWholeResumeKeepsPhysicalBucket(t *testing.T) {
 		got = append(got, vector.MustFixedColNoTypeCheck[int64](output.Vecs[0])...)
 		sp.discardBatch(output, proc.Mp())
 	}
-	position, offset, waiter, done, err := sp.tryWriteMode(input, nil, 1, 2, 0, true, new(time.Duration), proc)
+	position, offset, waiter, done, err := sp.tryWriteMode(input, nil, 1, 2, 0, true, nil, proc)
 	require.NoError(t, err)
 	for !done {
 		require.Equal(t, 2, position)
 		require.NotNil(t, waiter)
-		consume(sp.getFullBatch(2))
-		position, offset, waiter, done, err = sp.tryWriteMode(input, nil, 1, position, offset, true, new(time.Duration), proc)
+		consume(sp.getFullBatch(2, nil))
+		position, offset, waiter, done, err = sp.tryWriteMode(input, nil, 1, position, offset, true, nil, proc)
 		require.NoError(t, err)
 	}
-	for output := sp.getFullBatch(2); output != nil; output = sp.getFullBatch(2) {
+	for output := sp.getFullBatch(2, nil); output != nil; output = sp.getFullBatch(2, nil) {
 		consume(output)
 	}
-	if output := sp.getLastBatch(2); output != nil {
+	if output := sp.getLastBatch(2, nil); output != nil {
 		consume(output)
 	}
 	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, got)
 	for bucket := int32(0); bucket < 2; bucket++ {
-		require.Nil(t, sp.getFullBatch(bucket))
-		require.Nil(t, sp.getLastBatch(bucket))
+		require.Nil(t, sp.getFullBatch(bucket, nil))
+		require.Nil(t, sp.getLastBatch(bucket, nil))
 	}
 }
