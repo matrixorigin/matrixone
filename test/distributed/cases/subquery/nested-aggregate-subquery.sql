@@ -29,6 +29,14 @@ select o.grp, sum((select coalesce(max(i.outer_id), 7) from nested_agg_inner i w
 from nested_agg_outer o group by o.grp order by o.grp;
 select o.grp, sum((select coalesce(max(i.outer_id), 7) from nested_agg_inner i where i.outer_id = o.grp order by 1)) as sorted_total
 from nested_agg_outer o group by o.grp order by o.grp;
+-- The skipped key overflows, and the missing key must still contribute NULL.
+select o.grp, sum((select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp order by 1 limit 1)) as limited_sum
+from nested_agg_outer o where o.grp > 1 group by o.grp order by o.grp;
+-- HAVING can reject the implicit row. Without HAVING, COUNT returns zero.
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp having count(*) > 0 limit 1)) as filtered_count
+from nested_agg_outer o group by o.grp order by o.grp;
+select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.grp order by 1 limit 2 offset 0)) as kept_count
+from nested_agg_outer o group by o.grp order by o.grp;
 select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id > o.grp order by count(*) + 1 limit 1)) as paged_total
 from nested_agg_outer o group by o.grp order by o.grp;
 
@@ -114,6 +122,24 @@ select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.
     then 1 else 0 end) as mixed_inputs
 from nested_agg_outer o where o.id = @nested_agg_filter group by o.grp;
 set @nested_agg_filter = null;
+
+-- #34519: neither a rejected group nor a skipped row compares equal to zero.
+update nested_agg_outer set name = 'wrong'
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1) = 0;
+delete from nested_agg_outer
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1 offset 1) = 0;
+select id, name from nested_agg_outer order by id;
+
+-- A retained zero and a retained nonempty count must still select the correct keys.
+begin;
+update nested_agg_outer set name = 'zero'
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) = 0 limit 1) = 0;
+select id from nested_agg_outer where name = 'zero' order by id;
+delete from nested_agg_outer
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1) = 1;
+select id from nested_agg_outer order by id;
+rollback;
+select id, name from nested_agg_outer order by id;
 
 drop table nested_agg_inner;
 drop table nested_agg_outer;
