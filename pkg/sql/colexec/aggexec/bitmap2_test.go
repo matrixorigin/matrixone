@@ -656,7 +656,7 @@ func TestBitmapConstructExec(t *testing.T) {
 		err = execb2.UnmarshalFromReader(r2, mp)
 		require.NoError(t, err)
 
-		execb1.Merge(execb2, 0, 0)
+		execb1.BatchMerge(execb2, 0, []uint64{1})
 		results, err := execb1.Flush()
 		require.NoError(t, err)
 		require.Len(t, results, 1)
@@ -875,4 +875,71 @@ func TestAggStateMarshalerUnmarshalerErrorPaths(t *testing.T) {
 		_, err := ag.readState(mp, &buf, &info)
 		require.ErrorIs(t, err, expectedErr)
 	})
+}
+
+// TestBitmapExecSizeCountsRetainedState checks that Size reports the bitmap
+// states, in both representations, and drops to zero after Free.
+func TestBitmapExecSizeCountsRetainedState(t *testing.T) {
+	mp := mpool.MustNewZero()
+	vec1, vec2 := buildTestBitmapVecs(t, mp)
+	t.Cleanup(func() {
+		vec1.Free(mp)
+		vec2.Free(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+
+	mobBytes := func(exec *bmpConstructExec) int64 {
+		var total int64
+		for _, st := range exec.state {
+			for _, mob := range st.mobs[:st.length] {
+				total += mob.(*bmp).Size()
+			}
+		}
+		return total
+	}
+
+	for _, accounted := range []bool{false, true} {
+		name := "legacy"
+		if accounted {
+			name = "accounted"
+		}
+		t.Run(name, func(t *testing.T) {
+			exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+			var account *mpool.AllocationAccount
+			if accounted {
+				registry, acc, allocation := newBitmapTestAllocation(t, 1<<20)
+				account = acc
+				t.Cleanup(func() { finishTestAggregateAllocation(t, registry, account) })
+				require.NoError(t, exec.SetAllocationAccount(allocation))
+			}
+			require.NoError(t, exec.GroupGrow(2))
+			empty := exec.Size()
+
+			require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec1}))
+			require.NoError(t, exec.BulkFill(1, []*vector.Vector{vec2}))
+			filled := mobBytes(exec)
+			require.Greater(t, exec.Size(), empty)
+			require.GreaterOrEqual(t, exec.Size(), filled)
+			for _, st := range exec.state {
+				for _, mob := range st.mobs[:st.length] {
+					b := mob.(*bmp)
+					if accounted {
+						require.Nil(t, b.legacy)
+						require.Equal(t, int64(cap(b.values))*4, b.Size())
+						require.GreaterOrEqual(t, b.Size(), int64(len(b.values))*4)
+					} else {
+						require.Empty(t, b.values)
+						require.Equal(t, int64(b.legacy.GetSizeInBytes()), b.Size())
+					}
+					require.Positive(t, b.Size())
+				}
+			}
+			if accounted {
+				require.GreaterOrEqual(t, int64(account.Snapshot().Used), filled)
+			}
+
+			exec.Free()
+			require.Zero(t, exec.Size())
+		})
+	}
 }

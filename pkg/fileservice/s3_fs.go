@@ -185,6 +185,7 @@ func NewS3FS(
 	// cache
 	if !noCache {
 		if err := fs.initCaches(ctx, cacheConfig); err != nil {
+			fs.Close(ctx)
 			return nil, err
 		}
 		if fs.diskCache != nil {
@@ -976,8 +977,10 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 		if err != nil {
 			return err
 		}
-		if _, err := s.server.Do(ctx, publishRequest{key: key, tempPath: tempPath}); err != nil {
-			_ = os.Remove(tempPath)
+		if res, err := s.server.Do(ctx, publishRequest{key: key, tempPath: tempPath}); err != nil {
+			if !res.ok { // The request was never admitted.
+				_ = os.Remove(tempPath)
+			}
 			return err
 		}
 		return nil
@@ -2197,7 +2200,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	// The download worker's own reads can overlap that wait or continue
 	// after this request has returned.
 	wait := ReadWaitTrackerFromContext(ctx)
-	fillCtx, cancelFill := context.WithCancel(withoutReadWaitTracking(context.WithoutCancel(ctx)))
+	fillCtx, cancelFill := context.WithCancel(WithoutReadWaitTracking(context.WithoutCancel(ctx)))
 	if deadline, ok := ctx.Deadline(); ok {
 		fillCtx, cancelFill = context.WithDeadline(fillCtx, deadline)
 	}
@@ -2601,6 +2604,11 @@ func (s *S3FS) Close(ctx context.Context) {
 	// the idle connections close and every fill stops, before the caches wait for the
 	// reads in flight, so a read waiting for a fill ends.
 	s.server.close()
+	// Stopping admission cannot interrupt an HDFS Open already in progress.
+	// Close its source before waiting for the fill that owns the request.
+	if closer, ok := s.server.raw.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
+	}
 	s.transports.closeIdleConnections()
 	if s.diskCache != nil {
 		s.diskCache.closePrefetches(ctx)

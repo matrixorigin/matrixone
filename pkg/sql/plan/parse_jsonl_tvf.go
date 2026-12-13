@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -94,44 +95,40 @@ const (
 	ParseJsonlTypeString    = "string"
 )
 
+// parseJsonlDeclaredOptions is the schema contract for both JSONL functions.
+// It does not open files or bind the data expression.
+func parseJsonlDeclaredOptions(ctx context.Context, tvfName string, args tree.Exprs) (ParseJsonlOptions, error) {
+	if len(args) == 0 || len(args) > 2 {
+		return ParseJsonlOptions{}, moerr.NewInvalidInput(ctx, "Invalid number of arguments (NARGS != 1 or NARGS != 2).")
+	}
+	if len(args) == 1 {
+		return ParseJsonlOptions{Format: ParseJsonlFormatLine, Cols: []ParseJsonlOptionsCol{{Name: "value", Type: "string"}}}, nil
+	}
+	param2, ok := args[1].(*tree.NumVal)
+	if !ok {
+		return ParseJsonlOptions{}, moerr.NewInvalidInputf(ctx, "the 2nd param of %s must be a string", tvfName)
+	}
+	optstr := param2.String()
+	opts, err := parseTVFColumnSchema(ctx, optstr)
+	if err != nil {
+		return ParseJsonlOptions{}, err
+	}
+	// The JSONL functions require a record format for the long spec.
+	if strings.Contains(optstr, "{") {
+		switch opts.Format {
+		case ParseJsonlFormatArray, ParseJsonlFormatObject:
+		default:
+			return ParseJsonlOptions{}, moerr.NewInvalidInputf(ctx, "Invalid format %s in options, must be array or object", opts.Format)
+		}
+	}
+	return opts, nil
+}
+
 func (builder *QueryBuilder) buildParseJsonl(tvfName string, tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) (int32, error) {
-	if len(exprs) == 0 || len(exprs) > 2 {
-		return 0, moerr.NewInvalidInput(builder.GetContext(), "Invalid number of arguments (NARGS != 1 or NARGS != 2).")
+	opts, err := parseJsonlDeclaredOptions(builder.GetContext(), tvfName, tbl.Func.Exprs)
+	if err != nil {
+		return 0, err
 	}
-
-	var opts ParseJsonlOptions
-	if len(exprs) == 1 {
-		opts.Format = ParseJsonlFormatLine
-		opts.Cols = []ParseJsonlOptionsCol{
-			{
-				Name: "value",
-				Type: "string",
-			},
-		}
-	} else {
-		param2, ok := tbl.Func.Exprs[1].(*tree.NumVal)
-		if !ok {
-			return 0, moerr.NewInvalidInputf(builder.GetContext(), "the 2nd param of %s must be a string", tvfName)
-		}
-		optstr := param2.String()
-
-		opts, err := parseTVFColumnSchema(builder.GetContext(), optstr)
-		if err != nil {
-			return 0, err
-		}
-		// The jsonl TVFs require an explicit, valid record format for the long
-		// (JSON object) spec; the short spec sets it implicitly.
-		if strings.Contains(optstr, "{") {
-			switch opts.Format {
-			case ParseJsonlFormatArray, ParseJsonlFormatObject:
-				// OK
-			default:
-				return 0, moerr.NewInvalidInputf(builder.GetContext(), "Invalid format %s in options, must be array or object", opts.Format)
-			}
-		}
-		return builder.finishParseJsonl(tvfName, opts, ctx, exprs, children)
-	}
-
 	return builder.finishParseJsonl(tvfName, opts, ctx, exprs, children)
 }
 

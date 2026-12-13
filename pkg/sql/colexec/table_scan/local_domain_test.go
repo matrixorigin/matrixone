@@ -489,6 +489,7 @@ func TestLocalDomainProbeFallsBackWhenPreferredHasNoFilter(t *testing.T) {
 				buildSource.Complete(true)
 			}
 
+			scan.resetAnalyzer()
 			require.NoError(t, scan.waitLocalDomains(proc))
 			var active []*runtimefilter.LocalDomain
 			for i := range scan.ctr.domainProbes {
@@ -546,6 +547,7 @@ func TestLocalDomainFallbackTakesOverWhenPreferredStopsFiltering(t *testing.T) {
 		vec.Free(proc.Mp())
 		source.Complete(false)
 	}
+	scan.resetAnalyzer()
 	require.NoError(t, scan.waitLocalDomains(proc))
 	fallback, preferred := &scan.ctr.domainProbes[0], &scan.ctr.domainProbes[1]
 	require.NotNil(t, fallback.bloom, "the fallback's filter is ready before the scan needs it")

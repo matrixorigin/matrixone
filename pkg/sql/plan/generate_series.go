@@ -24,6 +24,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+func generateSeriesColDefs(retTyp types.Type) []*plan.ColDef {
+	return []*plan.ColDef{{
+		Name: "result",
+		Typ:  makePlan2Type(&retTyp),
+	}}
+}
+
 func (builder *QueryBuilder) buildGenerateSeries(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) (int32, error) {
 	if len(exprs) == 0 {
 		return 0, moerr.NewInvalidArg(builder.GetContext(), "generate_series requires at least one argument", len(exprs))
@@ -42,10 +49,7 @@ func (builder *QueryBuilder) buildGenerateSeries(tbl *tree.TableFunction, ctx *B
 			TblFunc: &plan.TableFunction{
 				Name: "generate_series",
 			},
-			Cols: []*plan.ColDef{{
-				Name: "result",
-				Typ:  makePlan2Type(&retTyp),
-			}},
+			Cols: generateSeriesColDefs(retTyp),
 		},
 		BindingTags:     []int32{builder.genNewBindTag()},
 		Children:        children,
@@ -224,8 +228,21 @@ func datetimeLiteralScale(value string) int32 {
 	return min(scale, int32(MaxFsp))
 }
 
-func (builder *QueryBuilder) buildGenerateRandomInt64(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) int32 {
+func generateRandomInt64ColDefs() []*plan.ColDef {
 	i64Typ := types.T_int64.ToType()
+	return []*plan.ColDef{
+		{
+			Name: "nth",
+			Typ:  makePlan2Type(&i64Typ),
+		},
+		{
+			Name: "i64",
+			Typ:  makePlan2Type(&i64Typ),
+		},
+	}
+}
+
+func (builder *QueryBuilder) buildGenerateRandomInt64(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) int32 {
 	node := &plan.Node{
 		NodeType: plan.Node_FUNCTION_SCAN,
 		Stats:    &plan.Stats{},
@@ -235,16 +252,7 @@ func (builder *QueryBuilder) buildGenerateRandomInt64(tbl *tree.TableFunction, c
 			TblFunc: &plan.TableFunction{
 				Name: "generate_random_int64",
 			},
-			Cols: []*plan.ColDef{
-				{
-					Name: "nth",
-					Typ:  makePlan2Type(&i64Typ),
-				},
-				{
-					Name: "i64",
-					Typ:  makePlan2Type(&i64Typ),
-				},
-			},
+			Cols: generateRandomInt64ColDefs(),
 		},
 		BindingTags:     []int32{builder.genNewBindTag()},
 		Children:        children,
@@ -253,9 +261,22 @@ func (builder *QueryBuilder) buildGenerateRandomInt64(tbl *tree.TableFunction, c
 	return builder.appendNode(node, ctx)
 }
 
-func (builder *QueryBuilder) buildGenerateRandomFloat64(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) int32 {
+func generateRandomFloat64ColDefs() []*plan.ColDef {
 	i64Typ := types.T_int64.ToType()
 	f64Typ := types.T_float64.ToType()
+	return []*plan.ColDef{
+		{
+			Name: "nth",
+			Typ:  makePlan2Type(&i64Typ),
+		},
+		{
+			Name: "f64",
+			Typ:  makePlan2Type(&f64Typ),
+		},
+	}
+}
+
+func (builder *QueryBuilder) buildGenerateRandomFloat64(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) int32 {
 	node := &plan.Node{
 		NodeType: plan.Node_FUNCTION_SCAN,
 		Stats:    &plan.Stats{},
@@ -265,16 +286,7 @@ func (builder *QueryBuilder) buildGenerateRandomFloat64(tbl *tree.TableFunction,
 			TblFunc: &plan.TableFunction{
 				Name: "generate_random_float64",
 			},
-			Cols: []*plan.ColDef{
-				{
-					Name: "nth",
-					Typ:  makePlan2Type(&i64Typ),
-				},
-				{
-					Name: "f64",
-					Typ:  makePlan2Type(&f64Typ),
-				},
-			},
+			Cols: generateRandomFloat64ColDefs(),
 		},
 		BindingTags:     []int32{builder.genNewBindTag()},
 		Children:        children,

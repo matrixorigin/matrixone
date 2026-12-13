@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -303,7 +304,10 @@ type sdkFuncs struct {
 	strError uintptr
 	// errDetail is XCall_ErrDetail, or 0 for an SDK built without it.
 	errDetail uintptr
-	runtimes  uint64
+	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
+	// without it.
+	usearchSearch uintptr
+	runtimes      uint64
 	// funcs holds the XCall_* symbols resolved so far. It is never written
 	// once published; Lookup publishes a copy with the new symbol.
 	funcs map[string]uintptr
@@ -314,7 +318,8 @@ type sdkFuncs struct {
 //
 // With no path configured it tries lib/<LibName> beside the running binary,
 // where make stages it, then <LibName> on the dynamic loader's search path,
-// where the images install it.
+// where the images install it. A test binary tries the source tree's SDK
+// last.
 func LoadAtStartup(cfg Config) {
 	startupOnce.Do(func() { loadAtStartup(cfg) })
 }
@@ -331,6 +336,9 @@ func loadAtStartup(cfg Config) {
 			candidates = append(candidates, filepath.Join(filepath.Dir(exe), "lib", LibName()))
 		}
 		candidates = append(candidates, LibName())
+		if testing.Testing() {
+			candidates = append(candidates, SourceTreeSDKPath())
+		}
 	}
 	var errs []error
 	for _, path := range candidates {
@@ -343,7 +351,7 @@ func loadAtStartup(cfg Config) {
 	}
 	err := errors.Join(errs...)
 	setLoadError(err)
-	logutil.Warn("xcall: SDK not loaded, XCall functions will fail", zap.Error(err))
+	logutil.Warn("xcall: SDK not loaded", zap.Error(err))
 }
 
 func setLoadError(err error) {
@@ -405,6 +413,9 @@ func Load(path string) (err error) {
 	if p, err := purego.Dlsym(h, "XCall_ErrDetail"); err == nil {
 		f.errDetail = p
 	}
+	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
+		f.usearchSearch = p
+	}
 	ok = true
 	sdk.err = nil
 	sdk.loaded.Store(f)
@@ -435,6 +446,22 @@ func checkABI(info *abiInfo) error {
 // Loaded reports whether the SDK is loaded.
 func Loaded() bool {
 	return sdk.loaded.Load() != nil
+}
+
+// Ready reports why a server cannot run on the SDK as loaded: it is not
+// loaded, or it lacks the usearch filtered search that HNSW queries need.
+// mo-service checks it after LoadAtStartup and refuses to start on an error.
+func Ready() error {
+	f := sdk.loaded.Load()
+	if f == nil {
+		sdk.mu.Lock()
+		defer sdk.mu.Unlock()
+		return notLoaded()
+	}
+	if f.usearchSearch == 0 {
+		return errNoUsearchSearch()
+	}
+	return nil
 }
 
 // Runtimes reports the RuntimeXxx bits the loaded SDK was built with.
@@ -544,6 +571,75 @@ func (f Func) Call(in, out []Vector) error {
 
 func strError(rc int32) string {
 	return goString(callC(sdk.loaded.Load().strError, Int(rc)))
+}
+
+// UsearchSearch is XCUsearchSearch (cgo/xcall/xcall_usearch.h): one usearch
+// filtered search. Index and Filter are C memory; it holds no Go pointers.
+type UsearchSearch struct {
+	Index      unsafe.Pointer // usearch_index_t
+	Filter     unsafe.Pointer // membership handle, or nil to keep every key
+	QueryKind  int64          // usearch_scalar_kind_t of the query
+	FilterKind int64          // MO_MEMBERSHIP_* (cgo/membership.h)
+	Exact      int64          // non-zero scans every key instead of the graph
+	Count      uint64         // slots in keys and distances
+	found      uint64
+	err        uintptr // usearch's message, 0 on success
+}
+
+// UsearchLayout reports UsearchSearch's size and field offsets, for tests that
+// check it against XCUsearchSearch without importing unsafe themselves.
+func UsearchLayout() (size uintptr, offsets map[string]uintptr) {
+	var s UsearchSearch
+	return unsafe.Sizeof(s), map[string]uintptr{
+		"index":       unsafe.Offsetof(s.Index),
+		"filter":      unsafe.Offsetof(s.Filter),
+		"query_kind":  unsafe.Offsetof(s.QueryKind),
+		"filter_kind": unsafe.Offsetof(s.FilterKind),
+		"exact":       unsafe.Offsetof(s.Exact),
+		"count":       unsafe.Offsetof(s.Count),
+		"found":       unsafe.Offsetof(s.found),
+		"error":       unsafe.Offsetof(s.err),
+	}
+}
+
+func errNoUsearchSearch() error {
+	return moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch")
+}
+
+// UsearchFilteredSearch runs s in the SDK: usearch searches s.Index for the
+// len(keys) nearest keys to query, and tests every candidate against the
+// membership in C. It returns how many keys it found; keys and distances
+// hold them. keys and distances must have the same, non-zero length.
+//
+// A process that has not loaded the SDK (an embedded service, a test) loads
+// it from the default places on first use.
+func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float32) (int, error) {
+	if len(keys) == 0 || len(keys) != len(distances) {
+		return 0, moerr.NewInternalErrorNoCtx("xcall: usearch search needs result slots")
+	}
+	f := sdk.loaded.Load()
+	if f == nil {
+		LoadAtStartup(Config{})
+		if f = sdk.loaded.Load(); f == nil {
+			sdk.mu.Lock()
+			defer sdk.mu.Unlock()
+			return 0, notLoaded()
+		}
+	}
+	if f.usearchSearch == 0 {
+		return 0, errNoUsearchSearch()
+	}
+	s.Count = uint64(len(keys))
+	s.found, s.err = 0, 0
+	// The SDK refuses a struct of another size rather than write into it.
+	rc := callC(f.usearchSearch, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]))
+	if int32(rc) != 0 {
+		return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK's XCUsearchSearch layout differs from this binary's")
+	}
+	if s.err != 0 {
+		return 0, moerr.NewInternalErrorNoCtx(goString(s.err))
+	}
+	return int(min(s.found, s.Count)), nil
 }
 
 // goString copies the NUL-terminated C string at r.

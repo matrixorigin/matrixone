@@ -194,3 +194,75 @@ func TestDeepRuntimeFilterCompilesAcrossInnerShuffle(t *testing.T) {
 	require.Len(t, physical.producers[tag], 1, "complete broadcast survives lower shuffle")
 	require.NotEmpty(t, physical.consumers[tag], "the descendant scan must retain its matched wait")
 }
+
+// Every branch of a UNION ALL that no LIMIT can stop starts by itself, so the
+// filter of a join in one branch survives compilation. A lazy UNION ALL starts
+// its branches in turn and loses it.
+func TestDeepRuntimeFilterCompilesUnderUnionAll(t *testing.T) {
+	const tag int32 = 7
+	for _, tc := range []struct {
+		name  string
+		limit bool
+	}{{name: "concurrent branches"}, {name: "branches in turn", limit: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newLazyUnionAllTestCompile(t)
+			c.isPrepare = false
+			c.execType, c.addr = plan2.ExecTypeAP_ONECN, "local:6001"
+			c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 4}}
+			c.e = newStubEngineForGenerateNodes("testdb", "t")
+			c.proc.SetMessageBoard(message.NewMessageBoard())
+			col := plan2.GetColExpr(types.T_int64.ToType().PlanType(), 0, 0)
+			scan := func(id int32) *plan.Node {
+				return &plan.Node{NodeId: id, NodeType: plan.Node_TABLE_SCAN,
+					TableDef:    &plan.TableDef{Name: "t", Cols: []*plan.ColDef{{Name: "k", Typ: col.Typ}}},
+					ObjRef:      &plan.ObjectRef{SchemaName: "testdb", ObjName: "t"},
+					ProjectList: []*plan.Expr{plan2.DeepCopyExpr(col)}, Stats: &plan.Stats{Dop: 4}}
+			}
+			join := func(id, probe, build int32) *plan.Node {
+				node := newShuffleJoinTestNode(4)
+				node.NodeId, node.Children = id, []int32{probe, build}
+				node.Stats.HashmapStats = &plan.HashMapStats{}
+				node.ProjectList = []*plan.Expr{plan2.DeepCopyExpr(col)}
+				node.SendMsgList[0].MsgTag = id
+				return node
+			}
+			// (t0 JOIN t1 JOIN t3) UNION ALL t5, where the outer join filters t0.
+			nodes := []*plan.Node{scan(0), scan(1), join(2, 0, 1), scan(3), join(4, 2, 3), scan(5),
+				{NodeId: 6, NodeType: plan.Node_UNION_ALL, Children: []int32{4, 5},
+					ProjectList: []*plan.Expr{plan2.DeepCopyExpr(col)}, Stats: &plan.Stats{Dop: 4}}}
+			nodes[4].RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{{Tag: tag, BuildExpr: plan2.GetColExpr(col.Typ, -1, 0),
+				UpperLimit: 3, ProbeType: &col.Typ, KeyEncoding: plan.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_RAW_V1}}
+			nodes[0].RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{Tag: tag, Expr: plan2.DeepCopyExpr(col)}}
+			if tc.limit {
+				nodes[6].Limit = plan2.MakePlan2Uint64ConstExprWithType(1)
+			}
+			query := &plan.Query{StmtType: plan.Query_SELECT, Nodes: nodes, Steps: []int32{6}}
+			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
+			c.initAnalyzeModule(query)
+			tags, safe := plan2.DeepOrdinaryRuntimeFilterTags(query)
+			require.True(t, safe)
+			require.Equal(t, []int32{tag}, tags)
+			c.deepRuntimeFilterTags = map[int32]bool{tag: true}
+			var scopes []*Scope
+			t.Cleanup(func() {
+				for _, scope := range scopes {
+					scope.FreeOperator(c)
+					scope.release()
+				}
+				c.proc.Free()
+			})
+			var err error
+			scopes, err = c.compilePlanScope(0, 6, nodes)
+			require.NoError(t, err)
+			c.validateDeepRuntimeFilterTopology(tags, safe, scopes)
+			physical := collectRuntimeFilterTopology(scopes, tags)
+			if tc.limit {
+				require.Empty(t, physical.producers[tag])
+				require.Empty(t, physical.consumers[tag])
+				return
+			}
+			require.Len(t, physical.producers[tag], 1)
+			require.NotEmpty(t, physical.consumers[tag])
+		})
+	}
+}

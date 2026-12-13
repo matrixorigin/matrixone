@@ -374,8 +374,9 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 	// WalkQueryNodes walks the global directory; this selection is restricted
 	// to the candidate relation and its source dependencies.
 	type candidate struct {
-		id       int32
-		setInput bool
+		id          int32
+		setInput    bool
+		windowInput bool
 	}
 	pending := []candidate{{id: root}}
 	seen := make(map[candidate]bool)
@@ -393,6 +394,17 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 		n := q.Nodes[id]
 		if builder.dependentRelations[id] {
 			return true
+		}
+		// Pulling a predicate above a window is safe only when the inner
+		// equality key can partition both the window and its physical input.
+		if current.windowInput {
+			for _, pred := range n.FilterList {
+				if hasCorrCol(pred) {
+					if _, ok := correlatedWindowIdentityKey(pred); !ok {
+						return true
+					}
+				}
+			}
 		}
 		// Legacy pull-up only extracts filter predicates. Correlated ON
 		// predicates on JOIN and APPLY must stay at the row matching boundary.
@@ -422,14 +434,15 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 			return true
 		}
 		setInput := current.setInput || isSetOperation(n.NodeType)
+		windowInput := current.windowInput || n.NodeType == plan.Node_WINDOW
 		for _, child := range n.Children {
-			pending = append(pending, candidate{id: child, setInput: setInput})
+			pending = append(pending, candidate{id: child, setInput: setInput, windowInput: windowInput})
 		}
 		for _, step := range n.SourceStep {
 			if step < 0 || int(step) >= len(q.Steps) {
 				return true
 			}
-			pending = append(pending, candidate{id: q.Steps[step], setInput: setInput})
+			pending = append(pending, candidate{id: q.Steps[step], setInput: setInput, windowInput: windowInput})
 		}
 	}
 	return false
@@ -550,7 +563,7 @@ func compactCorrelationPlan(q *plan.Query) error {
 // parent becomes a caller column; a reference beyond it remains correlated in
 // the caller and is forwarded when that caller's boundary is closed. Binding
 // tags identify semantic owners, so shadowed names cannot alias slots.
-func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan.Expr, error) {
+func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef, statementOwners ...*BindContext) (*plan.Expr, error) {
 	builder.stableCTERoots = nil
 	if sub == nil || sub.NodeId < 0 || int(sub.NodeId) >= len(builder.qry.Nodes) {
 		return nil, moerr.NewInternalError(builder.GetContext(), "invalid dependent subquery root")
@@ -559,7 +572,11 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan
 	if ctx == nil || len(ctx.results) == 0 {
 		return nil, moerr.NewInternalError(builder.GetContext(), "dependent subquery has no result binding")
 	}
-	if err := builder.validateCTEInvocation(sub.NodeId); err != nil {
+	var statementOwner *BindContext
+	if len(statementOwners) > 0 {
+		statementOwner = statementOwners[0]
+	}
+	if err := builder.validateCTEInvocation(sub.NodeId, statementOwner); err != nil {
 		return nil, err
 	}
 	spec := builder.qry.Correlation
@@ -642,7 +659,11 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan
 			if step < 0 || int(step) >= len(builder.qry.Steps) {
 				return nil, moerr.NewInternalError(builder.GetContext(), "invalid dependent source step")
 			}
-			pending = append(pending, builder.qry.Steps[step])
+			root := builder.qry.Steps[step]
+			if builder.qry.Nodes[root].StatementSharedCte {
+				continue
+			}
+			pending = append(pending, root)
 		}
 		if err := plan.VisitExpressionsInOwner(node, func(expr *plan.Expr) error {
 			return plan.VisitExprTree(expr, func(e *plan.Expr) error {
@@ -772,7 +793,11 @@ func (builder *QueryBuilder) refreshCorrelationBindings() error {
 				if step < 0 || int(step) >= len(q.Steps) {
 					return moerr.NewInternalError(builder.GetContext(), "invalid dependent step")
 				}
-				pending = append(pending, q.Steps[step])
+				root := q.Steps[step]
+				if q.Nodes[root].StatementSharedCte {
+					continue // statement-owned once-run CTE, not mutable invocation state
+				}
+				pending = append(pending, root)
 			}
 		}
 	}
@@ -796,6 +821,12 @@ func (builder *QueryBuilder) replaceLegacyDMLSourceStep(sourceStep int32) {
 func (builder *QueryBuilder) assignCorrelationStages() error {
 	q := builder.qry
 	spec := q.Correlation
+	// A plan without correlated programs has no stages to assign; the merge
+	// tail re-anchors after the winner rework for correlated and uncorrelated
+	// statements alike, so the no-correlation case is a valid no-op here.
+	if spec == nil {
+		return nil
+	}
 	spec.Stages = nil
 	occurrence := uint32(0)
 	type stageBinding struct {

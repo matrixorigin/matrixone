@@ -92,6 +92,8 @@ func TestRegexpDeclarationClosure(t *testing.T) {
 		{"cast(ifnull(@n,0) as binary)", true},
 		{"cast(case when true then @n else 0 end as binary)", true},
 		{"cast(cast('abc' as char) as binary)", true},
+		{"cast(regexp_replace(_binary'abc',_binary'a',_binary'xy') as binary)", false},
+		{"cast(regexp_replace(_binary'abc',_binary'a',_binary'xy') as binary(11))", true},
 		{"cast(cast(@str_var as char) as binary)", false},
 		{"cast(cast(@str_var as char(0)) as binary)", true},
 		{"cast(cast('' as char) as binary)", true},

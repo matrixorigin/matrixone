@@ -91,12 +91,18 @@ build_mo_service() {
   local native_lib="$ROOT_DIR/thirdparties/install/lib"
   [[ -d "$native_include" && -d "$native_lib" ]] || die "native CGo prerequisites are unavailable"
 
-  local extldflags="-L$ROOT_DIR/cgo -lmo -L$native_lib -Wl,-rpath,$ROOT_DIR/cgo -Wl,-rpath,$native_lib"
+  local extldflags="-L$native_lib -Wl,-rpath,$native_lib"
+  local xcall_sdk="$ROOT_DIR/cgo/xcall/xcall_sdk.dylib"
   if [[ "$(uname -s)" != Darwin ]]; then
     extldflags="$extldflags -fopenmp"
+    xcall_sdk="$ROOT_DIR/cgo/xcall/xcall_sdk.so"
   fi
-  (cd "$ROOT_DIR" && CGO_CFLAGS="-I$ROOT_DIR/cgo -I$native_include" \
+  [[ -f "$xcall_sdk" ]] || die "the XCall SDK is unavailable: $xcall_sdk"
+  (cd "$ROOT_DIR" && CGO_CFLAGS="-I$native_include" \
     go build -mod=readonly -ldflags="-extldflags '$extldflags'" -o "$TMP_DIR/mo-service" ./cmd/mo-service)
+  # mo-service loads the SDK from lib/ beside itself.
+  mkdir -p "$TMP_DIR/lib"
+  cp "$xcall_sdk" "$TMP_DIR/lib/"
 }
 
 command -v go >/dev/null 2>&1 || die "go is required"

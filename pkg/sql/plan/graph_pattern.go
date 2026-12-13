@@ -55,6 +55,7 @@ type graphPathHop struct {
 	edge        *GraphEdgeTable
 	destination *GraphElementTable
 	reverse     bool
+	selfLoop    bool // both ends of this hop name the same vertex variable
 }
 
 func (h graphPathHop) endpoints() (from, to graphEndpoint) {
@@ -110,7 +111,7 @@ func (p *graphPatternPlanner) build() (int32, error) {
 		// aggregation or window, and the final projection. Numbering matches
 		// adds a window and a projection.
 		cost := 4
-		if p.exprs.matchNumber {
+		if p.exprs.matchNumber != "" {
 			cost += 2
 		}
 		if err := budget.charge(ctx, &budget.nodes, cost, "plan node"); err != nil {
@@ -167,7 +168,8 @@ func (p *graphPatternPlanner) reserveBranchNodes(ctx context.Context) error {
 // walk extends a partial assignment by one hop at a time. Every complete
 // assignment becomes one UNION ALL branch.
 func (p *graphPatternPlanner) walk(ctx context.Context, start, current *GraphElementTable, path []graphPathHop, assigned graphAssignments) error {
-	hops := p.pattern.Paths[0].Hops
+	pattern := &p.pattern.Paths[0]
+	hops := pattern.Hops
 	budget := p.builder.graphBudget
 	if len(path) == len(hops) {
 		if err := budget.charge(ctx, &budget.branches, 1, "completed assignment"); err != nil {
@@ -190,15 +192,26 @@ func (p *graphPatternPlanner) walk(ctx context.Context, start, current *GraphEle
 		return nil
 	}
 	hop := hops[len(path)]
+	source := pattern.Source.Variable
+	if len(path) > 0 {
+		source = hops[len(path)-1].Destination.Variable
+	}
+	dest := hop.Destination.Variable
+	selfLoop := source != nil && dest != nil && source.Compare() == dest.Compare()
 	for _, edge := range p.positions[2*len(path)+1].edges {
 		for _, reverse := range [...]bool{false, true} {
 			if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
 				continue
 			}
+			// A repeated endpoint requires identity, which the reverse branch
+			// of an either-direction hop excludes. Prune it before recursion.
+			if reverse && hop.Direction == tree.GraphEither && selfLoop {
+				continue
+			}
 			if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
 				return err
 			}
-			next := graphPathHop{edge: edge, reverse: reverse}
+			next := graphPathHop{edge: edge, reverse: reverse, selfLoop: selfLoop}
 			from, to := next.endpoints()
 			if from.vertex != current || !to.vertex.matchesLabels(hop.Destination.Labels) {
 				continue
@@ -260,13 +273,13 @@ func graphIdentity(left, right graphVariable) tree.Expr {
 
 // graphEndpointCondition joins an edge occurrence to a vertex occurrence on
 // every endpoint key pair. An endpoint of another element table cannot match.
-func graphEndpointCondition(endpoint graphEndpoint, vertex *GraphElementTable, edgeAlias, vertexAlias string) tree.Expr {
-	if endpoint.vertex != vertex {
+func graphEndpointCondition(endpoint graphEndpoint, vertex, edge graphVariable) tree.Expr {
+	if endpoint.vertex != vertex.table {
 		return graphFalse()
 	}
 	var cond tree.Expr
 	for i, column := range endpoint.columns {
-		cond = graphAnd(cond, tree.NewComparisonExpr(tree.EQUAL, graphColumn(vertexAlias, vertex.key[i]), graphColumn(edgeAlias, column)))
+		cond = graphAnd(cond, tree.NewComparisonExpr(tree.EQUAL, graphColumn(vertex.alias, vertex.table.key[i]), graphColumn(edge.alias, column)))
 	}
 	return cond
 }
@@ -310,10 +323,10 @@ func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTabl
 		if el.Variable != nil {
 			name := el.Variable.Compare()
 			v.domain = p.domains[name]
-			if first, seen := scope.vars[name]; seen {
-				filter = graphAnd(filter, graphIdentity(first, v))
-			} else {
+			if first, seen := scope.vars[name]; !seen {
 				scope.vars[name] = v
+			} else if first.alias != v.alias {
+				filter = graphAnd(filter, graphIdentity(first, v))
 			}
 			local.vars[name] = v
 		}
@@ -337,7 +350,13 @@ func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTabl
 			return nil, err
 		}
 		hop := pattern.Hops[i]
-		next := graphVariable{alias: graphScanAlias(hop.Destination, step.destination, 2*i+2), table: step.destination}
+		// Enumeration has matched both occurrences to the same element
+		// table. Its complete primary key identifies a single vertex row.
+		reuse := step.selfLoop && p.builder.canShareGraphScan(p.ctx)
+		next := current
+		if !reuse {
+			next = graphVariable{alias: graphScanAlias(hop.Destination, step.destination, 2*i+2), table: step.destination}
+		}
 		edge := graphVariable{alias: graphScanAlias(hop.Edge, &step.edge.GraphElementTable, 2*i+1), table: &step.edge.GraphElementTable}
 		left, right := step.endpoints()
 		shareLeft, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, current.table, step.edge, left)
@@ -358,11 +377,23 @@ func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTabl
 		case shareRight:
 			edge.alias = next.alias
 		}
-		if !shareLeft {
-			from = join(from, scan(edge.table, edge.alias), graphEndpointCondition(left, current.table, edge.alias, current.alias))
-		}
-		if !shareRight {
-			from = join(from, scan(next.table, next.alias), graphEndpointCondition(right, next.table, edge.alias, next.alias))
+		switch {
+		case reuse && shareLeft:
+			filter = graphAnd(filter, graphEndpointCondition(right, next, edge))
+		case reuse && shareRight:
+			filter = graphAnd(filter, graphEndpointCondition(left, current, edge))
+		case reuse:
+			// Both endpoint keys must join to the same vertex. Keeping both
+			// equalities together lets the optimizer filter the edge scan.
+			on := graphAnd(graphEndpointCondition(left, current, edge), graphEndpointCondition(right, next, edge))
+			from = join(from, scan(edge.table, edge.alias), on)
+		default:
+			if !shareLeft {
+				from = join(from, scan(edge.table, edge.alias), graphEndpointCondition(left, current, edge))
+			}
+			if !shareRight {
+				from = join(from, scan(next.table, next.alias), graphEndpointCondition(right, next, edge))
+			}
 		}
 		if hop.Direction == tree.GraphEither && step.reverse && current.table == next.table {
 			// The forward orientation already matched this edge when it is a

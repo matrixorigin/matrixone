@@ -273,9 +273,8 @@ func returningExprForbidden(expr *planpb.Expr) string {
 }
 
 type returningQualifierVisitor struct {
-	tableName string
-	alias     string
-	feature   string
+	targetName string
+	feature    string
 }
 
 func (v *returningQualifierVisitor) Enter(expr tree.Expr) (tree.Expr, bool) {
@@ -286,7 +285,7 @@ func (v *returningQualifierVisitor) Enter(expr tree.Expr) (tree.Expr, bool) {
 	qualifier := strings.ToLower(name.TblName())
 	if qualifier == "old" || qualifier == "new" {
 		v.feature = "old/new pseudo namespace"
-	} else if name.NumParts > 2 || qualifier != v.tableName && qualifier != v.alias {
+	} else if name.NumParts > 2 || qualifier != v.targetName {
 		v.feature = "non-target source in RETURNING expression"
 	}
 	return expr, v.feature != ""
@@ -299,13 +298,13 @@ func (v *returningQualifierVisitor) Exit(expr tree.Expr) (tree.Expr, bool) {
 // Some parser expression nodes intentionally do not implement Accept (notably
 // Subquery). Qualifier validation is only an early, deterministic diagnostic;
 // the projection binder remains authoritative for those nodes.
-func returningQualifierFeature(expr tree.Expr, tableName string, alias string) (feature string) {
+func returningQualifierFeature(expr tree.Expr, targetName string) (feature string) {
 	defer func() {
 		if recover() != nil {
 			feature = ""
 		}
 	}()
-	visitor := &returningQualifierVisitor{tableName: tableName, alias: alias}
+	visitor := &returningQualifierVisitor{targetName: targetName}
 	switch expr := expr.(type) {
 	case tree.UnqualifiedStar, *tree.UnqualifiedStar, nil:
 		return ""
@@ -325,10 +324,12 @@ func (builder *QueryBuilder) appendReturningProjection(exprs tree.SelectExprs, b
 	if builder.returningSourceStep < 0 || builder.returningTableDef == nil {
 		return moerr.NewInternalError(builder.GetContext(), "DML RETURNING row image was not materialized")
 	}
+	bindName := builder.returningAlias
+	if bindName == "" {
+		bindName = builder.returningTableName
+	}
 	for _, selectExpr := range exprs {
-		if feature := returningQualifierFeature(
-			selectExpr.Expr, builder.returningTableName, builder.returningAlias,
-		); feature != "" {
+		if feature := returningQualifierFeature(selectExpr.Expr, bindName); feature != "" {
 			return returningNotSupported(builder, feature)
 		}
 	}
@@ -389,10 +390,6 @@ func (builder *QueryBuilder) appendReturningProjection(exprs tree.SelectExprs, b
 		},
 	}, returnCtx)
 
-	bindName := builder.returningAlias
-	if bindName == "" {
-		bindName = builder.returningTableName
-	}
 	if err := builder.addBinding(scanID, tree.AliasClause{Alias: tree.Identifier(bindName)}, returnCtx, builder.returningTableDef.DbName); err != nil {
 		return err
 	}
@@ -414,10 +411,6 @@ func (builder *QueryBuilder) appendReturningProjection(exprs tree.SelectExprs, b
 		}, returnCtx)
 	}
 	binding := returnCtx.bindings[0]
-	returnCtx.bindingByTable[builder.returningTableName] = binding
-	if builder.returningAlias != "" {
-		returnCtx.bindingByTable[builder.returningAlias] = binding
-	}
 	for _, col := range binding.cols {
 		returnCtx.bindingByCol[col] = binding
 	}

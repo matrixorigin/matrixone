@@ -23,8 +23,7 @@ import (
 type legacySpecialConsumerContextKey struct{}
 type legacyTimestampAddSecondContextKey struct{}
 type legacyDecimalIntegerDivContextKey struct{}
-type legacyUnixTimestampDatetimeContextKey struct{}
-
+type unixTimestampBindingKey struct{}
 type legacyPowerContextKey struct{}
 
 type v42TableDumpBindingKey struct{}
@@ -53,6 +52,34 @@ func LegacyPowerForTableDump(ctx context.Context) bool {
 	}
 	legacy, _ := ctx.Value(legacyPowerContextKey{}).(bool)
 	return legacy
+}
+
+type persistedRadixContextKey struct{}
+
+// WithPersistedRadixBinding scopes explicit radix-to-DECIMAL binding to the
+// owner of the stored SQL text or the archive expression being verified.
+func WithPersistedRadixBinding(ctx context.Context, legacy bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, persistedRadixContextKey{}, legacy)
+}
+
+// LegacyPersistedRadixBinding reports the historical coefficient policy.
+// Direct SQL and newly authored definitions use the magnitude by default.
+func LegacyPersistedRadixBinding(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	legacy, _ := PersistedRadixBinding(ctx)
+	return legacy
+}
+
+func PersistedRadixBinding(ctx context.Context) (legacy, present bool) {
+	if ctx != nil {
+		legacy, present = ctx.Value(persistedRadixContextKey{}).(bool)
+	}
+	return
 }
 
 type persistedPowerContextKey struct{}
@@ -88,15 +115,24 @@ func legacyPersistedPowerBinding(ctx context.Context) bool {
 	return legacy
 }
 
-// WithLegacyUnixTimestampDatetime reconstructs pre-DATETIME-overload trees
-// only while verifying persisted table expressions during DUMP/LOAD.
-func WithLegacyUnixTimestampDatetime(ctx context.Context) context.Context {
-	return context.WithValue(ctx, legacyUnixTimestampDatetimeContextKey{}, true)
+// UnixTimestampBinding selects one complete registry when verifying a
+// persisted expression. Ordinary queries always use the current registry.
+type UnixTimestampBinding uint8
+
+const (
+	UnixTimestampCurrent UnixTimestampBinding = iota
+	UnixTimestampBeforeBounds
+	UnixTimestampBeforeDatetime
+	UnixTimestampV42
+)
+
+func WithUnixTimestampBinding(ctx context.Context, binding UnixTimestampBinding) context.Context {
+	return context.WithValue(ctx, unixTimestampBindingKey{}, binding)
 }
 
-func LegacyUnixTimestampDatetime(ctx context.Context) bool {
-	value, _ := ctx.Value(legacyUnixTimestampDatetimeContextKey{}).(bool)
-	return value
+func UnixTimestampBindingFromContext(ctx context.Context) UnixTimestampBinding {
+	binding, _ := ctx.Value(unixTimestampBindingKey{}).(UnixTimestampBinding)
+	return binding
 }
 
 // WithLegacySpecialConsumers is only for validating pre-migration catalog

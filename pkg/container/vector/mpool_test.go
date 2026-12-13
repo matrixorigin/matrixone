@@ -250,3 +250,67 @@ func finalizeTestVectorAllocationAccount(
 	_, err := state.registry.Finalize(state.account)
 	require.NoError(t, err)
 }
+
+// ShrinkData returns fixed-width capacity to the vector's pool and keeps values, nulls and area. Other classes are left alone.
+func TestVectorShrinkData(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+	size := types.T_varchar.ToType().TypeSize()
+	headroom, err := mp.ReserveHeadroom(8192 * size)
+	require.NoError(t, err)
+	defer headroom.Release()
+
+	vec := NewVec(types.T_varchar.ToType(), mp)
+	require.NoError(t, vec.PreExtend(8192, mp))
+	long := make([]byte, 100)
+	value := func(i int) []byte {
+		if i%3 == 0 {
+			return long
+		}
+		return []byte("short")
+	}
+	for i := range 10 {
+		require.NoError(t, AppendBytes(vec, value(i), i == 4, mp))
+	}
+	area, before := len(vec.GetArea()), mp.CurrNB()
+	check := func() {
+		require.Equal(t, area, len(vec.GetArea()))
+		for i := range 10 {
+			require.Equal(t, i == 4, vec.IsNull(uint64(i)))
+			if i != 4 {
+				require.Equal(t, value(i), vec.GetBytesAt(i))
+			}
+		}
+	}
+	require.NoError(t, vec.ShrinkData(20*size, mp, &headroom))
+	require.Equal(t, 20, vec.Capacity())
+	require.Equal(t, before-int64((8192-20)*size), mp.CurrNB())
+	check()
+	// The rows are never cut off, and a larger size changes nothing.
+	require.NoError(t, vec.ShrinkData(0, mp, &headroom))
+	require.Equal(t, 10, vec.Capacity())
+	require.NoError(t, vec.ShrinkData(8192*size, mp, &headroom))
+	require.Equal(t, 10, vec.Capacity())
+	check()
+	require.NoError(t, AppendBytes(vec, []byte("next"), false, mp))
+	require.Equal(t, []byte("next"), vec.GetBytesAt(10))
+	require.Error(t, vec.ShrinkData(0, mpool.MustNewZero(), &headroom))
+	vec.Free(mp)
+
+	empty := NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, empty.PreExtend(16, mp))
+	require.NoError(t, empty.ShrinkData(0, mp, &headroom))
+	require.Zero(t, empty.Capacity())
+	require.NoError(t, AppendFixed(empty, int64(7), false, mp))
+	require.Equal(t, []int64{7}, MustFixedColNoTypeCheck[int64](empty))
+	empty.Free(mp)
+
+	constant, err := NewConstFixed(types.T_int64.ToType(), int64(1), 8192, mp)
+	require.NoError(t, err)
+	require.NoError(t, constant.ShrinkData(0, mp, &headroom))
+	require.Equal(t, 8192, constant.Length())
+	constant.Free(mp)
+
+	readOnly := NewVec(types.T_int64.ToType(), nil)
+	require.Error(t, readOnly.ShrinkData(0, nil, &headroom))
+}

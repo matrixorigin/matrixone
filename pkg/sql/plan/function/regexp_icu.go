@@ -2604,7 +2604,7 @@ func (rs *regexpSet) regexp2ReplaceWithMatchType(
 	}
 	if regexpReplacementNeedsExpansion(replacement) {
 		return rs.regexp2ReplaceWithTemplate(
-			matcher, str, replacement, startByte, occurrence, subjectIsBinary,
+			matcher, pat, str, replacement, startByte, occurrence, subjectIsBinary,
 			pureMatchType, regexpReplaceMaxResultBytes)
 	}
 	return rs.regexp2ReplaceLiteralWithLimit(
@@ -2728,7 +2728,7 @@ func (rs *regexpSet) regexp2ReplaceLiteralWithLimitAndDeadline(
 
 func (rs *regexpSet) regexp2ReplaceWithTemplate(
 	matcher *regexp2Matcher,
-	str, replacement string,
+	pat, str, replacement string,
 	startByte int,
 	occurrence int64,
 	subjectIsBinary bool,
@@ -2745,7 +2745,8 @@ func (rs *regexpSet) regexp2ReplaceWithTemplate(
 		if !found {
 			return str, nil
 		}
-		template, err := parseRegexpReplacementTemplate(replacement, matcher)
+		template, err := rs.getRegexpReplacementTemplate(
+			replacement, matcher, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
 		if err != nil {
 			return "", err
 		}
@@ -2769,7 +2770,8 @@ func (rs *regexpSet) regexp2ReplaceWithTemplate(
 			func(indices []int) error {
 				if !parsed {
 					var parseErr error
-					template, parseErr = parseRegexpReplacementTemplate(replacement, matcher)
+					template, parseErr = rs.getRegexpReplacementTemplate(
+						replacement, matcher, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
 					if parseErr != nil {
 						return parseErr
 					}
@@ -2808,7 +2810,8 @@ func (rs *regexpSet) regexp2ReplaceWithTemplate(
 		func(indices []int) error {
 			if !parsed {
 				var parseErr error
-				template, parseErr = parseRegexpReplacementTemplate(replacement, matcher)
+				template, parseErr = rs.getRegexpReplacementTemplate(
+					replacement, matcher, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
 				if parseErr != nil {
 					return parseErr
 				}

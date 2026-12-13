@@ -4175,6 +4175,8 @@ func TestBuildCTASConsumesOutputColumnProvenance(t *testing.T) {
 		wantDefault string
 	}{
 		{name: "direct alias", selectSQL: "select n_nationkey as k from nation", wantDefault: "7"},
+		{name: "paged with", selectSQL: "with w as (select 1) (select n_nationkey as k from nation limit 3) limit 2", wantDefault: "7"},
+		{name: "paged cte", selectSQL: "with d as (select n_nationkey as k from nation) (select k from d limit 3) limit 2"},
 		{name: "derived", selectSQL: "select k from (select n_nationkey as k from nation) d"},
 		{name: "cte", selectSQL: "with d as (select n_nationkey as k from nation) select k from d"},
 		{name: "expression", selectSQL: "select n_nationkey + 0 as k from nation"},
