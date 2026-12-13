@@ -166,10 +166,3 @@ func AvgFromSum(mp *mpool.MPool, arg types.Type, sums *vector.Vector, counts []i
 	}
 	return t.out, nil
 }
-
-func decimal128ToInt64(value types.Decimal128) (int64, bool) {
-	if value.B64_127 != uint64(int64(value.B0_63)>>63) {
-		return 0, false
-	}
-	return int64(value.B0_63), true
-}

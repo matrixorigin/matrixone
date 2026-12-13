@@ -2822,11 +2822,6 @@ func normalizeAggregateConfigExpr(proc *process.Process, expr *plan.Expr) (*plan
 	return folded, nil
 }
 
-func evaluateAggregateConfigString(proc *process.Process, expr *plan.Expr) (string, error) {
-	s, _, _, err := evaluateAggregateConfigNullable(proc, expr)
-	return s, err
-}
-
 // evaluateAggregateConfigNullable evaluates a string configuration argument and returns its
 // value, its evaluated type and whether it is NULL.
 func evaluateAggregateConfigNullable(proc *process.Process, expr *plan.Expr) (string, types.T, bool, error) {

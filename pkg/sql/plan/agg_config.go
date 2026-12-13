@@ -178,26 +178,6 @@ func AggregateCallArgs(fn *plan.Function) []*plan.Expr {
 	return args
 }
 
-// aggregateConfigExprs returns the expressions of an aggregate's
-// configuration.
-func aggregateConfigExprs(cfg *plan.AggregateConfig) []*plan.Expr {
-	switch k := cfg.GetKind().(type) {
-	case *plan.AggregateConfig_Percentile:
-		return []*plan.Expr{k.Percentile.Fraction}
-	case *plan.AggregateConfig_QuantileExactWeighted:
-		return []*plan.Expr{k.QuantileExactWeighted.Level}
-	case *plan.AggregateConfig_VectorMatmul:
-		exprs := []*plan.Expr{k.VectorMatmul.Topk, k.VectorMatmul.Queries}
-		if k.VectorMatmul.Options != nil {
-			exprs = append(exprs, k.VectorMatmul.Options)
-		}
-		return exprs
-	case *plan.AggregateConfig_Ewm:
-		return k.Ewm.Args
-	}
-	return nil
-}
-
 // aggregateConfigOrdersInput reports whether an aggregate's configuration
 // orders its input: a GROUP_CONCAT ORDER BY, or a percentile's WITHIN GROUP.
 func aggregateConfigOrdersInput(fn *plan.Function) bool {

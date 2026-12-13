@@ -368,6 +368,46 @@ func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
 	require.Greater(t, derived, 10)
 }
 
+// TestPlanGroupAggregatesWideDecimalAvg: AVG over a DECIMAL256 wider than
+// avgFromSumMaxDecimal256Width keeps its own executor, since SUM over the
+// same values can fail its result check where their average fits: two
+// values of 9e64 sum to 66 digits, beyond SUM's DECIMAL(65).
+func TestPlanGroupAggregatesWideDecimalAvg(t *testing.T) {
+	for width, derived := range map[int32]bool{avgFromSumMaxDecimal256Width: true, avgFromSumMaxDecimal256Width + 1: false, 65: false} {
+		typ := types.New(types.T_decimal256, width, 0)
+		aggs := []AggFuncExecExpression{MakeAggFunctionExpression(AggIdOfAvg, false, groupPlanColumn(0, typ), nil)}
+		require.Equal(t, derived, PlanGroupAggregates(aggs, groupPlanRepeatable).Derived(), "width %d", width)
+	}
+
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typ := types.New(types.T_decimal256, 65, 0)
+	value, err := types.ParseDecimal256("9"+strings.Repeat("0", 64), 65, 0)
+	require.NoError(t, err)
+	input := vector.NewVec(typ, mp)
+	defer input.Free(mp)
+	for range 2 {
+		require.NoError(t, vector.AppendFixed(input, value, false, mp))
+	}
+	flush := func(id int64) ([]*vector.Vector, error) {
+		exec, err := MakeGroupAgg(mp, id, false, nil, nil, typ)
+		require.NoError(t, err)
+		defer exec.Free()
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.BatchFill(0, []uint64{1, 1}, []*vector.Vector{input}))
+		return exec.Flush()
+	}
+	_, err = flush(AggIdOfSum)
+	require.ErrorContains(t, err, "beyond the range")
+	avg, err := flush(AggIdOfAvg)
+	require.NoError(t, err)
+	got := vector.MustFixedColNoTypeCheck[types.Decimal256](avg[0])[0]
+	require.Equal(t, "9"+strings.Repeat("0", 64), strings.Split(got.Format(avg[0].GetType().Scale), ".")[0])
+	for _, v := range avg {
+		v.Free(mp)
+	}
+}
+
 // TestRunPartialsOfSharedCounts: a merge adds to each aggregate of the query
 // the value of blocks summed from their metadata. With counts shared, the
 // values the plan gives the count of rows and the NULL counts must make each
