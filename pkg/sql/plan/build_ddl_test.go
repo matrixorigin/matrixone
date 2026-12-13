@@ -2082,6 +2082,60 @@ func TestPartitionCreateSQLIsModeIndependentForAddPartition(t *testing.T) {
 	require.Len(t, defs, 1)
 }
 
+func reconstructColumnDefaults(t *testing.T, mock *MockOptimizer, source *TableDef, clause string) []*ColDef {
+	t.Helper()
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+
+	var rebuilt *Plan
+	var err error
+	if clause == "like" {
+		rebuilt, err = buildSingleStmt(mock, t, "create table copy_t like "+source.Name)
+	} else {
+		p, e := buildSingleStmt(mock, t, "alter table "+source.Name+" algorithm=copy, "+clause)
+		require.NoError(t, e)
+		alter := p.GetDdl().GetAlterTable()
+		stmt, e := parsers.ParseOne(t.Context(), dialect.MYSQL, alter.CreateTmpTableSql, 1)
+		require.NoError(t, e)
+		defer stmt.Free()
+		create := stmt.(*tree.CreateTable)
+		create.InheritedDefaults = tree.InheritedDefaults(alter.CopyTableDef)
+		rebuilt, err = BuildPlan(mock.CurrentContext(), create, false)
+	}
+	require.NoError(t, err)
+	return rebuilt.GetDdl().GetCreateTable().TableDef.Cols
+}
+
+func TestAlterCopyRemovesNullDefaultOnPromotion(t *testing.T) {
+	for _, clause := range []string{"add primary key(i)", "add primary key(i, k)", "modify column i int not null"} {
+		t.Run(clause, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			const folded = "C7C594CA6690A3FD6861111945A9C1F5"
+			source, err := buildTestCreateTableStmt(mock,
+				"create table old_defaults(i int default null, k varchar(32) default '"+folded+"', j int default null)")
+			require.NoError(t, err)
+			FindColumn(source.Cols, "k").Default.OriginString = "(hex(aes_encrypt('x', 'k')))"
+			cols := reconstructColumnDefaults(t, mock, source, clause)
+
+			i := FindColumn(cols, "i")
+			require.NotNil(t, i.Default)
+			require.False(t, i.Default.NullAbility)
+			require.Nil(t, i.Default.Expr)
+			require.Empty(t, i.Default.OriginString)
+			_, err = getDefaultExpr(t.Context(), i)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+
+			// A non-null default stays valid even on another key component.
+			k, err := getDefaultExpr(t.Context(), FindColumn(cols, "k"))
+			require.NoError(t, err)
+			require.Equal(t, folded, k.GetLit().GetSval())
+			j := FindColumn(cols, "j")
+			require.True(t, j.Default.NullAbility)
+			require.True(t, j.Default.Expr.GetLit().GetIsnull())
+		})
+	}
+}
+
 func TestReconstructionKeepsBoundColumnDefault(t *testing.T) {
 	const folded = "C7C594CA6690A3FD6861111945A9C1F5"
 	const origin = "(hex(aes_encrypt('x', 'k')))"
@@ -2105,25 +2159,8 @@ func TestReconstructionKeepsBoundColumnDefault(t *testing.T) {
 			// A released definition has a folded value and the original SQL.
 			col := FindColumn(source.Cols, "b")
 			col.Default.OriginString = origin
-			mock.ctxt.tables[source.Name] = source
-			mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
-
-			var rebuilt *Plan
-			if tc.clause == "like" {
-				rebuilt, err = buildSingleStmt(mock, t, "create table copy_t like old_defaults")
-			} else {
-				p, e := buildSingleStmt(mock, t, "alter table old_defaults algorithm=copy, "+tc.clause)
-				require.NoError(t, e)
-				alter := p.GetDdl().GetAlterTable()
-				stmt, e := parsers.ParseOne(t.Context(), dialect.MYSQL, alter.CreateTmpTableSql, 1)
-				require.NoError(t, e)
-				defer stmt.Free()
-				create := stmt.(*tree.CreateTable)
-				create.InheritedDefaults = tree.InheritedDefaults(alter.CopyTableDef)
-				rebuilt, err = BuildPlan(mock.CurrentContext(), create, false)
-			}
-			require.NoError(t, err)
-			got := FindColumn(rebuilt.GetDdl().GetCreateTable().TableDef.Cols, tc.name)
+			cols := reconstructColumnDefaults(t, mock, source, tc.clause)
+			got := FindColumn(cols, tc.name)
 			require.NotNil(t, got)
 			// Read the reconstructed definition through the INSERT default path.
 			value, err := getDefaultExpr(t.Context(), got)

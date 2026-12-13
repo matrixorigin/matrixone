@@ -363,12 +363,6 @@ func checkPriKeyConstraint(ctx context.Context, col *ColDef, hasDefaultValue, ha
 	return nil
 }
 
-func DefaultValueIsNull(Default *plan.Default) bool {
-	if Default != nil {
-		if constExpr, ok := Default.GetExpr().Expr.(*plan.Expr_Lit); ok {
-			return constExpr.Lit.Isnull
-		}
-		return false
-	}
-	return false
+func DefaultValueIsNull(d *plan.Default) bool {
+	return d.GetExpr().GetLit().GetIsnull()
 }
