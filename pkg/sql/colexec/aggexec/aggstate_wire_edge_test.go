@@ -147,7 +147,7 @@ func TestAccountedAggregateWireFamiliesRejectTruncation(t *testing.T) {
 	tests := []struct {
 		name   string
 		id     int64
-		extra  any
+		extra  []byte
 		params []types.Type
 		build  func(*testing.T, *mpool.MPool) []*vector.Vector
 	}{

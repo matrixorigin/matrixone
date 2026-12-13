@@ -4839,6 +4839,11 @@ func preparedExprContainsParam(expr *plan.Expr) bool {
 				return true
 			}
 		}
+		for _, cfg := range exprImpl.F.AggConfig.ConfigExprs() {
+			if preparedExprContainsParam(*cfg) {
+				return true
+			}
+		}
 	case *plan.Expr_W:
 		if exprImpl.W == nil {
 			return false
@@ -5222,20 +5227,11 @@ func PreparedPlanHasPercentileParams(preparePlan *Plan) bool {
 			if fn == nil || fn.Func == nil {
 				return nil
 			}
-			if strings.EqualFold(fn.Func.ObjName, NameQuantileExactWeighted) {
-				// quantileExactWeighted keeps [value, weight, level]; only
-				// the level is value-bound configuration.
-				if len(fn.Args) == 3 {
-					found = preparedExprContainsParam(fn.Args[2])
-				}
-				return nil
-			}
-			if len(fn.Args) != 2 {
-				return nil
-			}
-			switch strings.ToLower(fn.Func.ObjName) {
-			case NameApproxPercentile, NamePercentileCont, NamePercentileDisc:
-				found = preparedExprContainsParam(fn.Args[1])
+			switch cfg := fn.GetAggConfig().GetKind().(type) {
+			case *plan.AggregateConfig_Percentile:
+				found = preparedExprContainsParam(cfg.Percentile.Fraction)
+			case *plan.AggregateConfig_QuantileExactWeighted:
+				found = preparedExprContainsParam(cfg.QuantileExactWeighted.Level)
 			}
 			return nil
 		})
@@ -5333,18 +5329,10 @@ func PreparedPlanHasEwmParams(preparePlan *Plan) bool {
 			if fn == nil || fn.Func == nil {
 				return nil
 			}
-			switch strings.ToLower(fn.Func.ObjName) {
-			case NameEwmMean, NameEwmVar, NameEwmStd, NameEwmCov, NameEwmCorr:
-				valueArgs := 1
-				if strings.ToLower(fn.Func.ObjName) == NameEwmCov ||
-					strings.ToLower(fn.Func.ObjName) == NameEwmCorr {
-					valueArgs = 2
-				}
-				for i := valueArgs; i < len(fn.Args); i++ {
-					if preparedEwmConfigIsExecutionDependent(fn.Args[i]) {
-						found = true
-						return nil
-					}
+			for _, arg := range fn.GetAggConfig().GetEwm().GetArgs() {
+				if preparedEwmConfigIsExecutionDependent(arg) {
+					found = true
+					return nil
 				}
 			}
 			return nil

@@ -2317,7 +2317,18 @@ func (ae *aggExec) PreAllocateGroups(more int) error {
 }
 
 // Fill, BulkFill, BatchFill, and Flush are implemented by each agg function.
-// SetExtraInformation also implemented by each agg.
+
+// Configure rejects a configuration: an aggregate that takes one has its own.
+func (ae *aggExec) Configure(config []byte) error {
+	if len(config) != 0 {
+		return moerr.NewInternalErrorNoCtxf("aggregate %d takes no configuration", ae.aggInfo.aggId)
+	}
+	return nil
+}
+
+// SeedStatistics ignores a statistics partial result: only a registered
+// definition with a StatsSeed takes one.
+func (ae *aggExec) SeedStatistics(any) error { return nil }
 
 func (ae *aggExec) SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error {
 	return ae.saveIntermediateResult(flags, writer)

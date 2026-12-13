@@ -157,6 +157,12 @@ func hashExprInto(h writeByter, expr *plan.Expr) {
 			for _, a := range v.F.Args {
 				hashExprInto(h, a)
 			}
+			if v.F.AggConfig != nil {
+				if b, err := v.F.AggConfig.Marshal(); err == nil {
+					writeUint32(h, uint32(len(b)))
+					_, _ = h.Write(b)
+				}
+			}
 		}
 	case *plan.Expr_List:
 		writeByte(h, tagList)
@@ -375,7 +381,7 @@ func exprStructuralEqual(a, b *plan.Expr) bool {
 				return false
 			}
 		}
-		return true
+		return aggregateConfigEqual(av.F.AggConfig, bv.F.AggConfig)
 	case *plan.Expr_List:
 		bv, ok := b.Expr.(*plan.Expr_List)
 		if !ok {

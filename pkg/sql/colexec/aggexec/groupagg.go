@@ -36,7 +36,7 @@ type groupAggExec struct {
 	// forms of fill and merge.
 	one  [1]uint64
 	bulk []uint64
-	// seed is the statistics partial result given by SetExtraInformation,
+	// seed is the statistics partial result given by SeedStatistics,
 	// combined into every group at each Flush until Free.
 	seed *groupAggExec
 	// varlena lists the varlena state columns. compactAt[chunk][col] is the
@@ -305,9 +305,9 @@ func (exec *groupAggExec) compactVarlena(st *aggState, vec *vector.Vector) (*vec
 	return compact, nil
 }
 
-// SetExtraInformation takes a statistics partial result. The last one given
-// is the one each Flush applies.
-func (exec *groupAggExec) SetExtraInformation(value any, _ int) error {
+// SeedStatistics takes a statistics partial result. The last one given is
+// the one each Flush applies.
+func (exec *groupAggExec) SeedStatistics(value any) error {
 	if exec.def.Props.StatsSeed == nil {
 		return nil
 	}

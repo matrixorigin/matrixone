@@ -572,3 +572,19 @@ func TestTupleCountDistinctProvesNullabilityThroughOuterJoin(t *testing.T) {
 	require.NotZero(t, uint64(count.GetF().Func.Obj)&function.Distinct,
 		"NULL-extended columns retain the exact-state path regardless of bind-time NOT NULL")
 }
+
+func TestRequiresSingleStageDistinctAggReadsTraits(t *testing.T) {
+	node := func(functionID int32, distinct bool) *planpb.Node {
+		return &planpb.Node{AggList: []*planpb.Expr{distinctAggTestExpr(
+			functionID, distinct, planpb.Type{Id: int32(types.T_int64)},
+			distinctAggTestCol(types.T_int64, 1, 0, 10))}}
+	}
+	// COUNT(DISTINCT) merges exactly; it alone runs DISTINCT in two stages.
+	require.False(t, RequiresSingleStageDistinctAgg(node(function.COUNT, true)))
+	require.True(t, RequiresSingleStageDistinctAgg(node(function.SUM, true)))
+	require.True(t, RequiresSingleStageDistinctAgg(node(function.MIN, true)))
+	require.False(t, RequiresSingleStageDistinctAgg(node(function.SUM, false)))
+	// A DISTINCT aggregate without traits, such as a UDA's, runs in one stage.
+	require.True(t, RequiresSingleStageDistinctAgg(node(9999, true)))
+	require.False(t, RequiresSingleStageDistinctAgg(nil))
+}
