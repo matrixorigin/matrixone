@@ -37,7 +37,7 @@ func TestCountDistinctModernFloatKeepsFixedIndexFastPath(t *testing.T) {
 	exec := newCountColumnExec(
 		mp, AggIdOfCountColumn, true,
 		[]types.Type{types.T_float64.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(distinctFixedIndexMinGroups))
 	require.True(t, exec.state[0].distinctFixedDeferred)
 	require.NoError(t, exec.PreflightBatchFill(
@@ -71,7 +71,7 @@ func TestCountDistinctBulkFillChunksBeyondUnitLimit(t *testing.T) {
 			exec := newCountColumnExec(
 				mp, AggIdOfCountColumn, true,
 				[]types.Type{types.T_int64.ToType()},
-			).(*countColumnExec)
+			).(*groupAggExec)
 			require.NoError(t, exec.GroupGrow(1024))
 			if tc.disableFixed {
 				require.True(t, exec.disableEmptyDistinctFixedStates())
@@ -117,7 +117,7 @@ func TestCountDistinctBatchFillChunksAndBoundaryDuplicates(t *testing.T) {
 			exec := newCountColumnExec(
 				mp, AggIdOfCountColumn, true,
 				[]types.Type{types.T_int64.ToType()},
-			).(*countColumnExec)
+			).(*groupAggExec)
 			require.NoError(t, exec.GroupGrow(1024))
 			if tc.disableFixed {
 				require.True(t, exec.disableEmptyDistinctFixedStates())
@@ -159,7 +159,7 @@ func TestCountDistinctFixedAdmissionRetainsNonPublishingRows(t *testing.T) {
 	exec := newCountColumnExec(
 		mp, AggIdOfCountColumn, true,
 		[]types.Type{types.T_int64.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, exec.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(1024))
 
@@ -193,11 +193,11 @@ func TestCountDistinctFixedAdmissionRetainsNonPublishingRows(t *testing.T) {
 func TestCountDistinctFixedMergeFromLegacySource(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newReviewAggregateAllocation(t, 2<<20)
-	makeExec := func() *countColumnExec {
+	makeExec := func() *groupAggExec {
 		exec := newCountColumnExec(
 			mp, AggIdOfCountColumn, true,
 			[]types.Type{types.T_int64.ToType()},
-		).(*countColumnExec)
+		).(*groupAggExec)
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(1024))
 		return exec
@@ -214,7 +214,7 @@ func TestCountDistinctFixedMergeFromLegacySource(t *testing.T) {
 		sourceValues[i] = int64(i)
 	}
 	targetValues := []int64{0}
-	fill := func(exec *countColumnExec, values []int64) {
+	fill := func(exec *groupAggExec, values []int64) {
 		vec := testutil.NewInt64Vector(
 			len(values), types.T_int64.ToType(), mp, false, nil, values)
 		groups := make([]uint64, len(values))
@@ -280,11 +280,11 @@ func newReviewAggregateAllocation(
 func TestCountDistinctLegacyMergeFromFixedSource(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newReviewAggregateAllocation(t, 2<<20)
-	makeExec := func() *countColumnExec {
+	makeExec := func() *groupAggExec {
 		exec := newCountColumnExec(
 			mp, AggIdOfCountColumn, true,
 			[]types.Type{types.T_int64.ToType()},
-		).(*countColumnExec)
+		).(*groupAggExec)
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(1024))
 		return exec
@@ -293,7 +293,7 @@ func TestCountDistinctLegacyMergeFromFixedSource(t *testing.T) {
 	target := makeExec()
 	require.True(t, target.disableEmptyDistinctFixedStates())
 
-	fill := func(exec *countColumnExec, values []int64, groups []uint64) {
+	fill := func(exec *groupAggExec, values []int64, groups []uint64) {
 		require.Len(t, groups, len(values))
 		vec := testutil.NewInt64Vector(
 			len(values), types.T_int64.ToType(), mp, false, nil, values)

@@ -552,12 +552,12 @@ func TestVectorMatmulMergeRejectsDifferentConfig(t *testing.T) {
 	vecs := vmVectors(t, mp, []int64{1}, [][]float32{{1, 0, 0, 0}})
 	defer vmFree(mp, vecs)
 	require.NoError(t, b.BulkFill(0, vecs))
-	require.ErrorContains(t, a.Merge(b, 0, 0), "different query configurations")
+	require.ErrorContains(t, a.BatchMerge(b, 0, []uint64{1}), "different query configurations")
 
 	other, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_varchar.ToType(), vmVecType()})
 	require.NoError(t, err)
 	defer other.Free()
-	require.ErrorIs(t, a.Merge(other, 0, 0), mpool.ErrAllocationAccountMismatch)
+	require.ErrorIs(t, a.BatchMerge(other, 0, []uint64{1}), mpool.ErrAllocationAccountMismatch)
 }
 
 func TestVectorMatmulStateCodec(t *testing.T) {

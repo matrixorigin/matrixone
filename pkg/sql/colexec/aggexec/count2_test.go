@@ -181,7 +181,7 @@ func TestCountDistinctFloat64SignedZeroSurvivesIntermediateMerge(t *testing.T) {
 	makePartial := func(value float64) []byte {
 		exec := newCountColumnExec(
 			mp, AggIdOfCountColumn, true, []types.Type{types.T_float64.ToType()},
-		).(*countColumnExec)
+		).(*groupAggExec)
 		require.NoError(t, exec.GroupGrow(1))
 		vec := testutil.NewFloat64Vector(
 			1, types.T_float64.ToType(), mp, false, nil, []float64{value})
@@ -197,10 +197,10 @@ func TestCountDistinctFloat64SignedZeroSurvivesIntermediateMerge(t *testing.T) {
 	plusZero := makePartial(0)
 	target := newCountColumnExec(
 		mp, AggIdOfCountColumn, true, []types.Type{types.T_float64.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	other := newCountColumnExec(
 		mp, AggIdOfCountColumn, true, []types.Type{types.T_float64.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, target.UnmarshalFromReader(bytes.NewReader(minusZero), mp))
 	require.NoError(t, other.UnmarshalFromReader(bytes.NewReader(plusZero), mp))
 	require.NoError(t, target.BatchMerge(other, 0, []uint64{1}))
@@ -305,7 +305,7 @@ func TestCountDistinctFixedIndexCanonicalizesFloatNaNPeers(t *testing.T) {
 		exec := newCountColumnExec(
 			mp, AggIdOfCountColumn, true,
 			[]types.Type{types.T_float64.ToType()},
-		).(*countColumnExec)
+		).(*groupAggExec)
 		require.NoError(t, exec.GroupGrow(groupCapacity))
 		if groupCapacity >= distinctFixedIndexMinGroups {
 			require.True(t, exec.state[0].distinctFixedDeferred)
@@ -519,7 +519,7 @@ func TestCountMultiColumnDistinct(t *testing.T) {
 		require.NoError(t, execA.BatchFill(0, []uint64{1, 1, 1}, []*vector.Vector{colA1, colA2}))
 		require.NoError(t, execB.BatchFill(0, []uint64{1, 1, 1}, []*vector.Vector{colB1, colB2}))
 
-		execA.Merge(execB, 0, 0)
+		execA.BatchMerge(execB, 0, []uint64{1})
 		results, err := execA.Flush()
 		require.NoError(t, err)
 		vals := vector.MustFixedColNoTypeCheck[int64](results[0])
@@ -658,7 +658,7 @@ func TestCountDistinctFixedIndexChunksLargeBatch(t *testing.T) {
 
 	exec := newCountColumnExec(
 		mp, AggIdOfCountColumn, true, []types.Type{types.T_int32.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(distinctFixedIndexMinGroups))
 	require.True(t, exec.state[0].distinctFixedDeferred)
 	require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{vec}))
@@ -679,15 +679,15 @@ func TestCountDistinctFixedIndexChunksLargeBatch(t *testing.T) {
 
 func TestCountDistinctFixedIndexBatchAndMerge(t *testing.T) {
 	mp := mpool.MustNewZero()
-	makeExec := func() *countColumnExec {
+	makeExec := func() *groupAggExec {
 		exec := newCountColumnExec(
 			mp, AggIdOfCountColumn, true, []types.Type{types.T_int64.ToType()})
-		concrete := exec.(*countColumnExec)
+		concrete := exec.(*groupAggExec)
 		require.NoError(t, concrete.GroupGrow(1024))
 		require.True(t, concrete.state[0].distinctFixedDeferred)
 		return concrete
 	}
-	fill := func(exec *countColumnExec, values []int64) {
+	fill := func(exec *groupAggExec, values []int64) {
 		vec := vector.NewVec(types.T_int64.ToType(), mp)
 		defer vec.Free(mp)
 		for _, value := range values {
@@ -724,7 +724,7 @@ func TestCountDistinctFixedIndexBatchAndMerge(t *testing.T) {
 	restored := newCountColumnExec(
 		mp, AggIdOfCountColumn, true,
 		[]types.Type{types.T_int64.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, restored.UnmarshalFromReader(
 		bytes.NewReader(encoded.Bytes()), mp))
 	require.True(t, restored.state[0].distinctFixedDeferred)
@@ -749,7 +749,7 @@ func TestCountDistinctFixedIndexBatchAndMerge(t *testing.T) {
 	// row within that chunk. Otherwise group 1 and group AggBatchSize+1 would
 	// alias when they receive the same value.
 	crossChunk := newCountColumnExec(
-		mp, AggIdOfCountColumn, true, []types.Type{types.T_int64.ToType()}).(*countColumnExec)
+		mp, AggIdOfCountColumn, true, []types.Type{types.T_int64.ToType()}).(*groupAggExec)
 	require.NoError(t, crossChunk.GroupGrow(AggBatchSize+1))
 	require.True(t, crossChunk.state[0].distinctFixedDeferred)
 	require.True(t, crossChunk.state[1].distinctFixedDeferred)
@@ -775,7 +775,7 @@ func TestCountDistinctFixedIndexRejectsMismatchedPayload(t *testing.T) {
 	mp := mpool.MustNewZero()
 	exec := newCountColumnExec(
 		mp, AggIdOfCountColumn, true, []types.Type{types.T_int64.ToType()},
-	).(*countColumnExec)
+	).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1024))
 	defer exec.Free()
 
@@ -892,7 +892,7 @@ func testAggExec(t *testing.T,
 						require.NoError(t, restored[side].UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
 					}
 					if shape.chunk {
-						require.NoError(t, restored[0].Merge(restored[1], 0, 0))
+						require.NoError(t, restored[0].BatchMerge(restored[1], 0, []uint64{1}))
 					} else {
 						require.NoError(t, restored[0].BatchMerge(restored[1], 0, []uint64{1}))
 					}
