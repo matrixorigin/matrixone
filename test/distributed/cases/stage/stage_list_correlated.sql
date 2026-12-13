@@ -15,3 +15,5 @@ cross apply stage_list('stage://correlated_stage_list/json_table/input.json*') f
 group by n.result order by n.result;
 select count(*) as files from stage_list(NULL) f;
 drop stage correlated_stage_list;
+-- Check teardown before a later run can clean up leftover state.
+select count(*) as remaining_stages from mo_catalog.mo_stages where stage_name = 'correlated_stage_list';

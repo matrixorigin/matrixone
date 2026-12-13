@@ -26,3 +26,6 @@ select count(*) as files from stage_list(NULL) f;
 files
 0
 drop stage correlated_stage_list;
+select count(*) as remaining_stages from mo_catalog.mo_stages where stage_name = 'correlated_stage_list';
+remaining_stages
+0
