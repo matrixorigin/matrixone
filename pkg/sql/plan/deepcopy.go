@@ -1421,8 +1421,7 @@ func DeepCopyExpr(expr *Expr) *Expr {
 			F: &plan.Function{
 				Func:               DeepCopyObjectRef(item.F.Func),
 				Args:               newArgs,
-				AggConfig:          bytes.Clone(item.F.AggConfig),
-				AggConfigType:      item.F.AggConfigType,
+				AggConfig:          DeepCopyAggregateConfig(item.F.AggConfig),
 				SyntaxExplicitCast: item.F.SyntaxExplicitCast,
 				RoutineCall:        routineCall,
 			},

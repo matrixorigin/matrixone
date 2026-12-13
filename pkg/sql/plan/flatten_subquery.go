@@ -2383,7 +2383,7 @@ func (builder *QueryBuilder) aggregateSpineOriginalEmpty(subID int32, ctx *BindC
 					if fn == nil || fn.Func == nil {
 						return nil
 					}
-					kind := aggexec.GetEmptyResultKind(int64(uint64(fn.Func.Obj) & function.DistinctMask))
+					kind := aggexec.TraitsOf(int64(uint64(fn.Func.Obj) & function.DistinctMask)).EmptyResult
 					if kind == aggexec.EmptyResultUnsupported {
 						return nil
 					}
@@ -2401,12 +2401,11 @@ func (builder *QueryBuilder) aggregateSpineOriginalEmpty(subID int32, ctx *BindC
 					if i != len(path)-1 && result.mayBePresent {
 						id, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
 						var presentValue *plan.Expr
-						if id == function.STARCOUNT && fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_NONE &&
-							len(fn.AggConfig) == 0 && len(fn.Args) <= 1 &&
+						if id == function.STARCOUNT && fn.AggConfig == nil && len(fn.Args) <= 1 &&
 							(len(fn.Args) == 0 || fn.Args[0].GetLit() != nil && !fn.Args[0].GetLit().Isnull) {
 							presentValue = makePlan2Int64ConstExprWithType(1)
 							presentValue.Typ = agg.Typ
-						} else if len(fn.Args) == 1 && fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_NONE && len(fn.AggConfig) == 0 {
+						} else if len(fn.Args) == 1 && fn.AggConfig == nil {
 							arg, ok := builder.foldAggregateSpineEmptyExpr(fn.Args[0], tag, result.values, &result.newProofUsed)
 							if !ok {
 								return nil
@@ -2841,12 +2840,13 @@ func (builder *QueryBuilder) singletonAggregateExpr(aggregate *plan.Expr) (*plan
 	if fn == nil || fn.Func == nil {
 		return nil, moerr.NewNYI(builder.GetContext(), "unsupported singleton aggregate")
 	}
-	switch fn.Func.ObjName {
-	case "starcount":
+	fid, _ := BuiltinFunctionID(fn)
+	switch fid {
+	case function.STARCOUNT:
 		one := makePlan2Int64ConstExprWithType(1)
 		one.Typ = aggregate.Typ
 		return one, nil
-	case "count":
+	case function.COUNT:
 		if len(fn.Args) == 1 {
 			arg := DeepCopyExpr(fn.Args[0])
 			isNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{arg})
@@ -2858,11 +2858,11 @@ func (builder *QueryBuilder) singletonAggregateExpr(aggregate *plan.Expr) (*plan
 			zero.Typ, one.Typ = aggregate.Typ, aggregate.Typ
 			return BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{isNull, zero, one})
 		}
-	case "min", "max":
+	case function.MIN, function.MAX:
 		if len(fn.Args) == 1 && makeTypeByPlan2Expr(fn.Args[0]).Eq(makeTypeByPlan2Expr(aggregate)) {
 			return DeepCopyExpr(fn.Args[0]), nil
 		}
-	case "sum":
+	case function.SUM:
 		if len(fn.Args) == 1 {
 			switch types.T(fn.Args[0].Typ.Id) {
 			case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -2883,7 +2883,7 @@ func (builder *QueryBuilder) restoreAggregateEmptyResult(
 	aggregateName string,
 ) (*plan.Expr, error) {
 	baseID := int64(uint64(aggregate.GetF().Func.Obj) & function.DistinctMask)
-	kind := aggexec.GetEmptyResultKind(baseID)
+	kind := aggexec.TraitsOf(baseID).EmptyResult
 	if kind == aggexec.EmptyResultNull {
 		return aggregateExpr, nil
 	}
@@ -3020,8 +3020,7 @@ func (builder *QueryBuilder) directScalarCountResult(root int32, result *plan.Ex
 				return false
 			}
 			f := n.AggList[col.ColPos].GetF()
-			return f != nil && f.Func != nil &&
-				(f.Func.ObjName == "count" || f.Func.ObjName == "starcount")
+			return IsBuiltinFunction(f, function.COUNT, function.STARCOUNT)
 		}
 		if len(n.Children) != 1 {
 			return false
@@ -3054,7 +3053,7 @@ func (builder *QueryBuilder) findAggrCount(aggrs []*plan.Expr) bool {
 	for _, aggr := range aggrs {
 		switch exprImpl := aggr.Expr.(type) {
 		case *plan.Expr_F:
-			if exprImpl.F.Func.ObjName == "count" || exprImpl.F.Func.ObjName == "starcount" {
+			if IsBuiltinFunction(exprImpl.F, function.COUNT, function.STARCOUNT) {
 				return true
 			}
 		}
@@ -3859,14 +3858,14 @@ func scalarAggregateProjectionFromSpine(spine []*plan.Node, outputPos int32) *sc
 // COUNT(*) is handled separately by counting the reachable inner Row_ID.
 func scalarWrappedAggregateArgIsNullOnNoMatch(agg *plan.Expr) bool {
 	f := agg.GetF()
-	if f == nil || f.Func == nil {
+	fid, ok := BuiltinFunctionID(f)
+	if !ok {
 		return false
 	}
-	if f.Func.ObjName == "starcount" {
+	switch fid {
+	case function.STARCOUNT:
 		return true
-	}
-	switch f.Func.ObjName {
-	case "min", "max", "sum", "count", "avg":
+	case function.MIN, function.MAX, function.SUM, function.COUNT, function.AVG:
 		return len(f.Args) == 1 && f.Args[0].GetCol() != nil
 	default:
 		return false
@@ -4469,9 +4468,8 @@ func (builder *QueryBuilder) detachCorrelatedCountHaving(root int32, ctx *BindCo
 		}
 		if agg != nil && len(n.FilterList) != 0 &&
 			len(agg.Children) == 1 && builder.hasCorrelatedConsumerInput(agg.Children[0]) {
-			if len(agg.AggList) != 1 || agg.AggList[0].GetF() == nil ||
-				agg.AggList[0].GetF().Func == nil ||
-				(agg.AggList[0].GetF().Func.ObjName != "count" && agg.AggList[0].GetF().Func.ObjName != "starcount") {
+			if len(agg.AggList) != 1 ||
+				!IsBuiltinFunction(agg.AggList[0].GetF(), function.COUNT, function.STARCOUNT) {
 				// Leave other aggregate HAVING paths on their existing route.
 				return nil, nil
 			}

@@ -44,6 +44,7 @@ import (
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	offsetop "github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
@@ -144,22 +145,42 @@ func TestBroadcastJoinUsesHashAfterPreparedDiagnosticProof(t *testing.T) {
 	assertDependentAlgorithm(vm.LoopJoin)
 }
 
-func TestHasOrderedGroupConcat(t *testing.T) {
-	ordered := &plan.Node{
-		AggList: []*plan.Expr{{
+func TestHasSingleStageAggregate(t *testing.T) {
+	agg := func(name string, id int64, config *plan.AggregateConfig) *plan.Node {
+		return &plan.Node{AggList: []*plan.Expr{{
 			Expr: &plan.Expr_F{F: &plan.Function{
-				Func:          &plan.ObjectRef{ObjName: "group_concat"},
-				AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+				Func:      &plan.ObjectRef{ObjName: name, Obj: id},
+				AggConfig: config,
 			}},
-		}},
+		}}}
 	}
-	require.True(t, hasOrderedGroupConcat(ordered))
+	var none *plan.AggregateConfig
+	ordered := testOrderedGroupConcatConfig()
+	unordered := &plan.AggregateConfig{Kind: &plan.AggregateConfig_GroupConcat{
+		GroupConcat: &plan.GroupConcatConfig{Separator: ","},
+	}}
 
-	ordered.GroupBy = []*plan.Expr{{}}
-	require.True(t, hasOrderedGroupConcat(ordered))
-	ordered.GroupBy = nil
-	ordered.AggList[0].GetF().AggConfigType = plan.AggregateConfigType_AGG_CONFIG_NONE
-	require.False(t, hasOrderedGroupConcat(ordered))
+	// GROUP_CONCAT is single-stage only with an ORDER BY.
+	require.True(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, ordered)))
+	require.False(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, none)))
+	require.False(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, unordered)))
+	// Ordered-set aggregates always are, in their DISTINCT form too.
+	for _, id := range []int64{
+		aggexec.AggIdOfPercentileCont, aggexec.AggIdOfPercentileDisc,
+		aggexec.AggIdOfQuantileExactWeighted,
+	} {
+		require.True(t, hasSingleStageAggregate(agg("", id, none)), "aggregate %d", id)
+		require.True(t, hasSingleStageAggregate(
+			agg("", int64(uint64(id)|function.Distinct), none)), "aggregate %d", id)
+	}
+	require.False(t, hasSingleStageAggregate(agg("sum", aggexec.AggIdOfSum, none)))
+	// The id decides, not the name.
+	require.False(t, hasSingleStageAggregate(agg("percentile_cont", aggexec.AggIdOfSum, none)))
+	require.True(t, hasSingleStageAggregate(agg("sum", aggexec.AggIdOfPercentileCont, none)))
+	// An aggregate without traits, such as a UDA, runs in one stage.
+	require.True(t, hasSingleStageAggregate(agg("my_agg", 9999<<32, none)))
+	require.False(t, hasSingleStageAggregate(nil))
+	require.False(t, hasSingleStageAggregate(&plan.Node{AggList: []*plan.Expr{{}}}))
 }
 
 func TestCompileResetRejectsAPTopology(t *testing.T) {
@@ -2788,9 +2809,7 @@ func TestCompilePreparedApproxPercentilePreflightsBeforeChildScope(t *testing.T)
 				context.Background(), plan2.NameApproxPercentile,
 				[]*plan.Expr{value, percentile})
 			require.NoError(t, err)
-			if test.descending {
-				bound.GetF().AggConfig = []byte{1}
-			}
+			percentileConfigOf(bound.GetF()).Descending = test.descending
 
 			child := &plan.Node{
 				NodeType:    plan.Node_VALUE_SCAN,
@@ -2911,7 +2930,7 @@ func TestCompileShuffleGroupKeepsOrderedSingleOwnerSingleStage(t *testing.T) {
 			Func: &plan.ObjectRef{
 				ObjName: plan2.NameGroupConcat,
 			},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}}
 	scope := newShuffleGroupInputScope(t, 1)
@@ -2962,13 +2981,14 @@ func TestCompileShuffleGroupSupportsOrderedGroupConcat(t *testing.T) {
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{
 				ObjName: plan2.NameGroupConcat,
+				Obj:     aggexec.AggIdOfGroupConcat,
 			},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}}
 	scope := newShuffleGroupInputScope(t, 1)
 
-	require.True(t, hasOrderedGroupConcat(aggNode))
+	require.True(t, hasSingleStageAggregate(aggNode))
 	result := c.compileShuffleGroup(aggNode, []*Scope{scope}, nodes)
 
 	require.Len(t, result, 16)
@@ -3049,6 +3069,7 @@ func TestCompileOrderedSetPercentileUsesSingleStageForNonShuffleMerge(t *testing
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{
 				ObjName: plan2.NamePercentileCont,
+				Obj:     aggexec.AggIdOfPercentileCont,
 			},
 			Args: []*plan.Expr{
 				aggNode.GroupBy[0],
@@ -3059,7 +3080,7 @@ func TestCompileOrderedSetPercentileUsesSingleStageForNonShuffleMerge(t *testing
 	scope1 := newShuffleGroupInputScope(t, 1)
 	scope2 := newShuffleGroupInputScope(t, 1)
 
-	require.True(t, hasOrderedSetPercentile(aggNode))
+	require.True(t, hasSingleStageAggregate(aggNode))
 	result := c.compileOrderedAggregateSingleStage(aggNode, []*Scope{scope1, scope2}, nodes)
 
 	require.Len(t, result, 1)

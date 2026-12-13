@@ -21,7 +21,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	plan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 const sortRollupExtraOption = "sort_rollup"
@@ -465,16 +467,20 @@ func sortRollupAggregateOrderEligibleExpr(expr tree.Expr) bool {
 		if !ok {
 			return true
 		}
-		switch sortRollupASTFunctionName(fn) {
+		name := sortRollupASTFunctionName(fn)
 		// GROUPING() is folded per grouping set at bind time; sort rollup emits
 		// every level from one operator, so it has no per-row grouping set to
-		// fold against.
-		case "group_concat", "json_arrayagg", "json_objectagg", "grouping":
+		// fold against. An order-sensitive aggregate would see the rows in
+		// the sort's order, not the query's.
+		if name == "grouping" {
 			eligible = false
 			return false
-		default:
-			return true
 		}
+		if id, ok := function.AggregateIDByName(name); ok && aggexec.TraitsOf(id).OrderSensitive {
+			eligible = false
+			return false
+		}
+		return true
 	})
 	return eligible
 }

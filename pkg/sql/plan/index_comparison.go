@@ -678,7 +678,7 @@ func temporalCandidateInteriorTimestampBound(bound *plan.Expr) bool {
 		maximum := int64(types.DatetimeFromClock(9999, 12, 31, 23, 59, 59, 999999))
 		return stamp.Timestampval >= temporalInteriorTimestampMargin && stamp.Timestampval <= maximum-temporalInteriorTimestampMargin
 	case *plan.Expr_F:
-		if value == nil || value.F == nil || value.F.Func == nil || value.F.Func.PubInfo != nil || value.F.Func.Snapshot != nil || len(value.F.AggConfig) != 0 || len(value.F.XXX_unrecognized) != 0 || len(value.F.Func.XXX_unrecognized) != 0 {
+		if value == nil || value.F == nil || value.F.Func == nil || value.F.Func.PubInfo != nil || value.F.Func.Snapshot != nil || value.F.AggConfig != nil || len(value.F.XXX_unrecognized) != 0 || len(value.F.Func.XXX_unrecognized) != 0 {
 			return false
 		}
 		if len(value.F.Args) == 1 {

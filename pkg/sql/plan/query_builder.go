@@ -37,6 +37,7 @@ import (
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
@@ -996,17 +997,14 @@ func (builder *QueryBuilder) copyNode(ctx *BindContext, nodeId int32) int32 {
 	return newNodeId
 }
 
+// aggregateDependsOnInputOrder reports whether an aggregate's result depends
+// on the order of its input rows.
 func aggregateDependsOnInputOrder(expr *plan.Expr) bool {
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil {
 		return false
 	}
-	switch fn.Func.ObjName {
-	case "group_concat", "json_arrayagg", "json_objectagg":
-		return true
-	default:
-		return false
-	}
+	return aggexec.TraitsOf(int64(uint64(fn.Func.Obj) & function.DistinctMask)).OrderSensitive
 }
 
 type rowCarrierCost struct {
@@ -1065,14 +1063,16 @@ func getRowCarrierCost(expr *plan.Expr, aggregate bool) rowCarrierCost {
 		cost = addRowCarrierCost(cost, getRowCarrierCost(arg, false))
 	}
 
-	switch expr.GetF().Func.ObjName {
-	case "starcount":
+	fid, _ := BuiltinFunctionID(expr.GetF())
+	switch fid {
+	case function.STARCOUNT:
 		cost.aggregateCost = 0
-	case "count", "min", "max", "any_value", "bit_and", "bit_or", "bit_xor", "sum":
+	case function.COUNT, function.MIN, function.MAX, function.ANY_VALUE, function.BIT_AND, function.BIT_OR,
+		function.BIT_XOR, function.SUM:
 		cost.aggregateCost = 1
-	case "avg":
+	case function.AVG:
 		cost.aggregateCost = 2
-	case "group_concat", "json_arrayagg", "json_objectagg":
+	case function.GROUP_CONCAT, function.JSON_ARRAYAGG, function.JSON_OBJECTAGG:
 		cost.aggregateCost = 100
 	default:
 		cost.aggregateCost = 10
@@ -2616,10 +2616,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 && len(node.GroupBy) == 0 && child.Limit == nil && child.Offset == nil {
 			child.AggList = make([]*Expr, 0, len(node.AggList))
 			for _, agg := range node.AggList {
-				switch agg.GetF().Func.ObjName {
-				case "starcount", "count", "min", "max":
+				if IsBuiltinFunction(agg.GetF(), function.STARCOUNT, function.COUNT, function.MIN, function.MAX) {
 					child.AggList = append(child.AggList, DeepCopyExpr(agg))
-				default:
+				} else {
 					child.AggList = nil
 				}
 				if child.AggList == nil {
@@ -4480,7 +4479,7 @@ func isSingleCountStarConsumer(node *plan.Node) bool {
 		return false
 	}
 	agg := node.AggList[0].GetF()
-	return agg != nil && agg.Func != nil && agg.Func.ObjName == "starcount"
+	return IsBuiltinFunction(agg, function.STARCOUNT)
 }
 
 func (builder *QueryBuilder) markSinkProject(nodeID int32, step int32, colRefBool map[[2]int32]bool) {
@@ -4508,7 +4507,7 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 	switch node.NodeType {
 	case plan.Node_AGG:
 		if len(node.GroupBy) == 0 && len(node.AggList) == 1 {
-			if agg := node.AggList[0].GetF(); agg != nil && agg.Func.ObjName == "approx_count" {
+			if agg := node.AggList[0].GetF(); IsBuiltinFunction(agg, function.APPROX_COUNT) {
 				if len(node.Children) == 1 {
 					child := builder.qry.Nodes[node.Children[0]]
 					if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 {
@@ -6076,7 +6075,6 @@ func (builder *QueryBuilder) numericSetProjectionTypes(ctx *BindContext, stmts [
 }
 
 const NameGroupConcat = "group_concat"
-const NameClusterCenters = "cluster_centers"
 const NameMedian = "median"
 const NameApproxPercentile = "approx_percentile"
 const NamePercentileCont = "percentile_cont"

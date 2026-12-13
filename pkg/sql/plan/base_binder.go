@@ -7629,6 +7629,10 @@ func validateApproxPercentileArgs(ctx context.Context, args []*Expr) error {
 // validateVectorMatmulArgs requires the topk, queries and options arguments of
 // vector_matmul to be non-null constants, parameters or variables.
 func validateVectorMatmulArgs(ctx context.Context, args []*Expr) error {
+	if len(args) == 2 {
+		// The data arguments: the binder took the configuration out.
+		return nil
+	}
 	if len(args) != 4 && len(args) != 5 {
 		return moerr.NewInvalidInputf(ctx, "vector_matmul requires 4 or 5 arguments, got %d", len(args))
 	}
@@ -7688,6 +7692,10 @@ func IsVectorMatmulConfigExpr(expr *Expr) bool {
 // percentile as compile-time configuration, while the first argument is the
 // value expression ordered by WITHIN GROUP.
 func validateOrderedPercentileArgs(ctx context.Context, name string, args []*Expr) error {
+	if len(args) == 1 {
+		// The data argument: the binder took the percentile out.
+		return nil
+	}
 	if len(args) != 2 {
 		return moerr.NewInvalidInputf(ctx, "%s requires a value and a percentile argument", name)
 	}
@@ -7705,6 +7713,10 @@ func validateOrderedPercentileArgs(ctx context.Context, name string, args []*Exp
 // execution-invariant aggregate configuration exactly like the ordered-set
 // percentiles' percentile argument; the value and weight remain row arguments.
 func validateQuantileExactWeightedArgs(ctx context.Context, name string, args []*Expr) error {
+	if len(args) == 2 {
+		// The data arguments: the binder took the level out.
+		return nil
+	}
 	if len(args) != 3 {
 		return moerr.NewInvalidInputf(ctx,
 			"%s requires a value, a weight, and a level argument", name)
@@ -7956,8 +7968,7 @@ func (b *baseBinder) annotateStringDomainSource(
 				source = outputs[col.ColPos]
 			}
 		}
-		if fn := source.GetF(); fn != nil && fn.Func != nil && len(fn.Args) == 1 &&
-			(strings.EqualFold(fn.Func.ObjName, "max") || strings.EqualFold(fn.Func.ObjName, "min")) {
+		if fn := source.GetF(); IsBuiltinFunction(fn, function.MAX, function.MIN) && len(fn.Args) == 1 {
 			// MIN/MAX preserve the selected input's domain and CAST ownership.
 			// Do not summarize an aggregate as an unrelated generic function.
 			source = fn.Args[0]

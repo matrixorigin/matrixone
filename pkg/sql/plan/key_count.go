@@ -38,7 +38,7 @@ func (builder *QueryBuilder) pushKeyedLookupAfterCount(
 	fn := m.GetF()
 	if fn == nil || fn.Func == nil ||
 		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || fn.Args[0].GetLit() == nil ||
-		fn.Args[0].GetLit().Src != nil || len(fn.AggConfig) != 0 || fn.AggConfigType != 0 {
+		fn.Args[0].GetLit().Src != nil || fn.AggConfig != nil {
 		return 0, false
 	}
 	if id, overload := function.DecodeOverloadID(fn.Func.Obj); id != function.STARCOUNT || overload != 0 {
