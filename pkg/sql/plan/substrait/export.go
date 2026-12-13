@@ -692,6 +692,9 @@ func (e *exporter) sort(n *planpb.Node) (*spb.Rel, error) {
 		if order.Collation != "" || int32(order.Flag)&int32(planpb.OrderBySpec_UNIQUE) != 0 {
 			return nil, notEligiblef(EligibilityOperator, "unsupported sort at %d", i)
 		}
+		if !bytewiseText(&order.Expr.Typ) {
+			return nil, notEligiblef(EligibilityOperator, "sort key %d has a case-insensitive collation", i)
+		}
 		if err := validateExprFields([]*planpb.Expr{order.Expr}, []int{inputWidth}); err != nil {
 			return nil, err
 		}
@@ -1955,6 +1958,15 @@ func tpchCaseArgs(args []*planpb.Expr, out *planpb.Type) bool {
 		}
 	}
 	return true
+}
+
+// bytewiseText reports whether MO orders values of type t, and matches them
+// with LIKE, by their bytes, as Sirius does all text. utf8mb4_general_ci
+// orders and LIKE-matches case-folded ('a' sorts before 'B'), though its
+// scalar comparisons and grouping keep the byte domain, so a sort key or LIKE
+// value of that collation stays on the CPU.
+func bytewiseText(t *planpb.Type) bool {
+	return t.Charset <= math.MaxUint8 && !types.IsCaseInsensitiveCollation(uint8(t.Charset))
 }
 
 func semanticTypeFromPlan(value *planpb.Type) semanticTypeKey {
