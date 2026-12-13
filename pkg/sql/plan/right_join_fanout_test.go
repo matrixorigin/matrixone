@@ -187,18 +187,24 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 		{"known to be larger", stats(1000, 1, 1), joinScans(planpb.Node_INNER), 1_000_000, true},
 		{"known to be smaller", stats(1000, 1000, 1000), joinScans(planpb.Node_INNER), 1000, false},
 		{"LEFT join without NDVs", stats(1000, 0, 0), joinScans(planpb.Node_LEFT), math.Inf(1), true},
-		{"LEFT join known to be larger", stats(1000, 1, 1), joinScans(planpb.Node_LEFT), 1_000_000, true},
-		{"LEFT join known to be smaller", stats(1000, 1000, 1000), joinScans(planpb.Node_LEFT), 1000, false},
+		{"LEFT join known to be larger", stats(1000, 1, 1), joinScans(planpb.Node_LEFT), 1_001_000, true},
+		{"LEFT join known to be smaller", stats(1000, 1000, 1000), joinScans(planpb.Node_LEFT), 2000, false},
+		// A quarter of the rows match 10 rows each, and the others still count:
+		// 2,500 + 750 rows.
+		{"LEFT join adds unmatched rows", stats(1000, 100, 400), joinScans(planpb.Node_LEFT), 3500, true},
 		// An outer join keeps the 10,000 rows of a known product, however few
 		// of them match the single row on its other side.
-		{"LEFT join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_LEFT), 10_000, true},
-		{"RIGHT join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_RIGHT), 10_000, true},
-		{"FULL join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_OUTER), 10_001, true},
+		{"LEFT join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_LEFT), 10_100, true},
+		{"RIGHT join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_RIGHT), 10_100, true},
+		{"FULL join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_OUTER), 10_101, true},
 		// The unmatched rows are NULL on the other side of the outer join, which
 		// the statistics of that table do not show. No filter above the join may
 		// hide the 25,000 rows of the product.
-		{"LEFT join below IS NULL", stats(20_000, 16_000, 16_000), filteredOuterJoinOfProduct(false), 25_000, true},
-		{"LEFT join below a projection and IS NULL", stats(20_000, 16_000, 16_000), filteredOuterJoinOfProduct(true), 25_000, true},
+		{"LEFT join below IS NULL", stats(20_000, 16_000, 16_000), filteredOuterJoinOfProduct(false), 25_001.5625, true},
+		{"LEFT join below a projection and IS NULL", stats(20_000, 16_000, 16_000), filteredOuterJoinOfProduct(true), 25_001.5625, true},
+		// The outer joins add a NULL to the 7 values of each key: 8^4 groups,
+		// not 7^4.
+		{"groups of optional columns", stats(1000, 7, 7), groupsOfOuterJoins, 4096, true},
 		{"correlated key columns", stats(1000, 100, 100),
 			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
 				second := DeepCopyExpr(on[0])
@@ -421,6 +427,25 @@ func outerJoinOfProduct(joinType planpb.Node_JoinType) func(
 	}
 }
 
+// groupsOfOuterJoins joins two optional inputs to a scan and groups by both
+// columns of each.
+func groupsOfOuterJoins(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
+	id := scan()
+	keys := make([]*planpb.Expr, 0, 4)
+	for range 2 {
+		optional := scan()
+		cond := DeepCopyExpr(on[0])
+		key := cond.GetF().Args[1]
+		key.GetCol().RelPos = b.qry.Nodes[optional].BindingTags[0]
+		second := DeepCopyExpr(key)
+		second.GetCol().ColPos, second.GetCol().Name = 1, "b"
+		keys = append(keys, DeepCopyExpr(key), second)
+		id = add(&planpb.Node{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_LEFT,
+			Children: []int32{id, optional}, OnList: []*planpb.Expr{cond}})
+	}
+	return add(&planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{id}, GroupBy: keys})
+}
+
 // filteredOuterJoinOfProduct joins the product of two 20,000-row scans with one
 // row and keeps the rows without a match.
 func filteredOuterJoinOfProduct(project bool) func(
@@ -489,7 +514,43 @@ func TestRightJoinBuildSideNeedsKnownRightInputThroughPlanner(t *testing.T) {
 	}
 }
 
-// Groups never outnumber the input rows or the combinations of their keys. The
+// Through the whole planner, on SF100 statistics: the right input groups by
+// seven columns of two optional tables, with 8 values each. Their NDVs allow
+// 8^7 = 2.1 million groups, a little less than the left product of the previous
+// tests times 1.2. With the NULLs of the outer joins there can be 9^7 = 4.8
+// million, so the hash table must stay on the left input.
+func TestRightJoinBuildSideCountsNullGroupsThroughPlanner(t *testing.T) {
+	const keys = "c_nationkey, c_mktsegment, c_phone, o_orderstatus, o_orderpriority, o_clerk, o_shippriority"
+	for _, tc := range []struct {
+		name string
+		ndv  float64
+		want planpb.Node_JoinType
+	}{
+		{"only with NULLs larger", 8, planpb.Node_RIGHT},
+		{"smaller with NULLs", 7, planpb.Node_LEFT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ndv := make(map[string]float64)
+			for _, key := range strings.Split(keys, ", ") {
+				ndv[key] = tc.ndv
+			}
+			query := optimizeTPCHWithStats(t, "select g.*, x.l_partkey from ("+
+				"select l_partkey from partsupp join lineitem on ps_suppkey = l_suppkey "+
+				"where ps_availqty < 10 and l_shipdate = date '1995-03-15') x left join ("+
+				"select "+keys+", count(*) from part left join customer on c_custkey = p_partkey "+
+				"left join orders on o_orderkey = p_partkey group by "+keys+
+				") g on g.c_nationkey = x.l_partkey", ndv)
+			top := query.Nodes[query.Steps[len(query.Steps)-1]]
+			for top.NodeType != planpb.Node_JOIN {
+				top = query.Nodes[top.Children[0]]
+			}
+			require.Equal(t, tc.want, top.JoinType)
+		})
+	}
+}
+
+// Groups never outnumber the input rows or the combinations of their keys,
+// where NULL is one more value that the NDV of a column does not count. The
 // ordinary estimate can be below both, so it does not count. A residual filter
 // can keep all of its input, not only the 5% of the ordinary estimate.
 func TestFanoutCeilingRowsOfGroupsAndFilters(t *testing.T) {
@@ -502,9 +563,9 @@ func TestFanoutCeilingRowsOfGroupsAndFilters(t *testing.T) {
 		key    string // function of the key column, if any
 		want   float64
 	}{
-		{"known groups", 10_000, rows, false, "", 10_000},
+		{"known groups", 10_000, rows, false, "", 10_001},
 		{"no NDV for the group key", 0, rows, false, "", rows},
-		{"HAVING", 10_000, rows, true, "", 10_000},
+		{"HAVING", 10_000, rows, true, "", 10_001},
 		{"more keys than filtered rows", 10_000, 9000, false, "", 9000},
 		{"expression key", 10_000, rows, false, "abs", rows},
 	} {

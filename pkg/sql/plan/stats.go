@@ -2667,15 +2667,16 @@ func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 		}
 	case plan.Node_AGG:
 		// There are never more groups than input rows, nor than combinations of
-		// their keys. Outcnt can be lower than both, and the NDV of a key that
-		// is not a plain column is a guess.
+		// their keys. NULL is one more value of a key: an outer join can add it,
+		// and the NDV of the column does not count it. Outcnt can be lower than
+		// both, and the NDV of a key that is not a plain column is a guess.
 		groups := 1.0
 		for _, key := range node.GroupBy {
 			ndv := getExprNdv(key, builder)
 			if key.GetCol() == nil || ndv <= 0 {
 				ndv = math.Inf(1)
 			}
-			groups *= ndv
+			groups *= ndv + 1
 		}
 		ceiling = min(inputs[0], groups)
 	case plan.Node_UNION, plan.Node_UNION_ALL:
@@ -2696,15 +2697,16 @@ func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 					ceiling /= slices.Max(domains)
 				}
 			}
-			// An outer join emits every row of its preserved inputs, however
-			// few of them match.
+			// An outer join adds the unmatched rows of its preserved inputs to
+			// the matches. A few rows can have all the matches, so up to all of
+			// a preserved input comes on top.
 			switch node.JoinType {
 			case plan.Node_LEFT:
-				ceiling = max(ceiling, inputs[0])
+				ceiling += inputs[0]
 			case plan.Node_RIGHT:
-				ceiling = max(ceiling, inputs[1])
+				ceiling += inputs[1]
 			case plan.Node_OUTER:
-				ceiling = max(ceiling, inputs[0]+inputs[1])
+				ceiling += inputs[0] + inputs[1]
 			}
 		}
 	case plan.Node_FUNCTION_SCAN:
