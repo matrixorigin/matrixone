@@ -31,7 +31,7 @@
 #
 ################################################################################
 
-# Share the provider contract with libmo, cuVS, Go, and the test runner.
+# Share the provider contract with the XCall SDK, cuVS, Go, and the test runner.
 include ../gpu-toolchain.mk
 
 ##############################

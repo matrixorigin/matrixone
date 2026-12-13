@@ -309,10 +309,13 @@ func TestFSCollector(t *testing.T) {
 
 type metricCollectorOutageFS struct {
 	fileservice.FileService
-	recovered  atomic.Bool
-	failedKeys sync.Map
-	failures   chan string
-	healthy    chan string
+	recovered    atomic.Bool
+	failedKeys   sync.Map
+	failures     chan string
+	retryEntered chan string
+	retryRelease <-chan struct{}
+	retryOnce    sync.Once
+	healthy      chan string
 }
 
 var errMetricCollectorOutage = errors.New("metric table upload unavailable")
@@ -321,6 +324,12 @@ func (fs *metricCollectorOutageFS) Write(ctx context.Context, vec fileservice.IO
 	if path.Base(path.Dir(vec.FilePath)) == SingleMetricTable.GetName() && !fs.recovered.Load() {
 		if _, seen := fs.failedKeys.LoadOrStore(vec.FilePath, struct{}{}); !seen {
 			fs.failures <- vec.FilePath
+		} else if fs.retryEntered != nil {
+			// Decide this attempt fails before the shutdown test can recover storage.
+			fs.retryOnce.Do(func() {
+				fs.retryEntered <- vec.FilePath
+				<-fs.retryRelease
+			})
 		}
 		return errMetricCollectorOutage
 	}
@@ -441,16 +450,48 @@ func TestFSCollectorRetriesPendingUploadWhileRunning(t *testing.T) {
 func testFSCollectorRetriesPendingUpload(t *testing.T, shutdown bool) {
 	t.Helper()
 	ctx := t.Context()
-	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	// Leave room for the collector's 10s drain-idle watchdog to report a stalled
+	// upload; this is an outer hang guard, not a 3s latency requirement.
+	const waitTimeout = 30 * time.Second
+	const cleanupTimeout = 5 * time.Second
+	// Retry/drain semantics, not LocalETLFS disk durability, are under test here.
+	// Use memory FS so the timeout measures collector progress, not disk latency.
+	base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { base.Close(context.Background()) })
-	fs := &metricCollectorOutageFS{FileService: base, failures: make(chan string, 1)}
+	var retryEntered chan string
+	var retryRelease chan struct{}
+	if shutdown {
+		retryEntered = make(chan string, 1)
+		retryRelease = make(chan struct{})
+	}
+	var retryReleaseOnce sync.Once
+	releaseRetry := func() {
+		if retryRelease != nil {
+			retryReleaseOnce.Do(func() { close(retryRelease) })
+		}
+	}
+	fs := &metricCollectorOutageFS{
+		FileService:  base,
+		failures:     make(chan string, 1),
+		retryEntered: retryEntered,
+		retryRelease: retryRelease,
+	}
 	factory := export.GetWriterFactory(fs, "node", "CN", false)
 	collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
 	require.True(t, collector.Start(ctx))
+	var stopDone <-chan struct{}
 	t.Cleanup(func() {
-		if done, stopped := collector.Stop(false); stopped {
-			<-done
+		releaseRetry()
+		if stopDone == nil {
+			stopDone, _ = collector.Stop(false)
+		}
+		if stopDone != nil {
+			select {
+			case <-stopDone:
+			case <-time.After(cleanupTimeout):
+				t.Error("collector did not stop during cleanup")
+			}
 		}
 	})
 	now := time.Now().UnixMicro()
@@ -465,28 +506,38 @@ func testFSCollectorRetriesPendingUpload(t *testing.T, shutdown bool) {
 	var failedPath string
 	select {
 	case failedPath = <-fs.failures:
-	case <-time.After(3 * time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("collector did not attempt the metric upload")
 	}
 	_, err = base.StatFile(ctx, failedPath)
 	require.Error(t, err)
 
-	// No more batches arrive after storage recovers. Check the original key
-	// while the collector is still live, or wait for its graceful drain.
-	fs.recovered.Store(true)
+	// No more batches arrive. For shutdown, hold the first background retry after
+	// it commits to failure so Stop must drain the requeued upload after recovery.
 	if shutdown {
+		select {
+		case retryPath := <-retryEntered:
+			require.Equal(t, failedPath, retryPath)
+		case <-time.After(waitTimeout):
+			t.Fatal("collector did not start a retry of the pending upload")
+		}
 		done, stopped := collector.Stop(true)
+		stopDone = done
 		require.True(t, stopped)
+		fs.recovered.Store(true)
+		releaseRetry()
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(waitTimeout):
 			t.Fatal("collector did not drain pending uploads")
 		}
 	} else {
+		// Verify retry without new batches while the collector remains live.
+		fs.recovered.Store(true)
 		require.Eventually(t, func() bool {
 			_, err := base.StatFile(ctx, failedPath)
 			return err == nil
-		}, 3*time.Second, 10*time.Millisecond, "collector must retry without new batches or shutdown")
+		}, waitTimeout, 10*time.Millisecond, "collector must retry without new batches or shutdown")
 	}
 	vec := fileservice.IOVector{FilePath: failedPath, Entries: []fileservice.IOEntry{{Size: -1}}}
 	require.NoError(t, base.Read(ctx, &vec))

@@ -192,6 +192,15 @@ execute temporal_alias_order;
 deallocate prepare temporal_alias_order;
 drop table temporal_text_values;
 
+-- An integer consumer of mixed DATE/DATETIME selectors keeps the selected branch's policy.
+create table mixed_temporal_values(id int primary key, d date, dt6 datetime(6));
+insert into mixed_temporal_values values (1,'2024-02-29','2024-02-29 23:59:59.500000'), (2,'2024-01-31','2024-01-31 23:59:59.500000');
+select id, cast(case when id=1 then d else dt6 end as signed) as outer_cast, case when id=1 then cast(d as signed) else cast(dt6 as signed) end as branch_cast from mixed_temporal_values order by id;
+select cast(case when id=1 then cast(d as datetime(6)) else dt6 end as signed) as widened, case when id=1 then d else dt6 end as raw_case from mixed_temporal_values where id=1;
+select id, cast(if(id=2,dt6,d) as unsigned) as mixed_if, cast(case when id=1 then d when id=0 then cast(cast(9223372036854775807 + cast(id as signed) as char) as datetime(6)) end as unsigned) as guarded_case from mixed_temporal_values order by id;
+select cast(raw_case as char) as raw_case, cast(raw_case as signed) as projected_cast from (select case when id=1 then d else dt6 end as raw_case from mixed_temporal_values where id=1) as q;
+create table mixed_temporal_output as select case when id=1 then d else dt6 end as raw_case from mixed_temporal_values;
+select column_type, datetime_precision from information_schema.columns where table_schema=database() and table_name='mixed_temporal_output';
 drop database temporal_integer_cast;
 set time_zone = @temporal_integer_saved_zone;
 set session sql_mode = @temporal_integer_saved_mode;

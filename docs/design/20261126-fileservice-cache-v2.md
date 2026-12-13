@@ -221,8 +221,10 @@ snapshots, `load_file` and datalinks, legacy column replay.
   but streams: scans, index reads, prefetches and fills, writes, deletes, listings and
   stats, with its room, order, memory budget and floor. Streams, which include the writes
   of a caller's reader to object storage without multipart upload, are governed by the
-  stream governor. Neither takes room or memory from the other; HDFS streams share the
-  HDFS client with the server.
+  stream governor. Neither takes room or memory from the other. Ordinary HDFS reads
+  share the server's read client. HDFS writes share a separate client so shutdown
+  can interrupt reads while writes finish. See [SQL file access](sql-file-access.md)
+  for the lifetime of cancelable Datalink streams.
 - **Streams have connections of their own (decision, 2026-12-02; reaffirmed
   2026-12-03 and 2026-12-04).** A file service on HTTP object storage reads its streams through a connection pool of its own,
   sized to the open stream limit. Only the pool is apart:
