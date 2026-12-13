@@ -56,6 +56,8 @@ type groupAggExec struct {
 	// configHash: merged states must have the same.
 	configured bool
 	configHash uint64
+	// saved: the definition's state is a SavedArgs column.
+	saved bool
 }
 
 // configSeed hashes the configurations of the executors of this process.
@@ -132,7 +134,9 @@ const varlenaCompactionSlack = 1 << 20
 // group's distinct arguments, and at Flush runs Step over them (aggExec's
 // saved arguments: the arena skiplist and the fixed-width index).
 func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool) (*groupAggExec, error) {
-	if def == nil || def.Step == nil || def.Combine == nil || len(def.State) == 0 {
+	saved := def != nil && len(def.State) != 0 && def.State[0].Kind == StateSavedArgs
+	if def == nil || def.Step == nil || len(def.State) == 0 ||
+		(def.Combine == nil) != saved || (saved && (len(def.State) != 1 || def.Final == nil)) {
 		return nil, moerr.NewInternalErrorNoCtxf("aggregate %d has an incomplete definition", id)
 	}
 	if def.Final == nil && !def.State[0].Type.Eq(def.Result) {
@@ -143,7 +147,7 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 	if distinct && def.Props.NoDistinct {
 		return nil, moerr.NewNotSupportedNoCtxf("%s in distinct mode", def.Name)
 	}
-	if distinct && !def.Props.CountsDistinct && len(def.Args) != 1 {
+	if distinct && !def.Props.CountsDistinct && !saved && len(def.Args) != 1 {
 		return nil, moerr.NewNotSupportedNoCtxf(
 			"DISTINCT aggregate %d of %d arguments", id, len(def.Args))
 	}
@@ -151,6 +155,9 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 	var varlena []int
 	var object *ObjectSpec
 	for i, col := range def.State {
+		if saved {
+			break
+		}
 		if col.Init != def.State[0].Init {
 			return nil, moerr.NewNotSupportedNoCtxf(
 				"aggregate %d: state columns with different initial values", id)
@@ -178,7 +185,7 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		// Under DISTINCT the executor keeps arguments, not objects.
 		return nil, moerr.NewNotSupportedNoCtxf("%s in distinct mode", def.Name)
 	}
-	exec := &groupAggExec{def: def, object: object}
+	exec := &groupAggExec{def: def, object: object, saved: saved}
 	exec.mp = mp
 	exec.aggInfo = aggInfo{
 		aggId:      id,
@@ -187,7 +194,7 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		retType:    def.Result,
 		stateTypes: stateTypes,
 		emptyNull:  def.State[0].Init == InitNull,
-		saveArg:    distinct,
+		saveArg:    distinct || saved,
 	}
 	if object != nil && !distinct {
 		exec.aggInfo.makeObject = func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
@@ -202,6 +209,19 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 	}
 	exec.states.ae = &exec.aggExec
 	return exec, nil
+}
+
+// setSingleGroupExecution: the executor has one group, so a SavedArgs
+// aggregate of one fixed-width argument keeps it dense (denseArgs).
+func (exec *groupAggExec) setSingleGroupExecution() error {
+	if len(exec.state) != 0 || len(exec.standby) != 0 {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if exec.saved && !exec.isDistinct && len(exec.argTypes) == 1 &&
+		!exec.argTypes[0].IsVarlen() && exec.argTypes[0].TypeSize() <= denseMaxValue {
+		exec.denseArgs = true
+	}
+	return nil
 }
 
 func (exec *groupAggExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
@@ -229,7 +249,7 @@ func (exec *groupAggExec) step(offset int, groups []uint64, vectors []*vector.Ve
 }
 
 func (exec *groupAggExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
+	if exec.IsDistinct() && !exec.saved {
 		return exec.bulkFillDistinctArgs(groupIndex, vectors)
 	}
 	n := 0
@@ -273,7 +293,7 @@ func (exec *groupAggExec) stepGroup(group uint64, offset, n int, vectors []*vect
 }
 
 func (exec *groupAggExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
+	if exec.IsDistinct() && !exec.saved {
 		return exec.batchFillArgs(offset, groups, vectors, true)
 	}
 	// step, by hand: the group operator calls this once per 256 rows or
@@ -349,8 +369,8 @@ func (exec *groupAggExec) BatchMerge(next AggFuncExec, offset int, groups []uint
 	if err != nil {
 		return err
 	}
-	if exec.IsDistinct() {
-		return exec.batchMergeArgs(&other.aggExec, offset, groups, true)
+	if exec.saveArg {
+		return exec.batchMergeArgs(&other.aggExec, offset, groups, exec.isDistinct)
 	}
 	err = exec.def.Combine(&exec.states, groups, &other.states, offset)
 	exec.compactGroups(groups)
@@ -489,7 +509,7 @@ func (exec *groupAggExec) applySeed() error {
 // Flush returns one result vector per state chunk and leaves the executor
 // empty.
 func (exec *groupAggExec) Flush() (_ []*vector.Vector, retErr error) {
-	if exec.IsDistinct() {
+	if exec.IsDistinct() && !exec.saved {
 		return exec.flushDistinct()
 	}
 	exec.freePendingObjects()
@@ -770,7 +790,7 @@ func (*groupAggExec) sourcePreservingMerge() {}
 // windowPrefixState allows window prefix snapshots, which copy state bytes,
 // when every state column is fixed width.
 func (exec *groupAggExec) windowPrefixState() *aggExec {
-	if exec.IsDistinct() || exec.object != nil {
+	if exec.saveArg || exec.object != nil {
 		return nil
 	}
 	for _, typ := range exec.stateTypes {
@@ -782,7 +802,7 @@ func (exec *groupAggExec) windowPrefixState() *aggExec {
 }
 
 func (exec *groupAggExec) PreflightBatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
+	if exec.saveArg {
 		return exec.aggExec.PreflightBatchFill(offset, groups, vectors)
 	}
 	if exec.object != nil {
@@ -824,7 +844,7 @@ func (exec *groupAggExec) PreflightBatchMerge(next AggFuncExec, offset int, grou
 	if exec.object != nil && !exec.IsDistinct() {
 		return exec.preflightObjectMerge(next, offset, groups)
 	}
-	if len(exec.varlena) == 0 || exec.IsDistinct() {
+	if len(exec.varlena) == 0 || exec.saveArg {
 		return exec.aggExec.PreflightBatchMerge(next, offset, groups)
 	}
 	other, err := exec.mergeSource(next)

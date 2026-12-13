@@ -15,6 +15,7 @@
 package aggexec
 
 import (
+	"encoding/binary"
 	"io"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -106,6 +107,13 @@ const (
 	// time a row or a partial state reaches the group. Before that the
 	// group has none, which is its empty state.
 	StateObject
+	// StateSavedArgs: each group's argument rows, kept by the executor and
+	// read by Final (States.SavedRows, States.EachSaved). Rows with a NULL
+	// argument are not kept; under DISTINCT a group keeps each distinct
+	// argument once. It is the definition's only state column, and its
+	// Combine is the executor's: a group takes the rows of the groups merged
+	// into it. Step, when given, checks the rows and calls States.Save.
+	StateSavedArgs
 )
 
 // StateColumn is one column of an aggregate's per-group state.
@@ -300,6 +308,53 @@ func (s *States) ReservedObject(group uint64) (AggObject, error) {
 func (s *States) PeekObject(chunk, row int) AggObject {
 	if obj := s.ae.state[chunk].objects[row]; obj != nil {
 		return obj
+	}
+	return nil
+}
+
+// Save keeps the argument rows of Step's call in their groups, for a
+// SavedArgs column.
+func (s *States) Save(offset int, groups []uint64, args []*vector.Vector) error {
+	return s.ae.batchFillArgs(offset, groups, args, s.ae.isDistinct)
+}
+
+// SavedRows returns the number of argument rows row of chunk keeps.
+func (s *States) SavedRows(chunk, row int) int {
+	return int(s.ae.state[chunk].argCnt[row])
+}
+
+// EachSaved calls fn with each argument row row of chunk keeps: in the order
+// they arrived, or under DISTINCT in no particular order. One argument is its
+// raw bytes (vector.GetRawBytesAt); several are each a 4-byte big-endian
+// length and the bytes (SplitSaved). The bytes are valid only during the
+// call.
+func (s *States) EachSaved(chunk, row int, fn func(arg []byte) error) error {
+	info := &s.ae.aggInfo
+	return s.ae.state[chunk].iterWithValue(uint16(row), func(k, value []byte) error {
+		return fn(aggPayloadFromKeyValue(info, k, value))
+	})
+}
+
+// SaveArgs is the Step of a SavedArgs definition that checks nothing.
+func SaveArgs(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	return s.Save(offset, groups, args)
+}
+
+// SplitSaved returns the arguments of a saved row of several arguments, in
+// args; it fails when row does not hold len(args) of them.
+func SplitSaved(row []byte, args [][]byte) error {
+	for i := range args {
+		if len(row) < 4 {
+			return moerr.NewInternalErrorNoCtx("aggregate has an invalid saved row")
+		}
+		n := binary.BigEndian.Uint32(row)
+		if uint64(n) > uint64(len(row)-4) {
+			return moerr.NewInternalErrorNoCtx("aggregate has an invalid saved row")
+		}
+		args[i], row = row[4:4+n], row[4+n:]
+	}
+	if len(row) != 0 {
+		return moerr.NewInternalErrorNoCtx("aggregate has an invalid saved row")
 	}
 	return nil
 }

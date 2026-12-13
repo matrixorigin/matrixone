@@ -81,6 +81,9 @@ type aggInfo struct {
 	narrowState bool
 	emptyNull   bool
 	saveArg     bool
+	// denseArgs: a single-group executor of one fixed-width saved argument
+	// keeps its group's arguments in a denseArgs, not the skiplist.
+	denseArgs bool
 	opaqueArg   bool
 	// preserveDistinctInputOrder stores the first-seen ordinal in each DISTINCT
 	// saved-argument node. When distinctInputOrderSourceRow is set, the source
@@ -185,6 +188,11 @@ type aggState struct {
 	// arena growth follows bounded 64 KiB steps instead of retaining speculative
 	// 512 KiB/global-NDV capacity.
 	boundedArgumentGrowth bool
+	// dense: the chunk's saved arguments are in denseVals, of denseType
+	// (aggInfo.denseArgs); only its first group may have any.
+	dense     bool
+	denseType types.Type
+	denseVals denseArgs
 }
 
 func (ag *aggState) init(
@@ -256,6 +264,10 @@ func (ag *aggState) initWithAllocation(
 		if ag.argCnt, err = allocation.makeArgumentCounts(mp, int(c)); err != nil {
 			return err
 		}
+		if info.denseArgs {
+			ag.dense, ag.denseType = true, info.argTypes[0]
+			return nil
+		}
 
 		bufsz := kAggArgArenaSize
 		// A hard-account exact COUNT(DISTINCT) can spill its canonical keys.
@@ -322,6 +334,9 @@ func (ag *aggState) writeStateArg(
 ) error {
 	if err := types.WriteUint32(writer, ag.argCnt[i]); err != nil {
 		return err
+	}
+	if ag.dense && ag.argCnt[i] != 0 {
+		return ag.denseVals.write(writer)
 	}
 	if ag.argCnt[i] != 0 {
 		// open iterator and write to buf
@@ -855,7 +870,7 @@ func (ag *aggState) writeStateToBuf(mp *mpool.MPool, info *aggInfo, flags []uint
 			}
 		}
 	} else {
-		if ag.argSkl == nil {
+		if ag.argSkl == nil && !ag.dense {
 			return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 		}
 		for i := range flags {
@@ -917,7 +932,7 @@ func (ag *aggState) writeSpillStateRows(
 		}
 		return cnt, nil
 	}
-	if ag.argSkl == nil {
+	if ag.argSkl == nil && !ag.dense {
 		return 0, moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 	}
 	for _, row := range rows {
@@ -1043,7 +1058,7 @@ func (ag *aggState) writeAllStatesToBuf(
 			}
 		}
 	} else {
-		if ag.argSkl == nil {
+		if ag.argSkl == nil && !ag.dense {
 			return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 		}
 		for i := range ag.length {
@@ -1356,6 +1371,13 @@ func (ag *aggState) insertArgValueWithInserter(
 	kbuf, value []byte,
 	inserter *arenaskl.Inserter,
 ) error {
+	if ag.dense {
+		val, err := denseKeyValue(kbuf)
+		if err != nil {
+			return err
+		}
+		return ag.denseVals.add(ag.denseType, val, ag.allocation, mp)
+	}
 	if ag.argSkl == nil {
 		return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 	}
@@ -1826,6 +1848,23 @@ func (ag *aggState) iterWithValue(
 	idx uint16,
 	fn func(k, value []byte) error,
 ) error {
+	if ag.dense {
+		if int(idx) >= len(ag.argCnt) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if ag.argCnt[idx] == 0 {
+			return nil
+		}
+		// The skiplist's key: the group, the ordinal, the value.
+		var key [kAggArgPrefixSz + kAggArgOrdinalSz + denseMaxValue]byte
+		var ordinal uint32
+		return ag.denseVals.each(func(val []byte) error {
+			binary.BigEndian.PutUint32(key[kAggArgPrefixSz:], ordinal)
+			ordinal++
+			n := copy(key[kAggArgPrefixSz+kAggArgOrdinalSz:], val)
+			return fn(key[:kAggArgPrefixSz+kAggArgOrdinalSz+n], nil)
+		})
+	}
 	if ag.distinctFixedDeferred {
 		if int(idx) >= len(ag.argCnt) {
 			return mpool.ErrAllocationAccountInvariant
@@ -1933,6 +1972,8 @@ func aggPayloadFromKeyValue(info *aggInfo, k, value []byte) []byte {
 }
 
 func (ag *aggState) free(mp *mpool.MPool) {
+	ag.denseVals.free(mp)
+	ag.dense = false
 	ag.distinctIndex.free(mp)
 	ag.distinctKeyWidth = 0
 	ag.distinctFixedDeferred = false
@@ -2694,7 +2735,8 @@ func (ag *aggState) size() int64 {
 			size += sized.Size()
 		}
 	}
-	size += int64(cap(ag.argCnt))*4 +
+	size += ag.denseVals.size() +
+		int64(cap(ag.argCnt))*4 +
 		int64(cap(ag.argbuf)) +
 		int64(cap(ag.argScratch)) +
 		int64(cap(ag.legacyValueScratch)) +
@@ -2970,6 +3012,11 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 		}
 		return nil
 	}
+	if ae.denseArgs && !distinct && len(vectors) == 1 {
+		if done, err := ae.fillDenseRun(offset, groups, vectors[0]); done || err != nil {
+			return err
+		}
+	}
 	if distinct && len(vectors) == 1 {
 		if width := ae.fixedDistinctBatchWidth(groups, vectors[0]); width > 0 {
 			return ae.batchFillFixedDistinctArgs(
@@ -3240,6 +3287,33 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 // The batch-local DISTINCT admission tables intentionally use one bounded
 // hashmap.UnitLimit work unit; callers of BulkFill are not required to split
 // their vectors before entering this layer.
+// fillDenseRun appends to a dense state a run of rows all of its group, none
+// NULL, in one copy, and says whether it did. A failed copy may leave some
+// rows appended: the state is then not to be used.
+func (ae *aggExec) fillDenseRun(offset int, groups []uint64, vec *vector.Vector) (bool, error) {
+	if len(groups) == 0 || vec.IsConst() || vec.HasNull() || len(ae.state) != 1 ||
+		offset < 0 || offset > vec.Length()-len(groups) {
+		return false, nil
+	}
+	for _, group := range groups {
+		if group != 1 {
+			return false, nil
+		}
+	}
+	state := &ae.state[0]
+	if !state.dense || state.length == 0 {
+		return false, nil
+	}
+	if uint64(state.argCnt[0])+uint64(len(groups)) > math.MaxUint32 {
+		return true, moerr.NewInternalErrorNoCtx("agg fillArg: too many arguments")
+	}
+	if err := state.denseVals.addRows(state.denseType, vec, offset, len(groups), state.allocation, ae.mp); err != nil {
+		return true, err
+	}
+	state.argCnt[0] += uint32(len(groups))
+	return true, nil
+}
+
 func (ae *aggExec) bulkFillDistinctArgs(
 	groupIndex int,
 	vectors []*vector.Vector,

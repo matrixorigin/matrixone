@@ -448,6 +448,22 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 			EncodeApproxPercentileConfig([]byte("0.9"), true)),
 		approxPercentile("approx_percentile/decimal128", types.New(types.T_decimal128, 20, 2), decimals, []byte("0.5")),
 	)
+	// MEDIAN keeps its arguments (SavedArgs).
+	medianDistinct := cc("median/int64/distinct", AggIdOfMedian, int64s, ints)
+	medianDistinct.distinct = true
+	cases = append(cases,
+		cc("median/int64", AggIdOfMedian, int64s, ints),
+		cc("median/float64", AggIdOfMedian, []types.Type{types.T_float64.ToType()}, floats),
+		cc("median/decimal64", AggIdOfMedian, []types.Type{types.New(types.T_decimal64, 12, 2)},
+			func(a, i int, _ uint64) any {
+				if i%17 == 0 {
+					return nil
+				}
+				return types.Decimal64((i * 7919) % 100003)
+			}),
+		cc("median/decimal128", AggIdOfMedian, []types.Type{types.New(types.T_decimal128, 20, 2)}, decimals),
+		medianDistinct,
+	)
 	// VECTOR_MATMUL: the top 2 ids per group by score against two queries;
 	// ties order by id, so any order of rows and partial states agrees.
 	cells := make([][]byte, 97)

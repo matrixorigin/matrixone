@@ -535,7 +535,11 @@ func makeJsonObjectAgg(
 
 func makeMedian(
 	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) (AggFuncExec, error) {
-	return newMedianExec(mp, aggID, isDistinct, param)
+	def, err := medianDef([]types.Type{param})
+	if err != nil {
+		return nil, err
+	}
+	return newGroupAggExec(mp, aggID, def, isDistinct)
 }
 
 func (ag *AggFuncExecExpression) UnmarshalFromReader(r io.Reader) error {
