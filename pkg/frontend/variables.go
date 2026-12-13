@@ -452,6 +452,11 @@ func (svut SystemVariableUintType) Convert(value interface{}) (interface{}, erro
 	}
 
 	switch v := value.(type) {
+	case bool:
+		if v {
+			return cv1(1)
+		}
+		return cv1(0)
 	case int:
 		return cv1(uint64(v))
 	case uint:
@@ -523,10 +528,15 @@ func (svdt SystemVariableDoubleType) Convert(value interface{}) (interface{}, er
 		if x >= svdt.minimum && x <= svdt.maximum {
 			return x, nil
 		}
-		return nil, errorConvertToUintFailed
+		return nil, errorConvertToDoubleFailed
 	}
 
 	switch v := value.(type) {
+	case bool:
+		if v {
+			return cv1(1)
+		}
+		return cv1(0)
 	case int:
 		return cv1(float64(v))
 	case uint:

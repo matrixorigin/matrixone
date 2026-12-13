@@ -125,6 +125,41 @@ func TestSetPublishesConvertedRuntimeFilterLimits(t *testing.T) {
 	require.Equal(t, int64(1), ses.GetSessionSysVars().Get("runtime_filter_limit_in"))
 }
 
+func TestSetNumericBooleanAndDefault(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 54)
+	for _, tc := range []struct {
+		name             string
+		one, zero, reset any
+	}{
+		{"tx_read_only", int64(1), int64(0), int64(0)},
+		{"sql_select_limit", uint64(1), uint64(0), ^uint64(0)},
+		{"long_query_time", float64(1), float64(0), float64(10)},
+		{"autocommit", int8(1), int8(0), int8(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, input := range []struct {
+				sql  string
+				want any
+			}{{"TRUE", tc.one}, {"FALSE", tc.zero}, {"DEFAULT", tc.reset}} {
+				scalarSQL(t, ses, wire, "set session "+tc.name+" = "+input.sql)
+				got, err := ses.GetSessionSysVar(tc.name)
+				require.NoError(t, err)
+				require.Equal(t, input.want, got, input.sql)
+			}
+		})
+	}
+	for _, typ := range []SystemVariableType{
+		InitSystemVariableIntType("i", 2, 3, false),
+		InitSystemVariableUintType("u", 2, 3),
+		InitSystemVariableDoubleType("d", 2, 3),
+	} {
+		for _, v := range []bool{true, false} {
+			_, err := typ.Convert(v)
+			require.Error(t, err, "%s: %t is outside [2,3]", typ, v)
+		}
+	}
+}
+
 func TestGroupConcatMaxLenDefault(t *testing.T) {
 	convey.Convey("group_concat_max_len should use the MySQL default", t, func() {
 		sv, ok := gSysVarsDefs["group_concat_max_len"]
