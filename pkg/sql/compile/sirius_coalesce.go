@@ -15,9 +15,11 @@
 package compile
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"hash/maphash"
 	"sync"
 	"sync/atomic"
 
@@ -78,12 +80,45 @@ type siriusCoalesceColumn struct {
 	// dict marks a coded column: data holds one code per row and area the
 	// dictionary, the values of a fixed-width one or the bytes of a string
 	// one, whose entry i ends at ends[i]. wire is the string dictionary as
-	// published: offsets, then area.
+	// published: offsets, then area. slots indexes the dictionary for
+	// lookup by value: an open-addressing table of code+1 (0 is empty) whose
+	// keys are the entries in area, so it copies no value; at most 256 codes
+	// in 512 slots, it never fills.
 	dict   bool
 	ends   []uint32
-	code   map[string]uint8
+	slots  [512]uint16
 	wire   []byte
 	values int // dictionary entries
+}
+
+// siriusDictSeed hashes dictionary entries for siriusCoalesceColumn.slots.
+var siriusDictSeed = maphash.MakeSeed()
+
+// entry is the value of the coded column's dictionary entry code.
+func (col *siriusCoalesceColumn) entry(code int) []byte {
+	if !col.str {
+		return col.area[code*col.width : (code+1)*col.width]
+	}
+	start := uint32(0)
+	if code > 0 {
+		start = col.ends[code-1]
+	}
+	return col.area[start:col.ends[code]]
+}
+
+// find returns the code of the dictionary entry e and true, or the free slot
+// where e belongs and false.
+func (col *siriusCoalesceColumn) find(e []byte) (int, bool) {
+	mask := len(col.slots) - 1
+	for i := int(maphash.Bytes(siriusDictSeed, e)) & mask; ; i = (i + 1) & mask {
+		s := col.slots[i]
+		if s == 0 {
+			return i, false
+		}
+		if bytes.Equal(col.entry(int(s-1)), e) {
+			return int(s - 1), true
+		}
+	}
 }
 
 // siriusDictPlan is how one coded column of the batch being added joins its
@@ -271,8 +306,8 @@ func (b *siriusCoalesceBuffer) planDict(bat *batch.Batch, dict bool) bool {
 		p.remap[vector.DictNullCode] = 0 // a NULL row's code is ignored
 		next := col.values
 		for c, e := range p.entries {
-			if code, ok := col.code[string(e)]; ok {
-				p.remap[c] = code
+			if code, ok := col.find(e); ok {
+				p.remap[c] = uint8(code)
 				continue
 			}
 			if next == 256 {
@@ -433,12 +468,10 @@ func (b *siriusCoalesceBuffer) append(bat *batch.Batch, size int) {
 // appendCodes adds the batch's new dictionary entries to the coded column and
 // its rows' codes, remapped to the column's dictionary.
 func (col *siriusCoalesceColumn) appendCodes(v *vector.Vector, p *siriusDictPlan) {
-	if col.code == nil {
-		col.code = make(map[string]uint8, 256)
-	}
 	for _, c := range p.fresh {
 		e := p.entries[c]
-		col.code[string(e)] = uint8(col.values)
+		slot, _ := col.find(e)
+		col.slots[slot] = uint16(col.values + 1)
 		col.area = append(col.area, e...)
 		if col.str {
 			col.ends = append(col.ends, uint32(len(col.area)))
@@ -558,7 +591,7 @@ func (b *siriusCoalesceBuffer) reset() {
 		col := &b.columns[i]
 		col.data, col.area, col.nulls, col.hasNull = col.data[:0], col.area[:0], col.nulls[:0], false
 		col.dict, col.ends, col.values = false, col.ends[:0], 0
-		clear(col.code)
+		clear(col.slots[:])
 	}
 	b.rows, b.bytes = 0, 0
 }

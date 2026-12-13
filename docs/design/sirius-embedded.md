@@ -64,6 +64,89 @@ Keep existing standalone C++/DuckDB interfaces working; only the new embedded
 path replaces materialized collection.
 
 
+### Dictionary-coded input
+
+Owning issue: #34541; MatrixOne PR #34548, Sirius PR matrixorigin/sirius#38.
+
+**Problem.** Low-cardinality columns are dictionary-coded (DICT) in the block
+cache and on disk: TPC-H `l_shipmode`, `l_quantity` (DECIMAL64, every lineitem
+block), `o_orderpriority`, `p_type`. The Sirius reader expanded every such
+column row by row in the block loader before publication, so MO copied, and
+the PCIe link carried, the expanded rows.
+
+**Invariant.** The rows Sirius decodes from a coded column are the rows MO
+would have published flat, in order, with the same NULLs. Nothing else
+downstream of input decoding changes.
+
+**Negotiation.** Sirius advertises `SIRIUS_CAP_MO_DICT` (64). MO publishes DICT
+only when the engine advertises it together with `SIRIUS_CAP_STRING_OFFSETS`;
+otherwise every column is published flat, as before. The class is additive and
+capability-gated, so the embedding ABI version stays 1: an older MO never sends
+it, and an older Sirius never receives it.
+
+**Wire format.** Vector class `SIRIUS_VECTOR_DICT` (4):
+
+- `data` holds one `uint8` code per row. The NULL bitmap is the same as for the
+  other classes, and a NULL row's code is ignored.
+- `area` is the dictionary, at most 256 entries. A fixed-width column stores
+  the entries' values. A string column stores n+1 `uint32` offsets relative to
+  the area (the first is 4(n+1)), then the entries' bytes. A RuneX column's
+  entries are its text.
+
+Every publication carries its own dictionary; there is no dictionary state
+across leases.
+
+**Validation (Sirius).** Before accepting a publication, Sirius checks:
+
+- the dictionary's size, and that string offsets are monotonic and inside the
+  area;
+- that every non-NULL code is below the entry count.
+
+The input summary counts only the bytes of entries that rows reference. An
+entry longer than the input window is `RESOURCE_EXHAUSTED`. A rejected
+publication leaves the lease with MO, as for every class. Decoding uses each
+slice's own dictionary to produce flat cuDF columns, so operators downstream
+are unchanged.
+
+**Which reads keep DICT (MO).** Only unfiltered whole-block reads of the Sirius
+reader keep DICT (`ioutil.WithDictOutput`). A scan with filters reads flat:
+MO's filter would read the dictionary row by row, and its selection flattens
+the vector anyway. The block copy (`vector.CopyDict`) is an owned copy of the
+codes and the dictionary. It is exactly sized: capacity left by an earlier,
+larger block or dictionary is freed, not kept.
+
+**Coalescer state and accounting.** Each shard column keeps one merged
+dictionary of at most 256 entries:
+
+- Codes, entry values, string offsets and the published string dictionary all
+  live in buffers from the producer's mpool, reserved before any row changes,
+  like the other staging buffers.
+- Lookup by value goes through a fixed 512-slot index of codes (1 KiB per
+  column) whose keys are the entries already in those buffers, so no value is
+  copied to the Go heap.
+- The other Go-heap state per column is bounded by the 256-entry limit: a
+  256-byte remap, the batch's entry slices, and at most 254 RuneX entries'
+  text.
+
+A shard publishes early when a coded column meets a flat batch, or when merging
+would exceed 256 entries. A coded batch that joins a flat column is expanded.
+Leases are sized by the bytes their columns expand to, so a coded lease holds
+the rows a flat one would, and Sirius plans it the same way.
+
+**Alternatives.**
+
+- Expanding on the CPU is the status quo.
+- One dictionary per query would need a shared dictionary identity across
+  blocks, which the cache does not have: each block has its own.
+- Keeping DICT through filtered scans needs the filter to keep codes. It is
+  deferred until it is measured.
+
+**Evidence.** On TPC-H SF100 warm, on the same data and build base with only
+this change, the total went from 48.7 s to 47.0 s: Q9 −21%, Q5 −19%, Q17
+−13%, and every other query within about ±5%. All results matched.
+
+**Status.** Proposed. Approval of this revision is recorded in PR #34548.
+
 ## Capacity and scheduling
 
 | Resource | Initial default or limit |
@@ -111,6 +194,8 @@ every exit. Native credit is still acquired before the copy into native
 memory. Publishers wait for credit under the producer's pipeline context, which
 a failed scan worker cancels, so a sibling blocked in acquisition returns
 before the parallel scope joins its workers.
+A dictionary-coded column's coalescer state follows the same rule, as
+described in Dictionary-coded input.
 
 1. MO acquires native capacity before allocation/copy.
 2. Bounded coalescing creates a GPU source unit on downstream demand.

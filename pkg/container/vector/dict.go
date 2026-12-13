@@ -398,10 +398,26 @@ func EncodeDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
 	return true, nil
 }
 
+// exactCopyBuffer returns a buffer of n bytes from mp to copy into: buf when
+// its capacity is n, else a new allocation of exactly n, buf freed. On error
+// it returns nil, buf already freed.
+func exactCopyBuffer(buf []byte, n int, mp *mpool.MPool) ([]byte, error) {
+	if cap(buf) == n {
+		return buf[:n], nil
+	}
+	mp.Free(buf)
+	if n == 0 {
+		return nil, nil
+	}
+	return mp.Alloc(n, true)
+}
+
 // CopyDict copies the DICT vector src, owned or borrowed, into dst, an empty
 // vector of mp, as an owned DICT vector of mp: its codes, dictionary and
 // NULLs, without expanding a row. It reports false, leaving dst unchanged,
-// when src is not DICT. dst keeps its buffers' capacity. src is only read.
+// when src is not DICT. The copy is exactly sized: a dst buffer is kept only
+// when its capacity is what the copy needs, so capacity from an earlier,
+// larger block or dictionary does not stay charged. src is only read.
 func CopyDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
 	if src.class < DICT {
 		return false, nil
@@ -413,16 +429,13 @@ func CopyDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
 		return false, moerr.NewInternalErrorNoCtx("CopyDict into a vector that holds rows")
 	}
 	n := src.length
-	codes, err := mp.Grow(dst.data[:0], n, true)
-	if err != nil {
+	var err error
+	if dst.data, err = exactCopyBuffer(dst.data, n, mp); err != nil {
 		return false, err
 	}
-	dst.data = codes
-	area, err := mp.Grow(dst.area[:0], len(src.area), true)
-	if err != nil {
+	if dst.area, err = exactCopyBuffer(dst.area, len(src.area), mp); err != nil {
 		return false, err
 	}
-	dst.area = area
 	copy(dst.data, src.data[:n])
 	copy(dst.area, src.area)
 	dst.nsp.Clear()
