@@ -517,8 +517,7 @@ func (hashBuild *HashBuild) build(
 		// input size was already computed for analyzer accounting, so this keeps
 		// speculative spill sizing and reservation off the resident hot path while
 		// preserving enough budget headroom to drain the batches already retained.
-		spillBeforeRetain, spillDecisionErr :=
-			hashBuild.shouldSpillBeforeRetain(inputBatchSize, result.Batch)
+		spillBeforeRetain, spillDecisionErr := hashBuild.shouldSpill(inputBatchSize)
 		if spillDecisionErr != nil {
 			return spillDecisionErr
 		}
@@ -558,10 +557,15 @@ func (hashBuild *HashBuild) build(
 		// logical Size. Keep a cold post-copy fallback for that exceptional
 		// under-prediction; ordinary full non-const batches pay only the pre-copy
 		// threshold check above.
-		if ctr.hashmapBuilder.Batches.MemSize-retainedMemBefore > inputBatchSize &&
-			hashBuild.shouldSpillBatches() {
-			if err := startSpill(); err != nil {
+		if ctr.hashmapBuilder.Batches.MemSize-retainedMemBefore > inputBatchSize {
+			spill, err := hashBuild.shouldSpill(0)
+			if err != nil {
 				return err
+			}
+			if spill {
+				if err := startSpill(); err != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -1,6 +1,6 @@
 # Local DEDUP build memory (#30125)
 
-Revision 2 · main 445a7107fa · scope: ordinary INSERT uniqueness checks.
+Revision 4 · main 445a7107fa · scope: ordinary INSERT uniqueness checks.
 
 A build can retain many GiB below the shuffle row threshold. Its hash table
 answers membership, but the matching operator also needs the input rows for
@@ -67,3 +67,33 @@ local admission to revert. No migration is required.
 This is one stage. Multi-consumer spill, planner cost changes, unnecessary
 FULLTEXT branches and the 300M-row SF1000 workload have separate acceptance
 criteria. Do not infer their completion or an RSS bound from this change.
+
+## Automatic hash-build admission (revision 4)
+
+The old automatic test used both an equal share among live growth participants
+and an independent byte ceiling divided by GOMAXPROCS. One active worker
+could spill solely because other CPUs were available. Conversely, replay
+omitted a partial retained tail. Both sites need the same answer for the
+same retained data, incoming bytes, keys and headroom.
+
+Let a build borrow idle capacity. The automatic payload target is the
+larger of the existing per-CPU estimate and one eighth of the current share
+from RetainedLimit. Both use the same fraction. Using just one eighth of
+the live share would divide a small explicit query budget again and force
+previously resident builds to disk. The static estimate is a baseline, never
+a guaranteed grant. The projected build including hash cells must still fit
+the full live share even below that baseline. This preserves the existing
+earlier spill under pressure while allowing use of idle capacity. Account for a partial tail at both sites.
+Use the same decision for exceptional post-copy expansion. A positive
+join_spill_mem still means the configured rows or bytes. The resource ledger,
+physical admission, recovery reservations and bounded re-spill depth are
+unchanged. Keep the static estimate for planning and unrelated operators.
+
+The tradeoff is deliberate. A lone build may retain more than before and
+late arrivals cannot evict a completed build. New participants, memory
+pressure and hard caps must still constrain growth. Compare automatic
+execution to explicit thresholds on real SQL, including concurrent owners,
+a shrinking share, over-budget input and wide data that still requires
+spill. Measure extra live memory as well as speed. Do not infer a speedup
+for queries that still spill. This change does not bypass repartitioning,
+transfer borrowed vectors, or change the spill format.

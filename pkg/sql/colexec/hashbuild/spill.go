@@ -916,23 +916,51 @@ func (ctr *container) freeSpillExprExecs() {
 	ctr.hashmapBuilder.FreeExecutors()
 }
 
-func (ctr *container) memUsed() int64 {
-	sz := ctr.hashmapBuilder.GetSize() + ctr.hashmapBuilder.Batches.MemSize
-	batches := ctr.hashmapBuilder.Batches.Buf
-	// MemSize tracks completed fixed-size batches. Include the one permitted
-	// partial tail so a threshold decision cannot lag by almost one batch. If
-	// MemSize is zero (including directly assembled test state), sum all batches.
-	if ctr.hashmapBuilder.Batches.MemSize == 0 {
-		for _, bat := range ctr.hashmapBuilder.Batches.Buf {
-			sz += int64(bat.Size())
-		}
-	} else if len(batches) > 0 {
+func (hb *HashmapBuilder) memUsed() int64 {
+	// Completed batches are already charged. Only the tail can be partial.
+	size := hb.GetSize() + hb.Batches.MemSize
+	if batches := hb.Batches.Buf; len(batches) > 0 {
 		tail := batches[len(batches)-1]
 		if tail != nil && tail.RowCount() != colexec.DefaultBatchSize {
-			sz += int64(tail.Size())
+			size += int64(tail.Size())
 		}
 	}
-	return sz
+	return size
+}
+
+// ShouldSpillBuild applies the same policy to initial builds and bucket replay.
+// A participant indicates automatic mode. The returned byte limit is meaningful
+// only when an automatic decision triggers spill.
+func (hb *HashmapBuilder) ShouldSpillBuild(
+	incomingBytes, projectedRows, threshold int64,
+	participant *process.ExecutionMemoryGrowthParticipant,
+) (bool, uint64, error) {
+	retained := hb.memUsed()
+	if retained < 0 {
+		return false, 0, process.ErrExecutionResourceInvalid
+	}
+	payload := int64(math.MaxInt64)
+	if incomingBytes >= 0 && retained <= math.MaxInt64-incomingBytes {
+		payload = retained + incomingBytes
+	}
+	if participant == nil {
+		return colexec.ShouldSpill(payload, projectedRows, threshold), 0, nil
+	}
+	limit, err := participant.RetainedLimit(uint64(retained))
+	if err != nil {
+		return false, 0, err
+	}
+	resident, err := hb.EstimatedResidentBuildBytesForInput(uint64(payload), projectedRows)
+	if err != nil {
+		return false, 0, err
+	}
+	if resident > limit {
+		return true, limit, nil
+	}
+	// Idle workers can lend headroom. Keep the per-CPU baseline so a small
+	// query cap is not discounted twice. The full live limit above always wins.
+	target := max(threshold, colexec.AutoSpillTarget(limit))
+	return payload > target, uint64(target), nil
 }
 
 func (hashBuild *HashBuild) canSpill() bool {
@@ -940,84 +968,25 @@ func (hashBuild *HashBuild) canSpill() bool {
 		hashBuild.LocalDedupSpill && hashBuild.JoinMapRefCnt == 1 && !hashBuild.DirectInput)
 }
 
-func (hashBuild *HashBuild) shouldSpillBatches() bool {
-	if !hashBuild.canSpill() {
-		return false
-	}
-	ctr := &hashBuild.ctr
-	return colexec.ShouldSpill(ctr.memUsed(), int64(ctr.hashmapBuilder.InputBatchRowCount), ctr.spillThreshold)
-}
-
-// shouldSpillBeforeRetain applies the configured threshold to the retained
-// state plus the current upstream batch. InputBatchRowCount already includes
-// that batch when this is called. Moving the existing decision before the copy
-// prevents the threshold-crossing reservation from consuming the scratch
-// headroom needed to start spill; it does not size or reserve spill scratch.
-func (hashBuild *HashBuild) shouldSpillBeforeRetain(
-	inputBatchSize int64,
-	input *batch.Batch,
-) (bool, error) {
+// InputBatchRowCount already includes the incoming rows. Pass zero bytes
+// when checking the actual retained size after representation expansion.
+func (hashBuild *HashBuild) shouldSpill(incomingBytes int64) (bool, error) {
 	if !hashBuild.canSpill() {
 		return false, nil
 	}
 	ctr := &hashBuild.ctr
-	if ctr.autoSpill {
-		if inputBatchSize <= 0 {
-			return false, nil
-		}
-		if ctr.memoryGrowthParticipant == nil {
-			return false, process.ErrExecutionResourceInvalid
-		}
-		retained := ctr.memUsed()
-		if retained < 0 {
-			return false, process.ErrExecutionResourceInvalid
-		}
-		limit, err := ctr.memoryGrowthParticipant.RetainedLimit(
-			uint64(retained),
-		)
-		if err != nil {
-			return false, err
-		}
-		predicted := uint64(retained)
-		if uint64(inputBatchSize) > ^uint64(0)-predicted {
-			predicted = ^uint64(0)
-		} else {
-			predicted += uint64(inputBatchSize)
-		}
-		mapBytes, err := estimatedHashMapBytes(
-			int64(ctr.hashmapBuilder.InputBatchRowCount),
-			ctr.hashmapBuilder.keyWidth <= 8,
-		)
-		if err != nil {
-			return false, err
-		}
-		projectedBuild := predicted + mapBytes
-		if mapBytes > math.MaxUint64-predicted {
-			projectedBuild = math.MaxUint64
-		}
-		adaptiveSpill := projectedBuild > limit
-		staticSpill := colexec.ShouldSpill(
-			int64(min(predicted, uint64(math.MaxInt64))),
-			int64(ctr.hashmapBuilder.InputBatchRowCount),
-			ctr.spillThreshold,
-		)
-		if adaptiveSpill {
-			ctr.autoSpillTriggered = true
-			ctr.autoSpillLimitAtTrigger = limit
-		}
-		return adaptiveSpill || staticSpill, nil
+	if ctr.autoSpill && ctr.memoryGrowthParticipant == nil {
+		return false, process.ErrExecutionResourceInvalid
 	}
-	predicted := ctr.memUsed()
-	if inputBatchSize < 0 || predicted > math.MaxInt64-inputBatchSize {
-		predicted = math.MaxInt64
-	} else {
-		predicted += inputBatchSize
+	spill, limit, err := ctr.hashmapBuilder.ShouldSpillBuild(
+		incomingBytes, int64(ctr.hashmapBuilder.InputBatchRowCount),
+		ctr.spillThreshold, ctr.memoryGrowthParticipant,
+	)
+	if spill && ctr.autoSpill {
+		ctr.autoSpillTriggered = true
+		ctr.autoSpillLimitAtTrigger = limit
 	}
-	return colexec.ShouldSpill(
-		predicted,
-		int64(ctr.hashmapBuilder.InputBatchRowCount),
-		ctr.spillThreshold,
-	), nil
+	return spill, err
 }
 
 // computeXXHash computes hash values for spill-partitioning using
