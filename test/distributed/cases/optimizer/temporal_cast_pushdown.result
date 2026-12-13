@@ -1,0 +1,198 @@
+drop database if exists temporal_cast_pushdown_bvt;
+create database temporal_cast_pushdown_bvt;
+use temporal_cast_pushdown_bvt;
+set @temporal_cast_pushdown_saved_mode = @@session.sql_mode;
+create table person (id int primary key, name varchar(10));
+create table message (id int primary key, person_id int, created datetime(6), day date);
+insert into person values (1, 'ann'), (2, 'bob'), (3, 'cyd');
+insert into message values
+(1, 1, '2012-05-31 23:59:59.999999', '2012-05-31'),
+(2, 1, '2012-06-01 00:00:00', '2012-06-01'),
+(3, 2, '2012-06-01 03:59:59.999999', '2012-06-01'),
+(4, 2, '2012-06-01 04:00:00', '2012-06-02'),
+(5, 2, null, null),
+(6, 9, '2010-01-01 00:00:00', '2010-01-01'),
+(7, 1, '2010-01-01 00:00:00', '2010-01-01');
+explain select m.id, p.name from message m join person p on m.person_id = p.id where m.created < cast('2012-06-01' as datetime);
+-- @regex("Table Scan on temporal_cast_pushdown_bvt.message[^\n]*\n\s*Filter Cond: [^\n]*created < ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: INNER  𝄀
+        Join Cond: (p.id = m.person_id)  𝄀
+        Runtime Filter Build: #[-1,0]  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.person  𝄀
+              Runtime Filter Probe: p.id  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.message  𝄀
+              Filter Cond: (m.created < 2012-06-01 00:00:00)  𝄀
+              Block Filter Cond: (m.created < 2012-06-01 00:00:00)
+select m.id, p.name from message m join person p on m.person_id = p.id where m.created < cast('2012-06-01' as datetime) order by m.id;
+➤ id[4,32,0]  ¦  name[12,10,0]  𝄀
+1  ¦  ann  𝄀
+7  ¦  ann
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+select m.id, p.name from message m join person p on m.person_id = p.id where m.created >= cast('2012-06-01' as datetime) order by m.id;
+➤ id[4,32,0]  ¦  name[12,10,0]  𝄀
+2  ¦  ann  𝄀
+3  ¦  bob  𝄀
+4  ¦  bob
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+explain select m.id, p.name from message m join person p on m.person_id = p.id where m.day <= cast('2012-06-01' as date);
+-- @regex("Table Scan on temporal_cast_pushdown_bvt.message[^\n]*\n\s*Filter Cond: [^\n]*day <= ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: INNER  𝄀
+        Join Cond: (p.id = m.person_id)  𝄀
+        Runtime Filter Build: #[-1,0]  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.person  𝄀
+              Runtime Filter Probe: p.id  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.message  𝄀
+              Filter Cond: (m.day <= 2012-06-01)  𝄀
+              Block Filter Cond: (m.day <= 2012-06-01)
+select m.id, p.name from message m join person p on m.person_id = p.id where m.day <= cast('2012-06-01' as date) order by m.id;
+➤ id[4,32,0]  ¦  name[12,10,0]  𝄀
+1  ¦  ann  𝄀
+2  ¦  ann  𝄀
+3  ¦  bob  𝄀
+7  ¦  ann
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+explain select m.id, p.name from message m join person p on m.person_id = p.id where m.created < cast(cast('2012-06-01' as date) as datetime) + interval 4 hour;
+-- @regex("Table Scan on temporal_cast_pushdown_bvt.message[^\n]*\n\s*Filter Cond: [^\n]*created < ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: INNER  𝄀
+        Join Cond: (p.id = m.person_id)  𝄀
+        Runtime Filter Build: #[-1,0]  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.person  𝄀
+              Runtime Filter Probe: p.id  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.message  𝄀
+              Filter Cond: (m.created < 2012-06-01 04:00:00)  𝄀
+              Block Filter Cond: (m.created < 2012-06-01 04:00:00)
+select m.id, p.name from message m join person p on m.person_id = p.id where m.created < cast(cast('2012-06-01' as date) as datetime) + interval 4 hour order by m.id;
+➤ id[4,32,0]  ¦  name[12,10,0]  𝄀
+1  ¦  ann  𝄀
+2  ¦  ann  𝄀
+3  ¦  bob  𝄀
+7  ¦  ann
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+explain select p.name, m.id from person p left join message m on m.person_id = p.id and m.created < cast('2012-06-01' as datetime);
+-- @regex("Table Scan on temporal_cast_pushdown_bvt.message[^\n]*\n\s*Filter Cond: [^\n]*created < ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: LEFT  𝄀
+        Join Cond: (p.id = m.person_id)  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.person  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.message  𝄀
+              Filter Cond: (m.created < 2012-06-01 00:00:00)  𝄀
+              Block Filter Cond: (m.created < 2012-06-01 00:00:00)
+select p.name, m.id from person p left join message m on m.person_id = p.id and m.created < cast('2012-06-01' as datetime) order by p.name, m.id;
+➤ name[12,10,0]  ¦  id[4,32,0]  𝄀
+ann  ¦  1  𝄀
+ann  ¦  7  𝄀
+bob  ¦  null  𝄀
+cyd  ¦  null
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+prepare early_messages from 'select m.id, p.name from message m join person p on m.person_id = p.id where m.created < cast(''2012-06-01'' as datetime) order by m.id';
+execute early_messages;
+➤ id[4,32,0]  ¦  name[12,10,0]  𝄀
+1  ¦  ann  𝄀
+7  ¦  ann
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+deallocate prepare early_messages;
+set sql_mode = '';
+explain select m.id, p.name from message m join person p on m.person_id = p.id where m.id = 3 or m.created < cast('bad' as datetime);
+-- @regex("Filter Cond: [^\n]*cast\('bad' AS DATETIME\)[^\n]*\n\s*->  Join", true)
+-- @regex("Table Scan on temporal_cast_pushdown_bvt.message[^\n]*\n\s*Filter Cond: ", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Filter  𝄀
+        Filter Cond: ((m.id = 3) or (m.created < cast('bad' AS DATETIME)))  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (m.person_id = p.id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on temporal_cast_pushdown_bvt.message  𝄀
+                    Runtime Filter Probe: m.person_id  𝄀
+              ->  Table Scan on temporal_cast_pushdown_bvt.person
+select m.id, p.name from message m join person p on m.person_id = p.id where m.id = 3 or m.created < cast('bad' as datetime) order by m.id;
+➤ id[4,32,0]  ¦  name[12,10,0]  𝄀
+3  ¦  bob
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Incorrect datetime value: 'bad'
+set sql_mode = @temporal_cast_pushdown_saved_mode;
+create table member (id int primary key, name varchar(10));
+create table friend (a int, b int, primary key (a, b));
+create table post (id int primary key, member_id int, created datetime);
+insert into member select result, concat('m', result) from generate_series(1, 1000) g;
+insert into friend values (1, 10), (1, 20), (10, 30), (20, 10), (40, 50);
+insert into post select result, result % 1000 + 1, date_add('2010-01-01', interval result % 7 day) from generate_series(1, 3000) g;
+analyze table member(id, name) fullscan;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+temporal_cast_pushdown_bvt.member  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000  ¦  1  ¦  1000  ¦  1  ¦  76000  ¦  OK  ¦  q=1/1
+analyze table friend(a, b) fullscan;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+temporal_cast_pushdown_bvt.friend  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  5  ¦  1  ¦  5  ¦  1  ¦  280  ¦  OK  ¦  q=1/1
+analyze table post(id, member_id, created) fullscan;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+temporal_cast_pushdown_bvt.post  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  3000  ¦  1  ¦  3000  ¦  1  ¦  264000  ¦  OK  ¦  q=1/1
+explain select m.name, p.id from (select b as id from friend where a = 1 union select f2.b from friend f1 join friend f2 on f1.b = f2.a where f1.a = 1) f join member m on m.id = f.id join post p on p.member_id = m.id where p.created < cast('2010-01-04' as datetime);
+-- @regex("Table Scan on temporal_cast_pushdown_bvt.post[^\n]*\n\s*Filter Cond: [^\n]*created < ", true)
+-- @regex("\n( *)->  Table Scan on temporal_cast_pushdown_bvt.member[^\n]*\n( *Runtime Filter[^\n]*\n)?\1->  Union", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Join  𝄀
+        Join Type: INNER  𝄀
+        Join Cond: (p.member_id = m.id)  𝄀
+        ->  Table Scan on temporal_cast_pushdown_bvt.post  𝄀
+              Filter Cond: (p.created < 2010-01-04 00:00:00)  𝄀
+              Block Filter Cond: (p.created < 2010-01-04 00:00:00)  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (m.id = id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on temporal_cast_pushdown_bvt.member  𝄀
+                    Runtime Filter Probe: m.id  𝄀
+              ->  Union  𝄀
+                    ->  Project  𝄀
+                          ->  Table Scan on temporal_cast_pushdown_bvt.friend  𝄀
+                                Filter Cond: prefix_eq(friend.__mo_cpkey_col)  𝄀
+                                Block Filter Cond: prefix_eq(friend.__mo_cpkey_col), (friend.a = 1)  𝄀
+                    ->  Project  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (f2.a = f1.b)  𝄀
+                                ->  Table Scan on temporal_cast_pushdown_bvt.friend  𝄀
+                                ->  Table Scan on temporal_cast_pushdown_bvt.friend  𝄀
+                                      Filter Cond: prefix_eq(f1.__mo_cpkey_col)  𝄀
+                                      Block Filter Cond: prefix_eq(f1.__mo_cpkey_col), (f1.a = 1)
+select m.name, p.id from (select b as id from friend where a = 1 union select f2.b from friend f1 join friend f2 on f1.b = f2.a where f1.a = 1) f join member m on m.id = f.id join post p on p.member_id = m.id where p.created < cast('2010-01-04' as datetime) order by p.id;
+➤ name[12,10,0]  ¦  id[4,32,0]  𝄀
+m10  ¦  9  𝄀
+m30  ¦  29  𝄀
+m10  ¦  1009  𝄀
+m30  ¦  1029  𝄀
+m10  ¦  2009
+select concat('m', member_id) as name, id from post where member_id in (10, 20, 30) and id % 7 < 3 order by id;
+➤ name[12,12,0]  ¦  id[4,32,0]  𝄀
+m10  ¦  9  𝄀
+m30  ¦  29  𝄀
+m10  ¦  1009  𝄀
+m30  ¦  1029  𝄀
+m10  ¦  2009
+drop database temporal_cast_pushdown_bvt;

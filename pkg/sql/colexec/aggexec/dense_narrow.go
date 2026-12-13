@@ -86,8 +86,8 @@ type RowCountFiller interface {
 // given. A COUNT(x) that counts the rows where x is NULL
 // (AggIdOfCountNullRows) does not: it adds nothing for a batch without NULLs.
 func TakesRowCounts(agg AggFuncExec) bool {
-	if count, ok := agg.(*countColumnExec); ok && count.nullRows {
-		return false
+	if exec, ok := agg.(*groupAggExec); ok {
+		return exec.takesRowCounts()
 	}
 	_, ok := agg.(RowCountFiller)
 	return ok

@@ -81,6 +81,7 @@ drop database if exists sub02;
 create database sub02 from acc01 publication pub01;
 -- @session
 
+-- @sortkey:1,6
 -- @ignore:0,3,4,9
 select * from mo_catalog.mo_subs
 order by sub_account_name, pub_name;

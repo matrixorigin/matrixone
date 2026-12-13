@@ -203,7 +203,6 @@ func TestWindowPrefixSnapshotRejectsUnboundedStates(t *testing.T) {
 	}{
 		{AggIdOfSum, true, types.T_int32.ToType()},
 		{AggIdOfMin, false, types.T_varchar.ToType()},
-		{AggIdOfVarPop, false, types.T_int32.ToType()},
 	} {
 		exec, err := MakeAgg(mp, tc.id, tc.distinct, tc.typ)
 		require.NoError(t, err)

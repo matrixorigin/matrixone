@@ -21,7 +21,7 @@ GO_UT_ANALYSIS_VERSION="v0.0.0-20250711025253-f31acb12d3b1"
 # Direct script calls, archives, and stale artifacts keep the build fallback.
 function prepare_ut_native() {
     local accelerator optimization simsimd extra platform
-    local goos goarch hostos hostarch library
+    local goos goarch hostos hostarch
     local expected_accelerator=cpu expected_simsimd=0
     [[ "${MO_CL_CUDA:-0}" == 1 ]] && expected_accelerator=gpu
     [[ "${MO_CL_SIMSIMD:-0}" == 1 ]] && expected_simsimd=1
@@ -31,13 +31,9 @@ function prepare_ut_native() {
           "${simsimd}" == "${expected_simsimd}" ]]; then
         if platform=$(go env GOOS GOARCH GOHOSTOS GOHOSTARCH); then
             read -r goos goarch hostos hostarch <<< "$(printf '%s' "${platform}" | tr '\n' ' ')"
-            library=""
-            case "${goos}" in
-                darwin) library=libmo.dylib ;;
-                linux) library=libmo.so ;;
-            esac
-            if [[ -n "${library}" && "${goos}" == "${hostos}" && "${goarch}" == "${hostarch}" ]] &&
-                ./cgo/mo-native-provenance verify "$PWD" "$PWD/cgo/${library}" \
+            if [[ ( "${goos}" == darwin || "${goos}" == linux ) &&
+                  "${goos}" == "${hostos}" && "${goarch}" == "${hostarch}" ]] &&
+                ./cgo/mo-native-provenance verify "$PWD" \
                     "${goos}" "${goarch}" "${accelerator}" "${optimization}" "${simsimd}"; then
                 printf '%s\n' '[ut_native] verified Makefile-prepared artifacts; reuse native preparation'
                 return 0

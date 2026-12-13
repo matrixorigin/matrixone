@@ -23,6 +23,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
+	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,6 +70,11 @@ func TestMultiCNShuffleJoinDrainsPersistedInputs(t *testing.T) {
 				input.table, input.rows))
 			execJoinSpillSQL(t, ctx, setup, "select mo_ctl('dn','flush','"+database+"."+input.table+"')")
 		}
+		// Give ordinary partitions room to rebuild and verify that the
+		// explicit budget still triggers hash-build spill.
+		const spillBudget = 16 << 10
+		spillStarts := metricv2.HashBuildSpillDepthCounter.WithLabelValues("spill", "1")
+		var forcedSpills float64
 		for coordinator, conn := range connections {
 			execJoinSpillSQL(t, ctx, conn, "use "+database)
 			patchJoinSpillStats(t, ctx, conn, database, "probe", 5000000)
@@ -77,16 +84,23 @@ func TestMultiCNShuffleJoinDrainsPersistedInputs(t *testing.T) {
 			require.NoError(t, err)
 			require.Contains(t, plan.ColumnName, "AP QUERY PLAN ON MULTICN", plan)
 			require.Contains(t, plan.Text, "shuffle: range", plan)
-			for _, spill := range []int{0, 1000} {
+			for _, spill := range []int{0, spillBudget} {
 				t.Logf("coordinator=%d spill=%d", coordinator, spill)
 				execJoinSpillSQL(t, ctx, conn, fmt.Sprintf("set session join_spill_mem=%d", spill))
+				spillBefore := promtestutil.ToFloat64(spillStarts)
 				queryCtx, stop := context.WithTimeout(ctx, 30*time.Second)
 				var count int64
 				err := conn.QueryRowContext(queryCtx, query).Scan(&count)
 				stop()
 				require.NoError(t, err)
 				require.Equal(t, int64(80000), count)
+				spillDelta := promtestutil.ToFloat64(spillStarts) - spillBefore
+				t.Logf("coordinator=%d spill=%d rows=%d build-spills=%.0f", coordinator, spill, count, spillDelta)
+				if spill > 0 {
+					forcedSpills += spillDelta
+				}
 			}
 		}
+		require.Positive(t, forcedSpills, "the bounded spill cases must exercise hash-build spill")
 	})
 }

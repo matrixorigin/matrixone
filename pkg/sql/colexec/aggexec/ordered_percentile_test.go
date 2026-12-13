@@ -435,7 +435,7 @@ func TestOrderedPercentileConfigValidationAndMerge(t *testing.T) {
 			EncodeOrderedPercentileConfig([]byte("0.5"), false), 0))
 		require.NoError(t, right.SetExtraInformation(
 			EncodeOrderedPercentileConfig([]byte("0.75"), false), 0))
-		require.Error(t, left.Merge(right, 0, 0))
+		require.Error(t, left.BatchMerge(right, 0, []uint64{1}))
 		require.Error(t, left.BatchMerge(right, 0, nil))
 		left.Free()
 		right.Free()
@@ -445,7 +445,7 @@ func TestOrderedPercentileConfigValidationAndMerge(t *testing.T) {
 			EncodeOrderedPercentileConfig([]byte("0.5"), false), 0))
 		require.NoError(t, right.SetExtraInformation(
 			EncodeOrderedPercentileConfig([]byte("0.5"), true), 0))
-		require.Error(t, left.Merge(right, 0, 0))
+		require.Error(t, left.BatchMerge(right, 0, []uint64{1}))
 		require.Error(t, left.BatchMerge(right, 0, nil))
 		left.Free()
 		right.Free()
@@ -770,7 +770,7 @@ func TestOrderedPercentileDiscreteVarcharMergeAndWireRoundTrip(t *testing.T) {
 	require.NoError(t, right.SaveIntermediateResult(1, [][]uint8{{1}}, &encoded))
 	restored := newExec()
 	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(encoded.Bytes()), mp))
-	require.NoError(t, left.Merge(restored, 0, 0))
+	require.NoError(t, left.BatchMerge(restored, 0, []uint64{1}))
 	results, err := left.Flush()
 	require.NoError(t, err)
 	require.Equal(t, "beta", results[0].GetStringAt(0))
@@ -859,7 +859,7 @@ func TestOrderedPercentileDiscreteRawMagicPrefixRoundTrip(t *testing.T) {
 			require.NoError(t, restored.UnmarshalFromReader(
 				bytes.NewReader(encoded.Bytes()), mp))
 			destination := newExec()
-			require.NoError(t, destination.Merge(restored, 0, 0))
+			require.NoError(t, destination.BatchMerge(restored, 0, []uint64{1}))
 			results, err := destination.Flush()
 			require.NoError(t, err)
 			assertResult(results[0], tc.value)
@@ -934,16 +934,16 @@ func TestMakeSpecialOrderedPercentileExec(t *testing.T) {
 	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
 
 	for _, id := range []int64{AggIdOfPercentileCont, AggIdOfPercentileDisc} {
-		exec, ok, err := makeSpecialAggExec(mp, id, false, false, false, false, false, types.T_int64.ToType())
+		exec, ok, err := makeSpecialAggExec(mp, id, false, types.T_int64.ToType())
 		require.True(t, ok)
 		require.NoError(t, err)
 		require.NotNil(t, exec)
 		exec.Free()
 
-		_, ok, err = makeSpecialAggExec(mp, id, false, false, false, false, false)
+		_, ok, err = makeSpecialAggExec(mp, id, false)
 		require.True(t, ok)
 		require.Error(t, err)
-		_, ok, err = makeSpecialAggExec(mp, id, false, false, false, false, false, types.T_int64.ToType(), types.T_int64.ToType())
+		_, ok, err = makeSpecialAggExec(mp, id, false, types.T_int64.ToType(), types.T_int64.ToType())
 		require.True(t, ok)
 		require.Error(t, err)
 	}
