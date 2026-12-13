@@ -2636,8 +2636,8 @@ func (builder *QueryBuilder) joinKeyDomains(node *plan.Node) (domains []float64,
 // table on it against the ordinary choice. fanoutAwareRows keeps Outcnt when
 // the statistics do not give the size; here that would pass a hidden product
 // off as a small input. So each operator gets the most rows its inputs allow,
-// and +Inf if that is not known. Only column NDVs and the selectivity of a
-// residual filter are taken as they are estimated. A literal LIMIT is a bound.
+// and +Inf if that is not known. Only column NDVs and the estimates of scans are
+// taken as they are. A literal LIMIT is a bound.
 func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 	node := builder.qry.Nodes[nodeID]
 	rows, product, raised := node.Stats.Outcnt, 1.0, false
@@ -2656,7 +2656,9 @@ func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 	}
 	switch node.NodeType {
 	case plan.Node_FILTER:
-		ceiling = inputs[0] * estimateAndSelectivity(node.FilterList, builder, nil)
+		// A filter left above a join can keep every row: the statistics of a
+		// column do not count the NULLs an outer join adds to it.
+		ceiling = inputs[0]
 	case plan.Node_PROJECT, plan.Node_SORT:
 		ceiling = inputs[0]
 		// This projection emits its input once for each grouping set.
@@ -2664,12 +2666,18 @@ func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 			ceiling *= float64(sets)
 		}
 	case plan.Node_AGG:
-		// There are never more groups than input rows.
-		if raised || len(node.FilterList) > 0 || slices.ContainsFunc(node.GroupBy, func(key *plan.Expr) bool {
-			return getExprNdv(key, builder) <= 0
-		}) {
-			ceiling = inputs[0]
+		// There are never more groups than input rows, nor than combinations of
+		// their keys. Outcnt can be lower than both, and the NDV of a key that
+		// is not a plain column is a guess.
+		groups := 1.0
+		for _, key := range node.GroupBy {
+			ndv := getExprNdv(key, builder)
+			if key.GetCol() == nil || ndv <= 0 {
+				ndv = math.Inf(1)
+			}
+			groups *= ndv
 		}
+		ceiling = min(inputs[0], groups)
 	case plan.Node_UNION, plan.Node_UNION_ALL:
 		ceiling = inputs[0] + inputs[1]
 	case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:

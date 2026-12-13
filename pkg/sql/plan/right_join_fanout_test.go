@@ -17,6 +17,7 @@ package plan
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -193,6 +194,11 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 		{"LEFT join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_LEFT), 10_000, true},
 		{"RIGHT join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_RIGHT), 10_000, true},
 		{"FULL join keeps a product", stats(1000, 100, 100), outerJoinOfProduct(planpb.Node_OUTER), 10_001, true},
+		// The unmatched rows are NULL on the other side of the outer join, which
+		// the statistics of that table do not show. No filter above the join may
+		// hide the 25,000 rows of the product.
+		{"LEFT join below IS NULL", stats(20_000, 16_000, 16_000), filteredOuterJoinOfProduct(false), 25_000, true},
+		{"LEFT join below a projection and IS NULL", stats(20_000, 16_000, 16_000), filteredOuterJoinOfProduct(true), 25_000, true},
 		{"correlated key columns", stats(1000, 100, 100),
 			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
 				second := DeepCopyExpr(on[0])
@@ -415,6 +421,28 @@ func outerJoinOfProduct(joinType planpb.Node_JoinType) func(
 	}
 }
 
+// filteredOuterJoinOfProduct joins the product of two 20,000-row scans with one
+// row and keeps the rows without a match.
+func filteredOuterJoinOfProduct(project bool) func(
+	*QueryBuilder, func() int32, func(*planpb.Node) int32, []*planpb.Expr) int32 {
+	return func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
+		id := outerJoinOfProduct(planpb.Node_LEFT)(b, func() int32 {
+			id := scan()
+			b.qry.Nodes[id].Stats.Outcnt = 20_000
+			return id
+		}, add, on)
+		column := DeepCopyExpr(b.qry.Nodes[id].OnList[0].GetF().Args[1])
+		filter, err := BindFuncExprImplByPlanExpr(b.GetContext(), "isnull", []*planpb.Expr{column})
+		if err != nil {
+			panic(err)
+		}
+		if project {
+			id = add(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{id}})
+		}
+		return add(&planpb.Node{NodeType: planpb.Node_FILTER, Children: []int32{id}, FilterList: []*planpb.Expr{filter}})
+	}
+}
+
 // Through the whole planner, on SF100 statistics: the left input is the
 // many-to-many product of the previous test, the right input joins two filtered
 // part inputs on p_retailprice. The ordinary estimates favour the left input as
@@ -431,20 +459,25 @@ func TestRightJoinBuildSideNeedsKnownRightInputThroughPlanner(t *testing.T) {
 		outer = " left join (select c_custkey, c_name from customer where c_custkey = 7) c on c.c_custkey = p2.p_partkey"
 	)
 	plain, nested := product+fmt.Sprintf(parts, "", ""), product+fmt.Sprintf(parts, ", c.c_name", outer)
+	// Almost every row of the parts product has no customer. Projecting c_name
+	// keeps the filter above the join, instead of turning it into an ANTI join.
+	unmatched := strings.Replace(nested, "p2.p_size = 1", "p2.p_size = 1 and c.c_name is null", 1)
 	for _, tc := range []struct {
 		name string
 		sql  string
-		ndv  float64 // of p_retailprice; each side keeps 1M of 20M parts
+		size float64 // NDV of p_size: each side keeps 20M / size parts
+		ndv  float64 // of p_retailprice
 		want []planpb.Node_JoinType
 	}{
-		{"no NDV", plain, 0, []planpb.Node_JoinType{planpb.Node_RIGHT}},
-		{"known to be larger", plain, 1000, []planpb.Node_JoinType{planpb.Node_RIGHT}},
-		{"known to be smaller", plain, 20e6, []planpb.Node_JoinType{planpb.Node_LEFT}},
-		{"outer join known to be larger", nested, 1000, []planpb.Node_JoinType{planpb.Node_LEFT, planpb.Node_RIGHT}},
-		{"outer join known to be smaller", nested, 20e6, []planpb.Node_JoinType{planpb.Node_LEFT, planpb.Node_LEFT}},
+		{"no NDV", plain, 20, 0, []planpb.Node_JoinType{planpb.Node_RIGHT}},
+		{"known to be larger", plain, 20, 1000, []planpb.Node_JoinType{planpb.Node_RIGHT}},
+		{"known to be smaller", plain, 20, 20e6, []planpb.Node_JoinType{planpb.Node_LEFT}},
+		{"outer join known to be larger", nested, 20, 1000, []planpb.Node_JoinType{planpb.Node_LEFT, planpb.Node_RIGHT}},
+		{"outer join known to be smaller", nested, 20, 20e6, []planpb.Node_JoinType{planpb.Node_LEFT, planpb.Node_LEFT}},
+		{"IS NULL above an outer join", unmatched, 3, 4.4e6, []planpb.Node_JoinType{planpb.Node_LEFT, planpb.Node_RIGHT}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			query := optimizeTPCHWithStats(t, tc.sql, map[string]float64{"p_size": 20, "p_retailprice": tc.ndv})
+			query := optimizeTPCHWithStats(t, tc.sql, map[string]float64{"p_size": tc.size, "p_retailprice": tc.ndv})
 			var joins []planpb.Node_JoinType
 			for _, n := range query.Nodes {
 				if n.NodeType == planpb.Node_JOIN && n.JoinType != planpb.Node_INNER {
@@ -456,43 +489,54 @@ func TestRightJoinBuildSideNeedsKnownRightInputThroughPlanner(t *testing.T) {
 	}
 }
 
-// Groups never outnumber the input rows: that is the size to assume when the
-// group estimate is a guess. A residual filter keeps what its condition keeps,
-// not the 5% of the ordinary estimate.
+// Groups never outnumber the input rows or the combinations of their keys. The
+// ordinary estimate can be below both, so it does not count. A residual filter
+// can keep all of its input, not only the 5% of the ordinary estimate.
 func TestFanoutCeilingRowsOfGroupsAndFilters(t *testing.T) {
 	const rows = 450_000
 	for _, tc := range []struct {
 		name   string
 		ndv    float64
+		input  float64 // rows the scan's own filter keeps
 		having bool
+		key    string // function of the key column, if any
 		want   float64
 	}{
-		{"known groups", 10_000, false, 10_000},
-		{"no NDV for the group key", 0, false, rows},
-		{"HAVING", 10_000, true, rows},
+		{"known groups", 10_000, rows, false, "", 10_000},
+		{"no NDV for the group key", 0, rows, false, "", rows},
+		{"HAVING", 10_000, rows, true, "", 10_000},
+		{"more keys than filtered rows", 10_000, 9000, false, "", 9000},
+		{"expression key", 10_000, rows, false, "abs", rows},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder := graphPlanBuilder(t, planpb.Node_ANTI, rows, tc.ndv)
-			filter := builder.qry.Nodes[3]
-			agg := &planpb.Node{NodeId: 6, NodeType: planpb.Node_AGG, Children: []int32{4},
-				GroupBy: []*planpb.Expr{DeepCopyExpr(builder.qry.Nodes[5].OnList[0].GetF().Args[1])}}
+			filter, scan := builder.qry.Nodes[3], builder.qry.Nodes[4]
+			scan.Stats.Outcnt, scan.Stats.Selectivity = tc.input, tc.input/rows
+			key := DeepCopyExpr(builder.qry.Nodes[5].OnList[0].GetF().Args[1])
+			if tc.key != "" {
+				var err error
+				key, err = BindFuncExprImplByPlanExpr(builder.GetContext(), tc.key, []*planpb.Expr{key})
+				require.NoError(t, err)
+			}
+			agg := &planpb.Node{NodeId: 6, NodeType: planpb.Node_AGG, Children: []int32{4}, GroupBy: []*planpb.Expr{key}}
 			if tc.having {
 				agg.FilterList = filter.FilterList
 			}
 			builder.qry.Nodes = append(builder.qry.Nodes, agg)
 			ReCalcNodeStats(6, builder, false, false, false)
 			require.Equal(t, tc.want, builder.fanoutCeilingRows(6))
+			require.LessOrEqual(t, agg.Stats.Outcnt, tc.want)
 
 			// The ordinary estimate of a difference of equal inputs is 0 rows.
 			builder.qry.Nodes = append(builder.qry.Nodes, &planpb.Node{NodeId: 7, NodeType: planpb.Node_MINUS, Children: []int32{4, 4}})
 			ReCalcNodeStats(7, builder, false, false, false)
 			require.Zero(t, builder.qry.Nodes[7].Stats.Outcnt)
-			require.Equal(t, float64(rows), builder.fanoutCeilingRows(7))
+			require.Equal(t, tc.input, builder.fanoutCeilingRows(7))
 
 			filter.Children[0] = 4
 			ReCalcNodeStats(3, builder, false, false, false)
-			require.InDelta(t, rows*0.05, filter.Stats.Outcnt, 1)
-			require.InDelta(t, rows*0.9, builder.fanoutCeilingRows(3), 1)
+			require.InDelta(t, tc.input*0.05, filter.Stats.Outcnt, 1)
+			require.Equal(t, tc.input, builder.fanoutCeilingRows(3))
 		})
 	}
 }
