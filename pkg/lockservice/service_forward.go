@@ -69,5 +69,8 @@ func (s *service) forwardLock(
 		return pb.Result{}, err
 	}
 	defer releaseResponse(resp)
+	if err := checkExactRowGrant(ctx, opts.ExactRows, &resp.Lock.Result); err != nil {
+		return pb.Result{}, err
+	}
 	return resp.Lock.Result, nil
 }

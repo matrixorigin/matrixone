@@ -135,6 +135,7 @@ func (l *localLockTable) doLock(
 				if c.result.Timestamp.IsEmpty() {
 					c.result.Timestamp = c.lockedTS
 				}
+				c.result.ExactRowsLocked = c.opts.ExactRows
 				c.done(nil)
 				return
 			}

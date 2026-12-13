@@ -184,6 +184,13 @@ func (l *remoteLockTable) lock(
 			return
 		}
 
+		if err = checkExactRowGrant(ctx, opts.ExactRows, &resp.Lock.Result); err != nil {
+			// The owner may have taken a weaker lock. Retain its binding so
+			// rollback still sends an unlock, just as for a lost response.
+			_ = txn.recordRemoteLocks(l.bind, rows, l.logger, false, true)
+			cb(pb.Result{}, err)
+			return
+		}
 		err = txn.recordRemoteLocks(l.bind, rows, l.logger, true, opts.ExactRows)
 		logRemoteLockAdded(l.logger, txn, rows, opts, l.bind)
 		cb(resp.Lock.Result, err)

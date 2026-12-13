@@ -420,7 +420,9 @@ message Result {
   uint32              Waiters         = 9;  
   // NewLockAdd if true means new lock added, false means lock is added before by current 
   // txn
-  bool                NewLockAdd      = 10;                
+  bool                NewLockAdd      = 10;
+  // Set only by the lock owner after completing an ExactRows request.
+  bool                ExactRowsLocked = 11;
 }
 
 message ExtraMutation {
