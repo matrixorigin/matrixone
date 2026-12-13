@@ -16701,6 +16701,14 @@ func bindProjectionExprWithNumericTarget(
 	astExpr tree.Expr,
 	projectIdx int,
 ) (*plan.Expr, error) {
+	if projectIdx < len(ctx.mysqlSpecialProjectionTypes) {
+		target := ctx.mysqlSpecialProjectionTypes[projectIdx]
+		if target.Id != 0 {
+			previousSpecial := projectionBinder.mysqlSpecialTargetType
+			projectionBinder.mysqlSpecialTargetType = &target
+			defer func() { projectionBinder.mysqlSpecialTargetType = previousSpecial }()
+		}
+	}
 	if projectIdx < len(ctx.numericProjectionTypes) {
 		target := ctx.numericProjectionTypes[projectIdx]
 		if target.Id != 0 {

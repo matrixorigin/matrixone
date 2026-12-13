@@ -390,11 +390,17 @@ func (builder *QueryBuilder) appendSequentialSingleTableUpdateAssignments(
 		rhsBindCtx, rhsBinder := builder.newSequentialUpdateProjectionBinder(
 			bindCtx, currentNodeID, currentTag, tableDef, alias, currentProjectList, stageLegacy,
 		)
-		_, columnAssignment := unwrapParenExpr(astExpr).(*tree.UnresolvedName)
+		unwrapped := unwrapParenExpr(astExpr)
+		_, columnAssignment := unwrapped.(*tree.UnresolvedName)
+		if defVal, ok := unwrapped.(*tree.DefaultVal); ok && defVal.Expr != nil {
+			columnAssignment = true
+		}
 		if target := tableDef.Cols[columnIndex].Typ; (useNumericAssignmentContext(target, ignore) ||
 			columnAssignment && isEnumOrSetPlanType(&target)) &&
 			!isPreparedAssignmentParam(builder, astExpr) && !builder.deferSetUpdateNumericContext(target, astExpr) {
 			rhsBinder.numericTargetType = &target
+		} else if columnAssignment && isEnumOrSetPlanType(&target) {
+			rhsBinder.mysqlSpecialTargetType = &target
 		}
 		rhs, err := rhsBinder.BindExpr(astExpr, 0, true)
 		if err != nil {
@@ -585,6 +591,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	updateAutoIncrCols := make([]bool, len(dmlCtx.aliases))
 	colOffsets := make([]int32, len(dmlCtx.aliases))
 	updateNumericTargets := make(map[int32]Type)
+	updateMysqlSpecialTargets := make(map[int32]Type)
 	inlineIrregularIndexes := make([][]*plan.IndexDef, len(dmlCtx.aliases))
 	// MySQL guarantees left-to-right evaluation only for single-table UPDATE.
 	// Keep the existing simultaneous projection path for multi-target and UPDATE
@@ -728,9 +735,16 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 
 			oldPos := oldColName2Idx[alias+"."+colName]
+			unwrappedUpdate := unwrapParenExpr(updateExpr)
+			_, isColumnAssignment := unwrappedUpdate.(*tree.UnresolvedName)
+			if defVal, ok := unwrappedUpdate.(*tree.DefaultVal); ok && defVal.Expr != nil {
+				isColumnAssignment = true
+			}
 			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; (useNumericAssignmentContext(typ, stmt.Ignore) ||
 				columnAssignment && isEnumOrSetPlanType(&typ)) && !deferNumericContext && !isPreparedAssignmentParam(builder, updateExpr) {
 				updateNumericTargets[oldPos] = typ
+			} else if isColumnAssignment && isEnumOrSetPlanType(&typ) {
+				updateMysqlSpecialTargets[oldPos] = typ
 			}
 			newColName2Idx[alias+"."+colName] = oldPos
 			oldColName2Idx[alias+"."+colName] = int32(len(selectList))
@@ -778,6 +792,12 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	bindCtx.numericProjectionTypes = make([]Type, len(selectList))
 	for pos, typ := range updateNumericTargets {
 		bindCtx.numericProjectionTypes[pos] = typ
+	}
+	if len(updateMysqlSpecialTargets) > 0 {
+		bindCtx.mysqlSpecialProjectionTypes = make([]Type, len(selectList))
+		for pos, typ := range updateMysqlSpecialTargets {
+			bindCtx.mysqlSpecialProjectionTypes[pos] = typ
+		}
 	}
 
 	previousScope := builder.updateTargetScope

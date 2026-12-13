@@ -1293,6 +1293,7 @@ type BindContext struct {
 	orderResolution *orderResolutionMetadata
 
 	numericProjectionTypes          []Type
+	mysqlSpecialProjectionTypes     []Type
 	numericTableProjectionTypes     map[string][]Type
 	numericTableProjectionAmbiguous map[string][]bool
 	numericCteByName                map[string]*CTERef

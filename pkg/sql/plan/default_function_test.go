@@ -701,5 +701,49 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.NoError(t, err)
 		_, rebindNonDigestOv := function.DecodeOverloadID(rebindFromNonDigest.GetF().GetFunc().GetObj())
 		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindNonDigestOv))
+
+		// Empty-member SET('', 'a') DEFAULT 1 must preserve its stored bitmap (1, not empty display string 0)
+		// across UPDATE ... SET s = DEFAULT(s) and INSERT ... ON DUPLICATE KEY UPDATE s = DEFAULT(s).
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE set_empty_member_t (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1)")
+		updSetDefaultFunc, err := buildSingleStmt(mock, t, "UPDATE set_empty_member_t SET s = DEFAULT(s)")
+		require.NoError(t, err)
+		updNodes := resolveQueryPlan(updSetDefaultFunc).GetQuery().GetNodes()
+		var hasSetBitmapOne func(*planpb.Expr) bool
+		hasSetBitmapOne = func(e *planpb.Expr) bool {
+			if e == nil {
+				return false
+			}
+			if lit := e.GetLit(); lit != nil && lit.GetU64Val() == 1 && isSetPlanType(&e.Typ) {
+				return true
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.GetFunc().GetObjName() == "cast_index_to_set_value" {
+					return false
+				}
+				if fn.GetFunc().GetObjName() == "cast_set_index_value_to_index" &&
+					len(fn.Args) == 2 && fn.Args[1].GetLit() != nil && fn.Args[1].GetLit().GetI64Val() == 1 {
+					return true
+				}
+				for _, arg := range fn.Args {
+					if hasSetBitmapOne(arg) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		var foundBitmap bool
+		for _, n := range updNodes {
+			for _, expr := range n.GetProjectList() {
+				if hasSetBitmapOne(expr) {
+					foundBitmap = true
+				}
+			}
+		}
+		require.True(t, foundBitmap, "UPDATE SET s = DEFAULT(s) must preserve SET bitmap 1")
+
+		odkuSetDefaultFunc, err := buildSingleStmt(mock, t, "INSERT INTO set_empty_member_t VALUES (1, 'a') ON DUPLICATE KEY UPDATE s = DEFAULT(s)")
+		require.NoError(t, err)
+		require.NotNil(t, odkuSetDefaultFunc)
 	})
 }

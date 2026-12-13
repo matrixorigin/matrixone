@@ -199,3 +199,14 @@ SELECT id, g FROM t_def_like_escape ORDER BY id;
 2  ¦  0  𝄀
 3  ¦  0
 DROP TABLE t_def_like_escape;
+CREATE TABLE t_def_set_empty_member (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1);
+INSERT INTO t_def_set_empty_member VALUES (1, 'a'), (2, 'a'), (3, 'a');
+UPDATE t_def_set_empty_member SET s = DEFAULT WHERE id = 1;
+UPDATE t_def_set_empty_member SET s = DEFAULT(s) WHERE id = 2;
+INSERT INTO t_def_set_empty_member VALUES (3, 'a') ON DUPLICATE KEY UPDATE s = DEFAULT(s);
+SELECT id, s, s + 0 FROM t_def_set_empty_member ORDER BY id;
+➤ id[4,32,0]  ¦  s[1,2,0]  ¦  s + 0[-5,21,0]  𝄀
+1  ¦    ¦  1  𝄀
+2  ¦    ¦  1  𝄀
+3  ¦    ¦  1
+DROP TABLE t_def_set_empty_member;
