@@ -24,6 +24,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -56,6 +57,7 @@ type SourceFactory func(*process.Process, *mpool.MPool, *mpool.AllocationAccount
 type SourceCompiler func(*plan.Node) (SourceFactory, error)
 
 type nodeTemplate struct {
+	direct           []*plan.Expr // direct input columns, optionally preceded by a slot comparison
 	countFoundRows   bool
 	valuesWarningRow uint64
 	readerIDs        []int
@@ -339,6 +341,9 @@ func (n *nodeTemplate) compileExpressions(ctx context.Context, roots []*plan.Exp
 	n.expressions, err = colexec.CompileDependentSingleInputExpressions(ctx, roots)
 	if err != nil {
 		return err
+	}
+	if canCopyInput(roots, len(n.node.FilterList)) {
+		n.direct = roots
 	}
 	for _, e := range n.node.ProjectList {
 		typ, err := types.TypeFromPlan(e.Typ)
@@ -1449,6 +1454,16 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 			}
 			continue
 		}
+		// A reducer may stop after one row. Never advance past its demand
+		// or bypass the offset, limit and found-rows state below.
+		if c.template.direct != nil && r.template.owner != 0 && !r.existenceOnly &&
+			c.template.bounds == nil && !c.template.countFoundRows && c.row == 0 &&
+			c.input.RowCount() <= t.maxRows && !c.input.HasSelection() {
+			if err := c.copyInput(); err != nil {
+				return vm.ContinuationStep{}, err
+			}
+			continue
+		}
 		if c.frame == nil {
 			var err error
 			c.frame, err = c.template.expressions.NewFrame(r.proc, []colexec.DependentInput{{Batch: c.input, Row: c.row}}, r.execution, r.execution.allocation)
@@ -1498,15 +1513,8 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 			c.expr++
 			continue
 		}
-		if c.output == nil {
-			size := uint64(unsafe.Sizeof(batch.Batch{})) + uint64(noutputs)*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil)))
-			if err := r.reserve(size); err != nil {
-				return vm.ContinuationStep{}, err
-			}
-			c.output = batch.NewWithSize(noutputs)
-			for i, typ := range c.template.output[:noutputs] {
-				c.output.Vecs[i] = vector.NewVec(typ, r.execution.allocation)
-			}
+		if err := c.initOutput(noutputs); err != nil {
+			return vm.ContinuationStep{}, err
 		}
 		for i, vec := range c.output.Vecs {
 			value, err := c.frame.Value(nfilters + i)
@@ -1565,5 +1573,112 @@ func (t *pullTask) Close(err error) error {
 	t.cursor.busy = false
 	t.cursor.region.budget.ReleaseAllocationCapacity(t.charged)
 	t.charged = 0
+	return nil
+}
+
+func (c *cursor) initOutput(noutputs int) error {
+	r := c.region
+	if c.output == nil {
+		size := uint64(unsafe.Sizeof(batch.Batch{})) + uint64(noutputs)*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil)))
+		if err := r.reserve(size); err != nil {
+			return err
+		}
+		c.output = batch.NewWithSize(noutputs)
+		for i, typ := range c.template.output[:noutputs] {
+			c.output.Vecs[i] = vector.NewVec(typ, r.execution.allocation)
+		}
+	}
+	return nil
+}
+
+// Only direct projections and a single total comparison can bypass row
+// frames. Any expression that can throw, suspend or share a memo stays on
+// the demand-driven path.
+func canCopyInput(roots []*plan.Expr, filters int) bool {
+	if filters > 1 || len(roots) <= filters {
+		return false
+	}
+	for _, expr := range roots[filters:] {
+		if expr.GetCol() == nil || expr.AuxId < 0 {
+			return false
+		}
+	}
+	if filters == 0 {
+		return true
+	}
+	fn := roots[0].GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) != 2 {
+		return false
+	}
+	a, b := fn.Args[0], fn.Args[1]
+	if a.GetSlot() != nil {
+		a, b = b, a
+	}
+	if a.GetCol() == nil || a.GetCol().RelPos != 0 || b.GetSlot() == nil ||
+		a.AuxId < 0 || b.AuxId < 0 || roots[0].AuxId < 0 || a.Typ.Id != b.Typ.Id || !types.T(a.Typ.Id).IsInteger() {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	switch id {
+	case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL, function.LESS_THAN, function.LESS_EQUAL:
+		return true
+	}
+	return false
+}
+
+func (c *cursor) copyInput() error {
+	r := c.region
+	mp := r.execution.allocation
+	roots := c.template.direct
+	rows := c.input.RowCount()
+	var mask bitmap.Bitmap
+	filtered := len(c.template.node.FilterList) > 0
+	if filtered {
+		for _, arg := range roots[0].GetF().Args {
+			if col := arg.GetCol(); col != nil && (col.ColPos < 0 || int(col.ColPos) >= len(c.input.Vecs)) {
+				return moerr.NewInternalErrorNoCtx("dependent input row or column")
+			}
+		}
+		exec, err := colexec.NewExpressionExecutorWithAllocation(r.proc, roots[0], mp)
+		if err != nil {
+			return err
+		}
+		defer exec.Free()
+		v, err := exec.Eval(r.proc, []*batch.Batch{c.input}, nil)
+		if err != nil {
+			return err
+		}
+		defer mask.Free()
+		if err = colexec.InitBoolSelection(&mask, v, rows, mp); err != nil {
+			return err
+		}
+		rows = mask.Count()
+		roots = roots[1:]
+	}
+	c.row = c.input.RowCount()
+	if rows == 0 {
+		return nil
+	}
+	if err := c.initOutput(len(roots)); err != nil {
+		return err
+	}
+	for i, e := range roots {
+		pos := e.GetCol().ColPos
+		if pos < 0 || int(pos) >= len(c.input.Vecs) {
+			return moerr.NewInternalErrorNoCtx("dependent input row or column")
+		}
+		src := c.input.Vecs[pos]
+		var err error
+		if filtered {
+			err = c.output.Vecs[i].UnionByMask(src, &mask, mp)
+		} else {
+			err = c.output.Vecs[i].UnionBatch(src, 0, rows, nil, mp)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	c.output.SetRowCount(rows)
+	c.emitted += uint64(rows)
 	return nil
 }

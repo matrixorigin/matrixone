@@ -3067,10 +3067,18 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		for _, expr := range node.WinSpecList {
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
-		_, partitionTopN := builder.partitionTopNWindowNodes[nodeID]
-		if partitionTopN {
+		_, remapPartitionKeys := builder.partitionTopNWindowNodes[nodeID]
+		// A partition key references the input of PARTITION. Its projection
+		// may drop or reorder columns before WINDOW refreshes its own types.
+		// Keep the two owners' bindings independent through remapping.
+		separatePartition := builder.qry.Correlation != nil && builder.qry.Nodes[node.Children[0]].NodeType == plan.Node_PARTITION
+		remapPartitionKeys = remapPartitionKeys || separatePartition
+		if remapPartitionKeys {
 			for _, expr := range node.WinSpecList {
-				for _, partitionExpr := range expr.GetW().PartitionBy {
+				for i, partitionExpr := range expr.GetW().PartitionBy {
+					if separatePartition {
+						expr.GetW().PartitionBy[i] = DeepCopyExpr(partitionExpr)
+					}
 					increaseRefCnt(partitionExpr, 1, colRefCnt)
 				}
 			}
@@ -3081,7 +3089,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if err != nil {
 			return nil, err
 		}
-		if partitionTopN {
+		if remapPartitionKeys {
 			for _, expr := range node.WinSpecList {
 				for _, partitionExpr := range expr.GetW().PartitionBy {
 					increaseRefCnt(partitionExpr, -1, colRefCnt)
@@ -3140,7 +3148,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			if err != nil {
 				return nil, err
 			}
-			if _, ok := builder.partitionTopNWindowNodes[nodeID]; ok {
+			if remapPartitionKeys {
 				for _, partitionExpr := range expr.GetW().PartitionBy {
 					if err = builder.remapColRefForExpr(partitionExpr, childRemapping.globalToLocal, &remapInfo); err != nil {
 						return nil, err
@@ -5538,12 +5546,14 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	ctx.groupTag = builder.genNewBindTag()
 	ctx.aggregateTag = builder.genNewBindTag()
 	ctx.projectTag = builder.genNewBindTag()
-	for i, v := range ctx.headings {
-		ctx.aliasMap[v] = &aliasItem{
+	for i, heading := range ctx.headings {
+		// Match the parser's ORDER BY identifier key while preserving the output heading.
+		key := tree.NewCStr(heading, 1).Compare()
+		ctx.aliasMap[key] = &aliasItem{
 			idx: int32(i),
 		}
-		ctx.aliasFrequency[v]++
-		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = v
+		ctx.aliasFrequency[key]++
+		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = heading
 	}
 	setOutputProjectList := builder.qry.Nodes[lastNodeID].ProjectList
 	for i, expr := range setOutputProjectList {

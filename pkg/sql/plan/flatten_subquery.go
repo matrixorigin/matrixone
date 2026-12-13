@@ -664,7 +664,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if mergeClause {
 			statementOwner = ctx.queryBlockOwner
 		}
+		var domain *localCTEDomain
+		if !mergeClause && !rootZeroDependent {
+			domain = builder.rankingDomain(nodeID, subquery, ctx)
+		}
 		bound, err := builder.bindDependentSubquery(subquery, statementOwner)
+		if err == nil && domain != nil {
+			return domain.rankDistinct(bound)
+		}
 		if err == nil && rootZeroDependent {
 			if bound.GetDependent() == nil {
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "missing root-zero dependent program")
@@ -4618,29 +4625,13 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		}
 
 	case plan.Node_WINDOW:
-		// A mixed equality cannot define an inner partition for an outer
-		// correlation value. Skipping key extraction would still move its
-		// predicate above a global window, so reject before that pull-up.
-		for _, pred := range preds {
-			if err := plan.VisitExprTree(pred, func(expr *plan.Expr) error {
-				f := expr.GetF()
-				if f != nil && f.Func != nil && (f.Func.ObjName == "=" || f.Func.ObjName == "<=>") &&
-					isJSONNumericComparisonArgs(f.Args) && exprHasColRef(expr) {
-					return moerr.NewNYI(builder.GetContext(), "correlated window with mixed JSON/numeric predicates")
-				}
-				return nil
-			}); err != nil {
-				return 0, nil, err
-			}
-		}
 		// A window is evaluated independently for every correlated input
 		// row. The partition operator, as well as the window specification,
 		// must receive the identity key so the physical input is grouped.
 		for _, pred := range preds {
 			innerKey, ok := correlatedWindowIdentityKey(pred)
 			if !ok {
-				// Other correlated predicates retain the existing pull-up path.
-				continue
+				return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated filter cannot cross window")
 			}
 			for _, spec := range node.WinSpecList {
 				if w := spec.GetW(); w != nil {

@@ -358,10 +358,12 @@ type tableDumpV1BindingRecovery struct {
 }
 
 type tableDumpDefaultSession struct {
-	timeZone, locale, folded       bool
-	observed, incompleteTemporal   bool
-	unfolded                       *planpb.Expr
-	budget                         *tableDumpBindingBudget
+	timeZone, locale, folded     bool
+	observed, incompleteTemporal bool
+	unfolded                     *planpb.Expr
+	budget                       *tableDumpBindingBudget
+	// The initial bind discovers candidate modes and session dependencies.
+	// Rebinding a known candidate only needs the resulting expression.
 	captureUnfolded                bool
 	floatFormatting                bool
 	opaqueJSONFolding              bool
@@ -738,6 +740,9 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 			columns = nil
 		}
 		bound, err := buildDefaultExprWithColumnsObserved(bindCtx, col, item.col.Typ, floatStringProofProcess(bindCtx, proc), columns, purpose, func(source, assigned *planpb.Expr) {
+			if !session.captureUnfolded {
+				return
+			}
 			// Observe before assignment/folding can fail in the reading zone.
 			// Inspect the resolved source, not the assignment cast's target type:
 			// a plain NULL/zero TIMESTAMP needs no timezone reconstruction.
@@ -760,11 +765,11 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		if err != nil {
 			return nil, err
 		}
-		if (session.timeZone || session.locale) && !sameTableDumpBoundExpression(unfolded, bound.Expr) {
-			session.folded = true
-		}
 		if session.captureUnfolded {
 			session.unfolded = unfolded
+			if (session.timeZone || session.locale) && !sameTableDumpBoundExpression(unfolded, bound.Expr) {
+				session.folded = true
+			}
 		}
 		return bound.Expr, nil
 	case "on_update":
@@ -851,6 +856,13 @@ func tableDumpBoundExpressionNeedsNormalization(expr *planpb.Expr) bool {
 func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
 	if a == nil || b == nil {
 		return a == b
+	}
+	// Session candidates often differ only in a folded string. Neither
+	// lineage nor TIME width normalization can change its value.
+	if x, ok := a.GetLit().GetValue().(*planpb.Literal_Sval); ok && x != nil {
+		if y, ok := b.GetLit().GetValue().(*planpb.Literal_Sval); ok && y != nil && x.Sval != y.Sval {
+			return false
+		}
 	}
 	// Preserve the allocation-free protobuf path for canonical trees.
 	if !tableDumpBoundExpressionNeedsNormalization(a) && !tableDumpBoundExpressionNeedsNormalization(b) {

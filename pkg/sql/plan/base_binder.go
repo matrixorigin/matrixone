@@ -6549,6 +6549,20 @@ func (b *baseBinder) expandSQLUdfArguments(sql string, args []*plan.Expr, sqlMod
 					repeatedErr = moerr.NewNYI(b.GetContext(), "SQL UDF with a repeated correlated scalar LIMIT 0 argument")
 				}
 			}
+			// Copies of a repeated argument refer to the same subquery plan.
+			// Flatten each child only once before its bindings are remapped.
+			if repeatedErr == nil && b.builder != nil && hasSubquery(args[ordinal-1]) {
+				repeatedErr = plan.VisitExprTree(args[ordinal-1], func(e *plan.Expr) error {
+					if e.GetSub() == nil || e.AuxId < 0 {
+						return nil
+					}
+					id, err := b.allocateVolatileExprMemoID()
+					if err == nil {
+						e.AuxId = id
+					}
+					return err
+				})
+			}
 			return "`" + name + "`"
 		}
 
