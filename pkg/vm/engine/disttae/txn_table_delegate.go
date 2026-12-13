@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
@@ -1412,6 +1413,13 @@ func (tbl *txnTableDelegate) forwardRead(
 		// otherwise, we need send to all shards
 	}
 
+	// The caller waits for the shard's CN. A local replica reads under its own
+	// tracker, so its storage waits are not counted twice.
+	wait := fileservice.ReadWaitTrackerFromContext(ctx)
+	if wait != nil {
+		ctx, _ = fileservice.WithReadWaitTracking(ctx)
+	}
+	start := wait.Start()
 	err = tbl.shard.service.Read(
 		ctx,
 		request,
@@ -1419,6 +1427,7 @@ func (tbl *txnTableDelegate) forwardRead(
 			ReadAt(tbl.origin.getTxn().op.SnapshotTS()).
 			Shard(shardID),
 	)
+	wait.Stop(start)
 	if err != nil {
 		return err
 	}

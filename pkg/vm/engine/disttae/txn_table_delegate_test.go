@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -27,7 +28,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/shard"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -295,4 +298,39 @@ func TestRemoteStatsSampleVisibility(t *testing.T) {
 	require.Empty(t, got.ByteRangeMap, "delete-only workspace is invisible to the remote readonly owner")
 	require.Equal(t, 5.0, got.TableCnt)
 	require.NotEmpty(t, observation.ByteRangeMap)
+}
+
+// A reader of a remote shard waits for the whole request. Reads of a local
+// replica are part of that time and must not be added to it.
+func TestForwardReadTracksShardWait(t *testing.T) {
+	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	origin := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+	op := txn.op.(*mock_frontend.MockTxnOperator)
+	op.EXPECT().Snapshot().Return(txnpb.CNTxnSnapshot{}, nil).AnyTimes()
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+	origin.remoteWorkspace = true
+	txn.proc.Base.TxnOperator = op
+	origin.proc.Store(txn.proc)
+	tbl := &txnTableDelegate{origin: origin}
+	failure := errors.New("shard unavailable")
+
+	synctest.Test(t, func(t *testing.T) {
+		for _, want := range []error{nil, failure} {
+			tbl.shard.service = pkReadTestTransport{read: func(ctx context.Context, _ shardservice.ReadRequest) error {
+				wait := fileservice.ReadWaitTrackerFromContext(ctx)
+				start := wait.Start()
+				time.Sleep(time.Second)
+				wait.Stop(start)
+				time.Sleep(2 * time.Second)
+				return want
+			}}
+			read := func(ctx context.Context) error {
+				return tbl.forwardRead(ctx, shardservice.ReadNext, func(*shard.ReadParam) {}, func([]byte) {})
+			}
+			ctx, tracker := fileservice.WithReadWaitTracking(context.Background())
+			require.ErrorIs(t, read(ctx), want)
+			require.Equal(t, 3*time.Second, tracker.Elapsed())
+			require.ErrorIs(t, read(context.Background()), want) // not tracked
+		}
+	})
 }
