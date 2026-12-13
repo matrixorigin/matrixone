@@ -38,7 +38,7 @@ XXHASH_DIR=xxHash-0.8.3
 XXHASH_TAR=$(XXHASH_DIR).tar.gz
 XXHASH_TMP=_xxhash_build
 PBITMAP_DIR=_pbitmap_build
-PBITMAP_TAR=pbitmap-1.0.tar.gz
+PBITMAP_TAR=pbitmap-1.0.1.tar.gz
 JEMALLOC_DIR=_jemalloc_build
 JEMALLOC_TAR=jemalloc-5.3.1.tar.bz2
 JEMALLOC_SHA256=3826bc80232f22ed5c4662f3034f799ca316e819103bdc7bb99018a421706f92
@@ -164,7 +164,7 @@ endif
 	rm -rf $(STRINGZILLA_DIR)
 	rm -rf $(USEARCH_DIR)
 
-# pbitmap (github.com/cpegeric/pbitmap, release v1.0) is the paged bitmap of
+# pbitmap (github.com/cpegeric/pbitmap, release v1.0.1) is the paged bitmap of
 # the exact integer membership, built by its own Makefile: -fPIC (the XCall SDK and
 # libmocuvs link it into shared libraries), -march=haswell on x86_64 and
 # -march=armv8-a on arm64.
