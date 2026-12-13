@@ -24,10 +24,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/pierrec/lz4/v4"
 	"github.com/stretchr/testify/require"
@@ -949,6 +951,50 @@ func TestS3FSSharedDecodeDuringPrefetch(t *testing.T) {
 	require.EqualValues(t, 2, counters.FileService.Cache.Disk.Hit.Load(), "one disk read per range")
 	require.EqualValues(t, 2, calls.Load())
 	requireDecodeDrained(t, fs.decodedReads)
+}
+
+func TestS3FSSharedDecodeLateFollowerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		fs, counters := newSharedDecodeDiskFillFS(t, CacheCallbacks{}, false)
+		var routed bool
+		fs.remoteCache = NewRemoteCache(&remoteCacheTestQueryClient{}, func() client.KeyRouter[fscache.CacheKey] {
+			return remoteCacheTestRouter(func(fscache.CacheKey) string {
+				routed = true
+				return "remote"
+			})
+		})
+
+		// Keep the bytes readable through the download, but not the warm index.
+		publishing, resume := make(chan struct{}), make(chan struct{})
+		defer close(resume)
+		fs.diskCache.hooks.beforeFilePublication = func() { close(publishing); <-resume }
+		require.NoError(t, fs.PrefetchFile(ctx, "columns"))
+		<-publishing
+		before := counters.FileService.S3.Get.Load()
+		v := selectedDecodeVector(0)
+		v.Entries = v.Entries[:1]
+		defer v.ReleaseReadResultOnError()
+		leader, err := fs.decodedReads.acquireFill(decodedReadKey{
+			path: v.FilePath, size: 3, decoded: 3, policy: v.Policy, codec: v.Entries[0].DecodeSharing,
+		}, true)
+		require.NoError(t, err)
+		defer leader.finish()
+		follower, cancel := context.WithTimeout(ctx, sharedDecodeFillWait/2)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- fs.Read(follower, &v) }()
+		synctest.Wait()
+		fs.decodedReads.mu.Lock()
+		participants := leader.generation.participants
+		fs.decodedReads.mu.Unlock()
+		err = <-done
+		require.EqualValues(t, 2, participants)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualValues(t, 1, leader.generation.participants)
+		require.False(t, routed)
+		require.Equal(t, before, counters.FileService.S3.Get.Load())
+	})
 }
 
 func TestS3FSSharedDecodeDiskFillFailureIsolation(t *testing.T) {

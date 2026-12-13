@@ -434,11 +434,12 @@ func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error
 	return readCacheWith(ctx, cache, vector, cache.Read)
 }
 
-func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, read func(context.Context, *IOVector) error) error {
+func readCacheWith(caller context.Context, cache IOVectorCache, vector *IOVector, read func(context.Context, *IOVector) error) error {
 	if vector.allDone() {
 		return nil
 	}
 
+	ctx := caller
 	if slowCacheReadThreshold > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeoutCause(ctx, slowCacheReadThreshold, moerr.CauseReadCache)
@@ -449,6 +450,10 @@ func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, r
 	if err != nil {
 
 		if errors.Is(err, context.DeadlineExceeded) {
+			// Only a cache-local timeout permits fallback to another source.
+			if callerErr := caller.Err(); callerErr != nil {
+				return callerErr
+			}
 			LogEvent(ctx, str_read_cache_exceed_deadline)
 			err = moerr.AttachCause(ctx, err)
 			logutil.Warn("cache read exceed deadline",
@@ -457,7 +462,6 @@ func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, r
 				zap.Any("path", vector.FilePath),
 				zap.Any("entries", vector.Entries),
 			)
-			// safe to ignore
 			return nil
 		}
 

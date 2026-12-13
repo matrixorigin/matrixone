@@ -1345,9 +1345,9 @@ read_disk_cache:
 				metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 			})
 		}
-		fill.finish()
-
 	}
+	// Neither disk tier can publish this read before fallback.
+	fill.finish()
 
 	if s.remoteCache != nil {
 		t0 := time.Now()
