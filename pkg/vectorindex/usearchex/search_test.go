@@ -20,6 +20,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -64,24 +65,6 @@ func buildMembership(t *testing.T, mp *mpool.MPool, keys []int64) docfilter.Memb
 		require.NoError(t, vector.AppendFixed(v, k, false, mp))
 	}
 	f, err := docfilter.NewForC(v, nil)
-	require.NoError(t, err)
-	return f
-}
-
-// buildBloomMembership builds a CBloomFilter-backed MembershipFilter (the
-// approximate, non-integer-PK path).
-func buildBloomMembership(t *testing.T, mp *mpool.MPool, keys []uint64) docfilter.MembershipFilter {
-	v := vector.NewVec(types.T_varchar.ToType(), mp)
-	defer v.Free(mp)
-	for _, k := range keys {
-		b := make([]byte, 8)
-		binary.LittleEndian.PutUint64(b, k)
-		require.NoError(t, vector.AppendBytes(v, b, false, mp))
-	}
-	payload, err := docfilter.Build(v)
-	require.NoError(t, err)
-	require.Equal(t, docfilter.TagBloom, payload[0])
-	f, err := docfilter.New(payload)
 	require.NoError(t, err)
 	return f
 }
@@ -145,35 +128,46 @@ func TestFilteredSearchMembership(t *testing.T) {
 	f4.Free()
 }
 
-// A C bloom filter (approximate, for non-integer keys) is a C membership: the search
-// keeps the keys it admits.
 func TestFilteredSearchMembershipBloom(t *testing.T) {
-	mp := mpool.MustNewZero()
 	index := createTestIndex(t, defaultTestDimensions, usearch.F32)
-	defer func() {
-		if err := index.Destroy(); err != nil {
-			t.Errorf("Failed to destroy index: %v", err)
-		}
-	}()
+	defer func() { require.NoError(t, index.Destroy()) }()
 	require.NoError(t, index.Reserve(1))
 	vec := generateTestVector(defaultTestDimensions)
-	vec[0] = 42.0
-	vec[1] = 24.0
-	foundkey := uint64(100)
-	require.NoError(t, index.Add(foundkey, vec))
+	const key uint64 = 100
+	require.NoError(t, index.Add(key, vec))
 
-	f := buildBloomMembership(t, mp, []uint64{foundkey})
-	require.False(t, f.Exact())
-	keys, _, err := FilteredSearchUnsafeWithMembership(index, unsafe.Pointer(&vec[0]), 10, f, false)
-	require.NoError(t, err)
-	require.Contains(t, keys, foundkey)
-	f.Free()
+	// With 32 bits and three hashes, seed 74 makes key 100 a false
+	// positive for 999. The native search must honor the Bloom decision.
+	for _, tc := range []struct {
+		name         string
+		member, seed uint64
+		admit        bool
+	}{
+		{"member", key, 1, true},
+		{"miss", 999, 1, false},
+		{"false positive", 999, 74, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bf := bloomfilter.NewCBloomFilterWithSeed(32, 3, tc.seed)
+			defer bf.Free()
+			bf.Add(binary.LittleEndian.AppendUint64(nil, tc.member))
+			payload, err := bf.MarshalWithPrefix(docfilter.TagBloom)
+			require.NoError(t, err)
+			f, err := docfilter.New(payload)
+			require.NoError(t, err)
+			defer f.Free()
+			require.False(t, f.Exact())
+			require.Equal(t, tc.admit, f.Test(binary.LittleEndian.AppendUint64(nil, key)))
 
-	f2 := buildBloomMembership(t, mp, []uint64{999})
-	keys2, _, err := FilteredSearchUnsafeWithMembership(index, unsafe.Pointer(&vec[0]), 10, f2, false)
-	require.NoError(t, err)
-	require.NotContains(t, keys2, foundkey)
-	f2.Free()
+			keys, _, err := FilteredSearchUnsafeWithMembership(index, unsafe.Pointer(&vec[0]), 10, f, false)
+			require.NoError(t, err)
+			if tc.admit {
+				require.Equal(t, []uint64{key}, keys)
+			} else {
+				require.Empty(t, keys)
+			}
+		})
+	}
 }
 
 // A Go-owned sorted64 is not a C membership: an error, never searched without it.
