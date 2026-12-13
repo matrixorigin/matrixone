@@ -501,9 +501,13 @@ ivfflat, `host_ids` on cagra and ivfpq). A short `post` page is filled by `itera
 ### Row fetch
 
 Both shapes read the result rows from the base table by key: the candidate keys reach the
-row-fetch scan as a runtime filter, so the scan reads only the candidate rows. A secondary
-index on a filtered column replaces that scan only when it covers the query (an index-only
-scan); a join through the index is not planned on it, on every index (2026-12-13).
+row-fetch scan as a runtime filter, whatever their count, so the scan reads only the candidate
+rows. A secondary index on a filtered column replaces that scan only when it covers the query
+(an index-only scan); a join through the index is not planned on it, on every index, and
+`FORCE INDEX` / `USE INDEX` hints do not apply to it (they apply to the query's other scans
+of the table, the membership producer among them). When the planner puts the row fetch on the
+build side of the join (the filtered rows are estimated fewer than the candidates), it reads
+the filtered rows without the candidate filter (2026-12-13).
 
 ### End-to-end flow (iterative on cagra)
 
