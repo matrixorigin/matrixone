@@ -622,8 +622,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	// admission only supplements otherwise legacy, one-level relations.
 	dependent := builder.subqueryNeedsDependent(subquery.NodeId)
 	if dependent {
-		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected) &&
-			!builder.batchCorrelatedRanking(nodeID, subquery, ctx)
+		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
 	} else {
 		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
 			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
@@ -665,7 +664,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if mergeClause {
 			statementOwner = ctx.queryBlockOwner
 		}
+		var domain *localCTEDomain
+		if !mergeClause && !rootZeroDependent {
+			domain = builder.rankingDomain(nodeID, subquery, ctx)
+		}
 		bound, err := builder.bindDependentSubquery(subquery, statementOwner)
+		if err == nil && domain != nil {
+			return domain.rankDistinct(bound)
+		}
 		if err == nil && rootZeroDependent {
 			if bound.GetDependent() == nil {
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "missing root-zero dependent program")
