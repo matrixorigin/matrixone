@@ -1573,6 +1573,24 @@ func (builder *QueryBuilder) remapSetOperation(node *plan.Node, step int32, colR
 	return nil
 }
 
+// Demand analysis and column remapping must agree on which window inputs
+// execute. An unused removable window also drops its dedicated partition.
+func (builder *QueryBuilder) prunedWindowInput(node *plan.Node, used bool) (int32, bool) {
+	if used {
+		return 0, false
+	}
+	for _, expr := range node.WinSpecList {
+		if !exprCanRemoveProject(expr) {
+			return 0, false
+		}
+	}
+	id := node.Children[0]
+	if child := builder.qry.Nodes[id]; child.NodeType == plan.Node_PARTITION && len(child.Children) == 1 {
+		id = child.Children[0]
+	}
+	return id, true
+}
+
 func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt map[[2]int32]int, colRefBool map[[2]int32]bool, sinkColRef map[[2]int32]int) (*ColRefRemapping, error) {
 	return builder.remapAllColRefsForConsumer(
 		nodeID, step, colRefCnt, colRefBool, sinkColRef, false)
@@ -2358,10 +2376,17 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			aliasDemand[alias.ref] = colRefCnt[alias.ref] > 0
 		}
 
+		// Ordinary consumers retain effectful aggregates. EXISTS discards
+		// result-only slots, but a reference introduced by pull-up still wins.
+		needsAgg := func(i int) bool {
+			ref := [2]int32{aggregateTag, int32(i)}
+			return colRefCnt[ref] > 0 ||
+				(!builder.discardedExistenceAggs[ref] && !exprCanRemoveProject(node.AggList[i]))
+		}
 		neededAggCount := int32(0)
 		firstNeededAgg := int32(-1)
-		for i, expr := range node.AggList {
-			if colRefCnt[[2]int32{aggregateTag, int32(i)}] > 0 || !exprCanRemoveProject(expr) {
+		for i := range node.AggList {
+			if needsAgg(i) {
 				neededAggCount++
 				if firstNeededAgg < 0 {
 					firstNeededAgg = int32(i)
@@ -2390,9 +2415,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			newPos := int32(0)
 			for i := range node.AggList {
-				globalRef := [2]int32{aggregateTag, int32(i)}
-				if colRefCnt[globalRef] == 0 && exprCanRemoveProject(node.AggList[i]) &&
-					!(keepCarrier && int32(i) == firstNeededAgg) {
+				if !needsAgg(i) && !(keepCarrier && int32(i) == firstNeededAgg) {
 					continue
 				}
 				aggPos[i] = newPos
@@ -2994,23 +3017,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		windowTag := node.BindingTags[0]
 		windowRef := [2]int32{windowTag, node.GetWindowIdx()}
-		canPruneWindow := colRefCnt[windowRef] == 0
-		for _, expr := range node.WinSpecList {
-			if !exprCanRemoveProject(expr) {
-				canPruneWindow = false
-				break
-			}
-		}
-		if canPruneWindow {
-			// The window result is neither projected nor consumed by a post-window
-			// filter. Bypass both the window and its dedicated PARTITION node so
-			// partition/order-only columns do not reach the scan.
-			childID := node.Children[0]
-			child := builder.qry.Nodes[childID]
-			if child.NodeType == plan.Node_PARTITION && len(child.Children) == 1 {
-				childID = child.Children[0]
-				node.Children[0] = childID
-			}
+		if childID, ok := builder.prunedWindowInput(node, colRefCnt[windowRef] != 0); ok {
+			node.Children[0] = childID
 			childRemapping, err := builder.remapAllColRefs(childID, step, colRefCnt, colRefBool, sinkColRef)
 			if err != nil {
 				return nil, err
