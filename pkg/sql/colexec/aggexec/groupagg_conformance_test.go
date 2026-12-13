@@ -799,3 +799,17 @@ func flushConformance(t *testing.T, exec AggFuncExec) []string {
 	exec.Free()
 	return rows
 }
+
+// An Object state takes DISTINCT only when DISTINCT does not change it.
+func TestObjectStateRejectsDistinct(t *testing.T) {
+	def, err := bitmapDef("objects", []types.Type{types.T_uint64.ToType()},
+		bitmapConstructStep, nil, nil)
+	require.NoError(t, err)
+	_, err = newGroupAggExec(mpool.MustNewZero(), AggIdOfBitmapConstruct, def, true)
+	require.ErrorContains(t, err, "objects in distinct mode")
+	def.Props.DistinctInsensitive = true
+	exec, err := newGroupAggExec(mpool.MustNewZero(), AggIdOfBitmapConstruct, def, true)
+	require.NoError(t, err)
+	require.False(t, exec.IsDistinct())
+	exec.Free()
+}

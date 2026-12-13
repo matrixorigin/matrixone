@@ -174,6 +174,10 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		}
 		stateTypes = append(stateTypes, col.Type)
 	}
+	if object != nil && distinct {
+		// Under DISTINCT the executor keeps arguments, not objects.
+		return nil, moerr.NewNotSupportedNoCtxf("%s in distinct mode", def.Name)
+	}
 	exec := &groupAggExec{def: def, object: object}
 	exec.mp = mp
 	exec.aggInfo = aggInfo{
