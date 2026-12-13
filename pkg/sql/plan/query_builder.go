@@ -92,6 +92,12 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if legacy, explicit := function.PersistedRadixBinding(ctx.GetContext()); explicit {
+		bound = function.WithPersistedRadixBinding(bound, legacy)
+	}
+	if archive, ok := ctx.GetContext().Value(tableDumpRadixReplayKey{}).(bool); ok {
+		bound = context.WithValue(bound, tableDumpRadixReplayKey{}, archive)
+	}
 	if ordinals, archiveReplay := TableDumpSchemaReplay(ctx.GetContext()); archiveReplay {
 		bound = WithTableDumpSchemaReplay(bound, ordinals)
 	} else if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
@@ -2338,12 +2344,13 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		node.ProjectList = nil
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
-		groupSize := int32(len(node.GroupBy))
+
 		// HAVING is evaluated inside the aggregate node, so its output refs are
 		// consumers even when the outer projection does not expose them.
 		for _, expr := range node.FilterList {
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
+		groupPos, groupSize := builder.rangeGroupPositions(node, colRefCnt)
 		// Child remapping consumes input references. Snapshot demand for
 		// passthrough aliases after all aggregate-local consumers are counted.
 		aliasDemand := make(map[[2]int32]bool)
@@ -2393,7 +2400,10 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 		}
 
-		for _, expr := range node.GroupBy {
+		for i, expr := range node.GroupBy {
+			if groupPos != nil && groupPos[i] < 0 {
+				continue
+			}
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
@@ -2429,7 +2439,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		for _, expr := range node.FilterList {
 			increaseRefCnt(expr, -1, colRefCnt)
-			if err = builder.remapHavingClause(expr, groupTag, aggregateTag, groupSize, int32(len(node.AggList)), aggPos); err != nil {
+			if err = builder.remapHavingClause(expr, groupTag, aggregateTag, groupSize, int32(len(node.AggList)), groupPos, aggPos); err != nil {
 				return nil, err
 			}
 		}
@@ -2444,6 +2454,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 		}
 		for idx, expr := range node.GroupBy {
+			pos := int32(idx)
+			if groupPos != nil {
+				pos = groupPos[idx]
+				if pos < 0 {
+					continue
+				}
+				node.GroupBy[pos] = expr
+			}
 			increaseRefCnt(expr, -1, colRefCnt)
 			remapInfo.srcExprIdx = idx
 			err := builder.remapColRefForExpr(expr, childRemapping.globalToLocal, &remapInfo)
@@ -2481,13 +2499,19 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				Expr: &plan.Expr_Col{
 					Col: &ColRef{
 						RelPos: -1,
-						ColPos: int32(idx),
+						ColPos: pos,
 						Name:   builder.nameByColRef[canonicalRef],
 					},
 				},
 			})
 		}
 
+		if groupPos != nil {
+			clear(node.GroupBy[groupSize:])
+			node.GroupBy = node.GroupBy[:groupSize]
+			// Alias positions referred to the global schema consumed above.
+			delete(builder.scalarReaggAliases, nodeID)
+		}
 		remapInfo.tip = "AggList"
 		newAggList := node.AggList[:0]
 		for idx, expr := range node.AggList {
@@ -2529,7 +2553,11 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		if len(node.ProjectList) == 0 {
 			if groupSize > 0 {
-				globalRef := [2]int32{groupTag, 0}
+				var first int32
+				if groupPos != nil {
+					first = int32(slices.Index(groupPos, int32(0)))
+				}
+				globalRef := [2]int32{groupTag, first}
 				remapping.addColRef(globalRef)
 
 				node.ProjectList = append(node.ProjectList, &plan.Expr{
@@ -2645,7 +2673,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		for _, expr := range node.FilterList {
 			increaseRefCnt(expr, -1, colRefCnt)
 			if err = builder.remapHavingClause(
-				expr, groupTag, sampleTag, groupSize, int32(len(node.AggList)), samplePos,
+				expr, groupTag, sampleTag, groupSize, int32(len(node.AggList)), nil, samplePos,
 			); err != nil {
 				return nil, err
 			}
@@ -4598,6 +4626,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		// internal and overrides global limit-pushdown settings for this query.
 		builder.optimizerHints.pushDownLimitToScan = 1
 		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
+	}
+	if standaloneSelect && !builder.sqlCalcFoundRows && !builder.isForUpdate && len(builder.qry.Steps) == 1 {
+		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
 	}
 	builder.deduplicateRangeScalarKeys()
 	pointBudget := uint64(maxCompositePointBytes)
@@ -14537,6 +14568,11 @@ func groupingSetSelectListMayExposeName(selectList tree.SelectExprs, name string
 // unaliased source column and no explicit alias shadows it. Such expressions
 // can stay above the UNION; all uncertain cases are resolved in real branches.
 func groupingSetOrderCanBindAboveUnion(selectList tree.SelectExprs, astExpr tree.Expr) bool {
+	// ORDER BY aggregates must read the rows of each grouping set. A column
+	// with the same name above the UNION only holds the grouped output value.
+	if exprHasPendingAggregate(astExpr) {
+		return false
+	}
 	naturalOutputs := make(map[string]int)
 	explicitAliases := make(map[string]struct{})
 	for _, selectExpr := range selectList {
@@ -15817,18 +15853,21 @@ func (builder *QueryBuilder) appendProjectionNode(
 	notCacheable bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
+		// Restrict Iceberg MERGE clause demand to this projection slot.
+		savedActive := ctx.icebergMergeClauseActive
+		ctx.icebergMergeClauseActive = ctx.icebergMergeClauseSlots != nil && ctx.icebergMergeClauseSlots[i]
 		if ctx.bitCountScalarForward && len(ctx.projects) == 1 {
 			nodeID, proj, _, err = builder.flattenSubqueriesWithConsumerAndChange(
 				nodeID, proj, ctx, false, existentialIneligible, ctx.outerPaginationPending, true)
 		} else {
 			nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx)
 		}
+		ctx.icebergMergeClauseActive = savedActive
 		if err != nil {
 			return
 		}
 		ctx.projects[i] = proj
 	}
-
 	nodeID = builder.appendNode(&plan.Node{
 		NodeType:     plan.Node_PROJECT,
 		ProjectList:  ctx.projects,
@@ -17123,6 +17162,7 @@ func (builder *QueryBuilder) bindView(
 	}()
 	previousWarningContext := builder.compCtx.GetContext()
 	storedViewContext := function.WithPersistedPowerBinding(previousWarningContext, !viewData.PowerNullOnNonFinite)
+	storedViewContext = function.WithPersistedRadixBinding(storedViewContext, !viewData.RadixMagnitude)
 	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
 		defines.WithPersistentViewBinding(storedViewContext), JSONMergeWarningStoredView))
 	defer builder.compCtx.SetContext(previousWarningContext)

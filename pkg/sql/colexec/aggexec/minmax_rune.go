@@ -16,26 +16,32 @@ package aggexec
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
-// newRuneMinMaxExec is MIN / MAX of a RuneX column, in the order of the
+// runeMinMaxDef is MIN / MAX of a RuneX column, in the order of the
 // column's collation, as for the CHAR / VARCHAR it stands for: a bytewise
 // collation compares the slots, any other the UTF-8 text.
-func newRuneMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
+func runeMinMaxDef(param types.Type, isMin bool) (*AggregateDef, error) {
 	order := textMinMaxOrder(param)
 	switch param.Oid {
 	case types.T_rune1:
-		return newRuneMinMaxExecOf(mp, aggID, isMin, param, runeOrder[types.Rune1](order, param))
+		return fixedMinMaxDef(param, runeComp(isMin, runeOrder[types.Rune1](order, param))), nil
 	case types.T_rune2:
-		return newRuneMinMaxExecOf(mp, aggID, isMin, param, runeOrder[types.Rune2](order, param))
+		return fixedMinMaxDef(param, runeComp(isMin, runeOrder[types.Rune2](order, param))), nil
 	case types.T_rune3:
-		return newRuneMinMaxExecOf(mp, aggID, isMin, param, runeOrder[types.Rune3](order, param))
+		return fixedMinMaxDef(param, runeComp(isMin, runeOrder[types.Rune3](order, param))), nil
 	case types.T_rune4:
-		return newRuneMinMaxExecOf(mp, aggID, isMin, param, runeOrder[types.Rune4](order, param))
+		return fixedMinMaxDef(param, runeComp(isMin, runeOrder[types.Rune4](order, param))), nil
 	}
-	panic(moerr.NewInternalErrorNoCtxf("not a rune type '%v' for min/max", param.Oid))
+	return nil, moerr.NewInternalErrorNoCtxf("not a rune type '%v' for min/max", param.Oid)
+}
+
+func runeComp[R types.RuneT](isMin bool, asc func(a, b R) int) func(a, b R) int {
+	if isMin {
+		return asc
+	}
+	return func(a, b R) int { return asc(b, a) }
 }
 
 // runeOrder is the ascending comparison of RuneX values in order o.
@@ -48,16 +54,4 @@ func runeOrder[R types.RuneT](o textOrder, param types.Type) func(a, b R) int {
 		var x, y [4 * types.MaxRuneLen]byte
 		return compare(types.RuneToBytes(x[:0], a), types.RuneToBytes(y[:0], b))
 	}
-}
-
-func newRuneMinMaxExecOf[R types.RuneT](mp *mpool.MPool, aggID int64, isMin bool, param types.Type, asc func(a, b R) int) AggFuncExec {
-	var exec minMaxExecFixed[R]
-	exec.mp = mp
-	if isMin {
-		exec.comp = asc
-	} else {
-		exec.comp = func(a, b R) int { return asc(b, a) }
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
 }

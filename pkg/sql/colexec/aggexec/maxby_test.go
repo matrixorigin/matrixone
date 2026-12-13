@@ -36,9 +36,10 @@ func assertMaxByFixedCompare[T any](t *testing.T, mp *mpool.MPool, typ types.Typ
 	})
 	require.NoError(t, vector.AppendFixed(a, low, false, mp))
 	require.NoError(t, vector.AppendFixed(b, high, false, mp))
-	require.Less(t, compareVectorValue(a, 0, b, 0, typ), 0)
-	require.Greater(t, compareVectorValue(b, 0, a, 0, typ), 0)
-	require.Zero(t, compareVectorValue(a, 0, a, 0, typ))
+	cmp := compareVectorValue(typ)
+	require.Less(t, cmp(a.GetRawBytesAt(0), b.GetRawBytesAt(0)), 0)
+	require.Greater(t, cmp(b.GetRawBytesAt(0), a.GetRawBytesAt(0)), 0)
+	require.Zero(t, cmp(a.GetRawBytesAt(0), a.GetRawBytesAt(0)))
 }
 
 func maxByInputs(t *testing.T, mp *mpool.MPool, values []string, nullValue map[int]bool, orders []int64, ties []string) []*vector.Vector {
@@ -57,7 +58,7 @@ func maxByInputs(t *testing.T, mp *mpool.MPool, values []string, nullValue map[i
 func TestMaxByCompactsReplacedVarlenaState(t *testing.T) {
 	mp := mpool.MustNewZero()
 	params := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}
-	exec := makeMaxByExec(mp, 7004, false, params).(*maxByExec)
+	exec := makeMaxByExec(mp, 7004, false, params).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 	valueVec := vector.NewVec(types.T_varchar.ToType(), mp)
 	orderVec := vector.NewVec(types.T_int64.ToType(), mp)
@@ -80,12 +81,50 @@ func TestMaxByCompactsReplacedVarlenaState(t *testing.T) {
 	require.Less(t, state.Allocated(), 2<<20, "winner state must be bounded by live groups, not by replaced input rows")
 }
 
+// Groups added to a chunk after its varlena state was compacted start NULL:
+// GroupGrow publishes rows the chunk's initialization marked NULL.
+func TestVarlenaCompactionKeepsNewGroupsNull(t *testing.T) {
+	mp := mpool.MustNewZero()
+	exec, err := MakeAgg(mp, AggIdOfMin, false, types.T_varchar.ToType())
+	require.NoError(t, err)
+	input := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer func() {
+		input.Free(mp)
+		exec.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	require.NoError(t, exec.GroupGrow(1))
+	// Each row is a new minimum, so the replaced values outgrow the slack.
+	for i := range 600 {
+		value := fmt.Sprintf("%06d:%s", 600-i, strings.Repeat("x", 4096))
+		require.NoError(t, vector.AppendBytes(input, []byte(value), false, mp))
+	}
+	require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
+	state := exec.(*groupAggExec).state[0].vecs[0]
+	require.Less(t, state.Allocated(), 2<<20, "the state was not compacted")
+
+	require.NoError(t, exec.GroupGrow(2))
+	input.CleanOnlyData()
+	require.NoError(t, vector.AppendBytes(input, []byte("bbb"), false, mp))
+	require.NoError(t, exec.BatchFill(0, []uint64{3}, []*vector.Vector{input}))
+
+	vecs, err := exec.Flush()
+	require.NoError(t, err)
+	require.Len(t, vecs, 1)
+	defer vecs[0].Free(mp)
+	require.Equal(t, 3, vecs[0].Length())
+	require.True(t, strings.HasPrefix(vecs[0].GetStringAt(0), "000001:"))
+	require.True(t, vecs[0].IsNull(1), "a group no row reached must be NULL")
+	require.False(t, vecs[0].IsNull(2))
+	require.Equal(t, "bbb", vecs[0].GetStringAt(2))
+}
+
 func TestMaxByDefersCompactionUntilBatchPublicationCompletes(t *testing.T) {
 	mp := mpool.MustNewZero()
 	params := []types.Type{
 		types.T_varchar.ToType(), types.T_int64.ToType(), types.T_int64.ToType(),
 	}
-	exec := makeMaxByExec(mp, 7014, false, params).(*maxByExec)
+	exec := makeMaxByExec(mp, 7014, false, params).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 	valueVec := vector.NewVec(types.T_varchar.ToType(), mp)
 	orderVec := vector.NewVec(types.T_int64.ToType(), mp)
@@ -105,69 +144,65 @@ func TestMaxByDefersCompactionUntilBatchPublicationCompletes(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(tieVec, int64(i), false, mp))
 	}
 	source := []*vector.Vector{valueVec, orderVec, tieVec}
+	// Winners copied inside one Step leave their stale bytes until it ends.
 	for row := range 400 {
-		require.NoError(t, exec.copyWinner(
-			0, exec.state[0].vecs, 0, source, [3]int{row, row, row}))
+		require.NoError(t, copyMaxByWinner(
+			&exec.states, exec.state[0].vecs, 0, source, [3]int{row, row, row}))
 	}
 
 	before := exec.state[0].vecs[0].Allocated()
-	require.Greater(t, before, maxByVarlenaCompactionSlack)
-	require.Greater(t, exec.varlenaUsage[0][0].staleBytes,
-		exec.varlenaUsage[0][0].liveBytes+maxByVarlenaCompactionSlack)
-
+	require.Greater(t, before, varlenaCompactionSlack)
 	exec.compactChunk(0)
 	require.Less(t, exec.state[0].vecs[0].Allocated(), before)
-	require.Zero(t, exec.varlenaUsage[0][0].staleBytes)
+	require.Equal(t, valueVec.GetBytesAt(399), exec.state[0].vecs[0].GetBytesAt(0))
 }
 
-func TestCompactMaxByStateVectorPreservesAllocationOwner(t *testing.T) {
+// Compaction allocates through the executor's accounted pool and returns the
+// stale bytes to the account.
+func TestMaxByCompactionKeepsAllocationAccount(t *testing.T) {
 	mp := mpool.MustNewZero()
-	registry, err := mpool.NewAllocationAccountRegistry(1, 8)
+	registry, account, allocation := newTestAggregateAllocation(t)
+	params := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}
+	exec, err := MakeGroupAgg(mp, AggIdOfMaxBy, false, allocation, nil, params...)
 	require.NoError(t, err)
-	account, err := registry.Open(8 << 20)
-	require.NoError(t, err)
-	view, err := mp.WithAccount(
-		account,
-		mpool.AllocationOwner(1),
-		mpool.AllocationSite(1),
-		mpool.AllocationCapacityClassDefault,
-	)
-	require.NoError(t, err)
-	vec := vector.NewVec(types.T_varchar.ToType(), view)
-	defer func() {
-		vec.Free(view)
-		snapshot := account.Seal()
-		require.Zero(t, snapshot.Used)
-		require.Zero(t, registry.LiveAllocationMetadata())
-		_, err = registry.Finalize(account)
-		require.NoError(t, err)
-		require.Zero(t, mp.CurrNB())
-	}()
-
+	ge := exec.(*groupAggExec)
+	require.NoError(t, ge.GroupGrow(1))
+	inputs := make([]*vector.Vector, 3)
+	for i, typ := range params {
+		inputs[i] = vector.NewVec(typ, mp)
+	}
 	value := []byte(strings.Repeat("x", 4096))
-	require.NoError(t, vector.AppendBytes(vec, value, false, view))
-	for i := 0; i < 400; i++ {
+	for i := range 400 {
 		value[0] = byte(i)
-		require.NoError(t, vec.SetRawBytesAt(0, value, view))
+		require.NoError(t, vector.AppendBytes(inputs[0], value, false, mp))
+		require.NoError(t, vector.AppendFixed(inputs[1], int64(i), false, mp))
+		require.NoError(t, vector.AppendFixed(inputs[2], int64(i), false, mp))
+	}
+	for row := range 400 {
+		require.NoError(t, copyMaxByWinner(
+			&ge.states, ge.state[0].vecs, 0, inputs, [3]int{row, row, row}))
 	}
 	before := account.Snapshot()
-	require.Greater(t, before.Used, uint64(maxByVarlenaCompactionSlack))
-
-	usage := &maxByVarlenaUsage{
-		liveBytes:  maxByAreaBytes(vec.GetRawBytesAt(0)),
-		staleBytes: len(vec.GetArea()) - maxByAreaBytes(vec.GetRawBytesAt(0)),
-	}
-	require.NoError(t, compactMaxByStateVector(vec, usage, view))
-	require.Equal(t, value, vec.GetBytesAt(0))
+	require.Greater(t, before.Used, uint64(varlenaCompactionSlack))
+	ge.compactChunk(0)
+	require.Equal(t, value, ge.state[0].vecs[0].GetBytesAt(0))
 	after := account.Snapshot()
 	require.Less(t, after.Used, before.Used)
 	require.GreaterOrEqual(t, after.Peak, before.Used)
+
+	for _, v := range inputs {
+		v.Free(mp)
+	}
+	exec.Free()
+	require.NoError(t, ge.ClearAllocationAccount(allocation))
+	finishTestAggregateAllocation(t, registry, account)
+	require.Zero(t, mp.CurrNB())
 }
 
 func TestMaxByTracksManyGroupVarlenaUsageIncrementally(t *testing.T) {
 	mp := mpool.MustNewZero()
 	params := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}
-	exec := makeMaxByExec(mp, 7012, false, params).(*maxByExec)
+	exec := makeMaxByExec(mp, 7012, false, params).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(AggBatchSize))
 
 	valueVec := vector.NewVec(types.T_varchar.ToType(), mp)
@@ -182,7 +217,6 @@ func TestMaxByTracksManyGroupVarlenaUsageIncrementally(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(tieVec, int64(i), false, mp))
 	}
 	require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{valueVec, orderVec, tieVec}))
-	require.Equal(t, AggBatchSize*len(initialValue), exec.varlenaUsage[0][0].liveBytes)
 
 	candidateValue := vector.NewVec(types.T_varchar.ToType(), mp)
 	candidateOrder := vector.NewVec(types.T_int64.ToType(), mp)
@@ -195,10 +229,10 @@ func TestMaxByTracksManyGroupVarlenaUsageIncrementally(t *testing.T) {
 		require.NoError(t, exec.Fill(0, 0, []*vector.Vector{candidateValue, candidateOrder, candidateTie}))
 	}
 
-	usage := exec.varlenaUsage[0][0]
-	require.Equal(t, (AggBatchSize-1)*len(initialValue)+(64<<10), usage.liveBytes)
-	require.LessOrEqual(t, usage.staleBytes, usage.liveBytes+maxByVarlenaCompactionSlack,
-		"compaction should reset stale accounting without rescanning all groups per winner")
+	// 64 replaced 64KiB winners: compaction keeps the stale bytes below the
+	// live bytes plus the slack.
+	live := (AggBatchSize-1)*len(initialValue) + (64 << 10)
+	require.LessOrEqual(t, len(exec.state[0].vecs[0].GetArea()), 2*live+varlenaCompactionSlack+(64<<10))
 	require.Less(t, exec.state[0].vecs[0].Allocated(), 5<<20)
 
 	for _, vec := range []*vector.Vector{valueVec, orderVec, tieVec, candidateValue, candidateOrder, candidateTie} {
@@ -211,7 +245,7 @@ func TestMaxByTracksManyGroupVarlenaUsageIncrementally(t *testing.T) {
 func BenchmarkMaxByManyGroupsRepeatedWinners(b *testing.B) {
 	mp := mpool.MustNewZero()
 	params := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}
-	exec := makeMaxByExec(mp, 7013, false, params).(*maxByExec)
+	exec := makeMaxByExec(mp, 7013, false, params).(*groupAggExec)
 	if err := exec.GroupGrow(AggBatchSize); err != nil {
 		b.Fatal(err)
 	}
@@ -275,7 +309,7 @@ func TestMaxByNullContractAndDeterministicMerge(t *testing.T) {
 		}
 	}()
 
-	keepNull := makeMaxByExec(mp, 7001, false, params).(*maxByExec)
+	keepNull := makeMaxByExec(mp, 7001, false, params).(*groupAggExec)
 	require.NoError(t, keepNull.GroupGrow(1))
 	require.NoError(t, keepNull.BulkFill(0, inputs))
 	result, err := keepNull.Flush()
@@ -283,7 +317,7 @@ func TestMaxByNullContractAndDeterministicMerge(t *testing.T) {
 	require.True(t, result[0].IsNull(0), "max_by must retain a winning NULL value")
 	result[0].Free(result[0].MPool())
 
-	skipNull := makeMaxByExec(mp, 7002, true, params).(*maxByExec)
+	skipNull := makeMaxByExec(mp, 7002, true, params).(*groupAggExec)
 	require.NoError(t, skipNull.GroupGrow(1))
 	require.NoError(t, skipNull.BulkFill(0, inputs))
 	result, err = skipNull.Flush()
@@ -300,17 +334,17 @@ func TestMaxByNullContractAndDeterministicMerge(t *testing.T) {
 			}
 		}
 	}()
-	left := makeMaxByExec(mp, 7003, false, params).(*maxByExec)
-	right := makeMaxByExec(mp, 7003, false, params).(*maxByExec)
+	left := makeMaxByExec(mp, 7003, false, params).(*groupAggExec)
+	right := makeMaxByExec(mp, 7003, false, params).(*groupAggExec)
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
 	require.NoError(t, left.BulkFill(0, leftInput))
 	require.NoError(t, right.BulkFill(0, rightInput))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	var serialized bytes.Buffer
 	require.NoError(t, left.SaveIntermediateResultOfChunk(0, &serialized))
-	restored := makeMaxByExec(mp, 7003, false, params).(*maxByExec)
+	restored := makeMaxByExec(mp, 7003, false, params).(*groupAggExec)
 	require.NoError(t, restored.UnmarshalFromReader(&serialized, mp))
 	result, err = restored.Flush()
 	require.NoError(t, err)
@@ -335,7 +369,7 @@ func TestMaxByNullWinnerYieldsNull(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 	}()
 
-	exec := makeMaxByExec(mp, 7022, false, params).(*maxByExec)
+	exec := makeMaxByExec(mp, 7022, false, params).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.BulkFill(0, inputs))
 	result, err := exec.Flush()
@@ -353,7 +387,7 @@ func TestMaxBySpillPreservesValuesAcrossGroups(t *testing.T) {
 	inputs := maxByInputs(t, mp,
 		[]string{"binary", "text"}, nil, []int64{1, 1}, []string{"a", "b"})
 
-	source := makeMaxByExec(mp, AggIdOfMaxBy, false, params).(*maxByExec)
+	source := makeMaxByExec(mp, AggIdOfMaxBy, false, params).(*groupAggExec)
 	require.NoError(t, source.GroupGrow(2))
 	require.NoError(t, source.Fill(0, 0, inputs))
 	require.NoError(t, source.Fill(1, 1, inputs))
@@ -361,7 +395,7 @@ func TestMaxBySpillPreservesValuesAcrossGroups(t *testing.T) {
 	require.NoError(t, source.SaveSpillIntermediateRows(
 		0, []int64{0, 1}, &spill))
 
-	restored := makeMaxByExec(mp, AggIdOfMaxBy, false, params).(*maxByExec)
+	restored := makeMaxByExec(mp, AggIdOfMaxBy, false, params).(*groupAggExec)
 	require.NoError(t, restored.UnmarshalSpillFromReader(
 		bytes.NewReader(spill.Bytes()), mp))
 	result, err := restored.Flush()
@@ -392,10 +426,10 @@ func TestMaxByMergeIsCommutativeAndAssociative(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 	}()
 
-	run := func(merge func([]*maxByExec) error) string {
-		states := make([]*maxByExec, 3)
+	run := func(merge func([]*groupAggExec) error) string {
+		states := make([]*groupAggExec, 3)
 		for i := range states {
-			states[i] = makeMaxByExec(mp, 7005, false, params).(*maxByExec)
+			states[i] = makeMaxByExec(mp, 7005, false, params).(*groupAggExec)
 			require.NoError(t, states[i].GroupGrow(1))
 			require.NoError(t, states[i].BulkFill(0, inputs[i*3:i*3+3]))
 		}
@@ -410,23 +444,23 @@ func TestMaxByMergeIsCommutativeAndAssociative(t *testing.T) {
 		return winner
 	}
 
-	leftAssociated := run(func(states []*maxByExec) error {
-		if err := states[0].Merge(states[1], 0, 0); err != nil {
+	leftAssociated := run(func(states []*groupAggExec) error {
+		if err := states[0].BatchMerge(states[1], 0, []uint64{1}); err != nil {
 			return err
 		}
-		return states[0].Merge(states[2], 0, 0)
+		return states[0].BatchMerge(states[2], 0, []uint64{1})
 	})
-	rightAssociated := run(func(states []*maxByExec) error {
-		if err := states[1].Merge(states[2], 0, 0); err != nil {
+	rightAssociated := run(func(states []*groupAggExec) error {
+		if err := states[1].BatchMerge(states[2], 0, []uint64{1}); err != nil {
 			return err
 		}
-		return states[0].Merge(states[1], 0, 0)
+		return states[0].BatchMerge(states[1], 0, []uint64{1})
 	})
-	reversed := run(func(states []*maxByExec) error {
-		if err := states[0].Merge(states[2], 0, 0); err != nil {
+	reversed := run(func(states []*groupAggExec) error {
+		if err := states[0].BatchMerge(states[2], 0, []uint64{1}); err != nil {
 			return err
 		}
-		return states[0].Merge(states[1], 0, 0)
+		return states[0].BatchMerge(states[1], 0, []uint64{1})
 	})
 	require.Equal(t, "gamma", leftAssociated)
 	require.Equal(t, leftAssociated, rightAssociated)
@@ -436,11 +470,11 @@ func TestMaxByMergeIsCommutativeAndAssociative(t *testing.T) {
 func TestMaxByRejectsIncompatibleMergeAndArity(t *testing.T) {
 	mp := mpool.MustNewZero()
 	params := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()}
-	left := makeMaxByExec(mp, 7007, false, params).(*maxByExec)
-	right := makeMaxByExec(mp, 7008, true, params).(*maxByExec)
+	left := makeMaxByExec(mp, 7007, false, params).(*groupAggExec)
+	right := makeMaxByExec(mp, 7008, true, params).(*groupAggExec)
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
-	require.ErrorContains(t, left.Merge(right, 0, 0), "incompatible")
+	require.ErrorContains(t, left.BatchMerge(right, 0, []uint64{1}), "incompatible")
 	require.ErrorContains(t, left.BulkFill(0, nil), "three input vectors")
 	left.Free()
 	right.Free()
@@ -454,7 +488,7 @@ func TestMaxByOOMDoesNotPublishMixedWinner(t *testing.T) {
 	mp, err := mpool.NewMPool("max-by-oom", 1<<20, mpool.NoFixed)
 	require.NoError(t, err)
 	params := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()}
-	exec := makeMaxByExec(mp, 7006, false, params).(*maxByExec)
+	exec := makeMaxByExec(mp, 7006, false, params).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 	// Inputs live outside the aggregate's 1MiB budget.
 	inputMP := mpool.MustNewZero()
@@ -523,7 +557,7 @@ func TestMaxByComparisonCoversSupportedOrderTypes(t *testing.T) {
 	b := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(a, []byte("a"), false, mp))
 	require.NoError(t, vector.AppendBytes(b, []byte("b"), false, mp))
-	require.Less(t, compareVectorValue(a, 0, b, 0, types.T_varchar.ToType()), 0)
+	require.Less(t, compareVectorValue(types.T_varchar.ToType())(a.GetRawBytesAt(0), b.GetRawBytesAt(0)), 0)
 	a.Free(mp)
 	b.Free(mp)
 }
@@ -542,14 +576,14 @@ func TestMaxByNullableAndNaNComparison(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(b, nil, true, mp))
 	require.NoError(t, vector.AppendBytes(b, []byte("b"), false, mp))
 
-	require.Zero(t, compareNullableVectorValue(a, 0, b, 0, types.T_varchar.ToType()))
-	require.Less(t, compareNullableVectorValue(a, 0, b, 1, types.T_varchar.ToType()), 0)
-	require.Greater(t, compareNullableVectorValue(a, 1, b, 0, types.T_varchar.ToType()), 0)
-	require.Less(t, compareNullableVectorValue(a, 1, b, 1, types.T_varchar.ToType()), 0)
-	require.Zero(t, compareNullableRaw(a, 0, b, 0))
-	require.Less(t, compareNullableRaw(a, 0, b, 1), 0)
-	require.Greater(t, compareNullableRaw(a, 1, b, 0), 0)
-	require.Less(t, compareNullableRaw(a, 1, b, 1), 0)
+	require.Zero(t, compareNullable(a, 0, b, 0, compareVectorValue(types.T_varchar.ToType())))
+	require.Less(t, compareNullable(a, 0, b, 1, compareVectorValue(types.T_varchar.ToType())), 0)
+	require.Greater(t, compareNullable(a, 1, b, 0, compareVectorValue(types.T_varchar.ToType())), 0)
+	require.Less(t, compareNullable(a, 1, b, 1, compareVectorValue(types.T_varchar.ToType())), 0)
+	require.Zero(t, compareNullable(a, 0, b, 0, bytes.Compare))
+	require.Less(t, compareNullable(a, 0, b, 1, bytes.Compare), 0)
+	require.Greater(t, compareNullable(a, 1, b, 0, bytes.Compare), 0)
+	require.Less(t, compareNullable(a, 1, b, 1, bytes.Compare), 0)
 
 	nan := math.NaN()
 	require.Zero(t, compareFloat64(nan, nan))
@@ -561,8 +595,8 @@ func TestMaxByNullableAndNaNComparison(t *testing.T) {
 func TestMaxByFillAndMergeSkipBranches(t *testing.T) {
 	mp := mpool.MustNewZero()
 	params := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()}
-	exec := makeMaxByExec(mp, 7010, false, params).(*maxByExec)
-	other := makeMaxByExec(mp, 7010, false, params).(*maxByExec)
+	exec := makeMaxByExec(mp, 7010, false, params).(*groupAggExec)
+	other := makeMaxByExec(mp, 7010, false, params).(*groupAggExec)
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, other.GroupGrow(1))
 	inputs := maxByInputs(t, mp, []string{"value"}, nil, []int64{1}, []string{"tie"})
@@ -579,4 +613,17 @@ func TestMaxByFillAndMergeSkipBranches(t *testing.T) {
 	exec.Free()
 	other.Free()
 	require.Zero(t, mp.CurrNB())
+}
+
+// makeMaxByExec builds a MAX_BY executor under any aggregate id.
+func makeMaxByExec(mp *mpool.MPool, id int64, nonNullValue bool, params []types.Type) AggFuncExec {
+	def, err := maxByDef(params, nonNullValue)
+	if err != nil {
+		panic(err)
+	}
+	exec, err := newGroupAggExec(mp, id, def, false)
+	if err != nil {
+		panic(err)
+	}
+	return exec
 }
