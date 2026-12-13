@@ -42,7 +42,9 @@ func ReadWaitTrackerFromContext(ctx context.Context) *ReadWaitTracker {
 	return tracker
 }
 
-func withoutReadWaitTracking(ctx context.Context) context.Context {
+// WithoutReadWaitTracking returns ctx for work that runs beside the tracked
+// read, whose waits are not waits of that read.
+func WithoutReadWaitTracking(ctx context.Context) context.Context {
 	if ReadWaitTrackerFromContext(ctx) == nil {
 		return ctx
 	}

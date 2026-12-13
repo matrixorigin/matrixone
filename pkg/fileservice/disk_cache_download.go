@@ -1101,7 +1101,7 @@ func (d *DiskCache) finishDownload(o *objectDownload, p *cacheFill) {
 // readFromDownload fills entry from the file fill of the object at diskPath, of the
 // index-file cache when index is set, holding its bytes that fileFill returns. It reports
 // whether a fill holds the bytes, and whether it filled entry.
-func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, index bool, entry *IOEntry, vector *IOVector) (downloading, filled bool, err error) {
+func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, index bool, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
 	p, o := d.fileFill(diskPath, index, entry.Offset, entry.Offset+entry.Size)
 	if p == nil {
 		if err := joinedFailure(ctx, vector, entry); err != nil {
@@ -1109,7 +1109,7 @@ func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, index
 		}
 		return false, false, nil
 	}
-	return d.readDownloadEntry(ctx, p, o, entry, vector)
+	return d.readDownloadEntry(ctx, p, o, entry, vector, fill)
 }
 
 // joinedFailure returns the storage error a fill vector joined ended with for the bytes of
@@ -1138,7 +1138,7 @@ func joinedFailure(ctx context.Context, vector *IOVector, entry *IOEntry) error 
 // readDownloadEntry is readFromDownload of entry from the fill p, whose download is o. A
 // read whose bytes are not written yet promotes p and waits for them as long as its
 // context allows; a download that ends without them leaves the read to the caller.
-func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *objectDownload, entry *IOEntry, vector *IOVector) (downloading, filled bool, err error) {
+func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *objectDownload, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
 	base := p.start
 	end := entry.Offset + entry.Size
 	if o.writtenTo(entry.Offset-base, end-base) {
@@ -1153,6 +1153,9 @@ func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *obje
 			return true, false, nil
 		}
 		metric.FSDiskCacheDownloadReadWaitedCounter.Inc()
+	}
+	if done, err := fill.beforeRead(ctx, vector, entry); err != nil || done {
+		return true, false, err
 	}
 	held, err := o.with(func(f io.ReaderAt) error {
 		if _, err := d.readEntryFrom(ctx, entry, io.NewSectionReader(f, entry.Offset-base, entry.Size)); err != nil {

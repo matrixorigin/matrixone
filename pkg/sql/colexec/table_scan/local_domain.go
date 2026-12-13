@@ -128,7 +128,9 @@ func (tableScan *TableScan) waitLocalDomains(proc *process.Process) error {
 	wait := func(p *localDomainProbeState) error {
 		var empty bool
 		var err error
+		start := time.Now()
 		p.bloom, empty, err = p.domain.Wait(proc.Ctx)
+		tableScan.OpAnalyzer.WaitStop(start)
 		if err != nil {
 			return err
 		}
@@ -392,8 +394,6 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 	// Membership changes publication policy; refresh the cached projection proof.
 	tableScan.ctr.columnUsesReady = false
 	request.Membership.Select = func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
-		started := time.Now()
-		defer func() { tableScan.ctr.filterActiveDuration += time.Since(started) }()
 		if request.Exact != nil || !tableScan.ctr.filterReadMetrics {
 			tableScan.recordFilterInput(bat, loaded)
 		} else {
