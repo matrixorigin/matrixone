@@ -325,12 +325,26 @@ func TestDirectSpillKeepsAdmittedRecoveryUntilBuildEnds(t *testing.T) {
 			t.Cleanup(func() { cancel(context.Canceled) })
 			child := colexec.NewMockOperator()
 			t.Cleanup(func() { child.Free(h.proc, false, nil) })
-			for _, value := range []int64{1, 2} {
-				input := batch.NewWithSize(1)
+			// One skewed bucket fits in memory, but retaining it plus two
+			// whole-batch scratch copies would spill before the second input.
+			const rows = 512
+			payload := []byte(strings.Repeat("x", 6<<10))
+			for _, count := range []int{rows, 1} {
+				input := batch.NewWithSize(2)
 				child.WithBatchs([]*batch.Batch{input})
 				input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), h.proc.Mp())
-				require.NoError(t, vector.AppendFixed(input.Vecs[0], value, false, h.proc.Mp()))
-				input.SetRowCount(1)
+				input.Vecs[1] = vector.NewVec(types.T_text.ToType(), h.proc.Mp())
+				for i := range count {
+					value := payload
+					if i == rows-1 {
+						// The last row must fit even after smaller selections have
+						// populated the reusable vectors and marshal buffer.
+						value = make([]byte, 512<<10)
+					}
+					require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(1), false, h.proc.Mp()))
+					require.NoError(t, vector.AppendBytes(input.Vecs[1], value, false, h.proc.Mp()))
+				}
+				input.SetRowCount(count)
 			}
 			var reserved uint64
 			child.WithBatchCallback(func(index int) {
@@ -361,7 +375,7 @@ func TestDirectSpillKeepsAdmittedRecoveryUntilBuildEnds(t *testing.T) {
 				require.Zero(t, h.generation.SpillDiskUsed())
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, int64(2), spillFileRows(t, h))
+				require.Equal(t, int64(rows+1), spillFileRows(t, h))
 			}
 			require.True(t, ended)
 			require.Nil(t, h.op.ctr.recoveryCapacity)

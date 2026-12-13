@@ -531,8 +531,8 @@ func (hashBuild *HashBuild) build(
 
 		// Store original batch
 		retainedMemBefore := ctr.hashmapBuilder.Batches.MemSize
-		var projection recoveryBatchProjection
 		if spillable {
+			var projection recoveryBatchProjection
 			projection, err = ctr.hashmapBuilder.projectRetainedRecovery(result.Batch)
 			if err == nil {
 				err = ctr.ensureRecoveryCapacity(proc, hashBuild.Conditions, projection, analyzer)
@@ -553,11 +553,6 @@ func (hashBuild *HashBuild) build(
 			}
 			return err
 		}
-		if spillable {
-			ctr.hashmapBuilder.retainedSpillTailSelected =
-				projection.nextTailSelected
-		}
-
 		// Representation expansion (including const sources) or completion of a
 		// partial retained batch can increase MemSize by more than the source's
 		// logical Size. Keep a cold post-copy fallback for that exceptional

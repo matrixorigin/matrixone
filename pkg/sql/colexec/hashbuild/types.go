@@ -964,9 +964,6 @@ func (hb *HashmapBuilder) CleanCopiedBatchAt(idx int, proc *process.Process) err
 			hb.Batches.MemSize += int64(bat.Size())
 		}
 	}
-	if len(hb.Batches.Buf) == 0 {
-		hb.retainedSpillTailSelected = 0
-	}
 	return nil
 }
 
@@ -1000,7 +997,6 @@ func (hb *HashmapBuilder) DrainCopiedBatches(
 	}
 	hb.Batches.Buf = nil
 	hb.Batches.MemSize = 0
-	hb.retainedSpillTailSelected = 0
 	return nil
 }
 

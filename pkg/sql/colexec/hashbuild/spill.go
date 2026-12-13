@@ -432,9 +432,9 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 				selected.Vecs[i] = vector.NewVec(*vec.GetType(), selectedMP)
 			}
 		}
-		cursor := start
-		for cursor < end {
-			attemptEnd := end
+		chunk := end - start
+		for cursor := start; cursor < end; {
+			attemptEnd := min(end, cursor+chunk)
 			reclaimedMinimum := false
 			for {
 				selected.CleanOnlyData()
@@ -475,7 +475,9 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 					return err
 				}
 				if n > 1 {
-					attemptEnd = cursor + int64((n+1)/2)
+					// Reuse the reduced size for the rest of this bucket.
+					chunk = int64((n + 1) / 2)
+					attemptEnd = cursor + chunk
 					analyzer.GetOpStats().AddExtraStat(
 						"HashBuildSpillBatchReductions",
 						1,
@@ -484,6 +486,9 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 				}
 				if !reclaimedMinimum {
 					before := ctr.hashmapBuilder.mapAllocationAccount.Snapshot().Used
+					// CleanOnlyData keeps allocations from earlier selections.
+					// Give the single-row retry the full admitted scratch space.
+					selected.FreeColumns(selectedMP)
 					if err := ctr.reclaimOptionalSpillBuffers(
 						proc,
 						files,

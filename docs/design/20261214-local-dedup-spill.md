@@ -1,6 +1,6 @@
 # Local DEDUP build memory (#30125)
 
-Revision 1 · main 445a7107fa · scope: ordinary INSERT uniqueness checks.
+Revision 2 · main 445a7107fa · scope: ordinary INSERT uniqueness checks.
 
 A build can retain many GiB below the shuffle row threshold. Its hash table
 answers membership, but the matching operator also needs the input rows for
@@ -32,6 +32,26 @@ Producer owns cleanup until publication, then the message or sole consuming
 engine does. Preserve cancellation and budget errors before and after transfer.
 An oversized individual row, skewed bucket or exhausted disk may still fail
 within the existing resource limits.
+
+## Recovery budget
+
+A full-batch reservation for selection and serialization can force a spill
+even when all rows and the map fit. With a tight disk cap this can turn a
+successful insert into a resource error. Both shuffle and local builds use
+the same writer. It hashes a batch, then can bisect an unpublished selection
+down to one row. Reserve hash scratch and expression evaluation for the
+largest retained batch, but selection and codec capacity for one row. Sum
+the largest live external value per column plus descriptors to bound that
+row without assuming uniform widths or uniform partitioning. A broadcast
+constant contributes once. Partial tails can increase the row count but do
+not combine values from different rows.
+
+Larger writes still draw from the normal budget. On pressure, reuse a reduced
+chunk size within the bucket and drop retained selection and codec buffers
+before the final single-row retry. Never retry a published prefix. Preserve
+the existing framing, allocation accounting and terminal minimum-unit error.
+Test denial of further capacity after retaining a skewed batch, and compare
+resident inserts under simultaneous query and disk caps.
 
 ## Acceptance and limits
 
