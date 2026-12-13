@@ -57,6 +57,14 @@ create table widest_child(id int primary key, a int, b decimal(51,3), foreign ke
 insert into widest_child values(1,1,1.000);
 select id from widest_child order by id;
 
+-- A known-impossible DECIMAL match must skip comparison casts after the NULL exemption.
+create table odku_parent(a int, b decimal(65,30), primary key(a,b));
+create table odku_child(id int primary key, a int, b decimal(65,0), foreign key(a,b) references odku_parent(a,b));
+insert into odku_parent values(1,1);
+insert ignore into odku_child values(1,1,1234567890123456789012345678901234567890123456789),(2,null,1234567890123456789012345678901234567890123456789) on duplicate key update b=values(b);
+insert ignore into odku_child values(2,1,1234567890123456789012345678901234567890123456789),(3,1,null) on duplicate key update a=values(a);
+select id,a,cast(b as char) as b_text from odku_child order by id;
+
 -- ALTER validates existing rows. A failed ALTER leaves its original table intact.
 create table existing_child(id int primary key, a int, b decimal(10,3));
 insert into existing_child values(1,1,1.000);
