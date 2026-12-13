@@ -374,7 +374,22 @@ func TestRebuildHashmapBasic(t *testing.T) {
 	engine.Cleanup(proc)
 }
 
-func TestReSpillDecisionKeepsStaticBoundAndAddsAdaptiveBound(t *testing.T) {
+func TestReSpillCountsPartialTail(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	tail := batch.NewWithSize(1)
+	tail.Vecs[0] = testutil.MakeVarcharVector([]string{string(bytes.Repeat([]byte("x"), 128<<10))}, nil, proc.Mp())
+	tail.SetRowCount(1)
+	defer tail.Clean(proc.Mp())
+	builder := &hashbuild.HashmapBuilder{}
+	builder.Batches.Buf = []*batch.Batch{tail}
+	spill, adaptive, err := shouldReSpillBeforeRetain(builder, nil, int64(tail.Size())-1, nil)
+	require.NoError(t, err)
+	require.True(t, spill)
+	require.False(t, adaptive)
+}
+
+func TestReSpillExplicitThresholdAndLiveLimit(t *testing.T) {
 	builder := &hashbuild.HashmapBuilder{}
 	builder.Batches.MemSize = 120_000
 

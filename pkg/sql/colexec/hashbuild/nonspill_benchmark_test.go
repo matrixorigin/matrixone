@@ -92,10 +92,7 @@ func BenchmarkHashBuildNonSpillE2E(b *testing.B) {
 	}
 }
 
-// BenchmarkUnionBatchAreaProjectionWideVarchar isolates the recovery
-// projection paid by an ordinary non-spill ingress batch. The common flat
-// representation should be O(columns), while shared or partial vectors retain
-// the descriptor-scan fallback covered by unit tests.
+// Measure the ingress cost of projecting recovery for a wide resident batch.
 func BenchmarkUnionBatchAreaProjectionWideVarchar(b *testing.B) {
 	mp := mpool.MustNewZero()
 	input := batch.NewWithSize(32)
@@ -117,12 +114,7 @@ func BenchmarkUnionBatchAreaProjectionWideVarchar(b *testing.B) {
 	var projected uint64
 	for range b.N {
 		for _, vec := range input.Vecs {
-			_, selected, err := unionBatchAreaProjection(
-				vec, 0, nonSpillBenchmarkBatchRows)
-			if err != nil {
-				b.Fatal(err)
-			}
-			projected += selected
+			projected += maxExternalValueBytes(vec)
 		}
 	}
 	b.StopTimer()

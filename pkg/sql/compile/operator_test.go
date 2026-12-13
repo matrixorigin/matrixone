@@ -246,6 +246,51 @@ func TestJoinHashBuildTopologyPinsSpillToSingleConsumer(t *testing.T) {
 	}
 }
 
+func TestLocalDedupSpillAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		action                  plan.Node_OnDuplicateAction
+		ctx                     *plan.DedupJoinCtx
+		workers                 int
+		remote, mandatory, want bool
+	}{
+		{name: "ordinary", action: plan.Node_FAIL, workers: 1, want: true},
+		{name: "shared", action: plan.Node_FAIL, workers: 2},
+		{name: "remote", action: plan.Node_FAIL, workers: 1, remote: true},
+		{name: "required filter", action: plan.Node_FAIL, workers: 1, mandatory: true},
+		{name: "old columns", action: plan.Node_FAIL, workers: 1, ctx: &plan.DedupJoinCtx{}},
+		{name: "ignore", action: plan.Node_IGNORE, workers: 1},
+		{name: "update", action: plan.Node_UPDATE, workers: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewMockCompile(t)
+			c.addr = "cn1:6001"
+			input := generateScopeWithRootOperator(c.proc, []vm.OpType{vm.TableScan})
+			input.NodeInfo.Addr, input.NodeInfo.Mcpu = c.addr, 1
+			if tc.remote {
+				input.NodeInfo.Addr = "cn2:6001"
+			}
+			join := dedupjoin.NewArgument()
+			join.Conditions = [][]*plan.Expr{nil, nil}
+			join.OnDuplicateAction = tc.action
+			probe := &Scope{Proc: c.proc, RootOp: join}
+			probe.NodeInfo.Addr, probe.NodeInfo.Mcpu = c.addr, tc.workers
+			node := &plan.Node{SpillMem: 1 << 20, DedupJoinCtx: tc.ctx,
+				RuntimeFilterBuildList: []*plan.RuntimeFilterSpec{{Tag: 1, MustApply: tc.mandatory}}}
+			c.compileBuildSideForBroadcastJoin(node, []*Scope{probe}, []*Scope{input})
+			build := input.RootOp.(*hashbuild.HashBuild)
+			require.False(t, build.IsShuffle)
+			require.Equal(t, tc.want, build.LocalDedupSpill)
+			if tc.want {
+				require.Equal(t, node.SpillMem, build.SpillThreshold)
+			}
+			build.GetChildren(0).Release()
+			build.Release()
+			join.Release()
+		})
+	}
+}
+
 func TestLoopJoinBuildCarriesScalarRuntimeFilter(t *testing.T) {
 	join := loopjoin.NewArgument()
 	defer join.Release()
