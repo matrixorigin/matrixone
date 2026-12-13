@@ -52,6 +52,8 @@ func TestInsertActionCounts(t *testing.T) {
 		{"REPLACE existing row", 2, -1, -1, 2, 3, 3, 1, 0, nil},
 		{"REPLACE both", 2, -1, -1, 1, 2, 4, 2, 0, nil},
 		{"REPLACE two conflicting old keys", 1, -1, -1, 1, 3, 3, 2, 0, nil},
+		{"REPLACE intersecting keys", 3, -1, -1, 1, 1, 5, 2, 0, nil},
+		{"REPLACE intersecting keys with stored rows", 3, -1, -1, 1, 4, 8, 5, 0, nil},
 		{"REPLACE empty SELECT", 0, -1, -1, 0, 0, 0, 0, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

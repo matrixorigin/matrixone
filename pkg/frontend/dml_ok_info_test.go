@@ -53,6 +53,7 @@ func TestDMLInfoOKPacket(t *testing.T) {
 		{"replace into t values (1),(2)", util.RunResult{AffectRows: 3}, 0, "Records: 2  Duplicates: 1  Warnings: 0"},
 		{"replace into t values (1,10),(1,20)", util.RunResult{AffectRows: 3, Insert: &util.InsertRows{Records: 2, Duplicates: 1}}, 0, "Records: 2  Duplicates: 1  Warnings: 0"},
 		{"replace into t select * from s", util.RunResult{AffectRows: 4, Insert: &util.InsertRows{Records: 2, Duplicates: 2}}, 0, "Records: 2  Duplicates: 2  Warnings: 0"},
+		{"replace into t values (1,10),(2,10),(2,20)", util.RunResult{AffectRows: 5, Insert: &util.InsertRows{Records: 3, Duplicates: 2}}, 0, "Records: 3  Duplicates: 2  Warnings: 0"},
 		{"replace into t values (1)", util.RunResult{AffectRows: 2}, 0, ""},
 		{"load data infile 'input.csv' into table t", util.RunResult{AffectRows: 2}, 1, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 1"},
 		{"delete from t", util.RunResult{AffectRows: 1}, 0, ""},

@@ -42,8 +42,8 @@ func (c *Compile) finishInsertRows(result *util.RunResult) error {
 	r := &c.insertCounts
 	records := r.source.Load()
 	if r.replaceInserts != nil {
-		// Each input inserts a row. Each input discarded by KeepLast also
-		// contributes a deletion, in addition to the distinct stored rows.
+		// Every input inserts once. Each non-surviving input is also
+		// deleted once, in addition to the distinct stored rows it displaced.
 		inserts := r.replaceInserts.Load()
 		if inserts > records || inserts > result.AffectRows {
 			return moerr.NewInternalErrorNoCtx("invalid REPLACE row counts")

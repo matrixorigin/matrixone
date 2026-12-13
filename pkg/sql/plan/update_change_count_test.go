@@ -191,6 +191,54 @@ func TestDMLSourceCountBeforeDedup(t *testing.T) {
 	}
 }
 
+func TestReplaceIntersectingKeys(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		keys int
+	}{
+		{"replace into constraint_test.dept values (1,'A','X'),(2,'A','Y'),(2,'B','Z')", 2},
+		{"replace into constraint_test.dept_composite_uk select deptno,dname,loc from constraint_test.dept order by deptno", 2},
+		{"replace into constraint_test.dept values (1,'A','X')", 0},
+		{"replace into nation select * from nation", 0},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			// Inspect the live input to the first conflict join. Every key
+			// must see the original ordinal before a join discards a row.
+			ordinals, keys := 0, 0
+			var visit func(int32)
+			visit = func(id int32) {
+				n := q.Nodes[id]
+				for _, child := range n.Children {
+					visit(child)
+				}
+				if n.NodeType == planpb.Node_JOIN && n.JoinType == planpb.Node_DEDUP {
+					require.Equal(t, tc.keys, keys)
+				}
+				for _, expr := range n.WinSpecList {
+					spec := expr.GetW()
+					switch spec.Name {
+					case "row_number":
+						require.Empty(t, spec.PartitionBy)
+						ordinals++
+					case "max":
+						require.Len(t, spec.PartitionBy, 1)
+						require.Equal(t, 1, ordinals)
+						keys++
+					}
+				}
+			}
+			for _, root := range q.Steps {
+				visit(root)
+			}
+			require.Equal(t, tc.keys, keys)
+			require.Equal(t, min(tc.keys, 1), ordinals)
+		})
+	}
+}
+
 func TestInsertIgnoreFilterCounts(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	addPositiveCheck(t, mock, "emp", "empno")

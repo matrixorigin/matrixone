@@ -974,6 +974,27 @@ func (builder *QueryBuilder) determineShuffleForDMLSteps() {
 	}
 }
 
+// Number the converted input once, before joins or partitions can reorder it.
+func (builder *QueryBuilder) appendDMLSourceOrdinal(ctx *BindContext, input int32) (int32, *plan.Expr, error) {
+	fn, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	tag := builder.genNewBindTag()
+	id := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_WINDOW, Children: []int32{input}, BindingTags: []int32{tag},
+		WinSpecList: []*plan.Expr{{Typ: fn.Typ, Expr: &plan.Expr_W{W: &plan.WindowSpec{
+			Name: "row_number", WindowFunc: fn,
+			Frame: &plan.FrameClause{
+				Type:  plan.FrameClause_ROWS,
+				Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true},
+				End:   &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, UnBounded: true},
+			},
+		}}}},
+	}, ctx)
+	return id, GetColExpr(fn.Typ, tag, 0), nil
+}
+
 // buildODKUInput prefetches snapshot conflicts and the first eligible original
 // row. The action owner alone selects the live target and evaluates assignments.
 // The returned original-PK position is also used for the existing input locks.
@@ -998,17 +1019,14 @@ func (builder *QueryBuilder) buildODKUInput(
 	// Its ordinal is still materialized in the arbiter's fixed input layout.
 	singleRow := builder.odkuSourceAtMostOne(lastNodeID)
 	ordinalExpr := makePlan2Int64ConstExprWithType(1)
-	ordinalType := ordinalExpr.Typ
 	if !singleRow {
-		rowNumber, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
+		var err error
+		lastNodeID, ordinalExpr, err = builder.appendDMLSourceOrdinal(bindCtx, lastNodeID)
 		if err != nil {
 			return 0, 0, err
 		}
-		ordinalType = rowNumber.Typ
-		ordinalTag := builder.genNewBindTag()
-		ordinalExpr = &plan.Expr{Typ: ordinalType, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: ordinalTag, ColPos: 0}}}
-		lastNodeID = builder.appendNode(&plan.Node{NodeType: plan.Node_WINDOW, Children: []int32{lastNodeID}, BindingTags: []int32{ordinalTag}, WinSpecList: []*plan.Expr{{Typ: ordinalType, Expr: &plan.Expr_W{W: &plan.WindowSpec{Name: "row_number", WindowFunc: rowNumber, Frame: &plan.FrameClause{Type: plan.FrameClause_ROWS, Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true}, End: &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, UnBounded: true}}}}}}}, bindCtx)
 	}
+	ordinalType := ordinalExpr.Typ
 	keyExprs := make([]*plan.Expr, 0, len(tableDef.Indexes)+1)
 	targetExprs := make([]*plan.Expr, 0, len(tableDef.Indexes)+1)
 

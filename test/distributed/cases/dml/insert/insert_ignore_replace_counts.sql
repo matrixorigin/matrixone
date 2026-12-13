@@ -51,4 +51,28 @@ select * from uk;
 insert into uk values(4,20);
 replace into uk values(3,20);
 select row_count() as affected;
+
+-- The middle input deletes the first by UNIQUE, then loses to the last by PK.
+delete from uk;
+replace into uk values(1,10),(2,10),(2,20);
+select row_count() as affected;
+select * from uk order by id;
+delete from uk;
+insert into uk values(1,30);
+replace into uk values(1,10),(2,10),(2,20);
+select row_count() as affected;
+select * from uk order by id;
+
+-- Use a deterministic SELECT order independent of source storage order.
+create table chain(seq int primary key, id int, v int);
+insert into chain values(3,2,20),(1,1,10),(2,2,10);
+delete from uk;
+replace into uk select id,v from chain order by seq;
+select row_count() as affected;
+select * from uk order by id;
+delete from uk;
+insert into uk values(1,30),(3,10),(4,20),(9,90);
+replace into uk select id,v from chain order by seq;
+select row_count() as affected;
+select * from uk order by id;
 drop database insert_ignore_replace_counts;
