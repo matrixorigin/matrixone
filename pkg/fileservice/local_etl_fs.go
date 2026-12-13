@@ -118,10 +118,13 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 	r := newIOEntriesReader(ctx, vector.Entries)
 
 	// write
-	f, err := os.CreateTemp(
-		l.rootPath,
-		".tmp.*",
-	)
+	exclusive := exclusiveWrite(ctx)
+	var f *os.File
+	if exclusive {
+		f, err = newExclusiveStage(l.rootPath, nativePath)
+	} else {
+		f, err = os.CreateTemp(l.rootPath, ".tmp.*")
+	}
 	if err != nil {
 		return err
 	}
@@ -170,16 +173,15 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 	}
 
 	// move
-	if exclusiveWrite(ctx) {
-		if err := linkLocalFile(tempPath, nativePath, path.File); err != nil {
-			return err
-		}
-	} else {
-		if err := os.Rename(tempPath, nativePath); err != nil {
-			return err
-		}
+	if exclusive {
 		owned = false
+		if err := publishExclusive(tempPath, nativePath, path.File); err != nil {
+			return err
+		}
+	} else if err := os.Rename(tempPath, nativePath); err != nil {
+		return err
 	}
+	owned = false
 
 	if err := l.syncDir(parentDir); err != nil {
 		return err

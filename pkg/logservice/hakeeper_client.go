@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/lni/dragonboat/v4"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -539,6 +540,7 @@ func (c *managedHAKeeperClient) GetClusterState(ctx context.Context) (pb.Checker
 	if err := validateHAKeeperClientContext(ctx); err != nil {
 		return pb.CheckerState{}, err
 	}
+	retriedTimeout := false
 	for {
 		client, err := c.getPreparedClient(ctx)
 		if err != nil {
@@ -551,10 +553,15 @@ func (c *managedHAKeeperClient) GetClusterState(ctx context.Context) (pb.Checker
 			return pb.CheckerState{}, err
 		}
 		s, err := client.getClusterState(ctx)
-		if shouldResetHAKeeperClient(err) {
+		// A Raft read can exhaust its own deadline before the caller's.
+		// Retry this read once without disrupting the shared connection.
+		retryTimeout := !retriedTimeout && errors.Is(err, dragonboat.ErrTimeout)
+		if retryTimeout {
+			retriedTimeout = true
+		} else if shouldResetHAKeeperClient(err) {
 			c.resetClientIfCurrent(client)
 		}
-		if c.isRetryableError(err) {
+		if retryTimeout || c.isRetryableError(err) {
 			if err := c.waitRetry(ctx); err != nil {
 				return pb.CheckerState{}, err
 			}
@@ -1198,9 +1205,8 @@ func (c *managedHAKeeperClient) UpdateNonVotingLocality(
 }
 
 func (c *managedHAKeeperClient) isRetryableError(err error) bool {
-	// A HAKeeper request owns no application-level retry budget of its own;
-	// every caller supplies a deadline and this loop only retries the failed
-	// transport generation inside that deadline.  MORPC reports a closed
+	// Shared retries cover transport failures within the caller's deadline.
+	// Operation-specific retries belong to the individual method. MORPC reports a closed
 	// generation as ErrBackendClosed (rather than EOF), so omitting it here
 	// lets one transient connection close escape directly to SQL even though
 	// the managed client has already invalidated the generation.  The same

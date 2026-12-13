@@ -161,130 +161,58 @@ func oldLoadedMembershipProbe(seg *Segment, f docfilter.MembershipFilter, ord in
 	return f.Test(raw)
 }
 
-// TestContainsPkTypes exercises the fast per-PK-type encode branches of docFilterMembership.Contains
-// (int64 is covered elsewhere): the uint64 / int32 / uint32 arms must encode byte-identically to the
-// docfilter build so even pks pass and odd pks reject, and an out-of-range ord returns false.
+// TestContainsPkTypes exercises build-side segments, which retain typed PKs.
 func TestContainsPkTypes(t *testing.T) {
+	const docCount = 6
 	mp := mpool.MustNewZero()
-
-	// uint64
-	t.Run("uint64", func(t *testing.T) {
-		b := NewBuilder("u64", int32(types.T_uint64))
-		for i := 0; i < 6; i++ {
-			feed(t, b, uint64(i), "x")
-		}
-		seg, err := b.Finish()
-		require.NoError(t, err)
-		vec := vector.NewVec(types.New(types.T_uint64, 8, 0), mp)
-		for i := 0; i < 6; i += 2 {
-			require.NoError(t, vector.AppendFixed(vec, uint64(i), false, mp))
-		}
-		fb, err := docfilter.Build(vec)
-		require.NoError(t, err)
-		f, err := docfilter.New(fb)
-		require.NoError(t, err)
-		defer f.Free()
-		dfm := &docFilterMembership{seg: seg, f: f}
-		for i := int64(0); i < 6; i++ {
-			require.Equalf(t, i%2 == 0, dfm.Contains(i), "ord %d", i)
-		}
-		require.False(t, dfm.Contains(-1))           // out of range low
-		require.False(t, dfm.Contains(int64(1<<40))) // out of range high
-	})
-
-	// int32
-	t.Run("int32", func(t *testing.T) {
-		b := NewBuilder("i32", int32(types.T_int32))
-		for i := 0; i < 6; i++ {
-			feed(t, b, int32(i), "x")
-		}
-		seg, err := b.Finish()
-		require.NoError(t, err)
-		vec := vector.NewVec(types.New(types.T_int32, 4, 0), mp)
-		for i := 0; i < 6; i += 2 {
-			require.NoError(t, vector.AppendFixed(vec, int32(i), false, mp))
-		}
-		fb, err := docfilter.Build(vec)
-		require.NoError(t, err)
-		f, err := docfilter.New(fb)
-		require.NoError(t, err)
-		defer f.Free()
-		dfm := &docFilterMembership{seg: seg, f: f}
-		for i := int64(0); i < 6; i++ {
-			require.Equalf(t, i%2 == 0, dfm.Contains(i), "ord %d", i)
-		}
-	})
-
-	// uint32
-	t.Run("uint32", func(t *testing.T) {
-		b := NewBuilder("u32", int32(types.T_uint32))
-		for i := 0; i < 6; i++ {
-			feed(t, b, uint32(i), "x")
-		}
-		seg, err := b.Finish()
-		require.NoError(t, err)
-		vec := vector.NewVec(types.New(types.T_uint32, 4, 0), mp)
-		for i := 0; i < 6; i += 2 {
-			require.NoError(t, vector.AppendFixed(vec, uint32(i), false, mp))
-		}
-		fb, err := docfilter.Build(vec)
-		require.NoError(t, err)
-		f, err := docfilter.New(fb)
-		require.NoError(t, err)
-		defer f.Free()
-		dfm := &docFilterMembership{seg: seg, f: f}
-		for i := int64(0); i < 6; i++ {
-			require.Equalf(t, i%2 == 0, dfm.Contains(i), "ord %d", i)
-		}
-	})
-
-	// uuid: probed as the RAW 16 bytes (not the canonical string) — the dedicated arm.
-	t.Run("uuid", func(t *testing.T) {
-		b := NewBuilder("uuid", int32(types.T_uuid))
-		mkUuid := func(i int) types.Uuid { var u types.Uuid; u[0] = byte(i); return u }
-		for i := 0; i < 6; i++ {
-			feed(t, b, mkUuid(i), "x")
-		}
-		seg, err := b.Finish()
-		require.NoError(t, err)
-		vec := vector.NewVec(types.New(types.T_uuid, 16, 0), mp)
-		for i := 0; i < 6; i += 2 {
-			require.NoError(t, vector.AppendFixed(vec, mkUuid(i), false, mp))
-		}
-		fb, err := docfilter.Build(vec)
-		require.NoError(t, err)
-		f, err := docfilter.New(fb)
-		require.NoError(t, err)
-		defer f.Free()
-		dfm := &docFilterMembership{seg: seg, f: f}
-		for i := int64(0); i < 6; i++ {
-			require.Equalf(t, i%2 == 0, dfm.Contains(i), "ord %d", i)
-		}
-	})
-
-	// varchar: the default arm (encodePk), not one of the fast integer/uuid cases.
-	t.Run("varchar", func(t *testing.T) {
-		b := NewBuilder("vc", int32(types.T_varchar))
-		keys := []string{"k0", "k1", "k2", "k3", "k4", "k5"}
-		for _, k := range keys {
-			feed(t, b, k, "x")
-		}
-		seg, err := b.Finish()
-		require.NoError(t, err)
-		vec := vector.NewVec(types.New(types.T_varchar, 64, 0), mp)
-		for i := 0; i < 6; i += 2 {
-			require.NoError(t, vector.AppendBytes(vec, []byte(keys[i]), false, mp))
-		}
-		fb, err := docfilter.Build(vec)
-		require.NoError(t, err)
-		f, err := docfilter.New(fb)
-		require.NoError(t, err)
-		defer f.Free()
-		dfm := &docFilterMembership{seg: seg, f: f}
-		for i := int64(0); i < 6; i++ {
-			require.Equalf(t, i%2 == 0, dfm.Contains(i), "ord %d", i)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		typ  types.T
+		key  func(int) any
+	}{
+		{"uint64", types.T_uint64, func(i int) any { return uint64(i) }},
+		{"int32", types.T_int32, func(i int) any { return int32(i) }},
+		{"uint32", types.T_uint32, func(i int) any { return uint32(i) }},
+		{"uuid", types.T_uuid, func(i int) any { return types.Uuid{byte(i)} }},
+		{"varchar", types.T_varchar, func(i int) any { return []byte{'k', '0' + byte(i)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBuilder(tc.name, int32(tc.typ))
+			vec := vector.NewVec(tc.typ.ToType(), mp)
+			defer vec.Free(mp)
+			for i := range docCount {
+				key := tc.key(i)
+				feed(t, b, key, "x")
+				if i%2 == 0 {
+					require.NoError(t, vector.AppendAny(vec, key, false, mp))
+				}
+			}
+			seg, err := b.Finish()
+			require.NoError(t, err)
+			payload, err := docfilter.Build(vec)
+			require.NoError(t, err)
+			f, err := docfilter.New(payload)
+			require.NoError(t, err)
+			defer f.Free()
+			real := &docFilterMembership{seg: seg, f: f}
+			require.False(t, real.Contains(-1))
+			require.False(t, real.Contains(1<<40))
+			for row := 0; row < vec.Length(); row++ {
+				ord := int64(2 * row)
+				require.Truef(t, real.Contains(ord), "ord %d", ord)
+				if f.Exact() {
+					require.Falsef(t, real.Contains(ord+1), "ord %d", ord+1)
+					continue
+				}
+				// Bloom filters can admit non-members. Probe every ordinal against
+				// each inserted key so a lookup routed to another member also fails.
+				exact := &docFilterMembership{seg: seg, f: noAllocMembershipFilter{target: vec.GetRawBytesAt(row)}}
+				for probe := range int64(docCount) {
+					require.Equalf(t, probe == ord, exact.Contains(probe), "probe ord %d, key ord %d", probe, ord)
+				}
+			}
+		})
+	}
 }
 
 // TestLoadedContainsPkTypes proves the loaded-docmap fast path probes bytes

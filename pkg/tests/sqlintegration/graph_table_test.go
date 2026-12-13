@@ -229,6 +229,13 @@ func TestGraphTableWorkedExample(t *testing.T) {
 			require.ElementsMatch(t, graph, graphRows(t, ctx, conn, managerJoins(tc.from, tc.hops, false)), name)
 		}
 
+		// The edge and both endpoints can use one employee scan. The other
+		// endpoint must still enforce manager_id = id in either orientation.
+		for _, hop := range []string{"-[is reports_to]-", "<-[is reports_to]-"} {
+			query := "select * from graph_table(org_graph match (a)" + hop + "(a) columns (a.name))"
+			require.Equal(t, []string{"Sol"}, graphRows(t, ctx, conn, query), hop)
+		}
+
 		types := graphColumnTypes(t, ctx, conn, managerChain("Alice", 1))
 		require.Len(t, types, 1)
 		require.Equal(t, "manager_name", types[0].Name())
