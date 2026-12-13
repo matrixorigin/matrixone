@@ -127,7 +127,7 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		require.True(t, guarded, "cleanup retired an unapplied delete")
 		require.Len(t, waitStarted, 1)
 		require.Equal(t, commitTS, <-waitStarted)
-		_, err := s.getCommittedTableCache(t.Context(), 42)
+		_, err := s.acquireTableCacheForEpoch(t.Context(), 42, 0, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
 
 		// The first wait times out at the cleanup budget. The second attempt
@@ -140,7 +140,7 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		pending := s.mu.destroyed[42].commitTS
 		s.mu.Unlock()
 		require.Equal(t, commitTS, pending)
-		_, err = s.getCommittedTableCache(t.Context(), 42)
+		_, err = s.acquireTableCacheForEpoch(t.Context(), 42, 0, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
 
 		waiter.NotifyLatestCommitTS(commitTS)

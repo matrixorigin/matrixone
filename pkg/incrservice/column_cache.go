@@ -86,12 +86,19 @@ func newColumnCache(
 	// The cache is still private. Consume its first completion even if the
 	// worker already cleared allocating, or a fast epoch rejection is lost.
 	if done := item.allocatingC; done != nil {
+		// Public callers wait separately and may cancel at any time. The
+		// allocator also receives ctx, but its transaction can commit just
+		// before cancellation. Always collect that result for publication.
+		var canceled <-chan struct{}
+		if !committed {
+			canceled = ctx.Done()
+		}
 		select {
 		case err := <-done:
 			if err != nil {
 				return nil, err
 			}
-		case <-ctx.Done():
+		case <-canceled:
 			return nil, ctx.Err()
 		}
 	}

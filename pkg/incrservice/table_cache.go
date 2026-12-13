@@ -20,10 +20,38 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
+
+// A build publishes one outcome to all callers waiting for the same
+// reservation. Its owner writes the result before closing ready.
+type tableCacheBuild struct {
+	ready chan struct{}
+	cache incrTableCache
+	err   error
+}
+
+func (b *tableCacheBuild) wait(ctx context.Context) error {
+	select {
+	case <-b.ready:
+		return b.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// The caller holds the lock protecting the current cache. A successful
+// build can be invalidated before a waiter resumes.
+func (b *tableCacheBuild) acquireLocked(ctx context.Context, current incrTableCache) (incrTableCache, error) {
+	if current == nil || current != b.cache {
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	current.acquire()
+	return current, nil
+}
 
 type tableCache struct {
 	logger  *log.MOLogger
