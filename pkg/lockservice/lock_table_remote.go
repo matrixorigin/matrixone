@@ -279,6 +279,9 @@ func (l *remoteLockTable) lock(
 
 	if err == nil {
 		if resp.NewBind != nil {
+			if s := opts.firstRemoteBind; s != nil && req.Method != pb.Method_TryLock {
+				s.releaseRedirectedBind(txn, l.bind)
+			}
 			txn.Unlock()
 			err = l.maybeHandleBindChanged(ctx, resp)
 			txn.Lock()

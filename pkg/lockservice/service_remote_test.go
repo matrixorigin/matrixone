@@ -3329,3 +3329,93 @@ func TestAsyncRemoteLockCompletionUsesPooledRequestSnapshot(t *testing.T) {
 		},
 	)
 }
+
+func TestFirstLockAfterOwnerRestart(t *testing.T) {
+	for _, route := range []string{"direct", "proxy", "forward", "forward-proxy"} {
+		t.Run(route, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner", "survivor", "source"}, func(alloc *lockTableAllocator, services []*service) {
+				owner, origin := services[0], services[1]
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				const table = uint64(1)
+				ts, uuid := parseServiceID(owner.serviceID)
+				old := alloc.Get(getServiceIdentifier(uuid, ts-1), 0, table, table, pb.Sharding_None)
+				require.True(t, old.Valid)
+				proxy := route == "proxy" || route == "forward-proxy"
+				origin.cfg.EnableRemoteLocalProxy = proxy
+				cached := origin.createLockTableByBind(old)
+				_, proxied := cached.(*localLockTableProxy)
+				require.Equal(t, proxy, proxied)
+				origin.tableGroups.set(0, table, cached)
+				txn := []byte("first-ddl")
+				defer func() { assert.NoError(t, origin.Unlock(ctx, txn, timestamp.Timestamp{})) }()
+				opts := pb.LockOptions{Granularity: pb.Granularity_Row, Mode: pb.LockMode_Exclusive, Policy: pb.WaitPolicy_Wait}
+				caller := origin
+				if route == "forward" || route == "forward-proxy" {
+					caller = services[2]
+					opts.ForwardTo = origin.serviceID
+				}
+				if proxy {
+					opts.Mode = pb.LockMode_Shared
+				}
+				rows := [][]byte{[]byte("database")}
+				_, err := caller.Lock(ctx, table, rows, txn, opts)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), "%v", err)
+				require.False(t, owner.activeTxnHolder.hasActiveTxn(txn))
+				origin.mu.RLock()
+				_, retained := origin.mu.remoteBindRefs[makeRemoteBindKey(old)]
+				origin.mu.RUnlock()
+				require.False(t, retained)
+				result, err := caller.Lock(ctx, table, rows, txn, opts)
+				require.NoError(t, err)
+				require.Equal(t, owner.serviceID, result.LockedOn.ServiceID)
+				require.Greater(t, result.LockedOn.Version, old.Version)
+				require.True(t, owner.activeTxnHolder.hasActiveTxn(txn))
+			})
+		})
+	}
+}
+
+func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
+	for _, scenario := range []string{"overlap", "grant", "unknown", "closing", "other table"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := &service{}
+			bind := pb.LockTable{ServiceID: "owner", Table: 1, Version: 1, Valid: true}
+			txn := &activeTxn{RWMutex: &sync.RWMutex{}, lockHolders: make(map[uint32]*tableLockHolder)}
+			s.bindChangeMu.RLock()
+			defer s.bindChangeMu.RUnlock()
+			txn.Lock()
+			defer txn.Unlock()
+			var first lockAdmission
+			require.True(t, s.acquireRemoteTxnBindRef(txn, bind, &first))
+			require.Same(t, s, first.firstRemoteBind)
+
+			h := txn.lockHolders[bind.Group]
+			switch scenario {
+			case "other table":
+				other := bind
+				other.Table++
+				require.True(t, s.acquireRemoteTxnBindRef(txn, other, &lockAdmission{}))
+				s.releaseRedirectedBind(txn, bind)
+				require.NotContains(t, h.tableBindIntents, bind.Table)
+				require.NotContains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
+				require.Equal(t, other, h.tableBindIntents[other.Table])
+				require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(other))
+				return
+			case "overlap":
+				var next lockAdmission
+				require.True(t, s.acquireRemoteTxnBindRef(txn, bind, &next))
+				require.Nil(t, next.firstRemoteBind)
+			case "grant":
+				h.tableBinds[bind.Table] = bind
+			case "unknown":
+				txn.markRemoteUnlockRequiredLocked(bind.Group, bind.Table)
+			case "closing":
+				txn.closing.Store(true)
+			}
+			s.releaseRedirectedBind(txn, bind)
+			require.Equal(t, bind, h.tableBindIntents[bind.Table])
+			require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
+		})
+	}
+}

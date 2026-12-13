@@ -624,6 +624,7 @@ func (s *service) Lock(
 		rows,
 		LockOptions{
 			LockOptions:     options,
+			firstRemoteBind: admission.firstRemoteBind,
 			replaceTxnLocks: replaceTxnLocks,
 			originalRows:    originalRows,
 			originalOptions: originalOptions,
@@ -1507,7 +1508,7 @@ func (s *service) acquireTxnBindRef(
 	admission *lockAdmission,
 ) error {
 	if bind.ServiceID != s.serviceID {
-		if !s.acquireRemoteTxnBindRef(txn, bind) {
+		if !s.acquireRemoteTxnBindRef(txn, bind, admission) {
 			return ErrLockTableBindChanged
 		}
 		return nil
@@ -1550,7 +1551,7 @@ func (s *service) detachRejectedRemoteBind(bind pb.LockTable) {
 // heartbeat eligibility of an exact remote bind. The caller holds txn's mutex
 // and bindChangeMu for reading, so an invalidation cannot fence existing users
 // between this check and publication of the new intent/ref pair.
-func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable) bool {
+func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, admission *lockAdmission) bool {
 	key := makeRemoteBindKey(bind)
 	if holder := txn.lockHolders[bind.Group]; holder != nil {
 		if recorded, ok := holder.tableBindIntents[bind.Table]; ok {
@@ -1560,7 +1561,17 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable) boo
 			s.mu.RLock()
 			ref, exists := s.mu.remoteBindRefs[key]
 			s.mu.RUnlock()
-			return exists && !ref.invalidated
+			if !exists || ref.invalidated {
+				return false
+			}
+			if _, held := holder.tableBinds[bind.Table]; !held {
+				extra := holder.ensureExtra()
+				if extra.sharedBindIntents == nil {
+					extra.sharedBindIntents = make(map[uint64]struct{})
+				}
+				extra.sharedBindIntents[bind.Table] = struct{}{}
+			}
+			return true
 		}
 	}
 
@@ -1576,7 +1587,33 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable) boo
 	if s.mu.remoteBindRefs == nil {
 		s.mu.remoteBindRefs = make(map[remoteBindKey]remoteBindRef)
 	}
+	admission.firstRemoteBind = s
 	return s.acquireRemoteBindRefLocked(key, bind)
+}
+
+// A NewBind response rejects the request before admission. Only retire a
+// freshly published intent while it is still exclusive to that request.
+// The caller holds txn's mutex, as in acquireRemoteTxnBindRef.
+func (s *service) releaseRedirectedBind(txn *activeTxn, bind pb.LockTable) {
+	if txn.closing.Load() {
+		return
+	}
+	h := txn.lockHolders[bind.Group]
+	if h == nil || !h.tableBindIntents[bind.Table].Equal(bind) {
+		return
+	}
+	if _, held := h.tableBinds[bind.Table]; held || txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
+		return
+	}
+	if h.extra != nil {
+		if _, shared := h.extra.sharedBindIntents[bind.Table]; shared {
+			return
+		}
+	}
+	delete(h.tableBindIntents, bind.Table)
+	s.mu.Lock()
+	s.releaseRemoteBindRefLocked(bind)
+	s.mu.Unlock()
 }
 
 func (s *service) acquireRemoteBindRef(bind pb.LockTable) bool {
@@ -1761,10 +1798,11 @@ func (s *service) canLockOnServiceStatusLocked(
 }
 
 type lockAdmission struct {
-	preDrain     bool
-	reservedBind pb.LockTable
-	reserved     bool
-	serviceCtx   context.Context
+	firstRemoteBind *service
+	preDrain        bool
+	reservedBind    pb.LockTable
+	reserved        bool
+	serviceCtx      context.Context
 }
 
 func (a *lockAdmission) consume(bind pb.LockTable) bool {

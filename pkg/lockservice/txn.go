@@ -50,6 +50,9 @@ type tableLockHolder struct {
 }
 
 type tableLockHolderExtra struct {
+	// Only overlapping remote attempts without a recorded grant need this
+	// marker. A redirect for one cannot settle another request on that table.
+	sharedBindIntents    map[uint64]struct{}
 	nonCoarsenableTables map[uint64]struct{}
 	// coarsenedTables records authoritative owner tables whose exact Exclusive
 	// ownership has already crossed the cumulative key budget and committed as
@@ -127,6 +130,7 @@ func (h *tableLockHolder) uncertainLockKeys() map[uint64]map[string]struct{} {
 
 func (h *tableLockHolder) clearExtraIfEmpty() {
 	if h.extra != nil &&
+		len(h.extra.sharedBindIntents) == 0 &&
 		len(h.extra.nonCoarsenableTables) == 0 &&
 		len(h.extra.coarsenedTables) == 0 &&
 		len(h.extra.ownerLocalWaitSnapshots) == 0 &&
