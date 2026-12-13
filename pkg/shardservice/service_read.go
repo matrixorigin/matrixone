@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/shard"
@@ -99,39 +100,59 @@ func (s *service) validateRemoteReadCompatibility(
 	)
 }
 
+// locateShards returns a read cache that holds the shards to read. A miss runs
+// an internal query and an RPC, and may wait for the shard to be created. None
+// of that is the reader's own work, so the whole lookup is its wait.
+func (s *service) locateShards(
+	ctx context.Context,
+	tableID uint64,
+	shardID uint64,
+) (*readCache, error) {
+	wait := fileservice.ReadWaitTrackerFromContext(ctx)
+	defer wait.Stop(wait.Start())
+
+	for {
+		cache, err := s.getShards(tableID)
+		if err != nil {
+			return nil, err
+		}
+		if shardID == 0 ||
+			cache.hasShard(tableID, shardID) {
+			return cache, nil
+		}
+
+		// remove old read cache
+		s.removeReadCache(tableID)
+
+		// shards updated, create new allocated
+		s.createC <- tableID
+
+		// wait shard created
+		err = s.waitShardCreated(
+			ctx,
+			tableID,
+			shardID,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// Read reports the time it blocks to the read wait tracker of ctx: the shard
+// lookup, the RPCs, and the wait for a local replica's log. The rest is work of
+// the caller: req.Apply decodes the result, and a local replica reads and
+// encodes it here. The storage reads of a local replica report their own waits.
 func (s *service) Read(
 	ctx context.Context,
 	req ReadRequest,
 	opts ReadOptions,
 ) error {
+	wait := fileservice.ReadWaitTrackerFromContext(ctx)
 	fn := func() (bool, error) {
-		var cache *readCache
-		var err error
-		for {
-			cache, err = s.getShards(req.TableID)
-			if err != nil {
-				return false, err
-			}
-			if opts.shardID == 0 ||
-				cache.hasShard(req.TableID, opts.shardID) {
-				break
-			}
-
-			// remove old read cache
-			s.removeReadCache(req.TableID)
-
-			// shards updated, create new allocated
-			s.createC <- req.TableID
-
-			// wait shard created
-			err = s.waitShardCreated(
-				ctx,
-				req.TableID,
-				opts.shardID,
-			)
-			if err != nil {
-				return false, err
-			}
+		cache, err := s.locateShards(ctx, req.TableID, opts.shardID)
+		if err != nil {
+			return false, err
 		}
 
 		selected := newSlice()
@@ -178,15 +199,16 @@ func (s *service) Read(
 
 		for _, i := range remoteShards {
 			shard := selected.values[i]
-			f, e := s.remote.client.AsyncSend(
-				ctx,
-				s.newReadRequest(
-					shard,
-					req.Method,
-					req.Param,
-					opts.readAt,
-				),
+			request := s.newReadRequest(
+				shard,
+				req.Method,
+				req.Param,
+				opts.readAt,
 			)
+			// Sending waits for a connection, or for room in its send queue.
+			start := wait.Start()
+			f, e := s.remote.client.AsyncSend(ctx, request)
+			wait.Stop(start)
 			if e != nil {
 				s.maybeRemoveReadCache(req.TableID, e)
 				if i == 0 {
@@ -232,7 +254,9 @@ func (s *service) Read(
 
 		var resp *pb.Response
 		for _, f := range futures.values {
+			start := wait.Start()
 			v, e := f.Get()
+			wait.Stop(start)
 			if e == nil {
 				resp = v.(*pb.Response)
 				resp, e = s.unwrapError(resp, e)
@@ -276,10 +300,14 @@ func (s *service) doRead(
 		return nil, err
 	}
 
-	if err := s.storage.WaitLogAppliedAt(
+	wait := fileservice.ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
+	err := s.storage.WaitLogAppliedAt(
 		ctx,
 		readAt,
-	); err != nil {
+	)
+	wait.Stop(start)
+	if err != nil {
 		return nil, err
 	}
 
