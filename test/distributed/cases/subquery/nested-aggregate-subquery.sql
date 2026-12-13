@@ -123,5 +123,12 @@ select o.grp, sum((select count(*) from nested_agg_inner i where i.outer_id = o.
 from nested_agg_outer o where o.id = @nested_agg_filter group by o.grp;
 set @nested_agg_filter = null;
 
+-- #34519: neither a rejected group nor a skipped row compares equal to zero.
+update nested_agg_outer set name = 'wrong'
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1) = 0;
+delete from nested_agg_outer
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1 offset 1) = 0;
+select id, name from nested_agg_outer order by id;
+
 drop table nested_agg_inner;
 drop table nested_agg_outer;

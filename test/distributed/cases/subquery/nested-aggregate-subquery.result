@@ -169,5 +169,16 @@ from nested_agg_outer o where o.id = @nested_agg_filter group by o.grp;
 grp	mixed_inputs
 1	3
 set @nested_agg_filter = null;
+update nested_agg_outer set name = 'wrong'
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1) = 0;
+delete from nested_agg_outer
+where (select count(*) from nested_agg_inner i where i.outer_id = nested_agg_outer.grp having count(*) > 0 limit 1 offset 1) = 0;
+select id, name from nested_agg_outer order by id;
+id	name
+1	c
+2	a
+3	b
+4	d
+5	e
 drop table nested_agg_inner;
 drop table nested_agg_outer;
