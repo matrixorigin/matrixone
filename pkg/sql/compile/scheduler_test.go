@@ -161,7 +161,7 @@ func (panicWorkStateCluster) GetCNServiceWithoutWorkingState(
 }
 
 func TestScheduleSessionAESKeepsDistributedWorkers(t *testing.T) {
-	for _, mode := range []string{"", "aes-128-ecb", "aes-128-cbc"} {
+	for _, mode := range []string{"", "aes-128-ecb", "aes-256-cbc"} {
 		for _, id := range []int64{function.AES_ENCRYPT, function.AES_DECRYPT} {
 			c := NewMockCompile(t)
 			c.addr, c.ncpu = "coordinator:6001", 6
