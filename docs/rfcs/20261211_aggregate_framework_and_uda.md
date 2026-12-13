@@ -462,12 +462,14 @@ keeps SUM's state, in SUM's type for every argument type, plus a count, so AVG a
 SUM overflow alike. Before, AVG chose its own accumulator: int64 for INT where SUM
 uses Decimal128, Decimal128 for DECIMAL(17..28) where SUM uses Decimal256, and
 Decimal256 for an integer with a constant expression's precision. `finishAvg` is
-AVG's one finalization, and `avgFinalFor` is gone. A group operator finishes every
-AVG without DISTINCT from a SUM and a COUNT (`PlanGroupAggregates`), shared with
-the query's own SUM or COUNT of the argument; the AVG executor remains for windows
-and DISTINCT. On 20M rows into 8192 groups, AVG over DECIMAL(18,2) and
-DECIMAL(25,2) costs 5-10% more than before, because it now pays for SUM's
-Decimal256 state; AVG over INT and DECIMAL(15,2) is 5-10% faster.
+AVG's one finalization, and `avgFinalFor` is gone. Since the states are the same,
+a group operator may finish an AVG without DISTINCT from a SUM and a COUNT
+(`PlanGroupAggregates`), and does so where that is faster: when SUM over the
+argument has a count-free executor (`groupSum64`, `groupSum128`), or when the query
+already has that SUM. Otherwise the AVG executor, which fills the sum and the
+count in one pass, is faster; it fills a decimal sum in an int64 until the sum
+overflows, as SUM's executor does. BenchmarkAvgQuery compares both for each
+argument type. AVG over DECIMAL(17..28) now pays for SUM's Decimal256 state.
 
 Rewrites that are semantically about one builtin stay. Examples are COUNT(*)
 witness, MIN/MAX via statistics and `left_join_count`. They switch on **fid**, not

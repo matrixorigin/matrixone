@@ -1117,7 +1117,7 @@ func (exec *sumAvgDecExec[A, S]) batchFillSum(offset int, groups []uint64, vecto
 		return nil
 	}
 	if exec.mayHoldNarrow {
-		done := exec.batchFillSumNarrow(offset, groups, vec)
+		done := exec.batchFillNarrowRows(offset, groups, vec)
 		if done == n {
 			return nil
 		}
@@ -1249,6 +1249,16 @@ func (exec *sumAvgDecExec[A, S]) batchFillAvg(offset int, groups []uint64, vecto
 	n := len(groups)
 	if n == 0 {
 		return nil
+	}
+	if exec.mayHoldNarrow {
+		done := exec.batchFillNarrowRows(offset, groups, vec)
+		if done == n {
+			return nil
+		}
+		if err := exec.widenNarrowChunks(); err != nil {
+			return err
+		}
+		offset, groups, n = offset+done, groups[done:], n-done
 	}
 	argScale := exec.aggInfo.argTypes[0].Scale
 	args, selection, isConst := fixedAggregateInput[A](vec)

@@ -128,9 +128,10 @@ func TestPlanGroupAggregates(t *testing.T) {
 			agg(AggIdOfMin, 0), agg(AggIdOfAvg, 0), agg(AggIdOfCountStar, 1), agg(AggIdOfAvg, 1), agg(AggIdOfSum, 1), agg(AggIdOfMax, 3), agg(AggIdOfAvg, 3),
 		}, "min(0) sum(0) count(0) starcount(1) sum(1) nulls(1) max(3) sum(3) nulls(3)"},
 		{"avg of a double beside its sum", []AggFuncExecExpression{agg(AggIdOfAvg, 3), agg(AggIdOfSum, 3)}, "sum(3) count(3)"},
-		// AVG keeps SUM's state, so every AVG is finished from a SUM and a
-		// COUNT, whatever executor the SUM runs on.
-		{"avg alone of an int and a wide decimal", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfAvg, 4)}, "sum(2) count(2) sum(4) count(4)"},
+		// SUM over INT runs on a count-free executor. SUM over DECIMAL(18,2)
+		// runs on the executor AVG has, which fills the sum and the count
+		// together faster than SUM and COUNT apart.
+		{"avg alone of an int and a wide decimal", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfAvg, 4)}, "sum(2) count(2) avg(4)"},
 		{"avg beside the wider sum", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfSum, 2), agg(AggIdOfSum, 4), agg(AggIdOfAvg, 4)}, "sum(2) count(2) sum(4) count(4)"},
 		{"no avg", []AggFuncExecExpression{agg(AggIdOfSum, 0), agg(AggIdOfCountColumn, 0), agg(AggIdOfSum, 0)}, "sum(0) count(0) sum(0)"},
 		{"a distinct aggregate", []AggFuncExecExpression{agg(AggIdOfAvg, 0), distinct}, "avg(0) distinct count(1)"},
@@ -264,12 +265,12 @@ func TestPlanGroupAggregatesArgumentsThatAreNotRepeatable(t *testing.T) {
 			"sum(9) nulls(9) sum(3) nulls(3) starcount(9)", []int{0, 1, 2, 2, 1}},
 		// Two counts share a count of rows, which uses the evaluation of the
 		// first; each counts the NULL rows of its own evaluation.
-		// An AVG that cannot share the query's SUM still runs a SUM and a
-		// COUNT of its own, over its own evaluation.
+		// SUM over DECIMAL(18,2) runs on the executor AVG has, so its AVG is
+		// derived only to share the query's SUM, which it cannot share here.
 		{"avg beside the sum of a wide decimal", []AggFuncExecExpression{agg(AggIdOfSum, 8), agg(AggIdOfAvg, 8)},
-			"sum(8) sum(8) count(8)", []int{0, 1, 1}},
+			"sum(8) avg(8)", nil},
 		{"avg of a wide decimal in a derived list", []AggFuncExecExpression{agg(AggIdOfSum, 8), agg(AggIdOfAvg, 8), agg(AggIdOfAvg, 3)},
-			"sum(8) sum(8) nulls(8) sum(3) nulls(3) starcount(8)", []int{0, 1, 1, 3, 3, 1}},
+			"sum(8) avg(8) sum(3) count(3)", []int{0, 1, 2, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := PlanGroupAggregates(tc.aggs, groupPlanRepeatable)
@@ -313,15 +314,20 @@ func TestGroupOutputsFreesEverythingOnError(t *testing.T) {
 }
 
 // TestPlanGroupAggregatesAvgAlone: an AVG alone is finished from SUM and
-// COUNT, and returns what the AVG executor returns, to the bit for FLOAT and
-// DOUBLE.
+// COUNT exactly where its SUM runs on a count-free executor, and then
+// returns what the AVG executor returns, to the bit for FLOAT and DOUBLE.
 func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
 	derived := 0
 	for _, arg := range avgFromSumArgs() {
 		t.Run(arg.typ.String(), func(t *testing.T) {
 			aggs := []AggFuncExecExpression{MakeAggFunctionExpression(AggIdOfAvg, false, groupPlanColumn(0, arg.typ), nil)}
 			run := PlanGroupAggregates(aggs, groupPlanRepeatable)
-			require.True(t, run.Derived())
+			sum := []types.Type{arg.typ}
+			countFree := groupSum128(AggIdOfSum, false, sum) || groupSum64(AggIdOfSum, false, sum)
+			require.Equal(t, countFree, run.Derived())
+			if !run.Derived() {
+				return
+			}
 			derived++
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
@@ -369,13 +375,17 @@ func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
 }
 
 // TestPlanGroupAggregatesWideDecimalAvg: AVG over a DECIMAL256 wider than
-// avgFromSumMaxDecimal256Width keeps its own executor, since SUM over the
-// same values can fail its result check where their average fits: two
-// values of 9e64 sum to 66 digits, beyond SUM's DECIMAL(65).
+// avgFromSumMaxDecimal256Width keeps its own executor even beside its SUM,
+// since SUM over the same values can fail its result check where their
+// average fits: two values of 9e64 sum to 66 digits, beyond SUM's
+// DECIMAL(65).
 func TestPlanGroupAggregatesWideDecimalAvg(t *testing.T) {
 	for width, derived := range map[int32]bool{avgFromSumMaxDecimal256Width: true, avgFromSumMaxDecimal256Width + 1: false, 65: false} {
 		typ := types.New(types.T_decimal256, width, 0)
-		aggs := []AggFuncExecExpression{MakeAggFunctionExpression(AggIdOfAvg, false, groupPlanColumn(0, typ), nil)}
+		aggs := []AggFuncExecExpression{
+			MakeAggFunctionExpression(AggIdOfSum, false, groupPlanColumn(0, typ), nil),
+			MakeAggFunctionExpression(AggIdOfAvg, false, groupPlanColumn(0, typ), nil),
+		}
 		require.Equal(t, derived, PlanGroupAggregates(aggs, groupPlanRepeatable).Derived(), "width %d", width)
 	}
 

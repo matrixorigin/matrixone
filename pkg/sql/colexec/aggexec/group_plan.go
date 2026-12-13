@@ -90,7 +90,7 @@ func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Exp
 			return asIs
 		}
 		shared[i] = repeatableArguments(agg.argExpressions, repeatable)
-		derives = derives || avgFromSumOf(agg)
+		derives = derives || avgFromSumOf(aggs, i, shared[i])
 		switch {
 		case sharesCount(agg):
 			counts++
@@ -112,7 +112,7 @@ func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Exp
 		agg := &aggs[i]
 		args := agg.argExpressions
 		switch {
-		case avgFromSumOf(agg):
+		case avgFromSumOf(aggs, i, shared[i]):
 			sum := derived.sumOrCount(AggIdOfSum, args, shared[i], -1)
 			derived.outputs[i] = groupOutput{
 				run:   sum,
@@ -248,19 +248,38 @@ func repeatableArguments(args []*plan.Expr, repeatable func(*plan.Expr) bool) bo
 	return true
 }
 
-// avgFromSumOf reports whether agg is an AVG that is finished from a SUM
-// and a COUNT: every AVG of a list without DISTINCT, since AVG keeps SUM's
-// state and a count, and the SUM and COUNT executors fill no slower than
-// the AVG executor (BenchmarkAvgQuery). The exception is a DECIMAL256
-// argument wider than avgFromSumMaxDecimal256Width: SUM checks its result
-// against min(width+22, 65) digits, which a sum of such values can exceed
-// although their average fits, so its AVG keeps its own executor.
-func avgFromSumOf(agg *AggFuncExecExpression) bool {
+// avgFromSumOf reports whether aggs[i] is an AVG that is finished from a
+// SUM and a COUNT, which give what the AVG executor gives since AVG keeps
+// SUM's state and a count. It is when that is faster (BenchmarkAvgQuery):
+//   - SUM over the argument has a count-free executor (groupSum64,
+//     groupSum128), which fills faster than the AVG executor;
+//   - or the list has that SUM already, and shared, whether the argument is
+//     repeatable, says the AVG can read it. The SUM is then filled once.
+//
+// Otherwise the AVG executor, which fills the sum and the count together,
+// is faster than SUM and COUNT apart. Never for a DECIMAL256 argument wider
+// than avgFromSumMaxDecimal256Width: SUM checks its result against
+// min(width+22, 65) digits, which a sum of such values can exceed although
+// their average fits.
+func avgFromSumOf(aggs []AggFuncExecExpression, i int, shared bool) bool {
+	agg := &aggs[i]
 	if agg.aggID != AggIdOfAvg || agg.isDistinct || agg.extraConfig != nil || len(agg.argExpressions) != 1 {
 		return false
 	}
-	arg := agg.argExpressions[0].Typ
-	return types.T(arg.Id) != types.T_decimal256 || arg.Width <= avgFromSumMaxDecimal256Width
+	arg := types.MustTypeFromPlan(agg.argExpressions[0].Typ)
+	if arg.Oid == types.T_decimal256 && arg.Width > avgFromSumMaxDecimal256Width {
+		return false
+	}
+	if sum := []types.Type{arg}; groupSum128(AggIdOfSum, false, sum) || groupSum64(AggIdOfSum, false, sum) {
+		return true
+	}
+	for j := range aggs {
+		if shared && aggs[j].aggID == AggIdOfSum && !aggs[j].isDistinct && aggs[j].extraConfig == nil &&
+			sameArguments(aggs[j].argExpressions, agg.argExpressions) {
+			return true
+		}
+	}
+	return false
 }
 
 // avgFromSumMaxDecimal256Width is the widest DECIMAL256 argument whose SUM
