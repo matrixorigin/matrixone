@@ -3905,12 +3905,32 @@ func TestLoadFileDatalink(t *testing.T) {
 				[]string{"12345678"},
 				[]bool{false}),
 		},
+		{
+			info: "datalink ranges crossing and beyond EOF",
+			inputs: []FunctionTestInput{
+				NewFunctionTestInput(types.T_datalink.ToType(),
+					[]string{datalinkPath + "?offset=1000&size=100", datalinkPath + "?offset=2&size=1000"},
+					nil),
+			},
+			expect: NewFunctionTestResult(types.T_text.ToType(), false,
+				[]string{"", "345678"},
+				[]bool{true, false}),
+		},
+		{
+			info: "constant datalink beyond EOF",
+			inputs: []FunctionTestInput{
+				NewFunctionTestConstInput(types.T_datalink.ToType(),
+					[]string{datalinkPath + "?offset=1000&size=100"}, nil),
+			},
+			expect: NewFunctionTestResult(types.T_text.ToType(), false,
+				[]string{""}, []bool{true}),
+		},
 	}
 
 	for _, tc := range testCases {
 		fcTC := NewFunctionTestCase(proc,
 			tc.inputs, tc.expect, LoadFileDatalink)
-		s, info := fcTC.Run()
+		s, info := fcTC.RunAndFree()
 		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
 	}
 }

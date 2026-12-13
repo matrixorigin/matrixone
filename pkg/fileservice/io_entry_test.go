@@ -17,10 +17,14 @@ package fileservice
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"strings"
 	"testing"
 	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIOEntriesReader(t *testing.T) {
@@ -61,6 +65,127 @@ func TestIOEntriesReader(t *testing.T) {
 	}
 	assert.Nil(t, iotest.TestReader(newIOEntriesReader(ctx, entries), []byte("abc")))
 
+}
+
+func TestReadToWriterPreservesFinalSourceError(t *testing.T) {
+	sentinel := errors.New("invalid source checksum")
+	var out bytes.Buffer
+	e := IOEntry{Size: 3, WriterForRead: &out, ToCacheData: exactReadTestDecoder(3)}
+	src := readerFunc(func(p []byte) (int, error) { return copy(p, "abc"), sentinel })
+	err := e.readToWriter(t.Context(), src, DefaultCacheDataAllocator(), "object")
+	assert.ErrorIs(t, err, sentinel)
+	assert.Equal(t, "abc", out.String())
+	assert.Nil(t, e.CachedData)
+}
+
+func TestReadAtMostEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		size      int64
+		atMost    bool
+		sourceErr error
+		want      string
+		wantErr   error
+	}{
+		{name: "bounded", size: 2, atMost: true, want: "ab"},
+		{name: "short at most", size: 5, atMost: true, want: "abc"},
+		{name: "short exact", size: 5, want: "abc", wantErr: io.ErrUnexpectedEOF},
+		{name: "unbounded", size: -1, atMost: true, want: "abc"},
+		{name: "source truncated", size: 5, atMost: true, sourceErr: io.ErrUnexpectedEOF, want: "abc", wantErr: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r io.ReadCloser
+			entry := IOEntry{Size: tc.size, ReadCloserForRead: &r}
+			if tc.atMost {
+				entry = ReadAtMostEntry(0, tc.size, &r)
+			}
+			var src io.Reader = strings.NewReader("abc")
+			if tc.sourceErr != nil {
+				src = io.MultiReader(src, readerFunc(func([]byte) (int, error) { return 0, tc.sourceErr }))
+			}
+			entry.setReadCloser(t.Context(), io.NopCloser(src), DefaultCacheDataAllocator())
+			got, err := io.ReadAll(r)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.want, string(got))
+			require.NoError(t, r.Close())
+		})
+	}
+}
+
+func TestReadAtMostEntryPreservesCloseError(t *testing.T) {
+	closeErr := errors.New("close failed")
+	closes := 0
+	var r io.ReadCloser
+	entry := ReadAtMostEntry(0, 5, &r)
+	entry.setReadCloser(t.Context(), &readCloser{
+		r: strings.NewReader("abc"),
+		closeFunc: func() error {
+			closes++
+			return closeErr
+		},
+	}, DefaultCacheDataAllocator())
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, "abc", string(got))
+	require.ErrorIs(t, r.Close(), closeErr)
+	require.ErrorIs(t, r.Close(), closeErr)
+	require.Equal(t, 1, closes)
+}
+
+func TestReadFromBytesPreservesEmptyBuffer(t *testing.T) {
+	backing := make([]byte, 4)
+	for _, tc := range []struct {
+		name    string
+		initial []byte
+	}{
+		{name: "no buffer"},
+		{name: "existing buffer", initial: backing[:0]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := IOEntry{Size: -1, Data: tc.initial}
+			require.NoError(t, entry.readFromBytes(t.Context(), []byte{}, DefaultCacheDataAllocator()))
+			require.NotNil(t, entry.Data)
+			require.Empty(t, entry.Data)
+			if tc.initial != nil {
+				entry.Data[:1][0] = 42
+				require.Equal(t, byte(42), backing[0])
+			}
+		})
+	}
+}
+
+func TestMemoryFSReadAtMost(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewMemoryFS("memory", CacheConfig{}, nil)
+	require.NoError(t, err)
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: 4, Data: []byte("abcd")}}}))
+	for _, tc := range []struct {
+		name         string
+		offset, size int64
+		want         string
+	}{
+		{"inside", 1, 2, "bc"},
+		{"cross EOF", 1, 8, "bcd"},
+		{"at EOF", 4, 8, ""},
+		{"beyond EOF", 8, 8, ""},
+		{"to EOF", 4, -1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r io.ReadCloser
+			v := &IOVector{FilePath: "object", Entries: []IOEntry{ReadAtMostEntry(tc.offset, tc.size, &r)}}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			got, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(got))
+			require.NoError(t, r.Close())
+		})
+	}
+	// Unknown-length reads at EOF worked before the shared extent refactor.
+	v := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 4, Size: -1}}}
+	defer v.Release()
+	require.NoError(t, fs.Read(ctx, v))
+	require.Empty(t, v.Entries[0].Data)
 }
 
 func TestIOEntryString(t *testing.T) {

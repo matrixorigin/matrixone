@@ -51,9 +51,10 @@ func ReadExtent(
 	}
 
 	ioVec.Entries[0] = fileservice.IOEntry{
-		Offset:      int64(extent.Offset()),
-		Size:        int64(extent.Length()),
-		ToCacheData: factory(int64(extent.OriginSize()), extent.Alg()),
+		Offset:         int64(extent.Offset()),
+		Size:           int64(extent.Length()),
+		CachedDataSize: int64(extent.OriginSize()),
+		ToCacheData:    factory(int64(extent.OriginSize()), extent.Alg()),
 	}
 	if err = fs.Read(ctx, ioVec); err != nil {
 		ioVec.ReleaseReadResultOnError()
@@ -228,10 +229,7 @@ func readOneBlockWithMeta(
 		ext := col.Location()
 		entry := newColumnIOEntry(ext, factory)
 		if shareDecode && len(seqnums) == 1 && len(typs) == 1 && typs[0].Oid.IsArrayRelate() {
-			entry.DecodeSharing = fileservice.DecodeSharing{
-				Codec:      "objectio-validated-column-v1",
-				Parameters: [2]uint64{uint64(ext.Alg()), uint64(ext.OriginSize())},
-			}
+			entry.ShareDecoded = true
 		}
 		ioVec.Entries = append(ioVec.Entries, entry)
 	}
@@ -394,12 +392,7 @@ func ReadBlocksAllColumns(
 func appendBlockColumnEntries(entries []fileservice.IOEntry, block BlockObject, cols []uint16) []fileservice.IOEntry {
 	for _, seqnum := range cols {
 		ext := block.ColumnMeta(seqnum).Location()
-		entries = append(entries, fileservice.IOEntry{
-			Offset:         int64(ext.Offset()),
-			Size:           int64(ext.Length()),
-			CachedDataSize: int64(ext.OriginSize()),
-			ToCacheData:    constructorFactory(int64(ext.OriginSize()), ext.Alg()),
-		})
+		entries = append(entries, newColumnIOEntry(ext, columnCacheConstructorFactory))
 	}
 	return entries
 }
@@ -407,9 +400,11 @@ func appendBlockColumnEntries(entries []fileservice.IOEntry, block BlockObject, 
 func decodeBlockColumns(entries []fileservice.IOEntry) (*batch.Batch, error) {
 	bat := batch.NewWithSize(len(entries))
 	for i, entry := range entries {
-		// always copy to avoid memory leak
-		bs := slices.Clone(entry.CachedData.Bytes())
-		obj, err := Decode(bs)
+		buf, trusted := vectorCacheDataBytes(entry.CachedData)
+		if !trusted {
+			buf = slices.Clone(buf) // Batches outlive the IOVector.
+		}
+		obj, err := decode(buf, trusted)
 		if err != nil {
 			return nil, err
 		}

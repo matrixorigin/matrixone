@@ -286,11 +286,18 @@ func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (r 
 	reader = f
 
 	if min != nil {
-		pos, err := f.Seek(*min, io.SeekStart)
+		seekTo := *min
+		if seekTo >= 0 {
+			info := f.Stat()
+			if !info.IsDir() && seekTo > info.Size() {
+				seekTo = info.Size()
+			}
+		}
+		pos, err := f.Seek(seekTo, io.SeekStart)
 		if err != nil {
 			return nil, err
 		}
-		if pos != *min {
+		if pos != seekTo {
 			return nil, moerr.NewEmptyRangeNoCtx(key)
 		}
 	}

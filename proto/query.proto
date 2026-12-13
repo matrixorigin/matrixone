@@ -492,6 +492,8 @@ message CacheKey {
   string Path = 1;
   int64 Offset = 2;
   int64 Sz = 3;
+  // Empty selects the canonical representation of this storage extent.
+  string Representation = 4;
 }
 
 message CacheKeys {
@@ -507,6 +509,8 @@ message RequestCacheKey {
 message GetCacheDataRequest {
   // RequestCacheKey is the requested cache key.
   repeated RequestCacheKey RequestCacheKey = 1;
+  // Peers must agree on cache identity before exchanging converted data.
+  bool MatchRepresentation = 2;
 }
 
 // ResponseCacheData is the response of cached data.
@@ -519,6 +523,7 @@ message ResponseCacheData {
 // GetCacheDataResponse is the response of get cache data.
 message GetCacheDataResponse {
   repeated ResponseCacheData ResponseCacheData = 1;
+  bool MatchedRepresentation = 2;
 }
 
 message GetStatsInfoRequest {

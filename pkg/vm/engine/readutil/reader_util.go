@@ -67,7 +67,8 @@ func NewSimpleReader(
 			fs: fs,
 			ts: ts,
 		},
-		source: ds,
+		source:         ds,
+		lateScanPolicy: fileservice.MemoryCacheNoEvict,
 	}
 	r.columns.phyAddrPos = -1
 	for _, opt := range opts {
