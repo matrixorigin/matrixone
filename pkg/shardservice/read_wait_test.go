@@ -17,6 +17,8 @@ package shardservice
 import (
 	"context"
 	"errors"
+	goruntime "runtime"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -140,10 +142,27 @@ func TestReadReportsOnlyBlockingAsWait(t *testing.T) {
 	}
 }
 
-// The wait of a remote read is the time until the response arrives. Decoding it
-// is not part of it. This test uses real RPCs and so the real clock.
+// waitingForReadResponse reports whether a goroutine in service.Read is inside
+// Future.Get for a remote replica's response, so its wait interval has started.
+// Only the stack shows this. The shard lookup also waits for a response.
+func waitingForReadResponse() bool {
+	buf := make([]byte, 1<<20)
+	n := goruntime.Stack(buf, true)
+	for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+		if strings.Contains(stack, "shardservice.(*service).Read") &&
+			strings.Contains(stack, "morpc.(*Future).Get(") &&
+			!strings.Contains(stack, "shardservice.(*service).locateShards(") {
+			return true
+		}
+	}
+	return false
+}
+
+// The wait of a remote read lasts until the response arrives. Decoding it is
+// not part of it. This test uses real RPCs and so the real clock: it releases
+// the response only after it sees the reader wait, and compares the tracker with
+// times measured inside that wait, so a slow scheduler cannot fail it.
 func TestRemoteReadReportsOnlyResponseAsWait(t *testing.T) {
-	const remoteTime, decodeTime = 200 * time.Millisecond, 300 * time.Millisecond
 	runServicesTest(
 		t,
 		"cn1,cn2",
@@ -153,25 +172,36 @@ func TestRemoteReadReportsOnlyResponseAsWait(t *testing.T) {
 			waitReplicaCount(waitTestTable, s1, 1)
 			waitReplicaCount(waitTestTable, s2, 1)
 
-			// The remote replica waits for its log until the timer fires.
+			// The remote replica cannot answer until its log reaches the read.
 			remote := s2.storage.(*MemShardStorage)
-			options := DefaultOptions.ReadAt(newTestTimestamp(2)).Shard(s2.getAllocatedShards()[0].ShardID).
-				Adjust(func(*shard.TableShard) {
-					time.AfterFunc(remoteTime, func() { remote.waiter.NotifyLatestCommitTS(newTestTimestamp(3)) })
-				})
+			options := DefaultOptions.ReadAt(newTestTimestamp(2)).Shard(s2.getAllocatedShards()[0].ShardID)
 
 			ctx, tracker := fileservice.WithReadWaitTracking(ctx)
-			applied := 0
-			start := time.Now()
-			err := s1.Read(ctx, ReadRequest{TableID: waitTestTable, Apply: func([]byte) {
-				applied++
-				time.Sleep(decodeTime)
-			}}, options)
-			elapsed := time.Since(start)
-			require.NoError(t, err)
-			require.Equal(t, 1, applied)
-			require.Greater(t, tracker.Elapsed(), remoteTime/2)
-			require.LessOrEqual(t, tracker.Elapsed(), elapsed-decodeTime)
+			var decodeStarts []time.Duration // the reported wait at each callback
+			done := make(chan error, 1)
+			go func() {
+				done <- s1.Read(ctx, ReadRequest{TableID: waitTestTable, Apply: func([]byte) {
+					decodeStarts = append(decodeStarts, tracker.Elapsed())
+					time.Sleep(time.Millisecond)
+				}}, options)
+			}()
+			for !waitingForReadResponse() {
+				select {
+				case err := <-done:
+					require.FailNow(t, "the read ended before it waited for the response", "%v", err)
+				case <-time.After(time.Millisecond):
+				}
+			}
+
+			beforeResponse, blocked := tracker.Elapsed(), time.Now()
+			time.Sleep(time.Millisecond)
+			held := time.Since(blocked)
+			remote.waiter.NotifyLatestCommitTS(newTestTimestamp(3))
+
+			require.NoError(t, <-done)
+			require.Len(t, decodeStarts, 1)
+			require.GreaterOrEqual(t, decodeStarts[0]-beforeResponse, held)
+			require.Equal(t, decodeStarts[0], tracker.Elapsed())
 		},
 		nil,
 	)
