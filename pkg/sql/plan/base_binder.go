@@ -7955,8 +7955,7 @@ func (b *baseBinder) annotateStringDomainSource(
 				source = outputs[col.ColPos]
 			}
 		}
-		if fn := source.GetF(); fn != nil && fn.Func != nil && len(fn.Args) == 1 &&
-			(strings.EqualFold(fn.Func.ObjName, "max") || strings.EqualFold(fn.Func.ObjName, "min")) {
+		if fn := source.GetF(); IsBuiltinFunction(fn, function.MAX, function.MIN) && len(fn.Args) == 1 {
 			// MIN/MAX preserve the selected input's domain and CAST ownership.
 			// Do not summarize an aggregate as an unrelated generic function.
 			source = fn.Args[0]

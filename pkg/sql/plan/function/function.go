@@ -110,6 +110,18 @@ func GetFunctionIsAggregateByName(name string) bool {
 	return f.isAggregate()
 }
 
+// GetAggregateFunctionIdByName returns the id of the builtin aggregate a
+// function name resolves to; ok is false when the name is not a builtin
+// aggregate. Rules that look at an unbound call use it to switch on the id
+// rather than on the spelling, so aliases share one answer.
+func GetAggregateFunctionIdByName(name string) (fid int32, ok bool) {
+	fid, exists := getFunctionIdByNameWithoutErr(name)
+	if !exists || !allSupportedFunctions[fid].isAggregate() {
+		return 0, false
+	}
+	return fid, true
+}
+
 func GetFunctionIsWinFunByName(name string) bool {
 	fid, exists := getFunctionIdByNameWithoutErr(name)
 	if !exists {

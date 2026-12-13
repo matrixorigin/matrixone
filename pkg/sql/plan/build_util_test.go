@@ -423,7 +423,7 @@ func TestRewriteCountNotNullColToStarcount(t *testing.T) {
 			{
 				Expr: &plan.Expr_F{
 					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "count"},
+						Func: aggObjectRef("count"),
 						Args: []*plan.Expr{
 							{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
 						},

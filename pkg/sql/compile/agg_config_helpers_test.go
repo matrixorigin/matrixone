@@ -131,3 +131,10 @@ func validateTestAggregateConfigs(node *plan.Node, proc *process.Process) error 
 func constructTestEwmConfig(fn *plan.Function, proc *process.Process) ([]*plan.Expr, []byte, error) {
 	return constructTestAggregateConfigWithError(fn, proc)
 }
+
+// testAggObjectRef names a builtin aggregate with its name and its id, as
+// the binder does; the rules read the id.
+func testAggObjectRef(name string) *plan.ObjectRef {
+	fid, _ := function.GetAggregateFunctionIdByName(name)
+	return &plan.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(fid, 0)}
+}

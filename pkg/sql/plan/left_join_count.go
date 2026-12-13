@@ -179,7 +179,7 @@ func leftJoinCountPlainProject(node *plan.Node) bool {
 
 func leftJoinCountCanonicalStarcount(expr *plan.Expr, resultType plan.Type) bool {
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != "starcount" || len(fn.Args) != 1 ||
+	if !IsBuiltinFunction(fn, function.STARCOUNT) || len(fn.Args) != 1 ||
 		uint64(fn.Func.Obj)&function.Distinct != 0 || fn.AggConfig != nil ||
 		!isSameColumnType(expr.Typ, resultType) || expr.Typ.NotNullable != resultType.NotNullable {
 		return false

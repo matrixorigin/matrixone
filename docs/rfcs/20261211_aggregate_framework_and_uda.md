@@ -463,6 +463,14 @@ witness, MIN/MAX via statistics and `left_join_count`. They switch on **fid**, n
 on ObjName, so a UDA can never be mistaken for them. CREATE AGGREGATE also refuses
 builtin function names (section 5.2).
 
+Phase 2 implements this with `plan.BuiltinFunctionID` and `plan.IsBuiltinFunction`.
+They read the id from `Func.Obj` and refuse a routine call. Rules that look at an
+unbound call, such as the rollup cost estimates, resolve the name once with
+`function.GetAggregateFunctionIdByName` and switch on the id, so aliases (`std`,
+`variance`) share one answer. Name checks that remain are the binder's, before a call
+is resolved, and the switches over scalar and aggregate names together that decide
+result types.
+
 ## 4. Multi-value returns in CREATE FUNCTION
 
 This plumbing exists so that aggregates work with a multi-column state. With

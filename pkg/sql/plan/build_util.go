@@ -3852,7 +3852,7 @@ func RewriteCountNotNullColToStarcount(node *plan.Node, tableDef *plan.TableDef)
 	}
 	for i := range node.AggList {
 		agg := node.AggList[i].GetF()
-		if agg == nil || agg.Func == nil || agg.Func.ObjName != "count" {
+		if !IsBuiltinFunction(agg, function.COUNT) {
 			continue
 		}
 		if uint64(agg.Func.Obj)&function.Distinct != 0 {

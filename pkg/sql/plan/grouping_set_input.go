@@ -949,8 +949,7 @@ func groupingSetPositiveCountFilter(expr *planpb.Expr, agg *planpb.Node) bool {
 	}
 	value, ok := zero.Value.(*planpb.Literal_I64Val)
 	count := agg.AggList[col.ColPos].GetF()
-	return ok && value.I64Val == 0 && count != nil && count.Func != nil &&
-		count.Func.ObjName == "starcount"
+	return ok && value.I64Val == 0 && IsBuiltinFunction(count, function.STARCOUNT)
 }
 
 func (builder *QueryBuilder) appendDirectGroupingSetFilter(

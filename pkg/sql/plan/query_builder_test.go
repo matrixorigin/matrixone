@@ -54,7 +54,7 @@ func TestChooseRowCarrier(t *testing.T) {
 		return &plan.Expr{
 			Typ: plan.Type{Id: int32(typ), Width: width},
 			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: name},
+				Func: aggObjectRef(name),
 				Args: args,
 			}},
 		}
@@ -7696,7 +7696,7 @@ func TestQueryBuilder_buildRemapErrorMessage(t *testing.T) {
 							Typ: plan.Type{Id: int32(types.T_int64)},
 							Expr: &plan.Expr_F{
 								F: &plan.Function{
-									Func: &plan.ObjectRef{ObjName: "sum"},
+									Func: aggObjectRef("sum"),
 									Args: []*plan.Expr{
 										{
 											Typ: plan.Type{Id: int32(types.T_int64)},

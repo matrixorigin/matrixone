@@ -249,7 +249,7 @@ func (builder *QueryBuilder) outerDomainProbeIsTotal(agg *plan.Node) bool {
 			continue
 		}
 		fn := expr.GetF()
-		if fn == nil || fn.Func == nil || fn.Func.ObjName != "sum" || len(fn.Args) != 1 {
+		if !IsBuiltinFunction(fn, function.SUM) || len(fn.Args) != 1 {
 			return false
 		}
 		arg, result := types.T(fn.Args[0].Typ.Id), types.T(expr.Typ.Id)

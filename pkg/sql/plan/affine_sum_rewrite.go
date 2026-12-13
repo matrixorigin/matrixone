@@ -229,7 +229,7 @@ func (builder *QueryBuilder) extractExactAffineSum(
 		return nil, 0, false
 	}
 	fn := aggregate.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != "sum" ||
+	if !IsBuiltinFunction(fn, function.SUM) ||
 		len(fn.Args) != 1 || fn.AggConfig != nil || uint64(fn.Func.Obj)&function.Distinct != 0 ||
 		!canonicalBoundFunction(builder.GetContext(), aggregate, "sum") {
 		return nil, 0, false

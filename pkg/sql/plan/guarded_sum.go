@@ -18,6 +18,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 type dimSumGuard struct {
@@ -43,7 +44,7 @@ func (builder *QueryBuilder) factorDimGuardedSums(agg, dim, fact *plan.Node, fac
 	positions := make(map[[2]int32]int)
 	for _, m := range agg.AggList {
 		f := m.GetF()
-		if m == nil || m.PreparedNumeric != nil || m.AuxId < 0 || f == nil || f.GetFunc().GetObjName() != "sum" ||
+		if m == nil || m.PreparedNumeric != nil || m.AuxId < 0 || !IsBuiltinFunction(f, function.SUM) ||
 			f.AggConfig != nil ||
 			!hasNonNilFunctionArgs(f, 1) || !canonicalBoundFunction(builder.GetContext(), m, "sum") {
 			return nil, nil

@@ -10480,13 +10480,13 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 	columnMap := make(map[int]int)
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
-		name := agg.F.Func.ObjName
+		fid, _ := plan2.BuiltinFunctionID(agg.F)
 		args := agg.F.Args[0]
-		switch name {
-		case "starcount":
+		switch fid {
+		case function.STARCOUNT:
 			partialResults[i] = int64(0)
 			partialResultTypes[i] = types.T_int64
-		case "count":
+		case function.COUNT:
 			if (uint64(agg.F.Func.Obj) & function.Distinct) != 0 {
 				return nil, nil, nil
 			} else {
@@ -10525,7 +10525,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 					columnMap[colPos] = int(node.TableDef.Cols[colPos].Seqnum)
 				}
 			}
-		case "min", "max":
+		case function.MIN, function.MAX:
 			partialResults[i] = nil
 			col, ok := args.Expr.(*plan.Expr_Col)
 			if !ok {
@@ -10550,7 +10550,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 }
 
 func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int, readSpec *objectio.ColumnReadSpec) error {
-	if len(node.AggList) == 1 && node.AggList[0].Expr.(*plan.Expr_F).F.Func.ObjName == "starcount" {
+	if len(node.AggList) == 1 && plan2.IsBuiltinFunction(node.AggList[0].GetF(), function.STARCOUNT) {
 		partialResults[0] = partialResults[0].(int64) + int64(blk.MetaLocation().Rows())
 		return nil
 	}
@@ -10566,34 +10566,34 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	blkMeta := objMeta.MustDataMeta().GetBlockMeta(uint32(location.ID()))
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
-		name := agg.F.Func.ObjName
+		fid, _ := plan2.BuiltinFunctionID(agg.F)
 		var colMeta objectio.ColumnMeta
 		var zm objectio.ZoneMap
-		if name != "starcount" {
+		if fid != function.STARCOUNT {
 			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
 			colMeta, err = objectio.ResolveColumnMeta(readSpec, blkMeta, uint16(columnMap[int(col.Col.ColPos)]))
 			if err != nil {
 				return err
 			}
-			if name != "count" {
+			if fid != function.COUNT {
 				zm = colMeta.ZoneMap()
 				if !zm.IsInited() && colMeta.NullCnt() == blkMeta.GetRows() {
 					continue
 				}
-				if !zm.IsInited() || name == "max" && !colMeta.HasExactZoneMapMax() {
+				if !zm.IsInited() || fid == function.MAX && !colMeta.HasExactZoneMapMax() {
 					return moerr.NewInternalErrorNoCtx("aggregate requires exact zone map bounds")
 				}
 			}
 		}
-		switch name {
-		case "starcount":
+		switch fid {
+		case function.STARCOUNT:
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-		case "count":
+		case function.COUNT:
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
 			nullCnt := colMeta.NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
-		case "min", "max":
-			if err := mergeZoneMapPartial(name == "min", zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+		case function.MIN, function.MAX:
+			if err := mergeZoneMapPartial(fid == function.MIN, zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
 				return err
 			}
 		}
