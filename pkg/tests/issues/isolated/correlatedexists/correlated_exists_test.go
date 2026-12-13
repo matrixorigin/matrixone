@@ -116,6 +116,15 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 		t.Log(physical)
 	})
 
+	t.Run("distinct-range", func(t *testing.T) {
+		// Every matching row has g=1. Empty inputs (including a NULL
+		// correlation key) must still produce one COUNT row containing zero.
+		check(t, `select coalesce(o.k,0) from outer_t o
+			where (case when o.k > 1 then 1 else 0 end) in
+			    (select count(distinct i.g) from inner_t i where i.k < o.k)
+			order by 1`, 0, 1, 2, 3, 4)
+	})
+
 	t.Run("observed-ordered-page", func(t *testing.T) {
 		for _, consumer := range []struct{ name, query string }{
 			{"filter", "select 1 from (%s) d where d.k < o.k - 1"},
