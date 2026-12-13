@@ -4687,8 +4687,7 @@ func (ctx *encodedRegularIndexCostContext) pointBackfillScanRows(s *statspb.Stat
 		!finitePositive(layout.Overlap) || layout.Overlap > 1 {
 		return ctx.baseRows
 	}
-	// Overlap excludes the object's own range. Only displace the scan's
-	// ordinary block estimate when almost all object ranges overlap.
+	// Overlap excludes the object's own range.
 	objects := math.Round(float64(s.AccurateObjectNumber) * layout.SampleRatio)
 	if objects < 2 {
 		return ctx.baseRows
@@ -4701,11 +4700,10 @@ func (ctx *encodedRegularIndexCostContext) pointBackfillScanRows(s *statspb.Stat
 		return ctx.baseRows
 	}
 	coverage *= layout.BlockSpanRatio
-	if coverage < overlapThreshold {
-		return ctx.baseRows
-	}
-	// Sz counts observed rows; never extrapolate their layout to unsampled objects.
-	return max(ctx.baseRows, float64(layout.Sz)*coverage)
+	// Credit only the excess of likely retained over likely pruned blocks.
+	// This leaves localized scans alone and avoids discarding all evidence
+	// just below the near-complete overlap threshold. Sz is sampled rows only.
+	return max(ctx.baseRows, float64(layout.Sz)*(coverage-(1-coverage)))
 }
 
 // backfillReadRows estimates PK probes and reads of the other required columns.
@@ -4733,6 +4731,11 @@ func (ctx *encodedRegularIndexCostContext) backfillReadRows(keys, scanRows float
 		// The base scan still applies the original block filters before
 		// materializing columns for successful probes.
 		lookupBudget = scanRows
+		if scanRows > ctx.baseRows {
+			// Both alternatives retain the same IN block filter. When we
+			// have a physical estimate, price PK probes on those blocks too.
+			probeRows = scanRows
+		}
 	}
 	return probeRows, max(keys, regularIndexBackfillInputRows(lookupBudget, keys))
 }
@@ -5277,11 +5280,15 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 	indexWork, rejectionWork, validWork := calculateWork(candidateRows, hiddenRows, outputCostRows, false)
 	baseComparisonWork := ctx.baseWork
 	if scanRows > ctx.baseRows {
-		// Late output columns are not fetched from additional miss blocks.
+		// Both alternatives materialize deferred columns on matching blocks.
+		// baseWork already includes every column on the original estimate.
+		extraHitRows := max(0, regularIndexBackfillInputRows(scanRows, hiddenRows)-ctx.baseRows)
 		eagerRowWork := regularIndexPredicateRowWork // the single IN predicate
 		for _, pos := range ctx.requiredCols {
 			if ctx.filterRefs[pos] != 0 || !IsLateMaterializationCandidate(ctx.node.TableDef.Cols[pos].Typ) {
 				eagerRowWork += ctx.columnWidths[pos]
+			} else {
+				baseComparisonWork += extraHitRows * ctx.columnWidths[pos]
 			}
 		}
 		baseComparisonWork += (scanRows - ctx.baseRows) * eagerRowWork
