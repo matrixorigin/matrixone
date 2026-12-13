@@ -243,8 +243,8 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 	return evaluation
 }
 
-func (ref *CTERef) declaredIn(owner *BindContext) bool {
-	for ctx := ref.declarationCtx; ctx != nil; ctx = ctx.parent {
+func (cte *CTERef) declaredIn(owner *BindContext) bool {
+	for ctx := cte.declarationCtx; ctx != nil; ctx = ctx.parent {
 		if ctx.queryBlockOwner == owner {
 			return true
 		}
