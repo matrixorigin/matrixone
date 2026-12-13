@@ -455,6 +455,29 @@ func CopyCachedVectorAllReadonly(toVec *vector.Vector, data fscache.Data, mp *mp
 	return copyCachedVector(toVec, data, nil, nil, true, true, mp)
 }
 
+// CopyCachedVectorAllReadonlyDict is CopyCachedVectorAllReadonly that keeps a
+// dictionary-coded entry coded: the empty destination becomes an owned DICT
+// copy of its codes and dictionary (vector.CopyDict). Any other entry is
+// copied as CopyCachedVectorAllReadonly copies it.
+func CopyCachedVectorAllReadonlyDict(toVec *vector.Vector, data fscache.Data, mp *mpool.MPool) error {
+	if toVec == nil || mp == nil || toVec.Length() != 0 {
+		return CopyCachedVectorAllReadonly(toVec, data, mp)
+	}
+	var source vector.Vector
+	if err := bindCachedVectorForScope(&source, data); err != nil {
+		return err
+	}
+	defer source.Free(nil)
+	if !source.IsDict() || source.GetType().Oid != toVec.GetType().Oid {
+		return CopyCachedVectorAllReadonly(toVec, data, mp)
+	}
+	// Width and scale may differ across schema versions; the destination's
+	// logical type is the one the reader asked for.
+	source.SetType(*toVec.GetType())
+	_, err := vector.CopyDict(toVec, &source, mp)
+	return err
+}
+
 // MaterializeCachedVectorWindow copies one row window from a cache-backed
 // object column without cloning or exposing the complete decoded Vector.
 func MaterializeCachedVectorWindow(
