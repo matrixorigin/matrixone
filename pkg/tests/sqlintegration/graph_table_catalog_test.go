@@ -65,6 +65,11 @@ func TestGraphTableRequiresGraphAndTablePrivileges(t *testing.T) {
 		denied("table only")
 		pgExec(t, ctx, admin, "grant select on property graph org_graph to "+role)
 		require.Equal(t, want, pgRows(t, ctx, reader, pgManagers))
+		// Revoke from another session while the ordinary SELECT is still warm.
+		pgExec(t, ctx, admin, "revoke select on table "+database+".employee from "+role)
+		denied("base table grant revoked")
+		pgExec(t, ctx, admin, "grant select on table "+database+".employee to "+role)
+		require.Equal(t, want, pgRows(t, ctx, reader, pgManagers))
 		// A prepared query is authorized again on every execution.
 		pgExec(t, ctx, reader, "prepare managers from '"+pgManagers+"'")
 		require.Equal(t, want, pgRows(t, ctx, reader, "execute managers"))
@@ -105,6 +110,37 @@ func TestGraphTableFollowsTheCatalog(t *testing.T) {
 			}
 		}
 		require.Equal(t, []string{"Alice|Robin"}, execute())
+
+		// DDL on the reader would clear its session cache. Change the graph
+		// from a second connection without changing any table used by the join.
+		writer := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/%s", cn.GetServiceConfig().CN.Frontend.Port, database))
+		require.Equal(t, []string{"Alice|Robin"}, pgRows(t, ctx, conn, pgManagers))
+		const withUnused = `create property graph org_graph
+			vertex tables (employee as people key (id) label person properties (name),
+				mentor as other key (id) label mentor properties (name))
+			edge tables (employee as reports key (id)
+				source key (manager_id) references people (id)
+				destination key (id) references people (id) label reports_to no properties)`
+		pgExec(t, ctx, writer, "drop property graph org_graph", withUnused)
+		require.Equal(t, []string{"Robin|Alice"}, pgRows(t, ctx, conn, pgManagers))
+		pgExec(t, ctx, writer, "alter table mentor rename column name to full_name")
+		failed("property graph " + database + ".org_graph is invalid")
+		pgExec(t, ctx, writer, "alter table mentor rename column full_name to name")
+		require.Equal(t, []string{"Robin|Alice"}, pgRows(t, ctx, conn, pgManagers))
+		pgExec(t, ctx, writer, "drop property graph org_graph")
+		failed("unknown property graph")
+		pgExec(t, ctx, writer, pgOrgGraph)
+		require.Equal(t, []string{"Alice|Robin"}, pgRows(t, ctx, conn, pgManagers))
+
+		// Both catalog entries stay valid when USE changes which graph is meant.
+		const other = "pgq_query_other"
+		defer cleanupSQLIntegration(t, cn, "drop database if exists "+other)
+		pgExec(t, ctx, writer, "create database "+other, "use "+other, pgEmployeeTable,
+			"insert into employee values (1, 'Dana', null), (2, 'Kim', 1)", pgOrgGraph)
+		pgExec(t, ctx, conn, "use "+other)
+		require.Equal(t, []string{"Kim|Dana"}, pgRows(t, ctx, conn, pgManagers))
+		pgExec(t, ctx, conn, "use "+database)
+		require.Equal(t, []string{"Alice|Robin"}, pgRows(t, ctx, conn, pgManagers))
 
 		// The same name over other tables.
 		pgExec(t, ctx, conn, "drop property graph org_graph", strings.ReplaceAll(pgOrgGraph, "employee", "mentor"))

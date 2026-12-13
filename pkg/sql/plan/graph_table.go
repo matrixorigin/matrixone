@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -42,7 +43,12 @@ func (builder *QueryBuilder) bindGraphTable(g *tree.GraphTable, ctx *BindContext
 		return 0, moerr.NewNoDB(reqCtx)
 	}
 	name := g.Graph.Compare()
-	graph, err := resolvePropertyGraph(builder.compCtx, database, name, ctx.snapshot)
+	compiler := builder.compCtx
+	if !builder.isPrepareStatement && builder.qry.StmtType == plan.Query_SELECT &&
+		ctx.remapOption == nil && len(ctx.viewPath) == 0 && builder.GetContext().Value(viewSchemaContextKey{}) == nil {
+		compiler = &graphDependencyContext{CompilerContext: compiler, query: builder.qry}
+	}
+	graph, err := resolvePropertyGraph(compiler, database, name, ctx.snapshot)
 	if err != nil {
 		return 0, err
 	}
