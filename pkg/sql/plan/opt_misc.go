@@ -144,7 +144,10 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 			projMap[ref] = expr
 		}
 
-	case plan.Node_AGG, plan.Node_PROJECT, plan.Node_WINDOW, plan.Node_TIME_WINDOW, plan.Node_FILL:
+	// WINDOW forwards input columns, so it must propagate the join's
+	// null-extension constraint through the default path. Otherwise a
+	// computed value below the window can be evaluated on a missing row.
+	case plan.Node_AGG, plan.Node_PROJECT, plan.Node_TIME_WINDOW, plan.Node_FILL:
 		for i, childID := range node.Children {
 			newChildID, childProjMap := builder.removeSimpleProjections(childID, node.NodeType, false, colRefCnt)
 			node.Children[i] = newChildID

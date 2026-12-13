@@ -596,6 +596,27 @@ func (builder *QueryBuilder) emptySubqueryResult(nodeID int32, ctx *BindContext,
 	}
 }
 
+// Binding can remove a redundant ORDER BY and leave LIMIT on the projection.
+// An implicit aggregate produces at most one row even with HAVING. Keep the
+// filter itself: a rejected COUNT row must yield NULL, not zero.
+func (builder *QueryBuilder) removeRedundantScalarAggregateLimit(id int32, ctx *BindContext) {
+	project := builder.qry.Nodes[id]
+	if project.NodeType != plan.Node_PROJECT || project.Limit == nil || project.RankOption != nil ||
+		len(project.Children) != 1 {
+		return
+	}
+	if discard, _ := builder.scalarPaginationProperties(id); discard {
+		return
+	}
+	agg := builder.qry.Nodes[project.Children[0]]
+	if agg.NodeType == plan.Node_FILTER && len(agg.Children) == 1 {
+		agg = builder.qry.Nodes[agg.Children[0]]
+	}
+	if agg.NodeType == plan.Node_AGG && builder.isSingletonAggregate(agg, ctx) {
+		project.Limit, project.Offset = nil, nil
+	}
+}
+
 // COUNT's empty-input fallback applies only when the scalar aggregate row
 // survives pagination. Otherwise a NULL right side can mean that LIMIT or
 // OFFSET removed the row, which must remain a NULL scalar result.

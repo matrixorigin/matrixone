@@ -872,6 +872,9 @@ func (builder *QueryBuilder) flattenSubquery(
 
 	mayDiscardScalarRow, hasScalarPagination := false, false
 	if subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0 {
+		if subCtx.aggregateInputRebound && subCtx.isCorrelated {
+			builder.removeRedundantScalarAggregateLimit(subID, subCtx)
+		}
 		mayDiscardScalarRow, hasScalarPagination = builder.scalarPaginationProperties(subID)
 	}
 	// Restore an implicit group before applying its own LIMIT or OFFSET.
