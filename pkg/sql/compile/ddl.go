@@ -68,6 +68,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -534,6 +535,7 @@ func (c *Compile) dropDatabaseRelations(
 	}()
 
 	s := &Scope{}
+	var retiredBranchOrigins []uint64
 	for _, table := range tables {
 		if table == nil || table.Table == "" || table.TableDef == nil ||
 			table.IsView || table.TableDef.ViewSql != nil ||
@@ -559,6 +561,7 @@ func (c *Compile) dropDatabaseRelations(
 			nil,
 			nil,
 			nil,
+			&retiredBranchOrigins,
 			true,
 		); err != nil {
 			return err
@@ -571,7 +574,7 @@ func (c *Compile) dropDatabaseRelations(
 			}
 		}
 	}
-	return nil
+	return c.reclaimDroppedBranchOrigins(retiredBranchOrigins)
 }
 
 func logAndSkipMissingRelationByNameForDropDatabase(c *Compile, dbName, rel, msg string, err error) bool {
@@ -2716,6 +2719,11 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 		if err = c.refreshViewsAfterRelationMutation(dbName, tblName, 0, 0); err != nil {
 			return err
 		}
+	}
+	// A skipped CREATE returns before this point. Report the actual persistent
+	// target only after CTAS and the remaining DDL work have succeeded.
+	if !isTemp && clone == nil {
+		c.createdTable = &util.CreatedTable{Database: dbName, Name: tblName}
 	}
 	return nil
 }
@@ -4900,18 +4908,25 @@ func (s *Scope) dropTable(c *Compile) (retErr error) {
 			return nil
 		}
 	}
+	var retiredBranchOrigins []uint64
+	var originRetirement *[]uint64
+	// Internal COPY/TRUNCATE drops use ignorePublish and keep the logical ID.
+	// A DROP DATABASE owns its own collection of retired logical IDs.
+	if !c.ignorePublish {
+		originRetirement = &retiredBranchOrigins
+	}
 	for _, entry := range tables {
 		if entry == nil {
 			continue
 		}
 		if err := s.dropTableSingleResolved(
 			c, plan2.DeepCopyDropTable(entry), &lifecycleAdmitted,
-			lifecycleAdmitted, nil, nil, admitPersistent, temporaryRetire, reclaimPersistent, false,
+			lifecycleAdmitted, nil, nil, admitPersistent, temporaryRetire, reclaimPersistent, originRetirement, false,
 		); err != nil {
 			return err
 		}
 	}
-	return nil
+	return c.reclaimDroppedBranchOrigins(retiredBranchOrigins)
 }
 
 func (s *Scope) dropTableSingleResolved(
@@ -4924,6 +4939,7 @@ func (s *Scope) dropTableSingleResolved(
 	admitPersistent func() error,
 	temporaryRetire *temporaryDropRetireStage,
 	reclaimPersistent func(uint64) error,
+	retiredBranchOrigins *[]uint64,
 	// The database caller deletes all of its index catalog rows in this same
 	// transaction after retiring the relations.
 	databaseOwnsIndexCatalogCleanup bool,
@@ -5215,6 +5231,10 @@ func (s *Scope) dropTableSingleResolved(
 
 	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
+	}
+	if retiredBranchOrigins != nil && !isTemp && !isView && !needSkipDbs[dbName] &&
+		!droppedTableDef.GetIsTemporary() && droppedTableDef.GetTableType() != catalog.SystemTemporaryTable {
+		*retiredBranchOrigins = append(*retiredBranchOrigins, droppedObjectID)
 	}
 	if !isTemp && !needSkipDbs[dbName] {
 		if err = c.deleteRolePrivilegesForDroppedRelation(droppedObjectID); err != nil {
@@ -5551,6 +5571,18 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	return nil
 }
 
+// RestoreCloneReceipt identifies the source generation bound by the clone plan.
+type RestoreCloneReceipt struct {
+	SourcePhysicalID uint64
+	SourceLogicalID  uint64
+}
+
+type restoreCloneReceiptKey struct{}
+
+func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) context.Context {
+	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
+}
+
 func (s *Scope) TableClone(c *Compile) error {
 	var (
 		err     error
@@ -5591,7 +5623,15 @@ func (s *Scope) TableClone(c *Compile) error {
 	}
 
 	defer gotrace.StartRegion(c.proc.Ctx, "clone restore data").End()
-	return s.RestoreTable(c, clonePlan)
+	if err := s.RestoreTable(c, clonePlan); err != nil {
+		return err
+	}
+	if receipt, ok := c.proc.Ctx.Value(restoreCloneReceiptKey{}).(*RestoreCloneReceipt); ok {
+		source := clonePlan.GetSrcTableDef()
+		receipt.SourcePhysicalID = source.GetTblId()
+		receipt.SourceLogicalID = plan2.SnapshotTableID(source)
+	}
+	return nil
 }
 
 // RestoreTable is the clone/restore-path twin of cloneUnaffectedIndexes

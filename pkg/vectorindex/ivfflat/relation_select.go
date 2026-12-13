@@ -72,7 +72,8 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 		return nil, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", req.Schema, req.Table)
 	}
 	ctx = fileservice.WithPreloadGroup(ctx, tableDef.TblId)
-	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
+	useIndexCache := !s.useTableCache && tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries
+	if useIndexCache {
 		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|fileservice.IndexFileObject)
 	}
 	relData, err := rel.Ranges(ctx, engine.RangesParam{
@@ -109,7 +110,7 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 	if relData == nil || relData.DataCnt() == 0 {
 		return sel, nil
 	}
-	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
+	if useIndexCache {
 		sel.holds = holdIndexObjects(s.proc.GetFileService(), indexObjectNames(relData))
 	}
 

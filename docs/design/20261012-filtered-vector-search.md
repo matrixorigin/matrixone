@@ -529,7 +529,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   execution-stream handshake.
 - **Membership**: no version change; an older hnsw, cagra or ivfpq reader refuses
   `MembershipFilterRequired`, so a CN of an older build fails a PRE plan instead of ignoring the
-  filter. The cuVS filtered-search C functions take a `mo_membership_t`; libmo and the Go
+  filter. The cuVS filtered-search C functions take a `mo_membership_t`; the XCall SDK, libmocuvs and the Go
   bindings ship together.
 - **Defaults**: the default mode is unchanged; widening runs only under `mode=iterative`.
   `mode=include`, ivfflat's earlier name for it (#24168), stays accepted as an alias of `iterative`,

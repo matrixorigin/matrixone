@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -456,10 +457,39 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 				return nil, err
 			}
 		}
-		exprs[i] = expr
+		exprs[i] = ctx.foldPredicateTemporalConstants(expr)
 	}
 
 	return exprs, nil
+}
+
+// foldPredicateTemporalConstants materializes warning-free CAST('...' AS DATE)
+// and similar constants of a completely bound predicate. Expression binding
+// leaves an explicit temporal CAST alone because an integer consumer may still
+// bind around it; here no consumer is left. Without this step the constant
+// counts as a conversion that can warn, and the predicate stays above every
+// join instead of reaching its scan. The exclusions are those of the binder:
+// PREPARE keeps its sources for the zero-date policy of each EXECUTE.
+func (bc *BindContext) foldPredicateTemporalConstants(expr *plan.Expr) *plan.Expr {
+	if bc.builder == nil || bc.builder.isPrepareStatement || defines.IsNoEvaluationViewBinding(bc.binder.GetContext()) {
+		return expr
+	}
+	proc := bc.builder.compCtx.GetProcess()
+	var fold func(*plan.Expr) *plan.Expr
+	fold = func(e *plan.Expr) *plan.Expr {
+		if list := e.GetList(); list != nil {
+			for i, item := range list.List {
+				list.List[i] = fold(item)
+			}
+		}
+		if fn := e.GetF(); fn != nil {
+			for i, arg := range fn.Args {
+				fn.Args[i] = fold(arg)
+			}
+		}
+		return materializeTemporalTextConstant(proc, e)
+	}
+	return fold(expr)
 }
 
 // PredicateExpr returns the bound condition expr as the BOOL predicate a

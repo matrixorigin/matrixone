@@ -22,6 +22,7 @@ func TestRaceInventoryPartition(t *testing.T) {
 	t.Parallel()
 	names := []string{
 		"TestFirst", "Example_named", "FuzzSeeds", "Test字面", "TestLiteral.[a]+(b)?",
+		"TestFirstShared", "TestFirstOther", "TestSecondShared",
 		"TestLegacyPartitionColumnLimitCopy", "TestDatabaseDefaultsFailureAndRecovery",
 		"TestHiddenIndexUserAccess", "TestDecimalIntegerDivPublicContracts",
 	}
@@ -29,6 +30,7 @@ func TestRaceInventoryPartition(t *testing.T) {
 		"TestLegacyPartitionColumnLimitCopy", "TestDatabaseDefaultsFailureAndRecovery",
 		"TestHiddenIndexUserAccess", "TestDecimalIntegerDivPublicContracts",
 		"TestFirst", "Example_named", "FuzzSeeds", "Test字面", "TestLiteral.[a]+(b)?",
+		"TestFirstShared", "TestFirstOther", "TestSecondShared",
 	}
 	for _, layout := range []string{"roundrobin", "contiguous", "cost-roundrobin"} {
 		for _, groups := range []int{1, 2, 4, 8, 12} {
@@ -76,6 +78,9 @@ for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[
 					}
 					if fields[1] != strconv.Itoa(matched) {
 						t.Fatalf("pattern/count disagree: %q, matched %d", line, matched)
+					}
+					if re.MatchString("TestSecondOther") || re.MatchString("TestSecond") {
+						t.Fatalf("factoring mixed distinct root families: %q", fields[0])
 					}
 					if re.MatchString("TestLiteralXaab") {
 						t.Fatalf("pattern treated a literal name as an expression: %q", fields[0])
@@ -272,6 +277,8 @@ func TestRaceInventoryCostLayoutScope(t *testing.T) {
 		{"sql-eight-batches", sqlPackage, "8", "4", "roundrobin", "0 1 2 3 4 5 6 7"},
 		{"other-package", "example/other", "4", "4", "roundrobin", "0 1 2 3"},
 		{"embed-eight-batches", embedPackage, "8", "4", "roundrobin", "5 7 0 1 2 3 4 6"},
+		{"embed-measured-lpt", embedPackage, "8", "4", "cost-lpt", "0 1 2 3 4 5 6 7"},
+		{"embed-empty-lpt", embedPackage, "8", "4", "cost-lpt", "5 7 0 1 2 3 4 6"},
 		{"embed-two-workers", embedPackage, "4", "2", "roundrobin", "0 1 2 3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -279,6 +286,7 @@ func TestRaceInventoryCostLayoutScope(t *testing.T) {
 if [[ "$USE_LPT" == 1 ]]; then
  : > "$CASE_DIR/lpt-profile"
  case "$PROFILE_MODE" in
+  measured) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 50000 > "$CASE_DIR/lpt-profile" ;;
   invalid) printf '%s\t%s\t%s\n' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
   invalid-nonl) printf '%s\t%s\t%s' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
   overflow) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 999999999999999999999999 > "$CASE_DIR/lpt-profile" ;;
@@ -322,7 +330,7 @@ esac
 				useLPT = "1"
 			}
 			profileMode := "valid"
-			for _, mode := range []string{"invalid", "invalid-nonl", "overflow", "duplicate", "fifo", "awkfail"} {
+			for _, mode := range []string{"measured", "invalid", "invalid-nonl", "overflow", "duplicate", "fifo", "awkfail"} {
 				if strings.Contains(tc.name, "-"+mode+"-lpt") {
 					profileMode = mode
 				}

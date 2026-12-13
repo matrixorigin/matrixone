@@ -636,19 +636,24 @@ func (builder *QueryBuilder) remapHavingClause(
 	expr *plan.Expr,
 	groupTag, aggregateTag int32,
 	groupSize, aggregateSize int32,
-	aggPos []int32,
+	groupPos, aggPos []int32,
 ) error {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		if exprImpl.Col.RelPos == groupTag {
-			if exprImpl.Col.ColPos < 0 || exprImpl.Col.ColPos >= groupSize {
-				return moerr.NewInternalErrorf(
-					builder.GetContext(),
-					"invalid group column %d in HAVING during column pruning",
-					exprImpl.Col.ColPos,
-				)
+			oldPos := exprImpl.Col.ColPos
+			pos := oldPos
+			if groupPos != nil {
+				if oldPos < 0 || int(oldPos) >= len(groupPos) {
+					return moerr.NewInternalErrorf(builder.GetContext(), "invalid group column %d in HAVING during column pruning", oldPos)
+				}
+				pos = groupPos[oldPos]
 			}
-			exprImpl.Col.Name = builder.nameByColRef[[2]int32{groupTag, exprImpl.Col.ColPos}]
+			if pos < 0 || pos >= groupSize {
+				return moerr.NewInternalErrorf(builder.GetContext(), "invalid group column %d in HAVING during column pruning", oldPos)
+			}
+			exprImpl.Col.ColPos = pos
+			exprImpl.Col.Name = builder.nameByColRef[[2]int32{groupTag, oldPos}]
 			exprImpl.Col.RelPos = -1
 		} else if exprImpl.Col.RelPos == aggregateTag {
 			oldPos := exprImpl.Col.ColPos
@@ -683,14 +688,14 @@ func (builder *QueryBuilder) remapHavingClause(
 
 	case *plan.Expr_F:
 		for _, arg := range exprImpl.F.Args {
-			if err := builder.remapHavingClause(arg, groupTag, aggregateTag, groupSize, aggregateSize, aggPos); err != nil {
+			if err := builder.remapHavingClause(arg, groupTag, aggregateTag, groupSize, aggregateSize, groupPos, aggPos); err != nil {
 				return err
 			}
 		}
 
 	case *plan.Expr_List:
 		for _, item := range exprImpl.List.List {
-			if err := builder.remapHavingClause(item, groupTag, aggregateTag, groupSize, aggregateSize, aggPos); err != nil {
+			if err := builder.remapHavingClause(item, groupTag, aggregateTag, groupSize, aggregateSize, groupPos, aggPos); err != nil {
 				return err
 			}
 		}
@@ -752,10 +757,25 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		builder.removeRedundantJoinCond(node.Children[1], make(map[[2]int32]int), nil)
 		return colGroup
 	}
+	outerJoin := node.NodeType == plan.Node_JOIN &&
+		(node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT ||
+			node.JoinType == plan.Node_OUTER || node.JoinType == plan.Node_ASOF_LEFT ||
+			node.JoinType == plan.Node_SINGLE)
+	parentColGroup := colGroup
+	if outerJoin {
+		// Equalities learned below a null-extending join do not hold on its
+		// null-extended rows. Use a private closure inside this subtree and
+		// leave the ancestor's equality groups unchanged.
+		colMap = make(map[[2]int32]int)
+		colGroup = nil
+	}
 	for i := range node.Children {
 		colGroup = builder.removeRedundantJoinCond(node.Children[i], colMap, colGroup)
 	}
 	if len(node.OnList) == 0 {
+		if outerJoin {
+			return parentColGroup
+		}
 		return colGroup
 	}
 
@@ -800,7 +820,13 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		}
 	}
 	node.OnList = newOnList
+	if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_INNER {
+		node.OnList = removeImpliedIntegerJoinConditions(node.OnList)
+	}
 
+	if outerJoin {
+		return parentColGroup
+	}
 	return colGroup
 }
 
@@ -874,6 +900,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 	//reuse hash on primary key logic
 	if !node.Stats.HashmapStats.HashOnPK {
 		goto END
+	}
+	for _, expr := range node.OnList {
+		if ContainsVolatileFunction(expr) {
+			goto END
+		}
 	}
 	if builder.joinOwnsConstantDiagnostic(node) || builder.subtreeOwnsConstantDiagnostic(node.Children[1]) {
 		goto END

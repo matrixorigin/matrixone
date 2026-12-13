@@ -64,15 +64,15 @@ contract with these domain-specific checks:
 □ final delivery diff/generated artifacts are inspected
 ```
 
-Hang = failure. If `go test` produces more than 10s of no output, investigate.
-
 ## 3. Fault Diagnosis
+
+For a quiet test, follow [hang diagnosis](cgo-build-test.md#4-completion-and-hang-diagnosis).
+Check the actual wait and timer owner before attributing a timeout.
 
 | Symptom | Look At |
 |---------|---------|
-| Test hangs near a repeatable deadline (for example 30s) | Locate the timer/deadline owner from complete stacks. Check `CloseWithTimeout` only when the wait-for graph reaches it. |
-| Test hangs >5s, no output | Deadlock or blocking channel send. Check whether `done` channel is closed and whether `sendSignal` uses non-blocking `select`. |
-| `context deadline exceeded` after 30s | `WaitingEndWithTimeout` timed out. Check whether all senders called `Reset()` and sent typed terminal signals. |
+| Blocked channel send | Check whether the receiver can make progress or observe `done`. |
+| `WaitingEndWithTimeout` expired | Check that all senders called `Reset()` and sent the required terminal signals. |
 | `CGO_CFLAGS` not working | Run `go env CGO_CFLAGS` to verify. Use `export` if the package has sub-packages. |
 
 ## 4. Common Pitfalls
@@ -87,7 +87,7 @@ signal / `CloseWithTimeout` mismatch.
 
 ### CGo Link Errors Are Usually Environment
 
-CGo link errors (`Undefined symbols`, `cannot find -lmo`) are environment issues until proven otherwise. Build the C shared libraries (`libmo.dylib`, `libusearch_c.dylib`) once through the complete top-level owner: `make cgo` already builds and stages thirdparties.
+CGo link errors (`Undefined symbols`, `cannot find -lusearch_c`) are environment issues until proven otherwise. Build the native libraries (`libusearch_c`, the XCall SDK) once through the complete top-level owner: `make cgo` already builds and stages thirdparties.
 
 ### Pipeline Cleanup: Abort, Do Not Wait
 

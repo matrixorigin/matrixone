@@ -97,7 +97,7 @@ func vmGPURun(t *testing.T, mp *mpool.MPool, vt types.Type, toCell func([]float3
 		require.NotEmpty(t, b.tile.groups, "rows wait in the tile until a read drains it")
 	}
 	for g := 0; g < groups; g++ {
-		require.NoError(t, a.Merge(b, g, g))
+		require.NoError(t, a.BatchMerge(b, g, []uint64{uint64(g) + 1}))
 	}
 
 	// round trip through the intermediate result before the final flush

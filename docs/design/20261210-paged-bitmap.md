@@ -5,7 +5,7 @@ its membership join).
 
 Status: implemented in #34195 with the pbitmap library, github.com/cpegeric/pbitmap, tag
 `v20261213`, built from `thirdparties/pbitmap-20261213.tar.gz` into `libpbitmap.a` and linked
-statically by `pkg/common/docfilter`, the usearch search and `libmocuvs`.
+statically by `pkg/common/docfilter`, the XCall SDK (usearch search) and `libmocuvs`.
 
 ## Problem
 

@@ -36,6 +36,30 @@ type updateIgnoreRepeatedTargetConn struct {
 	cn  *sql.Conn
 }
 
+func newUpdateIgnoreRepeatedTargetConn(t *testing.T, conn *sql.Conn) *updateIgnoreRepeatedTargetConn {
+	t.Helper()
+	// Subtests share the connection, not their time budgets. A deadline for the
+	// entire suite makes later cases fail without executing when earlier cases
+	// are slow on a busy CI runner.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	t.Cleanup(cancel)
+	return &updateIgnoreRepeatedTargetConn{t: t, ctx: ctx, cn: conn}
+}
+
+func TestUpdateIgnoreRepeatedTargetSubtestContexts(t *testing.T) {
+	var first context.Context
+	t.Run("first", func(t *testing.T) {
+		first = newUpdateIgnoreRepeatedTargetConn(t, nil).ctx
+		require.NoError(t, first.Err())
+	})
+	require.ErrorIs(t, first.Err(), context.Canceled)
+	t.Run("second", func(t *testing.T) {
+		second := newUpdateIgnoreRepeatedTargetConn(t, nil).ctx
+		require.NoError(t, second.Err())
+		require.NotEqual(t, first, second)
+	})
+}
+
 func (c *updateIgnoreRepeatedTargetConn) exec(statement string, args ...any) sql.Result {
 	c.t.Helper()
 	result, err := c.cn.ExecContext(c.ctx, statement, args...)
@@ -140,7 +164,7 @@ func TestUpdateIgnoreRepeatedPhysicalTargetUniqueArbitration(t *testing.T) {
 		exec(fmt.Sprintf("use `%s`", dbName))
 
 		newConn := func(t *testing.T) *updateIgnoreRepeatedTargetConn {
-			return &updateIgnoreRepeatedTargetConn{t: t, ctx: ctx, cn: conn}
+			return newUpdateIgnoreRepeatedTargetConn(t, conn)
 		}
 		intTable := "(id int primary key, k int unique, v int not null)"
 
@@ -547,14 +571,14 @@ func TestUpdateIgnoreRepeatedPhysicalTargetUniqueArbitration(t *testing.T) {
 		t.Run("prepared statement retry keeps arbitration", func(t *testing.T) {
 			c := newConn(t)
 			c.resetTable("t", intTable, "(1,10,100),(2,20,200)")
-			stmt, err := conn.PrepareContext(ctx,
+			stmt, err := conn.PrepareContext(c.ctx,
 				"update ignore t x join t y on x.id=1 and y.id=2 set x.k=?,y.k=?")
 			require.NoError(t, err)
 			defer stmt.Close()
 			for range 3 {
 				c.exec("update t set k=10,v=100 where id=1")
 				c.exec("update t set k=20,v=200 where id=2")
-				result, err := stmt.ExecContext(ctx, 30, 30)
+				result, err := stmt.ExecContext(c.ctx, 30, 30)
 				require.NoError(t, err)
 				affected, err := result.RowsAffected()
 				require.NoError(t, err)

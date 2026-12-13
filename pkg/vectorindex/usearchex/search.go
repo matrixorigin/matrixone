@@ -14,34 +14,25 @@
 
 package usearchex
 
-/*
-// libmo (cgo/usearchex.c, linked via CGO_LDFLAGS) and its native dependencies.
-// This package is libmo's only Go caller, so it owns that link closure; the
-// mo-cgo-test wrapper reads these flags.
-#cgo LDFLAGS: -lm
-#cgo LDFLAGS: -L${SRCDIR}/../../../thirdparties/install/lib -Wl,-rpath,${SRCDIR}/../../../thirdparties/install/lib -lusearch_c
-#include <stdlib.h>
-#include <string.h>
-#include "../../../cgo/usearchex.h"
-*/
-import "C"
 import (
 	"runtime"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/xcall"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	usearch "github.com/unum-cloud/usearch/golang"
 )
 
 // FilteredSearchUnsafeWithMembership runs a usearch search that keeps only the
 // candidate keys present in the doc_id membership filter f. f must be built in C
-// memory (docfilter.CMembershipOf: cbitmap, sorted64 or bloom); the C
-// predicate tests each candidate key through its handle and kind. A nil filter
-// passes all keys. With exact and a cbitmap, sorted64 or paged bitmap filter, the keys of
-// the filter are measured instead of every indexed key; equal distances are then
-// ordered by ascending key.
+// memory (docfilter.CMembershipOf: cbitmap, sorted64, paged bitmap or bloom). The
+// search runs in the XCall SDK (cgo/xcall/usearch_search.c), which tests each
+// candidate key in C through the filter's handle and kind. A nil filter passes all
+// keys. With exact and a cbitmap, sorted64 or paged bitmap filter, the keys of the
+// filter are measured instead of every indexed key; equal distances are then ordered
+// by ascending key.
 func FilteredSearchUnsafeWithMembership(
 	index *usearch.Index,
 	query unsafe.Pointer,
@@ -62,12 +53,10 @@ func filteredSearch(
 	exact bool,
 	allowByKeys bool,
 ) (keys []usearch.Key, distances []float32, err error) {
-	var errorMessage *C.char
-
-	if index.GetHandle() == nil {
+	handle := unsafe.Pointer(index.GetHandle())
+	if handle == nil {
 		panic("index is uninitialized")
 	}
-	handle := C.usearch_index_t(index.GetHandle())
 
 	if query == nil {
 		return nil, nil, moerr.NewInternalErrorNoCtx("query pointer cannot be nil")
@@ -83,46 +72,30 @@ func filteredSearch(
 	if err != nil {
 		return nil, nil, err
 	}
-	fptr, kind := membership.Handle, C.int(membership.Kind)
 
 	keys = make([]usearch.Key, limit)
 	distances = make([]float32, limit)
-
 	conf := index.GetConfig()
-	var resultCount uint
-	if exact && allowByKeys && byKeys(membership, conf) {
-		resultCount = uint(C.usearchex_exact_search_by_keys(
-			handle,
-			query,
-			C.usearch_scalar_kind_t(conf.Quantization.CValue()),
-			C.usearch_metric_kind_t(conf.Metric.CValue()),
-			C.size_t(limit),
-			fptr,
-			kind,
-			(*C.usearch_key_t)(&keys[0]),
-			(*C.usearch_distance_t)(&distances[0]),
-			(*C.usearch_error_t)(&errorMessage)))
-	} else {
-		resultCount = uint(C.usearchex_filtered_search_with_membership(
-			handle,
-			query,
-			C.usearch_scalar_kind_t(conf.Quantization.CValue()),
-			C.size_t(limit),
-			fptr,
-			kind,
-			cExact(exact),
-			(*C.usearch_key_t)(&keys[0]),
-			(*C.usearch_distance_t)(&distances[0]),
-			(*C.usearch_error_t)(&errorMessage)))
+	search := xcall.UsearchSearch{
+		Index:      handle,
+		Filter:     membership.Handle,
+		QueryKind:  int64(conf.Quantization.CValue()),
+		FilterKind: int64(membership.Kind),
 	}
-
-	if errorMessage != nil {
-		return nil, nil, moerr.NewInternalErrorNoCtx(C.GoString(errorMessage))
+	if exact {
+		search.Exact = 1
+		if allowByKeys && byKeys(membership, conf) {
+			search.Exact = xcall.UsearchExactByKeys
+			search.MetricKind = int64(conf.Metric.CValue())
+		}
 	}
-
+	found, err := xcall.UsearchFilteredSearch(&search, query, keys, distances)
 	runtime.KeepAlive(f)
-	keys = keys[:resultCount]
-	distances = distances[:resultCount]
+	if err != nil {
+		return nil, nil, err
+	}
+	keys = keys[:found]
+	distances = distances[:found]
 	if err := metric.CheckFiniteDists(distances, "vector index search"); err != nil {
 		return nil, nil, err
 	}
@@ -147,11 +120,4 @@ func byKeys(membership docfilter.CMembership, conf usearch.IndexConfig) bool {
 	default:
 		return false
 	}
-}
-
-func cExact(exact bool) C.int {
-	if exact {
-		return 1
-	}
-	return 0
 }

@@ -167,6 +167,7 @@ case "$1" in
    else
     printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\n"\n' > "$2"
    fi
+   printf '# owner=%s\n' "$package" >> "$2"
    chmod +x "$2"
    exit 0
   fi
@@ -177,6 +178,9 @@ case "$1" in
   [[ "$2" == test2json && "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 4 && "$GOMAXPROCS" == 2 ]] || exit 91
   package=""; selector=""
   while (( $# )); do
+   if [[ "$1" == *.test ]]; then
+    grep -Fxq "# owner=$package" "$1" || exit 109
+   fi
    case "$1" in -p) package=$2; shift ;; -test.run=*) selector=${1#*=} ;; esac
    shift
   done
@@ -191,7 +195,7 @@ case "$1" in
 esac
 exit 93
 `
-	for _, mode := range []string{"success", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "failure"} {
+	for _, mode := range []string{"success", "with-batches", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "failure"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			script := `source ./run_ut.sh UT
@@ -200,7 +204,9 @@ trap handle_ut_termination TERM
 UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
 UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
 scope=$'github.com/matrixorigin/matrixone/pkg/tests/upgrade\ngithub.com/matrixorigin/matrixone/pkg/tests/arrowload\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn'
-if [[ "$MODE" == low-disk ]]; then
+if [[ "$MODE" == with-batches ]]; then
+ scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/dml\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration'
+elif [[ "$MODE" == low-disk ]]; then
  function df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nmock 1 1 0 100%% /\n'; }
 elif [[ "$MODE" == goflags ]]; then
  export GOFLAGS='-run=TestA'
@@ -232,6 +238,12 @@ else
    [[ $(grep -c "/upgrade .*${name}" "$CASE_DIR/events") == 1 ]] || exit 102
   done
  fi
+fi
+if [[ "$MODE" == with-batches ]]; then
+ for leaf in dml sqlintegration; do
+  grep -q "event=finish stage=embedded-prebuild label=.*/$leaf status=0 " "$UT_CHECKPOINT" || exit 107
+  [[ $(grep -c "/$leaf " "$CASE_DIR/events") == 4 ]] || exit 108
+ done
 fi
 [[ -z "$CURRENT_UT_PID$CLUSTER_PREBUILD_JOB_PID$PREBUILT_RACE_REPORT$CLUSTER_PREBUILD_DIR" ]] || exit 103
 `
@@ -1114,7 +1126,11 @@ grep -q 'UT runner hard timeout' "$UT_REPORT" || exit 92
 func TestEmbeddedPrebuiltOuterCancellationKillsResistantGroup(t *testing.T) {
 	t.Parallel()
 	for _, parallel := range []string{"1", "2"} {
-		for _, drain := range []string{"complete", "failed", "helper-killed"} {
+		drains := []string{"complete", "failed", "helper-killed"}
+		if parallel == "2" {
+			drains = append(drains, "failed-retention-term")
+		}
+		for _, drain := range drains {
 			t.Run("parallel="+parallel+"/drain="+drain, func(t *testing.T) {
 				script := embeddedSetup + `
 scope=$'example/a\nexample/b'
@@ -1153,7 +1169,28 @@ run_embedded_tests "$scope" 2
 				if drain != "complete" {
 					mode = "execute-cancel"
 				}
-				out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, nil,
+				var transform func(string) string
+				if drain == "failed-retention-term" {
+					transform = func(text string) string {
+						const marker = "function retain_prebuilt_race_failure(){\n"
+						if !strings.Contains(text, marker) {
+							t.Fatal("missing pre-drain retention hook")
+						}
+						return strings.Replace(text, marker, marker+`
+        if [[ "${3:-complete}" == live-potentially-partial ]]; then
+            local retention_term_trap retention_owner
+            retention_term_trap=$(trap -p TERM)
+            [[ "$retention_term_trap" == "trap -- '' SIGTERM" ]] || {
+                printf 'pre-drain retention has a live TERM handler: %s\n' "$retention_term_trap" >&2
+                exit 96
+            }
+            fixture_self_pid retention_owner
+            kill -TERM "$retention_owner"
+        fi
+`, 1)
+					}
+				}
+				out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, transform,
 					"MODE="+mode, "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=",
 					"UT_EMBEDDED_PACKAGE_PARALLEL="+parallel, "DRAIN="+drain)
 				want := 143

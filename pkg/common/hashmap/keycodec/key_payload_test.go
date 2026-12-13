@@ -149,22 +149,24 @@ func TestKeyPayloadConcurrentOwnership(t *testing.T) {
 		var cleaned, resurrected atomic.Int32
 		p := newPayload(t, &cleaned)
 		start := make(chan struct{})
-		var wait sync.WaitGroup
+		afterRelease := make(chan struct{})
+		var attempts, wait sync.WaitGroup
+		attempts.Add(contenders)
 		wait.Add(contenders)
 		for range contenders {
 			go func() {
 				defer wait.Done()
 				<-start
-				for cleaned.Load() == 0 {
-					if p.Retain() {
-						// A reference taken before cleanup keeps the payload
-						// alive; its Release may be the last one.
-						if cleaned.Load() != 0 {
-							resurrected.Add(1)
-						}
-						p.Release()
+				// Race one bounded attempt against the creator's Release.
+				// Looping until cleanup can keep the count above zero forever.
+				if p.Retain() {
+					if cleaned.Load() != 0 {
+						resurrected.Add(1)
 					}
+					p.Release()
 				}
+				attempts.Done()
+				<-afterRelease
 				if p.Retain() {
 					resurrected.Add(1)
 					p.Release()
@@ -172,7 +174,9 @@ func TestKeyPayloadConcurrentOwnership(t *testing.T) {
 			}()
 		}
 		close(start)
-		p.Release() // the creator's reference
+		p.Release()     // the creator's reference
+		attempts.Wait() // every possible holder has released before phase two
+		close(afterRelease)
 		wait.Wait()
 		require.Zero(t, resurrected.Load(), "Retain succeeded after cleanup")
 		require.Equal(t, int32(1), cleaned.Load())

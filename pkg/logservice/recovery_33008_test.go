@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +44,14 @@ func TestRecoverConfiguredReplicaDespiteStaleStartupView(t *testing.T) {
 
 func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupView bool) {
 	t.Helper()
+	// This disk-backed three-store fixture needs an uninterrupted Raft quorum.
+	// Share the embedded-cluster admission budget instead of competing with
+	// pooled cluster startups, which can deliver several elections' worth of
+	// queued ticks together under coverage. Keep the recovery deadline scoped
+	// to the scenario, after admission, and release only after service cleanup.
+	lease, err := clusteradmission.Acquire(t.Context(), clusteradmission.Exclusive)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, lease.Release()) })
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 	var configs [3]Config
@@ -185,19 +194,26 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	require.NoError(t, err)
 	wrong := pb.ScheduleCommand{UUID: c.ID(), ServiceType: pb.LogService,
 		ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica, Replica: pb.Replica{ShardID: 1, ReplicaID: 12, UUID: c.ID()}}}
-	var term uint64
-	waitForRecovery(t, ctx, "HAKeeper leader", 10*time.Second, time.Second, func(context.Context) bool {
-		for _, service := range []*Service{a, c} {
-			leader, current, err := service.store.isLeaderHAKeeper()
-			if err == nil && leader {
-				term = current
-				return true
+	// C can become the HAKeeper leader after reopening while A still has
+	// a stale connection to it. Submit each batch on the current leader
+	// through the same bounded proposal path as the scheduler.
+	submit := func(commands ...pb.ScheduleCommand) {
+		t.Helper()
+		var leader *store
+		var term uint64
+		waitForRecovery(t, ctx, "HAKeeper leader", 10*time.Second, time.Second, func(context.Context) bool {
+			for _, service := range []*Service{a, c} {
+				isLeader, current, err := service.store.isLeaderHAKeeper()
+				if err == nil && isLeader {
+					leader, term = service.store, current
+					return true
+				}
 			}
-		}
-		return false
-	})
-	_, err = a.store.nh.SyncPropose(ctx, a.store.nh.GetNoOPSession(0), hakeeper.GetUpdateCommandsCmd(term, []pb.ScheduleCommand{wrong}))
-	require.NoError(t, err)
+			return false
+		})
+		require.NoError(t, leader.addScheduleCommands(ctx, term, commands))
+	}
+	submit(wrong)
 	delivered, err := c.haClient.SendLogHeartbeat(ctx, c.store.getHeartbeatMessage())
 	require.NoError(t, err)
 	require.Empty(t, delivered.Commands, "a different store's identity must be rejected at delivery")
@@ -207,8 +223,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	start := wrong
 	start.ConfigChange = &pb.ConfigChange{ChangeType: pb.StartReplica, Replica: pb.Replica{ShardID: 1, ReplicaID: 13, UUID: c.ID()}}
 	shutdown := pb.ScheduleCommand{UUID: c.ID(), ServiceType: pb.LogService, ShutdownStore: &pb.ShutdownStore{StoreID: c.ID()}}
-	_, err = a.store.nh.SyncPropose(ctx, a.store.nh.GetNoOPSession(0), hakeeper.GetUpdateCommandsCmd(term, []pb.ScheduleCommand{shutdown, start}))
-	require.NoError(t, err)
+	submit(shutdown, start)
 	delivered, err = c.haClient.SendLogHeartbeat(ctx, c.store.getHeartbeatMessage())
 	require.NoError(t, err)
 	require.Len(t, delivered.Commands, 2)

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Membership of uint64 keys (primary keys) shared by the vector index searches:
-// usearch (cgo/usearchex.c) tests each candidate key, cuVS (cgo/cuvs/filter.hpp)
+// usearch (cgo/xcall/usearch_search.c) tests each candidate key, cuVS (cgo/cuvs/filter.hpp)
 // ANDs the test into its per-row filter mask.
 //
 // Go (pkg/common/docfilter) builds every membership; C only reads it. A handle
@@ -24,7 +24,7 @@
 //                                                     value base + i, i < nbits
 //   MO_MEMBERSHIP_SORTED64  [count][v0 < v1 < ...]    count sorted distinct values
 //   MO_MEMBERSHIP_BLOOM     "XXBF"[k u32][nbits][seed][words...]  (approximate;
-//                           read by cgo/usearchex.c, never by cuVS)
+//                           read by cgo/xcall/usearch_search.c, never by cuVS)
 //   MO_MEMBERSHIP_PBITMAP   a paged bitmap handle, read through pbitmap.h (thirdparties)
 //
 // The cuVS C++ tests build these buffers by hand, so a change to the Go-side

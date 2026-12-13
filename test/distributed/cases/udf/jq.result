@@ -1,0 +1,151 @@
+drop database if exists udf_jq;
+create database udf_jq;
+use udf_jq;
+create function jq_add(a int, b int) returns int language jq as '$a + $b';
+create function jq_sum(a int, b int, c int) returns int language jq as 'add';
+create function jq_args(a int, b varchar(5)) returns json language jq as '{input: ., args: $ARGS, same: ($ARGS == .), n: length, b: $b}';
+select jq_sum(1, 2, 3), jq_args(1, 'x'), jq_args(null, null);
+➤ jq_sum(1, 2, 3)[4,32,0]  ¦  jq_args(1, x)[-1,2147483647,0]  ¦  jq_args(null, null)[-1,2147483647,0]  𝄀
+6  ¦  {"args": [1, "x"], "b": "x", "input": [1, "x"], "n": 2, "same": true}  ¦  {"args": [null, null], "b": null, "input": [null, null], "n": 2, "same": true}
+select jq_add(1, 2), jq_add(-5, 5);
+➤ jq_add(1, 2)[4,32,0]  ¦  jq_add(-5, 5)[4,32,0]  𝄀
+3  ¦  0
+select jq_add(null, 2), jq_add(1, null), jq_add(null, null);
+➤ jq_add(null, 2)[4,32,0]  ¦  jq_add(1, null)[4,32,0]  ¦  jq_add(null, null)[4,32,0]  𝄀
+2  ¦  1  ¦  null
+create function jq_or(a int, b int) returns int language 'jq' as 'if any(.[]; . == null) then null else .[0] + .[1] end';
+select jq_or(null, 2), jq_or(3, 4);
+➤ jq_or(null, 2)[4,32,0]  ¦  jq_or(3, 4)[4,32,0]  𝄀
+null  ¦  7
+drop table if exists t;
+create table t(id int, doc json, k varchar(20));
+insert into t values (1, '{"name":"ann","tags":["x","y"],"price":2.5,"qty":4}', 'name'), (2, '{"name":"bob","tags":[],"price":4,"qty":1}', 'price'), (3, null, 'name'), (4, '{"name":null}', 'name');
+create function jget(doc json, k varchar(20)) returns json language jq as '$doc[$k]';
+create function ntags(doc json) returns int language jq as '$doc.tags | length';
+create function total(doc json) returns double language jq as '.[0] | if .price == null then null else .price * .qty end';
+create function label(doc json) returns varchar(40) language jq as '.[0] | "\\(.name):\\(.tags | join(","))"';
+select id, jget(doc, k), ntags(doc), total(doc) from t order by id;
+➤ id[4,32,0]  ¦  jget(doc, k)[-1,2147483647,0]  ¦  ntags(doc)[4,32,0]  ¦  total(doc)[8,53,31]  𝄀
+1  ¦  "ann"  ¦  2  ¦  10.0  𝄀
+2  ¦  4  ¦  0  ¦  4.0  𝄀
+3  ¦  null  ¦  0  ¦  null  𝄀
+4  ¦  null  ¦  0  ¦  null
+select id, label(doc) from t where id < 3 order by id;
+➤ id[4,32,0]  ¦  label(doc)[12,65535,0]  𝄀
+1  ¦  ann:x,y  𝄀
+2  ¦  bob:
+select id from t where ntags(doc) > 1;
+➤ id[4,32,0]  𝄀
+1
+create function mk(name varchar(20), n int) returns json language jq as '{name: $name, n: $n, all: .}';
+select mk('z', 3), mk(null, 1);
+➤ mk(z, 3)[-1,2147483647,0]  ¦  mk(null, 1)[-1,2147483647,0]  𝄀
+{"all": ["z", 3], "n": 3, "name": "z"}  ¦  {"all": [null, 1], "n": 1, "name": null}
+create function jq_u(a bigint unsigned) returns bigint unsigned language jq as '.[0]';
+select jq_u(18446744073709551615);
+➤ jq_u(18446744073709551615)[-5,64,0]  𝄀
+18446744073709551615
+create function jq_flag(b bool) returns bool language jq as '$b | not';
+select jq_flag(true), jq_flag(false), jq_flag(null);
+➤ jq_flag(true)[-6,8,0]  ¦  jq_flag(false)[-6,8,0]  ¦  jq_flag(null)[-6,8,0]  𝄀
+0  ¦  1  ¦  1
+select jq_add('7', 8);
+➤ jq_add(7, 8)[4,32,0]  𝄀
+15
+create function jq_mod(n bigint) returns bigint language jq as '$n % 10';
+select count(*), sum(jq_mod(result)) from generate_series(1, 100000) g;
+➤ count(*)[-5,64,0]  ¦  sum(jq_mod(result))[3,38,0]  𝄀
+100000  ¦  450000
+create function jq_none(a int) returns int language jq as 'empty';
+select jq_none(1);
+➤ jq_none(1)[4,32,0]  𝄀
+null
+create function jq_two(a int) returns int language jq as '$a, $a';
+select jq_two(1);
+invalid input: jq function returned more than one value; wrap the program in [...] to return an array
+create function jq_all(a int) returns json language jq as '[$a, $a]';
+select jq_all(1);
+➤ jq_all(1)[-1,2147483647,0]  𝄀
+[1, 1]
+select jq_add(2147483647, 1);
+Data truncation: data out of range: data type INT, jq function returned 2147483648
+create function jq_half(a int) returns int language jq as '$a / 2';
+select jq_half(4);
+➤ jq_half(4)[4,32,0]  𝄀
+2
+select jq_half(3);
+invalid input: jq function returned a number, expected INT
+create function jq_str(a int) returns int language jq as '$a | tostring';
+select jq_str(1);
+invalid input: jq function returned a string, expected INT
+create function jq_err(a int) returns int language jq as 'error("boom")';
+select jq_err(1);
+invalid input: jq function: error: boom
+create function jq_inf(a int) returns double language jq as 'if $a == 0 then infinite else 1e308 * 10 end';
+select jq_inf(0);
+Data truncation: data out of range: data type DOUBLE, jq function returned +Inf
+select jq_inf(1);
+Data truncation: data out of range: data type DOUBLE, jq function returned +Inf
+select __mo_jq_udf('{"definition_schema_version":1,"source":"1","arg_names":[]}', cast(null as bigint));
+not supported: function or operator '__mo_jq_udf'
+create function bad_syntax(a int) returns int language jq as '. +';
+invalid input: jq function: unexpected EOF
+create function bad_var(a int) returns int language jq as '$nope';
+invalid input: jq function: variable not defined: $nope
+create function bad_arg(a date) returns int language jq as '.';
+not supported: jq function argument 1 of type DATE
+create function bad_ret(a int) returns decimal(10, 2) language jq as '.';
+not supported: jq function return type DECIMAL64
+create function bad_handler(a int) returns int language jq as '.' handler 'main';
+invalid input: jq functions take no HANDLER
+create function bad_import(a int) returns int language jq import 'lib.jq';
+invalid input: jq functions take an inline body; IMPORT is not supported
+select count(*) from mo_catalog.mo_user_defined_function where db = 'udf_jq' and name like 'bad%';
+➤ count(*)[-5,64,0]  𝄀
+0
+prepare s from select jq_add(3, 4);
+execute s;
+➤ jq_add(3, 4)[4,32,0]  𝄀
+7
+create or replace function jq_add(a int, b int) returns int language jq as '$a * $b';
+execute s;
+➤ jq_add(3, 4)[4,32,0]  𝄀
+12
+deallocate prepare s;
+select name, language from mo_catalog.mo_user_defined_function where db = 'udf_jq' order by name;
+➤ name[12,100,0]  ¦  language[12,20,0]  𝄀
+jget  ¦  jq  𝄀
+jq_add  ¦  jq  𝄀
+jq_all  ¦  jq  𝄀
+jq_args  ¦  jq  𝄀
+jq_err  ¦  jq  𝄀
+jq_flag  ¦  jq  𝄀
+jq_half  ¦  jq  𝄀
+jq_inf  ¦  jq  𝄀
+jq_mod  ¦  jq  𝄀
+jq_none  ¦  jq  𝄀
+jq_or  ¦  jq  𝄀
+jq_str  ¦  jq  𝄀
+jq_sum  ¦  jq  𝄀
+jq_two  ¦  jq  𝄀
+jq_u  ¦  jq  𝄀
+label  ¦  jq  𝄀
+mk  ¦  jq  𝄀
+ntags  ¦  jq  𝄀
+total  ¦  jq
+select count(*) from mo_catalog.mo_function_revisions r join mo_catalog.mo_user_defined_function f on r.function_id = f.function_id
+where f.db = 'udf_jq' and f.name = 'jq_add' and r.language = 'jq' and r.definition_schema_version = 1 and r.security_type = 'DEFINER';
+➤ count(*)[-5,64,0]  𝄀
+2
+drop database if exists udf_jq_clone;
+create database udf_jq_clone clone udf_jq;
+use udf_jq_clone;
+select jq_add(5, 6), jget(cast('{"a":1}' as json), 'a');
+➤ jq_add(5, 6)[4,32,0]  ¦  jget(cast({"a":1} as json), a)[-1,2147483647,0]  𝄀
+30  ¦  1
+drop database udf_jq_clone;
+use udf_jq;
+drop function jq_add(int, int);
+select jq_add(1, 2);
+not supported: function or operator 'jq_add'
+drop database udf_jq;
