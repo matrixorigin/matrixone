@@ -40,6 +40,17 @@ insert into b values (1,7,1),(1,null,1),(3,9,null);
 select id, (select count(*) from b where b.k<a.k) as n from a order by id;
 select id from a where 3 in (select count(x) from b where b.k<a.k group by g) order by id;
 
+-- The same key is an input row inside SUM and a group output outside it.
+select a.k, sum(case when 9 in (select min(b.x) from b where b.k=a.k) then 1 else 0 end) as hits,
+    (select count(*) from b where b.k=a.k) as per_group
+from a group by a.k order by a.k;
+select a.k from a group by a.k
+having sum(case when 9 in (
+    select min(b.x) from b where b.k=a.k and a.id<6
+    union all select max(b.x) from b where b.k=a.k and a.id=6
+) then 1 else 0 end)>1
+order by a.k;
+
 -- Unmatched rows and unselected branches must not evaluate a throwing argument.
 create table bounds(k int, x bigint);
 insert into bounds values (1,7),(99,-9223372036854775808);

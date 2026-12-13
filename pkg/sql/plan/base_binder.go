@@ -1211,7 +1211,8 @@ func (b *baseBinder) joinOnNamespaceResolved(db, table string) bool {
 }
 
 func (b *baseBinder) correlatedGroupByColPos(depth int32, astName, table, col string) (int32, bool) {
-	if depth == 0 || b.ctx == nil || len(b.ctx.groupByAst) == 0 {
+	// An aggregate argument runs on input rows, before the group tag exists.
+	if depth == 0 || b.aggregateInputCorrelation || b.ctx == nil || len(b.ctx.groupByAst) == 0 {
 		return 0, false
 	}
 	if pos, ok := b.ctx.groupByAst[astName]; ok && int(pos) < len(b.ctx.groups) {

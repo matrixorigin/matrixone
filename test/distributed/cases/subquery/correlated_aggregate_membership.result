@@ -80,6 +80,23 @@ select id from a where 3 in (select count(x) from b where b.k<a.k group by g) or
 ➤ id[4,32,0]  𝄀
 3  𝄀
 4
+select a.k, sum(case when 9 in (select min(b.x) from b where b.k=a.k) then 1 else 0 end) as hits,
+(select count(*) from b where b.k=a.k) as per_group
+from a group by a.k order by a.k;
+➤ k[4,32,0]  ¦  hits[3,38,0]  ¦  per_group[-5,64,0]  𝄀
+null  ¦  0  ¦  0  𝄀
+1  ¦  0  ¦  3  𝄀
+2  ¦  2  ¦  1  𝄀
+3  ¦  1  ¦  1  𝄀
+4  ¦  0  ¦  1
+select a.k from a group by a.k
+having sum(case when 9 in (
+select min(b.x) from b where b.k=a.k and a.id<6
+union all select max(b.x) from b where b.k=a.k and a.id=6
+) then 1 else 0 end)>1
+order by a.k;
+➤ k[4,32,0]  𝄀
+2
 create table bounds(k int, x bigint);
 insert into bounds values (1,7),(99,-9223372036854775808);
 select id from a where w in (select max(abs(x)) from bounds where bounds.k=a.k) order by id;
