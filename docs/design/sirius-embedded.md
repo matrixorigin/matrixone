@@ -66,7 +66,7 @@ path replaces materialized collection.
 
 ### Dictionary-coded input
 
-Owning issue: #34541; MatrixOne PR #34548, Sirius PR matrixorigin/sirius#38.
+Owning issue: #34541; MatrixOne PR #34548, Sirius PR matrixorigin/sirius#39.
 
 **Problem.** Low-cardinality columns are dictionary-coded (DICT) in the block
 cache and on disk: TPC-H `l_shipmode`, `l_quantity` (DECIMAL64, every lineitem
