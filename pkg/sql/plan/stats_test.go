@@ -1014,6 +1014,48 @@ func TestRangeSelectivityClipsToDomain(t *testing.T) {
 	})
 }
 
+// A one-sided range is the interval it bounds, clipped to [min, max] like BETWEEN: a range
+// that reaches past the minimum or maximum covers every value (#34577).
+func TestOneSidedRangeSelectivityClipsToDomain(t *testing.T) {
+	const empty = 1e-8
+	// [0, 100]: an integer column counts the kept values out of 101; a decimal column
+	// takes the interval estimate clipped to the domain.
+	for _, tc := range []struct {
+		op           string
+		val          float64
+		integer, dec float64
+	}{
+		{"<", 50, 50.0 / 101, 0.51},
+		{"<", 100, 100.0 / 101, 1},
+		{"<", 150, 1, 1},
+		{"<=", 100, 1, 1},
+		{"<=", 0, 1.0 / 101, 0.01},
+		{"<", 0, empty, empty},
+		{"<", -10, empty, empty},
+		{">", 50, 50.0 / 101, 0.51},
+		{">", 0, 100.0 / 101, 1},
+		{">", -10, 1, 1},
+		{">=", 0, 1, 1},
+		{">=", 100, 1.0 / 101, 0.01},
+		{">", 100, empty, empty},
+		{">", 150, empty, empty},
+	} {
+		t.Run(fmt.Sprintf("%s %v", tc.op, tc.val), func(t *testing.T) {
+			literals := []*planpb.Literal{{Value: &planpb.Literal_I64Val{I64Val: int64(tc.val)}}}
+			require.InDelta(t, tc.integer, calcSelectivityByMinMax(tc.op, 0, 100, types.T_int64, literals), 1e-12)
+			require.InDelta(t, tc.dec,
+				calcSelectivityByMinMaxForDecimal(tc.op, 0, 100, makeDecimalComparisonExpr(tc.op, tc.val, 2)), 1e-12)
+		})
+	}
+	// A float column has no integer count: the interval estimate.
+	fl := func(op string, v float64) float64 {
+		return calcSelectivityByMinMax(op, 0, 100, types.T_float64, []*planpb.Literal{{Value: &planpb.Literal_Dval{Dval: v}}})
+	}
+	require.InDelta(t, 1, fl("<", 150), 1e-12)
+	require.InDelta(t, 1, fl(">", -10), 1e-12)
+	require.InDelta(t, empty, fl(">", 150), 1e-12)
+}
+
 func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
 	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
 	part := ctx.tables["part"]

@@ -728,7 +728,7 @@ func estimateEqualitySelectivity(expr *plan.Expr, builder *QueryBuilder, s *pb.S
 }
 
 // calcSelectivityByMinMaxForDecimal handles decimal types with proper scale conversion
-func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *plan.Expr) (ret float64) {
+func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *plan.Expr) float64 {
 	if max < min {
 		return 0.1
 	}
@@ -756,20 +756,7 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 			return 0.1
 		}
 
-		switch funcName {
-		case ">", ">=":
-			// If value is greater than max, almost no rows will match
-			if val1 > max {
-				return 0.00000001
-			}
-			ret = (max - val1 + 1) / (max - min)
-		case "<", "<=":
-			// If value is less than min, almost no rows will match
-			if val1 < min {
-				return 0.00000001
-			}
-			ret = (val1 - min + 1) / (max - min)
-		}
+		return oneSidedRangeSelectivity(funcName, min, max, val1)
 
 	case "between", "in_range":
 		lit1 := fn.Args[1].GetLit()
@@ -792,15 +779,6 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 	default:
 		return 0.1
 	}
-
-	if ret < 0 {
-		// Value out of range, return low selectivity
-		return 0.00000001
-	}
-	if ret > 1 {
-		return 1.0
-	}
-	return ret
 }
 
 // getDecimalLiteralValue extracts the actual float64 value from a decimal literal using its scale
@@ -819,41 +797,30 @@ func getDecimalLiteralValue(lit *plan.Literal, scale int32) (float64, bool) {
 	return 0, false
 }
 
-func calcSelectivityByMinMax(funcName string, min, max float64, typ types.T, vals []*plan.Literal) (ret float64) {
-	var ok bool
-	var val1, val2 float64
+func calcSelectivityByMinMax(funcName string, min, max float64, typ types.T, vals []*plan.Literal) float64 {
 	if max < min {
 		//something error happend
 		return 0.1
 	}
 	switch funcName {
-	case ">", ">=":
-		if val1, ok = getFloat64Value(typ, vals[0]); ok {
-			ret = (max - val1 + 1) / (max - min)
+	case ">", ">=", "<", "<=":
+		// An integer column counts the values the bound keeps, as the aggregate
+		// membership estimate does; other types take the interval estimate.
+		if sel, ok := estimateSingleIntegerRangeSelectivity(funcName, min, max, typ, vals[0]); ok {
+			return sel
 		}
-	case "<", "<=":
-		if val1, ok = getFloat64Value(typ, vals[0]); ok {
-			ret = (val1 - min + 1) / (max - min)
+		if val, ok := getFloat64Value(typ, vals[0]); ok {
+			return oneSidedRangeSelectivity(funcName, min, max, val)
 		}
 	case "between", "in_range":
-		if val1, ok = getFloat64Value(typ, vals[0]); ok {
-			if val2, ok = getFloat64Value(typ, vals[1]); ok {
+		if val1, ok := getFloat64Value(typ, vals[0]); ok {
+			if val2, ok := getFloat64Value(typ, vals[1]); ok {
 				return estimateIntervalSelectivity(min, max, val1, true, true, val2, true, true)
 			}
 		}
-	default:
-		ret = 0.1
 	}
-
-	if ret < 0 {
-		// val out of range, return low sel
-		return 0.00000001
-	}
-	if !ok || ret > 1 {
-		//somwthing error happened
-		return 0.1
-	}
-	return ret
+	// an unknown operator or a literal of another type
+	return 0.1
 }
 
 func getFloat64Value(typ types.T, lit *plan.Literal) (float64, bool) {
@@ -1259,6 +1226,18 @@ func rangeLiteralAsFloat64(expr *plan.Expr, typ types.T) (float64, bool) {
 		return getDecimalLiteralValue(literal, expr.Typ.Scale)
 	}
 	return getFloat64Value(typ, literal)
+}
+
+// oneSidedRangeSelectivity estimates col > v, col >= v, col < v or col <= v as the interval
+// it bounds, clipped to [min, max] like BETWEEN: a range covering every value is 1, one
+// outside the values the low estimate.
+func oneSidedRangeSelectivity(funcName string, min, max, val float64) float64 {
+	switch funcName {
+	case ">", ">=":
+		return estimateIntervalSelectivity(min, max, val, true, funcName == ">=", 0, false, false)
+	default:
+		return estimateIntervalSelectivity(min, max, 0, false, false, val, true, funcName == "<=")
+	}
 }
 
 func estimateIntervalSelectivity(
