@@ -216,7 +216,7 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 	_ = planpb.VisitExpressionsInOwner(&executable, func(expr *planpb.Expr) error {
 		return planpb.VisitExprTree(expr, func(expr *planpb.Expr) error {
 			if fn := expr.GetF(); fn != nil {
-				unstable, known := function.GetFunctionValueUnstableByID(fn.Func.Obj)
+				unstable, known := function.GetFunctionValueUnstableByID(fn.Func.Obj & function.DistinctMask)
 				evaluation.valueUnstable = evaluation.valueUnstable || !known || unstable
 			}
 			if expr.GetCorr() != nil || expr.GetSlot() != nil {
@@ -241,6 +241,15 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 	}
 	evaluation.needsPublication = evaluation.needsPublication || evaluation.valueUnstable
 	return evaluation
+}
+
+func (cte *CTERef) declaredIn(owner *BindContext) bool {
+	for ctx := cte.declarationCtx; ctx != nil; ctx = ctx.parent {
+		if ctx.queryBlockOwner == owner {
+			return true
+		}
+	}
+	return false
 }
 
 // admitStatementSharedCTE proves the entire reached publication closure
@@ -349,14 +358,7 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *B
 		node := builder.qry.Nodes[id]
 		if bound := builder.semanticCTESinks[id]; bound != nil && bound.evaluation.valueUnstable {
 			ref := bound.ref
-			local := false
-			for ctx := ref.declarationCtx; ctx != nil; ctx = ctx.parent {
-				if ctx.queryBlockOwner == owner {
-					local = true
-					break
-				}
-			}
-			if !local {
+			if !ref.declaredIn(owner) {
 				// A guarded MERGE clause may read a nonrecursive CTE owned
 				// by the statement itself. Keep its once-run producer in
 				// region zero; dependent calls read independent cursors on
