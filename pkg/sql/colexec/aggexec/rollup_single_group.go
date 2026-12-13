@@ -16,7 +16,6 @@ package aggexec
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"math"
 )
@@ -124,7 +123,7 @@ func BulkFillSingleGroupRange(agg AggFuncExec, offset, rows int, vectors []*vect
 		offset > math.MaxInt-rows || !vectors[0].CoversLogicalRows(offset, rows) {
 		return moerr.NewInternalErrorNoCtx("invalid single-group input range")
 	}
-	if _, star := agg.(*countStarExec); !star &&
+	if !rowsOnly(agg) &&
 		(len(state.argTypes) != 1 || !vectors[0].GetType().Eq(state.argTypes[0])) {
 		return moerr.NewInternalErrorNoCtx("invalid single-group input type")
 	}
@@ -134,292 +133,54 @@ func BulkFillSingleGroupRange(agg AggFuncExec, offset, rows int, vectors []*vect
 	return reuse.bulkFillSingleGroupRange(offset, rows, vectors)
 }
 
-func (exec *countStarExec) singleGroupReuseState() (*aggExec, bool) {
+// A definition whose one fixed-width state column is its result can reuse
+// the state: the result is a copy of the state, and resetting the state is
+// writing its initial value.
+func (exec *groupAggExec) singleGroupReuseState() (*aggExec, bool) {
 	if exec == nil {
 		return nil, false
 	}
-	return &exec.aggExec, exec.extra == 0 && len(exec.argTypes) <= 1
-}
-
-func (exec *countColumnExec) singleGroupReuseState() (*aggExec, bool) {
-	if exec == nil {
-		return nil, false
-	}
-	return &exec.aggExec, exec.extra == 0 && len(exec.argTypes) == 1 && len(exec.distinctContributions) == 0
-}
-
-// The appendSingleGroup* helpers write into the caller's dst, so they grow it
-// through dst's own pool.
-func appendSingleGroupCount(exec *aggExec, dst *vector.Vector) error {
-	counts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[0])
-	if err := vector.AppendFixed(dst, counts[0], false, dst.MPool()); err != nil {
-		return err
-	}
-	counts[0] = 0
-	return nil
-}
-
-func (exec *countStarExec) appendSingleGroupResult(dst *vector.Vector) error {
-	return appendSingleGroupCount(&exec.aggExec, dst)
-}
-
-func (exec *countColumnExec) appendSingleGroupResult(dst *vector.Vector) error {
-	return appendSingleGroupCount(&exec.aggExec, dst)
-}
-
-func (exec *countStarExec) bulkFillSingleGroupRange(_ int, rows int, _ []*vector.Vector) error {
-	vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[0])[0] += int64(rows)
-	return nil
-}
-
-func (exec *countColumnExec) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
-	vec := vectors[0]
-	count := int64(rows)
-	if vec.HasNull() {
-		for i := 0; i < rows; i++ {
-			row := offset + i
-			if vec.IsConst() {
-				row = 0
-			}
-			if vec.IsNull(uint64(row)) {
-				count--
-			}
-		}
-	}
-	if exec.nullRows {
-		count = int64(rows) - count
-	}
-	vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[0])[0] += count
-	return nil
-}
-
-func (exec *sumAvgExec[T, A]) singleGroupReuseState() (*aggExec, bool) {
-	if exec == nil {
+	// The reuse path fills from one argument vector, or none.
+	args := len(exec.argTypes)
+	if exec.seed != nil || exec.IsDistinct() || len(exec.varlena) != 0 ||
+		args > 1 || (args == 0 && !exec.def.Props.RowsOnly) ||
+		len(exec.state) != 1 || exec.widenIfNarrow() != nil {
 		return nil, false
 	}
 	return &exec.aggExec, true
 }
 
-func (exec *sumAvgDecExec[A, S]) singleGroupReuseState() (*aggExec, bool) {
-	if exec == nil || len(exec.argTypes) != 1 || exec.widenIfNarrow() != nil {
-		return nil, false
-	}
-	wantStates := 2
-	if exec.isSum {
-		wantStates = 1
-	}
-	stateType := sumAvgDecimalStateType[S](0).Oid
-	if len(exec.stateTypes) != wantStates || exec.stateTypes[0].Oid != stateType ||
-		exec.retType.Oid != stateType || (!exec.isSum && exec.stateTypes[1].Oid != types.T_int64) {
-		return nil, false
-	}
-	return &exec.aggExec, true
-}
-
-func (exec *sumAvgDecExec[A, S]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
-	if err := exec.widenIfNarrow(); err != nil {
-		return err
-	}
-	if exec.isSum {
-		return exec.bulkFillSumRange(0, offset, rows, vectors)
-	}
-	return exec.bulkFillAvgRange(0, offset, rows, vectors)
-}
-
-func (exec *sumAvgDecExec[A, S]) appendSingleGroupResult(dst *vector.Vector) error {
-	if err := exec.widenIfNarrow(); err != nil {
-		return err
-	}
-	sumVec := exec.state[0].vecs[0]
-	sums := vector.MustFixedColNoTypeCheck[S](sumVec)
+// appendSingleGroupResult appends the group's result to dst and resets its
+// state to the initial value in place.
+func (exec *groupAggExec) appendSingleGroupResult(dst *vector.Vector) error {
+	cols := exec.state[0].vecs
 	var err error
-	if exec.isSum {
-		if sumVec.IsNull(0) {
-			err = vector.AppendNull(dst, dst.MPool())
-		} else if err = validateDecimal256SumResult(sums[0], exec.retType); err == nil {
-			err = vector.AppendFixed(dst, sums[0], false, dst.MPool())
-		}
+	if exec.def.Final == nil {
+		err = dst.UnionOne(cols[0], 0, dst.MPool())
 	} else {
-		count := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])[0]
-		if count == 0 {
-			err = vector.AppendNull(dst, dst.MPool())
-		} else {
-			var avg S
-			avg, err = decAvg(sums[0], count, sumAvgDecimalArgScale(exec.argTypes[0]), exec.retType)
-			if err == nil {
-				err = vector.AppendFixed(dst, avg, false, dst.MPool())
-			}
-		}
+		err = exec.def.Final(&exec.states, 0, dst)
 	}
 	if err != nil {
 		return err
 	}
-	var zero S
-	sums[0] = zero
-	if exec.isSum {
-		sumVec.SetNull(0)
-	} else {
-		vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])[0] = 0
-	}
-	exec.windowNonNullCount = 0
-	return nil
-}
-
-func (exec *sum128Exec[A]) singleGroupReuseState() (*aggExec, bool) {
-	if exec == nil {
-		return nil, false
-	}
-	return &exec.aggExec, true
-}
-
-func (exec *sum128Exec[A]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
-	return exec.bulkFillRange(0, offset, rows, vectors)
-}
-
-func (exec *sum128Exec[A]) appendSingleGroupResult(dst *vector.Vector) error {
-	sumVec := exec.state[0].vecs[0]
-	sums := vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec)
-	if err := vector.AppendFixed(dst, sums[0], sumVec.IsNull(0), dst.MPool()); err != nil {
-		return err
-	}
-	sums[0] = types.Decimal128{}
-	// GroupGrow already reserved this NULL bit; this does not allocate.
-	sumVec.SetNull(0)
-	return nil
-}
-
-func (exec *sum64Exec[A, T]) singleGroupReuseState() (*aggExec, bool) {
-	if exec == nil {
-		return nil, false
-	}
-	return &exec.aggExec, true
-}
-
-func (exec *sum64Exec[A, T]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
-	return exec.bulkFillRange(0, offset, rows, vectors)
-}
-
-func (exec *sum64Exec[A, T]) appendSingleGroupResult(dst *vector.Vector) error {
-	sumVec := exec.state[0].vecs[0]
-	sums := vector.MustFixedColNoTypeCheck[T](sumVec)
-	if err := vector.AppendFixed(dst, sums[0], sumVec.IsNull(0), dst.MPool()); err != nil {
-		return err
-	}
-	sums[0] = 0
-	// GroupGrow already reserved this NULL bit; this does not allocate.
-	sumVec.SetNull(0)
-	return nil
-}
-
-func (exec *sumAvgExec[T, A]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
-	if exec.isSum {
-		return exec.bulkFillSumRange(0, offset, rows, vectors)
-	}
-	return exec.bulkFillAvgRange(0, offset, rows, vectors)
-}
-
-func (exec *sumAvgExec[T, A]) appendSingleGroupResult(dst *vector.Vector) error {
-	sumVec := exec.state[0].vecs[0]
-	sums := vector.MustFixedColNoTypeCheck[T](sumVec)
-	var err error
-	if exec.isSum {
-		err = vector.AppendFixed(dst, sums[0], sumVec.IsNull(0), dst.MPool())
-	} else {
-		count := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])[0]
-		if count == 0 {
-			err = vector.AppendNull(dst, dst.MPool())
-		} else if !exec.exactAvg {
-			err = vector.AppendFixed(dst, float64(sums[0])/float64(count), false, dst.MPool())
-		} else if exec.retType.Oid == types.T_decimal256 {
-			var avg types.Decimal256
-			avg, err = decAvg(decimal256FromNativeSum(sums[0]), count, 0, exec.retType)
-			if err == nil {
-				err = appendNativeAvgResult(dst, avg, dst.MPool())
-			}
-		} else {
-			var avg types.Decimal128
-			avg, err = nativeIntegerAvg128(sums[0], count, exec.retType)
-			if err == nil {
-				err = appendNativeAvgResult(dst, avg, dst.MPool())
-			}
+	for _, col := range cols {
+		clear(col.GetRawBytesAt(0))
+		col.CleanOnlyData()
+		col.SetLength(1)
+		if exec.emptyNull {
+			col.SetNull(0)
 		}
 	}
-	if err != nil {
-		return err
-	}
-	sums[0] = 0
-	if exec.isSum {
-		// GroupGrow already reserved this NULL bit; this does not allocate.
-		sumVec.SetNull(0)
-	} else {
-		vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])[0] = 0
-	}
-	exec.windowNonNullCount = 0
+	exec.live = 0
 	return nil
 }
 
-func (exec *minMaxExecFixed[T]) singleGroupReuseState() (*aggExec, bool) {
-	if exec == nil || exec.hasExtra || exec.comp == nil || len(exec.state) != 1 ||
-		len(exec.state[0].vecs) != 1 || exec.state[0].vecs[0] == nil ||
-		len(exec.argTypes) != 1 || len(exec.stateTypes) != 1 ||
-		!exec.retType.Eq(exec.stateTypes[0]) || !exec.argTypes[0].Eq(exec.stateTypes[0]) {
-		return nil, false
-	}
-	return &exec.aggExec, true
+func (exec *groupAggExec) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
+	return exec.stepGroup(0, offset, rows, vectors)
 }
 
-func (exec *minMaxExecFixed[T]) singleGroupReuseInput(vectors []*vector.Vector) bool {
-	return len(vectors) == 1 && vectors[0] != nil
-}
-
-func (exec *minMaxExecFixed[T]) appendSingleGroupResult(dst *vector.Vector) error {
-	state := exec.state[0].vecs[0]
-	if err := dst.UnionOne(state, 0, dst.MPool()); err != nil {
-		return err
-	}
-	values := vector.MustFixedColNoTypeCheck[T](state)
-	var zero T
-	values[0] = zero
-	state.CleanOnlyData()
-	state.SetLength(1)
-	state.SetNull(0)
-	return nil
-}
-
-func (exec *minMaxExecFixed[T]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
-	input := vectors[0]
-	state := exec.state[0].vecs[0]
-	values := vector.MustFixedColNoTypeCheck[T](input)
-	var winner T
-	found := false
-	for i := 0; i < rows; i++ {
-		row := offset + i
-		if input.IsNull(uint64(row)) {
-			continue
-		}
-		if input.IsConst() {
-			row = 0
-		}
-		value := values[row]
-		if !found || exec.comp(value, winner) < 0 {
-			winner = value
-			found = true
-		}
-	}
-	if !found {
-		return nil
-	}
-	current := vector.MustFixedColNoTypeCheck[T](state)
-	if state.IsNull(0) {
-		state.UnsetNull(0)
-		current[0] = winner
-	} else {
-		switch cmp := exec.comp(winner, current[0]); {
-		case cmp < 0:
-			current[0] = winner
-		case cmp > 0:
-			return nil
-		}
-	}
-	return nil
+// rowsOnly reports whether agg reads only the number of its input rows.
+func rowsOnly(agg AggFuncExec) bool {
+	exec, ok := agg.(*groupAggExec)
+	return ok && exec.def.Props.RowsOnly
 }

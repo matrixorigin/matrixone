@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "ts_precision_34394",
+  "source_table": "ts_nullable",
+  "create_sql": "create table ts_nullable(id int primary key, v timestamp(6) null default current_timestamp())",
+  "schema_hash": "b18b7d5fcd107d7b1a25f116368ceae6cdd4bba56cab5d73df135c964babc008",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "ts_nullable",
+      "schema_hash": "b18b7d5fcd107d7b1a25f116368ceae6cdd4bba56cab5d73df135c964babc008",
+      "objects": [
+        {
+          "name": "01a268de-cb21-7bd4-a67f-5acde18a44c6_00000",
+          "stats": "AaJo3sshe9Smf1rN4YpExgAAMDFhMjY4ZGUtY2IyMS03YmQ0LWE2N2YtNWFjZGUxOGE0NGM2XzAwMDAwAXQBAABOAQAANwUAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FgIDAABlBwAAAg==",
+          "tombstone": false,
+          "size": 770,
+          "sha256": "e47527bf8f8e12722d79e7ffe1be828f45dd7067c0e31119256fe08115a46055",
+          "fixture_path": "objects/01a268de-cb21-7bd4-a67f-5acde18a44c6_00000"
+        }
+      ]
+    }
+  ]
+}

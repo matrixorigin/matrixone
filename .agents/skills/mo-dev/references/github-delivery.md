@@ -48,11 +48,11 @@ body_path.write_bytes(body.encode("utf-8"))
 ```
 
 Check required sections and their substantive content against the template.
-If Mergify extracts a section, also inspect the current `.github/mergify.yml`
-and compare its `get_section(...)` argument with the actual heading. Do not
-paraphrase, decorate, indent, or put that heading inside a code block.
-MatrixOne currently extracts `## What this PR does / why we need it:`; read
-the current configuration rather than treating this spelling as permanent.
+For merge-message checks, inspect the applicable queue's
+`commit_message_format` in `.github/mergify.yml`. With `body: pr-body`,
+check the full stored body. Check an exact section heading for extraction
+only if the active rule selects that section. Keep the repository's
+template requirements independent of how the queue builds its message.
 
 Template/content and encoding checks are the pre-publication gate. Remote
 readback is a post-publication check, so it cannot block creation of a new PR.
@@ -65,11 +65,9 @@ the automation recovered. Report pending checks explicitly.
 
 ## Diagnose without overclaiming
 
-`Invalid commit message` / `section not found` identifies template rendering
-failure. CRLF is a candidate cause when the expected heading is present; prove
-it with the parser or a new successful check after changing only line endings,
-with unchanged configuration, before calling it the root cause. Distinguish
-this from workflow-permission errors and product CI failures. If one targeted
-correction still fails, inspect the template/parser evidence and report the
-remaining blocker rather than repeatedly editing metadata or rerunning unrelated
-CI.
+Trace a failed check to the rule and input it evaluated. For a missing
+section, compare the configured heading with the stored Markdown. Attribute
+a failure to line endings only if the parser or a controlled rerun confirms
+it. Separate message formatting from permissions and CI failures. If a
+targeted correction still fails, inspect the parser evidence and report
+the remaining blocker before editing metadata again.

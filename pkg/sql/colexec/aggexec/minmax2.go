@@ -16,85 +16,196 @@ package aggexec
 
 import (
 	"bytes"
-	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-type minMaxExecFixed[T types.FixedSizeT] struct {
-	aggExec
-	comp     func(T, T) int
-	hasExtra bool
-	extra    T
+func init() {
+	RegisterAggregate(AggIdOfMin, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
+		return minMaxDef(args, true)
+	}))
+	RegisterAggregate(AggIdOfMax, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
+		return minMaxDef(args, false)
+	}))
 }
 
-type minMaxExecBytes struct {
-	aggExec
-	comp     func([]byte, []byte) int
-	hasExtra bool
-	extra    []byte
-	// JSON extras are validated once at the SetExtraInformation boundary and
-	// retained independently of the caller's buffer. When an allocation
-	// account is installed after that boundary, the owned copy is moved into
-	// the account's argument arena before any state is published.
-	isJSONExtra    bool
-	extraAccounted bool
+// pick returns asc for MIN and desc for MAX.
+func pick[F any](isMin bool, asc, desc F) F {
+	if isMin {
+		return asc
+	}
+	return desc
 }
 
-// Merge copies or compares the source state without transferring ownership or
-// mutating it. Window execution can therefore snapshot one running MIN/MAX
-// state into successive cumulative result groups.
-func (*minMaxExecFixed[T]) sourcePreservingMerge() {}
-func (*minMaxExecBytes) sourcePreservingMerge()    {}
+// minMaxDef is MIN or MAX of one argument: the state is the current winner,
+// NULL until a non-NULL value arrives, and it is the result.
+func minMaxDef(args []types.Type, isMin bool) (*AggregateDef, error) {
+	if len(args) != 1 {
+		return nil, moerr.NewInternalErrorNoCtx("min / max take one argument")
+	}
+	param := args[0]
+	if param.Oid.IsRune() {
+		return runeMinMaxDef(param, isMin)
+	}
+	// typeswitch:partial minMaxTypeCheck widens bf16/float16/float8/float4 to float32 before
+	// binding, and only vecf32/vecf64 have an array comparator here
+	switch param.Oid {
+	case types.T_bool:
+		return fixedMinMaxDef(param, pick(isMin, types.BoolAscCompare, types.BoolDescCompare)), nil
+	case types.T_bit:
+		return orderedMinMaxDef[uint64](param, isMin), nil
+	case types.T_int8:
+		return orderedMinMaxDef[int8](param, isMin), nil
+	case types.T_int16:
+		return orderedMinMaxDef[int16](param, isMin), nil
+	case types.T_int32:
+		return orderedMinMaxDef[int32](param, isMin), nil
+	case types.T_int64:
+		return orderedMinMaxDef[int64](param, isMin), nil
+	case types.T_uint8:
+		return orderedMinMaxDef[uint8](param, isMin), nil
+	case types.T_uint16:
+		return orderedMinMaxDef[uint16](param, isMin), nil
+	case types.T_uint32:
+		return orderedMinMaxDef[uint32](param, isMin), nil
+	case types.T_uint64:
+		return orderedMinMaxDef[uint64](param, isMin), nil
+	case types.T_float32:
+		return orderedMinMaxDef[float32](param, isMin), nil
+	case types.T_float64:
+		return orderedMinMaxDef[float64](param, isMin), nil
+	case types.T_date:
+		return orderedMinMaxDef[types.Date](param, isMin), nil
+	case types.T_datetime:
+		return orderedMinMaxDef[types.Datetime](param, isMin), nil
+	case types.T_time:
+		return orderedMinMaxDef[types.Time](param, isMin), nil
+	case types.T_timestamp:
+		return orderedMinMaxDef[types.Timestamp](param, isMin), nil
+	case types.T_year:
+		return orderedMinMaxDef[types.MoYear](param, isMin), nil
+	case types.T_decimal64:
+		return fixedMinMaxDef(param, pick(isMin, types.Decimal64AscCompare, types.Decimal64DescCompare)), nil
+	case types.T_decimal128:
+		return fixedMinMaxDef(param, pick(isMin, types.Decimal128AscCompare, types.Decimal128DescCompare)), nil
+	case types.T_decimal256:
+		return fixedMinMaxDef(param, pick(isMin, types.Decimal256AscCompare, types.Decimal256DescCompare)), nil
+	case types.T_uuid:
+		return fixedMinMaxDef(param, pick(isMin, types.UuidAscCompare, types.UuidDescCompare)), nil
+	case types.T_enum:
+		return orderedMinMaxDef[types.Enum](param, isMin), nil
+	case types.T_char, types.T_varchar, types.T_text:
+		return bytesMinMaxDef(param, isMin, textOrderCompare(textMinMaxOrder(param), param)), nil
+	case types.T_blob, types.T_binary, types.T_varbinary, types.T_datalink:
+		return bytesMinMaxDef(param, isMin, bytes.Compare), nil
+	case types.T_json:
+		def := bytesMinMaxDef(param, isMin, compareJSONBytes)
+		def.Props.StatsSeed = seedJSONMinMax
+		return def, nil
+	case types.T_array_float32:
+		return bytesMinMaxDef(param, isMin, func(x, y []byte) int {
+			return types.CompareArrayFromBytes[float32](x, y, false)
+		}), nil
+	case types.T_array_float64:
+		return bytesMinMaxDef(param, isMin, func(x, y []byte) int {
+			return types.CompareArrayFromBytes[float64](x, y, false)
+		}), nil
+	}
+	return nil, moerr.NewInternalErrorNoCtxf("unsupported type '%v' for min/max", param.Oid)
+}
 
-func (exec *minMaxExecFixed[T]) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	if groupIndex == -1 {
-		return nil
-	}
-	vec := vectors[0]
-	if vec.IsNull(uint64(row)) {
-		return nil
-	}
-	x, y := exec.getXY(uint64(groupIndex))
-	aggVec := exec.state[x].vecs[0]
+func orderedMinMaxDef[T types.OrderedT](param types.Type, isMin bool) *AggregateDef {
+	return fixedMinMaxDef(param, pick(isMin, types.GenericAscCompare[T], types.GenericDescCompare[T]))
+}
 
-	// A scalar fill needs no per-batch hash table or local winner arrays:
-	// fixed-width min/max carries no row metadata.
-	if vec.IsConst() {
-		row = 0
-	}
-	value := vector.GetFixedAtNoTypeCheck[T](vec, row)
-	aggs := chunkArr[T](aggVec)
-	if aggVec.IsNull(uint64(y)) {
-		aggVec.UnsetNull(uint64(y))
-		aggs[y] = value
-	} else {
-		switch cmp := exec.comp(value, aggs[y]); {
-		case cmp < 0:
-			aggs[y] = value
-		case cmp > 0:
+// fixedMinMaxDef keeps, per group, the value v with the least comp(v, _).
+func fixedMinMaxDef[T types.FixedSizeT](param types.Type, comp func(T, T) int) *AggregateDef {
+	return &AggregateDef{
+		Args:   []types.Type{param},
+		Result: param,
+		State:  []StateColumn{{Type: param, Init: InitNull}},
+		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			minMaxFixedStep(s, offset, groups, args[0], comp)
 			return nil
-		}
+		},
+		Combine: func(dst *States, groups []uint64, src *States, srcOffset int) error {
+			for i, grp := range groups {
+				if grp == GroupNotMatched {
+					continue
+				}
+				x2, y2 := src.Pos(uint64(srcOffset + i))
+				from := src.Column(x2, 0)
+				if from.IsNull(uint64(y2)) {
+					continue
+				}
+				x1, y1 := dst.Pos(grp - 1)
+				minMaxFixedUpdate(dst.Column(x1, 0), y1, chunkArr[T](from)[y2], comp)
+			}
+			return nil
+		},
+		Props: AggregateProps{
+			StatsSeed: func(seed *States, value any) error {
+				v, ok := value.(T)
+				if !ok {
+					return moerr.NewInternalErrorNoCtxf("invalid extra information type %T", value)
+				}
+				minMaxFixedUpdate(seed.Column(0, 0), 0, v, comp)
+				return nil
+			},
+		},
 	}
-	return nil
 }
 
-func (exec *minMaxExecFixed[T]) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return exec.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
+// minMaxFixedUpdate folds value into row y of a fixed-width state column.
+func minMaxFixedUpdate[T types.FixedSizeT](state *vector.Vector, y int, value T, comp func(T, T) int) {
+	values := chunkArr[T](state)
+	if state.IsNull(uint64(y)) {
+		state.UnsetNull(uint64(y))
+		values[y] = value
+	} else if comp(value, values[y]) < 0 {
+		values[y] = value
+	}
 }
 
-func (exec *minMaxExecFixed[T]) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	vec := vectors[0]
+// minMaxFixedStep folds a batch. A batch usually routes many rows to few
+// groups, so it first reduces the rows in a small local table and then
+// updates each group's state once.
+func minMaxFixedStep[T types.FixedSizeT](
+	s *States, offset int, groups []uint64, vec *vector.Vector, comp func(T, T) int,
+) {
 	n := len(groups)
 	if n == 0 {
-		return nil
+		return
 	}
 	vals, selection, isConst := fixedAggregateInput[T](vec)
+	hasNull := vec.HasNull()
+	valueAt := func(row int) T {
+		if isConst {
+			if selection != nil {
+				return vals[selection[row]]
+			}
+			return vals[0]
+		}
+		return vals[row]
+	}
+
+	// A few rows go straight to their groups: setting up the table costs more.
+	const directRows = 16
+	if n <= directRows {
+		for i, grp := range groups {
+			row := offset + i
+			if grp == GroupNotMatched || (hasNull && vec.IsNull(uint64(row))) {
+				continue
+			}
+			x, y := s.Pos(grp - 1)
+			minMaxFixedUpdate(s.Column(x, 0), y, valueAt(row), comp)
+		}
+		return
+	}
 
 	const slotEmpty = 0xFF
 	const maxSlots = 255
@@ -102,61 +213,40 @@ func (exec *minMaxExecFixed[T]) BatchFill(offset int, groups []uint64, vectors [
 	var localVals [maxSlots]T
 	var localGrps [maxSlots]uint64
 	nSlots := 0
-
 	for i := range slotOf {
 		slotOf[i] = slotEmpty
 	}
 
-	hasNull := vec.HasNull()
 	for i := 0; i < n; i++ {
 		grp := groups[i]
 		if grp == GroupNotMatched {
 			continue
 		}
-		if hasNull && vec.IsNull(uint64(i)+uint64(offset)) {
+		row := offset + i
+		if hasNull && vec.IsNull(uint64(row)) {
 			continue
 		}
-
 		g := grp - 1
-		var value T
-		inputRow := int(uint64(i) + uint64(offset))
-		if isConst {
-			index := 0
-			if selection != nil {
-				index = int(selection[inputRow])
-			}
-			value = vals[index]
-		} else {
-			value = vals[i+offset]
-		}
-
+		value := valueAt(row)
 		h := uint8(g) ^ uint8(g>>8)
 		for {
-			s := slotOf[h]
-			if s == slotEmpty {
+			slot := slotOf[h]
+			if slot == slotEmpty {
 				if nSlots >= maxSlots {
-					x := int(g >> aggBatchSizeShift)
-					y := g & aggBatchSizeMask
-					aggs := chunkArr[T](exec.state[x].vecs[0])
-					aggVec := exec.state[x].vecs[0]
-					if aggVec.IsNull(y) {
-						aggVec.UnsetNull(y)
-						aggs[y] = value
-					} else if exec.comp(value, aggs[y]) < 0 {
-						aggs[y] = value
-					}
+					x, y := s.Pos(g)
+					minMaxFixedUpdate(s.Column(x, 0), y, value, comp)
 					break
 				}
-				s = uint8(nSlots)
-				slotOf[h] = s
+				slot = uint8(nSlots)
+				slotOf[h] = slot
 				localGrps[nSlots] = g
 				localVals[nSlots] = value
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
-				if exec.comp(value, localVals[s]) < 0 {
-					localVals[s] = value
+			if localGrps[slot] == g {
+				if comp(value, localVals[slot]) < 0 {
+					localVals[slot] = value
 				}
 				break
 			}
@@ -164,535 +254,105 @@ func (exec *minMaxExecFixed[T]) BatchFill(offset int, groups []uint64, vectors [
 		}
 	}
 
-	lastX := -1
-	var aggs []T
-	var aggVec *vector.Vector
-	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
-		x := int(g >> aggBatchSizeShift)
-		if x != lastX {
-			lastX = x
-			aggs = chunkArr[T](exec.state[x].vecs[0])
-			aggVec = exec.state[x].vecs[0]
-		}
-		y := g & aggBatchSizeMask
-		if aggVec.IsNull(y) {
-			aggVec.UnsetNull(y)
-			aggs[y] = localVals[s]
-		} else if exec.comp(localVals[s], aggs[y]) < 0 {
-			aggs[y] = localVals[s]
-		}
+	for slot := 0; slot < nSlots; slot++ {
+		x, y := s.Pos(localGrps[slot])
+		minMaxFixedUpdate(s.Column(x, 0), y, localVals[slot], comp)
 	}
-	return nil
 }
 
-func (exec *minMaxExecFixed[T]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	if groupIdx1 == -1 {
-		return exec.BatchMerge(next, groupIdx2, []uint64{GroupNotMatched})
+// bytesMinMaxDef keeps, per group, the value v with the least comp(v, _),
+// in comparison order asc for MIN and its reverse for MAX.
+func bytesMinMaxDef(param types.Type, isMin bool, asc func(x, y []byte) int) *AggregateDef {
+	comp := asc
+	if !isMin {
+		comp = func(x, y []byte) int { return -asc(x, y) }
 	}
-	other := next.(*minMaxExecFixed[T])
-	x1, y1 := exec.getXY(uint64(groupIdx1))
-	x2, y2 := other.getXY(uint64(groupIdx2))
-	dst, src := exec.state[x1].vecs[0], other.state[x2].vecs[0]
-	if src.IsNull(uint64(y2)) {
-		return nil
-	}
-	// Scalar window snapshots need only the two touched states.
-	// Spill-decoded sources may be compact; only the destination is chunk-sized.
-	value := chunkRows[T](src)[y2]
-	aggs := chunkArr[T](dst)
-	if dst.IsNull(uint64(y1)) {
-		dst.UnsetNull(uint64(y1))
-		aggs[y1] = value
-	} else {
-		switch cmp := exec.comp(value, aggs[y1]); {
-		case cmp < 0:
-			aggs[y1] = value
-		case cmp > 0:
+	return &AggregateDef{
+		Args:   []types.Type{param},
+		Result: param,
+		State:  []StateColumn{{Type: param, Init: InitNull}},
+		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			vec := args[0]
+			for i, grp := range groups {
+				if grp == GroupNotMatched {
+					continue
+				}
+				row := offset + i
+				if vec.IsNull(uint64(row)) {
+					continue
+				}
+				x, y := s.Pos(grp - 1)
+				if err := minMaxBytesUpdate(s, s.Column(x, 0), y, vec, row, comp); err != nil {
+					return err
+				}
+			}
 			return nil
-		}
-	}
-	return nil
-}
-
-func (exec *minMaxExecFixed[T]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*minMaxExecFixed[T])
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-
-		g1 := grp - 1
-		g2 := uint64(offset + i)
-		x1 := int(g1 >> aggBatchSizeShift)
-		y1 := g1 & aggBatchSizeMask
-		x2 := int(g2 >> aggBatchSizeShift)
-		y2 := g2 & aggBatchSizeMask
-
-		aggs1 := chunkArr[T](exec.state[x1].vecs[0])
-		aggs2 := chunkRows[T](other.state[x2].vecs[0])
-
-		if other.state[x2].vecs[0].IsNull(y2) {
-			continue
-		}
-		if exec.state[x1].vecs[0].IsNull(y1) {
-			exec.state[x1].vecs[0].UnsetNull(y1)
-			aggs1[y1] = aggs2[y2]
-		} else if exec.comp(aggs2[y2], aggs1[y1]) < 0 {
-			aggs1[y1] = aggs2[y2]
-		}
-	}
-	return nil
-}
-
-func (exec *minMaxExecFixed[T]) SetExtraInformation(partialResult any, _ int) error {
-	var ok bool
-	exec.extra, ok = partialResult.(T)
-	if !ok {
-		return moerr.NewInternalErrorNoCtxf("invalid extra information type %T", partialResult)
-	}
-	exec.hasExtra = true
-	return nil
-}
-
-func (exec *minMaxExecFixed[T]) Flush() ([]*vector.Vector, error) {
-	// transfer vector to result
-	vecs := make([]*vector.Vector, len(exec.state))
-	for i := range vecs {
-		vecs[i] = resultRows(exec.state[i].vecs[0])
-		exec.state[i].vecs[0] = nil
-		exec.state[i].length = 0
-		exec.state[i].capacity = 0
-	}
-	freeResultsOnError := func(err error) ([]*vector.Vector, error) {
-		for _, vec := range vecs {
-			if vec != nil {
-				vec.Free(exec.mp)
-			}
-		}
-		return nil, err
-	}
-
-	if exec.hasExtra {
-		for _, vec := range vecs {
-			for i := range vec.Length() {
-				if vec.IsNull(uint64(i)) {
-					vec.UnsetNull(uint64(i))
-					if err := vector.SetFixedAtNoTypeCheck(vec, int(i), exec.extra); err != nil {
-						return freeResultsOnError(err)
-					}
-				} else {
-					oldValue := vector.GetFixedAtNoTypeCheck[T](vec, int(i))
-					if exec.comp(exec.extra, oldValue) < 0 {
-						if err := vector.SetFixedAtNoTypeCheck(vec, int(i), exec.extra); err != nil {
-							return freeResultsOnError(err)
-						}
-					}
+		},
+		Combine: func(dst *States, groups []uint64, src *States, srcOffset int) error {
+			for i, grp := range groups {
+				if grp == GroupNotMatched {
+					continue
 				}
-			}
-		}
-	}
-	return vecs, nil
-}
-
-func (exec *minMaxExecBytes) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (exec *minMaxExecBytes) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return exec.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
-}
-
-func (exec *minMaxExecBytes) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-
-		idx := uint64(i) + uint64(offset)
-		if vectors[0].IsNull(idx) {
-			continue
-		} else {
-			x, y := exec.getXY(grp - 1)
-			value := vectors[0].GetBytesAt(int(idx))
-			if exec.state[x].vecs[0].IsNull(uint64(y)) {
-				if err := exec.state[x].vecs[0].SetRawBytesAtFromAndUnsetNull(
-					int(y), vectors[0], int(idx), exec.mp); err != nil {
-					return err
+				x2, y2 := src.Pos(uint64(srcOffset + i))
+				from := src.Column(x2, 0)
+				if from.IsNull(uint64(y2)) {
+					continue
 				}
-			} else {
-				oldValue := exec.state[x].vecs[0].GetBytesAt(int(y))
-				switch cmp := exec.comp(value, oldValue); {
-				case cmp < 0:
-					if err := vector.SetBytesAtFrom(exec.state[x].vecs[0], int(y), vectors[0], int(idx), exec.mp); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func (exec *minMaxExecBytes) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *minMaxExecBytes) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*minMaxExecBytes)
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-
-		x1, y1 := exec.getXY(grp - 1)
-		x2, y2 := other.getXY(uint64(offset + i))
-
-		if other.state[x2].vecs[0].IsNull(uint64(y2)) {
-			continue
-		}
-		if exec.state[x1].vecs[0].IsNull(uint64(y1)) {
-			if err := exec.state[x1].vecs[0].SetRawBytesAtFromAndUnsetNull(
-				int(y1), other.state[x2].vecs[0], int(y2), exec.mp); err != nil {
-				return err
-			}
-		} else {
-			value := other.state[x2].vecs[0].GetBytesAt(int(y2))
-			oldValue := exec.state[x1].vecs[0].GetBytesAt(int(y1))
-			switch cmp := exec.comp(value, oldValue); {
-			case cmp < 0:
-				if err := vector.SetBytesAtFrom(
-					exec.state[x1].vecs[0], int(y1), other.state[x2].vecs[0], int(y2), exec.mp); err != nil {
+				x1, y1 := dst.Pos(grp - 1)
+				if err := minMaxBytesUpdate(dst, dst.Column(x1, 0), y1, from, y2, comp); err != nil {
 					return err
 				}
 			}
-		}
-	}
-	return nil
-}
-
-func (exec *minMaxExecBytes) SetExtraInformation(partialResult any, _ int) error {
-	if exec.isJSONExtra {
-		raw, ok := partialResult.([]byte)
-		if !ok {
-			return moerr.NewInternalErrorNoCtxf("invalid extra information type %T", partialResult)
-		}
-		if len(raw) == 0 {
-			return moerr.NewInvalidInputNoCtx("invalid JSON extra information")
-		}
-		value := bytejson.ByteJson{Type: bytejson.TpCode(raw[0]), Data: raw[1:]}
-		if !bytejson.IsValidByteJson(value) {
-			return moerr.NewInvalidInputNoCtx("invalid JSON extra information")
-		}
-
-		// Allocate before releasing a previously retained extra so a capacity
-		// failure leaves the old optimizer state unchanged.
-		var retained []byte
-		accounted := false
-		var err error
-		if exec.allocation != nil {
-			retained, err = exec.allocation.allocArgumentArena(exec.mp, len(raw))
-			accounted = err == nil
-		} else {
-			retained = slices.Clone(raw)
-		}
-		if err != nil {
-			return err
-		}
-		if accounted {
-			copy(retained, raw)
-		}
-		exec.releaseJSONExtra()
-		exec.extra = retained
-		exec.extraAccounted = accounted
-		exec.hasExtra = true
-		return nil
-	}
-
-	var ok bool
-	exec.extra, ok = partialResult.([]byte)
-	if !ok {
-		return moerr.NewInternalErrorNoCtxf("invalid extra information type %T", partialResult)
-	}
-	exec.hasExtra = true
-	return nil
-}
-
-func (exec *minMaxExecBytes) SetAllocationAccount(allocation *AllocationAccount) error {
-	if err := exec.aggExec.SetAllocationAccount(allocation); err != nil {
-		return err
-	}
-	if !exec.isJSONExtra || !exec.hasExtra || exec.extraAccounted {
-		return nil
-	}
-	retained, err := allocation.allocArgumentArena(exec.mp, len(exec.extra))
-	if err != nil {
-		// SetAllocationAccount has no externally visible state yet; roll the
-		// base pointer back so callers can safely retry with another account.
-		_ = exec.aggExec.ClearAllocationAccount(allocation)
-		return err
-	}
-	copy(retained, exec.extra)
-	exec.extra = retained
-	exec.extraAccounted = true
-	return nil
-}
-
-func (exec *minMaxExecBytes) ClearAllocationAccount(allocation *AllocationAccount) error {
-	if err := exec.aggExec.ClearAllocationAccount(allocation); err != nil {
-		return err
-	}
-	if exec.isJSONExtra && exec.extraAccounted {
-		retained := slices.Clone(exec.extra)
-		exec.mp.Free(exec.extra)
-		exec.extra = retained
-		exec.extraAccounted = false
-	}
-	return nil
-}
-
-func (exec *minMaxExecBytes) releaseJSONExtra() {
-	if !exec.isJSONExtra {
-		return
-	}
-	if exec.extraAccounted && exec.extra != nil {
-		exec.mp.Free(exec.extra)
-	}
-	exec.extra = nil
-	exec.extraAccounted = false
-}
-
-func (exec *minMaxExecBytes) Free() {
-	exec.releaseJSONExtra()
-	exec.aggExec.Free()
-}
-
-func (exec *minMaxExecBytes) Flush() ([]*vector.Vector, error) {
-	// transfer vector to result
-	vecs := make([]*vector.Vector, len(exec.state))
-	for i := range vecs {
-		vecs[i] = resultRows(exec.state[i].vecs[0])
-		exec.state[i].vecs[0] = nil
-		exec.state[i].length = 0
-		exec.state[i].capacity = 0
-	}
-	freeResultsOnError := func(err error) ([]*vector.Vector, error) {
-		for _, vec := range vecs {
-			if vec != nil {
-				vec.Free(exec.mp)
-			}
-		}
-		return nil, err
-	}
-
-	if exec.hasExtra {
-		for _, vec := range vecs {
-			for i := range vec.Length() {
-				if vec.IsNull(uint64(i)) {
-					vec.UnsetNull(uint64(i))
-					if err := vector.SetBytesAt(vec, int(i), exec.extra, exec.mp); err != nil {
-						return freeResultsOnError(err)
-					}
-				} else {
-					oldValue := vec.GetBytesAt(int(i))
-					if exec.comp(exec.extra, oldValue) < 0 {
-						if err := vector.SetBytesAt(vec, int(i), exec.extra, exec.mp); err != nil {
-							return freeResultsOnError(err)
-						}
-					}
+			return nil
+		},
+		Props: AggregateProps{
+			VarlenaGrowth: GrowthArgBytes,
+			StatsSeed: func(seed *States, value any) error {
+				raw, ok := value.([]byte)
+				if !ok {
+					return moerr.NewInternalErrorNoCtxf("invalid extra information type %T", value)
 				}
-			}
-		}
-	}
-	return vecs, nil
-}
-
-func makeMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	return makeMinMaxExecWithLegacyText(mp, aggID, isMin, param, false)
-}
-
-func makeMinMaxExecWithLegacyText(
-	mp *mpool.MPool,
-	aggID int64,
-	isMin bool,
-	param types.Type,
-	legacyTextComparator bool,
-) AggFuncExec {
-	if param.Oid.IsRune() {
-		return newRuneMinMaxExec(mp, aggID, isMin, param, legacyTextComparator)
-	}
-	switch param.Oid {
-	case types.T_bool:
-		return newBoolMinMaxExec(mp, aggID, isMin, param)
-	case types.T_bit:
-		return newGenericMinMaxExec[uint64](mp, aggID, isMin, param)
-	case types.T_int8:
-		return newGenericMinMaxExec[int8](mp, aggID, isMin, param)
-	case types.T_int16:
-		return newGenericMinMaxExec[int16](mp, aggID, isMin, param)
-	case types.T_int32:
-		return newGenericMinMaxExec[int32](mp, aggID, isMin, param)
-	case types.T_int64:
-		return newGenericMinMaxExec[int64](mp, aggID, isMin, param)
-	case types.T_uint8:
-		return newGenericMinMaxExec[uint8](mp, aggID, isMin, param)
-	case types.T_uint16:
-		return newGenericMinMaxExec[uint16](mp, aggID, isMin, param)
-	case types.T_uint32:
-		return newGenericMinMaxExec[uint32](mp, aggID, isMin, param)
-	case types.T_uint64:
-		return newGenericMinMaxExec[uint64](mp, aggID, isMin, param)
-	case types.T_float32:
-		return newGenericMinMaxExec[float32](mp, aggID, isMin, param)
-	case types.T_float64:
-		return newGenericMinMaxExec[float64](mp, aggID, isMin, param)
-	case types.T_date:
-		return newGenericMinMaxExec[types.Date](mp, aggID, isMin, param)
-	case types.T_datetime:
-		return newGenericMinMaxExec[types.Datetime](mp, aggID, isMin, param)
-	case types.T_time:
-		return newGenericMinMaxExec[types.Time](mp, aggID, isMin, param)
-	case types.T_timestamp:
-		return newGenericMinMaxExec[types.Timestamp](mp, aggID, isMin, param)
-	case types.T_year:
-		return newGenericMinMaxExec[types.MoYear](mp, aggID, isMin, param)
-	case types.T_decimal64:
-		return newDecimal64MinMaxExec(mp, aggID, isMin, param)
-	case types.T_decimal128:
-		return newDecimal128MinMaxExec(mp, aggID, isMin, param)
-	case types.T_decimal256:
-		return newDecimal256MinMaxExec(mp, aggID, isMin, param)
-	case types.T_uuid:
-		return newUuidMinMaxExec(mp, aggID, isMin, param)
-	case types.T_enum:
-		return newGenericMinMaxExec[types.Enum](mp, aggID, isMin, param)
-	case types.T_char, types.T_varchar, types.T_text:
-		switch textMinMaxOrder(param, legacyTextComparator) {
-		case textOrderBytes:
-			return newStrMinMaxExec(mp, aggID, isMin, param)
-		case textOrderUnicode:
-			return newUnicodeMinMaxExec(mp, aggID, isMin, param)
-		case textOrderUTF8mb4Bin:
-			return newUTF8mb4BinMinMaxExec(mp, aggID, isMin, param)
-		}
-		return newTextMinMaxExec(mp, aggID, isMin, param)
-	case types.T_blob, types.T_binary, types.T_varbinary, types.T_datalink:
-		return newStrMinMaxExec(mp, aggID, isMin, param)
-	case types.T_json:
-		return newJSONMinMaxExec(mp, aggID, isMin, param)
-	case types.T_array_float32, types.T_array_float64:
-		return newArrayMinMaxExec(mp, aggID, isMin, param)
-	}
-	panic(moerr.NewInternalErrorNoCtxf("unsupported type '%v' for min/max", param.Oid))
-}
-
-func setupAggInfo(a *aggInfo, aggId int64, param types.Type) {
-	*a = aggInfo{
-		aggId:      aggId,
-		isDistinct: false,
-		argTypes:   []types.Type{param},
-		retType:    param,
-		stateTypes: []types.Type{param},
-		emptyNull:  true,
-		saveArg:    false,
+				return seedBytes(seed, raw)
+			},
+		},
 	}
 }
 
-func newBoolMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecFixed[bool]
-	exec.mp = mp
-	if isMin {
-		exec.comp = types.BoolAscCompare
-	} else {
-		exec.comp = types.BoolDescCompare
+// minMaxBytesUpdate folds from[row] into row y of a varlena state column.
+// The vector copies the value first when from is the state column itself.
+func minMaxBytesUpdate(
+	s *States, state *vector.Vector, y int, from *vector.Vector, row int, comp func(x, y []byte) int,
+) error {
+	if state.IsNull(uint64(y)) {
+		return state.SetRawBytesAtFromAndUnsetNull(y, from, row, s.MPool())
 	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
+	if comp(from.GetBytesAt(row), state.GetBytesAt(y)) < 0 {
+		return vector.SetBytesAtFrom(state, y, from, row, s.MPool())
+	}
+	return nil
 }
 
-func newGenericMinMaxExec[T types.OrderedT](mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecFixed[T]
-	exec.mp = mp
-	if isMin {
-		exec.comp = types.GenericAscCompare[T]
-	} else {
-		exec.comp = types.GenericDescCompare[T]
+func seedBytes(seed *States, raw []byte) error {
+	state := seed.Column(0, 0)
+	if err := vector.SetBytesAt(state, 0, raw, seed.MPool()); err != nil {
+		return err
 	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
+	state.UnsetNull(0)
+	return nil
 }
 
-func newDecimal64MinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecFixed[types.Decimal64]
-	exec.mp = mp
-	if isMin {
-		exec.comp = types.Decimal64AscCompare
-	} else {
-		exec.comp = types.Decimal64DescCompare
+// seedJSONMinMax checks a JSON statistics value before storing it: the hot
+// comparison trusts the values it is given.
+func seedJSONMinMax(seed *States, value any) error {
+	raw, ok := value.([]byte)
+	if !ok {
+		return moerr.NewInternalErrorNoCtxf("invalid extra information type %T", value)
 	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
-}
-
-func newDecimal128MinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecFixed[types.Decimal128]
-	exec.mp = mp
-	if isMin {
-		exec.comp = types.Decimal128AscCompare
-	} else {
-		exec.comp = types.Decimal128DescCompare
+	if len(raw) == 0 ||
+		!bytejson.IsValidByteJson(bytejson.ByteJson{Type: bytejson.TpCode(raw[0]), Data: raw[1:]}) {
+		return moerr.NewInvalidInputNoCtx("invalid JSON extra information")
 	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
-}
-
-func newDecimal256MinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecFixed[types.Decimal256]
-	exec.mp = mp
-	if isMin {
-		exec.comp = types.Decimal256AscCompare
-	} else {
-		exec.comp = types.Decimal256DescCompare
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
-}
-
-func newUuidMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecFixed[types.Uuid]
-	exec.mp = mp
-	if isMin {
-		exec.comp = types.UuidAscCompare
-	} else {
-		exec.comp = types.UuidDescCompare
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
-}
-
-func newStrMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecBytes
-	exec.mp = mp
-	if isMin {
-		exec.comp = bytes.Compare
-	} else {
-		exec.comp = func(x, y []byte) int { return -bytes.Compare(x, y) }
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
-}
-
-func newJSONMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecBytes
-	exec.mp = mp
-	exec.isJSONExtra = true
-	if isMin {
-		exec.comp = compareJSONBytes
-	} else {
-		exec.comp = func(x, y []byte) int { return -compareJSONBytes(x, y) }
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
+	return seedBytes(seed, raw)
 }
 
 // compareJSONBytes is used only after vector/extra admission has established
@@ -715,9 +375,9 @@ const (
 )
 
 // textMinMaxOrder returns the order of MIN / MAX of text of type param.
-func textMinMaxOrder(param types.Type, legacyTextComparator bool) textOrder {
+func textMinMaxOrder(param types.Type) textOrder {
 	switch {
-	case legacyTextComparator || param.Charset == types.CharsetBinary ||
+	case param.Charset == types.CharsetBinary ||
 		param.Charset == types.CharsetLegacy:
 		return textOrderBytes
 	case types.IsUnicodeCollation(param.Charset):
@@ -740,66 +400,4 @@ func textOrderCompare(o textOrder, param types.Type) func(x, y []byte) int {
 		return collation.CompareGeneralCI
 	}
 	return bytes.Compare
-}
-
-func newTextMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecBytes
-	exec.mp = mp
-	if isMin {
-		exec.comp = collation.CompareGeneralCI
-	} else {
-		exec.comp = func(x, y []byte) int { return -collation.CompareGeneralCI(x, y) }
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
-}
-
-func newUnicodeMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecBytes
-	exec.mp = mp
-	if isMin {
-		exec.comp = func(x, y []byte) int { return types.CompareStringValues(param, x, y) }
-	} else {
-		exec.comp = func(x, y []byte) int { return -types.CompareStringValues(param, x, y) }
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
-}
-
-func newUTF8mb4BinMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecBytes
-	exec.mp = mp
-	if isMin {
-		exec.comp = compareUTF8mb4Bin
-	} else {
-		exec.comp = func(x, y []byte) int { return -compareUTF8mb4Bin(x, y) }
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
-}
-
-func newArrayMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {
-	var exec minMaxExecBytes
-	exec.mp = mp
-	if isMin {
-		switch param.Oid {
-		case types.T_array_float32:
-			exec.comp = func(x, y []byte) int { return types.CompareArrayFromBytes[float32](x, y, false) }
-		case types.T_array_float64:
-			exec.comp = func(x, y []byte) int { return types.CompareArrayFromBytes[float64](x, y, false) }
-		default:
-			panic("Unsupported array type")
-		}
-	} else {
-		switch param.Oid {
-		case types.T_array_float32:
-			exec.comp = func(x, y []byte) int { return types.CompareArrayFromBytes[float32](x, y, true) }
-		case types.T_array_float64:
-			exec.comp = func(x, y []byte) int { return types.CompareArrayFromBytes[float64](x, y, true) }
-		default:
-			panic("Unsupported array type")
-		}
-	}
-	setupAggInfo(&exec.aggInfo, aggID, param)
-	return &exec
 }

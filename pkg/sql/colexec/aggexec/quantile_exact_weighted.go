@@ -243,12 +243,6 @@ func (exec *quantileExactWeightedExec) validateWeightRows(
 	return nil
 }
 
-func (exec *quantileExactWeightedExec) Merge(
-	next AggFuncExec, groupIdx1, groupIdx2 int,
-) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (exec *quantileExactWeightedExec) BatchMerge(
 	next AggFuncExec, offset int, groups []uint64,
 ) error {

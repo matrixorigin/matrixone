@@ -197,7 +197,7 @@ func TestAvgTwCacheAndResultMergeBranches(t *testing.T) {
 
 	rightVec := buildFixedVec(t, mp, types.T_int32.ToType(), []int32{7, 9})
 	require.NoError(t, right.BatchFill(0, []uint64{1, 2}, []*vector.Vector{rightVec}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2}))
 
 	cacheVecs, err := left.Flush()
@@ -241,7 +241,7 @@ func TestAvgTwDecimalAndResultWrapperPaths(t *testing.T) {
 	require.NoError(t, cacheLeft.Fill(0, 0, []*vector.Vector{input}))
 	require.NoError(t, cacheLeft.BulkFill(0, []*vector.Vector{input}))
 	require.NoError(t, cacheRight.Fill(0, 1, []*vector.Vector{input}))
-	require.NoError(t, cacheLeft.Merge(cacheRight, 0, 0))
+	require.NoError(t, cacheLeft.BatchMerge(cacheRight, 0, []uint64{1}))
 	require.NoError(t, cacheLeft.BatchMerge(cacheRight, 0, []uint64{1}))
 
 	cacheVecs, err := cacheLeft.Flush()
@@ -254,7 +254,7 @@ func TestAvgTwDecimalAndResultWrapperPaths(t *testing.T) {
 	require.NoError(t, resultExec.SetExtraInformation(nil, 0))
 	require.NoError(t, resultExec.Fill(0, 0, cacheVecs))
 	require.NoError(t, resultOther.BulkFill(0, cacheVecs))
-	require.NoError(t, resultExec.Merge(resultOther, 0, 0))
+	require.NoError(t, resultExec.BatchMerge(resultOther, 0, []uint64{1}))
 	require.NoError(t, resultExec.BatchMerge(resultOther, 0, []uint64{1}))
 
 	resultVecs, err := resultExec.Flush()
@@ -287,7 +287,7 @@ func TestAvgTwResultFloatWrapperPaths(t *testing.T) {
 	require.NoError(t, left.SetExtraInformation(nil, 0))
 	require.NoError(t, left.BulkFill(0, cacheVecs))
 	require.NoError(t, right.Fill(0, 0, cacheVecs))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	vecs, err := left.Flush()
@@ -300,4 +300,34 @@ func TestAvgTwResultFloatWrapperPaths(t *testing.T) {
 	cacheExec.Free()
 	left.Free()
 	right.Free()
+}
+
+// The time-window stages fold every row, as before they were definitions:
+// DISTINCT does not drop repeated values.
+func TestAvgTwIgnoresDistinct(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	input := vector.NewVec(types.T_int64.ToType(), mp)
+	defer input.Free(mp)
+	require.NoError(t, vector.AppendFixedList(input, []int64{5, 5, 5, 1}, nil, mp))
+
+	exec, err := MakeAgg(mp, AggIdOfAvgTwCache, true, types.T_int64.ToType())
+	require.NoError(t, err)
+	defer exec.Free()
+	require.False(t, exec.IsDistinct())
+	require.NoError(t, exec.GroupGrow(1))
+	require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, 1}, []*vector.Vector{input}))
+	vecs, err := exec.Flush()
+	require.NoError(t, err)
+	require.Len(t, vecs, 1)
+	payload := vecs[0].GetBytesAt(0)
+	require.Equal(t, 16.0, types.DecodeFloat64(payload[0:]))
+	require.Equal(t, int64(4), types.DecodeInt64(payload[8:]))
+	vecs[0].Free(mp)
+
+	result, err := MakeAgg(mp, AggIdOfAvgTwResult, true, types.T_char.ToType())
+	require.NoError(t, err)
+	require.False(t, result.IsDistinct())
+	result.Free()
 }

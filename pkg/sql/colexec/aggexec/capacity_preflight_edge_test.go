@@ -637,13 +637,13 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 			require.NoError(t, exec.GroupGrow(1))
 			invalidVectors := make([]*vector.Vector, len(tc.params))
 			fillErr := preflight.PreflightBatchFill(-1, []uint64{1}, invalidVectors)
-			if tc.name == "bit-fixed" || tc.name == "count-column" {
+			if tc.name == "bit-fixed" || tc.name == "count-column" || tc.name == "min-fixed" {
 				require.NoError(t, fillErr)
 			} else {
 				require.Error(t, fillErr)
 			}
 			mergeErr := preflight.PreflightBatchMerge(exec, -1, []uint64{1})
-			if tc.name == "bit-fixed" || tc.name == "count-column" {
+			if tc.name == "bit-fixed" || tc.name == "count-column" || tc.name == "min-fixed" {
 				require.NoError(t, mergeErr)
 			} else {
 				require.Error(t, mergeErr)
@@ -652,13 +652,13 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 			invalidGroup := uint64(AggBatchSize + 1)
 			invalidTargetFill := preflight.PreflightBatchFill(0, []uint64{invalidGroup}, vectors)
 			invalidTargetMerge := preflight.PreflightBatchMerge(exec, 0, []uint64{invalidGroup})
-			if tc.name == "bit-fixed" || tc.name == "count-column" {
+			if tc.name == "bit-fixed" || tc.name == "count-column" || tc.name == "min-fixed" {
 				require.NoError(t, invalidTargetFill)
 			} else {
 				require.Error(t, invalidTargetFill)
 			}
 			if tc.name == "bit-fixed" || tc.name == "count-column" ||
-				tc.name == "min-fixed" || tc.name == "max-by" ||
+				tc.name == "min-fixed" ||
 				tc.name == "bitmap-construct" || tc.name == "bitmap-or" ||
 				tc.name == "approx-percentile" {
 				require.NoError(t, invalidTargetMerge)
