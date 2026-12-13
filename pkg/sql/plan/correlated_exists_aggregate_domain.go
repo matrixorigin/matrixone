@@ -178,9 +178,9 @@ func aggregateDomainSafe(expr *plan.Expr) bool {
 	return true
 }
 
-// Prior scalar and MARK joins preserve the left rows. Ignore their results
-// when copying the parameter domain, but never drop a SQL outer binding.
-func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) int32 {
+// Prior scalar and MARK joins preserve the left rows. Keep markers used
+// by the branch condition and never drop a SQL outer binding.
+func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext, demand *Expr) int32 {
 	for {
 		node := builder.qry.Nodes[id]
 		if node.NodeType != plan.Node_JOIN || node.IsRightJoin || len(node.Children) != 2 ||
@@ -195,7 +195,11 @@ func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) in
 					return id
 				}
 			}
-		case plan.Node_MARK, plan.Node_SINGLE:
+		case plan.Node_MARK:
+			if len(node.BindingTags) != 1 || containsTag(demand, node.BindingTags[0]) {
+				return id
+			}
+		case plan.Node_SINGLE:
 		default:
 			return id
 		}
@@ -386,7 +390,7 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	if !ok {
 		return unsupported()
 	}
-	outerInput := builder.aggregateDomainInput(outerID, ctx)
+	outerInput := builder.aggregateDomainInput(outerID, ctx, nil)
 	isWrite := builder.legacyDMLSource || builder.qry.StmtType != plan.Query_SELECT
 	if builder.isForUpdate || isWrite && !scalar && !quantified {
 		return unsupported()

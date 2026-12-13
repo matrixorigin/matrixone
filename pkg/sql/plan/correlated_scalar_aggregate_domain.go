@@ -300,7 +300,6 @@ func (builder *QueryBuilder) guardScalarAggregateInput(
 	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
 		return false
 	}
-	outerID = builder.aggregateDomainInput(outerID, ctx)
 	keys := DeepCopyExprList(predicates)
 	agg := builder.unwindScalarPredicates(subID, keys)
 	if agg == nil || agg.NodeType != plan.Node_AGG {

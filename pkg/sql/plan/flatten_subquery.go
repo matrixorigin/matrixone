@@ -991,8 +991,9 @@ func (builder *QueryBuilder) flattenSubquery(
 		return builder.flattenCorrelatedAggregate(nodeID, subID, ctx, subquery,
 			selective, canEvaluateAllRows, false, demand)
 	}
-	// Check the original grouping before pull-up appends correlation keys.
-	eagerLookup := selective && canEvaluateAllRows && subCtx.unpagedQuantifiedSingleton && !partitionedSet &&
+	// Never extend the legacy lookup to rebound inputs or an opaque guard.
+	eagerLookup := selective && demand != nil && !subCtx.aggregateInputRebound &&
+		canEvaluateAllRows && subCtx.unpagedQuantifiedSingleton && !partitionedSet &&
 		pagination == nil && builder.eagerQuantifiedLookup(subID)
 	if len(preds) == 0 {
 		options := predicatePullup{
@@ -1024,9 +1025,13 @@ func (builder *QueryBuilder) flattenSubquery(
 		// actual input row and, for a conditional expression, its branch.
 		if subCtx.isCorrelated && (selective || subCtx.aggregateInputRebound) &&
 			!guardedPartition && !rootLimitIsZero && !builder.scalarAggregatePlanTotal(subID, joinPreds) {
+			input := builder.aggregateDomainInput(nodeID, ctx, demand)
 			guarded := canEvaluateAllRows && len(filterPreds) == 0 &&
-				builder.guardScalarAggregateInput(nodeID, subID, ctx, joinPreds, selective, demand)
-			if !guarded && (!eagerLookup || len(filterPreds) != 0 || len(joinPreds) == 0) {
+				builder.guardScalarAggregateInput(input, subID, ctx, joinPreds, selective, demand)
+			// A retained marker controls which keys are evaluated. If it
+			// cannot be copied safely, an eager lookup would lose the guard.
+			if !guarded && (!eagerLookup || builder.qry.Nodes[input].JoinType == plan.Node_MARK ||
+				len(filterPreds) != 0 || len(joinPreds) == 0) {
 				return 0, nil, moerr.NewNYI(builder.GetContext(), "scalar aggregate without a safe input domain")
 			}
 		} else {

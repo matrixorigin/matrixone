@@ -58,6 +58,17 @@ select sum(case when o.grp = 2 then
     cast(o.grp in (select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp) as signed)
     else 0 end) as guarded_matches
 from nested_agg_outer o group by o.grp order by o.grp;
+-- A correlated guard must exclude the overflowing key, but selecting it must still fail.
+select o.grp, sum(case when exists
+    (select 1 from nested_agg_outer g where g.grp = o.grp and g.id = 3)
+    then cast(o.grp in (select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp) as signed)
+    else 0 end) as guarded_matches
+from nested_agg_outer o group by o.grp order by o.grp;
+select o.grp, sum(case when exists
+    (select 1 from nested_agg_outer g where g.grp = o.grp and g.id = 1)
+    then cast(o.grp in (select sum(i.amount) from nested_agg_inner i where i.outer_id = o.grp) as signed)
+    else 0 end) as guarded_matches
+from nested_agg_outer o group by o.grp order by o.grp;
 -- The implicit row for grp = 3 contains NULL. NOT IN must stay UNKNOWN.
 select sum(case when o.grp not in
     (select avg(i.outer_id) from nested_agg_inner i where i.outer_id = o.grp order by 1 limit 1)
