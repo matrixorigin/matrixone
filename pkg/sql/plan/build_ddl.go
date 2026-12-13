@@ -9438,8 +9438,14 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for _, def := range childTableDef.Cols {
 		name2ColDef[def.Name] = def
 	}
+	// An unbound child may have changed since its catalog declaration.
+	// Only trusted reconstruction of an existing FK layout is exempt.
+	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
 		if colDef, has := name2ColDef[fkDef.Col]; has {
+			if validateGenerated && colDef.GeneratedCol != nil {
+				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
+			}
 			// column id from tableDef
 			fkData.Def.Cols[i] = colDef.ColId
 			// column name from tableDef

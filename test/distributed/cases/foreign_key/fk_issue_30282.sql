@@ -204,6 +204,16 @@ alter table ordinary_fk_child modify column pid int generated always as (a) virt
 insert into ordinary_fk_child values (1, 10, 10);
 delete from generated_fk_parent where a = 1;
 select id, pid from ordinary_fk_child;
+-- A catalog-only FK must recheck the child schema when the parent appears.
+set foreign_key_checks = 0;
+create table generated_fk_pending_child (id int primary key, a int, pid int, constraint fk_gen_pending foreign key (pid) references generated_fk_pending_parent (id) on update set null);
+alter table generated_fk_pending_child modify column pid int generated always as (a) virtual;
+set foreign_key_checks = 1;
+create table generated_fk_pending_parent (id int primary key);
+select count(*) as pending_parent_count from information_schema.tables where table_schema = 'fk_issue_30282' and table_name = 'generated_fk_pending_parent';
+drop table generated_fk_pending_child;
+create table generated_fk_pending_parent (id int primary key);
+drop table generated_fk_pending_parent;
 drop table ordinary_fk_child;
 drop table generated_fk_alter;
 drop table generated_fk_parent;

@@ -193,7 +193,7 @@ func TestIssue33668TrustedForeignKeyLayoutRebuild(t *testing.T) {
 // foreign_key_checks=0 must face the same nullability rule when they bind.
 // BindForwardForeignKey is the shared binding point of the planner preview and
 // the executor catalog path, so pinning it there covers both entry points.
-func TestIssue30282ForwardBindingRejectsSetNullOnNotNullColumn(t *testing.T) {
+func TestIssue30282ForwardBindingSetNullChildColumn(t *testing.T) {
 	child := &plan.TableDef{
 		Name: "c30282_fw",
 		Cols: []*plan.ColDef{
@@ -236,6 +236,39 @@ func TestIssue30282ForwardBindingRejectsSetNullOnNotNullColumn(t *testing.T) {
 	nullableChild.Cols[0].Default.NullAbility = true
 	_, err = BindForwardForeignKey(context.Background(), "fk_fw", fkDefs, nullableChild, parent)
 	require.NoError(t, err)
+
+	// A catalog-only child key can become generated before the parent exists.
+	for _, tc := range []struct {
+		name     string
+		isStored bool
+		onDelete string
+		onUpdate string
+	}{
+		{name: "stored_on_delete", isStored: true, onDelete: "set null", onUpdate: "restrict"},
+		{name: "virtual_on_update", onDelete: "restrict", onUpdate: "set null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			generatedChild := DeepCopyTableDef(nullableChild, true)
+			generatedChild.Cols[0].GeneratedCol = &plan.GeneratedCol{IsStored: tc.isStored}
+			declaration := *fkDefs[0]
+			declaration.OnDelete = tc.onDelete
+			declaration.OnUpdate = tc.onUpdate
+			_, err := BindForwardForeignKey(t.Context(), "fk_fw", []*FkReferDef{&declaration}, generatedChild, parent)
+			var fkErr *moerr.Error
+			require.ErrorAs(t, err, &fkErr)
+			require.Equal(t, moerr.ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, fkErr.MySQLCode())
+
+			trusted := context.WithValue(t.Context(), defines.TrustedForeignKeyLayout{}, true)
+			_, err = BindForwardForeignKey(trusted, "fk_fw", []*FkReferDef{&declaration}, generatedChild, parent)
+			require.NoError(t, err)
+
+			declaration.OnDelete, declaration.OnUpdate = "restrict", "restrict"
+			binding, err := BindForwardForeignKey(t.Context(), "fk_fw", []*FkReferDef{&declaration}, generatedChild, parent)
+			require.NoError(t, err)
+			require.Equal(t, []uint64{1}, binding.Def.Cols)
+			require.Equal(t, []uint64{9}, binding.Def.ForeignCols)
+		})
+	}
 }
 
 // TestCheckAlterSurvivingFkSetNull drives the surviving-constraint guard

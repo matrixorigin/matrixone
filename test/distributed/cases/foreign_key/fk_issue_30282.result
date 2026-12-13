@@ -205,6 +205,18 @@ delete from generated_fk_parent where a = 1;
 select id, pid from ordinary_fk_child;
 id    pid
 1    null
+set foreign_key_checks = 0;
+create table generated_fk_pending_child (id int primary key, a int, pid int, constraint fk_gen_pending foreign key (pid) references generated_fk_pending_parent (id) on update set null);
+alter table generated_fk_pending_child modify column pid int generated always as (a) virtual;
+set foreign_key_checks = 1;
+create table generated_fk_pending_parent (id int primary key);
+Cannot define foreign key with SET NULL clause on a generated column.
+select count(*) as pending_parent_count from information_schema.tables where table_schema = 'fk_issue_30282' and table_name = 'generated_fk_pending_parent';
+pending_parent_count
+0
+drop table generated_fk_pending_child;
+create table generated_fk_pending_parent (id int primary key);
+drop table generated_fk_pending_parent;
 drop table ordinary_fk_child;
 drop table generated_fk_alter;
 drop table generated_fk_parent;
