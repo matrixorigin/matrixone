@@ -217,7 +217,8 @@ func TestSetJournalSQLModeOrder(t *testing.T) {
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			cc := &clientConn{tun: &tunnel{}}
-			want := []string{tc.sql, hints, tc.sql}
+			want := make([]string, 0, 4)
+			want = append(want, tc.sql, hints, tc.sql)
 			for _, sql := range want {
 				trackSetForTest(t, cc, sql)
 				cc.tun.trackServerResponse(makeOKPacket(8))

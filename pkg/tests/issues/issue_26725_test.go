@@ -465,13 +465,14 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		require.False(t, rows.Next())
 		require.NoError(t, rows.Err())
 		require.NoError(t, rows.Close())
-		// Stored-procedure locals are string-backed at runtime for DECIMAL and
-		// YEAR, so EXECUTE USING must use the declaration from the same scope.
+		// EXECUTE USING binds session variables. DO preserves the numeric types
+		// of the string-backed DECIMAL and YEAR locals when copying them.
 		execSQLRequire(t, ctx, db,
 			"create procedure "+dbName+".issue26725_local_types() 'begin "+
 				"declare d decimal(10,2) default 5.00; "+
 				"declare y year default 2024; "+
 				"declare s varchar(8) default ''5''; "+
+				"do @d := d, @y := y, @s := s; "+
 				"prepare issue26725_local from ''insert into "+dbName+
 				".t64(id, b) values (33, ?), (34, ?), (35, ?)''; "+
 				"execute issue26725_local using @d, @y, @s; "+
