@@ -259,7 +259,7 @@ func utf8BinBytesEqual(left, right []byte) bool {
 }
 
 func arrayOrderEqual[T types.ArrayElement](left, right []byte) bool {
-	return types.CompareArrayElementFromBytes[T](left, right, false) == 0
+	return types.ArrayOrderCompare(types.BytesToArray[T](left), types.BytesToArray[T](right), false) == 0
 }
 
 // PartitionForOrder returns peer-group boundaries for SQL ORDER BY. Generic

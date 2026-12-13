@@ -461,3 +461,31 @@ func TestSortByVectorsWithComparatorsUsesOverriddenPeers(t *testing.T) {
 		[]bool{false, false}, []bool{false, false}, []func(int64, int64) int{compare, nil})
 	require.Equal(t, []int64{3, 2, 1, 0}, selectors)
 }
+
+func TestSortByVectorsArrayNaNPeers(t *testing.T) {
+	nan := float32(math.NaN())
+	checkArrayNaNOrder(t, types.T_array_float32, nan, float32(1), float32(2))
+	checkArrayNaNOrder(t, types.T_array_float64, math.NaN(), float64(1), float64(2))
+	checkArrayNaNOrder(t, types.T_array_bf16, types.BF16FromFloat32(nan), types.BF16FromFloat32(1), types.BF16FromFloat32(2))
+	checkArrayNaNOrder(t, types.T_array_float16, types.Float16FromFloat32(nan), types.Float16FromFloat32(1), types.Float16FromFloat32(2))
+}
+
+func checkArrayNaNOrder[T types.ArrayElement](t *testing.T, oid types.T, nan, one, two T) {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	first := vector.NewVec(types.New(oid, 1, 0))
+	defer first.Free(mp)
+	second := vector.NewVec(types.T_int64.ToType())
+	defer second.Free(mp)
+	require.NoError(t, vector.AppendArrayList(first, [][]T{{one}, {nan}, {two}, {nan}}, nil, mp))
+	require.NoError(t, vector.AppendFixedList(second, []int64{4, 3, 2, 1}, nil, mp))
+	for _, desc := range []bool{false, true} {
+		sels := []int64{0, 1, 2, 3}
+		SortByVectors(sels, []*vector.Vector{first, second}, []bool{desc, false}, []bool{false, false})
+		want := []int64{0, 2, 3, 1}
+		if desc {
+			want[0], want[1] = 2, 0
+		}
+		require.Equal(t, want, sels, oid)
+	}
+}

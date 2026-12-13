@@ -148,13 +148,13 @@ not supported: DISTINCT in bit_or
 SELECT BIT_OR(DISTINCT d256) FROM bitwise_aggregate_numeric;
 not supported: DISTINCT in bit_or
 SELECT BIT_XOR(DISTINCT f) FROM bitwise_aggregate_numeric;
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 23 near "DISTINCT f) FROM bitwise_aggregate_numeric;";
+not supported: DISTINCT in bit_xor
 SELECT BIT_XOR(DISTINCT d) FROM bitwise_aggregate_numeric;
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 23 near "DISTINCT d) FROM bitwise_aggregate_numeric;";
+not supported: DISTINCT in bit_xor
 SELECT BIT_XOR(DISTINCT d64) FROM bitwise_aggregate_numeric;
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 23 near "DISTINCT d64) FROM bitwise_aggregate_numeric;";
+not supported: DISTINCT in bit_xor
 SELECT BIT_XOR(DISTINCT d128) FROM bitwise_aggregate_numeric;
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 23 near "DISTINCT d128) FROM bitwise_aggregate_numeric;";
+not supported: DISTINCT in bit_xor
 SELECT BIT_XOR(DISTINCT d256) FROM bitwise_aggregate_numeric;
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 23 near "DISTINCT d256) FROM bitwise_aggregate_numeric;";
+not supported: DISTINCT in bit_xor
 DROP TABLE bitwise_aggregate_numeric;

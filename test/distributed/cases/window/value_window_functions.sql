@@ -32,6 +32,11 @@ insert into signed_zero_peers values ('[0]', 10), ('[-0]', 20);
 select count(distinct last_v) as last_values, count(second_v) as second_rows
 from (select last_value(v) over (order by k) as last_v,
              nth_value(v, 2) over (order by k) as second_v from signed_zero_peers) w;
+-- NaNs tie with each other but must never bridge distinct numeric keys.
+insert into signed_zero_peers values ('[1]', 30), ('[NaN]', 40), ('[2]', 50), ('[NaN]', 60);
+select v, rank() over (order by k) as asc_rank, rank() over (order by k desc) as desc_rank
+from signed_zero_peers order by v;
+select v from signed_zero_peers order by k desc, v limit 3;
 drop table signed_zero_peers;
 
 -- Test LAG with partition
