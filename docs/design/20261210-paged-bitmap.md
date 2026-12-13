@@ -4,7 +4,7 @@ Owner issue: #34106. Builds on `20261012-filtered-vector-search.md` (the PRE pla
 its membership join).
 
 Status: implemented in #34195 with the pbitmap library, github.com/cpegeric/pbitmap, release
-`v1.0.1`, built from `thirdparties/pbitmap-1.0.1.tar.gz` into `libpbitmap.a` and linked
+`v1.0.3`, built from `thirdparties/pbitmap-1.0.3.tar.gz` into `libpbitmap.a` and linked
 statically by `pkg/common/docfilter`, the XCall SDK (usearch search) and `libmocuvs`.
 
 ## Problem
