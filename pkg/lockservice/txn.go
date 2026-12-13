@@ -176,7 +176,7 @@ type activeTxn struct {
 
 	// Only restart redirects need generation evidence. Keep it out of the
 	// per-table intent value so ordinary lock maps stay in their size class.
-	restartFences map[remoteBindKey]int64
+	restartFences map[remoteBindKey]remoteBindKey
 
 	// test-only hook: called before lockAdded; return non-nil to abort
 	beforeLockAdded func(txnID []byte, locks [][]byte) error
@@ -1460,10 +1460,16 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 		if oldTS > 0 && newTS > oldTS && oldID == newID &&
 			!txn.hasStaleOwnerDependencyLocked(intent.LockTable, newTS) {
 			if txn.restartFences == nil {
-				txn.restartFences = make(map[remoteBindKey]int64)
+				txn.restartFences = make(map[remoteBindKey]remoteBindKey)
 			}
 			key := makeRemoteBindKey(intent.LockTable)
-			txn.restartFences[key] = max(txn.restartFences[key], newTS)
+			if saved, ok := txn.restartFences[key]; ok {
+				if savedTS, _ := parseServiceID(saved.serviceID); savedTS > newTS {
+					txn.markBindChangedLocked(logger)
+					return true
+				}
+			}
+			txn.restartFences[key] = makeRemoteBindKey(bind)
 			return false
 		}
 	}
@@ -1471,7 +1477,18 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	return true
 }
 
-func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, logger *log.MOLogger) bool {
+// A deferred fence applies only to the exact replacement confirmed by TN.
+// A failed lookup or a retirement without a replacement passes a zero key.
+func (txn *activeTxn) matchesRestartLocked(old pb.LockTable, successor remoteBindKey) bool {
+	saved, ok := txn.restartFences[makeRemoteBindKey(old)]
+	if !ok || saved != successor {
+		return false
+	}
+	ts, _ := parseServiceID(saved.serviceID)
+	return ts > 0 && !txn.hasStaleOwnerDependencyLocked(old, ts)
+}
+
+func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, duplicate remoteBindKey, logger *log.MOLogger) bool {
 	if txn.bindChanged {
 		return false
 	}
@@ -1489,8 +1506,7 @@ func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, logger *log.MOLo
 	}
 
 	// A duplicate refresh may retire the same old generation again.
-	if restartTS := txn.restartFences[key]; !actualOK && restartTS != 0 && intent.awaitingReply && !intent.shared &&
-		!txn.hasStaleOwnerDependencyLocked(intent.LockTable, restartTS) {
+	if !actualOK && intent.awaitingReply && !intent.shared && txn.matchesRestartLocked(bind, duplicate) {
 		return false
 	}
 	txn.markBindChangedLocked(logger)

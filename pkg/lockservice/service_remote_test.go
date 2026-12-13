@@ -3396,9 +3396,10 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 				other := bind
 				other.Table++
 				other.ServiceID = "healthy-owner"
-				txn.restartFences = map[remoteBindKey]int64{makeRemoteBindKey(bind): 2}
+				successor := remoteBindKey{serviceID: getServiceIdentifier("owner", 1700000000000000000)}
+				txn.restartFences = map[remoteBindKey]remoteBindKey{makeRemoteBindKey(bind): successor}
 				require.True(t, s.acquireRemoteTxnBindRef(txn, other, &lockAdmission{}))
-				s.releaseRedirectedBind(txn, bind)
+				s.releaseRedirectedBind(txn, bind, successor)
 				require.NotContains(t, h.tableBindIntents, bind.Table)
 				require.NotContains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
 				require.Equal(t, other, h.tableBindIntents[other.Table].LockTable)
@@ -3415,7 +3416,7 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 			case "closing":
 				txn.closing.Store(true)
 			}
-			s.releaseRedirectedBind(txn, bind)
+			s.releaseRedirectedBind(txn, bind, remoteBindKey{})
 			require.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
 			require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
 		})
@@ -3432,6 +3433,13 @@ type delayedRestartClient struct {
 }
 
 func (c *delayedRestartClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	if req.Method == pb.Method_GetBind && c.outcome == "refresh-failed" && req.GetBind.ServiceID != "" {
+		select {
+		case <-c.resume:
+			return nil, syscall.ECONNRESET
+		default:
+		}
+	}
 	resp, err := c.Client.Send(ctx, req)
 	if req.Method != pb.Method_Lock || string(req.Lock.TxnID) != "slow" || err != nil || resp.NewBind == nil {
 		return resp, err
@@ -3545,7 +3553,11 @@ func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 // redirected table has been rebound. A negative reply cannot save that grant.
 func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 	for _, delayed := range []bool{false, true} {
-		for _, prior := range []string{"granted", "cross-group", "uncertain", "pending", "healthy", "earlier-grant", "earlier-uncertain", "earlier-pending", "intermediate", "current", "stale-grant", "stale-uncertain", "stale-pending"} {
+		cases := []string{"granted", "cross-group", "uncertain", "pending", "healthy", "earlier-grant", "earlier-uncertain", "earlier-pending", "intermediate", "current", "stale-grant", "stale-uncertain", "stale-pending"}
+		if delayed {
+			cases = append(cases, "superseded", "refresh-failed")
+		}
+		for _, prior := range cases {
 			t.Run(fmt.Sprintf("delayed=%t/%s", delayed, prior), func(t *testing.T) {
 				runLockServiceTests(t, []string{"owner", "origin", "healthy"}, func(alloc *lockTableAllocator, services []*service) {
 					owner, origin, healthy := services[0], services[1], services[2]
@@ -3556,6 +3568,7 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 					remote := origin.createLockTableByBind(old).(*remoteLockTable)
 					client := &delayedRestartClient{Client: remote.client, arrived: make(chan struct{}), resume: make(chan struct{})}
 					if delayed {
+						client.outcome = prior
 						remote.client = client
 					}
 					origin.tableGroups.set(0, 1, remote)
@@ -3583,7 +3596,7 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 								close(client.resume)
 							}
 						}
-					case "current":
+					case "current", "superseded", "refresh-failed":
 						serviceID = owner.serviceID
 					}
 					previous := alloc.Get(serviceID, group, table, table, pb.Sharding_None)
@@ -3604,6 +3617,7 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 						_, err := origin.Lock(ctx, 1, [][]byte{txnID}, txnID, opts)
 						return err
 					}
+					expectedOwner := owner.serviceID
 					if delayed {
 						done := make(chan error, 1)
 						go func() { done <- lock(id) }()
@@ -3615,6 +3629,11 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 						fast := []byte("fast")
 						defer func() { assert.NoError(t, origin.Unlock(ctx, fast, timestamp.Timestamp{})) }()
 						err := lock(fast)
+						if prior == "superseded" {
+							// The fast refresh published t1. Only TN has advanced to t2.
+							expectedOwner = getServiceIdentifier(uuid, ts+1)
+							alloc.Get(expectedOwner, 0, 1, 1, pb.Sharding_None)
+						}
 						close(client.resume)
 						require.ErrorIs(t, <-done, ErrLockTableBindChanged)
 						require.ErrorIs(t, err, ErrLockTableBindChanged)
@@ -3622,7 +3641,7 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 						require.ErrorIs(t, lock(id), ErrLockTableBindChanged)
 					}
 					require.Equal(t, previous, alloc.GetLatest(group, table))
-					require.Equal(t, owner.serviceID, alloc.GetLatest(0, 1).ServiceID)
+					require.Equal(t, expectedOwner, alloc.GetLatest(0, 1).ServiceID)
 					if prior == "healthy" || prior == "current" {
 						require.NoError(t, lock(id))
 						return

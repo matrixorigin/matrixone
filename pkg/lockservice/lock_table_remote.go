@@ -233,7 +233,7 @@ func (l *remoteLockTable) lock(
 		intent := h.tableBindIntents[l.bind.Table]
 		intent.awaitingReply = false
 		h.tableBindIntents[l.bind.Table] = intent
-		if txn.restartFences != nil && txn.restartFences[makeRemoteBindKey(l.bind)] != 0 {
+		if _, deferred := txn.restartFences[makeRemoteBindKey(l.bind)]; deferred {
 			// A stale grant or ambiguous reply still requires cleanup.
 			txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
 			trackErr := txn.ensureRemoteLockTableTracked(l.bind.Group, l.bind, req.Lock.Rows, req.Lock.Options, false, l.logger)
@@ -305,15 +305,28 @@ func (l *remoteLockTable) lock(
 	if err == nil {
 		if resp.NewBind != nil {
 			txn.Unlock()
-			err = l.maybeHandleBindChanged(ctx, resp)
+			successor, err := l.handleReturnedBind(ctx, resp, false)
+			if first {
+				opts.firstRemoteBind.bindChangeMu.RLock()
+			}
 			txn.Lock()
-			if txnGeneration != txn.generation ||
-				!bytes.Equal(req.Lock.TxnID, txn.txnID) {
+			sameTxn := txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
+			if first {
+				s := opts.firstRemoteBind
+				if sameTxn && !txn.bindChanged {
+					// Validate and settle under the same publication barrier as admission.
+					current := s.tableGroups.get(l.bind.Group, l.bind.Table)
+					if current == nil || !successor.Valid || makeRemoteBindKey(current.getBind()) != makeRemoteBindKey(successor) {
+						txn.markBindChangedLocked(s.logger)
+					} else {
+						s.releaseRedirectedBind(txn, l.bind, makeRemoteBindKey(successor))
+					}
+				}
+				s.bindChangeMu.RUnlock()
+			}
+			if !sameTxn {
 				cb(pb.Result{}, ErrTxnNotFound)
 				return
-			}
-			if first && !txn.bindChanged {
-				opts.firstRemoteBind.releaseRedirectedBind(txn, l.bind)
 			}
 			if txn.bindChanged {
 				cb(pb.Result{}, ErrLockTableBindChanged)
@@ -800,7 +813,8 @@ func (l *remoteLockTable) doUnlock(
 	resp, err := l.client.Send(ctx, req)
 	if err == nil {
 		defer releaseResponse(resp)
-		return l.handleReturnedBind(ctx, resp, true)
+		_, err = l.handleReturnedBind(ctx, resp, true)
+		return err
 	}
 	return moerr.AttachCause(ctx, err)
 }
@@ -1017,16 +1031,17 @@ func (l *remoteLockTable) maybeHandleBindChanged(
 	ctx context.Context,
 	resp *pb.Response,
 ) error {
-	return l.handleReturnedBind(ctx, resp, false)
+	_, err := l.handleReturnedBind(ctx, resp, false)
+	return err
 }
 
 func (l *remoteLockTable) handleReturnedBind(
 	ctx context.Context,
 	resp *pb.Response,
 	lookupOnly bool,
-) error {
+) (pb.LockTable, error) {
 	if resp.NewBind == nil {
-		return nil
+		return pb.LockTable{}, nil
 	}
 	newBind := *resp.NewBind
 	if l.allocatorBindChangedHandler != nil &&
@@ -1043,12 +1058,12 @@ func (l *remoteLockTable) handleReturnedBind(
 		if err != nil {
 			logGetRemoteBindFailed(l.logger, l.bind.Table, err)
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
+				return pb.LockTable{}, ctxErr
 			}
-			return ErrLockTableBindChanged
+			return pb.LockTable{}, ErrLockTableBindChanged
 		}
 		if !refreshedBind.Changed(l.bind) {
-			return ErrLockTableBindChanged
+			return pb.LockTable{}, ErrLockTableBindChanged
 		}
 		if err := l.allocatorBindChangedHandler(
 			ctx,
@@ -1057,12 +1072,12 @@ func (l *remoteLockTable) handleReturnedBind(
 			refreshedBind,
 			allocator,
 			requestAllocator); err != nil {
-			return err
+			return pb.LockTable{}, err
 		}
-		return ErrLockTableBindChanged
+		return refreshedBind, ErrLockTableBindChanged
 	}
 	l.bindChangedHandler(newBind)
-	return ErrLockTableBindChanged
+	return pb.LockTable{}, ErrLockTableBindChanged
 }
 
 func isRetryError(err error) bool {

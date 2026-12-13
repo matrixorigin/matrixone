@@ -1591,7 +1591,7 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 // A NewBind response rejects the request before admission. Only retire a
 // freshly published intent while it is still exclusive to that request.
 // The caller holds txn's mutex, as in acquireRemoteTxnBindRef.
-func (s *service) releaseRedirectedBind(txn *activeTxn, bind pb.LockTable) {
+func (s *service) releaseRedirectedBind(txn *activeTxn, bind pb.LockTable, successor remoteBindKey) {
 	if txn.closing.Load() {
 		return
 	}
@@ -1606,8 +1606,7 @@ func (s *service) releaseRedirectedBind(txn *activeTxn, bind pb.LockTable) {
 	// The owner reply proves refusal, not the current generation. Only a
 	// confirmed restart observed during publication can justify a retry.
 	key := makeRemoteBindKey(bind)
-	restartTS := txn.restartFences[key]
-	if intent.shared || restartTS == 0 || txn.hasStaleOwnerDependencyLocked(bind, restartTS) {
+	if intent.shared || !txn.matchesRestartLocked(bind, successor) {
 		txn.markBindChangedLocked(s.logger)
 		return
 	}
@@ -2472,9 +2471,13 @@ func (s *service) handleBindChangedFromAllocator(
 	// a non-nil result as a reason to retry the old owner, so an unpublishable
 	// replacement must not turn this authoritative change back into a retry.
 	publish := newBind.Valid && newBind.ServiceID != "" && s.canPublishRemoteRouteLocked(newBind, nil)
+	var duplicate remoteBindKey
 	current := s.tableGroups.get(newBind.Group, newBind.Table)
 	if current != nil {
 		currentBind := current.getBind()
+		if publish && currentBind.Valid && makeRemoteBindKey(currentBind) == makeRemoteBindKey(newBind) {
+			duplicate = makeRemoteBindKey(newBind)
+		}
 		if !currentBind.Changed(newBind) || currentBind.Changed(oldBind) {
 			// A concurrent publisher owns this route. Retire only the exact
 			// old generation; never fence or overwrite the replacement.
@@ -2482,7 +2485,7 @@ func (s *service) handleBindChangedFromAllocator(
 		}
 	}
 	if !publish {
-		s.fenceByExactBind(oldBind)
+		s.fenceByExactBind(oldBind, duplicate)
 		retired = s.tableGroups.detachExactBind(oldBind)
 		return nil
 	}
@@ -2510,12 +2513,12 @@ func (s *service) fenceByBindChanged(bind pb.LockTable) {
 	s.activeTxnHolder.fenceByBindChanged(bind)
 }
 
-func (s *service) fenceByExactBind(bind pb.LockTable) {
+func (s *service) fenceByExactBind(bind pb.LockTable, duplicate remoteBindKey) {
 	s.invalidateRemoteBindRef(bind)
 	if s.activeTxnHolder == nil {
 		return
 	}
-	s.activeTxnHolder.fenceByExactBind(bind)
+	s.activeTxnHolder.fenceByExactBind(bind, duplicate)
 }
 
 func (s *service) checkBindChangedBeforeLockSuccess(
@@ -2921,7 +2924,7 @@ type activeTxnHolder interface {
 	deleteActiveTxn(txnID []byte) *activeTxn
 	restoreActiveTxn(txn *activeTxn) bool
 	fenceByBindChanged(bind pb.LockTable) int
-	fenceByExactBind(bind pb.LockTable) int
+	fenceByExactBind(bind pb.LockTable, duplicate remoteBindKey) int
 	keepRemoteActiveTxn(remoteService string)
 	keepRemoteLockBindActive(remoteService string, bind pb.LockTable)
 	hasRemoteLockBind(remoteService string, bind pb.LockTable, maxKeepInterval time.Duration) bool
@@ -3174,14 +3177,14 @@ func (h *mapBasedTxnHolder) restoreActiveTxn(txn *activeTxn) bool {
 }
 
 func (h *mapBasedTxnHolder) fenceByBindChanged(bind pb.LockTable) int {
-	return h.fenceByBind(bind, false)
+	return h.fenceByBind(bind, nil)
 }
 
-func (h *mapBasedTxnHolder) fenceByExactBind(bind pb.LockTable) int {
-	return h.fenceByBind(bind, true)
+func (h *mapBasedTxnHolder) fenceByExactBind(bind pb.LockTable, duplicate remoteBindKey) int {
+	return h.fenceByBind(bind, &duplicate)
 }
 
-func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exact bool) int {
+func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exactReplacement *remoteBindKey) int {
 	n := 0
 	for i := range h.activeTxns {
 		shard := &h.activeTxns[i]
@@ -3224,8 +3227,8 @@ func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exact bool) int {
 					continue
 				}
 				var fenced bool
-				if exact {
-					fenced = entry.txn.fenceByExactBindLocked(bind, h.logger)
+				if exactReplacement != nil {
+					fenced = entry.txn.fenceByExactBindLocked(bind, *exactReplacement, h.logger)
 				} else {
 					fenced = entry.txn.fenceByBindChangedLocked(bind, h.logger)
 				}

@@ -558,7 +558,7 @@ func (k *lockTableKeeper) invalidateRemoteBind(
 	// membership. Stop heartbeating the unusable generation before fencing exact
 	// consumers, even when another path already removed or replaced the route.
 	// Transaction cleanup retains and eventually releases the tombstoned ref.
-	k.service.fenceByExactBind(bind)
+	k.service.fenceByExactBind(bind, remoteBindKey{})
 	closeLockTables(removed, closeReasonBindChanged)
 }
 
