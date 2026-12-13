@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -593,7 +594,7 @@ func TestSilentCommandErrorCannotConfirmSet(t *testing.T) {
 	// CLOSE normally has no response. Its unknown-statement error arrives
 	// after the proxy has already forwarded the next COM_QUERY.
 	closeStmt := []byte{5, 0, 0, 0, byte(frontend.COM_STMT_CLOSE), 99, 0, 0, 0}
-	packets := append(closeStmt, makeSimplePacket("SELECT 1; SELECT 2")...)
+	packets := slices.Concat(closeStmt, makeSimplePacket("SELECT 1; SELECT 2"))
 	src := newMySQLConn(connClientName, nil, 0, nil, nil, false, 1)
 	src.src = bytes.NewReader(packets)
 	sink := &migrationPacketSink{}
@@ -724,7 +725,7 @@ func TestSequentialSetRequestBoundary(t *testing.T) {
 	require.IsType(t, &killEvent{}, kill)
 	ok := makeOKPacket(8)
 	binary.LittleEndian.PutUint16(ok[7:9], frontend.SERVER_QUERY_WAS_SLOW|frontend.SERVER_STATUS_NO_GOOD_INDEX_USED)
-	var want []string
+	want := make([]string, 0, 2)
 	for _, mode := range []string{"1", "0"} {
 		sql := "set session transaction_read_only=" + mode
 		e := event(sql)
