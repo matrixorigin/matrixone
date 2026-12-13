@@ -463,7 +463,9 @@ func (r *TableMetaReader) collectDataOfAObjsAndInMem(
 		objRelData.GetBlockInfoSlice(),
 		nil,
 		false,
-		engine.Policy_SkipUncommitedInMemory,
+		// Materialization assigns new RowIDs. Apply workspace deletes while
+		// they still identify the source rows.
+		engine.Policy_CheckAll,
 		engine.GeneralLocalDataSource,
 	)
 	if err != nil {
