@@ -604,6 +604,7 @@ func TestSilentCommandErrorCannotConfirmSet(t *testing.T) {
 	unknown := makeErrPacket(9)
 	binary.LittleEndian.PutUint16(unknown[5:7], 1243)
 	tun.trackServerResponse(unknown)
+	require.False(t, tun.canReuseBackend(), "ambiguous ERR cannot release the backend to the pool")
 	stageSetPacket(t, cc, "INSERT INTO p VALUES(7); SET SESSION transaction_read_only=0")
 	for _, status := range []uint16{frontend.SERVER_MORE_RESULTS_EXISTS, 0} {
 		tun.trackServerResponse([]byte{1, 0, 0, 1, 1})
@@ -628,7 +629,8 @@ func TestSilentCommandOrdering(t *testing.T) {
 		cc := &clientConn{tun: &tunnel{}}
 		cc.migration.setVarStmtMap = make(map[string]struct{})
 		silent := []byte{7, 0, 0, 0, byte(cmd), 1, 0, 0, 0, 0, 0}
-		cc.tun.trackClientRequest(silent)
+		require.False(t, cc.tun.trackClientRequest(silent))
+		require.False(t, cc.tun.canReuseBackend())
 		stageSetPacket(t, cc, "SET SESSION transaction_read_only=1")
 		cc.tun.trackServerResponse(makeOKPacket(7))
 		replay, err := cc.migrationReplay()
@@ -637,7 +639,7 @@ func TestSilentCommandOrdering(t *testing.T) {
 
 		// A silent command pipelined behind a SET invalidates the pending entry.
 		stageSetPacket(t, cc, "SET SESSION transaction_read_only=0")
-		cc.tun.trackClientRequest(silent)
+		require.False(t, cc.tun.trackClientRequest(silent))
 		cc.tun.trackServerResponse(makeOKPacket(7))
 		require.Equal(t, replay, cc.migration.setVarStmts)
 		_, err = cc.migrationReplay()
@@ -674,4 +676,133 @@ func TestIndirectSetPinsMigration(t *testing.T) {
 		_, err := cc.migrationReplay()
 		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
 	})
+}
+
+// Exercise the real forwarding and event paths. Calling trackClientRequest
+// directly would miss a second claim made by the client pipe.
+func TestSequentialSetRequestBoundary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	clientProxy, client := net.Pipe()
+	defer clientProxy.Close()
+	defer client.Close()
+	serverProxy, server := net.Pipe()
+	defer serverProxy.Close()
+	defer server.Close()
+	deadline, _ := ctx.Deadline()
+	require.NoError(t, client.SetDeadline(deadline))
+	require.NoError(t, server.SetDeadline(deadline))
+
+	tun := newTunnel(ctx, runtime.DefaultRuntime().Logger(), newCounterSet())
+	defer tun.Close()
+	require.NoError(t, tun.run(newMockClientConn(clientProxy, "t1", clientInfo{}, nil, tun), newMockServerConn(serverProxy)))
+	cc := &clientConn{tun: tun}
+	cc.migration.setVarStmtMap = make(map[string]struct{})
+	read := func(conn net.Conn, want []byte) {
+		t.Helper()
+		got := make([]byte, len(want))
+		_, err := io.ReadFull(conn, got)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	event := func(sql string) IEvent {
+		t.Helper()
+		_, err := client.Write(makeSimplePacket(sql))
+		require.NoError(t, err)
+		select {
+		case e := <-tun.reqC:
+			return e
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+
+	// A locally consumed KILL has no backend reply to release its slot.
+	kill := event("kill query 123")
+	kill.notify()
+	require.IsType(t, &killEvent{}, kill)
+	ok := makeOKPacket(8)
+	binary.LittleEndian.PutUint16(ok[7:9], frontend.SERVER_QUERY_WAS_SLOW|frontend.SERVER_STATUS_NO_GOOD_INDEX_USED)
+	var want []string
+	for _, mode := range []string{"1", "0"} {
+		sql := "set session transaction_read_only=" + mode
+		e := event(sql)
+		require.IsType(t, &setVarEvent{}, e)
+		require.NoError(t, cc.HandleEvent(ctx, e, nil))
+		read(server, makeSimplePacket(sql))
+		_, err := cc.migrationReplay()
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+		_, err = server.Write(ok)
+		require.NoError(t, err)
+		read(client, ok)
+		want = append(want, sql)
+		got, err := cc.migrationReplay()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.True(t, tun.canStartTransfer(true))
+	}
+
+	// This command leaves lastCmdTime unchanged. Rebalance must not
+	// replace the source socket while the optional ERR is still unread.
+	closeStmt := []byte{5, 0, 0, 0, byte(frontend.COM_STMT_CLOSE), 99, 0, 0, 0}
+	_, err := client.Write(closeStmt)
+	require.NoError(t, err)
+	read(server, closeStmt)
+	require.False(t, tun.canStartTransfer(true))
+	require.False(t, tun.canStartTransfer(false))
+	_, err = cc.migrationSourceContext(ctx, "pipe")
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.ErrorIs(t, cc.migrateConnTo(nil, nil), moerr.GetOkExpectedNotSafeToStartTransfer())
+
+	unknown := makeErrPacket(9)
+	binary.LittleEndian.PutUint16(unknown[5:7], 1243)
+	_, err = server.Write(unknown)
+	require.NoError(t, err)
+	read(client, unknown)
+	require.False(t, tun.canStartTransfer(true), "a burst of silent commands can produce more errors")
+	stats := []byte{1, 0, 0, 0, byte(frontend.COM_STATISTICS)}
+	_, err = client.Write(stats)
+	require.NoError(t, err)
+	read(server, stats)
+	text := append([]byte{9, 0, 0, 1}, "Uptime: 2"...)
+	_, err = server.Write(text)
+	require.NoError(t, err)
+	read(client, text)
+	require.True(t, tun.canStartTransfer(true))
+	got, err := cc.migrationReplay()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestSilentCommandTransferBarrier(t *testing.T) {
+	ctx := t.Context()
+	tun := newTunnel(ctx, runtime.DefaultRuntime().Logger(), newCounterSet())
+	defer tun.ctxCancel()
+	defer tun.setTransferIntent(noTransferIntent)
+	tun.mu.started = true
+	tun.mu.csp, tun.mu.scp = &pipe{}, &pipe{}
+	require.True(t, tun.canStartTransfer(true))
+
+	closeStmt := []byte{5, 0, 0, 0, byte(frontend.COM_STMT_CLOSE), 99, 0, 0, 0}
+	require.False(t, tun.trackClientRequest(closeStmt))
+	require.False(t, tun.hasInFlightClientRequest(), "CLOSE has no response slot")
+	require.False(t, tun.canStartTransfer(true))
+	require.ErrorIs(t, tun.transfer(ctx, transferByRebalance), moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.True(t, tun.hasTransferIntent())
+	require.False(t, tun.mu.csp.mu.paused)
+	require.False(t, tun.mu.scp.mu.paused)
+
+	// A local response cannot order packets still queued on the backend.
+	require.True(t, tun.trackClientRequest(makeSimplePacket("kill query 123")))
+	tun.discardConsumedRequest()
+	require.False(t, tun.hasInFlightClientRequest())
+	require.ErrorIs(t, tun.transferSync(ctx), moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.False(t, tun.canReuseBackend())
+
+	require.True(t, tun.trackClientRequest([]byte{1, 0, 0, 0, byte(frontend.COM_PING)}))
+	require.False(t, tun.canStartTransfer(true))
+	tun.trackServerResponse(makeOKPacket(7))
+	require.True(t, tun.canStartTransfer(true))
+	require.True(t, tun.canReuseBackend())
 }

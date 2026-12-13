@@ -82,7 +82,7 @@ func (c *clientConn) migrationReplay() ([]string, error) {
 		s := &c.tun.requestBoundary
 		s.Lock()
 		defer s.Unlock()
-		if s.inFlight || s.ambiguous || s.replayUnsafe {
+		if s.inFlight || s.ambiguous || s.silentPending || s.replayUnsafe {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 	}

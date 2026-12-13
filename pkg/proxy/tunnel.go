@@ -158,6 +158,7 @@ type tunnel struct {
 		inFlight                 bool
 		ambiguous                bool
 		silentPending            bool
+		responseUncertain        bool
 		command                  frontend.CommandType
 		phase                    responsePhase
 		legacyResultEOFSeen      bool
@@ -343,6 +344,38 @@ func (t *tunnel) markCacheReuseReady() {
 	})
 }
 
+// A silent command does not claim a response slot. Its optional errors
+// must still be drained before returning the backend to the pool.
+func (t *tunnel) canReuseBackend() bool {
+	if t == nil {
+		return true
+	}
+	s := &t.requestBoundary
+	s.Lock()
+	defer s.Unlock()
+	return !s.inFlight && !s.ambiguous && !s.silentPending && !s.responseUncertain
+}
+
+func (t *tunnel) trackSilentCommand() {
+	s := &t.requestBoundary
+	s.Lock()
+	defer s.Unlock()
+	if s.inFlight {
+		s.ambiguous = true
+		s.pendingSet = pendingSet{}
+	}
+	s.silentPending = true
+}
+
+// The sequential protocol needs only one pending SET per tunnel. A failed
+// packet may have applied a prefix, so its journal is unsafe for the
+// remainder of this client session, even after later commands succeed.
+type pendingSet struct {
+	journal   *migration
+	stmt      string
+	remaining int
+}
+
 type responsePhase uint8
 
 const (
@@ -353,43 +386,57 @@ const (
 )
 
 func commandHasNoResponse(cmd frontend.CommandType) bool {
+	// A successful COM_STMT_CLOSE is silent. Its optional ERR cannot be
+	// reliably distinguished from an ERR for the next command.
 	return cmd == frontend.COM_QUIT ||
 		cmd == frontend.COM_STMT_SEND_LONG_DATA ||
 		cmd == frontend.COM_STMT_CLOSE
 }
 
-func (t *tunnel) trackClientRequest(msg []byte) {
+// trackClientRequest reports whether this command claimed the request slot.
+func (t *tunnel) trackClientRequest(msg []byte) bool {
 	msg = firstMySQLPacketPrefix(msg)
 	if t == nil || len(msg) < preRecvLen || msg[3] != 0 {
-		return
+		return false
 	}
 	cmd := frontend.CommandType(msg[4])
-	s := &t.requestBoundary
-	s.Lock()
-	defer s.Unlock()
-	if s.inFlight {
+	if cmd != frontend.COM_QUIT && commandHasNoResponse(cmd) {
+		t.trackSilentCommand()
+	}
+	if commandHasNoResponse(cmd) {
+		return false
+	}
+
+	t.requestBoundary.Lock()
+	defer t.requestBoundary.Unlock()
+	if t.requestBoundary.inFlight {
 		// MySQL commands are sequential. Once a peer pipelines two commands we
 		// keep this generation non-cacheable instead of retaining an unbounded
 		// command queue or guessing which response belongs to which request.
-		s.ambiguous = true
-		s.pendingSet = pendingSet{}
-		return
+		t.requestBoundary.pendingSet = pendingSet{}
+		t.requestBoundary.ambiguous = true
+		return false
 	}
-	if commandHasNoResponse(cmd) {
-		// CLOSE and SEND_LONG_DATA can still produce an error. The next
-		// response-bearing command must establish ordering before replay.
-		s.silentPending = true
-		return
-	}
+	t.requestBoundary.inFlight = true
+	t.requestBoundary.command = cmd
 	if cmd == frontend.COM_STMT_EXECUTE {
 		// Binary execution has no SQL for the session journal to inspect.
-		s.replayUnsafe = true
+		t.requestBoundary.replayUnsafe = true
 	}
-	s.inFlight = true
-	s.command = cmd
-	s.phase = responsePhaseFirst
-	s.legacyResultEOFSeen = false
-	s.prepareMetadataRemaining = 0
+	t.requestBoundary.phase = responsePhaseFirst
+	t.requestBoundary.legacyResultEOFSeen = false
+	t.requestBoundary.prepareMetadataRemaining = 0
+	return true
+}
+
+// discardConsumedRequest releases a slot reserved for a command handled by
+// Proxy itself. A pipelined generation remains unsafe for transfer and reuse.
+func (t *tunnel) discardConsumedRequest() {
+	t.requestBoundary.Lock()
+	defer t.requestBoundary.Unlock()
+	if !t.requestBoundary.ambiguous {
+		t.finishTrackedResponseLocked(0)
+	}
 }
 
 func (t *tunnel) hasInFlightClientRequest() bool {
@@ -398,16 +445,7 @@ func (t *tunnel) hasInFlightClientRequest() bool {
 	}
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
-	return t.requestBoundary.inFlight
-}
-
-// The sequential protocol needs only one pending SET per tunnel. A failed
-// packet may have applied a prefix, so its journal is unsafe for the
-// remainder of this client session, even after later commands succeed.
-type pendingSet struct {
-	journal   *migration
-	stmt      string
-	remaining int
+	return t.requestBoundary.inFlight || t.requestBoundary.ambiguous
 }
 
 func (t *tunnel) finishTrackedResponseLocked(status uint16) {
@@ -439,35 +477,48 @@ func (t *tunnel) finishTrackedResponseLocked(status uint16) {
 	t.requestBoundary.prepareMetadataRemaining = 0
 }
 
-func (t *tunnel) trackServerResponse(msg []byte) {
+// trackServerResponse reports whether the packet belongs to a command whose
+// reply must leave the pipe's transaction status unchanged.
+func (t *tunnel) trackServerResponse(msg []byte) (preserveTxnStatus bool) {
 	if t == nil {
-		return
+		return false
 	}
 	msg = firstMySQLPacketPrefix(msg)
 	if len(msg) < preRecvLen {
-		return
+		return false
 	}
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
 	s := &t.requestBoundary
-	if s.ambiguous {
-		return
+	if s.silentPending && !s.inFlight {
+		// A burst of silent commands can produce several errors. Only
+		// a reply to a response-bearing command establishes a boundary.
+		return false
 	}
 	if !s.inFlight || (s.silentPending && isErrPacket(msg)) {
-		// A delayed error may belong to a silent command. Never use it to
-		// release the following request or let its results confirm a SET.
-		s.ambiguous = true
+		// A stray response or an ERR that could belong to either command
+		// breaks attribution. Finish tracking the wire command as usual,
+		// but never confirm another SET or reuse this backend.
+		s.responseUncertain = true
+		s.replayUnsafe = true
+	}
+	if isErrPacket(msg) && s.pendingSet.journal != nil {
+		s.replayUnsafe = true
 		s.pendingSet = pendingSet{}
-		return
 	}
 	s.silentPending = false
+	if !s.inFlight || s.ambiguous {
+		return false
+	}
 	if isErrPacket(msg) {
-		if s.pendingSet.journal != nil {
-			s.replayUnsafe = true
-			s.pendingSet = pendingSet{}
-		}
+		preserve := s.command == frontend.COM_STATISTICS
 		t.finishTrackedResponseLocked(0)
-		return
+		return preserve
+	}
+	if s.command == frontend.COM_STATISTICS {
+		// Statistics returns one text packet without transaction status flags.
+		t.finishTrackedResponseLocked(0)
+		return true
 	}
 
 	switch s.phase {
@@ -478,35 +529,35 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		if s.prepareMetadataRemaining == 0 {
 			t.finishTrackedResponseLocked(0)
 		}
-		return
+		return false
 	case responsePhaseLocalInfile:
 		if status, ok := okPacketStatus(msg); ok {
 			t.finishTrackedResponseLocked(status)
 		}
-		return
+		return false
 	case responsePhaseResult:
 		if t.clientDeprecatesEOF {
 			if status, ok := eofOKPacketStatus(msg); ok {
 				t.finishTrackedResponseLocked(status)
 			}
-			return
+			return false
 		}
 		status, ok := legacyEOFPacketStatus(msg)
 		if !ok {
-			return
+			return false
 		}
 		if !s.legacyResultEOFSeen {
 			s.legacyResultEOFSeen = true
-			return
+			return false
 		}
 		t.finishTrackedResponseLocked(status)
-		return
+		return false
 	}
 
 	if s.command == frontend.COM_STMT_PREPARE && len(msg) > 4 && msg[4] == 0 {
 		remaining, ok := prepareMetadataPacketCount(msg, t.clientDeprecatesEOF)
 		if !ok {
-			return
+			return false
 		}
 		if remaining == 0 {
 			t.finishTrackedResponseLocked(0)
@@ -514,15 +565,11 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 			s.phase = responsePhasePrepareMetadata
 			s.prepareMetadataRemaining = remaining
 		}
-		return
+		return false
 	}
 	if status, ok := okPacketStatus(msg); ok {
 		t.finishTrackedResponseLocked(status)
-		return
-	}
-	if s.command == frontend.COM_STATISTICS {
-		t.finishTrackedResponseLocked(0)
-		return
+		return false
 	}
 	if s.command == frontend.COM_FIELD_LIST || s.command == frontend.COM_STMT_FETCH {
 		if status, ok := legacyEOFPacketStatus(msg); ok {
@@ -530,15 +577,16 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		} else if status, ok := eofOKPacketStatus(msg); ok {
 			t.finishTrackedResponseLocked(status)
 		}
-		return
+		return false
 	}
 	if isLoadDataLocalInfileRespPacket(msg) {
 		s.phase = responsePhaseLocalInfile
-		return
+		return false
 	}
 	// All other first packets begin a result set. Its terminal packet depends
 	// on CLIENT_DEPRECATE_EOF; row packets cannot release request ownership.
 	s.phase = responsePhaseResult
+	return false
 }
 
 func wrapPipeSendError(name string, err error) error {
@@ -674,9 +722,24 @@ func (t *tunnel) canStartTransfer(sync bool) bool {
 	defer csp.mu.Unlock()
 	defer scp.mu.Unlock()
 
+	// A silent command has no request slot, but its optional ERR may
+	// still be on the old socket. In particular CLOSE leaves lastCmdTime
+	// unchanged. Keep both pipes on that socket until ordering is known.
+	t.requestBoundary.Lock()
+	silentPending := t.requestBoundary.silentPending
+	t.requestBoundary.Unlock()
+	if silentPending {
+		return false
+	}
+
 	// The last message must be from server to client.
 	if scp.mu.lastCmdTime.Before(csp.mu.lastCmdTime) {
 		t.logger.Info("reason: client packet is after server packet")
+		return false
+	}
+
+	if t.hasInFlightClientRequest() {
+		t.logger.Info("reason: client requests are in flight")
 		return false
 	}
 
@@ -1062,10 +1125,11 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 	var rotated bool
 	var stopAfterSend bool
 	var command frontend.CommandType
-	var hasCommand bool
+	var hasCommand, trackedRequest bool
 	prepareNextMessage := func() (terminate bool, err error) {
 		stopAfterSend = false
 		hasCommand = false
+		trackedRequest = false
 		if terminate := func() bool {
 			p.mu.Lock()
 			defer p.mu.Unlock()
@@ -1150,12 +1214,12 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 				firstCond = false
 			}
 
-			inTxn, ok := checkTxnStatus(tempBuf, mustOK)
-			if ok {
-				p.mu.inTxn = inTxn
+			if !p.tun.trackServerResponse(tempBuf) {
+				if inTxn, ok := checkTxnStatus(tempBuf, mustOK); ok {
+					p.mu.inTxn = inTxn
+				}
 			}
-			p.tun.trackServerResponse(tempBuf)
-			if !p.mu.inTxn && p.tun.hasTransferIntent() && !rotated {
+			if !p.mu.inTxn && p.tun.hasTransferIntent() && !rotated && !p.tun.hasInFlightClientRequest() {
 				peer.wg.Add(1)
 				p.transferred = true
 			}
@@ -1180,8 +1244,9 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 			if isCmdQuit(tempBuf) {
 				p.tun.markExpectedClientQuit()
 				stopAfterSend = true
-			} else {
-				p.tun.trackClientRequest(tempBuf)
+			}
+			if hasCommand && !stopAfterSend {
+				trackedRequest = p.tun.trackClientRequest(tempBuf)
 			}
 			if !isEmptyPacket(tempBuf) && !isDeallocatePacket(tempBuf) {
 				p.mu.lastCmdTime = time.Now()
@@ -1215,8 +1280,12 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 		// If the server is in transfer, we wait here until the transfer is finished.
 		p.wg.Wait()
 
-		if err = p.src.sendTo(p.dst); err != nil {
+		consumed, err := p.src.sendTo(p.dst)
+		if err != nil {
 			return wrapPipeSendError(p.name, err)
+		}
+		if consumed && trackedRequest {
+			p.tun.discardConsumedRequest()
 		}
 		if hasCommand {
 			// A synchronous transfer can publish a refusal while the
