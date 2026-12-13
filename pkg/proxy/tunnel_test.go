@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/lni/goutils/leaktest"
@@ -1386,6 +1387,63 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		coalesced = append(makeOKPacket(8), makeErrPacket(8)...)
 		tun.trackServerResponse(coalesced)
 		require.False(t, tun.hasInFlightClientRequest())
+	})
+}
+
+func TestStatisticsWriteFailureReleasesQueuedQuit(t *testing.T) {
+	t.Run("write failure", func(t *testing.T) { testStatisticsTransferFailure(t, false) })
+	t.Run("cancel before transfer", func(t *testing.T) { testStatisticsTransferFailure(t, true) })
+}
+
+func testStatisticsTransferFailure(t *testing.T, cancelAfterWrite bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), newCounterSet())
+		defer tun.Close()
+		proxy, client := net.Pipe()
+		defer proxy.Close()
+		defer client.Close()
+		sink := &migrationPacketSink{}
+		downstream := newMySQLConn(connClientName, proxy, 0, nil, nil, false, 1)
+		upstream := newMySQLConn(connServerName, sink, 0, nil, nil, false, 2)
+		response := append([]byte{9, 0, 0, 1}, "Uptime: 2"...)
+		upstream.src = bytes.NewReader(response)
+		downstream.src = bytes.NewReader([]byte{1, 0, 0, 0, byte(frontend.COM_QUIT)})
+		csp := tun.newPipe(pipeClientToServer, downstream, upstream)
+		scp := tun.newPipe(pipeServerToClient, upstream, downstream)
+		require.True(t, tun.trackClientRequest([]byte{1, 0, 0, 0, byte(frontend.COM_STATISTICS)}))
+		tun.setTransferIntent(transferByRebalance)
+		reply := make(chan error, 1)
+		ctx, cancel := context.WithCancel(tun.ctx)
+		defer cancel()
+		go func() { reply <- scp.kickoff(ctx, csp) }()
+		synctest.Wait() // The response owns the transfer barrier and is blocked writing to the client.
+		require.False(t, tun.hasInFlightClientRequest())
+		require.Empty(t, reply)
+		quit := make(chan error, 1)
+		go func() { quit <- csp.kickoff(tun.ctx, scp) }()
+		synctest.Wait()
+		require.True(t, tun.hasExpectedClientQuit())
+		require.Empty(t, quit, "QUIT bypassed the transfer barrier")
+
+		want := io.ErrClosedPipe
+		if cancelAfterWrite {
+			// Cancel just the response pipe while the write is blocked. Let
+			// the write succeed so cancellation wins before transferSync.
+			cancel()
+			buf := make([]byte, len(response))
+			_, err := io.ReadFull(client, buf)
+			require.NoError(t, err)
+			require.Equal(t, response, buf)
+			want = context.Canceled
+		} else {
+			require.NoError(t, client.Close())
+		}
+		synctest.Wait()
+		require.ErrorIs(t, <-reply, want)
+		require.Len(t, quit, 1, "failed response stranded QUIT at the transfer barrier")
+		require.NoError(t, <-quit)
+		require.Empty(t, sink.data.Bytes(), "QUIT reached the backend after a failed response")
 	})
 }
 

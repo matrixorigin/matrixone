@@ -1032,10 +1032,6 @@ type pipe struct {
 	src *MySQLConn
 	dst *MySQLConn
 
-	// this value do not need in mutex as it is read and write in
-	// a single goroutine.
-	transferred bool
-
 	mu struct {
 		sync.Mutex
 		// cond is used to control the pause of the pipe.
@@ -1058,7 +1054,11 @@ type pipe struct {
 	// tun is the tunnel that the pipe belongs to.
 	tun *tunnel
 
-	wg sync.WaitGroup
+	// Serialize Add with Wait, including reuse at the next response boundary.
+	// The server pipe publishes failure before Done without taking this lock.
+	transferMu     sync.Mutex
+	wg             sync.WaitGroup
+	transferFailed bool
 
 	testHelper struct {
 		beforeSend func()
@@ -1088,6 +1088,16 @@ func (t *tunnel) newPipe(name string, src, dst *MySQLConn) *pipe {
 
 // kickoff starts up the pipe and the data would flow in it.
 func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
+	// The server pipe owns at most one transfer barrier. On any early exit
+	// seal it before waking the client pipe, including a queued COM_QUIT.
+	var transferPending bool
+	releaseTransfer := func(failed bool) {
+		if transferPending {
+			transferPending = false
+			peer.transferFailed = failed
+			peer.wg.Done()
+		}
+	}
 	start := func() (bool, error) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -1106,6 +1116,7 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 		return false, nil
 	}
 	finish := func() {
+		releaseTransfer(true)
 		// Best-effort flush of buffered writes before shutting down.
 		if p.src != nil && p.src.msgBuf != nil {
 			_ = p.src.flushBufDst()
@@ -1220,8 +1231,10 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 				}
 			}
 			if !p.mu.inTxn && p.tun.hasTransferIntent() && !rotated && !p.tun.hasInFlightClientRequest() {
+				peer.transferMu.Lock()
 				peer.wg.Add(1)
-				p.transferred = true
+				peer.transferMu.Unlock()
+				transferPending = true
 			}
 			if len(tempBuf) > 3 {
 				lastSeq = int16(tempBuf[3])
@@ -1266,23 +1279,38 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 	defer finish()
 
 	for ctx.Err() == nil {
-		if p.name == pipeServerToClient && p.transferred {
-			if err := p.handleTransferIntent(ctx, &peer.wg); err != nil {
-				p.logger.Error("failed to transfer connection", zap.Error(err))
-			}
-		}
 		if terminate, err := prepareNextMessage(); err != nil || terminate {
 			return err
 		}
 		if p.testHelper.beforeSend != nil {
 			p.testHelper.beforeSend()
 		}
-		// If the server is in transfer, we wait here until the transfer is finished.
-		p.wg.Wait()
+		if p.name == pipeClientToServer {
+			p.transferMu.Lock()
+			p.wg.Wait()
+			failed := p.transferFailed
+			p.transferMu.Unlock()
+			if failed {
+				// The server pipe reports the original write error.
+				return nil
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
 		consumed, err := p.src.sendTo(p.dst)
 		if err != nil {
 			return wrapPipeSendError(p.name, err)
+		}
+		if transferPending {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := p.tun.transferSync(ctx); err != nil {
+				p.logger.Error("failed to transfer connection", zap.Error(err))
+			}
+			releaseTransfer(false)
 		}
 		if consumed && trackedRequest {
 			p.tun.discardConsumedRequest()
@@ -1300,18 +1328,6 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 		}
 	}
 	return ctx.Err()
-}
-
-func (p *pipe) handleTransferIntent(ctx context.Context, wg *sync.WaitGroup) error {
-	// If it is not in a txn and transfer intent is true, transfer it sync.
-	if p.tun != nil && p.safeToTransfer() {
-		err := p.tun.transferSync(ctx)
-		// we have set transferred back to false, with "wg.Done()" together.
-		p.transferred = false
-		wg.Done()
-		return err
-	}
-	return nil
 }
 
 // waitReady waits the pip starts up.
@@ -1442,14 +1458,6 @@ func (p *pipe) pause(ctx context.Context) error {
 		p.mu.cond.Wait()
 	}
 	return nil
-}
-
-// safeToTransfer indicates whether it is safe to transfer the session.
-// NB: the pipe MUST be server-to-client pipe.
-func (p *pipe) safeToTransfer() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return !p.mu.inTxn
 }
 
 func (p *pipe) safeToTransferLocked() bool {
