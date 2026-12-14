@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
+// typeswitch:partial MEDIAN and APPROX_PERCENTILE do not admit low-precision floats
 var MedianSupportedType = []types.T{
 	types.T_bit, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 	types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
@@ -36,6 +37,7 @@ func medianDef(args []types.Type) (*AggregateDef, error) {
 		return nil, moerr.NewInternalErrorNoCtx("median takes one argument")
 	}
 	arg, result := args[0], MedianReturnType(args)
+	// typeswitch:partial the binder admits only MedianSupportedType arguments, which have no low-precision float
 	switch arg.Oid {
 	case types.T_bit, types.T_uint64:
 		return medianNumericDef[uint64](arg, result), nil
