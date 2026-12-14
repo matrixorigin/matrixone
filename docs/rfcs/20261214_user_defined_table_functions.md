@@ -393,9 +393,12 @@ RPCs. Section 6 has the remedy.
   - Tests: parser round trip; plan tests (pushdown into the body, argument casts,
     the column-count error, the lateral refusal, recursion); BVT for CREATE,
     REPLACE, DROP, call, prepared statements, views and clone.
-  - Snapshot restore of a database whose views call its own functions fails on
-    main today for scalar UDFs too ("function or operator 'f'"). Table
-    functions inherit that bug, which is outside this RFC.
+  - Database restore (snapshot and PITR) did not restore a database's
+    functions and procedures at all, so a view calling one could not be
+    re-created. It now copies the database's routine rows (heads, revisions,
+    procedures) from the restore point after the tables and before the views,
+    validates them as an account restore does, and binds the views in the same
+    transaction.
 - **Phase B (needs aggregate phase 4): callback table functions (flavor 2).**
   - The grammar option list.
   - Callback resolution, using the function-reference code shared with CREATE
