@@ -17,6 +17,7 @@ package aggexec
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 )
@@ -27,6 +28,13 @@ import (
 // compact keeps just that first entry of each value, at a batch boundary once
 // the saved state has doubled since the last compaction: the state stays
 // within about twice what Final needs.
+//
+// compact copies the entries it keeps before it drops the state, so it needs
+// room for both. It gives up, changing nothing, when it would keep more than
+// half the entries (compacting would save little) or the account has no room
+// for the copy: then the state grows as it would without compaction, and its
+// preflight spills it. The kept entries are some of the state's, so saving
+// them again needs no more room than the state had beside the copy.
 
 // groupConcatCompactMin is the saved size below which an ordered DISTINCT
 // state is not compacted.
@@ -37,14 +45,21 @@ func (g *groupConcat) maybeCompact(s *States) error {
 	if g.unordered() || !g.distinctEntries() {
 		return nil
 	}
-	if s.savedBytes() < max(g.compactMin, 2*g.compactedBytes) {
+	size := s.savedBytes()
+	if size < max(g.compactMin, 2*g.compactedBytes) {
 		return nil
 	}
-	if err := g.compact(s.Context(), s); err != nil {
-		return err
+	// Compacted or not, wait for the state to double again.
+	g.compactedBytes = size
+	ctx := g.h0SpillContext
+	if ctx == nil {
+		ctx = s.Context()
 	}
-	g.compactedBytes = s.savedBytes()
-	return nil
+	compacted, err := g.compact(ctx, s)
+	if compacted {
+		g.compactedBytes = s.savedBytes()
+	}
+	return err
 }
 
 // groupConcatKept is an entry compact keeps: its group and tag, and where
@@ -56,9 +71,14 @@ type groupConcatKept struct {
 }
 
 // compact replaces the saved entries of every group with the first entry of
-// each value in the ORDER BY order, as Final would pick them.
-func (g *groupConcat) compact(ctx context.Context, s *States) (err error) {
+// each value in the ORDER BY order, as Final would pick them, unless those are
+// more than half the entries or the account has no room for their copy.
+func (g *groupConcat) compact(ctx context.Context, s *States) (compacted bool, err error) {
 	ae := s.ae
+	total := 0
+	for group := 0; group < ae.GetNumGroups(); group++ {
+		total += s.SavedRows(s.Pos(uint64(group)))
+	}
 	var buf []byte
 	var kept []groupConcatKept
 	defer func() {
@@ -70,21 +90,28 @@ func (g *groupConcat) compact(ctx context.Context, s *States) (err error) {
 		if s.SavedRows(chunk, row) == 0 {
 			continue
 		}
-		if buf, kept, err = g.keepFirstOfEachValue(ctx, s, chunk, row, uint64(group), buf, kept); err != nil {
-			return err
+		buf, kept, err = g.keepFirstOfEachValue(ctx, s, chunk, row, uint64(group), buf, kept)
+		if errors.Is(err, mpool.ErrAllocationAccountCapacity) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if 2*len(kept) > total {
+			return false, nil
 		}
 	}
 	if err = s.clearSaved(); err != nil {
-		return err
+		return false, err
 	}
 	start := 0
 	for _, k := range kept {
 		if err = s.saveEntry(k.group, buf[start:k.end], k.tag); err != nil {
-			return err
+			return false, err
 		}
 		start = k.end
 	}
-	return nil
+	return true, nil
 }
 
 // keepFirstOfEachValue appends to buf and kept the entries of a group that

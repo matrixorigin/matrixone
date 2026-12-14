@@ -2383,22 +2383,41 @@ func TestGroupConcatWarningRowsInLaterChunk(t *testing.T) {
 // distinct entry of a group once: a batch of one large value repeated in two
 // groups reserves what one row of each group does.
 func TestGroupConcatDistinctPreflightCountsEachEntryOnce(t *testing.T) {
+	for _, ordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ordered=%v", ordered), func(t *testing.T) {
+			testGroupConcatDistinctPreflightCountsEachEntryOnce(t, ordered)
+		})
+	}
+}
+
+func testGroupConcatDistinctPreflightCountsEachEntryOnce(t *testing.T, ordered bool) {
 	big := strings.Repeat("x", 4096)
 	run := func(vals []string, groups []uint64) int {
 		mp := mpool.MustNewZero()
 		registry, account, allocation := newTestAggregateAllocation(t)
+		argTypes := []types.Type{types.T_varchar.ToType()}
+		if ordered {
+			argTypes = append(argTypes, types.T_varchar.ToType())
+		}
 		exec := newGroupConcatExec(mp, multiAggInfo{
 			aggID:     AggIdOfGroupConcat,
 			distinct:  true,
-			argTypes:  []types.Type{types.T_varchar.ToType()},
+			argTypes:  argTypes,
 			retType:   types.T_text.ToType(),
 			emptyNull: true,
 		}, ",")
 		require.NoError(t, exec.SetAllocationAccount(allocation))
+		if ordered {
+			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
+		}
 		SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
 		require.NoError(t, exec.GroupGrow(2))
 		vec := buildVarlenVec(t, mp, types.T_varchar.ToType(), vals)
 		vectors := []*vector.Vector{vec}
+		if ordered {
+			// ORDER BY the value itself
+			vectors = append(vectors, vec)
+		}
 		require.NoError(t, exec.PreflightBatchFill(0, groups, vectors))
 		capacity := int(exec.state[0].argSkl.Arena().Capacity())
 		require.NoError(t, exec.BatchFill(0, groups, vectors))
@@ -2555,4 +2574,56 @@ func TestGroupConcatOrderedDistinctCompaction(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Compaction gives up, changing nothing, when it would keep most of the state:
+// here every entry is its value's only one.
+func TestGroupConcatOrderedDistinctCompactionSkipsWhenNothingToDrop(t *testing.T) {
+	const rows = 1024
+	mp := mpool.MustNewZero()
+	registry, account, allocation := newTestAggregateAllocation(t)
+	exec := newGroupConcatExec(mp, multiAggInfo{
+		aggID:     AggIdOfGroupConcat,
+		distinct:  true,
+		argTypes:  []types.Type{types.T_varchar.ToType(), types.T_int64.ToType()},
+		retType:   types.T_text.ToType(),
+		emptyNull: true,
+	}, ",")
+	require.NoError(t, exec.SetAllocationAccount(allocation))
+	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderDesc}, ",")))
+	g := groupConcatOf(exec)
+	g.compactMin = 1
+	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+	require.NoError(t, exec.GroupGrow(1))
+	want := make([]string, rows)
+	for base := 0; base < rows; base += 256 {
+		vals := make([]string, 256)
+		keys := make([]int64, 256)
+		groups := make([]uint64, 256)
+		for i := range vals {
+			r := base + i
+			vals[i], keys[i], groups[i] = fmt.Sprintf("v%04d", r), int64(r), 1
+			want[rows-1-r] = vals[i]
+		}
+		v := buildVarlenVec(t, mp, types.T_varchar.ToType(), vals)
+		k := vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, vector.AppendFixedList(k, keys, nil, mp))
+		vectors := []*vector.Vector{v, k}
+		require.NoError(t, exec.PreflightBatchFill(0, groups, vectors))
+		before := exec.state[0].argSkl
+		require.NoError(t, exec.BatchFill(0, groups, vectors))
+		// the state was not rebuilt
+		require.Same(t, before, exec.state[0].argSkl)
+		v.Free(mp)
+		k.Free(mp)
+	}
+	require.Equal(t, rows, exec.states.SavedRows(0, 0))
+	result, err := exec.FlushWithContext(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, strings.Join(want, ","), string(result[0].GetBytesAt(0)))
+	result[0].Free(result[0].MPool())
+	exec.Free()
+	require.NoError(t, exec.ClearAllocationAccount(allocation))
+	finishTestAggregateAllocation(t, registry, account)
+	require.Zero(t, mp.CurrNB())
 }

@@ -108,6 +108,7 @@ func (g *groupConcat) spillOrderedState(ctx context.Context) error {
 			return err
 		}
 	}
+	g.compactedBytes = 0
 	return s.clearSaved()
 }
 
