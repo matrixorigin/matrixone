@@ -15,11 +15,14 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -192,5 +195,29 @@ func TestSortRollupProjectedInputCostUsesBaseNDV(t *testing.T) {
 				 group by d.x with rollup`, "COST", tc.ndv, 1, 1).GetQuery()
 			require.Equal(t, tc.wantSort, planHasSortRollup(q))
 		})
+	}
+}
+
+func TestSortRollupAggregateOrderEligibleReadsTraits(t *testing.T) {
+	selectExprs := func(sql string) tree.SelectExprs {
+		stmt, err := mysql.ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		return stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
+	}
+	for _, sql := range []string{
+		"select group_concat(a) from t",
+		"select json_arrayagg(a) from t",
+		"select json_objectagg(a, b) from t",
+		"select upper(group_concat(a)) from t",
+		"select grouping(a) from t",
+	} {
+		require.False(t, sortRollupAggregateOrderEligible(selectExprs(sql)), sql)
+	}
+	for _, sql := range []string{
+		"select sum(a), count(*), max(b) from t",
+		"select abs(sum(a)) from t",
+		"select my_udf(a) from t",
+	} {
+		require.True(t, sortRollupAggregateOrderEligible(selectExprs(sql)), sql)
 	}
 }

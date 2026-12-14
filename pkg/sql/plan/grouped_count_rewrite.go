@@ -51,7 +51,7 @@ func isAlwaysTrueGroupedCountHaving(ctx *BindContext, filters []*plan.Expr) bool
 
 func groupedCountFunctionID(fn *plan.Function) (int32, bool) {
 	if fn == nil || fn.Func == nil || uint64(fn.Func.Obj)&function.Distinct != 0 ||
-		fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE || len(fn.AggConfig) != 0 {
+		fn.AggConfig != nil {
 		return 0, false
 	}
 	id, _ := function.DecodeOverloadID(fn.Func.Obj)

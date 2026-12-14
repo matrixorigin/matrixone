@@ -25,7 +25,7 @@ import (
 )
 
 func TestMaterializedSourceAllocationOwner(t *testing.T) {
-	for _, owner := range []mpool.AllocationOwner{0, mpool.AllocationOwnerCTE, mpool.AllocationOwnerTop} {
+	for _, owner := range []mpool.AllocationOwner{0, mpool.AllocationOwnerCTE} {
 		for _, spill := range []bool{false, true} {
 			t.Run(owner.String()+map[bool]string{false: "/memory", true: "/spill"}[spill], func(t *testing.T) {
 				mp := mpool.MustNewZeroNoFixed()
@@ -83,9 +83,5 @@ func TestMaterializedSourceRejectsUnsupportedAllocationOwner(t *testing.T) {
 	source := NewSource(1)
 	defer source.Close()
 	require.ErrorIs(t, source.Begin(mp, config), mpool.ErrAllocationAccountInvalid)
-	config.AllocationOwner = mpool.AllocationOwnerTop
-	require.NoError(t, source.Begin(mp, config))
-	source.Finish(nil)
-	source.ReleaseReader(0)
 	require.Zero(t, mp.CurrNB())
 }

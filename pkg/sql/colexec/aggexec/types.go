@@ -39,7 +39,6 @@ type AggFuncExecExpression struct {
 	isDistinct     bool
 	argExpressions []*plan.Expr
 	extraConfig    []byte
-	configType     plan.AggregateConfigType
 }
 
 func MakeAggFunctionExpression(
@@ -47,18 +46,12 @@ func MakeAggFunctionExpression(
 	isDistinct bool,
 	args []*plan.Expr,
 	config []byte,
-	configType ...plan.AggregateConfigType,
 ) AggFuncExecExpression {
-	var typ plan.AggregateConfigType
-	if len(configType) > 0 {
-		typ = configType[0]
-	}
 	return AggFuncExecExpression{
 		aggID:          id,
 		isDistinct:     isDistinct,
 		argExpressions: args,
 		extraConfig:    config,
-		configType:     typ,
 	}
 }
 
@@ -102,25 +95,6 @@ func (ag *AggFuncExecExpression) SetExtraConfig(config []byte) {
 	ag.extraConfig = config
 }
 
-type AggregateConfig struct {
-	Type plan.AggregateConfigType
-	Data []byte
-}
-
-func (ag *AggFuncExecExpression) GetExtraInformation() any {
-	if ag.extraConfig == nil {
-		return nil
-	}
-	if ag.configType == plan.AggregateConfigType_AGG_CONFIG_NONE {
-		return ag.extraConfig
-	}
-	return AggregateConfig{Type: ag.configType, Data: ag.extraConfig}
-}
-
-func (ag *AggFuncExecExpression) GetConfigType() plan.AggregateConfigType {
-	return ag.configType
-}
-
 // AggFuncExec is an interface to do execution for aggregation.
 type AggFuncExec interface {
 	GetOptResult() SplitResult
@@ -152,15 +126,15 @@ type AggFuncExec interface {
 	// the window operator merges a running prefix into its output groups.
 	BatchMerge(next AggFuncExec, offset int, groups []uint64) error
 
-	// SetExtraInformation sets additional information for the aggregation executor,
-	// such as partial results.
-	//
-	// but for the 'group_concat', it was a bad hack to use the method to set the separator.
-	// and for the 'cluster_centers', it was used to set the fields of this agg.
-	// todo: the old implementation is not good, we should use the vector.Vector to replace the any.
-	//  and the hacks should be removed.
-	//  but for first version, I will keep it.
-	SetExtraInformation(partialResult any, groupIndex int) (err error)
+	// Configure takes the aggregate's configuration, which compile evaluated
+	// from the plan's AggregateConfig (a separator, a percentile, options).
+	// An aggregate without configuration rejects one.
+	Configure(config []byte) error
+
+	// SeedStatistics takes a statistics partial result: a MIN, MAX or COUNT
+	// the optimizer read from metadata. The last one given is the one each
+	// Flush applies; an aggregate without a statistics seed ignores it.
+	SeedStatistics(value any) error
 
 	// Flush return the aggregation result.
 	Flush() ([]*vector.Vector, error)
@@ -358,11 +332,11 @@ func MakeGroupAgg(
 	mg *mpool.MPool,
 	aggID int64, isDistinct bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, false, allocation, extraInformation, param...)
+		mg, aggID, isDistinct, false, allocation, config, param...)
 }
 
 // MakeSingleGroupAgg constructs an aggregate for an execution path whose
@@ -373,11 +347,11 @@ func MakeSingleGroupAgg(
 	mg *mpool.MPool,
 	aggID int64, isDistinct bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, true, allocation, extraInformation, param...)
+		mg, aggID, isDistinct, true, allocation, config, param...)
 }
 
 type singleGroupAggregate interface {
@@ -389,7 +363,7 @@ func makeGroupAgg(
 	aggID int64, isDistinct bool,
 	singleGroup bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	var exec AggFuncExec
@@ -428,8 +402,8 @@ func makeGroupAgg(
 			return nil, err
 		}
 	}
-	if extraInformation != nil {
-		if err := groupExec.SetExtraInformation(extraInformation, 0); err != nil {
+	if config != nil {
+		if err := groupExec.Configure(config); err != nil {
 			groupExec.Free()
 			return nil, err
 		}
@@ -478,27 +452,11 @@ func makeSpecialAggExec(
 		return exec, true, err
 	}
 	switch id {
-	case AggIdOfBitmapConstruct:
-		return makeBmpConstructExec(mp, id, params[0]), true, nil
-	case AggIdOfBitmapOr:
-		return makeBmpOrExec(mp, id, params[0]), true, nil
 	case AggIdOfMedian:
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
 	case AggIdOfGroupConcat:
 		return makeGroupConcat(mp, id, isDistinct, params, GroupConcatReturnType(params), ","), true, nil
-	case AggIdOfApproxCount, AggIdOfApproxCountDistinct:
-		return makeApproxCount(mp, id, params[0]), true, nil
-	case AggIdOfHllAdd:
-		return makeHllAdd(mp, id, params[0]), true, nil
-	case AggIdOfHllMerge:
-		return makeHllMerge(mp, id, params[0]), true, nil
-	case AggIdOfApproxPercentile:
-		exec, err := makeApproxPercentile(mp, id, isDistinct, params[0])
-		return exec, true, err
-	case AggIdOfVectorMatmul:
-		exec, err := makeVectorMatmul(mp, id, isDistinct, params)
-		return exec, true, err
 	case AggIdOfPercentileCont:
 		if len(params) != 1 {
 			return nil, true, moerr.NewInternalErrorNoCtx("percentile_cont requires one value argument")
@@ -578,18 +536,6 @@ func makeJsonObjectAgg(
 func makeMedian(
 	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) (AggFuncExec, error) {
 	return newMedianExec(mp, aggID, isDistinct, param)
-}
-
-func makeApproxPercentile(
-	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) (AggFuncExec, error) {
-	info := singleAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argType:   param,
-		emptyNull: true,
-	}
-	info.retType = ApproxPercentileReturnType([]types.Type{param})
-	return newApproxPercentileExec(mp, info)
 }
 
 func (ag *AggFuncExecExpression) UnmarshalFromReader(r io.Reader) error {

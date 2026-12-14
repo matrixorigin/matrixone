@@ -37,6 +37,7 @@ import (
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
@@ -996,17 +997,14 @@ func (builder *QueryBuilder) copyNode(ctx *BindContext, nodeId int32) int32 {
 	return newNodeId
 }
 
+// aggregateDependsOnInputOrder reports whether an aggregate's result depends
+// on the order of its input rows.
 func aggregateDependsOnInputOrder(expr *plan.Expr) bool {
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil {
 		return false
 	}
-	switch fn.Func.ObjName {
-	case "group_concat", "json_arrayagg", "json_objectagg":
-		return true
-	default:
-		return false
-	}
+	return aggexec.TraitsOf(int64(uint64(fn.Func.Obj) & function.DistinctMask)).OrderSensitive
 }
 
 type rowCarrierCost struct {
@@ -1065,14 +1063,16 @@ func getRowCarrierCost(expr *plan.Expr, aggregate bool) rowCarrierCost {
 		cost = addRowCarrierCost(cost, getRowCarrierCost(arg, false))
 	}
 
-	switch expr.GetF().Func.ObjName {
-	case "starcount":
+	fid, _ := BuiltinFunctionID(expr.GetF())
+	switch fid {
+	case function.STARCOUNT:
 		cost.aggregateCost = 0
-	case "count", "min", "max", "any_value", "bit_and", "bit_or", "bit_xor", "sum":
+	case function.COUNT, function.MIN, function.MAX, function.ANY_VALUE, function.BIT_AND, function.BIT_OR,
+		function.BIT_XOR, function.SUM:
 		cost.aggregateCost = 1
-	case "avg":
+	case function.AVG:
 		cost.aggregateCost = 2
-	case "group_concat", "json_arrayagg", "json_objectagg":
+	case function.GROUP_CONCAT, function.JSON_ARRAYAGG, function.JSON_OBJECTAGG:
 		cost.aggregateCost = 100
 	default:
 		cost.aggregateCost = 10
@@ -1573,6 +1573,24 @@ func (builder *QueryBuilder) remapSetOperation(node *plan.Node, step int32, colR
 	return nil
 }
 
+// Demand analysis and column remapping must agree on which window inputs
+// execute. An unused removable window also drops its dedicated partition.
+func (builder *QueryBuilder) prunedWindowInput(node *plan.Node, used bool) (int32, bool) {
+	if used {
+		return 0, false
+	}
+	for _, expr := range node.WinSpecList {
+		if !exprCanRemoveProject(expr) {
+			return 0, false
+		}
+	}
+	id := node.Children[0]
+	if child := builder.qry.Nodes[id]; child.NodeType == plan.Node_PARTITION && len(child.Children) == 1 {
+		id = child.Children[0]
+	}
+	return id, true
+}
+
 func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt map[[2]int32]int, colRefBool map[[2]int32]bool, sinkColRef map[[2]int32]int) (*ColRefRemapping, error) {
 	return builder.remapAllColRefsForConsumer(
 		nodeID, step, colRefCnt, colRefBool, sinkColRef, false)
@@ -1606,28 +1624,24 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 	}
 
 	switch node.NodeType {
-	case plan.Node_ADAPTIVE_TOP, plan.Node_VECTOR_QUERY_TOP:
-		resultChildren := node.Children
-		outputChild := int32(0)
-		if node.NodeType == plan.Node_VECTOR_QUERY_TOP {
-			// Child 0 is control input, not the result schema. Keep the logical
-			// producer reference explicit for prepared type refresh and metadata.
-			outputChild = 1
-			if len(node.Children) != 3 {
-				return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector query topology")
-			}
-			provider := builder.qry.Nodes[node.Children[0]]
-			if len(provider.BindingTags) != 1 || len(provider.ProjectList) != 1 {
-				return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector provider projection")
-			}
-			colRefCnt[[2]int32{provider.BindingTags[0], 0}]++
-			if _, err := builder.remapAllColRefs(provider.NodeId, step, colRefCnt, colRefBool, sinkColRef); err != nil {
-				return nil, err
-			}
-			resultChildren = node.Children[1:]
+	case plan.Node_VECTOR_QUERY_TOP:
+		// Child 0 is control input, not the result schema. Keep the logical
+		// producer reference explicit for prepared type refresh and metadata.
+		outputChild := int32(1)
+		if len(node.Children) != 3 {
+			return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector query topology")
 		}
+		provider := builder.qry.Nodes[node.Children[0]]
+		if len(provider.BindingTags) != 1 || len(provider.ProjectList) != 1 {
+			return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector provider projection")
+		}
+		colRefCnt[[2]int32{provider.BindingTags[0], 0}]++
+		if _, err := builder.remapAllColRefs(provider.NodeId, step, colRefCnt, colRefBool, sinkColRef); err != nil {
+			return nil, err
+		}
+		resultChildren := node.Children[1:]
 		if len(resultChildren) < 2 || len(node.BindingTags) > 1 {
-			return nil, moerr.NewInternalError(builder.GetContext(), "invalid adaptive top remapping topology")
+			return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector query remapping topology")
 		}
 		needed := make([]int, 0, len(node.ProjectList))
 		if len(node.BindingTags) == 1 {
@@ -1676,12 +1690,12 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			if first == nil {
 				first = childRemapping
 			} else if len(first.localToGlobal) != len(childRemapping.localToGlobal) {
-				return nil, moerr.NewInternalError(builder.GetContext(), "adaptive top candidate width changed during remapping")
+				return nil, moerr.NewInternalError(builder.GetContext(), "scalar vector query candidate width changed during remapping")
 			}
 		}
 		if len(node.BindingTags) == 0 {
 			if first == nil {
-				return nil, moerr.NewInternalError(builder.GetContext(), "adaptive top has no candidate remapping")
+				return nil, moerr.NewInternalError(builder.GetContext(), "scalar vector query has no candidate remapping")
 			}
 			node.ProjectList = make([]*plan.Expr, len(first.localToGlobal))
 			for i, globalRef := range first.localToGlobal {
@@ -2358,10 +2372,17 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			aliasDemand[alias.ref] = colRefCnt[alias.ref] > 0
 		}
 
+		// Ordinary consumers retain effectful aggregates. EXISTS discards
+		// result-only slots, but a reference introduced by pull-up still wins.
+		needsAgg := func(i int) bool {
+			ref := [2]int32{aggregateTag, int32(i)}
+			return colRefCnt[ref] > 0 ||
+				(!builder.discardedExistenceAggs[ref] && !exprCanRemoveProject(node.AggList[i]))
+		}
 		neededAggCount := int32(0)
 		firstNeededAgg := int32(-1)
-		for i, expr := range node.AggList {
-			if colRefCnt[[2]int32{aggregateTag, int32(i)}] > 0 || !exprCanRemoveProject(expr) {
+		for i := range node.AggList {
+			if needsAgg(i) {
 				neededAggCount++
 				if firstNeededAgg < 0 {
 					firstNeededAgg = int32(i)
@@ -2390,9 +2411,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			newPos := int32(0)
 			for i := range node.AggList {
-				globalRef := [2]int32{aggregateTag, int32(i)}
-				if colRefCnt[globalRef] == 0 && exprCanRemoveProject(node.AggList[i]) &&
-					!(keepCarrier && int32(i) == firstNeededAgg) {
+				if !needsAgg(i) && !(keepCarrier && int32(i) == firstNeededAgg) {
 					continue
 				}
 				aggPos[i] = newPos
@@ -2593,10 +2612,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 && len(node.GroupBy) == 0 && child.Limit == nil && child.Offset == nil {
 			child.AggList = make([]*Expr, 0, len(node.AggList))
 			for _, agg := range node.AggList {
-				switch agg.GetF().Func.ObjName {
-				case "starcount", "count", "min", "max":
+				if IsBuiltinFunction(agg.GetF(), function.STARCOUNT, function.COUNT, function.MIN, function.MAX) {
 					child.AggList = append(child.AggList, DeepCopyExpr(agg))
-				default:
+				} else {
 					child.AggList = nil
 				}
 				if child.AggList == nil {
@@ -2995,23 +3013,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		windowTag := node.BindingTags[0]
 		windowRef := [2]int32{windowTag, node.GetWindowIdx()}
-		canPruneWindow := colRefCnt[windowRef] == 0
-		for _, expr := range node.WinSpecList {
-			if !exprCanRemoveProject(expr) {
-				canPruneWindow = false
-				break
-			}
-		}
-		if canPruneWindow {
-			// The window result is neither projected nor consumed by a post-window
-			// filter. Bypass both the window and its dedicated PARTITION node so
-			// partition/order-only columns do not reach the scan.
-			childID := node.Children[0]
-			child := builder.qry.Nodes[childID]
-			if child.NodeType == plan.Node_PARTITION && len(child.Children) == 1 {
-				childID = child.Children[0]
-				node.Children[0] = childID
-			}
+		if childID, ok := builder.prunedWindowInput(node, colRefCnt[windowRef] != 0); ok {
+			node.Children[0] = childID
 			childRemapping, err := builder.remapAllColRefs(childID, step, colRefCnt, colRefBool, sinkColRef)
 			if err != nil {
 				return nil, err
@@ -4472,7 +4475,7 @@ func isSingleCountStarConsumer(node *plan.Node) bool {
 		return false
 	}
 	agg := node.AggList[0].GetF()
-	return agg != nil && agg.Func != nil && agg.Func.ObjName == "starcount"
+	return IsBuiltinFunction(agg, function.STARCOUNT)
 }
 
 func (builder *QueryBuilder) markSinkProject(nodeID int32, step int32, colRefBool map[[2]int32]bool) {
@@ -4500,7 +4503,7 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 	switch node.NodeType {
 	case plan.Node_AGG:
 		if len(node.GroupBy) == 0 && len(node.AggList) == 1 {
-			if agg := node.AggList[0].GetF(); agg != nil && agg.Func.ObjName == "approx_count" {
+			if agg := node.AggList[0].GetF(); IsBuiltinFunction(agg, function.APPROX_COUNT) {
 				if len(node.Children) == 1 {
 					child := builder.qry.Nodes[node.Children[0]]
 					if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 {
@@ -4710,11 +4713,6 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		// passes. Build only those paths here; regular/fulltext index rewrites keep
 		// their established late placement below.
 		builder.prepareSpecialIndexGuards(rootID)
-		// Multiple adaptive regions can be mutually dependent through a JOIN or
-		// set-operation consumer. Until candidate scopes carry independent runtime
-		// filter/message generations, execute those regions exactly once with the
-		// existing FORCE path rather than replaying either side.
-		builder.forceMultipleAdaptiveVectorRegions(rootID)
 		// Keep the current root visible to vector rules that prove ancestor consumers.
 		builder.qry.Steps[i] = rootID
 		earlyIndexColMap := make(map[[2]int32]*plan.Expr)
@@ -4785,10 +4783,10 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			return nil, err
 		}
 		ReCalcNodeStats(rootID, builder, true, false, true)
+		// The build side depends on the columns that are read above a join.
+		builder.qry.Steps[i] = rootID
 		builder.determineBuildAndProbeSide(rootID, true)
 		builder.disableMemoryUnsafeRightDedup(rootID)
-
-		builder.qry.Steps[i] = rootID
 
 		// XXX: This will be removed soon, after merging implementation of all hash-join operators
 		builder.swapJoinChildren(rootID)
@@ -6068,7 +6066,6 @@ func (builder *QueryBuilder) numericSetProjectionTypes(ctx *BindContext, stmts [
 }
 
 const NameGroupConcat = "group_concat"
-const NameClusterCenters = "cluster_centers"
 const NameMedian = "median"
 const NameApproxPercentile = "approx_percentile"
 const NamePercentileCont = "percentile_cont"
@@ -19364,11 +19361,13 @@ func parseRankOption(options map[string]string, ctx context.Context) (*plan.Rank
 		// - "auto": Adaptive mode that automatically selects the best strategy
 		// - "iterative": "pre" that widens the search until LIMIT rows qualify or a cap is reached
 		// - "include": ivfflat's earlier name for "iterative", an alias of it
+		// - "iterative_filter": ivfflat rounds that apply INCLUDE filters to the probed lists only
 		if modeLower == "include" {
 			modeLower = "iterative"
 		}
-		if modeLower != "pre" && modeLower != "post" && modeLower != "force" && modeLower != "auto" && modeLower != "iterative" {
-			return nil, moerr.NewInvalidInputf(ctx, "mode must be 'pre', 'post', 'force', 'auto' or 'iterative', got '%s'", mode)
+		if modeLower != "pre" && modeLower != "post" && modeLower != "force" && modeLower != "auto" && modeLower != "iterative" &&
+			modeLower != "iterative_filter" {
+			return nil, moerr.NewInvalidInputf(ctx, "mode must be 'pre', 'post', 'force', 'auto', 'iterative' or 'iterative_filter', got '%s'", mode)
 		}
 		rankOption.Mode = modeLower
 	}

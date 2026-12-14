@@ -23,57 +23,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCRoaringFilter(t *testing.T) {
-	mp := mpool.MustNewZero()
-	present := []int64{1, 2, 100, 1 << 40, 7}
-	v := buildIntVec(t, mp, types.T_int64.ToType(), present, nil)
-	defer v.Free(mp)
-
-	payload, err := BuildCRoaringBytes(v)
-	require.NoError(t, err)
-	require.NotEmpty(t, payload)
-
-	f, err := NewCRoaringFilter(payload)
-	require.NoError(t, err)
-	require.True(t, f.Valid())
-	defer f.Free()
-
-	for i := range present {
-		require.True(t, f.Test(v.GetRawBytesAt(i)), "value %d present", present[i])
-	}
-	absent := buildIntVec(t, mp, types.T_int64.ToType(), []int64{3, 4, 999, 1 << 41}, nil)
-	defer absent.Free(mp)
-	for i := 0; i < absent.Length(); i++ {
-		require.False(t, f.Test(absent.GetRawBytesAt(i)))
-	}
-
-	probe := buildIntVec(t, mp, types.T_int64.ToType(), []int64{1, 3, 100, 0}, map[int]bool{3: true})
-	defer probe.Free(mp)
-	require.Equal(t, []uint8{1, 0, 1, 0}, f.TestVector(probe, nil))
-
-	// uint32 width
-	v32 := buildIntVec(t, mp, types.T_uint32.ToType(), []uint32{5, 6, 7}, nil)
-	defer v32.Free(mp)
-	f32, err := NewCRoaringFilter(must(BuildCRoaringBytes(v32)))
-	require.NoError(t, err)
-	defer f32.Free()
-	require.True(t, f32.Test(v32.GetRawBytesAt(0)))
-	require.True(t, f32.Test(v32.GetRawBytesAt(2)))
-
-	// share + independent free
-	a := f.SharePointer()
-	a.Free()
-	require.True(t, f.Valid())
-	require.True(t, f.Test(v.GetRawBytesAt(0)))
-}
-
 // constProbeFilter is the minimal surface the const-vector regression needs.
 type constProbeFilter interface {
 	TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8
 	Free()
 }
 
-// runConstVectorFilterTest covers #25621 for a cgo integer membership filter: constant vectors
+// runConstVectorFilterTest covers #25621 for an integer membership filter: constant vectors
 // carry a single physical value but a logical Length() of the row count, so TestVector must test
 // that one value and broadcast the result to all rows (const-null -> all zero, no panic), and
 // Build from a constant must contain the value. newFromVec builds the concrete filter from v.
@@ -129,12 +85,4 @@ func runConstVectorFilterTest(t *testing.T, newFromVec func(*testing.T, *vector.
 	require.NoError(t, err)
 	defer probe77.Free(mp)
 	require.Equal(t, []uint8{0, 0}, fEmpty.TestVector(probe77, nil), "zero-length const must build an empty filter")
-}
-
-func TestCRoaringConstVector(t *testing.T) {
-	runConstVectorFilterTest(t, func(t *testing.T, v *vector.Vector) constProbeFilter {
-		f, err := NewCRoaringFilter(must(BuildCRoaringBytes(v)))
-		require.NoError(t, err)
-		return f
-	})
 }

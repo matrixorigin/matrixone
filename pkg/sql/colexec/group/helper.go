@@ -1291,9 +1291,7 @@ reloadLoop:
 		hashBytesBefore := ctr.hr.Hash.Size()
 		hashKeyVecs := ctr.hashKeyVectors(gbBatch.Vecs)
 		var preview groupInsertPreview
-		err := ctr.hr.TxnItr.PreviewInsert(
-			0, rowCount, hashKeyVecs,
-			ctr.hr.Hash.GroupCount(), &ctr.hr.insertPlan)
+		err := ctr.previewGroups(0, rowCount, hashKeyVecs, nil)
 		if err == nil {
 			preview.values = ctr.hr.insertPlan.Values()
 			preview.inserted = ctr.hr.insertPlan.Inserted()
@@ -1751,11 +1749,11 @@ func (ctr *container) makeAggListWithAllocationMode(
 		if singleGroup {
 			aggList[i], err = aggexec.MakeSingleGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
-				agExpr.GetExtraInformation(), typs...)
+				agExpr.GetExtraConfig(), typs...)
 		} else {
 			aggList[i], err = aggexec.MakeGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
-				agExpr.GetExtraInformation(), typs...)
+				agExpr.GetExtraConfig(), typs...)
 		}
 		if err != nil {
 			freeAggListPartial(aggList, i)

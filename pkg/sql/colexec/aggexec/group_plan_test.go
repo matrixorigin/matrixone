@@ -128,9 +128,9 @@ func TestPlanGroupAggregates(t *testing.T) {
 			agg(AggIdOfMin, 0), agg(AggIdOfAvg, 0), agg(AggIdOfCountStar, 1), agg(AggIdOfAvg, 1), agg(AggIdOfSum, 1), agg(AggIdOfMax, 3), agg(AggIdOfAvg, 3),
 		}, "min(0) sum(0) count(0) starcount(1) sum(1) nulls(1) max(3) sum(3) nulls(3)"},
 		{"avg of a double beside its sum", []AggFuncExecExpression{agg(AggIdOfAvg, 3), agg(AggIdOfSum, 3)}, "sum(3) count(3)"},
-		// SUM over INT runs on a count-free executor, though in Decimal128
-		// where AVG keeps an int64. SUM over DECIMAL(18,2) is a Decimal256
-		// on the executor AVG has, which keeps a count of its own.
+		// SUM over INT runs on a count-free executor. SUM over DECIMAL(18,2)
+		// runs on the executor AVG has, which fills the sum and the count
+		// together faster than SUM and COUNT apart.
 		{"avg alone of an int and a wide decimal", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfAvg, 4)}, "sum(2) count(2) avg(4)"},
 		{"avg beside the wider sum", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfSum, 2), agg(AggIdOfSum, 4), agg(AggIdOfAvg, 4)}, "sum(2) count(2) sum(4) count(4)"},
 		{"no avg", []AggFuncExecExpression{agg(AggIdOfSum, 0), agg(AggIdOfCountColumn, 0), agg(AggIdOfSum, 0)}, "sum(0) count(0) sum(0)"},
@@ -265,8 +265,8 @@ func TestPlanGroupAggregatesArgumentsThatAreNotRepeatable(t *testing.T) {
 			"sum(9) nulls(9) sum(3) nulls(3) starcount(9)", []int{0, 1, 2, 2, 1}},
 		// Two counts share a count of rows, which uses the evaluation of the
 		// first; each counts the NULL rows of its own evaluation.
-		// SUM over DECIMAL(18,2) keeps a count, so its AVG is derived only
-		// to share the query's SUM, which it cannot share here.
+		// SUM over DECIMAL(18,2) runs on the executor AVG has, so its AVG is
+		// derived only to share the query's SUM, which it cannot share here.
 		{"avg beside the sum of a wide decimal", []AggFuncExecExpression{agg(AggIdOfSum, 8), agg(AggIdOfAvg, 8)},
 			"sum(8) avg(8)", nil},
 		{"avg of a wide decimal in a derived list", []AggFuncExecExpression{agg(AggIdOfSum, 8), agg(AggIdOfAvg, 8), agg(AggIdOfAvg, 3)},
@@ -324,7 +324,7 @@ func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
 			run := PlanGroupAggregates(aggs, groupPlanRepeatable)
 			sum := []types.Type{arg.typ}
 			countFree := groupSum128(AggIdOfSum, false, sum) || groupSum64(AggIdOfSum, false, sum)
-			require.Equal(t, AvgFromSumSupported(arg.typ) && countFree, run.Derived())
+			require.Equal(t, countFree, run.Derived())
 			if !run.Derived() {
 				return
 			}
@@ -372,6 +372,50 @@ func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
 	}
 	// Every integer and float, and DECIMAL64 of up to 16 digits.
 	require.Greater(t, derived, 10)
+}
+
+// TestPlanGroupAggregatesWideDecimalAvg: AVG over a DECIMAL256 wider than
+// avgFromSumMaxDecimal256Width keeps its own executor even beside its SUM,
+// since SUM over the same values can fail its result check where their
+// average fits: two values of 9e64 sum to 66 digits, beyond SUM's
+// DECIMAL(65).
+func TestPlanGroupAggregatesWideDecimalAvg(t *testing.T) {
+	for width, derived := range map[int32]bool{avgFromSumMaxDecimal256Width: true, avgFromSumMaxDecimal256Width + 1: false, 65: false} {
+		typ := types.New(types.T_decimal256, width, 0)
+		aggs := []AggFuncExecExpression{
+			MakeAggFunctionExpression(AggIdOfSum, false, groupPlanColumn(0, typ), nil),
+			MakeAggFunctionExpression(AggIdOfAvg, false, groupPlanColumn(0, typ), nil),
+		}
+		require.Equal(t, derived, PlanGroupAggregates(aggs, groupPlanRepeatable).Derived(), "width %d", width)
+	}
+
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typ := types.New(types.T_decimal256, 65, 0)
+	value, err := types.ParseDecimal256("9"+strings.Repeat("0", 64), 65, 0)
+	require.NoError(t, err)
+	input := vector.NewVec(typ, mp)
+	defer input.Free(mp)
+	for range 2 {
+		require.NoError(t, vector.AppendFixed(input, value, false, mp))
+	}
+	flush := func(id int64) ([]*vector.Vector, error) {
+		exec, err := MakeGroupAgg(mp, id, false, nil, nil, typ)
+		require.NoError(t, err)
+		defer exec.Free()
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.BatchFill(0, []uint64{1, 1}, []*vector.Vector{input}))
+		return exec.Flush()
+	}
+	_, err = flush(AggIdOfSum)
+	require.ErrorContains(t, err, "beyond the range")
+	avg, err := flush(AggIdOfAvg)
+	require.NoError(t, err)
+	got := vector.MustFixedColNoTypeCheck[types.Decimal256](avg[0])[0]
+	require.Equal(t, "9"+strings.Repeat("0", 64), strings.Split(got.Format(avg[0].GetType().Scale), ".")[0])
+	for _, v := range avg {
+		v.Free(mp)
+	}
 }
 
 // TestRunPartialsOfSharedCounts: a merge adds to each aggregate of the query
@@ -426,7 +470,7 @@ func TestRunPartialsOfSharedCounts(t *testing.T) {
 				require.NoError(t, exec.GroupGrow(1))
 				require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{inputs[expr.argExpressions[0].GetCol().ColPos]}))
 				if values[i] != nil {
-					require.NoError(t, exec.SetExtraInformation(values[i], 0))
+					require.NoError(t, exec.SeedStatistics(values[i]))
 				}
 				results[i], err = exec.Flush()
 				require.NoError(t, err)

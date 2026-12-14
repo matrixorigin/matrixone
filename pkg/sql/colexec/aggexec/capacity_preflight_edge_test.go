@@ -623,7 +623,7 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			registry, account, allocation := newTestAggregateAllocation(t)
-			var extra any
+			var extra []byte
 			if tc.id == AggIdOfPercentileCont || tc.id == AggIdOfPercentileDisc ||
 				tc.id == AggIdOfApproxPercentile {
 				extra = []byte("0.5")
@@ -658,9 +658,7 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 				require.Error(t, invalidTargetFill)
 			}
 			if tc.name == "bit-fixed" || tc.name == "count-column" ||
-				tc.name == "min-fixed" ||
-				tc.name == "bitmap-construct" || tc.name == "bitmap-or" ||
-				tc.name == "approx-percentile" {
+				tc.name == "min-fixed" {
 				require.NoError(t, invalidTargetMerge)
 			} else {
 				require.Error(t, invalidTargetMerge)
@@ -691,7 +689,7 @@ func TestConcreteAggregatePreflightWinnerAndMergePaths(t *testing.T) {
 		name     string
 		id       int64
 		distinct bool
-		extra    any
+		extra    []byte
 		params   []types.Type
 		build    func(*testing.T, *mpool.MPool) []*vector.Vector
 	}{
@@ -993,10 +991,7 @@ func TestAccountedOrderedGroupConcatPreflightAndResult(t *testing.T) {
 			}
 			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
 			require.NoError(t, exec.SetAllocationAccount(allocation))
-			require.NoError(t, exec.SetExtraInformation(
-				testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc | groupConcatOrderNullsLast}, "|"),
-				0,
-			))
+			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc | groupConcatOrderNullsLast}, "|")))
 			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
 			require.NoError(t, exec.GroupGrow(2))
 

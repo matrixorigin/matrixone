@@ -15,55 +15,29 @@
 package vectorindex
 
 import (
-	"context"
 	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
-// BuildMembership builds the exact primary-key filter of a membership runtime filter
-// payload (a serialized key vector) for an index search of algo over sourceTableDef.
-// The search tests it in C or C++, so it is built in C memory (docfilter.NewForC:
-// cbitmap, CRoaring or sorted64) and charged to the CN memory admission. empty
-// reports an exact empty key set, an empty payload included; then filter is nil. The
-// caller frees filter.
-func BuildMembership(ctx context.Context, service, algo string, sourceTableDef *plan.TableDef, keys *keycodec.KeyPayload) (
-	filter docfilter.MembershipFilter, count uint64, empty bool, err error) {
-	if keys.Rows() == 0 {
-		return nil, 0, true, nil
+// ShareMembership takes a reference to the membership filter of a runtime filter
+// producer, with count distinct keys, for an index search of algo. The search tests
+// it in C or C++, so it must be an exact set in C memory (cbitmap, sorted64
+// or paged bitmap). empty reports an exact empty key set; then filter is nil. The caller
+// frees filter.
+func ShareMembership(algo string, f docfilter.MembershipFilter, count uint64) (
+	filter docfilter.MembershipFilter, empty bool, err error) {
+	if f == nil || count == 0 {
+		return nil, true, nil
 	}
-	pk := sourceTableDef.GetPkey()
-	if pk == nil {
-		return nil, 0, false, moerr.NewInvalidInputNoCtxf("%s membership search source has no primary key", algo)
+	if _, err = docfilter.CExactMembershipOf(f); err != nil {
+		return nil, false, moerr.NewInvalidInputNoCtxf("%s membership filter is not an exact integer key set", algo)
 	}
-	pos, ok := sourceTableDef.Name2ColIndex[pk.PkeyColName]
-	if !ok || pos < 0 || int(pos) >= len(sourceTableDef.Cols) ||
-		!types.MembershipKeyTypeCompatible(keys.Type().Oid, types.T(sourceTableDef.Cols[pos].Typ.Id)) ||
-		!docfilter.SupportsBitset(keys.Type()) {
-		return nil, 0, false, moerr.NewInvalidInputNoCtxf("%s membership key type does not match the source primary key", algo)
+	if filter = docfilter.TryShare(f); filter == nil {
+		return nil, false, moerr.NewInvalidStateNoCtxf("%s membership filter was released", algo)
 	}
-	if err = keys.Visit(ctx, func(v *vector.Vector) error {
-		if v.HasNull() {
-			return moerr.NewInvalidInputNoCtx("membership key payload contains NULL")
-		}
-		return nil
-	}); err != nil {
-		return nil, 0, false, err
-	}
-	filter, err = docfilter.NewForCKeys(ctx, keys, docfilter.AdmissionForService(service))
-	if err != nil {
-		return nil, 0, false, err
-	}
-	if !filter.Exact() {
-		filter.Free()
-		return nil, 0, false, moerr.NewInvalidStateNoCtxf("%s membership filter is not exact", algo)
-	}
-	return filter, keys.Rows(), false, nil
+	return filter, false, nil
 }
 
 // FilterMaskAdmissionBytes is the smallest filter-mask estimate AdmitFilterMask

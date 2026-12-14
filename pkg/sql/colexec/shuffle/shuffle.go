@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -575,6 +576,18 @@ func (shuffle *Shuffle) shuffleCompleteKey(bat *batch.Batch, proc *process.Proce
 		}
 		shuffle.ctr.keyVectors[i] = bat.Vecs[col]
 	}
+	hashes, err := shuffle.hashScratch(bat.RowCount(), proc)
+	if err != nil {
+		return nil, err
+	}
+	keycodec.ComputeXXHash(shuffle.ctr.keyVectors, hashes, 0)
+	if shuffle.OwnedOutput {
+		return nil, shuffle.enqueueOwnedKey(bat, hashes, proc)
+	}
+	return shuffle.routeHashes(bat, hashes, proc)
+}
+
+func (shuffle *Shuffle) hashScratch(rows int, proc *process.Process) ([]uint64, error) {
 	hashMP := proc.Mp()
 	if shuffle.OwnedOutput {
 		var err error
@@ -590,54 +603,79 @@ func (shuffle *Shuffle) shuffleCompleteKey(bat *batch.Batch, proc *process.Proce
 		shuffle.ctr.keyHashes = vector.NewVec(types.T_uint64.ToType(), hashMP)
 		shuffle.ctr.keyHashesMP = hashMP
 	}
-	if err := shuffle.ctr.keyHashes.PreExtend(bat.RowCount(), hashMP); err != nil {
+	shuffle.ctr.keyHashes.SetLength(0)
+	if err := shuffle.ctr.keyHashes.PreExtend(rows, hashMP); err != nil {
 		return nil, err
 	}
-	shuffle.ctr.keyHashes.SetLength(bat.RowCount())
-	hashes := vector.MustFixedColNoTypeCheck[uint64](shuffle.ctr.keyHashes)
-	keycodec.ComputeXXHash(shuffle.ctr.keyVectors, hashes, 0)
-	if shuffle.OwnedOutput {
-		return nil, shuffle.enqueueOwnedKey(bat, hashes, proc)
+	shuffle.ctr.keyHashes.SetLength(rows)
+	return vector.MustFixedColNoTypeCheck[uint64](shuffle.ctr.keyHashes), nil
+}
+
+// Limit the extra 8 bytes to 10% of the variable payload.
+const minGroupKeyBytes = 80
+
+// GroupHashes reports the hash domain even when this batch has no hashes.
+// The first producer to route data fixes the domain for the entire exchange.
+// A receiver can see a different first batch, including an uncarried one.
+func (shuffle *Shuffle) GroupHashes(bat *batch.Batch) ([]uint64, bool) {
+	if shuffle.GroupInputCols == 0 || shuffle.ctr.shufflePool.groupHashMode.Load() != groupHashPortable {
+		return nil, false
 	}
+	if len(bat.Vecs) != shuffle.GroupInputCols+1 {
+		return nil, true
+	}
+	return vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[shuffle.GroupInputCols]), true
+}
+
+// Use a private view so the child retains its original schema. Pending writes
+// and direct handoff both finish before the producer reads its next batch.
+func (shuffle *Shuffle) shuffleGroupKey(bat *batch.Batch, key *vector.Vector, proc *process.Process) (*batch.Batch, error) {
+	hashes, err := shuffle.hashScratch(bat.RowCount(), proc)
+	if err != nil {
+		return nil, err
+	}
+	values, area := vector.MustVarlenaRawData(key)
+	payload := 0
+	hasNull := key.HasNull()
+	for i := range hashes {
+		hashes[i] = 0
+		if !hasNull || !key.IsNull(uint64(i)) {
+			value := values[i].GetByteSlice(area)
+			payload += len(value)
+			hashes[i] = hashtable.StableBytesHash(value)
+		}
+	}
+	// A sliced vector can retain a much larger backing area.
+	if !shuffle.ctr.shufflePool.useGroupHash(payload >= minGroupKeyBytes*bat.RowCount()) {
+		return shuffle.routeHashes(bat, hashes, proc)
+	}
+	if shuffle.ctr.groupInput == nil {
+		shuffle.ctr.groupInput = batch.NewWithSize(len(bat.Vecs) + 1)
+	}
+	view := shuffle.ctr.groupInput
+	copy(view.Vecs, bat.Vecs)
+	view.Vecs[len(bat.Vecs)] = shuffle.ctr.keyHashes
+	view.SetRowCount(bat.RowCount())
+	return shuffle.routeHashes(view, hashes, proc)
+}
+
+func (shuffle *Shuffle) routeHashes(bat *batch.Batch, hashes []uint64, proc *process.Process) (*batch.Batch, error) {
 	partition := bucketSelections{sels: shuffle.clearSels()}
-	{
-		routingRows := len(hashes)
-		if routingRows > 0 {
-			var routedBucket uint64
-			{
-				row := 0
-				hash := hashes[row]
-
-				idx := hash % uint64(shuffle.BucketNum)
-				routedBucket = idx
-
+	if len(hashes) > 0 {
+		buckets := uint64(shuffle.BucketNum)
+		partition.first = hashes[0] % buckets
+		for row := 1; row < len(hashes); row++ {
+			bucket := hashes[row] % buckets
+			if bucket == partition.first {
+				continue
 			}
-			firstBucket := routedBucket
-			partition.first = firstBucket
-			row := 1
-			for ; row < routingRows; row++ {
-				hash := hashes[row]
-
-				idx := hash % uint64(shuffle.BucketNum)
-				routedBucket = idx
-
-				if routedBucket != firstBucket {
-					break
-				}
+			partition.startMixed(row)
+			partition.sels[bucket] = append(partition.sels[bucket], int64(row))
+			for row++; row < len(hashes); row++ {
+				bucket = hashes[row] % buckets
+				partition.sels[bucket] = append(partition.sels[bucket], int64(row))
 			}
-			if row < routingRows {
-				partition.startMixed(row)
-				sels := partition.sels
-				sels[routedBucket] = append(sels[routedBucket], int64(row))
-				for row++; row < routingRows; row++ {
-					hash := hashes[row]
-
-					idx := hash % uint64(shuffle.BucketNum)
-					routedBucket = idx
-
-					sels[routedBucket] = append(sels[routedBucket], int64(row))
-				}
-			}
+			break
 		}
 	}
 	if !partition.mixed && bat.RowCount() > 0 {
@@ -1152,7 +1190,20 @@ func partitionIntegerHash[T shuffleInteger](values []T, buckets uint64, partitio
 }
 
 func hashShuffle(ap *Shuffle, bat *batch.Batch, proc *process.Process) (*batch.Batch, error) {
+	if ap.GroupInputCols > 0 && len(bat.Vecs) != ap.GroupInputCols {
+		return nil, moerr.NewInternalError(proc.Ctx, "unexpected local group shuffle input width")
+	}
 	groupByVec := bat.Vecs[ap.ShuffleColIdx]
+	if ap.GroupInputCols > 0 && ap.ctr.stableStringHash && !ap.DrainAllBuckets &&
+		ap.ctr.shufflePool.groupHashMode.Load() != groupHashOrdinary {
+		if !groupByVec.IsConst() && !groupByVec.IsDict() && bat.ExtraBuf() == nil &&
+			bat.Recursive == 0 && !bat.HasSelection() && groupByVec.GetType().Oid == types.T_varchar &&
+			!types.IsUnicodeCollation(groupByVec.GetType().Charset) &&
+			len(groupByVec.GetArea()) >= minGroupKeyBytes*bat.RowCount() {
+			return ap.shuffleGroupKey(bat, groupByVec, proc)
+		}
+		ap.ctr.shufflePool.useGroupHash(false)
+	}
 	if groupByVec.IsConstNull() {
 		return ap.routeSingleBucket(bat, 0, proc)
 	}

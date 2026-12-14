@@ -149,10 +149,6 @@ func (exec *jsonArrayAggExec) BatchMerge(next AggFuncExec, offset int, groups []
 	return exec.batchMergeArgs(&other.aggExec, offset, groups, false)
 }
 
-func (exec *jsonArrayAggExec) SetExtraInformation(_ any, _ int) error {
-	return nil
-}
-
 func (exec *jsonArrayAggExec) Flush() (_ []*vector.Vector, retErr error) {
 	if exec.allocation != nil {
 		return exec.flushAccounted()
@@ -350,10 +346,6 @@ func (exec *jsonObjectAggExec) BatchMerge(next AggFuncExec, offset int, groups [
 		}
 	}
 	return exec.batchMergeArgs(&other.aggExec, offset, groups, false)
-}
-
-func (exec *jsonObjectAggExec) SetExtraInformation(_ any, _ int) error {
-	return nil
 }
 
 func (exec *jsonObjectAggExec) Flush() (_ []*vector.Vector, retErr error) {

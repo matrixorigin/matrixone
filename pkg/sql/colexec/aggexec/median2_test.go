@@ -150,7 +150,7 @@ func TestMedianExecAcrossSupportedTypes(t *testing.T) {
 
 			vec := medianTestVector(t, mp, tc.typ, tc.values)
 			require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
-			require.NoError(t, exec.SetExtraInformation(nil, 0))
+			require.NoError(t, exec.Configure(nil))
 			require.GreaterOrEqual(t, exec.Size(), int64(0))
 
 			ret, err := exec.Flush()

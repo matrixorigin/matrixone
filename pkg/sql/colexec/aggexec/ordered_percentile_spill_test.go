@@ -44,7 +44,7 @@ func newAccountedPercentileSpillTest[T numeric | types.Decimal64 | types.Decimal
 		func() (*os.File, error) { return os.CreateTemp(t.TempDir(), "percentile-*") }, nil)
 	registry, account, allocation := newTestAggregateAllocation(t)
 	require.NoError(t, exec.SetAllocationAccount(allocation))
-	require.NoError(t, exec.SetExtraInformation(EncodeOrderedPercentileConfig([]byte("0.5"), false), 0))
+	require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
 	require.NoError(t, exec.GroupGrow(groups))
 	t.Cleanup(func() {
 		file := exec.spillData
@@ -305,7 +305,7 @@ func TestOrderedPercentileAccountedDecimalSpillMatchesResident(t *testing.T) {
 						if !spill {
 							exec.spillLimit = 0
 						}
-						require.NoError(t, exec.SetExtraInformation(EncodeOrderedPercentileConfig([]byte(percentile), descending), 0))
+						require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte(percentile), descending)))
 						require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
 						require.Equal(t, spill, exec.hasSpillRuns())
 						result, err := exec.Flush()

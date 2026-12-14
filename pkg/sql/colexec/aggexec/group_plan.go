@@ -70,10 +70,8 @@ type groupOutput struct {
 // an argument give the same values and diagnostics; both kinds of operator
 // of a query must pass the same function, so that they run the same list.
 //
-// An AVG is finished from a SUM where AvgFromSum can do that, and where the
-// SUM and the COUNT together cost no more per row than the AVG executor did:
-// the query has the SUM anyway, or the SUM runs on an executor with no count
-// and no per-row table of its own (groupSum128, groupSum64).
+// An AVG keeps SUM's state and a count, so it is finished from a SUM and a
+// COUNT, shared with a SUM or COUNT the query has over the same argument.
 // Counts are shared where there are two or more of them (shareCounts).
 // A list with a DISTINCT aggregate runs as it is.
 //
@@ -250,16 +248,26 @@ func repeatableArguments(args []*plan.Expr, repeatable func(*plan.Expr) bool) bo
 	return true
 }
 
-// avgFromSumOf reports whether aggs[i] is an AVG that is finished from a SUM.
-// shared says whether its argument is repeatable, so that a SUM of the query
-// over it is the SUM the AVG would run.
+// avgFromSumOf reports whether aggs[i] is an AVG that is finished from a
+// SUM and a COUNT, which give what the AVG executor gives since AVG keeps
+// SUM's state and a count. It is when that is faster (BenchmarkAvgQuery):
+//   - SUM over the argument has a count-free executor (groupSum64,
+//     groupSum128), which fills faster than the AVG executor;
+//   - or the list has that SUM already, and shared, whether the argument is
+//     repeatable, says the AVG can read it. The SUM is then filled once.
+//
+// Otherwise the AVG executor, which fills the sum and the count together,
+// is faster than SUM and COUNT apart. Never for a DECIMAL256 argument wider
+// than avgFromSumMaxDecimal256Width: SUM checks its result against
+// min(width+22, 65) digits, which a sum of such values can exceed although
+// their average fits.
 func avgFromSumOf(aggs []AggFuncExecExpression, i int, shared bool) bool {
 	agg := &aggs[i]
 	if agg.aggID != AggIdOfAvg || agg.isDistinct || agg.extraConfig != nil || len(agg.argExpressions) != 1 {
 		return false
 	}
 	arg := types.MustTypeFromPlan(agg.argExpressions[0].Typ)
-	if !AvgFromSumSupported(arg) {
+	if arg.Oid == types.T_decimal256 && arg.Width > avgFromSumMaxDecimal256Width {
 		return false
 	}
 	if sum := []types.Type{arg}; groupSum128(AggIdOfSum, false, sum) || groupSum64(AggIdOfSum, false, sum) {
@@ -273,6 +281,11 @@ func avgFromSumOf(aggs []AggFuncExecExpression, i int, shared bool) bool {
 	}
 	return false
 }
+
+// avgFromSumMaxDecimal256Width is the widest DECIMAL256 argument whose SUM
+// cannot fail SUM's result check where AVG succeeds: 2^63 rows of
+// width-digit values need at most width+19 digits.
+const avgFromSumMaxDecimal256Width = 65 - 19
 
 // sameArguments reports whether two argument lists are the same expressions.
 func sameArguments(a, b []*plan.Expr) bool {

@@ -27,14 +27,20 @@ func TestOrderedSetPercentileCheck(t *testing.T) {
 
 	for _, inputs := range [][]types.Type{
 		nil,
-		{types.T_int64.ToType()},
 		{types.T_int64.ToType(), types.T_float64.ToType(), types.T_int64.ToType()},
+		{types.T_varchar.ToType()},
 	} {
 		result := check(nil, inputs)
 		require.Equal(t, failedAggParametersWrong, result.status, "inputs=%v", inputs)
 	}
 
-	result := check(nil, []types.Type{types.T_any.ToType(), types.T_float64.ToType()})
+	// The value alone is the call once the binder took the percentile into
+	// the configuration; it resolves to the same overload.
+	result := check(nil, []types.Type{types.T_int64.ToType()})
+	require.Equal(t, succeedMatched, result.status)
+	require.Equal(t, 0, result.idx)
+
+	result = check(nil, []types.Type{types.T_any.ToType(), types.T_float64.ToType()})
 	require.Equal(t, succeedWithCast, result.status)
 	require.Equal(t, 0, result.idx)
 	require.Equal(t, []types.Type{types.T_float64.ToType(), types.T_float64.ToType()}, result.finalType)

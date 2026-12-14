@@ -51,11 +51,36 @@ func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
 	}
 }
 
-// A graph's declaration is a catalog row. Dropping or recreating it, or
-// changing a base table so that it no longer fits, need not change the
-// version of any table the plan reads, so every reuse layer binds again.
 func planDependsOnPropertyGraph(q *plan.Query) bool {
 	return len(q.GetGraphAccesses()) > 0
+}
+
+// Only ordinary, directly bound graph SELECTs go through checkModify before
+// every use. The binder records the graph and all declared tables, including
+// those without a surviving scan. Require concrete identities for each access
+// and leave prepared plans and view authorization paths on their rebind path.
+func reusableGraphSelect(q *plan.Query) bool {
+	if q.StmtType != plan.Query_SELECT || q.HasTableRewrite {
+		return false
+	}
+	type relation struct{ db, name string }
+	deps := make(map[relation]struct{}, len(q.CatalogDependencies))
+	for _, ref := range q.CatalogDependencies {
+		if ref == nil || ref.Db == 0 || ref.Obj == 0 || ref.SchemaName == "" || ref.ObjName == "" || ref.Snapshot != nil ||
+			ref.PubInfo != nil || ref.SubscriptionName != "" || ref.NotLockMeta {
+			return false
+		}
+		deps[relation{ref.SchemaName, ref.ObjName}] = struct{}{}
+	}
+	for _, access := range q.GraphAccesses {
+		if access == nil || access.DatabaseName == "" || access.RelationName == "" || len(access.ViewPath) != 0 {
+			return false
+		}
+		if _, found := deps[relation{access.DatabaseName, access.RelationName}]; !found {
+			return false
+		}
+	}
+	return true
 }
 
 // planReuse is the cache owner's policy for its three distinct reuse layers.
@@ -74,7 +99,9 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 			if query == nil || query.Query == nil {
 				return planReuseDecision{}
 			}
-			return planReuseDecision{valid: true, reusable: !query.Query.ExecutionDependentAccess && !planDependsOnPropertyGraph(query.Query)}
+			q := query.Query
+			return planReuseDecision{valid: true, reusable: !q.ExecutionDependentAccess &&
+				(!planDependsOnPropertyGraph(q) || reusableGraphSelect(q))}
 		}
 		return allow
 	case preparedLogicalPlan:

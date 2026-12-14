@@ -628,6 +628,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	if op.OpType() == vm.Dependent {
 		return -1, nil, moerr.NewNotSupportedNoCtx("dependent programs require the coordinator execution owner")
 	}
+	if op.OpType() == vm.MembershipCollect {
+		return -1, nil, moerr.NewNotSupportedNoCtx("membership collectors run with their local hash build")
+	}
 	opBase := op.GetOperatorBase()
 	in := &pipeline.Instruction{
 		Op:      int32(op.OpType()),
@@ -1046,6 +1049,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			DedupColTypes:             t.DedupColTypes,
 			DedupKeyExprs:             t.DedupKeyExprs,
 			AuxiliaryRowIdColIdx:      t.AuxiliaryRowIdColIdx,
+			MembershipProbe:           t.MembershipProbe,
 			DelColIdx:                 t.DelColIdx,
 			DedupDeleteMarkerColIdx:   t.DedupDeleteMarkerColIdx,
 			DedupDeleteKeepColIdxList: t.DedupDeleteKeepColIdxList,
@@ -1703,6 +1707,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := hashbuild.NewArgument()
 		t := opr.GetHashBuild()
 		arg.NeedHashMap = t.NeedHashMap
+		arg.MembershipProbe = t.MembershipProbe
 		arg.HashOnPK = t.HashOnPk
 		arg.NeedBatches = t.NeedBatches
 		arg.NeedAllocateSels = t.NeedAllocateSels
@@ -1972,7 +1977,7 @@ func collectAggregateDescriptorFeatures(p *pipeline.Pipeline, features *plan.Rem
 			if wire == nil {
 				continue
 			}
-			agg := aggexec.MakeAggFunctionExpression(wire.Op, wire.Dist, wire.Expr, wire.Config, wire.ConfigType)
+			agg := aggexec.MakeAggFunctionExpression(wire.Op, wire.Dist, wire.Expr, wire.Config)
 			features.JSONOpaqueTextContracts = features.JSONOpaqueTextContracts || isJSONOpaqueGroupConcatAggregate(agg)
 			if isDecimalStatisticalAggregate(agg) {
 				features.DecimalStatisticalResultContracts = true
@@ -2117,11 +2122,10 @@ func convertToPipelineAggregates(ags []aggexec.AggFuncExecExpression) []*pipelin
 	result := make([]*pipeline.Aggregate, len(ags))
 	for i, a := range ags {
 		result[i] = &pipeline.Aggregate{
-			Op:         a.GetAggID(),
-			Dist:       a.IsDistinct(),
-			Expr:       a.GetArgExpressions(),
-			Config:     a.GetExtraConfig(),
-			ConfigType: a.GetConfigType(),
+			Op:     a.GetAggID(),
+			Dist:   a.IsDistinct(),
+			Expr:   a.GetArgExpressions(),
+			Config: a.GetExtraConfig(),
 		}
 		if isDecimalStatisticalAggregate(a) {
 			typ := types.T_float64.ToType().PlanType()
@@ -2135,7 +2139,7 @@ func convertToPipelineAggregates(ags []aggexec.AggFuncExecExpression) []*pipelin
 func convertToAggregates(ags []*pipeline.Aggregate) []aggexec.AggFuncExecExpression {
 	result := make([]aggexec.AggFuncExecExpression, len(ags))
 	for i, a := range ags {
-		result[i] = aggexec.MakeAggFunctionExpression(a.Op, a.Dist, a.Expr, a.Config, a.ConfigType)
+		result[i] = aggexec.MakeAggFunctionExpression(a.Op, a.Dist, a.Expr, a.Config)
 	}
 	return result
 }

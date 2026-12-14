@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -176,8 +177,7 @@ func orderedGroupConcatAgg(distinct bool) aggexec.AggFuncExecExpression {
 		aggexec.AggIdOfGroupConcat,
 		distinct,
 		[]*plan.Expr{colExpr(1, types.T_varchar), colExpr(2, types.T_int64)},
-		config,
-		plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+		aggexec.EncodeGroupConcatOrderedConfig(config, math.MaxUint64),
 	)
 }
 
@@ -4412,4 +4412,75 @@ func TestGroupDecimalAggregateArgumentFusion(t *testing.T) {
 	require.Equal(t, "556.200000", vector.GetFixedAtNoTypeCheck[types.Decimal256](results[0].Vecs[2], 0).Format(6))
 	require.Equal(t, "600.35", vector.GetFixedAtNoTypeCheck[types.Decimal128](results[0].Vecs[3], 0).Format(2))
 	require.Equal(t, "599.65", vector.GetFixedAtNoTypeCheck[types.Decimal128](results[0].Vecs[4], 0).Format(2))
+}
+
+func TestGroupShuffleHashReload(t *testing.T) {
+	t.Run("wide first", func(t *testing.T) { checkGroupShuffleHashReload(t, 65, 3, 130) })
+	t.Run("narrow first", func(t *testing.T) { checkGroupShuffleHashReload(t, 3, 65, 0) })
+}
+
+func checkGroupShuffleHashReload(t *testing.T, first, second, reused int) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStringShuffleHashAlgorithm(process.StringShuffleHashComplete)
+	makeInput := func(n int) *batch.Batch {
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		for i := range n {
+			key := fmt.Sprintf("%096d", i)
+			if i < 2 {
+				key = ""
+			}
+			require.NoError(t, vector.AppendBytes(b.Vecs[0], []byte(key), i == 0, proc.Mp()))
+		}
+		b.SetRowCount(n)
+		return b
+	}
+	// Both orders have the same multiset. Only the wide-first order should
+	// pay for hash transport, including after spilling the first 65 groups.
+	input := []*batch.Batch{makeInput(first), makeInput(second), makeInput(65)}
+	inputBytes := input[0].Size() + input[1].Size() + input[2].Size()
+	child := colexec.NewMockOperator().WithBatchs(input)
+	s := shuffle.NewArgument()
+	s.BucketNum = 1
+	s.ShuffleType = int32(plan.ShuffleType_Hash)
+	s.GroupInputCols = 1
+	s.SetShufflePool(shuffle.NewShufflePool(1, 1, false))
+	s.AppendChild(child)
+	g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_varchar)}, []aggexec.AggFuncExecExpression{countStarAgg()})
+	g.SpillMem = 64
+	g.AppendChild(s)
+	require.NoError(t, vm.Prepare(g, proc))
+	got := make(map[string]int64)
+	for {
+		r, err := vm.Exec(g, proc)
+		require.NoError(t, err)
+		if r.Batch == nil || r.Status == vm.ExecStop {
+			break
+		}
+		for i, n := range vector.MustFixedColNoTypeCheck[int64](r.Batch.Vecs[1]) {
+			k := string(r.Batch.Vecs[0].GetBytesAt(i))
+			if r.Batch.Vecs[0].IsNull(uint64(i)) {
+				k = "NULL"
+			}
+			require.NotContains(t, got, k)
+			got[k] = n
+		}
+	}
+	require.Len(t, got, 65)
+	require.Equal(t, int64(3), got["NULL"])
+	require.Equal(t, int64(3), got[""])
+	require.Equal(t, int64(3), got[fmt.Sprintf("%096d", 2)])
+	for i := 3; i < 65; i++ {
+		require.Equal(t, int64(2), got[fmt.Sprintf("%096d", i)])
+	}
+	stats := g.OpAnalyzer.GetOpStats().ExtraStats
+	require.EqualValues(t, reused, stats["GroupReusedHashRows"])
+	require.EqualValues(t, inputBytes+8*reused, s.OpAnalyzer.GetOpStats().OutputSize)
+	require.Positive(t, stats["GroupSpillReloadRecords"])
+	s.Reset(proc, false, nil)
+	g.Free(proc, false, nil)
+	s.Free(proc, false, nil)
+	child.Free(proc, false, nil)
+	require.Zero(t, proc.Mp().CurrNB())
 }
