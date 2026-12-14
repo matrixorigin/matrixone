@@ -1367,6 +1367,9 @@ SQL parser error: table "departments" does not exist
 show create table departments;
 no such table test14_new_new.departments
 drop account acc05;
+drop account acc03;
+drop account acc02;
+drop account acc01;
 show databases;
 ➤ Database[12,-1,0]  𝄀
 clone  𝄀

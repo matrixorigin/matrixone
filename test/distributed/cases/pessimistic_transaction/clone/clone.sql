@@ -724,4 +724,7 @@ select * from departments;
 show create table departments;
 -- @session
 drop account acc05;
+drop account acc03;
+drop account acc02;
+drop account acc01;
 show databases;
