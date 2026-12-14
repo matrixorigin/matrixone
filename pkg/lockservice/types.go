@@ -356,6 +356,7 @@ type LockOptions struct {
 	originalRows                  [][]byte
 	originalOptions               pb.LockOptions
 	requireOwnerLocalWaitSnapshot bool
+	firstRemoteBind               *service
 }
 
 // Lock stores specific lock information. Since there are a large number of lock objects
