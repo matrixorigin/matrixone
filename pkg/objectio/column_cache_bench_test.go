@@ -55,7 +55,7 @@ func BenchmarkColumnCacheConstruction(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				data, err := construct(ctx, nil, tc.data, allocator)
+				data, err := construct.Decode(ctx, nil, tc.data, allocator)
 				if err != nil {
 					b.Fatal(err)
 				}
