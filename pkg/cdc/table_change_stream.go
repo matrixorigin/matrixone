@@ -478,6 +478,11 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					s.retryable = false
 				}
 			}
+			if s.retryCount > s.maxRetryCount && s.lastErrorType == targetBeginBusyErrorType {
+				// Persist exhaustion as terminal so the table detector cannot
+				// reset this retry budget by creating a replacement reader.
+				s.retryable = false
+			}
 			retryable := s.retryable
 			retryCount := s.retryCount
 			nextRetryDelay := s.nextRetryDelay
@@ -539,6 +544,13 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "failed").Inc()
 				}
 				return
+			}
+
+			// If BEGIN failed before the tracker became active, cleanup had
+			// nothing to roll back. Release that error so replay can send a
+			// new BEGIN while retaining the original error in stream state.
+			if tracker := s.txnManager.GetTracker(); tracker != nil && !tracker.hasBegin && errors.Is(s.sinker.Error(), err) {
+				s.sinker.ClearError()
 			}
 
 			// Apply exponential backoff: wait before next retry
@@ -962,7 +974,7 @@ func (s *TableChangeStream) isAuxiliaryError(err error, errType string) bool {
 
 // determineRetryable determines if an error is retryable based on error type and context
 func (s *TableChangeStream) determineRetryable(err error) bool {
-	if retryable, classified := ClassifyRetryableError(err); classified {
+	if retryable, classified := classifyStreamRetryableError(err); classified {
 		return retryable
 	}
 
@@ -1040,10 +1052,17 @@ func (s *TableChangeStream) determineRetryable(err error) bool {
 	return false
 }
 
+const targetBeginBusyErrorType = "target_begin_busy"
+
 // classifyErrorType classifies error into categories for different retry strategies
 func (s *TableChangeStream) classifyErrorType(err error) string {
 	if err == nil {
 		return ""
+	}
+
+	var beginBusy *targetBeginBusyError
+	if errors.As(err, &beginBusy) {
+		return targetBeginBusyErrorType
 	}
 
 	errMsg := err.Error()
