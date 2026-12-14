@@ -254,6 +254,42 @@ func TestReplaceIntersectingKeys(t *testing.T) {
 	}
 }
 
+func TestReplaceRowCountsSkipHiddenIndexTargets(t *testing.T) {
+	const uniqueIndex = "`__mo_index_unique_412f4fad-77ba-11ed-b347-000c29847904`"
+	for _, tc := range []struct {
+		sql    string
+		counts []int32
+	}{
+		// Hidden index writers publish no affected rows (ISCP vector and
+		// fulltext backfills use both forms), so no REPLACE counter exists.
+		{"replace into `__mo_index_secondary_meta` values ('version','1')", nil},
+		{"replace into `__mo_index_secondary_meta` select n_name, n_comment from nation", nil},
+		{"replace into " + uniqueIndex + " values ('a', 1)", nil},
+		// User targets keep the strict source/insert/delete reconciliation.
+		{"replace into constraint_test.dept values (1,'A','X')", []int32{CountDistinctReplaceDeletes, CountSourceRows}},
+		{"replace into nation select * from nation", []int32{CountSourceRows}},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+			require.NoError(t, err)
+			var counts []int32
+			replaceWriters := 0
+			for _, n := range p.GetQuery().Nodes {
+				if n.UpdateCountCtx != nil {
+					counts = append(counts, n.UpdateCountCtx.Column)
+				}
+				if n.NodeType == planpb.Node_MULTI_UPDATE && n.UpdateCtxList[0].SkipInsertOnNullPk {
+					replaceWriters++
+					require.Equal(t, tc.counts != nil, ReplaceReportsRowCounts(n.UpdateCtxList[0].TableDef))
+				}
+			}
+			slices.Sort(counts)
+			require.Equal(t, tc.counts, counts)
+			require.Equal(t, 1, replaceWriters)
+		})
+	}
+}
+
 func TestInsertIgnoreFilterCounts(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	addPositiveCheck(t, mock, "emp", "empno")

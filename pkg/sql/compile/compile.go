@@ -6111,9 +6111,11 @@ func icebergInsertNeedsSingleWriterMerge(ss []*Scope, currentCN engine.Node) boo
 
 func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	ss = c.fenceODKUWriterInput(ss)
-	if len(node.UpdateCtxList) > 0 && node.UpdateCtxList[0].SkipInsertOnNullPk {
+	if len(node.UpdateCtxList) > 0 && node.UpdateCtxList[0].SkipInsertOnNullPk &&
+		plan2.ReplaceReportsRowCounts(node.UpdateCtxList[0].TableDef) {
 		// REPLACE can also emit delete-only rows for conflicting unique keys.
 		// Count only rows the main writer inserts, before writer fan-out.
+		// Hidden index targets publish no affected rows and get no counters.
 		main := node.UpdateCtxList[0]
 		if main.InsertPkColIdx < 0 || int(main.InsertPkColIdx) >= len(main.InsertCols) {
 			return nil, moerr.NewInternalErrorNoCtx("invalid REPLACE primary key column")

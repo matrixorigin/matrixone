@@ -54,9 +54,22 @@ func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContex
 		return 0, err
 	}
 
-	// KeepLast can collapse several logical replacements into one write.
-	builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountSourceRows}
+	if ReplaceReportsRowCounts(tableDef) {
+		// KeepLast can collapse several logical replacements into one write.
+		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountSourceRows}
+	}
 	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes)
+}
+
+// ReplaceReportsRowCounts reports whether REPLACE into table publishes MySQL
+// row counts. MULTI_UPDATE adds affected rows only for a target it does not
+// classify as a unique or secondary index table. Hidden index tables, including
+// the ISCP-maintained vector and fulltext tables, publish none, so their source
+// and insert counters would contradict the zero physical count. The plan and
+// the compiler must therefore request REPLACE counters for the same targets.
+func ReplaceReportsRowCounts(table *plan.TableDef) bool {
+	name := table.GetName()
+	return !catalog.IsUniqueIndexTable(name) && !catalog.IsSecondaryIndexTable(name)
 }
 
 // Every REPLACE input takes effect, including one replaced again later. It
@@ -1290,7 +1303,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		BindingTags:   []int32{builder.genNewBindTag()},
 		UpdateCtxList: updateCtxList,
 	}, bindCtx)
-	if !useMergedMainScan && needsOldIndexMaintenance {
+	if !useMergedMainScan && needsOldIndexMaintenance && ReplaceReportsRowCounts(tableDef) {
 		// A LEFT JOIN can match one old row to several incoming rows. The
 		// merged PK scan probes after KeepLast, so it never needs this set.
 		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountDistinctReplaceDeletes}

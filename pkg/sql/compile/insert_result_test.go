@@ -20,9 +20,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/updateunique"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -125,6 +129,45 @@ func TestInvalidInsertActionCounts(t *testing.T) {
 	r.source.Store(math.MaxUint64)
 	require.Error(t, c.finishInsertRows(&util.RunResult{}))
 	require.Nil(t, c.warningBatch.Load())
+}
+
+// A hidden index writer publishes no affected rows. Its REPLACE writer must
+// not get the insert/delete counters whose reconciliation requires them.
+func TestCompileReplaceCountsOnlyUserTargets(t *testing.T) {
+	for _, tc := range []struct {
+		table   string
+		counted bool
+	}{
+		{"t", true},
+		{catalog.SecondaryIndexTableNamePrefix + "01a2724e-5ed2-7994-932d-bc09e29213d4", false},
+		{catalog.UniqueIndexTableNamePrefix + "01a2724e-5ed2-7968-9bb8-7ca59aac8f4a", false},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			c := newCompileForShuffleGroupTest(t)
+			// TP keeps the writer directly above its input scope.
+			c.execType = plan2.ExecTypeTP
+			c.anal.qry = &plan.Query{}
+			input := newShuffleGroupInputScope(t, 1)
+			c.addr = input.NodeInfo.Addr
+			node := &plan.Node{
+				NodeType:       plan.Node_MULTI_UPDATE,
+				UpdateCountCtx: &plan.UpdateCountCtx{Column: plan2.CountDistinctReplaceDeletes},
+				UpdateCtxList: []*plan.UpdateCtx{{
+					TableDef:           &plan.TableDef{Name: tc.table},
+					InsertCols:         []plan.ColRef{{ColPos: 0}},
+					DeleteCols:         []plan.ColRef{{ColPos: 1}, {ColPos: 2}},
+					SkipInsertOnNullPk: true,
+				}},
+			}
+			ss, err := c.compileMultiUpdate(node, []*Scope{input})
+			require.NoError(t, err)
+			require.Len(t, ss, 1)
+			require.Equal(t, tc.counted, c.insertCounts.replaceInserts != nil)
+			require.Equal(t, tc.counted, c.insertCounts.replaceDeletes != nil)
+			_, counted := ss[0].RootOp.GetOperatorBase().GetChildren(0).(*updateunique.Count)
+			require.Equal(t, tc.counted, counted)
+		})
+	}
 }
 
 func TestInsertIgnoreWarningsInSourceOrder(t *testing.T) {
