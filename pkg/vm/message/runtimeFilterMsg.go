@@ -19,29 +19,32 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
-
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
 const (
-	RuntimeFilter_IN             = 0
-	RuntimeFilter_BITMAP         = 1
-	RuntimeFilter_MIN_MAX        = 2
-	RuntimeFilter_BINARY_FUSE    = 3
-	RuntimeFilter_UNIQUEJOINKEYS = 4
-	RuntimeFilter_PASS           = 100
-	RuntimeFilter_DROP           = 101
+	RuntimeFilter_IN          = 0
+	RuntimeFilter_BITMAP      = 1
+	RuntimeFilter_MIN_MAX     = 2
+	RuntimeFilter_BINARY_FUSE = 3
+	RuntimeFilter_MEMBERSHIP  = 4
+	RuntimeFilter_PASS        = 100
+	RuntimeFilter_DROP        = 101
 )
 
 var _ Message = new(RuntimeFilterMessage)
 
 type RuntimeFilterMessage struct {
-	Tag           int32
-	Typ           int32
-	Card          int32
-	Data          []byte
-	Keys          *keycodec.KeyPayload // UNIQUEJOINKEYS only; Data is the IN wire format
+	Tag  int32
+	Typ  int32
+	Card int32
+	Data []byte
+	// Filter is the membership of the build keys, MEMBERSHIP only; Card is its
+	// number of distinct keys and KeyType the key type. Data is the IN wire format.
+	Filter        docfilter.MembershipFilter
+	KeyType       types.T
 	memoryOnce    *sync.Once
 	memoryRelease func()
 }
