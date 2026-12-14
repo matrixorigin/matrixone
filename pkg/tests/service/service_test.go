@@ -16,12 +16,19 @@ package service
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 )
@@ -39,7 +46,7 @@ func TestClusterStart(t *testing.T) {
 	ctx := context.Background()
 
 	// initialize cluster
-	c, err := NewCluster(ctx, t, DefaultOptions())
+	c, err := NewCluster(ctx, t, DefaultOptions().WithRootDataDir(t.TempDir()))
 	require.NoError(t, err)
 	// close the cluster
 	defer func(c Cluster) {
@@ -47,6 +54,200 @@ func TestClusterStart(t *testing.T) {
 	}(c)
 	// start the cluster
 	require.NoError(t, c.Start())
+}
+
+func TestCNConfigRuntimeIsolation(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	primaryCheck := config.CNPrimaryCheck.Load()
+	maxPrepared := frontend.MaxPrepareNumberInOneSession.Load()
+	t.Cleanup(func() {
+		config.CNPrimaryCheck.Store(primaryCheck)
+		frontend.MaxPrepareNumberInOneSession.Store(maxPrepared)
+	})
+
+	opt := DefaultOptions().WithRootDataDir(t.TempDir()).WithCNServiceNum(2)
+	c, err := NewCluster(context.Background(), t, opt)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close()) }()
+
+	cfgs := c.(*testCluster).cn.cfgs
+	require.Len(t, cfgs, 2)
+	require.NotEmpty(t, cfgs[0].UUID)
+	require.NotEqual(t, cfgs[0].UUID, cfgs[1].UUID)
+	first := moruntime.ServiceRuntime(cfgs[0].UUID)
+	second := moruntime.ServiceRuntime(cfgs[1].UUID)
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	require.NotSame(t, first, second)
+
+	assertVariables := func(rt moruntime.Runtime, checkRC, reuse bool) {
+		t.Helper()
+		v, ok := rt.GetGlobalVariables(moruntime.EnableCheckInvalidRCErrors)
+		require.True(t, ok)
+		require.Equal(t, checkRC, v)
+		v, ok = rt.GetGlobalVariables(moruntime.EnablePipelineStreamReuse)
+		require.True(t, ok)
+		require.Equal(t, reuse, v)
+	}
+
+	cfgs[0].Txn.EnableCheckRCInvalidError = true
+	cfgs[0].Pipeline.DisableStreamReuse = true
+	cfgs[1].Txn.EnableCheckRCInvalidError = false
+	cfgs[1].Pipeline.DisableStreamReuse = false
+	require.NoError(t, cfgs[0].Validate())
+	require.NoError(t, cfgs[1].Validate())
+	assertVariables(first, true, false)
+	assertVariables(second, false, true)
+
+	cfgs[0].Txn.EnableCheckRCInvalidError = false
+	cfgs[0].Pipeline.DisableStreamReuse = true
+	cfgs[1].Txn.EnableCheckRCInvalidError = true
+	cfgs[1].Pipeline.DisableStreamReuse = false
+	require.NoError(t, cfgs[1].Validate())
+	require.NoError(t, cfgs[0].Validate())
+	assertVariables(first, false, false)
+	assertVariables(second, true, true)
+}
+
+func TestCloseBeforeStartRemovesRootDataDir(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	rootDir := filepath.Join(t.TempDir(), "cluster-root")
+	siblingDir := filepath.Join(rootDir, "unrelated")
+	require.NoError(t, os.MkdirAll(siblingDir, 0755))
+	c, err := NewCluster(context.Background(), t, DefaultOptions().WithRootDataDir(rootDir))
+	require.NoError(t, err)
+	clusterDir := filepath.Join(rootDir, c.(*testCluster).testID)
+	_, err = os.Stat(clusterDir)
+	require.NoError(t, err)
+
+	require.NoError(t, c.Close())
+	_, err = os.Stat(clusterDir)
+	require.True(t, os.IsNotExist(err), "cluster UUID directory still exists: %v", err)
+	_, err = os.Stat(siblingDir)
+	require.NoError(t, err, "cluster cleanup removed unrelated data")
+}
+
+func TestCloseBeforeStartKeepsDataWhenRequested(t *testing.T) {
+	rootDir := t.TempDir()
+	opt := DefaultOptions().WithRootDataDir(rootDir).WithKeepData()
+	c, err := NewCluster(context.Background(), t, opt)
+	require.NoError(t, err)
+	clusterDir := filepath.Join(rootDir, c.(*testCluster).testID)
+
+	require.NoError(t, c.Close())
+	_, err = os.Stat(clusterDir)
+	require.NoError(t, err, "keepData should preserve the cluster UUID directory")
+}
+
+func TestNewClusterSubtestNameStaysInDataDir(t *testing.T) {
+	rootDir := t.TempDir()
+	require.True(t, t.Run("../../escaped", func(t *testing.T) {
+		c, err := NewCluster(context.Background(), t, DefaultOptions().WithRootDataDir(rootDir))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, c.Close()) }()
+
+		cluster := c.(*testCluster)
+		clusterDir := filepath.Join(rootDir, cluster.testID)
+		rel, err := filepath.Rel(clusterDir, cluster.opt.rootDataDir)
+		require.NoError(t, err)
+		require.True(t, filepath.IsLocal(rel), "cluster data escaped its UUID directory: %q", rel)
+	}))
+}
+
+func TestNewClusterOptionsReuseDoesNotDeleteOtherClusterData(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		keepSecond bool
+	}{
+		{name: "cleanup second cluster"},
+		{name: "keep second cluster data", keepSecond: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			first, err := NewCluster(context.Background(), t, DefaultOptions().WithRootDataDir(rootDir))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, first.Close()) }()
+
+			opt := first.Options()
+			if tc.keepSecond {
+				opt = opt.WithKeepData()
+			}
+			second, err := NewCluster(context.Background(), t, opt)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, second.Close()) }()
+			secondDir := second.(*testCluster).opt.rootDataDir
+			marker := filepath.Join(secondDir, "second-cluster-marker")
+			require.NoError(t, os.WriteFile(marker, []byte("second"), 0600))
+
+			require.NoError(t, first.Close())
+			contents, err := os.ReadFile(marker)
+			require.NoError(t, err, "closing the first cluster removed the second cluster's data")
+			require.Equal(t, "second", string(contents))
+			require.Equal(t, rootDir, first.Options().rootDataDir)
+			require.Equal(t, rootDir, filepath.Dir(secondDir))
+
+			require.NoError(t, second.Close())
+			_, err = os.Stat(marker)
+			if tc.keepSecond {
+				require.NoError(t, err, "keepData should preserve the second cluster's data")
+			} else {
+				require.True(t, os.IsNotExist(err), "the second cluster's data should be removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestNewClusterSetupFailureRespectsKeepData(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	for _, tc := range []struct {
+		name         string
+		keepData     bool
+		wantDataDirs bool
+	}{
+		{name: "cleanup by default"},
+		{name: "preserve when requested", keepData: true, wantDataDirs: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			var tmpFSDirs []string
+			require.True(t, t.Run("partial cluster setup", func(t *testing.T) {
+				opt := DefaultOptions().WithRootDataDir(rootDir)
+				if tc.keepData {
+					opt = opt.WithKeepData()
+				}
+				opt = opt.WithCNOptionFunc(func(int) []cnservice.Option {
+					var err error
+					tmpFSDirs, err = filepath.Glob(filepath.Join(rootDir, "*", "*", defines.TmpFileServiceName))
+					require.NoError(t, err)
+					require.NotEmpty(t, tmpFSDirs, "tmp FileService directory was not created before the injected failure")
+					panic("injected cluster construction failure")
+				})
+				require.PanicsWithValue(t, "injected cluster construction failure", func() {
+					_, _ = NewCluster(context.Background(), t, opt)
+				})
+			}))
+
+			require.NotEmpty(t, tmpFSDirs, "partial setup did not capture tmp FileService paths")
+			entries, err := os.ReadDir(rootDir)
+			require.NoError(t, err)
+			if tc.wantDataDirs {
+				require.NotEmpty(t, entries, "keepData should preserve the cluster UUID directory")
+			} else {
+				require.Empty(t, entries, "partial cluster UUID directories remain")
+			}
+			for _, dir := range tmpFSDirs {
+				_, err := os.Stat(dir)
+				if tc.wantDataDirs {
+					require.NoError(t, err, "keepData should preserve tmp FileService directory %q", dir)
+				} else {
+					require.True(t, os.IsNotExist(err), "partial tmp FileService directory remains %q: %v", dir, err)
+				}
+			}
+		})
+	}
 }
 
 func TestAllocateID(t *testing.T) {
@@ -58,7 +259,7 @@ func TestAllocateID(t *testing.T) {
 	ctx := context.Background()
 
 	// initialize cluster
-	c, err := NewCluster(ctx, t, DefaultOptions())
+	c, err := NewCluster(ctx, t, DefaultOptions().WithRootDataDir(t.TempDir()))
 	require.NoError(t, err)
 
 	// close the cluster
@@ -103,7 +304,7 @@ func TestAllocateIDByKey(t *testing.T) {
 	ctx := context.Background()
 
 	// initialize cluster
-	c, err := NewCluster(ctx, t, DefaultOptions())
+	c, err := NewCluster(ctx, t, DefaultOptions().WithRootDataDir(t.TempDir()))
 	require.NoError(t, err)
 
 	// close the cluster

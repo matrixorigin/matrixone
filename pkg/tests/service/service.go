@@ -16,6 +16,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
@@ -57,7 +59,8 @@ type Cluster interface {
 	Start() error
 	// Close stops svcs sequentially
 	Close() error
-	// Options returns the adjusted options
+	// Options returns the adjusted options for reuse. The data root is the
+	// configured parent, not this cluster's UUID-scoped directory.
 	Options() Options
 	// Clock get cluster clock
 	Clock() clock.Clock
@@ -242,12 +245,13 @@ type ClusterWaitState interface {
 
 // testCluster simulates a cluster with tn and log service.
 type testCluster struct {
-	t       *testing.T
-	testID  string
-	opt     Options
-	logger  *zap.Logger
-	stopper *stopper.Stopper
-	clock   clock.Clock
+	t                     *testing.T
+	testID                string
+	configuredRootDataDir string
+	opt                   Options
+	logger                *zap.Logger
+	stopper               *stopper.Stopper
+	clock                 clock.Clock
 
 	tn struct {
 		sync.Mutex
@@ -296,20 +300,41 @@ func NewCluster(ctx context.Context, t *testing.T, opt Options) (Cluster, error)
 	})
 	opt.validate()
 
-	uid, _ := uuid.NewV7()
+	uid, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
 	c := &testCluster{
-		t:       t,
-		testID:  uid.String(),
-		opt:     opt,
-		stopper: stopper.NewStopper("test-cluster"),
+		t:                     t,
+		testID:                uid.String(),
+		configuredRootDataDir: opt.rootDataDir,
+		opt:                   opt,
+		stopper:               stopper.NewStopper("test-cluster"),
 	}
 	c.logger = logutil.Adjust(opt.logger).With(zap.String("testcase", t.Name())).With(zap.String("test-id", c.testID))
-	c.opt.rootDataDir = filepath.Join(c.opt.rootDataDir, c.testID, t.Name())
+	// UUID isolates each cluster; test names may contain path components.
+	c.opt.rootDataDir = filepath.Join(c.opt.rootDataDir, c.testID)
+	clusterBuildSucceeded := false
+	if !c.opt.keepData {
+		rootDataDir := c.opt.rootDataDir
+		// NewCluster may panic before returning c, leaving the caller unable to
+		// call Close. The later resource cleanups run first, then this removes
+		// any data created during partial construction.
+		t.Cleanup(func() {
+			if clusterBuildSucceeded {
+				return
+			}
+			if err := os.RemoveAll(rootDataDir); err != nil {
+				t.Errorf("failed to remove partial test cluster data dir %q: %v", rootDataDir, err)
+			}
+		})
+	}
 	if c.clock == nil {
 		c.clock = clock.NewUnixNanoHLCClockWithStopper(c.stopper, 0)
 	}
 
-	// TODO: CN and LOG use process level runtime
+	// Runtimes are registered per UUID before runtime-dependent validation or
+	// service construction consumes them.
 
 	// build addresses for all services
 	c.network.addresses = c.buildServiceAddresses()
@@ -323,6 +348,7 @@ func NewCluster(ctx context.Context, t *testing.T, opt Options) (Cluster, error)
 
 	// build cn service configurations
 	c.buildCNConfigs(c.opt.initial.cnServiceNum)
+	clusterBuildSucceeded = true
 	return c, nil
 }
 
@@ -374,7 +400,9 @@ func (c *testCluster) acquireAdmissionLocked() error {
 }
 
 func (c *testCluster) Options() Options {
-	return c.opt
+	opt := c.opt
+	opt.rootDataDir = c.configuredRootDataDir
+	return opt
 }
 
 func (c *testCluster) Clock() clock.Clock {
@@ -389,7 +417,14 @@ func (c *testCluster) Close() error {
 	defer c.mu.Unlock()
 
 	if !c.mu.running {
-		return c.releaseAdmissionLocked()
+		if c.fileservices != nil {
+			c.fileservices.close(context.Background())
+		}
+		err := c.releaseAdmissionLocked()
+		if !c.opt.keepData {
+			err = errors.Join(err, os.RemoveAll(c.opt.rootDataDir))
+		}
+		return err
 	}
 
 	// close all cn services first
@@ -405,6 +440,10 @@ func (c *testCluster) Close() error {
 	// close all log services
 	if err := c.closeLogServices(); err != nil {
 		return err
+	}
+
+	if c.fileservices != nil {
+		c.fileservices.close(context.Background())
 	}
 
 	c.mu.running = false
@@ -1346,6 +1385,7 @@ func (c *testCluster) buildLogConfigs() ([]logservice.Config, []logOptions) {
 	opts := make([]logOptions, 0, batch)
 	for i := 0; i < batch; i++ {
 		cfg := buildLogConfig(i, c.opt, c.network.addresses)
+		c.newRuntime(metadata.ServiceType_LOG, cfg.UUID)
 		cfgs = append(cfgs, cfg)
 
 		localAddr := cfg.LogServiceServiceAddr()
@@ -1361,10 +1401,18 @@ func (c *testCluster) buildCNConfigs(n int) {
 	c.network.addresses.buildCNAddress(c.t, batch, c.opt.hostAddr)
 	for i := 0; i < batch; i++ {
 		cfg := buildCNConfig(i+offset, c.opt, c.network.addresses)
+		serviceID := cfg.UUID
+		c.newRuntime(metadata.ServiceType_CN, serviceID)
+		if err := cfg.Validate(); err != nil {
+			panic("fatal when building cnservice.Config: " + err.Error())
+		}
 		c.cn.cfgs = append(c.cn.cfgs, cfg)
-		var opt cnOptions
+
+		opt := cnOptions{
+			cnservice.WithTxnTraceData(filepath.Join(c.opt.rootDataDir, cfg.UUID, cfg.Txn.Trace.Dir)),
+		}
 		if c.opt.cn.optionFunc != nil {
-			opt = c.opt.cn.optionFunc(i + offset)
+			opt = append(opt, c.opt.cn.optionFunc(i+offset)...)
 		}
 		opt = append(opt, cnservice.WithLogger(c.logger))
 		c.cn.opts = append(c.cn.opts, opt)
@@ -1391,13 +1439,14 @@ func (c *testCluster) initTNServices(fileservices *fileServices) []TNService {
 			"",
 			fileservices.getTNLocalFileService(i),
 			fileservices.getS3FileService(),
+			fileservices.getTNTmpFileService(i),
 		)
 		if err != nil {
 			panic(err)
 		}
 		ds, err := newTNService(
 			cfg,
-			c.newRuntime(cfg.UUID),
+			c.newRuntime(metadata.ServiceType_TN, cfg.UUID),
 			fs,
 			opt)
 		require.NoError(c.t, err)
@@ -1457,6 +1506,7 @@ func (c *testCluster) initCNServices(
 			panic(err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
+		c.t.Cleanup(cancel)
 		cs, err := newCNService(cfg, ctx, fs, opt)
 		if err != nil {
 			panic(err)
@@ -1647,8 +1697,19 @@ func (c *testCluster) rangeHAKeeperService(
 	}
 }
 
-func (c *testCluster) newRuntime(sid string) runtime.Runtime {
-	return runtime.NewRuntime(metadata.ServiceType_CN, sid, c.logger, runtime.WithClock(c.clock))
+func (c *testCluster) newRuntime(serviceType metadata.ServiceType, sid string) runtime.Runtime {
+	rt := runtime.NewRuntime(
+		serviceType,
+		sid,
+		c.logger.With(zap.String("service", sid)),
+		runtime.WithClock(c.clock),
+	)
+	runtime.SetupServiceBasedRuntime(sid, rt)
+	c.t.Cleanup(func() {
+		runtime.RemoveServiceBasedRuntime(sid, rt)
+	})
+	catalog.SetupDefines(sid)
+	return rt
 }
 
 // FilterFunc returns true if traffic was allowed.
