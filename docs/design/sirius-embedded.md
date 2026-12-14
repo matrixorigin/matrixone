@@ -191,12 +191,13 @@ sides.
 
 **Export (MO).** A general_ci sort key is sent as
 `mo_general_ci_sort_key(key)`. A general_ci LIKE becomes
-`LIKE(mo_general_ci_fold(subject), pattern)`, where MO folds the pattern,
-which must be a literal (or the binder's cast of one). Sirius's LIKE has no
-escape character, so MO rewrites MO's `\` escapes for every LIKE, folded or
-not, and declines a pattern whose escaped literal is `%` or `_`. Before this
-change a plain-text pattern with `\` reached Sirius unchanged and meant
-something else there.
+`LIKE(mo_general_ci_fold(subject), pattern)`, where MO folds the pattern.
+Sirius's LIKE has no escape character, so every exported LIKE, folded or not,
+needs a literal pattern (or the binder's cast of one): MO rewrites its `\`
+escapes there, and declines a pattern whose escaped literal is `%` or `_`. A
+pattern known only at run time cannot be rewritten and is declined. Before this
+change a plain-text pattern with `\`, literal or not, reached Sirius unchanged
+and meant something else there.
 
 **Alternatives.**
 

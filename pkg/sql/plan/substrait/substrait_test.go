@@ -1156,10 +1156,21 @@ func TestExportCarriesCaseInsensitiveTextWithGeneralCI(t *testing.T) {
 	}
 }
 
-// A general_ci LIKE needs a literal pattern MO can fold, and a pattern whose
-// escaped literal is a wildcard has no equivalent in the engine's LIKE, which
-// has no escape character.
+// The engine's LIKE has no escape character, so MO translates its escapes in
+// a literal pattern. A pattern known only at run time cannot be translated
+// (subject 'a%' matches a pattern value 'a\%' in MO, whose '%' is literal,
+// but not on the engine, where '\' is), and a pattern whose escaped literal
+// is a wildcard has no equivalent.
 func TestExportDeclinesLikeTheEngineCannotMatch(t *testing.T) {
+	for _, generalCI := range []bool{false, true} {
+		query := boundSQLQuery(t, "select c_name like c_comment as hit from tpch.customer")
+		if generalCI {
+			foldText(query)
+		}
+		_, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))
+		require.Error(t, err)
+		require.True(t, IsNotEligible(err), "%v", err)
+	}
 	for _, pattern := range []string{`100\%`, `a\_b`} {
 		query := boundSQLQuery(t, "select c_name like '"+pattern+"' as hit from tpch.customer")
 		_, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))

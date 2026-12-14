@@ -112,15 +112,13 @@ func siriusLikePattern(pattern string, fold bool) (string, bool) {
 
 // likeArgs adapts exported LIKE arguments to the engine's LIKE: the pattern
 // loses MO's '\' escapes, and a utf8mb4_general_ci subject and pattern are
-// both folded. A general_ci pattern must be a literal, which MO folds here.
+// both folded. The pattern must be a literal: the engine's LIKE has no escape
+// character, so only a pattern MO rewrites here keeps MO's meaning.
 func (e *exporter) likeArgs(call []*planpb.Expr, args []*spb.Expression) error {
 	fold := !bytewiseText(&call[0].Typ)
 	text, isText := likePatternText(call[1])
 	if !isText {
-		if fold {
-			return notEligiblef(EligibilityExpression, "LIKE on utf8mb4_general_ci text needs a literal pattern")
-		}
-		return nil
+		return notEligiblef(EligibilityExpression, "LIKE needs a literal pattern")
 	}
 	pattern, ok := siriusLikePattern(text, fold)
 	if !ok {
