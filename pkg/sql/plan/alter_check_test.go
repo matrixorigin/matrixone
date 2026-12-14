@@ -38,11 +38,25 @@ func TestAlterCheckEnforcement(t *testing.T) {
 	source.TblId = 715
 	mock.ctxt.objects["source_t"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "source_t", Obj: int64(source.TblId)}
 	mock.ctxt.tables["source_t"] = source
-	disabled, err := build("alter table source_t alter check QTY not enforced")
+	for _, hint := range []string{"", ", algorithm=inplace"} {
+		disabled, err := build("alter table source_t alter check QTY not enforced" + hint)
+		require.NoError(t, err)
+		alter := disabled.GetDdl().GetAlterTable()
+		require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+		require.Nil(t, alter.CopyTableDef)
+		require.Empty(t, alter.InsertTmpDataSql)
+		require.Equal(t, "qty", alter.Actions[0].GetDisableCheck())
+		require.Len(t, source.EnforcedChecks(), 2)
+		data, err := DeepCopyPlan(disabled).Marshal()
+		require.NoError(t, err)
+		var restored plan.Plan
+		require.NoError(t, restored.Unmarshal(data))
+		require.Equal(t, "qty", restored.GetDdl().GetAlterTable().Actions[0].GetDisableCheck())
+	}
+	forced, err := build("alter table source_t alter check qty not enforced, algorithm=copy")
 	require.NoError(t, err)
-	alter := disabled.GetDdl().GetAlterTable()
+	alter := forced.GetDdl().GetAlterTable()
 	require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
-	require.Len(t, source.EnforcedChecks(), 2)
 	require.Len(t, alter.CopyTableDef.Checks, 2)
 	require.Len(t, alter.CopyTableDef.EnforcedChecks(), 1)
 	require.Equal(t, "cap", alter.CopyTableDef.EnforcedChecks()[0].Name)
@@ -55,6 +69,8 @@ func TestAlterCheckEnforcement(t *testing.T) {
 	enabled, err := build("alter table source_t alter constraint qty enforced")
 	require.NoError(t, err)
 	reenable := enabled.GetDdl().GetAlterTable()
+	require.Equal(t, plan.AlterTable_COPY, reenable.AlgorithmType)
+	require.Contains(t, reenable.InsertTmpDataSql, "SELECT")
 	require.Len(t, reenable.CopyTableDef.EnforcedChecks(), 2)
 	require.NotContains(t, reenable.CreateTmpTableSql, " NOT ENFORCED")
 	require.Len(t, copyDef.EnforcedChecks(), 1, "the source must survive failed validation")

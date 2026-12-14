@@ -827,6 +827,10 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 						},
 					},
 				}
+			case *plan.AlterTable_Action_DisableCheck:
+				AlterTable.Actions[i] = &plan.AlterTable_Action{
+					Action: &plan.AlterTable_Action_DisableCheck{DisableCheck: act.DisableCheck},
+				}
 			case *plan.AlterTable_Action_AddFk:
 				AddFk := &plan.AlterTable_Action_AddFk{
 					AddFk: &plan.AlterTableAddFk{

@@ -203,6 +203,9 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 		s.Extra.Hints = p.GetHints()
 	case apipb.AlterKind_UpdateConstraint:
 		s.Constraint = req.GetUpdateCstr().GetConstraints()
+		if names := req.GetUpdateCstr().GetNotEnforcedChecks(); len(names) > 0 {
+			s.Extra.NotEnforcedChecks = slices.Clone(names)
+		}
 	case apipb.AlterKind_UpdateComment:
 		s.Comment = req.GetUpdateComment().GetComment()
 	case apipb.AlterKind_UpdateAutoIncrement:

@@ -4719,6 +4719,17 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 			if !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls, getSqlForRenameTable(databaseName, oldName, newName)...)
 			}
+		case *tree.AlterOptionAlterCheck:
+			if opt.Enforce {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(), unsupportedErrFmt, formatTreeNode(opt))
+			}
+			name, err := resolveCheckName(ctx.GetContext(), tableDef, opt)
+			if err != nil {
+				return nil, err
+			}
+			alterTable.Actions[i] = &plan.AlterTable_Action{
+				Action: &plan.AlterTable_Action_DisableCheck{DisableCheck: name},
+			}
 		case *tree.AlterOptionAlgorithm:
 			// algorithm hint already consumed by ResolveAlterTableAlgorithm
 			alterTable.Actions[i] = nil
@@ -4879,6 +4890,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 		return nil, err
 	}
 
+	// Hints have no executable action. A nil element in the repeated
+	// protobuf field would make a plan with ALGORITHM=INPLACE unmarshalable.
+	alterTable.Actions = slices.DeleteFunc(alterTable.Actions, func(action *plan.AlterTable_Action) bool {
+		return action == nil
+	})
 	alterTable.DetectSqls = detectSqls
 	alterTable.UpdateFkSqls = updateSqls
 	return &Plan{

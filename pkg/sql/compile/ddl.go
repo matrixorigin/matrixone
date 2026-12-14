@@ -754,7 +754,7 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		}
 	}
 
-	var hasUpdateConstraints bool
+	var hasUpdateConstraints, disableChecks bool
 	var hasDefReplace bool
 
 	removeRefChildTbls := make(map[string]uint64)
@@ -1174,6 +1174,11 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 					return err
 				}
 			}
+		case *plan.AlterTable_Action_DisableCheck:
+			// oTableDef is private to this statement. Publish the exception
+			// list with the constraint update under the existing DDL locks.
+			oTableDef.SetCheckEnforced(act.DisableCheck, false)
+			hasUpdateConstraints, disableChecks = true, true
 		case *plan.AlterTable_Action_AlterComment:
 			reqs = append(reqs, api.NewUpdateCommentReq(
 				did, tid,
@@ -1275,7 +1280,11 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		if err != nil {
 			return err
 		}
-		reqs = append(reqs, api.NewUpdateConstraintReq(did, tid, string(ct)))
+		req := api.NewUpdateConstraintReq(did, tid, string(ct))
+		if disableChecks {
+			req.GetUpdateCstr().NotEnforcedChecks = oTableDef.NotEnforcedChecks()
+		}
+		reqs = append(reqs, req)
 	}
 
 	err = rel.AlterTable(c.proc.Ctx, newCt, reqs)

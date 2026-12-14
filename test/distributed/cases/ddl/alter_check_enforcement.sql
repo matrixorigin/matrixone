@@ -25,6 +25,11 @@ select constraint_name, enforced from information_schema.table_constraints where
 update stock set qty = -1 where id = 1;
 insert into stock values (4, -1, 1);
 select id, qty from stock order by id;
+create table serial_stock(id int auto_increment primary key, qty int, constraint c check (qty > 0));
+insert into serial_stock(qty) values (1);
+alter table serial_stock alter check c not enforced, algorithm=inplace;
+insert into serial_stock(qty) values (-1);
+select id, qty from serial_stock order by id;
 create table inline_stock(id int primary key, qty int check(qty > 0) not enforced);
 insert into inline_stock values (1, -1);
 select qty from inline_stock;

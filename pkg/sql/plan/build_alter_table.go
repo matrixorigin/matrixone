@@ -457,13 +457,21 @@ func initAlterTableContext(originTableDef *TableDef, copyTableDef *TableDef, sch
 }
 
 func alterCheckEnforcement(ctx context.Context, table *TableDef, option *tree.AlterOptionAlterCheck) error {
+	name, err := resolveCheckName(ctx, table, option)
+	if err != nil {
+		return err
+	}
+	table.SetCheckEnforced(name, option.Enforce)
+	return nil
+}
+
+func resolveCheckName(ctx context.Context, table *TableDef, option *tree.AlterOptionAlterCheck) (string, error) {
 	for _, check := range table.Checks {
 		if check != nil && sqlcompat.EqualFold(check.Name, string(option.Name)) {
-			table.SetCheckEnforced(check.Name, option.Enforce)
-			return nil
+			return check.Name, nil
 		}
 	}
-	return moerr.NewCheckConstraintNotFound(ctx, string(option.Name))
+	return "", moerr.NewCheckConstraintNotFound(ctx, string(option.Name))
 }
 
 func buildCopyTableDef(ctx context.Context, tableDef *TableDef) (*TableDef, error) {
@@ -643,7 +651,10 @@ Loop:
 				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterOptionAlterCheck:
-			algorithm = plan.AlterTable_COPY
+			algorithm = plan.AlterTable_INPLACE
+			if option.Enforce {
+				algorithm = plan.AlterTable_COPY
+			}
 		case *tree.AlterOptionAlterIndex:
 			algorithm = plan.AlterTable_INPLACE
 		case *tree.AlterOptionAlterReIndex:

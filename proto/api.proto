@@ -314,6 +314,9 @@ message AlterTablePolicy {
 
 message AlterTableConstraint {
     bytes constraints = 1;
+    // A nonempty list replaces the CHECK exceptions. INPLACE can only
+    // disable checks. Enabling one requires a validated COPY.
+    repeated string not_enforced_checks = 2;
 }
 
 message AlterTableComment {
