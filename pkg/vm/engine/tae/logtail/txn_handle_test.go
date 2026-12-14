@@ -51,3 +51,42 @@ func TestAnnotateLazyCatalogEntryAccountSummaryUsesEntryAccountNotCurrentAccount
 	require.True(t, ok)
 	require.Equal(t, uint32(10001), accountID)
 }
+
+func TestCatalogDeleteSummaryNeedsValidAccountOnEveryRow(t *testing.T) {
+	mp := mpool.MustNewZero()
+	p := types.NewPacker()
+	defer p.Close()
+	builder := &TxnLogtailRespBuilder{}
+	for _, tc := range []struct {
+		name    string
+		last    uint32
+		invalid bool
+	}{
+		{"same", 10001, false}, {"mixed", 10002, false}, {"invalid", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bat := batch.NewBatchWithDeletes(1)
+			v := vector.NewVec(types.T_varchar.ToType(), mp)
+			defer v.Free(mp)
+			for _, id := range []uint32{10001, tc.last} {
+				p.Reset()
+				if !tc.invalid || id != tc.last {
+					p.EncodeUint32(id)
+				}
+				p.EncodeStringType([]byte("db"))
+				require.NoError(t, vector.AppendBytes(v, p.GetBuf(), false, mp))
+			}
+			bat.AddVector(v)
+			entry := api.Entry{
+				EntryType: api.Entry_Delete, TableId: catalogpkg.MO_DATABASE_ID,
+				Attrs: []string{catalogpkg.CPrimaryKeyColName},
+			}
+			builder.annotateLazyCatalogEntryAccountSummary(&entry, bat)
+			id, ok := catalogpkg.LazyCatalogEntryAccountSummary(entry)
+			require.Equal(t, tc.last == 10001, ok)
+			if ok {
+				require.Equal(t, uint32(10001), id)
+			}
+		})
+	}
+}

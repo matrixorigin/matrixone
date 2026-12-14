@@ -308,10 +308,7 @@ func (b *TxnLogtailRespBuilder) annotateLazyCatalogEntryAccountSummary(
 		}
 		pkgcatalog.SetLazyCatalogEntryAccountSummary(entry, accountID)
 	case api.Entry_Delete:
-		accountID, ok, err := batchSingleCPKeyAccountID(bat, entry.Attrs)
-		if err != nil {
-			panic(err)
-		}
+		accountID, ok := batchSingleCPKeyAccountID(bat, entry.Attrs)
 		if !ok {
 			return
 		}
@@ -321,11 +318,14 @@ func (b *TxnLogtailRespBuilder) annotateLazyCatalogEntryAccountSummary(
 
 func batchSingleAccountID(bat *batch.BatchWithDeletes, attrs []string) (uint32, bool) {
 	attrIdx := pkgcatalog.FindBatchAttrIndex(attrs, pkgcatalog.SystemDBAttr_AccID)
-	if attrIdx < 0 || bat.Length() == 0 {
+	if attrIdx < 0 || attrIdx >= len(bat.Vecs) {
 		return 0, false
 	}
-
-	accounts := vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[attrIdx])
+	v := bat.Vecs[attrIdx]
+	if v == nil || v.Length() == 0 || v.HasNull() || v.GetType().Oid != types.T_uint32 || v.Length() != bat.Length() {
+		return 0, false
+	}
+	accounts := vector.MustFixedColWithTypeCheck[uint32](v)
 	if len(accounts) == 0 {
 		return 0, false
 	}
@@ -341,24 +341,30 @@ func batchSingleAccountID(bat *batch.BatchWithDeletes, attrs []string) (uint32, 
 	return first, true
 }
 
-func batchSingleCPKeyAccountID(bat *batch.BatchWithDeletes, attrs []string) (uint32, bool, error) {
+func batchSingleCPKeyAccountID(bat *batch.BatchWithDeletes, attrs []string) (uint32, bool) {
 	idx := pkgcatalog.FindCatalogDeletePKIndex(attrs)
-	if idx < 0 || bat.Length() == 0 {
-		return 0, false, nil
+	if idx < 0 || idx >= len(bat.Vecs) {
+		return 0, false
+	}
+	v := bat.Vecs[idx]
+	if v == nil || v.Length() == 0 || v.HasNull() || !v.GetType().IsVarlen() || v.Length() != bat.Length() {
+		return 0, false
 	}
 	var first uint32
-	for row := 0; row < bat.Length(); row++ {
-		id, err := pkgcatalog.DecodeLazyCatalogAccountFromCPKey(bat.Vecs[idx].GetBytesAt(row))
+	for row := 0; row < v.Length(); row++ {
+		id, err := pkgcatalog.DecodeLazyCatalogAccountFromCPKey(v.GetBytesAt(row))
 		if err != nil {
-			return 0, false, err
+			// A summary is optional. Row-level routing will reject this key
+			// on the affected lazy stream rather than panic during commit.
+			return 0, false
 		}
 		if row == 0 {
 			first = id
 		} else if id != first {
-			return 0, false, nil
+			return 0, false
 		}
 	}
-	return first, true, nil
+	return first, true
 }
 
 func (b *TxnLogtailRespBuilder) rotateTable(aid uint32, dbName, tableName string, dbid, tid uint64, pkSeqnum uint16) {

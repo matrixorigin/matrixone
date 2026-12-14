@@ -16,9 +16,11 @@ package service
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
@@ -28,28 +30,13 @@ var lazyCatalogSubscribeFilterMP = mpool.MustNew("lazy-catalog-subscribe-filter"
 
 // filterLazyCatalogPulledTail filters a pulled logtail for the three lazy
 // catalog tables, keeping only rows belonging to allowedAccounts.
-//
-// When stripObjectMeta is true, object-metadata entries (Entry_DataObject,
-// Entry_TombstoneObject) are dropped entirely. This is correct for activation
-// responses because partition state already has all object metadata from the
-// earlier subscribe + steady-state push; activation only needs the row-level
-// catalog entries for the activated account.
 func filterLazyCatalogPulledTail(
 	tail logtail.TableLogtail,
 	allowedAccounts *lazyCatalogAllowedAccounts,
-	stripObjectMeta bool,
 ) (logtail.TableLogtail, func(), error) {
 	if allowedAccounts == nil || !isLazyCatalogTableID(tail.Table) {
 		return tail, nil, nil
 	}
-	return filterLazyCatalogSubscribeRowsInTail(tail, allowedAccounts, stripObjectMeta)
-}
-
-func filterLazyCatalogSubscribeRowsInTail(
-	tail logtail.TableLogtail,
-	allowedAccounts *lazyCatalogAllowedAccounts,
-	stripObjectMeta bool,
-) (logtail.TableLogtail, func(), error) {
 	// Subscribe snapshots can still carry mixed-account api.Entry batches for the
 	// three catalog tables, so the TN side must copy only the target rows.
 	if len(tail.Commands) == 0 {
@@ -65,7 +52,7 @@ func filterLazyCatalogSubscribeRowsInTail(
 	// partition state empty after a checkpoint, breaking replay queries.
 	filtered.Commands = make([]api.Entry, 0, len(tail.Commands))
 	for i := range tail.Commands {
-		entry, keep, closeCB, err := filterLazyCatalogSubscribeEntry(tail.Commands[i], allowedAccounts, stripObjectMeta)
+		entry, keep, closeCB, err := filterLazyCatalogSubscribeEntry(tail.Commands[i], allowedAccounts)
 		if err != nil {
 			closeCallbacks(closeCB)
 			closeCallbacks(closeCBs...)
@@ -200,28 +187,83 @@ func filterLazyCatalogPublishRowsInTail(
 	return filtered, true, composeCloseCallback(closeCBs...), nil
 }
 
+// Pull and unsummarized push must interpret the same identity column.
+type catalogAccountColumn struct {
+	vec *vector.Vector
+	key bool
+}
+
+func catalogAccounts(entry api.Entry, bat *batch.Batch) (catalogAccountColumn, error) {
+	key := entry.EntryType == api.Entry_Delete
+	var i int
+	if key {
+		i = catalog.FindCatalogDeletePKIndex(entry.Attrs)
+	} else {
+		i = catalog.FindBatchAttrIndex(entry.Attrs, catalog.SystemDBAttr_AccID)
+	}
+	if i < 0 || i >= bat.VectorCount() {
+		return catalogAccountColumn{}, moerr.NewInternalErrorNoCtx("catalog entry missing account identity column")
+	}
+	v := bat.GetVector(int32(i))
+	if v == nil || v.Length() != bat.RowCount() || v.HasNull() ||
+		(key && !v.GetType().IsVarlen()) || (!key && v.GetType().Oid != types.T_uint32) {
+		return catalogAccountColumn{}, moerr.NewInternalErrorNoCtx("invalid catalog account identity column")
+	}
+	return catalogAccountColumn{vec: v, key: key}, nil
+}
+
+func (c catalogAccountColumn) at(row int) (uint32, error) {
+	if c.key {
+		return catalog.DecodeLazyCatalogAccountFromCPKey(c.vec.GetBytesAt(row))
+	}
+	return vector.GetFixedAtNoTypeCheck[uint32](c.vec, row), nil
+}
+
 func filterLazyCatalogSubscribeEntry(
 	entry api.Entry,
 	allowedAccounts *lazyCatalogAllowedAccounts,
-	stripObjectMeta bool,
 ) (api.Entry, bool, func(), error) {
-	switch entry.GetEntryType() {
-	case api.Entry_Insert, api.Entry_Update:
-		return filterLazyCatalogSubscribeInsertOrUpdateEntry(entry, allowedAccounts)
-	case api.Entry_Delete:
-		return filterLazyCatalogSubscribeDeleteEntry(entry, allowedAccounts)
-	case api.Entry_DataObject, api.Entry_TombstoneObject:
-		// Object metadata entries are table-level (not account-specific).
-		// For subscribe: keep them so CN can populate partition state.
-		// For activation: drop them because partition state already has
-		// all objects from the earlier subscribe + steady-state push.
-		if stripObjectMeta {
-			return api.Entry{}, false, nil, nil
-		}
-		return entry, true, nil, nil
-	default:
+	if entry.EntryType != api.Entry_Insert && entry.EntryType != api.Entry_Update && entry.EntryType != api.Entry_Delete {
+		// Both subscription and activation need shared object metadata:
+		// a concurrent flush can supersede rows in this very response.
 		return entry, true, nil, nil
 	}
+	bat, err := catalog.ViewLazyCatalogEntryBatch(entry)
+	if err != nil {
+		return api.Entry{}, false, nil, err
+	}
+	if bat.RowCount() == 0 {
+		return entry, true, nil, nil
+	}
+	accounts, err := catalogAccounts(entry, bat)
+	if err != nil {
+		return api.Entry{}, false, nil, err
+	}
+
+	// One bit per source row; only a partial match needs a row list.
+	var selected bitmap.Bitmap
+	if err := selected.InitWithSize(int64(bat.RowCount()), lazyCatalogSubscribeFilterMP); err != nil {
+		return api.Entry{}, false, nil, err
+	}
+	defer selected.Free()
+	var previous uint32
+	var keep bool
+	for row := 0; row < bat.RowCount(); row++ {
+		id, err := accounts.at(row)
+		if err != nil {
+			return api.Entry{}, false, nil, err
+		}
+		if row == 0 || id != previous {
+			previous, keep = id, allowedAccounts.contains(id)
+		}
+		if keep {
+			selected.Add(uint64(row))
+		}
+	}
+	if selected.Count() == bat.RowCount() {
+		return entry, true, nil, nil
+	}
+	return buildFilteredCatalogEntry(entry, bat, selected.ToI64Array(nil))
 }
 
 // Entries without a summary may contain several accounts (for example restore).
@@ -239,29 +281,16 @@ func splitLazyCatalogPublishEntry(
 	if bat.RowCount() == 0 {
 		return []api.Entry{entry}, nil, nil
 	}
-	attrIdx := catalog.FindBatchAttrIndex(entry.Attrs, catalog.SystemDBAttr_AccID)
-	if entry.EntryType == api.Entry_Delete {
-		attrIdx = catalog.FindCatalogDeletePKIndex(entry.Attrs)
-	}
-	if attrIdx < 0 {
-		return nil, nil, moerr.NewInternalErrorNoCtx("catalog entry missing account identity column")
-	}
-	vec := bat.GetVector(int32(attrIdx))
-	var accountIDs []uint32
-	if entry.EntryType != api.Entry_Delete {
-		accountIDs = vector.MustFixedColWithTypeCheck[uint32](vec)
+	accounts, err := catalogAccounts(entry, bat)
+	if err != nil {
+		return nil, nil, err
 	}
 	var order []uint32
 	groups := make(map[uint32][]int64)
 	for row := 0; row < bat.RowCount(); row++ {
-		var accountID uint32
-		if entry.EntryType == api.Entry_Delete {
-			accountID, err = catalog.DecodeLazyCatalogAccountFromCPKey(vec.GetBytesAt(row))
-			if err != nil {
-				return nil, nil, err
-			}
-		} else {
-			accountID = accountIDs[row]
+		accountID, err := accounts.at(row)
+		if err != nil {
+			return nil, nil, err
 		}
 		w := windows[accountID]
 		if (w == nil && !allowedAccounts.contains(accountID)) || (w != nil && w.buffer == nil) {
@@ -306,73 +335,6 @@ func splitLazyCatalogPublishEntry(
 		}
 	}
 	return entries, composeCloseCallback(closeCBs...), nil
-}
-
-func filterLazyCatalogSubscribeInsertOrUpdateEntry(
-	entry api.Entry,
-	allowedAccounts *lazyCatalogAllowedAccounts,
-) (api.Entry, bool, func(), error) {
-	bat, err := catalog.ViewLazyCatalogEntryBatch(entry)
-	if err != nil {
-		return api.Entry{}, false, nil, err
-	}
-	if bat.RowCount() == 0 {
-		return entry, true, nil, nil
-	}
-
-	accountIdx := catalog.FindBatchAttrIndex(entry.Attrs, catalog.SystemDBAttr_AccID)
-	if accountIdx < 0 {
-		return api.Entry{}, false, nil, moerr.NewInternalErrorNoCtxf(
-			"catalog logtail entry %s missing account_id column, attrs=%v",
-			entry.GetEntryType().String(),
-			entry.Attrs,
-		)
-	}
-
-	accounts := vector.MustFixedColWithTypeCheck[uint32](bat.GetVector(int32(accountIdx)))
-	selectedRows := make([]int64, 0, len(accounts))
-	for row, accountID := range accounts {
-		if allowedAccounts.contains(accountID) {
-			selectedRows = append(selectedRows, int64(row))
-		}
-	}
-	return buildFilteredCatalogEntry(entry, bat, selectedRows)
-}
-
-func filterLazyCatalogSubscribeDeleteEntry(
-	entry api.Entry,
-	allowedAccounts *lazyCatalogAllowedAccounts,
-) (api.Entry, bool, func(), error) {
-	bat, err := catalog.ViewLazyCatalogEntryBatch(entry)
-	if err != nil {
-		return api.Entry{}, false, nil, err
-	}
-	if bat.RowCount() == 0 {
-		return entry, true, nil, nil
-	}
-
-	// Insert/update entries use __mo_cpkey_col; tombstone/delete entries
-	// use __mo_%1_pk_val. Both contain the same compound-key bytes.
-	cpkeyIdx := catalog.FindCatalogDeletePKIndex(entry.Attrs)
-	if cpkeyIdx < 0 {
-		return api.Entry{}, false, nil, moerr.NewInternalErrorNoCtxf(
-			"catalog delete logtail entry missing cpkey/pk column, attrs=%v",
-			entry.Attrs,
-		)
-	}
-
-	selectedRows := make([]int64, 0, bat.RowCount())
-	cpkeyVec := bat.GetVector(int32(cpkeyIdx))
-	for row := 0; row < bat.RowCount(); row++ {
-		accountID, err := catalog.DecodeLazyCatalogAccountFromCPKey(cpkeyVec.GetBytesAt(row))
-		if err != nil {
-			return api.Entry{}, false, nil, err
-		}
-		if allowedAccounts.contains(accountID) {
-			selectedRows = append(selectedRows, int64(row))
-		}
-	}
-	return buildFilteredCatalogEntry(entry, bat, selectedRows)
 }
 
 func buildFilteredCatalogEntry(

@@ -137,20 +137,9 @@ func FindBatchAttrIndex(attrs []string, target string) int {
 }
 
 func DecodeLazyCatalogAccountFromCPKey(cpkey []byte) (uint32, error) {
-	tuple, err := types.Unpack(cpkey)
-	if err != nil {
-		return 0, err
-	}
-	if len(tuple) == 0 {
-		return 0, moerr.NewInternalErrorNoCtx("empty catalog cpkey")
-	}
-
-	accountID, ok := tuple[0].(uint32)
+	accountID, ok := types.UnpackUint32Prefix(cpkey)
 	if !ok {
-		return 0, moerr.NewInternalErrorNoCtxf(
-			"unexpected catalog cpkey account type %T",
-			tuple[0],
-		)
+		return 0, moerr.NewInternalErrorNoCtx("invalid catalog cpkey account prefix")
 	}
 	return accountID, nil
 }

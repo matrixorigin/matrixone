@@ -106,7 +106,7 @@ func TestActivationReleasesUnfilteredHistoryBeforeHandoff(t *testing.T) {
 			}, nil
 		},
 	}, false)
-	tail, release, err := s.pullTableLogtail(t.Context(), table, timestamp.Timestamp{}, timestamp.Timestamp{PhysicalTime: 3}, newLazyCatalogAllowedAccounts(10), false)
+	tail, release, err := s.pullTableLogtail(t.Context(), table, timestamp.Timestamp{}, timestamp.Timestamp{PhysicalTime: 3}, newLazyCatalogAllowedAccounts(10))
 	require.NoError(t, err)
 	require.Equal(t, 1, released)
 	require.Len(t, tail.Commands, 2)
@@ -117,13 +117,13 @@ func TestActivationReleasesUnfilteredHistoryBeforeHandoff(t *testing.T) {
 }
 
 func TestFilterLazyCatalogSubscribeRowsInTailCopiesMixedInsertEntry(t *testing.T) {
-	filtered, closeCB, err := filterLazyCatalogSubscribeRowsInTail(logtail.TableLogtail{
+	filtered, closeCB, err := filterLazyCatalogPulledTail(logtail.TableLogtail{
 		Table:       &api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_COLUMNS_ID},
 		CkpLocation: "ckp:should-be-preserved",
 		Commands: []api.Entry{
 			mustCatalogColumnInsertEntry(t, []uint32{0, 10, 20}),
 		},
-	}, newLazyCatalogAllowedAccounts(10), false)
+	}, newLazyCatalogAllowedAccounts(10))
 	require.NoError(t, err)
 	require.NotNil(t, closeCB)
 	if closeCB != nil {
@@ -313,12 +313,12 @@ func TestSessionPrepareLazyCatalogPublishWrapsLeavesNormalTableUntouched(t *test
 }
 
 func TestFilterLazyCatalogSubscribeRowsInTailUsesCPKeyForDelete(t *testing.T) {
-	filtered, closeCB, err := filterLazyCatalogSubscribeRowsInTail(logtail.TableLogtail{
+	filtered, closeCB, err := filterLazyCatalogPulledTail(logtail.TableLogtail{
 		Table: &api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_TABLES_ID},
 		Commands: []api.Entry{
 			mustCatalogTableDeleteEntry(t, []uint32{0, 10}),
 		},
-	}, newLazyCatalogAllowedAccounts(10), false)
+	}, newLazyCatalogAllowedAccounts(10))
 	require.NoError(t, err)
 	require.NotNil(t, closeCB)
 	if closeCB != nil {
@@ -328,54 +328,78 @@ func TestFilterLazyCatalogSubscribeRowsInTailUsesCPKeyForDelete(t *testing.T) {
 	require.Equal(t, []uint32{10}, mustCPKeyAccountsFromEntry(t, filtered.Commands[0]))
 }
 
-func TestFilterLazyCatalogActivationStripsObjectMetaEntries(t *testing.T) {
-	rowEntry := mustCatalogColumnInsertEntry(t, []uint32{10})
-	// Override table ID to mo_tables for this test.
-	rowEntry.TableId = catalog.MO_TABLES_ID
-	objEntry := api.Entry{
-		EntryType:    api.Entry_DataObject,
-		TableId:      catalog.MO_TABLES_ID,
-		DatabaseId:   catalog.MO_CATALOG_ID,
-		TableName:    "mo_tables",
-		DatabaseName: "mo_catalog",
-	}
-	tombEntry := api.Entry{
-		EntryType:    api.Entry_TombstoneObject,
-		TableId:      catalog.MO_TABLES_ID,
-		DatabaseId:   catalog.MO_CATALOG_ID,
-		TableName:    "mo_tables",
-		DatabaseName: "mo_catalog",
-	}
-	// With stripObjectMeta=true (activation), object entries should be dropped.
-	filtered, closeCB, err := filterLazyCatalogSubscribeRowsInTail(logtail.TableLogtail{
-		Table: &api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_TABLES_ID},
+func TestFilterLazyCatalogPullRetainsObjectMetadata(t *testing.T) {
+	tail := logtail.TableLogtail{
+		Table: &api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_COLUMNS_ID},
 		Commands: []api.Entry{
-			objEntry,
-			rowEntry,
-			tombEntry,
+			{EntryType: api.Entry_DataObject},
+			mustCatalogColumnInsertEntry(t, []uint32{10, 20}),
+			{EntryType: api.Entry_TombstoneObject},
 		},
-	}, newLazyCatalogAllowedAccounts(10), true)
-	require.NoError(t, err)
-	if closeCB != nil {
-		t.Cleanup(closeCB)
 	}
-	require.Len(t, filtered.Commands, 1, "only row-level entry should survive")
-	require.Equal(t, api.Entry_Insert, filtered.Commands[0].GetEntryType())
+	filtered, release, err := filterLazyCatalogPulledTail(tail, newLazyCatalogAllowedAccounts(10))
+	require.NoError(t, err)
+	defer closeCallbacks(release)
+	require.Len(t, filtered.Commands, 3)
+	require.Equal(t, api.Entry_DataObject, filtered.Commands[0].EntryType)
+	require.Equal(t, []uint32{10}, mustAccountIDsFromEntry(t, filtered.Commands[1]))
+	require.Equal(t, api.Entry_TombstoneObject, filtered.Commands[2].EntryType)
+}
 
-	// With stripObjectMeta=false (subscribe), object entries should be kept.
-	filtered2, closeCB2, err := filterLazyCatalogSubscribeRowsInTail(logtail.TableLogtail{
-		Table: &api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_TABLES_ID},
-		Commands: []api.Entry{
-			objEntry,
-			rowEntry,
-			tombEntry,
-		},
-	}, newLazyCatalogAllowedAccounts(10), false)
+func TestCatalogFilterConstantAccountColumn(t *testing.T) {
+	mp := mpool.MustNewZero()
+	bat := batch.NewWithSize(1)
+	defer bat.Clean(mp)
+	v, err := vector.NewConstFixed(types.T_uint32.ToType(), uint32(42), 4, mp)
 	require.NoError(t, err)
-	if closeCB2 != nil {
-		t.Cleanup(closeCB2)
+	bat.Vecs[0] = v
+	bat.SetRowCount(4)
+	data, err := batch.Encode(bat)
+	require.NoError(t, err)
+	entry := api.Entry{EntryType: api.Entry_Insert, Attrs: []string{catalog.SystemDBAttr_AccID}, Bat: data}
+	for _, id := range []uint32{0, 42} {
+		filtered, keep, release, err := filterLazyCatalogSubscribeEntry(entry, newLazyCatalogAllowedAccounts(id))
+		defer closeCallbacks(release)
+		require.NoError(t, err)
+		require.Equal(t, id == 42, keep)
+		if keep {
+			got, err := catalog.ViewLazyCatalogEntryBatch(filtered)
+			require.NoError(t, err)
+			require.Equal(t, 4, got.RowCount())
+		}
 	}
-	require.Len(t, filtered2.Commands, 3, "subscribe keeps all entry types")
+}
+
+func TestCatalogFilterRejectsTruncatedAccountKey(t *testing.T) {
+	mp := mpool.MustNewZero()
+	p := types.NewPacker()
+	defer p.Close()
+	p.EncodeUint32(10001)
+	key := p.GetBuf()
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
+	defer bat.Clean(mp)
+	require.NoError(t, vector.AppendBytes(bat.Vecs[0], key[:len(key)-1], false, mp))
+	bat.SetRowCount(1)
+	data, err := batch.Encode(bat)
+	require.NoError(t, err)
+	tail := logtail.TableLogtail{
+		Table: &api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_COLUMNS_ID},
+		Commands: []api.Entry{{
+			EntryType: api.Entry_Delete,
+			Attrs:     []string{catalog.CPrimaryKeyColName},
+			Bat:       data,
+		}},
+	}
+	allowed := newLazyCatalogAllowedAccounts(10001)
+	pull, release, err := filterLazyCatalogPulledTail(tail, allowed)
+	closeCallbacks(release)
+	require.Error(t, err)
+	require.Empty(t, pull.Commands)
+	push, _, release, err := filterLazyCatalogPublishRowsInTail(tail, allowed, nil)
+	closeCallbacks(release)
+	require.Error(t, err)
+	require.Empty(t, push.Commands)
 }
 
 func TestFilterLazyCatalogPublishRowsInTailUsesEntryAccountSummary(t *testing.T) {

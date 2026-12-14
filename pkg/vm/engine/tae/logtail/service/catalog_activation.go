@@ -199,7 +199,7 @@ func (s *LogtailServer) prepareActivation(ctx context.Context, h *catalogActivat
 			}
 			from = from.Next() // TableLogtail includes both endpoints.
 		}
-		tail, release, err := s.pullTableLogtail(pullCtx, table, from, cut, allowed, false)
+		tail, release, err := s.pullTableLogtail(pullCtx, table, from, cut, allowed)
 		if err != nil {
 			closeCallbacks(release)
 			return err

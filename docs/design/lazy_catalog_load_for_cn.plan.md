@@ -83,9 +83,9 @@ message ActivateAccountForCatalogResponse {
 
 ### 过滤
 
-- **subscribe/activation（pulled batch）**：可能混合 account → 用 `batch.Union(sels)` 按 `account_id`/`cpkey` 行级复制。Phase1 在 pull 后**立即**过滤，不进串行 send 路径。Filtered batch 用 cleanup callback 保活，不做 proto-batch deep clone。subscribe 和 activation 都保留共享 object metadata。
+- **subscribe/activation（pulled batch）**：worker 在拉取后按 `account_id` 或删除键的 `uint32` 账户前缀过滤。用位图记录命中行，仅部分命中时生成行号列表并复制。过滤改变结果时，独立编码保留项后立即释放原始批次；未改变时沿用原批次和清理回调。两条路径都保留共享对象元数据，以便清理与 flush 重叠的行。
 - **steady-state push**：有效 entry summary 走整条 keep/drop；无 summary 时按行分组，只输出 allowed account 的单租户 entry。CN 的 per-account DCA 因此不依赖混合 batch 的首行来决定归属。
-- **entry-level summary**（`txn_handle.go`）：`api.Entry` 携带 `lazy_catalog_account_id` + validity bit，仅当 batch 内所有行属于同一 account 时设置。混合 batch（如 restore）不设置。
+- **entry-level summary**（`txn_handle.go`）：只有能证明所有行属于同一账户才设置摘要。混合批次或无法确定归属时不设置；lazy 流逐行校验，账户前缀无效时拒绝该批次并断开受影响的流，不猜测归属。
 
 ### Activation worker
 
@@ -229,7 +229,7 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 
 ## 7. Frontend
 
-`activateAccountCatalogIfNeeded` 对 `accountID==0` 直接返回。`EntireEngine` 必须转发 `TenantCatalogActivator` 接口。
+`engine.AcquireTenantCatalog` 对 sys 直接返回。开启闲置跟踪时持有目标目录到最后一次使用，否则仅激活。`EntireEngine` 转发激活与持有接口。
 
 | 调用位置 | 场景 |
 |---------|------|

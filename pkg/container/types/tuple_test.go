@@ -27,6 +27,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUnpackUint32Prefix(t *testing.T) {
+	p := NewPacker()
+	defer p.Close()
+	for _, want := range []uint32{0, 1, 255, 256, 65535, 65536, 1<<24 - 1, 1 << 24, math.MaxUint32} {
+		p.Reset()
+		p.EncodeUint32(want)
+		key := p.GetBuf()
+		for i := range key {
+			_, ok := UnpackUint32Prefix(key[:i])
+			require.False(t, ok)
+		}
+		got, ok := UnpackUint32Prefix(key)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+		p.EncodeStringType([]byte("tenant\x00db"))
+		got, ok = UnpackUint32Prefix(p.GetBuf())
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	}
+	for _, invalid := range [][]byte{
+		{int32Code, intZeroCode},
+		{uint32Code, intZeroCode - 1},
+		{uint32Code, intZeroCode + 5, 1, 0, 0, 0, 0},
+	} {
+		_, ok := UnpackUint32Prefix(invalid)
+		require.False(t, ok)
+	}
+}
+
 func TestUnpackSingleFloatBits(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

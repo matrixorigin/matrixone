@@ -417,6 +417,23 @@ func decodeUint(code byte, b []byte) (interface{}, int) {
 	}
 }
 
+// UnpackUint32Prefix reads the first field of a SERIAL key without allocating
+// or interpreting the remaining fields. The length byte follows Packer.encodeUint.
+func UnpackUint32Prefix(b []byte) (uint32, bool) {
+	if len(b) < 2 || b[0] != uint32Code {
+		return 0, false
+	}
+	n := int(b[1]) - intZeroCode
+	if n < 0 || n > 4 || len(b) < 2+n {
+		return 0, false
+	}
+	var v uint32
+	for _, x := range b[2 : 2+n] {
+		v = v<<8 | uint32(x)
+	}
+	return v, true
+}
+
 func decodeFloat32(b []byte) (float32, int) {
 	bp := make([]byte, 4)
 	copy(bp, b[1:])
