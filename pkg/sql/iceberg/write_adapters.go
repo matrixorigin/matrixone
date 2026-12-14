@@ -39,7 +39,11 @@ func (r PublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwr
 	if r.DAO == nil {
 		return moerr.NewInvalidInput(ctx, "iceberg publish audit recorder requires a DAO")
 	}
-	return r.DAO.InsertPublishJob(ctx, model.PublishJob{
+	return r.DAO.InsertPublishJob(ctx, publishJobFromAudit(audit))
+}
+
+func publishJobFromAudit(audit icebergwrite.PublishAudit) model.PublishJob {
+	return model.PublishJob{
 		AccountID:       audit.AccountID,
 		JobID:           audit.JobID,
 		SourceDB:        audit.SourceDB,
@@ -58,6 +62,58 @@ func (r PublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwr
 		Status:          audit.Status,
 		ErrorCategory:   audit.ErrorCategory,
 		Version:         1,
+	}
+}
+
+// SQL writers admit the job before any object write. Terminal audit
+// updates that row in place so there is no unprotected gap before publication.
+type publishJobStore interface {
+	AdmitPublishJob(context.Context, model.PublishJob) (string, error)
+	FinishPublishJob(context.Context, model.PublishJob, string) error
+	RemoveRunningPublishJob(context.Context, model.PublishJob, string) error
+}
+
+type runningPublishAuditRecorder struct {
+	store publishJobStore
+	token string
+}
+
+func (r runningPublishAuditRecorder) RecordPublish(ctx context.Context, audit icebergwrite.PublishAudit) error {
+	job := publishJobFromAudit(audit)
+	return retryPublishJobFinalization(ctx, func(ctx context.Context) error {
+		return r.store.FinishPublishJob(ctx, job, r.token)
+	})
+}
+
+// Retry only the local, idempotent metadata mutation. Replaying the external
+// commit after a local transaction error could publish an extra snapshot.
+// Give finalization its own budget so verification or orphan registration
+// cannot use the entire deadline before the first metadata attempt.
+func retryPublishJobFinalization(ctx context.Context, finalize func(context.Context) error) error {
+	recoveryCtx, cancel := icebergwrite.NewRecoveryContext(ctx)
+	defer cancel()
+	var err error
+	for attempt := 0; attempt < 3 && recoveryCtx.Err() == nil; attempt++ {
+		attemptCtx, cancelAttempt := context.WithTimeoutCause(
+			recoveryCtx,
+			icebergwrite.DefaultRecoveryTimeout/3,
+			moerr.NewInternalError(recoveryCtx, "Iceberg publish job finalization attempt timed out"),
+		)
+		err = moerr.AttachCause(attemptCtx, finalize(attemptCtx))
+		cancelAttempt()
+		if err == nil {
+			return nil
+		}
+	}
+	if err == nil {
+		err = context.Cause(recoveryCtx)
+	}
+	return err
+}
+
+func removeRunningPublishJob(ctx context.Context, store publishJobStore, job model.PublishJob, token string) error {
+	return retryPublishJobFinalization(ctx, func(ctx context.Context) error {
+		return store.RemoveRunningPublishJob(ctx, job, token)
 	})
 }
 

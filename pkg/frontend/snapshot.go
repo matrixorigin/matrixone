@@ -2335,7 +2335,7 @@ func recreateTable(
 	if err != nil {
 		if curAccountId == toAccountId && tblInfo.dbName != moCatalog &&
 			moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
-			return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+			return repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo)
 		}
 		return err
 	}
@@ -2343,7 +2343,7 @@ func recreateTable(
 	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
 	}
-	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+	return repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo)
 }
 
 func needSkipDb(dbName string) bool {
