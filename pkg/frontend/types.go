@@ -1461,20 +1461,29 @@ func (ses *feSessionImpl) GetGlobalSysVar(name string) (interface{}, error) {
 	return ses.gSysVars.Get(name), nil
 }
 
-func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interface{}) (err error) {
+func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interface{}) error {
 	name = canonicalSystemVariableName(name)
+	value, err := ses.prepareGlobalSysVar(ctx, name, val)
+	if err != nil {
+		return err
+	}
+	return ses.applyGlobalSysVar(ctx, name, value)
+}
+
+func (ses *Session) prepareGlobalSysVar(ctx context.Context, name string, val any) (any, error) {
+	var err error
 
 	def, ok := gSysVarsDefs[name]
 	if !ok {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 	}
 
 	if def.Scope == ScopeSession {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsSession())
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableIsSession())
 	}
 
 	if !def.GetDynamic() {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
 	}
 
 	// special handle for validate_password.policy
@@ -1492,26 +1501,30 @@ func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interf
 	if invitedlist, ok := val.(string); ok && name == InvitedNodes {
 		err = checkInvitedNodes(ctx, invitedlist)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	if val, err = def.GetType().Convert(val); err != nil {
-		return err
+		return nil, err
 	}
 
 	if name == "wait_timeout" || name == "interactive_timeout" {
 		if err = validateTimeoutLimits(ctx, ses, name, val); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	// save to table first
-	if err = doSetGlobalSystemVariable(ctx, ses, name, val); err != nil {
-		return
+	return val, nil
+}
+
+func (ses *Session) applyGlobalSysVar(ctx context.Context, name string, val any) error {
+	// Save to the table before publishing the global value.
+	if err := doSetGlobalSystemVariable(ctx, ses, name, val); err != nil {
+		return err
 	}
 	ses.gSysVars.Set(name, val)
-	return
+	return nil
 }
 
 func (ses *feSessionImpl) GetSessionSysVars() *SystemVariables {
@@ -1551,8 +1564,55 @@ func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val inter
 	return ses.setSessionSysVar(ctx, name, val, nil)
 }
 
-func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, execCtx *ExecCtx) (err error) {
+func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, execCtx *ExecCtx) error {
 	name = canonicalSystemVariableName(name)
+	value, err := ses.prepareSessionSysVar(ctx, name, val)
+	if err != nil {
+		return err
+	}
+	return ses.applySessionSysVar(ctx, name, value, execCtx)
+}
+
+func (ses *Session) prepareSessionSysVar(ctx context.Context, name string, val any) (any, error) {
+	def, ok := gSysVarsDefs[name]
+	if !ok {
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
+	}
+
+	if def.Scope == ScopeGlobal {
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableIsGlobal())
+	}
+
+	if !def.GetDynamic() {
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
+	}
+
+	val, err := def.GetType().Convert(val)
+	if err != nil {
+		return nil, err
+	}
+
+	if name == "wait_timeout" || name == "interactive_timeout" {
+		if err = validateTimeoutLimits(ctx, ses, name, val); err != nil {
+			return nil, err
+		}
+	}
+
+	// Validate remap_rewrites at SET time so an invalid value is rejected up
+	// front and can never be stored. Without this the value would only fail
+	// later in rewriteSQL, which runs on every statement and would make the
+	// session unable to even clear the bad value.
+	if name == "remap_rewrites" {
+		if err = validateRemapRewrites(ctx, val); err != nil {
+			return nil, err
+		}
+	}
+
+	return val, nil
+}
+
+func (ses *Session) applySessionSysVar(ctx context.Context, name string, val any, execCtx *ExecCtx) (err error) {
+	def := gSysVarsDefs[name]
 	oldMatrixOneNative := false
 	oldOptimizerHints := ""
 	if name == "sql_mode" {
@@ -1563,39 +1623,6 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 			return getErr
 		}
 		oldOptimizerHints, _ = old.(string)
-	}
-
-	def, ok := gSysVarsDefs[name]
-	if !ok {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
-	}
-
-	if def.Scope == ScopeGlobal {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsGlobal())
-	}
-
-	if !def.GetDynamic() {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
-	}
-
-	if val, err = def.GetType().Convert(val); err != nil {
-		return
-	}
-
-	if name == "wait_timeout" || name == "interactive_timeout" {
-		if err = validateTimeoutLimits(ctx, ses, name, val); err != nil {
-			return err
-		}
-	}
-
-	// Validate remap_rewrites at SET time so an invalid value is rejected up
-	// front and can never be stored. Without this the value would only fail
-	// later in rewriteSQL, which runs on every statement and would make the
-	// session unable to even clear the bad value.
-	if name == "remap_rewrites" {
-		if err = validateRemapRewrites(ctx, val); err != nil {
-			return err
-		}
 	}
 
 	foreignKeyChecks := name == "foreign_key_checks"

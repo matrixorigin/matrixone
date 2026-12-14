@@ -678,37 +678,43 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		return SpOk, nil
 	case *tree.SetVar:
 		interpreter.resetProcedureDiagnostics()
+		type userAssignment struct {
+			name, sql string
+			value     any
+		}
+		var pending []userAssignment
 		for _, assign := range st.Assignments {
 			name := assign.Name
 
+			// Keep user variables at their pre-SET values until evaluation succeeds.
 			if !assign.System {
 				value, err := interpreter.GetSimpleExprValueWithSpVar(assign.Value)
 				if err != nil {
 					return SpNotOk, err
 				}
 				setSQL := "set @" + name + " = " + interpreter.GetExprString(assign.Value)
-				if err = interpreter.ses.SetUserDefinedVar(name, value, setSQL); err != nil {
-					return SpNotOk, err
-				}
-				interpreter.setAffectedRows(0)
-			} else {
-				// custom defined variable
-				declaredType, ok := interpreter.GetSpVarType(name)
-				if !ok {
-					return SpNotOk, moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
-				}
-				// get updated value
-				value, err := interpreter.evaluateStoredProcedureExpr(assign.Value, &declaredType)
-				if err != nil {
-					return SpNotOk, err
-				}
-
-				// update local value
-				err = interpreter.SetSpVar(name, value)
-				if err != nil {
-					return SpNotOk, err
-				}
+				pending = append(pending, userAssignment{name: name, sql: setSQL, value: value})
+				continue
 			}
+
+			// Procedure locals retain sequential assignment and declared types.
+			declaredType, ok := interpreter.GetSpVarType(name)
+			if !ok {
+				return SpNotOk, moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
+			}
+			value, err := interpreter.evaluateStoredProcedureExpr(assign.Value, &declaredType)
+			if err != nil {
+				return SpNotOk, err
+			}
+			if err := interpreter.SetSpVar(name, value); err != nil {
+				return SpNotOk, err
+			}
+		}
+		for _, assign := range pending {
+			if err := interpreter.ses.SetUserDefinedVar(assign.name, assign.value, assign.sql); err != nil {
+				return SpNotOk, err
+			}
+			interpreter.setAffectedRows(0)
 		}
 	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
 		if !isDiagnosticsStatement(stmt) {
