@@ -695,6 +695,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 			mrs.AddRow(row)
 			continue
 		}
+		if !isView && len(row) > showTableStatusCollationIdx {
+			if col := showTableStatusCollation(ctx, tableDef); col != "" {
+				row[showTableStatusCollationIdx] = col
+			}
+		}
 		if slices.Contains(needRowsAndSizeTableTypes, tableDef.TableType) {
 			tblNames = append(tblNames, tableName)
 			tblIdxes = append(tblIdxes, i)
@@ -769,6 +774,91 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 		ses.data[idx][7] = indexLengths[tblName]
 	}
 	return nil
+}
+
+const showTableStatusCollationIdx = 13
+
+func showTableStatusCollation(ctx context.Context, tableDef *plan.TableDef) string {
+	if tableDef == nil {
+		return ""
+	}
+	if unsupported := tableDef.GetEnumUnsupportedDefault(); unsupported != nil {
+		if col := strings.TrimSpace(unsupported.GetCollation()); col != "" {
+			return strings.ToLower(col)
+		}
+		if cs := strings.TrimSpace(unsupported.GetCharset()); cs != "" {
+			return defaultCollationForCharset(cs)
+		}
+	}
+	if name := types.EnumCollationName(tableDef.GetDefaultCharset()); name != "" {
+		return name
+	}
+	if createSQL := tableDef.GetCreatesql(); createSQL != "" {
+		if col := collationFromCreateTableSQL(ctx, createSQL); col != "" {
+			return col
+		}
+	}
+	return ""
+}
+
+func defaultCollationForCharset(charset string) string {
+	cs := strings.ToLower(strings.TrimSpace(charset))
+	switch cs {
+	case "utf8mb4", "utf8":
+		return "utf8mb4_bin"
+	case "utf8mb3":
+		return "utf8mb3_general_ci"
+	case "binary":
+		return "binary"
+	case "latin1":
+		return "latin1_swedish_ci"
+	case "ascii":
+		return "ascii_general_ci"
+	case "ucs2":
+		return "ucs2_general_ci"
+	case "utf16":
+		return "utf16_general_ci"
+	case "utf32":
+		return "utf32_general_ci"
+	}
+	for _, c := range Collations {
+		if strings.EqualFold(c.charset, cs) && strings.EqualFold(c.isDefault, "YES") {
+			return c.collationName
+		}
+	}
+	return ""
+}
+
+func collationFromCreateTableSQL(ctx context.Context, createSQL string) string {
+	upper := strings.ToUpper(createSQL)
+	if !strings.Contains(upper, "COLLATE") && !strings.Contains(upper, "CHARSET") && !strings.Contains(upper, "CHARACTER") {
+		return ""
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
+	if err != nil {
+		return ""
+	}
+	defer stmt.Free()
+	ct, ok := stmt.(*tree.CreateTable)
+	if !ok {
+		return ""
+	}
+	var charset, collate string
+	for _, option := range ct.Options {
+		switch opt := option.(type) {
+		case *tree.TableOptionCharset:
+			charset = strings.TrimSpace(opt.Charset)
+		case *tree.TableOptionCollate:
+			collate = strings.TrimSpace(opt.Collate)
+		}
+	}
+	if collate != "" {
+		return strings.ToLower(collate)
+	}
+	if charset != "" {
+		return defaultCollationForCharset(charset)
+	}
+	return ""
 }
 
 // getDataFromPipeline: extract the data from the pipeline.
@@ -1732,6 +1822,9 @@ func writeExplainResult(
 	col1 := new(MysqlColumn)
 	col1.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
 	col1.SetName(explainColName)
+	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+		col1.SetLength(math.MaxUint32)
+	}
 
 	mrs := ses.GetMysqlResultSet()
 	mrs.AddColumn(col1)
