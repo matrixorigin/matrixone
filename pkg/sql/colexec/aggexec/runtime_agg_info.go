@@ -20,33 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
-// singleAggInfo is shared runtime metadata for single-input executors such as window functions.
-type singleAggInfo struct {
-	aggID    int64
-	distinct bool
-	argType  types.Type
-	retType  types.Type
-
-	// emptyNull indicates that whether we should return null for a group without any input value.
-	emptyNull bool
-}
-
-func (info singleAggInfo) String() string {
-	return fmt.Sprintf("{aggID: %d, argType: %s, retType: %s}", info.aggID, info.argType.String(), info.retType.String())
-}
-
-func (info singleAggInfo) AggID() int64 {
-	return info.aggID
-}
-
-func (info singleAggInfo) IsDistinct() bool {
-	return info.distinct
-}
-
-func (info singleAggInfo) TypesInfo() ([]types.Type, types.Type) {
-	return []types.Type{info.argType}, info.retType
-}
-
 // multiAggInfo is shared runtime metadata for multi-input executors.
 type multiAggInfo struct {
 	aggID    int64
