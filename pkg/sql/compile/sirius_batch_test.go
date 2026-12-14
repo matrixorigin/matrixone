@@ -749,7 +749,7 @@ func TestSiriusRuneAndDictPublicationEqualsFlatText(t *testing.T) {
 			want, got := &siriusBatchRecorder{}, &siriusBatchRecorder{}
 			require.NoError(t, publishSiriusBatch(t.Context(), want, text, columns, offsets))
 			bat := source()
-			published, free, err := siriusRuneText(bat, mp)
+			published, free, err := siriusRuneText(bat, mp, false)
 			require.NoError(t, err)
 			require.Equal(t, types.T_char, published.Vecs[2].GetType().Oid)
 			require.NoError(t, publishSiriusBatch(t.Context(), got, published, columns, offsets))
@@ -761,25 +761,36 @@ func TestSiriusRuneAndDictPublicationEqualsFlatText(t *testing.T) {
 			require.Equal(t, before, mp.CurrNB(), "the text and every flatten are freed")
 		})
 	}
+	publish := func(bat *batch.Batch, dict bool) *siriusDecoder {
+		decoder := newSiriusDecoder(t, columns)
+		coalescer := newSiriusCoalescer(mp, 1, columns, dict)
+		defer coalescer.free()
+		published, free, err := siriusRuneText(bat, mp, dict)
+		require.NoError(t, err)
+		defer free()
+		require.NoError(t, coalescer.add(t.Context(), decoder, published))
+		require.NoError(t, coalescer.flush(t.Context(), decoder))
+		require.Equal(t, 1, decoder.published)
+		return decoder
+	}
 	t.Run("coalescer", func(t *testing.T) {
-		publish := func(bat *batch.Batch) *siriusBatchRecorder {
-			recorder := &siriusBatchRecorder{}
-			coalescer := newSiriusCoalescer(mp, 1, columns)
-			defer coalescer.free()
-			published, free, err := siriusRuneText(bat, mp)
-			require.NoError(t, err)
-			defer free()
-			require.NoError(t, coalescer.add(t.Context(), recorder, published))
-			require.NoError(t, coalescer.flush(t.Context(), recorder))
-			require.Equal(t, 1, recorder.published)
-			return recorder
-		}
-		want := publish(text)
+		want := publish(text, false)
 		bat := source()
-		got := publish(bat)
+		got := publish(bat, false)
 		bat.Clean(mp)
 		require.Equal(t, want.vectors, got.vectors)
 		require.Equal(t, before, mp.CurrNB())
+	})
+	t.Run("coalescer keeps DICT", func(t *testing.T) {
+		want := publish(text, false)
+		bat := source()
+		got := publish(bat, true)
+		bat.Clean(mp)
+		require.Equal(t, want.rows, got.rows)
+		// The DICT string, int64 and RUNE1 stay coded, the RUNE1 one as its
+		// text; the flat RUNE2 is published as string offsets.
+		require.Equal(t, []int{siriusVectorDict, siriusVectorDict, siriusVectorDict, siriusVectorStringOffsets}, siriusClasses(got.leases[0]))
+		require.Equal(t, before, mp.CurrNB(), "nothing is flattened")
 	})
 }
 

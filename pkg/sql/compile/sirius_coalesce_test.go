@@ -72,7 +72,7 @@ func TestSiriusCoalescerConcatenatesRowsInNativeLayout(t *testing.T) {
 	second := siriusCoalesceBatch(t, proc.Mp(), []int64{3, 4, 5}, map[int]bool{1: true}, []*string{&b, &c, &a})
 	recorder := &siriusBatchRecorder{}
 	inputs := proc.Mp().CurrNB()
-	coalescer := newSiriusCoalescer(proc.Mp(), 1, siriusCoalesceColumns)
+	coalescer := newSiriusCoalescer(proc.Mp(), 1, siriusCoalesceColumns, false)
 	require.NoError(t, coalescer.add(t.Context(), recorder, first))
 	require.NoError(t, coalescer.add(t.Context(), recorder, second))
 	require.Zero(t, recorder.acquired, "small batches wait for the target")
@@ -119,7 +119,7 @@ func TestSiriusCoalescerChargesBuffersBeforeCopying(t *testing.T) {
 	limited, err := mpool.NewMPool("sirius_coalesce_limit", 1<<20, mpool.NoFixed)
 	require.NoError(t, err)
 	recorder := &siriusBatchRecorder{}
-	coalescer := newSiriusCoalescer(limited, 1, siriusCoalesceColumns)
+	coalescer := newSiriusCoalescer(limited, 1, siriusCoalesceColumns, false)
 	require.NoError(t, coalescer.add(t.Context(), recorder, small))
 	charged := limited.CurrNB()
 	require.Positive(t, charged)
@@ -136,7 +136,7 @@ func TestSiriusCoalescerChargesBuffersBeforeCopying(t *testing.T) {
 func TestSiriusCoalescerPublishesUnbufferableBatchesDirectly(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	recorder := &siriusBatchRecorder{}
-	coalescer := newSiriusCoalescer(proc.Mp(), 1, siriusCoalesceColumns)
+	coalescer := newSiriusCoalescer(proc.Mp(), 1, siriusCoalesceColumns, false)
 	t.Cleanup(coalescer.free)
 
 	huge := strings.Repeat("z", siriusCoalesceTarget)
@@ -157,7 +157,7 @@ func TestSiriusCoalescerPublishesUnbufferableBatchesDirectly(t *testing.T) {
 	notNull := []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_int64), NotNullable: true}}, siriusCoalesceColumns[1]}
 	a := "a"
 	withNull := siriusCoalesceBatch(t, proc.Mp(), []int64{1}, map[int]bool{0: true}, []*string{&a})
-	require.ErrorContains(t, newSiriusCoalescer(proc.Mp(), 1, notNull).add(t.Context(), recorder, withNull), "nonnullable")
+	require.ErrorContains(t, newSiriusCoalescer(proc.Mp(), 1, notNull, false).add(t.Context(), recorder, withNull), "nonnullable")
 
 	recorder.acquireErr = errors.New("no credit")
 	small := siriusCoalesceBatch(t, proc.Mp(), []int64{1}, nil, []*string{&a})
@@ -199,7 +199,7 @@ func TestSiriusCoalescerPublishesEveryRowOnceUnderConcurrency(t *testing.T) {
 			inputs[w] = append(inputs[w], siriusCoalesceBatch(t, proc.Mp(), ints, nil, strs))
 		}
 	}
-	coalescer := newSiriusCoalescer(proc.Mp(), workers, siriusCoalesceColumns)
+	coalescer := newSiriusCoalescer(proc.Mp(), workers, siriusCoalesceColumns, false)
 	defer coalescer.free()
 	var wg sync.WaitGroup
 	errs := make([]error, workers)
