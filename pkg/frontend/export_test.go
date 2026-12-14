@@ -17,6 +17,7 @@ package frontend
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -1240,4 +1241,48 @@ func Test_shouldSplitParquetFile(t *testing.T) {
 			convey.So(result, convey.ShouldBeTrue)
 		})
 	})
+}
+
+func TestJSONLineBinaryExport(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	for _, tc := range []struct {
+		typ  types.T
+		raw  string
+		want string
+	}{
+		{types.T_binary, "\x00\xff", `{"$binary":"AP8="}`},
+		{types.T_varbinary, `\N`, `{"$binary":"XE4="}`},
+		{types.T_blob, "", `{"$binary":""}`},
+		{types.T_varchar, "AP8=", `"AP8="`},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			vec := testutil.NewVector(1, tc.typ.ToType(), mp, false, []string{tc.raw})
+			defer vec.Free(mp)
+			val, err := vectorValueToJSON(vec, 0, nil, nil)
+			require.NoError(t, err)
+			data, err := json.Marshal(val)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, string(data))
+		})
+	}
+}
+
+// Extracting the tagged payload must also work for values wider than the
+// VARCHAR conversion used by TO_BASE64 on the 4.2 branch.
+func TestJSONLineBinaryWideBlob(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	raw := strings.Repeat("a", types.MaxVarcharLen+1) + "END"
+	vec := testutil.NewVector(1, types.T_blob.ToType(), mp, false, []string{raw})
+	defer vec.Free(mp)
+	value, err := vectorValueToJSON(vec, 0, nil, nil)
+	require.NoError(t, err)
+	data, err := json.Marshal(value)
+	require.NoError(t, err)
+	var tag struct {
+		Bytes []byte `json:"$binary"`
+	}
+	require.NoError(t, json.Unmarshal(data, &tag))
+	require.Equal(t, raw, string(tag.Bytes))
 }
