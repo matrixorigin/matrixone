@@ -26,6 +26,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func registerEmptyHistoricalCDCTasks(bh *backgroundExecTest, ts int64) string {
+	query := fmt.Sprintf("select '1' from mo_catalog.mo_cdc_task {MO_TS = %d} limit 1", ts)
+	bh.sql2result[query] = newMrsForRestoreStringRows([]string{"1"}, nil)
+	return query
+}
+
 func TestHistoricalCDCAccountRestorePreflight(t *testing.T) {
 	const schemaQuery = "select attname from mo_catalog.mo_columns {MO_TS = 123} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')"
 	const taskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} limit 1"
