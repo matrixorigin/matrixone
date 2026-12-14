@@ -325,7 +325,50 @@ func TestTableChangeStreamDeadlockAutomaticallyReplaysRange(t *testing.T) {
 	require.Equal(t, calls[1].to, watermark)
 }
 
+// Order the wire response before or after the transaction manager's first
+// Error check without changing the real sinker's command and error handling.
+type beginTimingSinker struct {
+	*mysqlSinker2
+	early        bool
+	beginChecked chan struct{}
+	checkPending bool
+}
+
+func (s *beginTimingSinker) SendBegin() {
+	s.mysqlSinker2.SendBegin()
+	if s.early {
+		s.SendDummy()
+	} else {
+		s.checkPending = true
+	}
+}
+
+func (s *beginTimingSinker) Error() error {
+	err := s.mysqlSinker2.Error()
+	if s.checkPending {
+		s.checkPending = false
+		s.beginChecked <- struct{}{}
+	}
+	return err
+}
+
 func TestTableChangeStreamBeginErrorOverMySQL(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		hint engine.ChangesHandle_Hint
+	}{
+		{"snapshot", engine.ChangesHandle_Snapshot},
+		{"incremental", engine.ChangesHandle_Tail_done},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("early", func(t *testing.T) { testTableChangeStreamBeginErrorOverMySQL(t, mode.hint, true) })
+			t.Run("late", func(t *testing.T) { testTableChangeStreamBeginErrorOverMySQL(t, mode.hint, false) })
+		})
+	}
+}
+
+func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesHandle_Hint, early bool) {
+	t.Helper()
 	const busy = moerr.ErrAllCNServersBusy
 	for _, tc := range []struct {
 		name      string
@@ -352,10 +395,18 @@ func TestTableChangeStreamBeginErrorOverMySQL(t *testing.T) {
 			from := types.BuildTS(10, 0)
 			updater.watermarks[updater.keyString(key)] = from
 			beforeCommit := make(chan types.TS, 1)
+			beginChecked := make(chan struct{}, 1)
 			begins := 0
 			server := startFakeMySQLServer(t, func(query string) uint16 {
 				switch query {
 				case "START TRANSACTION":
+					if !early {
+						select {
+						case <-beginChecked:
+						case <-ctx.Done():
+							return tc.beginCode
+						}
+					}
 					begins++
 					if begins <= tc.failures {
 						return tc.beginCode
@@ -385,7 +436,10 @@ func TestTableChangeStreamBeginErrorOverMySQL(t *testing.T) {
 			require.NoError(t, err)
 			ar := h.NewActiveRoutine()
 			sinkWatermark := &CDCWatermarkUpdater{cacheCommitted: map[WatermarkKey]types.TS{*key: from}}
-			sinker := NewMysqlSinker2(&Executor{conn: db}, 1, "task1", h.stream.tableInfo, sinkWatermark, builder, ar)
+			sinker := &beginTimingSinker{
+				mysqlSinker2: NewMysqlSinker2(&Executor{conn: db}, 1, "task1", h.stream.tableInfo, sinkWatermark, builder, ar),
+				early:        early, beginChecked: beginChecked,
+			}
 			h.stream.sinker = sinker
 			h.stream.txnManager.sinker = sinker
 			h.stream.dataProcessor.sinker = sinker
@@ -397,12 +451,12 @@ func TestTableChangeStreamBeginErrorOverMySQL(t *testing.T) {
 			h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
 				require.Equal(t, from, start, "replay must start at the unadvanced checkpoint")
 				return newImmediateChangesHandle([]changeBatch{{
-					insert: createTestBatch(t, h.MP(), end, []int32{1, 2}), hint: engine.ChangesHandle_Snapshot,
+					insert: createTestBatch(t, h.MP(), end, []int32{1, 2}), hint: hint,
 				}}), nil
 			})
 			streamErr := h.RunStream(ar)
 			calls := h.CollectCallsSnapshot()
-			require.Len(t, calls, tc.begins, "each BEGIN must correspond to a collection of the same range")
+			require.Len(t, calls, tc.begins, "collect once per attempt")
 			for _, call := range calls {
 				require.Equal(t, calls[0], call)
 			}
@@ -440,6 +494,7 @@ func TestTableChangeStreamBeginErrorOverMySQL(t *testing.T) {
 			for _, query := range queries[:tc.begins] {
 				require.Equal(t, "START TRANSACTION", query)
 			}
+			require.Zero(t, h.MP().CurrNB(), "attempts must release their change batches")
 		})
 	}
 }

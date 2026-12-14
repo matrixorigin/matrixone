@@ -541,6 +541,13 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 				return
 			}
 
+			// If BEGIN failed before the tracker became active, cleanup had
+			// nothing to roll back. Release that error so replay can send a
+			// new BEGIN while retaining the original error in stream state.
+			if tracker := s.txnManager.GetTracker(); tracker != nil && !tracker.hasBegin && errors.Is(s.sinker.Error(), err) {
+				s.sinker.ClearError()
+			}
+
 			// Apply exponential backoff: wait before next retry
 			// Use nextRetryDelay if calculated, otherwise use frequency
 			backoffDelay := nextRetryDelay

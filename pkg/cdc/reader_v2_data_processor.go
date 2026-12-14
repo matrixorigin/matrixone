@@ -125,6 +125,7 @@ func (dp *DataProcessor) ProcessChange(ctx context.Context, data *ChangeData) er
 			zap.String("table", dp.tableName),
 			zap.Error(err),
 		)
+		data.Clean(dp.mp)
 		return err
 	}
 
@@ -191,6 +192,7 @@ func (dp *DataProcessor) processSnapshot(ctx context.Context, data *ChangeData) 
 					zap.String("table", dp.tableName),
 					zap.Error(err),
 				)
+				data.Clean(dp.mp)
 				return err
 			}
 		}

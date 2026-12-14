@@ -494,12 +494,14 @@ func TestDataProcessor_ProcessChange_SinkerError(t *testing.T) {
 
 	data := &ChangeData{
 		Type:        ChangeTypeSnapshot,
-		InsertBatch: &batch.Batch{},
+		InsertBatch: createTestBatch(t, mp, types.BuildTS(1, 0), []int32{1}),
 	}
 
 	err = dp.ProcessChange(ctx, data)
 
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, sinker.err)
+	assert.Nil(t, data.InsertBatch)
+	assert.Zero(t, mp.CurrNB())
 	assert.Equal(t, 0, len(sinker.sinkCalls)) // Should not sink
 }
 
