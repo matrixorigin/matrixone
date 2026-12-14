@@ -294,6 +294,26 @@ execute temporal_alias_order;
 2  ¦  2024-02-29 23:59:59.500000000
 deallocate prepare temporal_alias_order;
 drop table temporal_text_values;
+create table mixed_temporal_values(id int primary key, d date, dt6 datetime(6));
+insert into mixed_temporal_values values (1,'2024-02-29','2024-02-29 23:59:59.500000'), (2,'2024-01-31','2024-01-31 23:59:59.500000');
+select id, cast(case when id=1 then d else dt6 end as signed) as outer_cast, case when id=1 then cast(d as signed) else cast(dt6 as signed) end as branch_cast from mixed_temporal_values order by id;
+➤ id[4,32,0]  ¦  outer_cast[-5,64,0]  ¦  branch_cast[-5,64,0]  𝄀
+1  ¦  20240229  ¦  20240229  𝄀
+2  ¦  20240201000000  ¦  20240201000000
+select cast(case when id=1 then cast(d as datetime(6)) else dt6 end as signed) as widened, case when id=1 then d else dt6 end as raw_case from mixed_temporal_values where id=1;
+➤ widened[-5,64,0]  ¦  raw_case[93,26,0]  𝄀
+20240229000000  ¦  2024-02-29 00:00:00
+select id, cast(if(id=2,dt6,d) as unsigned) as mixed_if, cast(case when id=1 then d when id=0 then cast(cast(9223372036854775807 + cast(id as signed) as char) as datetime(6)) end as unsigned) as guarded_case from mixed_temporal_values order by id;
+➤ id[4,32,0]  ¦  mixed_if[-5,64,0]  ¦  guarded_case[-5,64,0]  𝄀
+1  ¦  20240229  ¦  20240229  𝄀
+2  ¦  20240201000000  ¦  null
+select cast(raw_case as char) as raw_case, cast(raw_case as signed) as projected_cast from (select case when id=1 then d else dt6 end as raw_case from mixed_temporal_values where id=1) as q;
+➤ raw_case[12,65535,0]  ¦  projected_cast[-5,64,0]  𝄀
+2024-02-29 00:00:00.000000  ¦  20240229000000
+create table mixed_temporal_output as select case when id=1 then d else dt6 end as raw_case from mixed_temporal_values;
+select column_type, datetime_precision from information_schema.columns where table_schema=database() and table_name='mixed_temporal_output';
+➤ column_type[12,65535,0]  ¦  datetime_precision[-5,64,0]  𝄀
+datetime(6)  ¦  6
 drop database temporal_integer_cast;
 set time_zone = @temporal_integer_saved_zone;
 set session sql_mode = @temporal_integer_saved_mode;

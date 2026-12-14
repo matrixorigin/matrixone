@@ -4175,6 +4175,8 @@ func TestBuildCTASConsumesOutputColumnProvenance(t *testing.T) {
 		wantDefault string
 	}{
 		{name: "direct alias", selectSQL: "select n_nationkey as k from nation", wantDefault: "7"},
+		{name: "paged with", selectSQL: "with w as (select 1) (select n_nationkey as k from nation limit 3) limit 2", wantDefault: "7"},
+		{name: "paged cte", selectSQL: "with d as (select n_nationkey as k from nation) (select k from d limit 3) limit 2"},
 		{name: "derived", selectSQL: "select k from (select n_nationkey as k from nation) d"},
 		{name: "cte", selectSQL: "with d as (select n_nationkey as k from nation) select k from d"},
 		{name: "expression", selectSQL: "select n_nationkey + 0 as k from nation"},
@@ -5114,8 +5116,11 @@ func TestBuildLockTables(t *testing.T) {
 	ctx.EXPECT().GetRootSql().Return(sql2).AnyTimes()
 	stmt2, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql2, 1)
 	assert.NoError(t, err)
-	_, err = buildLockTables(stmt2.(*tree.LockTableStmt), ctx)
-	assert.Error(t, err)
+	_, err = BuildPlan(ctx, stmt2, false, nil)
+	var missingTable *moerr.Error
+	require.ErrorAs(t, err, &missingTable)
+	require.Equal(t, moerr.ErrNoSuchTable, missingTable.ErrorCode())
+	require.Equal(t, uint16(1146), missingTable.MySQLCode())
 
 	store["db.t2"] = arg{
 		&plan.ObjectRef{},

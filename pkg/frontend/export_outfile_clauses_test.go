@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -36,6 +37,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 )
@@ -1375,18 +1378,15 @@ func TestOutfileNullMarkerEnclosureCollisionSimulation(t *testing.T) {
 			{"enclosure quote, hash escape", '#', '"', "\\N\n"},
 			{"enclosure N, hash escape", '#', 'N', "\\N\n"},
 			{"enclosure N, default escape", '\\', 'N', "\\N\n"},
-			{"enclosure equals escape hash", '#', '#', "#\\N#\n"},
-			{"enclosure equals escape backslash", '\\', '\\', "\\\\N\\\n"},
+			{"enclosure equals escape hash", '#', '#', "NULL\n"},
+			{"enclosure equals escape backslash", '\\', '\\', "NULL\n"},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				ep := newGuardCfg(c.escape, c.enclose)
 				var buf bytes.Buffer
 				require.NoError(t, formatOutputNull(ep, []byte("\n"), c.enclose, true, &buf))
 				require.Equal(t, c.emitted, buf.String())
-				parser, err := csvparser.NewCSVParser(&csvparser.CSVConfig{
-					FieldsTerminatedBy: ",", FieldsEscapedBy: string(c.escape), FieldsEnclosedBy: string(c.enclose),
-					LinesTerminatedBy: "\n", Null: []string{`\N`}, UnescapedQuote: true,
-				}, bytes.NewReader(buf.Bytes()), csvparser.ReadBlockSize, false)
+				parser, err := csvparser.NewCSVParser(ep.csvEmissionConfig(), bytes.NewReader(buf.Bytes()), csvparser.ReadBlockSize, false)
 				require.NoError(t, err)
 				row, err := parser.Read(nil)
 				require.NoError(t, err)
@@ -1436,28 +1436,9 @@ func TestOutfileNullMarkerEnclosureCollisionSimulation(t *testing.T) {
 	})
 }
 
-// TestOutfileEscapeEqualsEnclosureSimulation pins the value-level round-trip
-// simulation: with ENCLOSED BY equal to ESCAPED BY, whether an encoded field
-// survives LOAD's enclosure scan is real parser behavior, not a static rule
-// (mid-value CR under 'r' parses while a trailing CR opens an unterminated
-// quoted field — the generated escape payload letter collides with the
-// escape byte itself). formatOutputString replays the emission through the
-// loader's own parser settings and rejects what does not come back
-// byte-identical — through both CSV writers, BIT included.
+// TestOutfileEscapeEqualsEnclosureSimulation pins replay of the exact bytes
+// written for explicit and implicit shared escape/enclosure bytes.
 func TestOutfileEscapeEqualsEnclosureSimulation(t *testing.T) {
-	t.Run("rejections", func(t *testing.T) {
-		// The reviewer's exact probe: VARCHAR bytes 61 0D (a trailing CR)
-		// under ENCLOSED BY 'r' ESCAPED BY 'r'. The writer's own encoding
-		// (double escape prefix plus the translated 'r') leaves an
-		// ambiguous run of r-bytes that LOAD's enclosure scan cannot
-		// resolve — reject instead of publishing an unparsable file.
-		ep := newOutfileExportConfig(tree.NewFields(",", false, 'r', 'r'), nil, "\n")
-		ep.ctx = context.Background()
-		var buf bytes.Buffer
-		require.ErrorContains(t, formatOutputString(ep, []byte{0x61, 0x0d}, []byte("\n"), 'r', false, true, &buf),
-			"when ENCLOSED BY and ESCAPED BY are the same character 'r'")
-	})
-
 	t.Run("translated-escape guard layers above", func(t *testing.T) {
 		// A literal 'r' inside the value was already rejected by the
 		// translated-escape rule before the simulation runs.
@@ -1479,10 +1460,13 @@ func TestOutfileEscapeEqualsEnclosureSimulation(t *testing.T) {
 			tmp     []byte
 			emitted string
 		}{
-			{"mid-value CR under r", 'r', 'r', []byte{0x61, 0x0d, 0x62}, "rarrrbr\n"},
+			{"mid-value CR under r", 'r', 'r', []byte{0x61, 0x0d, 0x62}, "ra\rbr\n"},
+			{"last-value CR under r", 'r', 'r', []byte{0x61, 0x0d}, "ra\rr\n"},
+			{"literal quote doubles once", '"', '"', []byte(`a"b`), "\"a\"\"b\"\n"},
+			{"literal backslash-N under quote", '"', '"', []byte(`\N`), "\"\\N\"\n"},
 			{"plain value under r", 'r', 'r', []byte("ab"), "rabr\n"},
-			{"mid-value CR under hash", '#', '#', []byte{0x61, 0x0d, 0x62}, "#a##rb#\n"},
-			{"mid-value CR under backslash", '\\', '\\', []byte{0x61, 0x0d, 0x62}, "\\a\\\\rb\\\n"},
+			{"mid-value CR under hash", '#', '#', []byte{0x61, 0x0d, 0x62}, "#a\rb#\n"},
+			{"mid-value CR under backslash", '\\', '\\', []byte{0x61, 0x0d, 0x62}, "\\a\rb\\\n"},
 			{"mid-value TAB stays raw under backslash", '\\', '\\', []byte("a\tb"), "\\a\tb\\\n"},
 			{"raw LF under n", 'n', 'n', []byte("a\nb"), "na\nbn\n"},
 			{"different enclosure escapes r", 'r', '"', []byte{0x61, 0x0d, 0x62}, "arrb\n"},
@@ -1493,10 +1477,7 @@ func TestOutfileEscapeEqualsEnclosureSimulation(t *testing.T) {
 				var buf bytes.Buffer
 				require.NoError(t, formatOutputString(ep, c.tmp, []byte("\n"), c.enclose, false, true, &buf))
 				require.Equal(t, c.emitted, buf.String())
-				parser, err := csvparser.NewCSVParser(&csvparser.CSVConfig{
-					FieldsTerminatedBy: ",", FieldsEscapedBy: string(c.escape), FieldsEnclosedBy: string(c.enclose),
-					LinesTerminatedBy: "\n", Null: []string{`\N`}, UnescapedQuote: true,
-				}, bytes.NewReader(buf.Bytes()), csvparser.ReadBlockSize, false)
+				parser, err := csvparser.NewCSVParser(ep.csvEmissionConfig(), bytes.NewReader(buf.Bytes()), csvparser.ReadBlockSize, false)
 				require.NoError(t, err)
 				row, err := parser.Read(nil)
 				require.NoError(t, err)
@@ -1512,7 +1493,7 @@ func TestOutfileEscapeEqualsEnclosureSimulation(t *testing.T) {
 		ep.ctx = context.Background()
 		require.Equal(t, "\n", string(ep.csvNormalizedRecordTerm()))
 		// The NULL variant accepts a parsable marker.
-		require.True(t, ep.csvFieldEmissionParses([]byte("#\\N#"), ep.csvNormalizedRecordTerm(), true, nil, true))
+		require.True(t, ep.csvFieldEmissionParses([]byte("NULL"), ep.csvNormalizedRecordTerm(), true, nil, true))
 		// Trailing records fail the exactly-one-record requirement.
 		require.False(t, ep.csvFieldEmissionParses([]byte("#a#\n#b#"), ep.csvNormalizedRecordTerm(), true, []byte("a"), false))
 	})
@@ -1589,7 +1570,7 @@ func TestOutfileEscapeEqualsEnclosureSimulation(t *testing.T) {
 		require.ErrorContains(t, err, "unterminated quoted field")
 	})
 
-	t.Run("batch writer aborts on a trailing-CR BIT value", func(t *testing.T) {
+	t.Run("batch writer preserves a trailing-CR BIT value", func(t *testing.T) {
 		mp := mpool.MustNewZero()
 		defer func() { require.Zero(t, mp.CurrNB()) }()
 		bat := batch.NewWithSize(2)
@@ -1605,7 +1586,8 @@ func TestOutfileEscapeEqualsEnclosureSimulation(t *testing.T) {
 		ch := make(chan *BatchByte, 1)
 		constructByte(ep.ctx, &backSession{feSessionImpl: feSessionImpl{pool: mp}}, bat, 0, ch, ep)
 		result := <-ch
-		require.ErrorContains(t, result.err, "when ENCLOSED BY and ESCAPED BY are the same character")
+		require.NoError(t, result.err)
+		require.Equal(t, "p:r1r,ra\rr\n", string(result.writeByte))
 	})
 
 	t.Run("batch writer keeps a control-free BIT value", func(t *testing.T) {
@@ -1636,7 +1618,7 @@ func TestOutfileEscapeEqualsEnclosureSimulation(t *testing.T) {
 		require.Equal(t, "ab", row[1].Val)
 	})
 
-	t.Run("result-set writer aborts on a trailing-CR BIT value", func(t *testing.T) {
+	t.Run("result-set writer accepts a trailing-CR BIT value", func(t *testing.T) {
 		mrs := &MysqlResultSet{}
 		id := new(MysqlColumn)
 		id.SetName("id")
@@ -1651,7 +1633,14 @@ func TestOutfileEscapeEqualsEnclosureSimulation(t *testing.T) {
 		ep := selectIntoOutfileConfig(",", 'r', 'r', "p:", "\n")
 		ep.ctx = context.Background()
 		ep.mrs = mrs
-		require.ErrorContains(t, exportDataFromResultSetToCSVFile(ep), "when ENCLOSED BY and ESCAPED BY are the same character")
+		var output []byte
+		stubs := gostub.Stub(&writeDataToCSVFile, func(_ *ExportConfig, row []byte) error {
+			output = append(output, row...)
+			return nil
+		})
+		defer stubs.Reset()
+		require.NoError(t, exportDataFromResultSetToCSVFile(ep))
+		require.Equal(t, "p:r1r,ra\rr\n", string(output))
 	})
 }
 
@@ -1855,10 +1844,10 @@ func TestOutfileEmissionSimulatorPoolDeterminism(t *testing.T) {
 		accept   bool
 	}{
 		{"plain enclosed value", "#ab#", "ab", false, true},
-		{"CR triple inside enclosure", "#a##r#", "a\r", false, true},
-		{"NULL marker inside enclosure", "#\\N#", "", true, true},
+		{"doubled enclosure", "#a##r#", "a#r", false, true},
+		{"bare NULL marker", "NULL", "", true, true},
 		{"text value fails the NULL check", "#ab#", "", true, false},
-		{"NULL marker fails the value check", "#\\N#", "ab", false, false},
+		{"quoted backslash-N is text", "#\\N#", `\N`, false, true},
 		{"unterminated enclosure scans to an error", "#a", "", false, false},
 		{"extra record is rejected", "#a#\n#b#", "a", false, false},
 	}
@@ -2090,14 +2079,11 @@ func BenchmarkOutfileEmissionSimulation(b *testing.B) {
 	ep := newOutfileExportConfig(tree.NewFields(",", false, '#', '#'), nil, "\n")
 	term := ep.csvNormalizedRecordTerm()
 	field := []byte("#a##r#")
-	want := []byte{'a', '\r'}
+	want := []byte("a#r")
 
 	b.Run("fresh parser per cell (pre-pool shape)", func(b *testing.B) {
 		b.ReportAllocs()
-		cfg := &csvparser.CSVConfig{
-			FieldsTerminatedBy: ",", FieldsEnclosedBy: "#", FieldsEscapedBy: "#",
-			LinesTerminatedBy: "\n", Null: []string{`\N`}, UnescapedQuote: true,
-		}
+		cfg := ep.csvEmissionConfig()
 		for i := 0; i < b.N; i++ {
 			p, err := csvparser.NewCSVParser(cfg, bytes.NewReader(append(append([]byte{}, field...), term...)), csvparser.ReadBlockSize, false)
 			if err != nil {
@@ -2117,4 +2103,78 @@ func BenchmarkOutfileEmissionSimulation(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestOutfileExplicitSharedEscapeWriterParity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		enclosure *tree.EnclosedBy
+		escape    byte
+		value     any
+		want      string
+		wantNull  bool
+		wantErr   string
+	}{
+		{name: "empty enclosure", enclosure: &tree.EnclosedBy{}, escape: '"', value: "a\rb", want: "1,a\"rb\n"},
+		{name: "omitted enclosure", escape: '"', value: "a\rb", want: "\"1\",\"a\"\"rb\"\n"},
+		{name: "explicit shared quote", enclosure: &tree.EnclosedBy{Value: '"'}, escape: '"', value: "a\rb", want: "\"1\",\"a\rb\"\n"},
+		{name: "shared L NULL", enclosure: &tree.EnclosedBy{Value: 'L'}, escape: 'L', want: "L1L,NULLL\n", wantNull: true},
+		{name: "shared U NULL", enclosure: &tree.EnclosedBy{Value: 'U'}, escape: 'U', want: "U1U,NULL\n", wantNull: true},
+		{name: "shared N NULL", enclosure: &tree.EnclosedBy{Value: 'N'}, escape: 'N', wantErr: "a NULL value cannot round-trip with FIELDS ESCAPED BY 'N'"},
+		{name: "shared L literal NULL", enclosure: &tree.EnclosedBy{Value: 'L'}, escape: 'L', value: "NULL", want: "L1L,LNULLLLL\n"},
+	} {
+		for _, writer := range []string{"batch", "result-set"} {
+			t.Run(tc.name+"/"+writer, func(t *testing.T) {
+				ep := selectIntoOutfileConfig(",", 0, tc.escape, "", "\n")
+				ep.ctx = t.Context()
+				sql := fmt.Sprintf("select 1 into outfile 'out.csv' fields terminated by ',' escaped by '%c'", tc.escape)
+				if tc.enclosure != nil {
+					enclosure := ""
+					if tc.enclosure.Value != 0 {
+						enclosure = string(tc.enclosure.Value)
+					}
+					sql += fmt.Sprintf(" enclosed by '%s'", enclosure)
+				}
+				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+				require.NoError(t, err)
+				ep.userConfig.Fields = stmt.(*tree.Select).Ep.Fields
+				var output []byte
+				if writer == "batch" {
+					mp := mpool.MustNewZero()
+					defer func() { require.Zero(t, mp.CurrNB()) }()
+					bat := newIdNameBatch(t, mp, tc.value)
+					defer bat.Clean(mp)
+					ch := make(chan *BatchByte, 1)
+					constructByte(ep.ctx, &backSession{feSessionImpl: feSessionImpl{pool: mp}}, bat, 0, ch, ep)
+					result := <-ch
+					output, err = result.writeByte, result.err
+				} else {
+					var buf bytes.Buffer
+					old := Write
+					Write = func(_ *ExportConfig, data []byte) (int, error) { return buf.Write(data) }
+					defer func() { Write = old }()
+					ep.mrs.Data = [][]any{{int32(1), tc.value}}
+					err = exportDataFromResultSetToCSVFile(ep)
+					output = buf.Bytes()
+				}
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					require.Empty(t, output)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.want, string(output))
+				parser, err := csvparser.NewCSVParser(ep.csvEmissionConfig(), bytes.NewReader(output), csvparser.ReadBlockSize, false)
+				require.NoError(t, err)
+				row, err := parser.Read(nil)
+				require.NoError(t, err)
+				require.Len(t, row, 2)
+				require.Equal(t, "1", row[0].Val)
+				require.Equal(t, tc.wantNull, row[1].IsNull)
+				if !tc.wantNull {
+					require.Equal(t, tc.value, row[1].Val)
+				}
+			})
+		}
+	}
 }

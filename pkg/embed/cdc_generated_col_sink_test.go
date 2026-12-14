@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	runtime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -43,7 +44,7 @@ import (
 // owning CN to scan its real catalog. No detector reset or private cluster is
 // needed. The original row, error, and durable watermark assertions still
 // prove pipeline behavior; a completed scan alone is never a success oracle.
-func discoverGeneratedCDCTask(t *testing.T, ctx context.Context, db *sql.DB, cnID, task string) {
+func discoverGeneratedCDCTask(t *testing.T, ctx context.Context, db *sql.DB, cnID, task string) string {
 	t.Helper()
 	detector := cdc.GetTableDetector(cnID)
 	var id string
@@ -58,7 +59,7 @@ func discoverGeneratedCDCTask(t *testing.T, ctx context.Context, db *sql.DB, cnI
 		return readWatermarks() == nil && (watermarks > 0 || detector.IsTaskRegistered(id))
 	}, 45*time.Second, 100*time.Millisecond, "CDC task %s must register for table discovery", task)
 	if watermarks > 0 {
-		return
+		return id
 	}
 	if err := cdc.RunTableDetectorScanForTest(cnID); err != nil {
 		// A normal scan may have completed/unregistered the task between
@@ -67,6 +68,28 @@ func discoverGeneratedCDCTask(t *testing.T, ctx context.Context, db *sql.DB, cnI
 		require.NoError(t, readWatermarks())
 		require.Positivef(t, watermarks, "CDC task %s: forced real scan failed: %v", task, err)
 	}
+	return id
+}
+
+// These value checks need durable progress, not a particular cron interval.
+// Drain the real updater once and only accept a committed catalog watermark.
+// A reader that has not enqueued the write yet still has to catch up normally.
+func awaitGeneratedCheckpoint(t *testing.T, ctx context.Context, cn ServiceOperator, timeout time.Duration, fence types.TS, read func(context.Context) (string, error)) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	updater := cdc.CDCWatermarkUpdaterFromRuntime(runtime.ServiceRuntime(cn.ServiceID()))
+	require.NotNil(t, updater)
+	require.NoError(t, updater.ForceFlush(ctx))
+	var wm string
+	var readErr error
+	err := util.RetryWithInterval(ctx, func() (bool, error) {
+		wm, readErr = read(ctx)
+		ts, ok := parseFenceTS(wm)
+		return readErr == nil && ok && !ts.IsEmpty() && !ts.LT(&fence), nil
+	}, 300*time.Millisecond)
+	require.NoError(t, err, "durable watermark %q must cover %s (last read error: %v)", wm, fence.ToString(), readErr)
+	return wm
 }
 
 type genSinkRow struct {
@@ -1326,16 +1349,6 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.NoError(t, execSQL(ctx, db, "CREATE PITR cdc_rp_pitr FOR DATABASE cdc_rp_src RANGE 2 'h'"))
 		defer cleanupExec("drop pitr", "DROP PITR IF EXISTS cdc_rp_pitr")()
 		uri := fmt.Sprintf("mysql://dump:111@127.0.0.1:%d", port)
-		watermarkFor := func(task string) string {
-			var wm sql.NullString
-			qErr := db.QueryRowContext(ctx,
-				"SELECT w.watermark FROM mo_catalog.mo_cdc_watermark AS w JOIN mo_catalog.mo_cdc_task AS t "+
-					"ON t.account_id = w.account_id AND t.task_id = w.task_id WHERE t.task_name = ?", task).Scan(&wm)
-			if qErr != nil || !wm.Valid || wm.String == "" || wm.String == "0-0" {
-				return ""
-			}
-			return wm.String
-		}
 		// Every positive checkpoint below is bound to the ACTUAL WRITE'S OWN
 		// retained commit stamp from an explicit internal transaction (the
 		// same in-repo pattern the fence fixture uses), never to a nonzero
@@ -1363,60 +1376,45 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 			return types.BuildTS(commitTS.PhysicalTime, uint32(commitTS.LogicalTime))
 		}
 		checkpointAtLeast := func(task, phase string, commitTS types.TS) {
-			require.Eventually(t, func() bool {
-				wm := watermarkFor(task)
-				if wm == "" {
-					return false
-				}
-				ts, parsed := parseFenceTS(wm)
-				return parsed && !ts.IsEmpty() && !ts.LT(&commitTS)
-			}, 120*time.Second, 500*time.Millisecond,
-				"the durable checkpoint must be acknowledged at or past the actual write commit: task=%s phase=%s commit=%s",
-				task, phase, commitTS.ToString())
-			t.Logf("checkpoint bound: task=%s phase=%s write_commit=%s checkpoint=%q",
-				task, phase, commitTS.ToString(), watermarkFor(task))
+			t.Helper()
+			wm := awaitGeneratedCheckpoint(t, ctx, cn, 120*time.Second, commitTS, func(wait context.Context) (string, error) {
+				var wm sql.NullString
+				err := db.QueryRowContext(wait,
+					"SELECT w.watermark FROM mo_catalog.mo_cdc_watermark AS w JOIN mo_catalog.mo_cdc_task AS t "+
+						"ON t.account_id = w.account_id AND t.task_id = w.task_id WHERE t.task_name = ?", task).Scan(&wm)
+				return wm.String, err
+			})
+			t.Logf("checkpoint bound: task=%s phase=%s write_commit=%s checkpoint=%q", task, phase, commitTS.ToString(), wm)
 		}
 		// Capture the task identity while its catalog row still exists. A
 		// watermark row proves an initial pipeline effect, while the copied
 		// rows and commit-bound checkpoint prove actual stream execution.
-		resolveTaskID := func(task string) string {
-			t.Helper()
-			var id string
-			require.Eventuallyf(t, func() bool {
-				return db.QueryRowContext(ctx,
-					"SELECT task_id FROM mo_catalog.mo_cdc_task WHERE task_name = ?", task).Scan(&id) == nil
-			}, 10*time.Second, 200*time.Millisecond,
-				"the %s task row must exist to bind its real identity", task)
-			require.NotEmpty(t, id)
-			return id
-		}
 		awaitTaskReady := func(task string) string {
-			discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), task)
 			t.Helper()
-			id := resolveTaskID(task)
-			require.Eventuallyf(t, func() bool {
+			id := discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), task)
+			require.NotEmpty(t, id)
+			wait, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			err := util.RetryWithInterval(wait, func() (bool, error) {
 				var n int
-				return db.QueryRowContext(ctx,
-					"SELECT COUNT(*) FROM mo_catalog.mo_cdc_watermark WHERE task_id = ?", id).Scan(&n) == nil && n >= 1
-			}, 45*time.Second, 300*time.Millisecond,
-				"the %s task (id %s) must register its pipeline effect (its watermark row) before this scenario writes; that row predates completed admission, so this is only a precondition - real attachment stays proven by the row-copy and the checkpoint bound below", task, id)
+				err := db.QueryRowContext(wait, "SELECT COUNT(*) FROM mo_catalog.mo_cdc_watermark WHERE task_id = ?", id).Scan(&n)
+				return err == nil && n >= 1, err
+			}, 300*time.Millisecond)
+			require.NoError(t, err, "task %s (%s) must register its watermark before writes", task, id)
 			return id
 		}
 		awaitTaskGone := func(task, id string) {
 			t.Helper()
-			require.Eventuallyf(t, func() bool {
+			wait, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			err := util.RetryWithInterval(wait, func() (bool, error) {
+				// Independent counts catch orphan watermarks even after the task is gone.
 				var wm, taskRows int
-				if err := db.QueryRowContext(ctx,
-					"SELECT COUNT(*) FROM mo_catalog.mo_cdc_watermark WHERE task_id = ?", id).Scan(&wm); err != nil {
-					return false
-				}
-				if err := db.QueryRowContext(ctx,
-					"SELECT COUNT(*) FROM mo_catalog.mo_cdc_task WHERE task_id = ?", id).Scan(&taskRows); err != nil {
-					return false
-				}
-				return wm == 0 && taskRows == 0
-			}, 45*time.Second, 300*time.Millisecond,
-				"the %s task (id %s) must be FULLY torn down: its watermark row removed AND its task row gone, checked independently (no name JOIN, which can hide leftover rows and live work)", task, id)
+				err := db.QueryRowContext(wait, "SELECT (SELECT COUNT(*) FROM mo_catalog.mo_cdc_watermark WHERE task_id = ?), "+
+					"(SELECT COUNT(*) FROM mo_catalog.mo_cdc_task WHERE task_id = ?)", id, id).Scan(&wm, &taskRows)
+				return err == nil && wm == 0 && taskRows == 0, err
+			}, 300*time.Millisecond)
+			require.NoError(t, err, "task %s (%s) and its watermarks must be gone", task, id)
 		}
 		// bestEffortDrop is the failed-path safety net: unlike cleanupExec it
 		// never fails the test, so each scenario's explicit hard drop at its
@@ -1885,12 +1883,15 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 				require.NoError(t, execSQL(ctx, db, fmt.Sprintf("CREATE CDC %s '%s' 'matrixone' '%s' '%s:%s' {'Level'='table','NoFull'='true'}", task, uri, uri, src, sink)))
 				defer cleanup(t, "DROP CDC TASK "+task)()
 				discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), task)
-				watermark := func() string {
+				watermark := func(wait context.Context) (string, error) {
 					var v string
-					_ = db.QueryRowContext(ctx, "SELECT w.watermark FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON t.account_id=w.account_id AND t.task_id=w.task_id WHERE t.task_name=? AND w.db_name='cdc_domain_src' AND w.table_name=?", task, tc.name).Scan(&v)
-					return v
+					err := db.QueryRowContext(wait, "SELECT w.watermark FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON t.account_id=w.account_id AND t.task_id=w.task_id WHERE t.task_name=? AND w.db_name='cdc_domain_src' AND w.table_name=?", task, tc.name).Scan(&v)
+					return v, err
 				}
-				require.Eventually(t, func() bool { return watermark() != "" }, 45*time.Second, 300*time.Millisecond)
+				require.Eventually(t, func() bool {
+					wm, err := watermark(ctx)
+					return err == nil && wm != ""
+				}, 45*time.Second, 300*time.Millisecond)
 				writeFence := func(statement string) types.TS {
 					var txnOp client.TxnOperator
 					require.NoError(t, exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
@@ -1951,19 +1952,8 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 				}
 				require.Eventually(t, func() bool { got, err := read(sink); return err == nil && reflect.DeepEqual(want, got) }, 90*time.Second, 300*time.Millisecond, "target must preserve the source stored values %v", want)
 				awaitFence := func(fence types.TS) {
-					require.Eventually(t, func() bool {
-						p, l, ok := strings.Cut(watermark(), "-")
-						if !ok {
-							return false
-						}
-						physical, e1 := strconv.ParseInt(p, 10, 64)
-						logical, e2 := strconv.ParseUint(l, 10, 32)
-						if e1 != nil || e2 != nil {
-							return false
-						}
-						ts := types.BuildTS(physical, uint32(logical))
-						return !ts.IsEmpty() && !ts.LT(&fence)
-					}, 90*time.Second, 300*time.Millisecond, "durable watermark must cover %s", fence.ToString())
+					t.Helper()
+					awaitGeneratedCheckpoint(t, ctx, cn, 90*time.Second, fence, watermark)
 				}
 				awaitFence(fence)
 				if sameKey {

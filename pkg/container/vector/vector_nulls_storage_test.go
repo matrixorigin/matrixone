@@ -46,8 +46,8 @@ func TestAllocatedCountsOwnedNulls(t *testing.T) {
 }
 
 // A window starting at a row that is not 64-aligned has a shifted null
-// bitmap, which C cannot read in place: FillRawPtrLen hands over a clean copy.
-func TestFillRawPtrLenShiftedWindowNulls(t *testing.T) {
+// bitmap, which C cannot read in place: NativeView hands over a clean copy.
+func TestNativeViewShiftedWindowNulls(t *testing.T) {
 	mp := mpool.MustNewZero()
 	src := NewVec(types.T_float32.ToType(), mp)
 	for i := 0; i < 200; i++ {
@@ -56,21 +56,56 @@ func TestFillRawPtrLenShiftedWindowNulls(t *testing.T) {
 	w, err := src.Window(3, 150)
 	require.NoError(t, err)
 
-	var dest [6]uintptr
-	keep := w.FillRawPtrLen(dest[:])
-	require.Len(t, keep, (147+63)/64)
-	require.NotZero(t, dest[0])
-	require.Equal(t, uintptr(147), dest[1])
+	nv := w.NativeView()
+	require.Equal(t, FLAT, nv.Class)
+	require.Len(t, nv.Nulls, (147+63)/64)
+	require.Equal(t, 147, nv.NullBits)
+	require.Len(t, nv.Data, 147*4)
 	for row := 0; row < 147; row++ {
-		got := keep[row/64]&(uint64(1)<<(row%64)) != 0
+		got := nv.Nulls[row/64]&(uint64(1)<<(row%64)) != 0
 		require.Equal(t, (row+3)%7 == 0, got, "row %d", row)
 	}
 
 	// An owned bitmap is passed in place.
-	keep = src.FillRawPtrLen(dest[:])
-	require.Nil(t, keep)
-	require.NotZero(t, dest[0])
-	require.Equal(t, uintptr(src.GetNulls().Len()), dest[1])
+	nv = src.NativeView()
+	require.Equal(t, 200, nv.NullBits)
+	require.Same(t, &src.GetNulls().GetBitmap().OwnedWords()[0], &nv.Nulls[0])
+	src.Free(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
+// NativeView keeps the class: a constant shows one value, a constant NULL
+// none, a DICT vector its codes and dictionary.
+func TestNativeViewClasses(t *testing.T) {
+	mp := mpool.MustNewZero()
+	c, err := NewConstFixed(types.T_int64.ToType(), int64(7), 10, mp)
+	require.NoError(t, err)
+	nv := c.NativeView()
+	require.Equal(t, CONSTANT, nv.Class)
+	require.Len(t, nv.Data, 8)
+	require.False(t, nv.ConstNull)
+	c.Free(mp)
+
+	cn := NewConstNull(types.T_int64.ToType(), 10, mp)
+	nv = cn.NativeView()
+	require.True(t, nv.ConstNull)
+	require.Nil(t, nv.Data)
+	cn.Free(mp)
+
+	src := NewVec(types.T_varchar.ToType(), mp)
+	for i := 0; i < 1000; i++ {
+		require.NoError(t, AppendBytes(src, []byte([]string{"a", "bb", "ccc"}[i%3]), i == 5, mp))
+	}
+	d := NewVec(types.T_varchar.ToType(), mp)
+	ok, err := EncodeDict(d, src, mp)
+	require.NoError(t, err)
+	require.True(t, ok)
+	nv = d.NativeView()
+	require.Equal(t, DICT, nv.Class)
+	require.Len(t, nv.Data, 1000)
+	require.Equal(t, uint8(0xFF), nv.Data[5])
+	require.NotEmpty(t, nv.Area)
+	d.Free(mp)
 	src.Free(mp)
 	require.Zero(t, mp.CurrNB())
 }

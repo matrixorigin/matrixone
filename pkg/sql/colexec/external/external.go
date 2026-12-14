@@ -584,8 +584,6 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 	if crt.GetCompressType(param.CompressType, param.Filepath) != tree.NOCOMPRESS {
 		return nil, moerr.NewInvalidInputf(ctx, "parallel read is not supported for compressed file %s", param.Filepath)
 	}
-	arr := make([]int64, 0)
-
 	fs, readPath, err := plan2.GetForETLWithType(param, param.Filepath)
 	if err != nil {
 		return nil, err
@@ -602,27 +600,40 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 		}
 		return []int64{param.FileStartOff, -1}, nil
 	}
-	var r io.ReadCloser
-	vec := fileservice.IOVector{
-		FilePath: readPath,
-		Policy:   fileservice.SkipAllCache,
-		Entries: []fileservice.IOEntry{
-			0: {
-				Offset:            0,
-				Size:              -1,
-				ReadCloserForRead: &r,
-			},
-		},
+	source := strictOffsetSource{fs: fs, path: readPath}
+	if err := source.bind(ctx, param, mcpu, fileSize); err != nil {
+		return nil, err
+	}
+	arr, err := readFileOffsets(ctx, param, mcpu, fileSize, visibleCols, source)
+	if source.bound == nil || (err != nil && err != errStrictConditionalUnsupported) {
+		return arr, err
+	}
+	if err == nil {
+		current, err := source.checkCurrent(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if current {
+			return arr, nil
+		}
 	}
 
-	var offsets []int64
+	// A lost conditional capability or an inconclusive final HEAD invalidates
+	// the entire trial. Start at FileStartOff with fresh probe state.
+	source.bound = nil
+	return readFileOffsets(ctx, param, mcpu, fileSize, visibleCols, source)
+}
 
-	offsets = append(offsets, param.FileStartOff)
+func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef, source strictOffsetSource) ([]int64, error) {
+	fs, readPath := source.fs, source.path
+	offsets := []int64{param.FileStartOff}
 	batchSize := (fileSize - param.FileStartOff) / int64(mcpu)
 	boundedJSONLine := !param.Strict && param.Format == tree.JSONLINE
 	var jsonLineFallback string
 	legacyBoundary := param.Format != tree.CSV
 	requiresVerifiedBoundaries := false
+	tryParallelProof := source.bound != nil
+	var err error
 
 	for i := 1; i < mcpu; i++ {
 		if err := ctx.Err(); err != nil {
@@ -686,22 +697,16 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 			break
 		}
 		attempt := &strictProbeAttempt{remaining: limit}
-		vec.Entries[0].Offset = guess
-		if err = fs.Read(ctx, &vec); err != nil {
+		var tailSize int64
+		suffix := source.scan(ctx, guess, -1, func(r io.Reader) error {
+			var err error
+			tailSize, err = getTailSizeStrictAttempt(param, visibleCols, r, &cfg, attempt)
+			return err
+		})
+		if err := suffix.planningError(ctx, source.bound != nil); err != nil {
 			return nil, err
 		}
-		tailSize, err := getTailSizeStrictAttempt(param, visibleCols, r, &cfg, attempt)
-		closeErr := r.Close()
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-		if err != nil {
+		if suffix.scanErr != nil {
 			// Strict scanning retains its existing parser-resynchronization fallback.
 			break
 		}
@@ -728,31 +733,31 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 			if start < 0 || next-start-framingPrefix > attempt.remaining {
 				break
 			}
-			if err := ctx.Err(); err != nil {
+			if tryParallelProof && framingPrefix > 0 && strictProofFits(guess, next, fileSize, *attempt) {
+				verified, err := source.prove(ctx, param, cfg, start, guess, next, *attempt)
+				if err != nil {
+					return nil, err
+				}
+				if verified {
+					offsets = append(offsets, next)
+					continue
+				}
+				tryParallelProof = false
+			}
+			verified := source.scan(ctx, start, -1, func(r io.Reader) error {
+				return verifyStrictTarget(param, &cfg, r, next-start, framingPrefix, attempt)
+			})
+			if err := verified.planningError(ctx, source.bound != nil); err != nil {
 				return nil, err
 			}
-			vec.Entries[0].Offset = start
-			if err := fs.Read(ctx, &vec); err != nil {
-				return nil, err
-			}
-			err := verifyStrictTarget(param, &cfg, r, next-start, framingPrefix, attempt)
-			closeErr := r.Close()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
-			}
-			if closeErr != nil {
-				return nil, closeErr
-			}
-			if err != nil {
+			if verified.scanErr != nil {
 				break
 			}
 		}
 		offsets = append(offsets, next)
 	}
 
+	arr := make([]int64, 0, 2*len(offsets))
 	for i := 0; i < len(offsets); i++ {
 		if i+1 < len(offsets) {
 			arr = append(arr, offsets[i])

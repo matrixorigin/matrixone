@@ -2461,25 +2461,17 @@ func TestExecCtxStatementGenerationPreparedDatabase(t *testing.T) {
 	require.Equal(t, "prepare_db", binaryInput.preparedDefaultDatabase)
 	require.Same(t, preparedStmt.PrepareStmt, binaryInput.stmt)
 
-	execCtx := &ExecCtx{persistentDropTableTargets: tree.TableNames{
-		tree.NewTableName(tree.Identifier("stale"), tree.ObjectNamePrefix{}, nil),
-	}}
+	execCtx := &ExecCtx{}
 	execCtx.beginStatementGeneration(binaryInput)
 	require.Equal(t, "prepare_db", execCtx.effectiveTxnDefaultDatabase)
-	require.Nil(t, execCtx.persistentDropTableTargets)
 
-	// A following direct statement in the same COM_QUERY/request must not inherit
-	// any PREPARE-time binding or ownership-cleanup target snapshot.
-	execCtx.persistentDropTableTargets = tree.TableNames{
-		tree.NewTableName(tree.Identifier("next"), tree.ObjectNamePrefix{}, nil),
-	}
+	// The following direct statement must not inherit PREPARE-time bindings.
 	execCtx.effectiveTxnStatement = &tree.TruncateTable{}
 	execCtx.implicitCommitBefore = true
 	execCtx.beginStatementGeneration(&UserInput{})
 	require.Empty(t, execCtx.effectiveTxnDefaultDatabase)
 	require.Nil(t, execCtx.effectiveTxnStatement)
 	require.False(t, execCtx.implicitCommitBefore)
-	require.Nil(t, execCtx.persistentDropTableTargets)
 }
 
 func TestEffectiveStatementForTxn(t *testing.T) {
@@ -4500,32 +4492,6 @@ func TestGetComputationWrapperUsesRequestRewriteSnapshot(t *testing.T) {
 	require.NotContains(t, selectStmt.RewriteOption.Rewrites, "src.t")
 }
 
-func TestComStmtPrepareRejectsFlushPrivileges(t *testing.T) {
-	stubEmptyRewriteRuleCache(t)
-	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
-	defer ses.Close()
-	ses.txnHandler = &TxnHandler{}
-
-	execCtx := newTestExecCtx(ctx, ctrl)
-	execCtx.ses = ses
-	resp, err := ExecRequest(ses, execCtx, &Request{
-		cmd:  COM_STMT_PREPARE,
-		data: []byte("flush privileges"),
-	})
-	require.NoError(t, err)
-	require.NotNil(t, resp)
-	require.Equal(t, ErrorResponse, resp.category)
-	require.Equal(t, int(COM_STMT_PREPARE), resp.cmd)
-	require.True(t, moerr.IsMoErrCode(resp.GetData().(error), moerr.ErrParseError),
-		"the COM_STMT_PREPARE rejection must come from the prepareable-statement parser: %v", resp.GetData())
-
-	prepared, err := ses.GetPrepareStmt(ctx, getPrepareStmtName(ses.GetLastStmtId()))
-	require.Error(t, err)
-	require.Nil(t, prepared)
-}
-
 func TestExecRequestStmtPreparePreservesMandatoryRewritePolicy(t *testing.T) {
 	const inlineSQL = `/*+ {"rewrites":{"db.t":"select * from db.t where inline_visible = 1"}} */ ` +
 		"select * from db.t"
@@ -6279,12 +6245,12 @@ func TestExecRequestStmtClosePreservesActiveTransaction(t *testing.T) {
 	oldBuild := buildPlanWithAuthorization
 	t.Cleanup(func() { buildPlanWithAuthorization = oldBuild })
 	deallocateCalled := false
-	buildPlanWithAuthorization = func(reqCtx context.Context, session FeSession, compiler plan.CompilerContext, statement tree.Statement, input *plan.PlanningInput) (*plan.Plan, error) {
+	buildPlanWithAuthorization = func(reqCtx context.Context, session FeSession, compiler plan.CompilerContext, statement tree.Statement, input *plan.PlanningInput, _ *tree.Select) (*plan.Plan, error) {
 		if _, ok := statement.(*tree.Deallocate); ok {
 			deallocateCalled = true
 			return nil, errors.New("injected deallocate planning failure")
 		}
-		return oldBuild(reqCtx, session, compiler, statement, input)
+		return oldBuild(reqCtx, session, compiler, statement, input, nil)
 	}
 
 	data := make([]byte, 4)
@@ -8073,7 +8039,7 @@ func TestCreatePrepareStmtRestoresCurrentExecCtx(t *testing.T) {
 		ctx context.Context,
 		_ FeSession,
 		compilerCtx plan.CompilerContext,
-		_ tree.Statement, _ *plan.PlanningInput,
+		_ tree.Statement, _ *plan.PlanningInput, _ *tree.Select,
 	) (*plan.Plan, error) {
 		checked = true
 		require.Same(t, currentExecCtx, compilerCtx.(*TxnCompilerContext).execCtx)
@@ -8100,7 +8066,7 @@ func TestPreparedOwnerPolicyBeforePlanning(t *testing.T) {
 			input := &UserInput{sql: "procedure body"}
 			execCtx := &ExecCtx{reqCtx: ctx, ses: ses, input: input, remapDb: map[string]string{"saved": "db"}}
 			planned := false
-			buildPlanWithAuthorization = func(_ context.Context, _ FeSession, _ plan.CompilerContext, stmt tree.Statement, _ *plan.PlanningInput) (*plan.Plan, error) {
+			buildPlanWithAuthorization = func(_ context.Context, _ FeSession, _ plan.CompilerContext, stmt tree.Statement, _ *plan.PlanningInput, _ *tree.Select) (*plan.Plan, error) {
 				planned = true
 				policy := execCtx.input.rewritePolicy
 				require.True(t, policy.captured)
@@ -8144,7 +8110,7 @@ func TestPreparedOwnerPolicyBeforePlanning(t *testing.T) {
 		input := &UserInput{rewritePolicy: policy}
 		execCtx := &ExecCtx{reqCtx: ctx, input: input, rewriteEnabled: true,
 			sqlOfStmt: `/*+ {"rewrites":{"owner.t":"select id from owner.t where tenant = 1"}} */ prepare p from 'select id from owner.t'`}
-		buildPlanWithAuthorization = func(_ context.Context, _ FeSession, _ plan.CompilerContext, stmt tree.Statement, _ *plan.PlanningInput) (*plan.Plan, error) {
+		buildPlanWithAuthorization = func(_ context.Context, _ FeSession, _ plan.CompilerContext, stmt tree.Statement, _ *plan.PlanningInput, _ *tree.Select) (*plan.Plan, error) {
 			require.Same(t, input, execCtx.input)
 			require.Same(t, policy, execCtx.input.rewritePolicy)
 			layers := stmt.(*tree.PrepareStmt).Stmt.(*tree.Select).RewriteOption.Rewrites["owner.t"]
@@ -8165,7 +8131,7 @@ func TestPreparedOwnerPolicyBeforePlanning(t *testing.T) {
 		bh.sql2err[getSqlForInheritedRoleIDsForRuleCache(0)] = failure
 		stub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer stub.Reset()
-		buildPlanWithAuthorization = func(context.Context, FeSession, plan.CompilerContext, tree.Statement, *plan.PlanningInput) (*plan.Plan, error) {
+		buildPlanWithAuthorization = func(context.Context, FeSession, plan.CompilerContext, tree.Statement, *plan.PlanningInput, *tree.Select) (*plan.Plan, error) {
 			t.Fatal("planning must not run after capture fails")
 			return nil, nil
 		}
@@ -8239,7 +8205,7 @@ func TestPreparedCreateViewUsesInnerRootSQL(t *testing.T) {
 		_ context.Context,
 		_ FeSession,
 		compilerCtx plan.CompilerContext,
-		stmt tree.Statement, _ *plan.PlanningInput,
+		stmt tree.Statement, _ *plan.PlanningInput, _ *tree.Select,
 	) (*plan.Plan, error) {
 		return plan.BuildPlan(&preparedViewCompilerContext{CompilerContext: compilerCtx}, stmt, false, nil)
 	}
@@ -8296,7 +8262,7 @@ func TestPrepareStringCreateViewUsesRewrittenInnerRootSQL(t *testing.T) {
 		_ context.Context,
 		_ FeSession,
 		compilerCtx plan.CompilerContext,
-		stmt tree.Statement, _ *plan.PlanningInput,
+		stmt tree.Statement, _ *plan.PlanningInput, _ *tree.Select,
 	) (*plan.Plan, error) {
 		return plan.BuildPlan(&preparedViewCompilerContext{CompilerContext: compilerCtx}, stmt, false, nil)
 	}
@@ -8745,10 +8711,10 @@ func TestPreparedSetExpressionPlanModeIsExplicit(t *testing.T) {
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select ? + 1 from dual", 1)
 	require.NoError(t, err)
 
-	_, err = buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, false, nil)
+	_, err = buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, false, nil, nil)
 	require.ErrorContains(t, err, "only prepare statement can use ? expr")
 
-	preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil)
+	preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil, nil)
 	require.NoError(t, err)
 	require.True(t, preparedPlan.GetIsPrepare())
 	require.Equal(t, []int32{0}, queryParamPositions(preparedPlan.GetQuery()))
@@ -8761,7 +8727,7 @@ func TestBuildPlanWithPrepareModeAllowsMissingCompilerProcess(t *testing.T) {
 
 	compCtx := plan.NewEmptyCompilerContext(nil)
 	compCtx.SetContext(nil)
-	_, err = buildPlanWithPrepareMode(ctx, nil, compCtx, stmt, false, nil)
+	_, err = buildPlanWithPrepareMode(ctx, nil, compCtx, stmt, false, nil, nil)
 	require.NoError(t, err)
 	require.Same(t, ctx, compCtx.GetContext())
 }
@@ -8776,7 +8742,7 @@ func TestPreparedSetExpressionPlanKeepsGlobalParserOrdinal(t *testing.T) {
 	require.Equal(t, 2, secondParam.Offset)
 	clause.Exprs = clause.Exprs[1:]
 
-	preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil)
+	preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []int32{1}, queryParamPositions(preparedPlan.GetQuery()))
 	require.Equal(t, 2, secondParam.Offset, "planning must not mutate the retained SET AST")
@@ -8804,7 +8770,7 @@ func TestPreparedSetExpressionPlanNormalizesAggregateAndWindowParams(t *testing.
 	} {
 		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
 		require.NoError(t, err)
-		preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil)
+		preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil, nil)
 		require.NoError(t, err)
 		require.ElementsMatch(t, tc.want, queryParamPositions(preparedPlan.GetQuery()))
 	}
@@ -9650,7 +9616,7 @@ func TestDoExplainStmtIncludesSchedulingPreviewWithoutFailingDiscovery(t *testin
 		context.Context,
 		FeSession,
 		plan.CompilerContext,
-		tree.Statement, *plan.PlanningInput,
+		tree.Statement, *plan.PlanningInput, *tree.Select,
 	) (*plan.Plan, error) {
 		return &plan.Plan{
 			Plan: &plan0.Plan_Query{
@@ -9698,7 +9664,7 @@ func TestDoExplainExecuteUsesPreparedSchedulingSQL(t *testing.T) {
 		context.Context,
 		FeSession,
 		plan.CompilerContext,
-		tree.Statement, *plan.PlanningInput,
+		tree.Statement, *plan.PlanningInput, *tree.Select,
 	) (*plan.Plan, error) {
 		return &plan.Plan{
 			Plan: &plan0.Plan_Query{
@@ -9748,7 +9714,7 @@ func TestDoExplainStmtKeepsSchedulingPreviewOptIn(t *testing.T) {
 		context.Context,
 		FeSession,
 		plan.CompilerContext,
-		tree.Statement, *plan.PlanningInput,
+		tree.Statement, *plan.PlanningInput, *tree.Select,
 	) (*plan.Plan, error) {
 		return &plan.Plan{
 			Plan: &plan0.Plan_Query{
@@ -9790,7 +9756,7 @@ func TestDoExplainStmtDoesNotSwallowRequestCancellation(t *testing.T) {
 		context.Context,
 		FeSession,
 		plan.CompilerContext,
-		tree.Statement, *plan.PlanningInput,
+		tree.Statement, *plan.PlanningInput, *tree.Select,
 	) (*plan.Plan, error) {
 		return &plan.Plan{
 			Plan: &plan0.Plan_Query{
@@ -11571,6 +11537,112 @@ func TestExecRequestStmtPrepareAcceptsExplainAndSetVariable(t *testing.T) {
 	prepared, err = ses.GetPrepareStmt(ctx, stmtName)
 	require.NoError(t, err)
 	require.Equal(t, nonPolicyJSON, strings.TrimSpace(prepared.Sql))
+
+	t.Run("planning failure", func(t *testing.T) {
+		original := buildPlanWithAuthorization
+		t.Cleanup(func() { buildPlanWithAuthorization = original })
+		internalErr := moerr.NewInternalError(ctx, "injected prepare planning failure")
+		buildPlanWithAuthorization = func(_ context.Context, _ FeSession, _ plan.CompilerContext,
+			stmt tree.Statement, _ *plan.PlanningInput, _ *tree.Select) (*plan.Plan, error) {
+			require.IsType(t, &tree.Select{}, stmt.(*tree.PrepareStmt).Stmt)
+			return nil, internalErr
+		}
+
+		handleCount := len(ses.prepareStmts)
+		resp, err := ExecRequest(ses, execCtx, &Request{cmd: COM_STMT_PREPARE, data: []byte("select ?")})
+		require.NoError(t, err)
+		require.Equal(t, ErrorResponse, resp.category)
+		require.ErrorIs(t, resp.GetData().(error), internalErr)
+		require.Len(t, ses.prepareStmts, handleCount)
+	})
+}
+
+func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
+	for _, stage := range []string{"response", "commit", "sql commit"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+			ctrl := gomock.NewController(t)
+			ses := newTestSession(t, ctrl)
+			t.Cleanup(ses.Close)
+			ses.ruleCache = map[string]string{}
+			ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetSession(ses)
+
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+			txnOp.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+			txnOp.EXPECT().GetWorkspace().Return(newTestWorkspace()).AnyTimes()
+			txnOp.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+			txnOp.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+			txnOp.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
+			txnOp.EXPECT().ExitRunSqlWithToken(gomock.Any()).AnyTimes()
+
+			storage := mock_frontend.NewMockEngine(ctrl)
+			ses.txnHandler = InitTxnHandler(ses.GetService(), storage, ctx, txnOp)
+			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx.ses = ses
+
+			// Keep an unrelated statement in the map to detect over-broad cleanup.
+			const existingName = "existing"
+			existing := &PrepareStmt{Name: existingName}
+			require.NoError(t, ses.SetPrepareStmt(ctx, existingName, existing))
+			injectedErr := errors.New("injected prepare " + stage + " failure")
+			var registered *PrepareStmt
+			var hadRegisteredCompile bool
+			// Observe the handle at the point of failure, before cleanup
+			// gets the opportunity to undo registration.
+			captureRegistered := func(stmt *PrepareStmt) error {
+				registered = stmt
+				hadRegisteredCompile = stmt != nil && ses.prepareStmts[stmt.Name] == stmt && stmt.compile != nil
+				return injectedErr
+			}
+			original := ses.respr
+			t.Cleanup(func() { ses.respr = original })
+			writer := &failingPrepareResponseWriter{MysqlRrWr: original.MysqlRrWr(), fail: captureRegistered}
+			ses.respr = NewMysqlResp(writer)
+			if stage == "commit" || stage == "sql commit" {
+				ses.txnHandler.shareTxn = false
+				storage.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Minute})
+				txnOp.EXPECT().Commit(gomock.Any()).DoAndReturn(func(context.Context) error {
+					return captureRegistered(execCtx.prepareStmt)
+				})
+			}
+
+			var req *Request
+			var expectedName string
+			if stage == "sql commit" {
+				req = &Request{cmd: COM_QUERY, data: []byte("prepare p from 'select 1'")}
+				expectedName = "p"
+			} else {
+				req = &Request{cmd: COM_STMT_PREPARE, data: []byte("select 1")}
+			}
+			resp, err := ExecRequest(ses, execCtx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Equal(t, ErrorResponse, resp.category)
+			require.ErrorContains(t, resp.GetData().(error), injectedErr.Error())
+			require.Equal(t, stage == "response", writer.called)
+			require.True(t, hadRegisteredCompile, "failure must follow registration of a compiled handle")
+			if expectedName == "" {
+				expectedName = getPrepareStmtName(ses.GetLastStmtId())
+			}
+			require.Equal(t, expectedName, registered.Name)
+			require.NotContains(t, ses.prepareStmts, expectedName)
+			require.Same(t, existing, ses.prepareStmts[existingName])
+			require.Nil(t, registered.compile, "Close must release the compiled statement")
+			require.Nil(t, execCtx.prepareStmt)
+		})
+	}
+}
+
+type failingPrepareResponseWriter struct {
+	MysqlRrWr
+	fail   func(*PrepareStmt) error
+	called bool
+}
+
+func (w *failingPrepareResponseWriter) WritePrepareResponse(_ context.Context, stmt *PrepareStmt) error {
+	w.called = true
+	return w.fail(stmt)
 }
 
 func TestExecRequestStmtPrepareRejectsNonPrepareableAndEmptyPayloads(t *testing.T) {
@@ -11586,21 +11658,55 @@ func TestExecRequestStmtPrepareRejectsNonPrepareableAndEmptyPayloads(t *testing.
 	execCtx := newTestExecCtx(ctx, ctrl)
 	execCtx.ses = ses
 
+	enableParseErrorTracer(t)
 	tests := []struct {
-		name    string
-		payload string
+		name      string
+		payload   string
+		code      uint16
+		state     string
+		stmtType  string
+		moErrCode uint16
 	}{
-		{name: "values", payload: "values row(1)"},
-		{name: "lock tables", payload: "lock tables t read"},
-		{name: "unlock tables", payload: "unlock tables"},
-		{name: "empty", payload: ""},
-		{name: "whitespace", payload: " \t\r\n"},
-		{name: "line comment", payload: "-- comment"},
-		{name: "block comment", payload: "/* comment */"},
+		{"show warnings", "show warnings", 1295, "HY000", "", 0},
+		{"show errors", "show errors", 1295, "HY000", "", 0},
+		{"diagnostic count", "show count(*) warnings", 1295, "HY000", "", 0},
+		{"diagnostic limit", "show errors limit 1", 1295, "HY000", "", 0},
+		{"frontend show", "show accounts", 1295, "HY000", "", 0},
+		{"unplanned engine show", "show table_size from t", 1295, "HY000", "", 0},
+		{"frontend ddl", "create role prepare_probe", 1295, "HY000", "", 0},
+		{"flush privileges", "flush privileges", 1295, "HY000", "", 0},
+		{"use", "use prepare_probe", 1295, "HY000", "", 0},
+		{"nested prepare", "prepare p from 'select 1'", 1295, "HY000", "", 0},
+		{"execute", "execute p", 1295, "HY000", "", 0},
+		{"deallocate", "deallocate prepare p", 1295, "HY000", "", 0},
+		{"begin", "start transaction", 1295, "HY000", "", 0},
+		{"commit", "commit", 1295, "HY000", "", 0},
+		{"rollback", "rollback", 1295, "HY000", "", 0},
+		{"lock tables", "lock tables t read", 1295, "HY000", "", 0},
+		{"unlock tables", "unlock tables", 1295, "HY000", "", 0},
+		{"load extension", "load some_ext", moerr.ErrNotSupported, "HY000", "", moerr.ErrNotSupported},
+		{"bad select", "select from", 1064, "42000", "", 0},
+		{"bad diagnostic", "show warnings limit", 1064, "42000", "", 0},
+		{"bad utility", "flush privileges xyz", 1064, "42000", "", 0},
+		{"compound block", "begin select 1; end", 1064, "42000", "", 0},
+		{"load data infile", "load data infile '/unused.csv' into table t", 1064, "42000", "", 0},
+		{"malformed load extension", "load some_ext extra", 1064, "42000", "", 0},
+		{"values", "values row(1)", 1064, "42000", "", 0},
+		{"empty", "", 1064, "42000", "", 0},
+		{"whitespace", " \t\r\n", 1064, "42000", "", 0},
+		{"line comment", "-- comment", 1064, "42000", "", 0},
+		{"block comment", "/* comment */", 1064, "42000", "", 0},
+		{"literal wrapper source", "'select 1'", 1064, "42000", "", 0},
+		{"variable wrapper source", "@sql", 1064, "42000", "", 0},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			// Seed a preceding SELECT's sent-row count to verify failed
+			// binary prepare never leaks prior rows into statement_info.
+			ses.sentRows.Store(9)
+			ses.beginResponseAccounting()
+			t.Cleanup(func() { ses.finishResponseAccounting(execCtx.reqCtx, nil, false) })
 			resp, err := ExecRequest(ses, execCtx, &Request{
 				cmd:  COM_STMT_PREPARE,
 				data: []byte(tc.payload),
@@ -11610,9 +11716,73 @@ func TestExecRequestStmtPrepareRejectsNonPrepareableAndEmptyPayloads(t *testing.
 			require.Equal(t, ErrorResponse, resp.GetCategory())
 			moErr, ok := resp.GetData().(*moerr.Error)
 			require.True(t, ok)
-			require.Equal(t, moerr.ErrParseError, moErr.ErrorCode())
+			require.Equal(t, int(COM_STMT_PREPARE), resp.cmd)
+			if tc.moErrCode != 0 {
+				require.Equal(t, tc.moErrCode, moErr.ErrorCode())
+			} else {
+				require.Equal(t, tc.code, moErr.MySQLCode())
+			}
+			require.Equal(t, tc.state, moErr.SqlState())
+			stmt := ses.GetStmtInfo()
+			require.NotNil(t, stmt)
+			ses.finishResponseAccounting(execCtx.reqCtx, moErr, true)
+			var recorded *moerr.Error
+			require.ErrorAs(t, stmt.Error, &recorded)
+			require.Equal(t, moErr.ErrorCode(), recorded.ErrorCode())
+			require.Equal(t, int64(0), stmt.ResultCount)
+			if tc.stmtType != "" {
+				require.Equal(t, tc.stmtType, stmt.StatementType)
+			}
+			if tc.moErrCode == 0 {
+				require.Equal(t, tc.code, recorded.MySQLCode())
+			}
+			require.Empty(t, ses.prepareStmts)
 		})
 	}
+
+	t.Run("create extension keeps prepare accounting", func(t *testing.T) {
+		extCtrl := gomock.NewController(t)
+		extSes := newTestSession(t, extCtrl)
+		t.Cleanup(extSes.Close)
+		extSes.ruleCache = map[string]string{}
+		extSes.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetSession(extSes)
+		txnOp := mock_frontend.NewMockTxnOperator(extCtrl)
+		txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+		txnOp.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+		txnOp.EXPECT().GetWorkspace().Return(newTestWorkspace()).AnyTimes()
+		txnOp.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+		txnOp.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+		txnOp.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
+		txnOp.EXPECT().ExitRunSqlWithToken(gomock.Any()).AnyTimes()
+		storage := mock_frontend.NewMockEngine(extCtrl)
+		extSes.txnHandler = InitTxnHandler(extSes.GetService(), storage, ctx, txnOp)
+		extExecCtx := newTestExecCtx(ctx, extCtrl)
+		extExecCtx.ses = extSes
+
+		extSes.sentRows.Store(9)
+		extSes.beginResponseAccounting()
+		t.Cleanup(func() { extSes.finishResponseAccounting(extExecCtx.reqCtx, nil, false) })
+		resp, err := ExecRequest(extSes, extExecCtx, &Request{
+			cmd:  COM_STMT_PREPARE,
+			data: []byte("create extension pg as myext file '/missing.so'"),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Equal(t, ErrorResponse, resp.GetCategory())
+		moErr, ok := resp.GetData().(*moerr.Error)
+		require.True(t, ok)
+		require.Equal(t, uint16(moerr.ErrNotSupported), moErr.ErrorCode())
+		require.Equal(t, "HY000", moErr.SqlState())
+		stmt := extSes.GetStmtInfo()
+		require.NotNil(t, stmt)
+		extSes.finishResponseAccounting(extExecCtx.reqCtx, moErr, true)
+		var recorded *moerr.Error
+		require.ErrorAs(t, stmt.Error, &recorded)
+		require.Equal(t, uint16(moerr.ErrNotSupported), recorded.ErrorCode())
+		require.Equal(t, int64(0), stmt.ResultCount)
+		require.Equal(t, "Prepare", stmt.StatementType)
+		require.Empty(t, extSes.prepareStmts)
+	})
 }
 
 func TestExecRequestProtocolCommandRowCount(t *testing.T) {

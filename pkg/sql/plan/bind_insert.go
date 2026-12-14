@@ -48,6 +48,10 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// particular, a non-empty ODKU list still selects UPDATE while its input and
 	// assignment conversions use the IGNORE policy.
 	builder.isInsertIgnore = stmt.IsIgnore()
+	// The statement this builder owns is a write: shared expression binding
+	// must route conversion policy from this statement kind (also true while
+	// PREPARE builds the same write plan), not from the outer process profile.
+	builder.isBindingDMLWrite = true
 	// Keep the planner-owned assignment stream structurally independent from the
 	// AST so later plan rewrites cannot resize the statement's mutable slice.
 	astUpdateExprs := slices.Clone(stmt.GetOnDuplicateUpdate())
@@ -131,6 +135,18 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	if err := validateTableRegularIndexPrefixMetadata(tableDef); err != nil {
 		return 0, err
 	}
+	rowAliasBinding, err := builder.bindInsertRowAlias(stmt, tableDef, targetDB, targetTable)
+	if err != nil {
+		return 0, err
+	}
+	if rowAliasBinding != nil {
+		if err = validateOndupUpdateTargets(
+			builder.GetContext(), stmt.OnDuplicateUpdate, tableDef,
+			targetDB, targetTable, builder.compCtx.GetLowerCaseTableNames(),
+		); err != nil {
+			return 0, err
+		}
+	}
 	if stmt.HasReturning() {
 		if err := validateReturningTarget(builder, tableDef, dmlCtx.objRefs[0]); err != nil {
 			return 0, err
@@ -139,9 +155,20 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 
 	irregularIndexes := getIrregularIndexes(tableDef)
 
-	lastNodeID, colName2Idx, skipUniqueIdx, autoIncrementGeneratedColumn, err := builder.initInsertReplaceStmt(bindCtx, rowsForBinding, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], false, false)
+	lastNodeID, colName2Idx, skipUniqueIdx, autoIncrementGeneratedColumn, err := builder.initInsertReplaceStmt(bindCtx, rowsForBinding, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], false, false, false)
 	if err != nil {
 		return 0, err
+	}
+	if rowAliasBinding != nil {
+		if err = rowAliasBinding.remapIncomingPositions(builder.GetContext(), tableDef, colName2Idx); err != nil {
+			return 0, err
+		}
+		// Source and generated-column validation has completed. Reject every
+		// UPDATE-only subquery before RHS binding, key lookup, or the no-key
+		// fallback: even an uncorrelated input can execute eagerly before DEDUP.
+		if err = validateRowAliasUpdateSubqueries(builder.GetContext(), astUpdateExprs); err != nil {
+			return 0, err
+		}
 	}
 
 	// The irregular-index maintenance source is set up inside
@@ -149,7 +176,7 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// action is known: plain INSERT shares its new-row image; INSERT IGNORE
 	// shares accepted rows after arbitration; ODKU shares the post-merge final
 	// image plus an old-row image for dropping stale entries.
-	return builder.appendDedupAndMultiUpdateNodesForBindInsert(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, astUpdateExprs, irregularIndexes, autoIncrementGeneratedColumn, false)
+	return builder.appendDedupAndMultiUpdateNodesForBindInsert(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, astUpdateExprs, irregularIndexes, autoIncrementGeneratedColumn, false, rowAliasBinding)
 }
 
 func (builder *QueryBuilder) canSkipDedup(tableDef *plan.TableDef) bool {
@@ -2250,6 +2277,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 	}
 
 	if lockForeignKeys {
+	lockFK:
 		for _, fk := range nonSelfFks {
 			parentObjRef, parentTableDef, err := builder.compCtx.ResolveById(fk.ForeignTbl, bindCtx.snapshot)
 			if err != nil {
@@ -2265,7 +2293,8 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			childExprs := make([]*plan.Expr, len(fk.Cols))
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
-				childTyp := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
+				declaredChildType := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
+				childTyp := declaredChildType
 				if pos >= 0 && int(pos) < len(inputTypes) {
 					childTyp = inputTypes[pos]
 				}
@@ -2282,6 +2311,11 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 				if parentCol == nil {
 					return 0, nil, moerr.NewInternalErrorf(builder.GetContext(),
 						"foreign-key parent column %s not found", referencedNames[i])
+				}
+				if !foreignKeyTimeTypesCanMatch(declaredChildType, parentCol.Typ) {
+					// No parent key can match. Keep row validation without
+					// casting or locking a key that cannot reference a parent.
+					continue lockFK
 				}
 				childExprs[i], err = makePlan2AssignmentCastExprForColumn(
 					builder.GetContext(), childExpr, parentCol.Typ, parentCol.Name)
@@ -2373,7 +2407,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 		}
 	}
 
-	if lockForeignKeys {
+	if len(foreignKeyLocks) > 0 {
 		rowProject := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
 		lockTag := builder.genNewBindTag()
 		lockProject := slices.Clone(rowProject)
@@ -2422,14 +2456,6 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 
 		parentTag := builder.genNewBindTag()
 		builder.addNameByColRef(parentTag, parentTableDef)
-		parentScanID := builder.appendNode(&plan.Node{
-			NodeType:     plan.Node_TABLE_SCAN,
-			TableDef:     parentTableDef,
-			ObjRef:       parentObjRef,
-			BindingTags:  []int32{parentTag},
-			ScanSnapshot: bindCtx.snapshot,
-		}, bindCtx)
-
 		parentColId2Pos := make(map[uint64]int, len(parentTableDef.Cols))
 		for i, col := range parentTableDef.Cols {
 			parentColId2Pos[col.ColId] = i
@@ -2437,15 +2463,18 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 
 		joinPreds := make([]*plan.Expr, 0, len(fk.Cols))
 		nullConds := make([]*plan.Expr, 0, len(fk.Cols))
+		canMatch := true
 		for k, childColId := range fk.Cols {
 			childPos := childColPos(id2name[childColId])
 			childColName := id2name[childColId]
-			childTyp := tableDef.Cols[tableDef.Name2ColIndex[childColName]].Typ
+			childDef := tableDef.Cols[tableDef.Name2ColIndex[childColName]]
+			childTyp := childDef.Typ
 			if childPos >= 0 && int(childPos) < len(selectNode.ProjectList) {
 				childTyp = selectNode.ProjectList[childPos].Typ
 			}
 			parentPos := parentColId2Pos[fk.ForeignCols[k]]
 			parentTyp := parentTableDef.Cols[parentPos].Typ
+			canMatch = canMatch && foreignKeyTimeTypesCanMatch(childDef.Typ, parentTyp)
 
 			childExpr := &plan.Expr{Typ: childTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(childPos)}}}
 			// Under statement IGNORE a NULL in this column never reaches the write:
@@ -2453,7 +2482,6 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			// check on that stored value and keep no NULL exemption for it.
 			childNullNeverStored := false
 			if coalesceFilledChildCols {
-				childDef := tableDef.Cols[tableDef.Name2ColIndex[childColName]]
 				if (childDef != nil && childDef.NotNull) ||
 					(childDef != nil && childDef.Default != nil && !childDef.Default.NullAbility) {
 					dflt, mode := implicitFilledChildDefaultExpr(builder.GetContext(), childTyp)
@@ -2476,12 +2504,14 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					}
 				}
 			}
-			parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
-			cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
-			if err != nil {
-				return 0, nil, err
+			if canMatch {
+				parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
+				cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
+				if err != nil {
+					return 0, nil, err
+				}
+				joinPreds = append(joinPreds, cond)
 			}
-			joinPreds = append(joinPreds, cond)
 			if childNullNeverStored {
 				// MATCH SIMPLE never applies: the column cannot store the NULL.
 				continue
@@ -2493,15 +2523,23 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			nullConds = append(nullConds, nullCond)
 		}
 
-		markNodeID, markExpr, err := builder.insertMarkJoin(lastNodeID, parentScanID, joinPreds, nil, false, bindCtx)
-		if err != nil {
-			return 0, nil, err
+		ok := makePlan2BoolConstExprWithType(false)
+		if canMatch {
+			parentScanID := builder.appendNode(&plan.Node{
+				NodeType:     plan.Node_TABLE_SCAN,
+				TableDef:     parentTableDef,
+				ObjRef:       parentObjRef,
+				BindingTags:  []int32{parentTag},
+				ScanSnapshot: bindCtx.snapshot,
+			}, bindCtx)
+			lastNodeID, ok, err = builder.insertMarkJoin(lastNodeID, parentScanID, joinPreds, nil, false, bindCtx)
+			if err != nil {
+				return 0, nil, err
+			}
 		}
-		lastNodeID = markNodeID
 
 		// Row is valid when the parent exists (MARK marker is TRUE) or any FK column is
 		// NULL (constraint not enforced under MATCH SIMPLE).
-		ok := markExpr
 		for _, nc := range nullConds {
 			ok, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{ok, nc})
 			if err != nil {
@@ -2519,7 +2557,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 // parent the statement fails. It is binding-tagged (so it survives the full optimizer
 // and is robust to a unique-key child's appended index-helper columns) and uses MARK
 // joins (so a FK to a non-unique parent column never multiplies the inserted rows),
-// replacing the post-createQuery appendForeignConstrantPlan over the materialized
+// replacing the post-createQuery appendForeignConstraintPlan over the materialized
 // image. A NULL foreign-key value satisfies the constraint (MATCH SIMPLE); a
 // self-referencing FK (ForeignTbl == 0) is left to the post-execution DetectSql.
 //
@@ -2558,10 +2596,12 @@ func (builder *QueryBuilder) buildModernChildFkAssert(
 			return 0, 0, err
 		}
 	}
+	// Assert only on write candidates, including when no parent MARK join is needed.
 	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:   plan.Node_FILTER,
-		Children:   []int32{lastNodeID},
-		FilterList: assertConds,
+		NodeType:        plan.Node_FILTER,
+		Children:        []int32{lastNodeID},
+		FilterList:      assertConds,
+		FilterIsBarrier: true,
 	}, bindCtx)
 
 	newTag := builder.genNewBindTag()
@@ -2648,6 +2688,9 @@ func (builder *QueryBuilder) bindODKUForeignKey(bindCtx *BindContext, child *pla
 		col := parent.Cols[idx]
 		projection.Cols = append(projection.Cols, col)
 		childPos := check.ColIdxList[i]
+		if !foreignKeyTimeTypesCanMatch(child.Cols[childPos].Typ, col.Typ) {
+			check.ParentScan.FilterList = []*plan.Expr{MakeFalseExpr()}
+		}
 		equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 			GetColExpr(child.Cols[childPos].Typ, 0, int32(i)), GetColExpr(col.Typ, 0, int32(i)),
 		})
@@ -3264,7 +3307,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	irregularIndexes []*plan.IndexDef,
 	autoIncrementGeneratedColumn int32,
 	loadConstraintIgnore bool,
+	rowAliases ...*insertRowAliasBinding,
 ) (int32, error) {
+	var rowAlias *insertRowAliasBinding
+	if len(rowAliases) > 0 {
+		rowAlias = rowAliases[0]
+	}
 	tableDef := dmlCtx.tableDefs[0]
 	pkName := tableDef.Pkey.PkeyColName
 	isFakePK := pkName == catalog.FakePrimaryKeyColName
@@ -3290,9 +3338,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// index table types.
 	isOnDupUpdate := len(astUpdateExprs) > 0 &&
 		!(len(astUpdateExprs) == 1 && astUpdateExprs[0] == nil)
-	// Resolve explicit targets before choosing the conflict action. Even an
-	// INSERT with no possible duplicate must not accept engine-owned columns.
-	if isOnDupUpdate {
+	// The row-alias entry point has already validated its targets using
+	// column-name normalization. Apply main's target check to legacy ODKU.
+	if isOnDupUpdate && rowAlias == nil {
 		for _, assignment := range astUpdateExprs {
 			name := assignment.Names[0].ColName()
 			idx, ok := tableDef.Name2ColIndex[name]
@@ -3344,20 +3392,37 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		canConflict := !isFakePK || firstUniqueIdxPos >= 0
 		onDupAction = plan.Node_UPDATE
 		if !canConflict {
-			if !builder.isInsertIgnore {
+			// Keep the legacy no-key route. For a row alias, validate its
+			// assignments here and use the ordinary modern INSERT action.
+			// Prepare retains discarded RHS markers from the source AST.
+			if !builder.isInsertIgnore && rowAlias == nil {
 				return 0, moerr.NewUnsupportedDML(builder.GetContext(), noPkOnDupUpdateCause)
 			}
-			onDupAction = plan.Node_IGNORE
+			onDupAction = plan.Node_FAIL
+			if builder.isInsertIgnore {
+				onDupAction = plan.Node_IGNORE
+			}
 		}
 
 		binder := NewOndupUpdateBinder(
 			builder.GetContext(), builder, bindCtx, scanTag, selectTag, tableDef,
 			dmlCtx.targetDBName, dmlCtx.targetTableName, builder.compCtx.GetLowerCaseTableNames(),
+			rowAlias,
 		)
+		previousBinder := bindCtx.binder
+		if rowAlias != nil {
+			// Row-alias binding owns the unsupported-subquery boundary; ordinary
+			// ODKU must retain main's dependent-expression name resolution.
+			bindCtx.binder = binder
+			defer func() { bindCtx.binder = previousBinder }()
+		}
 		var updateExpr *plan.Expr
 		for _, astUpdateExpr := range astUpdateExprs {
 			colName := astUpdateExpr.Names[0].ColName()
-			colIdx := tableDef.Name2ColIndex[colName]
+			colIdx, ok := lookupInsertTableColumn(tableDef, colName, builder.compCtx.GetLowerCaseTableNames())
+			if !ok {
+				return 0, moerr.NewBadFieldErrorf(builder.GetContext(), "invalid input: column '%s' does not exist", astUpdateExpr.Names[0].ColNameOrigin())
+			}
 			colDef := tableDef.Cols[colIdx]
 			astExpr := astUpdateExpr.Expr
 
@@ -3408,6 +3473,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			// Resolve the UPDATE arm at bind time even when no key can conflict.
 			// PREPARE already retains every source marker by its parser ordinal.
 			if !canConflict {
+				if rowAlias != nil {
+					if _, err := builder.forceAssignmentCastExpr(updateExpr, colDef.Typ, builder.isInsertIgnore, colDef.Name); err != nil {
+						return 0, err
+					}
+				}
 				continue
 			}
 
@@ -3422,9 +3492,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			// keys are equal. Do not turn that dialect-generated assignment into
 			// a physical primary-key update. If a secondary UNIQUE key can select
 			// the conflicting row, the incoming primary key may differ, so retain
-			// the existing rejection for that ambiguous case.
-			if isPrimaryKey && firstUniqueIdxPos < 0 &&
-				isOnDupColumn(updateExpr, selectTag, int32(colIdx)) {
+			// the existing rejection for that ambiguous case. Look up the
+			// projection with the catalog name resolved by the column binder.
+			incomingColPos, hasIncomingCol := colName2Idx[tableDef.Name+"."+colDef.Name]
+			if isPrimaryKey && firstUniqueIdxPos < 0 && hasIncomingCol &&
+				isOnDupColumn(updateExpr, selectTag, incomingColPos) {
 				// Elide execution, but retain explicit assignment ownership so an
 				// ON UPDATE expression cannot replace this unchanged primary key.
 				updateExprs[colDef.Name] = updateExpr
@@ -3473,23 +3545,14 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			updateColIdxList = append(updateColIdxList, colIdx)
 			updateColExprList = append(updateColExprList, updateExpr)
 		}
+		bindCtx.binder = previousBinder
 	}
 	if onDupAction == plan.Node_UPDATE {
 		for _, col := range tableDef.Cols {
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil && updateExprs[col.Name] == nil {
-				newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
-				err = replaceFuncId(builder.GetContext(), newDefExpr)
+				newDefExpr, err := builder.bindUpdateAutomaticValue(col, builder.isInsertIgnore)
 				if err != nil {
 					return 0, err
-				}
-				if isAttributedDecimalPlanType(col.Typ) {
-					// Replay the persisted admission boundary under this
-					// statement's ignore policy instead of reusing the
-					// DDL-authored one verbatim.
-					if newDefExpr, err = rePoliceUnsignedDecimalAssignmentBoundary(
-						builder.GetContext(), newDefExpr, builder.isInsertIgnore, builder.compCtx.GetProcess()); err != nil {
-						return 0, err
-					}
 				}
 
 				updateExprs[col.Name] = newDefExpr
@@ -3554,7 +3617,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			updateColExprList = append(updateColExprList, genExpr)
 		}
 	}
-
 	for _, part := range tableDef.Pkey.Names {
 		if columnPossiblyChanged(tableDef, possiblyChangedCols, part) {
 			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
@@ -3785,7 +3847,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 		selectNode = builder.qry.Nodes[lastNodeID]
 	}
-	// Input CHECKs and target resolution both re-project the offered row.
+	// CHECK placement and target resolution can both re-project the offered
+	// row at the same column positions. Retarget from the original binding.
 	if selectTag != updateInputTag {
 		for _, expr := range updateColExprList {
 			replaceColRefTag(expr, updateInputTag, selectTag)
@@ -4196,7 +4259,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					return 0, err
 				}
 			}
-
 			var dedupColName string
 			if len(dedupKeyNames) == 1 {
 				dedupColName = dedupKeyNames[0]
@@ -4927,9 +4989,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// ON DUPLICATE KEY UPDATE enforces child->parent FKs in the data flow with the
 		// same per-FK MARK-join check as INSERT, over this final merged image. Each FK is
 		// asserted independently (its parent exists OR one of that FK's own columns is
-		// NULL), correct MATCH SIMPLE -- unlike the old appendForeignConstrantPlan, which
-		// first applied one global isnotnull pre-filter across ALL FK columns and so
-		// skipped every FK's validation as soon as ANY FK column on the row was NULL.
+		// NULL), giving each constraint its own MATCH SIMPLE check.
 		// Unlike plain INSERT this does NOT re-project to a fresh tag: ODKU's downstream
 		// MULTI_UPDATE reads both the merged image (finalProjTag) and the delete columns
 		// (delColName2Idx) from this subtree, which a re-project would hide.
@@ -5365,7 +5425,7 @@ func (builder *QueryBuilder) getInsertColsFromStmt(astCols tree.IdentifierList, 
 	var insertColNames []string
 	colToIdx := make(map[string]int)
 	for i, col := range tableDef.Cols {
-		colToIdx[strings.ToLower(col.Name)] = i
+		colToIdx[normalizeInsertColumnName(col.Name)] = i
 	}
 	if astCols == nil {
 		for _, col := range tableDef.Cols {
@@ -5375,7 +5435,7 @@ func (builder *QueryBuilder) getInsertColsFromStmt(astCols tree.IdentifierList, 
 		}
 	} else {
 		for _, column := range astCols {
-			colName := strings.ToLower(string(column))
+			colName := normalizeInsertColumnName(string(column))
 			idx, ok := colToIdx[colName]
 			if !ok || (tableDef.Cols[idx].Hidden && !isAlterCopyFakePrimaryKey(builder.GetContext(), tableDef, tableDef.Cols[idx])) {
 				return nil, moerr.NewBadFieldError(builder.GetContext(), colName, tableDef.Name)
@@ -5389,11 +5449,84 @@ func (builder *QueryBuilder) getInsertColsFromStmt(astCols tree.IdentifierList, 
 	return insertColNames, nil
 }
 
+// bindInsertRowAlias validates the source declaration for both INSERT planners.
+func (builder *QueryBuilder) bindInsertRowAlias(stmt *tree.Insert, tableDef *TableDef, targetDB, targetTable string) (*insertRowAliasBinding, error) {
+	if stmt.RowAlias == nil {
+		return nil, nil
+	}
+	if stmt.Rows == nil {
+		return nil, moerr.NewInvalidInput(builder.GetContext(), "INSERT row alias has no input rows")
+	}
+	values, ok := stmt.Rows.Select.(*tree.ValuesClause)
+	if !ok {
+		return nil, moerr.NewInvalidInput(builder.GetContext(),
+			"INSERT row aliases are supported only for VALUES or SET")
+	}
+	// Validate against the original INSERT column order. Generated columns
+	// written as DEFAULT are removed from the executable source later, but
+	// their names still occupy an alias position and are remapped by target
+	// identity after the final projection is built.
+	insertColumns, aliasErr := builder.getInsertColsForRowAlias(stmt.Columns, tableDef)
+	if aliasErr != nil {
+		return nil, aliasErr
+	}
+	rowAliasBinding, aliasErr := validateInsertRowAlias(
+		builder.GetContext(), stmt.RowAlias, insertColumns, tableDef,
+		targetDB, targetTable, builder.compCtx.GetLowerCaseTableNames(),
+	)
+	if aliasErr != nil {
+		return nil, aliasErr
+	}
+	// Check the original visible tuple before generated-column rewriting or
+	// UPDATE assignment legality. Only an implicit VALUES() tuple uses the
+	// all-default exception; its alias mapping still has full visible width.
+	if len(values.Rows) > 0 {
+		width := len(insertColumns)
+		if stmt.Columns == nil && values.Rows[0] == nil {
+			width = 0
+		}
+		if aliasErr = validateImplicitInsertValuesArity(builder.GetContext(), values.Rows, width); aliasErr != nil {
+			return nil, aliasErr
+		}
+	}
+	return rowAliasBinding, nil
+}
+
+// getInsertColsForRowAlias resolves the source column identities before
+// generated-column DEFAULT trimming. The row alias is attached to the source
+// syntax, so an explicitly listed generated column must retain its position
+// until the final incoming projection is available for identity-based remap.
+func (builder *QueryBuilder) getInsertColsForRowAlias(astCols tree.IdentifierList, tableDef *TableDef) ([]string, error) {
+	if err := builder.rejectDuplicateInsertColumns(astCols); err != nil {
+		return nil, err
+	}
+
+	if astCols == nil {
+		columns := make([]string, 0, len(tableDef.Cols))
+		for _, col := range tableDef.Cols {
+			if col != nil && !col.Hidden {
+				columns = append(columns, col.Name)
+			}
+		}
+		return columns, nil
+	}
+
+	columns := make([]string, 0, len(astCols))
+	for _, column := range astCols {
+		idx, ok := lookupInsertTableColumn(tableDef, string(column), builder.compCtx.GetLowerCaseTableNames())
+		if !ok || tableDef.Cols[idx].Hidden {
+			return nil, moerr.NewBadFieldError(builder.GetContext(), string(column), tableDef.Name)
+		}
+		columns = append(columns, tableDef.Cols[idx].Name)
+	}
+	return columns, nil
+}
+
 func (builder *QueryBuilder) rejectDuplicateInsertColumns(astCols tree.IdentifierList) error {
 	seen := make(map[string]struct{}, len(astCols))
 	for _, column := range astCols {
 		columnName := string(column)
-		key := strings.ToLower(columnName)
+		key := normalizeInsertColumnName(columnName)
 		if _, ok := seen[key]; ok {
 			return moerr.NewFieldSpecifiedTwice(builder.GetContext(), columnName)
 		}
@@ -5459,8 +5592,8 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 	genPositions := make([]bool, len(astCols))
 	generatedColumnCount := 0
 	for i, col := range astCols {
-		colName := strings.ToLower(string(col))
-		if idx, ok := tableDef.Name2ColIndex[colName]; ok {
+		colName := string(col)
+		if idx, ok := lookupInsertTableColumn(tableDef, colName, builder.compCtx.GetLowerCaseTableNames()); ok {
 			if tableDef.Cols[idx].Hidden && !isAlterCopyFakePrimaryKey(builder.GetContext(), tableDef, tableDef.Cols[idx]) {
 				return nil, nil, moerr.NewBadFieldError(builder.GetContext(), colName, tableDef.Name)
 			}
@@ -5543,7 +5676,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 	return newCols, &newRowsAST, nil
 }
 
-func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows *tree.Select, astCols tree.IdentifierList, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace bool, colRefAsDefault bool) (int32, map[string]int32, []bool, int32, error) {
+func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows *tree.Select, astCols tree.IdentifierList, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, colRefAsDefault, cyclicReplace bool) (int32, map[string]int32, []bool, int32, error) {
 	var (
 		lastNodeID int32
 		err        error
@@ -5639,7 +5772,32 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		//ifInsertFromUniqueColMap = make(map[string]bool)
 
 	case *tree.ParenSelect:
-		astSelect = selectImpl.Select
+		// A parenthesized source that owns no WITH keeps the historical
+		// behavior of binding only the paren body: the base never passed
+		// the enclosing node's own clause set through this call, so the
+		// outer wrapper's LIMIT/ORDER BY stay as unapplied as they always
+		// were (the upstream separators insert every inner row for both
+		// outer LIMIT 0 and LIMIT 1). A source whose paren body actually
+		// carries WITH keeps the completed-source binding: its enclosing
+		// node holds the lexical scope and any wrapper clauses that the
+		// newly accepted parenthesized WITH body owns.
+		// The enclosing source node is the statement-level owner the grammar
+		// attaches WITH to; a root WITH preceding the parenthesized body
+		// must keep the complete statement. When no level owns WITH, the
+		// historical nested binding remains: exactly the paren body, with
+		// its own lexical owners intact and the bare enclosing wrapper -
+		// whose clause set the old call never applied - discarded.
+		if rowsForInsert.With != nil {
+			astSelect = rowsForInsert
+		} else if body := selectImpl.Select; body != nil {
+			// The immediate parenthesized child owns the WITH here or owns no
+			// WITH at all: either way the child is the whole DML source, and the
+			// bare enclosing wrapper's trailing pagination - the limit the old
+			// call never applied - is historically ignored, never a second page.
+			astSelect = body
+		} else {
+			astSelect = rowsForInsert
+		}
 
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
@@ -5661,7 +5819,7 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 	}
 
 	_, typedValues := rowsForInsert.Select.(*tree.ValuesClause)
-	return builder.appendInsertReplaceSourceCasts(bindCtx, lastNodeID, insertColumns, objRef, tableDef, isReplace, typedValues)
+	return builder.appendInsertReplaceSourceCasts(bindCtx, lastNodeID, insertColumns, objRef, tableDef, isReplace, typedValues, cyclicReplace)
 }
 
 // insertDecimalRadixAssignment uses the visible SELECT field rather than
@@ -5730,7 +5888,7 @@ func (builder *QueryBuilder) castInsertSourceColumn(projExpr, sourceExpr *plan.E
 // pre-insert nodes (defaults, auto-increment, composite keys, ...) plus the
 // per-table dedup/write nodes. It is shared by single-table INSERT/REPLACE and
 // by every target of a multi-table INSERT.
-func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext, lastNodeID int32, insertColumns []string, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, typedValues bool) (int32, map[string]int32, []bool, int32, error) {
+func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext, lastNodeID int32, insertColumns []string, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, typedValues, cyclicReplace bool) (int32, map[string]int32, []bool, int32, error) {
 	var err error
 	lastNode := builder.qry.Nodes[lastNodeID]
 	if len(insertColumns) != len(lastNode.ProjectList) {
@@ -5767,6 +5925,13 @@ func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext
 			return 0, nil, nil, -1, err
 		}
 		insertColToExpr[column] = projExpr
+	}
+
+	if cyclicReplace {
+		lastNodeID, err = builder.guardCyclicReplaceSource(bindCtx, lastNodeID)
+		if err != nil {
+			return 0, nil, nil, -1, err
+		}
 	}
 
 	if isReplace {

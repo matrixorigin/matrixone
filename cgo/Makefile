@@ -1,94 +1,41 @@
-DEBUG_OPT :=
 UNAME_M := $(shell uname -m)
 UNAME_S := $(shell uname -s)
-CC ?= gcc
-MO_CGO_CC = $(CC)
 
-# Yeah, fast math.  We want it to be fast, for all xcall, 
-# IEEE compliance should not be an issue.
-OPT_LV := -O3 -ffast-math -ftree-vectorize -funroll-loops
-# Keep these recursive so the debug target's target-specific OPT_LV reaches
-# prerequisites. Immediate expansion here silently turned `make debug` back
-# into an optimized -O3 build while provenance advertised cpu-debug.
-COMMON_CFLAGS = -g $(OPT_LV) -Wall -Werror -fPIC -I../thirdparties/install/include
-CFLAGS = -std=c11 $(COMMON_CFLAGS)
-OBJS := mo.o arith.o compare.o logic.o xcall.o usearchex.o bloom.o croaring.o cbitmap.o sorted64.o
-CUDA_OBJS :=
-LDFLAGS := -L../thirdparties/install/lib -lusearch_c -lroaring
-TARGET_LIB := libmo.so
+# The native code MatrixOne builds here, none of it linked into Go on a CPU
+# build:
+#   xcall/  the XCall SDK, xcall_sdk.so, loaded by mo-service with purego. It
+#           also carries the usearch filtered search (xcall/usearch_search.c).
+#   cuda/   (MO_CL_CUDA=1) the XCall CUDA launcher, linked into xcall_sdk.so.
+#   cuvs/   (MO_CL_CUDA=1) libmocuvs.so, the cuVS indexes pkg/cuvs links.
+# membership.h is the doc_id membership layout both usearch and cuVS read.
 
-ifeq ($(UNAME_S),Darwin)
-	TARGET_LIB := libmo.dylib
-	LDFLAGS += -dynamiclib -undefined dynamic_lookup -install_name @rpath/$(TARGET_LIB)
-else
-	LDFLAGS += -shared
-endif
+.PHONY: all clean debug cuda_objs cuvs_objs xcall_sdk
 
-ifeq ($(UNAME_M), x86_64)
-	CFLAGS += -march=haswell
-endif
-
-ifeq ($(MO_CL_CUDA),1)
-	include gpu-toolchain.mk
-	MO_CGO_CC = $(MO_GPU_NVCC) -ccbin $(MO_GPU_CXX)
-	CFLAGS = -m64 -Xcompiler -fPIC -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90
-	CFLAGS += -I../thirdparties/install/include -DMO_CL_CUDA $(MO_GPU_CFLAGS)
-	CUDA_OBJS += cuda/cuda.o
-	# Explicitly include all needed libraries for shared library linking
-	CUDA_LDFLAGS := $(MO_GPU_LDFLAGS) -ldl -lrmm
-	LDFLAGS += $(CUDA_LDFLAGS)
-endif
-
-.PHONY: all clean test debug cuda_objs cuvs_objs
-
-# Pin the default goal: the cuda_objs/cuvs_objs targets below are defined before
-# `all`, so without this `make` (no explicit target) would build cuda_objs first
-# and leave libmo.so/libmo.a unbuilt (-> the top build fails with "cannot find -lmo").
 .DEFAULT_GOAL := all
 
 ifeq ($(MO_CL_CUDA),1)
-# Each sub-make owns its objects. Use its actual output timestamp to decide
-# whether libmo needs relinking after the sub-make has checked its inputs.
+# Each sub-make owns its outputs and decides what to rebuild.
 cuda_objs:
 	$(MAKE) -C cuda $(if $(filter debug,$(DEBUG_OPT)),dbg=1)
 cuvs_objs:
 	$(MAKE) -C cuvs $(if $(filter debug,$(DEBUG_OPT)),debug)
-cuda/cuda.o: cuda_objs ;
-cuvs/libmocuvs.so: cuvs_objs ;
-LIB_PREREQS := $(OBJS) cuda/cuda.o cuvs/libmocuvs.so
+XCALL_PREREQS := cuda_objs
+all: cuvs_objs xcall_sdk
 else
-LIB_PREREQS := $(OBJS)
+XCALL_PREREQS :=
+all: xcall_sdk
 endif
 
-all: $(TARGET_LIB) libmo.a
+# The XCall SDK; see docs/sql/xcall-sdk.md.
+xcall_sdk: $(XCALL_PREREQS)
+	$(MAKE) -C xcall $(if $(filter debug,$(DEBUG_OPT)),debug)
 
-$(TARGET_LIB): $(LIB_PREREQS)
-ifeq ($(MO_CL_CUDA),1)
-	$(MO_CGO_CC) $(OBJS) $(CUDA_OBJS) cuvs/*.o $(LDFLAGS) -o $@
-else
-	$(MO_CGO_CC) $(OBJS) $(LDFLAGS) -o $@
-endif
-
-libmo.a: $(LIB_PREREQS)
-ifeq ($(MO_CL_CUDA),1)
-	ar -rcs $@ $(OBJS) $(CUDA_OBJS) cuvs/*.o
-else
-	ar -rcs $@ $(OBJS)
-endif
-
-%.o: %.c
-	$(MO_CGO_CC) $(CFLAGS) -c $< -o $@
-
-test: $(TARGET_LIB)
-	$(MAKE) -C test
-
-debug: override OPT_LV := -O0
-debug: override CFLAGS := $(filter-out -O% -ffast-math -ftree-vectorize -funroll-loops,$(CFLAGS)) -O0
 debug: override DEBUG_OPT := debug
 debug: all
 
 clean:
 	rm -f *.o *.a *.so *.dylib
+	$(MAKE) -C xcall clean
 # Accelerator transitions must clean the generation being left, not only the
 # mode requested by the next build. Select by the supported GPU host platform,
 # not MO_CL_CUDA: a CPU invocation may be leaving a GPU generation.

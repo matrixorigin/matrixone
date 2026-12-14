@@ -1251,6 +1251,16 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			return explicitTemporalIntegerCast[int64](parameters, result, proc, length, false)
 		}
 	}
+	if mode.isAssignment() && toType.Oid == types.T_int64 {
+		// Round temporal values before packing the clock or calendar into BIGINT.
+		// typeswitch:partial only DATETIME and TIME use this BIGINT assignment path.
+		switch fromType.Oid {
+		case types.T_datetime:
+			return opUnaryFixedToFixed(parameters, result, proc, length, roundedDatetimeInteger)
+		case types.T_time:
+			return opUnaryFixedToFixed(parameters, result, proc, length, roundedTimeInteger)
+		}
+	}
 	if mode.isAssignment() && fromType.Oid == types.T_datetime && toType.Oid == types.T_date {
 		return datetimeToDateAssignment(proc, vector.GenerateFunctionFixedTypeParameter[types.Datetime](from),
 			vector.MustFunctionResult[types.Date](result), length, mode)

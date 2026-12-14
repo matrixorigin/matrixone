@@ -157,6 +157,12 @@ const (
 	// survive a partially failed pass as a live workspace entry.
 	FJ_CNWorkspaceRecordStageFailed = "fj/cn/workspace_record_stage_failed"
 
+	// Installs a fault after a relation batch has been written to the CN workspace.
+	// The transaction and table selectors are installed before the trigger.
+	FJ_CNWorkspaceWriteFailed      = "fj/cn/workspace_write_failed"
+	FJ_CNWorkspaceWriteTargetTxn   = "fj/cn/workspace_write_target_txn"
+	FJ_CNWorkspaceWriteTargetTable = "fj/cn/workspace_write_target_table"
+
 	// The four FJ_CNDump{Insert,Delete}{Write,Sync}Failed keys are test-only
 	// faults inside the fallible publication phase of the workspace dumps
 	// (Transaction.dumpInsertBatchLocked / dumpDeleteBatchLocked). They let a

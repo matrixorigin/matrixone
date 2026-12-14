@@ -146,17 +146,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfpqWithColRefCnt(nodeID i
 	if err != nil || ivfpqCtx == nil {
 		return nodeID, err
 	}
-	if vectorRankMode(vecCtx) == "auto" {
-		// pre differs from post with any filter but a distance range predicate: INCLUDE
-		// and primary-key filters run in the search, any other through membership. Under
-		// a MATCH filter post already runs the PRE shape.
-		branch := func(root int32, branchCtx *vectorSortContext, branchMap map[[2]int32]*plan.Expr) (int32, error) {
-			return builder.applyIndicesForSortUsingIvfpqWithColRefCnt(root, branchCtx, multiTableIndex, colRefCnt, branchMap)
-		}
-		withPre := hasNonDistFnFilter(vecCtx.scanNode.FilterList, vecCtx.scanNode.BindingTags[0], ivfpqCtx.partPos, ivfpqCtx.origFuncName, ivfpqCtx.vecLitArg) &&
-			!builder.scanHasMatchedFullTextFilter(vecCtx.scanNode)
-		return builder.buildAdaptiveModeTop(nodeID, vecCtx, idxColMap, branch, withPre)
-	}
+	autoPost := builder.resolveCuvsAutoMode(vecCtx)
 
 	return builder.applyCuvsIndexSearchScan(nodeID, vecCtx, idxColMap, cuvsSearchScan{
 		algo:         "IVF-PQ",
@@ -172,6 +162,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfpqWithColRefCnt(nodeID i
 		pkPos:        ivfpqCtx.pkPos,
 		pkType:       ivfpqCtx.pkType,
 		colRefCnt:    colRefCnt,
+		autoPost:     autoPost,
 		algoOptions: func(filterJSON string, iterative bool) ([]byte, error) {
 			return ivfpqplan.EncodeScanOptions(ivfpqplan.ScanOptions{
 				ThreadsSearch:      ivfpqCtx.nThread,

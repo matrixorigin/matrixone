@@ -441,7 +441,7 @@ func TestResolveSameTransactionDataBranchRelationFailureIntegrity(t *testing.T) 
 
 	t.Run("both probes missing and node predating endpoint degrades to zero history", func(t *testing.T) {
 		stubLookups(t, map[uint32]error{})
-		_, _, _, zeroHistory, err := resolveSameTransactionDataBranchRelation(
+		_, _, zeroHistory, err := resolveSameTransactionDataBranchRelation(
 			ctx, nil, nil,
 			[]branchIdentity{{account: 7, ctx: ctx}, {account: 1, ctx: ctx}},
 			42, nodeSnapshot, endpointCTS, missing)
@@ -452,7 +452,7 @@ func TestResolveSameTransactionDataBranchRelationFailureIntegrity(t *testing.T) 
 
 	t.Run("a non-missing historical error never folds into zero history", func(t *testing.T) {
 		stubLookups(t, map[uint32]error{})
-		_, _, _, zeroHistory, err := resolveSameTransactionDataBranchRelation(
+		_, _, zeroHistory, err := resolveSameTransactionDataBranchRelation(
 			ctx, nil, nil,
 			[]branchIdentity{{account: 7, ctx: ctx}, {account: 1, ctx: ctx}},
 			42, nodeSnapshot, endpointCTS, storage)
@@ -463,7 +463,7 @@ func TestResolveSameTransactionDataBranchRelationFailureIntegrity(t *testing.T) 
 
 	t.Run("a non-missing endpoint error also blocks the fold", func(t *testing.T) {
 		stubLookups(t, map[uint32]error{7: storage})
-		_, _, _, zeroHistory, err := resolveSameTransactionDataBranchRelation(
+		_, _, zeroHistory, err := resolveSameTransactionDataBranchRelation(
 			ctx, nil, nil,
 			[]branchIdentity{{account: 7, ctx: ctx}, {account: 1, ctx: ctx}},
 			42, nodeSnapshot, endpointCTS, missing)

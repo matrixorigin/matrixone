@@ -299,6 +299,38 @@ func TestCSVConfigForLoadOptions(t *testing.T) {
 	require.Equal(t, p.Ctx, c.Context)
 }
 
+func TestCSVConfigForLoadDoubledEnclosureEscape(t *testing.T) {
+	param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Tail: &tree.TailParameter{}}}
+	param.Tail.Fields = tree.NewFields(",", false, '"', '"')
+	cfg := CSVConfigForLoad(param)
+	require.True(t, cfg.DoubledEnclosureEscape)
+	require.Empty(t, cfg.Null)
+
+	for _, enclosure := range []*tree.EnclosedBy{nil, {Value: 0}} {
+		param.Tail.Fields.EnclosedBy = enclosure
+		cfg = CSVConfigForLoad(param)
+		require.False(t, cfg.DoubledEnclosureEscape)
+		require.Equal(t, `"`, cfg.FieldsEnclosedBy)
+		require.Equal(t, []string{`\N`}, cfg.Null)
+	}
+
+	param.Tail.Fields.EnclosedBy = &tree.EnclosedBy{Value: '"'}
+
+	param.ExternType = int32(planpb.ExternType_EXTERNAL_TB)
+	cfg = CSVConfigForLoad(param)
+	require.False(t, cfg.DoubledEnclosureEscape)
+	require.Equal(t, []string{`\N`}, cfg.Null)
+
+	param.ExternType = int32(planpb.ExternType_LOAD)
+	param.Tail.Fields = tree.NewFields(",", false, '\\', '\\')
+	require.True(t, CSVConfigForLoad(param).DoubledEnclosureEscape)
+	param.Tail.Fields.EscapedBy = nil
+	cfg = CSVConfigForLoad(param)
+	require.False(t, cfg.DoubledEnclosureEscape)
+	require.Equal(t, "\\", cfg.FieldsEscapedBy)
+	require.Equal(t, []string{`\N`}, cfg.Null)
+}
+
 func TestIgnoredLinesCommentWithStartingAndTerminator(t *testing.T) {
 	for _, tc := range []struct {
 		name, data, starting, terminator string

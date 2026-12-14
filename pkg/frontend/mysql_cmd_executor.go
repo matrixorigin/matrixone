@@ -379,10 +379,17 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 // redactStatementErrorForLogging replaces a parser echo of __mo_query before it
 // reaches a client, statement telemetry, or the terminal statement logger.
 func redactStatementErrorForLogging(err error, text string) error {
-	if err == nil || sqlmongodb.RedactSQLForDiagnostics(text) == text {
+	if err == nil || moerr.IsMoErrCode(err, moerr.ErrUnsupportedPS) || sqlmongodb.RedactSQLForDiagnostics(text) == text {
 		return err
 	}
 	return moerr.NewParseErrorNoCtx("parse error in <redacted MongoDB __mo_query statement>")
+}
+
+func normalizeStatementParseError(ctx context.Context, err error) error {
+	if _, positioned := err.(mysql.PositionedErr); positioned {
+		return moerr.NewParseError(ctx, err.Error())
+	}
+	return err
 }
 
 func refreshProcessStmtProfileForPreparedStmt(proc *process.Process, statement tree.Statement) {
@@ -400,7 +407,7 @@ func refreshProcessStmtProfileForPreparedStmt(proc *process.Process, statement t
 
 var RecordParseErrorStatement = func(ctx context.Context, ses *Session, proc *process.Process, envBegin time.Time,
 	envStmt []string, sqlTypes []string, err error) (context.Context, error) {
-	retErr := moerr.NewParseError(ctx, err.Error())
+	retErr := normalizeStatementParseError(ctx, err)
 	/*
 		!!!NOTE: the sql may be empty string.
 		So, the sqlTypes may be empty slice.
@@ -2674,14 +2681,14 @@ func doExplainStmtWithExecutionInput(reqCtx context.Context, ses *Session, stmt 
 	input, intent, eligible := planningInputForStatement(ses, proc, schedulingSQL, sessionSQLModeForScheduling(ses), stmt)
 	if eligible {
 		compiler := ses.GetTxnCompileCtx()
-		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, compiler, stmt.Statement, input)
+		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, compiler, stmt.Statement, input, nil)
 		if err == nil {
 			exPlan, _, err = validateCapturedExecutionBeforeCompile(exPlan, &intent, ses, proc, schedulingSQL, sessionSQLModeForScheduling(ses), stmt, func() (*plan.Plan, error) {
-				return buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil)
+				return buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil, nil)
 			})
 		}
 	} else {
-		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil)
+		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil, nil)
 	}
 	if err != nil {
 		return err
@@ -3156,10 +3163,7 @@ func parsePreparedStatement(execCtx *ExecCtx, ses *Session, rewritten string) (s
 		// ER_PARSE_ERROR (1064/42000) the same way the statement would be
 		// rejected when executed directly, instead of a generic 1105
 		// internal error.
-		if _, positioned := err.(mysql.PositionedErr); positioned {
-			err = moerr.NewParseError(execCtx.reqCtx, err.Error())
-		}
-		return rewritten, nil, nil, err
+		return rewritten, nil, nil, normalizeStatementParseError(execCtx.reqCtx, err)
 	}
 	if len(stmts) != 1 {
 		for _, stmt := range stmts {
@@ -3216,13 +3220,13 @@ func createPrepareStmtInSession(
 	if err := executableExplainLocalLoadReject(execCtx.reqCtx, saveStmt); err != nil {
 		return nil, err
 	}
-	if _, ok := saveStmt.(*tree.FlushPrivileges); ok {
-		return nil, moerr.NewNotSupported(execCtx.reqCtx, "preparing FLUSH PRIVILEGES")
-	}
 	// Every executable handle must prove which policy actually participated
 	// in planning. Publication cannot repair missing provenance afterward.
 	if !preparedOwnerPolicyCaptured(execCtx) {
 		return nil, moerr.NewInvalidState(execCtx.reqCtx, "prepared statement requires a captured owner policy before planning")
+	}
+	if err := plan2.CheckPrepareStatement(execCtx.reqCtx, saveStmt); err != nil {
+		return nil, err
 	}
 	// Nested planning may change the session's current statement. Capture the
 	// owner statement now; neighboring statements in the request are irrelevant.
@@ -3234,6 +3238,9 @@ func createPrepareStmtInSession(
 		executionSes.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}
 
+	// Capture the PREPARE request's policy before binding. The compiler uses
+	// this same request when installed above, but need not be initialized yet.
+	legacyRadixBinding := planfunction.LegacyPersistedRadixBinding(execCtx.reqCtx)
 	cloneSQL := preparedCloneSQL(saveStmt, executionSes.GetTxnCompileCtx().DefaultDatabase())
 	executionProc := owner.proc
 	if executionSes.IsBackgroundSession() {
@@ -3248,7 +3255,7 @@ func createPrepareStmtInSession(
 		previousStmt := execCtx.stmt
 		execCtx.stmt = stmt
 		defer func() { execCtx.stmt = previousStmt }()
-		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt, nil)
+		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt, nil, executionOwnerOf(stmt))
 		return err
 	})
 	if err != nil {
@@ -3296,6 +3303,7 @@ func createPrepareStmtInSession(
 			nil,
 			groupConcatFloor,
 			nil,
+			&legacyRadixBinding,
 		)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
@@ -3328,6 +3336,7 @@ func createPrepareStmtInSession(
 		divPrecisionIncrementSet: true,
 		remapDb:                  maps.Clone(execCtx.remapDb),
 		defaultDatabase:          executionSes.GetTxnCompileCtx().GetDatabase(),
+		legacyRadixBinding:       legacyRadixBinding,
 		directIndexReadAdmitted:  execCtx.directIndexReadAdmitted,
 		tempTableVersion:         owner.GetTempTableVersion(),
 		ddlVersion:               owner.getDDLVersion(),
@@ -3435,7 +3444,7 @@ func doDeallocate(ses *Session, execCtx *ExecCtx, st *tree.Deallocate) error {
 }
 
 func doDeallocateInSession(owner *Session, executionSes FeSession, execCtx *ExecCtx, st *tree.Deallocate) error {
-	deallocatePlan, err := buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), st, nil)
+	deallocatePlan, err := buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), st, nil, executionOwnerOf(st))
 	if err != nil {
 		return err
 	}
@@ -4327,7 +4336,10 @@ func buildPlan(
 	ctx plan2.CompilerContext,
 	stmt tree.Statement,
 ) (*plan2.Plan, error) {
-	return buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, nil)
+	// This convenience entry serves the privilege-only CTAS and DATA BRANCH
+	// classification callers: no route through it owns an executable export
+	// statement, so its preliminary plans stay ownership-neutral.
+	return buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, nil, nil)
 }
 
 func buildPlanWithPrepareMode(
@@ -4337,6 +4349,7 @@ func buildPlanWithPrepareMode(
 	stmt tree.Statement,
 	forcePrepare bool,
 	planningInput *plan2.PlanningInput,
+	execOwner *tree.Select,
 ) (*plan2.Plan, error) {
 	return buildPlanWithStats(reqCtx, ses, ctx, func() (*plan2.Plan, error) {
 		// LOAD planning may inspect an external source before producing a plan.
@@ -4367,7 +4380,7 @@ func buildPlanWithPrepareMode(
 		// Handle specific statement types
 		if s, ok := stmt.(*tree.Insert); ok {
 			if _, ok := s.Rows.Select.(*tree.ValuesClause); ok {
-				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt, nil)
+				ret, err = plan2.BuildPlanWithExecutionOwner(ctx, stmt, isPrepareStmt, nil, execOwner)
 				if err != nil {
 					return nil, err
 				}
@@ -4395,7 +4408,7 @@ func buildPlanWithPrepareMode(
 				*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex, *tree.ShowIndexIgnored, *tree.ShowIndexStatus,
 				*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
 				opt := plan2.NewBaseOptimizer(ctx)
-				optimized, err := opt.Optimize(stmt, isPrepareStmt, planningInput)
+				optimized, err := opt.OptimizeWithExecutionOwner(stmt, isPrepareStmt, planningInput, execOwner)
 				if err != nil {
 					return nil, err
 				}
@@ -4406,7 +4419,7 @@ func buildPlanWithPrepareMode(
 					},
 				}
 			default:
-				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt, planningInput)
+				ret, err = plan2.BuildPlanWithExecutionOwner(ctx, stmt, isPrepareStmt, planningInput, execOwner)
 			}
 		}
 
@@ -4496,12 +4509,12 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 // buildPlanWithAuthorization wraps buildPlan with the plan-level permission
 // check. LOAD's pre-plan target check is performed inside buildPlanWithPrepareMode,
 // the common planning boundary shared by this and direct compile paths.
-var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx plan2.CompilerContext, stmt tree.Statement, scope *plan2.PlanningInput) (*plan2.Plan, error) {
+var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx plan2.CompilerContext, stmt tree.Statement, scope *plan2.PlanningInput, execOwner *tree.Select) (*plan2.Plan, error) {
 	planContext := ctx.GetContext()
 	stats := statistic.StatsInfoFromContext(planContext)
 
 	// Step 1: Call buildPlan to construct the execution plan
-	plan, err := buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, scope)
+	plan, err := buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, scope, execOwner)
 	if err != nil {
 		return nil, err
 	}
@@ -4841,9 +4854,28 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		parser := ses.GetMySQLParser()
 		stmts, parsedFragments, err = parseSqlWithFragments(execCtx, parser, parserSQLMode)
 		if err != nil {
+			if execCtx.input.nativePrepare {
+				err = nativePrepareParseError(execCtx, err)
+			}
 			return nil, err
 		}
 		jsonTablePolicyWarnings = parser.JSONTablePolicyWarnings()
+		if execCtx.input.nativePrepare && len(stmts) == 1 {
+			// The wire payload is a statement. Only SQL PREPARE accepts a
+			// string literal or a user variable as its source.
+			prepared, ok := stmts[0].(*tree.PrepareStmt)
+			if !ok {
+				stmts[0].Free()
+				return nil, moerr.NewParseError(execCtx.reqCtx, "expected a statement to prepare")
+			}
+			if err = plan2.CheckPrepareStatement(execCtx.reqCtx, prepared.Stmt); err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrUnsupportedPS) || moerr.IsMoErrCode(err, moerr.ErrParseError) {
+					prepared.Stmt.Free()
+					prepared.Free()
+					return nil, err
+				}
+			}
+		}
 		if execCtx.rewriteEnabled {
 			err = parsers.AddRewriteHintsWithSQLModeAndLowerCaseTableNames(
 				execCtx.reqCtx, stmts, execCtx.input.getSql(), parserSQLMode, parserLowerCaseTableNames(ses))
@@ -4919,6 +4951,36 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		cws = append(cws, tcw)
 	}
 	return cws, nil
+}
+
+// The wrapper grammar admits only a subset of SQL. A syntax error there
+// warrants a second parse of the payload to distinguish a valid, unsupported
+// command or feature from malformed SQL. Keep the original error otherwise.
+func nativePrepareParseError(execCtx *ExecCtx, parseErr error) error {
+	if _, ok := parseErr.(mysql.PositionedErr); !ok {
+		return parseErr
+	}
+	lowerCaseTableNames, sqlMode := parseSqlOptions(execCtx)
+	sql, err := extractPrepareStmtSQL(execCtx.reqCtx, execCtx.input.getSql(), sqlMode)
+	if err != nil {
+		return parseErr
+	}
+	stmts, err := mysql.ParseWithSQLMode(execCtx.reqCtx, sql, lowerCaseTableNames, sqlMode)
+	if err != nil {
+		return parseErr
+	}
+	defer func() {
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	}()
+	if len(stmts) == 1 {
+		err = plan2.CheckPrepareStatement(execCtx.reqCtx, stmts[0])
+		if moerr.IsMoErrCode(err, moerr.ErrUnsupportedPS) || moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
+			return err
+		}
+	}
+	return parseErr
 }
 
 func parseSql(execCtx *ExecCtx, p *mysql.MySQLParser) (stmts []tree.Statement, err error) {
@@ -5924,6 +5986,12 @@ func executeStmtWithResponse(ses *Session,
 	// Cursor responses are staged by executeResultRowStmt and emitted by
 	// RespPostMeta below, so a commit error can never follow an advertised
 	// cursor on the wire.
+	switch execCtx.stmt.(type) {
+	case *tree.PrepareStmt, *tree.PrepareString, *tree.PrepareVar:
+		// Clear any handle left by an earlier statement in a multi-statement
+		// batch so a pre-registration error never removes a prior handle.
+		execCtx.prepareStmt = nil
+	}
 	err = executeStmtWithMaxExecutionTime(ses, execCtx)
 	// The WHOLE-statement terminal for deferred Kafka scan progress: every
 	// pipeline (including downstream consumers on split scopes) has finished
@@ -5933,6 +6001,7 @@ func executeStmtWithResponse(ses *Session,
 	// separate MatrixOne table in the same explicit transaction.
 	ses.FinalizeKafkaProgress(err == nil)
 	if err != nil {
+		abortRegisteredPrepareStmt(ses, execCtx)
 		return abortPreparedCursorQueryResult(execCtx, abortStagedReturning(execCtx, err))
 	}
 
@@ -5943,11 +6012,23 @@ func executeStmtWithResponse(ses *Session,
 
 	err = respClientWhenSuccess(ses, execCtx)
 	if err != nil {
+		abortRegisteredPrepareStmt(ses, execCtx)
 		return err
 	}
 	recordLastFoundRows(ses, execCtx)
 
 	return
+}
+
+func abortRegisteredPrepareStmt(ses FeSession, execCtx *ExecCtx) {
+	if ses == nil || execCtx == nil || execCtx.prepareStmt == nil {
+		return
+	}
+	switch execCtx.stmt.(type) {
+	case *tree.PrepareStmt, *tree.PrepareString, *tree.PrepareVar:
+		ses.RemovePrepareStmt(execCtx.prepareStmt.Name)
+		execCtx.prepareStmt = nil
+	}
 }
 
 func abortStagedReturning(execCtx *ExecCtx, cause error) error {
@@ -6002,6 +6083,11 @@ func executeStmtWithTxn(ses FeSession,
 
 		err = dispatchStmt(ses, statsArr, execCtx)
 		recordSessionDDL(ses, execCtx, err)
+	}
+	// Compile resolves EXECUTE to its actual statement. Keep the current
+	// database on a failed DROP, including a rejected commit.
+	if drop, ok := execCtx.stmt.(*tree.DropDatabase); err == nil && ok && string(drop.Name) == ses.GetDatabaseName() {
+		ses.SetDatabaseName("")
 	}
 	return
 }
@@ -6369,7 +6455,18 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 	ses.GetTxnCompileCtx().tcw = execCtx.cw
 	//5. check plan within txn
 	if !execCtx.input.isBinaryProtExecute && execCtx.cw.Plan() != nil {
-		flag, err := checkModify(execCtx.cw.Plan(), ses.GetTxnCompileCtx().resolveForCatalogValidation)
+		// GRAPH_TABLE names its graph in the effective default database. A
+		// catalog lookup by the old qualified name alone cannot detect USE.
+		compiler := ses.GetTxnCompileCtx()
+		if accesses := execCtx.cw.Plan().GetQuery().GetGraphAccesses(); len(accesses) > 0 {
+			database := compiler.DefaultDatabase()
+			for _, access := range accesses {
+				if access.GetDatabaseName() != database {
+					return rebuildStaleCachedStatements(ses, execCtx)
+				}
+			}
+		}
+		flag, err := checkModify(execCtx.cw.Plan(), compiler.resolveForCatalogValidation)
 		if err != nil {
 			return err
 		}
@@ -6471,10 +6568,6 @@ func executeStmt(ses *Session,
 			return
 		}
 		ses.InvalidatePrivilegeCache()
-		// if the droped database is the same as the one in use, database must be reseted to empty.
-		if string(st.Name) == ses.GetDatabaseName() {
-			ses.SetDatabaseName("")
-		}
 	case *tree.ExplainAnalyze:
 		if err = executableExplainLocalLoadReject(execCtx.reqCtx, st); err != nil {
 			return
@@ -6790,7 +6883,11 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		}
 		markRowCountFailed(ses, proc)
 
-		rollbackWholeTxnOnPreExecutionError(ses, execCtx, retErr)
+		// A native capability probe can be retried as COM_QUERY in this
+		// transaction, including when ordinary SQL errors trigger rollback.
+		if !input.nativePrepare || !moerr.IsMoErrCode(retErr, moerr.ErrUnsupportedPS) {
+			rollbackWholeTxnOnPreExecutionError(ses, execCtx, retErr)
+		}
 	}()
 
 	if ses.GetTenantInfo() != nil {
@@ -6864,13 +6961,18 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 
 	ParseDuration := time.Since(beginInstant)
 	recordParseError := func(errorInput *UserInput, parseErr error) error {
+		// Clear the preceding statement's sent-row count so deferred statement
+		// accounting never attributes prior rows to a failed parse/admission.
+		ses.sentRows.Store(int64(0))
 		// There is no AST on this path, but it is still a statement boundary:
 		// capture the limit in the request context so any later error handling
 		// or internal work observes the same generation. The helper itself keeps
 		// internal and diagnostic inputs outside the client boundary.
-		resetDiagnosticsForStatement(ses, execCtx, errorInput, nil)
+		if !errorInput.nativePrepare || !moerr.IsMoErrCode(parseErr, moerr.ErrUnsupportedPS) {
+			resetDiagnosticsForStatement(ses, execCtx, errorInput, nil)
+		}
 		statsInfo.ParseStage.ParseDuration = time.Since(beginInstant)
-		diagnosticErr := redactStatementErrorForLogging(parseErr, errorInput.getSql())
+		diagnosticErr := normalizeStatementParseError(execCtx.reqCtx, redactStatementErrorForLogging(parseErr, errorInput.getSql()))
 		records, sources := errorInput.parseErrorRecords(ses)
 		var recordErr error
 		execCtx.reqCtx, recordErr = RecordParseErrorStatement(
@@ -6885,16 +6987,10 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if recordErr != nil {
 			return recordErr
 		}
-		if sqlmongodb.RedactSQLForDiagnostics(errorInput.getSql()) != errorInput.getSql() {
-			parseErr = diagnosticErr
-		} else if _, ok := parseErr.(*moerr.Error); !ok {
-			parseErr = moerr.NewParseError(execCtx.reqCtx, parseErr.Error())
-		}
-		// Keep the terminal error log on the same diagnostic boundary as
-		// RecordParseErrorStatement. Parse failures have no AST, so use the raw
-		// text scanner and never pass the original selector to the logger.
+		// Use the same normalized, redacted error for accounting, logging and
+		// the client. There is no AST to redact on this path.
 		logStatementStringStatus(execCtx.reqCtx, ses, redactStatementTextForLogging(nil, errorInput.getSql()), fail, diagnosticErr)
-		return parseErr
+		return diagnosticErr
 	}
 
 	if err != nil {
@@ -7731,13 +7827,23 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 		ses.addSqlCount(1)
 
-		// Keep the protocol acceptance boundary in prepareable_stmt. EXPLAIN is
-		// admitted there explicitly; unsupported and empty payloads fail parsing
-		// before planning.
+		// Keep the existing prepareable_stmt grammar for accepted payloads.
+		// Admission distinguishes unsupported commands from syntax errors.
 		newLastStmtID := ses.GenNewStmtId()
 		newStmtName := getPrepareStmtName(newLastStmtID)
 		sql = wrapNativePrepareSQL(newStmtName, sql)
 		ses.Debug(execCtx.reqCtx, "query trace", logutil.QueryField(sql))
+
+		// A transaction or response failure can occur after the frontend
+		// registers the handle and before the client receives it.
+		execCtx.prepareStmt = nil
+		prepared := false
+		defer func() {
+			if !prepared && execCtx.prepareStmt != nil && execCtx.prepareStmt.Name == newStmtName {
+				ses.RemovePrepareStmt(newStmtName)
+				execCtx.prepareStmt = nil
+			}
+		}()
 
 		savedRowCount := ses.GetLastAffectedRows()
 		err = doComQuery(ses, execCtx, &UserInput{
@@ -7745,7 +7851,9 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			remapDb:                   preparedRemapDb,
 			rewritePolicy:             rewritePolicy,
 			rewritePolicyMaterialized: true,
+			nativePrepare:             true,
 		})
+		prepared = err == nil
 		if err != nil {
 			resp = NewGeneralErrorResponse(COM_STMT_PREPARE, ses.GetTxnHandler().GetServerStatus(), err)
 		} else {

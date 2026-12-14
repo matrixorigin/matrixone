@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -26,11 +27,110 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
 )
+
+type replayPanicWAL struct {
+	wal.Store
+	replay func()
+}
+
+func (w replayPanicWAL) Replay(context.Context, wal.ApplyHandle, func() driver.ReplayMode, *driver.ReplayOption) error {
+	w.replay()
+	return nil
+}
+
+type replayCloseCommand struct {
+	txnif.TxnCmd
+	closeTxn func()
+}
+
+func (cmd replayCloseCommand) Close() { cmd.closeTxn() }
+
+func TestWalReplayerPanicDrainsQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		panicValue any
+	}{
+		{name: "non-nil", panicValue: errors.New("WAL replay failed")},
+		{name: "legacy nil"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.panicValue == nil {
+				t.Setenv("GODEBUG", "panicnil=1")
+			}
+			synctest.Test(t, func(t *testing.T) {
+				closing, release := make(chan struct{}), make(chan struct{})
+				panicking := make(chan struct{})
+				backend := replayPanicWAL{replay: func() {
+					<-closing
+					close(panicking)
+					panic(tc.panicValue)
+				}}
+				// These pre-checkpoint commands need only be drained and closed.
+				replayer := newWalReplayer(&DB{Wal: backend}, types.BuildTS(1, 0), 0)
+				calledOnDone := false
+				ctl := newReplayCtl(replayer, driver.ReplayMode_ReplayForWrite, func() { calledOnDone = true })
+				cmdQueue := make(chan *txnbase.TxnCmd, 2)
+				active := txnbase.NewTxnCmd()
+				active.Lsn = 1
+				active.AddCmd(replayCloseCommand{closeTxn: func() {
+					close(closing)
+					<-release
+				}})
+				cmdQueue <- active
+				queued := txnbase.NewTxnCmd()
+				queued.Lsn = 2
+				queuedClosed := make(chan struct{})
+				queued.AddCmd(replayCloseCommand{closeTxn: func() { close(queuedClosed) }})
+				cmdQueue <- queued
+
+				recovered := make(chan any, 1)
+				go func() {
+					returned := false
+					defer func() {
+						if !returned {
+							recovered <- recover()
+						}
+						close(recovered)
+					}()
+					replayer.runReplay(t.Context(), ctl, cmdQueue)
+					returned = true
+				}()
+				<-panicking
+				synctest.Wait()
+				select {
+				case <-ctl.doneCh:
+					t.Error("replay finished while a transaction was still in flight")
+				default:
+				}
+				close(release)
+
+				require.ErrorContains(t, ctl.Wait(), "WAL replay panicked")
+				require.False(t, calledOnDone)
+				select {
+				case <-queuedClosed:
+				default:
+					t.Fatal("replay finished before closing the queued transaction")
+				}
+				require.EqualValues(t, 2, replayer.MaxLSN())
+				value, panicked := <-recovered
+				require.True(t, panicked, "WAL replay returned without panicking")
+				if tc.panicValue == nil {
+					require.Nil(t, value)
+				} else {
+					require.Same(t, tc.panicValue, value)
+				}
+			})
+		})
+	}
+}
 
 func TestReplayRejectsLegacyMultiTNTransaction(t *testing.T) {
 	replayer := &WalReplayer{}

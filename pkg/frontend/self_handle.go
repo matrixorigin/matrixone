@@ -111,6 +111,7 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		)
 		if err != nil {
 			ses.RemovePrepareStmt(execCtx.prepareStmt.Name)
+			execCtx.prepareStmt = nil
 			return
 		}
 	case *tree.PrepareString, *tree.PrepareVar:
@@ -132,6 +133,7 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		)
 		if err != nil {
 			ses.RemovePrepareStmt(execCtx.prepareStmt.Name)
+			execCtx.prepareStmt = nil
 			return
 		}
 	case *tree.PauseDaemonTask:

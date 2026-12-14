@@ -230,7 +230,6 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 		OutputAllocation: tableScan.OutputAllocation,
 		Exact:            objectio.NewExactScanState(program),
 		Observe: func(stats objectio.ExactScanStats) {
-			tableScan.ctr.filterActiveDuration += stats.FilterTime
 			if stats.InputRows > 0 {
 				op := tableScan.OpAnalyzer.GetOpStats()
 				if !tableScan.ctr.membershipApplied {

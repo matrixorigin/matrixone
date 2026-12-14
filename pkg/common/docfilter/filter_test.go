@@ -125,15 +125,16 @@ func TestNewErrors(t *testing.T) {
 	// valid tag, corrupt payload (too short to deserialize)
 	_, err = New([]byte{TagCbitmap, 1, 2, 3})
 	require.Error(t, err)
-	_, err = New([]byte{TagCRoaring, 1, 2, 3})
-	require.Error(t, err)
+	_, err = New([]byte{2, 1, 2, 3})
+	require.Error(t, err, "the removed CRoaring tag is unknown")
 	_, err = New([]byte{TagSorted64, 1, 2, 3})
 	require.Error(t, err)
 }
 
-// TestCFilterBridge covers the cgo bridge methods (CHandle/CKind) on
+// TestCFilterBridge covers the C bridge methods (CBytes/CKind) on
 // MembershipFilter used by the usearch filtered search, for every structure
-// produced by Build.
+// produced by Build. A sorted64 reconstructed by New aliases the Go payload, so
+// it has no native buffer to lend C.
 func TestCFilterBridge(t *testing.T) {
 	mp := mpool.MustNewZero()
 
@@ -160,11 +161,15 @@ func TestCFilterBridge(t *testing.T) {
 			require.NoError(t, err)
 			defer f.Free()
 
-			// CHandle/CKind live on the C-bridge adapter, not the probe interface.
+			// CBytes/CKind live on the C-bridge adapter, not the probe interface.
 			cf, ok := f.(CFilter)
 			require.True(t, ok, "New result must satisfy CFilter")
 			require.Equal(t, tc.wantKind, cf.CKind())
-			require.NotNil(t, cf.CHandle())
+			if tc.wantKind == TagSorted64 {
+				require.Empty(t, cf.CBytes())
+			} else {
+				require.NotEmpty(t, cf.CBytes())
+			}
 		})
 	}
 }
@@ -212,10 +217,4 @@ func TestConcreteFilterEdges(t *testing.T) {
 	require.False(t, cf.Test([]byte{1, 2, 3, 4, 5, 6, 7, 8}))
 	require.Nil(t, cf.TestVector(nil, nil))
 	cf.Free() // must not panic
-
-	var rf *CRoaringFilter
-	require.False(t, rf.Valid())
-	require.False(t, rf.Test([]byte{1, 2, 3, 4, 5, 6, 7, 8}))
-	require.Nil(t, rf.TestVector(nil, nil))
-	rf.Free() // must not panic
 }

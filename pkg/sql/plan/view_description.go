@@ -77,6 +77,16 @@ func (c *viewDescriptionDependencyContext) ResolveWithoutTemporaryAlias(_ string
 	return nil, nil, moerr.NewNotSupported(c.GetContext(), "DDL relation resolution while binding View metadata")
 }
 
+// ResolvePersistentRelation resolves a persistent relation that a GRAPH_TABLE
+// in the View reads, and records it as Resolve does.
+func (c *viewDescriptionDependencyContext) ResolvePersistentRelation(db, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	obj, def, err := resolveWithoutTemporaryTable(c.CompilerContext, db, name, snapshot)
+	if err == nil && obj != nil && def != nil {
+		c.record(obj, def, snapshot)
+	}
+	return obj, def, err
+}
+
 func (c *viewDescriptionDependencyContext) Resolve(db, name string, snapshot *Snapshot, borrowOutput *TableResolution) (*ObjectRef, *TableDef, error) {
 	borrowOutput.Reset()
 	obj, def, err := c.CompilerContext.Resolve(db, name, snapshot, nil)

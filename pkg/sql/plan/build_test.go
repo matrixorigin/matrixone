@@ -17,7 +17,6 @@ package plan
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -369,6 +368,66 @@ func TestBuildPrepareStringSyntaxErrorIsParseError(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseError),
 		"expected 1064/42000 for inner syntax error, got: %v", err)
+}
+
+func TestBuildPrepareRejectsUnsupportedStatements(t *testing.T) {
+	for _, sql := range []string{
+		"prepare p from show warnings",
+		"prepare p from 'show count(*) errors'",
+		"prepare p from 'show subscriptions'",
+		"prepare p from 'create role prepare_probe'",
+		"prepare p from 'flush privileges'",
+		"prepare p from 'start transaction'",
+		"prepare p from 'commit'",
+		"prepare p from 'rollback'",
+		"prepare p from 'lock tables missing_table read'",
+		"prepare p from 'unlock tables'",
+		"prepare p from 'execute p'",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			prepared, err := runOneStmt(mock, t, sql)
+			require.Nil(t, prepared)
+			var prepareErr *moerr.Error
+			require.ErrorAs(t, err, &prepareErr)
+			require.Equal(t, uint16(1295), prepareErr.MySQLCode())
+			require.Equal(t, "HY000", prepareErr.SqlState())
+		})
+	}
+}
+
+func TestBuildPrepareRejectsNonStandaloneASTNodes(t *testing.T) {
+	for _, stmt := range []tree.Statement{
+		&tree.BeginCompound{}, &tree.EndCompound{}, &tree.CompoundStmt{},
+		&tree.IfStmt{}, &tree.ElseIfStmt{}, &tree.CaseStmt{}, &tree.WhenStmt{},
+		&tree.RepeatStmt{}, &tree.WhileStmt{}, &tree.LoopStmt{}, &tree.IterateStmt{}, &tree.LeaveStmt{},
+		&tree.GrantPrivilege{}, &tree.GrantRole{}, &tree.GrantProxy{}, &tree.RevokePrivilege{}, &tree.RevokeRole{},
+		&tree.PartitionOption{}, &tree.SubscriptionOption{}, &tree.TableFunction{}, &tree.With{},
+		&tree.SelectClause{}, &tree.UnionClause{}, &tree.ValuesClause{},
+	} {
+		t.Run(fmt.Sprintf("%T", stmt), func(t *testing.T) {
+			var prepareErr *moerr.Error
+			require.ErrorAs(t, CheckPrepareStatement(t.Context(), stmt), &prepareErr)
+			require.Equal(t, uint16(1064), prepareErr.MySQLCode())
+			require.Equal(t, "42000", prepareErr.SqlState())
+		})
+	}
+}
+
+func TestBuildPrepareAdmitsEngineASTNodes(t *testing.T) {
+	ctx := t.Context()
+	stmt, err := mysql.ParseOne(ctx, "load data infile '/unused.csv' into table t", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.IsType(t, &tree.Load{}, stmt)
+	require.NoError(t, CheckPrepareStatement(ctx, stmt))
+
+	stmt, err = mysql.ParseOne(ctx, "(select 1)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	selectStmt := stmt.(*tree.Select)
+	require.IsType(t, &tree.ParenSelect{}, selectStmt.Select)
+	require.NoError(t, CheckPrepareStatement(ctx, selectStmt.Select))
 }
 
 func TestBuildPrepareStringUsesSessionSQLMode(t *testing.T) {
@@ -2451,6 +2510,16 @@ func TestOnlyFullGroupByAllowsCorrelatedSubqueryOnGroupedColumn(t *testing.T) {
 
 func TestOnlyFullGroupByAllowsCorrelatedHavingOnUngroupedOuterQuery(t *testing.T) {
 	sqls := []string{
+		`SELECT p.id, EXISTS (
+		  WITH a AS (SELECT 1 AS x)
+		    (WITH b AS (SELECT 1 AS x) SELECT 1 FROM b HAVING COUNT(*) >= p.id)
+		  LIMIT 1) AS ok
+		FROM (SELECT 1 AS id UNION ALL SELECT 2 AS id) p ORDER BY p.id`,
+		`SELECT p.id, EXISTS (
+		  WITH a AS (SELECT 1 AS x), b AS (SELECT 1 AS x)
+		  SELECT 1 FROM b HAVING COUNT(*) >= p.id LIMIT 1) AS ok
+		FROM (SELECT 1 AS id UNION ALL SELECT 2 AS id) p ORDER BY p.id`,
+
 		`
 		SELECT nation.n_regionkey,
 		       EXISTS (
@@ -2585,10 +2654,12 @@ func TestOnlyFullGroupByAllowsCorrelatedHavingOnUngroupedOuterQuery(t *testing.T
 			))`,
 	}
 
-	for _, sql := range sqls {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+	for i, sql := range sqls {
+		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			_, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+		})
 	}
 }
 
@@ -9543,12 +9614,7 @@ func TestAggregateArgumentScalarSubqueryFlattenedBeforeOrderedGroupConcat(t *tes
 			Expr: &plan.Expr_F{F: groupConcat},
 		}), "GROUP_CONCAT contains an executable Expr_Sub")
 		require.Len(t, groupConcat.Args, 2)
-		require.Equal(
-			t,
-			plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
-			groupConcat.AggConfigType,
-		)
-		require.Equal(t, groupConcatOrderConfigVersion, groupConcat.AggConfig[0])
+		require.True(t, isGroupConcatOrdered(groupConcat))
 
 		require.Len(t, node.Children, 1)
 		require.Equal(t, plan.Node_JOIN, query.Nodes[node.Children[0]].NodeType)
@@ -9774,7 +9840,7 @@ func TestGroupConcatOrderByScalarSubqueryIsFlattened(t *testing.T) {
 					}
 					foundGroupConcat = true
 					require.False(t, hasSubquery(agg), "GROUP_CONCAT contains an executable Expr_Sub")
-					require.Equal(t, plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER, fn.AggConfigType)
+					require.True(t, isGroupConcatOrdered(fn))
 				}
 			}
 			require.True(t, foundGroupConcat)
@@ -9800,12 +9866,11 @@ func TestGroupConcatOrdinalReusesArgument(t *testing.T) {
 	}
 	require.NotNil(t, fn)
 	require.Len(t, fn.Args, 1, "ORDER BY ordinal must not add a second RAND evaluator")
-	require.Equal(t, groupConcatOrderConfigVersion, fn.AggConfig[0])
-
-	pos := 1 + 4
-	require.Equal(t, uint32(1), binary.BigEndian.Uint32(fn.AggConfig[pos:pos+4]))
-	pos += 4 + 1
-	require.Equal(t, uint32(0), binary.BigEndian.Uint32(fn.AggConfig[pos:pos+4]))
+	cfg := fn.GetAggConfig().GetGroupConcat()
+	require.NotNil(t, cfg)
+	require.Equal(t, uint32(1), cfg.ConcatArgCount)
+	require.Len(t, cfg.Order, 1)
+	require.Equal(t, uint32(0), cfg.Order[0].ArgIndex)
 }
 
 func TestGroupConcatAcceptsConstantOrderExpressions(t *testing.T) {
@@ -9852,12 +9917,8 @@ func TestOrderedGroupConcatInNonEquiCorrelatedScalarSubqueryKeepsConfig(t *testi
 				continue
 			}
 			found = true
-			require.Equal(
-				t,
-				plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
-				fn.AggConfigType,
-			)
-			require.NotEmpty(t, fn.AggConfig)
+			require.True(t, isGroupConcatOrdered(fn))
+			require.Equal(t, "~", fn.AggConfig.GetGroupConcat().Separator)
 			if len(fn.Args) == 2 && fn.Args[0].GetF() != nil &&
 				fn.Args[0].GetF().Func.ObjName == "case" {
 				masked = true
@@ -11256,6 +11317,7 @@ func TestExtensionPlansAreNotSupported(t *testing.T) {
 			p, err = buildPrepare(prepared, ctx, nil)
 			require.Nil(t, p)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+			require.ErrorContains(t, err, "extension statements are not supported in MatrixOne")
 		})
 	}
 }

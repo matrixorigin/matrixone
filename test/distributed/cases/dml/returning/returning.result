@@ -14,6 +14,18 @@ id    v    g    note    twice
 select row_count();
 row_count()
 1
+update t as x set v = 99 where x.id = 1 returning t.id;
+not supported: DML RETURNING does not support non-target source in RETURNING expression
+select id, v from t order by id;
+id    v
+1    7
+2    11
+delete from t as x where x.id = 2 returning t.*;
+invalid input: missing FROM-clause entry for table 't'
+select id, v from t order by id;
+id    v
+1    7
+2    11
 update t as x set v = v + 10 where note = 'values' returning x.id, x.v, x.g, x.note;
 id    v    g    note
 1    17    18    values

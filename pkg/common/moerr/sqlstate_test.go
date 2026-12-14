@@ -63,6 +63,14 @@ func TestDuplicateEntrySqlState(t *testing.T) {
 	require.Equal(t, "23000", err.SqlState())
 }
 
+func TestUnsupportedPSSqlState(t *testing.T) {
+	err := NewUnsupportedPS(t.Context())
+	require.Equal(t, ErrUnsupportedPS, err.ErrorCode())
+	require.Equal(t, uint16(1295), err.MySQLCode())
+	require.Equal(t, "HY000", err.SqlState())
+	require.Equal(t, MysqlErrorMsgRefer[ER_UNSUPPORTED_PS].ErrorMsgOrFormat, err.Error())
+}
+
 // TestIsRealError pins moerr's code taxonomy: Ok signals, Info and Warning
 // codes are carried by the same type as failures but are not failures. Callers
 // that act on an error -- aborting a transaction, for one -- must be able to

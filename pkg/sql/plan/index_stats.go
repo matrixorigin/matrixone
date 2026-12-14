@@ -104,24 +104,14 @@ func (builder *QueryBuilder) buildIndexStats(_ *tree.TableFunction, ctx *BindCon
 	if err != nil {
 		return 0, err
 	}
-	if builder.isReusablePlan() {
-		builder.qry.CatalogDependencies = appendPrepareSchemas(builder.qry.CatalogDependencies, prepareSchemaRefWithSnapshot(obj, source, ctx.snapshot))
-	}
-	columns := []struct {
-		name string
-		typ  types.T
-	}{
-		{"index_type", types.T_varchar}, {"row_type", types.T_varchar},
-		{"object_id", types.T_varchar}, {"metrics", types.T_json},
-	}
-	defs := make([]*plan.ColDef, len(columns))
-	for i, col := range columns {
-		tp := col.typ.ToType()
-		defs[i] = &plan.ColDef{Name: col.name, Typ: makePlan2Type(&tp)}
-	}
+	// The scan exposes a synthetic schema, but its serialized configuration
+	// embeds the index definition and backing table. Ordinary and prepared
+	// plans must both validate the source table before reusing that configuration.
+	builder.qry.CatalogDependencies = appendPrepareSchemas(
+		builder.qry.CatalogDependencies, prepareSchemaRefWithSnapshot(obj, source, ctx.snapshot))
 	return builder.appendNode(&plan.Node{
 		NodeType: plan.Node_FUNCTION_SCAN, Stats: &plan.Stats{}, ObjRef: obj,
-		TableDef: &plan.TableDef{TableType: "func_table", Cols: defs,
+		TableDef: &plan.TableDef{TableType: "func_table", Cols: indexStatsColDefs(),
 			TblFunc: &plan.TableFunction{Name: indexstats.FunctionName, Param: param, IsSingle: true}},
 		BindingTags: []int32{builder.genNewBindTag()}, TblFuncExprList: exprs,
 		ScanSnapshot: DeepCopySnapshot(ctx.snapshot),
@@ -165,4 +155,20 @@ func configureIndexStats(ctx context.Context, cfg *indexstats.Config, source *pl
 		return moerr.NewNotSupported(ctx, "index type does not support deep analysis")
 	}
 	return nil
+}
+
+func indexStatsColDefs() []*plan.ColDef {
+	columns := []struct {
+		name string
+		typ  types.T
+	}{
+		{"index_type", types.T_varchar}, {"row_type", types.T_varchar},
+		{"object_id", types.T_varchar}, {"metrics", types.T_json},
+	}
+	defs := make([]*plan.ColDef, len(columns))
+	for i, col := range columns {
+		tp := col.typ.ToType()
+		defs[i] = &plan.ColDef{Name: col.name, Typ: makePlan2Type(&tp)}
+	}
+	return defs
 }

@@ -16,7 +16,6 @@ package aggexec
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -34,407 +33,110 @@ func AvgTwResultReturnType(typs []types.Type) types.Type {
 	}
 }
 
-type avgTwResultFloatExec struct {
-	aggExec
-}
-
-func newAvgTwResultFloatExec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
-	var exec avgTwResultFloatExec
-	exec.mp = mp
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		isDistinct: false,
-		argTypes:   []types.Type{param},
-		retType:    AvgTwResultReturnType([]types.Type{param}),
-		stateTypes: []types.Type{types.T_float64.ToType(), types.T_int64.ToType()},
-		emptyNull:  true,
-		saveArg:    false,
-	}
-	return &exec
-}
-
-func (exec *avgTwResultFloatExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (exec *avgTwResultFloatExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	vec := vectors[0]
-	n := vec.Length()
-	if n == 0 {
-		return nil
-	}
-
-	x, y := exec.getXY(uint64(groupIndex))
-	sumVec := exec.state[x].vecs[0]
-	cntVec := exec.state[x].vecs[1]
-	sums := vector.MustFixedColNoTypeCheck[float64](sumVec)
-	cnts := vector.MustFixedColNoTypeCheck[int64](cntVec)
-	isConst := vec.IsConst()
-
-	for i := 0; i < n; i++ {
-		row := i
-		if isConst {
-			row = 0
-		}
-		if vec.IsNull(uint64(row)) {
-			continue
-		}
-		value := vec.GetBytesAt(row)
-		if len(value) < 16 {
-			return moerr.NewInternalErrorNoCtx("avg_tw_result: invalid float cache payload")
-		}
-
-		if sumVec.IsNull(uint64(y)) {
-			sumVec.UnsetNull(uint64(y))
-			cntVec.UnsetNull(uint64(y))
-		}
-		sums[y] += types.DecodeFloat64(value[0:])
-		cnts[y] += types.DecodeInt64(value[8:])
-	}
-	return nil
-}
-
-func (exec *avgTwResultFloatExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	vec := vectors[0]
-	isConst := vec.IsConst()
-	lastX := -1
-	var sums []float64
-	var cnts []int64
-	var sumVec *vector.Vector
-	var cntVec *vector.Vector
-
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-		row := offset + i
-		if isConst {
-			row = 0
-		}
-		if vec.IsNull(uint64(row)) {
-			continue
-		}
-		value := vec.GetBytesAt(row)
-		if len(value) < 16 {
-			return moerr.NewInternalErrorNoCtx("avg_tw_result: invalid float cache payload")
-		}
-
-		x, y := exec.getXY(grp - 1)
-		if x != lastX {
-			lastX = x
-			sumVec = exec.state[x].vecs[0]
-			cntVec = exec.state[x].vecs[1]
-			sums = vector.MustFixedColNoTypeCheck[float64](sumVec)
-			cnts = vector.MustFixedColNoTypeCheck[int64](cntVec)
-		}
-		if sumVec.IsNull(uint64(y)) {
-			sumVec.UnsetNull(uint64(y))
-			cntVec.UnsetNull(uint64(y))
-		}
-		sums[y] += types.DecodeFloat64(value[0:])
-		cnts[y] += types.DecodeInt64(value[8:])
-	}
-	return nil
-}
-
-func (exec *avgTwResultFloatExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *avgTwResultFloatExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*avgTwResultFloatExec)
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-
-		x1, y1 := exec.getXY(grp - 1)
-		x2, y2 := other.getXY(uint64(offset + i))
-		sumVec1, sumVec2 := exec.state[x1].vecs[0], other.state[x2].vecs[0]
-		if sumVec2.IsNull(uint64(y2)) {
-			continue
-		}
-		cntVec1, cntVec2 := exec.state[x1].vecs[1], other.state[x2].vecs[1]
-		if sumVec1.IsNull(uint64(y1)) {
-			sumVec1.UnsetNull(uint64(y1))
-			cntVec1.UnsetNull(uint64(y1))
-		}
-		sums1 := vector.MustFixedColNoTypeCheck[float64](sumVec1)
-		sums2 := vector.MustFixedColNoTypeCheck[float64](sumVec2)
-		cnts1 := vector.MustFixedColNoTypeCheck[int64](cntVec1)
-		cnts2 := vector.MustFixedColNoTypeCheck[int64](cntVec2)
-		sums1[y1] += sums2[y2]
-		cnts1[y1] += cnts2[y2]
-	}
-	return nil
-}
-
-func (exec *avgTwResultFloatExec) SetExtraInformation(partialResult any, _ int) error {
-	return nil
-}
-
-func (exec *avgTwResultFloatExec) Flush() (_ []*vector.Vector, retErr error) {
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(exec.mp)
-				}
-			}
-		}
-	}()
-	for i, st := range exec.state {
-		var err error
-		vecs[i], err = exec.allocation.newVector(exec.retType, exec.mp)
-		if err != nil {
-			return nil, err
-		}
-		if err := vecs[i].PreExtend(int(st.length), exec.mp); err != nil {
-			return nil, err
-		}
-
-		sums := vector.MustFixedColNoTypeCheck[float64](st.vecs[0])
-		cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
-		for j := 0; j < int(st.length); j++ {
-			if st.vecs[0].IsNull(uint64(j)) || cnts[j] == 0 {
-				if err := vector.AppendFixed(vecs[i], float64(0), true, exec.mp); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if err := vector.AppendFixed(vecs[i], sums[j]/float64(cnts[j]), false, exec.mp); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return vecs, nil
-}
-
-type avgTwResultDecimalExec struct {
-	aggExec
-}
-
-func newAvgTwResultDecimalExec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
-	var exec avgTwResultDecimalExec
-	exec.mp = mp
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		isDistinct: false,
-		argTypes:   []types.Type{param},
-		retType:    AvgTwResultReturnType([]types.Type{param}),
-		stateTypes: []types.Type{types.T_decimal128.ToType(), types.T_int64.ToType(), types.T_int32.ToType()},
-		emptyNull:  true,
-		saveArg:    false,
-	}
-	return &exec
-}
-
-func (exec *avgTwResultDecimalExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (exec *avgTwResultDecimalExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	vec := vectors[0]
-	n := vec.Length()
-	if n == 0 {
-		return nil
-	}
-
-	x, y := exec.getXY(uint64(groupIndex))
-	sumVec := exec.state[x].vecs[0]
-	cntVec := exec.state[x].vecs[1]
-	scaleVec := exec.state[x].vecs[2]
-	sums := vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec)
-	cnts := vector.MustFixedColNoTypeCheck[int64](cntVec)
-	scales := vector.MustFixedColNoTypeCheck[int32](scaleVec)
-	isConst := vec.IsConst()
-
-	for i := 0; i < n; i++ {
-		row := i
-		if isConst {
-			row = 0
-		}
-		if vec.IsNull(uint64(row)) {
-			continue
-		}
-		value := vec.GetBytesAt(row)
-		if len(value) < 28 {
-			return moerr.NewInternalErrorNoCtx("avg_tw_result: invalid decimal cache payload")
-		}
-
-		sum := types.Decimal128{
-			B0_63:   types.DecodeUint64(value[0:]),
-			B64_127: types.DecodeUint64(value[8:]),
-		}
-		cnt := types.DecodeInt64(value[16:])
-		scale := types.DecodeInt32(value[24:])
-
-		if sumVec.IsNull(uint64(y)) {
-			sumVec.UnsetNull(uint64(y))
-			cntVec.UnsetNull(uint64(y))
-			scaleVec.UnsetNull(uint64(y))
-		}
-		var err error
-		sums[y], err = sums[y].Add128(sum)
-		if err != nil {
-			return err
-		}
-		cnts[y] += cnt
-		scales[y] = scale
-	}
-	return nil
-}
-
-func (exec *avgTwResultDecimalExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	vec := vectors[0]
-	isConst := vec.IsConst()
-	lastX := -1
-	var sums []types.Decimal128
-	var cnts []int64
-	var scales []int32
-	var sumVec, cntVec, scaleVec *vector.Vector
-
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-		row := offset + i
-		if isConst {
-			row = 0
-		}
-		if vec.IsNull(uint64(row)) {
-			continue
-		}
-		value := vec.GetBytesAt(row)
-		if len(value) < 28 {
-			return moerr.NewInternalErrorNoCtx("avg_tw_result: invalid decimal cache payload")
-		}
-
-		sum := types.Decimal128{
-			B0_63:   types.DecodeUint64(value[0:]),
-			B64_127: types.DecodeUint64(value[8:]),
-		}
-		cnt := types.DecodeInt64(value[16:])
-		scale := types.DecodeInt32(value[24:])
-
-		x, y := exec.getXY(grp - 1)
-		if x != lastX {
-			lastX = x
-			sumVec = exec.state[x].vecs[0]
-			cntVec = exec.state[x].vecs[1]
-			scaleVec = exec.state[x].vecs[2]
-			sums = vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec)
-			cnts = vector.MustFixedColNoTypeCheck[int64](cntVec)
-			scales = vector.MustFixedColNoTypeCheck[int32](scaleVec)
-		}
-		if sumVec.IsNull(uint64(y)) {
-			sumVec.UnsetNull(uint64(y))
-			cntVec.UnsetNull(uint64(y))
-			scaleVec.UnsetNull(uint64(y))
-		}
-		var err error
-		sums[y], err = sums[y].Add128(sum)
-		if err != nil {
-			return err
-		}
-		cnts[y] += cnt
-		scales[y] = scale
-	}
-	return nil
-}
-
-func (exec *avgTwResultDecimalExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *avgTwResultDecimalExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*avgTwResultDecimalExec)
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-
-		x1, y1 := exec.getXY(grp - 1)
-		x2, y2 := other.getXY(uint64(offset + i))
-		sumVec1, sumVec2 := exec.state[x1].vecs[0], other.state[x2].vecs[0]
-		if sumVec2.IsNull(uint64(y2)) {
-			continue
-		}
-		cntVec1, cntVec2 := exec.state[x1].vecs[1], other.state[x2].vecs[1]
-		scaleVec1, scaleVec2 := exec.state[x1].vecs[2], other.state[x2].vecs[2]
-		if sumVec1.IsNull(uint64(y1)) {
-			sumVec1.UnsetNull(uint64(y1))
-			cntVec1.UnsetNull(uint64(y1))
-			scaleVec1.UnsetNull(uint64(y1))
-			vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec1)[y1] = vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec2)[y2]
-			vector.MustFixedColNoTypeCheck[int32](scaleVec1)[y1] = vector.MustFixedColNoTypeCheck[int32](scaleVec2)[y2]
-		} else {
-			sum, err := vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec1)[y1].Add128(vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec2)[y2])
-			if err != nil {
-				return err
-			}
-			vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec1)[y1] = sum
-		}
-		vector.MustFixedColNoTypeCheck[int64](cntVec1)[y1] += vector.MustFixedColNoTypeCheck[int64](cntVec2)[y2]
-	}
-	return nil
-}
-
-func (exec *avgTwResultDecimalExec) SetExtraInformation(partialResult any, _ int) error {
-	return nil
-}
-
-func (exec *avgTwResultDecimalExec) Flush() (_ []*vector.Vector, retErr error) {
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(exec.mp)
-				}
-			}
-		}
-	}()
-	for i, st := range exec.state {
-		var err error
-		vecs[i], err = exec.allocation.newVector(exec.retType, exec.mp)
-		if err != nil {
-			return nil, err
-		}
-		if err := vecs[i].PreExtend(int(st.length), exec.mp); err != nil {
-			return nil, err
-		}
-
-		sums := vector.MustFixedColNoTypeCheck[types.Decimal128](st.vecs[0])
-		cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
-		scales := vector.MustFixedColNoTypeCheck[int32](st.vecs[2])
-		for j := 0; j < int(st.length); j++ {
-			if st.vecs[0].IsNull(uint64(j)) || cnts[j] == 0 {
-				if err := vector.AppendFixed(vecs[i], types.Decimal128{}, true, exec.mp); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			v, _, err := sums[j].Div(types.Decimal128{B0_63: uint64(cnts[j])}, scales[j], 0)
-			if err != nil {
-				return nil, err
-			}
-			if err := vector.AppendFixed(vecs[i], v, false, exec.mp); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return vecs, nil
-}
-
-func makeAvgTwResultExec(mp *mpool.MPool, aggID int64, param types.Type) (AggFuncExec, error) {
+func avgTwResultDef(param types.Type) (*AggregateDef, error) {
+	// typeswitch:partial AvgTwResultSupportedTypes: the CHAR and VARCHAR
+	// payloads avg_tw_cache returns
 	switch param.Oid {
 	case types.T_char:
-		return newAvgTwResultFloatExec(mp, aggID, param), nil
+		return avgTwResultFloatDef(param), nil
 	case types.T_varchar:
-		return newAvgTwResultDecimalExec(mp, aggID, param), nil
-	default:
-		return nil, moerr.NewInternalErrorNoCtxf("unsupported type '%v' for avg_tw_result", param.Oid)
+		return avgTwResultDecimalDef(param), nil
+	}
+	return nil, moerr.NewInternalErrorNoCtxf("unsupported type '%v' for avg_tw_result", param.Oid)
+}
+
+// avgTwResultFloatDef adds the 16-byte float caches into a float64 sum and
+// a count, NULL until a row reaches the group, and returns sum/count.
+func avgTwResultFloatDef(param types.Type) *AggregateDef {
+	return &AggregateDef{
+		Name:   "avg_tw_result",
+		Args:   []types.Type{param},
+		Result: AvgTwResultReturnType([]types.Type{param}),
+		State: []StateColumn{
+			{Type: types.T_float64.ToType(), Init: InitNull},
+			{Type: types.T_int64.ToType(), Init: InitNull},
+		},
+		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			vec := args[0]
+			var c sumCountCols[float64]
+			return avgTwStep(s.ae, offset, groups, vec, func(x, y, row int) error {
+				value := vec.GetBytesAt(row)
+				if len(value) < 16 {
+					return moerr.NewInternalErrorNoCtx("avg_tw_result: invalid float cache payload")
+				}
+				c.at(s.ae, x)
+				c.sums[y] += types.DecodeFloat64(value[0:])
+				c.cnts[y] += types.DecodeInt64(value[8:])
+				return nil
+			})
+		},
+		Combine: avgTwCombine(func(dst, src *float64, _ bool) error {
+			*dst += *src
+			return nil
+		}),
+		Final: func(s *States, chunk int, out *vector.Vector) error {
+			st := &s.ae.state[chunk]
+			sums := vector.MustFixedColNoTypeCheck[float64](st.vecs[0])
+			cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
+			return appendFinal(out, int(st.length), func(j int) (float64, bool, error) {
+				if st.vecs[0].IsNull(uint64(j)) || cnts[j] == 0 {
+					return 0, false, nil
+				}
+				return sums[j] / float64(cnts[j]), true, nil
+			})
+		},
+	}
+}
+
+// avgTwResultDecimalDef adds the 28-byte decimal caches into a DECIMAL128
+// sum, a count and the cache scale, NULL until a row reaches the group, and
+// returns sum/count.
+func avgTwResultDecimalDef(param types.Type) *AggregateDef {
+	return &AggregateDef{
+		Name:   "avg_tw_result",
+		Args:   []types.Type{param},
+		Result: AvgTwResultReturnType([]types.Type{param}),
+		State: []StateColumn{
+			{Type: types.T_decimal128.ToType(), Init: InitNull},
+			{Type: types.T_int64.ToType(), Init: InitNull},
+			{Type: types.T_int32.ToType(), Init: InitNull},
+		},
+		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			vec := args[0]
+			var c sumCountCols[types.Decimal128]
+			var scales []int32
+			return avgTwStep(s.ae, offset, groups, vec, func(x, y, row int) (err error) {
+				value := vec.GetBytesAt(row)
+				if len(value) < 28 {
+					return moerr.NewInternalErrorNoCtx("avg_tw_result: invalid decimal cache payload")
+				}
+				if c.sums == nil || c.x != x {
+					scales = vector.MustFixedColNoTypeCheck[int32](s.ae.state[x].vecs[2])
+				}
+				c.at(s.ae, x)
+				sum := types.Decimal128{
+					B0_63:   types.DecodeUint64(value[0:]),
+					B64_127: types.DecodeUint64(value[8:]),
+				}
+				c.sums[y], err = c.sums[y].Add128(sum)
+				c.cnts[y] += types.DecodeInt64(value[16:])
+				scales[y] = types.DecodeInt32(value[24:])
+				return err
+			})
+		},
+		Combine: avgTwCombine(addDecimal128Sum),
+		Final: func(s *States, chunk int, out *vector.Vector) error {
+			st := &s.ae.state[chunk]
+			sums := vector.MustFixedColNoTypeCheck[types.Decimal128](st.vecs[0])
+			cnts := vector.MustFixedColNoTypeCheck[int64](st.vecs[1])
+			scales := vector.MustFixedColNoTypeCheck[int32](st.vecs[2])
+			return appendFinal(out, int(st.length), func(j int) (types.Decimal128, bool, error) {
+				if st.vecs[0].IsNull(uint64(j)) || cnts[j] == 0 {
+					return types.Decimal128{}, false, nil
+				}
+				v, _, err := sums[j].Div(types.Decimal128{B0_63: uint64(cnts[j])}, scales[j], 0)
+				return v, true, err
+			})
+		},
 	}
 }

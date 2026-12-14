@@ -312,12 +312,11 @@ drop table null_enc_n_back;
 drop table if exists enc_eq_src;
 create table enc_eq_src (id int, s varchar(20));
 insert into enc_eq_src values (1, unhex('610D'));
+-- A quoted trailing CR is data even with an explicit shared escape.
 select id, s from enc_eq_src
-into outfile 'stage://outfile_fields_lines_stage/enc_eq_r_bad.csv'
+into outfile 'stage://outfile_fields_lines_stage/enc_eq_r.csv'
 fields terminated by ',' enclosed by 'r' escaped by 'r' lines starting by 'p:' header 'false';
-select count(*) from stage_list('stage://outfile_fields_lines_stage/enc_eq_r_bad.csv');
--- The identical value under a hash enclosure round-trips: only the shapes
--- the parser cannot resolve are rejected.
+select hex(load_file(cast('stage://outfile_fields_lines_stage/enc_eq_r.csv' as datalink)));
 select id, s from enc_eq_src
 into outfile 'stage://outfile_fields_lines_stage/enc_eq_hash_ok.csv'
 fields terminated by ',' enclosed by '#' escaped by '#' lines starting by 'p:' header 'false';
@@ -327,6 +326,28 @@ load data infile 'stage://outfile_fields_lines_stage/enc_eq_hash_ok.csv' into ta
 fields terminated by ',' enclosed by '#' escaped by '#' lines starting by 'p:';
 select id, hex(s) as hs from enc_eq_hash_back;
 drop table enc_eq_hash_back;
+
+-- Enclosure defaults preserve the legacy escape mapping, including explicit empty.
+insert into enc_eq_src values (2, unhex('610D62'));
+drop table if exists enc_mode_back;
+create table enc_mode_back (id int, s varchar(20));
+select id, s from enc_eq_src where id = 2 into outfile 'stage://outfile_fields_lines_stage/enc_empty.csv' fields terminated by ',' enclosed by '' escaped by '"' header 'false';
+select hex(load_file(cast('stage://outfile_fields_lines_stage/enc_empty.csv' as datalink)));
+load data infile 'stage://outfile_fields_lines_stage/enc_empty.csv' into table enc_mode_back fields terminated by ',' enclosed by '' escaped by '"';
+select hex(s) as bytes_read from enc_mode_back;
+truncate table enc_mode_back;
+select id, s from enc_eq_src where id = 2 into outfile 'stage://outfile_fields_lines_stage/enc_omitted.csv' fields terminated by ',' escaped by '"' header 'false';
+select hex(load_file(cast('stage://outfile_fields_lines_stage/enc_omitted.csv' as datalink)));
+load data infile 'stage://outfile_fields_lines_stage/enc_omitted.csv' into table enc_mode_back fields terminated by ',' escaped by '"';
+select hex(s) as bytes_read from enc_mode_back;
+truncate table enc_mode_back;
+
+-- LOAD folds pairs of L before matching the bare NULL marker.
+select id, s from (select 1 as id, cast(null as varchar(20)) as s union all select 2, 'NULL') t order by id into outfile 'stage://outfile_fields_lines_stage/enc_null_l.csv' fields terminated by ',' enclosed by 'L' escaped by 'L' header 'false';
+select hex(load_file(cast('stage://outfile_fields_lines_stage/enc_null_l.csv' as datalink)));
+load data infile 'stage://outfile_fields_lines_stage/enc_null_l.csv' into table enc_mode_back fields terminated by ',' enclosed by 'L' escaped by 'L';
+select id, s is null as isn, hex(s) as bytes_read from enc_mode_back order by id;
+drop table enc_mode_back;
 drop table enc_eq_src;
 
 -- csvparser itself rejects CR, LF, a double quote or NUL as the field

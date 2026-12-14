@@ -3,7 +3,7 @@
 # The build context must be a staging directory containing the unpacked
 # shared-build artifact plus the repo config tree:
 #   mo-service - prebuilt binary (linked with -Wl,-rpath,$ORIGIN/lib)
-#   lib/       - every runtime shared library (thirdparties + libmo.so)
+#   lib/       - every runtime shared library (thirdparties + xcall_sdk.so)
 #   dict/      - jieba dictionary
 #   etc/       - launch configurations
 # CI assembles this context from the shared build artifact produced by
@@ -25,6 +25,9 @@ COPY etc /etc
 COPY lib/*.so /usr/local/lib/
 COPY dict /usr/local/share/jieba
 ENV MO_JIEBA_DICT_DIR=/usr/local/share/jieba
+# mo-service loads xcall_sdk.so by name with dlopen. ldconfig caches only
+# lib*.so files, so /usr/local/lib must be on LD_LIBRARY_PATH for it.
+ENV LD_LIBRARY_PATH=/usr/local/lib
 
 # ldconfig and run mo-service to check the shared libraries (and the host
 # glibc the binary was linked against) resolve inside this image. A

@@ -34,7 +34,7 @@ Explicit overrides remain supported and validated by their existing owners.
 
 Other controls retain separate responsibilities:
 
-- Light tasks default to six, capped by `UT_PARALLEL`; concurrent light links
+- Light tasks default to eight, capped by `UT_PARALLEL`; concurrent light links
   default to three. These are task/link admission limits, not a memory cap.
 - `UT_OVERLAP_LIGHT=0` keeps the rejected light/issues overlap opt-in.
   `UT_OVERLAP_PLAN=1` reuses released capacity in the existing heavy/plan wave.
@@ -123,8 +123,10 @@ HNSW finishes its native-worker work before another race wave is admitted.
 For batching, the compiled binary supplies the runnable inventory. Each selected
 Test/Fuzz/Example root appears once; its subtests, fuzz seeds and internal stress
 rounds remain with that root. Serial batches use contiguous partitioning;
-parallel batches use round-robin partitioning. Unknown `TestMain` contracts and
-unsupported Go flags take the ordinary execution path before roots execute.
+audited parallel batches use measured root costs when available and otherwise
+fall back to round-robin. Roots missing from the profile are distributed across
+the batches. Unknown `TestMain` contracts and unsupported Go flags take the
+ordinary execution path before roots execute.
 SQL integration has an explicit cleanup-only `TestMain` audit; this is not an
 inferred permission for arbitrary packages.
 
@@ -153,6 +155,13 @@ deadline, bounded dispatcher and report protocol as issues batching. At a
 four-process limit, `pkg/embed` uses eight generations; the other audited
 packages use four. Execution scopes the two-core Go budget and cluster-admission
 pool to its children; preparation and the caller retain their own budgets.
+
+For the Linux eight-task, four-process profile, the ordinary embedded wave can
+also prebuild its packages and share the existing dispatcher between four
+upgrade batches and the other ordinary packages. It is used only when both
+upgrade and multi-CN packages are selected and every package is classified as
+ordinary. Unsupported flags, unknown packages or preparation failures keep the
+complete ordinary execution path before tests start.
 
 ## Native preparation and temporary linking
 

@@ -19,6 +19,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -416,4 +417,135 @@ func TestBlockedFilterEstimatesItsFalsePositiveRate(t *testing.T) {
 			require.InDelta(t, measured, predicted, 0.002+0.05*measured, "load %dx", load)
 		})
 	}
+}
+
+// Striped adds from several writers set exactly the bits serial adds do,
+// whatever the order: in a filter of many blocks per stripe and in one of
+// fewer blocks than stripes, over several chunks of rows with NULLs.
+func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
+	mp := mpool.MustNewZero()
+	// One type of each key width, and an unsigned one.
+	for _, oid := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_uint64} {
+		for _, size := range []int64{8 * 5000, 40} {
+			const writers, perWriter = 8, 5000
+			serial, shared := newTestBlockedFilter(t, size), newTestBlockedFilter(t, size)
+			vecs := make([]*vector.Vector, writers)
+			for w := range vecs {
+				vecs[w] = vector.NewVec(oid.ToType(), mp)
+				for i := 0; i < perWriter; i++ {
+					// Writers overlap on a third of their keys, and some rows are NULL.
+					key := int64(w*perWriter*2/3 + i)
+					require.NoError(t, vector.AppendAny(vecs[w], castTestKey(oid, key), i%97 == 0, mp))
+				}
+				require.True(t, serial.AddVector(vecs[w]))
+			}
+			var locks BlockedFilterLocks
+			var wg sync.WaitGroup
+			added := make([]bool, writers)
+			for w, vec := range vecs {
+				wg.Go(func() {
+					added[w] = shared.AddVectorStriped(vec, &locks, new(BlockedFilterScratch))
+				})
+			}
+			wg.Wait()
+			require.NotContains(t, added, false)
+			require.Equal(t, serial.blocks, shared.blocks, "%s, %d blocks", oid.String(), len(shared.blocks))
+			for _, vec := range vecs {
+				vec.Free(mp)
+			}
+		}
+	}
+	unsupported := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer unsupported.Free(mp)
+	require.False(t, newTestBlockedFilter(t, 40).AddVectorStriped(unsupported, &BlockedFilterLocks{}, new(BlockedFilterScratch)))
+	var scratch BlockedFilterScratch
+	require.Equal(t, BlockedFilterScratchBytes, 8*(len(scratch.hashes)+len(scratch.sorted)))
+}
+
+// BenchmarkBlockedFilterAddWriters fills a filter of TPC-H Q7's size (10
+// sources of 1.2M orders keys) from 8192-row batches: by one writer, and by 10
+// writers sharing a mutex (AddVector) or the stripe locks (AddVectorStriped).
+func BenchmarkBlockedFilterAddWriters(b *testing.B) {
+	const perWriter, batch = 1_200_000, 8192
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewPCG(1, 1))
+	vecs := make([][]*vector.Vector, 10)
+	for w := range vecs {
+		for left := perWriter; left > 0; left -= batch {
+			vec := vector.NewVec(types.T_int64.ToType(), mp)
+			for range min(left, batch) {
+				if err := vector.AppendFixed(vec, rng.Int64(), false, mp); err != nil {
+					b.Fatal(err)
+				}
+			}
+			vecs[w] = append(vecs[w], vec)
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		writers int
+		striped bool
+	}{{"writers=1/plain", 1, false}, {"writers=1/striped", 1, true}, {"writers=10/mutex", 10, false}, {"writers=10/striped", 10, true}} {
+		b.Run(c.name, func(b *testing.B) {
+			f, ok := NewBlockedFilter(int64(perWriter * len(vecs)))
+			if !ok {
+				b.Fatal("alloc")
+			}
+			defer f.Free()
+			var mu sync.Mutex
+			var locks BlockedFilterLocks
+			scratch := make([]BlockedFilterScratch, c.writers)
+			for b.Loop() {
+				clear(f.blocks)
+				var wg sync.WaitGroup
+				for w := range c.writers {
+					wg.Go(func() {
+						for _, vec := range vecs[w] {
+							if c.striped {
+								f.AddVectorStriped(vec, &locks, &scratch[w])
+								continue
+							}
+							mu.Lock()
+							f.AddVector(vec)
+							mu.Unlock()
+						}
+					})
+				}
+				wg.Wait()
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*c.writers*perWriter), "ns/key")
+		})
+	}
+	for _, w := range vecs {
+		for _, vec := range w {
+			vec.Free(mp)
+		}
+	}
+}
+
+// The vector add of hashed keys sets the bits the portable loop does.
+func TestBlockedFilterAddHashesMatchesScalar(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 3))
+	hashes := make([]uint64, 20_000)
+	for i := range hashes {
+		hashes[i] = blockedFilterHash(rng.Uint64())
+	}
+	vec, scalar := newTestBlockedFilter(t, 5000), newTestBlockedFilter(t, 5000)
+	blockedFilterAddHashes(vec.blocks, hashes)
+	blockedFilterAddHashesScalar(scalar.blocks, hashes)
+	require.Equal(t, scalar.blocks, vec.blocks)
+}
+
+func castTestKey(oid types.T, v int64) any {
+	switch oid {
+	case types.T_int8:
+		return int8(v)
+	case types.T_int16:
+		return int16(v)
+	case types.T_int32:
+		return int32(v)
+	case types.T_uint64:
+		return uint64(v)
+	}
+	return v
 }

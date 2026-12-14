@@ -75,12 +75,15 @@ func sumInput(t *testing.T, mp *mpool.MPool, typ types.Type, value func(int) any
 			vec = vector.NewConstNull(typ, n, mp)
 		default:
 			vec = vector.NewVec(typ, mp)
+			require.NoError(t, vec.PreExtend(n, mp))
 			for i := range n {
 				row := start + i
 				isNull := mode == "nulls" && row%7 == 0 || mode == "sparse" && row%100 == 0 || mode == "all-null"
 				// A NULL row keeps a value, as one may after a filter, so
 				// that a loop adding it gives a wrong sum.
-				require.NoError(t, vector.AppendAny(vec, value(row), false, mp))
+				if err := vector.AppendAny(vec, value(row), false, mp); err != nil {
+					t.Fatal(err)
+				}
 				if isNull {
 					vec.SetNull(uint64(i))
 				}
@@ -112,25 +115,19 @@ func fillSum(t *testing.T, exec AggFuncExec, batches []sumBatch) {
 	}
 }
 
-// requireSameSum flushes both executors and requires the same rows.
-func requireSameSum(t *testing.T, mp *mpool.MPool, got, want AggFuncExec) {
-	gotVecs, err := got.Flush()
+// Compare the same logical rows even if the executors flush different chunks.
+func sumRows(t *testing.T, mp *mpool.MPool, exec AggFuncExec) []string {
+	t.Helper()
+	vecs, err := exec.Flush()
 	require.NoError(t, err)
-	wantVecs, err := want.Flush()
-	require.NoError(t, err)
-	var gotRows, wantRows []string
-	for _, vecs := range []struct {
-		from []*vector.Vector
-		to   *[]string
-	}{{gotVecs, &gotRows}, {wantVecs, &wantRows}} {
-		for _, vec := range vecs.from {
-			for i := range vec.Length() {
-				*vecs.to = append(*vecs.to, vec.RowToString(i))
-			}
-			vec.Free(mp)
+	var rows []string
+	for _, vec := range vecs {
+		for i := range vec.Length() {
+			rows = append(rows, vec.RowToString(i))
 		}
+		vec.Free(mp)
 	}
-	require.Equal(t, wantRows, gotRows)
+	return rows
 }
 
 // TestGroupSumMatchesTheCountingExecutor: the group operator's SUM over
@@ -149,40 +146,38 @@ func TestGroupSumMatchesTheCountingExecutor(t *testing.T) {
 				for _, mode := range []string{"plain", "nulls", "sparse", "all-null", "constant", "const-null"} {
 					name := fmt.Sprintf("%s/groups=%d/%s/%s", arg.typ.String(), groups, order, mode)
 					t.Run(name, func(t *testing.T) {
+						t.Parallel()
 						mp := mpool.MustNewZero()
 						// Two batches are sufficient to compare whole execution with a
 						// two-sided BatchMerge; the third repeated batch adds no oracle.
 						rows := max(2*AggBatchSize, 2*groups)
 						batches := sumInput(t, mp, arg.typ, arg.value, groups, rows, order, mode)
 						require.GreaterOrEqual(t, len(batches), 2)
-						make2 := func() (AggFuncExec, AggFuncExec) {
+						// The direct and merged paths share one independent reference.
+						want, err := MakeAgg(mp, AggIdOfSum, false, arg.typ)
+						require.NoError(t, err)
+						require.NoError(t, want.GroupGrow(groups))
+						fillSum(t, want, batches)
+						expected := sumRows(t, mp, want)
+						want.Free()
+
+						newGroup := func() AggFuncExec {
 							got, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
 							require.NoError(t, err)
 							if arg.wide {
-								require.IsType(t, newGroupSum128Exec(mp, AggIdOfSum, arg.typ), got)
+								require.Equal(t, "sum128", defName(got))
 							} else {
-								require.IsType(t, newGroupSum64Exec(mp, AggIdOfSum, arg.typ), got)
+								require.Equal(t, "sum64", defName(got))
 							}
-							want, err := MakeAgg(mp, AggIdOfSum, false, arg.typ)
-							require.NoError(t, err)
 							require.NoError(t, got.GroupGrow(groups))
-							require.NoError(t, want.GroupGrow(groups))
-							return got, want
+							return got
 						}
-
-						got, want := make2()
+						got := newGroup()
 						fillSum(t, got, batches)
-						fillSum(t, want, batches)
-						requireSameSum(t, mp, got, want)
+						require.Equal(t, expected, sumRows(t, mp, got))
 						got.Free()
-						want.Free()
 
-						// Two halves, the second merged into the first, against
-						// the whole.
-						got, want = make2()
-						other, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
-						require.NoError(t, err)
-						require.NoError(t, other.GroupGrow(groups))
+						got, other := newGroup(), newGroup()
 						half := len(batches) / 2
 						fillSum(t, got, batches[:half])
 						fillSum(t, other, batches[half:])
@@ -193,10 +188,8 @@ func TestGroupSumMatchesTheCountingExecutor(t *testing.T) {
 							}
 							require.NoError(t, got.(GroupAggFuncExec).BatchMerge(other, start, ids))
 						}
-						fillSum(t, want, batches)
-						requireSameSum(t, mp, got, want)
+						require.Equal(t, expected, sumRows(t, mp, got))
 						got.Free()
-						want.Free()
 						other.Free()
 						for _, b := range batches {
 							b.vec.Free(mp)
@@ -235,7 +228,7 @@ func TestGroupSumRowAndBulkFills(t *testing.T) {
 				}
 				b.vec.Free(mp)
 			}
-			requireSameSum(t, mp, got, want)
+			require.Equal(t, sumRows(t, mp, want), sumRows(t, mp, got))
 			got.Free()
 			want.Free()
 			require.Zero(t, mp.CurrNB())
@@ -259,7 +252,7 @@ func TestGroupSumPartialRoundTrip(t *testing.T) {
 			restored, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
 			require.NoError(t, err)
 			require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(partial.Bytes()), mp))
-			requireSameSum(t, mp, restored, source)
+			require.Equal(t, sumRows(t, mp, source), sumRows(t, mp, restored))
 			for _, b := range batches {
 				b.vec.Free(mp)
 			}
@@ -303,8 +296,7 @@ func TestGroupSumOutOfRange(t *testing.T) {
 					groups = AggBatchSize + 1
 				}
 				require.NoError(t, exec.GroupGrow(groups))
-				base, ok := exec.(interface{ singleGroupReuseState() (*aggExec, bool) }).singleGroupReuseState()
-				require.True(t, ok)
+				base := &exec.(*groupAggExec).aggExec
 				state := base.state[0].vecs[0]
 				tc.start(state)
 				state.UnsetNull(0)
@@ -389,8 +381,7 @@ func TestGroupSumFillAddsAGroupOnce(t *testing.T) {
 					groups = AggBatchSize + 1
 				}
 				require.NoError(t, exec.GroupGrow(groups))
-				base, ok := exec.(interface{ singleGroupReuseState() (*aggExec, bool) }).singleGroupReuseState()
-				require.True(t, ok)
+				base := &exec.(*groupAggExec).aggExec
 				state := base.state[0].vecs[0]
 				vector.MustFixedColNoTypeCheck[int64](state)[0] = tc.start
 				state.UnsetNull(0)
@@ -442,8 +433,7 @@ func TestGroupSumFillAddsAGroupOnce(t *testing.T) {
 		exec, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, typ)
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(2))
-		base, ok := exec.(interface{ singleGroupReuseState() (*aggExec, bool) }).singleGroupReuseState()
-		require.True(t, ok)
+		base := &exec.(*groupAggExec).aggExec
 		state := base.state[0].vecs[0]
 		vector.MustFixedColNoTypeCheck[uint64](state)[0] = math.MaxUint64 - 5
 		state.UnsetNull(0)
@@ -482,7 +472,7 @@ func TestGroupSumRangeFill(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, want.BulkFill(0, []*vector.Vector{window}))
 				window.Free(mp)
-				requireSameSum(t, mp, got, want)
+				require.Equal(t, sumRows(t, mp, want), sumRows(t, mp, got))
 				vec.Free(mp)
 				got.Free()
 				want.Free()

@@ -1035,5 +1035,9 @@ func TestIssue33353PreparedShowInvalidationNative(t *testing.T) {
 			require.Equal(t, issue3335xRows(t, ctx, preparer, "show create table e3335x_defs.mo_database_defaults"), defaultsFlipped,
 				"the refreshed handle agrees with the direct render after the default change")
 		})
+
+		t.Run("unsupported_prepare_preserves_diagnostics", func(t *testing.T) {
+			testUnsupportedPreparePreservesDiagnosticsNative(t, cn)
+		})
 	})
 }

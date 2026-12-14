@@ -641,8 +641,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		return nil, err
 	}
 	// A surviving SET NULL constraint must remain executable over the final
-	// schema: reject an ALTER that tightens its child column to NOT NULL
-	// (#30282 review).
+	// schema: reject an ALTER that makes its child column generated or NOT NULL.
 	if err = checkAlterSurvivingFkSetNull(cctx, tableName, droppedFkNames(validAlterSpecs), tableDef, copyTableDef); err != nil {
 		return nil, err
 	}
@@ -1319,9 +1318,11 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 	}
 	// OriginString is the stable expression representation used to recreate
 	// generated columns for COPY. Missing text cannot prove the definitions are
-	// unchanged, so fail closed and validate the live FK endpoints.
+	// unchanged, and identical text can still have a different implicit
+	// temporal assignment cast. In either case validate the live FK endpoints.
 	return source.OriginString == "" || target.OriginString == "" ||
-		source.OriginString != target.OriginString
+		source.OriginString != target.OriginString ||
+		isTemporalBigIntAssignmentWrapper(source.Expr) != isTemporalBigIntAssignmentWrapper(target.Expr)
 }
 
 func appendAlterGeneratedDependents(

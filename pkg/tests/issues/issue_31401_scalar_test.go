@@ -36,9 +36,9 @@ import (
 )
 
 func TestIssue31401ScalarRefreshProgress(t *testing.T) {
-	const source, peer = "issue31401_progress", "issue31401_peer"
+	const systemSource, peer = "issue31401_progress", "issue31401_peer"
 	var fixture embed.Cluster
-	var systemSourceOwned, peerOwned, completed bool
+	var systemSourceOwned, peerOwned, tenantOwned, completed bool
 	defer func() {
 		if fixture == nil {
 			return
@@ -55,9 +55,16 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 			require.NoError(t, err)
 			db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 			defer func() { assert.NoError(t, db.Close()) }()
+			if tenantOwned {
+				// Both tenant modes reset their source and use fresh sessions.
+				// Drop the tenant system tables once, on the owning generation.
+				if cleanupIssue31401SQL(t, db.ExecContext, 2*time.Minute, "drop account issue31401_scalar") != nil {
+					return
+				}
+			}
 			var databases []string
 			if systemSourceOwned {
-				databases = append(databases, source)
+				databases = append(databases, systemSource)
 			}
 			if peerOwned {
 				databases = append(databases, peer)
@@ -71,7 +78,7 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 				if fixture != cluster {
 					// A failed subtest can replace the shared cluster generation.
 					fixture = cluster
-					systemSourceOwned, peerOwned = false, false
+					systemSourceOwned, peerOwned, tenantOwned = false, false, false
 				}
 				cn, err := cluster.GetCNService(0)
 				require.NoError(t, err)
@@ -80,43 +87,16 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 				defer sys.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), issue31401ScalarPhaseTimeout)
 				defer cancel()
-				cleanupSQL := func(exec func(context.Context, string, ...any) (sql.Result, error), timeout time.Duration, statement string) error {
-					t.Helper()
-					started := time.Now()
-					cleanup, stop := context.WithTimeout(context.Background(), timeout)
-					defer stop()
-					_, err := exec(cleanup, statement)
-					if err != nil {
-						// Test-only error-boundary diagnostic: retain this cleanup
-						// phase's SQL start/end/cause and a bounded snapshot of
-						// goroutine state before the assert, without touching the
-						// budget, the result, the original error or the fixture.
-						ended := time.Now()
-						var waiters [16384]byte
-						n := runtime.Stack(waiters[:], true)
-						t.Logf("issue31401 cleanupSQL error boundary: statement=%q budget=%s start=%s end=%s elapsed=%s err=%v cleanupCtxErr=%v; goroutine snapshot (bounded %d bytes):\n%s",
-							statement, timeout,
-							started.UTC().Format(time.RFC3339Nano),
-							ended.UTC().Format(time.RFC3339Nano),
-							ended.Sub(started), err, cleanup.Err(), n, waiters[:n])
-					}
-					assert.NoErrorf(t, err, "cleanup SQL: %s", statement)
-					return err
-				}
 				db := sys
+				source := systemSource
 				tenant := mode == "other_account" || mode == "tenant_snapshot"
 				if tenant {
-					execSQLRequire(t, ctx, sys, "create account issue31401_scalar admin_name 'admin' identified by '111'")
-					defer func() {
-						// A failed child operation may still have an unknown result.
-						// The failed fixture owns shutdown instead of another parent DDL.
-						if !t.Failed() {
-							// DROP ACCOUNT drops every tenant system table and
-							// database serially; under CI contention single
-							// steps take seconds, so 20s was not enough.
-							_ = cleanupSQL(sys.ExecContext, 2*time.Minute, "drop account if exists issue31401_scalar")
-						}
-					}()
+					// System catalog queries can see tables owned by other accounts.
+					source = "issue31401_tenant_progress"
+					if !tenantOwned {
+						execSQLRequire(t, ctx, sys, "create account issue31401_scalar admin_name 'admin' identified by '111'")
+						tenantOwned = true
+					}
 					db, err = sql.Open("mysql", fmt.Sprintf("issue31401_scalar#admin#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 					require.NoError(t, err)
 					defer db.Close()
@@ -173,7 +153,7 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 						if strings.Contains(mode, "pitr") {
 							kind = "pitr"
 						}
-						_ = cleanupSQL(db.ExecContext, 10*time.Second, "drop "+kind+" if exists issue31401_protect")
+						_ = cleanupIssue31401SQL(t, db.ExecContext, 10*time.Second, "drop "+kind+" if exists issue31401_protect")
 					}()
 				}
 				if strings.HasPrefix(mode, "initial_") && mode != "initial_fk" || mode == "tenant_snapshot" {
@@ -192,7 +172,7 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 				require.NoError(t, e)
 				defer conn.Close()
 				defer func() {
-					if err := cleanupSQL(conn.ExecContext, 10*time.Second, "rollback"); err != nil {
+					if err := cleanupIssue31401SQL(t, conn.ExecContext, 10*time.Second, "rollback"); err != nil {
 						_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 					}
 				}()
@@ -382,6 +362,30 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 		})
 	}
 	completed = true
+}
+
+func cleanupIssue31401SQL(t *testing.T, exec func(context.Context, string, ...any) (sql.Result, error), timeout time.Duration, statement string) error {
+	t.Helper()
+	started := time.Now()
+	cleanup, stop := context.WithTimeout(context.Background(), timeout)
+	defer stop()
+	_, err := exec(cleanup, statement)
+	if err != nil {
+		// Test-only error-boundary diagnostic: retain this cleanup
+		// phase's SQL start/end/cause and a bounded snapshot of
+		// goroutine state before the assert, without touching the
+		// budget, the result, the original error or the fixture.
+		ended := time.Now()
+		var waiters [16384]byte
+		n := runtime.Stack(waiters[:], true)
+		t.Logf("issue31401 cleanupSQL error boundary: statement=%q budget=%s start=%s end=%s elapsed=%s err=%v cleanupCtxErr=%v; goroutine snapshot (bounded %d bytes):\n%s",
+			statement, timeout,
+			started.UTC().Format(time.RFC3339Nano),
+			ended.UTC().Format(time.RFC3339Nano),
+			ended.Sub(started), err, cleanup.Err(), n, waiters[:n])
+	}
+	assert.NoErrorf(t, err, "cleanup SQL: %s", statement)
+	return err
 }
 
 func TestIssue31401ScalarRetainedLocksFastFail(t *testing.T) {

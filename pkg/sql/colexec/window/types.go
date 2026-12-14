@@ -40,6 +40,8 @@ const (
 
 type container struct {
 	windowAggregateState
+	// mergeGroup is the one-group target of a prefix BatchMerge.
+	mergeGroup      [1]uint64
 	aggregateStates []windowAggregateState
 	localRank       *localRankIndex
 	allocation      colexec.AnalyticAllocation

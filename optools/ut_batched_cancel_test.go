@@ -178,6 +178,53 @@ if ut_process_group_alive "$inventory_pid"; then exit 96; fi
 	}
 }
 
+// The mixed pool must not start other packages or an ordinary fallback when
+// cancellation arrives while its prebuilt upgrade inventory is running.
+func TestMixedPoolCancellationDuringInventory(t *testing.T) {
+	t.Parallel()
+	mock := `#!/bin/bash
+case "${1:-}" in
+ version|env) exit 0 ;;
+ list) printf '%s\texample/package\nfixture_test.go\n' "$CASE_DIR"; exit 0 ;;
+ test|tool) : > "$CASE_DIR/unexpected-execution"; exit 80 ;;
+esac
+exit 81
+`
+	script := batchedOwnerSetup + `
+PREBUILT_RACE_TEST_BINARY="$CASE_DIR/build.package.0.test"
+cat > "$PREBUILT_RACE_TEST_BINARY" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$$" > "$CASE_DIR/inventory-pid"
+: > "$CASE_DIR/inventory-ready"
+exec sleep 30
+EOF
+chmod +x "$PREBUILT_RACE_TEST_BINARY"
+printf '%s\texample/package\n' "$CASE_DIR" > "$CASE_DIR/build.package.0.meta"
+printf '%s\texample/other\n' "$CASE_DIR" > "$CASE_DIR/build.package.1.meta"
+printf '#!/bin/bash\nexit 0\n' > "$CASE_DIR/build.package.1.test"
+chmod +x "$CASE_DIR/build.package.1.test"
+scope=$'example/package\nexample/other'
+start_ut_command embedded batched run_race_test_batches example/package "$PREBUILT_RACE_TEST_BINARY" 4 4 2 independent "$scope" "$CASE_DIR/build" 62 || exit 90
+for ((i=0; i<300; i++)); do
+ [[ -e "$CASE_DIR/inventory-ready" ]] && break
+ kill -0 "$CURRENT_UT_PID" 2>/dev/null || exit 91
+ sleep .02
+done
+[[ -e "$CASE_DIR/inventory-ready" ]] || exit 92
+read -r inventory_pid < "$CASE_DIR/inventory-pid"
+: > "$completion.cancel"
+status=0; finish_ut_command || status=$?
+[[ "$status" == 125 && "$CURRENT_UT_DRAIN_FAILED" == 1 && ! -s "$completion" ]] || exit 93
+[[ ! -e "$CASE_DIR/unexpected-execution" && -e "$PREBUILT_RACE_REPORT" ]] || exit 94
+[[ -x "$PREBUILT_RACE_TEST_BINARY" && -x "$CASE_DIR/build.package.1.test" ]] || exit 95
+if ut_process_group_alive "$inventory_pid"; then exit 96; fi
+`
+	out, err := scheduleHarnessWithMock(t, script, mock)
+	if err != nil {
+		t.Fatalf("mixed pool inventory cancellation: %v\n%s", err, out)
+	}
+}
+
 // Each preparation step can finish successfully after cancellation arrived.
 // No later list, build, inventory, or fallback may then be admitted.
 func TestBatchedCancellationStopsPreparationAdmission(t *testing.T) {

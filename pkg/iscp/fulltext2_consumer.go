@@ -23,6 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/indexfile"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
@@ -100,10 +102,19 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 			if !ok {
 				segs, ferr := tb.Finish()
 				if ferr != nil {
-					errch <- ferr
+					reportIndexConsumerErr(errch, ferr)
 					return
 				}
-				err = sqlexec.RunTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil,
+				var txnOpts []client.TxnOption
+				if c.ignored != nil && c.ignored.count > 0 {
+					// A flush that can add ignored rows must serialize with ALTER
+					// REINDEX MERGE and read its latest limit, even on optimistic CNs.
+					txnOpts = []client.TxnOption{
+						client.WithTxnMode(txn.TxnMode_Pessimistic),
+						client.WithTxnIsolation(txn.TxnIsolation_RC),
+					}
+				}
+				err = runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil,
 					func(sqlproc *sqlexec.SqlProcess, cbdata any) (err error) {
 						startChunk, err := fulltext2.NextTailChunkId(sqlproc, w.cfg)
 						if err != nil {
@@ -122,6 +133,10 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 						if err != nil {
 							return err
 						}
+						// Flush ignored rows after writing the storage tail and before advancing
+						// the watermark; flushIgnored writes ignoredDef first and then checks
+						// mo_catalog.mo_indexes with LOCK IN SHARE MODE, preserving the same
+						// lock order as ALTER REINDEX (hidden tables -> mo_indexes).
 						if err = c.flushIgnored(sqlproc); err != nil {
 							return err
 						}
@@ -136,9 +151,9 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 							return r.UpdateWatermark(sqlproc.GetContext(), sqlctx.GetService(), sqlctx.Txn())
 						}
 						return nil
-					})
+					}, txnOpts...)
 				if err != nil {
-					errch <- err
+					reportIndexConsumerErr(errch, err)
 					return
 				}
 				// The tail this flush committed is now durable, but the querying CN may

@@ -28,7 +28,6 @@ func TestNativeBuildScratchDirsStayIgnored(t *testing.T) {
 	repo := strings.TrimSpace(string(root))
 
 	for _, dir := range []string{
-		"thirdparties/_croaring_build",
 		"thirdparties/_fp16",
 		"thirdparties/_jemalloc_build",
 		"thirdparties/_simsimd",

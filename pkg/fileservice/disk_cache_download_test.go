@@ -364,7 +364,7 @@ func TestDiskCacheDownloadReadsCountWhenEvictedOnPublish(t *testing.T) {
 		}, -1},
 		{"read across publication", acrossPublication(nil, func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
 			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
-			_, filled, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{})
+			_, filled, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{}, nil)
 			if err == nil && !filled {
 				return io.ErrUnexpectedEOF
 			}
@@ -372,7 +372,7 @@ func TestDiskCacheDownloadReadsCountWhenEvictedOnPublish(t *testing.T) {
 		}), -1},
 		{"failed read across publication", acrossPublication(errors.New("injected writer error"), func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
 			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
-			_, _, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{})
+			_, _, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{}, nil)
 			return err
 		}), 0},
 		{"capture", func(t *testing.T, ctx context.Context, cache *DiskCache, pw *io.PipeWriter, filled <-chan error) {
@@ -576,7 +576,7 @@ func TestDiskCacheDownloadReadShareOnlyCountsSuccessfulReads(t *testing.T) {
 				if stage == "after_publish" {
 					cache.preloads.readDownload(diskPath, o, o.takeServed())
 				}
-				downloading, filled, err := cache.readFromDownload(ctx, diskPath, false, &entry, &IOVector{})
+				downloading, filled, err := cache.readFromDownload(ctx, diskPath, false, &entry, &IOVector{}, nil)
 				vector := IOVector{Entries: []IOEntry{entry}}
 				defer vector.Release()
 				require.True(t, downloading)
