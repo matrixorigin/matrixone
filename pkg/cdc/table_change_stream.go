@@ -974,7 +974,7 @@ func (s *TableChangeStream) isAuxiliaryError(err error, errType string) bool {
 
 // determineRetryable determines if an error is retryable based on error type and context
 func (s *TableChangeStream) determineRetryable(err error) bool {
-	if retryable, classified := ClassifyRetryableError(err); classified {
+	if retryable, classified := classifyStreamRetryableError(err); classified {
 		return retryable
 	}
 

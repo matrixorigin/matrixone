@@ -41,19 +41,7 @@ func ClassifyRetryableError(err error) (retryable, classified bool) {
 	if errors.Is(err, context.Canceled) {
 		return false, true
 	}
-	var code uint16
-	var native *moerr.Error
-	if errors.As(err, &native) {
-		code = native.ErrorCode()
-	} else {
-		code, _ = retry.MySQLErrorCode(err)
-	}
-	switch code {
-	case moerr.ErrAllCNServersBusy:
-		// A standalone snapshot write can follow already committed batches.
-		// Recollecting a newer snapshot could skip intervening deletes.
-		var beginBusy *targetBeginBusyError
-		return errors.As(err, &beginBusy), true
+	switch cdcBackendErrorCode(err) {
 	case moerr.ErrClientClosed, moerr.ErrStreamClosed,
 		1044, 1045, 1064, 1142, 1143, 1227, moerr.ErrNotSupported:
 		return false, true
@@ -76,6 +64,29 @@ func ClassifyRetryableError(err error) (retryable, classified bool) {
 		return true, true
 	}
 	return false, false
+}
+
+func cdcBackendErrorCode(err error) uint16 {
+	var native *moerr.Error
+	if errors.As(err, &native) {
+		return native.ErrorCode()
+	}
+	code, _ := retry.MySQLErrorCode(err)
+	return code
+}
+
+func classifyStreamRetryableError(err error) (retryable, classified bool) {
+	if cdcBackendErrorCode(err) != moerr.ErrAllCNServersBusy {
+		return ClassifyRetryableError(err)
+	}
+	if errors.Is(err, context.Canceled) {
+		return false, true
+	}
+
+	// A standalone snapshot write can follow already committed batches.
+	// Recollecting a newer snapshot could skip intervening deletes.
+	var beginBusy *targetBeginBusyError
+	return errors.As(err, &beginBusy), true
 }
 
 // Error handling constants
