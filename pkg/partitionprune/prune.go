@@ -15,16 +15,45 @@
 package partitionprune
 
 import (
+	"context"
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	p "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+// RemapPartitionColumns binds stored predicates to an explicit input layout.
+// Both row-ID and regular batches use these absolute positions.
+func RemapPartitionColumns(ctx context.Context, metadata partition.PartitionMetadata, positions map[int32]int32) (partition.PartitionMetadata, error) {
+	metadata.Partitions = slices.Clone(metadata.Partitions)
+	for i, pt := range metadata.Partitions {
+		expr := p.DeepCopyExpr(pt.Expr)
+		err := plan.VisitExprTree(expr, func(e *plan.Expr) error {
+			if col := e.GetCol(); col != nil {
+				pos, ok := positions[col.ColPos]
+				if !ok {
+					return moerr.NewInternalErrorf(ctx, "missing partition routing column %d", col.ColPos)
+				}
+				col.ColPos = pos
+			}
+			return nil
+		})
+		if err != nil {
+			return partition.PartitionMetadata{}, err
+		}
+		metadata.Partitions[i].Expr = expr
+		metadata.Partitions[i].ExprWithRowID = expr
+	}
+	return metadata, nil
+}
 
 // Prune splits the input batch into multiple batches based on partition expressions.
 // It is used when PrimaryKeysMayBeModified, during DELETE operations, or when inserting data.

@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -2861,11 +2862,41 @@ func buildInsertPlansWithRelatedHiddenTable(
 	err = makeOneInsertPlan(ctx, builder, bindCtx, objRef, tableDef,
 		updateColLength, sourceStep, addAffectedRows, isFkRecursionCall, updatePkCol,
 		pkFilterExprs, partitionExpr, ifExistAutoPkCol, checkInsertPkDupForHiddenIndexTable,
-		ifInsertFromUnique, indexSourceColTypes, fuzzymessage)
+		ifInsertFromUnique, indexSourceColTypes, fuzzymessage, 0)
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+// PartitionRoutingColumns lists the base columns used by any partition predicate, in schema order.
+func PartitionRoutingColumns(tableDef *TableDef) []int32 {
+	if tableDef == nil || !features.IsPartitioned(tableDef.FeatureFlag) || tableDef.Partition == nil {
+		return nil
+	}
+	names := make(map[string]struct{})
+	for _, def := range tableDef.Partition.PartitionDefs {
+		collectPartitionExprColumnNames(def.GetDef(), tableDef, names)
+	}
+	var positions []int32
+	for i, col := range tableDef.Cols {
+		if _, ok := names[col.Name]; ok {
+			positions = append(positions, int32(i))
+		}
+	}
+	return positions
+}
+
+func hiddenIndexRoutingKeys(tableDef *TableDef) []*plan.Expr {
+	positions := PartitionRoutingColumns(tableDef)
+	keys := make([]*plan.Expr, 0, len(positions))
+	for _, pos := range positions {
+		col := tableDef.Cols[pos]
+		keys = append(keys, &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{
+			Col: &plan.ColRef{ColPos: pos, Name: col.Name},
+		}})
+	}
+	return keys
 }
 
 // makeOneInsertPlan generates plan branch for insert one table
@@ -2878,10 +2909,15 @@ func makeOneInsertPlan(
 	updateColLength int, sourceStep int32, addAffectedRows bool, isFkRecursionCall bool, updatePkCol bool,
 	pkFilterExprs []*Expr, partitionExpr *Expr, ifExistAutoPkCol bool, ifCheckPkDup bool, ifInsertFromUnique bool,
 	indexSourceColTypes []*plan.Type, fuzzymessage *OriginTableMessageForFuzzy,
+	routingWidth int,
 ) (err error) {
 
+	// Special-index maintenance carries the base-table partition key in
+	// trailing expressions. PartitionInsert consumes it to route the hidden-row
+	// write and the Insert operator then copies only the declared index columns.
+
 	// make plan : sink_scan -> lock -> insert
-	appendPureInsertBranch(ctx, builder, bindCtx, objRef, tableDef, sourceStep, addAffectedRows)
+	appendPureInsertBranch(ctx, builder, bindCtx, objRef, tableDef, sourceStep, addAffectedRows, routingWidth)
 
 	// if table have fk. then append join node & filter node
 	// sink_scan -> join -> filter
@@ -2913,15 +2949,14 @@ func makeOneInsertPlan(
 // appendPureInsertBranch appends the pure insert branch to the query builder.
 // It includes the sink scan node, project node (if necessary), and insert node.
 // The last node ID of the branch is returned.
-func appendPureInsertBranch(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindContext, objRef *ObjectRef, tableDef *TableDef, sourceStep int32, addAffectedRows bool) {
+func appendPureInsertBranch(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindContext, objRef *ObjectRef, tableDef *TableDef, sourceStep int32, addAffectedRows bool, routingWidth int) {
 	lastNodeId := appendSinkScanNode(builder, bindCtx, sourceStep)
+	projectionWidth := len(tableDef.Cols) + routingWidth
 
 	// append project node if necessary
 	projectProjection := getProjectionByLastNode(builder, lastNodeId)
-	if len(projectProjection) > len(tableDef.Cols) {
-		if len(projectProjection) > len(tableDef.Cols) {
-			projectProjection = projectProjection[:len(tableDef.Cols)]
-		}
+	if len(projectProjection) > projectionWidth {
+		projectProjection = projectProjection[:projectionWidth]
 
 		projectNode := &Node{
 			NodeType:    plan.Node_PROJECT,
@@ -2934,8 +2969,8 @@ func appendPureInsertBranch(ctx CompilerContext, builder *QueryBuilder, bindCtx 
 	// append insert node
 	insertProjection := getProjectionByLastNode(builder, lastNodeId)
 	// in this case. insert columns in front of batch
-	if len(insertProjection) > len(tableDef.Cols) {
-		insertProjection = insertProjection[:len(tableDef.Cols)]
+	if len(insertProjection) > projectionWidth {
+		insertProjection = insertProjection[:projectionWidth]
 	}
 
 	insertObjRef := objRef
@@ -2952,10 +2987,11 @@ func appendPureInsertBranch(ctx CompilerContext, builder *QueryBuilder, bindCtx 
 		ObjRef:   insertObjRef,
 		TableDef: tableDef,
 		InsertCtx: &plan.InsertCtx{
-			Ref:             insertObjRef,
-			AddAffectedRows: addAffectedRows,
-			IsClusterTable:  tableDef.TableType == catalog.SystemClusterRel,
-			TableDef:        tableDef,
+			PartitionIndexRouting: routingWidth > 0,
+			Ref:                   insertObjRef,
+			AddAffectedRows:       addAffectedRows,
+			IsClusterTable:        tableDef.TableType == catalog.SystemClusterRel,
+			TableDef:              tableDef,
 		},
 		ProjectList: insertProjection,
 	}
@@ -3930,7 +3966,8 @@ func buildSerialFullAndPKColsProjMasterIndex(builder *QueryBuilder, bindCtx *Bin
 	currLastNodeId = recomputeMoCPKeyViaProjection(builder, bindCtx, tableDef, currLastNodeId, originPkPos)
 
 	//3. add a new project for < serial_full("0", a, pk), pk >
-	projectProjection := make([]*Expr, 2)
+	routingKeys := hiddenIndexRoutingKeys(tableDef)
+	projectProjection := make([]*Expr, 2, 2+len(routingKeys))
 
 	//3.i build serial_full("0", a, pk)
 	serialArgs := make([]*plan.Expr, 3)
@@ -3971,6 +4008,7 @@ func buildSerialFullAndPKColsProjMasterIndex(builder *QueryBuilder, bindCtx *Bin
 			},
 		},
 	}
+	projectProjection = append(projectProjection, routingKeys...)
 
 	projectNode := &Node{
 		NodeType:    plan.Node_PROJECT,
@@ -4094,7 +4132,7 @@ func appendPreInsertSkVectorPlan(builder *QueryBuilder, bindCtx *BindContext, ta
 	}
 
 	// 5. Create a Project with CP Key for LockNode
-	projectWithCpKey, err := makeFinalProject(builder, bindCtx, entryQuantized)
+	projectWithCpKey, err := makeFinalProject(builder, bindCtx, entryQuantized, len(PartitionRoutingColumns(tableDef)))
 	if err != nil {
 		return -1, err
 	}
@@ -5972,7 +6010,7 @@ func buildPreInsertMultiTableIndexes(ctx CompilerContext, builder *QueryBuilder,
 			err = makeOneInsertPlan(ctx, builder, bindCtx, idxRefs[2], idxTableDefs[2],
 				updateColLength, newSourceStep, addAffectedRows, isFkRecursionCall, updatePkCol,
 				pkFilterExprs, partitionExpr, ifExistAutoPkCol, ifCheckPkDup, ifInsertFromUnique,
-				colTypes, fuzzymessage)
+				colTypes, fuzzymessage, len(PartitionRoutingColumns(tableDef)))
 
 			if err != nil {
 				return err
@@ -6093,7 +6131,7 @@ func buildPreInsertRegularIndex(stmt *tree.Insert, ctx CompilerContext, builder 
 	err = makeOneInsertPlan(ctx, builder, bindCtx, idxRef, idxTableDef,
 		updateColLength, newSourceStep, addAffectedRows, isFkRecursionCall, updatePkCol,
 		pkFilterExprForHiddenTable, partitionExpr, ifExistAutoPkCol, needCheckPkDupForHiddenTable, ifInsertFromUnique,
-		colTypes, originTableMessageForFuzzy)
+		colTypes, originTableMessageForFuzzy, 0)
 
 	return err
 }
@@ -6136,7 +6174,7 @@ func buildPreInsertMasterIndex(stmt *tree.Insert, ctx CompilerContext, builder *
 	err = makeOneInsertPlan(ctx, builder, bindCtx, idxRef, idxTableDef,
 		updateColLength, newSourceStep, addAffectedRows, isFkRecursionCall, updatePkCol,
 		pkFilterExprs, partitionExpr, ifExistAutoPkCol, ifCheckPkDup, ifInsertFromUnique,
-		colTypes, fuzzymessage)
+		colTypes, fuzzymessage, len(PartitionRoutingColumns(tableDef)))
 
 	return err
 }
@@ -6289,7 +6327,7 @@ func buildDeleteRegularIndex(ctx CompilerContext, builder *QueryBuilder, bindCtx
 	checkDuplicate := isUk && !delCtx.fkSetNullOnly
 	return makeOneInsertPlan(ctx, builder, bindCtx, uniqueObjRef, insertUniqueTableDef,
 		1, preUKStep, false, delCtx.isFkRecursionCall, true, nil, nil,
-		false, checkDuplicate, false, nil, nil)
+		false, checkDuplicate, false, nil, nil, 0)
 }
 
 func indexNeedsRewriteForUpdate(tableDef *TableDef, indexdef *IndexDef, updateColPosMap map[string]int, posMap map[string]int, colMap map[string]*ColDef) (bool, error) {
@@ -6704,7 +6742,7 @@ func buildPreInsertFullTextIndex(stmt *tree.Insert, ctx CompilerContext, builder
 	tableFuncId := builder.appendNode(tablefunc, bindCtx)
 
 	// cross apply projection = fulltext_index_tokenize output (doc_id, pos, word)
-	apply_project := make([]*plan.Expr, len(ftcols))
+	apply_project := make([]*plan.Expr, len(ftcols), len(ftcols)+1)
 	for i := range ftcols {
 		apply_project[i] = &plan.Expr{
 			Typ: ftcols[i].Typ,
@@ -6718,6 +6756,8 @@ func buildPreInsertFullTextIndex(stmt *tree.Insert, ctx CompilerContext, builder
 			},
 		}
 	}
+	routingKeys := hiddenIndexRoutingKeys(tableDef)
+	apply_project = append(apply_project, routingKeys...)
 
 	lastNodeId = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_APPLY,
@@ -6753,6 +6793,15 @@ func buildPreInsertFullTextIndex(stmt *tree.Insert, ctx CompilerContext, builder
 			},
 		},
 	})
+	for i, partitionKey := range routingKeys {
+		project = append(project, &plan.Expr{
+			Typ: partitionKey.Typ,
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{
+				RelPos: 0,
+				ColPos: int32(len(ftcols) + i),
+			}},
+		})
+	}
 
 	projectNode := &plan.Node{
 		NodeType:    plan.Node_PROJECT,
@@ -6777,13 +6826,25 @@ func buildPreInsertFullTextIndex(stmt *tree.Insert, ctx CompilerContext, builder
 		}
 	}
 
+	preInsertTableDef := CloneTableDefForPlan(indexTableDef, true)
+	for i, partitionKey := range routingKeys {
+		// PRE_INSERT sizes its output from TableDef.Cols. Keep the trailing
+		// routing key as a nullable plan-only column; PartitionInsert removes
+		// it before writing the declared fulltext index schema.
+		preInsertTableDef.Cols = append(preInsertTableDef.Cols, &plan.ColDef{
+			Name:    fmt.Sprintf("__mo_partition_routing_key_%d", i),
+			Typ:     partitionKey.Typ,
+			NotNull: false,
+			Default: &plan.Default{NullAbility: true},
+		})
+	}
 	preInsertNode := &Node{
 		NodeType:    plan.Node_PRE_INSERT,
 		Children:    []int32{lastNodeId},
 		ProjectList: project,
 		PreInsertCtx: &plan.PreInsertCtx{
 			Ref:           indexObjRef,
-			TableDef:      CloneTableDefForPlan(indexTableDef, true),
+			TableDef:      preInsertTableDef,
 			HasAutoCol:    true,
 			IsOldUpdate:   false,
 			CompPkeyExpr:  nil,
@@ -6821,6 +6882,6 @@ func buildPreInsertFullTextIndex(stmt *tree.Insert, ctx CompilerContext, builder
 	err = makeOneInsertPlan(ctx, builder, bindCtx, indexObjRef, insertEntriesTableDef,
 		updateColLength, newSourceStep, addAffectedRows, isFkRecursionCall, updatePkCol,
 		pkFilterExprs, partitionExpr, ifExistAutoPkCol, ifCheckPkDup, ifInsertFromUnique,
-		indexSourceColTypes, fuzzymessage)
+		indexSourceColTypes, fuzzymessage, len(PartitionRoutingColumns(tableDef)))
 	return err
 }

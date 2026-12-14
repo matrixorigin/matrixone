@@ -33,12 +33,12 @@ func setResponse(ses *Session, isLastStmt bool, rspLen uint64) *Response {
 }
 
 // recordLastFoundRows publishes the count for a successfully returned result
-// set. Status statements and failed statements leave the preceding value
+// set. Status, diagnostic, and failed statements leave the preceding value
 // untouched. The process copy serves a following statement in the same
 // multi-statement request; the session copy seeds the next request.
 func recordLastFoundRows(ses *Session, execCtx *ExecCtx) {
 	if ses == nil || ses.IsDerivedStmt() || execCtx == nil || execCtx.stmt == nil || execCtx.proc == nil ||
-		execCtx.stmt.StmtKind().OutputType() != tree.OUTPUT_RESULT_ROW {
+		execCtx.stmt.StmtKind().OutputType() != tree.OUTPUT_RESULT_ROW || isDiagnosticsStatement(execCtx.stmt) {
 		return
 	}
 	if !execCtx.proc.FoundRowsRecorded() {
