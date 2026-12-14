@@ -183,6 +183,57 @@ func TestCoalesceTextDomainProjectedBlobSliceHexMetadata(t *testing.T) {
 	}
 }
 
+func TestCoalesceTextDomainSharedProjectionMemo(t *testing.T) {
+	const depth = 32
+	blob := types.T_blob.ToType()
+	typ := makePlan2Type(&blob)
+	builder := &QueryBuilder{qry: &planpb.Query{}, tag2NodeID: make(map[int32]int32)}
+	binder := &baseBinder{sysCtx: t.Context(), builder: builder}
+	addProject := func(value *Expr) *Expr {
+		nodeID := int32(len(builder.qry.Nodes))
+		tag := nodeID + 1
+		builder.tag2NodeID[tag] = nodeID
+		builder.qry.Nodes = append(builder.qry.Nodes, &Node{NodeType: planpb.Node_PROJECT, ProjectList: []*Expr{value}})
+		return GetColExpr(typ, tag, 0)
+	}
+	coalesce := func(left, right *Expr) *Expr {
+		expr, err := BindFuncExprImplByPlanExpr(t.Context(), "coalesce", []*Expr{left, right})
+		require.NoError(t, err)
+		require.Len(t, binaryCoalesceArgs(expr), 2)
+		return expr
+	}
+
+	physical := GetColExpr(typ, 0, 0)
+	shared := physical
+	for i := 0; i < depth; i++ {
+		shared = addProject(coalesce(shared, DeepCopyExpr(shared)))
+	}
+	visiting := make(map[projectedCoalesceRef]bool)
+	memo := make(map[projectedCoalesceRef]bool)
+	require.False(t, binder.projectedMixedCoalesce(shared, visiting, memo))
+	require.Len(t, memo, depth, "one completed result per unique projection")
+	require.Empty(t, visiting)
+
+	mixed := rootProjection(t, buildTextDomainPlan(t,
+		"select coalesce(n_name, cast(n_comment as binary)) from nation"))[0]
+	require.True(t, isMixedDomainCoalesce(mixed))
+	limited := addProject(mixed)
+	nodeID := builder.tag2NodeID[limited.GetCol().RelPos]
+	builder.qry.Nodes[nodeID].Limit = makePlan2Int64ConstExprWithType(1)
+	scalar := &Expr{Typ: typ, Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{
+		Typ: planpb.SubqueryRef_SCALAR, NodeId: nodeID,
+	}}}
+	require.False(t, binder.projectedMixedCoalesce(limited, visiting, memo))
+	require.True(t, binder.projectedMixedCoalesce(scalar, visiting, memo))
+	require.True(t, binder.projectedMixedCoalesce(scalar, visiting, memo))
+	require.False(t, binder.projectedMixedCoalesce(limited, visiting, memo))
+
+	cycle := addProject(nil)
+	builder.qry.Nodes[builder.tag2NodeID[cycle.GetCol().RelPos]].ProjectList[0] = coalesce(cycle, physical)
+	require.False(t, binder.projectedMixedCoalesce(cycle, visiting, memo))
+	require.Empty(t, visiting)
+}
+
 func TestCoalesceTextDomainLeavesOtherPlansUnchanged(t *testing.T) {
 	for _, tc := range []struct {
 		name, sql string

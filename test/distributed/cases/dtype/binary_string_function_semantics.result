@@ -64,6 +64,11 @@ select id, h from projected_blob_hex_depth_8 order by id;
 2  ¦  E4  𝄀
 3  ¦  null
 drop table projected_blob_hex_depth_8;
+select id, hex(left(x, 1)) as mixed_h, hex(left(b, 1)) as binary_h from (select id, x, coalesce(b, b) as b from (select id, x, coalesce(b, b) as b from (select id, coalesce(txt, cast(bin as binary)) as x, cast(bin as binary) as b from coalesce_left) d) d) d order by id;
+➤ id[4,32,0]  ¦  mixed_h[12,8,0]  ¦  binary_h[12,2,0]  𝄀
+1  ¦  E4B8AD  ¦  78  𝄀
+2  ¦  E4  ¦  E4  𝄀
+3  ¦  null  ¦  null
 select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
 ➤ id[4,32,0]  ¦  r[-1,16383,0]  ¦  s[-1,16383,0]  ¦  rev[-1,16383,0]  𝄀
 1  ¦  61  ¦  61  ¦  61E4B8AD  𝄀

@@ -41,6 +41,9 @@ select data_type, character_maximum_length from information_schema.columns where
 select id, h from projected_blob_hex_depth_8 order by id;
 drop table projected_blob_hex_depth_8;
 
+-- Repeated projection references keep distinct mixed-domain and byte-only widths.
+select id, hex(left(x, 1)) as mixed_h, hex(left(b, 1)) as binary_h from (select id, x, coalesce(b, b) as b from (select id, x, coalesce(b, b) as b from (select id, coalesce(txt, cast(bin as binary)) as x, cast(bin as binary) as b from coalesce_left) d) d) d order by id;
+
 -- Binary UPPER keeps its bytes while the outer consumers use the selected character domain.
 select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
 -- UPPER on a declared text value converts case. Binary LOWER and its aliases preserve it.
