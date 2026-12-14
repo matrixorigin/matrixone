@@ -97,6 +97,33 @@ func TestCDCRetryErrorTransportEquivalence(t *testing.T) {
 	require.False(t, (&TableChangeStream{}).determineRetryable(nil))
 }
 
+func TestCDCBusyRetryClassificationByPhase(t *testing.T) {
+	for name, err := range map[string]error{
+		"native":           moerr.NewAllCNServersBusyNoCtx(),
+		"production MySQL": &mysql.MySQLError{Number: moerr.ErrAllCNServersBusy, Message: "network unavailable"},
+		"upstream MySQL":   &gomysql.MySQLError{Number: moerr.ErrAllCNServersBusy, Message: "network unavailable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cause := fmt.Errorf("operation: %w", err)
+			retryable, classified := ClassifyRetryableError(cause)
+			require.False(t, retryable)
+			require.False(t, classified, "admission must retain its context-specific fallback")
+
+			sink := &mysqlSinker2{}
+			stream := &TableChangeStream{}
+			sink.SetError(cause)
+			require.ErrorIs(t, sink.Error(), cause)
+			require.False(t, stream.determineRetryable(sink.Error()))
+
+			begin := &targetBeginBusyError{cause}
+			sink.SetError(begin)
+			require.ErrorIs(t, sink.Error(), begin)
+			require.True(t, stream.determineRetryable(sink.Error()))
+			require.False(t, stream.determineRetryable(errors.Join(context.Canceled, begin)))
+		})
+	}
+}
+
 func TestIsPauseOrCancelError(t *testing.T) {
 	tests := []struct {
 		name     string
