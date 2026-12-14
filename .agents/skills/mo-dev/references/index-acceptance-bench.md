@@ -112,10 +112,14 @@ settings.
     differ between runs and builds; compare each build's recall, not its ids.
     In a filtered search, a returned row that fails the filter is a wrong
     result even when recall holds; there must be none.
-  - Fulltext: scoring is deterministic. Top-k agreement with the base and the
-    score at every rank must hold (tied results may swap), phrase matches must
-    still contain the sentence's source document, and phrase match sets must
-    still equal the exact scan, unless the change alters scoring on purpose.
+  - Fulltext: scoring is deterministic. Top-k agreement with the base must
+    hold, and the ranking must match: at every rank the same score, and within
+    each group of equal scores the same documents. Equal-score ties may
+    reorder; a tie at the k-th result may be filled by any document with that
+    score, since documents tied beyond the cutoff are equally valid. Phrase
+    matches must still contain the sentence's source document, and phrase match
+    sets must still equal the exact scan. All of this holds unless the change
+    alters scoring on purpose.
 - **A trade-off is a decision, not a side effect.** If the change lowers
   quality on purpose, record it with numbers as a decision in the issue and
   the PR, and compare QPS at matched recall (for example, by varying
