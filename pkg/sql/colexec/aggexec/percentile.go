@@ -158,6 +158,8 @@ func percentileDef(args []types.Type, mode orderedPercentileMode) (*AggregateDef
 	if cont {
 		result = PercentileContReturnType(args)
 	}
+	// typeswitch:partial the binder casts low-precision floats to float32 and rejects a
+	// continuous DECIMAL256; a discrete DECIMAL256 takes percentileDiscDef below
 	switch arg.Oid {
 	case types.T_bit, types.T_uint64:
 		return percentileNumericDef[uint64](arg, result, mode), nil
