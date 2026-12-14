@@ -181,7 +181,7 @@ func (dp *DataProcessor) processSnapshot(ctx context.Context, data *ChangeData) 
 
 	// Begin transaction if needed (unless initSnapshotSplitTxn is set)
 	tracker := dp.txnManager.GetTracker()
-	if tracker == nil || !tracker.hasBegin {
+	if tracker == nil || !tracker.hasBegin || tracker.IsCompleted() {
 		if !dp.initSnapshotSplitTxn {
 			if err := dp.txnManager.BeginTransaction(ctx, dp.fromTs, dp.toTs); err != nil {
 				logutil.Error(

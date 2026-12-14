@@ -57,6 +57,7 @@ func TestCDCRetryErrorTransportEquivalence(t *testing.T) {
 	}{
 		{"RPC timeout", moerr.NewRPCTimeout(t.Context()), true},
 		{"service unavailable", moerr.NewServiceUnavailable(t.Context(), "opaque"), true},
+		{"all CN servers busy", moerr.NewAllCNServersBusyNoCtx(), true},
 		{"connection reset", moerr.NewConnectionReset(t.Context()), true},
 		{"backend closed", moerr.NewBackendClosed(t.Context()), true},
 		{"no available backend", moerr.NewNoAvailableBackend(t.Context()), true},

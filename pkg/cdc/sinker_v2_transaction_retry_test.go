@@ -325,6 +325,125 @@ func TestTableChangeStreamDeadlockAutomaticallyReplaysRange(t *testing.T) {
 	require.Equal(t, calls[1].to, watermark)
 }
 
+func TestTableChangeStreamBeginErrorOverMySQL(t *testing.T) {
+	const busy = moerr.ErrAllCNServersBusy
+	for _, tc := range []struct {
+		name      string
+		beginCode uint16
+		failures  int
+		begins    int
+		commits   bool
+	}{
+		{name: "normal", begins: 1, commits: true},
+		{name: "busy then recovers", beginCode: busy, failures: 1, begins: 2, commits: true},
+		{name: "busy exhausts budget", beginCode: busy, failures: 3, begins: 3},
+		{name: "permission denied", beginCode: 1045, failures: 1, begins: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updater := newWatermarkUpdaterStub()
+			updater.setSkipRemove(true)
+			h := newTableStreamHarness(t, withHarnessWatermarkUpdater(updater, func() {}), withHarnessFrequency(time.Hour))
+			ctx, cancel := context.WithTimeout(h.Context(), 5*time.Second)
+			t.Cleanup(cancel)
+			h.ctx = ctx
+			h.stream.maxRetryCount = 2
+			h.stream.retryBackoffBase = time.Millisecond
+			key := h.stream.watermarkKey
+			from := types.BuildTS(10, 0)
+			updater.watermarks[updater.keyString(key)] = from
+			beforeCommit := make(chan types.TS, 1)
+			begins := 0
+			server := startFakeMySQLServer(t, func(query string) uint16 {
+				switch query {
+				case "START TRANSACTION":
+					begins++
+					if begins <= tc.failures {
+						return tc.beginCode
+					}
+				case "COMMIT":
+					current, _ := updater.GetFromCache(ctx, key)
+					select {
+					case beforeCommit <- current:
+					default:
+					}
+				}
+				return 0
+			})
+			host, port := server.addr(t)
+			cfg, err := makeMysqlConfig("user", "password", host, port, "5s")
+			require.NoError(t, err)
+			cfg.MaxAllowedPacket = 64 << 20
+			db, err := tryConn(ctx, cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+			def := &plan.TableDef{
+				Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}}},
+				Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
+			}
+			builder, err := NewCDCStatementBuilder("dst", "t", def, 1024, false)
+			require.NoError(t, err)
+			ar := h.NewActiveRoutine()
+			sinkWatermark := &CDCWatermarkUpdater{cacheCommitted: map[WatermarkKey]types.TS{*key: from}}
+			sinker := NewMysqlSinker2(&Executor{conn: db}, 1, "task1", h.stream.tableInfo, sinkWatermark, builder, ar)
+			h.stream.sinker = sinker
+			h.stream.txnManager.sinker = sinker
+			h.stream.dataProcessor.sinker = sinker
+			done := make(chan struct{})
+			go func() { defer close(done); sinker.Run(ctx, ar) }()
+			t.Cleanup(func() { sinker.Close(); cancel(); <-done })
+
+			updater.withUpdateError(func(int) error { cancel(); return nil })
+			h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
+				require.Equal(t, from, start, "replay must start at the unadvanced checkpoint")
+				return newImmediateChangesHandle([]changeBatch{{
+					insert: createTestBatch(t, h.MP(), end, []int32{1, 2}), hint: engine.ChangesHandle_Snapshot,
+				}}), nil
+			})
+			streamErr := h.RunStream(ar)
+			calls := h.CollectCallsSnapshot()
+			require.Len(t, calls, tc.begins, "each BEGIN must correspond to a collection of the same range")
+			for _, call := range calls {
+				require.Equal(t, calls[0], call)
+			}
+			if tc.beginCode != 0 {
+				var wire *mysql.MySQLError
+				require.ErrorAs(t, streamErr, &wire)
+				require.Equal(t, tc.beginCode, wire.Number)
+			}
+
+			var queries []string
+			for len(server.queries) > 0 {
+				queries = append(queries, <-server.queries)
+			}
+			select {
+			case serverErr := <-server.errs:
+				require.NoError(t, serverErr)
+			default:
+			}
+			current, err := updater.GetFromCache(t.Context(), key)
+			require.NoError(t, err)
+			if tc.commits {
+				require.Len(t, queries, tc.begins+2)
+				require.Contains(t, queries[tc.begins], "REPLACE INTO `dst`.`t`")
+				require.True(t, strings.HasSuffix(queries[tc.begins], "VALUES (1),(2);"), queries[tc.begins])
+				require.Equal(t, "COMMIT", queries[tc.begins+1])
+				require.Len(t, beforeCommit, 1)
+				require.Equal(t, from, <-beforeCommit)
+				require.Equal(t, calls[0].to, current)
+				require.EqualValues(t, 1, updater.updateCalls.Load())
+			} else {
+				require.Len(t, queries, tc.begins)
+				require.Equal(t, from, current)
+				require.Zero(t, updater.updateCalls.Load())
+			}
+			for _, query := range queries[:tc.begins] {
+				require.Equal(t, "START TRANSACTION", query)
+			}
+		})
+	}
+}
+
 func TestExecutorTransactionalFailureAndStandaloneRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

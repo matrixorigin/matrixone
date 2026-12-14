@@ -55,7 +55,7 @@ func ClassifyRetryableError(err error) (retryable, classified bool) {
 	case moerr.ErrDeadLockDetected, moerr.ErrLockTableBindChanged,
 		moerr.ErrTxnWriteConflict, moerr.ErrTxnRWConflict, moerr.ErrTxnWWConflict,
 		moerr.ErrTxnNeedRetry, moerr.ErrTxnNeedRetryWithDefChanged,
-		moerr.ErrRPCTimeout, moerr.ErrServiceUnavailable, moerr.ErrConnectionReset,
+		moerr.ErrRPCTimeout, moerr.ErrServiceUnavailable, moerr.ErrAllCNServersBusy, moerr.ErrConnectionReset,
 		moerr.ErrBackendClosed, moerr.ErrNoAvailableBackend, moerr.ErrBackendCannotConnect,
 		moerr.ErrTNShardNotFound, moerr.ErrRpcError:
 		// Preserve MO transient errors across native and MySQL transports.
