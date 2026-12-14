@@ -180,3 +180,45 @@ func TestUTCFunctionsRejectNullFractionalSecondPrecision(t *testing.T) {
 		})
 	}
 }
+
+func TestNowAndUTCTimestampUseSameStatementTimeAndPrecision(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.Base.UnixTime = utcFunctionTestUnixNano
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	proc.GetSessionInfo().TimeZone = loc
+
+	for _, precision := range []int64{-1, 0, 1, 2, 3, 4, 5, 6} {
+		t.Run(fmt.Sprint(precision), func(t *testing.T) {
+			var inputs []*vector.Vector
+			scale := int32(0)
+			if precision >= 0 {
+				input := utcScaleInput(t, proc, precision)
+				defer input.Free(proc.Mp())
+				inputs = []*vector.Vector{input}
+				scale = int32(precision)
+			}
+
+			utc := runUTCFunction(t, proc, "utc_timestamp", inputs)
+			defer utc.Free(proc.Mp())
+			require.Equal(t, scale, utc.GetType().Scale)
+			utcValue := vector.MustFixedColWithTypeCheck[types.Datetime](utc)[0]
+			want, err := types.ParseDatetime("2024-01-01 23:04:05.123456", 6)
+			require.NoError(t, err)
+			require.Equal(t, want.TruncateToScale(scale), utcValue)
+
+			for _, name := range []string{"now", "current_timestamp", "localtime"} {
+				now := runUTCFunction(t, proc, name, inputs)
+				t.Cleanup(func() { now.Free(proc.Mp()) })
+				require.Equal(t, scale, now.GetType().Scale, name)
+				nowValue := vector.MustFixedColWithTypeCheck[types.Timestamp](now)[0]
+				require.Equal(t, utcValue, nowValue.ToDatetime(time.UTC), name)
+				require.Equal(t, int64(8*60*60*1_000_000), int64(nowValue.ToDatetime(loc)-utcValue), name)
+				if inputs == nil {
+					fn, err := GetFunctionByName(proc.Ctx, name, nil)
+					require.NoError(t, err)
+					require.Zero(t, fn.GetReturnType().Scale, name)
+				}
+			}
+		})
+	}
+}
