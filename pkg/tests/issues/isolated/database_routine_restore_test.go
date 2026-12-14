@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
@@ -231,15 +233,21 @@ func assertRoutineRestore(
 		require.ErrorContains(t, err, "injected failure after database routine restore")
 		_, err = fault.RemoveFaultPoint(ctx, faultName)
 		require.NoError(t, err)
-		value(reader, tableRows, 2)
-		catalog(procedures, "p_after")
-		catalog(functions, "f_after,f_rev")
-		missing("call routine_db.p_before()", "doesn't exist")
-		missing("select f_before()", "not supported: function or operator")
-		value(reader, "call routine_db.p_after()", 99)
-		value(reader, "select f_after()", 99)
-		value(reader, "select f_rev()", 99)
-		checkOutside()
+		checkRollback := func() {
+			t.Helper()
+			value(reader, tableRows, 2)
+			catalog(procedures, "p_after")
+			catalog(functions, "f_after,f_rev")
+			missing("call routine_db.p_before()", "doesn't exist")
+			missing("select f_before()", "not supported: function or operator")
+			value(reader, "call routine_db.p_after()", 99)
+			value(reader, "select f_after()", 99)
+			value(reader, "select f_rev()", 99)
+			checkOutside()
+		}
+		checkRollback()
+		killDatabaseRoutineRestore(t, ctx, writer, restore, faultName)
+		checkRollback()
 		for range 2 {
 			execSQLRequire(t, ctx, writer, restore)
 			assertRestoredRoutineValues(reader, tableRows, value, catalog, missing)
@@ -252,6 +260,41 @@ func assertRoutineRestore(
 	}
 	execSQLRequire(t, ctx, writer, restore)
 	assertRestoredRoutineValues(reader, tableRows, value, catalog, missing)
+}
+
+func killDatabaseRoutineRestore(t *testing.T, ctx context.Context, writer *sql.DB, restore, barrier string) {
+	t.Helper()
+	conn, err := writer.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	var connectionID uint64
+	require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connectionID))
+
+	queryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	waiters := barrier + "-waiters"
+	require.NoError(t, fault.AddFaultPoint(ctx, barrier, ":::", "wait", 0, "", false))
+	defer func() { _, _ = fault.RemoveFaultPoint(context.Background(), barrier) }()
+	require.NoError(t, fault.AddFaultPoint(ctx, waiters, ":::", "getwaiters", 0, barrier, false))
+	defer func() { _, _ = fault.RemoveFaultPoint(context.Background(), waiters) }()
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.ExecContext(queryCtx, restore)
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		count, _, enabled := fault.TriggerFault(waiters)
+		return enabled && count == 1
+	}, 10*time.Second, 10*time.Millisecond, "restore stalled before the post-replay barrier")
+	execSQLRequire(t, ctx, writer, fmt.Sprintf("kill query %d", connectionID))
+	select {
+	case err := <-done:
+		var sqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &sqlErr)
+		require.Equal(t, uint16(moerr.ER_QUERY_INTERRUPTED), sqlErr.Number)
+	case <-queryCtx.Done():
+		t.Fatal("KILL QUERY did not interrupt routine restore")
+	}
 }
 
 func assertRestoredRoutineValues(
