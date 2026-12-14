@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	planner "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -46,9 +47,15 @@ type partitionUpdateTarget struct {
 	contexts         []*MultiUpdateCtx
 	tableID          uint64
 	meta             partition.PartitionMetadata
+	routes           []partitionRoute
 	main             engine.Relation
 	partitionIndexes map[partitionIndexKey]engine.Relation
 	writerIDs        map[uint64]uint64
+}
+
+type partitionRoute struct {
+	meta   partition.PartitionMetadata
+	column int32
 }
 
 type partitionIndexKey struct {
@@ -126,6 +133,36 @@ func (op *PartitionMultiUpdate) Prepare(
 		)
 		if err != nil {
 			return err
+		}
+		cols := target.contexts[0].PartitionCols
+		switch {
+		case len(cols) == 0:
+			target.routes = []partitionRoute{{target.meta, -1}}
+		case len(cols) <= 2:
+			for _, col := range cols {
+				target.routes = append(target.routes, partitionRoute{target.meta, int32(col)})
+			}
+		default:
+			keys := planner.PartitionRoutingColumns(r.GetTableDef(proc.Ctx))
+			if len(cols) != 2*len(keys) {
+				return moerr.NewInternalError(proc.Ctx, "invalid composite partition update layout")
+			}
+			old, final := cols[:len(keys)], cols[len(keys):]
+			layouts := [][]int{old}
+			if !slices.Equal(old, final) {
+				layouts = append(layouts, final)
+			}
+			for _, layout := range layouts {
+				positions := make(map[int32]int32, len(keys))
+				for i, key := range keys {
+					positions[key] = int32(layout[i])
+				}
+				meta, err := partitionprune.RemapPartitionColumns(proc.Ctx, target.meta, positions)
+				if err != nil {
+					return err
+				}
+				target.routes = append(target.routes, partitionRoute{meta, -1})
+			}
 		}
 		target.main = r
 		if len(r.GetExtraInfo().GetIndexTables()) > 0 {
@@ -275,16 +312,13 @@ func (op *PartitionMultiUpdate) writeTarget(
 	if filtered.RowCount() == 0 {
 		return nil
 	}
-	if len(target.contexts[0].PartitionCols) > 1 {
+	if len(target.routes) > 1 {
 		return op.writePartitionKeyUpdate(proc, target, filtered)
 	}
 
 	contexts := clonePartitionTargetContexts(target.contexts)
-	pos := int32(-1)
-	if len(contexts[0].PartitionCols) > 0 {
-		pos = int32(contexts[0].PartitionCols[0])
-	}
-	res, err := partitionprune.Prune(proc, filtered, target.meta, pos)
+	route := target.routes[0]
+	res, err := partitionprune.Prune(proc, filtered, route.meta, route.column)
 	if err != nil {
 		return err
 	}
@@ -378,16 +412,15 @@ func (op *PartitionMultiUpdate) writePartitionKeyUpdate(
 	target *partitionUpdateTarget,
 	input *batch.Batch,
 ) error {
-	mainCtx := target.contexts[0]
 	deleteContexts := clonePartitionPhaseContexts(target.contexts, true)
 	if err := op.writePartitionPhase(
-		proc, target, deleteContexts, mainCtx.PartitionCols[0], input,
+		proc, target, deleteContexts, target.routes[0], input,
 	); err != nil {
 		return err
 	}
 	insertContexts := clonePartitionPhaseContexts(target.contexts, false)
 	return op.writePartitionPhase(
-		proc, target, insertContexts, mainCtx.PartitionCols[1], input,
+		proc, target, insertContexts, target.routes[1], input,
 	)
 }
 
@@ -437,10 +470,10 @@ func (op *PartitionMultiUpdate) writePartitionPhase(
 	proc *process.Process,
 	target *partitionUpdateTarget,
 	contexts []*MultiUpdateCtx,
-	partitionCol int,
+	route partitionRoute,
 	input *batch.Batch,
 ) error {
-	res, err := partitionprune.Prune(proc, input, target.meta, int32(partitionCol))
+	res, err := partitionprune.Prune(proc, input, route.meta, route.column)
 	if err != nil {
 		return err
 	}

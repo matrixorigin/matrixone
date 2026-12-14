@@ -3786,6 +3786,16 @@ func TestFilterBatchKeepTrailingDeletesIsScopedToInsertThenDelete(t *testing.T) 
 			wantTombOn:  nil,
 		},
 		{
+			// Same-key reuse ends with an insert, so the recovery option must not
+			// retain the intermediate delete.
+			name:        "same-key reuse keeps the final insert",
+			ops:         []pkOp{{pk: 14, ts: 10}, {pk: 14, ts: 20, del: true}, {pk: 14, ts: 30}},
+			skipDeletes: true,
+			wantData:    []int32{14},
+			wantTombOff: nil,
+			wantTombOn:  nil,
+		},
+		{
 			name:        "lone insert is kept",
 			ops:         []pkOp{{pk: 6, ts: 10}},
 			wantData:    []int32{6},
