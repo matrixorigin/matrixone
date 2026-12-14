@@ -58,6 +58,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -2491,14 +2493,69 @@ func TestStatementClosePreservesExecutionWarnings(t *testing.T) {
 func TestSelectResultTerminatorWarningCount(t *testing.T) {
 	ses := newSes(gomock.NewController(t))
 	defer ses.Close()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, total := range []uint64{0, 0x102, 65536} {
+		ses.errInfo = &errInfo{total: total}
+		requireSelectTerminatorWarnings(t, ses, proc, uint16(min(total, 65535)))
+	}
+}
+
+func TestGroupConcatOrderByWireWarningCount(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	defer ses.Close()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	ctx := plan.NewMockOptimizer(true).CurrentContext()
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+		"select group_concat(n_name order by n_nationkey) as g from nation order by group_concat(n_name order by n_nationkey)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := plan.BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+
+	// Finalize each planned call over one oversized row. A hidden aggregate
+	// for ORDER BY would add a second cut, even at zero retention.
+	budget := process.NewWarningDiagnosticBudget(4096)
+	ses.errInfo = &errInfo{budget: budget}
+	warnings := process.NewWarningDiagnosticBatch(0, true, budget)
+	defer warnings.Discard()
+	proc.SetWarningDiagnosticBatch(warnings)
+	value := testutil.MakeVarcharVector([]string{"abcde"}, nil, proc.Mp())
+	defer value.Free(proc.Mp())
+	id := testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
+	defer id.Free(proc.Mp())
+	for _, node := range p.GetQuery().Nodes {
+		for _, expr := range node.AggList {
+			fn := expr.GetF()
+			agg, err := aggexec.MakeAgg(proc.Mp(), fn.Func.Obj, false, *value.GetType(), *id.GetType())
+			require.NoError(t, err)
+			defer agg.Free()
+			require.NoError(t, agg.SetExtraInformation(aggexec.AggregateConfig{
+				Type: fn.AggConfigType, Data: aggexec.EncodeGroupConcatOrderedConfig(fn.AggConfig, 4),
+			}, 0))
+			require.NoError(t, agg.GroupGrow(1))
+			require.NoError(t, agg.BulkFill(0, []*vector.Vector{value, id}))
+			vecs, err := colexec.FlushAggregate(proc, agg)
+			require.NoError(t, err)
+			for _, vec := range vecs {
+				vec.Free(proc.Mp())
+			}
+		}
+	}
+	ses.PublishWarningDiagnosticBatch(warnings)
+	require.Empty(t, ses.errInfo.records)
+	requireSelectTerminatorWarnings(t, ses, proc, 1)
+}
+
+func requireSelectTerminatorWarnings(t *testing.T, ses *Session, proc *process.Process, expected uint16) {
+	t.Helper()
 	wire := &prepareResponseCaptureConn{}
 	ioSession, err := NewIOSession(wire, getPu(""), "")
 	require.NoError(t, err)
 	defer ioSession.Close()
 	proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
 	proto.SetSession(ses)
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
 	exec := &ExecCtx{reqCtx: proc.Ctx, stmt: &tree.Select{}, proc: proc, isLastStmt: true}
 	resp := NewMysqlResp(proto)
 	for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF} {
@@ -2507,15 +2564,12 @@ func TestSelectResultTerminatorWarningCount(t *testing.T) {
 		if cap&CLIENT_DEPRECATE_EOF != 0 {
 			offset = 5
 		}
-		for _, total := range []uint64{0, 0x102, 65536} {
-			ses.errInfo = &errInfo{total: total}
-			wire.writes = nil
-			require.NoError(t, resp.respStreamResultRow(ses, exec))
-			packets := splitProtocolPackets(t, wire.writes)
-			require.Len(t, packets, 1)
-			require.Equal(t, byte(0xfe), packets[0][0])
-			require.EqualValues(t, min(total, 65535), binary.LittleEndian.Uint16(packets[0][offset:]))
-		}
+		wire.writes = nil
+		require.NoError(t, resp.respStreamResultRow(ses, exec))
+		packets := splitProtocolPackets(t, wire.writes)
+		require.Len(t, packets, 1)
+		require.Equal(t, byte(0xfe), packets[0][0])
+		require.Equal(t, expected, binary.LittleEndian.Uint16(packets[0][offset:]))
 	}
 }
 

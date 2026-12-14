@@ -26,13 +26,29 @@ import (
 // FlushAggregate publishes cuts from a successful flush to the current
 // attempt. Compile discards that attempt's diagnostics if it retries.
 func FlushAggregate(proc *process.Process, agg aggexec.AggFuncExec) ([]*vector.Vector, error) {
-	warnings := proc.GetWarningDiagnosticBatch()
-	if warnings == nil {
+	if agg.AggID() != aggexec.AggIdOfGroupConcat {
 		return aggexec.FlushWithContext(proc.Ctx, agg)
 	}
-	vecs, cuts, err := aggexec.FlushWithGroupConcatWarnings(proc.Ctx, agg, warnings.RetentionLimit())
-	if err != nil {
-		return nil, err
+	warnings := proc.GetWarningDiagnosticBatch()
+	strict := proc.StrictDataWrite()
+	// A strict write always needs the first cut, even with no warning
+	// batch or max_error_count = 0.
+	limit := 1
+	if !strict {
+		if warnings == nil {
+			return aggexec.FlushWithContext(proc.Ctx, agg)
+		}
+		limit = warnings.RetentionLimit()
+	}
+	vecs, cuts, err := aggexec.FlushWithGroupConcatWarnings(proc.Ctx, agg, limit)
+	if err != nil || cuts.Count == 0 {
+		return vecs, err
+	}
+	if strict {
+		// Let downstream assignment errors take precedence. The operator
+		// still owns the result vectors and their allocation pool.
+		proc.RecordGroupConcatCut(cuts.Rows[0])
+		return vecs, nil
 	}
 	for _, row := range cuts.Rows {
 		warnings.AddWarning(moerr.ER_CUT_VALUE_GROUP_CONCAT, func() string {

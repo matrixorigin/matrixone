@@ -332,6 +332,27 @@ drop table if exists group_concat_warning_dst;
 create table group_concat_warning_dst (e enum('A','B'), val varchar(16));
 insert into group_concat_warning_dst select 'C', group_concat(s order by id separator '|') from group_concat_warning_01;
 select count(*) as rows_written from group_concat_warning_dst;
+
+-- ORDER BY reuses the selected call. Strict writes fail even without retained warnings.
+set session group_concat_max_len = 4;
+update group_concat_warning_01 set s = 'abcde' where id = 1;
+select group_concat(s order by id) as g from group_concat_warning_01 order by group_concat(s order by id);
+show warnings;
+select group_concat(s order by id) as g from group_concat_warning_01 order by g;
+show warnings;
+insert into group_concat_warning_dst select 'A', group_concat(s) from group_concat_warning_01 where id = 1;
+show warnings;
+set session max_error_count = 0;
+set session sql_mode = 'STRICT_ALL_TABLES';
+insert into group_concat_warning_dst select 'A', group_concat(s order by id) from group_concat_warning_01;
+select count(*) as rows_written from group_concat_warning_dst;
+set session max_error_count = default;
+insert ignore into group_concat_warning_dst select 'A', group_concat(s order by id) from group_concat_warning_01;
+show warnings;
+set session sql_mode = '';
+insert into group_concat_warning_dst select 'B', group_concat(s order by id) from group_concat_warning_01;
+show warnings;
+select e, val from group_concat_warning_dst order by e;
 drop table group_concat_warning_dst;
 set session sql_mode = @group_concat_saved_mode;
 set session group_concat_max_len = 1024;

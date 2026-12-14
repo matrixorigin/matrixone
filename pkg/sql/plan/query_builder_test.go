@@ -2693,6 +2693,14 @@ func TestGroupConcatWarningIdentity(t *testing.T) {
 		{"select group_concat(n_name), hex(group_concat(n_name)) from nation", 2},
 		{"select group_concat(n_name) as g from nation having length(g)>0 order by g", 1},
 		{"select group_concat(n_name order by n_name) as g from nation order by 1", 1},
+		{"select group_concat(n_name order by n_nationkey) as g from nation order by group_concat(n_name order by n_nationkey)", 1},
+		{"select group_concat(n_name order by n_nationkey) from nation order by (group_concat(n_name order by n_nationkey))", 1},
+		{"select group_concat(n_name order by n_nationkey) from nation order by group_concat(n_name order by n_nationkey desc)", 2},
+		{"select GROUP_CONCAT(n_name) from nation order by group_concat(n_name)", 1},
+		{"select group_concat(n_name) from nation order by group_concat('n_name')", 2},
+		{"select group_concat(n_name) from nation order by group_concat(distinct n_name)", 2},
+		{"select group_concat(n_name separator '|') from nation order by group_concat(n_name separator ';')", 2},
+		{"select group_concat(n_name), group_concat(n_name) from nation order by group_concat(n_name)", 2},
 		{"select count(*), count(*) from nation", 0},
 	} {
 		logicPlan, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)

@@ -604,6 +604,9 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 
 		runErr = s.MergeRun(runCompile)
 		if runErr == nil {
+			runErr = runCompile.proc.GroupConcatCutError()
+		}
+		if runErr == nil {
 			runCompile.GenPhyPlan(runCompile)
 			receiver.phyPlan = runCompile.anal.GetPhyPlan()
 		}
