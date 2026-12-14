@@ -48,6 +48,8 @@ type conformanceCase struct {
 	// approx compares DOUBLE results to a relative 1e-9: a variance's
 	// rounding depends on the order its partial states combine in.
 	approx bool
+	// config is the aggregate's configuration, or nil.
+	config []byte
 }
 
 const (
@@ -341,6 +343,133 @@ func TestRegisteredAggregateConformance(t *testing.T) {
 				return append(b, types.EncodeInt32(&scale)...)
 			}),
 	)
+	// HLL sketches: APPROX_COUNT, HLL_ADD_AGG in hash versions 2 (int64)
+	// and 4 (float64, varchar is version 2), and HLL_MERGE_AGG over
+	// one-value sketches.
+	sketches := make(map[int64][]byte)
+	oneValueSketch := func(a, i int, _ uint64) any {
+		// A sketch is 16 KiB: keep the input to about 40 MiB.
+		if i%8 != 0 {
+			return nil
+		}
+		v := int64(i % 997)
+		if b, ok := sketches[v]; ok {
+			return b
+		}
+		sketch, err := newHLLSketch(mpool.MustNewZero(), nil, hllVersion)
+		if err != nil {
+			panic(err)
+		}
+		defer sketch.Free()
+		sketch.Insert(types.EncodeInt64(&v))
+		b, err := sketch.MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		sketches[v] = b
+		return b
+	}
+	cases = append(cases,
+		conformanceCase{name: "approx_count/int64", results: 2, id: AggIdOfApproxCount, args: int64s, gen: ints},
+		conformanceCase{name: "approx_count/varchar", results: 2, id: AggIdOfApproxCount,
+			args: []types.Type{types.New(types.T_varchar, 80, 0)}, gen: text},
+		cc("hll_add/int64", AggIdOfHllAdd, int64s, ints),
+		cc("hll_add/float64", AggIdOfHllAdd, []types.Type{types.T_float64.ToType()},
+			func(a, i int, _ uint64) any {
+				if i%19 == 0 {
+					return nil
+				}
+				return float64(i%997) / 7
+			}),
+		conformanceCase{name: "hll_merge/varbinary", results: 2, id: AggIdOfHllMerge,
+			args: []types.Type{types.T_varbinary.ToType()}, gen: oneValueSketch},
+	)
+	// Bitmaps: positions in [0, 32767] and the encoded bitmaps of a few
+	// positions each.
+	positions := func(a, i int, _ uint64) any {
+		if i%13 == 0 {
+			return nil
+		}
+		return uint64((i * 7919) % 32768)
+	}
+	wires := make(map[int][]byte)
+	smallBitmaps := func(a, i int, _ uint64) any {
+		if i%11 == 0 {
+			return nil
+		}
+		key := i % 509
+		if b, ok := wires[key]; ok {
+			return b
+		}
+		b, err := makeBmp(mpool.MustNewZero(), nil)
+		if err != nil {
+			panic(err)
+		}
+		defer b.Free()
+		for k := range key%5 + 1 {
+			if err = b.add(uint32((key*131 + k*65537) % (1 << 20))); err != nil {
+				panic(err)
+			}
+		}
+		wire, err := b.MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		wires[key] = wire
+		return wire
+	}
+	cases = append(cases,
+		cc("bitmap_construct/uint64", AggIdOfBitmapConstruct, []types.Type{types.T_uint64.ToType()}, positions),
+		cc("bitmap_or/varbinary", AggIdOfBitmapOr, []types.Type{types.T_varbinary.ToType()}, smallBitmaps),
+	)
+	// Groups hold too few rows for a sketch to compact, so the percentile
+	// is exact and the same in any order; one or a few groups compact, in
+	// the same row order as their references.
+	floats := func(a, i int, _ uint64) any {
+		if i%17 == 0 {
+			return nil
+		}
+		return float64((i*7919)%10007) / 7
+	}
+	decimals := func(a, i int, _ uint64) any {
+		if i%17 == 0 {
+			return nil
+		}
+		return types.Decimal128{B0_63: uint64((i * 7919) % 100003)}
+	}
+	approxPercentile := func(name string, arg types.Type, gen func(a, i int, g uint64) any, config []byte) conformanceCase {
+		tc := cc(name, AggIdOfApproxPercentile, []types.Type{arg}, gen)
+		tc.config = config
+		return tc
+	}
+	cases = append(cases,
+		approxPercentile("approx_percentile/float64", types.T_float64.ToType(), floats, []byte("0.3")),
+		approxPercentile("approx_percentile/float64/desc", types.T_float64.ToType(), floats,
+			EncodeApproxPercentileConfig([]byte("0.9"), true)),
+		approxPercentile("approx_percentile/decimal128", types.New(types.T_decimal128, 20, 2), decimals, []byte("0.5")),
+	)
+	// VECTOR_MATMUL: the top 2 ids per group by score against two queries;
+	// ties order by id, so any order of rows and partial states agrees.
+	cells := make([][]byte, 97)
+	for c := range cells {
+		row := []float32{float32(c % 7), float32(c % 5), float32(c % 3), 1}
+		cell, err := types.AppendBlockScaled(nil, types.BlockScaledMXFP8, row)
+		require.NoError(t, err)
+		cells[c] = cell
+	}
+	matmul := cc("vector_matmul/int64", AggIdOfVectorMatmul,
+		[]types.Type{types.T_int64.ToType(), vmVecType()},
+		func(a, i int, _ uint64) any {
+			if i%19 == 0 {
+				return nil
+			}
+			if a == 0 {
+				return int64(i)
+			}
+			return cells[i%97]
+		})
+	matmul.config = vmConfig(2, [][]float32{{1, 0, 0, 0}, {0, 1, 1, 0}})
+	cases = append(cases, matmul)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runConformance(t, tc) })
 	}
@@ -398,6 +527,9 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	newExec := func() AggFuncExec {
 		exec, err := MakeAgg(mp, tc.id, tc.distinct, tc.args...)
 		require.NoError(t, err)
+		if tc.config != nil {
+			require.NoError(t, exec.Configure(tc.config))
+		}
 		return exec
 	}
 	grownTo := func(n int) AggFuncExec {
@@ -433,6 +565,9 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	reference := func(n int, groupOf func(i int) uint64) []string {
 		ref, err := MakeAgg(mp, tc.id, false, tc.args...)
 		require.NoError(t, err)
+		if tc.config != nil {
+			require.NoError(t, ref.Configure(tc.config))
+		}
 		require.NoError(t, ref.GroupGrow(n))
 		fillReference(ref, groupOf)
 		return flushConformance(t, ref)
@@ -528,9 +663,11 @@ func runConformance(t *testing.T, tc conformanceCase) {
 	// Under an allocation account, as Group runs it: preflight reserves what
 	// the batch will take, so BatchFill and BatchMerge allocate nothing more.
 	{
-		registry, account, allocation := newTestAggregateAllocation(t)
+		// An Object state allocates per group: room for two state chunks
+		// of 16 KiB sketches in each of three executors.
+		registry, account, allocation := newSizedTestAggregateAllocation(t, 1<<16, 1<<30)
 		accounted := func() AggFuncExec {
-			exec, err := MakeGroupAgg(mp, tc.id, tc.distinct, allocation, nil, tc.args...)
+			exec, err := MakeGroupAgg(mp, tc.id, tc.distinct, allocation, tc.config, tc.args...)
 			require.NoError(t, err)
 			require.NoError(t, exec.GroupGrow(conformanceGroups))
 			return exec
@@ -650,6 +787,9 @@ func flushConformance(t *testing.T, exec AggFuncExec) []string {
 		for i := 0; i < v.Length(); i++ {
 			if v.IsNull(uint64(i)) {
 				rows = append(rows, "NULL")
+			} else if v.GetType().IsVarlen() {
+				// The bytes, as they are: printing a 16 KiB sketch is slow.
+				rows = append(rows, string(v.GetBytesAt(i)))
 			} else {
 				rows = append(rows, fmt.Sprint(vector.GetAny(v, i, true)))
 			}
@@ -658,4 +798,18 @@ func flushConformance(t *testing.T, exec AggFuncExec) []string {
 	}
 	exec.Free()
 	return rows
+}
+
+// An Object state takes DISTINCT only when DISTINCT does not change it.
+func TestObjectStateRejectsDistinct(t *testing.T) {
+	def, err := bitmapDef("objects", []types.Type{types.T_uint64.ToType()},
+		bitmapConstructStep, nil, nil)
+	require.NoError(t, err)
+	_, err = newGroupAggExec(mpool.MustNewZero(), AggIdOfBitmapConstruct, def, true)
+	require.ErrorContains(t, err, "objects in distinct mode")
+	def.Props.DistinctInsensitive = true
+	exec, err := newGroupAggExec(mpool.MustNewZero(), AggIdOfBitmapConstruct, def, true)
+	require.NoError(t, err)
+	require.False(t, exec.IsDistinct())
+	exec.Free()
 }
