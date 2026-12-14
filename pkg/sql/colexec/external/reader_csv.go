@@ -109,6 +109,13 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 	if err != nil || baseReader == nil {
 		return baseReader == nil && err == nil, err
 	}
+	// readFile selected this Open's absolute per-file range. Only offset zero
+	// is a stream BOM; IGNORE prescans and shard starts expose data at nonzero.
+	preserveBOM := param.Extern.ExternType == int32(pbplan.ExternType_LOAD) &&
+		param.Extern.Format == tree.CSV &&
+		!param.Extern.Local && param.Extern.ScanType != tree.INLINE &&
+		crt.GetCompressType(param.Extern.CompressType, param.Fileparam.Filepath) == tree.NOCOMPRESS &&
+		len(param.FileOffset) > 0 && param.FileOffset[0] != 0
 	r.reader, err = crt.GetUnCompressReader(proc, param.Extern.CompressType, param.Fileparam.Filepath, baseReader)
 	if err != nil {
 		baseReader.Close()
@@ -127,6 +134,7 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 		r.reader = nil
 		return false, err
 	}
+	csvParser.SetPreserveBOM(preserveBOM)
 	r.plh = &ParseLineHandler{csvReader: csvParser}
 	if workers := localCSVWorkers(param, proc); workers >= 2 && csvParser.SupportsBoundaryScan() {
 		r.parallel = &localCSVParallel{workers: workers, param: param, source: r.reader,
