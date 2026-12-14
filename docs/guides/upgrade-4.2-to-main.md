@@ -74,16 +74,26 @@ HAKeeper replica before starting it:
 confirm-stopped-legacy-cn-sessions = true
 ```
 
-The elected HAKeeper commits this one-time confirmation and logs
-`stopped legacy CN session confirmation committed`. Wait for that log, then
-remove the setting from the deployment configuration. It is safe to resume
-startup after an interruption once the confirmation has committed. Legacy
-registrations still present in HAKeeper must be replaced or expire through
-normal membership handling before a sweep can obtain a complete inventory.
-Until the confirmation, leave orphan temporary tables in place. Unresolved
-modern CN generations and evidence-capacity exhaustion still block cleanup.
-An old CN heartbeat after confirmation blocks cleanup as well. Use the complete
-stopped backup for any rollback to 4.2.
+Keep the setting enabled until the elected HAKeeper logs
+`stopped legacy CN session confirmation verified` for the target
+`deployment_id`. The message comes from a linearizable read of the persisted
+confirmation. It can appear on a later checker pass or leader even when the
+original proposal times out. After an interruption, keep the legacy processes
+stopped and restore HAKeeper quorum with the upgraded LogServices. Read the
+current leader's log with the setting still enabled. If the log was lost,
+restart the current leader through the deployment's normal maintenance
+procedure while preserving quorum where applicable. Read the newly elected
+leader's log for the confirmation readback. After observing the message,
+remove the setting.
+
+Legacy registrations still present in HAKeeper must be replaced or expire
+through normal membership handling before a sweep can obtain a complete
+inventory. Until confirmation, leave orphan temporary tables in place.
+Unresolved modern CN generations, evidence-capacity exhaustion, and old CN
+heartbeats after confirmation still block cleanup. Use the complete stopped
+backup for any rollback to 4.2. See the
+[retirement design](../rfcs/20261214_legacy_cn_session_retirement.md) for the
+persisted state and readback contract.
 
 ## Legacy metric CSV preflight
 

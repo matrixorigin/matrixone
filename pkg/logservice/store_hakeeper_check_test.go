@@ -951,6 +951,51 @@ func TestHAKeeperCheckConfirmsStoppedLegacyCNSessions(t *testing.T) {
 	})
 }
 
+func TestHAKeeperCheckReadsBackCommittedLegacyCNConfirmation(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	logger, logs := captureLogger()
+	var cfg Config
+	s, err := newLogStoreWithRetry(func() Config {
+		cfg = getStoreTestConfig()
+		cfg.DisableWorkers = true
+		cfg.ConfirmStoppedLegacyCNSessions = true
+		return cfg
+	}, func() taskservice.TaskService { return nil }, nil,
+		runtime.NewRuntime(metadata.ServiceType_LOG, t.Name(), logger), newFS())
+	require.NoError(t, err)
+	defer vfs.ReportLeakedFD(cfg.FS, t)
+	defer func() { require.NoError(t, s.close()) }()
+	require.NoError(t, s.startHAKeeperReplica(1, map[uint64]dragonboat.Target{1: s.id()}, false))
+	require.NoError(t, s.setInitialClusterInfo(1, 1, 1, hakeeper.K8SIDRangeEnd+10, nil, nil))
+
+	ctx, cancel := context.WithTimeout(t.Context(), testIOTimeout)
+	defer cancel()
+	session := s.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
+	for _, state := range []pb.HAKeeperState{pb.HAKeeperBootstrapCommandsReceived, pb.HAKeeperRunning} {
+		_, err := s.propose(ctx, session, hakeeper.GetSetStateCmd(state))
+		require.NoError(t, err)
+	}
+
+	// Commit outside the checker to reproduce the persisted state after a
+	// lost proposal response, without having to time a network fault.
+	_, err = s.propose(ctx, session, hakeeper.GetConfirmStoppedLegacyCNSessionsCmd())
+	require.NoError(t, err)
+	const message = "stopped legacy CN session confirmation verified"
+	require.Zero(t, logs.FilterMessage(message).Len())
+
+	state := s.hakeeperCheck()
+	require.NotNil(t, state)
+	require.True(t, state.StoppedLegacyCNSessionsConfirmed)
+	entry := logs.FilterMessage(message).All()
+	require.Len(t, entry, 1)
+	require.Equal(t, cfg.DeploymentID, entry[0].ContextMap()["deployment_id"])
+
+	state = s.hakeeperCheck()
+	require.NotNil(t, state)
+	require.True(t, state.StoppedLegacyCNSessionsConfirmed)
+	require.Equal(t, 1, logs.FilterMessage(message).Len())
+}
+
 func TestGetCheckerState(t *testing.T) {
 	fn := func(t *testing.T, store *store) {
 		state, err := store.getCheckerState()

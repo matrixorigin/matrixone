@@ -344,14 +344,21 @@ func (l *store) hakeeperCheck() *pb.CheckerState {
 		hakeeperDefaultTimeout,
 		moerr.CauseHealthCheck,
 	)
-	if l.cfg.ConfirmStoppedLegacyCNSessions && state.State == pb.HAKeeperRunning &&
-		!state.StoppedLegacyCNSessionsConfirmed {
-		session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
-		result, err := l.propose(ctx, session, hakeeper.GetConfirmStoppedLegacyCNSessionsCmd())
-		if err != nil {
-			l.runtime.Logger().Warn("stopped legacy CN session confirmation deferred", zap.Error(err))
-		} else if result.Value == 1 {
-			l.runtime.Logger().Info("stopped legacy CN session confirmation committed")
+	if l.cfg.ConfirmStoppedLegacyCNSessions && state.State == pb.HAKeeperRunning {
+		if state.StoppedLegacyCNSessionsConfirmed {
+			// This state came from the checker's linearizable Raft read. It
+			// can confirm a commit whose proposal response was lost.
+			if l.legacyCNSessionsReadbackTerm != term {
+				l.legacyCNSessionsReadbackTerm = term
+				l.runtime.Logger().Info("stopped legacy CN session confirmation verified",
+					zap.Uint64("deployment_id", l.cfg.DeploymentID),
+					zap.Uint64("raft_term", term))
+			}
+		} else {
+			session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
+			if _, err := l.propose(ctx, session, hakeeper.GetConfirmStoppedLegacyCNSessionsCmd()); err != nil {
+				l.runtime.Logger().Warn("stopped legacy CN session confirmation deferred", zap.Error(err))
+			}
 		}
 	}
 	if _, err := l.tryEnableCommandDelivery(ctx, state); err != nil {
