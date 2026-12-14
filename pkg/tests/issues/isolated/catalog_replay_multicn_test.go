@@ -412,7 +412,11 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 		var source uint32
 		require.NoError(t, reader.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='pin_owner'").Scan(&source))
 
-		// Park after source discovery, before the locked re-read of mo_database.
+		// Other CN tasks also lock mo_database. Only park the transaction
+		// that first locked the explicit publication recipient in mo_account.
+		var accountTable uint64
+		require.NoError(t, sys.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='mo_catalog' and relname='mo_account'").Scan(&accountTable))
+		var recipients sync.Map
 		tc := runtime.MustGetTestingContext(lazy.ServiceID())
 		before := tc.GetBeforeLockFunc()
 		defer tc.SetBeforeLockFunc(before)
@@ -420,7 +424,14 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 		var parked atomic.Bool
 		tc.SetBeforeLockFunc(func(txn []byte, table uint64) {
 			before(txn, table)
-			if table == catalog.MO_DATABASE_ID && parked.CompareAndSwap(false, true) {
+			if table == accountTable {
+				recipients.Store(string(txn), struct{}{})
+				return
+			}
+			if table != catalog.MO_DATABASE_ID {
+				return
+			}
+			if _, ok := recipients.LoadAndDelete(string(txn)); ok && parked.CompareAndSwap(false, true) {
 				close(entered)
 				select {
 				case <-resume:
