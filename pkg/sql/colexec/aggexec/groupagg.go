@@ -59,8 +59,6 @@ type groupAggExec struct {
 	configHash uint64
 	// saved: the definition's state is a SavedArgs column.
 	saved bool
-	// preflightSeen holds a preflight's distinct encoded entries.
-	preflightSeen map[string]struct{}
 	// spiller is the definition's runtime when it is an AggSpiller.
 	spiller AggSpiller
 }

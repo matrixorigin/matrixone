@@ -712,6 +712,40 @@ func (batch *distinctArgumentBatch) seenOrInsert(
 	}
 }
 
+// seenOrInsertHashed is seenOrInsert for a caller that hashes its rows
+// itself: equal(earlier) compares row with an earlier row of the same group
+// and the same hash.
+func (batch *distinctArgumentBatch) seenOrInsertHashed(
+	groups []uint64,
+	row int,
+	hash uint64,
+	equal func(earlier int) (bool, error),
+) (bool, error) {
+	if row < 0 || row >= len(groups) || len(groups) > hashmap.UnitLimit {
+		return false, mpool.ErrAllocationAccountInvalid
+	}
+	const mask = distinctArgumentBatchSlots - 1
+	for slot := int(hash & uint64(mask)); ; slot = (slot + 1) & mask {
+		encodedRow := batch.rows[slot]
+		if encodedRow == 0 {
+			batch.rows[slot] = uint16(row + 1)
+			batch.hashes[slot] = hash
+			return false, nil
+		}
+		earlier := int(encodedRow - 1)
+		if batch.hashes[slot] != hash || groups[earlier] != groups[row] {
+			continue
+		}
+		same, err := equal(earlier)
+		if err != nil {
+			return false, err
+		}
+		if same {
+			return true, nil
+		}
+	}
+}
+
 func (ae *aggExec) distinctArgumentHashScratch(
 	group uint64,
 	vectors []*vector.Vector,

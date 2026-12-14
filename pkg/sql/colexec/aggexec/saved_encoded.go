@@ -15,10 +15,14 @@
 package aggexec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 
+	"github.com/cespare/xxhash/v2"
+
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -156,11 +160,11 @@ func (exec *groupAggExec) preflightEncoded(offset int, groups []uint64, vectors 
 	header, valueSize := kAggArgPrefixSz+kAggArgOrdinalSz, 0
 	if distinct {
 		header, valueSize = kAggArgPrefixSz, exec.aggInfo.distinctInputOrderValueSize()
-		if exec.preflightSeen == nil {
-			exec.preflightSeen = make(map[string]struct{})
-		}
-		clear(exec.preflightSeen)
 	}
+	// batch finds duplicate entries within this batch by hash, comparing
+	// candidates by encoding the earlier row again into the accounted object
+	// scratch: it keeps no copy of an entry.
+	var batch distinctArgumentBatch
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
@@ -202,13 +206,28 @@ func (exec *groupAggExec) preflightEncoded(offset int, groups []uint64, vectors 
 		}
 		key = key[:header+n]
 		if distinct {
-			// The key starts with the group's row in its chunk: add the chunk.
-			seen := string(binary.BigEndian.AppendUint64(nil, uint64(x))) + string(key)
-			if _, ok := exec.preflightSeen[seen]; ok ||
-				(state.argSkl != nil && state.argSkl.Contains(key)) {
+			hash := keycodec.HashCombine(group*0x9e3779b97f4a7c15, xxhash.Sum64(entry))
+			dup, err := batch.seenOrInsertHashed(groups, i, hash, func(earlier int) (bool, error) {
+				m, err := enc.Size(offset + earlier)
+				if err != nil || m != n {
+					return false, err
+				}
+				buf, err := exec.resizeObjectScratch(n)
+				if err != nil {
+					return false, err
+				}
+				other, err := enc.Append(buf[:0], offset+earlier)
+				if err != nil {
+					return false, err
+				}
+				return bytes.Equal(other, entry), nil
+			})
+			if err != nil {
+				return err
+			}
+			if dup || (state.argSkl != nil && state.argSkl.Contains(key)) {
 				continue
 			}
-			exec.preflightSeen[seen] = struct{}{}
 		}
 		if err = addArgumentChunkCapacityWithValue(&needs, &needCount, x, key, valueSize); err != nil {
 			return err

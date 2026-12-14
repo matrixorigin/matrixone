@@ -2377,3 +2377,79 @@ func TestGroupConcatWarningRowsInLaterChunk(t *testing.T) {
 	exec.Free()
 	require.Zero(t, mp.CurrNB())
 }
+
+// An unordered GROUP_CONCAT(DISTINCT) preflight reserves room for each
+// distinct entry of a group once: a batch of one large value repeated in two
+// groups reserves what one row of each group does.
+func TestGroupConcatDistinctPreflightCountsEachEntryOnce(t *testing.T) {
+	big := strings.Repeat("x", 4096)
+	run := func(vals []string, groups []uint64) int {
+		mp := mpool.MustNewZero()
+		registry, account, allocation := newTestAggregateAllocation(t)
+		exec := newGroupConcatExec(mp, multiAggInfo{
+			aggID:     AggIdOfGroupConcat,
+			distinct:  true,
+			argTypes:  []types.Type{types.T_varchar.ToType()},
+			retType:   types.T_text.ToType(),
+			emptyNull: true,
+		}, ",")
+		require.NoError(t, exec.SetAllocationAccount(allocation))
+		SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+		require.NoError(t, exec.GroupGrow(2))
+		vec := buildVarlenVec(t, mp, types.T_varchar.ToType(), vals)
+		vectors := []*vector.Vector{vec}
+		require.NoError(t, exec.PreflightBatchFill(0, groups, vectors))
+		capacity := int(exec.state[0].argSkl.Arena().Capacity())
+		require.NoError(t, exec.BatchFill(0, groups, vectors))
+		result, err := exec.FlushWithContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, big, string(result[0].GetBytesAt(0)))
+		require.Equal(t, big, string(result[0].GetBytesAt(1)))
+		result[0].Free(result[0].MPool())
+		vec.Free(mp)
+		exec.Free()
+		require.NoError(t, exec.ClearAllocationAccount(allocation))
+		finishTestAggregateAllocation(t, registry, account)
+		require.Zero(t, mp.CurrNB())
+		return capacity
+	}
+	vals := make([]string, 256)
+	groups := make([]uint64, 256)
+	for i := range vals {
+		vals[i] = big
+		groups[i] = uint64(1 + i%2)
+	}
+	require.Equal(t, run([]string{big, big}, []uint64{1, 2}), run(vals, groups))
+}
+
+func TestDistinctArgumentBatchSeenOrInsertHashed(t *testing.T) {
+	var batch distinctArgumentBatch
+	groups := []uint64{1, 1, 1, 2}
+	never := func(int) (bool, error) {
+		t.Fatal("rows of different hashes or groups must not be compared")
+		return false, nil
+	}
+	dup, err := batch.seenOrInsertHashed(groups, 0, 7, never)
+	require.NoError(t, err)
+	require.False(t, dup)
+	// Same hash, different entry: kept, and probing goes on past it.
+	dup, err = batch.seenOrInsertHashed(groups, 1, 7, func(int) (bool, error) { return false, nil })
+	require.NoError(t, err)
+	require.False(t, dup)
+	dup, err = batch.seenOrInsertHashed(groups, 2, 7, func(earlier int) (bool, error) { return earlier == 1, nil })
+	require.NoError(t, err)
+	require.True(t, dup)
+	// Same hash in another group is never compared.
+	dup, err = batch.seenOrInsertHashed(groups, 3, 7, never)
+	require.NoError(t, err)
+	require.False(t, dup)
+
+	var fresh distinctArgumentBatch
+	_, err = fresh.seenOrInsertHashed(groups, 0, 9, never)
+	require.NoError(t, err)
+	boom := errors.New("boom")
+	_, err = fresh.seenOrInsertHashed(groups, 1, 9, func(int) (bool, error) { return false, boom })
+	require.ErrorIs(t, err, boom)
+	_, err = fresh.seenOrInsertHashed(groups, len(groups), 9, never)
+	require.Error(t, err)
+}
