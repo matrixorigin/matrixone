@@ -244,4 +244,75 @@ SQL parser error: table "missing_found_rows_table" does not exist
 select found_rows() as after_error;
 after_error
 2
+create table diagnostic_found_rows(id int primary key);
+insert into diagnostic_found_rows values (1), (2), (3), (4);
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+id
+1
+2
+show warnings;
+Level	Code	Message
+select found_rows() as after_show_warnings;
+after_show_warnings
+4
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+id
+1
+2
+show errors;
+Level	Code	Message
+select found_rows() as after_show_errors;
+after_show_errors
+4
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+id
+1
+2
+select 1 as normal_intermediate;
+normal_intermediate
+1
+select found_rows() as after_normal_intermediate;
+after_normal_intermediate
+1
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+id
+1
+2
+select found_rows() as without_diagnostics;
+without_diagnostics
+4
+prepare ps_diagnostic_found_rows from 'select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2';
+execute ps_diagnostic_found_rows;
+id
+1
+2
+show warnings;
+Level	Code	Message
+select found_rows() as after_prepared_show_warnings;
+after_prepared_show_warnings
+4
+deallocate prepare ps_diagnostic_found_rows;
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+id
+1
+2
+insert ignore into diagnostic_found_rows values (1);
+show warnings;
+Level	Code	Message
+Warning	1062	Duplicate entry '1' for key 'id'
+select found_rows() as after_warning_content;
+after_warning_content
+4
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+id
+1
+2
+insert into diagnostic_found_rows values (1);
+Duplicate entry '1' for key 'id'
+show errors;
+Level	Code	Message
+Error	1062	Duplicate entry '1' for key 'id'
+select found_rows() as after_error_content;
+after_error_content
+4
 drop database found_rows_regression;

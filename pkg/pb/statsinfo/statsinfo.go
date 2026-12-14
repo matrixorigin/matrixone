@@ -19,6 +19,12 @@ import (
 	"context"
 )
 
+const (
+	ExactJoinDistributionVersion uint32 = 1
+	ExactJoinMaxColumns                 = 4
+	ExactJoinMaxRows             uint64 = 100000
+)
+
 // StatsInfoKeyWithContext associates a statistics key with a context.
 // This struct is used to tie a statistics key (Key) with the context (Ctx) during an operation,
 // allowing context-related actions and management while handling statistics information.
@@ -33,6 +39,7 @@ func (sc *StatsInfo) Merge(newInfo *StatsInfo) {
 	}
 	// Aggregated partitions are not a uniform row sample of one population.
 	sc.ByteRangeMap = nil
+	sc.JoinDistribution = nil
 	// TODO: do not handle ShuffleRange for now.
 	// sc.ShuffleRangeMap = nil
 	sc.NdvMap = mergeMaps(sc.NdvMap, newInfo.NdvMap)
