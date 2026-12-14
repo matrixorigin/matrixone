@@ -950,7 +950,11 @@ func (mp *MysqlProtocolImpl) ParseExecuteData(ctx context.Context, proc *process
 
 				}
 				pos = newPos
-				err = util.SetAnyToStringVector(proc, math.Float32frombits(val), stmt.params, i)
+				value := math.Float32frombits(val)
+				if math.IsInf(float64(value), 0) || math.IsNaN(float64(value)) {
+					return moerr.NewAssignmentValueTruncated(ctx, "non-finite floating-point prepared parameter")
+				}
+				err = util.SetAnyToStringVector(proc, value, stmt.params, i)
 
 			case defines.MYSQL_TYPE_DOUBLE:
 				val, newPos, ok := mp.io.ReadUint64(data, pos)
@@ -958,7 +962,11 @@ func (mp *MysqlProtocolImpl) ParseExecuteData(ctx context.Context, proc *process
 					return moerr.NewInvalidInput(ctx, "mysql protocol error, malformed packet")
 				}
 				pos = newPos
-				err = util.SetAnyToStringVector(proc, math.Float64frombits(val), stmt.params, i)
+				value := math.Float64frombits(val)
+				if math.IsInf(value, 0) || math.IsNaN(value) {
+					return moerr.NewAssignmentValueTruncated(ctx, "non-finite floating-point prepared parameter")
+				}
+				err = util.SetAnyToStringVector(proc, value, stmt.params, i)
 
 			// Binary/varbinary has mysql_type_varchar.
 			case defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_DECIMAL,
