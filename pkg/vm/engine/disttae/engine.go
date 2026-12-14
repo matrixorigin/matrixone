@@ -217,14 +217,23 @@ func (e *Engine) Close() error {
 	e.CloseStats()
 	err := e.CloseLocalInsertObjects()
 	gcErr := e.CloseStatementObjects()
-	if e.gcPool != nil {
-		_ = e.gcPool.ReleaseTimeout(time.Second * 3)
-	}
+	poolErr := e.CloseGCPool()
 
 	e.cloneTxnCache = nil
 	e.ccprTxnCache = nil
 
-	return errors.Join(err, gcErr)
+	return errors.Join(err, gcErr, poolErr)
+}
+
+// CloseGCPool stops new submissions and bounds the wait for workspace deletes.
+// A timed-out delete can still finish. All callers observe the same result.
+func (e *Engine) CloseGCPool() error {
+	e.gcCloseOnce.Do(func() {
+		if e.gcPool != nil && !e.gcPool.IsClosed() {
+			e.gcCloseErr = e.gcPool.ReleaseTimeout(3 * time.Second)
+		}
+	})
+	return e.gcCloseErr
 }
 
 // CloseStats joins statistics work while logtail and transaction dependencies

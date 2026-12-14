@@ -57,7 +57,7 @@ func (preInsertUnique *PreInsertUnique) initODKUKeyIndex(proc *process.Process, 
 		}
 	}
 	if key.identity == nil && odkuIntKey(key.key[0]) {
-		h, err := hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), preInsertUnique.hashAllocation)
+		h, err := hashmap.NewIntHashMapWithCapacity(false, proc.Mp(), preInsertUnique.hashAllocation, key.key[0].Length())
 		if err != nil {
 			return err
 		}
@@ -67,7 +67,7 @@ func (preInsertUnique *PreInsertUnique) initODKUKeyIndex(proc *process.Process, 
 		if err != nil {
 			return err
 		}
-	} else if err := preInsertUnique.newODKUKeyStrMap(proc, key); err != nil {
+	} else if err := preInsertUnique.newODKUKeyStrMap(proc, key, key.key[0].Length()); err != nil {
 		return err
 	}
 	var err error
@@ -96,8 +96,8 @@ func (preInsertUnique *PreInsertUnique) hashODKUKey(proc *process.Process, key *
 	return 0, nil
 }
 
-func (preInsertUnique *PreInsertUnique) newODKUKeyStrMap(proc *process.Process, key *odkuKeyIndex) error {
-	h, err := hashmap.NewStrHashMapWithAllocations(false, proc.Mp(), preInsertUnique.hashAllocation, preInsertUnique.iteratorAllocation)
+func (preInsertUnique *PreInsertUnique) newODKUKeyStrMap(proc *process.Process, key *odkuKeyIndex, rows int) error {
+	h, err := hashmap.NewStrHashMapWithCapacity(false, proc.Mp(), preInsertUnique.hashAllocation, preInsertUnique.iteratorAllocation, rows)
 	if err != nil {
 		return err
 	}
@@ -128,7 +128,7 @@ func (preInsertUnique *PreInsertUnique) ensureODKUKeyIndex(proc *process.Process
 	key.iterator = nil
 	key.index.Free()
 	key.index = nil
-	if err := preInsertUnique.newODKUKeyStrMap(proc, key); err != nil {
+	if err := preInsertUnique.newODKUKeyStrMap(proc, key, keys.Length()); err != nil {
 		return err
 	}
 	vecs := []*vector.Vector{keys}
@@ -185,6 +185,18 @@ func (preInsertUnique *PreInsertUnique) lookupODKUKeyIndex(proc *process.Process
 	return owner, owner >= 0, nil
 }
 
+// DetectDup reserves a group before probing. At capacity, a repeat (including
+// a vacated group) must not need memory for a new key.
+func (key *odkuKeyIndex) insertIfNew(vecs []*vector.Vector, row int, full bool) (bool, error) {
+	if full {
+		groups, _, err := key.iterator.Find(row, 1, vecs)
+		if err != nil || groups[0] != 0 {
+			return false, err
+		}
+	}
+	return key.iterator.DetectDup(vecs, row)
+}
+
 // claimODKUKey publishes a non-NULL key, reusing a previously vacated group
 // when possible. A failed claim makes the enclosing attempt terminal.
 func (preInsertUnique *PreInsertUnique) claimODKUKey(proc *process.Process, slot, row int, owner int64) error {
@@ -206,7 +218,8 @@ func (preInsertUnique *PreInsertUnique) claimODKUKeyIndex(proc *process.Process,
 	if err != nil {
 		return err
 	}
-	isNew, err := key.iterator.DetectDup(key.hashKey[:], hashRow)
+	full := key.dead != 0 && uint64(key.rows.Length()) >= key.index.GroupCapacity()
+	isNew, err := key.insertIfNew(key.hashKey[:], hashRow, full)
 	if err != nil {
 		return err
 	}

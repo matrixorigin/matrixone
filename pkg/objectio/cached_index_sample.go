@@ -41,6 +41,10 @@ func tryCachedObjectBlocks(ctx context.Context, location Location, maxBlocks int
 	if !ok {
 		return cachedObjectBlocks{}, false
 	}
+	return parseObjectDataBlocks(raw, location, maxBlocks)
+}
+
+func parseObjectDataBlocks(raw []byte, location Location, maxBlocks int) (cachedObjectBlocks, bool) {
 	if len(raw) < IOEntryHeaderSize+metaHeaderLen {
 		return cachedObjectBlocks{}, false
 	}

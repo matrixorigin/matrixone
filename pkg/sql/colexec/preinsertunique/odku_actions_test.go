@@ -190,7 +190,8 @@ func TestODKUActionsCopySourceVarcharIntoRetainedImage(t *testing.T) {
 }
 
 func TestODKUActionsOrderPriorityAndReset(t *testing.T) {
-	a, proc, child, account := odkuActionFixture(t, 16<<20)
+	// Two unique keys and an original row should fit without full-size indexes.
+	a, proc, child, account := odkuActionFixture(t, 4096)
 	for attempt := range 2 {
 		first := odkuActionInput(t, proc, [][9]int64{{1, 10, 3, 1}, {99, 10, 5, 2}})
 		second := odkuActionInput(t, proc, [][9]int64{{3, 30, 11, 3, 3, 3, 3, 30, 7}, {1, 30, 2, 4, 0, 3, 3, 30, 7}})
@@ -256,15 +257,21 @@ func TestODKURepeatedKeyAtCapacityNeedsNoHashGrowth(t *testing.T) {
 	require.NoError(t, err)
 	limit := int64(empty.GroupCapacity())
 	empty.Free()
-	seed := odkuActionInput(t, proc, [][9]int64{{1, 10, 1, 1}})
 	var source [][9]int64
-	for id := int64(2); id <= limit; id++ {
+	for id := int64(1); id <= limit; id++ {
 		source = append(source, [9]int64{id, 10, 1, id})
 	}
 	source = append(source, [9]int64{1, 10, 2, limit + 1})
-	child.WithBatchs([]*batch.Batch{seed, odkuActionInput(t, proc, source)}).WithBatchCallback(func(i int) {
-		if i == 1 {
+	// Grow from a single-row batch, then deny resizing before the last
+	// new key and the repeat are admitted in the same run.
+	child.WithBatchs([]*batch.Batch{
+		odkuActionInput(t, proc, source[:1]),
+		odkuActionInput(t, proc, source[1:limit-1]),
+		odkuActionInput(t, proc, source[limit-1:]),
+	}).WithBatchCallback(func(i int) {
+		if i == 2 {
 			index := arg.ctr.acceptedKeys[0].index.(*hashmap.IntHashMap)
+			require.Equal(t, index.GroupCapacity(), index.GroupCount()+1)
 			index.SetResizeAdmission(func(hashtable.ResizePlan) (hashtable.ResizeReservation, error) {
 				return nil, mpool.ErrAllocationAccountCapacity
 			})
@@ -451,7 +458,16 @@ func TestODKUActionsFailureAndCleanup(t *testing.T) {
 			if name == "short old vector" {
 				b.Vecs[8].CleanOnlyData()
 			}
-			child.WithBatchs([]*batch.Batch{b})
+			batches := []*batch.Batch{b}
+			if name == "budget-4096" {
+				// Admit the first batch, then exhaust the account during growth.
+				var more [][9]int64
+				for id := int64(2); id <= 256; id++ {
+					more = append(more, [9]int64{id, id + 10, 3, id})
+				}
+				batches = append(batches, odkuActionInput(t, proc, more))
+			}
+			child.WithBatchs(batches)
 			err := a.Prepare(proc)
 			prepared := err == nil
 			if name == "canceled" {

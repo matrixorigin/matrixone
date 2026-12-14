@@ -1676,7 +1676,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						// Earlier duplicate domains must be diagnosed before this
 						// default, using the executing session's mode and diagnostics.
 						for _, previous := range allColDefs[:genColIdx] {
-							scanErr := WalkEnumDuplicates(previous.Typ, ctx.GetProcess().GetQueryContextError, func(string) (bool, error) {
+							scanErr := WalkEnumSetDuplicates(previous.Typ, ctx.GetProcess().GetQueryContextError, func(string) (bool, error) {
 								deferDefault = true
 								return true, nil
 							})

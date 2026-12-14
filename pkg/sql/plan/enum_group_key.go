@@ -46,7 +46,7 @@ func EnumEqualityKey(ctx context.Context, expr *Expr) (*Expr, bool, error) {
 		keyDomain.EnumCollation = types.EnumCollationUTF8Bin
 	}
 	duplicate := false
-	err := WalkEnumDuplicates(keyDomain, ctx.Err, func(string) (bool, error) { duplicate = true; return true, nil })
+	err := WalkEnumSetDuplicates(keyDomain, ctx.Err, func(string) (bool, error) { duplicate = true; return true, nil })
 	if err != nil || !duplicate {
 		return raw, true, err
 	}

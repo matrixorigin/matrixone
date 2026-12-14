@@ -163,12 +163,25 @@ func TestInsertIgnoreAdjustsMySQLSpecialTypeValues(t *testing.T) {
 		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{99, 4, 1}, []bool{false, false, true}),
 	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3, 4, 0}, []bool{false, false, true}), CastSetIndexValueToIndex)
 
+	run("set duplicate labels resolve to the first member", []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,a", "a,a", "a,á"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a,bad", "Á"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(types.EnumCollationUTF8Bin), int64(types.EnumCollationUTF8Bin), int64(types.EnumCollationGeneralCI)}, nil),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 1, 1}, nil), CastSetValueToIndex)
+
+	run("set duplicate members retain numeric bit positions", []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,a", "a,a", "a,a"}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 2, 7}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(types.EnumCollationUTF8Bin), int64(types.EnumCollationUTF8Bin), int64(types.EnumCollationUTF8Bin)}, nil),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 2, 3}, nil), CastSetIndexValueToIndex)
+
 	for _, tc := range []struct {
 		name, definition string
 		identity         int64
 	}{
 		{"invalid collation", "a,b", 255},
-		{"invalid domain", "a,a", int64(types.EnumCollationUTF8Bin)},
+		{"invalid domain", "a,a", int64(types.EnumCollationLegacy)},
+		{"oversized domain", strings.Repeat("a,", types.MaxSetMembers) + "a", int64(types.EnumCollationUTF8Bin)},
 	} {
 		run("set ignore preserves "+tc.name+" errors", []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.definition}, nil),

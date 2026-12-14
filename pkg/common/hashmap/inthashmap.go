@@ -40,8 +40,18 @@ func NewIntHashMapWithAllocation(
 	memPool *mpool.MPool,
 	allocation *hashtable.AllocationAccountSelection,
 ) (*IntHashMap, error) {
+	return NewIntHashMapWithCapacity(hasNull, memPool, allocation, 0)
+}
+
+// NewIntHashMapWithCapacity bounds the initial allocation by the input row estimate.
+func NewIntHashMapWithCapacity(
+	hasNull bool,
+	memPool *mpool.MPool,
+	allocation *hashtable.AllocationAccountSelection,
+	rows int,
+) (*IntHashMap, error) {
 	mp := &hashtable.Int64HashMap{}
-	if err := mp.InitWithAllocation(memPool, allocation); err != nil {
+	if err := mp.InitWithCapacity(memPool, allocation, rows); err != nil {
 		return nil, err
 	}
 	return &IntHashMap{

@@ -112,8 +112,8 @@ func (dp *DataProcessor) SetTransactionRange(fromTs, toTs types.TS) {
 	dp.toTs = toTs
 }
 
-// ProcessChange processes a single ChangeData
-// Returns error if processing fails
+// ProcessChange processes a change batch. If the batch is rejected before
+// ownership transfer, release it so the stream can collect the range again.
 func (dp *DataProcessor) ProcessChange(ctx context.Context, data *ChangeData) error {
 	// Check sinker error from last round
 	if err := dp.sinker.Error(); err != nil {
@@ -125,6 +125,7 @@ func (dp *DataProcessor) ProcessChange(ctx context.Context, data *ChangeData) er
 			zap.String("table", dp.tableName),
 			zap.Error(err),
 		)
+		data.Clean(dp.mp)
 		return err
 	}
 
@@ -181,7 +182,7 @@ func (dp *DataProcessor) processSnapshot(ctx context.Context, data *ChangeData) 
 
 	// Begin transaction if needed (unless initSnapshotSplitTxn is set)
 	tracker := dp.txnManager.GetTracker()
-	if tracker == nil || !tracker.hasBegin {
+	if tracker == nil || !tracker.hasBegin || tracker.IsCompleted() {
 		if !dp.initSnapshotSplitTxn {
 			if err := dp.txnManager.BeginTransaction(ctx, dp.fromTs, dp.toTs); err != nil {
 				logutil.Error(
@@ -191,6 +192,7 @@ func (dp *DataProcessor) processSnapshot(ctx context.Context, data *ChangeData) 
 					zap.String("table", dp.tableName),
 					zap.Error(err),
 				)
+				data.Clean(dp.mp)
 				return err
 			}
 		}

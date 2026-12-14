@@ -175,6 +175,7 @@ func newTxnMeta(snapshotTS int64) txn.TxnMeta {
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -197,9 +198,66 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/version"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
+	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
+
+func TestCloseGCPoolDrainsAdmittedWork(t *testing.T) {
+	pool, err := ants.NewPool(1)
+	require.NoError(t, err)
+	defer pool.Release()
+	e := &Engine{gcPool: pool}
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	finished := make(chan struct{})
+	require.NoError(t, pool.Submit(func() {
+		<-release
+		close(finished)
+	}))
+	done := make(chan error, 1)
+	go func() { done <- e.CloseGCPool() }()
+	require.Eventually(t, pool.IsClosed, time.Second, time.Millisecond)
+	require.ErrorIs(t, pool.Submit(func() {}), ants.ErrPoolClosed)
+	select {
+	case <-done:
+		t.Fatal("GC pool closed before the pending deletion finished")
+	default:
+	}
+	unblock()
+	require.NoError(t, <-done)
+	select {
+	case <-finished:
+	default:
+		t.Fatal("pending deletion was lost")
+	}
+	require.NoError(t, e.CloseGCPool())
+}
+
+func TestCloseGCPoolWithoutActivePool(t *testing.T) {
+	require.NoError(t, (&Engine{}).CloseGCPool())
+	pool, err := ants.NewPool(1)
+	require.NoError(t, err)
+	pool.Release()
+	require.NoError(t, (&Engine{gcPool: pool}).CloseGCPool())
+}
+
+func TestCloseGCPoolTimeout(t *testing.T) {
+	pool, err := ants.NewPool(1)
+	require.NoError(t, err)
+	defer pool.Release()
+	e := &Engine{gcPool: pool}
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	require.NoError(t, pool.Submit(func() { <-release }))
+	require.ErrorIs(t, e.CloseGCPool(), ants.ErrTimeout)
+	require.ErrorIs(t, e.CloseGCPool(), ants.ErrTimeout)
+	require.True(t, pool.IsClosed())
+	unblock()
+	require.Eventually(t, func() bool { return pool.Running() == 0 }, time.Second, time.Millisecond)
+}
 
 type engineNodesClusterClient struct {
 	details logpb.ClusterDetails

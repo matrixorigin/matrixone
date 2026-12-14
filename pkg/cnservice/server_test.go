@@ -124,6 +124,24 @@ type statementObjectCloseEngine struct {
 	closeObjects func() error
 }
 
+type gcDrainEngine struct {
+	engine.Engine
+	closeGC func() error
+}
+
+func (e gcDrainEngine) CloseGCPool() error { return e.closeGC() }
+
+func TestFailedEngineInitClosesGCPool(t *testing.T) {
+	initErr := errors.New("engine startup failed")
+	s := &service{}
+	require.Same(t, initErr, s.cleanupFailedEngineInit(initErr))
+	poolErr := errors.New("pool drain failed")
+	s.storeEngine = gcDrainEngine{closeGC: func() error { return poolErr }}
+	err := s.cleanupFailedEngineInit(initErr)
+	require.ErrorIs(t, err, initErr)
+	require.ErrorIs(t, err, poolErr)
+}
+
 type statsDrainEngine struct {
 	engine.Engine
 	entered chan struct{}
@@ -255,10 +273,11 @@ func TestServiceCloseDrainsAutoIncrementBeforeTxnRPC(t *testing.T) {
 		commitTS := timestamp.Timestamp{PhysicalTime: 1}
 		drainResult := make(chan error, 1)
 		allocationDrained := false
+		gcDrained := false
 		txnClient := mock_frontend.NewMockTxnClient(ctrl)
 		txnClient.EXPECT().Close().DoAndReturn(func() error {
-			if !allocationDrained {
-				return errors.New("transaction client closed before auto-increment drained")
+			if !gcDrained {
+				return errors.New("transaction client closed before GC drained")
 			}
 			return nil
 		})
@@ -277,6 +296,11 @@ func TestServiceCloseDrainsAutoIncrementBeforeTxnRPC(t *testing.T) {
 			_txnClient:      txnClient,
 			timestampWaiter: waiter,
 			incrservice:     autoIncrement,
+			storeEngine: gcDrainEngine{closeGC: func() error {
+				require.True(t, allocationDrained)
+				gcDrained = true
+				return nil
+			}},
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
