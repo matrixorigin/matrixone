@@ -60,8 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$NATIVE_FINGERPRINT" =~ ^[a-f0-9]{64}$ ]]
-          export CGO_CFLAGS="-I$PWD/cgo -I$PWD/thirdparties/install/include -DMO_S3_NATIVE_${NATIVE_FINGERPRINT}=1"
-          export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
+          export CGO_CFLAGS="-I$PWD/thirdparties/install/include -DMO_S3_NATIVE_${NATIVE_FINGERPRINT}=1"
+          export CGO_LDFLAGS="-L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
           go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
       - name: "Live S3: object operations, streaming upload, prefix tree"
         id: live_s3

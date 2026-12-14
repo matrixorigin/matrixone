@@ -301,6 +301,9 @@ type PrepareStmt struct {
 	proc                      *process.Process
 	remapDb                   map[string]string
 	defaultDatabase           string
+	// Immutable policy captured when the retained SQL was originally bound.
+	// EXECUTE's caller may be in a different stored-definition generation.
+	legacyRadixBinding bool
 	// A direct tenant-admin read of a physical index was admitted while this
 	// plan was bound. A caller-owned procedure must rebind before using it.
 	directIndexReadAdmitted bool
@@ -2002,7 +2005,7 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 	// Compare converted values so equivalent SET spellings retain warm plans.
 	planDependencyVariable := name == "sql_mode" || name == "optimizer_hints" || name == "lc_time_names" || name == "time_zone" || name == "explicit_defaults_for_timestamp" || name == "mo_pk_check_by_cn" ||
 		name == "fulltext2_search_df_cutoff" || name == "fulltext2_threads_search" || name == "fulltext_bloom_filter_pushdown" ||
-		name == "ivf_candidate_factor" || name == "vector_auto_exact_blocks" || name == "vector_auto_exact_rows" ||
+		name == "ivf_candidate_factor" || name == "vector_auto_exact_blocks" || name == "vector_membership_ratio" ||
 		name == "join_spill_mem" || name == "agg_spill_mem" || name == "sort_spill_mem"
 	foreignKeyChecks := name == "foreign_key_checks"
 	selectLimit := name == plan2.SQLSelectLimitVariable

@@ -18,8 +18,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -38,12 +40,30 @@ const siriusStringOffsetsCapability uint64 = 32
 // rows+1 little-endian uint32 offsets into Area, and NULL rows are empty.
 const siriusVectorStringOffsets = 3
 
+// siriusDictCapability mirrors SIRIUS_CAP_MO_DICT: the engine accepts
+// dictionary-coded columns.
+const siriusDictCapability uint64 = 64
+
+// siriusVectorDict mirrors SIRIUS_VECTOR_DICT: Data holds one uint8 code per
+// row and Area the dictionary, the values of a fixed-width column or, for a
+// string column, n+1 little-endian uint32 offsets relative to Area followed
+// by the entries' bytes. A NULL row's code is ignored.
+const siriusVectorDict = 4
+
 // publishSiriusBatch sends bat to input. With stringOffsets, flat string
 // columns use the offsets layout instead of 24-byte varlena descriptors.
-// It is safe for concurrent use when input is.
+// It sends every column flat: a DICT vector is flattened in place, charged
+// to its pool. It is safe for concurrent use when input is.
 func publishSiriusBatch(ctx context.Context, input SiriusInput, bat *batch.Batch, columns []SiriusReadColumn, stringOffsets bool) error {
 	if bat == nil || bat.RowCount() == 0 {
 		return nil
+	}
+	for _, v := range bat.Vecs {
+		if v != nil {
+			if err := v.Flatten(); err != nil {
+				return err
+			}
+		}
 	}
 	if err := validateSiriusBatch(ctx, bat, columns); err != nil {
 		return err
@@ -69,6 +89,44 @@ func publishSiriusBatch(ctx context.Context, input SiriusInput, bat *batch.Batch
 	return nil
 }
 
+// siriusRuneText returns bat with every RuneX vector replaced by its text, the
+// CHAR(N) / VARCHAR(N) value the reader publishes (substrait.SiriusType), and
+// a function that frees the text vectors once the batch is published. A CHAR
+// is not padded: its text is the stored value, which comparisons see. With
+// keepDict, a DICT RuneX vector is kept: the coalescer converts its
+// dictionary entries instead of its rows. A batch without a RuneX vector to
+// convert is returned as is.
+func siriusRuneText(bat *batch.Batch, mp *mpool.MPool, keepDict bool) (*batch.Batch, func(), error) {
+	convert := func(v *vector.Vector) bool {
+		return v != nil && v.GetType().Oid.IsRune() && !(keepDict && v.IsDict())
+	}
+	if bat == nil || !slices.ContainsFunc(bat.Vecs, convert) {
+		return bat, func() {}, nil
+	}
+	text := batch.NewWithSize(len(bat.Vecs))
+	text.SetRowCount(bat.RowCount())
+	var owned []*vector.Vector
+	free := func() {
+		for _, v := range owned {
+			v.Free(mp)
+		}
+	}
+	for i, v := range bat.Vecs {
+		if !convert(v) {
+			text.Vecs[i] = v
+			continue
+		}
+		t, err := vector.RuneTextVector(v, false, mp)
+		if err != nil {
+			free()
+			return nil, nil, err
+		}
+		owned = append(owned, t)
+		text.Vecs[i] = t
+	}
+	return text, free, nil
+}
+
 // validateSiriusBatch checks a non-empty reader batch against its binding
 // before any native credit is reserved.
 func validateSiriusBatch(ctx context.Context, bat *batch.Batch, columns []SiriusReadColumn) error {
@@ -76,10 +134,18 @@ func validateSiriusBatch(ctx context.Context, bat *batch.Batch, columns []Sirius
 		return moerr.NewInvalidInput(ctx, "Sirius reader batch does not match its binding")
 	}
 	for i, v := range bat.Vecs {
-		if v == nil || v.Length() != bat.RowCount() || int32(v.GetType().Oid) != columns[i].Type.Id {
+		if v == nil || v.Length() != bat.RowCount() {
 			return moerr.NewInvalidInput(ctx, "Sirius reader column does not match its binding")
 		}
-		width, err := siriusElementSize(v.GetType().Oid)
+		// A DICT RuneX vector publishes its dictionary's text.
+		typ := *v.GetType()
+		if v.IsDict() && typ.Oid.IsRune() {
+			typ = typ.RuneStringType()
+		}
+		if int32(typ.Oid) != columns[i].Type.Id {
+			return moerr.NewInvalidInput(ctx, "Sirius reader column does not match its binding")
+		}
+		width, err := siriusElementSize(typ.Oid)
 		if err != nil {
 			return err
 		}
@@ -87,7 +153,9 @@ func validateSiriusBatch(ctx context.Context, bat *batch.Batch, columns []Sirius
 		if v.IsConst() {
 			physicalRows = 1
 		}
-		if !v.IsConstNull() && uint64(len(v.GetData())) < uint64(physicalRows)*uint64(width) {
+		// A DICT vector's codes and dictionary were checked when it was
+		// decoded; reading its data here would flatten it.
+		if !v.IsConstNull() && !v.IsDict() && uint64(len(v.GetData())) < uint64(physicalRows)*uint64(width) {
 			return moerr.NewInvalidInput(ctx, "truncated Sirius reader column")
 		}
 		if v.GetType().Oid.IsDecimal() && (v.GetType().Width != columns[i].Type.Width || v.GetType().Scale != columns[i].Type.Scale) {

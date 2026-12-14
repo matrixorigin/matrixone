@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -1028,7 +1027,9 @@ func buildDefaultExprWithColumns(
 		}
 		return &value, nil
 	}
-	return buildDefaultExprWithColumnsObserved(bindCtx, col, typ, proc, columns, defaultExprForDDL, nil)
+	return retryTableDumpRadixBinding(bindCtx, func(binding context.Context) (*plan.Default, error) {
+		return buildDefaultExprWithColumnsObserved(binding, col, typ, proc, columns, defaultExprForDDL, nil)
+	})
 }
 
 // Dump verification needs resolved session dependencies before folding removes
@@ -1476,6 +1477,12 @@ func requireExpressionDefaultProtocol(proc *process.Process) error {
 }
 
 func buildOnUpdate(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, proc *process.Process) (*plan.OnUpdate, error) {
+	return retryTableDumpRadixBinding(bindCtx, func(binding context.Context) (*plan.OnUpdate, error) {
+		return bindOnUpdate(binding, col, typ, proc)
+	})
+}
+
+func bindOnUpdate(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, proc *process.Process) (*plan.OnUpdate, error) {
 	var expr tree.Expr = nil
 
 	for _, attr := range col.Attributes {
@@ -1575,6 +1582,12 @@ func validateGeneratedColumnAttributes(bindCtx context.Context, col *tree.Column
 }
 
 func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, proc *process.Process, sources ...*ColDef) (*plan.GeneratedCol, error) {
+	return retryTableDumpRadixBinding(bindCtx, func(binding context.Context) (*plan.GeneratedCol, error) {
+		return bindGeneratedExpr(binding, col, typ, existingCols, proc, sources...)
+	})
+}
+
+func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, proc *process.Process, sources ...*ColDef) (*plan.GeneratedCol, error) {
 	if source := crc32SourceColumn(sources); source != nil && source.GeneratedCol != nil && containsLegacyCRC32(source.GeneratedCol.Expr) {
 		if err := validateGeneratedColumnAttributes(bindCtx, col); err != nil {
 			return nil, err
@@ -2589,7 +2602,7 @@ func (e *defaultExprExpander) expandExpr(expr *plan.Expr) (*plan.Expr, error) {
 		ret := &plan.Expr{Typ: expr.Typ, Expr: &plan.Expr_F{F: &plan.Function{}}}
 		*ret.GetF() = *impl.F
 		ret.GetF().Args = make([]*plan.Expr, len(impl.F.Args))
-		ret.GetF().AggConfig = bytes.Clone(impl.F.AggConfig)
+		ret.GetF().AggConfig = DeepCopyAggregateConfig(impl.F.AggConfig)
 		retFunc := ret.GetF()
 		for i, arg := range impl.F.Args {
 			child, err := e.expandExpr(arg)
@@ -3146,10 +3159,9 @@ func substituteColRefsInExpr(expr *plan.Expr, projList []*plan.Expr, offset int3
 			Typ: expr.Typ,
 			Expr: &plan.Expr_F{
 				F: &plan.Function{
-					Func:          e.F.Func,
-					Args:          newArgs,
-					AggConfig:     bytes.Clone(e.F.AggConfig),
-					AggConfigType: e.F.AggConfigType,
+					Func:      e.F.Func,
+					Args:      newArgs,
+					AggConfig: DeepCopyAggregateConfig(e.F.AggConfig),
 				},
 			},
 		}
@@ -3840,7 +3852,7 @@ func RewriteCountNotNullColToStarcount(node *plan.Node, tableDef *plan.TableDef)
 	}
 	for i := range node.AggList {
 		agg := node.AggList[i].GetF()
-		if agg == nil || agg.Func == nil || agg.Func.ObjName != "count" {
+		if !IsBuiltinFunction(agg, function.COUNT) {
 			continue
 		}
 		if uint64(agg.Func.Obj)&function.Distinct != 0 {

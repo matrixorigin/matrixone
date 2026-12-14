@@ -30,6 +30,11 @@ import (
 )
 
 func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContext) (int32, error) {
+	// The old radix-cast routing keyed on the process's DML profile, whose
+	// scope includes REPLACE. Record the same statement-kind provenance so a
+	// reachable REPLACE expression keeps the prior write conversion instead
+	// of narrowing into scalar range rejection.
+	builder.isBindingDMLWrite = true
 	dmlCtx := NewDMLContext()
 	// REPLACE has its own conflict handling; bypass the generic FK table rejection
 	// in ResolveTables so FK tables can use the modern operator-based path.
@@ -67,13 +72,17 @@ func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContex
 	}
 
 	irregularIndexes := getIrregularIndexes(tableDef)
-
-	lastNodeID, colName2Idx, skipUniqueIdx, _, err := builder.initInsertReplaceStmt(bindCtx, stmt.Rows, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], true, stmt.IsSetFormat)
+	cascade, err := builder.findCyclicReplaceCascade(bindCtx, dmlCtx.objRefs[0], tableDef)
 	if err != nil {
 		return 0, err
 	}
 
-	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes)
+	lastNodeID, colName2Idx, skipUniqueIdx, _, err := builder.initInsertReplaceStmt(bindCtx, stmt.Rows, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], true, stmt.IsSetFormat, cascade != nil)
+	if err != nil {
+		return 0, err
+	}
+
+	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes, cascade)
 }
 
 func (builder *QueryBuilder) appendReplaceConflictLookup(
@@ -481,6 +490,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	colName2Idx map[string]int32,
 	skipUniqueIdx []bool,
 	irregularIndexes []*plan.IndexDef,
+	cascade *replaceCascadeGraph,
 ) (int32, error) {
 	objRef := dmlCtx.objRefs[0]
 	tableDef := dmlCtx.tableDefs[0]
@@ -1347,7 +1357,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		delCtx.sourceStep = actionStep
 		delCtx.rowIdPos = int(tableDef.Name2ColIndex[catalog.Row_ID])
 		delCtx.skipTargetDelete = true
-		err := buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx)
+		if cascade != nil {
+			err = builder.buildCyclicReplaceCascade(bindCtx, delCtx, actionTag, sharedStep, cascade)
+		} else {
+			err = buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx)
+		}
 		putDmlPlanCtx(delCtx)
 		if err != nil {
 			return 0, err

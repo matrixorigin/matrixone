@@ -30,6 +30,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
@@ -48,6 +49,10 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// particular, a non-empty ODKU list still selects UPDATE while its input and
 	// assignment conversions use the IGNORE policy.
 	builder.isInsertIgnore = stmt.IsIgnore()
+	// The statement this builder owns is a write: shared expression binding
+	// must route conversion policy from this statement kind (also true while
+	// PREPARE builds the same write plan), not from the outer process profile.
+	builder.isBindingDMLWrite = true
 	// Keep the planner-owned assignment stream structurally independent from the
 	// AST so later plan rewrites cannot resize the statement's mutable slice.
 	astUpdateExprs := slices.Clone(stmt.GetOnDuplicateUpdate())
@@ -151,7 +156,7 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 
 	irregularIndexes := getIrregularIndexes(tableDef)
 
-	lastNodeID, colName2Idx, skipUniqueIdx, autoIncrementGeneratedColumn, err := builder.initInsertReplaceStmt(bindCtx, rowsForBinding, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], false, false)
+	lastNodeID, colName2Idx, skipUniqueIdx, autoIncrementGeneratedColumn, err := builder.initInsertReplaceStmt(bindCtx, rowsForBinding, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], false, false, false)
 	if err != nil {
 		return 0, err
 	}
@@ -474,6 +479,10 @@ func buildIrregularIndexValueChangeFiltersWithResolver(
 			continue
 		}
 
+		// Unchanged index values can still belong to a different partition.
+		for _, pos := range PartitionRoutingColumns(tableDef) {
+			columnSet[tableDef.Cols[pos].Name] = struct{}{}
+		}
 		columns := make([]string, 0, len(columnSet))
 		for _, column := range tableDef.Cols {
 			if _, ok := columnSet[column.Name]; ok {
@@ -1131,13 +1140,56 @@ func (builder *QueryBuilder) irregularMaintenanceSourceStep(indexdef *plan.Index
 func (builder *QueryBuilder) buildIrregularIndexDeleteMaintenance(bindCtx *BindContext) error {
 	tableDef := builder.irregularMaintTableDef
 
+	if !features.IsPartitioned(tableDef.FeatureFlag) {
+		return builder.buildIrregularIndexDeletes(bindCtx, tableDef.Indexes)
+	}
+	// The old PK identifies the posting but does not identify its partition.
+	// Scan and delete from the same physical relation so each matching row ID
+	// is consumed by its owning table, including after a partition-key move.
+	ctx := builder.GetContext()
+	proc := builder.compCtx.GetProcess()
+	storage := proc.GetPartitionService().GetStorage()
+	meta, found, err := storage.GetMetadata(ctx, tableDef.TblId, proc.GetTxnOperator())
+	if err != nil {
+		return err
+	}
+	if !found || len(meta.Partitions) == 0 {
+		return moerr.NewInternalErrorf(ctx, "missing partition metadata for %s", tableDef.Name)
+	}
+	for _, part := range meta.Partitions {
+		child, err := storage.GetTableDef(ctx, part.PartitionID, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		var indexes []*IndexDef
+		for _, idx := range tableDef.Indexes {
+			if !idx.TableExist {
+				continue
+			}
+			slot := slices.IndexFunc(child.GetIndexes(), func(c *IndexDef) bool {
+				return partitionservice.SameIndexLayout(idx, c)
+			})
+			if slot < 0 {
+				return moerr.NewInternalErrorf(ctx, "partition %s has no matching component for index %s", part.Name, idx.IndexName)
+			}
+			indexes = append(indexes, child.Indexes[slot])
+		}
+		if err := builder.buildIrregularIndexDeletes(bindCtx, indexes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (builder *QueryBuilder) buildIrregularIndexDeletes(bindCtx *BindContext, indexes []*IndexDef) error {
+
 	ivfIndexes := make(map[string]*MultiTableIndex)
 	ivfSourceSteps := make(map[string]int32)
 	// As in the insert path, a multi-column fulltext index is several IndexDefs
 	// over one index table; its stale entries must be dropped once, not once per
 	// indexed column.
 	seenFullTextTbls := make(map[string]bool)
-	for _, indexdef := range tableDef.Indexes {
+	for _, indexdef := range indexes {
 		if !indexdef.TableExist {
 			continue
 		}
@@ -5672,7 +5724,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 	return newCols, &newRowsAST, nil
 }
 
-func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows *tree.Select, astCols tree.IdentifierList, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace bool, colRefAsDefault bool) (int32, map[string]int32, []bool, int32, error) {
+func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows *tree.Select, astCols tree.IdentifierList, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, colRefAsDefault, cyclicReplace bool) (int32, map[string]int32, []bool, int32, error) {
 	var (
 		lastNodeID int32
 		err        error
@@ -5815,7 +5867,7 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 	}
 
 	_, typedValues := rowsForInsert.Select.(*tree.ValuesClause)
-	return builder.appendInsertReplaceSourceCasts(bindCtx, lastNodeID, insertColumns, objRef, tableDef, isReplace, typedValues)
+	return builder.appendInsertReplaceSourceCasts(bindCtx, lastNodeID, insertColumns, objRef, tableDef, isReplace, typedValues, cyclicReplace)
 }
 
 // insertDecimalRadixAssignment uses the visible SELECT field rather than
@@ -5884,7 +5936,7 @@ func (builder *QueryBuilder) castInsertSourceColumn(projExpr, sourceExpr *plan.E
 // pre-insert nodes (defaults, auto-increment, composite keys, ...) plus the
 // per-table dedup/write nodes. It is shared by single-table INSERT/REPLACE and
 // by every target of a multi-table INSERT.
-func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext, lastNodeID int32, insertColumns []string, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, typedValues bool) (int32, map[string]int32, []bool, int32, error) {
+func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext, lastNodeID int32, insertColumns []string, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, typedValues, cyclicReplace bool) (int32, map[string]int32, []bool, int32, error) {
 	var err error
 	lastNode := builder.qry.Nodes[lastNodeID]
 	if len(insertColumns) != len(lastNode.ProjectList) {
@@ -5921,6 +5973,13 @@ func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext
 			return 0, nil, nil, -1, err
 		}
 		insertColToExpr[column] = projExpr
+	}
+
+	if cyclicReplace {
+		lastNodeID, err = builder.guardCyclicReplaceSource(bindCtx, lastNodeID)
+		if err != nil {
+			return 0, nil, nil, -1, err
+		}
 	}
 
 	if isReplace {

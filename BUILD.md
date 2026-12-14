@@ -78,9 +78,6 @@ make clean
 # Build with debug symbols and race detector
 make debug
 
-# Build static binary with musl
-make musl
-
 # Build mo-tool utility
 make mo-tool
 ```
@@ -228,7 +225,6 @@ make ut SKIP_TEST="pkg/frontend"
 | `make build-typecheck` | Build with typecheck enabled |
 | `make build TYPECHECK=1` | Build with typecheck enabled (alternative) |
 | `make debug` | Build with race detector and debug symbols |
-| `make musl` | Build static binary with musl |
 | `make mo-tool` | Build mo-tool utility |
 | `make clean` | Clean build artifacts |
 | `make config` | Verify and download the module graph without modifying go.mod/go.sum |
@@ -811,7 +807,6 @@ MatrixOne supports cross-compilation for different platforms. See the Makefile f
 For production builds, consider:
 - Using release builds (default)
 - Disabling debug symbols
-- Using static linking with musl (`make musl`)
 
 ---
 

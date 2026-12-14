@@ -227,7 +227,7 @@ func inferViewColumns(
 	forAuthoring bool,
 ) (*viewColumnInference, error) {
 	stored, hasStoredDefinition := ctx.(*viewRegenerationContext)
-	if hasStoredDefinition || !forAuthoring {
+	{
 		previous := ctx.GetContext()
 		if hasStoredDefinition {
 			// The scoped getter above advertises the authored-generation ambient;
@@ -235,7 +235,7 @@ func inferViewColumns(
 			// owner's exact context object instead.
 			previous = stored.CompilerContext.GetContext()
 		}
-		binding := previous
+		binding := function.WithPersistedRadixBinding(previous, hasStoredDefinition && !stored.radixMagnitude)
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
 			// The definition's own generation preserves its binding ambient:
@@ -428,6 +428,10 @@ func genViewTableDef(
 	checkOption string,
 	forAuthoring bool,
 ) (*plan.TableDef, error) {
+	radixMagnitude := true
+	if stored, ok := ctx.(*viewRegenerationContext); ok {
+		radixMagnitude = stored.radixMagnitude
+	}
 	inferred, err := inferViewColumns(ctx, stmt, colNames, viewDatabase, viewName, forAuthoring)
 	if err != nil {
 		return nil, err
@@ -487,6 +491,7 @@ func genViewTableDef(
 		LowerCaseTableNames:     &lowerCaseTableNames,
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
+		RadixMagnitude:          radixMagnitude,
 		RequiredProtocolVersion: persistedRequiredProtocol,
 		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
 		// stamps the current CTE lexical generation; only definitions written
@@ -2841,6 +2846,7 @@ func bindLegacyChecks(
 	tableDef *plan.TableDef,
 	sqlMode string,
 ) ([]*plan.CheckDef, bool, error) {
+	binding := function.WithPersistedRadixBinding(ctx.GetContext(), true)
 	stmt, err := parsers.ParseOneWithSQLMode(
 		ctx.GetContext(),
 		dialect.MYSQL,
@@ -2878,7 +2884,7 @@ func bindLegacyChecks(
 					"NOT ENFORCED CHECK constraints",
 				)
 			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
+			if err := bindCheckDef(ctx, binding, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -2910,7 +2916,7 @@ func bindLegacyChecks(
 						"NOT ENFORCED CHECK constraints",
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
+				if err := bindCheckDef(ctx, binding, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
 					return nil, true, err
 				}
 			}
@@ -5195,45 +5201,60 @@ func appendCheckDef(
 	columnPos int,
 	generatedOrdinal uint32,
 ) error {
-	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
+	_, err := retryTableDumpRadixBinding(ctx.GetContext(), func(binding context.Context) (struct{}, error) {
+		return struct{}{}, bindCheckDef(ctx, binding, tableDef, name, astExpr, columnPos, generatedOrdinal)
+	})
+	return err
+}
+
+func bindCheckDef(
+	ctx CompilerContext,
+	binding context.Context,
+	tableDef *TableDef,
+	name string,
+	astExpr tree.Expr,
+	columnPos int,
+	generatedOrdinal uint32,
+) error {
+	if err := requireCheckConstraintProtocol(binding, ctx.GetProcess()); err != nil {
 		return err
 	}
 	checkName := name
 	if checkName == "" {
 		checkName = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
-	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil {
+	if replay := ddlReplayForTable(binding, tableDef.Name); replay != nil {
 		if preserved := replay.checks[strings.ToLower(checkName)]; preserved != nil {
 			if containsLegacyCRC32(preserved.Check) {
-				if err := RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), preserved.Check); err != nil {
+				if err := RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), preserved.Check); err != nil {
 					return err
 				}
 			}
 			for _, check := range tableDef.Checks {
 				if strings.EqualFold(check.Name, checkName) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate check constraint name '%s'", checkName)
+					return moerr.NewInvalidInputf(binding, "duplicate check constraint name '%s'", checkName)
 				}
 			}
 			copy := proto.Clone(preserved).(*plan.CheckDef)
 			// a copied check stays bound to the source's column types
 			var err error
-			if copy.Check, err = adaptReplayedExpr(ctx.GetContext(), copy.Check, replay.typeChanges(tableDef.Cols), nil); err != nil {
+			if copy.Check, err = adaptReplayedExpr(binding, copy.Check, replay.typeChanges(tableDef.Cols), nil); err != nil {
 				return err
 			}
-			if err := validateCheckExpr(WithLegacyTableExpressionReplay(ctx.GetContext()), tableDef, copy.Check, columnPos); err != nil {
+			if err := validateCheckExpr(WithLegacyTableExpressionReplay(binding), tableDef, copy.Check, columnPos); err != nil {
 				return err
 			}
 			tableDef.Checks = append(tableDef.Checks, copy)
 			return nil
 		}
 	}
-	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil && replay.target != nil {
+	if replay := ddlReplayForTable(binding, tableDef.Name); replay != nil && replay.target != nil {
 		for _, check := range replay.target.Checks {
 			if strings.EqualFold(check.Name, checkName) {
 				generatedOrdinal = check.GeneratedNameOrdinal
 				// Raw catalog coordinates belong to the old schema. Only replay
 				// can preserve them after a reorder and verify input compatibility.
-				if err := retainedCheckReplayError(ctx.GetContext(), check); err != nil {
+				if err := retainedCheckReplayError(binding, check); err != nil {
 					return err
 				}
 			}
@@ -5251,7 +5272,7 @@ func appendCheckDef(
 
 	originSQL := formatCheckConstraintExpr(astExpr)
 	canonicalStmt, err := parsers.ParseOne(
-		ctx.GetContext(),
+		binding,
 		dialect.MYSQL,
 		"select "+originSQL,
 		1,
@@ -5262,16 +5283,20 @@ func appendCheckDef(
 	defer canonicalStmt.Free()
 	canonicalSelect, ok := canonicalStmt.(*tree.Select)
 	if !ok {
-		return moerr.NewInternalError(ctx.GetContext(), "invalid canonical check constraint")
+		return moerr.NewInternalError(binding, "invalid canonical check constraint")
 	}
 	canonicalClause, ok := canonicalSelect.Select.(*tree.SelectClause)
 	if !ok || len(canonicalClause.Exprs) != 1 {
-		return moerr.NewInternalError(ctx.GetContext(), "invalid canonical check constraint expression")
+		return moerr.NewInternalError(binding, "invalid canonical check constraint expression")
 	}
 
-	binder := NewGeneratedColBinder(ddlExpressionContext(ctx, ctx.GetContext()), colNames, colTypes)
+	bindCtx := ddlExpressionContext(ctx, binding)
+	if legacy, explicit := function.PersistedRadixBinding(binding); explicit {
+		bindCtx = function.WithPersistedRadixBinding(bindCtx, legacy)
+	}
+	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
-	if !tableDumpEnumSetOrdinalBinding(ctx.GetContext()) {
+	if !tableDumpEnumSetOrdinalBinding(binding) {
 		binder.enableDisplayMySQLSpecialTypes()
 	}
 	checkExpr, err := binder.bindPersistedExpr(canonicalClause.Exprs[0].Expr, 0, true)
@@ -5284,7 +5309,7 @@ func appendCheckDef(
 	// every no-opt-in binder pass through unchanged.
 	if binder.displayMySQLSpecialTypes {
 		var walkErr error
-		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(ctx.GetContext(), checkExpr)
+		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(binding, checkExpr)
 		if walkErr != nil {
 			return walkErr
 		}
@@ -5297,18 +5322,18 @@ func appendCheckDef(
 	if raw, unwrapped := bareColumnDisplayRootToStorageRef(canonicalClause.Exprs[0].Expr, checkExpr, colNames, colTypes); unwrapped {
 		checkExpr = raw
 	}
-	if err = preservePersistedFormatCompatibility(ctx.GetContext(), checkExpr); err != nil {
+	if err = preservePersistedFormatCompatibility(binding, checkExpr); err != nil {
 		return err
 	}
-	if err = RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), checkExpr); err != nil {
+	if err = RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), checkExpr); err != nil {
 		return err
 	}
-	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
+	if err = validateCheckExpr(binding, tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
 	if checkExpr.Typ.Id != int32(types.T_bool) {
 		checkExpr, err = makePlan2CastExpr(
-			ctx.GetContext(),
+			binding,
 			checkExpr,
 			plan.Type{Id: int32(types.T_bool)},
 		)
@@ -5319,12 +5344,12 @@ func appendCheckDef(
 	if name == "" {
 		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
-	if err := validateIdentifier(ctx.GetContext(), name); err != nil {
+	if err := validateIdentifier(binding, name); err != nil {
 		return err
 	}
 	for _, check := range tableDef.Checks {
 		if check.Name == name {
-			return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate check constraint name '%s'", name)
+			return moerr.NewInvalidInputf(binding, "duplicate check constraint name '%s'", name)
 		}
 	}
 	tableDef.Checks = append(tableDef.Checks, &plan.CheckDef{
@@ -8941,10 +8966,19 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	for _, colDef := range tableDef.Cols {
 		name2ColDef[colDef.Name] = colDef
 	}
+	gctx := ctx.GetContext()
+	// SET NULL writes the child key directly. Check before resolving the
+	// parent, including when foreign_key_checks=0 defers binding.
+	// Physical reconstruction can carry an already existing layout.
+	validateGenerated := fkHasSetNullAction(fkData.Def) &&
+		ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
 	// get the column (id,name,type) from tableDef for the foreign key
 	for i, keyPart := range def.KeyParts {
 		colName := keyPart.ColName.ColName()
 		if colDef, has := name2ColDef[colName]; has {
+			if validateGenerated && colDef.GeneratedCol != nil {
+				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(gctx, "SET NULL")
+			}
 			// column id from tableDef
 			fkData.Def.Cols[i] = colDef.ColId
 			// column name from tableDef
@@ -9174,6 +9208,11 @@ func checkFkColsAreValid(ctx CompilerContext, fkData *FkData, parentTableDef *Ta
 	return checkForeignKeyColumns(ctx.GetContext(), fkData, parentTableDef)
 }
 
+func fkHasSetNullAction(fk *plan.ForeignKeyDef) bool {
+	return fk != nil &&
+		(fk.OnDelete == plan.ForeignKeyDef_SET_NULL || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL)
+}
+
 // checkFkSetNullColumnsRequireNullable enforces MySQL error 1830
 // (ER_FK_COLUMN_NOT_NULL): a foreign key declared with an ON DELETE or
 // ON UPDATE SET NULL action must not name a NOT NULL child column, because the
@@ -9187,9 +9226,7 @@ func checkFkColsAreValid(ctx CompilerContext, fkData *FkData, parentTableDef *Ta
 // NULL is applied only after the whole CREATE TABLE column pass, so a
 // validation running mid-loop would miss it.
 func checkFkSetNullColumnsRequireNullable(gctx context.Context, tableCols []*plan.ColDef, fkDef *plan.ForeignKeyDef, fkColNames []string) error {
-	if fkDef == nil ||
-		(fkDef.OnDelete != plan.ForeignKeyDef_SET_NULL &&
-			fkDef.OnUpdate != plan.ForeignKeyDef_SET_NULL) {
+	if !fkHasSetNullAction(fkDef) {
 		return nil
 	}
 	name2Col := make(map[string]*plan.ColDef, len(tableCols))
@@ -9228,16 +9265,11 @@ func fkColumnNotNullable(col *plan.ColDef) bool {
 	return notNull
 }
 
-// checkAlterSurvivingFkSetNull rejects an ALTER that makes a child column of
-// a SURVIVING SET NULL foreign key NOT NULL — MODIFY/CHANGE ... NOT NULL or
-// ADD PRIMARY KEY would leave the constraint impossible to execute (MySQL
-// error 1830, #30282 review). Only columns whose NOT NULL status is newly
-// introduced by this ALTER are tightened; columns that were already NOT NULL
-// keep their previously validated constraint, constraints dropped by the
-// same statement are ignored, and the historical-restore replay keeps the
-// legacy layout buildable.
+// checkAlterSurvivingFkSetNull rejects an ALTER that makes a surviving SET NULL
+// foreign key's child column newly generated (#33668) or NOT NULL (#30282).
+// Existing layouts and constraints dropped by the same statement are exempt.
 //
-// The pre-ALTER nullability is compared by ColId identity, never by column
+// Pre-ALTER attributes are compared by ColId identity, never by column
 // name: CHANGE/RENAME preserve a column's ColId, while a name can be reused
 // by a different physical column inside one ALTER (DROP COLUMN old, CHANGE
 // col old ... NOT NULL) — a name-keyed comparison would inherit the dropped
@@ -9251,14 +9283,12 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 	if len(newDef.Fkeys) == 0 {
 		return nil
 	}
-	oldNotNull := make(map[uint64]bool, len(oldDef.Cols))
+	oldCols := make(map[uint64]*plan.ColDef, len(oldDef.Cols))
 	for _, col := range oldDef.Cols {
 		if col == nil {
 			continue
 		}
-		if fkColumnNotNullable(col) {
-			oldNotNull[col.ColId] = true
-		}
+		oldCols[col.ColId] = col
 	}
 	id2col := make(map[uint64]*plan.ColDef, len(newDef.Cols))
 	for _, col := range newDef.Cols {
@@ -9268,9 +9298,7 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 		id2col[col.ColId] = col
 	}
 	for _, fk := range newDef.Fkeys {
-		if fk == nil ||
-			(fk.OnDelete != plan.ForeignKeyDef_SET_NULL &&
-				fk.OnUpdate != plan.ForeignKeyDef_SET_NULL) {
+		if !fkHasSetNullAction(fk) {
 			continue
 		}
 		if droppedFks[strings.ToLower(fk.Name)] {
@@ -9281,10 +9309,11 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 			if !ok || col == nil {
 				continue
 			}
-			// no entry in oldNotNull for this ColId means either the column
-			// was nullable before or it did not exist at all — both leave the
-			// NOT NULL status attributable to this ALTER.
-			if !fkColumnNotNullable(col) || oldNotNull[col.ColId] {
+			oldCol := oldCols[id]
+			if col.GeneratedCol != nil && oldCol.GetGeneratedCol() == nil {
+				return moerr.NewErrWrongFkOptionForGeneratedColumn(cctx.GetContext(), "SET NULL")
+			}
+			if !fkColumnNotNullable(col) || (oldCol != nil && fkColumnNotNullable(oldCol)) {
 				continue
 			}
 			name := col.Name
@@ -9409,8 +9438,14 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for _, def := range childTableDef.Cols {
 		name2ColDef[def.Name] = def
 	}
+	// An unbound child may have changed since its catalog declaration.
+	// Only trusted reconstruction of an existing FK layout is exempt.
+	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
 		if colDef, has := name2ColDef[fkDef.Col]; has {
+			if validateGenerated && colDef.GeneratedCol != nil {
+				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
+			}
 			// column id from tableDef
 			fkData.Def.Cols[i] = colDef.ColId
 			// column name from tableDef

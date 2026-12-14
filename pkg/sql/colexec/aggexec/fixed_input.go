@@ -23,15 +23,3 @@ import (
 func fixedAggregateInput[T any](v *vector.Vector) ([]T, []int64, bool) {
 	return vector.MustFixedColNoTypeCheck[T](v), nil, v.IsConst()
 }
-
-// Preflight callers use logical metadata indices and translate only payload.
-func fixedAggregateValueAt[T any](values []T, selection []int64, indirect bool, row int) T {
-	if indirect {
-		if selection == nil {
-			row = 0
-		} else {
-			row = int(selection[row])
-		}
-	}
-	return values[row]
-}

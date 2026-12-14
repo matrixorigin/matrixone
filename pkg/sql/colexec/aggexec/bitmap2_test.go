@@ -88,7 +88,7 @@ func TestAccountedDirectFillBitmap(t *testing.T) {
 			name = "batch"
 		}
 		t.Run(name, func(t *testing.T) {
-			exec := makeBmpOrExec(mp, AggIdOfBitmapOr, typ)
+			exec := testBitmapExec(t, mp, AggIdOfBitmapOr, typ)
 			defer exec.Free()
 			require.NoError(t, exec.SetAllocationAccount(allocation))
 			require.NoError(t, exec.GroupGrow(3))
@@ -102,14 +102,13 @@ func TestAccountedDirectFillBitmap(t *testing.T) {
 				}
 				return exec.BatchFill(row, groups, vectors)
 			}
+			// Flush would end the executor: read group 1's state.
 			observe := func(want []uint32) {
-				out, err := exec.Flush()
-				require.NoError(t, err)
-				defer out[0].Free(out[0].MPool())
+				mob := exec.state[0].objects[1]
 				if want == nil {
-					require.True(t, out[0].IsNull(1))
+					require.Nil(t, mob)
 				} else {
-					checkBitmap(t, out[0], 1, want)
+					require.Equal(t, want, mob.(*bmp).values)
 				}
 			}
 			for i, old := range [][]uint32{nil, {1, 2}} {
@@ -145,7 +144,7 @@ func TestAccountedDirectFillBitmapReservationIsNotAValue(t *testing.T) {
 	registry, account, allocation := newBitmapTestAllocation(t, 1<<20)
 	t.Cleanup(func() { finishTestAggregateAllocation(t, registry, account) })
 	typ := types.T_varbinary.ToType()
-	exec := makeBmpOrExec(mp, AggIdOfBitmapOr, typ)
+	exec := testBitmapExec(t, mp, AggIdOfBitmapOr, typ)
 	defer exec.Free()
 	require.NoError(t, exec.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(2))
@@ -158,13 +157,13 @@ func TestAccountedDirectFillBitmapReservationIsNotAValue(t *testing.T) {
 	// A later aggregate can reject the unit, leaving only this reservation.
 	var spill bytes.Buffer
 	require.NoError(t, exec.SaveSpillIntermediateRows(0, []int64{0, 1}, &spill))
-	restored := makeBmpOrExec(mp, AggIdOfBitmapOr, typ)
+	restored := testBitmapExec(t, mp, AggIdOfBitmapOr, typ)
 	defer restored.Free()
 	require.NoError(t, restored.SetAllocationAccount(allocation))
 	require.NoError(t, restored.UnmarshalSpillFromReader(&spill, mp))
 	require.NoError(t, restored.PreflightBatchMerge(exec, 1, []uint64{2}))
 	require.NoError(t, restored.BatchMerge(exec, 1, []uint64{2}))
-	for _, agg := range []*bmpOrExec{exec, restored} {
+	for _, agg := range []*groupAggExec{exec, restored} {
 		out, err := agg.Flush()
 		require.NoError(t, err)
 		defer out[0].Free(out[0].MPool())
@@ -196,8 +195,8 @@ func TestAccountedBitmapMergeTightReservation(t *testing.T) {
 			})
 			require.NoError(t, err)
 			typ := types.T_varbinary.ToType()
-			makeExec := func(sets ...[]uint32) *bmpOrExec {
-				exec := makeBmpOrExec(mp, AggIdOfBitmapOr, typ)
+			makeExec := func(sets ...[]uint32) *groupAggExec {
+				exec := testBitmapExec(t, mp, AggIdOfBitmapOr, typ)
 				t.Cleanup(exec.Free)
 				require.NoError(t, exec.SetAllocationAccount(allocation))
 				require.NoError(t, exec.GroupGrow(len(sets)))
@@ -212,7 +211,7 @@ func TestAccountedBitmapMergeTightReservation(t *testing.T) {
 				return exec
 			}
 			dst, src := makeExec([]uint32{1, 2}), makeExec(tc.sources...)
-			target := dst.state[0].mobs[0].(*bmp)
+			target := dst.state[0].objects[0].(*bmp)
 			require.Equal(t, 2, cap(target.values))
 			groups := slices.Repeat([]uint64{1}, len(tc.sources))
 			if len(tc.sources) > 1 {
@@ -240,21 +239,16 @@ func TestAccountedBitmapMergeTightReservation(t *testing.T) {
 	}
 }
 
-type errMarshalerUnmarshaler struct {
+// errObject is an object whose encoding and decoding fail with err.
+type errObject struct {
 	err error
 }
 
-func (e errMarshalerUnmarshaler) MarshalBinary() ([]byte, error) {
-	return nil, e.err
-}
-
-func (e errMarshalerUnmarshaler) UnmarshalBinary([]byte) error {
-	return e.err
-}
-
-func (e errMarshalerUnmarshaler) UnmarshalFromReader(io.Reader) error {
-	return e.err
-}
+func (e errObject) MarshaledSize() int                  { return 1 }
+func (e errObject) MarshalTo(io.Writer) error           { return e.err }
+func (e errObject) UnmarshalFromReader(io.Reader) error { return e.err }
+func (e errObject) Size() int64                         { return 0 }
+func (e errObject) Free()                               {}
 
 func buildTestBitmapVecs(t *testing.T, mp *mpool.MPool) (*vector.Vector, *vector.Vector) {
 	nulls := []bool{false, false, false, false, true, false, false, false, false, true}
@@ -360,10 +354,9 @@ func TestAccountedBitmapPreflightAndCrossAccountMerge(t *testing.T) {
 		mp *mpool.MPool,
 		allocation *AllocationAccount,
 		groups int,
-	) *bmpConstructExec {
+	) *groupAggExec {
 		t.Helper()
-		exec := makeBmpConstructExec(
-			mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(groups))
 		return exec
@@ -380,7 +373,7 @@ func TestAccountedBitmapPreflightAndCrossAccountMerge(t *testing.T) {
 		preflight := AggFuncExec(exec).(BatchCapacityPreflight)
 		require.NoError(t, preflight.PreflightBatchFill(
 			0, groups, []*vector.Vector{input}))
-		mob := exec.state[0].mobs[0].(*bmp)
+		mob := testPreflightObject(exec, 0, 0).(*bmp)
 		capacity := cap(mob.values)
 		peak := account.Snapshot().Peak
 		require.GreaterOrEqual(t, capacity, 4)
@@ -399,8 +392,7 @@ func TestAccountedBitmapPreflightAndCrossAccountMerge(t *testing.T) {
 	t.Run("bitmap-or-publication-is-allocation-free", func(t *testing.T) {
 		mp := mpool.MustNewZero()
 		registry, account, allocation := newBitmapTestAllocation(t, 128<<20)
-		exec := makeBmpOrExec(
-			mp, AggIdOfBitmapOr, types.T_varbinary.ToType())
+		exec := testBitmapExec(t, mp, AggIdOfBitmapOr, types.T_varbinary.ToType())
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(1))
 		first := roaring.BitmapOf(1, 2, 65537)
@@ -419,18 +411,18 @@ func TestAccountedBitmapPreflightAndCrossAccountMerge(t *testing.T) {
 		used := account.Snapshot().Used
 		var publicationErr error
 		allocations := testing.AllocsPerRun(100, func() {
-			mob := exec.state[0].mobs[0].(*bmp)
+			mob := testPreflightObject(exec, 0, 0).(*bmp)
 			mob.values = mob.values[:0]
-			publicationErr = mergeAccountedBitmapWire(firstBytes, mob)
+			publicationErr = testMergeBitmapWire(firstBytes, mob)
 			if publicationErr == nil {
-				publicationErr = mergeAccountedBitmapWire(secondBytes, mob)
+				publicationErr = testMergeBitmapWire(secondBytes, mob)
 			}
 		})
 		require.NoError(t, publicationErr)
 		require.Zero(t, allocations,
 			"accounted bitmap publication must not allocate on the Go heap")
 		require.Equal(t, used, account.Snapshot().Used)
-		require.Equal(t, 5002, len(exec.state[0].mobs[0].(*bmp).values))
+		require.Equal(t, 5002, len(testPreflightObject(exec, 0, 0).(*bmp).values))
 
 		input.Free(mp)
 		exec.Free()
@@ -442,8 +434,7 @@ func TestAccountedBitmapPreflightAndCrossAccountMerge(t *testing.T) {
 	t.Run("bitmap-or-preflight-validates-full-wire", func(t *testing.T) {
 		mp := mpool.MustNewZero()
 		registry, account, allocation := newBitmapTestAllocation(t, 128<<20)
-		exec := makeBmpOrExec(
-			mp, AggIdOfBitmapOr, types.T_varbinary.ToType())
+		exec := testBitmapExec(t, mp, AggIdOfBitmapOr, types.T_varbinary.ToType())
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(1))
 		valid, err := roaring.BitmapOf(1, 2, 3).ToBytes()
@@ -459,7 +450,7 @@ func TestAccountedBitmapPreflightAndCrossAccountMerge(t *testing.T) {
 			err = exec.PreflightBatchFill(
 				0, []uint64{1}, []*vector.Vector{input})
 			require.Error(t, err)
-			require.Nil(t, exec.state[0].mobs[0])
+			require.Nil(t, exec.state[0].objects[0])
 			require.Equal(t, used, account.Snapshot().Used)
 			input.Free(mp)
 		}
@@ -481,8 +472,8 @@ func TestAccountedBitmapPreflightAndCrossAccountMerge(t *testing.T) {
 			err := AggFuncExec(exec).(BatchCapacityPreflight).PreflightBatchFill(
 				0, groups, []*vector.Vector{input})
 			published := 0
-			if exec.state[0].mobs[0] != nil {
-				published = len(exec.state[0].mobs[0].(*bmp).values)
+			if exec.state[0].objects[0] != nil {
+				published = len(exec.state[0].objects[0].(*bmp).values)
 			}
 			peak := account.Snapshot().Peak
 			input.Free(mp)
@@ -517,7 +508,7 @@ func TestAccountedBitmapPreflightAndCrossAccountMerge(t *testing.T) {
 		require.NoError(t, target.PreflightBatchMerge(source, 0, []uint64{1}))
 		peak := account1.Snapshot().Peak
 		require.NoError(t, target.BatchMerge(source, 0, []uint64{1}))
-		require.Equal(t, []uint32{1, 2, 3}, target.state[0].mobs[0].(*bmp).values)
+		require.Equal(t, []uint32{1, 2, 3}, target.state[0].objects[0].(*bmp).values)
 		require.Equal(t, peak, account1.Snapshot().Peak)
 
 		left.Free(mp)
@@ -538,7 +529,7 @@ func TestBitmapConstructExec(t *testing.T) {
 
 	t.Run("BulkFill", func(t *testing.T) {
 		curNB := mp.CurrNB()
-		exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		exec.GetOptResult().modifyChunkSize(1)
 		require.NoError(t, exec.GroupGrow(1))
 		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec1}))
@@ -557,7 +548,7 @@ func TestBitmapConstructExec(t *testing.T) {
 
 	t.Run("BatchFill", func(t *testing.T) {
 		curNB := mp.CurrNB()
-		exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		require.NoError(t, exec.GroupGrow(1))
 		require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, []*vector.Vector{vec1}))
 		require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, []*vector.Vector{vec2}))
@@ -576,17 +567,17 @@ func TestBitmapConstructExec(t *testing.T) {
 	t.Run("MarshalNilState", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
-			save func(*bmpConstructExec, *bytes.Buffer) error
+			save func(*groupAggExec, *bytes.Buffer) error
 		}{
 			{
 				name: "chunk",
-				save: func(exec *bmpConstructExec, buf *bytes.Buffer) error {
+				save: func(exec *groupAggExec, buf *bytes.Buffer) error {
 					return exec.SaveIntermediateResultOfChunk(0, buf)
 				},
 			},
 			{
 				name: "flags",
-				save: func(exec *bmpConstructExec, buf *bytes.Buffer) error {
+				save: func(exec *groupAggExec, buf *bytes.Buffer) error {
 					return exec.SaveIntermediateResult(2, [][]uint8{{1, 1}}, buf)
 				},
 			},
@@ -594,8 +585,8 @@ func TestBitmapConstructExec(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				curNB := mp.CurrNB()
 				vec := testutil.NewUInt64Vector(2, types.T_uint64.ToType(), mp, false, []bool{false, true}, []uint64{42, 99})
-				exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
-				restored := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+				exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+				restored := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 
 				require.NoError(t, exec.GroupGrow(2))
 				require.NoError(t, exec.BatchFill(0, []uint64{1, 2}, []*vector.Vector{vec}))
@@ -623,15 +614,15 @@ func TestBitmapConstructExec(t *testing.T) {
 
 	t.Run("Merge", func(t *testing.T) {
 		curNB := mp.CurrNB()
-		execa1 := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
-		execa2 := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execa1 := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execa2 := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		execa1.GetOptResult().modifyChunkSize(1)
 		execa2.GetOptResult().modifyChunkSize(1)
 		require.NoError(t, execa1.GroupGrow(1))
 		require.NoError(t, execa2.GroupGrow(1))
 
-		execb1 := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
-		execb2 := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execb1 := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execb2 := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		execb1.GetOptResult().modifyChunkSize(1)
 		execb1.GroupGrow(1)
 		execb2.GetOptResult().modifyChunkSize(1)
@@ -656,7 +647,7 @@ func TestBitmapConstructExec(t *testing.T) {
 		err = execb2.UnmarshalFromReader(r2, mp)
 		require.NoError(t, err)
 
-		execb1.Merge(execb2, 0, 0)
+		execb1.BatchMerge(execb2, 0, []uint64{1})
 		results, err := execb1.Flush()
 		require.NoError(t, err)
 		require.Len(t, results, 1)
@@ -674,16 +665,16 @@ func TestBitmapConstructExec(t *testing.T) {
 
 	t.Run("SaveIntermediateWithNilMobs", func(t *testing.T) {
 		curNB := mp.CurrNB()
-		exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		require.NoError(t, exec.GroupGrow(4))
-		// Only fill groups 1 and 3, leaving groups 2 and 4 with nil mobs entries.
+		// Only fill groups 1 and 3, leaving groups 2 and 4 with nil objects entries.
 		require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, []*vector.Vector{vec1}))
 		require.NoError(t, exec.BatchFill(0, []uint64{3, 3, 3, 3, 3, 3, 3, 3, 3, 3}, []*vector.Vector{vec2}))
 
 		buf := bytes.NewBuffer(make([]byte, 0, common.MiB))
 		require.NoError(t, exec.SaveIntermediateResultOfChunk(0, buf))
 
-		execb := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execb := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		r := bytes.NewReader(buf.Bytes())
 		require.NoError(t, execb.UnmarshalFromReader(r, mp))
 
@@ -705,8 +696,8 @@ func TestBitmapConstructExec(t *testing.T) {
 
 	t.Run("BatchMerge", func(t *testing.T) {
 		curNB := mp.CurrNB()
-		execa1 := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
-		execa2 := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execa1 := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execa2 := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		require.NoError(t, execa1.GroupGrow(1))
 		require.NoError(t, execa2.GroupGrow(1))
 		require.NoError(t, execa1.BatchFill(0, []uint64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, []*vector.Vector{vec1}))
@@ -720,8 +711,8 @@ func TestBitmapConstructExec(t *testing.T) {
 		err = execa2.SaveIntermediateResult(1, [][]uint8{{1}}, buf2)
 		require.NoError(t, err)
 
-		execb1 := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
-		execb2 := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execb1 := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		execb2 := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 
 		r1 := bytes.NewReader(buf1.Bytes())
 		r2 := bytes.NewReader(buf2.Bytes())
@@ -752,7 +743,7 @@ func TestBitmapConstructRejectsOutOfRangePosition(t *testing.T) {
 	mp := mpool.MustNewZero()
 	for _, value := range []uint64{0, bitmapMaxPosition} {
 		vec := testutil.NewUInt64Vector(1, types.T_uint64.ToType(), mp, false, nil, []uint64{value})
-		exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		require.NoError(t, exec.GroupGrow(1))
 		require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{vec}))
 		results, err := exec.Flush()
@@ -765,10 +756,10 @@ func TestBitmapConstructRejectsOutOfRangePosition(t *testing.T) {
 
 	for _, value := range []uint64{bitmapMaxPosition + 1, math.MaxUint32, math.MaxUint64} {
 		vec := testutil.NewUInt64Vector(1, types.T_uint64.ToType(), mp, false, nil, []uint64{value})
-		exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+		exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 		require.NoError(t, exec.GroupGrow(1))
 		require.Error(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{vec}))
-		require.Nil(t, exec.state[0].mobs[0])
+		require.Nil(t, exec.state[0].objects[0])
 		vec.Free(mp)
 		exec.Free()
 	}
@@ -779,11 +770,11 @@ func TestBitmapConstructPropagatesMpoolFailure(t *testing.T) {
 	mp := mpool.MustNewZero()
 	vec := testutil.NewUInt64Vector(1, types.T_uint64.ToType(), mp, false, nil, []uint64{1})
 
-	exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+	exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 	require.NoError(t, exec.GroupGrow(1))
 	exec.mp = nil
 	require.ErrorIs(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{vec}), mpool.ErrAllocationAccountInvalid)
-	require.Nil(t, exec.state[0].mobs[0])
+	require.Nil(t, exec.state[0].objects[0])
 	exec.Free()
 	vec.Free(mp)
 	require.Zero(t, mp.CurrNB())
@@ -800,7 +791,7 @@ func TestBitmapConstructSaveIntermediateResultOfChunkMinimal(t *testing.T) {
 		[]uint64{42},
 	)
 
-	exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+	exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{vec}))
 
@@ -811,18 +802,20 @@ func TestBitmapConstructSaveIntermediateResultOfChunkMinimal(t *testing.T) {
 	exec.Free()
 }
 
-func TestAggStateMarshalerUnmarshalerErrorPaths(t *testing.T) {
+func TestAggStateObjectErrorPaths(t *testing.T) {
 	mp := mpool.MustNewZero()
 	expectedErr := errors.New("expected marshaler error")
 	info := aggInfo{
-		makeMarshalerUnmarshaler: makeBmpMarshalerUnmarshaler,
+		makeObject: func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
+			return makeBmp(mp, allocation)
+		},
 	}
 
 	t.Run("write flagged state", func(t *testing.T) {
 		ag := aggState{
 			length:   1,
 			capacity: 1,
-			mobs:     []MarshalerUnmarshaler{errMarshalerUnmarshaler{err: expectedErr}},
+			objects:  []AggObject{errObject{err: expectedErr}},
 		}
 
 		var buf bytes.Buffer
@@ -834,7 +827,7 @@ func TestAggStateMarshalerUnmarshalerErrorPaths(t *testing.T) {
 		ag := aggState{
 			length:   1,
 			capacity: 1,
-			mobs:     []MarshalerUnmarshaler{errMarshalerUnmarshaler{err: expectedErr}},
+			objects:  []AggObject{errObject{err: expectedErr}},
 		}
 
 		var buf bytes.Buffer
@@ -844,7 +837,7 @@ func TestAggStateMarshalerUnmarshalerErrorPaths(t *testing.T) {
 
 	t.Run("make marshaler while reading", func(t *testing.T) {
 		info := aggInfo{
-			makeMarshalerUnmarshaler: func(*mpool.MPool, *AllocationAccount) (MarshalerUnmarshaler, error) {
+			makeObject: func(*mpool.MPool, *AllocationAccount) (AggObject, error) {
 				return nil, expectedErr
 			},
 		}
@@ -861,8 +854,8 @@ func TestAggStateMarshalerUnmarshalerErrorPaths(t *testing.T) {
 
 	t.Run("unmarshal marshaler while reading", func(t *testing.T) {
 		info := aggInfo{
-			makeMarshalerUnmarshaler: func(*mpool.MPool, *AllocationAccount) (MarshalerUnmarshaler, error) {
-				return errMarshalerUnmarshaler{err: expectedErr}, nil
+			makeObject: func(*mpool.MPool, *AllocationAccount) (AggObject, error) {
+				return errObject{err: expectedErr}, nil
 			},
 		}
 
@@ -888,10 +881,10 @@ func TestBitmapExecSizeCountsRetainedState(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 	})
 
-	mobBytes := func(exec *bmpConstructExec) int64 {
+	mobBytes := func(exec *groupAggExec) int64 {
 		var total int64
 		for _, st := range exec.state {
-			for _, mob := range st.mobs[:st.length] {
+			for _, mob := range st.objects[:st.length] {
 				total += mob.(*bmp).Size()
 			}
 		}
@@ -899,12 +892,12 @@ func TestBitmapExecSizeCountsRetainedState(t *testing.T) {
 	}
 
 	for _, accounted := range []bool{false, true} {
-		name := "legacy"
+		name := "unaccounted"
 		if accounted {
 			name = "accounted"
 		}
 		t.Run(name, func(t *testing.T) {
-			exec := makeBmpConstructExec(mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
+			exec := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
 			var account *mpool.AllocationAccount
 			if accounted {
 				registry, acc, allocation := newBitmapTestAllocation(t, 1<<20)
@@ -921,16 +914,10 @@ func TestBitmapExecSizeCountsRetainedState(t *testing.T) {
 			require.Greater(t, exec.Size(), empty)
 			require.GreaterOrEqual(t, exec.Size(), filled)
 			for _, st := range exec.state {
-				for _, mob := range st.mobs[:st.length] {
+				for _, mob := range st.objects[:st.length] {
 					b := mob.(*bmp)
-					if accounted {
-						require.Nil(t, b.legacy)
-						require.Equal(t, int64(cap(b.values))*4, b.Size())
-						require.GreaterOrEqual(t, b.Size(), int64(len(b.values))*4)
-					} else {
-						require.Empty(t, b.values)
-						require.Equal(t, int64(b.legacy.GetSizeInBytes()), b.Size())
-					}
+					require.Equal(t, int64(cap(b.values))*4, b.Size())
+					require.GreaterOrEqual(t, b.Size(), int64(len(b.values))*4)
 					require.Positive(t, b.Size())
 				}
 			}
@@ -942,4 +929,32 @@ func TestBitmapExecSizeCountsRetainedState(t *testing.T) {
 			require.Zero(t, exec.Size())
 		})
 	}
+}
+
+// testBitmapExec builds the registered bitmap aggregate id over param.
+func testBitmapExec(t *testing.T, mp *mpool.MPool, id int64, param types.Type) *groupAggExec {
+	exec, err := MakeAgg(mp, id, false, param)
+	require.NoError(t, err)
+	return exec.(*groupAggExec)
+}
+
+// testMergeBitmapWire adds the values of the encoded bitmap data to target.
+func testMergeBitmapWire(data []byte, target *bmp) error {
+	if target == nil {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	total, err := scanAccountedBitmapWire(data, nil)
+	if err != nil {
+		return err
+	}
+	return appendBitmapWire(data, target, total)
+}
+
+// testPreflightObject is the object of row of chunk: the group's, or the
+// one a preflight made for it.
+func testPreflightObject(exec *groupAggExec, chunk int, row uint16) AggObject {
+	if obj := exec.state[chunk].objects[row]; obj != nil {
+		return obj.(AggObject)
+	}
+	return exec.pendingObjects[objectKey(chunk, row)]
 }

@@ -15,8 +15,10 @@
 package cnservice
 
 import (
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile/siriusbridge"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/substrait"
 )
 
 type embeddedColumnEvidence = siriusbridge.ColumnEvidence
@@ -27,9 +29,16 @@ type embeddedColumnEvidence = siriusbridge.ColumnEvidence
 func embeddedSchemaEvidence(request compile.SiriusPrepareRequest) ([]embeddedColumnEvidence, string) {
 	columns := make([]siriusbridge.Column, len(request.OutputTypes))
 	for i, typ := range request.OutputTypes {
-		columns[i] = siriusbridge.Column{OID: uint32(typ.Id), Width: typ.Width, Scale: typ.Scale, Nullable: !typ.NotNullable, Name: request.Headings[i]}
+		columns[i] = embeddedColumn(typ, request.Headings[i])
 	}
 	// Preparation already validated these immutable descriptor bounds.
 	evidence, digest, _ := siriusbridge.SchemaEvidence(columns)
 	return evidence, digest
+}
+
+// embeddedColumn describes a column of the MatrixOne type t to Sirius, which
+// holds its values as substrait.SiriusType(t).
+func embeddedColumn(t planpb.Type, name string) siriusbridge.Column {
+	t = substrait.SiriusType(t)
+	return siriusbridge.Column{OID: uint32(t.Id), Width: t.Width, Scale: t.Scale, Nullable: !t.NotNullable, Name: name}
 }

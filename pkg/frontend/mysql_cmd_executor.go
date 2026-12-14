@@ -3238,6 +3238,9 @@ func createPrepareStmtInSession(
 		executionSes.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}
 
+	// Capture the PREPARE request's policy before binding. The compiler uses
+	// this same request when installed above, but need not be initialized yet.
+	legacyRadixBinding := planfunction.LegacyPersistedRadixBinding(execCtx.reqCtx)
 	cloneSQL := preparedCloneSQL(saveStmt, executionSes.GetTxnCompileCtx().DefaultDatabase())
 	executionProc := owner.proc
 	if executionSes.IsBackgroundSession() {
@@ -3300,6 +3303,7 @@ func createPrepareStmtInSession(
 			nil,
 			groupConcatFloor,
 			nil,
+			&legacyRadixBinding,
 		)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
@@ -3332,6 +3336,7 @@ func createPrepareStmtInSession(
 		divPrecisionIncrementSet: true,
 		remapDb:                  maps.Clone(execCtx.remapDb),
 		defaultDatabase:          executionSes.GetTxnCompileCtx().GetDatabase(),
+		legacyRadixBinding:       legacyRadixBinding,
 		directIndexReadAdmitted:  execCtx.directIndexReadAdmitted,
 		tempTableVersion:         owner.GetTempTableVersion(),
 		ddlVersion:               owner.getDDLVersion(),
@@ -6450,7 +6455,18 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 	ses.GetTxnCompileCtx().tcw = execCtx.cw
 	//5. check plan within txn
 	if !execCtx.input.isBinaryProtExecute && execCtx.cw.Plan() != nil {
-		flag, err := checkModify(execCtx.cw.Plan(), ses.GetTxnCompileCtx().resolveForCatalogValidation)
+		// GRAPH_TABLE names its graph in the effective default database. A
+		// catalog lookup by the old qualified name alone cannot detect USE.
+		compiler := ses.GetTxnCompileCtx()
+		if accesses := execCtx.cw.Plan().GetQuery().GetGraphAccesses(); len(accesses) > 0 {
+			database := compiler.DefaultDatabase()
+			for _, access := range accesses {
+				if access.GetDatabaseName() != database {
+					return rebuildStaleCachedStatements(ses, execCtx)
+				}
+			}
+		}
+		flag, err := checkModify(execCtx.cw.Plan(), compiler.resolveForCatalogValidation)
 		if err != nil {
 			return err
 		}

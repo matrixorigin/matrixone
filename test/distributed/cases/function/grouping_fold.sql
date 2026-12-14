@@ -39,6 +39,8 @@ select a, c, sum(b) from t group by a, c with rollup order by a, c, 3;
 select a, grouping(a), sum(b) from t group by a with rollup order by grouping(a), a;
 select a, count(*) from te group by a with rollup;
 set session rollup_algorithm = 'HASH';
+-- The HASH grouping-set branches must supply the aggregate used only for sorting.
+select b from t group by grouping sets ((b), ()) order by abs(sum(b)) desc, b;
 -- A primary key lets the optimizer remove the all-active branch aggregate.
 select k, id, grouping(k), grouping(id), count(*) from tpk group by id, k with rollup order by grouping(k), grouping(id), id;
 -- GROUPING is not allowed in WHERE.

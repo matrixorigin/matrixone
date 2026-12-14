@@ -33,20 +33,20 @@ func orderedSetPercentileContCheck(_ []overload, inputs []types.Type) checkResul
 	return orderedSetPercentileCheckWithMode(inputs, true)
 }
 
+// The call is (value, percentile), or (value) once the binder has taken the
+// percentile into the aggregate's configuration.
 func orderedSetPercentileCheckWithMode(inputs []types.Type, continuous bool) checkResult {
-	if len(inputs) != 2 {
+	if len(inputs) != 1 && len(inputs) != 2 {
 		return newCheckResultWithFailure(failedAggParametersWrong)
 	}
 
 	finalTypes := append([]types.Type(nil), inputs...)
 	needCast := false
-	if finalTypes[0].Oid == types.T_any {
-		finalTypes[0] = types.T_float64.ToType()
-		needCast = true
-	}
-	if finalTypes[1].Oid == types.T_any {
-		finalTypes[1] = types.T_float64.ToType()
-		needCast = true
+	for i := range finalTypes {
+		if finalTypes[i].Oid == types.T_any {
+			finalTypes[i] = types.T_float64.ToType()
+			needCast = true
+		}
 	}
 	// bf16/float16/float8/float4 have no percentile path of their own; they run as float32
 	for i := range finalTypes {
@@ -55,10 +55,8 @@ func orderedSetPercentileCheckWithMode(inputs []types.Type, continuous bool) che
 			needCast = true
 		}
 	}
-	if !finalTypes[1].IsNumeric() {
-		return newCheckResultWithFailure(failedAggParametersWrong)
-	}
-	if finalTypes[1].Oid == types.T_decimal256 {
+	if len(finalTypes) == 2 &&
+		(!finalTypes[1].IsNumeric() || finalTypes[1].Oid == types.T_decimal256) {
 		return newCheckResultWithFailure(failedAggParametersWrong)
 	}
 	if continuous {

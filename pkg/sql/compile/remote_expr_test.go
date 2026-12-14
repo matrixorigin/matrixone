@@ -657,27 +657,19 @@ func TestAssertFilterRemoteRoundTrip(t *testing.T) {
 	require.True(t, restored.(*filter.Filter).IsAssert)
 }
 
-func TestAggregateConfigTypeRemoteRoundTrip(t *testing.T) {
+func TestAggregateConfigRemoteRoundTrip(t *testing.T) {
 	expected := aggexec.MakeAggFunctionExpression(
 		aggexec.AggIdOfGroupConcat,
 		true,
 		[]*plan.Expr{makeTestVarExpr("value")},
-		[]byte{1, 2, 3},
-		plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+		aggexec.EncodeGroupConcatOrderedConfig([]byte{1, 2, 3}, 7),
 	)
 
 	wire := convertToPipelineAggregates([]aggexec.AggFuncExecExpression{expected})
 	require.Len(t, wire, 1)
-	require.Equal(
-		t,
-		plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
-		wire[0].ConfigType,
-	)
-
 	actual := convertToAggregates(wire)
 	require.Len(t, actual, 1)
 	require.Equal(t, expected.GetExtraConfig(), actual[0].GetExtraConfig())
-	require.Equal(t, expected.GetConfigType(), actual[0].GetConfigType())
 }
 
 func TestScopeContainsVarExprInAggArguments(t *testing.T) {

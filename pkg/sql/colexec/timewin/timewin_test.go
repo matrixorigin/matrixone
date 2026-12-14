@@ -1464,7 +1464,7 @@ func TestTimeWinGroupConcatTruncationDiagnostic(t *testing.T) {
 	defer input.Free(proc.Mp())
 	agg, err := aggexec.MakeAgg(proc.Mp(), aggexec.AggIdOfGroupConcat, false, types.T_varchar.ToType())
 	require.NoError(t, err)
-	require.NoError(t, agg.SetExtraInformation(aggexec.EncodeGroupConcatConfig("", 5), 0))
+	require.NoError(t, agg.Configure(aggexec.EncodeGroupConcatConfig("", 5)))
 	require.NoError(t, agg.GroupGrow(1))
 	require.NoError(t, agg.BatchFill(0, []uint64{1, 1}, []*vector.Vector{input}))
 	arg := &TimeWin{}

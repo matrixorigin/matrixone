@@ -19,21 +19,14 @@ import "github.com/matrixorigin/matrixone/pkg/common/moerr"
 // windowPrefixState marks fixed-size states that can be copied to an empty
 // output group without arithmetic, consuming the source, or replaying DISTINCT
 // arguments. MergePreservesSource alone does not guarantee these properties.
+// A nil state means the executor does not support it.
 type windowPrefixState interface {
 	windowPrefixState() *aggExec
 }
 
-func (exec *countStarExec) windowPrefixState() *aggExec         { return &exec.aggExec }
-func (exec *countColumnExec) windowPrefixState() *aggExec       { return &exec.aggExec }
-func (exec *minMaxExecFixed[T]) windowPrefixState() *aggExec    { return &exec.aggExec }
-func (exec *sumAvgExec[T, A]) windowPrefixState() *aggExec      { return &exec.aggExec }
-func (exec *sumAvgDecExec[A, S]) windowPrefixState() *aggExec   { return &exec.aggExec }
-func (exec *sumDecimal64FastExec) windowPrefixState() *aggExec  { return &exec.aggExec }
-func (exec *sumDecimal128FastExec) windowPrefixState() *aggExec { return &exec.aggExec }
-
 func SupportsWindowPrefixSnapshot(exec AggFuncExec) bool {
-	_, ok := exec.(windowPrefixState)
-	return ok && !exec.IsDistinct()
+	p, ok := exec.(windowPrefixState)
+	return ok && p.windowPrefixState() != nil && !exec.IsDistinct()
 }
 
 // GrowWindowGroups initializes a fresh fixed-state window aggregate for its
@@ -103,18 +96,4 @@ func SnapshotWindowPrefix(dst, src AggFuncExec, dstGroup, srcGroup int) error {
 		}
 	}
 	return nil
-}
-
-// FullPartitionWindowAggregate identifies aggregates without per-output-row
-// side effects when every output row sees the same complete frame.
-func FullPartitionWindowAggregate(id int64) bool {
-	switch id {
-	case AggIdOfCountStar, AggIdOfCountColumn, AggIdOfSum, AggIdOfAvg, AggIdOfMin, AggIdOfMax:
-		return true
-	case AggIdOfBitmapOr:
-		return true
-	case AggIdOfBitmapConstruct:
-		return true
-	}
-	return false
 }

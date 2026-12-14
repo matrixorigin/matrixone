@@ -915,8 +915,8 @@ func (b *sqlJSONPlanBuilder) sqlJSONUpdateAssignments(node *plan.Node, update *p
 }
 
 // resolveUpdateColumnExpr follows row-image references through passthrough
-// projections in the context of each producer. Named source columns terminate
-// expansion; only anonymous output references need another lookup.
+// projections in the context of each producer. A display name can terminate
+// expansion unless the producer still supplies lineage, as with a UNION output.
 func (b *sqlJSONPlanBuilder) resolveUpdateColumnExpr(node *plan.Node, ref *plan.ColRef) (*plan.Expr, bool) {
 	active := make(map[sqlJSONUpdateExprKey]bool)
 	return b.resolveUpdateRef(node, ref, active)
@@ -1051,6 +1051,29 @@ func (b *sqlJSONPlanBuilder) resolveUpdateRef(node *plan.Node, ref *plan.ColRef,
 	return nil, false
 }
 
+// findUnionOutput follows the referenced slot through projections and sorts
+// that forward it. A computed expression or a different producer ends the walk.
+func (b *sqlJSONPlanBuilder) findUnionOutput(node *plan.Node, ref *plan.ColRef) (*plan.Node, int32) {
+	for remaining := len(b.byID); remaining > 0 && node != nil && ref != nil; remaining-- {
+		if (node.NodeType != plan.Node_PROJECT && node.NodeType != plan.Node_SORT) ||
+			len(node.Children) != 1 || ref.RelPos != 0 || ref.ColPos < 0 {
+			break
+		}
+		child := b.resolveChild(node.Children[0])
+		if child == nil {
+			break
+		}
+		if child.NodeType == plan.Node_UNION || child.NodeType == plan.Node_UNION_ALL {
+			return child, ref.ColPos
+		}
+		if int(ref.ColPos) >= len(child.ProjectList) {
+			break
+		}
+		node, ref = child, child.ProjectList[ref.ColPos].GetCol()
+	}
+	return nil, 0
+}
+
 func (b *sqlJSONPlanBuilder) resolveUpdateExpr(node *plan.Node, expr *plan.Expr, active map[sqlJSONUpdateExprKey]bool) (*plan.Expr, bool) {
 	key := sqlJSONUpdateExprKey{node: node, expr: expr}
 	if expr == nil || active[key] || b.ctx.Err() != nil {
@@ -1065,6 +1088,13 @@ func (b *sqlJSONPlanBuilder) resolveUpdateExpr(node *plan.Node, expr *plan.Expr,
 		}
 		if impl.Col.Name == "" {
 			return b.resolveUpdateRef(node, impl.Col, active)
+		}
+		// Set output headings may survive through ORDER BY and LIMIT.
+		if union, pos := b.findUnionOutput(node, impl.Col); union != nil {
+			if int(pos) >= len(union.ProjectList) {
+				return nil, false
+			}
+			return b.resolveUpdateExpr(union, union.ProjectList[pos], active)
 		}
 		// LOCK_OP forwards its child's columns. Its projected references may
 		// carry display names for computed expressions; follow the child when

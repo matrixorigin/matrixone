@@ -340,7 +340,7 @@ func TestBoundBitSumAvgPartialStateRoundTrip(t *testing.T) {
 					require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
 					partials = append(partials, restored)
 				}
-				require.NoError(t, partials[0].Merge(partials[1], 0, 0))
+				require.NoError(t, partials[0].BatchMerge(partials[1], 0, []uint64{1}))
 				out, err := partials[0].Flush()
 				require.NoError(t, err)
 				defer out[0].Free(mp)
