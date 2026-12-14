@@ -1168,6 +1168,9 @@ func estimateConjunctiveRangeSelectivity(
 	var lowerInclusive, upperInclusive bool
 	lowerExact, upperExact := true, true
 	var lowerExpr, upperExpr *plan.Expr
+	// An incomparable tie leaves the bound inexact for its float64 value until a strictly
+	// stronger float64 replaces it.
+	var lowerTieUnknown, upperTieUnknown bool
 	// addLower keeps the stronger of two lower bounds. Bounds whose float64 values tie are
 	// compared as the original literals; an exact tie, or literals that cannot be compared,
 	// keeps the stricter comparison and is exact only when both literals are.
@@ -1179,11 +1182,15 @@ func estimateConjunctiveRangeSelectivity(
 			c, comparable = compareRangeLiterals(expr, lowerExpr)
 		}
 		switch {
-		case !hasLower || val > lower || tie && comparable && c > 0:
+		case !hasLower || val > lower:
 			lower, lowerExpr, lowerInclusive, lowerExact, hasLower = val, expr, inclusive, exact, true
+			lowerTieUnknown = false
+		case tie && comparable && c > 0:
+			lowerExpr, lowerInclusive, lowerExact = expr, inclusive, exact && !lowerTieUnknown
 		case tie && (!comparable || c == 0):
 			lowerInclusive = lowerInclusive && inclusive
 			lowerExact = lowerExact && exact
+			lowerTieUnknown = lowerTieUnknown || !comparable
 		}
 	}
 	addUpper := func(val float64, expr *plan.Expr, inclusive bool) {
@@ -1194,11 +1201,15 @@ func estimateConjunctiveRangeSelectivity(
 			c, comparable = compareRangeLiterals(expr, upperExpr)
 		}
 		switch {
-		case !hasUpper || val < upper || tie && comparable && c < 0:
+		case !hasUpper || val < upper:
 			upper, upperExpr, upperInclusive, upperExact, hasUpper = val, expr, inclusive, exact, true
+			upperTieUnknown = false
+		case tie && comparable && c < 0:
+			upperExpr, upperInclusive, upperExact = expr, inclusive, exact && !upperTieUnknown
 		case tie && (!comparable || c == 0):
 			upperInclusive = upperInclusive && inclusive
 			upperExact = upperExact && exact
+			upperTieUnknown = upperTieUnknown || !comparable
 		}
 	}
 	for _, expr := range exprs {
@@ -1280,17 +1291,38 @@ func discreteStatsType(typ types.T) bool {
 	return false
 }
 
-// roundedStatsBoundUndecided reports whether bound, a discrete column's min or max held as
-// float64, is past the exact integers and the integers that round to it lie on both sides
-// of val (or include val alongside others), so the column's real bound may compare either
-// way with val.
-func roundedStatsBoundUndecided(val, bound float64) bool {
+// roundedStatsBoundsDecide reports whether the column's real min and max decide the range
+// col funcName val the same way whatever integers a rounded bound stands for: whether the
+// range is empty, and whether it covers every value. col < v is empty when min >= v and full
+// when max < v; the other operators mirror it. A bound below 2^53 is exact and decides.
+func roundedStatsBoundsDecide(funcName string, min, max, val float64) bool {
+	ge := func(c int) bool { return c >= 0 }
+	gt := func(c int) bool { return c > 0 }
+	lt := func(c int) bool { return c < 0 }
+	le := func(c int) bool { return c <= 0 }
+	switch funcName {
+	case "<":
+		return roundedStatsBoundDecides(min, val, ge) && roundedStatsBoundDecides(max, val, lt)
+	case "<=":
+		return roundedStatsBoundDecides(min, val, gt) && roundedStatsBoundDecides(max, val, le)
+	case ">":
+		return roundedStatsBoundDecides(max, val, le) && roundedStatsBoundDecides(min, val, gt)
+	case ">=":
+		return roundedStatsBoundDecides(max, val, lt) && roundedStatsBoundDecides(min, val, ge)
+	}
+	return true
+}
+
+// roundedStatsBoundDecides reports whether holds(compare(real bound, val)) is the same for
+// every integer that rounds to bound. Comparisons are monotone in the bound, so the smallest
+// and the largest such integer are enough.
+func roundedStatsBoundDecides(bound, val float64, holds func(int) bool) bool {
 	if math.Abs(bound) < maxExactStatsValue || math.IsInf(bound, 0) || math.IsNaN(val) || math.IsInf(val, 0) {
-		return false
+		return true
 	}
 	lo, hi := roundedStatsBoundIntegers(bound)
 	v := exactBigFloat(val)
-	return v.Cmp(lo) != v.Cmp(hi)
+	return holds(lo.Cmp(v)) == holds(hi.Cmp(v))
 }
 
 // roundedStatsBoundIntegers returns the smallest and largest integers whose float64 is
@@ -1337,7 +1369,7 @@ func bigCeil(x *big.Float) *big.Float {
 }
 
 // compareRangeLiterals compares two range literals of one column exactly: integers,
-// temporal values and decimals of the same scale. ok is false for any other pair.
+// temporal values and decimals of any scale. ok is false for any other pair.
 func compareRangeLiterals(x, y *plan.Expr) (int, bool) {
 	a, b := x.GetLit(), y.GetLit()
 	if a == nil || b == nil {
@@ -1370,26 +1402,36 @@ func compareRangeLiterals(x, y *plan.Expr) (int, bool) {
 		}
 		return 0, false
 	}
-	if x.Typ.Scale != y.Typ.Scale {
-		return 0, false
-	}
-	switch p := a.Value.(type) {
-	case *plan.Literal_U64Val:
+	if p, ok := a.Value.(*plan.Literal_U64Val); ok {
 		if q, ok := b.Value.(*plan.Literal_U64Val); ok {
 			return cmp.Compare(p.U64Val, q.U64Val), true
 		}
-	case *plan.Literal_Decimal64Val:
-		if q, ok := b.Value.(*plan.Literal_Decimal64Val); ok {
-			return types.CompareDecimal64(types.Decimal64(p.Decimal64Val.A), types.Decimal64(q.Decimal64Val.A)), true
-		}
-	case *plan.Literal_Decimal128Val:
-		if q, ok := b.Value.(*plan.Literal_Decimal128Val); ok {
-			return types.CompareDecimal128(
-				types.Decimal128{B0_63: uint64(p.Decimal128Val.A), B64_127: uint64(p.Decimal128Val.B)},
-				types.Decimal128{B0_63: uint64(q.Decimal128Val.A), B64_127: uint64(q.Decimal128Val.B)}), true
-		}
+		return 0, false
 	}
-	return 0, false
+	p, ok := literalDecimal128(a)
+	if !ok {
+		return 0, false
+	}
+	q, ok := literalDecimal128(b)
+	if !ok {
+		return 0, false
+	}
+	return types.CompareDecimal128WithScale(p, q, x.Typ.Scale, y.Typ.Scale), true
+}
+
+// literalDecimal128 widens a decimal64 or decimal128 literal to decimal128.
+func literalDecimal128(l *plan.Literal) (types.Decimal128, bool) {
+	switch v := l.Value.(type) {
+	case *plan.Literal_Decimal64Val:
+		hi := uint64(0)
+		if v.Decimal64Val.A < 0 {
+			hi = math.MaxUint64
+		}
+		return types.Decimal128{B0_63: uint64(v.Decimal64Val.A), B64_127: hi}, true
+	case *plan.Literal_Decimal128Val:
+		return types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}, true
+	}
+	return types.Decimal128{}, false
 }
 
 // rangeLiteralExact reports whether val, the float64 of the range literal expr, holds the
@@ -1449,8 +1491,7 @@ func decimalLiteralExact(lit *plan.Literal, scale int32, val float64) bool {
 // other takes the proportion of [min, max] the bound keeps. It is the default 0.1 when the
 // statistics are the uninitialized [0, 0] or not numbers, and when the literal's float64
 // rounds onto a bound, or when a discrete type's bound is past float64's exact integers and
-// the integers it may stand for lie on both sides of the literal, which leaves the
-// comparison undecided.
+// the integers it may stand for decide the range's emptiness or coverage differently.
 func oneSidedRangeSelectivity(funcName string, min, max, val float64, discrete, exact bool) float64 {
 	const empty = 0.00000001
 	if math.IsNaN(min) || math.IsNaN(max) || math.IsNaN(val) || max < min || min == 0 && max == 0 {
@@ -1459,7 +1500,7 @@ func oneSidedRangeSelectivity(funcName string, min, max, val float64, discrete, 
 	if !exact && (val == min || val == max) {
 		return 0.1
 	}
-	if discrete && (roundedStatsBoundUndecided(val, min) || roundedStatsBoundUndecided(val, max)) {
+	if discrete && !roundedStatsBoundsDecide(funcName, min, max, val) {
 		return 0.1
 	}
 	upper := funcName == "<" || funcName == "<="

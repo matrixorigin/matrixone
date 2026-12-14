@@ -425,11 +425,12 @@ func TestRangeSelectivityRoundedStatsBounds(t *testing.T) {
 	}{
 		{"rounded max, greater", ">", base, base, base, true, 0.1},
 		{"rounded max, at most", "<=", base, base, base, true, 0.1},
-		{"rounded min, less", "<", base, base, base, true, 0.1},
+		{"rounded min, less: every possible min is at least 2^53", "<", base, base, base, true, 0.00000001},
 		{"provably full: only 2^53 and 2^53+1 round to 2^53", ">=", base, base, base - 1, true, 1},
 		{"provably empty below a rounded max", "<=", base, base, base - 1, true, 0.00000001},
 		{"provably full, negative", "<=", -base, -base, -base + 1, true, 1},
 		{"provably empty, negative", ">=", -base, -base, -base + 1, true, 0.00000001},
+		{"rounded min decides >=: every possible min is at least 2^53", ">=", base, base, base, true, 1},
 		{"2^53+2 stands only for itself", ">", base + 2, base + 2, base + 2, true, 0.00000001},
 		{"2^53+2 stands only for itself, inclusive", ">=", base + 2, base + 2, base + 2, true, 1},
 		{"control: past the rounding, greater", ">", base, base, base + 2, true, 0.00000001},
@@ -485,5 +486,37 @@ func TestEstimateConjunctiveRangeRoundedLiteral(t *testing.T) {
 		got, ok := estimateConjunctiveRangeSelectivity([]*planpb.Expr{less(order[0]), less(order[1])}, builder)
 		require.True(t, ok)
 		require.Equal(t, 0.00000001, got, "bounds %v", order)
+	}
+}
+
+// Three bounds with one float64 and literals of different scales, in every order: the
+// strongest literal, 0.0999999999999999999, rounds onto the bound, so the merged estimate is
+// undecided whatever the order of the predicates.
+func TestEstimateConjunctiveRangeTiedDecimalScales(t *testing.T) {
+	statsCache := NewStatsCache()
+	stats := NewStatsInfo()
+	stats.TableName = "lineitem"
+	stats.TableCnt = 1000
+	stats.DataTypeMap["d"] = uint64(types.T_decimal128)
+	stats.MinValMap["d"], stats.MaxValMap["d"] = 0.1, 0.1
+	statsCache.Set(1, stats)
+	ctx := &statsCacheCompilerContext{MockCompilerContext: &MockCompilerContext{ctx: context.Background()}, statsCache: statsCache}
+	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+	colType := planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 19}
+	builder.tag2Table[0] = &planpb.TableDef{TblId: 1, Cols: []*planpb.ColDef{{Name: "d", Typ: colType}}}
+	atMost := func(value int64, scale int32) *planpb.Expr {
+		col := &planpb.Expr{Typ: colType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "d"}}}
+		lit := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: value}}}}}
+		return &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: "<="}, Args: []*planpb.Expr{col, lit}}}}
+	}
+	a := atMost(100_000_000_000_000_001, 18) // 0.100000000000000001
+	b := atMost(999_999_999_999_999_999, 19) // 0.0999999999999999999
+	c := atMost(100_000_000_000_000_000, 18) // 0.1
+	for _, order := range [][]*planpb.Expr{{a, b, c}, {a, c, b}, {b, a, c}, {b, c, a}, {c, a, b}, {c, b, a}} {
+		got, ok := estimateConjunctiveRangeSelectivity(order, builder)
+		require.True(t, ok)
+		require.Equal(t, 0.1, got)
 	}
 }
