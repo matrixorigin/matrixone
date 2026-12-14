@@ -17,9 +17,12 @@ package embed
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -143,6 +146,27 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 		},
 		Refs: map[string]api.SnapshotRef{"main": {SnapshotID: currentID, Type: "branch"}},
 	}
+	commitIDs := []string{strings.Repeat("a", 128), strings.Repeat("b", 129)}
+	commitHeaders := []string{"X-Iceberg-Commit-ID", "X-Request-ID"}
+	if deleteRows {
+		commitHeaders[0], commitHeaders[1] = commitHeaders[1], commitHeaders[0]
+	}
+	var restCommits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := restCommits.Add(1)
+		if r.Method != http.MethodPost || n > int32(len(commitIDs)) {
+			http.Error(w, "unexpected commit request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set(commitHeaders[n-1], commitIDs[n-1])
+		if commitHeaders[n-1] == "X-Iceberg-Commit-ID" {
+			w.Header().Set("X-Request-ID", "fallback-must-not-win")
+		}
+		fmt.Fprintf(w, `{"snapshot-id":%d,"metadata-location":%q}`, embeddedIcebergSnapshotCurrent+int64(n), base+"metadata.json")
+	}))
+	defer server.Close()
+	restClient := catalog.NewRESTClient(catalog.WithHTTPClient(server.Client()), catalog.WithAllowPlainHTTP(true))
+
 	var mu sync.Mutex
 	commits := 0
 	commitReady := make(chan struct{})
@@ -185,7 +209,8 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 				}
 			}
 			commits++
-			return &api.CommitResult{SnapshotID: currentID, CommitID: "typed-main-append", MetadataLocation: base + "metadata.json"}, nil
+			req.Catalog.URI = server.URL
+			return restClient.CommitTable(ctx, req)
 		},
 	}
 	factory := catalog.NewFactory(catalog.WithNativeRESTClient(client))
@@ -392,6 +417,11 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	commitCount = commits
 	mu.Unlock()
 	require.Equal(t, 2, commitCount, "terminal metadata retry must not repeat the external commit")
+	require.EqualValues(t, 2, restCommits.Load())
+	for _, expectedCommitID := range []string{commitIDs[0], fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(commitIDs[1])))} {
+		require.NoError(t, observer.QueryRowContext(ctx, "select count(*)"+jobs+" and status = 'committed' and version = 2 and commit_id = ?", expectedCommitID).Scan(&count))
+		require.Equal(t, 1, count, "each external commit must retain its own terminal audit row")
+	}
 	token, err = store.AdmitPublishJob(ctx, otherJob)
 	require.NoError(t, err)
 	var replacementToken string
@@ -411,11 +441,14 @@ func runIcebergSQLEngineEmbeddedTypedRefs(t *testing.T, c Cluster, db *embeddedS
 	require.ErrorContains(t, store.UpdatePublishJobStatus(ctx, otherJob.AccountID, otherJob.JobID, "committed", "", 1), "ICEBERG_COMMIT_CONFLICT")
 	terminalJob := otherJob
 	terminalJob.Status = "committed"
-	terminalJob.CommitID = "replacement-commit"
+	terminalJob.CommitID = strings.Repeat("r", 129)
 	require.ErrorContains(t, store.FinishPublishJob(ctx, terminalJob, token), "ICEBERG_COMMIT_CONFLICT")
 	require.NoError(t, store.FinishPublishJob(ctx, terminalJob, replacementToken))
 	require.ErrorContains(t, store.FinishPublishJob(ctx, terminalJob, token), "ICEBERG_COMMIT_CONFLICT")
 	require.NoError(t, store.FinishPublishJob(ctx, terminalJob, replacementToken))
+	otherTerminal := terminalJob
+	otherTerminal.CommitID = terminalJob.CommitID[:128] + "s"
+	require.ErrorContains(t, store.FinishPublishJob(ctx, otherTerminal, replacementToken), "ICEBERG_COMMIT_CONFLICT")
 
 	_, err = observer.ExecContext(ctx, drop)
 	require.NoError(t, err)

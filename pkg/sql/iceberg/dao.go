@@ -16,9 +16,12 @@ package iceberg
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -448,7 +451,7 @@ func (d *DAO) FinishPublishJob(ctx context.Context, job model.PublishJob, token 
 		return moerr.NewInvalidInput(ctx, "iceberg publish job requires a terminal status")
 	}
 	snapshot := nullOrSQLString(job.SnapshotID)
-	commit := nullOrSQLString(job.CommitID)
+	commit := publishCommitIDSQL(job.CommitID)
 	status := quoteSQLString(job.Status)
 	category := nullOrSQLString(job.ErrorCategory)
 	affected, err := d.exec.Exec(ctx, fmt.Sprintf(
@@ -857,6 +860,17 @@ func InsertTableMappingSQL(m model.TableMapping) string {
 	)
 }
 
+// publishCommitIDSQL keeps opaque external IDs within the audit column's
+// varchar(128) limit. Reserve the digest prefix so a raw ID cannot alias an
+// encoded ID. Both the write and its idempotency check use this representation.
+func publishCommitIDSQL(id string) string {
+	const digestPrefix = "sha256:"
+	if !utf8.ValidString(id) || utf8.RuneCountInString(id) > 128 || strings.HasPrefix(id, digestPrefix) {
+		id = fmt.Sprintf("%s%x", digestPrefix, sha256.Sum256([]byte(id)))
+	}
+	return nullOrSQLString(id)
+}
+
 func insertPublishJobSQL(j model.PublishJob, token string) string {
 	return fmt.Sprintf(
 		"insert into mo_catalog.%s(job_id,account_id,source_db,source_table,target_catalog_id,target_namespace,target_table,source_batch,watermark_start,watermark_end,business_window,snapshot_id,commit_id,row_count,file_count,status,error_category,version,admission_token) values (%s,%d,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s,%d,%s)",
@@ -873,7 +887,7 @@ func insertPublishJobSQL(j model.PublishJob, token string) string {
 		nullOrSQLString(j.WatermarkEnd),
 		nullOrSQLString(j.BusinessWindow),
 		nullOrSQLString(j.SnapshotID),
-		nullOrSQLString(j.CommitID),
+		publishCommitIDSQL(j.CommitID),
 		j.RowCount,
 		j.FileCount,
 		quoteSQLString(j.Status),
