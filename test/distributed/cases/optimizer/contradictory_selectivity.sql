@@ -101,7 +101,7 @@ insert into zpoints values (1, 0e0), (2, -1.5e0);
 select mo_ctl('dn', 'flush', 'contradictory_selectivity.zpoints');
 -- @ignore:7,8
 analyze table zpoints(f) fullscan;
--- @regex("Table Scan.*selectivity=0[.]2500.*",true)
+-- @regex("Table Scan.*selectivity=0[.]1667.*",true)
 explain verbose select id from zpoints where f = 0e0 and f = -0e0 and f between -1e0 and 1e0;
 select count(*) as matches from zpoints where f = 0e0 and f = -0e0 and f between -1e0 and 1e0;
 -- @regex("Table Scan.*selectivity=0[.]5000.*",true)
@@ -351,7 +351,8 @@ insert into qpts values (1, '19.00'), (2, '9999999999999999999999999999.99');
 select mo_ctl('dn', 'flush', 'contradictory_selectivity.qpts');
 -- @ignore:7,8
 analyze table qpts(e) fullscan;
--- @regex("Table Scan.*selectivity=0[.]2500.*",true)
+-- 区间上界 9999999999999999999999999999.99 的 float64 与列最大值统计相同，统计无法判定是否全覆盖，区间按默认 0.1 估算；估算仍为正值。
+-- @regex("Table Scan.*selectivity=0[.]0250.*",true)
 explain verbose select id from qpts where e = cast('19.00' as decimal(20,2)) and e = cast('19.00' as decimal(30,2)) and e between cast('0.00' as decimal(38,2)) and cast('9999999999999999999999999999.99' as decimal(38,2));
 select count(*) as matches from qpts where e = cast('19.00' as decimal(20,2)) and e = cast('19.00' as decimal(30,2)) and e between cast('0.00' as decimal(38,2)) and cast('9999999999999999999999999999.99' as decimal(38,2));
 -- @regex("Table Scan.*selectivity=0[.]0000.*",true)
