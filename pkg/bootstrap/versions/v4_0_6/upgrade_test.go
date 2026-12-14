@@ -31,7 +31,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 7)
+	require.Len(t, tenantUpgEntries, 8)
 	require.Len(t, clusterUpgEntries, 1)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
@@ -75,7 +75,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(7), meta.VersionOffset)
+	require.Equal(t, uint32(8), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -165,12 +165,19 @@ func TestEnsureInformationSchemaCharacterSetsTableIsIdempotent(t *testing.T) {
 	require.Empty(t, executed)
 }
 
-func TestUpgradeCheckConstraintsViewIsIdempotent(t *testing.T) {
-	entry := upgradeCheckConstraintsView()
+func TestUpgradeCheckConstraintsViewFromOffset7(t *testing.T) {
+	// Offset 7 already installed PROCESSLIST, but still has the index-only view.
+	const previousOffset = 7
+	require.Greater(t, Handler.Metadata().VersionOffset, uint32(previousOffset))
+	entry := tenantUpgEntries[previousOffset]
+	require.Equal(t, "TABLE_CONSTRAINTS", entry.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, entry.UpgType)
 	definition := sysview.InformationSchemaTableConstraintsDDL
 	require.Contains(t, sysview.InitInformationSchemaSysTables, entry.UpgSql)
-	require.Contains(t, entry.UpgSql, "mo_show_visible_bin(tbl.extra_info, 7)")
-	require.NotContains(t, definition, "mo_show_visible_bin(tbl.extra_info, 7)")
+	require.Contains(t, entry.UpgSql, "'CHECK'")
+	require.Contains(t, entry.UpgSql, "AS ENFORCED")
+	require.Contains(t, entry.UpgSql, "mo_show_visible_bin(tbl.extra_info, 8)")
+	require.NotContains(t, definition, "mo_show_visible_bin(tbl.extra_info, 8)")
 	var ddl []string
 	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
 		switch {

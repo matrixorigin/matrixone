@@ -46,6 +46,14 @@ func TestInformationSchemaMetadataViewsHideTemporaryTables(t *testing.T) {
 	}
 }
 
+func TestTableConstraintsCheckView(t *testing.T) {
+	ddl := InformationSchemaTableConstraintsWithChecksDDL()
+	assert.True(t, strings.HasPrefix(ddl, InformationSchemaTableConstraintsDDL+" UNION ALL "))
+	assert.NotContains(t, InformationSchemaTableConstraintsDDL, "mo_show_visible_bin")
+	assert.Contains(t, ddl, "mo_show_visible_bin(tbl.extra_info, 8)")
+	assert.Equal(t, 2, strings.Count(ddl, catalog.NonTemporaryTableSQLPredicate("tbl")))
+}
+
 func TestInformationSchemaStatisticsDDL_ContainsIdxAlgo(t *testing.T) {
 	assert.True(t, strings.Contains(InformationSchemaStatisticsDDL, "`idx`.`algo` AS `INDEX_TYPE`"))
 	assert.False(t, strings.Contains(InformationSchemaStatisticsDDL, "NULL AS `INDEX_TYPE`"))

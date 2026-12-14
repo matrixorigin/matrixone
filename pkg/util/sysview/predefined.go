@@ -171,7 +171,7 @@ func InformationSchemaTableConstraintsWithChecksDDL() string {
 		" UNION ALL SELECT 'def', tbl.reldatabase, ck.`key`, tbl.reldatabase, tbl.relname, "+
 			"'CHECK', json_extract_string(ck.value, '$') "+
 			"FROM mo_catalog.mo_tables tbl "+
-			"CROSS APPLY unnest(cast(ifnull(mo_show_visible_bin(tbl.extra_info, 7), '{}') as json), '$') ck "+
+			"CROSS APPLY unnest(cast(ifnull(mo_show_visible_bin(tbl.extra_info, 8), '{}') as json), '$') ck "+
 			"WHERE %s", catalog.NonTemporaryTableSQLPredicate("tbl"))
 }
 

@@ -273,7 +273,8 @@ const (
 	defExprInShowColumns       = 4 //default expr in the show columns.
 	generatedExprOrigin  uint8 = 5 // generated column expression origin string
 	generatedExprExtra   uint8 = 6 // generated column Extra: "STORED GENERATED" or "VIRTUAL GENERATED"
-	checkConstraints     uint8 = 7 // name to enforcement state for TABLE_CONSTRAINTS
+	// Mode 7 is reserved for generatedDefaultExtra on main.
+	checkConstraints uint8 = 8 // name to enforcement state for TABLE_CONSTRAINTS
 )
 
 // Geometry subtype and SRID live in the column type's Scale and Width (see
@@ -359,10 +360,10 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 
 	tp, null := p2.GetValue(0)
 	if null {
-		return moerr.NewNotSupported(proc.Ctx, "show visible bin, the second argument must be in [0, 7], but got NULL")
+		return moerr.NewNotSupported(proc.Ctx, "show visible bin, the second argument must be in [0, 6] or 8, but got NULL")
 	}
-	if tp > checkConstraints {
-		return moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("show visible bin, the second argument must be in [0, 7], but got %d", tp))
+	if tp > generatedExprExtra && tp != checkConstraints {
+		return moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("show visible bin, the second argument must be in [0, 6] or 8, but got %d", tp))
 	}
 
 	var f func(s []byte) ([]byte, error)

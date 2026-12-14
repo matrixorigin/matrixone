@@ -34,7 +34,7 @@ func init() {
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     7,
+		VersionOffset:     8,
 	}}
 }
 
@@ -56,9 +56,7 @@ func (v *versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, t
 		}
 		getLogger(txn.Txn().TxnOptions().CN).Info("tenant upgrade entry complete", zap.String("upgrade entry", entry.String()), zap.Int64("time cost(ms)", time.Since(start).Milliseconds()), zap.String("toVersion", v.metadata.Version))
 	}
-	// The released 4.2.9 catalog (offset 5) has an index-only view.
-	entry := upgradeCheckConstraintsView()
-	return entry.Upgrade(txn, uint32(tenantID))
+	return nil
 }
 
 func (v *versionHandle) HandleClusterUpgrade(_ context.Context, txn executor.TxnExecutor) error {

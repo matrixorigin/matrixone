@@ -29,6 +29,7 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	upgradeColumnCharsetView(),
 	upgradeStatisticsCollationView(),
 	upgradeProcesslistView(),
+	upgradeCheckConstraintsView(),
 }
 
 func upgradeProcesslistView() versions.UpgradeEntry {
