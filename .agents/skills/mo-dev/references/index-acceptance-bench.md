@@ -12,7 +12,7 @@ does not replace unit tests or BVT.
 of building or searching an index:
 
 - vector indexes: `ivfflat`, `ivfpq`, `cagra`, `hnsw`;
-- fulltext indexes: `fulltext`, `fulltext2`, `bm25`.
+- fulltext indexes: `fulltext`, `fulltext2`.
 
 This covers their plugins, build and search runtimes, the planner rewrites
 and pushdowns that choose or feed them (filters, membership, modes, `LIMIT`,
