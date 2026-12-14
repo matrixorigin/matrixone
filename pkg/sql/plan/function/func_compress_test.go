@@ -33,6 +33,9 @@ import (
 // Digests generated independently using Go 1.26.4 compress/flate and
 // klauspost/compress v1.18.7 level 6, each with the SQL length prefix.
 func TestSQLCompressionFrames(t *testing.T) {
+	released, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, 3))
+	require.True(t, ok)
+	legacyEncoder, _, _, _ := released.GetExecuteMethod()
 	random := make([]byte, 65535)
 	_, _ = rand.New(rand.NewSource(33557)).Read(random)
 	corpus := [][]byte{
@@ -49,7 +52,7 @@ func TestSQLCompressionFrames(t *testing.T) {
 		encode executeLogicOfOverload
 		hashes []string
 	}{
-		{"COMPRESS", Compress, []string{
+		{"released COMPRESS", legacyEncoder, []string{
 			"b34548a3e796e3b9a4a17c8d2cc680206d8a79573edfbfa5510e7c7ae3fedca8",
 			"aa7fc23ae6bd2c9a8a35056e4d0fd3929bf7c4a43b43037852244c486672af02",
 			"06565a0646efcc471e67cb6acbc77d5e804fb6adefc25adc187625468d956942",
@@ -180,16 +183,32 @@ func compressionResult(t *testing.T, proc *process.Process, fn executeLogicOfOve
 
 func TestSQLCompressionOverloadContract(t *testing.T) {
 	for _, function := range []struct {
-		name string
-		id   int32
+		name  string
+		id    int32
+		first int32
 	}{
-		{"compress", 387}, {"compress_v2", 639}, {"uncompress_v2", 640},
+		{"compress", 387, 4}, {"uncompress", 388, 4}, {"compress_v2", 639, 0}, {"uncompress_v2", 640, 0},
 	} {
 		for i, oid := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
 			f, err := GetFunctionByName(t.Context(), function.name, []types.Type{oid.ToType()})
 			require.NoError(t, err)
-			require.Equal(t, encodeOverloadID(function.id, int32(i)), f.GetEncodedOverloadID())
+			require.Equal(t, encodeOverloadID(function.id, function.first+int32(i)), f.GetEncodedOverloadID())
 			require.Equal(t, types.T_blob.ToType(), f.GetReturnType())
 		}
+	}
+}
+
+func TestReleasedCompressionOverloads(t *testing.T) {
+	for i, oid := range []types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text} {
+		old, ok := GetFunctionByIdWithoutError(encodeOverloadID(388, int32(i)))
+		require.True(t, ok)
+		require.Equal(t, []types.T{oid}, old.args)
+		require.Equal(t, types.T_varchar, old.retType(nil).Oid)
+	}
+	for i, oid := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
+		old, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, int32(i)))
+		require.True(t, ok)
+		require.Equal(t, []types.T{oid}, old.args)
+		require.Equal(t, types.T_blob, old.retType(nil).Oid)
 	}
 }

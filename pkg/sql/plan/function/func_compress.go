@@ -33,8 +33,8 @@ type sqlDeflateWriter interface {
 	Reset(io.Writer)
 }
 
-// Compress preserves the exact byte stream written by released 4.2 binaries.
-func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+// compressLegacy preserves the exact byte stream written by released 4.2 binaries.
+func compressLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	return compressVector(parameters, result, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
 		return releasedflate.NewWriter(dst), nil
 	})

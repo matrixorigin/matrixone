@@ -97,6 +97,34 @@ func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
 	}
 }
 
+// Released 4.2 generated columns and indexes persist overload IDs. Keep
+// the old encoder and result types at slots 0..3. Bind new SQL to the
+// MySQL binary functions at slots 4..7, leaving both V2 functions intact.
+func mysqlCompressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
+	current := compressionBuiltin(id, fn)
+	legacy := compressionBuiltin(id, compressLegacy)
+	if id == UNCOMPRESS {
+		for i, typ := range [...]types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text} {
+			legacy.Overloads[i].args = []types.T{typ}
+			legacy.Overloads[i].retType = func([]types.Type) types.Type { return types.T_varchar.ToType() }
+			legacy.Overloads[i].newOp = func() executeLogicOfOverload { return Uncompress }
+		}
+	}
+	first := len(legacy.Overloads)
+	for i := range current.Overloads {
+		current.Overloads[i].overloadId += first
+	}
+	current.Overloads = append(legacy.Overloads, current.Overloads...)
+	current.checkFn = func(overloads []overload, inputs []types.Type) checkResult {
+		match := fixedTypeMatch(overloads[first:], inputs)
+		if match.status == succeedMatched || match.status == succeedWithCast {
+			match.idx += first
+		}
+		return match
+	}
+	return current
+}
+
 var supportedStringBuiltIns = []FuncNew{
 	// function `ascii`
 	{
@@ -3432,60 +3460,10 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	compressionBuiltin(COMPRESS, Compress),
+	mysqlCompressionBuiltin(COMPRESS, Compress),
+	mysqlCompressionBuiltin(UNCOMPRESS, Uncompress),
 	compressionBuiltin(COMPRESS_V2, CompressV2),
 	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),
-
-	// uncompress
-	{
-		functionId: UNCOMPRESS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Uncompress
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Uncompress
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Uncompress
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Uncompress
-				},
-			},
-		},
-	},
 
 	// uncompressed_length
 	{
