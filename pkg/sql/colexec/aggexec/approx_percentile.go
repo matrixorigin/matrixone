@@ -1164,6 +1164,7 @@ func approxPercentileDef(args []types.Type) (*AggregateDef, error) {
 		return nil, moerr.NewInternalErrorNoCtx("approx_percentile takes one argument")
 	}
 	arg, result := args[0], ApproxPercentileReturnType(args)
+	// typeswitch:partial the binder admits only MedianSupportedType arguments, which have no low-precision float
 	switch arg.Oid {
 	case types.T_bit, types.T_uint64:
 		return approxPercentileNumericDef(arg, result, orderedCompare[uint64]), nil
