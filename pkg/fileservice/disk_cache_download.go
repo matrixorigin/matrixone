@@ -181,9 +181,10 @@ type diskCacheDownloads struct {
 
 func (d *DiskCache) startDownload(diskPath, tempPath string) *objectDownload {
 	o := newObjectDownload(tempPath, &d.downloads.rate)
-	d.updatingPaths.L.Lock()
-	if update := d.updatingPaths.m[diskPath]; update == nil || update.deleting {
-		d.updatingPaths.L.Unlock()
+	shard := d.pathShard(diskPath)
+	shard.cond.L.Lock()
+	if update := shard.m[diskPath]; update == nil || update.deleting {
+		shard.cond.L.Unlock()
 		o.retire()
 		return nil
 	}
@@ -193,7 +194,7 @@ func (d *DiskCache) startDownload(diskPath, tempPath string) *objectDownload {
 	}
 	d.downloads.m[diskPath] = o
 	d.downloads.mu.Unlock()
-	d.updatingPaths.L.Unlock()
+	shard.cond.L.Unlock()
 	return o
 }
 
