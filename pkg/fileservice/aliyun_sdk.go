@@ -269,9 +269,7 @@ func (a *AliyunSDK) Exists(
 	if fresh && errors.Is(err, io.EOF) && ctx.Err() == nil {
 		// No PUT has started. Only a definitive existence result supersedes
 		// the original EOF; a failed probe must not change the caller's policy.
-		probeCtx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
-		_, reason, probeErr := a.probeObjectMeta(probeCtx, key, false)
-		cancel()
+		_, reason, probeErr := a.probeObjectMeta(ctx, key, false)
 		if probeErr == nil || a.is404(probeErr) {
 			err = probeErr
 		} else {
@@ -472,6 +470,10 @@ func (a *AliyunSDK) probeObjectMeta(ctx context.Context, key string, detailed bo
 	// A credential callback can leave through throw before getObjectMeta returns.
 	reason = "head-signing-failed"
 	defer catch(&err)
+	// Bound only the supplemental HEAD. Local CRC verification remains
+	// subject to the caller's deadline and cancellation.
+	ctx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
+	defer cancel()
 	h, err = a.getObjectMeta(ctx, key, detailed)
 	if err == nil {
 		return h, "", nil
@@ -537,8 +539,6 @@ func (a *AliyunSDK) confirmPut(ctx context.Context, key, id string, size int64, 
 	if reason := body.confirmationFailure(ctx, size); reason != "" {
 		return reason, ctx.Err()
 	}
-	ctx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
-	defer cancel()
 	h, reason, err := a.probeObjectMeta(ctx, key, true)
 	if err != nil {
 		return reason, err
