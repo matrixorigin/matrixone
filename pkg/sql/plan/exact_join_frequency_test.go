@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 )
 
 func testJoinColumn(name string, seq uint32, counts map[uint64]uint64) *statsinfo.JoinColumnDistribution {
@@ -162,6 +163,54 @@ func TestExactJoinFrequencyTracksCorrelation(t *testing.T) {
 			fact.TableDef.Version++
 			_, ok = estimateExactJoinRows(last, builder)
 			require.False(t, ok)
+		})
+	}
+}
+
+func TestExactJoinFrequencyRejectsHistoricalScanWithCurrentStats(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		leftSnapshot  *pb.Snapshot
+		rightSnapshot *pb.Snapshot
+		wantExact     bool
+	}{
+		{name: "current scans", wantExact: true},
+		{name: "left historical", leftSnapshot: &pb.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}},
+		{name: "right historical", rightSnapshot: &pb.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}},
+		{name: "empty snapshot is current", leftSnapshot: &pb.Snapshot{}, wantExact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left := testJoinScan(1, 1, 10000, "k")
+			right := testJoinScan(2, 2, 10000, "k")
+			left.ScanSnapshot = tc.leftSnapshot
+			right.ScanSnapshot = tc.rightSnapshot
+			join := &pb.Node{NodeType: pb.Node_JOIN, JoinType: pb.Node_INNER,
+				Children: []int32{0, 1}, OnList: []*pb.Expr{testJoinEquality(1, 0, 2, 0)}}
+			cache := NewStatsCache()
+			// The table-ID cache describes the current generation. A historical
+			// scan can have the same schema and 10,000 rows with a different key.
+			for id, name := range map[uint64]string{1: "left", 2: "right"} {
+				cache.Set(id, &statsinfo.StatsInfo{TableName: name, TableCnt: 10000,
+					JoinDistribution: &statsinfo.ExactJoinDistribution{
+						Version: 1, TableVersion: 1, PopulationRows: 10000,
+						Columns: []*statsinfo.JoinColumnDistribution{
+							testJoinColumn("k", 0, map[uint64]uint64{2: 10000}),
+						},
+					},
+				})
+			}
+			builder := &QueryBuilder{
+				qry: &pb.Query{Nodes: []*pb.Node{left, right, join}},
+				compCtx: &statsCacheCompilerContext{
+					MockCompilerContext: &MockCompilerContext{ctx: context.Background()},
+					statsCache:          cache,
+				},
+			}
+			rows, exact := estimateExactJoinRows(join, builder)
+			require.Equal(t, tc.wantExact, exact)
+			if exact {
+				require.Equal(t, float64(100000000), rows)
+			}
 		})
 	}
 }

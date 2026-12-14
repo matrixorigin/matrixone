@@ -34,7 +34,8 @@ func exactJoinScanForNode(node *plan.Node, builder *QueryBuilder) (*exactJoinSca
 		node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil ||
 		len(node.BindingTags) != 1 || len(node.FilterList) != 0 ||
 		len(node.BlockFilterList) != 0 || node.Limit != nil || node.Offset != nil ||
-		node.Stats == nil {
+		node.Stats == nil ||
+		!StatsCacheEligible(builder.compCtx.GetProcess(), node.ScanSnapshot) {
 		return nil, false
 	}
 	w := builder.getStatsInfoByTableID(node.TableDef.TblId)
