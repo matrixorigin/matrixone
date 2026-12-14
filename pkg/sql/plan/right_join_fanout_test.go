@@ -59,6 +59,7 @@ func graphPlanBuilder(t *testing.T, joinType planpb.Node_JoinType, rows, ndv flo
 		{NodeId: 5, NodeType: planpb.Node_JOIN, JoinType: joinType, Children: []int32{3, 4},
 			OnList: []*planpb.Expr{bind("=", col(1, 0), col(3, 0)), bind("=", col(2, 1), col(3, 1))}},
 	}
+	builder.qry.Steps = []int32{5}
 	recalcGraphPlan(builder)
 	return builder
 }
@@ -252,7 +253,7 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 		{"shared CTE", stats(1000, 1000, 1000),
 			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, _ []*planpb.Expr) int32 {
 				id := scan()
-				b.qry.Steps = []int32{id}
+				b.qry.Steps = append(b.qry.Steps, id)
 				return add(&planpb.Node{NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{0},
 					BindingTags: b.qry.Nodes[id].BindingTags})
 			}, math.Inf(1), true},
@@ -295,6 +296,8 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 				input := tc.build(builder, func() int32 { return scan(right, 1000) }, add, equal(first, 1, first+1, 0))
 				join := builder.qry.Nodes[add(&planpb.Node{NodeType: planpb.Node_JOIN, JoinType: joinType,
 					Children: []int32{product, input}, OnList: equal(1, 0, first, 0)})]
+
+				builder.qry.Steps = append(builder.qry.Steps, join.NodeId)
 
 				require.Equal(t, 500.0, builder.qry.Nodes[product].Stats.Outcnt)
 				require.Equal(t, 2500.0, builder.fanoutAwareRows(product))
@@ -559,6 +562,10 @@ func TestRightJoinBuildSideNeedsKnownRightInputThroughPlanner(t *testing.T) {
 	}
 }
 
+// wideProduct makes the left product of the planner tests wide. The check then
+// depends on the rows of the right input only, not on its memory.
+var wideProduct = map[string]float64{"l_comment": 1000}
+
 // Through the whole planner, on SF100 statistics: the right input groups by
 // seven columns of two optional tables, with 8 values each. Their NDVs allow
 // 8^7 = 2.1 million groups, a little less than the left product of the previous
@@ -579,12 +586,12 @@ func TestRightJoinBuildSideCountsNullGroupsThroughPlanner(t *testing.T) {
 			for _, key := range strings.Split(keys, ", ") {
 				ndv[key] = tc.ndv
 			}
-			query := optimizeTPCHWithStats(t, "select g.*, x.l_partkey from ("+
-				"select l_partkey from partsupp join lineitem on ps_suppkey = l_suppkey "+
+			query := optimizeTPCHWithStats(t, "select g.*, x.* from ("+
+				"select l_partkey, l_comment from partsupp join lineitem on ps_suppkey = l_suppkey "+
 				"where ps_availqty < 10 and l_shipdate = date '1995-03-15') x left join ("+
 				"select "+keys+", count(*) from part left join customer on c_custkey = p_partkey "+
 				"left join orders on o_orderkey = p_partkey group by "+keys+
-				") g on g.c_nationkey = x.l_partkey", ndv)
+				") g on g.c_nationkey = x.l_partkey", ndv, wideProduct)
 			top := query.Nodes[query.Steps[len(query.Steps)-1]]
 			for top.NodeType != planpb.Node_JOIN {
 				top = query.Nodes[top.Children[0]]
@@ -616,11 +623,11 @@ func TestRightJoinBuildSideOfDistinctGroupsThroughPlanner(t *testing.T) {
 		{"expression and tuple", "o_shippriority + o_custkey * 100", more, "o_orderkey, o_custkey", 3, planpb.Node_RIGHT},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			query := optimizeTPCHWithStats(t, "select g.*, x.l_partkey from ("+
-				"select l_partkey from partsupp join lineitem on ps_suppkey = l_suppkey "+
+			query := optimizeTPCHWithStats(t, "select g.*, x.* from ("+
+				"select l_partkey, l_comment from partsupp join lineitem on ps_suppkey = l_suppkey "+
 				"where ps_availqty < 10 and l_shipdate = date '1995-03-15') x left join ("+
 				"select "+tc.key+" as k, count(distinct "+tc.distinct+") from orders group by "+tc.key+tc.more+
-				") g on g.k = x.l_partkey", ndv)
+				") g on g.k = x.l_partkey", ndv, wideProduct)
 			aggs := 0
 			for _, node := range query.Nodes {
 				if node.NodeType == planpb.Node_AGG {
@@ -633,6 +640,102 @@ func TestRightJoinBuildSideOfDistinctGroupsThroughPlanner(t *testing.T) {
 				top = query.Nodes[top.Children[0]]
 			}
 			require.Equal(t, tc.want, top.JoinType)
+		})
+	}
+}
+
+// Through the whole planner, on SF100 statistics: the right input has half a
+// million rows, the left product of the previous tests 1.9 million. The hash
+// table must only move to the right input if it also needs less memory there,
+// with all the columns that are read from that side.
+func TestRightJoinBuildSideCountsWidthThroughPlanner(t *testing.T) {
+	const narrow, wide = "x.l_partkey", "x.l_partkey, x.l_comment"
+	for _, tc := range []struct {
+		name  string
+		left  string  // columns read from the product
+		right string  // and from part
+		on    string  // join condition besides the key
+		bytes float64 // average size of p_comment
+		want  planpb.Node_JoinType
+	}{
+		{"wide payload not read", narrow, "p.p_size", "", 1000, planpb.Node_LEFT},
+		{"small payload", narrow, "p.p_comment", "", 24, planpb.Node_LEFT},
+		{"wide payload", narrow, "p.p_comment", "", 1000, planpb.Node_RIGHT},
+		{"wide payload in the join condition", narrow, "p.p_size", " and p.p_comment > cast(x.l_partkey as char)", 1000, planpb.Node_RIGHT},
+		{"wide payload on both sides", wide, "p.p_comment", "", 1000, planpb.Node_LEFT},
+		{"payload of unknown size", narrow, "p.p_comment", "", 0, planpb.Node_RIGHT},
+		{"computed payload", narrow, "p.note", "", 24, planpb.Node_RIGHT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := optimizeTPCHWithStats(t, "select "+tc.left+", "+tc.right+" from ("+
+				"select l_partkey, l_comment from partsupp join lineitem on ps_suppkey = l_suppkey "+
+				"where ps_availqty < 10 and l_shipdate = date '1995-03-15') x left join ("+
+				"select p_partkey, p_size, p_comment, repeat(p_comment, 100) as note from part where p_size = 1) p "+
+				"on p.p_partkey = x.l_partkey"+tc.on, map[string]float64{"p_size": 40},
+				wideProduct, map[string]float64{"p_comment": tc.bytes})
+			var joins []planpb.Node_JoinType
+			for _, n := range query.Nodes {
+				if n.NodeType == planpb.Node_JOIN && n.JoinType != planpb.Node_INNER {
+					joins = append(joins, n.JoinType)
+				}
+			}
+			require.Equal(t, []planpb.Node_JoinType{tc.want}, joins)
+		})
+	}
+}
+
+// Through the whole planner: the shape of LSQB query 9, which the check is
+// for. It counts the friends of friends that are not friends, with a product of
+// two hops and the interests of the last person. partsupp stands in for the
+// friendships and lineitem for the interests. The hash table must be on the
+// friendships, of which only the two keys are read.
+func TestRightJoinBuildSideOfTwoHopsThroughPlanner(t *testing.T) {
+	query := optimizeTPCHWithStats(t, "select count(*) from partsupp k1 "+
+		"join partsupp k2 on k1.ps_suppkey = k2.ps_partkey join lineitem i on i.l_partkey = k2.ps_suppkey "+
+		"where k1.ps_partkey <> k2.ps_suppkey and not exists (select 1 from partsupp k3 "+
+		"where k3.ps_partkey = k1.ps_partkey and k3.ps_suppkey = k2.ps_suppkey)",
+		map[string]float64{"ps_partkey": 1e6, "ps_suppkey": 1e6, "l_partkey": 1e6},
+		map[string]float64{"ps_comment": 1000})
+	anti := 0
+	for _, n := range query.Nodes {
+		if n.NodeType == planpb.Node_JOIN && n.JoinType == planpb.Node_ANTI {
+			anti++
+			require.False(t, n.IsRightJoin)
+		}
+	}
+	require.Equal(t, 1, anti)
+}
+
+// The memory of a hash side depends on the columns that are read above the
+// join. When these are not known, the ordinary choice stands.
+func TestRightJoinBuildSideNeedsKnownReaders(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		above []planpb.Node_NodeType // from the join to the root of the step
+		step  bool
+		right bool
+	}{
+		{"projection", []planpb.Node_NodeType{planpb.Node_PROJECT}, true, false},
+		{"filter below a projection", []planpb.Node_NodeType{planpb.Node_FILTER, planpb.Node_PROJECT}, true, false},
+		{"lock", []planpb.Node_NodeType{planpb.Node_LOCK_OP}, true, true},
+		{"filter below a lock", []planpb.Node_NodeType{planpb.Node_FILTER, planpb.Node_LOCK_OP}, true, true},
+		{"projection hides the join from a lock", []planpb.Node_NodeType{planpb.Node_PROJECT, planpb.Node_LOCK_OP}, true, false},
+		{"not part of a step", []planpb.Node_NodeType{planpb.Node_PROJECT}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := graphPlanBuilder(t, planpb.Node_LEFT, 450_000, 10_000)
+			builder.qry.Steps = nil
+			root := int32(5)
+			for _, nodeType := range tc.above {
+				node := &planpb.Node{NodeId: root + 1, NodeType: nodeType, Children: []int32{root}}
+				builder.qry.Nodes = append(builder.qry.Nodes, node)
+				root = node.NodeId
+			}
+			if tc.step {
+				builder.qry.Steps = []int32{root}
+			}
+			builder.determineBuildAndProbeSide(5, false)
+			require.Equal(t, tc.right, builder.qry.Nodes[5].IsRightJoin)
 		})
 	}
 }

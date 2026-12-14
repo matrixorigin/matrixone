@@ -2747,6 +2747,131 @@ func (builder *QueryBuilder) groupKeyCeiling(node *plan.Node, key *plan.Expr) fl
 	return math.Inf(1)
 }
 
+// needsMoreBuildMemory reports whether a hash table on the left input of a join
+// takes at least as much memory as one on the right input, for the given rows.
+// Each row takes a cell, and its columns that the join or a node above it
+// reads. A width the statistics do not give counts against the right input.
+func (builder *QueryBuilder) needsMoreBuildMemory(join *plan.Node, leftRows, rightRows float64) bool {
+	reads := make(map[[2]int32]int)
+	countNodeColRefs(join, reads)
+	found := false
+	for _, rootID := range builder.qry.Steps {
+		inStep, _, known := builder.countColRefsAbove(rootID, join.NodeId, reads)
+		if !known {
+			return false
+		}
+		found = found || inStep
+	}
+	if !found {
+		return false
+	}
+	return leftRows*builder.buildRowBytes(join.Children[0], reads, 0) >=
+		rightRows*builder.buildRowBytes(join.Children[1], reads, math.Inf(1))
+}
+
+// countColRefsAbove counts the references of the nodes between nodeID and a
+// join below it that can read the output of that join. A projection or an
+// aggregate reads it for the last time and hides it from the nodes above.
+// known is false when another kind of node can read it, perhaps by position.
+func (builder *QueryBuilder) countColRefsAbove(nodeID, joinID int32, reads map[[2]int32]int) (found, hidden, known bool) {
+	if nodeID == joinID {
+		return true, false, true
+	}
+	node := builder.qry.Nodes[nodeID]
+	visible := false
+	for _, childID := range node.Children {
+		below, hiddenBelow, knownBelow := builder.countColRefsAbove(childID, joinID, reads)
+		if !knownBelow {
+			return true, false, false
+		}
+		found = found || below
+		visible = visible || below && !hiddenBelow
+	}
+	if !visible {
+		return found, true, true
+	}
+	switch node.NodeType {
+	case plan.Node_PROJECT, plan.Node_AGG:
+		hidden = true
+	case plan.Node_JOIN, plan.Node_FILTER, plan.Node_SORT, plan.Node_PARTITION, plan.Node_WINDOW:
+	default:
+		return true, false, false
+	}
+	countNodeColRefs(node, reads)
+	return true, hidden, true
+}
+
+// buildRowBytes is the memory a hash table on a node takes for each row: a hash
+// cell and the columns of the node that are read. unknown is the width of a
+// column that the statistics do not give.
+func (builder *QueryBuilder) buildRowBytes(nodeID int32, reads map[[2]int32]int, unknown float64) float64 {
+	const cell = 16 // of an integer key, the smallest one
+	owners := make(map[int32]*plan.Node)
+	var collect func(int32)
+	collect = func(id int32) {
+		node := builder.qry.Nodes[id]
+		for _, tag := range node.BindingTags {
+			owners[tag] = node
+		}
+		for _, childID := range node.Children {
+			collect(childID)
+		}
+	}
+	collect(nodeID)
+
+	bytes := float64(cell)
+	for col := range reads {
+		if owners[col[0]] == nil {
+			continue
+		}
+		if width, ok := builder.columnBytes(owners, col[0], col[1]); ok {
+			bytes += width
+		} else {
+			bytes += unknown
+		}
+	}
+	return bytes
+}
+
+// columnBytes returns the bytes a column takes in memory for each row, and
+// whether they are known: the size of a fixed-size type, or else the average of
+// the table column that it passes on.
+func (builder *QueryBuilder) columnBytes(owners map[int32]*plan.Node, tag, pos int32) (float64, bool) {
+	node := owners[tag]
+	if node == nil || pos < 0 {
+		return 0, false
+	}
+	var exprs []*plan.Expr
+	switch {
+	case node.NodeType == plan.Node_TABLE_SCAN:
+		if node.TableDef == nil || int(pos) >= len(node.TableDef.Cols) {
+			return 0, false
+		}
+		if width, ok := fixedTypeRetainedBytes(types.T(node.TableDef.Cols[pos].Typ.Id)); ok {
+			return width, true
+		}
+		// No size in the statistics means that it is missing.
+		width, ok := builder.estimatedTableScanColumnRetainedBytes(node, pos)
+		return max(width, types.VarlenaSize), ok && width > 0
+	case node.NodeType == plan.Node_PROJECT:
+		exprs = node.ProjectList
+	case node.NodeType == plan.Node_AGG && tag == node.BindingTags[0]:
+		exprs = node.GroupBy
+	case node.NodeType == plan.Node_AGG && len(node.BindingTags) > 1 && tag == node.BindingTags[1]:
+		exprs = node.AggList
+	}
+	if int(pos) >= len(exprs) {
+		return 0, false
+	}
+	if width, ok := fixedTypeRetainedBytes(types.T(exprs[pos].Typ.Id)); ok {
+		return width, true
+	}
+	if col := exprs[pos].GetCol(); col != nil {
+		return builder.columnBytes(owners, col.RelPos, col.ColPos)
+	}
+	return 0, false
+}
+
 func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive bool) {
 	if builder.optimizerHints != nil && builder.optimizerHints.joinOrdering != 0 {
 		return
@@ -2882,13 +3007,16 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		// left input is such a product, compare fan-out aware sizes and keep the
 		// product on the probe side unless it is still the smaller input. The
 		// right input then becomes the hash side, so its size must be known too:
-		// otherwise the ordinary choice stands. This check only ever removes a
+		// otherwise the ordinary choice stands. So it does when the right input
+		// has fewer rows but needs more memory. This check only ever removes a
 		// right-sided choice, on the estimates of the current pass; it never
 		// makes one.
 		if node.IsRightJoin {
-			if leftFanout := builder.fanoutAwareRows(node.Children[0]); leftFanout > leftBuildRows &&
-				leftFanout*1.2 >= builder.fanoutCeilingRows(node.Children[1]) {
-				node.IsRightJoin = false
+			if leftFanout := builder.fanoutAwareRows(node.Children[0]); leftFanout > leftBuildRows {
+				rightCeiling := builder.fanoutCeilingRows(node.Children[1])
+				if leftFanout*1.2 >= rightCeiling && builder.needsMoreBuildMemory(node, leftFanout*1.2, rightCeiling) {
+					node.IsRightJoin = false
+				}
 			}
 		}
 
