@@ -725,16 +725,8 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 func mysqlSpecialOrderTypeReversible(typ *plan.Type) bool {
 	switch {
 	case isSetPlanType(typ):
-		values, err := types.NormalizeSetValues(strings.Split(typ.Enumvalues, ","), typ.EnumCollation)
-		if err != nil {
-			return false
-		}
-		for _, value := range values {
-			if value == "" {
-				return false
-			}
-		}
-		return true
+		domain, err := types.NewSetDomain(typ.Enumvalues, typ.EnumCollation)
+		return err == nil && domain.DisplayReversible()
 	case isEnumPlanType(typ):
 		values, err := types.DecodeEnumMembers(typ.Enumvalues, typ.EnumEncoding)
 		if err != nil {
