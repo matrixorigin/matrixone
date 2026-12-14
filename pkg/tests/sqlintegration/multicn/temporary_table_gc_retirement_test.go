@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
@@ -82,10 +83,16 @@ func TestTemporaryTableGCCleansLocalOrphanAfterGracefulCNRetirement(t *testing.T
 	const schema = "temp_gc_retirement"
 	const alias = "orphan_t"
 	conn := openTempGCConnection(t, ctx, survivor)
-	// Catalog writes can encounter a retired lock binding until the TN
-	// invalidates it. Wait for the setup statements, then run GC just once.
+	// The DROP takes the snapshot lifecycle gate, whose lock binding may
+	// still point to the retired CN after the setup DDL has succeeded.
+	// Establish that the surviving CN can acquire the gate before running GC.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		_, err := conn.ExecContext(ctx, "create database if not exists "+schema)
+		var feature string
+		err := conn.QueryRowContext(ctx, catalog.SnapshotLifecycleSharedGateSQL).Scan(&feature)
+		if !assert.NoError(c, err) || !assert.Equal(c, catalog.SnapshotLifecycleFeatureCode, feature) {
+			return
+		}
+		_, err = conn.ExecContext(ctx, "create database if not exists "+schema)
 		if assert.NoError(c, err) {
 			_, err = conn.ExecContext(ctx, "create temporary table if not exists "+schema+"."+alias+"(v int)")
 			assert.NoError(c, err)
