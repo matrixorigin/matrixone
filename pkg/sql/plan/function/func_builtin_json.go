@@ -2037,6 +2037,10 @@ func (op *opBuiltInJsonType) jsonType(params []*vector.Vector, result vector.Fun
 			}
 		}
 		tn := bj.TYPE()
+		if bj.Type == bytejson.TpCodeUint64 {
+			// MySQL exposes J_UINT here without changing ByteJson's physical type label.
+			tn = "UNSIGNED INTEGER"
+		}
 		if tn == "LITERAL" {
 			if bj.Data[0] == bytejson.LiteralNull {
 				tn = "NULL"
