@@ -768,9 +768,10 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 					l.removeOwnerLocalWaitEdgeLocked(c.w)
 					c.w = nil
 				}
-				// Only an owner-routed exact request may promote on re-entry.
-				// A proxy representative can still stand for other shared holders.
-				if newHolder || (c.opts.ExactRows && c.opts.Mode == pb.LockMode_Exclusive) {
+				// tryHold admits an upgrade only for the sole remaining reader.
+				// Persist that change without charging a second grant. A read
+				// by an exclusive holder must never downgrade the stored mode.
+				if newHolder || c.opts.Mode == pb.LockMode_Exclusive {
 					if updated, changed := lock.setMode(c.opts.Mode); changed {
 						l.mu.store.Add(key, updated)
 						// Range lock is stored as two entries (start + end) with

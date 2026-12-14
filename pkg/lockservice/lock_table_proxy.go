@@ -79,6 +79,18 @@ func (lp *localLockTableProxy) lock(
 		ownerOnly = requiresOwner
 		h.proxyOwnerOnly[bind.Table] = ownerOnly
 	}
+	// A cached grant represents several transactions at the owner. Even
+	// promoting the only current reader would let a later proxy reader
+	// join an exclusive lock. SQL locking reads pin the owner route up
+	// front. Refuse in-place conversion of an existing proxy grant.
+	if routed && !ownerOnly && options.Mode == pb.LockMode_Exclusive && lp.hasCachedGrant(txn, rows, options.Granularity) {
+		if options.Policy == pb.WaitPolicy_FastFail {
+			cb(pb.Result{}, moerr.NewLockConflict(ctx))
+		} else {
+			cb(pb.Result{}, moerr.NewTxnNeedRetry(ctx))
+		}
+		return
+	}
 	if ownerOnly || options.Mode != pb.LockMode_Shared {
 		lp.remote.lock(ctx, txn, rows, options, cb)
 		return
@@ -165,6 +177,31 @@ func (lp *localLockTableProxy) lock(
 		lp.mu.Unlock()
 	}
 	cb(r, err)
+}
+
+func (lp *localLockTableProxy) hasCachedGrant(txn *activeTxn, rows [][]byte, granularity pb.Granularity) bool {
+	lp.mu.RLock()
+	defer lp.mu.RUnlock()
+	if granularity == pb.Granularity_Range {
+		for key, v := range lp.mu.holders {
+			if _, held := v.lastExcept(txn); held {
+				for i := 1; i < len(rows); i += 2 {
+					if string(rows[i-1]) <= key && key <= string(rows[i]) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	for _, row := range rows {
+		if v := lp.mu.holders[string(row)]; v != nil {
+			if _, held := v.lastExcept(txn); held {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (lp *localLockTableProxy) unlock(

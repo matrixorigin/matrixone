@@ -1123,7 +1123,9 @@ func TestProxySharedHandoffAllowsAnotherReader(t *testing.T) {
 		defer func() { require.NoError(t, client.Unlock(ctx, follower, timestamp.Timestamp{})) }()
 		exclusive := shared.WithMode(pb.LockMode_Exclusive)
 		_, err = client.Lock(ctx, table, rows, leader, exclusive)
-		require.NoError(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+		_, err = client.Lock(ctx, table, [][]byte{{0}, {2}}, follower, newTestRangeExclusiveOptions())
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
 		require.NoError(t, client.Unlock(ctx, leader, timestamp.Timestamp{}))
 
 		_, err = owner.Lock(ctx, table, rows, reader, shared)
@@ -1175,5 +1177,37 @@ func TestProxyExactRowsUseOwnerThroughUnlock(t *testing.T) {
 		_, err = owner.Lock(ctx, table, rows, writer, exclusive)
 		require.NoError(t, err)
 		require.NoError(t, owner.Unlock(ctx, writer, timestamp.Timestamp{}))
+	})
+}
+
+func TestProxySQLSharedPromotionUsesOwner(t *testing.T) {
+	const table = uint64(19)
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx := t.Context()
+		owner, client := ss[0], ss[1]
+		client.cfg.EnableRemoteLocalProxy = true
+		rows := [][]byte{{1}}
+		leader, follower, reader := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		shared := newTestRowSharedOptions()
+		shared.Policy = pb.WaitPolicy_FastFail
+		shared.BypassLocalProxy = true
+		_, err := owner.Lock(ctx, table, rows, reader, shared)
+		require.NoError(t, err)
+		require.NoError(t, owner.Unlock(ctx, reader, timestamp.Timestamp{}))
+		for _, txn := range [][]byte{leader, follower} {
+			_, err = client.Lock(ctx, table, rows, txn, shared)
+			require.NoError(t, err)
+		}
+		write := newTestRowExclusiveOptions()
+		write.Policy = pb.WaitPolicy_FastFail
+		_, err = client.Lock(ctx, table, rows, leader, write)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+		require.NoError(t, client.Unlock(ctx, follower, timestamp.Timestamp{}))
+		_, err = client.Lock(ctx, table, rows, leader, write)
+		require.NoError(t, err)
+		_, err = owner.Lock(ctx, table, rows, reader, shared)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+		require.NoError(t, client.Unlock(ctx, leader, timestamp.Timestamp{}))
+		require.NoError(t, owner.Unlock(ctx, reader, timestamp.Timestamp{}))
 	})
 }

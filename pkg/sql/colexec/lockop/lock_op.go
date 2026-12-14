@@ -799,6 +799,8 @@ func doLock(
 	}
 
 	txn := txnOp.Txn()
+	// A locking read may later upgrade to a write. The owner must see
+	// every reader, even when a CN caches shared locks behind one txn.
 	options := lock.LockOptions{
 		Granularity:      g,
 		Policy:           proc.GetWaitPolicy(),
@@ -807,7 +809,7 @@ func doLock(
 		Sharding:         opts.sharding,
 		Group:            opts.group,
 		SnapShotTs:       txnOp.CreateTS(),
-		BypassLocalProxy: txnOp.TxnOptions().CatalogMaintenance(),
+		BypassLocalProxy: opts.mode == lock.LockMode_Shared || txnOp.TxnOptions().CatalogMaintenance(),
 	}
 	if opts.requireExactRows {
 		options = options.WithExactRows()
