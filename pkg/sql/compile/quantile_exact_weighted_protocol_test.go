@@ -50,6 +50,7 @@ func TestPreflightQuantileExactWeightedConfigsReturnsPreparedValueError(t *testi
 		context.Background(), registryName,
 		[]*planpb.Expr{value, weight, level})
 	require.NoError(t, err)
+	require.NoError(t, plan2.SplitAggregateConfig(context.Background(), bound.GetF()))
 	node := &planpb.Node{AggList: []*planpb.Expr{bound}}
 
 	check := func(param []byte, isNull bool) error {
@@ -77,7 +78,7 @@ func TestPreflightQuantileExactWeightedConfigsReturnsPreparedValueError(t *testi
 	proc.SetPrepareParams(params)
 	require.NoError(t, preflightPercentileConfigs(node, proc),
 		"the same prepared aggregate must remain reusable after rejected executions")
-	args, config, err := constructQuantileExactWeightedConfig(bound.GetF(), proc)
+	args, config, err := constructAggregateConfigWithError(bound.GetF(), proc)
 	require.NoError(t, err)
 	require.Len(t, args, 2,
 		"only the level is stripped; value and weight stay as data arguments")
@@ -98,7 +99,8 @@ func TestPreflightQuantileExactWeightedConfigsReturnsPreparedValueError(t *testi
 		context.Background(), registryName,
 		[]*planpb.Expr{value, weight, constLevel})
 	require.NoError(t, err)
-	args, config, err = constructQuantileExactWeightedConfig(constBound.GetF(), proc)
+	require.NoError(t, plan2.SplitAggregateConfig(context.Background(), constBound.GetF()))
+	args, config, err = constructAggregateConfigWithError(constBound.GetF(), proc)
 	require.NoError(t, err)
 	require.Len(t, args, 2)
 	require.Equal(t, aggexec.EncodeQuantileExactWeightedConfig([]byte("0.5")), config)
@@ -107,8 +109,8 @@ func TestPreflightQuantileExactWeightedConfigsReturnsPreparedValueError(t *testi
 	// aggregate's own diagnostic.
 	_, _, err = constructQuantileExactWeightedConfig(&planpb.Function{
 		Func: &planpb.ObjectRef{ObjName: plan2.NameQuantileExactWeighted},
-		Args: []*planpb.Expr{value, level},
-	}, proc)
+		Args: []*planpb.Expr{value},
+	}, level, proc)
 	require.ErrorContains(t, err,
 		"quantileExactWeighted requires a value, a weight, and a level argument")
 

@@ -27,7 +27,7 @@ func sumPushdownInput(expr *plan.Expr) *plan.Expr {
 		return nil
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != "sum" ||
+	if !IsBuiltinFunction(fn, function.SUM) ||
 		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || fn.Args[0] == nil {
 		return nil
 	}
@@ -413,7 +413,7 @@ func addAnyValue(expr *plan.Expr, agg *plan.Node, builder *QueryBuilder) {
 	idx := -1
 	for i := range agg.AggList {
 		fun, _ := agg.AggList[i].Expr.(*plan.Expr_F)
-		if fun.F.Func.ObjName != "any_value" {
+		if !IsBuiltinFunction(fun.F, function.ANY_VALUE) {
 			continue
 		}
 		colAgg := fun.F.Args[0].Expr.(*plan.Expr_Col)

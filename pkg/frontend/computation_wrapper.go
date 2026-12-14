@@ -1990,7 +1990,8 @@ func initExecuteStmtParamWithResolverInSession(
 			// A physical specialization built there retains its process and
 			// compiler callbacks; never publish that topology on the caller's
 			// handle. The caller can cache a fresh specialization itself.
-			cacheable := !executionSes.IsBackgroundSession() && bound.DiagnosticFree && !bound.ValueDependent && planReuse(false, bound.Plan, ordinaryPlanGeneration).reusable &&
+			cacheable := !executionSes.IsBackgroundSession() && bound.DiagnosticFree && !bound.ValueDependent &&
+				!planDependsOnPropertyGraph(bound.Plan.GetQuery()) && planReuse(false, bound.Plan, ordinaryPlanGeneration).reusable &&
 				!prepareStmt.hasPaginationParams && !prepareStmt.hasPercentileParams && !prepareStmt.hasEwmParams
 			switch prepareStmt.PrepareStmt.(type) {
 			case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:

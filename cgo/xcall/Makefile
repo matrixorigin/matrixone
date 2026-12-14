@@ -17,7 +17,7 @@ OPT_LV := -O3 -ffast-math -ftree-vectorize -funroll-loops
 THIRDPARTY_DIR := ../../thirdparties/install
 CFLAGS = -std=c11 -g $(OPT_LV) -Wall -Werror -fPIC -fvisibility=hidden -I$(THIRDPARTY_DIR)/include
 OBJS := xcall_sdk.o l2distance.o xcall_test_kernels.o usearch_search.o
-LDFLAGS := -lm -L$(THIRDPARTY_DIR)/lib -lusearch_c
+LDFLAGS := -lm -L$(THIRDPARTY_DIR)/lib -lusearch_c -lpbitmap
 TARGET_LIB := xcall_sdk.so
 
 ifeq ($(UNAME_S),Darwin)

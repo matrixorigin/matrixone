@@ -81,7 +81,7 @@ func plainDomainAggregate(n *plan.Node) bool {
 	for _, agg := range n.AggList {
 		fn := agg.GetF()
 		if fn == nil || fn.Func == nil || uint64(fn.Func.Obj)&function.Distinct != 0 ||
-			len(fn.AggConfig) != 0 || fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE {
+			fn.AggConfig != nil {
 			return false
 		}
 		functionID, _ := function.DecodeOverloadID(fn.Func.Obj)
@@ -249,7 +249,7 @@ func (builder *QueryBuilder) outerDomainProbeIsTotal(agg *plan.Node) bool {
 			continue
 		}
 		fn := expr.GetF()
-		if fn == nil || fn.Func == nil || fn.Func.ObjName != "sum" || len(fn.Args) != 1 {
+		if !IsBuiltinFunction(fn, function.SUM) || len(fn.Args) != 1 {
 			return false
 		}
 		arg, result := types.T(fn.Args[0].Typ.Id), types.T(expr.Typ.Id)

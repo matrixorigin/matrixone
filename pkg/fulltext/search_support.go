@@ -18,7 +18,6 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -29,13 +28,14 @@ import (
 // execution.
 const ZeroRelevanceGuardExpr = "zero_relevance_guard"
 
-// BuildMembershipFilter converts the serialized primary-key vector of a
-// unique-join-keys runtime filter into a docfilter membership payload.
-func BuildMembershipFilter(proc *process.Process, keys *keycodec.KeyPayload) ([]byte, error) {
-	if keys.Rows() == 0 {
-		return nil, nil
+// BuildMembershipFilter serializes the membership filter of a membership runtime
+// filter into a docfilter membership payload, reserved with the CN memory admission.
+// release returns the reservation once the payload is no longer held.
+func BuildMembershipFilter(proc *process.Process, filter docfilter.MembershipFilter) (payload []byte, release func(), err error) {
+	if filter == nil {
+		return nil, nil, nil
 	}
-	return docfilter.BuildKeysWithMemoryAdmission(proc.Ctx, keys, docfilter.AdmissionForService(proc.GetService()))
+	return docfilter.MarshalWithMemoryAdmission(filter, docfilter.AdmissionForService(proc.GetService()))
 }
 
 // CheckZeroRelevanceGuard evaluates the folded zero-relevance guard of a MATCH

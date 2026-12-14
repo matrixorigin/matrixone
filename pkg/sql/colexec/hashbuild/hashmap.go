@@ -74,9 +74,6 @@ type HashmapBuilder struct {
 	budget                    *process.ExecutionResourceGeneration
 	keyExprs                  []*plan.Expr
 	joinDiagnostic            *colexec.DeferredJoinDiagnostic
-	// retainedSpillTailSelected is the logical spill materialization of the
-	// one partial CopyIntoBatches tail. It avoids rescanning that growing tail.
-	retainedSpillTailSelected uint64
 	// Exact runtime-filter keys are an optional owner inside the mandatory
 	// JoinMap build. The fallback bit is observed by HashBuild for diagnostics.
 	//
@@ -152,7 +149,6 @@ func (hb *HashmapBuilder) GetJoinMap(mp *mpool.MPool) *message.JoinMap {
 	hb.StrHashMap = nil
 	hb.DelRows = nil
 	hb.Batches.Reset()
-	hb.retainedSpillTailSelected = 0
 	// Iterators are producer scratch and are not part of JoinMap ownership.
 	hb.detachAndPruneCachedIterators()
 	hb.freeIgnoreRows(mp)
@@ -292,7 +288,6 @@ func (hb *HashmapBuilder) Reset(proc *process.Process, hashTableHasNotSent bool)
 	hb.InputBatchRowCount = 0
 	hb.HasNullKey = false
 	hb.Batches.Reset()
-	hb.retainedSpillTailSelected = 0
 	hb.IntHashMap = nil
 	hb.StrHashMap = nil
 	hb.freeIgnoreRows(proc.Mp())
@@ -320,7 +315,6 @@ func (hb *HashmapBuilder) Free(proc *process.Process) {
 	hb.needDupVec = false
 	hb.HasNullKey = false
 	hb.Batches.Reset()
-	hb.retainedSpillTailSelected = 0
 	hb.IntHashMap = nil
 	hb.StrHashMap = nil
 	hb.FreeExecutors()
@@ -368,7 +362,6 @@ func (hb *HashmapBuilder) FreeHashMapAndBatches(proc *process.Process) {
 	mpool.FreeSlice(proc.Mp(), hb.batchRowEnds)
 	hb.batchRowEnds = nil
 	hb.Batches.Clean(proc.Mp())
-	hb.retainedSpillTailSelected = 0
 	hb.freeIgnoreRows(proc.Mp())
 	hb.freeDelRows(proc.Mp())
 	colexec.FreeOperatorMPool(&hb.bufMP)

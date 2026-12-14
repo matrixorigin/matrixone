@@ -26,6 +26,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
+
 	"github.com/stretchr/testify/assert"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -44,6 +47,7 @@ import (
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	offsetop "github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
@@ -144,22 +148,42 @@ func TestBroadcastJoinUsesHashAfterPreparedDiagnosticProof(t *testing.T) {
 	assertDependentAlgorithm(vm.LoopJoin)
 }
 
-func TestHasOrderedGroupConcat(t *testing.T) {
-	ordered := &plan.Node{
-		AggList: []*plan.Expr{{
+func TestHasSingleStageAggregate(t *testing.T) {
+	agg := func(name string, id int64, config *plan.AggregateConfig) *plan.Node {
+		return &plan.Node{AggList: []*plan.Expr{{
 			Expr: &plan.Expr_F{F: &plan.Function{
-				Func:          &plan.ObjectRef{ObjName: "group_concat"},
-				AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+				Func:      &plan.ObjectRef{ObjName: name, Obj: id},
+				AggConfig: config,
 			}},
-		}},
+		}}}
 	}
-	require.True(t, hasOrderedGroupConcat(ordered))
+	var none *plan.AggregateConfig
+	ordered := testOrderedGroupConcatConfig()
+	unordered := &plan.AggregateConfig{Kind: &plan.AggregateConfig_GroupConcat{
+		GroupConcat: &plan.GroupConcatConfig{Separator: ","},
+	}}
 
-	ordered.GroupBy = []*plan.Expr{{}}
-	require.True(t, hasOrderedGroupConcat(ordered))
-	ordered.GroupBy = nil
-	ordered.AggList[0].GetF().AggConfigType = plan.AggregateConfigType_AGG_CONFIG_NONE
-	require.False(t, hasOrderedGroupConcat(ordered))
+	// GROUP_CONCAT is single-stage only with an ORDER BY.
+	require.True(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, ordered)))
+	require.False(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, none)))
+	require.False(t, hasSingleStageAggregate(agg("group_concat", aggexec.AggIdOfGroupConcat, unordered)))
+	// Ordered-set aggregates always are, in their DISTINCT form too.
+	for _, id := range []int64{
+		aggexec.AggIdOfPercentileCont, aggexec.AggIdOfPercentileDisc,
+		aggexec.AggIdOfQuantileExactWeighted,
+	} {
+		require.True(t, hasSingleStageAggregate(agg("", id, none)), "aggregate %d", id)
+		require.True(t, hasSingleStageAggregate(
+			agg("", int64(uint64(id)|function.Distinct), none)), "aggregate %d", id)
+	}
+	require.False(t, hasSingleStageAggregate(agg("sum", aggexec.AggIdOfSum, none)))
+	// The id decides, not the name.
+	require.False(t, hasSingleStageAggregate(agg("percentile_cont", aggexec.AggIdOfSum, none)))
+	require.True(t, hasSingleStageAggregate(agg("sum", aggexec.AggIdOfPercentileCont, none)))
+	// An aggregate without traits, such as a UDA, runs in one stage.
+	require.True(t, hasSingleStageAggregate(agg("my_agg", 9999<<32, none)))
+	require.False(t, hasSingleStageAggregate(nil))
+	require.False(t, hasSingleStageAggregate(&plan.Node{AggList: []*plan.Expr{{}}}))
 }
 
 func TestCompileResetRejectsAPTopology(t *testing.T) {
@@ -2788,9 +2812,7 @@ func TestCompilePreparedApproxPercentilePreflightsBeforeChildScope(t *testing.T)
 				context.Background(), plan2.NameApproxPercentile,
 				[]*plan.Expr{value, percentile})
 			require.NoError(t, err)
-			if test.descending {
-				bound.GetF().AggConfig = []byte{1}
-			}
+			percentileConfigOf(bound.GetF()).Descending = test.descending
 
 			child := &plan.Node{
 				NodeType:    plan.Node_VALUE_SCAN,
@@ -2911,7 +2933,7 @@ func TestCompileShuffleGroupKeepsOrderedSingleOwnerSingleStage(t *testing.T) {
 			Func: &plan.ObjectRef{
 				ObjName: plan2.NameGroupConcat,
 			},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}}
 	scope := newShuffleGroupInputScope(t, 1)
@@ -2962,13 +2984,14 @@ func TestCompileShuffleGroupSupportsOrderedGroupConcat(t *testing.T) {
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{
 				ObjName: plan2.NameGroupConcat,
+				Obj:     aggexec.AggIdOfGroupConcat,
 			},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}}
 	scope := newShuffleGroupInputScope(t, 1)
 
-	require.True(t, hasOrderedGroupConcat(aggNode))
+	require.True(t, hasSingleStageAggregate(aggNode))
 	result := c.compileShuffleGroup(aggNode, []*Scope{scope}, nodes)
 
 	require.Len(t, result, 16)
@@ -3049,6 +3072,7 @@ func TestCompileOrderedSetPercentileUsesSingleStageForNonShuffleMerge(t *testing
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{
 				ObjName: plan2.NamePercentileCont,
+				Obj:     aggexec.AggIdOfPercentileCont,
 			},
 			Args: []*plan.Expr{
 				aggNode.GroupBy[0],
@@ -3059,7 +3083,7 @@ func TestCompileOrderedSetPercentileUsesSingleStageForNonShuffleMerge(t *testing
 	scope1 := newShuffleGroupInputScope(t, 1)
 	scope2 := newShuffleGroupInputScope(t, 1)
 
-	require.True(t, hasOrderedSetPercentile(aggNode))
+	require.True(t, hasSingleStageAggregate(aggNode))
 	result := c.compileOrderedAggregateSingleStage(aggNode, []*Scope{scope1, scope2}, nodes)
 
 	require.Len(t, result, 1)
@@ -4286,4 +4310,40 @@ func TestCompileODKUSourceOrderBoundaries(t *testing.T) {
 	require.Same(t, ordered[0], result[0])
 	require.Equal(t, vm.PreInsertUnique, result[0].RootOp.OpType())
 	require.Same(t, sorted, result[0].RootOp.GetOperatorBase().GetChildren(0))
+}
+
+func TestMembershipCollectorsOnlyOnTheHashBuildNode(t *testing.T) {
+	nodes := engine.Nodes{{Id: "local", Addr: "127.0.0.1:6101", Mcpu: 2}, {Id: "remote", Addr: "127.0.0.1:6102", Mcpu: 2}}
+	for _, tc := range []struct {
+		name string
+		node int
+	}{{"local-control", 0}, {"remote-build-and-probe", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, nodes)
+			col := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+			join := hashjoin.NewArgument()
+			join.EqConds = [][]*plan.Expr{{col}, {col}}
+			spec := &plan.RuntimeFilterSpec{UseMembershipFilter: true, MustApply: true, Expr: col}
+			join.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{spec}
+			probe := newShuffleJoinTestScope(t, nodes[tc.node], 1)
+			probe.setRootOperator(join)
+			builds := []*Scope{newShuffleJoinTestScope(t, nodes[tc.node], 1), newShuffleJoinTestScope(t, nodes[tc.node], 1)}
+			node := &plan.Node{RuntimeFilterBuildList: []*plan.RuntimeFilterSpec{spec}}
+			c.compileBuildSideForBroadcastJoin(node, []*Scope{probe}, builds)
+			merged := probe.PreScopes[len(probe.PreScopes)-1]
+			hb := merged.RootOp.(*hashbuild.HashBuild)
+			if tc.node == 0 {
+				require.NotNil(t, hb.MembershipGroup)
+				require.IsType(t, &membershipcollect.MembershipCollect{}, builds[0].RootOp.GetOperatorBase().GetChildren(0))
+			} else {
+				require.True(t, sameExecutionNode(merged.NodeInfo, nodes[0]), "the hash build runs on the coordinator")
+				if hb.MembershipGroup != nil {
+					collector := builds[0].RootOp.GetOperatorBase().GetChildren(0)
+					_, _, err := convertToPipelineInstruction(collector, c.proc, &scopeContext{}, 1)
+					require.NoError(t, err, "a remote build input must be executable on its CN")
+				}
+				require.Nil(t, hb.MembershipGroup, "remote inputs must not collect into the coordinator's local group")
+			}
+		})
+	}
 }

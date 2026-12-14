@@ -32,8 +32,8 @@ select id, category, tag from t where match(body) against('needle') and category
 explain select id, category, tag from t where match(body) against('needle') and category = 1;
 
 -- Competing scores (id 11 > 12 > 13) under LIMIT 1: an in-transaction DELETE or INCLUDE
--- UPDATE leaves the top candidate stale in the index. The base-table join drops it, and the
--- bounded search over-fetches so the next qualifying row still fills the page.
+-- UPDATE leaves the top candidate stale in the index. The base-table join drops it; the
+-- search asks for LIMIT candidates and does not widen, so the page is short (2026-12-11).
 create table rk (id bigint primary key, body text, category int, tag varchar(10));
 insert into rk values (11, 'needle needle needle', 1, 'a'), (12, 'needle needle filler', 1, 'b'), (13, 'needle filler filler', 1, 'c'),
 (14, 'other filler filler', 1, 'd'), (15, 'other other filler', 1, 'e');

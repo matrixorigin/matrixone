@@ -15,8 +15,9 @@
 package aggexec
 
 // EmptyResultKind describes the value produced by an aggregate group that has
-// no input rows. Keep this contract with the aggregate executors so planner
-// rewrites do not maintain a separate function-name whitelist.
+// no input rows (AggregateTraits.EmptyResult). Unsupported means the
+// aggregate has a non-scalar or otherwise non-trivial empty value that a
+// planner rewrite must not synthesize.
 type EmptyResultKind uint8
 
 const (
@@ -25,28 +26,3 @@ const (
 	EmptyResultZero
 	EmptyResultAllBitsSet
 )
-
-// GetEmptyResultKind returns the aggregate executor's empty-input contract.
-// Unsupported means the executor has a non-scalar or otherwise non-trivial
-// empty value that a planner rewrite must not synthesize.
-func GetEmptyResultKind(aggID int64) EmptyResultKind {
-	switch aggID {
-	case AggIdOfCountColumn, AggIdOfCountStar, AggIdOfApproxCount, AggIdOfApproxCountDistinct:
-		return EmptyResultZero
-	case AggIdOfBitAnd:
-		return EmptyResultAllBitsSet
-	case AggIdOfBitOr, AggIdOfBitXor:
-		return EmptyResultZero
-	case AggIdOfAny, AggIdOfAvg, AggIdOfGroupConcat, AggIdOfJsonArrayAgg,
-		AggIdOfJsonObjectAgg, AggIdOfMax, AggIdOfMaxBy, AggIdOfMaxByNonNull,
-		AggIdOfMedian, AggIdOfMin, AggIdOfApproxPercentile, AggIdOfPercentileCont,
-		AggIdOfPercentileDisc, AggIdOfQuantileExactWeighted, AggIdOfStdDevPop,
-		AggIdOfStdDevSample, AggIdOfSum, AggIdOfVarPop, AggIdOfVarSample:
-		return EmptyResultNull
-	case AggIdOfAvgTwCache, AggIdOfAvgTwResult, AggIdOfBitmapConstruct,
-		AggIdOfBitmapOr, AggIdOfHllAdd, AggIdOfHllMerge:
-		return EmptyResultUnsupported
-	default:
-		return EmptyResultUnsupported
-	}
-}

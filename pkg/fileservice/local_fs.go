@@ -353,19 +353,20 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector) (bytesWritten int,
 	}
 
 	// write
-	f, err := os.CreateTemp(
-		l.rootPath,
-		".tmp.*",
-	)
+	exclusive := exclusiveWrite(ctx)
+	var f *os.File
+	if exclusive {
+		f, err = newExclusiveStage(l.rootPath, nativePath)
+	} else {
+		f, err = os.CreateTemp(l.rootPath, ".tmp.*")
+	}
 	if err != nil {
 		return 0, err
 	}
-	exclusive := exclusiveWrite(ctx)
+	owned := true
 	defer func() {
-		if err != nil {
+		if owned {
 			_ = f.Close()
-		}
-		if err != nil || exclusive {
 			_ = os.Remove(f.Name())
 		}
 	}()
@@ -410,12 +411,14 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector) (bytesWritten int,
 	}
 
 	if exclusive {
-		if err := linkLocalFile(f.Name(), nativePath, path.File); err != nil {
+		owned = false
+		if err := publishExclusive(f.Name(), nativePath, path.File); err != nil {
 			return 0, err
 		}
 	} else if err := os.Rename(f.Name(), nativePath); err != nil {
 		return 0, err
 	}
+	owned = false
 
 	if err := l.syncDir(parentDir); err != nil {
 		return 0, err

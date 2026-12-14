@@ -25,6 +25,7 @@ import (
 func TestPlanReuseSeparatesExistingOwners(t *testing.T) {
 	query := func(q *plan.Query) *plan.Plan { return &plan.Plan{Plan: &plan.Plan_Query{Query: q}} }
 	graphAccesses := []*plan.GraphAccess{{DatabaseName: "db", RelationName: "graph"}}
+	graphDependencies := []*plan.ObjectRef{{SchemaName: "db", ObjName: "graph", Db: 1, Obj: 2}}
 	publicationReferences := []*plan.QueryPublicationReference{{SubscriptionName: "sub", PublicationName: "pub"}}
 	for _, tc := range []struct {
 		name       string
@@ -39,8 +40,20 @@ func TestPlanReuseSeparatesExistingOwners(t *testing.T) {
 		{name: "ordinary", plan: query(&plan.Query{}), generation: planReuseDecision{true, true}, logical: true, physical: true},
 		{name: "graph access without scan", plan: query(&plan.Query{GraphAccesses: graphAccesses}), generation: planReuseDecision{valid: true}},
 		{name: "query publication reference without scan", plan: query(&plan.Query{QueryPublicationReferences: publicationReferences}), generation: planReuseDecision{valid: true}},
-		{name: "graph access and query publication reference", plan: query(&plan.Query{
-			GraphAccesses: graphAccesses, QueryPublicationReferences: publicationReferences,
+		{name: "direct graph select", plan: query(&plan.Query{
+			StmtType: plan.Query_SELECT, GraphAccesses: graphAccesses, CatalogDependencies: graphDependencies,
+		}), generation: planReuseDecision{true, true}},
+		{name: "direct graph select with query publication reference", plan: query(&plan.Query{
+			StmtType: plan.Query_SELECT, GraphAccesses: graphAccesses, CatalogDependencies: graphDependencies,
+			QueryPublicationReferences: publicationReferences,
+		}), generation: planReuseDecision{valid: true}},
+		{name: "direct graph select with query publication metadata", plan: query(&plan.Query{
+			StmtType: plan.Query_SELECT, GraphAccesses: graphAccesses, CatalogDependencies: graphDependencies,
+			HasQueryPublicationMetadata: true,
+		}), generation: planReuseDecision{valid: true}},
+		{name: "direct graph select with execution-dependent access", plan: query(&plan.Query{
+			StmtType: plan.Query_SELECT, GraphAccesses: graphAccesses, CatalogDependencies: graphDependencies,
+			ExecutionDependentAccess: true,
 		}), generation: planReuseDecision{valid: true}},
 		{name: "FK action", plan: query(&plan.Query{HasForeignKeyAction: true}), generation: planReuseDecision{true, true}},
 		{name: "view UDF metadata", plan: query(&plan.Query{ViewMetadataDependsOnUdf: true}), generation: planReuseDecision{true, true}, physical: true},

@@ -526,13 +526,11 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 
 var _ IOVectorCache = new(DiskCache)
 
-func (d *DiskCache) Read(
-	ctx context.Context,
-	vector *IOVector,
-) (
-	err error,
-) {
+func (d *DiskCache) Read(ctx context.Context, vector *IOVector) error {
+	return d.read(ctx, vector, nil)
+}
 
+func (d *DiskCache) read(ctx context.Context, vector *IOVector, fill *readDecodeFill) (err error) {
 	if vector.Policy.Any(SkipDiskCacheReads) {
 		return nil
 	}
@@ -736,6 +734,9 @@ func (d *DiskCache) Read(
 						return nil
 					}
 					if readers != nil {
+						if done, err := fill.beforeRead(ctx, vector, entry); err != nil || done {
+							return err
+						}
 						if local, err := d.readEntryFrom(ctx, entry, io.MultiReader(readers...)); err != nil {
 							if local != nil {
 								for _, r := range rs {
@@ -760,9 +761,12 @@ func (d *DiskCache) Read(
 				break
 			}
 			var filled bool
-			downloading, filled, err = d.readFromDownload(ctx, objectKey(), vector.indexTier, entry, vector)
+			downloading, filled, err = d.readFromDownload(ctx, objectKey(), vector.indexTier, entry, vector, fill)
 			if err != nil {
 				return err
+			}
+			if entry.done && !filled {
+				return nil
 			}
 			if filled {
 				entry.done = true
@@ -784,6 +788,9 @@ func (d *DiskCache) Read(
 		if !openedOK {
 			// no file available
 			return nil
+		}
+		if done, err := fill.beforeRead(ctx, vector, entry); err != nil || done {
+			return err
 		}
 		file := opened.file
 

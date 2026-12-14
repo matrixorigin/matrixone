@@ -24,10 +24,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/pierrec/lz4/v4"
 	"github.com/stretchr/testify/require"
@@ -754,18 +756,17 @@ func TestS3FSSharedDecodeDiskFillMemoryEligibility(t *testing.T) {
 			}
 			require.Equal(t, kind == "used", sharedDecodeFillMayStart(m, 3))
 			v := selectedDecodeVector(1)
-			finish, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v)
-			if finish != nil {
-				t.Cleanup(finish)
-			}
-			t.Cleanup(ticket.finish)
+			var fill readDecodeFill
+			finish, err := fs.prepareSharedDecodeInternal(&v, &fill)
 			require.NoError(t, err)
-			require.Equal(t, kind == "used", attempted)
+			t.Cleanup(finish)
+			t.Cleanup(fill.finish)
+			require.NoError(t, fill.join(t.Context(), &v))
 			if kind == "used" {
-				require.NotNil(t, ticket)
-				require.True(t, ticket.leader)
+				require.NotNil(t, fill.ticket)
+				require.True(t, fill.ticket.leader)
 			} else {
-				require.Nil(t, ticket)
+				require.Nil(t, fill.ticket)
 			}
 			afterReserved := m.reservedBytes.Load()
 			require.Equal(t, reserved, afterReserved, "the hint must not reserve capacity")
@@ -889,6 +890,111 @@ func TestS3FSSharedDecodeDiskFill(t *testing.T) {
 			requireDecodeDrained(t, fs.decodedReads)
 		})
 	}
+}
+
+func TestS3FSSharedDecodeDuringPrefetch(t *testing.T) {
+	fs, counters := newSharedDecodeDiskFillFS(t, CacheCallbacks{}, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	storage := &blockingReadObjectStorage{ObjectStorage: fs.server.raw,
+		readStarted: make(chan struct{}), releaseRead: make(chan struct{})}
+	fs.server.raw = storage
+	release := sync.OnceFunc(func() { close(storage.releaseRead) })
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	defer release()
+	prefetched := make(chan error, 1)
+	workers.Go(func() { prefetched <- fs.PrefetchFile(ctx, "columns") })
+	select {
+	case <-storage.readStarted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	const readers = 8
+	var calls atomic.Int32
+	results := make(chan error, readers)
+	for i := range readers {
+		workers.Go(func() {
+			column := i % 2
+			v := selectedDecodeVector(column)
+			v.Entries = v.Entries[column : column+1]
+			defer v.ReleaseReadResultOnError()
+			v.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+				calls.Add(1)
+				return CacheOriginalData(ctx, r, data, a)
+			}
+			err := fs.Read(ctx, &v)
+			if err == nil && string(v.Entries[0].CachedData.Bytes()) != []string{"abc", "def"}[column] {
+				err = errors.New("unexpected cached data")
+			}
+			results <- err
+		})
+	}
+	d := fs.diskCache
+	require.Eventually(t, func() bool {
+		o, _ := d.fileDownload(d.objectKey("columns"), 0, 3)
+		if o == nil {
+			return false
+		}
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return len(o.waiters) == readers
+	}, 5*time.Second, time.Millisecond)
+	release()
+	require.NoError(t, <-prefetched)
+	for range readers {
+		require.NoError(t, <-results)
+	}
+	workers.Wait()
+	require.EqualValues(t, 1, storage.readCount.Load())
+	require.EqualValues(t, 2, counters.FileService.Cache.Disk.Hit.Load(), "one disk read per range")
+	require.EqualValues(t, 2, calls.Load())
+	requireDecodeDrained(t, fs.decodedReads)
+}
+
+func TestS3FSSharedDecodeLateFollowerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		fs, counters := newSharedDecodeDiskFillFS(t, CacheCallbacks{}, false)
+		var routed bool
+		fs.remoteCache = NewRemoteCache(&remoteCacheTestQueryClient{}, func() client.KeyRouter[fscache.CacheKey] {
+			return remoteCacheTestRouter(func(fscache.CacheKey) string {
+				routed = true
+				return "remote"
+			})
+		})
+
+		// Keep the bytes readable through the download, but not the warm index.
+		publishing, resume := make(chan struct{}), make(chan struct{})
+		defer close(resume)
+		fs.diskCache.hooks.beforeFilePublication = func() { close(publishing); <-resume }
+		require.NoError(t, fs.PrefetchFile(ctx, "columns"))
+		<-publishing
+		before := counters.FileService.S3.Get.Load()
+		v := selectedDecodeVector(0)
+		v.Entries = v.Entries[:1]
+		defer v.ReleaseReadResultOnError()
+		leader, err := fs.decodedReads.acquireFill(decodedReadKey{
+			path: v.FilePath, size: 3, decoded: 3, policy: v.Policy, codec: v.Entries[0].DecodeSharing,
+		}, true)
+		require.NoError(t, err)
+		defer leader.finish()
+		follower, cancel := context.WithTimeout(ctx, sharedDecodeFillWait/2)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- fs.Read(follower, &v) }()
+		synctest.Wait()
+		fs.decodedReads.mu.Lock()
+		participants := leader.generation.participants
+		fs.decodedReads.mu.Unlock()
+		err = <-done
+		require.EqualValues(t, 2, participants)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualValues(t, 1, leader.generation.participants)
+		require.False(t, routed)
+		require.Equal(t, before, counters.FileService.S3.Get.Load())
+	})
 }
 
 func TestS3FSSharedDecodeDiskFillFailureIsolation(t *testing.T) {
@@ -1117,9 +1223,11 @@ func TestS3FSSharedDecodeDiskFillSkipsColdPaths(t *testing.T) {
 		disk     bool
 		prefetch bool
 		skipDisk bool
+		partial  bool
 	}{
 		{name: "no disk cache", disk: false},
 		{name: "disk miss", disk: true},
+		{name: "selected range cached but siblings cold", disk: true, partial: true},
 		{name: "skip disk reads", disk: true, prefetch: true, skipDisk: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1132,6 +1240,12 @@ func TestS3FSSharedDecodeDiskFillSkipsColdPaths(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			var started, releaseOnce sync.Once
 			v := selectedDecodeVector(1)
+			if tc.partial {
+				require.NoError(t, fs.diskCache.Update(t.Context(), &IOVector{
+					FilePath: v.FilePath,
+					Entries:  []IOEntry{{Offset: 3, Size: 3, Data: []byte("def")}},
+				}, false))
+			}
 			if tc.skipDisk {
 				v.Policy |= SkipDiskCacheReads
 			}

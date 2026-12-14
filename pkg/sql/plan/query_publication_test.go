@@ -906,12 +906,9 @@ func TestQueryPublicationApproxCountKeepsSourceScan(t *testing.T) {
 			NodeType: planpb.Node_TABLE_SCAN, ObjRef: ctx.objects[table.Name], TableDef: table,
 			QueryPublicationRef: ref,
 		}
-		aggregate := &planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{0}, AggList: []*Expr{{
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &ObjectRef{ObjName: "approx_count"},
-				Args: []*Expr{MakePlan2Int64ConstExprWithType(1)},
-			}},
-		}}}
+		call, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "approx_count", []*Expr{MakePlan2Int64ConstExprWithType(1)})
+		require.NoError(t, err)
+		aggregate := &planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{0}, AggList: []*Expr{call}}
 		builder.appendNode(source, nil)
 		root := builder.appendNode(aggregate, nil)
 		builder.rewriteStarApproxCount(root)

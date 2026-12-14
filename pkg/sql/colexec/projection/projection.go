@@ -90,7 +90,7 @@ func (projection *Projection) Call(proc *process.Process) (vm.CallResult, error)
 	}
 
 	result, err := vm.ChildrenCall(projection.GetChildren(0), proc, analyzer)
-	if err != nil {
+	if err != nil || result.Status == vm.ExecYield {
 		return result, err
 	}
 

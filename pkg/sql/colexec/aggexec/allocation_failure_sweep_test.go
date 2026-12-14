@@ -53,7 +53,7 @@ type allocationFailureCase struct {
 	groupCount      int
 	name, mergeName string
 	id              int64
-	extra           any
+	extra           []byte
 	distinct        bool
 	params          []types.Type
 	build           func(*testing.T, *mpool.MPool, func(*vector.Vector)) []*vector.Vector
