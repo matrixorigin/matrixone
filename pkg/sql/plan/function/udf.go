@@ -71,6 +71,24 @@ type Udf struct {
 	// width and scale validation.
 	PythonArgTypes   []PythonTypeDescriptor `json:"-"`
 	PythonReturnType *PythonTypeDescriptor  `json:"-"`
+	// SQLReturns is the values of a multi-value SQL function, read from its
+	// catalog body by SetCatalogBody.
+	SQLReturns []ReturnValue `json:"-"`
+}
+
+// SetCatalogBody sets the executable body of u from its catalog form raw,
+// with the policies and, for a multi-value SQL function, the values the
+// catalog form carries.
+func (u *Udf) SetCatalogBody(raw string) error {
+	if u.Language == string(tree.SQL) {
+		values, err := DecodeSQLReturns(raw)
+		if err != nil {
+			return err
+		}
+		u.SQLReturns = values
+	}
+	u.Body, u.LegacyPower, u.RadixMagnitude = DecodeUdfCatalogBodyWithRadix(u.Language, raw)
+	return nil
 }
 
 // This header cannot start a valid SQL expression or SELECT. Mark only new
@@ -97,8 +115,10 @@ func DecodeSQLRadixBody(body string) (string, bool) {
 }
 
 // DecodeSQLUdfBodyWithRadix returns the SQL and its two independent policies.
-// The outer radix marker wraps the optional older POW marker.
+// The outer radix marker wraps the optional older POW marker; the values of a
+// multi-value function, when present, wrap both.
 func DecodeSQLUdfBodyWithRadix(body string) (sql string, nullOnNonFinite, magnitude bool) {
+	body, _ = cutSQLReturnsHeader(body)
 	body, magnitude = DecodeSQLRadixBody(body)
 	sql, nullOnNonFinite = strings.CutPrefix(body, sqlUdfPowerNullHeader)
 	return

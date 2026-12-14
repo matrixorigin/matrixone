@@ -6436,6 +6436,23 @@ func bindFuncExprImplUdf(
 				stmt.Free()
 			}
 		}()
+		var valueQuery *tree.Select
+		if returnValues != nil {
+			// select e1, ..., eN: value k is column k of the body.
+			if valueQuery, err = selectSQLUdfValue(b.GetContext(), name, substmts, queryBody, len(returnValues), valueIndex); err != nil {
+				return nil, err
+			}
+			bound := validateBoundResult
+			validateBoundResult = func(expr *plan.Expr) (*plan.Expr, error) {
+				declared := returnValues[valueIndex].Type()
+				if !makeTypeByPlan2Expr(expr).Eq(declared) {
+					if expr, err = appendCastBeforeExpr(b.GetContext(), expr, makePlan2Type(&declared)); err != nil {
+						return nil, err
+					}
+				}
+				return bound(expr)
+			}
+		}
 		if requiresUDFSourceValidation {
 			used := make(map[*plan.Expr]struct{}, len(udfArgs))
 			for _, arg := range udfArgs {
@@ -6502,7 +6519,11 @@ func bindFuncExprImplUdf(
 			}
 			return validateBoundResult(expr)
 		}
-		expr, err := b.impl.BindSubquery(tree.NewSubquery(substmts[0], false), false)
+		query := substmts[0]
+		if valueQuery != nil {
+			query = valueQuery
+		}
+		expr, err := b.impl.BindSubquery(tree.NewSubquery(query, false), false)
 		if err != nil {
 			return nil, err
 		}

@@ -1254,7 +1254,9 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			}
 			// Keep revision validation on the catalog bytes. Decode only the
 			// authoritative executable body after selecting the active revision.
-			udf.Body, udf.LegacyPower, udf.RadixMagnitude = function.DecodeUdfCatalogBodyWithRadix(udf.Language, udf.Body)
+			if err = udf.SetCatalogBody(udf.Body); err != nil {
+				return nil, err
+			}
 			// Known legacy rows contribute their logical signature to overload
 			// ranking. Their body is never eligible for execution.
 			legacyPython := udf.Language == string(tree.PYTHON) && udf.Revision == 0

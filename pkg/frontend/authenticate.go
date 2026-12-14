@@ -12820,7 +12820,7 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	// locks and rechecks the exact identity before publication.
 	fmtctx = tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
 	if cf.ReturnType.Multi() {
-		if !isScript {
+		if isPython {
 			return moerr.NewNotSupportedNoCtxf("%s function returning several values", cf.Language)
 		}
 		retTypeStr = function.MultiReturnTypeName(len(cf.ReturnType.Values))
@@ -12898,6 +12898,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		}
 	} else if !isPython {
 		body = encodeSQLUdfDefinitionBody(cf.Body, sqlMode)
+		returns, returnsErr := multiReturnValues(cf)
+		if returnsErr != nil {
+			return returnsErr
+		}
+		if returns != nil {
+			if body, err = function.EncodeSQLReturnsBody(body, returns); err != nil {
+				return err
+			}
+		}
 	} else {
 		if cf.Import {
 			return moerr.NewNotSupportedNoCtx("Python artifact import requires the immutable artifact catalog")

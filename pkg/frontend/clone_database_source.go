@@ -1059,7 +1059,7 @@ func rewriteCloneSQLFunctionBody(
 	if nullOnNonFinite {
 		rewritten = function.EncodeSQLUdfBody(rewritten)
 	}
-	return function.EncodeSQLRadixBody(rewritten, magnitude), nil
+	return function.WithSQLReturnsOf(body, function.EncodeSQLRadixBody(rewritten, magnitude)), nil
 }
 
 func rewriteCloneSQLRoutineBody(

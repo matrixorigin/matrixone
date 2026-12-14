@@ -613,7 +613,8 @@ HANDLER 'f';
 - **Catalog.** `retType` (varchar(20)) cannot hold a list. For N > 1 it holds
   the marker `TUPLE(N)`, and the routine body holds the values: their exact
   types (oid, width, scale) and names, in order (`returns` in the Starlark and
-  jq bodies). Revision rows do the same with `rettype` and the body. The body is
+  jq bodies; for SQL, an outermost body marker
+  `{mo_sql_udf_returns_v1:<json>}` around the existing policy markers). Revision rows do the same with `rettype` and the body. The body is
   already in every revision row and in every definition fingerprint, so
   revisions, plan-cache validation, clone and restore carry the values with no
   change, and the body of a single-value function is unchanged. There is no
@@ -625,8 +626,14 @@ HANDLER 'f';
   | Starlark | a tuple or list of length N |
   | Python | a tuple of length N per row (vectorized mode: N arrays) |
   | jq | exactly one output, an array of length N |
-  | SQL | a body `select e1, ..., eN`, which binds to N expressions |
+  | SQL | a body `select e1, ..., eN` |
 
+  For SQL, value k is column k of the body as a derived table, so an
+  aggregate, DISTINCT, ORDER BY or LIMIT over all N values keeps its meaning;
+  a body that is one row of expressions (no FROM, WHERE, GROUP BY, HAVING,
+  DISTINCT, ORDER BY, LIMIT or WITH) binds `select ek`, which the planner
+  inlines like a single-value body. Value k is cast to its declared type. A
+  body of another shape is a bind error.
   A wrong count or a wrong value type is a runtime error that names the routine.
   NULL in any position is SQL NULL. Each value goes through the per-type readers
   and writers scalar UDFs already use (for example, finite floats).

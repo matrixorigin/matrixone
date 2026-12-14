@@ -171,3 +171,47 @@ def main(a):
 	_, _, _, _, err = starlark.GetValueExecuteMethod([]types.Type{i64, i64}, 3)
 	require.Error(t, err)
 }
+
+func TestSQLReturnsBody(t *testing.T) {
+	i64, vc := types.T_int64.ToType(), types.T_varchar.ToType()
+	values := []ReturnValue{NewReturnValue("n", i64), NewReturnValue("s\n}", vc)}
+	inner := EncodeSQLRadixBody(EncodeSQLUdfBody("select $1, concat($2, '}')"), true)
+	raw, err := EncodeSQLReturnsBody(inner, values)
+	require.NoError(t, err)
+	got, err := DecodeSQLReturns(raw)
+	require.NoError(t, err)
+	require.Equal(t, values, got)
+	// the other markers decode as before, under the values marker
+	sql, nullOnNonFinite, magnitude := DecodeSQLUdfBodyWithRadix(raw)
+	require.Equal(t, "select $1, concat($2, '}')", sql)
+	require.True(t, nullOnNonFinite)
+	require.True(t, magnitude)
+
+	u := &Udf{Language: "sql", RetType: MultiReturnTypeName(2)}
+	require.NoError(t, u.SetCatalogBody(raw))
+	require.Equal(t, sql, u.Body)
+	require.False(t, u.LegacyPower)
+	require.True(t, u.RadixMagnitude)
+	rv, err := u.ReturnValues()
+	require.NoError(t, err)
+	require.Equal(t, values, rv)
+
+	// a rewrite keeps the values marker
+	require.Equal(t, raw, WithSQLReturnsOf(raw, inner))
+	require.Equal(t, inner, WithSQLReturnsOf(inner, inner))
+
+	none, err := DecodeSQLReturns(inner)
+	require.NoError(t, err)
+	require.Nil(t, none)
+	for _, bad := range []string{
+		sqlUdfReturnsHeader + "[{\"oid\":23}]\nselect 1",
+		sqlUdfReturnsHeader + "nope}\nselect 1",
+		sqlUdfReturnsHeader + "[{\"oid\":23},{\"oid\":23,\"name\":\"x\"}]}\nselect 1",
+	} {
+		_, err := DecodeSQLReturns(bad)
+		require.Error(t, err, bad)
+		require.Error(t, (&Udf{Language: "sql"}).SetCatalogBody(bad), bad)
+	}
+	_, err = EncodeSQLReturnsBody("select 1", values[:1])
+	require.Error(t, err)
+}

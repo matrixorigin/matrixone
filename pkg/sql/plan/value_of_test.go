@@ -33,7 +33,8 @@ import (
 // values (mv: named, starlark; jv: unnamed, jq) and one (sv).
 type multiValueMockCompilerContext struct {
 	*MockCompilerContext
-	t *testing.T
+	t       *testing.T
+	sqlBody string
 }
 
 func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*function.Udf, error) {
@@ -60,6 +61,13 @@ func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) 
 		raw, err := function.EncodeJqRoutineBody(body)
 		require.NoError(c.t, err)
 		return identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageJq), nil
+	case "qv":
+		body, err := function.EncodeSQLReturnsBody(c.sqlBody, []function.ReturnValue{
+			function.NewReturnValue("lo", i64), function.NewReturnValue("hi", vc)})
+		require.NoError(c.t, err)
+		u := &function.Udf{Language: "sql", RetType: function.MultiReturnTypeName(2)}
+		require.NoError(c.t, u.SetCatalogBody(body))
+		return u, nil
 	case "sv":
 		raw, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(a): return a"))
 		require.NoError(c.t, err)
@@ -69,7 +77,11 @@ func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) 
 }
 
 func buildMultiValuePlan(t *testing.T, sql string) (*Plan, error) {
-	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t}
+	return buildMultiValuePlanWithSQLBody(t, sql, "")
+}
+
+func buildMultiValuePlanWithSQLBody(t *testing.T, sql, sqlBody string) (*Plan, error) {
+	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t, sqlBody: sqlBody}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -158,4 +170,28 @@ func TestValueOfIdentity(t *testing.T) {
 	other := DeepCopyExpr(one)
 	other.GetF().ReturnTypes[1].Id = int32(types.T_int32)
 	require.False(t, exprStructuralEqual(one, other))
+}
+
+func TestBindSQLValueOf(t *testing.T) {
+	// one row of expressions binds value k alone, cast to its declared type
+	built, err := buildMultiValuePlanWithSQLBody(t, "select qv(n_nationkey).hi from nation", "select $1 + 1, $1 * 2")
+	require.NoError(t, err)
+	project := built.GetQuery().Nodes[built.GetQuery().Steps[0]].ProjectList[0]
+	require.Equal(t, int32(types.T_varchar), project.Typ.Id)
+
+	// a query keeps its meaning: value 1 is column 1 of the whole body
+	_, err = buildMultiValuePlanWithSQLBody(t, "select qv(n_nationkey).lo from nation",
+		"select $1, count(*) from region where r_regionkey < $1")
+	require.NoError(t, err)
+
+	for body, msg := range map[string]string{
+		"$1 + 1":                        "its body must be select e1, ..., e2",
+		"select $1":                     "its body must be select e1, ..., e2",
+		"select * from region":          "its body must be select e1, ..., e2",
+		"select region.* from region":   "its body must be select e1, ..., e2",
+		"select 1, 2 union select 3, 4": "its body must be select e1, ..., e2",
+	} {
+		_, err := buildMultiValuePlanWithSQLBody(t, "select qv(n_nationkey).lo from nation", body)
+		require.ErrorContains(t, err, msg, body)
+	}
 }

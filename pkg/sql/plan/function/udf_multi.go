@@ -20,8 +20,10 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // A function declared RETURNS (t1, ..., tN) returns N values per call. Its
@@ -125,6 +127,8 @@ func (u *Udf) ReturnValues() ([]ReturnValue, error) {
 			return nil, err
 		}
 		values = body.Returns
+	case string(tree.SQL):
+		values = u.SQLReturns
 	default:
 		return nil, moerr.NewNotSupportedNoCtxf("%s function returning several values", u.Language)
 	}
@@ -154,4 +158,64 @@ func SelectReturnValue(function string, values []ReturnValue, index int64, name 
 		names = append(names, v.Name)
 	}
 	return 0, moerr.NewInvalidInputNoCtxf("%s has no value named %s; its values are %s", function, name, strings.Join(names, ", "))
+}
+
+// A SQL body is SQL text, behind optional policy markers. The values of a
+// multi-value SQL function wrap them as the outermost marker:
+// {mo_sql_udf_returns_v1:<json>}\n. Compact JSON has no raw newline, so the
+// first newline ends the marker.
+const sqlUdfReturnsHeader = "{mo_sql_udf_returns_v1:"
+
+// EncodeSQLReturnsBody wraps the catalog body of a SQL function with the
+// values it returns.
+func EncodeSQLReturnsBody(body string, values []ReturnValue) (string, error) {
+	if err := validateReturnValues(values, func(types.T) bool { return true }, "SQL"); err != nil {
+		return "", err
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return "", err
+	}
+	return sqlUdfReturnsHeader + string(encoded) + "}\n" + body, nil
+}
+
+// cutSQLReturnsHeader splits the values marker from a SQL catalog body.
+func cutSQLReturnsHeader(body string) (rest, header string) {
+	after, ok := strings.CutPrefix(body, sqlUdfReturnsHeader)
+	if !ok {
+		return body, ""
+	}
+	end := strings.IndexByte(after, '\n')
+	if end < 0 {
+		return body, ""
+	}
+	return after[end+1:], after[:end]
+}
+
+// DecodeSQLReturns is the values a SQL catalog body carries, nil for a
+// single-value function.
+func DecodeSQLReturns(body string) ([]ReturnValue, error) {
+	_, header := cutSQLReturnsHeader(body)
+	if header == "" {
+		return nil, nil
+	}
+	encoded, ok := strings.CutSuffix(header, "}")
+	var values []ReturnValue
+	if !ok || json.Unmarshal([]byte(encoded), &values) != nil {
+		return nil, udferr.Newf("SQL function body has a malformed list of returned values")
+	}
+	if err := validateReturnValues(values, func(types.T) bool { return true }, "SQL"); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+// WithSQLReturnsOf wraps body with the values marker of original, if any:
+// a rewrite of a SQL body keeps the values it returns.
+func WithSQLReturnsOf(original, body string) string {
+	_, header := cutSQLReturnsHeader(original)
+	if header == "" {
+		return body
+	}
+	return sqlUdfReturnsHeader + header + "\n" + body
 }

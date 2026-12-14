@@ -64,3 +64,23 @@ func TestMultiValueScriptFunctionBody(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, raw, "returns")
 }
+
+// Cloning a multi-value SQL function rewrites its body and keeps its values.
+func TestCloneMultiValueSQLFunctionBody(t *testing.T) {
+	values := []function.ReturnValue{
+		function.NewReturnValue("n", types.T_int64.ToType()),
+		function.NewReturnValue("c", types.T_int64.ToType()),
+	}
+	body, err := function.EncodeSQLReturnsBody("select $1, count(*) from source_db.nation where n_nationkey < $1", values)
+	require.NoError(t, err)
+	refs, _, err := collectCloneRoutineReferences(t.Context(), body, "sql", "", "source_db", 1, true)
+	require.NoError(t, err)
+	require.NotEmpty(t, refs.tables)
+	clone, err := rewriteCloneSQLFunctionBody(t.Context(), body, "", "source_db", "tpch", 1)
+	require.NoError(t, err)
+	got, err := function.DecodeSQLReturns(clone)
+	require.NoError(t, err)
+	require.Equal(t, values, got)
+	text, _ := function.DecodeSQLUdfBody(clone)
+	require.Contains(t, text, "`tpch`.`nation`")
+}
