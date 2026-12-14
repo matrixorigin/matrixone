@@ -169,12 +169,10 @@ func (m *MockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlo
 		return "SORT", nil
 	case "probe_limit":
 		return int64(20), nil
-	case "hnsw_prefilter_exact_threshold":
-		return int64(5000), nil
 	case "ivf_candidate_factor":
 		return int64(4), nil
-	case "vector_auto_exact_rows":
-		return int64(10000), nil
+	case "vector_membership_ratio":
+		return float64(0.01), nil
 	case "vector_auto_exact_blocks":
 		return int64(0), nil
 	case "div_precision_increment":

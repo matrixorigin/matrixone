@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	cagraplan "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin/plan"
 	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
+	ivfpqplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/plan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -87,29 +88,32 @@ func countHnswSearches(query *plan.Query, root int32) int {
 	return n
 }
 
-func TestHnswAutoBuildsAdaptiveTop(t *testing.T) {
+func TestHnswAutoRunsIterativePre(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		sql      string
-		branches int
-		searches []int
+		name      string
+		sql       string
+		semi      bool
+		iterative bool
 	}{
 		{"filter", `select id from hnsw_auto where category = 1
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, 3, []int{1, 1, 0}},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, true, true},
 		{"no_filter", `select id from hnsw_auto
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, 2, []int{1, 0}},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, false, false},
+		{"explicit_post", `select id from hnsw_auto
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=post'`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := hnswAutoPlanFixture(t, tc.sql)
-			adaptive := findNodeOfType(query, plan.Node_ADAPTIVE_TOP)
-			require.NotNil(t, adaptive)
-			require.Len(t, adaptive.Children, tc.branches)
-			for i, child := range adaptive.Children {
-				require.Equal(t, tc.searches[i], countHnswSearches(query, child), "branch %d", i)
-			}
-			if tc.branches == 3 {
-				require.NotNil(t, findReachableSemiJoin(query, adaptive.Children[1]), "pre branch")
-				require.Nil(t, findReachableSemiJoin(query, adaptive.Children[0]), "post branch")
+			require.Equal(t, 1, countHnswSearches(query, query.Steps[0]))
+			search := findNodeOfType(query, plan.Node_INDEX_SEARCH_SCAN)
+			opts, err := hnswplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
+			require.NoError(t, err)
+			require.Equal(t, tc.iterative, opts.Iterative)
+			require.Equal(t, tc.semi, findReachableSemiJoin(query, query.Steps[0]) != nil)
+			require.False(t, search.IndexSearchScan.PostFilterOverFetch)
+			if tc.semi {
+				// vector_membership_ratio (0.01) of the fixture's 1000 rows
+				require.EqualValues(t, 10, opts.PrefilterExactThreshold)
 			}
 		})
 	}
@@ -143,8 +147,8 @@ func TestHnswIterativeWidens(t *testing.T) {
 		iterative bool
 		exact     int64
 	}{
-		{"pre", true, false, 5000},
-		{"iterative", true, true, 5000},
+		{"pre", true, false, 10},
+		{"iterative", true, true, 10},
 		{"post", false, false, 0},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -180,7 +184,12 @@ func cagraPlanFixture(t *testing.T, sql string) *plan.Query {
 // tables have roles.
 func cuvsPlanFixture(t *testing.T, algo string, roles []string, sql string) *plan.Query {
 	t.Helper()
-	ctx := newVectorJoinMockCtx(t)
+	return cuvsPlanFixtureCtx(t, newVectorJoinMockCtx(t), algo, roles, sql)
+}
+
+// cuvsPlanFixtureCtx is cuvsPlanFixture with the compiler context ctx.
+func cuvsPlanFixtureCtx(t *testing.T, ctx *customMockCompilerContext, algo string, roles []string, sql string) *plan.Query {
+	t.Helper()
 	table := newVectorJoinTableDef(false, true)
 	table.Name, table.TblId = "cagra_iter", 971
 	table.Cols[0].Typ = plan.Type{Id: int32(types.T_int64), NotNullable: true}
@@ -269,15 +278,35 @@ func TestCagraFilterPushdownByMode(t *testing.T) {
 	}
 }
 
-func TestCuvsAutoBuildsAdaptiveTop(t *testing.T) {
+// cuvsAutoMockCtx is the vector mock with enable_vector_auto_mode_by_default on.
+func cuvsAutoMockCtx(t *testing.T) *customMockCompilerContext {
+	ctx := newVectorJoinMockCtx(t)
+	base := ctx.resolveVarFunc
+	ctx.resolveVarFunc = func(varName string, isSystem, isGlobal bool) (interface{}, error) {
+		if varName == "enable_vector_auto_mode_by_default" {
+			return int8(1), nil
+		}
+		return base(varName, isSystem, isGlobal)
+	}
+	return ctx
+}
+
+func TestCuvsAutoRunsIterative(t *testing.T) {
 	for _, tc := range []struct {
-		name, filter string
-		branches     int
+		name, filter, option string
+		iterative, pre       bool
 	}{
-		{"include filter", " where category = 1", 3},
-		{"no include filter", " where note = 2", 3},
-		{"no filter", "", 2},
-		{"distance filter only", " where l2_distance(v,'[0,0]') < 1", 2},
+		{"auto, include filter", " where category = 1", "mode=auto", true, false},
+		{"auto, filter outside the search", " where note = 2", "mode=auto", true, true},
+		{"auto, no filter", "", "mode=auto", true, false},
+		{"auto, distance filter only", " where l2_distance(v,'[0,0]') < 1", "mode=auto", false, false},
+		{"default, include filter", " where category = 1", "", true, false},
+		{"default, filter outside the search", " where note = 2", "", true, true},
+		{"default, no filter", "", "", true, false},
+		{"explicit post", " where category = 1", "mode=post", false, false},
+		// a volatile filter cannot run in both PRE scans: auto runs one search that keeps the
+		// INCLUDE filter
+		{"auto, volatile filter", " where category = 1 and rand() < 2", "mode=auto", false, false},
 	} {
 		for _, idx := range []struct {
 			algo  string
@@ -287,11 +316,29 @@ func TestCuvsAutoBuildsAdaptiveTop(t *testing.T) {
 			{catalog.MoIndexIvfpqAlgo.ToString(), []string{catalog.Ivfpq_TblType_Metadata, catalog.Ivfpq_TblType_Storage}},
 		} {
 			t.Run(idx.algo+"/"+tc.name, func(t *testing.T) {
-				query := cuvsPlanFixture(t, idx.algo, idx.roles, "select id from cagra_iter"+tc.filter+
-					" order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'")
-				adaptive := findNodeOfType(query, plan.Node_ADAPTIVE_TOP)
-				require.NotNil(t, adaptive)
-				require.Len(t, adaptive.Children, tc.branches)
+				option := ""
+				if tc.option != "" {
+					option = " by rank with option '" + tc.option + "'"
+				}
+				query := cuvsPlanFixtureCtx(t, cuvsAutoMockCtx(t), idx.algo, idx.roles, "select id from cagra_iter"+tc.filter+
+					" order by l2_distance(v,'[0,0]') limit 2"+option)
+				require.Equal(t, 1, countHnswSearches(query, query.Steps[0]), "one index search, never force")
+				search := findNodeOfType(query, plan.Node_INDEX_SEARCH_SCAN)
+				require.NotNil(t, search)
+				require.Equal(t, tc.pre, findReachableSemiJoin(query, query.Steps[0]) != nil)
+				require.False(t, search.IndexSearchScan.PostFilterOverFetch)
+				if idx.algo == catalog.MoIndexCagraAlgo.ToString() {
+					opts, err := cagraplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
+					require.NoError(t, err)
+					require.Equal(t, tc.iterative, opts.Iterative)
+					if strings.Contains(tc.filter, "category") && tc.option != "mode=post" {
+						require.NotEmpty(t, opts.FilterJSON, "the INCLUDE filter runs in the search")
+					}
+					return
+				}
+				opts, err := ivfpqplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
+				require.NoError(t, err)
+				require.Equal(t, tc.iterative, opts.Iterative)
 			})
 		}
 	}

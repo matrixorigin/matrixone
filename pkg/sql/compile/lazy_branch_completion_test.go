@@ -17,22 +17,19 @@ package compile
 import (
 	"context"
 	"errors"
-	"math"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/adaptivetop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/vectorquery"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -244,7 +241,7 @@ func TestLazyBranchCompletionCancellationDoesNotRetireProducer(t *testing.T) {
 }
 
 func TestInstallLazyBranchLifecycle(t *testing.T) {
-	a := adaptivetop.NewArgument()
+	a := vectorquery.NewArgument()
 	defer a.Release()
 	clear, deferFirst, err := installSequentialBranchStarter(a, func(int) error { return nil }, func(int) error { return nil })
 	require.NoError(t, err)
@@ -279,60 +276,4 @@ func TestInstallLazyBranchLifecycle(t *testing.T) {
 	_, _, err = installSequentialBranchStarter(u, nil, nil)
 	require.ErrorContains(t, err, "multiple branch starters")
 	u.Children = nil
-}
-
-func TestAdaptiveLazyScopeSelectsLocalCandidate(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		limit        uint64
-		left, right  []int8
-		wantPrepares [2]int32
-	}{
-		{"zero starts neither", 0, []int8{1}, []int8{2}, [2]int32{0, 0}},
-		{"full post skips rest", 2, []int8{1, 2}, []int8{3, 4}, [2]int32{1, 0}},
-		{"short post advances", 2, []int8{1}, []int8{3, 4}, [2]int32{1, 1}},
-		{"empty terminal finishes", 2, nil, nil, [2]int32{1, 1}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := newLazyUnionAllTestCompile(t)
-			var leftPrepares, rightPrepares atomic.Int32
-			root := c.compileUnionAll(&planpb.Node{},
-				[]*Scope{newPreparingLazyUnionAllLeaf(c, newLazyUnionAllInt8Batch(c, tc.left...), &leftPrepares)},
-				[]*Scope{newPreparingLazyUnionAllLeaf(c, newLazyUnionAllInt8Batch(c, tc.right...), &rightPrepares)}, true)[0]
-			old := root.RootOp.(*unionall.UnionAll)
-			child := old.GetChildren(0).(*merge.Merge)
-			child.WithPartial(0, 0)
-			a := adaptivetop.NewArgument()
-			a.Branches = 2
-			a.LimitExpr = plan2.MakePlan2Uint64ConstExprWithType(tc.limit)
-			a.OperatorInfo = old.OperatorInfo
-			a.AppendChild(child)
-			old.Children = nil
-			old.Release()
-			root.RootOp = a
-			registry, err := mpool.NewAllocationAccountRegistry(1, 1<<14)
-			require.NoError(t, err)
-			account, err := registry.Open(math.MaxInt64)
-			require.NoError(t, err)
-			require.NoError(t, a.SetAllocationAccount(account))
-			t.Cleanup(func() {
-				defer func() {
-					c.proc.Free()
-					require.Zero(t, c.proc.Mp().CurrNB())
-				}()
-				defer root.release()
-				root.FreeOperator(c)
-				require.NoError(t, a.ClearAllocationAccount(account))
-				snapshot, first, err := registry.CompleteTerminal(account)
-				require.NoError(t, err)
-				require.True(t, first)
-				require.Zero(t, snapshot.Used)
-			})
-			c.scopes = []*Scope{root}
-			c.InitPipelineContextToExecuteQuery()
-			require.NoError(t, root.MergeRun(c))
-			require.Equal(t, tc.wantPrepares[0], leftPrepares.Load())
-			require.Equal(t, tc.wantPrepares[1], rightPrepares.Load())
-		})
-	}
 }
