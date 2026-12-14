@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -254,7 +253,7 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 			if param.ErrorMode.Tolerate {
 				// The text this record is parsed from, so a failure reports
 				// the source line rather than the decoded fields.
-				param.ErrorMode.RawText = r.prevStr + raw
+				param.ErrorMode.RawText = raw
 			}
 			row, err = r.transJson2Lines(proc.Ctx, raw, param.Attrs, param.Cols, param.Extern.JsonData)
 			if err != nil {
@@ -268,7 +267,6 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 					if !continuing {
 						r.prevStr = strings.Clone(raw)
 					}
-					logutil.Infof("unexpected EOF, wait for next batch")
 					continue
 				}
 				if !param.ErrorMode.Tolerate {
@@ -408,9 +406,24 @@ func csvRowAreas(dst []int, row []csvparser.Field, param *ExternalParam, bat *ba
 	return dst, mayGrow
 }
 
-// transJson2Lines converts JSON string to CSV fields.
-// Uses r.prevStr instead of param.prevStr.
+// The CSV parser strips line terminators. Restore the boundary before parsing
+// so a continuation cannot join two numbers or hide a newline inside a string.
+func joinJSONLine(prev, line string, limit int) (string, bool) {
+	if prev == "" {
+		return line, limit <= 0 || len(line) <= limit
+	}
+	if limit > 0 && len(line) >= limit-len(prev) {
+		return "", false
+	}
+	return prev + "\n" + line, true
+}
+
 func (r *CsvReader) transJson2Lines(ctx context.Context, str string, attrs []plan.ExternAttr, cols []*plan.ColDef, jsonData string) ([]csvparser.Field, error) {
+	str, ok := joinJSONLine(r.prevStr, str, config.LargestEntryLimit)
+	r.prevStr = ""
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "size of row cannot exceed the max value of txn-entry-size-limit")
+	}
 	switch jsonData {
 	case tree.OBJECT:
 		return r.transJsonObject2Lines(ctx, str, attrs, cols)
@@ -444,17 +457,8 @@ func (r *CsvReader) transJsonObject2Lines(ctx context.Context, str string, attrs
 		realCnt++
 	}
 	res := make([]csvparser.Field, resultSize)
-	if config.LargestEntryLimit > 0 && len(str) > config.LargestEntryLimit-len(r.prevStr) {
-		r.prevStr = ""
-		return nil, moerr.NewInternalError(ctx, "size of row cannot exceed the max value of txn-entry-size-limit")
-	}
-	if r.prevStr != "" {
-		str = r.prevStr + str
-		r.prevStr = ""
-	}
 	jsonNode, err := bytejson.ParseNodeString(str)
 	if err != nil {
-		logutil.Errorf("json unmarshal err:%v", err)
 		if jsonLineTruncated(err, str, '{') {
 			r.prevStr = str
 			return nil, err
@@ -493,14 +497,6 @@ func (r *CsvReader) transJsonArray2Lines(ctx context.Context, str string, attrs 
 		err error
 		res = make([]csvparser.Field, 0, len(attrs))
 	)
-	if config.LargestEntryLimit > 0 && len(str) > config.LargestEntryLimit-len(r.prevStr) {
-		r.prevStr = ""
-		return nil, moerr.NewInternalError(ctx, "size of row cannot exceed the max value of txn-entry-size-limit")
-	}
-	if r.prevStr != "" {
-		str = r.prevStr + str
-		r.prevStr = ""
-	}
 	jsonNode, err := bytejson.ParseNodeString(str)
 	if err != nil {
 		if jsonLineTruncated(err, str, '[') {

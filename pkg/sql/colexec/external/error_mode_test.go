@@ -305,6 +305,30 @@ func TestJSONLineIncompleteRecordAtEOF(t *testing.T) {
 	}
 }
 
+func TestJSONLineContinuationPreservesTokenBoundaries(t *testing.T) {
+	for _, tc := range []struct{ shape, number, quoted string }{
+		{tree.OBJECT, "{\"a\":1\n2,\"s\":\"ok\"}", "{\"a\":1,\"s\":\"ab\ncd\"}"},
+		{tree.ARRAY, "[1\n2,\"ok\"]", "[1,\"ab\ncd\"]"},
+	} {
+		for _, input := range []string{tc.number, tc.quoted} {
+			t.Run(tc.shape+"/"+input, func(t *testing.T) {
+				param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.shape, colLine)
+				require.Error(t, readAllText(t, param, proc, bat, input+"\n"))
+				require.Zero(t, bat.Vecs[colA].Length())
+			})
+		}
+	}
+}
+
+func TestJSONLineContinuationSizeLimit(t *testing.T) {
+	const record = "[1,\n2]"
+	joined, ok := joinJSONLine("[1,", "2]", len(record))
+	require.True(t, ok)
+	require.Equal(t, record, joined)
+	_, ok = joinJSONLine("[1,", "2]", len(record)-1)
+	require.False(t, ok)
+}
+
 // TestJSONLineWithoutErrorColumnsStillFails: pruned error columns restore the
 // pre-existing behaviour for JSONLINE too.
 func TestJSONLineWithoutErrorColumnsStillFails(t *testing.T) {
