@@ -1166,6 +1166,7 @@ func TestLoadUniqueIndexPromotionLifecycleOwnership(t *testing.T) {
 	state := &loadUniqueIndexPromotionState{
 		phase:       loadUniqueIndexPromotionEligible,
 		logicalPlan: pn,
+		ranges:      &loadPromotionCSVRange{},
 		targets: []loadUniqueIndexPromotionTarget{{
 			rowTarget: &plan.LockTarget{TableId: 20},
 		}},
@@ -1180,12 +1181,50 @@ func TestLoadUniqueIndexPromotionLifecycleOwnership(t *testing.T) {
 	require.Nil(t, borrower.loadUniqueIndexPromotion)
 	require.Equal(t, loadUniqueIndexPromotionEligible, state.phase)
 	require.NotNil(t, state.logicalPlan)
+	require.NotNil(t, state.ranges)
 
 	root.clearLoadUniqueIndexPromotion()
 	require.Nil(t, root.loadUniqueIndexPromotion)
 	require.Equal(t, loadUniqueIndexPromotionDisabled, state.phase)
 	require.Nil(t, state.logicalPlan)
 	require.Nil(t, state.targets)
+	require.Nil(t, state.ranges)
+}
+
+func TestLoadUniqueIndexPromotionRangesTransferOnce(t *testing.T) {
+	pn := newLoadUniqueIndexPromotionPlan()
+	other := newLoadUniqueIndexPromotionPlan()
+	for _, tc := range []struct {
+		name       string
+		phase      loadUniqueIndexPromotionPhase
+		generation uint64
+		plan       *plan.Plan
+		want       bool
+	}{
+		{name: "accepted promotion retry", phase: loadUniqueIndexPromotionFenced, generation: 1, plan: pn, want: true},
+		{name: "ordinary first retry", phase: loadUniqueIndexPromotionEligible, generation: 1, plan: pn},
+		{name: "later retry still fenced", phase: loadUniqueIndexPromotionFenced, generation: 2, plan: pn},
+		{name: "different logical plan", phase: loadUniqueIndexPromotionFenced, generation: 1, plan: other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := &loadPromotionCSVRange{}
+			state := &loadUniqueIndexPromotionState{phase: tc.phase, logicalPlan: pn, ranges: record}
+			root := &Compile{pn: tc.plan, executionGeneration: tc.generation,
+				loadUniqueIndexPromotion: state, loadUniqueIndexPromotionOwner: true}
+			borrower := &Compile{}
+			borrower.inheritLoadUniqueIndexPromotion(root)
+			require.Nil(t, borrower.takeLoadPromotionRanges())
+			require.Same(t, record, state.ranges)
+			moved := root.takeLoadPromotionRanges()
+			if tc.want {
+				require.Same(t, record, moved)
+			} else {
+				require.Nil(t, moved)
+			}
+			require.Nil(t, state.ranges)
+			require.Nil(t, root.takeLoadPromotionRanges())
+		})
+	}
 }
 
 func TestLoadUniqueIndexPromotionRetryInvalidation(t *testing.T) {
