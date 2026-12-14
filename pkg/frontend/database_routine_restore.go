@@ -17,7 +17,9 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"strconv"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -54,6 +56,12 @@ func restoreDatabaseRoutines(ctx context.Context, bh BackgroundExec, source *pla
 	if err != nil && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 		return err
 	}
+	if err = validateDatabaseRoutinePrincipals(ctx, bh, snapshotTimestamp(source).PhysicalTime, account, database, at); err != nil {
+		return err
+	}
+	if err = checkDatabaseRoutineSignatures(ctx, bh, functionTable, at, databaseFilter, sqlFilter); err != nil {
+		return err
+	}
 
 	// Revisions carry the function ID but no database name. Delete using
 	// the live heads before replacing them, and copy using the historical
@@ -83,6 +91,101 @@ func restoreDatabaseRoutines(ctx context.Context, bh BackgroundExec, source *pla
 	}
 	if _, db, enabled := fault.TriggerFaultWithContext(ctx, "restore-after-database-routines"); enabled && db == database {
 		return moerr.NewInternalError(ctx, "injected failure after database routine restore")
+	}
+	return nil
+}
+
+// CREATE FUNCTION compares logical signatures against all languages. The
+// physical index alone permits a SQL head and a Python descriptor to coexist.
+func checkDatabaseRoutineSignatures(ctx context.Context, bh BackgroundExec, table, at, databaseFilter, sqlFilter string) error {
+	rows, err := getStringColsList(ctx, bh, "select name, "+catalog.UserDefinedFunctionArgumentTypesSQL+
+		" from "+table+at+sqlFilter+" order by name", 0, 1)
+	if err != nil {
+		return err
+	}
+	var lastName string
+	var candidates []ExecResult
+	for i, row := range rows {
+		name, logicalArgTypes := row[0], row[1]
+		if i == 0 || name != lastName {
+			bh.ClearExecResultSet()
+			query := "select function_id, args, language, arg_types from " + table + databaseFilter +
+				" and coalesce(lower(language), '') <> 'sql' and name = " + quoteSQLStringLiteral(name)
+			if err = bh.Exec(ctx, query); err != nil {
+				return err
+			}
+			candidates, err = getResultSet(ctx, bh)
+			if err != nil {
+				return err
+			}
+			lastName = name
+		}
+		conflicts, err := matchUserDefinedFunctionCandidates(ctx, candidates, "sql", logicalArgTypes, "")
+		if err != nil {
+			return err
+		}
+		if len(conflicts) != 0 {
+			return moerr.NewInvalidInputNoCtxf("cannot restore SQL function %s: signature conflicts with an existing non-SQL function", name)
+		}
+	}
+	return nil
+}
+
+// Resolve historical definer names in the historical user catalog. Partial
+// restore preserves the current user and role catalogs, so the ID must still
+// identify the same principal before we can copy the historical name.
+func validateDatabaseRoutinePrincipals(ctx context.Context, bh BackgroundExec, ts int64, account uint32, database, at string) error {
+	users, roles := make(map[uint32]struct{}), make(map[uint32]struct{})
+	for _, routine := range []struct {
+		table, identity, filter string
+	}{
+		{"mo_stored_procedure", "creator", ""},
+		{"mo_user_defined_function", "owner", " and lower(r.language) = 'sql'"},
+	} {
+		query := fmt.Sprintf(
+			"select distinct coalesce(cast(u.user_id as char), ''), coalesce(cast(r.%s as char), '') "+
+				"from mo_catalog.%s%s r left join mo_catalog.mo_user%s u on u.user_name = r.definer "+
+				"where r.db = %s%s",
+			routine.identity, routine.table, at, at, quoteSQLStringLiteral(database), routine.filter,
+		)
+		rows, err := getStringColsList(ctx, bh, query, 0, 1)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			definerID, err := strconv.ParseUint(row[0], 10, 32)
+			if err != nil {
+				return moerr.NewInvalidInputNoCtxf("cannot restore database %s: historical routine definer cannot be established", database)
+			}
+			users[uint32(definerID)] = struct{}{}
+			if row[1] == "" && routine.identity == "creator" {
+				// Past CREATE PROCEDURE did not populate the nullable creator.
+				continue
+			}
+			id, err := strconv.ParseUint(row[1], 10, 32)
+			if err != nil {
+				return moerr.NewInvalidInputNoCtxf("cannot restore database %s: invalid historical routine %s", database, routine.identity)
+			}
+			if routine.identity == "creator" {
+				users[uint32(id)] = struct{}{}
+			} else {
+				roles[uint32(id)] = struct{}{}
+			}
+		}
+	}
+	currentUsers, err := restorePrincipalMap(ctx, bh, ts, account, "mo_user", "user_id", "user_name", users)
+	if err != nil {
+		return err
+	}
+	if len(currentUsers) != len(users) {
+		return moerr.NewInvalidInputNoCtxf("cannot restore database %s: a routine definer or creator changed or no longer exists", database)
+	}
+	currentRoles, err := restorePrincipalMap(ctx, bh, ts, account, "mo_role", "role_id", "role_name", roles)
+	if err != nil {
+		return err
+	}
+	if len(currentRoles) != len(roles) {
+		return moerr.NewInvalidInputNoCtxf("cannot restore database %s: a routine owner role no longer exists", database)
 	}
 	return nil
 }

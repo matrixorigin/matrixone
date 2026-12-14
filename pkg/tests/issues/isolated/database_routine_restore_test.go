@@ -167,6 +167,86 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 			assertRoutineRestore(t, ctx, writer, reader, restore, tc.falsifier, value, catalog, missing, checkOutside)
 		})
 	}
+	for _, pitr := range []bool{false, true} {
+		mode := "snapshot"
+		if pitr {
+			mode = "pitr"
+		}
+		t.Run(mode+"_routine_principals", func(t *testing.T) {
+			for _, test := range []struct {
+				name      string
+				create    string
+				call      string
+				mutations []string
+				wantError string
+			}{
+				{"stable", "create procedure routine_db.p() 'begin select 17; end'", "call routine_db.p()", nil, ""},
+				{"renamed", "create procedure routine_db.p() 'begin select 17; end'", "call routine_db.p()", []string{
+					"drop procedure routine_db.p", "rename user author to renamed",
+				}, "a routine definer or creator changed or no longer exists"},
+				{"reused", "create function routine_db.f() returns int language sql as 'select 17'", "select f()", []string{
+					"drop function routine_db.f()", "rename user author to renamed", "create user author identified by '111'",
+				}, "a routine definer or creator changed or no longer exists"},
+				{"deleted", "create procedure routine_db.p() 'begin select 17; end'", "call routine_db.p()", []string{
+					"drop procedure routine_db.p", "drop user author",
+				}, "a routine definer or creator changed or no longer exists"},
+				{"lost_owner", "create function routine_db.f() returns int language sql as 'select 17'", "select f()", []string{
+					"drop function routine_db.f()", "drop role routine_owner",
+				}, "a routine owner role no longer exists"},
+				{"catalog_rebuilt", "create function routine_db.f() returns int language sql as 'select 17'", "select f()", []string{
+					"drop function routine_db.f()",
+				}, "identity continuity cannot be established"},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					account := "rp_" + mode + "_" + test.name
+					execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'root' identified by '111'")
+					writer := open(t, account+"#root#accountadmin", writerCN, "")
+					reader := open(t, account+"#root#accountadmin", readerCN, "routine_db")
+					author := open(t, account+"#author#routine_owner", writerCN, "routine_db")
+					for _, statement := range []string{
+						"create database routine_db",
+						"create table routine_db.t(id int primary key)",
+						"insert into routine_db.t values (1)",
+						"create role routine_owner",
+						"create user author identified by '111'",
+						"grant all on database routine_db to routine_owner",
+						"grant routine_owner to author",
+					} {
+						execSQLRequire(t, ctx, writer, statement)
+					}
+					execSQLRequire(t, ctx, author, test.create)
+					restore := routineRestoreStatement(t, ctx, writer, account, pitr, false)
+					for _, statement := range test.mutations {
+						execSQLRequire(t, ctx, writer, statement)
+					}
+					execSQLRequire(t, ctx, writer, "update routine_db.t set id = 2")
+					if test.name == "catalog_rebuilt" {
+						point := account + "_rebuild"
+						execSQLRequire(t, ctx, sys, "create snapshot "+point+" for account "+account)
+						execSQLRequire(t, ctx, sys, "restore account "+account+"{snapshot='"+point+"'}")
+						execSQLRequire(t, ctx, sys, "drop snapshot "+point)
+					}
+					_, err := writer.ExecContext(ctx, restore)
+					var id int
+					if test.wantError == "" {
+						require.NoError(t, err)
+						require.NoError(t, reader.QueryRowContext(ctx, "select id from t").Scan(&id))
+						require.Equal(t, 1, id)
+						require.NoError(t, reader.QueryRowContext(ctx, test.call).Scan(&id))
+						require.Equal(t, 17, id)
+						return
+					}
+					require.ErrorContains(t, err, test.wantError)
+					require.NoError(t, reader.QueryRowContext(ctx, "select id from t").Scan(&id))
+					require.Equal(t, 2, id)
+					require.Error(t, reader.QueryRowContext(ctx, test.call).Scan(&id))
+					if test.name == "reused" {
+						execSQLRequire(t, ctx, writer, "rename user author to replacement")
+					}
+				})
+			}
+		})
+	}
 }
 
 func routineRestoreStatement(t *testing.T, ctx context.Context, writer *sql.DB, account string, pitr, wholeAccount bool) string {

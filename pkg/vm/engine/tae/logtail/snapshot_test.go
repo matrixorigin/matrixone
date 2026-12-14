@@ -300,6 +300,62 @@ func TestSnapshotMetaGetSnapshotSkipsPersistedAborts(t *testing.T) {
 	require.Equal(t, []types.TS{types.BuildTS(200, 0)}, snapshots.cluster)
 }
 
+func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
+	const owner uint32 = 10
+	const other uint32 = 11
+	snapshotTS := types.BuildTS(20, 0)
+	snapshots := NewSnapshotInfo()
+	snapshots.database[100] = []types.TS{snapshotTS}
+	snapshots.databaseCatalog[owner] = []types.TS{snapshotTS}
+	pitr := NewSnapshotInfo()
+	meta := NewSnapshotMeta()
+	add := func(account uint32, id uint64, name string) {
+		table := &tableInfo{
+			accountID: account,
+			dbID:      catalog.MO_CATALOG_ID,
+			tid:       id,
+			createAt:  types.BuildTS(10, 0),
+			deleteAt:  types.BuildTS(30, 0),
+			pk:        (types.Tuple{account, catalog.MO_CATALOG, name}).ErrString(nil),
+		}
+		if meta.tables[account] == nil {
+			meta.tables[account] = make(map[uint64]*tableInfo)
+		}
+		meta.tables[account][id] = table
+		meta.tableIDIndex[id] = table
+	}
+	for i, name := range []string{
+		catalog.MO_STORED_PROCEDURE, "mo_user_defined_function", "mo_function_revisions",
+		catalog.MO_USER, "mo_role", "mo_user_grant",
+	} {
+		add(owner, uint64(1000+i), name)
+	}
+	add(other, 2000, catalog.MO_STORED_PROCEDURE)
+	add(owner, 2001, "mo_sessions")
+	byTable, bounds := meta.AccountToTableSnapshots(snapshots, pitr)
+	for id := uint64(1000); id <= 1005; id++ {
+		require.Equal(t, []types.TS{snapshotTS}, byTable[id])
+		table := meta.tableIDIndex[id]
+		require.True(t, ObjectIsSnapshotRefers(new(objectio.ObjectStats), bounds[id], &table.createAt, &table.deleteAt, byTable[id]))
+	}
+	require.Empty(t, byTable[2000])
+	require.Empty(t, byTable[2001])
+	require.NoError(t, meta.MergeTableInfo(snapshots, pitr))
+	for id := uint64(1000); id <= 1005; id++ {
+		require.Contains(t, meta.tableIDIndex, id)
+	}
+	require.NotContains(t, meta.tableIDIndex, uint64(2000))
+	require.NotContains(t, meta.tableIDIndex, uint64(2001))
+
+	// Catalog generation replacement must keep the same PITR bound used by
+	// object GC even when PITR is registered for the user database only.
+	pitr.database[100] = []types.TS{snapshotTS}
+	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitr))
+	require.Len(t, meta.tableIDIndex, 6)
+	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewSnapshotInfo()))
+	require.Empty(t, meta.tableIDIndex)
+}
+
 // TestAccountToTableSnapshots tests the core logic of snapshot distribution
 func TestAccountToTableSnapshots(t *testing.T) {
 	// Create a mock SnapshotMeta
