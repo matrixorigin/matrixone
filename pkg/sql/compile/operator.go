@@ -1126,8 +1126,9 @@ func hasPartitionedUpdateTarget(contexts []*plan.UpdateCtx) bool {
 }
 
 func isPartitionIndexInsert(node *plan.Node) bool {
-	def := node.GetInsertCtx().GetTableDef()
-	return def != nil && features.IsIndexTable(def.FeatureFlag) && len(node.ProjectList) > len(def.Cols)
+	// Recursive FK actions can preserve extra projection columns on ordinary
+	// indexes. Only the planner knows whether those columns are routing keys.
+	return node.GetInsertCtx().GetPartitionIndexRouting()
 }
 
 func constructInsert(

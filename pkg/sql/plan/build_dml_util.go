@@ -2888,8 +2888,9 @@ func PartitionRoutingColumns(tableDef *TableDef) []int32 {
 }
 
 func hiddenIndexRoutingKeys(tableDef *TableDef) []*plan.Expr {
-	var keys []*plan.Expr
-	for _, pos := range PartitionRoutingColumns(tableDef) {
+	positions := PartitionRoutingColumns(tableDef)
+	keys := make([]*plan.Expr, 0, len(positions))
+	for _, pos := range positions {
 		col := tableDef.Cols[pos]
 		keys = append(keys, &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{
 			Col: &plan.ColRef{ColPos: pos, Name: col.Name},
@@ -2986,10 +2987,11 @@ func appendPureInsertBranch(ctx CompilerContext, builder *QueryBuilder, bindCtx 
 		ObjRef:   insertObjRef,
 		TableDef: tableDef,
 		InsertCtx: &plan.InsertCtx{
-			Ref:             insertObjRef,
-			AddAffectedRows: addAffectedRows,
-			IsClusterTable:  tableDef.TableType == catalog.SystemClusterRel,
-			TableDef:        tableDef,
+			PartitionIndexRouting: routingWidth > 0,
+			Ref:                   insertObjRef,
+			AddAffectedRows:       addAffectedRows,
+			IsClusterTable:        tableDef.TableType == catalog.SystemClusterRel,
+			TableDef:              tableDef,
 		},
 		ProjectList: insertProjection,
 	}
@@ -3964,7 +3966,8 @@ func buildSerialFullAndPKColsProjMasterIndex(builder *QueryBuilder, bindCtx *Bin
 	currLastNodeId = recomputeMoCPKeyViaProjection(builder, bindCtx, tableDef, currLastNodeId, originPkPos)
 
 	//3. add a new project for < serial_full("0", a, pk), pk >
-	projectProjection := make([]*Expr, 2)
+	routingKeys := hiddenIndexRoutingKeys(tableDef)
+	projectProjection := make([]*Expr, 2, 2+len(routingKeys))
 
 	//3.i build serial_full("0", a, pk)
 	serialArgs := make([]*plan.Expr, 3)
@@ -4005,7 +4008,7 @@ func buildSerialFullAndPKColsProjMasterIndex(builder *QueryBuilder, bindCtx *Bin
 			},
 		},
 	}
-	projectProjection = append(projectProjection, hiddenIndexRoutingKeys(tableDef)...)
+	projectProjection = append(projectProjection, routingKeys...)
 
 	projectNode := &Node{
 		NodeType:    plan.Node_PROJECT,
