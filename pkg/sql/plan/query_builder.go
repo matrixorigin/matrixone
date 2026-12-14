@@ -8585,7 +8585,7 @@ func (builder *QueryBuilder) appendWindowNode(
 				return input, nil
 			}
 			if scope == nil {
-				scope = &subqueryFlattenScope{}
+				scope = &subqueryFlattenScope{windowInput: true}
 			}
 			var err error
 			nodeID, input, err = builder.flattenSubqueriesWithContext(nodeID, input, ctx, false, false, false, nil, scope)

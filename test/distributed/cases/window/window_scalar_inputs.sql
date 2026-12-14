@@ -56,5 +56,16 @@ from src group by id order by id;
 select id,v,count((select cast(null as signed))) over(partition by id) as n from src order by id,v;
 select id,v,sum(case when id<0 then (select v from src) else v end) over(partition by id) as s from src order by id,v;
 select id,v,sum(case when id=2 then (select v from src) else v end) over(partition by id) as s from src order by id,v;
+-- LIMIT 1 bounds cardinality, but the projection can still overflow.
+select id,v,sum(case when id<0 then (select cast(v as signed)*9223372036854775807 from src where v=20 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id=2 then (select cast(v as signed)*9223372036854775807 from src where v=20 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id=2 then (select cast(v as signed)*9223372036854775807 from src where v=0 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id=2 then (select cast(v as signed)*2 from src where v=20 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id<0 then (select cast(v as signed)*9223372036854775807 from src order by v limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id<0 then (select v from src order by v limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id<0 then (select v from src where cast(v as signed)*9223372036854775807>0 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id<0 then (select x from (select cast(v as signed)*9223372036854775807 as x from src) d limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id<0 then (select sum(cast(v as signed)*9223372036854775807) from src) else 0 end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id<0 then (select max(v) from src) else 0 end) over(partition by id) as s from src order by id,v;
 drop database window_scalar_inputs;
 show databases like 'window_scalar_inputs';

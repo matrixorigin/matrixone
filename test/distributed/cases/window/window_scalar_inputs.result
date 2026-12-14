@@ -98,6 +98,41 @@ select id,v,sum(case when id<0 then (select v from src) else v end) over(partiti
 2  ¦  30  ¦  30
 select id,v,sum(case when id=2 then (select v from src) else v end) over(partition by id) as s from src order by id,v;
 Subquery returns more than 1 row
+select id,v,sum(case when id<0 then (select cast(v as signed)*9223372036854775807 from src where v=20 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+1  ¦  20  ¦  0  𝄀
+2  ¦  30  ¦  0
+select id,v,sum(case when id=2 then (select cast(v as signed)*9223372036854775807 from src where v=20 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+Data truncation: data out of range: data type int64, (20 * 9223372036854775807)
+select id,v,sum(case when id=2 then (select cast(v as signed)*9223372036854775807 from src where v=0 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+1  ¦  20  ¦  0  𝄀
+2  ¦  30  ¦  null
+select id,v,sum(case when id=2 then (select cast(v as signed)*2 from src where v=20 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+1  ¦  20  ¦  0  𝄀
+2  ¦  30  ¦  40
+select id,v,sum(case when id<0 then (select cast(v as signed)*9223372036854775807 from src order by v limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+conditional window scalar with an unsafe input is not yet implemented
+select id,v,sum(case when id<0 then (select v from src order by v limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+1  ¦  20  ¦  0  𝄀
+2  ¦  30  ¦  0
+select id,v,sum(case when id<0 then (select v from src where cast(v as signed)*9223372036854775807>0 limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+conditional window scalar with an unsafe input is not yet implemented
+select id,v,sum(case when id<0 then (select x from (select cast(v as signed)*9223372036854775807 as x from src) d limit 1) else 0 end) over(partition by id) as s from src order by id,v;
+conditional window scalar with an unsafe input is not yet implemented
+select id,v,sum(case when id<0 then (select sum(cast(v as signed)*9223372036854775807) from src) else 0 end) over(partition by id) as s from src order by id,v;
+conditional window scalar with an unsafe input is not yet implemented
+select id,v,sum(case when id<0 then (select max(v) from src) else 0 end) over(partition by id) as s from src order by id,v;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+1  ¦  20  ¦  0  𝄀
+2  ¦  30  ¦  0
 drop database window_scalar_inputs;
 show databases like 'window_scalar_inputs';
 ➤ Database[12,5000,0]

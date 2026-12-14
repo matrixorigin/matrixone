@@ -75,6 +75,7 @@ type subqueryFlattenScope struct {
 	lastSubqueryNodeID  int32
 	hasLastSubqueryNode bool
 	where               bool
+	windowInput         bool
 }
 
 // A lowered correlated set owns its input nodes. Its total and repeatable
@@ -403,7 +404,7 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		// LIMIT and OFFSET apply to completed groups. An aggregate input
 		// still consumes every filtered row, subject to its CASE guard.
 		canEvaluateAllRows := allowDemand || scope != nil && scope.where || reboundInput
-		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
+		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, scope != nil && scope.windowInput, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
 		if err == nil && (ownsSet || ownsWindow || ownsPartition) {
 			var reusable *plan.Expr
 			var resultDemand *plan.Expr
@@ -695,6 +696,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	ctx *BindContext,
 	nullResultRejected bool,
 	selective bool,
+	windowInput bool,
 	allowDeepGate bool,
 	canEvaluateAllRows bool,
 	demand *plan.Expr,
@@ -818,9 +820,15 @@ func (builder *QueryBuilder) flattenSubquery(
 			scalarMixed = exprHasColRef(subCtx.projects[0])
 		}
 		subID, scalarMatch, scalarOuterResult, scalarExistential, err =
-			builder.normalizeCorrelatedScalarProjection(subID, subCtx, selective)
+			builder.normalizeCorrelatedScalarProjection(subID, subCtx, selective && (subCtx.isCorrelated || windowInput))
 		if err != nil {
 			return 0, nil, err
+		}
+		if windowInput && selective && !subCtx.isCorrelated && !rootLimitIsZero &&
+			!builder.scalarProjectionInputSafe(subID, subCtx.projectTag, true) {
+			// A join predicate cannot guard the build side. Check every remaining
+			// input, including filters, nested projections and aggregate arguments.
+			return 0, nil, moerr.NewNYI(builder.GetContext(), "conditional window scalar with an unsafe input")
 		}
 	}
 
@@ -1417,7 +1425,7 @@ func (builder *QueryBuilder) analyzeCorrelatedScalarProjection(subID int32, ctx 
 	// A join guard controls matches, not the evaluation of its build side.
 	// Export inner leaves and evaluate a conditional scalar value only after
 	// a match, using the same marker as an outer-dependent projection.
-	deferValue := selective && ctx.isCorrelated && project.GetF() != nil &&
+	deferValue := selective && project.GetF() != nil &&
 		!hasCorrCol(project) && exprHasColRef(project) && mysqlSpecialDisplayColumn(project) == nil
 	if direct {
 		if projectCorr.Depth != 1 {
@@ -1430,6 +1438,18 @@ func (builder *QueryBuilder) analyzeCorrelatedScalarProjection(subID int32, ctx 
 	mixed := !direct && exprHasColRef(project)
 	if !builder.casePreservesType(ctx.projects[0]) {
 		return nil
+	}
+
+	if !ctx.isCorrelated && deferValue {
+		// The inner query owns its LIMIT/OFFSET. Keep that boundary and
+		// project only a match marker and the leaves needed by the CASE arm.
+		node := builder.qry.Nodes[subID]
+		if node.NodeType != plan.Node_PROJECT || len(node.BindingTags) != 1 ||
+			node.BindingTags[0] != ctx.projectTag || len(node.ProjectList) != 1 ||
+			!proto.Equal(node.ProjectList[0], project) || ctx.isDistinct || len(ctx.groups) != 0 {
+			return nil
+		}
+		return &correlatedScalarProjection{nodeID: subID, project: project, mixed: true, keepPage: true}
 	}
 
 	nodeID := subID
