@@ -17024,7 +17024,11 @@ func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name strin
 		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
 	case *tree.UnpivotTableExpr:
-		return builder.checkRecursiveTable(tbl.Source, name)
+		count, err := builder.checkRecursiveTable(tbl.Source, name, shadowed)
+		if err != nil || count == 0 {
+			return count, err
+		}
+		return count, moerr.NewNotSupported(builder.GetContext(), "UNPIVOT over a recursive CTE self-reference")
 
 	case *tree.AliasedTableExpr:
 		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)

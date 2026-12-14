@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -175,4 +176,26 @@ func TestUnpivotBindingErrors(t *testing.T) {
 			require.ErrorContains(t, err, tc.err)
 		})
 	}
+}
+
+func TestUnpivotRecursiveSourceScope(t *testing.T) {
+	const query = `with recursive t(n) as (
+		select 1 union all
+		(with %s as (select 2 as n) select v from t unpivot (v for k in (n)) u)
+	) select n from t`
+	t.Run("member-local name shadows recursive source", func(t *testing.T) {
+		members := splitRecursiveMembersForTest(t, fmt.Sprintf(query, "t"))
+		require.Empty(t, members)
+	})
+	t.Run("recursive self-reference is rejected", func(t *testing.T) {
+		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		_, err := buildOneQuery(t, ctx, fmt.Sprintf(query, "local_t"), false)
+		require.ErrorContains(t, err, "UNPIVOT over a recursive CTE self-reference")
+	})
+	t.Run("completed recursive CTE is a regular source", func(t *testing.T) {
+		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		built, err := buildOneQuery(t, ctx, recursiveSequenceSQL("select u.v from seq unpivot (v for k in (n)) u"), false)
+		require.NoError(t, err)
+		require.Equal(t, []string{"v"}, built.GetQuery().GetHeadings())
+	})
 }
