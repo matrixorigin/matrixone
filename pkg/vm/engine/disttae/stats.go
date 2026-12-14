@@ -1377,12 +1377,13 @@ func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 	stats := gs.mu.statsInfoMap[key]
 	if stats == nil {
 		stats = plan2.NewStatsInfo()
-	} else if len(stats.ByteRangeMap) > 0 || len(patch.ShuffleRangeMap) > 0 {
+	} else if len(stats.ByteRangeMap) > 0 || stats.JoinDistribution != nil || len(patch.ShuffleRangeMap) > 0 {
 		// A reader may still hold the old histogram after dropping the lock.
 		// Keep its generation intact and invalidate analyzed row distributions
 		// in the replacement, as for any patch on analyzed statistics.
 		source := *stats
 		source.ByteRangeMap = nil
+		source.JoinDistribution = nil
 		stats = proto.Clone(&source).(*pb.StatsInfo)
 	}
 
@@ -1884,6 +1885,7 @@ func composeAnalyzedStatsGeneration(metadata, collected *pb.StatsInfo) *pb.Stats
 	if metadata != nil {
 		source := *metadata
 		source.ByteRangeMap = nil
+		source.JoinDistribution = nil
 		published = proto.Clone(&source).(*pb.StatsInfo)
 	}
 	if published.NdvMap == nil {
@@ -1910,6 +1912,10 @@ func composeAnalyzedStatsGeneration(metadata, collected *pb.StatsInfo) *pb.Stats
 
 	// A partial/manual collection must not inherit another population's sample.
 	published.ByteRangeMap = nil
+	published.JoinDistribution = nil
+	if collected.JoinDistribution != nil {
+		published.JoinDistribution = proto.Clone(collected.JoinDistribution).(*pb.ExactJoinDistribution)
+	}
 	if len(collected.ByteRangeMap) > 0 {
 		published.ByteRangeMap = make(map[string]*pb.ByteRangeDistribution, len(collected.ByteRangeMap))
 		for column, d := range collected.ByteRangeMap {
@@ -2007,6 +2013,7 @@ func applyStatsRefreshOptions(
 	}
 	stats.TableName = tableDef.Name
 	stats.ByteRangeMap = nil
+	stats.JoinDistribution = nil
 	stats.TableCnt = rowCount
 	if _, hasFakePrimaryKey := knownColumns[catalog.FakePrimaryKeyColName]; options.TableRowCount != nil && hasFakePrimaryKey {
 		stats.NdvMap[catalog.FakePrimaryKeyColName] = rowCount

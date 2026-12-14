@@ -243,8 +243,9 @@ func (tbl *txnTableDelegate) Stats(
 	// A readonly remote owner cannot see this CN's delete/update workspace.
 	// The decoded response is owned here, so clearing its sample cannot mutate
 	// the published generation at either CN.
-	if len(stats.ByteRangeMap) > 0 && (!tbl.origin.getTxn().Readonly() || tbl.origin.db.op.IsSnapOp()) {
+	if (len(stats.ByteRangeMap) > 0 || stats.JoinDistribution != nil) && (!tbl.origin.getTxn().Readonly() || tbl.origin.db.op.IsSnapOp()) {
 		stats.ByteRangeMap = nil
+		stats.JoinDistribution = nil
 	}
 	return &stats, nil
 }
