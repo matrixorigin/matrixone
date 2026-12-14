@@ -691,6 +691,7 @@ func decodeGroupConcatOrderConfig(
 func IsGroupConcatSupported(t types.Type) bool {
 	// Keep planner admission fail-closed. New or internal types must not reach
 	// writeGroupConcatData until their SQL serialization contract is defined.
+	// typeswitch:partial low-precision floats have no GROUP_CONCAT serialization yet
 	switch t.Oid {
 	case types.T_bit, types.T_bool,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
