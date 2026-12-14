@@ -210,6 +210,9 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		if tID == LEX_ERROR {
 			return tID, ""
 		}
+		if tokenID == AT_AT_ID && !s.lastAtQuoted {
+			tBytes = s.scanScopedSystemVarTail(tBytes)
+		}
 		return tokenID, tBytes
 	case isUnquotedIdentifierLetterAt(s.buf, s.Pos):
 		if ch == 'X' || ch == 'x' {
@@ -1206,6 +1209,76 @@ func (s *Scanner) withinGroupPhraseAhead(pos int) bool {
 	pos += len("group")
 	pos = s.skipBlankAndCommentsFrom(pos)
 	return pos < len(s.buf) && s.buf[pos] == '('
+}
+
+func isSystemVarScopeName(name string) bool {
+	switch strings.ToLower(name) {
+	case "global", "session", "local", "persist", "persist_only":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Scanner) scanScopedSystemVarIdent() (string, bool) {
+	if s.Pos >= len(s.buf) {
+		return "", false
+	}
+	if s.cur() == '`' {
+		quoteStart := s.Pos
+		s.inc()
+		varID, varName := s.scanLiteralIdentifier()
+		if varID == LEX_ERROR || varName == "" {
+			return "", false
+		}
+		return s.buf[quoteStart:s.Pos], true
+	}
+	if isUnquotedIdentifierLetterAt(s.buf, s.Pos) {
+		varID, varName := s.scanIdentifierToken(false)
+		if varID == LEX_ERROR || varName == "" {
+			return "", false
+		}
+		return varName, true
+	}
+	return "", false
+}
+
+func (s *Scanner) scanScopedSystemVarTail(prefix string) string {
+	savedPos, savedLine, savedCol := s.Pos, s.Line, s.Col
+	if strings.HasSuffix(prefix, ".") {
+		scope := strings.TrimSuffix(prefix, ".")
+		if !isSystemVarScopeName(scope) {
+			return prefix
+		}
+		pos := s.skipBlankAndCommentsFrom(s.Pos)
+		if pos >= len(s.buf) {
+			return prefix
+		}
+		s.incN(pos - s.Pos)
+		if varName, ok := s.scanScopedSystemVarIdent(); ok {
+			return prefix + varName
+		}
+		s.Pos, s.Line, s.Col = savedPos, savedLine, savedCol
+		return prefix
+	}
+
+	if strings.Contains(prefix, ".") || !isSystemVarScopeName(prefix) {
+		return prefix
+	}
+	pos := s.skipBlankAndCommentsFrom(s.Pos)
+	if pos >= len(s.buf) || s.buf[pos] != '.' {
+		return prefix
+	}
+	pos = s.skipBlankAndCommentsFrom(pos + 1)
+	if pos >= len(s.buf) {
+		return prefix
+	}
+	s.incN(pos - s.Pos)
+	if varName, ok := s.scanScopedSystemVarIdent(); ok {
+		return prefix + "." + varName
+	}
+	s.Pos, s.Line, s.Col = savedPos, savedLine, savedCol
+	return prefix
 }
 
 func (s *Scanner) skipBlankAndCommentsFrom(pos int) int {

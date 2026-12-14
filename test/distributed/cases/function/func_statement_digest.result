@@ -196,3 +196,32 @@ SELECT ?
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1');
 ➤ STATEMENT_DIGEST_TEXT(SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1)[-1,16383,0]  𝄀
 SELECT /*+ MAX_EXECUTION_TIME (?) */ ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT count FROM t'), STATEMENT_DIGEST_TEXT('SELECT sum + 1 FROM t'), STATEMENT_DIGEST_TEXT('SELECT substr FROM t'), STATEMENT_DIGEST_TEXT('SELECT count(*) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT count FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT sum + 1 FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT substr FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT count(*) FROM t)[-1,16383,0]  𝄀
+SELECT `count` FROM `t`  ¦  SELECT `sum` + ? FROM `t`  ¦  SELECT `substr` FROM `t`  ¦  SELECT COUNT ( * ) FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT json_arrayagg FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_arrayagg (a) FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg (a, b) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT json_arrayagg FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT json_objectagg FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT json_arrayagg (a) FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT json_objectagg (a, b) FROM t)[-1,16383,0]  𝄀
+SELECT `json_arrayagg` FROM `t`  ¦  SELECT `json_objectagg` FROM `t`  ¦  SELECT `json_arrayagg` ( `a` ) FROM `t`  ¦  SELECT `json_objectagg` ( `a` , `b` ) FROM `t`
+SELECT STATEMENT_DIGEST('SELECT count FROM t') = STATEMENT_DIGEST('SELECT `count` FROM t');
+➤ STATEMENT_DIGEST(SELECT count FROM t) = STATEMENT_DIGEST(SELECT `count` FROM t)[-6,8,0]  𝄀
+1
+SET sql_mode = 'IGNORE_SPACE';
+SELECT STATEMENT_DIGEST_TEXT('SELECT count (*) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT count (*) FROM t)[-1,16383,0]  𝄀
+SELECT COUNT ( * ) FROM `t`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL. max_digest_length'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . max_digest_length'), STATEMENT_DIGEST_TEXT('SET @@GLOBAL. max_digest_length = 1024');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL. max_digest_length)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL . max_digest_length)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@GLOBAL. max_digest_length = 1024)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `max_digest_length`  ¦  SELECT @@GLOBAL . `max_digest_length`  ¦  SET @@GLOBAL . `max_digest_length` = ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . ```a```'), STATEMENT_DIGEST('SELECT @@GLOBAL . ```a```') = STATEMENT_DIGEST('SELECT @@GLOBAL.```a```');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL . ```a```)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL . ```a```) = STATEMENT_DIGEST(SELECT @@GLOBAL.```a```)[-6,8,0]  𝄀
+SELECT @@GLOBAL . ```a```  ¦  1
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL. max_digest_length') = STATEMENT_DIGEST('SELECT @@GLOBAL.max_digest_length'), STATEMENT_DIGEST('SELECT @@GLOBAL . max_digest_length') = STATEMENT_DIGEST('SELECT @@GLOBAL.max_digest_length');
+➤ STATEMENT_DIGEST(SELECT @@GLOBAL. max_digest_length) = STATEMENT_DIGEST(SELECT @@GLOBAL.max_digest_length)[-6,8,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL . max_digest_length) = STATEMENT_DIGEST(SELECT @@GLOBAL.max_digest_length)[-6,8,0]  𝄀
+1  ¦  1
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 22), '1'));
+➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), , ), 14), REPEAT(+ , 22), 1))[-1,16383,0]  𝄀
+SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , + + + + + + + + + + + + + + + + + + + + +
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 21), '1'));
+➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), , ), 14), REPEAT(+ , 21), 1))[-1,16383,0]  𝄀
+SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , ?

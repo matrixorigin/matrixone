@@ -662,4 +662,101 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got)
 	}
+
+	// Built-in function-name keywords not followed by '(' are preserved as identifiers.
+	for _, tc := range []struct {
+		sql  string
+		mode string
+		want string
+	}{
+		{sql: "SELECT count FROM t", want: "SELECT `count` FROM `t`"},
+		{sql: "SELECT sum + 1 FROM t", want: "SELECT `sum` + ? FROM `t`"},
+		{sql: "SELECT substr FROM t", want: "SELECT `substr` FROM `t`"},
+		{sql: "SELECT now FROM t", want: "SELECT `now` FROM `t`"},
+		{sql: "SELECT count /* comment */ FROM t", want: "SELECT `count` FROM `t`"},
+		{sql: "SELECT count", want: "SELECT `count`"},
+		{sql: "SELECT count AS c FROM t", want: "SELECT `count` AS `c` FROM `t`"},
+		{sql: "CREATE TABLE t (count INT)", want: "CREATE TABLE `t` ( `count` INT )"},
+		{sql: "SELECT count(*) FROM t", want: "SELECT COUNT ( * ) FROM `t`"},
+		{sql: "SELECT count (*) FROM t", mode: "IGNORE_SPACE", want: "SELECT COUNT ( * ) FROM `t`"},
+		{sql: "SELECT `count` FROM t", mode: "IGNORE_SPACE", want: "SELECT `count` FROM `t`"},
+		{sql: "SELECT json_arrayagg FROM t", want: "SELECT `json_arrayagg` FROM `t`"},
+		{sql: "SELECT json_objectagg FROM t", want: "SELECT `json_objectagg` FROM `t`"},
+		{sql: "SELECT json_arrayagg (a) FROM t", want: "SELECT `json_arrayagg` ( `a` ) FROM `t`"},
+		{sql: "SELECT json_objectagg (a, b) FROM t", want: "SELECT `json_objectagg` ( `a` , `b` ) FROM `t`"},
+		{sql: "SELECT json_arrayagg(a) FROM t", want: "SELECT JSON_ARRAYAGG ( `a` ) FROM `t`"},
+		{sql: "SELECT json_objectagg(a, b) FROM t", want: "SELECT JSON_OBJECTAGG ( `a` , `b` ) FROM `t`"},
+		{sql: "SELECT array_agg FROM t", want: "SELECT ARRAY_AGG FROM `t`"},
+		{sql: "SELECT current_timestamp FROM t", want: "SELECT CURRENT_TIMESTAMP FROM `t`"},
+	} {
+		got, _, err := ComputeStatementDigestText(ctx, tc.sql, tc.mode, 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.want, got, tc.sql)
+	}
+	hCountIdent, _, err := ComputeStatementDigest(ctx, "SELECT count FROM t", "", 1024)
+	require.NoError(t, err)
+	hCountQuoted, _, err := ComputeStatementDigest(ctx, "SELECT `count` FROM t", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hCountQuoted, hCountIdent)
+
+	// Whitespace and comments around a scoped system variable's dot.
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{sql: "SELECT @@GLOBAL. max_digest_length", want: "SELECT @@GLOBAL . `max_digest_length`"},
+		{sql: "SELECT @@GLOBAL . max_digest_length", want: "SELECT @@GLOBAL . `max_digest_length`"},
+		{sql: "SELECT @@GLOBAL /* c */ . /* c */ max_digest_length", want: "SELECT @@GLOBAL . `max_digest_length`"},
+		{sql: "SELECT @@GLOBAL\n.\nmax_digest_length", want: "SELECT @@GLOBAL . `max_digest_length`"},
+		{sql: "SELECT @@GLOBAL . `max_digest_length`", want: "SELECT @@GLOBAL . `max_digest_length`"},
+		{sql: "SELECT @@GLOBAL . ```a```", want: "SELECT @@GLOBAL . ```a```"},
+		{sql: "SELECT @@GLOBAL.```a```", want: "SELECT @@GLOBAL . ```a```"},
+		{sql: "SELECT @@SESSION . autocommit", want: "SELECT @@SESSION . `autocommit`"},
+		{sql: "SELECT @@LOCAL. autocommit", want: "SELECT @@LOCAL . `autocommit`"},
+		{sql: "SELECT @@PERSIST . max_connections", want: "SELECT @@PERSIST . `max_connections`"},
+		{sql: "SELECT @@PERSIST_ONLY . max_connections", want: "SELECT @@PERSIST_ONLY . `max_connections`"},
+		{sql: "SET @@GLOBAL. max_digest_length = 1024", want: "SET @@GLOBAL . `max_digest_length` = ?"},
+		{sql: "SET @@GLOBAL . max_digest_length = 1024", want: "SET @@GLOBAL . `max_digest_length` = ?"},
+	} {
+		got, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.want, got, tc.sql)
+	}
+	hSysDotSpace1, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL. max_digest_length", "", 1024)
+	require.NoError(t, err)
+	hSysDotSpace2, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL . max_digest_length", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hSysUpper, hSysDotSpace1)
+	require.Equal(t, hSysUpper, hSysDotSpace2)
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@foo . bar", "", 1024)
+	require.Error(t, err)
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL .", "", 1024)
+	require.Error(t, err)
+	hSysEscaped1, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL.```a```", "", 1024)
+	require.NoError(t, err)
+	hSysEscaped2, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL . ```a```", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hSysEscaped1, hSysEscaped2)
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL\n.\nmax_digest_length FROM", "", 1024)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "line 3")
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL . `unterminated", "", 1024)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "line 1")
+
+	// Bounded digest storage applies max_digest_length while reducing unary signs.
+	prefix982 := "SELECT " + strings.Repeat(longIdent+", ", 14)
+	tUnary22, _, err := ComputeStatementDigestText(ctx, prefix982+strings.Repeat("+ ", 22)+"1", "", 1024)
+	require.NoError(t, err)
+	want21Plus := "SELECT " + strings.Repeat("`"+longIdent+"` , ", 14) + strings.TrimSpace(strings.Repeat("+ ", 21))
+	require.Equal(t, want21Plus, tUnary22)
+	tUnary21, _, err := ComputeStatementDigestText(ctx, prefix982+strings.Repeat("+ ", 21)+"1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT "+strings.Repeat("`"+longIdent+"` , ", 14)+"?", tUnary21)
+	tUnaryTiny, _, err := ComputeStatementDigestText(ctx, "SELECT + 1", "", 4)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?", tUnaryTiny)
+	tUnaryTooTiny, _, err := ComputeStatementDigestText(ctx, "SELECT + 1", "", 2)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT", tUnaryTooTiny)
 }

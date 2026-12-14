@@ -386,8 +386,8 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 		return nil, true, nil
 	}
 
-	norm := normalizeDigestTokens(rawTokens, flags, false)
-	storage := buildDigestStorage(norm, flags, maxDigestLength)
+	storage := newDigestStorage(maxDigestLength)
+	appendRawDigestTokens(storage, rawTokens, flags, false)
 	return storage, false, nil
 }
 
@@ -412,33 +412,6 @@ func ComputeStatementDigest(ctx context.Context, sql string, sqlMode string, max
 	}
 	sum := sha256.Sum256(storage.data)
 	return hex.EncodeToString(sum[:]), false, nil
-}
-
-func buildDigestStorage(tokens []digestToken, flags SQLModeFlags, maxDigestLength int) *digestStorage {
-	s := newDigestStorage(maxDigestLength)
-	for i := 0; i < len(tokens) && !s.full; i++ {
-		tok := tokens[i]
-		if tok.id == COMMENT {
-			if isOptimizerHintComment(tok.text) {
-				s.addToken(mysqlDigestTokHintCommentOpen)
-				if !s.full {
-					inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(tok.text, "/*+"), "*/"))
-					if inner != "" {
-						hintTokens := scanAndNormalizeHintTokens(inner, flags)
-						for j := 0; j < len(hintTokens) && !s.full; j++ {
-							appendNormalizedDigestToken(s, hintTokens[j])
-						}
-					}
-				}
-				if !s.full {
-					s.addToken(mysqlDigestTokHintCommentClose)
-				}
-			}
-			continue
-		}
-		appendNormalizedDigestToken(s, tok)
-	}
-	return s
 }
 
 func appendNormalizedDigestToken(s *digestStorage, tok digestToken) {
@@ -486,7 +459,7 @@ func isHintSuffixedNumericLiteral(s string) bool {
 	return true
 }
 
-func scanAndNormalizeHintTokens(inner string, flags SQLModeFlags) []digestToken {
+func scanAndAppendHintTokens(s *digestStorage, inner string, flags SQLModeFlags) {
 	scanner := NewScannerWithSQLMode(dialect.MYSQL, inner, flags)
 	defer PutScanner(scanner)
 
@@ -542,7 +515,7 @@ func scanAndNormalizeHintTokens(inner string, flags SQLModeFlags) []digestToken 
 			}
 		}
 	}
-	return normalizeDigestTokens(raw, flags, true)
+	appendRawDigestTokens(s, raw, flags, true)
 }
 
 func mapDigestTokenID(tok digestToken) uint16 {
@@ -689,15 +662,25 @@ func isDDLExprParenPrefix(tok int) bool {
 	}
 }
 
-func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags, inHint bool) []digestToken {
-	out := make([]digestToken, 0, len(raw))
+func nextNonCommentTokenID(raw []digestToken, start int) int {
+	for i := start; i < len(raw); i++ {
+		if raw[i].id != COMMENT {
+			return raw[i].id
+		}
+	}
+	return 0
+}
+
+func appendRawDigestTokens(s *digestStorage, raw []digestToken, flags SQLModeFlags, inHint bool) {
 	prevPrevLogicTok := 0
 	prevLogicTok := 0
 	inDDLClause := false
 	parenDepth := 0
 	ddlExprStartDepth := 0
-	for i := 0; i < len(raw); i++ {
+	unaryRun := 0
+	for i := 0; i < len(raw) && !s.full; i++ {
 		tok := raw[i]
+		logicalTokID := tok.id
 
 		if prevLogicTok == 0 && (tok.id == CREATE || tok.id == ALTER) {
 			inDDLClause = true
@@ -706,7 +689,8 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags, inHint bool) [
 		}
 
 		if tok.hintTokID != 0 {
-			out = append(out, tok)
+			unaryRun = 0
+			appendNormalizedDigestToken(s, tok)
 			prevPrevLogicTok = prevLogicTok
 			prevLogicTok = tok.id
 			continue
@@ -714,121 +698,160 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags, inHint bool) [
 
 		switch tok.id {
 		case COMMENT:
-			out = append(out, digestToken{id: COMMENT, text: tok.text})
+			if !inHint && isOptimizerHintComment(tok.text) {
+				unaryRun = 0
+				s.addToken(mysqlDigestTokHintCommentOpen)
+				if !s.full {
+					inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(tok.text, "/*+"), "*/"))
+					if inner != "" {
+						scanAndAppendHintTokens(s, inner, flags)
+					}
+				}
+				if !s.full {
+					s.addToken(mysqlDigestTokHintCommentClose)
+				}
+			}
 			// Comments do not change unary-sign or predicate context for adjacent tokens.
 			continue
 
+		case '+', '-':
+			isUnary := unaryRun > 0 || isUnarySignPrefixToken(prevLogicTok)
+			appendNormalizedDigestToken(s, digestToken{id: tok.id, text: string(byte(tok.id))})
+			if !s.full && isUnary {
+				unaryRun++
+			} else {
+				unaryRun = 0
+			}
+
 		case INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL:
 			// Fold consecutive unary + / - immediately preceding a numeric literal
-			// (MySQL 8.4 sql/sql_digest.cc:370-428).
-			for len(out) > 0 {
-				last := out[len(out)-1].id
-				if last != '+' && last != '-' {
-					break
-				}
-				beforeLast := 0
-				for j := len(out) - 2; j >= 0; j-- {
-					if out[j].id != COMMENT {
-						beforeLast = out[j].id
-						break
-					}
-				}
-				if !isUnarySignPrefixToken(beforeLast) {
-					break
-				}
-				out = out[:len(out)-1]
+			// while respecting the bounded digest storage (MySQL 8.4 sql/sql_digest.cc:370-428).
+			if unaryRun > 0 {
+				s.popTokens(unaryRun)
+				unaryRun = 0
 			}
-			out = append(out, digestToken{id: VALUE_ARG, text: "?"})
+			appendNormalizedDigestToken(s, digestToken{id: VALUE_ARG, text: "?"})
 
 		case STRING, VALUE_ARG, LIST_ARG:
-			out = append(out, digestToken{id: VALUE_ARG, text: "?"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: VALUE_ARG, text: "?"})
 
 		case NULL:
+			unaryRun = 0
 			if isSyntacticNullContext(prevPrevLogicTok, prevLogicTok, inDDLClause, parenDepth, ddlExprStartDepth) {
-				out = append(out, digestToken{id: NULL, text: "NULL"})
+				appendNormalizedDigestToken(s, digestToken{id: NULL, text: "NULL"})
 			} else {
-				out = append(out, digestToken{id: VALUE_ARG, text: "?"})
+				appendNormalizedDigestToken(s, digestToken{id: VALUE_ARG, text: "?"})
 			}
 
 		case TRUE:
-			out = append(out, digestToken{id: TRUE, text: "TRUE"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: TRUE, text: "TRUE"})
 
 		case FALSE:
-			out = append(out, digestToken{id: FALSE, text: "FALSE"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: FALSE, text: "FALSE"})
 
 		case ID, QUOTE_ID:
-			out = append(out, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text, isIdentAt: tok.isIdentAt})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text, isIdentAt: tok.isIdentAt})
 
 		case AT_ID:
-			out = append(out, digestToken{id: '@', text: "@"})
-			if tok.text != "" {
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: '@', text: "@"})
+			if tok.text != "" && !s.full {
 				if inHint || tok.quoted {
-					out = append(out, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
+					appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
 				} else {
-					out = append(out, digestToken{id: VALUE_ARG, text: "?"})
+					appendNormalizedDigestToken(s, digestToken{id: VALUE_ARG, text: "?"})
 				}
 			}
 
 		case AT_AT_ID:
-			out = append(out, digestToken{id: AT_AT_ID, text: "@@"})
-			if tok.text != "" {
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: AT_AT_ID, text: "@@"})
+			if tok.text != "" && !s.full {
 				if !tok.quoted {
 					if scope, varName, hasDot := strings.Cut(tok.text, "."); hasDot && varName != "" {
 						if scopeTokID, upperScope, ok := systemVarScopeKeyword(scope); ok {
 							unquotedVar := unquoteBacktickIdent(varName)
-							out = append(out, digestToken{id: scopeTokID, text: upperScope})
-							out = append(out, digestToken{id: '.', text: "."})
-							out = append(out, digestToken{id: ID, text: quoteDigestIdent(unquotedVar), rawText: unquotedVar})
+							appendNormalizedDigestToken(s, digestToken{id: scopeTokID, text: upperScope})
+							if !s.full {
+								appendNormalizedDigestToken(s, digestToken{id: '.', text: "."})
+							}
+							if !s.full {
+								appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(unquotedVar), rawText: unquotedVar})
+							}
 							break
 						}
 					}
 				}
-				out = append(out, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
+				appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
 			}
 
 		case AND:
+			unaryRun = 0
 			if tok.text == "" {
-				out = append(out, digestToken{id: AND, text: "&&"})
+				appendNormalizedDigestToken(s, digestToken{id: AND, text: "&&"})
 			} else {
-				out = append(out, digestToken{id: AND, text: "AND"})
+				appendNormalizedDigestToken(s, digestToken{id: AND, text: "AND"})
 			}
 
 		case OR:
+			unaryRun = 0
 			if tok.text == "" {
-				out = append(out, digestToken{id: OR, text: "||"})
+				appendNormalizedDigestToken(s, digestToken{id: OR, text: "||"})
 			} else {
-				out = append(out, digestToken{id: OR, text: "OR"})
+				appendNormalizedDigestToken(s, digestToken{id: OR, text: "OR"})
 			}
 
 		case PIPE_CONCAT:
-			out = append(out, digestToken{id: PIPE_CONCAT, text: "||"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: PIPE_CONCAT, text: "||"})
 
 		case LE:
-			out = append(out, digestToken{id: LE, text: "<="})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: LE, text: "<="})
 		case GE:
-			out = append(out, digestToken{id: GE, text: ">="})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: GE, text: ">="})
 		case NE:
-			out = append(out, digestToken{id: NE, text: "!="})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: NE, text: "!="})
 		case NULL_SAFE_EQUAL:
-			out = append(out, digestToken{id: NULL_SAFE_EQUAL, text: "<=>"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: NULL_SAFE_EQUAL, text: "<=>"})
 		case SHIFT_LEFT:
-			out = append(out, digestToken{id: SHIFT_LEFT, text: "<<"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: SHIFT_LEFT, text: "<<"})
 		case SHIFT_RIGHT:
-			out = append(out, digestToken{id: SHIFT_RIGHT, text: ">>"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: SHIFT_RIGHT, text: ">>"})
 		case ARROW:
-			out = append(out, digestToken{id: ARROW, text: "->"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: ARROW, text: "->"})
 		case LONG_ARROW:
-			out = append(out, digestToken{id: LONG_ARROW, text: "->>"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: LONG_ARROW, text: "->>"})
 		case ASSIGNMENT:
-			out = append(out, digestToken{id: ASSIGNMENT, text: ":="})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: ASSIGNMENT, text: ":="})
 		case TYPECAST:
-			out = append(out, digestToken{id: TYPECAST, text: "::"})
+			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: TYPECAST, text: "::"})
 
 		default:
+			unaryRun = 0
+			if !inHint && tok.id != ID && tok.id != QUOTE_ID && tok.text != "" &&
+				isSQLModeSensitiveFunctionName(tok.text) && nextNonCommentTokenID(raw, i+1) != '(' {
+				appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text, isIdentAt: tok.isIdentAt})
+				logicalTokID = ID
+				break
+			}
 			if tok.text != "" {
-				out = append(out, digestToken{id: tok.id, text: strings.ToUpper(tok.text)})
+				appendNormalizedDigestToken(s, digestToken{id: tok.id, text: strings.ToUpper(tok.text)})
 			} else if tok.id > 0 && tok.id < 256 {
-				out = append(out, digestToken{id: tok.id, text: string(byte(tok.id))})
+				appendNormalizedDigestToken(s, digestToken{id: tok.id, text: string(byte(tok.id))})
 			}
 		}
 
@@ -844,7 +867,6 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags, inHint bool) [
 			}
 		}
 		prevPrevLogicTok = prevLogicTok
-		prevLogicTok = tok.id
+		prevLogicTok = logicalTokID
 	}
-	return out
 }
