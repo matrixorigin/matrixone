@@ -58,7 +58,7 @@ type graphEndpoint struct {
 }
 
 // bindPropertyGraph validates a declaration against the visible base tables
-// and returns a bound graph. Nothing is cached: each statement binds anew.
+// and returns a graph bound to that catalog snapshot.
 func bindPropertyGraph(compiler CompilerContext, database string, decl *tree.CreatePropertyGraph, snapshot *Snapshot) (*PropertyGraph, error) {
 	return bindPropertyGraphLookup(compiler, database, decl, snapshot, nil)
 }
