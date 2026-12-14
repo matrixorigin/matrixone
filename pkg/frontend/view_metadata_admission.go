@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -119,29 +120,7 @@ func AdmitViewSurfaceWithCandidate(
 
 	switch surface {
 	case ViewAdmissionSurfaceQuery:
-		if tenant := ses.GetTenantInfo(); tenant != nil && tenant.IsAdminRole() {
-			return ViewAdmissionAdmitted, nil
-		}
-		if strings.EqualFold(database, "information_schema") {
-			return ViewAdmissionAdmitted, nil
-		}
-		entry := privilegeEntriesMap[PrivilegeTypeSelect]
-		entry.privilegeEntryTyp = privilegeEntryTypeGeneral
-		entry.objType = objectTypeView
-		entry.databaseName = database
-		entry.tableName = name
-		priv := &privilege{
-			objType: objectTypeView,
-			entries: []privilegeEntry{entry},
-		}
-		allowed, _, err := determineUserHasPrivilegeSet(catalogCtx, ses, priv)
-		if err != nil {
-			return ViewAdmissionDenied, err
-		}
-		if !allowed {
-			return ViewAdmissionDenied, moerr.NewInternalError(catalogCtx, "do not have privilege to execute the statement")
-		}
-		return ViewAdmissionAdmitted, nil
+		return admitQuerySurface(catalogCtx, ses, database, name, snapshot)
 
 	case ViewAdmissionSurfaceShow:
 		if isSystemVisibleMetadataDatabase(database, ses) {
@@ -511,4 +490,131 @@ func isSystemVisibleMetadataDatabase(database string, ses *Session) bool {
 	default:
 		return false
 	}
+}
+
+func admitQuerySurface(
+	catalogCtx context.Context,
+	ses *Session,
+	database, name string,
+	snapshot *plan.Snapshot,
+) (ViewAdmissionOutcome, error) {
+	if tenant := ses.GetTenantInfo(); tenant != nil && tenant.IsAdminRole() {
+		return ViewAdmissionAdmitted, nil
+	}
+	if strings.EqualFold(database, "information_schema") {
+		return ViewAdmissionAdmitted, nil
+	}
+	checkSelect := func(objType objectType, exactOnly bool) (bool, error) {
+		entry := privilegeEntriesMap[PrivilegeTypeSelect]
+		entry.privilegeEntryTyp = privilegeEntryTypeGeneral
+		entry.objType = objType
+		entry.databaseName = database
+		entry.tableName = name
+		priv := &privilege{
+			objType:                 objType,
+			entries:                 []privilegeEntry{entry},
+			exactRelationLevelsOnly: exactOnly,
+		}
+		allowed, _, err := determineUserHasPrivilegeSet(catalogCtx, ses, priv)
+		return allowed, err
+	}
+	if allowed, err := checkSelect(objectTypeView, false); err != nil {
+		return ViewAdmissionDenied, err
+	} else if allowed {
+		return ViewAdmissionAdmitted, nil
+	}
+	// Exact relation grants ("SELECT ON TABLE db.name") authorize both tables and views.
+	if allowed, err := checkSelect(objectTypeTable, true); err != nil {
+		return ViewAdmissionDenied, err
+	} else if allowed {
+		return ViewAdmissionAdmitted, nil
+	}
+	// Wildcard table-class grants (db.*, *.*) authorize ordinary tables only, never views.
+	if allowed, err := checkSelect(objectTypeTable, false); err != nil {
+		return ViewAdmissionDenied, err
+	} else if !allowed {
+		return ViewAdmissionDenied, moerr.NewInternalError(catalogCtx, "do not have privilege to execute the statement")
+	}
+	isView, err := isCatalogViewRelation(catalogCtx, ses, database, name, snapshot)
+	if err != nil {
+		return ViewAdmissionDenied, err
+	}
+	if isView {
+		return ViewAdmissionDenied, moerr.NewInternalError(catalogCtx, "do not have privilege to execute the statement")
+	}
+	return ViewAdmissionAdmitted, nil
+}
+
+func isCatalogViewRelation(
+	catalogCtx context.Context,
+	ses *Session,
+	database, name string,
+	snapshot *plan.Snapshot,
+) (bool, error) {
+	if err := catalogCtx.Err(); err != nil {
+		return false, err
+	}
+	if ses == nil || database == "" || name == "" || ses.GetTxnHandler() == nil {
+		return false, nil
+	}
+	userTxn := ses.GetTxnHandler().GetTxn()
+	if userTxn == nil {
+		return false, nil
+	}
+	txnOp := userTxn
+	if snapshot != nil && snapshot.TS != nil {
+		txnOp = userTxn.CloneSnapshotOp(*snapshot.TS)
+	}
+	pu := getPu(ses.GetService())
+	if pu == nil || pu.StorageEngine == nil {
+		return false, nil
+	}
+	dbMeta, dbErr := pu.StorageEngine.Database(catalogCtx, database, txnOp)
+	if dbErr != nil {
+		if moerr.IsMoErrCode(dbErr, moerr.OkExpectedEOB) ||
+			moerr.IsMoErrCode(dbErr, moerr.ErrBadDB) {
+			return false, nil
+		}
+		return false, dbErr
+	}
+	if dbMeta == nil {
+		return false, nil
+	}
+	relCtx := catalogCtx
+	relDB := dbMeta
+	if dbMeta.IsSubscription(catalogCtx) {
+		covered, _, subMeta, subErr := checkSubscriptionShowCoverageWithMeta(catalogCtx, ses, database, name)
+		if subErr != nil {
+			return false, subErr
+		}
+		if !covered || subMeta == nil || subMeta.DbName == "" {
+			return false, nil
+		}
+		relCtx = defines.AttachAccountId(catalogCtx, uint32(subMeta.AccountId))
+		pubDB, pubErr := pu.StorageEngine.Database(relCtx, subMeta.DbName, txnOp)
+		if pubErr != nil {
+			if moerr.IsMoErrCode(pubErr, moerr.OkExpectedEOB) ||
+				moerr.IsMoErrCode(pubErr, moerr.ErrBadDB) {
+				return false, nil
+			}
+			return false, pubErr
+		}
+		if pubDB == nil {
+			return false, nil
+		}
+		relDB = pubDB
+	}
+	rel, relErr := relDB.Relation(relCtx, name, nil)
+	if relErr != nil {
+		if moerr.IsMoErrCode(relErr, moerr.OkExpectedEOB) ||
+			moerr.IsMoErrCode(relErr, moerr.ErrNoSuchTable) {
+			return false, nil
+		}
+		return false, relErr
+	}
+	if rel == nil {
+		return false, nil
+	}
+	def := rel.GetTableDef(relCtx)
+	return def != nil && def.GetTableType() == catalog.SystemViewRel, nil
 }

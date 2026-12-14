@@ -28,7 +28,11 @@ INSERT INTO t VALUES (1, 'hello');
 CREATE VIEW v AS SELECT a, b FROM t;
 CREATE VIEW v_star AS SELECT * FROM t;
 
--- Compat-mode subscription control before DERIVED activation.
+-- Compat-mode subscription and SHOW predicate control before DERIVED activation.
+CREATE VIEW v_empty AS SELECT a, b FROM t WHERE a < 0;
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v);
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v_empty);
+SHOW TABLE_VALUES FROM app.v;
 CREATE DATABASE sub_app FROM sys PUBLICATION bvt_view_mode_pub;
 SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'sub_app' AND table_name = 'pub_v' ORDER BY ordinal_position;
 
@@ -58,6 +62,9 @@ SELECT a, b FROM app.sink ORDER BY a;
 
 CREATE VIEW app.v2 AS SELECT a, b FROM app.v;
 SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'v2' ORDER BY ordinal_position;
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v);
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v_empty);
+SHOW TABLE_VALUES FROM app.v;
 
 -- @session
 DROP ACCOUNT bvt_view_mode_acc;

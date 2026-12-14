@@ -21,6 +21,18 @@ CREATE TABLE t (a INT, b VARCHAR(10));
 INSERT INTO t VALUES (1, 'hello');
 CREATE VIEW v AS SELECT a, b FROM t;
 CREATE VIEW v_star AS SELECT * FROM t;
+CREATE VIEW v_empty AS SELECT a, b FROM t WHERE a < 0;
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v);
+➤ Tables_in_app[12,5000,0]  𝄀
+t  𝄀
+v  𝄀
+v_empty  𝄀
+v_star
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v_empty);
+➤ Tables_in_app[12,5000,0]
+SHOW TABLE_VALUES FROM app.v;
+➤ max(a)[4,32,0]  ¦  min(a)[4,32,0]  ¦  max(b)[12,10,0]  ¦  min(b)[12,10,0]  𝄀
+1  ¦  1  ¦  hello  ¦  hello
 CREATE DATABASE sub_app FROM sys PUBLICATION bvt_view_mode_pub;
 SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'sub_app' AND table_name = 'pub_v' ORDER BY ordinal_position;
 ➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
@@ -66,6 +78,19 @@ SELECT column_name, column_type FROM information_schema.columns WHERE table_sche
 ➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
 a  ¦  int  𝄀
 b  ¦  varchar(50)
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v);
+➤ Tables_in_app[12,5000,0]  𝄀
+sink  𝄀
+t  𝄀
+v  𝄀
+v2  𝄀
+v_empty  𝄀
+v_star
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v_empty);
+➤ Tables_in_app[12,5000,0]
+SHOW TABLE_VALUES FROM app.v;
+➤ max(a)[4,32,0]  ¦  min(a)[4,32,0]  ¦  max(b)[12,50,0]  ¦  min(b)[12,50,0]  𝄀
+1  ¦  1  ¦  hello  ¦  hello
 DROP ACCOUNT bvt_view_mode_acc;
 DROP PUBLICATION bvt_view_mode_pub;
 DROP DATABASE bvt_view_mode_pub_db;

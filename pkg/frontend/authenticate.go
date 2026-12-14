@@ -2491,9 +2491,10 @@ type privilege struct {
 	// database: (do not need the database_id) the privilege can be defined before constructing the plan.
 	// table: need table id. the privilege can be defined after constructing the plan.
 	// function: need function id ?
-	objType objectType
-	entries []privilegeEntry
-	special specialTag
+	objType                 objectType
+	entries                 []privilegeEntry
+	special                 specialTag
+	exactRelationLevelsOnly bool
 	// the statement writes the database or table directly like drop database and table
 	writeDatabaseAndTableDirectly bool
 	// operate the cluster table
@@ -8689,6 +8690,13 @@ func verifyPrivilegeEntryInMultiPrivilegeLevels(
 // grant on one concrete relation produces.
 var exactRelationPrivilegeLevels = []privilegeLevelType{privilegeLevelDatabaseTable, privilegeLevelTable}
 
+func privilegeEntryLevels(ctx context.Context, priv *privilege, entry privilegeEntry) ([]privilegeLevelType, error) {
+	if priv != nil && priv.exactRelationLevelsOnly {
+		return exactRelationPrivilegeLevels, nil
+	}
+	return getPrivilegeLevelsOfObjectType(ctx, entry.objType)
+}
+
 // verifyViewPrivilegeForRole checks whether the role holds the privilege on
 // the named view. A view privilege is stored either under the view object
 // class ("grant ... on view v") or, for grants written with the table
@@ -8807,7 +8815,7 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 	for _, roleId := range orderedRoleIDsForPrivilegeCheck(ses, roleIds, priv.needMatchedRole) {
 		for _, entry := range priv.entries {
 			if entry.privilegeEntryTyp == privilegeEntryTypeGeneral {
-				pls, err = getPrivilegeLevelsOfObjectType(ctx, entry.objType)
+				pls, err = privilegeEntryLevels(ctx, priv, entry)
 				if err != nil {
 					return false, 0, err
 				}

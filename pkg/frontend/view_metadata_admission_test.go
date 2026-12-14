@@ -1229,3 +1229,97 @@ func TestBuildPlanWithAuthorizationValuesInsertRoutesDerivedMode(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "LEGACY_CONTEXT_UNAVAILABLE")
 }
+
+func TestAdmitQuerySurfacePreservesTableAndViewGrants(t *testing.T) {
+	ses, _, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "reader",
+		DefaultRoleID: 9,
+	})
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{ws: &stubTableCreationWorkspace{}}
+
+	tableDef := &plan.TableDef{Name: "t", DbName: "app", TblId: 101, TableType: "r"}
+	viewDef := &plan.TableDef{Name: "v", DbName: "app", TblId: 102, TableType: "v"}
+	var relLookups int
+	stubEng := &stubSubscriptionEngine{
+		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			return &stubLocalViewDatabase{
+				relFn: func(_ context.Context, tbl string, _ any) (engine.Relation, error) {
+					relLookups++
+					switch tbl {
+					case "t":
+						return &stubLocalViewRelation{tableID: 101, tableDef: tableDef}, nil
+					case "v":
+						return &stubLocalViewRelation{tableID: 102, tableDef: viewDef}, nil
+					default:
+						return nil, moerr.NewNoSuchTable(ctx, name, tbl)
+					}
+				},
+			}, nil
+		},
+	}
+	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
+
+	var grantCheck func(sql string) bool
+	bh := &backgroundExecTest{}
+	bh.init()
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "mo_user_grant") {
+				return newSingleInt64ResultSet(1, true), nil
+			}
+			if grantCheck != nil && strings.Contains(sql, "mo_role_privs") && grantCheck(sql) {
+				return newSingleInt64ResultSet(1, true), nil
+			}
+			return newSingleInt64ResultSet(0, false), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	ctx := defines.AttachAccount(t.Context(), 12, 7, 9)
+
+	// 1. No privileges -> denied without probing catalog.
+	out, err := admitQuerySurface(ctx, ses, "app", "v", nil)
+	require.Equal(t, ViewAdmissionDenied, out)
+	require.ErrorContains(t, err, "do not have privilege")
+	require.Zero(t, relLookups)
+
+	// 2. Wildcard SELECT ON TABLE app.* -> allows ordinary table app.t, rejects view app.v.
+	grantCheck = func(sql string) bool {
+		return strings.Contains(sql, `rp.obj_type = "table"`) && strings.Contains(sql, `"d.*"`) && strings.Contains(sql, `d.datname = 'app'`)
+	}
+	out, err = admitQuerySurface(ctx, ses, "app", "t", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	out, err = admitQuerySurface(ctx, ses, "app", "v", nil)
+	require.Equal(t, ViewAdmissionDenied, out)
+	require.ErrorContains(t, err, "do not have privilege")
+
+	// 3. Exact SELECT ON TABLE app.v -> allows view app.v.
+	grantCheck = func(sql string) bool {
+		return strings.Contains(sql, `rp.obj_type = "table"`) && strings.Contains(sql, `"d.t"`) && strings.Contains(sql, `d.datname = 'app'`) && strings.Contains(sql, `t.relname = 'v'`)
+	}
+	out, err = admitQuerySurface(ctx, ses, "app", "v", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	// 4. SELECT ON TABLE app.t + SELECT ON VIEW app.v -> both admitted.
+	grantCheck = func(sql string) bool {
+		return (strings.Contains(sql, `rp.obj_type = "table"`) && strings.Contains(sql, `"d.t"`) && strings.Contains(sql, `d.datname = 'app'`) && strings.Contains(sql, `t.relname = 't'`)) ||
+			(strings.Contains(sql, `rp.obj_type = "view"`) && strings.Contains(sql, `"d.t"`) && strings.Contains(sql, `d.datname = 'app'`) && strings.Contains(sql, `t.relname = 'v'`))
+	}
+	out, err = admitQuerySurface(ctx, ses, "app", "t", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+	out, err = admitQuerySurface(ctx, ses, "app", "v", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+}
