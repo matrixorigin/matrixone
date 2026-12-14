@@ -701,6 +701,9 @@ func (builder *QueryBuilder) flattenSubquery(
 	unmaskedSet *bool,
 	existenceProof *correlatedExistenceProof,
 ) (int32, *plan.Expr, error) {
+	if subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child == nil && subquery.RowSize > 1 {
+		return 0, nil, moerr.NewInvalidInput(builder.GetContext(), "subquery should return 1 column")
+	}
 	if subquery.Child != nil && hasSubquery(subquery.Child) {
 		return 0, nil, moerr.NewNotSupported(builder.GetContext(), "a quantified subquery's left operand can't contain subquery")
 	}

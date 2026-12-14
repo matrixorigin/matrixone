@@ -221,7 +221,7 @@ func (window *Window) Call(proc *process.Process) (vm.CallResult, error) {
 					return result, err
 				}
 				if result.Batch == nil {
-					if ctr.bat != nil {
+					if ctr.bat != nil && !ctr.bat.IsEmpty() {
 						ctr.status = eval
 					} else {
 						ctr.status = done
@@ -1125,17 +1125,23 @@ func (ctr *container) evalOrderVector(bat *batch.Batch, proc *process.Process) (
 				return err
 			}
 
-			if ctr.orderVecs[i].Vec[j] != nil {
-				ctr.orderVecs[i].Vec[j].CleanOnlyData()
-				if err = ctr.orderVecs[i].Vec[j].UnionBatch(vec, 0, vec.Length(), nil, proc.Mp()); err != nil {
+			owned := ctr.orderVecs[i].Vec[j]
+			if owned != nil && !owned.IsConst() && !vec.IsConst() {
+				owned.CleanOnlyData()
+				if err = owned.UnionBatch(vec, 0, vec.Length(), nil, proc.Mp()); err != nil {
 					return err
 				}
-			} else {
-				ctr.orderVecs[i].Vec[j], err = vec.Dup(proc.Mp())
-				if err != nil {
-					return err
-				}
+				continue
 			}
+			// UnionBatch appends flat rows. Preserve constant vectors as such.
+			next, err := vec.Dup(proc.Mp())
+			if err != nil {
+				return err
+			}
+			if owned != nil {
+				owned.Free(proc.Mp())
+			}
+			ctr.orderVecs[i].Vec[j] = next
 		}
 	}
 	return nil

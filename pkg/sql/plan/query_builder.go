@@ -8576,6 +8576,26 @@ func (builder *QueryBuilder) appendWindowNode(
 		return
 	}
 
+	// All windows consume the same post-aggregation input. Materialize their
+	// scalar producers before the first partition or window changes its layout.
+	for _, w := range ctx.windows {
+		var scope *subqueryFlattenScope
+		err = applyWindowInputs(w.GetW(), func(input *Expr) (*Expr, error) {
+			if !hasSubquery(input) {
+				return input, nil
+			}
+			if scope == nil {
+				scope = &subqueryFlattenScope{}
+			}
+			var err error
+			nodeID, input, err = builder.flattenSubqueriesWithContext(nodeID, input, ctx, false, false, false, nil, scope)
+			return input, err
+		})
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	for i, w := range ctx.windows {
 		e := w.GetW()
 		if len(e.PartitionBy) > 0 {
