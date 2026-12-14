@@ -110,6 +110,68 @@ create publication narrow_controls database src query
     (select id, w+0 as unchanged, n+n as doubled, n*s1 as product, u2-u1 as delta, u1%u2 as remainder,
         -w as negated, (-w)*1 as negative_product from narrow_arithmetic) account decimal_reader;
 
+-- DECIMAL 表达式的普通重载可能在物理精度边界报溢出，即使冻结绑定能计算结果。
+create table decimal_arithmetic(id int primary key, a decimal(20,0), b decimal(20,0),
+    p decimal(18,0), d decimal(38,0), e decimal(38,0), s decimal(20,1), v decimal(20,1),
+    i bigint, w bigint unsigned, z decimal(40,0));
+insert into decimal_arithmetic values
+    (1,10000000000000000000,10000000000000000000,900000000000000000,18446744073709551614,0,
+        1000000000000000000.0,1000000000000000000.0,9223372036854775807,18446744073709551615,2),
+    (2,20000000000000000000,20000000000000000000,900000000000000000,90000000000000000000000000000000000000,-90000000000000000000000000000000000000,
+        2000000000000000000.0,2000000000000000000.0,9223372036854775807,18446744073709551615,2);
+select a*b as product from decimal_arithmetic where id = 1;
+select a*b as product from decimal_arithmetic where id = 2;
+select s*v as scaled_product from decimal_arithmetic where id = 2;
+select a*i as mixed_product from decimal_arithmetic where id = 2;
+select d+d as total from decimal_arithmetic where id = 2;
+select d-e as delta from decimal_arithmetic where id = 2;
+select (-w*1)*a as product from decimal_arithmetic where id = 2;
+select -((-w*1) % d)*a as product from decimal_arithmetic where id = 2;
+select (d % (-w*1))*b as product from decimal_arithmetic where id = 1;
+create publication bad_decimal_product database src query
+    (select a*b as product from decimal_arithmetic where id = 1) account decimal_reader;
+create publication bad_scaled_product database src query
+    (select t.id from decimal_arithmetic t join limits l on t.id = l.id and t.s*t.v > 0) account decimal_reader;
+create publication bad_decimal_bigint_product database src query
+    (select a*i as product from decimal_arithmetic) account decimal_reader;
+create publication bad_decimal_sum database src query
+    (select id from decimal_arithmetic where d+d > 0) account decimal_reader;
+create publication bad_decimal_difference database src query
+    (select d-e as delta from decimal_arithmetic) account decimal_reader;
+create publication bad_nested_decimal_product database src query
+    (select (-w*1)*a as product from decimal_arithmetic) account decimal_reader;
+create publication bad_decimal_remainder_product database src query
+    (select -((-w*1) % d)*a as product from decimal_arithmetic) account decimal_reader;
+create publication bad_reverse_remainder_product database src query
+    (select (d % (-w*1))*b as product from decimal_arithmetic) account decimal_reader;
+
+select id, p+p as small_sum, p-p as small_delta, a+p as total, a*p as product,
+    z*s as wide_product, (-w*1)*z as nested_wide_product from decimal_arithmetic order by id;
+create publication decimal_controls database src query
+    (select id, p+p as small_sum, p-p as small_delta, a+p as total, a*p as product,
+        z*s as wide_product, (-w*1)*z as nested_wide_product from decimal_arithmetic) account decimal_reader;
+
+-- 普通乘法的 DECIMAL64 输入转换会把 BIT 值的最高位当作符号位。
+create table decimal_bits(q decimal(8,0), p decimal(18,0), b64 bit(64), b63 bit(63));
+insert into decimal_bits values (5,5,18446744073709551615,9223372036854775807);
+select q*b64 as product, b64*q as reverse_product, q*(b63+b63) as composed_bits from decimal_bits;
+create publication bad_bit_product database src query
+    (select q*b64 as product from decimal_bits) account decimal_reader;
+create publication bad_reverse_bit_product database src query
+    (select b64*q as product from decimal_bits) account decimal_reader;
+create publication bad_nested_bit_product database src query
+    (select q*(b63+b63) as product from decimal_bits) account decimal_reader;
+-- INSERT SELECT 也可将计算结果写入声明较窄的 BIT 列。
+create table decimal_bit_sink(q decimal(8,0), b bit(63));
+insert into decimal_bit_sink select q, b63+b63 from decimal_bits;
+create publication bad_stored_bit_product database src query
+    (select q*b as product from decimal_bit_sink) account decimal_reader;
+select p*b64 as same_cast, (q*q)*b64 as wide_operand,
+    (q*q)*(b63+b63) as wide_composed_bits from decimal_bits;
+create publication decimal_bit_controls database src query
+    (select p*b64 as same_cast, (q*q)*b64 as wide_operand,
+        (q*q)*(b63+b63) as wide_composed_bits from decimal_bits) account decimal_reader;
+
 -- 比较反向混合符号和同宽 BIGINT 的发布方与订阅方结果。
 insert into t values (2,2,-7), (3,2,null), (4,null,-7), (5,0,-7), (6,8,2);
 select id, d div n as q from t order by id;
@@ -142,6 +204,13 @@ select q, delta, incremented, doubled, remainder from sub_mixed.mixed_ok;
 create database sub_narrow_controls from decimal_author publication narrow_controls;
 select id, unchanged, doubled, product, delta, remainder, negated, negative_product
     from sub_narrow_controls.narrow_controls order by id;
+create database sub_decimal_controls from decimal_author publication decimal_controls;
+select id, small_sum, small_delta, total, product, wide_product, nested_wide_product
+    from sub_decimal_controls.decimal_controls order by id;
+create database sub_decimal_bits from decimal_author publication decimal_bit_controls;
+select same_cast, wide_operand, wide_composed_bits from sub_decimal_bits.decimal_bit_controls;
+drop database sub_decimal_bits;
+drop database sub_decimal_controls;
 drop database sub_narrow_controls;
 drop database sub_mixed;
 drop database sub_exact_div;

@@ -690,6 +690,10 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		width, scale int32
 	}{
 		{"a", types.T_decimal64, 8, 2}, {"b", types.T_decimal64, 12, 2}, {"w", types.T_decimal128, 34, 10},
+		{"m", types.T_decimal128, 20, 0}, {"n", types.T_decimal128, 19, 0}, {"p", types.T_decimal64, 18, 0},
+		{"d", types.T_decimal128, 38, 0}, {"s", types.T_decimal128, 20, 1}, {"z", types.T_decimal256, 40, 0},
+		{"q", types.T_decimal64, 8, 0}, {"bitv", types.T_bit, 64, 0}, {"bitn", types.T_bit, 63, 0},
+		{"bitlow", types.T_bit, 32, 0},
 		{"u", types.T_uint32, 32, -1}, {"v", types.T_uint32, 32, -1},
 		{"i", types.T_int32, 32, -1}, {"j", types.T_int32, 32, -1}, {"f", types.T_float64, 0, 0},
 		{"tinyu", types.T_uint8, 8, -1}, {"tinys", types.T_int8, 8, -1},
@@ -723,7 +727,12 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"a+i", types.T_decimal128, 13, 2}, {"a*i", types.T_decimal128, 18, 2},
 		{"a DIV i", types.T_int64, 7, 0},
 		{"a%i", types.T_decimal128, 10, 2}, {"w+b", types.T_decimal128, 35, 10},
-		{"w*b", types.T_decimal256, 46, 12},
+		{"m+p", types.T_decimal128, 21, 0}, {"m*p", types.T_decimal128, 38, 0},
+		{"n*n", types.T_decimal128, 38, 0}, {"s*p", types.T_decimal128, 38, 1},
+		{"z*m", types.T_decimal256, 60, 0}, {"(-wideu*1)*z", types.T_decimal256, 65, 0},
+		{"p*bitn", types.T_decimal128, 38, 0}, {"(q*q)*bitn", types.T_decimal128, 36, 0},
+		{"p*bitv", types.T_decimal128, 38, 0}, {"(q*q)*bitv", types.T_decimal128, 36, 0},
+		{"(q*q)*(bitn+bitn)", types.T_decimal128, 36, 0},
 		{"w DIV b", types.T_int64, 20, 0}, {"w%b", types.T_decimal128, 34, 10},
 		{"i-j", types.T_int32, 32, -1}, {"i/j", types.T_float64, 0, 0},
 		{"a+f", types.T_float64, 0, 2}, {"a/f", types.T_float64, 0, 2},
@@ -740,6 +749,10 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 			require.Equal(t, Type{Id: int32(c.oid), Width: c.width, Scale: c.scale}, frozen.Columns[0].Type)
 		})
 	}
+	const decimalAdd = "DECIMAL + with incompatible result type in a query publication"
+	const decimalSubtract = "DECIMAL - with incompatible result type in a query publication"
+	const decimalMultiply = "DECIMAL * with incompatible result type in a query publication"
+	const decimalBitMultiply = "DECIMAL * with incompatible BIT operand in a query publication"
 	const decimalSlash = "DECIMAL division (/) in a query publication"
 	const decimalUnsignedDiv = "DECIMAL DIV with an unsigned integer in a query publication"
 	const mixedAdd = "mixed signed and unsigned integer + in a query publication"
@@ -757,6 +770,25 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		out             types.T
 		width, scale    int32
 	}{
+		{"w*b", decimalMultiply, types.T_decimal256, 46, 12},
+		{"q*bitv", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"bitv*q", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"q*bitn", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"bitn*q", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"q*bitlow", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"bitlow*q", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"q*(bitn+bitn)", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"(bitn+bitn)*q", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"q*(bitlow*bitlow)", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"(bitlow*bitlow)*q", decimalBitMultiply, types.T_decimal128, 28, 0},
+		{"m*bitv", decimalMultiply, types.T_decimal256, 40, 0},
+		{"m*m", decimalMultiply, types.T_decimal256, 40, 0},
+		{"s*s", decimalMultiply, types.T_decimal256, 40, 2},
+		{"m*wides", decimalMultiply, types.T_decimal256, 39, 0},
+		{"wideu*m", decimalMultiply, types.T_decimal256, 40, 0},
+		{"d+d", decimalAdd, types.T_decimal256, 39, 0},
+		{"d-d", decimalSubtract, types.T_decimal256, 39, 0},
+		{"(n*n)*n", decimalMultiply, types.T_decimal256, 58, 0},
 		{"a/b", decimalSlash, types.T_decimal128, 18, 10},
 		{"w/b", decimalSlash, types.T_decimal256, 44, 18},
 		{"a DIV u", decimalUnsignedDiv, types.T_uint64, 6, 0},
@@ -798,6 +830,17 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 	for _, c := range []struct {
 		sql, rejection string
 	}{
+		{"select (-wideu*1)*m as result from terms", decimalMultiply},
+		{"select m*(-wideu) as result from terms", decimalMultiply},
+		{"select ((-wideu*1)%d)*m as result from terms", decimalMultiply},
+		{"select -((-wideu*1)%d)*m as result from terms", decimalMultiply},
+		{"select +((-wideu*1)%d)*m as result from terms", decimalMultiply},
+		{"select (d%(-wideu*1))*m as result from terms", decimalMultiply},
+		{"select (d%(-wideu*1))*(-wideu*1) as result from terms", decimalMultiply},
+		{"select ((-wideu*1)%wideu)*m as result from terms", decimalMultiply},
+		{"select a from terms where (m+n)*n > 0", decimalMultiply},
+		{"select l.a from terms l join terms r on l.s*r.s > 0", decimalMultiply},
+		{"select -(z%d)*m as result from terms", ""},
 		{"select a/i as result from terms", decimalSlash},
 		{"select i/a as result from terms", decimalSlash},
 		{"select 1.0/2.0 as result from terms", decimalSlash},

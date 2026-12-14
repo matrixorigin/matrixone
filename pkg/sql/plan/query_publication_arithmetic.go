@@ -36,8 +36,56 @@ func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (
 			return nil, domain, err
 		}
 	}
+	// Binding a guarded divisor can replace its arguments with casts.
+	var originalArgs [2]*Expr
+	copy(originalArgs[:], args)
 	expr, err := b.bindFrozenQueryPublicationArithmetic(name, args)
-	return expr, domain, err
+	if err != nil || !binding.newDefinition || domain.ordinary.Oid != types.T_any || len(args) != 2 ||
+		expr == nil || !types.T(expr.Typ.Id).IsDecimal() || isNullExpr(expr) {
+		return expr, domain, err
+	}
+	switch name {
+	case "+", "-", "*", "%":
+	default:
+		return expr, domain, nil
+	}
+
+	// Integer-derived expressions that passed the range checks above can
+	// keep their frozen types. Use their ordinary types when resolving a
+	// parent with a DECIMAL operand outside that proven integer domain.
+	operands := []types.Type{binding.integerDomain(originalArgs[0]).ordinary, binding.integerDomain(originalArgs[1]).ordinary}
+	ordinary, err := function.GetFunctionByName(b.GetContext(), name, operands)
+	if err != nil {
+		return nil, domain, err
+	}
+	out := ordinary.GetReturnType()
+	// Keep the ordinary type of a remainder for any enclosing arithmetic.
+	// The remainder itself keeps its existing binding.
+	if name != "%" && (out.Oid != types.T(expr.Typ.Id) || out.Scale != expr.Typ.Scale) {
+		return nil, domain, moerr.NewNotSupported(b.GetContext(), "DECIMAL "+name+" with incompatible result type in a query publication")
+	}
+	if name == "*" && queryPublicationBitMultiplyWidens(operands, ordinary, expr) {
+		return nil, domain, moerr.NewNotSupported(b.GetContext(), "DECIMAL * with incompatible BIT operand in a query publication")
+	}
+	domain.ordinary = out
+	return expr, domain, nil
+}
+
+func queryPublicationBitMultiplyWidens(operands []types.Type, ordinary function.FuncGetResult, frozen *Expr) bool {
+	casts, ok := ordinary.ShouldDoImplicitTypeCast()
+	if !ok {
+		return false
+	}
+	for i, operand := range operands {
+		// The ordinary Decimal64 cast treats the high bit as a sign bit.
+		// BIT expressions can set that bit even when stored in a column
+		// with a narrower declared width.
+		if operand.Oid == types.T_bit && casts[i].Oid == types.T_decimal64 &&
+			types.T(frozen.GetF().Args[i].Typ.Id) != types.T_decimal64 {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *baseBinder) bindFrozenQueryPublicationArithmetic(name string, args []*Expr) (*Expr, error) {
@@ -245,8 +293,12 @@ func (b *queryPublicationBinding) checkIntegerArithmetic(ctx context.Context, na
 
 func (b *queryPublicationBinding) checkIntegerNegation(ctx context.Context, arg *Expr) (queryPublicationIntegerDomain, error) {
 	domain := b.integerDomain(arg)
-	if !domain.mixed && domain.ordinary.Oid != types.T_uint64 &&
-		!(domain.ordinary.Oid.IsDecimal() && domain.bounds.min != nil) {
+	if !domain.mixed && domain.ordinary.Oid.IsDecimal() && domain.bounds.min == nil {
+		// Decimal negation preserves its input type, including the ordinary
+		// type of a remainder with a widened operand.
+		return b.integerArithmetic[arg], nil
+	}
+	if !domain.mixed && domain.ordinary.Oid != types.T_uint64 && !domain.ordinary.Oid.IsDecimal() {
 		return queryPublicationIntegerDomain{}, nil
 	}
 	input := domain.ordinary
