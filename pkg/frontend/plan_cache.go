@@ -44,9 +44,9 @@ type userVariableTypeDependency struct {
 // statement in the same request can change a variable's type.
 func (cwft *TxnComputationWrapper) sessionPlanDependenciesChanged() bool {
 	for _, dep := range cwft.userVarTypes {
-		value, err := cwft.ses.GetUserDefinedVar(dep.name)
-		exists := err == nil
-		if exists != dep.exists || exists && value.Type != dep.valueType {
+		value, err := cwft.ses.lookupUserDefinedVar(dep.name)
+		exists := value != nil
+		if err != nil || exists != dep.exists || exists && value.Type != dep.valueType {
 			return true
 		}
 	}

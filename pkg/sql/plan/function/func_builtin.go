@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -306,6 +307,49 @@ func geometryShowColumnType(typ *types.Type) string {
 	return ts
 }
 
+// columnDefaultValue returns the value of a stored SQL string literal,
+// including a literal with an explicit collation. Other expressions keep
+// their catalog text. The persisted formatter's escapes are independent of
+// the reader's SQL mode.
+func columnDefaultValue(origin string) []byte {
+	if origin == "" || strings.EqualFold(origin, "null") {
+		return nil
+	}
+	raw := functionUtil.QuickStrToBytes(origin)
+	if origin[0] != '\'' && origin[0] != '(' {
+		return raw
+	}
+
+	scanner := mysql.NewScanner(dialect.MYSQL, origin)
+	defer mysql.PutScanner(scanner)
+	wrapped := origin[0] == '('
+	if wrapped {
+		scanner.Scan()
+	}
+	token, value := scanner.Scan()
+	if token != mysql.STRING {
+		return raw
+	}
+	if !wrapped && scanner.Pos == len(origin) {
+		return []byte(value)
+	}
+	if wrapped {
+		token, _ = scanner.Scan()
+		if token != ')' {
+			return raw
+		}
+	}
+	token, _ = scanner.Scan()
+	if token != mysql.COLLATE {
+		return raw
+	}
+	token, _ = scanner.Scan()
+	if scanner.Pos != len(origin) || (token != mysql.ID && token != mysql.STRING && token != mysql.BINARY) {
+		return raw
+	}
+	return []byte(value)
+}
+
 func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[uint8](parameters[1])
@@ -337,10 +381,7 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 			if err != nil {
 				return nil, err
 			}
-			if def.OriginString == "" || strings.EqualFold(def.OriginString, "null") {
-				return nil, nil
-			}
-			return functionUtil.QuickStrToBytes(def.OriginString), nil
+			return columnDefaultValue(def.OriginString), nil
 		}
 	case typNormal:
 		f = func(s []byte) ([]byte, error) {

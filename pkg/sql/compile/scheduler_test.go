@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	motestutil "github.com/matrixorigin/matrixone/pkg/testutil"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -157,6 +158,41 @@ func (panicWorkStateCluster) GetCNServiceWithoutWorkingState(
 	func(metadata.CNService) bool,
 ) {
 	panic("local execution should not read current CN work state")
+}
+
+func TestScheduleSessionAESKeepsDistributedWorkers(t *testing.T) {
+	for _, mode := range []string{"", "aes-128-ecb", "aes-256-cbc"} {
+		for _, id := range []int64{function.AES_ENCRYPT, function.AES_DECRYPT} {
+			c := NewMockCompile(t)
+			c.addr, c.ncpu = "coordinator:6001", 6
+			c.proc.Base.SessionInfo.BlockEncryptionMode = mode
+			peer := "current"
+			if mode == "" || mode == "aes-128-ecb" {
+				peer = "older"
+			}
+			c.e = &schedulerProviderTestEngine{
+				schedulerTestEngine: &schedulerTestEngine{},
+				candidates: engine.QueryCandidates{
+					{Service: metadata.CNService{ServiceID: "cn-a", PipelineServiceAddress: "a:6001", CommitID: "current"}, Mcpu: 4},
+					{Service: metadata.CNService{ServiceID: "cn-b", PipelineServiceAddress: "b:6001", CommitID: peer}, Mcpu: 8},
+				},
+				resolvedNodes: engine.Nodes{
+					{Id: "cn-a", Addr: "a:6001", Mcpu: 4},
+					{Id: "cn-b", Addr: "b:6001", Mcpu: 8},
+				},
+			}
+			node := &plan.Node{ProjectList: []*plan.Expr{makeBuiltinExpr(id)}}
+			q := &plan.Query{Nodes: []*plan.Node{node}}
+			c.execType = vectorQueryExecType(plan2.GetExecType(q, false, false), q)
+			require.Equal(t, plan2.ExecTypeAP_MULTICN, c.execType, mode)
+			require.False(t, nodeHasCoordinatorOnlyFunction(node), mode)
+			workers, err := c.scheduleQueryWorkers()
+			require.NoError(t, err)
+			require.Len(t, workers, 2)
+			require.Equal(t, "a:6001", workers[0].Addr)
+			require.Equal(t, "b:6001", workers[1].Addr)
+		}
+	}
 }
 
 func TestScheduleQueryWorkersKeepsLocalExecTypesLocal(t *testing.T) {

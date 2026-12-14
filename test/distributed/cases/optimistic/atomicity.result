@@ -118,7 +118,7 @@ commit;
 w-w conflict
 show create table test_12;
 Table    Create Table
-test_12    CREATE TABLE `test_12` (\n  `col1` int DEFAULT NULL,\n  `col2` varchar(25) DEFAULT NULL\n)
+test_12    CREATE TABLE `test_12` (\n  `col1` int DEFAULT NULL,\n  `col2` varchar(25) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from test_12;
 col1    col2
 90    tt

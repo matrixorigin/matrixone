@@ -521,6 +521,15 @@ func (opts StatementOption) WithKeepAutoIncrement(tableID uint64, epoch uint32) 
 	return opts
 }
 
+func (opts StatementOption) InheritedDefaults() map[string]*plan.Default {
+	return opts.inheritedDefaults
+}
+
+func (opts StatementOption) WithInheritedDefaults(defaults map[string]*plan.Default) StatementOption {
+	opts.inheritedDefaults = defaults
+	return opts
+}
+
 func (opts StatementOption) InheritedEnumSetTypes() map[string]plan.Type {
 	return opts.inheritedEnumSetTypes
 }

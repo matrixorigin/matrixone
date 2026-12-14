@@ -42,7 +42,8 @@ func (c *clientConn) migrateConnFromContext(
 	}
 	req := c.queryClient.NewRequest(query.CmdMethod_MigrateConnFrom)
 	req.MigrateConnFromRequest = &query.MigrateConnFromRequest{
-		ConnID: c.connID,
+		ConnID:                   c.connID,
+		UserDefinedVarsSupported: true,
 	}
 	ctx, cancel := context.WithTimeoutCause(parent, time.Second*3, moerr.CauseMigrateConnFrom)
 	defer cancel()
@@ -135,7 +136,7 @@ func (c *clientConn) migrateConnToContext(
 		zap.Uint32("conn ID", c.connID),
 		zap.Int64("goId", goid.Get()),
 	)
-	req := c.queryClient.NewRequest(query.CmdMethod_MigrateConnTo)
+	req := c.queryClient.NewRequest(query.CmdMethod_MigrateConnToSnapshot)
 	req.MigrateConnToRequest = &query.MigrateConnToRequest{
 		ConnID:           c.connID,
 		DB:               info.DB,
@@ -143,6 +144,7 @@ func (c *clientConn) migrateConnToContext(
 		PrepareStmts:     info.PrepareStmts,
 		LastAffectedRows: info.LastAffectedRows,
 		RoleState:        info.RoleState,
+		UserDefinedVars:  info.UserDefinedVars,
 	}
 	ctx, cancel := context.WithTimeoutCause(parent, defaultTransferTimeout, moerr.CauseMigrateConnTo)
 	defer cancel()
@@ -175,7 +177,7 @@ func (c *clientConn) migrationSourceContext(ctx context.Context, prevAddr string
 	if len(resp.UserLevelLocks) > 0 {
 		return nil, moerr.NewInternalError(ctx, "cannot migrate connection while user-level locks are held")
 	}
-	if resp.RoleState == nil {
+	if resp.RoleState == nil || len(resp.UserDefinedVars) == 0 {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	return resp, nil
