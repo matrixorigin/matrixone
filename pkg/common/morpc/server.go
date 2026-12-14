@@ -16,11 +16,14 @@ package morpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
 	"github.com/fagongzi/goetty/v2"
+	"github.com/matrixorigin/matrixone/pkg/common/goettyutil"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -118,6 +121,14 @@ func WithServerMessageCacheScanHookForTesting(hook func()) ServerOption {
 }
 
 type server struct {
+	// Goetty Stop does not release listeners before Start. Keep ownership
+	// until Start succeeds and serialize that handoff with Close.
+	lifecycleMu sync.Mutex
+	listener    net.Listener
+	closed      bool
+	closeOnce   sync.Once
+	closeErr    error
+
 	name        string
 	metrics     *serverMetrics
 	address     string
@@ -167,17 +178,22 @@ func NewRPCServer(
 	// Don't pass session logger to goetty to avoid noisy error logs from goetty library
 	// (e.g., "close connection failed" which is expected during normal connection lifecycle)
 
-	app, err := goetty.NewApplication(
-		s.address,
+	listener, err := goettyutil.Listen(s.address)
+	if err != nil {
+		s.stopper.Stop()
+		return nil, err
+	}
+	app, err := goetty.NewApplicationWithListeners(
+		[]net.Listener{listener},
 		s.onMessage,
 		goetty.WithAppLogger(s.logger),
 		goetty.WithAppSessionOptions(s.options.goettyOptions...),
 	)
 	if err != nil {
-		s.logger.Error("create rpc server failed",
-			zap.Error(err))
-		return nil, err
+		s.stopper.Stop()
+		return nil, errors.Join(err, listener.Close())
 	}
+	s.listener = listener
 	s.application = app
 	s.pool.futures = &sync.Pool{
 		New: func() interface{} {
@@ -191,24 +207,40 @@ func NewRPCServer(
 }
 
 func (s *server) Start() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return net.ErrClosed
+	}
 	err := s.application.Start()
 	if err != nil {
 		s.logger.Fatal("start rpc server failed",
 			zap.Error(err))
 		return err
 	}
+	s.listener = nil
 	return nil
 }
 
 func (s *server) Close() error {
-	s.stopper.Stop()
-	err := s.application.Stop()
-	if err != nil {
-		s.logger.Error("stop rpc server failed",
-			zap.Error(err))
-	}
+	s.closeOnce.Do(func() {
+		s.lifecycleMu.Lock()
+		s.closed = true
+		listener := s.listener
+		s.listener = nil
+		s.lifecycleMu.Unlock()
 
-	return err
+		s.stopper.Stop()
+		if listener != nil {
+			s.closeErr = listener.Close()
+		} else {
+			s.closeErr = s.application.Stop()
+		}
+		if s.closeErr != nil {
+			s.logger.Error("stop rpc server failed", zap.Error(s.closeErr))
+		}
+	})
+	return s.closeErr
 }
 
 func (s *server) RegisterRequestHandler(handler func(

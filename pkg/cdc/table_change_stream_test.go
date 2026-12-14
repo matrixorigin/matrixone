@@ -82,6 +82,7 @@ type watermarkUpdaterStub struct {
 	mu               sync.Mutex
 	watermarks       map[string]types.TS
 	errMsgs          []string
+	lastErrorContext ErrorContext
 	updateErrFn      func(call int) error
 	removeErr        error
 	skipRemove       bool
@@ -118,6 +119,9 @@ func (m *watermarkUpdaterStub) RemoveCachedWM(ctx context.Context, key *Watermar
 func (m *watermarkUpdaterStub) UpdateWatermarkErrMsg(ctx context.Context, key *WatermarkKey, errMsg string, errorCtx *ErrorContext) error {
 	m.mu.Lock()
 	m.errMsgs = append(m.errMsgs, errMsg)
+	if errorCtx != nil {
+		m.lastErrorContext = *errorCtx
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -1455,10 +1459,11 @@ func TestTableChangeStream_BeginFailure_NetworkError_Retryable(t *testing.T) {
 	beginErr := moerr.NewInternalError(h.Context(), "begin transaction failed: connection timeout")
 	h.Sinker().setBeginError(beginErr)
 
-	tailBatch := createTestBatch(t, h.MP(), types.BuildTS(100, 0), []int32{1})
-	h.SetCollectBatches([]changeBatch{
-		{insert: tailBatch, hint: engine.ChangesHandle_Tail_done},
-		{insert: nil, hint: engine.ChangesHandle_Tail_done},
+	h.stream.maxRetryCount = 1
+	h.SetCollectFactory(func(_, end types.TS) (engine.ChangesHandle, error) {
+		return newImmediateChangesHandle([]changeBatch{{
+			insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Tail_done,
+		}}), nil
 	})
 
 	ar := h.NewActiveRoutine()
@@ -1468,6 +1473,8 @@ func TestTableChangeStream_BeginFailure_NetworkError_Retryable(t *testing.T) {
 	require.Equal(t, beginErr, err)
 	// Network-related begin failure should be retryable
 	require.True(t, h.Stream().GetRetryable(), "network-related begin failure should mark stream retryable")
+	require.Equal(t, []string{"begin", "dummy", "clear", "begin", "dummy"}, h.Sinker().opsSnapshot())
+	require.Zero(t, h.MP().CurrNB())
 }
 
 func TestTableChangeStream_BeginFailure_ServiceUnavailable_Retryable(t *testing.T) {
@@ -1478,10 +1485,11 @@ func TestTableChangeStream_BeginFailure_ServiceUnavailable_Retryable(t *testing.
 	beginErr := moerr.NewInternalError(h.Context(), "begin transaction failed: service unavailable")
 	h.Sinker().setBeginError(beginErr)
 
-	tailBatch := createTestBatch(t, h.MP(), types.BuildTS(100, 0), []int32{1})
-	h.SetCollectBatches([]changeBatch{
-		{insert: tailBatch, hint: engine.ChangesHandle_Tail_done},
-		{insert: nil, hint: engine.ChangesHandle_Tail_done},
+	h.stream.maxRetryCount = 1
+	h.SetCollectFactory(func(_, end types.TS) (engine.ChangesHandle, error) {
+		return newImmediateChangesHandle([]changeBatch{{
+			insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Tail_done,
+		}}), nil
 	})
 
 	ar := h.NewActiveRoutine()
@@ -1491,6 +1499,8 @@ func TestTableChangeStream_BeginFailure_ServiceUnavailable_Retryable(t *testing.
 	require.Equal(t, beginErr, err)
 	// Service unavailable begin failure should be retryable
 	require.True(t, h.Stream().GetRetryable(), "service unavailable begin failure should mark stream retryable")
+	require.Equal(t, []string{"begin", "dummy", "clear", "begin", "dummy"}, h.Sinker().opsSnapshot())
+	require.Zero(t, h.MP().CurrNB())
 }
 
 func TestTableChangeStream_EnsureCleanup_WatermarkMismatch(t *testing.T) {
