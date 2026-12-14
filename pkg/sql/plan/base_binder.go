@@ -2625,7 +2625,11 @@ func (b *baseBinder) bindTupleInByAst(leftTuple *tree.Tuple, rightTuple *tree.Tu
 	candidates := make([]*plan.Expr, 0, len(rightTuple.Exprs))
 
 	for _, rightVal := range rightTuple.Exprs {
-		rightTupleVal, ok := unwrapParenExpr(rightVal).(*tree.Tuple)
+		member := unwrapParenExpr(rightVal)
+		if _, ok := member.(*tree.Subquery); ok {
+			return nil, moerr.NewNYI(b.GetContext(), "subquery member in tuple IN list")
+		}
+		rightTupleVal, ok := member.(*tree.Tuple)
 		if !ok {
 			return nil, moerr.NewOperandColumns(b.GetContext(), len(leftTuple.Exprs))
 		}

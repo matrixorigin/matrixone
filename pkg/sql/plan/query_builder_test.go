@@ -4308,10 +4308,21 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 		},
 		{
 			name:      "Tuple IN with a scalar member",
-			sql:       "(a, b) IN ((1, 2), (3))",
+			sql:       "(a, b) IN ((1, 2), 3)",
 			expectErr: true,
 			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
 				checkOperandColumns(t, err)
+			},
+		},
+		{
+			name:      "Tuple IN with a subquery member",
+			sql:       "(a, b) IN ((1, 2), (SELECT 1, 2))",
+			expectErr: true,
+			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
+				var subqueryErr *moerr.Error
+				require.ErrorAs(t, err, &subqueryErr)
+				require.Equal(t, moerr.ErrNYI, subqueryErr.ErrorCode())
+				require.NotEqual(t, moerr.ER_OPERAND_COLUMNS, subqueryErr.MySQLCode())
 			},
 		},
 		{

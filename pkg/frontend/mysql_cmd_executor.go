@@ -4670,14 +4670,23 @@ func dispatchStmt(ses FeSession,
 	}
 }
 
-// PDO sends non-finite PHP floats as text in COM_STMT_EXECUTE. Inspect direct
-// VALUES assignments against the revalidated plan so a text column can still
-// store those strings, including when a prepared statement was rebound.
-func validateNonFiniteBinaryInsertParams(ctx context.Context, stmt *tree.Insert, query *plan.Query, params *vector.Vector) error {
-	if stmt.Rows == nil || params == nil {
+// Binary FLOAT/DOUBLE and PDO text parameters share the string vector.
+// Only direct VALUES assignments to float columns reject these spellings.
+func validateNonFiniteBinaryValuesParams(ctx context.Context, stmt tree.Statement, query *plan.Query, params *vector.Vector) error {
+	if params == nil {
 		return nil
 	}
-	values, ok := stmt.Rows.Select.(*tree.ValuesClause)
+	var rows *tree.Select
+	switch stmt := stmt.(type) {
+	case *tree.Insert:
+		rows = stmt.Rows
+	case *tree.Replace:
+		rows = stmt.Rows
+	}
+	if rows == nil {
+		return nil
+	}
+	values, ok := rows.Select.(*tree.ValuesClause)
 	if !ok {
 		return nil
 	}
@@ -4701,7 +4710,7 @@ func validateNonFiniteBinaryInsertParams(ctx context.Context, stmt *tree.Insert,
 			text := params.GetBytesAt(pos)
 			if (bytes.EqualFold(text, []byte("INF")) || bytes.EqualFold(text, []byte("+INF")) ||
 				bytes.EqualFold(text, []byte("-INF")) || bytes.EqualFold(text, []byte("NAN"))) &&
-				isBinaryInsertFloatParam(query, pos) {
+				isBinaryValuesFloatParam(query, pos) {
 				return moerr.NewAssignmentValueTruncated(ctx, "non-finite floating-point prepared parameter")
 			}
 		}
@@ -4709,7 +4718,7 @@ func validateNonFiniteBinaryInsertParams(ctx context.Context, stmt *tree.Insert,
 	return nil
 }
 
-func isBinaryInsertFloatParam(query *plan.Query, pos int) bool {
+func isBinaryValuesFloatParam(query *plan.Query, pos int) bool {
 	for _, node := range query.GetNodes() {
 		for _, col := range node.GetRowsetData().GetCols() {
 			for _, row := range col.GetData() {
@@ -4851,10 +4860,8 @@ func executeStmt(ses *Session,
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
 	if execCtx.input.isBinaryProtExecute {
-		if insert, ok := execCtx.stmt.(*tree.Insert); ok {
-			if err = validateNonFiniteBinaryInsertParams(execCtx.reqCtx, insert, execCtx.cw.Plan().GetQuery(), execCtx.proc.GetPrepareParams()); err != nil {
-				return err
-			}
+		if err = validateNonFiniteBinaryValuesParams(execCtx.reqCtx, execCtx.stmt, execCtx.cw.Plan().GetQuery(), execCtx.proc.GetPrepareParams()); err != nil {
+			return err
 		}
 	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
