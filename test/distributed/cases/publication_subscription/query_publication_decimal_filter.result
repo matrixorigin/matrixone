@@ -41,8 +41,43 @@ not supported: DECIMAL division (/) in a query publication
 create publication bad_nested database src query
 (select id from amounts where (c/d + 0) > cutoff) account decimal_reader;
 not supported: DECIMAL division (/) in a query publication
+create table t(id int primary key, n tinyint unsigned, d tinyint);
+insert into t values (1,8,-2);
+select n div d as q from t;
+➤ q[-5,64,0]  𝄀
+-4
+create publication bad_div_projection database src query
+(select n div d as q from t) account decimal_reader;
+not supported: integer DIV with incompatible operand types in a query publication
+create publication bad_div_where database src query
+(select id from t where (n div d + 1) < 0) account decimal_reader;
+not supported: integer DIV with incompatible operand types in a query publication
+create publication bad_div_on database src query
+(select t.id from t join limits l on t.id = l.id and (t.n div t.d + 1) < 0) account decimal_reader;
+not supported: integer DIV with incompatible operand types in a query publication
+create table wide_div(n bigint, d tinyint, wide_d bigint);
+insert into wide_div values (9007199254740993,1,1);
+select n div d as narrow_q, n div wide_d as wide_q from wide_div;
+➤ narrow_q[-5,64,0]  ¦  wide_q[-5,64,0]  𝄀
+9007199254740992  ¦  9007199254740993
+create publication bad_div_wide database src query
+(select n div d as q from wide_div) account decimal_reader;
+not supported: integer DIV with incompatible operand types in a query publication
 show publications;
 ➤ publication[12,0,0]  ¦  database[12,0,0]  ¦  tables[1111,0,0]  ¦  sub_account[1111,0,0]  ¦  subscribed_accounts[1111,0,0]  ¦  create_time[93,0,0]  ¦  update_time[93,0,0]  ¦  comments[1111,0,0]
+insert into t values (2,2,-7), (3,2,null), (4,null,-7), (5,0,-7), (6,8,2);
+select id, d div n as q from t order by id;
+➤ id[4,32,0]  ¦  q[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  -3  𝄀
+3  ¦  null  𝄀
+4  ¦  null  𝄀
+5  ¦  null  𝄀
+6  ¦  0
+create publication reverse_div database src query
+(select id, d div n as q from t) account decimal_reader;
+create publication exact_div database src query
+(select n div wide_d as wide_q from wide_div) account decimal_reader;
 create table ratios(id int primary key, ratio decimal(18,8), cutoff decimal(16,6));
 insert into ratios select id, c/d, cutoff from amounts;
 create publication by_where database src query
@@ -58,6 +93,21 @@ select id from sub_w.by_where order by id;
 select id from sub_j.by_join order by id;
 ➤ id[4,32,0]  𝄀
 3
+create database sub_reverse_div from decimal_author publication reverse_div;
+select id, q from sub_reverse_div.reverse_div order by id;
+➤ id[4,32,0]  ¦  q[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  -3  𝄀
+3  ¦  null  𝄀
+4  ¦  null  𝄀
+5  ¦  null  𝄀
+6  ¦  0
+create database sub_exact_div from decimal_author publication exact_div;
+select wide_q from sub_exact_div.exact_div;
+➤ wide_q[-5,64,0]  𝄀
+9007199254740993
+drop database sub_exact_div;
+drop database sub_reverse_div;
 drop database sub_w;
 drop database sub_j;
 drop account decimal_reader;

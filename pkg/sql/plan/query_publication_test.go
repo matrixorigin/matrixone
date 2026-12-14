@@ -736,6 +736,127 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 	}
 }
 
+func TestQueryPublicationIntegerDivTypePairs(t *testing.T) {
+	binder := baseBinder{
+		sysCtx:  t.Context(),
+		builder: &QueryBuilder{queryPublication: &queryPublicationBinding{newDefinition: true}},
+	}
+	// Each row lists the registration result for all eight divisor types in
+	// table order. An x marks a quotient or overflow mismatch on 4.2.
+	cases := []struct {
+		oid      types.T
+		rejected string
+	}{
+		{types.T_int8, "........"},
+		{types.T_int16, "........"},
+		{types.T_int32, "........"},
+		{types.T_int64, "xxx.xxx."},
+		{types.T_uint8, "xxxx...."},
+		{types.T_uint16, "xxxx...."},
+		{types.T_uint32, "xxxx...."},
+		{types.T_uint64, "xxxxxxx."},
+	}
+	for _, left := range cases {
+		for i, right := range cases {
+			t.Run(left.oid.String()+" DIV "+right.oid.String(), func(t *testing.T) {
+				args := []*Expr{GetColExpr(Type{Id: int32(left.oid)}, 1, 0), GetColExpr(Type{Id: int32(right.oid)}, 1, 1)}
+				expr, err := binder.bindQueryPublicationArithmetic("div", args)
+				if left.rejected[i] == 'x' {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+					require.Nil(t, expr)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, function.EncodeOverloadID(function.INTEGER_DIV, function.QueryPublicationIntegerDivideOverload), expr.GetF().GetFunc().GetObj())
+			})
+		}
+	}
+}
+
+func TestQueryPublicationIntegerDivRegistrationAndRebind(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	table := ctx.tables["terms"]
+	for _, col := range []struct {
+		name string
+		oid  types.T
+	}{
+		{"s", types.T_int8}, {"u", types.T_uint8}, {"wide", types.T_uint64},
+	} {
+		idx := len(table.Cols)
+		table.Name2ColIndex[col.name] = int32(idx)
+		table.Cols = append(table.Cols, &ColDef{
+			Name: col.name, Seqnum: uint32(idx), Typ: Type{Id: int32(col.oid), Width: col.oid.ToType().Width, Scale: -1},
+		})
+	}
+	build := func(sql string) (*pubsub.QueryPublicationDefinition, error) {
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		return BuildQueryPublicationDefinition(ctx, stmt.(*tree.Select), ctx.meta, 1, "", 4)
+	}
+	const mixed = "select u div s as quotient from terms"
+	for _, sql := range []string{
+		mixed,
+		"select (u div s) + 1 as quotient from terms",
+		"select id from terms where ((u div s) + 1) < 0",
+		"select l.id from terms l join terms r on l.id = r.id and ((l.u div r.s) + 1) < 0",
+		"select 9007199254740993 div s as quotient from terms",
+		"select wide div u as quotient from terms",
+		"select u div -2 as quotient from terms",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := build(sql)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+			require.ErrorContains(t, err, "integer DIV with incompatible operand types in a query publication")
+		})
+	}
+	for _, sql := range []string{
+		"select 10 div s as quotient from terms",
+		"select u div 2 as quotient from terms",
+		"select wide div 2 as quotient from terms",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := build(sql)
+			require.NoError(t, err)
+		})
+	}
+	// Swapping these operands leaves the same BIGINT result signature and
+	// source columns. Use that contract to simulate the old catalog row.
+	historical, err := build("select s div u as quotient from terms")
+	require.NoError(t, err)
+	historical.SQL = mixed
+	frozen, err := ParseQueryPublicationSelect(t.Context(), historical)
+	require.NoError(t, err)
+	defer frozen.Free()
+	rebound, err := RebindQueryPublicationDefinition(ctx, frozen, ctx.meta,
+		&Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 123}}, historical)
+	require.NoError(t, err)
+	require.True(t, QueryPublicationContractMatches(historical, rebound, true))
+	raw, err := pubsub.EncodeQueryPublication(historical)
+	require.NoError(t, err)
+	ctx.meta.QueryDefinition = string(raw)
+	subscriber := planQueryPublicationForTest(t, ctx, "select quotient from sub.export")
+	require.Len(t, subscriber.GetQuery().GetQueryPublicationReferences(), 1)
+	ordinary := planQueryPublicationForTest(t, ctx, "select u div s as quotient from sales.terms")
+	for _, tc := range []struct {
+		plan     *Plan
+		overload int32
+	}{
+		{subscriber, function.QueryPublicationIntegerDivideOverload}, {ordinary, 0},
+	} {
+		var overloads []int32
+		for _, node := range reachableIndexOrderNodes(tc.plan) {
+			for _, expr := range node.ProjectList {
+				if f := expr.GetF(); f != nil && f.GetFunc().GetObjName() == "div" {
+					_, overload := function.DecodeOverloadID(f.GetFunc().GetObj())
+					overloads = append(overloads, overload)
+				}
+			}
+		}
+		require.Equal(t, []int32{tc.overload}, overloads)
+	}
+}
+
 func TestQueryPublicationMetadataProjectionKeepsSpatialDomain(t *testing.T) {
 	columns := &TableDef{Cols: []*ColDef{{Name: "data_type"}, {Name: "column_type"}, {Name: "srs_id"}}}
 	sql := queryPublicationMetadataSQL("columns", columns)
@@ -792,8 +913,8 @@ func TestQueryPublicationArithmeticExplicitNullOperands(t *testing.T) {
 		},
 	}
 	meta := &SubscriptionMeta{DbName: "sales", Name: "export", QueryDatabaseId: 70}
-	statement, err := mysql.ParseOne(t.Context(), "select id, qty div id as quotient from terms "+
-		"where (amount / null) is null and (null % amount) is null and (id div null) is null", 1)
+	statement, err := mysql.ParseOne(t.Context(), "select id, id div qty as quotient from terms "+
+		"where (amount / null) is null and (null % amount) is null and (qty div null) is null and (null div id) is null", 1)
 	require.NoError(t, err)
 	defer statement.Free()
 	frozen, err := BuildQueryPublicationDefinition(ctx, statement.(*tree.Select), meta, 1, "", 4)

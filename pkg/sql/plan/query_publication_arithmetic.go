@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -53,6 +54,9 @@ func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (
 		return bindQueryPublicationGuardedDivisor(ctx, name, args)
 	case "div":
 		if left.IsInteger() && right.IsInteger() {
+			if binding.newDefinition && !queryPublicationIntegralDivideIsCompatible(args[0], args[1]) {
+				return nil, moerr.NewNotSupported(ctx, "integer DIV with incompatible operand types in a query publication")
+			}
 			return bindQueryPublicationIntegralDivide(ctx, args)
 		}
 		if (left.IsDecimal() || right.IsDecimal()) && !left.IsFloat() && !right.IsFloat() {
@@ -108,6 +112,31 @@ func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (
 		return bindQueryPublicationInteger(ctx, name, args, work, result)
 	}
 	return nil, nil
+}
+
+func queryPublicationIntegralDivideIsCompatible(dividend, divisor *Expr) bool {
+	left, right := types.T(dividend.Typ.Id), types.T(divisor.Typ.Id)
+	if left.IsUnsignedInt() && right.IsSignedInt() {
+		// Ordinary DIV can return a negative quotient that the private overload rejects.
+		literal := divisor.GetLit()
+		if literal == nil {
+			return false
+		}
+		value, ok := literalSignedValue(literal)
+		if !ok || value < 0 {
+			return false
+		}
+	}
+	if (left == types.T_int64 || left == types.T_uint64) && right != types.T_int64 && right != types.T_uint64 {
+		// A narrow divisor can select DOUBLE or change the MinInt64 boundary.
+		// Signed literals in the int32 range stay exact through either route.
+		if literal := dividend.GetLit(); left == types.T_int64 && literal != nil {
+			value, ok := literalSignedValue(literal)
+			return ok && value >= math.MinInt32 && value <= math.MaxInt32
+		}
+		return false
+	}
+	return true
 }
 
 // The publisher expression is a SELECT even when the consumer is an INSERT

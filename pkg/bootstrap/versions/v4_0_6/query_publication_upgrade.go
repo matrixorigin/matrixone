@@ -43,8 +43,8 @@ func (c publicationCatalogColumn) matches(actual versions.ColumnInfo) bool {
 }
 
 // EnsureQueryPublicationCatalog is called with the upgrade-version lock held.
-// The ready 4.0.6/5 catalog may predate these additive columns even though its
-// version and offset are already current.
+// A ready catalog created by an earlier build can still lack the two new
+// columns when its version and offset are already current.
 func EnsureQueryPublicationCatalog(txn executor.TxnExecutor) error {
 	const account = catalog.System_Account
 	lastLegacy, err := versions.CheckTableColumn(txn, account, catalog.MO_CATALOG, catalog.MO_PUBS, "comment")
