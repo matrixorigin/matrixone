@@ -1165,6 +1165,7 @@ func estimateConjunctiveRangeSelectivity(
 	var lower, upper float64
 	var hasLower, hasUpper bool
 	var lowerInclusive, upperInclusive bool
+	lowerExact, upperExact := true, true
 	for _, expr := range exprs {
 		fn := expr.GetF()
 		if fn == nil {
@@ -1174,50 +1175,66 @@ func estimateConjunctiveRangeSelectivity(
 		if !ok {
 			return 0, false
 		}
+		firstExact := rangeLiteralExact(fn.Args[1], typ, first)
 		switch fn.Func.ObjName {
 		case ">", ">=":
 			if !hasLower || first > lower {
 				lower = first
 				hasLower = true
 				lowerInclusive = fn.Func.ObjName == ">="
-			} else if first == lower && fn.Func.ObjName == ">" {
-				lowerInclusive = false
+				lowerExact = firstExact
+			} else if first == lower {
+				if fn.Func.ObjName == ">" {
+					lowerInclusive = false
+				}
+				lowerExact = lowerExact && firstExact
 			}
 		case "<", "<=":
 			if !hasUpper || first < upper {
 				upper = first
 				hasUpper = true
 				upperInclusive = fn.Func.ObjName == "<="
-			} else if first == upper && fn.Func.ObjName == "<" {
-				upperInclusive = false
+				upperExact = firstExact
+			} else if first == upper {
+				if fn.Func.ObjName == "<" {
+					upperInclusive = false
+				}
+				upperExact = upperExact && firstExact
 			}
 		case "between":
 			second, secondOK := rangeLiteralAsFloat64(fn.Args[2], typ)
 			if !secondOK {
 				return 0, false
 			}
+			secondExact := rangeLiteralExact(fn.Args[2], typ, second)
 			if !hasLower || first > lower {
 				lower = first
 				hasLower = true
 				lowerInclusive = true
+				lowerExact = firstExact
+			} else if first == lower {
+				lowerExact = lowerExact && firstExact
 			}
 			if !hasUpper || second < upper {
 				upper = second
 				hasUpper = true
 				upperInclusive = true
+				upperExact = secondExact
+			} else if second == upper {
+				upperExact = upperExact && secondExact
 			}
 		}
 	}
 	// One bound left is a one-sided range, estimated like the predicate alone.
 	if hasLower != hasUpper {
-		op, val, inclusive := ">", lower, lowerInclusive
+		op, val, inclusive, exact := ">", lower, lowerInclusive, lowerExact
 		if hasUpper {
-			op, val, inclusive = "<", upper, upperInclusive
+			op, val, inclusive, exact = "<", upper, upperInclusive, upperExact
 		}
 		if inclusive {
 			op += "="
 		}
-		return rangeSelectivityOfRows(oneSidedRangeSelectivity(op, minValue, maxValue, val, discreteStatsType(typ), true), stats, col.Name), true
+		return rangeSelectivityOfRows(oneSidedRangeSelectivity(op, minValue, maxValue, val, discreteStatsType(typ), exact), stats, col.Name), true
 	}
 	return rangeSelectivityOfRows(estimateIntervalSelectivity(
 		minValue, maxValue,
@@ -1264,6 +1281,31 @@ func discreteStatsType(typ types.T) bool {
 	return false
 }
 
+// nearRoundedStatsBound reports whether bound, a discrete column's min or max held as
+// float64, may have been rounded (its magnitude is past the exact integers) and val is within
+// one float64 step of it, so the column's real bound may lie on either side of val.
+func nearRoundedStatsBound(val, bound float64) bool {
+	b := math.Abs(bound)
+	if b < maxExactStatsValue || math.IsInf(b, 0) {
+		return false
+	}
+	return math.Abs(val-bound) < math.Nextafter(b, math.Inf(1))-b
+}
+
+// rangeLiteralExact reports whether val, the float64 of the range literal expr, holds the
+// literal's value exactly.
+func rangeLiteralExact(expr *plan.Expr, typ types.T, val float64) bool {
+	literal := expr.GetLit()
+	if literal == nil {
+		return false
+	}
+	// typeswitch:partial decimal256 range literals never reach here: rangeLiteralAsFloat64 rejects them first
+	if typ == types.T_decimal64 || typ == types.T_decimal128 {
+		return decimalLiteralExact(literal, expr.Typ.Scale, val)
+	}
+	return literalFloatExact(literal, val)
+}
+
 // literalFloatExact reports whether val, the float64 of lit, holds lit's value exactly.
 func literalFloatExact(lit *plan.Literal, val float64) bool {
 	signed := func(x int64) bool {
@@ -1306,13 +1348,17 @@ func decimalLiteralExact(lit *plan.Literal, scale int32, val float64) bool {
 // estimate. A discrete type whose values are exact counts the values the bound keeps; any
 // other takes the proportion of [min, max] the bound keeps. It is the default 0.1 when the
 // statistics are the uninitialized [0, 0] or not numbers, and when the literal's float64
-// rounds onto a bound, which leaves the comparison undecided.
+// rounds onto a bound, or when a discrete type's bound is past float64's exact integers and
+// the literal is within one float64 step of it, which leaves the comparison undecided.
 func oneSidedRangeSelectivity(funcName string, min, max, val float64, discrete, exact bool) float64 {
 	const empty = 0.00000001
 	if math.IsNaN(min) || math.IsNaN(max) || math.IsNaN(val) || max < min || min == 0 && max == 0 {
 		return 0.1
 	}
 	if !exact && (val == min || val == max) {
+		return 0.1
+	}
+	if discrete && (nearRoundedStatsBound(val, min) || nearRoundedStatsBound(val, max)) {
 		return 0.1
 	}
 	upper := funcName == "<" || funcName == "<="

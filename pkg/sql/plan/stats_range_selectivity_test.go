@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"math"
 	"testing"
 
@@ -406,6 +407,70 @@ func TestRangeSelectivityTransientMembership(t *testing.T) {
 			rows, _, ok := b.aggregateMembershipDomainRows(domain)
 			require.True(t, ok)
 			require.Equal(t, 10000.0, rows)
+		})
+	}
+}
+
+// A discrete column's min/max past 2^53 are rounded float64s: the real bound may lie on
+// either side of a literal within one float64 step, so neither an empty nor a full range is
+// proven. BIGINT 2^53 and 2^53+1 both record as 2^53; k > 2^53 keeps one of the two rows.
+func TestRangeSelectivityRoundedStatsBounds(t *testing.T) {
+	const base = float64(1 << 53)
+	for _, tc := range []struct {
+		name          string
+		op            string
+		min, max, val float64
+		discrete      bool
+		want          float64
+	}{
+		{"rounded max, greater", ">", base, base, base, true, 0.1},
+		{"rounded max, at most", "<=", base, base, base, true, 0.1},
+		{"rounded min, less", "<", base, base, base, true, 0.1},
+		{"control: past the rounding, greater", ">", base, base, base + 2, true, 0.00000001},
+		{"control: past the rounding, less", "<", base, base, base + 2, true, 1},
+		{"control: exact pair below 2^53", ">", base - 2, base - 1, base - 2, true, 0.5},
+		{"control: float column keeps its bounds", ">", base, base, base, false, 0.00000001},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, oneSidedRangeSelectivity(tc.op, tc.min, tc.max, tc.val, tc.discrete, true))
+		})
+	}
+}
+
+// The same-column range merge carries the literal's precision: a decimal literal whose
+// float64 rounds onto the bound leaves the comparison undecided, as it does alone.
+func TestEstimateConjunctiveRangeRoundedLiteral(t *testing.T) {
+	statsCache := NewStatsCache()
+	stats := NewStatsInfo()
+	stats.TableName = "lineitem"
+	stats.TableCnt = 1000
+	stats.DataTypeMap["d"] = uint64(types.T_decimal64)
+	stats.MinValMap["d"], stats.MaxValMap["d"] = 0.1, 0.1
+	statsCache.Set(1, stats)
+	ctx := &statsCacheCompilerContext{MockCompilerContext: &MockCompilerContext{ctx: context.Background()}, statsCache: statsCache}
+	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+	typ := planpb.Type{Id: int32(types.T_decimal64), Width: 18, Scale: 18}
+	builder.tag2Table[0] = &planpb.TableDef{TblId: 1, Cols: []*planpb.ColDef{{Name: "d", Typ: typ}}}
+	less := func(value int64) *planpb.Expr {
+		col := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "d"}}}
+		lit := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
+			Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: value}}}}}
+		return &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: "<"}, Args: []*planpb.Expr{col, lit}}}}
+	}
+	const tenth int64 = 100_000_000_000_000_000 // 0.1 at scale 18
+	for _, tc := range []struct {
+		name  string
+		value int64
+		want  float64
+	}{
+		{"control: literal past the bound", tenth + 1000, 1},
+		{"rounded literal", tenth + 1, 0.1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := estimateConjunctiveRangeSelectivity([]*planpb.Expr{less(tc.value), less(tc.value + 5_000_000)}, builder)
+			require.True(t, ok)
+			require.Equal(t, tc.want, got)
 		})
 	}
 }
