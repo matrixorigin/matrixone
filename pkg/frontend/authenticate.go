@@ -12790,8 +12790,22 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	// unavailable worker block unrelated DDL. The later transaction still
 	// locks and rechecks the exact identity before publication.
 	fmtctx = tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-	retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.Type)
-	if err != nil {
+	isTable := cf.ReturnType.IsTable()
+	var returnDescriptor string
+	if isTable {
+		// RETURNS TABLE: the marker TABLE(K) and the columns in
+		// return_descriptor (docs/rfcs/20261214_user_defined_table_functions.md).
+		if plan2.IsBuiltinTableFunctionName(string(cf.Name.Name.ObjectName)) {
+			return moerr.NewInvalidInputNoCtxf("%s is a builtin table function", cf.Name.Name.ObjectName)
+		}
+		retTypeStr = plan2.TableUdfRetType(len(cf.ReturnType.Columns))
+		if returnDescriptor, err = plan2.EncodeTableUdfReturnDescriptor(execCtx.reqCtx, cf.Args, cf.ReturnType.Columns); err != nil {
+			return err
+		}
+		if err = plan2.ValidateSQLTableUdfBody(execCtx.reqCtx, cf.Body, sessionSQLModeForParser(ses)); err != nil {
+			return err
+		}
+	} else if retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.Type); err != nil {
 		return err
 	}
 	if isPython {
@@ -12932,14 +12946,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		}
 	}
 	definition := userDefinedFunctionDefinition{
-		name:     string(cf.Name.Name.ObjectName),
-		args:     string(argsJson),
-		argTypes: argTypes,
-		retType:  retTypeStr,
-		body:     body,
-		lang:     cf.Language,
-		sqlMode:  sqlMode,
-		dbName:   dbName,
+		name:             string(cf.Name.Name.ObjectName),
+		args:             string(argsJson),
+		argTypes:         argTypes,
+		returnDescriptor: returnDescriptor,
+		retType:          retTypeStr,
+		body:             body,
+		lang:             cf.Language,
+		sqlMode:          sqlMode,
+		dbName:           dbName,
 	}
 
 	// Exact function signatures need an exclusion boundary in every deployment
@@ -12971,6 +12986,9 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	}
 	if !dbExists {
 		return moerr.NewBadDB(execCtx.reqCtx, dbName)
+	}
+	if err = checkUdfNameKind(execCtx.reqCtx, bh, string(cf.Name.Name.ObjectName), dbName, isTable); err != nil {
+		return err
 	}
 
 	// Validate duplicate function declaration under the same lock used for
@@ -13297,6 +13315,9 @@ func persistUserDefinedFunction(
 		if err != nil {
 			return err
 		}
+		if !revisionCatalogReady && plan2.IsTableUdfRetType(definition.retType) {
+			return moerr.NewNotSupportedNoCtx("RETURNS TABLE before the function revision catalog upgrade")
+		}
 		if !revisionCatalogReady && function.IsScriptLanguage(strings.ToLower(definition.lang)) {
 			// Only SQL keeps a revision-less legacy path. A Starlark function
 			// runs from its revision, so it needs the revision catalog.
@@ -13392,6 +13413,11 @@ func persistUserDefinedFunction(
 		if !revisionCatalogReady {
 			return nil
 		}
+		if plan2.IsTableUdfRetType(definition.retType) {
+			if err := setTableUdfReturnDescriptor(ctx, bh, *functionID, definition.returnDescriptor); err != nil {
+				return err
+			}
+		}
 		nextRevision := previousRevision + 1
 		nextNamespace := previousNamespace + 1
 		if previousRevision == 0 || previousNamespace == 0 {
@@ -13461,10 +13487,64 @@ func persistUserDefinedFunction(
 	if err != nil {
 		return err
 	}
+	if plan2.IsTableUdfRetType(definition.retType) {
+		if err := setTableUdfReturnDescriptor(ctx, bh, functionIDValue, definition.returnDescriptor); err != nil {
+			return err
+		}
+	}
 	if err := insertSQLRevision(ctx, bh, definition, functionIDValue, 1, 1); err != nil {
 		return err
 	}
 	return activateFunctionRevision(ctx, bh, functionIDValue, 1, 1)
+}
+
+// checkUdfNameKind keeps a name within a database either scalar functions or
+// table functions, whatever their arguments: a call site decides which kind
+// it wants before overloads are ranked.
+func checkUdfNameKind(ctx context.Context, bh BackgroundExec, name, dbName string, isTable bool) error {
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, udfNameKindSQL(name, dbName)); err != nil {
+		return err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	for _, rs := range rows {
+		if rs == nil {
+			continue
+		}
+		for i := uint64(0); i < rs.GetRowCount(); i++ {
+			retType, err := rs.GetString(ctx, i, 0)
+			if err != nil {
+				return err
+			}
+			if plan2.IsTableUdfRetType(retType) == isTable {
+				continue
+			}
+			if isTable {
+				return moerr.NewInvalidInputNoCtxf("%s.%s is a scalar function; a table function cannot share its name", dbName, name)
+			}
+			return moerr.NewInvalidInputNoCtxf("%s.%s is a table function; a scalar function cannot share its name", dbName, name)
+		}
+	}
+	return nil
+}
+
+func udfNameKindSQL(name, dbName string) string {
+	return fmt.Sprintf("select rettype from mo_catalog.mo_user_defined_function where name = %s and db = %s;",
+		quoteSQLStringLiteral(name), quoteSQLStringLiteral(dbName))
+}
+
+// setTableUdfReturnDescriptor stores a table function's columns. The SQL
+// insert and update leave return_descriptor alone, because tenants that
+// predate the revision catalog lack it; a table function requires that
+// catalog.
+func setTableUdfReturnDescriptor(ctx context.Context, bh BackgroundExec, functionID int64, descriptor string) error {
+	return bh.Exec(ctx, fmt.Sprintf(
+		`update mo_catalog.mo_user_defined_function set return_descriptor = "%s" where function_id = %d;`,
+		escapeSQLStringForDoubleQuotes(descriptor), functionID,
+	))
 }
 
 func readUserDefinedFunctionLanguage(ctx context.Context, bh BackgroundExec, functionID int64) (string, error) {

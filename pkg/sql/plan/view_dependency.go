@@ -67,6 +67,10 @@ type viewDependencyCaptureContext struct {
 	snapshotNames  map[string]string
 }
 
+func (c *viewDependencyCaptureContext) unwrapCompilerContext() CompilerContext {
+	return c.CompilerContext
+}
+
 func newViewDependencyCaptureContext(ctx CompilerContext) *viewDependencyCaptureContext {
 	return &viewDependencyCaptureContext{
 		CompilerContext: ctx,
