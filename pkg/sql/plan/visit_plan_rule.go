@@ -494,28 +494,10 @@ func applyWindowExpr(e *plan.Expr, apply func(*plan.Expr) (*plan.Expr, error)) (
 		return e, nil
 	}
 
+	if err := applyWindowInputs(w, apply); err != nil {
+		return nil, err
+	}
 	var err error
-	if w.WindowFunc != nil {
-		w.WindowFunc, err = apply(w.WindowFunc)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for i := range w.PartitionBy {
-		w.PartitionBy[i], err = apply(w.PartitionBy[i])
-		if err != nil {
-			return nil, err
-		}
-	}
-	for i := range w.OrderBy {
-		if w.OrderBy[i] == nil || w.OrderBy[i].Expr == nil {
-			continue
-		}
-		w.OrderBy[i].Expr, err = apply(w.OrderBy[i].Expr)
-		if err != nil {
-			return nil, err
-		}
-	}
 	if w.Frame != nil {
 		if w.Frame.Start != nil && w.Frame.Start.Val != nil {
 			w.Frame.Start.Val, err = apply(w.Frame.Start.Val)
@@ -531,4 +513,32 @@ func applyWindowExpr(e *plan.Expr, apply func(*plan.Expr) (*plan.Expr, error)) (
 		}
 	}
 	return e, nil
+}
+
+// Window arguments and keys consume rows. Frame bounds have a separate
+// bind-time constant or parameter contract.
+func applyWindowInputs(w *plan.WindowSpec, apply func(*plan.Expr) (*plan.Expr, error)) error {
+	var err error
+	if w.WindowFunc != nil {
+		w.WindowFunc, err = apply(w.WindowFunc)
+		if err != nil {
+			return err
+		}
+	}
+	for i := range w.PartitionBy {
+		w.PartitionBy[i], err = apply(w.PartitionBy[i])
+		if err != nil {
+			return err
+		}
+	}
+	for i := range w.OrderBy {
+		if w.OrderBy[i] == nil || w.OrderBy[i].Expr == nil {
+			continue
+		}
+		w.OrderBy[i].Expr, err = apply(w.OrderBy[i].Expr)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
