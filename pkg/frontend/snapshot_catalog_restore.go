@@ -38,27 +38,39 @@ import (
 
 type systemCatalogRestorePolicy uint8
 
-// A pre-upgrade system snapshot can replace the current CDC watermark table
-// with an older schema while leaving the upgraded catalog version ready. Such
-// a restore would break even newly created CDC tasks, so reject it before any
-// account or catalog mutations. Non-system accounts do not own this catalog.
+// Account restore copies the CDC catalogs but not their mo_task daemon records.
+// Reject restore points containing tasks rather than silently leaving catalog
+// rows without a running replication task. A pre-upgrade system snapshot can
+// also replace the current CDC watermark table with an incompatible schema.
 func preflightHistoricalCDCAccountRestore(ctx context.Context, bh BackgroundExec, ts int64, sourceAccount uint32) error {
-	if sourceAccount != catalog.System_Account {
-		return nil
+	sourceCtx := defines.AttachAccountId(ctx, sourceAccount)
+	if sourceAccount == catalog.System_Account {
+		query := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
+		rows, err := getStringColsList(sourceCtx, bh, query, 0)
+		if err != nil {
+			return err
+		}
+		columns := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			columns[row[0]] = true
+		}
+		for _, name := range []string{"source_table_id", "owner_generation", "pending_source_table_id", "target_identity"} {
+			if !columns[name] {
+				return moerr.NewNotSupported(ctx, "historical system account restore would replace the CDC watermark catalog with an incompatible schema")
+			}
+		}
 	}
-	query := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
-	rows, err := getStringColsList(defines.AttachAccountId(ctx, catalog.System_Account), bh, query, 0)
+
+	query := fmt.Sprintf("select '1' from mo_catalog.mo_cdc_task {MO_TS = %d} limit 1", ts)
+	rows, err := getStringColsList(sourceCtx, bh, query, 0)
 	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			return nil
+		}
 		return err
 	}
-	columns := make(map[string]bool, len(rows))
-	for _, row := range rows {
-		columns[row[0]] = true
-	}
-	for _, name := range []string{"source_table_id", "owner_generation", "pending_source_table_id", "target_identity"} {
-		if !columns[name] {
-			return moerr.NewNotSupported(ctx, "historical system account restore would replace the CDC watermark catalog with an incompatible schema")
-		}
+	if len(rows) > 0 {
+		return moerr.NewNotSupported(ctx, "account restore with CDC tasks at the restore point is not supported; choose a restore point without CDC tasks")
 	}
 	return nil
 }
