@@ -19,9 +19,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"go.uber.org/zap"
 )
 
@@ -96,7 +98,26 @@ func (e *eventLogger) emit(ev stringRef, args ...any) {
 	last.args = append(last.args, args...)
 }
 
+// Budget ordinary slow S3 reads across the process before formatting their
+// event buffers. Failed and exceptionally slow reads never use this budget.
+var slowS3Reads = slowReadSampler{start: time.Now()}
+
+type slowReadSampler struct {
+	start time.Time
+	next  atomic.Int64
+}
+
+func (s *slowReadSampler) allow(now time.Time) bool {
+	elapsed := now.Sub(s.start).Nanoseconds()
+	next := s.next.Load()
+	return elapsed >= next && s.next.CompareAndSwap(next, elapsed+int64(100*time.Millisecond))
+}
+
 func LogSlowEvent(ctx context.Context, threshold time.Duration) {
+	logSlowEvent(ctx, threshold, nil, nil)
+}
+
+func logSlowEvent(ctx context.Context, threshold time.Duration, sampler *slowReadSampler, readErr error) {
 	v := ctx.Value(EventLoggerKey)
 	if v == nil {
 		return
@@ -121,7 +142,14 @@ func LogSlowEvent(ctx context.Context, threshold time.Duration) {
 		logger.mu.Unlock()
 	}()
 
-	if time.Since(logger.begin) < threshold {
+	now := time.Now()
+	elapsed := now.Sub(logger.begin)
+	if elapsed < threshold {
+		return
+	}
+
+	if sampler != nil && readErr == nil && ctx.Err() == nil && elapsed < 5*time.Second && !sampler.allow(now) {
+		metric.FSSlowReadLogsSuppressed.Inc()
 		return
 	}
 

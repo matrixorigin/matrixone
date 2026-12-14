@@ -43,6 +43,8 @@ CROARING_DIR=CRoaring-4.7.0
 CROARING_TAR=$(CROARING_DIR).tar.gz
 CROARING_TMP=_croaring_build
 CROARING_CFLAGS=-O3 -fPIC -std=c11
+LZ4_TAR=lz4-1.10.0.tar.gz
+LZ4_SHA256=537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b
 
 # Prebuilt onnxruntime shared library (CPU-only) from the MatrixOne thirdparty
 # mirror. GPU (linux_x64_gpu_cuda12) is intentionally not fetched here.
@@ -89,7 +91,7 @@ else ifeq ($(UNAME_S)_$(UNAME_M),linux_arm64)
   ONNX_SHA256=115ecb838e703d390262b8b4d07d5248e6693c67658d4c98c48f94905ab27af4
 endif
 
-all: init usearch xxhash croaring onnxruntime
+all: init usearch xxhash croaring lz4 onnxruntime
 
 init:
 	mkdir -p install
@@ -183,6 +185,21 @@ endif
 	rm -rf $(STRINGZILLA_DIR)
 	rm -rf $(USEARCH_DIR)
 
+lz4: install/lib/libmo_lz4.a
+
+# Upstream codeload archive for lz4/lz4 v1.10.0. Build only the block codec.
+# Enforce pierrec/lz4's match and final-token checks. Fail closed if an
+# upgrade changes their layout. Give the checked entry point its own
+# name so linking another liblz4 cannot silently bypass these checks.
+install/lib/libmo_lz4.a: $(LZ4_TAR) lz4-checks.awk Makefile | init
+	test "$$( (sha256sum $(LZ4_TAR) 2>/dev/null || shasum -a 256 $(LZ4_TAR)) | awk '{print $$1}')" = "$(LZ4_SHA256)"
+	mkdir -p install/lz4
+	tar zxf $(LZ4_TAR) -C install/lz4 --strip-components=2 lz4-1.10.0/lib/lz4.c lz4-1.10.0/lib/lz4.h
+	awk -f lz4-checks.awk install/lz4/lz4.c > install/lz4/checked.c
+	$(CC) -O3 -fPIC -DLZ4_decompress_safe=mo_lz4_decompress_safe -c install/lz4/checked.c -o install/lz4/lz4.o
+	$(AR) rcs $@ install/lz4/lz4.o
+	rm -rf install/lz4
+
 croaring: install/lib/libroaring.a
 
 # Build CRoaring as a static lib from its single-file amalgamation, and install
@@ -218,4 +235,4 @@ test-download:
 clean:
 	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(SIMSIMD_DIR) $(FP16_DIR) $(CROARING_TMP)
 
-.PHONY: usearch stringzilla fp16 simsimd init croaring onnxruntime test-download
+.PHONY: usearch stringzilla fp16 simsimd init croaring lz4 onnxruntime test-download

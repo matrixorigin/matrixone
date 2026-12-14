@@ -16,6 +16,9 @@ package fileservice
 
 import (
 	"context"
+	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -107,5 +110,65 @@ func BenchmarkEventLogger(b *testing.B) {
 		LogEvent(ctx, str_to_cache_data_begin, 1)
 		LogEvent(ctx, str_to_cache_data_end, 2, 3)
 		LogSlowEvent(ctx, time.Hour)
+	}
+}
+
+func TestSlowReadSamplerConcurrent(t *testing.T) {
+	now := time.Now()
+	limiter := slowReadSampler{start: now}
+	var accepted atomic.Int32
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Go(func() {
+			if limiter.allow(now) {
+				accepted.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if n := accepted.Load(); n != 1 {
+		t.Fatalf("accepted %d events at one instant", n)
+	}
+	if limiter.allow(now.Add(100*time.Millisecond-1)) || !limiter.allow(now.Add(100*time.Millisecond)) {
+		t.Fatal("expected a new sample exactly at 100ms")
+	}
+}
+
+type slowReadArg struct{ formatted bool }
+
+func (a *slowReadArg) String() string {
+	a.formatted = true
+	return "read"
+}
+
+func TestSlowReadLogBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		elapsed      time.Duration
+		err          error
+		cancel, want bool
+	}{
+		{"ordinary", time.Second, nil, false, false},
+		{"slow", 5 * time.Second, nil, false, true},
+		{"error", time.Second, io.ErrUnexpectedEOF, false, true},
+		{"canceled", time.Second, nil, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(WithEventLogger(t.Context()))
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			logger := ctx.Value(EventLoggerKey).(*eventLogger)
+			logger.begin = time.Now().Add(-tc.elapsed)
+			var arg slowReadArg
+			LogEvent(ctx, str_to_cache_data_begin, &arg)
+			limiter := slowReadSampler{start: time.Now()}
+			limiter.next.Store(int64(time.Hour))
+			logSlowEvent(ctx, 500*time.Millisecond, &limiter, tc.err)
+			if arg.formatted != tc.want || !logger.closed || logger.events != nil {
+				t.Fatalf("formatted=%t closed=%t retained=%t", arg.formatted, logger.closed, logger.events != nil)
+			}
+		})
 	}
 }
