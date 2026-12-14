@@ -78,11 +78,99 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 		return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_CREATEDATABASE)
 	}
 
-	sqlStr := "SELECT \"%s\" AS `Database`, \"%s\" AS `Create Database`"
-	createSql := fmt.Sprintf("CREATE DATABASE `%s`", name)
-	sqlStr = fmt.Sprintf(sqlStr, name, createSql)
+	createSql := "CREATE DATABASE " + sqlquote.Ident(name)
+	if getter, ok := ctx.(databaseCreateSQLGetter); ok {
+		if rawCreateSQL, err := getter.GetDatabaseCreateSql(name, snapshot); err == nil && rawCreateSQL != "" {
+			if charset, collation, ok := extractDeclaredDatabaseCharsetCollation(ctx.GetContext(), rawCreateSQL); ok {
+				createSql = fmt.Sprintf("%s /*!40100 DEFAULT CHARACTER SET %s COLLATE %s */", createSql, charset, collation)
+			}
+		}
+	}
+	sqlStr := fmt.Sprintf("SELECT %s AS `Database`, %s AS `Create Database`",
+		sqlquote.String(name), sqlquote.String(createSql))
 
 	return returnByRewriteSQL(ctx, sqlStr, plan.DataDefinition_SHOW_CREATEDATABASE)
+}
+
+type databaseCreateSQLGetter interface {
+	GetDatabaseCreateSql(dbName string, snapshot *Snapshot) (string, error)
+}
+
+var supportedDatabaseCollationCharsets = map[string]string{
+	"utf8mb4_0900_ai_ci":       "utf8mb4",
+	"utf8mb4_general_ci":       "utf8mb4",
+	"utf8mb4_unicode_ci":       "utf8mb4",
+	"utf8mb4_bin":              "utf8mb4",
+	"utf8mb4_0900_bin":         "utf8mb4",
+	"utf8mb4_de_pb_0900_ai_ci": "utf8mb4",
+	"utf8mb4_is_0900_ai_ci":    "utf8mb4",
+	"utf8mb4_lv_0900_ai_ci":    "utf8mb4",
+	"utf8_general_ci":          "utf8",
+	"utf8_unicode_ci":          "utf8",
+	"utf8_bin":                 "utf8",
+	"binary":                   "binary",
+}
+
+var supportedDatabaseCharsetDefaultCollation = map[string]string{
+	"utf8mb4": "utf8mb4_0900_ai_ci",
+	"utf8":    "utf8_general_ci",
+	"binary":  "binary",
+}
+
+func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL string) (string, string, bool) {
+	if strings.TrimSpace(createSQL) == "" {
+		return "", "", false
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
+	if err != nil {
+		return "", "", false
+	}
+	defer stmt.Free()
+	cd, ok := stmt.(*tree.CreateDatabase)
+	if !ok || len(cd.CreateOptions) == 0 {
+		return "", "", false
+	}
+
+	var rawCharset, rawCollation string
+	for _, opt := range cd.CreateOptions {
+		switch o := opt.(type) {
+		case *tree.CreateOptionCharset:
+			if v := strings.ToLower(strings.TrimSpace(o.Charset)); v != "" {
+				rawCharset = v
+			}
+		case *tree.CreateOptionCollate:
+			if v := strings.ToLower(strings.TrimSpace(o.Collate)); v != "" {
+				rawCollation = v
+			}
+		}
+	}
+	if rawCharset == "" && rawCollation == "" {
+		return "", "", false
+	}
+
+	if rawCharset == "utf8mb3" {
+		rawCharset = "utf8"
+	}
+	if strings.HasPrefix(rawCollation, "utf8mb3_") {
+		rawCollation = "utf8_" + strings.TrimPrefix(rawCollation, "utf8mb3_")
+	}
+
+	if rawCollation != "" {
+		collCharset, valid := supportedDatabaseCollationCharsets[rawCollation]
+		if !valid {
+			return "", "", false
+		}
+		if rawCharset != "" && rawCharset != collCharset {
+			return "", "", false
+		}
+		return collCharset, rawCollation, true
+	}
+
+	defaultCollation, valid := supportedDatabaseCharsetDefaultCollation[rawCharset]
+	if !valid {
+		return "", "", false
+	}
+	return rawCharset, defaultCollation, true
 }
 
 func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Plan, error) {
