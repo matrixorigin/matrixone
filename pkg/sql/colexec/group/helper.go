@@ -1751,11 +1751,11 @@ func (ctr *container) makeAggListWithAllocationMode(
 		if singleGroup {
 			aggList[i], err = aggexec.MakeSingleGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
-				agExpr.GetExtraInformation(), typs...)
+				agExpr.GetExtraConfig(), typs...)
 		} else {
 			aggList[i], err = aggexec.MakeGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
-				agExpr.GetExtraInformation(), typs...)
+				agExpr.GetExtraConfig(), typs...)
 		}
 		if err != nil {
 			freeAggListPartial(aggList, i)

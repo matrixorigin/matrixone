@@ -651,8 +651,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		return nil, err
 	}
 	// A surviving SET NULL constraint must remain executable over the final
-	// schema: reject an ALTER that tightens its child column to NOT NULL
-	// (#30282 review).
+	// schema: reject an ALTER that makes its child column generated or NOT NULL.
 	if err = checkAlterSurvivingFkSetNull(cctx, tableName, droppedFkNames(validAlterSpecs), tableDef, copyTableDef); err != nil {
 		return nil, err
 	}

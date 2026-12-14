@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // localCTEDomain describes a statement-local relation of (row identity, outer
@@ -213,8 +214,7 @@ func (d *localCTEDomain) admitConsumer(root int32) error {
 				return d.unsupported("consumer HAVING across pagination or branches")
 			}
 			if having && (len(n.AggList) != 1 || len(n.GroupBy) != 0 ||
-				n.AggList[0].GetF() == nil || n.AggList[0].GetF().Func == nil ||
-				(n.AggList[0].GetF().Func.ObjName != "count" && n.AggList[0].GetF().Func.ObjName != "starcount")) {
+				!IsBuiltinFunction(n.AggList[0].GetF(), function.COUNT, function.STARCOUNT)) {
 				return d.unsupported("consumer HAVING needs per-outer-row empty-group semantics")
 			}
 		case plan.Node_FILTER:
@@ -703,8 +703,7 @@ func localCTEReplaySafeNode(n *plan.Node, consumer bool) bool {
 		}
 		for _, expr := range n.AggList {
 			fn := expr.GetF()
-			if fn == nil || fn.Func == nil ||
-				(fn.Func.ObjName != "count" && fn.Func.ObjName != "starcount") {
+			if !IsBuiltinFunction(fn, function.COUNT, function.STARCOUNT) {
 				return false
 			}
 			for _, arg := range fn.Args {

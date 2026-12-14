@@ -9017,10 +9017,19 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	for _, colDef := range tableDef.Cols {
 		name2ColDef[colDef.Name] = colDef
 	}
+	gctx := ctx.GetContext()
+	// SET NULL writes the child key directly. Check before resolving the
+	// parent, including when foreign_key_checks=0 defers binding.
+	// Physical reconstruction can carry an already existing layout.
+	validateGenerated := fkHasSetNullAction(fkData.Def) &&
+		ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
 	// get the column (id,name,type) from tableDef for the foreign key
 	for i, keyPart := range def.KeyParts {
 		colName := keyPart.ColName.ColName()
 		if colDef, has := name2ColDef[colName]; has {
+			if validateGenerated && colDef.GeneratedCol != nil {
+				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(gctx, "SET NULL")
+			}
 			// column id from tableDef
 			fkData.Def.Cols[i] = colDef.ColId
 			// column name from tableDef
@@ -9250,6 +9259,11 @@ func checkFkColsAreValid(ctx CompilerContext, fkData *FkData, parentTableDef *Ta
 	return checkForeignKeyColumns(ctx.GetContext(), fkData, parentTableDef)
 }
 
+func fkHasSetNullAction(fk *plan.ForeignKeyDef) bool {
+	return fk != nil &&
+		(fk.OnDelete == plan.ForeignKeyDef_SET_NULL || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL)
+}
+
 // checkFkSetNullColumnsRequireNullable enforces MySQL error 1830
 // (ER_FK_COLUMN_NOT_NULL): a foreign key declared with an ON DELETE or
 // ON UPDATE SET NULL action must not name a NOT NULL child column, because the
@@ -9263,9 +9277,7 @@ func checkFkColsAreValid(ctx CompilerContext, fkData *FkData, parentTableDef *Ta
 // NULL is applied only after the whole CREATE TABLE column pass, so a
 // validation running mid-loop would miss it.
 func checkFkSetNullColumnsRequireNullable(gctx context.Context, tableCols []*plan.ColDef, fkDef *plan.ForeignKeyDef, fkColNames []string) error {
-	if fkDef == nil ||
-		(fkDef.OnDelete != plan.ForeignKeyDef_SET_NULL &&
-			fkDef.OnUpdate != plan.ForeignKeyDef_SET_NULL) {
+	if !fkHasSetNullAction(fkDef) {
 		return nil
 	}
 	name2Col := make(map[string]*plan.ColDef, len(tableCols))
@@ -9304,16 +9316,11 @@ func fkColumnNotNullable(col *plan.ColDef) bool {
 	return notNull
 }
 
-// checkAlterSurvivingFkSetNull rejects an ALTER that makes a child column of
-// a SURVIVING SET NULL foreign key NOT NULL — MODIFY/CHANGE ... NOT NULL or
-// ADD PRIMARY KEY would leave the constraint impossible to execute (MySQL
-// error 1830, #30282 review). Only columns whose NOT NULL status is newly
-// introduced by this ALTER are tightened; columns that were already NOT NULL
-// keep their previously validated constraint, constraints dropped by the
-// same statement are ignored, and the historical-restore replay keeps the
-// legacy layout buildable.
+// checkAlterSurvivingFkSetNull rejects an ALTER that makes a surviving SET NULL
+// foreign key's child column newly generated (#33668) or NOT NULL (#30282).
+// Existing layouts and constraints dropped by the same statement are exempt.
 //
-// The pre-ALTER nullability is compared by ColId identity, never by column
+// Pre-ALTER attributes are compared by ColId identity, never by column
 // name: CHANGE/RENAME preserve a column's ColId, while a name can be reused
 // by a different physical column inside one ALTER (DROP COLUMN old, CHANGE
 // col old ... NOT NULL) — a name-keyed comparison would inherit the dropped
@@ -9327,14 +9334,12 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 	if len(newDef.Fkeys) == 0 {
 		return nil
 	}
-	oldNotNull := make(map[uint64]bool, len(oldDef.Cols))
+	oldCols := make(map[uint64]*plan.ColDef, len(oldDef.Cols))
 	for _, col := range oldDef.Cols {
 		if col == nil {
 			continue
 		}
-		if fkColumnNotNullable(col) {
-			oldNotNull[col.ColId] = true
-		}
+		oldCols[col.ColId] = col
 	}
 	id2col := make(map[uint64]*plan.ColDef, len(newDef.Cols))
 	for _, col := range newDef.Cols {
@@ -9344,9 +9349,7 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 		id2col[col.ColId] = col
 	}
 	for _, fk := range newDef.Fkeys {
-		if fk == nil ||
-			(fk.OnDelete != plan.ForeignKeyDef_SET_NULL &&
-				fk.OnUpdate != plan.ForeignKeyDef_SET_NULL) {
+		if !fkHasSetNullAction(fk) {
 			continue
 		}
 		if droppedFks[strings.ToLower(fk.Name)] {
@@ -9357,10 +9360,11 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 			if !ok || col == nil {
 				continue
 			}
-			// no entry in oldNotNull for this ColId means either the column
-			// was nullable before or it did not exist at all — both leave the
-			// NOT NULL status attributable to this ALTER.
-			if !fkColumnNotNullable(col) || oldNotNull[col.ColId] {
+			oldCol := oldCols[id]
+			if col.GeneratedCol != nil && oldCol.GetGeneratedCol() == nil {
+				return moerr.NewErrWrongFkOptionForGeneratedColumn(cctx.GetContext(), "SET NULL")
+			}
+			if !fkColumnNotNullable(col) || (oldCol != nil && fkColumnNotNullable(oldCol)) {
 				continue
 			}
 			name := col.Name
@@ -9485,8 +9489,14 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for _, def := range childTableDef.Cols {
 		name2ColDef[def.Name] = def
 	}
+	// An unbound child may have changed since its catalog declaration.
+	// Only trusted reconstruction of an existing FK layout is exempt.
+	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
 		if colDef, has := name2ColDef[fkDef.Col]; has {
+			if validateGenerated && colDef.GeneratedCol != nil {
+				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
+			}
 			// column id from tableDef
 			fkData.Def.Cols[i] = colDef.ColId
 			// column name from tableDef

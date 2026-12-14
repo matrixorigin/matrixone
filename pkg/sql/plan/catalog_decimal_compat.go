@@ -247,7 +247,7 @@ func normalizeCatalogExpr(ctx context.Context, expr *plan.Expr) (*plan.Expr, boo
 	}
 	owned.Typ, owned.Expr = rebound.Typ, rebound.Expr
 	if newFn := owned.GetF(); newFn != nil {
-		newFn.AggConfig, newFn.AggConfigType = fn.AggConfig, fn.AggConfigType
+		newFn.AggConfig = fn.AggConfig
 	}
 	return &owned, true, nil
 }

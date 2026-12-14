@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package overfetch computes the candidate budget a post-filtered vector index
-// search must fetch so that k rows still survive a filter applied after the
-// search (a residual predicate evaluated by the JOIN, not pushed into the
-// index). The multiplier depends only on k: smaller limits have higher variance
-// in how many candidates survive, so they need proportionally more headroom.
+// Package overfetch computes the candidate budget of an index search that sets
+// IndexSearchScan.PostFilterOverFetch (a fulltext search whose candidates the base-table
+// join may drop), so that k rows still survive the join. The multiplier depends only on k.
 //
 // The math lives here — rather than in the planner — because for a prepared
 // statement k (LIMIT ?) is not known until EXECUTE. The index search scan
@@ -38,16 +36,8 @@ type factorStep struct {
 	Factor float64
 }
 
-// postFilterSteps and filteredPostModeSteps define the two step functions.
+// filteredPostModeSteps define the step function.
 var (
-	postFilterSteps = []factorStep{
-		{Below: 10, Factor: 5.0},  // Small limits: 5x
-		{Below: 50, Factor: 2.0},  // Medium limits: 2x
-		{Below: 100, Factor: 1.5}, // Large limits: 1.5x
-		{Below: 200, Factor: 1.3}, // Very large limits: 1.3x
-	}
-	postFilterDefaultFactor = 1.2 // Huge limits: 1.2x
-
 	filteredPostModeSteps = []factorStep{
 		{Below: 50, Factor: 5.0},
 		{Below: 100, Factor: 2.0},
@@ -65,15 +55,7 @@ func factorFromSteps(k uint64, steps []factorStep, defaultFactor float64) float6
 	return defaultFactor
 }
 
-// PostFilterFactor returns the over-fetch multiplier for a post-filtered vector
-// search whose candidates are dropped by a residual filter after the search.
-func PostFilterFactor(k uint64) float64 {
-	return factorFromSteps(k, postFilterSteps, postFilterDefaultFactor)
-}
-
-// FilteredPostModeFactor returns a fixed, more conservative multiplier for
-// ivfflat filtered post mode. It intentionally avoids statistics-based
-// heuristics so the behavior is predictable across plans.
+// FilteredPostModeFactor returns the over-fetch multiplier for k.
 func FilteredPostModeFactor(k uint64) float64 {
 	return factorFromSteps(k, filteredPostModeSteps, filteredPostModeDefaultFactor)
 }
@@ -106,14 +88,7 @@ func Limit(k uint64, factor float64) uint64 {
 	return max(multiplied, withFloor)
 }
 
-// PostFilterLimit is Limit(k, PostFilterFactor(k)) — the budget for hnsw / ivfpq
-// / cagra post-filter searches.
-func PostFilterLimit(k uint64) uint64 {
-	return Limit(k, PostFilterFactor(k))
-}
-
-// FilteredPostModeLimit is Limit(k, FilteredPostModeFactor(k)) — the budget for
-// ivfflat filtered post mode.
+// FilteredPostModeLimit is Limit(k, FilteredPostModeFactor(k)).
 func FilteredPostModeLimit(k uint64) uint64 {
 	return Limit(k, FilteredPostModeFactor(k))
 }

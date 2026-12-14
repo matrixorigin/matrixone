@@ -1098,11 +1098,7 @@ func EncodeApproxPercentileConfig(config []byte, descending bool) []byte {
 	return encoded
 }
 
-func parsePercentileConfig(partialResult any) (*big.Rat, bool, error) {
-	b, ok := partialResult.([]byte)
-	if !ok {
-		return nil, false, moerr.NewInternalErrorNoCtx("approx_percentile: expected []byte config")
-	}
+func parsePercentileConfig(b []byte) (*big.Rat, bool, error) {
 	text := string(b)
 	descending := strings.HasPrefix(text, approxPercentileDescPrefix)
 	if descending {
@@ -1464,8 +1460,8 @@ func (exec *approxPercentileExecBase[T]) batchMerge(other *approxPercentileExecB
 	return nil
 }
 
-func (exec *approxPercentileExecBase[T]) SetExtraInformation(partialResult any, groupIndex int) error {
-	percentile, descending, err := parsePercentileConfig(partialResult)
+func (exec *approxPercentileExecBase[T]) Configure(config []byte) error {
+	percentile, descending, err := parsePercentileConfig(config)
 	if err != nil {
 		return err
 	}

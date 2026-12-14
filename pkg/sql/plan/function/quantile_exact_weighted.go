@@ -33,8 +33,11 @@ import (
 // admission list. The level argument is validated in [0,1] by the compile
 // time percentile configuration codec, the same contract as
 // percentile_cont / percentile_disc.
+//
+// The call is (value, weight, level), or (value, weight) once the binder has
+// taken the level into the aggregate's configuration.
 func quantileExactWeightedCheck(_ []overload, inputs []types.Type) checkResult {
-	if len(inputs) != 3 {
+	if len(inputs) != 2 && len(inputs) != 3 {
 		return newCheckResultWithFailure(failedAggParametersWrong)
 	}
 
@@ -59,12 +62,14 @@ func quantileExactWeightedCheck(_ []overload, inputs []types.Type) checkResult {
 
 	// Arg[2] (level): numeric configuration; its range is checked by the
 	// validated percentile config codec at physical construction.
-	if finalTypes[2].Oid == types.T_any {
-		finalTypes[2] = types.T_float64.ToType()
-		needCast = true
-	} else if !finalTypes[2].IsNumeric() ||
-		finalTypes[2].Oid == types.T_decimal256 {
-		return newCheckResultWithFailure(failedAggParametersWrong)
+	if len(finalTypes) == 3 {
+		if finalTypes[2].Oid == types.T_any {
+			finalTypes[2] = types.T_float64.ToType()
+			needCast = true
+		} else if !finalTypes[2].IsNumeric() ||
+			finalTypes[2].Oid == types.T_decimal256 {
+			return newCheckResultWithFailure(failedAggParametersWrong)
+		}
 	}
 
 	if needCast {

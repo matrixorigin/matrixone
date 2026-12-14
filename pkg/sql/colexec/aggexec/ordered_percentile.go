@@ -227,10 +227,8 @@ func newOrderedPercentileDiscreteExec(
 	return exec
 }
 
-func (exec *orderedPercentileDiscreteExec) SetExtraInformation(
-	partialResult any, _ int,
-) error {
-	percentile, descending, err := decodeOrderedPercentileConfig(partialResult)
+func (exec *orderedPercentileDiscreteExec) Configure(config []byte) error {
+	percentile, descending, err := decodeOrderedPercentileConfig(config)
 	if err != nil {
 		return err
 	}
@@ -464,8 +462,8 @@ func (exec *orderedPercentileExec[T, R]) SetAllocationAccount(
 	return exec.medianColumnExecSelf.SetAllocationAccount(allocation)
 }
 
-func (exec *orderedPercentileExec[T, R]) SetExtraInformation(partialResult any, groupIndex int) error {
-	percentile, descending, err := decodeOrderedPercentileConfig(partialResult)
+func (exec *orderedPercentileExec[T, R]) Configure(config []byte) error {
+	percentile, descending, err := decodeOrderedPercentileConfig(config)
 	if err != nil {
 		return err
 	}
@@ -474,12 +472,7 @@ func (exec *orderedPercentileExec[T, R]) SetExtraInformation(partialResult any, 
 	return nil
 }
 
-func decodeOrderedPercentileConfig(partialResult any) (*big.Rat, bool, error) {
-	b, ok := partialResult.([]byte)
-	if !ok {
-		return nil, false, moerr.NewInternalErrorNoCtx(
-			"ordered percentile: expected []byte config")
-	}
+func decodeOrderedPercentileConfig(b []byte) (*big.Rat, bool, error) {
 	descending := false
 	if len(b) >= 2 && b[0] == orderedPercentileConfigVersion {
 		if b[1] > 1 {

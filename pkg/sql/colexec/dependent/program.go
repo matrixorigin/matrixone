@@ -24,6 +24,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -32,6 +33,7 @@ import (
 
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -56,6 +58,7 @@ type SourceFactory func(*process.Process, *mpool.MPool, *mpool.AllocationAccount
 type SourceCompiler func(*plan.Node) (SourceFactory, error)
 
 type nodeTemplate struct {
+	direct           []*plan.Expr // direct input columns, optionally preceded by a slot comparison
 	countFoundRows   bool
 	valuesWarningRow uint64
 	readerIDs        []int
@@ -214,6 +217,8 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 					return nil, err
 				}
 			}
+			_, expand := plan2.DecodeGroupingSetExpandOption(n.ExtraOptions)
+			expand = expand && n.NodeType == plan.Node_PROJECT
 			switch n.NodeType {
 			case plan.Node_VALUE_SCAN, plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN:
 				if compileSource == nil {
@@ -239,6 +244,12 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 				if len(n.Children) != 1 {
 					return nil, moerr.NewInternalError(ctx, "dependent unary input")
 				}
+				if !expand {
+					break
+				}
+				// Expansion can produce several rows per input row and can
+				// also emit an empty grouping set at end of input.
+				fallthrough
 			default:
 				if len(kernelCompilers) == 0 {
 					return nil, moerr.NewNYIf(ctx, "dependent relational adapter %s", n.NodeType)
@@ -295,6 +306,12 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 					roots[len(n.FilterList)+j] = &plan.Expr{Typ: e.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: int32(j)}}}
 				}
 			}
+			if expand {
+				// The native projection has already built the expanded row.
+				for j, e := range n.ProjectList {
+					roots[len(n.FilterList)+j] = plan2.GetColExpr(e.Typ, 0, int32(j))
+				}
+			}
 			if n.NodeType == plan.Node_AGG || n.NodeType == plan.Node_WINDOW || n.NodeType == plan.Node_SAMPLE || n.NodeType == plan.Node_TIME_WINDOW || n.NodeType == plan.Node_FILL {
 				for j, e := range roots {
 					roots[j] = proto.Clone(e).(*plan.Expr)
@@ -339,6 +356,9 @@ func (n *nodeTemplate) compileExpressions(ctx context.Context, roots []*plan.Exp
 	n.expressions, err = colexec.CompileDependentSingleInputExpressions(ctx, roots)
 	if err != nil {
 		return err
+	}
+	if canCopyInput(roots, len(n.node.FilterList)) {
+		n.direct = roots
 	}
 	for _, e := range n.node.ProjectList {
 		typ, err := types.TypeFromPlan(e.Typ)
@@ -951,6 +971,7 @@ func (e *Execution) Open(parent *process.Process, call *plan.DependentExpr, slot
 		return nil, err
 	}
 	r.existenceOnly = call.Reducer == plan.SubqueryRef_EXISTS || call.Reducer == plan.SubqueryRef_NOT_EXISTS
+	r.rejectNullLimit = call.Reducer == plan.SubqueryRef_SCALAR
 	if err = r.reserve(uint64(unsafe.Sizeof(invocation{})) + uint64(unsafe.Sizeof(batch.Batch{}))); err != nil {
 		_ = r.close(err)
 		child.CloseDependentProcess()
@@ -1033,7 +1054,11 @@ type region struct {
 	existenceOnly bool
 	// Recursive generations borrow explicitly admitted seed sources from
 	// the invocation root. They continue to own their private frontiers.
-	invocation   *region
+	invocation *region
+
+	// The scalar result LIMIT retains the NULL rejection from #28296.
+	rejectNullLimit bool
+
 	sources      []*sourceEdge
 	frontier     *sourceEdge
 	frontierStep int32
@@ -1332,11 +1357,20 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 				if err != nil || task != nil {
 					return vm.ContinuationStep{Child: task}, err
 				}
-				if value.Length() != 1 || value.IsNull(0) || value.GetType().Oid != types.T_uint64 {
+				if value.Length() != 1 || value.GetType().Oid != types.T_uint64 {
 					return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "invalid dependent limit bound")
 				}
-				v := vector.GetFixedAtNoTypeCheck[uint64](value, 0)
-				if c.boundPC == c.template.limitIndex {
+				isLimit := c.boundPC == c.template.limitIndex
+				// Ordinary pagination treats a NULL bound as zero.
+				var v uint64
+				if !value.IsNull(0) {
+					v = vector.GetFixedAtNoTypeCheck[uint64](value, 0)
+				} else if isLimit && r.rejectNullLimit &&
+					(c.template.node.NodeId == r.template.root ||
+						c.template.node.ExtraOptions == plan2.CorrelatedScalarResultLimit) {
+					return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "invalid dependent limit bound")
+				}
+				if isLimit {
 					c.limit = v
 				} else {
 					c.offset = v
@@ -1449,6 +1483,16 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 			}
 			continue
 		}
+		// A reducer may stop after one row. Never advance past its demand
+		// or bypass the offset, limit and found-rows state below.
+		if c.template.direct != nil && r.template.owner != 0 && !r.existenceOnly &&
+			c.template.bounds == nil && !c.template.countFoundRows && c.row == 0 &&
+			c.input.RowCount() <= t.maxRows && !c.input.HasSelection() {
+			if err := c.copyInput(); err != nil {
+				return vm.ContinuationStep{}, err
+			}
+			continue
+		}
 		if c.frame == nil {
 			var err error
 			c.frame, err = c.template.expressions.NewFrame(r.proc, []colexec.DependentInput{{Batch: c.input, Row: c.row}}, r.execution, r.execution.allocation)
@@ -1498,15 +1542,8 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 			c.expr++
 			continue
 		}
-		if c.output == nil {
-			size := uint64(unsafe.Sizeof(batch.Batch{})) + uint64(noutputs)*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil)))
-			if err := r.reserve(size); err != nil {
-				return vm.ContinuationStep{}, err
-			}
-			c.output = batch.NewWithSize(noutputs)
-			for i, typ := range c.template.output[:noutputs] {
-				c.output.Vecs[i] = vector.NewVec(typ, r.execution.allocation)
-			}
+		if err := c.initOutput(noutputs); err != nil {
+			return vm.ContinuationStep{}, err
 		}
 		for i, vec := range c.output.Vecs {
 			value, err := c.frame.Value(nfilters + i)
@@ -1565,5 +1602,112 @@ func (t *pullTask) Close(err error) error {
 	t.cursor.busy = false
 	t.cursor.region.budget.ReleaseAllocationCapacity(t.charged)
 	t.charged = 0
+	return nil
+}
+
+func (c *cursor) initOutput(noutputs int) error {
+	r := c.region
+	if c.output == nil {
+		size := uint64(unsafe.Sizeof(batch.Batch{})) + uint64(noutputs)*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil)))
+		if err := r.reserve(size); err != nil {
+			return err
+		}
+		c.output = batch.NewWithSize(noutputs)
+		for i, typ := range c.template.output[:noutputs] {
+			c.output.Vecs[i] = vector.NewVec(typ, r.execution.allocation)
+		}
+	}
+	return nil
+}
+
+// Only direct projections and a single total comparison can bypass row
+// frames. Any expression that can throw, suspend or share a memo stays on
+// the demand-driven path.
+func canCopyInput(roots []*plan.Expr, filters int) bool {
+	if filters > 1 || len(roots) <= filters {
+		return false
+	}
+	for _, expr := range roots[filters:] {
+		if expr.GetCol() == nil || expr.AuxId < 0 {
+			return false
+		}
+	}
+	if filters == 0 {
+		return true
+	}
+	fn := roots[0].GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) != 2 {
+		return false
+	}
+	a, b := fn.Args[0], fn.Args[1]
+	if a.GetSlot() != nil {
+		a, b = b, a
+	}
+	if a.GetCol() == nil || a.GetCol().RelPos != 0 || b.GetSlot() == nil ||
+		a.AuxId < 0 || b.AuxId < 0 || roots[0].AuxId < 0 || a.Typ.Id != b.Typ.Id || !types.T(a.Typ.Id).IsInteger() {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	switch id {
+	case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL, function.LESS_THAN, function.LESS_EQUAL:
+		return true
+	}
+	return false
+}
+
+func (c *cursor) copyInput() error {
+	r := c.region
+	mp := r.execution.allocation
+	roots := c.template.direct
+	rows := c.input.RowCount()
+	var mask bitmap.Bitmap
+	filtered := len(c.template.node.FilterList) > 0
+	if filtered {
+		for _, arg := range roots[0].GetF().Args {
+			if col := arg.GetCol(); col != nil && (col.ColPos < 0 || int(col.ColPos) >= len(c.input.Vecs)) {
+				return moerr.NewInternalErrorNoCtx("dependent input row or column")
+			}
+		}
+		exec, err := colexec.NewExpressionExecutorWithAllocation(r.proc, roots[0], mp)
+		if err != nil {
+			return err
+		}
+		defer exec.Free()
+		v, err := exec.Eval(r.proc, []*batch.Batch{c.input}, nil)
+		if err != nil {
+			return err
+		}
+		defer mask.Free()
+		if err = colexec.InitBoolSelection(&mask, v, rows, mp); err != nil {
+			return err
+		}
+		rows = mask.Count()
+		roots = roots[1:]
+	}
+	c.row = c.input.RowCount()
+	if rows == 0 {
+		return nil
+	}
+	if err := c.initOutput(len(roots)); err != nil {
+		return err
+	}
+	for i, e := range roots {
+		pos := e.GetCol().ColPos
+		if pos < 0 || int(pos) >= len(c.input.Vecs) {
+			return moerr.NewInternalErrorNoCtx("dependent input row or column")
+		}
+		src := c.input.Vecs[pos]
+		var err error
+		if filtered {
+			err = c.output.Vecs[i].UnionByMask(src, &mask, mp)
+		} else {
+			err = c.output.Vecs[i].UnionBatch(src, 0, rows, nil, mp)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	c.output.SetRowCount(rows)
+	c.emitted += uint64(rows)
 	return nil
 }

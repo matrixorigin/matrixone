@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -29,6 +30,8 @@ import (
 func Test_readCache(t *testing.T) {
 	ctx := context.Background()
 
+	previous := slowCacheReadThreshold
+	t.Cleanup(func() { slowCacheReadThreshold = previous })
 	slowCacheReadThreshold = time.Second
 
 	size := int64(DefaultCacheDataAllocator().BackingSize(1))
@@ -103,65 +106,24 @@ func benchmarkFileServiceAllocateCacheData(
 	})
 }
 
-var _ IOVectorCache = (*testCache)(nil)
+func TestReadCacheLocalDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previous := slowCacheReadThreshold
+		defer func() { slowCacheReadThreshold = previous }()
+		slowCacheReadThreshold = time.Second
 
-type testCache struct {
-}
-
-func (cache *testCache) Read(ctx context.Context, vector *IOVector) error {
-	return context.DeadlineExceeded
-}
-
-func (cache *testCache) Update(ctx context.Context, vector *IOVector, async bool) error {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (cache *testCache) Flush(ctx context.Context) {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (cache *testCache) DeletePaths(ctx context.Context, paths []string) error {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (cache *testCache) Evict(ctx context.Context, done chan int64) {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (cache *testCache) Close(ctx context.Context) {}
-
-func Test_readCache2(t *testing.T) {
-	ctx := context.Background()
-
-	slowCacheReadThreshold = time.Second
-
-	m := &testCache{}
-	defer m.Close(ctx)
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*3)
-	defer cancel()
-
-	newReadVec := func() *IOVector {
-		vec := &IOVector{
-			FilePath: "foo",
-			Entries: []IOEntry{
-				{
-					Size: 3,
-					ToCacheData: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
-						cacheData := allocator.AllocateCacheData(ctx, 1)
-						cacheData.Bytes()[0] = 42
-						return cacheData, nil
-					},
-				},
-			},
-		}
-		return vec
-	}
-
-	err := readCache(ctx, m, newReadVec())
-	assert.NoError(t, err)
+		v := &IOVector{FilePath: "foo", Entries: []IOEntry{{Size: 3}}}
+		// A backend can time out before the cache budget expires.
+		err := readCacheWith(t.Context(), nil, v, func(context.Context, *IOVector) error {
+			return context.DeadlineExceeded
+		})
+		assert.NoError(t, err)
+		err = readCacheWith(t.Context(), nil, v, func(ctx context.Context, _ *IOVector) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		assert.NoError(t, err)
+		assert.NoError(t, t.Context().Err())
+		assert.False(t, v.allDone())
+	})
 }

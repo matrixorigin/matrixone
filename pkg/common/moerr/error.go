@@ -290,6 +290,8 @@ const (
 	ErrFkColumnNotNull uint16 = 20484
 	ErrSPCaseNotFound  uint16 = 20485
 	ErrWrongAutoKey    uint16 = 20486
+	// MySQL error 3104 for a foreign key action that writes a generated child key.
+	ErrWrongFkOptionForGeneratedColumn uint16 = 20487
 
 	// Group 5: rpc errors
 	//
@@ -692,6 +694,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrForeignKeyColumnCannotChangeChild:        {ER_FK_COLUMN_CANNOT_CHANGE_CHILD, []string{MySQLDefaultSqlState}, "Cannot change column '%-.192s': used in a foreign key constraint '%-.192s' of table '%-.192s'"},
 	ErrForeignKeyColumnCannotChange:             {ER_FK_COLUMN_CANNOT_CHANGE, []string{MySQLDefaultSqlState}, "Cannot change column '%-.192s': used in a foreign key constraint '%-.192s'"},
 	ErrFkColumnNotNull:                          {ER_FK_COLUMN_NOT_NULL, []string{MySQLDefaultSqlState}, "Column '%-.192s' cannot be NOT NULL: needed in a foreign key constraint '%-.192s' SET NULL"},
+	ErrWrongFkOptionForGeneratedColumn:          {ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, []string{MySQLDefaultSqlState}, MysqlErrorMsgRefer[ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN].ErrorMsgOrFormat},
 	ErrForeignKeyOnPartitioned:                  {ER_FOREIGN_KEY_ON_PARTITIONED, []string{MySQLDefaultSqlState}, "Foreign keys are not yet supported in conjunction with partitioning"},
 	ErrKeyColumnDoesNotExist:                    {ER_KEY_COLUMN_DOES_NOT_EXIST, []string{"42000"}, "Key column '%-.192s' doesn't exist in table"},
 	ErrKeyDoesNotExist:                          {ER_KEY_DOES_NOT_EXIST, []string{"42000"}, "Key '%-.192s' doesn't exist in table '%-.192s'"},
@@ -2013,6 +2016,10 @@ func NewErrForeignKeyColumnCannotChange(ctx context.Context, oriColName any, fkN
 
 func NewErrFkColumnNotNull(ctx context.Context, colName any, fkName any) *Error {
 	return newError(ctx, ErrFkColumnNotNull, colName, fkName)
+}
+
+func NewErrWrongFkOptionForGeneratedColumn(ctx context.Context, action string) *Error {
+	return newError(ctx, ErrWrongFkOptionForGeneratedColumn, action)
 }
 
 func NewErrTableMustHaveColumns(ctx context.Context) *Error {

@@ -18,20 +18,20 @@ insert into t_ivfpq select id, category, v from t_cagra;
 create index i_ivfpq using ivfpq on t_ivfpq(v) op_type 'vector_l2_ops' lists=2 m=8 bits_per_code=8;
 
 -- cagra
-select count(*) from (select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10) x;
-select count(*) from (select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'itopk=1000') x;
+select count(*) from (select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post') x;
+select count(*) from (select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post', 'itopk=1000') x;
 -- @separator:table
 -- @regex("Internal Top-K: 1000", true)
-explain select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'itopk=1000';
-select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'nprobe=2';
-select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'max_nprobe=2';
+explain select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post', 'itopk=1000';
+select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post', 'nprobe=2';
+select id from t_cagra where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post', 'max_nprobe=2';
 
 -- ivfpq
-select count(*) from (select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10) x;
-select group_concat(id order by id) from (select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'nprobe=2', 'itopk=1000') x;
+select count(*) from (select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post') x;
+select group_concat(id order by id) from (select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post', 'nprobe=2', 'itopk=1000') x;
 -- @separator:table
 -- @regex("Internal Top-K: 1000, Max Internal Top-K: 2000, Max NProbe: 2", true)
-explain select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'nprobe=2', 'itopk=1000', 'max_itopk=2000', 'max_nprobe=2';
+explain select id from t_ivfpq where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=post', 'nprobe=2', 'itopk=1000', 'max_itopk=2000', 'max_nprobe=2';
 
 -- iterative applies to cagra and ivfpq: category is not an INCLUDE column here, so it goes
 -- through membership and the page fills; mode=include is an alias of mode=iterative

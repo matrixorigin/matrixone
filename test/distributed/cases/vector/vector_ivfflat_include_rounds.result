@@ -130,9 +130,7 @@ from include_rounds_main
 where category = 20
 order by l2_distance(embedding, "[0,0,0]")
 limit 2 by rank with option 'mode=post';
-➤ id[4,32,0]  ¦  title[12,20,0]  ¦  category[4,32,0]  𝄀
-5  ¦  b0  ¦  20  𝄀
-6  ¦  b1  ¦  20
+➤ id[4,32,0]  ¦  title[12,20,0]  ¦  category[4,32,0]
 select id, title, category
 from include_rounds_main
 where category = 20

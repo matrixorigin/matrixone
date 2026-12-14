@@ -443,7 +443,7 @@ func indexCostExpressionFits(ctx context.Context, expr *plan.Expr, depth int, co
 		}
 	case *plan.Expr_F:
 		fn := value.F
-		if fn == nil || fn.Func == nil || len(fn.Args) > 64 || len(fn.AggConfig) != 0 || fn.Func.PubInfo != nil || fn.Func.Snapshot != nil {
+		if fn == nil || fn.Func == nil || len(fn.Args) > 64 || fn.AggConfig != nil || fn.Func.PubInfo != nil || fn.Func.Snapshot != nil {
 			return false
 		}
 		for _, arg := range fn.Args {
