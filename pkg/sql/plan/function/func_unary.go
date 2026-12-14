@@ -1017,51 +1017,54 @@ func JsonUnquote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 	return opUnaryBytesToStrWithErrorCheck(ivecs, result, proc, length, fSingle, selectList)
 }
 
-// QuoteString quotes a string for use in SQL statements
-// Escapes single quotes by doubling them, backslashes, and control characters
+// QuoteString quotes a byte string as a MySQL SQL literal.
 func QuoteString(str string) string {
-	var result strings.Builder
-	result.WriteByte('\'')
-
-	for _, r := range str {
-		switch r {
-		case '\'':
-			// Escape single quote by doubling it
-			result.WriteString("''")
-		case '\\':
-			// Escape backslash
-			result.WriteString("\\\\")
-		case '\n':
-			// Escape newline
-			result.WriteString("\\n")
-		case '\r':
-			// Escape carriage return
-			result.WriteString("\\r")
-		case '\t':
-			// Escape tab
-			result.WriteString("\\t")
-		case '\x00':
-			// Escape null byte
-			result.WriteString("\\0")
-		case '\x1a':
-			// Escape Ctrl+Z (EOF in Windows)
-			result.WriteString("\\Z")
+	var quoted strings.Builder
+	quoted.Grow(len(str) + 2)
+	quoted.WriteByte('\'')
+	for i := 0; i < len(str); i++ {
+		b := str[i]
+		switch b {
+		case '\'', '\\':
+			quoted.WriteByte('\\')
+			quoted.WriteByte(b)
+		case 0:
+			quoted.WriteString("\\0")
+		case 0x1a:
+			quoted.WriteString("\\Z")
 		default:
-			// Write the character as-is
-			result.WriteRune(r)
+			quoted.WriteByte(b)
 		}
 	}
-
-	result.WriteByte('\'')
-	return result.String()
+	quoted.WriteByte('\'')
+	return quoted.String()
 }
 
-func Quote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryBytesToBytes(ivecs, result, proc, length, func(v []byte) []byte {
-		str := functionUtil.QuickBytesToStr(v)
-		quoted := QuoteString(str)
-		return functionUtil.QuickStrToBytes(quoted)
-	}, selectList)
+func Quote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if selectList != nil && selectList.IgnoreAllRow() {
+		rs.SetNullResult(uint64(length))
+		return nil
+	}
+
+	input := vector.GenerateFunctionStrParameter(ivecs[0])
+	for row := uint64(0); row < uint64(length); row++ {
+		value, isNull := input.GetStrValue(row)
+		if selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(row) {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+			continue
+		}
+		quoted := "NULL"
+		if !isNull {
+			quoted = QuoteString(functionUtil.QuickBytesToStr(value))
+		}
+		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(quoted), false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func StAsText(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

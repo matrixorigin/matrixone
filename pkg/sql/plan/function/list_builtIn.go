@@ -4146,7 +4146,6 @@ var supportedStringBuiltIns = []FuncNew{
 	// function `quote`
 	{
 		functionId: QUOTE,
-		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
