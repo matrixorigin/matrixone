@@ -703,7 +703,11 @@ func (s *refreshableTaskStorage) UpdateCdcTaskSub(ctx context.Context, targetSta
 }
 
 func (s *refreshableTaskStorage) maybeRefresh(lastAddress *string) bool {
-	s.mu.RLock()
+	// The only writers publish a replacement or close the holder. In either
+	// case a failure on the previous store needs no further refresh.
+	if !s.mu.TryRLock() {
+		return false
+	}
 	defer s.mu.RUnlock()
 	if s.mu.closed || lastAddress != s.mu.lastAddress {
 		return false

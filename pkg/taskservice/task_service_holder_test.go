@@ -385,7 +385,7 @@ func TestRefreshTaskStorageHeartbeatDuringCDCTransaction(t *testing.T) {
 		func(context.Context, bool) (string, error) { return "s1", nil },
 		NewFixedTaskStorageFactory(store),
 	).(*refreshableTaskStorage)
-	s.stopper.Stop() // Keep the refresh queued until we can check it.
+	old := s.mu.lastAddress
 	defer func() {
 		require.NoError(t, s.Close())
 		require.NoError(t, mock.ExpectationsWereMet())
@@ -408,9 +408,29 @@ func TestRefreshTaskStorageHeartbeatDuringCDCTransaction(t *testing.T) {
 		select {
 		case err := <-done:
 			assert.ErrorIs(t, err, context.Canceled)
-			assert.Len(t, s.refreshC, 1)
 		case <-time.After(5 * time.Second):
 			t.Error("heartbeat waited for the concurrent CDC transaction")
+			return 1, nil
+		}
+
+		// The worker cannot publish until this transaction finishes. A second
+		// failure from the same store must not wait behind that writer.
+		if !assert.Eventually(t, func() bool {
+			if !s.mu.TryRLock() {
+				return true
+			}
+			s.mu.RUnlock()
+			return false
+		}, 5*time.Second, time.Millisecond, "refresh worker did not queue for publication") {
+			return 1, nil
+		}
+		queued := make(chan bool, 1)
+		go func() { queued <- s.maybeRefresh(old) }()
+		select {
+		case accepted := <-queued:
+			assert.False(t, accepted)
+		case <-time.After(5 * time.Second):
+			t.Error("duplicate refresh waited for publication")
 		}
 		return 1, nil
 	})
