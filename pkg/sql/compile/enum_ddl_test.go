@@ -59,7 +59,7 @@ func TestValidateEnumDomainsCancellation(t *testing.T) {
 		cancel()
 		bad := *column
 		bad.Typ.Enumvalues = "invalid framing"
-		err := c.validateEnumDomains([]*plan.ColDef{&bad})
+		err := c.validateEnumSetDomains([]*plan.ColDef{&bad})
 		require.ErrorIs(t, err, context.Canceled)
 	})
 
@@ -73,7 +73,7 @@ func TestValidateEnumDomainsCancellation(t *testing.T) {
 			resolvedMode = true
 			return "", nil
 		})
-		err := c.validateEnumDomains([]*plan.ColDef{column})
+		err := c.validateEnumSetDomains([]*plan.ColDef{column})
 		require.ErrorIs(t, err, context.Canceled)
 		require.False(t, resolvedMode, "cancel before the Note scan must stop domain processing")
 	})
@@ -96,7 +96,7 @@ func TestValidateEnumDomainsCancellation(t *testing.T) {
 			})
 			batch := process.NewWarningDiagnosticBatch(0, true, process.NewWarningDiagnosticBudget(0))
 			c.warningBatch.Store(batch)
-			err := c.validateEnumDomains([]*plan.ColDef{column})
+			err := c.validateEnumSetDomains([]*plan.ColDef{column})
 			total, _, _, _, _ := batch.Take()
 			if cancelDuringNotes {
 				require.ErrorIs(t, err, context.Canceled)
