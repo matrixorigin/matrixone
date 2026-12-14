@@ -154,6 +154,7 @@ func (g *groupConcat) final(s *States, chunk int, out *vector.Vector) (err error
 		// ones, and a failed one leaves none.
 		g.clearTruncationWarnings()
 		g.warningRowCount = 0
+		g.flushGroups = s.ae.GetNumGroups()
 	}
 	defer func() {
 		if err != nil {

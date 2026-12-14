@@ -2346,3 +2346,34 @@ func TestEncodeGroupConcatOrderPayloadRoundTrip(t *testing.T) {
 	require.Equal(t, "<|>", string(separator))
 	require.True(t, HasGroupConcatOrder(EncodeGroupConcatOrderedConfig(payload, 7)))
 }
+
+// A Flush empties each chunk after its Final: a last chunk of one group
+// must still number its warnings as a multi-group executor does.
+func TestGroupConcatWarningRowsInLaterChunk(t *testing.T) {
+	mp := mpool.MustNewZero()
+	info := multiAggInfo{
+		aggID:     AggIdOfGroupConcat,
+		argTypes:  []types.Type{types.T_varchar.ToType()},
+		retType:   types.T_text.ToType(),
+		emptyNull: true,
+	}
+	exec := newGroupConcatExec(mp, info, ",")
+	require.NoError(t, exec.Configure(EncodeGroupConcatConfig(",", 3)))
+	require.NoError(t, exec.GroupGrow(AggBatchSize+1))
+	values := buildVarlenVec(t, mp, types.T_varchar.ToType(),
+		[]string{"aa", "bb", "cc", "dd", "ee", "ff"})
+	last := uint64(AggBatchSize + 1)
+	require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, last, last, last},
+		[]*vector.Vector{values}))
+	results, err := exec.Flush()
+	require.NoError(t, err)
+	total, warnings := ConsumeGroupConcatWarnings(exec)
+	require.Equal(t, uint64(2), total)
+	require.Equal(t, []GroupConcatWarning{{Row: 1}, {Row: 4}}, warnings)
+	for _, v := range results {
+		v.Free(mp)
+	}
+	values.Free(mp)
+	exec.Free()
+	require.Zero(t, mp.CurrNB())
+}

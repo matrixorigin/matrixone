@@ -466,7 +466,7 @@ func (g *groupConcat) nextWarningRow() uint64 {
 
 func (g *groupConcat) warningRowForSource(sourceRow uint64) uint64 {
 	if sourceRow != 0 &&
-		(g.multiGroupWarningContext || g.s.ae.GetNumGroups() > 1) {
+		g.multiGroup() {
 		return sourceRow
 	}
 	return g.nextWarningRow()
@@ -505,7 +505,7 @@ func (g *groupConcat) recordPayloadTruncation(
 	// bytes when the current value cannot contribute any bytes. This preserves
 	// the multi-group diagnostic contract while the single-group path retains
 	// MySQL's current-row warning for a truncating value.
-	if (g.multiGroupWarningContext || g.s.ae.GetNumGroups() > 1) &&
+	if g.multiGroup() &&
 		lastRow != 0 && before == after {
 		row = lastRow
 	}
@@ -516,7 +516,7 @@ func (g *groupConcat) recordSeparatorTruncation(
 	row, lastRow uint64,
 	before, after int,
 ) {
-	if (g.multiGroupWarningContext || g.s.ae.GetNumGroups() > 1) &&
+	if g.multiGroup() &&
 		lastRow != 0 && before == after {
 		row = lastRow
 	}
@@ -531,4 +531,10 @@ func rememberGroupConcatPayloadRow(
 	if lastRow != nil && after > before {
 		*lastRow = row
 	}
+}
+
+// multiGroup: the executor has more than one group, as the Flush running
+// found them (Flush empties each chunk after its Final).
+func (g *groupConcat) multiGroup() bool {
+	return g.multiGroupWarningContext || g.flushGroups > 1
 }

@@ -173,6 +173,8 @@ type groupConcat struct {
 	h0SpillReport    func(int64, int64, int64)
 	h0SpillData      *os.File
 	orderedSpillRuns [][]groupConcatSpillRun
+	// flushGroups is the number of groups of the Flush running.
+	flushGroups int
 }
 
 func groupConcatDef(args []types.Type, separator string) (*AggregateDef, error) {
