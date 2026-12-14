@@ -34,10 +34,10 @@ func exactJoinScanForNode(node *plan.Node, builder *QueryBuilder) (*exactJoinSca
 		node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil ||
 		len(node.BindingTags) != 1 || len(node.FilterList) != 0 ||
 		len(node.BlockFilterList) != 0 || node.Limit != nil || node.Offset != nil ||
-		node.Stats == nil ||
-		!StatsCacheEligible(builder.compCtx.GetProcess(), node.ScanSnapshot) {
+		node.Stats == nil || IsSnapshotValid(node.ScanSnapshot) {
 		return nil, false
 	}
+	// The frequency cache is keyed by table ID, not by scan snapshot.
 	w := builder.getStatsInfoByTableID(node.TableDef.TblId)
 	if w == nil || w.GetStats() == nil {
 		return nil, false
