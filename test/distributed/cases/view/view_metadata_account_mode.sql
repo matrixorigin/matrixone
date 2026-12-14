@@ -65,6 +65,17 @@ SELECT column_name, column_type FROM information_schema.columns WHERE table_sche
 SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v);
 SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v_empty);
 SHOW TABLE_VALUES FROM app.v;
+SHOW SNAPSHOTS WHERE EXISTS (SELECT 1 FROM app.v);
+
+CREATE ROLE r_view_user;
+CREATE USER u_view IDENTIFIED BY '111' DEFAULT ROLE r_view_user;
+GRANT SHOW TABLES ON DATABASE app TO r_view_user;
+GRANT SELECT ON VIEW app.v TO r_view_user;
+GRANT ALL ON TABLE app.t TO r_view_user;
+
+-- @session:id=2&user=bvt_view_mode_acc:u_view:r_view_user&password=111
+SELECT t.a FROM app.t AS t JOIN app.v AS v ON t.a = v.a;
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v);
 
 -- @session
 DROP ACCOUNT bvt_view_mode_acc;

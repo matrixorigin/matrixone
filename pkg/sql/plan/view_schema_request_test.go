@@ -2140,6 +2140,57 @@ func TestValidateViewSchemaStatementSupportedAdmitsMergeAndShowColumns(t *testin
 	require.NoError(t, validateViewSchemaStatementSupported(t.Context(), &tree.ShowTables{}))
 	require.NoError(t, validateViewSchemaStatementSupported(t.Context(), &tree.ShowTableValues{}))
 	require.NoError(t, validateViewSchemaStatementSupported(t.Context(), &tree.ShowIndex{}))
+	require.NoError(t, validateViewSchemaStatementSupported(t.Context(), &tree.ShowSnapShots{}))
+	require.NoError(t, validateViewSchemaStatementSupported(t.Context(), &tree.ShowTarget{}))
+	require.NoError(t, validateViewSchemaStatementSupported(t.Context(), &tree.ShowPitr{}))
 	require.ErrorContains(t, validateViewSchemaStatementSupported(t.Context(), &tree.CreateTable{}), "view schema planning requires SELECT or CTAS")
 	require.ErrorContains(t, validateViewSchemaStatementSupported(t.Context(), &tree.DropTable{}), "view schema planning requires SELECT or CTAS")
+}
+
+func TestBuildShowWhereSelectSkipsGeneratedCatalogAuthorization(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	f.addView(t, "root_v", "select n_name from nation")
+	f.compiler.tables["mo_tables"] = &TableDef{
+		Name:   "mo_tables",
+		DbName: "mo_catalog",
+		TblId:  9001,
+		Cols: []*ColDef{
+			{Name: "relname", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
+		},
+		Name2ColIndex: map[string]int32{"relname": 0},
+	}
+	f.compiler.objects["mo_tables"] = &ObjectRef{DbName: "mo_catalog", ObjName: "mo_tables", Obj: 9001}
+
+	var authorized []string
+	r := NewViewSchemaRequest(t.Context(), viewSchemaTestProvider(func(openCtx context.Context) (*ViewSchemaBinding, error) {
+		binding, err := f.provider(openCtx)
+		if err != nil {
+			return nil, err
+		}
+		origAuth := binding.Authorize
+		binding.Authorize = func(authCtx context.Context, database, name string, snapshot *Snapshot) error {
+			authorized = append(authorized, database+"."+name)
+			if database == "mo_catalog" {
+				return errors.New("generated catalog read must not require query root authorization")
+			}
+			if origAuth != nil {
+				return origAuth(authCtx, database, name, snapshot)
+			}
+			return nil
+		}
+		return binding, nil
+	}))
+	defer r.Close()
+
+	stmt, err := mysql.ParseOne(t.Context(), "show tables from tpch where exists (select 1 from tpch.root_v)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	showStmt := stmt.(*tree.ShowTables)
+	p, err := r.buildPlan(showStmt, false, func(compiler CompilerContext) (*Plan, error) {
+		return buildShowWhereSelect(compiler, "SELECT relname as `Tables_in_tpch` FROM mo_catalog.mo_tables", showStmt.Where, false, nil)
+	})
+	require.NoError(t, err)
+	require.NotNil(t, p)
+	require.Equal(t, []string{"tpch.root_v"}, authorized)
 }

@@ -91,6 +91,24 @@ SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v_empty);
 SHOW TABLE_VALUES FROM app.v;
 ➤ max(a)[4,32,0]  ¦  min(a)[4,32,0]  ¦  max(b)[12,50,0]  ¦  min(b)[12,50,0]  𝄀
 1  ¦  1  ¦  hello  ¦  hello
+SHOW SNAPSHOTS WHERE EXISTS (SELECT 1 FROM app.v);
+➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[1,8,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]
+CREATE ROLE r_view_user;
+CREATE USER u_view IDENTIFIED BY '111' DEFAULT ROLE r_view_user;
+GRANT SHOW TABLES ON DATABASE app TO r_view_user;
+GRANT SELECT ON VIEW app.v TO r_view_user;
+GRANT ALL ON TABLE app.t TO r_view_user;
+SELECT t.a FROM app.t AS t JOIN app.v AS v ON t.a = v.a;
+➤ a[4,32,0]  𝄀
+1
+SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v);
+➤ Tables_in_app[12,5000,0]  𝄀
+sink  𝄀
+t  𝄀
+v  𝄀
+v2  𝄀
+v_empty  𝄀
+v_star
 DROP ACCOUNT bvt_view_mode_acc;
 DROP PUBLICATION bvt_view_mode_pub;
 DROP DATABASE bvt_view_mode_pub_db;

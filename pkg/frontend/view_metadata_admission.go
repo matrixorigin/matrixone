@@ -505,14 +505,19 @@ func admitQuerySurface(
 		return ViewAdmissionAdmitted, nil
 	}
 	checkSelect := func(objType objectType, exactOnly bool) (bool, error) {
-		entry := privilegeEntriesMap[PrivilegeTypeSelect]
-		entry.privilegeEntryTyp = privilegeEntryTypeGeneral
-		entry.objType = objType
-		entry.databaseName = database
-		entry.tableName = name
+		alternatives := privilegeAlternatives(PrivilegeTypeSelect, false)
+		entries := make([]privilegeEntry, 0, len(alternatives))
+		for _, typ := range alternatives {
+			entry := privilegeEntriesMap[typ]
+			entry.privilegeEntryTyp = privilegeEntryTypeGeneral
+			entry.objType = objType
+			entry.databaseName = database
+			entry.tableName = name
+			entries = append(entries, entry)
+		}
 		priv := &privilege{
 			objType:                 objType,
-			entries:                 []privilegeEntry{entry},
+			entries:                 entries,
 			exactRelationLevelsOnly: exactOnly,
 		}
 		allowed, _, err := determineUserHasPrivilegeSet(catalogCtx, ses, priv)

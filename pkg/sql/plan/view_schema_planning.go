@@ -109,7 +109,9 @@ func validateViewSchemaStatementSupported(ctx context.Context, stmt tree.Stateme
 	case *tree.CreateView, *tree.AlterView:
 	case *tree.ShowColumns, *tree.ShowTables, *tree.ShowTableValues, *tree.ShowDatabases,
 		*tree.ShowSequences, *tree.ShowIndex, *tree.ShowIndexIgnored, *tree.ShowIndexStatus,
-		*tree.ShowTableStatus, *tree.ShowTableNumber, *tree.ShowColumnNumber:
+		*tree.ShowTableStatus, *tree.ShowTableNumber, *tree.ShowColumnNumber,
+		*tree.ShowSnapShots, *tree.ShowTarget, *tree.ShowFunctionOrProcedureStatus,
+		*tree.ShowPitr, *tree.ShowStatus, *tree.ShowVariables, *tree.ShowCollation, *tree.ShowLocks:
 	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
 	case *tree.PrepareStmt:
 	case *tree.PrepareString:

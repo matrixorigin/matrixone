@@ -9619,6 +9619,11 @@ func (builder *QueryBuilder) preprocessCte(stmt *tree.Select, ctx *BindContext) 
 }
 
 func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isRoot bool, execOwner ...*tree.Select) (nodeID int32, err error) {
+	if isGeneratedShowSelect(builder.GetContext(), stmt) {
+		prevCtx := builder.compCtx.GetContext()
+		builder.compCtx.SetContext(withSkipViewRootAuthorization(prevCtx, true))
+		defer builder.compCtx.SetContext(prevCtx)
+	}
 	// The executable export owner enters ONLY at this initial bind of the
 	// statement the frontend actually routed; every recursive or nested
 	// call below omits the optional argument and stays ownership-neutral.
@@ -17838,7 +17843,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			snapshot = ctx.snapshot
 		}
 
-		if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 {
+		if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 && !skipViewRootAuthorization(builder.GetContext()) {
 			// Root visibility precedes database/publication metadata probes too.
 			// Nested source execution privileges remain in ViewReferences.
 			// Authorization can run catalog SQL. As in Describe, give it the

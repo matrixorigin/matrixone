@@ -1322,4 +1322,28 @@ func TestAdmitQuerySurfacePreservesTableAndViewGrants(t *testing.T) {
 	out, err = admitQuerySurface(ctx, ses, "app", "v", nil)
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	// 5. ALL ON TABLE app.t -> admitted.
+	grantCheck = func(sql string) bool {
+		return strings.Contains(sql, `rp.obj_type = "table"`) &&
+			strings.Contains(sql, `"d.t"`) &&
+			strings.Contains(sql, fmt.Sprintf("rp.privilege_id = %d", PrivilegeTypeTableAll)) &&
+			strings.Contains(sql, `d.datname = 'app'`) &&
+			strings.Contains(sql, `t.relname = 't'`)
+	}
+	out, err = admitQuerySurface(ctx, ses, "app", "t", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	// 6. OWNERSHIP ON TABLE app.t -> admitted.
+	grantCheck = func(sql string) bool {
+		return strings.Contains(sql, `rp.obj_type = "table"`) &&
+			strings.Contains(sql, `"d.t"`) &&
+			strings.Contains(sql, fmt.Sprintf("rp.privilege_id = %d", PrivilegeTypeTableOwnership)) &&
+			strings.Contains(sql, `d.datname = 'app'`) &&
+			strings.Contains(sql, `t.relname = 't'`)
+	}
+	out, err = admitQuerySurface(ctx, ses, "app", "t", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
 }
