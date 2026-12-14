@@ -439,7 +439,11 @@ func TestRangeSelectivityRoundedStatsBounds(t *testing.T) {
 		{"control: float column keeps its bounds", ">", base, base, base, false, 0.00000001},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, oneSidedRangeSelectivity(tc.op, tc.min, tc.max, tc.val, tc.discrete, true))
+			typ, lit := types.T_float64, &planpb.Literal{Value: &planpb.Literal_Dval{Dval: tc.val}}
+			if tc.discrete {
+				typ, lit = types.T_int64, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: int64(tc.val)}}
+			}
+			require.Equal(t, tc.want, calcSelectivityByMinMax(tc.op, tc.min, tc.max, typ, []*planpb.Literal{lit}))
 		})
 	}
 }

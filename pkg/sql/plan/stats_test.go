@@ -885,12 +885,13 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 		and(decimalRange(0, ">=", 3500), and(
 			decimalRange(0, "<=", 4500), decimalRange(0, "<=", 5000))),
 	)
-	wantInterval := (45.0 - 36.0 + 1) / (99.99 - 0.09)
+	// A decimal(_, 2) range counts steps of 0.01.
+	wantInterval := (45.0 - 36.0 + 0.01) / (99.99 - 0.09 + 0.01)
 	require.InDelta(t, wantInterval, estimateExprSelectivity(overlapping, builder, stats), 1e-12)
 
 	strongerLowerBound := and(decimalRange(0, ">=", 3500), decimalRange(0, ">=", 3600))
-	// A one-sided decimal range keeps the proportion of the domain past its bound (#34577).
-	wantLowerBound := (99.99 - 36.0) / (99.99 - 0.09)
+	// A one-sided decimal(_, 2) range counts the 0.01 steps past its bound (#34577).
+	wantLowerBound := (99.99 - 36.0 + 0.01) / (99.99 - 0.09 + 0.01)
 	require.InDelta(t, wantLowerBound, estimateExprSelectivity(strongerLowerBound, builder, stats), 1e-12)
 
 	contradictory := and(decimalRange(0, ">=", 5000), decimalRange(0, "<=", 4500))
@@ -903,8 +904,8 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 	// Predicates on different columns remain independent.
 	independent := and(decimalRange(0, ">=", 3600), decimalRange(1, "<=", 4500))
 	wantIndependent := andSelectivity(
-		(99.99-36.0)/(99.99-0.09),
-		(45.0-0.09)/(99.99-0.09),
+		(99.99-36.0+0.01)/(99.99-0.09+0.01),
+		(45.0-0.09+0.01)/(99.99-0.09+0.01),
 	)
 	require.InDelta(t, wantIndependent, estimateExprSelectivity(independent, builder, stats), 1e-12)
 
@@ -936,7 +937,7 @@ func TestEstimateConjunctiveYearRange(t *testing.T) {
 	between := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "between"}, Args: []*planpb.Expr{year, lit(2022), lit(2025)}}}}
 	got, ok := estimateConjunctiveRangeSelectivity([]*planpb.Expr{between}, builder)
 	require.True(t, ok)
-	require.InDelta(t, 0.4, got, 1e-12)
+	require.InDelta(t, 4.0/11, got, 1e-12) // 2022..2025 of the years 2020..2030
 	between.GetF().Args[2] = &planpb.Expr{}
 	_, ok = estimateConjunctiveRangeSelectivity([]*planpb.Expr{between}, builder)
 	require.False(t, ok)
@@ -947,19 +948,20 @@ func TestRangeSelectivityClipsToDomain(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		min, max, lower, upper float64
-		want                   float64
+		want                   float64 // an integer column counts values; [0, 100] holds 101
+		dec                    float64 // a decimal(_, 2) column counts 0.01 steps; 0 means want
 	}{
 		{name: "below domain", min: 0, max: 999, lower: -500, upper: -100, want: empty},
 		{name: "above domain", min: 0, max: 999, lower: 1100, upper: 1200, want: empty},
 		{name: "wide disjoint range", min: 0, max: 999, lower: 1000, upper: 3000, want: empty},
-		{name: "left overlap", min: 0, max: 100, lower: -20, upper: 19, want: 0.2},
-		{name: "right overlap", min: 0, max: 100, lower: 81, upper: 120, want: 0.2},
-		{name: "inside domain", min: 0, max: 100, lower: 20, upper: 39, want: 0.2},
+		{name: "left overlap", min: 0, max: 100, lower: -20, upper: 19, want: 20.0 / 101, dec: 1901.0 / 10001},
+		{name: "right overlap", min: 0, max: 100, lower: 81, upper: 120, want: 20.0 / 101, dec: 1901.0 / 10001},
+		{name: "inside domain", min: 0, max: 100, lower: 20, upper: 39, want: 20.0 / 101, dec: 1901.0 / 10001},
 		{name: "exact domain", min: 0, max: 100, lower: 0, upper: 100, want: 1},
 		{name: "covers domain", min: 0, max: 100, lower: -20, upper: 120, want: 1},
-		{name: "touches minimum", min: 0, max: 100, lower: -20, upper: 0, want: 0.01},
-		{name: "touches maximum", min: 0, max: 100, lower: 100, upper: 120, want: 0.01},
-		{name: "interior point", min: 0, max: 100, lower: 20, upper: 20, want: 0.01},
+		{name: "touches minimum", min: 0, max: 100, lower: -20, upper: 0, want: 1.0 / 101, dec: 1.0 / 10001},
+		{name: "touches maximum", min: 0, max: 100, lower: 100, upper: 120, want: 1.0 / 101, dec: 1.0 / 10001},
+		{name: "interior point", min: 0, max: 100, lower: 20, upper: 20, want: 1.0 / 101, dec: 1.0 / 10001},
 		{name: "reversed adjacent bounds", min: 0, max: 100, lower: 21, upper: 20, want: empty},
 		{name: "singleton exact match", min: 10, max: 10, lower: 10, upper: 10, want: 1},
 		{name: "singleton covered", min: 10, max: 10, lower: 9, upper: 11, want: 1},
@@ -980,7 +982,11 @@ func TestRangeSelectivityClipsToDomain(t *testing.T) {
 					// Decimal conversion and its separate estimator must obey the same interval contract.
 					expr := makeDecimalBetweenExpr(tc.lower, tc.upper, 2)
 					expr.GetF().Func.ObjName = op
-					require.InDelta(t, tc.want,
+					want := tc.want
+					if tc.dec != 0 {
+						want = tc.dec
+					}
+					require.InDelta(t, want,
 						calcSelectivityByMinMaxForDecimal(op, tc.min, tc.max, expr), 1e-12)
 				})
 			}
@@ -1000,25 +1006,25 @@ func TestRangeSelectivityClipsToDomain(t *testing.T) {
 // that reaches past the minimum or maximum covers every value (#34577).
 func TestOneSidedRangeSelectivityClipsToDomain(t *testing.T) {
 	const empty = 1e-8
-	// [0, 100]: an integer column counts the kept values out of 101; a decimal column
-	// takes the proportion of the domain the bound keeps.
+	// [0, 100]: an integer column counts the kept values out of 101; a decimal(_, 2) column
+	// counts its 0.01 steps out of 10001.
 	for _, tc := range []struct {
 		op           string
 		val          float64
 		integer, dec float64
 	}{
-		{"<", 50, 50.0 / 101, 0.5},
-		{"<", 100, 100.0 / 101, 1},
+		{"<", 50, 50.0 / 101, 5000.0 / 10001},
+		{"<", 100, 100.0 / 101, 10000.0 / 10001},
 		{"<", 150, 1, 1},
 		{"<=", 100, 1, 1},
-		{"<=", 0, 1.0 / 101, empty},
+		{"<=", 0, 1.0 / 101, 1.0 / 10001},
 		{"<", 0, empty, empty},
 		{"<", -10, empty, empty},
-		{">", 50, 50.0 / 101, 0.5},
-		{">", 0, 100.0 / 101, 1},
+		{">", 50, 50.0 / 101, 5000.0 / 10001},
+		{">", 0, 100.0 / 101, 10000.0 / 10001},
 		{">", -10, 1, 1},
 		{">=", 0, 1, 1},
-		{">=", 100, 1.0 / 101, empty},
+		{">=", 100, 1.0 / 101, 1.0 / 10001},
 		{">", 100, empty, empty},
 		{">", 150, empty, empty},
 	} {
@@ -1056,7 +1062,7 @@ func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
 		want         float64
 	}{
 		{name: "disjoint", bounds: "-50.00 and -10.00", want: 1e-8},
-		{name: "overlap", bounds: "-20.00 and 19.00", want: 0.2},
+		{name: "overlap", bounds: "-20.00 and 19.00", want: (19 + 0.01) / (100 + 0.01)},
 		{name: "cover", bounds: "-20.00 and 120.00", want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1080,7 +1086,7 @@ func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
 	}
 }
 
-func TestEstimateIntervalSelectivityPreservesClippedBoundaryMembership(t *testing.T) {
+func TestEstimateRangeSelectivityPreservesClippedBoundaryMembership(t *testing.T) {
 	const emptySelectivity = 0.00000001
 	tests := []struct {
 		name                     string
@@ -1125,11 +1131,13 @@ func TestEstimateIntervalSelectivityPreservesClippedBoundaryMembership(t *testin
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := estimateIntervalSelectivity(
-				10, 10,
-				test.lower, test.hasLower, test.lowerInclusive,
-				test.upper, test.hasUpper, test.upperInclusive,
-			)
+			bound := func(set, inclusive bool, val float64) rangeEndpoint {
+				return rangeEndpoint{set: set, inclusive: inclusive, val: val,
+					lit: &planpb.Literal{Value: &planpb.Literal_Dval{Dval: val}}}
+			}
+			got := estimateRangeSelectivity(types.T_float64, 10, 10,
+				bound(test.hasLower, test.lowerInclusive, test.lower),
+				bound(test.hasUpper, test.upperInclusive, test.upper))
 			require.Equal(t, test.want, got)
 		})
 	}
@@ -1169,7 +1177,7 @@ func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
 		}
 	}
 	require.NotNil(t, scan)
-	require.InDelta(t, (45.0-36.0+1)/(99.99-0.09), scan.Stats.Selectivity, 1e-12)
+	require.InDelta(t, (45.0-36.0+0.01)/(99.99-0.09+0.01), scan.Stats.Selectivity, 1e-12)
 }
 
 // TestContradictoryPredicateScanEstimate reproduces #32068 end to end with the

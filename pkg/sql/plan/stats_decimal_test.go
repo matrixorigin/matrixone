@@ -144,12 +144,12 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 	t.Run("between", func(t *testing.T) {
 		// Column: l_quantity range [1.0, 50.0]
 		// Filter: l_quantity BETWEEN 5.0 AND 15.0
-		// Expected: (15 - 5 + 1) / (50 - 1) = 11/49 ≈ 0.224
+		// Expected: a decimal(_, 2) holds multiples of 0.01, (15 - 5 + 0.01) / (50 - 1 + 0.01) ≈ 0.204
 		expr := makeDecimalBetweenExpr(5.0, 15.0, 2)
 
 		result := calcSelectivityByMinMaxForDecimal("between", 1.0, 50.0, expr)
 
-		expected := (15.0 - 5.0 + 1) / (50.0 - 1.0)
+		expected := (15.0 - 5.0 + 0.01) / (50.0 - 1.0 + 0.01)
 		require.InDelta(t, expected, result, 0.01)
 	})
 
@@ -477,9 +477,9 @@ func TestFractionalRangeSelectivityClipsToDomain(t *testing.T) {
 	}{
 		{name: "below domain", lower: 9.5, upper: 9.75, want: 1e-8},
 		{name: "above domain", lower: 20.5, upper: 20.75, want: 1e-8},
-		{name: "left overlap", lower: 5.5, upper: 12.25, want: 0.325},
-		{name: "right overlap", lower: 17.5, upper: 25.25, want: 0.35},
-		{name: "inside domain", lower: 12.5, upper: 14.25, want: 0.275},
+		{name: "left overlap", lower: 5.5, upper: 12.25, want: 0.225},
+		{name: "right overlap", lower: 17.5, upper: 25.25, want: 0.25},
+		{name: "inside domain", lower: 12.5, upper: 14.25, want: 0.175},
 		{name: "covers domain", lower: 5.5, upper: 25.25, want: 1},
 		{name: "reversed subunit range", lower: 12.5, upper: 12.25, want: 1e-8},
 	} {
@@ -511,7 +511,12 @@ func TestFractionalRangeSelectivityClipsToDomain(t *testing.T) {
 						arg.GetLit().Value = &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(dec)}}
 					}
 				}
-				require.InDelta(t, tc.want,
+				// A decimal range counts steps of its finest endpoint scale, 0.001.
+				want := tc.want
+				if want > 1e-8 && want < 1 {
+					want = (want*10 + 0.001) / (10 + 0.001)
+				}
+				require.InDelta(t, want,
 					calcSelectivityByMinMaxForDecimal("between", 10, 20, expr), 1e-12,
 					"decimal128=%t", decimal128)
 			}
