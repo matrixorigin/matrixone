@@ -7352,7 +7352,7 @@ func (builder *QueryBuilder) bindResultOrigins(ctx *BindContext) []plan.ResultCo
 		*origin = plan.ResultColumnOrigin{Schema: binding.db, Table: table.Name, Alias: binding.table,
 			Column: source.GetOriginCaseName(), TypeId: source.Typ.Id, EnumCollation: source.Typ.EnumCollation}
 		for _, index := range table.Indexes {
-			if !index.Unique && len(index.Parts) > 0 && index.Parts[0] == source.Name {
+			if len(index.Parts) > 0 && strings.EqualFold(index.Parts[0], source.Name) && (!index.Unique || len(index.Parts) > 1) {
 				origin.MultipleKey = true
 				break
 			}

@@ -18,8 +18,10 @@ import (
 	"context"
 	"reflect"
 	gotrace "runtime/trace"
+	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -758,7 +760,10 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool) (*P
 
 // GetResultColumnsFromPlan
 func GetResultColumnsFromPlan(p *Plan) []*ColDef {
-	getResultColumnsByProjectionlist := func(query *Query) []*ColDef {
+	getResultColumnsByProjectionlist := func(query *Query, includeSourceFlags bool) []*ColDef {
+		if len(query.Steps) == 0 {
+			return nil
+		}
 		step := len(query.Steps) - 1
 		if query.HasReturning {
 			if query.ReturningStep < 0 || int(query.ReturningStep) >= len(query.Steps) {
@@ -784,6 +789,20 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				}
 			}
 
+			if includeSourceFlags {
+				if source := findResultColumnSource(query, query.Steps[step], expr); source != nil {
+					columns[idx].Primary = source.primary
+					columns[idx].Unique = source.unique
+					columns[idx].NotNull = source.notNull
+					if source.nullExtended {
+						columns[idx].Typ.NotNullable = false
+					} else {
+						columns[idx].Typ.NotNullable = columns[idx].Typ.NotNullable || source.notNull
+					}
+					columns[idx].Typ.AutoIncr = columns[idx].Typ.AutoIncr || source.autoIncr
+				}
+			}
+
 		}
 
 		return columns
@@ -793,10 +812,10 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 	case *plan.Plan_Query:
 		switch logicPlan.Query.StmtType {
 		case plan.Query_SELECT:
-			return getResultColumnsByProjectionlist(logicPlan.Query)
+			return getResultColumnsByProjectionlist(logicPlan.Query, true)
 		case plan.Query_INSERT, plan.Query_UPDATE, plan.Query_DELETE:
 			if logicPlan.Query.HasReturning {
-				return getResultColumnsByProjectionlist(logicPlan.Query)
+				return getResultColumnsByProjectionlist(logicPlan.Query, true)
 			}
 			return nil
 		default:
@@ -822,10 +841,449 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 		default:
 			// show statement(except show variables) will return a query
 			if logicPlan.Ddl.Query != nil {
-				return getResultColumnsByProjectionlist(logicPlan.Ddl.Query)
+				return getResultColumnsByProjectionlist(logicPlan.Ddl.Query, false)
 			}
 			return nil
 		}
 	}
 	return nil
+}
+
+type resultColumnSource struct {
+	primary      bool
+	unique       bool
+	notNull      bool
+	autoIncr     bool
+	nullExtended bool
+}
+
+// findResultColumnSource follows a result projection through transparent plan
+// nodes and JOIN remappings until it reaches the table column that produced
+// it. Expressions such as arithmetic, aggregation, and DISTINCT intentionally
+// do not produce source metadata: marking those outputs as key columns would
+// be less compatible than leaving the flags unset.
+func findResultColumnSource(query *plan.Query, nodeID int32, expr *plan.Expr) *resultColumnSource {
+	return findResultColumnSourceFromNodeExpr(query, nodeID, expr, make(map[int32]bool))
+}
+
+func findResultColumnSourceFromNodeExpr(
+	query *plan.Query,
+	nodeID int32,
+	expr *plan.Expr,
+	visited map[int32]bool,
+) *resultColumnSource {
+	if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
+		expr = raw
+	}
+	if query == nil || expr == nil || expr.GetCol() == nil || nodeID < 0 || int(nodeID) >= len(query.Nodes) || visited[nodeID] {
+		return nil
+	}
+	visited[nodeID] = true
+	node := query.Nodes[nodeID]
+	if node == nil {
+		return nil
+	}
+	ref := expr.GetCol()
+
+	if node.TableDef != nil && isResultColumnSourceNode(node.NodeType) {
+		return resultColumnSourceFromTableDef(node.TableDef, ref.ColPos)
+	}
+
+	if ref.RelPos < 0 {
+		return nil
+	}
+
+	if node.NodeType == plan.Node_JOIN {
+		return findResultColumnSourceFromJoinExpr(query, node, ref, visited)
+	}
+
+	if !isResultColumnTransparentNode(node.NodeType) || len(node.Children) == 0 {
+		return nil
+	}
+
+	if len(node.Children) == 1 {
+		return findResultColumnSourceFromOutputSlot(
+			query,
+			node.Children[0],
+			ref,
+			ref.RelPos == 0,
+			visited,
+		)
+	}
+
+	var found *resultColumnSource
+	for _, childID := range node.Children {
+		candidate := findResultColumnSourceFromOutputSlot(
+			query,
+			childID,
+			ref,
+			false,
+			cloneVisitedResultColumnNodes(visited),
+		)
+		if candidate == nil {
+			continue
+		}
+		if found != nil && *found != *candidate {
+			// The reference is ambiguous across children. Do not claim a key
+			// flag when the plan no longer identifies one source column.
+			return nil
+		}
+		found = candidate
+	}
+	return found
+}
+
+func findResultColumnSourceFromOutputSlot(
+	query *plan.Query,
+	nodeID int32,
+	ref *plan.ColRef,
+	preferLocal bool,
+	visited map[int32]bool,
+) *resultColumnSource {
+	if query == nil || ref == nil || nodeID < 0 || int(nodeID) >= len(query.Nodes) || visited[nodeID] {
+		return nil
+	}
+	node := query.Nodes[nodeID]
+	if node == nil {
+		return nil
+	}
+
+	if len(node.ProjectList) > 0 {
+		if preferLocal {
+			if ref.ColPos < 0 || int(ref.ColPos) >= len(node.ProjectList) {
+				return nil
+			}
+			return findResultColumnSourceFromNodeExpr(query, nodeID, node.ProjectList[ref.ColPos], visited)
+		}
+		projected := resultColumnProjectionAtNode(node, ref)
+		if projected == nil {
+			return nil
+		}
+		return findResultColumnSourceFromNodeExpr(query, nodeID, projected, visited)
+	}
+
+	visited[nodeID] = true
+	if node.TableDef != nil && isResultColumnSourceNode(node.NodeType) {
+		return resultColumnSourceFromTableDef(node.TableDef, ref.ColPos)
+	}
+	if ref.RelPos < 0 {
+		return nil
+	}
+	if node.NodeType == plan.Node_JOIN {
+		return findResultColumnSourceFromJoinExpr(query, node, ref, visited)
+	}
+	if !isResultColumnTransparentNode(node.NodeType) || len(node.Children) == 0 {
+		return nil
+	}
+	if len(node.Children) == 1 {
+		return findResultColumnSourceFromOutputSlot(query, node.Children[0], ref, preferLocal, visited)
+	}
+
+	var found *resultColumnSource
+	for _, childID := range node.Children {
+		candidate := findResultColumnSourceFromOutputSlot(
+			query,
+			childID,
+			ref,
+			false,
+			cloneVisitedResultColumnNodes(visited),
+		)
+		if candidate == nil {
+			continue
+		}
+		if found != nil && *found != *candidate {
+			return nil
+		}
+		found = candidate
+	}
+	return found
+}
+
+func findResultColumnSourceFromJoinExpr(
+	query *plan.Query,
+	node *plan.Node,
+	ref *plan.ColRef,
+	visited map[int32]bool,
+) *resultColumnSource {
+	if query == nil || node == nil || ref == nil || len(node.Children) == 0 {
+		return nil
+	}
+
+	if joinRefUsesLocalChildPos(query, node, ref) {
+		childIdx := int(ref.RelPos)
+		candidate := findResultColumnSourceFromOutputSlot(
+			query,
+			node.Children[childIdx],
+			ref,
+			true,
+			cloneVisitedResultColumnNodes(visited),
+		)
+		return resultColumnSourceAfterJoin(candidate, node, childIdx)
+	}
+
+	if childIdx := resultColumnJoinChildByBinding(query, node, ref); childIdx >= 0 && childIdx < len(node.Children) {
+		candidate := findResultColumnSourceFromOutputSlot(
+			query,
+			node.Children[childIdx],
+			ref,
+			false,
+			cloneVisitedResultColumnNodes(visited),
+		)
+		return resultColumnSourceAfterJoin(candidate, node, childIdx)
+	}
+
+	// Plans from earlier optimization stages may not yet have local JOIN
+	// projections or binding tags. Fall back to tracing each child by source
+	// identity, rejecting ambiguous matches.
+	var found *resultColumnSource
+	foundChild := -1
+	for childIdx, childID := range node.Children {
+		candidate := findResultColumnSourceFromOutputSlot(
+			query,
+			childID,
+			ref,
+			false,
+			cloneVisitedResultColumnNodes(visited),
+		)
+		if candidate == nil {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = candidate
+		foundChild = childIdx
+	}
+	return resultColumnSourceAfterJoin(found, node, foundChild)
+}
+
+func joinRefUsesLocalChildPos(query *plan.Query, node *plan.Node, ref *plan.ColRef) bool {
+	if query == nil || node == nil || ref == nil || ref.RelPos < 0 || int(ref.RelPos) >= len(node.Children) {
+		return false
+	}
+	childID := node.Children[ref.RelPos]
+	if childID < 0 || int(childID) >= len(query.Nodes) || query.Nodes[childID] == nil {
+		return false
+	}
+	child := query.Nodes[childID]
+	if len(child.ProjectList) > 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(child.ProjectList) &&
+		nodeProjectListIsLocallyRemapped(child) {
+		return true
+	}
+	return resultColumnJoinChildByBinding(query, node, ref) < 0 && len(child.ProjectList) > 0
+}
+
+func nodeProjectListIsLocallyRemapped(node *plan.Node) bool {
+	if node == nil || len(node.ProjectList) == 0 {
+		return false
+	}
+	maxLocalRelPos := int32(0)
+	if node.NodeType == plan.Node_JOIN {
+		maxLocalRelPos = 1
+	}
+	for _, expr := range node.ProjectList {
+		col := expr.GetCol()
+		if col == nil {
+			continue
+		}
+		if col.RelPos > maxLocalRelPos {
+			return false
+		}
+	}
+	return true
+}
+
+func resultColumnJoinChildByBinding(query *plan.Query, node *plan.Node, ref *plan.ColRef) int {
+	if query == nil || node == nil || ref == nil || len(node.Children) == 0 {
+		return -1
+	}
+	childIdx := -1
+	for i, childID := range node.Children {
+		if !resultColumnNodeHasBindingTag(query, childID, ref.RelPos, make(map[int32]bool)) {
+			continue
+		}
+		if childIdx >= 0 {
+			return -1
+		}
+		childIdx = i
+	}
+	return childIdx
+}
+
+func resultColumnNodeHasBindingTag(query *plan.Query, nodeID, tag int32, visited map[int32]bool) bool {
+	if query == nil || nodeID < 0 || int(nodeID) >= len(query.Nodes) || visited[nodeID] {
+		return false
+	}
+	visited[nodeID] = true
+	node := query.Nodes[nodeID]
+	if node == nil {
+		return false
+	}
+	for _, bindingTag := range node.BindingTags {
+		if bindingTag == tag {
+			return true
+		}
+	}
+	for _, childID := range node.Children {
+		if resultColumnNodeHasBindingTag(query, childID, tag, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+func resultColumnSourceAfterJoin(source *resultColumnSource, node *plan.Node, childIdx int) *resultColumnSource {
+	if source == nil || !nodeNullExtendsChild(node, childIdx) {
+		return source
+	}
+	result := *source
+	result.notNull = false
+	result.nullExtended = true
+	return &result
+}
+
+func cloneVisitedResultColumnNodes(visited map[int32]bool) map[int32]bool {
+	clone := make(map[int32]bool, len(visited)+1)
+	for nodeID, seen := range visited {
+		clone[nodeID] = seen
+	}
+	return clone
+}
+
+func resultColumnProjectionAtNode(node *plan.Node, ref *plan.ColRef) *plan.Expr {
+	if node == nil || ref == nil {
+		return nil
+	}
+	// ColPos identifies the source column, not the position of the expression
+	// in this node's projection.  A projection can reorder columns (for example
+	// SELECT unique_value, id), so looking up ProjectList[ref.ColPos] can attach
+	// the metadata of a different source column.  Resolve the source identity
+	// across the whole projection first.
+	for _, expr := range node.ProjectList {
+		col := expr.GetCol()
+		if col == nil {
+			continue
+		}
+		if resultColumnRefsHaveSamePosition(ref, col) {
+			return expr
+		}
+	}
+
+	// Some plan nodes omit relation/column positions while retaining names.
+	// Use names only after the identity lookup, and require the names that are
+	// available on both refs to agree so an ambiguous table-only match cannot
+	// claim key metadata.
+	for _, expr := range node.ProjectList {
+		col := expr.GetCol()
+		if col == nil {
+			continue
+		}
+		if resultColumnRefsMatchByName(ref, col) {
+			return expr
+		}
+	}
+	return nil
+}
+
+func resultColumnRefsHaveSamePosition(left, right *plan.ColRef) bool {
+	if left == nil || right == nil {
+		return false
+	}
+	return left.RelPos == right.RelPos && left.ColPos == right.ColPos
+}
+
+func resultColumnRefsMatchByName(left, right *plan.ColRef) bool {
+	if left == nil || right == nil {
+		return false
+	}
+	if left.Name != "" && right.Name != "" {
+		if !strings.EqualFold(left.Name, right.Name) {
+			return false
+		}
+		if left.TblName != "" && right.TblName != "" &&
+			!strings.EqualFold(left.TblName, right.TblName) {
+			return false
+		}
+		if left.DbName != "" && right.DbName != "" &&
+			!strings.EqualFold(left.DbName, right.DbName) {
+			return false
+		}
+		return true
+	}
+	if left.TblName == "" || right.TblName == "" ||
+		!strings.EqualFold(left.TblName, right.TblName) {
+		return false
+	}
+	if left.DbName != "" && right.DbName != "" &&
+		!strings.EqualFold(left.DbName, right.DbName) {
+		return false
+	}
+	return left.Name == "" && right.Name == ""
+}
+
+func isResultColumnSourceNode(nodeType plan.Node_NodeType) bool {
+	switch nodeType {
+	case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN, plan.Node_FUNCTION_SCAN:
+		return true
+	default:
+		return false
+	}
+}
+
+func isResultColumnTransparentNode(nodeType plan.Node_NodeType) bool {
+	switch nodeType {
+	case plan.Node_PROJECT,
+		plan.Node_FILTER,
+		plan.Node_SORT,
+		plan.Node_SAMPLE,
+		plan.Node_MATERIAL,
+		plan.Node_PARTITION,
+		plan.Node_GATHER:
+		return true
+	default:
+		return false
+	}
+}
+
+func resultColumnSourceFromTableDef(tableDef *plan.TableDef, colPos int32) *resultColumnSource {
+	if tableDef == nil || strings.HasPrefix(tableDef.Name, catalog.IndexTableNamePrefix) ||
+		colPos < 0 || int(colPos) >= len(tableDef.Cols) {
+		return nil
+	}
+	col := tableDef.Cols[colPos]
+	if col == nil || col.Hidden {
+		return nil
+	}
+	primary := col.Primary
+	if !primary && tableDef.Pkey != nil {
+		primary = resultColumnNameInList(tableDef.Pkey.Names, col.Name)
+	}
+	unique := col.Unique && !primary
+	if !primary && !unique {
+		for _, index := range tableDef.Indexes {
+			if index == nil || !index.Unique || len(index.Parts) != 1 {
+				continue
+			}
+			if resultColumnNameInList(index.Parts, col.Name) {
+				unique = true
+				break
+			}
+		}
+	}
+	notNull := primary || col.NotNull || col.Typ.NotNullable || (col.Default != nil && !col.Default.NullAbility)
+	return &resultColumnSource{
+		primary:  primary,
+		unique:   unique,
+		notNull:  notNull,
+		autoIncr: col.Typ.AutoIncr,
+	}
+}
+
+func resultColumnNameInList(names []string, name string) bool {
+	for _, candidate := range names {
+		if strings.EqualFold(candidate, name) {
+			return true
+		}
+	}
+	return false
 }
