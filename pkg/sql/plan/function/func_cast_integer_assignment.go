@@ -236,6 +236,8 @@ func integerAssignmentMagnitude[S constraints.Integer](value S) (negative bool, 
 		return signedIntegerMagnitude(int64(v))
 	case int16:
 		return signedIntegerMagnitude(int64(v))
+	case types.MoYear:
+		return signedIntegerMagnitude(int64(v))
 	case int32:
 		return signedIntegerMagnitude(int64(v))
 	case int64:

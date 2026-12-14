@@ -1266,7 +1266,12 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			vector.MustFunctionResult[types.Date](result), length, mode)
 	}
 	if (mode == castModeAssignment || mode == castModeAssignmentIgnore) &&
-		(isStorageIntegerOid(fromType.Oid) || fromType.Oid == types.T_bit) && isStorageIntegerOid(toType.Oid) {
+		fromType.Oid == types.T_year && isStorageIntegerOid(toType.Oid) {
+		return clampIntegerAssignmentTarget(proc, vector.GenerateFunctionFixedTypeParameter[types.MoYear](from), toType.Oid, result, length)
+	}
+	if (mode == castModeAssignment || mode == castModeAssignmentIgnore) &&
+		(isStorageIntegerOid(fromType.Oid) || fromType.Oid == types.T_bit) &&
+		isStorageIntegerOid(toType.Oid) {
 		return clampIntegerAssignmentSource(proc, from, toType.Oid, result, length)
 	}
 	if mode.isAssignment() && toType.Oid.IsInteger() {
@@ -11057,6 +11062,28 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 			}
 		}
 
+	case []types.MoYear:
+		switch ri.(type) {
+		case *int8:
+			for i, x := range slice {
+				if !nsp.Contains(uint64(i)) && (x < math.MinInt8 || x > math.MaxInt8) {
+					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
+				}
+			}
+		case *uint8:
+			for i, x := range slice {
+				if !nsp.Contains(uint64(i)) && (x < 0 || x > math.MaxUint8) {
+					return moerr.NewOutOfRangef(ctx, "uint8", "value '%v'", x)
+				}
+			}
+		case *uint16, *uint32, *uint64:
+			for i, x := range slice {
+				if !nsp.Contains(uint64(i)) && x < 0 {
+					return moerr.NewOutOfRangef(ctx, "uint", "value '%v'", x)
+				}
+			}
+		}
+
 	case []int32:
 		switch ri.(type) {
 		case *int8:
@@ -11723,6 +11750,18 @@ func yearToOthers(proc *process.Process,
 func yearToNumeric[T constraints.Integer | constraints.Float](ctx context.Context,
 	source vector.FunctionParameterWrapper[types.MoYear],
 	rs *vector.FunctionResult[T], length int) error {
+	// Only the physical 8-bit integer destinations need a narrowing check.
+	// Width/Scale metadata and all other conversions retain their prior behavior.
+	switch rs.GetType().Oid {
+	case types.T_int8:
+		if err := overflowForNumericToNumeric[types.MoYear, int8](ctx, source.UnSafeGetAllValue(), source.GetSourceVector().GetNulls()); err != nil {
+			return err
+		}
+	case types.T_uint8:
+		if err := overflowForNumericToNumeric[types.MoYear, uint8](ctx, source.UnSafeGetAllValue(), source.GetSourceVector().GetNulls()); err != nil {
+			return err
+		}
+	}
 	for i := 0; i < length; i++ {
 		v, isnull := source.GetValue(uint64(i))
 		if isnull {
