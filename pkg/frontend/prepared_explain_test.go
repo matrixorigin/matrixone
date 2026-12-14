@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -113,6 +114,13 @@ func TestSendPrepareResponseForExplainUsesExplainColumn(t *testing.T) {
 				return plan2.GetPhyPlanTitle(query, false)
 			},
 		},
+		{
+			name: "explain json",
+			sql:  "explain format=json select ?",
+			expectedTitle: func(_ *planPb.Query) string {
+				return "EXPLAIN"
+			},
+		},
 	}
 
 	for i, tc := range testCases {
@@ -168,4 +176,81 @@ func TestRebuildPreparedExplainAnalyzeKeepsExplainColumn(t *testing.T) {
 	require.Equal(t, int32(types.T_varchar), rebuiltColumns[0].Typ.Id)
 	require.Equal(t, plan2.GetPlanTitle(rebuiltPlan.GetQuery(), false), rebuiltColumns[0].Name)
 	require.Equal(t, rebuiltColumns[0].Name, rebuiltColumns[0].OriginName)
+}
+
+func TestRebuildPreparedExplainJSONKeepsExplainColumn(t *testing.T) {
+	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnvForSQL(t, 109, "explain format=json select 1")
+	defer prepareStmt.Close()
+
+	var rebuiltColumns []*planPb.ColDef
+	w := execCtx.resper.MysqlRrWr().(*testMysqlWriter)
+	w.makeColumnDefDataFunc = func(_ context.Context, columns []*planPb.ColDef) ([][]byte, error) {
+		rebuiltColumns = columns
+		return [][]byte{[]byte("explain-column")}, nil
+	}
+
+	ses.AddTempTable("db1", "unrelated", "temp-unrelated")
+	_, rebuiltPlan, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+	require.NoError(t, err)
+	require.Len(t, rebuiltColumns, 1)
+	require.Equal(t, int32(types.T_varchar), rebuiltColumns[0].Typ.Id)
+	require.Equal(t, "EXPLAIN", rebuiltColumns[0].Name)
+	require.Equal(t, rebuiltColumns[0].Name, rebuiltColumns[0].OriginName)
+	require.NotNil(t, rebuiltPlan.GetQuery())
+}
+
+func TestPreparedExplainJSONResultColumnIsExplainForEveryExplainKind(t *testing.T) {
+	jsonOptions := []tree.OptionElem{{Name: tree.FormatOption, Value: "'json'"}}
+	preparedQuery := &planPb.Plan{Plan: &planPb.Plan_Query{Query: &planPb.Query{}}}
+
+	analyze := tree.NewExplainAnalyze(&tree.Select{}, "json")
+	analyze.Options = jsonOptions
+	phyPlan := tree.NewExplainPhyPlan(&tree.Select{}, "json")
+	phyPlan.Options = jsonOptions
+	textPhyPlan := tree.NewExplainPhyPlan(&tree.Select{}, "text")
+
+	for _, tc := range []struct {
+		name string
+		stmt tree.Statement
+		want string
+	}{
+		{name: "explain analyze format=json", stmt: analyze, want: "EXPLAIN"},
+		{name: "explain phyplan format=json", stmt: phyPlan, want: "EXPLAIN"},
+		{name: "explain phyplan text keeps phyplan title", stmt: textPhyPlan, want: plan2.GetPhyPlanTitle(preparedQuery.GetQuery(), false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cols := getPreparedResultColumnsFor(tc.stmt, preparedQuery, false)
+			require.Len(t, cols, 1)
+			require.Equal(t, int32(types.T_varchar), cols[0].Typ.Id)
+			require.Equal(t, tc.want, cols[0].Name)
+			require.Equal(t, tc.want, cols[0].OriginName)
+		})
+	}
+}
+
+func TestGetExplainOptionRejectsInvalidPhyPlanAndCheckValues(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		option  tree.OptionElem
+		message string
+	}{
+		{
+			name:    "phyplan value is not a boolean",
+			option:  tree.OptionElem{Name: tree.PhyPlanOption, Value: "maybe"},
+			message: "invalid explain option 'phyplan', valud 'maybe'",
+		},
+		{
+			name:    "check value is not JSON",
+			option:  tree.OptionElem{Name: tree.CheckOption, Value: "[not-json"},
+			message: "invalid explain option 'check', valud '[not-json':",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			es, err := getExplainOption(ctx, []tree.OptionElem{tc.option})
+			require.Nil(t, es)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "got %v", err)
+			require.ErrorContains(t, err, tc.message)
+		})
+	}
 }
