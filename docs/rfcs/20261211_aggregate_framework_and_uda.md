@@ -265,14 +265,44 @@ What the contract deliberately leaves out:
   with special `groups` vectors (one group, or one row).
 - **No DISTINCT, ORDER BY or "save the arguments" flag in the aggregate.** These
   become state kinds and wrappers owned by the framework (section 2.4).
-- **No opaque `any` channel.** Configuration is decoded once, by the factory that
-  builds the definition (section 3.2).
+- **No opaque `any` channel.** Configuration is decoded once per executor, by the
+  definition's `Configure` (section 3.2).
 
 Specialization is kept, but moved: the fast SUM paths (int64 lanes, dense
 direct-index sums, narrow decimal state, run detection) become alternative `Step`
 and `Combine` kernels. The factory picks one per overload when it builds the
 definition. One SUM definition with several kernels replaces six executors, each
 with its own merge, flush, serializer and preflight.
+
+### 1.1 Object state, configuration and runtime
+
+Phase 3 builds the Object kind and two optional hooks:
+
+- **Object columns.** `StateColumn{Kind: StateObject, Object: &ObjectSpec{...}}`
+  is the last state column, at most one per definition. Each group holds an
+  `AggObject` (`MarshaledSize`/`MarshalTo`/`UnmarshalFromReader`/`Size`/`Free`),
+  made by `ObjectSpec.New` the first time a row or a partial state reaches the
+  group. A group without one is empty and encodes as zero bytes. `Strict` means a
+  row with a NULL argument does not reach its group. `ReserveFill` and
+  `ReserveMerge` reserve whatever Step and Combine will grow the objects by.
+  Under an allocation account, the executor makes the missing objects in the
+  preflight but keeps them pending: a group takes its object only when Step or
+  Combine reaches it, so a preflight changes no value and Group may spill after it
+  and retry the unit.
+- **`Configure func([]byte) error`** takes the encoded `AggregateConfig` before
+  any row. The executor merges only states whose configurations hash equal, and
+  whose argument and result types are equal (Object-only states have no typed
+  columns to compare).
+- **`Runtime AggRuntime`** is what an executor holds outside its groups: a charged
+  configuration, a device engine, rows Step buffers before they reach their groups.
+  The executor gives it the allocation account, adds its `Size`, frees it, and
+  calls `Sync` before it reads its groups: to flush or save them, and as a merge
+  source. VECTOR_MATMUL keeps its GPU engine and tile there.
+- **`Props.NoDistinct`** rejects DISTINCT for an aggregate that never took it.
+
+HLL (APPROX_COUNT, APPROX_COUNT_DISTINCT, HLL_ADD_AGG, HLL_MERGE_AGG),
+BITMAP_CONSTRUCT_AGG, BITMAP_OR_AGG, APPROX_PERCENTILE and VECTOR_MATMUL are
+definitions over Object columns.
 
 ## 2. One executor
 
