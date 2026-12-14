@@ -54,6 +54,7 @@ func TestCheckAggOptimizeBoolMax(t *testing.T) {
 		{"literal count before max", types.T_bool, []string{"literal count", "max"}, false, false},
 		{"bool min", types.T_bool, []string{"min"}, false, true},
 		{"integer max", types.T_int64, []string{"max"}, false, true},
+		{"literal count before decimal max", types.T_decimal64, []string{"literal count", "max"}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node := &plan.Node{TableDef: &plan.TableDef{Cols: []*plan.ColDef{
