@@ -19,6 +19,8 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail/service"
 	"github.com/stretchr/testify/require"
@@ -201,4 +203,59 @@ func TestResumeCancellation(t *testing.T) {
 			})
 		})
 	}
+}
+
+type systemSubscribeStream struct {
+	*closeRaceStream
+	sendErr chan error
+}
+
+func (s *systemSubscribeStream) Send(ctx context.Context, _ morpc.Message) error {
+	select {
+	case err := <-s.sendErr:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &PushClient{subscriber: newLogTailSubscriber()}
+		t.Cleanup(func() { require.NoError(t, c.subscriber.closeClient()) })
+		c.subscribed.m = make(map[uint64]*subEntry)
+		start := func(owner context.Context) (chan error, <-chan error) {
+			stream := &systemSubscribeStream{newCloseRaceStream(), make(chan error)}
+			err := c.subscriber.init(owner, "", "", func(context.Context, string, string, morpc.RPCClient) (morpc.RPCClient, morpc.Stream, error) {
+				return nil, stream, nil
+			})
+			require.NoError(t, err)
+			result := make(chan error, 1)
+			go func() { result <- c.forcedSubscribeTable(t.Context(), 1, 1) }()
+			synctest.Wait()
+			require.Empty(t, result, "enqueue alone cannot complete the subscription")
+			return stream.sendErr, result
+		}
+
+		// Fail the asynchronous Send only after Subscribe has returned.
+		send, result := start(t.Context())
+		send <- moerr.NewStreamClosedNoCtx()
+		synctest.Wait()
+		require.Len(t, result, 1, "broken stream must wake the waiter without a timer tick")
+		require.True(t, moerr.IsMoErrCode(<-result, moerr.ErrStreamClosed))
+
+		owner, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		send, result = start(owner)
+		send <- nil
+		cancel()
+		synctest.Wait()
+		require.Len(t, result, 1, "closing a live stream must also wake the waiter")
+		require.True(t, moerr.IsMoErrCode(<-result, moerr.ErrStreamClosed))
+
+		send, result = start(t.Context())
+		send <- nil
+		c.SetSubscribeState(1, 1, Subscribed)
+		require.NoError(t, <-result, "a replacement stream can finish the same subscription")
+	})
 }
