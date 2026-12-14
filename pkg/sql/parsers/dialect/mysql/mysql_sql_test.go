@@ -5656,3 +5656,43 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 	defer stmt.Free()
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
 }
+
+func TestSetNamesCollateDefault(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want tree.Expr
+	}{
+		{"set names utf8mb4", nil},
+		{"set names utf8mb4 collate default", &tree.DefaultVal{}},
+		{"set names utf8mb4 collate utf8mb4_bin", &tree.NumVal{}},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			assign := stmt.(*tree.SetVar).Assignments[0]
+			require.True(t, assign.SetNames)
+			require.IsType(t, tc.want, assign.Reserved)
+		})
+	}
+}
+
+func TestDoExpressions(t *testing.T) {
+	sql := "do @counter := 1 + 1, @next := @counter + 1, abs(-2)"
+	stmt, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	do, ok := stmt.(*tree.Do)
+	require.True(t, ok)
+	require.Len(t, do.Exprs, 3)
+	require.Equal(t, "counter", do.Exprs[0].Target.Name)
+	require.Equal(t, "next", do.Exprs[1].Target.Name)
+	require.Nil(t, do.Exprs[2].Target)
+	require.Equal(t, sql, tree.String(do, dialect.MYSQL))
+
+	for _, invalid := range []string{"do", "do 1,", "do @@autocommit := 1"} {
+		_, err := ParseOne(t.Context(), invalid, 1)
+		require.Error(t, err, invalid)
+	}
+}

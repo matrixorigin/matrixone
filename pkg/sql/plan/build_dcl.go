@@ -54,6 +54,14 @@ func getPreparePlan(ctx CompilerContext, stmt tree.Statement) (*Plan, *Query, er
 		}, nil, nil
 	case *tree.SetVar:
 		return buildSetVariablesWithQuery(stmt, ctx, true)
+	case *tree.Do:
+		// DO and SET retain their scalar expressions for frontend execution.
+		// Bind DO's expressions here to derive parameter and schema metadata.
+		assignments := make([]*tree.VarAssignmentExpr, len(stmt.Exprs))
+		for i, item := range stmt.Exprs {
+			assignments[i] = &tree.VarAssignmentExpr{Value: item.Expr}
+		}
+		return buildSetVariablesWithQuery(tree.NewSetVar(assignments), ctx, true)
 	default:
 		p, err := BuildPlan(ctx, stmt, true)
 		return p, nil, err

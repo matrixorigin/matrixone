@@ -13,6 +13,8 @@ select id, v from t_shadow order by id;
 id    v
 1    base
 drop temporary table if exists t_shadow;
+drop temporary table t_shadow;
+Unknown table 'drop_temporary_table_db.t_shadow'
 select id, v from t_shadow order by id;
 id    v
 1    base

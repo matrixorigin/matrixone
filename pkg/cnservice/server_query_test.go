@@ -1347,15 +1347,46 @@ func Test_service_handleMigrateConnTo(t *testing.T) {
 			want:    nil,
 		},
 		{
+			name: "old proxy without snapshot",
+			args: args{
+				ctx: ctx,
+				req: &query.Request{
+					CmdMethod: query.CmdMethod_MigrateConnTo,
+					MigrateConnToRequest: &query.MigrateConnToRequest{
+						ConnID: 1, RoleState: &query.MigrateConnRoleState{},
+					},
+				},
+				resp: &query.Response{},
+			},
+			wantErr: moerr.GetOkExpectedNotSafeToStartTransfer(),
+			want:    &query.Response{},
+		},
+		{
+			name: "snapshot command without payload",
+			args: args{
+				ctx: ctx,
+				req: &query.Request{
+					CmdMethod:            query.CmdMethod_MigrateConnToSnapshot,
+					MigrateConnToRequest: &query.MigrateConnToRequest{ConnID: 1},
+				},
+				resp: &query.Response{},
+			},
+			wantErr: moerr.GetOkExpectedNotSafeToStartTransfer(),
+			want:    &query.Response{},
+		},
+		{
 			name: "notExist_conn_1",
 			fields: fields{
 				mo: mockServer,
 			},
 			args: args{
 				ctx: ctx,
-				req: &query.Request{MigrateConnToRequest: &query.MigrateConnToRequest{
-					ConnID: 1,
-				}},
+				req: &query.Request{
+					CmdMethod: query.CmdMethod_MigrateConnToSnapshot,
+					MigrateConnToRequest: &query.MigrateConnToRequest{
+						ConnID: 1, UserDefinedVars: []byte{1},
+					},
+				},
 				resp: &query.Response{},
 			},
 			wantErr: moerr.NewInternalErrorf(ctx, "cannot get routine to migrate connection %d", 1),

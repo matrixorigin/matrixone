@@ -99,3 +99,19 @@ func TestIsRealError(t *testing.T) {
 	require.False(t, (&Error{code: ErrStart - 1}).IsRealError())
 	require.True(t, (&Error{code: ErrStart}).IsRealError())
 }
+
+func TestNoSuchTableAndDropErrorEncoding(t *testing.T) {
+	for _, err := range []*Error{
+		NewNoSuchTablef(t.Context(), "table %q does not exist", "missing"),
+		NewErrDropNonExistsTable(t.Context(), "db", "missing"),
+	} {
+		data, marshalErr := err.MarshalBinary()
+		require.NoError(t, marshalErr)
+		var decoded Error
+		require.NoError(t, decoded.UnmarshalBinary(data))
+		require.Equal(t, err.ErrorCode(), decoded.ErrorCode())
+		require.Equal(t, err.MySQLCode(), decoded.MySQLCode())
+		require.Equal(t, "42S02", decoded.SqlState())
+		require.Equal(t, err.Error(), decoded.Error())
+	}
+}

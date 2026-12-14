@@ -31,7 +31,7 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	addOrphanFileColumn("file_path", "varchar(4096) not null default ''", "table_location_hash"),
 	upgradeInformationSchemaView("TABLES", sysview.InformationSchemaTablesDDL),
 	upgradeInformationSchemaView("COLUMNS", sysview.InformationSchemaColumnsDDL),
-	upgradeInformationSchemaView("STATISTICS", sysview.InformationSchemaStatisticsDDL),
+	upgradeInformationSchemaView("STATISTICS", versions.HistoricalStatisticsDDL),
 	upgradeInformationSchemaViewFromLegacyTable("TABLE_CONSTRAINTS", sysview.InformationSchemaTableConstraintsDDL),
 }
 

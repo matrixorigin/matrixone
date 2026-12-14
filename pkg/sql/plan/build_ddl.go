@@ -226,14 +226,13 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 
 	// Check alter and change the viewsql.
 	rootSQL := ctx.GetRootSql()
-	viewSql := rootSQL
-	// remove sql hint
-	viewSql = cleanHint(viewSql)
-	if len(viewSql) != 0 {
-		if viewSql[0] == 'A' {
+	sqlMode := rootSQLModeFromContext(ctx)
+	viewSql := cleanHint(rootSQL, *sqlMode)
+	if body := strings.TrimLeft(viewSql, " \t\r\n"); len(body) != 0 {
+		if body[0] == 'A' {
 			viewSql = strings.Replace(viewSql, "ALTER", "CREATE", 1)
 		}
-		if viewSql[0] == 'a' {
+		if body[0] == 'a' {
 			viewSql = strings.Replace(viewSql, "alter", "create", 1)
 		}
 	}
@@ -241,7 +240,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	viewData, err := json.Marshal(ViewData{
 		Stmt:            viewSql,
 		DefaultDatabase: ctx.DefaultDatabase(),
-		SQLMode:         rootSQLModeFromContext(ctx),
+		SQLMode:         sqlMode,
 		SecurityType:    getViewSecurityTypeFromContext(ctx),
 	})
 	if err != nil {
@@ -1033,6 +1032,7 @@ func buildCreateTable(
 			// exists" when T exists instead of being a no-op (issue #25119).
 			stmtLike.IfNotExists = stmt.IfNotExists
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
+			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1639,9 +1639,16 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			} else {
 				// Inherited types come from a stored definition or an ALTER target
 				// that the outer planner has already validated.
-				_, inherited := stmt.InheritedEnumSetTypes[sqlcompat.ToLower(colName)]
+				key := sqlcompat.ToLower(colName)
 				var invalidLiteralDefault bool
-				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inherited, &invalidLiteralDefault)
+				if bound := stmt.InheritedDefaults[key]; bound != nil {
+					// Rebinding the displayed SQL can change a released folded
+					// value into a session-dependent expression.
+					defaultValue = DeepCopyDefault(bound)
+				} else {
+					_, inherited := stmt.InheritedEnumSetTypes[key]
+					defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inherited, &invalidLiteralDefault)
+				}
 				if err != nil && invalidLiteralDefault {
 					deferDefault := stmt.IfNotExists || isPrepareStmt || createTable.InvalidDefaultColumn != ""
 					if !deferDefault {
@@ -2730,6 +2737,10 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 		if err != nil {
 			return err
 		}
+		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
+		if err != nil {
+			return err
+		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef)
 	}
@@ -3131,6 +3142,12 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	if err != nil {
 		return nil, nil, err
 	}
+	if !spatialIndex {
+		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	return []*plan.IndexDef{indexDef}, []*TableDef{tableDef}, nil
 }
 
@@ -3519,6 +3536,9 @@ func buildDropTableSingle(ifExists bool, temporary bool, name *tree.TableName, c
 	// non-temporary result means that the requested temporary table is absent.
 	if tableDef == nil || (temporary && !tableDef.IsTemporary) {
 		if !dropTable.IfExists {
+			if temporary {
+				return nil, moerr.NewErrDropNonExistsTable(ctx.GetContext(), dropTable.Database, dropTable.Table)
+			}
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dropTable.Database, dropTable.Table)
 		}
 		return dropTable, nil
