@@ -195,6 +195,18 @@ func TestRegexpExtremumWitnessPreservesBlobWidth(t *testing.T) {
 				require.False(t, regexpBinaryCastOperand(value))
 				require.Equal(t, blob, regexpDeclaredStringType(value))
 			}
+
+			if width > 0 {
+				// A projection keeps both row domains alongside the declaration
+				// that REGEXP will use to derive the result of a later slice.
+				expr.GetF().Args = append(expr.GetF().Args, makePlan2StringConstExprWithType("a"))
+				domains := possibleStringDomainText | possibleStringDomainBinary
+				require.Equal(t, domains, possibleStringDomainsForExpr(expr))
+				projected := DeepCopyExpr(stringDomainSourceWitness(expr, domains))
+				require.Equal(t, domains, possibleStringDomainsForExpr(projected))
+				require.Equal(t, blob, regexpDeclaredStringType(projected))
+				require.True(t, regexpOwnsBinaryCast(projected))
+			}
 		})
 	}
 }

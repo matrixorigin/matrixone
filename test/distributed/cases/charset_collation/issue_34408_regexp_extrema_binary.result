@@ -177,4 +177,20 @@ EXECUTE regexp_extrema_34408_slice_stmt USING @regexp_extrema_34408_binary_patte
 v
 1
 DEALLOCATE PREPARE regexp_extrema_34408_slice_stmt;
+CREATE TABLE regexp_extrema_projected_blob (id INT, b MEDIUMBLOB);
+INSERT INTO regexp_extrema_projected_blob VALUES (1,_binary'aa'),(2,NULL);
+SELECT id, REGEXP_LIKE(CAST(SUBSTRING(GREATEST(b,CAST(b AS BINARY(1)),'a'),2) AS BINARY),'a') AS v FROM regexp_extrema_projected_blob ORDER BY id;
+id    v
+1    1
+2    null
+SELECT id, REGEXP_LIKE(CAST(SUBSTRING(x,2) AS BINARY),'a') AS v FROM (SELECT id, GREATEST(b,CAST(b AS BINARY(1)),'a') AS x FROM regexp_extrema_projected_blob) AS d ORDER BY id;
+id    v
+1    1
+2    null
+WITH d AS (SELECT id, LEAST(CAST('z' AS CHAR(1)),CAST(b AS BINARY(2)),b) AS x FROM regexp_extrema_projected_blob) SELECT id, REGEXP_LIKE(CAST(SUBSTRING(x,2) AS BINARY),'a') AS v FROM d ORDER BY id;
+id    v
+1    1
+2    null
+SELECT REGEXP_LIKE(CAST(SUBSTRING(x,16711681) AS BINARY),'a') AS v FROM (SELECT GREATEST(b,CAST(b AS BINARY(1)),'a') AS x FROM regexp_extrema_projected_blob) AS d;
+Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' in call to regexp_like.
 DROP DATABASE regexp_extrema_34408;

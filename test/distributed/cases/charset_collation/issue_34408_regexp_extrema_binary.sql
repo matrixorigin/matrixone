@@ -98,4 +98,12 @@ EXECUTE regexp_extrema_34408_slice_stmt USING @regexp_extrema_34408_pattern;
 SET @regexp_extrema_34408_binary_pattern = _binary'a';
 EXECUTE regexp_extrema_34408_slice_stmt USING @regexp_extrema_34408_binary_pattern;
 DEALLOCATE PREPARE regexp_extrema_34408_slice_stmt;
+
+-- Mixed-domain projections retain their BLOB bound for subsequent slices.
+CREATE TABLE regexp_extrema_projected_blob (id INT, b MEDIUMBLOB);
+INSERT INTO regexp_extrema_projected_blob VALUES (1,_binary'aa'),(2,NULL);
+SELECT id, REGEXP_LIKE(CAST(SUBSTRING(GREATEST(b,CAST(b AS BINARY(1)),'a'),2) AS BINARY),'a') AS v FROM regexp_extrema_projected_blob ORDER BY id;
+SELECT id, REGEXP_LIKE(CAST(SUBSTRING(x,2) AS BINARY),'a') AS v FROM (SELECT id, GREATEST(b,CAST(b AS BINARY(1)),'a') AS x FROM regexp_extrema_projected_blob) AS d ORDER BY id;
+WITH d AS (SELECT id, LEAST(CAST('z' AS CHAR(1)),CAST(b AS BINARY(2)),b) AS x FROM regexp_extrema_projected_blob) SELECT id, REGEXP_LIKE(CAST(SUBSTRING(x,2) AS BINARY),'a') AS v FROM d ORDER BY id;
+SELECT REGEXP_LIKE(CAST(SUBSTRING(x,16711681) AS BINARY),'a') AS v FROM (SELECT GREATEST(b,CAST(b AS BINARY(1)),'a') AS x FROM regexp_extrema_projected_blob) AS d;
 DROP DATABASE regexp_extrema_34408;
