@@ -972,6 +972,31 @@ func buildPlannerSQLJSONNodes(t *testing.T, sql string) []sqlJSONNode {
 	return decoded.MatrixOne.Nodes
 }
 
+func TestBuildSQLJSONPlanResolvesPlannerUnionAssignments(t *testing.T) {
+	for _, tc := range []struct {
+		name, setOp, suffix, lineage string
+	}{
+		{"unordered", "union all", "", "UNION_ALL"},
+		{"ordered_limited", "union all", " order by n_name, n_nationkey limit 2", "UNION_ALL"},
+		{"ordered_distinct", "union", " order by n_name, n_nationkey", "UNION"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := buildPlannerSQLJSONNodes(t, "insert into nation "+
+				"select n_nationkey + 10 as n_nationkey, n_name, r_regionkey, n_comment from nation2 "+
+				tc.setOp+" select n_nationkey + 20, n_name, r_regionkey, n_comment from nation2"+tc.suffix)
+			for _, node := range nodes {
+				for _, assignment := range node.Assignments {
+					if strings.HasSuffix(assignment.Target, ".n_nationkey") {
+						require.Regexp(t, tc.lineage+`\[branch 1: [^;]*\+ 10\b[^;]*; branch 2: [^\]]*\+ 20\b`, assignment.Value)
+						return
+					}
+				}
+			}
+			t.Fatal("missing n_nationkey assignment")
+		})
+	}
+}
+
 func TestBuildSQLJSONPlanResolvesPlannerUpdateAssignments(t *testing.T) {
 	for _, tc := range []struct{ name, value, want string }{
 		{"constant", "2", "2"},
