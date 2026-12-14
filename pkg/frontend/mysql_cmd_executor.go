@@ -1664,7 +1664,7 @@ func doExplainStmt(reqCtx context.Context, ses *Session, stmt *tree.ExplainStmt,
 		paramVals := ses.GetTxnCompileCtx().tcw.ParamVals()
 		if len(paramVals) > 0 {
 			//replace the param var in the plan by the param value
-			exPlan, err = plan2.FillValuesOfParamsInPlan(reqCtx, exPlan, paramVals)
+			exPlan, err = plan2.FillValuesOfParamsInPlan(withSessionNoUnsignedSubtraction(reqCtx, ses), exPlan, paramVals)
 			if err != nil {
 				return err
 			}
@@ -1830,7 +1830,7 @@ func handleExplainStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.ExplainStmt) 
 		if err != nil {
 			return err
 		}
-		exPlan, err := preparedExplainPlan(execCtx.reqCtx, txnCW)
+		exPlan, err := preparedExplainPlan(withSessionNoUnsignedSubtraction(execCtx.reqCtx, ses), txnCW)
 		if err != nil {
 			return err
 		}
@@ -2193,24 +2193,25 @@ func createPrepareStmtInSession(
 	}
 
 	prepareStmt := &PrepareStmt{
-		Name:                 preparePlan.GetDcl().GetPrepare().GetName(),
-		Sql:                  originSQL,
-		compile:              comp,
-		PreparePlan:          preparePlan,
-		PrepareStmt:          saveStmt,
-		rebindPublishedView:  protected != nil,
-		recheckPublishedView: manifestChanged,
-		NativeMode:           mysql.HasMatrixOneNativeSQLMode(sqlMode),
-		remapDb:              maps.Clone(execCtx.remapDb),
-		defaultDatabase:      executionSes.GetTxnCompileCtx().GetDatabase(),
-		tempTableVersion:     owner.GetTempTableVersion(),
-		ddlVersion:           owner.getDDLVersion(),
-		cloneSQL:             cloneSQL,
-		protocolVersion:      protocolVersion,
-		getFromSendLongData:  make(map[int]struct{}),
-		schedulingSQLMode:    sqlMode,
-		roleRules:            roleRules,
-		optionalRewrites:     optionalRewrites,
+		Name:                  preparePlan.GetDcl().GetPrepare().GetName(),
+		Sql:                   originSQL,
+		compile:               comp,
+		PreparePlan:           preparePlan,
+		PrepareStmt:           saveStmt,
+		rebindPublishedView:   protected != nil,
+		recheckPublishedView:  manifestChanged,
+		NativeMode:            mysql.HasMatrixOneNativeSQLMode(sqlMode),
+		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
+		remapDb:               maps.Clone(execCtx.remapDb),
+		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
+		tempTableVersion:      owner.GetTempTableVersion(),
+		ddlVersion:            owner.getDDLVersion(),
+		cloneSQL:              cloneSQL,
+		protocolVersion:       protocolVersion,
+		getFromSendLongData:   make(map[int]struct{}),
+		schedulingSQLMode:     sqlMode,
+		roleRules:             roleRules,
+		optionalRewrites:      optionalRewrites,
 	}
 	if parsed, ok := stmt.(*tree.PrepareStmt); ok {
 		prepareStmt.parameters = parsed.Parameters
