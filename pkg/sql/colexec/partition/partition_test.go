@@ -129,3 +129,67 @@ func resetChildren(arg *Partition, m *mpool.MPool) {
 	arg.Children = nil
 	arg.AppendChild(op)
 }
+
+func TestLiteralPartitionKeys(t *testing.T) {
+	literal := &plan.OrderBySpec{Expr: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}}
+	column := &plan.OrderBySpec{Expr: newExpression(0, types.T_int32)}
+	for _, tc := range []struct {
+		name  string
+		keys  []*plan.OrderBySpec
+		sizes []int
+	}{
+		{"all peers", []*plan.OrderBySpec{literal}, []int{9}},
+		{"leading literal", []*plan.OrderBySpec{literal, column}, []int{3, 3, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+			arg := &Partition{OrderBySpecs: tc.keys}
+			defer func() {
+				arg.Free(proc, false, nil)
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			}()
+			for range 2 {
+				resetChildren(arg, proc.Mp())
+				require.NoError(t, arg.Prepare(proc))
+				var sizes []int
+				for {
+					res, err := vm.Exec(arg, proc)
+					require.NoError(t, err)
+					if res.Batch != nil {
+						sizes = append(sizes, res.Batch.RowCount())
+					}
+					if res.Status == vm.ExecStop {
+						break
+					}
+				}
+				arg.Reset(proc, false, nil)
+				require.Equal(t, tc.sizes, sizes)
+			}
+		})
+	}
+}
+
+func TestPrepareRetryAfterInvalidPartitionKey(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	arg := &Partition{OrderBySpecs: []*plan.OrderBySpec{
+		{Expr: newExpression(0, types.T_int32)},
+		{Expr: newExpression(1, types.T_any)},
+	}}
+	defer func() {
+		arg.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	}()
+	for range 2 {
+		err := arg.Prepare(proc)
+		require.Error(t, err)
+		require.Nil(t, arg.ctr.executors)
+		require.Nil(t, arg.ctr.compares)
+		arg.Reset(proc, true, err)
+	}
+	arg.OrderBySpecs[1].Expr = newExpression(1, types.T_int32)
+	require.NoError(t, arg.Prepare(proc))
+	require.Len(t, arg.ctr.executors, 2)
+	require.Len(t, arg.ctr.compares, 2)
+}

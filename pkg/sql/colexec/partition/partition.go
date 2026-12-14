@@ -17,13 +17,13 @@ package partition
 import (
 	"bytes"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -65,7 +65,7 @@ func (partition *Partition) Prepare(proc *process.Process) (err error) {
 		partition.OpAnalyzer.Reset()
 	}
 
-	if len(partition.ctr.executors) > 0 {
+	if partition.ctr.executors != nil {
 		return nil
 	}
 
@@ -73,14 +73,36 @@ func (partition *Partition) Prepare(proc *process.Process) (err error) {
 	ctr.batchList = make([]*batch.Batch, 0, 16)
 	ctr.orderCols = make([][]*vector.Vector, 0, 16)
 
-	partition.ctr.executors = make([]colexec.ExpressionExecutor, len(partition.OrderBySpecs))
-	for i := range partition.ctr.executors {
-		partition.ctr.executors[i], err = colexec.NewExpressionExecutor(proc, partition.OrderBySpecs[i].Expr)
+	// A literal cannot distinguish rows across batches. Runtime constant
+	// vectors can differ between batches and still need a comparator.
+	// Reset retains prepared keys. A failed Prepare must leave none to reuse.
+	defer func() {
+		if err != nil {
+			ctr.freeExes()
+			ctr.compares = nil
+		}
+	}()
+	ctr.executors = make([]colexec.ExpressionExecutor, 0, len(partition.OrderBySpecs))
+	ctr.compares = make([]compare.Compare, 0, len(partition.OrderBySpecs))
+	for _, spec := range partition.OrderBySpecs {
+		if spec.Expr.GetLit() != nil {
+			continue
+		}
+		desc := spec.Flag&plan.OrderBySpec_DESC != 0
+		nullsLast := spec.Flag&plan.OrderBySpec_NULLS_FIRST == 0 &&
+			(desc || spec.Flag&plan.OrderBySpec_NULLS_LAST != 0)
+		t := spec.Expr.Typ
+		cmp := compare.New(types.New(types.T(t.Id), t.Width, t.Scale), desc, nullsLast)
+		if cmp == nil {
+			return moerr.NewNotSupportedf(proc.Ctx, "partition key type %s", types.T(t.Id))
+		}
+		exec, err := colexec.NewExpressionExecutor(proc, spec.Expr)
 		if err != nil {
 			return err
 		}
+		ctr.executors = append(ctr.executors, exec)
+		ctr.compares = append(ctr.compares, cmp)
 	}
-	ctr.generateCompares(partition.OrderBySpecs)
 	return nil
 }
 
@@ -164,26 +186,6 @@ func (ctr *container) evaluateOrderColumn(proc *process.Process, index int) erro
 		}
 	}
 	return nil
-}
-
-func (ctr *container) generateCompares(fs []*plan.OrderBySpec) {
-	var desc, nullsLast bool
-
-	ctr.compares = make([]compare.Compare, len(fs))
-	for i := range ctr.compares {
-		desc = fs[i].Flag&plan2.OrderBySpec_DESC != 0
-		if fs[i].Flag&plan2.OrderBySpec_NULLS_FIRST != 0 {
-			nullsLast = false
-		} else if fs[i].Flag&plan2.OrderBySpec_NULLS_LAST != 0 {
-			nullsLast = true
-		} else {
-			nullsLast = desc
-		}
-
-		exprTyp := fs[i].Expr.Typ
-		typ := types.New(types.T(exprTyp.Id), exprTyp.Width, exprTyp.Scale)
-		ctr.compares[i] = compare.New(typ, desc, nullsLast)
-	}
 }
 
 func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) (sendOver bool, err error) {

@@ -1021,3 +1021,94 @@ func TestDefaultValueWindowFrames(t *testing.T) {
 		})
 	}
 }
+
+func allWindowSpecs(queryPlan *planpb.Plan) []*planpb.WindowSpec {
+	var result []*planpb.WindowSpec
+	for _, node := range queryPlan.GetQuery().Nodes {
+		for _, window := range node.WinSpecList {
+			if spec := window.GetW(); spec != nil {
+				result = append(result, spec)
+			}
+		}
+	}
+	return result
+}
+
+func TestWindowScalarInputsAreLowered(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		noJoin    bool
+	}{
+		{"null key", "select row_number() over(partition by n_regionkey order by (select null)) from nation", true},
+		{"nested key", "select row_number() over(order by coalesce((select 1),0)) from nation", true},
+		{"partition key", "select row_number() over(partition by (select n_regionkey) order by n_nationkey) from nation", true},
+		{"function argument", "select sum((select n_nationkey)) over(partition by n_regionkey) from nation", true},
+		{"table key", "select row_number() over(order by (select max(n_nationkey) from nation)) from nation", false},
+		{"grouped input", "select n_regionkey,sum(n_nationkey),sum(sum(n_nationkey)) over(order by (select max(n_nationkey) from nation)) from nation group by n_regionkey", false},
+		{"stacked windows", "select row_number() over(order by (select 1)),sum((select n_nationkey)) over(partition by n_regionkey) from nation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(false)
+			stmts, err := parsers.Parse(opt.CurrentContext().GetContext(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			p, err := BuildPlan(opt.CurrentContext(), stmts[0], false)
+			require.NoError(t, err)
+			windows := allWindowSpecs(p)
+			require.NotEmpty(t, windows)
+			for _, w := range windows {
+				require.False(t, hasSubquery(w.WindowFunc), "window argument")
+				for _, key := range w.PartitionBy {
+					require.False(t, hasSubquery(key), "window partition key")
+				}
+				for _, key := range w.OrderBy {
+					require.False(t, hasSubquery(key.Expr), "window order key")
+				}
+			}
+			if tc.noJoin {
+				for _, node := range p.GetQuery().Nodes {
+					require.NotEqual(t, planpb.Node_JOIN, node.NodeType,
+						"no-FROM scalars must reuse their expressions without runtime joins")
+				}
+			}
+		})
+	}
+}
+
+func TestScalarInputsRejectMultipleColumns(t *testing.T) {
+	for _, sql := range []string{
+		"select (select 1,2)",
+		"select (select n_nationkey,n_regionkey from nation limit 1)",
+		"select row_number() over(order by (select 1,2)) from nation",
+		"select row_number() over(partition by (select 1,2)) from nation",
+		"select row_number() over(order by (select n_nationkey,n_regionkey from nation limit 1)) from nation",
+	} {
+		ctx := NewMockCompilerContext(true)
+		stmts, err := parsers.Parse(ctx.GetContext(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		_, err = BuildPlan(ctx, stmts[0], false)
+		require.ErrorContains(t, err, "subquery should return 1 column")
+	}
+	// EXISTS does not consume a scalar value.
+	ctx := NewMockCompilerContext(true)
+	stmts, err := parsers.Parse(ctx.GetContext(), dialect.MYSQL, "select exists(select n_nationkey,n_regionkey from nation)", 1)
+	require.NoError(t, err)
+	_, err = BuildPlan(ctx, stmts[0], false)
+	require.NoError(t, err)
+}
+
+func TestWindowConditionalParameterCasts(t *testing.T) {
+	_, err := runOneStmt(NewMockOptimizer(false), t, `prepare win_filter from
+		'select sum(case when n_nationkey<0 then
+			(select r_regionkey from region where r_regionkey=? limit 1)
+			else 0 end) over() from nation'`)
+	require.ErrorContains(t, err, "conditional window scalar with an unsafe input")
+
+	// The condition is evaluated by CASE, and the projection can be lifted
+	// out of the input. Both parameters must survive the rewrite.
+	p, err := runOneStmt(NewMockOptimizer(false), t, `prepare win_branch from
+		'select sum(case when n_nationkey=? then
+			(select r_regionkey+cast(? as signed) from region limit 1)
+			else 0 end) over() from nation'`)
+	require.NoError(t, err)
+	require.Len(t, p.GetDcl().GetPrepare().ParamTypes, 2)
+}
