@@ -82,6 +82,7 @@ type watermarkUpdaterStub struct {
 	mu               sync.Mutex
 	watermarks       map[string]types.TS
 	errMsgs          []string
+	lastErrorContext ErrorContext
 	updateErrFn      func(call int) error
 	removeErr        error
 	skipRemove       bool
@@ -118,6 +119,9 @@ func (m *watermarkUpdaterStub) RemoveCachedWM(ctx context.Context, key *Watermar
 func (m *watermarkUpdaterStub) UpdateWatermarkErrMsg(ctx context.Context, key *WatermarkKey, errMsg string, errorCtx *ErrorContext) error {
 	m.mu.Lock()
 	m.errMsgs = append(m.errMsgs, errMsg)
+	if errorCtx != nil {
+		m.lastErrorContext = *errorCtx
+	}
 	m.mu.Unlock()
 	return nil
 }

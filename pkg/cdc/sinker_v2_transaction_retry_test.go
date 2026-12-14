@@ -23,6 +23,7 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -490,11 +491,112 @@ func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesH
 				require.Len(t, queries, tc.begins)
 				require.Equal(t, from, current)
 				require.Zero(t, updater.updateCalls.Load())
+				requireTableDetectorRejectsStreamError(t, updater)
 			}
 			for _, query := range queries[:tc.begins] {
 				require.Equal(t, "START TRANSACTION", query)
 			}
 			require.Zero(t, h.MP().CurrNB(), "attempts must release their change batches")
+		})
+	}
+}
+
+func requireTableDetectorRejectsStreamError(t *testing.T, updater *watermarkUpdaterStub) {
+	t.Helper()
+	require.Len(t, updater.errMsgs, 1)
+	meta := BuildErrorMetadata(nil, &ErrorRecord{
+		Error:       errors.New(updater.errMsgs[0]),
+		IsRetryable: updater.lastErrorContext.IsRetryable,
+	})
+	// The task detector evaluates the persisted watermark error in this form.
+	require.False(t, ShouldRetry(ParseErrorMetadata(FormatErrorMetadata(meta))))
+}
+
+func TestTableChangeStreamSplitSnapshotBusyStopsWithUnadvancedWatermark(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		firstBatch bool
+	}{
+		{name: "first batch rejected", firstBatch: true},
+		{name: "later batch rejected after standalone commit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updater := newWatermarkUpdaterStub()
+			updater.setSkipRemove(true)
+			h := newTableStreamHarness(t, withHarnessWatermarkUpdater(updater, func() {}), withHarnessFrequency(time.Hour))
+			ctx, cancel := context.WithTimeout(h.Context(), 5*time.Second)
+			t.Cleanup(cancel)
+			h.ctx = ctx
+			h.stream.maxRetryCount = 1
+			h.stream.retryBackoffBase = time.Millisecond
+			h.stream.dataProcessor.initSnapshotSplitTxn = true
+			key := h.stream.watermarkKey
+			updater.watermarks[updater.keyString(key)] = types.TS{}
+
+			// The first snapshot can commit row 1 before row 2 is rejected.
+			// A later snapshot would no longer contain the deleted row 1.
+			var committed atomic.Bool
+			var rejects atomic.Int32
+			server := startFakeMySQLServer(t, func(query string) uint16 {
+				if strings.HasSuffix(query, "VALUES (1);") && !tc.firstBatch {
+					committed.Store(true)
+					return 0
+				}
+				if strings.Contains(query, "REPLACE INTO `dst`.`t`") {
+					rejects.Add(1)
+					return moerr.ErrAllCNServersBusy
+				}
+				return 0
+			})
+			host, port := server.addr(t)
+			cfg, err := makeMysqlConfig("user", "password", host, port, "5s")
+			require.NoError(t, err)
+			cfg.MaxAllowedPacket = 64 << 20
+			db, err := tryConn(ctx, cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+			def := &plan.TableDef{
+				Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}}},
+				Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
+			}
+			builder, err := NewCDCStatementBuilder("dst", "t", def, 1024, false)
+			require.NoError(t, err)
+			executor := &Executor{conn: db, retryTimes: 2, retryDuration: time.Minute}
+			executor.initRetryPolicy()
+			executor.retryPolicy.Backoff = nil
+			ar := h.NewActiveRoutine()
+			sinkWatermark := &CDCWatermarkUpdater{cacheCommitted: map[WatermarkKey]types.TS{*key: {}}}
+			sinker := NewMysqlSinker2(executor, 1, "task1", h.stream.tableInfo, sinkWatermark, builder, ar)
+			h.stream.sinker = sinker
+			h.stream.txnManager.sinker = sinker
+			h.stream.dataProcessor.sinker = sinker
+			done := make(chan struct{})
+			go func() { defer close(done); sinker.Run(ctx, ar) }()
+			t.Cleanup(func() { sinker.Close(); cancel(); <-done })
+
+			read := 0
+			h.SetCollectFactory(func(_, end types.TS) (engine.ChangesHandle, error) {
+				read++
+				batches := []changeBatch{{insert: createTestBatch(t, h.MP(), end, []int32{2}), hint: engine.ChangesHandle_Snapshot}}
+				if read == 1 {
+					batches = append([]changeBatch{{insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Snapshot}}, batches...)
+				}
+				return newImmediateChangesHandle(batches), nil
+			})
+			streamErr := h.RunStream(ar)
+			requireTableDetectorRejectsStreamError(t, updater)
+			var wire *mysql.MySQLError
+			require.ErrorAs(t, streamErr, &wire)
+			require.EqualValues(t, moerr.ErrAllCNServersBusy, wire.Number)
+			require.Equal(t, !tc.firstBatch, committed.Load())
+			require.EqualValues(t, 1, rejects.Load(), "the BEGIN policy must not retry a standalone write")
+			require.Len(t, h.CollectCallsSnapshot(), 1)
+			require.Zero(t, updater.updateCalls.Load())
+			current, err := updater.GetFromCache(t.Context(), key)
+			require.NoError(t, err)
+			require.True(t, current.IsEmpty())
+			require.Zero(t, h.MP().CurrNB())
 		})
 	}
 }

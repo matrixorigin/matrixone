@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	gomysql "github.com/go-sql-driver/mysql"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	mysql "github.com/matrixorigin/mysql"
 	"github.com/stretchr/testify/require"
 )
@@ -39,7 +38,6 @@ func TestMySQLErrorClassifierBothDrivers(t *testing.T) {
 			retryable bool
 		}{
 			{1213, true}, {1205, true}, {2013, true}, {1045, false}, {1064, false},
-			{moerr.ErrAllCNServersBusy, true},
 			// MO transaction codes belong to range replay, not this SQL retry policy.
 			{20701, false},
 		} {

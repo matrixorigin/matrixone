@@ -49,13 +49,18 @@ func ClassifyRetryableError(err error) (retryable, classified bool) {
 		code, _ = retry.MySQLErrorCode(err)
 	}
 	switch code {
+	case moerr.ErrAllCNServersBusy:
+		// A standalone snapshot write can follow already committed batches.
+		// Recollecting a newer snapshot could skip intervening deletes.
+		var beginBusy *targetBeginBusyError
+		return errors.As(err, &beginBusy), true
 	case moerr.ErrClientClosed, moerr.ErrStreamClosed,
 		1044, 1045, 1064, 1142, 1143, 1227, moerr.ErrNotSupported:
 		return false, true
 	case moerr.ErrDeadLockDetected, moerr.ErrLockTableBindChanged,
 		moerr.ErrTxnWriteConflict, moerr.ErrTxnRWConflict, moerr.ErrTxnWWConflict,
 		moerr.ErrTxnNeedRetry, moerr.ErrTxnNeedRetryWithDefChanged,
-		moerr.ErrRPCTimeout, moerr.ErrServiceUnavailable, moerr.ErrAllCNServersBusy, moerr.ErrConnectionReset,
+		moerr.ErrRPCTimeout, moerr.ErrServiceUnavailable, moerr.ErrConnectionReset,
 		moerr.ErrBackendClosed, moerr.ErrNoAvailableBackend, moerr.ErrBackendCannotConnect,
 		moerr.ErrTNShardNotFound, moerr.ErrRpcError:
 		// Preserve MO transient errors across native and MySQL transports.

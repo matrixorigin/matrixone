@@ -19,7 +19,6 @@ import (
 	"errors"
 
 	gomysql "github.com/go-sql-driver/mysql"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	mysql "github.com/matrixorigin/mysql"
 )
 
@@ -39,8 +38,6 @@ var mysqlRetryableErrorCodes = map[uint16]struct{}{
 	2003: {},
 	// Not enough privilege or connection handshake issues that can be transient
 	1043: {},
-	// The MatrixOne proxy could not route the request to an available CN.
-	moerr.ErrAllCNServersBusy: {},
 }
 
 // IsRetryable implements ErrorClassifier.

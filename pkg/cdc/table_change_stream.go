@@ -478,6 +478,11 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					s.retryable = false
 				}
 			}
+			if s.retryCount > s.maxRetryCount && s.lastErrorType == targetBeginBusyErrorType {
+				// Persist exhaustion as terminal so the table detector cannot
+				// reset this retry budget by creating a replacement reader.
+				s.retryable = false
+			}
 			retryable := s.retryable
 			retryCount := s.retryCount
 			nextRetryDelay := s.nextRetryDelay
@@ -1047,10 +1052,17 @@ func (s *TableChangeStream) determineRetryable(err error) bool {
 	return false
 }
 
+const targetBeginBusyErrorType = "target_begin_busy"
+
 // classifyErrorType classifies error into categories for different retry strategies
 func (s *TableChangeStream) classifyErrorType(err error) string {
 	if err == nil {
 		return ""
+	}
+
+	var beginBusy *targetBeginBusyError
+	if errors.As(err, &beginBusy) {
+		return targetBeginBusyErrorType
 	}
 
 	errMsg := err.Error()
