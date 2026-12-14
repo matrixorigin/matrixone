@@ -25,7 +25,7 @@ import (
 )
 
 // TagCbitmap marks a payload serialized by the dense cbitmap filter, alongside
-// TagBloom / TagCRoaring / TagSorted64 in the shared reader-side transport.
+// TagBloom / TagSorted64 / TagPagedBitmap in the shared reader-side transport.
 const TagCbitmap byte = 3
 
 // MaxCbitmapBits caps the dense bitset size. A dense bitmap is indexed by the
@@ -54,8 +54,7 @@ func CbitmapFeasible(maxVal uint64) bool {
 // BuildIntegerFilter builds the best exact filter for an integer doc_id
 // vector and returns the tag byte to prepend + the serialized payload: a dense
 // cbitmap when the id range is bounded (fastest), else an exact sorted uint64
-// set whose memory is linear and Go-owned. TagCRoaring remains readable for
-// rolling-upgrade compatibility but is no longer produced for new filters.
+// set whose memory is linear and Go-owned.
 func BuildIntegerFilter(v *vector.Vector) (byte, []byte, error) {
 	if integerValueCountUpperBound(v) == 0 {
 		data, err := BuildSorted64Bytes(v)

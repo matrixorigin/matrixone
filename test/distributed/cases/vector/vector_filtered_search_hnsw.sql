@@ -22,6 +22,7 @@ create index i_cos using hnsw on t_cos(v) op_type 'vector_cosine_ops';
 -- @regex("Join Type: SEMI", true)
 -- @regex("Vector Index Scan on", true)
 explain select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre';
+-- without an option the query runs auto, which searches the qualifying keys
 select count(*) from (select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10) x;
 select group_concat(id order by id) from (select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
 select group_concat(id order by id) from (select id from t_cos where category = 1 order by cosine_distance(v, '[1,0]') limit 10 by rank with option 'mode=pre') x;
@@ -56,33 +57,34 @@ select group_concat(id order by id) from (select id from t_cos where category = 
 select group_concat(id order by id) from (select id from t_l2 where id % 7 = 0 order by l2_distance(v, '[500,0]') limit 6 by rank with option 'mode=iterative') x;
 select group_concat(id order by id) from (select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
 
--- mode=auto: ADAPTIVE_TOP over post, pre and force; the flush gives the planner the
--- table statistics that keep auto from choosing force for a small table
+-- mode=auto: with a filter, iterative PRE (an exact search over at most
+-- vector_membership_ratio of the table's rows); the flush gives the planner the table statistics that
+-- keep auto from choosing force for a small table
 select mo_ctl('dn', 'flush', 'vector_filtered_search_hnsw.t_l2');
 -- @separator:table
--- @regex("Adaptive Top", true)
+-- @regex("Adaptive Top", false)
 -- @regex("Join Type: SEMI", true)
 explain select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
--- post returns no row, pre returns the qualifying nearest rows
+-- every nearest row fails the filter: auto returns the qualifying nearest rows
 select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
--- post fills the page
+-- most rows pass the filter
 select id from t_l2 where category = 0 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
 select id from t_l2 where id % 7 = 0 order by l2_distance(v, '[500,0]') limit 6 by rank with option 'mode=auto';
--- without a filter the region has post and force only
+-- without a filter auto runs one index search
 -- @separator:table
--- @regex("Adaptive Top", true)
+-- @regex("Adaptive Top", false)
 -- @regex("Join Type: SEMI", false)
 explain select id from t_l2 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
 select id from t_l2 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
--- inside an outer query the region runs force
+-- inside an outer query auto runs iterative PRE
 -- @separator:table
 -- @regex("Adaptive Top", false)
--- @regex("Vector Index Scan on", false)
+-- @regex("Vector Index Scan on", true)
 explain select group_concat(id order by id) from (select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto') x;
--- more than one output column: the region runs force
+-- more than one output column: auto runs iterative PRE
 -- @separator:table
 -- @regex("Adaptive Top", false)
--- @regex("Vector Index Scan on", false)
+-- @regex("Vector Index Scan on", true)
 explain select id, category from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
 select id, category from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 3 by rank with option 'mode=auto';
 -- prepared LIMIT
@@ -105,5 +107,20 @@ select currval('s_iterative');
 create sequence s_force start with 1;
 select id from t_seq where nextval('s_force') = '1' order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=force';
 select currval('s_force');
+
+-- a secondary index on the filtered column: the row fetch reads only the candidate rows
+-- (candidate-key runtime filter on the base scan), never a join through the index
+create table t_sec(id bigint primary key, category int not null, v vecf32(2), key k_cat(category));
+insert into t_sec select result, result % 50, cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 5000, 1) g;
+create index i_sec using hnsw on t_sec(v) op_type 'vector_l2_ops';
+-- @separator:table
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_sec.id", true)
+explain select category, id, l2_distance(v, '[0,0]') as d from t_sec where category = 3 order by d limit 5 by rank with option 'mode=post';
+-- @separator:table
+-- @regex("Join Type: INDEX", false)
+explain select category, id, l2_distance(v, '[0,0]') as d from t_sec where category = 3 order by d limit 5 by rank with option 'mode=pre';
+select group_concat(id order by id) from (select id from t_sec where category = 3 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=pre') x;
+select group_concat(id order by id) from (select id from t_sec where category = 3 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=force') x;
 
 drop database vector_filtered_search_hnsw;

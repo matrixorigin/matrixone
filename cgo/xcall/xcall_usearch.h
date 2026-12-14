@@ -36,13 +36,19 @@ typedef struct XCUsearchSearch {
     const void *filter;     /* in: membership handle, or NULL to keep every key */
     int64_t query_kind;     /* in: usearch_scalar_kind_t of the query */
     int64_t filter_kind;    /* in: MO_MEMBERSHIP_* (../membership.h) */
-    int64_t exact;          /* in: non-zero scans every key instead of the graph */
+    int64_t exact;          /* in: 0 the graph, 1 every key, XC_USEARCH_EXACT_BY_KEYS the
+                             * keys of the (exact) membership */
+    int64_t metric_kind;    /* in: usearch_metric_kind_t, for XC_USEARCH_EXACT_BY_KEYS */
     uint64_t count;         /* in: slots in keys and distances */
     uint64_t found;         /* out: keys found */
     const char *error;      /* out: usearch's message, NULL on success */
 } XCUsearchSearch;
 
-_Static_assert(sizeof(XCUsearchSearch) == 64, "XCUsearchSearch layout");
+_Static_assert(sizeof(XCUsearchSearch) == 72, "XCUsearchSearch layout");
+
+/* exact: measure the keys of the exact membership the index holds instead of every key;
+ * equal distances are ordered by ascending key. */
+#define XC_USEARCH_EXACT_BY_KEYS 2
 
 /* XCUsearch_FilteredSearch searches s->index for the s->count nearest keys
  * to query that pass the membership, into keys and distances. size is the
