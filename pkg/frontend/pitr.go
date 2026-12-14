@@ -1283,9 +1283,19 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
+	if restoreLevel == tree.RESTORELEVELDATABASE && databaseRecreated {
+		if err = restoreDatabaseRoutines(ctx, bh, sourceSnapshot, tenantInfo.TenantID, dbName); err != nil {
+			return
+		}
+	}
+
 	if len(viewMap) > 0 {
 		if source != nil {
-			err = restoreViews(ctx, ses, bh, pitrName, viewMap, tenantInfo.TenantID, source.sortedViews, false)
+			viewCtx := ctx
+			if restoreLevel == tree.RESTORELEVELDATABASE && databaseRecreated {
+				viewCtx = withResolveUdfInCallerTxn(ctx)
+			}
+			err = restoreViews(viewCtx, ses, bh, pitrName, viewMap, tenantInfo.TenantID, source.sortedViews, false)
 		} else {
 			err = restoreViewsWithPitr(ctx, ses, bh, pitrName, ts, viewMap, tenantInfo.GetTenant(), tenantInfo.GetTenantID())
 		}

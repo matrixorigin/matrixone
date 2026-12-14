@@ -1149,6 +1149,12 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
+	if stmt.Level == tree.RESTORELEVELDATABASE && databaseRecreated {
+		if err = restoreDatabaseRoutines(ctx, bh, tempSnap, toAccountId, dbName); err != nil {
+			return stats, err
+		}
+	}
+
 	if len(viewMap) > 0 {
 		var sortedView []string
 		if source != nil {
@@ -1160,8 +1166,12 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 			}
 		}
 
+		viewCtx := ctx
+		if stmt.Level == tree.RESTORELEVELDATABASE && databaseRecreated {
+			viewCtx = withResolveUdfInCallerTxn(ctx)
+		}
 		if err = restoreViews(
-			ctx, ses, bh, snapshotName, viewMap, toAccountId, sortedView, false,
+			viewCtx, ses, bh, snapshotName, viewMap, toAccountId, sortedView, false,
 		); err != nil {
 			return
 		}

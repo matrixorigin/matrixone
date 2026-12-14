@@ -390,29 +390,9 @@ func restoreRoutineCatalogWithCurrentSchema(
 	if err != nil {
 		return err
 	}
-	var ddl, targetColumns, sourceColumns string
-	switch catalogName {
-	case "mo_user_defined_function":
-		ddl = MoCatalogMoUserDefinedFunctionDDL
-		targetColumns = userDefinedFunctionCatalogColumns
-		sourceColumns = userDefinedFunctionCatalogLegacySourceColumns
-		lowerCreateSQL := strings.ToLower(sourceCreateSQL)
-		if strings.Contains(lowerCreateSQL, "active_revision") && strings.Contains(lowerCreateSQL, "namespace_version") {
-			sourceColumns = userDefinedFunctionCatalogRevisionSourceColumns
-			if strings.Contains(lowerCreateSQL, "canonical_input_descriptor") &&
-				strings.Contains(lowerCreateSQL, "return_descriptor") &&
-				strings.Contains(lowerCreateSQL, "signature_key_schema_version") &&
-				strings.Contains(lowerCreateSQL, "signature_fingerprint") {
-				sourceColumns = userDefinedFunctionCatalogSourceColumns
-			}
-		}
-		sourceColumns = strings.TrimSuffix(sourceColumns, "sql_mode") + mode
-	case "mo_stored_procedure":
-		ddl = MoCatalogMoStoredProcedureDDL
-		targetColumns = storedProcedureCatalogColumns
-		sourceColumns = strings.Replace(storedProcedureCatalogColumns, "sql_mode", mode, 1)
-	default:
-		return moerr.NewInvalidInputNoCtxf("unsupported routine catalog %q", catalogName)
+	ddl, targetColumns, sourceColumns, err := routineCatalogRestoreProjection(catalogName, sourceCreateSQL, mode)
+	if err != nil {
+		return err
 	}
 	targetCtx := defines.AttachAccountId(ctx, targetAccount)
 	tableName := qualifiedTableName(moCatalog, catalogName)
@@ -437,6 +417,34 @@ func restoreRoutineCatalogWithCurrentSchema(
 		return bh.Exec(targetCtx, copySQL)
 	}
 	return bh.ExecRestore(targetCtx, copySQL, sourceAccount, targetAccount)
+}
+
+func routineCatalogRestoreProjection(catalogName, sourceCreateSQL, mode string) (string, string, string, error) {
+	var ddl, targetColumns, sourceColumns string
+	switch catalogName {
+	case "mo_user_defined_function":
+		ddl = MoCatalogMoUserDefinedFunctionDDL
+		targetColumns = userDefinedFunctionCatalogColumns
+		sourceColumns = userDefinedFunctionCatalogLegacySourceColumns
+		lowerCreateSQL := strings.ToLower(sourceCreateSQL)
+		if strings.Contains(lowerCreateSQL, "active_revision") && strings.Contains(lowerCreateSQL, "namespace_version") {
+			sourceColumns = userDefinedFunctionCatalogRevisionSourceColumns
+			if strings.Contains(lowerCreateSQL, "canonical_input_descriptor") &&
+				strings.Contains(lowerCreateSQL, "return_descriptor") &&
+				strings.Contains(lowerCreateSQL, "signature_key_schema_version") &&
+				strings.Contains(lowerCreateSQL, "signature_fingerprint") {
+				sourceColumns = userDefinedFunctionCatalogSourceColumns
+			}
+		}
+		sourceColumns = strings.TrimSuffix(sourceColumns, "sql_mode") + mode
+	case "mo_stored_procedure":
+		ddl = MoCatalogMoStoredProcedureDDL
+		targetColumns = storedProcedureCatalogColumns
+		sourceColumns = strings.Replace(storedProcedureCatalogColumns, "sql_mode", mode, 1)
+	default:
+		return "", "", "", moerr.NewInvalidInputNoCtxf("unsupported routine catalog %q", catalogName)
+	}
+	return ddl, targetColumns, sourceColumns, nil
 }
 
 // Both passes use the existing restore transaction's stable catalog view.
@@ -608,6 +616,15 @@ func validateRestoredFunctionCatalogHeads(
 	bh BackgroundExec,
 	targetCtx context.Context,
 ) error {
+	return validateRestoredFunctionCatalogHeadsInScope(ctx, bh, targetCtx, "")
+}
+
+func validateRestoredFunctionCatalogHeadsInScope(
+	ctx context.Context,
+	bh BackgroundExec,
+	targetCtx context.Context,
+	database string,
+) error {
 	// Bound the head page before the join, and restrict the revision side to
 	// the page's exact active keys. An outer LIMIT alone permits building an
 	// unbounded hash table of revision bodies before any rows are returned.
@@ -643,6 +660,9 @@ func validateRestoredFunctionCatalogHeads(
 			return err
 		}
 		query := pagePrefix
+		if database != "" {
+			query += " and db = " + quoteSQLStringLiteral(database) + " and lower(language) = 'sql'"
+		}
 		if rowIndex != 0 {
 			query += fmt.Sprintf(" and function_id > %d", lastFunction)
 		}
@@ -762,11 +782,8 @@ func restoreFunctionRevisionCatalogWithCurrentSchema(
 	// Requiring every current column makes the refusal stable for all older
 	// layouts. Checking the CREATE text also avoids querying a historical table
 	// with columns that only exist in the target schema.
-	lowerCreateSQL := strings.ToLower(sourceCreateSQL)
-	for _, column := range strings.Split(functionRevisionCatalogColumns, ", ") {
-		if !strings.Contains(lowerCreateSQL, strings.ToLower(column)) {
-			return nil
-		}
+	if !hasCurrentFunctionRevisionColumns(sourceCreateSQL) {
+		return nil
 	}
 
 	copySQL := fmt.Sprintf(
@@ -790,6 +807,16 @@ func restoreFunctionRevisionCatalogWithCurrentSchema(
 	// digest, or current ABI disagree. The resolver repeats this check at bind
 	// time; restore must fail early as well, before a bad head can be reused.
 	return validateRestoredFunctionRevisionCatalog(ctx, bh, targetCtx)
+}
+
+func hasCurrentFunctionRevisionColumns(createSQL string) bool {
+	createSQL = strings.ToLower(createSQL)
+	for _, column := range strings.Split(functionRevisionCatalogColumns, ", ") {
+		if !strings.Contains(createSQL, column) {
+			return false
+		}
+	}
+	return true
 }
 
 func restoreSystemCatalogsAfterObjects(
