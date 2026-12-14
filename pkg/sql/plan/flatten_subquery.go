@@ -1371,7 +1371,7 @@ type correlatedScalarProjection struct {
 // That input can run even when no outer row consumes the result.
 func (builder *QueryBuilder) scalarProjectionInputSafe(root, projectTag int32, independent bool) bool {
 	safe := func(expr *plan.Expr) bool {
-		return (!independent || !paginationHasCorrCol(expr)) && correlatedScalarDomainPredicateSafe(expr)
+		return (!independent || !paginationHasCorrCol(expr)) && scalarPredicateSafe(expr, false)
 	}
 	return !builder.subtreeContains(root, func(node *plan.Node) bool {
 		switch node.NodeType {

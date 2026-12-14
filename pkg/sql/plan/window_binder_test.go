@@ -1095,3 +1095,20 @@ func TestScalarInputsRejectMultipleColumns(t *testing.T) {
 	_, err = BuildPlan(ctx, stmts[0], false)
 	require.NoError(t, err)
 }
+
+func TestWindowConditionalParameterCasts(t *testing.T) {
+	_, err := runOneStmt(NewMockOptimizer(false), t, `prepare win_filter from
+		'select sum(case when n_nationkey<0 then
+			(select r_regionkey from region where r_regionkey=? limit 1)
+			else 0 end) over() from nation'`)
+	require.ErrorContains(t, err, "conditional window scalar with an unsafe input")
+
+	// The condition is evaluated by CASE, and the projection can be lifted
+	// out of the input. Both parameters must survive the rewrite.
+	p, err := runOneStmt(NewMockOptimizer(false), t, `prepare win_branch from
+		'select sum(case when n_nationkey=? then
+			(select r_regionkey+cast(? as signed) from region limit 1)
+			else 0 end) over() from nation'`)
+	require.NoError(t, err)
+	require.Len(t, p.GetDcl().GetPrepare().ParamTypes, 2)
+}

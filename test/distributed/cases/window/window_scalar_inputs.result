@@ -133,6 +133,25 @@ select id,v,sum(case when id<0 then (select max(v) from src) else 0 end) over(pa
 1  ¦  10  ¦  0  𝄀
 1  ¦  20  ¦  0  𝄀
 2  ¦  30  ¦  0
+prepare win_filter from 'select sum(case when id<0 then (select v from src where v=? limit 1) else 0 end) over() from src';
+conditional window scalar with an unsafe input is not yet implemented
+prepare win_branch from 'select id,v,sum(case when id=? then (select v+cast(? as signed) from src where v=20 limit 1) else 0 end) over(partition by id) as s from src order by id,v';
+set @pick=0, @arg='bad';
+execute win_branch using @pick,@arg;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+1  ¦  20  ¦  0  𝄀
+2  ¦  30  ¦  0
+set @pick=2;
+execute win_branch using @pick,@arg;
+invalid argument cast to int, bad value bad
+set @arg='20';
+execute win_branch using @pick,@arg;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+1  ¦  20  ¦  0  𝄀
+2  ¦  30  ¦  40
+deallocate prepare win_branch;
 drop database window_scalar_inputs;
 show databases like 'window_scalar_inputs';
 ➤ Database[12,5000,0]

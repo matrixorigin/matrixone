@@ -67,5 +67,18 @@ select id,v,sum(case when id<0 then (select v from src where cast(v as signed)*9
 select id,v,sum(case when id<0 then (select x from (select cast(v as signed)*9223372036854775807 as x from src) d limit 1) else 0 end) over(partition by id) as s from src order by id,v;
 select id,v,sum(case when id<0 then (select sum(cast(v as signed)*9223372036854775807) from src) else 0 end) over(partition by id) as s from src order by id,v;
 select id,v,sum(case when id<0 then (select max(v) from src) else 0 end) over(partition by id) as s from src order by id,v;
+-- The parameter type is unknown at PREPARE. A build-side integer conversion
+-- cannot run safely before the CASE condition is evaluated.
+prepare win_filter from 'select sum(case when id<0 then (select v from src where v=? limit 1) else 0 end) over() from src';
+-- A lifted projection stays under the branch. Reuse it across a skipped
+-- invalid value, a selected invalid value and a successful execution.
+prepare win_branch from 'select id,v,sum(case when id=? then (select v+cast(? as signed) from src where v=20 limit 1) else 0 end) over(partition by id) as s from src order by id,v';
+set @pick=0, @arg='bad';
+execute win_branch using @pick,@arg;
+set @pick=2;
+execute win_branch using @pick,@arg;
+set @arg='20';
+execute win_branch using @pick,@arg;
+deallocate prepare win_branch;
 drop database window_scalar_inputs;
 show databases like 'window_scalar_inputs';
