@@ -109,6 +109,7 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 	defer func() {
 		for _, q := range []string{
 			"drop snapshot if exists lazy_independent",
+			"drop account if exists lazy_drop_owner",
 			"drop pitr if exists lazy_account_pitr",
 			"drop account if exists lazy_pitr_owner",
 			"drop account if exists lazy_pub_owner",
@@ -244,6 +245,17 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 		require.NoError(t, restored.QueryRowContext(ctx, "select count(*) from lazy_admission_db.t").Scan(&count))
 		require.Equal(t, 1, count)
 		require.NoError(t, restored.Close())
+	})
+
+	t.Run("drop account activates before lifecycle admission", func(t *testing.T) {
+		execSQLRequire(t, ctx, sys0, "create account lazy_drop_owner admin_name 'admin' identified by '111'")
+		id := accountID(t, "lazy_drop_owner")
+		require.False(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
+		require.NoError(t, duringColdPull(t, sys1, "drop account lazy_drop_owner"))
+		var count int
+		require.NoError(t, sys0.QueryRowContext(ctx,
+			"select count(*) from mo_catalog.mo_account where account_id=?", id).Scan(&count))
+		require.Zero(t, count)
 	})
 
 	t.Run("remote execution activates a cold catalog", func(t *testing.T) {

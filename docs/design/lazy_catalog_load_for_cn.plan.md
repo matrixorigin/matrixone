@@ -234,7 +234,8 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 | 调用位置 | 场景 |
 |---------|------|
 | `AuthenticateUser` | 登录账户 |
-| `doAlterAccount` / `doDropAccount` | ALTER/DROP ACCOUNT 的目标账户 |
+| `doAlterAccount` | 修改管理员密码时的目标账户 |
+| `doDropAccount` | lazy 上独立删户先定位并激活目标，再进入生命周期锁；每次尝试均在锁内复核 ID，不能删除同名新账户。恢复操作沿用外层事务 |
 | `doRestoreSnapshot` / `restoreAccountUsingClusterSnapshotToNew` | RESTORE 涉及的源、目标账户 |
 | `CLONE` / `DATA BRANCH CREATE` | sys 管理员跨账户克隆时，在生命周期锁前持有目标目录，锁内复核账户 ID；整库克隆的子表复用外层持有 |
 | `GetSubscriptionMeta` / `ResolveSnapshotWithSnapshotName` | 订阅的发布账户、命名快照的所属账户 |

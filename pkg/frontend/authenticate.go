@@ -4274,6 +4274,23 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 		return
 	}
 
+	var targetPin accountCatalogPin
+	defer targetPin.close()
+	if eng := sessionCatalogEngine(ses); !inTxn && eng != nil && !eng.HasFullCatalogSubscription() {
+		// A cold pull must not hold the cluster-wide lifecycle lock. The
+		// locked lookup below still decides existence and checks identity
+		// on every attempt. A missing name (ID zero) cannot authorize a
+		// concurrently created account. Restore owns its outer transaction.
+		targetAccountID, _, _, err = checkAccount(da.Name)
+		if err != nil {
+			return err
+		}
+		targetResolved = true
+		if err = targetPin.hold(ctx, bh, uint32(targetAccountID)); err != nil {
+			return err
+		}
+	}
+
 	dropAccountFunc := func() (rtnErr error) {
 		var sql, db, table string
 		var erArray []ExecResult
@@ -4364,12 +4381,9 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 		// drop tables of the tenant
 		// NOTE!!!: single DDL drop statement per single transaction
 		// SWITCH TO THE CONTEXT of the deleted context
-		// Activate target account's catalog so internal SQL can resolve its tables.
-		var releaseTarget func()
-		if releaseTarget, rtnErr = acquireAccountCatalog(ctx, ses, uint32(accountId)); rtnErr != nil {
+		if rtnErr = targetPin.holdAdmittedTarget(ctx, bh, uint32(accountId)); rtnErr != nil {
 			return rtnErr
 		}
-		defer releaseTarget()
 		deleteCtx = defines.AttachAccountId(ctx, uint32(accountId))
 
 		// step 2 : drop table mo_user
