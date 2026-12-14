@@ -71,6 +71,8 @@ type Udf struct {
 	// width and scale validation.
 	PythonArgTypes   []PythonTypeDescriptor `json:"-"`
 	PythonReturnType *PythonTypeDescriptor  `json:"-"`
+	// PythonReturnValues is the values of a multi-value Python routine.
+	PythonReturnValues []ReturnValue `json:"-"`
 	// SQLReturns is the values of a multi-value SQL function, read from its
 	// catalog body by SetCatalogBody.
 	SQLReturns []ReturnValue `json:"-"`
@@ -258,6 +260,61 @@ type PythonRoutineBody struct {
 	SDKVersion              string                 `json:"sdk_version"`
 	ArgTypes                []PythonTypeDescriptor `json:"arg_types,omitempty"`
 	ReturnType              *PythonTypeDescriptor  `json:"return_type,omitempty"`
+	// A function that returns several values has ReturnTypes in place of
+	// ReturnType, and ReturnNames when it names them.
+	ReturnTypes []PythonTypeDescriptor `json:"return_types,omitempty"`
+	ReturnNames []string               `json:"return_names,omitempty"`
+}
+
+// ReturnDescriptors is the descriptors of the values body returns, one for a
+// single-value function.
+func (body PythonRoutineBody) ReturnDescriptors() []PythonTypeDescriptor {
+	if body.ReturnType != nil {
+		return []PythonTypeDescriptor{*body.ReturnType}
+	}
+	return body.ReturnTypes
+}
+
+// ReturnValues is the values body returns, nil for a single-value function.
+func (body PythonRoutineBody) ReturnValues() []ReturnValue {
+	if body.ReturnTypes == nil {
+		return nil
+	}
+	values := make([]ReturnValue, len(body.ReturnTypes))
+	for i, descriptor := range body.ReturnTypes {
+		name := ""
+		if body.ReturnNames != nil {
+			name = body.ReturnNames[i]
+		}
+		values[i] = NewReturnValue(name, descriptor.Type())
+	}
+	return values
+}
+
+// SetReturnValues sets the values body returns: values is nil or one value
+// for a single-value function.
+func (body *PythonRoutineBody) SetReturnValues(values []ReturnValue) error {
+	body.ReturnType, body.ReturnTypes, body.ReturnNames = nil, nil, nil
+	descriptors := make([]PythonTypeDescriptor, len(values))
+	for i, v := range values {
+		descriptor, err := NewPythonTypeDescriptor(v.Type())
+		if err != nil {
+			return errutil.Wrapf(err, "python routine return value %d", i+1)
+		}
+		descriptors[i] = descriptor
+	}
+	if len(values) == 1 {
+		body.ReturnType = &descriptors[0]
+		return nil
+	}
+	body.ReturnTypes = descriptors
+	if len(values) > 0 && values[0].Name != "" {
+		body.ReturnNames = make([]string, len(values))
+		for i, v := range values {
+			body.ReturnNames[i] = v.Name
+		}
+	}
+	return nil
 }
 
 // PythonSignatureMetadata is the canonical identity metadata for a Python
@@ -265,11 +322,14 @@ type PythonRoutineBody struct {
 // persisted alongside it because it is immutable for the lifetime of the
 // Function identity even though it does not participate in overload choice.
 // Both JSON values are canonical encodings of the exact Arrow descriptors.
+//
+// returns has one descriptor, or one per value of a function that returns
+// several; the return descriptor of the latter is their JSON array.
 func PythonSignatureMetadata(
 	args []PythonTypeDescriptor,
-	returnType *PythonTypeDescriptor,
+	returns []PythonTypeDescriptor,
 ) (canonicalInput, canonicalReturn, fingerprint string, err error) {
-	if returnType == nil {
+	if len(returns) == 0 {
 		return "", "", "", udferr.Newf("python routine is missing return descriptor")
 	}
 	if args == nil {
@@ -280,14 +340,20 @@ func PythonSignatureMetadata(
 			return "", "", "", errutil.Wrapf(err, "python routine argument descriptor %d", index)
 		}
 	}
-	if err := validatePythonTypeDescriptor(*returnType); err != nil {
-		return "", "", "", errutil.Wrapf(err, "python routine return descriptor")
+	for index, descriptor := range returns {
+		if err := validatePythonTypeDescriptor(descriptor); err != nil {
+			return "", "", "", errutil.Wrapf(err, "python routine return descriptor %d", index)
+		}
 	}
 	inputBytes, err := json.Marshal(args)
 	if err != nil {
 		return "", "", "", errutil.Wrapf(err, "marshal Python input descriptor")
 	}
-	returnBytes, err := json.Marshal(returnType)
+	var returnValue any = returns
+	if len(returns) == 1 {
+		returnValue = returns[0]
+	}
+	returnBytes, err := json.Marshal(returnValue)
 	if err != nil {
 		return "", "", "", errutil.Wrapf(err, "marshal Python return descriptor")
 	}
@@ -297,11 +363,11 @@ func PythonSignatureMetadata(
 	keyBytes, err := json.Marshal(struct {
 		SchemaVersion int                    `json:"schema_version"`
 		Input         []PythonTypeDescriptor `json:"input_descriptor"`
-		Return        PythonTypeDescriptor   `json:"return_descriptor"`
+		Return        json.RawMessage        `json:"return_descriptor"`
 	}{
 		SchemaVersion: udf.PythonSignatureKeySchemaVersion,
 		Input:         args,
-		Return:        *returnType,
+		Return:        returnBytes,
 	})
 	if err != nil {
 		return "", "", "", errutil.Wrapf(err, "marshal Python signature key")
@@ -356,7 +422,7 @@ func PythonRoutineBodyFingerprint(body PythonRoutineBody) (string, error) {
 		body.Handler, body.Mode, body.NullPolicy,
 		body.ABIContract, body.AdapterVersion,
 		body.ArtifactDigest, body.EnvironmentDigest, body.SDKVersion,
-		body.ArgTypes, *body.ReturnType,
+		body.ArgTypes, body.ReturnDescriptors(),
 	)
 }
 
@@ -444,16 +510,32 @@ func (body PythonRoutineBody) Validate() error {
 	if body.EnvironmentDigest != environmentDigest {
 		return udferr.Newf("python routine environment digest does not match the current contract")
 	}
-	if body.ReturnType == nil {
-		return udferr.Newf("python routine is missing return descriptor")
+	if (body.ReturnType == nil) == (body.ReturnTypes == nil) {
+		return udferr.Newf("python routine must have one return descriptor or a list of them")
+	}
+	if body.ReturnType != nil && body.ReturnNames != nil {
+		return udferr.Newf("python routine names the values of a single-value function")
+	}
+	if body.ReturnNames != nil && len(body.ReturnNames) != len(body.ReturnTypes) {
+		return udferr.Newf("python routine names %d of %d returned values", len(body.ReturnNames), len(body.ReturnTypes))
 	}
 	for i, descriptor := range body.ArgTypes {
 		if err := validatePythonTypeDescriptor(descriptor); err != nil {
 			return errutil.Wrapf(err, "python routine argument descriptor %d", i)
 		}
 	}
-	if err := validatePythonTypeDescriptor(*body.ReturnType); err != nil {
-		return errutil.Wrapf(err, "python routine return descriptor")
+	for i, descriptor := range body.ReturnDescriptors() {
+		if err := validatePythonTypeDescriptor(descriptor); err != nil {
+			return errutil.Wrapf(err, "python routine return descriptor %d", i)
+		}
+	}
+	if body.ReturnTypes != nil {
+		if err := validateReturnValues(body.ReturnValues(), func(types.T) bool { return true }, "Python"); err != nil {
+			return err
+		}
+		if body.ReturnNames != nil && body.ReturnNames[0] == "" {
+			return udferr.Newf("python routine has an empty returned value name")
+		}
 	}
 	return nil
 }
@@ -510,7 +592,9 @@ func (u *Udf) GetRoutineCall() (*plan.RoutineCall, error) {
 	for i, typ := range argTypes {
 		arguments[i] = type2PlanType(typ)
 	}
-	returnType := type2PlanType(body.ReturnType.Type())
+	// A multi-value routine is bound to the call of one value: the call's
+	// return type is that value's, see BindPythonValue.
+	returnType := type2PlanType(body.ReturnDescriptors()[0].Type())
 	return &plan.RoutineCall{
 		ContractVersion:      udf.PythonPlanContractVersion,
 		NamespaceFingerprint: u.NamespaceFingerprint,
@@ -658,13 +742,17 @@ func (u *Udf) LoadPythonTypeContract() error {
 	}
 	u.PythonArgTypes = nil
 	u.PythonReturnType = nil
+	u.PythonReturnValues = nil
 	body, err := DecodePythonRoutineBody(u.Body)
 	if err != nil {
 		return err
 	}
 	u.PythonArgTypes = append([]PythonTypeDescriptor(nil), body.ArgTypes...)
-	returnType := *body.ReturnType
+	// A multi-value routine keeps its first descriptor here, so the type
+	// contract has one shape; GetRetType reports its values as a tuple.
+	returnType := body.ReturnDescriptors()[0]
 	u.PythonReturnType = &returnType
+	u.PythonReturnValues = body.ReturnValues()
 	return nil
 }
 
@@ -717,6 +805,12 @@ func (u *Udf) ValidatePythonCatalogSignature() error {
 			}
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python catalog argument %d type %q does not match its descriptor", index+1, name)
 		}
+	}
+	if u.PythonReturnValues != nil {
+		if u.RetType != MultiReturnTypeName(len(u.PythonReturnValues)) {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python catalog return type %q does not match its %d values", u.RetType, len(u.PythonReturnValues))
+		}
+		return nil
 	}
 	if !pythonCatalogTypeNameMatches(u.RetType, u.PythonReturnType.Type().Oid) {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python catalog return type %q does not match its descriptor", u.RetType)

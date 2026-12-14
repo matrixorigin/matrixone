@@ -557,11 +557,12 @@ func validateRestoredFunctionRevisionCatalog(
 			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d arguments are invalid", functionID, revision)
 		}
 		routine := &function.Udf{
-			Language:         udf.LanguagePython,
-			Args:             args,
-			RetType:          row[6],
-			PythonArgTypes:   append([]function.PythonTypeDescriptor(nil), body.ArgTypes...),
-			PythonReturnType: body.ReturnType,
+			Language:           udf.LanguagePython,
+			Args:               args,
+			RetType:            row[6],
+			PythonArgTypes:     append([]function.PythonTypeDescriptor(nil), body.ArgTypes...),
+			PythonReturnType:   &body.ReturnDescriptors()[0],
+			PythonReturnValues: body.ReturnValues(),
 		}
 		if err := routine.ValidatePythonTypeContract(); err != nil {
 			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d type contract mismatch", functionID, revision)
@@ -569,7 +570,7 @@ func validateRestoredFunctionRevisionCatalog(
 		if err := routine.ValidatePythonCatalogSignature(); err != nil {
 			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d catalog signature mismatch", functionID, revision)
 		}
-		expectedInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+		expectedInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 		if err != nil || row[5] != expectedInput {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d argument descriptor mismatch", functionID, revision)
 		}
@@ -717,7 +718,7 @@ func validateRestoredFunctionCatalogHeads(
 			if err != nil {
 				return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d head body is invalid", functionID)
 			}
-			input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+			input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 			if err != nil {
 				return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d head signature is invalid", functionID)
 			}

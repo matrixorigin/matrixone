@@ -572,7 +572,7 @@ func newExpressionExecutorWithAllocation(
 				}
 				parameters[i] = child
 			}
-			external, externalErr := newExternalRoutineEval(proc, routineCall, parameters, selection)
+			external, externalErr := newExternalRoutineValueEval(proc, routineCall, routineValuesOf(t.F), parameters, selection)
 			if externalErr != nil {
 				for _, parameter := range parameters {
 					if parameter != nil {

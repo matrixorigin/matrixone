@@ -251,7 +251,7 @@ func TestInitPythonFunctionChecksExactOverloadBeforePublishing(t *testing.T) {
 	background.sql2result[databaseSQL] = singleInt64Result("dat_id", 8)
 	decoded, err := function.DecodePythonRoutineBody(pythonCatalogTestBody(t, types.T_int64))
 	require.NoError(t, err)
-	canonicalInput, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	canonicalInput, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	require.NoError(t, err)
 	checkCandidatesSQL := fmt.Sprintf(checkPythonUdfExistence, "py_echo", "app")
 	background.sql2result[checkCandidatesSQL] = resolveUdfCatalogResult(
@@ -693,7 +693,7 @@ func TestPersistPythonCreatePublishesInvokerSecurityType(t *testing.T) {
 	body := pythonCatalogTestBody(t, types.T_int64)
 	decoded, err := function.DecodePythonRoutineBody(body)
 	require.NoError(t, err)
-	canonicalInput, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	canonicalInput, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	require.NoError(t, err)
 	definition := userDefinedFunctionDefinition{
 		name:                     "python_invoker",
@@ -1157,7 +1157,7 @@ func TestValidateRestoredPythonRevisionCatalogChecksCurrentContract(t *testing.T
 	require.NoError(t, err)
 	decodedBody, err := function.DecodePythonRoutineBody(body)
 	require.NoError(t, err)
-	inputDescriptor, _, _, err := function.PythonSignatureMetadata(decodedBody.ArgTypes, decodedBody.ReturnType)
+	inputDescriptor, _, _, err := function.PythonSignatureMetadata(decodedBody.ArgTypes, decodedBody.ReturnDescriptors())
 	require.NoError(t, err)
 	query := fmt.Sprintf(
 		"select %s from %s order by function_id, revision limit 128;",
@@ -1224,7 +1224,7 @@ func TestValidateRestoredPythonRevisionCatalogRejectsMalformedContracts(t *testi
 	body := pythonCatalogTestBody(t, types.T_int64)
 	decoded, err := function.DecodePythonRoutineBody(body)
 	require.NoError(t, err)
-	inputDescriptor, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	inputDescriptor, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	require.NoError(t, err)
 	fingerprint, err := function.PythonRoutineFingerprint(body)
 	require.NoError(t, err)
@@ -1355,7 +1355,7 @@ func TestValidateRestoredPythonCatalogHeadsBindsIdentityToActiveRevision(t *test
 	body := pythonCatalogTestBody(t, types.T_int64)
 	decoded, err := function.DecodePythonRoutineBody(body)
 	require.NoError(t, err)
-	input, output, signature, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	input, output, signature, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	require.NoError(t, err)
 	fingerprint, err := function.PythonRoutineFingerprint(body)
 	require.NoError(t, err)
@@ -1536,7 +1536,7 @@ func TestReadPythonRevisionRequiresPersistedIdentitySignature(t *testing.T) {
 		if decodeErr != nil {
 			return "", "", "", decodeErr
 		}
-		return function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+		return function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	}()
 	require.NoError(t, err)
 	fingerprint, err := function.PythonRoutineFingerprint(body)
@@ -1620,9 +1620,9 @@ func TestMatchUserDefinedFunctionCandidatesUsesExactPythonDescriptor(t *testing.
 	require.NoError(t, err)
 	returnType, err := function.NewPythonTypeDescriptor(types.T_decimal64.ToType())
 	require.NoError(t, err)
-	exact2, err := canonicalPythonInputDescriptor([]function.PythonTypeDescriptor{decimal2}, &returnType)
+	exact2, err := canonicalPythonInputDescriptor([]function.PythonTypeDescriptor{decimal2}, []function.PythonTypeDescriptor{returnType})
 	require.NoError(t, err)
-	exact6, err := canonicalPythonInputDescriptor([]function.PythonTypeDescriptor{decimal6}, &returnType)
+	exact6, err := canonicalPythonInputDescriptor([]function.PythonTypeDescriptor{decimal6}, []function.PythonTypeDescriptor{returnType})
 	require.NoError(t, err)
 
 	result := &MysqlResultSet{}

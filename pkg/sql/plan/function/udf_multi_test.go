@@ -17,11 +17,13 @@ package function
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -214,4 +216,104 @@ func TestSQLReturnsBody(t *testing.T) {
 	}
 	_, err = EncodeSQLReturnsBody("select 1", values[:1])
 	require.Error(t, err)
+}
+
+func multiValuePythonBody(t *testing.T, values []ReturnValue) PythonRoutineBody {
+	argument, err := NewPythonTypeDescriptor(types.T_int64.ToType())
+	require.NoError(t, err)
+	body := pythonTestBody(PythonRoutineBody{
+		DefinitionSchemaVersion: udf.PythonDefinitionSchemaVersion,
+		Handler:                 "h",
+		Source:                  "def h(ctx, x): return (x, str(x))",
+		Mode:                    "SCALAR",
+		NullPolicy:              udf.NullCallHandler,
+		ABIContract:             udf.PythonABIContract,
+		AdapterVersion:          udf.PythonAdapterVersion,
+		SDKVersion:              udf.PythonSDKVersion,
+		ArgTypes:                []PythonTypeDescriptor{argument},
+	})
+	require.NoError(t, body.SetReturnValues(values))
+	return body
+}
+
+func TestPythonMultiValueBody(t *testing.T) {
+	i64, vc := types.T_int64.ToType(), types.New(types.T_varchar, 20, 0)
+	named := []ReturnValue{NewReturnValue("n", i64), NewReturnValue("s", vc)}
+	body := multiValuePythonBody(t, named)
+	require.Nil(t, body.ReturnType)
+	require.Len(t, body.ReturnTypes, 2)
+	require.Equal(t, []string{"n", "s"}, body.ReturnNames)
+	require.NoError(t, body.Validate())
+	require.Equal(t, named, body.ReturnValues())
+
+	raw, err := json.Marshal(body)
+	require.NoError(t, err)
+	u := &Udf{Language: udf.LanguagePython, RetType: MultiReturnTypeName(2), Body: string(raw),
+		Args: []*Arg{{Name: "x", Type: "bigint"}}}
+	require.NoError(t, u.LoadPythonTypeContract())
+	require.NoError(t, u.ValidatePythonTypeContract())
+	require.NoError(t, u.ValidatePythonCatalogSignature())
+	require.Equal(t, types.T_tuple, u.GetRetType().Oid)
+	values, err := u.ReturnValues()
+	require.NoError(t, err)
+	require.Equal(t, named, values)
+	u.RetType = MultiReturnTypeName(3)
+	require.ErrorContains(t, u.ValidatePythonCatalogSignature(), "does not match its 2 values")
+
+	// the signature and the fingerprint cover every value
+	input, output, signature, err := PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(output, "["))
+	single := multiValuePythonBody(t, []ReturnValue{NewReturnValue("", i64)})
+	singleInput, singleOutput, singleSignature, err := PythonSignatureMetadata(single.ArgTypes, single.ReturnDescriptors())
+	require.NoError(t, err)
+	require.Equal(t, singleInput, input)
+	require.NotEqual(t, singleOutput, output)
+	require.NotEqual(t, singleSignature, signature)
+	fingerprint, err := PythonRoutineBodyFingerprint(body)
+	require.NoError(t, err)
+	singleFingerprint, err := PythonRoutineBodyFingerprint(single)
+	require.NoError(t, err)
+	require.NotEqual(t, singleFingerprint, fingerprint)
+	_, _, _, err = PythonSignatureMetadata(body.ArgTypes, nil)
+	require.Error(t, err)
+
+	unnamed := multiValuePythonBody(t, []ReturnValue{NewReturnValue("", i64), NewReturnValue("", vc)})
+	require.Nil(t, unnamed.ReturnNames)
+	require.NoError(t, unnamed.Validate())
+
+	for name, mutate := range map[string]func(*PythonRoutineBody){
+		"both shapes":      func(b *PythonRoutineBody) { b.ReturnType = &b.ReturnTypes[0] },
+		"no return":        func(b *PythonRoutineBody) { b.ReturnTypes = nil; b.ReturnNames = nil },
+		"one value":        func(b *PythonRoutineBody) { b.ReturnTypes = b.ReturnTypes[:1]; b.ReturnNames = b.ReturnNames[:1] },
+		"names count":      func(b *PythonRoutineBody) { b.ReturnNames = b.ReturnNames[:1] },
+		"duplicate names":  func(b *PythonRoutineBody) { b.ReturnNames = []string{"n", "N"} },
+		"empty name":       func(b *PythonRoutineBody) { b.ReturnNames = []string{"", ""} },
+		"single and names": func(b *PythonRoutineBody) { b.ReturnType = &b.ReturnTypes[0]; b.ReturnTypes = nil },
+	} {
+		broken := multiValuePythonBody(t, named)
+		mutate(&broken)
+		require.Error(t, broken.Validate(), name)
+	}
+	require.Error(t, (&PythonRoutineBody{}).SetReturnValues([]ReturnValue{{Oid: types.T_decimal256, Width: 60}}))
+}
+
+// A value keeps its charset through the body: its Python descriptor, and the
+// type a call yields, are those of the declaration.
+func TestReturnValueKeepsCharset(t *testing.T) {
+	for _, charset := range []uint8{types.CharsetLegacy, types.CharsetUTF8MB4Bin, types.CharsetUTF8} {
+		declared := types.NewWithCharset(types.T_varchar, 10, 0, charset)
+		descriptor, err := NewPythonTypeDescriptor(declared)
+		require.NoError(t, err)
+		body := multiValuePythonBody(t, []ReturnValue{NewReturnValue("", declared), NewReturnValue("", types.T_int64.ToType())})
+		require.Equal(t, descriptor, body.ReturnTypes[0])
+		raw, err := json.Marshal(body)
+		require.NoError(t, err)
+		decoded, err := DecodePythonRoutineBody(string(raw))
+		require.NoError(t, err)
+		require.Equal(t, declared.Charset, decoded.ReturnValues()[0].Type().Charset)
+		again, err := NewPythonTypeDescriptor(decoded.ReturnValues()[0].Type())
+		require.NoError(t, err)
+		require.Equal(t, descriptor, again)
+	}
 }

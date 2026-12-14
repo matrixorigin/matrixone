@@ -43,7 +43,7 @@ func TestMultiValueScriptFunctionBody(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []function.ReturnValue{
 		{Name: "total", Oid: types.T_int64, Width: 64, Scale: -1},
-		{Name: "label", Oid: types.T_varchar, Width: 20},
+		{Name: "label", Oid: types.T_varchar, Width: 20, Charset: types.CharsetUTF8},
 	}, body.Returns)
 
 	cf = parseCreateFunction(t, `create function g(a bigint) returns (json, bigint) language jq as '[$a, $a]'`)
@@ -83,4 +83,31 @@ func TestCloneMultiValueSQLFunctionBody(t *testing.T) {
 	require.Equal(t, values, got)
 	text, _ := function.DecodeSQLUdfBody(clone)
 	require.Contains(t, text, "`tpch`.`nation`")
+}
+
+// The catalog checks of a Python revision accept the TUPLE(N) rettype of a
+// multi-value body, and compare every returned type.
+func TestPythonMultiValueCatalogChecks(t *testing.T) {
+	i64, vc := types.T_int64.ToType(), types.New(types.T_varchar, 20, 0)
+	var multi, other, single function.PythonRoutineBody
+	require.NoError(t, multi.SetReturnValues([]function.ReturnValue{
+		function.NewReturnValue("", i64), function.NewReturnValue("", vc)}))
+	require.NoError(t, other.SetReturnValues([]function.ReturnValue{
+		function.NewReturnValue("", i64), function.NewReturnValue("", i64)}))
+	require.NoError(t, single.SetReturnValues([]function.ReturnValue{function.NewReturnValue("", i64)}))
+
+	require.True(t, pythonRevisionReturnTypeMatches("TUPLE(2)", multi))
+	require.False(t, pythonRevisionReturnTypeMatches("TUPLE(3)", multi))
+	require.False(t, pythonRevisionReturnTypeMatches("BIGINT", multi))
+	require.True(t, pythonRevisionReturnTypeMatches("BIGINT", single))
+	require.False(t, pythonRevisionReturnTypeMatches("TUPLE(2)", single))
+	require.False(t, pythonRevisionReturnTypeMatches("BIGINT", function.PythonRoutineBody{}))
+
+	require.True(t, samePythonRoutineSignature(multi, multi))
+	require.False(t, samePythonRoutineSignature(multi, other))
+	require.False(t, samePythonRoutineSignature(multi, single))
+	require.False(t, samePythonRoutineSignature(function.PythonRoutineBody{}, function.PythonRoutineBody{}))
+
+	require.Equal(t, []types.Type{i64, vc}, pythonReturnTypes(multi))
+	require.Nil(t, pythonReturnTypes(single))
 }

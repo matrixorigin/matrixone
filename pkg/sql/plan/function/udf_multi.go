@@ -35,19 +35,20 @@ const multiReturnTypePrefix = "TUPLE("
 
 // ReturnValue is one value of a multi-value function.
 type ReturnValue struct {
-	Name  string  `json:"name,omitempty"`
-	Oid   types.T `json:"oid"`
-	Width int32   `json:"width,omitempty"`
-	Scale int32   `json:"scale,omitempty"`
+	Name    string  `json:"name,omitempty"`
+	Oid     types.T `json:"oid"`
+	Width   int32   `json:"width,omitempty"`
+	Scale   int32   `json:"scale,omitempty"`
+	Charset uint8   `json:"charset,omitempty"`
 }
 
 // NewReturnValue is a value of type t, named name (empty when unnamed).
 func NewReturnValue(name string, t types.Type) ReturnValue {
-	return ReturnValue{Name: name, Oid: t.Oid, Width: t.Width, Scale: t.Scale}
+	return ReturnValue{Name: name, Oid: t.Oid, Width: t.Width, Scale: t.Scale, Charset: t.Charset}
 }
 
 func (v ReturnValue) Type() types.Type {
-	return types.New(v.Oid, v.Width, v.Scale)
+	return types.NewWithCharset(v.Oid, v.Width, v.Scale, v.Charset)
 }
 
 // MultiReturnTypeName is the catalog rettype of a function that returns n
@@ -129,6 +130,16 @@ func (u *Udf) ReturnValues() ([]ReturnValue, error) {
 		values = body.Returns
 	case string(tree.SQL):
 		values = u.SQLReturns
+	case udf.LanguagePython:
+		if u.PythonReturnValues != nil {
+			values = u.PythonReturnValues
+			break
+		}
+		body, err := DecodePythonRoutineBody(u.Body)
+		if err != nil {
+			return nil, err
+		}
+		values = body.ReturnValues()
 	default:
 		return nil, moerr.NewNotSupportedNoCtxf("%s function returning several values", u.Language)
 	}

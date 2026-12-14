@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -67,6 +68,34 @@ func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) 
 		require.NoError(c.t, err)
 		u := &function.Udf{Language: "sql", RetType: function.MultiReturnTypeName(2)}
 		require.NoError(c.t, u.SetCatalogBody(body))
+		return u, nil
+	case "pv":
+		argument, err := function.NewPythonTypeDescriptor(i64)
+		require.NoError(c.t, err)
+		source := "def h(ctx, a): return (a, str(a))"
+		environment, err := udf.PythonEnvironmentDigest()
+		require.NoError(c.t, err)
+		body := function.PythonRoutineBody{
+			DefinitionSchemaVersion: udf.PythonDefinitionSchemaVersion,
+			Handler:                 "h",
+			Source:                  source,
+			Mode:                    "SCALAR",
+			NullPolicy:              udf.NullCallHandler,
+			ABIContract:             udf.PythonABIContract,
+			AdapterVersion:          udf.PythonAdapterVersion,
+			ArtifactDigest:          udf.PythonInlineArtifactDigest("h", source),
+			EnvironmentDigest:       environment,
+			SDKVersion:              udf.PythonSDKVersion,
+			ArgTypes:                []function.PythonTypeDescriptor{argument},
+		}
+		require.NoError(c.t, body.SetReturnValues([]function.ReturnValue{
+			function.NewReturnValue("total", i64), function.NewReturnValue("label", vc)}))
+		raw, err := json.Marshal(body)
+		require.NoError(c.t, err)
+		u := &function.Udf{Language: udf.LanguagePython, Body: string(raw), RetType: function.MultiReturnTypeName(2),
+			Args: []*function.Arg{{Name: "a", Type: "bigint"}}}
+		u.FunctionID, u.DatabaseID, u.Revision, u.NamespaceVersion = 1, 1, 1, 1
+		require.NoError(c.t, u.LoadPythonTypeContract())
 		return u, nil
 	case "sv":
 		raw, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(a): return a"))
@@ -194,4 +223,24 @@ func TestBindSQLValueOf(t *testing.T) {
 		_, err := buildMultiValuePlanWithSQLBody(t, "select qv(n_nationkey).lo from nation", body)
 		require.ErrorContains(t, err, msg, body)
 	}
+}
+
+func TestBindPythonValueOf(t *testing.T) {
+	for k, want := range []types.T{types.T_int64, types.T_varchar} {
+		for _, form := range []string{"pv(n_nationkey)." + []string{"1", "2"}[k], "pv(n_nationkey)." + []string{"total", "label"}[k]} {
+			built, err := buildMultiValuePlan(t, "select "+form+" from nation")
+			require.NoError(t, err, form)
+			project := built.GetQuery().Nodes[built.GetQuery().Steps[0]].ProjectList[0]
+			require.Equal(t, int32(want), project.Typ.Id, form)
+			call := project.GetF()
+			require.NotNil(t, call.RoutineCall, form)
+			require.Equal(t, int32(want), call.RoutineCall.ReturnType.Id, form)
+			require.Equal(t, int32(k+1), call.ValueIndex, form)
+			require.Len(t, call.ReturnTypes, 2, form)
+		}
+	}
+	_, err := buildMultiValuePlan(t, "select pv(n_nationkey) from nation")
+	require.ErrorContains(t, err, "use pv(...).k to pick one")
+	_, err = buildMultiValuePlan(t, "select pv(n_nationkey).sum from nation")
+	require.ErrorContains(t, err, "its values are total, label")
 }
