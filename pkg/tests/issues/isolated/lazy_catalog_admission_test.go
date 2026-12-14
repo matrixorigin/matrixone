@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/stretchr/testify/require"
 )
@@ -62,6 +63,39 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 		return db
 	}
 	sys0, sys1 := open(t, 0, "dump"), open(t, 1, "dump")
+	// Park the real tenant pull. A snapshot on the other CN must finish
+	// before we resume it, without relying on a timing comparison.
+	duringColdPull := func(t *testing.T, db *sql.DB, query string) (err error) {
+		t.Helper()
+		if fault.Enable() {
+			defer fault.Disable()
+		}
+		const gate, waiters = "catalog_activation_gap_pull", "admission_catalog_waiters"
+		require.NoError(t, fault.AddFaultPoint(ctx, waiters, ":::", "GETWAITERS", 0, gate, false))
+		defer fault.RemoveFaultPoint(context.Background(), waiters)
+		require.NoError(t, fault.AddFaultPoint(ctx, gate, "1:1::", "WAIT", 0, "", false))
+		done := make(chan error, 1)
+		defer func() {
+			// Removing WAIT releases the worker, including on FailNow.
+			_, _ = fault.RemoveFaultPoint(context.Background(), gate)
+			err = <-done
+		}()
+		go func() {
+			_, execErr := db.ExecContext(ctx, query)
+			done <- execErr
+		}()
+		parked := func() bool {
+			n, _, _ := fault.TriggerFault(waiters)
+			return n == 1
+		}
+		require.Eventually(t, parked, 10*time.Second, 10*time.Millisecond)
+		probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		execSQLRequire(t, probe, sys0, "create snapshot lazy_independent for account")
+		execSQLRequire(t, probe, sys0, "drop snapshot lazy_independent")
+		require.True(t, parked())
+		return nil
+	}
 	cn1, err := cluster.GetCNService(1)
 	require.NoError(t, err)
 	eng1 := cn1.RawService().(cnservice.Service).GetEngine().(*disttae.Engine)
@@ -74,8 +108,11 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 	}
 	defer func() {
 		for _, q := range []string{
+			"drop snapshot if exists lazy_independent",
 			"drop pitr if exists lazy_account_pitr",
 			"drop account if exists lazy_pitr_owner",
+			"drop account if exists lazy_pub_owner",
+			"drop account if exists lazy_ccpr_owner",
 			"drop account if exists lazy_catalog_reader_owner",
 			"drop account if exists lazy_remote_owner",
 			"drop snapshot if exists lazy_admission_snapshot",
@@ -135,6 +172,42 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 		check("select count(*) from mo_catalog.mo_tables where account_id=%d and reldatabase='lazy_catalog_reader_db' and relname='two'", 0)
 	})
 
+	t.Run("publication commands activate only the catalog they read", func(t *testing.T) {
+		makeSource := func(name, subscriber string) uint32 {
+			t.Helper()
+			execSQLRequire(t, ctx, sys0, "create account "+name+" admin_name 'admin' identified by '111'")
+			owner := open(t, 0, name+"#admin#accountadmin")
+			execSQLRequire(t, ctx, owner, "create database src")
+			execSQLRequire(t, ctx, owner, "create table src.t(id int primary key)")
+			execSQLRequire(t, ctx, owner, "create publication pub database * account "+subscriber)
+			return accountID(t, name)
+		}
+		ready := func(id uint32) bool {
+			return eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp())
+		}
+		ccpr := makeSource("lazy_ccpr_owner", "sys")
+		source := makeSource("lazy_pub_owner", "lazy_ccpr_owner")
+		require.False(t, ready(ccpr))
+		require.False(t, ready(source))
+
+		var db string
+		const getDBs = "__++__internal_get_databases - "
+		err := sys1.QueryRowContext(ctx, getDBs+"lazy_pub_owner pub account - -").Scan(&db)
+		require.ErrorContains(t, err, "does not have permission")
+		require.NoError(t, sys1.QueryRowContext(ctx, getDBs+"lazy_ccpr_owner pub database src -").Scan(&db))
+		require.Equal(t, "src", db)
+		require.False(t, ready(ccpr), "an echoed database name requires no source catalog")
+		require.NoError(t, sys1.QueryRowContext(ctx, getDBs+"lazy_ccpr_owner pub account - -").Scan(&db))
+		require.Equal(t, "src", db)
+		require.True(t, ready(ccpr))
+		require.False(t, ready(source), "denied access and unrelated subscriptions must not warm this source")
+
+		reader := open(t, 1, "lazy_ccpr_owner#admin#accountadmin")
+		require.NoError(t, duringColdPull(t, reader, "create snapshot pub_snap for table src t from lazy_pub_owner publication pub"))
+		require.True(t, ready(source))
+		execSQLRequire(t, ctx, reader, "drop snapshot pub_snap from lazy_pub_owner publication pub")
+	})
+
 	t.Run("snapshot activates a cold owner", func(t *testing.T) {
 		execSQLRequire(t, ctx, sys0, "create account lazy_snapshot_owner admin_name 'admin' identified by '111'")
 		tenant := open(t, 0, "lazy_snapshot_owner#admin#accountadmin")
@@ -147,7 +220,21 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 		}
 		id := accountID(t, "lazy_snapshot_owner")
 		require.False(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
-		execSQLRequire(t, ctx, sys1, "create snapshot lazy_admission_snapshot for account lazy_snapshot_owner")
+		setQuota := func(n int) {
+			t.Helper()
+			execSQLRequire(t, ctx, sys1, fmt.Sprintf("select mo_feature_limit_upsert(%d,'snapshot','account',%d)", id, n))
+		}
+		const create = "create snapshot lazy_admission_snapshot for account lazy_snapshot_owner"
+		setQuota(0)
+		_, err := sys1.ExecContext(ctx, create)
+		require.ErrorContains(t, err, "disabled for account")
+		require.False(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
+		setQuota(-1)
+		execSQLRequire(t, ctx, sys1, create)
+		require.False(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
+		execSQLRequire(t, ctx, sys1, "drop snapshot lazy_admission_snapshot")
+		setQuota(1)
+		require.NoError(t, duringColdPull(t, sys1, create))
 		require.True(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
 		execSQLRequire(t, ctx, tenant, "insert into lazy_admission_db.t values(2)")
 		require.NoError(t, tenant.Close())
@@ -208,7 +295,7 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 		execSQLRequire(t, ctx, sys0, fmt.Sprintf("select mo_feature_limit_upsert(%d,'branch','',1)", id))
 		execSQLRequire(t, ctx, sys0, "data branch create table lazy_quota_target.first_branch from lazy_quota_source.base{snapshot='lazy_quota_source_snapshot'} to account lazy_quota_owner")
 		require.False(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
-		_, err := sys1.ExecContext(ctx,
+		err := duringColdPull(t, sys1,
 			"data branch create table lazy_quota_target.second_branch from lazy_quota_source.base{snapshot='lazy_quota_source_snapshot'} to account lazy_quota_owner")
 		require.ErrorContains(t, err, "limit of 1")
 		var count int

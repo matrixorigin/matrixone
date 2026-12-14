@@ -26,7 +26,7 @@
 
 ## Flow 2：运行中新增 account X
 
-**A. 触发**：`AuthenticateUser` → `tenant.SetTenantID(X)` 后 → `ActivateTenantCatalog(ctx, X)`。
+**A. 触发**：`AuthenticateUser` 确定账户 ID 后取得目录；登录失败立即归还，成功由会话持有。
 
 **B. CN 侧**：
 1. X 已 ready → 返回。
@@ -40,7 +40,7 @@
 **D. CN 落地**：
 1. Apply tails → `PartitionState`。
 2. `WaitLogTailAppliedAt(targetTS)` → `replayTS`。
-3. `replayCatalogCacheAt(..., [X])` → 校验 seq → drain `accountDCA[X]` → 再校验 seq → `readyTS` → `ready`。tail apply/replay 失败或 seq 被 reset 时不得发布 ready。
+3. `replayCatalogCacheInto(..., [X], ...)` → 校验 seq → drain `accountDCA[X]` → 再校验 seq → `readyTS` → `ready`。tail apply/replay 失败或 seq 被 reset 时不得发布 ready。
 
 **E. 期间 push**：`PartitionState` 正常更新；X 的 cache apply 进 `accountDCA`。
 
@@ -50,6 +50,7 @@
 
 - TN publish：object/metadata 全局推进；row-level delta 只对 `sys ∪ activeCatalogAccounts` 放行。
 - CN：ready account 正常更新 PS + cache。
+- 启用[空闲卸载](lazy_catalog_cache_idle_eviction.md)时，已卸载账户只更新 PS，并从 `wantedAccounts` 移除。同流再访问在已分发水位重建，补完 DCA 才发布 ready；重连后按需重新订阅。
 - `CanServeAccount(X, ts)` = `globalCanServe(ts) && readyTS[X] exists && ts >= readyTS[X]`。
 
 ---
@@ -66,7 +67,7 @@
 
 ## Flow 5：目录读取与存储回退
 
-登录和已知目标的跨账户业务入口先通过 `ActivateTenantCatalog(X)` 激活目标，再读取其目录。
+登录和已知目标的跨账户业务入口先通过 `AcquireTenantCatalog` 持有所需目录，在最后一次使用后归还。
 sys 直接查三表时不会触发激活。依赖其他租户的元数据时，用户须先在当前 CN 主动激活相应租户；
 否则结果可能不完整，见[使用限制](lazy_catalog_load_for_cn.plan.md#使用限制sys-直接读取跨租户目录)。
 当事务 snapshot 不在 CatalogCache 的可服务范围时，engine 退回 `loadTableFromStorage()`：
@@ -86,8 +87,7 @@ sys 直接查三表时不会触发激活。依赖其他租户的元数据时，�
 
 1. `doActivateTenantCatalog` 等待 `respCh` → reconnect → `resetAllStates()` 发送 nil。
 2. Sentinel `errActivationInterruptedByReconnect` → 回退 `catching_up → inactive`。
-3. `ActivateTenantCatalog` 指数退避重试（500ms/1s/2s/4s，最多 4 次）。
-4. 所有 goroutine 独立重试，sync.Map 自动选举新 leader。
+3. CN 保留同一账户的共享激活任务，指数退避重试（500ms/1s/2s/4s，最多 4 次）。等待者取消只结束自己的等待。
 
 ---
 
@@ -98,6 +98,8 @@ entry 到达
   ├─ PartitionState 无条件更新
   ├─ 非 lazy catalog table → return
   ├─ Global DCA buffering? → 缓冲（startup/reconnect）
+  ├─ 正在卸载、已卸载或等待恢复订阅？→ 不写 cache
+  ├─ 正在本地重建？→ 暂存本轮重建的增量
   ├─ Account catching_up? → accountDCA[X]
   └─ 直接 apply
 ```
@@ -112,4 +114,4 @@ entry 到达
 | 新增 account | PS 补到 targetTS → replayTS → replay → drain DCA → ready |
 | reconnect | wanted ∪ {0} → reconnectReplayTS → 批量 replay → 批量 ready |
 | 存储回退 | CanServe=false → mo_catalog 短路 + accountId=0 → 读 PS 快照 |
-| reconnect 打断 | nil response → sentinel → 退避重试 → 新 leader |
+| reconnect 打断 | 旧请求失效 → 原共享任务退避重试 |

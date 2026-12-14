@@ -43,3 +43,14 @@ func ensurePublicationInternalCmdAccess(ctx context.Context, ses FeSession, cmd 
 		cmd,
 	)
 }
+
+// A CCPR command can land on a different CN from the preceding command.
+// Pin only the authorized account, and only for commands that read its catalog.
+func acquirePublicationRead(ctx context.Context, ses FeSession, bh BackgroundExec, account, publication string) (uint32, func(), error) {
+	id, _, err := GetAccountIDFromPublication(ctx, bh, account, publication, ses.GetTenantInfo().GetTenant())
+	if err != nil {
+		return 0, nil, err
+	}
+	release, err := acquireAccountCatalog(ctx, ses, uint32(id))
+	return uint32(id), release, err
+}

@@ -54,8 +54,9 @@ func checkSnapshotQuota(
 	accountID uint32,
 	increment int64,
 	level string,
+	prepared *accountCatalogPin,
 ) (err error) {
-	return featureLimitCheckerForAccount(ctx, ses, bh, featureCodeSnapshot, level, accountName, accountID, increment)
+	return featureLimitCheckerForAccount(ctx, ses, bh, featureCodeSnapshot, level, accountName, accountID, increment, prepared)
 }
 
 func checkBranchQuotaForAccount(
@@ -65,9 +66,10 @@ func checkBranchQuotaForAccount(
 	accountName string,
 	accountID uint32,
 	increment int64,
+	prepared *accountCatalogPin,
 ) error {
 	return featureLimitCheckerForAccount(
-		ctx, ses, bh, featureCodeBranch, "", accountName, accountID, increment,
+		ctx, ses, bh, featureCodeBranch, "", accountName, accountID, increment, prepared,
 	)
 }
 
@@ -96,6 +98,7 @@ func featureLimitCheckerForAccount(
 	accName string,
 	accId uint32,
 	increment int64,
+	prepared *accountCatalogPin,
 ) (err error) {
 	var (
 		limitQuota int64
@@ -112,13 +115,19 @@ func featureLimitCheckerForAccount(
 	// Feature limits are admission-control state. The owning mutation installs
 	// its TN-ordered catalog frontier before writing the shared lifecycle gate;
 	// do not advance that transaction snapshot again after the write.
-	limitQuota, err = queryQuota(ctx, ses, bh, accId, featureCode, featureScope)
+	if prepared != nil && prepared.accountID != accId {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	limitQuota, err = queryQuota(ctx, ses, bh, accId, featureCode, featureScope, true)
 	if err != nil {
 		return err
 	}
-	// Cross-account admission reads tenant catalog rows without authenticating
-	// as that tenant. Activate before the quota lock installs its read frontier.
-	if limitQuota > 0 {
+	// A newly finite quota must not start a cold pull under the lifecycle lock.
+	if limitQuota > 0 && prepared != nil {
+		if prepared.release == nil {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+	} else if limitQuota > 0 {
 		var releaseTarget func()
 		if releaseTarget, err = acquireAccountCatalog(ctx, ses, accId); err != nil {
 			return err
@@ -376,6 +385,7 @@ func queryQuota(
 	accId uint32,
 	code string,
 	scope string,
+	initMissing bool,
 ) (quota int64, err error) {
 
 	var (
@@ -427,6 +437,9 @@ func queryQuota(
 
 		if accId == sysAccountID {
 			quota = defaultFeatureLimitForSys
+		}
+		if !initMissing {
+			return quota, nil
 		}
 
 		sql = fmt.Sprintf(

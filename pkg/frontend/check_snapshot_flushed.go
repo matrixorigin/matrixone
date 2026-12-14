@@ -81,23 +81,20 @@ func handleInternalCheckSnapshotFlushed(ses FeSession, execCtx *ExecCtx, cmd *In
 	bh := ses.GetShareTxnBackgroundExec(ctx, false)
 	defer bh.Close()
 
-	// Get current account name
-	currentAccount := ses.GetTenantInfo().GetTenant()
-
 	// Step 1: Check permission via publication and get authorized account
-	accountId, _, err := getAccountFromPublicationFunc(ctx, bh, subscriptionAccountName, publicationName, currentAccount)
+	accountId, release, err := acquirePublicationRead(ctx, ses, bh, subscriptionAccountName, publicationName)
 	if err != nil {
 		return err
 	}
+	defer release()
 
-	// Use the authorized account context for snapshot query
-	ctx = defines.AttachAccountId(ctx, uint32(accountId))
+	ctx = defines.AttachAccountId(ctx, accountId)
 
 	logutil.Info("internal_check_snapshot_flushed using authorized account via publication",
 		zap.String("snapshot_name", snapshotName),
 		zap.String("subscription_account_name", subscriptionAccountName),
 		zap.String("publication_name", publicationName),
-		zap.Uint64("account_id", accountId),
+		zap.Uint32("account_id", accountId),
 	)
 
 	// Step 2: Get snapshot record
@@ -173,23 +170,20 @@ func doCheckSnapshotFlushed(ctx context.Context, ses *Session, stmt *tree.CheckS
 		return moerr.NewInternalError(ctx, "publication account name and publication name are required for CHECK SNAPSHOT FLUSHED")
 	}
 
-	// Get current account name
-	currentAccount := ses.GetTenantInfo().GetTenant()
-
 	// Step 1: Check permission via publication and get authorized account
-	accountId, _, err := getAccountFromPublicationFunc(ctx, bh, accountName, publicationName, currentAccount)
+	accountId, release, err := acquirePublicationRead(ctx, ses, bh, accountName, publicationName)
 	if err != nil {
 		return err
 	}
+	defer release()
 
-	// Use the authorized account context for snapshot query
-	ctx = defines.AttachAccountId(ctx, uint32(accountId))
+	ctx = defines.AttachAccountId(ctx, accountId)
 
 	logutil.Info("check_snapshot_flushed using authorized account via publication",
 		zap.String("snapshot_name", snapshotName),
 		zap.String("account_name", accountName),
 		zap.String("publication_name", publicationName),
-		zap.Uint64("account_id", accountId),
+		zap.Uint32("account_id", accountId),
 	)
 
 	// Step 2: Get snapshot record

@@ -160,6 +160,11 @@ func handleObjectList(
 	if err != nil {
 		return err
 	}
+	release, err := acquireAccountCatalog(ctx, ses, uint32(accountID))
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	// Use the authorized account context for execution
 	ctx = defines.AttachAccountId(ctx, uint32(accountID))
@@ -531,17 +536,14 @@ func handleInternalObjectList(ses FeSession, execCtx *ExecCtx, ic *InternalCmdOb
 	bh := session.GetShareTxnBackgroundExec(ctx, false)
 	defer bh.Close()
 
-	// Get current account name
-	currentAccount := ses.GetTenantInfo().GetTenant()
-
 	// Step 1: Check permission via publication and get authorized account
-	accountID, _, err := GetAccountIDFromPublication(ctx, bh, ic.subscriptionAccountName, ic.publicationName, currentAccount)
+	accountID, release, err := acquirePublicationRead(ctx, ses, bh, ic.subscriptionAccountName, ic.publicationName)
 	if err != nil {
 		return err
 	}
+	defer release()
 
-	// Use the authorized account context for execution
-	ctx = defines.AttachAccountId(ctx, uint32(accountID))
+	ctx = defines.AttachAccountId(ctx, accountID)
 
 	// Step 2: Get snapshot covered scope (database name, table name, level)
 	scope, _, err := GetSnapshotCoveredScope(ctx, bh, ic.snapshotName)

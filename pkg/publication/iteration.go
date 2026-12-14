@@ -1240,6 +1240,15 @@ func ExecuteIteration(
 	// Declare syncProtectionJobID here so it can be accessed in defer
 	var syncProtectionJobID string
 
+	// The worker may run on a different CN than CREATE ... FROM. Pin the
+	// downstream catalog from its first local use through commit or rollback.
+	var releaseCatalog func()
+	defer func() {
+		if releaseCatalog != nil {
+			releaseCatalog()
+		}
+	}()
+
 	needFlushCCPRLog := true
 	defer func() {
 		injectCommitFailed := false
@@ -1413,6 +1422,10 @@ func ExecuteIteration(
 
 	iterationCtx.IsStale = isStale(iterationCtx.ErrorMetadata)
 	if iterationCtx.IsStale {
+		releaseCatalog, err = engine.AcquireTenantCatalog(ctx, cnEngine, iterationCtx.SrcInfo.AccountID)
+		if err != nil {
+			return err
+		}
 		if err = CleanPrevData(ctx, cnEngine, iterationCtx.LocalExecutor, iterationCtx.LocalTxn, taskID, iterationCtx.SrcInfo.AccountID); err != nil {
 			err = moerr.NewInternalErrorf(ctx, "failed to clean previous data: %v", err)
 			return
@@ -1461,7 +1474,13 @@ func ExecuteIteration(
 		zap.Int64("prev_snapshot_ts", iterationCtx.PrevSnapshotTS.Physical()),
 	)
 
-	// TODO: Find the table that created the snapshot, get objectlist snapshot, need current snapshot
+	// Normal iterations need no local tenant catalog while waiting for flush.
+	if releaseCatalog == nil {
+		releaseCatalog, err = engine.AcquireTenantCatalog(ctx, cnEngine, iterationCtx.SrcInfo.AccountID)
+		if err != nil {
+			return err
+		}
+	}
 	if err = ProcessDDLChanges(ctx, cnEngine, iterationCtx); err != nil {
 		err = moerr.NewInternalErrorf(ctx, "failed to process DDL changes: %v", err)
 		return

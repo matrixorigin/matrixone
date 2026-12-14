@@ -32,6 +32,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -48,7 +50,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -314,6 +315,8 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	defer bh.Close()
+	var sourcePin accountCatalogPin
+	defer sourcePin.close()
 	err = bh.Exec(ctx, "begin;")
 	defer func() {
 		err = finishTxn(ctx, bh, err)
@@ -396,16 +399,31 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 	// here with fromPublication set and skip the statement-account duplicate
 	// check exactly like today's explicit form; the recorded artifact lives
 	// under the physical owner (design §4.4 step 8).
+	var quotaPin *accountCatalogPin
 	if !fromPublication {
 		if err = checkAccessAndName(); err != nil || snapshotExist {
 			return err
+		}
+		if target := string(stmt.Object.ObjName); snapshotLevel == tree.SNAPSHOTLEVELACCOUNT &&
+			currentAccount == sysAccountName && target != "" && target != currentAccount {
+			quotaPin, err = sourcePin.prepareAccountSnapshotQuota(ctx, ses, bh, target)
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		quotaPin = &sourcePin
+		if !localSnapshot {
+			if err = sourcePin.prepareSnapshotCatalog(ctx, ses, bh, pubAccountName, pubName, false); err != nil {
+				return err
+			}
 		}
 	}
 	if localSnapshot {
 		if fromPublication {
 			// The publisher identity is provisional until the P row is locked
 			// and checked again after the applied catalog frontier.
-			pubBinding, err = resolveSnapshotPublicationBinding(
+			pubBinding, err = sourcePin.resolveSnapshotPublicationBinding(
 				ctx, bh, tenantInfo.GetTenantID(), tenantInfo.GetTenant(), pubAccountName, pubName)
 			if err != nil {
 				return err
@@ -471,7 +489,7 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 			// publication row and, for the alias form, the subscriber
 			// binding are re-derived after the applied catalog frontier;
 			// drift fails closed before any write.
-			if err = revalidateSnapshotPublicationBinding(ctx, bh, pubBinding); err != nil {
+			if err = sourcePin.revalidateSnapshotPublicationBinding(ctx, bh, pubBinding); err != nil {
 				return err
 			}
 		} else {
@@ -484,6 +502,9 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 			}
 			currentAccount = accountName
 			ownerAccountID = uint32(accountID)
+			if err = sourcePin.holdAdmittedTarget(ctx, bh, ownerAccountID); err != nil {
+				return err
+			}
 			ctx = defines.AttachAccountId(ctx, ownerAccountID)
 		}
 		if err = checkAccessAndName(); err != nil || snapshotExist {
@@ -496,26 +517,10 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 			snapshotForAccount = currentAccount
 		}
 		if currentAccount == sysAccountName && snapshotForAccount != sysAccountName {
-			lookupSQL, lookupErr := getSqlForCheckTenant(ctx, snapshotForAccount)
-			if lookupErr != nil {
-				return lookupErr
-			}
-			bh.ClearExecResultSet()
-			if err = bh.Exec(ctx, lookupSQL); err != nil {
+			ownerAccountID, err = snapshotTargetAccountID(ctx, ses, bh, snapshotForAccount)
+			if err != nil {
 				return err
 			}
-			results, lookupErr := getResultSet(ctx, bh)
-			if lookupErr != nil {
-				return lookupErr
-			}
-			if !execResultArrayHasData(results) {
-				return moerr.NewInternalErrorf(ctx, "account %s does not exist", snapshotForAccount)
-			}
-			accountID, lookupErr := results[0].GetUint64(ctx, 0, 0)
-			if lookupErr != nil {
-				return lookupErr
-			}
-			ownerAccountID = uint32(accountID)
 		}
 	}
 	// Keep quota admission and snapshot publication in the same serialized
@@ -526,7 +531,7 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 		if snapshotLevel == tree.SNAPSHOTLEVELACCOUNT {
 			ownerName = snapshotForAccount
 		}
-		if err = checkSnapshotQuota(ctx, ses, bh, ownerName, ownerAccountID, 1, snapshotLevel.String()); err != nil {
+		if err = checkSnapshotQuota(ctx, ses, bh, ownerName, ownerAccountID, 1, snapshotLevel.String(), quotaPin); err != nil {
 			return err
 		}
 	}
@@ -735,6 +740,51 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 	return err
 }
 
+// Sys can create a snapshot on behalf of an account without reading its
+// catalog, unless counting its mo_snapshots for a finite quota. This probe
+// must not initialize a quota row before taking the lifecycle lock.
+func (p *accountCatalogPin) prepareAccountSnapshotQuota(
+	ctx context.Context, ses *Session, bh BackgroundExec, target string,
+) (*accountCatalogPin, error) {
+	eng := sessionCatalogEngine(ses)
+	if eng == nil || eng.HasFullCatalogSubscription() {
+		return nil, nil
+	}
+	id, err := snapshotTargetAccountID(ctx, ses, bh, target)
+	if err != nil {
+		return nil, err
+	}
+	// Readiness only skips a speculative quota read. The pin, not this
+	// observation, protects the actual count after admission.
+	if !eng.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()) {
+		quota, err := queryQuota(ctx, ses, bh, id, featureCodeSnapshot, "account", false)
+		if err != nil {
+			return nil, err
+		}
+		if quota <= 0 {
+			p.accountID = id
+			return p, nil
+		}
+	}
+	return p, p.hold(ctx, bh, id)
+}
+
+func snapshotTargetAccountID(ctx context.Context, ses *Session, bh BackgroundExec, name string) (uint32, error) {
+	if err := inputNameIsInvalid(ctx, name); err != nil {
+		return 0, err
+	}
+	query := "select account_id from mo_catalog.mo_account where account_name = " + quoteSQLStringLiteral(name)
+	result, err := runSql(defines.AttachAccountId(ctx, sysAccountID), ses, bh, query, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer result.Close()
+	if len(result.Batches) == 0 || result.Batches[0].RowCount() == 0 {
+		return 0, moerr.NewInternalErrorf(ctx, "account %s does not exist", name)
+	}
+	return uint32(vector.GetFixedAtWithTypeCheck[int32](result.Batches[0].Vecs[0], 0)), nil
+}
+
 func doCheckCreateSnapshotPriv(ctx context.Context, currentAccount string, stmt *tree.CreateSnapShot) error {
 	var err error
 	snapshotLevel := stmt.Object.SLevel.Level
@@ -761,6 +811,8 @@ func doDropSnapshot(ctx context.Context, ses *Session, stmt *tree.DropSnapShot) 
 	var snapshotExist bool
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	defer bh.Close()
+	var sourcePin accountCatalogPin
+	defer sourcePin.close()
 
 	// check create stage priv
 	// only admin can drop snapshot for himself
@@ -776,23 +828,27 @@ func doDropSnapshot(ctx context.Context, ses *Session, stmt *tree.DropSnapShot) 
 	if err != nil {
 		return err
 	}
+	pubAccountName := string(stmt.AccountName)
+	pubName := string(stmt.PubName)
+	fromPublication := pubAccountName != "" && pubName != ""
+	if fromPublication {
+		if err = sourcePin.prepareSnapshotCatalog(ctx, ses, bh, pubAccountName, pubName, true); err != nil {
+			return err
+		}
+	}
 	if err = lockDataBranchLineageOwnerLifecycle(ctx, bh); err != nil {
 		return err
 	}
 
-	// Handle publication-based drop
-	pubAccountName := string(stmt.AccountName)
-	pubName := string(stmt.PubName)
-
 	var dropPubRow *snapshotPublicationRow
 	var dropPhysID uint32
-	if len(pubAccountName) > 0 && len(pubName) > 0 {
+	if fromPublication {
 		tenantInfo := ses.GetTenantInfo()
 		currentAccount := tenantInfo.GetTenant()
 		// The authorization spine is unchanged (generation + the FOR UPDATE
 		// membership row); the resolved owner is the shape-aware physical
 		// source with the shared foreign-source gate (design §4.5 step 1).
-		dropPubRow, dropPhysID, err = lockPublicationSnapshotOwner(
+		dropPubRow, dropPhysID, err = sourcePin.lockPublicationSnapshotOwner(
 			ctx, bh, pubAccountName, pubName, currentAccount, tenantInfo.GetTenantID())
 		if err != nil {
 			return err
@@ -916,24 +972,6 @@ func shouldInvalidateTimestampSnapshotBindings(
 		}
 	}
 	return true, nil
-}
-
-func acquireAccountCatalog(ctx context.Context, ses FeSession, accountID uint32) (func(), error) {
-	if accountID != 0 {
-		if h := ses.GetTxnHandler(); h != nil {
-			return engine.AcquireTenantCatalog(ctx, h.GetStorage(), accountID)
-		}
-	}
-	return func() {}, nil
-}
-
-func ensureAccountCatalogHistory(ctx context.Context, ses FeSession, id uint32, at timestamp.Timestamp) error {
-	if id != 0 {
-		if h := ses.GetTxnHandler(); h != nil {
-			return engine.EnsureTenantCatalogHistory(ctx, h.GetStorage(), id, at)
-		}
-	}
-	return nil
 }
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
@@ -4846,23 +4884,18 @@ func handleGetSnapshotTs(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetSnap
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 
-	// Get current account name
-	currentAccount := ses.GetTenantInfo().GetTenant()
-
-	// Step 1: Check permission via publication and get authorized account
-	accountID, _, err := GetAccountIDFromPublication(ctx, bh, ic.accountName, ic.publicationName, currentAccount)
+	accountID, release, err := acquirePublicationRead(ctx, ses, bh, ic.accountName, ic.publicationName)
 	if err != nil {
 		return err
 	}
+	defer release()
 
-	// Step 2: Get snapshot ts using authorized account context
-	snapshotCtx := defines.AttachAccountId(ctx, uint32(accountID))
+	snapshotCtx := defines.AttachAccountId(ctx, accountID)
 	snapshotTs, err := GetSnapshotTsByName(snapshotCtx, bh, ic.snapshotName)
 	if err != nil {
 		return err
 	}
 
-	// Step 3: Build result set
 	col := new(MysqlColumn)
 	col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
 	col.SetName("snapshotts")
@@ -4877,6 +4910,14 @@ func handleGetSnapshotTs(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetSnap
 	return nil
 }
 
+// CCPR uses "-" as a placeholder for the current catalog.
+func publicationSnapshotTS(ctx context.Context, bh BackgroundExec, name string) (int64, error) {
+	if name == "" || name == "-" {
+		return 0, nil
+	}
+	return GetSnapshotTsByName(ctx, bh, name)
+}
+
 // handleGetDatabases handles the internal command getdatabases
 // It checks permission via publication and returns database names covered by the snapshot
 func handleGetDatabases(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetDatabases) error {
@@ -4887,29 +4928,27 @@ func handleGetDatabases(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetDatab
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 
-	// Get current account name
-	currentAccount := ses.GetTenantInfo().GetTenant()
-
-	// Step 1: Check permission via publication and get authorized account
-	accountID, _, err := GetAccountIDFromPublication(ctx, bh, ic.accountName, ic.publicationName, currentAccount)
+	// A current, explicitly named database is echoed after authorization:
+	// neither mo_snapshots nor mo_database needs to be read.
+	accountID, _, err := GetAccountIDFromPublication(ctx, bh, ic.accountName, ic.publicationName, ses.GetTenantInfo().GetTenant())
 	if err != nil {
 		return err
 	}
-
-	// Step 2: Get snapshot ts using authorized account context - if snapshot name is empty or "-", use current timestamp (0)
-	snapshotCtx := defines.AttachAccountId(ctx, uint32(accountID))
+	named := ic.level == "database" || ic.level == "table"
 	var snapshotTs int64
-	if ic.snapshotName == "" || ic.snapshotName == "-" {
-		// Use 0 to indicate current timestamp
-		snapshotTs = 0
-	} else {
-		snapshotTs, err = GetSnapshotTsByName(snapshotCtx, bh, ic.snapshotName)
+	if !named || (ic.snapshotName != "" && ic.snapshotName != "-") {
+		release, err := acquireAccountCatalog(ctx, ses, uint32(accountID))
+		if err != nil {
+			return err
+		}
+		defer release()
+		ctx = defines.AttachAccountId(ctx, uint32(accountID))
+		snapshotTs, err = publicationSnapshotTS(ctx, bh, ic.snapshotName)
 		if err != nil {
 			return err
 		}
 	}
 
-	// Step 3: Build result set based on level, dbName, tableName
 	col := new(MysqlColumn)
 	col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
 	col.SetName("datname")
@@ -4919,7 +4958,7 @@ func handleGetDatabases(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetDatab
 
 	// For database or table level, directly use the provided dbName
 	// Note: "-" is used as placeholder for empty dbName in internal command
-	if ic.level == "database" || ic.level == "table" {
+	if named {
 		dbNameValue := ic.dbName
 		if dbNameValue == "-" {
 			dbNameValue = ""
@@ -4940,11 +4979,11 @@ func handleGetDatabases(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetDatab
 	}
 
 	bh.ClearExecResultSet()
-	if err = bh.Exec(snapshotCtx, dbSql); err != nil {
+	if err := bh.Exec(ctx, dbSql); err != nil {
 		return moerr.NewInternalErrorf(ctx, "failed to query databases: %v", err)
 	}
 
-	erArray, err := getResultSet(snapshotCtx, bh)
+	erArray, err := getResultSet(ctx, bh)
 	if err != nil {
 		return err
 	}
@@ -4979,29 +5018,19 @@ func handleGetMoIndexes(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetMoInd
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 
-	// Get current account name
-	currentAccount := ses.GetTenantInfo().GetTenant()
+	accountID, release, err := acquirePublicationRead(ctx, ses, bh, ic.subscriptionAccountName, ic.publicationName)
+	if err != nil {
+		return err
+	}
+	defer release()
 
-	// Step 1: Check permission via publication and get authorized account
-	accountID, _, err := GetAccountIDFromPublication(ctx, bh, ic.subscriptionAccountName, ic.publicationName, currentAccount)
+	snapshotCtx := defines.AttachAccountId(ctx, accountID)
+	snapshotTs, err := publicationSnapshotTS(snapshotCtx, bh, ic.snapshotName)
 	if err != nil {
 		return err
 	}
 
-	// Step 2: Get snapshot ts using authorized account context - if snapshot name is empty or "-", use current timestamp (0)
-	snapshotCtx := defines.AttachAccountId(ctx, uint32(accountID))
-	var snapshotTs int64
-	if ic.snapshotName == "" || ic.snapshotName == "-" {
-		// Use 0 to indicate current timestamp
-		snapshotTs = 0
-	} else {
-		snapshotTs, err = GetSnapshotTsByName(snapshotCtx, bh, ic.snapshotName)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Step 3: Query mo_indexes using the snapshot timestamp
+	// Query mo_indexes using the snapshot timestamp
 	var indexSql string
 	if snapshotTs == 0 {
 		// Use current timestamp - no MO_TS hint
@@ -5020,7 +5049,6 @@ func handleGetMoIndexes(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetMoInd
 		return err
 	}
 
-	// Step 4: Build result set
 	colTableId := new(MysqlColumn)
 	colTableId.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
 	colTableId.SetName("table_id")
@@ -5085,31 +5113,19 @@ func handleInternalGetDdl(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetDdl
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 
-	// Get current account name
-	currentAccount := ses.GetTenantInfo().GetTenant()
+	accountID, release, err := acquirePublicationRead(ctx, ses, bh, ic.subscriptionAccountName, ic.publicationName)
+	if err != nil {
+		return err
+	}
+	defer release()
 
-	// Step 1: Check permission via publication and get authorized account ID
-	accountID, _, err := GetAccountIDFromPublication(ctx, bh, ic.subscriptionAccountName, ic.publicationName, currentAccount)
+	snapshotCtx := defines.AttachAccountId(ctx, accountID)
+	snapshotTs, err := publicationSnapshotTS(snapshotCtx, bh, ic.snapshotName)
 	if err != nil {
 		return err
 	}
 
-	// Query mo_snapshots using the authorized account context
-	snapshotCtx := defines.AttachAccountId(ctx, uint32(accountID))
-
-	// Step 2: Get snapshot timestamp - if snapshot name is empty or "-", use current timestamp (0)
-	var snapshotTs int64
-	if ic.snapshotName == "" || ic.snapshotName == "-" {
-		// Use 0 to indicate current timestamp
-		snapshotTs = 0
-	} else {
-		snapshotTs, err = GetSnapshotTsByName(snapshotCtx, bh, ic.snapshotName)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Step 3: Get engine, mpool, and txn from session
+	// Get engine, mpool, and txn from session
 	session := ses.(*Session)
 	eng := session.GetTxnHandler().GetStorage()
 	if eng == nil {
@@ -5128,7 +5144,7 @@ func handleInternalGetDdl(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetDdl
 		return moerr.NewInternalError(ctx, "transaction is required for internal getddl")
 	}
 
-	// Step 4: Compute DDL batch with snapshot timestamp using provided dbName and tableName
+	// Compute DDL batch with snapshot timestamp using provided dbName and tableName
 	// Note: "-" is used as placeholder for empty values in internal command
 	dbNameValue := ic.dbName
 	if dbNameValue == "-" {
@@ -5144,11 +5160,8 @@ func handleInternalGetDdl(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGetDdl
 	}
 	defer resultBatch.Clean(mp)
 
-	// Step 5: Build MySQL result set
 	mrs := ses.GetMysqlResultSet()
 	BuildDdlMysqlResultSet(mrs)
-
-	// Step 6: Fill result set from batch
 	FillDdlMysqlResultSet(resultBatch, mrs)
 
 	return nil

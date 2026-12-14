@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/publication"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -331,7 +332,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 
 	// Check if this is account level publication (DATABASE *)
 	isAccountLevel := dbName == pubsub.TableAll
-	var sourcePin publicationCatalogPin
+	var sourcePin accountCatalogPin
 	defer sourcePin.close()
 
 	// For account level publication, skip database validation
@@ -641,7 +642,7 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 	}
 	databaseCtx := ctx
 	var dbId uint64
-	var sourcePin publicationCatalogPin
+	var sourcePin accountCatalogPin
 	defer sourcePin.close()
 	if dbName != pubsub.TableAll {
 		if _, ok := sysDatabases[dbName]; ok {
@@ -2578,7 +2579,7 @@ func doShowPublicationCoverage(ctx context.Context, ses *Session, spc *tree.Show
 		// For account level, we don't query tables since dbName is "*"
 		if !isAccountLevel {
 			owner := pubInfo.PubAccountId
-			var pin publicationCatalogPin
+			var pin accountCatalogPin
 			defer pin.close()
 			dbFilter := ""
 			if pubInfo.DbId != 0 {
@@ -2734,7 +2735,7 @@ func publicationTargetsAdmitForeignSource(
 // The publisher's own database wins; only when it does not exist is the
 // database searched among the target accounts, and such a foreign source is
 // restricted by publicationSourceOwnerAuthorized.
-func (p *publicationCatalogPin) resolvePublicationDatabaseByName(
+func (p *accountCatalogPin) resolvePublicationDatabaseByName(
 	ctx context.Context,
 	bh BackgroundExec,
 	dbName string,
@@ -2774,39 +2775,6 @@ func (p *publicationCatalogPin) resolvePublicationDatabaseByName(
 	}
 	dbId, dbType, err = databaseIDAndType(ctx, row, dbName)
 	return
-}
-
-func acquirePublicationCatalog(ctx context.Context, bh BackgroundExec, accountID uint32) (func(), error) {
-	if back, ok := bh.(*backExec); ok {
-		return acquireAccountCatalog(ctx, back.backSes, accountID)
-	}
-	return func() {}, nil
-}
-
-// A publication operation probes one candidate at a time. Keep the matched
-// source subscribed across reconnects until the caller finishes validating it.
-type publicationCatalogPin struct {
-	accountID uint32
-	release   func()
-}
-
-func (p *publicationCatalogPin) hold(ctx context.Context, bh BackgroundExec, id uint32) error {
-	if p.release != nil && p.accountID == id {
-		return nil
-	}
-	p.close()
-	release, err := acquirePublicationCatalog(ctx, bh, id)
-	if err == nil {
-		p.release, p.accountID = release, id
-	}
-	return err
-}
-
-func (p *publicationCatalogPin) close() {
-	if p.release != nil {
-		p.release()
-		p.release = nil
-	}
 }
 
 // An empty result is a catalog miss; SQL and decoding errors must not be
@@ -2881,12 +2849,12 @@ func getDbAccountIdAndTypeById(
 	targetAccounts string,
 	sourceHint *uint32,
 ) (accountId uint32, dbType string, err error) {
-	var pin publicationCatalogPin
+	var pin accountCatalogPin
 	defer pin.close()
 	return pin.resolvePublicationDatabaseByID(ctx, bh, dbName, dbId, publisherID, targetAccounts, sourceHint)
 }
 
-func (p *publicationCatalogPin) resolvePublicationDatabaseByID(
+func (p *accountCatalogPin) resolvePublicationDatabaseByID(
 	ctx context.Context, bh BackgroundExec, dbName string, dbId uint64, publisherID uint32,
 	targetAccounts string, sourceHint *uint32,
 ) (accountId uint32, dbType string, err error) {
@@ -2912,13 +2880,16 @@ func (p *publicationCatalogPin) resolvePublicationDatabaseByID(
 		}
 		return row, err
 	}
-	if sourceHint == nil && err == nil && row == nil && publisherID != sysAccountID {
+	// A pinned revalidation must never search other accounts under the
+	// snapshot lifecycle lock, including for rows predating the source hint.
+	probeOnMiss := sourceHint == nil && p.release == nil
+	if probeOnMiss && err == nil && row == nil && publisherID != sysAccountID {
 		row, err = lookupAfterActivation(publisherID)
 	}
 	// On a lazy CN a foreign source can be cold even when both publisher
 	// and subscriber are active. Only explicit targets are candidate owners;
 	// always recheck the persisted database ID, never just its name.
-	if sourceHint == nil && err == nil && row == nil && targetAccounts != pubsub.AccountAll {
+	if probeOnMiss && err == nil && row == nil && targetAccounts != pubsub.AccountAll {
 		for _, name := range pubsub.SplitAccounts(targetAccounts) {
 			account, lookupErr := publicationCatalogRow(systemCtx, bh, subscriptionPublisherAccountLookupSQL([]string{name}))
 			if lookupErr != nil {
@@ -3418,7 +3389,7 @@ func getAccountIdAndStatusByName(ctx context.Context, bh BackgroundExec, pubAcco
 	return
 }
 
-func (p *publicationCatalogPin) checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
+func (p *accountCatalogPin) checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
 	var subscriber string
 	if tenant := ses.GetTenantInfo(); tenant != nil {
 		subscriber = tenant.GetTenant()
@@ -3426,7 +3397,7 @@ func (p *publicationCatalogPin) checkSubscriptionValidCommon(ctx context.Context
 	return p.checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh)
 }
 
-func (p *publicationCatalogPin) checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscriber, subName, pubAccountName, pubName string, bh BackgroundExec) (subMeta *plan.SubscriptionMeta, err error) {
+func (p *accountCatalogPin) checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscriber, subName, pubAccountName, pubName string, bh BackgroundExec) (subMeta *plan.SubscriptionMeta, err error) {
 	start := time.Now()
 	defer func() {
 		v2.CheckSubValidDurationHistogram.Observe(time.Since(start).Seconds())
@@ -3496,7 +3467,7 @@ func (p *publicationCatalogPin) checkPublicationForSubscriber(ctx context.Contex
 }
 
 // A hint selects the catalog to activate, not the database or its grants.
-func (p *publicationCatalogPin) authorizedSource(ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, publisher uint32) (uint32, error) {
+func (p *accountCatalogPin) authorizedSource(ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, publisher uint32) (uint32, error) {
 	owner, _, err := p.resolvePublicationDatabaseByID(ctx, bh, pub.DbName, pub.DbId, publisher, pub.SubAccountsStr, pub.SourceAccountID)
 	if err != nil || pubsub.PublicationSourceOwnerAuthorized(publisher, owner, false) {
 		return owner, err
@@ -3525,7 +3496,7 @@ func checkSubscriptionValidForCreate(
 	subName, pubAccountName, pubName string,
 	bh BackgroundExec,
 ) (subMeta *plan.SubscriptionMeta, err error) {
-	var pin publicationCatalogPin
+	var pin accountCatalogPin
 	defer pin.close()
 	subMeta, err = pin.checkSubscriptionValidCommon(ctx, ses, subName, pubAccountName, pubName, bh)
 	if err != nil || subMeta == nil {
@@ -3677,7 +3648,7 @@ func checkSubscriptionValid(ctx context.Context, ses FeSession, dbName string, b
 // The data namespace supplies the alias and subscriber identity; the caller
 // still controls whether a cross-account snapshot can be accessed.
 func checkBoundSubscription(ctx context.Context, ses FeSession, sub *pubsub.SubInfo, authority BackgroundExec) (*plan.SubscriptionMeta, error) {
-	var pin publicationCatalogPin
+	var pin accountCatalogPin
 	defer pin.close()
 	subscriberID := uint32(sub.SubAccountId)
 	if tenant := ses.GetTenantInfo(); tenant != nil && subscriberID != tenant.GetTenantID() {
@@ -3803,13 +3774,26 @@ func getSqlForDbPubCount(ctx context.Context, dbName string) (string, error) {
 }
 
 func checkColExists(ctx context.Context, bh BackgroundExec, dbName, tblName, colName string) (exists bool, err error) {
-	// These compatibility checks describe sys-owned catalog tables, not the
-	// tenant rows stored in them. Include the leading catalog primary-key part
-	// so a check does not scan every tenant's column metadata.
-	sql := fmt.Sprintf("select 1 from mo_catalog.mo_columns where account_id = %d and att_database = '%s' and att_relname = '%s' and attname = '%s'", catalog.System_Account, dbName, tblName, colName)
-
+	// Publication compatibility checks describe sys-owned tables. Use the
+	// same transaction's schema as the following read, including after an RC
+	// frontier advance, without executing a mo_columns query at each check.
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	bh.ClearExecResultSet()
+	if back, ok := bh.(*backExec); ok {
+		if txn := back.getTxn(); txn != nil {
+			db, err := back.backSes.GetTxnHandler().GetStorage().Database(ctx, dbName, txn)
+			if err != nil {
+				return false, err
+			}
+			rel, err := db.Relation(ctx, tblName, nil)
+			if err != nil {
+				return false, err
+			}
+			return plan2.FindColumn(rel.GetTableDef(ctx).GetCols(), colName) != nil, nil
+		}
+	}
+	// A standalone background statement has no open transaction yet.
+	sql := fmt.Sprintf("select 1 from mo_catalog.mo_columns where account_id = %d and att_database = '%s' and att_relname = '%s' and attname = '%s'", catalog.System_Account, dbName, tblName, colName)
 	if err = bh.Exec(ctx, sql); err != nil {
 		return
 	}

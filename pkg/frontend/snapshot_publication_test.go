@@ -90,7 +90,7 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "tdb", 42, "*", "sub_acc", nil)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
 
-		binding, err := resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "pubacc", "pub1")
+		binding, err := testPublicationPin(t).resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "pubacc", "pub1")
 		require.NoError(t, err)
 		require.Equal(t, uint32(100), binding.row.accountID)
 		require.Equal(t, uint64(42), binding.row.databaseID)
@@ -109,7 +109,7 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 		bh.init()
 		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "*", 0, "*", "all", nil)
 
-		binding, err := resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "pubacc", "pub1")
+		binding, err := testPublicationPin(t).resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "pubacc", "pub1")
 		require.NoError(t, err)
 		require.Equal(t, uint32(100), binding.physID)
 		require.Equal(t, "pubacc", binding.physName)
@@ -124,14 +124,15 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 		stubDatabaseOwnerByID(bh, "fsrc_db", 42, 2)
 		stubAccountNameByID(bh, 2, "owner_acc")
 
-		binding, err := resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "sys", "pub1")
+		pin := testPublicationPin(t)
+		binding, err := pin.resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "sys", "pub1")
 		require.NoError(t, err)
 		require.Equal(t, uint32(0), binding.row.accountID, "P_pub stays sys")
 		require.Equal(t, uint32(2), binding.physID, "P_src is the physical owner (design §4.4 step 1)")
 		require.Equal(t, "owner_acc", binding.physName)
 
 		stubPublicationRow(bh, "sys", "pub1", false, 0, "sys", "fsrc_db", 42, "base,v_x", "all", `{"source_account_id":0}`)
-		require.ErrorContains(t, revalidateSnapshotPublicationBinding(ctx, bh, binding), "does not match database",
+		require.ErrorContains(t, pin.revalidateSnapshotPublicationBinding(ctx, bh, binding), "does not match database",
 			"a changed hint must not override the physical owner of the locked database ID")
 	})
 
@@ -143,7 +144,7 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 		bh.sql2result[sql] = newMrsForPublicationInfo(0, "sys", "pub1", "tdb", 42, "*", "all")
 		stubDatabaseOwnerByID(bh, "tdb", 42, 2)
 		stubAccountNameByID(bh, 2, "owner_acc")
-		binding, err := resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "sys", "pub1")
+		binding, err := testPublicationPin(t).resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "sys", "pub1")
 		require.NoError(t, err)
 		require.Nil(t, binding.row.sourceHint)
 		require.Equal(t, uint32(2), binding.physID)
@@ -172,7 +173,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 			accountID: 2, accountName: "pubacc", pubName: "pub1",
 			databaseName: "tdb", databaseID: 42, tableList: "*", accountList: "acc1",
 		}
-		_, err := deriveSnapshotPublicationSource(ctx, bh, row)
+		_, err := testPublicationPin(t).deriveSnapshotPublicationSource(ctx, bh, row)
 		require.ErrorContains(t, err, "cannot publish database 'tdb' owned by account 3",
 			"a general account may not publish another account's database to third parties")
 	})
@@ -185,7 +186,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 			accountID: 2, accountName: "pubacc", pubName: "pub1",
 			databaseName: "tdb", databaseID: 42, tableList: "*", accountList: "all",
 		}
-		_, err := deriveSnapshotPublicationSource(ctx, bh, row)
+		_, err := testPublicationPin(t).deriveSnapshotPublicationSource(ctx, bh, row)
 		require.ErrorContains(t, err, "cannot publish database 'tdb' owned by account 3")
 		require.Equal(t, []string{fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(42), "tdb")}, bh.executedSQLs,
 			"ACCOUNT ALL is rejected without per-target resolution")
@@ -199,7 +200,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 			accountID: 0, accountName: "sys", pubName: "pub1",
 			databaseName: "tdb", databaseID: 42, tableList: "*", accountList: "acc1",
 		}
-		physID, err := deriveSnapshotPublicationSource(ctx, bh, row)
+		physID, err := testPublicationPin(t).deriveSnapshotPublicationSource(ctx, bh, row)
 		require.NoError(t, err)
 		require.Equal(t, uint32(3), physID)
 	})
@@ -215,7 +216,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 			accountID: 2, accountName: "acc2", pubName: "pub1",
 			databaseName: "tdb", databaseID: 42, tableList: "*", accountList: "acc3",
 		}
-		physID, err := deriveSnapshotPublicationSource(ctx, bh, row)
+		physID, err := testPublicationPin(t).deriveSnapshotPublicationSource(ctx, bh, row)
 		require.NoError(t, err)
 		require.Equal(t, uint32(3), physID)
 	})
@@ -228,7 +229,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 			accountID: 2, accountName: "acc2", pubName: "pub1",
 			databaseName: "tdb", databaseID: 42, tableList: "*", accountList: "acc1",
 		}
-		physID, err := deriveSnapshotPublicationSource(ctx, bh, row)
+		physID, err := testPublicationPin(t).deriveSnapshotPublicationSource(ctx, bh, row)
 		require.NoError(t, err)
 		require.Equal(t, uint32(2), physID)
 		require.Equal(t, []string{fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(42), "tdb")}, bh.executedSQLs)
@@ -383,7 +384,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		binding := snapshotPublicationTestBinding()
 		stubBindingReread(bh, binding.row)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
-		require.NoError(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		require.NoError(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 		require.Equal(t, []string{
 			publicationExtraColumnSQL,
 			snapshotPublicationPubSQL("pubacc", "pub1", false),
@@ -397,7 +398,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		binding := snapshotPublicationTestBinding()
 		stubSnapshotPublicationExtraColumn(bh)
 		bh.sql2result[snapshotPublicationPubSQL("pubacc", "pub1", false)] = newMrsEmpty()
-		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		requireRetry(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 
 	t.Run("lost membership fails closed", func(t *testing.T) {
@@ -405,7 +406,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		bh.init()
 		binding := snapshotPublicationTestBinding()
 		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "tdb", 42, "*", "other_acc", nil)
-		require.ErrorContains(t, revalidateSnapshotPublicationBinding(ctx, bh, binding),
+		require.ErrorContains(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding),
 			"does not have permission to access publication")
 	})
 
@@ -416,7 +417,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		drifted := *binding.row
 		drifted.databaseID = 43
 		stubBindingReread(bh, &drifted)
-		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		requireRetry(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 
 	t.Run("shape retarget to account-covering fails closed", func(t *testing.T) {
@@ -427,7 +428,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		drifted.databaseName = "*"
 		drifted.databaseID = 0
 		stubBindingReread(bh, &drifted)
-		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		requireRetry(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 
 	t.Run("table dropped from the table list fails closed", func(t *testing.T) {
@@ -437,7 +438,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		drifted := *binding.row
 		drifted.tableList = "t1"
 		stubBindingReread(bh, &drifted)
-		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		requireRetry(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 
 	t.Run("physical owner drift fails closed", func(t *testing.T) {
@@ -449,7 +450,23 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		binding.physID = 2
 		stubBindingReread(bh, binding.row)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 9)
-		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		pin := testPublicationPin(t)
+		require.NoError(t, pin.hold(ctx, bh, binding.physID))
+		requireRetry(t, pin.revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		require.Equal(t, binding.physID, pin.accountID)
+	})
+
+	t.Run("missing legacy database does not probe other tenants under lock", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		binding := snapshotPublicationTestBinding()
+		stubBindingReread(bh, binding.row)
+		lookup := fmt.Sprintf(getDbAccountIdAndTypByIdFormat, binding.row.databaseID, binding.row.databaseName)
+		bh.sql2result[lookup] = newMrsEmpty()
+		pin := testPublicationPin(t)
+		require.NoError(t, pin.hold(ctx, bh, binding.physID))
+		require.ErrorContains(t, pin.revalidateSnapshotPublicationBinding(ctx, bh, binding), "does not exist")
+		require.Equal(t, []string{publicationExtraColumnSQL, snapshotPublicationPubSQL("pubacc", "pub1", false), lookup}, bh.executedSQLs)
 	})
 }
 
@@ -500,7 +517,7 @@ func TestRevalidateSnapshotPublicationAliasBinding(t *testing.T) {
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
 		stubAliasRowReads(bh, 555)
 		stubSubs(bh, "pubacc", "pub1")
-		require.NoError(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		require.NoError(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 
 	t.Run("N rebound to another publication fails closed", func(t *testing.T) {
@@ -511,7 +528,7 @@ func TestRevalidateSnapshotPublicationAliasBinding(t *testing.T) {
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
 		stubAliasRowReads(bh, 555)
 		stubSubs(bh, "pubacc", "other_pub")
-		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		requireRetry(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 
 	t.Run("N recreated as a local database fails closed", func(t *testing.T) {
@@ -522,7 +539,7 @@ func TestRevalidateSnapshotPublicationAliasBinding(t *testing.T) {
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
 		stubAliasRowReads(bh, 555)
 		bh.sql2result[subsSQL] = newMrsEmpty()
-		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		requireRetry(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 
 	t.Run("N dropped and recreated keeps no stale database id", func(t *testing.T) {
@@ -533,7 +550,7 @@ func TestRevalidateSnapshotPublicationAliasBinding(t *testing.T) {
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
 		stubAliasRowReads(bh, 556)
 		stubSubs(bh, "pubacc", "pub1")
-		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
+		requireRetry(t, testPublicationPin(t).revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 }
 
@@ -1709,7 +1726,7 @@ func TestLockPublicationSnapshotOwnerSequence(t *testing.T) {
 		stubPublicationRow(bh, "sys", "pub1", true, 0, "sys", "fsrc_db", 42, "*", "sub_acc", `{"source_account_id":2}`)
 		stubDatabaseOwnerByID(bh, "fsrc_db", 42, 2)
 
-		row, physID, err := lockPublicationSnapshotOwner(ctx, bh, "sys", "pub1", "sub_acc", 3)
+		row, physID, err := testPublicationPin(t).lockPublicationSnapshotOwner(ctx, bh, "sys", "pub1", "sub_acc", 3)
 		require.NoError(t, err)
 		require.Equal(t, uint32(0), row.accountID)
 		require.Equal(t, uint32(2), physID)
@@ -1726,7 +1743,7 @@ func TestLockPublicationSnapshotOwnerSequence(t *testing.T) {
 		bh.init()
 		liveSQL := "select account_id from mo_catalog.mo_account where account_name = 'sub_acc'"
 		bh.sql2result[liveSQL] = newMrsForCheckTenant([][]interface{}{{uint64(9), "sub_acc", "open", 0}})
-		_, _, err := lockPublicationSnapshotOwner(ctx, bh, "sys", "pub1", "sub_acc", 3)
+		_, _, err := testPublicationPin(t).lockPublicationSnapshotOwner(ctx, bh, "sys", "pub1", "sub_acc", 3)
 		require.ErrorContains(t, err, "session is no longer active")
 		require.Equal(t, []string{liveSQL}, bh.executedSQLs)
 	})

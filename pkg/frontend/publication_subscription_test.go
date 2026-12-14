@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/publication"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -1572,6 +1573,34 @@ func Test_getSqlForDbPubCount(t *testing.T) {
 	require.Error(t, err)
 	_, err = getSqlForDbPubCount(ctx, "db 1")
 	require.Error(t, err)
+}
+
+func TestPublicationColumnUsesTransactionSchema(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	bh := &backExec{backSes: &backSession{feSessionImpl: feSessionImpl{
+		txnHandler: &TxnHandler{txnOp: txn, storage: storage},
+	}}}
+	ctx := defines.AttachAccountId(t.Context(), 42)
+	sys := defines.AttachAccountId(ctx, catalog.System_Account)
+	storage.EXPECT().Database(sys, catalog.MO_CATALOG, txn).Return(db, nil).Times(3)
+	db.EXPECT().Relation(sys, catalog.MO_PUBS, nil).Return(rel, nil).Times(2)
+	for _, current := range []bool{false, true} {
+		def := &plan.TableDef{Cols: []*plan.ColDef{{Name: "account_name"}}}
+		if current {
+			def.Cols = append(def.Cols, &plan.ColDef{Name: "extra"})
+		}
+		rel.EXPECT().GetTableDef(sys).Return(def)
+		exists, err := checkColExists(ctx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "extra")
+		require.NoError(t, err)
+		require.Equal(t, current, exists)
+	}
+	db.EXPECT().Relation(sys, catalog.MO_PUBS, nil).Return(nil, context.Canceled)
+	_, err := checkColExists(ctx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "extra")
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func Test_checkColExists(t *testing.T) {

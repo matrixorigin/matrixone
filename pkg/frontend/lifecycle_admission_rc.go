@@ -207,7 +207,7 @@ func admitLifecycleRCSplit(
 		// Target waits precede the shared quota key. A blocked Snapshot on A
 		// must not queue an otherwise independent Snapshot on B behind Q.
 		// Querying first initializes a missing quota row.
-		if _, err = queryQuota(ctx, ses, bh, plan.physAccount, featureCodeSnapshot, plan.quotaScope); err != nil {
+		if _, err = queryQuota(ctx, ses, bh, plan.physAccount, featureCodeSnapshot, plan.quotaScope, true); err != nil {
 			return err
 		}
 		if _, err = lockFeatureQuota(ctx, ses, bh, plan.physAccount, featureCodeSnapshot, plan.quotaScope); err != nil {

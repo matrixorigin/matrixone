@@ -18,9 +18,9 @@ CN 的 `[cn.Engine].catalog-subscription-mode` 默认为 `"full"`，显式设置
 全局 `mo_table_stats` 维护任务只调度到通过心跳报告 full 模式的 CN；没有符合条件的 CN 时，任务等待，不回退到 lazy CN。
 full CN 向同一 TN 发普通订阅，启动和重连均不按账户过滤回放；回放及积压增量应用完毕后才对外就绪。
 后续新建和删除的账户自动纳入全量增量，不需要逐个激活。代价是该 CN 的全量目录内存和恢复时间。
-模式不设置 CN 调度标签，也不改变普通 SQL 或后台任务的调度。
+模式不自动设置 CN 调度标签，也不转发普通 SQL。StorageUsage 仍需通过任务标签定向到 full CN。
 
-**非目标**：不改 checkpoint 按账户懒化；不改 `PartitionState` 为 per-account 隔离；不改普通表的订阅/推送/反订阅；不提供每租户硬内存配额或 activated-account eviction。
+**非目标**：不按账户拆分 checkpoint 或 `PartitionState`；不改普通表的订阅/推送/反订阅；不提供每租户硬内存配额。[空闲 TTL](lazy_catalog_cache_idle_eviction.md) 只卸载本机 `CatalogCache`，不取消当前流的订阅。
 
 > **共享 `PartitionState` 保留全局基线；account 是否可见，由 per-account replay 和 per-account `readyTS` 决定。**
 
@@ -69,6 +69,7 @@ message ActivateAccountForCatalogResponse {
   uint32 account_id = 1; uint64 seq = 2;
   timestamp.Timestamp target_ts = 3;
   repeated TableLogtail tails = 4;                // 三表 row-level delta，不要求固定顺序
+  Status failure = 5;                           // 拒绝时不含 target_ts 和 tails
 }
 ```
 
@@ -167,14 +168,14 @@ sequenceDiagram
 1. 已 ready → 直接返回。
 2. Inflight dedup（sync.Map leader/waiter）。
 3. `catching_up` + 初始化 `accountDCA` + 分配 `seq` + 发送 request。
-4. Response → apply tails 到 `PartitionState` → `WaitLogTailAppliedAt(targetTS)` → `replayCatalogCacheForAccount` → drain `accountDCA` → `readyTS` → `ready`。
+4. Response → apply tails 到 `PartitionState` → `WaitLogTailAppliedAt(targetTS)` → `replayCatalogCacheInto` → drain `accountDCA` → `readyTS` → `ready`。
 
-TN 在确认前先把目标水位送入该流的普通 apply 队列。CN 若在三表回放中途失败，保持该账户写入隔离，分批清除本次已写的缓存，再丢弃 DCA 并回到 inactive；已经成功的 TN 订阅不需要回滚。
+TN 在确认前先把目标水位送入该流的普通 apply 队列。CN 若在三表回放中途失败，保持该账户写入隔离，分批清除本次已写的缓存，再丢弃 DCA。启用 evict 时，若已收到成功 ACK，同一流上只需本地重建，不再重复拉取历史。
 response apply 失败进入现有接收错误/重连路径；已失效 seq 的 replay completion 进入同一有限重试路径，而不是重新创建 ready 状态。
 
 ### Reconnect 重试
 
-`resetAllStates()` 向 pending channel 发送 nil → sentinel `errActivationInterruptedByReconnect` → 指数退避重试（500ms/1s/2s/4s，最多 4 次）。所有 goroutine 独立重试，新 leader 自动选出。
+重连时 `resetAllStates()` 中断旧请求，但保留同一账户的共享激活任务。冷激活由该任务退避重试（500ms/1s/2s/4s，最多 4 次），调用方各自等待或取消。已接纳的 TTL 重建按独立的恢复策略重试。
 
 ### DCA 两级架构
 
@@ -232,8 +233,12 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 | `AuthenticateUser` | 登录账户 |
 | `doAlterAccount` / `doDropAccount` | ALTER/DROP ACCOUNT 的目标账户 |
 | `doRestoreSnapshot` / `restoreAccountUsingClusterSnapshotToNew` | RESTORE 涉及的源、目标账户 |
-| `handleCloneTable` / `handleCloneDatabaseWithSource` | CLONE 的目标账户 |
+| `CLONE` / `DATA BRANCH CREATE` | sys 管理员跨账户克隆时，在生命周期锁前持有目标目录，锁内复核账户 ID；整库克隆的子表复用外层持有 |
 | `GetSubscriptionMeta` / `ResolveSnapshotWithSnapshotName` | 订阅的发布账户、命名快照的所属账户 |
+| `CREATE/DROP SNAPSHOT ... FROM ... PUBLICATION` | 在获取生命周期锁前激活目标账户，持有到事务结束；锁内重新校验归属和授权，不再尝试其他账户 |
+| sys 为其他账户创建快照 | 锁前按 ID 复用已就绪目录；冷账户只在有限配额需要计数时加载。锁内复查，账户被替换或配额变为有限且尚未持有时重试 |
+| CCPR 上游命令 | 先校验发布权限，只在需要读取目录时持有发布账户；返回指定的当前库名、读取对象分片不激活 |
+| `publication.ExecuteIteration` | 后台同步在首次使用本地目标目录前取得该账户，持有到事务结束；正常迭代等上游刷盘后才取得 |
 | `featureLimitCheckerForAccount` | 需要检查配额的账户 |
 | `CDCTaskExecutor.Start` | CDC worker 启动或接管任务时，在本 CN 注册表扫描前激活源账户 |
 | `ExecuteIterationWithRuntime` | ISCP worker 在本 CN 选取迭代事务快照前，激活该作业的源账户 |
@@ -267,13 +272,13 @@ sys 的 `SHOW ACCOUNTS`（含 `LIKE`）只允许在 full CN 上执行。lazy CN 
 - Status quo: eager replay and full catalog push minimize protocol state, but every CN pays for all tenants. This is the comparison baseline.
 - Cache-only lazy replay keeps the wire unchanged, but still sends and applies every inactive tenant's live catalog delta. It does not meet the bandwidth and steady-state replay goal.
 - Per-account PartitionState/checkpoints could isolate more memory, but require a separate persisted-object ownership and historical-read design. They are deliberately not implemented here.
-- The selected design retains the existing shared checkpoint/object owner and adds account-scoped live rows, cache replay and readiness. Full-cluster shutdown upgrades remain the repository contract; no persisted catalog layout or old-peer compatibility mode is added.
+- The selected design retains shared checkpoints and adds account-scoped live rows, cache replay and readiness. The shutdown upgrade adds the physical source hint in `mo_pubs.extra`; no mixed-version protocol is required.
 
 Resource owners and bounds:
 
 - TN owns at most `PullWorkerPoolSize` phase-1 pull tokens; the activation request queue holds `PullWorkerPoolSize` entries and the completed phase-1 queue holds 64. Each admitted activation has three catalog pulls, not a goroutine per waiting request. Source/filter batches transfer through phase-1, merger and session response cleanup exactly once, including rejection and shutdown.
 - CN deduplicates one in-flight activation per account. Its seq, catching-up state and pending-response waiter publish under one lock, so reset cannot miss a late-registered waiter. Its pending response and DCA belong to that attempt and are released on success, failure or reset; waits observe cancellation and TN collection has a finite timeout. Reconnect retries are capped at four with 500ms/1s/2s/4s backoff. Recent diagnostic history is capped at 128 events.
-- Ready/wanted account identifiers remain until CN restart, and the TN active set until session destruction. Capacity is therefore proportional to distinct accounts served during that lifetime, not just currently connected sessions. Table-definition memory follows the existing catalog GC. This design is not an eviction policy or a guarantee that RSS stays below a fixed value.
+- By default the CN retains activated accounts until restart. Optional TTL eviction drops local cache rows and removes the account from `wantedAccounts`. TN still tracks it on the current stream, and CN keeps its partition history. Neither mode guarantees a fixed RSS.
 - Replay cost is proportional to selected tenants' metadata plus shared checkpoint I/O. A cold activation can still scan large `mo_columns` history; filtering after pull does not remove TN collection cost. Preserve bounded column-batch replay and validate high-DDL pressure separately from functional UT/BVT.
 - Authentication/privilege checks remain authoritative. An internal activation populates metadata but grants no SQL privilege. Remote pipelines, publication/snapshot reads, restore/clone and quota admission must activate before tenant name lookup. Debug status endpoints inherit the existing administrative deployment boundary and must not be exposed as tenant APIs.
 

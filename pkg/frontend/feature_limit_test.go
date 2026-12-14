@@ -135,7 +135,7 @@ func TestFeatureQuotaActivatesCatalogBeforeAdmission(t *testing.T) {
 				}}
 
 				err = featureLimitCheckerForAccount(t.Context(), ses, bh,
-					feature.code, feature.scope, "quota-target", accountID, 1)
+					feature.code, feature.scope, "quota-target", accountID, 1, nil)
 				if scenario.wantErr == "" {
 					require.NoError(t, err)
 				} else {
@@ -148,6 +148,32 @@ func TestFeatureQuotaActivatesCatalogBeforeAdmission(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSnapshotQuotaPreflight(t *testing.T) {
+	ses := newFeatureLimitTestSession(t)
+	ses.txnHandler.storage = &featureLimitCatalogEngine{activate: func(context.Context, uint32) error {
+		t.Fatal("cold activation under the lifecycle lock")
+		return nil
+	}}
+	bh := &backgroundExecTest{}
+	bh.init()
+	require.NoError(t, mockSnapshotQuotaResult(bh, "target", 42, "account"))
+	const lookup = "select quota from mo_catalog.mo_feature_limit where account_id = 42 and feature_code = 'SNAPSHOT' and scope = 'account'"
+	bh.sql2result[lookup] = newMrsForFeatureLimit(nil)
+	quota, err := queryQuota(t.Context(), ses, bh, 42, featureCodeSnapshot, "account", false)
+	require.NoError(t, err)
+	require.EqualValues(t, defaultSnapshotLimit, quota)
+	require.Len(t, bh.executedSQLs, 2, "the provisional check must not insert a missing quota")
+
+	bh.sql2result[lookup] = newMrsForFeatureLimit([][]interface{}{{int64(1)}})
+	for _, pin := range []accountCatalogPin{
+		{accountID: 41, release: func() {}}, // replaced account
+		{accountID: 42},                     // newly finite quota
+	} {
+		err := checkSnapshotQuota(t.Context(), ses, bh, "target", 42, 1, "account", &pin)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 	}
 }
 
@@ -388,8 +414,13 @@ func TestCheckBranchQuotaLocksFiniteQuota(t *testing.T) {
 	bh.sql2result[lockedQuotaSQL] = newMrsForFeatureLimit([][]interface{}{{int64(1)}})
 	bh.sql2result[countSQL] = newMrsForSnapshotCount([][]interface{}{{int64(0)}})
 
+	ses.txnHandler.storage = &featureLimitCatalogEngine{activate: func(context.Context, uint32) error {
+		t.Fatal("the branch already holds the target catalog")
+		return nil
+	}}
+	pin := accountCatalogPin{accountID: accountID, release: func() {}}
 	require.NoError(t, checkBranchQuotaForAccount(
-		context.Background(), ses, bh, accountName, accountID, 1))
+		context.Background(), ses, bh, accountName, accountID, 1, &pin))
 	require.Equal(t, []string{registrySQL, quotaSQL, lockedQuotaSQL, lockedQuotaSQL, countSQL}, bh.executedSQLs)
 }
 
@@ -416,7 +447,7 @@ func TestCheckBranchQuotaUsesLockedQuota(t *testing.T) {
 	bh.sql2result[lockedQuotaSQL] = newMrsForFeatureLimit([][]interface{}{{int64(-1)}})
 
 	require.NoError(t, checkBranchQuotaForAccount(
-		context.Background(), ses, bh, "account-a", accountID, 1))
+		context.Background(), ses, bh, "account-a", accountID, 1, nil))
 	require.Equal(t, []string{registrySQL, quotaSQL, lockedQuotaSQL, lockedQuotaSQL}, bh.executedSQLs)
 }
 
@@ -440,7 +471,7 @@ func TestCheckBranchQuotaDoesNotLockUnlimitedQuota(t *testing.T) {
 	bh.sql2result[quotaSQL] = newMrsForFeatureLimit([][]interface{}{{int64(-1)}})
 
 	require.NoError(t, checkBranchQuotaForAccount(
-		context.Background(), ses, bh, "account-a", accountID, 1))
+		context.Background(), ses, bh, "account-a", accountID, 1, nil))
 	require.Equal(t, []string{registrySQL, quotaSQL}, bh.executedSQLs)
 }
 
@@ -467,7 +498,7 @@ func TestCheckBranchQuotaForAccountUsesExplicitOwner(t *testing.T) {
 	bh.sql2result[quotaSQL] = newMrsForFeatureLimit([][]interface{}{{int64(0)}})
 
 	err := checkBranchQuotaForAccount(
-		context.Background(), ses, bh, targetAccountName, targetAccountID, 1,
+		context.Background(), ses, bh, targetAccountName, targetAccountID, 1, nil,
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "has disabled for account "+targetAccountName)
@@ -503,7 +534,7 @@ func TestCheckBranchQuotaInitializesMissingQuotaWithBackExec(t *testing.T) {
 	bh.sql2result[countSQL] = newMrsForSnapshotCount([][]interface{}{{int64(0)}})
 
 	require.NoError(t, checkBranchQuotaForAccount(
-		context.Background(), ses, bh, "account-a", accountID, 1))
+		context.Background(), ses, bh, "account-a", accountID, 1, nil))
 	require.Equal(
 		t,
 		[]string{registrySQL, quotaSQL, insertSQL, lockedQuotaSQL, lockedQuotaSQL, countSQL},

@@ -172,38 +172,61 @@ func resolveAccountFromPublication(ctx context.Context, bh BackgroundExec, pubAc
 	return uint64(row.accountID), row.accountName, nil
 }
 
+// Account snapshots and DROP normally resolve their owner under the shared
+// lineage gate. On a lazy CN, do the potentially slow pull before that gate.
+// This is not an authorization decision: the locked read still checks the
+// session generation, membership and binding before accessing the snapshot.
+func (p *accountCatalogPin) prepareSnapshotCatalog(
+	ctx context.Context, ses *Session, bh BackgroundExec, publisher, publication string, drop bool,
+) error {
+	if eng := sessionCatalogEngine(ses); eng == nil || eng.HasFullCatalogSubscription() {
+		return nil
+	}
+	row, err := readSnapshotPublicationRow(ctx, bh, publisher, publication,
+		ses.GetTenantInfo().GetTenant(), snapshotPublicationReadOptions{needSourceHint: drop})
+	if err != nil {
+		return err
+	}
+	if !drop || !row.databaseScoped() {
+		return p.hold(ctx, bh, row.accountID)
+	}
+	// A persisted hint is enough to warm the right catalog. Resolve the
+	// database and check foreign-source grants only on the locked row.
+	if row.sourceHint != nil {
+		return p.hold(ctx, bh, *row.sourceHint)
+	}
+	_, err = p.deriveSnapshotPublicationSource(ctx, bh, row)
+	return err
+}
+
 // deriveSnapshotPublicationSource resolves the physical source owner P_src
 // from a publication row (design §4.4 step 1) and applies the shared
 // foreign-source gate (design §4.4 step 2, finding 10): database-scoped rows
 // resolve through the persisted (D, database_id); account-covering rows bind
 // the publisher and admit no foreign source by construction.
-func deriveSnapshotPublicationSource(
+func (p *accountCatalogPin) deriveSnapshotPublicationSource(
 	ctx context.Context,
 	bh BackgroundExec,
 	row *snapshotPublicationRow,
 ) (physID uint32, err error) {
-	if !row.databaseScoped() {
-		return row.accountID, nil
-	}
-	physID, _, err = getDbAccountIdAndTypeById(ctx, bh, row.databaseName, row.databaseID, row.accountID, row.accountList, row.sourceHint)
-	if err != nil {
-		return 0, err
-	}
-	if physID != row.accountID {
-		authorized := row.accountID == sysAccountID
-		if !authorized {
-			admitted, admErr := publicationTargetsAdmitForeignSource(
-				ctx, bh, &pubsub.PubInfo{SubAccountsStr: row.accountList}, physID)
-			if admErr != nil {
-				return 0, admErr
-			}
-			authorized = admitted
+	physID = row.accountID
+	if row.databaseScoped() {
+		if p.release != nil && row.sourceHint != nil && *row.sourceHint != p.accountID {
+			return 0, moerr.NewInternalErrorf(ctx, "publication source account does not match database '%s'", row.databaseName)
 		}
-		if !authorized {
-			return 0, publicationForeignSourceUnauthorizedError(ctx, row.accountID, physID, row.databaseName)
+		physID, err = p.authorizedSource(ctx, bh, &pubsub.PubInfo{
+			DbName:          row.databaseName,
+			DbId:            row.databaseID,
+			SubAccountsStr:  row.accountList,
+			SourceAccountID: row.sourceHint,
+		}, row.accountID)
+		if err != nil {
+			return 0, err
 		}
 	}
-	return physID, nil
+	// DATABASE * and legacy rows found without a probe have no pin yet.
+	// Reuse the same pin for the post-frontier check and the ensuing write.
+	return physID, p.holdAdmittedTarget(ctx, bh, physID)
 }
 
 // resolveAccountNameByID resolves one account's name through the system
@@ -260,7 +283,7 @@ func (b *snapshotPublicationBinding) aliasForm() bool {
 // physical owner, and the shared foreign-source gate when the source differs
 // from the publisher. Both identities stay provisional until the
 // post-frontier revalidation.
-func resolveSnapshotPublicationBinding(
+func (p *accountCatalogPin) resolveSnapshotPublicationBinding(
 	ctx context.Context,
 	bh BackgroundExec,
 	subscriberID uint32,
@@ -272,7 +295,7 @@ func resolveSnapshotPublicationBinding(
 	if err != nil {
 		return nil, err
 	}
-	physID, err := deriveSnapshotPublicationSource(ctx, bh, row)
+	physID, err := p.deriveSnapshotPublicationSource(ctx, bh, row)
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +320,7 @@ func resolveSnapshotPublicationBinding(
 // from it. Drift fails closed with a retry-class error before any write;
 // for the alias form the subscriber binding re-reads (finding 12) use the
 // same discipline while the (S, N) key is held.
-func revalidateSnapshotPublicationBinding(
+func (p *accountCatalogPin) revalidateSnapshotPublicationBinding(
 	ctx context.Context,
 	bh BackgroundExec,
 	b *snapshotPublicationBinding,
@@ -314,7 +337,7 @@ func revalidateSnapshotPublicationBinding(
 		reread.tableList != b.row.tableList {
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	physID, err := deriveSnapshotPublicationSource(ctx, bh, reread)
+	physID, err := p.deriveSnapshotPublicationSource(ctx, bh, reread)
 	if err != nil {
 		return err
 	}
@@ -366,7 +389,7 @@ func admitPublicationLifecycleRC(
 // (design §4.5 step 1): today's lockAccountFromPublication spine (session
 // generation plus the FOR UPDATE membership row), then the shape-aware
 // physical owner and the shared gate on the locked row.
-func lockPublicationSnapshotOwner(
+func (p *accountCatalogPin) lockPublicationSnapshotOwner(
 	ctx context.Context,
 	bh BackgroundExec,
 	pubAccountName string,
@@ -381,7 +404,7 @@ func lockPublicationSnapshotOwner(
 	if err != nil {
 		return nil, 0, err
 	}
-	physID, err = deriveSnapshotPublicationSource(ctx, bh, row)
+	physID, err = p.deriveSnapshotPublicationSource(ctx, bh, row)
 	if err != nil {
 		return nil, 0, err
 	}

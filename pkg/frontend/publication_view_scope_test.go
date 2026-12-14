@@ -2068,9 +2068,9 @@ func TestValidatePublicationTableScopeDefinitionStability(t *testing.T) {
 	})
 }
 
-func testPublicationPin(t *testing.T) *publicationCatalogPin {
+func testPublicationPin(t *testing.T) *accountCatalogPin {
 	t.Helper()
-	pin := new(publicationCatalogPin)
+	pin := new(accountCatalogPin)
 	t.Cleanup(pin.close)
 	return pin
 }

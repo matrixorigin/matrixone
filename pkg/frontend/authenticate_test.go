@@ -18565,9 +18565,13 @@ func TestDoCreateSnapshot(t *testing.T) {
 		mrs := newMrsForPasswordOfUser([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
+		id := &MysqlColumn{}
+		id.SetName("account_id")
+		id.SetColumnType(defines.MYSQL_TYPE_LONG)
+		target := &MysqlResultSet{}
+		target.AddColumn(id)
+		target.AddRow([]interface{}{int32(1)})
+		bh.sql2result["select account_id from mo_catalog.mo_account where account_name = 'acc1'"] = target
 
 		quotaErr := mockSnapshotQuotaResult(bh, "acc1", 1, tree.SNAPSHOTLEVELACCOUNT.String())
 		convey.So(quotaErr, convey.ShouldBeNil)
@@ -18634,10 +18638,6 @@ func TestDoCreateSnapshot(t *testing.T) {
 		mrs := newMrsForPasswordOfUser([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
-
 		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
 		convey.So(quotaErr, convey.ShouldBeNil)
 
@@ -18702,10 +18702,6 @@ func TestDoCreateSnapshot(t *testing.T) {
 		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
 		mrs := newMrsForPasswordOfUser([][]interface{}{})
 		bh.sql2result[sql] = mrs
-
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
 
 		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
 		convey.So(quotaErr, convey.ShouldBeNil)
@@ -18773,10 +18769,6 @@ func TestDoCreateSnapshot(t *testing.T) {
 		mrs := newMrsForPasswordOfUser([][]interface{}{{1}})
 		bh.sql2result[sql] = mrs
 
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
-
 		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
 		convey.So(quotaErr, convey.ShouldBeNil)
 
@@ -18840,18 +18832,10 @@ func TestDoCreateSnapshot(t *testing.T) {
 		bh.sql2result["rollback;"] = nil
 
 		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{{}})
-		bh.sql2result[sql] = mrs
-
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
-
-		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
-		convey.So(quotaErr, convey.ShouldBeNil)
+		bh.sql2result[sql] = newMrsForPasswordOfUser(nil)
 
 		err := doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldNotBeNil)
+		convey.So(err, convey.ShouldBeError, "internal error: account acc1 does not exist")
 	})
 }
 

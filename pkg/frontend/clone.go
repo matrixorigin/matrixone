@@ -862,6 +862,31 @@ func getCloneTargetAccountIds(
 	return opAccountId, toAccountId, nil
 }
 
+// Only sys can clone across accounts, and it requires a snapshot. Resolve
+// the destination before the lifecycle gate; the normal locked resolution
+// must still match this pin before using the destination.
+func (p *accountCatalogPin) prepareCloneTarget(
+	ctx context.Context, ses *Session, target *tree.ToAccountOpt, at *tree.AtTimeStamp,
+) error {
+	if target == nil || at == nil {
+		return nil
+	}
+	tenant := ses.GetTenantInfo()
+	if tenant == nil || !tenant.IsSysTenant() || !tenant.IsAdminRole() {
+		return nil
+	}
+	if eng := sessionCatalogEngine(ses); eng == nil || eng.HasFullCatalogSubscription() {
+		return nil
+	}
+	bh := ses.GetShareTxnBackgroundExec(ctx, false)
+	defer bh.Close()
+	_, id, err := getCloneTargetAccountIds(ctx, bh, target)
+	if err != nil {
+		return err
+	}
+	return p.hold(ctx, bh, id)
+}
+
 type cloneAccountResolution struct {
 	opAccountId uint32
 	toAccountId uint32
@@ -932,9 +957,16 @@ func handleCloneTable(
 		reqCtx = context.WithValue(reqCtx, tree.CloneLevelCtxKey{}, tree.NormalCloneLevelTable)
 	}
 
+	var targetPin accountCatalogPin
+	defer targetPin.close()
 	if bh == nil {
 		if hook := cloneSourceSnapshotHook.Load(); hook != nil {
 			(*hook)(ses)
+		}
+		if !stmt.CopyGrants {
+			if err = targetPin.prepareCloneTarget(reqCtx, ses, stmt.ToAccountOpt, stmt.SrcTable.AtTsExpr); err != nil {
+				return
+			}
 		}
 		if op := ses.proc.GetTxnOperator(); op != nil && op.Txn().IsRCIsolation() {
 			bh, admission, deferred, err = getDataBranchComponentExecutor(reqCtx, ses)
@@ -1040,6 +1072,12 @@ func handleCloneTable(
 			return
 		}
 	}
+	// A database or branch clone owns the pin for all nested tables.
+	if resolvedAccounts == nil {
+		if err = targetPin.holdAdmittedTarget(reqCtx, bh, toAccountId); err != nil {
+			return
+		}
+	}
 	if resolvedAccounts == nil && stmt.ToAccountOpt != nil {
 		if err = checkCloneDestinationAtAccount(execCtx, ses, &stmt.CreateTable.Table, opAccountId, toAccountId); err != nil {
 			return
@@ -1101,12 +1139,6 @@ func handleCloneTable(
 			return
 		}
 	}
-
-	var releaseTarget func()
-	if releaseTarget, err = acquireAccountCatalog(reqCtx, ses, toAccountId); err != nil {
-		return
-	}
-	defer releaseTarget()
 
 	ctx = cloneTargetContext(reqCtx, ses.GetTenantInfo().GetTenantID(), toAccountId)
 
@@ -1236,9 +1268,14 @@ func handleCloneDatabaseWithSource(
 		reqCtx = context.WithValue(reqCtx, tree.CloneLevelCtxKey{}, tree.NormalCloneLevelDatabase)
 	}
 
+	var targetPin accountCatalogPin
+	defer targetPin.close()
 	if bh == nil {
 		if hook := cloneSourceSnapshotHook.Load(); hook != nil {
 			(*hook)(ses)
+		}
+		if err = targetPin.prepareCloneTarget(reqCtx, ses, stmt.ToAccountOpt, stmt.AtTsExpr); err != nil {
+			return
 		}
 		if op := ses.GetTxnHandler().GetTxn(); op != nil && op.Txn().IsRCIsolation() {
 			bh, admission, deferred, err = getDataBranchComponentExecutor(reqCtx, ses)
@@ -1266,6 +1303,11 @@ func handleCloneDatabaseWithSource(
 	}
 	if err = validateCloneDatabaseAccounts(reqCtx, accounts); err != nil {
 		return
+	}
+	if resolvedSource == nil {
+		if err = targetPin.holdAdmittedTarget(reqCtx, bh, accounts.toAccountId); err != nil {
+			return
+		}
 	}
 
 	if stmt.IfNotExists && admission == nil {
@@ -1428,12 +1470,6 @@ func handleCloneDatabaseWithSource(
 			}
 		}()
 	}
-
-	var releaseTarget func()
-	if releaseTarget, err = acquireAccountCatalog(reqCtx, ses, source.toAccountId); err != nil {
-		return
-	}
-	defer releaseTarget()
 
 	trace.Log(reqCtx, "clone phase", "create target database")
 	ctx1 = cloneTargetContext(reqCtx, ses.GetTenantInfo().GetTenantID(), source.toAccountId)

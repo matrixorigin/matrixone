@@ -556,6 +556,11 @@ func dataBranchCreateTable(
 		cloneStmt *tree.CloneTable
 	)
 
+	var targetPin accountCatalogPin
+	defer targetPin.close()
+	if err = targetPin.prepareCloneTarget(execCtx.reqCtx, ses, stmt.ToAccountOpt, stmt.SrcTable.AtTsExpr); err != nil {
+		return err
+	}
 	var admission *lifecycleRCAdmission
 	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses); err != nil {
 		return
@@ -587,6 +592,9 @@ func dataBranchCreateTable(
 	if opAccountID != sysAccountID && opAccountID != targetAccountID {
 		return moerr.NewInternalErrorNoCtx("only sys can clone table to another account")
 	}
+	if err = targetPin.holdAdmittedTarget(execCtx.reqCtx, bh, targetAccountID); err != nil {
+		return err
+	}
 	// Normalize the same names the nested clone will consume before taking D.
 	if cloneStmt.SrcTable.SchemaName == "" {
 		cloneStmt.SrcTable.SchemaName = tree.Identifier(ses.GetTxnCompileCtx().DefaultDatabase())
@@ -614,7 +622,7 @@ func dataBranchCreateTable(
 	}
 	execCtx.reqCtx = context.WithValue(execCtx.reqCtx, branchCloneComponentKey{}, &dag)
 	if err = checkBranchQuotaForAccount(
-		execCtx.reqCtx, ses, bh, targetAccountName, targetAccountID, 1,
+		execCtx.reqCtx, ses, bh, targetAccountName, targetAccountID, 1, &targetPin,
 	); err != nil {
 		return err
 	}
@@ -664,6 +672,11 @@ func dataBranchCreateDatabase(
 	); err != nil {
 		return
 	}
+	var targetPin accountCatalogPin
+	defer targetPin.close()
+	if err = targetPin.prepareCloneTarget(execCtx.reqCtx, ses, stmt.ToAccountOpt, stmt.AtTsExpr); err != nil {
+		return
+	}
 	var admission *lifecycleRCAdmission
 	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses); err != nil {
 		return
@@ -687,6 +700,9 @@ func dataBranchCreateDatabase(
 	}
 
 	if source, err = collectCloneDatabaseSource(execCtx.reqCtx, ses, bh, &stmt.CloneDatabase, nil); err != nil {
+		return
+	}
+	if err = targetPin.holdAdmittedTarget(execCtx.reqCtx, bh, source.toAccountId); err != nil {
 		return
 	}
 
@@ -718,7 +734,7 @@ func dataBranchCreateDatabase(
 		targetAccountName = stmt.ToAccountOpt.AccountName.String()
 	}
 	if err = checkBranchQuotaForAccount(
-		execCtx.reqCtx, ses, bh, targetAccountName, source.toAccountId, source.branchTableCount(),
+		execCtx.reqCtx, ses, bh, targetAccountName, source.toAccountId, source.branchTableCount(), &targetPin,
 	); err != nil {
 		return
 	}

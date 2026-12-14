@@ -200,10 +200,12 @@ func checkExplicitIndexTargetCatalog(execCtx *ExecCtx, target explicitIndexTarge
 		if tenant == nil {
 			return moerr.NewInternalError(execCtx.reqCtx, "do not have privilege to execute the statement")
 		}
+		var sourcePin accountCatalogPin
+		defer sourcePin.close()
 		binding, err := func() (*snapshotPublicationBinding, error) {
 			bh := ses.GetShareTxnBackgroundExec(execCtx.reqCtx, false)
 			defer bh.Close()
-			return resolveSnapshotPublicationBinding(execCtx.reqCtx, bh, tenant.GetTenantID(), tenant.GetTenant(), target.publisherAccount, target.publication)
+			return sourcePin.resolveSnapshotPublicationBinding(execCtx.reqCtx, bh, tenant.GetTenantID(), tenant.GetTenant(), target.publisherAccount, target.publication)
 		}()
 		if err != nil {
 			return err

@@ -515,7 +515,7 @@ func publicationSystemRelationAvailable(
 
 	for _, target := range targetAccountIDs {
 		if target != publicationTargetAnyGeneralAccount {
-			releaseTarget, err := acquirePublicationCatalog(ctx, bh, target)
+			releaseTarget, err := acquireBackgroundCatalog(ctx, bh, target)
 			if err != nil {
 				return false, err
 			}
