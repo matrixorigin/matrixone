@@ -234,6 +234,8 @@ func TestJSONLineBinaryFields(t *testing.T) {
 		{"bad payload", types.T_blob, `{"$binary":"AP8=!"}`, false, "", false, "invalid base64"},
 		{"bad type", types.T_binary, `{"$binary":42}`, false, "", false, "must be a string"},
 		{"legacy", types.T_binary, `"AP8="`, true, "\x00\xff", false, ""},
+		{"legacy null marker", types.T_binary, `"\\N"`, true, `\N`, true, ""},
+		{"legacy tagged sentinel", types.T_blob, `{"$binary":"XE4="}`, true, `\N`, false, ""},
 		{"legacy sentinel", types.T_varbinary, `"XE4="`, true, `\N`, false, ""},
 		{"legacy wrapper", types.T_blob, `{"$binary":"qwA="}`, true, "\xab\x00", false, ""},
 		{"legacy empty", types.T_blob, `""`, true, "", false, ""},

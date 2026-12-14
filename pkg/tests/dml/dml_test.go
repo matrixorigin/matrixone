@@ -1318,8 +1318,9 @@ func TestJSONLineBinaryRoundTrip(t *testing.T) {
 		exec("insert into src values (1,X'00FF'),(2,X'AB00'),(3,NULL),(4,X'5C4E'),(5,'')")
 		exec("create table dst like src")
 		const readBack = "select id, hex(b) from dst order by id"
-		load := func(path, options string) string {
-			return fmt.Sprintf("load data infile {'filepath'='%s','format'='jsonline','jsondata'='object'%s} into table dst", strings.ReplaceAll(path, "'", "''"), options)
+		const legacyBinary = ",'json_binary'='legacy_base64'"
+		load := func(path, shape, options string) string {
+			return fmt.Sprintf("load data infile {'filepath'='%s','format'='jsonline','jsondata'='%s'%s} into table dst", strings.ReplaceAll(path, "'", "''"), shape, options)
 		}
 		for _, tc := range []struct{ file, format string }{
 			{"explicit.data", " format 'jsonline'"},
@@ -1327,7 +1328,7 @@ func TestJSONLineBinaryRoundTrip(t *testing.T) {
 		} {
 			path := filepath.Join(dir, tc.file)
 			exec(fmt.Sprintf("select id,b from src order by id into outfile '%s'%s", strings.ReplaceAll(path, "'", "''"), tc.format))
-			exec(load(path, ""))
+			exec(load(path, "object", ""))
 			require.Equal(t, [][]string{{"1", "00FF"}, {"2", "AB00"}, {"3", "NULL"}, {"4", "5C4E"}, {"5", ""}},
 				queryStringRows(t, ctx, db, readBack), tc.file)
 			exec("truncate table dst")
@@ -1351,13 +1352,27 @@ func TestJSONLineBinaryRoundTrip(t *testing.T) {
 		}
 
 		// The released NULL marker is special only before binary decoding.
-		marker := filepath.Join(dir, "marker.jsonl")
-		require.NoError(t, os.WriteFile(marker, []byte(`{"id":1,"b":"\\N"}
-{"id":2,"b":{"$binary":"XE4="}}
-`), 0600))
-		exec(load(marker, ""))
-		require.Equal(t, [][]string{{"1", "NULL"}, {"2", "5C4E"}}, queryStringRows(t, ctx, db, readBack))
-		exec("truncate table dst")
+		for _, tc := range []struct{ shape, records string }{
+			{"object", `{"id":1,"b":"\\N"}
+{"id":2,"b":"XE4="}
+{"id":3,"b":{"$binary":"XE4="}}
+`},
+			{"array", `[1,"\\N"]
+[2,"XE4="]
+[3,{"$binary":"XE4="}]
+`},
+		} {
+			marker := filepath.Join(dir, "marker-"+tc.shape+".jsonl")
+			require.NoError(t, os.WriteFile(marker, []byte(tc.records), 0600))
+			exec(load(marker, tc.shape, ""))
+			require.Equal(t, [][]string{{"1", "NULL"}, {"2", "5845343D"}, {"3", "5C4E"}},
+				queryStringRows(t, ctx, db, readBack), tc.shape)
+			exec("truncate table dst")
+			exec(load(marker, tc.shape, legacyBinary))
+			require.Equal(t, [][]string{{"1", "NULL"}, {"2", "5C4E"}, {"3", "5C4E"}},
+				queryStringRows(t, ctx, db, readBack), tc.shape)
+			exec("truncate table dst")
+		}
 
 		// The same untagged input has two meanings. Only old OUTFILE archives
 		// opt into Base64 decoding. The default must preserve even "test".
@@ -1366,17 +1381,17 @@ func TestJSONLineBinaryRoundTrip(t *testing.T) {
 {"id":2,"b":"test"}
 {"id":3,"b":null}
 `), 0600))
-		exec(load(path, ""))
+		exec(load(path, "object", ""))
 		require.Equal(t, [][]string{{"1", "4150383D"}, {"2", "74657374"}, {"3", "NULL"}}, queryStringRows(t, ctx, db, readBack))
 		exec("truncate table dst")
-		exec(load(path, ",'json_binary'='legacy_base64'"))
+		exec(load(path, "object", legacyBinary))
 		require.Equal(t, [][]string{{"1", "00FF"}, {"2", "B5EB2D"}, {"3", "NULL"}}, queryStringRows(t, ctx, db, readBack))
 
 		bad := filepath.Join(dir, "bad.jsonl")
 		require.NoError(t, os.WriteFile(bad, []byte(`{"id":4,"b":{"$binary":"qwA="}}
 {"id":5,"b":{"$binary":"***"}}
 `), 0600))
-		require.Contains(t, execExpectError(t, ctx, db, load(bad, "")), "invalid base64")
+		require.Contains(t, execExpectError(t, ctx, db, load(bad, "object", "")), "invalid base64")
 		require.Equal(t, [][]string{{"3"}}, queryStringRows(t, ctx, db, "select count(*) from dst"))
 	})
 }

@@ -540,7 +540,6 @@ func (r *CsvReader) transJsonArray2Lines(ctx context.Context, str string, attrs 
 const JsonBinaryKey = "$binary"
 
 // Both object and array records use the destination type to interpret a field.
-// Determine NULL before decoding so arbitrary bytes (including \N) survive.
 func (r *CsvReader) jsonLineField(ctx context.Context, node bytejson.Node, typ types.T) (csvparser.Field, error) {
 	if node.V == nil {
 		return csvparser.Field{IsNull: true}, nil
@@ -553,6 +552,14 @@ func (r *CsvReader) jsonLineField(ctx context.Context, node bytejson.Node, typ t
 		}
 		return csvparser.Field{Val: string(data)}, nil
 	case types.T_binary, types.T_varbinary, types.T_blob:
+		// Kafka shares the JSON parser and retains its original field formatting.
+		if r.param != nil && r.param.KafkaScan != nil {
+			break
+		}
+		// Check the untagged marker before decoding. Decoded \N is binary data.
+		if val, ok := node.V.(string); ok && val == JsonNull {
+			return csvparser.Field{Val: val, IsNull: true}, nil
+		}
 		group, ok := node.V.(*bytejson.Group)
 		source := "legacy JSONLINE binary column"
 		if ok && group.Obj && len(group.Keys) == 1 && group.Keys[0] == JsonBinaryKey {
@@ -571,8 +578,6 @@ func (r *CsvReader) jsonLineField(ctx context.Context, node bytejson.Node, typ t
 		}
 		return csvparser.Field{Val: string(decoded)}, nil
 	}
-	// Untagged input retains the released NULL marker. Decoded bytes
-	// return above so an encoded backslash-N is ordinary binary data.
 	val := node.String()
 	return csvparser.Field{Val: val, IsNull: val == JsonNull}, nil
 }
