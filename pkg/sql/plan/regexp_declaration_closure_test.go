@@ -22,6 +22,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,6 +166,35 @@ func TestRegexpExtremumDeclaredStringType(t *testing.T) {
 			require.Equal(t, tc.want.Oid, got.Oid)
 			require.Equal(t, tc.want.Width, got.Width)
 			require.Equal(t, tc.want.Charset, got.Charset)
+		})
+	}
+}
+
+func TestRegexpExtremumWitnessPreservesBlobWidth(t *testing.T) {
+	for _, width := range []int32{0, 255, 16777215} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			blob := types.NewWithCharset(types.T_blob, width, 0, types.CharsetBinary)
+			binary := types.NewWithCharset(types.T_binary, 1, 0, types.CharsetBinary)
+			expr := &Expr{Typ: makePlan2Type(&blob), Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: "greatest"},
+				Args: []*Expr{
+					{Typ: makePlan2Type(&blob)},
+					{Typ: makePlan2Type(&binary), Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
+						StringSource: uint32(types.StringSourceExpression),
+					}}},
+				},
+			}}}
+			require.Equal(t, blob, regexpDeclaredStringType(expr))
+			witness := stringDeclarationWitnessArg(expr)
+			encoded, err := proto.Marshal(witness)
+			require.NoError(t, err)
+			decoded := new(Expr)
+			require.NoError(t, proto.Unmarshal(encoded, decoded))
+			for _, value := range []*Expr{witness, DeepCopyExpr(witness), decoded, stringDeclarationWitnessArg(decoded)} {
+				require.True(t, regexpOwnsBinaryCast(value))
+				require.False(t, regexpBinaryCastOperand(value))
+				require.Equal(t, blob, regexpDeclaredStringType(value))
+			}
 		})
 	}
 }

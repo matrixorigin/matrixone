@@ -84,4 +84,18 @@ SELECT REGEXP_LIKE('a',LEAST(CAST(v AS BINARY(1)),GREATEST(v,v))) AS v FROM rege
 PREPARE regexp_extrema_34408_nested_stmt FROM 'SELECT REGEXP_LIKE(?,LEAST(CAST(s AS BINARY(1)),GREATEST(s,v))) AS v FROM regexp_extrema_text_input';
 EXECUTE regexp_extrema_34408_nested_stmt USING @regexp_extrema_34408_pattern;
 DEALLOCATE PREPARE regexp_extrema_34408_nested_stmt;
+
+-- Slices of bounded BLOB extrema retain the finite declaration through an outer BINARY cast.
+UPDATE regexp_extrema_blob_input SET b = _binary'aa';
+SELECT REGEXP_LIKE(CAST(SUBSTRING(GREATEST(b,CAST(b AS BINARY(1)),'a'),2) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(CAST(SUBSTR(GREATEST(b,CAST(b AS BINARY(1)),'a'),2) AS BINARY),_binary'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE('a',CAST(MID(LEAST(CAST(b AS BINARY(1)),CAST('a' AS CHAR(1)),GREATEST(b,b)),1) AS BINARY)) AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(CAST(LEFT(GREATEST(b,CAST(b AS BINARY(1)),'a'),65536) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(CAST(RIGHT(LEAST(CAST(b AS BINARY(1)),CAST('a' AS CHAR(1)),GREATEST(b,b)),65536) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(CAST(LEFT(GREATEST(payload,CAST(payload AS BINARY(1)),'a'),65536) AS BINARY),'a') AS v FROM regexp_extrema_input;
+PREPARE regexp_extrema_34408_slice_stmt FROM 'SELECT REGEXP_LIKE(CAST(SUBSTRING(GREATEST(b,CAST(b AS BINARY(1)),''a''),2) AS BINARY),?) AS v FROM regexp_extrema_blob_input';
+EXECUTE regexp_extrema_34408_slice_stmt USING @regexp_extrema_34408_pattern;
+SET @regexp_extrema_34408_binary_pattern = _binary'a';
+EXECUTE regexp_extrema_34408_slice_stmt USING @regexp_extrema_34408_binary_pattern;
+DEALLOCATE PREPARE regexp_extrema_34408_slice_stmt;
 DROP DATABASE regexp_extrema_34408;

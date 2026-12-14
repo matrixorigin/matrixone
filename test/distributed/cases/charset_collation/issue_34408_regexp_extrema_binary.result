@@ -154,4 +154,27 @@ EXECUTE regexp_extrema_34408_nested_stmt USING @regexp_extrema_34408_pattern;
 v
 1
 DEALLOCATE PREPARE regexp_extrema_34408_nested_stmt;
+UPDATE regexp_extrema_blob_input SET b = _binary'aa';
+SELECT REGEXP_LIKE(CAST(SUBSTRING(GREATEST(b,CAST(b AS BINARY(1)),'a'),2) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' in call to regexp_like.
+SELECT REGEXP_LIKE(CAST(SUBSTR(GREATEST(b,CAST(b AS BINARY(1)),'a'),2) AS BINARY),_binary'a') AS v FROM regexp_extrema_blob_input;
+v
+1
+SELECT REGEXP_LIKE('a',CAST(MID(LEAST(CAST(b AS BINARY(1)),CAST('a' AS CHAR(1)),GREATEST(b,b)),1) AS BINARY)) AS v FROM regexp_extrema_blob_input;
+Character set 'utf8mb4_general_ci' cannot be used in conjunction with 'binary' in call to regexp_like.
+SELECT REGEXP_LIKE(CAST(LEFT(GREATEST(b,CAST(b AS BINARY(1)),'a'),65536) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' in call to regexp_like.
+SELECT REGEXP_LIKE(CAST(RIGHT(LEAST(CAST(b AS BINARY(1)),CAST('a' AS CHAR(1)),GREATEST(b,b)),65536) AS BINARY),'a') AS v FROM regexp_extrema_blob_input;
+Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' in call to regexp_like.
+SELECT REGEXP_LIKE(CAST(LEFT(GREATEST(payload,CAST(payload AS BINARY(1)),'a'),65536) AS BINARY),'a') AS v FROM regexp_extrema_input;
+v
+1
+PREPARE regexp_extrema_34408_slice_stmt FROM 'SELECT REGEXP_LIKE(CAST(SUBSTRING(GREATEST(b,CAST(b AS BINARY(1)),''a''),2) AS BINARY),?) AS v FROM regexp_extrema_blob_input';
+EXECUTE regexp_extrema_34408_slice_stmt USING @regexp_extrema_34408_pattern;
+Character set 'binary' cannot be used in conjunction with 'utf8mb4_general_ci' in call to regexp_like.
+SET @regexp_extrema_34408_binary_pattern = _binary'a';
+EXECUTE regexp_extrema_34408_slice_stmt USING @regexp_extrema_34408_binary_pattern;
+v
+1
+DEALLOCATE PREPARE regexp_extrema_34408_slice_stmt;
 DROP DATABASE regexp_extrema_34408;
