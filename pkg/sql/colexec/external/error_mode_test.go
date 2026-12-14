@@ -282,51 +282,62 @@ func TestJSONLineErrorModeTolerates(t *testing.T) {
 	})
 }
 
-func TestJSONLineIncompleteRecordAtEOF(t *testing.T) {
-	for _, tc := range []struct{ data, complete, partial, continued string }{
-		{tree.OBJECT, `{"a":1,"s":"ok"}`, `{"a":2,"s":"`, "{\"s\":\"ok\",\"a\":\n1}"},
-		{tree.ARRAY, `[1,"ok"]`, `[2,"unfinished"`, "[1,\"ok\"\n]"},
+func TestJSONLineRecordBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		shape, complete, partial, multiline string
+		invalid                             []string
+	}{
+		{
+			tree.OBJECT, `{"a":1,"s":"ok"}`, `{"a":2,"s":"`,
+			"{\"a\":\t1,\n\"s\":\"ok\",\n\t\"x\":[{\"k\":\"\\\"}]\"}]}",
+			[]string{"{\"a\":1\n2,\"s\":\"ok\"}", "{\"a\":1,\"s\":\"ab\ncd\"}", "{\"a\":\tNOT_JSON\n 42,\"s\":\"ok\"}"},
+		},
+		{
+			tree.ARRAY, `[1,"ok"]`, `[2,"unfinished"`,
+			"[\t1,\n\"ok\"\n]",
+			[]string{"[1\n2,\"ok\"]", "[1,\"ab\ncd\"]", "[\tNOT_JSON\n 42,\"ok\"]"},
+		},
 	} {
 		for _, ending := range []string{"", "\n"} {
-			t.Run(fmt.Sprintf("%s/newline=%t", tc.data, ending != ""), func(t *testing.T) {
-				param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.data, colLine)
+			t.Run(fmt.Sprintf("%s/newline=%t", tc.shape, ending != ""), func(t *testing.T) {
+				param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.shape, colLine)
 				err := readAllText(t, param, proc, bat, tc.complete+"\n"+tc.partial+ending)
 				require.ErrorContains(t, err, "incomplete json record")
 			})
 		}
-		t.Run(tc.data+"/continued", func(t *testing.T) {
-			param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.data, colMsg)
-			require.NoError(t, readAllText(t, param, proc, bat, tc.continued))
-			require.Equal(t, 1, bat.RowCount())
-			require.Equal(t, int32(1), vector.MustFixedColWithTypeCheck[int32](bat.Vecs[colA])[0])
-			require.Equal(t, "ok", bat.Vecs[colS].GetStringAt(0))
-			require.Equal(t, int64(1), vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[colLine], 0))
-		})
-	}
-}
-
-func TestJSONLineContinuationPreservesTokenBoundaries(t *testing.T) {
-	for _, tc := range []struct{ shape, number, quoted string }{
-		{tree.OBJECT, "{\"a\":1\n2,\"s\":\"ok\"}", "{\"a\":1,\"s\":\"ab\ncd\"}"},
-		{tree.ARRAY, "[1\n2,\"ok\"]", "[1,\"ab\ncd\"]"},
-	} {
-		for _, input := range []string{tc.number, tc.quoted} {
+		for _, input := range tc.invalid {
 			t.Run(tc.shape+"/"+input, func(t *testing.T) {
 				param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.shape, colLine)
 				require.Error(t, readAllText(t, param, proc, bat, input+"\n"))
 				require.Zero(t, bat.Vecs[colA].Length())
 			})
 		}
+		t.Run(tc.shape+"/continued", func(t *testing.T) {
+			param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.shape, colMsg)
+			require.NoError(t, readAllText(t, param, proc, bat, tc.multiline+"\n"+tc.complete))
+			require.Equal(t, 2, bat.RowCount())
+			require.Equal(t, int32(1), vector.GetFixedAtWithTypeCheck[int32](bat.Vecs[colA], 0))
+			require.Equal(t, "ok", bat.Vecs[colS].GetStringAt(0))
+			require.Equal(t, int64(1), vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[colLine], 0))
+			require.Equal(t, int64(4), vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[colLine], 1))
+		})
 	}
 }
 
 func TestJSONLineContinuationSizeLimit(t *testing.T) {
 	const record = "[1,\n2]"
-	joined, ok := joinJSONLine("[1,", "2]", len(record))
-	require.True(t, ok)
-	require.Equal(t, record, joined)
-	_, ok = joinJSONLine("[1,", "2]", len(record)-1)
-	require.False(t, ok)
+	param, proc, _ := errorModeParam(t, tree.JSONLINE, tree.ARRAY, colLine)
+	for _, limit := range []int{len(record), len(record) - 1} {
+		parser, err := newCSVParserFromReader(param.Extern, strings.NewReader("2]"))
+		require.NoError(t, err)
+		got, err := completeJSONRecord(proc.Ctx, parser, "[1,", limit)
+		if limit == len(record) {
+			require.NoError(t, err)
+			require.Equal(t, record, got)
+		} else {
+			require.ErrorContains(t, err, "txn-entry-size-limit")
+		}
+	}
 }
 
 // TestJSONLineWithoutErrorColumnsStillFails: pruned error columns restore the
