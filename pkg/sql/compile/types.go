@@ -297,6 +297,8 @@ type Compile struct {
 	warningGeneration  uint64
 	warningClosed      bool
 
+	deferredPercentiles []deferredPercentile
+
 	pn *plan.Plan
 
 	execType plan2.ExecType

@@ -106,6 +106,12 @@ func TestConstantFoldPreservesExplicitIntegerWarnings(t *testing.T) {
 				if value == "5x" {
 					require.NotNil(t, folded.GetF())
 					require.False(t, IsConstant(expr, true))
+					require.True(t, IsConstantArgument(expr))
+					nested := makeConstantCastExpr(t, "cast", target, types.T_float64.ToType(), "")
+					nested.GetF().Args[0] = expr
+					require.True(t, IsConstantArgument(nested))
+					require.False(t, IsConstant(nested, false))
+					require.NotNil(t, NewConstantFold(prepared).constantFold(nested, proc).GetF())
 				} else {
 					require.NotNil(t, folded.GetLit())
 				}

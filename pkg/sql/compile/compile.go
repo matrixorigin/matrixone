@@ -325,6 +325,7 @@ func (c *Compile) clear() {
 	c.MessageBoard = c.MessageBoard.Reset()
 	c.fuzzys = c.fuzzys[:0]
 	c.scopes = c.scopes[:0]
+	c.deferredPercentiles = nil
 	c.pn = nil
 	c.publishedView = nil
 	c.disableRetry = false
@@ -657,6 +658,9 @@ func (c *Compile) printPipeline() {
 // 1. lock table.
 // 2. init data source.
 func (c *Compile) prePipelineInitializer() (err error) {
+	if err = c.resolveDeferredPercentiles(); err != nil {
+		return err
+	}
 	if err = c.beginImportMemory(); err != nil {
 		return err
 	}
@@ -4544,7 +4548,7 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 	left = append(left, right...)
 	rs := c.newMergeScope(left)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(gn, true, c.proc)
+	op := c.constructGroup(gn, true)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	if len(gn.GroupBy) != len(node.ProjectList) {
@@ -5429,7 +5433,7 @@ func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
 	// Keep the window on one coordinator pipeline. An already serial local
 	// input needs neither a connector nor another merge receiver.
 	ss = c.singleCoordinatorInput(ss)
-	arg := constructWindow(c.proc.Ctx, node, c.proc)
+	arg := c.constructWindow(node)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5440,7 +5444,7 @@ func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag := c.anal.isFirst
-	arg := constructTimeWindow(c.proc.Ctx, node, c.proc)
+	arg := c.constructTimeWindow(node)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5588,14 +5592,14 @@ func (c *Compile) compileSample(node *plan.Node, ss []*Scope) []*Scope {
 func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if ss[0].HasPartialResults {
-		op := constructGroup(node, false, c.proc)
+		op := c.constructGroup(node, false)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, op.Aggs)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
-		op := constructGroup(node, true, c.proc)
+		op := c.constructGroup(node, true)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 	}
@@ -5628,7 +5632,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 		mergeToGroup := c.newMergeScope(ss)
 
 		currentFirstFlag := c.anal.isFirst
-		op := constructGroup(node, false, c.proc)
+		op := c.constructGroup(node, false)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		mergeToGroup.setRootOperator(op)
 		c.anal.isFirst = false
@@ -5647,7 +5651,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
-			op := constructGroup(node, false, c.proc)
+			op := c.constructGroup(node, false)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -5678,7 +5682,7 @@ func (c *Compile) compileOrderedGroupConcat(
 	ss = c.mergeShuffleScopesIfNeeded(ss, false)
 	rs := c.newMergeScope(ss)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(node, true, c.proc)
+	op := c.constructGroup(node, true)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	c.anal.isFirst = false
@@ -5728,7 +5732,7 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
-	groupOp := constructGroup(node, true, c.proc)
+	groupOp := c.constructGroup(node, true)
 	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(groupOp)
 
@@ -5740,7 +5744,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
-			op := constructGroup(node, true, c.proc)
+			op := c.constructGroup(node, true)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			inputSS[i].setRootOperator(op)
 		}
@@ -5795,7 +5799,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 
 	currentIsFirst := c.anal.isFirst
 	for i := range shuffleGroups {
-		groupOp := constructGroup(node, true, c.proc)
+		groupOp := c.constructGroup(node, true)
 		groupOp.SetAnalyzeControl(c.anal.curNodeIdx, currentIsFirst)
 		shuffleGroups[i].setRootOperator(groupOp)
 	}

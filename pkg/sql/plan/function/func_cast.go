@@ -6011,7 +6011,7 @@ func strToSigned[T constraints.Signed](
 	to *vector.FunctionResult[T], bitSize int,
 	length int, selectList *FunctionSelectList, explicit bool) error {
 	ctx := proc.Ctx
-	warnings := proc.GetWarningDiagnosticBatch()
+	diagnostics := integerCastDiagnostics{proc: proc}
 	var i uint64
 	var l = uint64(length)
 	isBinary := from.GetSourceVector().GetIsBin()
@@ -6048,11 +6048,14 @@ func strToSigned[T constraints.Signed](
 				var r int64
 				var err error
 				if explicit {
-					r, err = parseSignedExplicitCastString(s, bitSize, warnings)
+					r, err = parseSignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
 					r, err = parseSignedCastString(s, bitSize)
 				}
 				if err != nil {
+					if moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue) {
+						return err
+					}
 					// XXX I'm not sure if we should return the int8 / int16 / int64 info. or
 					// just return the int. the old code just return the int. too much bvt result needs to update.
 					if strings.Contains(err.Error(), "value out of range") {
@@ -6405,19 +6408,40 @@ func MayWarnOnIntegerCast(fn *plan.Function) bool {
 	return truncated
 }
 
-func checkedIntegerCastInput(s string, warnings *process.WarningDiagnosticBatch) string {
+// Resolve the statement policy only for the first truncated value of a
+// vector. Prepared executions can change both sql_mode and warning retention.
+type integerCastDiagnostics struct {
+	proc     *process.Process
+	warnings *process.WarningDiagnosticBatch
+	resolved bool
+}
+
+func (d *integerCastDiagnostics) input(s string) (string, error) {
 	prefix, truncated := explicitIntegerCastInput(s)
 	// A missing prefix still follows the existing conversion error path.
-	if warnings != nil && truncated {
-		warnings.AddWarning(moerr.ER_TRUNCATED_WRONG_VALUE, func() string {
+	if !truncated || d == nil {
+		return prefix, nil
+	}
+	if !d.resolved {
+		if d.proc.StrictDataWrite() {
+			return "", moerr.NewTruncatedWrongValue(d.proc.Ctx, "INTEGER", s)
+		}
+		d.warnings = d.proc.GetWarningDiagnosticBatch()
+		d.resolved = true
+	}
+	if d.warnings != nil {
+		d.warnings.AddWarning(moerr.ER_TRUNCATED_WRONG_VALUE, func() string {
 			return fmt.Sprintf("Truncated incorrect INTEGER value: '%.128s'", s)
 		})
 	}
-	return prefix
+	return prefix, nil
 }
 
-func parseSignedExplicitCastString(s string, bitSize int, warnings *process.WarningDiagnosticBatch) (int64, error) {
-	parseInput := checkedIntegerCastInput(s, warnings)
+func parseSignedExplicitCastString(s string, bitSize int, diagnostics *integerCastDiagnostics) (int64, error) {
+	parseInput, err := diagnostics.input(s)
+	if err != nil {
+		return 0, err
+	}
 	value, err := parseSignedCastString(parseInput, bitSize)
 	if err == nil || !errors.Is(err, strconv.ErrRange) {
 		return value, err
@@ -6451,8 +6475,11 @@ func parseSignedExplicitCastString(s string, bitSize int, warnings *process.Warn
 	return int64(unsigned), nil
 }
 
-func parseUnsignedExplicitCastString(s string, bitSize int, warnings *process.WarningDiagnosticBatch) (uint64, error) {
-	parseInput := checkedIntegerCastInput(s, warnings)
+func parseUnsignedExplicitCastString(s string, bitSize int, diagnostics *integerCastDiagnostics) (uint64, error) {
+	parseInput, err := diagnostics.input(s)
+	if err != nil {
+		return 0, err
+	}
 	value, err := parseUnsignedCastString(parseInput, bitSize)
 	if err == nil {
 		return value, nil
@@ -6483,7 +6510,7 @@ func strToUnsigned[T constraints.Unsigned](
 	to *vector.FunctionResult[T], bitSize int,
 	length int, selectList *FunctionSelectList, explicit bool) error {
 	ctx := proc.Ctx
-	warnings := proc.GetWarningDiagnosticBatch()
+	diagnostics := integerCastDiagnostics{proc: proc}
 	var i uint64
 	var l = uint64(length)
 	isBinary := from.GetSourceVector().GetIsBin()
@@ -6506,12 +6533,15 @@ func strToUnsigned[T constraints.Unsigned](
 				s := strings.TrimSpace(convertByteSliceToString(v))
 				res = &s
 				if explicit {
-					val, tErr = parseUnsignedExplicitCastString(s, bitSize, warnings)
+					val, tErr = parseUnsignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
 					val, tErr = parseUnsignedCastString(s, bitSize)
 				}
 			}
 			if tErr != nil {
+				if moerr.IsMoErrCode(tErr, moerr.ErrTruncatedWrongValue) {
+					return tErr
+				}
 				if strings.Contains(tErr.Error(), "value out of range") {
 					return moerr.NewOutOfRangef(ctx, fmt.Sprintf("uint%d", bitSize), "value '%s'", *res)
 				}

@@ -15,6 +15,28 @@ select cast('5x' as unsigned) as unsigned_prefix, cast('-7z' as signed) as signe
 show warnings;
 select case when false then cast('1x' as signed) else cast('  42 ' as signed) end as clean;
 show warnings;
+
+create table cast_dst (v bigint);
+insert into cast_dst values (9);
+insert into cast_dst values (cast('5x' as unsigned));
+show warnings;
+set session max_error_count = 0;
+set session sql_mode = 'STRICT_ALL_TABLES';
+update cast_dst set v = cast('5x' as signed);
+insert into cast_dst select cast('5x' as signed);
+select v from cast_dst;
+set session max_error_count = default;
+insert ignore into cast_dst values (cast('5x' as signed));
+show warnings;
+update ignore cast_dst set v = cast('5x' as unsigned) where v = 9;
+show warnings;
+select approx_percentile(v, cast('1x' as signed)) as p from cast_dst;
+show warnings;
+set session sql_mode = '';
+insert into cast_dst select cast('5x' as unsigned);
+show warnings;
+select v from cast_dst order by v;
+drop table cast_dst;
 set session sql_mode = default;
 
 select cast('  -12' as signed) as signed_ws,

@@ -2659,6 +2659,7 @@ func TestSelectIntegerCastWarningPlan(t *testing.T) {
 		{"select cast('5x' as unsigned), cast('-7z' as signed)", 2},
 		{"select cast('  5  ' as unsigned), cast(42 as signed), cast(null as signed)", 0},
 		{"select cast(n_name as signed) from nation", 1},
+		{"select approx_percentile(n_regionkey, cast('1x' as signed)) from nation", 1},
 		{"select cast('5.5' as decimal(8,2))", 0},
 		{"insert into nation select cast('5x' as signed), 'n', 1, 'c'", 0},
 		{"update nation set n_regionkey=cast('5x' as signed)", 0},
@@ -2667,6 +2668,10 @@ func TestSelectIntegerCastWarningPlan(t *testing.T) {
 		require.NoError(t, err, tc.sql)
 		require.Equal(t, tc.count, logicPlan.GetQuery().GetWarningExpressionCount(), tc.sql)
 	}
+
+	_, err := runOneStmt(NewMockOptimizer(true), t,
+		"select approx_percentile(n_regionkey, cast(n_name as signed)) from nation")
+	require.ErrorContains(t, err, "non-null constant")
 
 	// Legacy INSERT initially binds its input as Query_SELECT. An explicit
 	// cast must not switch on adjustment of unrelated strict assignments.

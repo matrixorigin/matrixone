@@ -681,7 +681,18 @@ func isSqlModeDependentTemporalCast(fn *plan.Function) bool {
 	}
 }
 
+// IsConstant reports whether the planner can evaluate e ahead of execution.
 func IsConstant(e *plan.Expr, varAndParamIsConst bool) bool {
+	return isConstant(e, varAndParamIsConst, false)
+}
+
+// IsConstantArgument checks a constant-only argument without requiring it
+// to be safe to fold. A deterministic cast can still produce diagnostics.
+func IsConstantArgument(e *plan.Expr) bool {
+	return isConstant(e, false, true)
+}
+
+func isConstant(e *plan.Expr, varAndParamIsConst, allowWarnings bool) bool {
 	switch ef := e.GetExpr().(type) {
 	case *plan.Expr_Lit, *plan.Expr_T, *plan.Expr_Vec:
 		return true
@@ -696,21 +707,21 @@ func IsConstant(e *plan.Expr, varAndParamIsConst bool) bool {
 		if !exists {
 			return false
 		}
-		if f.CannotFold() || function.MayWarnOnIntegerCast(ef.F) {
+		if f.CannotFold() || (!allowWarnings && function.MayWarnOnIntegerCast(ef.F)) {
 			return false
 		}
 		if f.IsRealTimeRelated() && !varAndParamIsConst {
 			return false
 		}
 		for i := range ef.F.Args {
-			if !IsConstant(ef.F.Args[i], varAndParamIsConst) {
+			if !isConstant(ef.F.Args[i], varAndParamIsConst, allowWarnings) {
 				return false
 			}
 		}
 		return true
 	case *plan.Expr_List:
 		for _, arg := range ef.List.List {
-			if !IsConstant(arg, varAndParamIsConst) {
+			if !isConstant(arg, varAndParamIsConst, allowWarnings) {
 				return false
 			}
 		}

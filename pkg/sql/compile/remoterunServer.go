@@ -814,6 +814,7 @@ type processHelper struct {
 	sessionInfo process.SessionInfo
 	//analysisNodeList []int32
 	StmtId                 uuid.UUID
+	statementRuntimeDML    bool
 	statementRuntimeIgnore bool
 	maxExecutionTimeActive bool
 	collectWarnings        bool
@@ -1028,7 +1029,7 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 		txn := proc.GetTxnOperator().Txn()
 		txnId := txn.GetID()
 		stmtProfile := process.NewStmtProfile(uuid.UUID(txnId), pHelper.StmtId)
-		stmtProfile.SetStatementRuntimeProfile("", "", pHelper.statementRuntimeIgnore)
+		stmtProfile.SetRemoteStatementProfile(pHelper.statementRuntimeDML, pHelper.statementRuntimeIgnore)
 		proc.Base.StmtProfile = stmtProfile
 	}
 
@@ -1252,6 +1253,7 @@ func generateProcessHelper(ctx context.Context, data []byte, cli client.TxnClien
 		accountId:              procInfo.AccountId,
 		txnClient:              cli,
 		affectedRows:           procInfo.AffectedRows,
+		statementRuntimeDML:    procInfo.StatementRuntimeDml,
 		statementRuntimeIgnore: procInfo.StatementRuntimeIgnore,
 		maxExecutionTimeActive: procInfo.MaxExecutionTimeActive,
 		collectWarnings:        procInfo.CollectWarningDiagnostics,
