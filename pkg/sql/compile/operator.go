@@ -1150,6 +1150,10 @@ func constructInsert(
 	arg.ToWriteS3 = toS3
 
 	ps := proc.GetPartitionService()
+	if ps.Enabled() && features.IsIndexTable(oldCtx.TableDef.FeatureFlag) &&
+		len(node.ProjectList) == len(oldCtx.TableDef.Cols)+1 {
+		return insert.NewPartitionIndexInsert(arg, oldCtx.TableDef.TblId, int32(len(oldCtx.TableDef.Cols))), nil
+	}
 	if !ps.Enabled() || !features.IsPartitioned(oldCtx.TableDef.FeatureFlag) {
 		return arg, nil
 	}

@@ -1928,11 +1928,12 @@ func TestCombinedRelData_SetBlockInfo(t *testing.T) {
 }
 
 func TestCombinedRelData_GetBlockInfo(t *testing.T) {
-	data := &CombinedRelData{}
+	data := &CombinedRelData{
+		blocks: objectio.MakeBlockInfoSlice(2),
+	}
 
-	assert.PanicsWithValue(t, "not implemented", func() {
-		data.GetBlockInfo(0)
-	})
+	assert.Equal(t, *data.blocks.Get(0), data.GetBlockInfo(0))
+	assert.Equal(t, *data.blocks.Get(1), data.GetBlockInfo(1))
 }
 
 func TestCombinedRelData_AppendBlockInfo(t *testing.T) {

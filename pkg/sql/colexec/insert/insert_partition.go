@@ -16,10 +16,14 @@ package insert
 
 import (
 	"bytes"
+	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/partitionprune"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -29,9 +33,13 @@ import (
 type PartitionInsert struct {
 	vm.OperatorBase
 
-	raw     *Insert
-	tableID uint64
-	meta    partition.PartitionMetadata
+	raw          *Insert
+	tableID      uint64
+	indexTableID uint64
+	indexSlot    int
+	partitionCol int32
+	parentDef    *plan.TableDef
+	meta         partition.PartitionMetadata
 }
 
 func NewPartitionInsert(
@@ -44,13 +52,31 @@ func NewPartitionInsert(
 	}
 }
 
+// NewPartitionIndexInsert routes special-index maintenance rows to the hidden
+// index table belonging to the same physical partition as the base row. The
+// trailing partitionCol expression is routing metadata, not an index column.
+func NewPartitionIndexInsert(raw *Insert, indexTableID uint64, partitionCol int32) vm.Operator {
+	return &PartitionInsert{
+		raw:          raw,
+		indexTableID: indexTableID,
+		partitionCol: partitionCol,
+	}
+}
+
 func NewPartitionInsertFrom(
 	ps *PartitionInsert,
 ) vm.Operator {
 	raw := NewArgument()
 	raw.InsertCtx = ps.raw.InsertCtx
 	raw.ToWriteS3 = ps.raw.ToWriteS3
-	return NewPartitionInsert(raw, ps.tableID)
+	return &PartitionInsert{
+		raw:          raw,
+		tableID:      ps.tableID,
+		indexTableID: ps.indexTableID,
+		indexSlot:    ps.indexSlot,
+		partitionCol: ps.partitionCol,
+		parentDef:    ps.parentDef,
+	}
 }
 
 func (op *PartitionInsert) String(buf *bytes.Buffer) {
@@ -72,6 +98,27 @@ func (op *PartitionInsert) Prepare(
 	}
 
 	var err error
+	if op.indexTableID != 0 {
+		_, _, indexRel, err := op.raw.InsertCtx.Engine.GetRelationById(
+			proc.Ctx, proc.GetTxnOperator(), op.indexTableID,
+		)
+		if err != nil {
+			return err
+		}
+		parentID := indexRel.GetExtraInfo().GetParentTableID()
+		_, _, parentRel, err := op.raw.InsertCtx.Engine.GetRelationById(
+			proc.Ctx, proc.GetTxnOperator(), parentID,
+		)
+		if err != nil {
+			return err
+		}
+		op.tableID = parentID
+		op.parentDef = parentRel.GetTableDef(proc.Ctx)
+		op.indexSlot = slices.Index(parentRel.GetExtraInfo().GetIndexTables(), op.indexTableID)
+		if op.indexSlot < 0 {
+			return moerr.NewInternalErrorf(proc.Ctx, "index relation %d is missing from parent %q", op.indexTableID, parentRel.GetTableName())
+		}
+	}
 	op.meta, _, err = proc.GetPartitionService().GetStorage().GetMetadata(proc.Ctx, op.tableID, proc.GetTxnOperator())
 	if err != nil {
 		return err
@@ -97,7 +144,11 @@ func (op *PartitionInsert) Call(
 
 	op.raw.delegated = true
 
-	res, err := partitionprune.Prune(proc, input.Batch, op.meta, -1)
+	partitionCol := int32(-1)
+	if op.indexTableID != 0 {
+		partitionCol = op.partitionCol
+	}
+	res, err := partitionprune.Prune(proc, input.Batch, op.meta, partitionCol)
 	if err != nil {
 		return vm.CallResult{}, err
 	}
@@ -117,13 +168,29 @@ func (op *PartitionInsert) Call(
 			partition partition.Partition,
 			bat *batch.Batch,
 		) bool {
-			localRef.ObjName = partition.PartitionTableName
-			rel, err = colexec.GetRelAndPartitionRelsByObjRef(
-				proc.Ctx,
-				proc,
-				eng,
-				&localRef,
-			)
+			if op.indexTableID == 0 {
+				localRef.ObjName = partition.PartitionTableName
+				rel, err = colexec.GetRelAndPartitionRelsByObjRef(
+					proc.Ctx, proc, eng, &localRef,
+				)
+			} else {
+				_, _, partitionRel, resolveErr := eng.GetRelationById(
+					proc.Ctx, proc.GetTxnOperator(), partition.PartitionID,
+				)
+				if resolveErr != nil {
+					err = resolveErr
+					return false
+				}
+				indexID, resolveErr := partitionservice.IndexTableID(
+					proc.Ctx, op.parentDef, partitionRel.GetTableDef(proc.Ctx),
+					partitionRel.GetExtraInfo().GetIndexTables(), op.indexSlot,
+				)
+				if resolveErr != nil {
+					err = resolveErr
+					return false
+				}
+				_, _, rel, err = eng.GetRelationById(proc.Ctx, proc.GetTxnOperator(), indexID)
+			}
 			if err != nil {
 				return false
 			}
