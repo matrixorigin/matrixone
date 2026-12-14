@@ -28,8 +28,9 @@ import (
 // statistics. Each column gets its TPC-H cardinality: key columns the size of
 // the table they reference, low-cardinality columns and dates their value
 // counts, the other columns their table's row count. Keys and dates get their
-// TPC-H min/max values. ndv overrides a column's NDV.
-func optimizeTPCHWithStats(t *testing.T, sql string, ndv map[string]float64) *planpb.Query {
+// TPC-H min/max values. ndv overrides a column's NDV, width its average bytes
+// per row, where 0 leaves them unknown.
+func optimizeTPCHWithStats(t *testing.T, sql string, ndv map[string]float64, width ...map[string]float64) *planpb.Query {
 	t.Helper()
 	rows := map[string]float64{"nation": 25, "region": 5, "part": 20e6, "supplier": 1e6,
 		"partsupp": 80e6, "customer": 15e6, "orders": 150e6, "lineitem": 600037902}
@@ -76,6 +77,11 @@ func optimizeTPCHWithStats(t *testing.T, sql string, ndv map[string]float64) *pl
 			}
 			stats.DataTypeMap[col.Name] = uint64(col.Typ.Id)
 			stats.SizeMap[col.Name] = uint64(count) * 8
+			for _, override := range width {
+				if bytes, ok := override[col.Name]; ok {
+					stats.SizeMap[col.Name] = uint64(count * bytes)
+				}
+			}
 		}
 		cache.Set(table.TblId, stats)
 	}

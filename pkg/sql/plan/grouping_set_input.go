@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"bytes"
 	"math"
 	"strconv"
 	"strings"
@@ -290,7 +289,9 @@ func (builder *QueryBuilder) shareGroupingSetInput(
 	}
 	for _, agg := range first.AggList {
 		fn := agg.GetF()
-		if fn == nil || fn.AggConfigType != planpb.AggregateConfigType_AGG_CONFIG_NONE || len(fn.AggConfig) != 0 {
+		// The shared aggregate keeps each aggregate whole, its configuration
+		// included, but cannot keep an order its input must have.
+		if fn == nil || aggregateConfigOrdersInput(fn) {
 			return false
 		}
 		// A legacy grouping branch may leave some grouping expressions inactive,
@@ -948,8 +949,7 @@ func groupingSetPositiveCountFilter(expr *planpb.Expr, agg *planpb.Node) bool {
 	}
 	value, ok := zero.Value.(*planpb.Literal_I64Val)
 	count := agg.AggList[col.ColPos].GetF()
-	return ok && value.I64Val == 0 && count != nil && count.Func != nil &&
-		count.Func.ObjName == "starcount"
+	return ok && value.I64Val == 0 && IsBuiltinFunction(count, function.STARCOUNT)
 }
 
 func (builder *QueryBuilder) appendDirectGroupingSetFilter(
@@ -1137,7 +1137,7 @@ func sameGroupingSetAggregateShape(left, right *planpb.Node) bool {
 		lf, rf := left.AggList[i].GetF(), right.AggList[i].GetF()
 		if lf == nil || rf == nil || lf.Func == nil || rf.Func == nil ||
 			lf.Func.Obj != rf.Func.Obj || lf.Func.ObjName != rf.Func.ObjName ||
-			lf.AggConfigType != rf.AggConfigType || !bytes.Equal(lf.AggConfig, rf.AggConfig) ||
+			!aggregateConfigEqual(lf.AggConfig, rf.AggConfig) ||
 			len(lf.Args) != len(rf.Args) || !samePlanType(left.AggList[i].Typ, right.AggList[i].Typ) {
 			return false
 		}

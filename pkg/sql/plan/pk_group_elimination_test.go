@@ -482,26 +482,26 @@ func TestSingleRowSumOrAvgCastIsExact(t *testing.T) {
 	}
 	tests := []struct {
 		name   string
-		fn     string
+		fn     int32
 		source planpb.Type
 		target planpb.Type
 		want   bool
 	}{
-		{"integer sum", "sum", planpb.Type{Id: int32(types.T_int64)}, decimal(types.T_decimal128, 38, 0), true},
-		{"float sum signed zero", "sum", planpb.Type{Id: int32(types.T_float32)}, planpb.Type{Id: int32(types.T_float64)}, false},
-		{"float avg signed zero", "avg", planpb.Type{Id: int32(types.T_float64)}, planpb.Type{Id: int32(types.T_float64)}, false},
-		{"decimal64 widened", "avg", decimal(types.T_decimal64, 18, 0), decimal(types.T_decimal128, 38, 6), true},
-		{"decimal128 loses integer digits", "avg", decimal(types.T_decimal128, 38, 10), decimal(types.T_decimal128, 38, 12), false},
-		{"decimal128 promotes without losing integer digits", "avg", decimal(types.T_decimal128, 38, 10), decimal(types.T_decimal256, 42, 14), true},
-		{"decimal128 exact boundary", "avg", decimal(types.T_decimal128, 37, 11), decimal(types.T_decimal128, 38, 12), true},
-		{"decimal256 loses integer digits", "avg", decimal(types.T_decimal256, 65, 0), decimal(types.T_decimal256, 65, 6), false},
-		{"decimal256 exact boundary", "avg", decimal(types.T_decimal256, 65, 12), decimal(types.T_decimal256, 65, 12), true},
-		{"decimal sum preserves scale", "sum", decimal(types.T_decimal128, 38, 10), decimal(types.T_decimal128, 38, 10), true},
-		{"decimal avg narrows scale", "avg", decimal(types.T_decimal128, 20, 8), decimal(types.T_decimal128, 38, 7), false},
-		{"missing source precision", "avg", decimal(types.T_decimal128, 0, 0), decimal(types.T_decimal128, 38, 12), false},
-		{"source scale exceeds precision", "avg", decimal(types.T_decimal128, 20, 21), decimal(types.T_decimal128, 38, 21), false},
-		{"target scale exceeds precision", "avg", decimal(types.T_decimal128, 20, 2), decimal(types.T_decimal128, 38, 39), false},
-		{"non-decimal target", "avg", decimal(types.T_decimal128, 20, 2), planpb.Type{Id: int32(types.T_float64)}, false},
+		{"integer sum", function.SUM, planpb.Type{Id: int32(types.T_int64)}, decimal(types.T_decimal128, 38, 0), true},
+		{"float sum signed zero", function.SUM, planpb.Type{Id: int32(types.T_float32)}, planpb.Type{Id: int32(types.T_float64)}, false},
+		{"float avg signed zero", function.AVG, planpb.Type{Id: int32(types.T_float64)}, planpb.Type{Id: int32(types.T_float64)}, false},
+		{"decimal64 widened", function.AVG, decimal(types.T_decimal64, 18, 0), decimal(types.T_decimal128, 38, 6), true},
+		{"decimal128 loses integer digits", function.AVG, decimal(types.T_decimal128, 38, 10), decimal(types.T_decimal128, 38, 12), false},
+		{"decimal128 promotes without losing integer digits", function.AVG, decimal(types.T_decimal128, 38, 10), decimal(types.T_decimal256, 42, 14), true},
+		{"decimal128 exact boundary", function.AVG, decimal(types.T_decimal128, 37, 11), decimal(types.T_decimal128, 38, 12), true},
+		{"decimal256 loses integer digits", function.AVG, decimal(types.T_decimal256, 65, 0), decimal(types.T_decimal256, 65, 6), false},
+		{"decimal256 exact boundary", function.AVG, decimal(types.T_decimal256, 65, 12), decimal(types.T_decimal256, 65, 12), true},
+		{"decimal sum preserves scale", function.SUM, decimal(types.T_decimal128, 38, 10), decimal(types.T_decimal128, 38, 10), true},
+		{"decimal avg narrows scale", function.AVG, decimal(types.T_decimal128, 20, 8), decimal(types.T_decimal128, 38, 7), false},
+		{"missing source precision", function.AVG, decimal(types.T_decimal128, 0, 0), decimal(types.T_decimal128, 38, 12), false},
+		{"source scale exceeds precision", function.AVG, decimal(types.T_decimal128, 20, 21), decimal(types.T_decimal128, 38, 21), false},
+		{"target scale exceeds precision", function.AVG, decimal(types.T_decimal128, 20, 2), decimal(types.T_decimal128, 38, 39), false},
+		{"non-decimal target", function.AVG, decimal(types.T_decimal128, 20, 2), planpb.Type{Id: int32(types.T_float64)}, false},
 	}
 
 	for _, test := range tests {

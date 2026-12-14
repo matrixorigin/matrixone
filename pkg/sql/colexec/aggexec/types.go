@@ -39,7 +39,6 @@ type AggFuncExecExpression struct {
 	isDistinct     bool
 	argExpressions []*plan.Expr
 	extraConfig    []byte
-	configType     plan.AggregateConfigType
 }
 
 func MakeAggFunctionExpression(
@@ -47,18 +46,12 @@ func MakeAggFunctionExpression(
 	isDistinct bool,
 	args []*plan.Expr,
 	config []byte,
-	configType ...plan.AggregateConfigType,
 ) AggFuncExecExpression {
-	var typ plan.AggregateConfigType
-	if len(configType) > 0 {
-		typ = configType[0]
-	}
 	return AggFuncExecExpression{
 		aggID:          id,
 		isDistinct:     isDistinct,
 		argExpressions: args,
 		extraConfig:    config,
-		configType:     typ,
 	}
 }
 
@@ -102,25 +95,6 @@ func (ag *AggFuncExecExpression) SetExtraConfig(config []byte) {
 	ag.extraConfig = config
 }
 
-type AggregateConfig struct {
-	Type plan.AggregateConfigType
-	Data []byte
-}
-
-func (ag *AggFuncExecExpression) GetExtraInformation() any {
-	if ag.extraConfig == nil {
-		return nil
-	}
-	if ag.configType == plan.AggregateConfigType_AGG_CONFIG_NONE {
-		return ag.extraConfig
-	}
-	return AggregateConfig{Type: ag.configType, Data: ag.extraConfig}
-}
-
-func (ag *AggFuncExecExpression) GetConfigType() plan.AggregateConfigType {
-	return ag.configType
-}
-
 // AggFuncExec is an interface to do execution for aggregation.
 type AggFuncExec interface {
 	GetOptResult() SplitResult
@@ -147,23 +121,20 @@ type AggFuncExec interface {
 	// BatchCapacityPreflight before publishing the batch.
 	BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error
 
-	// XXX: WTF.
-	Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error
-
-	// BatchMerge combines the aggregation result of multiple couples.
-	// next: offset + i
-	// self: groups[i] - 1
+	// BatchMerge folds group offset+i of next into group groups[i]-1 (zero
+	// skips). It leaves next unchanged, and next may be the executor itself:
+	// the window operator merges a running prefix into its output groups.
 	BatchMerge(next AggFuncExec, offset int, groups []uint64) error
 
-	// SetExtraInformation sets additional information for the aggregation executor,
-	// such as partial results.
-	//
-	// but for the 'group_concat', it was a bad hack to use the method to set the separator.
-	// and for the 'cluster_centers', it was used to set the fields of this agg.
-	// todo: the old implementation is not good, we should use the vector.Vector to replace the any.
-	//  and the hacks should be removed.
-	//  but for first version, I will keep it.
-	SetExtraInformation(partialResult any, groupIndex int) (err error)
+	// Configure takes the aggregate's configuration, which compile evaluated
+	// from the plan's AggregateConfig (a separator, a percentile, options).
+	// An aggregate without configuration rejects one.
+	Configure(config []byte) error
+
+	// SeedStatistics takes a statistics partial result: a MIN, MAX or COUNT
+	// the optimizer read from metadata. The last one given is the one each
+	// Flush applies; an aggregate without a statistics seed ignores it.
+	SeedStatistics(value any) error
 
 	// Flush return the aggregation result.
 	Flush() ([]*vector.Vector, error)
@@ -361,11 +332,11 @@ func MakeGroupAgg(
 	mg *mpool.MPool,
 	aggID int64, isDistinct bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, false, allocation, extraInformation, param...)
+		mg, aggID, isDistinct, false, allocation, config, param...)
 }
 
 // MakeSingleGroupAgg constructs an aggregate for an execution path whose
@@ -376,11 +347,11 @@ func MakeSingleGroupAgg(
 	mg *mpool.MPool,
 	aggID int64, isDistinct bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, true, allocation, extraInformation, param...)
+		mg, aggID, isDistinct, true, allocation, config, param...)
 }
 
 type singleGroupAggregate interface {
@@ -392,7 +363,7 @@ func makeGroupAgg(
 	aggID int64, isDistinct bool,
 	singleGroup bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	var exec AggFuncExec
@@ -400,9 +371,9 @@ func makeGroupAgg(
 	// A group operator's SUM keeps no count.
 	switch {
 	case groupSum128(aggID, isDistinct, param):
-		exec = newGroupSum128Exec(mg, aggID, param[0])
+		exec, err = newGroupAggExec(mg, aggID, groupSum128Def(param[0]), false)
 	case groupSum64(aggID, isDistinct, param):
-		exec = newGroupSum64Exec(mg, aggID, param[0])
+		exec, err = newGroupAggExec(mg, aggID, groupSum64Def(param[0]), false)
 	default:
 		exec, err = makeAgg(mg, aggID, isDistinct, param...)
 	}
@@ -431,8 +402,8 @@ func makeGroupAgg(
 			return nil, err
 		}
 	}
-	if extraInformation != nil {
-		if err := groupExec.SetExtraInformation(extraInformation, 0); err != nil {
+	if config != nil {
+		if err := groupExec.Configure(config); err != nil {
 			groupExec.Free()
 			return nil, err
 		}
@@ -477,66 +448,15 @@ func makeSpecialAggExec(
 		IsBitwiseAggregateOperandTooWide(params[0]) {
 		return nil, true, moerr.NewInvalidBitwiseAggregateOperandsSizeNoCtx()
 	}
-	if id == AggIdOfMaxBy && len(params) != 3 {
-		return nil, true, moerr.NewInternalErrorNoCtx("max_by requires value, order, and tie arguments")
-	}
-	if id == AggIdOfMaxByNonNull && len(params) != 3 {
-		return nil, true, moerr.NewInternalErrorNoCtx("max_by_non_null requires value, order, and tie arguments")
+	if exec, ok, err := makeRegisteredAggExec(mp, id, isDistinct, params); ok {
+		return exec, true, err
 	}
 	switch id {
-	case AggIdOfBitmapConstruct:
-		return makeBmpConstructExec(mp, id, params[0]), true, nil
-	case AggIdOfBitmapOr:
-		return makeBmpOrExec(mp, id, params[0]), true, nil
-	case AggIdOfBitXor:
-		return makeBitXorExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfBitAnd:
-		return makeBitAndExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfBitOr:
-		return makeBitOrExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfVarPop:
-		return makeVarPopExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfStdDevPop:
-		return makeStdDevPopExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfVarSample:
-		return makeVarSampleExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfStdDevSample:
-		return makeStdDevSampleExec(mp, id, isDistinct, params[0]), true, nil
-	case AggIdOfAny:
-		return makeAnyValueExec(mp, id, params[0]), true, nil
-	case AggIdOfMin:
-		return makeMinMaxExec(mp, id, true, params[0]), true, nil
-	case AggIdOfMax:
-		return makeMinMaxExec(mp, id, false, params[0]), true, nil
-	case AggIdOfMaxBy:
-		return makeMaxByExec(mp, id, false, params), true, nil
-	case AggIdOfMaxByNonNull:
-		return makeMaxByExec(mp, id, true, params), true, nil
-	case AggIdOfSum:
-		return makeSumAvgExec(mp, true, id, isDistinct, params[0]), true, nil
-	case AggIdOfAvg:
-		return makeSumAvgExec(mp, false, id, isDistinct, params[0]), true, nil
-	case AggIdOfCountColumn, AggIdOfCountNullRows:
-		return makeCount(mp, false, id, isDistinct, params), true, nil
-	case AggIdOfCountStar:
-		return makeCount(mp, true, id, isDistinct, params), true, nil
 	case AggIdOfMedian:
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
 	case AggIdOfGroupConcat:
 		return makeGroupConcat(mp, id, isDistinct, params, GroupConcatReturnType(params), ","), true, nil
-	case AggIdOfApproxCount, AggIdOfApproxCountDistinct:
-		return makeApproxCount(mp, id, params[0]), true, nil
-	case AggIdOfHllAdd:
-		return makeHllAdd(mp, id, params[0]), true, nil
-	case AggIdOfHllMerge:
-		return makeHllMerge(mp, id, params[0]), true, nil
-	case AggIdOfApproxPercentile:
-		exec, err := makeApproxPercentile(mp, id, isDistinct, params[0])
-		return exec, true, err
-	case AggIdOfVectorMatmul:
-		exec, err := makeVectorMatmul(mp, id, isDistinct, params)
-		return exec, true, err
 	case AggIdOfPercentileCont:
 		if len(params) != 1 {
 			return nil, true, moerr.NewInternalErrorNoCtx("percentile_cont requires one value argument")
@@ -557,12 +477,6 @@ func makeSpecialAggExec(
 		return exec, true, err
 	case AggIdOfJsonObjectAgg:
 		exec, err := makeJsonObjectAgg(mp, id, isDistinct, params)
-		return exec, true, err
-	case AggIdOfAvgTwCache:
-		exec, err := makeAvgTwCacheExec(mp, id, params[0])
-		return exec, true, err
-	case AggIdOfAvgTwResult:
-		exec, err := makeAvgTwResultExec(mp, id, params[0])
 		return exec, true, err
 	}
 	return nil, false, nil
@@ -622,18 +536,6 @@ func makeJsonObjectAgg(
 func makeMedian(
 	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) (AggFuncExec, error) {
 	return newMedianExec(mp, aggID, isDistinct, param)
-}
-
-func makeApproxPercentile(
-	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) (AggFuncExec, error) {
-	info := singleAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argType:   param,
-		emptyNull: true,
-	}
-	info.retType = ApproxPercentileReturnType([]types.Type{param})
-	return newApproxPercentileExec(mp, info)
 }
 
 func (ag *AggFuncExecExpression) UnmarshalFromReader(r io.Reader) error {

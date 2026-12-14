@@ -244,3 +244,22 @@ func TestOuterCountSQLReachability(t *testing.T) {
 	}
 	require.True(t, found, "unchanged Q13 must count ORDERS before the outer join: %s", query.String())
 }
+
+// A small NDV on the range column alone cannot justify grouping by a
+// high-cardinality pair. Missing stats must not hide a known unique key.
+func TestRangeCountGroupingCost(t *testing.T) {
+	b, _ := outerCountTestBuilder(t)
+	outer, input := b.qry.Nodes[0], b.qry.Nodes[1]
+	keys := []*plan.Expr{
+		GetColExpr(input.TableDef.Cols[0].Typ, input.BindingTags[0], 0),
+		GetColExpr(input.TableDef.Cols[1].Typ, input.BindingTags[0], 1),
+	}
+	require.True(t, b.rangeCountPays(input, outer, keys[:1]))
+	require.False(t, b.rangeCountPays(input, outer, keys), "unknown compound NDV on a large scan")
+	b.compCtx.GetStatsCache().Set(input.TableDef.TblId, &statsinfo.StatsInfo{
+		TableCnt: 10000, NdvMap: map[string]float64{"k": 100, "v": 100},
+	})
+	require.False(t, b.rangeCountPays(input, outer, keys))
+	input.Stats.Outcnt = 100
+	require.False(t, b.rangeCountPays(input, outer, keys[:1]), "high NDV even within one batch")
+}

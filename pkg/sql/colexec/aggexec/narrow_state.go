@@ -268,11 +268,11 @@ func (exec *sumAvgDecExec[A, S]) addAvg(x int, y uint64, v S, count int64) error
 // narrowDecimalArgument reports whether an executor keeps narrow sums: for
 // decimal arguments, whose sums mostly fit int64. Integer arguments keep
 // their own int64 paths, and a DISTINCT state saves its arguments instead.
-func narrowDecimalArgument[A sumAvgDecimalArg](isDistinct bool) bool {
+func narrowDecimalArgument[A sumAvgDecimalArg]() bool {
 	var a A
 	switch any(a).(type) {
 	case types.Decimal64, types.Decimal128:
-		return !isDistinct
+		return true
 	}
 	return false
 }
@@ -289,20 +289,20 @@ func narrowArg[A sumAvgDecimalArg](v A) (int64, bool) {
 	return 0, false
 }
 
-// batchFillSumNarrow adds each row straight to its group's narrow sum. It
-// returns the number of rows it added, all of them unless a row's value does
+// batchFillNarrowRows adds each row straight to its group's narrow sum, and for
+// an AVG to its count. It returns the number of rows it added, all of them unless a row's value does
 // not fit int64, its sum would overflow, or its chunk is not narrow; the
 // caller then widens the state and adds the remaining rows.
 //
-// It needs no combining of a call's rows by group, as batchFillSum does
-// before its wide adds: an int64 add costs no more than combining, and the
+// It needs no combining of a call's rows by group, as batchFillSum and
+// batchFillAvg do before their wide adds: an int64 add costs no more than combining, and the
 // rows of one group in a call reach the same cache line.
-func (exec *sumAvgDecExec[A, S]) batchFillSumNarrow(offset int, groups []uint64, vec *vector.Vector) int {
+func (exec *sumAvgDecExec[A, S]) batchFillNarrowRows(offset int, groups []uint64, vec *vector.Vector) int {
 	args, _, isConst := fixedAggregateInput[A](vec)
 	hasNull := vec.HasNull()
 	lastX := -1
 	var sumVec *vector.Vector
-	var sums []int64
+	var sums, cnts []int64
 	for i, grp := range groups {
 		if grp == GroupNotMatched {
 			continue
@@ -326,9 +326,13 @@ func (exec *sumAvgDecExec[A, S]) batchFillSumNarrow(offset int, groups []uint64,
 			}
 			lastX = x
 			sums = vector.MustFixedColNoTypeCheck[int64](sumVec)
+			if !exec.isSum {
+				cnts = vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[1])
+			}
 		}
 		y := g & aggBatchSizeMask
 		if sumVec.IsNull(y) {
+			// Only a SUM's sum starts NULL; an AVG's starts at 0.
 			sumVec.UnsetNull(y)
 			sums[y] = v
 			continue
@@ -338,6 +342,9 @@ func (exec *sumAvgDecExec[A, S]) batchFillSumNarrow(offset int, groups []uint64,
 			return i
 		}
 		sums[y] = t
+		if cnts != nil {
+			cnts[y]++
+		}
 	}
 	return len(groups)
 }
@@ -369,7 +376,7 @@ func (exec *sumDecimal64FastExec) addDecimal64Sum(x int, y uint64, v types.Decim
 	return nil
 }
 
-// batchFillNarrowRows is batchFillSumNarrow for a sumDecimal64FastExec: it
+// batchFillNarrowRows is sumAvgDecExec.batchFillNarrowRows for a sumDecimal64FastExec: it
 // adds each row straight to its group's narrow sum and count, and returns the
 // number of rows added.
 func (exec *sumDecimal64FastExec) batchFillNarrowRows(offset int, groups []uint64, vec *vector.Vector) int {

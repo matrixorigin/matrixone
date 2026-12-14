@@ -624,7 +624,8 @@ func TestS3FSDownloadWaitsForConn(t *testing.T) {
 			d.memoryPrefetchMax = 1
 			limitRoom(t, fs.server, 1, 1)
 			free := occupy(t, fs.server, foregroundRequest, 1)
-			done := make(chan []byte, 1)
+			t.Cleanup(free)
+			done := make(chan readResult, 1)
 			go func() {
 				read := readFullObjectOf
 				if !whole {
@@ -633,15 +634,21 @@ func TestS3FSDownloadWaitsForConn(t *testing.T) {
 					}
 				}
 				got, err := read(fs, 100, 10)
-				assert.NoError(t, err)
-				done <- got
+				done <- readResult{got, err}
 			}()
 			require.Eventually(t, func() bool { _, waiting := fs.server.counts(); return waiting[foregroundRequest] > 0 },
 				10*time.Second, time.Millisecond, "the download waits for room")
 			require.Never(t, func() bool { return len(done) > 0 }, 100*time.Millisecond, time.Millisecond)
 			require.False(t, d.cache.Contains(d.wholePath("object", int64(len(data)))))
 			free()
-			require.Equal(t, data[100:110], <-done)
+			result := awaitRead(t, done)
+			require.NoError(t, result.err)
+			require.Equal(t, data[100:110], result.data)
+			if !whole {
+				// A column read can return its bytes before the fill closes the
+				// source and releases its request slot.
+				waitFillsIdle(t, d)
+			}
 			require.Equal(t, whole, d.cache.Contains(d.wholePath("object", int64(len(data)))))
 			require.Zero(t, heldRoom(fs.server))
 		})

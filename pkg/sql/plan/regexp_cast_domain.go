@@ -32,7 +32,9 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 	if expr == nil {
 		return types.T_any.ToType()
 	}
-	typ := makeTypeByPlan2Expr(expr)
+	// RuneX is a storage representation of short CHAR and VARCHAR columns.
+	// Compatibility uses the SQL declaration and its finite character width.
+	typ := makeTypeByPlan2Expr(expr).DeclaredType()
 	if isExplicitPreparedCast(expr) && typ.Oid == types.T_binary {
 		if typ.Width >= 0 {
 			return regexpBinaryTypeForBound(uint64(typ.Width), true)

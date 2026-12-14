@@ -96,6 +96,10 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		bc.mysqlConditionalBooleanContractsValid = parent.mysqlConditionalBooleanContractsValid
 		bc.existentialBlock = parent.existentialBlock
 		bc.subqueryNestingDepth = parent.subqueryNestingDepth
+		// Like parentQuery, skip scopes without a binder (set operations, WITH).
+		if parent.binder == nil {
+			bc.aggregateInputParent = parent.aggregateInputParent
+		}
 		bc.lower = parent.lower
 		bc.defaultDatabase = parent.defaultDatabase
 		bc.cteName = parent.cteName
@@ -1112,7 +1116,7 @@ func (bc *BindContext) havingOutputExpr(name string) (tree.Expr, bool, bool) {
 	var selected tree.Expr
 	found := false
 	for _, field := range bc.projectByAst {
-		outputName, ok := havingImplicitOutputName(field)
+		outputName, ok := bc.havingImplicitOutputName(field)
 		if !ok || !strings.EqualFold(outputName, name) {
 			continue
 		}
@@ -1156,12 +1160,21 @@ func havingDirectColumnExpr(ast tree.Expr) (*tree.UnresolvedName, bool) {
 	return column, true
 }
 
+// naturalColumnName preserves the SQL name for lookup while the projection
+// itself still binds to the rewritten column.
+func (bc *BindContext) naturalColumnName(pos int32, column *tree.UnresolvedName) (string, bool) {
+	if name, ok := bc.graphOutputColumns[pos]; ok {
+		return name, name != ""
+	}
+	return column.ColName(), true
+}
+
 // havingImplicitOutputName returns the name exposed by a SELECT field when it
 // has no explicit alias. MySQL treats unary plus as a no-op for this purpose,
 // so SELECT +column and SELECT ++column retain column's implicit output name.
 // Other expressions remain anonymous and must not make their source columns
 // visible to HAVING.
-func havingImplicitOutputName(field SelectField) (string, bool) {
+func (bc *BindContext) havingImplicitOutputName(field SelectField) (string, bool) {
 	if field.aliasName != "" {
 		return field.aliasName, true
 	}
@@ -1169,7 +1182,7 @@ func havingImplicitOutputName(field SelectField) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return column.ColName(), true
+	return bc.naturalColumnName(field.pos, column)
 }
 
 func (bc *BindContext) sameHavingOutputExpr(left, right tree.Expr) bool {

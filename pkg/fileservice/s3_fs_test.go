@@ -2376,17 +2376,23 @@ func TestS3FSReadFullObjectToDiskCacheStreamingErrorAfterCapture(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			pr, pw := io.Pipe()
-			fail := sync.OnceFunc(func() { _ = pw.CloseWithError(errors.New("source failed")) })
-			defer fail()
-			go func() { _, _ = pw.Write([]byte(tc.written)) }()
+			prefixWritten := make(chan struct{})
+			fail := make(chan struct{})
 			cache, vector, done := streamFillOn(t, ctx, g, func(fillCtx context.Context, _ *int64, _ *int64) (io.ReadCloser, error) {
-				go func() {
-					<-fillCtx.Done()
-					_ = pw.CloseWithError(fillCtx.Err())
-				}()
-				return pr, nil
+				// The downloader writes each chunk and publishes its progress
+				// before reading again. Only then can we inject the failure.
+				tail := readerFunc(func([]byte) (int, error) {
+					close(prefixWritten)
+					select {
+					case <-fail:
+						return 0, errors.New("source failed")
+					case <-fillCtx.Done():
+						return 0, fillCtx.Err()
+					}
+				})
+				return io.NopCloser(io.MultiReader(strings.NewReader(tc.written), tail)), nil
 			})
+			waitClosed(t, prefixWritten, "download prefix")
 			if tc.full {
 				select {
 				case err := <-done:
@@ -2405,7 +2411,7 @@ func TestS3FSReadFullObjectToDiskCacheStreamingErrorAfterCapture(t *testing.T) {
 				if !tc.full {
 					require.NoError(t, waitResult(t, done))
 				}
-				fail()
+				close(fail)
 				if tc.full {
 					require.NoError(t, waitResult(t, done))
 				}
@@ -2415,6 +2421,40 @@ func TestS3FSReadFullObjectToDiskCacheStreamingErrorAfterCapture(t *testing.T) {
 			defer cancelFlush()
 			cache.Flush(flushCtx)
 			require.Empty(t, cache.objectFiles("foo/bar"))
+		})
+	}
+}
+
+func TestS3FSFullObjectReadCancelDoesNotWaitForWriteback(t *testing.T) {
+	page := int64(os.Getpagesize())
+	for _, offset := range []int64{0, page} {
+		t.Run(fmt.Sprintf("offset-%d", offset), func(t *testing.T) {
+			cache := newLifecycleTestDiskCache(t)
+			cache.writeBudget = &cacheWriteBudget{limit: page}
+			started, unblock := installBlockedDiskCacheFileSync(cache)
+			defer unblock()
+			g := fullBackground() // even a captured read must wait synchronously
+			cache.server = g
+			s := &S3FS{diskCache: cache, server: g}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			vector := &IOVector{FilePath: "foo/bar", Entries: []IOEntry{{Offset: offset, Size: 1}}}
+			data := make([]byte, page)
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.readFullObjectToDiskCacheStreaming(ctx, vector, "foo/bar",
+					getterSource(func(context.Context, *int64, *int64) (io.ReadCloser, error) {
+						return io.NopCloser(io.MultiReader(bytes.NewReader(data), bytes.NewReader(data))), nil
+					}))
+				done <- err
+			}()
+			waitClosed(t, started, "intermediate writeback")
+			cancel()
+			require.ErrorIs(t, waitResult(t, done), context.Canceled)
+			require.Equal(t, page, cache.writeBudget.used.Load(), "worker still owns its dirty pages")
+			unblock()
+			cache.Close(context.Background())
+			require.Zero(t, cache.writeBudget.used.Load())
 		})
 	}
 }

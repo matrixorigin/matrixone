@@ -104,12 +104,7 @@ func EncodeQuantileExactWeightedConfig(level []byte) []byte {
 	return config
 }
 
-func decodeQuantileExactWeightedConfig(partialResult any) (*big.Rat, error) {
-	b, ok := partialResult.([]byte)
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx(
-			"quantileExactWeighted: expected []byte level configuration")
-	}
+func decodeQuantileExactWeightedConfig(b []byte) (*big.Rat, error) {
 	if len(b) >= 2 && b[0] == quantileExactWeightedConfigVersion {
 		if b[1] != 0 {
 			return nil, moerr.NewInvalidInputNoCtx(
@@ -162,10 +157,8 @@ func makeQuantileExactWeightedExec(
 	return exec, nil
 }
 
-func (exec *quantileExactWeightedExec) SetExtraInformation(
-	partialResult any, _ int,
-) error {
-	level, err := decodeQuantileExactWeightedConfig(partialResult)
+func (exec *quantileExactWeightedExec) Configure(config []byte) error {
+	level, err := decodeQuantileExactWeightedConfig(config)
 	if err != nil {
 		return err
 	}
@@ -241,12 +234,6 @@ func (exec *quantileExactWeightedExec) validateWeightRows(
 		}
 	}
 	return nil
-}
-
-func (exec *quantileExactWeightedExec) Merge(
-	next AggFuncExec, groupIdx1, groupIdx2 int,
-) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
 }
 
 func (exec *quantileExactWeightedExec) BatchMerge(

@@ -40,14 +40,8 @@ type Int64DecimalFiller interface {
 }
 
 var (
-	_ Int64DecimalFiller = (*sumDecimal64FastExec)(nil)
-	_ Int64DecimalFiller = (*sumDecimal128FastExec)(nil)
-	_ Int64DecimalFiller = (*sumAvgDecExec[types.Decimal256, types.Decimal256])(nil)
-
-	_ RowCountFiller = (*sumDecimal64FastExec)(nil)
-	_ RowCountFiller = (*sumAvgDecExec[types.Decimal64, types.Decimal128])(nil)
-	_ RowCountFiller = (*countStarExec)(nil)
-	_ RowCountFiller = (*countColumnExec)(nil)
+	_ RowCountFiller     = (*groupAggExec)(nil)
+	_ Int64DecimalFiller = (*groupAggExec)(nil)
 )
 
 func int64AsDecimal64(vals []int64) []types.Decimal64 {
@@ -59,13 +53,10 @@ func errInt64InputDistinct() error {
 }
 
 func (exec *sumDecimal64FastExec) PrefersInt64Input() bool {
-	return !exec.IsDistinct() && narrowDenseApplies(exec.state, false)
+	return narrowDenseApplies(exec.state, false)
 }
 
 func (exec *sumDecimal64FastExec) BatchFillInt64(offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error {
-	if exec.IsDistinct() {
-		return errInt64InputDistinct()
-	}
 	if narrowDenseApplies(exec.state, false) {
 		var d narrowDense
 		if d.fillDecimal64(groups, int64AsDecimal64(vals), offset, -1, counts) {
@@ -92,13 +83,10 @@ func (exec *sumDecimal64FastExec) BatchFillInt64(offset int, groups []uint64, va
 }
 
 func (exec *sumDecimal128FastExec) PrefersInt64Input() bool {
-	return !exec.IsDistinct() && narrowDenseApplies(exec.state, false)
+	return narrowDenseApplies(exec.state, false)
 }
 
 func (exec *sumDecimal128FastExec) BatchFillInt64(offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error {
-	if exec.IsDistinct() {
-		return errInt64InputDistinct()
-	}
 	if narrowDenseApplies(exec.state, false) {
 		var d narrowDense
 		if d.fillDecimal64(groups, int64AsDecimal64(vals), offset, -1, counts) {
@@ -129,13 +117,10 @@ func (exec *sumDecimal128FastExec) BatchFillInt64(offset int, groups []uint64, v
 }
 
 func (exec *sumAvgDecExec[A, S]) PrefersInt64Input() bool {
-	return !exec.IsDistinct() && narrowDenseApplies(exec.state, false)
+	return narrowDenseApplies(exec.state, false)
 }
 
 func (exec *sumAvgDecExec[A, S]) BatchFillInt64(offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error {
-	if exec.IsDistinct() {
-		return errInt64InputDistinct()
-	}
 	if narrowDenseApplies(exec.state, false) {
 		var d narrowDense
 		if d.fillDecimal64(groups, int64AsDecimal64(vals), offset, -1, counts) {

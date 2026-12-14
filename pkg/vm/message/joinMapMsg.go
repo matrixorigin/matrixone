@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"math"
 	"os"
 	"sort"
@@ -218,9 +219,12 @@ type JoinMap struct {
 	batchesMP *mpool.MPool
 	// ownedPool is the build operator's own pool, handed over with the
 	// batches; FreeMemory deletes it once the batches are freed.
-	ownedPool         *mpool.MPool
-	shm               *hashmap.StrHashMap
-	ihm               *hashmap.IntHashMap
+	ownedPool *mpool.MPool
+	shm       *hashmap.StrHashMap
+	ihm       *hashmap.IntHashMap
+	// membership is the exact set of the build keys a key-only probe tests instead
+	// of a hash map.
+	membership        docfilter.MembershipFilter
 	sels              GroupSels
 	delRows           *bitmap.Bitmap
 	batches           []*batch.Batch
@@ -555,6 +559,20 @@ func (jm *JoinMap) GetRowCount() int64 {
 	return jm.rowCnt
 }
 
+// SetMembership hands the join map the key set a key-only probe tests: exact, or a
+// bloom filter whose false positives the join's consumer removes. The join map frees it.
+func (jm *JoinMap) SetMembership(f docfilter.MembershipFilter) {
+	jm.membership = f
+}
+
+// Membership returns the key set of a join map built without a hash map.
+func (jm *JoinMap) Membership() docfilter.MembershipFilter {
+	if jm == nil {
+		return nil
+	}
+	return jm.membership
+}
+
 // SetHasNullKey records whether at least one build row had NULL in any hash
 // key column. Hash tables intentionally exclude NULL keys, but null-aware MARK
 // joins still need this global fact to distinguish FALSE from UNKNOWN.
@@ -706,6 +724,10 @@ func (jm *JoinMap) FreeMemory() {
 	} else if jm.shm != nil {
 		jm.shm.Free()
 		jm.shm = nil
+	}
+	if jm.membership != nil {
+		jm.membership.Free()
+		jm.membership = nil
 	}
 	batchesMP := jm.batchesMP
 	if batchesMP == nil {

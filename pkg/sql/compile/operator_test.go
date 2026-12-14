@@ -246,6 +246,51 @@ func TestJoinHashBuildTopologyPinsSpillToSingleConsumer(t *testing.T) {
 	}
 }
 
+func TestLocalDedupSpillAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		action                  plan.Node_OnDuplicateAction
+		ctx                     *plan.DedupJoinCtx
+		workers                 int
+		remote, mandatory, want bool
+	}{
+		{name: "ordinary", action: plan.Node_FAIL, workers: 1, want: true},
+		{name: "shared", action: plan.Node_FAIL, workers: 2},
+		{name: "remote", action: plan.Node_FAIL, workers: 1, remote: true},
+		{name: "required filter", action: plan.Node_FAIL, workers: 1, mandatory: true},
+		{name: "old columns", action: plan.Node_FAIL, workers: 1, ctx: &plan.DedupJoinCtx{}},
+		{name: "ignore", action: plan.Node_IGNORE, workers: 1},
+		{name: "update", action: plan.Node_UPDATE, workers: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewMockCompile(t)
+			c.addr = "cn1:6001"
+			input := generateScopeWithRootOperator(c.proc, []vm.OpType{vm.TableScan})
+			input.NodeInfo.Addr, input.NodeInfo.Mcpu = c.addr, 1
+			if tc.remote {
+				input.NodeInfo.Addr = "cn2:6001"
+			}
+			join := dedupjoin.NewArgument()
+			join.Conditions = [][]*plan.Expr{nil, nil}
+			join.OnDuplicateAction = tc.action
+			probe := &Scope{Proc: c.proc, RootOp: join}
+			probe.NodeInfo.Addr, probe.NodeInfo.Mcpu = c.addr, tc.workers
+			node := &plan.Node{SpillMem: 1 << 20, DedupJoinCtx: tc.ctx,
+				RuntimeFilterBuildList: []*plan.RuntimeFilterSpec{{Tag: 1, MustApply: tc.mandatory}}}
+			c.compileBuildSideForBroadcastJoin(node, []*Scope{probe}, []*Scope{input})
+			build := input.RootOp.(*hashbuild.HashBuild)
+			require.False(t, build.IsShuffle)
+			require.Equal(t, tc.want, build.LocalDedupSpill)
+			if tc.want {
+				require.Equal(t, node.SpillMem, build.SpillThreshold)
+			}
+			build.GetChildren(0).Release()
+			build.Release()
+			join.Release()
+		})
+	}
+}
+
 func TestLoopJoinBuildCarriesScalarRuntimeFilter(t *testing.T) {
 	join := loopjoin.NewArgument()
 	defer join.Release()
@@ -360,7 +405,7 @@ func TestConstructAggregateConfigIncludesGroupConcatMaxLen(t *testing.T) {
 
 	valueArg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}}
 	separatorArg := plan2.MakePlan2StringConstExprWithType("")
-	args, config := constructAggregateConfig(&plan.Function{
+	args, config := constructTestAggregateConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
 		Args: []*plan.Expr{valueArg, separatorArg},
 	}, proc)
@@ -416,16 +461,16 @@ func TestConstructAggregateConfigPreservesOrderedGroupConcatArgs(t *testing.T) {
 
 	valueArg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}}
 	orderArg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}}
-	planConfig := []byte{1, 2, 3}
-	args, config := constructAggregateConfig(&plan.Function{
-		Func:          &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
-		Args:          []*plan.Expr{valueArg, orderArg},
-		AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
-		AggConfig:     planConfig,
+	args, config := constructTestAggregateConfig(&plan.Function{
+		Func:      &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
+		Args:      []*plan.Expr{valueArg, orderArg},
+		AggConfig: testOrderedGroupConcatConfig(),
 	}, proc)
 
 	require.Equal(t, []*plan.Expr{valueArg, orderArg}, args)
-	require.Equal(t, aggexec.EncodeGroupConcatOrderedConfig(planConfig, 5), config)
+	payload := aggexec.EncodeGroupConcatOrderPayload(
+		1, []byte{byte(plan.OrderBySpec_ASC)}, []uint32{1}, ",")
+	require.Equal(t, aggexec.EncodeGroupConcatOrderedConfig(payload, 5), config)
 }
 
 func TestConstructAggregateConfigApproxPercentileWithinGroup(t *testing.T) {
@@ -444,11 +489,14 @@ func TestConstructAggregateConfigApproxPercentileWithinGroup(t *testing.T) {
 		{name: "ordered descending", planConfig: []byte{1}, want: "DESC:0.25"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			args, config := constructAggregateConfig(&plan.Function{
-				Func:      &plan.ObjectRef{ObjName: plan2.NameApproxPercentile},
-				Args:      []*plan.Expr{value, percentile},
-				AggConfig: tc.planConfig,
-			}, proc)
+			fn := &plan.Function{
+				Func: &plan.ObjectRef{ObjName: plan2.NameApproxPercentile},
+				Args: []*plan.Expr{value, percentile},
+			}
+			require.NoError(t, splitTestCall(fn))
+			fn.AggConfig.GetPercentile().WithinGroup = tc.planConfig != nil
+			fn.AggConfig.GetPercentile().Descending = len(tc.planConfig) == 1 && tc.planConfig[0] == 1
+			args, config := constructTestAggregateConfig(fn, proc)
 			require.Equal(t, []*plan.Expr{value}, args)
 			require.Equal(t, tc.want, string(config))
 		})
@@ -461,19 +509,20 @@ func TestConstructAggregateConfigOrderedPercentile(t *testing.T) {
 
 	value := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}}
 	percentile := plan2.MakePlan2Float64ConstExprWithType(0.95)
-	args, config := constructAggregateConfig(&plan.Function{
-		Func:      &plan.ObjectRef{ObjName: plan2.NamePercentileCont},
-		Args:      []*plan.Expr{value, percentile},
-		AggConfig: []byte{1},
-	}, proc)
+	fn := &plan.Function{
+		Func: &plan.ObjectRef{ObjName: plan2.NamePercentileCont},
+		Args: []*plan.Expr{value, percentile},
+	}
+	require.NoError(t, splitTestCall(fn))
+	fn.AggConfig.GetPercentile().Descending = true
+	args, config := constructTestAggregateConfig(fn, proc)
 
 	require.Equal(t, []*plan.Expr{value}, args)
 	require.Equal(t, aggexec.EncodeOrderedPercentileConfig([]byte("0.95"), true), config)
 
-	args, config = constructAggregateConfig(&plan.Function{
-		Func:      &plan.ObjectRef{ObjName: plan2.NamePercentileDisc},
-		Args:      []*plan.Expr{value, plan2.MakePlan2Float64ConstExprWithType(0)},
-		AggConfig: []byte{0},
+	args, config = constructTestAggregateConfig(&plan.Function{
+		Func: &plan.ObjectRef{ObjName: plan2.NamePercentileDisc},
+		Args: []*plan.Expr{value, plan2.MakePlan2Float64ConstExprWithType(0)},
 	}, proc)
 	require.Equal(t, []*plan.Expr{value}, args)
 	require.Equal(t, aggexec.EncodeOrderedPercentileConfig([]byte("0"), false), config)
@@ -504,7 +553,7 @@ func TestConstructAggregateConfigPreparedPercentile(t *testing.T) {
 			bound, err := plan2.BindFuncExprImplByPlanExpr(
 				context.Background(), tc.name, []*plan.Expr{value, percentile})
 			require.NoError(t, err)
-			args, config := constructAggregateConfig(bound.GetF(), proc)
+			args, config := constructTestAggregateConfig(bound.GetF(), proc)
 			require.Equal(t, []*plan.Expr{value}, args)
 			require.Equal(t, tc.want, config)
 		})
@@ -544,7 +593,7 @@ func TestConstructAggregateConfigPreparedPercentileExpression(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(params, param, isNull, proc.Mp()))
 				proc.SetPrepareParams(params)
 				baseline := proc.Mp().CurrNB()
-				_, config, configErr := constructAggregateConfigWithError(bound.GetF(), proc)
+				_, config, configErr := constructTestAggregateConfigWithError(bound.GetF(), proc)
 				require.Equal(t, baseline, proc.Mp().CurrNB())
 				proc.SetPrepareParams(nil)
 				params.Free(proc.Mp())
@@ -572,7 +621,7 @@ func TestConstructAggregateConfigPreparedPercentileExpression(t *testing.T) {
 			config, configErr = check([]byte("50"), false)
 			require.NoError(t, configErr)
 			require.Equal(t, tc.want, config)
-			require.Equal(t, original, bound.GetF().Args[1],
+			require.Equal(t, original, bound.GetF().AggConfig.GetPercentile().GetFraction(),
 				"prepared execution must not mutate the cached expression")
 		})
 	}
@@ -600,7 +649,7 @@ func TestConstructAggregateConfigPreparedPercentileExpressionDivisionByZero(t *t
 		context.Background(), plan2.NamePercentileCont, []*plan.Expr{value, configExpr})
 	require.NoError(t, err)
 
-	_, _, err = constructAggregateConfigWithError(bound.GetF(), proc)
+	_, _, err = constructTestAggregateConfigWithError(bound.GetF(), proc)
 	require.Error(t, err)
 }
 
@@ -643,7 +692,7 @@ func TestConstructAggregateConfigPreparedDecimalPercentilePreservesPrecision(t *
 				require.NoError(t, vector.AppendBytes(params, []byte(param), false, proc.Mp()))
 				proc.SetPrepareParams(params)
 				baseline := proc.Mp().CurrNB()
-				_, config, configErr := constructAggregateConfigWithError(bound.GetF(), proc)
+				_, config, configErr := constructTestAggregateConfigWithError(bound.GetF(), proc)
 				require.Equal(t, baseline, proc.Mp().CurrNB())
 				proc.SetPrepareParams(nil)
 				params.Free(proc.Mp())
@@ -685,9 +734,7 @@ func TestPreflightPercentileConfigsReturnsPreparedValueError(t *testing.T) {
 				context.Background(), test.function,
 				[]*plan.Expr{value, percentile})
 			require.NoError(t, err)
-			if test.descending {
-				bound.GetF().AggConfig = []byte{1}
-			}
+			percentileConfigOf(bound.GetF()).Descending = test.descending
 			node := &plan.Node{AggList: []*plan.Expr{bound}}
 
 			check := func(param []byte, isNull bool) error {
@@ -695,7 +742,7 @@ func TestPreflightPercentileConfigsReturnsPreparedValueError(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(params, param, isNull, proc.Mp()))
 				proc.SetPrepareParams(params)
 				baseline := proc.Mp().CurrNB()
-				err := preflightPercentileConfigs(node, proc)
+				err := preflightTestPercentileConfigs(node, proc)
 				require.Equal(t, baseline, proc.Mp().CurrNB(),
 					"preflight evaluation must release its temporary vector")
 				proc.SetPrepareParams(nil)
@@ -714,11 +761,11 @@ func TestPreflightPercentileConfigsReturnsPreparedValueError(t *testing.T) {
 			require.NoError(t, vector.AppendBytes(params, []byte("0.25"), false, proc.Mp()))
 			proc.SetPrepareParams(params)
 			baseline := proc.Mp().CurrNB()
-			require.NoError(t, preflightPercentileConfigs(node, proc),
+			require.NoError(t, preflightTestPercentileConfigs(node, proc),
 				"the same prepared aggregate must remain reusable after rejected executions")
 			require.Equal(t, baseline, proc.Mp().CurrNB())
 			if test.wantConfig != nil {
-				_, config, configErr := constructApproxPercentileConfig(bound.GetF(), proc)
+				_, config, configErr := constructTestAggregateConfigWithError(bound.GetF(), proc)
 				require.NoError(t, configErr)
 				require.Equal(t, test.wantConfig, config)
 				require.Equal(t, baseline, proc.Mp().CurrNB())
@@ -764,18 +811,19 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 				}
 			}
 			require.NotNil(t, percentileFn)
-			require.Len(t, percentileFn.GetArgs(), 2)
-			require.NotNil(t, percentileFn.GetArgs()[1].GetF(), "raw planner output should retain the static cast")
-			originalConfigExpr := plan2.DeepCopyExpr(percentileFn.GetArgs()[1])
+			require.Len(t, percentileFn.GetArgs(), 1)
+			fraction := percentileFn.GetAggConfig().GetPercentile().GetFraction()
+			require.NotNil(t, fraction.GetF(), "raw planner output should retain the static cast")
+			originalConfigExpr := plan2.DeepCopyExpr(fraction)
 
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			defer proc.Free()
-			args, config := constructAggregateConfig(percentileFn, proc)
+			args, config := constructTestAggregateConfig(percentileFn, proc)
 			require.Len(t, args, 1)
 			require.Equal(t,
 				aggexec.EncodeOrderedPercentileConfig([]byte("0.5"), tc.desc),
 				config)
-			require.Equal(t, originalConfigExpr, percentileFn.GetArgs()[1])
+			require.Equal(t, originalConfigExpr, percentileFn.GetAggConfig().GetPercentile().GetFraction())
 		})
 	}
 }
@@ -799,12 +847,13 @@ func TestConstructAggregateConfigApproxPercentileNormalizesStaticCast(t *testing
 		}
 	}
 	require.NotNil(t, percentileFn)
-	require.Len(t, percentileFn.GetArgs(), 2)
-	require.NotNil(t, percentileFn.GetArgs()[1].GetF(), "raw planner output should retain the static cast")
+	require.Len(t, percentileFn.GetArgs(), 1)
+	require.NotNil(t, percentileFn.GetAggConfig().GetPercentile().GetFraction().GetF(),
+		"raw planner output should retain the static cast")
 
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
-	args, config := constructAggregateConfig(percentileFn, proc)
+	args, config := constructTestAggregateConfig(percentileFn, proc)
 	require.Len(t, args, 1)
 	require.Equal(t, []byte("0.5"), config)
 }
@@ -822,14 +871,14 @@ func TestConstructAggregateConfigOrderedPercentileRejectsInvalidInput(t *testing
 
 	for _, fn := range []string{plan2.NamePercentileCont, plan2.NamePercentileDisc} {
 		t.Run(fn+" wrong argument count", func(t *testing.T) {
-			_, _, err := constructAggregateConfigWithError(&plan.Function{
+			_, _, err := constructTestAggregateConfigWithError(&plan.Function{
 				Func: &plan.ObjectRef{ObjName: fn},
 				Args: []*plan.Expr{value},
 			}, proc)
 			require.ErrorContains(t, err, "requires a value and percentile argument")
 		})
 		t.Run(fn+" nonconstant percentile", func(t *testing.T) {
-			_, _, err := constructAggregateConfigWithError(&plan.Function{
+			_, _, err := constructTestAggregateConfigWithError(&plan.Function{
 				Func: &plan.ObjectRef{ObjName: fn},
 				Args: []*plan.Expr{value, percentileColumn},
 			}, proc)
@@ -837,7 +886,7 @@ func TestConstructAggregateConfigOrderedPercentileRejectsInvalidInput(t *testing
 		})
 	}
 
-	args, config := constructAggregateConfig(&plan.Function{
+	args, config := constructTestAggregateConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NamePercentileCont},
 		Args: []*plan.Expr{value, percentile},
 	}, proc)
@@ -1239,7 +1288,7 @@ func TestConstructTimeWindowApproxPercentileRejectsInvalidConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			node := makeTimeWindowAggNode(fn.GetEncodedOverloadID(), plan2.NameApproxPercentile, tc.percentile)
 			require.NotPanics(t, func() {
-				err = validateAggregateConfigs(node, proc)
+				err = validateTestAggregateConfigs(node, proc)
 			})
 			require.ErrorContains(t, err, tc.want)
 			require.NotContains(t, err.Error(), "operator.go")
@@ -1387,7 +1436,7 @@ func TestConstructAggregateConfigRejectsOrderedPercentileErrors(t *testing.T) {
 					Func: &plan.ObjectRef{ObjName: name},
 					Args: []*plan.Expr{value, tc.config},
 				}
-				_, _, err := constructAggregateConfigWithError(f, proc)
+				_, _, err := constructTestAggregateConfigWithError(f, proc)
 				require.ErrorContains(t, err, tc.want)
 			})
 		}
@@ -1407,7 +1456,7 @@ func TestConstructAggregateConfigPropagatesConfigExpressionErrors(t *testing.T) 
 			Func: &plan.ObjectRef{ObjName: name},
 			Args: []*plan.Expr{value, invalidConfig},
 		}
-		_, _, err := constructAggregateConfigWithError(f, proc)
+		_, _, err := constructTestAggregateConfigWithError(f, proc)
 		require.Error(t, err, name)
 	}
 }
@@ -1418,14 +1467,14 @@ func TestConstructAggregateConfigCoversLegacyConfigurationFailures(t *testing.T)
 	value := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}}
 	badString := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}}
 
-	_, _, err := constructAggregateConfigWithError(nil, proc)
+	_, _, err := constructTestAggregateConfigWithError(nil, proc)
 	require.ErrorContains(t, err, "configuration is nil")
-	require.Panics(t, func() { constructAggregateConfig(nil, proc) })
+	require.Panics(t, func() { constructTestAggregateConfig(nil, proc) })
 
 	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
 		return nil, moerr.NewInvalidInputNoCtx("cannot resolve group_concat_max_len")
 	})
-	_, _, err = constructAggregateConfigWithError(&plan.Function{
+	_, _, err = constructTestAggregateConfigWithError(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
 		Args: []*plan.Expr{value},
 	}, proc)
@@ -1434,7 +1483,7 @@ func TestConstructAggregateConfigCoversLegacyConfigurationFailures(t *testing.T)
 	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
 		return "invalid", nil
 	})
-	_, _, err = constructAggregateConfigWithError(&plan.Function{
+	_, _, err = constructTestAggregateConfigWithError(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
 		Args: []*plan.Expr{value},
 	}, proc)
@@ -1443,13 +1492,11 @@ func TestConstructAggregateConfigCoversLegacyConfigurationFailures(t *testing.T)
 	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
 		return int64(1024), nil
 	})
-	for _, name := range []string{plan2.NameGroupConcat, plan2.NameClusterCenters} {
-		_, _, err = constructAggregateConfigWithError(&plan.Function{
-			Func: &plan.ObjectRef{ObjName: name},
-			Args: []*plan.Expr{value, badString},
-		}, proc)
-		require.Error(t, err, name)
-	}
+	_, _, err = constructTestAggregateConfigWithError(&plan.Function{
+		Func: &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
+		Args: []*plan.Expr{value, badString},
+	}, proc)
+	require.Error(t, err)
 
 }
 
@@ -1464,7 +1511,7 @@ func TestGroupConcatNullSeparatorConfig(t *testing.T) {
 		Func: &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
 		Args: []*plan.Expr{value, plan2.MakePlan2NullTextConstExprWithType("NULL")},
 	}
-	args, config, err := constructAggregateConfigWithError(f, proc)
+	args, config, err := constructTestAggregateConfigWithError(f, proc)
 	require.NoError(t, err)
 	require.Len(t, args, 1)
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("", 1024), config)
@@ -1490,14 +1537,13 @@ func TestConstructAggregateConfigPreservesOtherSpecialConfigs(t *testing.T) {
 		wantConfig []byte
 	}{
 		{name: plan2.NameGroupConcat, config: "|", wantConfig: aggexec.EncodeGroupConcatConfig("|", 1024)},
-		{name: plan2.NameClusterCenters, config: "k=3,init=random", wantConfig: []byte("k=3,init=random")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &plan.Function{
 				Func: &plan.ObjectRef{ObjName: tc.name},
 				Args: []*plan.Expr{value, plan2.MakePlan2StringConstExprWithType(tc.config)},
 			}
-			args, config := constructAggregateConfig(f, proc)
+			args, config := constructTestAggregateConfig(f, proc)
 			require.Len(t, args, 1)
 			require.Equal(t, tc.wantConfig, config)
 		})
@@ -1513,7 +1559,7 @@ func makeTimeWindowAggNode(functionID int64, name string, config *plan.Expr) *pl
 		Typ:  plan.Type{Id: int32(types.T_datetime)},
 		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
 	}
-	return &plan.Node{
+	node := &plan.Node{
 		AggList: []*plan.Expr{{
 			Typ: plan.Type{Id: int32(types.T_float64)},
 			Expr: &plan.Expr_F{F: &plan.Function{
@@ -1525,6 +1571,10 @@ func makeTimeWindowAggNode(functionID int64, name string, config *plan.Expr) *pl
 		Timestamp: ts,
 		Interval:  makeTimeWindowIntervalExpr(1, "second"),
 	}
+	if err := splitTestNode(node); err != nil {
+		panic(err)
+	}
+	return node
 }
 
 func TestConstructGapFillDisablesTumblingFastPath(t *testing.T) {

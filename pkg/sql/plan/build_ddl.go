@@ -227,7 +227,7 @@ func inferViewColumns(
 	forAuthoring bool,
 ) (*viewColumnInference, error) {
 	stored, hasStoredDefinition := ctx.(*viewRegenerationContext)
-	if hasStoredDefinition || !forAuthoring {
+	{
 		previous := ctx.GetContext()
 		if hasStoredDefinition {
 			// The scoped getter above advertises the authored-generation ambient;
@@ -235,7 +235,7 @@ func inferViewColumns(
 			// owner's exact context object instead.
 			previous = stored.CompilerContext.GetContext()
 		}
-		binding := previous
+		binding := function.WithPersistedRadixBinding(previous, hasStoredDefinition && !stored.radixMagnitude)
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
 			// The definition's own generation preserves its binding ambient:
@@ -428,6 +428,10 @@ func genViewTableDef(
 	checkOption string,
 	forAuthoring bool,
 ) (*plan.TableDef, error) {
+	radixMagnitude := true
+	if stored, ok := ctx.(*viewRegenerationContext); ok {
+		radixMagnitude = stored.radixMagnitude
+	}
 	inferred, err := inferViewColumns(ctx, stmt, colNames, viewDatabase, viewName, forAuthoring)
 	if err != nil {
 		return nil, err
@@ -487,6 +491,7 @@ func genViewTableDef(
 		LowerCaseTableNames:     &lowerCaseTableNames,
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
+		RadixMagnitude:          radixMagnitude,
 		RequiredProtocolVersion: persistedRequiredProtocol,
 		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
 		// stamps the current CTE lexical generation; only definitions written
@@ -1687,108 +1692,55 @@ func RefreshPreparedCTASInferredColumns(ctx context.Context, p, original *Plan, 
 	return nil
 }
 
-// ReleasedChildOnlyCtasSource retains the released immediate-child CTAS
-// compatibility for a parenthesized source with two literal LIMIT counts.
-// When offsets are absent or literal zero and there are no other
-// wrapper-owned clauses, their composition is the smaller count.
-// Preserve the child's own clauses and lexical scope, and leave all other
-// wrappers intact for ordinary clause-owner validation.
-// Inference, follow-up INSERT and privilege re-planning must all select
-// this boundary exactly once, on their own private source copies.
-func ReleasedChildOnlyCtasSource(stmt *tree.Select) *tree.Select {
-	if stmt == nil {
-		return nil
+// DeepCopyCTASSource prepares a private source for inference, the follow-up
+// INSERT and privilege planning. The returned pages identify only generated
+// projections, so inference can preserve the original output slots and defaults.
+func DeepCopyCTASSource(source *tree.Select) (*tree.Select, []*tree.Select) {
+	stmt := DeepCopySelect(source)
+	var pages []*tree.Select
+	limits, outerPages := 0, 0
+	for page := stmt; page != nil; {
+		if page.Limit != nil {
+			limits++
+			outerPages = len(pages)
+		}
+		paren, ok := page.Select.(*tree.ParenSelect)
+		if !ok || paren.Select == nil {
+			break
+		}
+		if page.IsPerform || page.DeprecatedInto || page.RewriteOption != nil ||
+			page.RankOption != nil || page.Ep != nil || len(page.IntoVars) > 0 ||
+			page.TimeWindow != nil || page.SelectLockInfo != nil {
+			return stmt, nil
+		}
+		if page.Limit != nil || len(page.OrderBy) > 0 {
+			pages = append(pages, page)
+		}
+		page = paren.Select
 	}
-	if sel, ok := stmt.Select.(*tree.ParenSelect); ok && sel.Select != nil && stmt.With == nil {
-		if outerCount, innerCount, ok := releasedCtasWrapperOwnedLiteralLimits(stmt, sel.Select); ok {
-			if outerCount >= innerCount {
-				return sel.Select
-			}
-			// Keep the tighter count without mutating either authored owner.
-			composed := *sel.Select
-			limit := *stmt.Limit
-			composed.Limit = &limit
-			return &composed
+	// A single page shares its source scope, including unprojected sort
+	// keys. With multiple limits, an ORDER BY above a completed page must
+	// sort its output, never change which rows that page selected.
+	if limits < 2 {
+		return stmt, nil
+	}
+	pages = pages[:outerPages]
+	for _, page := range pages {
+		inner := page.Select.(*tree.ParenSelect).Select
+		child := tree.NewAliasedTableExpr(tree.NewParenTableExpr(inner), "__mo_ctas_page", nil)
+		page.Select = &tree.SelectClause{
+			Exprs: tree.SelectExprs{{Expr: tree.UnqualifiedStar{}}},
+			From:  tree.NewFrom(tree.TableExprs{child}),
 		}
 	}
-	return stmt
-}
-
-// releasedCtasWrapperOwnedLiteralLimits recognizes only the immediate pair
-// of literal integer caps with absent or literal-zero offsets and no other
-// outer-owned clause. Parameterized/nonliteral counts or offsets, nonzero
-// offsets, and other wrapper clauses retain the complete source and its
-// ordinary clause-owner validation.
-func releasedCtasWrapperOwnedLiteralLimits(wrapper *tree.Select, child *tree.Select) (uint64, uint64, bool) {
-	if wrapper.IsPerform || wrapper.DeprecatedInto ||
-		wrapper.RewriteOption != nil || wrapper.RankOption != nil ||
-		wrapper.Ep != nil || len(wrapper.IntoVars) > 0 || wrapper.SelectLockInfo != nil ||
-		len(wrapper.OrderBy) > 0 || wrapper.TimeWindow != nil {
-		return 0, 0, false
-	}
-	outerCount, ok := releasedCtasLiteralLimitCount(wrapper.Limit)
-	if !ok {
-		return 0, 0, false
-	}
-	innerCount, ok := releasedCtasLiteralLimitCount(child.Limit)
-	if !ok {
-		return 0, 0, false
-	}
-	return outerCount, innerCount, true
-}
-
-// releasedCtasLiteralLimitCount extracts a literal integer cap only when
-// its offset is absent or is itself the literal integer zero (equivalent
-// to no offset). All other offsets retain ordinary clause-owner validation.
-func releasedCtasLiteralLimitCount(clause *tree.Limit) (uint64, bool) {
-	if clause == nil {
-		return 0, false
-	}
-	if clause.Offset != nil {
-		offset, ok := releasedCtasNonnegativeLiteralInteger(clause.Offset)
-		if !ok || offset != 0 {
-			return 0, false
-		}
-	}
-	return releasedCtasNonnegativeLiteralInteger(clause.Count)
-}
-
-// Only transparent grouping parens around a nonnegative integer literal
-// qualify. Do not fold expressions or evaluate parameters here.
-func releasedCtasNonnegativeLiteralInteger(count tree.Expr) (uint64, bool) {
-	for {
-		if paren, ok := count.(*tree.ParenExpr); ok {
-			count = paren.Expr
-			continue
-		}
-		break
-	}
-	num, ok := count.(*tree.NumVal)
-	if !ok || num.Negative() {
-		return 0, false
-	}
-	switch num.ValType {
-	case tree.P_int64:
-		v, isInt := num.Int64()
-		if !isInt || v < 0 {
-			return 0, false
-		}
-		return uint64(v), true
-	case tree.P_uint64:
-		v, isUint := num.Uint64()
-		if !isUint {
-			return 0, false
-		}
-		return v, true
-	default:
-		return 0, false
-	}
+	return stmt, pages
 }
 
 func genAsSelectCols(
 	ctx CompilerContext,
 	storageCtx context.Context,
 	stmt *tree.Select,
+	pages []*tree.Select,
 	isPrepareStmt bool,
 	explicitTargetColumns map[string]struct{},
 ) ([]*ColDef, *Query, int64, error) {
@@ -1796,6 +1748,7 @@ func genAsSelectCols(
 	var rootId int32
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
 	builder.zeroScalarPolicy = zeroScalarRetainOnly
+	defer builder.registerSyntheticPages(pages)()
 	bindCtx := NewBindContext(builder, nil)
 	if IsSnapshotValid(ctx.GetSnapshot()) {
 		bindCtx.snapshot = ctx.GetSnapshot()
@@ -1805,14 +1758,6 @@ func genAsSelectCols(
 		bindCtx.ctasExecutionProtocolRequirement = &executionProtocol
 	}
 
-	// The complete CTAS source select carries any enclosing WITH and wrapper
-	// clauses; peeling the paren body would drop the source's own lexical
-	// scope and expose a same-name physical table instead of the declared CTE.
-	// The merge-base child-only boundary is selected exactly once by the
-	// caller: buildCreateTable normalizes its private source before this call
-	// (and the frontend privilege re-plan normalizes its own copy the same
-	// way). genAsSelectCols must not peel again - a nested paren body keeps
-	// its immediate middle wrapper in inference, matching fresh main.
 	if rootId, err = builder.bindSelect(stmt, bindCtx, true); err != nil {
 		return nil, nil, 0, err
 	}
@@ -2901,6 +2846,7 @@ func bindLegacyChecks(
 	tableDef *plan.TableDef,
 	sqlMode string,
 ) ([]*plan.CheckDef, bool, error) {
+	binding := function.WithPersistedRadixBinding(ctx.GetContext(), true)
 	stmt, err := parsers.ParseOneWithSQLMode(
 		ctx.GetContext(),
 		dialect.MYSQL,
@@ -2938,7 +2884,7 @@ func bindLegacyChecks(
 					"NOT ENFORCED CHECK constraints",
 				)
 			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
+			if err := bindCheckDef(ctx, binding, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -2970,7 +2916,7 @@ func bindLegacyChecks(
 						"NOT ENFORCED CHECK constraints",
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
+				if err := bindCheckDef(ctx, binding, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
 					return nil, true, err
 				}
 			}
@@ -3331,15 +3277,9 @@ func buildCreateTable(
 	var asSelectCols []*ColDef
 	var asSelectQuery *Query
 	if stmt.IsAsSelect {
-		// Binding qualifies and rewrites SELECT nodes in place. Keep the caller's
-		// source intact for admission retries and prepared execution, while using
-		// the same private source for inferred columns and the follow-up INSERT.
-		// Select the CTAS compatibility boundary exactly once, composing
-		// eligible literal caps on the immediate child. Inference and the
-		// follow-up INSERT use the same effective source, as does the frontend
-		// privilege re-plan on its own copy. genAsSelectCols must not peel again.
 		private := *stmt
-		private.AsSource = ReleasedChildOnlyCtasSource(DeepCopySelect(stmt.AsSource))
+		var pages []*tree.Select
+		private.AsSource, pages = DeepCopyCTASSource(stmt.AsSource)
 		stmt = &private
 		explicitTargetColumns := make(map[string]struct{})
 		for _, item := range stmt.Defs {
@@ -3349,7 +3289,7 @@ func buildCreateTable(
 		}
 		storageCtx := withRuneRemap(ctx, createTable.Database, createsExternalTable(stmt))
 		if asSelectCols, asSelectQuery, createTable.CtasExecutionProtocolVersion, err = genAsSelectCols(
-			ctx, storageCtx, stmt.AsSource, isPrepareStmt, explicitTargetColumns,
+			ctx, storageCtx, stmt.AsSource, pages, isPrepareStmt, explicitTargetColumns,
 		); err != nil {
 			return nil, err
 		}
@@ -3856,6 +3796,17 @@ func validatePersistedTableIdentifiers(ctx context.Context, tableDef *plan.Table
 	return nil
 }
 
+// Explicit and SELECT-inferred columns share the target table's namespace.
+func validateCreateColumnName(ctx context.Context, name, original string) error {
+	if catalog.IsReservedExternalColName(name) {
+		return moerr.NewInvalidInputf(ctx, "column name %s is reserved for external table scans", original)
+	}
+	if !checkTableColumnNameValid(name) {
+		return moerr.NewInvalidInputf(ctx, "table column name '%s' is illegal and conflicts with internal keyword", original)
+	}
+	return nil
+}
+
 func validateUniquePersistedTableColumns(ctx context.Context, tableDef *plan.TableDef) error {
 	if tableDef == nil {
 		return nil
@@ -4162,13 +4113,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			colName := def.Name.ColName()
 			// only used in error message and ColDef.OriginName
 			colNameOrigin := def.Name.ColNameOrigin()
-			// __mo_filepath / __mo_query are the synthetic hidden columns of
-			// external scans and are hidden BY NAME in star expansion and the
-			// external readers; a real column with either name would silently
-			// disappear from SELECT * or shadow the synthetic value.
-			if catalog.IsReservedExternalColName(colName) {
-				return moerr.NewInvalidInputf(ctx.GetContext(),
-					"column name %s is reserved for external table scans", colNameOrigin)
+			if err := validateCreateColumnName(ctx.GetContext(), colName, colNameOrigin); err != nil {
+				return err
 			}
 			for _, attr := range def.Attributes {
 				switch attribute := attr.(type) {
@@ -4397,10 +4343,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				}
 			}
 
-			if !checkTableColumnNameValid(colName) {
-				return moerr.NewInvalidInputf(ctx.GetContext(), "table column name '%s' is illegal and conflicts with internal keyword", colNameOrigin)
-			}
-
 			colType.AutoIncr = auto_incr
 			col := &ColDef{
 				Name:         colName,
@@ -4625,16 +4567,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	if stmt.IsAsSelect {
 		// add as select cols
 		for _, col := range asSelectCols {
-			if !checkTableColumnNameValid(col.Name) {
-				colName := col.OriginName
-				if colName == "" {
-					colName = col.Name
-				}
-				return moerr.NewInvalidInputf(
-					ctx.GetContext(),
-					"table column name '%s' is illegal and conflicts with internal keyword",
-					colName,
-				)
+			if err := validateCreateColumnName(ctx.GetContext(), col.Name, col.GetOriginCaseName()); err != nil {
+				return err
 			}
 			colMap[col.Name] = col
 			createTable.TableDef.Cols = append(createTable.TableDef.Cols, col)
@@ -5267,45 +5201,60 @@ func appendCheckDef(
 	columnPos int,
 	generatedOrdinal uint32,
 ) error {
-	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
+	_, err := retryTableDumpRadixBinding(ctx.GetContext(), func(binding context.Context) (struct{}, error) {
+		return struct{}{}, bindCheckDef(ctx, binding, tableDef, name, astExpr, columnPos, generatedOrdinal)
+	})
+	return err
+}
+
+func bindCheckDef(
+	ctx CompilerContext,
+	binding context.Context,
+	tableDef *TableDef,
+	name string,
+	astExpr tree.Expr,
+	columnPos int,
+	generatedOrdinal uint32,
+) error {
+	if err := requireCheckConstraintProtocol(binding, ctx.GetProcess()); err != nil {
 		return err
 	}
 	checkName := name
 	if checkName == "" {
 		checkName = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
-	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil {
+	if replay := ddlReplayForTable(binding, tableDef.Name); replay != nil {
 		if preserved := replay.checks[strings.ToLower(checkName)]; preserved != nil {
 			if containsLegacyCRC32(preserved.Check) {
-				if err := RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), preserved.Check); err != nil {
+				if err := RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), preserved.Check); err != nil {
 					return err
 				}
 			}
 			for _, check := range tableDef.Checks {
 				if strings.EqualFold(check.Name, checkName) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate check constraint name '%s'", checkName)
+					return moerr.NewInvalidInputf(binding, "duplicate check constraint name '%s'", checkName)
 				}
 			}
 			copy := proto.Clone(preserved).(*plan.CheckDef)
 			// a copied check stays bound to the source's column types
 			var err error
-			if copy.Check, err = adaptReplayedExpr(ctx.GetContext(), copy.Check, replay.typeChanges(tableDef.Cols), nil); err != nil {
+			if copy.Check, err = adaptReplayedExpr(binding, copy.Check, replay.typeChanges(tableDef.Cols), nil); err != nil {
 				return err
 			}
-			if err := validateCheckExpr(WithLegacyTableExpressionReplay(ctx.GetContext()), tableDef, copy.Check, columnPos); err != nil {
+			if err := validateCheckExpr(WithLegacyTableExpressionReplay(binding), tableDef, copy.Check, columnPos); err != nil {
 				return err
 			}
 			tableDef.Checks = append(tableDef.Checks, copy)
 			return nil
 		}
 	}
-	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil && replay.target != nil {
+	if replay := ddlReplayForTable(binding, tableDef.Name); replay != nil && replay.target != nil {
 		for _, check := range replay.target.Checks {
 			if strings.EqualFold(check.Name, checkName) {
 				generatedOrdinal = check.GeneratedNameOrdinal
 				// Raw catalog coordinates belong to the old schema. Only replay
 				// can preserve them after a reorder and verify input compatibility.
-				if err := retainedCheckReplayError(ctx.GetContext(), check); err != nil {
+				if err := retainedCheckReplayError(binding, check); err != nil {
 					return err
 				}
 			}
@@ -5323,7 +5272,7 @@ func appendCheckDef(
 
 	originSQL := formatCheckConstraintExpr(astExpr)
 	canonicalStmt, err := parsers.ParseOne(
-		ctx.GetContext(),
+		binding,
 		dialect.MYSQL,
 		"select "+originSQL,
 		1,
@@ -5334,16 +5283,20 @@ func appendCheckDef(
 	defer canonicalStmt.Free()
 	canonicalSelect, ok := canonicalStmt.(*tree.Select)
 	if !ok {
-		return moerr.NewInternalError(ctx.GetContext(), "invalid canonical check constraint")
+		return moerr.NewInternalError(binding, "invalid canonical check constraint")
 	}
 	canonicalClause, ok := canonicalSelect.Select.(*tree.SelectClause)
 	if !ok || len(canonicalClause.Exprs) != 1 {
-		return moerr.NewInternalError(ctx.GetContext(), "invalid canonical check constraint expression")
+		return moerr.NewInternalError(binding, "invalid canonical check constraint expression")
 	}
 
-	binder := NewGeneratedColBinder(ddlExpressionContext(ctx, ctx.GetContext()), colNames, colTypes)
+	bindCtx := ddlExpressionContext(ctx, binding)
+	if legacy, explicit := function.PersistedRadixBinding(binding); explicit {
+		bindCtx = function.WithPersistedRadixBinding(bindCtx, legacy)
+	}
+	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
-	if !tableDumpEnumSetOrdinalBinding(ctx.GetContext()) {
+	if !tableDumpEnumSetOrdinalBinding(binding) {
 		binder.enableDisplayMySQLSpecialTypes()
 	}
 	checkExpr, err := binder.bindPersistedExpr(canonicalClause.Exprs[0].Expr, 0, true)
@@ -5356,7 +5309,7 @@ func appendCheckDef(
 	// every no-opt-in binder pass through unchanged.
 	if binder.displayMySQLSpecialTypes {
 		var walkErr error
-		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(ctx.GetContext(), checkExpr)
+		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(binding, checkExpr)
 		if walkErr != nil {
 			return walkErr
 		}
@@ -5369,18 +5322,18 @@ func appendCheckDef(
 	if raw, unwrapped := bareColumnDisplayRootToStorageRef(canonicalClause.Exprs[0].Expr, checkExpr, colNames, colTypes); unwrapped {
 		checkExpr = raw
 	}
-	if err = preservePersistedFormatCompatibility(ctx.GetContext(), checkExpr); err != nil {
+	if err = preservePersistedFormatCompatibility(binding, checkExpr); err != nil {
 		return err
 	}
-	if err = RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), checkExpr); err != nil {
+	if err = RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), checkExpr); err != nil {
 		return err
 	}
-	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
+	if err = validateCheckExpr(binding, tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
 	if checkExpr.Typ.Id != int32(types.T_bool) {
 		checkExpr, err = makePlan2CastExpr(
-			ctx.GetContext(),
+			binding,
 			checkExpr,
 			plan.Type{Id: int32(types.T_bool)},
 		)
@@ -5391,12 +5344,12 @@ func appendCheckDef(
 	if name == "" {
 		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
-	if err := validateIdentifier(ctx.GetContext(), name); err != nil {
+	if err := validateIdentifier(binding, name); err != nil {
 		return err
 	}
 	for _, check := range tableDef.Checks {
 		if check.Name == name {
-			return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate check constraint name '%s'", name)
+			return moerr.NewInvalidInputf(binding, "duplicate check constraint name '%s'", name)
 		}
 	}
 	tableDef.Checks = append(tableDef.Checks, &plan.CheckDef{
@@ -9013,10 +8966,19 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	for _, colDef := range tableDef.Cols {
 		name2ColDef[colDef.Name] = colDef
 	}
+	gctx := ctx.GetContext()
+	// SET NULL writes the child key directly. Check before resolving the
+	// parent, including when foreign_key_checks=0 defers binding.
+	// Physical reconstruction can carry an already existing layout.
+	validateGenerated := fkHasSetNullAction(fkData.Def) &&
+		ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
 	// get the column (id,name,type) from tableDef for the foreign key
 	for i, keyPart := range def.KeyParts {
 		colName := keyPart.ColName.ColName()
 		if colDef, has := name2ColDef[colName]; has {
+			if validateGenerated && colDef.GeneratedCol != nil {
+				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(gctx, "SET NULL")
+			}
 			// column id from tableDef
 			fkData.Def.Cols[i] = colDef.ColId
 			// column name from tableDef
@@ -9246,6 +9208,11 @@ func checkFkColsAreValid(ctx CompilerContext, fkData *FkData, parentTableDef *Ta
 	return checkForeignKeyColumns(ctx.GetContext(), fkData, parentTableDef)
 }
 
+func fkHasSetNullAction(fk *plan.ForeignKeyDef) bool {
+	return fk != nil &&
+		(fk.OnDelete == plan.ForeignKeyDef_SET_NULL || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL)
+}
+
 // checkFkSetNullColumnsRequireNullable enforces MySQL error 1830
 // (ER_FK_COLUMN_NOT_NULL): a foreign key declared with an ON DELETE or
 // ON UPDATE SET NULL action must not name a NOT NULL child column, because the
@@ -9259,9 +9226,7 @@ func checkFkColsAreValid(ctx CompilerContext, fkData *FkData, parentTableDef *Ta
 // NULL is applied only after the whole CREATE TABLE column pass, so a
 // validation running mid-loop would miss it.
 func checkFkSetNullColumnsRequireNullable(gctx context.Context, tableCols []*plan.ColDef, fkDef *plan.ForeignKeyDef, fkColNames []string) error {
-	if fkDef == nil ||
-		(fkDef.OnDelete != plan.ForeignKeyDef_SET_NULL &&
-			fkDef.OnUpdate != plan.ForeignKeyDef_SET_NULL) {
+	if !fkHasSetNullAction(fkDef) {
 		return nil
 	}
 	name2Col := make(map[string]*plan.ColDef, len(tableCols))
@@ -9300,16 +9265,11 @@ func fkColumnNotNullable(col *plan.ColDef) bool {
 	return notNull
 }
 
-// checkAlterSurvivingFkSetNull rejects an ALTER that makes a child column of
-// a SURVIVING SET NULL foreign key NOT NULL — MODIFY/CHANGE ... NOT NULL or
-// ADD PRIMARY KEY would leave the constraint impossible to execute (MySQL
-// error 1830, #30282 review). Only columns whose NOT NULL status is newly
-// introduced by this ALTER are tightened; columns that were already NOT NULL
-// keep their previously validated constraint, constraints dropped by the
-// same statement are ignored, and the historical-restore replay keeps the
-// legacy layout buildable.
+// checkAlterSurvivingFkSetNull rejects an ALTER that makes a surviving SET NULL
+// foreign key's child column newly generated (#33668) or NOT NULL (#30282).
+// Existing layouts and constraints dropped by the same statement are exempt.
 //
-// The pre-ALTER nullability is compared by ColId identity, never by column
+// Pre-ALTER attributes are compared by ColId identity, never by column
 // name: CHANGE/RENAME preserve a column's ColId, while a name can be reused
 // by a different physical column inside one ALTER (DROP COLUMN old, CHANGE
 // col old ... NOT NULL) — a name-keyed comparison would inherit the dropped
@@ -9323,14 +9283,12 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 	if len(newDef.Fkeys) == 0 {
 		return nil
 	}
-	oldNotNull := make(map[uint64]bool, len(oldDef.Cols))
+	oldCols := make(map[uint64]*plan.ColDef, len(oldDef.Cols))
 	for _, col := range oldDef.Cols {
 		if col == nil {
 			continue
 		}
-		if fkColumnNotNullable(col) {
-			oldNotNull[col.ColId] = true
-		}
+		oldCols[col.ColId] = col
 	}
 	id2col := make(map[uint64]*plan.ColDef, len(newDef.Cols))
 	for _, col := range newDef.Cols {
@@ -9340,9 +9298,7 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 		id2col[col.ColId] = col
 	}
 	for _, fk := range newDef.Fkeys {
-		if fk == nil ||
-			(fk.OnDelete != plan.ForeignKeyDef_SET_NULL &&
-				fk.OnUpdate != plan.ForeignKeyDef_SET_NULL) {
+		if !fkHasSetNullAction(fk) {
 			continue
 		}
 		if droppedFks[strings.ToLower(fk.Name)] {
@@ -9353,10 +9309,11 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 			if !ok || col == nil {
 				continue
 			}
-			// no entry in oldNotNull for this ColId means either the column
-			// was nullable before or it did not exist at all — both leave the
-			// NOT NULL status attributable to this ALTER.
-			if !fkColumnNotNullable(col) || oldNotNull[col.ColId] {
+			oldCol := oldCols[id]
+			if col.GeneratedCol != nil && oldCol.GetGeneratedCol() == nil {
+				return moerr.NewErrWrongFkOptionForGeneratedColumn(cctx.GetContext(), "SET NULL")
+			}
+			if !fkColumnNotNullable(col) || (oldCol != nil && fkColumnNotNullable(oldCol)) {
 				continue
 			}
 			name := col.Name
@@ -9481,8 +9438,14 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for _, def := range childTableDef.Cols {
 		name2ColDef[def.Name] = def
 	}
+	// An unbound child may have changed since its catalog declaration.
+	// Only trusted reconstruction of an existing FK layout is exempt.
+	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
 		if colDef, has := name2ColDef[fkDef.Col]; has {
+			if validateGenerated && colDef.GeneratedCol != nil {
+				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
+			}
 			// column id from tableDef
 			fkData.Def.Cols[i] = colDef.ColId
 			// column name from tableDef

@@ -170,35 +170,6 @@ func MeasureFilesystemWait[T any](analyzer Analyzer, fn func() (T, error)) (T, e
 	return MeasureWait(analyzer, resource.WaitFilesystem, fn)
 }
 
-// MeasureFilesystemWaitExcluding records a storage boundary that invokes a
-// synchronous active-work callback. excluded is accumulated by that callback;
-// only the remaining duration is classified as filesystem wait.
-func MeasureFilesystemWaitExcluding[T any](
-	analyzer Analyzer,
-	excluded *time.Duration,
-	fn func() (T, error),
-) (ret T, err error) {
-	start := time.Now()
-	var excludedBefore time.Duration
-	if excluded != nil {
-		excludedBefore = *excluded
-	}
-	defer func() {
-		duration := time.Since(start)
-		if excluded != nil {
-			excludedDuration := *excluded - excludedBefore
-			if excludedDuration < 0 || excludedDuration > duration {
-				analyzer.GetOpStats().ResourceQuality |= resource.QualityInvariantFailure
-				duration = 0
-			} else {
-				duration -= excludedDuration
-			}
-		}
-		stopAnalyzerWaitDuration(analyzer, duration, resource.WaitFilesystem)
-	}()
-	return fn()
-}
-
 // MeasureFilesystemWaitErr is the error-only form of MeasureFilesystemWait.
 func MeasureFilesystemWaitErr(analyzer Analyzer, fn func() error) error {
 	_, err := MeasureFilesystemWait(analyzer, func() (struct{}, error) {

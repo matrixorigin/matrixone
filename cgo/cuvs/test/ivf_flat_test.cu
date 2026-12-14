@@ -24,6 +24,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <map>
+#include <set>
 
 using namespace matrixone;
 
@@ -1112,5 +1114,134 @@ TEST(GpuIvfFlatTest, DeletesLeavingFewerThanKPadWithSentinels) {
     const uint32_t limit = 5;
     auto r = index.search(query.data(), 1, dimension, limit, sp);
     expect_only_allowed_ivfflat(r.neighbors, r.distances, limit, {(int64_t)count - 1, (int64_t)count - 2});
+    index.destroy();
+}
+
+// A k above the rows the probed lists hold returns only neighbors: each with the distance an
+// every-list search gives it, distinct, finite and ascending. Before the k clamp a k just
+// above one list's rows returned duplicate ids.
+TEST(GpuIvfFlatTest, KAboveProbedRowsReturnsOnlyNeighbors) {
+    const uint32_t dimension = 8;
+    const uint64_t count = 1000;
+    std::vector<float> dataset(count * dimension, 0.0f);
+    std::vector<int64_t> ids(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        dataset[i * dimension] = static_cast<float>(i + 1) / 100.0f;
+        ids[i] = static_cast<int64_t>(i + 1);
+    }
+    std::vector<int> devices = {0};
+    std::vector<float> query(dimension, 0.0f);
+    ivf_flat_build_params_t bp = ivf_flat_build_params_default();
+    bp.n_lists = 8;
+    gpu_ivf_flat_t<float, float> index(dataset.data(), count, dimension, DistanceType_L2Expanded, bp, devices, 1,
+                                       DistributionMode_SINGLE_GPU, ids.data());
+    index.start();
+    index.build();
+
+    ivf_flat_search_params_t all = ivf_flat_search_params_default();
+    all.n_probes = bp.n_lists;
+    auto truth = index.search_quantize(query.data(), 1, dimension, static_cast<uint32_t>(count), all);
+    std::map<int64_t, float> dist_of;
+    for (size_t i = 0; i < truth.neighbors.size(); ++i) {
+        if (truth.neighbors[i] != -1) dist_of[truth.neighbors[i]] = truth.distances[i];
+    }
+    ASSERT_EQ(dist_of.size(), count);
+
+    ivf_flat_search_params_t one = ivf_flat_search_params_default();
+    one.n_probes = 1;
+    index.search_quantize(query.data(), 1, dimension, 3, one);
+    for (uint32_t k : {500u, 3u, 500u, 120u, 1000u}) {
+        auto r = index.search_quantize(query.data(), 1, dimension, k, one);
+        std::set<int64_t> seen;
+        float prev = -std::numeric_limits<float>::max();
+        size_t valid = 0;
+        for (size_t i = 0; i < r.neighbors.size(); ++i) {
+            const int64_t id = r.neighbors[i];
+            if (id == -1) continue;
+            ++valid;
+            ASSERT_TRUE(seen.insert(id).second);  // a distinct id
+            ASSERT_TRUE(std::isfinite(r.distances[i]));
+            ASSERT_GE(r.distances[i], prev);
+            prev = r.distances[i];
+            auto it = dist_of.find(id);
+            ASSERT_TRUE(it != dist_of.end());  // an indexed id
+            ASSERT_EQ(r.distances[i], it->second);  // the every-list distance of that id
+        }
+        ASSERT_TRUE(valid > 0);
+        ASSERT_LT(valid, count);  // one list cannot hold every row
+    }
+    index.destroy();
+}
+
+// Two groups of identical rows leave lists empty: trained centers coincide and every row goes
+// to one of them. Two probes return a full page of exact neighbors; with the probed-rows cap
+// at 0 they returned none.
+TEST(GpuIvfFlatTest, EmptyListsKeepAFullPage) {
+    const uint32_t dimension = 8;
+    const uint64_t half = 60, count = 2 * half;
+    std::vector<float> dataset(count * dimension, 0.0f);
+    std::vector<int64_t> ids(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        dataset[i * dimension] = i < half ? 0.0f : 10.0f;
+        ids[i] = static_cast<int64_t>(i + 1);
+    }
+    std::vector<int> devices = {0};
+    std::vector<float> query(dimension, 0.0f);
+    ivf_flat_build_params_t bp = ivf_flat_build_params_default();
+    bp.n_lists = 4;
+    gpu_ivf_flat_t<float, float> index(dataset.data(), count, dimension, DistanceType_L2Expanded, bp, devices, 1,
+                                       DistributionMode_SINGLE_GPU, ids.data());
+    index.start();
+    index.build();
+    ivf_flat_search_params_t sp = ivf_flat_search_params_default();
+    sp.n_probes = 2;
+    auto r = index.search_quantize(query.data(), 1, dimension, 10, sp);
+    std::set<int64_t> seen;
+    for (size_t i = 0; i < r.neighbors.size(); ++i) {
+        ASSERT_TRUE(r.neighbors[i] >= 1 && r.neighbors[i] <= static_cast<int64_t>(half));
+        ASSERT_TRUE(seen.insert(r.neighbors[i]).second);
+        ASSERT_EQ(r.distances[i], 0.0f);
+    }
+    ASSERT_EQ(seen.size(), 10u);
+    index.destroy();
+}
+
+// One probe on an index with empty lists selects either the list holding the query's group or
+// an empty list whose center coincides with it. Either way every returned slot is a row of the
+// group at its exact distance: a full page from the non-empty list, no row from the empty one.
+TEST(GpuIvfFlatTest, EmptyListsOneProbeReturnsOnlyNeighbors) {
+    const uint32_t dimension = 8;
+    const uint64_t half = 60, count = 2 * half;
+    std::vector<float> dataset(count * dimension, 0.0f);
+    std::vector<int64_t> ids(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        dataset[i * dimension] = i < half ? 0.0f : 10.0f;
+        ids[i] = static_cast<int64_t>(i + 1);
+    }
+    std::vector<int> devices = {0};
+    ivf_flat_build_params_t bp = ivf_flat_build_params_default();
+    bp.n_lists = 4;
+    gpu_ivf_flat_t<float, float> index(dataset.data(), count, dimension, DistanceType_L2Expanded, bp, devices, 1,
+                                       DistributionMode_SINGLE_GPU, ids.data());
+    index.start();
+    index.build();
+    ivf_flat_search_params_t sp = ivf_flat_search_params_default();
+    sp.n_probes = 1;
+    for (int group = 0; group < 2; ++group) {
+        std::vector<float> query(dimension, 0.0f);
+        query[0] = group == 0 ? 0.0f : 10.0f;
+        const int64_t lo = group == 0 ? 1 : static_cast<int64_t>(half) + 1;
+        for (uint32_t k : {10u, 1u, 100u}) {
+            auto r = index.search_quantize(query.data(), 1, dimension, k, sp);
+            std::set<int64_t> seen;
+            for (size_t i = 0; i < r.neighbors.size(); ++i) {
+                if (r.neighbors[i] == -1) continue;
+                ASSERT_TRUE(r.neighbors[i] >= lo && r.neighbors[i] < lo + static_cast<int64_t>(half));
+                ASSERT_TRUE(seen.insert(r.neighbors[i]).second);
+                ASSERT_EQ(r.distances[i], 0.0f);
+            }
+            ASSERT_TRUE(seen.empty() || seen.size() == std::min<size_t>(k, half));
+        }
+    }
     index.destroy();
 }
