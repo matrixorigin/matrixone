@@ -1398,6 +1398,28 @@ func (txn *activeTxn) markDeadlockLocked(
 	}
 }
 
+// The first ordinary RPC can defer a restart fence until its outcome is
+// known. A redirect stays pending through the allocator refresh.
+func (txn *activeTxn) setBindReplyPendingLocked(bind pb.LockTable, pending bool) {
+	h := txn.lockHolders[bind.Group]
+	intent := h.tableBindIntents[bind.Table]
+	intent.awaitingReply = pending
+	h.tableBindIntents[bind.Table] = intent
+}
+
+// A grant or ambiguous outcome cannot discharge a deferred restart fence.
+// Preserve the old physical route even if recording the rows fails.
+func (txn *activeTxn) finishBindReplyLocked(bind pb.LockTable, rows [][]byte, opts pb.LockOptions, logger *log.MOLogger) error {
+	txn.setBindReplyPendingLocked(bind, false)
+	if _, deferred := txn.restartFences[makeRemoteBindKey(bind)]; !deferred {
+		return nil
+	}
+	txn.markRemoteUnlockRequiredLocked(bind.Group, bind.Table)
+	err := txn.ensureRemoteLockTableTracked(bind.Group, bind, rows, opts, false, logger)
+	txn.markBindChangedLocked(logger)
+	return err
+}
+
 // A redirect settles only one request. TN rebinds individual tables, so a
 // grant on another table can still pass commit validation after its owner
 // has restarted. Include outstanding intents since their grants may be in
@@ -1462,15 +1484,14 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 			if txn.restartFences == nil {
 				txn.restartFences = make(map[remoteBindKey]remoteBindKey)
 			}
+			// Pin the first replacement. A later publication cannot rewrite
+			// the evidence against which the outstanding reply must settle.
 			key := makeRemoteBindKey(intent.LockTable)
-			if saved, ok := txn.restartFences[key]; ok {
-				if savedTS, _ := parseServiceID(saved.serviceID); savedTS > newTS {
-					txn.markBindChangedLocked(logger)
-					return true
-				}
+			next := makeRemoteBindKey(bind)
+			if saved, ok := txn.restartFences[key]; !ok || saved == next {
+				txn.restartFences[key] = next
+				return false
 			}
-			txn.restartFences[key] = makeRemoteBindKey(bind)
-			return false
 		}
 	}
 	txn.markBindChangedLocked(logger)

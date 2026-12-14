@@ -3380,7 +3380,7 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 	for _, scenario := range []string{"overlap", "grant", "unknown", "closing", "other table"} {
 		t.Run(scenario, func(t *testing.T) {
 			s := &service{}
-			bind := pb.LockTable{ServiceID: "owner", Table: 1, Version: 1, Valid: true}
+			bind := pb.LockTable{ServiceID: getServiceIdentifier("owner", 1699999999999999999), Table: 1, Version: 1, Valid: true}
 			txn := &activeTxn{RWMutex: &sync.RWMutex{}, lockHolders: make(map[uint32]*tableLockHolder)}
 			s.bindChangeMu.RLock()
 			defer s.bindChangeMu.RUnlock()
@@ -3390,14 +3390,20 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 			require.True(t, s.acquireRemoteTxnBindRef(txn, bind, &first))
 			require.Same(t, s, first.firstRemoteBind)
 
+			successor := bind
+			successor.ServiceID = getServiceIdentifier("owner", 1700000000000000000)
+			successor.Version++
+			s.tableGroups = &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}
+			s.tableGroups.set(bind.Group, bind.Table, &remoteLockTable{bind: successor})
+			txn.setBindReplyPendingLocked(bind, true)
+			require.False(t, txn.fenceByBindChangedLocked(successor, s.logger))
+
 			h := txn.lockHolders[bind.Group]
 			switch scenario {
 			case "other table":
 				other := bind
 				other.Table++
 				other.ServiceID = "healthy-owner"
-				successor := remoteBindKey{serviceID: getServiceIdentifier("owner", 1700000000000000000)}
-				txn.restartFences = map[remoteBindKey]remoteBindKey{makeRemoteBindKey(bind): successor}
 				require.True(t, s.acquireRemoteTxnBindRef(txn, other, &lockAdmission{}))
 				s.releaseRedirectedBind(txn, bind, successor)
 				require.NotContains(t, h.tableBindIntents, bind.Table)
@@ -3416,7 +3422,7 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 			case "closing":
 				txn.closing.Store(true)
 			}
-			s.releaseRedirectedBind(txn, bind, remoteBindKey{})
+			s.releaseRedirectedBind(txn, bind, successor)
 			require.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
 			require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
 		})
@@ -3555,7 +3561,7 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 	for _, delayed := range []bool{false, true} {
 		cases := []string{"granted", "cross-group", "uncertain", "pending", "healthy", "earlier-grant", "earlier-uncertain", "earlier-pending", "intermediate", "current", "stale-grant", "stale-uncertain", "stale-pending"}
 		if delayed {
-			cases = append(cases, "superseded", "refresh-failed")
+			cases = append(cases, "superseded", "republished", "refresh-failed")
 		}
 		for _, prior := range cases {
 			t.Run(fmt.Sprintf("delayed=%t/%s", delayed, prior), func(t *testing.T) {
@@ -3582,7 +3588,7 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 					}
 					serviceID := old.ServiceID
 					switch prior {
-					case "healthy":
+					case "healthy", "republished":
 						serviceID = healthy.serviceID
 					case "earlier-grant", "earlier-uncertain", "earlier-pending":
 						serviceID = getServiceIdentifier(uuid, ts-3)
@@ -3629,10 +3635,17 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 						fast := []byte("fast")
 						defer func() { assert.NoError(t, origin.Unlock(ctx, fast, timestamp.Timestamp{})) }()
 						err := lock(fast)
-						if prior == "superseded" {
-							// The fast refresh published t1. Only TN has advanced to t2.
+						if prior == "superseded" || prior == "republished" {
+							// A second restart supersedes the first publication. Even if
+							// the new route is already local, the delayed RPC belongs to t0.
+							first := alloc.GetLatest(0, 1)
 							expectedOwner = getServiceIdentifier(uuid, ts+1)
-							alloc.Get(expectedOwner, 0, 1, 1, pb.Sharding_None)
+							second := alloc.Get(expectedOwner, 0, 1, 1, pb.Sharding_None)
+							if prior == "republished" {
+								state := origin.allocatorStateSnapshot()
+								require.NoError(t, origin.handleBindChangedFromAllocator(ctx, "test", first, second, state, state))
+								require.Equal(t, second, origin.tableGroups.get(0, 1).getBind())
+							}
 						}
 						close(client.resume)
 						require.ErrorIs(t, <-done, ErrLockTableBindChanged)
@@ -3646,10 +3659,14 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 						require.NoError(t, lock(id))
 						return
 					}
+					// Check before retry: another Lock can independently fence the transaction.
+					txn.Lock()
+					fenced := txn.bindChanged
+					txn.Unlock()
+					require.True(t, fenced)
 					require.ErrorIs(t, lock(id), ErrLockTableBindChanged)
 					txn.Lock()
 					defer txn.Unlock()
-					require.True(t, txn.bindChanged)
 					require.Equal(t, previous, txn.lockHolders[group].tableBindIntents[table].LockTable)
 				})
 			})

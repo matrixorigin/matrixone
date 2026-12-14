@@ -155,10 +155,7 @@ func (l *remoteLockTable) lock(
 	txnGeneration := txn.generation
 	first := opts.firstRemoteBind != nil && req.Method != pb.Method_TryLock
 	if first {
-		h := txn.lockHolders[l.bind.Group]
-		intent := h.tableBindIntents[l.bind.Table]
-		intent.awaitingReply = true
-		h.tableBindIntents[l.bind.Table] = intent
+		txn.setBindReplyPendingLocked(l.bind, true)
 	}
 
 	// rpc maybe wait too long, to avoid deadlock, we need unlock txn, and lock again
@@ -229,19 +226,9 @@ func (l *remoteLockTable) lock(
 	// Keep a redirected request visible to the bind fence until the allocator
 	// refresh below completes. NewBind itself may already be out of date.
 	if first && (err != nil || resp.NewBind == nil) {
-		h := txn.lockHolders[l.bind.Group]
-		intent := h.tableBindIntents[l.bind.Table]
-		intent.awaitingReply = false
-		h.tableBindIntents[l.bind.Table] = intent
-		if _, deferred := txn.restartFences[makeRemoteBindKey(l.bind)]; deferred {
-			// A stale grant or ambiguous reply still requires cleanup.
-			txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
-			trackErr := txn.ensureRemoteLockTableTracked(l.bind.Group, l.bind, req.Lock.Rows, req.Lock.Options, false, l.logger)
-			txn.markBindChangedLocked(l.logger)
-			if trackErr != nil {
-				cb(pb.Result{}, errors.Join(ErrLockTableBindChanged, trackErr))
-				return
-			}
+		if trackErr := txn.finishBindReplyLocked(l.bind, req.Lock.Rows, req.Lock.Options, l.logger); trackErr != nil {
+			cb(pb.Result{}, errors.Join(ErrLockTableBindChanged, trackErr))
+			return
 		}
 	}
 	// A complete negative acknowledgement may follow a partial grant. Record
@@ -314,13 +301,7 @@ func (l *remoteLockTable) lock(
 			if first {
 				s := opts.firstRemoteBind
 				if sameTxn && !txn.bindChanged {
-					// Validate and settle under the same publication barrier as admission.
-					current := s.tableGroups.get(l.bind.Group, l.bind.Table)
-					if current == nil || !successor.Valid || makeRemoteBindKey(current.getBind()) != makeRemoteBindKey(successor) {
-						txn.markBindChangedLocked(s.logger)
-					} else {
-						s.releaseRedirectedBind(txn, l.bind, makeRemoteBindKey(successor))
-					}
+					s.releaseRedirectedBind(txn, l.bind, successor)
 				}
 				s.bindChangeMu.RUnlock()
 			}

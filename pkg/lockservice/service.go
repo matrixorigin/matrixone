@@ -1590,8 +1590,15 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 
 // A NewBind response rejects the request before admission. Only retire a
 // freshly published intent while it is still exclusive to that request.
-// The caller holds txn's mutex, as in acquireRemoteTxnBindRef.
-func (s *service) releaseRedirectedBind(txn *activeTxn, bind pb.LockTable, successor remoteBindKey) {
+// The caller holds bindChangeMu for reading and txn's mutex.
+func (s *service) releaseRedirectedBind(txn *activeTxn, bind, successor pb.LockTable) {
+	// Check the refreshed route under the same publication barrier as admission.
+	current := s.tableGroups.get(bind.Group, bind.Table)
+	next := makeRemoteBindKey(successor)
+	if !successor.Valid || current == nil || makeRemoteBindKey(current.getBind()) != next {
+		txn.markBindChangedLocked(s.logger)
+		return
+	}
 	if txn.closing.Load() {
 		return
 	}
@@ -1605,12 +1612,11 @@ func (s *service) releaseRedirectedBind(txn *activeTxn, bind pb.LockTable, succe
 	intent := h.tableBindIntents[bind.Table]
 	// The owner reply proves refusal, not the current generation. Only a
 	// confirmed restart observed during publication can justify a retry.
-	key := makeRemoteBindKey(bind)
-	if intent.shared || !txn.matchesRestartLocked(bind, successor) {
+	if intent.shared || !txn.matchesRestartLocked(bind, next) {
 		txn.markBindChangedLocked(s.logger)
 		return
 	}
-	delete(txn.restartFences, key)
+	delete(txn.restartFences, makeRemoteBindKey(bind))
 	delete(h.tableBindIntents, bind.Table)
 	s.mu.Lock()
 	s.releaseRemoteBindRefLocked(bind)
