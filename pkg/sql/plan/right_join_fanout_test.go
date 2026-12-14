@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -205,6 +206,10 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 		// The outer joins add a NULL to the 7 values of each key: 8^4 groups,
 		// not 7^4.
 		{"groups of optional columns", stats(1000, 7, 7), groupsOfOuterJoins, 4096, true},
+		// A million pairs (a, b) form a million groups a * 1000 + b. The DISTINCT
+		// rewrite turns that key into a column with the 1000 values of a.
+		{"DISTINCT by an expression", stats(1_000_000, 1000, 1000), distinctGroups(true), 1_000_000, true},
+		{"DISTINCT by a column", stats(1_000_000, 1000, 1000), distinctGroups(false), 1001, false},
 		{"correlated key columns", stats(1000, 100, 100),
 			func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
 				second := DeepCopyExpr(on[0])
@@ -446,6 +451,46 @@ func groupsOfOuterJoins(b *QueryBuilder, scan func() int32, add func(*planpb.Nod
 	return add(&planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{id}, GroupBy: keys})
 }
 
+// distinctGroups counts the distinct values of b in a scan of a million rows,
+// by a * 1000 + b or by a, after the DISTINCT rewrite.
+func distinctGroups(expression bool) func(
+	*QueryBuilder, func() int32, func(*planpb.Node) int32, []*planpb.Expr) int32 {
+	return func(b *QueryBuilder, scan func() int32, add func(*planpb.Node) int32, on []*planpb.Expr) int32 {
+		bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
+			expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
+			if err != nil {
+				panic(err)
+			}
+			return expr
+		}
+		id := scan()
+		b.qry.Nodes[id].Stats.Outcnt = 1_000_000
+		key := DeepCopyExpr(on[0].GetF().Args[1])
+		key.GetCol().RelPos = b.qry.Nodes[id].BindingTags[0]
+		value := DeepCopyExpr(key)
+		value.GetCol().ColPos, value.GetCol().Name = 1, "b"
+		count := bind("count", DeepCopyExpr(value))
+		count.GetF().Func.Obj = int64(uint64(count.GetF().Func.Obj) | function.Distinct)
+		if expression {
+			key = bind("+", bind("*", key, makePlan2Int64ConstExprWithType(1000)), value)
+		}
+		id = add(&planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{id},
+			GroupBy: []*planpb.Expr{key}, AggList: []*planpb.Expr{count}})
+		// The rewrite creates nodes and tags itself.
+		b.ctxByNode, b.nextBindTag = make([]*BindContext, len(b.qry.Nodes)), 1000
+		if err := b.optimizeDistinctAgg(id); err != nil {
+			panic(err)
+		}
+		pairs := b.qry.Nodes[id].Children[0]
+		if b.qry.Nodes[pairs].NodeType != planpb.Node_AGG {
+			panic("the aggregate was not rewritten")
+		}
+		ReCalcNodeStats(pairs, b, false, false, false)
+		ReCalcNodeStats(id, b, false, false, false)
+		return id
+	}
+}
+
 // filteredOuterJoinOfProduct joins the product of two 20,000-row scans with one
 // row and keeps the rows without a match.
 func filteredOuterJoinOfProduct(project bool) func(
@@ -540,6 +585,49 @@ func TestRightJoinBuildSideCountsNullGroupsThroughPlanner(t *testing.T) {
 				"select "+keys+", count(*) from part left join customer on c_custkey = p_partkey "+
 				"left join orders on o_orderkey = p_partkey group by "+keys+
 				") g on g.c_nationkey = x.l_partkey", ndv)
+			top := query.Nodes[query.Steps[len(query.Steps)-1]]
+			for top.NodeType != planpb.Node_JOIN {
+				top = query.Nodes[top.Children[0]]
+			}
+			require.Equal(t, tc.want, top.JoinType)
+		})
+	}
+}
+
+// Through the whole planner, on SF100 statistics: the right input groups the
+// 150 million orders and counts distinct values, against the left product of
+// the previous tests. The planner rewrites the DISTINCT into nested aggregates,
+// where the group keys are columns of the inner one. The estimate is always 1.5
+// million groups, which is the smaller input, and columns have no more. But it
+// takes an expression for its first column, and that can have a value for each
+// order.
+func TestRightJoinBuildSideOfDistinctGroupsThroughPlanner(t *testing.T) {
+	ndv := map[string]float64{"o_custkey": 1.5e6,
+		"o_shippriority": 35, "o_orderstatus": 35, "o_orderpriority": 35, "o_clerk": 35}
+	const more = ", o_orderstatus, o_orderpriority, o_clerk"
+	for _, tc := range []struct {
+		name, key, more, distinct string
+		aggs                      int
+		want                      planpb.Node_JoinType
+	}{
+		{"column", "o_custkey", "", "o_orderdate", 2, planpb.Node_LEFT},
+		{"expression", "o_custkey * 100 + o_shippriority", "", "o_orderdate", 2, planpb.Node_RIGHT},
+		{"columns and tuple", "o_shippriority", more, "o_orderkey, o_custkey", 3, planpb.Node_LEFT},
+		{"expression and tuple", "o_shippriority + o_custkey * 100", more, "o_orderkey, o_custkey", 3, planpb.Node_RIGHT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := optimizeTPCHWithStats(t, "select g.*, x.l_partkey from ("+
+				"select l_partkey from partsupp join lineitem on ps_suppkey = l_suppkey "+
+				"where ps_availqty < 10 and l_shipdate = date '1995-03-15') x left join ("+
+				"select "+tc.key+" as k, count(distinct "+tc.distinct+") from orders group by "+tc.key+tc.more+
+				") g on g.k = x.l_partkey", ndv)
+			aggs := 0
+			for _, node := range query.Nodes {
+				if node.NodeType == planpb.Node_AGG {
+					aggs++
+				}
+			}
+			require.Equal(t, tc.aggs, aggs, "the DISTINCT was rewritten")
 			top := query.Nodes[query.Steps[len(query.Steps)-1]]
 			for top.NodeType != planpb.Node_JOIN {
 				top = query.Nodes[top.Children[0]]

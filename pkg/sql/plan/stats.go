@@ -2668,16 +2668,10 @@ func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 		}
 	case plan.Node_AGG:
 		// There are never more groups than input rows, nor than combinations of
-		// their keys. NULL is one more value of a key: an outer join can add it,
-		// and the NDV of the column does not count it. Outcnt can be lower than
-		// both, and the NDV of a key that is not a plain column is a guess.
+		// their keys. Outcnt can be lower than both.
 		groups := 1.0
 		for _, key := range node.GroupBy {
-			ndv := getExprNdv(key, builder)
-			if key.GetCol() == nil || ndv <= 0 {
-				ndv = math.Inf(1)
-			}
-			groups *= ndv + 1
+			groups *= builder.groupKeyCeiling(node, key)
 		}
 		ceiling = min(inputs[0], groups)
 	case plan.Node_UNION, plan.Node_UNION_ALL:
@@ -2729,6 +2723,28 @@ func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
 		}
 	}
 	return max(ceiling, rows)
+}
+
+// groupKeyCeiling returns the most values a group key can have, +Inf if that is
+// not known. Only the statistics of a table column are a bound: the NDV of an
+// expression is a guess, also where a rewrite copied it to the column it made
+// of the expression. A column that is a group key of the aggregate below, as
+// the DISTINCT rewrite creates, has no more values than that key.
+func (builder *QueryBuilder) groupKeyCeiling(node *plan.Node, key *plan.Expr) float64 {
+	for col := key.GetCol(); col != nil; col = key.GetCol() {
+		if ndv := builder.getColNdv(col); ndv > 0 {
+			// NULL is one more value, which the NDV does not count: an outer
+			// join or a grouping set can add it.
+			return ndv + 1
+		}
+		node = builder.qry.Nodes[node.Children[0]]
+		if node.NodeType != plan.Node_AGG || len(node.BindingTags) == 0 ||
+			node.BindingTags[0] != col.RelPos || int(col.ColPos) >= len(node.GroupBy) {
+			break
+		}
+		key = node.GroupBy[col.ColPos]
+	}
+	return math.Inf(1)
 }
 
 func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive bool) {
