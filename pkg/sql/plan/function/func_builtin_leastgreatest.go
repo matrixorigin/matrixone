@@ -592,7 +592,8 @@ func leastGreatestCommonNumericType(inputs []types.Type) (types.Type, bool) {
 	// 2. Any DECIMAL argument: widen to a decimal that holds every decimal and
 	//    integer operand without losing integral digits or scale, promoting to
 	//    DECIMAL128/256 as needed. Fall back to DOUBLE if the required precision
-	//    exceeds DECIMAL256.
+	//    exceeds DECIMAL256, unless only a BIT operand's declared domain
+	//    exceeds it (see leastGreatestWideBitDecimalType).
 	if hasDecimal {
 		target := types.T_decimal64.ToType()
 		for i := range inputs {
@@ -605,10 +606,13 @@ func leastGreatestCommonNumericType(inputs []types.Type) (types.Type, bool) {
 			}
 		}
 		target.Size = int32(target.Oid.TypeLen())
-		if !setSafeDecimalWidthAndScaleFromSource(&target, inputs) {
-			return types.T_float64.ToType(), true
+		if setSafeDecimalWidthAndScaleFromSource(&target, inputs) {
+			return target, true
 		}
-		return target, true
+		if wide, ok := leastGreatestWideBitDecimalType(inputs); ok {
+			return wide, true
+		}
+		return types.T_float64.ToType(), true
 	}
 
 	// 3. Integer-only operands (including BIT). Choose the narrowest integer type
@@ -642,6 +646,35 @@ func leastGreatestCommonNumericType(inputs []types.Type) (types.Type, bool) {
 	default:
 		return signedTypeForWidth(maxWidth), true
 	}
+}
+
+// leastGreatestWideBitDecimalType keeps an exact DECIMAL comparison when only
+// the declared domain of a BIT operand pushes the common precision past
+// DECIMAL256. BIT(64) needs 20 integral digits, so with DECIMAL(65,60) the
+// exact common type would need 80 digits; DOUBLE would round the 60-digit
+// fraction even for small BIT values. DECIMAL256(76, s) keeps every non-BIT
+// operand and the scale exact. A BIT value with more than 76-s integral digits
+// fails its integer -> DECIMAL cast with an out-of-range error instead of
+// being compared after rounding. Operands other than BIT that already exceed
+// DECIMAL256 still compare as DOUBLE.
+func leastGreatestWideBitDecimalType(inputs []types.Type) (types.Type, bool) {
+	hasBit := false
+	others := make([]types.Type, 0, len(inputs))
+	for i := range inputs {
+		if inputs[i].Oid == types.T_bit {
+			hasBit = true
+			continue
+		}
+		others = append(others, inputs[i])
+	}
+	if !hasBit {
+		return types.Type{}, false
+	}
+	target := types.T_decimal256.ToType()
+	if !setSafeDecimalWidthAndScaleFromSource(&target, others) {
+		return types.Type{}, false
+	}
+	return types.New(types.T_decimal256, types.T_decimal256.ToType().Width, target.Scale), true
 }
 
 // signedTypeForWidth returns the narrowest signed integer type whose integral

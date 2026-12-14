@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -268,6 +269,58 @@ func TestCheckNoNeedCastWithTrailingZeros(t *testing.T) {
 			t.Logf("Expected: %v, Got: %v", tt.expectResult, result)
 
 			require.Equal(t, tt.expectResult, result, "checkNoNeedCast result mismatch")
+		})
+	}
+}
+
+// TestCheckNoNeedCastIntIntoDecimalDomain pins the contract behind the
+// integer->DECIMAL width fix (#34559, backport of #30367): a constant
+// comparison rewrite may only replace `n < 1000` with
+// `n < cast(1000 AS DECIMAL(5,2))` while that cast cannot raise the
+// declared-range error enforced by the integer->decimal conversion.
+// Out-of-domain constants keep the widened comparison plan instead of
+// failing at execution time.
+func TestCheckNoNeedCastIntIntoDecimalDomain(t *testing.T) {
+	intLiteral := func(v int64) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}},
+		}
+	}
+	uintLiteral := func(v uint64) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_uint64)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: v}}},
+		}
+	}
+	column := func(width, scale int32) types.Type {
+		return types.Type{Oid: types.T_decimal64, Width: width, Scale: scale}
+	}
+	for _, tc := range []struct {
+		name   string
+		expr   *plan.Expr
+		column types.Type
+		want   bool
+	}{
+		{"issue34559 1101 exceeds decimal(1,0)", intLiteral(1101), column(1, 0), false},
+		{"issue34559 -1102 exceeds decimal(1,0)", intLiteral(-1102), column(1, 0), false},
+		{"issue34559 9 fits decimal(1,0)", intLiteral(9), column(1, 0), true},
+		{"issue34559 -9 fits decimal(1,0)", intLiteral(-9), column(1, 0), true},
+		{"in range below integer capacity", intLiteral(999), column(5, 2), true},
+		{"boundary value cannot be narrowed", intLiteral(1000), column(5, 2), false},
+		{"negative boundary cannot be narrowed", intLiteral(-1000), column(5, 2), false},
+		{"only zero fits decimal(2,2)", intLiteral(0), column(2, 2), true},
+		{"one exceeds decimal(2,2)", intLiteral(1), column(2, 2), false},
+		{"scale-free width keeps int32 bound", intLiteral(math.MaxInt32), column(18, 0), true},
+		{"beyond int32 keeps legacy rejection", intLiteral(math.MaxInt32 + 1), column(18, 0), false},
+		{"synthesized zero width keeps legacy bound", intLiteral(math.MaxInt32), column(0, 0), true},
+		{"unsigned in range", uintLiteral(999), column(5, 2), true},
+		{"unsigned boundary cannot be narrowed", uintLiteral(1000), column(5, 2), false},
+		{"unsigned 1101 exceeds decimal(1,0)", uintLiteral(1101), column(1, 0), false},
+		{"unsigned zero fits decimal(2,2)", uintLiteral(0), column(2, 2), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, checkNoNeedCast(makeTypeByPlan2Expr(tc.expr), tc.column, tc.expr))
 		})
 	}
 }

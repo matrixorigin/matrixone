@@ -1335,8 +1335,84 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 		}, nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
+	if err := checkFoldedDecimalDefault(ctx, d, newDefExpr); err != nil {
+		return nil, err
+	}
 	err := replaceFuncId(ctx, newDefExpr)
 	return newDefExpr, err
+}
+
+// checkFoldedDecimalDefault validates a constant DECIMAL default against its
+// column's declared precision when a write applies it. CREATE TABLE folds a
+// constant DEFAULT into a typed literal. Catalogs written before integer ->
+// DECIMAL casts enforced their target width (#34559) can hold a literal outside
+// the column's domain, e.g. DEFAULT 10 for DECIMAL(1,0). Existing rows, SELECT,
+// SHOW CREATE TABLE and ALTER keep the stored definition, and a write that
+// supplies the column is unaffected. Only DECIMAL64 and DECIMAL128 fold into
+// literals; a DECIMAL256 default keeps its cast, which checks the width when
+// it runs.
+//
+// The stored binary coefficient is checked directly. Formatting it and
+// parsing the text again is not exact: DECIMAL(38,38) .99999999999999999999999999999999999999
+// formats as "0.999...", whose leading zero costs the parser a digit, so the
+// parser rounds the valid value up to the out-of-range 1.
+func checkFoldedDecimalDefault(ctx context.Context, col *plan.ColDef, expr *Expr) error {
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || col.Typ.Width <= 0 {
+		return nil
+	}
+	var coefficient types.Decimal256
+	var text string
+	switch v := lit.Value.(type) {
+	case *plan.Literal_Decimal64Val:
+		value := types.Decimal64(v.Decimal64Val.GetA())
+		coefficient = types.Decimal256FromInt64(int64(value))
+		text = value.Format(expr.Typ.Scale)
+	case *plan.Literal_Decimal128Val:
+		value := types.Decimal128{
+			B0_63:   uint64(v.Decimal128Val.GetA()),
+			B64_127: uint64(v.Decimal128Val.GetB()),
+		}
+		coefficient = types.Decimal256FromDecimal128(value)
+		text = value.Format(expr.Typ.Scale)
+	default:
+		return nil
+	}
+	var target string
+	switch types.T(col.Typ.Id) {
+	case types.T_decimal64:
+		target = "Decimal64"
+	case types.T_decimal128:
+		target = "Decimal128"
+	case types.T_decimal256:
+		target = "Decimal256"
+	default:
+		return nil
+	}
+	if decimalCoefficientFitsColumn(coefficient, expr.Typ.Scale, col.Typ.Width, col.Typ.Scale) {
+		return nil
+	}
+	return moerr.NewInvalidInputf(ctx, "%s beyond the range, can't be converted to %s(%d,%d).",
+		text, target, col.Typ.Width, col.Typ.Scale)
+}
+
+// decimalCoefficientFitsColumn reports whether the value coefficient*10^-scale
+// fits DECIMAL(width, targetScale) after the rescaling a DECIMAL cast applies:
+// exact when targetScale is larger, rounded half away from zero when it is
+// smaller. A DECIMAL(w,s) value v satisfies -10^w < v*10^s < 10^w; the
+// magnitude check cannot overflow because coefficients come from 64- or
+// 128-bit literals and are widened to 256 bits first.
+func decimalCoefficientFitsColumn(coefficient types.Decimal256, scale, width, targetScale int32) bool {
+	if scale < 0 || targetScale < 0 {
+		return true
+	}
+	if scale != targetScale {
+		var err error
+		if coefficient, err = coefficient.Scale(targetScale - scale); err != nil {
+			return false
+		}
+	}
+	return decimal256FitsPrecision(coefficient, width)
 }
 
 func replaceFuncId(ctx context.Context, expr *Expr) error {

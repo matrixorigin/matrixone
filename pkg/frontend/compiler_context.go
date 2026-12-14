@@ -536,6 +536,9 @@ func (tcc *TxnCompilerContext) ResolveById(tableId uint64, snapshot *plan2.Snaps
 		Obj:        returnTableID,
 	}
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(tempCtx), true)
+	if err := plan2.MigrateLegacyCatalogTableDef(tempCtx, tableDef); err != nil {
+		return nil, nil, err
+	}
 	return obj, tableDef, nil
 }
 
@@ -561,6 +564,9 @@ func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subM
 		Obj:        returnTableID,
 	}
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(pubContext), true)
+	if err := plan2.MigrateLegacyCatalogTableDef(pubContext, tableDef); err != nil {
+		return nil, nil, err
+	}
 	return obj, tableDef, nil
 }
 
@@ -619,6 +625,9 @@ func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *
 		return nil, nil, nil
 	}
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(ctx), true)
+	if err := plan2.MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
+		return nil, nil, err
+	}
 	tableDef.IsTemporary = isTmpTable
 
 	// convert
@@ -691,6 +700,9 @@ func (tcc *TxnCompilerContext) ResolveIndexTableByRef(
 	}
 
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(ctx), true)
+	if err := plan2.MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
+		return nil, nil, err
+	}
 	if tableDef.IsTemporary {
 		tableDef.Name = tblName
 	}

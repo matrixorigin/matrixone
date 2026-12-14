@@ -1295,6 +1295,18 @@ func getTableStuff(
 
 }
 
+// dataBranchPlannerTableDef returns a planner-owned copy of an endpoint's
+// TableDef with legacy DECIMAL coercions repaired the way the resolvers and
+// ALTER ... COPY repair them. The engine's TableDef is shared and is not
+// modified.
+func dataBranchPlannerTableDef(ctx context.Context, def *plan.TableDef) (*plan.TableDef, error) {
+	owned := plan2.CloneTableDefForPlan(def, true)
+	if err := plan2.MigrateLegacyCatalogTableDef(ctx, owned); err != nil {
+		return nil, err
+	}
+	return owned, nil
+}
+
 func reconcileDataBranchEndpointSchema(
 	ctx context.Context,
 	ses *Session,
@@ -1302,8 +1314,18 @@ func reconcileDataBranchEndpointSchema(
 	tables *tableStuff,
 	dagInfo *branchMetaInfo,
 ) error {
-	tarDef := tables.tarRel.GetTableDef(ctx)
-	baseDef := tables.baseRel.GetTableDef(ctx)
+	// Compare the definitions the planner uses. ALTER ... COPY persists the
+	// migrated form of legacy DECIMAL coercions (#34559), while an endpoint
+	// that was not rewritten still stores the original form. Both sides are
+	// normalized on planner-owned copies, leaving engine metadata untouched.
+	tarDef, err := dataBranchPlannerTableDef(ctx, tables.tarRel.GetTableDef(ctx))
+	if err != nil {
+		return err
+	}
+	baseDef, err := dataBranchPlannerTableDef(ctx, tables.baseRel.GetTableDef(ctx))
+	if err != nil {
+		return err
+	}
 	resolveBaseColumn := dataBranchEndpointColumnResolver(func(tarCol *plan.ColDef) *plan.ColDef {
 		return catalog.FindLineageColumnByName(baseDef, tarCol)
 	})
@@ -1315,14 +1337,14 @@ func reconcileDataBranchEndpointSchema(
 	} else if dagInfo.hasLCA() {
 		tarSP, baseSP := tables.resolvedSnapshots(ses)
 		tarDefs, err := dataBranchPathTableDefs(
-			ctx, ses, bh, tables.tarRel, tarSP,
+			ctx, ses, bh, tables.tarRel, tarDef, tarSP,
 			dagInfo.pathFromLCAToTar, dagInfo.pathFromLCAToTarTS,
 		)
 		if err != nil {
 			return err
 		}
 		baseDefs, err := dataBranchPathTableDefs(
-			ctx, ses, bh, tables.baseRel, baseSP,
+			ctx, ses, bh, tables.baseRel, baseDef, baseSP,
 			dagInfo.pathFromLCAToBase, dagInfo.pathFromLCAToBaseTS,
 		)
 		if err != nil {
@@ -2195,6 +2217,7 @@ func dataBranchPathTableDefs(
 	ses *Session,
 	bh BackgroundExec,
 	endpointRel engine.Relation,
+	endpointDef *plan.TableDef,
 	endpointSP types.TS,
 	path []uint64,
 	pathTS []types.TS,
@@ -2207,7 +2230,7 @@ func dataBranchPathTableDefs(
 	for i := len(path) - 1; i >= 0; i-- {
 		nodeID := path[i]
 		if i == len(path)-1 {
-			defs[i] = endpointRel.GetTableDef(ctx)
+			defs[i] = endpointDef
 			continue
 		}
 		snapshot := dataBranchCollectRelationSnapshot(endpointSP, pathTS[i+1], false).ToTimestamp()
@@ -2643,13 +2666,13 @@ func decideCollectRange(
 		return
 	}
 	tarDefs, err := dataBranchPathTableDefs(
-		ctx, ses, bh, tables.tarRel, tarSp, tarPath, tarPathTS,
+		ctx, ses, bh, tables.tarRel, tables.tarRel.GetTableDef(ctx), tarSp, tarPath, tarPathTS,
 	)
 	if err != nil {
 		return tarCollectRange, baseCollectRange, err
 	}
 	baseDefs, err := dataBranchPathTableDefs(
-		ctx, ses, bh, tables.baseRel, baseSp, basePath, basePathTS,
+		ctx, ses, bh, tables.baseRel, tables.baseRel.GetTableDef(ctx), baseSp, basePath, basePathTS,
 	)
 	if err != nil {
 		return tarCollectRange, baseCollectRange, err

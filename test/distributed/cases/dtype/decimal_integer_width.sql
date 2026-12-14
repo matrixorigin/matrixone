@@ -1,0 +1,244 @@
+-- Issue #34559: integer sources assigned to DECIMAL(p,s) obey the declared
+-- precision (-10^(p-s) < value < 10^(p-s)) exactly like string and decimal
+-- sources, on every write path. Failed writes and COPY ALTERs are atomic.
+drop database if exists decimal_int_width_34559;
+create database decimal_int_width_34559;
+use decimal_int_width_34559;
+set @old_sql_mode = @@sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES';
+
+-- ============================================================
+-- (1) INSERT VALUES into DECIMAL(1,0): one -9..9 domain for every source
+-- ============================================================
+create table direct_decimal (i decimal(1,0));
+insert into direct_decimal values (1101);
+insert into direct_decimal values ('1102');
+insert into direct_decimal values (1103.0);
+insert into direct_decimal values (-1101);
+insert into direct_decimal values (10);
+insert into direct_decimal values (-10);
+insert into direct_decimal values ('-10');
+insert into direct_decimal values (0x44D);
+insert into direct_decimal values (18446744073709551615);
+-- a failed multi-row INSERT adds no row
+insert into direct_decimal values (1), (1101);
+insert into direct_decimal values (-9), (0), (9);
+select i from direct_decimal order by i;
+
+-- ============================================================
+-- (2) COPY ALTER narrowing INT -> DECIMAL(1,0)
+-- ============================================================
+create table d (id int primary key, k int);
+insert into d values (1, 1101), (2, -1102);
+alter table d modify column k decimal(1,0), algorithm=copy;
+show create table d;
+select id, k from d order by id;
+-- in-range rows still convert
+create table d_ok (id int primary key, k int);
+insert into d_ok values (1, 9), (2, -9), (3, null);
+alter table d_ok modify column k decimal(1,0), algorithm=copy;
+show create table d_ok;
+select id, k from d_ok order by id;
+
+-- ============================================================
+-- (3) INSERT ... SELECT, UPDATE and prepared INSERT
+-- ============================================================
+create table src (id int primary key, v bigint, u bigint unsigned);
+insert into src values (1, 1101, 18446744073709551615), (2, 5, 7);
+create table t1 (id int primary key, x decimal(1,0));
+insert into t1 select id, v from src where id = 1;
+insert into t1 select id, u from src where id = 1;
+insert into t1 select id, v from src where id = 2;
+update t1 set x = 1101 where id = 2;
+update t1 set x = (select v from src where id = 1) where id = 2;
+select id, x from t1 order by id;
+update t1 set x = -9 where id = 2;
+prepare p1 from 'insert into t1 values (?, ?)';
+set @id = 3, @val = 1101;
+execute p1 using @id, @val;
+set @val = 8;
+execute p1 using @id, @val;
+deallocate prepare p1;
+select id, x from t1 order by id;
+
+-- ============================================================
+-- (4) DECIMAL(18,2), DECIMAL(18,0), DECIMAL(38,2) and unsigned sources
+-- ============================================================
+create table w (id int primary key, a decimal(18,2), c decimal(18,0), b decimal(38,2));
+insert into w values (1, 9999999999999999, 999999999999999999, 18446744073709551615);
+insert into w values (2, 10000000000000000, 0, 0);
+insert into w values (3, -10000000000000000, 0, 0);
+insert into w values (4, 0, 9223372036854775807, 0);
+insert into w values (5, -9999999999999999, -999999999999999999, -9223372036854775808);
+insert into w values (6, 0, -1000000000000000000, 0);
+insert into w (id, c) select 7, u from src where id = 1;
+insert into w (id, b) select 8, u from src where id = 1;
+insert into w (id, a) select 9, u from src where id = 2;
+select id, a, c, b from w order by id;
+
+-- ============================================================
+-- (5) non-strict mode and INSERT IGNORE keep the string-source contract
+-- ============================================================
+set session sql_mode = '';
+insert into direct_decimal values (1101);
+insert into direct_decimal values ('1102');
+insert into direct_decimal values (5);
+set session sql_mode = 'STRICT_TRANS_TABLES';
+insert ignore into direct_decimal values (1101);
+insert ignore into direct_decimal values ('1102');
+select i from direct_decimal order by i;
+
+-- ============================================================
+-- (6) non-assignment contexts do not raise the assignment range error
+-- ============================================================
+create table q (id int primary key, dec1 decimal(1,0), bi bigint, bu bigint unsigned, tm time);
+insert into q values (1, 5, 9223372036854775807, 18446744073709551615, '12:34:56'), (2, -9, -1000000000000000000, 1000000000000000000, '-838:59:59');
+select id from q where dec1 = 1101;
+select id from q where dec1 in (1101, 5) order by id;
+select id from q where dec1 between -1101 and 1101 order by id;
+select id, bi > tm, bu < tm, tm between bi and bi from q order by id;
+select id, bi + tm, bi - tm, bi / tm, bi div tm from q order by id;
+select cast(1101 as decimal(1,0)), cast(-1102 as decimal(1,0));
+
+-- ============================================================
+-- (7) GREATEST/LEAST size their DECIMAL target for BIT's whole domain
+-- ============================================================
+create table gl (id int primary key, b bit(8), d decimal(4,2), b64 bit(64), d18 decimal(18,2));
+insert into gl values (1, 100, 12.34, 18446744073709551615, 12.34), (2, 99, 12.34, 1, 12.34);
+select id, greatest(b, d), least(b, d), greatest(d, b), least(d, b) from gl order by id;
+select id, greatest(b64, d18), least(b64, d18) from gl order by id;
+
+-- ============================================================
+-- (8) CHECK and generated columns: operator coercions hold the BIGINT
+--     domain, declared column widths still reject
+-- ============================================================
+create table gen_ok (id int primary key, i bigint, tm time(0),
+    s decimal(38,0) generated always as (i + tm) stored,
+    v bool generated always as (i > tm) virtual,
+    constraint ck_gen_ok check (i > tm));
+insert into gen_ok (id, i, tm) values (1, 1000000000000000000, '00:00:01'), (2, 9223372036854775806, '00:00:01');
+select id, i, s, v from gen_ok order by id;
+create table gen_narrow (id int primary key, i bigint, tm time(0),
+    g decimal(1,0) generated always as (i + tm) stored);
+insert into gen_narrow (id, i, tm) values (1, 1000000000000000000, '00:00:01');
+insert into gen_narrow (id, i, tm) values (2, 9, '00:00:01');
+insert into gen_narrow (id, i, tm) values (3, 8, '00:00:01');
+select id, i, g from gen_narrow order by id;
+create table explicit_ck (id int primary key, i bigint,
+    constraint ck_explicit check (cast(i as decimal(18,0)) = i));
+insert into explicit_ck values (1, 1000000000000000000);
+insert into explicit_ck values (2, 999999999999999999);
+select id, i from explicit_ck order by id;
+
+-- ============================================================
+-- (9) a representable negative DECIMAL(20,10) keeps the false tuple outcome
+--     that operator/row_constructor.sql lost with its 11-digit -93298439024
+-- ============================================================
+create table neg_tuple (col1 int unsigned, col2 bigint, col3 decimal(20,10));
+insert into neg_tuple values (2, 37394, -93298439024);
+insert into neg_tuple values (1, 39438432094940434, 838209302.34094043234), (2, 37394, -9329843902.4), (3, null, null);
+select col1, col3, (col1, col2, col3 / 45) <= (col1, col2, col3) from neg_tuple order by col1;
+
+-- ============================================================
+-- (10) BIT(n) contributes the digits of its declared width: BIT(8) with
+--      DECIMAL(65,60) stays an exact DECIMAL(65,60) instead of DOUBLE
+-- ============================================================
+create table scale_60 (id int primary key, b bit(8), d decimal(65,60));
+insert into scale_60 values (1, 100, '0.123456789012345678901234567890123456789012345678901234567891'), (2, 255, '-0.5');
+select id, greatest(b, d), least(b, d), greatest(d, b), least(d, b) from scale_60 order by id;
+create table bit_widths (id int primary key, b1 bit(1), b3 bit(3), b4 bit(4), b63 bit(63), d decimal(4,2));
+insert into bit_widths values (1, 1, 7, 15, 9223372036854775807, 12.34), (2, 0, 0, 0, 0, -12.34);
+select id, greatest(b1, d), least(b3, d), greatest(b4, d), greatest(b63, d), least(b63, d) from bit_widths order by id;
+
+-- ============================================================
+-- (11) a constant DECIMAL default must fit its column; in-range defaults
+--      apply on INSERT, explicit DEFAULT and UPDATE ... SET col = DEFAULT
+-- ============================================================
+create table def_narrow (id int primary key, d decimal(1,0) default 10);
+create table def_ok (id int primary key, d decimal(1,0) default 9, w decimal(38,0) default 1000000000000000001);
+insert into def_ok (id) values (1);
+insert into def_ok values (2, default, default);
+insert into def_ok values (3, -9, 5);
+update def_ok set d = default, w = default where id = 3;
+select id, d, w from def_ok order by id;
+
+-- ============================================================
+-- (12) defaults at the precision boundary: DECIMAL(38,38) and DECIMAL(18,18)
+--      +-.999... apply on omitted INSERT, DEFAULT, SET = DEFAULT and ODKU
+-- ============================================================
+create table def_frac38 (id int primary key,
+    p decimal(38,38) default .99999999999999999999999999999999999999,
+    n decimal(38,38) default -.99999999999999999999999999999999999999);
+insert into def_frac38 (id) values (1);
+insert into def_frac38 values (2, default, default);
+insert into def_frac38 values (3, 0.5, -0.5), (4, 0.25, -0.25);
+update def_frac38 set p = default, n = default where id = 3;
+insert into def_frac38 values (4, 0.5, -0.5) on duplicate key update p = default, n = default;
+select id, p, n from def_frac38 order by id;
+create table def_frac18 (id int primary key,
+    p decimal(18,18) default .999999999999999999,
+    n decimal(18,18) default -.999999999999999999);
+insert into def_frac18 (id) values (1);
+insert into def_frac18 values (2, default, default);
+insert into def_frac18 values (3, 0.5, -0.5), (4, 0.25, -0.25);
+update def_frac18 set p = default, n = default where id = 3;
+insert into def_frac18 values (4, 0.5, -0.5) on duplicate key update p = default, n = default;
+select id, p, n from def_frac18 order by id;
+create table def_frac_over (id int primary key, d decimal(38,38) default 1);
+create table def_frac18_over (id int primary key, d decimal(18,18) default -1);
+
+-- ============================================================
+-- (13) BIT(64) with DECIMAL(65,60) compares as DECIMAL(76,60): exact for
+--      BIT values below 10^16, an error instead of DOUBLE rounding above
+-- ============================================================
+create table wide_bit (id int primary key, b bit(64), d decimal(65,60),
+    g decimal(65,60) generated always as (least(b, d)) stored,
+    r decimal(65,60) generated always as (least(d, b)) stored);
+insert into wide_bit (id, b, d) values (1, 100, '0.123456789012345678901234567890123456789012345678901234567891');
+insert into wide_bit (id, b, d) values (2, 9999999999999999, '99999.123456789012345678901234567890123456789012345678901234567891');
+insert into wide_bit (id, b, d) values (3, 10000000000000000, '0.5');
+select id, g, r, greatest(b, d), greatest(d, b) from wide_bit order by id;
+create table wide_bit_raw (b bit(64), d decimal(65,60));
+insert into wide_bit_raw values (10000000000000000, 0.5);
+select least(b, d) from wide_bit_raw;
+
+-- ============================================================
+-- (14) an enclosing function holds its repaired operand's domain
+-- ============================================================
+create table nested_g (id int primary key, b bit(64), a decimal(16,0), d decimal(18,2),
+    g decimal(38,2) generated always as (coalesce(greatest(b, a), d)) stored,
+    n decimal(38,2) generated always as (greatest(b, d, null)) stored);
+insert into nested_g (id, b, a, d) values (1, 9999999999999999, 1, 12.34), (2, 10000000000000000, 1, 12.34);
+select id, g, n from nested_g order by id;
+
+-- ============================================================
+-- (15) IN, NOT IN and BETWEEN keep in-range literals in the column type and
+--      compare an out-of-range literal in a wider domain: the CHECK decides,
+--      never a DECIMAL range error
+-- ============================================================
+create table in_ck (id int primary key, d decimal(4,2),
+    g bool generated always as (d in (5, 500)) stored,
+    n bool generated always as (d not in (5, 500)) stored,
+    constraint ck_in check (d in (5, 500, 7)));
+insert into in_ck (id, d) values (1, 5.00), (2, 7.00);
+insert into in_ck (id, d) values (3, 6.00);
+select id, d, g, n from in_ck order by id;
+create table not_in_ck (id int primary key, d decimal(4,2),
+    constraint ck_not_in check (d not in (5, 500)));
+insert into not_in_ck values (1, 6.00);
+insert into not_in_ck values (2, 5.00);
+select id, d from not_in_ck order by id;
+create table between_ck (id int primary key, d decimal(4,0),
+    constraint ck_between check (d between 0 and 5),
+    constraint ck_wide check (d between -1 and 50000));
+insert into between_ck values (1, 5), (2, 0);
+insert into between_ck values (3, 6);
+select id, d from between_ck order by id;
+create table identity_cast (id int primary key, tm time(0),
+    g bigint generated always as (cast(cast(5 + tm as bigint) as bigint)) stored);
+insert into identity_cast (id, tm) values (1, '00:00:01'), (2, '838:59:59'), (3, '-838:59:59');
+select id, g from identity_cast order by id;
+
+set session sql_mode = @old_sql_mode;
+select @@sql_mode = @old_sql_mode;
+drop database decimal_int_width_34559;

@@ -17,6 +17,7 @@ package util
 import (
 	"errors"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -138,6 +139,91 @@ func TestBinaryToInt(t *testing.T) {
 
 	_, err = BinaryToInt("0x2")
 	require.Error(t, err)
+}
+
+// Issue #34559 (backport of #30367/#30639): integer-family VALUES literals
+// used to be scaled into the DECIMAL carrier without a width check, so
+// VALUES (1101) was stored into DECIMAL(1,0) while '1102' was rejected.
+func TestIntLiteralIntoColumnKeepsDecimalWidth(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	dec10 := types.New(types.T_decimal64, 1, 0)
+	dec182 := types.New(types.T_decimal64, 18, 2)
+	dec180 := types.New(types.T_decimal64, 18, 0)
+	dec382 := types.New(types.T_decimal128, 38, 2)
+	dec55 := types.New(types.T_decimal128, 5, 5)
+	intVal := func(v int64) *tree.NumVal {
+		abs := v
+		if v < 0 {
+			abs = -v
+		}
+		return tree.NewNumVal(v, strconv.FormatInt(abs, 10), v < 0, tree.P_int64)
+	}
+	uintVal := func(v uint64) *tree.NumVal {
+		return tree.NewNumVal(v, strconv.FormatUint(v, 10), false, tree.P_uint64)
+	}
+
+	t.Run("decimal64 integer family literals reject out-of-range values", func(t *testing.T) {
+		for _, nv := range []*tree.NumVal{
+			intVal(1101), intVal(-1102), intVal(10), intVal(-10),
+			uintVal(1101), uintVal(math.MaxUint64),
+			tree.NewNumVal("0x44D", "0x44D", false, tree.P_hexnum),
+			tree.NewNumVal("0b1010", "0b1010", false, tree.P_bit),
+		} {
+			_, _, err := SetInsertValueDecimal64(proc, nv, &dec10)
+			require.Error(t, err, nv.String())
+			require.Contains(t, err.Error(), "beyond the range, can't be converted to Decimal64(1,0).")
+		}
+		// Same contract as the string path that already rejected '1102'.
+		_, _, err := SetInsertValueDecimal64(proc, tree.NewNumVal("1102", "1102", false, tree.P_char), &dec10)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "beyond the range, can't be converted to Decimal64(1,0).")
+	})
+
+	t.Run("decimal64 boundaries are accepted", func(t *testing.T) {
+		for v, want := range map[int64]string{-9: "-9", 0: "0", 9: "9"} {
+			canInsert, got, err := SetInsertValueDecimal64(proc, intVal(v), &dec10)
+			require.NoError(t, err)
+			require.True(t, canInsert)
+			require.Equal(t, want, got.Format(0))
+		}
+		canInsert, got, err := SetInsertValueDecimal64(proc, intVal(9999999999999999), &dec182)
+		require.NoError(t, err)
+		require.True(t, canInsert)
+		require.Equal(t, "9999999999999999.00", got.Format(2))
+		_, _, err = SetInsertValueDecimal64(proc, intVal(10000000000000000), &dec182)
+		require.Error(t, err)
+
+		canInsert, got, err = SetInsertValueDecimal64(proc, intVal(999999999999999999), &dec180)
+		require.NoError(t, err)
+		require.True(t, canInsert)
+		require.Equal(t, "999999999999999999", got.Format(0))
+		_, _, err = SetInsertValueDecimal64(proc, intVal(math.MaxInt64), &dec180)
+		require.Error(t, err)
+		// MaxUint64 must not wrap negative inside DECIMAL64.
+		_, _, err = SetInsertValueDecimal64(proc, uintVal(math.MaxUint64), &dec180)
+		require.Error(t, err)
+	})
+
+	t.Run("decimal128 integer literals keep width and sign", func(t *testing.T) {
+		canInsert, got, err := SetInsertValueDecimal128(proc, uintVal(math.MaxUint64), &dec382)
+		require.NoError(t, err)
+		require.True(t, canInsert)
+		require.Equal(t, "18446744073709551615.00", got.Format(2))
+		canInsert, got, err = SetInsertValueDecimal128(proc, intVal(-5), &dec382)
+		require.NoError(t, err)
+		require.True(t, canInsert)
+		require.Equal(t, "-5.00", got.Format(2))
+
+		_, _, err = SetInsertValueDecimal128(proc, intVal(1), &dec55)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "beyond the range, can't be converted to Decimal128(5,5).")
+		_, _, err = SetInsertValueDecimal128(proc, uintVal(math.MaxUint64), &dec55)
+		require.Error(t, err)
+		canInsert, got, err = SetInsertValueDecimal128(proc, intVal(0), &dec55)
+		require.NoError(t, err)
+		require.True(t, canInsert)
+		require.Equal(t, "0.00000", got.Format(5))
+	})
 }
 
 func TestSetInsertValueBitIgnoreAdjustment(t *testing.T) {

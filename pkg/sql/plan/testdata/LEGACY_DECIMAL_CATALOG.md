@@ -1,0 +1,203 @@
+# Persisted decimal coercions: 4.2-dev base catalog
+
+`legacy_decimal_catalog_bf93e48cd3.json` maps fixture keys to protobuf
+`TableDef` bytes (base64 in JSON). The real CREATE TABLE planner bound and
+encoded them at `bf93e48cd372a513476c60eaf9cf8f3f6b897516`, the 4.2-dev base
+before integer -> DECIMAL casts enforced their declared width (#34559). They are
+not head plans with injected casts.
+
+The integer/TIME fixtures use `create table legacy_cmp(i bigint, tm time(0), ...)`
+(`i bigint unsigned` for `unsigned_compare`, `i bit(64)` for `bit_compare`)
+followed by:
+
+| Key | Definition |
+| --- | --- |
+| `signed_compare`, `unsigned_compare`, `bit_compare` | `constraint ck check(i > tm)` |
+| `arithmetic` | `constraint ck check(abs(i + tm) > 0)` |
+| `ranged_compare` | `constraint ck check(i not between tm and tm)` |
+| `explicit_decimal` | `constraint ck check(cast(i as decimal(18,0)) > tm)` |
+| `nested_explicit` | `constraint ck check(cast(abs(i + tm) as decimal(18,0)) > 0)` |
+| `explicit_equal` | `constraint ck check(cast(i as decimal(18,0)) = i)` |
+| `stored_compare`, `virtual_compare` | `g bool generated always as (i > tm) stored` / `virtual` |
+| `stored_sum`, `virtual_sum` | `g decimal(38,0) generated always as (i + tm) stored` / `virtual` |
+| `stored_mul` | `g decimal(38,0) generated always as (i * tm) stored` |
+| `stored_div` | `g bigint generated always as (i div tm) stored` |
+| `stored_between` | `g bool generated always as (i between cast('00:00:00' as time(0)) and cast('00:00:01' as time(0))) stored` |
+| `stored_in_range` | `g bool generated always as (in_range(i, cast('00:00:00' as time(0)), cast('00:00:01' as time(0)), 0)) stored` |
+| `declared_assignment` | `g decimal(18,0) generated always as (i) stored` |
+| `narrow_sum` | `g decimal(1,0) generated always as (i + tm) stored` |
+| `explicit_generated` | `g bool generated always as (cast(i as decimal(18,0)) > tm) stored` |
+| `default_sum` | `d decimal(38,0) default (1000000000000000000 + cast('00:00:01' as time(0)))` |
+
+The BIT/DECIMAL fixtures use `create table <key>(id int primary key, b bit(8), d decimal(4,2), ...)`:
+
+| Key | Definition |
+| --- | --- |
+| `old_greatest` | `g decimal(22,2) generated always as (greatest(b, d)) stored` |
+| `least_virtual` | `g decimal(22,2) generated always as (least(b, d)) virtual` |
+| `old_least` | `constraint ck check(least(b, d) > 0)` |
+| `greatest_declared` | `g decimal(4,2) generated always as (greatest(b, d)) stored` |
+| `explicit_greatest` | `g decimal(22,2) generated always as (greatest(cast(b as decimal(4,2)), d)) stored` |
+
+`explicit_greatest` is `g decimal(22,2) generated always as (greatest(cast(b as decimal(4,2)), d)) stored`.
+`greatest_null` and `greatest_cast_null` use `g decimal(38,2)` with
+`greatest(b, d, null)` and `greatest(b, d, cast(null as decimal(4,2)))`;
+`greatest_null_check` and `greatest_cast_null_check` use the same calls in
+`constraint ck check(... is null)`.
+
+The nested fixtures use `create table <key>(id int primary key, b bit(64),
+a decimal(16,0), d decimal(18,2), ...)`:
+
+| Key | Definition |
+| --- | --- |
+| `nested_coalesce` | `g decimal(38,2) generated always as (coalesce(greatest(b, a), d)) stored` |
+| `nested_if` | `g decimal(38,2) generated always as (if(b > 0, greatest(b, a), d)) stored` |
+| `nested_case` | `g decimal(38,2) generated always as (case when b > 0 then greatest(b, a) else d end) stored` |
+| `nested_plus` | `g decimal(38,2) generated always as (greatest(b, a) + d) stored` |
+| `nested_explicit_cast` | `g decimal(38,2) generated always as (coalesce(cast(greatest(b, a) as decimal(20,0)), d)) stored` |
+| `nested_check` | `constraint ck check(coalesce(greatest(b, a), d) > 0)` |
+
+Further fixtures:
+
+| Key | Definition |
+| --- | --- |
+| `greatest_sum_wide`, `coalesce_sum_wide` | `legacy_cmp(i bigint, tm time(0), wide decimal(30,2), g decimal(38,2) generated always as (greatest(i + tm, wide)) stored)` / `coalesce(...)` |
+| `in_list` | `legacy_cmp(i bigint, tm time(0), constraint ck check((i + tm) in (1, 2, 3)))` |
+| `date_add_interval` | `legacy_cmp(i bigint, tm time(0), dt datetime, g datetime generated always as (date_add(dt, interval (i + tm) second)) stored)` |
+| `literal_compare`, `literal_fits` | `(id int primary key, d decimal(4,2), constraint ck check(d < 500))` / `check(d > 5)` |
+| `wide_bit`, `wide_bit_reversed` | `(id int primary key, b bit(64), d decimal(65,60), g decimal(65,60) generated always as (least(b, d)) stored)` / `least(d, b)` |
+| `literal_sum`, `literal_sum_reversed` | `(id int primary key, tm time(0), g decimal(38,2) generated always as (5 + tm) stored)` / `(tm + 5)` |
+| `literal_time_compare` | `(id int primary key, tm time(0), g bool generated always as (tm > 5) stored)` |
+| `literal_decimal_sum` | `(id int primary key, d decimal(4,2), g decimal(38,2) generated always as (d + 5) stored)` |
+
+The explicit CAST fixtures use `create table <key>(id int primary key, b bit(64),
+a decimal(16,0), ...)`:
+
+| Key | Definition |
+| --- | --- |
+| `explicit_null_int`, `explicit_null_bigint`, `explicit_null_year` | `g decimal(38,2) generated always as (greatest(b, a, cast(null as int))) stored` / `bigint` / `year` |
+| `explicit_null_decimal` | `g decimal(38,2) generated always as (greatest(b, a, cast(null as decimal(4,2)))) stored` |
+| `explicit_identity_year` | `y year, g decimal(38,2) generated always as (greatest(b, a, cast(y as year))) stored` |
+| `explicit_null_time` | `(id int primary key, i bigint, g decimal(38,2) generated always as (i + cast(null as time)) stored)` |
+
+The DEFAULT fixtures use `create table <key>(id int primary key, d ...)`:
+
+| Key | Definition |
+| --- | --- |
+| `default_narrow` | `d decimal(1,0) default 10` |
+| `default_narrow128` | `d decimal(20,2) default 1000000000000000000` |
+| `default_narrow256` | `d decimal(65,60) default 100000` |
+| `default_frac38` | `p decimal(38,38) default .999…9` (38 nines), `n decimal(38,38) default -.999…9` |
+| `default_frac18` | `p decimal(18,18) default .999…9` (18 nines), `n decimal(18,18) default -.999…9` |
+| `default_int_max` | `p18`/`n18 decimal(18,0) default ±(10^18-1)`, `p38`/`n38 decimal(38,0) default ±(10^38-1)` |
+
+The IN, BETWEEN and identity CAST fixtures use `create table <key>(id int primary key, ...)`:
+
+| Key | Definition |
+| --- | --- |
+| `in_literal`, `in_literal_generated` | `d decimal(4,2), constraint ck check(d in (5, 500))` / `g bool generated always as (d in (5, 500)) stored` |
+| `not_in_literal`, `not_in_literal_generated` | the same with `d not in (5, 500)` |
+| `in_literal_mixed` | `d decimal(4,2), constraint ck check(d in (5, 500, 7))` |
+| `in_literal_expr` | `d decimal(4,2), constraint ck check(abs(d) in (5, 500))` |
+| `between_scale0`, `between_out_of_range` | `d decimal(4,0), constraint ck check(d between 0 and 5)` / `between 0 and 50000` |
+| `between_time` | `tm time(0), constraint ck check(tm between 0 and 5)` |
+| `nested_identity_cast` | `tm time(0), g bigint generated always as (cast(cast(5 + tm as bigint) as bigint)) stored` |
+| `assign_identity` | `b bit(64), a decimal(16,0), g decimal(20,0) generated always as (greatest(b, a)) stored` |
+
+To regenerate, check out the exact base in a disposable worktree. In a
+temporary package-plan test, build each statement with
+`runOneStmt(NewMockOptimizer(false), t, sql)`, marshal
+`p.GetDdl().GetCreateTable().GetTableDef()` with its protobuf `Marshal`
+method, and write the `map[string][]byte` with
+`json.MarshalIndent(fixtures, "", "  ")` plus a final newline. Do not
+regenerate with a head binder. Regenerating at the base reproduces the earlier
+keys byte for byte; the 11 keys added last left the other 59 unchanged.
+
+On the base, with `tm = 00:00:00`, every integer/TIME expression evaluated
+`i = 10^18` without an error, and `narrow_sum` returned `10^18` for its
+DECIMAL(1,0) column. With the width check and no migration, the stored
+operator trees reject `10^18`.
+
+The base bound GREATEST and LEAST of BIT(8) and DECIMAL(4,2) with
+`CAST(b AS DECIMAL64(4,2))` for the BIT operand. With `d = 12.34` the base
+returned `100.00` and `255.00` for `b = 100` and `255`, and the CHECK held. The
+head rejects `b >= 100` on those stored trees. `greatest_declared` has no
+assignment cast because GREATEST already returned DECIMAL64(4,2), so the base
+wrote `100.00` into the DECIMAL(4,2) column. `explicit_greatest` keeps the
+explicit CAST overload, which clamps 100 to `99.99` on both revisions.
+
+The base folded `default_narrow` to the DECIMAL64(1,0) literal `10` and
+`default_narrow128` to the DECIMAL128(20,2) literal `1000000000000000000.00`.
+Plans do not carry DECIMAL256 literals, so `default_narrow256` kept
+`CAST(100000 AS DECIMAL256(65,60))`, which the head cast rejects when it runs.
+
+The base bound `greatest(b, a)` for BIT(64) and DECIMAL(16,0) as
+DECIMAL64(16,0) and stored the enclosing COALESCE, IF and CASE conversion
+`CAST(... AS DECIMAL128(18,2))`. With `a = 1, d = 12.34` the base returned
+`9999999999999999.00` and `10000000000000000.00` for `b = 10^16-1` and
+`10^16`. The stored trees reject `10^16` under the head width check.
+
+`greatest(b, d, null)` stored the bare NULL as an implicit (overload 0) CAST
+of an untyped NULL literal to DECIMAL64(4,2). The explicit
+`cast(null as decimal(4,2))` stored overload 1.
+
+`greatest(i + tm, wide)` and `coalesce(i + tm, wide)` stored
+`CAST(i + tm AS DECIMAL128(30,2))` around the DECIMAL64(18,0) sum. The base
+returned `1000000000000000001.00` for `i = 10^18, tm = 00:00:01`.
+
+`check(d < 500)` stored `CAST(500 AS DECIMAL64(4,2))`, which the head rejects
+for every row.
+
+`5 + tm`, `tm + 5` and `tm > 5` stored `CAST(5 AS DECIMAL64(18,0))` and
+`CAST(tm AS DECIMAL64(18,0))`; a head binder sizes the BIGINT literal by its
+type and binds DECIMAL128(19,0). `d + 5` stored `CAST(5 AS DECIMAL128(38,0))`.
+`check(d > 5)` stored `CAST(5 AS DECIMAL64(4,2))` through the
+column-vs-constant comparison rewrite, which the head applies only when the
+constant fits the column. With `tm = 00:00:01` the base returned `6.00`, and
+`8385964.00` for `838:59:59`.
+
+The parser binds `cast(... as int)`, `bigint`, `year` and `time` to the
+implicit overload 0. The base stored `cast(null as int)` and `bigint` below
+the GREATEST conversion, e.g. `CAST(CAST(NULL AS INT) AS DECIMAL64(16,0))`,
+and `cast(null as time)` below `CAST(... AS DECIMAL64(18,0))`. For a YEAR
+operand GREATEST chose overload 3 and kept `CAST(NULL AS YEAR)` and
+`CAST(y AS YEAR)` as the operand. `cast(null as decimal(4,2))` stored
+overload 1. The NULL fixtures returned NULL on the base for `b = 100` and
+`b = 10^16`, and `explicit_null_time` for `i = 1` and `i = 10^18`.
+
+`wide_bit` stored `CAST(b AS DECIMAL256(65,60))`. The base returned the full
+60-digit fraction for `b = 100` and for `b = 10^16` (no width check).
+
+The base folded the DECIMAL(38,38), DECIMAL(18,18), DECIMAL(18,0) and
+DECIMAL(38,0) boundary defaults into DECIMAL128 literals with the exact
+coefficients.
+
+The base admitted every integer literal in the INT32 range to a typed IN or
+NOT IN list. `d in (5, 500)`, `d not in (5, 500)`, `d in (5, 500, 7)` and
+`abs(d) in (5, 500)` stored every item as `CAST(lit AS DECIMAL64(4,2))`, 500
+included, which the head cast rejects for every row. The base returned
+`true` for `d in (5, 500)` with `d = 5.00` and `false` for `6.00` and
+`99.99`, `false` for `d not in (5, 500)` with `5.00` and `true` with `6.00`,
+`true` for `7.00` in the mixed list, and `true` for `abs(d) in (5, 500)` with
+`d = -5.00`. A head binder keeps the items that fit in the column type and
+compares 500 with `=` or `!=` in DECIMAL128.
+
+`between_scale0` stored both bounds as `CAST(lit AS DECIMAL64(4,0))`, the same
+tree a head binder writes. `between_out_of_range` stored `CAST(50000 AS
+DECIMAL64(4,0))`, which the head cast rejects; the base returned `true` for
+`0` and `9999` and `false` for `-1`. `between_time` stored TIME and both
+bounds as DECIMAL64(18,0) through the operator's coercion, and returned `true`
+for `00:00:00` and `00:00:05` and `false` for `00:00:06`.
+
+`nested_identity_cast` stored both overload-0 BIGINT CASTs around the
+DECIMAL64(18,0) sum and returned `6`, `8385964` and `-8385954` for
+`00:00:01`, `838:59:59` and `-838:59:59`. `assign_identity` stored
+`CAST(GREATEST(...) AS DECIMAL128(20,0))` around the DECIMAL64(16,0) GREATEST.
+With `a = 1` the base returned `b` itself for `b = 100`, `10^16-1` and
+`10^16`.
+
+The tests in `catalog_decimal_compat_test.go` and
+`catalog_decimal_compat_nested_test.go` execute these bytes before and
+after `MigrateLegacyCatalogTableDef`, compare them with fresh head bindings,
+and check that declared assignments, explicit CASTs and the catalog TableDef
+are unchanged.
