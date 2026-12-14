@@ -1601,6 +1601,8 @@ snapshot_object_opt:
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
             ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            DatabaseName: tree.Identifier($2.Compare()),
+            TableName: tree.Identifier($3.Compare()),
         }
     }
 |   TABLE ident ident FROM ident PUBLICATION ident
@@ -1611,6 +1613,8 @@ snapshot_object_opt:
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
             ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            DatabaseName: tree.Identifier($2.Compare()),
+            TableName: tree.Identifier($3.Compare()),
             AccountName: tree.Identifier($5.Compare()),
             PubName: tree.Identifier($7.Compare()),
         }
