@@ -726,7 +726,17 @@ func TestCannotCommitTxnCanBeRemovedWithRestart(t *testing.T) {
 	)
 }
 
+func setRemoteAdmissionWindow(t *testing.T, window time.Duration) {
+	t.Helper()
+	previous := remoteLockAdmissionWindow
+	remoteLockAdmissionWindow = window
+	t.Cleanup(func() { remoteLockAdmissionWindow = previous })
+}
+
 func TestCannotHungWithUnstableNetwork(t *testing.T) {
+	// Losing a Lock response makes Unlock wait out the admission window.
+	// Two such losses can consume the entire watchdog at the production default.
+	setRemoteAdmissionWindow(t, 200*time.Millisecond)
 	runLockServiceTestsWithLevel(
 		t,
 		zapcore.DebugLevel,
@@ -827,6 +837,14 @@ func TestCannotHungWithUnstableNetwork(t *testing.T) {
 				require.Positivef(t, result.lockSuccesses, "worker %d never acquired a lock successfully; completed=%d/%d, lockErrors=%d",
 					result.idx, result.completed, iterations, result.lockErrors)
 			}
+
+			// Completion must leave the row immediately lockable by a fresh transaction.
+			probe := newTestTxnID(2)
+			probeOpts := newTestRowExclusiveOptions()
+			probeOpts.Policy = pb.WaitPolicy_FastFail
+			_, err = s1.Lock(t.Context(), tableID, rows, probe, probeOpts)
+			require.NoError(t, err)
+			require.NoError(t, s1.Unlock(t.Context(), probe, timestamp.Timestamp{}))
 		},
 		func(c *Config) {
 			// close the connection after every 5 messages received
@@ -836,9 +854,7 @@ func TestCannotHungWithUnstableNetwork(t *testing.T) {
 }
 
 func TestLateRemoteLockCannotGrantAfterSourceUnlock(t *testing.T) {
-	previous := remoteLockAdmissionWindow
-	remoteLockAdmissionWindow = 500 * time.Millisecond
-	defer func() { remoteLockAdmissionWindow = previous }()
+	setRemoteAdmissionWindow(t, 500*time.Millisecond)
 	runLockServiceTests(t, []string{"origin", "owner"}, func(_ *lockTableAllocator, nodes []*service) {
 		source, owner := nodes[0], nodes[1]
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
