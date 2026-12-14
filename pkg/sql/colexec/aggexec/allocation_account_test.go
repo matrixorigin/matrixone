@@ -267,7 +267,7 @@ func TestAccountedDistinctGroupConcatDeduplicatesAndMerges(t *testing.T) {
 			emptyNull: true,
 		}, "|")
 		require.NoError(t,
-			exec.(AllocationAccountOwner).SetAllocationAccount(allocation))
+			exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(1))
 		return exec
 	}
@@ -318,20 +318,20 @@ func TestAccountedGroupConcatUnmarshalPreservesOrderAcrossArenaGrowth(t *testing
 
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
-	makeExec := func() *groupConcatExec {
+	makeExec := func() *groupAggExec {
 		exec := newGroupConcatExec(mp, multiAggInfo{
 			aggID:     AggIdOfGroupConcat,
 			argTypes:  []types.Type{types.T_varchar.ToType()},
 			retType:   types.T_text.ToType(),
 			emptyNull: true,
-		}, "|").(*groupConcatExec)
+		}, "|")
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		return exec
 	}
 
 	source, target := makeExec(), makeExec()
 	defer func() {
-		for _, exec := range []*groupConcatExec{source, target} {
+		for _, exec := range []*groupAggExec{source, target} {
 			exec.Free()
 			require.NoError(t, exec.ClearAllocationAccount(allocation))
 		}
@@ -399,7 +399,7 @@ func TestAccountedOrderedGroupConcatSortsDeduplicatesAndMerges(t *testing.T) {
 		t.Run(fmt.Sprintf("distinct=%t", distinct), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			registry, account, allocation := newTestAggregateAllocation(t)
-			makeExec := func() *groupConcatExec {
+			makeExec := func() *groupAggExec {
 				info := multiAggInfo{
 					aggID:     AggIdOfGroupConcat,
 					distinct:  distinct,
@@ -407,7 +407,7 @@ func TestAccountedOrderedGroupConcatSortsDeduplicatesAndMerges(t *testing.T) {
 					retType:   types.T_text.ToType(),
 					emptyNull: true,
 				}
-				exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+				exec := newGroupConcatExec(mp, info, ",")
 				require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 				require.NoError(t, exec.SetAllocationAccount(allocation))
 				require.NoError(t, exec.GroupGrow(1))
@@ -446,7 +446,7 @@ func TestAccountedOrderedGroupConcatSortsDeduplicatesAndMerges(t *testing.T) {
 			leftOrder.Free(mp)
 			rightValues.Free(mp)
 			rightOrder.Free(mp)
-			for _, exec := range []*groupConcatExec{left, right} {
+			for _, exec := range []*groupAggExec{left, right} {
 				exec.Free()
 				require.NoError(t, exec.ClearAllocationAccount(allocation))
 			}
@@ -466,7 +466,7 @@ func TestAccountedOrderedGroupConcatPreflightsNullOrderStorage(t *testing.T) {
 		},
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
-	}, ",").(*groupConcatExec)
+	}, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 	require.NoError(t, exec.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(1))
@@ -526,7 +526,7 @@ func TestAccountedOrderedGroupConcatFinalizationExactCap(t *testing.T) {
 			},
 			retType:   types.T_text.ToType(),
 			emptyNull: true,
-		}, ",").(*groupConcatExec)
+		}, ",")
 		require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 
