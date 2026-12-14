@@ -12741,14 +12741,43 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 			argNames[i] = decl.Name.ColNameOrigin()
 		}
 	}
-	retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
+	returns, err := multiReturnValues(cf)
 	if err != nil {
 		return "", err
 	}
-	if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
-		return "", err
+	if returns == nil {
+		retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType())
+		if err != nil {
+			return "", err
+		}
+		if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
+			return "", err
+		}
+	} else {
+		for _, v := range returns {
+			if err := function.CheckScriptSignature(language, argTypes, v.Type()); err != nil {
+				return "", err
+			}
+		}
 	}
-	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes)
+	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes, returns)
+}
+
+// multiReturnValues is the values of a RETURNS (t1, ..., tN) declaration, nil
+// for a function that returns one value.
+func multiReturnValues(cf *tree.CreateFunction) ([]function.ReturnValue, error) {
+	if !cf.ReturnType.Multi() {
+		return nil, nil
+	}
+	values := make([]function.ReturnValue, len(cf.ReturnType.Values))
+	for i, v := range cf.ReturnType.Values {
+		typ, err := plan2.GetFunctionTypeFromAst(v.Type)
+		if err != nil {
+			return nil, err
+		}
+		values[i] = function.NewReturnValue(string(v.Name), typ)
+	}
+	return values, nil
 }
 
 func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.CreateFunction) (err error) {
@@ -12790,12 +12819,19 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	// unavailable worker block unrelated DDL. The later transaction still
 	// locks and rechecks the exact identity before publication.
 	fmtctx = tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-	retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.Type)
-	if err != nil {
-		return err
+	if cf.ReturnType.Multi() {
+		if !isScript {
+			return moerr.NewNotSupportedNoCtxf("%s function returning several values", cf.Language)
+		}
+		retTypeStr = function.MultiReturnTypeName(len(cf.ReturnType.Values))
+	} else {
+		retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.SingleType())
+		if err != nil {
+			return err
+		}
 	}
 	if isPython {
-		returnType, typeErr := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
+		returnType, typeErr := plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType())
 		if typeErr != nil {
 			return typeErr
 		}

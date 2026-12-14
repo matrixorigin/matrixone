@@ -1,0 +1,173 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package function
+
+import (
+	"fmt"
+	"reflect"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/udf"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMultiReturnTypeName(t *testing.T) {
+	n, ok := MultiReturnCount(MultiReturnTypeName(3))
+	require.True(t, ok)
+	require.Equal(t, 3, n)
+	for _, s := range []string{"int", "TUPLE(1)", "TUPLE(x)", "TUPLE(2", "tuple", ""} {
+		_, ok := MultiReturnCount(s)
+		require.False(t, ok, s)
+	}
+}
+
+func TestSelectReturnValue(t *testing.T) {
+	i64 := types.T_int64.ToType()
+	named := []ReturnValue{NewReturnValue("sum", i64), NewReturnValue("cnt", i64)}
+	unnamed := []ReturnValue{NewReturnValue("", i64), NewReturnValue("", i64)}
+	k, err := SelectReturnValue("f", named, 2, "")
+	require.NoError(t, err)
+	require.Equal(t, 1, k)
+	k, err = SelectReturnValue("f", named, 0, "SUM")
+	require.NoError(t, err)
+	require.Equal(t, 0, k)
+	for _, index := range []int64{0, 3, -1} {
+		_, err = SelectReturnValue("f", named, index, "")
+		require.ErrorContains(t, err, "f returns 2 values")
+	}
+	_, err = SelectReturnValue("f", named, 0, "avg")
+	require.ErrorContains(t, err, "its values are sum, cnt")
+	_, err = SelectReturnValue("f", unnamed, 0, "sum")
+	require.ErrorContains(t, err, "does not name its values")
+}
+
+func TestScriptBodyReturnValues(t *testing.T) {
+	i64, vc := types.T_int64.ToType(), types.T_varchar.ToType()
+	ok := NewStarlarkRoutineBody("", "def main(a): return (a, a)")
+	ok.Returns = []ReturnValue{NewReturnValue("a", i64), NewReturnValue("b", vc)}
+	raw, err := EncodeStarlarkRoutineBody(ok)
+	require.NoError(t, err)
+	u := &Udf{Language: udf.LanguageStarlark, RetType: MultiReturnTypeName(2), Body: raw}
+	values, err := u.ReturnValues()
+	require.NoError(t, err)
+	require.Equal(t, ok.Returns, values)
+	require.True(t, u.GetRetType().Oid == types.T_tuple)
+	// the catalog count must agree with the body
+	u.RetType = MultiReturnTypeName(3)
+	_, err = u.ReturnValues()
+	require.Error(t, err)
+	// a single-value body does not change: its catalog form has no returns
+	single, err := EncodeStarlarkRoutineBody(NewStarlarkRoutineBody("", "def main(a): return a"))
+	require.NoError(t, err)
+	require.NotContains(t, single, "returns")
+
+	for _, returns := range [][]ReturnValue{
+		{NewReturnValue("", i64)},
+		{NewReturnValue("a", i64), NewReturnValue("", i64)},
+		{NewReturnValue("a", i64), NewReturnValue("A", i64)},
+		{NewReturnValue("", i64), NewReturnValue("", types.T_date.ToType())},
+	} {
+		bad := NewStarlarkRoutineBody("", "def main(a): return a")
+		bad.Returns = returns
+		_, err := EncodeStarlarkRoutineBody(bad)
+		require.Error(t, err, "%v", returns)
+	}
+	jq := NewJqRoutineBody(".", []string{"a"})
+	jq.Returns = []ReturnValue{NewReturnValue("", types.T_json.ToType()), NewReturnValue("", i64)}
+	_, err = EncodeJqRoutineBody(jq)
+	require.NoError(t, err)
+}
+
+// runMultiValueCase checks every value of a multi-value script call through
+// the f(x).k execution logic.
+func runMultiValueCase(t *testing.T, info string, ov overload, body string, args []FunctionTestInput, want []FunctionTestResult) {
+	t.Helper()
+	n := 1
+	if len(args) > 0 {
+		n = reflect.ValueOf(args[0].values).Len()
+	}
+	bodies := make([]string, n)
+	for i := range bodies {
+		bodies[i] = body
+	}
+	returnTypes := make([]types.Type, len(want))
+	for i, w := range want {
+		returnTypes[i] = w.typ
+	}
+	for k := range want {
+		proc := testutil.NewProcess(t)
+		inputs := append([]FunctionTestInput{
+			NewFunctionTestConstInput(types.T_varchar.ToType(), bodies, nil),
+			// The operator takes the result types from the results.
+			NewFunctionTestConstInput(types.T_int64.ToType(), make([]int64, n), allNull(n)),
+		}, args...)
+		eval, _, free, _, err := ov.GetValueExecuteMethod(returnTypes, k+1)
+		require.NoError(t, err)
+		tc := NewFunctionTestCase(proc, inputs, want[k], eval)
+		ok, msg := tc.RunAndFree()
+		require.NoError(t, free())
+		require.True(t, ok, fmt.Sprintf("case %s value %d: %s", info, k+1, msg))
+	}
+}
+
+func TestMultiValueScriptEval(t *testing.T) {
+	i64, f64, vc := types.T_int64.ToType(), types.T_float64.ToType(), types.T_varchar.ToType()
+	starlark := overload{newMultiOp: func() executeMultiLogicOfOverload { return newOpStarlarkUdf().evalMulti }}
+	jq := overload{newMultiOp: func() executeMultiLogicOfOverload { return newOpJqUdf().evalMulti }}
+	args := []FunctionTestInput{NewFunctionTestInput(i64, []int64{1, 2, 0}, []bool{false, false, true})}
+
+	runMultiValueCase(t, "starlark tuple with NULL positions", starlark, mustStarlarkBody(t, "", `
+def main(a):
+    if a == None:
+        return (None, 0.5, None)
+    return [a * 10, a / 2, str(a)]`), args, []FunctionTestResult{
+		NewFunctionTestResult(i64, false, []int64{10, 20, 0}, []bool{false, false, true}),
+		NewFunctionTestResult(f64, false, []float64{0.5, 1, 0.5}, nil),
+		NewFunctionTestResult(vc, false, []string{"1", "2", ""}, []bool{false, false, true}),
+	})
+	runMultiValueCase(t, "jq array", jq, mustJqBody(t, `[($a // -1), (($a // 0) | tostring)]`, "a"), args, []FunctionTestResult{
+		NewFunctionTestResult(i64, false, []int64{1, 2, -1}, nil),
+		NewFunctionTestResult(vc, false, []string{"1", "2", "0"}, nil),
+	})
+
+	for _, c := range []struct {
+		info string
+		ov   overload
+		body string
+		want []FunctionTestResult
+	}{
+		{"starlark scalar", starlark, mustStarlarkBody(t, "", `def main(a): return a`), nil},
+		{"starlark string", starlark, mustStarlarkBody(t, "", `def main(a): return "ab"`), nil},
+		{"starlark short tuple", starlark, mustStarlarkBody(t, "", `def main(a): return (a,)`), nil},
+		{"starlark wrong type", starlark, mustStarlarkBody(t, "", `def main(a): return (a, a)`), []FunctionTestResult{
+			NewFunctionTestResult(i64, true, nil, nil), NewFunctionTestResult(vc, true, nil, nil)}},
+		{"jq scalar", jq, mustJqBody(t, `$a`, "a"), nil},
+		{"jq long array", jq, mustJqBody(t, `[$a, $a, $a]`, "a"), nil},
+	} {
+		want := c.want
+		if want == nil {
+			want = []FunctionTestResult{NewFunctionTestResult(i64, true, nil, nil), NewFunctionTestResult(i64, true, nil, nil)}
+		}
+		runMultiValueCase(t, c.info, c.ov, c.body, args[:1], want)
+	}
+
+	none := overload{}
+	_, _, _, _, err := none.GetValueExecuteMethod([]types.Type{i64, i64}, 1)
+	require.Error(t, err)
+	_, _, _, _, err = starlark.GetValueExecuteMethod([]types.Type{i64, i64}, 3)
+	require.Error(t, err)
+}

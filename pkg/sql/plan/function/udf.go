@@ -606,6 +606,9 @@ func (u *Udf) GetArgsType() []types.Type {
 	return u.ArgsType
 }
 func (u *Udf) GetRetType() types.Type {
+	if u.IsMultiValue() {
+		return types.New(types.T_tuple, 0, 0)
+	}
 	if u.Language == udf.LanguagePython {
 		if u.PythonReturnType == nil {
 			return types.Types[u.RetType].ToType()

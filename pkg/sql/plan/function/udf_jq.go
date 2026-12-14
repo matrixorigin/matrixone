@@ -56,6 +56,9 @@ type JqRoutineBody struct {
 	DefinitionSchemaVersion int      `json:"definition_schema_version"`
 	Source                  string   `json:"source"`
 	ArgNames                []string `json:"arg_names"`
+	// Returns lists the values of a function declared RETURNS (t1, ..., tN),
+	// in order; it is empty for a function that returns one value.
+	Returns []ReturnValue `json:"returns,omitempty"`
 }
 
 func NewJqRoutineBody(source string, argNames []string) JqRoutineBody {
@@ -82,7 +85,7 @@ func (body JqRoutineBody) Validate() error {
 	if body.ArgNames == nil {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: jq routine body has no argument names")
 	}
-	return nil
+	return validateReturnValues(body.Returns, JqTypeSupported, "jq")
 }
 
 // EncodeJqRoutineBody returns the catalog form of body.
@@ -487,24 +490,71 @@ func newOpJqUdf() *opJqUdf {
 
 func (op *opJqUdf) eval(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int) error {
-	ctx := proc.Ctx
-	if len(params) < 2 || !params[0].IsConst() || params[0].IsConstNull() {
-		return moerr.NewInternalError(ctx, "jq function call has no constant body")
+	if err := op.prepare(proc.Ctx, params); err != nil {
+		return err
 	}
-	args := params[2:]
-	if op.routine == nil {
-		raw, _ := vector.GenerateFunctionStrParameter(params[0]).GetStrValue(0)
-		body, err := DecodeJqRoutineBody(string(raw))
+	write, err := newJqResultWriter(proc.Ctx, result)
+	if err != nil {
+		return err
+	}
+	return op.run(proc.Ctx, params[2:], length, write)
+}
+
+// evalMulti runs a function declared RETURNS (t1, ..., tN): the program
+// returns an array of N values per row, value i going to results[i].
+func (op *opJqUdf) evalMulti(params []*vector.Vector, results []vector.FunctionResultWrapper,
+	proc *process.Process, length int) error {
+	ctx := proc.Ctx
+	if err := op.prepare(ctx, params); err != nil {
+		return err
+	}
+	writes := make([]jqResultWriter, len(results))
+	for i, result := range results {
+		write, err := newJqResultWriter(ctx, result)
 		if err != nil {
 			return err
 		}
-		if len(body.ArgNames) != len(args) {
-			return moerr.NewInternalErrorf(ctx, "jq function has %d arguments, called with %d", len(body.ArgNames), len(args))
-		}
-		if op.routine, err = compileJqRoutine(ctx, body); err != nil {
-			return err
-		}
+		writes[i] = write
 	}
+	return op.run(ctx, params[2:], length, func(value any) error {
+		values, ok := value.([]any)
+		if !ok {
+			return moerr.NewInvalidInputf(ctx, "jq function returned %s, expected an array of %d values", jqTypeName(value), len(writes))
+		}
+		if len(values) != len(writes) {
+			return moerr.NewInvalidInputf(ctx, "jq function returned %d values, expected %d", len(values), len(writes))
+		}
+		for i, write := range writes {
+			if err := write(values[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// prepare compiles the program of the call's constant body, on the first batch.
+func (op *opJqUdf) prepare(ctx context.Context, params []*vector.Vector) error {
+	if len(params) < 2 || !params[0].IsConst() || params[0].IsConstNull() {
+		return moerr.NewInternalError(ctx, "jq function call has no constant body")
+	}
+	if op.routine != nil {
+		return nil
+	}
+	raw, _ := vector.GenerateFunctionStrParameter(params[0]).GetStrValue(0)
+	body, err := DecodeJqRoutineBody(string(raw))
+	if err != nil {
+		return err
+	}
+	if len(body.ArgNames) != len(params)-2 {
+		return moerr.NewInternalErrorf(ctx, "jq function has %d arguments, called with %d", len(body.ArgNames), len(params)-2)
+	}
+	op.routine, err = compileJqRoutine(ctx, body)
+	return err
+}
+
+// run evaluates the program once per row of args and hands each result to emit.
+func (op *opJqUdf) run(ctx context.Context, args []*vector.Vector, length int, emit jqResultWriter) error {
 	readers := make([]jqArgReader, len(args))
 	for i, arg := range args {
 		reader, err := newJqArgReader(ctx, arg)
@@ -513,14 +563,11 @@ func (op *opJqUdf) eval(params []*vector.Vector, result vector.FunctionResultWra
 		}
 		readers[i] = reader
 	}
-	write, err := newJqResultWriter(ctx, result)
-	if err != nil {
-		return err
-	}
 	for row := uint64(0); row < uint64(length); row++ {
 		// A fresh slice per row: it is the program's input, which the
 		// result may contain.
 		values := make([]any, len(readers))
+		var err error
 		for i, read := range readers {
 			if values[i], err = read(row); err != nil {
 				return err
@@ -530,7 +577,7 @@ func (op *opJqUdf) eval(params []*vector.Vector, result vector.FunctionResultWra
 		if err != nil {
 			return err
 		}
-		if err = write(value); err != nil {
+		if err = emit(value); err != nil {
 			return err
 		}
 	}

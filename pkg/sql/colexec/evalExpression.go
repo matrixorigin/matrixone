@@ -627,7 +627,19 @@ func newExpressionExecutorWithAllocation(
 				(function.IsTemporalTextDiagnosticCall(planExpr) && scope.temporalDiagnosticsPerRow(planExpr, deferDiagnostic))
 			executor.timeDependent = overload.IsRealTimeRelated()
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
-			executor.evalFn, executor.resetFn, executor.freeFn, _ = overload.GetExecuteMethod()
+			if t.F.ValueIndex > 0 {
+				returnTypes := make([]types.Type, len(t.F.ReturnTypes))
+				for i, rt := range t.F.ReturnTypes {
+					returnTypes[i] = types.MustTypeFromPlan(*rt)
+				}
+				executor.evalFn, executor.resetFn, executor.freeFn, _, err = overload.GetValueExecuteMethod(returnTypes, int(t.F.ValueIndex))
+				if err != nil {
+					executor.Free()
+					return nil, err
+				}
+			} else {
+				executor.evalFn, executor.resetFn, executor.freeFn, _ = overload.GetExecuteMethod()
+			}
 		}
 		if err = executor.init(proc, len(t.F.Args), typ, selection); err != nil {
 			executor.Free()

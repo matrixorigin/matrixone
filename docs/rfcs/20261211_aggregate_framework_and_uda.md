@@ -610,12 +610,14 @@ HANDLER 'f';
     means it was a type, and a type after it means it was a name. The parser tests
     must show no new grammar conflicts. If that fails, such names must be quoted
     with backticks.
-- **Catalog.** `return_descriptor` (varchar(MaxStringSize)) stores the ordered type
-  list for every language, not only Python. `retType` (varchar(20)) cannot hold a
-  list. For N > 1 it holds the marker `TUPLE(N)`, and readers take the types, and
-  the value names when present, from `return_descriptor`. Revision rows do the same with `rettype`. The fingerprint and
-  signature metadata include the full list. There is no schema change, only a new
-  value convention, and the upgrade validator accepts it.
+- **Catalog.** `retType` (varchar(20)) cannot hold a list. For N > 1 it holds
+  the marker `TUPLE(N)`, and the routine body holds the values: their exact
+  types (oid, width, scale) and names, in order (`returns` in the Starlark and
+  jq bodies). Revision rows do the same with `rettype` and the body. The body is
+  already in every revision row and in every definition fingerprint, so
+  revisions, plan-cache validation, clone and restore carry the values with no
+  change, and the body of a single-value function is unchanged. There is no
+  schema change, only a new value convention.
 - **Language contract.**
 
   | Language | Returns N values as |

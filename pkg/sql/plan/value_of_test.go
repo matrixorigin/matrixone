@@ -1,0 +1,161 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"hash/fnv"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/udf"
+	"github.com/stretchr/testify/require"
+)
+
+// multiValueMockCompilerContext resolves script functions that return two
+// values (mv: named, starlark; jv: unnamed, jq) and one (sv).
+type multiValueMockCompilerContext struct {
+	*MockCompilerContext
+	t *testing.T
+}
+
+func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*function.Udf, error) {
+	i64, vc := types.T_int64.ToType(), types.T_varchar.ToType()
+	identity := func(u *function.Udf, language string) *function.Udf {
+		version, _ := udf.InProcessDefinitionSchemaVersion(language)
+		u.Language = language
+		u.FunctionID, u.DatabaseID, u.Revision, u.NamespaceVersion = 1, 1, 1, 1
+		u.SemanticDefinitionSchemaVersion = version
+		u.DefinitionFingerprint = strings.Repeat("ab", 32)
+		u.ArgsType = []types.Type{i64}
+		return u
+	}
+	switch name {
+	case "mv":
+		body := function.NewStarlarkRoutineBody("", "def main(a): return (a, str(a))")
+		body.Returns = []function.ReturnValue{function.NewReturnValue("total", i64), function.NewReturnValue("label", vc)}
+		raw, err := function.EncodeStarlarkRoutineBody(body)
+		require.NoError(c.t, err)
+		return identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageStarlark), nil
+	case "jv":
+		body := function.NewJqRoutineBody("[$a, $a]", []string{"a"})
+		body.Returns = []function.ReturnValue{function.NewReturnValue("", i64), function.NewReturnValue("", i64)}
+		raw, err := function.EncodeJqRoutineBody(body)
+		require.NoError(c.t, err)
+		return identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageJq), nil
+	case "sv":
+		raw, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(a): return a"))
+		require.NoError(c.t, err)
+		return identity(&function.Udf{Body: raw, RetType: "bigint"}, udf.LanguageStarlark), nil
+	}
+	return c.MockCompilerContext.ResolveUdf(name, nil)
+}
+
+func buildMultiValuePlan(t *testing.T, sql string) (*Plan, error) {
+	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t}
+	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	return BuildPlan(ctx, stmt, false, nil)
+}
+
+// valueCalls collects the f(x).k calls of every projection of built.
+func valueCalls(built *Plan) []*plan.Function {
+	var calls []*plan.Function
+	var walk func(e *plan.Expr)
+	walk = func(e *plan.Expr) {
+		if f := e.GetF(); f != nil {
+			if f.ValueIndex > 0 {
+				calls = append(calls, f)
+			}
+			for _, a := range f.Args {
+				walk(a)
+			}
+		}
+	}
+	for _, node := range built.GetQuery().Nodes {
+		for _, e := range node.ProjectList {
+			walk(e)
+		}
+		for _, e := range node.FilterList {
+			walk(e)
+		}
+	}
+	return calls
+}
+
+func TestBindValueOf(t *testing.T) {
+	built, err := buildMultiValuePlan(t, "select mv(n_nationkey).total, mv(n_nationkey).2, jv(n_nationkey).1 from nation where mv(n_nationkey).LABEL > '3'")
+	require.NoError(t, err)
+	calls := valueCalls(built)
+	indexes := make(map[int32]int)
+	for _, f := range calls {
+		require.Len(t, f.ReturnTypes, 2)
+		indexes[f.ValueIndex]++
+		// the carrier has the type of the value picked
+		require.Equal(t, f.ReturnTypes[f.ValueIndex-1].Id, f.Args[1].Typ.Id)
+	}
+	require.Positive(t, indexes[1])
+	require.Positive(t, indexes[2])
+
+	for sql, msg := range map[string]string{
+		"select mv(n_nationkey) from nation":             "mv returns 2 values; use mv(...).k to pick one",
+		"select 1 + mv(n_nationkey) from nation":         "mv returns 2 values",
+		"select mv(n_nationkey).3 from nation":           "mv returns 2 values; value 3 does not exist",
+		"select mv(n_nationkey).0 from nation":           "value 0 does not exist",
+		"select mv(n_nationkey).avg from nation":         "mv has no value named avg; its values are total, label",
+		"select jv(n_nationkey).x from nation":           "jv does not name its values",
+		"select sv(n_nationkey).1 from nation":           "sv returns one value",
+		"select abs(n_nationkey).1 from nation":          "abs(n_nationkey) returns one value",
+		"select mv(jv(n_nationkey)).1 from nation":       "jv returns 2 values",
+		"select mv(jv(n_nationkey).2).label from nation": "",
+	} {
+		_, err := buildMultiValuePlan(t, sql)
+		if msg == "" {
+			require.NoError(t, err, sql)
+			continue
+		}
+		require.ErrorContains(t, err, msg, sql)
+	}
+}
+
+func TestValueOfIdentity(t *testing.T) {
+	built, err := buildMultiValuePlan(t, "select mv(n_nationkey).1 from nation")
+	require.NoError(t, err)
+	calls := valueCalls(built)
+	require.NotEmpty(t, calls)
+	one := &plan.Expr{Expr: &plan.Expr_F{F: calls[0]}}
+	copied := DeepCopyExpr(one)
+	require.True(t, exprStructuralEqual(one, copied))
+	require.Equal(t, calls[0].ValueIndex, copied.GetF().ValueIndex)
+	require.Len(t, copied.GetF().ReturnTypes, 2)
+
+	two := DeepCopyExpr(one)
+	two.GetF().ValueIndex = 2
+	require.False(t, exprStructuralEqual(one, two), "f(x).1 and f(x).2 are different values")
+	h1, h2 := fnv.New64a(), fnv.New64a()
+	hashExprInto(h1, one)
+	hashExprInto(h2, two)
+	require.NotEqual(t, h1.Sum64(), h2.Sum64())
+
+	other := DeepCopyExpr(one)
+	other.GetF().ReturnTypes[1].Id = int32(types.T_int32)
+	require.False(t, exprStructuralEqual(one, other))
+}

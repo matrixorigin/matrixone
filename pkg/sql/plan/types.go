@@ -1447,6 +1447,9 @@ type baseBinder struct {
 	ctx       *BindContext
 	impl      Binder
 	boundCols []boundColumn
+	// valueOf is the f(x).k being bound while its call f(x) binds; nil
+	// otherwise. Only that call's UDF binding takes it.
+	valueOf *valueSelection
 	// Catalog FORMAT must choose its legacy string contract before binding
 	// precision: some historical source types (e.g. DATE) cannot cast to INT64.
 	persistedFormatCompatibility bool

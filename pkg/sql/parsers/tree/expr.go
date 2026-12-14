@@ -2499,3 +2499,47 @@ func CollectOuterSubqueries(expr Expr, subqueries *[]*Subquery) {
 		}
 	}
 }
+
+// ValueOf is f(x).k or f(x).name: one value of a function that returns
+// several. Exactly one of Index (1-based) and Name is set.
+type ValueOf struct {
+	exprImpl
+	Call  *FuncExpr
+	Index int64
+	Name  Identifier
+}
+
+func NewValueOfIndex(call *FuncExpr, index int64) *ValueOf {
+	return &ValueOf{Call: call, Index: index}
+}
+
+func NewValueOfName(call *FuncExpr, name Identifier) *ValueOf {
+	return &ValueOf{Call: call, Name: name}
+}
+
+func (node *ValueOf) Format(ctx *FmtCtx) {
+	node.Call.Format(ctx)
+	ctx.WriteByte('.')
+	if node.Name != "" {
+		ctx.WriteIdentifier(node.Name)
+		return
+	}
+	ctx.WriteString(strconv.FormatInt(node.Index, 10))
+}
+
+// Accept implements NodeChecker interface
+func (node *ValueOf) Accept(v Visitor) (Expr, bool) {
+	newNode, skipChildren := v.Enter(node)
+	if skipChildren {
+		return v.Exit(newNode)
+	}
+	node = newNode.(*ValueOf)
+	call, ok := node.Call.Accept(v)
+	if !ok {
+		return node, false
+	}
+	if fn, isCall := call.(*FuncExpr); isCall {
+		node.Call = fn
+	}
+	return v.Exit(node)
+}

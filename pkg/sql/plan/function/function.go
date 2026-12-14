@@ -1431,6 +1431,12 @@ type executeLogicOfOverload func(parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	proc *process.Process, length int) error
 
+// executeMultiLogicOfOverload fills results[i] with value i of each row, for
+// a function that returns len(results) values per row.
+type executeMultiLogicOfOverload func(parameters []*vector.Vector,
+	results []vector.FunctionResultWrapper,
+	proc *process.Process, length int) error
+
 // executeFreeOfOverload is used to free the resources allocated by the execution logic.
 // It is mainly used in SERIAL and SERIAL_FULL.
 // NOTE: right now, we are not throwing an error when the free logic failed. However, it is still included
@@ -1477,6 +1483,10 @@ type overload struct {
 		executeFreeOfOverload,
 		executeRetainedBytesOfOverload,
 	)
+
+	// newMultiOp is the execution logic of a function that returns several
+	// values per row (RETURNS (t1, ..., tN)): it fills one result per value.
+	newMultiOp func() executeMultiLogicOfOverload
 
 	// in fact, the function framework does not directly run aggregate functions and window functions.
 	// we use two flags to mark whether function is one of them.

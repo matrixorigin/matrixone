@@ -114,12 +114,46 @@ func (node *FunctionArgDecl) Free() {
 	reuse.Free[FunctionArgDecl](node, nil)
 }
 
+// ReturnType is what a function returns: one value, or with
+// RETURNS (t1, ..., tN) N values per call. Either every value has a name or
+// none has.
 type ReturnType struct {
+	Values []ReturnValue
+}
+
+// ReturnValue is one value of a ReturnType. Name is empty when unnamed.
+type ReturnValue struct {
+	Name Identifier
 	Type ResolvableTypeReference
 }
 
+// SingleType is the type of a single-value return.
+func (node *ReturnType) SingleType() ResolvableTypeReference {
+	return node.Values[0].Type
+}
+
+// Multi reports whether the function returns several values per call.
+func (node *ReturnType) Multi() bool {
+	return len(node.Values) > 1
+}
+
 func (node *ReturnType) Format(ctx *FmtCtx) {
-	node.Type.(*T).InternalType.Format(ctx)
+	if !node.Multi() {
+		node.Values[0].Type.(*T).InternalType.Format(ctx)
+		return
+	}
+	ctx.WriteByte('(')
+	for i, v := range node.Values {
+		if i > 0 {
+			ctx.WriteString(", ")
+		}
+		if v.Name != "" {
+			ctx.WriteIdentifier(v.Name)
+			ctx.WriteByte(' ')
+		}
+		v.Type.(*T).InternalType.Format(ctx)
+	}
+	ctx.WriteByte(')')
 }
 
 func (node ReturnType) TypeName() string { return "tree.ReturnType" }
@@ -396,6 +430,34 @@ func NewFuncName(name Identifier, prefix ObjectNamePrefix) *FunctionName {
 
 func NewReturnType(t ResolvableTypeReference) *ReturnType {
 	return &ReturnType{
-		Type: t,
+		Values: []ReturnValue{{Type: t}},
 	}
+}
+
+// ValidateReturnValues checks a RETURNS (...) list: at least two values, and
+// either every value is named or none is, with names unique.
+func ValidateReturnValues(values []ReturnValue) error {
+	if len(values) < 2 {
+		return moerr.NewSyntaxErrorNoCtx("RETURNS (...) needs at least two values")
+	}
+	named := values[0].Name != ""
+	seen := make(map[Identifier]struct{}, len(values))
+	for _, v := range values {
+		if (v.Name != "") != named {
+			return moerr.NewSyntaxErrorNoCtx("RETURNS (...) must name every value or none")
+		}
+		if !named {
+			continue
+		}
+		if _, dup := seen[v.Name]; dup {
+			return moerr.NewSyntaxErrorNoCtxf("RETURNS (...) names %s twice", string(v.Name))
+		}
+		seen[v.Name] = struct{}{}
+	}
+	return nil
+}
+
+// NewMultiReturnType is RETURNS (v1, ..., vN).
+func NewMultiReturnType(values []ReturnValue) *ReturnType {
+	return &ReturnType{Values: values}
 }
