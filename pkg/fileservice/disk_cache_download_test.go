@@ -568,7 +568,7 @@ func TestDiskCacheDownloadReadShareOnlyCountsSuccessfulReads(t *testing.T) {
 						return 0, ctx.Err()
 					})
 				case "conversion_error":
-					entry.ToCacheData = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+					entry.ToCacheData.Decode = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 						return nil, errors.New("injected conversion error")
 					}
 				}
@@ -717,7 +717,7 @@ func TestFullObjectDiskCacheReaderReadShareWaitsForRequestOutcome(t *testing.T) 
 			cache.preloads.readDownload(diskPath, o, o.takeServed())
 			entry := IOEntry{Size: 8}
 			if scenario == "conversion_error" {
-				entry.ToCacheData = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+				entry.ToCacheData.Decode = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 					return nil, errors.New("injected conversion error")
 				}
 			}
