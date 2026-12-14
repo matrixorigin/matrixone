@@ -1253,12 +1253,12 @@ func rangeSelectivityOfRows(sel float64, s *pb.StatsInfo, col string) float64 {
 const maxExactStatsValue = 1 << 53
 
 // discreteStatsType reports whether the min/max statistics of a column of type typ count
-// whole units (integers, days, microseconds), so a range keeps a countable number of values.
+// whole units (integers, days, microseconds, years), so a range keeps a countable number of values.
 func discreteStatsType(typ types.T) bool {
 	switch typ {
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
+		types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year:
 		return true
 	}
 	return false
