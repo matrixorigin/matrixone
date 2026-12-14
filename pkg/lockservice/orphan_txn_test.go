@@ -726,7 +726,18 @@ func TestCannotCommitTxnCanBeRemovedWithRestart(t *testing.T) {
 	)
 }
 
+func setRemoteAdmissionWindow(t *testing.T, window time.Duration) {
+	t.Helper()
+	previous := remoteLockAdmissionWindow
+	remoteLockAdmissionWindow = window
+	t.Cleanup(func() { remoteLockAdmissionWindow = previous })
+}
+
 func TestCannotHungWithUnstableNetwork(t *testing.T) {
+	// Losing a Lock response makes Unlock wait out the admission window.
+	// Exercise that fence without spending the production 10s on a single loss.
+	setRemoteAdmissionWindow(t, 200*time.Millisecond)
+	var lostLock, lostUnlock atomic.Bool
 	runLockServiceTestsWithLevel(
 		t,
 		zapcore.DebugLevel,
@@ -752,93 +763,87 @@ func TestCannotHungWithUnstableNetwork(t *testing.T) {
 			// Keep this as a bounded hung regression, not a lockservice load test.
 			const iterations = 32
 
+			var progress [workers]atomic.Int64
 			type workerResult struct {
-				idx           int
-				completed     int
-				lockSuccesses int64
-				lockErrors    int64
-				err           error
+				idx                int
+				lockErr, unlockErr error
 			}
-
-			var wg sync.WaitGroup
-			progress := make([]atomic.Int64, workers)
-			lockSuccesses := make([]atomic.Int64, workers)
-			lockErrors := make([]atomic.Int64, workers)
-			results := make(chan workerResult, workers)
-			fn := func(s *service, idx int) {
+			done := make(chan workerResult, workers)
+			workerCtx, stop := context.WithCancel(t.Context())
+			defer stop()
+			run := func(s *service, idx int) {
 				result := workerResult{idx: idx}
-				defer func() {
-					results <- result
-					wg.Done()
-				}()
-
+				defer func() { done <- result }()
 				for i := 0; i < iterations; i++ {
 					txnID := append([]byte{byte(idx)}, buf.Int2Bytes(i)...)
-					ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
-					_, err := s.Lock(ctx, tableID, rows, txnID, opts)
+					ctx, cancel := context.WithTimeout(workerCtx, 5*time.Second)
+					_, result.lockErr = s.Lock(ctx, tableID, rows, txnID, opts)
 					cancel()
-					if err != nil {
-						result.lockErrors++
-						lockErrors[idx].Add(1)
-					} else {
-						result.lockSuccesses++
-						lockSuccesses[idx].Add(1)
-					}
-
-					ctx, cancel = context.WithTimeout(context.Background(), time.Second*5)
-					if err := s.Unlock(ctx, txnID, timestamp.Timestamp{}); err != nil {
-						cancel()
-						result.err = err
+					// Even a lost grant must be released before the next attempt.
+					result.unlockErr = s.Unlock(workerCtx, txnID, timestamp.Timestamp{})
+					if result.unlockErr != nil {
 						return
 					}
-					cancel()
-
-					result.completed = i + 1
-					progress[idx].Store(int64(result.completed))
+					if s == s2 && i == 0 {
+						if !moerr.IsMoErrCode(result.lockErr, moerr.ErrBackendClosed) {
+							return
+						}
+					} else if result.lockErr != nil {
+						return
+					}
+					progress[idx].Add(1)
 				}
 			}
 
-			wg.Add(workers)
-			go fn(s1, 0)
-			go fn(s2, 1)
-			go fn(s3, 2)
+			go run(s1, 0)
+			go run(s2, 1)
+			go run(s3, 2)
 
-			doneC := make(chan struct{})
-			go func() {
-				wg.Wait()
-				close(doneC)
-			}()
-
-			select {
-			case <-doneC:
-			case <-time.After(time.Second * 20):
-				t.Errorf("unstable-network lock workers did not finish: progress=[%d,%d,%d], lockSuccesses=[%d,%d,%d], lockErrors=[%d,%d,%d]",
-					progress[0].Load(), progress[1].Load(), progress[2].Load(),
-					lockSuccesses[0].Load(), lockSuccesses[1].Load(), lockSuccesses[2].Load(),
-					lockErrors[0].Load(), lockErrors[1].Load(), lockErrors[2].Load())
-				return
+			watchdog := time.After(20 * time.Second)
+			for range workers {
+				select {
+				case result := <-done:
+					assert.Equalf(t, int64(iterations), progress[result.idx].Load(),
+						"worker %d stopped: lock=%v unlock=%v", result.idx, result.lockErr, result.unlockErr)
+				case <-watchdog:
+					t.Fatalf("lock workers stalled: progress=[%d,%d,%d], lostLock=%t, lostUnlock=%t",
+						progress[0].Load(), progress[1].Load(), progress[2].Load(), lostLock.Load(), lostUnlock.Load())
+				}
 			}
+			require.True(t, lostLock.Load(), "missing Lock response loss")
+			require.True(t, lostUnlock.Load(), "missing Unlock response loss")
 
-			close(results)
-			for result := range results {
-				require.NoErrorf(t, result.err, "worker %d stopped after %d/%d iterations with %d lock errors",
-					result.idx, result.completed, iterations, result.lockErrors)
-				require.Equalf(t, iterations, result.completed, "worker %d did not complete all iterations", result.idx)
-				require.Positivef(t, result.lockSuccesses, "worker %d never acquired a lock successfully; completed=%d/%d, lockErrors=%d",
-					result.idx, result.completed, iterations, result.lockErrors)
-			}
+			// Completion must leave the row immediately lockable by a fresh transaction.
+			probe := newTestTxnID(2)
+			probeOpts := newTestRowExclusiveOptions()
+			probeOpts.Policy = pb.WaitPolicy_FastFail
+			_, err = s1.Lock(t.Context(), tableID, rows, probe, probeOpts)
+			require.NoError(t, err)
+			require.NoError(t, s1.Unlock(t.Context(), probe, timestamp.Timestamp{}))
 		},
 		func(c *Config) {
-			// close the connection after every 5 messages received
-			c.disconnectAfterRead = 5
+			// One lost grant and one lost unlock acknowledgement on distinct
+			// clients. Reconnects and unrelated RPCs cannot rearm the faults.
+			var lost *atomic.Bool
+			var method pb.Method
+			switch c.ServiceID {
+			case "s2":
+				lost, method = &lostLock, pb.Method_Lock
+			case "s3":
+				lost, method = &lostUnlock, pb.Method_Unlock
+			}
+			if lost != nil {
+				c.RPC.BackendOptions = append(c.RPC.BackendOptions, morpc.WithDisconnectOnResponse(func(msg morpc.Message) bool {
+					r, ok := msg.(*pb.Response)
+					return ok && r.Method == method && len(r.Error) == 0 && r.NewBind == nil && lost.CompareAndSwap(false, true)
+				}))
+			}
 			c.RemoteLockTimeout.Duration = time.Millisecond * 200
 		})
 }
 
 func TestLateRemoteLockCannotGrantAfterSourceUnlock(t *testing.T) {
-	previous := remoteLockAdmissionWindow
-	remoteLockAdmissionWindow = 500 * time.Millisecond
-	defer func() { remoteLockAdmissionWindow = previous }()
+	setRemoteAdmissionWindow(t, 500*time.Millisecond)
 	runLockServiceTests(t, []string{"origin", "owner"}, func(_ *lockTableAllocator, nodes []*service) {
 		source, owner := nodes[0], nodes[1]
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)

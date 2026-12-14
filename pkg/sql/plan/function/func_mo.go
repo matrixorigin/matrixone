@@ -863,7 +863,7 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 				// BUG: if user drop the col and add it back with the same name within the same txn, the result will be wrong.
 				for j := range tableColumns {
 					if sqlcompat.EqualFold(tableColumns[j].Name, columnStr) {
-						strval := getValueInStr(tValues[j][minMaxIdx])
+						strval := getValueInStr(tValues[j][minMaxIdx], tableColumns[j].Type.Scale)
 						if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(strval)); err != nil {
 							return err
 						}
@@ -882,7 +882,7 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 	return nil
 }
 
-func getValueInStr(value any) string {
+func getValueInStr(value any, scale int32) string {
 	switch v := value.(type) {
 	case bool:
 		if v {
@@ -937,9 +937,9 @@ func getValueInStr(value any) string {
 	case types.Uuid:
 		return v.String()
 	case types.Decimal64:
-		return v.Format(0)
+		return v.Format(scale)
 	case types.Decimal128:
-		return v.Format(0)
+		return v.Format(scale)
 	case types.Enum:
 		return v.String()
 	default:
