@@ -650,3 +650,200 @@ func TestDupOutputSharesFunc(t *testing.T) {
 	require.NoError(t, dup.Func(nil, nil))
 	require.Equal(t, 1, calls)
 }
+
+// A RuneX column travels as its text and a DICT column as its plain values:
+// the publication of a batch of RuneX and borrowed or owned DICT vectors
+// equals that of the same rows written flat as text, in both string layouts
+// and through the coalescer.
+func TestSiriusRuneAndDictPublicationEqualsFlatText(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	cache := mpool.MustNewZero()
+	const rows = 300
+	long := strings.Repeat("l", 30)
+	strs, ints := []string{"AIR", long, "MAIL"}, []int64{10, 20, 30}
+	flags := []string{"R", "A", "N"}  // RUNE1, CHAR(1)
+	pairs := []string{"ab", "c ", ""} // RUNE2, VARCHAR(2): keeps the space
+	char1, ok := types.NewRuneType(1, false, types.CharsetUTF8)
+	require.True(t, ok)
+	varchar2, ok := types.NewRuneType(2, true, types.CharsetUTF8)
+	require.True(t, ok)
+	null := func(row int) bool { return row%7 == 3 }
+	columns := []SiriusReadColumn{
+		{Type: planpb.Type{Id: int32(types.T_varchar), Width: 30}},
+		{Type: planpb.Type{Id: int32(types.T_int64)}},
+		{Type: planpb.Type{Id: int32(types.T_char), Width: 1}},
+		{Type: planpb.Type{Id: int32(types.T_varchar), Width: 2}},
+	}
+
+	// The oracle: every column flat, the RuneX ones written as their text.
+	flat := func(typ types.Type, pool *mpool.MPool, value func(row int) []byte) *vector.Vector {
+		v := vector.NewVec(typ, pool)
+		for row := range rows {
+			require.NoError(t, vector.AppendBytes(v, value(row), null(row), pool))
+		}
+		return v
+	}
+	text := batch.NewWithSize(4)
+	text.Vecs[0] = flat(types.New(types.T_varchar, 30, 0), mp, func(row int) []byte { return []byte(strs[row%3]) })
+	text.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
+	text.Vecs[2] = flat(types.New(types.T_char, 1, 0), mp, func(row int) []byte { return []byte(flags[row%3]) })
+	text.Vecs[3] = flat(types.New(types.T_varchar, 2, 0), mp, func(row int) []byte { return []byte(pairs[row%3]) })
+	for row := range rows {
+		require.NoError(t, vector.AppendFixed(text.Vecs[1], ints[row%3], null(row), mp))
+	}
+	text.SetRowCount(rows)
+	defer text.Clean(mp)
+
+	runes := func(typ types.Type, values []string) *vector.Vector {
+		v := vector.NewVec(typ, cache)
+		parse, err := types.ParseAnyFunc(typ, types.TextParseOptions{})
+		require.NoError(t, err)
+		for row := range rows {
+			value, err := parse(values[row%3])
+			require.NoError(t, err)
+			require.NoError(t, vector.AppendAny(v, value, null(row), cache))
+		}
+		return v
+	}
+	// borrowed is src as the memory cache lends a DICT column: read-only,
+	// its flatten charged to the reader's pool, which frees it.
+	borrowed := func(src *vector.Vector) *vector.Vector {
+		dict := vector.NewVec(*src.GetType(), cache)
+		ok, err := vector.EncodeDict(dict, src, cache)
+		require.NoError(t, err)
+		require.True(t, ok)
+		bs, err := dict.MarshalBinary()
+		require.NoError(t, err)
+		dict.Free(cache)
+		v := new(vector.Vector)
+		require.NoError(t, v.UnmarshalBinary(bs))
+		v.ChargeFlattenTo(mp)
+		require.True(t, v.IsDict())
+		return v
+	}
+	// The source as a scan hands it over: a borrowed DICT string, an owned
+	// DICT int64, a borrowed DICT RUNE1 and a flat RUNE2.
+	source := func() *batch.Batch {
+		bat := batch.NewWithSize(4)
+		plain := flat(types.New(types.T_varchar, 30, 0), cache, func(row int) []byte { return []byte(strs[row%3]) })
+		bat.Vecs[0] = borrowed(plain)
+		plain.Free(cache)
+		bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
+		ok, err := vector.EncodeDict(bat.Vecs[1], text.Vecs[1], mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		flagRunes := runes(char1, flags)
+		bat.Vecs[2] = borrowed(flagRunes)
+		flagRunes.Free(cache)
+		pairRunes := runes(varchar2, pairs)
+		bat.Vecs[3], err = pairRunes.Dup(mp)
+		require.NoError(t, err)
+		pairRunes.Free(cache)
+		bat.SetRowCount(rows)
+		return bat
+	}
+	before := mp.CurrNB()
+	for _, offsets := range []bool{false, true} {
+		t.Run(fmt.Sprintf("offsets=%t", offsets), func(t *testing.T) {
+			want, got := &siriusBatchRecorder{}, &siriusBatchRecorder{}
+			require.NoError(t, publishSiriusBatch(t.Context(), want, text, columns, offsets))
+			bat := source()
+			published, free, err := siriusRuneText(bat, mp, false)
+			require.NoError(t, err)
+			require.Equal(t, types.T_char, published.Vecs[2].GetType().Oid)
+			require.NoError(t, publishSiriusBatch(t.Context(), got, published, columns, offsets))
+			free()
+			bat.Clean(mp)
+			require.Equal(t, want.rows, got.rows)
+			require.Equal(t, want.capacity, got.capacity)
+			require.Equal(t, want.vectors, got.vectors)
+			require.Equal(t, before, mp.CurrNB(), "the text and every flatten are freed")
+		})
+	}
+	publish := func(bat *batch.Batch, dict bool) *siriusDecoder {
+		decoder := newSiriusDecoder(t, columns)
+		coalescer := newSiriusCoalescer(mp, 1, columns, dict)
+		defer coalescer.free()
+		published, free, err := siriusRuneText(bat, mp, dict)
+		require.NoError(t, err)
+		defer free()
+		require.NoError(t, coalescer.add(t.Context(), decoder, published))
+		require.NoError(t, coalescer.flush(t.Context(), decoder))
+		require.Equal(t, 1, decoder.published)
+		return decoder
+	}
+	t.Run("coalescer", func(t *testing.T) {
+		want := publish(text, false)
+		bat := source()
+		got := publish(bat, false)
+		bat.Clean(mp)
+		require.Equal(t, want.vectors, got.vectors)
+		require.Equal(t, before, mp.CurrNB())
+	})
+	t.Run("coalescer keeps DICT", func(t *testing.T) {
+		want := publish(text, false)
+		bat := source()
+		got := publish(bat, true)
+		bat.Clean(mp)
+		require.Equal(t, want.rows, got.rows)
+		// The DICT string, int64 and RUNE1 stay coded, the RUNE1 one as its
+		// text; the flat RUNE2 is published as string offsets.
+		require.Equal(t, []int{siriusVectorDict, siriusVectorDict, siriusVectorDict, siriusVectorStringOffsets}, siriusClasses(got.leases[0]))
+		require.Equal(t, before, mp.CurrNB(), "nothing is flattened")
+	})
+}
+
+type siriusRuneReader struct {
+	readutil.EmptyReader
+	reads atomic.Int32
+}
+
+func (r *siriusRuneReader) Read(_ context.Context, _ []string, _ *planpb.Expr, mp *mpool.MPool, bat *batch.Batch) (bool, error) {
+	if r.reads.Add(1) > 1 {
+		return true, nil
+	}
+	for i, s := range []string{"R", "", "N"} {
+		value, err := types.ParseRune[types.Rune1]([]byte(s), false)
+		if err != nil {
+			return false, err
+		}
+		if err := vector.AppendFixed(bat.Vecs[0], value, i == 1, mp); err != nil {
+			return false, err
+		}
+	}
+	bat.SetRowCount(3)
+	return false, nil
+}
+
+// The reader publishes a RuneX column as the text its binding declares and
+// frees that text: nothing stays charged to the statement.
+func TestEmbeddedSiriusReaderPublishesRuneText(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	ctrl := gomock.NewController(t)
+	tx := mock_frontend.NewMockTxnOperator(ctrl)
+	tx.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	tx.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+	proc.Base.TxnOperator = tx
+
+	char1, ok := types.NewRuneType(1, false, types.CharsetUTF8)
+	require.True(t, ok)
+	runeType := planpb.Type{Id: int32(char1.Oid), Width: char1.Width, Scale: char1.Scale}
+	definition := &planpb.TableDef{TblId: 7, Version: 3, Name: "t", Cols: []*planpb.ColDef{{Name: "f", Typ: runeType}}}
+	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "db", ObjName: "t"}, TableDef: definition,
+		Stats: &planpb.Stats{Outcnt: 3, BlockNum: 1}, ProjectList: []*planpb.Expr{plan2.GetColExpr(runeType, 0, 0)}}
+	relation := &siriusSpecRelation{readerPathCaptureRelation: &readerPathCaptureRelation{rangesData: readutil.BuildEmptyRelData()}, definition: definition, readers: []engine.Reader{&siriusRuneReader{}}}
+	eng := &readerPathCaptureEngine{database: &readerPathCaptureDatabase{relation: relation}}
+	spec := siriusReaderSpec{parent: proc, e: eng, addr: "cn:6001", ncpu: 1, txnOffset: 3, node: plan2.DeepCopyNode(node),
+		columns: []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_char), Width: 1}}}}
+	recorder := &siriusBatchRecorder{}
+	require.NoError(t, spec.run(t.Context(), recorder))
+	require.Equal(t, uint32(3), recorder.rows)
+	data := recorder.vectors[0].Data
+	require.Len(t, data, 3*types.VarlenaSize)
+	require.Equal(t, []byte{1, 'R'}, data[:2])
+	require.Equal(t, []byte{1, 'N'}, data[2*types.VarlenaSize:2*types.VarlenaSize+2])
+	require.Equal(t, byte(2), recorder.vectors[0].Nulls[0])
+	require.Zero(t, proc.Mp().CurrNB())
+}

@@ -132,7 +132,7 @@ func BenchmarkDecimal64GroupedUpdates(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer exec.Free()
-			if _, ok := exec.(*sumDecimal64FastExec); !ok {
+			if defName(exec) != "sum_decimal64_fast" {
 				b.Fatalf("wrong executor: %T", exec)
 			}
 			if err := exec.GroupGrow(tc.cardinality); err != nil {

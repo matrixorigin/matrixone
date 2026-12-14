@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	mosort "github.com/matrixorigin/matrixone/pkg/sort"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -640,7 +639,7 @@ func (exec *groupConcatExec) SetAllocationAccount(
 }
 
 // setAccountedDistinctMode selects the accounted DISTINCT representation from the ORDER BY
-// configuration. SetAllocationAccount and SetExtraInformation both call it, in either order.
+// configuration. SetAllocationAccount and Configure both call it, in either order.
 func (exec *groupConcatExec) setAccountedDistinctMode() {
 	// The saved-argument arena provides the exact DISTINCT set in accounted
 	// Group mode. It replaces the auxiliary Go hash and uses the same bounded
@@ -1201,10 +1200,6 @@ func (exec *groupConcatExec) selectOrderedDistinctCandidates(
 	return nil
 }
 
-func (exec *groupConcatExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (exec *groupConcatExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*groupConcatExec)
 	if !other.aggInfo.groupConcatSourceRowTrusted {
@@ -1248,8 +1243,11 @@ func (exec *groupConcatExec) BatchMerge(next AggFuncExec, offset int, groups []u
 	return exec.maybeSpillOrdered()
 }
 
-func (exec *groupConcatExec) SetExtraInformation(partialResult any, _ int) error {
-	if config, ok := partialResult.([]byte); ok {
+// Configure takes the separator and max length, or, with an ORDER BY, the
+// ordered configuration; their headers tell them apart.
+func (exec *groupConcatExec) Configure(config []byte) error {
+	if !(len(config) >= groupConcatOrderedConfigHeaderSize &&
+		bytes.Equal(config[:len(groupConcatOrderedConfigMagic)], groupConcatOrderedConfigMagic)) {
 		exec.concatArgCnt = len(exec.argTypes)
 		exec.orderArgCnt = 0
 		exec.orderArgIndexes = nil
@@ -1268,19 +1266,10 @@ func (exec *groupConcatExec) SetExtraInformation(partialResult any, _ int) error
 		}
 		return nil
 	}
-	typedConfig, ok := partialResult.(AggregateConfig)
-	if !ok || typedConfig.Type != plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
-		return moerr.NewInternalErrorNoCtx("invalid group_concat config type")
-	}
-
-	config := typedConfig.Data
-	if len(config) >= groupConcatOrderedConfigHeaderSize &&
-		bytes.Equal(config[:len(groupConcatOrderedConfigMagic)], groupConcatOrderedConfigMagic) {
-		exec.maxLen = binary.LittleEndian.Uint64(
-			config[len(groupConcatOrderedConfigMagic):groupConcatOrderedConfigHeaderSize],
-		)
-		config = config[groupConcatOrderedConfigHeaderSize:]
-	}
+	exec.maxLen = binary.LittleEndian.Uint64(
+		config[len(groupConcatOrderedConfigMagic):groupConcatOrderedConfigHeaderSize],
+	)
+	config = config[groupConcatOrderedConfigHeaderSize:]
 	concatArgCnt, orderArgIndexes, orderDesc, orderNullsLast, separator, err :=
 		decodeGroupConcatOrderConfig(config)
 	if err != nil {
@@ -2860,6 +2849,28 @@ func truncateGroupConcatBytes(value []byte, maxLen uint64, binaryResult bool) []
 		}
 	}
 	return value
+}
+
+// EncodeGroupConcatOrderPayload encodes an ordered GROUP_CONCAT's
+// configuration: concatArgCount concatenated arguments, then one order key
+// per flag, at its argument index, and the separator.
+// EncodeGroupConcatOrderedConfig adds the runtime header.
+func EncodeGroupConcatOrderPayload(
+	concatArgCount int,
+	orderFlags []byte,
+	orderArgIndexes []uint32,
+	separator string,
+) []byte {
+	config := make([]byte, 0, 13+len(orderFlags)+4*len(orderArgIndexes)+len(separator))
+	config = append(config, groupConcatOrderConfigVersion)
+	config = binary.BigEndian.AppendUint32(config, uint32(concatArgCount))
+	config = binary.BigEndian.AppendUint32(config, uint32(len(orderFlags)))
+	config = append(config, orderFlags...)
+	for _, index := range orderArgIndexes {
+		config = binary.BigEndian.AppendUint32(config, index)
+	}
+	config = binary.BigEndian.AppendUint32(config, uint32(len(separator)))
+	return append(config, separator...)
 }
 
 func decodeGroupConcatOrderConfig(

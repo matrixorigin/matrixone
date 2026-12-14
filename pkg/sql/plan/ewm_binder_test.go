@@ -415,7 +415,11 @@ func boundEwmWindowFn(t testing.TB, sql string) []*planpb.Function {
 		for _, w := range node.WinSpecList {
 			fn := w.GetW().WindowFunc.GetF()
 			require.NotNil(t, fn, "the bound window spec must hold the function expression")
-			fns = append(fns, fn)
+			require.NotNil(t, fn.AggConfig.GetEwm(), "the binder takes the decay and policies out of the call")
+			// The call as written: value arguments, then decay and policies.
+			call := *fn
+			call.Args = AggregateCallArgs(fn)
+			fns = append(fns, &call)
 		}
 	}
 	require.NotEmpty(t, fns, "the built plan must contain the bound window function")

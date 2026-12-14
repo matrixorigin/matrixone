@@ -59,7 +59,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{
 										Expr: &plan.Expr_Col{
@@ -84,7 +84,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}},
 								},
@@ -110,7 +110,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{
 										Expr: &plan.Expr_Col{
@@ -135,7 +135,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
 								},
@@ -160,10 +160,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									ObjName: "count",
-									Obj:     0,
-								},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{
 										Expr: &plan.Expr_Col{
@@ -257,9 +254,17 @@ func zmAggConstExpr() *plan.Expr {
 
 func zmAggFuncExpr(name string, arg *plan.Expr, obj int64) *plan.Expr {
 	return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: name, Obj: obj},
+		Func: zmAggObjectRef(name, obj),
 		Args: []*plan.Expr{arg},
 	}}}
+}
+
+// zmAggObjectRef keeps an explicit id and otherwise takes the name's.
+func zmAggObjectRef(name string, obj int64) *plan.ObjectRef {
+	if obj == 0 {
+		return testAggObjectRef(name)
+	}
+	return &plan.ObjectRef{ObjName: name, Obj: obj}
 }
 
 func TestCheckAggOptimize_ZmMinMaxEligibility(t *testing.T) {

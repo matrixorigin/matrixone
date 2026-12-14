@@ -55,7 +55,7 @@ func thresholdRawGroup(n *pb.Node) (k int64, x int) {
 		return 0, 0
 	}
 	a := n.AggList[0].GetF()
-	if a == nil || a.Func == nil || len(a.Args) != 1 || a.Args[0].GetLit() == nil || a.Args[0].GetLit().Src != nil || a.Args[0].GetLit().Isnull || len(a.AggConfig) != 0 || a.AggConfigType != 0 || (uint64(a.Func.Obj)&function.Distinct) != 0 {
+	if a == nil || a.Func == nil || len(a.Args) != 1 || a.Args[0].GetLit() == nil || a.Args[0].GetLit().Src != nil || a.Args[0].GetLit().Isnull || a.AggConfig != nil || (uint64(a.Func.Obj)&function.Distinct) != 0 {
 		return 0, 0
 	}
 	id, o := function.DecodeOverloadID(a.Func.Obj)

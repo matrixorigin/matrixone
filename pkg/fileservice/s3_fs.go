@@ -185,6 +185,7 @@ func NewS3FS(
 	// cache
 	if !noCache {
 		if err := fs.initCaches(ctx, cacheConfig); err != nil {
+			fs.Close(ctx)
 			return nil, err
 		}
 		if fs.diskCache != nil {
@@ -976,8 +977,10 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 		if err != nil {
 			return err
 		}
-		if _, err := s.server.Do(ctx, publishRequest{key: key, tempPath: tempPath}); err != nil {
-			_ = os.Remove(tempPath)
+		if res, err := s.server.Do(ctx, publishRequest{key: key, tempPath: tempPath}); err != nil {
+			if !res.ok { // The request was never admitted.
+				_ = os.Remove(tempPath)
+			}
 			return err
 		}
 		return nil
@@ -1134,19 +1137,13 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 	}
 	var finishDecode func()
 	var decodePrepared bool
-	var fillTicket *decodedFillTicket
-	var fillAttempted bool
-	finishFill := func() {
-		ticket := fillTicket
-		fillTicket = nil
-		ticket.finish()
-	}
+	var fill readDecodeFill
 	defer func() {
 		if finishDecode != nil {
 			finishDecode()
 		}
 	}()
-	defer finishFill()
+	defer fill.finish()
 	// A merge leader must not wake its waiters until caller-visible cache work
 	// has completed. Successful reads publish cache updates before returning,
 	// so this defer marks the merge done only after those updates finish.
@@ -1279,34 +1276,23 @@ read_memory_cache:
 read_disk_cache:
 	if !decodePrepared {
 		decodePrepared = true
-		finishDecode, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector)
+		finishDecode, err = s.prepareSharedDecodeInternal(vector, &fill)
 		if err != nil {
 			return err
 		}
-		if fillAttempted {
-			if fillTicket != nil && !fillTicket.leader {
-				if err = fillTicket.wait(ctx, sharedDecodeFillWait); err != nil {
-					finishFill()
-					return err
-				}
-			}
-			if err = readCache(ctx, s.memCache, vector); err != nil {
-				finishFill()
+		if fill.entry != nil && (!vector.Policy.Any(SkipDiskCacheReads) && sharedDecodeDiskFillAvailable(s.diskCache, fill.key.path, vector) ||
+			s.sharedDecodeIndexFillAvailable(vector)) {
+			if err = fill.join(ctx, vector); err != nil {
 				return err
 			}
 			if vector.allDone() {
 				return finishCacheUpdates()
 			}
-			if fillTicket != nil && !fillTicket.leader {
-				// This request did not receive an admitted disk-cache fill. Do
-				// not carry its notification participation into remote or S3 IO.
-				finishFill()
-			}
 		}
 	}
 	if s.sourcesFor(ctx, vector).indexRead {
 		if err := s.readIndexObject(ctx, vector); err != nil {
-			finishFill()
+			fill.finish()
 			return err
 		}
 		if vector.allDone() {
@@ -1323,11 +1309,13 @@ read_disk_cache:
 		for i, entry := range vector.Entries {
 			undoneBefore[i] = !entry.done
 		}
-		cacheReadErr := readCache(ctx, s.diskCache, vector)
+		cacheReadErr := readCacheWith(ctx, s.diskCache, vector, func(ctx context.Context, v *IOVector) error {
+			return s.diskCache.read(ctx, v, &fill)
+		})
 		LogEvent(ctx, str_read_disk_cache_Caches_end)
 		metric.FSReadDurationReadDiskCache.Observe(time.Since(t0).Seconds())
 		if cacheReadErr != nil {
-			finishFill()
+			fill.finish()
 			return cacheReadErr
 		}
 		// Count bytes actually read from disk cache (entries that became done and from disk cache)
@@ -1357,9 +1345,9 @@ read_disk_cache:
 				metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 			})
 		}
-		finishFill()
-
 	}
+	// Neither disk tier can publish this read before fallback.
+	fill.finish()
 
 	if s.remoteCache != nil {
 		t0 := time.Now()
@@ -2197,7 +2185,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	// The download worker's own reads can overlap that wait or continue
 	// after this request has returned.
 	wait := ReadWaitTrackerFromContext(ctx)
-	fillCtx, cancelFill := context.WithCancel(withoutReadWaitTracking(context.WithoutCancel(ctx)))
+	fillCtx, cancelFill := context.WithCancel(WithoutReadWaitTracking(context.WithoutCancel(ctx)))
 	if deadline, ok := ctx.Deadline(); ok {
 		fillCtx, cancelFill = context.WithDeadlineCause(fillCtx, deadline, moerr.CauseReadCache)
 	}
@@ -2601,6 +2589,11 @@ func (s *S3FS) Close(ctx context.Context) {
 	// the idle connections close and every fill stops, before the caches wait for the
 	// reads in flight, so a read waiting for a fill ends.
 	s.server.close()
+	// Stopping admission cannot interrupt an HDFS Open already in progress.
+	// Close its source before waiting for the fill that owns the request.
+	if closer, ok := s.server.raw.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
+	}
 	s.transports.closeIdleConnections()
 	if s.diskCache != nil {
 		s.diskCache.closePrefetches(ctx)

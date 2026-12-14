@@ -326,18 +326,42 @@ type Limit struct {
 }
 
 func (node *Limit) Format(ctx *FmtCtx) {
-	needSpace := false
-	if node != nil && node.Count != nil {
-		ctx.WriteString("limit ")
-		node.Count.Format(ctx)
-		needSpace = true
+	if node == nil {
+		return
 	}
-	if node != nil && node.Offset != nil {
-		if needSpace {
+	if node.Count != nil {
+		ctx.WriteString("limit ")
+		// Reparsed SQL binds ? by occurrence. Keep the comma spelling when
+		// both expressions have markers and the offset was written first.
+		if node.Offset != nil && ctx.parameterCount == nil {
+			if pos := limitParamIndex(node.Offset); pos > 0 && pos < limitParamIndex(node.Count) {
+				node.Offset.Format(ctx)
+				ctx.WriteString(", ")
+				node.Count.Format(ctx)
+				return
+			}
+		}
+		node.Count.Format(ctx)
+	}
+	if node.Offset != nil {
+		if node.Count != nil {
 			ctx.WriteByte(' ')
 		}
 		ctx.WriteString("offset ")
 		node.Offset.Format(ctx)
+	}
+}
+
+// The parser numbers parameters in source order, so comparing the last
+// position in each expression also works for compound LIMIT operands.
+func limitParamIndex(expr Expr) int {
+	switch e := expr.(type) {
+	case *NumVal:
+		return 0
+	case *ParamExpr:
+		return e.Offset
+	default:
+		return ParameterCount(expr)
 	}
 }
 
@@ -1574,6 +1598,16 @@ type SelectExpr struct {
 	exprImpl
 	Expr Expr
 	As   *CStr
+	// ImplicitOutput is set by the planner when it rewrites Expr in a way that
+	// changes the name of an item without an alias. It lives here because
+	// binding copies select items, and every copy must keep the name.
+	ImplicitOutput ImplicitSelectOutput
+}
+
+// ImplicitSelectOutput is the planner's record of the name that a select item
+// without an alias had before its expression was rewritten.
+type ImplicitSelectOutput interface {
+	ImplicitHeading() string
 }
 
 func (node *SelectExpr) Format(ctx *FmtCtx) {

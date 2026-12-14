@@ -778,7 +778,10 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 			boundedDedupPK := node.JoinType == plan.Node_DEDUP && sortOrder == 0 &&
 				probeCol.Name == tableDef.Pkey.PkeyColName &&
 				buildSize <= float64(GetInFilterCardLimitOnPK(sid, leftChild.Stats.TableCnt))
-			if buildSize/probeNdv >= 0.1 && !boundedDedupPK {
+			// The candidate keys of a vector search bound its row fetch, which reads the
+			// candidate rows' vectors: the filter is kept whatever the candidate count.
+			vectorRowFetch := builder.isVectorRowFetchScan(leftChild.NodeId)
+			if buildSize/probeNdv >= 0.1 && !boundedDedupPK && !vectorRowFetch {
 				if keyBound == 0 && sortOrder == 0 {
 					pointLimit = builder.pointRuntimeFilterCandidate(point, nodeID, node, leftChild, probeExprs[0])
 					if pointLimit > 0 {

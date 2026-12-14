@@ -19,7 +19,7 @@
 package search
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -61,10 +61,14 @@ type Request struct {
 	MaxNprobe uint64
 	// AlgoValues are the evaluated IndexSearchScan.AlgoExprs, by name, for this
 	// search. Only the index algorithm that declared them interprets them.
-	AlgoValues       []AlgoValue
-	PreFilters       []*plan.Expr
-	DistanceRange    *plan.DistRange
-	MembershipFilter *keycodec.KeyPayload
+	AlgoValues    []AlgoValue
+	PreFilters    []*plan.Expr
+	DistanceRange *plan.DistRange
+	// MembershipFilter is the membership the runtime filter producer built, borrowed
+	// for the reader's lifetime; a reader that keeps it past construction takes
+	// docfilter.TryShare. MembershipCount is its number of distinct keys.
+	MembershipFilter docfilter.MembershipFilter
+	MembershipCount  uint64
 	// HasMembershipFilter distinguishes an exact empty key set from the
 	// absence of a runtime membership predicate (for example RF PASS).
 	HasMembershipFilter bool
@@ -185,11 +189,4 @@ type IterativeSearchHooks interface {
 	// its target, or the caps or the index are exhausted. got is the rows of prev for a
 	// search that restarts each round, and of all rounds for one that continues.
 	NextRound(spec *plan.IndexSearchScan, req Request, stats SearchStats, prev Round, got uint64) (Round, bool)
-}
-
-// CandidateBudgetHooks optionally sizes the candidate budget of a scan whose
-// results are post-filtered (IndexSearchScan.PostFilterOverFetch). Without it
-// the budget is overfetch.FilteredPostModeLimit(resultLimit).
-type CandidateBudgetHooks interface {
-	PostFilterCandidateBudget(resultLimit uint64) uint64
 }

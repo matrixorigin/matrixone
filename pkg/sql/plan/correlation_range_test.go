@@ -27,6 +27,67 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Ranking must see a single invocation's matches, even when all outer
+// parameters are distinct. Only the reduced decision is joined back.
+func TestQuantifiedRankingDomain(t *testing.T) {
+	sql := `SELECT o.N_NATIONKEY IN (SELECT ROW_NUMBER() OVER (ORDER BY i.N_NATIONKEY)
+        FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY) FROM NATION o`
+	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+	require.NoError(t, err)
+	q := p.GetQuery()
+	require.NoError(t, q.ValidateCorrelation())
+	require.NotNil(t, q.Correlation)
+	require.Len(t, q.Correlation.Programs, 1)
+	outer := &planpb.Query{Nodes: q.Nodes, Steps: []int32{q.Steps[q.Correlation.MainOutputStep]}}
+	require.Zero(t, reachableNodeTypeCount(outer, planpb.Node_WINDOW))
+	inner := &planpb.Query{Nodes: q.Nodes, Steps: []int32{q.Correlation.Programs[0].RootNode}}
+	require.Equal(t, 1, reachableNodeTypeCount(inner, planpb.Node_WINDOW))
+	require.Zero(t, reachableNodeTypeCount(inner, planpb.Node_JOIN))
+	require.Equal(t, 1, reachableNodeTypeCount(outer, planpb.Node_AGG))
+}
+
+// A correct answer on a tiny table alone would also pass if every quantified
+// comparison were executed by reopening its inner relation for each row.
+func TestQuantifiedAggregatePlans(t *testing.T) {
+	for _, tc := range []struct {
+		name, subquery string
+		dependent      bool
+	}{
+		{"singleton equality", "SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"independent grouped input", "SELECT MAX(t.m) FROM (SELECT N_REGIONKEY, MIN(N_NATIONKEY) m FROM NATION GROUP BY N_REGIONKEY) t WHERE t.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"redundant pagination", "SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY LIMIT 1", false},
+		{"singleton range", "SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", false},
+		{"distinct range", "SELECT COUNT(DISTINCT i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", false},
+		{"volatile distinct range", "SELECT COUNT(DISTINCT RAND()) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", true},
+		{"group in CTE", "WITH q AS (SELECT MIN(i.N_NATIONKEY) m FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_REGIONKEY) SELECT m FROM q", false},
+		{"null-safe partition", "SELECT MIN(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<=>o.N_REGIONKEY GROUP BY i.N_REGIONKEY", false},
+		{"equality partition", "SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"whole groups", "SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_REGIONKEY", false},
+		{"split groups", "SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"missing group rejected", "SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)>0", false},
+		{"missing group retained", "SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY HAVING COUNT(*)=0", true},
+		{"unsupported empty value", "SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(CAST(i.N_NATIONKEY AS UNSIGNED))) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"matched groups", "SELECT JSON_LENGTH(JSON_OBJECTAGG(i.N_NAME,i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY GROUP BY i.N_NAME", false},
+		{"matched result", "SELECT ABS(MIN(i.L_ORDERKEY)) FROM LINEITEM i WHERE i.L_SUPPKEY=o.N_REGIONKEY GROUP BY i.L_SUPPKEY", false},
+		{"matched argument", "SELECT MAX(ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"matched aggregate", "SELECT AVG(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", false},
+		{"volatile aggregate", "SELECT MAX(RAND()) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY", true},
+		{"fallible ranking", "SELECT RANK() OVER (ORDER BY ABS(i.N_NATIONKEY)) FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY", true},
+		{"paged ranking", "SELECT DENSE_RANK() OVER (ORDER BY i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY LIMIT 1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "SELECT o.N_NATIONKEY IN (" + tc.subquery + ") FROM NATION o"
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.Equal(t, tc.dependent, q.Correlation != nil)
+			if tc.dependent {
+				require.NoError(t, q.ValidateCorrelation())
+			}
+		})
+	}
+}
+
 func TestRangeScalarCompleteRelation(t *testing.T) {
 	for _, tc := range []struct{ name, sql string }{
 		{"guarded row operand", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END FROM NATION o`},
@@ -343,6 +404,42 @@ func TestRangeScalarPaginationProjectionLineageDiamond(t *testing.T) {
 			ctx := &BindContext{bindings: []*Binding{{tag: 10}}}
 			sub := &planpb.SubqueryRef{Typ: planpb.SubqueryRef_SCALAR, NodeId: 24, RowSize: 1}
 			require.Equal(t, correlated, b.rangeScalarNeedsDependent(0, sub, ctx, false))
+		})
+	}
+}
+
+// Exercise actual SQL binding, final projection pruning, and join ordering.
+// Merely finding a non-dependent plan would also accept a full pair expansion.
+func TestRangeCountPartialAggregation(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		partial     bool
+	}{
+		{"scalar", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<o.N_REGIONKEY", true},
+		{"grouped", "COUNT(*) FROM LINEITEM i WHERE i.L_SUPPKEY<=o.N_REGIONKEY GROUP BY i.L_LINENUMBER", true},
+		{"unique group key", "COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY GROUP BY i.N_NATIONKEY", false},
+		{"unique key", "COUNT(*) FROM NATION i WHERE i.N_NATIONKEY>o.N_NATIONKEY", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "SELECT o.N_NATIONKEY FROM NATION o WHERE o.N_NATIONKEY IN (SELECT " + tc.input + ")"
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.Nil(t, q.Correlation)
+			n := firstReachableNode(q, planpb.Node_AGG)
+			require.NotNil(t, n)
+			join := q.Nodes[n.Children[0]]
+			require.Equal(t, planpb.Node_JOIN, join.NodeType)
+			var partial bool
+			for _, id := range join.Children {
+				partial = partial || q.Nodes[id].NodeType == planpb.Node_AGG
+			}
+			require.Equal(t, tc.partial, partial)
+			if join.JoinType == planpb.Node_LEFT {
+				for _, g := range n.GroupBy {
+					require.NotEqual(t, int32(types.T_varchar), g.Typ.Id, "unused N_NAME and N_COMMENT must not cross the join")
+				}
+			}
 		})
 	}
 }

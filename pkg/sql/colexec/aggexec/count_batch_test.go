@@ -71,13 +71,7 @@ func TestCountBatchDenseState(t *testing.T) {
 			}
 			// Preserve existing int64 addition at the wrap boundary as well as
 			// chunk/offset/skip handling. Expected counts do not use BatchFill.
-			var state *aggExec
-			switch typed := exec.(type) {
-			case *countStarExec:
-				state = &typed.aggExec
-			case *countColumnExec:
-				state = &typed.aggExec
-			}
+			state := &exec.(*groupAggExec).aggExec
 			chunkArr[int64](state.state[0].vecs[0])[0] = math.MaxInt64
 			want := make([]int64, count)
 			want[0] = math.MaxInt64

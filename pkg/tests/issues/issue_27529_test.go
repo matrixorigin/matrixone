@@ -423,32 +423,36 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 					require.Equal(t, int64(3), sum)
 				})
 			}
-			for _, pred := range []string{"i.j = o.f", "o.f = i.j", "i.j <=> o.f", "o.f <=> i.j", "i.id > 0 and i.j = o.f"} {
-				t.Run("window "+pred, func(t *testing.T) {
-					query := "select exists(select row_number() over(order by i.id) as rn from " + inner +
-						" where " + pred + " having rn=2) from " + outer
-					var got bool
-					err := db.QueryRowContext(ctx, query).Scan(&got)
-					if err == nil {
-						t.Logf("unrejected correlated window returned %t", got)
-					}
-					var sqlErr *mysqlDriver.MySQLError
-					require.ErrorAs(t, err, &sqlErr)
-					require.Equal(t, uint16(moerr.ErrNYI), sqlErr.Number)
-					require.Contains(t, sqlErr.Message, "correlated window with mixed JSON/numeric predicates")
-				})
-			}
-			for _, query := range []string{
-				"select exists(select row_number() over(order by i.id) as rn from " + inner + " where cast(i.j as float)=o.f having rn=2) from " + outer,
-				"select exists(select row_number() over(order by i.id) as rn from " + inner + " join " + outer + " on i.j=o.f having rn=2)",
-				"select exists(select row_number() over(order by i.id) as rn from " + inner + " where cast('16777216' as json)=o.f having rn=2) from " + outer,
+			// Both JSON numbers match the same FLOAT32 value. Filtering out id 1
+			// must leave id 2 at rank 1, even though it ranked second globally.
+			for _, tc := range []struct {
+				pred string
+				want bool
+			}{
+				{"i.j = o.f", true},
+				{"o.f = i.j", true},
+				{"i.j <=> o.f", true},
+				{"o.f <=> i.j", true},
+				{"i.id > 0 and i.j = o.f", true},
+				{"case when i.id = 2 then i.j end = o.f", false},
+				{"cast(i.j as float)=o.f", true},
+				{"cast('16777216' as json)=o.f", true},
 			} {
-				t.Run("safe window "+query, func(t *testing.T) {
+				t.Run("window "+tc.pred, func(t *testing.T) {
+					query := "select exists(select row_number() over(order by i.id) as rn from " + inner +
+						" where " + tc.pred + " having rn=2) from " + outer
 					var got bool
 					require.NoError(t, db.QueryRowContext(ctx, query).Scan(&got))
-					require.True(t, got)
+					require.Equal(t, tc.want, got)
 				})
 			}
+			t.Run("window noncorrelated join", func(t *testing.T) {
+				query := "select exists(select row_number() over(order by i.id) as rn from " + inner +
+					" join " + outer + " on i.j=o.f having rn=2)"
+				var got bool
+				require.NoError(t, db.QueryRowContext(ctx, query).Scan(&got))
+				require.True(t, got)
+			})
 			t.Run("single value group by proof", func(t *testing.T) {
 				conn, err := db.Conn(ctx)
 				require.NoError(t, err)

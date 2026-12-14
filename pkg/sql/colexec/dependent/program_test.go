@@ -16,6 +16,8 @@ package dependent_test
 
 import (
 	"context"
+	"math"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -29,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -57,7 +60,7 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, previous)
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion119)
 	optimizer := plan2.NewMockOptimizer(true, proc)
-	stmts, err := mysql.Parse(proc.Ctx, `SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1`, 1)
+	stmts, err := mysql.Parse(proc.Ctx, `SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1 LIMIT 5`, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
 	p, err := plan2.BuildPlan(optimizer.CurrentContext(), stmts[0], false, nil)
@@ -105,6 +108,10 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Empty(t, opened)
+	// Demanding a limit or row expression for the first time is not an error.
+	var reports atomic.Int64
+	defer errutil.SetErrorReporter(errutil.GetReportErrorFunc())
+	errutil.SetErrorReporter(func(context.Context, error, int) { reports.Add(1) })
 	for range 2 {
 		func() {
 			op := &dependent.Operator{Template: template}
@@ -146,4 +153,148 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 		}()
 	}
 	require.Equal(t, map[int32]int{0: 2, 1: 8, 3: 6}, opened)
+	require.Zero(t, reports.Load())
+}
+
+func TestDependentPaginationBounds(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	nullableBound := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_uint64)},
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+	}
+	one := plan2.MakePlan2Uint64ConstExprWithType(1)
+	maxBound := plan2.MakePlan2Uint64ConstExprWithType(math.MaxUint64)
+	valueType := plan.Type{Id: int32(types.T_int32)}
+	for _, tc := range []struct {
+		name          string
+		limit, offset *plan.Expr
+		want          []int32
+	}{
+		{"null limit", nullableBound, nil, nil},
+		{"null limit with offset", nullableBound, one, nil},
+		{"null offset", nil, nullableBound, []int32{10, 20}},
+		{"null offset with limit", one, nullableBound, []int32{10}},
+		{"both null", nullableBound, nullableBound, nil},
+		{"non-null control", one, one, []int32{20}},
+		{"maximum limit", maxBound, one, []int32{20}},
+		{"maximum offset", one, maxBound, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &plan.Query{
+				StmtType: plan.Query_SELECT,
+				Steps:    []int32{0},
+				Nodes: []*plan.Node{{
+					NodeType:    plan.Node_VALUE_SCAN,
+					Limit:       tc.limit,
+					Offset:      tc.offset,
+					ProjectList: []*plan.Expr{plan2.GetColExpr(valueType, 0, 0)},
+				}},
+				Correlation: &plan.CorrelationSpec{Version: plan.CorrelationVersion, StepOwners: []uint32{0}},
+			}
+			template, err := dependent.Compile(proc.Ctx, q, func(*plan.Node) (dependent.SourceFactory, error) {
+				return func(_ *process.Process, allocation *mpool.MPool, _ *mpool.AllocationAccount) (dependent.Source, error) {
+					b := batch.NewWithSize(1)
+					b.Vecs[0] = vector.NewVec(types.T_int32.ToType(), allocation)
+					if err := vector.AppendFixedList(b.Vecs[0], []int32{10, 20}, nil, allocation); err != nil {
+						b.Clean(allocation)
+						return nil, err
+					}
+					b.SetRowCount(2)
+					return &testSource{batch: b, close: func() { b.Clean(allocation) }}, nil
+				}, nil
+			})
+			require.NoError(t, err)
+			execution, err := template.NewExecution(proc, proc.Mp())
+			require.NoError(t, err)
+			defer func() { require.NoError(t, execution.Close()) }()
+			var got []int32
+			for {
+				b, err := execution.Next(proc.Ctx)
+				require.NoError(t, err)
+				if b == nil {
+					break
+				}
+				got = append(got, vector.MustFixedColWithTypeCheck[int32](b.Vecs[0])...)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestDependentScalarNullLimitScope(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	budget, err := proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	registry, err := mpool.NewAllocationAccountRegistry(1, 1024)
+	require.NoError(t, err)
+	account, err := registry.OpenWithController(1<<26, budget)
+	require.NoError(t, err)
+	defer func() {
+		account.Seal()
+		_, err := registry.Finalize(account)
+		require.NoError(t, err)
+	}()
+
+	valueType := plan.Type{Id: int32(types.T_int32)}
+	for _, tc := range []struct {
+		name      string
+		limitNode int
+	}{
+		{"scalar result", 1},
+		{"materialized source step", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := &plan.DependentExpr{ProgramId: 1, OccurrenceId: 1, StageId: 1, Reducer: plan.SubqueryRef_SCALAR}
+			q := &plan.Query{
+				StmtType: plan.Query_SELECT,
+				Steps:    []int32{0, 1, 2},
+				Nodes: []*plan.Node{
+					{NodeType: plan.Node_VALUE_SCAN, NodeId: 0, ProjectList: []*plan.Expr{
+						{Typ: valueType, Expr: &plan.Expr_Dependent{Dependent: call}},
+					}},
+					{NodeType: plan.Node_SINK_SCAN, NodeId: 1, SourceStep: []int32{2},
+						ProjectList: []*plan.Expr{plan2.GetColExpr(valueType, 0, 0)}},
+					{NodeType: plan.Node_VALUE_SCAN, NodeId: 2,
+						ProjectList: []*plan.Expr{plan2.GetColExpr(valueType, 0, 0)}},
+				},
+				Correlation: &plan.CorrelationSpec{
+					Version:    plan.CorrelationVersion,
+					StepOwners: []uint32{0, 1, 1},
+					Programs:   []*plan.CorrelationProgram{{RootNode: 1, OutputTypes: []plan.Type{valueType}}},
+					Stages:     []*plan.CorrelationStage{{OwnerNode: 0, Kind: plan.CorrelationStage_INPUT}},
+				},
+			}
+			q.Nodes[tc.limitNode].Limit = &plan.Expr{
+				Typ:  plan.Type{Id: int32(types.T_uint64)},
+				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+			}
+			template, err := dependent.Compile(proc.Ctx, q, func(node *plan.Node) (dependent.SourceFactory, error) {
+				return func(_ *process.Process, allocation *mpool.MPool, _ *mpool.AllocationAccount) (dependent.Source, error) {
+					require.Zero(t, node.NodeId, "a zero-row page must not open its input")
+					b := batch.NewWithSize(0)
+					b.SetRowCount(1)
+					return &testSource{batch: b, close: func() { b.Clean(allocation) }}, nil
+				}, nil
+			})
+			require.NoError(t, err)
+			execution, err := template.NewExecution(proc, proc.Mp(), account)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, execution.Close()) }()
+			b, err := execution.Next(proc.Ctx)
+			if tc.limitNode == 1 {
+				require.EqualError(t, err, "internal error: invalid dependent limit bound")
+				require.Nil(t, b)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, b)
+			require.Equal(t, 1, b.RowCount())
+			require.True(t, b.Vecs[0].IsNull(0))
+			b, err = execution.Next(proc.Ctx)
+			require.NoError(t, err)
+			require.Nil(t, b)
+		})
+	}
 }

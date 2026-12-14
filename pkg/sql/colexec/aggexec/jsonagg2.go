@@ -139,10 +139,6 @@ func (exec *jsonArrayAggExec) bindRowFill(vectors []*vector.Vector) (func(group,
 	}, nil
 }
 
-func (exec *jsonArrayAggExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (exec *jsonArrayAggExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*jsonArrayAggExec)
 	if exec.allocation == nil && exec.distinct {
@@ -151,10 +147,6 @@ func (exec *jsonArrayAggExec) BatchMerge(next AggFuncExec, offset int, groups []
 		}
 	}
 	return exec.batchMergeArgs(&other.aggExec, offset, groups, false)
-}
-
-func (exec *jsonArrayAggExec) SetExtraInformation(_ any, _ int) error {
-	return nil
 }
 
 func (exec *jsonArrayAggExec) Flush() (_ []*vector.Vector, retErr error) {
@@ -346,10 +338,6 @@ func (exec *jsonObjectAggExec) bindRowFill(vectors []*vector.Vector) (func(group
 	}, nil
 }
 
-func (exec *jsonObjectAggExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (exec *jsonObjectAggExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*jsonObjectAggExec)
 	if exec.allocation == nil && exec.distinct {
@@ -358,10 +346,6 @@ func (exec *jsonObjectAggExec) BatchMerge(next AggFuncExec, offset int, groups [
 		}
 	}
 	return exec.batchMergeArgs(&other.aggExec, offset, groups, false)
-}
-
-func (exec *jsonObjectAggExec) SetExtraInformation(_ any, _ int) error {
-	return nil
 }
 
 func (exec *jsonObjectAggExec) Flush() (_ []*vector.Vector, retErr error) {

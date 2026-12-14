@@ -15,14 +15,15 @@ PostgreSQL. The functions can be user-defined or builtin:
 CREATE [OR REPLACE] AGGREGATE name (input_type [, ...]) (
     SFUNC       = sfunc,
     STYPE       = state_type | (state_type [, ...]),
-    COMBINEFUNC = combinefunc,
+    [ COMBINEFUNC = combinefunc, ]
     [ INITCOND  = initial_condition | (initial_condition [, ...]), ]
     [ FINALFUNC = finalfunc ]
 );
 ```
 
 A user-defined aggregate (UDA) runs on exactly the executor, operators, two-phase
-plans, spill and memory accounting that builtin aggregates use. Like a UDF, a UDA
+plans, spill and memory accounting that builtin aggregates use. A UDA without
+COMBINEFUNC gives up two-phase plans and spill (below). Like a UDF, a UDA
 differs from a builtin only in where it is defined (the catalog), how it is
 registered (when a statement is bound, not at process start) and how it is resolved
 (by catalog lookup). Everything after resolution is generic.
@@ -45,8 +46,14 @@ closed `switch` on compile-time ids. This RFC therefore has two parts:
 
 Decisions already taken:
 
-- COMBINEFUNC is mandatory. Without it an aggregate can neither spill nor run in two
-  phases (partial, then merge).
+- COMBINEFUNC is optional. An aggregate without it is accepted, but its partial
+  states cannot be merged, so:
+  - it never runs in two phases (partial, then merge). The planner runs it in one
+    stage on one worker, as it runs the percentiles and an ordered GROUP_CONCAT;
+  - it cannot spill. When its group operator crosses the memory budget, the query
+    fails with an out-of-memory error that names the aggregate and says it cannot
+    spill because it has no COMBINEFUNC. The operator does not spill the other
+    aggregates either: spill saves the whole operator state.
 - STYPE may be several columns. With `STYPE = (t1, t2, t3)`, COMBINEFUNC is
   `f(x1, x2, x3, y1, y2, y3) RETURNS (t1, t2, t3)`.
 - A function may return several values, declared `RETURNS (int, double)` or, with
@@ -216,7 +223,7 @@ type AggregateDef struct {
     State  []StateColumn        // N >= 1
     Init   []InitValue          // per state column: Zero, Null, or a constant
     Step   StepFunc             // required
-    Combine CombineFunc         // required
+    Combine CombineFunc         // nil: single stage, cannot spill (section 2.3)
     Final  FinalFunc            // nil: N == 1 and State[0].Type == Result; the column is the result
     Inverse StepFunc            // optional: sliding windows; nil = recompute the frame
     Props  AggregateProps
@@ -241,7 +248,7 @@ type FinalFunc   func(s *States, c int, out *vector.Vector) error
 type AggregateProps struct {
     EmptyResult     EmptyResultKind // replaces empty_result.go's id switch
     OrderSensitive  bool            // replaces aggregateDependsOnInputOrder's name list
-    SingleStage     bool            // replaces the ObjName single-stage gates; false for every UDA
+    SingleStage     bool            // replaces the ObjName single-stage gates; true when Combine is nil
     WindowMode      WindowMode      // cumulative / full-partition / sliding (needs Inverse)
     VarlenaGrowth   GrowthBound     // replaces per-aggregate preflight (section 2.3)
     StatsSeed       StatsSeedFunc   // optional: storage-statistics partials (section 3.2)
@@ -292,7 +299,8 @@ with its own merge, flush, serializer and preflight.
   operator passes the pre-evaluated int64 argument and the row counts in an
   optional `FillHints` struct, and the definition's Step decides whether it uses
   them.
-- **MergeGroup and spill reload.** They call `BatchMerge` = `Combine`.
+- **MergeGroup and spill reload.** They call `BatchMerge` = `Combine`. Neither
+  ever sees an aggregate without `Combine`: it runs in one stage and never spills.
 - **Window** uses `Step` (cumulative), `Step`+`Final` (full partition), or
   `Inverse` (sliding). It is described in section 2.5.
 - The COUNT(*) BulkFill fast path (group/exec2.go:604) and the membership witness
@@ -333,6 +341,13 @@ a declared property rather than by re-running the STEP logic:
   operator spills when the budget is crossed. That is the protocol saved-argument
   aggregates use today.
 
+Spill needs `Combine`: spilled partial states are merged back on reload. When an
+operator holds an aggregate without `Combine` and crosses its budget, it does not
+spill. It fails the query with an out-of-memory error that names the aggregate and
+says it cannot spill (no COMBINEFUNC). It must check this before it writes any
+spill file, so the failure leaves nothing to clean up beyond the normal cancel
+path.
+
 This deletes the per-aggregate preflight code (capacity_preflight.go:1804-3112).
 Today's generic preflight (capacity_preflight.go:44, 66) becomes the only
 implementation.
@@ -361,6 +376,13 @@ implementation.
   Every aggregate gets DISTINCT, and a UDA uses it unchanged:
   `my_agg(DISTINCT x)` needs no UDA-specific code. It lands in phase 1, because
   the aggregates ported there (COUNT, SUM, AVG, VAR) already support DISTINCT.
+- **Phase 1 runs the wrapper in the executor.** The `Distinct(def)` definition needs
+  the SavedArgs state kind, which lands in phase 3. Until then `groupAggExec` keeps
+  each group's distinct arguments itself and, at Flush, does the wrapper's work:
+  it runs `def.Step` over the group's distinct rows into a scratch state sized to
+  the chunk's groups, then `def.Final` (`flushDistinct`, groupagg.go). COUNT
+  counts the saved rows. Phase 3 moves this into `Distinct(def)` unchanged in
+  behavior.
 - **Deleted:** `distinctHash` (distinct.go) and its refusal to merge (D8), the three
   group_concat DISTINCT mechanisms, and the `isDistinct` override on group_concat
   and json agg.
@@ -412,6 +434,26 @@ func RegisterAggregate(fid int32, f AggregateFactory)
   Combine.
 - **`SetExtraInformation` is deleted.**
 
+Phase 2 implements this as follows:
+
+- `plan.Function.agg_config` is an `AggregateConfig` message with a oneof:
+  group_concat (separator, ORDER BY keys), percentile (fraction, direction,
+  whether written WITHIN GROUP), quantile level, vector_matmul (topk, queries,
+  options) and ewm (decay and policies). `AggregateConfigType` is gone.
+- The config holds expressions, not values. A fraction or a decay can be a
+  prepared parameter, a variable or a real-time expression, and
+  `group_concat_max_len` and the GPU mode are session state. Compile evaluates the
+  config once per execution and encodes the bytes the pipeline ships; the
+  executor's `Configure([]byte)` decodes them. Plan walkers that reach
+  parameters (`VisitExprTree`, the parameter rules) and expression identity
+  (structural hash and equality) include the config.
+- The binder resolves a call with all its arguments, then moves the config out
+  (`SplitAggregateConfig`). From then on `Args` are the data arguments. Planner
+  rewrites rebind a function from its name and `Args`, so the catalog resolves
+  each configured aggregate from its data arguments too, to the same overload and
+  return type.
+- Statistics seeding is `SeedStatistics(value)` on the executor.
+
 ### 3.3 Properties instead of name rules
 
 Each planner and compile rule in D6 that asks "is this aggregate X" either becomes a
@@ -426,10 +468,36 @@ question about a property or keeps an explicit fid check:
 | `FullPartitionWindowAggregate` whitelist, window dispatch by name | `Props.WindowMode` |
 | `PlanGroupAggregates` AVG→SUM+COUNT sharing | AVG's definition declares that its state is SUM's state plus COUNT's state. The planner shares identical state columns between aggregates in one node, and `avgFinalFor` goes away |
 
+Phase 2 keeps these properties in a table keyed by aggregate id
+(`aggexec.TraitsOf`), not in an `AggregateDef`: the definition arrives with the
+Object/SavedArgs port in phase 3, and the table moves into it then.
+
+AVG state sharing is done in phase 2 without waiting for that. AVG's definition
+keeps SUM's state, in SUM's type for every argument type, plus a count, so AVG and
+SUM overflow alike. Before, AVG chose its own accumulator: int64 for INT where SUM
+uses Decimal128, Decimal128 for DECIMAL(17..28) where SUM uses Decimal256, and
+Decimal256 for an integer with a constant expression's precision. `finishAvg` is
+AVG's one finalization, and `avgFinalFor` is gone. Since the states are the same,
+a group operator may finish an AVG without DISTINCT from a SUM and a COUNT
+(`PlanGroupAggregates`), and does so where that is faster: when SUM over the
+argument has a count-free executor (`groupSum64`, `groupSum128`), or when the query
+already has that SUM. Otherwise the AVG executor, which fills the sum and the
+count in one pass, is faster; it fills a decimal sum in an int64 until the sum
+overflows, as SUM's executor does. BenchmarkAvgQuery compares both for each
+argument type. AVG over DECIMAL(17..28) now pays for SUM's Decimal256 state.
+
 Rewrites that are semantically about one builtin stay. Examples are COUNT(*)
 witness, MIN/MAX via statistics and `left_join_count`. They switch on **fid**, not
 on ObjName, so a UDA can never be mistaken for them. CREATE AGGREGATE also refuses
 builtin function names (section 5.2).
+
+Phase 2 implements this with `plan.BuiltinFunctionID` and `plan.IsBuiltinFunction`.
+They read the id from `Func.Obj` and refuse a routine call. Rules that look at an
+unbound call, such as the rollup cost estimates, resolve the name once with
+`function.GetAggregateFunctionIdByName` and switch on the id, so aliases (`std`,
+`variance`) share one answer. Name checks that remain are the binder's, before a call
+is resolved, and the switches over scalar and aggregate names together that decide
+result types.
 
 ## 4. Multi-value returns in CREATE FUNCTION
 
@@ -577,6 +645,8 @@ CREATE AGGREGATE my_avg2 (double) (
     SFUNC = avg_step, STYPE = (double, bigint), COMBINEFUNC = avg_combine,
     FINALFUNC = '/', INITCOND = (0, 0)
 );
+-- no COMBINEFUNC: one stage, no spill
+CREATE AGGREGATE my_last (bigint) (SFUNC = last_step, STYPE = bigint);
 DROP AGGREGATE [IF EXISTS] my_avg (double);
 ```
 
@@ -586,7 +656,7 @@ these shapes. Every `s` and `a` below is a type:
 | Function | Called as | Must return | Required |
 |---|---|---|---|
 | SFUNC | `sfunc(s1..sN, a1..aM)` | exactly `(s1..sN)` | yes |
-| COMBINEFUNC | `combinefunc(s1..sN, s1..sN)`: state x, then state y | exactly `(s1..sN)`, the merged state | **yes** (refused without it) |
+| COMBINEFUNC | `combinefunc(s1..sN, s1..sN)`: state x, then state y | exactly `(s1..sN)`, the merged state | no; without it the aggregate runs in one stage and cannot spill (section 5.5) |
 | FINALFUNC | `finalfunc(s1..sN)` | one column `r`, which is the result type | required unless N == 1; without it the result type is `s1` |
 
 **Which functions may be referenced.**
@@ -658,6 +728,7 @@ SORTOP, PARALLEL, ordered-set aggregates and `agg(x ORDER BY y)`.
    "finalfunc":   {"builtin": "/", "arg_types": ["DOUBLE","BIGINT"]}}
   ```
 
+  An aggregate without COMBINEFUNC has no `combinefunc` key.
   A UDF reference stores `db`, `name` and the resolved signature. A builtin
   reference stores the builtin's name and the argument types it was resolved
   with. Builtin ids are not stored: the name and types re-resolve to the same
@@ -707,8 +778,8 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
 - **Binding a UDA call.**
   - `BindAggFunc` casts the arguments to the input types, with the cast-cost rules
     `ResolveUdf` uses for overloads.
-  - It binds the three function calls as ordinary calls over synthetic column
-    references. A builtin reference goes through the normal builtin function
+  - It binds the function calls (two when COMBINEFUNC is absent) as ordinary
+    calls over synthetic column references. A builtin reference goes through the normal builtin function
     binding (`function.GetFunctionByName`, with its implicit casts), and so does an
     operator such as `'+'`. A UDF reference goes through the existing
     `bindFuncExprImplUdf`: a SQL body is expanded as a macro, Python becomes a
@@ -716,7 +787,7 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
     constant. No builtin-specific or language-specific aggregate code is added.
     - SFUNC over `$0..$N+M-1`, which are the state columns followed by the
       arguments.
-    - COMBINEFUNC over `$0..$2N-1`.
+    - COMBINEFUNC over `$0..$2N-1`, when it is given.
     - FINALFUNC over `$0..$N-1`.
   - It records plan dependencies (`recordRoutinePlanDependency`) for the aggregate's
     revision and the revision of each referenced UDF, so cached plans are
@@ -736,7 +807,7 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
     repeated Type state_types = 2;
     repeated Expr initcond = 3;           // constants, already cast
     Expr sfunc = 4;                       // N values, over state ++ args column refs
-    Expr combinefunc = 5;                 // N values, over state ++ state
+    Expr combinefunc = 5;                 // optional: N values, over state ++ state
     Expr finalfunc = 6;                   // optional
     bool sfunc_strict = 7;
     bool combinefunc_strict = 8;
@@ -756,7 +827,7 @@ returns an ordinary `AggregateDef`:
 - **State:** N Typed columns. **Init:** the INITCOND constants.
 - **Final:** evaluates FINALFUNC over the state columns of a chunk.
 - **Combine:** evaluates COMBINEFUNC over `(dst rows, src rows)` and writes the N
-  outputs back into dst.
+  outputs back into dst. Without COMBINEFUNC, Combine is nil.
 - **Step.** Rows of one batch may share a group, and the semantics are sequential
   per group. Let `m` be the largest number of rows any group has in the batch.
   - `m == 1`: one SFUNC call over `(state[groups[i]], row i)` writes the new states
@@ -774,11 +845,17 @@ returns an ordinary `AggregateDef`:
     reduction: no COMBINE call is made for them, and the other side is copied.
     Strict COMBINE uses the same identity rule for NULL states (section 5.1).
 
-  This is correct when COMBINE is associative and agrees with SFUNC,
-  `combine(s, sfunc(init, x)) = sfunc(s, x)`. PostgreSQL requires the same of a
-  combine function for parallel aggregation, and the two-phase plan relies on the
-  same law anyway. Because only adjacent states merge, row order within a batch is
-  preserved. Across batches and CNs the order is unspecified, as for any aggregate
+  Without COMBINEFUNC, `m > 1` takes `m` rounds instead: round k makes one SFUNC
+  call over `(state[g], row)` for the k-th row of every group g that has at least
+  k rows in the batch, and writes the new states back. That is sequential per
+  group and needs no combine law, but it costs `m` calls per batch; with one
+  group (no GROUP BY) that is one call per row.
+
+  With COMBINEFUNC, the reduction is correct when COMBINE is associative and
+  agrees with SFUNC, `combine(s, sfunc(init, x)) = sfunc(s, x)`. PostgreSQL
+  requires the same of a combine function for parallel aggregation, and the
+  two-phase plan relies on the same law anyway. Because only adjacent states
+  merge, row order within a batch is preserved. Across batches and CNs the order is unspecified, as for any aggregate
   without ORDER BY.
 
 Props for a UDA:
@@ -786,7 +863,7 @@ Props for a UDA:
 - `EmptyResult: Unsupported`, so the planner does not synthesize an empty-input
   value from user code;
 - `OrderSensitive: false`;
-- `SingleStage: false`;
+- `SingleStage`: false with COMBINEFUNC, true without it;
 - `WindowMode: cumulative | full partition` (sliding recomputes the frame);
 - `VarlenaGrowth: Unbounded` if any state column is varlena.
 
@@ -922,6 +999,11 @@ contract.**
   - strict rules against PostgreSQL's documented behaviour: NULL rows skipped,
     first input becomes the state, strict COMBINE with NULL states, a strict
     SFUNC with N > 1 and no INITCOND refused;
+  - without COMBINEFUNC: the Step rounds against the oracle with m = 1, m = batch
+    and mixed; the plan is single-stage on a multi-CN launch (no partial/merge
+    pair); crossing a small memory budget fails the query with the cannot-spill
+    out-of-memory error and writes no spill file, while the same query with a
+    COMBINEFUNC spills and succeeds;
   - builtin references: operators by symbol (`'+'`), `'PLUS'` rejected as
     unknown, named builtins bare and quoted in any letter case (`greatest`,
     `'GREATEST'`), `'div'` meaning integer division, implicit argument casts,
@@ -947,8 +1029,9 @@ SavedArgs.
 - A UDA's per-batch cost is several user-code calls (SFUNC plus up to ⌈log₂ m⌉+1
   COMBINE rounds when groups repeat within a batch). That is still vectorized, and
   far cheaper than row-at-a-time invocation.
-- Requiring COMBINEFUNC rejects aggregates that PostgreSQL accepts. It is required
-  for spill and two-phase execution, and every useful aggregate has one.
+- An aggregate without COMBINEFUNC runs in one stage on one worker, takes up to
+  `m` SFUNC calls per batch, and fails a query that would need to spill. Users who
+  care about scale must supply a COMBINEFUNC; the cannot-spill error says so.
 
 # Rationale / Alternatives
 
@@ -957,11 +1040,17 @@ SavedArgs.
   every D6 rule wrong for UDAs. It is rejected by the requirement that UDAs use the
   builtin framework.
 - **Row-at-a-time SFUNC.** This is simple and exact without the combine law, but it
-  needs one language call per row. With COMBINEFUNC mandatory, the combine law is
-  required anyway, so the vectorized adapter costs nothing in generality.
+  needs one language call per row. When COMBINEFUNC is given, the combine law is
+  required anyway for two-phase plans and spill, so the vectorized adapter costs
+  nothing in generality.
 - **Per-group rounds (the k-th row of every group in round k).** This is exact
   without the combine law. It needs m SFUNC calls per batch, and m = 8,192 with no
-  GROUP BY. It is rejected for the same reason.
+  GROUP BY. It is used only for an aggregate without COMBINEFUNC, where the
+  pairwise reduction is not available.
+- **Requiring COMBINEFUNC.** This keeps every UDA two-phase and spillable, but it
+  rejects aggregates that PostgreSQL accepts, including ones whose state has no
+  natural merge. Accepting them single-stage and failing on spill is the smaller
+  restriction.
 - **Allowing only UDFs as transition functions.** This is simpler to specify, but
   it forces users to wrap `+` or `greatest` in a UDF, which is slower and adds
   catalog dependencies. Binding references as ordinary calls makes builtins free.

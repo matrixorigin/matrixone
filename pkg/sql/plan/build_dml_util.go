@@ -118,6 +118,7 @@ type dmlPlanCtx struct {
 	// whose base-table delete is owned by another operator (modern REPLACE).
 	// Recursive child actions still build their normal delete/update branches.
 	skipTargetDelete               bool
+	cascadeClosureResolved         bool
 	preserveUpdateSourceProjection bool
 	// fkSetNullColumns records columns that are unconditionally NULL in every
 	// row of this recursive FK update source. An index representation that
@@ -1003,7 +1004,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	// DELETE-driven updates lock their referenced keys during match discovery.
 	isUpdate := delCtx.updateColLength > 0
 	resolvedUpdate := isUpdate && builder.deleteFKActions != nil
-	if delCtx.isFkRecursionCall && len(delCtx.tableDef.RefChildTbls) > 0 && !resolvedUpdate {
+	if delCtx.isFkRecursionCall && len(delCtx.tableDef.RefChildTbls) > 0 && !resolvedUpdate && !delCtx.cascadeClosureResolved {
 		lockedSourceID := appendDeleteSourceScan()
 		lockTag := delCtx.sourceTag
 		var err error
@@ -1169,7 +1170,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 
 	// if some table references to this table
-	if enabled && len(delCtx.tableDef.RefChildTbls) > 0 {
+	if enabled && len(delCtx.tableDef.RefChildTbls) > 0 && !delCtx.cascadeClosureResolved {
 		nameTypMap := make(map[string]*plan.Type)
 		idNameMap := make(map[uint64]string)
 		nameIdxMap := make(map[string]int32)
@@ -2632,22 +2633,8 @@ func appendSelfReferCascadeSource(
 	builder.preserveSinkProjection[recursiveSinkID] = struct{}{}
 	recursiveSourceStep := builder.appendStep(recursiveSinkID)
 
-	cteScanID := builder.appendNode(&Node{
-		NodeType: plan.Node_RECURSIVE_CTE,
-		SourceStep: []int32{
-			initialSourceStep,
-			recursiveSourceStep,
-		},
-		ProjectList:            getProjectionByLastNodeWithTag(builder, initialSinkID, cteTag),
-		BindingTags:            []int32{cteTag},
-		RecursiveUnionDistinct: true,
-	}, bindCtx)
-	cteSourceStep := int32(len(builder.qry.Steps))
-	builder.qry.Nodes[recursiveScanID].SourceStep[0] = cteSourceStep
-	cteSinkID := appendSinkNodeWithTag(builder, bindCtx, cteScanID, cteTag)
-	builder.qry.Nodes[cteSinkID].RecursiveSink = true
-	builder.preserveSinkProjection[cteSinkID] = struct{}{}
-	cteSourceStep = builder.appendStep(cteSinkID)
+	cteSourceStep := builder.finishTaggedCascadeClosure(bindCtx, cteTag,
+		[]int32{initialSourceStep, recursiveSourceStep}, []int32{recursiveScanID})
 
 	lastNodeID := builder.appendTaggedSinkScan(bindCtx, cteSourceStep, cteTag)
 	if builder.preserveScanProjection == nil {
@@ -2667,6 +2654,24 @@ func appendSelfReferCascadeSource(
 	lastNodeID = appendSinkNodeWithTag(builder, bindCtx, lastNodeID, cteTag)
 	builder.preserveSinkProjection[lastNodeID] = struct{}{}
 	return lastNodeID, nil
+}
+
+// finishTaggedCascadeClosure gives self and cross-table cascades the same
+// recursive UNION DISTINCT output and feedback wiring.
+func (builder *QueryBuilder) finishTaggedCascadeClosure(bindCtx *BindContext, tag int32, steps, feedback []int32) int32 {
+	anchor := builder.qry.Steps[steps[0]]
+	read := builder.appendNode(&Node{
+		NodeType: plan.Node_RECURSIVE_CTE, SourceStep: steps, RecursiveUnionDistinct: true,
+		ProjectList: getProjectionByLastNodeWithTag(builder, anchor, tag), BindingTags: []int32{tag},
+	}, bindCtx)
+	sink := appendSinkNodeWithTag(builder, bindCtx, read, tag)
+	builder.qry.Nodes[sink].RecursiveSink = true
+	builder.preserveSinkProjection[sink] = struct{}{}
+	source := builder.appendStep(sink)
+	for _, scan := range feedback {
+		builder.qry.Nodes[scan].SourceStep[0] = source
+	}
+	return source
 }
 
 // appendSelfReferCascadeSourceLocal builds the legacy DELETE recursive branch

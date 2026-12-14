@@ -780,10 +780,11 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 			},
 		}
 
-		// pushdown limit; the search over-fetches for the candidates the base-table join drops
+		// pushdown limit; a fulltext search over-fetches for the candidates the base-table join
+		// drops, a fulltext2 search asks for the limit (2026-12-11)
 		if limitExpr != nil {
 			curr_ftnode.IndexSearchScan.CandidateLimit = DeepCopyExpr(limitExpr)
-			curr_ftnode.IndexSearchScan.PostFilterOverFetch = true
+			curr_ftnode.IndexSearchScan.PostFilterOverFetch = !catalog.IsFullText2IndexAlgo(idxdef.IndexAlgo)
 		}
 		if i == 0 {
 			drivingSearchID = curr_ftnode_id
@@ -1700,7 +1701,6 @@ func (builder *QueryBuilder) pushJoinFulltext2ScoreLimitFromSort(sortNode *plan.
 		return
 	}
 	spec.CandidateLimit = bound
-	spec.PostFilterOverFetch = true
 }
 
 // probeSpineNodeIDs returns the nodes reached from nodeID through the probe
@@ -3242,7 +3242,7 @@ func (builder *QueryBuilder) aggOutputInvariantToMatcherFilter(aggNode *plan.Nod
 	}
 	for _, agg := range aggNode.AggList {
 		fn := agg.GetF()
-		if fn == nil || fn.Func == nil || !safeAggForFullTextDriver(fn.Func.ObjName) || len(fn.Args) != 1 {
+		if !safeAggForFullTextDriver(fn) || len(fn.Args) != 1 {
 			return false
 		}
 		m, safe := wrappedMatchDropSafe(fn.Args[0])
@@ -3276,8 +3276,8 @@ func (builder *QueryBuilder) aggOutputInvariantToMatcherFilter(aggNode *plan.Nod
 // an absent/0 relevance, changing neither the max nor the sum). MIN/AVG/COUNT do NOT -- MIN(match)>0
 // means EVERY row in the group matches, and AVG/COUNT change value once the non-matchers are dropped
 // -- so those are left to raise 20105 rather than being silently filtered to matchers.
-func safeAggForFullTextDriver(name string) bool {
-	return name == "max" || name == "sum"
+func safeAggForFullTextDriver(fn *plan.Function) bool {
+	return IsBuiltinFunction(fn, function.MAX, function.SUM)
 }
 
 // getFullTextMatchFromAggHaving collects the fulltext_match inside a MAX/SUM aggregate that a
@@ -3311,7 +3311,7 @@ func (builder *QueryBuilder) getFullTextMatchFromAggHaving(havingPreds []*plan.E
 				aggfn = unwrapMonotoneScalar(aggNode.AggList[col.ColPos]).GetF()
 			}
 		}
-		if aggfn == nil || aggfn.Func == nil || !safeAggForFullTextDriver(aggfn.Func.ObjName) || len(aggfn.Args) != 1 {
+		if !safeAggForFullTextDriver(aggfn) || len(aggfn.Args) != 1 {
 			return nil
 		}
 		return monotoneWrappedFullTextMatch(aggfn.Args[0])

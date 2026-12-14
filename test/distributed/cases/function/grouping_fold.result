@@ -143,6 +143,14 @@ null  ¦  1  ¦  15
 select a, count(*) from te group by a with rollup;
 ➤ a[4,32,0]  ¦  count(*)[-5,64,0]
 set session rollup_algorithm = 'HASH';
+select b from t group by grouping sets ((b), ()) order by abs(sum(b)) desc, b;
+➤ b[4,32,0]  𝄀
+null  𝄀
+5  𝄀
+4  𝄀
+3  𝄀
+2  𝄀
+1
 select k, id, grouping(k), grouping(id), count(*) from tpk group by id, k with rollup order by grouping(k), grouping(id), id;
 ➤ k[4,32,0]  ¦  id[4,32,0]  ¦  grouping(k)[-5,64,0]  ¦  grouping(id)[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
 30  ¦  1  ¦  0  ¦  0  ¦  1  𝄀

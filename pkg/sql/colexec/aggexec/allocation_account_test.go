@@ -139,7 +139,7 @@ func TestAllocationAccountSupportedAggregateFamilies(t *testing.T) {
 			require.NoError(t, err)
 			if tc.id == AggIdOfApproxPercentile ||
 				tc.id == AggIdOfPercentileCont || tc.id == AggIdOfPercentileDisc {
-				require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+				require.NoError(t, exec.Configure([]byte("0.5")))
 			}
 
 			require.NoError(t, exec.GroupGrow(1))
@@ -399,8 +399,7 @@ func TestAccountedOrderedGroupConcatSortsDeduplicatesAndMerges(t *testing.T) {
 					emptyNull: true,
 				}
 				exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
-				require.NoError(t, exec.SetExtraInformation(
-					testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|"), 0))
+				require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 				require.NoError(t, exec.SetAllocationAccount(allocation))
 				require.NoError(t, exec.GroupGrow(1))
 				return exec
@@ -459,8 +458,7 @@ func TestAccountedOrderedGroupConcatPreflightsNullOrderStorage(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}, ",").(*groupConcatExec)
-	require.NoError(t, exec.SetExtraInformation(
-		testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|"), 0))
+	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 	require.NoError(t, exec.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(1))
 
@@ -520,8 +518,7 @@ func TestAccountedOrderedGroupConcatFinalizationExactCap(t *testing.T) {
 			retType:   types.T_text.ToType(),
 			emptyNull: true,
 		}, ",").(*groupConcatExec)
-		require.NoError(t, exec.SetExtraInformation(
-			testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|"), 0))
+		require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 
 		valueVector := buildVarlenVec(
@@ -720,7 +717,7 @@ func TestAccountedOpaqueSpillStateReplacementReleasesPreviousState(t *testing.T)
 					mp, tc.id, false, allocation, nil, tc.param)
 				require.NoError(t, err)
 				if tc.extra != nil {
-					require.NoError(t, exec.SetExtraInformation(tc.extra, 0))
+					require.NoError(t, exec.Configure(tc.extra))
 				}
 				require.NoError(t, exec.GroupGrow(rows))
 				if populated {
@@ -762,7 +759,7 @@ func TestAccountedOpaqueSpillStateReplacementReleasesPreviousState(t *testing.T)
 				mp, tc.id, false, allocation, nil, tc.param)
 			require.NoError(t, err)
 			if tc.extra != nil {
-				require.NoError(t, target.SetExtraInformation(tc.extra, 0))
+				require.NoError(t, target.Configure(tc.extra))
 			}
 			codec := target.(SpillStateCodec)
 			require.NoError(t, codec.UnmarshalSpillFromReader(
@@ -894,7 +891,7 @@ func TestAccountedApproxPercentilePreflightAndSpillRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	owner := exec.(AllocationAccountOwner)
 	require.NoError(t, owner.SetAllocationAccount(allocation))
-	require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, exec.Configure([]byte("0.5")))
 	require.NoError(t, exec.PreAllocateGroups(1))
 	require.NoError(t, exec.(BatchCapacityPreflight).PreflightBatchFill(
 		0, groups, []*vector.Vector{input}))
@@ -912,7 +909,7 @@ func TestAccountedApproxPercentilePreflightAndSpillRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	restoredOwner := restored.(AllocationAccountOwner)
 	require.NoError(t, restoredOwner.SetAllocationAccount(allocation))
-	require.NoError(t, restored.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, restored.Configure([]byte("0.5")))
 	require.NoError(t, restored.(SpillStateCodec).UnmarshalSpillFromReader(
 		bytes.NewReader(encoded.Bytes()), mp))
 	resident, err := exec.Flush()
@@ -1047,7 +1044,7 @@ func TestAccountedApproxPercentileDuplicateTargetMergePreflight(t *testing.T) {
 		require.NoError(t, owner.SetAllocationAccount(allocation))
 	}
 	for _, exec := range []AggFuncExec{target, source} {
-		require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+		require.NoError(t, exec.Configure([]byte("0.5")))
 	}
 	require.NoError(t, target.PreAllocateGroups(1))
 	require.NoError(t, source.PreAllocateGroups(2))
@@ -1190,7 +1187,7 @@ func TestDistinctFillPreflightUsesPublishedNodeFootprints(t *testing.T) {
 				input, int64(i), false, mp))
 		}
 		require.NoError(t, exec.GroupGrow(1))
-		state := &exec.(*countColumnExec).state[0]
+		state := &exec.(*groupAggExec).state[0]
 		initialArenaCapacity := state.argSkl.Arena().Capacity()
 		err = exec.(BatchCapacityPreflight).PreflightBatchFill(
 			0, groups, []*vector.Vector{input})

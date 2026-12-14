@@ -2051,11 +2051,14 @@ type aggExec struct {
 	mp     *mpool.MPool
 	baseMP *mpool.MPool
 	aggInfo
-	chunkSize              int
-	state                  []aggState
-	standby                []aggState
-	allocation             *AllocationAccount
-	distinctFixedAdmission distinctFixedAdmissionPlan
+	chunkSize  int
+	state      []aggState
+	standby    []aggState
+	allocation *AllocationAccount
+	// distinctFixedAdmission is the fixed-width DISTINCT preflight's plan for
+	// the following BatchFill, about 4.4 KiB. Only a DISTINCT executor makes
+	// one, at its first preflight.
+	distinctFixedAdmission *distinctFixedAdmissionPlan
 	// wireScratch holds a narrow chunk's first state vector in its wire type
 	// while a writer reads it (wireChunk). It is created on the first such
 	// write, reused, and freed with the executor.
@@ -2235,6 +2238,32 @@ func (ae *aggExec) GroupGrow(more int) error {
 	return nil
 }
 
+// growExact gives an executor without groups one chunk of exactly rows
+// groups, at most AggBatchSize. GroupGrow reserves a full chunk; a DISTINCT
+// finalization replays each chunk into a scratch executor and sizes it to the
+// chunk's groups.
+func (ae *aggExec) growExact(rows int) error {
+	if len(ae.state) != 0 || rows > AggBatchSize {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if rows == 0 {
+		return nil
+	}
+	ae.state = make([]aggState, 1)
+	if err := ae.state[0].initWithAllocation(
+		ae.mp, 0, int32(rows), &ae.aggInfo, true, ae.allocation,
+	); err != nil {
+		ae.state = nil
+		return err
+	}
+	if _, _, err := ae.state[0].grow(ae.mp, int32(rows), true); err != nil {
+		ae.state[0].free(ae.mp)
+		ae.state = nil
+		return err
+	}
+	return nil
+}
+
 func (ae *aggExec) preAllocateGroupsWithNulls(more int, setNulls bool) error {
 	if more < 0 {
 		return moerr.NewInternalErrorNoCtxf("invalid more: %d", more)
@@ -2288,7 +2317,18 @@ func (ae *aggExec) PreAllocateGroups(more int) error {
 }
 
 // Fill, BulkFill, BatchFill, and Flush are implemented by each agg function.
-// SetExtraInformation also implemented by each agg.
+
+// Configure rejects a configuration: an aggregate that takes one has its own.
+func (ae *aggExec) Configure(config []byte) error {
+	if len(config) != 0 {
+		return moerr.NewInternalErrorNoCtxf("aggregate %d takes no configuration", ae.aggInfo.aggId)
+	}
+	return nil
+}
+
+// SeedStatistics ignores a statistics partial result: only a registered
+// definition with a StatsSeed takes one.
+func (ae *aggExec) SeedStatistics(any) error { return nil }
 
 func (ae *aggExec) SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error {
 	return ae.saveIntermediateResult(flags, writer)
@@ -2685,7 +2725,7 @@ func (ag *aggState) size() int64 {
 }
 
 func (ae *aggExec) Free() {
-	ae.distinctFixedAdmission.reset()
+	ae.distinctFixedAdmission = nil
 	for _, st := range ae.state {
 		st.free(ae.mp)
 	}
@@ -2854,7 +2894,7 @@ func (ae *aggExec) batchFillFixedDistinctArgs(
 	width int,
 ) error {
 	if ae.distinctFixedAdmission.matches(offset, groups, vec) {
-		plan := &ae.distinctFixedAdmission
+		plan := ae.distinctFixedAdmission
 		plan.valid = false
 		for i, group := range groups {
 			if !plan.publish[i] {

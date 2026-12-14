@@ -40,7 +40,7 @@ import (
 //
 // A key hashes with seeded XXH3-128: a 1, 2 or 4 byte key is first sign-extended
 // to an int64, so equal integers of different widths hash alike; any other key
-// hashes as its bytes. Probe i is bit (low + i*high) & (nbits-1).
+// hashes as its bytes. Probe i is bit fmix64(low + i*high) & (nbits-1) (bloomProbe).
 type CBloomFilter struct {
 	buf     []byte
 	words   []uint64
@@ -254,12 +254,25 @@ func bloomHash(key []byte, seed uint64) xxh3.Uint128 {
 	}
 }
 
+// bloomProbe returns the position of probe i of hash h before masking: the murmur3 fmix64
+// finalizer of low + i*high, so that hashes with close low and high halves probe
+// unrelated bits.
+func bloomProbe(h xxh3.Uint128, i int) uint64 {
+	x := h.Lo + uint64(i)*h.Hi
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	x ^= x >> 33
+	return x
+}
+
 func (bf *CBloomFilter) testHash(h xxh3.Uint128) bool {
 	if bf.mask == math.MaxUint64 { // nbits == 0
 		return false
 	}
 	for i := 0; i < bf.k; i++ {
-		p := (h.Lo + uint64(i)*h.Hi) & bf.mask
+		p := bloomProbe(h, i) & bf.mask
 		if bf.words[p>>6]&(1<<(p&63)) == 0 {
 			return false
 		}
@@ -272,7 +285,7 @@ func (bf *CBloomFilter) addHash(h xxh3.Uint128) {
 		return
 	}
 	for i := 0; i < bf.k; i++ {
-		p := (h.Lo + uint64(i)*h.Hi) & bf.mask
+		p := bloomProbe(h, i) & bf.mask
 		bf.words[p>>6] |= 1 << (p & 63)
 	}
 }
@@ -284,7 +297,7 @@ func (bf *CBloomFilter) testAndAddHash(h xxh3.Uint128) bool {
 	}
 	all := true
 	for i := 0; i < bf.k; i++ {
-		p := (h.Lo + uint64(i)*h.Hi) & bf.mask
+		p := bloomProbe(h, i) & bf.mask
 		bit := uint64(1) << (p & 63)
 		if bf.words[p>>6]&bit == 0 {
 			all = false
@@ -605,4 +618,79 @@ func (bf *CBloomFilter) GetK() uint32 {
 		return 0
 	}
 	return uint32(bf.k)
+}
+
+// TryShare adds a reference unless the last one is already released, and reports whether
+// it did. Unlike SharePointer it is safe against a concurrent last Free.
+func (bf *CBloomFilter) TryShare() bool {
+	return bf != nil && bf.refcnt.TryRetain()
+}
+
+// MarshaledSize returns the length of Marshal, without the prefix of MarshalWithPrefix.
+func (bf *CBloomFilter) MarshaledSize() (int64, error) {
+	if bf == nil || bf.buf == nil {
+		return 0, moerr.NewInternalErrorNoCtx("CBloomFilter.MarshaledSize: CBloomFilter is nil or freed")
+	}
+	return int64(len(bf.buf)), nil
+}
+
+// HashVector appends the hashes of the non-NULL keys of v under seed to dst, two words
+// per key (the low and high halves), and returns it.
+func HashVector(seed uint64, v *vector.Vector, dst []uint64) []uint64 {
+	if v.IsConstNull() {
+		return dst
+	}
+	nitem, isConst := vecPhysCount(v)
+	if nitem == 0 {
+		return dst
+	}
+	keyed := CBloomFilter{seed: seed}
+	keyed.eachKey(v, nitem, isConst, func(_ int, h xxh3.Uint128) {
+		dst = append(dst, h.Lo, h.Hi)
+	})
+	return dst
+}
+
+// AddHashes adds the keys whose hashes HashVector wrote under the filter's seed.
+func (bf *CBloomFilter) AddHashes(hashes []uint64) {
+	if bf == nil || bf.buf == nil {
+		return
+	}
+	for i := 0; i+1 < len(hashes); i += 2 {
+		bf.addHash(xxh3.Uint128{Lo: hashes[i], Hi: hashes[i+1]})
+	}
+}
+
+// ComputeNearestMemAndHashCountC is ComputeMemAndHashCountC with the bit count rounded to
+// the nearest power of two, not up, and returns the filter's memory bytes; the false
+// positive rate is then at most about twice probability. ok is false outside the
+// supported cardinalities.
+func ComputeNearestMemAndHashCountC(rowCount int64, probability float64) (nbits uint64, k uint32, bytes int64, ok bool) {
+	if rowCount <= 0 || rowCount >= 1_000_000_001 {
+		return 0, 0, 0, false
+	}
+	nbits, k = ComputeMemAndHashCountC(rowCount, probability)
+	if probability <= 0 {
+		probability = 0.001
+	}
+	need := -float64(k) * float64(rowCount) / math.Log(1-math.Pow(probability, 1.0/float64(k)))
+	if nbits > 64 && float64(nbits/2)*math.Sqrt2 >= need {
+		nbits /= 2
+	}
+	return nbits, k, int64(bloomWireOverhead + (nbits+7)/8), true
+}
+
+// ComputeMemForHashCountC returns the bits, rounded up to a power of two, and the hash
+// count of a bloom filter of rowCount keys whose false positive rate is at most
+// probability, using the optimal hash count but at most maxK, and the filter's memory
+// bytes. ok is false outside the supported cardinalities or a probability outside (0, 1).
+func ComputeMemForHashCountC(rowCount int64, probability float64, maxK uint32) (nbits uint64, k uint32, bytes int64, ok bool) {
+	if rowCount <= 0 || rowCount >= 1_000_000_001 || !(probability > 0 && probability < 1) {
+		return 0, 0, 0, false
+	}
+	optimal := math.Round(-math.Log(probability) / math.Ln2)
+	k = uint32(min(max(optimal, 1), float64(min(maxK, MAX_K_SEED))))
+	bits := -float64(k) * float64(rowCount) / math.Log1p(-math.Pow(probability, 1/float64(k)))
+	nbits = nextPow2(uint64(math.Ceil(bits)))
+	return nbits, k, int64(bloomWireOverhead + (nbits+7)/8), true
 }

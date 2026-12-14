@@ -62,6 +62,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/loopjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergeblock"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
@@ -180,6 +181,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.HashOnPK = t.HashOnPK
 		op.NeedBatches = t.NeedBatches
 		op.NeedAllocateSels = t.NeedAllocateSels
+		op.MembershipProbe = t.MembershipProbe
 		op.IsShuffle = t.IsShuffle
 		op.Conditions = t.Conditions
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
@@ -195,6 +197,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OptionalRuntimeFilterMaxKeyBytes = t.OptionalRuntimeFilterMaxKeyBytes
 		op.SpillThreshold = t.SpillThreshold
 		op.IsDedup = t.IsDedup
+		op.LocalDedupSpill = t.LocalDedupSpill
 		op.DedupBuildKeepLast = t.DedupBuildKeepLast
 		op.OnDuplicateAction = t.OnDuplicateAction
 		op.DedupColTypes = t.DedupColTypes
@@ -807,6 +810,11 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*postdml.PostDml)
 		op := postdml.NewArgument()
 		op.PostDmlCtx = t.PostDmlCtx
+		op.SetInfo(&info)
+		return op
+	case vm.MembershipCollect:
+		t := sourceOp.(*membershipcollect.MembershipCollect)
+		op := membershipcollect.NewArgument(t.KeyCol, t.KeyType, t.Required, t.Group)
 		op.SetInfo(&info)
 		return op
 	}
@@ -1977,10 +1985,9 @@ func constructWindow(_ context.Context, node *plan.Node, proc *process.Process) 
 		isDistinct := (uint64(f.F.Func.Obj) & function.Distinct) != 0
 		functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
 
-		configType := f.F.AggConfigType
 		args, cfg := constructAggregateConfig(f.F, proc)
 		aggregationExpressions[i] = aggexec.MakeAggFunctionExpression(
-			functionID, isDistinct, args, cfg, configType)
+			functionID, isDistinct, args, cfg)
 	}
 	arg := window.NewArgument()
 	arg.Aggs = aggregationExpressions
@@ -2016,11 +2023,10 @@ func constructGroup(_ context.Context, node, childNode *plan.Node, needEval bool
 			isDistinct := (uint64(f.F.Func.Obj) & function.Distinct) != 0
 			functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
 
-			configType := f.F.AggConfigType
 			args, cfg := constructAggregateConfig(f.F, proc)
 
 			aggregationExpressions[i] = aggexec.MakeAggFunctionExpression(
-				functionID, isDistinct, args, cfg, configType)
+				functionID, isDistinct, args, cfg)
 		}
 	}
 
@@ -2057,30 +2063,18 @@ func preflightPercentileConfigs(node *plan.Node, proc *process.Process) error {
 		if f == nil {
 			continue
 		}
-		switch f.Func.ObjName {
-		case plan2.NameApproxPercentile:
-			if len(f.Args) <= 1 || !expressionContainsParam(f.Args[len(f.Args)-1]) {
-				continue
-			}
-			if _, _, err := constructApproxPercentileConfig(f, proc); err != nil {
-				return err
-			}
-		case plan2.NamePercentileCont, plan2.NamePercentileDisc:
-			if len(f.Args) != 2 || !expressionContainsParam(f.Args[1]) {
-				continue
-			}
-			if _, _, err := constructOrderedPercentileConfig(f, proc); err != nil {
-				return err
-			}
-		default:
-			if strings.EqualFold(f.Func.ObjName, plan2.NameQuantileExactWeighted) {
-				if len(f.Args) != 3 || !expressionContainsParam(f.Args[2]) {
-					continue
-				}
-				if _, _, err := constructQuantileExactWeightedConfig(f, proc); err != nil {
-					return err
-				}
-			}
+		var configExpr *plan.Expr
+		switch cfg := f.GetAggConfig().GetKind().(type) {
+		case *plan.AggregateConfig_Percentile:
+			configExpr = cfg.Percentile.Fraction
+		case *plan.AggregateConfig_QuantileExactWeighted:
+			configExpr = cfg.QuantileExactWeighted.Level
+		}
+		if configExpr == nil || !expressionContainsParam(configExpr) {
+			continue
+		}
+		if _, _, err := constructAggregateConfigWithError(f, proc); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2120,11 +2114,11 @@ func constructAggregateConfigWithError(
 			"aggregate function configuration is nil")
 	}
 	args := f.Args
-	if strings.EqualFold(f.Func.ObjName, plan2.NameQuantileExactWeighted) {
-		return constructQuantileExactWeightedConfig(f, proc)
-	}
-	switch f.Func.ObjName {
-	case plan2.NameGroupConcat:
+	switch cfg := f.GetAggConfig().GetKind().(type) {
+	case nil:
+		return args, nil, nil
+
+	case *plan.AggregateConfig_GroupConcat:
 		value, err := resolveVariableOrDefault(proc, "group_concat_max_len", true, false)
 		if err != nil {
 			return nil, nil, err
@@ -2134,89 +2128,81 @@ func constructAggregateConfigWithError(
 			return nil, nil, moerr.NewInternalErrorNoCtxf(
 				"group_concat_max_len has invalid value %v", value)
 		}
-		if f.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
-			return args, aggexec.EncodeGroupConcatOrderedConfig(f.AggConfig, maxLen), nil
+		gc := cfg.GroupConcat
+		if gc.ConcatArgCount == 0 {
+			return args, aggexec.EncodeGroupConcatConfig(gc.Separator, maxLen), nil
 		}
-		separator := ","
-		if len(args) > 1 {
-			var err error
-			separator, err = evaluateAggregateConfigString(proc, args[len(args)-1])
-			if err != nil {
-				return nil, nil, err
-			}
-			args = args[:len(args)-1]
+		flags := make([]byte, len(gc.Order))
+		indexes := make([]uint32, len(gc.Order))
+		for i, key := range gc.Order {
+			flags[i], indexes[i] = byte(key.Flag), key.ArgIndex
 		}
-		return args, aggexec.EncodeGroupConcatConfig(separator, maxLen), nil
+		payload := aggexec.EncodeGroupConcatOrderPayload(int(gc.ConcatArgCount), flags, indexes, gc.Separator)
+		return args, aggexec.EncodeGroupConcatOrderedConfig(payload, maxLen), nil
 
-	case plan2.NameClusterCenters:
-		if len(args) > 1 {
-			config, err := evaluateAggregateConfigString(proc, args[len(args)-1])
-			if err != nil {
-				return nil, nil, err
-			}
-			return args[:len(args)-1], []byte(config), nil
+	case *plan.AggregateConfig_Percentile:
+		if fid, _ := function.DecodeOverloadID(int64(uint64(f.Func.Obj) & function.DistinctMask)); fid == function.APPROX_PERCENTILE {
+			return constructApproxPercentileConfig(f, cfg.Percentile, proc)
 		}
+		return constructOrderedPercentileConfig(f, cfg.Percentile, proc)
 
-	case plan2.NameApproxPercentile:
-		if len(args) > 1 {
-			args, config, err := constructApproxPercentileConfig(f, proc)
-			if err != nil {
-				return nil, nil, err
-			}
-			return args, config, nil
-		}
+	case *plan.AggregateConfig_QuantileExactWeighted:
+		return constructQuantileExactWeightedConfig(f, cfg.QuantileExactWeighted.Level, proc)
 
-	case plan2.NameVectorMatmul:
-		if len(args) != 4 && len(args) != 5 {
-			return nil, nil, moerr.NewInvalidInputNoCtxf(
-				"vector_matmul requires 4 or 5 arguments, got %d", len(args))
-		}
-		for _, i := range plan2.VectorMatmulConfigArgs(len(args)) {
-			if args[i] == nil || !plan2.IsVectorMatmulConfigExpr(args[i]) {
-				return nil, nil, moerr.NewInvalidInputNoCtx(
-					"topk, queries and options arguments of vector_matmul must be non-null constants, parameters or variables")
-			}
-		}
-		topk, err := evaluateAggregateConfigInt64(proc, args[0])
-		if err != nil {
-			return nil, nil, err
-		}
-		queries, queriesOid, isNull, err := evaluateAggregateConfigNullable(proc, args[3])
-		if err != nil {
-			return nil, nil, err
-		}
-		if isNull {
-			return nil, nil, moerr.NewInvalidInputNoCtx("vector_matmul: queries must not be NULL")
-		}
-		options := ""
-		if len(args) == 5 {
-			// an omitted options argument selects the defaults; a supplied one is a JSON object
-			if options, _, isNull, err = evaluateAggregateConfigNullable(proc, args[4]); err != nil {
-				return nil, nil, err
-			}
-			if isNull || options == "" {
-				return nil, nil, moerr.NewInvalidInputNoCtx("vector_matmul: options must be a JSON object")
-			}
-		}
-		gpu := gpumode.EffectiveGpuMode(proc.GetResolveVariableFunc())
-		if queriesOid == types.T_blob {
-			// a BLOB holds the queries as little-endian float32 values
-			return []*plan.Expr{args[1], args[2]}, aggexec.EncodeVectorMatmulBinaryConfig(topk, []byte(queries), options, gpu), nil
-		}
-		return []*plan.Expr{args[1], args[2]}, aggexec.EncodeVectorMatmulConfig(topk, queries, options, gpu), nil
+	case *plan.AggregateConfig_VectorMatmul:
+		return constructVectorMatmulConfig(f, cfg.VectorMatmul, proc)
 
-	case plan2.NamePercentileCont, plan2.NamePercentileDisc:
-		args, config, err := constructOrderedPercentileConfig(f, proc)
-		if err != nil {
-			return nil, nil, err
-		}
-		return args, config, nil
-
-	case plan2.NameEwmMean, plan2.NameEwmVar, plan2.NameEwmStd,
-		plan2.NameEwmCov, plan2.NameEwmCorr:
-		return constructEwmConfig(f, proc)
+	case *plan.AggregateConfig_Ewm:
+		return constructEwmConfig(f, cfg.Ewm.Args, proc)
 	}
-	return args, nil, nil
+	return nil, nil, moerr.NewInternalErrorNoCtxf(
+		"unknown configuration of aggregate %s", f.Func.ObjName)
+}
+
+func constructVectorMatmulConfig(
+	f *plan.Function, cfg *plan.VectorMatmulConfig, proc *process.Process,
+) ([]*plan.Expr, []byte, error) {
+	if len(f.Args) != 2 {
+		return nil, nil, moerr.NewInvalidInputNoCtxf(
+			"vector_matmul requires 4 or 5 arguments, got %d", len(f.Args)+2)
+	}
+	exprs := []*plan.Expr{cfg.Topk, cfg.Queries}
+	if cfg.Options != nil {
+		exprs = append(exprs, cfg.Options)
+	}
+	for _, expr := range exprs {
+		if expr == nil || !plan2.IsVectorMatmulConfigExpr(expr) {
+			return nil, nil, moerr.NewInvalidInputNoCtx(
+				"topk, queries and options arguments of vector_matmul must be non-null constants, parameters or variables")
+		}
+	}
+	topk, err := evaluateAggregateConfigInt64(proc, cfg.Topk)
+	if err != nil {
+		return nil, nil, err
+	}
+	queries, queriesOid, isNull, err := evaluateAggregateConfigNullable(proc, cfg.Queries)
+	if err != nil {
+		return nil, nil, err
+	}
+	if isNull {
+		return nil, nil, moerr.NewInvalidInputNoCtx("vector_matmul: queries must not be NULL")
+	}
+	options := ""
+	if cfg.Options != nil {
+		// an omitted options argument selects the defaults; a supplied one is a JSON object
+		if options, _, isNull, err = evaluateAggregateConfigNullable(proc, cfg.Options); err != nil {
+			return nil, nil, err
+		}
+		if isNull || options == "" {
+			return nil, nil, moerr.NewInvalidInputNoCtx("vector_matmul: options must be a JSON object")
+		}
+	}
+	gpu := gpumode.EffectiveGpuMode(proc.GetResolveVariableFunc())
+	if queriesOid == types.T_blob {
+		// a BLOB holds the queries as little-endian float32 values
+		return f.Args, aggexec.EncodeVectorMatmulBinaryConfig(topk, []byte(queries), options, gpu), nil
+	}
+	return f.Args, aggexec.EncodeVectorMatmulConfig(topk, queries, options, gpu), nil
 }
 
 // constructEwmConfig is the ewm window statistics' per-execution
@@ -2230,14 +2216,12 @@ func constructAggregateConfigWithError(
 // here.
 func constructEwmConfig(
 	f *plan.Function,
+	configArgs []*plan.Expr,
 	proc *process.Process,
 ) ([]*plan.Expr, []byte, error) {
-	args := f.Args
-	name := strings.ToLower(f.Func.ObjName)
-	valueArgs := 1
-	if name == plan2.NameEwmCov || name == plan2.NameEwmCorr {
-		valueArgs = 2
-	}
+	valueArgs := len(f.Args)
+	args := make([]*plan.Expr, 0, valueArgs+len(configArgs))
+	args = append(append(args, f.Args...), configArgs...)
 	if len(args) < valueArgs+1 {
 		return nil, nil, moerr.NewInvalidInputNoCtx(
 			"invalid argument: ewm statistics require a declared decay (alpha or 'halflife' half-life)")
@@ -2679,10 +2663,7 @@ func validateAggregateConfigs(node *plan.Node, proc *process.Process) error {
 		if err != nil {
 			return err
 		}
-		switch strings.ToLower(ef.Func.ObjName) {
-		case plan2.NameEwmMean, plan2.NameEwmVar, plan2.NameEwmStd,
-			plan2.NameEwmCov, plan2.NameEwmCorr:
-		default:
+		if ef.GetAggConfig().GetEwm() == nil {
 			continue
 		}
 		cfg, cerr := aggexec.DecodeEwmConfig(config)
@@ -2730,14 +2711,14 @@ func validateEwmEventTimeOrder(w *plan.WindowSpec) error {
 }
 
 func constructApproxPercentileConfig(
-	f *plan.Function, proc *process.Process,
+	f *plan.Function, cfg *plan.PercentileConfig, proc *process.Process,
 ) ([]*plan.Expr, []byte, error) {
 	args := f.Args
-	if len(args) != 2 {
+	if len(args) != 1 || cfg.Fraction == nil {
 		return nil, nil, moerr.NewInvalidInputNoCtx(
 			"approx_percentile requires a value and percentile argument")
 	}
-	configExpr := args[1]
+	configExpr := cfg.Fraction
 	if err := validateApproxPercentileExpr(configExpr); err != nil {
 		return nil, nil, err
 	}
@@ -2756,19 +2737,18 @@ func constructApproxPercentileConfig(
 	}
 	// Preserve the v76 executor's explicit direction, including SQL NaN ordering,
 	// while evaluating a prepared percentile exactly once for this execution.
-	descending := len(f.AggConfig) > 0 && f.AggConfig[0] != 0
-	return args[:1], aggexec.EncodeApproxPercentileConfig(config, descending), nil
+	return args, aggexec.EncodeApproxPercentileConfig(config, cfg.Descending), nil
 }
 
 func constructOrderedPercentileConfig(
-	f *plan.Function, proc *process.Process,
+	f *plan.Function, cfg *plan.PercentileConfig, proc *process.Process,
 ) ([]*plan.Expr, []byte, error) {
 	args := f.Args
-	if len(args) != 2 {
+	if len(args) != 1 || cfg.Fraction == nil {
 		return nil, nil, moerr.NewInvalidInputNoCtxf(
 			"%s requires a value and percentile argument", f.Func.ObjName)
 	}
-	configExpr := args[1]
+	configExpr := cfg.Fraction
 	if err := validateOrderedPercentileExpr(configExpr, f.Func.ObjName); err != nil {
 		return nil, nil, err
 	}
@@ -2785,8 +2765,7 @@ func constructOrderedPercentileConfig(
 	if err != nil {
 		return nil, nil, err
 	}
-	descending := len(f.AggConfig) > 0 && f.AggConfig[0] != 0
-	return args[:1], aggexec.EncodeOrderedPercentileConfig(percentile, descending), nil
+	return args, aggexec.EncodeOrderedPercentileConfig(percentile, cfg.Descending), nil
 }
 
 // constructQuantileExactWeightedConfig strips the flat three-argument
@@ -2795,14 +2774,14 @@ func constructOrderedPercentileConfig(
 // argument exactly once as execution-invariant aggregate configuration
 // through the shared validated percentile codec.
 func constructQuantileExactWeightedConfig(
-	f *plan.Function, proc *process.Process,
+	f *plan.Function, level *plan.Expr, proc *process.Process,
 ) ([]*plan.Expr, []byte, error) {
 	args := f.Args
-	if len(args) != 3 {
+	if len(args) != 2 || level == nil {
 		return nil, nil, moerr.NewInvalidInputNoCtxf(
 			"%s requires a value, a weight, and a level argument", f.Func.ObjName)
 	}
-	configExpr := args[2]
+	configExpr := level
 	if err := validateQuantileExactWeightedExpr(configExpr, f.Func.ObjName); err != nil {
 		return nil, nil, err
 	}
@@ -2815,11 +2794,11 @@ func constructQuantileExactWeightedConfig(
 		return nil, nil, err
 	}
 	defer free()
-	level, err := getEvaluatedPercentileConfigNamed(vec, f.Func.ObjName)
+	levelValue, err := getEvaluatedPercentileConfigNamed(vec, f.Func.ObjName)
 	if err != nil {
 		return nil, nil, err
 	}
-	return args[:2], aggexec.EncodeQuantileExactWeightedConfig(level), nil
+	return args, aggexec.EncodeQuantileExactWeightedConfig(levelValue), nil
 }
 
 func validateQuantileExactWeightedExpr(expr *plan.Expr, name string) error {
@@ -2852,11 +2831,6 @@ func normalizeAggregateConfigExpr(proc *process.Process, expr *plan.Expr) (*plan
 		return nil, err
 	}
 	return folded, nil
-}
-
-func evaluateAggregateConfigString(proc *process.Process, expr *plan.Expr) (string, error) {
-	s, _, _, err := evaluateAggregateConfigNullable(proc, expr)
-	return s, err
 }
 
 // evaluateAggregateConfigNullable evaluates a string configuration argument and returns its
@@ -3292,6 +3266,9 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
+		ret.MembershipProbe = arg.IsLeftSemi() && arg.ProbesBuildKeyOnly() && !arg.AsofBuildLeft &&
+			len(arg.EqConds[0]) == 1 && len(arg.EqConds[1]) == 1 &&
+			arg.EqConds[0][0].Typ.Id == arg.EqConds[1][0].Typ.Id
 		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]
