@@ -191,12 +191,20 @@ func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
 			return stream.sendErr, result
 		}
 
+		// A reconnect can leave the subscriber without a published client.
+		err := c.forcedSubscribeTable(t.Context(), 1, 1)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrStreamClosed))
+
 		// Fail the asynchronous Send only after Subscribe has returned.
 		send, result := start(t.Context())
 		send <- moerr.NewStreamClosedNoCtx()
 		synctest.Wait()
 		require.Len(t, result, 1, "broken stream must wake the waiter without a timer tick")
 		require.True(t, moerr.IsMoErrCode(<-result, moerr.ErrStreamClosed))
+
+		// A subsequent request on the broken client must fail at enqueue.
+		err = c.forcedSubscribeTable(t.Context(), 1, 1)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrStreamClosed))
 
 		owner, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -207,9 +215,16 @@ func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
 		require.Len(t, result, 1, "closing a live stream must also wake the waiter")
 		require.True(t, moerr.IsMoErrCode(<-result, moerr.ErrStreamClosed))
 
+		// Keep the old client alive across the handoff. Only the new waiter
+		// may accept the shared subscription flag for the same table.
+		send, stale := start(t.Context())
+		send <- nil
+		old := c.subscriber.swapClient(nil)
+		defer func() { require.NoError(t, old.Close()) }()
 		send, result = start(t.Context())
 		send <- nil
 		c.SetSubscribeState(1, 1, Subscribed)
+		require.True(t, moerr.IsMoErrCode(<-stale, moerr.ErrStreamClosed))
 		require.NoError(t, <-result, "a replacement stream can finish the same subscription")
 	})
 }
