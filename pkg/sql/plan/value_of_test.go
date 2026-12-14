@@ -164,9 +164,14 @@ func TestBindValueOf(t *testing.T) {
 		"select mv(n_nationkey).avg from nation":         "mv has no value named avg; its values are total, label",
 		"select jv(n_nationkey).x from nation":           "jv does not name its values",
 		"select sv(n_nationkey).1 from nation":           "sv returns one value",
-		"select abs(n_nationkey).1 from nation":          "abs(n_nationkey) returns one value",
+		"select abs(n_nationkey).1 from nation":          "abs(nation.n_nationkey) returns one value",
 		"select mv(jv(n_nationkey)).1 from nation":       "jv returns 2 values",
 		"select mv(jv(n_nationkey).2).label from nation": "",
+		// the arguments are qualified like those of any call
+		"select mv(n_nationkey).1 from nation n1 join nation n2 using (n_nationkey)": "",
+		"select mv(n_nationkey).1 from nation n1 join nation n2 on true":             "ambiguous",
+		"select sum(mv(row_number() over ()).1) over () from nation":                 "window function 'row_number' in this context",
+		"select sum(abs(row_number() over ())) over () from nation":                  "window function 'row_number' in this context",
 	} {
 		_, err := buildMultiValuePlan(t, sql)
 		if msg == "" {

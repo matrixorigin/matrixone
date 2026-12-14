@@ -597,8 +597,13 @@ func (op *opStarlarkUdf) evalMulti(params []*vector.Vector, results []vector.Fun
 			}
 			return nil
 		}
-		values, ok := value.(starlark.Indexable)
-		if _, isString := value.(starlark.String); !ok || isString {
+		var values starlark.Indexable
+		switch v := value.(type) {
+		case starlark.Tuple:
+			values = v
+		case *starlark.List:
+			values = v
+		default:
 			return moerr.NewInvalidInputf(ctx, "Starlark function %s returned %s, expected a tuple of %d values", handler, value.Type(), len(writes))
 		}
 		if values.Len() != len(writes) {

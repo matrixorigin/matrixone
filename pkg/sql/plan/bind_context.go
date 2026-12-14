@@ -899,6 +899,15 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 			}
 		}
 
+	case *tree.ValueOf:
+		var call tree.Expr
+		if call, err = bc.qualifyColumnNames(exprImpl.Call, expandAlias); err != nil {
+			return nil, err
+		}
+		if fn, ok := call.(*tree.FuncExpr); ok {
+			exprImpl.Call = fn
+		}
+
 	case *tree.RangeCond:
 		exprImpl.Left, err = bc.qualifyColumnNames(exprImpl.Left, expandAlias)
 		if err != nil {

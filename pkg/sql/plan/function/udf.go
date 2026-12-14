@@ -513,6 +513,9 @@ func (body PythonRoutineBody) Validate() error {
 	if (body.ReturnType == nil) == (body.ReturnTypes == nil) {
 		return udferr.Newf("python routine must have one return descriptor or a list of them")
 	}
+	if body.ReturnTypes != nil && len(body.ReturnTypes) < 2 {
+		return udferr.Newf("python routine returns %d values; a multi-value routine returns at least two", len(body.ReturnTypes))
+	}
 	if body.ReturnType != nil && body.ReturnNames != nil {
 		return udferr.Newf("python routine names the values of a single-value function")
 	}

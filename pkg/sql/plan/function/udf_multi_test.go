@@ -166,6 +166,8 @@ def main(a):
 	}{
 		{"starlark scalar", starlark, mustStarlarkBody(t, "", `def main(a): return a`), nil},
 		{"starlark string", starlark, mustStarlarkBody(t, "", `def main(a): return "ab"`), nil},
+		{"starlark bytes", starlark, mustStarlarkBody(t, "", `def main(a): return b"ab"`), nil},
+		{"starlark range", starlark, mustStarlarkBody(t, "", `def main(a): return range(2)`), nil},
 		{"starlark short tuple", starlark, mustStarlarkBody(t, "", `def main(a): return (a,)`), nil},
 		{"starlark wrong type", starlark, mustStarlarkBody(t, "", `def main(a): return (a, a)`), []FunctionTestResult{
 			NewFunctionTestResult(i64, true, nil, nil), NewFunctionTestResult(vc, true, nil, nil)}},
@@ -298,6 +300,7 @@ func TestPythonMultiValueBody(t *testing.T) {
 		"both shapes":      func(b *PythonRoutineBody) { b.ReturnType = &b.ReturnTypes[0] },
 		"no return":        func(b *PythonRoutineBody) { b.ReturnTypes = nil; b.ReturnNames = nil },
 		"one value":        func(b *PythonRoutineBody) { b.ReturnTypes = b.ReturnTypes[:1]; b.ReturnNames = b.ReturnNames[:1] },
+		"empty list":       func(b *PythonRoutineBody) { b.ReturnTypes = b.ReturnTypes[:0]; b.ReturnNames = nil },
 		"names count":      func(b *PythonRoutineBody) { b.ReturnNames = b.ReturnNames[:1] },
 		"duplicate names":  func(b *PythonRoutineBody) { b.ReturnNames = []string{"n", "N"} },
 		"empty name":       func(b *PythonRoutineBody) { b.ReturnNames = []string{"", ""} },

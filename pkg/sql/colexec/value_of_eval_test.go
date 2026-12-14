@@ -65,7 +65,13 @@ func TestValueOfExpressionExecutor(t *testing.T) {
 	require.NoError(t, err)
 	second, err := NewExpressionExecutor(proc, call(2))
 	require.NoError(t, err)
-	for range 2 { // results are reused across batches
+	for i := range 4 { // results are reused across batches and queries
+		if i == 2 {
+			// a reused plan (EXECUTE of a prepared statement) resets the
+			// executors: they must still yield their value
+			first.ResetForNextQuery()
+			second.ResetForNextQuery()
+		}
 		v, err := first.Eval(proc, []*batch.Batch{input}, nil)
 		require.NoError(t, err)
 		require.Equal(t, []int64{2, 4, 6}, vector.MustFixedColWithTypeCheck[int64](v))
