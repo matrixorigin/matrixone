@@ -61,7 +61,7 @@ func TestDatabaseRoutineSnapshotAcrossCatalogGC(t *testing.T) {
 	tenant := recoverySQLClientWithUser(t, cn, "routine_gc#admin")
 	defer tenant.Close()
 	exec, query := branchClearSQL(t, tenant)
-	exec("create database routines")
+	exec("create database routines collate utf8mb4_bin")
 	exec("create table routines.t(id int primary key)")
 	exec("insert into routines.t values (1)")
 	exec("create procedure routines.p() 'begin select id from routines.t; end'")
@@ -75,6 +75,7 @@ func TestDatabaseRoutineSnapshotAcrossCatalogGC(t *testing.T) {
 		{"mo_stored_procedure", "proc_id"},
 		{"mo_user_defined_function", "function_id"},
 		{"mo_function_revisions", "function_id"},
+		{"mo_database_defaults", "database_id"},
 	}
 	flush := func(table string) {
 		sysExec(fmt.Sprintf("select mo_ctl('dn','flush','mo_catalog.%s.%s')", table, account))
@@ -93,6 +94,7 @@ func TestDatabaseRoutineSnapshotAcrossCatalogGC(t *testing.T) {
 	exec("drop function routines.f()")
 	exec("create procedure routines.p_after() 'begin select 99; end'")
 	exec("create function routines.f_after() returns int language sql as 'select 99'")
+	exec("alter database routines collate utf8mb4_general_ci")
 	exec("update routines.t set id = 2")
 
 	// Retire the snapshot's files through compaction. Keep only the
@@ -135,6 +137,9 @@ func TestDatabaseRoutineSnapshotAcrossCatalogGC(t *testing.T) {
 	var restored int
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select f()").Scan(&restored))
 	require.Equal(t, 1, restored)
+	var collation string
+	require.NoError(t, conn.QueryRowContext(t.Context(), "select @@collation_database").Scan(&collation))
+	require.Equal(t, "utf8mb4_bin", collation)
 
 	exec("drop snapshot routines_past")
 	releaseCtx, cancelRelease := context.WithTimeout(t.Context(), 2*time.Minute)

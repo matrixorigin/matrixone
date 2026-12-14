@@ -326,14 +326,14 @@ func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
 	}
 	for i, name := range []string{
 		catalog.MO_STORED_PROCEDURE, "mo_user_defined_function", "mo_function_revisions",
-		catalog.MO_USER, "mo_role", "mo_user_grant",
+		catalog.MO_USER, "mo_role", "mo_user_grant", catalog.MODatabaseDefaults,
 	} {
 		add(owner, uint64(1000+i), name)
 	}
 	add(other, 2000, catalog.MO_STORED_PROCEDURE)
 	add(owner, 2001, "mo_sessions")
 	byTable, bounds := meta.AccountToTableSnapshots(snapshots, pitr)
-	for id := uint64(1000); id <= 1005; id++ {
+	for id := uint64(1000); id <= 1006; id++ {
 		require.Equal(t, []types.TS{snapshotTS}, byTable[id])
 		table := meta.tableIDIndex[id]
 		require.True(t, ObjectIsSnapshotRefers(new(objectio.ObjectStats), bounds[id], &table.createAt, &table.deleteAt, byTable[id]))
@@ -341,7 +341,7 @@ func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
 	require.Empty(t, byTable[2000])
 	require.Empty(t, byTable[2001])
 	require.NoError(t, meta.MergeTableInfo(snapshots, pitr))
-	for id := uint64(1000); id <= 1005; id++ {
+	for id := uint64(1000); id <= 1006; id++ {
 		require.Contains(t, meta.tableIDIndex, id)
 	}
 	require.NotContains(t, meta.tableIDIndex, uint64(2000))
@@ -351,7 +351,7 @@ func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
 	// object GC even when PITR is registered for the user database only.
 	pitr.database[100] = []types.TS{snapshotTS}
 	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitr))
-	require.Len(t, meta.tableIDIndex, 6)
+	require.Len(t, meta.tableIDIndex, 7)
 	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewSnapshotInfo()))
 	require.Empty(t, meta.tableIDIndex)
 }

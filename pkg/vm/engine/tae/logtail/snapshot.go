@@ -199,11 +199,11 @@ func (table *tableInfo) isDatabaseRestoreCatalog() bool {
 	if table.dbID != catalog2.MO_CATALOG_ID {
 		return false
 	}
-	// Database restore reads routine metadata and validates it against the
-	// historical principal catalogs, including reserved-user role grants.
+	// Database restore reads the database defaults and routines, and validates
+	// their identities against the principal catalogs at the same timestamp.
 	for _, name := range [...]string{
 		catalog2.MO_STORED_PROCEDURE, "mo_user_defined_function", "mo_function_revisions",
-		catalog2.MO_USER, "mo_role", "mo_user_grant",
+		catalog2.MO_USER, "mo_role", "mo_user_grant", catalog2.MODatabaseDefaults,
 	} {
 		if table.pk == (types.Tuple{table.accountID, catalog2.MO_CATALOG, name}).ErrString(nil) {
 			return true
