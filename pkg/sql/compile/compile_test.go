@@ -566,13 +566,15 @@ func TestConstructLockOpPreservesSharedTableMode(t *testing.T) {
 		t.Run(fmt.Sprintf("table=%t", lockTable), func(t *testing.T) {
 			node := &plan.Node{LockTargets: []*plan.LockTarget{{
 				TableId: 42, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
-				Mode: lockpb.LockMode_Shared, LockTable: lockTable,
+				Mode: lockpb.LockMode_Shared, LockTable: lockTable, ForShare: true,
 			}}}
 
 			op, err := constructLockOp(node, nil)
 			require.NoError(t, err)
+			defer op.Release()
 			targets := op.CopyToPipelineTarget()
 			require.Len(t, targets, 1)
+			assert.True(t, targets[0].ForShare)
 			assert.Equal(t, lockTable, targets[0].LockTable)
 			assert.Equal(t, lockpb.LockMode_Shared, targets[0].Mode)
 		})

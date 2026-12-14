@@ -213,6 +213,7 @@ func DeepCopyLockTarget(target *plan.LockTarget) *plan.LockTarget {
 		LockRows:             DeepCopyExpr(target.LockRows),
 		LockTableAtTheEnd:    target.LockTableAtTheEnd,
 		RequireExactRows:     target.RequireExactRows,
+		ForShare:             target.ForShare,
 		PartitionColIdxInBat: target.PartitionColIdxInBat,
 		HasPartitionCol:      target.HasPartitionCol,
 	}

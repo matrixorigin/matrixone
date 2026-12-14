@@ -67,7 +67,10 @@ func (lp *localLockTableProxy) lock(
 	bind := lp.getBind()
 	h := txn.getHoldLocksLocked(bind.Group)
 	ownerOnly, routed := h.proxyOwnerOnly[bind.Table]
-	requiresOwner := options.ExactRows || options.BypassLocalProxy
+	// Only individual shared keys can be cached. A batched FK lookup or
+	// shared range must stay intact and use the owner route from the outset.
+	requiresOwner := options.ExactRows || options.BypassLocalProxy ||
+		(options.Mode == pb.LockMode_Shared && len(rows) != 1)
 	if requiresOwner && routed && !ownerOnly {
 		cb(pb.Result{}, moerr.NewTxnNeedRetry(ctx))
 		return
@@ -94,10 +97,6 @@ func (lp *localLockTableProxy) lock(
 	if ownerOnly || options.Mode != pb.LockMode_Shared {
 		lp.remote.lock(ctx, txn, rows, options, cb)
 		return
-	}
-
-	if len(rows) != 1 {
-		panic("local lock table proxy can only support on single row")
 	}
 
 	lp.mu.Lock()

@@ -1180,6 +1180,30 @@ func TestProxyExactRowsUseOwnerThroughUnlock(t *testing.T) {
 	})
 }
 
+func TestProxySharedBatchUsesOwner(t *testing.T) {
+	const table = uint64(19)
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		owner, client := ss[0], ss[1]
+		client.cfg.EnableRemoteLocalProxy = true
+		ctx := t.Context()
+		keys := [][]byte{{1}, {2}}
+		reader, writer := newTestTxnID(1), newTestTxnID(2)
+		write := newTestRowExclusiveOptions()
+		write.Policy = pb.WaitPolicy_FastFail
+		_, err := owner.Lock(ctx, table, keys, writer, write)
+		require.NoError(t, err)
+		require.NoError(t, owner.Unlock(ctx, writer, timestamp.Timestamp{}))
+		_, err = client.Lock(ctx, table, keys, reader, newTestRowSharedOptions())
+		require.NoError(t, err)
+		_, err = owner.Lock(ctx, table, keys[1:], writer, write)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+		require.NoError(t, client.Unlock(ctx, reader, timestamp.Timestamp{}))
+		_, err = owner.Lock(ctx, table, keys, writer, write)
+		require.NoError(t, err)
+		require.NoError(t, owner.Unlock(ctx, writer, timestamp.Timestamp{}))
+	})
+}
+
 func TestProxySQLSharedPromotionUsesOwner(t *testing.T) {
 	const table = uint64(19)
 	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
