@@ -517,6 +517,15 @@ func (op *opJqUdf) evalMulti(params []*vector.Vector, results []vector.FunctionR
 		writes[i] = write
 	}
 	return op.run(ctx, params[2:], length, func(value any) error {
+		if value == nil {
+			// null is a row whose values are all NULL.
+			for _, write := range writes {
+				if err := write(nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		values, ok := value.([]any)
 		if !ok {
 			return moerr.NewInvalidInputf(ctx, "jq function returned %s, expected an array of %d values", jqTypeName(value), len(writes))

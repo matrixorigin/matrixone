@@ -588,6 +588,15 @@ func (op *opStarlarkUdf) evalMulti(params []*vector.Vector, results []vector.Fun
 		writes[i] = write
 	}
 	return op.run(ctx, params[2:], length, func(value starlark.Value) error {
+		if value == starlark.None {
+			// None is a row whose values are all NULL.
+			for _, write := range writes {
+				if err := write(starlark.None); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		values, ok := value.(starlark.Indexable)
 		if _, isString := value.(starlark.String); !ok || isString {
 			return moerr.NewInvalidInputf(ctx, "Starlark function %s returned %s, expected a tuple of %d values", handler, value.Type(), len(writes))

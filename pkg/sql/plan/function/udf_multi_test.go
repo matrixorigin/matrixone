@@ -146,6 +146,18 @@ def main(a):
 		NewFunctionTestResult(vc, false, []string{"1", "2", "0"}, nil),
 	})
 
+	// None (null) for the whole result is a row whose values are all NULL.
+	runMultiValueCase(t, "starlark None", starlark, mustStarlarkBody(t, "", `
+def main(a):
+    return None if a == None else (a, str(a))`), args, []FunctionTestResult{
+		NewFunctionTestResult(i64, false, []int64{1, 2, 0}, []bool{false, false, true}),
+		NewFunctionTestResult(vc, false, []string{"1", "2", ""}, []bool{false, false, true}),
+	})
+	runMultiValueCase(t, "jq null", jq, mustJqBody(t, `if $a == null then null else [$a, ($a | tostring)] end`, "a"), args, []FunctionTestResult{
+		NewFunctionTestResult(i64, false, []int64{1, 2, 0}, []bool{false, false, true}),
+		NewFunctionTestResult(vc, false, []string{"1", "2", ""}, []bool{false, false, true}),
+	})
+
 	for _, c := range []struct {
 		info string
 		ov   overload
