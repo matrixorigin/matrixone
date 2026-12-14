@@ -104,6 +104,8 @@ func derivedAvgRows(t *testing.T, batches []*batch.Batch, columns int) []string 
 // without GROUP BY, in one stage and through partial states into a merge.
 // Column 2 has NULLs, column 1 none and is declared NOT NULL.
 func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
+	// Initialize the shared runtime before parallel subtests create processes.
+	testutil.SetupAutoIncrService("")
 	avgs := []aggexec.AggFuncExecExpression{
 		derivedAvgAgg(aggexec.AggIdOfAvg, 2),
 		derivedAvgAgg(aggexec.AggIdOfSum, 1),
@@ -134,12 +136,14 @@ func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
 		}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			checkGroupDerivesAggregates(t, tc.query, tc.run, tc.name == "avgs")
 		})
 	}
 }
 
 func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpression, runs int, fullSizeSpill bool) {
+	const largeInputRows = 5000
 	asIs := append(append([]aggexec.AggFuncExecExpression{}, query...), countDistinctAgg(0))
 	require.True(t, aggexec.PlanGroupAggregates(query, colexec.RepeatableExpression).Derived())
 	require.Len(t, aggexec.PlanGroupAggregates(query, colexec.RepeatableExpression).Run, runs)
@@ -149,14 +153,13 @@ func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpres
 	// the operator that outputs the groups.
 	for _, grouped := range []string{"no", "yes", "spill"} {
 		for _, stages := range []int{1, 2} {
-			rowCounts := []int{0, 1, 5000}
+			rowCounts := []int{0, 1, largeInputRows}
 			if grouped == "spill" {
-				// Hundreds of near-unique groups already force repeated spills
-				// with SpillMem=8. Keep one full-size two-stage control without
-				// paying that cost for every aggregate shape.
+				// Hundreds of near-unique groups exercise repartitioning. Keep
+				// one full-size two-stage control for the maximum spill depth.
 				rowCounts = []int{0, 1, 512}
 				if fullSizeSpill && stages == 2 {
-					rowCounts = append(rowCounts, 5000)
+					rowCounts = append(rowCounts, largeInputRows)
 				}
 			}
 			for _, rows := range rowCounts {
@@ -170,9 +173,20 @@ func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpres
 					case "spill":
 						groupBy, keys = []*plan.Expr{colExprWithType(1, derivedAvgDecimal)}, 1
 					}
+					// Use fewer tiny files while retaining the original spill depth.
+					spillGroups := int64(spillNumBuckets)
+					if grouped == "spill" && rows == largeInputRows {
+						spillGroups /= 2
+					}
 					spilled := func(stats *process.OperatorStats) {
 						if grouped == "spill" && rows > 1 {
 							require.Positive(t, stats.SpillRows)
+							require.Positive(t, stats.ExtraStats["GroupSpillReloadBuckets"])
+							minLevel := int64(2)
+							if rows == largeInputRows {
+								minLevel = int64(spillMaxPass)
+							}
+							require.GreaterOrEqual(t, stats.ExtraStats["GroupSpillMaxLevel"], minLevel)
 						}
 					}
 					run := func(aggs []aggexec.AggFuncExecExpression) []string {
@@ -182,7 +196,7 @@ func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpres
 						if stages == 1 {
 							op := newGroupOp(proc, groupBy, aggs)
 							if grouped == "spill" {
-								op.SpillMem = 8
+								op.SpillMem = spillGroups
 							}
 							child := colexec.NewMockOperator().WithBatchs(inputs)
 							op.AppendChild(child)
@@ -207,7 +221,7 @@ func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpres
 							}
 							merge := newMergeGroupOp(aggs)
 							if grouped == "spill" {
-								merge.SpillMem = 8
+								merge.SpillMem = spillGroups
 							}
 							child := colexec.NewMockOperator().WithBatchs(partials)
 							merge.AppendChild(child)

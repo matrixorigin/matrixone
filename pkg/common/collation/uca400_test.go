@@ -165,26 +165,32 @@ func TestUCA400ScalarMapping(t *testing.T) {
 	}
 	// Exhaust the full scalar range to defend the allocation bound and mb3
 	// repertoire, not just the sampled MySQL mapping. ID224 has no contractions.
-	for cp := rune(0); cp <= 0x10ffff; cp++ {
-		if cp >= 0xd800 && cp <= 0xdfff {
-			continue
-		}
-		v := []byte(string(cp))
-		w := uca400Weights(nil, v)
-		if len(w)%2 != 0 || len(w) > 36 {
-			t.Fatalf("weight bound U+%04X: %d", cp, len(w))
-		}
-		k, err := UTF8MB3UnicodeCI.Key(nil, v)
-		if cp > 0xffff {
-			if err != ErrRepertoire {
-				t.Fatalf("accepted supplementary U+%X", cp)
+	const workers = 4
+	for worker := 0; worker < workers; worker++ {
+		t.Run(fmt.Sprintf("scalar/%d", worker), func(t *testing.T) {
+			t.Parallel()
+			for cp := rune(worker); cp <= 0x10ffff; cp += workers {
+				if cp >= 0xd800 && cp <= 0xdfff {
+					continue
+				}
+				v := []byte(string(cp))
+				w := uca400Weights(nil, v)
+				if len(w)%2 != 0 || len(w) > 36 {
+					t.Fatalf("weight bound U+%04X: %d", cp, len(w))
+				}
+				k, err := UTF8MB3UnicodeCI.Key(nil, v)
+				if cp > 0xffff {
+					if err != ErrRepertoire {
+						t.Fatalf("accepted supplementary U+%X", cp)
+					}
+					continue
+				}
+				k4, e4 := UTF8MB4UnicodeCI.Key(nil, v)
+				if err != nil || e4 != nil || !bytes.Equal(k, k4) {
+					t.Fatalf("BMP domain mismatch U+%X", cp)
+				}
 			}
-			continue
-		}
-		k4, e4 := UTF8MB4UnicodeCI.Key(nil, v)
-		if err != nil || e4 != nil || !bytes.Equal(k, k4) {
-			t.Fatalf("BMP domain mismatch U+%X", cp)
-		}
+		})
 	}
 }
 

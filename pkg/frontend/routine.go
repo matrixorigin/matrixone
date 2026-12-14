@@ -175,6 +175,12 @@ func (rt *Routine) requestRunningLongerThan(nowValue int64, minimum time.Duratio
 		return false
 	}
 	startedAt := rt.requestStartedAt.Load()
+	if rt.mc != nil {
+		pendingAt := rt.mc.exportRequestStartedAt.Load()
+		if pendingAt != 0 && (startedAt == 0 || pendingAt < startedAt) {
+			startedAt = pendingAt
+		}
+	}
 	if startedAt == 0 {
 		return false
 	}
@@ -804,7 +810,13 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp *query.MigrateConnFromResponse,
 	preparedStatementProtocolSupported ...bool,
 ) error {
-	operationCtx, ok := rt.mc.beginOperationWithContext(ctx)
+	var operationCtx context.Context
+	var ok bool
+	if action == query.MigrateConnFromAction_MigrateConnFromExport {
+		operationCtx, ok = rt.mc.beginExportWithContext(ctx)
+	} else {
+		operationCtx, ok = rt.mc.beginOperationWithContext(ctx)
+	}
 	if !ok {
 		if ctx != nil {
 			if cause := context.Cause(ctx); cause != nil {
@@ -864,12 +876,12 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	if ses.hasForeignConns() {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	// Invalidated prepared handles cannot be exported. Take the decision and
-	// snapshot under one session lock so the target cannot reset its statement-
+	// Prepared handles that cannot be replayed faithfully must not be exported.
+	// Take the decision and snapshot under one session lock so the target cannot reset its statement-
 	// ID high-water mark from a concurrently changing prepared-handle set: a
 	// later PREPARE must not reuse an invalidated ID after migration.
-	prepareStmts, hasInvalidated := ses.getPrepareStmtsForMigration()
-	if hasInvalidated {
+	prepareStmts, notReplayable := ses.getPrepareStmtsForMigration()
+	if notReplayable {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	tempTables, err := ses.snapshotTempTablesForMigration(operationCtx)

@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -220,6 +219,7 @@ func (rule *GetParamRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 		for i := range exprImpl.F.Args {
 			exprImpl.F.Args[i], _ = rule.ApplyExpr(exprImpl.F.Args[i])
 		}
+		_ = plan.ApplyAggregateConfig(exprImpl.F, rule.ApplyExpr)
 		return e, nil
 	case *plan.Expr_W:
 		return applyWindowExpr(e, rule.ApplyExpr)
@@ -321,6 +321,7 @@ func (rule *ResetParamOrderRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 		for i := range exprImpl.F.Args {
 			exprImpl.F.Args[i], _ = rule.ApplyExpr(exprImpl.F.Args[i])
 		}
+		_ = plan.ApplyAggregateConfig(exprImpl.F, rule.ApplyExpr)
 		return e, nil
 	case *plan.Expr_W:
 		return applyWindowExpr(e, rule.ApplyExpr)
@@ -425,6 +426,9 @@ func (rule *decrementParamOrdinalRule) ApplyExpr(e *plan.Expr) (*plan.Expr, erro
 			if err != nil {
 				return nil, err
 			}
+		}
+		if err := plan.ApplyAggregateConfig(exprImpl.F, rule.ApplyExpr); err != nil {
+			return nil, err
 		}
 	case *plan.Expr_List:
 		for i := range exprImpl.List.List {
@@ -2960,6 +2964,11 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 	case *plan.Expr_Dependent:
 		return applyDependentOperands(e, rule.ApplyExpr)
 	case *plan.Expr_F:
+		// An aggregate's configuration is evaluated by compile, from its own
+		// expressions; the function's rebinding below sees its data arguments.
+		if err = plan.ApplyAggregateConfig(exprImpl.F, rule.ApplyExpr); err != nil {
+			return nil, err
+		}
 		calendarPosition, calendarOnly, calendarCast := preparedCalendarResultCast(e)
 		functionName := ""
 		if exprImpl.F.Func != nil {
@@ -5364,8 +5373,7 @@ func preserveReboundFunctionMetadata(original, rebound *plan.Function) {
 	if original == nil || rebound == nil {
 		return
 	}
-	rebound.AggConfig = bytes.Clone(original.AggConfig)
-	rebound.AggConfigType = original.AggConfigType
+	rebound.AggConfig = DeepCopyAggregateConfig(original.AggConfig)
 	if original.Func != nil && rebound.Func != nil {
 		// DISTINCT is encoded in the high bit of the function object ID, not in
 		// the aggregate config. Binding from a name recreates only the base

@@ -135,6 +135,159 @@ printf 'authoritative\n'
 [[ "$MODE" != test-failure ]] || exit 7
 `
 
+func TestEmbeddedOrdinaryPoolKeepsEveryPackage(t *testing.T) {
+	t.Parallel()
+	mock := `#!/bin/bash
+case "$1" in
+ version) exit 0 ;;
+ env) [[ "$MODE" != env-failure ]] || exit 7; printf '%s\n' "${GOFLAGS:-}"; exit 0 ;;
+ list)
+  package=${!#}; leaf=${package##*/}
+  if [[ "$MODE" == metadata-failure && "$leaf" == arrowload && "$*" != *TestGoFiles* ]]; then exit 7; fi
+  mkdir -p "$CASE_DIR/package-$leaf"
+  if [[ "$MODE" == missing-source && "$leaf" == upgrade && "$*" == *TestGoFiles* ]]; then
+   printf '%s\t%s\nmissing_test.go\n' "$CASE_DIR/package-$leaf" "$package"
+   exit 0
+  fi
+  if [[ "$MODE" == testmain && "$leaf" == upgrade ]]; then
+   printf 'func TestMain() {}\n' > "$CASE_DIR/package-$leaf/fixture_test.go"
+  else
+   printf 'package fixture\n' > "$CASE_DIR/package-$leaf/fixture_test.go"
+  fi
+  printf '%s\t%s\nfixture_test.go\n' "$CASE_DIR/package-$leaf" "$package"
+  exit 0 ;;
+ test)
+  if [[ " $* " == *' -c '* ]]; then
+   package=${!#}; leaf=${package##*/}
+   mkdir "$CASE_DIR/compiled-$leaf" || exit 90
+   [[ "$MODE" != build-failure || "$leaf" != arrowload ]] || exit 7
+   while [[ "$1" != -o ]]; do shift; done
+   if [[ "$MODE" == bad-inventory && "$leaf" == upgrade ]]; then
+    printf '#!/bin/bash\nprintf "TestA\\nTestA\\n"\n' > "$2"
+   else
+    printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\n"\n' > "$2"
+   fi
+   printf '# owner=%s\n' "$package" >> "$2"
+   chmod +x "$2"
+   exit 0
+  fi
+  touch "$CASE_DIR/fallback"
+  printf '{"Action":"pass","Package":"fallback"}\n'
+  exit 0 ;;
+ tool)
+  [[ "$2" == test2json && "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 4 && "$GOMAXPROCS" == 2 ]] || exit 91
+  package=""; selector=""
+  while (( $# )); do
+   if [[ "$1" == *.test ]]; then
+    grep -Fxq "# owner=$package" "$1" || exit 109
+   fi
+   case "$1" in -p) package=$2; shift ;; -test.run=*) selector=${1#*=} ;; esac
+   shift
+  done
+  [[ -n "$package" && -n "$selector" ]] || exit 92
+  printf '%s %s\n' "$package" "$selector" >> "$CASE_DIR/events"
+  if [[ "$MODE" == failure && "$package" == */upgrade && "$selector" == *TestA* ]]; then
+   printf '{"Action":"fail","Package":"%s"}\n' "$package"
+   exit 7
+  fi
+  printf '{"Action":"pass","Package":"%s"}\n' "$package"
+  exit 0 ;;
+esac
+exit 93
+`
+	for _, mode := range []string{"success", "with-batches", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { :; }
+trap handle_ut_termination TERM
+UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
+UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
+scope=$'github.com/matrixorigin/matrixone/pkg/tests/upgrade\ngithub.com/matrixorigin/matrixone/pkg/tests/arrowload\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn'
+if [[ "$MODE" == with-batches ]]; then
+ scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/dml\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration'
+elif [[ "$MODE" == low-disk ]]; then
+ function df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nmock 1 1 0 100%% /\n'; }
+elif [[ "$MODE" == goflags ]]; then
+ export GOFLAGS='-run=TestA'
+elif [[ "$MODE" == unknown-package ]]; then
+ scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/unknown'
+elif [[ "$MODE" == inventory-timeout ]]; then
+ function run_race_inventory_with_deadline() { deadline=1; return 124; }
+fi
+: > "$CASE_DIR/events"
+status=0
+run_embedded_tests "$scope" || status=$?
+if [[ "$MODE" == failure ]]; then [[ "$status" == 1 ]] || exit 94
+elif [[ "$MODE" == inventory-timeout ]]; then [[ "$status" == 124 ]] || exit 104
+else [[ "$status" == 0 ]] || exit 95; fi
+if [[ "$MODE" == low-disk || "$MODE" == goflags || "$MODE" == env-failure || "$MODE" == metadata-failure || "$MODE" == build-failure || "$MODE" == unknown-package ]]; then
+ [[ -f "$CASE_DIR/fallback" && ! -s "$CASE_DIR/events" ]] || exit 96
+else
+ [[ ! -e "$CASE_DIR/fallback" ]] || exit 97
+ [[ $(grep -c '/multicn ' "$CASE_DIR/events") == 1 && $(grep -c '/arrowload ' "$CASE_DIR/events") == 1 ]] || exit 98
+ if [[ "$MODE" == inventory-timeout ]]; then
+  [[ $(grep -c '/upgrade ' "$CASE_DIR/events") == 0 ]] || exit 105
+  grep -q 'shared test timeout exhausted before batch execution' "$UT_REPORT" || exit 106
+ elif [[ "$MODE" == testmain || "$MODE" == missing-source || "$MODE" == bad-inventory ]]; then
+  [[ $(grep -c '/upgrade ' "$CASE_DIR/events") == 1 ]] || exit 99
+  grep -Fxq 'github.com/matrixorigin/matrixone/pkg/tests/upgrade .*' "$CASE_DIR/events" || exit 100
+ else
+  [[ $(grep -c '/upgrade ' "$CASE_DIR/events") == 4 ]] || exit 101
+  for name in TestA TestB TestC TestD; do
+   [[ $(grep -c "/upgrade .*${name}" "$CASE_DIR/events") == 1 ]] || exit 102
+  done
+ fi
+fi
+if [[ "$MODE" == with-batches ]]; then
+ for leaf in dml sqlintegration; do
+  grep -q "event=finish stage=embedded-prebuild label=.*/$leaf status=0 " "$UT_CHECKPOINT" || exit 107
+  [[ $(grep -c "/$leaf " "$CASE_DIR/events") == 4 ]] || exit 108
+ done
+fi
+[[ -z "$CURRENT_UT_PID$CLUSTER_PREBUILD_JOB_PID$PREBUILT_RACE_REPORT$CLUSTER_PREBUILD_DIR" ]] || exit 103
+`
+			out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode)
+			if err != nil {
+				t.Fatalf("ordinary pool %s: %v\n%s", mode, err, out)
+			}
+		})
+	}
+}
+
+func TestEmbeddedPrebuildCleanupRetainsFailedOwner(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"artifact", "directory"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { :; }
+CLUSTER_PREBUILD_DIR="$CASE_DIR/prebuild"
+CLUSTER_PREBUILD_REPORT="$CLUSTER_PREBUILD_DIR/report"
+mkdir "$CLUSTER_PREBUILD_DIR"
+printf 'build diagnostic\n' > "$CLUSTER_PREBUILD_REPORT.build.0"
+if [[ "$MODE" == artifact ]]; then
+ function rm() { return 1; }
+else
+ : > "$CLUSTER_PREBUILD_DIR/unexpected"
+fi
+status=0; cleanup_embedded_prebuild || status=$?
+[[ "$status" == 1 && -d "$CLUSTER_PREBUILD_DIR" && -n "$CLUSTER_PREBUILD_REPORT" ]] || exit 90
+grep -q 'build diagnostic' "$UT_STDERR" || exit 91
+unset -f rm 2>/dev/null || true
+if [[ "$MODE" == directory ]]; then rm "$CLUSTER_PREBUILD_DIR/unexpected"; fi
+saved_dir=$CLUSTER_PREBUILD_DIR
+cleanup_embedded_prebuild || exit 92
+[[ -z "$CLUSTER_PREBUILD_DIR$CLUSTER_PREBUILD_REPORT" && ! -e "$saved_dir" ]] || exit 93
+`
+			out, err := scheduleHarnessWithMock(t, script, scheduleHarnessMock(), "MODE="+mode)
+			if err != nil {
+				t.Fatalf("%s cleanup must retain its owner until removal succeeds: %v\n%s", mode, err, out)
+			}
+		})
+	}
+}
+
 func TestEmbeddedPrebuildAuthoritativeExecution(t *testing.T) {
 	t.Parallel()
 	defaultScript := `unset UT_PREBUILD_EMBEDDED
@@ -973,7 +1126,11 @@ grep -q 'UT runner hard timeout' "$UT_REPORT" || exit 92
 func TestEmbeddedPrebuiltOuterCancellationKillsResistantGroup(t *testing.T) {
 	t.Parallel()
 	for _, parallel := range []string{"1", "2"} {
-		for _, drain := range []string{"complete", "failed", "helper-killed"} {
+		drains := []string{"complete", "failed", "helper-killed"}
+		if parallel == "2" {
+			drains = append(drains, "failed-retention-term")
+		}
+		for _, drain := range drains {
 			t.Run("parallel="+parallel+"/drain="+drain, func(t *testing.T) {
 				script := embeddedSetup + `
 scope=$'example/a\nexample/b'
@@ -1012,7 +1169,28 @@ run_embedded_tests "$scope" 2
 				if drain != "complete" {
 					mode = "execute-cancel"
 				}
-				out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, nil,
+				var transform func(string) string
+				if drain == "failed-retention-term" {
+					transform = func(text string) string {
+						const marker = "function retain_prebuilt_race_failure(){\n"
+						if !strings.Contains(text, marker) {
+							t.Fatal("missing pre-drain retention hook")
+						}
+						return strings.Replace(text, marker, marker+`
+        if [[ "${3:-complete}" == live-potentially-partial ]]; then
+            local retention_term_trap retention_owner
+            retention_term_trap=$(trap -p TERM)
+            [[ "$retention_term_trap" == "trap -- '' SIGTERM" ]] || {
+                printf 'pre-drain retention has a live TERM handler: %s\n' "$retention_term_trap" >&2
+                exit 96
+            }
+            fixture_self_pid retention_owner
+            kill -TERM "$retention_owner"
+        fi
+`, 1)
+					}
+				}
+				out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, transform,
 					"MODE="+mode, "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=",
 					"UT_EMBEDDED_PACKAGE_PARALLEL="+parallel, "DRAIN="+drain)
 				want := 143

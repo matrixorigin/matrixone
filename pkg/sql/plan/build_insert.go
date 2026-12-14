@@ -95,6 +95,13 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isReplace bool, isPrepa
 	// INSERT IGNORE is a statement-level conversion policy and may coexist with
 	// an executable ODKU assignment list.
 	builder.isInsertIgnore = stmt.IsIgnore()
+	// This fallback is itself an INSERT write: the statement's write
+	// conversion policy must apply before any value or ODKU assignment
+	// expression binds (the no-unique-key ODKU route rides the same owner),
+	// so a radix literal keeps the established loose clip-with-warning and
+	// strict typed rejection instead of the scalar query semantics. The
+	// ignore provenance above stays the route's own statement-level policy.
+	builder.isBindingDMLWrite = true
 	if stmt.IsRestore {
 		builder.isRestore = true
 		if stmt.IsRestoreByTs {
@@ -116,6 +123,13 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isReplace bool, isPrepa
 
 	if err = builder.prepareInsertSourceScope(stmt, bindCtx); err != nil {
 		return nil, err
+	}
+
+	if tableDef.TableType == catalog.SystemExternalRel {
+		// External targets reach this planner before the modern planner binds the alias.
+		if _, err := builder.bindInsertRowAlias(stmt, tableDef, qualifierDB, qualifierTable); err != nil {
+			return nil, err
+		}
 	}
 
 	ifExistAutoPkCol, insertWithoutUniqueKeyMap, ifInsertFromUniqueColMap, err := initInsertStmt(builder, bindCtx, stmt, rewriteInfo)

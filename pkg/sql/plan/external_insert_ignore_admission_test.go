@@ -189,3 +189,35 @@ func TestExternalInsertIgnoreAdmission(t *testing.T) {
 		requireExternalInsertPlan(t, p, "ext_w_ignore")
 	})
 }
+
+func TestExternalInsertRowAliasAdmission(t *testing.T) {
+	for _, table := range []string{"ext_w_ignore", "ice_ext_ignore"} {
+		t.Run(table, func(t *testing.T) {
+			cases := []struct {
+				name, suffix, wantError string
+			}{
+				{"plain", "", ""},
+				{"valid_alias", " AS n(x,y)", ""},
+				{"duplicate_column_alias", " AS n(x,x)", "Duplicate column name 'x'"},
+				{"wrong_alias_count", " AS n(x)", "INSERT row alias column list has 1 entries, but the INSERT has 2 columns"},
+				{"target_name_alias", " AS " + table, "conflicts with target table"},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					mock := newExtIgnoreAdmissionMock(t)
+					ctx := mock.CurrentContext()
+					stmts, err := mysql.Parse(ctx.GetContext(), "INSERT INTO "+table+" VALUES (1, 1)"+tc.suffix, 1)
+					require.NoError(t, err)
+					defer stmts[0].Free()
+					p, err := BuildPlan(ctx, stmts[0], false, nil)
+					if tc.wantError != "" {
+						require.ErrorContains(t, err, tc.wantError)
+						return
+					}
+					require.NoError(t, err)
+					requireExternalInsertPlan(t, p, table)
+				})
+			}
+		})
+	}
+}

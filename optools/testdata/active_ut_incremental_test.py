@@ -240,7 +240,7 @@ class IncrementalReaderTest(unittest.TestCase):
         self.assertIn("none found in scanned records", output.getvalue())
 
     def test_invalid_deep_json_does_not_hide_later_failure(self):
-        self.report.write_bytes(b"[" * 10000 + b"]" * 10000 + b"\n" + self.event("fail"))
+        self.report.write_bytes(b"[" * 10000 + b"]" * 9999 + b"\n" + self.event("fail"))
         _, _, malformed, failures, _ = summarize(self.report, capture_failures=True)
         self.assertEqual(1, malformed)
         self.assertEqual("TestOne", failures[0][1])

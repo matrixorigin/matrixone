@@ -1447,6 +1447,12 @@ func (b *baseBinder) mysqlSpecialBooleanTruthyOperand(ctx context.Context, expr 
 // materialized SET display. A same-block group key supplies neither a stable
 // representative nor permission to interpret its text as an ordinary number.
 func (b *baseBinder) mysqlSpecialNumericOperand(ctx context.Context, expr *plan.Expr) (*plan.Expr, error) {
+	return b.mysqlSpecialNumericOperandWithIdentity(ctx, expr, false)
+}
+
+// When SET identity is required, a nil result leaves the display operand in
+// place. A UNION can retain ordering metadata without exposing a SET field.
+func (b *baseBinder) mysqlSpecialNumericOperandWithIdentity(ctx context.Context, expr *plan.Expr, requireSetIdentity bool) (*plan.Expr, error) {
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
 		return raw, nil
 	}
@@ -1464,6 +1470,9 @@ func (b *baseBinder) mysqlSpecialNumericOperand(ctx context.Context, expr *plan.
 		if raw, ok := b.builder.materializeTransparentMySQLSpecialValue(expr); ok {
 			return raw, nil
 		}
+	}
+	if requireSetIdentity && !isSetPlanType(enumSetResultTypeFromProvenance(b.ctx.outputColumnProvenanceForExpr(expr))) {
+		return nil, nil
 	}
 	if mysqlSpecialNumericTypeReversible(typ) {
 		return makeMySQLSpecialNumericValue(ctx, expr, typ)

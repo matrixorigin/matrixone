@@ -29,6 +29,10 @@ import (
 // PXU TODO: Truncate(ctx context.Context, dsn uint64, sync bool) error
 // driver lsn -> entry lsn
 func (d *LogServiceDriver) Truncate(dsn uint64) error {
+	if !d.canWrite() {
+		return ErrNeedReplayForWrite
+	}
+
 	for {
 		old := d.truncateDSNIntent.Load()
 		if dsn <= old {
@@ -60,7 +64,6 @@ func (d *LogServiceDriver) onTruncateRequests(items ...any) {
 		logutil.Warn(
 			"Wal-Readonly-Skip-Truncate",
 			zap.Uint64("dsn-intent", d.truncateDSNIntent.Load()),
-			zap.Uint64("truncated-psn", d.truncatedPSN),
 		)
 		return
 	}

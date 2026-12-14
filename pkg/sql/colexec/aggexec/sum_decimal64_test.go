@@ -16,6 +16,7 @@ package aggexec
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -27,6 +28,18 @@ import (
 // TestGroupSumDecimal64Selection: the group operator's SUM over a Decimal64
 // whose result is a Decimal128 runs on the count-free executor; DISTINCT, a
 // result that needs Decimal256, AVG, and every other caller keep theirs.
+// sumDecimal64Exec is the executor of the definition the group operator
+// uses for SUM over DECIMAL64 and INT64 (groupSum128Def).
+type sumDecimal64Exec = groupAggExec
+
+func newSumDecimal64Exec(mp *mpool.MPool, aggID int64, param types.Type) *sumDecimal64Exec {
+	exec, err := newGroupAggExec(mp, aggID, sum128Def[int64](param), false)
+	if err != nil {
+		panic(err)
+	}
+	return exec
+}
+
 func TestGroupSumDecimal64Selection(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -45,14 +58,13 @@ func TestGroupSumDecimal64Selection(t *testing.T) {
 	} {
 		exec, err := MakeGroupAgg(mp, tc.aggID, tc.distinct, nil, nil, tc.typ)
 		require.NoError(t, err, tc.name)
-		_, countFree := exec.(*sumDecimal64Exec)
-		require.Equal(t, tc.want, countFree, tc.name)
+		require.Equal(t, tc.want, defName(exec) == "sum128", tc.name)
 		exec.Free()
 	}
 	// A window takes rows back out of its frame and keeps a count for that.
 	exec, err := MakeAgg(mp, AggIdOfSum, false, narrow)
 	require.NoError(t, err)
-	require.IsType(t, &sumDecimal64FastExec{}, exec)
+	requireKernel(t, exec, "sum_decimal64_fast", types.T_decimal128)
 	exec.Free()
 	require.Zero(t, mp.CurrNB())
 }
@@ -94,7 +106,11 @@ func TestSumDecimal64MatchesFastExec(t *testing.T) {
 						continue
 					}
 					for _, tc := range unmatchedOffsets {
-						checkSumDecimal64(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						name := fmt.Sprintf("%s/groups=%d/rows=%d/%s/unmatched=%t/offset=%d", mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						t.Run(name, func(t *testing.T) {
+							t.Parallel()
+							checkSumDecimal64(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						})
 					}
 				}
 			}
@@ -174,7 +190,7 @@ func checkSumDecimal64(t *testing.T, mode string, groupCount, rows int, order st
 		require.NoError(t, exec.BatchMerge(partial, 0, all))
 		// Its upper half again, into the lower groups.
 		require.NoError(t, exec.BatchMerge(partial, groupCount/2, all[:groupCount-groupCount/2]))
-		require.NoError(t, exec.Merge(partial, groupCount-1, 0))
+		require.NoError(t, exec.BatchMerge(partial, 0, []uint64{uint64(groupCount-1) + 1}))
 		partial.Free()
 
 		// Save every group and reload it into a fresh executor.

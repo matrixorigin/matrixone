@@ -810,6 +810,21 @@ func (b *bmp) MarshalTo(writer io.Writer) error {
 	return nil
 }
 
+// Size reports the bytes the bitmap retains: the capacity of the accounted
+// sorted values, or the roaring containers of the legacy representation. Each
+// group slot owns its bmp (merges move or union, never share one), so summing
+// the slots counts every bitmap once.
+func (b *bmp) Size() int64 {
+	if b == nil {
+		return 0
+	}
+	size := int64(cap(b.values)) * 4
+	if b.legacy != nil {
+		size += int64(b.legacy.GetSizeInBytes())
+	}
+	return size
+}
+
 func (b *bmp) Free() {
 	if b == nil {
 		return
@@ -979,17 +994,9 @@ func (e *bmpConstructExec) BatchFill(offset int, groups []uint64, vectors []*vec
 	return nil
 }
 
-func (e *bmpConstructExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return e.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (e *bmpConstructExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*bmpConstructExec)
 	return e.batchMerge(&other.bmpExecCommon, offset, groups)
-}
-
-func (e *bmpConstructExec) SetExtraInformation(partialResult any, _ int) error {
-	return nil
 }
 
 func (e *bmpConstructExec) Flush() ([]*vector.Vector, error) {
@@ -1091,17 +1098,9 @@ func (e *bmpOrExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vec
 	return nil
 }
 
-func (e *bmpOrExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return e.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
 func (e *bmpOrExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*bmpOrExec)
 	return e.batchMerge(&other.bmpExecCommon, offset, groups)
-}
-
-func (e *bmpOrExec) SetExtraInformation(partialResult any, _ int) error {
-	return nil
 }
 
 func (e *bmpOrExec) Flush() ([]*vector.Vector, error) {

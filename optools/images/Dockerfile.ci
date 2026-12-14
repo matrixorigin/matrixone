@@ -63,7 +63,7 @@ RUN branch_name="${BUILD_BRANCH_NAME:-$(git rev-parse --abbrev-ref HEAD 2>/dev/n
     else \
         make build-with-prebuilt-native BRANCH_NAME="$branch_name" LAST_COMMIT_ID="$commit_id" MO_VERSION="$mo_version"; \
     fi && \
-    LD_LIBRARY_PATH="$PWD/cgo:$PWD/thirdparties/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    LD_LIBRARY_PATH="$PWD/thirdparties/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         ./mo-service -version | grep -Fx "  Git commit ID: $commit_id"
 
 FROM scratch AS go-cache-export
@@ -82,9 +82,12 @@ RUN apt-get update \
 COPY --from=builder /go/src/github.com/matrixorigin/matrixone/mo-service /mo-service
 COPY --from=builder /go/src/github.com/matrixorigin/matrixone/etc /etc
 COPY --from=builder /go/src/github.com/matrixorigin/matrixone/thirdparties/install/lib/*.so /usr/local/lib
-COPY --from=builder /go/src/github.com/matrixorigin/matrixone/cgo/*.so /usr/local/lib
+COPY --from=builder /go/src/github.com/matrixorigin/matrixone/cgo/xcall/*.so /usr/local/lib
 COPY --from=builder /go/src/github.com/matrixorigin/matrixone/pkg/monlp/tokenizer/dict /usr/local/share/jieba
 ENV MO_JIEBA_DICT_DIR=/usr/local/share/jieba
+# mo-service loads xcall_sdk.so by name with dlopen. ldconfig caches only
+# lib*.so files, so /usr/local/lib must be on LD_LIBRARY_PATH for it.
+ENV LD_LIBRARY_PATH=/usr/local/lib
 
 RUN ldconfig && /mo-service -h
 

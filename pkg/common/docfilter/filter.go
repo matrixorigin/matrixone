@@ -15,6 +15,7 @@
 package docfilter
 
 import (
+	"math"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
@@ -25,6 +26,13 @@ import (
 // bloomFpProbability is the false-positive rate for the CBloomFilter fallback
 // (used for non-integer PKs). Matches the previous fulltext/IVF values.
 const bloomFpProbability = 0.001
+
+// bloomMemberFalsePositives is the false positives a bloom filter may expect over its
+// probe rows, as a share of its keys; bloomMaxHashes is its most hash functions.
+const (
+	bloomMemberFalsePositives = 0.001
+	bloomMaxHashes            = 4
+)
 
 // MembershipFilter is the primary-key membership PROBE contract (fulltext calls
 // the PK doc_id). Its method set is the consumer interface
@@ -57,18 +65,18 @@ type MembershipFilter interface {
 	Share() MembershipFilter
 }
 
-// CFilter is the C-search ADAPTER contract: a MembershipFilter that can also
-// expose an opaque probe pointer + structure tag for cgo. The vector-index search
-// bridges (pkg/vectorindex/usearchex, pkg/cuvs) take only filters built in C
-// memory, through CMembershipOf, and test each key against the structure
+// CFilter is the C-search ADAPTER contract: a MembershipFilter whose probe
+// structure is one native buffer laid out as cgo/membership.h reads it. The
+// vector-index search bridges (pkg/vectorindex/usearchex, pkg/cuvs) take only
+// such filters, through CMembershipOf, and test each key against the buffer
 // directly.
 type CFilter interface {
 	MembershipFilter
-	// CHandle returns the opaque pointer C borrows: a native handle, or the
-	// Go-owned payload of a Sorted64Filter.
-	CHandle() unsafe.Pointer
-	// CKind reports the structure tag (TagBloom / TagCRoaring / TagCbitmap /
-	// TagSorted64), telling the bridge which C membership test to dispatch.
+	// CBytes returns the native buffer C borrows (off the Go heap, valid until
+	// the last Free), or nil when the filter has none.
+	CBytes() []byte
+	// CKind reports the structure tag (TagBloom / TagCbitmap / TagSorted64),
+	// telling the bridge which C membership test to dispatch.
 	CKind() byte
 }
 
@@ -81,8 +89,8 @@ type CMembership struct {
 }
 
 // CExactMembershipOf is CMembershipOf for a consumer that needs an exact membership
-// (the cuVS filter mask): a *CbitmapFilter, *CRoaringFilter or *CSorted64Filter. A C
-// bloom filter is an error there too.
+// (the cuVS filter mask): a native *CbitmapFilter or *Sorted64Filter. A bloom
+// filter is an error there.
 func CExactMembershipOf(f MembershipFilter) (CMembership, error) {
 	m, err := CMembershipOf(f)
 	if err != nil {
@@ -95,10 +103,11 @@ func CExactMembershipOf(f MembershipFilter) (CMembership, error) {
 }
 
 // CMembershipOf returns the C view of f for a C or C++ consumer (usearch, cuVS); a nil
-// f is no membership. Only a membership in C memory is accepted: a *CbitmapFilter,
-// *CRoaringFilter or *CSorted64Filter (NewForC), or a C bloom filter. A Go-owned
-// Sorted64Filter is an error, as is an invalid filter: passing it as no membership
-// would return rows the filter excludes.
+// f is no membership. Only a membership in native memory is accepted: a
+// *CbitmapFilter, a *Sorted64Filter built by NewForC, or a bloom filter. A
+// Sorted64Filter aliasing Go bytes (reconstructed from the wire) is an error,
+// as is an invalid filter: passing it as no membership would return rows the
+// filter excludes.
 func CMembershipOf(f MembershipFilter) (CMembership, error) {
 	if f == nil {
 		return CMembership{}, nil
@@ -106,43 +115,31 @@ func CMembershipOf(f MembershipFilter) (CMembership, error) {
 	if !f.Valid() {
 		return CMembership{}, moerr.NewInternalErrorNoCtx("docfilter: invalid (non-nil) membership filter")
 	}
-	var cf CFilter
-	switch t := f.(type) {
-	case *CbitmapFilter:
-		cf = t
-	case *CRoaringFilter:
-		cf = t
-	case *CSorted64Filter:
-		cf = t
-	case *cbloomFilter:
-		cf = t
-	default:
-		return CMembership{}, moerr.NewInternalErrorNoCtxf("docfilter: membership filter %T is not built in C memory", f)
+	cf, ok := f.(CFilter)
+	if !ok {
+		return CMembership{}, moerr.NewInternalErrorNoCtxf("docfilter: membership filter %T is not built in native memory", f)
 	}
-	handle := cf.CHandle()
-	if handle == nil {
-		return CMembership{}, moerr.NewInternalErrorNoCtx("docfilter: membership filter has nil handle")
+	buf := cf.CBytes()
+	if len(buf) == 0 {
+		return CMembership{}, moerr.NewInternalErrorNoCtxf("docfilter: membership filter %T is not built in native memory", f)
 	}
-	return CMembership{Handle: handle, Kind: cf.CKind()}, nil
+	return CMembership{Handle: unsafe.Pointer(unsafe.SliceData(buf)), Kind: cf.CKind()}, nil
 }
 
 var (
 	_ MembershipFilter = (*CbitmapFilter)(nil)
-	_ MembershipFilter = (*CRoaringFilter)(nil)
 	_ MembershipFilter = (*cbloomFilter)(nil)
 	_ MembershipFilter = (*Sorted64Filter)(nil)
-	// Every concrete filter also satisfies the C-search bridge adapter.
+	// The filters C can read satisfy the C-search bridge adapter.
 	_ CFilter = (*CbitmapFilter)(nil)
-	_ CFilter = (*CRoaringFilter)(nil)
 	_ CFilter = (*cbloomFilter)(nil)
 	_ CFilter = (*Sorted64Filter)(nil)
 )
 
 // Build serializes the best doc_id filter for the whole vector and returns the
 // tagged bytes: an exact set (cbitmap for a cost-effective integer-id range,
-// else Sorted64) for integer PKs, or a CBloomFilter for non-integer PKs. Dense
-// integer and bloom probes read the column buffer directly in C. Callers just
-// transport the bytes; New reconstructs the right filter from the tag.
+// else Sorted64) for integer PKs, or a CBloomFilter for non-integer PKs.
+// Callers just transport the bytes; New reconstructs the right filter from the tag.
 func Build(v *vector.Vector) ([]byte, error) {
 	return BuildWithMemoryAdmission(v, nil)
 }
@@ -189,7 +186,7 @@ func NewWithMemoryAdmission(
 	}
 	tag, payload := data[0], data[1:]
 	switch tag {
-	case TagCbitmap, TagCRoaring, TagSorted64, TagBloom:
+	case TagCbitmap, TagSorted64, TagBloom, TagPagedBitmap:
 	default:
 		return nil, moerr.NewInternalErrorNoCtx("docfilter: unknown filter tag")
 	}
@@ -216,16 +213,16 @@ func NewWithMemoryAdmission(
 		f.memoryRelease = release
 		owned = true
 		return f, nil
-	case TagCRoaring:
-		f, err := NewCRoaringFilter(payload)
+	case TagSorted64:
+		f, err := NewSorted64Filter(payload)
 		if err != nil {
 			return nil, err
 		}
 		f.memoryRelease = release
 		owned = true
 		return f, nil
-	case TagSorted64:
-		f, err := NewSorted64Filter(payload)
+	case TagPagedBitmap:
+		f, err := NewCPagedBitmapFilter(payload)
 		if err != nil {
 			return nil, err
 		}
@@ -283,27 +280,314 @@ func (f *cbloomFilter) Valid() bool {
 // Exact is false: a bloom filter is approximate (has false positives).
 func (f *cbloomFilter) Exact() bool { return false }
 
-// CHandle returns the underlying C bloomfilter_t* for the cgo search bridge.
-func (f *cbloomFilter) CHandle() unsafe.Pointer {
+// CBytes returns the bloom filter's native buffer for the C search bridge.
+func (f *cbloomFilter) CBytes() []byte {
 	if f == nil || f.bf == nil {
 		return nil
 	}
-	return unsafe.Pointer(f.bf.Ptr())
+	return f.bf.Bytes()
 }
 
 // CKind reports the bloom structure tag.
 func (f *cbloomFilter) CKind() byte { return TagBloom }
 
+// Free drops one reference; the C bloom filter and its memory are released when the
+// last is freed.
 func (f *cbloomFilter) Free() {
-	if f != nil && f.bf != nil {
+	if f != nil && f.bf.Valid() {
 		f.bf.Free()
 		f.memory.free()
-		f.bf = nil
-		f.memory = nil
 	}
 }
 
+// Share returns f with one more reference.
 func (f *cbloomFilter) Share() MembershipFilter {
 	f.memory.share()
-	return &cbloomFilter{bf: f.bf.SharePointer(), memory: f.memory}
+	f.bf.SharePointer()
+	return f
+}
+
+// The bloom filter constructors; they panic when the native allocation fails.
+var (
+	newBloom         = bloomfilter.NewCBloomFilter
+	newBloomWithSeed = bloomfilter.NewCBloomFilterWithSeed
+)
+
+// bloomShape returns the bits, hash count and memory bytes of a bloom filter of keys keys
+// tested against probeRows rows (0: unknown). Its false positive rate is
+// bloomFpProbability, or lower so that the probe rows expect at most
+// bloomMemberFalsePositives × keys false positives: a few keys among many rows would
+// otherwise pass fewer members than false positives.
+func bloomShape(keys, probeRows uint64) (nbits uint64, k uint32, bytes int64, ok bool) {
+	if keys > math.MaxInt64 {
+		return 0, 0, 0, false
+	}
+	n := int64(max(keys, 2))
+	if p := bloomMemberFalsePositives * float64(n) / float64(probeRows); probeRows > 0 && p < bloomFpProbability {
+		return bloomfilter.ComputeMemForHashCountC(n, p, bloomMaxHashes)
+	}
+	return bloomfilter.ComputeNearestMemAndHashCountC(n, bloomFpProbability)
+}
+
+// NewBloom builds an approximate membership of the keys visit yields, sized for count
+// keys tested against probeRows rows (bloomShape). Its memory is reserved with admission
+// until the last Free.
+func NewBloom(visit VectorVisitor, count, probeRows uint64, admission MemoryAdmission) (MembershipFilter, error) {
+	nbits, k, bytes, ok := bloomShape(count, probeRows)
+	if !ok {
+		return nil, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
+	}
+	release, err := acquireMemory(admission, bytes)
+	if err != nil {
+		return nil, err
+	}
+	owned := false
+	defer func() {
+		if !owned && release != nil {
+			release()
+		}
+	}()
+	bf := newBloom(nbits, k)
+	if err = visit(func(v *vector.Vector) error { bf.AddVector(v); return nil }); err != nil {
+		bf.Free()
+		return nil, err
+	}
+	owned = true
+	return &cbloomFilter{bf: bf, memory: newSharedMemoryRelease(release)}, nil
+}
+
+// BloomKeys collects the hashes of keys of any type under one seed; parts with the same
+// seed merge by their hashes, and Build adds them all to one bloom filter sized for them.
+type BloomKeys struct {
+	seed      uint64
+	probeRows uint64
+	admission MemoryAdmission
+	parts     [][]uint64
+	releases  []func()
+	keys      uint64
+}
+
+// bloomHashChunkWords is the words of one chunk of hashes, 64 KiB; a larger batch gets a
+// chunk of its own, rounded to whole 8 KiB pages so its allocation is what is reserved.
+const (
+	bloomHashChunkWords = 8 << 10
+	bloomHashPageWords  = 1 << 10
+)
+
+// NewBloomKeys returns an empty collection of keys hashed with seed, for a bloom filter
+// tested against probeRows rows (0: unknown), whose memory is reserved with admission.
+func NewBloomKeys(seed, probeRows uint64, admission MemoryAdmission) *BloomKeys {
+	return &BloomKeys{seed: seed, probeRows: probeRows, admission: admission}
+}
+
+// Add adds the hashes of the non-NULL keys of v. A constant adds one hash for all its
+// rows; every row counts as a key.
+func (b *BloomKeys) Add(v *vector.Vector) error {
+	keys, stored := nonNullKeys(v)
+	if keys == 0 {
+		return nil
+	}
+	need := 2 * stored
+	if len(b.parts) == 0 || cap(b.parts[len(b.parts)-1])-len(b.parts[len(b.parts)-1]) < need {
+		words := max(need, bloomHashChunkWords)
+		words = (words + bloomHashPageWords - 1) / bloomHashPageWords * bloomHashPageWords
+		release, err := acquireMemory(b.admission, int64(words)*8)
+		if err != nil {
+			return err
+		}
+		if release != nil {
+			b.releases = append(b.releases, release)
+		}
+		b.parts = append(b.parts, make([]uint64, 0, words))
+	}
+	cur := &b.parts[len(b.parts)-1]
+	*cur = bloomfilter.HashVector(b.seed, v, *cur)
+	b.keys += uint64(keys)
+	return nil
+}
+
+// nonNullKeys returns the non-NULL keys of v and the hashes HashVector stores for them:
+// one for a non-null constant.
+func nonNullKeys(v *vector.Vector) (keys, stored int) {
+	if v.IsConst() {
+		if v.IsConstNull() || v.Length() == 0 {
+			return 0, 0
+		}
+		return v.Length(), 1
+	}
+	keys = v.Length() - v.GetNulls().Count()
+	return keys, keys
+}
+
+// Keys returns the number of keys added, duplicates included.
+func (b *BloomKeys) Keys() uint64 {
+	return b.keys
+}
+
+// Merge moves the hashes of others into b.
+func (b *BloomKeys) Merge(others ...*BloomKeys) error {
+	for _, o := range others {
+		if o.seed != b.seed {
+			return moerr.NewInternalErrorNoCtx("docfilter: bloom keys with different seeds")
+		}
+		b.parts = append(b.parts, o.parts...)
+		b.releases = append(b.releases, o.releases...)
+		b.keys += o.keys
+		o.parts, o.releases, o.keys = nil, nil, 0
+	}
+	return nil
+}
+
+// Build returns a bloom filter of the keys sized for their number and the probe rows
+// (bloomShape), and that number,
+// duplicates included; it frees the hashes and returns nil with no keys.
+func (b *BloomKeys) Build() (MembershipFilter, uint64, error) {
+	defer b.Free()
+	count := b.Keys()
+	if count == 0 {
+		return nil, 0, nil
+	}
+	nbits, k, bytes, ok := bloomShape(count, b.probeRows)
+	if !ok {
+		return nil, 0, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
+	}
+	release, err := acquireMemory(b.admission, bytes)
+	if err != nil {
+		return nil, 0, err
+	}
+	owned := false
+	defer func() {
+		if !owned && release != nil {
+			release()
+		}
+	}()
+	bf := newBloomWithSeed(nbits, k, b.seed)
+	for _, p := range b.parts {
+		bf.AddHashes(p)
+	}
+	owned = true
+	return &cbloomFilter{bf: bf, memory: newSharedMemoryRelease(release)}, count, nil
+}
+
+// Free releases the hashes and their reservation.
+func (b *BloomKeys) Free() {
+	if b == nil {
+		return
+	}
+	b.parts, b.keys = nil, 0
+	for _, r := range b.releases {
+		r()
+	}
+	b.releases = nil
+}
+
+// TryShare returns a new reference to f, or nil when f is nil or already released.
+func TryShare(f MembershipFilter) MembershipFilter {
+	switch t := f.(type) {
+	case nil:
+		return nil
+	case *CbitmapFilter:
+		if t.refcnt.TryRetain() {
+			return t
+		}
+		return nil
+	case *Sorted64Filter:
+		if t.refcnt.TryRetain() {
+			return t
+		}
+		return nil
+	case *CPagedBitmapFilter:
+		if t.refcnt.TryRetain() {
+			return t
+		}
+		return nil
+	case *cbloomFilter:
+		// The admission lease is taken first: a concurrent last Free releases the bloom
+		// before its lease, so a lease taken here outlives the bloom check below.
+		if t == nil || !t.memory.tryShare() {
+			return nil
+		}
+		if !t.bf.TryShare() {
+			t.memory.free()
+			return nil
+		}
+		return t
+	}
+	if !f.Valid() {
+		return nil
+	}
+	return f.Share()
+}
+
+// MarshaledSize returns the length of Marshal(f).
+func MarshaledSize(f MembershipFilter) (int64, error) {
+	switch t := f.(type) {
+	case *CbitmapFilter:
+		if !t.Valid() {
+			return 0, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+		}
+		return int64(len(t.buf)) + 1, nil
+	case *Sorted64Filter:
+		if !t.Valid() {
+			return 0, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+		}
+		return int64(len(t.data)) + 1, nil
+	case *CPagedBitmapFilter:
+		return t.taggedSize()
+	case *cbloomFilter:
+		if !t.Valid() {
+			return 0, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+		}
+		n, err := t.bf.MarshaledSize()
+		return n + 1, err
+	default:
+		return 0, moerr.NewInternalErrorNoCtxf("docfilter: cannot serialize membership filter %T", f)
+	}
+}
+
+// MarshalWithMemoryAdmission is Marshal with the bytes reserved through admission before
+// they are allocated. release returns the reservation once the bytes are no longer held;
+// it is nil when nothing was reserved.
+func MarshalWithMemoryAdmission(f MembershipFilter, admission MemoryAdmission) (data []byte, release func(), err error) {
+	size, err := MarshaledSize(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	if release, err = acquireMemory(admission, size); err != nil {
+		return nil, nil, err
+	}
+	if data, err = Marshal(f); err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, nil, err
+	}
+	return data, release, nil
+}
+
+// Marshal serializes f as the tagged bytes New reconstructs. A cbitmap, sorted64, paged
+// bitmap or bloom filter keeps its own structure. The bytes are a Go copy of the filter;
+// serializing allocates no native memory.
+func Marshal(f MembershipFilter) ([]byte, error) {
+	switch t := f.(type) {
+	case *CbitmapFilter:
+		if !t.Valid() {
+			return nil, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+		}
+		return append([]byte{TagCbitmap}, t.buf...), nil
+	case *Sorted64Filter:
+		if !t.Valid() {
+			return nil, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+		}
+		return append([]byte{TagSorted64}, t.data...), nil
+	case *CPagedBitmapFilter:
+		return t.taggedBytes()
+	case *cbloomFilter:
+		if !t.Valid() {
+			return nil, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+		}
+		return t.bf.MarshalWithPrefix(TagBloom)
+	default:
+		return nil, moerr.NewInternalErrorNoCtxf("docfilter: cannot serialize membership filter %T", f)
+	}
 }

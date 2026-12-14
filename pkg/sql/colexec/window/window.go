@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"strings"
 	"time"
 	"unsafe"
 
@@ -624,6 +623,13 @@ func (ctr *container) makeAggregateExecutor(
 	return nil
 }
 
+// mergeOne folds group src of from into output group dst of aggregate idx;
+// from may be that aggregate's own executor.
+func (ctr *container) mergeOne(idx int, from aggexec.AggFuncExec, dst, src int) error {
+	ctr.mergeGroup[0] = uint64(dst + 1)
+	return ctr.batAggs[idx].BatchMerge(from, src, ctr.mergeGroup[:])
+}
+
 func (ctr *container) newAggregateExecutor(
 	idx int,
 	ap *Window,
@@ -658,8 +664,8 @@ func (ctr *container) newAggregateExecutor(
 			exec.Free()
 		}
 	}()
-	if config := ag.GetExtraInformation(); config != nil {
-		if err = exec.SetExtraInformation(config, 0); err != nil {
+	if config := ag.GetExtraConfig(); config != nil {
+		if err = exec.Configure(config); err != nil {
 			return nil, err
 		}
 	}
@@ -706,8 +712,7 @@ func (ctr *container) processAggregateFuncRange(
 	frame := ctr.frameAt(idx, w.Frame)
 	wholeFrame := fullPartitionWindowFrame(frame) ||
 		(cumulativeRangeWindowFrame(frame) && len(w.OrderBy) == 0 && len(ctr.orderVecs) == 0)
-	if wholeFrame && (orderedSetWindowAggregate(w.Name) ||
-		aggexec.FullPartitionWindowAggregate(ap.Aggs[idx].GetAggID())) {
+	if wholeFrame && aggexec.TraitsOf(ap.Aggs[idx].GetAggID()).WindowMode.EvaluatesFullPartition() {
 		return ctr.processFullPartitionRange(
 			idx, ap, proc, outputStart, outputEnd)
 	}
@@ -809,14 +814,6 @@ func (ctr *container) processAggregateFuncRange(
 	return vec, nil
 }
 
-func orderedSetWindowAggregate(name string) bool {
-	return strings.EqualFold(name, "median") ||
-		strings.EqualFold(name, "approx_percentile") ||
-		strings.EqualFold(name, "percentile_cont") ||
-		strings.EqualFold(name, "percentile_disc") ||
-		strings.EqualFold(name, "quantileExactWeighted")
-}
-
 func fullPartitionWindowFrame(frame *plan.FrameClause) bool {
 	return frame != nil && frame.Start != nil && frame.End != nil &&
 		frame.Start.Type == plan.FrameBound_PRECEDING && frame.Start.UnBounded &&
@@ -853,7 +850,8 @@ func (ctr *container) windowPrefixOrderMonotonic(proc *process.Process) (bool, e
 // processFullPartitionRange evaluates each partition once and broadcasts its
 // result. Ordinary aggregates evaluate only partitions needed by the requested
 // output range, preserving LIMIT/error behavior and amortizing setup over small
-// partitions. Ordered-set aggregates retain their historical eager evaluation.
+// partitions. Aggregates whose window mode is WindowAllPartitions (the
+// ordered-set aggregates) evaluate every partition at once.
 func (ctr *container) processFullPartitionRange(
 	idx int,
 	ap *Window,
@@ -866,7 +864,7 @@ func (ctr *container) processFullPartitionRange(
 		return nil, mpErr
 	}
 	n := ctr.bat.RowCount()
-	eager := orderedSetWindowAggregate(ap.WinSpecList[idx].GetW().Name)
+	eager := aggexec.TraitsOf(ap.Aggs[idx].GetAggID()).WindowMode == aggexec.WindowAllPartitions
 	if outputStart != ctr.fullPartitionNextRow {
 		ctr.freeFullPartitionResults(proc)
 		return nil, moerr.NewInternalErrorNoCtx("full-partition window output is not sequential")
@@ -1198,7 +1196,7 @@ func (ctr *container) processCumulativeAggregateFuncRange(
 			if err := ctr.runningAgg.Fill(0, j, ctr.aggVecs[idx].Vec); err != nil {
 				return nil, err
 			}
-			if err := ctr.batAggs[idx].Merge(ctr.runningAgg, group, 0); err != nil {
+			if err := ctr.mergeOne(idx, ctr.runningAgg, group, 0); err != nil {
 				return nil, err
 			}
 		} else {
@@ -1208,7 +1206,7 @@ func (ctr *container) processCumulativeAggregateFuncRange(
 				// One Merge replaces at least two repeated Fill calls, without a
 				// separate running-state allocation. At a chunk/partition boundary
 				// reconstruct the first prefix through the original evaluator.
-				if err := ctr.batAggs[idx].Merge(ctr.batAggs[idx], group, group-1); err != nil {
+				if err := ctr.mergeOne(idx, ctr.batAggs[idx], group, group-1); err != nil {
 					return nil, err
 				}
 				first = j
@@ -1354,7 +1352,7 @@ func (ctr *container) processSlidingAggregateFuncRange(
 		if prefix {
 			err = aggexec.SnapshotWindowPrefix(ctr.batAggs[idx], ctr.runningAgg, j-outputStart, 0)
 		} else {
-			err = ctr.batAggs[idx].Merge(ctr.runningAgg, j-outputStart, 0)
+			err = ctr.mergeOne(idx, ctr.runningAgg, j-outputStart, 0)
 		}
 		if err != nil {
 			return nil, err

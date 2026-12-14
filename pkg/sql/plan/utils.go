@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -456,10 +457,39 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 				return nil, err
 			}
 		}
-		exprs[i] = expr
+		exprs[i] = ctx.foldPredicateTemporalConstants(expr)
 	}
 
 	return exprs, nil
+}
+
+// foldPredicateTemporalConstants materializes warning-free CAST('...' AS DATE)
+// and similar constants of a completely bound predicate. Expression binding
+// leaves an explicit temporal CAST alone because an integer consumer may still
+// bind around it; here no consumer is left. Without this step the constant
+// counts as a conversion that can warn, and the predicate stays above every
+// join instead of reaching its scan. The exclusions are those of the binder:
+// PREPARE keeps its sources for the zero-date policy of each EXECUTE.
+func (bc *BindContext) foldPredicateTemporalConstants(expr *plan.Expr) *plan.Expr {
+	if bc.builder == nil || bc.builder.isPrepareStatement || defines.IsNoEvaluationViewBinding(bc.binder.GetContext()) {
+		return expr
+	}
+	proc := bc.builder.compCtx.GetProcess()
+	var fold func(*plan.Expr) *plan.Expr
+	fold = func(e *plan.Expr) *plan.Expr {
+		if list := e.GetList(); list != nil {
+			for i, item := range list.List {
+				list.List[i] = fold(item)
+			}
+		}
+		if fn := e.GetF(); fn != nil {
+			for i, arg := range fn.Args {
+				fn.Args[i] = fold(arg)
+			}
+		}
+		return materializeTemporalTextConstant(proc, e)
+	}
+	return fold(expr)
 }
 
 // PredicateExpr returns the bound condition expr as the BOOL predicate a
@@ -4809,6 +4839,11 @@ func preparedExprContainsParam(expr *plan.Expr) bool {
 				return true
 			}
 		}
+		for _, cfg := range exprImpl.F.AggConfig.ConfigExprs() {
+			if preparedExprContainsParam(*cfg) {
+				return true
+			}
+		}
 	case *plan.Expr_W:
 		if exprImpl.W == nil {
 			return false
@@ -5192,20 +5227,11 @@ func PreparedPlanHasPercentileParams(preparePlan *Plan) bool {
 			if fn == nil || fn.Func == nil {
 				return nil
 			}
-			if strings.EqualFold(fn.Func.ObjName, NameQuantileExactWeighted) {
-				// quantileExactWeighted keeps [value, weight, level]; only
-				// the level is value-bound configuration.
-				if len(fn.Args) == 3 {
-					found = preparedExprContainsParam(fn.Args[2])
-				}
-				return nil
-			}
-			if len(fn.Args) != 2 {
-				return nil
-			}
-			switch strings.ToLower(fn.Func.ObjName) {
-			case NameApproxPercentile, NamePercentileCont, NamePercentileDisc:
-				found = preparedExprContainsParam(fn.Args[1])
+			switch cfg := fn.GetAggConfig().GetKind().(type) {
+			case *plan.AggregateConfig_Percentile:
+				found = preparedExprContainsParam(cfg.Percentile.Fraction)
+			case *plan.AggregateConfig_QuantileExactWeighted:
+				found = preparedExprContainsParam(cfg.QuantileExactWeighted.Level)
 			}
 			return nil
 		})
@@ -5303,18 +5329,10 @@ func PreparedPlanHasEwmParams(preparePlan *Plan) bool {
 			if fn == nil || fn.Func == nil {
 				return nil
 			}
-			switch strings.ToLower(fn.Func.ObjName) {
-			case NameEwmMean, NameEwmVar, NameEwmStd, NameEwmCov, NameEwmCorr:
-				valueArgs := 1
-				if strings.ToLower(fn.Func.ObjName) == NameEwmCov ||
-					strings.ToLower(fn.Func.ObjName) == NameEwmCorr {
-					valueArgs = 2
-				}
-				for i := valueArgs; i < len(fn.Args); i++ {
-					if preparedEwmConfigIsExecutionDependent(fn.Args[i]) {
-						found = true
-						return nil
-					}
+			for _, arg := range fn.GetAggConfig().GetEwm().GetArgs() {
+				if preparedEwmConfigIsExecutionDependent(arg) {
+					found = true
+					return nil
 				}
 			}
 			return nil
@@ -8641,6 +8659,13 @@ func refreshPreparedPlanProjectionTypes(
 			}
 			if err := refreshExprList(node.FilterList); err != nil {
 				return err
+			}
+			// ODKU assignments execute in the dedup join and may contain dependent
+			// programs. Refresh their captures and outputs alongside join predicates.
+			if node.DedupJoinCtx != nil {
+				if err := refreshExprList(node.DedupJoinCtx.UpdateColExprList); err != nil {
+					return err
+				}
 			}
 		}
 		if setOperationSpecialized {

@@ -35,7 +35,23 @@ import (
 // the same transaction. The oracle is an independent row model, not another
 // clone or an aggregate that could miss a resurrected/deleted pair of rows.
 // All scenarios reuse the existing cluster; none changes global thresholds.
-func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
+func TestCloneCommitMutationTableCloneAcrossCNs(t *testing.T) {
+	testCloneCommitMutationMatrixAcrossCNs(t, "table_clone")
+}
+
+func TestCloneCommitMutationTableBranchAcrossCNs(t *testing.T) {
+	testCloneCommitMutationMatrixAcrossCNs(t, "table_branch")
+}
+
+func TestCloneCommitMutationDatabaseCloneAcrossCNs(t *testing.T) {
+	testCloneCommitMutationMatrixAcrossCNs(t, "database_clone")
+}
+
+func TestCloneCommitMutationDatabaseBranchAcrossCNs(t *testing.T) {
+	testCloneCommitMutationMatrixAcrossCNs(t, "database_branch")
+}
+
+func testCloneCommitMutationMatrixAcrossCNs(t *testing.T, surface string) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		var services [2]cnservice.Service
 		var dbs [2]*sql.DB
@@ -64,52 +80,46 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 			{indexed: true, rollback: true, seed: 19, writerCN: 1},
 		}
 		for _, representation := range []string{"inline", "unflushed_delete", "persisted_delete"} {
-			for _, surface := range []string{"table_clone", "table_branch", "database_clone", "database_branch"} {
-				for _, tc := range coverage {
-					name := fmt.Sprintf("%s/%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, surface, tc.indexed, tc.rollback, tc.seed, tc.forceSpill)
-					t.Run(name, func(t *testing.T) {
-						testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
-							representation: representation, surface: surface, indexed: tc.indexed, rollback: tc.rollback,
-							seed: tc.seed, forceSpill: tc.forceSpill,
-						})
+			for _, tc := range coverage {
+				name := fmt.Sprintf("%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, tc.indexed, tc.rollback, tc.seed, tc.forceSpill)
+				t.Run(name, func(t *testing.T) {
+					testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
+						representation: representation, surface: surface, indexed: tc.indexed, rollback: tc.rollback,
+						seed: tc.seed, forceSpill: tc.forceSpill,
 					})
-				}
+				})
 			}
 		}
 		// Ordinary rollback must also cover indexed per-mutation spills on both
 		// table/database scopes and both writer CNs.
-		for _, tc := range []struct {
-			surface  string
-			writerCN int
-		}{
-			{surface: "table_clone", writerCN: 0},
-			{surface: "database_branch", writerCN: 1},
-		} {
-			t.Run("indexed_spill_rollback/"+tc.surface, func(t *testing.T) {
-				testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
-					representation: "unflushed_delete", surface: tc.surface,
+		if surface == "table_clone" || surface == "database_branch" {
+			writerCN := 0
+			if surface == "database_branch" {
+				writerCN = 1
+			}
+			t.Run("indexed_spill_rollback", func(t *testing.T) {
+				testCloneCommitMutationScenario(t, services, dbs, writerCN, cloneMutationScenario{
+					representation: "unflushed_delete", surface: surface,
 					indexed: true, rollback: true, seed: 71, forceSpill: true,
 				})
 			})
 		}
 		// Failure after final spill must roll back metadata, ordinary DML and
 		// every logical clone together, including their secondary indexes.
-		for _, surface := range []string{"table_clone", "table_branch", "database_clone", "database_branch"} {
-			t.Run("commit_failure/"+surface, func(t *testing.T) {
-				testCloneCommitMutationScenario(t, services, dbs, 0, cloneMutationScenario{
-					representation: "unflushed_delete", surface: surface,
-					indexed: true, rollback: true, seed: 19, failCommit: true,
-				})
+		t.Run("commit_failure", func(t *testing.T) {
+			testCloneCommitMutationScenario(t, services, dbs, 0, cloneMutationScenario{
+				representation: "unflushed_delete", surface: surface,
+				indexed: true, rollback: true, seed: 19, failCommit: true,
 			})
-		}
+		})
 		// More than one wave of independent table/index writers must publish
 		// together. src, peer, control and five extra tables form two full waves
 		// with the four-worker clone limit. All tables also share source object
 		// RowIDs, so table-ID isolation remains essential when retiring and
 		// ordering their deletes.
-		for _, surface := range []string{"database_clone", "database_branch"} {
+		if strings.HasPrefix(surface, "database_") {
 			for _, failCommit := range []bool{false, true} {
-				t.Run(fmt.Sprintf("many_tables/%s/fail=%t", surface, failCommit), func(t *testing.T) {
+				t.Run(fmt.Sprintf("many_tables/fail=%t", failCommit), func(t *testing.T) {
 					testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
 						representation: "unflushed_delete", surface: surface, indexed: true,
 						rollback: failCommit, seed: 19, failCommit: failCommit,
@@ -158,27 +168,48 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 		_, err := writer.ExecContext(ctx, statement)
 		require.NoError(t, err, statement)
 	}
-	check := func(conn *sql.Conn, table string, model map[int]int) {
+	checkTables := func(conn *sql.Conn, tables []string, models []map[int]int) {
 		t.Helper()
-		queries := []string{"select id,a from " + table + " order by id"}
-		if indexed {
-			queries = append(queries, "select id,a from "+table+" force index(idx_a) where a between -1000000 and 1000000 order by id")
+		require.Len(t, tables, len(models))
+		expected := make([][3]int, 0)
+		for i, model := range models {
+			for _, row := range cloneModelRows(model) {
+				expected = append(expected, [3]int{i, row[0], row[1]})
+			}
 		}
-		for _, query := range queries {
+		for _, forceIndex := range []bool{false, true} {
+			if forceIndex && !indexed {
+				continue
+			}
+			var query strings.Builder
+			for i, table := range tables {
+				if i > 0 {
+					query.WriteString(" union all ")
+				}
+				fmt.Fprintf(&query, "select %d as table_index,id,a from %s", i, table)
+				if forceIndex {
+					query.WriteString(" force index(idx_a) where a between -1000000 and 1000000")
+				}
+			}
+			query.WriteString(" order by table_index,id")
 			func() {
-				rows, err := conn.QueryContext(ctx, query)
-				require.NoError(t, err, query)
+				rows, err := conn.QueryContext(ctx, query.String())
+				require.NoError(t, err, query.String())
 				defer rows.Close()
-				got := make([][2]int, 0)
+				got := make([][3]int, 0, len(expected))
 				for rows.Next() {
-					var row [2]int
-					require.NoError(t, rows.Scan(&row[0], &row[1]))
+					var row [3]int
+					require.NoError(t, rows.Scan(&row[0], &row[1], &row[2]))
 					got = append(got, row)
 				}
 				require.NoError(t, rows.Err())
-				require.Equal(t, cloneModelRows(model), got, query)
+				require.Equal(t, expected, got, query.String())
 			}()
 		}
+	}
+	check := func(conn *sql.Conn, table string, model map[int]int) {
+		t.Helper()
+		checkTables(conn, []string{table}, []map[int]int{model})
 	}
 	exec("set session transaction_isolation='READ-COMMITTED'")
 	exec("create database " + srcDB)
@@ -330,10 +361,10 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 	if rollback {
 		// Rollback removes destination tables, including any destinations not
 		// sampled above. Validate every transactional result before cleanup.
-		check(writer, srcDB+".control", models[0])
-		for i, table := range tables {
-			check(writer, table, models[i])
-		}
+		checkTables(writer,
+			append([]string{srcDB + ".control"}, tables...),
+			append([]map[int]int{models[0]}, models...),
+		)
 	}
 	if scenario.failCommit {
 		commit()
@@ -352,26 +383,30 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			reader, err := db.Conn(ctx)
 			require.NoError(t, err)
 			defer reader.Close()
-			check(reader, src, initial)
-			check(reader, srcDB+".peer", initial)
+			tablesToCheck := []string{src, srcDB + ".peer"}
+			modelsToCheck := []map[int]int{initial, initial}
 			for _, name := range extraNames {
-				check(reader, srcDB+"."+name, initial)
+				tablesToCheck = append(tablesToCheck, srcDB+"."+name)
+				modelsToCheck = append(modelsToCheck, initial)
 			}
 			if rollback {
-				check(reader, srcDB+".control", initial)
+				tablesToCheck = append(tablesToCheck, srcDB+".control")
+				modelsToCheck = append(modelsToCheck, initial)
+				checkTables(reader, tablesToCheck, modelsToCheck)
 				var names string
 				require.NoError(t, reader.QueryRowContext(ctx, "select ifnull(group_concat(relname order by relname),'') from mo_catalog.mo_tables where account_id=0 and reldatabase=?", dstDB).Scan(&names))
 				require.Empty(t, names, "rollback must remove every destination table")
 				return
 			}
-			check(reader, srcDB+".control", models[0])
-			for i, table := range tables {
-				check(reader, table, models[i])
-			}
+			tablesToCheck = append(tablesToCheck, srcDB+".control")
+			modelsToCheck = append(modelsToCheck, models[0])
+			tablesToCheck = append(tablesToCheck, tables...)
+			modelsToCheck = append(modelsToCheck, models...)
 			if isDatabase {
-				check(reader, dstDB+".peer", initial)
-				check(reader, dstDB+".control", initial)
+				tablesToCheck = append(tablesToCheck, dstDB+".peer", dstDB+".control")
+				modelsToCheck = append(modelsToCheck, initial, initial)
 			}
+			checkTables(reader, tablesToCheck, modelsToCheck)
 		}()
 	}
 }

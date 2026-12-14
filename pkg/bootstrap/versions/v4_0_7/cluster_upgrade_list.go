@@ -59,6 +59,7 @@ var clusterUpgEntries = []versions.UpgradeEntry{
 			return versions.CheckTableDefinition(txn, accountID, "system_metrics", dbholder.MetricFileProgressTable)
 		},
 	},
+	newCatalogTable(catalog.MO_BRANCH_ORIGIN, frontend.MoCatalogBranchRestoreOriginDDL),
 }
 
 // EnsureViewMetadataCatalogs prepares the metadata required by CN admission.

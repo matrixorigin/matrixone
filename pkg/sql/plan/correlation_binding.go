@@ -15,13 +15,15 @@
 package plan
 
 import (
+	"math"
+	"strings"
+
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"strings"
 )
 
 // Policies separate query execution from owners that only validate a bound
@@ -369,15 +371,18 @@ func (builder *QueryBuilder) scalarRootZeroNeedsDependent(sub *plan.SubqueryRef)
 // Select the general path before any destructive pull-up. A previously bound
 // dependent child makes its enclosing relation dependent even when all of its
 // own references are local. Ordinary one-level plans keep their existing path.
-func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
+func (builder *QueryBuilder) subqueryNeedsDependent(subquery *plan.SubqueryRef) bool {
 	q := &plan.Query{Nodes: builder.qry.Nodes, Steps: builder.qry.Steps}
 	// WalkQueryNodes walks the global directory; this selection is restricted
 	// to the candidate relation and its source dependencies.
 	type candidate struct {
-		id       int32
-		setInput bool
+		id           int32
+		subqueryRoot bool
+		setInput     bool
+		paginated    bool
+		windowInput  bool
 	}
-	pending := []candidate{{id: root}}
+	pending := []candidate{{id: subquery.NodeId, subqueryRoot: true}}
 	seen := make(map[candidate]bool)
 	for len(pending) > 0 {
 		current := pending[len(pending)-1]
@@ -393,6 +398,28 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 		n := q.Nodes[id]
 		if builder.dependentRelations[id] {
 			return true
+		}
+		// Pulling a predicate above a window is safe only when the inner
+		// equality key can partition both the window and its physical input.
+		if current.windowInput {
+			for _, pred := range n.FilterList {
+				if hasCorrCol(pred) {
+					if _, ok := correlatedWindowIdentityKey(pred); !ok {
+						return true
+					}
+				}
+			}
+		}
+		// Keep a mixed-domain filter below pagination in the same invocation.
+		// Its comparison can match rows from several inner partitions.
+		paginated := current.paginated || (n.Limit != nil || n.Offset != nil) &&
+			!(current.subqueryRoot && legacyRootPagination(n, subquery.Typ))
+		if paginated && n.NodeType == plan.Node_FILTER {
+			for _, predicate := range n.FilterList {
+				if hasMixedCorrelationPartitionEquality(predicate) {
+					return true
+				}
+			}
 		}
 		// Legacy pull-up only extracts filter predicates. Correlated ON
 		// predicates on JOIN and APPLY must stay at the row matching boundary.
@@ -422,17 +449,42 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 			return true
 		}
 		setInput := current.setInput || isSetOperation(n.NodeType)
+		windowInput := current.windowInput || n.NodeType == plan.Node_WINDOW
+		childIsSubqueryRoot := current.subqueryRoot && isTransparentSubqueryRoot(n)
 		for _, child := range n.Children {
-			pending = append(pending, candidate{id: child, setInput: setInput})
+			pending = append(pending, candidate{
+				id: child, subqueryRoot: childIsSubqueryRoot, setInput: setInput, paginated: paginated, windowInput: windowInput,
+			})
 		}
 		for _, step := range n.SourceStep {
 			if step < 0 || int(step) >= len(q.Steps) {
 				return true
 			}
-			pending = append(pending, candidate{id: q.Steps[step], setInput: setInput})
+			pending = append(pending, candidate{id: q.Steps[step], setInput: setInput, paginated: paginated, windowInput: windowInput})
 		}
 	}
 	return false
+}
+
+// These are the root pages rewriteCorrelatedPagination can handle without
+// partitioning. It accepts a zero limit before inspecting the offset.
+func legacyRootPagination(node *plan.Node, subqueryType plan.SubqueryRef_Type) bool {
+	limit, literalLimit := getLiteralUint64(node.Limit)
+	if !literalLimit {
+		return false
+	}
+	if limit == 0 {
+		switch subqueryType {
+		case plan.SubqueryRef_EXISTS, plan.SubqueryRef_NOT_EXISTS,
+			plan.SubqueryRef_IN, plan.SubqueryRef_NOT_IN, plan.SubqueryRef_ANY, plan.SubqueryRef_ALL:
+			return true
+		default:
+			return false
+		}
+	}
+	offset, _, literalOffset := literalPaginationValue(node.Offset)
+	return (subqueryType == plan.SubqueryRef_EXISTS || subqueryType == plan.SubqueryRef_NOT_EXISTS) &&
+		literalOffset && offset == 0 && limit <= math.MaxInt64 && node.RankOption == nil
 }
 
 // Remap each region without moving expressions across demand stages. Ordinary
@@ -546,11 +598,14 @@ func compactCorrelationPlan(q *plan.Query) error {
 	return q.ValidateCorrelation()
 }
 
+// CorrelatedScalarResultLimit marks a result LIMIT below its output projection.
+const CorrelatedScalarResultLimit = "correlated-scalar-result-limit"
+
 // bindDependentSubquery closes one lexical boundary. A reference to the direct
 // parent becomes a caller column; a reference beyond it remains correlated in
 // the caller and is forwarded when that caller's boundary is closed. Binding
 // tags identify semantic owners, so shadowed names cannot alias slots.
-func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan.Expr, error) {
+func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef, statementOwners ...*BindContext) (*plan.Expr, error) {
 	builder.stableCTERoots = nil
 	if sub == nil || sub.NodeId < 0 || int(sub.NodeId) >= len(builder.qry.Nodes) {
 		return nil, moerr.NewInternalError(builder.GetContext(), "invalid dependent subquery root")
@@ -559,7 +614,11 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan
 	if ctx == nil || len(ctx.results) == 0 {
 		return nil, moerr.NewInternalError(builder.GetContext(), "dependent subquery has no result binding")
 	}
-	if err := builder.validateCTEInvocation(sub.NodeId); err != nil {
+	var statementOwner *BindContext
+	if len(statementOwners) > 0 {
+		statementOwner = statementOwners[0]
+	}
+	if err := builder.validateCTEInvocation(sub.NodeId, statementOwner); err != nil {
 		return nil, err
 	}
 	spec := builder.qry.Correlation
@@ -642,7 +701,11 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan
 			if step < 0 || int(step) >= len(builder.qry.Steps) {
 				return nil, moerr.NewInternalError(builder.GetContext(), "invalid dependent source step")
 			}
-			pending = append(pending, builder.qry.Steps[step])
+			root := builder.qry.Steps[step]
+			if builder.qry.Nodes[root].StatementSharedCte {
+				continue
+			}
+			pending = append(pending, root)
 		}
 		if err := plan.VisitExpressionsInOwner(node, func(expr *plan.Expr) error {
 			return plan.VisitExprTree(expr, func(e *plan.Expr) error {
@@ -682,6 +745,16 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan
 	}
 	for _, r := range replacements {
 		r.target.Expr = &plan.Expr_Slot{Slot: &plan.CorrelationSlot{ProgramId: programID, Ordinal: r.ordinal}}
+	}
+	root := builder.qry.Nodes[program.RootNode]
+	if sub.Typ == plan.SubqueryRef_SCALAR && isTransparentSubqueryRoot(root) {
+		// Binding attaches pagination before adding the final output projection.
+		// Only that query block's child can own the scalar result page.
+		child := root.Children[0]
+		page := builder.qry.Nodes[child]
+		if builder.ctxByNode[child] == ctx && page.Limit != nil {
+			page.ExtraOptions = CorrelatedScalarResultLimit
+		}
 	}
 	spec.Programs = append(spec.Programs, program)
 	builder.qry.Correlation = spec
@@ -772,7 +845,11 @@ func (builder *QueryBuilder) refreshCorrelationBindings() error {
 				if step < 0 || int(step) >= len(q.Steps) {
 					return moerr.NewInternalError(builder.GetContext(), "invalid dependent step")
 				}
-				pending = append(pending, q.Steps[step])
+				root := q.Steps[step]
+				if q.Nodes[root].StatementSharedCte {
+					continue // statement-owned once-run CTE, not mutable invocation state
+				}
+				pending = append(pending, root)
 			}
 		}
 	}
@@ -796,6 +873,12 @@ func (builder *QueryBuilder) replaceLegacyDMLSourceStep(sourceStep int32) {
 func (builder *QueryBuilder) assignCorrelationStages() error {
 	q := builder.qry
 	spec := q.Correlation
+	// A plan without correlated programs has no stages to assign; the merge
+	// tail re-anchors after the winner rework for correlated and uncorrelated
+	// statements alike, so the no-correlation case is a valid no-op here.
+	if spec == nil {
+		return nil
+	}
 	spec.Stages = nil
 	occurrence := uint32(0)
 	type stageBinding struct {

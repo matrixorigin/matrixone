@@ -29,6 +29,8 @@ const (
 	boundExpressionLegacyOrigin
 	boundExpressionCatalogColumnScope
 	boundExpressionPreviousMainRegistry
+	boundExpressionStableUnixTimestamp
+	boundExpressionSavedUnixTimestamp
 )
 
 // sameProjectedBoundExpression compares read-only views instead of cloning whole
@@ -80,6 +82,10 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 					rf.Func = &ref
 				}
 			}
+			if projection == boundExpressionStableUnixTimestamp || projection == boundExpressionSavedUnixTimestamp {
+				projectUnixTimestampCall(&lf, projection)
+				projectUnixTimestampCall(&rf, projection)
+			}
 			lf.Args, rf.Args = nil, nil
 			if projection == boundExpressionLegacyOrigin {
 				// The old marker recovery did not descend through a missing Func.
@@ -122,6 +128,25 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 		}
 	}
 	return true
+}
+
+// The caller passes a shallow function copy. Project only the two new
+// string IDs onto their released counterparts, keeping the operands intact.
+func projectUnixTimestampCall(fn *planpb.Function, projection boundExpressionProjection) {
+	if fn.Func == nil || len(fn.Args) == 0 || fn.Args[0].GetLit() == nil || fn.RoutineCall != nil {
+		return
+	}
+	id, overload := function.DecodeOverloadID(fn.Func.Obj)
+	if id != function.UNIX_TIMESTAMP || (overload != 6 && overload != 7) {
+		return
+	}
+	if projection == boundExpressionStableUnixTimestamp &&
+		!function.UnixTimestampLiteralStableAcrossTimeZones(fn.Args[0].GetLit().GetSval()) {
+		return
+	}
+	ref := *fn.Func
+	ref.Obj = function.EncodeOverloadID(id, overload-4)
+	fn.Func = &ref
 }
 
 func normalizeBoundExpressionType(typ *planpb.Type) {

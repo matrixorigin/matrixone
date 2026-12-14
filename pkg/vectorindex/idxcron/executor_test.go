@@ -69,6 +69,7 @@ func stubIdxcronTxnRunner() *gostub.Stubs {
 		resolveVariableFunc func(string, bool, bool) (interface{}, error),
 		data any,
 		fn func(*sqlexec.SqlProcess, any) error,
+		_ ...client.TxnOption,
 	) error {
 		txnCtx := context.WithValue(ctx, defines.TenantIDKey{}, accountID)
 		txnCtx, cancel := context.WithTimeout(txnCtx, duration)

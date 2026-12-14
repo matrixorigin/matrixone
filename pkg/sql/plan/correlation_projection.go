@@ -98,6 +98,9 @@ func (builder *QueryBuilder) deferDependentProjectionsAfterSort() error {
 		post.NodeType = plan.Node_PROJECT
 		post.Children = []int32{sort.NodeId}
 		post.FilterList, post.OrderBy, post.Limit, post.Offset = nil, nil, nil, nil
+		if post.ExtraOptions == CorrelatedScalarResultLimit {
+			post.ExtraOptions = ""
+		}
 		for i, expr := range post.ProjectList {
 			post.ProjectList[i] = replaceColRefs(expr, 0, postColumns)
 		}

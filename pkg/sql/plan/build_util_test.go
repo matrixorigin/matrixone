@@ -423,7 +423,7 @@ func TestRewriteCountNotNullColToStarcount(t *testing.T) {
 			{
 				Expr: &plan.Expr_F{
 					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "count"},
+						Func: aggObjectRef("count"),
 						Args: []*plan.Expr{
 							{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
 						},
@@ -1779,6 +1779,44 @@ func TestApplyGeneratedColumnAssignmentCastCompatibility(t *testing.T) {
 	require.Equal(t, "cast", ignore.GetF().GetFunc().GetObjName())
 }
 
+func TestGeneratedTemporalBigIntAssignmentBinding(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	compiler := NewMockCompilerContext(true, proc)
+	ctx := compiler.GetContext()
+	target := plan.Type{Id: int32(types.T_int64)}
+	for _, source := range []types.T{types.T_datetime, types.T_time} {
+		t.Run(source.String(), func(t *testing.T) {
+			base := &ColDef{Name: "x", Typ: plan.Type{Id: int32(source), Scale: 3}}
+			name := tree.NewUnresolvedColName("x")
+			def := &tree.ColumnTableDef{
+				Name:       tree.NewUnresolvedColName("g"),
+				Attributes: []tree.ColumnAttribute{&tree.AttributeGeneratedAlways{Expr: name}},
+			}
+			generated, err := buildGeneratedExpr(ctx, def, target, []*ColDef{base}, proc)
+			require.NoError(t, err)
+			root := generated.Expr.GetF()
+			require.Equal(t, "cast_strict", root.GetFunc().GetObjName())
+			legacy, err := makePlan2CastExpr(ctx, DeepCopyExpr(root.Args[0]), target)
+			require.NoError(t, err)
+			col := &ColDef{Name: "g", Typ: target, GeneratedCol: generated}
+			table := &plan.TableDef{Cols: []*ColDef{base, col}}
+
+			sensitive, err := AnalyzeTableDumpBindings(compiler, table, table)
+			require.NoError(t, err)
+			require.True(t, sensitive, "new archives must carry the rounding wrapper")
+
+			recovered, _, err := RecoverTableDumpV1Bindings(compiler, table)
+			require.NoError(t, err)
+			require.NotNil(t, recovered)
+			require.True(t, sameTableDumpBoundExpression(legacy, recovered.Cols[1].GeneratedCol.Expr))
+			sensitive, err = AnalyzeTableDumpBindings(compiler, table, recovered)
+			require.NoError(t, err)
+			require.False(t, sensitive, "a supplied legacy tree can be proved against the same SQL")
+			require.Equal(t, "cast_strict", col.GeneratedCol.Expr.GetF().GetFunc().GetObjName())
+		})
+	}
+}
+
 func TestAssignmentCastProtocolGate(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	rt := moruntime.ServiceRuntime(proc.GetService())
@@ -1930,8 +1968,7 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 			Args: []*plan.Expr{{
 				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
 			}},
-			AggConfig:     []byte{1, 2, 3},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}
 
@@ -1942,10 +1979,7 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 	)
 	require.Equal(t, int64(7), rewritten.GetF().Args[0].GetLit().GetI64Val())
 	require.Equal(t, source.GetF().AggConfig, rewritten.GetF().AggConfig)
-	require.Equal(t, source.GetF().AggConfigType, rewritten.GetF().AggConfigType)
-
-	rewritten.GetF().AggConfig[0] = 9
-	require.Equal(t, byte(1), source.GetF().AggConfig[0])
+	require.NotSame(t, source.GetF().AggConfig, rewritten.GetF().AggConfig)
 }
 
 func TestDefaultBlobTextAssignmentPolicy(t *testing.T) {

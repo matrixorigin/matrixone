@@ -15,8 +15,6 @@
 package table_scan
 
 import (
-	"time"
-
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -31,8 +29,6 @@ import (
 // bat. The kept rows are returned as a mask over bat's rows, owned by the
 // scan and borrowed until the next callback.
 func (tableScan *TableScan) selectReaderFilter(proc *process.Process, bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
-	start := time.Now()
-	defer func() { tableScan.ctr.filterActiveDuration += time.Since(start) }()
 	tableScan.recordFilterInput(bat, loaded)
 	tableScan.ctr.filterLateMaterialized = loaded != nil && len(loaded) < len(tableScan.Types)
 	return tableScan.selectPredicateMask(proc, bat, loaded)

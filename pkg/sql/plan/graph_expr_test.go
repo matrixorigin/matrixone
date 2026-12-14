@@ -1,0 +1,193 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/stretchr/testify/require"
+)
+
+func graphResultNames(p *Plan) []string {
+	cols := GetResultColumnsFromPlan(p)
+	names := make([]string, 0, len(cols))
+	for _, col := range cols {
+		names = append(names, col.Name)
+	}
+	return names
+}
+
+func TestGraphTableUnnamedColumns(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	registerGraph(t, compiler, graphOrgDecl)
+	const items = "a.Name, m.name as boss, upper(a.name), length(m.name) + 1, a.name is null or m.name like 'R%'"
+	p, err := buildGraphPlan(t, compiler, "select * from graph_table(org_graph match (a)-[is reports_to]->(m) columns ("+items+"))")
+	require.NoError(t, err)
+	// An unnamed item is named as in a derived table: a property reference
+	// after its property as written, any other expression after its text.
+	derived, err := buildGraphPlan(t, compiler, "select * from (select "+items+
+		" from pgq_employee a join pgq_employee m on m.id = a.manager_id) d")
+	require.NoError(t, err)
+	require.Equal(t, graphResultNames(derived), graphResultNames(p))
+	require.Equal(t, []string{"Name", "boss", "upper(a.name)", "length(m.name) + 1", "a.name is null or m.name like R%"}, graphResultNames(p))
+}
+
+func TestGraphTableScalarExpressions(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	const query = `select * from graph_table(ownership
+		match (a is party where upper(a.name) like 'A%' and a.name in ('Alice', 'Ann'))
+			-[is owns]->(b is party where b.name between 'A' and 'Z')
+		where length(a.name) + 1 > 2 and cast(b.name as char(4)) is not null and not (a.name <=> b.name)
+		columns (
+			case when a.salary > 10 then 'high' else 'low' end as band,
+			coalesce(a.salary, 0) * 2 as twice,
+			concat(a.name, '->', b.name) as edge))`
+	p, err := buildGraphPlan(t, compiler, query)
+	require.NoError(t, err)
+	cols := GetResultColumnsFromPlan(p)
+	require.Equal(t, []string{"band", "twice", "edge"}, graphResultNames(p))
+	require.Equal(t, int32(types.T_varchar), cols[0].Typ.Id)
+	require.Equal(t, int32(types.T_int64), cols[1].Typ.Id)
+	// Scalar expressions stay inside the branches: no outer aggregation.
+	require.Zero(t, countNodes(p.GetQuery(), plan.Node_AGG))
+	require.Equal(t, 1, countNodes(p.GetQuery(), plan.Node_UNION_ALL))
+}
+
+func TestGraphTableAggregates(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	// Two branches, one aggregate over both of them.
+	p, err := buildGraphPlan(t, compiler, `select * from graph_table(ownership match (a is party)-[is owns]->(b is party)
+		columns (count(*) as n, count(distinct b.name) as targets, max(a.salary) + 1 as top))`)
+	require.NoError(t, err)
+	require.Equal(t, []string{"n", "targets", "top"}, graphResultNames(p))
+	require.Equal(t, 1, countNodes(p.GetQuery(), plan.Node_AGG))
+	require.Equal(t, 1, countNodes(p.GetQuery(), plan.Node_UNION_ALL))
+
+	// count(*) reads no property; the branches still produce one row per match.
+	p, err = buildGraphPlan(t, compiler, "select * from graph_table(ownership match (a is party) columns (count(*) as n))")
+	require.NoError(t, err)
+	require.Equal(t, []string{"n"}, graphResultNames(p))
+
+	// No assignment connects the endpoints: the aggregate sees zero rows.
+	p, err = buildGraphPlan(t, compiler, "select * from graph_table(ownership match (a is party)-[is owns]->(b is human) columns (count(*) as n))")
+	require.NoError(t, err)
+	require.Equal(t, 1, countNodes(p.GetQuery(), plan.Node_AGG))
+}
+
+func TestGraphTableSubqueries(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphPersonDDL)
+	registerGraph(t, compiler, graphOrgDecl)
+	for _, tc := range []struct{ name, query string }{
+		{"uncorrelated in graph predicate", "select * from graph_table(org_graph match (a) where a.name in (select name from pgq_person) columns (a.name))"},
+		{"correlated in element predicate", "select * from graph_table(org_graph match (a where exists (select 1 from pgq_person p where p.name = a.name)) columns (a.name))"},
+		{"scalar subquery in COLUMNS", "select * from graph_table(org_graph match (a) columns (a.name, (select count(*) from pgq_person p where p.name = a.name) as twins))"},
+		// The subquery's own table a hides the graph variable a.
+		{"shadowed variable", "select * from graph_table(org_graph match (a) where exists (select 1 from pgq_person a where a.salary > 0) columns (a.name))"},
+		// A subquery table named like the derived table moves the derived table.
+		{"derived table name taken", "select * from graph_table(org_graph match (a) where exists (select 1 from pgq_person graph_table where graph_table.name = a.name) columns (a.name))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildGraphPlan(t, compiler, tc.query)
+			require.NoError(t, err)
+			require.Equal(t, "name", graphResultNames(p)[0])
+		})
+	}
+}
+
+func TestGraphTableWindowFunctions(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	// Two branches; the window ranks the matches of both.
+	p, err := buildGraphPlan(t, compiler, `select * from graph_table(ownership match (a is party)-[is owns]->(b is party)
+		columns (a.name, rank() over (partition by b.name order by a.salary desc) as r, count(*) over () as n))`)
+	require.NoError(t, err)
+	require.Equal(t, []string{"name", "r", "n"}, graphResultNames(p))
+	require.Equal(t, 1, countNodes(p.GetQuery(), plan.Node_UNION_ALL))
+	require.Equal(t, 2, countNodes(p.GetQuery(), plan.Node_WINDOW))
+
+	// A subquery keeps its own windows, including a WINDOW clause.
+	_, err = buildGraphPlan(t, compiler, `select * from graph_table(ownership match (a is party)
+		where a.name in (select name from (select name, row_number() over w as k from pgq_person window w as (order by salary)) s where k = 1)
+		columns (a.name))`)
+	require.NoError(t, err)
+}
+
+func TestGraphTableTableFunctionsInSubqueries(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	for _, query := range []string{
+		"select * from graph_table(ownership match (a is party) where a.salary in (select result * 100 from generate_series(1, 3) g) columns (a.name))",
+		"select * from graph_table(ownership match (a is party) where exists (select 1 from pgq_person x cross apply generate_series(1, x.salary) g where x.id = 1) columns (a.name))",
+	} {
+		_, err := buildGraphPlan(t, compiler, query)
+		require.NoError(t, err, query)
+	}
+}
+
+func TestGraphTableMatchNumberAndPropertyExists(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	// MATCHNUM numbers the matches in a window between the union and COLUMNS.
+	p, err := buildGraphPlan(t, compiler, "select * from graph_table(ownership match (v is party) columns (matchnum() as m, v.name))")
+	require.NoError(t, err)
+	require.Equal(t, []string{"m", "name"}, graphResultNames(p))
+	require.Equal(t, int32(types.T_uint64), GetResultColumnsFromPlan(p)[0].Typ.Id, "ROW_NUMBER is BIGINT UNSIGNED")
+	require.Equal(t, 1, countNodes(p.GetQuery(), plan.Node_WINDOW))
+
+	// PROPERTY_EXISTS is a constant per branch: no deferral without other reasons.
+	p, err = buildGraphPlan(t, compiler, `select * from graph_table(ownership match (v is party where property_exists(v, salary))
+		columns (v.name, property_exists(v, salary) as paid))`)
+	require.NoError(t, err)
+	require.Equal(t, int32(types.T_bool), GetResultColumnsFromPlan(p)[1].Typ.Id)
+	require.Zero(t, countNodes(p.GetQuery(), plan.Node_WINDOW)+countNodes(p.GetQuery(), plan.Node_AGG))
+
+	// Under aggregation both become slots of the union.
+	p, err = buildGraphPlan(t, compiler, `select * from graph_table(ownership match (v is party)
+		columns (max(matchnum()) as matches, sum(case when property_exists(v, salary) then 1 else 0 end) as paid))`)
+	require.NoError(t, err)
+	require.Equal(t, 1, countNodes(p.GetQuery(), plan.Node_AGG))
+	require.Equal(t, 1, countNodes(p.GetQuery(), plan.Node_WINDOW))
+}
+
+// testGraphValues reads every property of a from the scan a_0.
+type testGraphValues struct{ graphProbeValues }
+
+func (testGraphValues) property(n *tree.UnresolvedName) (tree.Expr, error) {
+	return graphColumn("a_0", n.ColName()), nil
+}
+
+// TestGraphExprRewriterLeavesInputUnchanged guards the copy: every branch
+// rewrites the same syntax tree, so a rewrite must not change it.
+func TestGraphExprRewriterLeavesInputUnchanged(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	stmt := parseGraphStatement(t, compiler, `select * from graph_table(org_graph match (a)
+		where case when a.name like 'A%' then a.id between 1 and 9 else exists (select 1 from t where t.c = a.id) end
+		columns (a.name))`)
+	where := firstGraphTable(t, stmt).Where.Expr
+	before := tree.String(where, 0)
+	r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}}
+	rewritten, err := r.rewriteGraphExpr(where)
+	require.NoError(t, err)
+	require.Equal(t, before, tree.String(where, 0))
+	require.NotContains(t, tree.String(rewritten, 0), " a.")
+	require.Contains(t, tree.String(rewritten, 0), "t.c = a_0.id")
+	require.True(t, r.sawSubquery)
+	require.True(t, r.aliases["t"])
+}

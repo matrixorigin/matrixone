@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -498,19 +499,20 @@ func TestRemapHavingClause(t *testing.T) {
 	b := &QueryBuilder{
 		compCtx: &MockCompilerContext{ctx: context.Background()},
 		nameByColRef: map[[2]int32]string{
-			{1, 0}: "group_key",
+			{1, 1}: "group_key",
 			{2, 2}: "kept_aggregate",
 		},
 	}
 
-	t.Run("remaps compacted aggregate inside list", func(t *testing.T) {
+	t.Run("remaps compacted groups and aggregates inside list", func(t *testing.T) {
 		expr := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
-			GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0),
+			GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 1),
 			GetColExpr(plan.Type{Id: int32(types.T_int64)}, 2, 2),
 		}}}}
 
-		err := b.remapHavingClause(expr, 1, 2, 1, 3, []int32{-1, -1, 0})
+		err := b.remapHavingClause(expr, 1, 2, 1, 3, []int32{-1, 0}, []int32{-1, -1, 0})
 		require.NoError(t, err)
+		require.Equal(t, "group_key", expr.GetList().List[0].GetCol().Name)
 		require.Equal(t, int32(-1), expr.GetList().List[0].GetCol().RelPos)
 		require.Equal(t, int32(0), expr.GetList().List[0].GetCol().ColPos)
 		require.Equal(t, int32(-2), expr.GetList().List[1].GetCol().RelPos)
@@ -539,14 +541,14 @@ func TestRemapHavingClause(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := b.remapHavingClause(tc.expr, 1, 2, 1, 3, []int32{-1, -1, 0})
+			err := b.remapHavingClause(tc.expr, 1, 2, 1, 3, nil, []int32{-1, -1, 0})
 			require.Error(t, err)
 		})
 	}
 
 	t.Run("rejects inconsistent aggregate position map", func(t *testing.T) {
 		expr := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 2, 2)
-		err := b.remapHavingClause(expr, 1, 2, 1, 3, []int32{0})
+		err := b.remapHavingClause(expr, 1, 2, 1, 3, nil, []int32{0})
 		require.Error(t, err)
 	})
 }
@@ -620,16 +622,28 @@ func TestReplaceColumnsForExprTraversesEveryNestedExpressionContainer(t *testing
 }
 
 func TestAggregateDependsOnInputOrder(t *testing.T) {
-	makeAgg := func(name string) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: name}}}}
+	makeAgg := func(name string, id int64) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: name, Obj: id}}}}
 	}
 
-	for _, name := range []string{"group_concat", "json_arrayagg", "json_objectagg"} {
-		t.Run(name, func(t *testing.T) {
-			require.True(t, aggregateDependsOnInputOrder(makeAgg(name)))
-		})
+	for _, id := range []int64{
+		aggexec.AggIdOfGroupConcat, aggexec.AggIdOfJsonArrayAgg, aggexec.AggIdOfJsonObjectAgg,
+	} {
+		require.True(t, aggregateDependsOnInputOrder(makeAgg("", id)), "aggregate %d", id)
+		// The DISTINCT form is the same aggregate.
+		require.True(t, aggregateDependsOnInputOrder(
+			makeAgg("", int64(uint64(id)|function.Distinct))), "aggregate %d", id)
 	}
-	require.False(t, aggregateDependsOnInputOrder(makeAgg("sum")))
+	require.False(t, aggregateDependsOnInputOrder(makeAgg("sum", aggexec.AggIdOfSum)))
+
+	// The id decides, not the name: a function named like an order-sensitive
+	// builtin is not one, and a builtin keeps its traits under any name.
+	require.False(t, aggregateDependsOnInputOrder(makeAgg("group_concat", aggexec.AggIdOfSum)))
+	require.True(t, aggregateDependsOnInputOrder(makeAgg("sum", aggexec.AggIdOfGroupConcat)))
+	// An aggregate without traits, such as a UDA, keeps its input order.
+	require.True(t, aggregateDependsOnInputOrder(makeAgg("my_agg", 9999<<32)))
+
 	require.False(t, aggregateDependsOnInputOrder(GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)))
 	require.False(t, aggregateDependsOnInputOrder(&plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{}}}))
 }

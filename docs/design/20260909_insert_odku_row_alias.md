@@ -1,20 +1,19 @@
 # INSERT ODKU row aliases: design approval
 
-- Status: proposed design revision; implementation approval is blocked until this document is accepted
+- Original design approval: #29202; implementation review covers the compatibility and acceptance updates below
 - Tracking issue: https://github.com/matrixorigin/matrixone/issues/28160
-- Implementation PR: https://github.com/matrixorigin/matrixone/pull/28439
+- Original implementation PR: https://github.com/matrixorigin/matrixone/pull/28439
 - Compatibility baseline: `main@e9bfd9bbdde3b2a66b36fb9f1f39b0d4e31749f5` (2026-09-21)
-- Retained-rejection reference: implementation PR #28439 at
+- Historical eager-evaluation control: implementation PR #28439 at
   `dd2b0b38f056ac56671a5d78c9de33b68b06ef07`
 - Scope: MySQL-compatible `INSERT ... VALUES/SET ... AS row_alias[(column_alias, ...)]`
 - Oracle: MySQL 8.4 grammar and `insert_update.test`
 - Frozen legacy corpus: `legacy-odku-v1` below, pinned to the compatibility baseline and file blobs.
 
-This document is the approval boundary for the row-alias implementation. It
-does not claim that the implementation PR is mergeable, that CI is QA, or that
-issue #28160 is complete. The implementation PR remains Draft until a
-maintainer approves this exact support matrix and the implementation proves the
-runtime gates below.
+The implementation must satisfy the parser, planner, integration, and BVT
+gates below before becoming Ready. Exact-head CI and maintainer review of
+this design revision gate merge. Deployment rehearsal and compatibility QA
+follow the merge as part of the QA handoff for #28160.
 
 ## Decision requested
 
@@ -23,8 +22,8 @@ Approve the following restricted contract for the first implementation:
 1. Keep the row alias in the INSERT AST and create a statement-local mapping
    only after the target table and effective INSERT columns are known.
 2. Bind `row_alias.column` to the immutable incoming-row identity and
-   `target.column` to the target-row identity. Resolve inner `FROM` names
-   before considering an outer alias; a local name may shadow the row alias.
+   `target.column` to the target-row identity. Apply the subquery gate in
+   decision 5 before binding any nested scope in a row-alias RHS.
 3. Remap by target-column identity after generated/default projection is built.
    A generated column may occupy an incoming alias-mapping slot and its
    materialized generated value may be read through the row alias. The source
@@ -41,13 +40,13 @@ Approve the following restricted contract for the first implementation:
    expression tree contains no subquery. A row-alias RHS containing any
    scalar, `EXISTS`, `IN`, nested, or other subquery is rejected before key
    lookup, flattening, or build-side execution. This applies to both keyed and
-   no-key targets.
-6. Preserve the main compatibility baseline for legacy direct expressions,
-   `VALUES(column)`, and uncorrelated subqueries. The fail-closed rejection of
-   legacy target- or candidate-correlated subqueries is a deliberate contract
-   introduced by this revision, retained from the implementation reference
-   above; it is not claimed to be an existing behavior of `main`. This revision
-   admits no new legacy shape.
+   no-key targets. `OndupUpdateBinder.BindSubquery` also rejects subqueries
+   introduced during SQL UDF expansion before they can be lowered or executed.
+6. Preserve `main` behavior for legacy ODKU without a row alias, including
+   direct expressions, `VALUES(column)`, uncorrelated subqueries, and the
+   target-correlated forms supported by dependent execution since #30116.
+   Legacy name resolution, result/error behavior, and no-key fallback follow
+   `main` for every legacy shape.
 
 The first implementation therefore chooses a conservative reject path. A
 future lazy execution path may expand the row-alias subquery matrix only in a
@@ -68,13 +67,12 @@ direct expressions when they contain no subquery.
 | `AS new(c1, c2, ...)` with a one-to-one visible target mapping | Supported | Invalid, duplicate, hidden, or count-mismatched names fail before execution; a generated target name is legal when its source slot is `DEFAULT` |
 | An unqualified incoming alias column after `AS new(c1, ...)` | Supported when unique | It binds to the incoming identity; unknown or ambiguous names fail before execution |
 | Qualified `target.column` in a direct RHS | Supported | It binds to the target identity; value visibility keeps the existing left-to-right ODKU assignment contract |
-| An inner `FROM` name shadows an outer row alias | Binding invariant | The local binding wins during validation; if the containing row-alias RHS has a subquery, the whole statement is rejected by the gate below |
 | `VALUES(column)` in legacy syntax | Supported unchanged | Existing result, error, and diagnostic semantics remain unchanged |
 | Any subquery in a new row-alias ODKU RHS, including uncorrelated scalar/`EXISTS`/`IN`, correlated, nested, and multi-row forms | Rejected in this revision | `ErrUnsupportedDML` before key lookup/flatten/build; exact wire error is specified below; no target mutation and the connection remains usable |
-| Target- or candidate-correlated ODKU subquery in legacy syntax | Rejected fail-closed by this revision | Use the retained-rejection `ErrUnsupportedDML` contract below; no target mutation and the connection remains usable. This is a deliberate compatibility change from the `main` baseline |
-| Legacy uncorrelated ODKU subquery with no row alias | Compatibility-preserved only | The free-variable set excludes target and incoming-row bindings; result, error code/text, and state must match the `main` baseline. This is not new admission or evidence that row-alias subqueries are safe |
-| No-key fallback with a direct row-alias RHS and generated-column `DEFAULT` | Supported boundary | Preserve generated slots while validating the alias mapping, accept `DEFAULT`, materialize the generated value, remap by target identity, discard the unreachable UPDATE arm, and perform the ordinary insert |
-| No-key fallback with a row-alias RHS containing a subquery | Rejected by the same pre-fallback gate | Return the row-alias subquery error without evaluating the unreachable subquery or partially inserting |
+| Legacy target-correlated ODKU subquery without a row alias | Supported where `main` supports it | Keep #30116 dependent execution, local name resolution, and the existing no-key behavior |
+| Legacy uncorrelated ODKU subquery and other legacy forms without a row alias | Compatibility preserved | Result, error code/text, diagnostics, and state match the target `main` revision |
+| No-key target with a direct row-alias RHS and generated-column `DEFAULT` | Supported boundary | Preserve generated slots while validating the alias mapping, accept `DEFAULT`, materialize the generated value, remap by target identity, discard the unreachable UPDATE arm, and perform the ordinary insert |
+| No-key target with a row-alias RHS containing a subquery | Rejected by the same pre-binding gate | Return the row-alias subquery error without evaluating the unreachable subquery or partially inserting |
 | `INSERT ... SELECT`, `VALUES ROW(...)`, `REPLACE`, `INSERT OVERWRITE` row-alias forms | Rejected | Parser/planner error with no partial target mutation |
 
 The mapping-count rule is fixed before generated/default rewriting:
@@ -99,7 +97,7 @@ The mapping-count rule is fixed before generated/default rewriting:
   fails before any row is changed.
 
 For example, this explicit generated-column slot is supported on the no-key
-fallback path and produces `(a, g) = (1, 2)`:
+INSERT path and produces `(a, g) = (1, 2)`:
 
 ```sql
 CREATE TABLE t(a INT, g INT GENERATED ALWAYS AS (a + 1) STORED);
@@ -151,38 +149,29 @@ are reported first, except that `VALUES()` is allowed to have input width zero
 when its optional alias list has the full effective mapping width. Generated-
 column legality is then checked against the source/assignment expression:
 `DEFAULT` is accepted, while a non-`DEFAULT` write is rejected before
-execution. Next, an AST-only walk records subquery
-nodes, scope-local names, and prepared-marker offsets without catalog lookup,
-type lowering, flattening, or evaluation. For a new row-alias RHS, finding any
-subquery returns the row-alias rejection before recursive binding and before
-deciding whether the target has a duplicate key; invalid names or types inside
-that rejected subquery do not replace the deterministic rejection. Only a
-subquery-free direct RHS enters ordinary name/type/parameter binding and may
-reach the no-key fallback, where the unreachable update arm is discarded after
-validation. Legacy statements retain the `main` fallback behavior for the
-baseline-compatible set; the deliberate legacy correlated rejection is checked
-by its retained-rejection contract before lowering.
+execution. An AST-only walk rejects any RHS subquery before recursive
+binding or the keyed/no-key decision. The binder applies the same rejection
+if SQL UDF expansion introduces a subquery. A direct RHS enters ordinary
+name and type binding. A row-alias INSERT on a no-key table validates the
+UPDATE arm through the common binder and discards the unreachable action.
+Prepare retains parameter ordinals from the original SQL AST.
+Legacy statements use the existing `main` binding and fallback paths.
 
 ## Error contract
 
-For a subquery in a new row-alias UPDATE RHS, the implementation must use
-`moerr.ErrUnsupportedDML` (internal code `20313`, MySQL code `ER_UNKNOWN_ERROR`,
-SQLSTATE `HY000`) with this exact full text:
+For a subquery in a new row-alias UPDATE RHS, the MySQL client receives
+error number `20313` and SQLSTATE `HY000`. The server raises
+`moerr.ErrUnsupportedDML` (internal code `20313`). Its `MySQLCode()` returns
+`ER_UNKNOWN_ERROR` (`1105`), which tells the frontend to send the internal
+code in the error packet. The client receives this exact message:
 
 ```text
 unsupported DML: row-alias subqueries in on duplicate key update cannot be evaluated before duplicate-key action
 ```
 
-Legacy target- or candidate-correlated ODKU subqueries use the retained
-implementation contract (this is not present on the `main` compatibility
-baseline) with `ErrUnsupportedDML` and this exact full text:
-
-```text
-unsupported DML: target-correlated subqueries in on duplicate key update cannot be evaluated before duplicate-key action
-```
-
-Legacy uncorrelated subqueries are compared against the frozen baseline and
-must not be normalized to either new message by this revision.
+The row-alias error also applies to subqueries introduced by SQL UDF
+expansion. Legacy ODKU without an alias keeps `main`'s existing result and
+error contract, including errors from dependent execution.
 
 ## Frozen baseline corpus and stateful acceptance oracle
 
@@ -316,41 +305,23 @@ match it at the implementation head. A result-set protocol that uses EOF must
 inspect its status-bearing EOF packet; with deprecate-EOF it must inspect the
 status-bearing OK packet. A second connection must observe the unchanged
 committed state. If either server rejects `STRICT_TRANS_TABLES`, the
-corresponding control is `NOT_RUN` rather than silently inheriting a default
-mode. At the implementation head named by this design, the source error contract is
-`moerr.ErrConstraintViolation` (internal code `20304`), MySQL errno `3819`
-(`ER_CHECK_CONSTRAINT_VIOLATED`), SQLSTATE `HY000`, and
-`constraint violation: Column 'v' cannot be null`. Each exact-head run must
-assert that packet; another mapped error or message is a contract mismatch,
-not permission to widen the oracle.
+corresponding control is `NOT_RUN`. The frozen September baseline used
+`3819/HY000` with `constraint violation: Column 'v' cannot be null`. After
+#33687, both forms reject an invalid offered row before arbitration with
+`moerr.ErrBadNullError` (internal code `20353`), MySQL errno `1048`,
+SQLSTATE `23000`, and `Column 'v' cannot be null`. Assert the packet for the
+tested revision alongside the transaction state.
 
-The prior-action/rollback property is a separate implementation-head test-only
-control. It must build the row-alias plan for the same table and feed the
-executor's action stream in two controlled batches: batch 1 contains only
-`(id=2, v=20)`, and batch 2 contains only `(id=1, v=NULL)`. An action observer
-or equivalent barrier must record `id=2` action completion before the harness
-releases batch 2. The error must then be raised by the real `NOT NULL` action
-check for batch 2. This is the evidence that an earlier candidate reached the
-action path; it must not be inferred from the textual order of a multi-row
-`VALUES` list. Before feeding batch 1, the harness starts an explicit
-transaction and writes marker `(id=9, v=90)` in the same table. Immediately
-after the batch-2 error and
-before any explicit `ROLLBACK`, the same connection must assert that `id=2` is
-not visible, that no commit occurred, and that the marker plus
-`SERVER_STATUS_IN_TRANS`/`SERVER_STATUS_AUTOCOMMIT` bits from a subsequent
-no-side-effect `SELECT 1` status-bearing OK/EOF packet match the frozen
-transaction-failure contract. The ERR packet itself is not used for this
-status assertion. The expected statement-rollback contract is marker still
-visible, `SERVER_STATUS_IN_TRANS` still set, and the autocommit bit unchanged;
-if an exact baseline control instead proves whole-transaction abort, the
-marker-absent/cleared-in-transaction result must be frozen and matched at the
-implementation head. Either outcome must be decided before rollback, never
-hidden by it. A second connection must not see `id=2` or the marker before or
-after rollback. The harness then performs `ROLLBACK`, checks the post-rollback
-status bits with another `SELECT 1`, and checks the committed table again. This
-observer control must not be presented as the baseline SQL parity run or as
-proof that a normal BVT multi-row statement has a particular natural execution
-order.
+The implementation's two-batch SQL integration test exercises statement
+rollback after real writes. Its embedded test CN observes successful workspace
+writes for the target transaction and table only. First, submit an invalid
+offered row and assert zero observed writes. Then execute one prepared
+row-alias statement with 8193 valid rows. The observer returns an error after
+its second write. Assert both writes, the exact retained seed and transaction
+marker, and the unchanged committed view from a second connection. After
+explicit ROLLBACK, execute the same prepared statement in a fresh transaction,
+observe both writes, and verify the committed rows. The test also asserts that
+a separate transaction's write to the same table never enters the observer.
 
 Prepared reuse is a separate implementation-head binary-protocol control. One
 `COM_STMT_PREPARE` creates this statement and is retained for all three
@@ -389,59 +360,29 @@ binary statement-ID reuse or absence of an implicit reprepare.
 
 ## Rollout, mixed-version, rollback, and diagnosis
 
-This revision deliberately changes acceptance of legacy target- or
-candidate-correlated ODKU subqueries while adding row-alias syntax. It adds no
-catalog field, persisted state, wire field, capability bit, or feature flag,
-so the server cannot negotiate these SQL semantics with an older SQL-facing
-planner. “No protocol change” therefore does not mean that a mixed-version SQL
-route is behaviorally compatible.
+Row aliases add SQL syntax without adding catalog state, wire fields, or a
+capability bit. Complete the following checks during the post-merge QA
+handoff before enabling clients to send row-alias syntax:
 
-The rollout contract is:
+1. Record the exact server build, SQL mode, route, parameter/protocol oracle,
+   and table/transaction digests for the legacy corpus, transaction envelope,
+   and prepared success → failure → success controls.
+2. Keep clients on their existing legacy SQL until every SQL-facing route that
+   can receive row-alias statements runs the approved implementation and
+   passes the same probes. Check legacy target-correlated forms against the
+   #30116 support already present on each route.
+3. Rehearse route admission and client migration during mixed-version
+   deployment. Enable row-alias syntax only after homogeneous admission.
+4. For rollback, stop clients from sending row-alias statements and drain
+   those requests before downgrading SQL-facing routes. Rerun the legacy
+   corpus and the correlated controls on routes that support #30116.
 
-1. Freeze `legacy-odku-v1`, the SQL transaction/error envelope, the
-   implementation-head action-observer control, and the prepared success →
-   failure → success control before rollout. Capture the exact server build,
-   SQL mode, route, parameter/protocol oracle, and table/transaction digests.
-2. Before upgrading the first SQL-facing route, inventory clients that emit
-   legacy target/candidate-correlated ODKU. Migrate them to a supported
-   direct/`VALUES()` form, or explicitly isolate/pin them to an old route until
-   migration is complete. They must not be sent to a new route and discover
-   the deliberate rejection during the rolling window; blind retries are not
-   an isolation strategy. This client gate and route pinning are deployment
-   work outside this documentation PR.
-3. Upgrade every SQL-facing parser/planner route that may receive this SQL
-   class to the approved implementation head before any client sends row-alias
-   syntax. A route that still runs the baseline parser is not admitted for the
-   new syntax; a route that still runs baseline ODKU binding is not admitted
-   for the changed legacy-correlated rejection.
-4. During the rolling deployment, keep admitted clients on the frozen legacy
-   corpus and direct-expression/`VALUES()` forms until all SQL-facing routes
-   pass the same exact-head probes. Do not claim mixed-version acceptance
-   merely because existing plan transport has no new field.
-5. Migrate clients to row-alias syntax only after homogeneous SQL-facing
-   admission is established. Clients that cannot migrate their legacy
-   correlated form must remain isolated or handle the deterministic rejection
-   on an explicitly compatible route.
-6. To roll back, first stop clients from emitting row-alias syntax and drain
-   those requests, then downgrade all SQL-facing planner routes as one
-   compatibility unit and rerun `legacy-odku-v1`. An old route cannot accept
-   the new syntax, and a mixed rollback cannot preserve the deliberate legacy
-   rejection boundary. No catalog or wire rollback step is needed because this
-   design adds no such state.
-
-For diagnosis, the runner or production incident record must retain a
-redacted/normalized statement shape, server build and SQL-facing route,
-`sql_mode`, whether the statement used a row alias or a legacy correlated
-reference, the exact error code/SQLSTATE/full text, the affected-row/OK or ERR
-packet, and before/after table and transaction digests. A parser error for row
-aliases identifies a baseline route. `ErrUnsupportedDML` code `20313`,
-SQLSTATE `HY000`, with the exact retained-rejection text identifies the
-intentional legacy boundary. A failure of a direct expression, `VALUES()`
-case, or legacy uncorrelated case in `legacy-odku-v1` is a regression; a
-failure that follows only one route is a mixed-version admission problem. The
-same-connection follow-up and the stateful control above must distinguish a
-statement rejection from partial mutation before any client retry or rollback
-decision.
+For diagnosis, record the normalized statement shape, server build, SQL-facing
+route, `sql_mode`, row-alias or legacy-correlated usage, error code/SQLSTATE/text,
+affected-row or ERR packet, and before/after table and transaction digests.
+Compare parsing to the route's build and use the row-alias error contract above
+to distinguish intended rejection from a regression. Verify the same-connection
+follow-up and transaction state before retry or rollback.
 
 ## Scope, ownership, and invariants
 
@@ -460,8 +401,8 @@ For every candidate row:
   materialized value; only `DEFAULT` may write the generated target slot;
 - each qualified target reference resolves to the target-column identity, and
   its value visibility follows the existing left-to-right assignment rules;
-- nested scopes preserve local shadowing and do not leak statement-local alias
-  state;
+- legacy nested scopes preserve local shadowing, and row aliases stay local to
+  the statement;
 - prepared parameter offsets survive parsing, binding, fallback, and repeated
   execution, including rejected statements;
 - no row-alias UPDATE-only subquery is evaluated before the rejection gate;
@@ -484,14 +425,13 @@ validation; it must not be used to justify evaluating a row-alias subquery.
   value to the wrong target identity or expose hidden columns.
 - Allowing eager subquery build and relying on an `ON` predicate is unsound:
   the build side can fail before the predicate or duplicate decision runs.
-- Treating no-key fallback as a subquery exemption is unsound because the
-  decision to take that fallback is made after the unsafe expression could be
-  built.
+- Exempting no-key targets from the subquery gate would allow an UPDATE
+  expression to be built before conflict arbitration.
 
 ## Acceptance evidence required from the implementation PR
 
-The design PR itself is documentation-only. Before the implementation PR can
-leave Draft, it must provide:
+Items 1–5 cover implementation validation before Ready and exact-head CI
+before merge. Items 6–7 cover the post-merge QA handoff.
 
 1. Parser and formatter tests for `VALUES`/`SET`, optional column aliases,
    prepared parsing, unsupported grammar forms, and connection reuse after
@@ -499,65 +439,58 @@ leave Draft, it must provide:
 2. Planner tests for identity remapping, explicit and implicit column-list
    widths, generated-column `DEFAULT` slots, reading a materialized generated
    value through the row alias, rejection of non-`DEFAULT` generated writes,
-   hidden columns, local shadowing, ambiguous names, direct no-key fallback,
-   the pre-fallback subquery gate, and complete parameter traversal.
+   hidden columns, legacy local shadowing, ambiguous names, direct no-key
+   INSERT, the AST and UDF-expansion subquery gates, and complete parameter
+   traversal. Run the SQL integration tests for binding and execution
+   through the public SQL entry point.
 3. BVT controls for an empty keyed target, a duplicate keyed target, a no-key
-   direct fallback, a no-key row-alias subquery rejection, direct aliases,
+   direct INSERT, a no-key row-alias subquery rejection, direct aliases,
    explicit and implicit generated-column slots, `VALUES()` all-default input
    with an ordinary default column and with a generated column, reading the
    materialized generated value, `generated_col = DEFAULT`, rejection of
    non-`DEFAULT` generated writes, invalid casts, multi-row and nested
-   subqueries, prepared repeated execution of the empty-tuple form, legacy
-   correlated rejection, legacy uncorrelated baseline parity, and every
-   rejected grammar shape. The exact frozen `legacy-odku-v1` corpus must run at
-   both exact baseline and exact implementation head. The SQL stateful
-   transaction/error envelope must run against fresh seeds at both heads, using
-   old `VALUES(v)` syntax for the baseline and row-alias syntax only at the
-   implementation head; it is a corresponding state/error oracle, not a claim
-   that baseline parses the new SQL. The implementation must additionally
-   provide the two-batch action observer/barrier control above to prove a prior
-   candidate reached the action path, without inferring order from a `VALUES`
-   list. Assert the pinned code, SQLSTATE, exact text, transaction/table state,
-   rollback, and follow-up results for the SQL control, and the pre-rollback
-   observer event plus post-rollback state for the test-only control.
+   subqueries, prepared repeated execution of the empty-tuple form, preserved
+   legacy correlated and uncorrelated behavior, and every
+   rejected grammar shape. The transaction/error envelope compares fresh
+   seeds with legacy `VALUES(v)` on the target `main` revision and row-alias
+   syntax on the implementation head. Assert errno, SQLSTATE, exact text,
+   transaction-visible rows, rollback, and follow-up results. The two-batch SQL integration
+   fixture checks for completed writes and statement rollback on the
+   implementation head.
 4. A defect-control run at the exact implementation head
    `dd2b0b38f056ac56671a5d78c9de33b68b06ef07` showing the eager-build failure
    or premature subquery evaluation for the counterexample above. The current
    `main` baseline cannot parse row-alias syntax, so it must not be reported as
    an executable control for that query. The corrected exact head must show the
    new deterministic rejection and no mutation.
-5. A legacy compatibility run that compares the pinned `legacy-odku-v1`
-   corpus (direct expressions, `VALUES(column)`, uncorrelated scalar/`EXISTS`,
-   no-key direct fallback, and the named legacy prepared cases) between the
-   `main` compatibility baseline and the implementation head, including
-   result/error/state, affected-row/OK or ERR packet, and the fixed SQL mode,
-   not only a plan shape. Correlated cases are tested separately against the
-   retained-rejection contract above, including keyed and no-key targets; they
-   are not claimed as `main` parity. The SQL stateful envelope is compared as
-   old `VALUES(v)` on baseline versus row-alias syntax on the implementation
-   head, with the syntax difference recorded explicitly. The two-batch action
-   observer is implementation-head-only. The prepared stateful control must
-   use one binary `COM_STMT_PREPARE` and prove success → failure → success with
-   changed parameters and explicit parameter/protocol oracles; SQL
-   `PREPARE`/`EXECUTE` is supplemental only.
-6. A rollout artifact that records homogeneous SQL-facing admission, the
-   mixed-version route decision, client migration/rollback order, and the
-   diagnosis fields above. It must identify unsupported/NOT_RUN gates instead
-   of treating parser compatibility or absence of a wire change as proof of
-   mixed-version acceptance.
-7. Maintainer approval of this exact matrix and QA validation of the
-   user-visible SQL compatibility boundary. CI success alone is not design
-   approval.
+5. Legacy compatibility evidence for direct expressions, `VALUES(column)`,
+   scalar/`EXISTS`, target-correlated #30116 forms, no-key fallback, and
+   prepared execution. Keep the [frozen corpus and historical defect
+   receipts](https://github.com/matrixorigin/matrixone/pull/28439#issuecomment-6127056796)
+   tied to their recorded revisions. Validate legacy ODKU on the rebased head
+   against the current target `main`, using the result/error/state and
+   affected-row or ERR packet with a fixed SQL mode. A prepared control uses
+   one binary `COM_STMT_PREPARE` for success → failure → success, with
+   terminal state and packet assertions. Record the scope of any fresh
+   protocol captures separately from the historical packet-level evidence.
+6. During the post-merge QA handoff, record homogeneous SQL-facing admission,
+   the mixed-version route rehearsal, client migration and rollback order, and
+   any unsupported or unexecuted deployment gate.
+7. During the post-merge QA handoff, validate the user-visible SQL
+   compatibility boundary on the deployed routes. Maintainer review of this
+   revision and exact-head CI gate the implementation merge.
 
 ## Approval checklist
 
 - [ ] The maintainer accepts the supported/rejected matrix above, including
-      the same pre-fallback rejection for keyed and no-key row-alias subqueries.
+      the same pre-binding rejection for keyed and no-key row-alias subqueries.
 - [ ] The maintainer accepts the legacy ODKU compatibility rule and fixed
       baseline corpus.
 - [ ] The `ErrUnsupportedDML` code, SQLSTATE, exact text, and no-partial-
       mutation terminal are specified.
-- [ ] The implementation PR links this design revision and remains Draft until
-      the evidence above is complete.
+- [ ] The implementation PR links this revision and records parser, planner,
+      integration, and BVT evidence before Ready, plus exact-head CI before merge.
+- [ ] The post-merge QA handoff tracks deployment rehearsal and user-visible SQL
+      compatibility before enabling row-alias clients.
 - [ ] A future lazy UPDATE-only subtree, if desired, will use a new design
       revision rather than silently widening this contract.

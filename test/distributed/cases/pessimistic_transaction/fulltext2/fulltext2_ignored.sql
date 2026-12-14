@@ -66,4 +66,48 @@ create fulltext2 index fp on p(body);
 show index ignored from p;
 select id from p where match(body) against('plain');
 
+-- ---------------- #32856: MERGE enforces the bound on existing ignored rows -----
+create table t(id bigint primary key, v text);
+insert into t values (1,'{"a":"controlword"}'),(2,'{bad');
+create fulltext2 index ix on t(v) with parser json_value max_bad_records 1 comment 'JSON value index';
+alter table t alter reindex ix fulltext2 max_bad_records=0;
+show create table t;
+alter table t alter reindex ix fulltext2 merge max_bad_records=0;
+show create table t;
+-- @ignore:4
+show index ignored from t;
+-- @ignore:6
+show index status from t;
+
+alter table t alter reindex ix fulltext2 merge max_bad_records=2;
+show create table t;
+-- @ignore:6
+show index status from t;
+alter table t alter reindex ix fulltext2 merge max_bad_records=1;
+show create table t;
+-- @ignore:6
+show index status from t;
+set @t_ft2_storage = (select index_table_name from mo_catalog.mo_indexes where name = 'ix' and algo = 'fulltext2' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 't') limit 1);
+insert into t values (3,'{"a":"laterword"}');
+set @t_tail_sql = concat('select count(*) > 0 as tail_ready from `', database(), '`.`', @t_ft2_storage, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare t_tail from @t_tail_sql;
+-- @wait_expect(1, 60)
+execute t_tail;
+deallocate prepare t_tail;
+select id from t where match(v) against('laterword');
+-- @ignore:6
+show index status from t;
+
+-- composite primary key MERGE rejection formats the key as X'...' matching SHOW INDEX IGNORED
+create table tc(a int, b varchar(10), v text, primary key(a, b));
+insert into tc values (1,'ok','{"a":"alpha"}'),(2,'bad','{bad');
+create fulltext2 index ixc on tc(v) with parser json_value max_bad_records 1 comment 'composite key index';
+-- @ignore:4
+show index ignored from tc;
+alter table tc alter reindex ixc fulltext2 merge max_bad_records=0;
+select a, b from tc where serial(a, b) = X'3A1502460162616400';
+show create table tc;
+-- @ignore:6
+show index status from tc;
+
 drop database ft2_ignored;

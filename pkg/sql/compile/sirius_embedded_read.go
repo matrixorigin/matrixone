@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
@@ -85,6 +86,7 @@ func (c *Compile) compileEmbeddedSiriusRead(ctx context.Context, queryPlan *plan
 			tenant: c.tenant, uid: c.uid, txnOffset: c.TxnOffset,
 			ncpu: max(1, c.ncpu), node: plan2.DeepCopyNode(query.Nodes[read.NodeID]),
 			columns: columns, stringOffsets: capabilities&siriusStringOffsetsCapability != 0,
+			dict: capabilities&siriusStringOffsetsCapability != 0 && capabilities&siriusDictCapability != 0,
 		}
 		descriptors[i] = SiriusReadDescriptor{BindingID: binding, Database: read.Database, Table: read.Table, Schema: read.Schema, Columns: columns, Producer: spec.run}
 	}
@@ -133,11 +135,19 @@ type siriusReaderSpec struct {
 	node                       *planpb.Node
 	columns                    []SiriusReadColumn
 	stringOffsets              bool
+	// dict: the engine takes DICT columns, so the scan keeps them coded.
+	dict bool
 }
 
 func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error) {
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
+	}
+	if s.dict && len(s.node.FilterList) == 0 {
+		// Whole-block reads keep DICT columns coded for the coalescer. A
+		// filtered scan reads flat: its filter would read the dictionary row
+		// by row and its selection would flatten the vector again.
+		ctx = ioutil.WithDictOutput(ctx)
 	}
 	proc := s.parent.NewViewBindingProcess(ctx)
 	// The reader is part of the parent statement: charge the parent's budget
@@ -215,11 +225,18 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 	}
 	var coalescer *siriusCoalescer
 	if s.stringOffsets {
-		coalescer = newSiriusCoalescer(proc.Mp(), dop, s.columns)
+		coalescer = newSiriusCoalescer(proc.Mp(), dop, s.columns, s.dict)
 		publish = func(bat *batch.Batch) error { return coalescer.add(pipelineCtx, input, bat) }
 	}
 	root.setRootOperator(output.NewArgument().WithBlock(false).WithFunc(func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-		return publish(bat)
+		// Both publishers copy the batch, so its RuneX text is freed on return.
+		// The coalescer converts a DICT RuneX vector's dictionary itself.
+		text, free, err := siriusRuneText(bat, proc.Mp(), coalescer != nil && s.dict)
+		if err != nil {
+			return err
+		}
+		defer free()
+		return publish(text)
 	}))
 	c.scopes = []*Scope{root}
 	setContextForParallelScope(root, proc.Ctx, proc.Cancel)

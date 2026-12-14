@@ -198,14 +198,15 @@ func TestSumAvgScalarFillBoundaries(t *testing.T) {
 				require.NoError(t, batch.GroupGrow(group+1))
 				// Reach native accumulator overflow without billions of input rows.
 				for _, exec := range []AggFuncExec{scalar, batch} {
-					switch typed := exec.(type) {
-					case *sumAvgExec[int64, int32]:
+					typed := exec.(*groupAggExec)
+					switch typed.argTypes[0].Oid {
+					case types.T_int32:
 						vector.MustFixedColNoTypeCheck[int64](typed.state[1].vecs[0])[0] = math.MaxInt64
 						typed.state[1].vecs[0].UnsetNull(0)
 						if !isSum {
 							vector.MustFixedColNoTypeCheck[int64](typed.state[1].vecs[1])[0] = math.MaxInt64/math.MaxInt32 + 1
 						}
-					case *sumAvgExec[uint64, uint32]:
+					case types.T_uint32:
 						vector.MustFixedColNoTypeCheck[uint64](typed.state[1].vecs[0])[0] = math.MaxUint64
 						typed.state[1].vecs[0].UnsetNull(0)
 						if !isSum {
@@ -310,7 +311,7 @@ func TestSumDecimal128UsesDecimal256Accumulator(t *testing.T) {
 
 			exec := makeSumAvgExec(mp, true, AggIdOfSum, false, typ)
 			defer exec.Free()
-			require.IsType(t, &sumAvgDecExec[types.Decimal128, types.Decimal256]{}, exec)
+			requireKernel(t, exec, "sum_avg_decimal", types.T_decimal256)
 			require.NoError(t, exec.GroupGrow(1))
 			require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
 
@@ -321,174 +322,6 @@ func TestSumDecimal128UsesDecimal256Accumulator(t *testing.T) {
 			require.Equal(t, types.New(types.T_decimal256, 60, 0), *results[0].GetType())
 			got := vector.GetFixedAtNoTypeCheck[types.Decimal256](results[0], 0)
 			require.Equal(t, test.want, got.Format(0))
-		})
-	}
-}
-
-func TestDecimalSumLegacyStateWireCompatibility(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-
-	assertLegacyLayout := func(t *testing.T, exec AggFuncExec) {
-		t.Helper()
-		var stateTypes []types.Type
-		switch typed := exec.(type) {
-		case *sumDecimal64FastExec:
-			stateTypes = typed.aggInfo.stateTypes
-		case *sumDecimal128FastExec:
-			stateTypes = typed.aggInfo.stateTypes
-		default:
-			require.FailNow(t, "unexpected legacy SUM executor", "%T", exec)
-		}
-		require.Len(t, stateTypes, 2)
-		require.Equal(t, types.T_decimal128, stateTypes[0].Oid)
-		require.Equal(t, types.T_int64, stateTypes[1].Oid)
-	}
-
-	tests := []struct {
-		name       string
-		param      types.Type
-		appendOne  func(*vector.Vector) error
-		makeLegacy func() AggFuncExec
-		makeBase   func() AggFuncExec
-	}{
-		{
-			name:  "wide decimal64",
-			param: types.New(types.T_decimal64, 18, 0),
-			appendOne: func(vec *vector.Vector) error {
-				return vector.AppendFixed(vec, types.Decimal64(1), false, mp)
-			},
-			makeLegacy: func() AggFuncExec {
-				return makeSumAvgExecWithLegacyDecimalSumState(
-					mp, true, AggIdOfSum, false, types.New(types.T_decimal64, 18, 0), true, false)
-			},
-			makeBase: func() AggFuncExec {
-				return newSumDecimal64FastExec(
-					mp, true, AggIdOfSum, false, types.New(types.T_decimal64, 18, 0))
-			},
-		},
-		{
-			name:  "decimal128",
-			param: types.New(types.T_decimal128, 38, 0),
-			appendOne: func(vec *vector.Vector) error {
-				return vector.AppendFixed(vec, types.Decimal128FromInt64(1), false, mp)
-			},
-			makeLegacy: func() AggFuncExec {
-				return makeSumAvgExecWithLegacyDecimalSumState(
-					mp, true, AggIdOfSum, false, types.New(types.T_decimal128, 38, 0), true, false)
-			},
-			makeBase: func() AggFuncExec {
-				return newSumDecimal128FastExec(
-					mp, true, AggIdOfSum, false, types.New(types.T_decimal128, 38, 0))
-			},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			input := vector.NewVec(test.param, mp)
-			defer input.Free(mp)
-			require.NoError(t, test.appendOne(input))
-
-			modern := makeSumAvgExec(mp, true, AggIdOfSum, false, test.param)
-			defer modern.Free()
-			switch test.param.Oid {
-			case types.T_decimal64:
-				require.IsType(t, &sumAvgDecExec[types.Decimal64, types.Decimal256]{}, modern)
-			case types.T_decimal128:
-				require.IsType(t, &sumAvgDecExec[types.Decimal128, types.Decimal256]{}, modern)
-			}
-
-			directions := []struct {
-				name         string
-				makeSource   func() AggFuncExec
-				makeTarget   func() AggFuncExec
-				wantResultID types.T
-			}{
-				{name: "base partial to new merge", makeSource: test.makeBase, makeTarget: test.makeLegacy, wantResultID: types.T_decimal256},
-				{name: "new partial to base merge", makeSource: test.makeLegacy, makeTarget: test.makeBase, wantResultID: types.T_decimal128},
-			}
-			for _, direction := range directions {
-				t.Run(direction.name, func(t *testing.T) {
-					source := direction.makeSource()
-					defer source.Free()
-					target := direction.makeTarget()
-					defer target.Free()
-					assertLegacyLayout(t, source)
-					assertLegacyLayout(t, target)
-
-					require.NoError(t, source.GroupGrow(1))
-					require.NoError(t, source.BulkFill(0, []*vector.Vector{input}))
-					var wire bytes.Buffer
-					require.NoError(t, source.SaveIntermediateResult(1, [][]uint8{{1}}, &wire))
-					require.NoError(t, target.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
-
-					results, err := target.Flush()
-					require.NoError(t, err)
-					require.Len(t, results, 1)
-					defer results[0].Free(results[0].MPool())
-					require.Equal(t, direction.wantResultID, results[0].GetType().Oid)
-					switch direction.wantResultID {
-					case types.T_decimal128:
-						require.Equal(t, "1", vector.GetFixedAtNoTypeCheck[types.Decimal128](results[0], 0).Format(0))
-					case types.T_decimal256:
-						require.Equal(t, "1", vector.GetFixedAtNoTypeCheck[types.Decimal256](results[0], 0).Format(0))
-					}
-				})
-			}
-		})
-	}
-}
-
-func TestDecimalSumLegacyDistinctFlushWidenedResult(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-
-	tests := []struct {
-		name      string
-		param     types.Type
-		makeInput func() *vector.Vector
-	}{
-		{
-			name:  "wide decimal64",
-			param: types.New(types.T_decimal64, 18, 0),
-			makeInput: func() *vector.Vector {
-				return buildAvgFixedVector(t, mp, types.New(types.T_decimal64, 18, 0),
-					[]types.Decimal64{1, 2, 2})
-			},
-		},
-		{
-			name:  "decimal128",
-			param: types.New(types.T_decimal128, 38, 0),
-			makeInput: func() *vector.Vector {
-				return buildAvgFixedVector(t, mp, types.New(types.T_decimal128, 38, 0),
-					[]types.Decimal128{
-						types.Decimal128FromInt64(1),
-						types.Decimal128FromInt64(2),
-						types.Decimal128FromInt64(2),
-					})
-			},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			input := test.makeInput()
-			defer input.Free(mp)
-
-			exec := makeSumAvgExecWithLegacyDecimalSumState(
-				mp, true, AggIdOfSum, true, test.param, true, false)
-			defer exec.Free()
-			require.NoError(t, exec.GroupGrow(2))
-			require.NoError(t, exec.BulkFill(0, []*vector.Vector{input}))
-
-			results, err := exec.Flush()
-			require.NoError(t, err)
-			require.Len(t, results, 1)
-			defer results[0].Free(results[0].MPool())
-			require.Equal(t, types.T_decimal256, results[0].GetType().Oid)
-			require.Equal(t, "3", vector.GetFixedAtNoTypeCheck[types.Decimal256](results[0], 0).Format(0))
-			require.True(t, results[0].IsNull(1))
 		})
 	}
 }
@@ -1212,34 +1045,29 @@ func TestAvgDecimal128WideSumStateBoundary(t *testing.T) {
 	})
 }
 
-func TestAvgDecimal128WideSumStateDispatch(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-
-	// Widths above 28 cannot keep the row-count-realistic intermediate sum
-	// inside a Decimal128 accumulator while the mean stays representable, so
-	// AVG must accumulate in the widened Decimal256 state executor.
-	for _, typeCase := range []struct {
-		width, scale int32
-	}{
-		{29, 0}, {30, 2}, {34, 0},
+// TestAvgKeepsSumState: AVG accumulates in SUM's state type for every
+// argument type, so the two overflow alike and a group operator can finish
+// AVG from SUM and COUNT.
+func TestAvgKeepsSumState(t *testing.T) {
+	for _, typ := range []types.Type{
+		types.T_int8.ToType(), types.T_int16.ToType(), types.T_int32.ToType(), types.T_int64.ToType(),
+		types.T_uint8.ToType(), types.T_uint16.ToType(), types.T_uint32.ToType(), types.T_uint64.ToType(),
+		types.T_bit.ToType(), types.T_year.ToType(), types.T_float32.ToType(), types.T_float64.ToType(),
+		// An integer carrying a constant expression's precision.
+		types.New(types.T_int64, 40, 0),
+		types.New(types.T_decimal64, 10, 2), types.New(types.T_decimal64, 16, 2), types.New(types.T_decimal64, 18, 2),
+		types.New(types.T_decimal128, 20, 2), types.New(types.T_decimal128, 28, 0), types.New(types.T_decimal128, 29, 0),
+		types.New(types.T_decimal128, 38, 0), types.New(types.T_decimal256, 40, 4), types.New(types.T_decimal256, 65, 0),
 	} {
-		typ := types.New(types.T_decimal128, typeCase.width, typeCase.scale)
-		exec := makeAvgExec(t, mp, typ)
-		defer exec.Free()
-		require.IsType(t, &sumAvgDecExec[types.Decimal128, types.Decimal256]{}, exec)
-		_, retType := exec.TypesInfo()
-		require.Equal(t, AvgReturnType([]types.Type{typ}), retType)
+		sum, err := sumAvgDef(true, []types.Type{typ})
+		require.NoError(t, err)
+		avg, err := sumAvgDef(false, []types.Type{typ})
+		require.NoError(t, err)
+		require.Equal(t, sum.Name, avg.Name, typ.String())
+		require.Equal(t, sum.State[0].Type.Oid, avg.State[0].Type.Oid, typ.String())
+		require.Equal(t, SumReturnType([]types.Type{typ}).Oid, avg.State[0].Type.Oid, typ.String())
+		require.Equal(t, AvgReturnType([]types.Type{typ}), avg.Result, typ.String())
 	}
-
-	// Widths within the accepted unreachable-overflow band keep the
-	// Decimal128 fast executor and its metadata unchanged.
-	typ := types.New(types.T_decimal128, 28, 0)
-	exec := makeAvgExec(t, mp, typ)
-	defer exec.Free()
-	require.IsType(t, &sumDecimal128FastExec{}, exec)
-	_, retType := exec.TypesInfo()
-	require.Equal(t, types.New(types.T_decimal128, 32, 4), retType)
 }
 
 func TestDecimal128AvgFinalizationRejectsNarrowResult(t *testing.T) {
@@ -1603,7 +1431,7 @@ func TestSumDistinctUsesRepresentativePayloadAcrossExecutionShapes(t *testing.T)
 			result, err := exec.Flush()
 			require.NoError(t, err)
 			defer result[0].Free(result[0].MPool())
-			require.Equal(t, uint32(1), exec.(*sumAvgExec[float64, float32]).state[0].argCnt[0])
+			require.Equal(t, uint32(1), exec.(*groupAggExec).state[0].argCnt[0])
 			require.Equal(t, float64(values[0]), vector.MustFixedColNoTypeCheck[float64](result[0])[0])
 		})
 	}
@@ -1620,14 +1448,12 @@ func TestSumDistinctScaledFloat32PreservesRepresentativeAcrossIntermediateRoundT
 	source := makeSumDistinctExec(t, mp, typ)
 	require.NoError(t, source.GroupGrow(1))
 	require.NoError(t, source.BatchFill(0, []uint64{1, 1}, []*vector.Vector{input}))
-	SetCanonicalDistinctKeyWire(source, false)
 	var encoded bytes.Buffer
 	require.NoError(t, source.SaveIntermediateResultOfChunk(0, &encoded))
 	source.Free()
 
 	restored := makeSumDistinctExec(t, mp, typ)
 	defer restored.Free()
-	SetCanonicalDistinctKeyWire(restored, false)
 	require.NoError(t, restored.UnmarshalFromReader(
 		bytes.NewReader(encoded.Bytes()), mp))
 	result, err := restored.Flush()
@@ -2394,7 +2220,7 @@ func TestSumAvgBulkFillIntermediateRoundTrip(t *testing.T) {
 				restoredRight.GetOptResult().modifyChunkSize(1)
 				require.NoError(t, restoredLeft.UnmarshalFromReader(bytes.NewReader(leftBuf.Bytes()), mp))
 				require.NoError(t, restoredRight.UnmarshalFromReader(bytes.NewReader(rightBuf.Bytes()), mp))
-				require.NoError(t, restoredLeft.Merge(restoredRight, 0, 0))
+				require.NoError(t, restoredLeft.BatchMerge(restoredRight, 0, []uint64{1}))
 
 				results, err := restoredLeft.Flush()
 				require.NoError(t, err)
@@ -2957,10 +2783,9 @@ func testSumAvg(t *testing.T,
 	})
 }
 
-// TestAvgDecimal128WideSumStateDispatchPromotedResult covers the promoted
-// branch of avgDecimal128UsesWideSumState: widths whose promoted AVG result
-// is Decimal256 (widths 35..38 at scale 0) must select the wide executor,
-// and the helper classifies both promotion and the width rule directly.
+// TestAvgDecimal128WideSumStateDispatchPromotedResult: widths whose
+// promoted AVG result is Decimal256 (widths 35..38 at scale 0) select the
+// wide executor.
 func TestAvgDecimal128WideSumStateDispatchPromotedResult(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -2970,14 +2795,11 @@ func TestAvgDecimal128WideSumStateDispatchPromotedResult(t *testing.T) {
 		require.Equal(t, types.T_decimal256, AvgReturnType([]types.Type{typ}).Oid, "width %d", width)
 		exec := makeAvgExec(t, mp, typ)
 		defer exec.Free()
-		require.IsType(t, &sumAvgDecExec[types.Decimal128, types.Decimal256]{}, exec)
+		requireKernel(t, exec, "sum_avg_decimal", types.T_decimal256)
 		_, retType := exec.TypesInfo()
 		require.Equal(t, AvgReturnType([]types.Type{typ}), retType)
 	}
 
-	require.True(t, avgDecimal128UsesWideSumState(types.New(types.T_decimal128, 35, 0)))
-	require.True(t, avgDecimal128UsesWideSumState(types.New(types.T_decimal128, 29, 2)))
-	require.False(t, avgDecimal128UsesWideSumState(types.New(types.T_decimal128, 28, 0)))
 }
 
 // TestAvgDecimal128WideSumStateBoundaryPromotedResult runs the boundary

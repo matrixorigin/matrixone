@@ -172,6 +172,7 @@ func TestSendSqlFollowing(t *testing.T) {
 
 func newTestFulltext2IgnoredWriter(t *testing.T, pkType types.T, parser string) (*Fulltext2SqlWriter, *ignoredRows) {
 	tabledef := &plan.TableDef{
+		TblId:         1003,
 		Name2ColIndex: map[string]int32{"id": 0, "body": 1},
 		Cols: []*plan.ColDef{
 			{Name: "id", Typ: plan.Type{Id: int32(pkType), Scale: 2}},

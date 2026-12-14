@@ -1617,3 +1617,36 @@ func TestCloneSQLUdfArgumentMarkerDoesNotCaptureTargetDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "select $1, $2 from `"+target+"`.`nation`", rewritten)
 }
+
+func TestCloneSQLRoutineRetainsRadixAuthoringPolicy(t *testing.T) {
+	ctx := t.Context()
+	const expression = "select cast(X'41' as decimal(6,4)) from src.t"
+	for _, magnitude := range []bool{false, true} {
+		for _, power := range []bool{false, true} {
+			body := expression
+			if power {
+				body = function.EncodeSQLUdfBody(body)
+			}
+			body = function.EncodeSQLRadixBody(body, magnitude)
+			got, err := rewriteCloneSQLFunctionBody(ctx, body, "", "src", "dst", 1)
+			require.NoError(t, err)
+			text, actualPower, actualMagnitude := function.DecodeSQLUdfBodyWithRadix(got)
+			require.Contains(t, text, "dst")
+			require.NotContains(t, text, "src")
+			require.Equal(t, power, actualPower)
+			require.Equal(t, magnitude, actualMagnitude)
+		}
+		body := function.EncodeSQLRadixBody(expression, magnitude)
+		got, err := rewriteCloneStoredProcedureBodies(ctx, []storedProcedureDefinition{{lang: "sql", body: body}}, "src", "dst", 1)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		text, actualMagnitude := function.DecodeSQLRadixBody(got[0].body)
+		require.Contains(t, text, "dst")
+		require.NotContains(t, text, "src")
+		require.Equal(t, magnitude, actualMagnitude)
+		refs, state, err := collectCloneRoutineReferences(ctx, got[0].body, "sql", "", "dst", 1, false)
+		require.NoError(t, err)
+		require.Equal(t, cloneRoutineDependenciesInspected, state)
+		require.Contains(t, refs.tables, cloneDatabaseObjectKey("dst", "t", 1))
+	}
+}

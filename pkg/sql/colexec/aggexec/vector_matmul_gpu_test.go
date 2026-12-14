@@ -61,7 +61,7 @@ func vmGPURun(t *testing.T, mp *mpool.MPool, vt types.Type, toCell func([]float3
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(groups))
-		require.NoError(t, exec.SetExtraInformation(cfg, 0))
+		require.NoError(t, exec.Configure(cfg))
 		return exec.(*vectorMatmulExec)
 	}
 	build := func(lo, hi int) []*vector.Vector {
@@ -97,7 +97,7 @@ func vmGPURun(t *testing.T, mp *mpool.MPool, vt types.Type, toCell func([]float3
 		require.NotEmpty(t, b.tile.groups, "rows wait in the tile until a read drains it")
 	}
 	for g := 0; g < groups; g++ {
-		require.NoError(t, a.Merge(b, g, g))
+		require.NoError(t, a.BatchMerge(b, g, []uint64{uint64(g) + 1}))
 	}
 
 	// round trip through the intermediate result before the final flush

@@ -361,6 +361,19 @@ func (c *viewSchemaCompilerContext) ResolveWithoutTemporaryAlias(_ string, _ str
 	return nil, nil, moerr.NewNotSupported(c.GetContext(), "DDL relation resolution while binding View metadata")
 }
 
+// ResolvePersistentRelation resolves a persistent relation that a GRAPH_TABLE
+// in the View reads, in the same catalog domain as Resolve.
+func (c *viewSchemaCompilerContext) ResolvePersistentRelation(database, table string, snapshot *plan.Snapshot) (*pb.ObjectRef, *pb.TableDef, error) {
+	sub := c.GetQueryingSubscription()
+	if sub == nil {
+		return c.TxnCompilerContext.ResolveWithoutTemporaryAlias(database, table, snapshot, nil)
+	}
+	previous := c.GetContext()
+	c.SetContext(defines.AttachAccountId(previous, uint32(sub.AccountId)))
+	defer c.SetContext(previous)
+	return c.TxnCompilerContext.ResolveWithoutTemporaryAlias(database, table, viewSchemaPublisherSnapshot(snapshot, uint32(sub.AccountId)), nil)
+}
+
 // Resolve keeps every View source lookup in the publisher's catalog domain,
 // including databases other than the publication database. Ordinary Resolve
 // only switches tenants when the database itself is a subscription.

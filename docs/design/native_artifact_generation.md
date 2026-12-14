@@ -10,7 +10,8 @@
 
 ## 1. Problem
 
-MatrixOne's CGo tests need `libmo` plus `thirdparties/install`. Those outputs
+MatrixOne's CGo tests need the native libraries (the XCall SDK, and `libmocuvs.so` on GPU)
+plus `thirdparties/install`. Those outputs
 are intentionally ignored by Git, so a linked worktree does not inherit a
 primary worktree's expensive native build. Reuse is useful, but only if the
 artifact generation exactly matches the worktree's native source, host, and
@@ -59,7 +60,7 @@ Revision 2 still left three generation-boundary violations:
 - the common profile represented SIMSIMD as a boolean but omitted
   `SIMSIMD_TARGET`, even though distinct target overrides produce distinct
   usearch bytes within the enabled mode;
-- GPU provenance bound `libmo` but not the CUDA fatbin loaded at runtime, so a
+- GPU provenance bound the native library but not the CUDA fatbin loaded at runtime, so a
   missing, corrupted, or stale kernel sidecar could pass verification;
 - CUDA debug normalization covered the base NVCC flag channel but later extra
   device and host flag channels could restore release optimization.
@@ -97,7 +98,7 @@ accelerator or optimization changes require at least `rebuild-cgo`.
 
 The environment profiles hash supported compiler/build overrides that can
 change native bytes. The common profile includes `CC`, `CXX`, `AR`, C/C++/link
-flags, MUSL, usearch/croaring/jemalloc overrides, and macOS SDK/deployment
+flags, usearch/jemalloc overrides, and macOS SDK/deployment
 selection. Its usearch inputs include both the enabled SIMSIMD dimension and
 the effective `SIMSIMD_TARGET`; changing either owns a full thirdparty
 generation. The accelerator profile additionally includes `CONDA_PREFIX`,
@@ -255,9 +256,11 @@ an automatic recycler; no human-only recovery is part of the supported path.
 
 ## 4. User and platform contracts
 
-- macOS reuses `libmo.dylib`; Linux reuses `libmo.so`.
+- macOS reuses `cgo/xcall/xcall_sdk.dylib`; Linux reuses `cgo/xcall/xcall_sdk.so`. The
+  stamp (format 8) binds them as `native-libs-hash`, with `cgo/cuvs/libmocuvs.so` on GPU.
+  (Formats up to 7 bound `libmo`, removed since.)
 - CPU and GPU artifacts never alias.
-- A GPU generation consists of `libmo`, thirdparties, the CUDA fatbin under
+- A GPU generation consists of the XCall SDK, `libmocuvs.so`, thirdparties, the CUDA fatbin under
   `cgo/cuda`, and the identical executable-side fatbin. Both fatbin copies are
   content-bound to the stamp; missing, corrupt, newer, or mismatched copies
   invalidate reuse. CPU generations require no fatbin and remove stale staged
@@ -380,7 +383,7 @@ change. Acceptance is:
 15. repository cache/UT consumers invoke one complete top-level native owner,
     and changing either consumer selects this contract workflow;
 16. existing amd64/arm64 native container builds continue producing readable
-   `libmo` and thirdparty libraries.
+   native and thirdparty libraries.
 
 Real GPU compilation remains dependent on a CUDA/cuVS runner. The hermetic
 tests prove configuration propagation on every PR; GPU-enabled CI or a

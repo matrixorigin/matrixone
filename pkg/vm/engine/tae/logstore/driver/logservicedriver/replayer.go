@@ -29,6 +29,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
+	"github.com/samber/lo"
 	"go.uber.org/zap"
 )
 
@@ -43,6 +44,8 @@ const (
 const (
 	DefaultPollTruncateInterval = time.Second * 5
 )
+
+var errReplayPanicked = moerr.NewInternalErrorNoCtx("WAL replay panicked")
 
 type pendingDSNRange struct {
 	start uint64
@@ -186,6 +189,7 @@ type replayerDriver interface {
 type replayer struct {
 	readBatchSize        int
 	pollTruncateInterval time.Duration
+	newEntry             func() *entry.Entry
 
 	driver replayerDriver
 	handle driver.ApplyHandle
@@ -266,6 +270,7 @@ func newReplayer(
 		handle:        handle,
 		driver:        driver,
 		readBatchSize: readBatchSize,
+		newEntry:      entry.NewEmptyEntry,
 	}
 	r.replayedState.readCache = newReadCache()
 	r.replayedState.pendingRecords = btree.NewG(32, func(a, b pendingDSNRange) bool {
@@ -402,21 +407,20 @@ func (r *replayer) initReadWatermarks(ctx context.Context) (err error) {
 func (r *replayer) Replay(
 	ctx context.Context,
 ) (err error) {
-	var (
-		readDone      bool
-		resultC       = make(chan error, 1)
-		applyC        = make(chan *entry.Entry, 20)
-		applyCClosed  bool
-		lastScheduled *entry.Entry
-		errMsg        string
-	)
-	closeApplyC := func() {
-		if !applyCClosed {
-			close(applyC)
-			applyCClosed = true
-		}
-	}
+	replayCtx, cancelReplay := context.WithCancelCause(ctx)
+	defer cancelReplay(nil)
+
+	var errMsg string
+	panicking := true
 	defer func() {
+		if panicking {
+			return
+		}
+		// Workers have finished. Catch cancellation after the last entry
+		// completed while preserving an error already returned by replay.
+		if err == nil {
+			err = context.Cause(replayCtx)
+		}
 		fields := r.exportFields(0)
 		logger := logutil.Info
 		if err != nil {
@@ -435,35 +439,56 @@ func (r *replayer) Replay(
 
 	// init the read watermarks to use the next sequnce number of the
 	// truncated PSN as the start PSN to read
-	if err = r.initReadWatermarks(ctx); err != nil {
+	if err = r.initReadWatermarks(replayCtx); err != nil {
+		panicking = false
 		return
 	}
 
 	var (
-		wg       sync.WaitGroup
-		waitTime = time.Millisecond
+		wg              sync.WaitGroup
+		applyC          = make(chan *entry.Entry, 20)
+		applierPanicked bool
+		applierPanicVal any
 	)
 
 	wg.Add(2)
-	ctx2, cancel := context.WithCancel(ctx)
-	// a dedicated goroutine to replay entries from the applyC
-	go r.streamApplying(ctx, applyC, resultC, &wg)
-	go r.pollTruncateLoop(ctx2, &wg)
+	pollCtx, cancelPoll := context.WithCancel(replayCtx)
+	go func() {
+		defer wg.Done()
+		applierPanicked, applierPanicVal = r.streamApplying(replayCtx, applyC, cancelReplay)
+	}()
+	go r.pollTruncateLoop(pollCtx, &wg)
 
 	defer func() {
 		// Replay is the only owner that closes applyC. Closing it here also
 		// releases streamApplying when the read path unwinds through a panic.
-		closeApplyC()
-		cancel()
+		close(applyC)
+		cancelPoll()
 		wg.Wait()
+		// Preserve a producer panic if Replay is already unwinding.
+		if !panicking && applierPanicked {
+			panicking = true
+			panic(applierPanicVal)
+		}
 	}()
+
+	errMsg, err = r.scheduleReplay(replayCtx, applyC)
+	panicking = false
+	return
+}
+
+func (r *replayer) scheduleReplay(ctx context.Context, applyC chan<- *entry.Entry) (errMsg string, err error) {
+	var (
+		readDone      bool
+		lastScheduled *entry.Entry
+		waitTime      = time.Millisecond
+	)
 
 	// read log records batch by batch and schedule the records for apply
 	for {
 		select {
 		case <-ctx.Done():
 			err = context.Cause(ctx)
-			closeApplyC()
 			logutil.Error(
 				"Wal-Replay-Context-Done",
 				zap.Error(err),
@@ -487,7 +512,6 @@ func (r *replayer) Replay(
 			}
 			if err != nil {
 				errMsg = fmt.Sprintf("read loop schedule apply error: %v", err)
-				closeApplyC()
 				return
 			}
 			time.Sleep(waitTime)
@@ -516,7 +540,6 @@ func (r *replayer) Replay(
 
 	if err != nil {
 		errMsg = fmt.Sprintf("read and schedule error in loop: %v", err)
-		closeApplyC()
 		return
 	}
 
@@ -532,22 +555,15 @@ func (r *replayer) Replay(
 
 	if err != nil {
 		errMsg = fmt.Sprintf("schedule apply error: %v", err)
-		closeApplyC()
 		return
 	}
 
 	r.replayedState.readCache.clear()
 
 	if lastScheduled != nil {
-		lastScheduled.WaitDone()
-	}
-
-	closeApplyC()
-
-	// wait for the replay to finish
-	if applyErr := <-resultC; applyErr != nil {
-		err = applyErr
-		errMsg = fmt.Sprintf("apply error: %v", applyErr)
+		if err = lastScheduled.WaitDone(); err != nil {
+			errMsg = fmt.Sprintf("apply error: %v", err)
+		}
 	}
 
 	return
@@ -560,6 +576,9 @@ func (r *replayer) tryScheduleApply(
 	readState ReadState,
 ) (scheduled *entry.Entry, err error) {
 	scheduled = lastScheduled
+	if ctx.Err() != nil {
+		return scheduled, context.Cause(ctx)
+	}
 
 	// readCache isEmpty means all readed records have been scheduled for apply
 	if r.replayedState.readCache.isEmpty() {
@@ -599,8 +618,13 @@ func (r *replayer) tryScheduleApply(
 		}
 		appliedLSNCount := r.stats.appliedLSNCount.Load()
 		if appliedLSNCount == 0 && lastScheduled != nil {
-			lastScheduled.WaitDone()
+			if err = lastScheduled.WaitDone(); err != nil {
+				return
+			}
 			appliedLSNCount = r.stats.appliedLSNCount.Load()
+		}
+		if ctx.Err() != nil {
+			return scheduled, context.Cause(ctx)
 		}
 
 		if dsn <= r.replayedState.safeDSN {
@@ -710,12 +734,15 @@ func (r *replayer) tryScheduleApply(
 		return
 	}
 
-	scheduleApply := func(e *entry.Entry) {
+	scheduleApply := func(e *entry.Entry) error {
+		if err := sendReplayEntry(ctx, applyC, e); err != nil {
+			return err
+		}
 		scheduled = e
-		applyC <- e
+		return nil
 	}
 
-	if err = record.ForEachEntry(scheduleApply); err != nil {
+	if err = record.forEachEntry(ctx, r.newEntry, scheduleApply); err != nil {
 		return
 	}
 
@@ -734,6 +761,21 @@ func (r *replayer) tryScheduleApply(
 	}
 
 	return
+}
+
+func sendReplayEntry(ctx context.Context, applyC chan<- *entry.Entry, e *entry.Entry) (err error) {
+	sent := false
+	defer finishUntransferredEntry(e, &sent, &err)
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	select {
+	case applyC <- e:
+		sent = true
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
 }
 
 // updateDSN updates the minDSN and maxDSN
@@ -766,6 +808,7 @@ func (r *replayer) pollTruncateLoop(
 		wg.Done()
 	}()
 	ticker := time.NewTicker(r.pollTruncateInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -794,33 +837,43 @@ func (r *replayer) pollTruncateLoop(
 func (r *replayer) streamApplying(
 	ctx context.Context,
 	sourceC <-chan *entry.Entry,
-	resultC chan error,
-	wg *sync.WaitGroup,
-) (err error) {
-	var (
-		e  *entry.Entry
-		ok bool
-	)
+	cancelReplay context.CancelCauseFunc,
+) (panicked bool, panicValue any) {
+	var active *entry.Entry
+	settled := true
+	normalExit := false
 	defer func() {
-		resultC <- err
-		wg.Done()
-	}()
-	for {
-		select {
-		case <-ctx.Done():
-			err = context.Cause(ctx)
+		if normalExit {
 			return
-		case e, ok = <-sourceC:
-			if !ok {
-				return
-			}
+		}
+		// Release a blocked send before draining. The producer still owns
+		// the pending entry until its send succeeds and is the sole closer.
+		cancelReplay(errReplayPanicked)
+		if !settled {
+			finishReplayEntry(active, errReplayPanicked)
+		}
+		for e := range sourceC {
 			r.stats.scheduleLSNCount++
+			finishReplayEntry(e, errReplayPanicked)
+		}
+	}()
 
+	panicValue, _ = lo.TryWithErrorValue(func() error {
+		// The producer can still be sending or waiting on an admitted entry.
+		// Complete the entire queue even when replay has been canceled.
+		for e := range sourceC {
+			r.stats.scheduleLSNCount++
+			if ctx.Err() != nil {
+				finishReplayEntry(e, context.Cause(ctx))
+				continue
+			}
+
+			active = e
+			settled = false
 			t0 := time.Now()
 
-			// state == driver.RE_Nomal means the entry is applied successfully
-			// here log the first applied entry
-			if state := r.handle(e); state == driver.RE_Nomal {
+			state := r.handle(e)
+			if state == driver.RE_Nomal {
 				_, lsn := e.Entry.GetLsn()
 				dsn := e.DSN
 				if r.replayedState.lastAppliedDSN < dsn {
@@ -837,12 +890,16 @@ func (r *replayer) streamApplying(
 					r.onApplied(e)
 				}
 			}
-			e.DoneWithErr(nil)
-			e.Entry.Free()
+			settled = true
+			finishReplayEntry(e, nil)
 
 			r.stats.applyDuration += time.Since(t0)
 		}
-	}
+		normalExit = true
+		return nil
+	})
+	// TryWithErrorValue reports success for panic(nil) with GODEBUG=panicnil=1.
+	return !normalExit, panicValue
 }
 
 // this function reads the next batch of records from the backend

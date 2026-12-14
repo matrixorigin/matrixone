@@ -21,15 +21,17 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // RequiresSingleStageDistinctAgg reports whether an aggregate node contains a
-// DISTINCT state that MergeGroup cannot combine exactly. COUNT(DISTINCT ...)
-// stores its canonical arguments in the aggregate state, so BatchMerge can
-// deduplicate values that appeared in different local workers. Other DISTINCT
-// aggregates keep the conservative single-worker contract until their merge
-// behavior has equivalent end-to-end coverage.
+// DISTINCT state that MergeGroup cannot combine exactly. An aggregate whose
+// traits say DistinctMerges (COUNT, which stores its canonical arguments in
+// the state, so BatchMerge deduplicates values seen by different workers)
+// runs DISTINCT in two stages. Other DISTINCT aggregates keep the
+// conservative single-worker contract until their merge behavior has
+// equivalent end-to-end coverage.
 func RequiresSingleStageDistinctAgg(node *plan.Node) bool {
 	if node == nil {
 		return false
@@ -43,8 +45,7 @@ func RequiresSingleStageDistinctAgg(node *plan.Node) bool {
 			continue
 		}
 		baseID := int64(uint64(agg.Func.Obj) & function.DistinctMask)
-		functionID, _ := function.DecodeOverloadID(baseID)
-		if functionID != function.COUNT {
+		if !aggexec.TraitsOf(baseID).DistinctMerges {
 			return true
 		}
 	}
@@ -61,6 +62,7 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
 	}
 
 	if node.NodeType == plan.Node_AGG {
+		builder.removeUniqueColumnCountDistinct(node)
 		// Pair deduplication on complete grouping keys cannot implement
 		// DISTINCT at every ROLLUP prefix, and hash pairs destroy input order.
 		// Keep all arities on the prefix executor's independent DISTINCT states.

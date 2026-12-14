@@ -619,30 +619,30 @@ func TestCBloomFilter_SharePointer(t *testing.T) {
 
 	// Initial refcnt should be 1
 	assert.Equal(t, int32(1), bf.refcnt.Load())
-	assert.NotNil(t, bf.ptr)
+	assert.NotNil(t, bf.buf)
 
 	// SharePointer should increment refcnt
 	sharedBf1 := bf.SharePointer()
 	assert.Equal(t, int32(2), bf.refcnt.Load())
-	assert.Equal(t, bf.ptr, sharedBf1.ptr)
+	assert.Equal(t, bf.buf, sharedBf1.buf)
 
 	sharedBf2 := bf.SharePointer()
 	assert.Equal(t, int32(3), bf.refcnt.Load())
-	assert.Equal(t, bf.ptr, sharedBf2.ptr)
+	assert.Equal(t, bf.buf, sharedBf2.buf)
 
-	// Free should decrement refcnt, but not free C memory until 0
+	// Free should decrement refcnt, but not free native memory until 0
 	sharedBf1.Free()
 	assert.Equal(t, int32(2), bf.refcnt.Load())
-	assert.NotNil(t, bf.ptr) // C memory still allocated
+	assert.NotNil(t, bf.buf) // native memory still allocated
 
 	sharedBf2.Free()
 	assert.Equal(t, int32(1), bf.refcnt.Load())
-	assert.NotNil(t, bf.ptr) // C memory still allocated
+	assert.NotNil(t, bf.buf) // native memory still allocated
 
-	// Last Free should free C memory
+	// Last Free should free native memory
 	bf.Free()
 	assert.Equal(t, int32(0), bf.refcnt.Load())
-	assert.Nil(t, bf.ptr) // C memory should be freed
+	assert.Nil(t, bf.buf) // native memory should be freed
 }
 
 func TestCBloomFilter_Getters(t *testing.T) {
@@ -945,4 +945,50 @@ func TestCBloomFilterEmptyFixedVector(t *testing.T) {
 		require.NotPanics(t, func() { bf.TestAndAddVector(vec, cb) })
 		require.False(t, called, "callback must not fire for an empty vector (%s)", typ.String())
 	}
+}
+
+// Keys added by their HashVector hashes set the same bits as AddVector.
+func TestCBloomFilterAddHashesMatchesAddVector(t *testing.T) {
+	mp := mpool.MustNewZero()
+	str := vector.NewVec(types.T_varchar.ToType(), mp)
+	dec := vector.NewVec(types.T_decimal128.ToType(), mp)
+	for i := 0; i < 1000; i++ {
+		require.NoError(t, vector.AppendBytes(str, []byte(fmt.Sprintf("key-%d-%s", i, string(make([]byte, i%40)))), i%17 == 0, mp))
+		require.NoError(t, vector.AppendFixed(dec, types.Decimal128{B0_63: uint64(i), B64_127: uint64(i * 3)}, i%13 == 0, mp))
+	}
+	defer str.Free(mp)
+	defer dec.Free(mp)
+	for _, v := range []*vector.Vector{str, dec} {
+		direct := NewCBloomFilterWithSeed(1<<16, 3, 42)
+		hashed := NewCBloomFilterWithSeed(1<<16, 3, 42)
+		direct.AddVector(v)
+		hashes := HashVector(42, v, make([]uint64, 0, 2*v.Length()))
+		require.Equal(t, 2*(v.Length()-v.GetNulls().Count()), len(hashes))
+		hashed.AddHashes(hashes)
+		a, err := direct.Marshal()
+		require.NoError(t, err)
+		b, err := hashed.Marshal()
+		require.NoError(t, err)
+		require.Equal(t, a, b)
+		direct.Free()
+		hashed.Free()
+	}
+}
+
+func TestComputeNearestMemAndHashCountC(t *testing.T) {
+	up, k := ComputeMemAndHashCountC(750_000, 0.001)
+	nbits, k2, bytes, ok := ComputeNearestMemAndHashCountC(750_000, 0.001)
+	require.True(t, ok)
+	require.Equal(t, k, k2)
+	require.Equal(t, up/2, nbits, "2.55 MiB needed rounds down to 2 MiB")
+	bf := NewCBloomFilterWithSeed(nbits, k2, 1)
+	defer bf.Free()
+	size, err := bf.MarshaledSize()
+	require.NoError(t, err)
+	require.LessOrEqual(t, size-int64(8), bytes)
+	up, _ = ComputeMemAndHashCountC(900_000, 0.001)
+	nbits, _, _, _ = ComputeNearestMemAndHashCountC(900_000, 0.001)
+	require.Equal(t, up, nbits, "3.06 MiB needed keeps 4 MiB")
+	_, _, _, ok = ComputeNearestMemAndHashCountC(0, 0.001)
+	require.False(t, ok)
 }

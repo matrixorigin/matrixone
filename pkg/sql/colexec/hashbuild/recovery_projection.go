@@ -50,14 +50,12 @@ func roundRecoveryCapacity(size uint64) (uint64, error) {
 	return (size + recoveryCapacityQuantum - 1) &^ (recoveryCapacityQuantum - 1), nil
 }
 
-// recoveryBatchProjection is the maximum logical batch materialization that
-// one CopyIntoBatches call can add, plus the new logical size of its partial
-// tail. Physical copy allocation is admitted independently by AllocationAccount.
+// Hashing and expression evaluation operate on a retained batch. Selection
+// and serialization can retry an unpublished range down to a single row.
 type recoveryBatchProjection struct {
-	maxRows          int
-	maxSelected      uint64
-	nextTailSelected uint64
-	columns          int
+	maxRows  int
+	rowBytes uint64
+	columns  int
 }
 
 func (ctr *container) ensureRecoveryCapacity(
@@ -120,174 +118,58 @@ func (hb *HashmapBuilder) projectRetainedRecovery(
 	if src == nil || src.RowCount() <= 0 {
 		return recoveryBatchProjection{}, process.ErrExecutionResourceInvalid
 	}
-	projection := recoveryBatchProjection{columns: len(src.Vecs)}
-	last := len(hb.Batches.Buf) - 1
-	hasTail := last >= 0 && hb.Batches.Buf[last] != nil &&
-		hb.Batches.Buf[last].RowCount() != colexec.DefaultBatchSize
-
-	// A full source is copied as its own destination and swapped ahead of an
-	// existing partial tail, so that tail remains unchanged.
-	if src.RowCount() == colexec.DefaultBatchSize {
-		selected, err := projectedSelectedRange(src, 0, src.RowCount())
-		if err != nil {
-			return recoveryBatchProjection{}, err
+	// CopyIntoBatches may append to the last partial batch. Prior rows are
+	// already covered by the recovery high-water mark. Only the row count
+	// for hash scratch and expressions can grow when two inputs are combined.
+	rows := min(src.RowCount(), colexec.DefaultBatchSize)
+	if last := len(hb.Batches.Buf) - 1; rows < colexec.DefaultBatchSize && last >= 0 {
+		if tail := hb.Batches.Buf[last]; tail != nil && tail.RowCount() < colexec.DefaultBatchSize {
+			rows = min(rows+tail.RowCount(), colexec.DefaultBatchSize)
 		}
-		projection.maxRows = src.RowCount()
-		projection.maxSelected = selected
-		if hasTail {
-			projection.nextTailSelected = hb.retainedSpillTailSelected
-		}
-		return projection, nil
 	}
-
-	offset := 0
-	if hasTail {
-		tailRows := hb.Batches.Buf[last].RowCount()
-		appendRows := min(colexec.DefaultBatchSize-tailRows, src.RowCount())
-		appended, err := projectedSelectedRange(src, 0, appendRows)
+	projection := recoveryBatchProjection{maxRows: rows, columns: len(src.Vecs)}
+	for _, vec := range src.Vecs {
+		if vec == nil || vec.Length() == 0 || !vec.IsConst() && vec.Length() < src.RowCount() {
+			return recoveryBatchProjection{}, process.ErrExecutionResourceInvalid
+		}
+		width := vec.GetType().TypeSize()
+		if width < 0 {
+			return recoveryBatchProjection{}, process.ErrExecutionResourceInvalid
+		}
+		// Column maxima can occur in different rows. Their sum bounds any
+		// single selection, including skew and repeated constant values.
+		size := uint64(width) + maxExternalValueBytes(vec)
+		var err error
+		projection.rowBytes, err = recoveryCheckedAdd(projection.rowBytes, size)
 		if err != nil {
 			return recoveryBatchProjection{}, err
 		}
-		combined, err := recoveryCheckedAdd(hb.retainedSpillTailSelected, appended)
-		if err != nil {
-			return recoveryBatchProjection{}, err
-		}
-		projection.maxRows = tailRows + appendRows
-		projection.maxSelected = combined
-		if projection.maxRows < colexec.DefaultBatchSize {
-			projection.nextTailSelected = combined
-		}
-		offset = appendRows
-	}
-
-	for offset < src.RowCount() {
-		rows := min(colexec.DefaultBatchSize, src.RowCount()-offset)
-		selected, err := projectedSelectedRange(src, offset, rows)
-		if err != nil {
-			return recoveryBatchProjection{}, err
-		}
-		if rows > projection.maxRows {
-			projection.maxRows = rows
-		}
-		if selected > projection.maxSelected {
-			projection.maxSelected = selected
-		}
-		if rows < colexec.DefaultBatchSize {
-			projection.nextTailSelected = selected
-		} else if offset+rows == src.RowCount() {
-			projection.nextTailSelected = 0
-		}
-		offset += rows
 	}
 	return projection, nil
 }
 
-func projectedSelectedRange(src *batch.Batch, start, rows int) (uint64, error) {
-	if src == nil || start < 0 || rows < 0 || start > src.RowCount() ||
-		rows > src.RowCount()-start {
-		return 0, process.ErrExecutionResourceInvalid
+func maxExternalValueBytes(vec *vector.Vector) uint64 {
+	if !vec.GetType().IsVarlen() || len(vec.GetArea()) == 0 || vec.IsConstNull() {
+		return 0
 	}
-	var total uint64
-	for _, vec := range src.Vecs {
-		if vec == nil {
-			return 0, process.ErrExecutionResourceInvalid
-		}
-		typeSize := vec.GetType().TypeSize()
-		if typeSize < 0 {
-			return 0, process.ErrExecutionResourceInvalid
-		}
-		descriptors, err := recoveryCheckedMul(uint64(rows), uint64(typeSize))
-		if err != nil {
-			return 0, err
-		}
-		total, err = recoveryCheckedAdd(total, descriptors)
-		if err != nil {
-			return 0, err
-		}
-		_, payload, err := unionBatchAreaProjection(vec, start, rows)
-		if err != nil {
-			return 0, err
-		}
-		total, err = recoveryCheckedAdd(total, payload)
-		if err != nil {
-			return 0, err
-		}
+	// Inspect dictionary entries without flattening or mutating the input.
+	var entries vector.Vector
+	if vec.IsDict() {
+		vec.DictEntries(&entries)
+		vec = &entries
 	}
-	return total, nil
-}
-
-// projectedUnionArea mirrors the logical payload that UnionBatch retains and
-// Union later materializes. The physical result is retained for focused
-// allocation tests and documents the const/full-vector distinction.
-func unionBatchAreaProjection(
-	src *vector.Vector,
-	start, rows int,
-) (physical int, selected uint64, err error) {
-	if src == nil || !src.GetType().IsVarlen() {
-		return 0, 0, nil
-	}
-	if start < 0 || rows < 0 {
-		return 0, 0, process.ErrExecutionResourceInvalid
-	}
-	if src.IsConst() {
-		if rows > 0 && src.Length() == 0 {
-			return 0, 0, process.ErrExecutionResourceInvalid
-		}
-		// SetConstNull intentionally retains reusable area capacity while
-		// clearing the only physical descriptor. NULL contributes no payload,
-		// regardless of whether that stale area is still present.
-		if rows == 0 || src.IsConstNull() || len(src.GetArea()) == 0 {
-			return 0, 0, nil
-		}
-		payload, err := selectedVarlenaPayload(src, 0, 1)
-		if err != nil || payload > math.MaxInt {
-			return 0, 0, process.ErrExecutionResourceInvalid
-		}
-		selected, err = recoveryCheckedMul(payload, uint64(rows))
-		return int(payload), selected, err
-	}
-	if start > src.Length() || rows > src.Length()-start {
-		return 0, 0, process.ErrExecutionResourceInvalid
-	}
-	if rows == 0 || len(src.GetArea()) == 0 {
-		return 0, 0, nil
-	}
-	if start == 0 && rows == src.Length() && src.VarlenaAreaIsDisjoint() {
-		return len(src.GetArea()), uint64(len(src.GetArea())), nil
-	}
-	payload, err := selectedVarlenaPayload(src, start, rows)
-	if err != nil || payload > math.MaxInt {
-		return 0, 0, process.ErrExecutionResourceInvalid
-	}
-	if start == 0 && rows == src.Length() {
-		return len(src.GetArea()), payload, nil
-	}
-	return int(payload), payload, nil
-}
-
-func selectedVarlenaPayload(src *vector.Vector, start, rows int) (uint64, error) {
-	values, _ := vector.MustVarlenaRawData(src)
-	end := start + rows
-	if start < 0 || rows < 0 || end > len(values) {
-		return 0, process.ErrExecutionResourceInvalid
-	}
-	var payload uint64
-	for row := start; row < end; row++ {
-		index := row
-		if src.IsConst() {
-			index = 0
-		}
-		if src.GetNulls().Contains(uint64(index)) || values[index].IsSmall() {
+	values, _ := vector.MustVarlenaRawData(vec)
+	nulls := vec.GetNulls()
+	hasNull := !nulls.IsEmpty()
+	var largest uint32
+	for i := range values {
+		if values[i].IsSmall() || hasNull && nulls.Contains(uint64(i)) {
 			continue
 		}
-		_, length := values[index].OffsetLen()
-		var err error
-		payload, err = recoveryCheckedAdd(payload, uint64(length))
-		if err != nil {
-			return 0, err
-		}
+		_, length := values[i].OffsetLen()
+		largest = max(largest, length)
 	}
-	return payload, nil
+	return uint64(largest)
 }
 
 func spillRecoveryPeak(projection recoveryBatchProjection) (uint64, error) {
@@ -300,7 +182,7 @@ func spillRecoveryPeak(projection recoveryBatchProjection) (uint64, error) {
 	}
 	// Null/grouping bitmaps, vector growth rounding, and record framing have a
 	// bounded per-column allowance. The selected batch and marshal buffer are
-	// simultaneously live, hence two copies of the logical materialization.
+	// simultaneously live, hence two copies of the largest row.
 	columnSlack, err := recoveryCheckedMul(uint64(projection.columns), 16<<10)
 	if err != nil {
 		return 0, err
@@ -309,7 +191,7 @@ func spillRecoveryPeak(projection recoveryBatchProjection) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	selected, err := recoveryCheckedAdd(projection.maxSelected, slack)
+	selected, err := recoveryCheckedAdd(projection.rowBytes, slack)
 	if err != nil {
 		return 0, err
 	}

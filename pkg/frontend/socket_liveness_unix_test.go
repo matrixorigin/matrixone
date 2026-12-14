@@ -18,16 +18,102 @@ package frontend
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/config"
 )
+
+func TestMigrationFallbackPeerDisconnectMonitor(t *testing.T) {
+	for _, disconnected := range []bool{false, true} {
+		name := "connected peer resumes after cleanup"
+		if disconnected {
+			name = "disconnected peer cancels pending request"
+		}
+		t.Run(name, func(t *testing.T) {
+			server, client := tcpConnectionPair(t)
+			t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+			ses := newTestSession(t, gomock.NewController(t))
+			routine := NewRoutine(context.Background(), ses.GetResponser().MysqlRrWr(), getPu("").SV)
+			routine.setSession(ses)
+			conn := &Conn{id: 34317, conn: server, remoteAddr: "loopback", livenessProbe: newSocketLivenessProbe(server)}
+			rm := &RoutineManager{ctx: context.Background(), clients: map[*Conn]*Routine{conn: routine},
+				routinesByConnID: map[uint32]*Routine{34317: routine}}
+			ses.setRoutineManager(rm)
+			ses.setRoutine(routine)
+			_, ok := routine.mc.beginExportWithContext(context.Background())
+			require.True(t, ok)
+			var finish sync.Once
+			done := make(chan error, 1)
+			t.Cleanup(func() {
+				finish.Do(routine.mc.endOperation)
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("handler did not finish")
+				}
+				ses.Close()
+				routine.cancelRoutineFunc()
+			})
+			waiting := make(chan struct{})
+			routine.mc.exportRequestWaitHook = func(context.Context) { close(waiting) }
+			go func() { done <- rm.Handler(conn, []byte{byte(COM_PING)}) }()
+			select {
+			case <-waiting:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler did not reach export admission wait")
+			}
+			require.Zero(t, routine.requestStartedAt.Load(), "waiting must not claim an executing request")
+			require.NotZero(t, routine.mc.exportRequestStartedAt.Load())
+			if disconnected {
+				require.NoError(t, client.(*net.TCPConn).SetLinger(0))
+				require.NoError(t, client.Close())
+				require.Eventually(t, func() bool {
+					closed, err := connectionPeerClosed(conn)
+					return err == nil && closed
+				}, 3*time.Second, time.Millisecond)
+			}
+			rm.cancelDisconnectedRequests(time.Now(), 0, connectionPeerClosed)
+			if disconnected {
+				select {
+				case err := <-done:
+					require.Error(t, err)
+					require.Zero(t, routine.mc.exportRequestStartedAt.Load())
+					done <- err // leave the completion for cleanup
+				case <-time.After(3 * time.Second):
+					t.Fatal("disconnect monitor did not wake the pending handler")
+				}
+				routine.mc.Lock()
+				inProgress, requestInProgress := routine.mc.inProgress, routine.mc.requestInProgress
+				routine.mc.Unlock()
+				require.True(t, inProgress, "disconnect must not release export ownership")
+				require.False(t, requestInProgress, "disconnected request must not own the session")
+			} else {
+				select {
+				case err := <-done:
+					t.Fatalf("live request returned before export cleanup: %v", err)
+				default:
+				}
+				finish.Do(routine.mc.endOperation)
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+					done <- err
+				case <-time.After(3 * time.Second):
+					t.Fatal("live request did not resume after export cleanup")
+				}
+			}
+		})
+	}
+}
 
 func tcpConnectionPair(t testing.TB) (net.Conn, net.Conn) {
 	t.Helper()

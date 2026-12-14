@@ -1098,11 +1098,7 @@ func EncodeApproxPercentileConfig(config []byte, descending bool) []byte {
 	return encoded
 }
 
-func parsePercentileConfig(partialResult any) (*big.Rat, bool, error) {
-	b, ok := partialResult.([]byte)
-	if !ok {
-		return nil, false, moerr.NewInternalErrorNoCtx("approx_percentile: expected []byte config")
-	}
+func parsePercentileConfig(b []byte) (*big.Rat, bool, error) {
 	text := string(b)
 	descending := strings.HasPrefix(text, approxPercentileDescPrefix)
 	if descending {
@@ -1153,40 +1149,6 @@ func approxPercentileCompare[T quantileValue](compare func(T, T) int, descending
 		default:
 			return -compare(a, b)
 		}
-	}
-}
-
-func legacyApproxPercentileCompare[T quantileValue](compare func(T, T) int) func(T, T) int {
-	return func(a, b T) int {
-		switch left := any(a).(type) {
-		case float32:
-			right := any(b).(float32)
-			leftNaN, rightNaN := math.IsNaN(float64(left)), math.IsNaN(float64(right))
-			if leftNaN || rightNaN {
-				switch {
-				case leftNaN && rightNaN:
-					return 0
-				case leftNaN:
-					return -1
-				default:
-					return 1
-				}
-			}
-		case float64:
-			right := any(b).(float64)
-			leftNaN, rightNaN := math.IsNaN(left), math.IsNaN(right)
-			if leftNaN || rightNaN {
-				switch {
-				case leftNaN && rightNaN:
-					return 0
-				case leftNaN:
-					return -1
-				default:
-					return 1
-				}
-			}
-		}
-		return compare(a, b)
 	}
 }
 
@@ -1498,8 +1460,8 @@ func (exec *approxPercentileExecBase[T]) batchMerge(other *approxPercentileExecB
 	return nil
 }
 
-func (exec *approxPercentileExecBase[T]) SetExtraInformation(partialResult any, groupIndex int) error {
-	percentile, descending, err := parsePercentileConfig(partialResult)
+func (exec *approxPercentileExecBase[T]) Configure(config []byte) error {
+	percentile, descending, err := parsePercentileConfig(config)
 	if err != nil {
 		return err
 	}
@@ -1517,25 +1479,6 @@ func (exec *approxPercentileExecBase[T]) SetExtraInformation(partialResult any, 
 	}
 	exec.percentile = percentile
 	return nil
-}
-
-// ConfigureApproxPercentileLegacyState makes a newly constructed remote
-// executor emit the version-1 float ordering understood by pre-v76 peers.
-// The caller applies this only while the deployment protocol is below v76.
-func ConfigureApproxPercentileLegacyState(aggregate AggFuncExec) {
-	if configurable, ok := aggregate.(interface{ setLegacyApproxPercentileState() }); ok {
-		configurable.setLegacyApproxPercentileState()
-	}
-}
-
-func (exec *approxPercentileExecBase[T]) setLegacyApproxPercentileState() {
-	exec.ascCompare = legacyApproxPercentileCompare(exec.ascCompare)
-	exec.compare = exec.ascCompare
-	exec.descending = false
-	compare := exec.compare
-	exec.aggInfo.makeMarshalerUnmarshaler = func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error) {
-		return newQuantileSketch(mp, compare, allocation), nil
-	}
 }
 
 func (exec *approxPercentileExecBase[T]) hasSketchState() bool {
@@ -1580,10 +1523,6 @@ func (exec *approxPercentileNumericExec[T]) PreflightBatchMerge(
 	}
 	return exec.preflightBatchMerge(
 		&other.approxPercentileExecBase, offset, groups)
-}
-
-func (exec *approxPercentileNumericExec[T]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.merge(&next.(*approxPercentileNumericExec[T]).approxPercentileExecBase, groupIdx1, groupIdx2)
 }
 
 func (exec *approxPercentileNumericExec[T]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
@@ -1651,10 +1590,6 @@ func (exec *approxPercentileDecimalExec[T, R]) PreflightBatchMerge(
 	}
 	return exec.preflightBatchMerge(
 		&other.approxPercentileExecBase, offset, groups)
-}
-
-func (exec *approxPercentileDecimalExec[T, R]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.merge(&next.(*approxPercentileDecimalExec[T, R]).approxPercentileExecBase, groupIdx1, groupIdx2)
 }
 
 func (exec *approxPercentileDecimalExec[T, R]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {

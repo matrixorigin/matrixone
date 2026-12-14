@@ -16,6 +16,7 @@ package s3fifo
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"sync/atomic"
 	"testing"
@@ -279,66 +280,69 @@ func TestModelReplaceRestartsVictimChecks(t *testing.T) {
 // Used sequentially, the cache keeps the keys, and fills its queues, as the model does: the
 // sharded, concurrent queues and the competition across shards are the plain policy.
 func TestMatchesModel(t *testing.T) {
-	var misuse atomic.Int32
 	for _, capacity := range []int64{1, 1000, 20 << 10, 64 << 10} {
-		c := newCache(capacity)
-		m := newModel(capacity)
-		r := rand.New(rand.NewSource(capacity + 7))
-		for i := 0; i < 20000; i++ {
-			k := r.Intn(400)
-			op := r.Intn(20)
-			switch {
-			case op < 7:
-				if v, _, ok, _ := c.Get(k, nil); ok {
-					v.Release()
-				}
-				m.get(k)
-			case op == 7:
-				c.Delete(k)
-				m.delete(k)
-			case op == 8:
-				size := int64(1 + r.Intn(int(min(capacity, 300))))
-				require.Equal(t, m.replace(k, size), c.Replace(k, newValue(k, &misuse), size), "capacity %d, op %d", capacity, i)
-			case op < 12:
-				// As MemCache does: make room for the value before setting it.
-				size := int64(1 + r.Intn(int(min(capacity, 300))))
-				if !c.Contains(k) {
-					c.EvictTo(context.Background(), capacity-size)
-					m.evictTo(capacity - size)
-				}
-				c.Set(k, newValue(k, &misuse), size)
-				m.set(k, size)
-			default:
-				size := int64(1 + r.Intn(int(min(capacity, 300))))
-				c.Set(k, newValue(k, &misuse), size)
-				m.set(k, size)
-			}
-			require.Equal(t, m.used(), c.Used(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, bytesOf(m.window), c.windowBytes.Load(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, bytesOf(m.probation), c.probationBytes.Load(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, bytesOf(m.protected), c.protectedBytes.Load(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, m.objects[k] != nil, c.Contains(k), "capacity %d, op %d, key %d", capacity, i, k)
-
-			// Get cannot change resident membership. Keep the complete set
-			// verification for mutations only; all other invariants above still
-			// run after every operation.
-			if op < 7 {
-				continue
-			}
-
-			// This test is sequential. Check the complete resident set after
-			// each mutation without locking for every absent key.
-			residents := 0
-			for shard := range c.index {
-				for key, entry := range c.index[shard].index {
-					if entry == nil || m.objects[key] == nil || c.indexOf(c.opts.Hash(key)) != &c.index[shard] {
-						t.Fatalf("capacity %d, op %d: unexpected key %d in shard %d", capacity, i, key, shard)
+		t.Run(fmt.Sprintf("capacity=%d", capacity), func(t *testing.T) {
+			t.Parallel()
+			var misuse atomic.Int32
+			c := newCache(capacity)
+			m := newModel(capacity)
+			r := rand.New(rand.NewSource(capacity + 7))
+			for i := 0; i < 20000; i++ {
+				k := r.Intn(400)
+				op := r.Intn(20)
+				switch {
+				case op < 7:
+					if v, _, ok, _ := c.Get(k, nil); ok {
+						v.Release()
 					}
-					residents++
+					m.get(k)
+				case op == 7:
+					c.Delete(k)
+					m.delete(k)
+				case op == 8:
+					size := int64(1 + r.Intn(int(min(capacity, 300))))
+					require.Equal(t, m.replace(k, size), c.Replace(k, newValue(k, &misuse), size), "capacity %d, op %d", capacity, i)
+				case op < 12:
+					// As MemCache does: make room for the value before setting it.
+					size := int64(1 + r.Intn(int(min(capacity, 300))))
+					if !c.Contains(k) {
+						c.EvictTo(context.Background(), capacity-size)
+						m.evictTo(capacity - size)
+					}
+					c.Set(k, newValue(k, &misuse), size)
+					m.set(k, size)
+				default:
+					size := int64(1 + r.Intn(int(min(capacity, 300))))
+					c.Set(k, newValue(k, &misuse), size)
+					m.set(k, size)
 				}
+				require.Equal(t, m.used(), c.Used(), "capacity %d, op %d", capacity, i)
+				require.Equal(t, bytesOf(m.window), c.windowBytes.Load(), "capacity %d, op %d", capacity, i)
+				require.Equal(t, bytesOf(m.probation), c.probationBytes.Load(), "capacity %d, op %d", capacity, i)
+				require.Equal(t, bytesOf(m.protected), c.protectedBytes.Load(), "capacity %d, op %d", capacity, i)
+				require.Equal(t, m.objects[k] != nil, c.Contains(k), "capacity %d, op %d, key %d", capacity, i, k)
+
+				// Get cannot change resident membership. Keep the complete set
+				// verification for mutations only; all other invariants above still
+				// run after every operation.
+				if op < 7 {
+					continue
+				}
+
+				// This test is sequential within each capacity. Check the complete
+				// resident set after each mutation without locking for every absent key.
+				residents := 0
+				for shard := range c.index {
+					for key, entry := range c.index[shard].index {
+						if entry == nil || m.objects[key] == nil || c.indexOf(c.opts.Hash(key)) != &c.index[shard] {
+							t.Fatalf("capacity %d, op %d: unexpected key %d in shard %d", capacity, i, key, shard)
+						}
+						residents++
+					}
+				}
+				require.Equal(t, len(m.objects), residents, "capacity %d, op %d: resident count", capacity, i)
 			}
-			require.Equal(t, len(m.objects), residents, "capacity %d, op %d: resident count", capacity, i)
-		}
+			require.Zero(t, misuse.Load())
+		})
 	}
-	require.Zero(t, misuse.Load())
 }

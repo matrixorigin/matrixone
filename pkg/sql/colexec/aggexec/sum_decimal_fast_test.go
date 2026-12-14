@@ -394,7 +394,7 @@ func TestSumDecimal64Fast_SetExtraInformation(t *testing.T) {
 
 	param := types.New(types.T_decimal64, 15, 2)
 	exec := newSumDecimal64FastExec(mp, true, AggIdOfSum, false, param)
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	exec.Free()
 }
 
@@ -425,7 +425,7 @@ func TestSumDecimal64Fast_Merge(t *testing.T) {
 	require.NoError(t, exec2.BatchFill(0, []uint64{1, 1}, []*vector.Vector{vec2}))
 
 	// Merge exec2's group 0 into exec1's group 0
-	require.NoError(t, exec1.Merge(exec2, 0, 0))
+	require.NoError(t, exec1.BatchMerge(exec2, 0, []uint64{1}))
 
 	vecs, err := exec1.Flush()
 	require.NoError(t, err)
@@ -611,7 +611,7 @@ func TestSumDecimal128Fast_SetExtraInformation(t *testing.T) {
 
 	param := types.New(types.T_decimal128, 38, 2)
 	exec := newSumDecimal128FastExec(mp, true, AggIdOfSum, false, param)
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	exec.Free()
 }
 
@@ -639,7 +639,7 @@ func TestSumDecimal128Fast_Merge(t *testing.T) {
 	require.NoError(t, exec2.GroupGrow(1))
 	require.NoError(t, exec2.BatchFill(0, []uint64{1, 1}, []*vector.Vector{vec2}))
 
-	require.NoError(t, exec1.Merge(exec2, 0, 0))
+	require.NoError(t, exec1.BatchMerge(exec2, 0, []uint64{1}))
 
 	vecs, err := exec1.Flush()
 	require.NoError(t, err)
@@ -935,7 +935,7 @@ func TestSumDecimal128Fast_BulkFillMerge(t *testing.T) {
 	require.NoError(t, right.GroupGrow(1))
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{leftVec}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{rightVec}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
 	vecs, err := left.Flush()
 	require.NoError(t, err)
@@ -1067,8 +1067,8 @@ func TestSumDecimal64Fast_BatchFillSlotInitialization(t *testing.T) {
 			exec, err := MakeAgg(mp, tc.id, false, param)
 			require.NoError(t, err)
 			t.Cleanup(exec.Free)
-			actual, ok := exec.(*sumDecimal64FastExec)
-			require.True(t, ok)
+			actual, ok := exec.(*groupAggExec)
+			require.True(t, ok && actual.def.Name == "sum_decimal64_fast")
 			require.NoError(t, actual.GroupGrow(765))
 
 			input := vector.NewVec(param, mp)
@@ -1114,8 +1114,8 @@ func TestSumDecimal64Fast_BatchFillMultiChunkInitialization(t *testing.T) {
 			exec, err := MakeAgg(mp, tc.id, false, param)
 			require.NoError(t, err)
 			t.Cleanup(exec.Free)
-			actual, ok := exec.(*sumDecimal64FastExec)
-			require.True(t, ok)
+			actual, ok := exec.(*groupAggExec)
+			require.True(t, ok && actual.def.Name == "sum_decimal64_fast")
 			require.NoError(t, actual.GroupGrow(AggBatchSize+1))
 			input := vector.NewVec(param, mp)
 			t.Cleanup(func() { input.Free(mp) })
