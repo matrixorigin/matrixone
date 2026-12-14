@@ -1,0 +1,118 @@
+name: Isolated PR 532 short Coverage and Race startup
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/cs-pr532-short-startup-once.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    env:
+      CONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+      CONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+      CONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+      CONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 4b8413ca5a7428303387bb9479989ce0cdd6c4fd
+          sparse-checkout: scripts
+          persist-credentials: false
+      - id: select
+        name: Read four sites and select one PR's 2 Coverage plus 1 Race
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=scripts python3 - <<'PY'
+          import json
+          import os
+          import time
+          from race_admission import Admission
+          from race_pr_capacity import SITES, snapshot
+
+          configs = {site: os.environ.get('CONFIG_' + site.upper(), '') for site in SITES}
+          if not all(configs.values()):
+              raise RuntimeError('missing read-only capacity kubeconfig')
+          capacity = snapshot(configs)
+          planner = Admission()
+          chosen = []
+          for kind in ('race', 'coverage', 'coverage'):
+              choice = planner.acquire(kind, capacity, now=time.time(), coverage_reserve=4)
+              if choice['action'] != 'dispatch':
+                  raise RuntimeError('insufficient 2+1 capacity: ' + choice['reason'])
+              chosen.append({'kind': kind, 'label': choice['pool']})
+          coverage = [item for item in chosen if item['kind'] == 'coverage']
+          for group, item in enumerate(coverage):
+              item['group'] = group
+          race = next(item for item in chosen if item['kind'] == 'race')
+          race['group'] = 0
+          jobs = coverage + [race]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('matrix=' + json.dumps(jobs, separators=(',', ':')) + '\n')
+          print('PR532_SHORT_PLAN ' + json.dumps(jobs, separators=(',', ':')), flush=True)
+          PY
+
+  startup:
+    needs: plan
+    if: needs.plan.result == 'success'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: Hold ${{ matrix.kind }}-${{ matrix.group }}
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 8
+    steps:
+      - name: Verify selected runner and hold for overlap, without UT
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.label }}
+          KIND: ${{ matrix.kind }}
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^cs-(jed|mty|mnl2|ruh)-nc-n[012](-pr)?-v1$ ]]
+          [[ "$RUNNER_NAME" == "$EXPECTED"-*-runner-* ]]
+          printf 'PR532_SHORT_START kind=%s group=%s runner=%s time=%s\n' "$KIND" "$GROUP" "$RUNNER_NAME" "$(date -u +%FT%TZ)"
+          sleep 90
+          printf 'PR532_SHORT_END kind=%s group=%s time=%s\n' "$KIND" "$GROUP" "$(date -u +%FT%TZ)"
+
+  verify:
+    needs: [plan, startup]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    steps:
+      - name: Verify three real jobs overlapped
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner, repo: context.repo.repo,
+              run_id: context.runId, per_page: 100
+            });
+            const held = jobs.filter(job => job.name.startsWith('Hold '));
+            if (held.length !== 3 || held.some(job => job.conclusion !== 'success')) {
+              throw new Error(`Expected three successful holds; got ${held.length}`);
+            }
+            const latestStart = Math.max(...held.map(job => Date.parse(job.started_at)));
+            const earliestEnd = Math.min(...held.map(job => Date.parse(job.completed_at)));
+            const overlapSeconds = Math.floor((earliestEnd - latestStart) / 1000);
+            core.info(`PR532_SHORT_OVERLAP seconds=${overlapSeconds} jobs=${held.map(job => job.name).join(',')}`);
+            await core.summary.addHeading('PR #532 short startup').addRaw(`Three real runner jobs overlapped for ${overlapSeconds} seconds. No UT ran.`).write();
+            if (overlapSeconds < 30) throw new Error('The three jobs did not overlap for 30 seconds');
