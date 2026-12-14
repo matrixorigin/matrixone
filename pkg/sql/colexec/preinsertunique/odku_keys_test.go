@@ -107,7 +107,7 @@ func TestODKUPhysicalKeyMapMatchesGeneric(t *testing.T) {
 								a.ctr.acceptedKeys[0].fixedKeys.Free(mp)
 							}
 							a.ctr.acceptedKeys[0].fixedKeys = nil
-							require.NoError(t, a.newODKUKeyStrMap(proc, &a.ctr.acceptedKeys[0]))
+							require.NoError(t, a.newODKUKeyStrMap(proc, &a.ctr.acceptedKeys[0], keys.Length()))
 						}
 						require.NoError(t, seedODKUKeyRows(proc, a, keys))
 						for row := range keys.Length() {

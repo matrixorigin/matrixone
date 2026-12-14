@@ -148,6 +148,11 @@ func (ht *Int64HashMap) InitWithAllocation(
 	mp *mpool.MPool,
 	account *AllocationAccountSelection,
 ) (err error) {
+	return ht.InitWithCapacity(mp, account, 0)
+}
+
+// InitWithCapacity uses rows only to size the initial cell block.
+func (ht *Int64HashMap) InitWithCapacity(mp *mpool.MPool, account *AllocationAccountSelection, rows int) (err error) {
 	if account != nil {
 		if err = account.validate(); err != nil {
 			return err
@@ -155,10 +160,10 @@ func (ht *Int64HashMap) InitWithAllocation(
 	}
 	ht.mp = mp
 	ht.account = account
-	ht.blockCellCntBits = kInitialCellCntBits
-	ht.cellCntMask = kInitialCellCnt - 1
+	ht.cellCnt = initialCellCount(rows, intCellSize)
+	ht.blockCellCntBits = powerOfTwoBits(ht.cellCnt)
+	ht.cellCntMask = ht.cellCnt - 1
 	ht.elemCnt = 0
-	ht.cellCnt = kInitialCellCnt
 	ht.version = 0
 
 	if ht.cells, err = ht.allocateCells(1, ht.blockCellCnt()); err != nil {
