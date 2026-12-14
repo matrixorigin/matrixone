@@ -107,7 +107,6 @@ pkg/sql/colexec/aggexec/avg_tw_cache2.go	makeAvgTwCacheExec	decimal	1	T_decimal2
 pkg/sql/colexec/aggexec/avg_tw_cache2.go	makeAvgTwCacheExec	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/capacity_preflight.go	distinctArgumentRowHash	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/capacity_preflight.go	distinctArgumentRowHash	vector	1	T_array_int8,T_array_uint8
-pkg/sql/colexec/aggexec/concat2.go	IsGroupConcatSupported	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/jsonagg2.go	appendJSONAggregateValue	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/jsonagg2.go	appendJSONAggregateValue	vector	1	T_array_float4,T_array_float8
 pkg/sql/colexec/aggexec/jsonagg2.go	buildValueByteJsonWithLocation	float	1	T_bf16,T_float16,T_float4,T_float8
