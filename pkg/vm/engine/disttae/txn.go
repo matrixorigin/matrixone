@@ -3080,7 +3080,7 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 			zap.String("txn", hex.EncodeToString(txn.op.Txn().ID)),
 		)
 	}
-	_, loadCleanupErr := txn.deleteLoadFiles(ctx, nil)
+	_, rollbackErr := txn.deleteLoadFiles(ctx, nil)
 	if len(txn.unpublishedRewrites) != 0 {
 		// All workers have joined. Never block the compaction lock on cleanup
 		// or reuse the canceled statement context for a compensating delete.
@@ -3094,8 +3094,24 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 		cancel()
 		if cleanupErr != nil {
 			logutil.Error("failed to delete unpublished rewrites", zap.Error(cleanupErr),
+				zap.String("txn", hex.EncodeToString(txn.op.Txn().ID)),
 				zap.Int("count", len(txn.unpublishedRewrites)))
-			loadCleanupErr = errors.Join(loadCleanupErr, cleanupErr)
+			txn.Lock()
+			primary := txn.compactionErr
+			txn.Unlock()
+			if original, ok := primary.(*moerr.Error); ok && rollbackErr == nil {
+				// The frontend returns the rollback error and classifies it
+				// by concrete type. Do not wrap or mutate the original.
+				annotated := *original
+				detail := original.Detail()
+				if detail != "" {
+					detail += "; "
+				}
+				annotated.SetDetail(detail + "failed to delete unpublished rewrites (see CN log)")
+				rollbackErr = &annotated
+			} else {
+				rollbackErr = errors.Join(primary, rollbackErr, cleanupErr)
+			}
 		}
 		txn.unpublishedRewrites = nil
 	}
@@ -3113,7 +3129,7 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 		}
 	}
 	txn.delTransaction()
-	return loadCleanupErr
+	return rollbackErr
 }
 
 func (txn *Transaction) delTransaction() {

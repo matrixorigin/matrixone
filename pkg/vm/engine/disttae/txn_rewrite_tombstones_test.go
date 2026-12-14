@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -143,6 +144,34 @@ func (f *rewriteGCWitness) Delete(ctx context.Context, names ...string) error {
 		f.deleted <- names
 	}
 	return err
+}
+
+func TestRewriteRollbackPreservesPrimaryError(t *testing.T) {
+	ctx := t.Context()
+	op, closeOp := client.NewTestTxnOperator(ctx)
+	t.Cleanup(closeOp)
+	if colexec.GetServer("") == nil {
+		server := colexec.NewServer("")
+		t.Cleanup(func() { runtime.ServiceRuntime("").CompareAndDeleteGlobalVariables(runtime.ColexecServer, server) })
+	}
+	primary := moerr.NewTxnWriteConflict(ctx, "rewrite conflict")
+	primary.SetDetail("original detail")
+	fs := &retryLoadCleanupFileService{FileService: newCleanFS(t), failures: 3}
+	txn := &Transaction{
+		engine:              &Engine{fs: fs},
+		op:                  op,
+		compactionErr:       primary,
+		unpublishedRewrites: []string{"pending"},
+	}
+	op.AddWorkspace(txn)
+	err := op.Rollback(ctx)
+	require.Equal(t, int32(3), fs.calls)
+	require.True(t, txn.removed)
+	require.Empty(t, txn.unpublishedRewrites)
+	require.True(t, moerr.IsMoErrCode(err, primary.ErrorCode()), "lost rewrite error: %v", err)
+	require.ErrorContains(t, err, primary.Error())
+	require.ErrorContains(t, err, "delete unpublished")
+	require.Equal(t, "original detail", primary.Detail())
 }
 
 func TestCloneRewriteFailureRequiresFullRollback(t *testing.T) {

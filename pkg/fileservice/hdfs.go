@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"net"
 	"net/url"
 	"os"
 	"path"
@@ -40,6 +41,7 @@ import (
 type HDFS struct {
 	name            string
 	client          *hdfs.Client
+	options         hdfs.ClientOptions
 	rootPath        string
 	perfCounterSets []*perfcounter.CounterSet
 }
@@ -73,7 +75,7 @@ func NewHDFS(
 		return nil, err
 	}
 
-	client, err := hdfs.NewClient(hdfs.ClientOptions{
+	options := hdfs.ClientOptions{
 		Addresses: []string{
 			u.Host,
 		},
@@ -82,7 +84,8 @@ func NewHDFS(
 		DatanodeDialFunc:             httpDialer.DialContext,
 		KerberosServicePrincipleName: args.KerberosServicePrincipleName,
 		KerberosClient:               kerberosClient,
-	})
+	}
+	client, err := hdfs.NewClient(options)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +98,7 @@ func NewHDFS(
 	ret := &HDFS{
 		name:            args.Name,
 		client:          client,
+		options:         options,
 		rootPath:        rootPath,
 		perfCounterSets: perfCounterSets,
 	}
@@ -123,6 +127,26 @@ func NewHDFS(
 
 var _ ObjectStorage = new(HDFS)
 
+// Remove has no context and serializes NameNode RPCs on the client. Use one
+// private client per cleanup batch: neither waiting for the shared RPC lock
+// nor setting a deadline on other users' sockets is safe during rollback.
+func (h *HDFS) newCleanupClient(ctx context.Context, deadline time.Time) (*hdfs.Client, error) {
+	opts := h.options
+	dial := opts.NamenodeDialFunc
+	opts.NamenodeDialFunc = func(_ context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	return hdfs.NewClient(opts)
+}
+
 func (h *HDFS) Delete(ctx context.Context, keys ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -133,11 +157,23 @@ func (h *HDFS) Delete(ctx context.Context, keys ...string) error {
 	}, h.perfCounterSets...)
 
 	report := GetFileServicePolicy(ctx).Any(ReportDeleteErrors)
+	client := h.client
+	if deadline, ok := ctx.Deadline(); report && ok && len(keys) != 0 {
+		var err error
+		client, err = h.newCleanupClient(ctx, deadline)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+	}
 	var firstErr error
 	for _, key := range keys {
 		_, err := DoWithRetryContext(ctx, "HDFS: delete", func() (bool, error) {
-			return true, h.client.Remove(h.keyToPath(key))
+			return true, client.Remove(h.keyToPath(key))
 		}, maxRetryAttemps, IsRetryableError)
+		if report && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err == nil || (report && os.IsNotExist(err)) {
 			continue
 		}
