@@ -397,7 +397,10 @@ func (s *service) registerExecutorsLocked() {
 
 	s.task.runner.RegisterExecutor(
 		task.TaskCode_SQLTask,
-		taskservice.NewSQLTaskExecutor(ieFactory, ts, s.cfg.UUID).TaskExecutor(),
+		taskservice.NewSQLTaskExecutor(ieFactory, ts, s.cfg.UUID).
+			WithTenantCatalog(func(ctx context.Context, id uint32) (func(), error) {
+				return engine.AcquireTenantCatalog(ctx, s.storeEngine, id)
+			}).TaskExecutor(),
 	)
 	s.task.runner.RegisterExecutor(
 		task.TaskCode_DataBranchLineageGC,

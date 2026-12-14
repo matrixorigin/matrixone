@@ -37,9 +37,16 @@ import (
 const sqlTaskGateTimeout = 30 * time.Second
 
 type SQLTaskExecutor struct {
-	ieFactory   func() ie.InternalExecutor
-	taskService TaskService
-	runnerCN    string
+	ieFactory      func() ie.InternalExecutor
+	taskService    TaskService
+	runnerCN       string
+	acquireCatalog func(context.Context, uint32) (func(), error)
+}
+
+// WithTenantCatalog supplies the catalog lifetime normally owned by a login.
+func (e *SQLTaskExecutor) WithTenantCatalog(acquire func(context.Context, uint32) (func(), error)) *SQLTaskExecutor {
+	e.acquireCatalog = acquire
+	return e
 }
 
 func NewSQLTaskExecutor(
@@ -261,18 +268,14 @@ func (e *SQLTaskExecutor) executeContext(ctx context.Context, spec *task.SQLTask
 			}
 			return err
 		}
-		allowed, err := e.evaluateGate(ctx, sqlTask)
+		allowed, err := e.executeAttempt(ctx, sqlTask, &run)
 		if err == nil && !allowed {
 			run.Status = SQLTaskStatusSkipped
 			run.GateResult = false
 			freezeSQLTaskRun(&run, nil, false)
 			return e.publishSQLTaskResult(service, credit, claim, run, SQLTaskReceiptTerminal, nil)
 		}
-		if err != nil {
-			run.GateResult = false
-		} else if err = ctx.Err(); err == nil {
-			run.RowsAffected, err = e.executeStatements(ctx, sqlTask)
-		}
+		run.GateResult = allowed
 		if err == nil {
 			run.Status = SQLTaskStatusSuccess
 			freezeSQLTaskRun(&run, nil, false)
@@ -412,6 +415,26 @@ func (e *sqlTaskUnknownCommitError) As(target any) bool {
 
 func attachSQLTaskContext(ctx context.Context, sqlTask SQLTask) context.Context {
 	return defines.AttachAccount(ctx, sqlTask.AccountID, sqlTask.CreatorUserID, sqlTask.CreatorRoleID)
+}
+
+func (e *SQLTaskExecutor) executeAttempt(ctx context.Context, sqlTask SQLTask, run *SQLTaskRun) (bool, error) {
+	if e.acquireCatalog != nil {
+		acquireCtx, cancel := context.WithTimeoutCause(ctx, sqlTaskGateTimeout, moerr.CauseInternalExecutorQuery)
+		release, err := e.acquireCatalog(acquireCtx, sqlTask.AccountID)
+		cancel()
+		if err != nil {
+			return false, err
+		}
+		defer release()
+	}
+	allowed, err := e.evaluateGate(ctx, sqlTask)
+	if err != nil || !allowed {
+		return false, err
+	}
+	if err = ctx.Err(); err == nil {
+		run.RowsAffected, err = e.executeStatements(ctx, sqlTask)
+	}
+	return true, err
 }
 
 func (e *SQLTaskExecutor) evaluateGate(ctx context.Context, sqlTask SQLTask) (bool, error) {

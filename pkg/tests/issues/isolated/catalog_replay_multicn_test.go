@@ -124,7 +124,30 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 	require.NoError(t, reader.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='mixed_b'").Scan(&id))
 	cold := lazy.RawService().(cnservice.Service).GetEngine().(*disttae.Engine).PushClient()
 	require.False(t, cold.CanServeAccount(id, types.MaxTs().ToTimestamp()))
+	cn := full.RawService().(cnservice.Service)
+	push := cn.GetEngine().(*disttae.Engine).PushClient()
+	reconnected := make(chan struct{}, 1)
+	push.SetReconnectHandler(func() {
+		select {
+		case reconnected <- struct{}{}:
+		default:
+		}
+	})
+	defer push.SetReconnectHandler(nil)
+	require.NoError(t, push.Disconnect())
+	select {
+	case <-reconnected:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, checkLogtailResumed(ctx, cn))
+	check("after_start", 1)
+	check("before_start", 0)
+	require.False(t, cold.CanServeAccount(id, types.MaxTs().ToTimestamp()))
+
 	t.Run("sys show accounts requires a full CN", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
 		for _, query := range []string{"show accounts", "show accounts like 'mixed_b'", "show accounts like 'mixed_a'"} {
 			_, err := sys.ExecContext(ctx, query)
 			require.ErrorContains(t, err, "SHOW ACCOUNTS for sys requires a full catalog CN")
@@ -152,28 +175,10 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 		onlyAccount(reader, "show accounts like 'mixed_b'", "mixed_b")
 		onlyAccount(a, "show accounts", "mixed_a")
 	})
-	cn := full.RawService().(cnservice.Service)
-	push := cn.GetEngine().(*disttae.Engine).PushClient()
-	reconnected := make(chan struct{}, 1)
-	push.SetReconnectHandler(func() {
-		select {
-		case reconnected <- struct{}{}:
-		default:
-		}
-	})
-	defer push.SetReconnectHandler(nil)
-	require.NoError(t, push.Disconnect())
-	select {
-	case <-reconnected:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	require.NoError(t, checkLogtailResumed(ctx, cn))
-	check("after_start", 1)
-	check("before_start", 0)
-	require.False(t, cold.CanServeAccount(id, types.MaxTs().ToTimestamp()))
 
 	t.Run("failed activation does not resurrect a dropped database", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
 		b := open("mixed_b#root#accountadmin", full)
 		execSQLRequire(t, ctx, b, "create database transient_db")
 		_, err := cold.AcquireLogtailReadBarrier(ctx)
@@ -231,6 +236,8 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 	})
 
 	t.Run("idle catalog rebuild sees replacement schema", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
 		require.True(t, cold.CanServeAccount(owner, types.MaxTs().ToTimestamp()))
 		execSQLRequire(t, ctx, a, "insert into mixed.after_start values(17)")
 		execSQLRequire(t, ctx, a, "create snapshot mixed_before_replace for account")
@@ -263,6 +270,8 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 	})
 
 	t.Run("restore reads the dropped source without reviving it", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
 		execSQLRequire(t, ctx, reader, "create account history_src admin_name 'root' identified by '111'")
 		execSQLRequire(t, ctx, reader, "create account history_dst admin_name 'root' identified by '111'")
 		source := open("history_src#root#accountadmin", lazy)
@@ -325,6 +334,8 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 	})
 
 	t.Run("cold catalog matches full after flush and DDL", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
 		execSQLRequire(t, ctx, reader, "create account gap_owner admin_name 'root' identified by '111'")
 		writer := open("gap_owner#root#accountadmin", full)
 		execSQLRequire(t, ctx, writer, "create database gapdb")
@@ -392,7 +403,7 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 	})
 
 	t.Run("foreign publication keeps its source across reconnect", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 		defer cancel()
 		execSQLRequire(t, ctx, reader, "create account pin_owner admin_name 'root' identified by '111'")
 		writer := open("pin_owner#root#accountadmin", full)
@@ -458,7 +469,22 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 		require.Equal(t, 1, pubs)
 		_, err := sys.ExecContext(ctx, "alter publication pinned_pub table missing_table")
 		require.ErrorContains(t, err, "table 'missing_table' not exists")
+		execSQLRequire(t, ctx, sys, "create publication coverage_pub database pin_db account pin_owner")
+		execSQLRequire(t, ctx, sys, "create database pin_db")
+		execSQLRequire(t, ctx, sys, "create table pin_db.unrelated(k int)")
 		require.Eventually(t, func() bool { return cold.DebugCatalogAccountState(source).State == "evicted" }, 10*time.Second, 25*time.Millisecond)
+		rows, err := sys.QueryContext(ctx, "show publication coverage coverage_pub")
+		require.NoError(t, err)
+		defer rows.Close()
+		var names []string
+		for rows.Next() {
+			var database, name string
+			require.NoError(t, rows.Scan(&database, &name))
+			require.Equal(t, "pin_db", database)
+			names = append(names, name)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, []string{"*", "t"}, names)
 	})
 }
 

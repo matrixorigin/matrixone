@@ -37,6 +37,8 @@ full CN 向同一 TN 发普通订阅，启动和重连均不按账户过滤回�
 7. **只落在三张 catalog 系统表**：`mo_database`/`mo_tables`/`mo_columns`，不污染普通表。
 8. **失败不发布 ready**：tail apply、barrier、replay、drain 任一失败都不能成功完成 activation。重连前的 seq 不能将新连接的 account 标记 ready。
 9. **共享 sender 不等慢客户端**：activation response 采用与 subscription/update 相同的非等待队列准入；队列满时释放 response 并触发该 session 重连。
+10. **冷激活失败按账户处理**：TN 收集失败只返回带账户 ID、seq 和 failure 的响应，不带水位和数据。CN 不发布 ready，按原有重试策略处理。若替换的是已订阅账户，可能已截留正常推送，或失败响应无法入队，则仍重连。过滤缩小的历史在入队前独立编码，立即释放全租户原始批次。
+11. **无登录任务**：定时 SQL 任务在每轮执行前持有定义者租户的目录，覆盖条件判断和全部语句，结束或失败时归还。发布覆盖查询按持久化的物理源库身份列举表，不以发布者的同名库代替。
 
 ---
 

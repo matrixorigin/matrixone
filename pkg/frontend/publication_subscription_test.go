@@ -2515,6 +2515,7 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 			ctx = defines.AttachAccount(ctx, tc.tenantID, rootID, moAdminRoleID)
 
 			results := [][]interface{}{
+				newCheckColResult(ctrl, false), // no extra column on legacy schemas
 				newCheckColResult(ctrl, tc.newSchema),
 				newPubResult(ctrl, tc.pubs, tc.newSchema),
 			}

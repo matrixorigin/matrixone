@@ -55,11 +55,12 @@ const (
 	getAccountIdNamesSql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1"
 	// pub
 	insertIntoMoPubsFormat         = `insert into mo_catalog.mo_pubs (account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, owner, creator, comment%s) values (%d, '%s', '%s', '%s', %d, %t, '%s', '%s', now(), %d, %d, '%s'%s);`
-	getAllPubInfoSql               = "select account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs"
+	getAllPubInfoSql               = "select " + pubInfoColumns + " from mo_catalog.mo_pubs"
+	getAllPubInfoWithExtraSQL      = "select " + pubInfoColumns + ", cast(extra as varchar) from mo_catalog.mo_pubs"
 	getPubInfoSqlOld               = "select account_id, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where account_id = %d"
 	pubInfoColumns                 = "account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment"
 	getPubInfoSql                  = "select " + pubInfoColumns + " from mo_catalog.mo_pubs where account_id = %d"
-	getPubInfoWithExtraSQL         = "select " + pubInfoColumns + ", cast(extra as varchar) from mo_catalog.mo_pubs where account_id = %d"
+	getPubInfoWithExtraSQL         = getAllPubInfoWithExtraSQL + " where account_id = %d"
 	updatePubInfoFormat            = `update mo_catalog.mo_pubs set account_list = '%s', comment = '%s'%s, update_time = now(), table_list = '%s' where account_id = %d and pub_name = '%s';`
 	updatePubInfoAccountListFormat = `update mo_catalog.mo_pubs set account_list = '%s' where account_id = %d and pub_name = '%s';`
 	dropPubFormat                  = `delete from mo_catalog.mo_pubs where account_id = %d and pub_name = '%s';`
@@ -1481,15 +1482,26 @@ var getPubInfo = func(ctx context.Context, bh BackgroundExec, pubName string) (p
 // primary key of mo_pubs is (account_id, pub_name)) but not across accounts, so
 // callers must resolve which same-named publication applies to them.
 func getPubInfosByName(ctx context.Context, bh BackgroundExec, pubName string) (pubInfos []*pubsub.PubInfo, err error) {
-	accountNameColExists, err := checkColExists(ctx, bh, "mo_catalog", "mo_pubs", "account_name")
+	withExtra, err := checkColExists(ctx, bh, "mo_catalog", "mo_pubs", "extra")
 	if err != nil {
 		return
+	}
+	accountNameColExists := withExtra
+	if !withExtra {
+		accountNameColExists, err = checkColExists(ctx, bh, "mo_catalog", "mo_pubs", "account_name")
+		if err != nil {
+			return
+		}
 	}
 
 	// Query by pub_name only, without account_id filter
 	var sql string
 	if accountNameColExists {
-		sql = getAllPubInfoSql + fmt.Sprintf(" where pub_name = '%s'", sanitizeSQLInput(pubName))
+		sql = getAllPubInfoSql
+		if withExtra {
+			sql = getAllPubInfoWithExtraSQL
+		}
+		sql += fmt.Sprintf(" where pub_name = '%s'", sanitizeSQLInput(pubName))
 	} else {
 		// For old schema without account_name column
 		sql = "select account_id, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs" +
@@ -1507,7 +1519,7 @@ func getPubInfosByName(ctx context.Context, bh BackgroundExec, pubName string) (
 	}
 
 	if accountNameColExists {
-		if pubInfos, err = extractPubInfosFromExecResult(ctx, erArray); err != nil {
+		if pubInfos, err = extractPublicationRows(ctx, erArray, withExtra); err != nil {
 			return
 		}
 	} else {
@@ -2565,8 +2577,19 @@ func doShowPublicationCoverage(ctx context.Context, ses *Session, spc *tree.Show
 		// If table_list is "*", query all tables from mo_tables
 		// For account level, we don't query tables since dbName is "*"
 		if !isAccountLevel {
-			if tenantInfo.TenantID != pubInfo.PubAccountId {
-				releaseTarget, err := acquireAccountCatalog(ctx, ses, pubInfo.PubAccountId)
+			owner := pubInfo.PubAccountId
+			var pin publicationCatalogPin
+			defer pin.close()
+			dbFilter := ""
+			if pubInfo.DbId != 0 {
+				owner, err = pin.authorizedSource(ctx, bh, pubInfo, pubInfo.PubAccountId)
+				if err != nil {
+					return err
+				}
+				dbFilter = fmt.Sprintf(" AND reldatabase_id = %d", pubInfo.DbId)
+			}
+			if tenantInfo.TenantID != owner && pin.release == nil {
+				releaseTarget, err := acquireAccountCatalog(ctx, ses, owner)
 				if err != nil {
 					return err
 				}
@@ -2574,8 +2597,8 @@ func doShowPublicationCoverage(ctx context.Context, ses *Session, spc *tree.Show
 			}
 			systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 			querySQL := fmt.Sprintf(
-				`SELECT relname FROM mo_catalog.mo_tables WHERE reldatabase = '%s' AND account_id = %d AND relkind != '%s' ORDER BY relname`,
-				dbName, pubInfo.PubAccountId, catalog.SystemViewRel,
+				`SELECT relname FROM mo_catalog.mo_tables WHERE reldatabase = %s AND account_id = %d%s AND relkind != '%s' ORDER BY relname`,
+				sqlquote.String(dbName), owner, dbFilter, catalog.SystemViewRel,
 			)
 
 			bh.ClearExecResultSet()
@@ -3462,33 +3485,30 @@ func (p *publicationCatalogPin) checkPublicationForSubscriber(ctx context.Contex
 			}
 			defer releaseTarget()
 		}
-		// A hint selects the catalog to activate, not the database or its grants.
-		sourceAccountID, _, dbErr := p.resolvePublicationDatabaseByID(newCtx, bh, pubInfo.DbName, pubInfo.DbId, uint32(accId), pubInfo.SubAccountsStr, pubInfo.SourceAccountID)
+		sourceAccountID, dbErr := p.authorizedSource(newCtx, bh, pubInfo, uint32(accId))
 		if dbErr != nil {
 			err = dbErr
-			return
-		}
-		resolvePhysicalSource := pubsub.PublicationSourceOwnerAuthorized(uint32(accId), sourceAccountID, false)
-		if !resolvePhysicalSource {
-			admitted, admErr := publicationTargetsAdmitForeignSource(newCtx, bh, pubInfo, sourceAccountID)
-			if admErr != nil {
-				err = admErr
-				return
-			}
-			resolvePhysicalSource = pubsub.PublicationSourceOwnerAuthorized(uint32(accId), sourceAccountID, admitted)
-		}
-		if !resolvePhysicalSource {
-			// Keeping the publisher identity would silently resolve a
-			// same-named database of the publisher instead of the persisted
-			// source, so the unauthorized row fails closed with the stable
-			// authorization error on every statement path (query, USE, SHOW,
-			// clone) and subscription admission alike.
-			err = publicationForeignSourceUnauthorizedError(newCtx, uint32(accId), sourceAccountID, pubInfo.DbName)
 			return
 		}
 		subMeta.AccountId = int32(sourceAccountID)
 	}
 	return
+}
+
+// A hint selects the catalog to activate, not the database or its grants.
+func (p *publicationCatalogPin) authorizedSource(ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, publisher uint32) (uint32, error) {
+	owner, _, err := p.resolvePublicationDatabaseByID(ctx, bh, pub.DbName, pub.DbId, publisher, pub.SubAccountsStr, pub.SourceAccountID)
+	if err != nil || pubsub.PublicationSourceOwnerAuthorized(publisher, owner, false) {
+		return owner, err
+	}
+	admitted, err := publicationTargetsAdmitForeignSource(ctx, bh, pub, owner)
+	if err != nil {
+		return 0, err
+	}
+	if !pubsub.PublicationSourceOwnerAuthorized(publisher, owner, admitted) {
+		return 0, publicationForeignSourceUnauthorizedError(ctx, publisher, owner, pub.DbName)
+	}
+	return owner, nil
 }
 
 // checkSubscriptionValidForCreate is the admission path of CREATE DATABASE

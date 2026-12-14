@@ -31,6 +31,41 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSQLTaskCatalogLifetime(t *testing.T) {
+	task := SQLTask{AccountID: 42, GateCondition: "1", SQLBody: "select 1; select 2"}
+	var held bool
+	fake := &fakeInternalExecutor{
+		queryValues: []any{true, false},
+		queryHook:   func(context.Context, string, ie.SessionOverrideOptions) { require.True(t, held) },
+		execHook: func(context.Context, string, ie.SessionOverrideOptions) error {
+			require.True(t, held)
+			return nil
+		},
+	}
+	exec := NewSQLTaskExecutor(func() ie.InternalExecutor { return fake }, nil, "cn")
+	var acquireErr error
+	exec.WithTenantCatalog(func(ctx context.Context, id uint32) (func(), error) {
+		require.Equal(t, task.AccountID, id)
+		require.False(t, held)
+		if acquireErr != nil {
+			return nil, acquireErr
+		}
+		held = true
+		return func() { held = false }, nil
+	})
+	for _, want := range []bool{true, false} {
+		allowed, err := exec.executeAttempt(t.Context(), task, &SQLTaskRun{})
+		require.NoError(t, err)
+		require.Equal(t, want, allowed)
+		require.False(t, held)
+	}
+	acquireErr = context.DeadlineExceeded
+	_, err := exec.executeAttempt(t.Context(), task, &SQLTaskRun{})
+	require.ErrorIs(t, err, acquireErr)
+	require.Len(t, fake.querySQLs, 2)
+	require.Len(t, fake.execSQLs, 2)
+}
+
 func TestSQLTaskExecutorExecuteContext(t *testing.T) {
 	store := NewMemTaskStorage().(*memTaskStorage)
 	ts := NewTaskService(runtime.DefaultRuntime(), store)
