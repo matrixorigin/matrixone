@@ -260,7 +260,7 @@ func (s *States) Pos(group uint64) (chunk int, row int) {
 func (s *States) Object(chunk, row int) (AggObject, error) {
 	st := &s.ae.state[chunk]
 	if obj := st.objects[row]; obj != nil {
-		return obj.(AggObject), nil
+		return obj, nil
 	}
 	if obj, ok := s.ae.pendingObjects[objectKey(chunk, uint16(row))]; ok {
 		delete(s.ae.pendingObjects, objectKey(chunk, uint16(row)))
@@ -272,7 +272,7 @@ func (s *States) Object(chunk, row int) (AggObject, error) {
 		return nil, err
 	}
 	st.objects[row] = obj
-	return obj.(AggObject), nil
+	return obj, nil
 }
 
 // ReservedObject returns, in a ReserveFill or ReserveMerge, the object of
@@ -287,7 +287,7 @@ func (s *States) ReservedObject(group uint64) (AggObject, error) {
 		return nil, mpool.ErrAllocationAccountInvariant
 	}
 	if obj := state.objects[y]; obj != nil {
-		return obj.(AggObject), nil
+		return obj, nil
 	}
 	if obj, ok := s.ae.pendingObjects[objectKey(x, y)]; ok {
 		return obj, nil
@@ -299,7 +299,7 @@ func (s *States) ReservedObject(group uint64) (AggObject, error) {
 // none.
 func (s *States) PeekObject(chunk, row int) AggObject {
 	if obj := s.ae.state[chunk].objects[row]; obj != nil {
-		return obj.(AggObject)
+		return obj
 	}
 	return nil
 }
