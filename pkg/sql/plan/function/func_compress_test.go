@@ -19,23 +19,30 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"math"
 	"math/rand"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	releasedflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
+// Generate released frames solely to exercise the legacy read path.
+func compressLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return compressVector(parameters, result, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
+		return releasedflate.NewWriter(dst), nil
+	})
+}
+
 // Digests generated independently using Go 1.26.4 compress/flate and
 // klauspost/compress v1.18.7 level 6, each with the SQL length prefix.
 func TestSQLCompressionFrames(t *testing.T) {
-	released, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, 3))
-	require.True(t, ok)
-	legacyEncoder, _, _, _ := released.GetExecuteMethod()
 	random := make([]byte, 65535)
 	_, _ = rand.New(rand.NewSource(33557)).Read(random)
 	corpus := [][]byte{
@@ -52,7 +59,7 @@ func TestSQLCompressionFrames(t *testing.T) {
 		encode executeLogicOfOverload
 		hashes []string
 	}{
-		{"released COMPRESS", legacyEncoder, []string{
+		{"released COMPRESS", compressLegacy, []string{
 			"b34548a3e796e3b9a4a17c8d2cc680206d8a79573edfbfa5510e7c7ae3fedca8",
 			"aa7fc23ae6bd2c9a8a35056e4d0fd3929bf7c4a43b43037852244c486672af02",
 			"06565a0646efcc471e67cb6acbc77d5e804fb6adefc25adc187625468d956942",
@@ -79,11 +86,14 @@ func TestSQLCompressionFrames(t *testing.T) {
 			}
 			encoded := compressionResult(t, proc, tc.encode, input)
 			decoded := compressionResult(t, proc, UncompressV2, encoded)
+			mysqlDecoded := compressionResult(t, proc, Uncompress, encoded)
 			require.Equal(t, len(corpus), encoded.Length())
 			require.Equal(t, len(corpus), decoded.Length())
 			for row, hash := range tc.hashes {
 				require.False(t, encoded.IsNull(uint64(row)), "row %d", row)
 				require.Equal(t, hash, fmt.Sprintf("%x", sha256.Sum256(encoded.GetBytesAt(row))), "row %d", row)
+				require.False(t, mysqlDecoded.IsNull(uint64(row)), "row %d", row)
+				require.True(t, bytes.Equal(corpus[row], mysqlDecoded.GetBytesAt(row)), "row %d", row)
 				require.False(t, decoded.IsNull(uint64(row)), "row %d", row)
 				require.True(t, bytes.Equal(corpus[row], decoded.GetBytesAt(row)), "row %d", row)
 			}
@@ -182,33 +192,54 @@ func compressionResult(t *testing.T, proc *process.Process, fn executeLogicOfOve
 }
 
 func TestSQLCompressionOverloadContract(t *testing.T) {
+	standard := []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob}
 	for _, function := range []struct {
-		name  string
-		id    int32
-		first int32
+		name string
+		id   int32
+		args []types.T
 	}{
-		{"compress", 387, 4}, {"uncompress", 388, 4}, {"compress_v2", 639, 0}, {"uncompress_v2", 640, 0},
+		{"compress", 387, standard},
+		{"uncompress", 388, []types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text}},
+		{"compress_v2", 639, standard},
+		{"uncompress_v2", 640, standard},
 	} {
-		for i, oid := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
+		require.Len(t, allSupportedFunctions[function.id].Overloads, 4)
+		for i, oid := range function.args {
 			f, err := GetFunctionByName(t.Context(), function.name, []types.Type{oid.ToType()})
 			require.NoError(t, err)
-			require.Equal(t, encodeOverloadID(function.id, function.first+int32(i)), f.GetEncodedOverloadID())
+			id := encodeOverloadID(function.id, int32(i))
+			require.Equal(t, id, f.GetEncodedOverloadID())
 			require.Equal(t, types.T_blob.ToType(), f.GetReturnType())
+			registered, ok := GetFunctionByIdWithoutError(id)
+			require.True(t, ok)
+			require.Equal(t, []types.T{oid}, registered.args)
+			require.Equal(t, types.T_blob, registered.retType(nil).Oid)
 		}
 	}
 }
 
 func TestReleasedCompressionOverloads(t *testing.T) {
-	for i, oid := range []types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text} {
-		old, ok := GetFunctionByIdWithoutError(encodeOverloadID(388, int32(i)))
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	input, err := vector.NewConstBytes(types.T_blob.ToType(), bytes.Repeat([]byte("A"), 40), 1, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { input.Free(proc.Mp()) })
+	legacy, err := vector.NewConstBytes(types.T_blob.ToType(), []byte(releasedRepeatAFrame), 1, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { legacy.Free(proc.Mp()) })
+	for i := int32(0); i < 4; i++ {
+		encoder, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, i))
 		require.True(t, ok)
-		require.Equal(t, []types.T{oid}, old.args)
-		require.Equal(t, types.T_varchar, old.retType(nil).Oid)
-	}
-	for i, oid := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
-		old, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, int32(i)))
+		encode, _, _, _ := encoder.GetExecuteMethod()
+		encoded := compressionResult(t, proc, encode, input)
+		raw, err := mysqlUncompress(encoded.GetBytesAt(0), types.MaxBlobLen)
+		require.NoError(t, err)
+		require.Equal(t, input.GetBytesAt(0), raw)
+		decoder, ok := GetFunctionByIdWithoutError(encodeOverloadID(388, i))
 		require.True(t, ok)
-		require.Equal(t, []types.T{oid}, old.args)
-		require.Equal(t, types.T_blob, old.retType(nil).Oid)
+		decode, _, _, _ := decoder.GetExecuteMethod()
+		for _, frame := range []*vector.Vector{legacy, encoded} {
+			require.Equal(t, raw, compressionResult(t, proc, decode, frame).GetBytesAt(0))
+		}
 	}
 }

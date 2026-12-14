@@ -79,8 +79,14 @@ func wkbConstructor(id int, fn executeLogicOfOverload) FuncNew {
 
 func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
 	// Overload order is part of the catalog format.
-	overloads := make([]overload, 0, 4)
-	for i, typ := range [...]types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
+	inputs := [...]types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob}
+	// UNCOMPRESS has always placed BLOB first. Both V2 functions use
+	// COMPRESS order. Keep the four ordinals readable across branches.
+	if id == UNCOMPRESS {
+		inputs = [...]types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text}
+	}
+	overloads := make([]overload, 0, len(inputs))
+	for i, typ := range inputs {
 		overloads = append(overloads, overload{
 			overloadId: i,
 			args:       []types.T{typ},
@@ -95,34 +101,6 @@ func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
 		checkFn:    fixedTypeMatch,
 		Overloads:  overloads,
 	}
-}
-
-// Released 4.2 generated columns and indexes persist overload IDs. Keep
-// the old encoder and result types at slots 0..3. Bind new SQL to the
-// MySQL binary functions at slots 4..7, leaving both V2 functions intact.
-func mysqlCompressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
-	current := compressionBuiltin(id, fn)
-	legacy := compressionBuiltin(id, compressLegacy)
-	if id == UNCOMPRESS {
-		for i, typ := range [...]types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text} {
-			legacy.Overloads[i].args = []types.T{typ}
-			legacy.Overloads[i].retType = func([]types.Type) types.Type { return types.T_varchar.ToType() }
-			legacy.Overloads[i].newOp = func() executeLogicOfOverload { return Uncompress }
-		}
-	}
-	first := len(legacy.Overloads)
-	for i := range current.Overloads {
-		current.Overloads[i].overloadId += first
-	}
-	current.Overloads = append(legacy.Overloads, current.Overloads...)
-	current.checkFn = func(overloads []overload, inputs []types.Type) checkResult {
-		match := fixedTypeMatch(overloads[first:], inputs)
-		if match.status == succeedMatched || match.status == succeedWithCast {
-			match.idx += first
-		}
-		return match
-	}
-	return current
 }
 
 var supportedStringBuiltIns = []FuncNew{
@@ -3460,8 +3438,8 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	mysqlCompressionBuiltin(COMPRESS, Compress),
-	mysqlCompressionBuiltin(UNCOMPRESS, Uncompress),
+	compressionBuiltin(COMPRESS, Compress),
+	compressionBuiltin(UNCOMPRESS, Uncompress),
 	compressionBuiltin(COMPRESS_V2, CompressV2),
 	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),
 
