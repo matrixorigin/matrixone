@@ -1430,3 +1430,36 @@ func TestPing(t *testing.T) {
 		assert.NoError(t, c.Ping(ctx, testAddr))
 	})
 }
+
+func TestRPCServerListenerLifetime(t *testing.T) {
+	for _, start := range []bool{false, true} {
+		name := "beforeStart"
+		if start {
+			name = "afterStart"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, err := NewRPCServer("listener-lifetime", "127.0.0.1:0", newTestCodec())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+			addr := s.(*server).listener.Addr().String()
+			if start {
+				require.NoError(t, s.Start())
+			}
+			// A plain listener does not opt into Goetty's SO_REUSEPORT.
+			if other, err := net.Listen("tcp4", addr); err == nil {
+				_ = other.Close()
+				t.Fatal("constructor did not reserve the address")
+			}
+			done := make(chan error, 2)
+			for range 2 {
+				go func() { done <- s.Close() }()
+			}
+			require.NoError(t, <-done)
+			require.NoError(t, <-done)
+			require.ErrorIs(t, s.Start(), net.ErrClosed)
+			rebound, err := net.Listen("tcp4", addr)
+			require.NoError(t, err)
+			require.NoError(t, rebound.Close())
+		})
+	}
+}
