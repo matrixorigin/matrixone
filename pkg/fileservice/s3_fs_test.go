@@ -2376,17 +2376,23 @@ func TestS3FSReadFullObjectToDiskCacheStreamingErrorAfterCapture(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			pr, pw := io.Pipe()
-			fail := sync.OnceFunc(func() { _ = pw.CloseWithError(errors.New("source failed")) })
-			defer fail()
-			go func() { _, _ = pw.Write([]byte(tc.written)) }()
+			prefixWritten := make(chan struct{})
+			fail := make(chan struct{})
 			cache, vector, done := streamFillOn(t, ctx, g, func(fillCtx context.Context, _ *int64, _ *int64) (io.ReadCloser, error) {
-				go func() {
-					<-fillCtx.Done()
-					_ = pw.CloseWithError(fillCtx.Err())
-				}()
-				return pr, nil
+				// The downloader writes each chunk and publishes its progress
+				// before reading again. Only then can we inject the failure.
+				tail := readerFunc(func([]byte) (int, error) {
+					close(prefixWritten)
+					select {
+					case <-fail:
+						return 0, errors.New("source failed")
+					case <-fillCtx.Done():
+						return 0, fillCtx.Err()
+					}
+				})
+				return io.NopCloser(io.MultiReader(strings.NewReader(tc.written), tail)), nil
 			})
+			waitClosed(t, prefixWritten, "download prefix")
 			if tc.full {
 				select {
 				case err := <-done:
@@ -2405,7 +2411,7 @@ func TestS3FSReadFullObjectToDiskCacheStreamingErrorAfterCapture(t *testing.T) {
 				if !tc.full {
 					require.NoError(t, waitResult(t, done))
 				}
-				fail()
+				close(fail)
 				if tc.full {
 					require.NoError(t, waitResult(t, done))
 				}
