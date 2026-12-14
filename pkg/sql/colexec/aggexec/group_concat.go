@@ -38,10 +38,10 @@ import (
 // appendPayloadField's: a not-NULL byte, a native-endian uint32 length and the
 // bytes. A row with a NULL concatenated argument saves nothing.
 //
-// Under DISTINCT without an ORDER BY the executor keeps each distinct entry
-// once (EncodeDistinct): the entry is the concatenated fields alone, and the
-// source row is its tag. Under DISTINCT with an ORDER BY every row is kept,
-// and Final keeps the first of each value in the order.
+// Under DISTINCT the executor keeps each distinct entry once
+// (EncodeDistinct): the entry has no source row, which is its tag instead,
+// the first row of the entry. With an ORDER BY a value can come with several
+// order keys, so Final keeps the first of each value in the order.
 //
 // The source row numbers the truncation warnings of a grouped query. The
 // group operator gives each batch its first row (SetGroupConcatInputRowBase);
@@ -193,7 +193,7 @@ func groupConcatDef(args []types.Type, separator string) (*AggregateDef, error) 
 		Result: GroupConcatReturnType(args),
 		State: []StateColumn{{
 			Kind: StateSavedArgs, Init: InitNull,
-			Encode: g.encode, EncodeDistinct: g.unordered,
+			Encode: g.encode, EncodeDistinct: func() bool { return true },
 		}},
 		Step:      g.step,
 		Configure: g.configure,
@@ -347,12 +347,13 @@ func (g *groupConcat) encode(args []*vector.Vector) (RowEncoder, error) {
 	for i, index := range g.orderArgIndexes {
 		order[i] = column(int(index))
 	}
-	header := groupConcatSourceRowSize
+	withSourceRow := !g.distinctEntries()
+	header := 0
+	if withSourceRow {
+		header += groupConcatSourceRowSize
+	}
 	if len(order) != 0 {
 		header += 4
-	}
-	if g.distinctEntries() {
-		header = 0
 	}
 	concatSize := func(row int) (int, bool, error) {
 		n := 0
@@ -397,7 +398,7 @@ func (g *groupConcat) encode(args []*vector.Vector) (RowEncoder, error) {
 	return RowEncoder{
 		Size: size,
 		Append: func(dst []byte, row int) ([]byte, error) {
-			if header != 0 {
+			if withSourceRow {
 				dst = binary.BigEndian.AppendUint64(dst, g.sourceRow(row))
 			}
 			if len(order) != 0 {
@@ -421,13 +422,27 @@ type groupConcatEntry struct {
 	sourceRow     uint64
 }
 
-// decodeEntry splits an entry of the executor's (with its header).
+// savedEntry decodes an entry the executor saved, with its tag: under
+// DISTINCT the source row is the tag, otherwise the entry's header.
+func (g *groupConcat) savedEntry(entry []byte, tag uint64) (groupConcatEntry, error) {
+	if !g.distinctEntries() {
+		return g.decodeEntry(entry)
+	}
+	return g.decodeBody(entry, tag)
+}
+
+// decodeEntry splits an entry with its source row header: one the executor
+// saved without DISTINCT, or one of a spill run.
 func (g *groupConcat) decodeEntry(entry []byte) (groupConcatEntry, error) {
 	if len(entry) < groupConcatSourceRowSize {
 		return groupConcatEntry{}, moerr.NewInternalErrorNoCtx("invalid group_concat entry")
 	}
-	e := groupConcatEntry{sourceRow: binary.BigEndian.Uint64(entry)}
-	entry = entry[groupConcatSourceRowSize:]
+	return g.decodeBody(entry[groupConcatSourceRowSize:], binary.BigEndian.Uint64(entry))
+}
+
+// decodeBody splits the part of an entry after its source row.
+func (g *groupConcat) decodeBody(entry []byte, sourceRow uint64) (groupConcatEntry, error) {
+	e := groupConcatEntry{sourceRow: sourceRow}
 	if g.unordered() {
 		e.concatPayload = entry
 		return e, nil

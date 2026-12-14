@@ -2297,7 +2297,7 @@ func TestGroupConcatAccountedDistinctModeIndependentOfOrder(t *testing.T) {
 			name:   "ordered",
 			params: []types.Type{varchar, varchar},
 			config: testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ","),
-			want:   false,
+			want:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

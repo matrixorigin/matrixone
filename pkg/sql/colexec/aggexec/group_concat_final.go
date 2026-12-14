@@ -209,19 +209,15 @@ func (g *groupConcat) final(s *States, chunk int, out *vector.Vector) (err error
 }
 
 func (g *groupConcat) flushInInputOrder(s *States, chunk, row int, o *groupConcatOutput) error {
-	distinct := g.distinctEntries()
 	return s.EachSavedTagged(chunk, row, func(entry []byte, tag uint64) error {
 		if o.w.truncated {
 			return nil
 		}
-		e := groupConcatEntry{concatPayload: entry, sourceRow: tag}
-		if !distinct {
-			var err error
-			if e, err = g.decodeEntry(entry); err != nil {
-				return err
-			}
+		e, err := g.savedEntry(entry, tag)
+		if err != nil {
+			return err
 		}
-		_, err := o.add(e.concatPayload, e.sourceRow)
+		_, err = o.add(e.concatPayload, e.sourceRow)
 		return err
 	})
 }
@@ -234,7 +230,7 @@ func (g *groupConcat) savedEntries(ctx context.Context, s *States, chunk, row in
 		return nil, err
 	}
 	i := 0
-	err = s.EachSaved(chunk, row, func(entry []byte) error {
+	err = s.EachSavedTagged(chunk, row, func(entry []byte, tag uint64) error {
 		if i&1023 == 0 {
 			if err := context.Cause(ctx); err != nil {
 				return err
@@ -243,7 +239,7 @@ func (g *groupConcat) savedEntries(ctx context.Context, s *States, chunk, row in
 		if i == n {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		e, err := g.decodeEntry(entry)
+		e, err := g.savedEntry(entry, tag)
 		entries[i] = e
 		i++
 		return err
