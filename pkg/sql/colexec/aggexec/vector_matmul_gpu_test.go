@@ -57,12 +57,12 @@ func vmGPURun(t *testing.T, mp *mpool.MPool, vt types.Type, toCell func([]float3
 	queries [][]float32, options string, topk, groups int, ids []int64, rows [][]float32) []string {
 	q, _ := json.Marshal(queries)
 	cfg := EncodeVectorMatmulConfig(int64(topk), string(q), options, gpu)
-	mk := func() *vectorMatmulExec {
+	mk := func() *groupAggExec {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(groups))
 		require.NoError(t, exec.Configure(cfg))
-		return exec.(*vectorMatmulExec)
+		return exec.(*groupAggExec)
 	}
 	build := func(lo, hi int) []*vector.Vector {
 		idv := vector.NewVec(types.T_int64.ToType(), mp)
@@ -73,7 +73,7 @@ func vmGPURun(t *testing.T, mp *mpool.MPool, vt types.Type, toCell func([]float3
 		}
 		return []*vector.Vector{idv, vv}
 	}
-	fill := func(exec *vectorMatmulExec, lo, hi int) {
+	fill := func(exec *groupAggExec, lo, hi int) {
 		const batch = 1000
 		for b := lo; b < hi; b += batch {
 			e := min(hi, b+batch)
@@ -93,8 +93,8 @@ func vmGPURun(t *testing.T, mp *mpool.MPool, vt types.Type, toCell func([]float3
 	fill(a, 0, half)
 	fill(b, half, len(rows))
 	if gpu {
-		require.NotNil(t, a.engine)
-		require.NotEmpty(t, b.tile.groups, "rows wait in the tile until a read drains it")
+		require.NotNil(t, matmulOf(a).engine)
+		require.NotEmpty(t, matmulOf(b).tile.groups, "rows wait in the tile until a read drains it")
 	}
 	for g := 0; g < groups; g++ {
 		require.NoError(t, a.BatchMerge(b, g, []uint64{uint64(g) + 1}))

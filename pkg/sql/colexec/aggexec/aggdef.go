@@ -15,6 +15,8 @@
 package aggexec
 
 import (
+	"io"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -46,6 +48,13 @@ type AggregateDef struct {
 	// group order, growing out through out.MPool(). A nil Final means state
 	// column 0, of the result type, is the result.
 	Final FinalFunc
+	// Configure takes the aggregate's configuration, the plan's encoded
+	// AggregateConfig, before any row. Nil: the aggregate takes none. The
+	// executor merges only states of the same configuration.
+	Configure func(config []byte) error
+	// Runtime is what the executor holds for the aggregate outside its
+	// groups. Nil: nothing.
+	Runtime AggRuntime
 
 	// Kernels are faster forms of Step for particular calls.
 	Kernels AggregateKernels
@@ -87,10 +96,103 @@ const (
 	InitZero
 )
 
+// StateKind is how a state column holds a group's state.
+type StateKind uint8
+
+const (
+	// StateTyped: a vector of Type, one row per group.
+	StateTyped StateKind = iota
+	// StateObject: one AggObject per group, made by Object.New the first
+	// time a row or a partial state reaches the group. Before that the
+	// group has none, which is its empty state.
+	StateObject
+)
+
 // StateColumn is one column of an aggregate's per-group state.
 type StateColumn struct {
+	// Type is the column's type. An Object column has none.
 	Type types.Type
 	Init InitKind
+	Kind StateKind
+	// Object describes an Object column.
+	Object *ObjectSpec
+}
+
+// AggObject is the state of one group in an Object column: a sketch, a
+// bitmap, anything that is not a row of a vector. It encodes itself for
+// partial results and spill, and owns memory it took from the executor's
+// pool; Free returns it.
+type AggObject interface {
+	// MarshaledSize is the number of bytes MarshalTo writes.
+	MarshaledSize() int
+	MarshalTo(w io.Writer) error
+	// UnmarshalFromReader reads what MarshalTo wrote, into a new object.
+	UnmarshalFromReader(r io.Reader) error
+	// Size is the number of bytes the object retains.
+	Size() int64
+	Free()
+}
+
+// AggRuntime is what an executor of a definition holds outside its groups:
+// memory charged for its configuration, a device engine, rows Step buffers
+// before they reach their groups. The factory makes one per executor.
+type AggRuntime interface {
+	// SetAllocationAccount charges allocation, the executor's account, for
+	// what the runtime holds; ClearAllocationAccount returns the charge.
+	SetAllocationAccount(allocation *AllocationAccount) error
+	ClearAllocationAccount()
+	// Sync folds buffered rows into their groups. The executor calls it
+	// before it reads its groups: to flush or save them, and as a merge
+	// source.
+	Sync(s *States) error
+	// Size is the number of bytes the runtime retains.
+	Size() int64
+	Free()
+}
+
+// batchGroups numbers the groups of a preflight's batch in the order they
+// first appear, for a ReserveFill or ReserveMerge that sums per group.
+type batchGroups struct {
+	index  map[uint64]int
+	groups []uint64
+}
+
+func (b *batchGroups) reset() {
+	clear(b.index)
+	b.groups = b.groups[:0]
+}
+
+// add returns the number of group, and whether it is new.
+func (b *batchGroups) add(group uint64) (int, bool) {
+	if b.index == nil {
+		b.index = make(map[uint64]int)
+	}
+	if i, ok := b.index[group]; ok {
+		return i, false
+	}
+	i := len(b.groups)
+	b.index[group] = i
+	b.groups = append(b.groups, group)
+	return i, true
+}
+
+// ObjectSpec describes an Object state column. An aggregate has at most one,
+// and it is its last state column.
+type ObjectSpec struct {
+	// New makes the object of a group. It allocates from mp, which is the
+	// executor's pool and, when the executor has an allocation account,
+	// charges it; allocation is that account, or nil.
+	New func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error)
+	// Strict: Step leaves a group alone for a row with a NULL argument, so
+	// such a row does not make its group's object.
+	Strict bool
+	// ReserveFill reserves, before Step runs over the same rows, whatever
+	// Step allocates other than the objects themselves: the executor makes
+	// those first. Step must then not fail for want of memory. Nil: Step
+	// allocates nothing else.
+	ReserveFill func(s *States, offset int, groups []uint64, args []*vector.Vector) error
+	// ReserveMerge is ReserveFill for Combine.
+	ReserveMerge func(dst *States, groups []uint64, src *States, srcOffset int) error
 }
 
 // GrowthKind bounds how Step and Combine grow varlena state, so the executor
@@ -119,6 +221,8 @@ type AggregateProps struct {
 	// DistinctInsensitive: the executor ignores DISTINCT, because it does
 	// not change the result (MIN, MAX) or the aggregate never took it.
 	DistinctInsensitive bool
+	// NoDistinct: the aggregate does not take DISTINCT.
+	NoDistinct bool
 	// CountsDistinct: under DISTINCT the result is the number of distinct
 	// argument tuples (COUNT). The executor returns it without running Step,
 	// and supports the exact COUNT(DISTINCT) spill (distinct_spill.go).
@@ -148,6 +252,63 @@ type States struct {
 func (s *States) Pos(group uint64) (chunk int, row int) {
 	x, y := s.ae.getXY(group)
 	return x, int(y)
+}
+
+// Object returns the object of row of chunk in the Object column, making it
+// when the group has none. After a preflight the group takes the object the
+// preflight made.
+func (s *States) Object(chunk, row int) (AggObject, error) {
+	st := &s.ae.state[chunk]
+	if obj := st.objects[row]; obj != nil {
+		return obj, nil
+	}
+	if obj, ok := s.ae.pendingObjects[objectKey(chunk, uint16(row))]; ok {
+		delete(s.ae.pendingObjects, objectKey(chunk, uint16(row)))
+		st.objects[row] = obj
+		return obj, nil
+	}
+	obj, err := s.ae.makeObject(s.ae.mp, s.ae.allocation)
+	if err != nil {
+		return nil, err
+	}
+	st.objects[row] = obj
+	return obj, nil
+}
+
+// ReservedObject returns, in a ReserveFill or ReserveMerge, the object of
+// group, a group number as in Step's groups: the executor has made the
+// object of every group a row reaches. Its state chunk may not be grown yet.
+func (s *States) ReservedObject(group uint64) (AggObject, error) {
+	x, y, state, err := s.ae.validatePreflightTarget(group)
+	if err != nil {
+		return nil, err
+	}
+	if state == nil || int(y) >= len(state.objects) {
+		return nil, mpool.ErrAllocationAccountInvariant
+	}
+	if obj := state.objects[y]; obj != nil {
+		return obj, nil
+	}
+	if obj, ok := s.ae.pendingObjects[objectKey(x, y)]; ok {
+		return obj, nil
+	}
+	return nil, mpool.ErrAllocationAccountInvariant
+}
+
+// PeekObject returns the object of row of chunk, or nil when the group has
+// none.
+func (s *States) PeekObject(chunk, row int) AggObject {
+	if obj := s.ae.state[chunk].objects[row]; obj != nil {
+		return obj
+	}
+	return nil
+}
+
+// Scratch returns n bytes of the executor's scratch buffer, growing it when
+// it is shorter. A ReserveFill grows it, so that Step, asking for no more,
+// does not allocate.
+func (s *States) Scratch(n int) ([]byte, error) {
+	return s.ae.resizeObjectScratch(n)
 }
 
 // Columns returns the state columns of chunk.
