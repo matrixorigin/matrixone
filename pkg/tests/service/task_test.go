@@ -27,25 +27,22 @@ import (
 	"go.uber.org/zap"
 )
 
-func waitTaskScheduled(t *testing.T, ctx context.Context, taskService taskservice.TaskService) string {
-	i := 0
+// System tasks share the same table. Observe only the task this test created.
+func createAndWaitForAssignment(t *testing.T, ctx context.Context, ts taskservice.TaskService, id string) task.AsyncTask {
+	t.Helper()
+	require.NoError(t, ts.CreateAsyncTask(ctx, task.TaskMetadata{ID: id, Executor: task.TaskCode_TestOnly}))
 	for {
+		tasks, err := ts.QueryAsyncTask(ctx, taskservice.WithTaskMetadataId(taskservice.EQ, id))
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		if tasks[0].Status == task.TaskStatus_Running {
+			require.NotEmpty(t, tasks[0].TaskRunner)
+			return tasks[0]
+		}
 		select {
 		case <-ctx.Done():
-			assert.FailNow(t, "task not allocated")
-		default:
-			t.Logf("iteration: %d", i)
-			tasks, err := taskService.QueryAsyncTask(context.TODO(),
-				taskservice.WithTaskIDDesc())
-			require.NoError(t, err)
-
-			if len(tasks) != 0 && tasks[0].TaskRunner != "" {
-				t.Logf("task %d allocated on %s", tasks[0].ID, tasks[0].TaskRunner)
-				t.Logf("num task: %d", len(tasks))
-				return tasks[0].TaskRunner
-			}
-			time.Sleep(300 * time.Millisecond)
-			i++
+			t.Fatalf("task %s was not assigned", id)
+		case <-time.After(300 * time.Millisecond):
 		}
 	}
 }
@@ -115,27 +112,12 @@ func TestTaskSchedulerCanAllocateTask(t *testing.T) {
 	taskService, ok := indexed.GetTaskService()
 	require.True(t, ok)
 
-	i := 0
-	for {
-		select {
-		case <-ctx.Done():
-			require.FailNow(t, "failed to query tasks")
-		default:
-		}
-		t.Logf("iter %d", i)
-		tasks, err := taskService.QueryAsyncTask(ctx)
-		require.NoError(t, err)
-		if len(tasks) == 0 {
-			time.Sleep(time.Second)
-			i++
-			continue
-		}
-		require.Equal(t, 1, len(tasks))
-		t.Logf("task status: %s", tasks[0].Status)
-		break
-	}
-
-	waitTaskScheduled(t, ctx, taskService)
+	indexed.GetTaskRunner().RegisterExecutor(task.TaskCode_TestOnly, func(ctx context.Context, _ task.Task) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	assigned := createAndWaitForAssignment(t, ctx, taskService, "allocation")
+	require.Equal(t, indexed.ID(), assigned.TaskRunner)
 }
 
 func TestTaskSchedulerAfterCNShutdown(t *testing.T) {
@@ -151,69 +133,91 @@ func TestTaskSchedulerAfterCNShutdown(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), defaultTestTimeout)
 	defer cancel()
-	// Keep tasks running until their runner stops. Cleanup must also work
-	// when a CN closes before its executor has started.
-	hold := func(ctx context.Context, _ task.Task) error {
-		<-ctx.Done()
-		return ctx.Err()
+	// Allocation marks the row Running before the runner fetches it.
+	// Observe the executor itself and tie its exit to the same invocation.
+	type execution struct {
+		id     uint64
+		runner string
+		done   chan error
 	}
+	started := make(chan execution, 2)
 	var peers [2]CNService
 	for i := range peers {
 		c.WaitCNStoreTaskServiceCreatedIndexed(ctx, i)
 		peers[i], err = c.GetCNServiceIndexed(i)
 		require.NoError(t, err)
-		peers[i].GetTaskRunner().RegisterExecutor(task.TaskCode_TestOnly, hold)
+		runner := peers[i].ID()
+		peers[i].GetTaskRunner().RegisterExecutor(task.TaskCode_TestOnly, func(runCtx context.Context, job task.Task) error {
+			run := execution{job.GetID(), runner, make(chan error, 1)}
+			select {
+			case started <- run:
+			case <-runCtx.Done():
+				return runCtx.Err()
+			}
+			<-runCtx.Done()
+			run.done <- runCtx.Err()
+			return runCtx.Err()
+		})
 	}
 
-	createAndWait := func(ts taskservice.TaskService, id string) task.AsyncTask {
+	createAndWait := func(ts taskservice.TaskService, id string) execution {
 		t.Helper()
-		require.NoError(t, ts.CreateAsyncTask(ctx, task.TaskMetadata{ID: id, Executor: task.TaskCode_TestOnly}))
-		for {
-			tasks, err := ts.QueryAsyncTask(ctx, taskservice.WithTaskMetadataId(taskservice.EQ, id))
-			require.NoError(t, err)
-			require.Len(t, tasks, 1)
-			if tasks[0].Status == task.TaskStatus_Running {
-				require.NotEmpty(t, tasks[0].TaskRunner)
-				return tasks[0]
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("task %s was not assigned", id)
-			case <-time.After(300 * time.Millisecond):
-			}
+		assigned := createAndWaitForAssignment(t, ctx, ts, id)
+		var run execution
+		select {
+		case run = <-started:
+		case <-ctx.Done():
+			t.Fatalf("executor did not start for task %d on %s", assigned.ID, assigned.TaskRunner)
 		}
+		require.Equal(t, assigned.ID, run.id)
+		require.Equal(t, assigned.TaskRunner, run.runner)
+		select {
+		case err := <-run.done:
+			t.Fatalf("task %d exited before shutdown: %v", run.id, err)
+		default:
+		}
+		return run
 	}
 
 	ts, ok := peers[0].GetTaskService()
 	require.True(t, ok)
 	first := createAndWait(ts, "before-shutdown")
 	survivor := peers[0]
-	if first.TaskRunner == peers[0].ID() {
+	if first.runner == peers[0].ID() {
 		survivor = peers[1]
 	} else {
-		require.Equal(t, peers[1].ID(), first.TaskRunner)
+		require.Equal(t, peers[1].ID(), first.runner)
 	}
-	require.NoError(t, c.CloseCNService(first.TaskRunner))
+	require.NoError(t, c.CloseCNService(first.runner))
+	select {
+	case err := <-first.done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatalf("executor for task %d did not exit on CN shutdown", first.id)
+	}
 	ts, ok = survivor.GetTaskService()
 	require.True(t, ok)
 
-	// HAKeeper completes and truncates expired tasks. A different running
-	// task (for example a system task) cannot prove that this one expired.
+	// The survivor may still use the stopped CN as its SQL endpoint.
+	// Failed reads trigger asynchronous refresh. Only a successful empty
+	// result proves HAKeeper has completed and truncated this exact task.
 	for {
-		tasks, err := ts.QueryAsyncTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, first.ID))
-		require.NoError(t, err)
-		if len(tasks) == 0 {
-			break
+		tasks, err := ts.QueryAsyncTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, first.id))
+		if err == nil {
+			if len(tasks) == 0 {
+				break
+			}
+			require.Equal(t, first.runner, tasks[0].TaskRunner)
 		}
-		require.Equal(t, first.TaskRunner, tasks[0].TaskRunner)
 		select {
 		case <-ctx.Done():
-			t.Fatalf("task %d did not expire", first.ID)
+			require.NoError(t, err, "querying expired task %d", first.id)
+			t.Fatalf("task %d did not expire", first.id)
 		case <-time.After(time.Second):
 		}
 	}
 	next := createAndWait(ts, "after-shutdown")
-	require.Equal(t, survivor.ID(), next.TaskRunner)
+	require.Equal(t, survivor.ID(), next.runner)
 }
 
 func TestTaskRunner(t *testing.T) {
@@ -224,11 +228,14 @@ func TestTaskRunner(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	ch := make(chan int)
-	taskExecutor := func(_ context.Context, task task.Task) error {
-		t.Logf("task %d is running", task.GetID())
-		ch <- int(task.GetID())
-		return nil
+	ch := make(chan uint64)
+	taskExecutor := func(ctx context.Context, job task.Task) error {
+		select {
+		case ch <- job.GetID():
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	cnSvcNum := 1
@@ -258,16 +265,12 @@ func TestTaskRunner(t *testing.T) {
 	taskService, ok := indexed.GetTaskService()
 	require.True(t, ok)
 
-	err = taskService.CreateAsyncTask(context.TODO(), task.TaskMetadata{ID: "a", Executor: task.TaskCode_TestOnly})
-	require.NoError(t, err)
-
-	waitTaskScheduled(t, ctx, taskService)
-
+	assigned := createAndWaitForAssignment(t, ctx, taskService, "runner")
 	select {
 	case <-ctx.Done():
-		assert.FailNow(t, "task not running")
-	case i := <-ch:
-		t.Logf("task %d is completed", i)
+		t.Fatalf("executor did not start for task %d", assigned.ID)
+	case id := <-ch:
+		require.Equal(t, assigned.ID, id)
 	}
 }
 
