@@ -46,6 +46,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
@@ -3113,7 +3114,7 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 			} else if primary != nil {
 				// MySQL uses errors.As. A cleanup moerr would supply the
 				// error code for an otherwise untyped storage failure.
-				rollbackErr = errors.Join(primary, rollbackErr, errors.New(cleanupNote))
+				rollbackErr = errutil.Wrap(errors.Join(primary, rollbackErr), cleanupNote)
 			} else {
 				rollbackErr = errors.Join(rollbackErr, cleanupErr)
 			}
