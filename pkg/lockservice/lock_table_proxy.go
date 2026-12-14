@@ -101,7 +101,7 @@ func (lp *localLockTableProxy) lock(
 			}
 			route = proxyRouteOwner
 		case options.Mode == pb.LockMode_Exclusive &&
-			(requiresOwner || route == proxyRouteMixed || lp.hasCachedGrant(txn, rows, options.Granularity)):
+			(requiresOwner || lp.hasCachedGrant(txn, rows, options.Granularity)):
 			// An owner-routed point can resolve to a covering range. Before
 			// promotion, stop representing proxy readers anywhere in that range.
 			if !lp.detachCachedGrants(txn, keys) {

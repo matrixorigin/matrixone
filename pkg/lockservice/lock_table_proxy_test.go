@@ -1392,3 +1392,324 @@ func TestProxyCachedSharedThenOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
+	const table = uint64(21)
+	for _, cleanup := range []string{"detached", "orphan", "promotion"} {
+		t.Run(cleanup, func(t *testing.T) {
+			rows := [][]byte{[]byte("100")}
+			leader, follower, other := newTestTxnID(1), newTestTxnID(2), newTestTxnID(5)
+			var handoffSeen, plainUnlockSeen atomic.Bool
+			observeUnlock := func(s *service) {
+				if s.cfg.ServiceID == "client" {
+					s.cfg.EnableRemoteLocalProxy = true
+					// The test has no frontend to report the live proxy transactions.
+					s.cfg.TxnIterFunc = func(visit func([]byte) bool) {
+						if visit(leader) {
+							visit(follower)
+						}
+					}
+					return
+				}
+				s.option.serverOpts = append(s.option.serverOpts, WithServerMessageFilter(func(req *pb.Request) bool {
+					if req.Method == pb.Method_Unlock && req.Unlock.TableScoped && req.LockTable.Table == table {
+						mutations := req.Unlock.Mutations
+						switch string(req.Unlock.TxnID) {
+						case string(leader):
+							handoffSeen.Store(len(mutations) == 1 && string(mutations[0].Key) == string(rows[0]) &&
+								string(mutations[0].ReplaceTo) == string(follower))
+						case string(follower):
+							plainUnlockSeen.Store(len(mutations) == 0)
+						}
+					}
+					return true
+				}))
+			}
+			runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				owner, client := ss[0], ss[1]
+				shared := newTestRowSharedOptions()
+				unlock := func(s *service, id []byte) {
+					require.NoError(t, s.Unlock(context.Background(), id, timestamp.Timestamp{}))
+				}
+
+				_, err := owner.Lock(ctx, table, rows, other, shared)
+				require.NoError(t, err)
+				unlock(owner, other)
+				local := owner.tableGroups.get(0, table).(*localLockTable)
+
+				_, err = client.Lock(ctx, table, rows, leader, shared)
+				require.NoError(t, err)
+				defer unlock(client, leader)
+				_, err = client.Lock(ctx, table, rows, follower, shared)
+				require.NoError(t, err)
+				defer unlock(client, follower)
+				require.False(t, owner.activeTxnHolder.hasActiveTxn(follower))
+				bypass := shared
+				bypass.BypassLocalProxy = true
+				_, err = client.Lock(ctx, table, rows, follower, bypass)
+				require.NoError(t, err)
+				checkLock(t, local, rows[0], [][]byte{leader, follower}, nil, nil)
+
+				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
+				if cleanup == "promotion" {
+					promoted := make(chan error, 1)
+					waitCtx, stop := context.WithCancel(ctx)
+					go func() {
+						defer close(promoted)
+						_, err := owner.Lock(waitCtx, table, rows, follower, newTestRowExclusiveOptions())
+						promoted <- err
+					}()
+					defer func() {
+						stop()
+						for range promoted {
+						}
+					}()
+					require.NoError(t, waitLocalWaiters(local, rows[0], 1))
+					unlock(client, leader)
+					select {
+					case err := <-promoted:
+						require.NoError(t, err)
+					case <-ctx.Done():
+						t.Fatal("the last holder's promotion was not woken")
+					}
+					require.NoError(t, local.getLock(ctx, rows[0], pb.WaitTxn{}, func(lock Lock) {
+						require.False(t, lock.isShared())
+					}))
+				} else {
+					unlock(client, leader)
+				}
+				require.True(t, handoffSeen.Load(), "expected the leader to send ReplaceTo for the follower")
+				requireOwnerLedgerRows(t, owner, table, follower, rows)
+				checkLock(t, local, rows[0], [][]byte{follower}, nil, nil)
+
+				if cleanup == "promotion" {
+					return
+				}
+				_, err = owner.Lock(ctx, table, rows, other, shared)
+				require.NoError(t, err)
+				defer unlock(owner, other)
+				if cleanup == "detached" {
+					txn := client.activeTxnHolder.getActiveTxn(follower, false, "")
+					txn.Lock()
+					hold := txn.getHoldLocksLocked(0)
+					route := hold.proxyRoutes[table]
+					detached := proxy.detachCachedGrants(txn, hold.tableKeys[table])
+					txn.Unlock()
+					require.Equal(t, proxyRouteMixed, route)
+					require.True(t, detached)
+					unlock(client, follower)
+					require.True(t, plainUnlockSeen.Load(), "expected an owner unlock with no mutations")
+				} else {
+					// Exercise owner-side orphan cleanup without proxy mutations.
+					unlock(owner, follower)
+				}
+				require.False(t, owner.activeTxnHolder.hasActiveTxn(follower))
+				require.NoError(t, local.getLock(ctx, rows[0], pb.WaitTxn{}, func(lock Lock) {
+					require.Equal(t, 1, lock.holders.size())
+					require.True(t, lock.holders.contains(other))
+				}))
+				checkLock(t, local, rows[0], [][]byte{other}, nil, nil)
+			}, observeUnlock)
+		})
+	}
+}
+
+func TestHandoffDeduplicatesSourceLedger(t *testing.T) {
+	const table = uint64(22)
+	for _, staged := range []bool{false, true} {
+		name := "ordinary"
+		if staged {
+			name = "staged"
+		}
+		t.Run(name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner"}, func(_ *lockTableAllocator, ss []*service) {
+				ctx := t.Context()
+				owner := ss[0]
+				source, target := newTestTxnID(1), newTestTxnID(2)
+				rows := newTestRows(100, 101)
+				shared := newTestRowSharedOptions()
+				_, err := owner.Lock(ctx, table, rows, source, shared)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, owner.Unlock(ctx, source, timestamp.Timestamp{})) }()
+				_, err = owner.Lock(ctx, table, rows[:1], target, shared)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, owner.Unlock(ctx, target, timestamp.Timestamp{})) }()
+				// Seed a repeated ledger row as an older handoff could have done.
+				bind := owner.tableGroups.get(0, table).getBind()
+				txn := owner.activeTxnHolder.getActiveTxn(source, false, "")
+				txn.Lock()
+				err = txn.lockAdded(bind.Group, bind, rows[1:], owner.logger)
+				txn.Unlock()
+				require.NoError(t, err)
+
+				request := pb.UnlockRequest{TxnID: source, Mutations: []pb.ExtraMutation{
+					{Key: rows[0], ReplaceTo: target},
+					{Key: rows[1], ReplaceTo: target},
+				}}
+				if staged {
+					require.NoError(t, owner.unlockRemoteTable(ctx, bind, request))
+				} else {
+					require.NoError(t, owner.Unlock(ctx, source, timestamp.Timestamp{}, request.Mutations...))
+				}
+				requireOwnerLedgerRows(t, owner, table, target, rows)
+				local := owner.tableGroups.get(0, table).(*localLockTable)
+				for _, row := range rows {
+					checkLock(t, local, row, [][]byte{target}, nil, nil)
+				}
+				require.NoError(t, owner.Unlock(ctx, target, timestamp.Timestamp{}))
+				for _, row := range rows {
+					checkLock(t, local, row, nil, nil, nil)
+				}
+			})
+		})
+	}
+}
+
+func requireOwnerLedgerRows(t *testing.T, owner *service, table uint64, id []byte, expected [][]byte) {
+	t.Helper()
+	txn := owner.activeTxnHolder.getActiveTxn(id, false, "")
+	require.NotNil(t, txn)
+	txn.RLock()
+	defer txn.RUnlock()
+	hold := txn.lockHolders[0]
+	require.NotNil(t, hold)
+	keys := hold.tableKeys[table]
+	require.NotNil(t, keys)
+	snapshot := keys.slice()
+	defer snapshot.unref()
+	var rows [][]byte
+	snapshot.iter(func(row []byte) bool {
+		rows = append(rows, row)
+		return true
+	})
+	require.ElementsMatch(t, expected, rows)
+}
+
+func TestProxyMixedLocksUnrelatedExclusiveRow(t *testing.T) {
+	const table = uint64(23)
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		owner, client := ss[0], ss[1]
+		client.cfg.EnableRemoteLocalProxy = true
+		cached := [][]byte{[]byte("100")}
+		batch := [][]byte{[]byte("101"), []byte("102")}
+		unrelated := [][]byte{[]byte("999")}
+		leader, follower, writer := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		shared := newTestRowSharedOptions()
+		exclusive := newTestRowExclusiveOptions()
+		exclusive.Policy = pb.WaitPolicy_FastFail
+		unlock := func(s *service, id []byte) {
+			require.NoError(t, s.Unlock(context.Background(), id, timestamp.Timestamp{}))
+		}
+
+		_, err := owner.Lock(ctx, table, cached, writer, shared)
+		require.NoError(t, err)
+		defer unlock(owner, writer)
+		unlock(owner, writer)
+		local := owner.tableGroups.get(0, table).(*localLockTable)
+		_, err = client.Lock(ctx, table, cached, leader, shared)
+		require.NoError(t, err)
+		defer unlock(client, leader)
+		_, err = client.Lock(ctx, table, cached, follower, shared)
+		require.NoError(t, err)
+		defer unlock(client, follower)
+
+		_, err = client.Lock(ctx, table, batch, leader, shared)
+		require.NoError(t, err)
+		// An exclusive request that overlaps the active cache cohort still fails.
+		_, err = client.Lock(ctx, table, cached, leader, newTestRowExclusiveOptions())
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+		_, err = client.Lock(ctx, table, unrelated, leader, newTestRowExclusiveOptions())
+		require.NoError(t, err)
+		_, err = owner.Lock(ctx, table, unrelated, writer, exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+		unlock(owner, writer)
+
+		require.NoError(t, client.Unlock(ctx, leader, timestamp.Timestamp{PhysicalTime: 100}))
+		checkLock(t, local, cached[0], [][]byte{follower}, nil, nil)
+		_, err = owner.Lock(ctx, table, cached, writer, exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+		unlock(owner, writer)
+		_, err = owner.Lock(ctx, table, append(batch, unrelated...), writer, exclusive)
+		require.NoError(t, err)
+		unlock(owner, writer)
+		unlock(client, follower)
+		_, err = owner.Lock(ctx, table, cached, writer, exclusive)
+		require.NoError(t, err)
+	})
+}
+
+type handoffPrepareGate struct {
+	activeTxnHolder
+	beforePrepare func()
+}
+
+func (h handoffPrepareGate) prepareHandoffTxn(id []byte, remoteService string) (activeTxnEntry, bool) {
+	h.beforePrepare()
+	return h.activeTxnHolder.prepareHandoffTxn(id, remoteService)
+}
+
+func TestHandoffRechecksRowsAfterDirectAcquire(t *testing.T) {
+	const table = uint64(24)
+	runLockServiceTests(t, []string{"owner"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		owner := ss[0]
+		source, target := newTestTxnID(1), newTestTxnID(2)
+		rows := newTestRows(100, 101)
+		shared := newTestRowSharedOptions()
+		_, err := owner.Lock(ctx, table, rows, source, shared)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, owner.Unlock(ctx, source, timestamp.Timestamp{})) }()
+		_, err = owner.Lock(ctx, table, rows[:1], target, shared)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, owner.Unlock(ctx, target, timestamp.Timestamp{})) }()
+		local := owner.tableGroups.get(0, table).(*localLockTable)
+		request := pb.UnlockRequest{TxnID: source, Mutations: []pb.ExtraMutation{
+			{Key: rows[0], ReplaceTo: target},
+			{Key: rows[1], ReplaceTo: target},
+		}}
+		preparing, resume := make(chan struct{}), make(chan struct{})
+		local.txnHolder = handoffPrepareGate{
+			activeTxnHolder: owner.activeTxnHolder,
+			beforePrepare: func() {
+				close(preparing)
+				<-resume
+			},
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- owner.unlockRemoteTable(ctx, local.bind, request)
+			close(done)
+		}()
+		resumeOnce := sync.OnceFunc(func() { close(resume) })
+		defer func() {
+			resumeOnce()
+			for range done {
+			}
+		}()
+		select {
+		case <-preparing:
+		case <-ctx.Done():
+			t.Fatal("handoff did not reach target preparation")
+		}
+		_, err = owner.Lock(ctx, table, rows[1:], target, shared)
+		require.NoError(t, err)
+		resumeOnce()
+		require.ErrorIs(t, <-done, ErrLockTimeout)
+		requireOwnerLedgerRows(t, owner, table, target, rows)
+		for _, row := range rows {
+			checkLock(t, local, row, [][]byte{source, target}, nil, nil)
+		}
+
+		local.txnHolder = owner.activeTxnHolder
+		require.NoError(t, owner.unlockRemoteTable(ctx, local.bind, request))
+		requireOwnerLedgerRows(t, owner, table, target, rows)
+		for _, row := range rows {
+			checkLock(t, local, row, [][]byte{target}, nil, nil)
+		}
+	})
+}

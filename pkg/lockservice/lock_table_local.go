@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -366,7 +368,12 @@ func (l *localLockTable) releaseLocks(
 
 	var replacements map[string]*lockHandoffTarget
 	if mode == handoffLocalUnlock && len(mutations) != 0 && !l.mu.closed {
-		replacements = l.findHandoffTargetsLocked(txn, locks, mutations)
+		var err error
+		replacements, err = l.findHandoffTargetsLocked(txn, locks, mutations)
+		if err != nil {
+			l.mu.Unlock()
+			return err
+		}
 		if len(replacements) != 0 {
 			// A new replacement may reuse a transaction whose mutex is
 			// still held. Drop the table mutex before preparing the targets.
@@ -399,6 +406,18 @@ func (l *localLockTable) releaseLocks(
 	}
 
 	if len(replacements) != 0 {
+		// The set of direct holders can change while the table mutex is
+		// dropped. Retry before staging if any row now needs a different
+		// ledger update.
+		current, err := l.findHandoffTargetsLocked(txn, locks, mutations)
+		if err != nil {
+			return err
+		}
+		if !maps.EqualFunc(replacements, current, func(a, b *lockHandoffTarget) bool {
+			return slices.EqualFunc(a.rows, b.rows, bytes.Equal)
+		}) {
+			return ErrLockTimeout
+		}
 		if err := l.stageHandoffTargetsLocked(replacements); err != nil {
 			return err
 		}
@@ -455,16 +474,20 @@ func (l *localLockTable) releaseLocks(
 
 			if idx != -1 && len(mutations[idx].ReplaceTo) > 0 {
 				replaceTo := mutations[idx].ReplaceTo
-				lock.holders.replace(txn.txnID,
-					pb.WaitTxn{TxnID: replaceTo, CreatedOn: txn.remoteService})
-				// cannot dead lock here, the replaceTo txn was created on the same cn.
-				if mode != handoffLocalUnlock {
-					replaceToTxn := l.txnHolder.getActiveTxn(replaceTo, true, txn.remoteService)
-					replaceToTxn.Lock()
-					_ = replaceToTxn.lockAdded(l.bind.Group, l.bind, [][]byte{key}, l.logger)
-					replaceToTxn.Unlock()
+				if !lock.holders.contains(replaceTo) {
+					lock.holders.replace(txn.txnID,
+						pb.WaitTxn{TxnID: replaceTo, CreatedOn: txn.remoteService})
+					// cannot dead lock here, the replaceTo txn was created on the same cn.
+					if mode != handoffLocalUnlock {
+						replaceToTxn := l.txnHolder.getActiveTxn(replaceTo, true, txn.remoteService)
+						replaceToTxn.Lock()
+						_ = replaceToTxn.lockAdded(l.bind.Group, l.bind, [][]byte{key}, l.logger)
+						replaceToTxn.Unlock()
+					}
+					return true
 				}
-				return true
+				// The replacement already owns the row. Closing the source
+				// can wake the replacement's pending promotion.
 			}
 
 			lockCanRemoved := lock.closeTxn(
@@ -501,30 +524,44 @@ type lockHandoffTarget struct {
 
 func (l *localLockTable) findHandoffTargetsLocked(
 	source *activeTxn, locks *fixedSlice, mutations []pb.ExtraMutation,
-) map[string]*lockHandoffTarget {
+) (map[string]*lockHandoffTarget, error) {
 	var targets map[string]*lockHandoffTarget
+	var stagedRows map[int]struct{}
+	var err error
 	locks.iter(func(row []byte) bool {
-		for _, mutation := range mutations {
+		for i, mutation := range mutations {
 			if !bytes.Equal(mutation.Key, row) {
 				continue
 			}
-			if !mutation.Skip && len(mutation.ReplaceTo) != 0 {
-				if lock, ok := l.mu.store.Get(row); ok && lock.holders.contains(source.txnID) {
-					if targets == nil {
-						targets = make(map[string]*lockHandoffTarget)
-					}
-					key := string(mutation.ReplaceTo)
-					if targets[key] == nil {
-						targets[key] = &lockHandoffTarget{}
-					}
-					targets[key].rows = append(targets[key].rows, row)
-				}
+			if _, seen := stagedRows[i]; seen || mutation.Skip || len(mutation.ReplaceTo) == 0 {
+				return true
 			}
-			break
+			lock, ok := l.mu.store.Get(row)
+			if !ok || !lock.holders.contains(source.txnID) {
+				return true
+			}
+			if bytes.Equal(source.txnID, mutation.ReplaceTo) {
+				err = ErrTxnNotFound
+				return false
+			}
+			if lock.holders.contains(mutation.ReplaceTo) || lock.isLockRangeStart() {
+				return true
+			}
+			if targets == nil {
+				targets = make(map[string]*lockHandoffTarget)
+				stagedRows = make(map[int]struct{})
+			}
+			key := string(mutation.ReplaceTo)
+			if targets[key] == nil {
+				targets[key] = &lockHandoffTarget{}
+			}
+			targets[key].rows = append(targets[key].rows, row)
+			stagedRows[i] = struct{}{}
+			return true
 		}
 		return true
 	})
-	return targets
+	return targets, err
 }
 
 func (l *localLockTable) stageHandoffTargetsLocked(targets map[string]*lockHandoffTarget) error {
@@ -580,9 +617,6 @@ func (l *localLockTable) lockHandoffTargets(source *activeTxn, targets map[strin
 	for _, key := range order {
 		target := targets[key]
 		id := []byte(key)
-		if bytes.Equal(source.txnID, id) {
-			return ErrTxnNotFound
-		}
 		entry, created := l.txnHolder.prepareHandoffTxn(id, source.remoteService)
 		replacement := entry.txn
 		if replacement == nil {
