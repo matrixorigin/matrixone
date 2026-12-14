@@ -184,6 +184,10 @@ func (external *External) Prepare(proc *process.Process) error {
 			}
 			param.Extern.FileService = proc.Base.FileService
 		}
+	} else {
+		// Parallel readers share the plan options, but each installs its own I/O context.
+		opts := *param.Extern
+		param.Extern = &opts
 	}
 	if param.ForeignScan != nil && param.ForeignScan.Kind == foreignScanKindESQL {
 		param.ESQLTemporalUTC = true
@@ -658,6 +662,73 @@ func readFile(param *ExternalParam, proc *process.Process) (io.ReadCloser, error
 	return crt.GetIOReadCloser(proc, param.Extern, param.Fileparam.Filepath, fileOffsets, fileSizeMax)
 }
 
+// At a valid JSON record boundary a closing container can be followed by
+// another opening container without a comma. Inside a container JSON requires
+// a separator, and a string cannot contain a raw newline. Neither a newline
+// alone nor a complete-looking nested object proves a safe cut.
+func jsonLineBoundary(data []byte) int {
+	for start := 0; start < len(data); {
+		n := bytes.IndexByte(data[start:], '\n')
+		if n < 0 {
+			break
+		}
+		left := bytes.TrimRight(data[start:start+n], " \t\r")
+		start += n + 1
+		if len(left) == 0 || (left[len(left)-1] != '}' && left[len(left)-1] != ']') {
+			continue
+		}
+		right := bytes.TrimLeft(data[start:], " \t\r\n")
+		if len(right) > 0 && (right[0] == '{' || right[0] == '[') {
+			return start
+		}
+	}
+	return 0
+}
+
+// Bound planning I/O independently of file size. If the window cannot prove
+// a boundary, leave the range intact. The next nominal split is independent.
+func probeJSONLine(ctx context.Context, fs fileservice.ETLFileService, path string, offset, span int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	// One range request per proposed cut, at most 1 MiB per 128 MiB of input.
+	size := min(span, 1<<20)
+	vec := fileservice.IOVector{
+		FilePath: path,
+		Policy:   fileservice.SkipAllCache,
+		Entries:  []fileservice.IOEntry{{Offset: offset, Size: size}},
+	}
+	if err := fs.Read(ctx, &vec); err != nil {
+		vec.ReleaseReadResultOnError()
+		return 0, err
+	}
+	defer vec.Release()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	data := vec.Entries[0].Data
+	if int64(len(data)) != size {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return int64(jsonLineBoundary(data)), nil
+}
+
+// The boundary proof needs the raw JSON text and physical LF or CRLF lines.
+func canSplitJSONLines(param *tree.ExternParam) bool {
+	if plan2.GetCSVComment(param) != "" {
+		return false
+	}
+	if param.Tail == nil || param.Tail.Lines == nil {
+		return true
+	}
+	lines := param.Tail.Lines
+	if lines.StartingBy != "" {
+		return false
+	}
+	return lines.TerminatedBy == nil || lines.TerminatedBy.Value == "" ||
+		lines.TerminatedBy.Value == "\n" || lines.TerminatedBy.Value == "\r\n"
+}
+
 func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef, adjustEnum bool) ([]int64, error) {
 	if crt.GetCompressType(param.CompressType, param.Filepath) != tree.NOCOMPRESS {
 		ctx := param.Ctx
@@ -666,7 +737,9 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 		}
 		return nil, moerr.NewInvalidInputf(ctx, "parallel read is not supported for compressed file %s", param.Filepath)
 	}
-	arr := make([]int64, 0)
+	if param.Format == tree.JSONLINE && (mcpu <= 1 || fileSize-param.FileStartOff < int64(mcpu) || !canSplitJSONLines(param)) {
+		return []int64{param.FileStartOff, -1}, nil
+	}
 
 	fs, readPath, err := plan2.GetForETLWithType(param, param.Filepath)
 	if err != nil {
@@ -685,13 +758,23 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 		},
 	}
 
-	var offsets []int64
-
-	offsets = append(offsets, param.FileStartOff)
+	// Each confirmed cut ends one half-open range and starts the next.
+	ranges := []int64{param.FileStartOff}
 	batchSize := (fileSize - param.FileStartOff) / int64(mcpu)
 
 	for i := 1; i < mcpu; i++ {
-		vec.Entries[0].Offset = offsets[i-1] + batchSize
+		if param.Format == tree.JSONLINE {
+			guess := param.FileStartOff + int64(i)*batchSize
+			tail, err := probeJSONLine(param.Ctx, fs, readPath, guess, batchSize)
+			if err != nil {
+				return nil, err
+			}
+			if tail > 0 {
+				ranges = append(ranges, guess+tail, guess+tail)
+			}
+			continue
+		}
+		vec.Entries[0].Offset = ranges[len(ranges)-1] + batchSize
 		if vec.Entries[0].Offset >= fileSize {
 			break
 		}
@@ -702,19 +785,10 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 		if err != nil {
 			break
 		}
-		offsets = append(offsets, vec.Entries[0].Offset+tailSize)
+		cut := vec.Entries[0].Offset + tailSize
+		ranges = append(ranges, cut, cut)
 	}
-
-	for i := 0; i < len(offsets); i++ {
-		if i+1 < len(offsets) {
-			arr = append(arr, offsets[i])
-			arr = append(arr, offsets[i+1])
-		} else {
-			arr = append(arr, offsets[i])
-			arr = append(arr, -1)
-		}
-	}
-	return arr, nil
+	return append(ranges, -1), nil
 }
 
 func getTailSize(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCloser, adjustEnum bool) (int64, error) {
