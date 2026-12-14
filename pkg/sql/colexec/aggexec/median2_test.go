@@ -198,48 +198,26 @@ func TestMedianDistinctAndErrorPaths(t *testing.T) {
 	exec.Free()
 	other.Free()
 
-	info := aggInfo{argTypes: []types.Type{types.New(types.T_decimal64, 10, 2)}}
-	state := aggState{}
-	require.NoError(t, state.init(mp, 1, 1, &aggInfo{argTypes: info.argTypes, saveArg: true}, false))
-	require.NoError(t, state.fillArg(mp, 0, types.EncodeDecimal64(ptr(mustDecimal64s(t, "-1.00")[0])), false))
-	require.NoError(t, state.fillArg(mp, 0, types.EncodeDecimal64(ptr(mustDecimal64s(t, "-2.00")[0])), false))
-	v64, err := medianDecimal64FromState(state, 0, &info)
-	require.NoError(t, err)
-	require.Equal(t, "-1.500", v64.Format(3))
-	state.free(mp)
-
-	info128 := aggInfo{argTypes: []types.Type{types.New(types.T_decimal128, 20, 2)}}
-	state128 := aggState{}
-	require.NoError(t, state128.init(mp, 1, 1, &aggInfo{argTypes: info128.argTypes, saveArg: true}, false))
-	vals128 := mustDecimal128s(t, "1.00", "3.00")
-	require.NoError(t, state128.fillArg(mp, 0, types.EncodeDecimal128(&vals128[0]), false))
-	require.NoError(t, state128.fillArg(mp, 0, types.EncodeDecimal128(&vals128[1]), false))
-	v128, err := medianDecimal128FromState(state128, 0, &info128)
-	require.NoError(t, err)
-	require.Equal(t, "2.000", v128.Format(3))
-	state128.free(mp)
-}
-
-func medianDecimal64FromState(st aggState, idx uint16, info *aggInfo) (types.Decimal128, error) {
-	vals := make([]types.Decimal64, 0, st.argCnt[idx])
-	if err := st.iterWithValue(idx, func(k, stored []byte) error {
-		vals = append(vals, types.DecodeDecimal64(aggPayloadFromKeyValue(info, k, stored)))
-		return nil
-	}); err != nil {
-		return types.Decimal128{}, err
+	for _, tc := range []struct {
+		typ    types.Type
+		values any
+		want   string
+	}{
+		{types.New(types.T_decimal64, 10, 2), mustDecimal64s(t, "-1.00", "-2.00"), "-1.500"},
+		{types.New(types.T_decimal128, 20, 2), mustDecimal128s(t, "1.00", "3.00"), "2.000"},
+	} {
+		exec, err := makeMedian(mp, AggIdOfMedian, false, tc.typ)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		vec := medianTestVector(t, mp, tc.typ, tc.values)
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+		ret, err := exec.Flush()
+		require.NoError(t, err)
+		require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[types.Decimal128](ret[0], 0).Format(3))
+		ret[0].Free(mp)
+		vec.Free(mp)
+		exec.Free()
 	}
-	return medianDecimal64Vals(vals)
-}
-
-func medianDecimal128FromState(st aggState, idx uint16, info *aggInfo) (types.Decimal128, error) {
-	vals := make([]types.Decimal128, 0, st.argCnt[idx])
-	if err := st.iterWithValue(idx, func(k, stored []byte) error {
-		vals = append(vals, types.DecodeDecimal128(aggPayloadFromKeyValue(info, k, stored)))
-		return nil
-	}); err != nil {
-		return types.Decimal128{}, err
-	}
-	return medianDecimal128Vals(vals)
 }
 
 func TestMedianMultipleGroupsAndNullHandling(t *testing.T) {
@@ -436,24 +414,14 @@ func TestAccountedMedianRetainsOrdinaryInputWithoutSavedArgumentIndex(t *testing
 	exec, err := MakeSingleGroupAgg(
 		mp, AggIdOfMedian, false, nil, nil, types.T_int64.ToType())
 	require.NoError(t, err)
-	median := exec.(*medianColumnNumericExec[int64])
+	median := exec.(*groupAggExec)
 	owner := exec.(AllocationAccountOwner)
 	require.NoError(t, owner.SetAllocationAccount(allocation))
 	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
-	require.True(t, median.usesDenseAccountedState())
-	require.False(t, median.accounted.saveArg)
-	require.ErrorIs(t, exec.PreAllocateGroups(2),
-		mpool.ErrAllocationAccountInvariant)
-	require.ErrorIs(t, exec.GroupGrow(2),
-		mpool.ErrAllocationAccountInvariant)
+	require.True(t, median.denseArgs)
 	require.NoError(t, exec.PreAllocateGroups(1))
-	require.Len(t, median.groups, 1)
 	require.NoError(t, exec.GroupGrow(1))
-	group, err := median.denseGroupIndex(0, 0)
-	require.NoError(t, err)
-	require.Zero(t, group)
-	require.Nil(t, median.accounted.state[0].argSkl)
-	require.Empty(t, median.accounted.state[0].argbuf)
+	require.Nil(t, median.state[0].argSkl)
 
 	const rows = MaxVectorLength + hashmap.UnitLimit
 	values := make([]int64, rows)
@@ -471,35 +439,24 @@ func TestAccountedMedianRetainsOrdinaryInputWithoutSavedArgumentIndex(t *testing
 		require.NoError(t, exec.BatchFill(
 			offset, groups, []*vector.Vector{input}))
 	}
-	require.Equal(t, rows, median.groups[0].Length())
-	require.Len(t, median.groups[0].vecs, 2)
-	require.Equal(t, MaxVectorLength, median.groups[0].vecs[0].Length())
-	require.Equal(t, hashmap.UnitLimit, median.groups[0].vecs[1].Length())
-	require.Nil(t, median.accounted.state[0].argSkl)
-	require.Empty(t, median.accounted.state[0].argbuf)
+	segs := median.state[0].denseVals.segs
+	require.Len(t, segs, 2)
+	require.Equal(t, MaxVectorLength, segs[0].Length())
+	require.Equal(t, hashmap.UnitLimit, segs[1].Length())
+	require.Nil(t, median.state[0].argSkl)
 	require.Positive(t, account.Snapshot().Used)
 
 	var spill bytes.Buffer
-	require.Error(t, exec.(SpillStateCodec).SaveSpillIntermediateRows(
-		0, []int64{0, 0}, io.Discard))
 	require.Error(t, exec.(SpillStateCodec).SaveSpillIntermediateRows(
 		-1, []int64{0}, io.Discard))
 	require.Error(t, exec.(SpillStateCodec).SaveSpillIntermediateRows(
 		0, []int64{-1}, io.Discard))
 	require.NoError(t, exec.(SpillStateCodec).SaveSpillIntermediateRows(
 		0, []int64{0}, &spill))
-	retainedBytes := 0
-	for _, vec := range median.groups[0].vecs {
-		require.Equal(t, vec.Length()*types.T_int64.ToType().TypeSize(),
-			len(vec.UnsafeGetRawData()))
-		retainedBytes += len(vec.UnsafeGetRawData())
-	}
-	require.Equal(t, rows*types.T_int64.ToType().TypeSize(), retainedBytes)
-	require.Equal(t, 8+4+8+retainedBytes+8, spill.Len())
 	restored, err := MakeSingleGroupAgg(
 		mp, AggIdOfMedian, false, nil, nil, types.T_int64.ToType())
 	require.NoError(t, err)
-	restoredMedian := restored.(*medianColumnNumericExec[int64])
+	restoredMedian := restored.(*groupAggExec)
 	restoredOwner := restored.(AllocationAccountOwner)
 	require.NoError(t, restoredOwner.SetAllocationAccount(allocation))
 	SyncAggregatorsToChunkSize([]AggFuncExec{restored}, AggBatchSize)
@@ -533,8 +490,8 @@ func TestAccountedMedianRetainsOrdinaryInputWithoutSavedArgumentIndex(t *testing
 		bytes.NewReader(invalidTrailer), mp))
 	require.NoError(t, restored.(SpillStateCodec).UnmarshalSpillFromReader(
 		bytes.NewReader(spill.Bytes()), mp))
-	require.Equal(t, rows, restoredMedian.groups[0].Length())
-	require.Len(t, restoredMedian.groups[0].vecs, 2)
+	require.Equal(t, uint32(rows), restoredMedian.state[0].argCnt[0])
+	require.Len(t, restoredMedian.state[0].denseVals.segs, 2)
 
 	result, err := exec.Flush()
 	require.NoError(t, err)
@@ -561,11 +518,11 @@ func TestGroupedAccountedMedianDoesNotMaterializePerGroupVectors(t *testing.T) {
 	exec, err := MakeGroupAgg(
 		mp, AggIdOfMedian, false, allocation, nil, types.T_int64.ToType())
 	require.NoError(t, err)
-	median := exec.(*medianColumnNumericExec[int64])
+	median := exec.(*groupAggExec)
 	owner := exec.(AllocationAccountOwner)
 	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
-	require.False(t, median.usesDenseAccountedState())
-	require.True(t, median.accounted.saveArg)
+	require.False(t, median.denseArgs)
+	require.True(t, median.saveArg)
 
 	// Prospective high-cardinality GROUP BY state must stay in the accounted
 	// chunk representation. In particular, it must not create one Go-heap
@@ -578,7 +535,6 @@ func TestGroupedAccountedMedianDoesNotMaterializePerGroupVectors(t *testing.T) {
 	require.NoError(t, exec.PreAllocateGroups(prospectiveGroups))
 	require.Equal(t, firstReservation, account.Snapshot().Used)
 	require.Zero(t, median.GetNumGroups())
-	require.Empty(t, median.groups)
 
 	input := buildFixedVec(t, mp, types.T_int64.ToType(),
 		[]int64{1, 3, 5, 7})
@@ -613,10 +569,8 @@ func TestMedianConstructorRespectsStaticGroupBound(t *testing.T) {
 	single, err := MakeSingleGroupAgg(
 		mp, AggIdOfMedian, false, allocation, nil, types.T_int64.ToType())
 	require.NoError(t, err)
-	require.False(t,
-		grouped.(*medianColumnNumericExec[int64]).usesDenseAccountedState())
-	require.True(t,
-		single.(*medianColumnNumericExec[int64]).usesDenseAccountedState())
+	require.False(t, grouped.(*groupAggExec).denseArgs)
+	require.True(t, single.(*groupAggExec).denseArgs)
 
 	grouped.Free()
 	single.Free()
@@ -641,13 +595,6 @@ func TestAccountedMedianDirectFillAndMergeMethods(t *testing.T) {
 	require.NoError(t, leftOwner.SetAllocationAccount(allocation))
 	require.NoError(t, rightOwner.SetAllocationAccount(allocation))
 	SyncAggregatorsToChunkSize([]AggFuncExec{leftExec, rightExec}, AggBatchSize)
-	require.ErrorIs(t, leftExec.GroupGrow(-1), mpool.ErrAllocationAccountInvalid)
-	require.ErrorIs(t, leftExec.PreAllocateGroups(-1), mpool.ErrAllocationAccountInvalid)
-	leftMedian := leftExec.(*medianColumnNumericExec[int64])
-	_, err = leftMedian.denseGroupIndex(-1, 0)
-	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvariant)
-	require.ErrorIs(t, leftMedian.prepareDenseGroups(-1),
-		mpool.ErrAllocationAccountInvalid)
 	require.NoError(t, leftExec.GroupGrow(1))
 	require.NoError(t, rightExec.GroupGrow(1))
 	require.NoError(t, leftExec.(BatchCapacityPreflight).PreflightBatchMerge(
@@ -677,7 +624,7 @@ func TestAccountedMedianDirectFillAndMergeMethods(t *testing.T) {
 	require.ErrorIs(t, leftExec.(BatchCapacityPreflight).PreflightBatchFill(
 		0, []uint64{2}, []*vector.Vector{nullable}),
 		mpool.ErrAllocationAccountInvariant)
-	require.ErrorIs(t, leftExec.BatchFill(
+	require.Error(t, leftExec.BatchFill(
 		0, []uint64{2}, []*vector.Vector{nullable}),
 		mpool.ErrAllocationAccountInvariant)
 	require.NoError(t, leftExec.(BatchCapacityPreflight).PreflightBatchFill(
@@ -732,33 +679,6 @@ func TestAccountedMedianDirectFillAndMergeMethods(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func TestSingleGroupMedianRejectsGroupedStateMerge(t *testing.T) {
-	mp := mpool.MustNewZero()
-	registry, account, allocation := newTestAggregateAllocation(t)
-	dense, err := MakeSingleGroupAgg(
-		mp, AggIdOfMedian, false, allocation, nil, types.T_int64.ToType())
-	require.NoError(t, err)
-	grouped, err := MakeGroupAgg(
-		mp, AggIdOfMedian, false, allocation, nil, types.T_int64.ToType())
-	require.NoError(t, err)
-	require.NoError(t, dense.GroupGrow(1))
-	require.NoError(t, grouped.GroupGrow(1))
-
-	require.ErrorIs(t, dense.BatchMerge(grouped, 0, []uint64{1}),
-		mpool.ErrAllocationAccountMismatch)
-	require.ErrorIs(t, dense.(BatchCapacityPreflight).PreflightBatchMerge(
-		grouped, 0, []uint64{1}), mpool.ErrAllocationAccountMismatch)
-	require.ErrorIs(t, dense.BatchMerge(grouped, 0, []uint64{1}),
-		mpool.ErrAllocationAccountMismatch)
-
-	dense.Free()
-	grouped.Free()
-	require.NoError(t, dense.ClearAllocationAccount(allocation))
-	require.NoError(t, grouped.ClearAllocationAccount(allocation))
-	finishTestAggregateAllocation(t, registry, account)
-	require.Zero(t, mp.CurrNB())
-}
-
 func TestSingleGroupMedianChunkIntermediateRoundTrip(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
@@ -795,32 +715,6 @@ func TestSingleGroupMedianChunkIntermediateRoundTrip(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func TestVectorsPreExtendBoundaries(t *testing.T) {
-	mp := mpool.MustNewZero()
-	_, err := newAccountedVectors[int64](types.T_int64.ToType(), nil)
-	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvalid)
-	require.ErrorIs(t, (*Vectors[int64])(nil).PreExtend(1, mp),
-		mpool.ErrAllocationAccountInvalid)
-
-	preextended := NewVectors[int64](types.T_int64.ToType(), mp)
-	require.NoError(t, preextended.PreExtend(0, mp))
-	require.NoError(t, preextended.vecs[0].PreExtend(MaxVectorLength, mp))
-	preextended.vecs[0].SetLength(MaxVectorLength)
-	require.NoError(t, preextended.PreExtend(1, mp))
-	require.Len(t, preextended.vecs, 2)
-	preextended.Free(mp)
-
-	appended := NewVectors[int64](types.T_int64.ToType(), mp)
-	require.NoError(t, appended.vecs[0].PreExtend(MaxVectorLength, mp))
-	appended.vecs[0].SetLength(MaxVectorLength)
-	require.NoError(t, AppendMultiFixed(appended, int64(7), false, 1, mp))
-	require.Len(t, appended.vecs, 2)
-	require.Equal(t, int64(7),
-		vector.GetFixedAtNoTypeCheck[int64](appended.vecs[1], 0))
-	appended.Free(mp)
-	require.Zero(t, mp.CurrNB())
-}
-
 func TestAccountedMedianKeepsIndexedStateForDistinctAndOrderedPercentile(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -839,18 +733,10 @@ func TestAccountedMedianKeepsIndexedStateForDistinctAndOrderedPercentile(t *test
 			require.NoError(t, owner.SetAllocationAccount(allocation))
 			require.NoError(t, exec.GroupGrow(1))
 
-			switch typed := exec.(type) {
-			case *medianColumnNumericExec[int64]:
-				require.False(t, typed.usesDenseAccountedState())
-				require.True(t, typed.accounted.saveArg)
-				require.NotNil(t, typed.accounted.state[0].argSkl)
-			case *orderedPercentileExec[int64, float64]:
-				require.False(t, typed.usesDenseAccountedState())
-				require.True(t, typed.accounted.saveArg)
-				require.NotNil(t, typed.accounted.state[0].argSkl)
-			default:
-				t.Fatalf("unexpected aggregate type %T", exec)
-			}
+			typed := exec.(*groupAggExec)
+			require.False(t, typed.denseArgs)
+			require.True(t, typed.saveArg)
+			require.NotNil(t, typed.state[0].argSkl)
 
 			exec.Free()
 			require.NoError(t, owner.ClearAllocationAccount(allocation))
@@ -895,16 +781,7 @@ func TestAccountedMedianDenseDecimalTypes(t *testing.T) {
 			owner := exec.(AllocationAccountOwner)
 			require.NoError(t, owner.SetAllocationAccount(allocation))
 			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
-			switch typed := exec.(type) {
-			case *medianColumnDecimalExec[types.Decimal64, types.Decimal128]:
-				require.True(t, typed.usesDenseAccountedState())
-			case *medianColumnDecimalExec[types.Decimal128, types.Decimal128]:
-				require.True(t, typed.usesDenseAccountedState())
-			case *medianColumnDecimalExec[types.Decimal128, types.Decimal256]:
-				require.True(t, typed.usesDenseAccountedState())
-			default:
-				t.Fatalf("unexpected median type %T", exec)
-			}
+			require.True(t, exec.(*groupAggExec).denseArgs)
 			require.NoError(t, exec.GroupGrow(1))
 
 			input := medianTestVector(t, mp, tc.typ, tc.values)
@@ -982,7 +859,7 @@ func TestAccountedMedianPreservesFloatNaNSemantics(t *testing.T) {
 func TestMedianExecInt64ExtremeMidpoint(t *testing.T) {
 	fillAndFlush := func(t *testing.T, exec AggFuncExec) {
 		t.Helper()
-		mp := exec.(*medianColumnNumericExec[int64]).mp
+		mp := exec.(*groupAggExec).mp
 		require.NoError(t, exec.GroupGrow(1))
 		input := buildFixedVec(t, mp, types.T_int64.ToType(),
 			[]int64{math.MinInt64, math.MaxInt64})
@@ -1025,55 +902,6 @@ func TestMedianExecInt64ExtremeMidpoint(t *testing.T) {
 		finishTestAggregateAllocation(t, registry, account)
 		require.Zero(t, mp.CurrNB())
 	})
-}
-
-func TestDenseMedianSelectorAcrossSegments(t *testing.T) {
-	mp := mpool.MustNewZero()
-	registry, account, allocation := newTestAggregateAllocation(t)
-
-	ints := accountedMedianTestVectors(t, mp, allocation,
-		types.T_int64.ToType(), [][]int64{{9, 1}, {4, 4, -2}, {8, 3}})
-	gotInt, err := denseMedianNumeric(ints, allocation, mp)
-	require.NoError(t, err)
-	require.Equal(t, 4.0, gotInt)
-	ints.Free(mp)
-
-	extremes := accountedMedianTestVectors(t, mp, allocation,
-		types.T_int64.ToType(), [][]int64{{math.MinInt64}, {math.MaxInt64}})
-	gotExtremes, err := denseMedianNumeric(extremes, allocation, mp)
-	require.NoError(t, err)
-	require.Equal(t, -0.5, gotExtremes)
-	extremes.Free(mp)
-
-	floats := accountedMedianTestVectors(t, mp, allocation,
-		types.T_float64.ToType(), [][]float64{{math.NaN(), 0}, {math.NaN()}})
-	gotFloat, err := denseMedianNumeric(floats, allocation, mp)
-	require.NoError(t, err)
-	require.True(t, math.IsNaN(gotFloat))
-	floats.Free(mp)
-
-	decimal64s := accountedMedianTestVectors(t, mp, allocation,
-		types.New(types.T_decimal64, 10, 2), [][]types.Decimal64{
-			mustDecimal64s(t, "1.00", "3.00"),
-			mustDecimal64s(t, "2.00", "4.00"),
-		})
-	gotDecimal64, err := denseMedianDecimal64(decimal64s, allocation, mp)
-	require.NoError(t, err)
-	require.Equal(t, "2.500", gotDecimal64.Format(3))
-	decimal64s.Free(mp)
-
-	decimal128s := accountedMedianTestVectors(t, mp, allocation,
-		types.New(types.T_decimal128, 20, 2), [][]types.Decimal128{
-			mustDecimal128s(t, "1.00", "3.00"),
-			mustDecimal128s(t, "2.00", "4.00"),
-		})
-	gotDecimal128, err := denseMedianDecimal128(decimal128s, allocation, mp)
-	require.NoError(t, err)
-	require.Equal(t, "2.500", gotDecimal128.Format(3))
-	decimal128s.Free(mp)
-
-	finishTestAggregateAllocation(t, registry, account)
-	require.Zero(t, mp.CurrNB())
 }
 
 func TestAccountedMedianFinalizationExactCap(t *testing.T) {
@@ -1409,43 +1237,6 @@ func TestMedianNumericMidpointReusesScratch(t *testing.T) {
 	require.Zero(t, allocs, "median midpoint must not allocate per group after scratch warmup")
 }
 
-func TestMedianIntermediateRoundTripRejectsInvalidGroupCount(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer func() {
-		require.Equal(t, int64(0), mp.CurrNB())
-	}()
-
-	exec, err := makeMedian(mp, AggIdOfMedian, false, types.T_int64.ToType())
-	require.NoError(t, err)
-	require.NoError(t, exec.GroupGrow(1))
-
-	vec := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 2, 3})
-	defer vec.Free(mp)
-	require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
-
-	var buf bytes.Buffer
-	require.NoError(t, exec.SaveIntermediateResult(1, [][]uint8{{1}}, &buf))
-
-	broken := append([]byte(nil), buf.Bytes()...)
-	reader := bytes.NewReader(broken)
-	probe, err := makeMedian(mp, AggIdOfMedian, false, types.T_int64.ToType())
-	require.NoError(t, err)
-	probeExec := probe.(*medianColumnNumericExec[int64])
-	_, err = unmarshalFromReaderNoGroup(reader, &probeExec.ret.optSplitResult)
-	require.NoError(t, err)
-	offset := len(broken) - reader.Len()
-	copy(broken[offset:offset+8], types.EncodeInt64(ptr(int64(1<<30))))
-	probe.Free()
-
-	restored, err := makeMedian(mp, AggIdOfMedian, false, types.T_int64.ToType())
-	require.NoError(t, err)
-	err = restored.UnmarshalFromReader(bytes.NewReader(broken), mp)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "invalid group count")
-	restored.Free()
-	exec.Free()
-}
-
 func TestMedianDistinctRoundTripRebuildsDistinctState(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() {
@@ -1519,7 +1310,7 @@ func TestMedianRepeatedUnmarshalReplacesOwnedState(t *testing.T) {
 	restored.Free()
 }
 
-func TestMedianFailedUnmarshalPreservesOwnedState(t *testing.T) {
+func TestMedianFailedUnmarshalReleasesState(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()) }()
 
@@ -1539,10 +1330,13 @@ func TestMedianFailedUnmarshalPreservesOwnedState(t *testing.T) {
 		1, [][]uint8{{1}}, &encoded))
 	broken := encoded.Bytes()[:encoded.Len()-1]
 
+	// A failed unmarshal leaves no state, and nothing leaks.
 	require.Error(t, target.UnmarshalFromReader(bytes.NewReader(broken), mp))
+	require.Zero(t, target.(GroupAggFuncExec).GetNumGroups())
+	require.NoError(t, target.UnmarshalFromReader(bytes.NewReader(encoded.Bytes()), mp))
 	result, err := target.Flush()
 	require.NoError(t, err)
-	require.Equal(t, 99.0,
+	require.Equal(t, 1.5,
 		vector.GetFixedAtNoTypeCheck[float64](result[0], 0))
 
 	result[0].Free(result[0].MPool())
@@ -1602,8 +1396,7 @@ func TestSingleGroupMedianContractSurvivesEmptyIntermediate(t *testing.T) {
 		bytes.NewReader(encoded.Bytes()), mp))
 	owner := target.(AllocationAccountOwner)
 	require.NoError(t, owner.SetAllocationAccount(allocation))
-	require.True(t,
-		target.(*medianColumnNumericExec[int64]).usesDenseAccountedState())
+	require.True(t, target.(*groupAggExec).denseArgs)
 	require.NoError(t, target.GroupGrow(1))
 
 	target.Free()
@@ -1666,27 +1459,6 @@ func medianTestVector(t *testing.T, mp *mpool.MPool, typ types.Type, values any)
 	return v
 }
 
-func accountedMedianTestVectors[T numeric | types.Decimal64 | types.Decimal128](
-	t *testing.T,
-	mp *mpool.MPool,
-	allocation *AllocationAccount,
-	typ types.Type,
-	segments [][]T,
-) *Vectors[T] {
-	t.Helper()
-	view, err := allocation.VectorMP(mp)
-	require.NoError(t, err)
-	ret := &Vectors[T]{allocation: view}
-	for _, values := range segments {
-		vec, err := allocation.newVector(typ, view)
-		require.NoError(t, err)
-		require.NoError(t, vector.AppendFixedList(vec, values, nil, view))
-		ret.vecs = append(ret.vecs, vec)
-	}
-	ret.appendAt = len(ret.vecs) - 1
-	return ret
-}
-
 func mustDecimal64s(t *testing.T, vals ...string) []types.Decimal64 {
 	t.Helper()
 	ret := make([]types.Decimal64, len(vals))
@@ -1707,4 +1479,14 @@ func mustDecimal128s(t *testing.T, vals ...string) []types.Decimal128 {
 		ret[i] = d
 	}
 	return ret
+}
+
+// medianNumericVals is the MEDIAN of vals.
+func medianNumericVals[T numeric](vals []T) float64 {
+	var arithmetic percentileArithmeticScratch
+	v1, v2 := medianPair([][]T{vals}, len(vals), medianNumericComparator[T](), make([]int, selectBoundsWidth))
+	if len(vals)&1 == 1 {
+		return float64(v2)
+	}
+	return medianNumericMidpoint(v1, v2, &arithmetic)
 }

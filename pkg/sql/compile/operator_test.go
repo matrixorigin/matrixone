@@ -1055,6 +1055,29 @@ func TestPartitionConstructionAndDuplicationPreserveHashConfiguration(t *testing
 	require.Equal(t, op.SpillMem, duplicated.SpillMem)
 }
 
+func TestPartitionIndexInsertRequiresExplicitRouting(t *testing.T) {
+	// ON DELETE SET NULL can retain extra FK columns on a plain index insert.
+	// The projection width alone cannot distinguish them from partition keys.
+	node := &plan.Node{
+		NodeType: plan.Node_INSERT,
+		InsertCtx: &plan.InsertCtx{TableDef: &plan.TableDef{
+			FeatureFlag: features.IndexTable,
+			Cols:        []*plan.ColDef{{}, {}},
+		}},
+		ProjectList: []*plan.Expr{{}, {}, {}},
+	}
+	require.False(t, isPartitionIndexInsert(node))
+
+	node.InsertCtx.PartitionIndexRouting = true
+	require.True(t, isPartitionIndexInsert(node))
+	copied := plan2.DeepCopyInsertCtx(node.InsertCtx)
+	data, err := copied.Marshal()
+	require.NoError(t, err)
+	node.InsertCtx = &plan.InsertCtx{}
+	require.NoError(t, node.InsertCtx.Unmarshal(data))
+	require.True(t, isPartitionIndexInsert(node))
+}
+
 func TestHasPartitionedUpdateTargetChecksEveryMainContext(t *testing.T) {
 	contexts := []*plan.UpdateCtx{
 		{TableDef: &plan.TableDef{TblId: 1}},

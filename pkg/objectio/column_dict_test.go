@@ -72,8 +72,11 @@ func dictCacheData(t *testing.T, src *vector.Vector, algo uint8) fscache.Data {
 		input = compressTestColumn(t, encoded)
 	}
 	size := int64(len(encoded))
-	construct := dictColumnConstructor(columnCacheConstructorFactory(size, algo), size, algo)
-	data, err := construct(t.Context(), nil, input, fileservice.DefaultCacheDataAllocator())
+	fallback := columnCacheConstructorFactory(size, algo)
+	construct := dictColumnConstructor(fallback, size, algo)
+	require.NotEqual(t, fallback.Format, construct.Format)
+	require.NotNil(t, construct.Validate)
+	data, err := construct.Decode(t.Context(), nil, input, fileservice.DefaultCacheDataAllocator())
 	require.NoError(t, err)
 	t.Cleanup(data.Release)
 	return data

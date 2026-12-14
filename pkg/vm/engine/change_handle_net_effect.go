@@ -28,10 +28,11 @@ type collectChangesKeepTrailingDeletesKey struct{}
 // key was absent before the range. A consumer seeded from an EARLIER generation
 // breaks that precondition: CREATE TABLE ... CLONE / DATA BRANCH / RESTORE copy
 // an index's built state, and the clone's own row appends fall inside the first
-// change range the copy is maintained from, so a key deleted in that same range
-// is both re-inserted and deleted there while the copied state still holds it.
-// Losing the tombstone leaves the copied entry queryable forever, while an extra
-// DELETE of a key the consumer does not hold is a no-op.
+// change range the copy is maintained from. CDC replay can also start before a
+// range whose sink transaction committed but whose watermark was not published.
+// In either case the consumer may already hold a key that is inserted and then
+// deleted inside the range. Losing the tombstone leaves stale state, while an
+// extra DELETE of a key the consumer does not hold is a no-op.
 func WithCollectChangesKeepTrailingDeletes(ctx context.Context) context.Context {
 	if ctx == nil {
 		return nil

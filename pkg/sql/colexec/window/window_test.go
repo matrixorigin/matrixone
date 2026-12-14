@@ -1673,7 +1673,7 @@ func TestWindowOrderedPercentileSpilledMergeCancellationClosesAndReuses(t *testi
 	// poll proves that finalization entered the real spilled-run merge and made
 	// progress; this is not cancellation at finalizer entry.
 	originalCtx := proc.Ctx
-	proc.Ctx = newCancelInFunctionContext("selectSpilledValues", 2)
+	proc.Ctx = newCancelInFunctionContext("selectRanks", 2)
 	result, err := vm.Exec(arg, proc)
 	require.Nil(t, result.Batch)
 	require.ErrorIs(t, err, context.Canceled)

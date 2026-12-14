@@ -1,0 +1,33 @@
+drop snapshot if exists exact_join_frequency_snap;
+drop database if exists exact_join_frequency_snapshot;
+create database exact_join_frequency_snapshot;
+use exact_join_frequency_snapshot;
+create table hist(id int primary key, k int not null);
+create table dim(id int primary key, k int not null);
+insert into hist select g.result, g.result from generate_series(1,100) g;
+insert into dim select g.result, 1000 from generate_series(1,100) g;
+analyze table hist(k) fullscan;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+exact_join_frequency_snapshot.hist  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  100  ¦  1  ¦  100  ¦  1  ¦  2800  ¦  OK  ¦  q=1/1
+analyze table dim(k) fullscan;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+exact_join_frequency_snapshot.dim  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  100  ¦  1  ¦  100  ¦  1  ¦  2800  ¦  OK  ¦  q=1/1
+create snapshot exact_join_frequency_snap for database exact_join_frequency_snapshot;
+update hist set k=1000;
+analyze table hist(k) fullscan;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+exact_join_frequency_snapshot.hist  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  100  ¦  1  ¦  100  ¦  1  ¦  2800  ¦  OK  ¦  q=1/1
+select count(*) as joined from hist h join dim d on h.k=d.k;
+➤ joined[-5,64,0]  𝄀
+10000
+explain format=json select h.id from hist h join dim d on h.k=d.k;
+-- @regex("Join[^}]*estimated_rows[^0-9]*10000[},]", true)
+EXPLAIN
+select count(*) as joined from hist{snapshot='exact_join_frequency_snap'} h join dim d on h.k=d.k;
+➤ joined[-5,64,0]  𝄀
+0
+explain format=json select h.id from hist{snapshot='exact_join_frequency_snap'} h join dim d on h.k=d.k;
+-- @regex("Join[^}]*estimated_rows[^0-9]*100[},]", true)
+EXPLAIN
+drop snapshot exact_join_frequency_snap;
+drop database exact_join_frequency_snapshot;

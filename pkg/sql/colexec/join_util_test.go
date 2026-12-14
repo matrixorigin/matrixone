@@ -280,28 +280,32 @@ func newKeyValueInput(t *testing.T, mp *mpool.MPool, first int64, rows, size int
 // requireKeyValueRows checks that the retained keys count up from 0 and the
 // value lengths follow sizes, one entry per input.
 func requireKeyValueRows(t *testing.T, batches *Batches, inputs []*batch.Batch) {
-	total := 0
-	for _, in := range inputs {
-		total += in.RowCount()
-	}
-	want := make([]int64, 0, total)
-	wantSize := make([]int, 0, total)
-	for _, in := range inputs {
-		want = append(want, vector.MustFixedColNoTypeCheck[int64](in.Vecs[0])...)
-		for row := range in.RowCount() {
-			wantSize = append(wantSize, len(in.Vecs[1].GetBytesAt(row)))
-		}
-	}
-	got := 0
+	t.Helper()
+	input, offset := 0, 0
 	for _, bat := range batches.Buf {
 		keys := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])
 		for row := range bat.RowCount() {
-			require.Equal(t, want[got], keys[row])
-			require.Len(t, bat.Vecs[1].GetBytesAt(row), wantSize[got])
-			got++
+			for input < len(inputs) && offset == inputs[input].RowCount() {
+				input++
+				offset = 0
+			}
+			if input == len(inputs) {
+				t.Fatalf("unexpected extra key %d", keys[row])
+			}
+			in := inputs[input]
+			if want := vector.MustFixedColNoTypeCheck[int64](in.Vecs[0])[offset]; keys[row] != want {
+				t.Fatalf("input %d row %d: key %d, want %d", input, offset, keys[row], want)
+			}
+			if want, got := len(in.Vecs[1].GetBytesAt(offset)), len(bat.Vecs[1].GetBytesAt(row)); got != want {
+				t.Fatalf("input %d row %d: value length %d, want %d", input, offset, got, want)
+			}
+			offset++
 		}
 	}
-	require.Equal(t, len(want), got)
+	for ; input < len(inputs); input++ {
+		require.Equal(t, inputs[input].RowCount(), offset, "input %d", input)
+		offset = 0
+	}
 }
 
 // TestCopyIntoBatchesSpeculationNeverRejectsAFittingCopy runs the same copies
