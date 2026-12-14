@@ -42,7 +42,7 @@ func (c *Compile) joinInputsOnCoordinator(probe, build []*Scope) bool {
 	return true
 }
 
-func (c *Compile) singleCoordinatorJoinInput(scopes []*Scope) []*Scope {
+func (c *Compile) singleCoordinatorInput(scopes []*Scope) []*Scope {
 	if len(scopes) == 1 && scopes[0].NodeInfo.Mcpu == 1 && scopes[0].ipAddrMatch(c.addr) {
 		return scopes
 	}
@@ -90,7 +90,7 @@ func (c *Compile) colocateBroadcastJoinInputs(probe, build []*Scope) ([]*Scope, 
 	if !remoteBuildMismatch && !broadcastInputNeedsCoordinator(probe, build) {
 		return probe, build
 	}
-	return c.singleCoordinatorJoinInput(probe), c.singleCoordinatorJoinInput(build)
+	return c.singleCoordinatorInput(probe), c.singleCoordinatorInput(build)
 }
 
 // Multi-probe broadcast leaves each probe in place and dispatches build batches
@@ -103,7 +103,7 @@ func (c *Compile) placeMultiProbeBroadcastBuild(probe, build []*Scope) ([]*Scope
 	if !broadcastInputNeedsCoordinator(build) {
 		return probe, build
 	}
-	build = c.singleCoordinatorJoinInput(build)
+	build = c.singleCoordinatorInput(build)
 	for _, p := range probe {
 		if sameExecutionNode(p.NodeInfo, build[0].NodeInfo) {
 			// compileBuildSideForBroadcastJoin attaches to this probe, even
@@ -111,5 +111,5 @@ func (c *Compile) placeMultiProbeBroadcastBuild(probe, build []*Scope) ([]*Scope
 			return probe, build
 		}
 	}
-	return c.singleCoordinatorJoinInput(probe), build
+	return c.singleCoordinatorInput(probe), build
 }

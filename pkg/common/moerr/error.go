@@ -29,6 +29,16 @@ import (
 
 const MySQLDefaultSqlState = "HY000"
 
+// Keep the upstream serialized codes for runtime native function errors.
+const (
+	ErrWrongParamCountToNativeFct uint16 = 20333
+	ErrAESInvalidIV               uint16 = 20334
+	ErrUnknownCharacterSet        uint16 = 20355
+	ErrUnknownCollation           uint16 = 20356
+	ErrCollationCharsetMismatch   uint16 = 20357
+	ErrWrongValueForVar           uint16 = 20358
+)
+
 const (
 	// 0 - 99 is OK.  They do not contain info, and are special handled
 	// using a static instance, no alloc.
@@ -117,6 +127,8 @@ const (
 	ErrCannotConvertString  uint16 = 20337
 	// Keep the serialized code distinct from errors already allocated on main.
 	ErrDupValueInType uint16 = 20353
+
+	ErrDropNonExistsTable uint16 = 20345
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -457,11 +469,20 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrWindowInvalidUse:     {ER_WINDOW_INVALID_WINDOW_FUNC_USE, []string{"HY000"}, "You cannot use the window function '%s' in this context"},
 	ErrViewSelectTmpTable:   {ER_VIEW_SELECT_TMPTABLE, []string{MySQLDefaultSqlState}, "View's SELECT refers to a temporary table '%-.192s'"},
 
+	ErrWrongParamCountToNativeFct: {ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, []string{"42000"}, "Incorrect parameter count in the call to native function '%-.192s'"},
+	ErrAESInvalidIV:               {ER_AES_INVALID_IV, []string{"HY000"}, "The initialization vector supplied to %s is too short. Must be at least %d bytes long"},
+
+	ErrUnknownCharacterSet:      {ER_UNKNOWN_CHARACTER_SET, []string{"42000"}, "Unknown character set: '%-.64s'"},
+	ErrUnknownCollation:         {ER_UNKNOWN_COLLATION, []string{"HY000"}, "Unknown collation: '%-.64s'"},
+	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
+	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
+
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
 	ErrLogServiceNotReady:                       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "log service not ready"},
 	ErrBadDB:                                    {ER_BAD_DB_ERROR, []string{"42000"}, "Unknown database %s"},
 	ErrNoSuchTable:                              {ER_NO_SUCH_TABLE, []string{"42S02"}, "no such table %s.%s"},
+	ErrDropNonExistsTable:                       {ER_BAD_TABLE_ERROR, []string{"42S02"}, "Unknown table '%-.129s'"},
 	ErrNoSuchSequence:                           {ER_NO_SUCH_TABLE, []string{"42S02"}, "no such sequence %s.%s"},
 	ErrEmptyVector:                              {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "empty vector"},
 	ErrFileNotFound:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "file %s is not found"},
@@ -1098,6 +1119,22 @@ func NewEnumSetValueTruncated(ctx context.Context, message string) *Error {
 	return newError(ctx, ErrEnumSetValueTruncated, message)
 }
 
+func NewUnknownCharacterSet(ctx context.Context, charset string) *Error {
+	return newError(ctx, ErrUnknownCharacterSet, charset)
+}
+
+func NewUnknownCollation(ctx context.Context, collation string) *Error {
+	return newError(ctx, ErrUnknownCollation, collation)
+}
+
+func NewCollationCharsetMismatch(ctx context.Context, collation, charset string) *Error {
+	return newError(ctx, ErrCollationCharsetMismatch, collation, charset)
+}
+
+func NewWrongValueForVar(ctx context.Context, name, value string) *Error {
+	return newError(ctx, ErrWrongValueForVar, name, value)
+}
+
 func NewInvalidArg(ctx context.Context, arg string, val any) *Error {
 	msg := fmt.Sprintf("%v", val)
 	return newError(ctx, ErrInvalidArg, arg, msg)
@@ -1308,6 +1345,18 @@ func NewNotLeaseHolder(ctx context.Context, holderId uint64) *Error {
 func NewNoSuchTable(ctx context.Context, db, tbl string) *Error {
 	noReportCtx := errutil.ContextWithNoReport(ctx, true)
 	return newError(noReportCtx, ErrNoSuchTable, db, tbl)
+}
+
+// NewNoSuchTablef keeps the caller's diagnostic while exposing MySQL error 1146.
+func NewNoSuchTablef(ctx context.Context, format string, args ...any) *Error {
+	err := NewNoSuchTable(ctx, "", "")
+	err.message = fmt.Sprintf(format, args...)
+	return err
+}
+
+func NewErrDropNonExistsTable(ctx context.Context, db, tbl string) *Error {
+	noReportCtx := errutil.ContextWithNoReport(ctx, true)
+	return newError(noReportCtx, ErrDropNonExistsTable, db+"."+tbl)
 }
 
 func NewNoSuchSequence(ctx context.Context, db, tbl string) *Error {

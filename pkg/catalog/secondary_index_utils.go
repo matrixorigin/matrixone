@@ -138,6 +138,7 @@ const (
 	IndexAlgoParamMaxIndexCapacity    = "max_index_capacity"
 	IndexAlgoParamQuantizerTrainLimit = "quantizer_train_limit"
 
+	IndexAlgoParamKeyPartOrder  = "key_part_order"
 	IndexAlgoParamPrefixLengths = "prefix_lengths"
 	// IndexAlgoParamPrefixLengthsV2 stores a JSON object when a quoted column
 	// name contains a delimiter used by the legacy prefix encoding.
@@ -328,6 +329,34 @@ func IndexParamsMapToJsonString(res map[string]string) (string, error) {
 		return "", err
 	}
 	return string(str), nil
+}
+
+// AddIndexKeyPartOrderToParams persists the declared order of the logical
+// key parts. The hidden primary-key suffix has no declared order.
+func AddIndexKeyPartOrderToParams(indexParams string, keyParts []*tree.KeyPart) (string, error) {
+	descending := false
+	order := make([]byte, len(keyParts))
+	for i, part := range keyParts {
+		order[i] = 'A'
+		if part.Direction == tree.Descending {
+			order[i] = 'D'
+			descending = true
+		}
+	}
+	if !descending {
+		return indexParams, nil
+	}
+
+	params := make(map[string]string)
+	if indexParams != "" {
+		var err error
+		params, err = IndexParamsStringToMap(indexParams)
+		if err != nil {
+			return "", err
+		}
+	}
+	params[IndexAlgoParamKeyPartOrder] = string(order)
+	return IndexParamsMapToJsonString(params)
 }
 
 func AddIndexPrefixLengthsToParams(indexParams string, keyParts []*tree.KeyPart) (string, error) {

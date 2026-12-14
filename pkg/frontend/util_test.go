@@ -869,6 +869,59 @@ func TestGetExprValue(t *testing.T) {
 			}
 		}
 
+		t.Run("SET NAMES with explicit collation", func(t *testing.T) {
+			const sql = "SET NAMES utf8mb4 COLLATE 'utf8mb4_0900_ai_ci'"
+			want := map[string]string{
+				"character_set_client":     "utf8mb4",
+				"character_set_connection": "utf8mb4",
+				"character_set_results":    "utf8mb4",
+				"collation_connection":     "utf8mb4_0900_ai_ci",
+			}
+			for name := range want {
+				require.NoError(t, ses.SetSessionSysVar(ctx, name, "latin1"))
+			}
+			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.NoError(t, handleSetVar(ses, ec, stmt.(*tree.SetVar), sql))
+			for name, expected := range want {
+				actual, err := ses.GetSessionSysVar(name)
+				require.NoError(t, err)
+				require.Equal(t, expected, actual, name)
+			}
+		})
+
+		const timeout = "innodb_lock_wait_timeout"
+		for _, tc := range []struct {
+			sql    string
+			system bool
+			want   any
+		}{
+			{sql: "SET @innodb_lock_wait_timeout=TRUE", want: true},
+			{sql: "SET SESSION innodb_lock_wait_timeout=DEFAULT", system: true, want: int64(120)},
+			{sql: "SET SESSION innodb_lock_wait_timeout=TRUE", system: true, want: int64(1)},
+		} {
+			t.Run(tc.sql, func(t *testing.T) {
+				if tc.system {
+					require.NoError(t, ses.SetSessionSysVar(ctx, timeout, int64(5)))
+				}
+				stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				require.NoError(t, handleSetVar(ses, ec, stmt.(*tree.SetVar), tc.sql))
+				if tc.system {
+					value, err := ses.GetSessionSysVar(timeout)
+					require.NoError(t, err)
+					require.Equal(t, tc.want, value)
+				} else {
+					value, err := ses.GetUserDefinedVar(timeout)
+					require.NoError(t, err)
+					require.Equal(t, tc.want, value.Value)
+					require.Equal(t, types.T_bool, value.Type.Oid)
+				}
+			})
+		}
+
 	})
 
 	cvey.Convey("", t, func() {
@@ -1257,7 +1310,7 @@ func (t testErr) Error() string {
 func Test_isErrorRollbackWholeTxn(t *testing.T) {
 	assert.Equal(t, false, isErrorRollbackWholeTxn(nil))
 	assert.Equal(t, false, isErrorRollbackWholeTxn(&testError{}))
-	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewLockWaitTimeoutNoCtx()))
+	assert.False(t, isErrorRollbackWholeTxn(moerr.NewLockWaitTimeoutNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewRetryForCNRollingRestart()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewDeadLockDetectedNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewLockTableBindChangedNoCtx()))
@@ -2475,4 +2528,35 @@ func TestExtractEnumDomainFromMoColumns(t *testing.T) {
 		require.Equal(t, uint32(1), cols[0].Typ.EnumEncoding)
 		require.Equal(t, payload, cols[0].Typ.Enumvalues)
 	}
+}
+
+func TestResultColumnOrigins(t *testing.T) {
+	q := &plan2.Query{ResultOrigins: []plan2.ResultColumnOrigin{
+		{Table: "items", Alias: "a", Column: "e", TypeId: int32(types.T_enum), EnumCollation: types.EnumCollationUTF8Bin},
+		{Table: "items", Alias: "a", Column: "n", TypeId: int32(types.T_uint32), MultipleKey: true},
+		{Table: "items", Alias: "a", Column: "b", TypeId: int32(types.T_varbinary)},
+		{},
+	}}
+	for i, tc := range []struct {
+		name  string
+		typ   defines.MysqlType
+		flags uint32
+	}{
+		{"e", defines.MYSQL_TYPE_STRING, defines.ENUM_FLAG | defines.BINARY_FLAG},
+		{"n", defines.MYSQL_TYPE_LONG, defines.UNSIGNED_FLAG | defines.MULTIPLE_KEY_FLAG},
+		{"b", defines.MYSQL_TYPE_VAR_STRING, defines.BINARY_FLAG},
+	} {
+		col := &plan2.ColDef{Name: "alias", Typ: plan2.Type{Id: q.ResultOrigins[i].TypeId}}
+		c, err := resultMysqlColumn(t.Context(), col, q, i)
+		require.NoError(t, err)
+		require.Equal(t, "a", c.Table())
+		require.Equal(t, "items", c.OrgTable())
+		require.Equal(t, tc.name, c.OrgName())
+		require.Equal(t, tc.typ, c.ColumnType())
+		require.Equal(t, uint16(tc.flags), c.Flag())
+	}
+	c, err := resultMysqlColumn(t.Context(), &plan2.ColDef{Name: "n", Typ: plan2.Type{Id: int32(types.T_uint32)}}, q, 3)
+	require.NoError(t, err)
+	require.Empty(t, c.OrgTable())
+	require.Zero(t, c.Flag()&uint16(defines.MULTIPLE_KEY_FLAG))
 }

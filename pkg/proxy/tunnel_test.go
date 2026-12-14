@@ -868,6 +868,189 @@ func TestCanStartTransfer(t *testing.T) {
 	})
 }
 
+func TestCOMStatisticsPreservesTransferEligibility(t *testing.T) {
+	statsRequest := []byte{1, 0, 0, 0, byte(frontend.COM_STATISTICS)}
+	closeKnown := []byte{5, 0, 0, 0, byte(frontend.COM_STMT_CLOSE), 1, 0, 0, 0}
+	closeUnknown := []byte{5, 0, 0, 0, byte(frontend.COM_STMT_CLOSE), 2, 0, 0, 0}
+	pingRequest := []byte{1, 0, 0, 0, byte(frontend.COM_PING)}
+	payload := "Uptime: 2  Threads: 1  Questions: 1"
+	statsResponse := append([]byte{byte(len(payload)), 0, 0, 1}, payload...)
+	errResponse := makeErrPacket(8)
+	idleStatus := uint16(frontend.SERVER_QUERY_WAS_SLOW | frontend.SERVER_STATUS_NO_GOOD_INDEX_USED)
+	idleOK, activeOK := makeOKPacket(8), makeOKPacket(8)
+	binary.LittleEndian.PutUint16(idleOK[7:9], idleStatus)
+	binary.LittleEndian.PutUint16(activeOK[7:9], idleStatus|frontend.SERVER_STATUS_IN_TRANS)
+
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	type exchange struct {
+		request, response func([]byte)
+		checkState        func(inTxn, inFlight bool)
+		checkCache        func(cacheable bool)
+		localEvent        func([]byte) IEvent
+		tun               *tunnel
+	}
+	run := func(name string, test func(t *testing.T, wire exchange)) {
+		t.Run(name, func(t *testing.T) {
+			defer leaktest.AfterTest(t)()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			tun := newTunnel(ctx, rt.Logger(), newCounterSet(), withConnCacheEnabled(true))
+			defer tun.Close()
+
+			clientProxy, client := net.Pipe()
+			defer client.Close()
+			defer clientProxy.Close()
+			serverProxy, server := net.Pipe()
+			defer server.Close()
+			defer serverProxy.Close()
+			deadline, _ := ctx.Deadline()
+			require.NoError(t, client.SetDeadline(deadline))
+			require.NoError(t, server.SetDeadline(deadline))
+
+			cc := newMockClientConn(clientProxy, "t1", clientInfo{}, nil, tun)
+			sc := newMockServerConn(serverProxy)
+			require.NoError(t, tun.run(cc, sc))
+			_, scp := tun.getPipes()
+
+			forward := func(from, to net.Conn, packet []byte) {
+				t.Helper()
+				_, err := from.Write(packet)
+				require.NoError(t, err)
+				forwarded := make([]byte, len(packet))
+				_, err = io.ReadFull(to, forwarded)
+				require.NoError(t, err)
+				require.Equal(t, packet, forwarded)
+			}
+			localEvent := func(packet []byte) IEvent {
+				t.Helper()
+				_, err := client.Write(packet)
+				require.NoError(t, err)
+				select {
+				case event := <-tun.reqC:
+					return event
+				case <-ctx.Done():
+					t.Fatal("proxy did not intercept the command")
+					return nil
+				}
+			}
+			wire := exchange{
+				request:  func(packet []byte) { forward(client, server, packet) },
+				response: func(packet []byte) { forward(server, client, packet) },
+				checkState: func(inTxn, inFlight bool) {
+					t.Helper()
+					require.Equal(t, !inTxn, scp.safeToTransfer(), "pipe transaction status")
+					require.Equal(t, inFlight, tun.hasInFlightClientRequest(), "request boundary")
+					require.Equal(t, !inTxn && !inFlight, tun.canStartTransfer(true), "transfer eligibility")
+				},
+				checkCache: func(cacheable bool) {
+					t.Helper()
+					var published ServerConn
+					quitHandler := &clientConn{
+						log: rt.Logger(),
+						tun: tun,
+						sc:  sc,
+						connCache: &mockConnCache{pushFn: func(_ cacheKey, backend ServerConn) bool {
+							published = backend
+							return true
+						}},
+					}
+					event := localEvent(makeQuitPacket())
+					require.NoError(t, quitHandler.HandleEvent(ctx, event, tun.respC))
+					require.Equal(t, cacheable, quitHandler.isConnCached())
+					if cacheable {
+						require.Same(t, sc, published)
+					} else {
+						require.Nil(t, published)
+					}
+				},
+				localEvent: localEvent,
+				tun:        tun,
+			}
+			test(t, wire)
+		})
+	}
+
+	run("silent close then query error, statistics and ping", func(t *testing.T, wire exchange) {
+		wire.request(closeKnown)
+		wire.request(makeSimplePacket("select invalid"))
+		wire.response(errResponse)
+		wire.checkState(false, false)
+		wire.request(statsRequest)
+		wire.response(statsResponse)
+		wire.checkState(false, false)
+		wire.request(pingRequest)
+		wire.response(idleOK)
+		wire.checkState(false, false)
+	})
+
+	run("silent close then statistics and ping remain cacheable", func(t *testing.T, wire exchange) {
+		wire.request(closeKnown)
+		wire.request(statsRequest)
+		wire.response(statsResponse)
+		wire.checkState(false, false)
+		wire.request(pingRequest)
+		wire.response(idleOK)
+		wire.checkState(false, false)
+		wire.checkCache(true)
+	})
+
+	run("unknown close error before statistics text recovers on ping", func(t *testing.T, wire exchange) {
+		wire.request(closeUnknown)
+		wire.request(statsRequest)
+		// Deliver the unsolicited CLOSE error after STATISTICS was forwarded.
+		wire.response(errResponse)
+		wire.response(statsResponse)
+		wire.checkState(true, false)
+		wire.tun.requestBoundary.Lock()
+		phase := wire.tun.requestBoundary.phase
+		wire.tun.requestBoundary.Unlock()
+		require.Equal(t, responsePhaseFirst, phase)
+		wire.request(pingRequest)
+		wire.response(idleOK)
+		wire.checkState(false, false)
+	})
+
+	run("pipelined statistics disable transfer and cache reuse", func(t *testing.T, wire exchange) {
+		wire.request(statsRequest)
+		wire.request(statsRequest)
+		wire.response(statsResponse)
+		wire.response(statsResponse)
+		wire.checkState(true, true)
+
+		// Even a later OK proving the session is idle cannot restore ownership.
+		wire.request(pingRequest)
+		wire.response(idleOK)
+		wire.checkState(false, true)
+		wire.tun.requestBoundary.Lock()
+		ambiguous := wire.tun.requestBoundary.ambiguous
+		wire.tun.requestBoundary.Unlock()
+		require.True(t, ambiguous)
+		wire.checkCache(false)
+	})
+
+	run("statistics preserve an active transaction", func(t *testing.T, wire exchange) {
+		wire.request(makeSimplePacket("begin"))
+		wire.response(activeOK)
+		wire.checkState(true, false)
+		wire.request(statsRequest)
+		wire.response(statsResponse)
+		wire.checkState(true, false)
+		wire.request(makeSimplePacket("rollback"))
+		wire.response(idleOK)
+		wire.checkState(false, false)
+	})
+
+	run("proxy consumed command releases its reservation", func(t *testing.T, wire exchange) {
+		event := wire.localEvent(makeSimplePacket("kill query 123"))
+		event.notify()
+		require.IsType(t, &killEvent{}, event)
+		wire.request(statsRequest)
+		wire.response(statsResponse)
+		wire.checkState(false, false)
+	})
+}
+
 func TestTransferCannotStartClearsInTransferForRetry(t *testing.T) {
 	rt := runtime.DefaultRuntime()
 	runtime.SetupServiceBasedRuntime("", rt)
@@ -1359,12 +1542,38 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		require.False(t, tun.hasInFlightClientRequest())
 	})
 
+	t.Run("statistics error releases its reservation and preserves status", func(t *testing.T) {
+		tun := &tunnel{}
+		statistics := []byte{1, 0, 0, 0, byte(frontend.COM_STATISTICS)}
+		require.True(t, tun.trackClientRequest(statistics))
+		require.True(t, tun.trackServerResponse(makeErrPacket(8)))
+		require.False(t, tun.hasInFlightClientRequest())
+	})
+
+	t.Run("discard locally consumed request", func(t *testing.T) {
+		tun := &tunnel{}
+		kill := makeSimplePacket("kill query 123")
+		require.True(t, tun.trackClientRequest(kill))
+		tun.discardConsumedRequest()
+		require.False(t, tun.hasInFlightClientRequest())
+		require.Zero(t, tun.requestBoundary.command)
+		require.Equal(t, responsePhaseFirst, tun.requestBoundary.phase)
+
+		require.True(t, tun.trackClientRequest(kill))
+		require.False(t, tun.trackClientRequest(makeSimplePacket("select 1")))
+		tun.discardConsumedRequest()
+		require.True(t, tun.requestBoundary.ambiguous)
+		require.True(t, tun.requestBoundary.inFlight)
+		require.True(t, tun.hasInFlightClientRequest())
+	})
+
 	t.Run("pipelined commands stay non-cacheable", func(t *testing.T) {
 		tun := &tunnel{}
-		tun.trackClientRequest(makeSimplePacket("select 1"))
-		tun.trackClientRequest(makeSimplePacket("select 2"))
-		tun.trackServerResponse(makeOKPacket(8))
-		tun.trackServerResponse(makeOKPacket(8))
+		require.True(t, tun.trackClientRequest(makeSimplePacket("select 1")))
+		require.False(t, tun.trackClientRequest(makeSimplePacket("select 2")))
+		require.False(t, tun.trackServerResponse(makeOKPacket(8)))
+		require.False(t, tun.trackServerResponse(makeOKPacket(8)))
+		require.True(t, tun.requestBoundary.ambiguous)
 		require.True(t, tun.hasInFlightClientRequest())
 	})
 
@@ -1537,7 +1746,10 @@ func TestTransferSync_SkipCachePopOnMigration(t *testing.T) {
 	serverProxy, server := net.Pipe()
 	defer serverProxy.Close()
 	defer server.Close()
-	source := &migrationUserLockQueryClient{userLevelLockReleaseSupported: true}
+	source := &migrationUserLockQueryClient{
+		userLevelLockReleaseSupported: true,
+		userDefinedVars:               []byte{1},
+	}
 	cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
 		clusterservice.WithServices([]metadata.CNService{
 			{ServiceID: "source", SQLAddress: serverProxy.RemoteAddr().String(), QueryAddress: "query"},

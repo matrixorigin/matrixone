@@ -27,6 +27,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -35,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -185,24 +187,52 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	rpc, err := qclient.NewQueryClient(sourceCN.ServiceID(), morpc.Config{})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rpc.Close()) })
-	export := rpc.NewRequest(query.CmdMethod_MigrateConnFrom)
-	export.MigrateConnFromRequest = &query.MigrateConnFromRequest{ConnID: connectionID(reader)}
+
+	sourceID := connectionID(reader)
 	destinationID := connectionID(migrationTarget)
+	// The client can read the last row before the frontend clears its
+	// in-flight flag. Retry only that export refusal on the pinned reader.
+	// A persistent prepared-state error must still fail either assertion.
+	exportReader := func() (*query.Response, error) {
+		exportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		for {
+			call := rpc.NewRequest(query.CmdMethod_MigrateConnFrom)
+			call.MigrateConnFromRequest = &query.MigrateConnFromRequest{
+				ConnID:                   sourceID,
+				UserDefinedVarsSupported: true,
+			}
+			resp, err := rpc.SendMessage(exportCtx, sourceAddress, call)
+			if !moerr.IsMoErrCode(err, moerr.OkExpectedMigrationPreparedState) {
+				return resp, err
+			}
+			select {
+			case <-exportCtx.Done():
+				return nil, err
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
 
 	exec(reader, "prepare move_doc from 'select id from policy_fixture.docs where id = ?'")
 	native, err := reader.PrepareContext(ctx, "select id from policy_fixture.docs where id = ?")
 	require.NoError(t, err)
 	defer native.Close()
 	assertIDs(func() (*sql.Rows, error) { return native.QueryContext(ctx, 2) }, 2)
-	exported, err := rpc.SendMessage(ctx, sourceAddress, export)
+	exported, err := exportReader()
 	require.NoError(t, err)
 	defer rpc.Release(exported)
-	require.Len(t, exported.MigrateConnFromResponse.PrepareStmts, 2)
+	snapshot := exported.MigrateConnFromResponse
+	require.Len(t, snapshot.PrepareStmts, 2)
+	require.NotEmpty(t, snapshot.UserDefinedVars)
 
 	replay := func(id uint32) error {
-		call := rpc.NewRequest(query.CmdMethod_MigrateConnTo)
+		call := rpc.NewRequest(query.CmdMethod_MigrateConnToSnapshot)
 		call.MigrateConnToRequest = &query.MigrateConnToRequest{
-			ConnID: id, PrepareStmts: exported.MigrateConnFromResponse.PrepareStmts, RoleState: exported.MigrateConnFromResponse.RoleState,
+			ConnID:          id,
+			PrepareStmts:    snapshot.PrepareStmts,
+			RoleState:       snapshot.RoleState,
+			UserDefinedVars: snapshot.UserDefinedVars,
 		}
 		resp, err := rpc.SendMessage(ctx, targetAddress, call)
 		if err == nil {
@@ -217,7 +247,7 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	}
 	require.NoError(t, replay(destinationID))
 	exec(migrationTarget, "set @move_doc_id = 2")
-	for _, stmt := range exported.MigrateConnFromResponse.PrepareStmts {
+	for _, stmt := range snapshot.PrepareStmts {
 		selectIDs(migrationTarget, fmt.Sprintf("execute %s using @move_doc_id", stmt.Name), 2)
 	}
 
@@ -238,9 +268,10 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	exec(observer, fmt.Sprintf("alter role policy_equivalent add rule '%s' on table policy_fixture.docs", sharedRule))
 	// The old source handle and a stale export are both ineligible once
 	// the receiving statement would be subject to a new mandatory policy.
-	export = rpc.NewRequest(query.CmdMethod_MigrateConnFrom)
-	export.MigrateConnFromRequest = &query.MigrateConnFromRequest{ConnID: connectionID(reader)}
-	_, err = rpc.SendMessage(ctx, sourceAddress, export)
+	stale, err := exportReader()
+	if stale != nil {
+		rpc.Release(stale)
+	}
 	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedMigrationPolicyChanged), "%v", err)
 	err = replay(connectionID(connect(0, readerLogin)))
 	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedMigrationPolicyChanged), "%v", err)
@@ -310,15 +341,28 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	count, err := updated.RowsAffected()
 	require.NoError(t, err)
 	require.EqualValues(t, 1, count)
-	var value int
-	require.NoError(t, admin.QueryRowContext(ctx, "select value from policy_fixture.summary where id = 10").Scan(&value))
-	require.Equal(t, 20, value)
+	// The admin checks run on the other CN. Wait for the write's commit
+	// before opening a new read snapshot there.
+	waitForAdmin := func() {
+		t.Helper()
+		commit := sourceCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		require.False(t, commit.IsEmpty())
+		testutils.WaitLogtailApplied(t, commit, targetCN)
+	}
+	checkSummary := func(want int) {
+		t.Helper()
+		waitForAdmin()
+		var value int
+		require.NoError(t, admin.QueryRowContext(ctx, "select value from policy_fixture.summary where id = 10").Scan(&value))
+		require.Equal(t, want, value)
+	}
+	checkSummary(20)
 	exec(reader, "update policy_fixture.summary set value = abs(-value) + 1 where abs(id) = 10")
-	require.NoError(t, admin.QueryRowContext(ctx, "select value from policy_fixture.summary where id = 10").Scan(&value))
-	require.Equal(t, 21, value)
+	checkSummary(21)
 	assertDenied("update policy_fixture.summary set value = abs((select 1)) where id = 10", "cannot enforce active role rules")
 	assertDenied("update policy_fixture.summary set value = unknown_local_function(value) where id = 10", "cannot enforce active role rules")
 	exec(reader, "delete from policy_fixture.summary where abs(id) = 10")
+	waitForAdmin()
 	selectIDs(admin, "select id from policy_fixture.summary order by id", 1)
 	assertDenied("update policy_fixture.docs set note = 'blocked' where id = 1", "write target cannot enforce active role rules")
 	assertDenied("delete from policy_fixture.docs where id = 1", "write target cannot enforce active role rules")

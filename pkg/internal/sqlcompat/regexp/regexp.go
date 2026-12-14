@@ -556,7 +556,7 @@ func (re *Regexp) ReplaceAllString(src, repl string) string {
 	if strings.Contains(repl, "$") {
 		n = 2 * (re.numSubexp + 1)
 	}
-	b := re.replaceAll(nil, src, n, func(dst []byte, match []int) []byte {
+	b := re.replaceAll(nil, src, 0, n, func(dst []byte, match []int) []byte {
 		return re.expand(dst, repl, nil, src, match)
 	})
 	return string(b)
@@ -566,7 +566,13 @@ func (re *Regexp) ReplaceAllString(src, repl string) string {
 // with the replacement string repl. The replacement repl is substituted directly,
 // without using [Regexp.Expand].
 func (re *Regexp) ReplaceAllLiteralString(src, repl string) string {
-	return string(re.replaceAll(nil, src, 2, func(dst []byte, match []int) []byte {
+	return re.ReplaceAllLiteralStringFrom(src, repl, 0)
+}
+
+// ReplaceAllLiteralStringFrom starts replacing at the given byte offset,
+// which must lie on a rune boundary within src. Assertions see all of src.
+func (re *Regexp) ReplaceAllLiteralStringFrom(src, repl string, start int) string {
+	return string(re.replaceAll(nil, src, start, 2, func(dst []byte, match []int) []byte {
 		return append(dst, repl...)
 	}))
 }
@@ -576,15 +582,15 @@ func (re *Regexp) ReplaceAllLiteralString(src, repl string) string {
 // to the matched substring. The replacement returned by repl is substituted
 // directly, without using [Regexp.Expand].
 func (re *Regexp) ReplaceAllStringFunc(src string, repl func(string) string) string {
-	b := re.replaceAll(nil, src, 2, func(dst []byte, match []int) []byte {
+	b := re.replaceAll(nil, src, 0, 2, func(dst []byte, match []int) []byte {
 		return append(dst, repl(src[match[0]:match[1]])...)
 	})
 	return string(b)
 }
 
-func (re *Regexp) replaceAll(bsrc []byte, src string, nmatch int, repl func(dst []byte, m []int) []byte) []byte {
-	lastMatchEnd := 0 // end position of the most recent match
-	searchPos := 0    // position where we next look for a match
+func (re *Regexp) replaceAll(bsrc []byte, src string, start, nmatch int, repl func(dst []byte, m []int) []byte) []byte {
+	lastMatchEnd := 0  // end position of the most recent match
+	searchPos := start // position where we next look for a match
 	var buf []byte
 	var endPos int
 	if bsrc != nil {
@@ -656,7 +662,7 @@ func (re *Regexp) ReplaceAll(src, repl []byte) []byte {
 		n = 2 * (re.numSubexp + 1)
 	}
 	srepl := ""
-	b := re.replaceAll(src, "", n, func(dst []byte, match []int) []byte {
+	b := re.replaceAll(src, "", 0, n, func(dst []byte, match []int) []byte {
 		if len(srepl) != len(repl) {
 			srepl = string(repl)
 		}
@@ -669,7 +675,7 @@ func (re *Regexp) ReplaceAll(src, repl []byte) []byte {
 // with the replacement bytes repl. The replacement repl is substituted directly,
 // without using [Regexp.Expand].
 func (re *Regexp) ReplaceAllLiteral(src, repl []byte) []byte {
-	return re.replaceAll(src, "", 2, func(dst []byte, match []int) []byte {
+	return re.replaceAll(src, "", 0, 2, func(dst []byte, match []int) []byte {
 		return append(dst, repl...)
 	})
 }
@@ -679,7 +685,7 @@ func (re *Regexp) ReplaceAllLiteral(src, repl []byte) []byte {
 // to the matched byte slice. The replacement returned by repl is substituted
 // directly, without using [Regexp.Expand].
 func (re *Regexp) ReplaceAllFunc(src []byte, repl func([]byte) []byte) []byte {
-	return re.replaceAll(src, "", 2, func(dst []byte, match []int) []byte {
+	return re.replaceAll(src, "", 0, 2, func(dst []byte, match []int) []byte {
 		return append(dst, repl(src[match[0]:match[1]])...)
 	})
 }
@@ -748,7 +754,7 @@ func (re *Regexp) pad(a []int) []int {
 // allMatches calls deliver at most n times
 // with the location of successive matches in the input text.
 // The input text is b if non-nil, otherwise s.
-func (re *Regexp) allMatches(s string, b []byte, n int, deliver func([]int)) {
+func (re *Regexp) allMatches(s string, b []byte, start, n int, deliver func([]int)) {
 	var end int
 	if b == nil {
 		end = len(s)
@@ -756,7 +762,7 @@ func (re *Regexp) allMatches(s string, b []byte, n int, deliver func([]int)) {
 		end = len(b)
 	}
 
-	for pos, i, prevMatchEnd := 0, 0, -1; i < n && pos <= end; {
+	for pos, i, prevMatchEnd := start, 0, -1; i < n && pos <= end; {
 		matches := re.doExecute(nil, b, s, pos, re.prog.NumCap, nil)
 		if len(matches) == 0 {
 			break
@@ -1061,7 +1067,7 @@ func (re *Regexp) FindAll(b []byte, n int) [][]byte {
 		n = len(b) + 1
 	}
 	var result [][]byte
-	re.allMatches("", b, n, func(match []int) {
+	re.allMatches("", b, 0, n, func(match []int) {
 		if result == nil {
 			result = make([][]byte, 0, startSize)
 		}
@@ -1079,7 +1085,7 @@ func (re *Regexp) FindAllIndex(b []byte, n int) [][]int {
 		n = len(b) + 1
 	}
 	var result [][]int
-	re.allMatches("", b, n, func(match []int) {
+	re.allMatches("", b, 0, n, func(match []int) {
 		if result == nil {
 			result = make([][]int, 0, startSize)
 		}
@@ -1097,7 +1103,7 @@ func (re *Regexp) FindAllString(s string, n int) []string {
 		n = len(s) + 1
 	}
 	var result []string
-	re.allMatches(s, nil, n, func(match []int) {
+	re.allMatches(s, nil, 0, n, func(match []int) {
 		if result == nil {
 			result = make([]string, 0, startSize)
 		}
@@ -1115,7 +1121,7 @@ func (re *Regexp) FindAllStringIndex(s string, n int) [][]int {
 		n = len(s) + 1
 	}
 	var result [][]int
-	re.allMatches(s, nil, n, func(match []int) {
+	re.allMatches(s, nil, 0, n, func(match []int) {
 		if result == nil {
 			result = make([][]int, 0, startSize)
 		}
@@ -1133,7 +1139,7 @@ func (re *Regexp) FindAllSubmatch(b []byte, n int) [][][]byte {
 		n = len(b) + 1
 	}
 	var result [][][]byte
-	re.allMatches("", b, n, func(match []int) {
+	re.allMatches("", b, 0, n, func(match []int) {
 		if result == nil {
 			result = make([][][]byte, 0, startSize)
 		}
@@ -1157,7 +1163,7 @@ func (re *Regexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
 		n = len(b) + 1
 	}
 	var result [][]int
-	re.allMatches("", b, n, func(match []int) {
+	re.allMatches("", b, 0, n, func(match []int) {
 		if result == nil {
 			result = make([][]int, 0, startSize)
 		}
@@ -1175,7 +1181,7 @@ func (re *Regexp) FindAllStringSubmatch(s string, n int) [][]string {
 		n = len(s) + 1
 	}
 	var result [][]string
-	re.allMatches(s, nil, n, func(match []int) {
+	re.allMatches(s, nil, 0, n, func(match []int) {
 		if result == nil {
 			result = make([][]string, 0, startSize)
 		}
@@ -1196,11 +1202,18 @@ func (re *Regexp) FindAllStringSubmatch(s string, n int) [][]string {
 // comment.
 // A return value of nil indicates no match.
 func (re *Regexp) FindAllStringSubmatchIndex(s string, n int) [][]int {
+	return re.FindAllStringSubmatchIndexFrom(s, 0, n)
+}
+
+// FindAllStringSubmatchIndexFrom is like FindAllStringSubmatchIndex, but
+// starts searching at the given byte offset. The offset must lie on a rune
+// boundary within s. Assertions and match indices use the entire input.
+func (re *Regexp) FindAllStringSubmatchIndexFrom(s string, start, n int) [][]int {
 	if n < 0 {
-		n = len(s) + 1
+		n = len(s) - start + 1
 	}
 	var result [][]int
-	re.allMatches(s, nil, n, func(match []int) {
+	re.allMatches(s, nil, start, n, func(match []int) {
 		if result == nil {
 			result = make([][]int, 0, startSize)
 		}

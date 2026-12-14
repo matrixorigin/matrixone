@@ -135,7 +135,7 @@ type strHashmapIterator struct {
 	keys       [][]byte
 	values     []uint64
 	keyBuffer  []byte
-	keyLengths [UnitLimit]int
+	keyLengths []int
 	// zValues, 0 indicates the presence null, 1 indicates the absence of a null
 	zValues       []int64
 	strHashStates [][3]uint64

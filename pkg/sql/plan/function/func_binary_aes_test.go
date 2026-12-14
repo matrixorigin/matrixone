@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -104,23 +105,6 @@ func TestAESEncryptDecryptCBC(t *testing.T) {
 	require.True(t, ok, fmt.Sprintf("decrypt cbc failed: %s", info))
 }
 
-func TestAESEncryptCBCMissingIV(t *testing.T) {
-	proc := newAESProcess(t, "aes-256-cbc")
-	plain := "missing iv"
-	key := "secret-key-for-cbc"
-
-	encryptCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{plain}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{key}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_blob.ToType(), false, []string{""}, []bool{true}),
-		AESEncrypt,
-	)
-	ok, info := encryptCase.Run()
-	require.True(t, ok, fmt.Sprintf("encrypt cbc missing iv failed: %s", info))
-}
-
 func TestAESInvalidModeReturnsNull(t *testing.T) {
 	proc := newAESProcess(t, "aes-999-foo")
 
@@ -163,33 +147,72 @@ func TestAESDecryptInvalidCiphertextReturnsNull(t *testing.T) {
 	require.True(t, ok, fmt.Sprintf("decrypt invalid ciphertext failed: %s", info))
 }
 
-func TestAESCBCIVTooShortReturnsNull(t *testing.T) {
+func TestAESCBCInvalidIVErrorCodes(t *testing.T) {
+	for _, fn := range []struct {
+		name   string
+		eval   fEvalFn
+		input  types.Type
+		result types.Type
+	}{
+		{"encrypt", AESEncrypt, types.T_varchar.ToType(), types.T_blob.ToType()},
+		{"decrypt", AESDecrypt, types.T_blob.ToType(), types.T_varchar.ToType()},
+	} {
+		for _, iv := range []struct {
+			name     string
+			value    string
+			null     bool
+			wantCode uint16
+			wantSQL  string
+		}{
+			{"missing", "", false, moerr.ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, "42000"},
+			{"null", "", true, moerr.ER_AES_INVALID_IV, "HY000"},
+			{"short", "short", false, moerr.ER_AES_INVALID_IV, "HY000"},
+		} {
+			t.Run(fn.name+"/"+iv.name, func(t *testing.T) {
+				inputs := []FunctionTestInput{
+					NewFunctionTestInput(fn.input, []string{"0123456789abcdef"}, nil),
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{"key"}, nil),
+				}
+				if iv.name != "missing" {
+					inputs = append(inputs, NewFunctionTestInput(
+						types.T_varchar.ToType(), []string{iv.value}, []bool{iv.null}))
+				}
+				proc := newAESProcess(t, "aes-256-cbc")
+				tc := NewFunctionTestCase(proc, inputs,
+					NewFunctionTestResult(fn.result, true, nil, nil), fn.eval)
+				defer tc.Free()
+				require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+
+				err := tc.fn(tc.parameters, tc.result, tc.proc, tc.fnLength, nil)
+				var sqlErr *moerr.Error
+				require.ErrorAs(t, err, &sqlErr)
+				require.Equal(t, iv.wantCode, sqlErr.MySQLCode())
+				require.Equal(t, iv.wantSQL, sqlErr.SqlState())
+				require.Contains(t, sqlErr.Error(), "aes_"+fn.name)
+			})
+		}
+	}
+}
+
+func TestAESCBCInvalidIVInMaskedRowIsIgnored(t *testing.T) {
 	proc := newAESProcess(t, "aes-256-cbc")
-	iv := "short"
+	const plaintext, key, validIV = "active row", "key", "0123456789abcdef"
+	aesKey, err := generateAESKey([]byte(key), 32)
+	require.NoError(t, err)
+	ciphertext, err := encryptCBC([]byte(plaintext), aesKey, []byte(validIV))
+	require.NoError(t, err)
 
-	encryptCase := NewFunctionTestCase(proc,
+	tc := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"key"}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{iv}, []bool{false}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"masked row", plaintext}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{key, key}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"short", validIV}, nil),
 		},
-		NewFunctionTestResult(types.T_blob.ToType(), false, []string{""}, []bool{true}),
+		NewFunctionTestResult(types.T_blob.ToType(), false, []string{"", string(ciphertext)}, []bool{true, false}),
 		AESEncrypt,
-	)
-	ok, info := encryptCase.Run()
-	require.True(t, ok, fmt.Sprintf("encrypt short iv failed: %s", info))
-
-	decryptCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_blob.ToType(), []string{"abc"}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"key"}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{iv}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
-		AESDecrypt,
-	)
-	ok, info = decryptCase.Run()
-	require.True(t, ok, fmt.Sprintf("decrypt short iv failed: %s", info))
+	).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+	ok, info := tc.RunAndFree()
+	require.True(t, ok, info)
 }
 
 func TestGenerateAESKeyEdgeCases(t *testing.T) {

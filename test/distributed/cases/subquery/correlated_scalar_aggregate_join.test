@@ -1,5 +1,5 @@
 -- @case
--- @desc: Non-equality scalar aggregates preserve joined outer rows and demand
+-- @desc: Correlated scalar aggregates preserve joined outer rows and demand
 -- @label:bvt
 drop database if exists test_correlated_scalar_aggregate_join;
 create database test_correlated_scalar_aggregate_join;
@@ -145,13 +145,96 @@ select (select sum(n) from overflow_i where overflow_i.k<o.k)
 from o join a on true where o.k=3 and a.k=3;
 select if(o.k=3, (select sum(n) from overflow_i where overflow_i.k<o.k), 0)
 from o join a on true where o.k=3 and a.k=3;
--- An unproved demand or a LIMIT boundary cannot speculatively run a fallible aggregate.
+-- The same arithmetic guard must skip or expose overflow according to its value.
 select if(o.k+1=4, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
 from o join a on true where o.k=3 and a.k=3;
+select if(o.k+1=3, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
+from o join a on true where o.k=3 and a.k=3;
+-- Neither row identity nor a distinct parameter domain makes RAND repeatable.
+select if(rand()<2, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
+from o where o.k=3;
+select if(rand()<2, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
+from o join a on true where o.k=3 and a.k=3;
+-- LIMIT cannot speculatively run a fallible aggregate.
 select o.k, (select sum(n) from overflow_i where overflow_i.k<o.k)
 from o join a on true where a.k=3 order by o.k limit 1;
 -- A total aggregate remains safe under the same outer LIMIT.
 select o.k, (select min(i.k) from i where i.k<o.k) as v
 from o join a on true where a.k=3 and o.k is not null order by o.k limit 1;
 
+-- Group by the parameter tuple, not by each key matched by OR. Two
+-- identical tuples can have different demand. Equal alternatives count once.
+create table picks (id int, a int, b int, g int);
+insert into picks values (1,1,2,0),(2,1,2,1),(3,1,1,1),(4,3,null,1);
+select p.id, if(g=1,(select max(k) from overflow_i where k=p.a or k=p.b),42) as m,
+       (select count(1) from overflow_i where k=p.a or k=p.b limit 1) as c
+from picks p order by p.id;
+prepare multi_sum from 'select if(g=?,(select sum(n) from overflow_i where k=p.a or k=p.b),42) as v from picks p where id=1';
+set @g=1;
+execute multi_sum using @g;
+set @g=0;
+execute multi_sum using @g;
+deallocate prepare multi_sum;
+-- A scalar can observe one computed group or reject several actual groups.
+select p.id, (select max(k)+1 from overflow_i where k<p.b having max(k)>0) as v
+from picks p order by p.id;
+select if(g=1,(select max(k) from overflow_i where k=p.a or k=p.b group by k),42) as v
+from picks p where id=1;
+select if(g=1,(select max(k) from overflow_i where k=p.a or k=p.b group by k),42) as v
+from picks p where id=2;
+
+-- Errors in WHERE and HAVING must follow demand, including on re-execution.
+create table guard_i (k int, s varchar(8));
+insert into guard_i values (1,'bad'),(2,'5');
+prepare guarded_having from 'select if(g=?,(select max(k) from guard_i where k=p.a having cast(max(s) as signed)>0),42) as v from picks p where id=1';
+execute guarded_having using @g;
+set @g=1;
+execute guarded_having using @g;
+deallocate prepare guarded_having;
+-- An empty input may pass HAVING and return zero. A rejected group returns NULL.
+select p.b, if(p.b=1,42,(select max(n) from i where k=p.b having max(n)>0)) as m,
+       (select count(*) from i where k=p.b having count(*)=0) as c,
+       (select coalesce(max(n),-1) from i where k=p.b having count(*) in (0,2)) as h
+from picks p group by p.b order by p.b;
+-- Re-executing the same plan changes both the selected groups and the branch.
+prepare grouped_having from 'select p.b, sum(p.g) as n, if(p.b=?,42,(select max(k) from guard_i where k=p.b having cast(max(s) as signed)>0)) as v from picks p where id<=? group by p.b order by p.b';
+set @g=1, @upto=4;
+execute grouped_having using @g,@upto;
+set @g=2;
+execute grouped_having using @g,@upto;
+set @upto=2;
+execute grouped_having using @g,@upto;
+deallocate prepare grouped_having;
+-- HAVING removes the invalid group before the selected branch runs.
+select p.b, if(count(*)>0,(select max(k) from guard_i where k=p.b having cast(max(s) as signed)>0),42) as v
+from picks p where p.id<4 group by p.b having count(*)>1;
+-- SUM uses the grouped guard without multiplying matches by the group size.
+select p.b, sum(p.g) as n, if(count(*)=2,(select sum(k) from guard_i where k=p.b),42) as v
+from picks p group by p.b order by p.b;
+select p.id, if(g=0,(select max(k) from guard_i where k=p.b and cast(s as signed)>0),42) as v
+from picks p where id in (1,3,4) order by p.id;
+select if(g=1,(select max(k) from guard_i where k=p.a and cast(s as signed)>0),42) as v
+from picks p where id=2;
+select p.id, (select count(*) from guard_i where k=p.a or k=p.b having count(*)=0) as c
+from picks p order by p.id;
+
+-- Only demanded keys reach SUM. Duplicate outer rows cannot multiply its input.
+insert into overflow_i values (2,99999999999999999999999999999999999999);
+prepare guarded_sum from 'select o.k, if(o.k=?, (select sum(n) from overflow_i i where i.k=o.k), 42) as v from o order by o.k';
+set @k=1;
+execute guarded_sum using @k;
+set @k=2;
+execute guarded_sum using @k;
+set @k=3;
+execute guarded_sum using @k;
+deallocate prepare guarded_sum;
+-- A volatile condition stays in IF when ordinary equality fixes an entire key.
+create table points (id int primary key, a int, b int, v int, unique key ab(a,b));
+insert into points values (1,1,1,7),(2,1,2,8),(3,null,null,9),(4,null,null,10);
+select if(rand()>2,(select v from points where id=o.k),42) as v from o where o.k=2;
+select if(rand()<2,(select v from points where a=o.k and o.k=b),42) as v from o where o.k=1;
+select if(rand()<2,(select v from points where a=o.k and b=2),42) as v from o where o.k=1;
+-- A partial key and NULL-safe comparisons can both match multiple rows.
+select if(rand()>2,(select v from points where a=o.k),42) as v from o where o.k=1;
+select if(rand()>2,(select v from points where a<=>o.k and b<=>o.k),42) as v from o where o.k is null;
 drop database test_correlated_scalar_aggregate_join;

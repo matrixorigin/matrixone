@@ -1031,6 +1031,35 @@ func TestCompileExternValueScan(t *testing.T) {
 	require.NoError(t, checkScopeWithExpectedList(rs[0], []vm.OpType{vm.External}))
 }
 
+func TestCompileLegacyEmptyResultScan(t *testing.T) {
+	c := NewMockCompile(t)
+	c.anal = &AnalyzeModule{qry: &plan.Query{}}
+	c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+		if name == "sql_mode" {
+			return "", nil
+		}
+		return nil, nil
+	})
+	node := &plan.Node{
+		NodeType:   plan.Node_EXTERNAL_SCAN,
+		ExternScan: &plan.ExternScan{Type: int32(plan.ExternType_RESULT_SCAN)},
+		TableDef:   &plan.TableDef{TableType: "query_result", Createsql: `{"Filepath":""}`},
+	}
+	scopes, err := c.compileExternScan(node)
+	require.NoError(t, err)
+	require.Len(t, scopes, 1)
+	scope := scopes[0]
+	t.Cleanup(func() {
+		scope.RootOp.Free(scope.Proc, false, nil)
+		scope.release()
+	})
+	require.NoError(t, checkScopeWithExpectedList(scope, []vm.OpType{vm.ValueScan}))
+	require.NoError(t, scope.RootOp.Prepare(scope.Proc))
+	result, err := scope.RootOp.Call(scope.Proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch, "an empty saved result has no input file or rows")
+}
+
 func TestCompileExternScanParallelWrite(t *testing.T) {
 	testCompile := NewMockCompile(t)
 	testCompile.cnList = engine.Nodes{engine.Node{Addr: "cn1:6001", Mcpu: 4}, engine.Node{Addr: "cn2:6001", Mcpu: 4}}

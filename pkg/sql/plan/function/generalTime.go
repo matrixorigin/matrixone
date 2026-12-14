@@ -478,13 +478,18 @@ func adjustYear(y int) int {
 // Day of year (001..366)
 func dayOfYearNumeric(_ *GeneralTime, input string, ctx map[string]int) (string, bool) {
 	// MySQL declares that "%j" should be "Day of year (001..366)". But actually,
-	// it accepts a number that is up to three digits, which range is [1, 999].
-	v, step := parseNDigits(input, 3)
-	if step <= 0 || v == 0 {
+	// it accepts up to three digits, including an optional leading plus.
+	digits := input
+	if strings.HasPrefix(input, "+") {
+		digits = input[1:]
+	}
+	prefix := len(input) - len(digits)
+	v, step := parseNDigits(digits, 3-prefix)
+	if step == 0 {
 		return input, false
 	}
 	ctx["%j"] = v
-	return input[step:], true
+	return input[step+prefix:], true
 }
 
 // Abbreviated month name (Jan..Dec)

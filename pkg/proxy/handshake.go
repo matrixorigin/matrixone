@@ -216,6 +216,7 @@ func (c *clientConn) handleHandshakeRespBefore(ctx context.Context, deadline tim
 		li := &c.clientInfo.labelInfo
 		c.clientInfo.labelInfo = newLabelInfo(c.clientInfo.Tenant, li.Labels)
 
+		c.clientInfo.capability = c.mysqlProto.GetCapability()
 		c.clientInfo.hash, err = c.clientInfo.getHash()
 		if err != nil {
 			return err
@@ -314,6 +315,15 @@ func (s *serverConn) writeHandshakeResp(
 	}
 	if len(data.Payload) > proxyBackendAuthResponseLimit {
 		return nil, frontend.ErrPacketTooLarge
+	}
+	// The CN negotiates against DefaultCapability when parsing this login.
+	// A pre-4.1 login has only two capability bytes.
+	if payload := handshakeResp.Payload; len(payload) >= 2 {
+		capability := uint32(binary.LittleEndian.Uint16(payload))
+		if capability&frontend.CLIENT_PROTOCOL_41 != 0 && len(payload) >= 4 {
+			capability = binary.LittleEndian.Uint32(payload)
+		}
+		s.capability = capability & frontend.DefaultCapability
 	}
 	return data, nil
 }

@@ -196,7 +196,7 @@ func (builder *QueryBuilder) appendODKUActionFKChecks(ctx *BindContext, t *plan.
 			return 0, e
 		}
 	}
-	last = builder.appendDMLRowFilter(ctx, last, assertions, nil)
+	last = builder.appendRowBoundFilter(ctx, last, assertions, nil)
 	return builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{last}, FilterList: []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: final}}}}}, ctx), nil
 }
 
