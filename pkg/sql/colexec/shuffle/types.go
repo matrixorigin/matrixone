@@ -45,6 +45,8 @@ type Shuffle struct {
 	ShuffleExpr        *plan.Expr
 	DrainAllBuckets    bool
 	StringHashKey      bool
+	// GroupInputCols is set only on a private local edge to a matching Group.
+	GroupInputCols int
 	// ShuffleKeyColumns selects a complete equality tuple for local-only
 	// synchronous hash routing. It is not part of the remote pipeline format.
 	ShuffleKeyColumns []int32
@@ -131,6 +133,7 @@ type container struct {
 	bufFromPool   bool
 	keyVectors    []*vector.Vector
 	keyHashes     *vector.Vector
+	groupInput    *batch.Batch
 	// keyHashesMP is the pool keyHashes was created with.
 	keyHashesMP       *mpool.MPool
 	selectionBacking  []int64
@@ -303,6 +306,7 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 }
 
 func (shuffle *Shuffle) freeKeyScratch(proc *process.Process) {
+	shuffle.ctr.groupInput = nil
 	clear(shuffle.ctr.keyVectors)
 	shuffle.ctr.keyVectors = nil
 	if shuffle.ctr.keyHashes != nil {

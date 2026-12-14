@@ -514,11 +514,11 @@ func TestAggStateReadRejectsNegativeCountBeforeReuse(t *testing.T) {
 
 type nonConsumingAggregateState struct{}
 
-func (*nonConsumingAggregateState) MarshalBinary() ([]byte, error) { return nil, nil }
-func (*nonConsumingAggregateState) UnmarshalBinary([]byte) error   { return nil }
-func (*nonConsumingAggregateState) UnmarshalFromReader(io.Reader) error {
-	return nil
-}
+func (*nonConsumingAggregateState) MarshaledSize() int                  { return 0 }
+func (*nonConsumingAggregateState) MarshalTo(io.Writer) error           { return nil }
+func (*nonConsumingAggregateState) UnmarshalFromReader(io.Reader) error { return nil }
+func (*nonConsumingAggregateState) Size() int64                         { return 0 }
+func (*nonConsumingAggregateState) Free()                               {}
 
 func TestAggStateReadRejectsInconsistentAndTruncatedState(t *testing.T) {
 	mp := mpool.MustNewZero()
@@ -541,7 +541,7 @@ func TestAggStateReadRejectsInconsistentAndTruncatedState(t *testing.T) {
 
 	newOpaqueInfo := func() aggInfo {
 		return aggInfo{
-			makeMarshalerUnmarshaler: func(*mpool.MPool, *AllocationAccount) (MarshalerUnmarshaler, error) {
+			makeObject: func(*mpool.MPool, *AllocationAccount) (AggObject, error) {
 				return &nonConsumingAggregateState{}, nil
 			},
 		}

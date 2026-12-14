@@ -84,6 +84,10 @@ type ShufflePool struct {
 	cleaned    bool
 	producers  map[int32]context.CancelCauseFunc
 
+	// Fixed before the first data batch is published. Different receivers
+	// can see different first batches, including an uncarried one.
+	groupHashMode atomic.Uint32
+
 	// Each destination bucket keeps one writable lane per producer, plus one
 	// shared full-sized lane at high DOP.
 	batchSets      [][]*batch.BatchSet
@@ -127,6 +131,28 @@ func NewShufflePool(bucketNum int32, maxHolders int32, drainAll bool) *ShufflePo
 // account has been attached to a runtime clone.
 func NewOwnedShufflePool(bucketNum, maxHolders int32, columns int) *ShufflePool {
 	return &ShufflePool{bucketNum: bucketNum, maxHolders: maxHolders, drainAll: true, ownedOutput: true, ownedColumns: columns}
+}
+
+const (
+	groupHashUnset uint32 = iota
+	groupHashOrdinary
+	groupHashPortable
+)
+
+// One producer makes the decision. A racing producer must honor the winner
+// before publishing its rows, even if it has already computed their hashes.
+func (sp *ShufflePool) useGroupHash(wide bool) bool {
+	mode := sp.groupHashMode.Load()
+	if mode == groupHashUnset {
+		mode = groupHashOrdinary
+		if wide {
+			mode = groupHashPortable
+		}
+		if !sp.groupHashMode.CompareAndSwap(groupHashUnset, mode) {
+			mode = sp.groupHashMode.Load()
+		}
+	}
+	return wide && mode == groupHashPortable
 }
 
 func (sp *ShufflePool) initBuckets(selection *mpool.MPool) {
