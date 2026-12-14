@@ -4358,3 +4358,42 @@ func TestMembershipCollectorsOnlyOnTheHashBuildNode(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalGroupHashEligibility(t *testing.T) {
+	varchar := plan.Type{Id: int32(types.T_varchar)}
+	padded := varchar
+	padded.PadSpace = true
+	unicodeKey := varchar
+	unicodeKey.Charset = uint32(types.CharsetUTF8MB4UnicodeCI)
+	unicodeKey.CollationVersion = uint32(types.CollationVersionV1)
+	for _, tc := range []struct {
+		name      string
+		typ       plan.Type
+		groups    float64
+		composite bool
+		want      int
+	}{
+		{"full", varchar, 90, false, 1},
+		{"low NDV", varchar, 1, false, 0},
+		{"fixed", plan.Type{Id: int32(types.T_int64)}, 90, false, 0},
+		{"subset", varchar, 90, true, 0},
+		{"collation", unicodeKey, 90, false, 0},
+		{"pad space", padded, 90, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleGroupTest(t)
+			node, nodes := newShuffleGroupTestNodes(4)
+			nodes[0].Stats.Outcnt = 100
+			node.Stats.Outcnt = tc.groups
+			node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Hash
+			node.GroupBy[0].Typ = tc.typ
+			if tc.composite {
+				node.GroupBy = append(node.GroupBy, node.GroupBy[0])
+			}
+			scope := newShuffleGroupInputScope(t, 4)
+			result := c.compileShuffleGroup(node, []*Scope{scope}, nodes)
+			s := result[0].RootOp.GetOperatorBase().GetChildren(0).(*shuffle.Shuffle)
+			require.Equal(t, tc.want, s.GroupInputCols)
+		})
+	}
+}

@@ -90,6 +90,125 @@ func installBlockedDiskCacheFileSync(cache *DiskCache) (<-chan struct{}, func())
 	return started, unblock
 }
 
+func TestDiskCacheWritebackBudget(t *testing.T) {
+	ctx := context.Background()
+	page := int64(os.Getpagesize())
+	budget := &cacheWriteBudget{limit: page}
+	owner := newLifecycleTestDiskCache(t)
+	owner.writeBudget = budget
+	started, unblock := installBlockedDiskCacheFileSync(owner)
+	defer unblock()
+	require.NoError(t, owner.setFile(ctx, "pending", func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("pending")), nil
+	}, true))
+	waitClosed(t, started, "pending writeback")
+	require.Equal(t, page, budget.used.Load())
+
+	// A second cache shares the budget. Disk cache admission must neither
+	// wait for the blocked publisher nor fail the foreground storage read.
+	fs, storage, data := newPrefetchRangeFS(t, page, int(2*page))
+	fs.diskCache.writeBudget = budget
+	fs.diskCache.memoryPrefetchMax = 1
+	require.Equal(t, data[:page], readRangeOf(t, fs, 0, 0, page))
+	require.Empty(t, fs.diskCache.objectFiles("object"))
+	require.Equal(t, page, budget.used.Load())
+
+	unblock()
+	owner.Flush(ctx)
+	require.Zero(t, budget.used.Load())
+	// A fill larger than the entire budget can proceed by flushing batches.
+	require.Equal(t, data, readRangeOf(t, fs, 0, 0, 2*page))
+	require.NotEmpty(t, fs.diskCache.objectFiles("object"))
+	require.Zero(t, budget.used.Load())
+	reads := storage.reads.Load()
+	require.Equal(t, data, readRangeOf(t, fs, 0, 0, 2*page))
+	require.Equal(t, reads, storage.reads.Load(), "a completed fill is usable")
+}
+
+func TestDiskCacheWritebackBudgetCleanup(t *testing.T) {
+	ctx := context.Background()
+	cache := newLifecycleTestDiskCache(t)
+	cache.writeBudget = &cacheWriteBudget{limit: int64(os.Getpagesize())}
+	cache.fileSync = func(*os.File) error { return os.ErrPermission }
+	require.NoError(t, cache.SetFile(ctx, "failed", func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("data")), nil
+	}))
+	require.Zero(t, cache.writeBudget.used.Load())
+	require.Empty(t, cache.objectFiles("failed"))
+
+	// A discarded fill may still have a reader of its temporary file. On
+	// unlink, the kernel cannot reclaim its dirty pages until the final file
+	// descriptor closes. Keep the charge until that reader releases it.
+	f, err := os.CreateTemp(t.TempDir(), "cache")
+	require.NoError(t, err)
+	defer f.Close()
+	writer := &cacheFileWriter{file: f, budget: cache.writeBudget}
+	download := newObjectDownload(f.Name(), nil)
+	defer download.retire()
+	r, ok := download.acquire()
+	require.True(t, ok)
+	release := sync.OnceFunc(download.release)
+	defer release()
+	data := []byte("data")
+	_, err = writer.Write(data)
+	require.NoError(t, err)
+	require.Equal(t, int64(os.Getpagesize()), cache.writeBudget.used.Load())
+	require.NoError(t, writer.cleanup(download))
+	download.retire()
+	require.Equal(t, int64(os.Getpagesize()), cache.writeBudget.used.Load())
+	got := make([]byte, len(data))
+	_, err = r.ReadAt(got, 0)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+	release()
+	require.Zero(t, cache.writeBudget.used.Load())
+
+	for _, tc := range []struct {
+		name    string
+		syncErr error
+	}{
+		{name: "linked file synced"},
+		{name: "linked file still dirty", syncErr: os.ErrPermission},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := int64(os.Getpagesize())
+			budget := &cacheWriteBudget{limit: page}
+			f, err := os.CreateTemp(t.TempDir(), "cache")
+			require.NoError(t, err)
+			defer f.Close()
+			var syncCalls int
+			w := &cacheFileWriter{file: f, budget: budget, fileSync: func(file *os.File) error {
+				syncCalls++
+				_, err := file.Stat()
+				require.NoError(t, err, "sync the still-open writer")
+				if tc.syncErr != nil {
+					return tc.syncErr
+				}
+				return file.Sync()
+			}}
+			download := newObjectDownload(f.Name(), nil)
+			defer download.retire()
+			_, ok := download.acquire()
+			require.True(t, ok)
+			release := sync.OnceFunc(download.release)
+			defer release()
+			_, err = w.Write([]byte("data"))
+			require.NoError(t, err)
+			require.ErrorIs(t, w.cleanupWithRemove(download, func(string) error { return os.ErrPermission }), os.ErrPermission)
+			require.Equal(t, 1, syncCalls)
+			require.FileExists(t, f.Name())
+			download.retire()
+			release()
+			if tc.syncErr == nil {
+				require.Zero(t, budget.used.Load())
+			} else {
+				require.Equal(t, page, budget.used.Load(), "closing the handles does not discard a linked dirty file")
+				require.False(t, budget.take(page))
+			}
+		})
+	}
+}
+
 func (w *blockingDiskCacheWriter) Write(p []byte) (int, error) {
 	w.once.Do(func() { close(w.started) })
 	<-w.release
@@ -535,7 +654,7 @@ func TestDiskCachePublicationClaimWinsBeforeClose(t *testing.T) {
 		finalizeErr := cache.finalizeFileTo(
 			cache.pub.ctx,
 			diskPath,
-			tempFile,
+			&cacheFileWriter{file: tempFile, budget: cache.writeBudget},
 			func() bool {
 				claimed := cache.pub.claim()
 				close(claimReached)

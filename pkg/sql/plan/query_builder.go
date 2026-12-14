@@ -4781,10 +4781,10 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			return nil, err
 		}
 		ReCalcNodeStats(rootID, builder, true, false, true)
+		// The build side depends on the columns that are read above a join.
+		builder.qry.Steps[i] = rootID
 		builder.determineBuildAndProbeSide(rootID, true)
 		builder.disableMemoryUnsafeRightDedup(rootID)
-
-		builder.qry.Steps[i] = rootID
 
 		// XXX: This will be removed soon, after merging implementation of all hash-join operators
 		builder.swapJoinChildren(rootID)

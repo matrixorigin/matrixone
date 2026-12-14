@@ -282,7 +282,8 @@ type container struct {
 	currBatchIdx int
 	// inputRowCount is the source-row cursor used by GROUP_CONCAT diagnostics.
 	// It survives resident spills/reloads but is reset for a new execution.
-	inputRowCount uint64
+	inputRowCount        uint64
+	portableStringGroups bool
 
 	// hash.
 	hr          ResHashRelated
@@ -863,6 +864,7 @@ func (ctr *container) freeGroupingRollups() {
 }
 
 func (ctr *container) free(expressionMP *mpool.MPool) {
+	ctr.portableStringGroups = false
 	// free container stuff, WTH is the Free0?
 	ctr.releaseMemoryGrowthParticipant()
 	ctr.inputDone = false

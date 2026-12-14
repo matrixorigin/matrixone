@@ -47,13 +47,13 @@ func vmConfig(topk int, queries [][]float32) []byte {
 	return EncodeVectorMatmulConfig(int64(topk), string(q), "", false)
 }
 
-func vmExec(t *testing.T, mp *mpool.MPool, idType types.Type, groups int, cfg []byte) *vectorMatmulExec {
+func vmExec(t *testing.T, mp *mpool.MPool, idType types.Type, groups int, cfg []byte) *groupAggExec {
 	t.Helper()
 	exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{idType, vmVecType()})
 	require.NoError(t, err)
 	require.NoError(t, exec.GroupGrow(groups))
 	require.NoError(t, exec.Configure(cfg))
-	return exec.(*vectorMatmulExec)
+	return exec.(*groupAggExec)
 }
 
 // vmVectors builds int64 ids and vecf8 cells; a nil row is NULL.
@@ -202,7 +202,7 @@ func TestVectorMatmulMergeMatchesReference(t *testing.T) {
 
 	// three partials merged in both orders
 	cuts := []int{0, 70, 210, 300}
-	parts := make([]*vectorMatmulExec, 3)
+	parts := make([]*groupAggExec, 3)
 	for p := range parts {
 		parts[p] = vmExec(t, mp, types.T_int64.ToType(), 1, vmConfig(k, queries))
 		defer parts[p].Free()
@@ -229,10 +229,10 @@ func TestVectorMatmulIntermediateRoundTrip(t *testing.T) {
 	vecs := vmVectors(t, mp, []int64{7, 8, 9}, [][]float32{{1, 0, 0, 0}, {1, 1, 0, 0}, {0, 0, 1, 0}})
 	defer vmFree(mp, vecs)
 	require.NoError(t, src.BulkFill(0, vecs))
-	want := vmFlush(t, mp, src)
-
 	var buf bytes.Buffer
 	require.NoError(t, src.SaveIntermediateResult(2, [][]uint8{{1, 1}}, &buf))
+	want := vmFlush(t, mp, src)
+
 	dst, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vmVecType()})
 	require.NoError(t, err)
 	defer dst.Free()
@@ -279,7 +279,7 @@ func TestVectorMatmulAccountedFill(t *testing.T) {
 		require.NoError(t, exec.BatchFill(0, groups, vecs))
 		vmFree(mp, vecs)
 	}
-	s := exec.(*vectorMatmulExec).state[0].mobs[0].(*vectorMatmulState)
+	s := exec.(*groupAggExec).state[0].objects[0].(*vectorMatmulState)
 	require.LessOrEqual(t, len(s.arena), 8<<10)
 	out := vmFlush(t, mp, exec)
 	require.Len(t, out, 1)
@@ -418,6 +418,7 @@ func TestVectorMatmulConfigErrors(t *testing.T) {
 	mp := mpool.MustNewZero()
 	exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 	require.NoError(t, err)
+	require.NoError(t, exec.GroupGrow(1))
 	_, err = exec.Flush()
 	require.ErrorContains(t, err, "configuration is not set")
 	exec.Free()
@@ -445,13 +446,13 @@ func TestVectorMatmulAccountedMerge(t *testing.T) {
 	defer func() { require.Zero(t, mp.CurrNB()) }()
 	cfg := vmConfig(2, [][]float32{{1, 0, 0, 0}, {0, 1, 0, 0}})
 	allocation := vmAllocation(t)
-	mk := func() *vectorMatmulExec {
+	mk := func() *groupAggExec {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vmVecType()})
 		require.NoError(t, err)
 		require.NoError(t, exec.Configure(cfg))
 		require.NoError(t, exec.(AllocationAccountOwner).SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(2))
-		return exec.(*vectorMatmulExec)
+		return exec.(*groupAggExec)
 	}
 	src, dst := mk(), mk()
 	defer src.Free()
@@ -469,7 +470,7 @@ func TestVectorMatmulAccountedMerge(t *testing.T) {
 	require.NoError(t, dst.BatchMerge(src, 0, merge))
 	require.Equal(t, []string{`[[],[]]`, `[[["1",-1],["3",-1]],[["2",-1],["3",-1]]]`}, vmFlush(t, mp, dst))
 
-	require.ErrorIs(t, dst.PreflightBatchMerge(nil, 0, merge), mpool.ErrAllocationAccountInvalid)
+	require.ErrorContains(t, dst.PreflightBatchMerge(nil, 0, merge), "incompatible")
 	require.ErrorIs(t, dst.PreflightBatchMerge(src, 5, merge), mpool.ErrAllocationAccountInvalid)
 }
 
@@ -500,7 +501,7 @@ func TestVectorMatmulEmptyIDSharesOffset(t *testing.T) {
 			if accounted {
 				allocation = vmAllocation(t)
 			}
-			mk := func(topk int) *vectorMatmulExec {
+			mk := func(topk int) *groupAggExec {
 				exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_varchar.ToType(), vmVecType()})
 				require.NoError(t, err)
 				require.NoError(t, exec.Configure(vmConfig(topk, query)))
@@ -508,9 +509,9 @@ func TestVectorMatmulEmptyIDSharesOffset(t *testing.T) {
 					require.NoError(t, exec.(AllocationAccountOwner).SetAllocationAccount(allocation))
 				}
 				require.NoError(t, exec.GroupGrow(1))
-				return exec.(*vectorMatmulExec)
+				return exec.(*groupAggExec)
 			}
-			fill := func(exec *vectorMatmulExec, ids []string, rows [][]float32) {
+			fill := func(exec *groupAggExec, ids []string, rows [][]float32) {
 				vecs := vmTextVectors(t, mp, ids, rows)
 				defer vmFree(mp, vecs)
 				groups := make([]uint64, len(ids))
@@ -551,12 +552,12 @@ func TestVectorMatmulMergeRejectsDifferentConfig(t *testing.T) {
 	vecs := vmVectors(t, mp, []int64{1}, [][]float32{{1, 0, 0, 0}})
 	defer vmFree(mp, vecs)
 	require.NoError(t, b.BulkFill(0, vecs))
-	require.ErrorContains(t, a.BatchMerge(b, 0, []uint64{1}), "different query configurations")
+	require.ErrorContains(t, a.BatchMerge(b, 0, []uint64{1}), "different configurations")
 
 	other, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_varchar.ToType(), vmVecType()})
 	require.NoError(t, err)
 	defer other.Free()
-	require.ErrorIs(t, a.BatchMerge(other, 0, []uint64{1}), mpool.ErrAllocationAccountMismatch)
+	require.ErrorContains(t, a.BatchMerge(other, 0, []uint64{1}), "incompatible")
 }
 
 func TestVectorMatmulStateCodec(t *testing.T) {
@@ -640,13 +641,13 @@ func TestVectorMatmulLaneOverflowScoresExactDistance(t *testing.T) {
 		}
 	}
 	vt := types.New(types.T_array_float8, 32, 0)
-	mk := func(topk int, query []float32) *vectorMatmulExec {
+	mk := func(topk int, query []float32) *groupAggExec {
 		q, _ := json.Marshal([][]float32{query})
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 		require.NoError(t, err)
 		require.NoError(t, exec.GroupGrow(1))
 		require.NoError(t, exec.Configure(EncodeVectorMatmulConfig(int64(topk), string(q), "", false)))
-		return exec.(*vectorMatmulExec)
+		return exec.(*groupAggExec)
 	}
 	idv := vector.NewVec(types.T_int64.ToType(), mp)
 	vv := vector.NewVec(vt, mp)
@@ -852,10 +853,10 @@ func TestVectorMatmulPreflightMergeAdmitsOrder(t *testing.T) {
 		t.Run(fmt.Sprintf("prefill=%v", prefill), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			defer func() { require.Zero(t, mp.CurrNB()) }()
-			mk := func(allocation *AllocationAccount) (*vectorMatmulExec, error) {
+			mk := func(allocation *AllocationAccount) (*groupAggExec, error) {
 				agg, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vmVecType()})
 				require.NoError(t, err)
-				exec := agg.(*vectorMatmulExec)
+				exec := agg.(*groupAggExec)
 				require.NoError(t, exec.Configure(cfg))
 				if err := exec.SetAllocationAccount(allocation); err != nil {
 					exec.Free()
@@ -1047,24 +1048,24 @@ func TestVectorMatmulConfigShared(t *testing.T) {
 	mp := mpool.MustNewZero()
 	cfg := vmConfig(3, [][]float32{{1, 0, 0, 0}, {0, 1, 0, 0}})
 	vt := vmVecType()
-	mk := func() *vectorMatmulExec {
+	mk := func() *groupAggExec {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 		require.NoError(t, err)
-		return exec.(*vectorMatmulExec)
+		return exec.(*groupAggExec)
 	}
-	execs := make([]*vectorMatmulExec, 8)
+	execs := make([]*groupAggExec, 8)
 	var wg sync.WaitGroup
 	for i := range execs {
 		execs[i] = mk()
 		wg.Add(1)
-		go func(e *vectorMatmulExec) {
+		go func(e *groupAggExec) {
 			defer wg.Done()
 			require.NoError(t, e.Configure(cfg))
 		}(execs[i])
 	}
 	wg.Wait()
 	for _, e := range execs[1:] {
-		require.Same(t, execs[0].cfg, e.cfg)
+		require.Same(t, matmulOf(execs[0]).cfg, matmulOf(e).cfg)
 	}
 	// setting the configuration again keeps one hold per executor
 	require.NoError(t, execs[0].Configure(cfg))
@@ -1076,7 +1077,7 @@ func TestVectorMatmulConfigShared(t *testing.T) {
 	other, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), types.New(types.T_array_float4, vmDim, 0)})
 	require.NoError(t, err)
 	require.NoError(t, other.Configure(cfg))
-	require.NotSame(t, execs[0].cfg, other.(*vectorMatmulExec).cfg)
+	require.NotSame(t, matmulOf(execs[0]).cfg, matmulOf(other.(*groupAggExec)).cfg)
 	other.Free()
 
 	for _, e := range execs {
@@ -1143,7 +1144,7 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 	}
 	q, _ := json.Marshal([][]float32{{1, 0, 0, 0}})
 	gpuCfg := EncodeVectorMatmulConfig(1, string(q), "", true)
-	run := func(limit uint64) (*vectorMatmulExec, *mpool.AllocationAccount, []*vector.Vector, *mpool.MPool, error) {
+	run := func(limit uint64) (*groupAggExec, *mpool.AllocationAccount, []*vector.Vector, *mpool.MPool, error) {
 		mp := mpool.MustNewZero()
 		registry, err := mpool.NewAllocationAccountRegistry(1, 512)
 		require.NoError(t, err)
@@ -1155,7 +1156,7 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 		require.NoError(t, err)
 		agg, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vmVecType()})
 		require.NoError(t, err)
-		exec := agg.(*vectorMatmulExec)
+		exec := agg.(*groupAggExec)
 		require.NoError(t, exec.Configure(gpuCfg))
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(1))
@@ -1166,7 +1167,7 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 		}
 		return exec, account, vecs, mp, exec.BatchFill(0, groups, vecs)
 	}
-	release := func(exec *vectorMatmulExec, account *mpool.AllocationAccount, vecs []*vector.Vector, mp *mpool.MPool) {
+	release := func(exec *groupAggExec, account *mpool.AllocationAccount, vecs []*vector.Vector, mp *mpool.MPool) {
 		exec.Free()
 		vmFree(mp, vecs)
 		require.Zero(t, account.Snapshot().Used)
@@ -1177,8 +1178,8 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 	exec, account, vecs, mp, err := run(256 << 20)
 	require.NoError(t, err)
 	require.Equal(t, 1, created)
-	require.NotNil(t, exec.engine)
-	tile := exec.tileSize()
+	require.NotNil(t, matmulOf(exec).engine)
+	tile := matmulOf(exec).tileSize()
 	require.Greater(t, tile, int64(hostBytes))
 	require.GreaterOrEqual(t, account.Snapshot().Used, uint64(tile))
 	require.GreaterOrEqual(t, exec.Size(), tile)
@@ -1189,7 +1190,7 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 	exec, account, vecs, mp, err = run(hostBytes / 2)
 	require.Error(t, err)
 	require.Equal(t, 1, created)
-	require.Nil(t, exec.engine)
+	require.Nil(t, matmulOf(exec).engine)
 	release(exec, account, vecs, mp)
 
 	// room for the native memory but not the tile: the fill fails, the engine is closed
@@ -1197,7 +1198,7 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, 2, created)
 	require.Equal(t, 2, closed)
-	require.Nil(t, exec.engine)
+	require.Nil(t, matmulOf(exec).engine)
 	release(exec, account, vecs, mp)
 
 	// an engine error (no algorithm for the shape, device memory, CUDA) fails the fill
@@ -1205,7 +1206,7 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 	exec, account, vecs, mp, err = run(256 << 20)
 	require.ErrorContains(t, err, "no cuBLASLt algorithm")
 	require.Equal(t, 3, created)
-	require.Nil(t, exec.engine)
+	require.Nil(t, matmulOf(exec).engine)
 	// a retry of the batch on the same executor creates the engine again, not the CPU path
 	groups := []uint64{1, 1}
 	err = exec.PreflightBatchFill(0, groups, vecs)
@@ -1214,7 +1215,7 @@ func TestVectorMatmulGPUMemoryAdmission(t *testing.T) {
 	}
 	require.ErrorContains(t, err, "no cuBLASLt algorithm")
 	require.Equal(t, 4, created)
-	require.Nil(t, exec.engine)
+	require.Nil(t, matmulOf(exec).engine)
 	release(exec, account, vecs, mp)
 }
 
@@ -1312,7 +1313,7 @@ func TestVectorMatmulMetrics(t *testing.T) {
 			cfg := EncodeVectorMatmulConfig(k, string(qtext), `{"metric":"`+name+`"}`, false)
 			agg, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_int64.ToType(), vt})
 			require.NoError(t, err)
-			exec := agg.(*vectorMatmulExec)
+			exec := agg.(*groupAggExec)
 			require.NoError(t, exec.GroupGrow(1))
 			require.NoError(t, exec.Configure(cfg))
 			idv, vv := vector.NewVec(types.T_int64.ToType(), mp), vector.NewVec(vt, mp)
@@ -1655,10 +1656,10 @@ func TestVectorMatmulConfigAdmission(t *testing.T) {
 					return
 				}
 				require.NoError(t, err)
-				exec := ag.(*vectorMatmulExec)
+				exec := ag.(*groupAggExec)
 				freeExec := releaser(t, exec.Free)
-				charged := exec.configBytes()
-				require.GreaterOrEqual(t, charged, uint64(len(exec.cfg.queryCells)))
+				charged := matmulOf(exec).configBytes()
+				require.GreaterOrEqual(t, charged, uint64(len(matmulOf(exec).cfg.queryCells)))
 				require.Equal(t, charged, account.Snapshot().Used)
 				require.GreaterOrEqual(t, exec.Size(), int64(charged))
 
@@ -1694,24 +1695,24 @@ func TestVectorMatmulConfigAdmission(t *testing.T) {
 		typ := types.New(types.T_array_float32, 4, 0)
 		raw := EncodeVectorMatmulBinaryConfig(1, types.ArrayToBytes(ones(8)), "", false)
 		accounts := make([]*mpool.AllocationAccount, 2)
-		execs := make([]*vectorMatmulExec, 2)
+		execs := make([]*groupAggExec, 2)
 		frees := make([]func(), 2)
 		for i := range execs {
 			var allocation *AllocationAccount
 			accounts[i], allocation = openAccount(t)
 			ag, err := MakeGroupAgg(mp, AggIdOfVectorMatmul, false, allocation, raw, types.T_int64.ToType(), typ)
 			require.NoError(t, err)
-			execs[i] = ag.(*vectorMatmulExec)
+			execs[i] = ag.(*groupAggExec)
 			frees[i] = releaser(t, execs[i].Free)
 		}
-		require.Same(t, execs[0].cfg, execs[1].cfg)
+		require.Same(t, matmulOf(execs[0]).cfg, matmulOf(execs[1]).cfg)
 		require.Equal(t, before+1, configs())
 		for i := range execs {
-			require.Equal(t, execs[i].configBytes(), accounts[i].Snapshot().Used)
+			require.Equal(t, matmulOf(execs[i]).configBytes(), accounts[i].Snapshot().Used)
 		}
 		frees[0]()
 		require.Zero(t, accounts[0].Snapshot().Used)
-		require.Equal(t, execs[1].configBytes(), accounts[1].Snapshot().Used)
+		require.Equal(t, matmulOf(execs[1]).configBytes(), accounts[1].Snapshot().Used)
 		require.Equal(t, before+1, configs())
 		frees[1]()
 		require.Zero(t, accounts[1].Snapshot().Used)
@@ -1725,14 +1726,14 @@ func TestVectorMatmulConfigAdmission(t *testing.T) {
 		ag, err := MakeGroupAgg(mp, AggIdOfVectorMatmul, false, allocation,
 			EncodeVectorMatmulBinaryConfig(1, types.ArrayToBytes(ones(4)), "", false), types.T_int64.ToType(), typ)
 		require.NoError(t, err)
-		exec := ag.(*vectorMatmulExec)
+		exec := ag.(*groupAggExec)
 		freeExec := releaser(t, exec.Free)
 		// a larger configuration replaces the charge; one beyond the account releases it
 		require.NoError(t, exec.Configure(EncodeVectorMatmulBinaryConfig(1, types.ArrayToBytes(ones(64)), "", false)))
-		require.Equal(t, exec.configBytes(), account.Snapshot().Used)
+		require.Equal(t, matmulOf(exec).configBytes(), account.Snapshot().Used)
 		big := EncodeVectorMatmulBinaryConfig(1, types.ArrayToBytes(ones(4*4000)), "", false)
 		require.ErrorIs(t, exec.Configure(big), mpool.ErrAllocationAccountCapacity)
-		require.Nil(t, exec.cfg)
+		require.Nil(t, matmulOf(exec).cfg)
 		require.Zero(t, account.Snapshot().Used)
 		freeExec()
 		require.Zero(t, account.Snapshot().Used)
@@ -1908,7 +1909,7 @@ func TestVectorMatmulFillIDNotCopied(t *testing.T) {
 	for _, size := range []int{64 << 10, 1 << 20, 8 << 20} {
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_text.ToType(), vmVecType()})
 		require.NoError(t, err)
-		ex := exec.(*vectorMatmulExec)
+		ex := exec.(*groupAggExec)
 		require.NoError(t, ex.Configure(cfg))
 		require.NoError(t, ex.SetAllocationAccount(vmAllocation(t)))
 		require.NoError(t, ex.GroupGrow(1))
@@ -1928,7 +1929,7 @@ func TestVectorMatmulFillIDNotCopied(t *testing.T) {
 
 	exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_uuid.ToType(), vmVecType()})
 	require.NoError(t, err)
-	ex := exec.(*vectorMatmulExec)
+	ex := exec.(*groupAggExec)
 	defer ex.Free()
 	require.NoError(t, ex.Configure(vmConfig(2, [][]float32{{1, 0, 0, 0}})))
 	require.NoError(t, ex.GroupGrow(1))
@@ -1939,11 +1940,13 @@ func TestVectorMatmulFillIDNotCopied(t *testing.T) {
 	vecs := []*vector.Vector{idv, vv[1]}
 	defer vmFree(mp, []*vector.Vector{idv, vv[0], vv[1]})
 	require.NoError(t, ex.BatchFill(0, []uint64{1}, vecs))
-	st, err := ex.stateAt(0)
+	st, err := matmulOf(ex).stateAt(&ex.states, 1)
 	require.NoError(t, err)
 	require.NoError(t, st.reserve(1<<10))
+	// The caller owns the groups, which escape to the definition's Step.
+	one := []uint64{1}
 	allocs := testing.AllocsPerRun(20, func() {
-		if err := ex.BatchFill(0, []uint64{1}, vecs); err != nil {
+		if err := ex.BatchFill(0, one, vecs); err != nil {
 			panic(err)
 		}
 	})
@@ -1989,7 +1992,7 @@ func vmFlushGoAllocation(t *testing.T, scale float32) {
 		}
 		exec, err := makeVectorMatmul(mp, AggIdOfVectorMatmul, false, []types.Type{types.T_varchar.ToType(), vmVecType()})
 		require.NoError(t, err)
-		ex := exec.(*vectorMatmulExec)
+		ex := exec.(*groupAggExec)
 		require.NoError(t, ex.Configure(vmConfig(topk, queries)))
 		require.NoError(t, ex.SetAllocationAccount(vmAllocation(t)))
 		require.NoError(t, ex.GroupGrow(2))
@@ -2380,4 +2383,18 @@ func TestVectorMatmulVecblockJSONRejectedBeforeCollecting(t *testing.T) {
 	_, err = MakeGroupAgg(mp, AggIdOfVectorMatmul, false, allocation, raw, types.T_int64.ToType(), typ)
 	require.Error(t, err)
 	require.Zero(t, account.Snapshot().Used)
+}
+
+// makeVectorMatmul builds VECTOR_MATMUL over params as aggregate id.
+func makeVectorMatmul(mp *mpool.MPool, id int64, distinct bool, params []types.Type) (AggFuncExec, error) {
+	def, err := vectorMatmulDef(params)
+	if err != nil {
+		return nil, err
+	}
+	return newGroupAggExec(mp, id, def, distinct)
+}
+
+// matmulOf is the runtime of a VECTOR_MATMUL executor.
+func matmulOf(exec *groupAggExec) *vectorMatmul {
+	return exec.def.Runtime.(*vectorMatmul)
 }
