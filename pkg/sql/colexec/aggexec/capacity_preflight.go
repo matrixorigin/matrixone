@@ -863,6 +863,9 @@ func (ae *aggExec) preflightBatchFillArgs(
 	if distinct {
 		return ae.preflightDistinctBatchFillArgs(offset, groups, vectors)
 	}
+	if ae.denseArgs {
+		return ae.preflightDenseFill(offset, groups, vectors[0])
+	}
 	if len(vectors) == 1 {
 		return ae.preflightNonDistinctSingleBatchFillArg(
 			offset, groups, vectors)
@@ -1397,6 +1400,9 @@ func (ae *aggExec) preflightBatchMergeArgs(
 ) error {
 	if other == nil || offset < 0 || offset > other.GetNumGroups()-len(groups) {
 		return mpool.ErrAllocationAccountInvalid
+	}
+	if ae.denseArgs {
+		return ae.preflightDenseMerge(other, offset, groups)
 	}
 	// A merge destination may already contain published fixed-index keys when
 	// a later work unit is admitted. Converting that representation to a
@@ -2144,4 +2150,58 @@ func (exec *jsonObjectAggExec) PreflightBatchMerge(
 		return mpool.ErrAllocationAccountInvariant
 	}
 	return exec.aggExec.PreflightBatchMerge(other, offset, groups)
+}
+
+// preflightDenseFill reserves room in a dense state for the non-NULL rows
+// routed to its group.
+func (ae *aggExec) preflightDenseFill(offset int, groups []uint64, vec *vector.Vector) error {
+	rows := 0
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		row, err := preflightPhysicalRow(vec, offset+i)
+		if err != nil {
+			return err
+		}
+		if !vec.IsNull(uint64(row)) {
+			rows++
+		}
+	}
+	return ae.reserveDense(groups, rows)
+}
+
+// preflightDenseMerge reserves room in a dense state for the arguments of
+// the groups merged into it.
+func (ae *aggExec) preflightDenseMerge(other *aggExec, offset int, groups []uint64) error {
+	rows := 0
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y := other.getXY(uint64(offset + i))
+		if x >= len(other.state) || int(y) >= int(other.state[x].length) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		rows += int(other.state[x].argCnt[y])
+	}
+	return ae.reserveDense(groups, rows)
+}
+
+// reserveDense reserves rows more values in the state of groups, which must
+// all be the executor's one group.
+func (ae *aggExec) reserveDense(groups []uint64, rows int) error {
+	for _, group := range groups {
+		if group != GroupNotMatched && group != 1 {
+			return mpool.ErrAllocationAccountInvariant
+		}
+	}
+	if rows == 0 {
+		return nil
+	}
+	state := ae.preflightStateAt(0)
+	if state == nil || !state.dense {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	return state.denseVals.reserve(state.denseType, rows, state.allocation, ae.mp)
 }

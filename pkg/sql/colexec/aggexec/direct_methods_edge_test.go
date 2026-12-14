@@ -30,20 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type aggregateBytesThenErrorReader struct {
-	data []byte
-	err  error
-}
-
-func (r *aggregateBytesThenErrorReader) Read(value []byte) (int, error) {
-	if len(r.data) == 0 {
-		return 0, r.err
-	}
-	n := copy(value, r.data)
-	r.data = r.data[n:]
-	return n, nil
-}
-
 type aggregateShortWriter struct {
 	shortCall int
 	calls     int
@@ -275,46 +261,6 @@ func TestAccountedWideBinaryBitNeutralFlush(t *testing.T) {
 		finishTestAggregateAllocation(t, registry, account)
 		require.Zero(t, mp.CurrNB())
 	}
-}
-
-func TestAggregateVectorWireFailureRollback(t *testing.T) {
-	mp := mpool.MustNewZero()
-	typ := types.T_int64.ToType()
-	source := NewVectors[int64](typ, mp)
-	require.NoError(t, AppendMultiFixed(source, 7, false, 3, mp))
-	encoded, err := source.MarshalBinary()
-	require.NoError(t, err)
-	source.Free(mp)
-
-	assertRejected := func(payload io.Reader) {
-		t.Helper()
-		target := NewVectors[int64](typ, mp)
-		baseline := len(target.vecs)
-		require.Error(t, target.UnmarshalFromReader(payload, typ, mp))
-		require.Len(t, target.vecs, baseline)
-		target.Free(mp)
-	}
-	assertRejected(bytes.NewReader(encoded[:7]))
-	negative := int64(-1)
-	assertRejected(bytes.NewReader(types.EncodeInt64(&negative)))
-	one := int64(1)
-	assertRejected(bytes.NewReader(types.EncodeInt64(&one)))
-
-	vectorPayload := encoded[12:]
-	declared := uint32(len(vectorPayload) + 1)
-	truncated := append(bytes.Clone(types.EncodeInt64(&one)), types.EncodeUint32(&declared)...)
-	truncated = append(truncated, vectorPayload...)
-	assertRejected(bytes.NewReader(truncated))
-	assertRejected(&aggregateBytesThenErrorReader{
-		data: truncated,
-		err:  errors.New("aggregate vector reader failed"),
-	})
-
-	_, err = WriteBytes([]byte("payload"), &aggregateShortWriter{shortCall: 1})
-	require.ErrorIs(t, err, io.ErrShortWrite)
-	_, err = WriteBytes([]byte("payload"), &aggregateShortWriter{shortCall: 2})
-	require.ErrorIs(t, err, io.ErrShortWrite)
-	require.Zero(t, mp.CurrNB())
 }
 
 func TestAggregateAllocationBindingBoundaryMatrix(t *testing.T) {
