@@ -210,15 +210,15 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 		}
 
 		if finish {
-			r.pending = nil
-			r.pendingRawBytes = 0
-			closeErr := r.reader.Close()
-			if closeErr != nil {
-				logutil.Errorf("close file failed. err:%v", closeErr)
+			// A fragment can continue across batches, but never across files.
+			// Cancellation also sets finish and is not evidence of truncation.
+			incomplete := err == io.EOF && r.prevStr != ""
+			if closeErr := r.Close(); closeErr != nil {
 				return false, closeErr
 			}
-			r.reader = nil
-			r.plh = nil
+			if incomplete {
+				return false, moerr.NewInvalidInput(ctx, "incomplete json record")
+			}
 			fileFinished = true
 			break
 		}
@@ -243,7 +243,8 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 
 		// The physical line this record starts on, for __mo_file_line. Recorded
 		// per record so a multi-line quoted field reports its FIRST line.
-		if param.ErrorMode.WantLine {
+		continuing := r.prevStr != ""
+		if param.ErrorMode.WantLine && !continuing && !pending {
 			param.ErrorMode.RecordLine = csvReader.RecordLine()
 		}
 
@@ -262,11 +263,11 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 				// alone -- is what makes this a continuation.
 				truncated := r.prevStr != ""
 				if truncated && !param.ErrorMode.Tolerate {
-					// Held over for the next line. Nothing is appended for
-					// this record, so there is no partial row to trim once
-					// the batch ends. (Rows used to be written into
-					// pre-allocated slots, which is why the batch tail was
-					// trimmed here; they are appended now.)
+					// CSVParser reuses its record buffer on the next Read.
+					// Later fragments have already been concatenated into owned storage.
+					if !continuing {
+						r.prevStr = strings.Clone(raw)
+					}
 					logutil.Infof("unexpected EOF, wait for next batch")
 					continue
 				}

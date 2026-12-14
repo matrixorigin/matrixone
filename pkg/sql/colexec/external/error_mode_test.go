@@ -15,6 +15,7 @@
 package external
 
 import (
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -279,6 +280,29 @@ func TestJSONLineErrorModeTolerates(t *testing.T) {
 			{a: 2, s: "beta", line: 3},
 		})
 	})
+}
+
+func TestJSONLineIncompleteRecordAtEOF(t *testing.T) {
+	for _, tc := range []struct{ data, complete, partial, continued string }{
+		{tree.OBJECT, `{"a":1,"s":"ok"}`, `{"a":2,"s":"`, "{\"s\":\"ok\",\"a\":\n1}"},
+		{tree.ARRAY, `[1,"ok"]`, `[2,"unfinished"`, "[1,\"ok\"\n]"},
+	} {
+		for _, ending := range []string{"", "\n"} {
+			t.Run(fmt.Sprintf("%s/newline=%t", tc.data, ending != ""), func(t *testing.T) {
+				param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.data, colLine)
+				err := readAllText(t, param, proc, bat, tc.complete+"\n"+tc.partial+ending)
+				require.ErrorContains(t, err, "incomplete json record")
+			})
+		}
+		t.Run(tc.data+"/continued", func(t *testing.T) {
+			param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.data, colMsg)
+			require.NoError(t, readAllText(t, param, proc, bat, tc.continued))
+			require.Equal(t, 1, bat.RowCount())
+			require.Equal(t, int32(1), vector.MustFixedColWithTypeCheck[int32](bat.Vecs[colA])[0])
+			require.Equal(t, "ok", bat.Vecs[colS].GetStringAt(0))
+			require.Equal(t, int64(1), vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[colLine], 0))
+		})
+	}
 }
 
 // TestJSONLineWithoutErrorColumnsStillFails: pruned error columns restore the
