@@ -84,12 +84,10 @@ func (ds *tnService) Close() error {
 	ds.Lock()
 	defer ds.Unlock()
 
-	if ds.status == ServiceStarted {
+	if ds.status == ServiceInitialized || ds.status == ServiceStarted {
 		err := ds.svc.Close()
-		if err != nil {
-			return err
-		}
 		ds.status = ServiceClosed
+		return err
 	}
 
 	return nil

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package proxy
+package goettyutil
 
 import (
 	"context"
@@ -21,19 +21,20 @@ import (
 	"strings"
 )
 
-func newProxyListener(address string) (net.Listener, error) {
-	network, listenAddress, err := parseProxyListenAddress(address)
+// Listen reserves an address with the same defaults as Goetty NewApplication.
+func Listen(address string) (net.Listener, error) {
+	network, listenAddress, err := parseListenAddress(address)
 	if err != nil {
 		return nil, err
 	}
-	listenConfig := &net.ListenConfig{Control: proxyListenControl}
+	listenConfig := &net.ListenConfig{Control: listenControl}
 	return listenConfig.Listen(context.Background(), network, listenAddress)
 }
 
-// parseProxyListenAddress mirrors the pinned Goetty application address
-// contract so moving admission to the listener boundary does not change the
+// parseListenAddress mirrors the pinned Goetty application address
+// contract so callers that own their listeners keep the
 // accepted tcp:// or unix:// configuration forms.
-func parseProxyListenAddress(address string) (string, string, error) {
+func parseListenAddress(address string) (string, string, error) {
 	if !strings.Contains(address, "//") {
 		return "tcp4", address, nil
 	}
