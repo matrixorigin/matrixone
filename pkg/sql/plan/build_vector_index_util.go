@@ -161,9 +161,7 @@ func makeTblCrossJoinL2Centroids(builder *QueryBuilder, bindCtx *BindContext, ta
 			},
 		})
 	}
-	if partitionKey, ok := hiddenIndexPartitionKey(tableDef); ok {
-		projectList = append(projectList, partitionKey)
-	}
+	projectList = append(projectList, hiddenIndexRoutingKeys(tableDef)...)
 
 	joinTblAndCentroidsUsingCrossL2Join := builder.appendNode(&plan.Node{
 		NodeType:     plan.Node_JOIN,
@@ -197,7 +195,7 @@ func makeTblCrossJoinL2Centroids(builder *QueryBuilder, bindCtx *BindContext, ta
 	return joinTblAndCentroidsUsingCrossL2Join
 }
 
-func makeFinalProject(builder *QueryBuilder, bindCtx *BindContext, joinTblAndCentroidsUsingCrossL2Join int32, hasPartitionKey bool) (int32, error) {
+func makeFinalProject(builder *QueryBuilder, bindCtx *BindContext, joinTblAndCentroidsUsingCrossL2Join int32, routingWidth int) (int32, error) {
 	var finalProjections = getProjectionByLastNode(builder, joinTblAndCentroidsUsingCrossL2Join)
 
 	cpKey, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*plan.Expr{
@@ -209,19 +207,12 @@ func makeFinalProject(builder *QueryBuilder, bindCtx *BindContext, joinTblAndCen
 		return -1, err
 	}
 
-	var partitionKey *Expr
-	if hasPartitionKey {
-		partitionKey = finalProjections[len(finalProjections)-1]
-		finalProjections = finalProjections[:len(finalProjections)-1]
-	}
-	projectList := make([]*Expr, 0, len(finalProjections)+2)
-	for _, projection := range finalProjections {
-		projectList = append(projectList, DeepCopyExpr(projection))
-	}
+	// The stored composite key precedes the trailing base-row routing values.
+	indexWidth := len(finalProjections) - routingWidth
+	projectList := make([]*Expr, 0, len(finalProjections)+1)
+	projectList = append(projectList, finalProjections[:indexWidth]...)
 	projectList = append(projectList, cpKey)
-	if partitionKey != nil {
-		projectList = append(projectList, DeepCopyExpr(partitionKey))
-	}
+	projectList = append(projectList, finalProjections[indexWidth:]...)
 
 	projectWithCpKey := builder.appendNode(
 		&plan.Node{

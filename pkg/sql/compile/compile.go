@@ -8959,6 +8959,12 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 	toWriteS3 := node.Stats.GetOutcnt()*float64(SingleLineSizeEstimate) >
 		float64(DistributedThreshold) || c.anal.qry.LoadWriteS3
 
+	// PartitionInsert writes to a different physical index relation for each
+	// partition. A shared S3 writer and MergeBlock target the logical table.
+	if isPartitionIndexInsert(node) {
+		toWriteS3 = false
+	}
+
 	if !toWriteS3 {
 		// A non-S3 INSERT can still drive a cross-CN shuffle join: toWriteS3 is decided by the
 		// INSERT *output* row count, while shuffle is decided by the JOIN *input* table size and

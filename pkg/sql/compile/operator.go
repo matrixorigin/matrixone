@@ -1125,6 +1125,11 @@ func hasPartitionedUpdateTarget(contexts []*plan.UpdateCtx) bool {
 	return false
 }
 
+func isPartitionIndexInsert(node *plan.Node) bool {
+	def := node.GetInsertCtx().GetTableDef()
+	return def != nil && features.IsIndexTable(def.FeatureFlag) && len(node.ProjectList) > len(def.Cols)
+}
+
 func constructInsert(
 	proc *process.Process,
 	node *plan.Node,
@@ -1150,8 +1155,7 @@ func constructInsert(
 	arg.ToWriteS3 = toS3
 
 	ps := proc.GetPartitionService()
-	if ps.Enabled() && features.IsIndexTable(oldCtx.TableDef.FeatureFlag) &&
-		len(node.ProjectList) == len(oldCtx.TableDef.Cols)+1 {
+	if ps.Enabled() && isPartitionIndexInsert(node) {
 		return insert.NewPartitionIndexInsert(arg, oldCtx.TableDef.TblId, int32(len(oldCtx.TableDef.Cols))), nil
 	}
 	if !ps.Enabled() || !features.IsPartitioned(oldCtx.TableDef.FeatureFlag) {

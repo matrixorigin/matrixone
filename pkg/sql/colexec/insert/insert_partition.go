@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	planner "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -37,7 +38,7 @@ type PartitionInsert struct {
 	tableID      uint64
 	indexTableID uint64
 	indexSlot    int
-	partitionCol int32
+	routingStart int32
 	parentDef    *plan.TableDef
 	meta         partition.PartitionMetadata
 }
@@ -54,12 +55,12 @@ func NewPartitionInsert(
 
 // NewPartitionIndexInsert routes special-index maintenance rows to the hidden
 // index table belonging to the same physical partition as the base row. The
-// trailing partitionCol expression is routing metadata, not an index column.
-func NewPartitionIndexInsert(raw *Insert, indexTableID uint64, partitionCol int32) vm.Operator {
+// columns from routingStart onward supply the base partition predicate.
+func NewPartitionIndexInsert(raw *Insert, indexTableID uint64, routingStart int32) vm.Operator {
 	return &PartitionInsert{
 		raw:          raw,
 		indexTableID: indexTableID,
-		partitionCol: partitionCol,
+		routingStart: routingStart,
 	}
 }
 
@@ -74,7 +75,7 @@ func NewPartitionInsertFrom(
 		tableID:      ps.tableID,
 		indexTableID: ps.indexTableID,
 		indexSlot:    ps.indexSlot,
-		partitionCol: ps.partitionCol,
+		routingStart: ps.routingStart,
 		parentDef:    ps.parentDef,
 	}
 }
@@ -123,6 +124,16 @@ func (op *PartitionInsert) Prepare(
 	if err != nil {
 		return err
 	}
+	if op.indexTableID != 0 {
+		positions := make(map[int32]int32)
+		for i, pos := range planner.PartitionRoutingColumns(op.parentDef) {
+			positions[pos] = op.routingStart + int32(i)
+		}
+		op.meta, err = partitionprune.RemapPartitionColumns(proc.Ctx, op.meta, positions)
+		if err != nil {
+			return err
+		}
+	}
 	op.raw.OperatorBase = op.OperatorBase
 	return op.raw.Prepare(proc)
 }
@@ -144,11 +155,7 @@ func (op *PartitionInsert) Call(
 
 	op.raw.delegated = true
 
-	partitionCol := int32(-1)
-	if op.indexTableID != 0 {
-		partitionCol = op.partitionCol
-	}
-	res, err := partitionprune.Prune(proc, input.Batch, op.meta, partitionCol)
+	res, err := partitionprune.Prune(proc, input.Batch, op.meta, -1)
 	if err != nil {
 		return vm.CallResult{}, err
 	}
