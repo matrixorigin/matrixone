@@ -236,6 +236,21 @@ func (exec *groupAggExec) preflightEncoded(offset int, groups []uint64, vectors 
 	return exec.applyArgumentChunkCapacity(&needs, needCount)
 }
 
+// saveEntry saves entry, with its tag, as a distinct entry of group, counted
+// from zero.
+func (s *States) saveEntry(group uint64, entry []byte, tag uint64) error {
+	ae := s.ae
+	x, y := ae.getXY(group)
+	st := &ae.state[x]
+	key, err := st.resizeArgScratch(ae.mp, kAggArgPrefixSz+len(entry))
+	if err != nil {
+		return err
+	}
+	binary.BigEndian.PutUint16(key, y)
+	copy(key[kAggArgPrefixSz:], entry)
+	return st.fillDistinctArgInInputOrder(ae.mp, y, key, tag)
+}
+
 // EachSavedTagged is EachSaved with the tag of each entry of a column that
 // keeps distinct entries (RowEncoder.Tag), else zero.
 func (s *States) EachSavedTagged(chunk, row int, fn func(entry []byte, tag uint64) error) error {

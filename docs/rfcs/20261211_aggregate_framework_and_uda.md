@@ -334,9 +334,11 @@ Phase 3 builds the SavedArgs kind without a spec:
   the executor instead keeps each distinct entry once, in the order of its first
   row and with that row's `Tag` (`EachSavedTagged`). GROUP_CONCAT encodes its
   source row, concatenated fields and ORDER BY fields, and sorts in Final; this
-  replaces the spec's order-by keys. Unordered GROUP_CONCAT(DISTINCT) keeps
-  distinct entries, so its memory stays bounded by the distinct values. Ordered
-  DISTINCT keeps every row and dedups after the sort.
+  replaces the spec's order-by keys. GROUP_CONCAT(DISTINCT) keeps distinct
+  entries, the source row being the tag. Ordered, an entry is a value with its
+  order-by fields, so a value can have several; at a batch boundary, once the
+  state has doubled, the runtime keeps only the first of each value in the order,
+  as Final does. Its memory stays within about twice the distinct values.
 - **Source rows.** A GROUP_CONCAT entry carries the row it came from, for its
   truncation warnings. A process that does not know its rows' positions in the
   statement (a remote CN) saves row 0 and numbers its warnings locally. The

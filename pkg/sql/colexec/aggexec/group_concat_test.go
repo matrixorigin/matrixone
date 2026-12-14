@@ -23,6 +23,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2452,4 +2453,106 @@ func TestDistinctArgumentBatchSeenOrInsertHashed(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 	_, err = fresh.seenOrInsertHashed(groups, len(groups), 9, never)
 	require.Error(t, err)
+}
+
+// An ordered GROUP_CONCAT(DISTINCT) compacted after every batch writes what
+// it writes uncompacted: each value once, where its first row comes in the
+// order. Compacted, it keeps one entry per value, tagged with that row.
+func TestGroupConcatOrderedDistinctCompaction(t *testing.T) {
+	const rows, values, groupCount, batch = 4096, 37, 3, 256
+	// The order key is a permutation of the rows: no two rows tie.
+	key := func(r int) int64 { return int64(r * 2654435761 % rows) }
+	value := func(r int) string { return fmt.Sprintf("v%02d", r*7%values) }
+	group := func(r int) uint64 { return uint64(r%groupCount) + 1 }
+	for _, desc := range []bool{false, true} {
+		better := func(a, b int64) bool { return a < b }
+		flag := groupConcatOrderAsc
+		if desc {
+			better, flag = func(a, b int64) bool { return a > b }, groupConcatOrderDesc
+		}
+		// best[g][v] is the key of the row of value v that comes first in group g.
+		best := make([]map[string]int64, groupCount)
+		want := make([]string, groupCount)
+		for g := range best {
+			best[g] = map[string]int64{}
+			for r := 0; r < rows; r++ {
+				if group(r) != uint64(g+1) {
+					continue
+				}
+				if k, ok := best[g][value(r)]; !ok || better(key(r), k) {
+					best[g][value(r)] = key(r)
+				}
+			}
+			vals := make([]string, 0, len(best[g]))
+			for v := range best[g] {
+				vals = append(vals, v)
+			}
+			slices.SortFunc(vals, func(a, b string) int {
+				if better(best[g][a], best[g][b]) {
+					return -1
+				}
+				return 1
+			})
+			want[g] = strings.Join(vals, ",")
+		}
+		for _, compact := range []bool{false, true} {
+			t.Run(fmt.Sprintf("desc=%v/compact=%v", desc, compact), func(t *testing.T) {
+				mp := mpool.MustNewZero()
+				registry, account, allocation := newTestAggregateAllocation(t)
+				exec := newGroupConcatExec(mp, multiAggInfo{
+					aggID:     AggIdOfGroupConcat,
+					distinct:  true,
+					argTypes:  []types.Type{types.T_varchar.ToType(), types.T_int64.ToType()},
+					retType:   types.T_text.ToType(),
+					emptyNull: true,
+				}, ",")
+				require.NoError(t, exec.SetAllocationAccount(allocation))
+				require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{flag}, ",")))
+				g := groupConcatOf(exec)
+				if compact {
+					g.compactMin = 1
+				}
+				SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+				require.NoError(t, exec.GroupGrow(groupCount))
+				for base := 0; base < rows; base += batch {
+					vals := make([]string, batch)
+					keys := make([]int64, batch)
+					groups := make([]uint64, batch)
+					for i := range vals {
+						vals[i], keys[i], groups[i] = value(base+i), key(base+i), group(base+i)
+					}
+					v := buildVarlenVec(t, mp, types.T_varchar.ToType(), vals)
+					k := vector.NewVec(types.T_int64.ToType(), mp)
+					require.NoError(t, vector.AppendFixedList(k, keys, nil, mp))
+					vectors := []*vector.Vector{v, k}
+					require.NoError(t, exec.PreflightBatchFill(0, groups, vectors))
+					require.NoError(t, exec.BatchFill(0, groups, vectors))
+					v.Free(mp)
+					k.Free(mp)
+				}
+				if compact {
+					for grp := range groupCount {
+						chunk, row := exec.states.Pos(uint64(grp))
+						require.Equal(t, len(best[grp]), exec.states.SavedRows(chunk, row))
+						require.NoError(t, exec.states.EachSavedTagged(chunk, row, func(_ []byte, tag uint64) error {
+							r := int(tag) - 1
+							require.Equal(t, uint64(grp+1), group(r))
+							require.Equal(t, best[grp][value(r)], key(r))
+							return nil
+						}))
+					}
+				}
+				result, err := exec.FlushWithContext(context.Background())
+				require.NoError(t, err)
+				for grp := range groupCount {
+					require.Equal(t, want[grp], string(result[0].GetBytesAt(grp)))
+				}
+				result[0].Free(result[0].MPool())
+				exec.Free()
+				require.NoError(t, exec.ClearAllocationAccount(allocation))
+				finishTestAggregateAllocation(t, registry, account)
+				require.Zero(t, mp.CurrNB())
+			})
+		}
+	}
 }

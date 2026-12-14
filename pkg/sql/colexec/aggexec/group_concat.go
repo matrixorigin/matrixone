@@ -41,7 +41,8 @@ import (
 // Under DISTINCT the executor keeps each distinct entry once
 // (EncodeDistinct): the entry has no source row, which is its tag instead,
 // the first row of the entry. With an ORDER BY a value can come with several
-// order keys, so Final keeps the first of each value in the order.
+// order keys, so Final keeps the first of each value in the order, and so,
+// earlier, does compact (group_concat_compact.go).
 //
 // The source row numbers the truncation warnings of a grouped query. The
 // group operator gives each batch its first row (SetGroupConcatInputRowBase);
@@ -167,7 +168,11 @@ type groupConcat struct {
 	warningChargeBytes     uint64
 	warningRetentionSealed bool
 
-	h0SpillLimit     int64
+	h0SpillLimit int64
+	// compactMin is the saved size below which compact does not run
+	// (groupConcatCompactMin); compactedBytes is the size after the last.
+	compactMin       int64
+	compactedBytes   int64
 	h0SpillContext   context.Context
 	h0SpillFile      func() (*os.File, error)
 	h0SpillReport    func(int64, int64, int64)
@@ -186,6 +191,7 @@ func groupConcatDef(args []types.Type, separator string) (*AggregateDef, error) 
 		maxLen:                math.MaxUint64,
 		concatArgCnt:          len(args),
 		warningRetentionLimit: groupConcatWarningRetentionLimit,
+		compactMin:            groupConcatCompactMin,
 	}
 	g.def = &AggregateDef{
 		Name:   "group_concat",
@@ -287,7 +293,7 @@ func (g *groupConcat) step(s *States, offset int, groups []uint64, args []*vecto
 	// Spilling, check the limit after each row: a batch's rows may be large.
 	var after func() error
 	if g.h0SpillLimit > 0 && !g.unordered() {
-		after = func() error { return g.Grown(s) }
+		after = func() error { return g.spillIfOver(s) }
 	}
 	if err := saveEncoded(s, offset, groups, args, after); err != nil {
 		return err
@@ -460,10 +466,7 @@ func (g *groupConcat) decodeBody(entry []byte, sourceRow uint64) (groupConcatEnt
 
 // appendEntry appends the encoding of an ordered entry (for a spill run).
 func appendGroupConcatEntry(dst []byte, e groupConcatEntry) []byte {
-	dst = binary.BigEndian.AppendUint64(dst, e.sourceRow)
-	dst = binary.BigEndian.AppendUint32(dst, uint32(len(e.concatPayload)))
-	dst = append(dst, e.concatPayload...)
-	return append(dst, e.orderPayload...)
+	return appendGroupConcatBody(binary.BigEndian.AppendUint64(dst, e.sourceRow), e)
 }
 
 // The runtime charges nothing to the executor's account: its warnings have
@@ -480,7 +483,16 @@ func (g *groupConcat) Sync(s *States) error {
 	return g.spillOrderedState(s.Context())
 }
 
+// Grown spills a state over the limit, and compacts an ordered DISTINCT
+// state that has doubled.
 func (g *groupConcat) Grown(s *States) error {
+	if err := g.spillIfOver(s); err != nil {
+		return err
+	}
+	return g.maybeCompact(s)
+}
+
+func (g *groupConcat) spillIfOver(s *States) error {
 	if g.h0SpillLimit > 0 && s.savedBytes() >= g.h0SpillLimit {
 		return g.spillOrderedState(g.h0SpillContext)
 	}
@@ -512,6 +524,7 @@ func (g *groupConcat) Free() {
 	g.h0SpillData = nil
 	g.orderedSpillRuns = nil
 	g.h0SpillLimit = 0
+	g.compactedBytes = 0
 	g.h0SpillContext = nil
 	g.h0SpillFile = nil
 	g.h0SpillReport = nil
