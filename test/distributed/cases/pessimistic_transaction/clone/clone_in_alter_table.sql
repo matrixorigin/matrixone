@@ -91,4 +91,18 @@ select a,d from t2 where match(d) against('234' in boolean mode);
 
 set experimental_hnsw_index = 0;
 
+-- #33828: COPY must discard both old index entries before assigning new row IDs.
+create table copy_txn (id int primary key, status int, code int, index idx_status(status, code), unique key uk_code(code, status));
+insert into copy_txn values (1, 7, 101), (2, 7, 102);
+begin;
+update copy_txn set status = 8 where id = 1;
+delete from copy_txn where id = 2;
+alter table copy_txn add column work_id int default 12, algorithm=copy;
+commit;
+select id from copy_txn force index(idx_status) where status = 7 and code = 101;
+select id from copy_txn force index(idx_status) where status = 7 and code = 102;
+select id from copy_txn force index(idx_status) where status = 8 and code = 101;
+insert into copy_txn (id, status, code) values (3, 7, 101), (4, 7, 102);
+select id, status, code, work_id from copy_txn order by id;
+
 drop database test;
