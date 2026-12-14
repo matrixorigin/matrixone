@@ -45,8 +45,11 @@ func (c *Compile) compileDependentQuery(q *plan.Query) ([]*Scope, error) {
 		if err := c.validateDMLTarget(n); err != nil {
 			return err
 		}
-		if n.NodeType == plan.Node_INSERT || n.NodeType == plan.Node_MULTI_UPDATE {
+		if n.NodeType == plan.Node_INSERT || n.NodeType == plan.Node_MULTI_UPDATE || n.NodeType == plan.Node_ODKU_OVERLAY {
 			n.NotCacheable = true
+		}
+		if n.NodeType == plan.Node_ODKU_OVERLAY && n.OdkuOverlayCtx != nil {
+			c.registerOdkuOverlayTargets(n.OdkuOverlayCtx)
 		}
 		if n.InsertCtx != nil && n.InsertCtx.Ref != nil {
 			c.appendMetaTables(n.InsertCtx.Ref)

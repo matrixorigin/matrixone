@@ -27,10 +27,9 @@ select last_insert_id();
 ➤ last_insert_id()[-5,64,0]  𝄀
 3
 insert into li_p1(pk, v) values(10, 9) on duplicate key update `__mo_fake_pk_col` = 999;
-unsupported DML: update unique key on duplicate
 select pk, `__mo_fake_pk_col`, v from li_p1 order by pk;
 ➤ pk[4,32,0]  ¦  __mo_fake_pk_col[-5,64,0]  ¦  v[4,32,0]  𝄀
-10  ¦  1  ¦  1  𝄀
+10  ¦  999  ¦  1  𝄀
 11  ¦  3  ¦  2  𝄀
 12  ¦  100  ¦  3
 drop table li_odku_marker;

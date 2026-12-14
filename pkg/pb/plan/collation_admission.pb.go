@@ -186,6 +186,10 @@ func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 		return true, v.walkNode(p)
 	case *ODKUForeignKeyCheck:
 		return true, v.walkODKUForeignKeyCheck(p)
+	case *OdkuOverlayCtx:
+		return true, v.walkOdkuOverlayCtx(p)
+	case *OdkuOverlayUniqueIndex:
+		return true, v.walkOdkuOverlayUniqueIndex(p)
 	case *OnUpdate:
 		return true, v.walkOnUpdate(p)
 	case *OrderBySpec:
@@ -1367,6 +1371,9 @@ func (v *legacyCollationVisitor) walkNode(p *Node) error {
 			return err
 		}
 	}
+	if err := v.walkOdkuOverlayCtx(p.OdkuOverlayCtx); err != nil {
+		return err
+	}
 	return nil
 }
 func (v *legacyCollationVisitor) walkODKUForeignKeyCheck(p *ODKUForeignKeyCheck) error {
@@ -1388,6 +1395,77 @@ func (v *legacyCollationVisitor) walkODKUForeignKeyCheck(p *ODKUForeignKeyCheck)
 		if err := v.walkExpr(item0); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkOdkuOverlayCtx(p *OdkuOverlayCtx) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkTableDef(p.BaseTableDef); err != nil {
+		return err
+	}
+	if err := v.walkType(&p.BasePhysicalPkType); err != nil {
+		return err
+	}
+	if err := v.walkExpr(p.InputPkIdentityExpr); err != nil {
+		return err
+	}
+	if err := v.walkExpr(p.BasePkIdentityExpr); err != nil {
+		return err
+	}
+	for _, item0 := range p.UpdateColExprList {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.UpdateRowChecks {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.UniqueIndexes {
+		if err := v.walkOdkuOverlayUniqueIndex(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.BasePkDiagnosticExprs {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.BasePkKeyTypes {
+		if err := v.walkType(&item0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkOdkuOverlayUniqueIndex(p *OdkuOverlayUniqueIndex) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkTableDef(p.TableDef); err != nil {
+		return err
+	}
+	if err := v.walkExpr(p.InputKeyExpr); err != nil {
+		return err
+	}
+	if err := v.walkExpr(p.CurrentKeyExpr); err != nil {
+		return err
+	}
+	for _, item0 := range p.DiagnosticExprs {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.KeyTypes {
+		if err := v.walkType(&item0); err != nil {
+			return err
+		}
+	}
+	if err := v.walkType(&p.PhysicalPkType); err != nil {
+		return err
 	}
 	return nil
 }

@@ -631,6 +631,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	if op.OpType() == vm.MembershipCollect {
 		return -1, nil, moerr.NewNotSupportedNoCtx("membership collectors run with their local hash build")
 	}
+	if op.OpType() == vm.OdkuOverlay {
+		return -1, nil, moerr.NewNotSupportedNoCtx("odku overlay requires the coordinator execution owner")
+	}
 	opBase := op.GetOperatorBase()
 	in := &pipeline.Instruction{
 		Op:      int32(op.OpType()),

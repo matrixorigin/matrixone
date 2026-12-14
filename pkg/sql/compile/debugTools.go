@@ -57,6 +57,7 @@ var debugInstructionNames = map[vm.OpType]string{
 	vm.Insert:                  "insert",
 	vm.PreInsert:               "pre insert",
 	vm.PreInsertUnique:         "pre insert uk",
+	vm.OdkuOverlay:             "odku overlay",
 	vm.PreInsertSecondaryIndex: "pre insert 2nd",
 	vm.External:                "external",
 	vm.MongoScan:               "mongodb scan",
