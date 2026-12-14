@@ -201,6 +201,32 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 		return p.GetDdl().GetCreateTable().GetTableDef(), nil
 	}
 
+	t.Run("serialized compression checks use cross-branch ordinals", func(t *testing.T) {
+		def, err := build("create table t(a varchar(30), check (uncompressed_length(compress(a)) >= 0), check (uncompress(compress(a)) is not null))", false)
+		require.NoError(t, err)
+		data, err := def.Marshal()
+		require.NoError(t, err)
+		var restored plan.TableDef
+		require.NoError(t, restored.Unmarshal(data))
+		require.Len(t, restored.Checks, 2)
+		// Pin the persisted IDs independently of the local registry. All
+		// three argument types here occupy slot 0 on both branches.
+		seen := make(map[string]int64)
+		for _, check := range restored.Checks {
+			require.NoError(t, visitPlanExprTree(check.Check, func(expr *plan.Expr) error {
+				fn := expr.GetF().GetFunc()
+				switch fn.GetObjName() {
+				case "compress", "uncompress", "uncompressed_length":
+					seen[fn.ObjName] = fn.Obj
+				}
+				return nil
+			}))
+		}
+		require.Equal(t, map[string]int64{
+			"compress": 387 << 32, "uncompress": 388 << 32, "uncompressed_length": 389 << 32,
+		}, seen)
+	})
+
 	t.Run("table check binds after all columns", func(t *testing.T) {
 		tableDef, err := build("create table t(a int, check (b > a), b int)", false)
 		require.NoError(t, err)
