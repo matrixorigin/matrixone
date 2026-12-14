@@ -512,17 +512,14 @@ func BuildDdlMysqlResultSet(mrs *MysqlResultSet) {
 // FillDdlMysqlResultSet fills the MySQL result set from the DDL batch
 func FillDdlMysqlResultSet(resultBatch *batch.Batch, mrs *MysqlResultSet) {
 	if resultBatch != nil && resultBatch.RowCount() > 0 {
+		// The handler cleans the batch before the protocol sends these rows.
 		for i := 0; i < resultBatch.RowCount(); i++ {
-			row := make([]interface{}, 4)
-			// dbname
-			row[0] = resultBatch.Vecs[0].GetBytesAt(i)
-			// tablename
-			row[1] = resultBatch.Vecs[1].GetBytesAt(i)
-			// tableid
-			row[2] = vector.GetFixedAtNoTypeCheck[int64](resultBatch.Vecs[2], i)
-			// tablesql
-			row[3] = resultBatch.Vecs[3].GetBytesAt(i)
-			mrs.AddRow(row)
+			mrs.AddRow([]any{
+				resultBatch.Vecs[0].CloneBytesAt(i),
+				resultBatch.Vecs[1].CloneBytesAt(i),
+				vector.GetFixedAtNoTypeCheck[int64](resultBatch.Vecs[2], i),
+				resultBatch.Vecs[3].CloneBytesAt(i),
+			})
 		}
 	}
 }

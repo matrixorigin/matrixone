@@ -431,16 +431,22 @@ func Test_FillDdlMysqlResultSet_GoodPath(t *testing.T) {
 		defer bat.Clean(mp)
 
 		// Add test data to batch
-		_ = vector.AppendBytes(bat.Vecs[0], []byte("test_db"), false, mp)
-		_ = vector.AppendBytes(bat.Vecs[1], []byte("test_table"), false, mp)
-		_ = vector.AppendFixed[int64](bat.Vecs[2], int64(123), false, mp)
-		_ = vector.AppendBytes(bat.Vecs[3], []byte("CREATE TABLE test_table (id INT)"), false, mp)
+		convey.So(vector.AppendBytes(bat.Vecs[0], []byte("test_db"), false, mp), convey.ShouldBeNil)
+		convey.So(vector.AppendBytes(bat.Vecs[1], []byte("test_table"), false, mp), convey.ShouldBeNil)
+		convey.So(vector.AppendFixed[int64](bat.Vecs[2], int64(123), false, mp), convey.ShouldBeNil)
+		convey.So(vector.AppendBytes(bat.Vecs[3], []byte("CREATE TABLE test_table (id INT)"), false, mp), convey.ShouldBeNil)
 		bat.SetRowCount(1)
 
 		// Create MysqlResultSet and fill it
 		mrs := &MysqlResultSet{}
 		BuildDdlMysqlResultSet(mrs)
 		FillDdlMysqlResultSet(bat, mrs)
+
+		// Simulate reuse of both inline names and out-of-line DDL before
+		// the protocol writes the result. Never touch a freed vector.
+		for _, i := range []int{0, 1, 3} {
+			clear(bat.Vecs[i].GetBytesAt(0))
+		}
 
 		// Verify row count
 		convey.So(mrs.GetRowCount(), convey.ShouldEqual, uint64(1))
