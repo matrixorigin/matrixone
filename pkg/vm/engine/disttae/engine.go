@@ -587,6 +587,22 @@ func (e *Engine) loadDatabaseFromStorage(
 	return ret, nil
 }
 
+type creatingAccountKey uint32
+
+// WithAccountCreation scopes an empty committed catalog to the transaction
+// that just allocated this account. Its own DDL is still visible via the workspace.
+func WithAccountCreation(ctx context.Context, id uint32, txnID []byte) context.Context {
+	return context.WithValue(ctx, creatingAccountKey(id), string(txnID))
+}
+
+func creatingAccount(ctx context.Context, id uint32, op client.TxnOperator) bool {
+	if id == 0 {
+		return false
+	}
+	owner, _ := ctx.Value(creatingAccountKey(id)).(string)
+	return owner != "" && owner == string(op.Txn().ID)
+}
+
 func (e *Engine) Database(
 	ctx context.Context,
 	name string,
@@ -635,6 +651,12 @@ func (e *Engine) Database(
 	if found, visible := catalog.LookupDatabase(item); !found {
 		if !visible || !catalog.CanServe(types.TimestampToTS(op.SnapshotTS())) ||
 			!e.pClient.CanServeAccount(accountId, op.SnapshotTS()) {
+			if creatingAccount(ctx, accountId, op) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, moerr.GetOkExpectedEOB()
+			}
 			logutil.Info(
 				"engine.database.load.from.storage",
 				zap.String("name", name),

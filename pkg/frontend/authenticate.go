@@ -11612,6 +11612,9 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 			if rtnErr != nil {
 				return rtnErr
 			}
+			if op := backgroundExecTxnOperator(bh); op != nil {
+				newTenantCtx = disttae.WithAccountCreation(newTenantCtx, newTenant.GetTenantID(), op.Txn().ID)
+			}
 		}
 
 		v2.Step1DurationHistogram.Observe(time.Since(start1).Seconds())

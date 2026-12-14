@@ -68,6 +68,47 @@ func TestIncompleteCatalogDefinitionFallsBackToStorage(t *testing.T) {
 	require.Equal(t, 1, calls)
 }
 
+func TestAccountCreationCatalogMiss(t *testing.T) {
+	lookupErr := errors.New("catalog storage read")
+	calls := 0
+	exec := executor.NewMemExecutor(func(string) (executor.Result, error) {
+		calls++
+		return executor.Result{}, lookupErr
+	})
+	eng, _, txn, ctx := newResultOwnershipFixture(t, exec, false)
+	eng.catalog.Store(cache.NewCatalog())
+	eng.GetLatestCatalogCache().UpdateDuration(types.BuildTS(200, 0), types.MaxTs())
+	txn.op.(*mock_frontend.MockTxnOperator).EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 100}).AnyTimes()
+	creating := WithAccountCreation(ctx, 1, txn.op.Txn().ID)
+	db, err := eng.Database(creating, catalog.MO_CATALOG, txn.op)
+	require.NoError(t, err)
+	_, err = eng.Database(creating, "mysql", txn.op)
+	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), err)
+	found, err := db.RelationExists(creating, "mo_user", nil)
+	require.NoError(t, err)
+	require.False(t, found)
+	canceled, cancel := context.WithCancel(creating)
+	cancel()
+	_, err = db.RelationExists(canceled, "mo_user", nil)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = eng.Database(canceled, "mysql", txn.op)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, calls)
+
+	for _, other := range []context.Context{
+		ctx,
+		defines.AttachAccountId(creating, 2),
+		WithAccountCreation(ctx, 1, []byte("another transaction")),
+		WithAccountCreation(defines.AttachAccountId(ctx, 0), 0, txn.op.Txn().ID),
+	} {
+		_, err = eng.Database(other, "mysql", txn.op)
+		require.ErrorIs(t, err, lookupErr)
+		_, err = db.RelationExists(other, "mo_user", nil)
+		require.ErrorIs(t, err, lookupErr)
+	}
+	require.Equal(t, 8, calls)
+}
+
 func TestTransactionCreatedDatabaseRelationLookup(t *testing.T) {
 	for _, name := range []string{"new database", "existing database", "other account", "other database identity", "rolled back creation", "removed workspace", "canceled lookup"} {
 		t.Run(name, func(t *testing.T) {

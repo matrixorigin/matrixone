@@ -199,6 +199,9 @@ reader 沿用订阅、pending logtail 和 snapshot coverage 检查；历史 snap
 的 Relation，保留事务内删除及 RC schema/database 身份失效检查，避免 Commit 关闭 SQL 入口后再回读元数据。
 事务新建数据库中的表由 workspace tableOps/cache 管理；账户、库名及数据库 ID 精确匹配时，
 缺表直接返回不存在，不因账户尚未 ready 而重复回源。创建回滚后仍走普通目录查询，不增加持久化负缓存。
+`CREATE ACCOUNT` 初始化时，`mo_catalog` 本身是共享库，不能依赖新建库判断。仅当新分配的非 sys
+账户 ID 和创建事务 ID 都匹配时，库表查找在检查 workspace 和缓存后可直接判缺，不回源、不激活。
+该信息只随初始化上下文传递，不标记账户 ready，也不影响其他事务、共享系统表或历史快照。
 
 ---
 

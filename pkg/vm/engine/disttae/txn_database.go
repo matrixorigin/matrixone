@@ -768,6 +768,11 @@ func (db *txnDatabase) getTableItem(
 	if found || !visible ||
 		!c.CanServe(types.TimestampToTS(db.op.SnapshotTS())) ||
 		!engine.pClient.CanServeAccount(accountID, db.op.SnapshotTS()) {
+		// mo_catalog itself is shared, so the transaction-created database
+		// check in relation cannot rule out these tenant-local misses.
+		if !found && creatingAccount(ctx, accountID, db.op) {
+			return nil, ctx.Err()
+		}
 		logutil.Info("catalog-load loadTableFromStorage", zap.String("table", name), zap.Uint32("accountID", accountID), zap.String("txn", db.op.Txn().DebugString()), zap.String("cacheTS", c.GetStartTS().ToString()))
 		if tableitem, err = db.loadTableFromStorage(ctx, accountID, name); err != nil {
 			return nil, err
