@@ -1288,9 +1288,7 @@ reloadLoop:
 		hashBytesBefore := ctr.hr.Hash.Size()
 		hashKeyVecs := ctr.hashKeyVectors(gbBatch.Vecs)
 		var preview groupInsertPreview
-		err := ctr.hr.TxnItr.PreviewInsert(
-			0, rowCount, hashKeyVecs,
-			ctr.hr.Hash.GroupCount(), &ctr.hr.insertPlan)
+		err := ctr.previewGroups(0, rowCount, hashKeyVecs, nil)
 		if err == nil {
 			preview.values = ctr.hr.insertPlan.Values()
 			preview.inserted = ctr.hr.insertPlan.Inserted()

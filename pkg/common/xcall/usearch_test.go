@@ -23,10 +23,10 @@ import (
 // UsearchSearch must match XCUsearchSearch (cgo/xcall/xcall_usearch.h).
 func TestUsearchSearchLayout(t *testing.T) {
 	size, offsets := UsearchLayout()
-	require.Equal(t, uintptr(64), size)
+	require.Equal(t, uintptr(72), size)
 	require.Equal(t, map[string]uintptr{
 		"index": 0, "filter": 8, "query_kind": 16, "filter_kind": 24,
-		"exact": 32, "count": 40, "found": 48, "error": 56,
+		"exact": 32, "metric_kind": 40, "count": 48, "found": 56, "error": 64,
 	}, offsets)
 }
 

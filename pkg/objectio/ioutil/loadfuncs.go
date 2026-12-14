@@ -192,11 +192,27 @@ func LoadColumnsDataInto(
 		rows, visibilityTS, m, policy, false, nil, nil)
 }
 
+type dictOutputKey struct{}
+
+// WithDictOutput marks the whole-block reads made under ctx to keep
+// dictionary-coded columns coded: LoadColumnsDataIntoReadonly copies a DICT
+// cache entry as an owned DICT vector instead of expanding its rows. Only
+// readers whose consumers take DICT vectors natively set it.
+func WithDictOutput(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dictOutputKey{}, true)
+}
+
+func dictOutput(ctx context.Context) bool {
+	keep, _ := ctx.Value(dictOutputKey{}).(bool)
+	return keep
+}
+
 // LoadColumnsDataIntoReadonly materializes complete, non-appendable columns
 // into empty destinations. Varlen payloads get a fresh, exactly-sized owned
 // area (stale scratch capacity is retired first) so one block's leftover
 // capacity does not count against the next block's budget. Selected rows and
-// appendable visibility keep LoadColumnsDataInto's owned path.
+// appendable visibility keep LoadColumnsDataInto's owned path. Under
+// WithDictOutput, a DICT column stays coded.
 func LoadColumnsDataIntoReadonly(
 	ctx context.Context,
 	columns []uint16,
@@ -281,6 +297,7 @@ func loadColumnsDataInto(
 		err = moerr.NewInvalidInputNoCtx("nil mpool for object column materialization")
 		return
 	}
+	keepDict := readonlyArea && dictOutput(ctx)
 	if visibilityTS != nil && rows != nil {
 		err = moerr.NewInvalidInputNoCtx("selected-row materialization cannot return a block-coordinate visibility mask")
 		return
@@ -373,6 +390,12 @@ func loadColumnsDataInto(
 				continue
 			}
 			err = objectio.CopyCachedVectorAll(destinations[i], ioVectors.Entries[i].CachedData, destinationMP(destinations[i], dm))
+		} else if readonlyArea && keepDict {
+			err = objectio.CopyCachedVectorAllReadonlyDict(
+				destinations[i],
+				ioVectors.Entries[i].CachedData,
+				dm,
+			)
 		} else if readonlyArea {
 			err = objectio.CopyCachedVectorAllReadonly(
 				destinations[i],

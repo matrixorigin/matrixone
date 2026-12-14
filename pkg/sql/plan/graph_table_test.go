@@ -167,6 +167,38 @@ func TestGraphDeclarationBinding(t *testing.T) {
 	}
 }
 
+func TestGraphTableCatalogDependencies(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	names := []string{"ownership", "pgq_person", "pgq_company", "pgq_owns", "pgq_holds"}
+	for i, name := range names {
+		def := compiler.tables[name]
+		def.DbId, def.TblId, def.Version = 7, uint64(i+10), uint32(i)
+	}
+	// Only people match this label. The whole declaration must still bind,
+	// including unused vertices and edges, even if no scan survives.
+	p, err := buildGraphPlan(t, compiler,
+		"select * from graph_table(ownership match (p is human) columns (p.name)) where false")
+	require.NoError(t, err)
+	q := DeepCopyQuery(p.GetQuery())
+	got := make([]string, 0, len(q.CatalogDependencies))
+	for _, ref := range q.CatalogDependencies {
+		got = append(got, ref.ObjName)
+		def := compiler.tables[ref.ObjName]
+		require.NotNil(t, def)
+		require.Equal(t, "tpch", ref.SchemaName)
+		require.EqualValues(t, def.DbId, ref.Db)
+		require.EqualValues(t, def.TblId, ref.Obj)
+		require.EqualValues(t, def.Version, ref.Server)
+	}
+	require.ElementsMatch(t, names, got)
+	accesses := make([]string, 0, len(q.GraphAccesses))
+	for _, access := range q.GraphAccesses {
+		accesses = append(accesses, access.RelationName)
+	}
+	require.ElementsMatch(t, []string{"ownership", "pgq_person"}, accesses)
+}
+
 func TestGraphTableOneHopPlan(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(t, compiler, graphOrgDecl)

@@ -1,4 +1,7 @@
 SET experimental_ivfpq_index = 1;
+select mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '1s') not like '%failed=[%' as all_cn_updated;
+➤ all_cn_updated[-6,8,0]  𝄀
+1
 drop database if exists ivfpq_async_rename;
 create database ivfpq_async_rename;
 use ivfpq_async_rename;
@@ -245,4 +248,5 @@ select pk2 % 2 = 0 and abs(pk2 - 76) <= 6 as near from t4_new where c2 = 0 order
 select pk2 % 2 = 1 and abs(pk2 - 76) <= 6 as near from t4_new where c2 = 1 order by l2_distance(v2, '[76.4,76.4,76.4,76.4,76.4,76.4,76.4,76.4]') limit 1;
 ➤ near[-6,8,0]  𝄀
 1
+set @freshness_restore = mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '0');
 drop database ivfpq_async_rename;

@@ -97,6 +97,19 @@ func TestProjection(t *testing.T) {
 	}
 }
 
+type yieldingGroupingSetInput struct {
+	*colexec.MockOperator
+	yielded bool
+}
+
+func (child *yieldingGroupingSetInput) Call(proc *process.Process) (vm.CallResult, error) {
+	if !child.yielded {
+		child.yielded = true
+		return vm.CallResult{Status: vm.ExecYield}, nil
+	}
+	return child.MockOperator.Call(proc)
+}
+
 func TestGroupingSetProjectionExpandsOneInputBatch(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	input := batch.NewWithSize(3)
@@ -106,9 +119,10 @@ func TestGroupingSetProjectionExpandsOneInputBatch(t *testing.T) {
 	input.SetRowCount(2)
 
 	childCalls := 0
-	child := colexec.NewMockOperator().
+	mock := colexec.NewMockOperator().
 		WithBatchs([]*batch.Batch{input}).
 		WithBatchCallback(func(int) { childCalls++ })
+	child := &yieldingGroupingSetInput{MockOperator: mock}
 	arg := NewArgument()
 	arg.ProjectList = []*plan.Expr{
 		makeProjectionCol(0, types.T_int32),
@@ -130,7 +144,19 @@ func TestGroupingSetProjectionExpandsOneInputBatch(t *testing.T) {
 		false, false,
 	}
 	arg.AppendChild(child)
+	t.Cleanup(func() {
+		arg.Free(proc, false, nil)
+		child.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
 	require.NoError(t, arg.Prepare(proc))
+
+	result, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, vm.ExecYield, result.Status)
+	require.Nil(t, result.Batch)
+	require.Zero(t, childCalls)
 
 	for set := 0; set < 3; set++ {
 		result, err := arg.Call(proc)
@@ -156,15 +182,10 @@ func TestGroupingSetProjectionExpandsOneInputBatch(t *testing.T) {
 		require.Equal(t, int64(set), vector.GetFixedAtNoTypeCheck[int64](result.Batch.Vecs[4], 0))
 	}
 
-	result, err := arg.Call(proc)
+	result, err = arg.Call(proc)
 	require.NoError(t, err)
 	require.Equal(t, vm.ExecStop, result.Status)
 	require.Equal(t, 1, childCalls)
-
-	arg.Free(proc, false, nil)
-	child.Free(proc, false, nil)
-	proc.Free()
-	require.Zero(t, proc.Mp().CurrNB())
 }
 
 func TestGroupingSetProjectionEmitsEmptySetOnRuntimeEmptyInput(t *testing.T) {
