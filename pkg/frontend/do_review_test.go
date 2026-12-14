@@ -140,6 +140,52 @@ func requireScalarText(t *testing.T, packets [][]byte, want string) {
 	require.Equal(t, append([]byte{byte(len(want))}, want...), packets[3])
 }
 
+func TestMultiAssignmentSetUsesPreviousValues(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 40)
+	set := func(sql string) { scalarSQL(t, ses, wire, sql) }
+	check := func(sql string) { requireScalarText(t, scalarSQL(t, ses, wire, "select "+sql), "1") }
+
+	set("set @a = 1, @b = @a + 1")
+	check("@a = 1 and @b is null")
+	set("set @a = 3, @b = @a + 1, @c = @b + 1")
+	check("@a = 3 and @b = 2 and @c is null")
+	set("set @a = @b, @b = @a, @c = @a + @b")
+	check("@a = 2 and @b = 3 and @c = 5")
+
+	set("set session lock_wait_timeout = 17")
+	set("set @a = 6, session lock_wait_timeout = 20, @b = @@lock_wait_timeout, @c = @a")
+	check("@a = 6 and @b = 17 and @c = 2 and @@lock_wait_timeout = 20")
+	set("set session lock_wait_timeout = 40, session lock_wait_timeout = @@lock_wait_timeout + 1")
+	check("@@lock_wait_timeout = 21")
+
+	for _, sql := range []string{
+		"set @a = 99, session lock_wait_timeout = null",
+		"set @a = 99, session lock_wait_timeout = 24, session time_zone = '+9999:00'",
+		"set session lock_wait_timeout = 24, @a = 99, @b = cast('invalid_json' as json)",
+	} {
+		_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+		require.Error(t, err, sql)
+		check("@a = 6 and @b = 17 and @@lock_wait_timeout = 21")
+	}
+
+	set("prepare s from 'set @a = ?, @b = @a + 1'")
+	set("set @input = 19")
+	set("execute s using @input")
+	check("@a = 19 and @b = 7")
+
+	prepare, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte("set @a = ?, @b = @a + 1"))
+	require.NoError(t, err)
+	require.NotEmpty(t, prepare)
+	require.GreaterOrEqual(t, len(prepare[0]), 5)
+	id := binary.LittleEndian.Uint32(prepare[0][1:])
+	payload := binary.LittleEndian.AppendUint32(nil, id)
+	payload = append(payload, 0, 1, 0, 0, 0, 0, 1, byte(defines.MYSQL_TYPE_LONG), 0)
+	payload = binary.LittleEndian.AppendUint32(payload, 25)
+	_, err = scalarSQLRequest(t, ses, wire, COM_STMT_EXECUTE, payload)
+	require.NoError(t, err)
+	check("@a = 25 and @b = 20")
+}
+
 func TestPreparedDoKeepsBothProtocolBindings(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 41)
 	const sql = "do @a := ?, @b := ?"
@@ -349,7 +395,7 @@ func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
 	source.proc.Base.LockService = locks
 	t.Cleanup(func() { function.DiscardMigratedUserLevelLocks(source.proc) })
 
-	const journal = "set @x = get_lock('migration-set-test', 0), session block_encryption_mode = cast('aes-128-cbc' as char)"
+	const journal = "set @x = get_lock('migration-set-test', 0), @prior = @x, session block_encryption_mode = cast('aes-128-cbc' as char)"
 	const computed = "SET SESSION time_zone = CONCAT('+00', ':00')"
 	scalarSQL(t, source, wire, journal)
 	scalarSQL(t, source, wire, computed)
@@ -375,6 +421,9 @@ func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
 	got, err := dst.GetUserDefinedVar("x")
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+	prior, err := dst.GetUserDefinedVar("prior")
+	require.NoError(t, err)
+	require.Nil(t, prior.Value)
 	require.Empty(t, function.UserLevelLocksForMigration(dst.proc))
 	zone, err := dst.GetSessionSysVar("time_zone")
 	require.NoError(t, err)

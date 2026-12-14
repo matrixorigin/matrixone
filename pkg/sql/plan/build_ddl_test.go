@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -1991,6 +1992,58 @@ func TestBuildCreatePitr(t *testing.T) {
 		assert.Error(t, err)
 		assert.Nil(t, plan)
 	})
+}
+
+func TestBuildPartitionGrowthSQL(t *testing.T) {
+	ctx := NewEmptyCompilerContext()
+	ctx.SetContext(context.Background())
+	for _, tc := range []struct {
+		name, method string
+		add, count   uint64
+		errno        uint16
+	}{
+		{"hash", "hash (a) partitions 4", 2, 6, 0},
+		{"implicit default", "hash (a)", 2, 3, 0},
+		{"explicit hash list", "hash (a) (partition custom, partition p0)", 2, 4, 0},
+		{"explicit key list", "key (a) (partition alpha, partition beta)", 2, 4, 0},
+		{"explicit hash list collision", "hash (a) (partition custom, partition p2)", 2, 0, moerr.ER_SAME_NAME_PARTITION},
+		{"explicit key list case-insensitive collision", "key (a) (partition custom, partition P3)", 2, 0, moerr.ER_SAME_NAME_PARTITION},
+		{"key", "key (a) partitions 2", 1, 3, 0},
+		{"linear hash", "linear hash (a) partitions 3", 2, 5, 0},
+		{"linear key", "linear key (a) partitions 3", 2, 5, 0},
+		{"zero", "hash (a) partitions 4", 0, 0, moerr.ER_ADD_PARTITION_NO_NEW_PARTITION},
+		{"overflow", "hash (a) partitions 4", ^uint64(0), 0, moerr.ER_TOO_MANY_PARTITIONS_ERROR},
+		{"limit", "hash (a) partitions 4", 8189, 0, moerr.ER_TOO_MANY_PARTITIONS_ERROR},
+		{"range", "range (a) (partition p0 values less than (10))", 2, 0, moerr.ER_PARTITIONS_MUST_BE_DEFINED_ERROR},
+		{"list", "list (a) (partition p0 values in (1))", 2, 0, moerr.ER_PARTITIONS_MUST_BE_DEFINED_ERROR},
+		{"unpartitioned", "", 2, 0, moerr.ER_PARTITION_MGMT_ON_NONPARTITIONED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			create := "create table t1 (a int)"
+			if tc.method != "" {
+				create += " partition by " + tc.method
+			}
+			alter, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, "alter table t1 add partition partitions 2", 1)
+			require.NoError(t, err)
+			defer alter.Free()
+			table := alter.(*tree.AlterTable).Table
+			sql, err := buildPartitionGrowthSQL(ctx, &plan.TableDef{Createsql: create}, table, tc.add)
+			if tc.errno != 0 {
+				var sqlErr *moerr.Error
+				require.ErrorAs(t, err, &sqlErr)
+				require.Equal(t, tc.errno, sqlErr.MySQLCode())
+				return
+			}
+			require.NoError(t, err)
+			repartition, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer repartition.Free()
+			opt := repartition.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause)
+			require.Equal(t, tc.count, opt.PartitionOption.PartBy.Num)
+			text := tree.String(opt, dialect.MYSQL)
+			require.Contains(t, text, strings.Split(tc.method, " (")[0])
+		})
+	}
 }
 
 func TestConstructAddedPartitionDefsErrors(t *testing.T) {

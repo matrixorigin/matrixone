@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -947,73 +948,118 @@ func doSetVar(
 			return err
 		}
 	}
-	for _, assign := range assignments {
+	type setValue struct {
+		value              any
+		userType           types.Type
+		charset, collation string
+		useDefault         bool
+	}
+	values := make([]setValue, len(assignments))
+	// Evaluate and validate all RHS expressions before applying any assignment.
+	// A user or system variable reference therefore sees the pre-SET value.
+	for i, assign := range assignments {
+		pending := &values[i]
 		_, useDefault := assign.Value.(*tree.DefaultVal)
+		pending.useDefault = useDefault
 		if assign.SetNames {
-			var charset string
-			if useDefault {
-				value, err := ses.sessionSysVarDefault(execCtx.reqCtx, "character_set_client")
-				if err != nil {
-					return err
-				}
-				charset, _ = value.(string)
-			} else {
-				charset = assign.Value.String()
-			}
-			var collation string
-			_, defaultCollation := assign.Reserved.(*tree.DefaultVal)
-			explicitCollation := assign.Reserved != nil && !defaultCollation
-			if explicitCollation {
-				collation = assign.Reserved.String()
-			}
-			if err := ses.setNames(execCtx.reqCtx, charset, collation, explicitCollation); err != nil {
+			charset, collation, useDefault, err := resolveSetNamesAssignment(ses, execCtx.reqCtx, assign, useDefault)
+			if err != nil {
 				return err
 			}
-			if useDefault || defaultCollation {
-				ses.hasSessionDefault.Store(true)
-			}
+			pending.charset, pending.collation, pending.useDefault = charset, collation, useDefault
 			continue
 		}
-		name := assign.Name
-		var value interface{}
-		var userVarValueType types.Type
-		var err error
 
+		var err error
 		if assign.System && useDefault {
-			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
+			def, exists := gSysVarsDefs[canonicalSystemVariableName(assign.Name)]
 			if !exists {
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 			}
-			value = def.Default
+			pending.value = def.Default
 			if !assign.Global && def.Scope == ScopeBoth {
-				value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
-				if err != nil {
-					return err
-				}
+				pending.value, err = ses.sessionSysVarDefault(execCtx.reqCtx, assign.Name)
 			}
 		} else {
-			value, err = getExprValueWithPrepareMeta(
-				assign.Value, ses, execCtx, preparedExpression,
-				&userVarValueType)
+			pending.value, err = getExprValueWithPrepareMeta(assign.Value, ses, execCtx, preparedExpression, &pending.userType)
+		}
+		if err != nil {
+			return err
+		}
+		if assign.System {
+			pending.value, err = prepareSetSystemVariable(ses, execCtx.reqCtx, assign.Name, pending.value, assign.Global)
 			if err != nil {
 				return err
 			}
 		}
+	}
 
-		if !assign.System {
-			if err := ses.setUserDefinedVarWithType(name, value, sql, userVarValueType); err != nil {
+	// System setters can still fail during an implicit commit or persistence.
+	// Publish user variables only after those operations succeed.
+	for i, assign := range assignments {
+		pending := values[i]
+		if assign.SetNames {
+			ses.applySetNames(pending.charset, pending.collation)
+		} else if assign.System {
+			if err := setSystemVariable(ses, execCtx, assign.Name, pending.value, assign.Global); err != nil {
 				return err
 			}
+		} else {
 			continue
 		}
-		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
-			return err
-		}
-		if useDefault && !assign.Global {
+		if pending.useDefault && !assign.Global {
 			ses.hasSessionDefault.Store(true)
 		}
 	}
+
+	for i, assign := range assignments {
+		if !assign.SetNames && !assign.System {
+			pending := values[i]
+			if err := ses.setUserDefinedVarWithType(assign.Name, pending.value, sql, pending.userType); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func resolveSetNamesAssignment(ses *Session, ctx context.Context, assign *tree.VarAssignmentExpr, useDefault bool) (string, string, bool, error) {
+	var charset string
+	if useDefault {
+		value, err := ses.sessionSysVarDefault(ctx, "character_set_client")
+		if err != nil {
+			return "", "", false, err
+		}
+		charset, _ = value.(string)
+	} else {
+		charset = assign.Value.String()
+	}
+	var collation string
+	_, defaultCollation := assign.Reserved.(*tree.DefaultVal)
+	explicitCollation := assign.Reserved != nil && !defaultCollation
+	if explicitCollation {
+		collation = assign.Reserved.String()
+	}
+	charset, collation, err := ses.resolveSetNames(ctx, charset, collation, explicitCollation)
+	return charset, collation, useDefault || defaultCollation, err
+}
+
+func prepareSetSystemVariable(ses *Session, ctx context.Context, name string, value any, global bool) (any, error) {
+	name = canonicalSystemVariableName(name)
+	if global {
+		if name == "clear_privilege_cache" {
+			return nil, nil
+		}
+		if err := doCheckRole(ctx, ses); err != nil {
+			return nil, err
+		}
+		return ses.prepareGlobalSysVar(ctx, name, value)
+	}
+	value, err := ses.prepareSessionSysVar(ctx, name, value)
+	if err == nil && name == "time_zone" {
+		_, _, err = resolveTimeZone(ctx, value)
+	}
+	return value, err
 }
 
 func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
@@ -1023,15 +1069,12 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 		if name == "clear_privilege_cache" {
 			return nil
 		}
-		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
-			return err
-		}
-		if err := ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
+		if err := ses.applyGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
 			return err
 		}
 		vars = ses.GetGlobalSysVars()
 	} else {
-		if err := ses.setSessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
+		if err := ses.applySessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
 			return err
 		}
 		vars = ses.GetSessionSysVars()
@@ -5560,9 +5603,17 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 		ses.addSqlCount(1)
 
-		// rewrite to "Prepare stmt_name from 'xxx'"
 		newLastStmtID := ses.GenNewStmtId()
 		newStmtName := getPrepareStmtName(newLastStmtID)
+		mode := mysql.ParseSQLModeFlags(sessionSQLModeForParser(ses))
+		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mode)
+		token, _ := scanner.Scan()
+		mysql.PutScanner(scanner)
+		if token == mysql.SET {
+			// SET already supports SQL PREPARE from a string. Use that path
+			// for COM_STMT_PREPARE so it has the same binding and execution.
+			sql = sqlquote.StringWithMode(sql, mode.Has(mysql.SQLModeNoBackslashEscapes))
+		}
 		sql = fmt.Sprintf("prepare %s from %s", newStmtName, sql)
 		ses.Debug(execCtx.reqCtx, "query trace", logutil.QueryField(sql))
 

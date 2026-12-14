@@ -4860,6 +4860,16 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 
 		switch p := stmt.PartitionOption.(type) {
 		case *tree.AlterPartitionAddPartitionClause:
+			if p.PartitionCount != nil {
+				sql, err := buildPartitionGrowthSQL(ctx, tableDef, stmt.Table, *p.PartitionCount)
+				if err != nil {
+					return nil, err
+				}
+				// Repartition existing rows because the new count changes routing.
+				alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
+				alterTable.RawSQL = sql
+				break
+			}
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
 			defs, err := constructAddedPartitionDefs(ctx, tableDef, p)
 			if err != nil {
@@ -5511,6 +5521,63 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 			},
 		},
 	}, nil
+}
+
+func buildPartitionGrowthSQL(
+	ctx CompilerContext, tableDef *plan.TableDef, table *tree.TableName, additional uint64,
+) (string, error) {
+	reqCtx := ctx.GetContext()
+	original, err := parsers.ParseOneWithSQLMode(
+		reqCtx, dialect.MYSQL, tableDef.Createsql, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT",
+	)
+	if err != nil {
+		return "", err
+	}
+	defer original.Free()
+	create, ok := original.(*tree.CreateTable)
+	if !ok || create.PartitionOption == nil || create.PartitionOption.PartBy == nil {
+		return "", moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
+	}
+
+	option := create.PartitionOption
+	switch option.PartBy.PType.(type) {
+	case *tree.RangeType:
+		return "", moerr.NewPartitionsMustBeDefined(reqCtx, "RANGE")
+	case *tree.ListType:
+		return "", moerr.NewPartitionsMustBeDefined(reqCtx, "LIST")
+	case *tree.HashType, *tree.KeyType:
+		// These partition methods support a count without definitions.
+	default:
+		return "", moerr.NewNotSupported(reqCtx, "partition method in ADD PARTITION")
+	}
+
+	if additional == 0 {
+		return "", moerr.NewErrAddPartitionNoNewPartition(reqCtx)
+	}
+	const maxPartitions = 8192 // MySQL's total partition limit.
+	current := max(option.PartBy.Num, uint64(len(option.Partitions)), 1)
+	if current > maxPartitions || additional > maxPartitions-current {
+		return "", moerr.NewErrTooManyPartitions(reqCtx)
+	}
+	if len(option.Partitions) > 0 {
+		names := make(map[string]struct{}, len(option.Partitions))
+		for _, partition := range option.Partitions {
+			names[sqlcompat.ToLower(string(partition.Name))] = struct{}{}
+		}
+		for i := current; i < current+additional; i++ {
+			name := fmt.Sprintf("p%d", i)
+			if _, exists := names[name]; exists {
+				return "", moerr.NewSameNamePartition(reqCtx, name)
+			}
+		}
+	}
+	option.PartBy.Num = current + additional
+	f := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+	f.WriteString("alter table ")
+	table.Format(f)
+	f.WriteByte(' ')
+	option.Format(f)
+	return f.String(), nil
 }
 
 func constructAddedPartitionDefs(
