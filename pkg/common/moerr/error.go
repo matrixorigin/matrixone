@@ -196,6 +196,8 @@ const (
 	ErrTableMustHaveAVisibleColumn              uint16 = 20474
 	ErrKeyDoesNotExist                          uint16 = 20475
 	ErrMaxPreparedStmtCountReached              uint16 = 20476
+	// 20477 through 20487 are assigned on main.
+	ErrCheckConstraintNotFound uint16 = 20488
 
 	// Group 5: rpc errors
 	//
@@ -534,6 +536,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrBlobCantHaveDefault:                      {ER_BLOB_CANT_HAVE_DEFAULT, []string{"42000"}, "BLOB, TEXT, GEOMETRY or JSON column '%-.192s' can't have a default value"},
 	ErrTableMustHaveAVisibleColumn:              {ER_TABLE_MUST_HAVE_A_VISIBLE_COLUMN, []string{MySQLDefaultSqlState}, "A table must have at least one visible column."},
 	ErrMaxPreparedStmtCountReached:              {ER_MAX_PREPARED_STMT_COUNT_REACHED, []string{"42000"}, "Can't create more than max_prepared_stmt_count statements (current value: %d)"},
+	ErrCheckConstraintNotFound:                  {ER_CHECK_CONSTRAINT_NOT_FOUND, []string{MySQLDefaultSqlState}, "Check constraint '%-.192s' is not found in the table."},
 
 	// Group 5: rpc errors
 	ErrRPCTimeout:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "rpc timeout"},
@@ -1973,6 +1976,10 @@ func NewCantCompileForPrepare(ctx context.Context) *Error {
 
 func NewTableMustHaveVisibleColumn(ctx context.Context) *Error {
 	return newError(ctx, ErrTableMustHaveAVisibleColumn)
+}
+
+func NewCheckConstraintNotFound(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrCheckConstraintNotFound, name)
 }
 
 func NewMaxPreparedStmtCountReached(ctx context.Context, limit uint64) *Error {

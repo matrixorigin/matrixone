@@ -1,0 +1,59 @@
+drop database if exists alter_check_regression;
+create database alter_check_regression;
+use alter_check_regression;
+create table stock (id int primary key, qty int, cap int, constraint qty_ok check (qty >= 0), constraint cap_ok check (cap <= 10));
+insert into stock values (1, 4, 5), (2, null, null);
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    YES
+insert into stock values (3, -1, 5);
+constraint violation: Check constraint 'qty_ok' is violated
+alter table stock alter check QTY_OK not enforced;
+insert into stock values (3, -1, 5);
+update stock set qty = -2 where id = 1;
+insert into stock values (4, 1, 20);
+constraint violation: Check constraint 'cap_ok' is violated
+alter table stock alter check missing_check enforced;
+Check constraint 'missing_check' is not found in the table.
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    NO
+create table stock_copy like stock;
+insert into stock_copy values (1, -2, 4);
+select qty from stock_copy;
+qty
+-2
+alter table stock alter check qty_ok enforced;
+constraint violation: Check constraint 'qty_ok' is violated
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    NO
+select id, qty from stock order by id;
+id    qty
+1    -2
+2    null
+3    -1
+update stock set qty = abs(qty);
+alter table stock alter constraint qty_ok enforced;
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    YES
+update stock set qty = -1 where id = 1;
+constraint violation: Check constraint 'qty_ok' is violated
+insert into stock values (4, -1, 1);
+constraint violation: Check constraint 'qty_ok' is violated
+select id, qty from stock order by id;
+id    qty
+1    2
+2    null
+3    1
+create table inline_stock(id int primary key, qty int check(qty > 0) not enforced);
+insert into inline_stock values (1, -1);
+select qty from inline_stock;
+qty
+-1
+drop database alter_check_regression;

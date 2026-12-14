@@ -793,13 +793,18 @@ func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
 		}
 	}
 	ct.GetTableDef().Checks = dstChecks
+	for _, check := range dstChecks {
+		if check != nil {
+			ct.GetTableDef().SetCheckEnforced(check.Name, src.CheckEnforced(check.Name))
+		}
+	}
 }
 
 func bindLegacyChecksForCreateLike(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
 	sqlMode string,
-) ([]*plan.CheckDef, bool, error) {
+) (*plan.TableDef, bool, error) {
 	stmt, err := parsers.ParseOneWithSQLMode(
 		ctx.GetContext(),
 		dialect.MYSQL,
@@ -832,13 +837,7 @@ func bindLegacyChecksForCreateLike(
 	for _, def := range createStmt.Defs {
 		switch typedDef := def.(type) {
 		case *tree.CheckIndex:
-			if !typedDef.Enforced {
-				return nil, true, moerr.NewNotSupported(
-					ctx.GetContext(),
-					"NOT ENFORCED CHECK constraints",
-				)
-			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1); err != nil {
+			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, typedDef.Enforced); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -858,19 +857,13 @@ func bindLegacyChecksForCreateLike(
 				if !ok {
 					continue
 				}
-				if !check.Enforced {
-					return nil, true, moerr.NewNotSupported(
-						ctx.GetContext(),
-						"NOT ENFORCED CHECK constraints",
-					)
-				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos); err != nil {
+				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, check.Enforced); err != nil {
 					return nil, true, err
 				}
 			}
 		}
 	}
-	return scratch.Checks, true, nil
+	return scratch, true, nil
 }
 
 func equalCheckDefs(left, right []*plan.CheckDef) bool {
@@ -897,6 +890,7 @@ func recoverLegacyChecksForCreateLike(ctx CompilerContext, tableDef *plan.TableD
 	}
 
 	var canonicalChecks []*plan.CheckDef
+	var notEnforced []string
 	var firstParseErr error
 	var firstBindErr error
 	parsedModes := 0
@@ -917,8 +911,12 @@ func recoverLegacyChecksForCreateLike(ctx CompilerContext, tableDef *plan.TableD
 			continue
 		}
 		if successfulModes == 0 {
-			canonicalChecks = checks
-		} else if !equalCheckDefs(canonicalChecks, checks) {
+			canonicalChecks = checks.GetChecks()
+			if checks != nil {
+				notEnforced = checks.NotEnforcedChecks()
+			}
+		} else if !equalCheckDefs(canonicalChecks, checks.GetChecks()) ||
+			(checks != nil && !slices.Equal(notEnforced, checks.NotEnforcedChecks())) {
 			return moerr.NewInvalidInput(
 				ctx.GetContext(),
 				"cannot recover legacy CHECK constraints with ambiguous SQL mode",
@@ -935,6 +933,9 @@ func recoverLegacyChecksForCreateLike(ctx CompilerContext, tableDef *plan.TableD
 		)
 	case successfulModes > 0:
 		tableDef.Checks = canonicalChecks
+		for _, name := range notEnforced {
+			tableDef.SetCheckEnforced(name, false)
+		}
 	case parsedModes > 0:
 		return firstBindErr
 	default:
@@ -1945,12 +1946,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	for _, check := range pendingChecks {
-		if !check.enforced {
-			return moerr.NewNotSupported(
-				ctx.GetContext(),
-				"NOT ENFORCED CHECK constraints",
-			)
-		}
 		columnPos := -1
 		if check.columnName != "" {
 			columnPos = slices.IndexFunc(
@@ -1965,7 +1960,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				)
 			}
 		}
-		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos); err != nil {
+		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos, check.enforced); err != nil {
 			return err
 		}
 	}
@@ -2222,6 +2217,7 @@ func appendCheckDef(
 	name string,
 	astExpr tree.Expr,
 	columnPos int,
+	enforced bool,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
@@ -2283,7 +2279,7 @@ func appendCheckDef(
 		name = fmt.Sprintf("__mo_chk_%d", len(tableDef.Checks)+1)
 	}
 	for _, check := range tableDef.Checks {
-		if check.Name == name {
+		if sqlcompat.EqualFold(check.Name, name) {
 			return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate check constraint name '%s'", name)
 		}
 	}
@@ -2292,6 +2288,9 @@ func appendCheckDef(
 		Check:     checkExpr,
 		OriginSql: originSQL,
 	})
+	if !enforced {
+		tableDef.SetCheckEnforced(name, false)
+	}
 	return nil
 }
 
@@ -4707,7 +4706,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 			// lock already validated by resolveAndValidateLock
 			alterTable.Actions[i] = nil
 
-		case *tree.AlterOptionAlterCheck, *tree.TableOptionCharset:
+		case *tree.TableOptionCharset:
 			continue
 
 		case *tree.AlterTableModifyColumnClause:

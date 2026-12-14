@@ -1,0 +1,31 @@
+drop database if exists alter_check_regression;
+create database alter_check_regression;
+use alter_check_regression;
+create table stock (id int primary key, qty int, cap int, constraint qty_ok check (qty >= 0), constraint cap_ok check (cap <= 10));
+insert into stock values (1, 4, 5), (2, null, null);
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+insert into stock values (3, -1, 5);
+-- Disable just one named check. Other checks and NULL semantics remain intact.
+alter table stock alter check QTY_OK not enforced;
+insert into stock values (3, -1, 5);
+update stock set qty = -2 where id = 1;
+insert into stock values (4, 1, 20);
+alter table stock alter check missing_check enforced;
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+create table stock_copy like stock;
+insert into stock_copy values (1, -2, 4);
+select qty from stock_copy;
+-- A failed validation must keep both the original data and the disabled state.
+alter table stock alter check qty_ok enforced;
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+select id, qty from stock order by id;
+update stock set qty = abs(qty);
+alter table stock alter constraint qty_ok enforced;
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+update stock set qty = -1 where id = 1;
+insert into stock values (4, -1, 1);
+select id, qty from stock order by id;
+create table inline_stock(id int primary key, qty int check(qty > 0) not enforced);
+insert into inline_stock values (1, -1);
+select qty from inline_stock;
+drop database alter_check_regression;

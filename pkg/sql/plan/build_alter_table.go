@@ -248,6 +248,10 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 				return nil, moerr.NewInvalidInputf(ctx,
 					unsupportedErrorFmt, formatTreeNode(option))
 			}
+		case *tree.AlterOptionAlterCheck:
+			// COPY re-inserts all rows under the DDL lock. A newly enforced
+			// predicate must pass before the replacement can be published.
+			err = alterCheckEnforcement(ctx, copyTableDef, option)
 		case *tree.AlterAddCol:
 			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterTableModifyColumnClause:
@@ -452,6 +456,16 @@ func initAlterTableContext(originTableDef *TableDef, copyTableDef *TableDef, sch
 	}
 }
 
+func alterCheckEnforcement(ctx context.Context, table *TableDef, option *tree.AlterOptionAlterCheck) error {
+	for _, check := range table.Checks {
+		if check != nil && sqlcompat.EqualFold(check.Name, string(option.Name)) {
+			table.SetCheckEnforced(check.Name, option.Enforce)
+			return nil
+		}
+	}
+	return moerr.NewCheckConstraintNotFound(ctx, string(option.Name))
+}
+
 func buildCopyTableDef(ctx context.Context, tableDef *TableDef) (*TableDef, error) {
 	replicaTableDef := DeepCopyTableDef(tableDef, true)
 
@@ -628,6 +642,8 @@ Loop:
 			default:
 				algorithm = plan.AlterTable_INPLACE
 			}
+		case *tree.AlterOptionAlterCheck:
+			algorithm = plan.AlterTable_COPY
 		case *tree.AlterOptionAlterIndex:
 			algorithm = plan.AlterTable_INPLACE
 		case *tree.AlterOptionAlterReIndex:

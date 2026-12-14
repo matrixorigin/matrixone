@@ -164,6 +164,17 @@ func InformationSchemaColumnsUTF8MB4DDL() string {
 	).Replace(InformationSchemaColumnsDDL)
 }
 
+// InformationSchemaTableConstraintsWithChecksDDL extends the historical
+// index-only view. Released upgrades still reference the original definition.
+func InformationSchemaTableConstraintsWithChecksDDL() string {
+	return InformationSchemaTableConstraintsDDL + fmt.Sprintf(
+		" UNION ALL SELECT 'def', tbl.reldatabase, ck.`key`, tbl.reldatabase, tbl.relname, "+
+			"'CHECK', json_extract_string(ck.value, '$') "+
+			"FROM mo_catalog.mo_tables tbl "+
+			"CROSS APPLY unnest(cast(ifnull(mo_show_visible_bin(tbl.extra_info, 7), '{}') as json), '$') ck "+
+			"WHERE %s", catalog.NonTemporaryTableSQLPredicate("tbl"))
+}
+
 var (
 	InformationSchemaKeyColumnUsageDDL = "CREATE TABLE information_schema.KEY_COLUMN_USAGE (" +
 		"CONSTRAINT_CATALOG varchar(64)," +

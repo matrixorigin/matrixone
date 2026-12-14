@@ -201,6 +201,7 @@ type Lexer struct {
 	lower                 int64
 	lastToken             int
 	previousToken         int
+	alterCheckName        tree.Identifier
 	topLevelSemicolonEnds []int
 	sqlMode               SQLModeFlags
 	parseFirst            bool
@@ -245,6 +246,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.lower = lower
 	l.lastToken = 0
 	l.previousToken = 0
+	l.alterCheckName = ""
 	l.topLevelSemicolonEnds = nil
 	l.sqlMode = sqlMode
 	l.parseFirst = false
@@ -310,10 +312,24 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		typ = ID
 	}
 
+	// Both ALTER CHECK and ALTER CONSTRAINT accept an identifier before
+	// ENFORCED or NOT ENFORCED. Keep its original spelling until the
+	// option is reduced, including quoted identifiers and keyword names.
+	if l.previousToken == ALTER && (l.lastToken == CHECK || l.lastToken == CONSTRAINT) {
+		l.alterCheckName = tree.Identifier(str)
+	}
 	l.previousToken = l.lastToken
 	l.lastToken = typ
 	lval.str = str
 	return typ
+}
+
+func (l *Lexer) finishAlterOption(option tree.AlterTableOption) tree.AlterTableOption {
+	if check, ok := option.(*tree.AlterOptionAlterCheck); ok {
+		check.Name = l.alterCheckName
+		l.alterCheckName = ""
+	}
+	return option
 }
 
 func (l *Lexer) alterAccountConfigPhraseAhead() bool {

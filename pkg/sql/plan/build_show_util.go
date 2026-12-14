@@ -965,14 +965,11 @@ func constructCheckDefs(tableDef *plan.TableDef) []string {
 		if check == nil || check.OriginSql == "" {
 			continue
 		}
-		checks = append(
-			checks,
-			fmt.Sprintf(
-				"CONSTRAINT `%s` CHECK (%s)",
-				formatStr(check.Name),
-				check.OriginSql,
-			),
-		)
+		clause := fmt.Sprintf("CONSTRAINT `%s` CHECK (%s)", formatStr(check.Name), check.OriginSql)
+		if !tableDef.CheckEnforced(check.Name) {
+			clause += " NOT ENFORCED"
+		}
+		checks = append(checks, clause)
 	}
 	if len(checks) == 0 {
 		return extractTopLevelCheckDefs(tableDef)

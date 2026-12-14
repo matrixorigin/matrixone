@@ -1641,6 +1641,9 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			tbl.tableDef.DefaultCharset = tbl.extraInfo.DefaultCharset
 			tbl.tableDef.EnumUnsupportedDefault = tbl.extraInfo.EnumUnsupportedDefault
 			tbl.tableDef.Checks = tbl.extraInfo.Checks
+			for _, name := range tbl.extraInfo.NotEnforcedChecks {
+				tbl.tableDef.SetCheckEnforced(name, false)
+			}
 		}
 	}
 	return tbl.tableDef

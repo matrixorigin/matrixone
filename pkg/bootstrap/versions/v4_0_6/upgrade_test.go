@@ -122,6 +122,38 @@ func TestEnsureInformationSchemaCharacterSetsTableIsIdempotent(t *testing.T) {
 	require.Empty(t, executed)
 }
 
+func TestUpgradeCheckConstraintsViewIsIdempotent(t *testing.T) {
+	entry := upgradeCheckConstraintsView()
+	definition := sysview.InformationSchemaTableConstraintsDDL
+	require.Contains(t, sysview.InitInformationSchemaSysTables, entry.UpgSql)
+	require.Contains(t, entry.UpgSql, "mo_show_visible_bin(tbl.extra_info, 7)")
+	require.NotContains(t, definition, "mo_show_visible_bin(tbl.extra_info, 7)")
+	var ddl []string
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		switch {
+		case strings.Contains(sql, "tbl.relname = 'table_constraints'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{definition})
+			return res.GetResult(), nil
+		case sql == entry.PreSql:
+			ddl = append(ddl, sql)
+		case sql == entry.UpgSql:
+			ddl = append(ddl, sql)
+			definition = sql
+		default:
+			t.Fatalf("unexpected upgrade SQL %s", sql)
+		}
+		return executor.Result{}, nil
+	}, nil)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Equal(t, []string{entry.PreSql, entry.UpgSql}, ddl)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
+}
+
 func TestPopulateInformationSchemaCharacterSetsIsIdempotent(t *testing.T) {
 	entry := populateInformationSchemaCharacterSets()
 	populated := false

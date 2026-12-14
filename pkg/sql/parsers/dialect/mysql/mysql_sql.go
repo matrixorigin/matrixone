@@ -17750,7 +17750,7 @@ yydefault:
 		var yyLOCAL tree.AlterTableOptions
 //line mysql_sql.y:3869
 		{
-			yyLOCAL = []tree.AlterTableOption{yyDollar[1].alterTableOptionUnion()}
+			yyLOCAL = []tree.AlterTableOption{yylex.(*Lexer).finishAlterOption(yyDollar[1].alterTableOptionUnion())}
 		}
 		yyVAL.union = yyLOCAL
 	case 506:
@@ -17758,7 +17758,7 @@ yydefault:
 		var yyLOCAL tree.AlterTableOptions
 //line mysql_sql.y:3873
 		{
-			yyLOCAL = append(yyDollar[1].alterTableOptionsUnion(), yyDollar[3].alterTableOptionUnion())
+			yyLOCAL = append(yyDollar[1].alterTableOptionsUnion(), yylex.(*Lexer).finishAlterOption(yyDollar[3].alterTableOptionUnion()))
 		}
 		yyVAL.union = yyLOCAL
 	case 507:

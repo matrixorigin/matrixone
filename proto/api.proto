@@ -407,6 +407,8 @@ message SchemaExtra {
     uint32 default_charset = 19;
     // Fields 20-22 are already used on main.
     plan.EnumUnsupportedDefault enum_unsupported_default = 23;
+    // Names of disabled CHECKs in checks. Old records enforce every CHECK.
+    repeated string not_enforced_checks = 24;
 }
 
 // Int64Map mainly used in unit test

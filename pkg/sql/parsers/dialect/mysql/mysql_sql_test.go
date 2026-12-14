@@ -4347,10 +4347,10 @@ var (
 			output: "alter table t1 charset = WITH",
 		}, {
 			input:  "alter table t1 alter CHECK a ENFORCED",
-			output: "alter table t1 alter CHECK enforce",
+			output: "alter table t1 alter CHECK a enforced",
 		}, {
 			input:  "alter table t1 alter CONSTRAINT a NOT ENFORCED",
-			output: "alter table t1 alter CONSTRAINT not enforce",
+			output: "alter table t1 alter CONSTRAINT a not enforced",
 		}, {
 			input:  "create SQL SECURITY DEFINER VIEW t2 as select * from t1",
 			output: "create view t2 as select * from t1",
@@ -4853,6 +4853,25 @@ var (
 			output: "show profile for query 2 limit 10 offset 5",
 		}}
 )
+
+func TestAlterCheckNames(t *testing.T) {
+	sql := "alter table t alter /* a */ check `First``Check` not enforced, alter constraint StockQty enforced; " +
+		"alter table t alter check `x y` enforced"
+	stmts, err := Parse(t.Context(), sql, 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 2)
+	for _, stmt := range stmts {
+		defer stmt.Free()
+	}
+	first := stmts[0].(*tree.AlterTable)
+	require.Len(t, first.Options, 2)
+	require.Equal(t, tree.Identifier("First`Check"), first.Options[0].(*tree.AlterOptionAlterCheck).Name)
+	require.False(t, first.Options[0].(*tree.AlterOptionAlterCheck).Enforce)
+	require.Equal(t, tree.Identifier("StockQty"), first.Options[1].(*tree.AlterOptionAlterCheck).Name)
+	require.True(t, first.Options[1].(*tree.AlterOptionAlterCheck).Enforce)
+	second := stmts[1].(*tree.AlterTable)
+	require.Equal(t, tree.Identifier("x y"), second.Options[0].(*tree.AlterOptionAlterCheck).Name)
+}
 
 func TestValid(t *testing.T) {
 	ctx := context.TODO()

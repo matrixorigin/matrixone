@@ -42,6 +42,13 @@ func TestGetTableDefRestoresChecksFromSchemaExtra(t *testing.T) {
 		ExtraInfo: &api.SchemaExtra{Checks: []*plan.CheckDef{check}},
 	}, nil)
 	require.Equal(t, []*plan.CheckDef{check}, tableDef.Checks)
+	require.True(t, tableDef.CheckEnforced(check.Name))
+	disabled, _ := getTableDef(&TableItem{
+		Name:      "t",
+		ExtraInfo: &api.SchemaExtra{Checks: []*plan.CheckDef{check}, NotEnforcedChecks: []string{check.Name}},
+	}, nil)
+	require.Equal(t, tableDef.Checks, disabled.Checks)
+	require.Empty(t, disabled.EnforcedChecks())
 }
 
 func TestGetTableDefKeepsTemporarySessionStateContextual(t *testing.T) {
