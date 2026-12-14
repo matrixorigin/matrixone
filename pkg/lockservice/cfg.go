@@ -42,10 +42,8 @@ type Config struct {
 	// TxnIterFunc used to iterate all active transactions in current cn
 	TxnIterFunc func(func([]byte) bool) `toml:"-"`
 	// ForwardedLockAdmission verifies the logical coordinator's transaction.
-	ForwardedLockAdmission func([]byte) bool `toml:"-"`
-	// disconnectAfterRead for testing
-	disconnectAfterRead      int           `toml:"-"`
-	removeDisconnectDuration time.Duration `toml:"-"`
+	ForwardedLockAdmission   func([]byte) bool `toml:"-"`
+	removeDisconnectDuration time.Duration     `toml:"-"`
 
 	// ListenAddress lock service listen address for receiving lock requests
 	ListenAddress string `toml:"listen-address"`
