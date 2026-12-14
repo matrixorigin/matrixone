@@ -473,10 +473,12 @@ func makeSpecialAggExec(
 		exec, err := makeQuantileExactWeighted(mp, id, isDistinct, params)
 		return exec, true, err
 	case AggIdOfJsonArrayAgg:
-		exec, err := makeJsonArrayAgg(mp, id, isDistinct, params)
+		def, err := jsonArrayAggDef(params)
+		exec, err := makeDefAgg(mp, id, isDistinct, def, err)
 		return exec, true, err
 	case AggIdOfJsonObjectAgg:
-		exec, err := makeJsonObjectAgg(mp, id, isDistinct, params)
+		def, err := jsonObjectAggDef(params)
+		exec, err := makeDefAgg(mp, id, isDistinct, def, err)
 		return exec, true, err
 	}
 	return nil, false, nil
@@ -499,38 +501,14 @@ func makeGroupConcat(
 	return newGroupConcatExec(mp, info, separator)
 }
 
-func makeJsonArrayAgg(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type) (AggFuncExec, error) {
-	if len(param) != 1 {
-		return nil, moerr.NewInternalErrorNoCtx("json_arrayagg needs exactly one argument")
+// makeDefAgg builds the executor of a definition.
+func makeDefAgg(
+	mp *mpool.MPool, aggID int64, isDistinct bool,
+	def *AggregateDef, err error) (AggFuncExec, error) {
+	if err != nil {
+		return nil, err
 	}
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   types.T_json.ToType(),
-		emptyNull: true,
-	}
-	return newJsonArrayAggExec(mp, info), nil
-}
-
-func makeJsonObjectAgg(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type) (AggFuncExec, error) {
-	if len(param) != 2 {
-		return nil, moerr.NewInternalErrorNoCtx("json_objectagg needs exactly two arguments")
-	}
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   types.T_json.ToType(),
-		emptyNull: true,
-	}
-	return newJsonObjectAggExec(mp, info), nil
+	return newGroupAggExec(mp, aggID, def, isDistinct)
 }
 
 func makePercentile(

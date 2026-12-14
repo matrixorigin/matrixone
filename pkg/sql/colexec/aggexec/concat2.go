@@ -508,11 +508,10 @@ func ConfigureGroupConcatTimeZone(agg AggFuncExec, location *time.Location) {
 		exec.timeZone = location
 		return
 	}
-	switch exec := agg.(type) {
-	case *jsonArrayAggExec:
-		exec.timeZone = location
-	case *jsonObjectAggExec:
-		exec.timeZone = location
+	if exec, ok := agg.(*groupAggExec); ok {
+		if j, ok := exec.def.Runtime.(*jsonAgg); ok {
+			j.setTimeZone(location)
+		}
 	}
 }
 

@@ -36,3 +36,24 @@ func newMedianExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Ty
 func selectKthNumeric[T numeric](vals []T, k int) T {
 	return selectKthFunc(vals, k, medianNumericComparator[T]())
 }
+
+func newJsonArrayAggExec(mp *mpool.MPool, info multiAggInfo) *groupAggExec {
+	def, err := jsonArrayAggDef(info.argTypes)
+	return mustDefExec(mp, info, def, err)
+}
+
+func newJsonObjectAggExec(mp *mpool.MPool, info multiAggInfo) *groupAggExec {
+	def, err := jsonObjectAggDef(info.argTypes)
+	return mustDefExec(mp, info, def, err)
+}
+
+func mustDefExec(mp *mpool.MPool, info multiAggInfo, def *AggregateDef, err error) *groupAggExec {
+	if err != nil {
+		panic(err)
+	}
+	exec, err := newGroupAggExec(mp, info.aggID, def, info.distinct)
+	if err != nil {
+		panic(err)
+	}
+	return exec
+}

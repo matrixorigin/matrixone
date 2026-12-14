@@ -228,6 +228,12 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		return nil, moerr.NewNotSupportedNoCtxf("%s in distinct mode", def.Name)
 	}
 	exec := &groupAggExec{def: def, object: object, saved: saved}
+	opaque := false
+	if saved && def.State[0].Encode != nil {
+		// The column keeps every row's entry; Final takes DISTINCT.
+		exec.states.encode, exec.states.distinct = def.State[0].Encode, distinct
+		distinct, opaque = false, true
+	}
 	exec.spiller, _ = def.Runtime.(AggSpiller)
 	exec.mp = mp
 	exec.aggInfo = aggInfo{
@@ -238,6 +244,7 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		stateTypes: stateTypes,
 		emptyNull:  def.State[0].Init == InitNull,
 		saveArg:    distinct || saved,
+		opaqueArg:  opaque,
 	}
 	if object != nil && !distinct {
 		exec.aggInfo.makeObject = func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
@@ -260,11 +267,17 @@ func (exec *groupAggExec) setSingleGroupExecution() error {
 	if len(exec.state) != 0 || len(exec.standby) != 0 {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	if exec.saved && !exec.isDistinct && len(exec.argTypes) == 1 &&
+	if exec.saved && !exec.isDistinct && exec.states.encode == nil && len(exec.argTypes) == 1 &&
 		!exec.argTypes[0].IsVarlen() && exec.argTypes[0].TypeSize() <= denseMaxValue {
 		exec.denseArgs = true
 	}
 	return nil
+}
+
+// IsDistinct reports the query's DISTINCT, also for a SavedArgs column with
+// an Encode, which keeps every row and leaves DISTINCT to Final.
+func (exec *groupAggExec) IsDistinct() bool {
+	return exec.isDistinct || exec.states.distinct
 }
 
 func (exec *groupAggExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
@@ -861,6 +874,9 @@ func (exec *groupAggExec) windowPrefixState() *aggExec {
 }
 
 func (exec *groupAggExec) PreflightBatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
+	if exec.states.encode != nil {
+		return exec.preflightEncoded(offset, groups, vectors)
+	}
 	if exec.saveArg {
 		return exec.aggExec.PreflightBatchFill(offset, groups, vectors)
 	}
