@@ -153,12 +153,12 @@ func TestCollectChangesSeedRangeDeliversInheritedDelete(t *testing.T) {
 	}
 
 	// readRange drains one range and counts the surviving rows of each side.
-	readRange := func(from, to types.TS, keepTrailingDeletes bool) (inserts, deletes int) {
+	readRange := func(from, to types.TS, skipDeletes, keepTrailingDeletes bool) (inserts, deletes int) {
 		readCtx := ctx
 		if keepTrailingDeletes {
 			readCtx = engine.WithCollectChangesKeepTrailingDeletes(readCtx)
 		}
-		changes, err := rel.CollectChanges(readCtx, from, to, false, readMP)
+		changes, err := rel.CollectChanges(readCtx, from, to, skipDeletes, readMP)
 		require.NoError(t, err)
 		defer func() {
 			require.NoError(t, changes.Close())
@@ -177,32 +177,41 @@ func TestCollectChangesSeedRangeDeliversInheritedDelete(t *testing.T) {
 	// The seed range: the copied index already holds the key, so the tombstone is
 	// the only thing that can shadow it. Cancelling the pair leaves the deleted
 	// row queryable forever.
-	inserts, deletes := readRange(seedTS, tsAfterInheritedDelete, false)
+	inserts, deletes := readRange(seedTS, tsAfterInheritedDelete, false, false)
 	require.Zero(t, inserts)
 	require.Zero(t, deletes, "the default net effect cancels the clone's append with the inherited delete")
 
-	inserts, deletes = readRange(seedTS, tsAfterInheritedDelete, true)
+	inserts, deletes = readRange(seedTS, tsAfterInheritedDelete, false, true)
 	require.Zero(t, inserts, "the copied insert stays redundant; only the delete is new information")
 	require.Equal(t, 1, deletes, "the seed range must deliver the inherited row's tombstone")
+
+	// CDC skips intermediate delete versions but must retain a trailing delete
+	// when a replay can find the sink already holding the range's insert.
+	inserts, deletes = readRange(seedTS, tsAfterInheritedDelete, true, false)
+	require.Zero(t, inserts)
+	require.Zero(t, deletes, "without the replay policy the insert and delete still cancel")
+	inserts, deletes = readRange(seedTS, tsAfterInheritedDelete, true, true)
+	require.Zero(t, inserts)
+	require.Equal(t, 1, deletes, "CDC replay must deliver the final tombstone")
 
 	// A later range that starts after the clone's append never needed the option:
 	// the delete is the only operation on that key inside the range.
 	for _, keepTrailingDeletes := range []bool{false, true} {
-		inserts, deletes = readRange(tsAfterCloneAppend, tsAfterInheritedDelete, keepTrailingDeletes)
+		inserts, deletes = readRange(tsAfterCloneAppend, tsAfterInheritedDelete, true, keepTrailingDeletes)
 		require.Zero(t, inserts)
-		require.Equal(t, 1, deletes, "a delete-only range is delivered with the option off and on")
+		require.Equal(t, 1, deletes, "a delete-only CDC range is delivered with the option off and on")
 	}
 
 	// The default mode cancels steady-state insert-then-delete churn.
-	inserts, deletes = readRange(tsAfterInheritedDelete, tsAfterChurn, false)
+	inserts, deletes = readRange(tsAfterInheritedDelete, tsAfterChurn, true, false)
 	require.Zero(t, inserts)
 	require.Zero(t, deletes, "steady-state insert-then-delete churn must keep cancelling out")
 
-	inserts, deletes = readRange(tsAfterInheritedDelete, tsAfterChurn, true)
+	inserts, deletes = readRange(tsAfterInheritedDelete, tsAfterChurn, true, true)
 	require.Zero(t, inserts)
-	require.Equal(t, 1, deletes, "the index mode keeps the last delete in later ranges too")
+	require.Equal(t, 1, deletes, "CDC replay keeps one tombstone for same-range insert-delete churn")
 
-	inserts, deletes = readRange(tsAfterReappend, tsAfterLaterDelete, false)
+	inserts, deletes = readRange(tsAfterReappend, tsAfterLaterDelete, true, false)
 	require.Zero(t, inserts)
 	require.Equal(t, 1, deletes, "a steady-state delete of an earlier row is still delivered")
 

@@ -2081,8 +2081,9 @@ type tableStreamHarness struct {
 }
 
 type collectInvocation struct {
-	from types.TS
-	to   types.TS
+	from                types.TS
+	to                  types.TS
+	keepTrailingDeletes bool
 }
 
 func newTableStreamHarness(t *testing.T, opts ...tableStreamHarnessOption) *tableStreamHarness {
@@ -2217,7 +2218,11 @@ func (h *tableStreamHarness) installStubs() {
 	}))
 	h.addStub(gostub.Stub(&CollectChanges, func(ctx context.Context, rel engine.Relation, fromTs, toTs types.TS, mp *mpool.MPool) (engine.ChangesHandle, error) {
 		h.collectCallsMu.Lock()
-		h.collectCalls = append(h.collectCalls, collectInvocation{from: fromTs, to: toTs})
+		h.collectCalls = append(h.collectCalls, collectInvocation{
+			from:                fromTs,
+			to:                  toTs,
+			keepTrailingDeletes: engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
+		})
 		h.collectCallsMu.Unlock()
 		return h.collectFactory(fromTs, toTs)
 	}))
@@ -2584,6 +2589,8 @@ func TestTableChangeStreamPreservesLogicalStartBoundary(t *testing.T) {
 	calls := h.CollectCallsSnapshot()
 	require.Len(t, calls, 1)
 	require.Equal(t, start, calls[0].from)
+	require.True(t, calls[0].keepTrailingDeletes,
+		"CDC must retain trailing deletes when replaying a sink-committed range")
 }
 
 // TestTableChangeStreamNoFullAdmissionBoundaryLifecycle models the public CDC
