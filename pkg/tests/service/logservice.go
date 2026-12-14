@@ -94,10 +94,8 @@ func (ls *logService) Close() error {
 
 	if ls.status == ServiceStarted {
 		err := ls.svc.Close()
-		if err != nil {
-			return err
-		}
 		ls.status = ServiceClosed
+		return err
 	}
 
 	return nil

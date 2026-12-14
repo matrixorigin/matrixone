@@ -86,10 +86,8 @@ func (ds *tnService) Close() error {
 
 	if ds.status == ServiceStarted {
 		err := ds.svc.Close()
-		if err != nil {
-			return err
-		}
 		ds.status = ServiceClosed
+		return err
 	}
 
 	return nil

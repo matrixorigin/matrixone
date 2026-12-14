@@ -427,37 +427,21 @@ func (c *testCluster) Close() error {
 		return err
 	}
 
-	// close all cn services first
-	if err := c.closeCNServices(); err != nil {
-		return err
-	}
-
-	// close all tn services
-	if err := c.closeTNServices(); err != nil {
-		return err
-	}
-
-	// close all log services
-	if err := c.closeLogServices(); err != nil {
-		return err
-	}
+	// A CN can report a drain timeout after it has shut down. Preserve
+	// that error while closing its peers and releasing cluster resources.
+	err := errors.Join(c.closeCNServices(), c.closeTNServices(), c.closeLogServices())
 
 	if c.fileservices != nil {
 		c.fileservices.close(context.Background())
 	}
 
 	c.mu.running = false
-	if err := c.releaseAdmissionLocked(); err != nil {
-		return err
-	}
+	err = errors.Join(err, c.releaseAdmissionLocked())
 	c.stopper.Stop()
-
 	if !c.opt.keepData {
-		if err := os.RemoveAll(c.opt.rootDataDir); err != nil {
-			return err
-		}
+		err = errors.Join(err, os.RemoveAll(c.opt.rootDataDir))
 	}
-	return nil
+	return err
 }
 
 func (c *testCluster) releaseAdmissionLocked() error {
@@ -1581,44 +1565,50 @@ func (c *testCluster) startCNServices(ctx context.Context) error {
 func (c *testCluster) closeTNServices() error {
 	c.logger.Info("start to close tn services")
 
+	var closeErr error
 	for i, ds := range c.tn.svcs {
 		c.logger.Info("close tn service", zap.Int("index", i))
 		if err := ds.Close(); err != nil {
-			return err
+			closeErr = errors.Join(closeErr, err)
+			continue
 		}
 		c.logger.Info("dn service closed", zap.Int("index", i))
 	}
 
-	return nil
+	return closeErr
 }
 
 // closeLogServices closes all log services.
 func (c *testCluster) closeLogServices() error {
 	defer logutil.LogClose(c.logger, "tests-framework/logservices")()
 
+	var closeErr error
 	for i, ls := range c.log.svcs {
 		c.logger.Info("close log service", zap.Int("index", i))
 		if err := ls.Close(); err != nil {
-			return err
+			closeErr = errors.Join(closeErr, err)
+			continue
 		}
 		c.logger.Info("log service closed", zap.Int("index", i))
 	}
 
-	return nil
+	return closeErr
 }
 
 func (c *testCluster) closeCNServices() error {
 	defer logutil.LogClose(c.logger, "tests-framework/cnservices")()
 
+	var closeErr error
 	for i, cs := range c.cn.svcs {
 		c.logger.Info("close cn service", zap.Int("index", i))
 		if err := cs.Close(); err != nil {
-			return err
+			closeErr = errors.Join(closeErr, err)
+			continue
 		}
 		c.logger.Info("cn service closed", zap.Int("index", i))
 	}
 
-	return nil
+	return closeErr
 }
 
 // getClusterState fetches cluster state from arbitrary hakeeper.

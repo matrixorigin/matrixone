@@ -90,10 +90,9 @@ func (c *cnService) Close() error {
 	if c.status == ServiceStarted {
 		err := c.svc.Close()
 		c.cancel()
-		if err != nil {
-			return err
-		}
+		// CN shutdown is terminal even when draining the GC pool timed out.
 		c.status = ServiceClosed
+		return err
 	}
 
 	return nil

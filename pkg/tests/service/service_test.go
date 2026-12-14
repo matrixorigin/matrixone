@@ -16,11 +16,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/lni/goutils/leaktest"
+	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -876,4 +878,57 @@ func TestNetworkPartition(t *testing.T) {
 	ctx5, cancel5 := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel5()
 	c.WaitLogStoreReportedIndexed(ctx5, 3)
+}
+
+type timeoutCN struct {
+	cnservice.Service
+}
+
+func (*timeoutCN) Close() error { return ants.ErrTimeout }
+
+type teardownTN struct {
+	TNService
+	closed bool
+	err    error
+}
+
+func (s *teardownTN) Close() error { s.closed = true; return s.err }
+
+type teardownLog struct {
+	LogService
+	closed bool
+	err    error
+}
+
+func (s *teardownLog) Close() error { s.closed = true; return s.err }
+
+func TestNewClusterCloseAfterCNDrainTimeout(t *testing.T) {
+	cluster, err := NewCluster(context.Background(), t, DefaultOptions().WithRootDataDir(t.TempDir()))
+	require.NoError(t, err)
+	c := cluster.(*testCluster)
+	require.NoError(t, c.acquireAdmissionLocked())
+	c.mu.running = true
+	cancels := 0
+	first := &cnService{status: ServiceStarted, svc: &timeoutCN{}, cancel: func() { cancels++ }}
+	second := &cnService{status: ServiceStarted, svc: &timeoutCN{}, cancel: func() { cancels++ }}
+	tnErr, logErr := errors.New("tn close"), errors.New("log close")
+	tn, log := &teardownTN{err: tnErr}, &teardownLog{err: logErr}
+	lastTN, lastLog := &teardownTN{}, &teardownLog{}
+	c.cn.svcs = []CNService{first, second}
+	c.tn.svcs = []TNService{tn, lastTN}
+	c.log.svcs = []LogService{log, lastLog}
+
+	err = c.Close()
+	require.ErrorIs(t, err, ants.ErrTimeout)
+	require.ErrorIs(t, err, tnErr)
+	require.ErrorIs(t, err, logErr)
+	require.Equal(t, ServiceClosed, first.status)
+	require.Equal(t, ServiceClosed, second.status)
+	require.True(t, tn.closed && lastTN.closed && log.closed && lastLog.closed)
+	require.False(t, c.mu.running)
+	require.Nil(t, c.mu.admission)
+	require.NoDirExists(t, c.opt.rootDataDir)
+	require.NoError(t, first.Close())
+	require.NoError(t, c.Close())
+	require.Equal(t, 2, cancels)
 }
