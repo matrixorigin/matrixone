@@ -17,6 +17,7 @@ package substrait
 import (
 	"context"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -26,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 	spb "github.com/substrait-io/substrait-protobuf/go/substraitpb"
+	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -1097,22 +1099,25 @@ func TestExporterValidationGuards(t *testing.T) {
 }
 
 // Sirius orders and matches text by its bytes. MO orders utf8mb4_general_ci
-// text, and matches it with LIKE, case-folded ('a' sorts before 'B'); its
-// scalar comparisons and grouping keep the byte domain. Only the folded uses
-// stay on the CPU.
-func TestExportKeepsCaseInsensitiveTextOffSirius(t *testing.T) {
+// text, and matches it with LIKE, by collation weights ('a' sorts before 'B');
+// its scalar comparisons and grouping keep the byte domain. Without
+// SIRIUS_CAP_MO_GENERAL_CI the weighted uses stay on the CPU; with it, a sort
+// key goes through mo_general_ci_sort_key and a LIKE subject through
+// mo_general_ci_fold with the pattern folded here.
+func TestExportCarriesCaseInsensitiveTextWithGeneralCI(t *testing.T) {
 	for _, tc := range []struct {
 		sql      string
-		eligible bool
+		weighted string // the general_ci function the weighted use needs, "" if none
+		pattern  string // the folded LIKE pattern sent to the engine
 	}{
-		{"select c_name from tpch.customer", true},
-		{"select substring(c_phone, 1, 2) as prefix from tpch.customer", true},
-		{"select c_custkey from tpch.customer order by c_name", false},
-		{"select c_name, count(*) from tpch.customer group by c_name", true},
-		{"select c_name = 'Customer#000000001' as hit from tpch.customer", true},
-		{"select c_name > 'Customer#000000001' as later from tpch.customer", true},
-		{"select c_name like '%#0000000%' as hit from tpch.customer", false},
-		{"select c_name like 'Customer#%' as hit from tpch.customer", false},
+		{sql: "select c_name from tpch.customer"},
+		{sql: "select substring(c_phone, 1, 2) as prefix from tpch.customer"},
+		{sql: "select c_custkey from tpch.customer order by c_name", weighted: generalCISortKeyName},
+		{sql: "select c_name, count(*) from tpch.customer group by c_name"},
+		{sql: "select c_name = 'Customer#000000001' as hit from tpch.customer"},
+		{sql: "select c_name > 'Customer#000000001' as later from tpch.customer"},
+		{sql: "select c_name like '%#0000000%' as hit from tpch.customer", weighted: generalCIFoldName, pattern: "%#0000000%"},
+		{sql: "select c_name like 'Customer#%' as hit from tpch.customer", weighted: generalCIFoldName, pattern: "CUSTOMER#%"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			query := boundSQLQuery(t, tc.sql)
@@ -1122,13 +1127,49 @@ func TestExportKeepsCaseInsensitiveTextOffSirius(t *testing.T) {
 
 			foldText(query)
 			_, err = ExportEmbeddedMO(query, NewEmbeddedExportProfile(0))
-			if tc.eligible {
+			if tc.weighted == "" {
 				require.NoError(t, err)
-				return
+			} else {
+				require.Error(t, err)
+				require.True(t, IsNotEligible(err), "%v", err)
 			}
-			require.Error(t, err)
-			require.True(t, IsNotEligible(err), "%v", err)
+
+			candidate, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))
+			require.NoError(t, err)
+			wire, err := candidate.BuildEmbedded(testReadBindings(candidate))
+			require.NoError(t, err)
+			plan := new(spb.Plan)
+			require.NoError(t, proto.Unmarshal(wire, plan))
+			names := map[string]bool{}
+			for _, declaration := range plan.Extensions {
+				if f := declaration.GetExtensionFunction(); f != nil {
+					names[f.Name] = true
+				}
+			}
+			for _, name := range []string{generalCIFoldName, generalCISortKeyName} {
+				require.Equal(t, name == tc.weighted, names[name], name)
+			}
+			if tc.pattern != "" {
+				require.Contains(t, prototext.Format(plan), strconv.Quote(tc.pattern))
+			}
 		})
+	}
+}
+
+// A general_ci LIKE needs a literal pattern MO can fold, and a pattern whose
+// escaped literal is a wildcard has no equivalent in the engine's LIKE, which
+// has no escape character.
+func TestExportDeclinesLikeTheEngineCannotMatch(t *testing.T) {
+	for _, pattern := range []string{`100\%`, `a\_b`} {
+		query := boundSQLQuery(t, "select c_name like '"+pattern+"' as hit from tpch.customer")
+		_, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))
+		require.Error(t, err, pattern)
+		require.True(t, IsNotEligible(err), "%v", err)
+
+		foldText(query)
+		_, err = ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))
+		require.Error(t, err, pattern)
+		require.True(t, IsNotEligible(err), "%v", err)
 	}
 }
 
