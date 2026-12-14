@@ -16,7 +16,6 @@ package iceberg
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,14 +72,18 @@ func (f *transactionalFakeExec) ExecTxn(ctx context.Context, fn func(SQLExecutor
 
 type ambiguousPublishExec struct {
 	fakeExec
-	cancel context.CancelFunc
-	calls  int
+	cancel     context.CancelFunc
+	calls      int
+	cleanupErr error
 }
 
 func (e *ambiguousPublishExec) ExecTxn(ctx context.Context, fn func(SQLExecutor) error) error {
 	e.calls++
+	if e.calls > 1 && e.cleanupErr != nil {
+		return e.cleanupErr
+	}
 	if e.calls == 2 {
-		return errors.New("injected transient cleanup transaction failure")
+		return moerr.NewInternalError(ctx, "injected transient cleanup transaction failure")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -127,6 +130,24 @@ type zeroAffectedExec struct {
 func (f *zeroAffectedExec) Exec(ctx context.Context, sql string) (uint64, error) {
 	f.sqls = append(f.sqls, sql)
 	return 0, nil
+}
+
+func TestAdmitPublishJobRetainsAdmissionAndCleanupErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cleanupErr := moerr.NewInternalError(ctx, "cleanup transaction failed")
+	exec := &ambiguousPublishExec{cancel: cancel, cleanupErr: cleanupErr}
+	job := model.PublishJob{
+		JobID: "job-1", TargetCatalogID: 7, TargetNamespace: "sales", TargetTable: "orders",
+		Status: "running", Version: 1,
+	}
+
+	token, err := NewDAO(exec).AdmitPublishJob(ctx, job)
+	require.Empty(t, token)
+	require.NotNil(t, moerr.FindTxnUnknown(err))
+	require.ErrorIs(t, err, cleanupErr)
+	require.ErrorContains(t, err, "clean up unacknowledged Iceberg publish admission")
+	require.Equal(t, 4, exec.calls)
 }
 
 func TestFinishPublishJobRetryChecksTerminalPayload(t *testing.T) {

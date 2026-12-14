@@ -94,8 +94,12 @@ func retryPublishJobFinalization(ctx context.Context, finalize func(context.Cont
 	defer cancel()
 	var err error
 	for attempt := 0; attempt < 3 && recoveryCtx.Err() == nil; attempt++ {
-		attemptCtx, cancelAttempt := context.WithTimeout(recoveryCtx, icebergwrite.DefaultRecoveryTimeout/3)
-		err = finalize(attemptCtx)
+		attemptCtx, cancelAttempt := context.WithTimeoutCause(
+			recoveryCtx,
+			icebergwrite.DefaultRecoveryTimeout/3,
+			moerr.NewInternalError(recoveryCtx, "Iceberg publish job finalization attempt timed out"),
+		)
+		err = moerr.AttachCause(attemptCtx, finalize(attemptCtx))
 		cancelAttempt()
 		if err == nil {
 			return nil

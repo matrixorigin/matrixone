@@ -413,7 +413,7 @@ func (d *DAO) AdmitPublishJob(ctx context.Context, job model.PublishJob) (string
 		})
 	})
 	if cleanupErr != nil {
-		return "", errors.Join(err, fmt.Errorf("clean up unacknowledged Iceberg publish admission: %w", cleanupErr))
+		return "", errors.Join(err, moerr.NewInternalError(ctx, "clean up unacknowledged Iceberg publish admission"), cleanupErr)
 	}
 	return "", err
 }

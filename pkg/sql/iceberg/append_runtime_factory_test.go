@@ -17,7 +17,6 @@ package iceberg
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -268,7 +267,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		})
 	}
 	t.Run("publish_admission_failure_prevents_upload", func(t *testing.T) {
-		admissionErr := errors.New("catalog disappeared before append admission")
+		admissionErr := moerr.NewInternalError(ctx, "catalog disappeared before append admission")
 		store.insertPublishErr = admissionErr
 		t.Cleanup(func() { store.insertPublishErr = nil })
 		f := NewAppendRuntimeCoordinatorFactory(factory.opts)
@@ -1170,7 +1169,7 @@ func (s *fakeAppendRuntimeStore) FinishPublishJob(ctx context.Context, job model
 	}
 	if s.finishPublishFailures > 0 {
 		s.finishPublishFailures--
-		return errors.New("transient publish completion transaction failure")
+		return moerr.NewInternalError(ctx, "transient publish completion transaction failure")
 	}
 	s.lastFinishedPublishJob = job
 	delete(s.runningPublishJobs, job.JobID)
@@ -1183,7 +1182,7 @@ func (s *fakeAppendRuntimeStore) RemoveRunningPublishJob(ctx context.Context, jo
 	}
 	if s.removePublishFailures > 0 {
 		s.removePublishFailures--
-		return errors.New("transient running publish deletion transaction failure")
+		return moerr.NewInternalError(ctx, "transient running publish deletion transaction failure")
 	}
 	delete(s.runningPublishJobs, job.JobID)
 	return nil
