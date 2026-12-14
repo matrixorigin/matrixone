@@ -149,11 +149,15 @@ func TestRegexpExtremumDeclaredStringType(t *testing.T) {
 		{"mixed BLOB and VARCHAR", mixedResult, []types.Type{tinyBlob, varying, shortText}, tinyBlob},
 		{"mixed CHAR and BLOB", mixedResult, []types.Type{text(types.T_char, 3), mediumBlob, fixed}, mediumBlob},
 		{"mixed VARCHAR and fixed binary", mixedResult, []types.Type{shortText, fixed}, binary(types.T_varbinary, 12)},
+		{"large encoded VARCHAR in binary domain", mixedResult, []types.Type{text(types.T_varchar, 16384), fixed}, binary(types.T_blob, 65536)},
 		{"small TEXT in binary domain", binary(types.T_text, 0), []types.Type{tinyText, fixed}, tinyBlob},
+		{"resolved binary TEXT with aligned inputs", binary(types.T_text, 255), []types.Type{shortText, fixed}, binary(types.T_blob, 12)},
 		{"mixed VARCHAR and TEXT in binary domain", mixedResult, []types.Type{fixed, shortText, tinyText}, tinyBlob},
 		{"wide BLOB", unknownBlob, []types.Type{tinyBlob, mediumBlob}, mediumBlob},
 		{"unknown BLOB", unknownBlob, []types.Type{tinyBlob, unknownBlob, fixed}, unknownBlob},
 		{"finite text", shortText, []types.Type{text(types.T_char, 1), shortText}, shortText},
+		{"bounded TEXT with bounded TEXT", tinyText, []types.Type{tinyText, tinyText}, tinyText},
+		{"bounded TEXT with wider encoded VARCHAR", shortText, []types.Type{tinyText, text(types.T_varchar, 100)}, text(types.T_text, 400)},
 		{"unbounded text", shortText, []types.Type{shortText, unknownText}, unknownText},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

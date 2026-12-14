@@ -68,4 +68,20 @@ SELECT REGEXP_LIKE(SUBSTRING(LEAST(CAST(s AS BINARY(1)),s),256),_binary'a') AS v
 PREPARE regexp_extrema_34408_text_stmt FROM 'SELECT REGEXP_LIKE(?,LEAST(s,CAST(s AS BINARY(1)),v)) AS v FROM regexp_extrema_text_input';
 EXECUTE regexp_extrema_34408_text_stmt USING @regexp_extrema_34408_pattern;
 DEALLOCATE PREPARE regexp_extrema_34408_text_stmt;
+
+-- Preserve nested large-object declarations in both argument orders.
+SELECT REGEXP_LIKE(GREATEST(LEAST(s,s),CAST(s AS BINARY(1))),'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE('a',LEAST(CAST(s AS BINARY(1)),GREATEST(v,s))) AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE(GREATEST(CAST(s AS BINARY(1)),LEAST(s,CAST('a' AS CHAR(1)))),'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE('a',LEAST(GREATEST(s,v),CAST(s AS BINARY(1)))) AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE(GREATEST(LEAST(b,b),CAST(b AS BINARY(1)),'a'),'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE('a',LEAST(CAST(b AS BINARY(1)),GREATEST(b,b))) AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(LEAST(GREATEST(LEAST(s,s),CAST(s AS BINARY(1))),CAST(s AS BINARY(1))),'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE(LEFT(GREATEST(LEAST(s,s),CAST(s AS BINARY(1))),1),_binary'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE(SUBSTRING(LEAST(CAST(b AS BINARY(1)),GREATEST(b,b)),256),_binary'a') AS v FROM regexp_extrema_blob_input;
+SELECT REGEXP_LIKE(GREATEST(LEAST(v,v),CAST(v AS BINARY(1))),'a') AS v FROM regexp_extrema_text_input;
+SELECT REGEXP_LIKE('a',LEAST(CAST(v AS BINARY(1)),GREATEST(v,v))) AS v FROM regexp_extrema_text_input;
+PREPARE regexp_extrema_34408_nested_stmt FROM 'SELECT REGEXP_LIKE(?,LEAST(CAST(s AS BINARY(1)),GREATEST(s,v))) AS v FROM regexp_extrema_text_input';
+EXECUTE regexp_extrema_34408_nested_stmt USING @regexp_extrema_34408_pattern;
+DEALLOCATE PREPARE regexp_extrema_34408_nested_stmt;
 DROP DATABASE regexp_extrema_34408;

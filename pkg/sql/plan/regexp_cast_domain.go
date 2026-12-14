@@ -315,13 +315,20 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 	return typ
 }
 
-// An extremum's declaration includes every argument. Keep TEXT and BLOB
-// operands in the BLOB family when the result domain is binary, retaining
-// their known byte bounds for downstream slices.
+// Keep the large-object family through nested extrema. Its width is in bytes,
+// including when every operand of an inner extremum is textual.
 func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) types.Type {
 	binary := types.StaticStringDomain(typ) == types.StringDomainBinary
 	fixedBinary := typ.Oid == types.T_binary
-	blob := typ.Oid == types.T_blob
+	lob := typ.Oid == types.T_text || typ.Oid == types.T_blob
+	if !lob {
+		for _, parameter := range parameters {
+			if parameter.Oid == types.T_text || parameter.Oid == types.T_blob {
+				lob = true
+				break
+			}
+		}
+	}
 	var width uint64
 	known := true
 	for _, parameter := range parameters {
@@ -331,9 +338,8 @@ func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) t
 		// Short CHAR/VARCHAR columns can use a physical RUNE representation.
 		parameter = parameter.DeclaredType()
 		var bound uint64
-		if binary {
+		if binary || lob {
 			fixedBinary = fixedBinary && parameter.Oid == types.T_binary
-			blob = blob || parameter.Oid == types.T_blob || parameter.Oid == types.T_text
 			bound, known = function.StringResultByteBound(parameter)
 		} else {
 			bound, known = regexpDeclaredCharacterBound(parameter)
@@ -347,7 +353,7 @@ func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) t
 		if !known || width > math.MaxInt32 {
 			return types.T_blob.ToType()
 		}
-		if blob || width > uint64(types.MaxVarBinaryLen) {
+		if lob || width > uint64(types.MaxVarBinaryLen) {
 			return types.NewWithCharset(types.T_blob, int32(width), 0, types.CharsetBinary)
 		}
 		if fixedBinary && width <= uint64(types.MaxBinaryLen) {
@@ -355,7 +361,10 @@ func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) t
 		}
 		return regexpBinaryTypeForBound(width, true)
 	}
-	if known && width <= uint64(types.MaxVarcharLen) {
+	if lob && known && width <= math.MaxInt32 {
+		return types.NewWithCharset(types.T_text, int32(width), 0, typ.Charset)
+	}
+	if !lob && known && width <= uint64(types.MaxVarcharLen) {
 		return types.NewWithCharset(types.T_varchar, int32(width), 0, typ.Charset)
 	}
 	return types.NewWithCharset(types.T_text, 0, 0, typ.Charset)
