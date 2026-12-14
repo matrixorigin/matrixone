@@ -24,31 +24,64 @@ import (
 )
 
 // RowEncoder makes the saved entries of the rows of one batch: Size is the
-// length of a row's entry and Append appends it. Rows are the batch's
-// logical rows.
+// length of a row's entry, negative for a row that saves none, and Append
+// appends it. Rows are the batch's logical rows.
 type RowEncoder struct {
 	Size   func(row int) (int, error)
 	Append func(dst []byte, row int) ([]byte, error)
+	// Tag is what a column that keeps distinct entries (EncodeDistinct)
+	// keeps with each, from its first row; EachSavedTagged returns it.
+	Tag func(row int) uint64
 }
 
 // SavedEncoder binds a RowEncoder to the arguments of a batch.
 type SavedEncoder func(args []*vector.Vector) (RowEncoder, error)
 
 // Distinct reports, for a SavedArgs column with an Encode, whether the query
-// said DISTINCT: the column keeps every row, and Final removes duplicates.
+// said DISTINCT. The column keeps every row, and Final removes duplicates,
+// unless the executor keeps distinct entries (EncodeDistinct).
 func (s *States) Distinct() bool {
 	return s.distinct
+}
+
+// distinctEntries: the executor keeps each distinct entry once, in the order
+// of the first of its rows, with that row's tag.
+func (s *States) distinctEntries() bool {
+	return s.ae.preserveDistinctInputOrder
+}
+
+// setEncodeDistinct decides, from the column's EncodeDistinct, whether the
+// executor keeps distinct entries. The executor decides when it is built,
+// and again after Configure.
+func (exec *groupAggExec) setEncodeDistinct() {
+	if exec.states.encode == nil {
+		return
+	}
+	col := &exec.def.State[0]
+	keep := exec.states.distinct && col.EncodeDistinct != nil && col.EncodeDistinct()
+	exec.aggInfo.isDistinct = keep
+	exec.aggInfo.preserveDistinctInputOrder = keep
 }
 
 // SaveEncoded is the Step of a SavedArgs column with an Encode: it saves the
 // entry of each row in its group, after the group's earlier entries.
 func SaveEncoded(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	return saveEncoded(s, offset, groups, args, nil)
+}
+
+// saveEncoded is SaveEncoded calling after, when not nil, after each saved
+// row.
+func saveEncoded(s *States, offset int, groups []uint64, args []*vector.Vector, after func() error) error {
 	enc, err := s.encode(args)
 	if err != nil {
 		return err
 	}
 	ae := s.ae
-	const header = kAggArgPrefixSz + kAggArgOrdinalSz
+	distinct := s.distinctEntries()
+	header := kAggArgPrefixSz + kAggArgOrdinalSz
+	if distinct {
+		header = kAggArgPrefixSz
+	}
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
@@ -58,7 +91,10 @@ func SaveEncoded(s *States, offset int, groups []uint64, args []*vector.Vector) 
 		if err != nil {
 			return err
 		}
-		if n < 0 || n > math.MaxInt-header {
+		if n < 0 {
+			continue
+		}
+		if n > math.MaxInt-header {
 			return mpool.ErrAllocationAllocatorLimit
 		}
 		x, y := ae.getXY(group - 1)
@@ -68,7 +104,9 @@ func SaveEncoded(s *States, offset int, groups []uint64, args []*vector.Vector) 
 			return err
 		}
 		binary.BigEndian.PutUint16(key[:kAggArgPrefixSz], y)
-		binary.BigEndian.PutUint32(key[kAggArgPrefixSz:header], st.argCnt[y])
+		if !distinct {
+			binary.BigEndian.PutUint32(key[kAggArgPrefixSz:header], st.argCnt[y])
+		}
 		entry, err := enc.Append(key[header:header], row)
 		if err != nil {
 			return err
@@ -76,14 +114,26 @@ func SaveEncoded(s *States, offset int, groups []uint64, args []*vector.Vector) 
 		if len(entry) != n {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		if err = st.insertPreparedArg(ae.mp, y, key[:header+n], false); err != nil {
+		if distinct {
+			err = st.fillDistinctArgInInputOrder(ae.mp, y, key[:header+n], enc.Tag(row))
+		} else {
+			err = st.insertPreparedArg(ae.mp, y, key[:header+n], false)
+		}
+		if err != nil {
 			return err
+		}
+		if after != nil {
+			if err = after(); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 // preflightEncoded reserves the arena room SaveEncoded takes for the rows.
+// Keeping distinct entries, it reserves none for an entry the group has, or
+// an earlier row of the batch brings.
 func (exec *groupAggExec) preflightEncoded(offset int, groups []uint64, vectors []*vector.Vector) error {
 	if exec.allocation == nil {
 		return nil
@@ -102,7 +152,15 @@ func (exec *groupAggExec) preflightEncoded(offset int, groups []uint64, vectors 
 	needCount := 0
 	var progress [hashmap.UnitLimit]argumentTargetProgress
 	progressCount := 0
-	const header = kAggArgPrefixSz + kAggArgOrdinalSz
+	distinct := exec.states.distinctEntries()
+	header, valueSize := kAggArgPrefixSz+kAggArgOrdinalSz, 0
+	if distinct {
+		header, valueSize = kAggArgPrefixSz, exec.aggInfo.distinctInputOrderValueSize()
+		if exec.preflightSeen == nil {
+			exec.preflightSeen = make(map[string]struct{})
+		}
+		clear(exec.preflightSeen)
+	}
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
@@ -112,15 +170,13 @@ func (exec *groupAggExec) preflightEncoded(offset int, groups []uint64, vectors 
 		if err != nil {
 			return err
 		}
-		if n < 0 || n > math.MaxInt-header {
+		if n < 0 {
+			continue
+		}
+		if n > math.MaxInt-header {
 			return mpool.ErrAllocationAllocatorLimit
 		}
 		x, y, state, err := exec.validatePreflightTarget(group)
-		if err != nil {
-			return err
-		}
-		ordinal, err := nextArgumentOrdinal(
-			&progress, &progressCount, x, y, state.argCnt[y])
 		if err != nil {
 			return err
 		}
@@ -129,7 +185,14 @@ func (exec *groupAggExec) preflightEncoded(offset int, groups []uint64, vectors 
 			return err
 		}
 		binary.BigEndian.PutUint16(key[:kAggArgPrefixSz], y)
-		binary.BigEndian.PutUint32(key[kAggArgPrefixSz:header], ordinal)
+		if !distinct {
+			ordinal, err := nextArgumentOrdinal(
+				&progress, &progressCount, x, y, state.argCnt[y])
+			if err != nil {
+				return err
+			}
+			binary.BigEndian.PutUint32(key[kAggArgPrefixSz:header], ordinal)
+		}
 		entry, err := enc.Append(key[header:header], row)
 		if err != nil {
 			return err
@@ -137,9 +200,34 @@ func (exec *groupAggExec) preflightEncoded(offset int, groups []uint64, vectors 
 		if len(entry) != n {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		if err = addArgumentChunkCapacity(&needs, &needCount, x, key[:header+n]); err != nil {
+		key = key[:header+n]
+		if distinct {
+			// The key starts with the group's row in its chunk: add the chunk.
+			seen := string(binary.BigEndian.AppendUint64(nil, uint64(x))) + string(key)
+			if _, ok := exec.preflightSeen[seen]; ok ||
+				(state.argSkl != nil && state.argSkl.Contains(key)) {
+				continue
+			}
+			exec.preflightSeen[seen] = struct{}{}
+		}
+		if err = addArgumentChunkCapacityWithValue(&needs, &needCount, x, key, valueSize); err != nil {
 			return err
 		}
 	}
 	return exec.applyArgumentChunkCapacity(&needs, needCount)
+}
+
+// EachSavedTagged is EachSaved with the tag of each entry of a column that
+// keeps distinct entries (RowEncoder.Tag), else zero.
+func (s *States) EachSavedTagged(chunk, row int, fn func(entry []byte, tag uint64) error) error {
+	info := &s.ae.aggInfo
+	st := &s.ae.state[chunk]
+	if info.preserveDistinctInputOrder {
+		return st.iterInputOrderWithValue(s.ae.mp, uint16(row), func(k, value []byte) error {
+			return fn(k[kAggArgPrefixSz:], distinctInputOrderSourceRow(value))
+		})
+	}
+	return st.iterWithValue(uint16(row), func(k, value []byte) error {
+		return fn(aggPayloadFromKeyValue(info, k, value), 0)
+	})
 }

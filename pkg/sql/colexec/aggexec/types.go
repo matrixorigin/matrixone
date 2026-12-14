@@ -312,11 +312,6 @@ type DistinctArgumentDrain interface {
 	Abort()
 }
 
-// indicate who implements the AggFuncExec interface.
-var (
-	_ AggFuncExec = &groupConcatExec{}
-)
-
 // MakeAgg is the only exporting method to create an aggregation function executor.
 func MakeAgg(
 	mg *mpool.MPool,
@@ -456,7 +451,8 @@ func makeSpecialAggExec(
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
 	case AggIdOfGroupConcat:
-		return makeGroupConcat(mp, id, isDistinct, params, GroupConcatReturnType(params), ","), true, nil
+		exec, err := makeGroupConcat(mp, id, isDistinct, params, ",")
+		return exec, true, err
 	case AggIdOfPercentileCont:
 		if len(params) != 1 {
 			return nil, true, moerr.NewInternalErrorNoCtx("percentile_cont requires one value argument")
@@ -487,18 +483,9 @@ func makeSpecialAggExec(
 // makeGroupConcat is one special case of makeMultiAgg.
 // it supports creating an aggregation function executor for special aggregation `group_concat()`.
 func makeGroupConcat(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type, result types.Type,
-	separator string) AggFuncExec {
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   result,
-		emptyNull: true,
-	}
-	return newGroupConcatExec(mp, info, separator)
+	mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type, separator string) (AggFuncExec, error) {
+	def, err := groupConcatDef(params, separator)
+	return makeDefAgg(mp, aggID, isDistinct, def, err)
 }
 
 // makeDefAgg builds the executor of a definition.

@@ -59,6 +59,8 @@ type groupAggExec struct {
 	configHash uint64
 	// saved: the definition's state is a SavedArgs column.
 	saved bool
+	// preflightSeen holds a preflight's distinct encoded entries.
+	preflightSeen map[string]struct{}
 	// spiller is the definition's runtime when it is an AggSpiller.
 	spiller AggSpiller
 }
@@ -162,6 +164,10 @@ func (exec *groupAggExec) Configure(config []byte) error {
 	if err := exec.def.Configure(config); err != nil {
 		return err
 	}
+	// The configuration may settle the result type, and how the column
+	// keeps distinct entries.
+	exec.retType = exec.def.Result
+	exec.setEncodeDistinct()
 	exec.configured, exec.configHash = true, maphash.Bytes(configSeed, config)
 	return nil
 }
@@ -234,6 +240,9 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		exec.states.encode, exec.states.distinct = def.State[0].Encode, distinct
 		distinct, opaque = false, true
 	}
+	if b, ok := def.Runtime.(interface{ bindStates(*States) }); ok {
+		b.bindStates(&exec.states)
+	}
 	exec.spiller, _ = def.Runtime.(AggSpiller)
 	exec.mp = mp
 	exec.aggInfo = aggInfo{
@@ -258,6 +267,7 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		exec.mayHoldNarrow = def.Props.NarrowState
 	}
 	exec.states.ae = &exec.aggExec
+	exec.setEncodeDistinct()
 	return exec, nil
 }
 

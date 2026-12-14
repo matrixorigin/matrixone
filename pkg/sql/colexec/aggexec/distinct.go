@@ -63,27 +63,6 @@ func (d *distinctHash) fill(group int, vs []*vector.Vector, row int) (bool, erro
 	return d.itrs[group].DetectDup(vs, row)
 }
 
-// merge was the method to merge two groups of distinct agg.
-// but distinct agg should be run in only one node and without any parallel.
-// because the distinct agg need to store all the source data to make sure the result is correct if we use parallel.
-// there is one simple example that:
-//
-//	select count(distinct a) from t;
-//	and `a` is a column with 1, 2, 3, 3, 5
-//	if we use parallel, and the data is split into two parts: [1, 2, 3] and [3, 5].
-//	once we do the merge, we will get the result 5 from (3 + 2), but the correct result should be 4 from (3 + 1).
-//	we need to loop the [3, 5] to do a new data fill to make sure the result is correct, but not do 3 + 2.
-//
-// this action to store all the source data is very expensive.
-//
-// I add this check to make sure the distinct agg is not used in parallel.
-func (d *distinctHash) merge(next *distinctHash) error {
-	if len(d.maps) > 0 || len(next.maps) > 0 {
-		return moerr.NewInternalErrorNoCtx("distinct agg should be run in only one node and without any parallel")
-	}
-	return nil
-}
-
 func (d *distinctHash) free() {
 	for _, m := range d.maps {
 		if m != nil {

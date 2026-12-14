@@ -4117,19 +4117,6 @@ func TestRemoteDistinctFloatLegacyStateKeepsLegacyWireAfterGateAdvance(t *testin
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-// GROUP_CONCAT partials carry source rows only when the statement trusts
-// their provenance.
-func TestGroupConcatSourceRowWire(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-	proc.SetGroupConcatSourceRowProvenanceTrusted(true)
-	require.True(t, groupConcatSourceRowWireEnabled(proc))
-	proc.SetGroupConcatSourceRowProvenanceTrusted(false)
-	require.False(t, groupConcatSourceRowWireEnabled(proc),
-		"independent producers must not send source ordinals")
-	require.False(t, groupConcatSourceRowWireEnabled(nil))
-}
-
 func TestJSONMinMaxGroupAndMergeGroupPhysicalSpillReload(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	aggs := []aggexec.AggFuncExecExpression{

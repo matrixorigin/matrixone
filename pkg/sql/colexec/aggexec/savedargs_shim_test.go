@@ -57,3 +57,13 @@ func mustDefExec(mp *mpool.MPool, info multiAggInfo, def *AggregateDef, err erro
 	}
 	return exec
 }
+
+func newGroupConcatExec(mp *mpool.MPool, info multiAggInfo, separator string) *groupAggExec {
+	def, err := groupConcatDef(info.argTypes, separator)
+	return mustDefExec(mp, info, def, err)
+}
+
+// gcWrap is an executor over a bare GROUP_CONCAT runtime, for its warnings.
+func gcWrap(g *groupConcat) *groupAggExec {
+	return &groupAggExec{def: &AggregateDef{Runtime: g}}
+}

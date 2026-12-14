@@ -32,22 +32,16 @@ import (
 )
 
 const (
-	AggBatchSize      = 8192
-	aggBatchSizeShift = 13 // log2(AggBatchSize)
-	aggBatchSizeMask  = AggBatchSize - 1
-	kAggArgArenaSize  = 512 * 1024
-	kAggArgPrefixSz   = 2
-	kAggArgOrdinalSz  = 4
-	magicNumber       = uint64(0xdeadbeefbeefdead)
-	spillMagicNumber  = uint64(0x4752505350494c4c) // "GRPSPILL"
-	// aggGroupConcatSourceRowTrailerMagic carries provenance independently of
-	// aggregate values. This matters for empty and NULL-only partials: their
-	// source rows still consume input ordinals even though no payload entry is
-	// present to reveal the producer namespace.
-	aggGroupConcatSourceRowTrailerMagic   = uint64(0x4147474353523131)
-	aggGroupConcatSourceRowTrailerVersion = byte(1)
-	canonicalDistinctWireTag              = int32(-1)
-	spillDistinctWireTag                  = int32(-2)
+	AggBatchSize             = 8192
+	aggBatchSizeShift        = 13 // log2(AggBatchSize)
+	aggBatchSizeMask         = AggBatchSize - 1
+	kAggArgArenaSize         = 512 * 1024
+	kAggArgPrefixSz          = 2
+	kAggArgOrdinalSz         = 4
+	magicNumber              = uint64(0xdeadbeefbeefdead)
+	spillMagicNumber         = uint64(0x4752505350494c4c) // "GRPSPILL"
+	canonicalDistinctWireTag = int32(-1)
+	spillDistinctWireTag     = int32(-2)
 )
 
 var _ [0]struct{} = [AggBatchSize & aggBatchSizeMask]struct{}{}       // mask == size-1
@@ -85,19 +79,10 @@ type aggInfo struct {
 	// keeps its group's arguments in a denseArgs, not the skiplist.
 	denseArgs bool
 	opaqueArg bool
-	// preserveDistinctInputOrder stores the first-seen ordinal in each DISTINCT
-	// saved-argument node. When distinctInputOrderSourceRow is set, the source
-	// row is kept alongside that ordinal and is carried by a negotiated opaque
-	// payload wrapper; readers still accept the legacy raw-payload form.
-	preserveDistinctInputOrder  bool
-	distinctInputOrderSourceRow bool
-	// groupConcatSourceRowState identifies the private GROUP_CONCAT payload
-	// extension. Local spill always keeps it, while group partial output enables
-	// it only after all peers support the extended wire format.
-	groupConcatSourceRowState          bool
-	groupConcatSourceRowWire           bool
-	groupConcatSourceRowTrusted        bool
-	groupConcatSourceRowProvenanceWire bool
+	// preserveDistinctInputOrder: a DISTINCT saved-argument node keeps, as
+	// its value, the ordinal of its first row and that row's tag
+	// (EncodeDistinct).
+	preserveDistinctInputOrder bool
 	// makeObject makes the object of a group of an Object state column
 	// (AggregateDef); nil when the aggregate has none.
 	makeObject func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error)
@@ -126,10 +111,7 @@ func (a *aggInfo) usesOpaqueArgEncoding() bool {
 const distinctInputOrderSourceRowSize = 8
 
 func (a *aggInfo) distinctInputOrderValueSize() int {
-	if a != nil && a.distinctInputOrderSourceRow {
-		return kAggArgOrdinalSz + distinctInputOrderSourceRowSize
-	}
-	return kAggArgOrdinalSz
+	return kAggArgOrdinalSz + distinctInputOrderSourceRowSize
 }
 
 func makeDistinctInputOrderValue(ordinal uint32, sourceRow uint64) []byte {
@@ -324,7 +306,6 @@ func (ag *aggState) writeStateArg(
 	i int32,
 	writer io.Writer,
 	info *aggInfo,
-	includeGroupConcatSourceRow bool,
 	spillWire bool,
 ) error {
 	if err := types.WriteUint32(writer, ag.argCnt[i]); err != nil {
@@ -342,13 +323,24 @@ func (ag *aggState) writeStateArg(
 		binary.BigEndian.PutUint16(lk, uint16(i))
 		binary.BigEndian.PutUint16(uk, uint16(i+1))
 		if info.preserveDistinctInputOrder {
+			// Each entry, after the tag of its first row.
 			err := ag.iterInputOrderWithValue(mp, uint16(i), func(k, value []byte) error {
-				payload, err := groupConcatStatePayloadForWire(
-					info, k[kAggArgPrefixSz:], value, includeGroupConcatSourceRow)
-				if err != nil {
+				entry := k[kAggArgPrefixSz:]
+				if err := types.WriteInt32(writer, int32(distinctInputOrderSourceRowSize+len(entry))); err != nil {
 					return err
 				}
-				if err := types.WriteSizeBytes(payload, writer); err != nil {
+				var tag [distinctInputOrderSourceRowSize]byte
+				binary.BigEndian.PutUint64(tag[:], distinctInputOrderSourceRow(value))
+				if n, err := writer.Write(tag[:]); err != nil || n != len(tag) {
+					if err == nil {
+						err = io.ErrShortWrite
+					}
+					return err
+				}
+				if n, err := writer.Write(entry); err != nil || n != len(entry) {
+					if err == nil {
+						err = io.ErrShortWrite
+					}
 					return err
 				}
 				xcnt++
@@ -404,11 +396,7 @@ func (ag *aggState) writeStateArg(
 					payload := k[kAggArgPrefixSz:]
 					if spillWire && info.isDistinct &&
 						!info.preserveDistinctInputOrder {
-						canonical, err := groupConcatStateArgumentForWire(
-							info, payload, nil, includeGroupConcatSourceRow)
-						if err != nil {
-							return err
-						}
+						canonical := payload
 						legacy := canonical
 						if len(stored) != 0 {
 							legacy = stored
@@ -419,11 +407,6 @@ func (ag *aggState) writeStateArg(
 						}
 						xcnt++
 						continue
-					}
-					payload, err := groupConcatStateArgumentForWire(
-						info, payload, nil, includeGroupConcatSourceRow)
-					if err != nil {
-						return err
 					}
 					if usesCanonicalDistinctWire(info) {
 						if err := writeCanonicalDistinctWirePayload(writer, payload); err != nil {
@@ -649,21 +632,14 @@ func (ag *aggState) readStateArg(
 					"aggregate DISTINCT argument without its canonical key")
 			}
 			if info.preserveDistinctInputOrder {
-				sourceRow := uint64(0)
-				if info.distinctInputOrderSourceRow {
-					payload, decodedSourceRow, decodeErr := decodeGroupConcatSourcePayload(
-						kbuf[kAggArgPrefixSz:])
-					if decodeErr != nil {
-						return decodeErr
-					}
-					sourceRow = decodedSourceRow
-					if len(payload) != wireSize {
-						copy(kbuf[kAggArgPrefixSz:], payload)
-						kbuf = kbuf[:kAggArgPrefixSz+len(payload)]
-					}
+				// The entry follows the tag of its first row.
+				if wireSize < distinctInputOrderSourceRowSize {
+					return moerr.NewInvalidInputNoCtx("invalid aggregate argument size")
 				}
-				err = ag.insertArgValue(
-					mp, kbuf, makeDistinctInputOrderValue(ui, sourceRow))
+				tag := binary.BigEndian.Uint64(kbuf[kAggArgPrefixSz:])
+				copy(kbuf[kAggArgPrefixSz:], kbuf[kAggArgPrefixSz+distinctInputOrderSourceRowSize:])
+				kbuf = kbuf[:len(kbuf)-distinctInputOrderSourceRowSize]
+				err = ag.insertArgValue(mp, kbuf, makeDistinctInputOrderValue(ui, tag))
 			} else {
 				err = ag.insertArgValueWithInserter(mp, kbuf, nil, &inserter)
 			}
@@ -871,7 +847,7 @@ func (ag *aggState) writeStateToBuf(mp *mpool.MPool, info *aggInfo, flags []uint
 		for i := range flags {
 			if flags[i] != 0 {
 				if err := ag.writeStateArg(
-					mp, int32(i), writer, info, info.groupConcatSourceRowWire, false); err != nil {
+					mp, int32(i), writer, info, false); err != nil {
 					return err
 				}
 			}
@@ -931,7 +907,7 @@ func (ag *aggState) writeSpillStateRows(
 		return 0, moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 	}
 	for _, row := range rows {
-		if err := ag.writeStateArg(mp, int32(row), writer, info, true, true); err != nil {
+		if err := ag.writeStateArg(mp, int32(row), writer, info, true); err != nil {
 			return 0, err
 		}
 	}
@@ -1058,7 +1034,7 @@ func (ag *aggState) writeAllStatesToBuf(
 		}
 		for i := range ag.length {
 			if err := ag.writeStateArg(
-				mp, int32(i), writer, info, info.groupConcatSourceRowWire, false); err != nil {
+				mp, int32(i), writer, info, false); err != nil {
 				return err
 			}
 		}
@@ -2315,10 +2291,6 @@ func (ae *aggExec) saveIntermediateResult(
 			return err
 		}
 	}
-	if err := ae.writeGroupConcatSourceRowTrailer(writer); err != nil {
-		return err
-	}
-
 	if err := types.WriteUint64(writer, magic); err != nil {
 		return err
 	}
@@ -2418,49 +2390,11 @@ func (ae *aggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) er
 		ae.mp, writer, &ae.aggInfo); err != nil {
 		return err
 	}
-	if err := ae.writeGroupConcatSourceRowTrailer(writer); err != nil {
-		return err
-	}
-
 	if err := types.WriteUint64(writer, magic); err != nil {
 		return err
 	}
 
 	return nil
-}
-
-func writeAggBinaryStringByte(writer io.Writer, value byte) error {
-	var encoded [1]byte
-	encoded[0] = value
-	written, err := writer.Write(encoded[:])
-	if err != nil {
-		return err
-	}
-	if written != len(encoded) {
-		return io.ErrShortWrite
-	}
-	return nil
-}
-
-// writeGroupConcatSourceRowTrailer records whether source-row metadata in a
-// partial aggregate is statement-global. It is a negotiated v66 trailer and
-// is deliberately emitted even when the state has no non-NULL values.
-func (ae *aggExec) writeGroupConcatSourceRowTrailer(writer io.Writer) error {
-	if ae == nil || writer == nil || !ae.aggInfo.groupConcatSourceRowState ||
-		!ae.aggInfo.groupConcatSourceRowProvenanceWire {
-		return nil
-	}
-	if err := types.WriteUint64(writer, aggGroupConcatSourceRowTrailerMagic); err != nil {
-		return err
-	}
-	if err := writeAggBinaryStringByte(writer, aggGroupConcatSourceRowTrailerVersion); err != nil {
-		return err
-	}
-	value := byte(0)
-	if ae.aggInfo.groupConcatSourceRowTrusted {
-		value = 1
-	}
-	return writeAggBinaryStringByte(writer, value)
 }
 
 func checkAggStateMagic(reader io.Reader) error {
@@ -2581,41 +2515,6 @@ func (ae *aggExec) readTrailerAndMagic(reader io.Reader, mp *mpool.MPool) error 
 	marker, err := types.ReadUint64(reader)
 	if err != nil {
 		return err
-	}
-	// A group-concat partial without an explicit v66 trailer is legacy or
-	// otherwise untrusted. Set this before reading any optional trailer so an
-	// executor reused across generations cannot retain a previous decision.
-	if ae.aggInfo.groupConcatSourceRowState {
-		ae.aggInfo.groupConcatSourceRowTrusted = false
-	}
-	if marker != magicNumber && marker != aggGroupConcatSourceRowTrailerMagic {
-		return moerr.NewInvalidInputNoCtxf(
-			"invalid aggregate state magic number %d", marker)
-	}
-	if marker == aggGroupConcatSourceRowTrailerMagic {
-		if !ae.aggInfo.groupConcatSourceRowState {
-			return moerr.NewInvalidInputNoCtx(
-				"group_concat source-row trailer on non-group-concat aggregate")
-		}
-		version, err := types.ReadByte(reader)
-		if err != nil {
-			return err
-		}
-		if version != aggGroupConcatSourceRowTrailerVersion {
-			return moerr.NewInvalidInputNoCtx("invalid group_concat source-row trailer version")
-		}
-		trusted, err := types.ReadByte(reader)
-		if err != nil {
-			return err
-		}
-		if trusted > 1 {
-			return moerr.NewInvalidInputNoCtx("invalid group_concat source-row trust marker")
-		}
-		ae.aggInfo.groupConcatSourceRowTrusted = trusted == 1
-		marker, err = types.ReadUint64(reader)
-		if err != nil {
-			return err
-		}
 	}
 	if marker != magicNumber {
 		return moerr.NewInvalidInputNoCtxf(
@@ -3242,23 +3141,6 @@ func (ae *aggExec) bulkFillDistinctArgs(
 	for offset := 0; offset < length; offset += hashmap.UnitLimit {
 		n := min(hashmap.UnitLimit, length-offset)
 		if err := ae.batchFillArgs(offset, groups[:n], vectors, true); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (ae *aggExec) batchFillOpaqueArgs(offset int, groups []uint64, payloads [][]byte, distinct bool) error {
-	_ = offset
-	if len(groups) != len(payloads) {
-		return moerr.NewInternalErrorNoCtx("batchFillOpaqueArgs: groups and payloads length mismatch")
-	}
-	for i, group := range groups {
-		if group == GroupNotMatched || payloads[i] == nil {
-			continue
-		}
-		x, y := ae.getXY(group - 1)
-		if err := ae.state[x].fillArg(ae.mp, y, payloads[i], distinct); err != nil {
 			return err
 		}
 	}
