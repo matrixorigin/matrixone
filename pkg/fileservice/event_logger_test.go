@@ -16,11 +16,14 @@ package fileservice
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestEventLogger(t *testing.T) {
@@ -114,23 +117,24 @@ func BenchmarkEventLogger(b *testing.B) {
 }
 
 func TestSlowReadSamplerConcurrent(t *testing.T) {
-	now := time.Now()
-	limiter := slowReadSampler{start: now}
-	var accepted atomic.Int32
-	var wg sync.WaitGroup
-	for range 64 {
-		wg.Go(func() {
-			if limiter.allow(now) {
-				accepted.Add(1)
-			}
-		})
-	}
-	wg.Wait()
-	if n := accepted.Load(); n != 1 {
-		t.Fatalf("accepted %d events at one instant", n)
-	}
-	if limiter.allow(now.Add(100*time.Millisecond-1)) || !limiter.allow(now.Add(100*time.Millisecond)) {
-		t.Fatal("expected a new sample exactly at 100ms")
+	sampler := newSlowReadSampler()
+	for _, budget := range []*slowReadBudget{&sampler.ordinary, &sampler.severe, &sampler.failed, &sampler.canceled, &sampler.deadline} {
+		var accepted atomic.Int32
+		var wg sync.WaitGroup
+		for range 64 {
+			wg.Go(func() {
+				if budget.allow(0) {
+					accepted.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		if n := accepted.Load(); n != 1 {
+			t.Fatalf("%s accepted %d events at one instant", budget.class, n)
+		}
+		if budget.allow(100*time.Millisecond-1) || !budget.allow(100*time.Millisecond) {
+			t.Fatalf("%s expected a new sample exactly at 100ms", budget.class)
+		}
 	}
 }
 
@@ -142,32 +146,44 @@ func (a *slowReadArg) String() string {
 }
 
 func TestSlowReadLogBudget(t *testing.T) {
+	sampler := newSlowReadSampler()
+	if sampler.budget(5*time.Second-1, nil) != &sampler.ordinary || sampler.budget(5*time.Second, nil) != &sampler.severe {
+		t.Fatal("severe read boundary must be inclusive at 5s")
+	}
 	for _, tc := range []struct {
-		name         string
-		elapsed      time.Duration
-		err          error
-		cancel, want bool
+		budget  *slowReadBudget
+		elapsed time.Duration
+		err     error
+		cancel  bool
 	}{
-		{"ordinary", time.Second, nil, false, false},
-		{"slow", 5 * time.Second, nil, false, true},
-		{"error", time.Second, io.ErrUnexpectedEOF, false, true},
-		{"canceled", time.Second, nil, true, true},
+		{&sampler.ordinary, time.Second, nil, false},
+		{&sampler.severe, 100 * time.Second, nil, false},
+		{&sampler.failed, 10 * time.Second, io.ErrUnexpectedEOF, false},
+		{&sampler.canceled, time.Second, nil, true},
+		{&sampler.deadline, 100 * time.Second, errors.Join(context.DeadlineExceeded, io.EOF), false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(WithEventLogger(t.Context()))
-			defer cancel()
-			if tc.cancel {
+		t.Run(tc.budget.class, func(t *testing.T) {
+			before := testutil.ToFloat64(tc.budget.suppressed)
+			for _, want := range []bool{true, false} {
+				ctx, cancel := context.WithCancel(WithEventLogger(t.Context()))
+				if tc.cancel {
+					cancel()
+				}
+				logger := ctx.Value(EventLoggerKey).(*eventLogger)
+				logger.begin = time.Now().Add(-tc.elapsed)
+				var arg slowReadArg
+				LogEvent(ctx, str_to_cache_data_begin, &arg)
+				if !want {
+					tc.budget.next.Store(int64(time.Hour))
+				}
+				logSlowEvent(ctx, 500*time.Millisecond, sampler, tc.err)
 				cancel()
+				if arg.formatted != want || !logger.closed || logger.events != nil {
+					t.Fatalf("formatted=%t want=%t closed=%t retained=%t", arg.formatted, want, logger.closed, logger.events != nil)
+				}
 			}
-			logger := ctx.Value(EventLoggerKey).(*eventLogger)
-			logger.begin = time.Now().Add(-tc.elapsed)
-			var arg slowReadArg
-			LogEvent(ctx, str_to_cache_data_begin, &arg)
-			limiter := slowReadSampler{start: time.Now()}
-			limiter.next.Store(int64(time.Hour))
-			logSlowEvent(ctx, 500*time.Millisecond, &limiter, tc.err)
-			if arg.formatted != tc.want || !logger.closed || logger.events != nil {
-				t.Fatalf("formatted=%t closed=%t retained=%t", arg.formatted, logger.closed, logger.events != nil)
+			if delta := testutil.ToFloat64(tc.budget.suppressed) - before; delta != 1 {
+				t.Fatalf("suppressed %v traces, want 1", delta)
 			}
 		})
 	}
