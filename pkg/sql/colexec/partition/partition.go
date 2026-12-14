@@ -75,6 +75,13 @@ func (partition *Partition) Prepare(proc *process.Process) (err error) {
 
 	// A literal cannot distinguish rows across batches. Runtime constant
 	// vectors can differ between batches and still need a comparator.
+	// Reset retains prepared keys. A failed Prepare must leave none to reuse.
+	defer func() {
+		if err != nil {
+			ctr.freeExes()
+			ctr.compares = nil
+		}
+	}()
 	ctr.executors = make([]colexec.ExpressionExecutor, 0, len(partition.OrderBySpecs))
 	ctr.compares = make([]compare.Compare, 0, len(partition.OrderBySpecs))
 	for _, spec := range partition.OrderBySpecs {

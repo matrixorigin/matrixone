@@ -169,3 +169,27 @@ func TestLiteralPartitionKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareRetryAfterInvalidPartitionKey(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	arg := &Partition{OrderBySpecs: []*plan.OrderBySpec{
+		{Expr: newExpression(0, types.T_int32)},
+		{Expr: newExpression(1, types.T_any)},
+	}}
+	defer func() {
+		arg.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	}()
+	for range 2 {
+		err := arg.Prepare(proc)
+		require.Error(t, err)
+		require.Nil(t, arg.ctr.executors)
+		require.Nil(t, arg.ctr.compares)
+		arg.Reset(proc, true, err)
+	}
+	arg.OrderBySpecs[1].Expr = newExpression(1, types.T_int32)
+	require.NoError(t, arg.Prepare(proc))
+	require.Len(t, arg.ctr.executors, 2)
+	require.Len(t, arg.ctr.compares, 2)
+}

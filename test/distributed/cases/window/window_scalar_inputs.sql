@@ -53,5 +53,8 @@ select row_number() over(order by (select null)) as rn from src where id<0;
 select id,sum(v),sum(sum(v)) over(order by (select max(v) from src)) as total
 from src group by id order by id;
 
+select id,v,count((select cast(null as signed))) over(partition by id) as n from src order by id,v;
+select id,v,sum(case when id<0 then (select v from src) else v end) over(partition by id) as s from src order by id,v;
+select id,v,sum(case when id=2 then (select v from src) else v end) over(partition by id) as s from src order by id,v;
 drop database window_scalar_inputs;
 show databases like 'window_scalar_inputs';

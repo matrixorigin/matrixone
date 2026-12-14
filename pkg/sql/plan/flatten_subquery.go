@@ -1024,7 +1024,8 @@ func (builder *QueryBuilder) flattenSubquery(
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
-	conditionalScalar := selective && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated
+	// Even an uncorrelated scalar can raise a cardinality error in an unused arm.
+	conditionalScalar := selective && subquery.Typ == plan.SubqueryRef_SCALAR && (subCtx.isCorrelated || !subCtx.hasSingleRow)
 	if scalarAggregate {
 		// Pull-up groups all inner keys, even those absent from the outer
 		// input. A fallible aggregate must see only keys requested by an

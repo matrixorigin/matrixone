@@ -1077,7 +1077,9 @@ func (ctr *container) evalAggVector(bat *batch.Batch, proc *process.Process) (er
 			}
 
 			if ctr.aggVecs[i].Vec[j] != nil {
-				ctr.aggVecs[i].Vec[j].CleanOnlyData()
+				// A constant NULL has no payload. Reset its logical length and
+				// class too before appending the next partition.
+				ctr.aggVecs[i].Vec[j].ResetWithSameType()
 				if err = ctr.aggVecs[i].Vec[j].UnionBatch(vec, 0, vec.Length(), nil, proc.Mp()); err != nil {
 					return err
 				}
