@@ -37,10 +37,13 @@ const (
 
 // EmbeddedExportProfile is copied into a Candidate before validation. Its
 // private field cannot be changed by a caller between validation and Build.
-type EmbeddedExportProfile struct{ exactDecimalV1 bool }
+type EmbeddedExportProfile struct{ exactDecimalV1, generalCI bool }
 
 func NewEmbeddedExportProfile(capabilities uint64) EmbeddedExportProfile {
-	return EmbeddedExportProfile{exactDecimalV1: capabilities&MOExactDecimalV1Capability != 0}
+	return EmbeddedExportProfile{
+		exactDecimalV1: capabilities&MOExactDecimalV1Capability != 0,
+		generalCI:      capabilities&MOGeneralCICapability != 0,
+	}
 }
 
 func (p EmbeddedExportProfile) Name() string {
