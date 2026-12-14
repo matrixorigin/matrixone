@@ -36,10 +36,9 @@ var (
 )
 
 type tableLockHolder struct {
-	tableKeys  map[uint64]*cowSlice
-	tableBinds map[uint64]pb.LockTable
-	// A transaction must not mix proxy representatives and direct ownership for a table.
-	proxyOwnerOnly map[uint64]bool
+	tableKeys   map[uint64]*cowSlice
+	tableBinds  map[uint64]pb.LockTable
+	proxyRoutes map[uint64]proxyRoute
 	// uncertainLockKeys contains rows recorded only because a remote Lock
 	// response failed. They remain in tableKeys for conservative cleanup, but
 	// do not prove that this transaction holds the row for deadlock detection.
