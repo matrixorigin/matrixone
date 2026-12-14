@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -246,6 +247,19 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScopeReuseDropsBlockAggregates(t *testing.T) {
+	// The next snapshot may have only in-memory rows, so no new partials
+	// will overwrite the previous execution's MAX and COUNT.
+	merge := &group.MergeGroup{
+		PartialResults:     []any{types.Decimal64(42), int64(2)},
+		PartialResultTypes: []types.T{types.T_decimal64, types.T_int64},
+	}
+	s := &Scope{RootOp: merge}
+	require.NoError(t, s.resetForReuse(&Compile{}))
+	require.Nil(t, merge.PartialResults)
+	require.Nil(t, merge.PartialResultTypes)
 }
 
 func TestScopeAggOptimizeWithSeparateAggregateKeepsInput(t *testing.T) {
