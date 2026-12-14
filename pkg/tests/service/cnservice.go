@@ -87,7 +87,8 @@ func (c *cnService) Close() error {
 	c.Lock()
 	defer c.Unlock()
 
-	if c.status == ServiceStarted {
+	// Construction already owns the engine and its GC pool, even before Start.
+	if c.status == ServiceInitialized || c.status == ServiceStarted {
 		err := c.svc.Close()
 		c.cancel()
 		// CN shutdown is terminal even when draining the GC pool timed out.

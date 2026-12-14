@@ -932,3 +932,33 @@ func TestNewClusterCloseAfterCNDrainTimeout(t *testing.T) {
 	require.NoError(t, c.Close())
 	require.Equal(t, 2, cancels)
 }
+
+type batchCN struct {
+	cnservice.Service
+	startErr, closeErr error
+	starts, closes     int
+}
+
+func (s *batchCN) Start() error { s.starts++; return s.startErr }
+func (s *batchCN) Close() error { s.closes++; return s.closeErr }
+
+func TestNewClusterPartialCNStart(t *testing.T) {
+	startErr := errors.New("second CN failed")
+	services := []*batchCN{{closeErr: ants.ErrTimeout}, {startErr: startErr}, {}}
+	batch := make([]CNService, 0, len(services))
+	cancels := 0
+	for _, svc := range services {
+		batch = append(batch, &cnService{status: ServiceInitialized, svc: svc, cancel: func() { cancels++ }})
+	}
+	err := startCNBatch(batch)
+	require.ErrorIs(t, err, startErr)
+	require.ErrorIs(t, err, ants.ErrTimeout)
+	require.Equal(t, 3, cancels)
+	for i, cs := range batch {
+		require.Equal(t, []int{1, 1, 0}[i], services[i].starts)
+		require.Equal(t, ServiceClosed, cs.Status())
+		require.NoError(t, cs.Close())
+		require.Equal(t, 1, services[i].closes)
+	}
+	require.Equal(t, 3, cancels)
+}

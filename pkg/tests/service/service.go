@@ -1291,12 +1291,7 @@ func (c *testCluster) StartCNServices(n int) error {
 	c.buildCNConfigs(n)
 	c.initCNServices(c.fileservices, offset)
 
-	for _, cs := range c.cn.svcs[offset:] {
-		if err := cs.Start(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return startCNBatch(c.cn.svcs[offset:])
 }
 
 func (c *testCluster) NewNetworkPartition(
@@ -1552,12 +1547,19 @@ func (c *testCluster) startLogServices(ctx context.Context) error {
 func (c *testCluster) startCNServices(ctx context.Context) error {
 	c.initCNServices(c.fileservices, 0)
 
-	for _, cs := range c.cn.svcs {
+	return startCNBatch(c.cn.svcs)
+}
+
+// Only roll back the newly constructed batch. Older CNs may still be serving.
+func startCNBatch(services []CNService) error {
+	for _, cs := range services {
 		if err := cs.Start(); err != nil {
+			for _, sibling := range services {
+				err = errors.Join(err, sibling.Close())
+			}
 			return err
 		}
 	}
-
 	return nil
 }
 
