@@ -85,8 +85,16 @@ func (operand integerDomainOperand) value(row uint64) (types.Decimal128, bool) {
 	return types.Decimal128{B0_63: v}, null
 }
 
+func mixedUnsignedPlusFn(p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, selected *FunctionSelectList) error {
+	return checkedIntegerArithmetic[uint64](p, r, proc, n, selected, "+", types.Decimal128.Add128)
+}
+
 func mixedUnsignedMinusFn(p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, selected *FunctionSelectList) error {
 	return checkedIntegerArithmetic[uint64](p, r, proc, n, selected, "-", types.Decimal128.Sub128)
+}
+
+func mixedUnsignedMultiFn(p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, selected *FunctionSelectList) error {
+	return checkedIntegerArithmetic[uint64](p, r, proc, n, selected, "*", types.Decimal128.Mul128)
 }
 
 func signedUnsignedMinusFn(p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, selected *FunctionSelectList) error {
