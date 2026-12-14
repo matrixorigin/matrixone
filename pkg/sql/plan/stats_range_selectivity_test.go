@@ -426,6 +426,12 @@ func TestRangeSelectivityRoundedStatsBounds(t *testing.T) {
 		{"rounded max, greater", ">", base, base, base, true, 0.1},
 		{"rounded max, at most", "<=", base, base, base, true, 0.1},
 		{"rounded min, less", "<", base, base, base, true, 0.1},
+		{"provably full: only 2^53 and 2^53+1 round to 2^53", ">=", base, base, base - 1, true, 1},
+		{"provably empty below a rounded max", "<=", base, base, base - 1, true, 0.00000001},
+		{"provably full, negative", "<=", -base, -base, -base + 1, true, 1},
+		{"provably empty, negative", ">=", -base, -base, -base + 1, true, 0.00000001},
+		{"2^53+2 stands only for itself", ">", base + 2, base + 2, base + 2, true, 0.00000001},
+		{"2^53+2 stands only for itself, inclusive", ">=", base + 2, base + 2, base + 2, true, 1},
 		{"control: past the rounding, greater", ">", base, base, base + 2, true, 0.00000001},
 		{"control: past the rounding, less", "<", base, base, base + 2, true, 1},
 		{"control: exact pair below 2^53", ">", base - 2, base - 1, base - 2, true, 0.5},
@@ -472,5 +478,12 @@ func TestEstimateConjunctiveRangeRoundedLiteral(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, tc.want, got)
 		})
+	}
+	// Two bounds with one float64: the exact, stronger literal decides; the weaker one does
+	// not make the merged bound inexact. d < 0.1 keeps none of the rows, all 0.1.
+	for _, order := range [][2]int64{{tenth, tenth + 1}, {tenth + 1, tenth}} {
+		got, ok := estimateConjunctiveRangeSelectivity([]*planpb.Expr{less(order[0]), less(order[1])}, builder)
+		require.True(t, ok)
+		require.Equal(t, 0.00000001, got, "bounds %v", order)
 	}
 }
