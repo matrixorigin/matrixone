@@ -495,9 +495,9 @@ func TestUnixTimestampTypedTimestampPreservesFraction(t *testing.T) {
 	fcTC = NewFunctionTestCase(
 		proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{ts0}, nil),
+			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{ts0, types.UnixToTimestamp(-1)}, nil),
 		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1709251199}, []bool{false}),
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1709251199, 0}, []bool{false, false}),
 		builtInUnixTimestamp,
 	)
 	succeed, info = fcTC.RunAndFree()
@@ -525,12 +525,28 @@ func TestUnixTimestampTypedTimestampDecimalNulls(t *testing.T) {
 			types.New(types.T_decimal128, 38, 6),
 			false,
 			[]types.Decimal128{{}, {}, {B0_63: 1}, {}},
-			[]bool{true, false, false, true},
+			[]bool{false, false, false, true},
 		),
 		builtInUnixTimestamp,
 	)
 	succeed, info := fcTC.RunAndFree()
 	require.True(t, succeed, info)
+}
+
+func TestUnixTimestampDecimalEpochBoundary(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	check := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{
+			"1969-12-31 23:59:58.999999", "1969-12-31 23:59:59.999999",
+			"1970-01-01 00:00:00.000000", "1970-01-01 00:00:00.000001", "invalid",
+		}, nil),
+	}, NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false,
+		[]types.Decimal128{{}, {}, {}, {B0_63: 1}, {}},
+		[]bool{false, false, false, false, true}), builtInUnixTimestampVarcharToDecimal128)
+	ok, info := check.RunAndFree()
+	require.True(t, ok, info)
 }
 
 func TestUnixTimestampNoArgReturnsCurrentSecond(t *testing.T) {

@@ -9441,7 +9441,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 2,
 				args:       []types.T{types.T_float64},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
+					return types.T_datetime.ToTypeWithScale(6)
 				},
 				newOp: func() executeLogicOfOverload {
 					return FromUnixTimeFloat64
@@ -9453,7 +9453,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					// Native clients use the declared scale for the round trip.
 					if exactUnixTimeFraction(parameters) {
-						return types.New(types.T_datetime, 0, 6)
+						return types.New(types.T_datetime, 0, parameters[0].Scale)
 					}
 					return types.T_datetime.ToType()
 				},
@@ -10761,7 +10761,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				args:       []types.T{types.T_timestamp},
 				retType: func(parameters []types.Type) types.Type {
 					if len(parameters) > 0 && parameters[0].Scale > 0 {
-						return types.New(types.T_decimal128, 38, 6)
+						return types.New(types.T_decimal128, 38, min(parameters[0].Scale, 6))
 					}
 					return types.T_int64.ToType()
 				},
@@ -11224,12 +11224,27 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 
 // UNIX_TIMESTAMP emits elapsed microseconds. Prefer exact arithmetic for
 // fractions that fit in DATETIME, retaining the existing rounding policy for
-// higher precision decimals and the formatted two-argument overloads.
+// higher precision decimals.
 func exactUnixTimeFraction(inputs []types.Type) bool {
-	return len(inputs) == 1 && inputs[0].Oid.IsDecimal() && inputs[0].Scale > 0 && inputs[0].Scale <= 6
+	return len(inputs) > 0 && inputs[0].Oid.IsDecimal() && inputs[0].Scale > 0 && inputs[0].Scale <= 6
 }
 
 func fromUnixTimeTypeCheck(overloads []overload, inputs []types.Type) checkResult {
+	// Quoted values and prepared parameters can carry all six fractional
+	// digits. An integer cast rejects them and a double loses precision at
+	// the last representable second.
+	if len(inputs) > 0 {
+		switch inputs[0].Oid {
+		case types.T_char, types.T_varchar, types.T_text:
+			targets := append([]types.Type(nil), inputs...)
+			targets[0] = types.T_decimal256.ToTypeWithScale(6)
+			match := fixedTypeMatch(overloads, targets)
+			if match.status == succeedMatched {
+				return newCheckResultWithCast(match.idx, targets)
+			}
+			return match
+		}
+	}
 	if exactUnixTimeFraction(inputs) {
 		for i, candidate := range overloads {
 			if len(candidate.args) == len(inputs) && candidate.args[0] == types.T_decimal256 {

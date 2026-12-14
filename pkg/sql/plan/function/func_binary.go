@@ -5807,13 +5807,24 @@ func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec i
 	if err != nil {
 		return 0, 0, false, err
 	}
-	if sec == maxUnixTimestampInt && nsec > 0 {
+	if sec == maxUnixTimestampInt && nsec > 999_999_000 {
 		return 0, 0, false, nil
 	}
 	return sec, nsec, true, nil
 }
 
+func validFloatUnixTime(value float64, scale int32) bool {
+	// Wider decimals retain their existing limit on the floating-point
+	// fallback path. The implicit cast preserves their original scale.
+	if scale > 6 {
+		return value >= 0 && value <= maxUnixTimestampInt
+	}
+	// The final microsecond rounds up to the next second in float64.
+	return value >= 0 && value < maxUnixTimestampInt+1
+}
+
 func FromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+	scale := ivecs[0].GetType().Scale
 	rs := vector.MustFunctionResult[types.Datetime](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[0])
 	rs.TempSetType(types.New(types.T_datetime, 0, 6))
@@ -5821,7 +5832,7 @@ func FromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWra
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
 
-		if null || (v < 0 || v > maxUnixTimestampInt) {
+		if null || !validFloatUnixTime(v, scale) {
 			if err = rs.Append(d, true); err != nil {
 				return err
 			}
@@ -5839,7 +5850,7 @@ func FromUnixTimeDecimal256(ivecs []*vector.Vector, result vector.FunctionResult
 	rs := vector.MustFunctionResult[types.Datetime](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](ivecs[0])
 	scale := ivecs[0].GetType().Scale
-	rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	rs.TempSetType(types.New(types.T_datetime, 0, min(scale, 6)))
 	var d types.Datetime
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
@@ -5930,6 +5941,7 @@ func FromUnixTimeFloat64Format(ivecs []*vector.Vector, result vector.FunctionRes
 		return moerr.NewInvalidArg(proc.Ctx, "from_unixtime format", "not constant")
 	}
 
+	scale := ivecs[0].GetType().Scale
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[0])
 	formatMask, null1 := vector.GenerateFunctionStrParameter(ivecs[1]).GetStrValue(0)
@@ -5939,7 +5951,7 @@ func FromUnixTimeFloat64Format(ivecs []*vector.Vector, result vector.FunctionRes
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
 
-		if null || (v < 0 || v > maxUnixTimestampInt) || null1 {
+		if null || !validFloatUnixTime(v, scale) || null1 {
 			if err = rs.AppendBytes(nil, true); err != nil {
 				return err
 			}

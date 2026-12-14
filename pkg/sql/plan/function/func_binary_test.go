@@ -3550,12 +3550,12 @@ func initFromUnixTimeTestCase(t *testing.T) []tcTemp {
 			typ:  types.T_float64,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1451606400.999999},
-					[]bool{false}),
+					[]float64{1451606400.999999, 32536771199.5, 32536771200},
+					nil),
 			},
-			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
-				[]types.Datetime{d3},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false,
+				[]types.Datetime{d3, mustDatetimeForUnixTime(t, "3001-01-18 23:59:59.5"), 0},
+				[]bool{false, false, true}),
 		},
 		{
 			info: "test from unix time decimal256",
@@ -3574,12 +3574,20 @@ func initFromUnixTimeTestCase(t *testing.T) []tcTemp {
 			typ:  types.T_decimal256,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.New(types.T_decimal256, 65, 6),
-					[]types.Decimal256{mustDecimal256ForUnixTime(t, "32536771198.999999", 6)},
-					[]bool{false}),
+					[]types.Decimal256{
+						mustDecimal256ForUnixTime(t, "32536771198.999999", 6),
+						mustDecimal256ForUnixTime(t, "32536771199.000001", 6),
+						mustDecimal256ForUnixTime(t, "32536771199.999999", 6),
+						mustDecimal256ForUnixTime(t, "32536771200.000000", 6),
+					}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
-				[]types.Datetime{mustDatetimeForUnixTime(t, "3001-01-18 23:59:58.999999")},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false,
+				[]types.Datetime{
+					mustDatetimeForUnixTime(t, "3001-01-18 23:59:58.999999"),
+					mustDatetimeForUnixTime(t, "3001-01-18 23:59:59.000001"),
+					mustDatetimeForUnixTime(t, "3001-01-18 23:59:59.999999"),
+					0,
+				}, []bool{false, false, false, true}),
 		},
 		{
 			info: "test from unix time float64",
