@@ -87,6 +87,9 @@ func TestQualifiedTableBindingNamespaces(t *testing.T) {
 			ctx.lower = tc.lower
 			binding := &Binding{db: tc.bindingDB, table: "r"}
 			ctx.bindingByTable["r"] = binding
+			if tc.bindingDB == "" {
+				require.Same(t, binding, (&baseBinder{}).resolveTableBinding(ctx, tc.refDB, "r"))
+			}
 			if tc.match {
 				require.Same(t, binding, ctx.resolveTableBinding(tree.NewCStr(tc.refDB, tc.lower).Compare(), "r"))
 			} else {

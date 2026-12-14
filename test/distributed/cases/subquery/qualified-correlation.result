@@ -43,6 +43,8 @@ select id from order_view where exists (select 1 from corr_src.order_view where 
 2
 select id from orders where exists (select 1 from (select id from corr_src.orders) orders where corr_dst.orders.id=orders.id) order by id;
 ➤ id[4,32,0]  𝄀
-2
+1  𝄀
+2  𝄀
+3
 drop database corr_src;
 drop database corr_dst;

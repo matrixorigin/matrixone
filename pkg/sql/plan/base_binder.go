@@ -1981,6 +1981,11 @@ func (b *baseBinder) numericColumnTypeInContext(
 }
 
 func (b *baseBinder) resolveTableBinding(ctx *BindContext, db, table string) *Binding {
+	// A derived alias shadows outer named columns even when qualified.
+	// Keep database matching strict for physical tables and star expansion.
+	if local := ctx.bindingByTable[table]; local != nil && local.db == "" {
+		return local
+	}
 	binding := ctx.resolveTableBinding(db, table)
 	if binding == nil && db == "" && ctx.remapOption != nil && b.builder != nil {
 		return ctx.resolveTableBinding(b.builder.compCtx.DefaultDatabase(), table)
