@@ -101,7 +101,7 @@ func TestODKUDirectRunsPreserveOwnerOrder(t *testing.T) {
 			child.WithBatchs([]*batch.Batch{input})
 			arg.CountMatchedNoops = true
 			var published []uint64
-			arg.PublishAffectedRows = func(n uint64) error { published = append(published, n); return nil }
+			arg.PublishAffectedRows = func(n, _, _ uint64) error { published = append(published, n); return nil }
 			require.NoError(t, arg.Prepare(proc))
 			out, err := arg.Call(proc)
 			require.NoError(t, err)
@@ -147,8 +147,11 @@ func TestODKUMixedImagesAcrossBatches(t *testing.T) {
 	}
 	mixed.Vecs[8].GetGrouping().Add(1)
 	child.WithBatchs([]*batch.Batch{odkuActionInput(t, proc, prefix), mixed})
-	var affected uint64
-	arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
+	var affected, records, duplicates uint64
+	arg.PublishAffectedRows = func(n, inputs, updated uint64) error {
+		affected, records, duplicates = n, inputs, updated
+		return nil
+	}
 	require.NoError(t, arg.Prepare(proc))
 	out, err := arg.Call(proc)
 	require.NoError(t, err)
@@ -169,6 +172,8 @@ func TestODKUMixedImagesAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, out.Batch)
 	require.EqualValues(t, 71, affected)
+	require.EqualValues(t, 68, records)
+	require.EqualValues(t, 3, duplicates)
 }
 
 func TestODKUFirstSeenUpdatesAndRepeatedTargets(t *testing.T) {
@@ -200,7 +205,7 @@ func TestODKUFirstSeenUpdatesAndRepeatedTargets(t *testing.T) {
 		}
 		child.WithBatchs([]*batch.Batch{first, second})
 		var published []uint64
-		arg.PublishAffectedRows = func(n uint64) error { published = append(published, n); return nil }
+		arg.PublishAffectedRows = func(n, _, _ uint64) error { published = append(published, n); return nil }
 		require.NoError(t, arg.Prepare(proc))
 		out, err := arg.Call(proc)
 		if fail {
@@ -278,7 +283,7 @@ func TestODKUDirectNoopMatchesNormalActions(t *testing.T) {
 					counter := &countedNoopColumn{ExpressionExecutor: arg.ctr.actions.assignments[0]}
 					arg.ctr.actions.assignments[0] = counter
 					published, publications := uint64(0), 0
-					arg.PublishAffectedRows = func(n uint64) error { published = n; publications++; return nil }
+					arg.PublishAffectedRows = func(n, _, _ uint64) error { published = n; publications++; return nil }
 					var encoded bytes.Buffer
 					for {
 						out, err := arg.Call(proc)

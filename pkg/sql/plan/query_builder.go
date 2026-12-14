@@ -2732,9 +2732,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 		var neededProj []int32
 
+		// The self-FK admission operator reads the full positional suffix
+		// of its projector, including columns not needed by the writer.
+		admission := node.UpdateCountCtx != nil && node.UpdateCountCtx.Column >= 0
 		for i, expr := range node.ProjectList {
 			globalRef := [2]int32{projectTag, int32(i)}
-			if colRefCnt[globalRef] == 0 {
+			if !admission && colRefCnt[globalRef] == 0 {
 				continue
 			}
 
@@ -3332,7 +3335,7 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 		node.Children[i] = builder.removeUnnecessaryProjections(childID)
 	}
 
-	if node.NodeType != plan.Node_PROJECT {
+	if node.NodeType != plan.Node_PROJECT || node.UpdateCountCtx != nil {
 		return nodeID
 	}
 	childNodeID := node.Children[0]

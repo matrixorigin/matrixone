@@ -161,8 +161,11 @@ func TestODKURepeatedInsertKeyAcrossBatches(t *testing.T) {
 	mixed := odkuActionInput(t, proc, [][9]int64{{6, 60, 1, 6}, {8, 80, 2, 7, 8, 0, 8, 80, 10}, {5, 50, 99, 8}})
 	batch.SetLength(mixed, 2)
 	child.WithBatchs([]*batch.Batch{first, second, mixed})
-	var affected uint64
-	arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
+	var affected, records, duplicates uint64
+	arg.PublishAffectedRows = func(n, inputs, updated uint64) error {
+		affected, records, duplicates = n, inputs, updated
+		return nil
+	}
 	require.NoError(t, arg.Prepare(proc))
 	out, err := arg.Call(proc)
 	require.NoError(t, err)
@@ -172,6 +175,8 @@ func TestODKURepeatedInsertKeyAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, out.Batch)
 	require.Equal(t, uint64(10), affected)
+	require.EqualValues(t, 7, records)
+	require.EqualValues(t, 3, duplicates)
 }
 
 func TestODKURepeatedKeyAtCapacityNeedsNoHashGrowth(t *testing.T) {
@@ -329,7 +334,7 @@ func TestODKUBulkAdmissionFailureAfterKeyClaims(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(input.Vecs[2], make([]byte, 256<<10), false, proc.Mp()))
 			}
 			child.WithBatchs([]*batch.Batch{input})
-			a.PublishAffectedRows = func(uint64) error { t.Fatal("failed attempt published a row count"); return nil }
+			a.PublishAffectedRows = func(uint64, uint64, uint64) error { t.Fatal("failed attempt published a row count"); return nil }
 			require.NoError(t, a.Prepare(proc))
 			out, err := a.Call(proc)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM), "%v", err)
@@ -761,7 +766,12 @@ func TestODKUAutomaticAssignmentFollowsEffectiveChange(t *testing.T) {
 			child.WithBatchs([]*batch.Batch{odkuActionInput(t, proc, inputs)})
 			var count uint64
 			publications := 0
-			a.PublishAffectedRows = func(rows uint64) error { count = rows; publications++; return nil }
+			var records, duplicates uint64
+			a.PublishAffectedRows = func(rows, inputs, updated uint64) error {
+				count, records, duplicates = rows, inputs, updated
+				publications++
+				return nil
+			}
 			require.NoError(t, a.Prepare(proc))
 			out, err := a.Call(proc)
 			require.NoError(t, err)
@@ -776,6 +786,8 @@ func TestODKUAutomaticAssignmentFollowsEffectiveChange(t *testing.T) {
 			require.NoError(t, err)
 			require.Nil(t, out.Batch)
 			require.Equal(t, tc.affected, count)
+			require.EqualValues(t, len(tc.inputs), records)
+			require.Equal(t, tc.affected/2, duplicates)
 			require.Equal(t, 1, publications)
 		})
 	}
@@ -806,7 +818,7 @@ func TestODKUOutputSkipsUnchangedOwners(t *testing.T) {
 			}
 			child.WithBatchs([]*batch.Batch{input})
 			var count uint64
-			a.PublishAffectedRows = func(rows uint64) error { count = rows; return nil }
+			a.PublishAffectedRows = func(rows, _, _ uint64) error { count = rows; return nil }
 			require.NoError(t, a.Prepare(proc))
 			var ids, values []int64
 			var batches []int

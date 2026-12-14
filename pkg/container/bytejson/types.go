@@ -212,6 +212,9 @@ const (
 	JsonModifyReplace JsonModifyType = 0x02
 	// JsonModifySet = JsonModifyInsert | JsonModifyReplace
 	JsonModifySet JsonModifyType = 0x03
+	// JsonModifyArrayAppend appends a value to the array selected by a path.
+	// A selected scalar or object is autowrapped as an array first.
+	JsonModifyArrayAppend JsonModifyType = 0x04
 )
 
 func CompareByteJson(left, right ByteJson) int {
@@ -264,8 +267,8 @@ func CompareByteJson(left, right ByteJson) int {
 				if cmp != 0 {
 					return cmp
 				}
-				cmp = leftCnt - rightCnt
 			}
+			cmp = leftCnt - rightCnt
 		case TpCodeObject:
 			leftCnt := left.GetElemCnt()
 			rightCnt := right.GetElemCnt()

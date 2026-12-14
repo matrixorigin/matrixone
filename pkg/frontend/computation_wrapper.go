@@ -501,6 +501,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			if err = retComp.Reset(cwft.proc, getStatementStartAt(execCtx.reqCtx), compileOutputCallback(cwft.stmt, fill), cwft.ses.GetSql()); err != nil {
 				return nil, err
 			}
+			retComp.SetClientFoundRows(sessionFoundRows(cwft.ses))
 			cwft.compile = retComp
 		}
 
@@ -1403,10 +1404,7 @@ func createCompile(
 		deepcopy.Copy(ses.getCNLabels()).(map[string]string),
 		getStatementStartAt(execCtx.reqCtx),
 	)
-	if responder := ses.GetResponser(); responder != nil {
-		capability := responder.GetU32(CAPABILITY)
-		retCompile.SetClientFoundRows(capability != math.MaxUint32 && capability&CLIENT_FOUND_ROWS != 0)
-	}
+	retCompile.SetClientFoundRows(sessionFoundRows(ses))
 	retCompile.SetIsPrepare(isPrepare)
 	if schedulingSQL == "" {
 		schedulingSQL = originSQL
@@ -1562,4 +1560,19 @@ func currentCNPipelineAddress(ses FeSession) string {
 		return ""
 	}
 	return pu.ClusterNodes[0].Addr
+}
+
+func sessionFoundRows(ses FeSession) bool {
+	if back, ok := ses.(*backSession); ok {
+		return back.procedure == nil || back.procedure.clientFoundRows
+	}
+	if ses.GetIsInternal() {
+		return true
+	}
+	responder := ses.GetResponser()
+	if responder == nil {
+		return false
+	}
+	capability := responder.GetU32(CAPABILITY)
+	return capability != math.MaxUint32 && capability&CLIENT_FOUND_ROWS != 0
 }

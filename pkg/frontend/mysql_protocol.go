@@ -2028,12 +2028,10 @@ func (mp *MysqlProtocolImpl) makeOKPayload(affectedRows, lastInsertId uint64, st
 		pos = mp.io.WriteUint16(data, pos, statusFlags)
 	}
 
-	if mp.capability&CLIENT_SESSION_TRACK != 0 {
-		//TODO:implement it
-	} else {
-		//string<lenenc> instead of string<EOF> in the manual of mysql
+	// MySQL net_send_ok length-encodes nonempty info in both modes.
+	// Retain the existing empty-packet layout for negotiated capabilities.
+	if message != "" || mp.capability&CLIENT_SESSION_TRACK == 0 {
 		pos = mp.writeStringLenEnc(data, pos, message)
-		return data[:pos]
 	}
 	return data[:pos]
 }

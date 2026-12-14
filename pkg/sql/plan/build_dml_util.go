@@ -124,6 +124,8 @@ type dmlPlanCtx struct {
 	skipTargetDelete               bool
 	preserveUpdateSourceProjection bool
 	logicalAffectedRows            bool
+	countChanges                   bool
+	automaticAssignments           int
 	asyncDatalinkAdmitted          bool
 	skipForeignKeyChecks           bool
 }
@@ -4383,6 +4385,18 @@ func makePreUpdateDeletePlan(
 		NodeType:    plan.Node_LOCK_OP,
 		Children:    []int32{lastNodeId},
 		LockTargets: []*plan.LockTarget{lockTarget},
+	}
+	if delCtx.countChanges {
+		// Only top-level targets own counts, after per-target deduplication,
+		// outer-join null removal and CHECK filtering, before writer fan-out.
+		weight, err := builder.updateChangeWeight(delCtx.tableDef, lastProjectList, rowTag, delCtx.updatePositions(0))
+		if err != nil {
+			return -1, err
+		}
+		if weight != nil {
+			lockNode.UpdateCountCtx = &plan.UpdateCountCtx{Column: int32(len(lastProjectList))}
+			lockNode.ProjectList = append(lastProjectList, weight)
+		}
 	}
 	if rowTag != 0 {
 		lockNode.BindingTags = []int32{rowTag}

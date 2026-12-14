@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -143,6 +144,7 @@ func NewCompile(
 	c.stmt = stmt
 	c.addr = addr
 	c.isInternal = isInternal
+	c.clientFoundRows = isInternal
 	c.cnLabel = cloneCNLabels(cnLabel)
 	// SessionInfo is shared by local child processes and serialized for remote
 	// scopes. Keep a separate snapshot because Compile.Release clears cnLabel.
@@ -242,7 +244,12 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 
 	c.fill = fill
 	c.sql = sql
+	c.clientFoundRows = c.isInternal
 	c.affectRows.Store(0)
+	if c.updateChanged != nil {
+		c.updateChanged.Store(0)
+	}
+	c.insertCounts.reset()
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
@@ -333,6 +340,8 @@ func (c *Compile) clear() {
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.affectRows.Store(0)
+	c.updateChanged = nil
+	c.insertCounts = insertRowCounts{}
 	c.addr = ""
 	c.db = ""
 	c.tenant = ""
@@ -363,6 +372,7 @@ func (c *Compile) clear() {
 	c.startAt = time.Time{}
 	c.needLockMeta = false
 	c.isInternal = false
+	c.clientFoundRows = false
 	c.resourceAttemptOwnerEligible = false
 	c.allocationAccountRegistry = nil
 	c.allocationAccountLimit = 0
@@ -626,7 +636,7 @@ func (c *Compile) IsSingleScope(ss []*Scope) bool {
 	return len(ss) == 1 && ss[0].NodeInfo.Mcpu == 1
 }
 
-// SetClientFoundRows supplies the negotiated MySQL counting mode for ODKU.
+// SetClientFoundRows supplies the negotiated MySQL counting mode for UPDATE and ODKU.
 func (c *Compile) SetClientFoundRows(found bool) {
 	c.clientFoundRows = found
 }
@@ -1403,6 +1413,19 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+		if node.UpdateCountCtx != nil {
+			if node.UpdateCountCtx.Column >= 0 {
+				return c.compileSelfIgnore(ss, node)
+			}
+			ordinal := -1
+			if node.UpdateCountCtx.Column == plan2.CountOrderedChecks {
+				ordinal = len(node.ProjectList) - 1
+			}
+			ss, err = c.compileInsertCount(ss, node.UpdateCountCtx.Column, ordinal)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return ss, nil
 	case plan.Node_AGG:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -1492,7 +1515,17 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-		ss = c.compileProjection(node, c.compileRestrict(node, c.compileSort(node, ss)))
+		ss = c.compileSort(node, ss)
+		if node.UpdateCountCtx != nil {
+			if len(node.OrderBy) != 1 || node.OrderBy[0].Expr.GetCol() == nil {
+				return nil, moerr.NewInternalErrorNoCtx("missing INSERT IGNORE source ordinal")
+			}
+			ss, err = c.compileInsertCount(ss, node.UpdateCountCtx.Column, int(node.OrderBy[0].Expr.GetCol().ColPos))
+			if err != nil {
+				return nil, err
+			}
+		}
+		ss = c.compileProjection(node, c.compileRestrict(node, ss))
 		return ss, nil
 	case plan.Node_PARTITION:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -1679,6 +1712,15 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 			return nil, err
 		}
 		ss = c.compileProjection(node, ss)
+		if node.UpdateCountCtx != nil && !c.isInternal {
+			if c.updateChanged == nil {
+				c.updateChanged = &atomic.Uint64{}
+			}
+			// Legacy joined UPDATE has one producer for each distinct target.
+			changed := c.updateChanged
+			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: func(n uint64) { changed.Add(n) }}
+			ss = c.compileDMLCount(ss, count)
+		}
 		return ss, nil
 	case plan.Node_VECTOR_QUERY_TOP:
 		return c.compileVectorQueryTop(step, node, nodes, curNodeIdx)
@@ -6065,6 +6107,31 @@ func icebergInsertNeedsSingleWriterMerge(ss []*Scope, currentCN engine.Node) boo
 
 func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	ss = c.fenceODKUWriterInput(ss)
+	if len(node.UpdateCtxList) > 0 && node.UpdateCtxList[0].SkipInsertOnNullPk {
+		// REPLACE can also emit delete-only rows for conflicting unique keys.
+		// Count only rows the main writer inserts, before writer fan-out.
+		main := node.UpdateCtxList[0]
+		if main.InsertPkColIdx < 0 || int(main.InsertPkColIdx) >= len(main.InsertCols) {
+			return nil, moerr.NewInternalErrorNoCtx("invalid REPLACE primary key column")
+		}
+		c.insertCounts.replaceInserts = &atomic.Uint64{}
+		ss = c.compileDMLCount(ss, &updateunique.Count{
+			Mode:    updateunique.CountNonNull,
+			Column:  int(main.InsertCols[main.InsertPkColIdx].ColPos),
+			Publish: c.insertCounts.replaceInserts.Store,
+		})
+		if node.UpdateCountCtx != nil && node.UpdateCountCtx.Column == plan2.CountDistinctReplaceDeletes {
+			if len(main.DeleteCols) == 0 {
+				return nil, moerr.NewInternalErrorNoCtx("missing REPLACE old row ID")
+			}
+			c.insertCounts.replaceDeletes = &atomic.Uint64{}
+			ss = c.compileDMLCount(ss, &updateunique.Count{
+				Mode:    updateunique.CountDistinctRowIDs,
+				Column:  int(main.DeleteCols[0].ColPos),
+				Publish: c.insertCounts.replaceDeletes.Store,
+			})
+		}
+	}
 	// Determine whether to Write S3
 	toWriteS3 := node.Stats.GetOutcnt()*float64(SingleLineSizeEstimate) >
 		float64(DistributedThreshold) || c.anal.qry.LoadWriteS3
@@ -6423,6 +6490,18 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	rs.Proc.Reg.MergeReceivers = receivers
 	return []*Scope{rs}, nil
+}
+
+// Count once at a coordinator-local boundary. The operator publishes only
+// on successful EOF, into a counter owned by this compilation attempt.
+func (c *Compile) compileDMLCount(ss []*Scope, count *updateunique.Count) []*Scope {
+	if len(ss) != 1 || ss[0].NodeInfo.Mcpu != 1 || ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr) {
+		ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
+	}
+	count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(count)
+	c.anal.isFirst = false
+	return ss
 }
 
 func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*Scope, error) {

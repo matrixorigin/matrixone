@@ -2745,12 +2745,31 @@ func handshakeCacheWireBackend(t *testing.T, capability uint32) (*serverConn, ne
 func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 	const standard = frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SECURE_CONNECTION
 	const deprecateEOF = standard | frontend.CLIENT_DEPRECATE_EOF
+	const foundRows = standard | frontend.CLIENT_FOUND_ROWS
+	for _, tc := range []struct {
+		name             string
+		cached, incoming uint32
+	}{
+		{"deprecated EOF then default", deprecateEOF, standard},
+		{"default then deprecated EOF", standard, deprecateEOF},
+		{"found rows then default", foundRows, standard},
+		{"default then found rows", standard, foundRows},
+		{"found rows with deprecated EOF", deprecateEOF | frontend.CLIENT_FOUND_ROWS, deprecateEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCacheHandshakeProfiles(t, tc.cached, tc.incoming)
+		})
+	}
+}
+
+func checkCacheHandshakeProfiles(t *testing.T, cached, incoming uint32) {
+	t.Helper()
 	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
 		label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
 		key, err := label.getHash()
 		require.NoError(t, err)
-		first, firstPeer := handshakeCacheWireBackend(t, deprecateEOF)
-		oldest, oldestPeer := handshakeCacheWireBackend(t, deprecateEOF)
+		first, firstPeer := handshakeCacheWireBackend(t, cached)
+		oldest, oldestPeer := handshakeCacheWireBackend(t, cached)
 		wrapped := &protocolMemoryServerConn{ServerConn: first}
 		require.True(t, cache.Push("other-tenant", oldest))
 		require.True(t, cache.Push(key, wrapped))
@@ -2828,25 +2847,25 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 			}
 		}
 
-		login(standard, fresh, nil, 0x0a10)
+		login(incoming, fresh, nil, 0x0a10)
 		require.Equal(t, 1, router.connectCalls)
 		require.Equal(t, 2, cache.Count())
 		require.Empty(t, checks)
 
-		probe, _ := handshakeCacheWireBackend(t, standard)
+		probe, _ := handshakeCacheWireBackend(t, incoming)
 		require.False(t, cache.Push(key, probe))
 		require.False(t, oldest.cacheClosed())
-		second, secondPeer := handshakeCacheWireBackend(t, standard)
+		second, secondPeer := handshakeCacheWireBackend(t, incoming)
 		require.True(t, cache.Push(key, second))
 		require.Equal(t, 2, cache.Count())
 		_, err = oldestPeer.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF)
-		login(standard, second, secondPeer, 0x0812)
+		login(incoming, second, secondPeer, 0x0812)
 		require.Equal(t, 1, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
 		require.Equal(t, []*CNServer{second.cnServer}, checks)
 
-		login(deprecateEOF, wrapped, firstPeer, 0x0812)
+		login(cached, wrapped, firstPeer, 0x0812)
 		require.Zero(t, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
 		require.Len(t, checks, 2)

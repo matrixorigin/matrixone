@@ -1,0 +1,154 @@
+drop database if exists insert_ignore_replace_counts;
+create database insert_ignore_replace_counts;
+use insert_ignore_replace_counts;
+create table chk(v int, constraint positive_v check(v > 0));
+insert ignore into chk select -1;
+show warnings;
+Level    Code    Message
+Warning    3819    Check constraint is violated
+select count(*) as kept from chk;
+kept
+0
+create table parent(id int primary key);
+insert into parent values(1);
+create table child(id int primary key, pid int, foreign key(pid) references parent(id));
+insert ignore into child select 1,2;
+show warnings;
+Level    Code    Message
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+insert into child values(1,1);
+insert ignore into child select 1,1;
+show warnings;
+Level    Code    Message
+Warning    1062    Duplicate entry ignored
+select id,pid from child order by id;
+id    pid
+1    1
+create table mix(id int primary key, pid int, v int, check(v > 0), foreign key(pid) references parent(id));
+insert into mix values(1,1,1);
+insert ignore into mix values(2,1,-1),(3,2,1),(1,1,1),(4,null,null);
+show warnings;
+Level    Code    Message
+Warning    3819    Check constraint is violated
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+Warning    1062    Duplicate entry ignored
+select id from mix order by id;
+id
+1
+4
+set @saved_max_error_count=@@session.max_error_count;
+set session max_error_count=1;
+insert ignore into mix values(1,1,1),(5,1,-1);
+show warnings;
+Level    Code    Message
+Warning    1062    Duplicate entry ignored
+set session max_error_count=@saved_max_error_count;
+insert ignore into mix values(1,1,1),(6,2,1),(5,1,-1),(4,1,1);
+show warnings;
+Level    Code    Message
+Warning    1062    Duplicate entry ignored
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+Warning    3819    Check constraint is violated
+Warning    1062    Duplicate entry ignored
+create table self_child(id int primary key, pid int, foreign key(pid) references self_child(id));
+insert ignore into self_child values(1,null),(2,99);
+show warnings;
+Level    Code    Message
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+select id,pid from self_child order by id;
+id    pid
+1    null
+insert ignore into self_child values(2,1),(3,2),(4,99),(5,4),(4,3);
+show warnings;
+Level    Code    Message
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+select id,pid from self_child order by id;
+id    pid
+1    null
+2    1
+3    2
+4    3
+create table repl(id int primary key, v int);
+replace into repl values(1,10),(1,20);
+select row_count() as affected;
+affected
+3
+select * from repl order by id;
+id    v
+1    20
+replace into repl values(1,30),(2,40);
+select row_count() as affected;
+affected
+3
+create table src(id int, v int);
+insert into src values(3,50),(3,60);
+replace into repl select id,v from src order by v;
+select row_count() as affected;
+affected
+3
+replace into repl select id,v from src order by v;
+select row_count() as affected;
+affected
+4
+select * from repl order by id;
+id    v
+1    30
+2    40
+3    60
+delete from repl where id=3;
+replace into repl select id,v from src order by v;
+show warnings;
+Level    Code    Message
+create table uk(id int primary key, v int unique);
+insert into uk values(1,10);
+replace into uk values(2,10),(3,10);
+select row_count() as affected;
+affected
+4
+select * from uk;
+id    v
+3    10
+insert into uk values(4,20);
+replace into uk values(3,20);
+select row_count() as affected;
+affected
+3
+delete from uk;
+replace into uk values(1,10),(2,10),(2,20);
+select row_count() as affected;
+affected
+5
+select * from uk order by id;
+id    v
+2    20
+delete from uk;
+insert into uk values(1,30);
+replace into uk values(1,10),(2,10),(2,20);
+select row_count() as affected;
+affected
+6
+select * from uk order by id;
+id    v
+2    20
+create table chain(seq int primary key, id int, v int);
+insert into chain values(3,2,20),(1,1,10),(2,2,10);
+delete from uk;
+replace into uk select id,v from chain order by seq;
+select row_count() as affected;
+affected
+5
+select * from uk order by id;
+id    v
+2    20
+delete from uk;
+insert into uk values(1,30),(3,10),(4,20),(9,90);
+replace into uk select id,v from chain order by seq;
+select row_count() as affected;
+affected
+8
+select * from uk order by id;
+id    v
+2    20
+9    90
+drop database insert_ignore_replace_counts;

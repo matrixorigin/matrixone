@@ -30,7 +30,7 @@ func TestODKUAttemptResultPublication(t *testing.T) {
 		_, err := result.result()
 		require.Error(t, err, "absence of EOF cannot masquerade as zero affected rows")
 		start, done := make(chan struct{}), make(chan error, 1)
-		go func() { <-start; done <- result.publish(rows) }()
+		go func() { <-start; done <- result.publish(rows, rows, 0) }()
 		close(start)
 		// Publication and reads can overlap. An incomplete result stays an error.
 		if got, err := result.result(); err == nil {
@@ -40,7 +40,7 @@ func TestODKUAttemptResultPublication(t *testing.T) {
 		got, err := result.result()
 		require.NoError(t, err)
 		require.Equal(t, rows, got)
-		require.Error(t, result.publish(rows+1))
+		require.Error(t, result.publish(rows+1, rows+1, 0))
 		got, err = result.result()
 		require.NoError(t, err)
 		require.Equal(t, rows, got, "duplicate publication cannot replace the result")
@@ -71,13 +71,15 @@ func TestODKUAttemptResultBindingAndRetry(t *testing.T) {
 	require.NotSame(t, first, c.odkuResult)
 	require.True(t, owner.CountMatchedNoops)
 	// Even an old callback cannot publish into a prepared/retried generation.
-	require.NoError(t, delayed(11))
+	require.NoError(t, delayed(11, 11, 0))
 	_, err = c.odkuResult.result()
 	require.Error(t, err)
-	require.NoError(t, owner.PublishAffectedRows(3))
+	require.NoError(t, owner.PublishAffectedRows(3, 2, 2))
 	got, err := c.odkuResult.result()
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), got)
+	require.EqualValues(t, 2, c.odkuResult.insert.Records)
+	require.EqualValues(t, 2, c.odkuResult.insert.Duplicates)
 	require.NoError(t, c.closeODKUPriorData())
 	scope.NodeInfo.Mcpu = 2
 	_, err = c.preflightODKU()

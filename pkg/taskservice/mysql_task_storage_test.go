@@ -749,10 +749,15 @@ func TestNewMysqlTaskStorage(t *testing.T) {
 
 func TestTaskLeaseFencedDSN(t *testing.T) {
 	dsn := "user:password@tcp(localhost:3306)/mo_task?parseTime=true&disable_txn_trace=1&" + defines.TaskLeaseSnapshotSysVar + "=0"
-	fenced, err := taskLeaseFencedDSN(dsn)
+	ordinary, fenced, err := taskStorageDSNs(dsn)
 	require.NoError(t, err)
 	config, err := mysqlDriver.ParseDSN(fenced)
 	require.NoError(t, err)
+	require.True(t, config.ClientFoundRows)
+	normal, err := mysqlDriver.ParseDSN(ordinary)
+	require.NoError(t, err)
+	require.True(t, normal.ClientFoundRows)
+	require.Equal(t, "0", normal.Params[defines.TaskLeaseSnapshotSysVar])
 	require.Equal(t, "1", config.Params[defines.TaskLeaseSnapshotSysVar])
 	require.Equal(t, "1", config.Params["disable_txn_trace"])
 	require.True(t, config.ParseTime)
@@ -1868,6 +1873,28 @@ func TestClaimCDCRestartTransaction(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestCDCUnchangedRestartStatus(t *testing.T) {
+	_, fenced, err := taskStorageDSNs("user@tcp(localhost:3306)/mo_task?clientFoundRows=false")
+	require.NoError(t, err)
+	cfg, err := mysqlDriver.ParseDSN(fenced)
+	require.NoError(t, err)
+	// Same owner and status: one match, zero modified rows.
+	var affected int64
+	if cfg.ClientFoundRows {
+		affected = 1
+	}
+	storage, mock := newMockStorage(t)
+	defer storage.Close()
+	owner := CDCTaskOwner{DaemonID: 7, Runner: "cn1", Status: task.TaskStatus_RestartRequested, Key: CDCTaskKey{TaskId: "cdc1"}}
+	mock.ExpectBegin()
+	mock.ExpectExec("update sys_daemon_task set task_status=? where task_id=? and task_runner=? and task_status=? and task_metadata_id=? and task_metadata_executor=? and account_id=? and task_type=?").
+		WithArgs(owner.Status, owner.DaemonID, owner.Runner, owner.Status, owner.Key.TaskId, task.TaskCode_InitCdc, owner.Key.AccountId, task.TaskType_CreateCdc.String()).
+		WillReturnResult(sqlmock.NewResult(0, affected))
+	mock.ExpectCommit()
+	require.NoError(t, storage.UpdateOwnedCDCTask(t.Context(), owner, CDCTaskTransition{Status: owner.Status}, func(context.Context, SqlExecutor) error { return nil }))
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestUpdateOwnedCDCTaskTransaction(t *testing.T) {
