@@ -334,6 +334,7 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 
 	rawTokens := make([]digestToken, 0, 32)
 	prevNonCommentTok := 0
+	hintSlotOpen := false
 	for {
 		var tok int
 		var val string
@@ -352,14 +353,20 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 			return nil, false, moerr.NewParseError(ctx, "parameter markers are not supported in digest function")
 		}
 		if tok == COMMENT {
-			if isOptimizerHintComment(val) {
+			if hintSlotOpen && isOptimizerHintComment(val) {
 				rawTokens = append(rawTokens, digestToken{id: COMMENT, text: val})
 				prevNonCommentTok = COMMENT
 			}
+			hintSlotOpen = false
 			continue
 		}
-		rawTokens = append(rawTokens, digestToken{id: tok, text: val, quoted: tok == AT_ID && scanner.lastAtQuoted})
+		if tok == NOT && flags.Has(SQLModeHighNotPrecedence) {
+			tok = HIGH_NOT
+			val = "!"
+		}
+		rawTokens = append(rawTokens, digestToken{id: tok, text: val, quoted: (tok == AT_ID || tok == AT_AT_ID) && scanner.lastAtQuoted})
 		prevNonCommentTok = tok
+		hintSlotOpen = isOptimizerHintPrefixToken(tok)
 	}
 
 	// Strip a single trailing semicolon; reject empty or multi-semicolon inputs.
@@ -578,7 +585,7 @@ func mapDigestTokenID(tok digestToken) uint16 {
 		return mysqlTokJSON_UNQUOTED_SEPARATOR
 	case ASSIGNMENT:
 		return mysqlTokSET_VAR
-	case '!':
+	case HIGH_NOT:
 		return mysqlTokNOT2
 	case UNDERSCORE_BINARY:
 		return mysqlTokUNDERSCORE_CHARSET
@@ -599,14 +606,47 @@ func isOptimizerHintComment(comment string) bool {
 	return strings.HasPrefix(comment, "/*+") && strings.HasSuffix(comment, "*/")
 }
 
+func isOptimizerHintPrefixToken(tok int) bool {
+	switch tok {
+	case SELECT, UPDATE, INSERT, REPLACE, DELETE:
+		return true
+	default:
+		return false
+	}
+}
+
+func systemVarScopeKeyword(scope string) (int, string, bool) {
+	switch strings.ToUpper(scope) {
+	case "GLOBAL":
+		return GLOBAL, "GLOBAL", true
+	case "SESSION":
+		return SESSION, "SESSION", true
+	case "LOCAL":
+		return LOCAL, "LOCAL", true
+	case "PERSIST":
+		return PERSIST, "PERSIST", true
+	case "PERSIST_ONLY":
+		return int(mysqlDigestKeywordTokens["PERSIST_ONLY"]), "PERSIST_ONLY", true
+	default:
+		return 0, "", false
+	}
+}
+
 func quoteDigestIdent(ident string) string {
 	return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
+}
+
+func unquoteBacktickIdent(ident string) string {
+	if len(ident) >= 2 && ident[0] == '`' && ident[len(ident)-1] == '`' {
+		return strings.ReplaceAll(ident[1:len(ident)-1], "``", "`")
+	}
+	return ident
 }
 
 func isUnarySignPrefixToken(tok int) bool {
 	switch tok {
 	case 0, '(', ',', '+', '-', '*', '/', '%', '=', NE, LE, GE, NULL_SAFE_EQUAL,
-		'<', '>', SHIFT_LEFT, SHIFT_RIGHT, '&', '|', '^', '~', '!',
+		'<', '>', SHIFT_LEFT, SHIFT_RIGHT, '&', '|', '^', '~',
 		ASSIGNMENT, AND, OR, XOR, NOT, PIPE_CONCAT,
 		SELECT, WHERE, HAVING, ON, SET, VALUES, VALUE,
 		CASE, WHEN, THEN, ELSE, IN, BETWEEN, LIKE, REGEXP,
@@ -619,7 +659,7 @@ func isUnarySignPrefixToken(tok int) bool {
 }
 
 func isSyntacticNullContext(prevPrevLogicTok, prevLogicTok int, inDDLClause bool, parenDepth, ddlExprStartDepth int) bool {
-	if prevLogicTok == IS || (prevPrevLogicTok == IS && prevLogicTok == NOT) {
+	if prevLogicTok == IS || (prevPrevLogicTok == IS && (prevLogicTok == NOT || prevLogicTok == HIGH_NOT)) {
 		return true
 	}
 	if prevLogicTok == SET && (prevPrevLogicTok == DELETE || prevPrevLogicTok == UPDATE) {
@@ -732,6 +772,17 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags, inHint bool) [
 		case AT_AT_ID:
 			out = append(out, digestToken{id: AT_AT_ID, text: "@@"})
 			if tok.text != "" {
+				if !tok.quoted {
+					if scope, varName, hasDot := strings.Cut(tok.text, "."); hasDot && varName != "" {
+						if scopeTokID, upperScope, ok := systemVarScopeKeyword(scope); ok {
+							unquotedVar := unquoteBacktickIdent(varName)
+							out = append(out, digestToken{id: scopeTokID, text: upperScope})
+							out = append(out, digestToken{id: '.', text: "."})
+							out = append(out, digestToken{id: ID, text: quoteDigestIdent(unquotedVar), rawText: unquotedVar})
+							break
+						}
+					}
+				}
 				out = append(out, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
 			}
 

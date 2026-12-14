@@ -559,4 +559,107 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hDefLit, hDefNeg)
 	require.Equal(t, hDefLit, hDefPos)
+
+	// HIGH_NOT_PRECEDENCE maps NOT to NOT2_SYM (distinct from character '!').
+	tHighNot, _, err := ComputeStatementDigestText(ctx, "SELECT NOT 1", "HIGH_NOT_PRECEDENCE", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ! ?", tHighNot)
+	hHighNot, _, err := ComputeStatementDigest(ctx, "SELECT NOT 1", "HIGH_NOT_PRECEDENCE", 1024)
+	require.NoError(t, err)
+	hBang, _, err := ComputeStatementDigest(ctx, "SELECT !1", "HIGH_NOT_PRECEDENCE", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hBang, hHighNot)
+	require.True(t, strings.HasPrefix(hHighNot, "fe405116"))
+	require.True(t, strings.HasPrefix(hBang, "d87297df"))
+	tDefaultNot, _, err := ComputeStatementDigestText(ctx, "SELECT NOT 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT NOT ?", tDefaultNot)
+	tHighNotUnary, _, err := ComputeStatementDigestText(ctx, "SELECT NOT -1, a IS NOT NULL, t.not FROM t", "HIGH_NOT_PRECEDENCE", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ! - ? , `a` IS ! NULL , `t` . `not` FROM `t`", tHighNotUnary)
+	tBangUnary, _, err := ComputeStatementDigestText(ctx, "SELECT !-1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ! - ?", tBangUnary)
+	tDefaultNotUnary, _, err := ComputeStatementDigestText(ctx, "SELECT NOT -1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT NOT ?", tDefaultNotUnary)
+
+	// Scoped system variables preserve scope keyword token and dot before backticked var ident.
+	tSysVar, _, err := ComputeStatementDigestText(ctx, "SELECT @@GLOBAL.max_digest_length, @@SESSION.autocommit, @@LOCAL.autocommit, @@PERSIST.max_connections, @@PERSIST_ONLY.max_connections, @@max_digest_length", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@GLOBAL . `max_digest_length` , @@SESSION . `autocommit` , @@LOCAL . `autocommit` , @@PERSIST . `max_connections` , @@PERSIST_ONLY . `max_connections` , @@`max_digest_length`", tSysVar)
+	hSysUpper, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL.max_digest_length", "", 1024)
+	require.NoError(t, err)
+	hSysLower, _, err := ComputeStatementDigest(ctx, "SELECT @@global.max_digest_length", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hSysUpper, hSysLower)
+	tSysBacktickVar, _, err := ComputeStatementDigestText(ctx, "SELECT @@global.`max_digest_length`, @@GLOBAL.`a.b`", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@GLOBAL . `max_digest_length` , @@GLOBAL . `a.b`", tSysBacktickVar)
+	hSysBacktickVar, _, err := ComputeStatementDigest(ctx, "SELECT @@global.`max_digest_length`", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hSysUpper, hSysBacktickVar)
+	tSysQuoted, _, err := ComputeStatementDigestText(ctx, "SELECT @@`GLOBAL.max_digest_length`", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@`GLOBAL.max_digest_length`", tSysQuoted)
+	hSysQuoted, _, err := ComputeStatementDigest(ctx, "SELECT @@`GLOBAL.max_digest_length`", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hSysUpper, hSysQuoted)
+
+	// Hint-shaped comments outside valid optimizer hint positions are skipped like ordinary comments.
+	tBadHint1, _, err := ComputeStatementDigestText(ctx, "SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?", tBadHint1)
+	hBadHint1, _, err := ComputeStatementDigest(ctx, "SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */", "", 1024)
+	require.NoError(t, err)
+	hPlainOne, _, err := ComputeStatementDigest(ctx, "SELECT 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hPlainOne, hBadHint1)
+	tBadHint2, _, err := ComputeStatementDigestText(ctx, "/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?", tBadHint2)
+	tMultiHint, _, err := ComputeStatementDigestText(ctx, "SELECT /*+ MAX_EXECUTION_TIME(1000) */ /*+ NO_RANGE_OPTIMIZATION(t) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT /*+ MAX_EXECUTION_TIME (?) */ ?", tMultiHint)
+	tCommentBeforeHint, _, err := ComputeStatementDigestText(ctx, "SELECT /* plain */ /*+ MAX_EXECUTION_TIME(1000) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?", tCommentBeforeHint)
+	tLineCommentBeforeHint, _, err := ComputeStatementDigestText(ctx, "SELECT -- c\n/*+ MAX_EXECUTION_TIME(1000) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?", tLineCommentBeforeHint)
+	tHashCommentBeforeHint, _, err := ComputeStatementDigestText(ctx, "SELECT # c\n/*+ MAX_EXECUTION_TIME(1000) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?", tHashCommentBeforeHint)
+	tDotSelectHint, _, err := ComputeStatementDigestText(ctx, "SELECT t.select /*+ MAX_EXECUTION_TIME(1000) */ FROM t", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT `t` . `select` FROM `t`", tDotSelectHint)
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{
+			sql:  "UPDATE /*+ NO_RANGE_OPTIMIZATION(t) */ t SET a = 1",
+			want: "UPDATE /*+ NO_RANGE_OPTIMIZATION ( `t` ) */ `t` SET `a` = ?",
+		},
+		{
+			sql:  "INSERT /*+ SET_VAR(foreign_key_checks=0) */ INTO t VALUES (1)",
+			want: "INSERT /*+ SET_VAR ( `foreign_key_checks` = ? ) */ INTO `t` VALUES (?)",
+		},
+		{
+			sql:  "REPLACE /*+ SET_VAR(foreign_key_checks=0) */ INTO t VALUES (1)",
+			want: "REPLACE /*+ SET_VAR ( `foreign_key_checks` = ? ) */ INTO `t` VALUES (?)",
+		},
+		{
+			sql:  "DELETE /*+ NO_RANGE_OPTIMIZATION(t) */ FROM t WHERE a = 1",
+			want: "DELETE /*+ NO_RANGE_OPTIMIZATION ( `t` ) */ FROM `t` WHERE `a` = ?",
+		},
+		{
+			sql:  "WITH cte AS (SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1) SELECT /*+ QB_NAME(main) */ * FROM cte",
+			want: "WITH `cte` AS ( SELECT /*+ MAX_EXECUTION_TIME (?) */ ? ) SELECT /*+ QB_NAME ( `main` ) */ * FROM `cte`",
+		},
+	} {
+		got, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
 }
