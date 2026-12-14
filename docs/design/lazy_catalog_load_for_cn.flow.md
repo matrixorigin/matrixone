@@ -81,6 +81,8 @@ sys 直接查三表时不会触发激活。依赖其他租户的元数据时，�
 **数据新鲜度**：共享 PS 可能缺少冷租户增量，不能据此认定目录行不存在。
 **边界**：物理 PS 的 snapshot coverage 与账户 cache 的 readyTS 独立；对象维护只需要全局 object metadata。
 
+**分支清理**：先查全局分支、sys 快照与 PITR，再用 `mo_account` 核实候选分支的所有者。lazy 在生命周期锁内不激活其他账户；无法核实快照的分支及其相连的历史记录留给 full GC。已删除账户不再有租户快照；若没有其他保护且无需核查历史表，删除最后一个保护者的事务直接清理，不等待 full GC。
+
 ---
 
 ## Flow 6：activation 被 reconnect 打断

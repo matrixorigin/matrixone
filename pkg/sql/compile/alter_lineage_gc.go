@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 const (
@@ -58,10 +59,15 @@ func (s *sqlExecutor) advanceLineageGCAppliedSnapshot(ctx context.Context, op cl
 }
 
 func DataBranchLineageGCExecutor(
-	sqlExecutor executor.SQLExecutor,
+	exec executor.SQLExecutor,
 ) taskservice.TaskExecutor {
+	if s, ok := exec.(*sqlExecutor); ok && engine.UsesLazyCatalog(s.eng) {
+		return func(context.Context, task.Task) error {
+			return moerr.NewInvalidStateNoCtx("lineage GC requires a full catalog subscription")
+		}
+	}
 	return dataBranchLineageGCExecutor(
-		sqlExecutor,
+		exec,
 		dataBranchLineageGCBatchSize,
 	)
 }
@@ -151,7 +157,7 @@ func compactExpiredAlterDataBranchLineageBatchWithExecutor(
 			if err != nil {
 				return databranchutils.AlterLineageCompactionPlan{}, err
 			}
-			return completeAlterLineageCompactionPlan(dag, edges, now, func(accountID uint32, sql string) (executor.Result, error) {
+			return completeAlterLineageCompactionPlan(dag, edges, now, nil, func(accountID uint32, sql string) (executor.Result, error) {
 				return txn.Exec(sql, statementOpts.WithAccountID(accountID))
 			})
 		}

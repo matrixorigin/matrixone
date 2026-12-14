@@ -176,7 +176,9 @@ func IndexUpdateTaskExecutorFactory(
 	mp *mpool.MPool,
 ) func(ctx context.Context, task task.Task) (err error) {
 	return func(ctx context.Context, task task.Task) (err error) {
-
+		if engine.UsesLazyCatalog(txnEngine) {
+			return moerr.NewInvalidStateNoCtx("index maintenance requires a full catalog subscription")
+		}
 		if !running.CompareAndSwap(false, true) {
 			return nil
 		}

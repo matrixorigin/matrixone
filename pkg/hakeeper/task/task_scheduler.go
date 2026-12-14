@@ -164,7 +164,11 @@ func allocateTask(
 	if t.Metadata.Options.Resource.GetCPU() > 0 {
 		rules = append(rules, withCPU(t.Metadata.Options.Resource.CPU))
 	}
-	if t.Metadata.Executor == task.TaskCode_MOTableStats {
+	// These jobs enumerate owners globally; a lazy CN must not activate
+	// every tenant just to decide whether there is maintenance work.
+	switch t.Metadata.Executor {
+	case task.TaskCode_MOTableStats, task.TaskCode_MetricStorageUsage,
+		task.TaskCode_DataBranchLineageGC, task.TaskCode_IndexUpdateTaskExecutor:
 		rules = append(rules, func(info logservice.CNStoreInfo) bool { return info.FullCatalogSubscription })
 	}
 	if t.Metadata.Options.Resource.GetMemory() > 0 {

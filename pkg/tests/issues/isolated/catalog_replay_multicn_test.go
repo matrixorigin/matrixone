@@ -30,8 +30,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
@@ -496,6 +499,57 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 		}
 		require.NoError(t, rows.Err())
 		require.Equal(t, []string{"*", "t"}, names)
+	})
+
+	t.Run("lineage compaction skips only foreign catalogs", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		execSQLRequire(t, ctx, reader, "create account history_owner admin_name 'root' identified by '111'")
+		var id uint32
+		require.NoError(t, reader.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='history_owner'").Scan(&id))
+		tenant := open("history_owner#root#accountadmin", full)
+		rebuild := func(db *sql.DB, name string) uint64 {
+			t.Helper()
+			execSQLRequire(t, ctx, db, "create database "+name)
+			execSQLRequire(t, ctx, db, "create table "+name+".t(id int primary key, v int)")
+			execSQLRequire(t, ctx, db, "insert into "+name+".t values(1,17)")
+			execSQLRequire(t, ctx, db, "create snapshot "+name+"_snap for account")
+			execSQLRequire(t, ctx, db, "alter table "+name+".t modify column v bigint, algorithm=copy")
+			var table uint64
+			require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='t'", name).Scan(&table))
+			return table
+		}
+		checkEdge := func(table uint64, want int) {
+			t.Helper()
+			var count int
+			require.NoError(t, reader.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_branch_metadata where table_id=?", table).Scan(&count))
+			require.Equal(t, want, count)
+		}
+		foreign := rebuild(tenant, "foreign_history")
+		_, err := cold.AcquireLogtailReadBarrier(ctx)
+		require.NoError(t, err)
+		checkEdge(foreign, 1)
+		require.False(t, cold.DebugCatalogAccountState(id).InWantedAccounts)
+
+		// A task assigned before a CN changed mode must not run a partial scan.
+		node := lazy.RawService().(cnservice.Service)
+		gc := compile.DataBranchLineageGCExecutor(node.GetSQLExecutor())
+		indexes := idxcron.IndexUpdateTaskExecutorFactory(lazy.ServiceID(), node.GetEngine(), node.GetTxnClient(), engine.ISCPAllocator)
+		require.ErrorContains(t, gc(ctx, nil), "requires a full catalog subscription")
+		require.ErrorContains(t, indexes(ctx, nil), "requires a full catalog subscription")
+
+		local := rebuild(sys, "local_history")
+		checkEdge(local, 1)
+		execSQLRequire(t, ctx, sys, "alter table local_history.t modify column v decimal(20,0), algorithm=copy")
+		execSQLRequire(t, ctx, sys, "drop snapshot local_history_snap")
+		checkEdge(local, 0)
+		checkEdge(foreign, 1)
+		require.False(t, cold.DebugCatalogAccountState(id).InWantedAccounts)
+		var value int
+		require.NoError(t, tenant.QueryRowContext(ctx, "select v from foreign_history.t{snapshot='foreign_history_snap'}").Scan(&value))
+		require.Equal(t, 17, value)
+		execSQLRequire(t, ctx, tenant, "drop snapshot foreign_history_snap")
+		checkEdge(foreign, 0)
 	})
 }
 

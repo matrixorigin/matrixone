@@ -253,30 +253,45 @@ func TestScheduleCreatedTasksBalancesBatchAcrossCNs(t *testing.T) {
 	assert.Equal(t, 2, counts["b"])
 }
 
-func TestScheduleGlobalTableStatsRequiresFullCatalog(t *testing.T) {
+func TestScheduleGlobalCatalogTasksRequireFullCatalog(t *testing.T) {
 	ctx := t.Context()
 	service := newTestTaskService(t)
 	s := NewScheduler("", func() taskservice.TaskService { return service }, hakeeper.Config{})
 	state := pb.CNState{Stores: make(map[string]pb.CNStoreInfo)}
 	state.Update(pb.CNStoreHeartbeat{UUID: "lazy"}, 1)
+	labels := map[string]metadata.LabelList{"account": {Labels: []string{"metrics"}}}
+	state.UpdateLabel(pb.CNStoreLabel{UUID: "lazy", Labels: labels})
 	require.NoError(t, service.CreateBatch(ctx, []task.TaskMetadata{
-		{ID: "stats", Executor: task.TaskCode_MOTableStats}, {ID: "ordinary"},
+		{ID: "stats", Executor: task.TaskCode_MOTableStats},
+		{ID: "usage", Executor: task.TaskCode_MetricStorageUsage},
+		{ID: "tagged", Executor: task.TaskCode_MetricStorageUsage, Options: task.TaskOptions{Labels: map[string]string{"account": "metrics"}}},
+		{ID: "lineage", Executor: task.TaskCode_DataBranchLineageGC},
+		{ID: "indexes", Executor: task.TaskCode_IndexUpdateTaskExecutor},
+		{ID: "ordinary"},
 	}))
 	s.Schedule(state, 1)
 	pending, err := service.QueryAsyncTask(ctx, taskservice.WithTaskStatusCond(task.TaskStatus_Created))
 	require.NoError(t, err)
-	require.Len(t, pending, 1)
-	require.Equal(t, "stats", pending[0].Metadata.ID)
+	require.Len(t, pending, 5)
 
 	state.Update(pb.CNStoreHeartbeat{UUID: "full", FullCatalogSubscription: true}, 2)
 	s.Schedule(state, 2)
+	pending, err = service.QueryAsyncTask(ctx, taskservice.WithTaskStatusCond(task.TaskStatus_Created))
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.Equal(t, "tagged", pending[0].Metadata.ID)
+	state.UpdateLabel(pb.CNStoreLabel{UUID: "full", Labels: labels})
+	s.Schedule(state, 3)
 	running, err := service.QueryAsyncTask(ctx, taskservice.WithTaskStatusCond(task.TaskStatus_Running))
 	require.NoError(t, err)
 	owners := make(map[string]string)
 	for _, job := range running {
 		owners[job.Metadata.ID] = job.TaskRunner
 	}
-	require.Equal(t, map[string]string{"stats": "full", "ordinary": "lazy"}, owners)
+	require.Equal(t, map[string]string{
+		"stats": "full", "usage": "full", "tagged": "full",
+		"lineage": "full", "indexes": "full", "ordinary": "lazy",
+	}, owners)
 }
 
 func TestScheduleCreatedTasksBalancesFilteredBatch(t *testing.T) {

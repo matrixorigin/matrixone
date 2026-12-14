@@ -1911,6 +1911,16 @@ type TenantCatalogActivator interface {
 	ActivateTenantCatalog(ctx context.Context, accountID uint32) error
 }
 
+// UsesLazyCatalog distinguishes partial subscriptions even when idle eviction
+// is disabled. Engines without account filtering keep their original behavior.
+func UsesLazyCatalog(eng Engine) bool {
+	if wrapped, ok := eng.(*EntireEngine); ok {
+		eng = wrapped.Engine
+	}
+	h, ok := eng.(interface{ HasFullCatalogSubscription() bool })
+	return ok && !h.HasFullCatalogSubscription()
+}
+
 // EnsureTenantCatalogHistory makes the account's catalog logtail available to
 // snapshot readers. It does not require that the account still exists today.
 func EnsureTenantCatalogHistory(ctx context.Context, eng Engine, id uint32, at timestamp.Timestamp) error {

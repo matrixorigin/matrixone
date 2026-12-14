@@ -872,6 +872,80 @@ func TestTruncateLineageLevels(t *testing.T) {
 	}
 }
 
+func TestAlterLineageCompactionWithPartialCatalog(t *testing.T) {
+	// 2 and 3 are siblings. Even without an edge row, 2's creator can
+	// own a snapshot that needs 3. Component 4 is independent.
+	dag := NewBranchReclaimDag([]DataBranchMetadata{
+		{TableID: 2, PTableID: 1, Creator: 7, Level: "table", TableDeleted: true},
+		{TableID: 3, PTableID: 1, Level: "alter"},
+		{TableID: 4, PTableID: 9, Level: "alter"},
+	})
+	edges := map[uint64]HistoricalLineageEdge{
+		3: {ChildTableID: 3, ParentTableID: 1, AccountName: "local"},
+		4: {ChildTableID: 4, ParentTableID: 9, AccountName: "local"},
+	}
+	local := uint32(8)
+	var reads []uint32
+	owners := []LineageAccount{{7, "foreign"}, {8, "local"}}
+	known := owners
+	var historical []uint64
+	reader := LineageSnapshotReader{
+		LocalOnly: &local,
+		Accounts: func(names []string, ids []uint32) ([]LineageAccount, error) {
+			require.Equal(t, []string{"local"}, names)
+			require.Equal(t, []uint32{7}, ids)
+			return known, nil
+		},
+		Snapshots: func(id uint32) ([]HistoricalSource, error) {
+			reads = append(reads, id)
+			return nil, nil
+		},
+		Tables: func(sources []HistoricalSource, ids []uint64) ([]uint64, error) {
+			if len(HistoricalSnapshotTableQueries(sources, ids, 0)) > 0 {
+				historical = ids
+			}
+			return nil, nil
+		},
+	}
+	ownerCut := HistoricalSource{Level: "account", ObjectID: 7, UserSnapshot: true}
+	for _, tc := range []struct {
+		name    string
+		known   []LineageAccount
+		sources []HistoricalSource
+		keep    bool
+	}{
+		{"live foreign owner", owners, nil, true},
+		{"dropped owner protected by sys", owners[1:], []HistoricalSource{ownerCut}, true},
+		{"dropped owner with unresolved scope", owners[1:], []HistoricalSource{{Level: "database", ObjectID: 9, UserSnapshot: true}}, true},
+		{"dropped owner without snapshots", owners[1:], nil, false},
+		{"unrelated account snapshot", owners[1:], []HistoricalSource{{Level: "account", ObjectID: 9, UserSnapshot: true}}, false},
+		{"unrelated PITR", owners[1:], []HistoricalSource{{Level: "database", ObjectID: 9}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			known, reads, historical = tc.known, nil, nil
+			plan, err := CompleteAlterLineageCompactionPlan(dag, edges, tc.sources, reader)
+			require.NoError(t, err)
+			require.Equal(t, []uint32{8}, reads)
+			require.Empty(t, historical)
+			if tc.keep {
+				require.Equal(t, []uint64{4}, plan.TableIDs)
+				require.Equal(t, []string{BranchSnapshotName(4)}, plan.SnapshotNames)
+			} else {
+				require.Equal(t, []uint64{3, 4}, plan.TableIDs)
+				require.Equal(t, []string{BranchSnapshotName(3), BranchSnapshotName(4)}, plan.SnapshotNames)
+			}
+		})
+	}
+
+	reader.LocalOnly = nil
+	known, reads, historical = owners[1:], nil, nil
+	plan, err := CompleteAlterLineageCompactionPlan(dag, edges, []HistoricalSource{ownerCut}, reader)
+	require.NoError(t, err)
+	require.Equal(t, []uint32{8}, reads)
+	require.Equal(t, []uint64{2}, historical)
+	require.Equal(t, []uint64{3, 4}, plan.TableIDs)
+}
+
 func TestAlterLineageCompactionReadsRelevantSnapshotScopes(t *testing.T) {
 	ownerCut := HistoricalSource{Level: "account", AccountName: "branch_owner", ObjectID: 7, OldestTS: 40, UserSnapshot: true}
 	foreignCut := HistoricalSource{Level: "account", AccountName: "other", ObjectID: 8, OldestTS: 41, UserSnapshot: true}
@@ -894,14 +968,14 @@ func TestAlterLineageCompactionReadsRelevantSnapshotScopes(t *testing.T) {
 			edges := map[uint64]HistoricalLineageEdge{
 				3: {ChildTableID: 3, ParentTableID: 1, CloneTS: 20, AccountName: "origin_owner"},
 			}
-			plan, err := CompleteAlterLineageCompactionPlan(dag, edges, sources,
-				func([]string, []uint32) ([]HistoricalSource, error) { return nil, nil },
-				func(selected []HistoricalSource, tables []uint64) ([]uint64, error) {
+			plan, err := CompleteAlterLineageCompactionPlan(dag, edges, sources, LineageSnapshotReader{
+				Accounts: func([]string, []uint32) ([]LineageAccount, error) { return nil, nil },
+				Tables: func(selected []HistoricalSource, tables []uint64) ([]uint64, error) {
 					require.Equal(t, tc.scopes, selected)
 					require.Equal(t, []uint64{2}, tables)
 					return []uint64{2}, nil
 				},
-			)
+			})
 			require.NoError(t, err)
 			require.NotContains(t, plan.TableIDs, uint64(3), "the visible retired branch still needs its shared ALTER edge")
 		})

@@ -15,10 +15,10 @@ Owning issue: [#23777](https://github.com/matrixorigin/matrixone/issues/23777).
 **按需模式**：startup 后 `CatalogCache` 只加载 sys account；运行中新增 account 走 activation；reconnect 按批量恢复处理。
 
 CN 的 `[cn.Engine].catalog-subscription-mode` 默认为 `"full"`，显式设置 `"lazy"` 才启用按需订阅。非法值拒绝启动。模式只作用于目录三表，重启后才可更改。
-全局 `mo_table_stats` 维护任务只调度到通过心跳报告 full 模式的 CN；没有符合条件的 CN 时，任务等待，不回退到 lazy CN。
+全局 `mo_table_stats`、`StorageUsage`、分支历史清理（`DataBranchLineageGC`）和索引维护（`IndexUpdateTaskExecutor`）只调度到通过心跳报告 full 模式的 CN。没有符合条件的 CN 时任务等待，不回退到 lazy。
 full CN 向同一 TN 发普通订阅，启动和重连均不按账户过滤回放；回放及积压增量应用完毕后才对外就绪。
 后续新建和删除的账户自动纳入全量增量，不需要逐个激活。代价是该 CN 的全量目录内存和恢复时间。
-模式不自动设置 CN 调度标签，也不转发普通 SQL。StorageUsage 仍需通过任务标签定向到 full CN。
+模式不自动设置 CN 调度标签，也不转发普通 SQL。任务标签是附加条件，可在多台 full CN 中指定专用节点。
 
 **非目标**：不按账户拆分 checkpoint 或 `PartitionState`；不改普通表的订阅/推送/反订阅；不提供每租户硬内存配额。[空闲 TTL](lazy_catalog_cache_idle_eviction.md) 只卸载本机 `CatalogCache`，不取消当前流的订阅。
 
@@ -248,8 +248,10 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 | `activateRemoteTenantCatalog` | 远端 CN 执行 pipeline 时的账户 |
 
 sys 的 `SHOW ACCOUNTS`（含 `LIKE`）只允许在 full CN 上执行。lazy CN 直接报错，
-不隐式激活或转发，即使目标租户已经激活也一样。执行该语句的 StorageUsage 任务应调度到 full CN。
+不隐式激活或转发，即使目标租户已经激活也一样。执行该语句的 StorageUsage 任务由调度器限制在 full CN。
 普通租户的 `SHOW ACCOUNTS` 只返回自己，在两种 CN 上均可执行。
+
+lazy 上的 ALTER、DROP 和 PITR 清理只检查 sys 和本会话的快照目录。若还需其他账户的快照或历史目录，保留相连分支的历史依赖，交由 full CN 的定时 GC 复核。独立分支仍可同步清理。
 
 具体数据库的发布在 `mo_pubs.extra`（可空 JSON 对象）中保存 `source_account_id`。
 它是物理源库所属租户，不是发布租户，也不是订阅名单；`0` 表示 sys，不等于缺失。

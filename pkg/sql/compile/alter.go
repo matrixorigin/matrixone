@@ -727,23 +727,33 @@ func loadAlterDataBranchHistoricalSourcesWithQuery(
 	return sources, nil
 }
 
-func loadLineageSnapshotAccountIDs(query alterDataBranchQuery, accounts []string, branchOwners []uint32) ([]uint32, error) {
+func loadLineageSnapshotAccounts(query alterDataBranchQuery, accounts []string, branchOwners []uint32) ([]databranchutils.LineageAccount, error) {
 	res, err := query(databranchutils.LineageSnapshotAccountsSQL(accounts, branchOwners...))
 	if err != nil {
 		res.Close()
 		return nil, err
 	}
 	defer res.Close()
-	var ids []uint32
+	var owners []databranchutils.LineageAccount
 	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		if rows != 0 {
-			for _, id := range vector.MustFixedColNoTypeCheck[int32](cols[0]) {
-				ids = append(ids, uint32(id))
+			names := executor.GetStringRows(cols[1])
+			for i, id := range vector.MustFixedColNoTypeCheck[int32](cols[0]) {
+				owners = append(owners, databranchutils.LineageAccount{ID: uint32(id), Name: names[i]})
 			}
 		}
 		return true
 	})
-	return ids, nil
+	return owners, nil
+}
+
+func (c *Compile) localLineageAccount() *uint32 {
+	if !engine.UsesLazyCatalog(c.e) {
+		return nil
+	}
+	// With no session identity only the system catalog is guaranteed.
+	id, _ := c.proc.Ctx.Value(defines.TenantIDKey{}).(uint32)
+	return &id
 }
 
 func (c *Compile) alterHasHistoricalLogicalBranch(dag databranchutils.BranchReclaimDag, oldTableID uint64) (bool, error) {
@@ -759,11 +769,18 @@ func (c *Compile) alterHasHistoricalLogicalBranch(dag databranchutils.BranchRecl
 	}
 	owners := []uint32{catalog.System_Account}
 	if len(branchOwners) != 0 {
-		tenants, err := loadLineageSnapshotAccountIDs(systemQuery, nil, branchOwners)
+		if local := c.localLineageAccount(); local != nil && (len(branchOwners) != 1 || branchOwners[0] != *local) {
+			// A historical owner cannot be ruled out from a partial
+			// mo_tables, even when its current account has been dropped.
+			return true, nil
+		}
+		tenants, err := loadLineageSnapshotAccounts(systemQuery, nil, branchOwners)
 		if err != nil {
 			return false, err
 		}
-		owners = append(owners, tenants...)
+		for _, tenant := range tenants {
+			owners = append(owners, tenant.ID)
+		}
 	}
 	var sources []databranchutils.HistoricalSource
 	for _, owner := range owners {
@@ -782,41 +799,33 @@ func (c *Compile) alterHasHistoricalLogicalBranch(dag databranchutils.BranchRecl
 
 func completeAlterLineageCompactionPlan(
 	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge,
-	now time.Time, query func(uint32, string) (executor.Result, error),
+	now time.Time, local *uint32, query func(uint32, string) (executor.Result, error),
 ) (databranchutils.AlterLineageCompactionPlan, error) {
 	systemQuery := func(sql string) (executor.Result, error) { return query(catalog.System_Account, sql) }
 	sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(systemQuery, now)
 	if err != nil {
 		return databranchutils.AlterLineageCompactionPlan{}, err
 	}
-	loadTenantSnapshots := func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
-		ids, err := loadLineageSnapshotAccountIDs(systemQuery, accounts, branchOwners)
-		if err != nil {
-			return nil, err
-		}
-		var local []databranchutils.HistoricalSource
-		for _, id := range ids {
-			snapshots, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
+	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, databranchutils.LineageSnapshotReader{
+		LocalOnly: local,
+		Accounts: func(accounts []string, branchOwners []uint32) ([]databranchutils.LineageAccount, error) {
+			return loadLineageSnapshotAccounts(systemQuery, accounts, branchOwners)
+		},
+		Snapshots: func(id uint32) ([]databranchutils.HistoricalSource, error) {
+			return loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
 				return query(id, sql)
 			})
-			if err != nil {
-				return nil, err
-			}
-			local = append(local, snapshots...)
-		}
-		return local, nil
-	}
-	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, loadTenantSnapshots,
-		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
+		},
+		Tables: func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
 			return loadAlterDataBranchSnapshotTableIDs(systemQuery, sources, tableIDs)
 		},
-	)
+	})
 }
 
 func (c *Compile) planAlterLineageCompaction(
 	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge, now time.Time,
 ) (databranchutils.AlterLineageCompactionPlan, error) {
-	return completeAlterLineageCompactionPlan(dag, edges, now, func(accountID uint32, sql string) (executor.Result, error) {
+	return completeAlterLineageCompactionPlan(dag, edges, now, c.localLineageAccount(), func(accountID uint32, sql string) (executor.Result, error) {
 		return c.runSqlWithResult(sql, int32(accountID))
 	})
 }

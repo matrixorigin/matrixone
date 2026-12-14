@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 // branchSnapshotName is a thin alias over the databranchutils helper so that
@@ -246,30 +247,26 @@ func loadHistoricalSources(
 	return sources, nil
 }
 
-func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+func loadLineageAccounts(ctx context.Context, bh BackgroundExec, accounts []string, branchOwners []uint32) ([]databranchutils.LineageAccount, error) {
 	results, err := historicalLineageQuery(ctx, bh, databranchutils.LineageSnapshotAccountsSQL(accounts, branchOwners...))
 	if err != nil {
 		return nil, err
 	}
-	var ids []uint32
+	var owners []databranchutils.LineageAccount
 	for _, er := range results {
 		for row := uint64(0); row < er.GetRowCount(); row++ {
 			accountID, err := er.GetInt64(ctx, row, 0)
 			if err != nil {
 				return nil, err
 			}
-			ids = append(ids, uint32(accountID))
+			name, err := er.GetString(ctx, row, 1)
+			if err != nil {
+				return nil, err
+			}
+			owners = append(owners, databranchutils.LineageAccount{ID: uint32(accountID), Name: name})
 		}
 	}
-	var sources []databranchutils.HistoricalSource
-	for _, id := range ids {
-		snapshots, err := loadHistoricalSnapshots(defines.AttachAccountId(ctx, id), bh)
-		if err != nil {
-			return nil, err
-		}
-		sources = append(sources, snapshots...)
-	}
-	return sources, nil
+	return owners, nil
 }
 
 func loadHistoricalSnapshotTableIDs(
@@ -348,14 +345,28 @@ func compactHistoricalAlterLineageWithBH(
 	if err != nil {
 		return err
 	}
-	plan, err := databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources,
-		func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
-			return loadLineageTenantSnapshots(sysCtx, bh, accounts, branchOwners)
+	reader := databranchutils.LineageSnapshotReader{
+		Accounts: func(accounts []string, branchOwners []uint32) ([]databranchutils.LineageAccount, error) {
+			return loadLineageAccounts(sysCtx, bh, accounts, branchOwners)
 		},
-		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
+		Snapshots: func(id uint32) ([]databranchutils.HistoricalSource, error) {
+			return loadHistoricalSnapshots(defines.AttachAccountId(sysCtx, id), bh)
+		},
+		Tables: func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
 			return loadHistoricalSnapshotTableIDs(sysCtx, bh, sources, tableIDs)
 		},
-	)
+	}
+	if back, ok := bh.(*backExec); ok && engine.UsesLazyCatalog(back.backSes.GetStorage()) {
+		// The background context can already have switched to sys for PITR.
+		id := uint32(sysAccountID)
+		if ses := back.backSes.upstream; ses != nil {
+			if tenant := ses.GetTenantInfo(); tenant != nil {
+				id = tenant.GetTenantID()
+			}
+		}
+		reader.LocalOnly = &id
+	}
+	plan, err := databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, reader)
 	if err != nil || len(plan.TableIDs) == 0 {
 		return err
 	}

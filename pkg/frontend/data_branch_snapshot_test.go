@@ -241,7 +241,7 @@ func newHistoricalLineageBackgroundExec(
 	bh.sql2result[historicalAlterLineageEdgeSQL()] = historicalLineageTestResult(edgeRows, 6)
 	bh.sql2result[historicalSnapshotSourceSQL()] = historicalLineageTestResult(snapshotRows, 6)
 	bh.sql2result[historicalPitrSourceSQL()] = historicalLineageTestResult(pitrRows, 7)
-	bh.sql2result[databranchutils.LineageSnapshotAccountsSQL([]string{"acc"})] = historicalLineageTestResult(nil, 1)
+	bh.sql2result[databranchutils.LineageSnapshotAccountsSQL([]string{"acc"})] = historicalLineageTestResult(nil, 2)
 	return bh
 }
 

@@ -468,13 +468,80 @@ func computeAlterLineageCompactionPlan(
 	return plan
 }
 
+type LineageAccount struct {
+	ID   uint32
+	Name string
+}
+
+type LineageSnapshotReader struct {
+	// A lazy foreground operation owns only sys and its session catalog.
+	// A full CN (including scheduled GC) can inspect all owners.
+	LocalOnly *uint32
+	Accounts  func([]string, []uint32) ([]LineageAccount, error)
+	Snapshots func(uint32) ([]HistoricalSource, error)
+	Tables    func([]HistoricalSource, []uint64) ([]uint64, error)
+}
+
+// Keep the entire component if a tenant snapshot catalog cannot be checked.
+// A dropped owner has no local snapshots. Its retired branches need a full
+// CN only if a remaining user snapshot might require a historical table read.
+func (r LineageSnapshotReader) unverifiedNodes(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge,
+	component, retired []uint64, owners []LineageAccount,
+	sources []HistoricalSource,
+) map[uint64]struct{} {
+	if r.LocalOnly == nil {
+		return nil
+	}
+	foreign := make(map[string]bool)
+	unverified := make(map[uint64]bool)
+	for _, owner := range owners {
+		if owner.ID != *r.LocalOnly {
+			foreign[owner.Name] = true
+			if len(retired) != 0 {
+				unverified[uint64(owner.ID)] = true
+			}
+		}
+	}
+	held := make(map[uint64]struct{})
+	if len(foreign) != 0 {
+		for _, id := range component {
+			if foreign[edges[id].AccountName] {
+				held[id] = struct{}{}
+			}
+		}
+	}
+	if len(retired) == 0 {
+		return held
+	}
+	// As in HistoricalSnapshotSourcesForRetiredBranches, only an account
+	// snapshot with a known ID can exclude other creators without a lookup.
+	unknownScope := false
+	for _, source := range sources {
+		if !source.UserSnapshot {
+			continue
+		}
+		if source.Level != "account" || source.ObjectID == 0 {
+			unknownScope = true
+			break
+		}
+		unverified[source.ObjectID] = true
+	}
+	for _, id := range retired {
+		owner := dag.Info[id].Creator
+		if owner != 0 && owner != uint64(*r.LocalOnly) && (unknownScope || unverified[owner]) {
+			held[id] = struct{}{}
+		}
+	}
+	return held
+}
+
 // CompleteAlterLineageCompactionPlan checks the physical owners' snapshot
 // catalogs before deleting any edge. Only components still eligible for
 // reclamation after the system owners have been evaluated need tenant reads.
 func CompleteAlterLineageCompactionPlan(
 	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
-	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
-	loadSnapshotTables func([]HistoricalSource, []uint64) ([]uint64, error),
+	reader LineageSnapshotReader,
 ) (AlterLineageCompactionPlan, error) {
 	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
 	if len(plan.TableIDs) == 0 {
@@ -488,31 +555,48 @@ func CompleteAlterLineageCompactionPlan(
 			accounts[edge.AccountName] = struct{}{}
 		}
 	}
+	var retained map[uint64]struct{}
 	if len(accounts) != 0 || len(branchOwners) != 0 {
-		local, err := loadTenantSnapshots(slices.Sorted(maps.Keys(accounts)), branchOwners)
+		owners, err := reader.Accounts(slices.Sorted(maps.Keys(accounts)), branchOwners)
 		if err != nil {
 			return AlterLineageCompactionPlan{}, err
 		}
-		if len(local) != 0 {
+		initial := len(sources)
+		for _, owner := range owners {
+			if reader.LocalOnly != nil && owner.ID != *reader.LocalOnly {
+				continue
+			}
+			local, err := reader.Snapshots(owner.ID)
+			if err != nil {
+				return AlterLineageCompactionPlan{}, err
+			}
 			sources = append(sources, local...)
-			plan = ComputeAlterLineageCompactionPlan(dag, edges, sources)
+		}
+		retained = reader.unverifiedNodes(dag, edges, component, retired, owners, sources)
+		if len(sources) != initial || len(retained) != 0 {
+			plan = computeAlterLineageCompactionPlan(dag, edges, sources, retained)
 		}
 	}
-	if len(plan.TableIDs) == 0 {
+	if len(plan.TableIDs) == 0 || len(retired) == 0 {
 		return plan, nil
 	}
-	tables, err := loadSnapshotTables(dag.HistoricalSnapshotSourcesForRetiredBranches(sources, retired), retired)
+	if len(retained) != 0 {
+		retired, _ = dag.RetiredLogicalBranches(dag.ComponentsIDs(plan.TableIDs))
+	}
+	tables, err := reader.Tables(dag.HistoricalSnapshotSourcesForRetiredBranches(sources, retired), retired)
 	if err != nil {
 		return AlterLineageCompactionPlan{}, err
 	}
 	if len(tables) == 0 {
 		return plan, nil
 	}
-	historicalBranches := make(map[uint64]struct{}, len(tables))
-	for _, id := range tables {
-		historicalBranches[id] = struct{}{}
+	if retained == nil {
+		retained = make(map[uint64]struct{}, len(tables))
 	}
-	return computeAlterLineageCompactionPlan(dag, edges, sources, historicalBranches), nil
+	for _, id := range tables {
+		retained[id] = struct{}{}
+	}
+	return computeAlterLineageCompactionPlan(dag, edges, sources, retained), nil
 }
 
 // RetiredLogicalBranches returns the retired branch generations and the
@@ -560,7 +644,7 @@ func LineageSnapshotAccountsSQL(accounts []string, branchOwners ...uint32) strin
 	if len(scopes) > 1 {
 		scope = "(" + scope + ")"
 	}
-	return "select account_id from mo_catalog.mo_account where account_id > 0 and " + scope + " order by account_id"
+	return "select account_id, account_name from mo_catalog.mo_account where account_id > 0 and " + scope + " order by account_id"
 }
 
 func (d BranchReclaimDag) connectedComponent(
