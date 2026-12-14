@@ -117,7 +117,7 @@ func TestProviderChildSearchRunsPerProviderRow(t *testing.T) {
 			search := tc.builder.qry.Nodes[apply.Children[1]]
 			require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, search.NodeType)
 			require.Empty(t, search.Children)
-			require.True(t, search.IndexSearchScan.PostFilterOverFetch)
+			require.False(t, search.IndexSearchScan.PostFilterOverFetch)
 			require.Equal(t, lim.limit.GetLit().GetU64Val(), search.IndexSearchScan.CandidateLimit.GetLit().GetU64Val())
 			if lim.limit.GetP() != nil {
 				require.NotNil(t, search.IndexSearchScan.CandidateLimit.GetP(), "a prepared k is bound at execution")

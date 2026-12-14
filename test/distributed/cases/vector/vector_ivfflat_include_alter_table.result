@@ -116,7 +116,6 @@ where note in ("n2", "n4")
 order by l2_distance(embedding, "[1,2,3]")
 limit 2 by rank with option 'mode=post';
 ➤ id[4,32,0]  ¦  note[12,20,0]  𝄀
-2  ¦  n2  𝄀
-4  ¦  n4
+2  ¦  n2
 drop table vector_ivfflat_include_phase7_plain;
 drop database vector_ivfflat_include_phase7;

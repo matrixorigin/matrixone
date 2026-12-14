@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -42,7 +43,12 @@ func (builder *QueryBuilder) bindGraphTable(g *tree.GraphTable, ctx *BindContext
 		return 0, moerr.NewNoDB(reqCtx)
 	}
 	name := g.Graph.Compare()
-	graph, err := resolvePropertyGraph(builder.compCtx, database, name, ctx.snapshot)
+	compiler := builder.compCtx
+	if !builder.isPrepareStatement && builder.qry.StmtType == plan.Query_SELECT &&
+		ctx.remapOption == nil && len(ctx.viewPath) == 0 && builder.GetContext().Value(viewSchemaContextKey{}) == nil {
+		compiler = &graphDependencyContext{CompilerContext: compiler, query: builder.qry}
+	}
+	graph, err := resolvePropertyGraph(compiler, database, name, ctx.snapshot)
 	if err != nil {
 		return 0, err
 	}
@@ -282,6 +288,11 @@ func (s graphScope) property(ctx context.Context, name *tree.UnresolvedName) (tr
 	return &graphPropertyNull{UnresolvedName: name, typ: typ}, nil
 }
 
+// A table rewrite or view binding can change the visible key or its multiplicity.
+func (builder *QueryBuilder) canShareGraphScan(ctx *BindContext) bool {
+	return ctx.remapOption == nil && len(ctx.viewPath) == 0 && builder.GetContext().Value(viewSchemaContextKey{}) == nil
+}
+
 // graphEdgeUsesVertexRow proves that an edge endpoint reads the very row of
 // the vertex it joins: the same ordinary base table in the same database and
 // snapshot, with the endpoint columns equal to the complete non-null primary
@@ -290,8 +301,7 @@ func (builder *QueryBuilder) graphEdgeUsesVertexRow(ctx *BindContext, database s
 	if endpoint.vertex != vertex || edge.table != vertex.table || len(vertex.key) == 0 || len(vertex.key) != len(endpoint.columns) {
 		return false, nil
 	}
-	// A table rewrite or view binding can change the visible key or its multiplicity.
-	if ctx.remapOption != nil || len(ctx.viewPath) != 0 || builder.GetContext().Value(viewSchemaContextKey{}) != nil {
+	if !builder.canShareGraphScan(ctx) {
 		return false, nil
 	}
 	for i, key := range vertex.key {

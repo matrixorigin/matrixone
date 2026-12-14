@@ -370,7 +370,8 @@ create stage table_dump_release_clock_stage url = 'file://$resources/table_dump_
 set timestamp = 1704888000.123456;
 load table ordinary_ts_nullable from 'stage://table_dump_release_clock_stage/ts_nullable';
 load table ordinary_ts_nested from 'stage://table_dump_release_clock_stage/ts_nested';
-select count(*) as restored_tables from information_schema.tables where table_schema = database() and table_name in ('ordinary_ts_nullable', 'ordinary_ts_nested');
+load table ordinary_ts_combined from 'stage://table_dump_release_clock_stage/ts_combined';
+select count(*) as restored_tables from information_schema.tables where table_schema = database() and table_name in ('ordinary_ts_nullable', 'ordinary_ts_nested', 'ordinary_ts_combined');
 load table restored_ts_nullable from 'stage://table_dump_release_clock_stage/ts_nullable' with release 'v4.2.9' checksum '45d56ee0875c5ef5bfde119df8849a7a42e09f7f3b84336b85314c4a32537786';
 insert into restored_ts_nullable(id) values (2);
 select id, microsecond(v) = if(id = 1, 176436, 123456) as exact_time from restored_ts_nullable order by id;
@@ -383,6 +384,12 @@ select id, microsecond(v) = if(id = 1, 233000, 123000) as exact_time from restor
 load table ordinary_ts_explicit from 'stage://table_dump_release_clock_stage/ts_explicit';
 insert into ordinary_ts_explicit(id) values (2);
 select id, microsecond(v) = if(id = 1, 233000, 123000) as exact_time from ordinary_ts_explicit order by id;
+set @dump_clock_zone = @@time_zone;
+set time_zone = '+00:00';
+load table restored_ts_combined from 'stage://table_dump_release_clock_stage/ts_combined' with release 'v4.2.9' checksum 'a14baef5ea510b682239ae87aa335f11ef06330681c9ddb43f879a1d939b195d';
+insert into restored_ts_combined(id) values (2);
+select id, mixed, epoch_value is null as pre_epoch_null, clock_value, seconds_value from restored_ts_combined order by id;
+set time_zone = @dump_clock_zone;
 set timestamp = 0;
 drop stage table_dump_release_clock_stage;
 

@@ -17,6 +17,7 @@ package shuffle
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -44,6 +45,8 @@ type Shuffle struct {
 	ShuffleExpr        *plan.Expr
 	DrainAllBuckets    bool
 	StringHashKey      bool
+	// GroupInputCols is set only on a private local edge to a matching Group.
+	GroupInputCols int
 	// ShuffleKeyColumns selects a complete equality tuple for local-only
 	// synchronous hash routing. It is not part of the remote pipeline format.
 	ShuffleKeyColumns []int32
@@ -116,6 +119,12 @@ type container struct {
 	producerDone    chan struct{}
 	producerRows    int64
 	producerSize    int64
+	// producerActive is the producer's own partitioning time. The analyzer
+	// belongs to the consumer goroutine, so Reset adds it after the join.
+	producerActive time.Duration
+	// lockWait is the time a local shuffle's producer, or a synchronous
+	// worker, was blocked on bucket locks, until takeLockWait accounts for it.
+	lockWait time.Duration
 
 	directBatches chan directHandoff
 	directAck     chan struct{}
@@ -124,6 +133,7 @@ type container struct {
 	bufFromPool   bool
 	keyVectors    []*vector.Vector
 	keyHashes     *vector.Vector
+	groupInput    *batch.Batch
 	// keyHashesMP is the pool keyHashes was created with.
 	keyHashesMP       *mpool.MPool
 	selectionBacking  []int64
@@ -236,6 +246,7 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 			stats := shuffle.OpAnalyzer.GetOpStats()
 			stats.InputRows += shuffle.ctr.producerRows
 			stats.InputSize += shuffle.ctr.producerSize
+			stats.TimeConsumed += int64(shuffle.ctr.producerActive)
 		}
 	} else if !pipelineFailed && err == nil {
 		shuffle.stopWritingOnce()
@@ -284,6 +295,8 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 	shuffle.ctr.producerDone = nil
 	shuffle.ctr.producerRows = 0
 	shuffle.ctr.producerSize = 0
+	shuffle.ctr.producerActive = 0
+	shuffle.ctr.lockWait = 0
 	shuffle.ctr.directBatches = nil
 	shuffle.ctr.directAck = nil
 	shuffle.ctr.consumerDone = nil
@@ -293,6 +306,7 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 }
 
 func (shuffle *Shuffle) freeKeyScratch(proc *process.Process) {
+	shuffle.ctr.groupInput = nil
 	clear(shuffle.ctr.keyVectors)
 	shuffle.ctr.keyVectors = nil
 	if shuffle.ctr.keyHashes != nil {

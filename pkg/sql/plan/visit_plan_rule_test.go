@@ -1675,24 +1675,27 @@ func TestResetParamRefRulePreservesAggregateConfig(t *testing.T) {
 	}
 	expr, err := BindFuncExprImplByPlanExpr(context.Background(), "abs", []*planpb.Expr{param})
 	require.NoError(t, err)
-	expr.GetF().AggConfig = []byte{1, 2, 3}
-	expr.GetF().AggConfigType = planpb.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER
+	fraction := &planpb.Expr{
+		Typ:  planpb.Type{Id: int32(types.T_int64)},
+		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 1}},
+	}
+	expr.GetF().AggConfig = &planpb.AggregateConfig{Kind: &planpb.AggregateConfig_Percentile{
+		Percentile: &planpb.PercentileConfig{Fraction: fraction, Descending: true, WithinGroup: true},
+	}}
 
 	rule := NewResetParamRefRule(context.Background(), []*planpb.Expr{
 		makePlan2Int64ConstExprWithType(7),
+		makePlan2Int64ConstExprWithType(1),
 	})
 	rewritten, err := rule.ApplyExpr(expr)
 	require.NoError(t, err)
 	require.Equal(t, int64(7), rewritten.GetF().Args[0].GetLit().GetI64Val())
-	require.Equal(t, []byte{1, 2, 3}, rewritten.GetF().AggConfig)
-	require.Equal(
-		t,
-		planpb.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
-		rewritten.GetF().AggConfigType,
-	)
-
-	rewritten.GetF().AggConfig[0] = 9
-	require.Equal(t, byte(1), expr.GetF().AggConfig[0])
+	// The configuration keeps its form, and its parameters get their values.
+	cfg := rewritten.GetF().AggConfig.GetPercentile()
+	require.NotNil(t, cfg)
+	require.True(t, cfg.Descending)
+	require.True(t, cfg.WithinGroup)
+	require.Equal(t, int64(1), cfg.Fraction.GetLit().GetI64Val())
 }
 
 func TestResetParamRefRuleRebindsTypedAncestors(t *testing.T) {

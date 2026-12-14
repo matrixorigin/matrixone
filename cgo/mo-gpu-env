@@ -59,7 +59,8 @@ for mo_gpu_path in "$PIXI_PROJECT_ROOT/pixi.lock" \
     fi
 done
 MO_GPU_CFLAGS="-I$MO_GPU_CUDA_ROOT/include -I$MO_GPU_PREFIX/include"
-MO_GPU_LDFLAGS="-L$MO_GPU_CUDA_ROOT/lib/stubs -lcuda -L$MO_GPU_CUDA_ROOT/lib -lcudart -L$MO_GPU_PREFIX/lib -lcuvs -lcuvs_c -lstdc++"
+# -rpath-link: conda's cross ld does not follow libcuvs/libmocuvs RPATHs.
+MO_GPU_LDFLAGS="-L$MO_GPU_CUDA_ROOT/lib/stubs -lcuda -L$MO_GPU_CUDA_ROOT/lib -lcudart -L$MO_GPU_PREFIX/lib -lcuvs -lcuvs_c -lstdc++ -Wl,-rpath-link,$MO_GPU_PREFIX/lib -Wl,-rpath-link,$MO_GPU_CUDA_ROOT/lib"
 MO_GPU_RUNTIME_PATH="$MO_GPU_CUDA_ROOT/lib:$MO_GPU_PREFIX/lib"
 CC=$MO_GPU_CC
 CXX=$MO_GPU_CXX

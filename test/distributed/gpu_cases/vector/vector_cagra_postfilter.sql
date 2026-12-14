@@ -68,8 +68,10 @@ select id from t where c_noinc = 102 order by l2_distance(v, '[12,12,12,12,12,12
 -- (3) MIXED: c_inc is pushed (pre-filter), c_noinc is post-filtered. Both apply.
 select id from t where c_inc <= 14 and c_noinc >= 108 order by l2_distance(v, '[12,12,12,12,12,12,12,12]') asc limit 20;
 
--- (4) Small LIMIT shrinks the candidate window: a far post-filter match (id 2,
---     c_noinc=102) falls outside the window and is not returned (approximate).
+-- (4) Small LIMIT shrinks the candidate window of mode=post: a far post-filter match (id 2,
+--     c_noinc=102) falls outside the window and is not returned (approximate). The default
+--     (auto: iterative) reads the filter through membership and returns it.
+select id from t where c_noinc = 102 order by l2_distance(v, '[12,12,12,12,12,12,12,12]') asc limit 1 by rank with option 'mode=post';
 select id from t where c_noinc = 102 order by l2_distance(v, '[12,12,12,12,12,12,12,12]') asc limit 1;
 
 drop database cagra_postfilter;

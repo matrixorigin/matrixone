@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -67,4 +68,36 @@ func AssertInvalidRuntimeKeys(t testing.TB, data []byte) {
 		t.Cleanup(p.Release)
 	}
 	require.Error(t, err)
+}
+
+// RuntimeMembership builds the membership filter a runtime filter producer sends for
+// an encoded key vector fixture and its number of keys: an exact C set for integer
+// keys, a bloom filter otherwise. The test owns it through Cleanup.
+func RuntimeMembership(t testing.TB, data []byte) (docfilter.MembershipFilter, uint64) {
+	t.Helper()
+	keys := RuntimeKeyPayload(t, data)
+	if keys == nil || keys.Rows() == 0 {
+		return nil, 0
+	}
+	var (
+		filter docfilter.MembershipFilter
+		err    error
+	)
+	if docfilter.SupportsBitset(keys.Type()) {
+		filter, err = docfilter.NewForCKeys(context.Background(), keys, nil)
+	} else {
+		filter, err = docfilter.NewBloom(func(fn func(*vector.Vector) error) error {
+			return keys.Visit(context.Background(), fn)
+		}, keys.Rows(), 0, nil)
+	}
+	require.NoError(t, err)
+	t.Cleanup(filter.Free)
+	return filter, keys.Rows()
+}
+
+// RuntimeMembershipFilter is RuntimeMembership without the key count.
+func RuntimeMembershipFilter(t testing.TB, data []byte) docfilter.MembershipFilter {
+	t.Helper()
+	filter, _ := RuntimeMembership(t, data)
+	return filter
 }

@@ -1606,14 +1606,10 @@ func (exec *vectorMatmulExec) newState(mp *mpool.MPool, allocation *AllocationAc
 	return newVectorMatmulState(mp, allocation, exec.cfg.nq, exec.cfg.topk)
 }
 
-// SetExtraInformation parses the configuration. With an account attached, which the
+// Configure parses the configuration. With an account attached, which the
 // aggregate factories attach first, the account admits the bound of the parse before it
 // allocates, and keeps the configuration's charge after it.
-func (exec *vectorMatmulExec) SetExtraInformation(partialResult any, _ int) error {
-	raw, ok := partialResult.([]byte)
-	if !ok {
-		return moerr.NewInternalErrorNoCtxf("vector_matmul: unexpected configuration %T", partialResult)
-	}
+func (exec *vectorMatmulExec) Configure(raw []byte) error {
 	// a new configuration replaces the held one; its charge is returned first
 	exec.releaseConfig()
 	var reservation *mpool.CapacityReservation
@@ -2156,7 +2152,7 @@ func (exec *vectorMatmulExec) mergeCompatible(other *vectorMatmulExec) bool {
 		exec.argTypes[0].Eq(other.argTypes[0]) && exec.argTypes[1].Eq(other.argTypes[1])
 }
 
-func (exec *vectorMatmulExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
+func (exec *vectorMatmulExec) mergeGroup(next AggFuncExec, groupIdx1, groupIdx2 int) error {
 	other, ok := next.(*vectorMatmulExec)
 	if !ok || !exec.mergeCompatible(other) {
 		return mpool.ErrAllocationAccountMismatch
@@ -2180,7 +2176,7 @@ func (exec *vectorMatmulExec) BatchMerge(next AggFuncExec, offset int, groups []
 		if group == GroupNotMatched {
 			continue
 		}
-		if err := exec.Merge(next, int(group-1), offset+i); err != nil {
+		if err := exec.mergeGroup(next, int(group-1), offset+i); err != nil {
 			return err
 		}
 	}

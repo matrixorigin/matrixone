@@ -92,12 +92,14 @@ func TestBuildOrderedSetAggregates(t *testing.T) {
 			fn := findAggregateByName(queryPlan.GetQuery(), tc.function)
 			require.NotNil(t, fn)
 			if tc.wantOrder {
-				require.NotEqual(t, planpb.AggregateConfigType_AGG_CONFIG_NONE, fn.AggConfigType)
-				require.NotEmpty(t, fn.AggConfig)
+				require.True(t, isGroupConcatOrdered(fn))
 				return
 			}
-			require.Len(t, fn.Args, 2)
-			require.Equal(t, tc.desc, fn.AggConfig[0])
+			require.Len(t, fn.Args, 1)
+			cfg := fn.GetAggConfig().GetPercentile()
+			require.NotNil(t, cfg)
+			require.True(t, cfg.WithinGroup)
+			require.Equal(t, tc.desc == 1, cfg.Descending)
 		})
 	}
 }
@@ -161,8 +163,11 @@ func TestBuildApproxPercentileWithinGroupPreservesOrdinaryForm(t *testing.T) {
 			require.NoError(t, err)
 			fn := findAggregateByName(queryPlan.GetQuery(), NameApproxPercentile)
 			require.NotNil(t, fn)
-			require.Len(t, fn.Args, 2)
-			require.Equal(t, tc.wantDirection, fn.AggConfig)
+			require.Len(t, fn.Args, 1)
+			cfg := fn.GetAggConfig().GetPercentile()
+			require.NotNil(t, cfg)
+			require.Equal(t, tc.wantDirection != nil, cfg.WithinGroup)
+			require.Equal(t, len(tc.wantDirection) == 1 && tc.wantDirection[0] == 1, cfg.Descending)
 		})
 	}
 }
@@ -396,21 +401,21 @@ func TestBuildOrderedSetWindowFunctions(t *testing.T) {
 			name:      "continuous partition",
 			function:  NamePercentileCont,
 			sql:       "select percentile_cont(0.5) within group (order by a) over (partition by b) from select_test.bind_select",
-			wantArgs:  2,
+			wantArgs:  1,
 			direction: []byte{0},
 		},
 		{
 			name:      "discrete descending with window order",
 			function:  NamePercentileDisc,
 			sql:       "select percentile_disc(0.75) within group (order by a desc) over (partition by b order by a) from select_test.bind_select",
-			wantArgs:  2,
+			wantArgs:  1,
 			direction: []byte{1},
 		},
 		{
 			name:      "approximate",
 			function:  NameApproxPercentile,
 			sql:       "select approx_percentile(0.25) within group (order by a) over () from select_test.bind_select",
-			wantArgs:  2,
+			wantArgs:  1,
 			direction: []byte{0},
 		},
 		{
@@ -423,7 +428,7 @@ func TestBuildOrderedSetWindowFunctions(t *testing.T) {
 			name:     "ordinary approximate remains supported",
 			function: NameApproxPercentile,
 			sql:      "select approx_percentile(a, 0.25) over () from select_test.bind_select",
-			wantArgs: 2,
+			wantArgs: 1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -436,7 +441,7 @@ func TestBuildOrderedSetWindowFunctions(t *testing.T) {
 			fn := findWindowFunctionByName(queryPlan.GetQuery(), tc.function)
 			require.NotNil(t, fn)
 			require.Len(t, fn.Args, tc.wantArgs)
-			require.Equal(t, tc.direction, fn.AggConfig)
+			require.Equal(t, tc.direction, percentileDirection(fn))
 			require.Nil(t, findAggregateByName(queryPlan.GetQuery(), tc.function))
 		})
 	}
@@ -490,9 +495,9 @@ func TestBuildPreparedOrderedSetWindow(t *testing.T) {
 	require.NoError(t, err)
 	fn := findWindowFunctionByName(queryPlan.GetQuery(), NamePercentileDisc)
 	require.NotNil(t, fn)
-	require.Len(t, fn.Args, 2)
-	require.True(t, preparedExprContainsParam(fn.Args[1]))
-	require.Equal(t, []byte{1}, fn.AggConfig)
+	require.Len(t, fn.Args, 1)
+	require.True(t, preparedExprContainsParam(fn.AggConfig.GetPercentile().GetFraction()))
+	require.Equal(t, []byte{1}, percentileDirection(fn))
 }
 
 func TestPreparedOrderedSetWindowPlanRoundTrip(t *testing.T) {
@@ -518,7 +523,7 @@ func TestPreparedOrderedSetWindowPlanRoundTrip(t *testing.T) {
 	require.Equal(t, originalWindow, restoredWindow,
 		"persisted plan must retain the prepared marker, aggregate direction, partition, order, and frame")
 	restoredFn := restoredWindow.WindowFunc.GetF()
-	require.Len(t, restoredFn.Args, 2)
-	require.True(t, preparedExprContainsParam(restoredFn.Args[1]))
-	require.Equal(t, []byte{1}, restoredFn.AggConfig)
+	require.Len(t, restoredFn.Args, 1)
+	require.True(t, preparedExprContainsParam(restoredFn.AggConfig.GetPercentile().GetFraction()))
+	require.Equal(t, []byte{1}, percentileDirection(restoredFn))
 }

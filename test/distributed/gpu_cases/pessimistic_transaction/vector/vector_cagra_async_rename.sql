@@ -18,6 +18,8 @@
 SET experimental_cagra_index = 1;
 SET cagra_threads_build = 7;
 SET cagra_max_index_capacity = 99999;
+-- the cached index model is refreshed within 1s, so probes after a CDC write see it
+select mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '1s') not like '%failed=[%' as all_cn_updated;
 
 drop database if exists cagra_async_rename;
 create database cagra_async_rename;
@@ -145,4 +147,5 @@ select pk2 from t4_new order by l2_distance(v2, '[77,77,77,77,77,77,77,77]') lim
 select pk2 from t4_new where c2 = 0 order by l2_distance(v2, '[76.4,76.4,76.4,76.4,76.4,76.4,76.4,76.4]') limit 1;
 select pk2 from t4_new where c2 = 1 order by l2_distance(v2, '[76.4,76.4,76.4,76.4,76.4,76.4,76.4,76.4]') limit 1;
 
+set @freshness_restore = mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '0');
 drop database cagra_async_rename;

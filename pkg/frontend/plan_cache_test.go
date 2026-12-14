@@ -58,6 +58,74 @@ func Test_BasicGet(t *testing.T) {
 	require.False(t, pc.isCached("abcde"))
 }
 
+func TestGraphPlanCache(t *testing.T) {
+	query := &pbplan.Query{
+		StmtType: pbplan.Query_SELECT,
+		GraphAccesses: []*pbplan.GraphAccess{
+			{DatabaseName: "db", RelationName: "g"},
+			{DatabaseName: "db", RelationName: "v"},
+		},
+		CatalogDependencies: []*pbplan.ObjectRef{
+			{SchemaName: "db", ObjName: "g", Db: 1, Obj: 2},
+			{SchemaName: "db", ObjName: "v", Db: 1, Obj: 3, Server: 4},
+			{SchemaName: "db", ObjName: "unused", Db: 1, Obj: 5, Server: 6},
+		},
+	}
+	p := &pbplan.Plan{Plan: &pbplan.Plan_Query{Query: query}}
+	require.True(t, checkNodeCanCache(p))
+	require.False(t, preparedLogicalPlanReusable(&tree.Select{}, p))
+	require.False(t, planReuse(false, p, preparedPhysicalCompile).reusable)
+	for name, change := range map[string]func(*pbplan.Query){
+		"write":          func(q *pbplan.Query) { q.StmtType = pbplan.Query_INSERT },
+		"rewrite":        func(q *pbplan.Query) { q.HasTableRewrite = true },
+		"view":           func(q *pbplan.Query) { q.GraphAccesses[0].ViewPath = []*pbplan.ViewStep{{}} },
+		"other database": func(q *pbplan.Query) { q.GraphAccesses[0].DatabaseName = "other" },
+		"missing ID":     func(q *pbplan.Query) { q.CatalogDependencies[2].Obj = 0 },
+		"snapshot":       func(q *pbplan.Query) { q.CatalogDependencies[2].Snapshot = &pbplan.Snapshot{} },
+		"subscription":   func(q *pbplan.Query) { q.CatalogDependencies[0].SubscriptionName = "sub" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := plan.DeepCopyPlan(p)
+			change(candidate.GetQuery())
+			require.False(t, checkNodeCanCache(candidate))
+		})
+	}
+
+	pc := newPlanCache(1)
+	defer pc.clean()
+	pc.cache("sql", []tree.Statement{&trackedStatement{}}, []*pbplan.Plan{p})
+	hit := pc.get("sql")
+	require.NotNil(t, hit)
+	require.Same(t, p, hit.plans[0])
+	defs := map[string]*pbplan.TableDef{
+		"g":      {DbId: 1, TblId: 2, TableType: catalog.SystemGraphRel},
+		"v":      {DbId: 1, TblId: 3, Version: 4},
+		"unused": {DbId: 1, TblId: 5, Version: 6},
+	}
+	changed := func() bool {
+		stale, err := checkModify(hit.plans[0], func(db, name string, _ *plan.Snapshot, _ *plan.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+			return &plan.ObjectRef{SchemaName: db, ObjName: name}, defs[name], nil
+		})
+		require.NoError(t, err)
+		return stale
+	}
+	require.False(t, changed())
+	defs["unused"].Version++
+	require.True(t, changed())
+	defs["unused"].Version--
+	defs["g"].TblId++
+	require.True(t, changed())
+	delete(defs, "g")
+	require.True(t, changed())
+
+	// Incomplete evidence must also prevent publishing a retry generation.
+	incomplete := plan.DeepCopyPlan(p)
+	incomplete.GetQuery().CatalogDependencies = incomplete.GetQuery().CatalogDependencies[1:]
+	require.False(t, checkNodeCanCache(incomplete))
+	require.False(t, pc.updatePlanGeneration("sql", 0, p, incomplete, timestamp.Timestamp{}, nil))
+	require.False(t, pc.isCached("sql"))
+}
+
 func Test_LRU(t *testing.T) {
 	pc := newPlanCache(3)
 

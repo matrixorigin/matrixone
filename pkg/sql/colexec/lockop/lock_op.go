@@ -314,6 +314,12 @@ func callNonBlocking(
 			}
 			return result, lockOp.ctr.retryError
 		}
+		// A feedback round marker bypasses row locking.
+		// If a retry is pending, a read past it would wait on this same round.
+		if result.Batch.Last() {
+			return result, lockOp.ctr.retryError
+		}
+
 		if !result.Batch.IsEmpty() {
 			lockOp.ctr.lockCount += int64(result.Batch.RowCount())
 			if err := performLock(result.Batch, proc, lockOp, analyzer, -1); err != nil {

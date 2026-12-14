@@ -27,8 +27,8 @@ import (
 )
 
 // TagSorted64 marks an exact, sorted uint64 membership set. The payload is
-// [count uint64][count sorted uint64 values], all little-endian. Unlike
-// CRoaring, this representation has no opaque C allocation: the transported
+// [count uint64][count sorted uint64 values], all little-endian. It has no
+// opaque C allocation: the transported
 // payload is also the live probe structure. That makes memory linear and
 // visible to Go while still allowing the C vector-search callback to binary
 // search it directly.

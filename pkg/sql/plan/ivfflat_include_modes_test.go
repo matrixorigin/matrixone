@@ -261,16 +261,12 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeWithIncludeFilterIsOneSearch(t 
 	root, err := builder.applyIndicesForSortUsingIvfflat(projectID, vecCtx, multiTableIndex, nil, nil)
 	require.NoError(t, err)
 
-	for _, node := range builder.qry.Nodes {
-		require.NotEqual(t, plan.Node_ADAPTIVE_TOP, node.NodeType)
-	}
-
 	tableFuncNode := findIvfTableFunctionNode(builder, root)
 	require.NotNil(t, tableFuncNode)
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, tableFuncNode.NodeType)
 	require.Len(t, tableFuncNode.TableDef.Cols, 2)
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 	require.Empty(t, tableFuncNode.IndexSearchScan.PreFilters)
 	require.Zero(t, testAlgoExpr(tableFuncNode.IndexSearchScan, ivfflatplan.FirstRoundLimitExpr))
 	require.Zero(t, testIvfScanOptions(t, tableFuncNode.IndexSearchScan).BucketExpandStep)
@@ -517,7 +513,7 @@ func TestApplyIndicesForSortUsingIvfflat_IncludeModePartialPushdownKeepsResidual
 	require.Len(t, tableFuncNode.TableDef.Cols, 2)
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 	require.Len(t, tableFuncNode.IndexSearchScan.PreFilters, 1)
 	assert.Equal(t, int32(5), tableFuncNode.IndexSearchScan.PreFilters[0].GetF().Args[0].GetCol().ColPos)
 	assert.Equal(t, catalog.SystemSI_IVFFLAT_IncludeColPrefix+"category", tableFuncNode.IndexSearchScan.PreFilters[0].GetF().Args[0].GetCol().Name)
@@ -563,7 +559,7 @@ func TestApplyIndicesForSortUsingIvfflat_IncludeModeResidualOnlyUsesSingleRoundP
 	require.NotNil(t, tableFuncNode)
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 	require.Empty(t, tableFuncNode.IndexSearchScan.PreFilters)
 	require.Zero(t, testAlgoExpr(tableFuncNode.IndexSearchScan, ivfflatplan.FirstRoundLimitExpr))
 	require.Len(t, tableFuncNode.RuntimeFilterProbeList, 1)
@@ -723,7 +719,7 @@ func TestApplyIndicesForSortUsingIvfflat_PreModeWithFiltersUsesCandidateWindow(t
 	require.Len(t, tableFuncNode.TableDef.Cols, 2)
 	require.Equal(t, uint64(3), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 	require.Equal(t, uint64(3), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 	require.Empty(t, tableFuncNode.IndexSearchScan.PreFilters)
 	require.Len(t, tableFuncNode.RuntimeFilterProbeList, 1)
 	require.True(t, tableFuncNode.Stats.GetForceOneCN())
@@ -907,8 +903,7 @@ func TestApplyIndicesForSortUsingIvfflat_PreMatchesIterativeIndexFilters(t *test
 // An auto query runs one search: post without a filter; with a filter on INCLUDE columns,
 // iterative, deciding at run time from the counted entries; with another filter, from its
 // estimated selectivity: the exact sort at 1% or below, post at 80% or above, iterative
-// otherwise. No mode runs auto when enable_vector_auto_mode_by_default is on. No region
-// builds ADAPTIVE_TOP.
+// otherwise. No mode runs auto when enable_vector_auto_mode_by_default is on.
 func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -927,6 +922,8 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 		{"other filter, fewer estimated rows than twice the limit", "auto", 0, "note", 0.000001, 4, "force"},
 		{"other filter at 25%", "auto", 0, "note", 0.25, 4, "iterative"},
 		{"other filter at 90% is not post", "auto", 0, "note", 0.9, 4, "iterative"},
+		{"pre with an other filter tests its membership in its lists", "pre", 0, "note", 0.25, 4, "pre"},
+		{"iterative with an other filter selects once", "iterative", 0, "note", 0.25, 4, "iterative"},
 		{"default runs auto", "", 1, "category", 0.25, 4, "iterative"},
 		{"default without auto", "", 0, "category", 0.25, 4, "post"},
 		{"pre selects once and searches its lists", "pre", 0, "category", 0.25, 4, "pre"},
@@ -1011,9 +1008,6 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 
 			root, err := builder.applyIndicesForSortUsingIvfflat(projectID, vecCtx, multiTableIndex, nil, nil)
 			require.NoError(t, err)
-			for _, node := range builder.qry.Nodes {
-				require.NotEqual(t, plan.Node_ADAPTIVE_TOP, node.NodeType)
-			}
 			search := findIvfTableFunctionNode(builder, root)
 			if tc.want == "force" {
 				require.Equal(t, projectID, root)
@@ -1038,16 +1032,25 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				require.Equal(t, tc.mode == "auto" || tc.autoDefault == 1, opts.DecideExact)
 				if opts.DecideExact {
 					require.Equal(t, int64(7), opts.ExactBlocks)
-					require.Equal(t, int64(10000), opts.ExactRows)
 				} else {
 					require.Zero(t, opts.ExactBlocks)
-					require.Zero(t, opts.ExactRows)
 				}
+				require.Zero(t, opts.MembershipSelectKeys)
 				if tc.want == "iterative" {
 					require.Equal(t, tc.factor, opts.CandidateFactor)
 				} else {
 					require.Zero(t, opts.CandidateFactor)
 				}
+			} else if tc.filter == "note" && tc.want == "iterative" {
+				// The other filter reaches the index search as the PRE join's membership,
+				// which an iterative or auto search selects with once; pre does not.
+				require.Empty(t, search.IndexSearchScan.PreFilters)
+				require.True(t, opts.Select)
+				require.Equal(t, tc.want == "iterative", opts.ExtendLists)
+				decide := tc.mode == "auto" || tc.autoDefault == 1
+				require.Equal(t, decide, opts.DecideExact)
+				require.Equal(t, max(int64(vecCtx.scanNode.Stats.TableCnt*0.01), 1), opts.MembershipSelectKeys)
+				require.Equal(t, tc.factor, opts.CandidateFactor)
 			} else {
 				require.False(t, opts.Select)
 			}

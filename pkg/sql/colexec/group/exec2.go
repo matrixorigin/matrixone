@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -583,6 +584,26 @@ func (group *Group) ensureRuntimeEmptyGroupingSet() error {
 	return nil
 }
 
+func (ctr *container) existingStringGroup(id uint64) ([]byte, bool) {
+	if id/aggBatchSize >= uint64(len(ctr.groupByBatches)) {
+		return nil, false
+	}
+	bat := ctr.groupByBatches[id/aggBatchSize]
+	row := int(id % aggBatchSize)
+	if row >= bat.RowCount() {
+		return nil, false
+	}
+	return bat.Vecs[0].GetBytesAt(row), true
+}
+
+func (ctr *container) previewGroups(start, count int, keys []*vector.Vector, hashes []uint64) error {
+	hr := &ctr.hr
+	if ctr.portableStringGroups {
+		return hashmap.PreviewStringGroups(hr.TxnItr, keys[0], start, count, hashes, hr.Hash.GroupCount(), ctr.existingStringGroup, &hr.insertPlan)
+	}
+	return hr.TxnItr.PreviewInsert(start, count, keys, hr.Hash.GroupCount(), &hr.insertPlan)
+}
+
 func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool, error) {
 	var err error
 	inputRowBase := group.ctr.inputRowCount
@@ -664,9 +685,15 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// here is a strange loop.   our hash table exposed something called
 		// hashmap.UnitLimit -- which limits per iteration insert mini batch size.
 		count := bat.RowCount()
+		var hashes []uint64
+		if group.NumChildren() == 1 {
+			if child, ok := group.GetChildren(0).(*shuffle.Shuffle); ok {
+				hashes, group.ctr.portableStringGroups = child.GroupHashes(bat)
+			}
+		}
 		var hashBytesBefore int64
 		var compactHitRows, directIndexRows int64
-		compactEligible := !group.ProducesGroupingSets() &&
+		compactEligible := !group.ctr.portableStringGroups && !group.ProducesGroupingSets() &&
 			compactGroupExpressions(group.GroupBy)
 		if !group.ctr.hr.IsEmpty() {
 			hashBytesBefore = group.ctr.hr.Hash.Size()
@@ -704,10 +731,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						preview, compact, err = group.ctr.previewCompactGroups(hashKeyVecs, i, n)
 					}
 					if err == nil && !compact {
-						err = group.ctr.hr.TxnItr.PreviewInsert(
-							i, n, hashKeyVecs,
-							group.ctr.hr.Hash.GroupCount(),
-							&group.ctr.hr.insertPlan)
+						err = group.ctr.previewGroups(i, n, hashKeyVecs, hashes)
 						if err == nil {
 							preview.values = group.ctr.hr.insertPlan.Values()
 							preview.inserted = group.ctr.hr.insertPlan.Inserted()
@@ -827,6 +851,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			}
 		} // end of mini batch for loop
 
+		if group.ctr.portableStringGroups && hashes != nil {
+			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupReusedHashRows", int64(count))
+		}
 		if compactHitRows > 0 {
 			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupCompactLookupRows", compactHitRows)
 		}

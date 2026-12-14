@@ -71,7 +71,7 @@ func TestChunkedIntegerMembership(t *testing.T) {
 			defer filter.Free()
 			// All native forms and the serialized Go form must include every
 			// chunk in one set, including values beyond the first chunk.
-			data, err := BuildKeysWithMemoryAdmission(context.Background(), keys, admission)
+			data, err := Marshal(filter)
 			require.NoError(t, err)
 			decoded, err := NewWithMemoryAdmission(data, admission)
 			require.NoError(t, err)

@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -473,4 +474,18 @@ func TestFullTextIndexTokenizeRequiresInputRelation(t *testing.T) {
 		"select * from fulltext_index_tokenize('', 1, 'body') f",
 	)
 	require.ErrorContains(t, err, "fulltext_index_tokenize requires a left input relation")
+}
+
+// FUNCTION_SCAN aliases can rename a prefix. Even when the parser doesn't
+// currently expose that syntax for a function, the AST ownership proof must
+// match the binder rather than declaring the unrenamed suffix absent.
+func TestPageTableFunctionAliasNames(t *testing.T) {
+	tf := &tree.TableFunction{Func: &tree.FuncExpr{Func: tree.ResolvableFunctionReference{
+		FunctionReference: tree.NewUnresolvedName(tree.NewCStr("generate_random_int64", 1)),
+	}}}
+	require.Equal(t, []string{"nth", "i64"}, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, nil))
+	require.Equal(t, []string{"first", "i64"}, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"first"}))
+	require.Nil(t, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"a", "b", "c"}))
+	tf.Func.Func.FunctionReference = tree.NewUnresolvedName(tree.NewCStr("result_scan", 1))
+	require.Nil(t, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"first"}))
 }

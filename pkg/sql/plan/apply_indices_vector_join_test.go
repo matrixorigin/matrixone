@@ -406,6 +406,7 @@ func TestApplyIndicesForSortUsingIvfflat_SemiMembership(t *testing.T) {
 	membershipInput := tc.builder.qry.Nodes[originalMembershipNode.Children[1]]
 	membershipInput.Limit = makePlan2Uint64ConstExprWithType(2)
 	membershipInput.Offset = makePlan2Uint64ConstExprWithType(1)
+	tc.builder.qry.Nodes[tc.mainScanNodeID].Stats = &plan.Stats{TableCnt: 1000}
 
 	pluginCtx, pluginIndex := toPlanplugin(vecCtx, newVectorJoinIvfIndex())
 	newNodeID, applied, err := tc.builder.ApplyIndicesForSortUsingIvfflat(pluginCtx, pluginIndex, tc.projNodeID, planplugin.ApplyForSortOpts{})
@@ -429,13 +430,15 @@ func TestApplyIndicesForSortUsingIvfflat_SemiMembership(t *testing.T) {
 	require.True(t, reachable[vectorScan.NodeId])
 	require.Len(t, vectorScan.RuntimeFilterProbeList, 1)
 	require.True(t, vectorScan.RuntimeFilterProbeList[0].UseMembershipFilter)
-	require.True(t, vectorScan.RuntimeFilterProbeList[0].MustApply)
+	require.False(t, vectorScan.RuntimeFilterProbeList[0].MustApply, "a varchar key gets an optional bloom membership")
 	buildCount := 0
 	for nodeID := range reachable {
 		for _, spec := range tc.builder.qry.Nodes[nodeID].RuntimeFilterBuildList {
 			buildCount++
 			require.True(t, spec.UseMembershipFilter)
-			require.True(t, spec.MustApply)
+			require.False(t, spec.MustApply)
+			require.Equal(t, int64(1000), spec.BloomProbeRows)
+			require.Zero(t, spec.ApproximateProbeKeys, "the row fetch does not re-check the copied SEMI join")
 		}
 	}
 	require.Equal(t, 1, buildCount)

@@ -1211,7 +1211,7 @@ func (exec *medianColumnExecSelf[T, R]) mergeDistinctGroup(other *medianColumnEx
 	return nil
 }
 
-func (exec *medianColumnExecSelf[T, R]) Merge(other *medianColumnExecSelf[T, R], groupIdx1, groupIdx2 int) error {
+func (exec *medianColumnExecSelf[T, R]) mergeGroup(other *medianColumnExecSelf[T, R], groupIdx1, groupIdx2 int) error {
 	if !exec.mergeCompatible(other) {
 		return mpool.ErrAllocationAccountMismatch
 	}
@@ -1264,7 +1264,7 @@ func (exec *medianColumnExecSelf[T, R]) BatchMerge(next *medianColumnExecSelf[T,
 		if group == GroupNotMatched {
 			continue
 		}
-		if err := exec.Merge(next, int(group)-1, i+offset); err != nil {
+		if err := exec.mergeGroup(next, int(group)-1, i+offset); err != nil {
 			return err
 		}
 	}
@@ -1281,9 +1281,16 @@ func (exec *medianColumnExecSelf[T, R]) mergeCompatible(
 		exec.retType.Eq(other.retType)
 }
 
-func (exec *medianColumnExecSelf[T, R]) SetExtraInformation(partialResult any, groupIndex int) error {
+// Configure rejects a configuration: MEDIAN takes none.
+func (exec *medianColumnExecSelf[T, R]) Configure(config []byte) error {
+	if len(config) != 0 {
+		return moerr.NewInternalErrorNoCtxf("aggregate %d takes no configuration", exec.aggID)
+	}
 	return nil
 }
+
+// SeedStatistics ignores a statistics partial result.
+func (exec *medianColumnExecSelf[T, R]) SeedStatistics(any) error { return nil }
 
 func (exec *medianColumnExecSelf[T, R]) SetAllocationAccount(
 	allocation *AllocationAccount,
@@ -1688,11 +1695,6 @@ func newMedianExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Ty
 	}
 }
 
-func (exec *medianColumnNumericExec[T]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	other := next.(*medianColumnNumericExec[T])
-	return exec.medianColumnExecSelf.Merge(&other.medianColumnExecSelf, groupIdx1, groupIdx2)
-}
-
 func (exec *medianColumnNumericExec[T]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
 	other := next.(*medianColumnNumericExec[T])
 	return exec.medianColumnExecSelf.BatchMerge(&other.medianColumnExecSelf, offset, groups)
@@ -1728,11 +1730,6 @@ func (exec *medianColumnNumericExec[T]) Flush() ([]*vector.Vector, error) {
 		}
 	}
 	return exec.ret.flushAll()
-}
-
-func (exec *medianColumnDecimalExec[T, R]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	other := next.(*medianColumnDecimalExec[T, R])
-	return exec.medianColumnExecSelf.Merge(&other.medianColumnExecSelf, groupIdx1, groupIdx2)
 }
 
 func (exec *medianColumnDecimalExec[T, R]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {

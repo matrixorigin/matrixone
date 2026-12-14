@@ -74,6 +74,17 @@ func findConsumer(expr *planpb.Expr, name string) *planpb.Expr {
 	return nil
 }
 
+func TestCoalesceTextDomainScalarRefVolatility(t *testing.T) {
+	scalar := &planpb.Expr{Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{Typ: planpb.SubqueryRef_SCALAR}}}
+	exists := &planpb.Expr{Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{Typ: planpb.SubqueryRef_EXISTS}}}
+	dependent := &planpb.Expr{Expr: &planpb.Expr_Dependent{Dependent: &planpb.DependentExpr{ProgramId: 1}}}
+
+	require.True(t, ContainsVolatileFunction(scalar))
+	require.False(t, containsVolatileFunctionWithScalarRefs(scalar, false, true))
+	require.True(t, containsVolatileFunctionWithScalarRefs(exists, false, true))
+	require.True(t, containsVolatileFunctionWithScalarRefs(dependent, false, true))
+}
+
 func TestCoalesceTextDomainDistributesConsumers(t *testing.T) {
 	for _, tc := range []struct {
 		name, sql, consumer string
