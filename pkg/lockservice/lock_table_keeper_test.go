@@ -1767,7 +1767,7 @@ func TestKeepRemoteLockMissingOwnerFencesActiveTxn(t *testing.T) {
 				txn := svc.activeTxnHolder.getActiveTxn(id, true, "")
 				svc.bindChangeMu.RLock()
 				txn.Lock()
-				acquired := svc.acquireRemoteTxnBindRef(txn, cached.getBind())
+				acquired := svc.acquireRemoteTxnBindRef(txn, cached.getBind(), &lockAdmission{})
 				txn.Unlock()
 				svc.bindChangeMu.RUnlock()
 				require.True(t, acquired, "fresh admission must recover before old transaction cleanup")

@@ -15,6 +15,7 @@
 package hashmap
 
 import (
+	"bytes"
 	"math"
 	"unsafe"
 
@@ -449,6 +450,17 @@ func (itr *transactionalStrIterator) PreviewInsert(
 	hasNonMatching := markNonMatchingNaNs(
 		vecs, start, count, itr.zValues[:count], itr.nonMatching)
 	useRing := !itr.mp.hasNull || itr.mp.rejectNaN
+	if err := itr.planStringStates(groupCount, count, plan, useRing); err != nil {
+		return err
+	}
+	if hasNonMatching {
+		finishNonMatchingKeys(
+			vecs, start, itr.values[:count], itr.zValues[:count], itr.nonMatching)
+	}
+	return nil
+}
+
+func (itr *transactionalStrIterator) planStringStates(groupCount uint64, count int, plan *InsertPlan, useRing bool) error {
 	newGroups, version, complete, err := itr.mp.hashMap.PlanInsertStringBatch(
 		groupCount, itr.zValues[:count], itr.strHashStates[:count],
 		itr.values[:count], plan.slots[:count], plan.inserted[:count], useRing)
@@ -468,10 +480,6 @@ func (itr *transactionalStrIterator) PreviewInsert(
 			return err
 		}
 	}
-	if hasNonMatching {
-		finishNonMatchingKeys(
-			vecs, start, itr.values[:count], itr.zValues[:count], itr.nonMatching)
-	}
 	plan.count = count
 	plan.newGroups = newGroups
 	plan.base = groupCount
@@ -481,6 +489,77 @@ func (itr *transactionalStrIterator) PreviewInsert(
 	plan.strOwner = itr
 	plan.ready = true
 	return nil
+}
+
+// PreviewStringGroups uses the complete VARCHAR ownership hash as a probe,
+// never as equality. Existing returns the original key of a zero-based group.
+// A nil hash slice recomputes the same domain on uncarried input or reload.
+func PreviewStringGroups(it TransactionalIterator, keys *vector.Vector, start, count int, hashes []uint64,
+	base uint64, existing func(uint64) ([]byte, bool), plan *InsertPlan) error {
+	itr, ok := it.(*transactionalStrIterator)
+	if !ok || itr == nil || itr.mp == nil || plan == nil {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	itr.invalidatePreview()
+	plan.reset()
+	if keys == nil || existing == nil || itr.mp.rejectNaN || count <= 0 || count > UnitLimit || start < 0 || start > keys.Length()-count ||
+		(hashes != nil && start > len(hashes)-count) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	itr.ensureCapacity(count)
+	copy(itr.zValues[:count], OneInt64s[:count])
+	for i := 0; i < count; i++ {
+		row := start + i
+		if keys.IsNull(uint64(row)) {
+			itr.strHashStates[i] = [3]uint64{}
+			continue
+		}
+		key := keys.GetBytesAt(row)
+		var h uint64
+		if hashes == nil {
+			h = hashtable.StableBytesHash(key)
+		} else {
+			h = hashes[row]
+		}
+		// Routing may have fixed the low bits. Fold in the high bits before probing.
+		itr.strHashStates[i] = [3]uint64{h ^ (h >> 32), uint64(len(key)) + 1, 0}
+	}
+	var first [UnitLimit]uint16
+	for {
+		if err := itr.planStringStates(base, count, plan, !itr.mp.hasNull); err != nil {
+			return err
+		}
+		collision := false
+		for i, id := range itr.values[:count] {
+			if plan.inserted[i] != 0 {
+				first[id-base-1] = uint16(i)
+				continue
+			}
+			// NULL has a dedicated state.
+			if itr.strHashStates[i][1] == 0 {
+				continue
+			}
+			var other []byte
+			if id > base {
+				other = keys.GetBytesAt(start + int(first[id-base-1]))
+			} else {
+				var valid bool
+				other, valid = existing(id - 1)
+				if !valid {
+					plan.reset()
+					return mpool.ErrAllocationAccountInvariant
+				}
+			}
+			if !bytes.Equal(keys.GetBytesAt(start+i), other) {
+				itr.strHashStates[i][2]++
+				collision = true
+			}
+		}
+		if !collision {
+			return nil
+		}
+		plan.reset()
+	}
 }
 
 func (itr *transactionalStrIterator) CommitPreview(
