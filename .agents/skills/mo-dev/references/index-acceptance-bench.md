@@ -41,13 +41,15 @@ Use the smallest scale that shows the behavior the change is about.
 | Scale | Size | Use when |
 |---|---|---|
 | `wiki_all` 1M | about 3 GB of float32 vectors | The default for local runs. |
-| `wiki_all` 10M | about 30 GB of vectors, plus the index | The issue appears only at scale: memory or cache pressure, spill, many objects, over-fetch, or a report made at 10M. |
+| `wiki_all` 10M | about 30 GB of vectors, plus the index | Required when the issue shows only at scale: memory or cache pressure, spill, many objects, over-fetch, or a report made at 10M. |
 | `pmc` 25% | 143,550 docs; about 2.3 GB table plus 3 GB index | The default for local runs. |
-| `pmc` 100% | 574,199 docs; about 13 GB index | The issue appears only at scale, or was reported on the full set. |
+| `pmc` 100% | 574,199 docs; about 13 GB index | Required when the issue shows only at scale, or was reported on the full set. |
 
-The larger scales may not fit a local machine. When the issue needs one,
-run it where it fits, or state the missing scale as a material limit. Don't
-claim a scale-dependent fix from the smaller set.
+When the issue shows only at the larger scale, that scale is required. For
+example, HNSW over-fetch is slow at `wiki_all` 10M but not at 1M (#34581), so
+its fix needs 10M numbers. The larger scales may not fit a local machine: run
+them on a host where they fit. A smaller set doesn't stand in for them, and
+the change isn't accepted until they're reported.
 
 ### Size the machine and caches to the case
 
