@@ -4283,7 +4283,7 @@ func appendPreInsertPlan(
 	if err != nil {
 		return -1, err
 	}
-	if idxDef.KeyFormat == collation.KeyFormatV1 && isUK {
+	if idxDef.KeyFormat == collation.KeyFormatV1 && !isSpatialIndexDef(idxDef) {
 		lastProject := builder.qry.Nodes[lastNodeId].ProjectList
 		parts := make([]*Expr, len(keyParts))
 		for i, part := range keyParts {
@@ -4593,7 +4593,7 @@ func appendDeleteIndexTablePlan(
 				return -1, err
 			}
 		}
-		if isUK && indexdef.KeyFormat == collation.KeyFormatV1 {
+		if indexdef.KeyFormat == collation.KeyFormatV1 {
 			leftExpr, err = bindIndexKeyExpr(builder.GetContext(), indexdef, args)
 		} else if isUK {
 			// use for UK

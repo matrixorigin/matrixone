@@ -138,18 +138,25 @@ func isNativeUnicodeUniqueType(typ Type) bool {
 }
 
 func isPhysicalIndexTable(value *TableDef) bool {
+	return isPhysicalIndexTableWithPrefix(value, "__mo_index_unique_")
+}
+
+func isPhysicalSecondaryIndexTable(value *TableDef) bool {
+	return isPhysicalIndexTableWithPrefix(value, "__mo_index_secondary_")
+}
+
+func isPhysicalIndexTableWithPrefix(value *TableDef, prefix string) bool {
 	if value == nil || value.IsTemporary || value.TableType == SystemExternalRel ||
 		(value.TableType != "" && value.TableType != "i") ||
-		!strings.HasPrefix(value.Name, "__mo_index_unique_") || tableRelKind(value) != "i" {
+		!strings.HasPrefix(value.Name, prefix) || tableRelKind(value) != "i" {
 		return false
 	}
 	if value.Pkey == nil || len(value.Cols) == 0 {
 		return false
 	}
-	// A physical unique-index relation is identified by the exact primary
-	// key column emitted by buildUniqueIndexTable.  Name-prefix matching alone
-	// would let an arbitrary internal-looking relation bypass the legacy
-	// admission fence.
+	// Physical index relations use the exact primary-key column emitted by
+	// their regular index builders. Name-prefix matching alone would let an
+	// arbitrary internal-looking relation bypass the legacy admission fence.
 	if value.Pkey.PkeyColName != "__mo_index_idx_col" ||
 		len(value.Pkey.Names) != 1 || value.Pkey.Names[0] != "__mo_index_idx_col" ||
 		len(value.Indexes) != 0 {
@@ -253,12 +260,42 @@ func isNativeUnicodeUniqueTable(value *TableDef) bool {
 		value.CollationVersion != uint32(collation.RevisionV1) {
 		return false
 	}
+	hasUnique := false
 	for _, index := range value.Indexes {
-		if index == nil || !index.Unique || index.KeyFormat != collation.KeyFormatV1 {
+		if index == nil || index.KeyFormat != collation.KeyFormatV1 {
+			return false
+		}
+		if index.Unique {
+			if !isNativeUnicodeVersionedUniqueIndex(index) {
+				return false
+			}
+			hasUnique = true
+			continue
+		}
+		if !isNativeUnicodeRegularSecondaryIndex(index) {
 			return false
 		}
 	}
-	return true
+	return hasUnique
+}
+
+func isNativeUnicodeVersionedUniqueIndex(index *IndexDef) bool {
+	if index == nil || !index.Unique || !index.TableExist || len(index.Parts) == 0 ||
+		!strings.HasPrefix(index.IndexTableName, "__mo_index_unique_") || index.IndexAlgoTableType != "" {
+		return false
+	}
+	return index.IndexAlgo == "" || strings.EqualFold(index.IndexAlgo, "btree")
+}
+
+func isNativeUnicodeRegularSecondaryIndex(index *IndexDef) bool {
+	if index == nil || index.Unique || !index.TableExist || len(index.Parts) == 0 ||
+		!strings.HasPrefix(index.IndexTableName, "__mo_index_secondary_") ||
+		index.IndexAlgoTableType != "" {
+		return false
+	}
+	// Only the built-in regular B-tree serializer has a proved V1 key path.
+	// Keep plugin, fulltext, master, spatial, and unknown algorithms closed.
+	return index.IndexAlgo == "" || strings.EqualFold(index.IndexAlgo, "btree")
 }
 
 func isNativeUnicodeUniqueIndex(columns map[string]Type, index *IndexDef) bool {
@@ -281,7 +318,7 @@ func requireLegacyTable(value *TableDef) error {
 		return err
 	}
 	if value.KeyFormat == collation.KeyFormatV1 &&
-		(isPhysicalIndexTable(value) || isNativeUnicodeUniqueTable(value)) {
+		(isPhysicalIndexTable(value) || isPhysicalSecondaryIndexTable(value) || isNativeUnicodeUniqueTable(value)) {
 		return nil
 	}
 	return requireLegacySchema(value.DefaultCharset, value.CollationVersion, value.KeyFormat)
@@ -296,9 +333,8 @@ func requireLegacyTableIndex(table *TableDef, index *IndexDef) error {
 	}
 	if index.KeyFormat == collation.KeyFormatV1 && table != nil {
 		// A V1 base table owns the physical format for every index relation
-		// created with it.  The planner currently limits this path to unique
-		// indexes, but legacy-collated unique parts are still valid members of
-		// the same table-level format contract.
+		// created with it. Legacy-collated parts are valid members of the same
+		// table-level format contract.
 		if isPhysicalIndexTable(table) || isNativeUnicodeUniqueTable(table) {
 			return nil
 		}

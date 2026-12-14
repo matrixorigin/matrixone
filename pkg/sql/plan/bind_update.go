@@ -2422,7 +2422,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 					}
 				}
 
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 					if err != nil {
 						return 0, err
@@ -2796,7 +2796,12 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 					if err != nil {
 						return 0, err
 					}
-					if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
+						partTyp := tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ
+						newIdxExpr, err = appendCastBeforeExpr(builder.GetContext(), newIdxExpr, partTyp)
+						if err != nil {
+							return 0, err
+						}
 						newIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{newIdxExpr})
 						if err != nil {
 							return 0, err
@@ -2825,19 +2830,22 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 						if err != nil {
 							return 0, err
 						}
+						if idxDef.KeyFormat == collation.KeyFormatV1 {
+							partTyp := tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ
+							args[k], err = appendCastBeforeExpr(builder.GetContext(), args[k], partTyp)
+							if err != nil {
+								return 0, err
+							}
+						}
 					}
 
-					if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
 						newIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 						if err != nil {
 							return 0, err
 						}
 					} else {
-						funcName := "serial"
-						if !idxDef.Unique {
-							funcName = "serial_full"
-						}
-						newIdxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), funcName, args)
+						newIdxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
 						if err != nil {
 							return 0, err
 						}

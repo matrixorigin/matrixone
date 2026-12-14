@@ -128,8 +128,15 @@ func TestAlterTableDefaultPreservesNativeUniqueSchemaMarker(t *testing.T) {
 	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
 	table := &plan.TableDef{
 		DefaultCharset: uint32(collation.UTF8MB4UnicodeCIIdentity), CollationVersion: uint32(collation.RevisionV1), KeyFormat: collation.KeyFormatV1,
-		Cols:    []*plan.ColDef{{Name: "v", Typ: plan.Type{Id: int32(types.T_varchar), Width: 8, Charset: uint32(collation.UTF8MB4UnicodeCIIdentity), CollationVersion: uint32(collation.RevisionV1)}}},
-		Indexes: []*plan.IndexDef{{IndexName: "uv", Unique: true, Parts: []string{"v"}, KeyFormat: collation.KeyFormatV1}},
+		Cols: []*plan.ColDef{{Name: "v", Typ: plan.Type{Id: int32(types.T_varchar), Width: 8, Charset: uint32(collation.UTF8MB4UnicodeCIIdentity), CollationVersion: uint32(collation.RevisionV1)}}},
+		Indexes: []*plan.IndexDef{{
+			IndexName:      "uv",
+			IndexTableName: "__mo_index_unique_00000000-0000-0000-0000-000000000000",
+			Unique:         true,
+			TableExist:     true,
+			Parts:          []string{"v"},
+			KeyFormat:      collation.KeyFormatV1,
+		}},
 	}
 	require.NoError(t, plan.RequireLegacyCollations(table), "the complete native-unique fixture is admitted")
 	require.NoError(t, applyAlterTableCharsetDefault(ctx, table, []tree.AlterTableOption{&tree.TableOptionCollate{Collate: "utf8mb4_bin"}}))

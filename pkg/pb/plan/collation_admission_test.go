@@ -81,9 +81,12 @@ func TestNativeUnicodeUniqueTableAdmission(t *testing.T) {
 		KeyFormat:      collation.KeyFormatV1,
 		Cols:           []*ColDef{{Name: "v", Typ: native}},
 		Indexes: []*IndexDef{{
-			Parts:     []string{"v"},
-			Unique:    true,
-			KeyFormat: collation.KeyFormatV1,
+			IndexName:      "uk_v",
+			IndexTableName: "__mo_index_unique_00000000-0000-0000-0000-000000000000",
+			Parts:          []string{"v"},
+			Unique:         true,
+			TableExist:     true,
+			KeyFormat:      collation.KeyFormatV1,
 		}},
 	}
 	require.NoError(t, RequireLegacyCollations(table))
@@ -129,6 +132,54 @@ func TestNativeUnicodeUniqueTableAdmission(t *testing.T) {
 		mutate(copy)
 		require.Error(t, RequireLegacyCollations(copy))
 	}
+
+	secondary := &TableDef{
+		Name:      "__mo_index_secondary_00000000-0000-0000-0000-000000000000",
+		KeyFormat: collation.KeyFormatV1,
+		Cols: []*ColDef{{
+			Name: "__mo_index_idx_col",
+			Typ:  Type{Id: 65, Charset: 1},
+		}},
+		Pkey: &PrimaryKeyDef{Names: []string{"__mo_index_idx_col"}, PkeyColName: "__mo_index_idx_col"},
+		Defs: []*TableDef_DefType{{Def: &TableDef_DefType_Properties{
+			Properties: &PropertiesDef{Properties: []*Property{{Key: "relkind", Value: "i"}}},
+		}}},
+	}
+	withSecondary := proto.Clone(table).(*TableDef)
+	withSecondary.Indexes = append(withSecondary.Indexes, &IndexDef{
+		IndexName:      "idx_v",
+		IndexTableName: secondary.Name,
+		IndexAlgo:      "btree",
+		Parts:          []string{"v"},
+		TableExist:     true,
+		KeyFormat:      collation.KeyFormatV1,
+	})
+	owner := &Plan{Plan: &Plan_Ddl{Ddl: &DataDefinition{
+		Definition: &DataDefinition_CreateTable{CreateTable: &CreateTable{
+			TableDef:    withSecondary,
+			IndexTables: []*TableDef{secondary},
+		}},
+	}}}
+	require.NoError(t, RequireLegacyCollations(owner))
+
+	legacySecondary := proto.Clone(withSecondary).(*TableDef)
+	legacySecondary.Indexes[1].KeyFormat = collation.KeyFormatLegacy
+	require.Error(t, RequireLegacyCollations(legacySecondary))
+	unknownSecondaryAlgo := proto.Clone(withSecondary).(*TableDef)
+	unknownSecondaryAlgo.Indexes[1].IndexAlgo = "fulltext"
+	require.Error(t, RequireLegacyCollations(unknownSecondaryAlgo))
+	unknownUniqueAlgo := proto.Clone(table).(*TableDef)
+	unknownUniqueAlgo.Indexes[0].IndexAlgo = "fulltext"
+	require.Error(t, RequireLegacyCollations(unknownUniqueAlgo))
+	malformedSecondary := proto.Clone(secondary).(*TableDef)
+	malformedSecondary.Pkey.PkeyColName = "other"
+	require.Error(t, RequireLegacyCollations(malformedSecondary))
+
+	// Optimizer shells can omit the secondary payload column while retaining
+	// the physical key column and primary-key definition.
+	secondaryShell := proto.Clone(secondary).(*TableDef)
+	secondaryShell.Cols = secondaryShell.Cols[:1]
+	require.NoError(t, RequireLegacyCollations(secondaryShell))
 
 	spoofedPhysical := proto.Clone(hidden).(*TableDef)
 	spoofedPhysical.Cols[0].Typ = native
