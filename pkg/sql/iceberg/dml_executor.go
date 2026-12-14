@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/dml"
+	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
 	icebergwrite "github.com/matrixorigin/matrixone/pkg/iceberg/write"
 )
 
@@ -30,6 +31,7 @@ type DMLActionExecutor struct {
 	ParquetOptions     icebergwrite.ParquetOptions
 	ParquetOptionsErr  error
 	Workflow           dml.CommitWorkflow
+	publishStore       publishJobStore
 	Catalog            api.CatalogRequest
 	TableLocation      string
 	FormatVersion      int
@@ -50,13 +52,12 @@ func (e DMLActionExecutor) CommitDelete(ctx context.Context, req DMLDeleteAction
 	if err := e.validateCommitPrerequisites(ctx, req.TableLocation, req.SnapshotID); err != nil {
 		return DMLCommitActionStreamResult{}, err
 	}
-	tracker := newDMLMaterializedObjectTracker()
-	wrapDMLDeleteRequestWriters(&req, tracker)
-	stream, err := BuildDMLDeleteActionStream(ctx, req)
-	if err != nil {
-		return DMLCommitActionStreamResult{}, e.recordDMLBuildFailure(ctx, err, req.TableLocation, req.Base, tracker.paths())
-	}
-	return e.commit(ctx, req.TableLocation, req.SnapshotID, req.MemoryLimitBytes, effectiveDMLInitialMemory(req.InitialMemoryBytes, req.MemoryBudget), stream)
+	return e.execute(ctx, req.Base, dml.OperationDelete, req.TableLocation, req.SnapshotID,
+		req.MemoryLimitBytes, req.InitialMemoryBytes, req.MemoryBudget,
+		func(tracker *dmlMaterializedObjectTracker) (*dml.ActionStream, error) {
+			wrapDMLDeleteRequestWriters(&req, tracker)
+			return BuildDMLDeleteActionStream(ctx, req)
+		})
 }
 
 func (e DMLActionExecutor) CommitUpdate(ctx context.Context, req DMLUpdateActionStreamRequest) (DMLCommitActionStreamResult, error) {
@@ -71,13 +72,12 @@ func (e DMLActionExecutor) CommitUpdate(ctx context.Context, req DMLUpdateAction
 	if err := e.validateCommitPrerequisites(ctx, req.TableLocation, req.SnapshotID); err != nil {
 		return DMLCommitActionStreamResult{}, err
 	}
-	tracker := newDMLMaterializedObjectTracker()
-	wrapDMLUpdateRequestWriters(&req, tracker)
-	stream, err := BuildDMLUpdateActionStream(ctx, req)
-	if err != nil {
-		return DMLCommitActionStreamResult{}, e.recordDMLBuildFailure(ctx, err, req.TableLocation, req.Base, tracker.paths())
-	}
-	return e.commit(ctx, req.TableLocation, req.SnapshotID, req.MemoryLimitBytes, effectiveDMLInitialMemory(req.InitialMemoryBytes, req.MemoryBudget), stream)
+	return e.execute(ctx, req.Base, dml.OperationUpdate, req.TableLocation, req.SnapshotID,
+		req.MemoryLimitBytes, req.InitialMemoryBytes, req.MemoryBudget,
+		func(tracker *dmlMaterializedObjectTracker) (*dml.ActionStream, error) {
+			wrapDMLUpdateRequestWriters(&req, tracker)
+			return BuildDMLUpdateActionStream(ctx, req)
+		})
 }
 
 func (e DMLActionExecutor) CommitMerge(ctx context.Context, req DMLMergeActionStreamRequest) (DMLCommitActionStreamResult, error) {
@@ -92,13 +92,12 @@ func (e DMLActionExecutor) CommitMerge(ctx context.Context, req DMLMergeActionSt
 	if err := e.validateCommitPrerequisites(ctx, req.TableLocation, req.SnapshotID); err != nil {
 		return DMLCommitActionStreamResult{}, err
 	}
-	tracker := newDMLMaterializedObjectTracker()
-	wrapDMLMergeRequestWriters(&req, tracker)
-	stream, err := BuildDMLMergeActionStream(ctx, req)
-	if err != nil {
-		return DMLCommitActionStreamResult{}, e.recordDMLBuildFailure(ctx, err, req.TableLocation, req.Base, tracker.paths())
-	}
-	return e.commit(ctx, req.TableLocation, req.SnapshotID, req.MemoryLimitBytes, effectiveDMLInitialMemory(req.InitialMemoryBytes, req.MemoryBudget), stream)
+	return e.execute(ctx, req.Base, dml.OperationMerge, req.TableLocation, req.SnapshotID,
+		req.MemoryLimitBytes, req.InitialMemoryBytes, req.MemoryBudget,
+		func(tracker *dmlMaterializedObjectTracker) (*dml.ActionStream, error) {
+			wrapDMLMergeRequestWriters(&req, tracker)
+			return BuildDMLMergeActionStream(ctx, req)
+		})
 }
 
 func (e DMLActionExecutor) CommitOverwrite(ctx context.Context, req DMLOverwriteActionStreamRequest) (DMLCommitActionStreamResult, error) {
@@ -113,13 +112,49 @@ func (e DMLActionExecutor) CommitOverwrite(ctx context.Context, req DMLOverwrite
 	if err := e.validateCommitPrerequisites(ctx, req.TableLocation, req.SnapshotID); err != nil {
 		return DMLCommitActionStreamResult{}, err
 	}
-	tracker := newDMLMaterializedObjectTracker()
-	wrapDMLOverwriteRequestWriters(&req, tracker)
-	stream, err := BuildDMLOverwriteActionStream(ctx, req)
-	if err != nil {
-		return DMLCommitActionStreamResult{}, e.recordDMLBuildFailure(ctx, err, req.TableLocation, req.Base, tracker.paths())
+	return e.execute(ctx, req.Base, dml.OperationOverwrite, req.TableLocation, req.SnapshotID,
+		req.MemoryLimitBytes, req.InitialMemoryBytes, req.MemoryBudget,
+		func(tracker *dmlMaterializedObjectTracker) (*dml.ActionStream, error) {
+			wrapDMLOverwriteRequestWriters(&req, tracker)
+			return BuildDMLOverwriteActionStream(ctx, req)
+		})
+}
+
+// All four SQL DML actions materialize files during stream construction.
+// Admit after local prerequisites and before constructing any of those files.
+func (e DMLActionExecutor) execute(ctx context.Context, base dml.CommitBase, operation dml.Operation, tableLocation string,
+	snapshotID, memoryLimit, initialMemory int64, budget *dmlMemoryBudget,
+	build func(*dmlMaterializedObjectTracker) (*dml.ActionStream, error),
+) (DMLCommitActionStreamResult, error) {
+	var job model.PublishJob
+	var token string
+	if e.publishStore != nil {
+		job = model.PublishJob{
+			AccountID:       e.Catalog.Catalog.AccountID,
+			JobID:           api.FirstNonBlankPreserveWhitespace(base.StatementID, base.IdempotencyKey),
+			TargetCatalogID: e.Catalog.Catalog.CatalogID,
+			TargetNamespace: strings.Join(base.Namespace, "."),
+			TargetTable:     base.Table,
+			SourceBatch:     string(operation),
+			Status:          "running",
+			Version:         1,
+		}
+		var err error
+		token, err = e.publishStore.AdmitPublishJob(ctx, job)
+		if err != nil {
+			return DMLCommitActionStreamResult{}, api.ToMOErr(ctx, err)
+		}
+		e.Workflow.AuditRecorder = runningPublishAuditRecorder{store: e.publishStore, token: token}
 	}
-	return e.commit(ctx, req.TableLocation, req.SnapshotID, req.MemoryLimitBytes, effectiveDMLInitialMemory(req.InitialMemoryBytes, req.MemoryBudget), stream)
+	tracker := newDMLMaterializedObjectTracker()
+	prepareFailed := func(err error) error {
+		return e.recordDMLBuildFailureWithJob(ctx, err, tableLocation, base, tracker.paths(), job, token)
+	}
+	stream, err := build(tracker)
+	if err != nil {
+		return DMLCommitActionStreamResult{}, prepareFailed(err)
+	}
+	return e.commit(ctx, tableLocation, snapshotID, memoryLimit, effectiveDMLInitialMemory(initialMemory, budget), stream, prepareFailed)
 }
 
 func effectiveDMLInitialMemory(configured int64, budget *dmlMemoryBudget) int64 {
@@ -132,11 +167,16 @@ func effectiveDMLInitialMemory(configured int64, budget *dmlMemoryBudget) int64 
 	return configured
 }
 
-func (e DMLActionExecutor) recordDMLBuildFailure(ctx context.Context, buildErr error, tableLocation string, base dml.CommitBase, paths []string) error {
+func (e DMLActionExecutor) recordDMLBuildFailureWithJob(ctx context.Context, buildErr error, tableLocation string, base dml.CommitBase, paths []string, job model.PublishJob, token string) error {
 	recoveryCtx, cancel := icebergwrite.NewRecoveryContext(ctx)
 	defer cancel()
-	return joinDMLBuildAndOrphanRecordErrors(buildErr,
-		e.recordMaterializedOrphans(recoveryCtx, tableLocation, base, paths))
+	recordErr := e.recordMaterializedOrphans(recoveryCtx, tableLocation, base, paths)
+	if recordErr == nil && token != "" {
+		// Any attempted objects now have durable orphan records. If that
+		// write failed, retain the running dependency.
+		recordErr = removeRunningPublishJob(ctx, e.publishStore, job, token)
+	}
+	return joinDMLBuildAndOrphanRecordErrors(buildErr, recordErr)
 }
 
 func joinDMLBuildAndOrphanRecordErrors(buildErr, recordErr error) error {
@@ -146,11 +186,11 @@ func joinDMLBuildAndOrphanRecordErrors(buildErr, recordErr error) error {
 	return errors.Join(buildErr, recordErr)
 }
 
-func (e DMLActionExecutor) commit(ctx context.Context, tableLocation string, snapshotID, maxMemoryBytes, initialMemoryBytes int64, stream *dml.ActionStream) (DMLCommitActionStreamResult, error) {
+func (e DMLActionExecutor) commit(ctx context.Context, tableLocation string, snapshotID, maxMemoryBytes, initialMemoryBytes int64, stream *dml.ActionStream, prepareFailed func(error) error) (DMLCommitActionStreamResult, error) {
 	if stream == nil {
-		return DMLCommitActionStreamResult{}, api.ToMOErr(ctx, api.NewError(api.ErrMetadataInvalid, "Iceberg DML action executor produced an empty action stream", nil))
+		return DMLCommitActionStreamResult{}, prepareFailed(api.ToMOErr(ctx, api.NewError(api.ErrMetadataInvalid, "Iceberg DML action executor produced an empty action stream", nil)))
 	}
-	return CommitDMLActionStream(ctx, DMLCommitActionStreamSpec{
+	return commitDMLActionStream(ctx, DMLCommitActionStreamSpec{
 		Workflow:       e.Workflow,
 		Catalog:        e.Catalog,
 		Stream:         *stream,
@@ -167,7 +207,7 @@ func (e DMLActionExecutor) commit(ctx context.Context, tableLocation string, sna
 			e.PreservedSources...),
 		MaxMemoryBytes:     maxMemoryBytes,
 		InitialMemoryBytes: initialMemoryBytes,
-	})
+	}, prepareFailed)
 }
 
 func (e DMLActionExecutor) validateCommitPrerequisites(ctx context.Context, tableLocation string, snapshotID int64) error {

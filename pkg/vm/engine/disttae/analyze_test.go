@@ -434,11 +434,17 @@ func TestComposeAnalyzedStatsGenerationKeepsFreshPhysicalDistribution(t *testing
 
 	metadata.ByteRangeMap = map[string]*pbstats.ByteRangeDistribution{"old": {Version: 1}}
 	collected.ByteRangeMap = map[string]*pbstats.ByteRangeDistribution{"url": {Version: 1, Values: [][]byte{[]byte("secret")}}}
+	metadata.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, PopulationRows: 80}
+	collected.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, PopulationRows: 100,
+		Columns: []*pbstats.JoinColumnDistribution{{Name: "a", Values: []*pbstats.JoinKeyFrequency{{Key: 1, Count: 100}}}}}
 	published := composeAnalyzedStatsGeneration(metadata, collected)
 	require.NotContains(t, published.ByteRangeMap, "old")
 	collected.ByteRangeMap["url"].Values[0][0] = 'x'
 	require.Equal(t, []byte("secret"), published.ByteRangeMap["url"].Values[0])
+	collected.JoinDistribution.Columns[0].Values[0].Count = 1
+	require.Equal(t, uint64(100), published.JoinDistribution.Columns[0].Values[0].Count)
 	require.Empty(t, composeAnalyzedStatsGeneration(published, plan2.NewStatsInfo()).ByteRangeMap, "a later partial ANALYZE cannot retain an uncollected distribution")
+	require.Nil(t, composeAnalyzedStatsGeneration(published, plan2.NewStatsInfo()).JoinDistribution)
 	require.Equal(t, float64(100), published.TableCnt)
 	require.Equal(t, int64(7), published.BlockNumber)
 	require.Equal(t, int64(3), published.AccurateObjectNumber)
@@ -476,13 +482,16 @@ func TestByteRangePatchPublishesNewOwner(t *testing.T) {
 	original := plan2.NewStatsInfo()
 	original.TableCnt = 10
 	original.ByteRangeMap = map[string]*pbstats.ByteRangeDistribution{"name": {Version: 1, PopulationRows: 10, SampleRows: 10, CompleteSample: true}}
+	original.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, PopulationRows: 10}
 	gs.mu.statsInfoMap[key] = original
 	n := 20.0
 	require.NoError(t, gs.PatchStats(key, &PatchArgs{TableCnt: &n}))
 	require.NotSame(t, original, gs.mu.statsInfoMap[key])
 	require.Empty(t, gs.mu.statsInfoMap[key].ByteRangeMap)
+	require.Nil(t, gs.mu.statsInfoMap[key].JoinDistribution)
 	require.Equal(t, 10.0, original.TableCnt)
 	require.NotEmpty(t, original.ByteRangeMap, "existing readers keep an immutable sampled generation")
+	require.NotNil(t, original.JoinDistribution)
 }
 
 func TestAnalyzeByteRangeSamplingDomain(t *testing.T) {
