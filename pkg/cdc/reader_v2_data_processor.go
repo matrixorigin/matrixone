@@ -112,8 +112,8 @@ func (dp *DataProcessor) SetTransactionRange(fromTs, toTs types.TS) {
 	dp.toTs = toTs
 }
 
-// ProcessChange processes a single ChangeData
-// Returns error if processing fails
+// ProcessChange processes a change batch. If the batch is rejected before
+// ownership transfer, release it so the stream can collect the range again.
 func (dp *DataProcessor) ProcessChange(ctx context.Context, data *ChangeData) error {
 	// Check sinker error from last round
 	if err := dp.sinker.Error(); err != nil {

@@ -961,7 +961,9 @@ func TestDataProcessor_SinkerErrorRecovery(t *testing.T) {
 	// Clear error
 	h.sinker.ClearError()
 
-	// Process should succeed now
+	// The retry collects the same range into a fresh batch.
+	require.Nil(t, data.InsertBatch)
+	data.InsertBatch = buildBatch(t, h.mp, []int32{1}, to)
 	err = h.dp.ProcessChange(ctx, data)
 	require.NoError(t, err)
 
