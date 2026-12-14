@@ -173,6 +173,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		},
 	}
 	var commitReq api.CommitRequest
+	commits := 0
 	client := &icebergcatalog.MockClient{
 		GetConfigFunc: func(ctx context.Context, req api.GetConfigRequest) (*api.ConfigResponse, error) {
 			require.Equal(t, "s3://warehouse", req.Warehouse)
@@ -192,6 +193,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 			}, nil
 		},
 		CommitTableFunc: func(ctx context.Context, req api.CommitRequest) (*api.CommitResult, error) {
+			commits++
 			commitReq = req
 			require.Equal(t, "test-principal", req.ExternalPrincipal)
 			return &api.CommitResult{
@@ -264,6 +266,43 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 			require.Equal(t, expectedLimit, inner.memoryBudget.limit)
 		})
 	}
+	t.Run("publish_admission_failure_prevents_upload", func(t *testing.T) {
+		admissionErr := moerr.NewInternalError(ctx, "catalog disappeared before append admission")
+		store.insertPublishErr = admissionErr
+		t.Cleanup(func() { store.insertPublishErr = nil })
+		f := NewAppendRuntimeCoordinatorFactory(factory.opts)
+		f.opts.TargetFileSizeBytes = 1
+		coord, err := f.NewCoordinator(ctx, request)
+		require.NoError(t, err)
+		require.NoError(t, coord.Begin(ctx, request))
+		bat, mp := appendGoldKPIBatch(t)
+		defer bat.Clean(mp)
+		require.ErrorContains(t, coord.Append(ctx, bat), admissionErr.Error())
+		require.NoError(t, coord.Abort(ctx, admissionErr))
+		require.Empty(t, store.runningPublishJobs)
+		require.Empty(t, store.orphanFiles)
+		require.Empty(t, commitReq.Updates)
+	})
+	t.Run("retry_running_job_removal_after_cancel", func(t *testing.T) {
+		f := NewAppendRuntimeCoordinatorFactory(factory.opts)
+		req := request
+		req.StatementID = "stmt-cancel-finalization"
+		req.IdempotencyKey = req.StatementID
+		coord, err := f.NewCoordinator(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, coord.Begin(ctx, req))
+		bat, mp := appendGoldKPIBatch(t)
+		defer bat.Clean(mp)
+		require.NoError(t, coord.Append(ctx, bat))
+		require.Contains(t, store.runningPublishJobs, req.StatementID)
+		store.removePublishFailures = 1
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		require.NoError(t, coord.Abort(cancelCtx, context.Canceled))
+		require.NotContains(t, store.runningPublishJobs, req.StatementID)
+		require.Zero(t, store.removePublishFailures)
+		require.Zero(t, commits)
+	})
 	t.Run("append_budget_failure_then_new_statement", func(t *testing.T) {
 		f := NewAppendRuntimeCoordinatorFactory(factory.opts)
 		f.opts.Config.Write.DMLMaxMemory = weight
@@ -393,6 +432,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 				t.Fatal("the first upload did not complete before the second upload")
 			}
 			uncertainPath = "s3://" + uncertain
+			require.Equal(t, "running", store.runningPublishJobs[req.StatementID].Status)
 			publishedMin = int64(2048+3*(8<<10)+1024) +
 				4*int64(len(firstPath)+len(api.RedactPath(firstPath))+len(api.PathHash(firstPath))+len("region")+len("p0"))
 			// The upload blocks inside closeActive. Inspect the other
@@ -432,6 +472,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		require.NoError(t, coord.Abort(context.Background(), context.Canceled))
 		require.True(t, inner.closed)
 		require.Empty(t, f.shared.entries)
+		require.NotContains(t, store.runningPublishJobs, req.StatementID)
 		require.Len(t, store.orphanFiles, 2)
 		require.ElementsMatch(t, []string{firstPath, uncertainPath}, []string{store.orphanFiles[0].FilePath, store.orphanFiles[1].FilePath})
 		used := inner.memoryBudget.usedBytes()
@@ -528,7 +569,15 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 	bat, mp := appendGoldKPIBatch(t)
 	defer bat.Clean(mp)
 	require.NoError(t, coord.Append(ctx, bat))
+	store.finishPublishFailures = 1
+	commitsBefore := commits
 	require.NoError(t, coord.Commit(ctx))
+	require.Equal(t, commitsBefore+1, commits, "audit recovery must not repeat the external commit")
+	require.Zero(t, store.finishPublishFailures)
+	require.NotContains(t, store.runningPublishJobs, request.StatementID)
+	require.Equal(t, "committed", store.lastFinishedPublishJob.Status)
+	require.Equal(t, "45", store.lastFinishedPublishJob.SnapshotID)
+	require.Equal(t, "commit-45", store.lastFinishedPublishJob.CommitID)
 
 	require.Equal(t, "main|s3://warehouse", commitReq.Prefix)
 	require.Equal(t, "table-token", commitReq.TableToken)
@@ -1041,11 +1090,16 @@ func appendRuntimeMemoryPath(location string) string {
 }
 
 type fakeAppendRuntimeStore struct {
-	catalog           model.Catalog
-	mapping           model.TableMapping
-	principalMaps     []model.PrincipalMap
-	residencyPolicies []model.ResidencyPolicy
-	orphanFiles       []model.OrphanFile
+	catalog                model.Catalog
+	mapping                model.TableMapping
+	principalMaps          []model.PrincipalMap
+	residencyPolicies      []model.ResidencyPolicy
+	orphanFiles            []model.OrphanFile
+	insertPublishErr       error
+	finishPublishFailures  int
+	removePublishFailures  int
+	lastFinishedPublishJob model.PublishJob
+	runningPublishJobs     map[string]model.PublishJob
 }
 
 func (s *fakeAppendRuntimeStore) GetCatalogByName(ctx context.Context, accountID uint32, name string) (model.Catalog, error) {
@@ -1098,7 +1152,39 @@ func (s *fakeAppendRuntimeStore) ListResidencyPolicies(ctx context.Context, acco
 	}}, nil
 }
 
-func (s *fakeAppendRuntimeStore) InsertPublishJob(ctx context.Context, job model.PublishJob) error {
+func (s *fakeAppendRuntimeStore) AdmitPublishJob(_ context.Context, job model.PublishJob) (string, error) {
+	if s.insertPublishErr != nil {
+		return "", s.insertPublishErr
+	}
+	if s.runningPublishJobs == nil {
+		s.runningPublishJobs = make(map[string]model.PublishJob)
+	}
+	s.runningPublishJobs[job.JobID] = job
+	return "append-admission", nil
+}
+
+func (s *fakeAppendRuntimeStore) FinishPublishJob(ctx context.Context, job model.PublishJob, token string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.finishPublishFailures > 0 {
+		s.finishPublishFailures--
+		return moerr.NewInternalError(ctx, "transient publish completion transaction failure")
+	}
+	s.lastFinishedPublishJob = job
+	delete(s.runningPublishJobs, job.JobID)
+	return nil
+}
+
+func (s *fakeAppendRuntimeStore) RemoveRunningPublishJob(ctx context.Context, job model.PublishJob, token string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.removePublishFailures > 0 {
+		s.removePublishFailures--
+		return moerr.NewInternalError(ctx, "transient running publish deletion transaction failure")
+	}
+	delete(s.runningPublishJobs, job.JobID)
 	return nil
 }
 
