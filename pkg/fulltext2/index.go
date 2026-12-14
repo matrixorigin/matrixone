@@ -55,11 +55,10 @@ type Index struct {
 	// load-time floor). Mirrors bm25's ComputeLiveness []Membership.
 	liveOrd [][]bool
 
-	// threadsSearch is the degree of parallelism for multi-segment top-k searches,
-	// resolved from the fulltext2_threads_search session variable and
-	// baked here once at Load (single-threaded), so it is read-only during the
-	// concurrent search and never races. 0 means use GOMAXPROCS (vectorindex.GetConcurrency).
-	// It is a perf-only hint: any value yields identical results.
+	// threadsSearch is the degree of parallelism for multi-segment searches, from the
+	// query's fulltext2_threads_search. The cached index keeps 0; each query searches
+	// a copy that carries its own value (Fulltext2Search.queryIndex). 0 means use
+	// GOMAXPROCS (vectorindex.GetConcurrency). Any value yields identical results.
 	threadsSearch int
 
 	// tokenFilters is the token_filter analyzer chain (currently "stop"), baked here

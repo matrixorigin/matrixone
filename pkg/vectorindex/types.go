@@ -400,7 +400,7 @@ type RuntimeConfig struct {
 	// million-row stream boxes nothing.
 	Emit func(out *SearchOutput) error
 
-	NThreads uint // Brute Force Index
+	NThreads uint // worker threads: brute-force index; fulltext2 per-query fulltext2_threads_search (0 = GOMAXPROCS)
 
 	// Query-scoped IVF search state. These fields must not be cached on the
 	// shared index object because every query can ask for different output
