@@ -684,7 +684,7 @@ func recreateTableFromTS(
 	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
 	}
-	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+	return repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo)
 }
 
 func restoreSystemDatabaseFromTS(

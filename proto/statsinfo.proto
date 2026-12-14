@@ -73,6 +73,41 @@ message ByteRangeDistribution {
   repeated bytes Values = 10;
 }
 
+// Complete integer-key frequencies from one manual ANALYZE snapshot. The
+// collector omits this optional summary if its fixed entry/byte budget is
+// exceeded; older producers leave it absent.
+message JoinKeyFrequency {
+  fixed64 Key = 1;
+  uint64 Count = 2;
+}
+
+message JoinPairFrequency {
+  fixed64 First = 1;
+  fixed64 Second = 2;
+  uint64 Count = 3;
+}
+
+message JoinColumnDistribution {
+  string Name = 1;
+  uint32 Seqnum = 2;
+  uint32 TypeId = 3;
+  repeated JoinKeyFrequency Values = 4;
+}
+
+message JoinPairDistribution {
+  uint32 FirstColumn = 1;
+  uint32 SecondColumn = 2;
+  repeated JoinPairFrequency Values = 3;
+}
+
+message ExactJoinDistribution {
+  uint32 Version = 1;
+  uint32 TableVersion = 2;
+  uint64 PopulationRows = 3;
+  repeated JoinColumnDistribution Columns = 4;
+  repeated JoinPairDistribution Pairs = 5;
+}
+
 message StatsInfo {
   map<string, double> NdvMap = 1;
   map<string, double> MinValMap = 2;
@@ -87,6 +122,7 @@ message StatsInfo {
   double TableCnt = 11;
   string TableName = 12;
   map<string, ByteRangeDistribution> ByteRangeMap = 14;
+  ExactJoinDistribution JoinDistribution = 15;
   reserved 13;
 //  int64 TimeSecond = 13;
 }

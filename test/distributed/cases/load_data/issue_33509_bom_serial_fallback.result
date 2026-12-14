@@ -1,0 +1,10 @@
+drop database if exists issue_33509_bom;
+create database issue_33509_bom;
+use issue_33509_bom;
+create table dst(s varchar(32));
+load data infile '$resources/load_data/issue_33509_bom_serial_fallback.csv' into table dst fields terminated by ',' lines terminated by '\n' ignore 1 lines parallel 'true' strict 'false';
+select hex(s), count(*) from dst group by hex(s) order by hex(s);
+➤ hex(s)[12,256,0]  ¦  count(*)[-5,64,0]  𝄀
+626262  ¦  1  𝄀
+EFBBBF616161  ¦  1
+drop database issue_33509_bom;
