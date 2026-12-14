@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/assert"
@@ -239,38 +240,180 @@ func TestTaskHolderCanClose(t *testing.T) {
 
 func TestRefreshTaskStorageCanRefresh(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	ctx := context.TODO()
-
-	stores := map[string]TaskStorage{
-		"s1": NewMemTaskStorage(),
-		"s2": NewMemTaskStorage(),
-	}
+	ctx := t.Context()
+	current, mock := newMockStorage(t)
+	replacement := NewMemTaskStorage()
 	address := "s1"
-	s := newRefreshableTaskStorage(
-		runtime.DefaultRuntime(),
-		func(context.Context, bool) (string, error) { return address, nil },
-		&testStorageFactory{stores: stores}).(*refreshableTaskStorage)
-	defer func() {
-		require.NoError(t, s.Close())
-	}()
-
-	s.mu.RLock()
-	assert.Equal(t, stores["s1"], s.mu.store)
-	assert.Equal(t, "s1", s.mu.lastAddress)
-	s.mu.RUnlock()
-
-	s.refresh(ctx, "s2")
-	s.mu.RLock()
-	assert.Equal(t, stores["s1"], s.mu.store)
-	assert.Equal(t, "s1", s.mu.lastAddress)
-	s.mu.RUnlock()
+	var lookupErr error
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return address, lookupErr },
+		&testStorageFactory{
+			stores: map[string]TaskStorage{"s1": current, "s2": replacement, "typed-nil": (*mysqlTaskStorage)(nil)},
+			errs:   map[string]error{"failed": errors.New("creation failed")},
+		},
+	).(*refreshableTaskStorage)
+	defer func() { require.NoError(t, s.Close()) }()
 
 	address = "s2"
-	s.refresh(ctx, "s1")
-	s.mu.RLock()
-	assert.Equal(t, stores["s2"], s.mu.store)
-	assert.Equal(t, "s2", s.mu.lastAddress)
-	s.mu.RUnlock()
+	s.refresh(ctx, new("old"))
+	require.Same(t, current, s.mu.store)
+	address = "s1"
+	s.refresh(ctx, s.mu.lastAddress) // The factory can return the active store.
+	address, lookupErr = "s2", errors.New("address unavailable")
+	s.refresh(ctx, s.mu.lastAddress)
+	address, lookupErr = "failed", nil
+	s.refresh(ctx, s.mu.lastAddress)
+	for _, invalid := range []string{"unknown", "typed-nil"} {
+		address = invalid
+		s.refresh(ctx, s.mu.lastAddress)
+		require.Same(t, current, s.mu.store)
+	}
+	require.Equal(t, "s1", *s.mu.lastAddress)
+	// Checking pointer identity alone misses a closed SQL pool.
+	require.NoError(t, s.PingContext(ctx))
+
+	mock.ExpectClose()
+	address = "s2"
+	s.refresh(ctx, s.mu.lastAddress)
+	require.Equal(t, "s2", *s.mu.lastAddress)
+	require.Same(t, replacement, s.mu.store)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestRefreshTaskStorageSameAddress(t *testing.T) {
+	current := &updateCDCTaskStorage{TaskStorage: NewMemTaskStorage()}
+	next := &updateCDCTaskStorage{TaskStorage: NewMemTaskStorage()}
+	stores := map[string]TaskStorage{"s1": current}
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return "s1", nil },
+		&testStorageFactory{stores: stores}).(*refreshableTaskStorage)
+	s.stopper.Stop() // Drive the worker synchronously.
+	defer func() { require.NoError(t, s.Close()) }()
+
+	old := s.mu.lastAddress
+	stores["s1"] = next
+	require.True(t, s.maybeRefresh(old))
+	s.refresh(t.Context(), old)
+	require.Equal(t, int32(1), current.closes.Load())
+	require.True(t, s.maybeRefresh(s.mu.lastAddress))
+	require.Same(t, s.mu.lastAddress, <-s.refreshC)
+	require.False(t, s.maybeRefresh(old))
+
+	stores["s1"] = current
+	s.refresh(t.Context(), old)
+	require.Same(t, next, s.mu.store)
+	require.Zero(t, next.closes.Load())
+}
+
+func TestRefreshTaskStorageValueStore(t *testing.T) {
+	// A TaskStorage value can contain a slice and cannot be compared with ==.
+	type valueStore struct {
+		TaskStorage
+		tags []string
+	}
+	for _, fixed := range []bool{true, false} {
+		current, mock := newMockStorage(t)
+		store := valueStore{TaskStorage: current, tags: []string{"test"}}
+		address := "s1"
+		var factory TaskStorageFactory
+		if fixed {
+			factory = struct{ TaskStorageFactory }{NewFixedTaskStorageFactory(store)}
+		} else {
+			factory = &testStorageFactory{stores: map[string]TaskStorage{"s1": store, "s2": NewMemTaskStorage()}}
+		}
+		s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+			func(context.Context, bool) (string, error) { return address, nil }, factory,
+		).(*refreshableTaskStorage)
+		address = "s2"
+		mock.ExpectClose()
+		s.refresh(t.Context(), s.mu.lastAddress)
+		require.NoError(t, s.PingContext(t.Context()))
+		if !fixed {
+			require.NoError(t, mock.ExpectationsWereMet())
+		}
+		require.NoError(t, s.Close())
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestRefreshTaskStorageCloseDuringLookup(t *testing.T) {
+	current := &updateCDCTaskStorage{TaskStorage: NewMemTaskStorage()}
+	next := &updateCDCTaskStorage{TaskStorage: NewMemTaskStorage()}
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls int
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) {
+			calls++
+			if calls == 1 {
+				return "s1", nil
+			}
+			close(started)
+			<-release
+			return "s2", nil
+		}, &testStorageFactory{stores: map[string]TaskStorage{"s1": current, "s2": next}},
+	).(*refreshableTaskStorage)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.refresh(context.Background(), s.mu.lastAddress)
+	}()
+	select {
+	case <-started:
+	case <-done:
+		require.NoError(t, s.Close())
+		t.Fatal("refresh skipped the lookup")
+	}
+	if !s.mu.TryLock() {
+		close(release)
+		<-done
+		require.NoError(t, s.Close())
+		t.Fatal("lookup held the storage lock")
+	}
+	s.mu.Unlock()
+	err := s.Close()
+	close(release)
+	<-done
+	require.NoError(t, err)
+	require.Equal(t, int32(1), current.closes.Load())
+	require.Equal(t, int32(1), next.closes.Load())
+	require.Equal(t, "s1", *s.mu.lastAddress)
+}
+
+func TestHeartbeatConflictDoesNotRefresh(t *testing.T) {
+	store, mock := newMockStorage(t)
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return "s1", nil },
+		NewFixedTaskStorageFactory(store),
+	).(*refreshableTaskStorage)
+	s.stopper.Stop() // Observe refresh requests without racing the worker.
+	t.Cleanup(func() {
+		mock.ExpectClose()
+		require.NoError(t, s.Close())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	conflict := &mysql.MySQLError{Number: moerr.ErrTxnWWConflict}
+	tasks := []task.DaemonTask{newCdcInfo(t)}
+	mock.ExpectBegin()
+	mock.ExpectExec(heartbeatDaemonTask).WillReturnError(conflict)
+	mock.ExpectRollback()
+	_, err := s.HeartbeatDaemonTask(t.Context(), tasks)
+	require.ErrorIs(t, err, conflict)
+	require.Empty(t, s.refreshC)
+
+	mock.ExpectBegin()
+	mock.ExpectExec(heartbeatDaemonTask).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	n, err := s.HeartbeatDaemonTask(t.Context(), tasks)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+
+	mock.ExpectBegin()
+	mock.ExpectExec(heartbeatDaemonTask).WillReturnError(conflict)
+	mock.ExpectRollback().WillReturnError(errors.New("rollback failed"))
+	_, err = s.HeartbeatDaemonTask(t.Context(), tasks)
+	require.ErrorContains(t, err, "rollback failed")
+	require.Len(t, s.refreshC, 1)
 }
 
 func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
@@ -317,7 +460,7 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 	snapshotState := func() (string, TaskStorage) {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		return s.mu.lastAddress, s.mu.store
+		return *s.mu.lastAddress, s.mu.store
 	}
 	actualAddress, actualStore := snapshotState()
 	require.Equal(t, "s1", actualAddress)
@@ -327,7 +470,7 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 	require.ErrorIs(t, err, storeErr)
 	require.Len(t, s.refreshC, 1, "the permanent error must enqueue exactly one refresh")
 	lastAddress := <-s.refreshC
-	require.Equal(t, "s1", lastAddress)
+	require.Equal(t, "s1", *lastAddress)
 	s.refresh(ctx, lastAddress)
 	require.Equal(t, int32(1), store.closes.Load())
 	actualAddress, actualStore = snapshotState()
@@ -346,7 +489,7 @@ func TestRefreshTaskStorageCanClose(t *testing.T) {
 		func(context.Context, bool) (string, error) { return address, nil },
 		&testStorageFactory{stores: stores}).(*refreshableTaskStorage)
 	address = "s2"
-	require.True(t, s.maybeRefresh("s1"))
+	require.True(t, s.maybeRefresh(s.mu.lastAddress))
 	require.NoError(t, s.Close())
 	<-s.refreshC
 }
@@ -380,7 +523,7 @@ func Test_refreshAddCdcTask(t *testing.T) {
 	mock.ExpectClose()
 
 	address = "s2"
-	require.True(t, s.maybeRefresh("s1"))
+	require.True(t, s.maybeRefresh(s.mu.lastAddress))
 	require.NoError(t, s.Close())
 	<-s.refreshC
 
@@ -432,7 +575,7 @@ func TestRefreshTaskStoragePingHeartbeatAndUpdateCdc(t *testing.T) {
 	affected, lastAddress, err := s.UpdateCdcTaskSub(ctx, task.TaskStatus_Canceled, nil)
 	require.NoError(t, err)
 	require.Equal(t, 0, affected)
-	require.Equal(t, "s1", lastAddress)
+	require.Equal(t, "s1", *lastAddress)
 }
 
 func TestRefreshTaskStorageErrNotReadyBranches(t *testing.T) {
@@ -505,8 +648,9 @@ func TestMySQLBasedTaskStorageFactoryCreate(t *testing.T) {
 
 type testStorageFactory struct {
 	stores map[string]TaskStorage
+	errs   map[string]error
 }
 
 func (f *testStorageFactory) Create(address string) (TaskStorage, error) {
-	return f.stores[address], nil
+	return f.stores[address], f.errs[address]
 }
