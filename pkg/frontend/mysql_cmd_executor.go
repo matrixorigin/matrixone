@@ -4670,6 +4670,78 @@ func dispatchStmt(ses FeSession,
 	}
 }
 
+// Binary FLOAT/DOUBLE and PDO text parameters share the string vector.
+// Only direct VALUES assignments to float columns reject these spellings.
+func validateNonFiniteBinaryValuesParams(ctx context.Context, stmt tree.Statement, query *plan.Query, params *vector.Vector) error {
+	if params == nil {
+		return nil
+	}
+	var rows *tree.Select
+	switch stmt := stmt.(type) {
+	case *tree.Insert:
+		rows = stmt.Rows
+	case *tree.Replace:
+		rows = stmt.Rows
+	}
+	if rows == nil {
+		return nil
+	}
+	values, ok := rows.Select.(*tree.ValuesClause)
+	if !ok {
+		return nil
+	}
+	for _, row := range values.Rows {
+		for _, value := range row {
+			for {
+				paren, ok := value.(*tree.ParenExpr)
+				if !ok {
+					break
+				}
+				value = paren.Expr
+			}
+			param, ok := value.(*tree.ParamExpr)
+			if !ok {
+				continue
+			}
+			pos := param.Offset - 1
+			if pos < 0 || pos >= params.Length() || params.IsNull(uint64(pos)) {
+				continue
+			}
+			text := params.GetBytesAt(pos)
+			if (bytes.EqualFold(text, []byte("INF")) || bytes.EqualFold(text, []byte("+INF")) ||
+				bytes.EqualFold(text, []byte("-INF")) || bytes.EqualFold(text, []byte("NAN"))) &&
+				isBinaryValuesFloatParam(query, pos) {
+				return moerr.NewAssignmentValueTruncated(ctx, "non-finite floating-point prepared parameter")
+			}
+		}
+	}
+	return nil
+}
+
+func isBinaryValuesFloatParam(query *plan.Query, pos int) bool {
+	for _, node := range query.GetNodes() {
+		for _, col := range node.GetRowsetData().GetCols() {
+			for _, row := range col.GetData() {
+				expr := row.GetExpr()
+				if !types.T(expr.GetTyp().Id).IsFloat() {
+					continue
+				}
+				for fn := expr.GetF(); fn != nil; fn = expr.GetF() {
+					if fn.GetFunc().GetObjName() != "cast" || len(fn.GetArgs()) != 2 ||
+						!types.T(expr.GetTyp().Id).IsFloat() {
+						break
+					}
+					expr = fn.GetArgs()[0]
+				}
+				if param := expr.GetP(); param != nil && int(param.Pos) == pos {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func executeStmt(ses *Session,
 	execCtx *ExecCtx,
 ) (err error) {
@@ -4787,6 +4859,11 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if execCtx.input.isBinaryProtExecute {
+		if err = validateNonFiniteBinaryValuesParams(execCtx.reqCtx, execCtx.stmt, execCtx.cw.Plan().GetQuery(), execCtx.proc.GetPrepareParams()); err != nil {
+			return err
+		}
+	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
 	case tree.EXEC_IN_FRONTEND:
 		_, err = execInFrontend(ses, execCtx)
