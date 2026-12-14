@@ -907,7 +907,7 @@ func TestNewClusterCloseAfterCNDrainTimeout(t *testing.T) {
 	require.NoError(t, err)
 	c := cluster.(*testCluster)
 	require.NoError(t, c.acquireAdmissionLocked())
-	c.mu.running = true
+	c.mu.status = ServiceStarted
 	cancels := 0
 	first := &cnService{status: ServiceStarted, svc: &timeoutCN{}, cancel: func() { cancels++ }}
 	second := &cnService{status: ServiceStarted, svc: &timeoutCN{}, cancel: func() { cancels++ }}
@@ -925,7 +925,7 @@ func TestNewClusterCloseAfterCNDrainTimeout(t *testing.T) {
 	require.Equal(t, ServiceClosed, first.status)
 	require.Equal(t, ServiceClosed, second.status)
 	require.True(t, tn.closed && lastTN.closed && log.closed && lastLog.closed)
-	require.False(t, c.mu.running)
+	require.Equal(t, ServiceClosed, c.mu.status)
 	require.Nil(t, c.mu.admission)
 	require.NoDirExists(t, c.opt.rootDataDir)
 	require.NoError(t, first.Close())
@@ -961,4 +961,38 @@ func TestNewClusterPartialCNStart(t *testing.T) {
 		require.Equal(t, 1, services[i].closes)
 	}
 	require.Equal(t, 3, cancels)
+}
+
+func TestClusterStartRollback(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts real log and TN services")
+	}
+	cluster, err := NewCluster(context.Background(), t, DefaultOptions().WithRootDataDir(t.TempDir()))
+	require.NoError(t, err)
+	c := cluster.(*testCluster)
+	defer func() { require.NoError(t, c.Close()) }()
+
+	// Substitute a failing CN after constructing the fixture. Start still
+	// acquires admission and brings up real log and TN services.
+	failed := &batchCN{startErr: errors.New("CN start"), closeErr: ants.ErrTimeout}
+	c.cn.cfgs = nil
+	c.cn.svcs = []CNService{&cnService{status: ServiceInitialized, svc: failed, cancel: func() {}}}
+	err = c.Start()
+	require.ErrorIs(t, err, failed.startErr)
+	require.ErrorIs(t, err, failed.closeErr)
+	require.Equal(t, ServiceClosed, c.mu.status)
+	require.Nil(t, c.mu.admission)
+	require.NoDirExists(t, c.opt.rootDataDir)
+	require.NotEmpty(t, c.tn.svcs)
+	for _, svc := range c.tn.svcs {
+		require.Equal(t, ServiceClosed, svc.Status())
+	}
+	for _, svc := range c.log.svcs {
+		require.Equal(t, ServiceClosed, svc.Status())
+	}
+	require.Error(t, c.Start())
+	require.Error(t, c.StartCNServices(1))
+	require.NoError(t, c.Close())
+	require.Equal(t, 1, failed.starts)
+	require.Equal(t, 1, failed.closes)
 }

@@ -55,7 +55,8 @@ var (
 
 // Cluster describes behavior of test framework.
 type Cluster interface {
-	// Start starts svcs sequentially, after start, system init is completed.
+	// Start starts services sequentially. After startup rolls back or Close
+	// returns, use NewCluster to create a fresh fixture.
 	Start() error
 	// Close stops svcs sequentially
 	Close() error
@@ -287,7 +288,7 @@ type testCluster struct {
 
 	mu struct {
 		sync.Mutex
-		running   bool
+		status    ServiceStatus
 		admission *clusteradmission.Lease
 	}
 }
@@ -352,11 +353,14 @@ func NewCluster(ctx context.Context, t *testing.T, opt Options) (Cluster, error)
 	return c, nil
 }
 
-func (c *testCluster) Start() error {
+func (c *testCluster) Start() (err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.mu.running {
+	switch c.mu.status {
+	case ServiceClosed:
+		return moerr.NewInvalidStateNoCtx("test cluster is closed")
+	case ServiceStarted:
 		return nil
 	}
 	if err := c.acquireAdmissionLocked(); err != nil {
@@ -366,7 +370,14 @@ func (c *testCluster) Start() error {
 	ctx, cancel := context.WithTimeoutCause(context.Background(), defaultTestTimeout, moerr.CauseTestClusterStart)
 	defer cancel()
 
-	c.mu.running = true
+	// Once construction starts the fixture owns non-restartable resources.
+	// Roll back even when a test helper exits via FailNow.
+	defer func() {
+		if c.mu.status != ServiceStarted {
+			err = errors.Join(err, c.closeLocked())
+		}
+	}()
+
 	// start log services first
 	if err := c.startLogServices(ctx); err != nil {
 		return moerr.AttachCause(ctx, err)
@@ -378,10 +389,13 @@ func (c *testCluster) Start() error {
 	}
 
 	// start cn services
-	if err := c.startCNServices(ctx); err != nil {
-		return moerr.AttachCause(ctx, err)
+	c.initCNServices(c.fileservices, 0)
+	for _, cs := range c.cn.svcs {
+		if err := cs.Start(); err != nil {
+			return moerr.AttachCause(ctx, err)
+		}
 	}
-
+	c.mu.status = ServiceStarted
 	return nil
 }
 
@@ -416,32 +430,24 @@ func (c *testCluster) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !c.mu.running {
+	return c.closeLocked()
+}
+
+func (c *testCluster) closeLocked() error {
+	var err error
+	if c.mu.status != ServiceClosed {
+		// Preserve drain errors while closing every service and the clock.
+		err = errors.Join(c.closeCNServices(), c.closeTNServices(), c.closeLogServices())
 		if c.fileservices != nil {
 			c.fileservices.close(context.Background())
 		}
-		err := c.releaseAdmissionLocked()
-		if !c.opt.keepData {
-			err = errors.Join(err, os.RemoveAll(c.opt.rootDataDir))
-		}
-		return err
+		c.stopper.Stop()
+		c.mu.status = ServiceClosed
 	}
-
-	// A CN can report a drain timeout after it has shut down. Preserve
-	// that error while closing its peers and releasing cluster resources.
-	err := errors.Join(c.closeCNServices(), c.closeTNServices(), c.closeLogServices())
-
-	if c.fileservices != nil {
-		c.fileservices.close(context.Background())
-	}
-
-	c.mu.running = false
-	err = errors.Join(err, c.releaseAdmissionLocked())
-	c.stopper.Stop()
 	if !c.opt.keepData {
 		err = errors.Join(err, os.RemoveAll(c.opt.rootDataDir))
 	}
-	return err
+	return errors.Join(err, c.releaseAdmissionLocked())
 }
 
 func (c *testCluster) releaseAdmissionLocked() error {
@@ -1287,6 +1293,12 @@ func (c *testCluster) StartCNServiceIndexed(index int) error {
 }
 
 func (c *testCluster) StartCNServices(n int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mu.status != ServiceStarted {
+		return moerr.NewInvalidStateNoCtx("test cluster is not running")
+	}
+
 	offset := len(c.cn.svcs)
 	c.buildCNConfigs(n)
 	c.initCNServices(c.fileservices, offset)
@@ -1405,12 +1417,12 @@ func (c *testCluster) buildCNConfigs(n int) {
 // initTNServices builds all tn services.
 //
 // Before initializing tn service, log service must be started already.
-func (c *testCluster) initTNServices(fileservices *fileServices) []TNService {
+func (c *testCluster) initTNServices(fileservices *fileServices) {
 	batch := c.opt.initial.tnServiceNum
 
 	c.logger.Info("initialize tn services", zap.Int("batch", batch))
 
-	svcs := make([]TNService, 0, batch)
+	c.tn.svcs = make([]TNService, 0, batch)
 	for i := 0; i < batch; i++ {
 		cfg := c.tn.cfgs[i]
 		opt := c.tn.opts[i]
@@ -1436,19 +1448,17 @@ func (c *testCluster) initTNServices(fileservices *fileServices) []TNService {
 			zap.Any("config", cfg),
 		)
 
-		svcs = append(svcs, ds)
+		c.tn.svcs = append(c.tn.svcs, ds)
 	}
-
-	return svcs
 }
 
 // initLogServices builds all log services.
-func (c *testCluster) initLogServices() []LogService {
+func (c *testCluster) initLogServices() {
 	batch := c.opt.initial.logServiceNum
 
 	c.logger.Info("initialize log services", zap.Int("batch", batch))
 
-	svcs := make([]LogService, 0, batch)
+	c.log.svcs = make([]LogService, 0, batch)
 	for i := 0; i < batch; i++ {
 		cfg := c.log.cfgs[i]
 		opt := c.log.opts[i]
@@ -1461,9 +1471,8 @@ func (c *testCluster) initLogServices() []LogService {
 			zap.Any("config", cfg),
 		)
 
-		svcs = append(svcs, ls)
+		c.log.svcs = append(c.log.svcs, ls)
 	}
-	return svcs
 }
 
 func (c *testCluster) initCNServices(
@@ -1505,7 +1514,7 @@ func (c *testCluster) initCNServices(
 // startTNServices initializes and starts all tn services.
 func (c *testCluster) startTNServices(ctx context.Context) error {
 	// initialize all tn services
-	c.tn.svcs = c.initTNServices(c.fileservices)
+	c.initTNServices(c.fileservices)
 
 	// start tn services
 	for _, ds := range c.tn.svcs {
@@ -1521,7 +1530,7 @@ func (c *testCluster) startTNServices(ctx context.Context) error {
 // startLogServices initializes and starts all log services.
 func (c *testCluster) startLogServices(ctx context.Context) error {
 	// initialize all log service
-	c.log.svcs = c.initLogServices()
+	c.initLogServices()
 
 	// start log services
 	for _, ls := range c.log.svcs {
@@ -1542,12 +1551,6 @@ func (c *testCluster) startLogServices(ctx context.Context) error {
 
 	c.WaitHAKeeperState(ctx, logpb.HAKeeperRunning)
 	return nil
-}
-
-func (c *testCluster) startCNServices(ctx context.Context) error {
-	c.initCNServices(c.fileservices, 0)
-
-	return startCNBatch(c.cn.svcs)
 }
 
 // Only roll back the newly constructed batch. Older CNs may still be serving.

@@ -92,7 +92,7 @@ func (ls *logService) Close() error {
 	ls.Lock()
 	defer ls.Unlock()
 
-	if ls.status == ServiceStarted {
+	if ls.status == ServiceInitialized || ls.status == ServiceStarted {
 		err := ls.svc.Close()
 		ls.status = ServiceClosed
 		return err
