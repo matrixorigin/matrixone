@@ -26,6 +26,7 @@ import (
 // the one left input: a JOIN would pair every left row with the function's
 // rows for every left row, and a copied left input would scan it twice.
 func TestCorrelatedTableFunctionInJoinIsApply(t *testing.T) {
+	fullSchema := map[string]int{"unnest": 7, "generate_series": 1}
 	for _, tc := range []struct {
 		name, sql string
 		applies   []planpb.Node_ApplyType
@@ -57,6 +58,10 @@ func TestCorrelatedTableFunctionInJoinIsApply(t *testing.T) {
 					scans++
 				case planpb.Node_FUNCTION_SCAN:
 					require.Empty(t, node.Children, "APPLY feeds the function its left rows")
+					// Under APPLY a function computes its whole schema: some
+					// (fulltext_index_tokenize, the index builders) write
+					// their columns by position.
+					require.Len(t, node.TableDef.Cols, fullSchema[node.TableDef.TblFunc.Name])
 				case planpb.Node_FILTER:
 					filters++
 				}

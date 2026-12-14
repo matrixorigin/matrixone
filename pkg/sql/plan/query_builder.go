@@ -3818,32 +3818,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			internalMap[k] = v
 		}
 
-		// A table function computes only the columns its table definition
-		// names, as when it runs as a source: keep those read above or in the
-		// ON list, and one carrier when none is, since its rows still count.
-		rightCols := make([]int32, 0, len(right.TableDef.Cols))
 		for i := range right.TableDef.Cols {
-			if right.NodeType != plan.Node_FUNCTION_SCAN || right.TableDef.GetTblFunc().GetName() == moChangedTablesName ||
-				colRefCnt[[2]int32{rightTag, int32(i)}] > 0 {
-				rightCols = append(rightCols, int32(i))
-			}
-		}
-		if len(rightCols) == 0 && len(right.TableDef.Cols) > 0 {
-			carrier := chooseTableRowCarrier(right.NodeType, right.TableDef.Cols)
-			if carrier < 0 {
-				carrier = 0
-			}
-			rightCols = append(rightCols, int32(carrier))
-		}
-		if len(rightCols) < len(right.TableDef.Cols) {
-			pruned := CloneTableDefForPlan(right.TableDef, false)
-			for _, i := range rightCols {
-				pruned.Cols = append(pruned.Cols, right.TableDef.Cols[i])
-			}
-			right.TableDef = pruned
-		}
-		for local, i := range rightCols {
-			internalMap[[2]int32{rightTag, i}] = [2]int32{1, int32(local)}
+			internalMap[[2]int32{rightTag, int32(i)}] = [2]int32{1, int32(i)}
 		}
 		for i, pred := range node.OnList {
 			increaseRefCnt(pred, -1, colRefCnt)
@@ -3871,19 +3847,19 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			})
 		}
 
-		for local, i := range rightCols {
-			globalRef := [2]int32{rightTag, i}
+		for i, col := range right.TableDef.Cols {
+			globalRef := [2]int32{rightTag, int32(i)}
 			if colRefCnt[globalRef] == 0 {
 				continue
 			}
 
 			remapping.addColRef(globalRef)
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputTypeAfterNullExtension(node, 1, right.TableDef.Cols[local].Typ),
+				Typ: outputTypeAfterNullExtension(node, 1, col.Typ),
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
 						RelPos: 1,
-						ColPos: int32(local),
+						ColPos: int32(i),
 						Name:   builder.nameByColRef[globalRef],
 					},
 				},
