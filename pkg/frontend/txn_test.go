@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
@@ -999,6 +1000,168 @@ func TestRollbackDDLAdvancesSessionGeneration(t *testing.T) {
 					got,
 					test.expectedVersion,
 				)
+			}
+		})
+	}
+}
+
+func TestSessionLockWaitTimeoutPreservesExplicitTxn(t *testing.T) {
+	for _, sql := range []string{
+		"SET SESSION innodb_lock_wait_timeout=1",
+		"SET @@innodb_lock_wait_timeout=1",
+		"SET innodb_lock_wait_timeout=1",
+		"SET lock_wait_timeout=1",
+		"SET LOCAL INNODB_LOCK_WAIT_TIMEOUT=1, @@session.lock_wait_timeout=2",
+		"SET SESSION innodb_lock_wait_timeout=1, @x=2",
+		"SET GLOBAL innodb_lock_wait_timeout=1",
+		"SET lock_wait_timeout=1, @autocommit=2",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+			ses := newTestSession(t, ctrl)
+			defer ses.Close()
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().Hints().Return(engine.Hints{
+				CommitOrRollbackTimeout: time.Second,
+			}).AnyTimes()
+			th := ses.GetTxnHandler()
+			th.storage = eng
+
+			set, err := mysql.ParseOne(ctx, sql, 1)
+			require.NoError(t, err)
+			defer set.Free()
+			ec := newTestExecCtx(ctx, ctrl)
+			ec.ses = ses
+
+			for _, commit := range []bool{false, true} {
+				txnOp := newTestTxnOp()
+				txnOp.meta.Status = txn.TxnStatus_Active
+				th.txnOp = txnOp
+				th.txnCtx = ctx
+				setBits(&th.optionBits, OPTION_BEGIN)
+
+				ec.stmt = set
+				ec.txnOpt = FeTxnOption{autoCommit: true}
+				require.NoError(t, th.Commit(ec))
+				require.Same(t, txnOp, th.GetTxn())
+				require.Zero(t, txnOp.commitCalls)
+
+				if commit {
+					ec.stmt = &tree.CommitTransaction{}
+					ec.txnOpt.byCommit = true
+					require.NoError(t, th.Commit(ec))
+					require.Equal(t, txn.TxnStatus_Committed, txnOp.meta.Status)
+				} else {
+					ec.stmt = &tree.RollbackTransaction{}
+					ec.txnOpt.byRollback = true
+					require.NoError(t, th.Rollback(ec))
+					require.Equal(t, txn.TxnStatus_Aborted, txnOp.meta.Status)
+				}
+				require.Nil(t, th.GetTxn())
+			}
+		})
+	}
+
+	for _, sql := range []string{
+		"SET @innodb_lock_wait_timeout=1",
+		"SET @@autocommit=1",
+		"SET lock_wait_timeout=1, @@autocommit=1",
+		"SET @@autocommit=1, lock_wait_timeout=1",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.True(t, NeedToBeCommittedInActiveTransaction(stmt))
+		})
+	}
+}
+
+func TestMixedLockWaitTimeoutSetErrorPreservesExplicitTxn(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	value, err := ses.GetSessionSysVar("mo_rollback_txn_on_error")
+	require.NoError(t, err)
+	require.Equal(t, int8(0), value)
+
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	th := ses.GetTxnHandler()
+	th.storage = eng
+	txnOp := newTestTxnOp()
+	txnOp.meta.Status = txn.TxnStatus_Active
+	txnOp.wp.stack = []uint64{0, 1}
+	txnOp.wp.stmtId = 2
+	th.txnOp = txnOp
+	th.txnCtx = ctx
+	setBits(&th.optionBits, OPTION_BEGIN)
+
+	stmt, err := mysql.ParseOne(ctx, "SET SESSION innodb_lock_wait_timeout=1, nonexistent_sysvar=1", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	ec := newTestExecCtx(ctx, ctrl)
+	ec.ses = ses
+	ec.stmt = stmt
+	ec.txnOpt = FeTxnOption{autoCommit: true}
+
+	// Model the error returned by the second assignment after SET has started.
+	setErr := ses.SetSessionSysVar(ctx, "nonexistent_sysvar", int64(1))
+	require.ErrorContains(t, setErr, "the system variable does not exist")
+	require.ErrorIs(t, finishTxnFunc(ses, setErr, ec), setErr)
+	require.Zero(t, txnOp.rollbackCalls)
+	require.Same(t, txnOp, th.GetTxn())
+	require.Equal(t, []uint64{0}, txnOp.wp.stack)
+
+	ec.stmt = &tree.CommitTransaction{}
+	ec.txnOpt.byCommit = true
+	require.NoError(t, finishTxnFunc(ses, nil, ec))
+	require.Equal(t, 1, txnOp.commitCalls)
+	require.Equal(t, txn.TxnStatus_Committed, txnOp.meta.Status)
+	require.Nil(t, th.GetTxn())
+}
+
+func TestFinishTxnLockWaitTimeoutRollbackPolicy(t *testing.T) {
+	for _, strict := range []int8{0, 1} {
+		t.Run(fmt.Sprintf("strict=%d", strict), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+			ses := newTestSession(t, ctrl)
+			defer ses.Close()
+			require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(strict)))
+			value, err := ses.GetSessionSysVar("mo_rollback_txn_on_error")
+			require.NoError(t, err)
+			require.Equal(t, strict, value)
+
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+			th := ses.GetTxnHandler()
+			th.storage = eng
+			txnOp := newTestTxnOp()
+			txnOp.meta.Status = txn.TxnStatus_Active
+			txnOp.wp.stack = []uint64{0}
+			txnOp.wp.stmtId = 1
+			th.txnOp = txnOp
+			th.txnCtx = ctx
+			setBits(&th.optionBits, OPTION_BEGIN)
+
+			ec := newTestExecCtx(ctx, ctrl)
+			ec.ses = ses
+			ec.stmt = &tree.Update{}
+			ec.txnOpt = FeTxnOption{autoCommit: true}
+
+			timeout := moerr.NewLockWaitTimeoutNoCtx()
+			require.Same(t, timeout, finishTxnFunc(ses, timeout, ec))
+			if strict == 1 {
+				require.Equal(t, 1, txnOp.rollbackCalls)
+				require.Nil(t, th.GetTxn())
+				require.Equal(t, []uint64{0}, txnOp.wp.stack)
+			} else {
+				require.Zero(t, txnOp.rollbackCalls)
+				require.Same(t, txnOp, th.GetTxn())
+				require.Empty(t, txnOp.wp.stack)
 			}
 		})
 	}

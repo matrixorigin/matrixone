@@ -24,7 +24,7 @@ set @var = last_query_id();
 prepare st from select count(*) from result_scan(?) as u;
 invalid input: invalid argument of result_scan
 execute st using @var;
-invalid state prepared statement 'st' does not exist
+Unknown prepared statement handler (st) given to EXECUTE
 /* save_result */select * from tt;
 a
 1

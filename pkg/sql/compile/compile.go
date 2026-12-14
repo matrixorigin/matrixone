@@ -4395,23 +4395,7 @@ func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
 
 func selectNodeHasEffects(node *plan.Node) bool {
 	matches := function.HasExecutionSideEffects
-	if nodeHasFunction(node, matches) || exprsHaveFunction(node.TimeWindowPartitionBy, matches) {
-		return true
-	}
-	if param := node.IndexReaderParam; param != nil {
-		if distance := param.DistRange; distance != nil &&
-			(exprHasFunction(distance.LowerBound, matches) || exprHasFunction(distance.UpperBound, matches)) {
-			return true
-		}
-	}
-	for _, col := range node.GetRowsetData().GetCols() {
-		for _, row := range col.GetData() {
-			if exprHasFunction(row.GetExpr(), matches) {
-				return true
-			}
-		}
-	}
-	return false
+	return nodeHasFunction(node, matches)
 }
 
 func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
@@ -4435,11 +4419,24 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 		exprHasFunction(node.Sliding, matches) ||
 		exprHasFunction(node.Timestamp, matches) ||
 		exprHasFunction(node.WEnd, matches) ||
-		exprsHaveFunction(node.FillVal, matches) {
+		exprsHaveFunction(node.TimeWindowPartitionBy, matches) ||
+		exprsHaveFunction(node.FillVal, matches) ||
+		exprHasFunction(node.SingleJoinDistinctKey, matches) {
 		return true
 	}
 	if param := node.IndexReaderParam; param != nil {
-		return orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches)
+		if orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches) ||
+			exprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
+			exprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
+			return true
+		}
+	}
+	for _, col := range node.GetRowsetData().GetCols() {
+		for _, row := range col.GetData() {
+			if exprHasFunction(row.GetExpr(), matches) {
+				return true
+			}
+		}
 	}
 	return false
 }

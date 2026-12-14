@@ -303,8 +303,7 @@ func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 			clearBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
 			setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
 		} else {
-			setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
-			clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+			th.setAutocommitOffUnsafe()
 		}
 	}
 	return nil
@@ -711,14 +710,8 @@ func (th *TxnHandler) rollback(
 	var hasRecovered bool
 	th.mu.Lock()
 	defer th.mu.Unlock()
-	/*
-			Rollback Rules:
-			1, if it is in single-statement mode (Case2):
-				it rollbacks.
-			2, if it is in multi-statement mode (Case1,Case3,Case4):
-		        the transaction need to be rollback at the end of the statement.
-				(every error will abort the transaction.)
-	*/
+	// Roll back the whole transaction in single-statement mode, for an
+	// implicit-commit statement, or when the error policy requires it.
 	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
 		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
 		execCtx.txnOpt.byRollback {
@@ -875,8 +868,7 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 			clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
 			return err
 		}
-		clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
-		setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+		th.setAutocommitOnUnsafe()
 	} else if old && !on { //on -> off
 		th.setAutocommitOffUnsafe()
 	}
@@ -886,13 +878,19 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 // initAutocommit applies the inherited mode to a fresh session, before it can
 // start a client transaction.
 func (th *TxnHandler) initAutocommit(on bool) {
-	if on {
-		th.setAutocommitOn()
-		return
-	}
 	th.mu.Lock()
 	defer th.mu.Unlock()
-	th.setAutocommitOffUnsafe()
+	if on {
+		th.setAutocommitOnUnsafe()
+	} else {
+		th.setAutocommitOffUnsafe()
+	}
+}
+
+func (th *TxnHandler) setAutocommitOnUnsafe() {
+	clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
+	setBits(&th.optionBits, OPTION_AUTOCOMMIT)
+	setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
 }
 
 func (th *TxnHandler) setAutocommitOffUnsafe() {
@@ -901,12 +899,18 @@ func (th *TxnHandler) setAutocommitOffUnsafe() {
 	setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
 }
 
-func (th *TxnHandler) setAutocommitOn() {
+// withDerivedAutocommit saves both masks before the derived query changes
+// them and restores the exact outer transaction flags when it exits.
+func (th *TxnHandler) withDerivedAutocommit() func() {
 	th.mu.Lock()
-	defer th.mu.Unlock()
-	clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
-	setBits(&th.optionBits, OPTION_AUTOCOMMIT)
-	setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+	optionBits, serverStatus := th.optionBits, th.serverStatus
+	th.setAutocommitOnUnsafe()
+	th.mu.Unlock()
+	return func() {
+		th.mu.Lock()
+		th.optionBits, th.serverStatus = optionBits, serverStatus
+		th.mu.Unlock()
+	}
 }
 
 func (th *TxnHandler) IsShareTxn() bool {

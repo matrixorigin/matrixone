@@ -725,6 +725,7 @@ message SessionInfo {
   map<string, string> cn_labels = 15;
   QuerySchedulingIntent query_scheduling_intent = 16;
   CurrentRoleContext current_role_context = 17;
+  string block_encryption_mode = 18;
 }
 
 message SessionLoggerInfo {

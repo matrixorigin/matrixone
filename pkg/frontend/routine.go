@@ -611,12 +611,13 @@ func (rt *Routine) migrateConnectionTo(ctx context.Context, req *query.MigrateCo
 }
 
 func (rt *Routine) migrateConnectionFrom(resp *query.MigrateConnFromResponse) error {
-	return rt.migrateConnectionFromWithContext(rt.getCancelRoutineCtx(), resp)
+	return rt.migrateConnectionFromWithContext(rt.getCancelRoutineCtx(), resp, false)
 }
 
 func (rt *Routine) migrateConnectionFromWithContext(
 	ctx context.Context,
 	resp *query.MigrateConnFromResponse,
+	userDefinedVarsSupported bool,
 ) error {
 	operationCtx, ok := rt.mc.beginOperationWithContext(ctx)
 	if !ok {
@@ -631,6 +632,9 @@ func (rt *Routine) migrateConnectionFromWithContext(
 
 	ses := rt.getSession()
 	if resp == nil {
+		if _, err := exportMigrationUserVars(ses, false); err != nil {
+			return err
+		}
 		ses.userLevelLocksMigrated = true
 		return nil
 	}
@@ -667,6 +671,11 @@ func (rt *Routine) migrateConnectionFromWithContext(
 			return moerr.GetOkExpectedMigrationPolicyChanged()
 		}
 	}
+	userVars, err := exportMigrationUserVars(ses, userDefinedVarsSupported)
+	if err != nil {
+		return err
+	}
+	resp.UserDefinedVars = userVars
 	resp.PrepareStmts = prepared
 	resp.RoleState = roleState
 	resp.UserLevelLockReleaseSupported = true

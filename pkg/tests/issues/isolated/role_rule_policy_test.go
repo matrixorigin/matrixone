@@ -198,7 +198,10 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 		defer cancel()
 		for {
 			call := rpc.NewRequest(query.CmdMethod_MigrateConnFrom)
-			call.MigrateConnFromRequest = &query.MigrateConnFromRequest{ConnID: sourceID}
+			call.MigrateConnFromRequest = &query.MigrateConnFromRequest{
+				ConnID:                   sourceID,
+				UserDefinedVarsSupported: true,
+			}
 			resp, err := rpc.SendMessage(exportCtx, sourceAddress, call)
 			if !moerr.IsMoErrCode(err, moerr.OkExpectedMigrationPreparedState) {
 				return resp, err
@@ -219,12 +222,17 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	exported, err := exportReader()
 	require.NoError(t, err)
 	defer rpc.Release(exported)
-	require.Len(t, exported.MigrateConnFromResponse.PrepareStmts, 2)
+	snapshot := exported.MigrateConnFromResponse
+	require.Len(t, snapshot.PrepareStmts, 2)
+	require.NotEmpty(t, snapshot.UserDefinedVars)
 
 	replay := func(id uint32) error {
-		call := rpc.NewRequest(query.CmdMethod_MigrateConnTo)
+		call := rpc.NewRequest(query.CmdMethod_MigrateConnToSnapshot)
 		call.MigrateConnToRequest = &query.MigrateConnToRequest{
-			ConnID: id, PrepareStmts: exported.MigrateConnFromResponse.PrepareStmts, RoleState: exported.MigrateConnFromResponse.RoleState,
+			ConnID:          id,
+			PrepareStmts:    snapshot.PrepareStmts,
+			RoleState:       snapshot.RoleState,
+			UserDefinedVars: snapshot.UserDefinedVars,
 		}
 		resp, err := rpc.SendMessage(ctx, targetAddress, call)
 		if err == nil {
@@ -239,7 +247,7 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	}
 	require.NoError(t, replay(destinationID))
 	exec(migrationTarget, "set @move_doc_id = 2")
-	for _, stmt := range exported.MigrateConnFromResponse.PrepareStmts {
+	for _, stmt := range snapshot.PrepareStmts {
 		selectIDs(migrationTarget, fmt.Sprintf("execute %s using @move_doc_id", stmt.Name), 2)
 	}
 
