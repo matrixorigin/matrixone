@@ -1,3 +1,4 @@
+drop snapshot if exists dist_iceberg_jobs_snapshot;
 drop account if exists dist_iceberg_access;
 create account dist_iceberg_access admin_name 'admin' identified by '111';
 -- @capture:access_account_id
@@ -73,6 +74,17 @@ select count(*) as remaining_principals from mo_catalog.mo_iceberg_principal_map
 drop iceberg catalog dist_iceberg_access_cat;
 select count(*) as remaining_catalogs from mo_catalog.mo_iceberg_catalogs where name = 'dist_iceberg_access_cat';
 -- @session
+
+-- A repeated restore of the current publishing schema must preserve the admission column.
+create snapshot dist_iceberg_jobs_snapshot for account dist_iceberg_access;
+restore account dist_iceberg_access{snapshot="dist_iceberg_jobs_snapshot"};
+restore account dist_iceberg_access{snapshot="dist_iceberg_jobs_snapshot"};
+-- @session:id=1&user=dist_iceberg_access:admin:accountadmin&password=111
+select count(admission_token) as empty_admissions from mo_catalog.mo_iceberg_publish_jobs;
+create iceberg catalog dist_iceberg_access_cat with ('uri' = 'https://catalog.example.com/rest');
+drop iceberg catalog dist_iceberg_access_cat;
+-- @session
+drop snapshot dist_iceberg_jobs_snapshot;
 
 drop account dist_iceberg_access;
 select count(*) as remaining_accounts from mo_catalog.mo_account where account_name = 'dist_iceberg_access';
