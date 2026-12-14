@@ -75,11 +75,11 @@ insert into outer_order values (1),(2);
 insert into inner_order select result+100,result from generate_series(1,10000) g;
 insert into inner_order values (2,7);
 analyze table outer_order;
-➤ approx_count_distinct(k)[-5,64,0]  𝄀
-2
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+correlated_scalar_set_pagination.outer_order  ¦  analyze  ¦  status  ¦  OK
 analyze table inner_order;
-➤ approx_count_distinct(k)[-5,64,0]  ¦  approx_count_distinct(v)[-5,64,0]  𝄀
-9982  ¦  9986
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+correlated_scalar_set_pagination.inner_order  ¦  analyze  ¦  status  ¦  OK
 select o.k,(select distinct i.v from inner_order i where i.k=o.k) as value from outer_order o order by o.k limit 2;
 ➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
 1  ¦  null  𝄀

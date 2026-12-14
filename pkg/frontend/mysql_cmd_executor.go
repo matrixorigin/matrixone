@@ -1329,9 +1329,25 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 		return moerr.NewInternalError(execCtx.reqCtx, "ANALYZE TABLE requires at least one table")
 	}
 
-	results := make([]ExecResult, 0, len(stmt.Entries))
+	useMySQLStatus := true
+	for _, entry := range stmt.Entries {
+		if len(entry.Cols) > 0 {
+			useMySQLStatus = false
+			break
+		}
+	}
+
+	var results []ExecResult
+	var statusRows [][4]string
+	if useMySQLStatus {
+		statusRows = make([][4]string, 0, len(stmt.Entries))
+	} else {
+		results = make([]ExecResult, 0, len(stmt.Entries))
+	}
 	for _, entry := range stmt.Entries {
 		cols := entry.Cols
+		var obj *plan.ObjectRef
+		var def *plan.TableDef
 		var measurement analyzeIndexMeasurement
 		if len(cols) == 0 {
 			// Restore tcc.execCtx to the outer execCtx; the inner doComQuery
@@ -1340,7 +1356,8 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			if tcc := ses.GetTxnCompileCtx(); tcc != nil {
 				tcc.SetExecCtx(execCtx)
 			}
-			obj, def, err := resolveAnalyzeTable(ses, execCtx.reqCtx, entry.Table)
+			var err error
+			obj, def, err = resolveAnalyzeTableFunc(ses, execCtx.reqCtx, entry.Table)
 			if err != nil {
 				return err
 			}
@@ -1366,10 +1383,56 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 		if err != nil {
 			return err
 		}
-		results = append(results, result)
+		if useMySQLStatus {
+			statusRows = append(statusRows, [4]string{
+				formatAnalyzeStatusTableName(ses, entry.Table, obj, def),
+				"analyze",
+				"status",
+				"OK",
+			})
+		} else {
+			results = append(results, result)
+		}
 	}
-	execCtx.results = results
+	if useMySQLStatus {
+		execCtx.results = []ExecResult{buildAnalyzeStatusResultSet(statusRows)}
+	} else {
+		execCtx.results = results
+	}
 	return nil
+}
+
+func formatAnalyzeStatusTableName(ses *Session, tbl *tree.TableName, obj *plan.ObjectRef, def *plan.TableDef) string {
+	dbName := ""
+	if obj != nil && obj.SchemaName != "" {
+		dbName = obj.SchemaName
+	} else if tcc := ses.GetTxnCompileCtx(); tcc != nil && tbl != nil {
+		dbName = resolveAnalyzeDatabase(tcc, tbl)
+	}
+	tblName := ""
+	if def != nil && def.Name != "" {
+		tblName = def.Name
+	} else if tbl != nil {
+		tblName = string(tbl.Name())
+	}
+	if dbName != "" {
+		return dbName + "." + tblName
+	}
+	return tblName
+}
+
+func buildAnalyzeStatusResultSet(rows [][4]string) *MysqlResultSet {
+	mrs := &MysqlResultSet{}
+	for _, colName := range []string{"Table", "Op", "Msg_type", "Msg_text"} {
+		col := new(MysqlColumn)
+		col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+		col.SetName(colName)
+		mrs.AddColumn(col)
+	}
+	for _, r := range rows {
+		mrs.AddRow([]any{r[0], r[1], r[2], r[3]})
+	}
+	return mrs
 }
 
 func inheritAnalyzeRewriteHint(outerSQL, derivedSQL string) string {
@@ -1531,6 +1594,8 @@ func resolveAnalyzeDatabase(tcc *TxnCompilerContext, tbl *tree.TableName) string
 	}
 	return tcc.DefaultDatabase()
 }
+
+var resolveAnalyzeTableFunc = resolveAnalyzeTable
 
 func resolveAnalyzeTable(ses *Session, ctx context.Context, tbl *tree.TableName) (*plan.ObjectRef, *plan.TableDef, error) {
 	tcc := ses.GetTxnCompileCtx()
