@@ -234,7 +234,45 @@ func TestCNDeletionSessionEvidenceFailsClosedWithoutIdentity(t *testing.T) {
 		require.Empty(t, rsm.state.CNDeletionSessionOwners)
 		rsm = recoverCNDeletionSnapshot(t, rsm)
 		require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+		rsm.state.State = pb.HAKeeperRunning
+		result, err := rsm.Update(sm.Entry{Index: rsm.state.Index + 1, Cmd: GetConfirmStoppedLegacyCNSessionsCmd()})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, result.Value)
+		require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
 	})
+}
+
+func TestCNDeletionSessionEvidenceAfterStoppedUpgrade(t *testing.T) {
+	rsm := NewStateMachine(0, 1).(*stateMachine)
+	rsm.state.State = pb.HAKeeperRunning
+	legacy := pb.CNStoreHeartbeat{UUID: "legacy"}
+	applyCNDeletionHeartbeat(t, rsm, legacy)
+	deleteCNForSessionEvidence(t, rsm, legacy.UUID)
+	require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+
+	current := pb.CNStoreHeartbeat{UUID: "modern", ViewMetadataAdmissionSupported: true, ViewMetadataAdmissionGeneration: 1}
+	applyCNDeletionHeartbeat(t, rsm, current)
+	deleteCNForSessionEvidence(t, rsm, current.UUID)
+	confirm := func() uint64 {
+		result, err := rsm.Update(sm.Entry{Index: rsm.state.Index + 1, Cmd: GetConfirmStoppedLegacyCNSessionsCmd()})
+		require.NoError(t, err)
+		return result.Value
+	}
+	require.EqualValues(t, 1, confirm())
+	rsm = recoverCNDeletionSnapshot(t, rsm)
+	require.Zero(t, confirm(), "confirmation is consumed across snapshot recovery")
+	require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved,
+		"a missing modern generation must still prevent cleanup")
+
+	applyCNDeletionHeartbeat(t, rsm, current)
+	current.SQLSessionsDrained = true
+	applyCNDeletionHeartbeat(t, rsm, current)
+	deleteCNForSessionEvidence(t, rsm, current.UUID)
+	require.False(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+	applyCNDeletionHeartbeat(t, rsm, legacy)
+	require.Zero(t, confirm())
+	require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved,
+		"legacy traffic after confirmation invalidates the stopped-upgrade assumption")
 }
 
 func applyCNDeletionHeartbeat(t *testing.T, rsm *stateMachine, hb pb.CNStoreHeartbeat) {

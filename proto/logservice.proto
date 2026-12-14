@@ -520,6 +520,7 @@ enum HAKeeperUpdateType {
   CatalogMetadataBarrierUpdate = 23;
   // Applies membership delivery checks using the committed LogStore policy.
   GuardedLogHeartbeatUpdate = 24;
+  ConfirmStoppedLegacyCNSessionsUpdate = 25;
 }
 
 // HAKeeperState state transition diagram
@@ -775,6 +776,8 @@ enum CNSQLSessionState {
   CNSQLSessionDrained = 2;
   // The slot has seen a generation whose sessions cannot be accounted for.
   CNSQLSessionUnresolved = 3;
+  // A stopped-upgrade confirmation retired this generationless legacy owner.
+  CNSQLSessionLegacyRetired = 4;
 }
 
 // CNStoreInfo contains information on a CN store.
@@ -970,6 +973,7 @@ message CheckerState {
   // The elected HAKeeper publishes one expiry horizon in its tick entry.
   uint64 LogStoreTimeoutPolicyTerm = 19;
   uint64 LogStoreTimeoutPolicyTicks = 20;
+  bool StoppedLegacyCNSessionsConfirmed = 21;
 }
 
 message CNDeletionSessionEvidence {
@@ -1088,6 +1092,9 @@ message HAKeeperRSMState {
   repeated CNDeletionSessionOwner CNDeletionSessionOwners = 49 [(gogoproto.nullable) = false];
   // Ownership cannot be reconstructed after losing an unidentifiable or excess generation.
   bool CNDeletionSessionsUnknown = 50;
+  bool LegacyCNDeletionSessionsUnknown = 51;
+  // A stopped-upgrade operator has confirmed that every legacy CN is terminal.
+  bool StoppedLegacyCNSessionsConfirmed = 52;
 }
 
 // CatalogMetadataBarrierPhase is the durable catalog metadata lifecycle phase.

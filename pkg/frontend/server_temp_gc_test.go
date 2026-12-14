@@ -15,7 +15,9 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -320,12 +322,8 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 			topology: func(_ *logpb.CheckerState, details *logpb.ClusterDetails) {
 				details.CNStores = details.CNStores[:1]
 			}},
-		{name: "still deleted", wantError: "has not re-registered",
+		{name: "legacy owner still deleted", wantError: incomplete,
 			deleted: []logpb.DeletedStore{{UUID: "cn-deleted", StoreType: "CN"}}},
-		{name: "re-registered owner still active", ownerOnPeer: true, wantCalls: 2, wantReleases: 2,
-			deleted: []logpb.DeletedStore{{UUID: peer, StoreType: "CN"}}},
-		{name: "re-registered owner ended", wantCalls: 2, wantReleases: 2,
-			deleted: []logpb.DeletedStore{{UUID: peer, StoreType: "CN"}}},
 		{name: "drained missing CN", wantCalls: 2, wantReleases: 2,
 			deleted: []logpb.DeletedStore{drained}},
 		{name: "drained CN is now a live owner", ownerOnPeer: true, wantCalls: 2, wantReleases: 2,
@@ -343,8 +341,10 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 			deleted: []logpb.DeletedStore{deletion(retired, 0, logpb.CNSQLSessionTracked), drained}},
 		{name: "drained cannot cover another CN", wantError: incomplete,
 			deleted: []logpb.DeletedStore{tracked, deletion("cn-other-retired", 1, logpb.CNSQLSessionDrained)}},
-		{name: "drained cannot cover legacy deletion", wantError: "has not re-registered",
+		{name: "drained cannot cover legacy deletion", wantError: incomplete,
 			deleted: []logpb.DeletedStore{{UUID: retired, StoreType: "CN"}, drained}},
+		{name: "new registration cannot cover legacy deletion", wantError: incomplete,
+			deleted: []logpb.DeletedStore{{UUID: peer, StoreType: "CN"}}},
 		{name: "tracked generation missing", wantError: incomplete,
 			deleted: []logpb.DeletedStore{tracked}},
 		{name: "new registration cannot cover deleted generation", wantError: incomplete,
@@ -424,6 +424,67 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 			require.Equal(t, test.wantReleases, releases)
 		})
 	}
+}
+
+func TestCleanOrphanTempTablesAfterStoppedUpgrade(t *testing.T) {
+	// Raw HAKeeperRSMState snapshot serialized with v4.2.9's checked-in
+	// MarshalToSizedBuffer (6c05e42f9f660a207077b050b8ec285ccf3f8103).
+	// It contains two live registrations and two legacy deletion records.
+	const snapshotHex = "080110013004526c0a360a12636e2d757067726164652d726574697265641220" +
+		"08015218636e2d757067726164652d726574697265642d717565727972007801" +
+		"0a320a10636e2d757067726164652d6c6f63616c121e08015216636e2d757067726164652d6c6f63616c2d717565727972007801" +
+		"5a0062006a0072007a008201240a1a636e2d757067726164652d686973746f72792d657870697265641202434e20012802" +
+		"8201280a17636e2d757067726164652d686973746f72792d6b6570741202434e2001288080e0d3c8949d01920100"
+	const local, retired = "cn-upgrade-local", "cn-upgrade-retired"
+	snapshot, err := hex.DecodeString(snapshotHex)
+	require.NoError(t, err)
+	rsm := hakeeper.NewStateMachine(0, 1)
+	t.Cleanup(func() { assert.NoError(t, rsm.Close()) })
+	require.NoError(t, rsm.RecoverFromSnapshot(bytes.NewReader(snapshot), nil, nil))
+	var raftIndex uint64 = 1
+	apply := func(cmd []byte) {
+		raftIndex++
+		_, err := rsm.Update(sm.Entry{Index: raftIndex, Cmd: cmd})
+		require.NoError(t, err)
+	}
+	hb := logpb.CNStoreHeartbeat{
+		UUID: local, QueryAddress: local + "-query", ViewMetadataAdmissionSupported: true,
+		ViewMetadataAdmissionGeneration: 1, ViewMetadataIngressReady: true,
+	}
+	data, err := hb.Marshal()
+	require.NoError(t, err)
+	// Exercise both new registration and normal expiry of a stopped CN.
+	apply(hakeeper.GetCNStoreHeartbeatCmd(data))
+	apply(hakeeper.GetDeleteCNStoreCmd(logpb.DeleteCNStore{
+		StoreID: retired, DownTime: int64(8*24*time.Hour + time.Second),
+	}))
+
+	liveOwner, orphan := uuid.New(), uuid.New()
+	exec := &stubExecutor{query: func() executor.Result {
+		return buildResult([]string{"db", "db"}, []string{
+			defines.GenTempTableName(liveOwner, "db", "live"),
+			defines.GenTempTableName(orphan, "db", "orphan"),
+		})
+	}}
+	rm := newTempGCRoutineManager(t, local, exec)
+	rm.sessionManager.AddSession(&fakeSession{id: liveOwner.String(), tenant: "sys"})
+	rm.pu.HAKeeperClient = tempGCKeeper{
+		state: func(context.Context) (logpb.CheckerState, error) {
+			state, err := rsm.Lookup(&hakeeper.StateQuery{})
+			require.NoError(t, err)
+			return *state.(*logpb.CheckerState), nil
+		},
+		details: func(context.Context) (logpb.ClusterDetails, error) {
+			details, err := rsm.Lookup(&hakeeper.ClusterDetailsQuery{})
+			require.NoError(t, err)
+			return *details.(*logpb.ClusterDetails), nil
+		},
+	}
+	require.ErrorContains(t, rm.cleanOrphanTempTables(), "departed CN sessions are unresolved")
+	require.Empty(t, exec.drops)
+	apply(hakeeper.GetConfirmStoppedLegacyCNSessionsCmd())
+	require.NoError(t, rm.cleanOrphanTempTables())
+	require.Equal(t, []string{"drop table if exists `db`.`" + defines.GenTempTableName(orphan, "db", "orphan") + "`"}, exec.drops)
 }
 
 func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {

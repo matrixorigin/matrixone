@@ -916,6 +916,41 @@ func TestGetCheckerStateFromLeader(t *testing.T) {
 	runManualHAKeeperStoreTest(t, false, fn)
 }
 
+func TestHAKeeperCheckConfirmsStoppedLegacyCNSessions(t *testing.T) {
+	runManualHAKeeperStoreTest(t, false, func(t *testing.T, s *store) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, s.setInitialClusterInfo(1, 1, 1, hakeeper.K8SIDRangeEnd+10, nil, nil))
+		session := s.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
+		for _, state := range []pb.HAKeeperState{pb.HAKeeperBootstrapCommandsReceived, pb.HAKeeperRunning} {
+			_, err := s.propose(ctx, session, hakeeper.GetSetStateCmd(state))
+			require.NoError(t, err)
+		}
+		const legacy = "legacy-cn"
+		_, err := s.addCNStoreHeartbeat(ctx, pb.CNStoreHeartbeat{UUID: legacy})
+		require.NoError(t, err)
+		require.NoError(t, s.deleteCNStore(ctx, pb.DeleteCNStore{StoreID: legacy}))
+
+		require.NotNil(t, s.hakeeperCheck())
+		details, err := s.getClusterDetails(ctx)
+		require.NoError(t, err)
+		require.True(t, details.CNDeletionSessionsUnresolved)
+
+		// The manual store has no background checker. Drive the same proposal
+		// that an elected replica makes with the stopped-upgrade setting.
+		s.cfg.ConfirmStoppedLegacyCNSessions = true
+		require.NotNil(t, s.hakeeperCheck())
+		state, err := s.getCheckerState()
+		require.NoError(t, err)
+		require.True(t, state.StoppedLegacyCNSessionsConfirmed)
+		details, err = s.getClusterDetails(ctx)
+		require.NoError(t, err)
+		require.False(t, details.CNDeletionSessionsUnresolved)
+		require.Len(t, details.DeletedStores, 1)
+		require.Equal(t, pb.CNSQLSessionLegacyRetired, details.DeletedStores[0].CNDeletionSessionEvidence.State)
+	})
+}
+
 func TestGetCheckerState(t *testing.T) {
 	fn := func(t *testing.T, store *store) {
 		state, err := store.getCheckerState()

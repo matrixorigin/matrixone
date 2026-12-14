@@ -344,6 +344,16 @@ func (l *store) hakeeperCheck() *pb.CheckerState {
 		hakeeperDefaultTimeout,
 		moerr.CauseHealthCheck,
 	)
+	if l.cfg.ConfirmStoppedLegacyCNSessions && state.State == pb.HAKeeperRunning &&
+		!state.StoppedLegacyCNSessionsConfirmed {
+		session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
+		result, err := l.propose(ctx, session, hakeeper.GetConfirmStoppedLegacyCNSessionsCmd())
+		if err != nil {
+			l.runtime.Logger().Warn("stopped legacy CN session confirmation deferred", zap.Error(err))
+		} else if result.Value == 1 {
+			l.runtime.Logger().Info("stopped legacy CN session confirmation committed")
+		}
+	}
 	if _, err := l.tryEnableCommandDelivery(ctx, state); err != nil {
 		err = moerr.AttachCause(ctx, err)
 		l.runtime.Logger().Debug("command delivery activation deferred", zap.Error(err))

@@ -164,6 +164,14 @@ func GetCompleteLogServiceRecoveryCmd() []byte {
 	return cmd
 }
 
+// GetConfirmStoppedLegacyCNSessionsCmd records the operator's confirmation
+// during a stopped upgrade. Every HAKeeper replica must already be upgraded.
+func GetConfirmStoppedLegacyCNSessionsCmd() []byte {
+	cmd := make([]byte, headerSize)
+	binaryEnc.PutUint32(cmd, uint32(pb.ConfirmStoppedLegacyCNSessionsUpdate))
+	return cmd
+}
+
 // GetEnableCommandDeliveryCmd creates the phase-one, one-way protocol
 // activation entry. It must only be proposed after every current HAKeeper
 // replica has advertised support; older state machines deliberately reject the
@@ -1306,6 +1314,12 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 	if err := hb.Unmarshal(data); err != nil {
 		panic(err)
 	}
+	if s.state.StoppedLegacyCNSessionsConfirmed && hb.UUID != "" &&
+		hb.ViewMetadataAdmissionGeneration == 0 && !hb.ViewMetadataAdmissionSupported {
+		// Legacy traffic after confirmation means a supposedly stopped
+		// process can still run. Repeating the confirmation cannot clear this.
+		s.markCNDeletionSessionsUnknown()
+	}
 	previous, registered := s.state.CNState.Stores[hb.UUID]
 	// A final heartbeat can withdraw only the generation already registered
 	// under this UUID, including when view metadata admission is disabled.
@@ -1377,6 +1391,10 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 
 func cnSQLSessionState(previous pb.CNStoreInfo, registered bool, hb pb.CNStoreHeartbeat) pb.CNSQLSessionState {
 	generation := hb.ViewMetadataAdmissionGeneration
+	if hb.UUID != "" && generation == 0 && !hb.ViewMetadataAdmissionSupported {
+		// Released legacy CNs could not report a generation or a drain.
+		return pb.CNSQLSessionUnknown
+	}
 	if hb.UUID == "" || !hb.ViewMetadataAdmissionSupported || generation == 0 {
 		return pb.CNSQLSessionUnresolved
 	}
@@ -1769,8 +1787,11 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 			(store.DownTime > downTime || downTime-store.DownTime <= int64(deletedTimeout))) {
 			kept = append(kept, store)
 		} else if store.StoreType == "CN" && store.CNDeletionSessionEvidence == nil {
-			// Legacy records lack a generation that could ever prove retirement.
-			s.markCNDeletionSessionsUnknown()
+			if store.UUID == "" {
+				s.markCNDeletionSessionsUnknown()
+			} else {
+				s.state.LegacyCNDeletionSessionsUnknown = true
+			}
 		}
 	}
 	s.state.DeletedStores = kept
@@ -1808,6 +1829,15 @@ func (s *stateMachine) recordDepartedCNSessions(uuid string, store pb.CNStoreInf
 		return
 	}
 	generation := store.ViewMetadataAdmissionGeneration
+	if uuid != "" && generation == 0 && !store.ViewMetadataAdmissionSupported {
+		if store.SQLSessionState == pb.CNSQLSessionUnknown && !s.state.StoppedLegacyCNSessionsConfirmed {
+			s.state.LegacyCNDeletionSessionsUnknown = true
+			return
+		}
+		if store.SQLSessionState == pb.CNSQLSessionLegacyRetired && s.state.StoppedLegacyCNSessionsConfirmed {
+			return
+		}
+	}
 	if uuid == "" || generation == 0 ||
 		(store.SQLSessionState != pb.CNSQLSessionTracked && store.SQLSessionState != pb.CNSQLSessionDrained) {
 		s.markCNDeletionSessionsUnknown()
@@ -1852,8 +1882,35 @@ func (s *stateMachine) markCNDeletionSessionsUnknown() {
 	s.state.CNDeletionSessionOwners = nil
 }
 
+func (s *stateMachine) confirmStoppedLegacyCNSessions() sm.Result {
+	if s.state.State != pb.HAKeeperRunning || s.state.StoppedLegacyCNSessionsConfirmed {
+		return sm.Result{}
+	}
+	for id, store := range s.state.CNState.Stores {
+		if id != "" && !store.ViewMetadataAdmissionSupported &&
+			store.ViewMetadataAdmissionGeneration == 0 && store.SQLSessionState == pb.CNSQLSessionUnknown {
+			store.SQLSessionState = pb.CNSQLSessionLegacyRetired
+			s.state.CNState.Stores[id] = store
+		}
+	}
+	for i, store := range s.state.DeletedStores {
+		if store.UUID == "" || store.StoreType != "CN" {
+			continue
+		}
+		evidence := store.CNDeletionSessionEvidence
+		if evidence == nil || (evidence.Generation == 0 && evidence.State == pb.CNSQLSessionUnknown) {
+			s.state.DeletedStores[i].CNDeletionSessionEvidence = &pb.CNDeletionSessionEvidence{
+				State: pb.CNSQLSessionLegacyRetired,
+			}
+		}
+	}
+	s.state.LegacyCNDeletionSessionsUnknown = false
+	s.state.StoppedLegacyCNSessionsConfirmed = true
+	return sm.Result{Value: 1}
+}
+
 func (s *stateMachine) cnDeletionSessionsUnresolved() bool {
-	if s.state.CNDeletionSessionsUnknown {
+	if s.state.CNDeletionSessionsUnknown || s.state.LegacyCNDeletionSessionsUnknown {
 		return true
 	}
 	for _, owner := range s.state.CNDeletionSessionOwners {
@@ -2135,6 +2192,8 @@ func (s *stateMachine) Update(e sm.Entry) (sm.Result, error) {
 		return s.handleRestoreIDWatermarkCmd(cmd), nil
 	case pb.CompleteLogServiceRecoveryUpdate:
 		return s.handleCompleteLogServiceRecoveryCmd(), nil
+	case pb.ConfirmStoppedLegacyCNSessionsUpdate:
+		return s.confirmStoppedLegacyCNSessions(), nil
 	case pb.EnableCommandDeliveryUpdate:
 		return s.handleEnableCommandDelivery(cmd), nil
 	case pb.EnableViewMetadataAdmissionUpdate:
@@ -2170,25 +2229,26 @@ func (s *stateMachine) Update(e sm.Entry) (sm.Result, error) {
 
 func (s *stateMachine) handleStateQuery(scheduling bool) interface{} {
 	internal := &pb.CheckerState{
-		Tick:                         s.state.Tick,
-		ClusterInfo:                  s.state.ClusterInfo,
-		TNState:                      s.state.TNState,
-		LogState:                     s.state.LogState,
-		CNState:                      s.state.CNState,
-		ProxyState:                   s.state.ProxyState,
-		State:                        s.state.State,
-		TaskSchedulerState:           s.state.TaskSchedulerState,
-		TaskTableUser:                s.state.TaskTableUser,
-		NextId:                       s.state.NextID,
-		NextIDByKey:                  s.state.NextIDByKey,
-		NonVotingReplicaNum:          s.state.NonVotingReplicaNum,
-		NonVotingLocality:            s.state.NonVotingLocality,
-		LogServiceRecoveryPending:    s.state.LogServiceRecoveryPending,
-		IDWatermarkRestoreGeneration: s.state.IDWatermarkRestoreGeneration,
-		LogServiceRecoveryPrepared:   s.state.LogServiceRecoveryPrepared,
-		LogServiceRecoveryCompleted:  s.state.LogServiceRecoveryCompleted,
-		LogStoreTimeoutPolicyTerm:    s.state.LogStoreTimeoutPolicyTerm,
-		LogStoreTimeoutPolicyTicks:   s.state.LogStoreTimeoutPolicyTicks,
+		Tick:                             s.state.Tick,
+		ClusterInfo:                      s.state.ClusterInfo,
+		TNState:                          s.state.TNState,
+		LogState:                         s.state.LogState,
+		CNState:                          s.state.CNState,
+		ProxyState:                       s.state.ProxyState,
+		State:                            s.state.State,
+		TaskSchedulerState:               s.state.TaskSchedulerState,
+		TaskTableUser:                    s.state.TaskTableUser,
+		NextId:                           s.state.NextID,
+		NextIDByKey:                      s.state.NextIDByKey,
+		NonVotingReplicaNum:              s.state.NonVotingReplicaNum,
+		NonVotingLocality:                s.state.NonVotingLocality,
+		LogServiceRecoveryPending:        s.state.LogServiceRecoveryPending,
+		IDWatermarkRestoreGeneration:     s.state.IDWatermarkRestoreGeneration,
+		LogServiceRecoveryPrepared:       s.state.LogServiceRecoveryPrepared,
+		LogServiceRecoveryCompleted:      s.state.LogServiceRecoveryCompleted,
+		LogStoreTimeoutPolicyTerm:        s.state.LogStoreTimeoutPolicyTerm,
+		LogStoreTimeoutPolicyTicks:       s.state.LogStoreTimeoutPolicyTicks,
+		StoppedLegacyCNSessionsConfirmed: s.state.StoppedLegacyCNSessionsConfirmed,
 	}
 	if scheduling {
 		// Copy records before projecting: the replicated authority and full

@@ -409,14 +409,11 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 		}
 		registered, live := stores[deleted.UUID]
 		evidence := deleted.CNDeletionSessionEvidence
-		if evidence == nil {
-			// Legacy tombstones only identify the registration by UUID.
-			if !live {
-				return moerr.NewInvalidStatef(ctx, "temporary table GC: deleted CN %q has not re-registered", deleted.UUID)
-			}
+		if deleted.UUID != "" && evidence != nil &&
+			evidence.Generation == 0 && evidence.State == logpb.CNSQLSessionLegacyRetired {
 			continue
 		}
-		if deleted.UUID != "" && evidence.Generation != 0 {
+		if deleted.UUID != "" && evidence != nil && evidence.Generation != 0 {
 			instance := cnInstance{id: deleted.UUID, generation: evidence.Generation}
 			if evidence.State == logpb.CNSQLSessionDrained {
 				drained[instance] = struct{}{}

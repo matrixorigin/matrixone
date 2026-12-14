@@ -60,6 +60,31 @@ any commits with an unknown outcome have resolved; a network error can leave a
 remote commit pending after its local operation exits. Do not treat an empty
 metadata or job table as proof that remote writes have finished.
 
+## Retire legacy temporary-table owners
+
+4.2 HAKeeper records lack generation and session-drain evidence for CNs.
+Confirm that every old CN process, including partitioned or previously removed
+CNs, has permanently stopped. Disable any automation that could restart the old
+binaries against the upgraded cluster. Once all old HAKeeper replicas have also
+stopped, add the following setting to each upgraded LogService that hosts a
+HAKeeper replica before starting it:
+
+```toml
+[logservice]
+confirm-stopped-legacy-cn-sessions = true
+```
+
+The elected HAKeeper commits this one-time confirmation and logs
+`stopped legacy CN session confirmation committed`. Wait for that log, then
+remove the setting from the deployment configuration. It is safe to resume
+startup after an interruption once the confirmation has committed. Legacy
+registrations still present in HAKeeper must be replaced or expire through
+normal membership handling before a sweep can obtain a complete inventory.
+Until the confirmation, leave orphan temporary tables in place. Unresolved
+modern CN generations and evidence-capacity exhaustion still block cleanup.
+An old CN heartbeat after confirmation blocks cleanup as well. Use the complete
+stopped backup for any rollback to 4.2.
+
 ## Legacy metric CSV preflight
 
 After stopping the 4.2 metric importer and draining the old producers, record

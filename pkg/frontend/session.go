@@ -4354,7 +4354,7 @@ func (ses *Session) inheritPhysicalConnection(prev *Session) {
 
 // resetWith rebuilds the candidate session from the account-global snapshot
 // and optionally lets the caller publish connection-specific state before the
-// previous generation is retired. Keeping that hook before closeForReset makes
+// previous generation is retired. Keeping that hook before prepareForReset makes
 // a failed candidate initialization leave the live session untouched.
 func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose func() error) error {
 	if ses == nil || prev == nil {
@@ -4406,7 +4406,7 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 		}
 	}
 
-	return prev.closeForReset(ctx)
+	return prev.prepareForReset(ctx)
 }
 
 // errSessionResetConnectionMustClose marks an error after the old session
@@ -4414,10 +4414,9 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 // ERR response alone cannot restore physical temporary-table state.
 var errSessionResetConnectionMustClose = moerr.NewInternalErrorNoCtx("session reset must close connection")
 
-// closeForReset retires a session generation while preserving the physical
-// protocol connection. All reusable server-side state must be gone before
-// the replacement generation can be published.
-func (ses *Session) closeForReset(ctx context.Context) error {
+// prepareForReset rolls back the old transaction and removes temporary tables
+// while the old session still represents the connection in session inventories.
+func (ses *Session) prepareForReset(ctx context.Context) error {
 	// rollback the transactions in the old session.
 	rollbackCtx := ses.getCleanupContext()
 	if ctx != nil {
@@ -4475,8 +4474,6 @@ func (ses *Session) closeForReset(ctx context.Context) error {
 			zap.Error(err))
 		return errors.Join(err, errSessionResetConnectionMustClose)
 	}
-	// close the previous session.
-	ses.ReserveConnAndClose()
 	return nil
 }
 
