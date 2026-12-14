@@ -16,9 +16,10 @@ package aggexec
 
 import (
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"strings"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"

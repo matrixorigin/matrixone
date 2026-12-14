@@ -314,3 +314,19 @@ func TestOrderedPercentileAccountedDecimalSpillMatchesResident(t *testing.T) {
 		}
 	}
 }
+
+// TestOrderedPercentileEmptyChunksSaveNothing: the arena of an empty chunk
+// is no saved argument, so empty groups never reach the spill limit.
+func TestOrderedPercentileEmptyChunksSaveNothing(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+	p := newAccountedPercentileSpillTest[int64](t, mp,
+		types.T_int64.ToType(), orderedPercentileContinuous, 3*AggBatchSize)
+	require.Len(t, p.exec.state, 3)
+	require.Zero(t, p.exec.states.savedBytes())
+	vec := buildFixedVec(t, mp, p.exec.argTypes[0], []int64{7})
+	defer vec.Free(mp)
+	require.NoError(t, p.exec.BatchFill(0, []uint64{1}, []*vector.Vector{vec}))
+	require.Positive(t, p.exec.states.savedBytes())
+	require.False(t, p.runs.Spilled())
+}

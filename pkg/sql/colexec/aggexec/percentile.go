@@ -796,7 +796,11 @@ func percentileDiscDef(arg types.Type) *AggregateDef {
 					return vector.AppendBytes(values, arg, false, mp)
 				}
 			}
+			ctx := s.Context()
 			for row := range s.Rows(chunk) {
+				if err = context.Cause(ctx); err != nil {
+					return err
+				}
 				n := s.SavedRows(chunk, row)
 				if n == 0 {
 					if err = vector.AppendNull(out, mp); err != nil {
@@ -815,6 +819,11 @@ func percentileDiscDef(arg types.Type) *AggregateDef {
 				if err = s.EachSaved(chunk, row, func(arg []byte) error {
 					if next == n {
 						return moerr.NewInternalErrorNoCtx("aggregate saved argument count mismatch")
+					}
+					if next&1023 == 0 {
+						if err := context.Cause(ctx); err != nil {
+							return err
+						}
 					}
 					return put(arg)
 				}); err != nil {

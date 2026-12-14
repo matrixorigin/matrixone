@@ -15,10 +15,12 @@
 package aggexec
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
 
+	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -382,14 +384,20 @@ func SplitSaved(row []byte, args [][]byte) error {
 	return nil
 }
 
-// savedBytes is the memory the saved arguments take.
+// emptyArgArenaSize is the arena size of an empty skiplist: its head and
+// tail nodes.
+var emptyArgArenaSize = int64(arenaskl.NewSkiplist(
+	arenaskl.NewArena(make([]byte, 4096)), bytes.Compare).Size())
+
+// savedBytes is the memory the saved arguments take. An empty chunk counts
+// nothing, so many empty chunks do not look like saved arguments.
 func (s *States) savedBytes() int64 {
 	var n int64
 	for i := range s.ae.state {
 		st := &s.ae.state[i]
 		n += st.denseVals.size()
 		if st.argSkl != nil {
-			n += int64(st.argSkl.Arena().Size())
+			n += max(int64(st.argSkl.Arena().Size())-emptyArgArenaSize, 0)
 		}
 	}
 	return n

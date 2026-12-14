@@ -851,3 +851,24 @@ func TestMakeSpecialOrderedPercentileExec(t *testing.T) {
 func percentileRuns[T types.FixedSizeTExceptStrType](agg AggFuncExec) *orderedRuns[T] {
 	return agg.(*groupAggExec).def.Runtime.(*orderedRuns[T])
 }
+
+// TestOrderedPercentileDiscreteVarcharFlushStopsOnCancel: a cancelled
+// Flush of a non-numeric PERCENTILE_DISC returns the cancellation.
+func TestOrderedPercentileDiscreteVarcharFlushStopsOnCancel(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+	typ := types.New(types.T_varchar, 20, 0)
+	exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileDisc, false, typ, orderedPercentileDiscrete)
+	require.NoError(t, err)
+	defer exec.Free()
+	require.NoError(t, exec.GroupGrow(1))
+	require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+	vec := vector.NewVec(typ, mp)
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendBytes(vec, []byte("v"), false, mp))
+	require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = FlushWithContext(ctx, exec)
+	require.ErrorIs(t, err, context.Canceled)
+}
