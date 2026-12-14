@@ -4007,6 +4007,13 @@ partition_option:
 	    )
         $$ = tree.AlterPartitionOption(opt)
     }
+|   ADD PARTITION PARTITIONS INTEGRAL
+    {
+        count := integralToUint64($4)
+        opt := tree.NewAlterPartitionAddPartitionClause(tree.AlterPartitionAddPartition, nil)
+        opt.PartitionCount = &count
+        $$ = tree.AlterPartitionOption(opt)
+    }
 |    DROP PARTITION AllOrPartitionNameList
     {
         var typ = tree.AlterPartitionDropPartition

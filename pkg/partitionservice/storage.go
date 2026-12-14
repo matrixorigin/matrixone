@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -362,11 +363,16 @@ func (s *storage) Redefine(
 			}
 			rs.Close()
 
-			// 2. select data into new temporary table
-			sql = fmt.Sprintf("insert into `%s` select * from `%s`",
-				tmp,
-				def.Name,
-			)
+			// 2. Copy writable columns. The target computes its generated columns.
+			columns := make([]string, 0, len(def.Cols))
+			for _, col := range def.Cols {
+				if !col.Hidden && col.GeneratedCol == nil {
+					columns = append(columns, sqlquote.Ident(col.GetOriginCaseName()))
+				}
+			}
+			columnList := strings.Join(columns, ", ")
+			sql = fmt.Sprintf("insert into %s (%s) select %s from %s",
+				sqlquote.Ident(tmp), columnList, columnList, sqlquote.Ident(def.Name))
 			rs, err = txn.Exec(
 				sql,
 				executor.StatementOption{},
@@ -377,7 +383,7 @@ func (s *storage) Redefine(
 			rs.Close()
 
 			// 3. drop old table
-			sql = fmt.Sprintf("drop table `%s`", def.Name)
+			sql = "drop table " + sqlquote.Ident(def.Name)
 			rs, err = txn.Exec(
 				sql,
 				executor.StatementOption{},
@@ -388,7 +394,7 @@ func (s *storage) Redefine(
 			rs.Close()
 
 			// 4. rename tmp to old table name
-			sql = fmt.Sprintf("rename table `%s` to `%s`", tmp, def.Name)
+			sql = "rename table " + sqlquote.Ident(tmp) + " to " + sqlquote.Ident(def.Name)
 			rs, err = txn.Exec(
 				sql,
 				executor.StatementOption{},

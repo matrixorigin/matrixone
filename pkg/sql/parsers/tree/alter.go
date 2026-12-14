@@ -16,6 +16,7 @@ package tree
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 )
@@ -1858,8 +1859,9 @@ func (node *AlterPartitionRedefinePartitionClause) reset() {
 
 type AlterPartitionAddPartitionClause struct {
 	alterPartitionOptionImpl
-	Typ        AlterPartitionOptionType
-	Partitions []*Partition
+	Typ            AlterPartitionOptionType
+	Partitions     []*Partition
+	PartitionCount *uint64 // nil for the partition-definition form
 }
 
 func NewAlterPartitionAddPartitionClause(typ AlterPartitionOptionType, partitions []*Partition) *AlterPartitionAddPartitionClause {
@@ -1874,7 +1876,13 @@ func (node *AlterPartitionAddPartitionClause) Free() {
 }
 
 func (node *AlterPartitionAddPartitionClause) Format(ctx *FmtCtx) {
-	ctx.WriteString(" add partition (")
+	ctx.WriteString(" add partition")
+	if node.PartitionCount != nil {
+		ctx.WriteString(" partitions ")
+		ctx.WriteString(strconv.FormatUint(*node.PartitionCount, 10))
+		return
+	}
+	ctx.WriteString(" (")
 	isFirst := true
 	for _, partition := range node.Partitions {
 		if isFirst {

@@ -25,6 +25,32 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+func TestAddPartitionCountRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		count uint64
+	}{
+		{"alter table t add partition partitions 2", 2},
+		{"alter table t add partition partitions 0", 0},
+		{"alter table t add partition partitions 18446744073709551615", ^uint64(0)},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			first, err := ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer first.Free()
+			second, err := ParseOne(t.Context(), tree.String(first, dialect.MYSQL), 1)
+			require.NoError(t, err)
+			defer second.Free()
+			for _, stmt := range []tree.Statement{first, second} {
+				opt := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+				require.NotNil(t, opt.PartitionCount)
+				require.Equal(t, tc.count, *opt.PartitionCount)
+				require.Empty(t, opt.Partitions)
+			}
+		})
+	}
+}
+
 func TestAlterTableAlgorithmLock(t *testing.T) {
 	cases := []struct {
 		sql       string
