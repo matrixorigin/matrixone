@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -2096,4 +2097,91 @@ func TestHashShuffleAgreesAcrossVectorShapes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGroupHashEarlyStopAndReuse(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	s := NewArgument()
+	defer s.Release()
+	s.BucketNum, s.ShuffleType, s.GroupInputCols = 1, int32(plan.ShuffleType_Hash), 1
+	for _, complete := range []bool{true, false} {
+		proc.SetStringShuffleHashAlgorithm(process.StringShuffleHashLegacy)
+		if complete {
+			proc.SetStringShuffleHashAlgorithm(process.StringShuffleHashComplete)
+		}
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		require.NoError(t, vector.AppendBytes(b.Vecs[0], bytes.Repeat([]byte("k"), 128), false, proc.Mp()))
+		b.SetRowCount(1)
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{b})
+		s.Children = []vm.Operator{child}
+		s.SetShufflePool(NewShufflePool(1, 1, false))
+		require.NoError(t, vm.Prepare(s, proc))
+		r, err := vm.Exec(s, proc)
+		require.NoError(t, err)
+		require.Len(t, b.Vecs, 1)
+		if complete {
+			require.Len(t, r.Batch.Vecs, 2)
+		} else {
+			require.Len(t, r.Batch.Vecs, 1)
+		}
+		// Stop while the producer is waiting for the direct batch acknowledgement.
+		s.Reset(proc, true, context.Canceled)
+		child.Free(proc, false, nil)
+		require.Zero(t, proc.Mp().CurrNB())
+	}
+	s.Free(proc, false, nil)
+}
+
+func TestGroupHashSharedDecision(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStringShuffleHashAlgorithm(process.StringShuffleHashComplete)
+	pool := NewShufflePool(2, 2, false)
+	// Each receiver gets its own first batch directly. They disagree on
+	// width, but must use the same domain regardless of which producer wins.
+	var ops [2]*Shuffle
+	var inputs, outputs [2]*batch.Batch
+	var errs [2]error
+	for i, width := range []int{8, 128} {
+		s := NewArgument()
+		ops[i] = s
+		s.GroupInputCols, s.BucketNum, s.CurrentShuffleIdx = 1, 2, int32(i)
+		s.ShuffleType = int32(plan.ShuffleType_Hash)
+		s.SetShufflePool(pool)
+		require.NoError(t, s.Prepare(proc))
+		key := bytes.Repeat([]byte("x"), width)
+		for n := 0; n < 256; n++ {
+			key[0] = byte(n)
+			if routing.StableCharHashToRange(key, 2) == uint64(i) {
+				break
+			}
+		}
+		require.Equal(t, uint64(i), routing.StableCharHashToRange(key, 2))
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		require.NoError(t, vector.AppendBytes(b.Vecs[0], key, false, proc.Mp()))
+		b.SetRowCount(1)
+		inputs[i] = b
+	}
+	var wg sync.WaitGroup
+	for i := range ops {
+		wg.Go(func() { outputs[i], errs[i] = hashShuffle(ops[i], inputs[i], proc) })
+	}
+	wg.Wait()
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+	require.Len(t, outputs[0].Vecs, 1)
+	carried := len(outputs[1].Vecs) == 2
+	for i, s := range ops {
+		hashes, portable := s.GroupHashes(outputs[i])
+		require.Equal(t, carried, portable)
+		require.Equal(t, i == 1 && carried, hashes != nil)
+		s.Reset(proc, false, nil)
+		s.Free(proc, false, nil)
+		s.Release()
+		inputs[i].Clean(proc.Mp())
+	}
+	require.Zero(t, proc.Mp().CurrNB())
 }
