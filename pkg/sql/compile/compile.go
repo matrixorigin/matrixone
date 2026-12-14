@@ -7304,8 +7304,8 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 			}
 			col, ok := args.Expr.(*plan.Expr_Col)
 			if !ok {
-				if _, ok := args.Expr.(*plan.Expr_Lit); ok {
-					// COUNT(lit) e.g. count(1) from count(*): set ObjName+Obj so runtime uses countStarExec
+				if lit := args.GetLit(); lit != nil && !lit.Isnull {
+					// Only non-NULL constants contribute once per row.
 					agg.F.Func.ObjName = "starcount"
 					agg.F.Func.Obj = function.EncodeOverloadID(int32(function.STARCOUNT), 0)
 					continue

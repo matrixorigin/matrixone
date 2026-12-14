@@ -55,6 +55,7 @@ func TestCheckAggOptimizeBoolMax(t *testing.T) {
 		{"literal count before max", types.T_bool, []string{"literal count", "max"}, false, false},
 		{"bool min", types.T_bool, []string{"min"}, false, true},
 		{"integer max", types.T_int64, []string{"max"}, false, true},
+		{"NULL count after decimal max", types.T_decimal64, []string{"max", "null count"}, false, false},
 		{"literal count before decimal max", types.T_decimal64, []string{"literal count", "max"}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,10 +63,14 @@ func TestCheckAggOptimizeBoolMax(t *testing.T) {
 				{Seqnum: 3, Typ: plan.Type{Id: int32(tc.typ), NotNullable: tc.notNull}},
 			}}}
 			for _, name := range tc.aggs {
-				if name == "literal count" {
+				if name == "literal count" || name == "null count" {
+					lit := &plan.Literal{Isnull: name == "null count"}
+					if !lit.Isnull {
+						lit.Value = &plan.Literal_I64Val{I64Val: 1}
+					}
 					node.AggList = append(node.AggList, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
 						Func: &plan.ObjectRef{ObjName: "count"},
-						Args: []*plan.Expr{{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}}},
+						Args: []*plan.Expr{{Expr: &plan.Expr_Lit{Lit: lit}}},
 					}}})
 					continue
 				}
