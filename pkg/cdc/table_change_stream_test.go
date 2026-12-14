@@ -1473,7 +1473,7 @@ func TestTableChangeStream_BeginFailure_NetworkError_Retryable(t *testing.T) {
 	require.Equal(t, beginErr, err)
 	// Network-related begin failure should be retryable
 	require.True(t, h.Stream().GetRetryable(), "network-related begin failure should mark stream retryable")
-	require.Equal(t, []string{"begin", "clear", "begin"}, h.Sinker().opsSnapshot())
+	require.Equal(t, []string{"begin", "dummy", "clear", "begin", "dummy"}, h.Sinker().opsSnapshot())
 	require.Zero(t, h.MP().CurrNB())
 }
 
@@ -1499,7 +1499,7 @@ func TestTableChangeStream_BeginFailure_ServiceUnavailable_Retryable(t *testing.
 	require.Equal(t, beginErr, err)
 	// Service unavailable begin failure should be retryable
 	require.True(t, h.Stream().GetRetryable(), "service unavailable begin failure should mark stream retryable")
-	require.Equal(t, []string{"begin", "clear", "begin"}, h.Sinker().opsSnapshot())
+	require.Equal(t, []string{"begin", "dummy", "clear", "begin", "dummy"}, h.Sinker().opsSnapshot())
 	require.Zero(t, h.MP().CurrNB())
 }
 

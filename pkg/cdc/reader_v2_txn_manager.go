@@ -117,8 +117,10 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 	// Create new tracker
 	tm.tracker = NewTransactionTracker(fromTs, toTs)
 
-	// Send BEGIN to sinker
+	// Wait for the target's BEGIN result before allowing any batch to be
+	// handed off. A rejected BEGIN must never leave data queued for rollback.
 	tm.sinker.SendBegin()
+	tm.sinker.SendDummy()
 
 	// Check for errors
 	if err := tm.sinker.Error(); err != nil {

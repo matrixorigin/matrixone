@@ -326,29 +326,37 @@ func TestTableChangeStreamDeadlockAutomaticallyReplaysRange(t *testing.T) {
 	require.Equal(t, calls[1].to, watermark)
 }
 
-// Order the wire response before or after the transaction manager's first
-// Error check without changing the real sinker's command and error handling.
+// Delay the server response until the producer reaches the BEGIN barrier.
 type beginTimingSinker struct {
 	*mysqlSinker2
-	early        bool
-	beginChecked chan struct{}
-	checkPending bool
+	early           bool
+	releaseBegin    chan struct{}
+	beginPending    bool
+	prematureChecks int
 }
 
 func (s *beginTimingSinker) SendBegin() {
 	s.mysqlSinker2.SendBegin()
-	if s.early {
-		s.SendDummy()
-	} else {
-		s.checkPending = true
+	if !s.early {
+		s.beginPending = true
 	}
+}
+
+func (s *beginTimingSinker) SendDummy() {
+	if s.beginPending {
+		s.beginPending = false
+		s.releaseBegin <- struct{}{}
+	}
+	s.mysqlSinker2.SendDummy()
 }
 
 func (s *beginTimingSinker) Error() error {
 	err := s.mysqlSinker2.Error()
-	if s.checkPending {
-		s.checkPending = false
-		s.beginChecked <- struct{}{}
+	if s.beginPending {
+		// Let the test finish if the BEGIN barrier is missing.
+		s.beginPending = false
+		s.prematureChecks++
+		s.releaseBegin <- struct{}{}
 	}
 	return err
 }
@@ -394,16 +402,20 @@ func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesH
 			h.stream.retryBackoffBase = time.Millisecond
 			key := h.stream.watermarkKey
 			from := types.BuildTS(10, 0)
+			if hint == engine.ChangesHandle_Snapshot {
+				from = types.TS{}
+				h.stream.dataProcessor.initSnapshotSplitTxn = false
+			}
 			updater.watermarks[updater.keyString(key)] = from
 			beforeCommit := make(chan types.TS, 1)
-			beginChecked := make(chan struct{}, 1)
+			releaseBegin := make(chan struct{}, 1)
 			begins := 0
 			server := startFakeMySQLServer(t, func(query string) uint16 {
 				switch query {
 				case "START TRANSACTION":
 					if !early {
 						select {
-						case <-beginChecked:
+						case <-releaseBegin:
 						case <-ctx.Done():
 							return tc.beginCode
 						}
@@ -439,7 +451,7 @@ func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesH
 			sinkWatermark := &CDCWatermarkUpdater{cacheCommitted: map[WatermarkKey]types.TS{*key: from}}
 			sinker := &beginTimingSinker{
 				mysqlSinker2: NewMysqlSinker2(&Executor{conn: db}, 1, "task1", h.stream.tableInfo, sinkWatermark, builder, ar),
-				early:        early, beginChecked: beginChecked,
+				early:        early, releaseBegin: releaseBegin,
 			}
 			h.stream.sinker = sinker
 			h.stream.txnManager.sinker = sinker
@@ -449,13 +461,21 @@ func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesH
 			t.Cleanup(func() { sinker.Close(); cancel(); <-done })
 
 			updater.withUpdateError(func(int) error { cancel(); return nil })
+			keys := []int32{1, 2}
+			collections := 0
 			h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
 				require.Equal(t, from, start, "replay must start at the unadvanced checkpoint")
+				collections++
+				if collections > 1 && hint == engine.ChangesHandle_Snapshot {
+					// A fresh snapshot omits row 1 after an intervening delete.
+					keys = []int32{2}
+				}
 				return newImmediateChangesHandle([]changeBatch{{
-					insert: createTestBatch(t, h.MP(), end, []int32{1, 2}), hint: hint,
+					insert: createTestBatch(t, h.MP(), end, keys), hint: hint,
 				}}), nil
 			})
 			streamErr := h.RunStream(ar)
+			require.Zero(t, sinker.prematureChecks, "target BEGIN must complete before checking its result")
 			calls := h.CollectCallsSnapshot()
 			require.Len(t, calls, tc.begins, "collect once per attempt")
 			for _, call := range calls {
@@ -481,7 +501,11 @@ func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesH
 			if tc.commits {
 				require.Len(t, queries, tc.begins+2)
 				require.Contains(t, queries[tc.begins], "REPLACE INTO `dst`.`t`")
-				require.True(t, strings.HasSuffix(queries[tc.begins], "VALUES (1),(2);"), queries[tc.begins])
+				values := "VALUES (1),(2);"
+				if tc.failures != 0 && hint == engine.ChangesHandle_Snapshot {
+					values = "VALUES (2);"
+				}
+				require.True(t, strings.HasSuffix(queries[tc.begins], values), queries[tc.begins])
 				require.Equal(t, "COMMIT", queries[tc.begins+1])
 				require.Len(t, beforeCommit, 1)
 				require.Equal(t, from, <-beforeCommit)

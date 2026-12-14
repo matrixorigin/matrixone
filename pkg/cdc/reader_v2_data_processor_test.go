@@ -587,7 +587,7 @@ func TestDataProcessor_ProcessTailDone_BeginFailureRetainsBatches(t *testing.T) 
 	require.ErrorIs(t, err, beginErr)
 
 	assert.NotNil(t, h.dp.insertAtmBatch)
-	assert.Equal(t, []string{"begin"}, h.sinker.opsSnapshot())
+	assert.Equal(t, []string{"begin", "dummy"}, h.sinker.opsSnapshot())
 	assert.Len(t, h.sinker.sinkCallsSnapshot(), 0)
 }
 
@@ -617,7 +617,7 @@ func TestDataProcessor_ProcessTailDone_UpdatesActiveTransaction(t *testing.T) {
 	require.NoError(t, h.dp.ProcessChange(ctx, data2))
 
 	require.Equal(t, to2, h.txnMgr.GetTracker().GetToTs())
-	assert.Equal(t, []string{"begin", "sink", "sink"}, h.sinker.opsSnapshot())
+	assert.Equal(t, []string{"begin", "dummy", "sink", "sink"}, h.sinker.opsSnapshot())
 }
 
 func TestDataProcessor_ProcessNoMoreData_CommitFailureRequiresRollback(t *testing.T) {
