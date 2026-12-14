@@ -2593,6 +2593,112 @@ func TestTableChangeStreamPreservesLogicalStartBoundary(t *testing.T) {
 		"CDC must retain trailing deletes when replaying a sink-committed range")
 }
 
+// A target commit can succeed immediately before publishing the durable
+// watermark fails. On restart, CDC must replay from that older watermark and
+// deliver a later delete even if the insert and delete share the replay range.
+func TestTableChangeStreamReplayAfterSinkCommitBeforeWatermark(t *testing.T) {
+	updater := newWatermarkUpdaterStub()
+	h := newTableStreamHarness(t,
+		withHarnessNoFull(true),
+		withHarnessWatermarkUpdater(updater),
+	)
+	h.Stream().start.Done() // Drive two complete CDC rounds without scheduler timing.
+
+	old := types.BuildTS(10, 0)
+	require.NoError(t, updater.UpdateWatermarkOnly(h.Context(), h.Stream().watermarkKey, &old))
+	var failWatermark atomic.Bool
+	failWatermark.Store(true)
+	watermarkErr := errors.New("watermark publication interrupted after sink commit")
+	updater.updateErrFn = func(int) error {
+		if failWatermark.Load() {
+			return watermarkErr
+		}
+		return nil
+	}
+
+	var snapshot atomic.Int64
+	snapshot.Store(100)
+	h.SetGetSnapshotTS(func(client.TxnOperator) timestamp.Timestamp {
+		return timestamp.Timestamp{PhysicalTime: snapshot.Load()}
+	})
+	h.SetCollectFactory(func(from, to types.TS) (engine.ChangesHandle, error) {
+		calls := h.CollectCallsSnapshot()
+		require.True(t, calls[len(calls)-1].keepTrailingDeletes)
+		require.Equal(t, old, from, "both rounds must read from the durable watermark")
+		require.Equal(t, types.BuildTS(snapshot.Load(), 0), to)
+		switch len(calls) {
+		case 1:
+			return newImmediateChangesHandle([]changeBatch{{
+				insert: createTestBatch(t, h.MP(), types.BuildTS(50, 0), []int32{1}),
+				hint:   engine.ChangesHandle_Tail_done,
+			}}), nil
+		case 2:
+			// The real engine collection regression verifies this trailing
+			// tombstone survives insert/delete net-effect filtering.
+			return newImmediateChangesHandle([]changeBatch{{
+				delete: createTestBatch(t, h.MP(), types.BuildTS(150, 0), []int32{1}),
+				hint:   engine.ChangesHandle_Tail_done,
+			}}), nil
+		default:
+			t.Fatalf("unexpected CDC collection round %d", len(calls))
+			return nil, nil
+		}
+	})
+
+	// Apply only sink-committed outputs to the materialized target. The
+	// recording sink retains its batches until harness teardown.
+	target := make(map[int32]bool)
+	apply := func(outputs []*DecoderOutput) {
+		for _, output := range outputs {
+			for _, effect := range []struct {
+				batch   *AtomicBatch
+				present bool
+			}{
+				{output.insertAtmBatch, true},
+				{output.deleteAtmBatch, false},
+			} {
+				if effect.batch == nil {
+					continue
+				}
+				func() {
+					iter := effect.batch.GetRowIterator()
+					defer iter.Close()
+					for iter.Next() {
+						row := make([]any, 1)
+						require.NoError(t, iter.Row(h.Context(), row))
+						key, ok := row[0].(int32)
+						require.True(t, ok)
+						target[key] = effect.present
+					}
+				}()
+			}
+		}
+	}
+
+	require.ErrorIs(t, h.Stream().processOneRound(h.Context(), h.NewActiveRoutine()), watermarkErr)
+	require.Contains(t, h.Sinker().opsSnapshot(), "commit", "sink commit must precede the watermark failure")
+	firstOutputs := h.Sinker().sinkCallsSnapshot()
+	apply(firstOutputs)
+	require.True(t, target[1], "the target already contains the first committed insert")
+	watermark, err := updater.GetFromCache(h.Context(), h.Stream().watermarkKey)
+	require.NoError(t, err)
+	require.Equal(t, old, watermark)
+
+	// Resume after a source delete. The second collection spans both the
+	// previously committed insert and the new delete.
+	failWatermark.Store(false)
+	snapshot.Store(200)
+	require.NoError(t, h.Stream().processOneRound(h.Context(), h.NewActiveRoutine()))
+	require.Equal(t, 2, strings.Count(strings.Join(h.Sinker().opsSnapshot(), ","), "commit"))
+	outputs := h.Sinker().sinkCallsSnapshot()
+	require.Greater(t, len(outputs), len(firstOutputs))
+	apply(outputs[len(firstOutputs):])
+	require.False(t, target[1], "replay must remove the stale target key")
+	watermark, err = updater.GetFromCache(h.Context(), h.Stream().watermarkKey)
+	require.NoError(t, err)
+	require.Equal(t, types.BuildTS(200, 0), watermark)
+}
+
 // TestTableChangeStreamNoFullAdmissionBoundaryLifecycle models the public CDC
 // lifecycle at the reader boundary: CREATE CDC has already returned and a row
 // committed while executor admission is blocked must not be replayed from the

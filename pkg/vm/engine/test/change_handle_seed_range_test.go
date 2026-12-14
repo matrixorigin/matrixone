@@ -194,6 +194,47 @@ func TestCollectChangesSeedRangeDeliversInheritedDelete(t *testing.T) {
 	require.Zero(t, inserts)
 	require.Equal(t, 1, deletes, "CDC replay must deliver the final tombstone")
 
+	// Model a CDC target whose INSERT committed while the durable watermark
+	// still points before that INSERT. Replay the actual engine range after the
+	// source DELETE and apply its output to the materialized target.
+	durableWatermark := seedTS
+	key := bat.Vecs[0].GetValue(0)
+	target := map[any]bool{key: true}
+	replay, err := rel.CollectChanges(
+		engine.WithCollectChangesKeepTrailingDeletes(ctx),
+		durableWatermark, tsAfterInheritedDelete, true, readMP,
+	)
+	require.NoError(t, err)
+	replayClosed := false
+	defer func() {
+		if !replayClosed {
+			_ = replay.Close()
+		}
+	}()
+	for {
+		data, tombstone, _, nextErr := replay.Next(ctx, readMP)
+		require.NoError(t, nextErr)
+		if data == nil && tombstone == nil {
+			break
+		}
+		if data != nil {
+			for i := 0; i < data.RowCount(); i++ {
+				target[data.Vecs[0].GetValue(i)] = true
+			}
+			data.Clean(readMP)
+		}
+		if tombstone != nil {
+			for i := 0; i < tombstone.RowCount(); i++ {
+				target[tombstone.Vecs[0].GetValue(i)] = false
+			}
+			tombstone.Clean(readMP)
+		}
+	}
+	closeErr := replay.Close()
+	replayClosed = true
+	require.NoError(t, closeErr)
+	require.False(t, target[key], "the replayed delete must remove the sink-committed key")
+
 	// A later range that starts after the clone's append never needed the option:
 	// the delete is the only operation on that key inside the range.
 	for _, keepTrailingDeletes := range []bool{false, true} {
