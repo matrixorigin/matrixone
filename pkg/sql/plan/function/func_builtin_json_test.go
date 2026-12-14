@@ -390,6 +390,73 @@ func TestJsonTypeUnsignedInteger(t *testing.T) {
 	})
 }
 
+func TestJsonTypeOverloadCompatibility(t *testing.T) {
+	require.Equal(t, int32(456), int32(JSON_TYPE))
+	require.Equal(t, int32(456), functionIdRegister["json_type"])
+	for _, typ := range []types.T{types.T_json, types.T_varchar, types.T_any} {
+		bound, err := GetFunctionByName(t.Context(), "json_type", []types.Type{typ.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, EncodeOverloadID(JSON_TYPE, 1), bound.GetEncodedOverloadID())
+		require.Equal(t, types.T_varchar, bound.GetReturnType().Oid)
+	}
+
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		name, input, legacyWant, freshWant string
+	}{
+		{"max signed", "9223372036854775807", "INTEGER", "INTEGER"},
+		{"min wide unsigned", "9223372036854775808", "INTEGER", "UNSIGNED INTEGER"},
+		{"max unsigned", "18446744073709551615", "INTEGER", "UNSIGNED INTEGER"},
+		{"uint64 overflow stays double", "18446744073709551616", "DOUBLE", "DOUBLE"},
+		{"fraction stays double", "1.0", "DOUBLE", "DOUBLE"},
+		{"JSON null", "null", "NULL", "NULL"},
+		{"boolean literal", "true", "BOOLEAN", "BOOLEAN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bj, err := types.ParseStringToByteJson(tc.input)
+			require.NoError(t, err)
+			encoded, err := types.EncodeJson(bj)
+			require.NoError(t, err)
+			for _, source := range []struct {
+				name, value string
+				typ         types.T
+			}{
+				{"text", tc.input, types.T_varchar},
+				{"binary JSON", string(encoded), types.T_json},
+			} {
+				for _, binding := range []struct {
+					name     string
+					overload int32
+					want     string
+				}{
+					{"released", 0, tc.legacyWant},
+					{"fresh", 1, tc.freshWant},
+				} {
+					t.Run(source.name+"/"+binding.name, func(t *testing.T) {
+						registered, err := GetFunctionById(t.Context(), EncodeOverloadID(JSON_TYPE, binding.overload))
+						require.NoError(t, err)
+						testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+							NewFunctionTestInput(source.typ.ToType(), []string{source.value}, []bool{false}),
+						}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{binding.want}, []bool{false}), registered.newOp())
+						ok, info := testCase.RunAndFree()
+						require.True(t, ok, info)
+					})
+				}
+			}
+		})
+	}
+
+	for _, overload := range []int32{0, 1} {
+		registered, err := GetFunctionById(t.Context(), EncodeOverloadID(JSON_TYPE, overload))
+		require.NoError(t, err)
+		testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+		}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}), registered.newOp())
+		ok, info := testCase.RunAndFree()
+		require.True(t, ok, info)
+	}
+}
+
 // ============================================================================
 // newTypedByteJson
 // ============================================================================
