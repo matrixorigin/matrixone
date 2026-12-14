@@ -302,8 +302,8 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 	return idx.streamSegments(sink, workers, func(s *streamSink, si int) {
 		seg := idx.segments[si]
 		allow := mkAllow(seg, filter)
-		seg.visitPhrase(slots, func(ord int64, tf int) {
-			if s.done() || !idx.isLive(si, ord) || !allowed(allow, ord) {
+		seg.visitPhraseUntil(slots, s.done, func(ord int64, tf int) {
+			if !idx.isLive(si, ord) || !allowed(allow, ord) {
 				return
 			}
 			partial := seg.scoreTerm(algo, float64(tf), 1.0, ord, idx.globalAvgDocLen)
@@ -420,6 +420,10 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 		defer func() {
 			close(batches)
 			<-consumed
+			for _, s := range sinks { // a worker stopped before its final flush
+				PutColumnBuffer(s.keys)
+				s.keys = nil
+			}
 		}()
 		fanOut(order, workers, func(w, si int) {
 			s := sinks[w]

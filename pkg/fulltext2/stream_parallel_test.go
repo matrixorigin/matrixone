@@ -268,3 +268,99 @@ func TestStreamParallelIncludeAndFilter(t *testing.T) {
 		}
 	}
 }
+
+// TestVisitPhraseUntilStopsTheWalk: once stop returns true, the phrase walk visits no
+// further document, on the build-side single-term path, the single-cursor path and the
+// multi-cursor path.
+func TestVisitPhraseUntilStopsTheWalk(t *testing.T) {
+	b := NewBuilder("stop", int32(types.T_int64))
+	for i := 0; i < 200; i++ {
+		feed(t, b, int64(i), "red", "green", "red", "green")
+	}
+	built, err := b.Finish()
+	require.NoError(t, err)
+	b = NewBuilder("stop", int32(types.T_int64))
+	for i := 0; i < 200; i++ {
+		feed(t, b, int64(i), "red", "green", "red", "green")
+	}
+	loaded := loadedSeg(t, b)
+	for _, tc := range []struct {
+		name  string
+		seg   *Segment
+		slots string
+	}{
+		{"build-side term", built, "red"},
+		{"loaded term", loaded, "red"},
+		{"loaded phrase", loaded, "red green"},
+		{"build-side phrase", built, "red green"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slots, err := phraseSlots(tc.slots, ParserDefault)
+			require.NoError(t, err)
+			all := 0
+			tc.seg.visitPhrase(slots, func(int64, int) { all++ })
+			require.Equal(t, 200, all)
+			visits, stopped := 0, false
+			tc.seg.visitPhraseUntil(slots, func() bool { return stopped }, func(int64, int) {
+				visits++
+				stopped = true
+			})
+			require.Equal(t, 1, visits, "the walk continued after stop")
+		})
+	}
+}
+
+// TestStreamSegmentsReturnsWorkerBuffers: when one worker stops with a Go runtime error,
+// the batch buffers the other workers still hold go back to the pool.
+func TestStreamSegmentsReturnsWorkerBuffers(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		workers     int
+		interrupted bool
+	}{
+		{name: "complete", workers: 2},
+		{name: "serial", workers: 1, interrupted: true},
+		{name: "interrupted", workers: 2, interrupted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := buildStreamIndex(t)
+			idx := NewIndex(base.segments[:2], nil)
+			seen := make(chan *streamSink, 1)
+			second := make(chan struct{})
+			_, emit := collectStream(t)
+			var raised any
+			func() {
+				defer func() { raised = recover() }()
+				_ = idx.streamSegments(newStreamSink(idx, false, nil, emit), tc.workers, func(s *streamSink, si int) {
+					if si == 1 {
+						s.pushPk(idx.segments[si], 0, 1)
+						seen <- s
+						close(second)
+						return
+					}
+					if tc.workers > 1 {
+						<-second
+					}
+					if tc.interrupted {
+						panic("worker failed")
+					}
+				})
+			}()
+			if tc.interrupted {
+				require.NotNil(t, raised)
+			} else {
+				require.Nil(t, raised)
+			}
+			held := 0
+			close(seen)
+			for s := range seen {
+				if s.keys != nil {
+					held++
+					PutColumnBuffer(s.keys)
+					s.keys = nil
+				}
+			}
+			require.Zero(t, held, "worker buffers were not returned")
+		})
+	}
+}
