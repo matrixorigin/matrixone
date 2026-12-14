@@ -156,11 +156,11 @@ func WithBackendRequestRelease(value func(Message)) BackendOption {
 	}
 }
 
-// WithDisconnectAfterRead used for testing. Close the connection
-// after read N messages.
-func WithDisconnectAfterRead(n int) BackendOption {
+// WithDisconnectOnResponse is a test hook. Drop matching replies before
+// delivery and reset the connection through the normal read-error path.
+func WithDisconnectOnResponse(match func(Message) bool) BackendOption {
 	return func(rb *remoteBackend) {
-		rb.options.disconnectAfterRead = n
+		rb.options.disconnectAfterRead = match
 	}
 }
 
@@ -196,7 +196,7 @@ type remoteBackend struct {
 		busySize            int
 		batchSendSize       int
 		streamBufferSize    int
-		disconnectAfterRead int
+		disconnectAfterRead func(Message) bool
 		filter              func(msg Message, backendAddr string) bool
 		readTimeout         time.Duration
 		livenessProbe       func(context.Context, string) error
@@ -790,7 +790,6 @@ func (rb *remoteBackend) readLoop(ctx context.Context) {
 		}
 	}()
 
-	n := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -798,13 +797,21 @@ func (rb *remoteBackend) readLoop(ctx context.Context) {
 			return
 		default:
 			msg, err := rb.conn.Read(goetty.ReadOptions{Timeout: rb.options.readTimeout})
-			n++
-			if err != nil || rb.options.disconnectAfterRead == n {
-				if err != nil && rb.keepDataConnectionAfterProbe(ctx, err) {
-					continue
-				}
-				if err == nil {
+			if match := rb.options.disconnectAfterRead; err == nil && match != nil {
+				reply := msg.(RPCMessage)
+				if !reply.InternalMessage() && reply.Message != nil && match(reply.Message) {
+					if reply.Cancel != nil {
+						reply.Cancel()
+					}
+					if rb.options.freeResponse != nil {
+						rb.options.freeResponse(reply.Message)
+					}
 					err = backendClosed
+				}
+			}
+			if err != nil {
+				if rb.keepDataConnectionAfterProbe(ctx, err) {
+					continue
 				}
 
 				// Filter out expected errors that occur during normal connection lifecycle
