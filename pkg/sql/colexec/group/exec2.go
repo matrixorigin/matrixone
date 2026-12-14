@@ -687,12 +687,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		count := bat.RowCount()
 		var hashes []uint64
 		if group.NumChildren() == 1 {
-			if child, ok := group.GetChildren(0).(*shuffle.Shuffle); ok && child.GroupInputCols > 0 && len(bat.Vecs) == child.GroupInputCols+1 {
-				hashes = vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[child.GroupInputCols])
+			if child, ok := group.GetChildren(0).(*shuffle.Shuffle); ok {
+				hashes, group.ctr.portableStringGroups = child.GroupHashes(bat)
 			}
-		}
-		if group.ctr.inputRowCount == 0 && count > 0 {
-			group.ctr.portableStringGroups = hashes != nil
 		}
 		var hashBytesBefore int64
 		var compactHitRows, directIndexRows int64

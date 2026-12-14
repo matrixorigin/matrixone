@@ -614,6 +614,19 @@ func (shuffle *Shuffle) hashScratch(rows int, proc *process.Process) ([]uint64, 
 // Limit the extra 8 bytes to 10% of the variable payload.
 const minGroupKeyBytes = 80
 
+// GroupHashes reports the hash domain even when this batch has no hashes.
+// The first producer to route data fixes the domain for the entire exchange.
+// A receiver can see a different first batch, including an uncarried one.
+func (shuffle *Shuffle) GroupHashes(bat *batch.Batch) ([]uint64, bool) {
+	if shuffle.GroupInputCols == 0 || shuffle.ctr.shufflePool.groupHashMode.Load() != groupHashPortable {
+		return nil, false
+	}
+	if len(bat.Vecs) != shuffle.GroupInputCols+1 {
+		return nil, true
+	}
+	return vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[shuffle.GroupInputCols]), true
+}
+
 // Use a private view so the child retains its original schema. Pending writes
 // and direct handoff both finish before the producer reads its next batch.
 func (shuffle *Shuffle) shuffleGroupKey(bat *batch.Batch, key *vector.Vector, proc *process.Process) (*batch.Batch, error) {
@@ -633,7 +646,7 @@ func (shuffle *Shuffle) shuffleGroupKey(bat *batch.Batch, key *vector.Vector, pr
 		}
 	}
 	// A sliced vector can retain a much larger backing area.
-	if payload < minGroupKeyBytes*bat.RowCount() {
+	if !shuffle.ctr.shufflePool.useGroupHash(payload >= minGroupKeyBytes*bat.RowCount()) {
 		return shuffle.routeHashes(bat, hashes, proc)
 	}
 	if shuffle.ctr.groupInput == nil {
@@ -1181,6 +1194,16 @@ func hashShuffle(ap *Shuffle, bat *batch.Batch, proc *process.Process) (*batch.B
 		return nil, moerr.NewInternalError(proc.Ctx, "unexpected local group shuffle input width")
 	}
 	groupByVec := bat.Vecs[ap.ShuffleColIdx]
+	if ap.GroupInputCols > 0 && ap.ctr.stableStringHash && !ap.DrainAllBuckets &&
+		ap.ctr.shufflePool.groupHashMode.Load() != groupHashOrdinary {
+		if !groupByVec.IsConst() && !groupByVec.IsDict() && bat.ExtraBuf() == nil &&
+			bat.Recursive == 0 && !bat.HasSelection() && groupByVec.GetType().Oid == types.T_varchar &&
+			!types.IsUnicodeCollation(groupByVec.GetType().Charset) &&
+			len(groupByVec.GetArea()) >= minGroupKeyBytes*bat.RowCount() {
+			return ap.shuffleGroupKey(bat, groupByVec, proc)
+		}
+		ap.ctr.shufflePool.useGroupHash(false)
+	}
 	if groupByVec.IsConstNull() {
 		return ap.routeSingleBucket(bat, 0, proc)
 	}
@@ -1188,12 +1211,6 @@ func hashShuffle(ap *Shuffle, bat *batch.Batch, proc *process.Process) (*batch.B
 		return ap.routeSingleBucket(bat, int32(shuffleConstVectorByHash(ap, groupByVec)), proc)
 	}
 
-	if ap.GroupInputCols > 0 && ap.ctr.stableStringHash && !ap.DrainAllBuckets &&
-		bat.ExtraBuf() == nil && bat.Recursive == 0 && !bat.HasSelection() && !groupByVec.IsDict() &&
-		groupByVec.GetType().Oid == types.T_varchar && !types.IsUnicodeCollation(groupByVec.GetType().Charset) &&
-		len(groupByVec.GetArea()) >= minGroupKeyBytes*bat.RowCount() {
-		return ap.shuffleGroupKey(bat, groupByVec, proc)
-	}
 	partition := bucketSelections{sels: ap.clearSels()}
 	if groupByVec.HasNull() {
 		getShuffledSelsByHashWithNull(ap, groupByVec, &partition)

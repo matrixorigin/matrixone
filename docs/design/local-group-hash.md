@@ -30,10 +30,15 @@ low bits. NULL has its own identity, distinct from empty bytes.
 
 Only consider multi-worker, high estimated group/input ratios. Check actual
 variable payload before paying 8 bytes per row. Short, constant or unsuitable
-batches omit the vector. A group that starts with ordinary input keeps its
-ordinary table. Once using the portable domain, recompute the same hash for
-uncarried rows and reloads. Spill already reads the resident first hash word;
-persist only the existing keys and aggregates. No spill format change.
+batches omit the vector. The first producer to commit a decision before
+routing data chooses one domain for the whole local exchange. Producers
+racing on that first decision honor the winner. An ordinary decision skips
+all later hash-vector work, even for wide batches. This can miss savings
+when a narrow batch arrives first. A portable decision lets every receiver
+consume wide batches, even when its own first input was narrow. Recompute
+the same portable hash for uncarried rows and reloads in that case. Spill already
+reads the resident first hash word and persists only keys and aggregates.
+No spill format change.
 
 ## Admission and lifetime
 
@@ -93,3 +98,12 @@ per operation. This does not measure the cost of duplicate comparisons.
 Remote exchange, persisted hashes and changes to NDV estimation remain
 outside this local optimization. Hardware cache counters and live
 mixed-version deployment measurements were not available.
+
+## Mixed-width regression
+
+The same 133 rows in two batch orders exercise direct handoff and forced
+spill/reload. For narrow first, the previous implementation sent 16,424 bytes
+and reused zero hashes. The shared decision sends 15,384 bytes with zero
+hashes. Wide first sends 16,424 bytes and reuses 130 hashes. The 1,040-byte
+difference equals the two 65-row hash vectors. Both orders produce the same
+65 groups. The test checks operator output bytes, not process memory.

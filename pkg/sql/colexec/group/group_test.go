@@ -4415,6 +4415,11 @@ func TestGroupDecimalAggregateArgumentFusion(t *testing.T) {
 }
 
 func TestGroupShuffleHashReload(t *testing.T) {
+	t.Run("wide first", func(t *testing.T) { checkGroupShuffleHashReload(t, 65, 3, 130) })
+	t.Run("narrow first", func(t *testing.T) { checkGroupShuffleHashReload(t, 3, 65, 0) })
+}
+
+func checkGroupShuffleHashReload(t *testing.T, first, second, reused int) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.SetStringShuffleHashAlgorithm(process.StringShuffleHashComplete)
@@ -4431,9 +4436,11 @@ func TestGroupShuffleHashReload(t *testing.T) {
 		b.SetRowCount(n)
 		return b
 	}
-	// The short batch has NULL, empty and a duplicate from a carried
-	// batch. Its average payload is too small to carry a hash vector.
-	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{makeInput(65), makeInput(3), makeInput(65)})
+	// Both orders have the same multiset. Only the wide-first order should
+	// pay for hash transport, including after spilling the first 65 groups.
+	input := []*batch.Batch{makeInput(first), makeInput(second), makeInput(65)}
+	inputBytes := input[0].Size() + input[1].Size() + input[2].Size()
+	child := colexec.NewMockOperator().WithBatchs(input)
 	s := shuffle.NewArgument()
 	s.BucketNum = 1
 	s.ShuffleType = int32(plan.ShuffleType_Hash)
@@ -4468,7 +4475,8 @@ func TestGroupShuffleHashReload(t *testing.T) {
 		require.Equal(t, int64(2), got[fmt.Sprintf("%096d", i)])
 	}
 	stats := g.OpAnalyzer.GetOpStats().ExtraStats
-	require.EqualValues(t, 130, stats["GroupReusedHashRows"])
+	require.EqualValues(t, reused, stats["GroupReusedHashRows"])
+	require.EqualValues(t, inputBytes+8*reused, s.OpAnalyzer.GetOpStats().OutputSize)
 	require.Positive(t, stats["GroupSpillReloadRecords"])
 	s.Reset(proc, false, nil)
 	g.Free(proc, false, nil)
