@@ -96,6 +96,18 @@ const (
 // ActivateTenantCatalog retries an attempt interrupted by transport loss or reset.
 var errActivationInterruptedByReconnect = moerr.NewInternalErrorNoCtx("tenant catalog activation interrupted by reconnect")
 var errActivationDCAFull = moerr.NewInternalErrorNoCtx("tenant catalog activation exceeded its DCA budget")
+var errActivationPull = moerr.NewInternalErrorNoCtx("tenant catalog pull failed")
+
+func activationPullError(resp *logtail.ActivateAccountForCatalogResponse) error {
+	// Preserve terminal errors for the idle recovery loop.
+	switch resp.Failure.Code {
+	case uint32(moerr.ErrBadConfig):
+		return moerr.NewBadConfigNoCtx(resp.Failure.Message)
+	case uint32(moerr.ErrNotSupported):
+		return moerr.NewNotSupportedNoCtx(resp.Failure.Message)
+	}
+	return errors.Join(errActivationPull, moerr.NewInternalErrorNoCtxf("account %d (code %d): %s", resp.AccountId, resp.Failure.Code, resp.Failure.Message))
+}
 
 type SubscribeState int32
 
@@ -1044,6 +1056,15 @@ func (c *PushClient) handleActivationResponse(
 	if c.lazyCatalog == nil || !c.lazyCatalog.hasPendingActivationResponse(resp.AccountId, resp.Seq) {
 		return nil
 	}
+	if resp.Failure != nil {
+		if resp.TargetTs != nil || len(resp.Tails) != 0 {
+			return moerr.NewInternalError(ctx, "rejected catalog activation contains a partial snapshot")
+		}
+		c.lazyCatalog.deliverActivationResponse(&logtail.ActivateAccountForCatalogResponse{
+			AccountId: resp.AccountId, Seq: resp.Seq, Failure: resp.Failure,
+		})
+		return nil
+	}
 	if resp.TargetTs == nil {
 		return moerr.NewInternalError(ctx, "catalog activation response missing target timestamp")
 	}
@@ -1579,7 +1600,7 @@ func (c *PushClient) activateTenantCatalogWithRetry(ctx context.Context, e *Engi
 		if err == nil {
 			return nil
 		}
-		if (!errors.Is(err, errActivationInterruptedByReconnect) && !errors.Is(err, errActivationDCAFull)) ||
+		if (!errors.Is(err, errActivationInterruptedByReconnect) && !errors.Is(err, errActivationDCAFull) && !errors.Is(err, errActivationPull)) ||
 			attempt >= maxActivationRetries {
 			return err
 		}
@@ -1691,6 +1712,9 @@ func (c *PushClient) doActivateTenantCatalog(owner context.Context, e *Engine, a
 	}
 	if resp == nil {
 		return fail("wait_response", errActivationInterruptedByReconnect, nil)
+	}
+	if resp.Failure != nil {
+		return fail("pull", activationPullError(resp), nil)
 	}
 
 	targetTS := resp.GetTargetTs()

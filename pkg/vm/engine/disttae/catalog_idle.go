@@ -63,6 +63,7 @@ type catalogIdleIntent struct {
 	err         error
 	historyOnly bool
 	subSeq      uint64              // one outstanding TN request per stream
+	subErr      error               // rejection of the last subscription on this stream
 	minCut      timestamp.Timestamp // delivered history must be included in the local cut
 }
 
@@ -237,6 +238,7 @@ func (s *lazyCatalogCNState) resetIdleStreamLocked() {
 	}
 	for _, r := range p.intents {
 		r.subSeq = 0
+		r.subErr = nil
 		r.minCut = timestamp.Timestamp{}
 	}
 	for id, u := range p.usage {
@@ -598,6 +600,13 @@ func (c *PushClient) restoreIdleSubscription(ctx context.Context, id uint32, r *
 				return errActivationInterruptedByReconnect
 			}
 			return nil
+		}
+		if r.subErr != nil {
+			err := r.subErr
+			r.subErr = nil
+			s.mu.Unlock()
+			sub.mu.Unlock()
+			return err
 		}
 		var send uint64
 		if r.subSeq == 0 {

@@ -209,7 +209,7 @@ func TestActivationPullCancelsWhenSessionCloses(t *testing.T) {
 	}
 }
 
-func TestActivationPullFailureNotifiesSession(t *testing.T) {
+func TestActivationPullFailureOnlyRejectsColdAccount(t *testing.T) {
 	for _, phase := range []string{"phase1", "phase2"} {
 		t.Run(phase, func(t *testing.T) {
 			var released atomic.Int32
@@ -219,8 +219,10 @@ func TestActivationPullFailureNotifiesSession(t *testing.T) {
 					return logtail.TableLogtail{}, func() { released.Add(1) }, wantErr
 				},
 			}, false)
-			session := newCatalogTestSession(t)
-			session.lazyCatalog.configure([]uint32{0})
+			transport := newCaptureSession()
+			session, err := server.getSession(newCaptureStream(transport))
+			require.NoError(t, err)
+			session.lazyCatalog.configure([]uint32{0, 9})
 			require.True(t, session.beginLazyCatalogActivation(10, 1))
 			act := catalogActivation{accountID: 10, seq: 1, session: session, timeout: time.Second}
 			expectedPulls := 1
@@ -235,10 +237,22 @@ func TestActivationPullFailureNotifiesSession(t *testing.T) {
 			require.Empty(t, server.pullWorkerPool)
 			require.Empty(t, server.activationTailChan)
 			require.False(t, session.abortLazyCatalogActivation(10, 1))
-			server.pendingSessionErrors.Lock()
-			err := server.pendingSessionErrors.items[session]
-			server.pendingSessionErrors.Unlock()
-			require.ErrorIs(t, err, wantErr)
+			rejection := receiveCapturedLogtailResponse(t, transport).GetActivateAccountForCatalogResponse()
+			require.NotNil(t, rejection)
+			require.Equal(t, act.seq, rejection.Seq)
+			require.Equal(t, act.accountID, rejection.AccountId)
+			require.Nil(t, rejection.TargetTs)
+			require.Empty(t, rejection.Tails)
+			require.Equal(t, wantErr.Error(), rejection.GetFailure().GetMessage())
+			require.NoError(t, session.sessionCtx.Err())
+			active, _ := session.snapshotLazyCatalogActiveAccountsForFilter()
+			require.True(t, active.contains(9))
+			require.False(t, active.contains(10))
+			require.True(t, session.beginLazyCatalogActivation(10, 2))
+			// An already active replacement cannot safely discard live rows.
+			require.True(t, session.beginLazyCatalogActivation(9, 3))
+			server.rejectActivation(t.Context(), catalogActivation{accountID: 9, seq: 3, session: session}, wantErr)
+			require.ErrorIs(t, session.sessionCtx.Err(), context.Canceled)
 		})
 	}
 }

@@ -57,6 +57,39 @@ func TestLazyCatalogCNState_BasicStateTransitions(t *testing.T) {
 	assert.Equal(t, readyTS, gotTS)
 }
 
+func TestLazyCatalogActivationRejection(t *testing.T) {
+	s := newLazyCatalogCNState()
+	s.enable()
+	s.idle = newCatalogIdlePolicy("evict", time.Hour, nil)
+	s.bindIdleCache(cache.NewCatalog())
+	client := &PushClient{lazyCatalog: s}
+	seq, response := s.beginCatchingUp(10, nil)
+	rejected := &logtail.ActivateAccountForCatalogResponse{
+		AccountId: 10, Seq: seq, Failure: &logtail.Status{Message: "pull failed"},
+	}
+	require.NoError(t, client.handleActivationResponse(t.Context(), nil, rejected, time.Now()))
+	require.ErrorIs(t, activationPullError(<-response), errActivationPull)
+	require.True(t, s.cleanupFailedActivation(10, seq))
+	require.False(t, s.isAccountReady(10))
+	require.Empty(t, s.snapshotWantedAccounts())
+
+	intent := &catalogIdleIntent{subSeq: seq + 1}
+	s.idle.intents[10] = intent
+	changed := s.idle.changed
+	require.NoError(t, client.handleActivationResponse(t.Context(), nil, rejected, time.Now()))
+	require.Equal(t, seq+1, intent.subSeq, "a stale rejection must not affect a retry")
+	rejected.Seq++
+	require.NoError(t, client.handleActivationResponse(t.Context(), nil, rejected, time.Now()))
+	require.Zero(t, intent.subSeq)
+	require.ErrorIs(t, intent.subErr, errActivationPull)
+	require.False(t, s.hasCatalogHistoryLocked(10))
+	select {
+	case <-changed:
+	default:
+		t.Fatal("idle recovery waiter not notified")
+	}
+}
+
 func TestLazyCatalogIdleFilterCount(t *testing.T) {
 	s := newLazyCatalogCNState()
 	p := newCatalogIdlePolicy("evict", time.Hour, nil)

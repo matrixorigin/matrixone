@@ -225,6 +225,32 @@ func (s *LogtailServer) prepareActivation(ctx context.Context, h *catalogActivat
 	return pullCtx.Err()
 }
 
+// A failed cold pull never advanced this account's subscription. Report it
+// on the same stream. A replacement window may have withheld live rows for
+// an already subscribed account; only reconnect can close that gap.
+func (s *LogtailServer) rejectActivation(ctx context.Context, act catalogActivation, cause error) {
+	ss := act.session
+	if !ss.abortLazyCatalogActivation(act.accountID, act.seq) || cause == nil {
+		return
+	}
+	active, _ := ss.snapshotLazyCatalogActiveAccountsForFilter()
+	if active.contains(act.accountID) || ss.sessionCtx.Err() != nil {
+		s.NotifySessionError(ss, cause)
+		return
+	}
+	code, ok := moerr.GetMoErrCode(cause)
+	if !ok {
+		code = moerr.ErrInternal
+	}
+	resp := logtail.ActivateAccountForCatalogResponse{
+		AccountId: act.accountID, Seq: act.seq,
+		Failure: &logtail.Status{Code: uint32(code), Message: cause.Error()},
+	}
+	if err := ss.SendActivateAccountForCatalogResponse(ctx, resp, nil); err != nil {
+		s.NotifySessionError(ss, err)
+	}
+}
+
 // Only the sender promotes accounts. An overflow always gives the worker back.
 func (s *LogtailServer) finishActivationRound(ctx context.Context, r activationResult) {
 	h, w := r.history, r.window
@@ -237,6 +263,12 @@ func (s *LogtailServer) finishActivationRound(ctx context.Context, r activationR
 	current := act.session.currentActivation(act)
 	if current && r.err == nil {
 		r.err = act.session.sessionCtx.Err()
+	}
+	if current && r.err != nil {
+		s.removeActivationWindow(act, windows)
+		h.closeAll()
+		s.rejectActivation(ctx, act, r.err)
+		return
 	}
 	retry := current && r.err == nil && ctx.Err() == nil && w.buffer == nil
 	if !retry && current && r.err == nil && ctx.Err() == nil {

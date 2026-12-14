@@ -90,6 +90,32 @@ func TestSessionPrepareLazyCatalogPublishWrapsFiltersCatalogRowsByAccount(t *tes
 	require.Equal(t, []uint32{0}, mustAccountIDsFromEntry(t, filtered[0].tail.Commands[0]))
 }
 
+func TestActivationReleasesUnfilteredHistoryBeforeHandoff(t *testing.T) {
+	table := lazyCatalogTableIDs[2]
+	meta := []byte("shared metadata")
+	commands := []api.Entry{
+		mustCatalogColumnInsertEntry(t, []uint32{0, 10, 20}),
+		{EntryType: api.Entry_DataObject, Bat: api.NewEncodedBatch(meta)},
+	}
+	released := 0
+	s := newUnitLogtailServerWithStart(t, &controlledLogtailer{
+		tableFn: func(context.Context, api.TableID, timestamp.Timestamp, timestamp.Timestamp) (logtail.TableLogtail, func(), error) {
+			return logtail.TableLogtail{Table: &table, Commands: commands}, func() {
+				released++
+				clear(meta)
+			}, nil
+		},
+	}, false)
+	tail, release, err := s.pullTableLogtail(t.Context(), table, timestamp.Timestamp{}, timestamp.Timestamp{PhysicalTime: 3}, newLazyCatalogAllowedAccounts(10), false)
+	require.NoError(t, err)
+	require.Equal(t, 1, released)
+	require.Len(t, tail.Commands, 2)
+	require.Equal(t, []uint32{10}, mustAccountIDsFromEntry(t, tail.Commands[0]))
+	require.Equal(t, "shared metadata", string(tail.Commands[1].Bat.Bytes()))
+	closeCallbacks(release)
+	require.Equal(t, 1, released)
+}
+
 func TestFilterLazyCatalogSubscribeRowsInTailCopiesMixedInsertEntry(t *testing.T) {
 	filtered, closeCB, err := filterLazyCatalogSubscribeRowsInTail(logtail.TableLogtail{
 		Table:       &api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_COLUMNS_ID},

@@ -827,9 +827,7 @@ func (s *LogtailServer) pullActivationPhase1(ctx context.Context, act catalogAct
 	defer func() {
 		if !enqueued {
 			result.closeAll()
-			if act.session.abortLazyCatalogActivation(act.accountID, act.seq) {
-				s.NotifySessionError(act.session, activationErr)
-			}
+			s.rejectActivation(ctx, act, activationErr)
 		}
 	}()
 
@@ -926,7 +924,22 @@ func (s *LogtailServer) pullTableLogtail(
 		closeCallbacks(closeCB, filterCloseCB)
 		return logtail.TableLogtail{}, nil, err
 	}
-	return filtered, composeCloseCallback(closeCB, filterCloseCB), nil
+	// A filtered history can wait in the phase-one queue or across retries.
+	// Materialize just the survivors before releasing the all-tenant builder,
+	// including borrowed object metadata. Unfiltered pulls stay zero-copy.
+	if filterCloseCB != nil || len(filtered.Commands) != len(tail.Commands) {
+		defer closeCallbacks(closeCB, filterCloseCB)
+		for i := range filtered.Commands {
+			entry := &filtered.Commands[i]
+			data, err := entry.Bat.Marshal()
+			if err != nil {
+				return logtail.TableLogtail{}, nil, err
+			}
+			entry.Bat = api.NewEncodedBatch(data)
+		}
+		return filtered, nil, nil
+	}
+	return filtered, closeCB, nil
 }
 
 // logtailSender sends total or incremental logtail.

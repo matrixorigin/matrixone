@@ -436,6 +436,12 @@ func (s *lazyCatalogCNState) deliverActivationResponse(resp *logtail.ActivateAcc
 	s.mu.Lock()
 	if s.idle != nil {
 		if r := s.idle.intents[key.accountID]; r != nil && key.seq != 0 && r.subSeq == key.seq {
+			if resp.Failure != nil {
+				r.subSeq, r.subErr = 0, activationPullError(resp)
+				s.idle.notifyLocked()
+				s.mu.Unlock()
+				return true
+			}
 			// The receive loop has applied TN history only to PartitionState.
 			// Subsequent deltas stay cache-silent until a complete local cut.
 			r.subSeq, r.minCut = 0, *resp.TargetTs

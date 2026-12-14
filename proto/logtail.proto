@@ -54,6 +54,8 @@ message ActivateAccountForCatalogResponse {
     uint64 seq = 2;
     timestamp.Timestamp target_ts = 3;
     repeated TableLogtail tails = 4 [(gogoproto.nullable) = false];
+    // A rejected pull has no target or tails; the stream remains usable.
+    Status failure = 5;
 }
 
 // TableLogtail describes total or additional logtail for a table.
