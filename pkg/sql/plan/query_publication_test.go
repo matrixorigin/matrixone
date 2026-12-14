@@ -625,6 +625,47 @@ func TestQueryPublicationAuthorTableNameCaseInJoin(t *testing.T) {
 	require.ErrorContains(t, err, "missing FROM-clause entry for table 'rates'")
 }
 
+func TestQueryPublicationSubscriberDatabaseQualifiers(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t,
+		"select sales.terms.id as exposed_id, sales.terms.amount as exposed_amount from sales.terms")
+	cases := []struct {
+		name         string
+		sql          string
+		headings     []string
+		missingTable string
+	}{
+		{name: "subscription wildcard", sql: "select sub.export.* from sub.export", headings: []string{"exposed_id", "exposed_amount"}},
+		{name: "subscription column", sql: "select sub.export.exposed_id from sub.export", headings: []string{"exposed_id"}},
+		{name: "wrong database wildcard", sql: "select wrong_db.export.* from sub.export", missingTable: "export"},
+		{name: "wrong database column", sql: "select wrong_db.export.exposed_id from sub.export", missingTable: "export"},
+		{name: "publisher database wildcard", sql: "select sales.export.* from sub.export", missingTable: "export"},
+		{name: "publisher database column", sql: "select sales.export.exposed_id from sub.export", missingTable: "export"},
+		{name: "alias wildcard", sql: "select e.* from sub.export as e", headings: []string{"exposed_id", "exposed_amount"}},
+		{name: "alias column", sql: "select e.exposed_id from sub.export as e", headings: []string{"exposed_id"}},
+		{name: "alias hides export name", sql: "select sub.export.exposed_id from sub.export as e", missingTable: "export"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			plan, err := BuildPlan(ctx, stmt, false)
+			if tc.missingTable != "" {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+				require.ErrorContains(t, err, "missing FROM-clause entry for table '"+tc.missingTable+"'")
+				return
+			}
+			require.NoError(t, err)
+			query := plan.GetQuery()
+			require.Equal(t, tc.headings, query.GetHeadings())
+			references := query.GetQueryPublicationReferences()
+			require.Len(t, references, 1)
+			require.Equal(t, "sub", references[0].GetSubscriptionName())
+		})
+	}
+}
+
 func TestQueryPublicationComparisonTimestampDomain(t *testing.T) {
 	ts := GetColExpr(Type{Id: int32(types.T_timestamp)}, 0, 0)
 	datetime := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 1)

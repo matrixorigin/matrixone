@@ -1111,6 +1111,7 @@ func (builder *QueryBuilder) bindQueryPublication(meta *SubscriptionMeta, outer 
 	if err != nil || !QueryPublicationContractMatches(d, actual, true) {
 		return 0, fail()
 	}
+	builder.ctxByNode[node].cteDatabase = meta.SubName
 	return node, nil
 }
 
