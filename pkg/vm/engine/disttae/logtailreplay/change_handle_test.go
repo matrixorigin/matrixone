@@ -93,6 +93,16 @@ func TestFilterBatchUsesLogicalPrimaryKeyIndex(t *testing.T) {
 		data.Clean(mp)
 		tombstone.Clean(mp)
 	})
+
+	t.Run("same-key reuse keeps the final insert", func(t *testing.T) {
+		data := newData([]int32{10, 30}, []int64{10, 30})
+		tombstone := newTombstone([]int64{20})
+		require.NoError(t, filterBatch(data, tombstone, 1, true, true))
+		require.Equal(t, []int32{30}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[0]))
+		require.Zero(t, tombstone.RowCount())
+		data.Clean(mp)
+		tombstone.Clean(mp)
+	})
 }
 
 type peakTrackingFileService struct {
@@ -191,7 +201,7 @@ func (d *peakTrackingAllocation) Release() {
 	}
 }
 
-func TestPartitionStateRangeHandlerPropagatesPKFilter(t *testing.T) {
+func TestPartitionStateRangeHandlerPropagatesContextPolicies(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	state := NewPartitionState("", true, 42, false)
@@ -199,8 +209,11 @@ func TestPartitionStateRangeHandlerPropagatesPKFilter(t *testing.T) {
 		ReplaySpec: &engine.PKReplaySpec{Keys: [][]byte{{1}}},
 	}
 
-	handle, err := NewChangesHandlerWithPartitionStateRange(
+	ctx := engine.WithCollectChangesKeepTrailingDeletes(
 		engine.WithPKFilter(context.Background(), filter),
+	)
+	handle, err := NewChangesHandlerWithPartitionStateRange(
+		ctx,
 		state,
 		types.BuildTS(1, 0),
 		types.BuildTS(2, 0),
@@ -212,8 +225,24 @@ func TestPartitionStateRangeHandlerPropagatesPKFilter(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Same(t, filter, handle.pkFilter)
+	require.True(t, handle.isRecoveryMode)
 	require.Zero(t, handle.maxInMemoryRows)
 	require.Zero(t, handle.maxInMemoryBytes)
+	require.NoError(t, handle.Close())
+}
+
+func TestNewChangesHandlerUsesKeepTrailingDeletesPolicy(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	state := NewPartitionState("", true, 42, false)
+	state.start = types.TS{}
+	ctx := engine.WithCollectChangesKeepTrailingDeletes(context.Background())
+
+	handle, err := NewChangesHandler(
+		ctx, state, types.TS{}, types.BuildTS(10, 0), true, objectio.BlockMaxRows, 0, mp, nil,
+	)
+	require.NoError(t, err)
+	require.True(t, handle.isRecoveryMode)
 	require.NoError(t, handle.Close())
 }
 
