@@ -86,6 +86,8 @@ const (
 	ErrTruncatedWrongValueForField uint16 = 20204
 	ErrTooBigPrecision             uint16 = 20205
 	ErrRegexpIllegalArgument       uint16 = 20206
+	ErrTruncatedWrongValue         uint16 = 20208
+	ErrGroupConcatCut              uint16 = 20209
 	ErrEnumSetValueTruncated       uint16 = 20210
 
 	// Group 3: invalid input
@@ -426,6 +428,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrDivByZero:                   {ER_DIVISION_BY_ZERO, []string{"22012"}, "division by zero"},
 	ErrOutOfRange:                  {ER_DATA_OUT_OF_RANGE, []string{"22003"}, "data out of range: data type %s, %s"},
 	ErrDataTruncated:               {ER_DATA_TOO_LONG, []string{"22001"}, "data truncated: data type %s, %s"},
+	ErrTruncatedWrongValue:         {ER_TRUNCATED_WRONG_VALUE, []string{"22007"}, "Truncated incorrect %-.64s value: '%-.128s'"},
+	ErrGroupConcatCut:              {ER_CUT_VALUE_GROUP_CONCAT, []string{"HY000"}, "Row %d was cut by GROUP_CONCAT()"},
 	ErrEnumSetValueTruncated:       {WARN_DATA_TRUNCATED, []string{"01000"}, "%s"},
 	ErrCastWidthExceeded:           {ER_DATA_TOO_LONG, []string{"22001"}, "%s"},
 	ErrInvalidArg:                  {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid argument %s, bad value %s"},
@@ -534,7 +538,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrAlterOperationNotSupportedReasonFkRename: {ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME, []string{MySQLDefaultSqlState}, "Columns participating in a foreign key are renamed"},
 	ErrPrimaryCantHaveNull:                      {ER_PRIMARY_CANT_HAVE_NULL, []string{"42000"}, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"},
 	ErrPartitionMgmtOnNonpartitioned:            {ER_PARTITION_MGMT_ON_NONPARTITIONED, []string{MySQLDefaultSqlState}, "Partition management on a not partitioned table is not possible"},
-	ErrFKRowIsReferenced:                        {ER_ROW_IS_REFERENCED, []string{"23000"}, "Cannot delete or update a parent row: a foreign key constraint fails"},
+	ErrFKRowIsReferenced:                        {ER_ROW_IS_REFERENCED_2, []string{"23000"}, "Cannot delete or update a parent row: a foreign key constraint fails"},
 	ErrDuplicateKeyName:                         {ER_DUP_KEYNAME, []string{"42000"}, "Duplicate foreign key constraint name '%-.192s'"},
 	ErrFKNoReferencedRow2:                       {ER_NO_REFERENCED_ROW_2, []string{"23000"}, "Cannot add or update a child row: a foreign key constraint fails"},
 	ErrBlobCantHaveDefault:                      {ER_BLOB_CANT_HAVE_DEFAULT, []string{"42000"}, "BLOB, TEXT, GEOMETRY or JSON column '%-.192s' can't have a default value"},
@@ -1103,6 +1107,14 @@ func NewOutOfRange(ctx context.Context, typ string, msg string) *Error {
 func NewDataTruncatedf(ctx context.Context, typ string, format string, args ...any) *Error {
 	msg := fmt.Sprintf(format, args...)
 	return newError(ctx, ErrDataTruncated, typ, msg)
+}
+
+func NewTruncatedWrongValue(ctx context.Context, typ, value string) *Error {
+	return newError(ctx, ErrTruncatedWrongValue, typ, value)
+}
+
+func NewGroupConcatCut(ctx context.Context, row uint64) *Error {
+	return newError(ctx, ErrGroupConcatCut, row)
 }
 
 func NewEnumSetValueTruncated(ctx context.Context, message string) *Error {

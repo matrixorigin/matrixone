@@ -479,6 +479,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 				err = runC.proc.GetQueryContextError()
 			}
 			if err == nil {
+				err = runC.proc.GroupConcatCutError()
+			}
+			if err == nil {
 				if runC.anal != nil {
 					runC.anal.retryTimes = retryTimes
 				}

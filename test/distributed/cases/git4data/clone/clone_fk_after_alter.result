@@ -28,7 +28,7 @@ order by constraint_name;
 table_name    refer_table_name
 child    parent
 delete from fk_clone_alter_child_src.parent where id = 1;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 create database fk_clone_alter_child_dst clone fk_clone_alter_child_src;
 select * from fk_clone_alter_child_dst.child order by id;
 id    parent_id    payload
@@ -38,7 +38,7 @@ show create table fk_clone_alter_child_dst.child;
 Table    Create Table
 child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `payload` varchar(64) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 delete from fk_clone_alter_child_dst.parent where id = 1;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 insert into fk_clone_alter_child_dst.child values (30, 999, 'invalid');
 internal error: Cannot add or update a child row: a foreign key constraint fails
 insert into fk_clone_alter_child_dst.child values (30, 1, 'valid');

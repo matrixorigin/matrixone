@@ -2651,6 +2651,81 @@ func TestQueryBuilder_buildSetOperationOrderByNull(t *testing.T) {
 	}
 }
 
+func TestSelectIntegerCastWarningPlan(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		count uint32
+	}{
+		{"select cast('5x' as unsigned), cast('-7z' as signed)", 2},
+		{"select cast('  5  ' as unsigned), cast(42 as signed), cast(null as signed)", 0},
+		{"select cast(n_name as signed) from nation", 1},
+		{"select approx_percentile(n_regionkey, cast('1x' as signed)) from nation", 1},
+		{"select cast('5.5' as decimal(8,2))", 0},
+		{"insert into nation select cast('5x' as signed), 'n', 1, 'c'", 0},
+		{"update nation set n_regionkey=cast('5x' as signed)", 0},
+	} {
+		logicPlan, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.count, logicPlan.GetQuery().GetWarningExpressionCount(), tc.sql)
+	}
+
+	_, err := runOneStmt(NewMockOptimizer(true), t,
+		"select approx_percentile(n_regionkey, cast(n_name as signed)) from nation")
+	require.ErrorContains(t, err, "non-null constant")
+
+	// Legacy INSERT initially binds its input as Query_SELECT. An explicit
+	// cast must not switch on adjustment of unrelated strict assignments.
+	ctx := NewMockOptimizer(true).CurrentContext()
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+		"insert into nation select cast('5x' as signed), 'n', 1, 'c'", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	write, err := buildInsert(stmt.(*tree.Insert), ctx, false)
+	require.NoError(t, err)
+	require.Zero(t, write.GetQuery().GetWarningExpressionCount())
+}
+
+func TestGroupConcatWarningIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		calls int
+	}{
+		{"select group_concat(n_name), hex(group_concat(n_name)) from nation", 2},
+		{"select group_concat(n_name) as g from nation having length(g)>0 order by g", 1},
+		{"select group_concat(n_name order by n_name) as g from nation order by 1", 1},
+		{"select group_concat(n_name order by n_nationkey) as g from nation order by group_concat(n_name order by n_nationkey)", 1},
+		{"select group_concat(n_name order by n_nationkey) from nation order by (group_concat(n_name order by n_nationkey))", 1},
+		{"select group_concat(n_name order by n_nationkey) from nation order by group_concat(n_name order by n_nationkey desc)", 2},
+		{"select GROUP_CONCAT(n_name) from nation order by group_concat(n_name)", 1},
+		{"select group_concat(n_name) from nation order by group_concat('n_name')", 2},
+		{"select group_concat(n_name) from nation order by group_concat(distinct n_name)", 2},
+		{"select group_concat(n_name separator '|') from nation order by group_concat(n_name separator ';')", 2},
+		{"select group_concat(n_name), group_concat(n_name) from nation order by group_concat(n_name)", 2},
+		{"select count(*), count(*) from nation", 0},
+	} {
+		logicPlan, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		query := logicPlan.GetQuery()
+		require.EqualValues(t, tc.calls, query.WarningExpressionCount, tc.sql)
+		var calls int
+		for _, node := range query.Nodes {
+			for _, agg := range node.AggList {
+				if agg.GetF().GetFunc().GetObjName() == NameGroupConcat {
+					calls++
+				}
+			}
+		}
+		require.Equal(t, tc.calls, calls, tc.sql)
+	}
+
+	// A warning batch in strict DML can enable conversion of invalid values
+	// during assignment. The write policy must remain in charge of that.
+	write, err := runOneStmt(NewMockOptimizer(true), t,
+		"insert into nation select 1, group_concat(r_name), 2, 'c' from region")
+	require.NoError(t, err)
+	require.Zero(t, write.GetQuery().GetWarningExpressionCount())
+}
+
 func TestGroupConcatOrderByIsBoundPerAggregate(t *testing.T) {
 	logicPlan, err := runOneStmt(
 		NewMockOptimizer(true),

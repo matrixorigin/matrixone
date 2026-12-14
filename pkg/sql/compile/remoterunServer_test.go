@@ -243,6 +243,7 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 			accountId:              catalog.System_Account,
 			unixTime:               time.Now().Unix(),
 			affectedRows:           42,
+			statementRuntimeDML:    true,
 			statementRuntimeIgnore: true,
 			maxExecutionTimeActive: true,
 			txnClient:              txnClient,
@@ -273,6 +274,7 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 	require.Equal(t, vector.PrepareParamNone, compile.proc.GetPrepareParamKind(0))
 	require.Equal(t, vector.PrepareParamFloat, compile.proc.GetPrepareParamKind(1))
 	require.Equal(t, int64(42), compile.proc.GetAffectedRows())
+	require.True(t, compile.proc.IsDataWrite())
 	require.True(t, compile.proc.GetStmtProfile().GetStatementIgnore())
 	remoteContext := compile.proc.GetTopContext()
 	require.Equal(t, process.StatementTimeoutExecution, process.StatementTimeoutFromContext(remoteContext))
@@ -360,6 +362,7 @@ func TestGenerateProcessHelper_WithSnapshot(t *testing.T) {
 		AccountId:              catalog.System_Account,
 		UnixTime:               time.Now().Unix(),
 		AffectedRows:           42,
+		StatementRuntimeDml:    true,
 		StatementRuntimeIgnore: true,
 		MaxExecutionTimeActive: true,
 		Snapshot: txn.CNTxnSnapshot{
@@ -387,6 +390,7 @@ func TestGenerateProcessHelper_WithSnapshot(t *testing.T) {
 	require.Equal(t, procInfo.PrepareParams.Data, helper.prepareParams.Data)
 	require.Equal(t, procInfo.PrepareParams.Area, helper.prepareParams.Area)
 	require.Equal(t, int64(42), helper.affectedRows)
+	require.True(t, helper.statementRuntimeDML)
 	require.True(t, helper.statementRuntimeIgnore)
 	require.True(t, helper.maxExecutionTimeActive)
 	require.NotNil(t, helper.txnOperator, "txnOperator should be created from snapshot")

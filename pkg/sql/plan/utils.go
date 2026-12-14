@@ -3387,8 +3387,8 @@ func ReplaceFoldExpr(proc *process.Process, expr *Expr, exes *[]colexec.Expressi
 		panic("ReplaceFoldVal: agg or window function")
 	}
 
-	// Volatile functions must be evaluated for each row, never as a scan bound.
-	if f.CannotFold() {
+	// Volatile and warning-producing expressions must run in the execution attempt.
+	if f.CannotFold() || function.MayWarnOnIntegerCast(fn) {
 		return false, nil
 	}
 

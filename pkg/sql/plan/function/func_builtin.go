@@ -2005,30 +2005,40 @@ func unswapUUIDTimeParts(u types.Uuid) types.Uuid {
 }
 
 func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	rs := vector.MustFunctionResult[int64](result)
 	if len(parameters) == 0 {
+		rs := vector.MustFunctionResult[int64](result)
 		val := types.CurrentTimestamp().Unix()
 		for i := uint64(0); i < uint64(length); i++ {
 			if err := rs.Append(val, false); err != nil {
-				return nil
+				return err
 			}
 		}
 		return nil
 	}
 
 	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
+	if result.GetResultVector().GetType().Oid == types.T_decimal128 {
+		rs := vector.MustFunctionResult[types.Decimal128](result)
+		// Timestamp stores microseconds. Scale the coefficient as well as
+		// the result type, and clamp before converting to unsigned.
+		unit := types.Pow10[6-rs.GetType().Scale]
+		epoch := types.UnixToTimestamp(0)
+		for i := uint64(0); i < uint64(length); i++ {
+			ts, null := p1.GetValue(i)
+			micros := max(ts, epoch) - epoch
+			val := types.Decimal128{B0_63: uint64(micros) / unit}
+			if err := rs.Append(val, null || ts == types.ZeroTimestamp); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetValue(i)
-		val := v1.Unix()
-		if v1 == types.ZeroTimestamp || val < 0 || null1 {
-			// XXX v1 < 0 need to raise error here.
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			if err := rs.Append(val, false); err != nil {
-				return err
-			}
+		if err := rs.Append(max(v1.Unix(), 0), null1 || v1 == types.ZeroTimestamp); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2102,34 +2112,20 @@ func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[types.Decimal128](result)
 
-	var d types.Decimal128
+	epoch := types.UnixToTimestamp(0)
+	loc := proc.GetSessionInfo().TimeZone
 	for i := uint64(0); i < uint64(length); i++ {
-		v1, null1 := p1.GetStrValue(i)
-		if null1 {
-			if err := rs.Append(d, true); err != nil {
-				return err
-			}
-		} else {
-			timestamp := mustTimestamp(proc.GetSessionInfo().TimeZone, string(v1))
-			if timestamp == types.ZeroTimestamp {
-				if err := rs.Append(d, true); err != nil {
-					return err
-				}
-				continue
-			}
-			val, err := timestamp.UnixToDecimal128()
-			if err != nil {
-				return err
-			}
-			if val.Compare(types.Decimal128{B0_63: 0, B64_127: 0}) <= 0 {
-				if err := rs.Append(d, true); err != nil {
-					return err
-				}
-				continue
-			}
-			if err = rs.Append(val, false); err != nil {
-				return err
-			}
+		v, null := p1.GetStrValue(i)
+		ts := types.ZeroTimestamp
+		if !null {
+			ts = mustTimestamp(loc, string(v))
+		}
+		val, err := max(ts, epoch).UnixToDecimal128()
+		if err != nil {
+			return err
+		}
+		if err := rs.Append(val, ts == types.ZeroTimestamp); err != nil {
+			return err
 		}
 	}
 	return nil

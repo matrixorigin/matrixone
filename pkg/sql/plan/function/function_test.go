@@ -550,6 +550,69 @@ func TestMakeTimeReturnScale(t *testing.T) {
 	require.Equal(t, types.T_time.ToTypeWithScale(6), defaultFloatResult.retType)
 }
 
+func TestUnixTimestampTemporalReturnScale(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+
+	integerResult, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{
+		types.T_timestamp.ToType(),
+	})
+	require.NoError(t, err)
+	require.False(t, integerResult.needCast)
+	require.Equal(t, types.T_int64.ToType(), integerResult.retType)
+
+	for scale := int32(1); scale <= 6; scale++ {
+		ts := types.T_timestamp.ToTypeWithScale(scale)
+		decimal := types.New(types.T_decimal128, 38, scale)
+		typed, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{ts})
+		require.NoError(t, err)
+		require.False(t, typed.needCast)
+		require.Equal(t, decimal, typed.retType)
+
+		dt := types.T_datetime.ToTypeWithScale(scale)
+		converted, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{dt})
+		require.NoError(t, err)
+		require.True(t, converted.needCast)
+		require.Equal(t, []types.Type{ts}, converted.targetTypes)
+		require.Equal(t, decimal, converted.retType)
+
+		roundTrip, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{converted.retType})
+		require.NoError(t, err)
+		require.True(t, roundTrip.needCast)
+		require.Len(t, roundTrip.targetTypes, 1)
+		require.Equal(t, types.T_decimal256, roundTrip.targetTypes[0].Oid)
+		require.Equal(t, scale, roundTrip.targetTypes[0].Scale)
+		require.Equal(t, types.T_datetime, roundTrip.retType.Oid)
+		require.Equal(t, scale, roundTrip.retType.Scale)
+
+		formatted, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{decimal, types.T_varchar.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, types.T_decimal256, formatted.targetTypes[0].Oid)
+		require.Equal(t, scale, formatted.targetTypes[0].Scale)
+
+		fraction := "123456"[:scale]
+		stamp, err := types.ParseTimestamp(time.UTC, "2024-02-29 23:59:59."+fraction, scale)
+		require.NoError(t, err)
+		expect := mustDecimal128(t, "1709251199."+fraction, 38, scale)
+		check := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ts, []types.Timestamp{stamp}, nil),
+		}, NewFunctionTestResult(decimal, false, []types.Decimal128{expect}, nil), builtInUnixTimestamp)
+		ok, info := check.RunAndFree()
+		require.True(t, ok, info)
+	}
+
+	for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_text} {
+		quoted, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{oid.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, []types.Type{types.T_decimal256.ToTypeWithScale(6)}, quoted.targetTypes)
+		require.EqualValues(t, 6, quoted.retType.Scale)
+	}
+
+	integral, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{integerResult.retType})
+	require.NoError(t, err)
+	require.EqualValues(t, 0, integral.retType.Scale)
+}
+
 func TestMakeTimeDecimalHourMinuteUseExactOverloads(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	decimalType := types.New(types.T_decimal128, 30, 20)

@@ -254,6 +254,7 @@ func TestBuildProcessInfoAndMockProcessInfoWithPro(t *testing.T) {
 	require.Equal(t, []bool{false, true}, info.PrepareParams.Nulls)
 	require.Equal(t, []bool{true, false}, info.PrepareParams.IsBin)
 	require.Equal(t, int64(42), info.AffectedRows)
+	require.True(t, info.StatementRuntimeDml)
 	require.True(t, info.StatementRuntimeIgnore)
 	require.Equal(t, uint64(99), info.SessionInfo.ConnectionId)
 	require.Equal(t, int64(7), info.SessionInfo.LockWaitTimeout)
@@ -326,6 +327,8 @@ func TestCodecServiceEncodeDecodeAndLookup(t *testing.T) {
 	require.Equal(t, vector.PrepareParamNone, decodedProc.GetPrepareParamKind(1))
 	require.Equal(t, int64(42), decodedProc.GetAffectedRows())
 	require.True(t, decodedProc.GetStmtProfile().GetStatementIgnore())
+	require.True(t, decodedProc.IsDataWrite())
+	require.False(t, decodedProc.StrictDataWrite())
 	require.Equal(t, StatementTimeoutExecution, StatementTimeoutFromContext(decodedProc.GetTopContext()))
 	// A remote scope can become the parent of another nested/remote statement.
 	// Its second-hop process snapshot must retain an independently owned selector.
@@ -336,6 +339,9 @@ func TestCodecServiceEncodeDecodeAndLookup(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"account": "tp", "role": "tp"}, secondHop.SessionInfo.CnLabels)
 	require.True(t, secondHop.MaxExecutionTimeActive)
+	require.True(t, secondHop.StatementRuntimeDml)
+	decodedProc.GetStmtProfile().SetRemoteStatementProfile(true, false)
+	require.True(t, decodedProc.StrictDataWrite())
 	require.Equal(t, proc.Base.SessionInfo.QuerySchedulingIntent, decodeQuerySchedulingIntent(secondHop.SessionInfo.QuerySchedulingIntent))
 	secondHop.SessionInfo.CnLabels["account"] = "other"
 	require.Equal(t, "tp", decodedProc.Base.SessionInfo.CNLabels["account"])
@@ -409,6 +415,7 @@ func TestCodecServiceDecodesLegacyPrepareParamsWithoutBinaryFlags(t *testing.T) 
 	// An old coordinator does not send the new field. Protobuf decodes that
 	// absence as false, preserving the prior strict-mode behavior remotely.
 	info.StatementRuntimeIgnore = false
+	info.StatementRuntimeDml = false
 
 	payload, err := info.Marshal()
 	require.NoError(t, err)
@@ -426,6 +433,7 @@ func TestCodecServiceDecodesLegacyPrepareParamsWithoutBinaryFlags(t *testing.T) 
 	require.Equal(t, vector.PrepareParamNone, decodedProc.GetPrepareParamKind(0))
 	require.Equal(t, vector.PrepareParamNone, decodedProc.GetPrepareParamKind(1))
 	require.False(t, decodedProc.GetStmtProfile().GetStatementIgnore())
+	require.False(t, decodedProc.StrictDataWrite())
 	require.Equal(t, StatementTimeoutNone, StatementTimeoutFromContext(decodedProc.GetTopContext()))
 	decodedProc.Free()
 }

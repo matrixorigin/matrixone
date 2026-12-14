@@ -40,6 +40,17 @@ func NewHavingBinder(builder *QueryBuilder, ctx *BindContext) *HavingBinder {
 	return b
 }
 
+// Independent GROUP_CONCAT calls have independently observable warnings.
+// Alias expansion reuses the original syntax node and its aggregate.
+func (bc *BindContext) aggregatePosition(expr tree.Expr, key string) (int32, bool) {
+	if fn, ok := expr.(*tree.FuncExpr); ok && fn.FuncName != nil && strings.EqualFold(fn.FuncName.Compare(), NameGroupConcat) {
+		pos, found := bc.groupConcatByExpr[fn]
+		return pos, found
+	}
+	pos, found := bc.aggregateByAst[key]
+	return pos, found
+}
+
 func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	astStr := windowExprAstKey(astExpr)
 
@@ -49,7 +60,7 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 		}
 	}
 
-	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok {
+	if colPos, ok := b.ctx.aggregatePosition(astExpr, astStr); ok {
 		if !b.insideAgg {
 			return &plan.Expr{
 				Typ: b.ctx.aggregates[colPos].Typ,
@@ -260,6 +271,12 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 	colPos := int32(len(b.ctx.aggregates))
 	astStr := semanticAstKey(astExpr)
 	b.ctx.aggregateByAst[astStr] = colPos
+	if funcName == NameGroupConcat {
+		if b.ctx.groupConcatByExpr == nil {
+			b.ctx.groupConcatByExpr = make(map[*tree.FuncExpr]int32)
+		}
+		b.ctx.groupConcatByExpr[astExpr] = colPos
+	}
 	b.ctx.aggregates = append(b.ctx.aggregates, expr)
 
 	return &plan.Expr{
