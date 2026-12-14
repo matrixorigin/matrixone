@@ -142,6 +142,19 @@ select id, hex(right(coalesce(if(id = 2, '你a', null), x, invalid_bytes), 2)) a
 select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
 -- An explicit binary declaration has the same byte semantics after merging.
 select id, hex(left(coalesce(cast(x as binary(4)), invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
+-- CTAS preserves the capacity of reselected text and the materialized byte bound.
+create table reselected_blob_hex as select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'reselected_blob_hex' and column_name = 'h';
+select id, h from reselected_blob_hex order by id;
+drop table reselected_blob_hex;
+create table forwarded_blob_hex as select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d) e;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'forwarded_blob_hex' and column_name = 'h';
+select id, h from forwarded_blob_hex order by id;
+drop table forwarded_blob_hex;
+create table materialized_blob_hex as select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'materialized_blob_hex' and column_name = 'h';
+select id, h from materialized_blob_hex order by id;
+drop table materialized_blob_hex;
 -- Equal-rank binary columns own conditional declarations before another selector.
 select id, char_length(coalesce(if(id = 2, bin, txt), '')),
        hex(left(coalesce(if(id = 2, bin, txt), ''), 1)),

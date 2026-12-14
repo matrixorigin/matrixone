@@ -1252,13 +1252,17 @@ func containsVolatileFunction(expr *plan.Expr) bool {
 }
 
 func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPolicy bool) bool {
+	return containsVolatileFunctionWithScalarRefs(expr, allowCandidateAccessIntegerPolicy, false)
+}
+
+func containsVolatileFunctionWithScalarRefs(expr *plan.Expr, allowCandidateAccessIntegerPolicy, scalarAsRef bool) bool {
 	if expr == nil {
 		return true
 	}
 
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Sub:
-		return true
+		return !scalarAsRef || exprImpl.Sub == nil || exprImpl.Sub.Typ != plan.SubqueryRef_SCALAR
 	case *plan.Expr_F:
 		if exprImpl.F == nil || exprImpl.F.Func == nil {
 			return true
@@ -1273,7 +1277,7 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 			return true
 		}
 		for _, arg := range exprImpl.F.Args {
-			if containsVolatileFunctionImpl(arg, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionWithScalarRefs(arg, allowCandidateAccessIntegerPolicy, scalarAsRef) {
 				return true
 			}
 		}
@@ -1282,7 +1286,7 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 			return true
 		}
 		for _, item := range exprImpl.List.List {
-			if containsVolatileFunctionImpl(item, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionWithScalarRefs(item, allowCandidateAccessIntegerPolicy, scalarAsRef) {
 				return true
 			}
 		}

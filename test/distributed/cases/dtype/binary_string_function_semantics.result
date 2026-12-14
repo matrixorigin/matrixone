@@ -229,7 +229,7 @@ select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invali
 2  ¦  E4  𝄀
 3  ¦  E4
 select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d) e order by id;
-➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
 1  ¦  E4BDA0  𝄀
 2  ¦  E4  𝄀
 3  ¦  E4BDA0
@@ -249,7 +249,7 @@ select id, hex(right(coalesce(if(id = 2, '你a', null), x, invalid_bytes), 2)) a
 2  ¦  E4BDA061  ¦  E4  ¦  61A0BDE4  𝄀
 3  ¦  A061  ¦  E4  ¦  61A0BDE4
 select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
-➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
 1  ¦  E4BDA0  𝄀
 2  ¦  E4  𝄀
 3  ¦  E4BDA0
@@ -258,6 +258,36 @@ select id, hex(left(coalesce(cast(x as binary(4)), invalid_bytes), 1)) as h from
 1  ¦  E4  𝄀
 2  ¦  E4  𝄀
 3  ¦  E4
+create table reselected_blob_hex as select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'reselected_blob_hex' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select id, h from reselected_blob_hex order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4BDA0  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4BDA0
+drop table reselected_blob_hex;
+create table forwarded_blob_hex as select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d) e;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'forwarded_blob_hex' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select id, h from forwarded_blob_hex order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4BDA0  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4BDA0
+drop table forwarded_blob_hex;
+create table materialized_blob_hex as select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'materialized_blob_hex' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  2
+select id, h from materialized_blob_hex order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4
+drop table materialized_blob_hex;
 select id, char_length(coalesce(if(id = 2, bin, txt), '')),
 hex(left(coalesce(if(id = 2, bin, txt), ''), 1)),
 hex(reverse(coalesce(if(id = 2, bin, txt), ''))),

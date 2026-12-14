@@ -102,15 +102,19 @@ func isStaticBinaryString(expr *Expr) bool {
 // isMixedDomainCoalesce reports a binary-typed COALESCE that can return a
 // text value.
 func isMixedDomainCoalesce(expr *Expr) bool {
-	if funcName(expr) != "coalesce" || !isStaticBinaryString(expr) {
-		return false
-	}
-	for _, arg := range expr.GetF().Args {
+	for _, arg := range binaryCoalesceArgs(expr) {
 		if arg != nil && carriesTextValue(arg) {
 			return true
 		}
 	}
 	return false
+}
+
+func binaryCoalesceArgs(expr *Expr) []*Expr {
+	if funcName(expr) == "coalesce" && isStaticBinaryString(expr) {
+		return expr.GetF().Args
+	}
+	return nil
 }
 
 // carriesTextValue reports whether expr's value can have a text charset.
@@ -208,7 +212,7 @@ func (b *baseBinder) preserveProjectedTextHexWidth(expr *Expr) {
 		return
 	}
 	source := args[0].GetF().Args[0]
-	if !b.projectedMixedCoalesce(source) {
+	if !b.projectedMixedCoalesce(source, make(map[[2]int32]bool)) {
 		return
 	}
 	// With a BLOB source the slice bound above comes from the requested
@@ -226,48 +230,54 @@ func (b *baseBinder) preserveProjectedTextHexWidth(expr *Expr) {
 	}
 }
 
-func (b *baseBinder) projectedMixedCoalesce(source *Expr) bool {
-	// The optimizer can inline arbitrarily deep transparent projections.
-	// Track output identities to stop CTE back-references during rebinding.
-	visited := make(map[[2]int32]struct{})
-	for first := true; source != nil; first = false {
-		for next := forwardedArgument(source); next != nil; next = forwardedArgument(source) {
-			source = next
-		}
-		if first && b.stringSourceHasDeclarationBoundary(source, nil, nil) {
-			return false
-		}
-		if isMixedDomainCoalesce(source) {
-			return !containsVolatileFunction(source)
-		}
-		var nodeID, pos int32
-		if col := source.GetCol(); col != nil {
-			var ok bool
-			nodeID, ok = b.builder.tag2NodeID[col.RelPos]
-			if !ok {
-				return false
-			}
-			pos = col.ColPos
-		} else if sub := source.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR {
-			nodeID = sub.NodeId
-		} else {
-			return false
-		}
-		if nodeID < 0 || int(nodeID) >= len(b.builder.qry.Nodes) || pos < 0 {
-			return false
-		}
-		node := b.builder.qry.Nodes[nodeID]
-		if node == nil || node.NodeType != plan.Node_PROJECT || int(pos) >= len(node.ProjectList) {
-			return false
-		}
-		key := [2]int32{nodeID, pos}
-		if _, seen := visited[key]; seen {
-			return false
-		}
-		visited[key] = struct{}{}
-		source = node.ProjectList[pos]
+// projectedMixedCoalesce looks through the same forwarding functions and
+// COALESCE result arms as the rewrite, plus the projections that can expose
+// those values after binding. A declaration or explicit cast ends a branch.
+func (b *baseBinder) projectedMixedCoalesce(source *Expr, visiting map[[2]int32]bool) bool {
+	for next := forwardedArgument(source); next != nil; next = forwardedArgument(source) {
+		source = next
 	}
-	return false
+	if arms := binaryCoalesceArgs(source); len(arms) != 0 {
+		// Scalar subqueries become column references before distribution.
+		// Their projected values are checked separately when tracing the arms.
+		if containsVolatileFunctionWithScalarRefs(source, false, true) {
+			return false
+		}
+		for _, arm := range arms {
+			if arm != nil && (isStaticTextString(implicitStringSource(arm)) || b.projectedMixedCoalesce(arm, visiting)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var nodeID, pos int32
+	if col := source.GetCol(); col != nil {
+		var ok bool
+		nodeID, ok = b.builder.tag2NodeID[col.RelPos]
+		if !ok {
+			return false
+		}
+		pos = col.ColPos
+	} else if sub := source.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR {
+		nodeID = sub.NodeId
+	} else {
+		return false
+	}
+	if nodeID < 0 || int(nodeID) >= len(b.builder.qry.Nodes) || pos < 0 {
+		return false
+	}
+	node := b.builder.qry.Nodes[nodeID]
+	if node == nil || node.NodeType != plan.Node_PROJECT || int(pos) >= len(node.ProjectList) {
+		return false
+	}
+	key := [2]int32{nodeID, pos}
+	if visiting[key] || b.stringSourceHasDeclarationBoundary(source, nil, nil) {
+		return false
+	}
+	visiting[key] = true
+	defer delete(visiting, key)
+	return b.projectedMixedCoalesce(node.ProjectList[pos], visiting)
 }
 
 // textDomainRewriter distributes consumers of mixed-domain COALESCE values.

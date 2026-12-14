@@ -165,6 +165,14 @@ func TestCoalesceTextDomainProjectedBlobSliceHexMetadata(t *testing.T) {
 				{"x", project(mixed+" limit 3", 0), 2},
 				{"x", project(mixed+" limit 3", 8), 2},
 				{"x", project(binary, 8), 2},
+				{"coalesce(x, cast(X'FF' as binary))", project(mixed, 0), 8},
+				{"coalesce(cast(X'FF' as binary), lower(x))", project(mixed, 8), 8},
+				{"coalesce(coalesce(lower(x), cast(X'FE' as binary)), cast(X'FF' as binary))", project(mixed, 8), 8},
+				{"coalesce(" + scalar + ", cast(X'FF' as binary))", "", 8},
+				{"coalesce(lower(x), cast(X'FF' as binary))", project(mixed+" limit 3", 8), 2},
+				{"coalesce(cast(x as binary(20)), cast(X'FF' as binary))", project(mixed, 8), 2},
+				{"coalesce(x, cast(X'FF' as binary))", project(binary, 8), 2},
+				{"coalesce(x, cast(uuid() as binary))", project(mixed, 0), 2},
 			} {
 				sql := "select hex(" + fmt.Sprintf(slice, tc.input) + ")" + tc.from
 				result := rootProjection(t, buildTextDomainPlan(t, sql))[0]
