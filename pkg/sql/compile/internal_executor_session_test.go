@@ -144,7 +144,11 @@ func TestInternalNoopUpdateAndCompileReuse(t *testing.T) {
 
 func TestFoundRowsCompilePoolReset(t *testing.T) {
 	c := allocateNewCompile(newIssue27261Process(t))
-	c.SetClientFoundRows(true)
+	opt := executor.StatementOption{}.WithKeepAutoIncrement(42, 7)
+	(&txnExecutor{}).configureCompile(c, "delete from t", opt)
+	require.True(t, c.clientFoundRows)
+	require.Equal(t, uint64(42), c.keepAutoIncrement)
+	require.Equal(t, uint32(7), c.keepAutoIncrementEpoch)
 	c.updateChanged = &atomic.Uint64{}
 	c.insertCounts.source = &atomic.Uint64{}
 	pool := &singleCompilePool{}
@@ -153,6 +157,8 @@ func TestFoundRowsCompilePoolReset(t *testing.T) {
 	defer next.Release()
 	require.Same(t, c, next)
 	require.False(t, next.clientFoundRows)
+	require.Zero(t, next.keepAutoIncrement)
+	require.Zero(t, next.keepAutoIncrementEpoch)
 	require.Nil(t, next.updateChanged)
 	require.Zero(t, next.insertCounts)
 }

@@ -37,12 +37,13 @@ func TestCountReplaceInserts(t *testing.T) {
 	}
 	all, err := vector.NewConstFixed(typ, int32(3), 2, proc.Mp())
 	require.NoError(t, err)
-	var batches []*batch.Batch
-	for _, keys := range []*vector.Vector{mixed, all, vector.NewConstNull(typ, 4, proc.Mp())} {
+	inputs := []*vector.Vector{mixed, all, vector.NewConstNull(typ, 4, proc.Mp())}
+	batches := make([]*batch.Batch, len(inputs))
+	for i, keys := range inputs {
 		b := batch.NewWithSize(1)
 		b.Vecs[0] = keys
 		b.SetRowCount(keys.Length())
-		batches = append(batches, b)
+		batches[i] = b
 	}
 	child := colexec.NewMockOperator().WithBatchs(batches)
 	defer child.Free(proc, false, nil)

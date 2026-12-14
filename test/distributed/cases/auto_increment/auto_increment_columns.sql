@@ -493,4 +493,11 @@ alter table issue_23143_copy_auto_increment change column copied_payload label v
 insert into issue_23143_copy_auto_increment(payload, label) values (3, 'after-copy');
 select count(*) = 2 as copied_rows_preserved, max(id) = 1002 as source_allocator_preserved from issue_23143_copy_auto_increment;
 select payload, label from issue_23143_copy_auto_increment order by payload;
+
+-- #30466: an explicit COPY reset can go below deleted IDs while retaining live rows.
+insert into issue_23143_copy_auto_increment(id, payload) values (7, 4);
+delete from issue_23143_copy_auto_increment where id >= 1000;
+alter table issue_23143_copy_auto_increment change column id new_id bigint unsigned not null auto_increment, auto_increment = 500;
+insert into issue_23143_copy_auto_increment(payload) values (5);
+select new_id from issue_23143_copy_auto_increment order by new_id;
 drop table issue_23143_copy_auto_increment;

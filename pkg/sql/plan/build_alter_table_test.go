@@ -78,6 +78,8 @@ func TestAlterTableAutoIncrementPlan(t *testing.T) {
 		{sql: `ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 0;`, wantOffset: 0},
 		{sql: `ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 100, ALGORITHM = COPY;`, wantOffset: 99, wantCopy: true},
 		{sql: `ALTER TABLE constraint_test.auto_incr_t ADD COLUMN c int, AUTO_INCREMENT = 100;`, wantOffset: 99, wantCopy: true},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t MODIFY COLUMN v BIGINT FIRST, AUTO_INCREMENT = 500;`, wantOffset: 499, wantCopy: true},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t CHANGE COLUMN v payload BIGINT, AUTO_INCREMENT = 500;`, wantOffset: 499, wantCopy: true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			p, err := buildSingleStmt(newAutoIncrementAlterOptimizer(), t, tc.sql)

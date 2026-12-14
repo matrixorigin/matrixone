@@ -2251,7 +2251,8 @@ func TestReviewCreatorResetEpoch(t *testing.T) {
 	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
 		defer cancel()
-		s := NewIncrService("", NewMemStore(), Config{CountPerAllocate: 10000}).(*service)
+		store := NewMemStore()
+		s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
 		defer s.Close()
 		def := newTestTableDef(1)
 		op, err := tc.New(ctx, timestamp.Timestamp{})
@@ -2264,6 +2265,14 @@ func TestReviewCreatorResetEpoch(t *testing.T) {
 		require.Equal(t, uint64(500), reviewInsertID[int64](t, ctx, s, op, 1, types.T_int64))
 		require.NoError(t, op.Commit(ctx))
 		require.Equal(t, uint32(1), s.getTableCache(0).epoch())
+
+		// A subsequent COPY can reclaim only the unissued suffix of the reset epoch.
+		cols, err := store.GetColumns(ctx, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, cols, 1)
+		require.Greater(t, cols[0].Offset, uint64(500))
+		require.Equal(t, cols[0].Offset, AlterCopyOffset(s, 0, 0, 0, cols[0].Offset))
+		require.Equal(t, uint64(500), AlterCopyOffset(s, 0, 1, 0, cols[0].Offset))
 		require.Equal(t, uint64(501), reviewInsertID[int64](t, ctx, s, nil, 1, types.T_int64))
 	})
 }

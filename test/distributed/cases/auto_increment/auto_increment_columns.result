@@ -848,4 +848,12 @@ select payload, label from issue_23143_copy_auto_increment order by payload;
 payload    label
 1    copied
 3    after-copy
+insert into issue_23143_copy_auto_increment(id, payload) values (7, 4);
+delete from issue_23143_copy_auto_increment where id >= 1000;
+alter table issue_23143_copy_auto_increment change column id new_id bigint unsigned not null auto_increment, auto_increment = 500;
+insert into issue_23143_copy_auto_increment(payload) values (5);
+select new_id from issue_23143_copy_auto_increment order by new_id;
+new_id
+7
+500
 drop table issue_23143_copy_auto_increment;
