@@ -966,7 +966,9 @@ apply to every phase:
   including on cancel.
 - **Gates.** Each migration phase must show no regression beyond noise. It is checked
   with focused aggexec microbenchmarks (BatchFill and BatchMerge per aggregate and
-  type) and TPC-H SF100 on the fast cores, compared with the parent commit.
+  type) and TPC-H SF50 on the fast cores, compared with the parent commit: per-query
+  warm time and peak CN memory. An aggregate that TPC-H does not run is measured on
+  its own, against the parent commit.
 
 ## 7. Compatibility
 
