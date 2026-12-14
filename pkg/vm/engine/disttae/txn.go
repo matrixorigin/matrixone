@@ -3099,6 +3099,7 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 			txn.Lock()
 			primary := txn.compactionErr
 			txn.Unlock()
+			const cleanupNote = "failed to delete unpublished rewrites (see CN log)"
 			if original, ok := primary.(*moerr.Error); ok && rollbackErr == nil {
 				// The frontend returns the rollback error and classifies it
 				// by concrete type. Do not wrap or mutate the original.
@@ -3107,10 +3108,14 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 				if detail != "" {
 					detail += "; "
 				}
-				annotated.SetDetail(detail + "failed to delete unpublished rewrites (see CN log)")
+				annotated.SetDetail(detail + cleanupNote)
 				rollbackErr = &annotated
+			} else if primary != nil {
+				// MySQL uses errors.As. A cleanup moerr would supply the
+				// error code for an otherwise untyped storage failure.
+				rollbackErr = errors.Join(primary, rollbackErr, errors.New(cleanupNote))
 			} else {
-				rollbackErr = errors.Join(primary, rollbackErr, cleanupErr)
+				rollbackErr = errors.Join(rollbackErr, cleanupErr)
 			}
 		}
 		txn.unpublishedRewrites = nil

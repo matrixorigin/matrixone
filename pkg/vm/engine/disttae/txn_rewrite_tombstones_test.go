@@ -147,6 +147,25 @@ func (f *rewriteGCWitness) Delete(ctx context.Context, names ...string) error {
 }
 
 func TestRewriteRollbackPreservesPrimaryError(t *testing.T) {
+	t.Run("MO error", func(t *testing.T) {
+		primary := moerr.NewTxnWriteConflict(t.Context(), "rewrite conflict")
+		primary.SetDetail("original detail")
+		err := rollbackWithFailedRewriteCleanup(t, primary)
+		require.True(t, moerr.IsMoErrCode(err, primary.ErrorCode()), "lost rewrite error: %v", err)
+		require.Equal(t, "original detail", primary.Detail())
+	})
+	t.Run("raw storage error", func(t *testing.T) {
+		primary := errors.New("ambiguous rewrite upload")
+		err := rollbackWithFailedRewriteCleanup(t, primary)
+		require.ErrorIs(t, err, primary)
+		var me *moerr.Error
+		require.False(t, errors.As(err, &me), "MySQL must not select the cleanup code: %v", err)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+func rollbackWithFailedRewriteCleanup(t *testing.T, primary error) error {
+	t.Helper()
 	ctx := t.Context()
 	op, closeOp := client.NewTestTxnOperator(ctx)
 	t.Cleanup(closeOp)
@@ -154,8 +173,6 @@ func TestRewriteRollbackPreservesPrimaryError(t *testing.T) {
 		server := colexec.NewServer("")
 		t.Cleanup(func() { runtime.ServiceRuntime("").CompareAndDeleteGlobalVariables(runtime.ColexecServer, server) })
 	}
-	primary := moerr.NewTxnWriteConflict(ctx, "rewrite conflict")
-	primary.SetDetail("original detail")
 	fs := &retryLoadCleanupFileService{FileService: newCleanFS(t), failures: 3}
 	txn := &Transaction{
 		engine:              &Engine{fs: fs},
@@ -168,10 +185,9 @@ func TestRewriteRollbackPreservesPrimaryError(t *testing.T) {
 	require.Equal(t, int32(3), fs.calls)
 	require.True(t, txn.removed)
 	require.Empty(t, txn.unpublishedRewrites)
-	require.True(t, moerr.IsMoErrCode(err, primary.ErrorCode()), "lost rewrite error: %v", err)
 	require.ErrorContains(t, err, primary.Error())
 	require.ErrorContains(t, err, "delete unpublished")
-	require.Equal(t, "original detail", primary.Detail())
+	return err
 }
 
 func TestCloneRewriteFailureRequiresFullRollback(t *testing.T) {
