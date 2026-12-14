@@ -14,6 +14,10 @@ directory. SQL decoding uses the standard library reader.
 
 The opt-in `COMPRESS_V2()` uses level 6 of klauspost/compress v1.18.7 and
 the same frame. A dependency update must verify its exact output against
-the released V2 bytes. `UNCOMPRESS_V2()` reads a complete raw stream with
-a decoded size limit of 64 MiB. It returns a BLOB, or NULL for invalid
-input. The SQL registry holds the published IDs and overload assignments.
+the released V2 bytes. Both decoders read the complete raw stream with
+a decoded size limit of 64 MiB and return NULL for malformed frames.
+`UNCOMPRESS()` returns VARCHAR and `UNCOMPRESS_V2()` returns BLOB.
+Previously, a partial read could make valid multi-block inputs return NULL.
+Recompute any persisted expression values that depended on this behavior
+and rebuild their indexes before relying on them after upgrade.
+The SQL registry holds the published IDs and overload assignments.

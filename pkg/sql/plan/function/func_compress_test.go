@@ -74,18 +74,28 @@ func TestSQLCompressionFrames(t *testing.T) {
 			for row, raw := range corpus {
 				require.NoError(t, vector.AppendBytes(input, raw, row == len(corpus)-1, proc.Mp()))
 			}
-			encoded := compressionResult(t, proc, tc.encode, input)
-			decoded := compressionResult(t, proc, UncompressV2, encoded)
+			encoded := compressionResult(t, proc, tc.encode, input, types.T_blob.ToType())
 			require.Equal(t, len(corpus), encoded.Length())
-			require.Equal(t, len(corpus), decoded.Length())
 			for row, hash := range tc.hashes {
 				require.False(t, encoded.IsNull(uint64(row)), "row %d", row)
 				require.Equal(t, hash, fmt.Sprintf("%x", sha256.Sum256(encoded.GetBytesAt(row))), "row %d", row)
-				require.False(t, decoded.IsNull(uint64(row)), "row %d", row)
-				require.True(t, bytes.Equal(corpus[row], decoded.GetBytesAt(row)), "row %d", row)
 			}
 			require.True(t, encoded.IsNull(uint64(len(corpus)-1)))
-			require.True(t, decoded.IsNull(uint64(len(corpus)-1)))
+			for name, want := range map[string]types.T{"uncompress": types.T_varchar, "uncompress_v2": types.T_blob} {
+				arg := types.T_blob.ToType()
+				f, err := GetFunctionByName(t.Context(), name, []types.Type{arg})
+				require.NoError(t, err)
+				require.Equal(t, want, f.GetReturnType().Oid)
+				decoder, err := GetFunctionById(t.Context(), f.GetEncodedOverloadID())
+				require.NoError(t, err)
+				decoded := compressionResult(t, proc, decoder.newOp(), encoded, f.GetReturnType())
+				require.Equal(t, len(corpus), decoded.Length())
+				for row := range tc.hashes {
+					require.False(t, decoded.IsNull(uint64(row)), "%s row %d", name, row)
+					require.True(t, bytes.Equal(corpus[row], decoded.GetBytesAt(row)), "%s row %d", name, row)
+				}
+				require.True(t, decoded.IsNull(uint64(len(corpus)-1)))
+			}
 		})
 	}
 }
@@ -93,7 +103,7 @@ func TestSQLCompressionFrames(t *testing.T) {
 // Released COMPRESS(REPEAT('A', 40)).
 const releasedRepeatAFrame = "\x28\x00\x00\x00\x72\x24\x12\x00\x02\x00\x00\xff\xff"
 
-func TestUncompressV2RejectsMalformedFramesAndResets(t *testing.T) {
+func TestUncompressRejectsMalformedFramesAndResets(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	t.Cleanup(proc.Free)
 	input := vector.NewVec(types.T_blob.ToType())
@@ -118,7 +128,7 @@ func TestUncompressV2RejectsMalformedFramesAndResets(t *testing.T) {
 	} {
 		require.NoError(t, vector.AppendBytes(input, frame, false, proc.Mp()))
 	}
-	decoded := compressionResult(t, proc, UncompressV2, input)
+	decoded := compressionResult(t, proc, Uncompress, input, types.T_varchar.ToType())
 	require.Equal(t, input.Length(), decoded.Length())
 	for row := 0; row < input.Length()-1; row++ {
 		require.True(t, decoded.IsNull(uint64(row)), "row %d", row)
@@ -128,7 +138,7 @@ func TestUncompressV2RejectsMalformedFramesAndResets(t *testing.T) {
 	require.Equal(t, bytes.Repeat([]byte("A"), 40), decoded.GetBytesAt(last))
 }
 
-func TestUncompressV2ConstantRows(t *testing.T) {
+func TestUncompressConstantRows(t *testing.T) {
 	const rows = 3
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	t.Cleanup(proc.Free)
@@ -156,7 +166,7 @@ func TestUncompressV2ConstantRows(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, result.PreExtendAndReset(rows))
-			require.NoError(t, UncompressV2([]*vector.Vector{tc.input}, result, proc, rows, tc.mask))
+			require.NoError(t, Uncompress([]*vector.Vector{tc.input}, result, proc, rows, tc.mask))
 			out := result.GetResultVector()
 			require.Equal(t, rows, out.Length())
 			for row, isNull := range tc.nulls {
@@ -169,9 +179,9 @@ func TestUncompressV2ConstantRows(t *testing.T) {
 	}
 }
 
-func compressionResult(t *testing.T, proc *process.Process, fn executeLogicOfOverload, input *vector.Vector) *vector.Vector {
+func compressionResult(t *testing.T, proc *process.Process, fn executeLogicOfOverload, input *vector.Vector, typ types.Type) *vector.Vector {
 	t.Helper()
-	result := vector.NewFunctionResultWrapper(types.T_blob.ToType(), proc.Mp())
+	result := vector.NewFunctionResultWrapper(typ, proc.Mp())
 	t.Cleanup(result.Free)
 	require.NoError(t, result.PreExtendAndReset(input.Length()))
 	require.NoError(t, fn([]*vector.Vector{input}, result, proc, input.Length(), nil))

@@ -79,8 +79,9 @@ func compressVector(parameters []*vector.Vector, result vector.FunctionResultWra
 	}, selectList)
 }
 
-// UncompressV2 reads a complete V1 or V2 stream into a binary SQL value.
-func UncompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+// Uncompress decodes the shared frame. SQL overloads retain their distinct
+// result types (VARCHAR for UNCOMPRESS and BLOB for UNCOMPRESS_V2).
+func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	var src bytes.Reader
 	var dst bytes.Buffer
 	var reader io.ReadCloser
