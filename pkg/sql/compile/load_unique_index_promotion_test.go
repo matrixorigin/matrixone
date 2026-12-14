@@ -18,7 +18,12 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +37,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	mock_lock "github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
@@ -41,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -1225,6 +1232,93 @@ func TestLoadUniqueIndexPromotionRangesTransferOnce(t *testing.T) {
 			require.Nil(t, root.takeLoadPromotionRanges())
 		})
 	}
+}
+
+func TestLoadUniqueIndexPromotionReusesVerifiedS3Ranges(t *testing.T) {
+	if procs := runtime.GOMAXPROCS(0); procs < 2 {
+		runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(procs) })
+	}
+	const (
+		readers  = 2
+		partSize = 2 << 20 // Two 1 MiB proof segments per reader.
+		key      = "load/large.csv"
+		etag     = `"verified-csv"`
+	)
+	row := strings.Repeat("x", 252) + ",42\n"
+	body := strings.Repeat(row, readers*partSize/len(row))
+	var gets, currentProbes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bucket/"+key || (r.Method != http.MethodHead && r.Method != http.MethodGet) {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			gets.Add(1)
+			if r.Header.Get("If-Match") == etag && r.Header.Get("Range") == "bytes=0-0" && r.URL.Query().Get("versionId") == "" {
+				currentProbes.Add(1)
+			}
+		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("x-amz-version-id", "v1")
+		http.ServeContent(w, r, key, time.Time{}, strings.NewReader(body))
+	}))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	param := &tree.ExternParam{
+		ExParamConst: tree.ExParamConst{
+			ScanType: tree.S3, Format: tree.CSV, Filepath: key, CompressType: tree.NOCOMPRESS,
+			Tail: &tree.TailParameter{Fields: &tree.Fields{Terminated: &tree.Terminated{Value: ","}}},
+		},
+		ExParam: tree.ExParam{
+			Ctx: fileservice.WithSQLFileAccess(ctx, "sys", "moadmin"), Strict: true, ExternType: int32(plan.ExternType_LOAD),
+			S3Param: &tree.S3Parameter{Endpoint: server.URL, Region: "us-east-1", APIKey: "fixture", APISecret: "fixture-secret", Bucket: "bucket"},
+		},
+	}
+	cols := []*plan.ColDef{{Typ: plan.Type{Id: int32(types.T_text)}}, {Typ: plan.Type{Id: int32(types.T_int64)}}}
+	pn := newLoadUniqueIndexPromotionPlan()
+	node := pn.GetQuery().GetNodes()[0]
+	frontier := timestamp.Timestamp{PhysicalTime: 20}
+	installed := frontier.Next()
+	txnID := []byte("ranges-txn")
+	state := &loadUniqueIndexPromotionState{
+		phase: loadUniqueIndexPromotionEligible, logicalPlan: pn, frontier: frontier, installedSnapshot: installed,
+		txnID: txnID, targets: []loadUniqueIndexPromotionTarget{{rowTarget: pn.GetQuery().GetNodes()[1].LockTargets[1]}},
+	}
+	txnOp := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{
+		ID: txnID, Status: txn.TxnStatus_Active, Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_RC, SnapshotTS: installed,
+	}).AnyTimes()
+	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{Autocommit: true}).AnyTimes()
+	proc := testutil.NewProcess(t)
+	proc.Base.TxnOperator = txnOp
+	root := &Compile{proc: proc, pn: pn, loadUniqueIndexPromotion: state, loadUniqueIndexPromotionOwner: true}
+	size := int64(len(body))
+	want, err := root.readLoadFileOffsets(0, node, param, readers, size, cols, true)
+	require.NoError(t, err)
+	cut := int64(partSize + len(row))
+	require.Equal(t, []int64{0, cut, cut, -1}, want)
+	require.Greater(t, gets.Swap(0), int32(1))
+	require.Zero(t, currentProbes.Swap(0))
+
+	state.phase = loadUniqueIndexPromotionFenced
+	root.executionGeneration = 1
+	retry := &Compile{proc: proc, pn: pn, executionGeneration: 1}
+	retry.inheritLoadUniqueIndexPromotion(root)
+	root.bindLoadUniqueIndexPromotionSnapshot(retry, false)
+	retry.loadPromotionRangeRetry = root.takeLoadPromotionRanges()
+	require.NotNil(t, retry.loadPromotionRangeRetry)
+	got, err := retry.readLoadFileOffsets(0, node, param, readers, size, cols, true)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, int32(1), gets.Swap(0))
+	require.Equal(t, int32(1), currentProbes.Swap(0))
+
+	got, err = retry.readLoadFileOffsets(0, node, param, readers, size, cols, true)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Greater(t, gets.Load(), int32(1), "a consumed proof cannot skip planning again")
 }
 
 func TestLoadUniqueIndexPromotionRetryInvalidation(t *testing.T) {
