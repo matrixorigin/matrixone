@@ -374,6 +374,21 @@ func (builder *QueryBuilder) clearProjectGuard(projID int32) {
 	delete(builder.projectSpecialGuards, projID)
 }
 
+// markVectorRowFetchScan records scanID as the scan that fetches the rows of vector index
+// candidates through the candidate runtime filter.
+func (builder *QueryBuilder) markVectorRowFetchScan(scanID int32) {
+	if builder.vectorRowFetchScans == nil {
+		builder.vectorRowFetchScans = make(map[int32]struct{})
+	}
+	builder.vectorRowFetchScans[scanID] = struct{}{}
+}
+
+// isVectorRowFetchScan reports whether scanID fetches the rows of vector index candidates.
+func (builder *QueryBuilder) isVectorRowFetchScan(scanID int32) bool {
+	_, ok := builder.vectorRowFetchScans[scanID]
+	return ok
+}
+
 func (builder *QueryBuilder) isScanProtected(scanID int32) bool {
 	if builder == nil {
 		return false
@@ -738,6 +753,16 @@ func (builder *QueryBuilder) applyIndicesForFiltersAtPhase(nodeID int32, node *p
 	}
 	if builder.isScanProtected(node.NodeId) {
 		return nodeID, nil
+	}
+	if builder.isVectorRowFetchScan(node.NodeId) {
+		// The candidate runtime filter bounds this scan to the candidate rows; a join
+		// through a secondary index would replace that filter on the scan and read every
+		// row the filter matches. Only an index-only scan, which reads no base rows, may
+		// replace it.
+		prev := builder.indexOnlyAccess
+		builder.indexOnlyAccess = true
+		defer func() { builder.indexOnlyAccess = prev }()
+		return builder.applyIndicesForFiltersRegularIndexAtPhase(nodeID, node, colRefCnt, idxColMap, lateBaseStatsFinalized)
 	}
 
 	// 1. Master Index Check
@@ -1508,7 +1533,9 @@ func (builder *QueryBuilder) applyForceIndexHintToScan(scanNode *plan.Node, requ
 	if scanNode.TableDef == nil || len(scanNode.BindingTags) == 0 || scanNode.IndexScanInfo.IsIndexScan {
 		return scanNode.NodeId, nil
 	}
-	if builder.isScanProtected(scanNode.NodeId) {
+	// A vector row fetch reads the candidate rows by key; index hints apply to the
+	// query's other scans of the table.
+	if builder.isScanProtected(scanNode.NodeId) || builder.isVectorRowFetchScan(scanNode.NodeId) {
 		return scanNode.NodeId, nil
 	}
 	hintSet := builder.indexHintsByScan[scanNode.NodeId]
@@ -2225,6 +2252,10 @@ func checkVectorSearchMode(ctx context.Context, vecCtx *vectorSortContext, algo 
 		if !indexplugin.SupportsMembership(algo) && !indexplugin.SupportsIndexFilter(algo) {
 			return moerr.NewNotSupportedf(ctx, "mode=%s on index type %s", mode, algo)
 		}
+	case ivfIterativeFilterMode:
+		if algo != catalog.MoIndexIvfFlatAlgo.ToString() {
+			return moerr.NewNotSupportedf(ctx, "mode=%s on index type %s", mode, algo)
+		}
 	}
 	if err := indexplugin.CheckInternalTopK(ctx, algo, vecCtx.rankOption.Itopk, vecCtx.rankOption.MaxItopk); err != nil {
 		return err
@@ -2770,7 +2801,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		len(indexes) >= 2 && len(indexes) <= len(sampleGroup)
 	prefixEvaluationChecked, prefixEvaluationSafe := false, false
 	deferPrefixCandidate := func(candidate regularIndexAccessCandidate) {
-		if deferred != nil || ignoreStats || preferSortedScan || !costCtx.valid ||
+		if deferred != nil || builder.indexOnlyAccess || ignoreStats || preferSortedScan || !costCtx.valid ||
 			candidate.shape != encodedRegularIndexCostBackfill || candidate.filterType != EqualIndexCondition ||
 			len(candidate.filterIdx) == 0 || len(node.OrderBy) != 0 || node.Limit != nil || node.Offset != nil || builder.isReusablePlan() {
 			return
@@ -2786,6 +2817,9 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		deferred = &candidateCopy
 	}
 	consider := func(candidate regularIndexAccessCandidate, affectsFallback bool) (bool, error) {
+		if builder.indexOnlyAccess && candidate.shape != encodedRegularIndexCostIndexOnly {
+			return true, nil
+		}
 		prefixCandidate := false
 		for _, pos := range candidate.filterIdx {
 			if !costCtx.filterFacts[pos].logicalPrefix {
@@ -3185,7 +3219,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		}
 	}
 
-	if preferSortedScan {
+	if preferSortedScan || builder.indexOnlyAccess {
 		return nodeID, nil
 	}
 	// Spatial backfill keeps its established policy; it is outside the regular
@@ -6695,7 +6729,7 @@ func (builder *QueryBuilder) applyIndicesForJoins(nodeID int32, node *plan.Node,
 	if leftChild.NodeType != plan.Node_TABLE_SCAN {
 		return nodeID, nil
 	}
-	if builder.isScanProtected(leftChild.NodeId) {
+	if builder.isScanProtected(leftChild.NodeId) || builder.isVectorRowFetchScan(leftChild.NodeId) {
 		return nodeID, nil
 	}
 
@@ -7176,7 +7210,7 @@ func (builder *QueryBuilder) indexHintOwnerScan(nodeID int32) *plan.Node {
 
 func (builder *QueryBuilder) applyForcedJoinAccess(accessID int32) (int32, error) {
 	scan := builder.baseScanForIndexAccess(accessID)
-	if scan == nil || scan.TableDef == nil {
+	if scan == nil || scan.TableDef == nil || builder.isVectorRowFetchScan(scan.NodeId) {
 		return accessID, nil
 	}
 	// PRIMARY is represented by the base scan itself, not by TableDef.Indexes.

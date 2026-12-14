@@ -520,8 +520,13 @@ type QueryBuilder struct {
 	validationPrivilegeCarrierKeys map[string]struct{}
 	nameByColRef                   map[[2]int32]string
 	protectedScans                 map[int32]int
-	updateTargetScans              map[int32]struct{}
-	projectSpecialGuards           map[int32]*specialIndexGuard
+	// vectorRowFetchScans holds the base-table scans that fetch the rows of vector index
+	// candidates; a secondary index on such a scan may only replace it (index-only).
+	vectorRowFetchScans map[int32]struct{}
+	// indexOnlyAccess restricts the regular-index rewrite in progress to index-only scans.
+	indexOnlyAccess      bool
+	updateTargetScans    map[int32]struct{}
+	projectSpecialGuards map[int32]*specialIndexGuard
 	// projectAnchoredSorts holds Top-K SORT node ids that a PROJECT directly above them
 	// will anchor the vector rewrite on. applyIndices walks children first, so without
 	// this the SORT-anchored entry point would claim the classic
