@@ -127,7 +127,14 @@ func TestDatabaseRoutineSnapshotAcrossCatalogGC(t *testing.T) {
 	exec("restore database routines{snapshot='routines_past'}")
 	require.Equal(t, [][]string{{"1"}}, query("select id from routines.t", 1))
 	require.Equal(t, [][]string{{"1"}}, query("call routines.p()", 1))
-	require.Equal(t, [][]string{{"1"}}, query("select routines.f()", 1))
+	conn, err := tenant.Conn(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.ExecContext(t.Context(), "use routines")
+	require.NoError(t, err)
+	var restored int
+	require.NoError(t, conn.QueryRowContext(t.Context(), "select f()").Scan(&restored))
+	require.Equal(t, 1, restored)
 
 	exec("drop snapshot routines_past")
 	releaseCtx, cancelRelease := context.WithTimeout(t.Context(), 2*time.Minute)

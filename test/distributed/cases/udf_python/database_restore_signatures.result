@@ -1,0 +1,122 @@
+drop snapshot if exists udf_routine_restore_snapshot_point;
+drop database if exists udf_routine_restore_snapshot;
+create database udf_routine_restore_snapshot;
+use udf_routine_restore_snapshot;
+create table t(id int primary key);
+insert into t values (1);
+create function same_sig(x int) returns int language sql as 'select 17';
+create snapshot udf_routine_restore_snapshot_point for database udf_routine_restore_snapshot;
+drop function same_sig(int);
+create function same_sig(x int) returns int language python as 'def f(ctx,x): return 91' handler 'f';
+update t set id = 2;
+restore database udf_routine_restore_snapshot{snapshot='udf_routine_restore_snapshot_point'};
+invalid input: cannot restore SQL function same_sig: signature conflicts with an existing non-SQL function
+select id from t;
+id
+2
+select cast(same_sig(cast(1 as int)) as int) as v;
+v
+91
+select count(*) as heads from mo_catalog.mo_user_defined_function where db = 'udf_routine_restore_snapshot' and name = 'same_sig' and language = 'python';
+heads
+1
+drop function same_sig(int);
+create function same_sig(x bigint) returns int language python as 'def f(ctx,x): return 92' handler 'f';
+restore database udf_routine_restore_snapshot{snapshot='udf_routine_restore_snapshot_point'};
+use udf_routine_restore_snapshot;
+select id from t;
+id
+1
+select cast(same_sig(cast(1 as int)) as int) as v;
+v
+17
+select cast(same_sig(cast(1 as bigint)) as int) as v;
+v
+92
+restore database udf_routine_restore_snapshot{snapshot='udf_routine_restore_snapshot_point'};
+use udf_routine_restore_snapshot;
+select id from t;
+id
+1
+select cast(same_sig(cast(1 as int)) as int) as v;
+v
+17
+select cast(same_sig(cast(1 as bigint)) as int) as v;
+v
+92
+create or replace function same_sig(x int) returns int language sql as 'select 18';
+select cast(same_sig(cast(1 as int)) as int) as v;
+v
+18
+drop function same_sig(int);
+select cast(same_sig(cast(1 as bigint)) as int) as v;
+v
+92
+select count(*) as heads from mo_catalog.mo_user_defined_function where db = 'udf_routine_restore_snapshot' and name = 'same_sig';
+heads
+1
+drop function same_sig(bigint);
+drop snapshot udf_routine_restore_snapshot_point;
+drop database udf_routine_restore_snapshot;
+drop pitr if exists udf_routine_restore_pitr_point;
+drop database if exists udf_routine_restore_pitr;
+create database udf_routine_restore_pitr;
+use udf_routine_restore_pitr;
+create table t(id int primary key);
+insert into t values (1);
+create function same_sig(x int) returns int language sql as 'select 17';
+set time_zone = 'SYSTEM';
+create pitr udf_routine_restore_pitr_point for database udf_routine_restore_pitr range 1 'h';
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s');
+drop function same_sig(int);
+create function same_sig(x int) returns int language python as 'def f(ctx,x): return 91' handler 'f';
+update t set id = 2;
+restore database udf_routine_restore_pitr from pitr udf_routine_restore_pitr_point '{{routine_recovery_point}}';
+invalid input: cannot restore SQL function same_sig: signature conflicts with an existing non-SQL function
+select id from t;
+id
+2
+select cast(same_sig(cast(1 as int)) as int) as v;
+v
+91
+select count(*) as heads from mo_catalog.mo_user_defined_function where db = 'udf_routine_restore_pitr' and name = 'same_sig' and language = 'python';
+heads
+1
+drop function same_sig(int);
+create function same_sig(x bigint) returns int language python as 'def f(ctx,x): return 92' handler 'f';
+restore database udf_routine_restore_pitr from pitr udf_routine_restore_pitr_point '{{routine_recovery_point}}';
+use udf_routine_restore_pitr;
+select id from t;
+id
+1
+select cast(same_sig(cast(1 as int)) as int) as v;
+v
+17
+select cast(same_sig(cast(1 as bigint)) as int) as v;
+v
+92
+restore database udf_routine_restore_pitr from pitr udf_routine_restore_pitr_point '{{routine_recovery_point}}';
+use udf_routine_restore_pitr;
+select id from t;
+id
+1
+select cast(same_sig(cast(1 as int)) as int) as v;
+v
+17
+select cast(same_sig(cast(1 as bigint)) as int) as v;
+v
+92
+create or replace function same_sig(x int) returns int language sql as 'select 18';
+select cast(same_sig(cast(1 as int)) as int) as v;
+v
+18
+drop function same_sig(int);
+select cast(same_sig(cast(1 as bigint)) as int) as v;
+v
+92
+select count(*) as heads from mo_catalog.mo_user_defined_function where db = 'udf_routine_restore_pitr' and name = 'same_sig';
+heads
+1
+drop function same_sig(bigint);
+drop pitr udf_routine_restore_pitr_point;
+drop database udf_routine_restore_pitr;
