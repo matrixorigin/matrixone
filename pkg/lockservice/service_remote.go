@@ -117,11 +117,6 @@ var methodVersions = map[pb.Method]int64{
 }
 
 func (s *service) initRemote() {
-	if s.cfg.disconnectAfterRead > 0 {
-		s.cfg.RPC.BackendOptions = append(s.cfg.RPC.BackendOptions,
-			morpc.WithDisconnectAfterRead(s.cfg.disconnectAfterRead))
-	}
-
 	rpcClient, err := NewClient(s.cfg.ServiceID, s.cfg.RPC)
 	if err != nil {
 		panic(err)

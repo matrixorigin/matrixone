@@ -1169,10 +1169,7 @@ func TestS3FSSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
 		vectors[i].ReleaseReadResultOnError()
 	}
 	requireDecodeDrained(t, fs.decodedReads)
-	fs.diskCache.updatingPaths.L.Lock()
-	readersRemaining := len(fs.diskCache.updatingPaths.readGenerations)
-	fs.diskCache.updatingPaths.L.Unlock()
-	require.Zero(t, readersRemaining)
+	require.Zero(t, activeDiskCacheReadGenerations(fs.diskCache))
 }
 
 func TestS3FSSharedDecodeDiskFillFailureIsolation(t *testing.T) {
