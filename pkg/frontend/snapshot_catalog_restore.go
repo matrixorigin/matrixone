@@ -453,10 +453,6 @@ func routineCatalogCopyColumns(catalogName, sourceSchema, mode string) (ddl, tar
 // Revision history is not bounded by the distinct artifact publication budget.
 const restoredFunctionRevisionPageSize = 128
 
-func forEachRestoredFunctionRevision(ctx context.Context, bh BackgroundExec, columns string, count int, visit func(int, []string) error) error {
-	return forEachRestoredFunctionRevisionIn(ctx, bh, "", columns, count, visit)
-}
-
 // forEachRestoredFunctionRevisionIn pages the revisions whose function_id
 // satisfies scope, a SQL predicate; an empty scope means every revision.
 func forEachRestoredFunctionRevisionIn(ctx context.Context, bh BackgroundExec, scope, columns string, count int, visit func(int, []string) error) error {
