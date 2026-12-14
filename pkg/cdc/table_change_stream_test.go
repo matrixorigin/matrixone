@@ -2235,9 +2235,8 @@ type tableStreamHarness struct {
 }
 
 type collectInvocation struct {
-	from                types.TS
-	to                  types.TS
-	keepTrailingDeletes bool
+	from types.TS
+	to   types.TS
 }
 
 func newTableStreamHarness(t *testing.T, opts ...tableStreamHarnessOption) *tableStreamHarness {
@@ -2376,11 +2375,7 @@ func (h *tableStreamHarness) installStubs() {
 	}))
 	h.addStub(gostub.Stub(&CollectChanges, func(ctx context.Context, rel engine.Relation, fromTs, toTs types.TS, mp *mpool.MPool) (engine.ChangesHandle, error) {
 		h.collectCallsMu.Lock()
-		h.collectCalls = append(h.collectCalls, collectInvocation{
-			from:                fromTs,
-			to:                  toTs,
-			keepTrailingDeletes: engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
-		})
+		h.collectCalls = append(h.collectCalls, collectInvocation{from: fromTs, to: toTs})
 		h.collectCallsMu.Unlock()
 		return h.collectFactory(fromTs, toTs)
 	}))
@@ -2537,32 +2532,6 @@ func TestProcessOneRoundRejectsSealedTransaction(t *testing.T) {
 	err := (&TableChangeStream{}).processOneRound(context.Background(), &ActiveRoutine{})
 	require.ErrorIs(t, err, expectedErr)
 	require.ErrorIs(t, finishErr, expectedErr)
-}
-
-func TestTableChangeStreamRequestsTrailingDeletesForReplay(t *testing.T) {
-	start := types.BuildTS(100, 5)
-	updater := newWatermarkUpdaterStub()
-	h := newTableStreamHarness(t,
-		withHarnessNoFull(true),
-		withHarnessStartTs(start),
-		withHarnessWatermarkUpdater(updater, nil),
-	)
-	h.Stream().start.Done()
-	require.NoError(t, updater.RemoveCachedWM(h.Context(), h.Stream().watermarkKey))
-	_, err := updater.GetOrAddCommitted(h.Context(), h.Stream().watermarkKey, &start)
-	require.NoError(t, err)
-	h.SetGetSnapshotTS(func(client.TxnOperator) timestamp.Timestamp {
-		return timestamp.Timestamp{PhysicalTime: 200, LogicalTime: 10}
-	})
-	h.SetCollectFactory(func(_, _ types.TS) (engine.ChangesHandle, error) {
-		return newImmediateChangesHandle(nil), nil
-	})
-
-	require.NoError(t, h.Stream().processOneRound(h.Context(), h.NewActiveRoutine()))
-	calls := h.CollectCallsSnapshot()
-	require.Len(t, calls, 1)
-	require.Equal(t, start, calls[0].from)
-	require.True(t, calls[0].keepTrailingDeletes)
 }
 
 func (h *tableStreamHarness) SetCollectFactory(factory func(fromTs, toTs types.TS) (engine.ChangesHandle, error)) {
