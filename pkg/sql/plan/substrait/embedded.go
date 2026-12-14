@@ -48,7 +48,8 @@ type EmbeddedMORead struct {
 }
 
 // EmbeddedMOColumn retains both the post-scan logical contract and the
-// physical source identity needed to read the planning snapshot safely.
+// physical source identity needed to read the planning snapshot safely. Type
+// is the type the reader publishes, SiriusType of the scan output's type.
 type EmbeddedMOColumn struct {
 	Name       string
 	Type       planpb.Type
@@ -280,7 +281,8 @@ func embeddedMORead(node *planpb.Node, profile EmbeddedExportProfile) (EmbeddedM
 		}
 		names[output] = name
 		types[output] = typ
-		read.Columns[output] = EmbeddedMOColumn{Name: name, Type: outputTypes[output], PhysicalID: column.ColId, Sequence: column.Seqnum}
+		// The reader publishes a RuneX column as its text (SiriusType).
+		read.Columns[output] = EmbeddedMOColumn{Name: name, Type: SiriusType(outputTypes[output]), PhysicalID: column.ColId, Sequence: column.Seqnum}
 	}
 	schema := &spb.NamedStruct{Names: names, Struct: &spb.Type_Struct{Types: types, Nullability: spb.Type_NULLABILITY_REQUIRED}}
 	return read, schema, nil
