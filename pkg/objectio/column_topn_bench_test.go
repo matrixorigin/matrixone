@@ -43,9 +43,9 @@ func (f *topNBenchFS) Read(ctx context.Context, v *fileservice.IOVector) error {
 		e := &v.Entries[i]
 		f.ranges++
 		f.bytes += e.Size
-		original := e.ToCacheData
+		original := e.ToCacheData.Decode
 		if original != nil {
-			e.ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
+			e.ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
 				out, err := original(ctx, r, data, a)
 				if out != nil {
 					f.decoded += out.Capacity()
