@@ -30,20 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type aggregateBytesThenErrorReader struct {
-	data []byte
-	err  error
-}
-
-func (r *aggregateBytesThenErrorReader) Read(value []byte) (int, error) {
-	if len(r.data) == 0 {
-		return 0, r.err
-	}
-	n := copy(value, r.data)
-	r.data = r.data[n:]
-	return n, nil
-}
-
 type aggregateShortWriter struct {
 	shortCall int
 	calls     int

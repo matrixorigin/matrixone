@@ -520,17 +520,6 @@ func setNullsFromBoolVector(dst, v *vector.Vector, mp *mpool.MPool) error {
 	return nil
 }
 
-func (r *optSplitResult) getResultRealIndex(src int) (x, y int) {
-	x = src / r.optInformation.chunkSize
-	y = src % r.optInformation.chunkSize
-	return x, y
-}
-
-func (r *optSplitResult) updateNextAccessIdx(idx int) (x, y int) {
-	r.accessIdx1, r.accessIdx2 = r.getResultRealIndex(idx)
-	return r.accessIdx1, r.accessIdx2
-}
-
 func (r *optSplitResult) MergeAnotherEmpty(x, y int, anotherIsEmpty bool) {
 	r.bsFromEmptyList[x][y] = r.bsFromEmptyList[x][y] && anotherIsEmpty
 }
