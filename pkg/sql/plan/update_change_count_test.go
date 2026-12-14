@@ -134,6 +134,21 @@ func TestUpdateChangeCountProjection(t *testing.T) {
 				col := int(node.UpdateCountCtx.Column)
 				require.Less(t, col, len(node.ProjectList))
 				require.Equal(t, int32(types.T_uint64), node.ProjectList[col].Typ.Id)
+				if node.TableDef != nil {
+					continue // MULTI_UPDATE uses explicit column mappings.
+				}
+				// Positional writers must see exactly the OLD and SET slots.
+				parent := slices.IndexFunc(p.GetQuery().Nodes, func(n *Node) bool {
+					return slices.Contains(n.Children, node.NodeId)
+				})
+				require.GreaterOrEqual(t, parent, 0)
+				project := p.GetQuery().Nodes[parent].ProjectList
+				require.Len(t, project, col)
+				for i, expr := range project {
+					require.NotNil(t, expr.GetCol())
+					require.Equal(t, int32(i), expr.GetCol().ColPos)
+					require.Equal(t, node.ProjectList[i].Typ, expr.Typ)
+				}
 			}
 			require.Equal(t, wantOwners, owners)
 		})

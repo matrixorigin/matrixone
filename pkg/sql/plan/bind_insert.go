@@ -45,8 +45,8 @@ func (bc *BindContext) bindInsertRoleRules(stmt *tree.Insert) {
 	}
 }
 
-// Negative values identify unweighted stages of INSERT IGNORE and REPLACE.
-// LOCK and SINK owners identify a concrete non-negative weight column.
+// Negative values identify unweighted DML stages. Non-negative UPDATE
+// count columns identify a projected change weight.
 const (
 	CountSourceRows int32 = -1 - iota
 	CountAfterChecks

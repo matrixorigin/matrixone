@@ -280,6 +280,9 @@ func buildRepeatedRoleBranches(
 	}
 	sinkNode := builder.qry.Nodes[sink]
 	sinkNode.Children[0] = expanded
+	// The shared source has one row per present (alias, RowID), before
+	// IGNORE can reject a write or multiple roles share a physical writer.
+	sinkNode.UpdateCountCtx = &planpb.UpdateCountCtx{Column: CountSourceRows}
 	sinkNode.BindingTags[0] = expandedTag
 	sinkNode.ProjectList = getProjectionByLastNodeWithTag(builder, expanded, expandedTag)
 	builder.tag2NodeID[expandedTag] = sink

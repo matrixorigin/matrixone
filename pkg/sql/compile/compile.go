@@ -6532,6 +6532,9 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 			return nil, moerr.NewInternalErrorNoCtx("recursive repeated UPDATE count source")
 		}
 		count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: c.addAffectedRows}
+		if node.UpdateCountCtx.Column == plan2.CountSourceRows {
+			count.Mode, count.Column = updateunique.CountRows, 0
+		}
 		count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 		rs.setRootOperator(count)
 		c.anal.isFirst = false
