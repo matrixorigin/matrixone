@@ -703,8 +703,8 @@ func (s *refreshableTaskStorage) UpdateCdcTaskSub(ctx context.Context, targetSta
 }
 
 func (s *refreshableTaskStorage) maybeRefresh(lastAddress *string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.mu.closed || lastAddress != s.mu.lastAddress {
 		return false
 	}

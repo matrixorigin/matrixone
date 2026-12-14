@@ -379,6 +379,44 @@ func TestRefreshTaskStorageCloseDuringLookup(t *testing.T) {
 	require.Equal(t, "s1", *s.mu.lastAddress)
 }
 
+func TestRefreshTaskStorageHeartbeatDuringCDCTransaction(t *testing.T) {
+	store, mock := newMockStorage(t)
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return "s1", nil },
+		NewFixedTaskStorageFactory(store),
+	).(*refreshableTaskStorage)
+	s.stopper.Stop() // Keep the refresh queued until we can check it.
+	defer func() {
+		require.NoError(t, s.Close())
+		require.NoError(t, mock.ExpectationsWereMet())
+	}()
+
+	mock.ExpectBegin()
+	newInsertDaemonTaskExpect(t, mock)
+	mock.ExpectCommit()
+	mock.ExpectClose()
+	dt := newCdcInfo(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan error, 1)
+	_, err := s.AddCDCTask(t.Context(), dt, func(context.Context, SqlExecutor) (int, error) {
+		// The transaction holds the holder's read lock until this callback returns.
+		go func() {
+			_, err := s.HeartbeatDaemonTask(ctx, []task.DaemonTask{dt})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			assert.ErrorIs(t, err, context.Canceled)
+			assert.Len(t, s.refreshC, 1)
+		case <-time.After(5 * time.Second):
+			t.Error("heartbeat waited for the concurrent CDC transaction")
+		}
+		return 1, nil
+	})
+	require.NoError(t, err)
+}
+
 func TestHeartbeatConflictDoesNotRefresh(t *testing.T) {
 	store, mock := newMockStorage(t)
 	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
