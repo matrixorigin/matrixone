@@ -33,6 +33,7 @@ import (
 
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -216,6 +217,8 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 					return nil, err
 				}
 			}
+			_, expand := plan2.DecodeGroupingSetExpandOption(n.ExtraOptions)
+			expand = expand && n.NodeType == plan.Node_PROJECT
 			switch n.NodeType {
 			case plan.Node_VALUE_SCAN, plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN:
 				if compileSource == nil {
@@ -241,6 +244,12 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 				if len(n.Children) != 1 {
 					return nil, moerr.NewInternalError(ctx, "dependent unary input")
 				}
+				if !expand {
+					break
+				}
+				// Expansion can produce several rows per input row and can
+				// also emit an empty grouping set at end of input.
+				fallthrough
 			default:
 				if len(kernelCompilers) == 0 {
 					return nil, moerr.NewNYIf(ctx, "dependent relational adapter %s", n.NodeType)
@@ -295,6 +304,12 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 				}
 				for j, e := range n.ProjectList {
 					roots[len(n.FilterList)+j] = &plan.Expr{Typ: e.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: int32(j)}}}
+				}
+			}
+			if expand {
+				// The native projection has already built the expanded row.
+				for j, e := range n.ProjectList {
+					roots[len(n.FilterList)+j] = plan2.GetColExpr(e.Typ, 0, int32(j))
 				}
 			}
 			if n.NodeType == plan.Node_AGG || n.NodeType == plan.Node_WINDOW || n.NodeType == plan.Node_SAMPLE || n.NodeType == plan.Node_TIME_WINDOW || n.NodeType == plan.Node_FILL {
@@ -956,6 +971,7 @@ func (e *Execution) Open(parent *process.Process, call *plan.DependentExpr, slot
 		return nil, err
 	}
 	r.existenceOnly = call.Reducer == plan.SubqueryRef_EXISTS || call.Reducer == plan.SubqueryRef_NOT_EXISTS
+	r.rejectNullLimit = call.Reducer == plan.SubqueryRef_SCALAR
 	if err = r.reserve(uint64(unsafe.Sizeof(invocation{})) + uint64(unsafe.Sizeof(batch.Batch{}))); err != nil {
 		_ = r.close(err)
 		child.CloseDependentProcess()
@@ -1038,7 +1054,11 @@ type region struct {
 	existenceOnly bool
 	// Recursive generations borrow explicitly admitted seed sources from
 	// the invocation root. They continue to own their private frontiers.
-	invocation   *region
+	invocation *region
+
+	// The scalar result LIMIT retains the NULL rejection from #28296.
+	rejectNullLimit bool
+
 	sources      []*sourceEdge
 	frontier     *sourceEdge
 	frontierStep int32
@@ -1337,11 +1357,20 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 				if err != nil || task != nil {
 					return vm.ContinuationStep{Child: task}, err
 				}
-				if value.Length() != 1 || value.IsNull(0) || value.GetType().Oid != types.T_uint64 {
+				if value.Length() != 1 || value.GetType().Oid != types.T_uint64 {
 					return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "invalid dependent limit bound")
 				}
-				v := vector.GetFixedAtNoTypeCheck[uint64](value, 0)
-				if c.boundPC == c.template.limitIndex {
+				isLimit := c.boundPC == c.template.limitIndex
+				// Ordinary pagination treats a NULL bound as zero.
+				var v uint64
+				if !value.IsNull(0) {
+					v = vector.GetFixedAtNoTypeCheck[uint64](value, 0)
+				} else if isLimit && r.rejectNullLimit &&
+					(c.template.node.NodeId == r.template.root ||
+						c.template.node.ExtraOptions == plan2.CorrelatedScalarResultLimit) {
+					return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "invalid dependent limit bound")
+				}
+				if isLimit {
 					c.limit = v
 				} else {
 					c.offset = v

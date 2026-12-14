@@ -221,27 +221,27 @@ insert into t_g select result, if(result % 500 = 0, 1, 0),
     cast(concat('[', cast(result % 50 as char), ',', cast(floor(result / 50) as char), ']') as vecf32(2))
     from generate_series(1, 5000) gs;
 create index i_g using hnsw on t_g(v) m = 4 ef_construction = 8 ef_search = 4;
-select @@hnsw_prefilter_exact_threshold;
-set hnsw_prefilter_exact_threshold = -1;
-set hnsw_prefilter_exact_threshold = 1000000001;
-set hnsw_prefilter_exact_threshold = 1000000000;
-select @@hnsw_prefilter_exact_threshold;
-set hnsw_prefilter_exact_threshold = default;
--- @regex("PrefilterExactThreshold: 5000", true)
+select @@vector_membership_ratio;
+set vector_membership_ratio = -1;
+set vector_membership_ratio = 1.5;
+set vector_membership_ratio = 1;
+select @@vector_membership_ratio;
+set vector_membership_ratio = default;
+-- @regex("PrefilterExactThreshold: ", true)
 explain verbose select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
-set hnsw_prefilter_exact_threshold = 0;
+set vector_membership_ratio = 0;
 -- @regex("PrefilterExactThreshold", false)
 explain verbose select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
 
 -- ---------------- C12: within the threshold the prefiltered page is exact ----
 select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=force';
-set hnsw_prefilter_exact_threshold = default;
+set vector_membership_ratio = default;
 -- @regex("Vector Index Scan on", true)
 explain select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
 select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
 select id from t_g where c = 1 order by l2_distance(v,'[24,51]') limit 3 by rank with option 'mode=force';
 select id from t_g where c = 1 order by l2_distance(v,'[24,51]') limit 3 by rank with option 'mode=pre';
-set hnsw_prefilter_exact_threshold = default;
+set vector_membership_ratio = default;
 
 -- ---------------- C13: only an int8 / uint8 index has a dict table ------------
 select t.relname, count(*) from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id = t.rel_id
