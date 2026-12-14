@@ -1633,6 +1633,13 @@ type alphaError struct {
 	err   error
 }
 
+// isCatalogOnlyRelation reports whether relations of this kind have a catalog
+// entry but no data. They have no statistics, and no primary key either, not
+// even a fake one: the TN panics when a CN subscribes to their logtail.
+func isCatalogOnlyRelation(kind string) bool {
+	return kind == catalog.SystemViewRel || kind == catalog.SystemGraphRel
+}
+
 func buildTablePairFromCache(
 	eng engine.Engine,
 	accId, dbId, tblId uint64,
@@ -1656,7 +1663,7 @@ func buildTablePairFromItem(
 		return
 	}
 
-	if item.Kind == "v" {
+	if isCatalogOnlyRelation(item.Kind) {
 		return
 	}
 
@@ -2349,7 +2356,7 @@ func (d *dynamicCtx) gamaInsertNewTables(
 			return
 		}
 
-		if strings.ToLower(string(val.([]byte))) == "v" {
+		if isCatalogOnlyRelation(strings.ToLower(string(val.([]byte)))) {
 			continue
 		}
 
