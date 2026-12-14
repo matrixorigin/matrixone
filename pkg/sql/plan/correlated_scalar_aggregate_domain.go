@@ -359,6 +359,13 @@ func correlatedScalarDomainExprSafe(expr *plan.Expr) bool {
 }
 
 func correlatedScalarDomainPredicateSafe(expr *plan.Expr) bool {
+	return scalarPredicateSafe(expr, true)
+}
+
+// Domain predicates repeat a comparison already required by the outer query.
+// An eager input can run even when the branch is skipped, so its conversions
+// must also be error-free for every possible parameter value.
+func scalarPredicateSafe(expr *plan.Expr, allowBoundIntegerCast bool) bool {
 	if expr == nil || !correlatedScalarDomainRepeatableExpr(expr) {
 		return false
 	}
@@ -376,11 +383,11 @@ func correlatedScalarDomainPredicateSafe(expr *plan.Expr) bool {
 	case function.LOWER, function.UPPER, function.LENGTH, function.LENGTH_UTF8, function.REVERSE:
 		// These operations are total on strings. Their operands may still fail.
 		return hasNonNilFunctionArgs(fn, 1) && types.T(fn.Args[0].Typ.Id).IsMySQLString() &&
-			correlatedScalarDomainPredicateSafe(fn.Args[0])
+			scalarPredicateSafe(fn.Args[0], allowBoundIntegerCast)
 	case function.IN, function.NOT_IN:
 		// A bound list of text literals can contain the same widening casts
 		// as an equality. Keep nonconstant lists out of the copied input.
-		if !hasNonNilFunctionArgs(fn, 2) || !correlatedScalarDomainPredicateSafe(fn.Args[0]) {
+		if !hasNonNilFunctionArgs(fn, 2) || !scalarPredicateSafe(fn.Args[0], allowBoundIntegerCast) {
 			return false
 		}
 		if list := fn.Args[1].GetList(); list != nil {
@@ -394,21 +401,25 @@ func correlatedScalarDomainPredicateSafe(expr *plan.Expr) bool {
 		return fn.Args[1].GetVec() != nil
 	case function.CAST:
 		if integerComparisonPromotion(expr) {
-			return correlatedScalarDomainPredicateSafe(fn.Args[0])
+			return scalarPredicateSafe(fn.Args[0], allowBoundIntegerCast)
 		}
 		if !hasNonNilFunctionArgs(fn, 2) || fn.Args[0].GetP() == nil || fn.Args[1].GetT() == nil {
 			return false
 		}
-		// Bound comparison parameters are fixed for this execution.
+		// A parameter is stable for one execution, but text can fail integer
+		// conversion. Proven integer widenings were handled above.
 		target := types.T(expr.Typ.Id)
-		return target.IsInteger() || overload == 0 && target == types.T_varchar &&
+		if target.IsInteger() {
+			return allowBoundIntegerCast
+		}
+		return overload == 0 && target == types.T_varchar &&
 			types.T(fn.Args[0].Typ.Id) == types.T_text && expr.Typ.Width == types.MaxVarcharLen
 	}
 	if !paginationBooleanOperator(fn.Func.ObjName) {
 		return false
 	}
 	for _, arg := range fn.Args {
-		if !correlatedScalarDomainPredicateSafe(arg) {
+		if !scalarPredicateSafe(arg, allowBoundIntegerCast) {
 			return false
 		}
 	}

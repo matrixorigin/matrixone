@@ -101,7 +101,7 @@ alter table atomic_table_12 add index key1(c1);
 alter table atomic_table_12 alter index key1 visible;
 show create table atomic_table_12;
 Table    Create Table
-atomic_table_12    CREATE TABLE `atomic_table_12` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n)
+atomic_table_12    CREATE TABLE `atomic_table_12` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 commit;
 show create table atomic_table_12;
 Table    Create Table
@@ -118,7 +118,7 @@ alter table atomic_table_12_1 add index key1(c1);
 alter table atomic_table_12_1 alter index key1 visible;
 show create table atomic_table_12_1;
 Table    Create Table
-atomic_table_12_1    CREATE TABLE `atomic_table_12_1` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n)
+atomic_table_12_1    CREATE TABLE `atomic_table_12_1` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 rollback;
 show create table atomic_table_12_1;
 Table    Create Table
@@ -136,7 +136,7 @@ begin;
 alter table atomic_table_13 add constraint ffa foreign key f_a(c1) references atomic_table_12_2(c1);
 show create table atomic_table_12_2;
 Table    Create Table
-atomic_table_12_2    CREATE TABLE `atomic_table_12_2` (\n  `c1` int NOT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  PRIMARY KEY (`c1`)\n)
+atomic_table_12_2    CREATE TABLE `atomic_table_12_2` (\n  `c1` int NOT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  PRIMARY KEY (`c1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into atomic_table_13 values (8,"h");
 select * from atomic_table_13;
 c1    c2
@@ -199,7 +199,7 @@ begin;
 alter table atomic_table_12_5 drop index key1;
 show create table atomic_table_12_5;
 Table    Create Table
-atomic_table_12_5    CREATE TABLE `atomic_table_12_5` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  KEY `key1` (`c1`)\n)
+atomic_table_12_5    CREATE TABLE `atomic_table_12_5` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  KEY `key1` (`c1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from atomic_table_12_5;
 c1    c2
 3    a
@@ -295,7 +295,7 @@ alter table atomic_table_18 add index key1(c1);
 alter table atomic_table_18 alter index key1 visible;
 show create table atomic_table_18;
 Table    Create Table
-atomic_table_18    CREATE TABLE `atomic_table_18` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n)
+atomic_table_18    CREATE TABLE `atomic_table_18` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 rollback;
 show create table atomic_table_18;
 Table    Create Table
