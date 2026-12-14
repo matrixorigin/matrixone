@@ -4401,49 +4401,43 @@ func buildPlanWithPrepareMode(
 				isPrepareStmt = isPrepareStmt || prefix == "execute " || prefix == "prepare "
 			}
 		}
-		// Handle specific statement types
-		if s, ok := stmt.(*tree.Insert); ok {
-			if _, ok := s.Rows.Select.(*tree.ValuesClause); ok {
-				ret, err = plan2.BuildPlanWithExecutionOwner(ctx, stmt, isPrepareStmt, nil, execOwner)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-
-		if ret != nil {
-			ret.IsPrepare = isPrepareStmt
-			if forcePrepare {
-				err = plan2.NormalizePrepareParamRefs(reqCtx, ret)
-			}
-			return ret, err
-		}
-
 		if probe := viewSchemaModeProbeForSession(reqCtx, ses); probe != nil {
 			ctx.SetContext(plan2.WithViewSchemaModeProbe(ctx.GetContext(), probe))
 			defer func() {
 				ctx.SetContext(plan2.WithViewSchemaModeProbe(ctx.GetContext(), nil))
 			}()
 		}
-		// Default handling of various statements
-		switch stmt := stmt.(type) {
-		case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement,
-			*tree.Update, *tree.Delete, *tree.Insert, *tree.MultiInsert,
-			*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns, *tree.ShowColumnNumber,
-			*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex, *tree.ShowIndexIgnored, *tree.ShowIndexStatus,
-			*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
-			opt := plan2.NewBaseOptimizer(ctx)
-			var optimized *plan2.Query
-			optimized, err = opt.OptimizeWithExecutionOwner(stmt, isPrepareStmt, planningInput, execOwner)
-			if err == nil {
-				ret = &plan2.Plan{
-					Plan: &plan2.Plan_Query{
-						Query: optimized,
-					},
-				}
+
+		// Handle specific statement types
+		valuesInsert := false
+		if s, ok := stmt.(*tree.Insert); ok {
+			if _, ok := s.Rows.Select.(*tree.ValuesClause); ok {
+				valuesInsert = true
+				ret, err = plan2.BuildPlanWithExecutionOwner(ctx, stmt, isPrepareStmt, nil, execOwner)
 			}
-		default:
-			ret, err = plan2.BuildPlanWithExecutionOwner(ctx, stmt, isPrepareStmt, planningInput, execOwner)
+		}
+
+		if !valuesInsert {
+			// Default handling of various statements
+			switch stmt := stmt.(type) {
+			case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement,
+				*tree.Update, *tree.Delete, *tree.Insert, *tree.MultiInsert,
+				*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns, *tree.ShowColumnNumber,
+				*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex, *tree.ShowIndexIgnored, *tree.ShowIndexStatus,
+				*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+				opt := plan2.NewBaseOptimizer(ctx)
+				var optimized *plan2.Query
+				optimized, err = opt.OptimizeWithExecutionOwner(stmt, isPrepareStmt, planningInput, execOwner)
+				if err == nil {
+					ret = &plan2.Plan{
+						Plan: &plan2.Plan_Query{
+							Query: optimized,
+						},
+					}
+				}
+			default:
+				ret, err = plan2.BuildPlanWithExecutionOwner(ctx, stmt, isPrepareStmt, planningInput, execOwner)
+			}
 		}
 		if errors.Is(err, plan2.ErrViewSchemaSwitchToDerived) {
 			ret, err = buildDerivedViewSchemaPlan(reqCtx, ses, ctx, stmt, isPrepareStmt, planningInput)

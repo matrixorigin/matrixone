@@ -2133,3 +2133,10 @@ func TestViewSchemaRequestLegacyPeelExpansionSplit(t *testing.T) {
 		require.NotNil(t, plan)
 	})
 }
+
+func TestValidateViewSchemaStatementSupportedAdmitsMergeAndShowColumns(t *testing.T) {
+	require.NoError(t, validateViewSchemaStatementSupported(t.Context(), &tree.Merge{}))
+	require.NoError(t, validateViewSchemaStatementSupported(t.Context(), &tree.ShowColumns{}))
+	require.ErrorContains(t, validateViewSchemaStatementSupported(t.Context(), &tree.CreateTable{}), "view schema planning requires SELECT or CTAS")
+	require.ErrorContains(t, validateViewSchemaStatementSupported(t.Context(), &tree.DropTable{}), "view schema planning requires SELECT or CTAS")
+}

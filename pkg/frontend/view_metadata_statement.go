@@ -39,6 +39,13 @@ func viewSchemaModeProbeForSession(reqCtx context.Context, ses FeSession) plan.V
 	}
 }
 
+func viewAdmissionSurfaceForStatement(stmt tree.Statement) ViewAdmissionSurface {
+	if isShowColumnsStatement(stmt) {
+		return ViewAdmissionSurfaceShow
+	}
+	return ViewAdmissionSurfaceQuery
+}
+
 func buildDerivedViewSchemaPlan(
 	reqCtx context.Context,
 	ses FeSession,
@@ -54,7 +61,7 @@ func buildDerivedViewSchemaPlan(
 	if !ok || tcc == nil {
 		return nil, moerr.NewInternalError(reqCtx, "derived view schema planning requires a transaction compiler context")
 	}
-	return tcc.BuildPlanWithViewSchemaInput(reqCtx, stmt, isPrepare, planningInput, tcc.NewViewMetadataAuthorizer(ViewAdmissionSurfaceQuery))
+	return tcc.BuildPlanWithViewSchemaInput(reqCtx, stmt, isPrepare, planningInput, tcc.NewViewMetadataAuthorizer(viewAdmissionSurfaceForStatement(stmt)))
 }
 
 func buildDerivedViewSchemaPreparedPlan(
@@ -72,7 +79,7 @@ func buildDerivedViewSchemaPreparedPlan(
 	if !ok || tcc == nil {
 		return nil, moerr.NewInternalError(planning, "derived view schema prepared planning requires a transaction compiler context")
 	}
-	request := tcc.NewViewSchemaRequest(planning, tcc.NewViewMetadataAuthorizer(ViewAdmissionSurfaceQuery))
+	request := tcc.NewViewSchemaRequest(planning, tcc.NewViewMetadataAuthorizer(viewAdmissionSurfaceForStatement(stmt)))
 	defer request.Close()
 	return request.BuildPreparedExecutionPlan(stmt, bindings, values, compiler.GetProcess())
 }

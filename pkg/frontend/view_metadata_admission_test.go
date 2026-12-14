@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -487,6 +488,9 @@ type stubTableCreationWorkspace struct {
 func (w *stubTableCreationWorkspace) IsTableCreatedInTxn(tableID uint64) bool {
 	return w != nil && w.created[tableID]
 }
+func (w *stubTableCreationWorkspace) CatalogVisibility() (uint64, bool) {
+	return 1, true
+}
 
 type stubTxnOperator struct {
 	client.TxnOperator
@@ -499,6 +503,12 @@ func (op *stubTxnOperator) CloneSnapshotOp(timestamp.Timestamp) client.TxnOperat
 }
 func (op *stubTxnOperator) GetWorkspace() client.Workspace {
 	return op.ws
+}
+func (op *stubTxnOperator) CatalogReadStamp() (client.CatalogReadStamp, error) {
+	return client.CatalogReadStamp{
+		Workspace: op.ws,
+		Snapshot:  timestamp.Timestamp{PhysicalTime: 10},
+	}, nil
 }
 
 type commitFailExecWrapper struct {
@@ -574,7 +584,8 @@ type stubLocalViewDatabase struct {
 	relFn func(ctx context.Context, name string, proc any) (engine.Relation, error)
 }
 
-func (d *stubLocalViewDatabase) IsSubscription(context.Context) bool { return d.isSub }
+func (d *stubLocalViewDatabase) GetDatabaseId(context.Context) string { return "100" }
+func (d *stubLocalViewDatabase) IsSubscription(context.Context) bool  { return d.isSub }
 func (d *stubLocalViewDatabase) Relation(ctx context.Context, name string, proc any) (engine.Relation, error) {
 	return d.relFn(ctx, name, proc)
 }
@@ -583,10 +594,14 @@ type stubLocalViewRelation struct {
 	engine.Relation
 	tableID   uint64
 	logicalID uint64
+	tableDef  *plan.TableDef
 }
 
 func (r *stubLocalViewRelation) GetTableID(context.Context) uint64 { return r.tableID }
 func (r *stubLocalViewRelation) GetTableDef(context.Context) *plan.TableDef {
+	if r.tableDef != nil {
+		return r.tableDef
+	}
 	return &plan.TableDef{TblId: r.tableID, LogicalId: r.logicalID}
 }
 
@@ -1120,4 +1135,97 @@ func TestCandidateMatchesSubscriptionNamespaceEdges(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	_ = eng
+}
+
+func TestViewAdmissionSurfaceForStatement(t *testing.T) {
+	require.Equal(t, ViewAdmissionSurfaceShow, viewAdmissionSurfaceForStatement(&tree.ShowColumns{}))
+	require.Equal(t, ViewAdmissionSurfaceShow, viewAdmissionSurfaceForStatement(&tree.PrepareStmt{Stmt: &tree.ShowColumns{}}))
+	require.Equal(t, ViewAdmissionSurfaceShow, viewAdmissionSurfaceForStatement(&tree.ExplainStmt{Statement: &tree.ShowColumns{}}))
+	require.Equal(t, ViewAdmissionSurfaceQuery, viewAdmissionSurfaceForStatement(&tree.Merge{}))
+	require.Equal(t, ViewAdmissionSurfaceQuery, viewAdmissionSurfaceForStatement(&tree.Select{}))
+}
+
+func TestBuildPlanWithAuthorizationValuesInsertRoutesDerivedMode(t *testing.T) {
+	ses, _, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "root",
+		UserID:        0,
+		DefaultRole:   accountAdminRoleName,
+		DefaultRoleID: accountAdminRoleID,
+	})
+	ses.SetDatabaseName("app")
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{ws: &stubTableCreationWorkspace{}}
+
+	sinkDef := &plan.TableDef{
+		Name:      "sink",
+		DbName:    "app",
+		TblId:     101,
+		TableType: "r",
+		Cols: []*plan.ColDef{
+			{
+				Name: "a",
+				Typ:  plan.Type{Id: int32(types.T_int32), Width: 32},
+			},
+		},
+		Name2ColIndex: map[string]int32{"a": 0},
+	}
+	legacyViewDef := &plan.TableDef{
+		Name:      "v",
+		DbName:    "app",
+		TblId:     102,
+		LogicalId: 102,
+		TableType: "v",
+		Cols: []*plan.ColDef{
+			{
+				Name: "a",
+				Typ:  plan.Type{Id: int32(types.T_int32), Width: 32},
+			},
+		},
+		Name2ColIndex: map[string]int32{"a": 0},
+		ViewSql:       &plan.ViewDef{View: `{"Stmt":"create view v as select 1 as a"}`},
+	}
+
+	stubEng := &stubSubscriptionEngine{
+		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			return &stubLocalViewDatabase{
+				relFn: func(_ context.Context, tbl string, _ any) (engine.Relation, error) {
+					switch tbl {
+					case "sink":
+						return &stubLocalViewRelation{tableID: 101, logicalID: 101, tableDef: sinkDef}, nil
+					case "v":
+						return &stubLocalViewRelation{tableID: 102, logicalID: 102, tableDef: legacyViewDef}, nil
+					default:
+						return nil, moerr.NewNoSuchTable(ctx, name, tbl)
+					}
+				},
+			}, nil
+		},
+	}
+	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
+	ses.GetTxnHandler().storage = stubEng
+
+	ctx := defines.AttachAccountId(t.Context(), 12)
+	ctx, epoch := beginAuthorizationEpoch(ctx, ses, nil)
+	defer epoch.end()
+	epoch.mu.Lock()
+	epoch.viewModeSet = true
+	epoch.viewMode = ViewMetadataModeDerived
+	epoch.mu.Unlock()
+
+	tcc := ses.GetTxnCompileCtx()
+	proc := testutil.NewProcess(t)
+	proc.Ctx = ctx
+	tcc.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses, proc: proc})
+	tcc.SetContext(ctx)
+
+	stmt, err := mysql.ParseOne(ctx, "insert into app.sink values ((select a from app.v))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	_, err = buildPlanWithAuthorization(ctx, ses, tcc, stmt, nil, nil)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "LEGACY_CONTEXT_UNAVAILABLE")
 }
