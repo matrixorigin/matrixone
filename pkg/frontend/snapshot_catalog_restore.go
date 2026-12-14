@@ -176,12 +176,39 @@ func restoreTargetAccountID(ctx context.Context, bh BackgroundExec, targetName s
 	return uint32(id), true, nil
 }
 
-// A historical clone may predate the index required by the running Iceberg
-// catalog. Repair it in the same transaction without rewriting historical IDs.
-func ensureRestoredIcebergAllocator(ctx context.Context, bh BackgroundExec, table *tableInfo) error {
-	if table.dbName != moCatalog || table.tblName != icebergsql.TableCatalogs {
+// Repair runtime-required schema additions in the same transaction as the
+// historical clone. Restoring an older schema does not rerun tenant upgrades.
+func repairRestoredIcebergCatalogSchema(ctx context.Context, bh BackgroundExec, table *tableInfo) error {
+	if table.dbName != moCatalog {
 		return nil
 	}
+	switch table.tblName {
+	case icebergsql.TableCatalogs:
+		return ensureRestoredIcebergAllocator(ctx, bh)
+	case icebergsql.TablePublishJobs:
+		return ensureRestoredIcebergPublishAdmissionToken(ctx, bh)
+	default:
+		return nil
+	}
+}
+
+func ensureRestoredIcebergPublishAdmissionToken(ctx context.Context, bh BackgroundExec) error {
+	account, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	query := fmt.Sprintf("select attname from mo_catalog.mo_columns where account_id = %d and att_database = 'mo_catalog' and att_relname = '%s' and attname = 'admission_token'", account, icebergsql.TablePublishJobs)
+	rows, err := getStringColsList(ctx, bh, query, 0)
+	if err != nil || len(rows) != 0 {
+		return err
+	}
+	internalCtx := context.WithValue(ctx, defines.InternalExecutorKey{}, true)
+	return bh.Exec(internalCtx, "alter table mo_catalog."+icebergsql.TablePublishJobs+" add column admission_token varchar(36)")
+}
+
+// A historical clone may predate the index required by the running Iceberg
+// catalog. Repair it without rewriting historical IDs.
+func ensureRestoredIcebergAllocator(ctx context.Context, bh BackgroundExec) error {
 	rows, err := getStringColsList(ctx, bh, "show create table mo_catalog.mo_iceberg_catalogs", 1)
 	if err != nil {
 		return err

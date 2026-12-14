@@ -148,6 +148,16 @@ func TestInt64HashMapInPlaceRehashExhaustive(t *testing.T) {
 	}
 }
 
+func requireGrowthResults[T comparable](t *testing.T, want, got []T) {
+	t.Helper()
+	require.Len(t, got, len(want))
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("index %d: got %v, want %v", i, got[i], want[i])
+		}
+	}
+}
+
 func TestInt64HashMapSegmentedGrowthKeepsExistingBlocks(t *testing.T) {
 	mp := mpool.MustNewZero()
 	ht := new(Int64HashMap)
@@ -173,9 +183,7 @@ func TestInt64HashMapSegmentedGrowthKeepsExistingBlocks(t *testing.T) {
 
 	found := make([]uint64, len(hashes))
 	ht.FindBatch(len(hashes), hashes, nil, found)
-	for i := range values {
-		require.Equalf(t, values[i], found[i], "hash index %d", i)
-	}
+	requireGrowthResults(t, values, found)
 
 	cellsAt64MiB := uint64(64*MB) / intCellSize
 	maxAt32MiB := maxElemCnt(cellsAt64MiB/2, intCellSize)
@@ -398,9 +406,7 @@ func TestInt64HashMapFailedPopulatedGrowthIsAtomic(t *testing.T) {
 
 	found := make([]uint64, len(hashes))
 	ht.FindBatch(len(hashes), hashes, nil, found)
-	for i := range values {
-		require.Equalf(t, values[i], found[i], "hash index %d", i)
-	}
+	requireGrowthResults(t, values, found)
 }
 
 func TestStringHashMapFailedPopulatedGrowthIsAtomic(t *testing.T) {
@@ -440,9 +446,7 @@ func TestStringHashMapFailedPopulatedGrowthIsAtomic(t *testing.T) {
 	foundStates := make([][3]uint64, len(keys))
 	found := make([]uint64, len(keys))
 	ht.FindStringBatch(foundStates, keys, found)
-	for i := range values {
-		require.Equalf(t, values[i], found[i], "key index %d", i)
-	}
+	requireGrowthResults(t, values, found)
 }
 
 func TestInt64HashMapMultiSegmentGrowthPreservesEntries(t *testing.T) {
@@ -474,9 +478,7 @@ func TestInt64HashMapMultiSegmentGrowthPreservesEntries(t *testing.T) {
 
 	found := make([]uint64, len(hashes))
 	ht.FindBatch(len(hashes), hashes, nil, found)
-	for i := range values {
-		require.Equalf(t, values[i], found[i], "hash index %d", i)
-	}
+	requireGrowthResults(t, values, found)
 }
 
 func TestStringHashMapMultiSegmentGrowthPreservesEntries(t *testing.T) {
@@ -504,10 +506,8 @@ func TestStringHashMapMultiSegmentGrowthPreservesEntries(t *testing.T) {
 	beforeGrowth := make([]uint64, len(keys))
 	beforeGrowthStates := make([][3]uint64, len(keys))
 	ht.FindStringBatch(beforeGrowthStates, keys, beforeGrowth)
-	for i := range values {
-		require.Equalf(t, states[i], beforeGrowthStates[i], "hash state %d before growth", i)
-		require.Equalf(t, values[i], beforeGrowth[i], "key index %d before growth", i)
-	}
+	requireGrowthResults(t, states, beforeGrowthStates)
+	requireGrowthResults(t, values, beforeGrowth)
 
 	target := maxElemCnt(maxStrCellCntPerBlock*8, strCellSize)
 	require.NoError(t, ht.ResizeOnDemand(target-ht.elemCnt))
@@ -529,8 +529,6 @@ func TestStringHashMapMultiSegmentGrowthPreservesEntries(t *testing.T) {
 	found := make([]uint64, len(keys))
 	afterGrowthStates := make([][3]uint64, len(keys))
 	ht.FindStringBatch(afterGrowthStates, keys, found)
-	for i := range values {
-		require.Equalf(t, states[i], afterGrowthStates[i], "hash state %d after growth", i)
-		require.Equalf(t, values[i], found[i], "key index %d", i)
-	}
+	requireGrowthResults(t, states, afterGrowthStates)
+	requireGrowthResults(t, values, found)
 }

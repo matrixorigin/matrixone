@@ -321,12 +321,14 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 			// repeatedly advancing the tenant counter or hanging recovery. Once
 			// released, further catalog migrations must use a newer version.
 			const (
-				mainOffsetBeforeMetricTables        = 53
-				mainOffsetBeforeBranchRestoreOrigin = 65
+				mainOffsetBeforeMetricTables          = 53
+				mainOffsetBeforeBranchRestoreOrigin   = 65
+				mainOffsetBeforeIcebergAdmissionToken = 66
 			)
 			knownV407Source := versions.Compare(final.Version, "4.0.8") >= 0 &&
 				(v.VersionOffset == mainOffsetBeforeMetricTables || v.VersionOffset == v4_0_8.QueryPublicationPreviewOffset) ||
-				versions.Compare(final.Version, "4.0.9") >= 0 && v.VersionOffset == mainOffsetBeforeBranchRestoreOrigin
+				versions.Compare(final.Version, "4.0.9") >= 0 &&
+					(v.VersionOffset == mainOffsetBeforeBranchRestoreOrigin || v.VersionOffset == mainOffsetBeforeIcebergAdmissionToken)
 			if v.IsReady() && versions.Compare(final.Version, "4.0.7") >= 0 && v.Version == "4.0.7" &&
 				v.VersionOffset != v4_0_7.Handler.Metadata().VersionOffset && !knownV407Source {
 				return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf(

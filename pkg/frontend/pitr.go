@@ -1787,7 +1787,7 @@ func reCreateTableWithPitr(
 	if err = recordRestoredBranchOrigin(ctx, bh, accountID, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
 	}
-	if err := ensureRestoredIcebergAllocator(ctx, bh, tblInfo); err != nil {
+	if err := repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo); err != nil {
 		return err
 	}
 	recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo)

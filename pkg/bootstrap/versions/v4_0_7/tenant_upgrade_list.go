@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	icebergsql "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
@@ -52,6 +53,7 @@ var tenantUpgEntries = append([]versions.UpgradeEntry{
 	upgradeInformationSchemaMetadataVisibilityView("SCHEMATA", sysview.InformationSchemaSchemataDDL),
 	upgradeDatabaseDefaultsColumns(),
 	versions.InformationSchemaTablesUpgradeEntry(),
+	IcebergPublishAdmissionTokenUpgradeEntry(),
 }, append(propertyGraphViewEntries(), routineUpgEntries...)...)
 
 // propertyGraphViewEntries creates the SQL/PGQ information schema views. They
@@ -109,6 +111,20 @@ func routineSQLModeColumn(table, after string) versions.UpgradeEntry {
 			table, after),
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			column, err := versions.CheckTableColumn(txn, accountID, catalog.MO_CATALOG, table, "sql_mode")
+			return column.IsExits, err
+		},
+	}
+}
+
+// IcebergPublishAdmissionTokenUpgradeEntry adds the column to existing publish jobs tables.
+func IcebergPublishAdmissionTokenUpgradeEntry() versions.UpgradeEntry {
+	return versions.UpgradeEntry{
+		Schema:    catalog.MO_CATALOG,
+		TableName: icebergsql.TablePublishJobs,
+		UpgType:   versions.ADD_COLUMN,
+		UpgSql:    "alter table mo_catalog." + icebergsql.TablePublishJobs + " add column admission_token varchar(36)",
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			column, err := versions.CheckTableColumn(txn, accountID, catalog.MO_CATALOG, icebergsql.TablePublishJobs, "admission_token")
 			return column.IsExits, err
 		},
 	}

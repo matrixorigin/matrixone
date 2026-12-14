@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -30,6 +31,8 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,6 +42,89 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 
 func TestV409ReconcilesQueryPublicationAndMetricCatalog(t *testing.T) {
 	testQueryPublicationClusterUpgradeColumns(t, v4_0_9.Handler.HandleClusterUpgrade, true)
+}
+
+func TestV409ReconcilesIcebergPublishAdmissionToken(t *testing.T) {
+	const tenantID uint32 = 42
+	const addToken = "alter table mo_catalog.mo_iceberg_publish_jobs add column admission_token varchar(36)"
+	const tokenProbe = "att_database = 'mo_catalog' and att_relname = 'mo_iceberg_publish_jobs' and attname = 'admission_token';"
+	views := map[string]string{
+		"COLUMNS": sysview.InformationSchemaColumnsDDL,
+		"TABLES":  sysview.InformationSchemaTablesCurrentDDL,
+	}
+	for _, view := range sysview.PropertyGraphViews {
+		views[view.Name] = view.DDL
+	}
+	readErr := errors.New("admission token probe failed")
+	alterErr := errors.New("admission token alter failed")
+	for _, test := range []struct {
+		name       string
+		present    bool
+		probeErr   error
+		ddlErr     error
+		wantAlters int
+	}{
+		{name: "missing column is added once", wantAlters: 1},
+		{name: "existing column is preserved", present: true},
+		{name: "probe failure propagates", probeErr: readErr},
+		{name: "alter failure propagates", ddlErr: alterErr, wantAlters: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pool := mpool.MustNewZeroNoFixed()
+			t.Cleanup(func() {
+				require.Zero(t, pool.CurrNB())
+				mpool.DeleteMPool(pool)
+			})
+			ctrl := gomock.NewController(t)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+			tx := mock_executor.NewMockTxnExecutor(ctrl)
+			tx.EXPECT().Txn().Return(txnOp).AnyTimes()
+			present, probes, alters := test.present, 0, 0
+			tx.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(sql string, opts executor.StatementOption) (executor.Result, error) {
+				require.Equal(t, tenantID, opts.AccountID())
+				switch {
+				case strings.Contains(sql, "FROM mo_catalog.mo_columns") && strings.HasSuffix(sql, tokenProbe):
+					probes++
+					if present {
+						return catalogUpgradeColumnResult(t, pool, "VARCHAR", "YES", ""), nil
+					}
+					return executor.Result{}, test.probeErr
+				case sql == addToken:
+					require.Equal(t, versions.UpgradeStatementOption(tenantID), opts)
+					require.False(t, present)
+					alters++
+					present = test.ddlErr == nil
+					return executor.Result{}, test.ddlErr
+				case strings.Contains(sql, "`VIEW_DEFINITION`") && strings.Contains(sql, "tbl.reldatabase = 'information_schema'"):
+					for name, ddl := range views {
+						if strings.HasSuffix(sql, "tbl.relname = '"+name+"'") {
+							result := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, pool)
+							result.NewBatchWithRowCount(1)
+							require.NoError(t, executor.AppendStringRows(result, 0, []string{ddl}))
+							return result.GetResult(), nil
+						}
+					}
+				}
+				t.Fatalf("unexpected SQL: %s", sql)
+				return executor.Result{}, nil
+			}).AnyTimes()
+
+			err := v4_0_9.Handler.HandleTenantUpgrade(t.Context(), int32(tenantID), tx)
+			if test.probeErr != nil {
+				require.ErrorIs(t, err, test.probeErr)
+			} else {
+				require.ErrorIs(t, err, test.ddlErr)
+			}
+			require.Equal(t, 1, probes)
+			if err == nil {
+				require.True(t, present)
+				require.NoError(t, v4_0_9.Handler.HandleTenantUpgrade(t.Context(), int32(tenantID), tx))
+				require.Equal(t, 2, probes)
+			}
+			require.Equal(t, test.wantAlters, alters)
+		})
+	}
 }
 
 func testQueryPublicationClusterUpgradeColumns(
@@ -142,7 +228,7 @@ func testQueryPublicationClusterUpgradeColumns(
 							if value.dataType == "" {
 								return executor.Result{}, nil
 							}
-							return queryPublicationUpgradeColumnResult(t, pool, value.dataType, value.nullable, value.defaultValue), nil
+							return catalogUpgradeColumnResult(t, pool, value.dataType, value.nullable, value.defaultValue), nil
 						}
 					}
 				}
@@ -270,7 +356,7 @@ func testQueryPublicationClusterUpgradeColumns(
 	}
 }
 
-func queryPublicationUpgradeColumnResult(t *testing.T, pool *mpool.MPool, dataType, nullable, defaultValue string) executor.Result {
+func catalogUpgradeColumnResult(t *testing.T, pool *mpool.MPool, dataType, nullable, defaultValue string) executor.Result {
 	t.Helper()
 	text := types.T_varchar.ToType()
 	number := types.T_int64.ToType()

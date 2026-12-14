@@ -2383,7 +2383,7 @@ func recreateTable(
 	if err != nil {
 		if curAccountId == toAccountId && tblInfo.dbName != moCatalog &&
 			moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
-			if err := ensureRestoredIcebergAllocator(ctx, bh, tblInfo); err != nil {
+			if err := repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo); err != nil {
 				return err
 			}
 			recordQueryPublicationRestoreTable(ctx, bh, curAccountId, toAccountId, tblInfo)
@@ -2395,7 +2395,7 @@ func recreateTable(
 	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
 	}
-	if err := ensureRestoredIcebergAllocator(ctx, bh, tblInfo); err != nil {
+	if err := repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo); err != nil {
 		return err
 	}
 	recordQueryPublicationRestoreTable(ctx, bh, curAccountId, toAccountId, tblInfo)

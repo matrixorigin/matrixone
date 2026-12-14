@@ -59,7 +59,8 @@ func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn
 	columns := versions.InformationSchemaColumnsUpgradeEntry()
 	columns.RequiredProtocolVersion = defines.MORPCVersion118
 	tables := versions.InformationSchemaTablesUpgradeEntry()
-	for _, entry := range []versions.UpgradeEntry{columns, tables} {
+	// Catalogs already at 4.0.7 or 4.0.8 may have skipped the admission-token migration.
+	for _, entry := range []versions.UpgradeEntry{columns, tables, v4_0_7.IcebergPublishAdmissionTokenUpgradeEntry()} {
 		if err := entry.Upgrade(txn, accountID); err != nil {
 			return err
 		}

@@ -139,10 +139,11 @@ func DeepCopyInsertCtx(ctx *plan.InsertCtx) *plan.InsertCtx {
 		return nil
 	}
 	newCtx := &plan.InsertCtx{
-		Ref:             DeepCopyObjectRef(ctx.Ref),
-		AddAffectedRows: ctx.AddAffectedRows,
-		IsClusterTable:  ctx.IsClusterTable,
-		TableDef:        DeepCopyTableDef(ctx.TableDef, true),
+		PartitionIndexRouting: ctx.PartitionIndexRouting,
+		Ref:                   DeepCopyObjectRef(ctx.Ref),
+		AddAffectedRows:       ctx.AddAffectedRows,
+		IsClusterTable:        ctx.IsClusterTable,
+		TableDef:              DeepCopyTableDef(ctx.TableDef, true),
 	}
 
 	return newCtx
