@@ -62,14 +62,14 @@ func buildWeightedFixtureVecs(
 func makeWeightedExecForTest(
 	t *testing.T, mp *mpool.MPool, distinct bool,
 	valueType, weightType types.Type, level string,
-) *quantileExactWeightedExec {
+) *groupAggExec {
 	t.Helper()
 	exec, err := makeQuantileExactWeightedExec(mp,
 		AggIdOfQuantileExactWeighted, distinct,
 		[]types.Type{valueType, weightType})
 	require.NoError(t, err)
 	require.NoError(t, exec.Configure(EncodeQuantileExactWeightedConfig([]byte(level))))
-	return exec.(*quantileExactWeightedExec)
+	return exec.(*groupAggExec)
 }
 
 // TestQuantileExactWeightedIssueFixture proves the issue's exact weighted
@@ -826,7 +826,7 @@ func fillWeightedEqualGroupInputs(
 // so a later case can cancel between groups after the large group's row is
 // already appended to the result.
 func fillWeightedFollowUpGroup(
-	t *testing.T, mp *mpool.MPool, exec *quantileExactWeightedExec,
+	t *testing.T, mp *mpool.MPool, exec *groupAggExec,
 ) {
 	t.Helper()
 	require.NoError(t, exec.GroupGrow(1))

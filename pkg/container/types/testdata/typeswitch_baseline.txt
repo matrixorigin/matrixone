@@ -100,7 +100,6 @@ pkg/sql/colexec/aggexec/approx_count2.go	canonicalValueNeedsScratch	vector	1	T_a
 pkg/sql/colexec/aggexec/approx_count2.go	hllAddUsesCanonicalTypedKey	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/approx_count2.go	hllAddUsesCanonicalTypedKey	vector	1	T_array_int8,T_array_uint8
 pkg/sql/colexec/aggexec/approx_count2.go	insertHLLValueWithScratch	float	2	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/approx_percentile.go	newApproxPercentileExec	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/avg_tw_cache2.go		decimal list	1	T_decimal256
 pkg/sql/colexec/aggexec/avg_tw_cache2.go		float list	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/avg_tw_cache2.go	AvgTwCacheReturnType	decimal	1	T_decimal256
@@ -118,11 +117,7 @@ pkg/sql/colexec/aggexec/jsonagg2.go	isSharedJSONArrayValueType	temporal	1	T_date
 pkg/sql/colexec/aggexec/jsonagg2.go	jsonAggregateValueSize	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/jsonagg2.go	jsonAggregateValueSize	vector	1	T_array_float4,T_array_float8
 pkg/sql/colexec/aggexec/maxby.go	compareVectorValue	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/median2.go		float list	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/median2.go	newMedianExec	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/minmax2.go	newArrayMinMaxExec	vector	2	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
-pkg/sql/colexec/aggexec/ordered_percentile.go	makeOrderedPercentileExec	decimal	1	T_decimal256
-pkg/sql/colexec/aggexec/ordered_percentile.go	makeOrderedPercentileExec	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/sumavg2.go	AvgReturnType	temporal	1	T_date,T_datetime,T_time,T_timestamp
 pkg/sql/colexec/aggexec/sumavg2.go	SumReturnType	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/sumavg2.go	SumReturnType	temporal	1	T_date,T_datetime,T_time,T_timestamp

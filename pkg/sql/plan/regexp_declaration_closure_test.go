@@ -21,6 +21,8 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,5 +118,95 @@ func TestRegexpDeclarationClosure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRegexpExtremumDeclaredStringType(t *testing.T) {
+	binary := func(oid types.T, width int32) types.Type {
+		return types.NewWithCharset(oid, width, 0, types.CharsetBinary)
+	}
+	text := func(oid types.T, width int32) types.Type {
+		return types.NewWithCharset(oid, width, 0, types.CharsetUTF8)
+	}
+
+	fixed := binary(types.T_binary, 3)
+	varying := binary(types.T_varbinary, 8)
+	tinyBlob := binary(types.T_blob, 255)
+	tinyText := text(types.T_text, 255)
+	mediumBlob := binary(types.T_blob, types.MaxMediumTextLen)
+	unknownBlob := types.T_blob.ToType()
+	unknownText := text(types.T_text, 0)
+	shortText := text(types.T_varchar, 3)
+	mixedResult := binary(types.T_varchar, 255)
+	for _, tc := range []struct {
+		name       string
+		result     types.Type
+		parameters []types.Type
+		want       types.Type
+	}{
+		{"fixed binary with bare NULL", fixed, []types.Type{types.T_any.ToType(), fixed}, fixed},
+		{"mixed binary widths", varying, []types.Type{fixed, varying}, varying},
+		{"small BLOB", unknownBlob, []types.Type{tinyBlob, fixed}, tinyBlob},
+		{"mixed BLOB and VARCHAR", mixedResult, []types.Type{tinyBlob, varying, shortText}, tinyBlob},
+		{"mixed CHAR and BLOB", mixedResult, []types.Type{text(types.T_char, 3), mediumBlob, fixed}, mediumBlob},
+		{"mixed VARCHAR and fixed binary", mixedResult, []types.Type{shortText, fixed}, binary(types.T_varbinary, 12)},
+		{"large encoded VARCHAR in binary domain", mixedResult, []types.Type{text(types.T_varchar, 16384), fixed}, binary(types.T_blob, 65536)},
+		{"small TEXT in binary domain", binary(types.T_text, 0), []types.Type{tinyText, fixed}, tinyBlob},
+		{"resolved binary TEXT with aligned inputs", binary(types.T_text, 255), []types.Type{shortText, fixed}, binary(types.T_blob, 12)},
+		{"mixed VARCHAR and TEXT in binary domain", mixedResult, []types.Type{fixed, shortText, tinyText}, tinyBlob},
+		{"wide BLOB", unknownBlob, []types.Type{tinyBlob, mediumBlob}, mediumBlob},
+		{"unknown BLOB", unknownBlob, []types.Type{tinyBlob, unknownBlob, fixed}, unknownBlob},
+		{"finite text", shortText, []types.Type{text(types.T_char, 1), shortText}, shortText},
+		{"bounded TEXT with bounded TEXT", tinyText, []types.Type{tinyText, tinyText}, tinyText},
+		{"bounded TEXT with wider encoded VARCHAR", shortText, []types.Type{tinyText, text(types.T_varchar, 100)}, text(types.T_text, 400)},
+		{"unbounded text", shortText, []types.Type{shortText, unknownText}, unknownText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := regexpExtremumDeclaredStringType(tc.result, tc.parameters)
+			require.Equal(t, tc.want.Oid, got.Oid)
+			require.Equal(t, tc.want.Width, got.Width)
+			require.Equal(t, tc.want.Charset, got.Charset)
+		})
+	}
+}
+
+func TestRegexpExtremumWitnessPreservesBlobWidth(t *testing.T) {
+	for _, width := range []int32{0, 255, 16777215} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			blob := types.NewWithCharset(types.T_blob, width, 0, types.CharsetBinary)
+			binary := types.NewWithCharset(types.T_binary, 1, 0, types.CharsetBinary)
+			expr := &Expr{Typ: makePlan2Type(&blob), Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: "greatest"},
+				Args: []*Expr{
+					{Typ: makePlan2Type(&blob)},
+					{Typ: makePlan2Type(&binary), Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
+						StringSource: uint32(types.StringSourceExpression),
+					}}},
+				},
+			}}}
+			require.Equal(t, blob, regexpDeclaredStringType(expr))
+			witness := stringDeclarationWitnessArg(expr)
+			encoded, err := proto.Marshal(witness)
+			require.NoError(t, err)
+			decoded := new(Expr)
+			require.NoError(t, proto.Unmarshal(encoded, decoded))
+			for _, value := range []*Expr{witness, DeepCopyExpr(witness), decoded, stringDeclarationWitnessArg(decoded)} {
+				require.True(t, regexpOwnsBinaryCast(value))
+				require.False(t, regexpBinaryCastOperand(value))
+				require.Equal(t, blob, regexpDeclaredStringType(value))
+			}
+
+			if width > 0 {
+				// A projection keeps both row domains alongside the declaration
+				// that REGEXP will use to derive the result of a later slice.
+				expr.GetF().Args = append(expr.GetF().Args, makePlan2StringConstExprWithType("a"))
+				domains := possibleStringDomainText | possibleStringDomainBinary
+				require.Equal(t, domains, possibleStringDomainsForExpr(expr))
+				projected := DeepCopyExpr(stringDomainSourceWitness(expr, domains))
+				require.Equal(t, domains, possibleStringDomainsForExpr(projected))
+				require.Equal(t, blob, regexpDeclaredStringType(projected))
+				require.True(t, regexpOwnsBinaryCast(projected))
+			}
+		})
 	}
 }

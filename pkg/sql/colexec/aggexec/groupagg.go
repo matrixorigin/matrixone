@@ -15,6 +15,9 @@
 package aggexec
 
 import (
+	"context"
+	"hash/maphash"
+	"io"
 	"math"
 	"slices"
 
@@ -32,6 +35,8 @@ type groupAggExec struct {
 	aggExec
 	def    *AggregateDef
 	states States
+	// object is the definition's Object state column, or nil.
+	object *ObjectSpec
 	// one and bulk are reused group vectors for the row and whole-vector
 	// forms of fill and merge.
 	one  [1]uint64
@@ -48,6 +53,117 @@ type groupAggExec struct {
 	// distinctContributions[chunk][row] are the counts a COUNT(DISTINCT)
 	// spill added to a group (distinct_spill.go).
 	distinctContributions []*vector.Vector
+	// configured says def.Configure took a configuration, whose hash is
+	// configHash: merged states must have the same.
+	configured bool
+	configHash uint64
+	// saved: the definition's state is a SavedArgs column.
+	saved bool
+	// spiller is the definition's runtime when it is an AggSpiller.
+	spiller AggSpiller
+}
+
+// configSeed hashes the configurations of the executors of this process.
+var configSeed = maphash.MakeSeed()
+
+// sync folds the rows the definition's runtime buffers into their groups.
+func (exec *groupAggExec) sync() error {
+	if exec.def.Runtime == nil {
+		return nil
+	}
+	return exec.def.Runtime.Sync(&exec.states)
+}
+
+// syncPartial is sync before the state is read as a partial result: to save
+// it, or as a merge source. A state with values on disk cannot be one.
+func (exec *groupAggExec) syncPartial() error {
+	if exec.spiller != nil && exec.spiller.Spilled() {
+		return moerr.NewInternalErrorNoCtxf(
+			"%s spilled to disk cannot be a partial result", exec.def.Name)
+	}
+	return exec.sync()
+}
+
+// grown lets the definition's spiller move saved arguments to disk after a
+// batch.
+func (exec *groupAggExec) grown() error {
+	if exec.spiller == nil {
+		return nil
+	}
+	return exec.spiller.Grown(&exec.states)
+}
+
+// UnmarshalFromReader replaces the state, and so drops the spiller's runs
+// once the new state is in.
+func (exec *groupAggExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) error {
+	if err := exec.aggExec.UnmarshalFromReader(reader, mp); err != nil {
+		return err
+	}
+	if exec.spiller != nil {
+		exec.spiller.Free()
+	}
+	return nil
+}
+
+// AdditionalMemorySize is what the spiller holds outside the pool.
+func (exec *groupAggExec) AdditionalMemorySize() int64 {
+	if exec.spiller == nil {
+		return 0
+	}
+	return exec.spiller.Size()
+}
+
+func (exec *groupAggExec) SetAllocationAccount(allocation *AllocationAccount) error {
+	if err := exec.aggExec.SetAllocationAccount(allocation); err != nil {
+		return err
+	}
+	if exec.def.Runtime != nil {
+		return exec.def.Runtime.SetAllocationAccount(allocation)
+	}
+	return nil
+}
+
+func (exec *groupAggExec) ClearAllocationAccount(allocation *AllocationAccount) error {
+	if err := exec.aggExec.ClearAllocationAccount(allocation); err != nil {
+		return err
+	}
+	if exec.def.Runtime != nil {
+		exec.def.Runtime.ClearAllocationAccount()
+	}
+	return nil
+}
+
+func (exec *groupAggExec) SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error {
+	if err := exec.syncPartial(); err != nil {
+		return err
+	}
+	return exec.aggExec.SaveIntermediateResult(cnt, flags, writer)
+}
+
+func (exec *groupAggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error {
+	if err := exec.syncPartial(); err != nil {
+		return err
+	}
+	return exec.aggExec.SaveIntermediateResultOfChunk(chunk, writer)
+}
+
+func (exec *groupAggExec) SaveSpillIntermediateRows(chunk int, rows []int64, writer io.Writer) error {
+	if err := exec.syncPartial(); err != nil {
+		return err
+	}
+	return exec.aggExec.SaveSpillIntermediateRows(chunk, rows, writer)
+}
+
+// Configure gives the definition its configuration.
+func (exec *groupAggExec) Configure(config []byte) error {
+	if exec.def.Configure == nil {
+		return exec.aggExec.Configure(config)
+	}
+	if err := exec.def.Configure(config); err != nil {
+		return err
+	}
+	exec.configured, exec.configHash = true, maphash.Bytes(configSeed, config)
+	return nil
 }
 
 type compactThresholds [len(vectorAreaChunkCapacity{}.bytes)]int
@@ -60,7 +176,9 @@ const varlenaCompactionSlack = 1 << 20
 // group's distinct arguments, and at Flush runs Step over them (aggExec's
 // saved arguments: the arena skiplist and the fixed-width index).
 func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool) (*groupAggExec, error) {
-	if def == nil || def.Step == nil || def.Combine == nil || len(def.State) == 0 {
+	saved := def != nil && len(def.State) != 0 && def.State[0].Kind == StateSavedArgs
+	if def == nil || def.Step == nil || len(def.State) == 0 ||
+		(def.Combine == nil) != saved || (saved && (len(def.State) != 1 || def.Final == nil)) {
 		return nil, moerr.NewInternalErrorNoCtxf("aggregate %d has an incomplete definition", id)
 	}
 	if def.Final == nil && !def.State[0].Type.Eq(def.Result) {
@@ -68,16 +186,31 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 			"aggregate %d needs a Final: its state is not its result", id)
 	}
 	distinct = distinct && !def.Props.DistinctInsensitive
-	if distinct && !def.Props.CountsDistinct && len(def.Args) != 1 {
+	if distinct && def.Props.NoDistinct {
+		return nil, moerr.NewNotSupportedNoCtxf("%s in distinct mode", def.Name)
+	}
+	if distinct && !def.Props.CountsDistinct && !saved && len(def.Args) != 1 {
 		return nil, moerr.NewNotSupportedNoCtxf(
 			"DISTINCT aggregate %d of %d arguments", id, len(def.Args))
 	}
-	stateTypes := make([]types.Type, len(def.State))
+	stateTypes := make([]types.Type, 0, len(def.State))
 	var varlena []int
+	var object *ObjectSpec
 	for i, col := range def.State {
+		if saved {
+			break
+		}
 		if col.Init != def.State[0].Init {
 			return nil, moerr.NewNotSupportedNoCtxf(
 				"aggregate %d: state columns with different initial values", id)
+		}
+		if col.Kind == StateObject {
+			if col.Object == nil || col.Object.New == nil || i != len(def.State)-1 {
+				return nil, moerr.NewInternalErrorNoCtxf(
+					"aggregate %d: an Object state column must be the last, with a New", id)
+			}
+			object = col.Object
+			continue
 		}
 		if col.Type.IsVarlen() {
 			// The preflight reserves at most three varlena columns per chunk.
@@ -88,9 +221,14 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 			}
 			varlena = append(varlena, i)
 		}
-		stateTypes[i] = col.Type
+		stateTypes = append(stateTypes, col.Type)
 	}
-	exec := &groupAggExec{def: def}
+	if object != nil && distinct {
+		// Under DISTINCT the executor keeps arguments, not objects.
+		return nil, moerr.NewNotSupportedNoCtxf("%s in distinct mode", def.Name)
+	}
+	exec := &groupAggExec{def: def, object: object, saved: saved}
+	exec.spiller, _ = def.Runtime.(AggSpiller)
 	exec.mp = mp
 	exec.aggInfo = aggInfo{
 		aggId:      id,
@@ -99,7 +237,12 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 		retType:    def.Result,
 		stateTypes: stateTypes,
 		emptyNull:  def.State[0].Init == InitNull,
-		saveArg:    distinct,
+		saveArg:    distinct || saved,
+	}
+	if object != nil && !distinct {
+		exec.aggInfo.makeObject = func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
+			return object.New(mp, allocation)
+		}
 	}
 	if !distinct {
 		// A DISTINCT executor keeps arguments, not state columns.
@@ -111,9 +254,35 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 	return exec, nil
 }
 
+// setSingleGroupExecution: the executor has one group, so a SavedArgs
+// aggregate of one fixed-width argument keeps it dense (denseArgs).
+func (exec *groupAggExec) setSingleGroupExecution() error {
+	if len(exec.state) != 0 || len(exec.standby) != 0 {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if exec.saved && !exec.isDistinct && len(exec.argTypes) == 1 &&
+		!exec.argTypes[0].IsVarlen() && exec.argTypes[0].TypeSize() <= denseMaxValue {
+		exec.denseArgs = true
+	}
+	return nil
+}
+
 func (exec *groupAggExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
 	exec.one[0] = uint64(groupIndex + 1)
+	if exec.preflightsOwnFill() {
+		// The row's preflight undoes what it made if it fails, so a failed
+		// Fill leaves the state as it was.
+		if err := exec.PreflightBatchFill(row, exec.one[:], vectors); err != nil {
+			return err
+		}
+	}
 	return exec.BatchFill(row, exec.one[:], vectors)
+}
+
+// preflightsOwnFill: Fill and BulkFill, which callers run without a
+// preflight, run one first, as an Object column's growth is reserved there.
+func (exec *groupAggExec) preflightsOwnFill() bool {
+	return exec.object != nil && exec.allocation != nil && !exec.IsDistinct()
 }
 
 func (exec *groupAggExec) step(offset int, groups []uint64, vectors []*vector.Vector) error {
@@ -123,14 +292,35 @@ func (exec *groupAggExec) step(offset int, groups []uint64, vectors []*vector.Ve
 }
 
 func (exec *groupAggExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
+	if exec.IsDistinct() && !exec.saved {
 		return exec.bulkFillDistinctArgs(groupIndex, vectors)
 	}
 	n := 0
 	if len(vectors) > 0 {
 		n = vectors[0].Length()
 	}
-	return exec.stepGroup(uint64(groupIndex), 0, n, vectors)
+	if exec.preflightsOwnFill() {
+		groups := exec.bulk[:0]
+		for start := 0; start < n; start += hashmap.UnitLimit {
+			end := min(start+hashmap.UnitLimit, n)
+			groups = slices.Grow(groups[:0], end-start)[:end-start]
+			for i := range groups {
+				groups[i] = uint64(groupIndex + 1)
+			}
+			if err := exec.PreflightBatchFill(start, groups, vectors); err != nil {
+				return err
+			}
+			if err := exec.step(start, groups, vectors); err != nil {
+				return err
+			}
+		}
+		exec.bulk = groups
+		return nil
+	}
+	if err := exec.stepGroup(uint64(groupIndex), 0, n, vectors); err != nil {
+		return err
+	}
+	return exec.grown()
 }
 
 // stepGroup folds rows offset to offset+n-1 into the zero-based group.
@@ -149,13 +339,16 @@ func (exec *groupAggExec) stepGroup(group uint64, offset, n int, vectors []*vect
 }
 
 func (exec *groupAggExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
+	if exec.IsDistinct() && !exec.saved {
 		return exec.batchFillArgs(offset, groups, vectors, true)
 	}
 	// step, by hand: the group operator calls this once per 256 rows or
 	// fewer, so a call frame shows.
 	err := exec.def.Step(&exec.states, offset, groups, vectors)
 	exec.compactGroups(groups)
+	if err == nil && exec.spiller != nil {
+		err = exec.grown()
+	}
 	return err
 }
 
@@ -201,11 +394,21 @@ func (exec *groupAggExec) removeWindowRow(row int, vectors []*vector.Vector) err
 	return exec.def.Kernels.SlidingRemove(&exec.states, row, vectors, &exec.live)
 }
 
+// mergeSource returns next as a source of exec's merge, with its buffered
+// rows in its groups.
 func (exec *groupAggExec) mergeSource(next AggFuncExec) (*groupAggExec, error) {
 	other, ok := next.(*groupAggExec)
 	if !ok || other.aggId != exec.aggId || other.IsDistinct() != exec.IsDistinct() ||
-		!slices.EqualFunc(other.stateTypes, exec.stateTypes, types.Type.Eq) {
+		!slices.EqualFunc(other.stateTypes, exec.stateTypes, types.Type.Eq) ||
+		!slices.EqualFunc(other.argTypes, exec.argTypes, types.Type.Eq) ||
+		!other.retType.Eq(exec.retType) {
 		return nil, moerr.NewInternalErrorNoCtx("cannot merge incompatible aggregate states")
+	}
+	if exec.configured && other.configured && exec.configHash != other.configHash {
+		return nil, moerr.NewInvalidInputNoCtx("cannot merge aggregate states of different configurations")
+	}
+	if err := other.syncPartial(); err != nil {
+		return nil, err
 	}
 	return other, nil
 }
@@ -215,8 +418,11 @@ func (exec *groupAggExec) BatchMerge(next AggFuncExec, offset int, groups []uint
 	if err != nil {
 		return err
 	}
-	if exec.IsDistinct() {
-		return exec.batchMergeArgs(&other.aggExec, offset, groups, true)
+	if exec.saveArg {
+		if err = exec.batchMergeArgs(&other.aggExec, offset, groups, exec.isDistinct); err != nil {
+			return err
+		}
+		return exec.grown()
 	}
 	err = exec.def.Combine(&exec.states, groups, &other.states, offset)
 	exec.compactGroups(groups)
@@ -354,9 +560,20 @@ func (exec *groupAggExec) applySeed() error {
 
 // Flush returns one result vector per state chunk and leaves the executor
 // empty.
+// FlushWithContext is Flush; a Final checks ctx (States.Context).
+func (exec *groupAggExec) FlushWithContext(ctx context.Context) ([]*vector.Vector, error) {
+	exec.states.ctx = ctx
+	defer func() { exec.states.ctx = nil }()
+	return exec.Flush()
+}
+
 func (exec *groupAggExec) Flush() (_ []*vector.Vector, retErr error) {
-	if exec.IsDistinct() {
+	if exec.IsDistinct() && !exec.saved {
 		return exec.flushDistinct()
+	}
+	exec.freePendingObjects()
+	if err := exec.sync(); err != nil {
+		return nil, err
 	}
 	if err := exec.widenIfNarrow(); err != nil {
 		return nil, err
@@ -609,12 +826,18 @@ func (exec *groupAggExec) Free() {
 	exec.bulk = nil
 	exec.compactAt = nil
 	exec.live = 0
+	if exec.def.Runtime != nil {
+		exec.def.Runtime.Free()
+	}
 }
 
 func (exec *groupAggExec) Size() int64 {
 	size := exec.aggExec.Size()
 	if exec.seed != nil {
 		size += exec.seed.Size()
+	}
+	if exec.def.Runtime != nil {
+		size += exec.def.Runtime.Size()
 	}
 	return size
 }
@@ -626,7 +849,7 @@ func (*groupAggExec) sourcePreservingMerge() {}
 // windowPrefixState allows window prefix snapshots, which copy state bytes,
 // when every state column is fixed width.
 func (exec *groupAggExec) windowPrefixState() *aggExec {
-	if exec.IsDistinct() {
+	if exec.saveArg || exec.object != nil {
 		return nil
 	}
 	for _, typ := range exec.stateTypes {
@@ -638,8 +861,11 @@ func (exec *groupAggExec) windowPrefixState() *aggExec {
 }
 
 func (exec *groupAggExec) PreflightBatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
+	if exec.saveArg {
 		return exec.aggExec.PreflightBatchFill(offset, groups, vectors)
+	}
+	if exec.object != nil {
+		return exec.preflightObjectFill(offset, groups, vectors)
 	}
 	if len(exec.varlena) == 0 {
 		// Fixed-width state reserves nothing: aggExec's check, without its
@@ -674,7 +900,17 @@ func (exec *groupAggExec) preflightVarlenaFill(offset int, groups []uint64, vect
 }
 
 func (exec *groupAggExec) PreflightBatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	if len(exec.varlena) == 0 || exec.IsDistinct() {
+	if exec.object != nil && !exec.IsDistinct() {
+		return exec.preflightObjectMerge(next, offset, groups)
+	}
+	if exec.saveArg {
+		other, err := exec.mergeSource(next)
+		if err != nil {
+			return err
+		}
+		return exec.aggExec.PreflightBatchMerge(other, offset, groups)
+	}
+	if len(exec.varlena) == 0 {
 		return exec.aggExec.PreflightBatchMerge(next, offset, groups)
 	}
 	other, err := exec.mergeSource(next)
@@ -728,4 +964,103 @@ func (exec *groupAggExec) preflightArgBytes(
 		}
 	}
 	return exec.applyVectorAreaCapacity(&needs, needCount)
+}
+
+// preflightObjectFill makes the object of each group a row reaches that has
+// none (for a strict Object column, a row without a NULL argument), then
+// runs the column's ReserveFill. When either fails, it frees the objects it
+// made, so the state is as it was.
+func (exec *groupAggExec) preflightObjectFill(offset int, groups []uint64, vectors []*vector.Vector) error {
+	if exec.allocation == nil {
+		return nil
+	}
+	if len(vectors) < len(exec.argTypes) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
+		return err
+	}
+	return exec.makeObjects(groups, func(i int) bool {
+		if !exec.object.Strict {
+			return true
+		}
+		for _, vec := range vectors {
+			if vec.IsNull(uint64(offset + i)) {
+				return false
+			}
+		}
+		return true
+	}, func() error {
+		if exec.object.ReserveFill == nil {
+			return nil
+		}
+		return exec.object.ReserveFill(&exec.states, offset, groups, vectors)
+	})
+}
+
+// preflightObjectMerge makes the object of each group a source group that has
+// one merges into, then runs the column's ReserveMerge.
+func (exec *groupAggExec) preflightObjectMerge(next AggFuncExec, offset int, groups []uint64) error {
+	other, err := exec.mergeSource(next)
+	if err != nil {
+		return err
+	}
+	if exec.allocation == nil {
+		return nil
+	}
+	if len(groups) > hashmap.UnitLimit || offset < 0 ||
+		offset > other.GetNumGroups()-len(groups) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	return exec.makeObjects(groups, func(i int) bool {
+		x, y := other.getXY(uint64(offset + i))
+		return other.state[x].objects[y] != nil
+	}, func() error {
+		if exec.object.ReserveMerge == nil {
+			return nil
+		}
+		return exec.object.ReserveMerge(&exec.states, groups, &other.states, offset)
+	})
+}
+
+// makeObjects makes the missing object of each group groups[i] for which
+// reaches(i), then calls reserve. The objects are pending: a group takes its
+// object when Step or Combine reaches it. Objects an earlier preflight made
+// that no group took are freed first, and when making or reserve fails, the
+// objects made here are freed too.
+func (exec *groupAggExec) makeObjects(groups []uint64, reaches func(i int) bool, reserve func() error) (err error) {
+	exec.freePendingObjects()
+	defer func() {
+		if err != nil {
+			exec.freePendingObjects()
+		}
+	}()
+	if len(groups) > hashmap.UnitLimit {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	if exec.pendingObjects == nil {
+		exec.pendingObjects = make(map[uint64]AggObject, hashmap.UnitLimit)
+	}
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y, state, err := exec.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		if int(y) >= len(state.objects) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		key := objectKey(x, y)
+		if _, ok := exec.pendingObjects[key]; ok || state.objects[y] != nil || !reaches(i) {
+			continue
+		}
+		obj, err := exec.object.New(exec.mp, exec.allocation)
+		if err != nil {
+			return err
+		}
+		exec.pendingObjects[key] = obj
+	}
+	return reserve()
 }

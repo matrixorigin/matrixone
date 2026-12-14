@@ -620,6 +620,7 @@ func (s *service) handleRemoteLock(
 		rows,
 		LockOptions{
 			LockOptions:                opts,
+			firstRemoteBind:            admission.firstRemoteBind,
 			async:                      true,
 			remoteLockOwnerWaitTimeout: s.cfg.RemoteLockOwnerWaitTimeout.Duration,
 			replaceTxnLocks:            replaceTxnLocks,
@@ -799,6 +800,7 @@ func (s *service) handleForwardLock(
 		rows,
 		LockOptions{
 			LockOptions:                opts,
+			firstRemoteBind:            admission.firstRemoteBind,
 			async:                      true,
 			remoteLockOwnerWaitTimeout: s.cfg.RemoteLockOwnerWaitTimeout.Duration,
 			replaceTxnLocks:            replaceTxnLocks,
@@ -1182,7 +1184,9 @@ func (s *service) getLocalLockTableWithContext(
 			}
 			return nil, ErrLockTableNotFound
 		}
-		if l.getBind().Changed(req.LockTable) {
+		// A cold owner can redirect an ordinary Lock just like a warm owner.
+		// No transaction or grant has been created for this request yet.
+		if req.Method != pb.Method_Lock && req.Method != pb.Method_LockWriterFair && l.getBind().Changed(req.LockTable) {
 			return nil, ErrLockTableNotFound
 		}
 	}

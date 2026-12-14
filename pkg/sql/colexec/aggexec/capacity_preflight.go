@@ -863,6 +863,9 @@ func (ae *aggExec) preflightBatchFillArgs(
 	if distinct {
 		return ae.preflightDistinctBatchFillArgs(offset, groups, vectors)
 	}
+	if ae.denseArgs {
+		return ae.preflightDenseFill(offset, groups, vectors[0])
+	}
 	if len(vectors) == 1 {
 		return ae.preflightNonDistinctSingleBatchFillArg(
 			offset, groups, vectors)
@@ -1397,6 +1400,9 @@ func (ae *aggExec) preflightBatchMergeArgs(
 ) error {
 	if other == nil || offset < 0 || offset > other.GetNumGroups()-len(groups) {
 		return mpool.ErrAllocationAccountInvalid
+	}
+	if ae.denseArgs {
+		return ae.preflightDenseMerge(other, offset, groups)
 	}
 	// A merge destination may already contain published fixed-index keys when
 	// a later work unit is admitted. Converting that representation to a
@@ -1977,291 +1983,6 @@ func (exec *groupConcatExec) PreflightBatchMerge(
 	return exec.aggExec.PreflightBatchMerge(next, offset, groups)
 }
 
-type bitmapPreflightTarget struct {
-	chunk    int
-	row      uint16
-	required int
-}
-
-func (e *bmpExecCommon) bitmapTarget(
-	group uint64,
-) (int, uint16, *aggState, *bmp, error) {
-	x, y, state, err := e.validatePreflightTarget(group)
-	if err != nil {
-		return 0, 0, nil, nil, err
-	}
-	if state.mobs[y] == nil {
-		return x, y, state, nil, nil
-	}
-	value, ok := state.mobs[y].(*bmp)
-	if !ok || value == nil {
-		return 0, 0, nil, nil, mpool.ErrAllocationAccountInvariant
-	}
-	return x, y, state, value, nil
-}
-
-func addBitmapPreflightTarget(
-	targets *[hashmap.UnitLimit]bitmapPreflightTarget,
-	count *int,
-	chunk int,
-	row uint16,
-	additional int,
-) error {
-	if additional < 0 {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	for i := 0; i < *count; i++ {
-		if targets[i].chunk == chunk && targets[i].row == row {
-			if targets[i].required > math.MaxInt-additional {
-				return mpool.ErrAllocationAllocatorLimit
-			}
-			targets[i].required += additional
-			return nil
-		}
-	}
-	if *count == len(targets) {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	targets[*count] = bitmapPreflightTarget{
-		chunk: chunk, row: row, required: additional,
-	}
-	*count++
-	return nil
-}
-
-func (e *bmpExecCommon) applyBitmapPreflight(
-	targets *[hashmap.UnitLimit]bitmapPreflightTarget,
-	count int,
-) error {
-	for i := 0; i < count; i++ {
-		target := targets[i]
-		state := e.preflightStateAt(target.chunk)
-		if state == nil || int(target.row) >= int(state.capacity) {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		var value *bmp
-		if state.mobs[target.row] == nil {
-			var err error
-			value, err = makeBmp(e.mp, e.allocation)
-			if err != nil {
-				return err
-			}
-			value.reserved = true
-		} else {
-			var ok bool
-			value, ok = state.mobs[target.row].(*bmp)
-			if !ok || value.allocation == nil {
-				return mpool.ErrAllocationAccountInvariant
-			}
-		}
-		if target.required > math.MaxInt-len(value.values) {
-			return mpool.ErrAllocationAllocatorLimit
-		}
-		if err := value.ensureCapacity(len(value.values) + target.required); err != nil {
-			return err
-		}
-		if state.mobs[target.row] == nil {
-			state.mobs[target.row] = value
-		}
-	}
-	return nil
-}
-
-func (e *bmpConstructExec) PreflightBatchFill(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
-	if e == nil || e.allocation == nil {
-		return nil
-	}
-	if len(vectors) != 1 || len(groups) > hashmap.UnitLimit {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
-		return err
-	}
-	var targets [hashmap.UnitLimit]bitmapPreflightTarget
-	targetCount := 0
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		row, err := preflightPhysicalRow(vectors[0], offset+i)
-		if err != nil {
-			return err
-		}
-		if vectors[0].IsNull(uint64(row)) {
-			continue
-		}
-		x, y, _, current, err := e.bitmapTarget(group)
-		if err != nil {
-			return err
-		}
-		value := uint32(vector.GetFixedAtNoTypeCheck[uint64](vectors[0], row))
-		if current != nil {
-			if _, found := slices.BinarySearch(current.values, value); found {
-				continue
-			}
-		}
-		duplicate := false
-		for earlier := 0; earlier < i; earlier++ {
-			if groups[earlier] != group {
-				continue
-			}
-			earlierRow, err := preflightPhysicalRow(vectors[0], offset+earlier)
-			if err != nil {
-				return err
-			}
-			if !vectors[0].IsNull(uint64(earlierRow)) &&
-				uint32(vector.GetFixedAtNoTypeCheck[uint64](vectors[0], earlierRow)) == value {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			if err := addBitmapPreflightTarget(
-				&targets, &targetCount, x, y, 1); err != nil {
-				return err
-			}
-		}
-	}
-	return e.applyBitmapPreflight(&targets, targetCount)
-}
-
-func (e *bmpConstructExec) PreflightBatchMerge(
-	next AggFuncExec,
-	offset int,
-	groups []uint64,
-) error {
-	other, ok := next.(*bmpConstructExec)
-	if !ok || other == nil {
-		return mpool.ErrAllocationAccountInvariant
-	}
-	return e.preflightBitmapMerge(&other.bmpExecCommon, offset, groups)
-}
-
-func (e *bmpOrExec) PreflightBatchFill(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
-	if e == nil || e.allocation == nil {
-		return nil
-	}
-	if len(vectors) != 1 || len(groups) > hashmap.UnitLimit {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
-		return err
-	}
-	var targets [hashmap.UnitLimit]bitmapPreflightTarget
-	targetCount := 0
-	// Publication decodes directly into the pre-reserved target and then
-	// normalizes it in place. Reserve the input cardinality: overlap may make
-	// this conservative, but publication performs no second allocation and the
-	// work stays linear in the input wire size.
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		row, err := preflightPhysicalRow(vectors[0], offset+i)
-		if err != nil {
-			return err
-		}
-		if vectors[0].IsNull(uint64(row)) {
-			continue
-		}
-		x, y, _, _, err := e.bitmapTarget(group)
-		if err != nil {
-			return err
-		}
-		cardinality, err := scanAccountedBitmapWire(
-			vectors[0].GetBytesAt(row), nil)
-		if err != nil {
-			return err
-		}
-		if err := addBitmapPreflightTarget(
-			&targets, &targetCount, x, y, cardinality); err != nil {
-			return err
-		}
-	}
-	return e.applyBitmapPreflight(&targets, targetCount)
-}
-
-func (e *bmpOrExec) PreflightBatchMerge(
-	next AggFuncExec,
-	offset int,
-	groups []uint64,
-) error {
-	other, ok := next.(*bmpOrExec)
-	if !ok || other == nil {
-		return mpool.ErrAllocationAccountInvariant
-	}
-	return e.preflightBitmapMerge(&other.bmpExecCommon, offset, groups)
-}
-
-func (e *bmpExecCommon) preflightBitmapMerge(
-	other *bmpExecCommon,
-	offset int,
-	groups []uint64,
-) error {
-	if e == nil || e.allocation == nil || other == nil ||
-		offset < 0 || len(groups) > hashmap.UnitLimit {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	var targets [hashmap.UnitLimit]bitmapPreflightTarget
-	targetCount := 0
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		sourceIndex := offset + i
-		x2, y2 := other.getXY(uint64(sourceIndex))
-		if x2 < 0 || x2 >= len(other.state) ||
-			int(y2) >= int(other.state[x2].length) {
-			return mpool.ErrAllocationAccountInvalid
-		}
-		if other.state[x2].mobs[y2] == nil {
-			continue
-		}
-		source, ok := other.state[x2].mobs[y2].(*bmp)
-		if !ok {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		if source.reserved {
-			continue
-		}
-		x, y, _, current, err := e.bitmapTarget(group)
-		if err != nil {
-			return err
-		}
-		additional := 0
-		if source.allocation != nil {
-			additional = len(source.values)
-			if current != nil {
-				additional = bitmapMergeGrowth(current.values, source.values)
-			}
-		} else {
-			for iterator := source.legacy.Iterator(); iterator.HasNext(); {
-				value := iterator.Next()
-				if current == nil {
-					additional++
-				} else if _, found := slices.BinarySearch(current.values, value); !found {
-					additional++
-				}
-			}
-		}
-		// Earlier sources only add to the target, so adding each source's
-		// growth against the original target bounds the whole batch.
-		if err := addBitmapPreflightTarget(
-			&targets, &targetCount, x, y, additional); err != nil {
-			return err
-		}
-	}
-	return e.applyBitmapPreflight(&targets, targetCount)
-}
-
 func addJSONArgumentCapacity(
 	base *aggExec,
 	needs *[hashmap.UnitLimit]argumentChunkCapacity,
@@ -2429,4 +2150,58 @@ func (exec *jsonObjectAggExec) PreflightBatchMerge(
 		return mpool.ErrAllocationAccountInvariant
 	}
 	return exec.aggExec.PreflightBatchMerge(other, offset, groups)
+}
+
+// preflightDenseFill reserves room in a dense state for the non-NULL rows
+// routed to its group.
+func (ae *aggExec) preflightDenseFill(offset int, groups []uint64, vec *vector.Vector) error {
+	rows := 0
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		row, err := preflightPhysicalRow(vec, offset+i)
+		if err != nil {
+			return err
+		}
+		if !vec.IsNull(uint64(row)) {
+			rows++
+		}
+	}
+	return ae.reserveDense(groups, rows)
+}
+
+// preflightDenseMerge reserves room in a dense state for the arguments of
+// the groups merged into it.
+func (ae *aggExec) preflightDenseMerge(other *aggExec, offset int, groups []uint64) error {
+	rows := 0
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y := other.getXY(uint64(offset + i))
+		if x >= len(other.state) || int(y) >= int(other.state[x].length) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		rows += int(other.state[x].argCnt[y])
+	}
+	return ae.reserveDense(groups, rows)
+}
+
+// reserveDense reserves rows more values in the state of groups, which must
+// all be the executor's one group.
+func (ae *aggExec) reserveDense(groups []uint64, rows int) error {
+	for _, group := range groups {
+		if group != GroupNotMatched && group != 1 {
+			return mpool.ErrAllocationAccountInvariant
+		}
+	}
+	if rows == 0 {
+		return nil
+	}
+	state := ae.preflightStateAt(0)
+	if state == nil || !state.dense {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	return state.denseVals.reserve(state.denseType, rows, state.allocation, ae.mp)
 }
