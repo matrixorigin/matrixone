@@ -663,25 +663,29 @@ func (builder *QueryBuilder) applyIndicesForProject(nodeID int32, projNode *plan
 	}
 END_FULLTEXT:
 
-	if rewritten, err := builder.applyScalarVectorIndex(nodeID); rewritten != nodeID || err != nil {
-		return rewritten, err
-	}
-	if rewritten, applied, err := builder.applyVectorIndexForEquiJoin(nodeID); applied || err != nil {
-		return rewritten, err
-	}
-
-	// 1. Vector Index Check
-	// Handle Queries like
-	// SELECT id,embedding FROM tbl ORDER BY l2_distance(embedding, "[1,2,3]") LIMIT 10;
-	vecCtx = builder.buildVectorSortContext(projNode)
-	if vecCtx == nil {
-		vecCtx = builder.buildVectorSortContextThroughJoin(projNode)
-	}
-	if vecCtx != nil {
-		if rewritten, applied, err := builder.applyVectorIndexForSortContext(nodeID, vecCtx, colRefCnt, idxColMap); applied || err != nil {
+	// Vector search uses the page limit as its candidate budget. Count
+	// over the exact stream instead when the client requested FOUND_ROWS.
+	if !builder.sqlCalcFoundRows {
+		if rewritten, err := builder.applyScalarVectorIndex(nodeID); rewritten != nodeID || err != nil {
 			return rewritten, err
 		}
-		builder.stabilizeExactVectorSort(vecCtx)
+		if rewritten, applied, err := builder.applyVectorIndexForEquiJoin(nodeID); applied || err != nil {
+			return rewritten, err
+		}
+
+		// 1. Vector Index Check
+		// Handle Queries like
+		// SELECT id,embedding FROM tbl ORDER BY l2_distance(embedding, "[1,2,3]") LIMIT 10;
+		vecCtx = builder.buildVectorSortContext(projNode)
+		if vecCtx == nil {
+			vecCtx = builder.buildVectorSortContextThroughJoin(projNode)
+		}
+		if vecCtx != nil {
+			if rewritten, applied, err := builder.applyVectorIndexForSortContext(nodeID, vecCtx, colRefCnt, idxColMap); applied || err != nil {
+				return rewritten, err
+			}
+			builder.stabilizeExactVectorSort(vecCtx)
+		}
 	}
 	if guard := builder.projectSpecialGuards[nodeID]; guard != nil && guard.kinds&specialIndexKindEquiVector != 0 {
 		// No special rewrite was adopted. Return the original subtree to the
@@ -711,7 +715,7 @@ END_FULLTEXT:
 // can evaluate the complete predicate and a total logical SQL order. The final
 // SQL Top remains in place. This is not a static reader limit across a JOIN.
 func (builder *QueryBuilder) pushRegularIndexBackfillTop(projNode *plan.Node, colRefCnt map[[2]int32]int) {
-	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate {
+	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || builder.sqlCalcFoundRows {
 		return
 	}
 	sortNode := builder.resolveSortNode(projNode, 1)

@@ -3354,6 +3354,15 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 
 	builder.applyEnumSetHashKeys()
 	builder.parseOptimizeHints()
+	if builder.sqlCalcFoundRows {
+		if builder.optimizerHints == nil {
+			builder.optimizerHints = &OptimizerHints{}
+		}
+		// Preserve the complete input stream for FOUND_ROWS(); this hint is
+		// internal and overrides global limit-pushdown settings for this query.
+		builder.optimizerHints.pushDownLimitToScan = 1
+		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
+	}
 	for i, rootID := range builder.qry.Steps {
 		deferredPoints := make(map[int32]struct{})
 		builder.skipStats = builder.canSkipStats()
@@ -6963,7 +6972,9 @@ func (builder *QueryBuilder) bindSelectClause(
 		return
 	}
 
-	if len(clause.Exprs) == 1 {
+	// SQL_CALC_FOUND_ROWS needs a real table scan even for SELECT * LIMIT 0.
+	// A columns-only descriptor lacks the relation identity used by the reader.
+	if !builder.sqlCalcFoundRows && len(clause.Exprs) == 1 {
 		switch clause.Exprs[0].Expr.(type) {
 		case tree.UnqualifiedStar:
 			if astLimit != nil && astLimit.Count != nil {
