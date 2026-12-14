@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -457,7 +458,7 @@ func TestMaterializedViewRowsFromBatchRejectsMalformedDeletes(t *testing.T) {
 			wantErr: "does not retain rowid",
 		},
 		{
-			name: "invalid commit timestamp", attrs: []string{catalog.Row_ID, "commit_ts"},
+			name: "invalid commit timestamp", attrs: []string{catalog.Row_ID, objectio.DefaultCommitTS_Attr},
 			vectors: []*vector.Vector{
 				testutil.NewVector(1, types.T_Rowid.ToType(), mp, false, []types.Rowid{rowID}),
 				testutil.NewVector(1, types.T_int64.ToType(), mp, false, []int64{1}),
@@ -476,6 +477,36 @@ func TestMaterializedViewRowsFromBatchRejectsMalformedDeletes(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
+}
+
+func TestMaterializedViewRowsPreserveUserCommitTS(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		require.Zero(t, mp.CurrNB())
+		mpool.DeleteMPool(mp)
+	})
+	var blockID types.Blockid
+	rowID := types.NewRowid(&blockID, 1)
+	bat := testutil.NewBatchWithVectors([]*vector.Vector{
+		testutil.NewVector(1, types.T_Rowid.ToType(), mp, false, []types.Rowid{rowID}),
+		testutil.NewVector(1, types.T_int64.ToType(), mp, false, []int64{20}),
+		testutil.NewVector(1, types.T_TS.ToType(), mp, false, []types.TS{types.BuildTS(30, 0)}),
+	}, nil)
+	atomic := NewAtomicBatch(mp)
+	atomic.Attrs = []string{catalog.Row_ID, "commit_ts", objectio.DefaultCommitTS_Attr}
+	atomic.Batches = []*batch.Batch{bat}
+	atomic.Rows.Set(AtomicBatchRow{Pk: []byte("row"), Src: bat})
+	t.Cleanup(atomic.Close)
+
+	var got []materializedViewChangeRow
+	require.NoError(t, visitMaterializedViewRows(t.Context(), atomic, true,
+		map[string]bool{"commit_ts": true}, 10, 1024,
+		func(rows []materializedViewChangeRow) error {
+			got = append(got, rows...)
+			return nil
+		}))
+	require.Len(t, got, 1)
+	require.Equal(t, map[string]any{"commit_ts": int64(20)}, got[0].Values)
 }
 
 func TestMaterializedViewFastRefreshDoesNotFallback(t *testing.T) {
@@ -529,7 +560,7 @@ func TestMaterializedViewConsumerAppliesInsertAndDeleteTail(t *testing.T) {
 	atomicInsert.Batches = []*batch.Batch{insertBat}
 	atomicInsert.Rows.Set(AtomicBatchRow{Pk: []byte("insert"), Src: insertBat})
 	atomicDelete := NewAtomicBatch(mp)
-	atomicDelete.Attrs = []string{catalog.Row_ID, "commit_ts"}
+	atomicDelete.Attrs = []string{catalog.Row_ID, objectio.DefaultCommitTS_Attr}
 	atomicDelete.Batches = []*batch.Batch{deleteBat}
 	atomicDelete.Rows.Set(AtomicBatchRow{Pk: []byte("delete"), Src: deleteBat})
 

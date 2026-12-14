@@ -47,6 +47,26 @@ type controlledMVRowIDReader struct {
 	err  error
 }
 
+type budgetedMVRowIDReader struct {
+	calls   int
+	payload []byte
+}
+
+func (r *budgetedMVRowIDReader) ReadRowsByRowID(
+	_ context.Context, rowids []types.Rowid, _ types.TS, columns []string,
+	_ *mpool.MPool, budget *engine.RowIDReadBudget,
+) ([][]any, error) {
+	r.calls++
+	rows := make([][]any, 0, len(rowids))
+	for _, id := range rowids {
+		if err := budget.Charge(128 + 128*len(columns) + 2*len(r.payload)); err != nil {
+			return nil, err
+		}
+		rows = append(rows, []any{int64(id.GetRowOffset()), r.payload})
+	}
+	return rows, nil
+}
+
 func (r *controlledMVRowIDReader) ReadRowsByRowID(
 	context.Context, []types.Rowid, types.TS, []string, *mpool.MPool, *engine.RowIDReadBudget,
 ) ([][]any, error) {
@@ -110,6 +130,42 @@ func TestReadMaterializedViewDeletedRowsFailureBoundaries(t *testing.T) {
 	require.ErrorIs(t, err, sourceErr)
 	_, err = readMaterializedViewDeletedRows(t.Context(), &controlledMVRowIDReader{}, deletes, types.BuildTS(10, 0), []string{"id"})
 	require.ErrorContains(t, err, "returned 0 rows for 1 deletes")
+}
+
+func TestVisitMaterializedViewDeletedRowsSplitsHistoricalBudget(t *testing.T) {
+	var block types.Blockid
+	deletes := make([]materializedViewChangeRow, 256)
+	for i := range deletes {
+		deletes[i] = materializedViewChangeRow{
+			RowID:    types.NewRowid(&block, uint32(i)),
+			CommitTS: types.BuildTS(20, 0),
+		}
+	}
+	reader := &budgetedMVRowIDReader{payload: make([]byte, 32768)}
+	seen := make(map[int64]bool, len(deletes))
+	chunks := 0
+	err := visitMaterializedViewDeletedRows(t.Context(), reader, deletes,
+		types.BuildTS(10, 0), []string{"k", "payload"},
+		func(rows []materializedViewChangeRow) error {
+			chunks++
+			for _, row := range rows {
+				key := row.Values["k"].(int64)
+				require.False(t, seen[key])
+				seen[key] = true
+				require.Len(t, row.Values["payload"].([]byte), 32768)
+			}
+			return nil
+		})
+	require.NoError(t, err)
+	require.Len(t, seen, len(deletes))
+	require.Greater(t, chunks, 1)
+	require.Greater(t, reader.calls, chunks, "the first whole-batch lookup must hit the budget")
+
+	tooLarge := &budgetedMVRowIDReader{payload: make([]byte, engine.MaxRowIDReadBytes/2+1)}
+	err = visitMaterializedViewDeletedRows(t.Context(), tooLarge, deletes[:1],
+		types.BuildTS(10, 0), []string{"k", "payload"},
+		func([]materializedViewChangeRow) error { t.Fatal("oversized row must not be applied"); return nil })
+	require.ErrorIs(t, err, engine.ErrRowIDReadLimit)
 }
 
 func TestMaterializedViewDeletedHistoricalJSONDelta(t *testing.T) {

@@ -1,0 +1,25 @@
+drop database if exists mv_review_27615_commit_budget;
+create database mv_review_27615_commit_budget;
+use mv_review_27615_commit_budget;
+create table src_commit(id int primary key, k int, commit_ts int);
+insert into src_commit values (1, 1, 10);
+create materialized view mv_commit refresh fast on change as select k, count(commit_ts) c from src_commit group by k;
+select count(*) = 1 and min(k) = 1 and min(c) = 1 as initial_commit from mv_commit;
+➤ initial_commit[-6,8,0]  𝄀
+1
+insert into src_commit values (2, 1, 20);
+select count(*) = 1 and min(k) = 1 and min(c) = 2 as tail_commit from mv_commit;
+➤ tail_commit[-6,8,0]  𝄀
+1
+create table src_payload(id int primary key, k int, payload varbinary(32768));
+insert into src_payload select result, 1, repeat('x', 32768) from generate_series(1, 256) g;
+create materialized view mv_payload_fast refresh fast on change as select k, count(payload) c from src_payload group by k;
+create materialized view mv_payload_force refresh force on change as select k, count(payload) c from src_payload group by k;
+select (select count(*) = 1 and min(c) = 256 from mv_payload_fast) and (select count(*) = 1 and min(c) = 256 from mv_payload_force) as initial_payload;
+➤ initial_payload[-6,8,0]  𝄀
+1
+delete from src_payload where k = 1;
+select (select count(*) = 0 from mv_payload_fast) and (select count(*) = 0 from mv_payload_force) as deleted_payload;
+➤ deleted_payload[-6,8,0]  𝄀
+1
+drop database mv_review_27615_commit_budget;

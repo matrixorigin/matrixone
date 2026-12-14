@@ -367,7 +367,10 @@ func visitMaterializedViewRows(ctx context.Context, bat *AtomicBatch, insert boo
 }
 
 func isMaterializedViewCommitColumn(name string) bool {
-	return name == objectio.DefaultCommitTS_Attr || name == "commit_ts" || name == "__mo_commit_ts"
+	// The change stream appends commit metadata under this reserved attribute.
+	// Plain names such as commit_ts belong to source tables and must remain
+	// available to incremental expressions.
+	return name == objectio.DefaultCommitTS_Attr
 }
 
 // materializedViewRefreshAtSources adds the same snapshot boundary to every

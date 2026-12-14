@@ -152,22 +152,8 @@ func (c *MaterializedViewConsumer) consumeIncremental(ctx context.Context, r Dat
 					return visitMaterializedViewRows(refreshCtx, data.deleteBatch, false, nil, materializedViewDeltaBatchRows, materializedViewDeltaMaxSQL, func(deletes []materializedViewChangeRow) error {
 						deleteRows += len(deletes)
 						for _, runtime := range selected {
-							oldRows, err := readMaterializedViewDeletedRows(refreshCtx, runtime.reader, deletes, from.GetFromTS(), runtime.desc.SourceColumns)
-							if err != nil {
-								return err
-							}
-							rows := make([]materializedViewChangeRow, len(oldRows))
-							for i, old := range oldRows {
-								if len(old) != len(runtime.desc.SourceColumns) {
-									return moerr.NewInternalErrorNoCtx("historical row column count changed")
-								}
-								values := make(map[string]any, len(old))
-								for j, column := range runtime.desc.SourceColumns {
-									values[strings.ToLower(column)] = old[j]
-								}
-								rows[i].Values = values
-							}
-							if err := apply(runtime, rows, true); err != nil {
+							if err := visitMaterializedViewDeletedRows(refreshCtx, runtime.reader, deletes, from.GetFromTS(), runtime.desc.SourceColumns,
+								func(rows []materializedViewChangeRow) error { return apply(runtime, rows, true) }); err != nil {
 								return err
 							}
 						}
@@ -312,6 +298,47 @@ func readMaterializedViewDeletedRows(
 		}
 	}
 	return result, nil
+}
+
+// visitMaterializedViewDeletedRows applies each owned before-image chunk before
+// reading the next one. Tombstone batches contain only row IDs and timestamps,
+// so their size cannot predict how much historical payload a lookup will copy.
+// Retry a budget-limited lookup with smaller chunks; a single oversized row
+// remains a terminal error.
+func visitMaterializedViewDeletedRows(
+	ctx context.Context,
+	reader engine.RowIDReader,
+	deletes []materializedViewChangeRow,
+	from types.TS,
+	columns []string,
+	visit func([]materializedViewChangeRow) error,
+) error {
+	if len(deletes) == 0 {
+		return nil
+	}
+	oldRows, err := readMaterializedViewDeletedRows(ctx, reader, deletes, from, columns)
+	if errors.Is(err, engine.ErrRowIDReadLimit) && len(deletes) > 1 {
+		middle := len(deletes) / 2
+		if err := visitMaterializedViewDeletedRows(ctx, reader, deletes[:middle], from, columns, visit); err != nil {
+			return err
+		}
+		return visitMaterializedViewDeletedRows(ctx, reader, deletes[middle:], from, columns, visit)
+	}
+	if err != nil {
+		return err
+	}
+	rows := make([]materializedViewChangeRow, len(oldRows))
+	for i, old := range oldRows {
+		if len(old) != len(columns) {
+			return moerr.NewInternalErrorNoCtx("historical row column count changed")
+		}
+		values := make(map[string]any, len(old))
+		for j, column := range columns {
+			values[strings.ToLower(column)] = old[j]
+		}
+		rows[i].Values = values
+	}
+	return visit(rows)
 }
 
 func materializedViewSourceColumnTypes(tableDef *planpb.TableDef, columns []string) ([]*types.Type, error) {
