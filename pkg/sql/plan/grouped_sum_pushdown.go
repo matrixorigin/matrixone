@@ -301,20 +301,20 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 func (builder *QueryBuilder) canPreaggregateMeasure(measure *plan.Expr, factTags map[int32]bool) bool {
 	fn := measure.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Args[0] == nil ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.AggConfig) != 0 ||
-		fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE {
+		uint64(fn.Func.Obj)&function.Distinct != 0 || fn.AggConfig != nil {
 		return false
 	}
 	arg := fn.Args[0]
-	switch fn.Func.ObjName {
-	case "sum":
+	fid, _ := BuiltinFunctionID(fn)
+	switch fid {
+	case function.SUM:
 		if !types.T(arg.Typ.Id).IsDecimal() || arg.Typ.Width > 38 || measure.Typ.Width < arg.Typ.Width+20 {
 			return false
 		}
 		if _, total := builder.groupedSumIntegerDigits(arg, factTags); !total {
 			return false
 		}
-	case "min", "max":
+	case function.MIN, function.MAX:
 		// Extrema of exact values combine without widening or reordering errors.
 		// A direct column cannot introduce a new error on an unmatched fact row.
 		col := arg.GetCol()

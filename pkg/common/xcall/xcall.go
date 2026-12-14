@@ -580,11 +580,17 @@ type UsearchSearch struct {
 	Filter     unsafe.Pointer // membership handle, or nil to keep every key
 	QueryKind  int64          // usearch_scalar_kind_t of the query
 	FilterKind int64          // MO_MEMBERSHIP_* (cgo/membership.h)
-	Exact      int64          // non-zero scans every key instead of the graph
+	Exact      int64          // 0 the graph, 1 every key, UsearchExactByKeys the membership's keys
+	MetricKind int64          // usearch_metric_kind_t, for UsearchExactByKeys
 	Count      uint64         // slots in keys and distances
 	found      uint64
 	err        uintptr // usearch's message, 0 on success
 }
+
+// UsearchExactByKeys is XC_USEARCH_EXACT_BY_KEYS: an exact search measures the keys of
+// its exact membership that the index holds instead of every indexed key; equal distances
+// are ordered by ascending key.
+const UsearchExactByKeys = 2
 
 // UsearchLayout reports UsearchSearch's size and field offsets, for tests that
 // check it against XCUsearchSearch without importing unsafe themselves.
@@ -596,6 +602,7 @@ func UsearchLayout() (size uintptr, offsets map[string]uintptr) {
 		"query_kind":  unsafe.Offsetof(s.QueryKind),
 		"filter_kind": unsafe.Offsetof(s.FilterKind),
 		"exact":       unsafe.Offsetof(s.Exact),
+		"metric_kind": unsafe.Offsetof(s.MetricKind),
 		"count":       unsafe.Offsetof(s.Count),
 		"found":       unsafe.Offsetof(s.found),
 		"error":       unsafe.Offsetof(s.err),

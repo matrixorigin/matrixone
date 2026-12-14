@@ -15,12 +15,11 @@
 package search
 
 import (
-	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -44,17 +43,20 @@ func (r *keyTestReader) TakeExplainDiagnostics() []*plan.Query {
 	return out
 }
 
-func readerTestKeys(t *testing.T, released *atomic.Int32) *keycodec.KeyPayload {
+type releaseCounter struct{ released *atomic.Int32 }
+
+func (a releaseCounter) Acquire(bytes int64) (int64, bool) { return bytes, true }
+func (a releaseCounter) Release(int64) int64               { a.released.Add(1); return 0 }
+
+func readerTestKeys(t *testing.T, released *atomic.Int32) docfilter.MembershipFilter {
 	t.Helper()
 	mp := mpool.MustNewZero()
 	v := vector.NewVec(types.T_int64.ToType(), mp)
 	defer v.Free(mp)
 	require.NoError(t, vector.AppendFixed(v, int64(42), false, mp))
-	data, err := v.MarshalBinary()
+	filter, err := docfilter.NewForC(v, releaseCounter{released})
 	require.NoError(t, err)
-	keys, err := keycodec.NewKeyPayload(context.Background(), [][]byte{data}, 0, func() { released.Add(1) })
-	require.NoError(t, err)
-	return keys
+	return filter
 }
 
 func TestRetainReaderKeysLifetimeAndDiagnostics(t *testing.T) {
@@ -63,7 +65,7 @@ func TestRetainReaderKeysLifetimeAndDiagnostics(t *testing.T) {
 	rootOwned := true
 	defer func() {
 		if rootOwned {
-			keys.Release()
+			keys.Free()
 		}
 	}()
 	closeErr := moerr.NewInternalErrorNoCtx("reader close failed")
@@ -75,7 +77,7 @@ func TestRetainReaderKeysLifetimeAndDiagnostics(t *testing.T) {
 			_ = reader.Close()
 		}
 	}()
-	keys.Release()
+	keys.Free()
 	rootOwned = false
 	require.Zero(t, released.Load())
 	diagnostic := readers[0].(engine.ExplainDiagnosticReader)
@@ -85,15 +87,12 @@ func TestRetainReaderKeysLifetimeAndDiagnostics(t *testing.T) {
 	require.NoError(t, readers[0].Close())
 	require.EqualValues(t, 1, first.closed.Load())
 	require.Zero(t, released.Load())
-	require.NoError(t, keys.Visit(context.Background(), func(v *vector.Vector) error {
-		require.EqualValues(t, 42, vector.MustFixedColNoTypeCheck[int64](v)[0])
-		return nil
-	}))
+	require.True(t, keys.Test(types.EncodeFixed(int64(42))))
 	require.ErrorIs(t, readers[1].Close(), closeErr)
 	require.ErrorIs(t, readers[1].Close(), closeErr)
 	require.EqualValues(t, 1, second.closed.Load())
 	require.EqualValues(t, 1, released.Load())
-	require.False(t, keys.Retain())
+	require.Nil(t, docfilter.TryShare(keys))
 }
 
 func TestRetainReaderKeysConcurrentClose(t *testing.T) {
@@ -102,7 +101,7 @@ func TestRetainReaderKeysConcurrentClose(t *testing.T) {
 	source := &keyTestReader{}
 	readers, err := RetainReaderKeys([]engine.Reader{source}, keys)
 	require.NoError(t, err)
-	keys.Release()
+	keys.Free()
 	var workers sync.WaitGroup
 	for range 8 {
 		workers.Go(func() { _ = readers[0].Close() })
@@ -115,7 +114,7 @@ func TestRetainReaderKeysConcurrentClose(t *testing.T) {
 func TestRetainReaderKeysRejectsReleasedOwner(t *testing.T) {
 	var released atomic.Int32
 	keys := readerTestKeys(t, &released)
-	keys.Release()
+	keys.Free()
 	first, second := &keyTestReader{}, &keyTestReader{}
 	readers, err := RetainReaderKeys([]engine.Reader{first, second}, keys)
 	require.Error(t, err)
@@ -131,7 +130,7 @@ func TestRetainReaderKeysPartialConstruction(t *testing.T) {
 	rootOwned := true
 	t.Cleanup(func() {
 		if rootOwned {
-			keys.Release()
+			keys.Free()
 		}
 	})
 	first := &keyTestReader{err: moerr.NewInternalErrorNoCtx("reader close failed")}
@@ -142,7 +141,7 @@ func TestRetainReaderKeysPartialConstruction(t *testing.T) {
 	require.EqualValues(t, 1, first.closed.Load())
 	require.EqualValues(t, 1, last.closed.Load(), "a close error must not skip remaining readers")
 	require.Zero(t, released.Load(), "construction borrows the caller's reference")
-	keys.Release()
+	keys.Free()
 	rootOwned = false
 	require.EqualValues(t, 1, released.Load(), "the partially constructed reader must release its reference")
 }

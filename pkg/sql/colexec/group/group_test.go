@@ -176,8 +176,7 @@ func orderedGroupConcatAgg(distinct bool) aggexec.AggFuncExecExpression {
 		aggexec.AggIdOfGroupConcat,
 		distinct,
 		[]*plan.Expr{colExpr(1, types.T_varchar), colExpr(2, types.T_int64)},
-		config,
-		plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+		aggexec.EncodeGroupConcatOrderedConfig(config, math.MaxUint64),
 	)
 }
 

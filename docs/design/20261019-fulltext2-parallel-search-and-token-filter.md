@@ -419,10 +419,9 @@ ISCP has not applied alike:
 - A row whose text changed is matched and scored by its indexed text.
 - When the plan joins the search to a scan of the source table, the join drops rows
   deleted from the source and re-checks predicates on INCLUDE columns and the primary
-  key against current values. A bounded search keeps the post-filter over-fetch of
-  `LIMIT + OFFSET` that the vector indexes use; when the join drops more of its
-  candidates than that over-fetch adds, the page has fewer than LIMIT rows, possibly
-  none.
+  key against current values. A bounded search asks for `LIMIT + OFFSET` candidates, and
+  2 more with a bloom membership (2026-12-11; it over-fetched before); when the join drops
+  candidates, the page has fewer than LIMIT rows, possibly none.
 - When the plan answers the query from the index alone (no scan of the source table),
   deleted rows and old INCLUDE values are returned as indexed.
 

@@ -17,7 +17,7 @@ package search
 import (
 	"sync"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -25,27 +25,32 @@ import (
 
 type keyReader struct {
 	engine.Reader
-	keys *keycodec.KeyPayload
-	once sync.Once
-	err  error
+	filter docfilter.MembershipFilter
+	once   sync.Once
+	err    error
 }
 
-// RetainReaderKeys gives each lazy reader its own key reference. Construction
-// borrows the caller's reference; Close releases keys after the reader closes.
-func RetainReaderKeys(readers []engine.Reader, keys *keycodec.KeyPayload) ([]engine.Reader, error) {
-	if keys == nil {
+// RetainReaderKeys gives each lazy reader its own membership filter reference.
+// Construction borrows the caller's reference; Close frees the filter after the
+// reader closes.
+func RetainReaderKeys(readers []engine.Reader, filter docfilter.MembershipFilter) ([]engine.Reader, error) {
+	if filter == nil {
 		return readers, nil
 	}
 	for i, reader := range readers {
-		if reader == nil || !keys.Retain() {
+		var share docfilter.MembershipFilter
+		if reader != nil {
+			share = docfilter.TryShare(filter)
+		}
+		if share == nil {
 			for _, opened := range readers {
 				if opened != nil {
 					_ = opened.Close()
 				}
 			}
-			return nil, moerr.NewInvalidStateNoCtx("runtime keys were released before reader construction")
+			return nil, moerr.NewInvalidStateNoCtx("runtime membership filter was released before reader construction")
 		}
-		readers[i] = &keyReader{Reader: reader, keys: keys}
+		readers[i] = &keyReader{Reader: reader, filter: share}
 	}
 	return readers, nil
 }
@@ -58,6 +63,6 @@ func (r *keyReader) TakeExplainDiagnostics() []*plan.Query {
 }
 
 func (r *keyReader) Close() error {
-	r.once.Do(func() { defer r.keys.Release(); r.err = r.Reader.Close() })
+	r.once.Do(func() { defer r.filter.Free(); r.err = r.Reader.Close() })
 	return r.err
 }

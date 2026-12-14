@@ -126,7 +126,7 @@ func TestMinMaxJSONMergeAndExtraAdmission(t *testing.T) {
 
 			for _, invalid := range [][]byte{nil, {}, {0xff}, {byte(bytejson.TpCodeArray), 1}} {
 				extraExec := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
-				require.Error(t, extraExec.SetExtraInformation(invalid, 0))
+				require.Error(t, extraExec.SeedStatistics(invalid))
 				extraExec.Free()
 			}
 			for _, tc := range []struct {
@@ -144,7 +144,7 @@ func TestMinMaxJSONMergeAndExtraAdmission(t *testing.T) {
 					extra := minMaxJSONBytes(t, int64(1))
 					before := bytes.Clone(extra)
 					extraExec := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
-					require.NoError(t, extraExec.SetExtraInformation(extra, 0))
+					require.NoError(t, extraExec.SeedStatistics(extra))
 					tc.mutate(extra)
 					require.NotEqual(t, before, extra,
 						"the caller mutation must change the submitted payload")
@@ -227,8 +227,9 @@ func TestMinMaxJSONSeedWithAllocationAccount(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
 	extra := minMaxJSONBytes(t, int64(1))
-	exec, err := MakeGroupAgg(mp, AggIdOfMin, false, allocation, extra, types.T_json.ToType())
+	exec, err := MakeGroupAgg(mp, AggIdOfMin, false, allocation, nil, types.T_json.ToType())
 	require.NoError(t, err)
+	require.NoError(t, exec.SeedStatistics(extra))
 	require.NoError(t, exec.GroupGrow(2))
 	results, err := exec.Flush()
 	require.NoError(t, err)
@@ -241,8 +242,9 @@ func TestMinMaxJSONSeedWithAllocationAccount(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 
 	// Free without Flush releases the seed too.
-	exec, err = MakeGroupAgg(mp, AggIdOfMax, false, nil, extra, types.T_json.ToType())
+	exec, err = MakeGroupAgg(mp, AggIdOfMax, false, nil, nil, types.T_json.ToType())
 	require.NoError(t, err)
+	require.NoError(t, exec.SeedStatistics(extra))
 	exec.Free()
 	require.Zero(t, mp.CurrNB())
 }
@@ -681,7 +683,7 @@ func TestMinMaxExtraWinsAndLosses(t *testing.T) {
 			agg := makeMinMaxExec(mp, AggIdOfMin, true, test.typ)
 			require.NoError(t, agg.GroupGrow(1))
 			require.NoError(t, agg.BulkFill(0, []*vector.Vector{input}))
-			require.NoError(t, agg.SetExtraInformation(test.extra, 0))
+			require.NoError(t, agg.SeedStatistics(test.extra))
 			results, err := agg.Flush()
 			require.NoError(t, err)
 			if test.typ.IsVarlen() {
@@ -711,7 +713,7 @@ func TestMinMaxExtraPopulatesEmptyGroups(t *testing.T) {
 			mp := mpool.MustNewZero()
 			agg := makeMinMaxExec(mp, AggIdOfMin, true, tc.typ)
 			require.NoError(t, agg.GroupGrow(2))
-			require.NoError(t, agg.SetExtraInformation(tc.extra, 0))
+			require.NoError(t, agg.SeedStatistics(tc.extra))
 			results, err := agg.Flush()
 			require.NoError(t, err)
 			require.Equal(t, 2, results[0].Length())

@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/binary"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -455,6 +454,9 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 	} else {
 		expr, err = b.bindPreparedNumericFuncExpr(funcName, astExpr.Exprs, depth)
 	}
+	if err == nil {
+		err = SplitAggregateConfig(b.GetContext(), expr.GetF())
+	}
 	if err != nil {
 		b.insideAgg = false
 		return nil, err
@@ -592,12 +594,16 @@ func applyOrderedSetAggregateDirection(
 		return moerr.NewInternalError(ctx,
 			"invalid ordered-set aggregate expression")
 	}
-	if orderExpr.Direction == tree.Descending {
-		fn.AggConfig = []byte{1}
-	} else {
-		fn.AggConfig = []byte{0}
+	if err := SplitAggregateConfig(ctx, fn); err != nil {
+		return err
 	}
-	fn.AggConfigType = plan.AggregateConfigType_AGG_CONFIG_NONE
+	percentile := fn.GetAggConfig().GetPercentile()
+	if percentile == nil {
+		return moerr.NewInternalError(ctx,
+			"invalid ordered-set aggregate expression")
+	}
+	percentile.Descending = orderExpr.Direction == tree.Descending
+	percentile.WithinGroup = true
 	return nil
 }
 
@@ -808,8 +814,6 @@ func isCountFuncExpr(astExpr tree.Expr) bool {
 	return ok && strings.EqualFold(funcRef.ColName(), "count")
 }
 
-const groupConcatOrderConfigVersion = byte(2)
-
 func (b *HavingBinder) bindGroupConcatOrderBy(
 	astExpr *tree.FuncExpr,
 	expr *plan.Expr,
@@ -824,16 +828,13 @@ func (b *HavingBinder) bindGroupConcatOrderBy(
 	if fn == nil {
 		return moerr.NewInternalError(b.GetContext(), "invalid group_concat expression")
 	}
-	concatArgCount := len(fn.Args) - 1
+	cfg := fn.GetAggConfig().GetGroupConcat()
+	if cfg == nil {
+		return moerr.NewInternalError(b.GetContext(), "invalid group_concat expression")
+	}
+	concatArgCount := len(fn.Args)
 	if concatArgCount < 1 {
 		return moerr.NewSyntaxError(b.GetContext(), "group_concat requires arguments")
-	}
-	separatorLiteral := fn.Args[concatArgCount].GetLit()
-	separator := ""
-	if separatorLiteral != nil {
-		separator = separatorLiteral.GetSval()
-	} else if value, ok := astExpr.Exprs[len(astExpr.Exprs)-1].(*tree.NumVal); !ok || (value.ValType != tree.P_null && value.ValType != tree.P_nulltext) {
-		return moerr.NewInternalError(b.GetContext(), "invalid group_concat separator")
 	}
 
 	orderExprs := make([]*plan.Expr, 0, len(astExpr.OrderBy))
@@ -939,18 +940,15 @@ func (b *HavingBinder) bindGroupConcatOrderBy(
 		return nil
 	}
 
-	config := encodeGroupConcatOrderConfig(
-		concatArgCount,
-		orderFlags,
-		orderArgIndexes,
-		separator,
-	)
 	args := make([]*plan.Expr, 0, concatArgCount+len(orderExprs))
 	args = append(args, fn.Args[:concatArgCount]...)
 	args = append(args, orderExprs...)
 	fn.Args = args
-	fn.AggConfig = config
-	fn.AggConfigType = plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER
+	cfg.ConcatArgCount = uint32(concatArgCount)
+	cfg.Order = make([]*plan.GroupConcatOrderKey, len(orderFlags))
+	for i := range orderFlags {
+		cfg.Order[i] = &plan.GroupConcatOrderKey{ArgIndex: orderArgIndexes[i], Flag: uint32(orderFlags[i])}
+	}
 	return nil
 }
 
@@ -965,32 +963,6 @@ func (b *HavingBinder) groupConcatOrderKey(expr *plan.Expr) (*plan.Expr, error) 
 		return b.builder.mysqlSpecialOrderKey(b.ctx, expr, storageType)
 	}
 	return expr, nil
-}
-
-func encodeGroupConcatOrderConfig(
-	concatArgCount int,
-	orderFlags []byte,
-	orderArgIndexes []uint32,
-	separator string,
-) []byte {
-	separatorBytes := []byte(separator)
-	config := make([]byte, 0, 13+len(orderFlags)+4*len(orderArgIndexes)+len(separatorBytes))
-	config = append(config, groupConcatOrderConfigVersion)
-
-	var encodedUint32 [4]byte
-	binary.BigEndian.PutUint32(encodedUint32[:], uint32(concatArgCount))
-	config = append(config, encodedUint32[:]...)
-	binary.BigEndian.PutUint32(encodedUint32[:], uint32(len(orderFlags)))
-	config = append(config, encodedUint32[:]...)
-	config = append(config, orderFlags...)
-	for _, index := range orderArgIndexes {
-		binary.BigEndian.PutUint32(encodedUint32[:], index)
-		config = append(config, encodedUint32[:]...)
-	}
-	binary.BigEndian.PutUint32(encodedUint32[:], uint32(len(separatorBytes)))
-	config = append(config, encodedUint32[:]...)
-	config = append(config, separatorBytes...)
-	return config
 }
 
 func (b *HavingBinder) BindWinFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
@@ -1056,9 +1028,15 @@ func (b *HavingBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExp
 	}
 	// The outer time-window aggregate consumes the inner aggregate result, so
 	// argument-layout-dependent configuration from the inner aggregate cannot
-	// be reused.
-	outerFn.AggConfig = nil
-	outerFn.AggConfigType = plan.AggregateConfigType_AGG_CONFIG_NONE
+	// be reused. An outer GROUP_CONCAT keeps the default separator it has
+	// always had.
+	if outerFn.AggConfig.GetGroupConcat() != nil {
+		outerFn.AggConfig = &plan.AggregateConfig{Kind: &plan.AggregateConfig_GroupConcat{
+			GroupConcat: &plan.GroupConcatConfig{Separator: ","},
+		}}
+	} else {
+		outerFn.AggConfig = nil
+	}
 	if remapResult {
 		expr, err = b.remapAggToTimeWindowResultAgg(expr)
 		if err != nil {
