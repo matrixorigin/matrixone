@@ -70,13 +70,13 @@ func (b *siriusEngine) Prepare(ctx context.Context, req compile.SiriusPrepareReq
 	nativeReq := siriusbridge.Request{AccountID: req.AccountID, QueryID: req.QueryID, Snapshot: req.Snapshot, Plan: req.Plan, Deadline: req.Deadline}
 	if len(req.OutputTypes) == len(req.Headings) {
 		for i, t := range req.OutputTypes {
-			nativeReq.Columns = append(nativeReq.Columns, siriusbridge.Column{OID: uint32(t.Id), Width: t.Width, Scale: t.Scale, Nullable: !t.NotNullable, Name: req.Headings[i]})
+			nativeReq.Columns = append(nativeReq.Columns, embeddedColumn(t, req.Headings[i]))
 		}
 	}
 	for _, read := range req.Reads {
 		r := siriusbridge.Read{BindingID: read.BindingID, Database: read.Database, Table: read.Table, Schema: read.Schema}
 		for _, c := range read.Columns {
-			r.Columns = append(r.Columns, siriusbridge.ReadColumn{Column: siriusbridge.Column{OID: uint32(c.Type.Id), Width: c.Type.Width, Scale: c.Type.Scale, Nullable: !c.Type.NotNullable, Name: c.Name}, PhysicalID: c.PhysicalID, Sequence: c.Sequence})
+			r.Columns = append(r.Columns, siriusbridge.ReadColumn{Column: embeddedColumn(c.Type, c.Name), PhysicalID: c.PhysicalID, Sequence: c.Sequence})
 		}
 		if read.Producer != nil {
 			producer := read.Producer

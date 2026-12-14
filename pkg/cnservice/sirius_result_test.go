@@ -75,3 +75,54 @@ func TestEmbeddedSiriusResultRejectsMalformedLayoutBeforeBorrowing(t *testing.T)
 		require.Zero(t, proc.Mp().CurrNB())
 	}
 }
+
+// Sirius returns a RuneX column as its text; the result keeps the RuneX type
+// MO declared, owned by the statement's pool, and frees it with the batch.
+func TestEmbeddedSiriusResultPacksRuneText(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	char1, ok := types.NewRuneType(1, false, types.CharsetUTF8)
+	require.True(t, ok)
+	varchar2, ok := types.NewRuneType(2, true, types.CharsetUTF8)
+	require.True(t, ok)
+	text := func(values ...string) []byte {
+		data := make([]byte, len(values)*types.VarlenaSize)
+		for i, s := range values {
+			data[i*types.VarlenaSize] = byte(len(s))
+			copy(data[i*types.VarlenaSize+1:], s)
+		}
+		return data
+	}
+	request := compile.SiriusPrepareRequest{Headings: []string{"f", "p"}, OutputTypes: []planpb.Type{
+		{Id: int32(char1.Oid), Width: char1.Width, Scale: char1.Scale},
+		{Id: int32(varchar2.Oid), Width: varchar2.Width, Scale: varchar2.Scale},
+	}}
+	result := siriusbridge.Result{Rows: 3, Vectors: []siriusbridge.Vector{
+		{Data: text("R", "", "N"), Nulls: []byte{2, 0, 0, 0, 0, 0, 0, 0}},
+		{Data: text("ab", "c ", "")},
+	}}
+	before := proc.Mp().CurrNB()
+	bat, err := decodeEmbeddedSiriusResult(result, request, proc.Mp())
+	require.NoError(t, err)
+	require.Equal(t, char1.Oid, bat.Vecs[0].GetType().Oid)
+	require.Equal(t, varchar2.Oid, bat.Vecs[1].GetType().Oid)
+	runeText := func(v *vector.Vector, row int) string {
+		got, ok := types.AppendRuneValueUTF8(nil, vector.GetAny(v, row, true))
+		require.True(t, ok)
+		return string(got)
+	}
+	require.Equal(t, "R", runeText(bat.Vecs[0], 0))
+	require.True(t, bat.Vecs[0].IsNull(1))
+	require.Equal(t, "N", runeText(bat.Vecs[0], 2))
+	for row, want := range []string{"ab", "c ", ""} {
+		require.Equal(t, want, runeText(bat.Vecs[1], row), "a VARCHAR keeps its spaces")
+	}
+	bat.Clean(proc.Mp())
+	require.Equal(t, before, proc.Mp().CurrNB())
+
+	// Text a RuneX cannot hold fails the result and frees what was built.
+	result.Vectors[0].Data = text("R", "", "NO")
+	bat, err = decodeEmbeddedSiriusResult(result, request, proc.Mp())
+	require.Error(t, err)
+	require.Nil(t, bat)
+	require.Equal(t, before, proc.Mp().CurrNB())
+}
