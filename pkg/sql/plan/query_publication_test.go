@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -691,6 +692,8 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"a", types.T_decimal64, 8, 2}, {"b", types.T_decimal64, 12, 2}, {"w", types.T_decimal128, 34, 10},
 		{"u", types.T_uint32, 32, -1}, {"v", types.T_uint32, 32, -1},
 		{"i", types.T_int32, 32, -1}, {"j", types.T_int32, 32, -1}, {"f", types.T_float64, 0, 0},
+		{"tinyu", types.T_uint8, 8, -1},
+		{"wideu", types.T_uint64, 64, -1},
 	} {
 		def.Cols = append(def.Cols, &ColDef{Name: c.name, Seqnum: uint32(i), Typ: Type{Id: int32(c.oid), Width: c.width, Scale: c.scale}})
 	}
@@ -706,14 +709,14 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"a DIV b", types.T_int64, 9, 0}, {"b DIV a", types.T_int64, 13, 0},
 		{"(a DIV b) + (b DIV a)", types.T_int64, 9, 0},
 		{"(b DIV a) * (a DIV b)", types.T_int64, 13, 0},
-		{"(a DIV u) + (b DIV u)", types.T_uint64, 6, 0},
-		{"(b DIV u) * (a DIV u)", types.T_uint64, 10, 0},
 		{"a % b", types.T_decimal64, 12, 2}, {"b % a", types.T_decimal64, 12, 2},
 		{"u+v", types.T_uint64, 64, -1}, {"u-v", types.T_int64, 64, -1},
+		{"u+1", types.T_uint64, 64, -1}, {"1+u", types.T_uint64, 64, -1},
+		{"u*2", types.T_uint64, 64, -1}, {"2*u", types.T_uint64, 64, -1},
 		{"u/v", types.T_float64, 0, 0}, {"u DIV v", types.T_int64, 0, 0}, {"u%v", types.T_uint32, 32, -1},
-		{"i+u", types.T_uint64, 64, -1}, {"i-u", types.T_int64, 64, -1},
+		{"i-u", types.T_int64, 64, -1}, {"u-i", types.T_int64, 64, -1},
 		{"a+i", types.T_decimal128, 13, 2}, {"a*i", types.T_decimal128, 18, 2},
-		{"a DIV i", types.T_int64, 7, 0}, {"a DIV u", types.T_uint64, 6, 0},
+		{"a DIV i", types.T_int64, 7, 0},
 		{"a%i", types.T_decimal128, 10, 2}, {"w+b", types.T_decimal128, 35, 10},
 		{"w*b", types.T_decimal256, 46, 12},
 		{"w DIV b", types.T_int64, 20, 0}, {"w%b", types.T_decimal128, 34, 10},
@@ -732,14 +735,28 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 			require.Equal(t, Type{Id: int32(c.oid), Width: c.width, Scale: c.scale}, frozen.Columns[0].Type)
 		})
 	}
+	const decimalSlash = "DECIMAL division (/) in a query publication"
+	const decimalUnsignedDiv = "DECIMAL DIV with an unsigned integer in a query publication"
+	const mixedAdd = "mixed signed and unsigned integer + in a query publication"
+	const mixedMultiply = "mixed signed and unsigned integer * in a query publication"
+	const mixedSubtract = "mixed signed and unsigned integer - in a query publication"
+	const widenedModulo = "modulo with mixed signed and widened unsigned arithmetic in a query publication"
+	const incompatibleDiv = "integer DIV with incompatible operand types in a query publication"
 	for _, c := range []struct {
-		expr  string
-		out   types.T
-		width int32
-		scale int32
+		expr, rejection string
+		out             types.T
+		width, scale    int32
 	}{
-		{"a/b", types.T_decimal128, 18, 10},
-		{"w/b", types.T_decimal256, 44, 18},
+		{"a/b", decimalSlash, types.T_decimal128, 18, 10},
+		{"w/b", decimalSlash, types.T_decimal256, 44, 18},
+		{"a DIV u", decimalUnsignedDiv, types.T_uint64, 6, 0},
+		{"u DIV a", decimalUnsignedDiv, types.T_uint64, 12, 0},
+		{"(a DIV u) + (b DIV u)", decimalUnsignedDiv, types.T_uint64, 6, 0},
+		{"(b DIV u) * (a DIV u)", decimalUnsignedDiv, types.T_uint64, 10, 0},
+		{"i+u", mixedAdd, types.T_uint64, 64, -1},
+		{"u+i", mixedAdd, types.T_uint64, 64, -1},
+		{"i*u", mixedMultiply, types.T_uint64, 64, -1},
+		{"u*i", mixedMultiply, types.T_uint64, 64, -1},
 	} {
 		t.Run(c.expr, func(t *testing.T) {
 			definition := &pubsub.QueryPublicationDefinition{
@@ -751,28 +768,86 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 			defer stmt.Free()
 			_, err = BuildQueryPublicationDefinition(ctx, stmt, meta, 1, definition.SQLMode, definition.DivPrecisionIncrement)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
-			require.ErrorContains(t, err, "DECIMAL division (/) in a query publication")
+			require.ErrorContains(t, err, c.rejection)
 			rebound, err := RebindQueryPublicationDefinition(ctx, stmt, meta, nil, definition)
 			require.NoError(t, err)
 			require.Len(t, rebound.Columns, 1)
 			require.Equal(t, Type{Id: int32(c.out), Width: c.width, Scale: c.scale}, rebound.Columns[0].Type)
 		})
 	}
-	for _, sql := range []string{
-		"select a/i as result from terms",
-		"select i/a as result from terms",
-		"select 1.0/2.0 as result from terms",
-		"select (a/b)+i as result from terms",
-		"select a as result from terms where (a/b) > 0",
-		"select l.a as result from terms l join terms r on (l.a/r.b) > 0",
+	for _, c := range []struct {
+		sql, rejection string
+	}{
+		{"select a/i as result from terms", decimalSlash},
+		{"select i/a as result from terms", decimalSlash},
+		{"select 1.0/2.0 as result from terms", decimalSlash},
+		{"select (a/b)+i as result from terms", decimalSlash},
+		{"select a as result from terms where (a/b) > 0", decimalSlash},
+		{"select l.a as result from terms l join terms r on (l.a/r.b) > 0", decimalSlash},
+		{"select a as result from terms where ((a DIV u) + 1) < 0", decimalUnsignedDiv},
+		{"select l.a as result from terms l join terms r on l.u DIV r.a < 0", decimalUnsignedDiv},
+		{"select a DIV 9223372036854775808 as result from terms", decimalUnsignedDiv},
+		{"select a as result from terms where ((i+u) * 2) < 0", mixedAdd},
+		{"select l.a as result from terms l join terms r on ((l.u*r.i) + 1) < 0", mixedMultiply},
+		{"select u + -1 as result from terms", mixedAdd},
+		{"select -1 * u as result from terms", mixedMultiply},
+		{"select (u+1)-4 as result from terms", mixedSubtract},
+		{"select i-(u*2) as result from terms", mixedSubtract},
+		{"select u-(u+1) as result from terms", mixedSubtract},
+		{"select (u+1)-(u+v) as result from terms", mixedSubtract},
+		{"select ((u+1)-u)%i as result from terms", mixedSubtract},
+		{"select (u+1)%i as result from terms", widenedModulo},
+		{"select i % (2*u) as result from terms", widenedModulo},
+		{"select ((u+1)%u)%i as result from terms", widenedModulo},
+		{"select (tinyu+tinyu)%i as result from terms", widenedModulo},
+		{"select (tinyu+1)+9223372036854775552 as result from terms", mixedAdd},
+		{"select 9223372036854775808+i as result from terms", mixedAdd},
+		{"select ((u+1)%2)+9223372036854775807 as result from terms", mixedAdd},
+		{"select -(u+1)*9223372036854775807 as result from terms", mixedMultiply},
+		{"select -(u+1)*i as result from terms", mixedMultiply},
+		{"select -(wideu+0)*-(wideu+0) as result from terms", mixedMultiply},
+		{"select -(u+1)-9223372036854775807 as result from terms", mixedSubtract},
+		{"select ((tinyu+9007199254740991)%9223372036854775807) div i as result from terms", incompatibleDiv},
+		{"select -(tinyu+9007199254740991) div i as result from terms", incompatibleDiv},
+		{"select i-u as result from terms", ""},
+		{"select u%i as result from terms", ""},
+		{"select (tinyu+tinyu)+tinyu as result from terms", ""},
+		{"select (tinyu*tinyu)-tinyu as result from terms", ""},
+		{"select (tinyu+tinyu)%tinyu as result from terms", ""},
+		{"select u+(2+1) as result from terms", ""},
+		{"select (u+1)+1 as result from terms", ""},
+		{"select (u+1)*2 as result from terms", ""},
+		{"select (u*2)+3 as result from terms", ""},
+		{"select (u+1)%u as result from terms", ""},
+		{"select tinyu+9223372036854775552 as result from terms", ""},
+		{"select (u+1)%2 as result from terms", ""},
+		{"select (u*2)%0 as result from terms", ""},
+		{"select (u+1)%null as result from terms", ""},
+		{"select ((u+1)%2)-2 as result from terms", ""},
+		{"select ((u+1)%2)-i as result from terms", ""},
+		{"select ((u+1)%2)+i as result from terms", ""},
+		{"select ((u+1)%2)*i as result from terms", ""},
+		{"select (u+1)%-2 as result from terms", ""},
+		{"select -(u+1) as result from terms", ""},
+		{"select -(wideu+0) as result from terms", ""},
+		{"select -(wideu+0)*1 as result from terms", ""},
+		{"select -(u+1)+i as result from terms", ""},
+		{"select 2*(-(u+1)) as result from terms", ""},
+		{"select -(tinyu+1)*i as result from terms", ""},
+		{"select -(u+1) div 2 as result from terms", ""},
+		{"select -(tinyu+1) div i as result from terms", ""},
 	} {
-		t.Run(sql, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		t.Run(c.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), c.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
 			_, err = BuildQueryPublicationDefinition(ctx, stmt.(*tree.Select), meta, 1, "", 4)
+			if c.rejection == "" {
+				require.NoError(t, err)
+				return
+			}
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
-			require.ErrorContains(t, err, "DECIMAL division (/) in a query publication")
+			require.ErrorContains(t, err, c.rejection)
 		})
 	}
 }
@@ -801,7 +876,7 @@ func TestQueryPublicationIntegerDivTypePairs(t *testing.T) {
 		for i, right := range cases {
 			t.Run(left.oid.String()+" DIV "+right.oid.String(), func(t *testing.T) {
 				args := []*Expr{GetColExpr(Type{Id: int32(left.oid)}, 1, 0), GetColExpr(Type{Id: int32(right.oid)}, 1, 1)}
-				expr, err := binder.bindQueryPublicationArithmetic("div", args)
+				expr, _, err := binder.bindQueryPublicationArithmetic("div", args)
 				if left.rejected[i] == 'x' {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 					require.Nil(t, expr)
@@ -810,6 +885,72 @@ func TestQueryPublicationIntegerDivTypePairs(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, function.EncodeOverloadID(function.INTEGER_DIV, function.QueryPublicationIntegerDivideOverload), expr.GetF().GetFunc().GetObj())
 			})
+		}
+	}
+}
+
+func TestQueryPublicationMixedArithmeticTypePairs(t *testing.T) {
+	binder := baseBinder{
+		sysCtx:  t.Context(),
+		builder: &QueryBuilder{queryPublication: &queryPublicationBinding{newDefinition: true}},
+	}
+	check := func(op string, left, right types.T) {
+		t.Helper()
+		for _, pair := range [][2]types.T{{left, right}, {right, left}} {
+			args := []*Expr{GetColExpr(Type{Id: int32(pair[0])}, 1, 0), GetColExpr(Type{Id: int32(pair[1])}, 1, 1)}
+			expr, _, err := binder.bindQueryPublicationArithmetic(op, args)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%s %s %s: %v", pair[0], op, pair[1], err)
+			require.Nil(t, expr)
+		}
+	}
+	for _, unsigned := range []types.T{types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64} {
+		for _, decimal := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
+			check("div", decimal, unsigned)
+		}
+		for _, signed := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64} {
+			check("+", signed, unsigned)
+			check("*", signed, unsigned)
+		}
+	}
+}
+
+func TestQueryPublicationMixedArithmeticLiteralBounds(t *testing.T) {
+	binder := baseBinder{
+		sysCtx:  t.Context(),
+		builder: &QueryBuilder{queryPublication: &queryPublicationBinding{newDefinition: true}},
+	}
+	u32 := GetColExpr(Type{Id: int32(types.T_uint32)}, 1, 0)
+	u64 := GetColExpr(Type{Id: int32(types.T_uint64)}, 1, 1)
+	const maxU32Addend = math.MaxInt64 - math.MaxUint32
+	const maxU32Multiplier = math.MaxInt64 / math.MaxUint32
+	for _, c := range []struct {
+		op       string
+		unsigned *Expr
+		signed   int64
+		ok       bool
+	}{
+		{"+", u32, maxU32Addend, true},
+		{"+", u32, maxU32Addend + 1, false},
+		{"*", u32, maxU32Multiplier, true},
+		{"*", u32, maxU32Multiplier + 1, false},
+		{"+", u64, 0, true},
+		{"+", u64, 1, false},
+		{"*", u64, 0, true},
+		{"*", u64, 1, true},
+		{"*", u64, 2, false},
+		{"+", makePlan2Uint64ConstExprWithType(math.MaxUint64 - 1), 1, true},
+		{"+", makePlan2Uint64ConstExprWithType(math.MaxUint64), 1, false},
+	} {
+		signed := makePlan2Int64ConstExprWithType(c.signed)
+		for _, args := range [][]*Expr{{c.unsigned, signed}, {signed, c.unsigned}} {
+			expr, _, err := binder.bindQueryPublicationArithmetic(c.op, args)
+			if c.ok {
+				require.NoError(t, err)
+				require.Equal(t, int32(types.T_uint64), expr.Typ.Id)
+			} else {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+				require.Nil(t, expr)
+			}
 		}
 	}
 }

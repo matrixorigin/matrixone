@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"math"
+	"math/big"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -25,7 +26,21 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (*Expr, error) {
+func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (*Expr, queryPublicationIntegerDomain, error) {
+	binding := b.builder.queryPublication
+	var domain queryPublicationIntegerDomain
+	if binding.newDefinition {
+		var err error
+		domain, err = binding.checkIntegerArithmetic(b.GetContext(), name, args)
+		if err != nil {
+			return nil, domain, err
+		}
+	}
+	expr, err := b.bindFrozenQueryPublicationArithmetic(name, args)
+	return expr, domain, err
+}
+
+func (b *baseBinder) bindFrozenQueryPublicationArithmetic(name string, args []*Expr) (*Expr, error) {
 	if len(args) == 1 && (name == "unary_plus" || name == "unary_minus") {
 		oid := types.T(args[0].Typ.Id)
 		if oid.IsInteger() || oid.IsDecimal() || oid.IsFloat() {
@@ -60,6 +75,12 @@ func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (
 			return bindQueryPublicationIntegralDivide(ctx, args)
 		}
 		if (left.IsDecimal() || right.IsDecimal()) && !left.IsFloat() && !right.IsFloat() {
+			if binding.newDefinition && (left.IsUnsignedInt() || right.IsUnsignedInt()) {
+				return nil, moerr.NewNotSupported(ctx, "DECIMAL DIV with an unsigned integer in a query publication")
+			}
+			if binding.newDefinition && !binding.decimalIntegerDivideIsCompatible(args) {
+				return nil, moerr.NewNotSupported(ctx, "integer DIV with incompatible operand types in a query publication")
+			}
 			return bindQueryPublicationExactIntegerDivide(ctx, args)
 		}
 		if left == types.T_bit || right == types.T_bit {
@@ -112,6 +133,213 @@ func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (
 		return bindQueryPublicationInteger(ctx, name, args, work, result)
 	}
 	return nil, nil
+}
+
+// The ordinary type is separate from the frozen type. A parent must check
+// 4.2's coercions even when publication binding has widened a child to UINT64.
+type queryPublicationIntegerDomain struct {
+	ordinary types.Type
+	bounds   integerExpressionRange
+	mixed    bool
+}
+
+func (b *queryPublicationBinding) integerDomain(expr *Expr) queryPublicationIntegerDomain {
+	if domain, ok := b.integerArithmetic[expr]; ok {
+		return domain
+	}
+	ordinary := makeTypeByPlan2Expr(expr)
+	bounds, ok := integerExpressionBounds(expr)
+	if !ok {
+		bounds, _ = integerTypeRange(ordinary.Oid)
+	}
+	return queryPublicationIntegerDomain{ordinary: ordinary, bounds: bounds}
+}
+
+func (b *queryPublicationBinding) checkIntegerArithmetic(ctx context.Context, name string, args []*Expr) (queryPublicationIntegerDomain, error) {
+	switch name {
+	case "unary_plus":
+		if len(args) == 1 {
+			return b.integerArithmetic[args[0]], nil
+		}
+		return queryPublicationIntegerDomain{}, nil
+	case "unary_minus":
+		if len(args) != 1 {
+			return queryPublicationIntegerDomain{}, nil
+		}
+		domain := b.integerArithmetic[args[0]]
+		if !domain.mixed {
+			return queryPublicationIntegerDomain{}, nil
+		}
+		if domain.ordinary.Oid == types.T_uint64 {
+			domain.ordinary = types.T_decimal128.ToType()
+		}
+		if domain.bounds.min == nil {
+			return queryPublicationIntegerDomain{}, moerr.NewNotSupported(ctx, "unary minus with widened integer arithmetic in a query publication")
+		}
+		domain.bounds = integerExpressionRange{new(big.Int).Neg(domain.bounds.max), new(big.Int).Neg(domain.bounds.min)}
+		if ordinaryRange, ok := integerTypeRange(domain.ordinary.Oid); ok && !domain.bounds.within(ordinaryRange) {
+			return queryPublicationIntegerDomain{}, moerr.NewNotSupported(ctx, "unary minus with widened integer arithmetic in a query publication")
+		}
+		return domain, nil
+	case "+", "-", "*", "%":
+	default:
+		return queryPublicationIntegerDomain{}, nil
+	}
+	if len(args) != 2 || isNullExpr(args[0]) || isNullExpr(args[1]) {
+		return queryPublicationIntegerDomain{}, nil
+	}
+	left, right := types.T(args[0].Typ.Id), types.T(args[1].Typ.Id)
+	if name == "-" && (left.IsUnsignedInt() || right.IsUnsignedInt()) && mysql.HasSQLMode(b.sqlMode, "NO_UNSIGNED_SUBTRACTION") {
+		return queryPublicationIntegerDomain{}, nil
+	}
+
+	leftDomain, rightDomain := b.integerDomain(args[0]), b.integerDomain(args[1])
+	if !(left.IsInteger() || left.IsDecimal() && leftDomain.mixed) ||
+		!(right.IsInteger() || right.IsDecimal() && rightDomain.mixed) {
+		return queryPublicationIntegerDomain{}, nil
+	}
+	mixed := left.IsSignedInt() && right.IsUnsignedInt() || right.IsSignedInt() && left.IsUnsignedInt()
+	check := leftDomain.mixed || rightDomain.mixed
+	switch name {
+	case "+", "*":
+		check = check || mixed
+	case "-":
+		check = check || mixed && (left == types.T_uint64 || right == types.T_uint64)
+	case "%":
+		check = check || mixed && (left != leftDomain.ordinary.Oid || right != rightDomain.ordinary.Oid)
+	}
+
+	ordinary, err := function.GetFunctionByName(ctx, name, []types.Type{leftDomain.ordinary, rightDomain.ordinary})
+	if err != nil {
+		return queryPublicationIntegerDomain{}, err
+	}
+	out := ordinary.GetReturnType()
+	bounds := queryPublicationArithmeticBounds(name, leftDomain.bounds, rightDomain.bounds)
+	// If the original operator could overflow, the result is not a safe
+	// source of value bounds for an enclosing operation.
+	if ordinaryRange, ok := integerTypeRange(out.Oid); ok &&
+		(bounds.min == nil || !bounds.within(ordinaryRange)) {
+		bounds = integerExpressionRange{}
+	}
+	if check && (bounds.min == nil || !queryPublicationIntegerOperandsFit(ordinary, leftDomain.bounds, rightDomain.bounds) ||
+		out.Oid == types.T_decimal128 && !queryPublicationIntegerBoundsFitDecimal128(bounds) ||
+		!queryPublicationFrozenIntegerArithmeticFits(ctx, name, args, bounds, leftDomain.bounds, rightDomain.bounds)) {
+		message := "mixed signed and unsigned integer " + name + " in a query publication"
+		if name == "%" {
+			message = "modulo with mixed signed and widened unsigned arithmetic in a query publication"
+		}
+		return queryPublicationIntegerDomain{}, moerr.NewNotSupported(ctx, message)
+	}
+	return queryPublicationIntegerDomain{ordinary: out, bounds: bounds, mixed: check}, nil
+}
+
+func (b *queryPublicationBinding) decimalIntegerDivideIsCompatible(args []*Expr) bool {
+	left, right := b.integerDomain(args[0]), b.integerDomain(args[1])
+	if !(left.mixed || right.mixed) || left.ordinary.Oid != types.T_int64 || !right.ordinary.Oid.IsInteger() ||
+		right.ordinary.Oid == types.T_int64 || right.ordinary.Oid == types.T_uint64 {
+		return true
+	}
+	// The ordinary overload may convert BIGINT to DOUBLE for a narrow
+	// divisor even when publication binding has a DECIMAL dividend.
+	return left.bounds.min != nil && left.bounds.min.IsInt64() && left.bounds.max.IsInt64() &&
+		left.bounds.min.Int64() >= math.MinInt32 && left.bounds.max.Int64() <= math.MaxInt32
+}
+
+func queryPublicationFrozenIntegerArithmeticFits(ctx context.Context, name string, args []*Expr, result, left, right integerExpressionRange) bool {
+	leftType, rightType := makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1])
+	if leftType.Oid.IsInteger() && rightType.Oid.IsInteger() &&
+		(name == "+" || name == "*" || name == "-" && leftType.Oid != rightType.Oid &&
+			(leftType.Oid == types.T_uint64 || rightType.Oid == types.T_uint64)) {
+		// The publication's integer rewrite uses BIGINT or BIGINT UNSIGNED.
+		out := types.T_int64
+		if leftType.Oid.IsUnsignedInt() || rightType.Oid.IsUnsignedInt() {
+			out = types.T_uint64
+		}
+		domain, _ := integerTypeRange(out)
+		return result.within(domain)
+	}
+	frozen, err := function.GetFunctionByName(ctx, name, []types.Type{leftType, rightType})
+	if err != nil || !queryPublicationIntegerOperandsFit(frozen, left, right) {
+		return false
+	}
+	if domain, ok := integerTypeRange(frozen.GetReturnType().Oid); ok {
+		return result.within(domain)
+	}
+	if frozen.GetReturnType().Oid == types.T_decimal128 {
+		return queryPublicationIntegerBoundsFitDecimal128(result)
+	}
+	return frozen.GetReturnType().Oid.IsDecimal()
+}
+
+func queryPublicationIntegerBoundsFitDecimal128(bounds integerExpressionRange) bool {
+	// Tracked integer arithmetic uses scale zero. DECIMAL128 multiplication
+	// limits the absolute magnitude to 127 bits.
+	return bounds.min.BitLen() <= 127 && bounds.max.BitLen() <= 127
+}
+
+func queryPublicationIntegerOperandsFit(ordinary function.FuncGetResult, left, right integerExpressionRange) bool {
+	targets, cast := ordinary.ShouldDoImplicitTypeCast()
+	if !cast {
+		return true
+	}
+	for i, bounds := range [...]integerExpressionRange{left, right} {
+		if domain, ok := integerTypeRange(targets[i].Oid); ok && !bounds.within(domain) {
+			return false
+		}
+	}
+	return true
+}
+
+func queryPublicationArithmeticBounds(name string, left, right integerExpressionRange) integerExpressionRange {
+	if left.min == nil || right.min == nil {
+		return integerExpressionRange{}
+	}
+	switch name {
+	case "+":
+		return integerExpressionRange{new(big.Int).Add(left.min, right.min), new(big.Int).Add(left.max, right.max)}
+	case "-":
+		return integerExpressionRange{new(big.Int).Sub(left.min, right.max), new(big.Int).Sub(left.max, right.min)}
+	case "*":
+		products := [...]*big.Int{
+			new(big.Int).Mul(left.min, right.min), new(big.Int).Mul(left.min, right.max),
+			new(big.Int).Mul(left.max, right.min), new(big.Int).Mul(left.max, right.max),
+		}
+		bounds := integerExpressionRange{products[0], products[0]}
+		for _, product := range products[1:] {
+			if product.Cmp(bounds.min) < 0 {
+				bounds.min = product
+			}
+			if product.Cmp(bounds.max) > 0 {
+				bounds.max = product
+			}
+		}
+		return bounds
+	case "%":
+		// A remainder has the dividend's sign and is smaller in magnitude
+		// than the divisor. A zero divisor contributes only NULL.
+		magnitude := new(big.Int).Abs(right.min)
+		if other := new(big.Int).Abs(right.max); other.Cmp(magnitude) > 0 {
+			magnitude = other
+		}
+		if magnitude.Sign() > 0 {
+			magnitude.Sub(magnitude, big.NewInt(1))
+		}
+		minimum, maximum := new(big.Int), new(big.Int)
+		if left.min.Sign() < 0 {
+			minimum.Neg(magnitude)
+			if minimum.Cmp(left.min) < 0 {
+				minimum.Set(left.min)
+			}
+		}
+		if left.max.Sign() > 0 {
+			maximum.Set(magnitude)
+			if maximum.Cmp(left.max) > 0 {
+				maximum.Set(left.max)
+			}
+		}
+		return integerExpressionRange{minimum, maximum}
+	}
+	return integerExpressionRange{}
 }
 
 func queryPublicationIntegralDivideIsCompatible(dividend, divisor *Expr) bool {

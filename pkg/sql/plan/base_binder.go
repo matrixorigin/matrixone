@@ -2760,17 +2760,30 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
-	if b.builder.queryPublication != nil {
+	var expression *plan.Expr
+	var domain queryPublicationIntegerDomain
+	var err error
+	binding := b.builder.queryPublication
+	if binding != nil {
 		if !queryPublicationComparisonIsStable(name, args) {
 			return nil, moerr.NewNotSupported(b.GetContext(), "session-dependent timestamp comparison in a query publication")
 		}
-		expression, err := b.bindQueryPublicationArithmetic(name, args)
-		if expression != nil || err != nil {
-			return expression, err
+		expression, domain, err = b.bindQueryPublicationArithmetic(name, args)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
+	if expression == nil {
+		expression, err = bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
+	}
+	if err == nil && domain.ordinary.Oid != types.T_any && !isNullExpr(expression) {
+		if binding.integerArithmetic == nil {
+			binding.integerArithmetic = make(map[*Expr]queryPublicationIntegerDomain)
+		}
+		binding.integerArithmetic[expression] = domain
+	}
+	return expression, err
 }
 
 func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, depth int32, isRoot bool) (*Expr, error) {

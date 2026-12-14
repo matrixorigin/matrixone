@@ -84,6 +84,7 @@ type queryPublicationBinding struct {
 	scans               map[int32]*pb.Node
 	selectList          tree.SelectExprs
 	nullExtended        map[int32]bool
+	integerArithmetic   map[*Expr]queryPublicationIntegerDomain
 }
 
 type queryPublicationSelectIssue struct {
