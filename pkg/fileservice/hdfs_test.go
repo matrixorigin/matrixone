@@ -24,6 +24,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/colinmarc/hdfs/v2"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -31,6 +34,41 @@ const (
 	hdfsNamenodeAddrEnv     = "HDFS_NAMENODE_ADDR"
 	hdfsNamenodeDialTimeout = 5 * time.Second
 )
+
+// Exercise the SDK's Remove error path without a live NameNode.
+type hdfsDeleteConn struct {
+	net.Conn
+	failures []error
+}
+
+func (c *hdfsDeleteConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *hdfsDeleteConn) Close() error                { return nil }
+func (c *hdfsDeleteConn) Read([]byte) (int, error) {
+	err := c.failures[0]
+	c.failures = c.failures[1:]
+	return 0, err
+}
+
+func TestHDFSReportDeleteErrors(t *testing.T) {
+	conn := &hdfsDeleteConn{failures: []error{os.ErrPermission, os.ErrPermission, os.ErrNotExist, os.ErrNotExist}}
+	client, err := hdfs.NewClient(hdfs.ClientOptions{
+		Addresses: []string{"unused:9820"},
+		User:      "test",
+		NamenodeDialFunc: func(context.Context, string, string) (net.Conn, error) {
+			return conn, nil
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	fs := &S3FS{storage: &HDFS{client: client}}
+	require.NoError(t, fs.Delete(t.Context(), "legacy"))
+
+	ctx := WithFileServicePolicy(t.Context(), ReportDeleteErrors)
+	require.ErrorIs(t, fs.Delete(ctx, "denied", "missing"), os.ErrPermission)
+	require.Len(t, conn.failures, 1, "a failed key must not prevent the remaining deletes")
+	require.NoError(t, fs.Delete(ctx, "missing"))
+	require.Empty(t, conn.failures)
+}
 
 func TestHDFS(t *testing.T) {
 	type Case struct {

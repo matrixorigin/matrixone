@@ -123,7 +123,7 @@ func NewHDFS(
 
 var _ ObjectStorage = new(HDFS)
 
-func (h *HDFS) Delete(ctx context.Context, keys ...string) (err error) {
+func (h *HDFS) Delete(ctx context.Context, keys ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -132,16 +132,22 @@ func (h *HDFS) Delete(ctx context.Context, keys ...string) (err error) {
 		counter.FileService.S3.Delete.Add(1)
 	}, h.perfCounterSets...)
 
+	report := GetFileServicePolicy(ctx).Any(ReportDeleteErrors)
+	var firstErr error
 	for _, key := range keys {
 		_, err := DoWithRetryContext(ctx, "HDFS: delete", func() (bool, error) {
 			return true, h.client.Remove(h.keyToPath(key))
 		}, maxRetryAttemps, IsRetryableError)
-		if err != nil {
-			logutil.Warn("HDFS: delete file", zap.Error(err))
+		if err == nil || (report && os.IsNotExist(err)) {
+			continue
+		}
+		logutil.Warn("HDFS: delete file", zap.Error(err))
+		if report && firstErr == nil {
+			firstErr = err
 		}
 	}
 
-	return nil
+	return firstErr
 }
 
 func (h *HDFS) keyToPath(key string) string {

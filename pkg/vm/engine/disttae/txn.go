@@ -3085,6 +3085,8 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 		// All workers have joined. Never block the compaction lock on cleanup
 		// or reuse the canceled statement context for a compensating delete.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		cleanupCtx = fileservice.WithFileServicePolicy(cleanupCtx,
+			fileservice.GetFileServicePolicy(cleanupCtx)|fileservice.ReportDeleteErrors)
 		_, cleanupErr := fileservice.DoWithRetryContext(cleanupCtx, "delete unpublished rewrites",
 			func() (int, error) {
 				return ioutil.DeleteUnpublishedObjects(cleanupCtx, txn.engine.fs, txn.unpublishedRewrites...)

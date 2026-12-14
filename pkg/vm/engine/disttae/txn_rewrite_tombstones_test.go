@@ -119,6 +119,7 @@ type rewriteGCWitness struct {
 	writes        atomic.Int32
 	ambiguousName atomic.Value
 	deleteRetried atomic.Bool
+	reportErrors  atomic.Bool
 }
 
 func (f *rewriteGCWitness) Write(ctx context.Context, io fileservice.IOVector) error {
@@ -134,6 +135,7 @@ func (f *rewriteGCWitness) Write(ctx context.Context, io fileservice.IOVector) e
 
 func (f *rewriteGCWitness) Delete(ctx context.Context, names ...string) error {
 	if len(names) == 1 && names[0] == f.ambiguousName.Load() && f.deleteRetried.CompareAndSwap(false, true) {
+		f.reportErrors.Store(fileservice.GetFileServicePolicy(ctx).Any(fileservice.ReportDeleteErrors))
 		return errors.New("temporary delete failure")
 	}
 	err := f.FileService.Delete(ctx, names...)
@@ -278,6 +280,7 @@ func testCloneRewriteFailure(t *testing.T, ambiguousUpload bool) {
 	require.ElementsMatch(t, expectedGC, deleted)
 	if ambiguousUpload {
 		require.True(t, gc.deleteRetried.Load(), "rollback must retry the transient delete failure")
+		require.True(t, gc.reportErrors.Load(), "rollback must request errors from best-effort backends")
 	}
 
 	for _, name := range source {
