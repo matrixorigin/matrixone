@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -34,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
@@ -1657,10 +1657,39 @@ func genPreCheckSqlsForReplaceFKSelfRefer(
 	return ret, nil
 }
 
-func cleanHint(originSql string) string {
-	re := regexp.MustCompile(`/\*[^!].*?\*/`)
-	cleanSQL := re.ReplaceAllString(originSql, "")
-	return cleanSQL
+// cleanHint removes ordinary block comments from stored view SQL. Use the
+// original parser mode so quoted text and executable comments survive replay.
+func cleanHint(sql, sqlMode string) string {
+	if !strings.Contains(sql, "/*") {
+		return sql
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(sqlMode))
+	defer mysql.PutScanner(scanner)
+	var out strings.Builder
+	isSpace := func(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+	// Join retained spans so adjacent comments introduce at most one separator.
+	writePart := func(part string) {
+		if n := out.Len(); n > 0 && part != "" && !isSpace(out.String()[n-1]) && !isSpace(part[0]) {
+			out.WriteByte(' ')
+		}
+		out.WriteString(part)
+	}
+	start := 0
+	for {
+		token, comment := scanner.ScanWithComments()
+		if token == 0 || token == mysql.EofChar() || token == mysql.LEX_ERROR {
+			break
+		}
+		if token == mysql.COMMENT && strings.HasPrefix(comment, "/*") {
+			writePart(sql[start : scanner.Pos-len(comment)])
+			start = scanner.Pos
+		}
+	}
+	if start == 0 {
+		return sql
+	}
+	writePart(sql[start:])
+	return out.String()
 }
 
 // RewriteCountNotNullColToStarcount rewrites count(not_null_col) to starcount (ObjName + Obj) on node.AggList

@@ -36,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
-	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -48,7 +47,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -932,11 +930,13 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 		}
 	} else {
 		var udVar *UserDefinedVar
-		if udVar, err = tcc.GetSession().GetUserDefinedVar(varName); err != nil {
+		if udVar, err = tcc.GetSession().lookupUserDefinedVar(varName); err != nil {
 			return nil, err
 		}
 
-		varValue = udVar.Value
+		if udVar != nil {
+			varValue = udVar.Value
+		}
 	}
 
 	return
@@ -949,11 +949,8 @@ func (tcc *TxnCompilerContext) ResolveVariableIsBin(varName string, isSystemVar,
 	if isSystemVar {
 		return false, nil
 	}
-	udVar, err := tcc.GetSession().GetUserDefinedVar(varName)
-	if err != nil {
-		return false, err
-	}
-	return udVar.Type.Oid == types.T_varbinary, nil
+	udVar, err := tcc.GetSession().lookupUserDefinedVar(varName)
+	return udVar != nil && udVar.Type.Oid == types.T_varbinary, err
 }
 
 func (tcc *TxnCompilerContext) BindingSetExpression() bool {
@@ -980,11 +977,11 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 			}
 		}
 	}
-	variable, err := tcc.GetSession().GetUserDefinedVar(name)
+	variable, err := tcc.GetSession().lookupUserDefinedVar(name)
 	var kind vector.PrepareParamKind
 	var collation uint8
-	var valueType types.Type
-	if err == nil {
+	valueType := types.T_text.ToType()
+	if variable != nil {
 		valueType = variable.Type
 		kind, collation = prepareParamKindFromType(valueType.Oid), valueType.Charset
 	}
@@ -1001,7 +998,7 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 			}
 			if !found {
 				cw.userVarTypes = append(cw.userVarTypes, userVariableTypeDependency{
-					name: name, valueType: valueType, exists: err == nil,
+					name: name, valueType: valueType, exists: variable != nil,
 				})
 			}
 			tracked = true
@@ -1051,8 +1048,8 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 		}
 		return prepareParamKindFromValue(value), nil
 	}
-	udVar, err := tcc.GetSession().GetUserDefinedVar(varName)
-	if err != nil {
+	udVar, err := tcc.GetSession().lookupUserDefinedVar(varName)
+	if udVar == nil {
 		return vector.PrepareParamNone, err
 	}
 	return prepareParamKindFromType(udVar.Type.Oid), nil
@@ -1223,42 +1220,12 @@ func (tcc *TxnCompilerContext) GetProcess() *process.Process {
 }
 
 func (tcc *TxnCompilerContext) GetQueryResultMeta(uuid string) ([]*plan.ColDef, string, error) {
-	proc := tcc.execCtx.proc
-	// get file size
-	path := catalog.BuildQueryResultMetaPath(proc.GetSessionInfo().Account, uuid)
-	// read meta's meta
-	reader, err := ioutil.NewFileReader(proc.Base.FileService, path)
-	if err != nil {
-		return nil, "", err
+	exec := tcc.execCtx
+	var tenant *TenantInfo
+	if exec.ses != nil {
+		tenant = exec.ses.GetTenantInfo()
 	}
-	idxs := make([]uint16, 2)
-	idxs[0] = catalog.COLUMNS_IDX
-	idxs[1] = catalog.RESULT_PATH_IDX
-	// read meta's data
-	bats, release, err := reader.LoadAllColumns(tcc.execCtx.reqCtx, idxs, common.DefaultAllocator)
-	if err != nil {
-		if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-			return nil, "", moerr.NewResultFileNotFound(tcc.execCtx.reqCtx, uuid)
-		}
-		return nil, "", err
-	}
-	defer func() {
-		if release != nil {
-			release()
-		}
-	}()
-	// cols
-	vec := bats[0].Vecs[0]
-	def := vec.UnsafeGetStringAt(0)
-	r := &plan.ResultColDef{}
-	if err = r.Unmarshal([]byte(def)); err != nil {
-		return nil, "", err
-	}
-	// paths
-	vec = bats[0].Vecs[1]
-	str := vec.GetStringAt(0)
-
-	return r.ResultCols, str, nil
+	return readSavedQueryResult(exec.reqCtx, exec.proc.Base.FileService, exec.proc.GetSessionInfo().Account, tenant, uuid)
 }
 
 func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan2.Snapshot) (*plan.SubscriptionMeta, error) {

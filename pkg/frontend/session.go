@@ -155,6 +155,9 @@ type Session struct {
 	ep              *ExportConfig
 	showStmtType    ShowStatementType
 	userDefinedVars map[string]*UserDefinedVar
+	// The proxy journals only standalone SETs and cannot reproduce a
+	// DEFAULT resolved on this session. A session reset clears the pin.
+	hasSessionDefault atomic.Bool
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
 	// Key: database and alias, Value: realName
 	tempTables map[tempTableEntry]string
@@ -433,13 +436,18 @@ func (ses *Session) setUserDefinedVarWithType(
 
 // GetUserDefinedVar gets value of the user defined variable
 func (ses *Session) GetUserDefinedVar(name string) (*UserDefinedVar, error) {
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	val, ok := ses.userDefinedVars[sqlcompat.ToLower(name)]
-	if !ok {
+	val, _ := ses.lookupUserDefinedVar(name)
+	if val == nil {
 		return nil, moerr.NewInternalErrorNoCtxf(errorUserVariableDoesNotExist(), name)
 	}
 	return val, nil
+}
+
+// A missing variable has no stored type or value until it is assigned.
+func (ses *Session) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	return ses.userDefinedVars[sqlcompat.ToLower(name)], nil
 }
 
 // AddTempTable adds the temporary table to the session
@@ -1572,6 +1580,15 @@ func (ses *Session) GetPrepareStmt(ctx context.Context, name string) (*PrepareSt
 	return nil, moerr.NewInvalidStatef(ctx, "prepared statement '%s' does not exist", name)
 }
 
+// SQL EXECUTE has a wire-level diagnostic distinct from the internal lookup.
+func getSQLExecutePreparedStmt(ctx context.Context, ses FeSession, name string) (*PrepareStmt, error) {
+	stmt, err := ses.GetPrepareStmt(ctx, name)
+	if moerr.IsMoErrCode(err, moerr.ErrInvalidState) {
+		return nil, moerr.NewUnknownStmtHandler(ctx, sqlcompat.ToLower(name), "EXECUTE")
+	}
+	return stmt, err
+}
+
 func (ses *Session) GetPrepareStmts() []*PrepareStmt {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
@@ -2137,6 +2154,30 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 	return
 }
 
+// sessionSysVarDefault resolves a dual-scope variable at SET time. An
+// established session's account cache can predate a SET GLOBAL on another CN.
+func (ses *Session) sessionSysVarDefault(ctx context.Context, name string) (any, error) {
+	name = canonicalSystemVariableName(name)
+	if ses.GetTenantInfo() == nil {
+		// Embedded sessions can have a sparse account map and no catalog.
+		value, err := ses.GetGlobalSysVar(name)
+		if err == nil && value == nil {
+			value = gSysVarsDefs[name].Default
+		}
+		return value, err
+	}
+
+	// Read the typed catalog snapshot directly. A concurrent local SET
+	// GLOBAL can prevent publication of a refresh in the shared cache.
+	bh := ses.GetBackgroundExec(ctx)
+	defer bh.Close()
+	vars, err := ses.getGlobalSysVars(ctx, bh)
+	if err != nil {
+		return nil, err
+	}
+	return vars[name], nil
+}
+
 func (ses *Session) refreshGlobalSysVars(ctx context.Context, bh BackgroundExec) (err error) {
 	var sv *SystemVariables
 	if sv, err = GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh); err != nil {
@@ -2509,7 +2550,8 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if len(req.UserLevelLocks) > 0 {
 		return moerr.NewInternalError(ctx, "cannot migrate connection while user-level locks are held")
 	}
-	if err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts); err != nil {
+	pending, err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts)
+	if err != nil {
 		return err
 	}
 
@@ -2526,7 +2568,23 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
 	}
-	return replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts)
+	// Restore final values after the SET journal and before preparing statements
+	// that may bind user-variable type metadata.
+	if err := restoreMigrationUserVars(ses, req.UserDefinedVars); err != nil {
+		return err
+	}
+	if err := replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts); err != nil {
+		return err
+	}
+	if cause := context.Cause(migrationCtx); cause != nil {
+		return cause
+	}
+	// A refused transfer discards the destination session. Publish its
+	// CN-wide changes only once all replay and snapshot checks have passed.
+	for name, value := range pending {
+		moruntime.ServiceRuntime(ses.service).SetGlobalVariables(name, value)
+	}
+	return nil
 }
 
 func (ses *Session) GetLogger() SessionLogger {

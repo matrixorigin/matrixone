@@ -25,12 +25,15 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -46,8 +49,6 @@ type blockedSequenceSQL struct {
 	unblock    chan struct{}
 	afterRead  func()
 	afterWrite func()
-	rows       [][]interface{}
-	override   bool
 }
 
 func (*blockedSequenceSQL) GetCompilerContext() any                          { return nil }
@@ -75,8 +76,8 @@ func (s *blockedSequenceSQL) ExecSqlWithCtx(ctx context.Context, query string) (
 		if s.afterRead != nil {
 			s.afterRead()
 		}
-		if s.override {
-			return s.rows, nil
+		if query != "select * from `db`.`seq` for update" {
+			return nil, fmt.Errorf("unexpected read %s", query)
 		}
 		return [][]interface{}{{last, int64(1), int64(100), int64(1), int64(1), false, called}}, nil
 	}
@@ -119,11 +120,12 @@ func TestNextvalBatchesConsecutiveValues(t *testing.T) {
 	db := mock_frontend.NewMockDatabase(ctrl)
 	rel := mock_frontend.NewMockRelation(ctrl)
 	proc.Base.TxnOperator = txn
-	proc.Ctx = context.WithValue(context.Background(), defines.EngineKey{}, eng)
+	proc.Ctx = context.WithValue(defines.AttachAccountId(context.Background(), 0), defines.EngineKey{}, eng)
+	installSequenceExecutor(t, proc)
 	eng.EXPECT().Database(gomock.Any(), "db", txn).Return(db, nil).AnyTimes()
 	db.EXPECT().Relation(gomock.Any(), "seq", nil).Return(rel, nil).AnyTimes()
 	rel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
-		&engine.PropertiesDef{Properties: []engine.Property{{Value: catalog.SystemSequenceRel}}},
+		&engine.PropertiesDef{Properties: []engine.Property{{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel}}},
 	}, nil).AnyTimes()
 	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).AnyTimes()
 	helper := &blockedSequenceSQL{last: 1, selected: make(chan struct{}), unblock: make(chan struct{})}
@@ -163,27 +165,57 @@ func TestNextvalBatchesConsecutiveValues(t *testing.T) {
 	require.Equal(t, "4", proc.Sequence().LastValue())
 }
 
-func TestReadSequenceMetadataRejectsInvalidRows(t *testing.T) {
-	for _, rows := range [][][]interface{}{
-		nil,
-		{nil},
-		{{int64(1)}},
-		{make([]interface{}, 7), make([]interface{}, 7)},
-	} {
-		helper := &blockedSequenceSQL{selected: make(chan struct{}), unblock: make(chan struct{}), rows: rows, override: true}
-		close(helper.unblock)
-		proc := &process.Process{Ctx: context.Background(), Base: &process.BaseProcess{}}
-		proc.Base.SessionInfo.SqlHelper = helper
-		_, err := readSequenceMetadata(proc, "db", "seq")
-		require.ErrorContains(t, err, "Failed to get sequence meta data")
+type sequenceTestExecutor struct {
+	executor.SQLExecutor
+	proc *process.Process
+}
+
+func installSequenceExecutor(t *testing.T, proc *process.Process) {
+	rt := runtime.ServiceRuntime(proc.GetService())
+	previous, ok := rt.GetGlobalVariables(runtime.InternalSQLExecutor)
+	exec := &sequenceTestExecutor{proc: proc}
+	rt.SetGlobalVariables(runtime.InternalSQLExecutor, exec)
+	t.Cleanup(func() {
+		if ok {
+			rt.SetGlobalVariables(runtime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(runtime.InternalSQLExecutor, exec)
+		}
+	})
+}
+
+func (e *sequenceTestExecutor) Exec(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+	if opts.Txn() != e.proc.GetTxnOperator() || !opts.DisableIncrStatement() {
+		return executor.Result{}, fmt.Errorf("sequence SQL must share the caller's statement")
 	}
-	helper := &blockedSequenceSQL{selected: make(chan struct{}), unblock: make(chan struct{}), rows: [][]interface{}{make([]interface{}, 8)}, override: true}
-	close(helper.unblock)
-	proc := &process.Process{Ctx: context.Background(), Base: &process.BaseProcess{}}
-	proc.Base.SessionInfo.SqlHelper = helper
-	row, err := readSequenceMetadata(proc, "db", "seq")
-	require.NoError(t, err)
-	require.Len(t, row, 8)
+	rows, err := e.proc.GetSessionInfo().SqlHelper.ExecSqlWithCtx(ctx, sql)
+	if err != nil || len(rows) == 0 {
+		return executor.Result{}, err
+	}
+	b := batch.NewWithSize(len(rows[0]))
+	b.SetRowCount(1)
+	for i, x := range rows[0] {
+		switch v := x.(type) {
+		case int64:
+			b.Vecs[i], err = vector.NewConstFixed(types.T_int64.ToType(), v, 1, e.proc.Mp())
+		case bool:
+			b.Vecs[i], err = vector.NewConstFixed(types.T_bool.ToType(), v, 1, e.proc.Mp())
+		}
+		if err != nil {
+			b.Clean(e.proc.Mp())
+			return executor.Result{}, err
+		}
+	}
+	return executor.Result{Mp: e.proc.Mp(), Batches: []*batch.Batch{b}}, nil
+}
+
+func TestSequenceMetadataRejectsInvalidRows(t *testing.T) {
+	for _, tt := range []struct{ rows, cols int }{{1, 0}, {1, 1}, {2, 7}, {1, 7}} {
+		b := batch.NewWithSize(tt.cols)
+		b.SetRowCount(tt.rows)
+		_, err := sequenceMetadata(context.Background(), executor.Result{Batches: []*batch.Batch{b}})
+		require.Error(t, err)
+	}
 }
 
 type sequenceAdmissionContext struct {
@@ -221,11 +253,12 @@ func TestNextvalSerializesMetadataAndAllowsCanceledWaiter(t *testing.T) {
 	rel := mock_frontend.NewMockRelation(ctrl)
 	parent.Base.TxnOperator = txn
 	baseCtx, stop := context.WithCancel(context.Background())
-	parent.Ctx = context.WithValue(baseCtx, defines.EngineKey{}, eng)
+	parent.Ctx = context.WithValue(defines.AttachAccountId(baseCtx, 0), defines.EngineKey{}, eng)
+	installSequenceExecutor(t, parent)
 	eng.EXPECT().Database(gomock.Any(), "db", txn).Return(db, nil).Times(6)
 	db.EXPECT().Relation(gomock.Any(), "seq", nil).Return(rel, nil).Times(6)
 	rel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
-		&engine.PropertiesDef{Properties: []engine.Property{{Value: catalog.SystemSequenceRel}}},
+		&engine.PropertiesDef{Properties: []engine.Property{{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel}}},
 	}, nil).Times(6)
 	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).Times(3)
 	helper := &blockedSequenceSQL{last: 1, selected: make(chan struct{}), unblock: make(chan struct{})}

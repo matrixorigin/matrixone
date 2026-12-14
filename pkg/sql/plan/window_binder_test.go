@@ -990,3 +990,34 @@ func TestContainsTagCoversWindowSubAndCorrBranches(t *testing.T) {
 	}, 4))
 	require.False(t, containsTag(makePlan2Int64ConstExprWithType(1), 5))
 }
+
+func TestDefaultValueWindowFrames(t *testing.T) {
+	for _, tc := range []struct {
+		expr          string
+		partitionWide bool
+	}{
+		{"first_value(a)", false},
+		{"last_value(a)", false},
+		{"nth_value(a,2)", false},
+		{"lag(a)", true},
+		{"lead(a)", true},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+				"select "+tc.expr+" over (order by a) from select_test.bind_select", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(NewMockCompilerContext(true), stmt, false)
+			require.NoError(t, err)
+			frame := firstWindowSpec(t, p).Frame
+			require.True(t, frame.Start.UnBounded)
+			if tc.partitionWide {
+				require.Equal(t, planpb.FrameBound_FOLLOWING, frame.End.Type)
+				require.True(t, frame.End.UnBounded)
+			} else {
+				require.Equal(t, planpb.FrameClause_RANGE, frame.Type)
+				require.Equal(t, planpb.FrameBound_CURRENT_ROW, frame.End.Type)
+			}
+		})
+	}
+}

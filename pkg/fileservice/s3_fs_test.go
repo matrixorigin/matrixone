@@ -3962,6 +3962,35 @@ func TestS3FSFromSpecs(t *testing.T) {
 
 }
 
+func TestS3FSCloseCancelsSynchronousPrefetch(t *testing.T) {
+	_ = DefaultCacheDataAllocator()
+	synctest.Test(t, func(t *testing.T) {
+		fs := newReadContractFS(t, "S3", t.TempDir(), true).(*S3FS)
+		backend := &blockingReadObjectStorage{
+			ObjectStorage: fs.storage,
+			readStarted:   make(chan struct{}),
+		}
+		fs.storage = backend
+		request, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() { result <- fs.PrefetchFile(request, "key") }()
+		<-backend.readStarted
+
+		// A stuck Close hits the virtual deadline. Release the request
+		// independently before asserting so a failure cannot strand it.
+		ctx, stop := context.WithTimeout(t.Context(), diskCacheLifecycleTestTimeout)
+		defer stop()
+		fs.Close(ctx)
+		cancel()
+		require.ErrorIs(t, <-result, context.Canceled)
+		require.NoError(t, ctx.Err())
+		files, err := os.ReadDir(fs.diskCache.path)
+		require.NoError(t, err)
+		require.Empty(t, files)
+	})
+}
+
 func TestS3FSCloseDrainsDiskBeforeDirectoryReuse(t *testing.T) {
 	for _, mode := range []string{"active decode", "retry after expired close"} {
 		t.Run(mode, func(t *testing.T) {

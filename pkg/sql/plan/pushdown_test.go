@@ -550,7 +550,7 @@ func TestQueryPublicationLeftJoinNullRejection(t *testing.T) {
 							&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{1}, FilterList: []*plan.Expr{correlated}},
 							&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{2}, FilterList: []*plan.Expr{filter}},
 						)
-						_, pulled, err := builder.pullupCorrelatedPredicates(root, nil, plan.SubqueryRef_EXISTS, true, false, false, nil, -1, -1)
+						_, pulled, err := builder.pullupCorrelatedPredicates(root, nil, plan.SubqueryRef_EXISTS, true, predicatePullup{byteKeyBoundary: -1, preserveBoundary: -1})
 						if tc.wantJoin == plan.Node_LEFT {
 							require.ErrorContains(t, err, "correlated predicate below a null-extending join")
 						} else {

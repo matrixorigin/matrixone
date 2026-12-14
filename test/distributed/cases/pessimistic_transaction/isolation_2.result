@@ -260,7 +260,7 @@ aaaa    2000-09-02 00:00:00
 prepare stmt2 from "update dis_table_02 set a=null";
 constraint violation: Column 'a' cannot be null
 execute stmt2;
-invalid state prepared statement 'stmt2' does not exist
+Unknown prepared statement handler (stmt2) given to EXECUTE
 commit;
 select b,c from dis_table_02;
 b    c

@@ -32,14 +32,14 @@ var upg_information_schema_statistics = versions.UpgradeEntry{
 	Schema:    sysview.InformationDBConst,
 	TableName: "STATISTICS",
 	UpgType:   versions.MODIFY_VIEW,
-	UpgSql:    sysview.InformationSchemaStatisticsDDL,
+	UpgSql:    versions.HistoricalStatisticsDDL,
 	CheckFunc: func(txn executor.TxnExecutor, accountId uint32) (bool, error) {
 		exists, viewDef, err := versions.CheckViewDefinition(txn, accountId, sysview.InformationDBConst, "STATISTICS")
 		if err != nil {
 			return false, err
 		}
 
-		if exists && viewDef == sysview.InformationSchemaStatisticsDDL {
+		if exists && viewDef == versions.HistoricalStatisticsDDL {
 			return true, nil
 		}
 		return false, nil

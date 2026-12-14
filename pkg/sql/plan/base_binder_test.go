@@ -541,7 +541,40 @@ func TestVisitPlanExprTreeTraversesNestedExpressionSources(t *testing.T) {
 	require.ErrorIs(t, visitPlanExprTree(root, func(*plan.Expr) error { return stop }), stop)
 }
 
-func TestCorrelateSQLUdfArgumentTraversesNestedExpressions(t *testing.T) {
+func TestGroupedSelectAliasSharesAggregate(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	mock.ctxt.mysqlCompatible = true
+	p, err := runOneStmt(mock, t, `
+		select n_nationkey + 1 as x, (select x + 2), (select x from region limit 1)
+		from nation group by n_regionkey`)
+	require.NoError(t, err)
+
+	var aggs []*plan.Expr
+	for _, node := range p.GetQuery().Nodes {
+		aggs = append(aggs, node.AggList...)
+	}
+	require.Len(t, aggs, 1)
+	require.Equal(t, "any_value", aggs[0].GetF().GetFunc().GetObjName())
+}
+
+func TestOuterSelectAliasRequiresIndependentValue(t *testing.T) {
+	for _, tt := range []struct{ sql, want string }{
+		{"select rand() x, (select x) from tpch.region", "outer select alias"},
+		{"select (select 1) x, (select x) from tpch.region", "outer select alias"},
+		{"select 1 x, (select x from tpch.region where rand() < 0.5 limit 1) from tpch.nation", "unsafe subquery input"},
+		{"select n_nationkey x, (select x from tpch.region limit 1 offset nextval('1')) from tpch.nation where false", "unsafe subquery input"},
+		{"select 1 x, (select x from tpch.region limit nextval('1')) from tpch.nation where false", "unsafe subquery input"},
+		{"select n_nationkey+1 x, (select x from tpch.region where cast(r_name as signed)>0) from tpch.nation where false", "unsafe subquery input"},
+		{"select 1 x, (select cast(r_name as signed) from tpch.region where x=1 limit 1) from tpch.nation where false", "unsafe subquery input"},
+		{"select 1 x, 2 x, (select x) from tpch.region", "ambiguous"},
+		{"select r_regionkey+1 x, sum((select x)) from tpch.region group by r_regionkey", "aggregate argument"},
+	} {
+		_, err := runOneStmt(NewMockOptimizer(true), t, tt.sql)
+		require.ErrorContains(t, err, tt.want, tt.sql)
+	}
+}
+
+func TestCorrelateBoundExprTraversesNestedExpressions(t *testing.T) {
 	column := func(relPos, colPos int32) *plan.Expr {
 		return &plan.Expr{
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: relPos, ColPos: colPos}},
@@ -570,7 +603,7 @@ func TestCorrelateSQLUdfArgumentTraversesNestedExpressions(t *testing.T) {
 		}}},
 	}
 
-	correlatedExpr, correlated := correlateSQLUdfArgument(original, 2)
+	correlatedExpr, correlated := correlateBoundExpr(original, 2)
 	require.True(t, correlated)
 	require.NotSame(t, original, correlatedExpr)
 	require.Equal(t, int32(3), original.GetF().Args[1].GetCorr().Depth, "the caller-owned expression must not be mutated")
@@ -591,7 +624,7 @@ func TestCorrelateSQLUdfArgumentTraversesNestedExpressions(t *testing.T) {
 	require.Equal(t, int32(2), args[5].GetList().List[0].GetCorr().Depth)
 
 	localOriginal := column(10, 11)
-	localExpr, correlated := correlateSQLUdfArgument(localOriginal, 0)
+	localExpr, correlated := correlateBoundExpr(localOriginal, 0)
 	require.False(t, correlated)
 	require.NotSame(t, localOriginal, localExpr)
 	require.Equal(t, int32(10), localExpr.GetCol().RelPos)

@@ -463,7 +463,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		case *tree.ShowTableStatus:
 			cwft.ses.SetShowStmtType(ShowTableStatus)
 			cwft.ses.SetData(nil)
-		case *tree.SetVar, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
+		case *tree.SetVar, *tree.Do, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
 			*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount:
 			return nil, nil
 		}
@@ -838,10 +838,13 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	}()
 	reqCtx := execCtx.reqCtx
-	if execPlan != nil { // binary protocol, don't have to buildplan, execPlan is nil
+	var prepareStmt *PrepareStmt
+	if execPlan != nil {
 		stmtName = execPlan.GetName()
+		prepareStmt, err = getSQLExecutePreparedStmt(reqCtx, owner, stmtName)
+	} else {
+		prepareStmt, err = owner.GetPrepareStmt(reqCtx, stmtName)
 	}
-	prepareStmt, err := owner.GetPrepareStmt(reqCtx, stmtName)
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}
@@ -1058,6 +1061,11 @@ func initExecuteStmtParamWithResolverInSession(
 		return nil, nil, nil, "", false, err
 	}
 	reqCtx = execCtx.reqCtx
+	// A cached legacy result scan has no data file to reopen. Check the
+	// metadata again so a previous bind cannot outlive its TTL.
+	if err := revalidatePreparedLegacyResults(reqCtx, cwft.proc.Base.FileService, owner.GetTenantInfo(), preparePlan.Plan); err != nil {
+		return nil, nil, nil, "", false, err
+	}
 
 	// Recreate the cached compile only when a plan dependency changed.
 	// Otherwise the cached compile is reused as-is: Compile.Reset clears

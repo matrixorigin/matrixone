@@ -3574,6 +3574,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
+		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
 		WithReplacementTable(identity)
 	var createExecOpts executor.Options
 	var columnOrigins map[string]api.CopyColumnIdentity

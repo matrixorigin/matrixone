@@ -1,0 +1,87 @@
+drop database if exists test_correlated_window;
+create database test_correlated_window;
+use test_correlated_window;
+create table probes(id int primary key, k int, w int, hit int default 0);
+create table vals(v int primary key, g int);
+insert into probes(id,k,w) values (1,1,1),(2,2,3),(3,3,1),(4,1,2),(5,null,1),(6,2,null);
+insert into vals values (1,1),(2,2),(3,1);
+select p.id,
+p.w in (select row_number() over(order by v) from vals where v>p.k) as hit_in,
+p.w > any (select row_number() over(order by v) from vals where v>p.k) as hit_any,
+p.w > all (select row_number() over(order by v) from vals where v>p.k) as hit_all
+from probes p order by p.id;
+➤ id[4,32,0]  ¦  hit_in[-7,1,0]  ¦  hit_any[-7,1,0]  ¦  hit_all[-7,1,0]  𝄀
+1  ¦  1  ¦  0  ¦  0  𝄀
+2  ¦  0  ¦  1  ¦  1  𝄀
+3  ¦  0  ¦  0  ¦  1  𝄀
+4  ¦  1  ¦  1  ¦  0  𝄀
+5  ¦  0  ¦  0  ¦  1  𝄀
+6  ¦  null  ¦  null  ¦  null
+select p.id from probes p where p.w in (
+select row_number() over(order by v) from vals where g=p.k
+) order by p.id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+4
+select p.id from probes p where (p.w,p.k) in (
+select row_number() over(order by v), row_number() over(partition by g order by v)
+from vals where v>p.k
+) order by p.id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+4
+select p.id,
+1 in (select row_number() over() from vals where g=p.k having count(*)>=0) as implicit_group,
+p.w in (select row_number() over(order by v) from vals where v>p.k limit 0) as empty_page
+from probes p where p.id in (3,5,6) order by p.id;
+➤ id[4,32,0]  ¦  implicit_group[-7,1,0]  ¦  empty_page[-7,1,0]  𝄀
+3  ¦  1  ¦  0  𝄀
+5  ¦  1  ¦  0  𝄀
+6  ¦  1  ¦  0
+select p.id,
+(select row_number() over() from vals where g=p.k group by g having count(*)>1) as rn,
+(select count(*) from vals where g=p.k group by g) as grouped_count
+from probes p order by p.id;
+➤ id[4,32,0]  ¦  rn[-5,64,0]  ¦  grouped_count[-5,64,0]  𝄀
+1  ¦  1  ¦  2  𝄀
+2  ¦  null  ¦  1  𝄀
+3  ¦  null  ¦  null  𝄀
+4  ¦  1  ¦  2  𝄀
+5  ¦  null  ¦  null  𝄀
+6  ¦  null  ¦  1
+create function window_hit(x bool) returns int language sql as 'case when $1 then 1 when not $1 then 0 else 2 end';
+select p.id, window_hit(p.w in (select row_number() over(order by v) from vals where v>p.k)) as hit
+from probes p order by p.id;
+➤ id[4,32,0]  ¦  hit[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  0  𝄀
+3  ¦  0  𝄀
+4  ¦  1  𝄀
+5  ¦  0  𝄀
+6  ¦  2
+drop function window_hit(bool);
+select p.id from probes p left join vals v on p.k=v.g and v.v=1
+where v.g in (select g from vals where g=p.k) order by p.id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+4
+begin;
+update probes set hit=1 where w in (select row_number() over(order by v) from vals where v>probes.k);
+select id from probes where hit=1 order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+4
+rollback;
+begin;
+delete from probes where w in (select row_number() over(order by v) from vals where v>probes.k);
+select id from probes order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+5  𝄀
+6
+rollback;
+select count(*),sum(hit) from probes;
+➤ count(*)[-5,64,0]  ¦  sum(hit)[-5,64,0]  𝄀
+6  ¦  0
+drop database test_correlated_window;

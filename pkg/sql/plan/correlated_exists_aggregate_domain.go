@@ -178,9 +178,9 @@ func aggregateDomainSafe(expr *plan.Expr) bool {
 	return true
 }
 
-// Prior scalar and MARK joins preserve the left rows. Ignore their results
-// when copying the parameter domain, but never drop a SQL outer binding.
-func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) int32 {
+// Prior scalar and MARK joins preserve the left rows. Keep markers used
+// by the branch condition and never drop a SQL outer binding.
+func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext, demand *Expr) int32 {
 	for {
 		node := builder.qry.Nodes[id]
 		if node.NodeType != plan.Node_JOIN || node.IsRightJoin || len(node.Children) != 2 ||
@@ -195,7 +195,11 @@ func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) in
 					return id
 				}
 			}
-		case plan.Node_MARK, plan.Node_SINGLE:
+		case plan.Node_MARK:
+			if len(node.BindingTags) != 1 || containsTag(demand, node.BindingTags[0]) {
+				return id
+			}
+		case plan.Node_SINGLE:
 		default:
 			return id
 		}
@@ -203,15 +207,51 @@ func (builder *QueryBuilder) aggregateDomainInput(id int32, ctx *BindContext) in
 	}
 }
 
+// Match each visible write source to its original binding. A derived
+// table owns its projection tag and hides the scans below it. The shared
+// domain check still validates the entire tree, including those scans.
+func (builder *QueryBuilder) aggregateWriteSourceSafe(root int32, ctx *BindContext) bool {
+	bindings := 0
+	var visit func(int32) bool
+	visit = func(id int32) bool {
+		node := builder.qry.Nodes[id]
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN, plan.Node_PROJECT:
+			if len(node.BindingTags) != 1 {
+				return false
+			}
+			bindings++
+			binding := ctx.bindingByTag[node.BindingTags[0]]
+			return binding != nil && binding.nodeId == id
+		case plan.Node_FILTER, plan.Node_JOIN:
+			for _, child := range node.Children {
+				if !visit(child) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	return visit(root) && bindings == len(ctx.bindings)
+}
+
 // Group real matches by the complete parameter tuple and the original
-// GROUP BY keys. Only the final attachment differs for EXISTS and scalars.
+// GROUP BY keys. Attach the result as a scalar, an existence test or a
+// quantified comparison.
 func (builder *QueryBuilder) flattenCorrelatedAggregate(
-	outerID, subID int32, ctx *BindContext, kind plan.SubqueryRef_Type, selective, canEvaluateAllRows, allowLegacy bool, demand *plan.Expr,
+	outerID, subID int32, ctx *BindContext, subquery *plan.SubqueryRef, selective, canEvaluateAllRows, allowLegacy bool, demand *plan.Expr,
 ) (int32, *plan.Expr, error) {
+	kind := subquery.Typ
+	quantified := subquery.Child != nil
 	scalar := kind == plan.SubqueryRef_SCALAR
 	unsupported := func() (int32, *plan.Expr, error) {
 		if scalar {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "non-equality scalar aggregate shape cannot be safely decorrelated")
+		}
+		if quantified {
+			return 0, nil, moerr.NewNYI(builder.GetContext(), "quantified aggregate without a safe tuple domain")
 		}
 		if allowLegacy {
 			return outerID, nil, nil
@@ -229,10 +269,11 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	errorFree := true
 	agg := builder.qry.Nodes[subID]
 	for agg.NodeType != plan.Node_AGG {
-		if len(agg.Children) != 1 || !existsAggregateWrapperSafe(agg) {
+		safe, total := builder.aggregateDomainWrapperSafety(agg)
+		if !safe {
 			return unsupported()
 		}
-		errorFree = errorFree && existsAggregateWrapperErrorFree(agg)
+		errorFree = errorFree && total
 		if agg.Limit != nil || agg.Offset != nil {
 			if page != nil || agg.NodeType == plan.Node_FILTER {
 				return unsupported()
@@ -325,8 +366,16 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 		errorFree = errorFree && correlatedScalarDomainAggregateTotal(expr)
 	}
 	for _, key := range groups {
-		if !correlatedScalarDomainRepeatableExpr(key) || !correlatedSetExpressionSafe(key) {
+		if !correlatedScalarDomainRepeatableExpr(key) {
 			return unsupported()
+		}
+		// A computed grouping key, like an aggregate argument, runs on
+		// real matches only. Require exact demand if it can raise an error.
+		if !correlatedSetExpressionSafe(key) {
+			if !quantified {
+				return unsupported()
+			}
+			errorFree = false
 		}
 	}
 	// A grouped scalar can still raise ER_SUBQUERY_NO_1_ROW even when
@@ -341,15 +390,13 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	if !ok {
 		return unsupported()
 	}
-	outerInput := builder.aggregateDomainInput(outerID, ctx)
-	// For writes, preserve the existing single-table scalar lookup scope.
-	// Never copy a locking scan or the write operator itself.
-	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT &&
-		(!scalar || !builder.simpleAggregateOuterScan(outerInput, ctx, false)) {
+	outerInput := builder.aggregateDomainInput(outerID, ctx, nil)
+	isWrite := builder.legacyDMLSource || builder.qry.StmtType != plan.Query_SELECT
+	if builder.isForUpdate || isWrite && !scalar && !quantified {
 		return unsupported()
 	}
 	outerTags, outerFilters, ok := builder.aggregateDomainFilters(outerInput, ctx, columns, subID, selective, errorFree, demand)
-	if !ok {
+	if !ok || isWrite && !builder.aggregateWriteSourceSafe(outerInput, ctx) {
 		return unsupported()
 	}
 	for _, col := range columns {
@@ -498,6 +545,26 @@ func (builder *QueryBuilder) flattenCorrelatedAggregate(
 	if err != nil {
 		return 0, nil, err
 	}
+	if quantified {
+		subCtx := builder.ctxByNode[subID]
+		resultTag, ok := tags[subCtx.rootTag()]
+		if !ok {
+			return unsupported()
+		}
+		pred, err := builder.quantifiedMarkPredicate(subquery, subCtx)
+		if err != nil {
+			return 0, nil, err
+		}
+		if subCtx.aggregateInputRebound {
+			pred, err = builder.argumentMarkPredicate(pred, selective)
+			if err != nil {
+				return 0, nil, err
+			}
+		}
+		replaceColRefTag(pred, subCtx.rootTag(), resultTag)
+		negate := kind == plan.SubqueryRef_NOT_IN || kind == plan.SubqueryRef_ALL
+		return builder.insertMarkJoin(outerID, right, []*plan.Expr{match}, pred, negate, ctx)
+	}
 	if !scalar {
 		return builder.insertMarkJoin(outerID, right, []*plan.Expr{match}, nil, kind == plan.SubqueryRef_NOT_EXISTS, ctx)
 	}
@@ -523,27 +590,54 @@ func existsAggregateWrapperSafeExceptFilters(node *plan.Node) bool {
 		len(node.LockTargets) == 0 && len(node.WinSpecList) == 0
 }
 
-func existsAggregateWrapperSafe(node *plan.Node) bool {
+// A wrapper must be safe to replay per parameter tuple. Only a total
+// wrapper can also run on tuples that the outer query might skip.
+func (builder *QueryBuilder) aggregateDomainWrapperSafety(node *plan.Node) (safe, total bool) {
 	if !existsAggregateWrapperSafeExceptFilters(node) {
-		return false
+		return false, false
+	}
+	if node.NodeType == plan.Node_JOIN {
+		// A flattened scalar adds one independent right input. Keep that
+		// subtree and its tags intact while rebuilding the left child.
+		if len(node.Children) != 2 || node.IsRightJoin || len(node.BindingTags) != 0 ||
+			len(node.FilterList) != 0 || len(node.ProjectList) != 0 || len(node.OrderBy) != 0 ||
+			node.Limit != nil || node.Offset != nil {
+			return false, false
+		}
+		right := node.Children[1]
+		ctx := builder.ctxByNode[right]
+		if ctx == nil || ctx.isCorrelated || builder.subtreeContains(right, existsAggregateNodeHasCorrelation) {
+			return false, false
+		}
+		if node.JoinType == plan.Node_SINGLE {
+			// Multiple rows must still raise a cardinality error on demand.
+			return true, false
+		}
+		if node.JoinType != plan.Node_LEFT || !ctx.hasSingleRow {
+			return false, false
+		}
+		return true, builder.scalarAggregatePlanTotal(right, nil)
+	}
+
+	if len(node.Children) != 1 {
+		return false, false
 	}
 	switch node.NodeType {
 	case plan.Node_FILTER, plan.Node_SORT, plan.Node_DISTINCT:
 		if len(node.BindingTags) != 0 {
-			return false
+			return false, false
 		}
 	case plan.Node_PROJECT:
 		if len(node.BindingTags) != 1 {
-			return false
+			return false, false
 		}
 	default:
-		return false
+		return false, false
 	}
-	// The tuple domain can evaluate erroring wrappers on demand. A volatile
-	// expression cannot share a result between equal outer tuples.
-	return existsAggregateWrapperExpressionsSafe(node, func(expr *plan.Expr) bool {
+	safe = existsAggregateWrapperExpressionsSafe(node, func(expr *plan.Expr) bool {
 		return correlatedScalarDomainRepeatableExpr(expr) && !hasCorrCol(expr)
 	})
+	return safe, safe && existsAggregateWrapperErrorFree(node)
 }
 
 func existsAggregateWrapperErrorFree(node *plan.Node) bool {

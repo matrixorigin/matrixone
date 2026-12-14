@@ -120,15 +120,12 @@ func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
 	r := newIOEntriesReader(ctx, vector.Entries)
 
 	// write
-	f, err := os.CreateTemp(
-		l.rootPath,
-		".tmp.*",
-	)
+	stage, err := newLocalStage(l.rootPath, false)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
+	defer stage.discard()
+	f := stage.file
 
 	var buf []byte
 	put := ioBufferPool.Get(&buf)
@@ -153,7 +150,7 @@ func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
 		return err
 	}
 
-	_, err = publishLocalFile(f.Name(), nativePath, path.File, false)
+	_, err = stage.publish(nativePath, path.File)
 	return err
 }
 
@@ -418,21 +415,19 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 		return nil, err
 	}
 
-	f, err := os.CreateTemp(
-		l.rootPath,
-		".tmp.*",
-	)
+	stage, err := newLocalStage(l.rootPath, false)
 	if err != nil {
 		return nil, err
 	}
+	f := stage.file
 	return &writeCloser{
 		w: f,
 		closeFunc: sync.OnceValue(func() error {
-			defer os.Remove(f.Name())
+			defer stage.discard()
 			if err := f.Close(); err != nil {
 				return err
 			}
-			_, err := publishLocalFile(f.Name(), nativePath, path.File, false)
+			_, err := stage.publish(nativePath, path.File)
 			return err
 		}),
 	}, nil

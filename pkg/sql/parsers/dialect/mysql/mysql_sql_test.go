@@ -610,6 +610,30 @@ func TestVarianceWindowSpec(t *testing.T) {
 	require.Len(t, window.PartitionBy, 1)
 }
 
+func TestBitXorWindowSpec(t *testing.T) {
+	stmt, err := ParseOne(context.Background(),
+		"select bit_xor(v) over (partition by grp order by id rows between unbounded preceding and current row) from t",
+		1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	fn, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "bit_xor", fn.Func.FunctionReference.(*tree.UnresolvedName).ColName())
+	require.NotNil(t, fn.WindowSpec)
+	require.Len(t, fn.WindowSpec.PartitionBy, 1)
+	require.Len(t, fn.WindowSpec.OrderBy, 1)
+	require.True(t, fn.WindowSpec.HasFrame)
+
+	identifierStmt, err := ParseOne(context.Background(), "select bit_xor from t", 1)
+	require.NoError(t, err)
+	defer identifierStmt.Free()
+
+	identifier, ok := firstSelectExpr(t, identifierStmt).(*tree.UnresolvedName)
+	require.True(t, ok)
+	require.Equal(t, "bit_xor", identifier.ColName())
+}
+
 func firstColumnType(t *testing.T, stmt tree.Statement) tree.InternalType {
 	t.Helper()
 	createTable, ok := stmt.(*tree.CreateTable)
@@ -5612,4 +5636,44 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
+}
+
+func TestSetNamesCollateDefault(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want tree.Expr
+	}{
+		{"set names utf8mb4", nil},
+		{"set names utf8mb4 collate default", &tree.DefaultVal{}},
+		{"set names utf8mb4 collate utf8mb4_bin", &tree.NumVal{}},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			assign := stmt.(*tree.SetVar).Assignments[0]
+			require.True(t, assign.SetNames)
+			require.IsType(t, tc.want, assign.Reserved)
+		})
+	}
+}
+
+func TestDoExpressions(t *testing.T) {
+	sql := "do @counter := 1 + 1, @next := @counter + 1, abs(-2)"
+	stmt, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	do, ok := stmt.(*tree.Do)
+	require.True(t, ok)
+	require.Len(t, do.Exprs, 3)
+	require.Equal(t, "counter", do.Exprs[0].Target.Name)
+	require.Equal(t, "next", do.Exprs[1].Target.Name)
+	require.Nil(t, do.Exprs[2].Target)
+	require.Equal(t, sql, tree.String(do, dialect.MYSQL))
+
+	for _, invalid := range []string{"do", "do 1,", "do @@autocommit := 1"} {
+		_, err := ParseOne(t.Context(), invalid, 1)
+		require.Error(t, err, invalid)
+	}
 }
