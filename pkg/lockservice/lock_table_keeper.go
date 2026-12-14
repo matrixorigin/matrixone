@@ -515,30 +515,20 @@ func (k *lockTableKeeper) maybeHandleRemoteBindChanged(
 	)
 	if err != nil {
 		logGetRemoteBindFailed(k.service.logger, bind.Table, err)
-		if invalidateAfterRefresh {
-			k.invalidateRemoteBind(bind)
+	} else if newBind.Changed(bind) {
+		err = k.service.handleBindChangedFromAllocator(
+			ctx, "keep-remote-refresh", bind, newBind, allocator, requestAllocator)
+		if err == nil {
+			// Publication already retired the old generation under bindChangeMu.
+			// Fencing again without the successor would cancel pending first locks.
+			return
 		}
-		return
-	}
-	if newBind.Changed(bind) {
-		if err := k.service.handleBindChangedFromAllocator(
-			ctx,
-			"keep-remote-refresh",
-			bind,
-			newBind,
-			allocator,
-			requestAllocator); err != nil {
-			if !moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) {
-				logGetRemoteBindFailed(k.service.logger, bind.Table, err)
-			}
+		if !moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) {
+			logGetRemoteBindFailed(k.service.logger, bind.Table, err)
 		}
 	}
-	// ErrLockTableBindChanged, ErrLockTableNotFound, and NewBind are
-	// authoritative evidence that the owner no longer accepts this exact
-	// generation. Even if allocator refresh still returns the stale bind (or a
-	// concurrent publisher already installed the replacement), fence the old
-	// consumers and stop heartbeating it. Allocator convergence remains
-	// responsible for publishing the replacement route.
+	// An explicit owner rejection remains authoritative when the allocator
+	// lookup failed, returned the old bind, or could not be accepted.
 	if invalidateAfterRefresh {
 		k.invalidateRemoteBind(bind)
 	}
@@ -550,16 +540,15 @@ func (k *lockTableKeeper) invalidateRemoteBind(
 	k.service.bindChangeMu.Lock()
 	defer k.service.bindChangeMu.Unlock()
 
-	key := makeRemoteBindKey(bind)
-	removed := k.groupTables.detachWithFilter(func(_ uint64, table lockTable) bool {
-		return makeRemoteBindKey(table.getBind()) == key
-	})
+	removed := k.groupTables.detachExactBind(bind)
 	// A transaction-owned remoteBindRef intentionally outlives route-cache
 	// membership. Stop heartbeating the unusable generation before fencing exact
 	// consumers, even when another path already removed or replaced the route.
 	// Transaction cleanup retains and eventually releases the tombstoned ref.
 	k.service.fenceByExactBind(bind, remoteBindKey{})
-	closeLockTables(removed, closeReasonBindChanged)
+	if removed != nil {
+		removed.close(closeReasonBindChanged)
+	}
 }
 
 func (k *lockTableKeeper) doKeepLockTableBind(ctx context.Context) {

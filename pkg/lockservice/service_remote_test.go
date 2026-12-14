@@ -3472,10 +3472,13 @@ func (c *delayedRestartClient) Send(ctx context.Context, req *pb.Request) (*pb.R
 }
 
 func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
-	for _, outcome := range []string{"redirect", "lost", "grant", "prior grant", "prior intent", "different owner"} {
+	for _, outcome := range []string{"redirect", "keeper", "lost", "grant", "prior grant", "prior intent", "different owner"} {
 		t.Run(outcome, func(t *testing.T) {
 			runLockServiceTests(t, []string{"owner", "origin"}, func(alloc *lockTableAllocator, services []*service) {
 				owner, origin := services[0], services[1]
+				if outcome == "keeper" {
+					require.NoError(t, origin.remote.keeper.Close())
+				}
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
 				ts, uuid := parseServiceID(owner.serviceID)
@@ -3523,6 +3526,25 @@ func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 				case <-client.arrived:
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
+				}
+				if outcome == "keeper" {
+					// Publish the restart through a heartbeat before the lock
+					// reply proves that the old generation granted nothing.
+					keeper := origin.remote.keeper.(*lockTableKeeper)
+					keeper.doKeepRemoteLock(ctx, nil, nil)
+					current := origin.tableGroups.get(old.Group, old.Table)
+					heartbeats := origin.collectRemoteLockBinds(nil)
+					close(client.resume)
+					require.ErrorIs(t, <-done, ErrLockTableBindChanged)
+					require.NotNil(t, current)
+					require.Equal(t, owner.serviceID, current.getBind().ServiceID)
+					require.Empty(t, heartbeats, "stop heartbeating the old generation before the reply")
+					origin.mu.RLock()
+					_, retained := origin.mu.remoteBindRefs[makeRemoteBindKey(old)]
+					origin.mu.RUnlock()
+					require.False(t, retained, "the no-grant reply releases the old reference")
+					require.NoError(t, lock("slow"))
+					return
 				}
 				fast := lock("fast")
 				close(client.resume)
