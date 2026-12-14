@@ -63,6 +63,13 @@ func SetupServiceBasedRuntime(
 	allRuntime.Store(service, r)
 }
 
+// RemoveServiceBasedRuntime unregisters a runtime created by NewRuntime only
+// if it still owns the service ID. A replacement survives stale cleanup.
+func RemoveServiceBasedRuntime(service string, expected Runtime) bool {
+	rt, ok := expected.(*runtime)
+	return ok && rt != nil && allRuntime.CompareAndDelete(service, rt)
+}
+
 // ServiceRuntime returns a service based runtime
 func ServiceRuntime(
 	service string,

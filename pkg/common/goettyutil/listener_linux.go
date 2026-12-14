@@ -12,12 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !linux
+//go:build linux
 
-package proxy
+package goettyutil
 
-import "syscall"
+import (
+	"syscall"
 
-func proxyListenControl(_ string, _ string, _ syscall.RawConn) error {
-	return nil
+	"golang.org/x/sys/unix"
+)
+
+// Preserve the socket options used by the pinned Goetty NewApplication path.
+func listenControl(_ string, _ string, conn syscall.RawConn) error {
+	return conn.Control(func(fd uintptr) {
+		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_TCP, unix.TCP_FASTOPEN, 1)
+	})
 }

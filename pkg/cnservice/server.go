@@ -268,7 +268,7 @@ func NewService(
 		if err != nil {
 			_ = srv.mo.Stop()
 			srv.cancelEngine()
-			srv.stopEngineStats()
+			err = srv.cleanupFailedEngineInit(err)
 		}
 	}()
 
@@ -476,6 +476,8 @@ func (s *service) closeService() error {
 			s.closeStatementObjects,
 			// Auto-increment can still commit and wait for logtail during Close.
 			s.closeIncrService,
+			// Drain workspace deletions before closing RPC and I/O dependencies.
+			s.closeEngineGCPool,
 			s.stopRPCs,
 			s.closeTxnTraceService,
 			func() error {
@@ -505,6 +507,21 @@ func (s *service) closeService() error {
 		)
 	})
 	return s.closeErr
+}
+
+func (s *service) cleanupFailedEngineInit(cause error) error {
+	s.stopEngineStats()
+	if err := s.closeEngineGCPool(); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
+}
+
+func (s *service) closeEngineGCPool() error {
+	if storage, ok := s.storeEngine.(interface{ CloseGCPool() error }); ok {
+		return storage.CloseGCPool()
+	}
+	return nil
 }
 
 func (s *service) stopEngineStats() error {
@@ -814,8 +831,7 @@ func (s *service) initMOServer(ctx context.Context, pu *config.ParameterUnit, ai
 	}
 	if err != nil {
 		cancelEngine()
-		s.stopEngineStats()
-		return err
+		return s.cleanupFailedEngineInit(err)
 	}
 	s.cancelEngine = cancelEngine
 

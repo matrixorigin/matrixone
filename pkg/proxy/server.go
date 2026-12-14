@@ -23,6 +23,7 @@ import (
 	"github.com/fagongzi/goetty/v2/codec"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/common/goettyutil"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -139,7 +140,7 @@ func NewServer(ctx context.Context, config Config, opts ...Option) (*Server, err
 	}
 
 	s.handler = h
-	listener, err := newProxyListener(config.ListenAddress)
+	listener, err := goettyutil.Listen(config.ListenAddress)
 	if err != nil {
 		return nil, err
 	}

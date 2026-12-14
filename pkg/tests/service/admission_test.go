@@ -59,7 +59,7 @@ func TestClusterAdmissionCoversServiceClusterLifecycle(t *testing.T) {
 	defer cancel()
 	_, err := clusteradmission.Acquire(ctx)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "unexpected admission error: %v", err)
-	c.mu.running = true
+	c.mu.status = ServiceStarted
 	require.NoError(t, c.Close())
 	require.Nil(t, c.mu.admission)
 }

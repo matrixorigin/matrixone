@@ -36,6 +36,7 @@ type fileServices struct {
 	cnServiceNum int
 
 	tnLocalFSs []fileservice.FileService
+	tnTmpFSs   []*fileservice.TmpFileService
 	cnLocalFSs []fileservice.FileService
 	s3FS       fileservice.FileService
 	etlFS      fileservice.FileService
@@ -62,7 +63,16 @@ func (c *testCluster) buildFileServices(ctx context.Context) *fileServices {
 	tnServiceNum := c.opt.initial.tnServiceNum
 
 	tnLocals := make([]fileservice.FileService, 0, tnServiceNum)
+	tnTmpFSs := make([]*fileservice.TmpFileService, 0, tnServiceNum)
 	for i := 0; i < tnServiceNum; i++ {
+		tmpFS, err := fileservice.NewTestTmpFileService(
+			defines.TmpFileServiceName,
+			filepath.Join(c.tn.cfgs[i].DataDir, defines.TmpFileServiceName),
+			fileservice.TmpFileGCInterval,
+		)
+		require.NoError(c.t, err)
+		c.t.Cleanup(func() { tmpFS.Close(context.Background()) })
+		tnTmpFSs = append(tnTmpFSs, tmpFS)
 		tnLocals = append(tnLocals, c.createFS(ctx, c.tn.cfgs[i].DataDir, defines.LocalFileServiceName))
 	}
 
@@ -70,6 +80,7 @@ func (c *testCluster) buildFileServices(ctx context.Context) *fileServices {
 		t:            c.t,
 		tnServiceNum: tnServiceNum,
 		tnLocalFSs:   tnLocals,
+		tnTmpFSs:     tnTmpFSs,
 		s3FS:         c.createFS(ctx, c.opt.rootDataDir, defines.SharedFileServiceName),
 		etlFS:        c.createFS(ctx, c.opt.rootDataDir, defines.ETLFileServiceName),
 	}
@@ -78,6 +89,7 @@ func (c *testCluster) buildFileServices(ctx context.Context) *fileServices {
 // assertFileServiceLocked asserts constructed file services.
 func (f *fileServices) assertFileServiceLocked() {
 	assert.Equal(f.t, f.tnServiceNum, len(f.tnLocalFSs))
+	assert.Equal(f.t, f.tnServiceNum, len(f.tnTmpFSs))
 	assert.Equal(f.t, f.cnServiceNum, len(f.cnLocalFSs))
 }
 
@@ -92,6 +104,18 @@ func (f *fileServices) getTNLocalFileService(index int) fileservice.FileService 
 		return nil
 	}
 	return f.tnLocalFSs[index]
+}
+
+func (f *fileServices) getTNTmpFileService(index int) fileservice.FileService {
+	f.RLock()
+	defer f.RUnlock()
+
+	f.assertFileServiceLocked()
+
+	if index < 0 || index >= len(f.tnTmpFSs) {
+		return nil
+	}
+	return f.tnTmpFSs[index]
 }
 
 func (f *fileServices) getCNLocalFileService(index int) fileservice.FileService {
@@ -120,4 +144,10 @@ func (f *fileServices) getETLFileService() fileservice.FileService {
 	defer f.RUnlock()
 	f.assertFileServiceLocked()
 	return f.etlFS
+}
+
+func (f *fileServices) close(ctx context.Context) {
+	for _, fs := range f.tnTmpFSs {
+		fs.Close(ctx)
+	}
 }
