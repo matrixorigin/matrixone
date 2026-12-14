@@ -26,6 +26,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
+
 	"github.com/stretchr/testify/assert"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -4307,4 +4310,79 @@ func TestCompileODKUSourceOrderBoundaries(t *testing.T) {
 	require.Same(t, ordered[0], result[0])
 	require.Equal(t, vm.PreInsertUnique, result[0].RootOp.OpType())
 	require.Same(t, sorted, result[0].RootOp.GetOperatorBase().GetChildren(0))
+}
+
+func TestMembershipCollectorsOnlyOnTheHashBuildNode(t *testing.T) {
+	nodes := engine.Nodes{{Id: "local", Addr: "127.0.0.1:6101", Mcpu: 2}, {Id: "remote", Addr: "127.0.0.1:6102", Mcpu: 2}}
+	for _, tc := range []struct {
+		name string
+		node int
+	}{{"local-control", 0}, {"remote-build-and-probe", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, nodes)
+			col := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+			join := hashjoin.NewArgument()
+			join.EqConds = [][]*plan.Expr{{col}, {col}}
+			spec := &plan.RuntimeFilterSpec{UseMembershipFilter: true, MustApply: true, Expr: col}
+			join.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{spec}
+			probe := newShuffleJoinTestScope(t, nodes[tc.node], 1)
+			probe.setRootOperator(join)
+			builds := []*Scope{newShuffleJoinTestScope(t, nodes[tc.node], 1), newShuffleJoinTestScope(t, nodes[tc.node], 1)}
+			node := &plan.Node{RuntimeFilterBuildList: []*plan.RuntimeFilterSpec{spec}}
+			c.compileBuildSideForBroadcastJoin(node, []*Scope{probe}, builds)
+			merged := probe.PreScopes[len(probe.PreScopes)-1]
+			hb := merged.RootOp.(*hashbuild.HashBuild)
+			if tc.node == 0 {
+				require.NotNil(t, hb.MembershipGroup)
+				require.IsType(t, &membershipcollect.MembershipCollect{}, builds[0].RootOp.GetOperatorBase().GetChildren(0))
+			} else {
+				require.True(t, sameExecutionNode(merged.NodeInfo, nodes[0]), "the hash build runs on the coordinator")
+				if hb.MembershipGroup != nil {
+					collector := builds[0].RootOp.GetOperatorBase().GetChildren(0)
+					_, _, err := convertToPipelineInstruction(collector, c.proc, &scopeContext{}, 1)
+					require.NoError(t, err, "a remote build input must be executable on its CN")
+				}
+				require.Nil(t, hb.MembershipGroup, "remote inputs must not collect into the coordinator's local group")
+			}
+		})
+	}
+}
+
+func TestLocalGroupHashEligibility(t *testing.T) {
+	varchar := plan.Type{Id: int32(types.T_varchar)}
+	padded := varchar
+	padded.PadSpace = true
+	unicodeKey := varchar
+	unicodeKey.Charset = uint32(types.CharsetUTF8MB4UnicodeCI)
+	unicodeKey.CollationVersion = uint32(types.CollationVersionV1)
+	for _, tc := range []struct {
+		name      string
+		typ       plan.Type
+		groups    float64
+		composite bool
+		want      int
+	}{
+		{"full", varchar, 90, false, 1},
+		{"low NDV", varchar, 1, false, 0},
+		{"fixed", plan.Type{Id: int32(types.T_int64)}, 90, false, 0},
+		{"subset", varchar, 90, true, 0},
+		{"collation", unicodeKey, 90, false, 0},
+		{"pad space", padded, 90, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleGroupTest(t)
+			node, nodes := newShuffleGroupTestNodes(4)
+			nodes[0].Stats.Outcnt = 100
+			node.Stats.Outcnt = tc.groups
+			node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Hash
+			node.GroupBy[0].Typ = tc.typ
+			if tc.composite {
+				node.GroupBy = append(node.GroupBy, node.GroupBy[0])
+			}
+			scope := newShuffleGroupInputScope(t, 4)
+			result := c.compileShuffleGroup(node, []*Scope{scope}, nodes)
+			s := result[0].RootOp.GetOperatorBase().GetChildren(0).(*shuffle.Shuffle)
+			require.Equal(t, tc.want, s.GroupInputCols)
+		})
+	}
 }

@@ -139,17 +139,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingCagraWithColRefCnt(nodeID i
 	if err != nil || cagraCtx == nil {
 		return nodeID, err
 	}
-	if vectorRankMode(vecCtx) == "auto" {
-		// pre differs from post with any filter but a distance range predicate: INCLUDE
-		// and primary-key filters run in the search, any other through membership. Under
-		// a MATCH filter post already runs the PRE shape.
-		branch := func(root int32, branchCtx *vectorSortContext, branchMap map[[2]int32]*plan.Expr) (int32, error) {
-			return builder.applyIndicesForSortUsingCagraWithColRefCnt(root, branchCtx, multiTableIndex, colRefCnt, branchMap)
-		}
-		withPre := hasNonDistFnFilter(vecCtx.scanNode.FilterList, vecCtx.scanNode.BindingTags[0], cagraCtx.partPos, cagraCtx.origFuncName, cagraCtx.vecLitArg) &&
-			!builder.scanHasMatchedFullTextFilter(vecCtx.scanNode)
-		return builder.buildAdaptiveModeTop(nodeID, vecCtx, idxColMap, branch, withPre)
-	}
+	autoPost := builder.resolveCuvsAutoMode(vecCtx)
 
 	return builder.applyCuvsIndexSearchScan(nodeID, vecCtx, idxColMap, cuvsSearchScan{
 		algo:         "CAGRA",
@@ -165,6 +155,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingCagraWithColRefCnt(nodeID i
 		pkPos:        cagraCtx.pkPos,
 		pkType:       cagraCtx.pkType,
 		colRefCnt:    colRefCnt,
+		autoPost:     autoPost,
 		algoOptions: func(filterJSON string, iterative bool) ([]byte, error) {
 			return cagraplan.EncodeScanOptions(cagraplan.ScanOptions{
 				ThreadsSearch:      cagraCtx.nThread,

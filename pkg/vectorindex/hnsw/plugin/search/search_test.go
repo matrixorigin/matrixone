@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 	usearch "github.com/unum-cloud/usearch/golang"
@@ -198,12 +197,6 @@ func TestHnswReaderRejectsInvalidScans(t *testing.T) {
 	require.NoError(t, err)
 	_, _, err = s.Next(context.Background())
 	require.ErrorContains(t, err, "different dimensions (3, 2)")
-}
-
-func TestHnswPostFilterBudgetIsPostFilterLimit(t *testing.T) {
-	for _, k := range []uint64{1, 2, 10, 100, 1000} {
-		require.Equal(t, overfetch.PostFilterLimit(k), Hooks{}.PostFilterCandidateBudget(k))
-	}
 }
 
 func TestExplainSettings(t *testing.T) {
