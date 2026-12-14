@@ -103,6 +103,8 @@ type reader struct {
 	scan    *Scan
 	started bool
 	closed  bool
+	// releaseMembership returns the reservation of the scan's membership payload.
+	releaseMembership func()
 }
 
 var _ engine.Reader = (*reader)(nil)
@@ -138,13 +140,14 @@ func (r *reader) start() error {
 		return err
 	}
 
-	// The unique-join-keys runtime filter (pre-filter pushdown) restricts the doc_ids
+	// The membership runtime filter (pre-filter pushdown) restricts the doc_ids
 	// the index table reads return.
-	if r.req.HasMembershipFilter && r.req.MembershipFilter.Rows() > 0 {
-		payload, err := fulltext.BuildMembershipFilter(proc, r.req.MembershipFilter)
+	if r.req.HasMembershipFilter && r.req.MembershipFilter != nil {
+		payload, release, err := fulltext.BuildMembershipFilter(proc, r.req.MembershipFilter)
 		if err != nil {
 			return err
 		}
+		r.releaseMembership = release
 		r.scan.SetMembershipFilter(payload)
 	}
 
@@ -185,6 +188,11 @@ func (r *reader) Close() error {
 	}
 	r.closed = true
 	r.scan.Free(r.proc)
+	r.scan.SetMembershipFilter(nil)
+	if r.releaseMembership != nil {
+		r.releaseMembership()
+		r.releaseMembership = nil
+	}
 	return nil
 }
 

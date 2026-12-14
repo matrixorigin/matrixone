@@ -20,7 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -177,15 +177,6 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 			}
 			allFilters = append(allFilters, versionFilter)
 		}
-		if sqlproc.IvfHasMembershipFilter && !exactStorageMembership(sqlproc) {
-			membershipFilter, membershipErr := ivfRuntimeMembershipExpr(
-				sqlproc.GetContext(), sqlproc.IvfRuntimeFilterData,
-				ivfColExpr(2, plan.Type{Id: tblcfg.PKeyType}))
-			if membershipErr != nil {
-				return executor.Result{}, membershipErr
-			}
-			allFilters = append(allFilters, membershipFilter)
-		}
 		allFilters = append(allFilters, filters...)
 		filter, err = ivfAndExpr(sqlproc.GetContext(), allFilters...)
 		if err != nil {
@@ -197,11 +188,10 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 		blockFilters = []*plan.Expr{prefixFilter}
 	}
 	filterHint := engine.FilterHint{}
-	if exactStorageMembership(sqlproc) {
-		filterHint.BF = sqlproc.IvfMembershipFilterObject.Share()
-	} else if storageTopK && sqlproc.IvfHasMembershipFilter {
-		// Optional domains retain their existing transported-filter contract.
-		filterHint.MembershipFilterBytes = sqlproc.IvfMembershipFilter
+	if sqlproc.IvfHasMembershipFilter && sqlproc.IvfMembershipFilterObject != nil {
+		if filterHint.BF = docfilter.TryShare(sqlproc.IvfMembershipFilterObject); filterHint.BF == nil {
+			return executor.Result{}, moerr.NewInvalidStateNoCtx("IVF membership filter was released")
+		}
 	}
 	// A search reads the probed lists, a small share of each entries object.
 	readPolicy := fileservice.Policy(fileservice.NarrowRead)
@@ -296,7 +286,7 @@ func storageTopKPredicates(sqlproc *sqlexec.SqlProcess, filters []*plan.Expr, li
 	if sqlproc.IvfMembershipFilterRequired && !exactStorageMembership(sqlproc) {
 		return false
 	}
-	if sqlproc.IvfHasMembershipFilter && !exactStorageMembership(sqlproc) && len(sqlproc.IvfMembershipFilter) == 0 {
+	if sqlproc.IvfHasMembershipFilter && !exactStorageMembership(sqlproc) {
 		return false
 	}
 	return true
@@ -528,21 +518,6 @@ func entryScanColumns(includeColumns []string) []string {
 		columns = append(columns, catalog.SystemSI_IVFFLAT_IncludeColPrefix+col)
 	}
 	return columns
-}
-
-func ivfRuntimeMembershipExpr(ctx context.Context, keys *keycodec.KeyPayload, left *plan.Expr) (*plan.Expr, error) {
-	if keys.Rows() == 0 || left == nil {
-		return nil, moerr.NewInvalidInputNoCtx("IVF runtime membership filter is empty")
-	}
-	if keys.ChunkCount() != 1 {
-		return nil, moerr.NewInvalidStateNoCtx("chunked IVF membership requires the exact reader filter")
-	}
-	var data []byte
-	if err := keys.VisitEncoded(ctx, func(chunk []byte) error { data = append([]byte(nil), chunk...); return nil }); err != nil {
-		return nil, err
-	}
-	right := &plan.Expr{Typ: left.Typ, Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: int32(keys.Rows()), Data: data}}}
-	return ivfFuncExpr(ctx, function.InFunctionName, left, right)
 }
 
 func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(

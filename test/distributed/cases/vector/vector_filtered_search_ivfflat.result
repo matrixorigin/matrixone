@@ -7,27 +7,23 @@ set probe_limit = 5;
 create table t(id bigint primary key, category int not null, tag int, v vecf32(2));
 insert into t select result, if(result <= 500, 0, 1), if(result % 3 = 0, null, result % 10), cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 1000, 1) g;
 create index i using ivfflat on t(v) lists = 10 op_type 'vector_l2_ops';
+set vector_membership_ratio = 1;
 explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
 -- @regex("Join Type: SEMI", true)
--- @regex("round_count=[2-9]", true)
-➤ ap query plan on one cn(8 core)[12,-1,0]  𝄀
+-- @regex("selection_rows=500 ", true)
+➤ ap query plan on one cn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
   ->  Sort  𝄀
         Analyze: timeConsumed=0ms waitTime=0ms inputRows=50 outputRows=10 (min=10, max=10) InputSize=800 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
-        Sort Key: #[0,1] INTERNAL  𝄀
+        Sort Key: #[0,0] INTERNAL  𝄀
         Limit: 10  𝄀
         ->  Join  𝄀
-              Analyze: timeConsumed=0ms waitTime=0ms inputRows=100 outputRows=50 (min=50, max=50) InputSize=1.17 KiB OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=33.31 KiB (min=16.06 KiB, max=17.25 KiB)  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=550 outputRows=50 (min=50, max=50) InputSize=4.69 KiB OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=36.03 KiB (min=16.06 KiB, max=19.97 KiB)  𝄀
               Join Type: INNER  𝄀
-              Join Cond: (t.id = #[1,0])  𝄀
-              Runtime Filter Build: #[-1,0]  𝄀
-              ->  Table Scan on vector_filtered_search_ivfflat.t  𝄀
-                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=50 outputRows=50 (min=50, max=50) InputSize=600 bytes OutputSize=400 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=1.03 KiB (min=1.03 KiB, max=1.03 KiB)  𝄀
-                    Filter Cond: (t.category = 1)  𝄀
-                    Runtime Filter Probe: t.id  𝄀
+              Join Cond: (#[0,0] = t.id)  𝄀
               ->  Join  𝄀
-                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=550 outputRows=50 (min=50, max=50) InputSize=4.69 KiB OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=40.03 KiB (min=16.06 KiB, max=23.97 KiB)  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=550 outputRows=50 (min=50, max=50) InputSize=4.69 KiB OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=36.03 KiB (min=16.06 KiB, max=19.97 KiB)  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t.id)  𝄀
                     Runtime Filter Build: #[10,0]  𝄀
@@ -38,8 +34,49 @@ Project  𝄀
                     ->  Table Scan on vector_filtered_search_ivfflat.t  𝄀
                           Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1000 outputRows=500 (min=500, max=500) InputSize=11.72 KiB OutputSize=3.91 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=16.60 KiB (min=16.60 KiB, max=16.60 KiB)  𝄀
                           Filter Cond: (t.category = 1)  𝄀
-  Vector Index Search Summary: search_count=1 round_count=2 buckets_searched=10 bucket_windows=0:5, 5:10 row_limits=50, 50 empty_rounds=1  𝄀
-  Vector Index Execution: search_count=1 readers=2 metadata_blocks=1 metadata_rows=1 metadata_time_ns=1752473 centroid_blocks=1 centroid_rows=10 centroid_time_ns=1689132 entry_blocks_selected=2 entry_blocks_read=0 entry_output_rows=50 entry_time_ns=630151 storage_filter_rows=0:0 vector_rows_scored=500 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=50 output_rows=50
+                          Block Filter Cond: (t.category = 1)  𝄀
+              ->  Table Scan on vector_filtered_search_ivfflat.t  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1000 outputRows=500 (min=500, max=500) InputSize=11.72 KiB OutputSize=3.91 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=16.60 KiB (min=16.60 KiB, max=16.60 KiB)  𝄀
+                    Filter Cond: (t.category = 1)  𝄀
+                    Block Filter Cond: (t.category = 1)  𝄀
+  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=7 bucket_windows=0:7 row_limits=50 empty_rounds=0  𝄀
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=1124792 centroid_blocks=1 centroid_rows=10 centroid_time_ns=1098459 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=50 entry_time_ns=334417 storage_filter_rows=1000:1000 vector_rows_scored=200 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=50 output_rows=50 selection_filter_time_ns=274458 selection_rows=500 selection_list_time_ns=500 selection_list_rows=200 selection_search_time_ns=59542
+set vector_membership_ratio = 0.01;
+explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
+-- @regex("Join Type: SEMI", true)
+-- @regex("selection_rows=500 ", true)
+➤ ap query plan on one cn(12 core)[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_filtered_search_ivfflat.t  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=120 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=210 bytes (min=210 bytes, max=210 bytes)  𝄀
+                    Filter Cond: (t.category = 1)  𝄀
+                    Block Filter Cond: (t.category = 1)  𝄀
+                    Runtime Filter Probe: t.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=510 outputRows=10 (min=10, max=10) InputSize=4.06 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=3.91 KiB (min=0 bytes, max=3.91 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on i [l2_distance]  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i, Metric: l2_distance, Candidate Limit: 10, NProbe: 5  𝄀
+                    ->  Table Scan on vector_filtered_search_ivfflat.t  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1000 outputRows=500 (min=500, max=500) InputSize=11.72 KiB OutputSize=3.91 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=16.60 KiB (min=16.60 KiB, max=16.60 KiB)  𝄀
+                          Filter Cond: (t.category = 1)  𝄀
+                          Block Filter Cond: (t.category = 1)  𝄀
+  Vector Index Search Summary: search_count=1 round_count=2 buckets_searched=10 bucket_windows=0:5, 5:10 row_limits=10, 10 empty_rounds=1  𝄀
+  Vector Index Execution: search_count=1 readers=2 metadata_blocks=1 metadata_rows=1 metadata_time_ns=1179791 centroid_blocks=1 centroid_rows=10 centroid_time_ns=1174417 entry_blocks_selected=2 entry_blocks_read=0 entry_output_rows=10 entry_time_ns=497332 storage_filter_rows=0:0 vector_rows_scored=500 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=10 output_rows=10 selection_filter_time_ns=0 selection_rows=0 selection_list_time_ns=0 selection_list_rows=0 selection_search_time_ns=0
 select count(*) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10) x;
 ➤ count(*)[-5,64,0]  𝄀
 10
@@ -73,7 +110,7 @@ select group_concat(id order by id) from (select id from t where id % 7 = 0 orde
 explain analyze select id from t where id between 991 and 1000 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
 -- @regex("Index Filter", true)
 -- @regex("round_count=1 buckets_searched=10", true)
-➤ ap query plan on multicn(8 core)[12,-1,0]  𝄀
+➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
   ->  Sort  𝄀
@@ -81,10 +118,10 @@ Project  𝄀
         Sort Key: #[0,1] INTERNAL  𝄀
         Limit: 10  𝄀
         ->  Vector Index Scan on i [l2_distance]  𝄀
-              Analyze: timeConsumed=0ms waitTime=1ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
               Vector Index: i, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: __mo_index_pri_col BETWEEN 991 AND 1000  𝄀
-  Vector Index Search Summary: search_count=1 round_count=2 buckets_searched=10 bucket_windows=0:5, 5:10 row_limits=10, 10 empty_rounds=1  𝄀
-  Vector Index Execution: search_count=1 readers=2 metadata_blocks=1 metadata_rows=1 metadata_time_ns=89487 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=2 entry_blocks_read=0 entry_output_rows=10 entry_time_ns=702490 storage_filter_rows=0:0 vector_rows_scored=10 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=10 output_rows=10
+  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=10 bucket_windows=0:10 row_limits=10 empty_rounds=0  𝄀
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=28708 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=10 entry_time_ns=252999 storage_filter_rows=1000:10 vector_rows_scored=10 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=10 output_rows=10 selection_filter_time_ns=238500 selection_rows=10 selection_list_time_ns=250 selection_list_rows=10 selection_search_time_ns=14333
 select count(*) from (select id from t where id between 991 and 1000 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post') x;
 ➤ count(*)[-5,64,0]  𝄀
 0
@@ -110,7 +147,7 @@ deallocate prepare s;
 explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre';
 -- @regex("Join Type: SEMI", true)
 -- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:5(?:, 0:5)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:5(?:, 0:5)*)? row_limits=", true)
-➤ ap query plan on one cn(8 core)[12,-1,0]  𝄀
+➤ ap query plan on one cn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=0 outputRows=0 (min=0, max=0) InputSize=0 bytes OutputSize=0 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
   ->  Sort  𝄀
@@ -122,7 +159,7 @@ Project  𝄀
               Join Type: INNER  𝄀
               Join Cond: (#[0,0] = t.id)  𝄀
               ->  Join  𝄀
-                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=500 outputRows=0 (min=0, max=0) InputSize=3.91 KiB OutputSize=0 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=40.06 KiB (min=16.06 KiB, max=24.00 KiB)  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=500 outputRows=0 (min=0, max=0) InputSize=3.91 KiB OutputSize=0 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=36.03 KiB (min=16.06 KiB, max=19.97 KiB)  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t.id)  𝄀
                     Runtime Filter Build: #[10,0]  𝄀
@@ -139,11 +176,11 @@ Project  𝄀
                     Filter Cond: (t.category = 1)  𝄀
                     Block Filter Cond: (t.category = 1)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=5 bucket_windows=0:5 row_limits=50 empty_rounds=1  𝄀
-  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=77125 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=0 entry_time_ns=277750 storage_filter_rows=0:0 vector_rows_scored=0 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=0 output_rows=0
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=28542 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=0 entry_time_ns=224250 storage_filter_rows=1000:1000 vector_rows_scored=0 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=0 output_rows=0 selection_filter_time_ns=219458 selection_rows=500 selection_list_time_ns=292 selection_list_rows=0 selection_search_time_ns=4583
 explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 -- @regex("Adaptive Top", false)
 -- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:5(?:, 0:5)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:5(?:, 0:5)*)? row_limits=", true)
-➤ ap query plan on multicn(8 core)[12,-1,0]  𝄀
+➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=0 outputRows=0 (min=0, max=0) InputSize=0 bytes OutputSize=0 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
   ->  Sort  𝄀
@@ -162,7 +199,7 @@ Project  𝄀
                     Filter Cond: (t.category = 1)  𝄀
                     Block Filter Cond: (t.category = 1)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=5 bucket_windows=0:5 row_limits=50 empty_rounds=0  𝄀
-  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=105125 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=50 entry_time_ns=381667 storage_filter_rows=0:0 vector_rows_scored=500 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=50 output_rows=50
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=34791 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=50 entry_time_ns=254625 storage_filter_rows=0:0 vector_rows_scored=500 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=50 output_rows=50 selection_filter_time_ns=0 selection_rows=0 selection_list_time_ns=0 selection_list_rows=0 selection_search_time_ns=0
 select count(*) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
 ➤ count(*)[-5,64,0]  𝄀
 0
@@ -174,7 +211,6 @@ where id >= 600 or hex(random_bytes(category + 1)) < '16'
 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre', 'nprobe=10') x;
 ➤ count(*)[-5,64,0]  𝄀
 10
-
 create table t_probe(id bigint primary key, file_id int not null, v vecf32(2));
 insert into t_probe select result, 0, cast(concat('[', floor((result - 1) / 256) * 100, ',0]') as vecf32(2)) from generate_series(1, 1024, 1) g;
 create index i_probe using ivfflat on t_probe(v) lists = 4 op_type 'vector_l2_ops';
@@ -182,7 +218,7 @@ insert into t_probe select 2000 + result, 1, cast(concat('[', 8 + result / 100, 
 insert into t_probe values (1101,1,'[3.25,0]'),(1102,1,'[4,0]'),(1103,1,'[7,0]'),(1201,2,'[3.5,0]'),(1202,2,'[100,0]'),(1203,2,'[200,0]');
 explain analyze select id from t_probe where file_id = 1 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1';
 -- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=\1 bucket_windows=0:1(?:, 0:1)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:1(?:, 0:1)*)? row_limits=", true)
-➤ ap query plan on one cn(8 core)[12,-1,0]  𝄀
+➤ ap query plan on one cn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=4 outputRows=4 (min=4, max=4) InputSize=32 bytes OutputSize=32 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32 bytes (min=32 bytes, max=32 bytes)  𝄀
   ->  Sort  𝄀
@@ -190,7 +226,7 @@ Project  𝄀
         Sort Key: #[0,1] INTERNAL  𝄀
         Limit: 4  𝄀
         ->  Join  𝄀
-              Analyze: timeConsumed=0ms waitTime=2ms inputRows=151 outputRows=20 (min=20, max=20) InputSize=1.34 KiB OutputSize=320 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.44 KiB (min=16.06 KiB, max=16.38 KiB)  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=151 outputRows=20 (min=20, max=20) InputSize=1.34 KiB OutputSize=320 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.44 KiB (min=16.06 KiB, max=16.38 KiB)  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_probe.id = #[1,0])  𝄀
               ->  Table Scan on vector_filtered_search_ivfflat.t_probe  𝄀
@@ -198,7 +234,7 @@ Project  𝄀
                     Filter Cond: (t_probe.file_id = 1)  𝄀
                     Block Filter Cond: (t_probe.file_id = 1)  𝄀
               ->  Join  𝄀
-                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=151 outputRows=20 (min=20, max=20) InputSize=1.34 KiB OutputSize=320 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=34.31 KiB (min=16.06 KiB, max=18.24 KiB)  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=151 outputRows=20 (min=20, max=20) InputSize=1.34 KiB OutputSize=320 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=33.15 KiB (min=16.06 KiB, max=17.09 KiB)  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_probe.id)  𝄀
                     Runtime Filter Build: #[10,0]  𝄀
@@ -207,15 +243,15 @@ Project  𝄀
                           Runtime Filter Probe: #[8,0]  𝄀
                           Vector Index: i_probe, Metric: l2_distance, Candidate Limit: 4, NProbe: 1  𝄀
                     ->  Table Scan on vector_filtered_search_ivfflat.t_probe  𝄀
-                          Analyze: timeConsumed=0ms waitTime=1ms inputBlocks=1 inputRows=1158 outputRows=131 (min=131, max=131) InputSize=13.57 KiB OutputSize=1.02 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.72 KiB (min=15.72 KiB, max=15.72 KiB)  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1158 outputRows=131 (min=131, max=131) InputSize=13.57 KiB OutputSize=1.02 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.72 KiB (min=15.72 KiB, max=15.72 KiB)  𝄀
                           Filter Cond: (t_probe.file_id = 1)  𝄀
                           Block Filter Cond: (t_probe.file_id = 1)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=1 bucket_windows=0:1 row_limits=20 empty_rounds=0  𝄀
-  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=93000 centroid_blocks=1 centroid_rows=4 centroid_time_ns=35459 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=20 entry_time_ns=309458 storage_filter_rows=0:0 vector_rows_scored=131 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=20 output_rows=20
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=33208 centroid_blocks=1 centroid_rows=4 centroid_time_ns=25375 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=20 entry_time_ns=303875 storage_filter_rows=1158:1158 vector_rows_scored=131 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=20 output_rows=20 selection_filter_time_ns=268083 selection_rows=131 selection_list_time_ns=292 selection_list_rows=131 selection_search_time_ns=35625
 explain analyze select id from t_probe where file_id = 1 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=post', 'nprobe=1';
 -- @regex("Adaptive Top", false)
 -- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=\1 bucket_windows=0:1(?:, 0:1)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:1(?:, 0:1)*)? row_limits=", true)
-➤ ap query plan on multicn(8 core)[12,-1,0]  𝄀
+➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=2 (min=2, max=2) InputSize=16 bytes OutputSize=16 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=16 bytes (min=16 bytes, max=16 bytes)  𝄀
   ->  Sort  𝄀
@@ -227,14 +263,14 @@ Project  𝄀
               Join Type: INNER  𝄀
               Join Cond: (#[0,0] = t_probe.id)  𝄀
               ->  Vector Index Scan on i_probe [l2_distance]  𝄀
-                    Analyze: timeConsumed=0ms waitTime=2ms inputRows=20 outputRows=20 (min=20, max=20) InputSize=320 bytes OutputSize=320 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=640 bytes (min=640 bytes, max=640 bytes)  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=20 (min=20, max=20) InputSize=320 bytes OutputSize=320 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=640 bytes (min=640 bytes, max=640 bytes)  𝄀
                     Vector Index: i_probe, Metric: l2_distance, Candidate Limit: 4, NProbe: 1  𝄀
               ->  Table Scan on vector_filtered_search_ivfflat.t_probe  𝄀
                     Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=1158 outputRows=131 (min=131, max=131) InputSize=13.57 KiB OutputSize=1.02 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.72 KiB (min=15.72 KiB, max=15.72 KiB)  𝄀
                     Filter Cond: (t_probe.file_id = 1)  𝄀
                     Block Filter Cond: (t_probe.file_id = 1)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=1 bucket_windows=0:1 row_limits=20 empty_rounds=0  𝄀
-  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=230125 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=20 entry_time_ns=1623291 storage_filter_rows=0:0 vector_rows_scored=388 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=20 output_rows=20
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=28125 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=20 entry_time_ns=268083 storage_filter_rows=0:0 vector_rows_scored=388 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=20 output_rows=20 selection_filter_time_ns=0 selection_rows=0 selection_list_time_ns=0 selection_list_rows=0 selection_search_time_ns=0
 create temporary table exact_ids(id bigint primary key);
 insert into exact_ids select id from t_probe where file_id = 1 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=force';
 select group_concat(id order by id) as exact_top4 from exact_ids;
@@ -249,7 +285,7 @@ select count(*) as post_hits from (select id from t_probe where file_id = 1 orde
 drop temporary table exact_ids;
 explain analyze select id from t_probe where file_id = 2 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1';
 -- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:4(?:, 0:4)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:4(?:, 0:4)*)? row_limits=", true)
-➤ ap query plan on one cn(8 core)[12,-1,0]  𝄀
+➤ ap query plan on one cn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=3 outputRows=3 (min=3, max=3) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
   ->  Sort  𝄀
@@ -257,7 +293,7 @@ Project  𝄀
         Sort Key: #[0,1] INTERNAL  𝄀
         Limit: 4  𝄀
         ->  Join  𝄀
-              Analyze: timeConsumed=0ms waitTime=2ms inputRows=6 outputRows=3 (min=3, max=3) InputSize=72 bytes OutputSize=48 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.17 KiB (min=16.06 KiB, max=16.11 KiB)  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=6 outputRows=3 (min=3, max=3) InputSize=72 bytes OutputSize=48 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.17 KiB (min=16.06 KiB, max=16.11 KiB)  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_probe.id = #[1,0])  𝄀
               ->  Table Scan on vector_filtered_search_ivfflat.t_probe  𝄀
@@ -265,7 +301,7 @@ Project  𝄀
                     Filter Cond: (t_probe.file_id = 2)  𝄀
                     Block Filter Cond: (t_probe.file_id = 2)  𝄀
               ->  Join  𝄀
-                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=6 outputRows=3 (min=3, max=3) InputSize=72 bytes OutputSize=48 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.21 KiB (min=16.06 KiB, max=16.14 KiB)  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=6 outputRows=3 (min=3, max=3) InputSize=72 bytes OutputSize=48 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.15 KiB (min=16.06 KiB, max=16.09 KiB)  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_probe.id)  𝄀
                     Runtime Filter Build: #[10,0]  𝄀
@@ -278,7 +314,7 @@ Project  𝄀
                           Filter Cond: (t_probe.file_id = 2)  𝄀
                           Block Filter Cond: (t_probe.file_id = 2)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=4 bucket_windows=0:4 row_limits=20 empty_rounds=0  𝄀
-  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=235458 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=3 entry_time_ns=600833 storage_filter_rows=0:0 vector_rows_scored=3 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=3 output_rows=3
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=36417 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=3 entry_time_ns=305584 storage_filter_rows=1158:1158 vector_rows_scored=3 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=3 output_rows=3 selection_filter_time_ns=284250 selection_rows=3 selection_list_time_ns=250 selection_list_rows=3 selection_search_time_ns=21209
 select id from t_probe where file_id = 2 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1';
 ➤ id[-5,64,0]  𝄀
 1201  𝄀
@@ -357,12 +393,12 @@ Project  𝄀
               Join Cond: (t_auto.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on vector_filtered_search_ivfflat.t_auto  𝄀
-                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=20 outputRows=20 (min=20, max=20) InputSize=240 bytes OutputSize=160 bytes ReadSize=5.17 KiB|0 bytes|0 bytes MemorySize=400 bytes (min=400 bytes, max=400 bytes)  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=20 outputRows=20 (min=20, max=20) InputSize=240 bytes OutputSize=160 bytes ReadSize=5.17 KiB|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
                     Filter Cond: (t_auto.file_id = 1)  𝄀
                     Block Filter Cond: (t_auto.file_id = 1)  𝄀
                     Runtime Filter Probe: t_auto.id  𝄀
               ->  Join  𝄀
-                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=149 outputRows=20 (min=20, max=20) InputSize=1.32 KiB OutputSize=320 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=34.29 KiB (min=16.06 KiB, max=18.23 KiB)  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=149 outputRows=20 (min=20, max=20) InputSize=1.32 KiB OutputSize=320 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=33.13 KiB (min=16.06 KiB, max=17.07 KiB)  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_auto.id)  𝄀
                     Runtime Filter Build: #[10,0]  𝄀
@@ -371,11 +407,12 @@ Project  𝄀
                           Runtime Filter Probe: #[8,0]  𝄀
                           Vector Index: i_auto, Metric: l2_distance, Candidate Limit: 4, NProbe: 1  𝄀
                     ->  Table Scan on vector_filtered_search_ivfflat.t_auto  𝄀
-                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=641 outputRows=129 (min=129, max=129) InputSize=7.51 KiB OutputSize=1.01 KiB ReadSize=2.62 KiB|0 bytes|0 bytes MemorySize=2.52 KiB (min=2.52 KiB, max=2.52 KiB)  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=641 outputRows=129 (min=129, max=129) InputSize=7.51 KiB OutputSize=1.01 KiB ReadSize=2.62 KiB|0 bytes|0 bytes MemorySize=2.02 KiB (min=2.02 KiB, max=2.02 KiB)  𝄀
                           Filter Cond: (t_auto.file_id = 1)  𝄀
                           Block Filter Cond: (t_auto.file_id = 1)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=2 bucket_windows=0:2 row_limits=20 empty_rounds=0  𝄀
-  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=51542 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=20 entry_time_ns=373416 storage_filter_rows=0:0 vector_rows_scored=129 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=20 output_rows=20
+  Vector Index Auto Decision: counted_rows=129 decision=exact  𝄀
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=55750 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=20 entry_time_ns=373709 storage_filter_rows=641:641 vector_rows_scored=129 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=20 output_rows=20 selection_filter_time_ns=306334 selection_rows=129 selection_list_time_ns=292 selection_list_rows=129 selection_search_time_ns=67208
 select group_concat(id order by id) as auto_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1') a;
 ➤ auto_ids[-1,16383,0]  𝄀
 257,514,515,516
@@ -418,11 +455,11 @@ Project  𝄀
         Sort Key: #[0,1] INTERNAL  𝄀
         Limit: 10  𝄀
         ->  Vector Index Scan on i_inc [l2_distance]  𝄀
-              Analyze: timeConsumed=0ms waitTime=4ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+              Analyze: timeConsumed=0ms waitTime=3ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
               Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_include_category = 1)  𝄀
-  Vector Index Search Summary: search_count=1 round_count=2 buckets_searched=10 bucket_windows=0:5, 5:10 row_limits=10, 10 empty_rounds=1  𝄀
+  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=10 bucket_windows=0:10 row_limits=10 empty_rounds=0  𝄀
   Vector Index Auto Decision: counted_rows=500 decision=exact  𝄀
-  Vector Index Execution: search_count=1 readers=3 metadata_blocks=1 metadata_rows=1 metadata_time_ns=1278541 centroid_blocks=1 centroid_rows=10 centroid_time_ns=1097750 entry_blocks_selected=3 entry_blocks_read=0 entry_output_rows=10 entry_time_ns=2047542 storage_filter_rows=0:0 vector_rows_scored=500 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=10 output_rows=10
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=1159959 centroid_blocks=1 centroid_rows=10 centroid_time_ns=1176209 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=10 entry_time_ns=1396542 storage_filter_rows=1000:500 vector_rows_scored=500 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=10 output_rows=10 selection_filter_time_ns=1338250 selection_rows=500 selection_list_time_ns=167 selection_list_rows=500 selection_search_time_ns=58250
 explain analyze select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10;
 -- @regex("Vector Index Auto Decision: counted_rows=10 decision=exact", true)
 ➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
@@ -437,14 +474,14 @@ Project  𝄀
               Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_include_category = 1), (__mo_index_pri_col > 990)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=10 bucket_windows=0:10 row_limits=10 empty_rounds=0  𝄀
   Vector Index Auto Decision: counted_rows=10 decision=exact  𝄀
-  Vector Index Execution: search_count=1 readers=2 metadata_blocks=1 metadata_rows=1 metadata_time_ns=29042 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=2 entry_blocks_read=0 entry_output_rows=10 entry_time_ns=551750 storage_filter_rows=0:0 vector_rows_scored=10 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=10 output_rows=10
+  Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=28041 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=10 entry_time_ns=296501 storage_filter_rows=1000:10 vector_rows_scored=10 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=10 output_rows=10 selection_filter_time_ns=276084 selection_rows=10 selection_list_time_ns=84 selection_list_rows=10 selection_search_time_ns=20417
 select group_concat(id order by id) from (select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10) x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 991,992,993,994,995,996,997,998,999,1000
 set enable_vector_auto_mode_by_default = 0;
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10;
 -- @regex("Index Filter: [^\n]*category", true)
-➤ AP QUERY PLAN ON MULTICN(8 core)[12,-1,0]  𝄀
+➤ AP QUERY PLAN ON MULTICN(12 core)[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
         Sort Key: #[0,1] INTERNAL  𝄀
@@ -455,7 +492,7 @@ set enable_vector_auto_mode_by_default = 1;
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
 -- @regex("Index Filter: [^\n]*category", true)
 -- @regex("Join Type: SEMI", false)
-➤ AP QUERY PLAN ON MULTICN(8 core)[12,-1,0]  𝄀
+➤ AP QUERY PLAN ON MULTICN(12 core)[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
         Sort Key: #[0,1] INTERNAL  𝄀
@@ -483,7 +520,7 @@ select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 1
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre';
 -- @regex("Index Filter: [^\n]*category", true)
 -- @regex("Join Type: SEMI", false)
-➤ AP QUERY PLAN ON MULTICN(8 core)[12,-1,0]  𝄀
+➤ AP QUERY PLAN ON MULTICN(12 core)[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
         Sort Key: #[0,1] INTERNAL  𝄀
@@ -497,18 +534,14 @@ explain select id from t_inc where category = 1 and tag = 4 order by l2_distance
 -- @regex("Index Filter: [^\n]*category", true)
 -- @regex("Join Type: SEMI", true)
 -- @regex("Filter Cond: \(t_inc.tag = 4\), \(t_inc.category = 1\)", true)
-➤ AP QUERY PLAN ON ONE CN(8 core)[12,-1,0]  𝄀
+➤ AP QUERY PLAN ON ONE CN(12 core)[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
-        Sort Key: #[0,1] INTERNAL  𝄀
+        Sort Key: #[0,0] INTERNAL  𝄀
         Limit: 5  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
-              Join Cond: (t_inc.id = #[1,0])  𝄀
-              Runtime Filter Build: #[-1,0]  𝄀
-              ->  Table Scan on vector_filtered_search_ivfflat.t_inc  𝄀
-                    Filter Cond: (t_inc.tag = 4)  𝄀
-                    Runtime Filter Probe: t_inc.id  𝄀
+              Join Cond: (#[0,0] = t_inc.id)  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_inc.id)  𝄀
@@ -517,7 +550,11 @@ Project  𝄀
                           Runtime Filter Probe: #[8,0]  𝄀
                           Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 5, NProbe: 5, Index Filter: (__mo_index_include_category = 1)  𝄀
                     ->  Table Scan on vector_filtered_search_ivfflat.t_inc  𝄀
-                          Filter Cond: (t_inc.tag = 4), (t_inc.category = 1)
+                          Filter Cond: (t_inc.tag = 4), (t_inc.category = 1)  𝄀
+                          Block Filter Cond: (t_inc.tag = 4), (t_inc.category = 1)  𝄀
+              ->  Table Scan on vector_filtered_search_ivfflat.t_inc  𝄀
+                    Filter Cond: (t_inc.tag = 4)  𝄀
+                    Block Filter Cond: (t_inc.tag = 4)
 select group_concat(id order by id) from (select id from t_inc where category = 1 and tag = 4 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=pre', 'nprobe=10') x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 514,524,544,554,574
@@ -577,9 +614,9 @@ Project  𝄀
         ->  Vector Index Scan on i_sel [l2_distance]  𝄀
               Analyze: timeConsumed=0ms waitTime=1ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
               Vector Index: i_sel, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_include_category = 3)  𝄀
-  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=5 bucket_windows=0:5 row_limits=10 empty_rounds=0  𝄀
+  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=8 bucket_windows=0:8 row_limits=10 empty_rounds=0  𝄀
   Vector Index Auto Decision: counted_rows=189 decision=exact  𝄀
-  Vector Index Execution: search_count=1 readers=0 metadata_blocks=2 metadata_rows=1 metadata_time_ns=76208 centroid_blocks=2 centroid_rows=8 centroid_time_ns=47166 entry_blocks_selected=0 entry_blocks_read=0 entry_output_rows=0 entry_time_ns=0 storage_filter_rows=0:0 vector_rows_scored=0 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=0 output_rows=10
+  Vector Index Execution: search_count=1 readers=13 metadata_blocks=2 metadata_rows=1 metadata_time_ns=89416 centroid_blocks=2 centroid_rows=8 centroid_time_ns=63208 entry_blocks_selected=2 entry_blocks_read=2 entry_output_rows=10 entry_time_ns=1037126 storage_filter_rows=3772:189 vector_rows_scored=189 vector_chunks=1 vector_chunk_cache_hits=0 vector_compressed_bytes=21118 vector_decoded_bytes=96038 block_topk_rows=10 output_rows=10 selection_filter_time_ns=717084 selection_rows=189 selection_list_time_ns=2458 selection_list_rows=189 selection_search_time_ns=317959
 select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 3,103,983,1263,2143,2243,3123,3303,4183,4283
@@ -600,7 +637,7 @@ Project  𝄀
               Vector Index: i_sel, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_pri_col > 4300), (__mo_index_include_category = 3)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=8 bucket_windows=0:8 row_limits=10 empty_rounds=0  𝄀
   Vector Index Auto Decision: counted_rows=5 decision=exact  𝄀
-  Vector Index Execution: search_count=1 readers=0 metadata_blocks=2 metadata_rows=1 metadata_time_ns=61917 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=0 entry_blocks_read=0 entry_output_rows=0 entry_time_ns=0 storage_filter_rows=0:0 vector_rows_scored=0 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=0 output_rows=5
+  Vector Index Execution: search_count=1 readers=13 metadata_blocks=2 metadata_rows=1 metadata_time_ns=52916 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=2 entry_blocks_read=1 entry_output_rows=5 entry_time_ns=486916 storage_filter_rows=3772:5 vector_rows_scored=5 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=5 output_rows=5 selection_filter_time_ns=449084 selection_rows=5 selection_list_time_ns=166 selection_list_rows=5 selection_search_time_ns=38125
 select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 4303,4323,4343,4363,4383
@@ -623,6 +660,145 @@ select group_concat(id order by id) from (select id from t_sel where category = 
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 3,103,983,1263,2143,3303,4183,4283,5001,5002
 rollback;
+create table t_mem(id bigint primary key, category int not null, tag int not null, v vecf32(2));
+insert into t_mem select result, result % 20, result % 150, concat('[', result % 97, ',', result % 89, ']') from generate_series(1, 4000) g;
+create index i_mem using ivfflat on t_mem(v) lists = 8 op_type 'vector_l2_ops' include(category);
+select mo_ctl('dn', 'checkpoint', '');
+➤ mo_ctl(dn, checkpoint, )[12,65535,0]  𝄀
+{
+  "method": "Checkpoint",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+insert into t_mem select result, result % 20, result % 150, concat('[', result % 97, ',', result % 89, ']') from generate_series(4001, 4400) g;
+delete from t_mem where id % 7 = 0;
+select count(*) from t_mem where tag < 50;
+➤ count(*)[-5,64,0]  𝄀
+1285
+select count(*) from t_mem where tag < 50 and category = 3;
+➤ count(*)[-5,64,0]  𝄀
+65
+set vector_membership_ratio = 1;
+explain analyze select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10;
+-- @regex("Join Type: SEMI", true)
+-- @regex("Vector Index Auto Decision: counted_rows=1285 decision=exact", true)
+➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=50 outputRows=10 (min=10, max=10) InputSize=800 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=100 outputRows=50 (min=50, max=50) InputSize=1.17 KiB OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=33.35 KiB (min=16.06 KiB, max=17.28 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_mem.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_filtered_search_ivfflat.t_mem  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=2 inputRows=50 outputRows=50 (min=50, max=50) InputSize=600 bytes OutputSize=400 bytes ReadSize=32.01 KiB|0 bytes|0 bytes MemorySize=665 bytes (min=665 bytes, max=665 bytes)  𝄀
+                    Filter Cond: (t_mem.tag < 50)  𝄀
+                    Block Filter Cond: (t_mem.tag < 50)  𝄀
+                    Runtime Filter Probe: t_mem.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=1335 outputRows=50 (min=50, max=50) InputSize=10.82 KiB OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=138.17 KiB (min=64.06 KiB, max=74.10 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_mem.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on i_mem [l2_distance] [Estimated Scan Rows: 2500, Blocks: 1, Vector Bytes/Row: 24, Objects: 2, Planned DOP: 1]  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=50 outputRows=50 (min=50, max=50) InputSize=800 bytes OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=1.56 KiB (min=1.56 KiB, max=1.56 KiB)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_mem, Metric: l2_distance, Candidate Limit: 10, NProbe: 5  𝄀
+                    ->  Table Scan on vector_filtered_search_ivfflat.t_mem  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=2 inputRows=3772 outputRows=1285 (min=1285, max=1285) InputSize=44.20 KiB OutputSize=10.04 KiB ReadSize=16.35 KiB|0 bytes|0 bytes MemorySize=18.41 KiB (min=18.41 KiB, max=18.41 KiB)  𝄀
+                          Filter Cond: (t_mem.tag < 50)  𝄀
+                          Block Filter Cond: (t_mem.tag < 50)  𝄀
+  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=8 bucket_windows=0:8 row_limits=50 empty_rounds=0  𝄀
+  Vector Index Auto Decision: counted_rows=1285 decision=exact  𝄀
+  Vector Index Execution: search_count=1 readers=13 metadata_blocks=2 metadata_rows=1 metadata_time_ns=87167 centroid_blocks=2 centroid_rows=8 centroid_time_ns=46208 entry_blocks_selected=2 entry_blocks_read=2 entry_output_rows=50 entry_time_ns=735583 storage_filter_rows=3772:3772 vector_rows_scored=1285 vector_chunks=1 vector_chunk_cache_hits=0 vector_compressed_bytes=21118 vector_decoded_bytes=96038 block_topk_rows=50 output_rows=50 selection_filter_time_ns=332875 selection_rows=1285 selection_list_time_ns=875 selection_list_rows=1285 selection_search_time_ns=402083
+set vector_membership_ratio = 0.01;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,1068,1069,1070,2136,2137,2138,4365
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=auto') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,1068,1069,1070,2136,2137,2138,4365
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=pre', 'nprobe=8') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,1068,1069,1070,2136,2137,2138,4365
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=iterative') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,1068,1069,1070,2136,2137,2138,4365
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,1068,1069,1070,2136,2137,2138,4365
+explain analyze select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10;
+-- @regex("Join Type: SEMI", true)
+-- @regex("Index Filter: [^\n]*category", true)
+-- @regex("Vector Index Auto Decision: counted_rows=65 decision=exact", true)
+➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=50 outputRows=10 (min=10, max=10) InputSize=800 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=100 outputRows=50 (min=50, max=50) InputSize=1.17 KiB OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=33.35 KiB (min=16.06 KiB, max=17.28 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_mem.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_filtered_search_ivfflat.t_mem  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=2 inputRows=50 outputRows=50 (min=50, max=50) InputSize=600 bytes OutputSize=400 bytes ReadSize=32.01 KiB|0 bytes|0 bytes MemorySize=740 bytes (min=740 bytes, max=740 bytes)  𝄀
+                    Filter Cond: (t_mem.tag < 50)  𝄀
+                    Block Filter Cond: (t_mem.tag < 50)  𝄀
+                    Runtime Filter Probe: t_mem.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=115 outputRows=50 (min=50, max=50) InputSize=1.29 KiB OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.63 KiB (min=16.06 KiB, max=16.57 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_mem.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on i_mem [l2_distance] [Estimated Scan Rows: 2500, Blocks: 1, Vector Bytes/Row: 24, Objects: 2, Planned DOP: 1]  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=50 outputRows=50 (min=50, max=50) InputSize=800 bytes OutputSize=800 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=1.56 KiB (min=1.56 KiB, max=1.56 KiB)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_mem, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_include_category = 3)  𝄀
+                    ->  Table Scan on vector_filtered_search_ivfflat.t_mem  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=2 inputRows=3772 outputRows=65 (min=65, max=65) InputSize=58.94 KiB OutputSize=520 bytes ReadSize=16.53 KiB|0 bytes|0 bytes MemorySize=6.27 KiB (min=6.27 KiB, max=6.27 KiB)  𝄀
+                          Filter Cond: (t_mem.tag < 50), (t_mem.category = 3)  𝄀
+                          Block Filter Cond: (t_mem.tag < 50), (t_mem.category = 3)  𝄀
+  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=8 bucket_windows=0:8 row_limits=50 empty_rounds=0  𝄀
+  Vector Index Auto Decision: counted_rows=65 decision=exact  𝄀
+  Vector Index Execution: search_count=1 readers=13 metadata_blocks=2 metadata_rows=1 metadata_time_ns=49042 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=2 entry_blocks_read=2 entry_output_rows=50 entry_time_ns=423916 storage_filter_rows=3772:189 vector_rows_scored=65 vector_chunks=1 vector_chunk_cache_hits=1 vector_compressed_bytes=21118 vector_decoded_bytes=96038 block_topk_rows=50 output_rows=50 selection_filter_time_ns=312083 selection_rows=65 selection_list_time_ns=875 selection_list_rows=65 selection_search_time_ns=111333
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,23,303,1083,1363,1963,2143,3303,4203,4383
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=auto') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,23,303,1083,1363,1963,2143,3303,4203,4383
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=pre', 'nprobe=8') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,23,303,1083,1363,1963,2143,3303,4203,4383
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=iterative') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,23,303,1083,1363,1963,2143,3303,4203,4383
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,23,303,1083,1363,1963,2143,3303,4203,4383
+select group_concat(id order by id) from (select id from t_mem where tag = 7 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=iterative') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+307,907,1207,1657,1807,2257,2857,3007,3307,3607
+select group_concat(id order by id) from (select id from t_mem where tag = 7 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=pre') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+307,907,1207,1657,1807,2257,2857,3007,3307,3607
+select group_concat(id order by id) from (select id from t_mem where tag = 7 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+307,907,1207,1657,1807,2257,2857,3007,3307,3607
+select count(*) from (select id from t_mem where tag = 7 and category = 8 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=iterative') x;
+➤ count(*)[-5,64,0]  𝄀
+0
 create table t_seq(id bigint primary key, v vecf32(2));
 insert into t_seq values (1, '[1,0]');
 create index i_seq using ivfflat on t_seq(v) lists = 1 op_type 'vector_l2_ops';

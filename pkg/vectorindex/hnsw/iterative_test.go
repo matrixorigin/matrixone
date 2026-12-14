@@ -26,17 +26,12 @@ func TestIterativeSearchStartRound(t *testing.T) {
 	// no selectivity: the candidate budget, at least k
 	require.Equal(t, uint64(20), p.StartRound(nil, searchplugin.Request{ResultLimit: 10, CandidateBudget: 20}, searchplugin.SearchStats{}).ITopK)
 	require.Equal(t, uint64(10), p.StartRound(nil, searchplugin.Request{ResultLimit: 10}, searchplugin.SearchStats{}).ITopK)
-	// k·N/|S| times 2: 10·1000/500·2 = 40
-	require.Equal(t, uint64(40), p.StartRound(nil, searchplugin.Request{ResultLimit: 10, CandidateBudget: 20},
-		searchplugin.SearchStats{IndexRows: 1000, Members: 500}).ITopK)
-	// the prediction is bounded by the indexed rows and the cap
-	require.Equal(t, uint64(1000), p.StartRound(nil, searchplugin.Request{ResultLimit: 10},
+	// the selectivity does not raise it: every key returned is a member
+	require.Equal(t, uint64(20), p.StartRound(nil, searchplugin.Request{ResultLimit: 10, CandidateBudget: 20},
 		searchplugin.SearchStats{IndexRows: 1000, Members: 1}).ITopK)
-	require.Equal(t, uint64(300), p.StartRound(nil, searchplugin.Request{ResultLimit: 10, MaxInternalTopK: 300},
-		searchplugin.SearchStats{IndexRows: 1000, Members: 1}).ITopK)
-	// a larger candidate budget wins
-	require.Equal(t, uint64(800), p.StartRound(nil, searchplugin.Request{ResultLimit: 10, CandidateBudget: 800},
-		searchplugin.SearchStats{IndexRows: 1000, Members: 500}).ITopK)
+	// bounded by the indexed rows
+	require.Equal(t, uint64(100), p.StartRound(nil, searchplugin.Request{ResultLimit: 10, CandidateBudget: 800},
+		searchplugin.SearchStats{IndexRows: 100, Members: 50}).ITopK)
 }
 
 func TestIterativeSearchNextRound(t *testing.T) {
