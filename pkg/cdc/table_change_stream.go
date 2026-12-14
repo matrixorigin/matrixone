@@ -1448,7 +1448,12 @@ func (s *TableChangeStream) processWithTxn(
 
 	// Collect changes
 	start := time.Now()
-	changesHandle, err := CollectChanges(ctx, rel, fromTs, toTs, s.mp)
+	// The sink may have committed this range before its durable watermark update
+	// was published. On a replay, the sink can already hold an INSERT that is
+	// followed by a DELETE in this range, so keep the trailing tombstone instead
+	// of coalescing both changes away.
+	changesCtx := engine.WithCollectChangesKeepTrailingDeletes(ctx)
+	changesHandle, err := CollectChanges(changesCtx, rel, fromTs, toTs, s.mp)
 	v2.CdcReadDurationHistogram.Observe(time.Since(start).Seconds())
 	if err != nil {
 		s.progressTracker.EndRound(false, err)

@@ -100,7 +100,6 @@ pkg/sql/colexec/aggexec/approx_count2.go	canonicalValueNeedsScratch	vector	1	T_a
 pkg/sql/colexec/aggexec/approx_count2.go	hllAddUsesCanonicalTypedKey	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/approx_count2.go	hllAddUsesCanonicalTypedKey	vector	1	T_array_int8,T_array_uint8
 pkg/sql/colexec/aggexec/approx_count2.go	insertHLLValueWithScratch	float	2	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/aggexec/approx_percentile.go	newApproxPercentileExec	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/avg_tw_cache2.go		decimal list	1	T_decimal256
 pkg/sql/colexec/aggexec/avg_tw_cache2.go		float list	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/aggexec/avg_tw_cache2.go	AvgTwCacheReturnType	decimal	1	T_decimal256

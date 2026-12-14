@@ -243,6 +243,17 @@ select id, v from t order by id;
 update t a set v = a.id not in (select v from update_peer);
 select id, v from t order by id;
 update t set v = id * 10;
+
+-- #34316: the INSERT id assignment preserves both set branches, even when they agree.
+-- @regex("\{(?=[^{}]*"target"\s*:\s*"issue_28301[.]update_peer[.]id")[^{}]*"value"\s*:\s*"[^"]*UNION_ALL\[branch 1: [^;"]*[+] 10\b[^;"]*; branch 2: [^\]"]*[+] 20\b[^\]"]*\]",true)
+explain format=json insert into update_peer select id + 10, v from t union all select id + 20, v from t;
+-- @regex("\{(?=[^{}]*"target"\s*:\s*"issue_28301[.]update_peer[.]id")[^{}]*"value"\s*:\s*"[^"]*UNION\[branch 1: [^;"]*[+] 10\b[^;"]*; branch 2: [^\]"]*[+] 20\b[^\]"]*\]",true)
+explain format=json insert into update_peer select id + 10, v from t union select id + 20, v from t;
+-- @regex("\{(?=[^{}]*"target"\s*:\s*"issue_28301[.]update_peer[.]id")[^{}]*"value"\s*:\s*"[^"]*UNION_ALL\[branch 1: [^;"]*[+] 10\b[^;"]*; branch 2: [^\]"]*[+] 20\b[^\]"]*\]",true)
+explain format=json with src as (select id + 10 as id, v from t union all select id + 20, v from t) insert into update_peer select * from src;
+-- @regex("\{(?=[^{}]*"target"\s*:\s*"issue_28301[.]update_peer[.]id")[^{}]*"value"\s*:\s*"[^"]*UNION_ALL\[branch 1: [^;"]*[+] 10\b[^;"]*; branch 2: [^\]"]*[+] 10\b[^\]"]*\]",true)
+explain format=json insert into update_peer select id + 10, v from t union all select id + 10, v from t;
+select count(*) as cnt from update_peer;
 drop table update_peer;
 -- @regex("(?s)matrixone.*statement_type.*DELETE",true)
 explain format=json delete from t where id = 1;
