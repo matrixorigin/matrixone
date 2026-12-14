@@ -67,3 +67,12 @@ func newGroupConcatExec(mp *mpool.MPool, info multiAggInfo, separator string) *g
 func gcWrap(g *groupConcat) *groupAggExec {
 	return &groupAggExec{def: &AggregateDef{Runtime: g}}
 }
+
+// multiAggInfo describes an executor a test builds directly.
+type multiAggInfo struct {
+	aggID     int64
+	distinct  bool
+	argTypes  []types.Type
+	retType   types.Type
+	emptyNull bool
+}

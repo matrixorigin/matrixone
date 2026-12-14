@@ -95,6 +95,12 @@ func (ag *AggFuncExecExpression) SetExtraConfig(config []byte) {
 	ag.extraConfig = config
 }
 
+// SplitResult is how the caller sizes an executor's result chunks.
+type SplitResult interface {
+	getChunkSize() int
+	modifyChunkSize(int2 int)
+}
+
 // AggFuncExec is an interface to do execution for aggregation.
 type AggFuncExec interface {
 	GetOptResult() SplitResult
