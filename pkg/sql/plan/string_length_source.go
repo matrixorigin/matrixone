@@ -120,6 +120,13 @@ func stringDeclarationWitnessArg(arg *Expr) *Expr {
 	if regexpOwnsBinaryCast(arg) && (declared.Oid == types.T_varbinary || declared.Oid == types.T_blob) {
 		witness.Typ.Id = int32(types.T_binary)
 		if declared.Oid == types.T_blob {
+			if declared.Width > 0 {
+				// Keep the CAST tag for downstream checks and the finite BLOB
+				// declaration for slices. The source is a type-only fact.
+				ensurePreparedNumericMetadata(witness).StringDomainSource = &Expr{
+					Typ: makePlan2Type(&declared),
+				}
+			}
 			witness.Typ.Width = -1
 			witness.GetLit().Isnull = false
 			witness.GetLit().Value = &planpb.Literal_Sval{Sval: ""}
