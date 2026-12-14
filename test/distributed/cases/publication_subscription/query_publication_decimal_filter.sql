@@ -72,6 +72,44 @@ select n div s as q, s-u as delta, u+(2+1) as incremented, (u+1)*2 as doubled, (
 create publication mixed_ok database src query
     (select n div s as q, s-u as delta, u+(2+1) as incremented, (u+1)*2 as doubled, (u+1)%2 as remainder from mixed_arithmetic) account decimal_reader;
 
+-- 核对普通查询在窄整数边界的结果及溢出，以及查询发布注册时的检查。
+create table narrow_arithmetic(id int primary key, u1 tinyint unsigned, u2 tinyint unsigned,
+    s1 tinyint, s2 tinyint, h smallint unsigned, n bigint, w bigint unsigned);
+insert into narrow_arithmetic values
+    (1,127,128,63,64,32767,7,18446744073709551615),
+    (2,128,128,64,64,32767,8,18446744073709551615),
+    (3,15,17,11,11,32767,9,9223372036854775808),
+    (4,16,16,8,16,32767,10,0);
+select u1+u2 as unsigned_sum, s1+s2 as signed_sum from narrow_arithmetic where id = 1;
+select u1+u2 as unsigned_sum from narrow_arithmetic where id = 2;
+select s1+s2 as signed_sum from narrow_arithmetic where id = 2;
+select u1*u2 as unsigned_product, s1*s2 as signed_product from narrow_arithmetic where id = 3;
+select u1*u2 as unsigned_product from narrow_arithmetic where id = 4;
+select s1*s2 as signed_product from narrow_arithmetic where id = 4;
+create publication bad_narrow_sum database src query
+    (select u1+u2 as total from narrow_arithmetic) account decimal_reader;
+create publication bad_narrow_filter database src query
+    (select id from narrow_arithmetic where s1+s2 > 0) account decimal_reader;
+create publication bad_narrow_product database src query
+    (select t.id from narrow_arithmetic t join limits l on t.id = l.id and (t.u1*t.u2)+1 > 0) account decimal_reader;
+create publication bad_signed_product database src query
+    (select s1*s2 as product from narrow_arithmetic) account decimal_reader;
+-- 即使窄整数结果始终可表示，改为 BIGINT 也可能改变外层运算的重载。
+create publication bad_narrow_divisor database src query
+    (select w div ((h % u1) + u1) as q from narrow_arithmetic) account decimal_reader;
+
+-- 一元负号将无符号 BIGINT 转为 DECIMAL128，其乘积仍可能溢出。
+select (-w)*(-w) as squared from narrow_arithmetic where id = 3;
+select (-w)*(-w) as squared from narrow_arithmetic where id = 1;
+create publication bad_negative_product database src query
+    (select (-w)*(-w) as squared from narrow_arithmetic) account decimal_reader;
+
+select id, w+0 as unchanged, n+n as doubled, n*s1 as product, u2-u1 as delta, u1%u2 as remainder,
+    -w as negated, (-w)*1 as negative_product from narrow_arithmetic order by id;
+create publication narrow_controls database src query
+    (select id, w+0 as unchanged, n+n as doubled, n*s1 as product, u2-u1 as delta, u1%u2 as remainder,
+        -w as negated, (-w)*1 as negative_product from narrow_arithmetic) account decimal_reader;
+
 -- 比较反向混合符号和同宽 BIGINT 的发布方与订阅方结果。
 insert into t values (2,2,-7), (3,2,null), (4,null,-7), (5,0,-7), (6,8,2);
 select id, d div n as q from t order by id;
@@ -101,6 +139,10 @@ create database sub_exact_div from decimal_author publication exact_div;
 select wide_q from sub_exact_div.exact_div;
 create database sub_mixed from decimal_author publication mixed_ok;
 select q, delta, incremented, doubled, remainder from sub_mixed.mixed_ok;
+create database sub_narrow_controls from decimal_author publication narrow_controls;
+select id, unchanged, doubled, product, delta, remainder, negated, negative_product
+    from sub_narrow_controls.narrow_controls order by id;
+drop database sub_narrow_controls;
 drop database sub_mixed;
 drop database sub_exact_div;
 drop database sub_reverse_div;

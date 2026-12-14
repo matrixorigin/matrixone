@@ -102,6 +102,60 @@ select n div s as q, s-u as delta, u+(2+1) as incremented, (u+1)*2 as doubled, (
 1  ¦  -9  ¦  5  ¦  6  ¦  1
 create publication mixed_ok database src query
 (select n div s as q, s-u as delta, u+(2+1) as incremented, (u+1)*2 as doubled, (u+1)%2 as remainder from mixed_arithmetic) account decimal_reader;
+create table narrow_arithmetic(id int primary key, u1 tinyint unsigned, u2 tinyint unsigned,
+s1 tinyint, s2 tinyint, h smallint unsigned, n bigint, w bigint unsigned);
+insert into narrow_arithmetic values
+(1,127,128,63,64,32767,7,18446744073709551615),
+(2,128,128,64,64,32767,8,18446744073709551615),
+(3,15,17,11,11,32767,9,9223372036854775808),
+(4,16,16,8,16,32767,10,0);
+select u1+u2 as unsigned_sum, s1+s2 as signed_sum from narrow_arithmetic where id = 1;
+➤ unsigned_sum[-6,8,0]  ¦  signed_sum[-6,8,0]  𝄀
+255  ¦  127
+select u1+u2 as unsigned_sum from narrow_arithmetic where id = 2;
+Data truncation: data out of range: data type uint8, (128 + 128)
+select s1+s2 as signed_sum from narrow_arithmetic where id = 2;
+Data truncation: data out of range: data type int8, (64 + 64)
+select u1*u2 as unsigned_product, s1*s2 as signed_product from narrow_arithmetic where id = 3;
+➤ unsigned_product[-6,8,0]  ¦  signed_product[-6,8,0]  𝄀
+255  ¦  121
+select u1*u2 as unsigned_product from narrow_arithmetic where id = 4;
+Data truncation: data out of range: data type uint8, (16 * 16)
+select s1*s2 as signed_product from narrow_arithmetic where id = 4;
+Data truncation: data out of range: data type int8, (8 * 16)
+create publication bad_narrow_sum database src query
+(select u1+u2 as total from narrow_arithmetic) account decimal_reader;
+not supported: narrow integer + in a query publication
+create publication bad_narrow_filter database src query
+(select id from narrow_arithmetic where s1+s2 > 0) account decimal_reader;
+not supported: narrow integer + in a query publication
+create publication bad_narrow_product database src query
+(select t.id from narrow_arithmetic t join limits l on t.id = l.id and (t.u1*t.u2)+1 > 0) account decimal_reader;
+not supported: narrow integer * in a query publication
+create publication bad_signed_product database src query
+(select s1*s2 as product from narrow_arithmetic) account decimal_reader;
+not supported: narrow integer * in a query publication
+create publication bad_narrow_divisor database src query
+(select w div ((h % u1) + u1) as q from narrow_arithmetic) account decimal_reader;
+not supported: narrow integer + in a query publication
+select (-w)*(-w) as squared from narrow_arithmetic where id = 3;
+➤ squared[3,38,0]  𝄀
+85070591730234615865843651857942052864
+select (-w)*(-w) as squared from narrow_arithmetic where id = 1;
+Data truncation: data out of range: data type DECIMAL, invalid input: Decimal128 Mul overflow: -18446744073709551615*-18446744073709551615
+create publication bad_negative_product database src query
+(select (-w)*(-w) as squared from narrow_arithmetic) account decimal_reader;
+not supported: integer-derived decimal * in a query publication
+select id, w+0 as unchanged, n+n as doubled, n*s1 as product, u2-u1 as delta, u1%u2 as remainder,
+-w as negated, (-w)*1 as negative_product from narrow_arithmetic order by id;
+➤ id[4,32,0]  ¦  unchanged[3,38,0]  ¦  doubled[-5,64,0]  ¦  product[-5,64,0]  ¦  delta[-6,8,0]  ¦  remainder[-6,8,0]  ¦  negated[3,0,0]  ¦  negative_product[3,38,0]  𝄀
+1  ¦  18446744073709551615  ¦  14  ¦  441  ¦  1  ¦  127  ¦  -18446744073709551615  ¦  -18446744073709551615  𝄀
+2  ¦  18446744073709551615  ¦  16  ¦  512  ¦  0  ¦  0  ¦  -18446744073709551615  ¦  -18446744073709551615  𝄀
+3  ¦  9223372036854775808  ¦  18  ¦  99  ¦  2  ¦  15  ¦  -9223372036854775808  ¦  -9223372036854775808  𝄀
+4  ¦  0  ¦  20  ¦  80  ¦  0  ¦  0  ¦  0  ¦  0
+create publication narrow_controls database src query
+(select id, w+0 as unchanged, n+n as doubled, n*s1 as product, u2-u1 as delta, u1%u2 as remainder,
+-w as negated, (-w)*1 as negative_product from narrow_arithmetic) account decimal_reader;
 insert into t values (2,2,-7), (3,2,null), (4,null,-7), (5,0,-7), (6,8,2);
 select id, d div n as q from t order by id;
 ➤ id[4,32,0]  ¦  q[-5,64,0]  𝄀
@@ -147,6 +201,15 @@ create database sub_mixed from decimal_author publication mixed_ok;
 select q, delta, incremented, doubled, remainder from sub_mixed.mixed_ok;
 ➤ q[-5,64,0]  ¦  delta[5,16,0]  ¦  incremented[-5,64,0]  ¦  doubled[-5,64,0]  ¦  remainder[3,38,0]  𝄀
 1  ¦  -9  ¦  5  ¦  6  ¦  1
+create database sub_narrow_controls from decimal_author publication narrow_controls;
+select id, unchanged, doubled, product, delta, remainder, negated, negative_product
+from sub_narrow_controls.narrow_controls order by id;
+➤ id[4,32,0]  ¦  unchanged[-5,64,0]  ¦  doubled[-5,64,0]  ¦  product[-5,64,0]  ¦  delta[-6,8,0]  ¦  remainder[-6,8,0]  ¦  negated[3,0,0]  ¦  negative_product[3,58,0]  𝄀
+1  ¦  18446744073709551615  ¦  14  ¦  441  ¦  1  ¦  127  ¦  -18446744073709551615  ¦  -18446744073709551615  𝄀
+2  ¦  18446744073709551615  ¦  16  ¦  512  ¦  0  ¦  0  ¦  -18446744073709551615  ¦  -18446744073709551615  𝄀
+3  ¦  9223372036854775808  ¦  18  ¦  99  ¦  2  ¦  15  ¦  -9223372036854775808  ¦  -9223372036854775808  𝄀
+4  ¦  0  ¦  20  ¦  80  ¦  0  ¦  0  ¦  0  ¦  0
+drop database sub_narrow_controls;
 drop database sub_mixed;
 drop database sub_exact_div;
 drop database sub_reverse_div;

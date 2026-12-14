@@ -692,8 +692,10 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"a", types.T_decimal64, 8, 2}, {"b", types.T_decimal64, 12, 2}, {"w", types.T_decimal128, 34, 10},
 		{"u", types.T_uint32, 32, -1}, {"v", types.T_uint32, 32, -1},
 		{"i", types.T_int32, 32, -1}, {"j", types.T_int32, 32, -1}, {"f", types.T_float64, 0, 0},
-		{"tinyu", types.T_uint8, 8, -1},
-		{"wideu", types.T_uint64, 64, -1},
+		{"tinyu", types.T_uint8, 8, -1}, {"tinys", types.T_int8, 8, -1},
+		{"smallu", types.T_uint16, 16, -1}, {"smalls", types.T_int16, 16, -1},
+		{"wideu", types.T_uint64, 64, -1}, {"wides", types.T_int64, 64, -1},
+		{"wideu2", types.T_uint64, 64, -1}, {"wides2", types.T_int64, 64, -1},
 	} {
 		def.Cols = append(def.Cols, &ColDef{Name: c.name, Seqnum: uint32(i), Typ: Type{Id: int32(c.oid), Width: c.width, Scale: c.scale}})
 	}
@@ -710,7 +712,10 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"(a DIV b) + (b DIV a)", types.T_int64, 9, 0},
 		{"(b DIV a) * (a DIV b)", types.T_int64, 13, 0},
 		{"a % b", types.T_decimal64, 12, 2}, {"b % a", types.T_decimal64, 12, 2},
-		{"u+v", types.T_uint64, 64, -1}, {"u-v", types.T_int64, 64, -1},
+		{"u-v", types.T_int64, 64, -1},
+		{"(-wideu)-wideu2", types.T_decimal256, 39, 0},
+		{"tinyu+wideu", types.T_uint64, 64, -1}, {"tinyu*wideu", types.T_uint64, 64, -1},
+		{"tinys+wides", types.T_int64, 64, -1}, {"tinys*wides", types.T_int64, 64, -1},
 		{"u+1", types.T_uint64, 64, -1}, {"1+u", types.T_uint64, 64, -1},
 		{"u*2", types.T_uint64, 64, -1}, {"2*u", types.T_uint64, 64, -1},
 		{"u/v", types.T_float64, 0, 0}, {"u DIV v", types.T_int64, 0, 0}, {"u%v", types.T_uint32, 32, -1},
@@ -740,6 +745,11 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 	const mixedAdd = "mixed signed and unsigned integer + in a query publication"
 	const mixedMultiply = "mixed signed and unsigned integer * in a query publication"
 	const mixedSubtract = "mixed signed and unsigned integer - in a query publication"
+	const narrowAdd = "narrow integer + in a query publication"
+	const narrowMultiply = "narrow integer * in a query publication"
+	const integerDerivedDecimalAdd = "integer-derived decimal + in a query publication"
+	const integerDerivedDecimalSubtract = "integer-derived decimal - in a query publication"
+	const integerDerivedDecimalMultiply = "integer-derived decimal * in a query publication"
 	const widenedModulo = "modulo with mixed signed and widened unsigned arithmetic in a query publication"
 	const incompatibleDiv = "integer DIV with incompatible operand types in a query publication"
 	for _, c := range []struct {
@@ -753,6 +763,16 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"u DIV a", decimalUnsignedDiv, types.T_uint64, 12, 0},
 		{"(a DIV u) + (b DIV u)", decimalUnsignedDiv, types.T_uint64, 6, 0},
 		{"(b DIV u) * (a DIV u)", decimalUnsignedDiv, types.T_uint64, 10, 0},
+		{"u+v", narrowAdd, types.T_uint64, 64, -1},
+		{"i*j", narrowMultiply, types.T_int64, 64, -1},
+		{"tinys+tinys", narrowAdd, types.T_int64, 64, -1},
+		{"tinys*tinys", narrowMultiply, types.T_int64, 64, -1},
+		{"smalls+smalls", narrowAdd, types.T_int64, 64, -1},
+		{"smallu*smallu", narrowMultiply, types.T_uint64, 64, -1},
+		{"(tinyu+tinyu)+tinyu", narrowAdd, types.T_uint64, 64, -1},
+		{"(tinyu*tinyu)-tinyu", narrowMultiply, types.T_int64, 64, -1},
+		{"((smallu%tinyu)+tinyu)", narrowAdd, types.T_uint64, 64, -1},
+		{"((-wideu)-wideu2)*(-wideu)", integerDerivedDecimalMultiply, types.T_decimal256, 65, 0},
 		{"i+u", mixedAdd, types.T_uint64, 64, -1},
 		{"u+i", mixedAdd, types.T_uint64, 64, -1},
 		{"i*u", mixedMultiply, types.T_uint64, 64, -1},
@@ -794,12 +814,23 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"select (u+1)-4 as result from terms", mixedSubtract},
 		{"select i-(u*2) as result from terms", mixedSubtract},
 		{"select u-(u+1) as result from terms", mixedSubtract},
-		{"select (u+1)-(u+v) as result from terms", mixedSubtract},
+		{"select (u+1)-(u+v) as result from terms", narrowAdd},
 		{"select ((u+1)-u)%i as result from terms", mixedSubtract},
 		{"select (u+1)%i as result from terms", widenedModulo},
 		{"select i % (2*u) as result from terms", widenedModulo},
 		{"select ((u+1)%u)%i as result from terms", widenedModulo},
-		{"select (tinyu+tinyu)%i as result from terms", widenedModulo},
+		{"select (tinyu+tinyu)%i as result from terms", narrowAdd},
+		{"select (tinyu+tinyu)%tinyu as result from terms", narrowAdd},
+		{"select a from terms where (tinyu+tinyu) > 10", narrowAdd},
+		{"select l.a from terms l join terms r on (l.tinys*r.tinys) > 10", narrowMultiply},
+		{"select wideu div ((smallu%tinyu)+tinyu) as result from terms", narrowAdd},
+		{"select -wideu * -wideu as result from terms", integerDerivedDecimalMultiply},
+		// With wideu = MaxUint64 - 1 and wideu2 = 1, the inner sum fits
+		// UINT64, but both products exceed the ordinary DECIMAL128 range.
+		{"select -wideu * (wideu+wideu2) as result from terms", integerDerivedDecimalMultiply},
+		{"select ((-wideu) % (wideu+wideu2)) * (-wideu) as result from terms", integerDerivedDecimalMultiply},
+		{"select (-wideu*wides)+(-wideu*wides) as result from terms", integerDerivedDecimalAdd},
+		{"select (-wideu*wides)-(-(-wideu*wides)) as result from terms", integerDerivedDecimalSubtract},
 		{"select (tinyu+1)+9223372036854775552 as result from terms", mixedAdd},
 		{"select 9223372036854775808+i as result from terms", mixedAdd},
 		{"select ((u+1)%2)+9223372036854775807 as result from terms", mixedAdd},
@@ -811,9 +842,21 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"select -(tinyu+9007199254740991) div i as result from terms", incompatibleDiv},
 		{"select i-u as result from terms", ""},
 		{"select u%i as result from terms", ""},
-		{"select (tinyu+tinyu)+tinyu as result from terms", ""},
-		{"select (tinyu*tinyu)-tinyu as result from terms", ""},
-		{"select (tinyu+tinyu)%tinyu as result from terms", ""},
+		{"select tinyu-tinyu as result from terms", ""},
+		{"select tinyu%tinyu as result from terms", ""},
+		{"select wides+wides as result from terms", ""},
+		{"select wideu*wideu as result from terms", ""},
+		{"select tinyu+0 as result from terms", ""},
+		{"select -wideu as result from terms", ""},
+		{"select -(wideu+wideu2) as result from terms", ""},
+		{"select -wideu*1 as result from terms", ""},
+		{"select -wideu*(wides+wides2) as result from terms", ""},
+		{"select (wides+wides2)*(-wideu) as result from terms", ""},
+		{"select (-wideu)*(-9223372036854775808) as result from terms", ""},
+		{"select (-wideu) % (wideu+wideu2) as result from terms", ""},
+		{"select ((-wideu) % (wides+wides2)) * (-wideu) as result from terms", ""},
+		{"select (-wideu*wides)+1 as result from terms", ""},
+		{"select (-wideu*wides)-1 as result from terms", ""},
 		{"select u+(2+1) as result from terms", ""},
 		{"select (u+1)+1 as result from terms", ""},
 		{"select (u+1)*2 as result from terms", ""},
