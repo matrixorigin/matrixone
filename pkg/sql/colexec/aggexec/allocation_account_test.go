@@ -983,10 +983,10 @@ func TestAggregatePreflightRejectsConcreteMergeMismatch(t *testing.T) {
 		require.NoError(t, target.PreAllocateGroups(1))
 		require.NoError(t, source.PreAllocateGroups(1))
 		before := account.Snapshot().Used
-		require.ErrorIs(t,
+		require.ErrorContains(t,
 			target.(BatchCapacityPreflight).PreflightBatchMerge(
 				source, 0, []uint64{1}),
-			mpool.ErrAllocationAccountMismatch)
+			"cannot merge incompatible aggregate states")
 		require.Equal(t, before, account.Snapshot().Used)
 		target.Free()
 		source.Free()

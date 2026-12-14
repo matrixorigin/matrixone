@@ -677,13 +677,13 @@ func TestServerRuleToCacheDataReads(t *testing.T) {
 	for _, policy := range []Policy{SkipAllCache, SkipMemoryCache, 0} {
 		finishes(t, func() {
 			vec := &IOVector{FilePath: "a", Policy: policy, Entries: []IOEntry{{Offset: 10, Size: 100,
-				ToCacheData: func(ctx context.Context, r io.Reader, b []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, b []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 					other := &IOVector{FilePath: "b", Policy: SkipAllCache, Entries: []IOEntry{{Offset: 2, Size: 3}}}
 					if err := fs.Read(ctx, other); err != nil {
 						return nil, err
 					}
 					return allocator.CopyToCacheData(ctx, b), nil
-				}}}}
+				}}}}}
 			require.NoError(t, fs.Read(ctx, vec))
 			require.Equal(t, data[10:110], vec.Entries[0].CachedData.Bytes())
 			vec.Release()

@@ -285,6 +285,7 @@ func TestRemoteStatsSampleVisibility(t *testing.T) {
 	txn.proc.Base.TxnOperator = op
 	origin.proc.Store(txn.proc)
 	observation := &statsinfo.StatsInfo{TableName: "tbl", TableCnt: 5, ByteRangeMap: map[string]*statsinfo.ByteRangeDistribution{"v": {Version: 1}}}
+	observation.JoinDistribution = &statsinfo.ExactJoinDistribution{Version: 1, PopulationRows: 5}
 	response, err := observation.Marshal()
 	require.NoError(t, err)
 	tbl := &txnTableDelegate{origin: origin, isLocal: func() (bool, error) { return false, nil }}
@@ -293,11 +294,13 @@ func TestRemoteStatsSampleVisibility(t *testing.T) {
 	got, err := tbl.Stats(t.Context(), true)
 	require.NoError(t, err)
 	require.NotEmpty(t, got.ByteRangeMap)
+	require.NotNil(t, got.JoinDistribution)
 	txn.readOnly.Store(false)
 	txn.writes = []Entry{{typ: DELETE, databaseId: 7, tableId: 42}}
 	got, err = tbl.Stats(t.Context(), true)
 	require.NoError(t, err)
 	require.Empty(t, got.ByteRangeMap, "delete-only workspace is invisible to the remote readonly owner")
+	require.Nil(t, got.JoinDistribution)
 	require.Equal(t, 5.0, got.TableCnt)
 	require.NotEmpty(t, observation.ByteRangeMap)
 }
