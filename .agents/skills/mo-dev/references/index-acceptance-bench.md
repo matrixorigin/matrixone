@@ -25,17 +25,51 @@ the reason in the delivery record. When in doubt, the guide applies.
 
 ## 2. Minimum evidence
 
-Run every affected algorithm and search mode on both datasets of its family.
+Run every affected algorithm and search mode on the dataset of its family.
 
-| Family | Datasets | Measure |
+| Family | Dataset | Measure |
 |---|---|---|
-| Vector | `wiki_all` 1M and 10M (768-D) | QPS and recall@k against the dataset's ground truth. When filtering or modes change, also measure each affected mode (`pre`, `post`, `iterative`, `iterative_filter`, `auto`) with its recall against the exact filtered ground truth. |
-| Fulltext | Rally `pmc` 25% (143,550 docs) and 100% (574,199 docs) | QPS and latency p50/p90 for each query kind the change reaches (term, phrase, boolean, natural language, BM25 ranking). Report result agreement: top-k overlap with the base build, and hit counts equal to an exact check (for example, a phrase count equal to a `LIKE` scan). |
+| Vector | `wiki_all` (768-D) | QPS and recall@k against the dataset's ground truth. When filtering or modes change, also measure each affected mode (`pre`, `post`, `iterative`, `iterative_filter`, `auto`) with its recall against the exact filtered ground truth. |
+| Fulltext | Rally `pmc` | QPS and latency p50/p90 for each query kind the change reaches (term, phrase, boolean, natural language, BM25 ranking). Report result agreement: top-k overlap with the base build, and hit counts equal to an exact check (for example, a phrase count equal to a `LIKE` scan). |
 
 Also report index build time and index size when the build path changes.
 
-GPU algorithms (`cagra`, `ivfpq`) run on a supported GPU host. When none is
-available, say so as a material limit; don't substitute CPU numbers.
+### Choose the scale that reproduces the issue
+
+Use the smallest scale that shows the behavior the change is about.
+
+| Scale | Size | Use when |
+|---|---|---|
+| `wiki_all` 1M | about 3 GB of float32 vectors | The default for local runs. |
+| `wiki_all` 10M | about 30 GB of vectors, plus the index | The issue appears only at scale: memory or cache pressure, spill, many objects, over-fetch, or a report made at 10M. |
+| `pmc` 25% | 143,550 docs; about 2.3 GB table plus 3 GB index | The default for local runs. |
+| `pmc` 100% | 574,199 docs; about 13 GB index | The issue appears only at scale, or was reported on the full set. |
+
+The larger scales may not fit a local machine. When the issue needs one,
+run it where it fits, or state the missing scale as a material limit. Don't
+claim a scale-dependent fix from the smaller set.
+
+### Size the machine and caches to the case
+
+Before loading, check free memory and disk against the dataset, its index and
+the caches. A run that swaps or fills the disk measures the machine, not the
+change.
+
+Set the CN's `[fileservice.cache]` for the claim under test:
+
+- `memory-capacity`: the memory cache for table blocks and IVF entries;
+- `disk-capacity`: the disk cache;
+- `index-file-disk-capacity`: the index-file cache for HNSW, CAGRA, IVF-PQ
+  and fulltext index files.
+
+For a warm-search claim, the caches must hold the hot data and the index files.
+For a cold or eviction claim, size them below the index on purpose. Use the
+same settings for base and head, and record them with the results. The
+mo_vector_benchmark README lists these keys and their defaults.
+
+When the change reaches a GPU path (`cagra`, `ivfpq`, or any cuVS build or
+search), GPU numbers from a supported GPU host are required. CPU numbers don't
+stand in for them, and the change isn't accepted until they're reported.
 
 Use [mo_vector_benchmark](https://github.com/cpegeric/mo_vector_benchmark) to
 load, index and measure:
