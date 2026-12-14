@@ -692,7 +692,8 @@ func (e *exporter) sort(n *planpb.Node) (*spb.Rel, error) {
 		if order.Collation != "" || int32(order.Flag)&int32(planpb.OrderBySpec_UNIQUE) != 0 {
 			return nil, notEligiblef(EligibilityOperator, "unsupported sort at %d", i)
 		}
-		if !bytewiseText(&order.Expr.Typ) {
+		generalCI := !bytewiseText(&order.Expr.Typ)
+		if generalCI && !e.generalCIText(&order.Expr.Typ) {
 			return nil, notEligiblef(EligibilityOperator, "sort key %d has a case-insensitive collation", i)
 		}
 		if err := validateExprFields([]*planpb.Expr{order.Expr}, []int{inputWidth}); err != nil {
@@ -701,6 +702,11 @@ func (e *exporter) sort(n *planpb.Node) (*spb.Rel, error) {
 		x, xerr := e.expr(order.Expr, []int{inputWidth})
 		if xerr != nil {
 			return nil, xerr
+		}
+		if generalCI {
+			// MO orders this collation by weights: sort by the engine's key,
+			// whose byte order is collation.CompareGeneralCI.
+			x = e.scalar(generalCISortKeyName, generalCIResultType(&order.Expr.Typ), x)
 		}
 		flag := int32(order.Flag)
 		directionBits := flag & (int32(planpb.OrderBySpec_ASC) | int32(planpb.OrderBySpec_DESC))
@@ -861,6 +867,11 @@ func (e *exporter) expr(x *planpb.Expr, inputs []int) (*spb.Expression, error) {
 			var err error
 			args[i], err = e.expr(v.F.Args[i], inputs)
 			if err != nil {
+				return nil, err
+			}
+		}
+		if name == "like" {
+			if err := e.likeArgs(v.F.Args, args); err != nil {
 				return nil, err
 			}
 		}

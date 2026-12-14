@@ -522,7 +522,7 @@ func scanSubscriptionMetadata(
 	mp *mpool.MPool,
 ) error {
 	var lastDatabaseID uint64
-	var catalogHasQueryDefinition *bool
+	var dataCatalog *queryPublicationCatalogLayout
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -549,7 +549,14 @@ func scanSubscriptionMetadata(
 		if decodeErr != nil {
 			return decodeErr
 		}
+		emptyAliases := make(map[uint64]struct{})
+		for _, alias := range aliases {
+			if alias.emptyTableList {
+				emptyAliases[alias.id] = struct{}{}
+			}
+		}
 		admitted := candidates[:0]
+		physicalAliasIDs := make([]uint64, 0, len(emptyAliases))
 		var queryDefinitions map[queryPublicationKey]queryPublicationCatalogDefinition
 		for _, candidate := range candidates {
 			candidate.subscriberID = subscriberID
@@ -567,19 +574,28 @@ func scanSubscriptionMetadata(
 					raw:          candidate.queryDefinition,
 					definition:   candidate.query,
 				}
+			} else if _, empty := emptyAliases[candidate.localDatabaseID]; empty && candidate.tableList != "" {
+				physicalAliasIDs = append(physicalAliasIDs, candidate.localDatabaseID)
 			}
 		}
 		var matches map[queryPublicationKey]bool
-		if len(queryDefinitions) != 0 {
-			if catalogHasQueryDefinition == nil {
-				hasDefinition, err := queryPublicationDataCatalogHasDefinition(data)
+		var blockedPhysicalAliases map[uint64]struct{}
+		if len(queryDefinitions) != 0 || len(physicalAliasIDs) != 0 {
+			if dataCatalog == nil {
+				layout, err := readQueryPublicationDataCatalogLayout(data)
 				if err != nil {
 					return err
 				}
-				catalogHasQueryDefinition = &hasDefinition
+				dataCatalog = &layout
 			}
-			if *catalogHasQueryDefinition {
+			if dataCatalog.hasScopeKind && dataCatalog.hasQueryDefinition && len(queryDefinitions) != 0 {
 				matches, err = matchQueryPublicationMetadataPage(data, queryDefinitions)
+				if err != nil {
+					return err
+				}
+			}
+			if (dataCatalog.hasScopeKind || dataCatalog.hasQueryDefinition) && len(physicalAliasIDs) != 0 {
+				blockedPhysicalAliases, err = readBlockedPhysicalSubscriptionAliases(data, subscriberID, physicalAliasIDs, *dataCatalog)
 				if err != nil {
 					return err
 				}
@@ -590,6 +606,9 @@ func scanSubscriptionMetadata(
 				return err
 			}
 			if candidate.query != nil && !matches[candidate.queryKey()] {
+				continue
+			}
+			if _, blocked := blockedPhysicalAliases[candidate.localDatabaseID]; blocked {
 				continue
 			}
 			if err := streamSubscriptionCandidate(ctx, data, candidate, config, streamCh, mp); err != nil {
@@ -608,6 +627,7 @@ type subscriptionAlias struct {
 	name                   string
 	owner                  uint32
 	publisher, publication string
+	emptyTableList         bool
 }
 
 // Alias membership is schema at T, not authorization. A dropped alias can
@@ -627,7 +647,7 @@ func readSubscriptionAliases(data *sqlexec.SqlContext, subscriberID uint32, prev
 		if source == nil || source.RowCount() == 0 {
 			continue
 		}
-		if err := validateSubscriptionMetadataBatch(source, []types.T{types.T_uint64, types.T_varchar, types.T_uint32, types.T_varchar, types.T_varchar}); err != nil {
+		if err := validateSubscriptionMetadataBatch(source, []types.T{types.T_uint64, types.T_varchar, types.T_uint32, types.T_varchar, types.T_varchar, types.T_bool}); err != nil {
 			return nil, previousID, err
 		}
 		for row := 0; row < source.RowCount(); row++ {
@@ -637,25 +657,72 @@ func readSubscriptionAliases(data *sqlexec.SqlContext, subscriberID uint32, prev
 			}
 			lastID = id
 			aliases = append(aliases, subscriptionAlias{id: id,
-				name:        strings.Clone(source.Vecs[1].GetStringAt(row)),
-				owner:       vector.GetFixedAtWithTypeCheck[uint32](source.Vecs[2], row),
-				publisher:   strings.Clone(source.Vecs[3].GetStringAt(row)),
-				publication: strings.Clone(source.Vecs[4].GetStringAt(row))})
+				name:           strings.Clone(source.Vecs[1].GetStringAt(row)),
+				owner:          vector.GetFixedAtWithTypeCheck[uint32](source.Vecs[2], row),
+				publisher:      strings.Clone(source.Vecs[3].GetStringAt(row)),
+				publication:    strings.Clone(source.Vecs[4].GetStringAt(row)),
+				emptyTableList: vector.GetFixedAtWithTypeCheck[bool](source.Vecs[5], row)})
 		}
 	}
 	return aliases, lastID, nil
 }
 
 func buildSubscriptionAliasQuery(subscriberID uint32, lastDatabaseID uint64) string {
-	return fmt.Sprintf("SELECT d.dat_id, d.datname, d.owner, s.pub_account_name, s.pub_name "+
+	return fmt.Sprintf("SELECT d.dat_id, d.datname, d.owner, s.pub_account_name, s.pub_name, LENGTH(s.pub_tables) = 0 "+
 		"FROM mo_catalog.mo_database d JOIN mo_catalog.mo_subs s "+
 		"ON s.sub_account_id = d.account_id AND s.sub_name = d.datname "+
 		"WHERE d.account_id = %d AND d.dat_type = %s AND d.dat_id > %d ORDER BY d.dat_id LIMIT %d",
 		subscriberID, sqlquote.String(catalog.SystemDBTypeSubscription), lastDatabaseID, subscriptionCandidatePageSize)
 }
 
-// Only alias identity is transported from T. Publication membership, table
-// scope and source routing are resolved at the single current admission A.
+// An empty historical table list can identify either a TABLE or a QUERY alias.
+// A current TABLE publication cannot stream physical metadata for an alias
+// that belonged to a QUERY or invalid scope. Use the publisher stored in the
+// historical subscription, including when the physical source has another owner.
+func readBlockedPhysicalSubscriptionAliases(data *sqlexec.SqlContext, subscriberID uint32, aliasIDs []uint64, layout queryPublicationCatalogLayout) (map[uint64]struct{}, error) {
+	ids := make([]string, len(aliasIDs))
+	for i, id := range aliasIDs {
+		ids[i] = strconv.FormatUint(id, 10)
+	}
+	// A definition column without a scope column makes every matching row
+	// invalid, as in the frontend publication catalog projection.
+	scopeFilter := ""
+	if layout.hasScopeKind {
+		scopeFilter = fmt.Sprintf("p.scope_kind IS NULL OR p.scope_kind <> %d", pubsub.PublicationScopeTables)
+		if layout.hasQueryDefinition {
+			scopeFilter += " OR p.query_definition IS NOT NULL"
+		}
+		scopeFilter = " AND (" + scopeFilter + ")"
+	}
+	sql := fmt.Sprintf("SELECT d.dat_id FROM mo_catalog.mo_database d "+
+		"JOIN mo_catalog.mo_subs s ON s.sub_account_id = d.account_id AND s.sub_name = d.datname "+
+		"JOIN mo_catalog.mo_pubs p ON p.account_id = s.pub_account_id AND p.pub_name = s.pub_name "+
+		"WHERE d.account_id = %d AND d.dat_id IN (%s)%s",
+		subscriberID, strings.Join(ids, ", "), scopeFilter)
+	result, err := subscriptionMetadataRunSQL(sqlexec.NewSqlProcessWithContext(data).
+		WithExecutionIdentity(catalog.System_Account, catalog.MO_CATALOG), sql)
+	if err != nil {
+		result.Close()
+		return nil, err
+	}
+	defer result.Close()
+	blocked := make(map[uint64]struct{}, len(aliasIDs))
+	for _, source := range result.Batches {
+		if source == nil || source.RowCount() == 0 {
+			continue
+		}
+		if err := validateSubscriptionMetadataBatch(source, []types.T{types.T_uint64}); err != nil {
+			return nil, err
+		}
+		for row := 0; row < source.RowCount(); row++ {
+			blocked[vector.GetFixedAtWithTypeCheck[uint64](source.Vecs[0], row)] = struct{}{}
+		}
+	}
+	return blocked, nil
+}
+
+// Only alias identity is passed to A. Publication membership, table scope and
+// source routing are resolved at the single current admission A.
 func buildAuthorizedSubscriptionQuery(subscriberID uint32, aliases []subscriptionAlias) string {
 	rows := make([]string, len(aliases))
 	for i, alias := range aliases {
@@ -976,27 +1043,34 @@ func (c subscriptionCandidate) queryKey() queryPublicationKey {
 	return queryPublicationKey{publisherID: c.publisherID, name: c.publicationName}
 }
 
-func queryPublicationDataCatalogHasDefinition(data *sqlexec.SqlContext) (bool, error) {
+type queryPublicationCatalogLayout struct {
+	hasScopeKind       bool
+	hasQueryDefinition bool
+}
+
+func readQueryPublicationDataCatalogLayout(data *sqlexec.SqlContext) (queryPublicationCatalogLayout, error) {
 	ctx := defines.AttachAccountId(data.Ctx, catalog.System_Account)
 	storage, ok := ctx.Value(defines.EngineKey{}).(engine.Engine)
 	if !ok {
-		return false, moerr.NewInternalError(ctx, "missing engine for subscription metadata")
+		return queryPublicationCatalogLayout{}, moerr.NewInternalError(ctx, "missing engine for subscription metadata")
 	}
 	db, err := storage.Database(ctx, catalog.MO_CATALOG, data.Txn())
 	if err != nil {
-		return false, err
+		return queryPublicationCatalogLayout{}, err
 	}
 	table, err := db.Relation(ctx, catalog.MO_PUBS, nil)
 	if err != nil {
-		return false, err
+		return queryPublicationCatalogLayout{}, err
 	}
 	def := table.GetTableDef(ctx)
 	if def == nil {
-		return false, moerr.NewInternalError(ctx, "missing publication catalog definition")
+		return queryPublicationCatalogLayout{}, moerr.NewInternalError(ctx, "missing publication catalog definition")
 	}
 	// Historical catalogs can predate query publication support.
-	return plan2.FindColumn(def.Cols, "scope_kind") != nil &&
-		plan2.FindColumn(def.Cols, "query_definition") != nil, nil
+	return queryPublicationCatalogLayout{
+		hasScopeKind:       plan2.FindColumn(def.Cols, "scope_kind") != nil,
+		hasQueryDefinition: plan2.FindColumn(def.Cols, "query_definition") != nil,
+	}, nil
 }
 
 type queryPublicationCatalogDefinition struct {

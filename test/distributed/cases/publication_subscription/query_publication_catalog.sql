@@ -132,6 +132,38 @@ select table_schema, table_name from information_schema.tables
 select table_schema, column_name from information_schema.columns
     where table_schema in ('qpc_catalog_join_sub', 'qpc_catalog_query_sub', 'qpc_catalog_table_sub')
     order by table_schema, ordinal_position;
+
+-- Pin the QUERY subscription before the publisher replaces it with a TABLE publication.
+set session transaction isolation level repeatable read;
+begin;
+select exported_id, exported_label from qpc_catalog_query_sub.qpc_catalog_switch order by exported_id;
+-- @session
+
+drop publication qpc_catalog_switch;
+create publication qpc_catalog_switch database qpc_catalog_source table base account qpc_catalog_reader;
+
+-- @session:id=1&user=qpc_catalog_reader:admin&password=111
+-- Only the independent TABLE subscription can list the physical table in this snapshot.
+select table_schema, table_name from information_schema.tables
+    where table_schema in ('qpc_catalog_query_sub', 'qpc_catalog_table_sub') and table_name = 'base'
+    order by table_schema;
+select table_schema, column_name from information_schema.columns
+    where table_schema in ('qpc_catalog_query_sub', 'qpc_catalog_table_sub') and table_name = 'base'
+    order by table_schema, ordinal_position;
+select id, label from qpc_catalog_table_sub.base order by id;
+select id, label from qpc_catalog_query_sub.base order by id;
+rollback;
+set session transaction_isolation = default;
+
+-- A fresh statement sees the replacement publication through the same subscription.
+select table_schema, table_name from information_schema.tables
+    where table_schema in ('qpc_catalog_query_sub', 'qpc_catalog_table_sub') and table_name = 'base'
+    order by table_schema;
+select table_schema, column_name from information_schema.columns
+    where table_schema in ('qpc_catalog_query_sub', 'qpc_catalog_table_sub') and table_name = 'base'
+    order by table_schema, ordinal_position;
+select id, label from qpc_catalog_query_sub.base order by id;
+
 drop database qpc_catalog_join_sub;
 drop database qpc_catalog_query_sub;
 drop database qpc_catalog_table_sub;
@@ -140,8 +172,6 @@ show table_number from qpc_catalog_empty_sub;
 drop database qpc_catalog_empty_sub;
 -- @session
 
-drop publication qpc_catalog_switch;
-create publication qpc_catalog_switch database qpc_catalog_source table base account qpc_catalog_reader;
 execute qpc_initially_query;
 deallocate prepare qpc_initially_query;
 drop publication qpc_catalog_switch;

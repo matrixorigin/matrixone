@@ -89,12 +89,17 @@ func makeSubscriptionCandidateResult(
 }
 
 func makeSubscriptionAliasResult(t *testing.T, mp *mpool.MPool, start uint64, count int) executor.Result {
+	t.Helper()
 	result := makeSubscriptionCandidateResult(t, mp, start, count, "all")
 	bat := result.Batches[0]
 	for _, column := range []int{3, 4, 7, 8, 9} {
 		bat.Vecs[column].Free(mp)
 	}
-	bat.Vecs = []*vector.Vector{bat.Vecs[0], bat.Vecs[1], bat.Vecs[2], bat.Vecs[5], bat.Vecs[6]}
+	emptyTableList := vector.NewVec(types.T_bool.ToType(), mp)
+	for range count {
+		require.NoError(t, vector.AppendFixed(emptyTableList, false, false, mp))
+	}
+	bat.Vecs = []*vector.Vector{bat.Vecs[0], bat.Vecs[1], bat.Vecs[2], bat.Vecs[5], bat.Vecs[6], emptyTableList}
 	return result
 }
 
@@ -169,6 +174,8 @@ func TestSubscriptionMetadataQueryBuilders(t *testing.T) {
 	require.Contains(t, candidateSQL, "d.account_id = 17")
 	require.Contains(t, candidateSQL, "d.dat_id > 91")
 	require.Contains(t, candidateSQL, "d.dat_type = "+sqlquote.String("subscription"))
+	require.Contains(t, candidateSQL, "LENGTH(s.pub_tables) = 0")
+	require.NotContains(t, candidateSQL, "s.pub_account_id")
 	require.NotContains(t, candidateSQL, "s.status", "historical authorization must not filter aliases")
 	require.NotContains(t, candidateSQL, "mo_pubs")
 	authorized := buildAuthorizedSubscriptionQuery(17, []subscriptionAlias{{id: 99, name: "sub'alias", owner: 8, publisher: "pub'account", publication: "pub'name"}})
@@ -259,8 +266,8 @@ func TestSubscriptionMetadataAliasVisibility(t *testing.T) {
 					}
 				}
 				if mode == "missing vector" {
-					bat.Vecs[4].Free(mp)
-					bat.Vecs = bat.Vecs[:4]
+					bat.Vecs[5].Free(mp)
+					bat.Vecs = bat.Vecs[:5]
 				}
 				if mode == "query failure" {
 					return result, context.Canceled
@@ -938,6 +945,127 @@ func TestQueryPublicationMetadataCatalogReadErrorReleasesResult(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+func TestSubscriptionMetadataPhysicalRowsRespectHistoricalScope(t *testing.T) {
+	originalRunSQL := subscriptionMetadataRunSQL
+	originalStreamingSQL := subscriptionMetadataRunStreamingSQL
+	t.Cleanup(func() {
+		subscriptionMetadataRunSQL = originalRunSQL
+		subscriptionMetadataRunStreamingSQL = originalStreamingSQL
+	})
+	for _, test := range []struct {
+		name        string
+		catalogCols []string
+		predicate   string
+		blockedIDs  []uint64
+		readError   error
+		wantVisible []string
+	}{
+		{
+			name: "current catalog", catalogCols: []string{"scope_kind", "query_definition"},
+			predicate:  " AND (p.scope_kind IS NULL OR p.scope_kind <> 0 OR p.query_definition IS NOT NULL)",
+			blockedIDs: []uint64{1, 2}, wantVisible: []string{"sub_3", "sub_4", "sub_5"},
+		},
+		{
+			name: "scope column only", catalogCols: []string{"scope_kind"},
+			predicate:  " AND (p.scope_kind IS NULL OR p.scope_kind <> 0)",
+			blockedIDs: []uint64{1}, wantVisible: []string{"sub_2", "sub_3", "sub_4", "sub_5"},
+		},
+		{
+			name: "definition column only", catalogCols: []string{"query_definition"},
+			blockedIDs: []uint64{1, 2, 3}, wantVisible: []string{"sub_4", "sub_5"},
+		},
+		{name: "legacy catalog", wantVisible: []string{"sub_1", "sub_2", "sub_3", "sub_4", "sub_5"}},
+		{
+			name: "historical scope read fails", catalogCols: []string{"scope_kind", "query_definition"},
+			predicate:  " AND (p.scope_kind IS NULL OR p.scope_kind <> 0 OR p.query_definition IS NOT NULL)",
+			blockedIDs: []uint64{1, 2}, readError: context.Canceled,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			ctrl := gomock.NewController(t)
+			storage := mock_frontend.NewMockEngine(ctrl)
+			catalogDB := mock_frontend.NewMockDatabase(ctrl)
+			publications := mock_frontend.NewMockRelation(ctrl)
+			dataTxn := mock_frontend.NewMockTxnOperator(ctrl)
+			authorityTxn := mock_frontend.NewMockTxnOperator(ctrl)
+			ctx := context.WithValue(t.Context(), defines.EngineKey{}, storage)
+			data := sqlexec.NewSqlContext(ctx, "data", dataTxn, 7, nil)
+			authority := sqlexec.NewSqlContext(ctx, "authority", authorityTxn, 7, nil)
+			storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, dataTxn).Return(catalogDB, nil)
+			catalogDB.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(publications, nil)
+			catalogDef := &planpb.TableDef{Cols: make([]*planpb.ColDef, 0, len(test.catalogCols))}
+			for _, name := range test.catalogCols {
+				catalogDef.Cols = append(catalogDef.Cols, &planpb.ColDef{Name: name})
+			}
+			publications.EXPECT().GetTableDef(gomock.Any()).Return(catalogDef)
+
+			var scopeReads int
+			subscriptionMetadataRunSQL = func(proc *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+				require.NotNil(t, proc.AccountIDOverride)
+				require.Equal(t, uint32(catalog.System_Account), *proc.AccountIDOverride)
+				switch {
+				case strings.Contains(sql, "SELECT d.dat_id FROM"):
+					scopeReads++
+					require.Same(t, data, proc.SqlCtx)
+					require.Contains(t, sql, "p.account_id = s.pub_account_id AND p.pub_name = s.pub_name")
+					require.True(t, strings.HasSuffix(sql, "d.account_id = 7 AND d.dat_id IN (1, 2, 3, 4)"+test.predicate), sql)
+					blocked := batch.NewWithTypes([]types.Type{types.T_uint64.ToType()}, mp)
+					// The historical rows for aliases 1-3 represent QUERY, TABLE
+					// with an unexpected definition, and valid TABLE. Alias 4 has
+					// no matching publication in any layout.
+					for _, id := range test.blockedIDs {
+						require.NoError(t, vector.AppendFixed(blocked.Vecs[0], id, false, mp))
+					}
+					blocked.SetRowCount(len(test.blockedIDs))
+					return executor.Result{Mp: mp, Batches: []*batch.Batch{blocked}}, test.readError
+				case strings.Contains(sql, "JOIN mo_catalog.mo_pubs p"):
+					require.Same(t, authority, proc.SqlCtx)
+					result := makeSubscriptionCandidateResult(t, mp, 1, 7, "subscriber")
+					b := result.Batches[0]
+					// The current system publication uses a foreign physical source.
+					for row := range b.RowCount() {
+						require.NoError(t, vector.SetFixedAtWithTypeCheck(b.Vecs[4], row, uint32(catalog.System_Account)))
+					}
+					require.NoError(t, vector.SetStringAt(b.Vecs[8], 5, "other", mp))
+					require.NoError(t, vector.SetStringAt(b.Vecs[7], 6, "", mp))
+					return result, nil
+				default:
+					require.Same(t, data, proc.SqlCtx)
+					result := makeSubscriptionAliasResult(t, mp, 1, 7)
+					for _, row := range []int{0, 1, 2, 3, 5, 6} {
+						require.NoError(t, vector.SetFixedAtWithTypeCheck(result.Batches[0].Vecs[5], row, true))
+					}
+					return result, nil
+				}
+			}
+			var visible []string
+			config := subscriptionTablesConfig
+			config.buildQuery = func(candidate subscriptionCandidate, _ []string) string {
+				return candidate.localDatabaseName
+			}
+			subscriptionMetadataRunStreamingSQL = func(_ context.Context, proc *sqlexec.SqlProcess, sql string,
+				_ chan executor.Result, _ chan error) (executor.Result, error) {
+				require.Same(t, data, proc.SqlCtx)
+				require.NotNil(t, proc.AccountIDOverride)
+				require.Equal(t, uint32(22), *proc.AccountIDOverride)
+				visible = append(visible, sql)
+				return executor.Result{}, nil
+			}
+			err := scanSubscriptionMetadata(ctx, authority, data, 7, &config, nil, mp)
+			require.ErrorIs(t, err, test.readError)
+			if len(test.catalogCols) != 0 {
+				require.Equal(t, 1, scopeReads)
+			} else {
+				require.Zero(t, scopeReads)
+			}
+			require.Equal(t, test.wantVisible, visible)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
 func TestQueryPublicationMetadataValidatesOneQueryPerCandidatePage(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -1164,17 +1292,28 @@ func TestQueryPublicationDataCatalogSupportsHistoricalLayouts(t *testing.T) {
 	dataTxn := mock_frontend.NewMockTxnOperator(ctrl)
 	ctx := context.WithValue(t.Context(), defines.EngineKey{}, storage)
 	data := sqlexec.NewSqlContext(ctx, "", dataTxn, 7, nil)
-	for _, colNames := range [][]string{nil, {"scope_kind"}, {"query_definition"}} {
-		def := &planpb.TableDef{}
-		for _, name := range colNames {
+	for _, test := range []struct {
+		colNames []string
+		want     queryPublicationCatalogLayout
+	}{
+		{},
+		{colNames: []string{"scope_kind"}, want: queryPublicationCatalogLayout{hasScopeKind: true}},
+		{colNames: []string{"query_definition"}, want: queryPublicationCatalogLayout{hasQueryDefinition: true}},
+		{
+			colNames: []string{"scope_kind", "query_definition"},
+			want:     queryPublicationCatalogLayout{hasScopeKind: true, hasQueryDefinition: true},
+		},
+	} {
+		def := &planpb.TableDef{Cols: make([]*planpb.ColDef, 0, len(test.colNames))}
+		for _, name := range test.colNames {
 			def.Cols = append(def.Cols, &planpb.ColDef{Name: name})
 		}
 		storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, dataTxn).Return(database, nil)
 		database.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(publications, nil)
 		publications.EXPECT().GetTableDef(gomock.Any()).Return(def)
-		hasDefinition, err := queryPublicationDataCatalogHasDefinition(data)
+		layout, err := readQueryPublicationDataCatalogLayout(data)
 		require.NoError(t, err)
-		require.False(t, hasDefinition)
+		require.Equal(t, test.want, layout)
 	}
 }
 
