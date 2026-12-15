@@ -176,7 +176,7 @@ func TestMedianIntermediateRejectsEveryTruncation(t *testing.T) {
 	require.NoError(t, source.SaveIntermediateResult(1, [][]uint8{{1}}, &encoded))
 	for _, single := range []bool{false, true} {
 		for cut := 0; cut < encoded.Len(); cut++ {
-			target, err := makeGroupAgg(mp, AggIdOfMedian, false, single, nil, nil, types.T_int64.ToType())
+			target, err := makeGroupAgg(mp, nil, AggIdOfMedian, false, single, nil, nil, types.T_int64.ToType())
 			require.NoError(t, err)
 			require.Error(t, target.UnmarshalFromReader(bytes.NewReader(encoded.Bytes()[:cut]), mp),
 				"single=%t cut=%d", single, cut)
