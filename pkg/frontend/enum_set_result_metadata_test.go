@@ -87,13 +87,14 @@ func TestEnumSetColumnDefinitionMetadata(t *testing.T) {
 
 func TestEnumSetResultMetadataCollation(t *testing.T) {
 	for _, tc := range []struct {
-		charset uint8
-		wire    uint16
-		length  uint32
+		charset    uint8
+		wire       uint16
+		length     uint32
+		wantBinary bool
 	}{
-		{types.CharsetLegacy, charsetVarchar, 6},
-		{types.CharsetUTF8, uint16(Utf8mb4CollationID), 8},
-		{types.CharsetUTF8MB4Bin, uint16(utf8mb4BinCollationID), 8},
+		{types.CharsetLegacy, charsetVarchar, 6, false},
+		{types.CharsetUTF8, uint16(Utf8mb4CollationID), 8, false},
+		{types.CharsetUTF8MB4Bin, uint16(utf8mb4BinCollationID), 8, true},
 	} {
 		col, err := colDef2MysqlColumn(t.Context(), &pb.ColDef{
 			Typ:               pb.Type{Id: int32(types.T_varchar), Charset: uint32(tc.charset)},
@@ -102,6 +103,96 @@ func TestEnumSetResultMetadataCollation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.wire, col.Charset())
 		require.Equal(t, tc.length, col.Length())
+		wantFlags := uint16(defines.ENUM_FLAG)
+		if tc.wantBinary {
+			wantFlags |= uint16(defines.BINARY_FLAG)
+		}
+		require.Equal(t, wantFlags, col.Flag()&uint16(defines.ENUM_FLAG|defines.BINARY_FLAG))
+	}
+}
+
+func TestProtoP305ColumnDefinitionFlagsAndWirePacket(t *testing.T) {
+	const mask = uint16(defines.MULTIPLE_KEY_FLAG | defines.UNSIGNED_FLAG | defines.BINARY_FLAG | defines.ENUM_FLAG)
+	protocol := &MysqlProtocolImpl{io: NewIOPackage(true)}
+
+	for _, tc := range []struct {
+		name        string
+		def         *pb.ColDef
+		wantType    defines.MysqlType
+		wantCharset uint16
+		wantMasked  uint16
+	}{
+		{
+			name: "number_alias unsigned multiple_key",
+			def: &pb.ColDef{
+				Name:          "number_alias",
+				TblName:       "a",
+				OriginTblName: "c_p3_meta_5",
+				OriginName:    "n",
+				NotNull:       true,
+				MultipleKey:   true,
+				Typ:           pb.Type{Id: int32(types.T_uint32), NotNullable: true},
+			},
+			wantType:    defines.MYSQL_TYPE_LONG,
+			wantCharset: charsetBinary,
+			wantMasked:  uint16(defines.UNSIGNED_FLAG | defines.MULTIPLE_KEY_FLAG),
+		},
+		{
+			name: "binary_alias varbinary",
+			def: &pb.ColDef{
+				Name:          "binary_alias",
+				TblName:       "a",
+				OriginTblName: "c_p3_meta_5",
+				OriginName:    "b",
+				Typ:           pb.Type{Id: int32(types.T_varbinary), Width: 6, Charset: uint32(types.CharsetBinary)},
+			},
+			wantType:    defines.MYSQL_TYPE_VAR_STRING,
+			wantCharset: charsetBinary,
+			wantMasked:  uint16(defines.BINARY_FLAG),
+		},
+		{
+			name: "enum_alias utf8mb4_bin legacy revision",
+			def: &pb.ColDef{
+				Name:              "enum_alias",
+				TblName:           "a",
+				OriginTblName:     "c_p3_meta_5",
+				OriginName:        "e",
+				Typ:               pb.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8MB4Bin), CollationVersion: uint32(types.CollationVersionLegacy)},
+				EnumSetResultType: &pb.Type{Id: int32(types.T_enum), Enumvalues: "yes,no"},
+			},
+			wantType:    defines.MYSQL_TYPE_STRING,
+			wantCharset: uint16(utf8mb4BinCollationID),
+			wantMasked:  uint16(defines.BINARY_FLAG | defines.ENUM_FLAG),
+		},
+		{
+			name: "enum_alias utf8mb4_bin v1 revision",
+			def: &pb.ColDef{
+				Name:              "enum_alias",
+				TblName:           "a",
+				OriginTblName:     "c_p3_meta_5",
+				OriginName:        "e",
+				Typ:               pb.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8MB4Bin), CollationVersion: uint32(types.CollationVersionV1)},
+				EnumSetResultType: &pb.Type{Id: int32(types.T_enum), Enumvalues: "yes,no"},
+			},
+			wantType:    defines.MYSQL_TYPE_STRING,
+			wantCharset: uint16(utf8mb4BinCollationID),
+			wantMasked:  uint16(defines.BINARY_FLAG | defines.ENUM_FLAG),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			col, err := colDef2MysqlColumn(t.Context(), tc.def)
+			require.NoError(t, err)
+			require.Equal(t, tc.def.TblName, col.Table())
+			require.Equal(t, tc.def.OriginTblName, col.OrgTable())
+			require.Equal(t, tc.def.OriginName, col.OrgName())
+
+			packet := protocol.makeColumnDefinition41Payload(col, int(COM_QUERY))
+			wire := parsePrepareColumnDefinition(t, packet[HeaderOffset:])
+			require.Equal(t, tc.def.Name, wire.name)
+			require.Equal(t, tc.wantType, wire.typ)
+			require.Equal(t, tc.wantCharset, wire.charset)
+			require.Equal(t, tc.wantMasked, wire.flags&mask)
+		})
 	}
 }
 

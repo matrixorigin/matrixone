@@ -239,3 +239,45 @@ func TestParquetUTF8ColumnPredicate(t *testing.T) {
 		require.False(t, valueRequiresValidUTF8(typ, 0), "type %d", typ)
 	}
 }
+
+// TestParquetEffectiveFlagKeepsBinaryCollatedTextAsString: MySQL sets
+// BINARY_FLAG on utf8mb4_bin text columns, but only charset 63 (binary) or an
+// unspecified charset denotes raw bytes. Binary-collated UTF-8 text must stay
+// a validated Parquet String() node.
+func TestParquetEffectiveFlagKeepsBinaryCollatedTextAsString(t *testing.T) {
+	const utf8mb4Bin = 46
+	binary := uint16(defines.BINARY_FLAG)
+	notNull := uint16(defines.NOT_NULL_FLAG)
+
+	require.Equal(t, notNull, parquetEffectiveFlag(notNull|binary, utf8mb4Bin))
+	require.Equal(t, notNull, parquetEffectiveFlag(notNull, utf8mb4Bin))
+	require.Equal(t, notNull|binary, parquetEffectiveFlag(notNull|binary, charsetBinary))
+	require.Equal(t, notNull|binary, parquetEffectiveFlag(notNull|binary, 0))
+	require.Zero(t, parquetEffectiveFlag(0, 0))
+
+	for _, tc := range []struct {
+		name      string
+		charset   uint16
+		wantUTF8  bool
+		wantLogic bool
+	}{
+		{name: "utf8mb4_bin text", charset: utf8mb4Bin, wantUTF8: true, wantLogic: true},
+		{name: "binary charset", charset: charsetBinary},
+		{name: "unspecified charset", charset: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mrs := newParquetUTF8ResultSet("v", defines.MYSQL_TYPE_VARCHAR, binary)
+			col, err := mrs.GetColumn(context.Background(), 0)
+			require.NoError(t, err)
+			col.(*MysqlColumn).SetCharset(tc.charset)
+
+			pw, err := NewParquetWriter(context.Background(), mrs)
+			require.NoError(t, err)
+			require.Equal(t, []bool{tc.wantUTF8}, pw.utf8Cols)
+			field, ok := pw.schema.Lookup("v")
+			require.True(t, ok)
+			isString := field.Node.Type().LogicalType() != nil && field.Node.Type().LogicalType().UTF8 != nil
+			require.Equal(t, tc.wantLogic, isString)
+		})
+	}
+}

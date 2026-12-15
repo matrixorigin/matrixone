@@ -85,8 +85,9 @@ func NewParquetWriter(ctx context.Context, mrs *MysqlResultSet) (*ParquetWriter,
 			return nil, moerr.NewInternalError(ctx, "invalid column type")
 		}
 		columnTypes[i] = mysqlCol.ColumnType()
-		group[columnNames[i]] = buildParquetNode(columnTypes[i], mysqlCol.Flag())
-		utf8Cols[i] = valueRequiresValidUTF8(columnTypes[i], mysqlCol.Flag())
+		effFlag := parquetEffectiveFlag(mysqlCol.Flag(), mysqlCol.Charset())
+		group[columnNames[i]] = buildParquetNode(columnTypes[i], effFlag)
+		utf8Cols[i] = valueRequiresValidUTF8(columnTypes[i], effFlag)
 	}
 
 	schema := parquet.NewSchema("export", group)
@@ -104,6 +105,16 @@ func NewParquetWriter(ctx context.Context, mrs *MysqlResultSet) (*ParquetWriter,
 		columnTypes: columnTypes,
 		utf8Cols:    utf8Cols,
 	}, nil
+}
+
+// parquetEffectiveFlag clears BINARY_FLAG for non-binary UTF-8 text collations
+// (such as utf8mb4_bin, charset 46) so Parquet export retains UTF-8 String()
+// nodes while raw binary columns (charset 63 or unspecified 0) stay BYTE_ARRAY.
+func parquetEffectiveFlag(flag, charset uint16) uint16 {
+	if flag&uint16(defines.BINARY_FLAG) != 0 && charset != 0 && charset != charsetBinary {
+		return flag &^ uint16(defines.BINARY_FLAG)
+	}
+	return flag
 }
 
 // valueRequiresValidUTF8 reports whether a column's raw bytes land in a
