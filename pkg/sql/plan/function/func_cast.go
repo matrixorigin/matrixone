@@ -8337,6 +8337,23 @@ func FloatTextTruncated(value string) bool {
 	return !ok || prefix != trimmed
 }
 
+// diagnoseEmptyFloatAssignment handles MySQL's assignment-only empty-text
+// diagnostic. Empty expression casts and FloatTextTruncated deliberately keep
+// their existing zero-without-warning policy; low-precision floats do not call
+// this helper.
+func diagnoseEmptyFloatAssignment(proc *process.Process, ctx context.Context, mode castMode, typeName string, row uint64) error {
+	rowNumber := row + 1
+	if proc != nil {
+		rowNumber += proc.WarningRowOffset
+	}
+	if mode != castModeAssignmentIgnore && !statementIgnore(proc) &&
+		(mode == castModeStrictStringWidth || isStrictSqlMode(proc)) {
+		return moerr.NewTruncatedValueForField(ctx, typeName, "", "value", int(rowNumber))
+	}
+	appendInvalidAssignmentConversionWarning(proc, strings.ToUpper(typeName), "")
+	return nil
+}
+
 func diagnoseFloatText(proc *process.Process, ctx context.Context, mode castMode, value string) error {
 	if !FloatTextTruncated(value) {
 		return nil
@@ -9012,6 +9029,10 @@ func strToFloatWithProc[T constraints.Float](
 	var result T
 	var tErr error
 	var r2 float64
+	typeName := "double"
+	if bitSize == 32 {
+		typeName = "float"
+	}
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
 		if null {
@@ -9028,7 +9049,11 @@ func strToFloatWithProc[T constraints.Float](
 				return tErr
 			}
 			if !isBinary && mode == SQLCompatibilityMySQL {
-				if err := diagnoseFloatText(proc, ctx, cast, convertByteSliceToString(v)); err != nil {
+				if len(v) == 0 && cast.isAssignment() {
+					if err := diagnoseEmptyFloatAssignment(proc, ctx, cast, typeName, i); err != nil {
+						return err
+					}
+				} else if err := diagnoseFloatText(proc, ctx, cast, convertByteSliceToString(v)); err != nil {
 					return err
 				}
 			}

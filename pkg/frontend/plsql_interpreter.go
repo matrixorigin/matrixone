@@ -328,6 +328,32 @@ func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 	}
 
 	if execResultArrayHasData(erArray) {
+		isNull, err := erArray[0].ColumnIsNull(interpreter.ctx, 0, 0)
+		if err != nil {
+			return 0, err
+		}
+		if isNull {
+			// SQL NULL is not true for procedure loop and branch conditions.
+			return 0, nil
+		}
+		if mrs, ok := erArray[0].(*MysqlResultSet); ok {
+			column, err := mrs.GetColumn(interpreter.ctx, 0)
+			if err != nil {
+				return 0, err
+			}
+			switch column.ColumnType() {
+			case defines.MYSQL_TYPE_FLOAT, defines.MYSQL_TYPE_DOUBLE,
+				defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
+				cond, err := mrs.GetFloat64(interpreter.ctx, 0, 0)
+				if err != nil {
+					return 0, err
+				}
+				if cond != 0 {
+					return 1, nil
+				}
+				return 0, nil
+			}
+		}
 		cond, err := erArray[0].GetInt64(interpreter.ctx, 0, 0)
 		if err != nil {
 			return 0, err
@@ -563,7 +589,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 			if err != nil {
 				return spResult{status: SpNotOk}, err
 			}
-			if condVal == 1 {
+			if condVal != 0 {
 				return spResult{}, nil
 			}
 		}
@@ -621,7 +647,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 		if err != nil {
 			return spResult{status: SpNotOk}, err
 		}
-		if condVal != 1 {
+		if condVal == 0 {
 			return spResult{}, nil
 		}
 		result, err := interpreter.interpretStatements(st.Body)
@@ -635,7 +661,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 		if err != nil {
 			return spResult{status: SpNotOk}, err
 		}
-		if condVal == 1 {
+		if condVal != 0 {
 			return interpreter.interpretStatements(st.Body)
 		}
 		for _, elifStmt := range st.Elifs {

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -329,7 +330,10 @@ func (e *evalCondBackgroundExec) SetLastAffectedRows(rows int64) {
 
 type evalCondResult struct {
 	ExecResult
-	value int64
+	value    int64
+	isNull   bool
+	nullErr  error
+	int64Err error
 }
 
 func (e *evalCondResult) GetRowCount() uint64 {
@@ -341,7 +345,7 @@ func (e *evalCondResult) GetColumnCount() uint64 {
 }
 
 func (e *evalCondResult) ColumnIsNull(context.Context, uint64, uint64) (bool, error) {
-	return false, nil
+	return e.isNull, e.nullErr
 }
 
 func (e *evalCondResult) GetString(context.Context, uint64, uint64) (string, error) {
@@ -349,7 +353,7 @@ func (e *evalCondResult) GetString(context.Context, uint64, uint64) (string, err
 }
 
 func (e *evalCondResult) GetInt64(context.Context, uint64, uint64) (int64, error) {
-	return e.value, nil
+	return e.value, e.int64Err
 }
 
 func TestEvalCondRestoresAffectedRows(t *testing.T) {
@@ -377,6 +381,99 @@ func TestEvalCondRestoresAffectedRows(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, 1, cond)
+			}
+			require.Equal(t, int64(7), interpreter.lastAffectedRows)
+			require.Equal(t, int64(7), back.GetLastAffectedRows())
+		})
+	}
+}
+
+func TestEvalCondHandlesNullAndPreservesErrors(t *testing.T) {
+	nullCheckErr := errors.New("null check failed")
+	conversionErr := errors.New("conversion failed")
+	for _, tc := range []struct {
+		name     string
+		value    int64
+		isNull   bool
+		nullErr  error
+		int64Err error
+		want     int
+		wantErr  error
+	}{
+		{name: "two", value: 2, want: 2},
+		{name: "negative", value: -1, want: -1},
+		{name: "zero", value: 0, want: 0},
+		{name: "null skips conversion", value: 2, isNull: true, int64Err: conversionErr, want: 0},
+		{name: "null check error", nullErr: nullCheckErr, wantErr: nullCheckErr},
+		{name: "conversion error", int64Err: conversionErr, wantErr: conversionErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := &evalCondResult{value: tc.value, isNull: tc.isNull, nullErr: tc.nullErr, int64Err: tc.int64Err}
+			back := &evalCondBackgroundExec{execResult: []interface{}{result}}
+			varScope := []map[string]interface{}{}
+			interpreter := &Interpreter{
+				ctx:              context.Background(),
+				bh:               back,
+				varScope:         &varScope,
+				lastAffectedRows: 7,
+			}
+			back.SetLastAffectedRows(7)
+
+			cond, err := interpreter.EvalCond("condition")
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, cond)
+			}
+			require.Equal(t, int64(7), interpreter.lastAffectedRows)
+			require.Equal(t, int64(7), back.GetLastAffectedRows())
+		})
+	}
+}
+
+func TestEvalCondFractionalNumeric(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		columnType defines.MysqlType
+		value      interface{}
+		want       int
+		wantErr    bool
+	}{
+		{name: "float positive", columnType: defines.MYSQL_TYPE_FLOAT, value: float32(0.25), want: 1},
+		{name: "float negative", columnType: defines.MYSQL_TYPE_FLOAT, value: float32(-0.25), want: 1},
+		{name: "float zero", columnType: defines.MYSQL_TYPE_FLOAT, value: float32(0), want: 0},
+		{name: "double positive", columnType: defines.MYSQL_TYPE_DOUBLE, value: float64(0.25), want: 1},
+		{name: "double negative", columnType: defines.MYSQL_TYPE_DOUBLE, value: float64(-0.25), want: 1},
+		{name: "double zero", columnType: defines.MYSQL_TYPE_DOUBLE, value: float64(0), want: 0},
+		{name: "decimal positive", columnType: defines.MYSQL_TYPE_DECIMAL, value: "0.2500000000", want: 1},
+		{name: "newdecimal negative", columnType: defines.MYSQL_TYPE_NEWDECIMAL, value: "-0.2500000000", want: 1},
+		{name: "decimal zero", columnType: defines.MYSQL_TYPE_DECIMAL, value: "0.0000000000", want: 0},
+		{name: "decimal conversion error", columnType: defines.MYSQL_TYPE_NEWDECIMAL, value: "not-a-decimal", wantErr: true},
+		{name: "plain string keeps integer conversion", columnType: defines.MYSQL_TYPE_VAR_STRING, value: "0.25", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mrs := &MysqlResultSet{}
+			column := &MysqlColumn{}
+			column.SetColumnType(tc.columnType)
+			mrs.AddColumn(column)
+			mrs.AddRow([]interface{}{tc.value})
+			back := &evalCondBackgroundExec{execResult: []interface{}{mrs}}
+			varScope := []map[string]interface{}{}
+			interpreter := &Interpreter{
+				ctx:              context.Background(),
+				bh:               back,
+				varScope:         &varScope,
+				lastAffectedRows: 7,
+			}
+			back.SetLastAffectedRows(7)
+
+			cond, err := interpreter.EvalCond("condition")
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, cond)
 			}
 			require.Equal(t, int64(7), interpreter.lastAffectedRows)
 			require.Equal(t, int64(7), back.GetLastAffectedRows())
