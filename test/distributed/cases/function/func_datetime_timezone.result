@@ -51,17 +51,21 @@ between_scale_result
 set optimizer_hints = '';
 set time_zone = '+00:00';
 drop database temporal_cross_type_regression;
-select now(), @@session.time_zone;
-now()    @@time_zone
-2025-11-22 10:07:17.141386000    +00:00
+select microsecond(now()) as now_microseconds, @@session.time_zone;
+now_microseconds    @@time_zone
+0    +00:00
 set time_zone = '+08:00';
-select now(), @@session.time_zone;
-now()    @@time_zone
-2025-11-22 18:07:17.148260000    +08:00
+select microsecond(now()) as now_microseconds, @@session.time_zone;
+now_microseconds    @@time_zone
+0    +08:00
+select timestampdiff(hour, utc_timestamp(), now()) as offset_hours,
+convert_tz(utc_timestamp(), '+00:00', '+08:00') = now() as same_instant;
+offset_hours    same_instant
+8    1
 set time_zone = '-05:00';
-select now(), @@session.time_zone;
-now()    @@time_zone
-2025-11-22 05:07:17.152942000    -05:00
+select microsecond(now()) as now_microseconds, @@session.time_zone;
+now_microseconds    @@time_zone
+0    -05:00
 set time_zone = '+00:00';
 drop table if exists t_tz_test;
 create table t_tz_test (

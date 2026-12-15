@@ -16,6 +16,11 @@ create table dst(k int primary key, n bigint, c bigint, l bigint);
 insert into dst select k, cast(nextval('s') as unsigned), cast(currval('s') as unsigned), cast(lastval() as unsigned) from src;
 select * from dst order by k;
 
+-- Removing DISTINCT must not prune the three sequence calls behind x.
+create sequence distinct_seq start 1;
+select min(n) as m from (select distinct n, x from (select n, cast(nextval('distinct_seq') as signed) as x from dst) a) q;
+select nextval('distinct_seq') as v;
+
 -- Multiple writes, dynamic names, skipped writes and a read before a write.
 create sequence other_seq start 31;
 select k, nextval('s') as a, nextval('other_seq') as b, currval('s') as c, lastval() as l from src order by k;
@@ -53,4 +58,22 @@ truncate table dst;
 insert into dst select result, nextval('large_seq'), currval('large_seq'), lastval() from generate_series(1,16385) g;
 select count(*), count(distinct n), min(n), max(n), sum(if(n=c,0,1)), sum(if(n=l,0,1)) from dst;
 select currval('large_seq') as c, lastval() as l;
+
+-- The filter sees the final allocation, not the last value of each input batch.
+select count(*) as matches_found from (select distinct k,nextval('large_seq') as x from dst) d where x = currval('large_seq');
+select nextval('large_seq') as v;
+
+-- A projected alias must not let the observer move below DISTINCT.
+select count(*) as matches_found from (select distinct k,x from (select k,nextval('large_seq') as x from dst) a) d where x = currval('large_seq');
+
+-- A primary key proves uniqueness, but the other grouping key still runs (#34740).
+create sequence pk_seq start 1;
+select min(k) as m from (select distinct k, x from (select k, cast(nextval('pk_seq') as signed) as x from src) a) q;
+select nextval('pk_seq') as v;
+
+-- Filter and insert must use the same two values, 5 and 6.
+truncate table dst;
+insert into dst(k,n) select k,x from (select distinct k,cast(nextval('pk_seq') as signed) as x from src) d where x <= 6;
+select n from dst order by n;
+select nextval('pk_seq') as v;
 drop database seq_rows_33481;

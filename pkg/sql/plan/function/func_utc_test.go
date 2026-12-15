@@ -180,3 +180,91 @@ func TestUTCFunctionsRejectNullFractionalSecondPrecision(t *testing.T) {
 		})
 	}
 }
+
+func TestNowAndUTCTimestampUseSameStatementTimeAndPrecision(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	for _, tc := range []struct {
+		name  string
+		clock time.Time
+	}{
+		{"half_second", time.Date(2024, 1, 1, 12, 34, 56, 500_000_000, loc)},
+		{"before_midnight", time.Date(2024, 1, 1, 23, 59, 59, 999_999_000, loc)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.Base.UnixTime = tc.clock.UnixNano()
+			proc.GetSessionInfo().TimeZone = loc
+
+			for _, precision := range []int64{-1, 0, 1, 2, 3, 4, 5, 6} {
+				t.Run(fmt.Sprint(precision), func(t *testing.T) {
+					var inputs []*vector.Vector
+					scale := int32(0)
+					if precision >= 0 {
+						input := utcScaleInput(t, proc, precision)
+						defer input.Free(proc.Mp())
+						inputs = []*vector.Vector{input}
+						scale = int32(precision)
+					}
+
+					unit := [...]time.Duration{time.Second, 100 * time.Millisecond, 10 * time.Millisecond,
+						time.Millisecond, 100 * time.Microsecond, 10 * time.Microsecond, time.Microsecond}[scale]
+					want := tc.clock.Truncate(unit)
+					utc := runUTCFunction(t, proc, "utc_timestamp", inputs)
+					defer utc.Free(proc.Mp())
+					require.Equal(t, scale, utc.GetType().Scale)
+					utcValue := vector.MustFixedColWithTypeCheck[types.Datetime](utc)[0]
+					require.Equal(t, want.UTC(), utcValue.ConvertToGoTime(time.UTC))
+
+					for _, name := range []string{"now", "current_timestamp", "localtime"} {
+						now := runUTCFunction(t, proc, name, inputs)
+						t.Cleanup(func() { now.Free(proc.Mp()) })
+						require.Equal(t, scale, now.GetType().Scale, name)
+						nowValue := vector.MustFixedColWithTypeCheck[types.Timestamp](now)[0]
+						require.Equal(t, utcValue, nowValue.ToDatetime(time.UTC), name)
+						require.Equal(t, int64(8*60*60*1_000_000), int64(nowValue.ToDatetime(loc)-utcValue), name)
+						if inputs == nil {
+							fn, err := GetFunctionByName(proc.Ctx, name, nil)
+							require.NoError(t, err)
+							require.Zero(t, fn.GetReturnType().Scale, name)
+						}
+					}
+				})
+			}
+
+			t.Run("predicates", func(t *testing.T) {
+				run := func(name string, inputs ...*vector.Vector) *vector.Vector {
+					out := runUTCFunction(t, proc, name, inputs)
+					t.Cleanup(func() { out.Free(proc.Mp()) })
+					return out
+				}
+				requireTrue := func(out *vector.Vector) {
+					t.Helper()
+					require.False(t, out.IsNull(0))
+					require.True(t, vector.MustFixedColWithTypeCheck[bool](out)[0])
+				}
+
+				fsp := utcScaleInput(t, proc, 6)
+				defer fsp.Free(proc.Mp())
+				now := run("now")
+				utc := run("utc_timestamp")
+				requireTrue(run("<=", now, run("now", fsp)))
+				requireTrue(run("<=", utc, run("utc_timestamp", fsp)))
+
+				dateType := vector.NewConstNull(types.T_date.ToType(), 1, proc.Mp())
+				defer dateType.Free(proc.Mp())
+				requireTrue(run("=", run("cast", now, dateType), run("curdate")))
+
+				from, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("+00:00"), 1, proc.Mp())
+				require.NoError(t, err)
+				defer from.Free(proc.Mp())
+				to, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("+08:00"), 1, proc.Mp())
+				require.NoError(t, err)
+				defer to.Free(proc.Mp())
+				converted := run("convert_tz", utc, from, to)
+				timestampType := vector.NewConstNull(types.T_timestamp.ToTypeWithScale(0), 1, proc.Mp())
+				defer timestampType.Free(proc.Mp())
+				requireTrue(run("=", run("cast", converted, timestampType), now))
+			})
+		})
+	}
+}
