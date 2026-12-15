@@ -243,10 +243,11 @@ fingerprint; the old children age out.
 ### 5.2 Two budgets
 
 - **Active slots**: H per worker. Each active slot is one CPU-bound Python
-  process, so H defaults to the number of CPUs the worker may run on
-  (`len(os.sched_getaffinity(0))`, else `os.cpu_count()`); today it is a
-  constant 8. Per account H, per principal max(1, H / 2), the same ratios as
-  today. A slot is held only while a call runs on a child, and released when
+  process, so H follows the CPUs the worker may run on: H = max(8, CPUs),
+  where CPUs is `len(os.sched_getaffinity(0))`, else `os.cpu_count()`. Today
+  H is a constant 8, so a small host keeps today's value and a large one gets
+  a slot per CPU. Per account H, per principal max(1, H / 2), the same ratios
+  as today. A slot is held only while a call runs on a child, and released when
   the exchange ends. Acquisition stays non-blocking.
 - **Live children**: P per worker (default 2 × H), and a per-account cap so
   one tenant's idle children cannot fill the pool.
@@ -363,8 +364,8 @@ age, budget, memory, error, eviction).
   the conformance suite; the config mapping, including both sections set.
 - **Unit, Python worker**: reuse on the same key; no reuse across account,
   principal or fingerprint; reuse after a user exception; discard after a
-  `MemoryError`, a worker-side error, cancel and deadline; H from the CPU
-  affinity mask and K following the advertised H; LRU
+  `MemoryError`, a worker-side error, cancel and deadline; H = max(8, CPUs)
+  from the CPU affinity mask, and K following the advertised H; LRU
   eviction; each retirement limit; group affinity and `CloseGroup`; a new
   statement context reaching a reused child; shutdown reaping every child; a
   version 1 CN against the new worker.
