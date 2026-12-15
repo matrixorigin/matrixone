@@ -192,6 +192,35 @@ select min(`key`), max(`key`), min(path), max(path)
 from unnest('{"a":1,"B":2}') u;
 min(key)	max(key)	min(path)	max(path)
 a	B	$.a	$.B
+select u.seq, u.`key`, u.path, u.value, json_extract(u.this, u.path) as roundtrip
+from unnest('{"a.b":1,"a":{"b":2}}') u order by u.seq;
+seq	key	path	value	roundtrip
+0	a	$.a	{"b": 2}	{"b": 2}
+1	a.b	$."a.b"	1	1
+select u.seq, u.path, u.value, json_extract('{"a.b":[1,2]}', u.path) as roundtrip
+from unnest('{"a.b":[1,2]}', '$."a.b"') u order by u.seq;
+seq	path	value	roundtrip
+0	$."a.b"[0]	1	1
+1	$."a.b"[1]	2	2
+select u.seq, u.`key`, u.path, u.`index`, u.value, u.this
+from unnest('{"a.b":1}', '$."a.b"', true) u;
+seq	key	path	index	value	this
+0	null	$."a.b"	null	null	1
+select u.seq, u.`key`, u.path, u.value, json_extract(u.this, u.path) as roundtrip
+from unnest(json_object('a"b', 1, 'a\\b', 2, 'a[0]', 3, 'simple', 4)) u order by u.seq;
+seq	key	path	value	roundtrip
+0	a"b	$."a\"b"	1	1
+1	a[0]	$."a[0]"	3	3
+2	a\b	$."a\\b"	2	2
+3	simple	$.simple	4	4
+select u.seq, u.`key`, u.path, u.value, json_extract('{"a.b":{"c.d":1}}', u.path) as roundtrip
+from unnest('{"a.b":{"c.d":1}}', '$.*') u order by u.seq;
+seq	key	path	value	roundtrip
+0	c.d	$."a.b"."c.d"	1	1
+select u.seq, u.`key`, u.path, u.value, json_extract('{"a.b":{"target":{"c.d":1}}}', u.path) as roundtrip
+from unnest('{"a.b":{"target":{"c.d":1}}}', '$**.target') u order by u.seq;
+seq	key	path	value	roundtrip
+0	c.d	$."a.b".target."c.d"	1	1
 drop table if exists lat;
 create table lat (id int primary key, payload json);
 insert into lat values (1, '[10, 11]'), (2, '[20]'), (3, '[[1,2], {"a":1,"b":"x"}, 7, [], {}]');

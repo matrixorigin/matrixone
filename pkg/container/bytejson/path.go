@@ -110,6 +110,14 @@ func (p *Path) String() string {
 	return s.String()
 }
 
+func pathWithObjectKey(path, key string) string {
+	if isIdentifier(key) {
+		return path + "." + key
+	}
+	quoted, _ := json.Marshal(key)
+	return path + "." + string(quoted)
+}
+
 func (pi subPathIndices) toString(s *strings.Builder) {
 	switch pi.tp {
 	case numberIndices:

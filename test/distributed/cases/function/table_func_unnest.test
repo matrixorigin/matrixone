@@ -62,6 +62,20 @@ select a,e.* from t1,unnest(t1.b,'$.people[0]') e where seq=0 and e.this=json_ex
 select min(`key`), max(`key`), min(path), max(path)
 from unnest('{"a":1,"B":2}') u;
 
+# #34737: emitted paths preserve escaped object-key identity through JSON_EXTRACT.
+select u.seq, u.`key`, u.path, u.value, json_extract(u.this, u.path) as roundtrip
+from unnest('{"a.b":1,"a":{"b":2}}') u order by u.seq;
+select u.seq, u.path, u.value, json_extract('{"a.b":[1,2]}', u.path) as roundtrip
+from unnest('{"a.b":[1,2]}', '$."a.b"') u order by u.seq;
+select u.seq, u.`key`, u.path, u.`index`, u.value, u.this
+from unnest('{"a.b":1}', '$."a.b"', true) u;
+select u.seq, u.`key`, u.path, u.value, json_extract(u.this, u.path) as roundtrip
+from unnest(json_object('a"b', 1, 'a\\b', 2, 'a[0]', 3, 'simple', 4)) u order by u.seq;
+select u.seq, u.`key`, u.path, u.value, json_extract('{"a.b":{"c.d":1}}', u.path) as roundtrip
+from unnest('{"a.b":{"c.d":1}}', '$.*') u order by u.seq;
+select u.seq, u.`key`, u.path, u.value, json_extract('{"a.b":{"target":{"c.d":1}}}', u.path) as roundtrip
+from unnest('{"a.b":{"target":{"c.d":1}}}', '$**.target') u order by u.seq;
+
 # #34649: a table function after a comma or JOIN that reads an earlier table
 # runs once per row of that table, as CROSS APPLY does.
 drop table if exists lat;
