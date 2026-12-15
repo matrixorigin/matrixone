@@ -624,6 +624,23 @@ char_length((select coalesce(txt, bin) from singleton_domains where id = 3 group
 ➤ byte_len[-5,64,0]  ¦  byte_h[12,128,0]  ¦  empty_len[-5,64,0]  𝄀
 4  ¦  E4  ¦  null
 drop table singleton_domains;
+drop table if exists temporal_domains;
+create table temporal_domains (k datetime(6) primary key, txt varchar(16), bin varbinary(16));
+insert into temporal_domains values ('2024-01-01 00:00:00.100000', '你a', null), ('2024-01-01 00:00:00.200000', '你a', null),
+('2024-01-01 00:00:01.100000', null, null), ('2024-01-01 00:00:01.200000', null, null);
+select count(*) as matched from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0));
+➤ matched[-5,64,0]  𝄀
+2
+select char_length((select coalesce(txt, bin) from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0)) group by coalesce(txt, bin))) as grouped_len;
+➤ grouped_len[-5,64,0]  𝄀
+4
+select count(*) as matched from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k;
+➤ matched[-5,64,0]  𝄀
+2
+select char_length((select coalesce(txt, bin) from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k group by coalesce(txt, bin))) as null_len;
+➤ null_len[-5,64,0]  𝄀
+null
+drop table temporal_domains;
 create table declared_conditional_slice as
 select id, left(if(d.x is not null, d.x, _binary 'x'), 1) sliced
 from (select id, if(id = 2, bin, txt) x from domains) d;

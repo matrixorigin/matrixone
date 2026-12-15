@@ -346,6 +346,16 @@ select char_length((select coalesce(txt, bin) from singleton_domains where id = 
        hex(left((select coalesce(txt, bin) from singleton_domains where id = 2 group by coalesce(txt, bin)), 1)) as byte_h,
        char_length((select coalesce(txt, bin) from singleton_domains where id = 3 group by coalesce(txt, bin))) as empty_len;
 drop table singleton_domains;
+-- A TIMESTAMP(0) comparison can match two distinct DATETIME(6) keys in one group.
+drop table if exists temporal_domains;
+create table temporal_domains (k datetime(6) primary key, txt varchar(16), bin varbinary(16));
+insert into temporal_domains values ('2024-01-01 00:00:00.100000', '你a', null), ('2024-01-01 00:00:00.200000', '你a', null),
+       ('2024-01-01 00:00:01.100000', null, null), ('2024-01-01 00:00:01.200000', null, null);
+select count(*) as matched from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0));
+select char_length((select coalesce(txt, bin) from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0)) group by coalesce(txt, bin))) as grouped_len;
+select count(*) as matched from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k;
+select char_length((select coalesce(txt, bin) from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k group by coalesce(txt, bin))) as null_len;
+drop table temporal_domains;
 -- Consuming a conditional declaration preserves its bounded binary family.
 create table declared_conditional_slice as
 select id, left(if(d.x is not null, d.x, _binary 'x'), 1) sliced

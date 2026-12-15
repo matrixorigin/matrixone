@@ -22,6 +22,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -477,6 +478,7 @@ func TestTextRowsSingletonGroup(t *testing.T) {
 		{"", false},
 		{" where n_regionkey = 1", false},
 		{" where n_nationkey = 1", true},
+		{" where 1 = n_nationkey", true},
 	} {
 		const blob = "coalesce(n_name,cast(n_comment as binary))"
 		sub := "(select " + blob + " from nation" + tc.where + " group by " + blob + ")"
@@ -491,5 +493,76 @@ func TestTextRowsSingletonGroup(t *testing.T) {
 			require.Nil(t, findConsumer(root, "coalesce"))
 			require.Equal(t, int32(2), root.Typ.Width)
 		}
+	}
+}
+
+func TestTextRowsSingletonTemporalGroup(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	cols := mock.ctxt.tables["nation"].Cols
+	cols[0].Typ = Type{Id: int32(types.T_datetime), Scale: 6, NotNullable: true}
+	cols[3].Typ = types.New(types.T_varbinary, 16, 0).PlanType()
+	const ts = "cast('2024-01-01 00:00:00' as timestamp(0))"
+	const value = "coalesce(n_name,n_comment)"
+	for _, predicate := range []string{"n_nationkey = " + ts, ts + " = n_nationkey"} {
+		sql := "select char_length((select " + value + " from nation where " + predicate + " group by " + value + "))"
+		bound, err := runOneStmt(mock, t, sql)
+		require.NoError(t, err)
+		q := bound.GetQuery()
+		require.True(t, planSubtreeHasNodeType(q, q.Steps[0], planpb.Node_AGG), sql)
+	}
+}
+
+func TestScalarGroupHasSingleInputRow(t *testing.T) {
+	integer := Type{Id: int32(types.T_int32), NotNullable: true}
+	dt := Type{Id: int32(types.T_datetime), Scale: 6, NotNullable: true}
+	raw := Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetBinary), NotNullable: true}
+	folded := Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8), NotNullable: true}
+	const tag = 10
+	// Model the resolved operands, including comparisons that keep both
+	// operands directly typed instead of introducing a cast on the column.
+	eq := func(pos int32, column, peer Type, reverse bool) *Expr {
+		args := []*Expr{GetColExpr(column, tag, pos), {Typ: peer, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: pos}}}}
+		if reverse {
+			args[0], args[1] = args[1], args[0]
+		}
+		return &Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "="}, Args: args}}}
+	}
+	for _, tc := range []struct {
+		name                 string
+		stored, column, peer Type
+		want                 bool
+	}{
+		{"same datetime precision", dt, dt, dt, true},
+		{"different temporal kinds", dt, dt, Type{Id: int32(types.T_timestamp), Scale: 6}, false},
+		{"different temporal precision", dt, dt, Type{Id: int32(types.T_datetime)}, false},
+		{"integer and double", integer, integer, types.T_float64.ToType().PlanType(), false},
+		{"raw bytes", raw, raw, raw, true},
+		{"folding comparison", raw, raw, folded, false},
+		{"changed key type", integer, dt, dt, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := &TableDef{TableType: catalog.SystemOrdinaryRel, Cols: []*planpb.ColDef{
+				{Name: "a", Typ: integer, Default: &planpb.Default{}},
+				{Name: "b", Typ: tc.stored, Default: &planpb.Default{}},
+			}}
+			scan := &Node{NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{tag}, TableDef: table}
+			builder := &QueryBuilder{qry: &Query{Nodes: []*Node{scan}}}
+			scope := &BindContext{fullGroupByInputReady: true, bindings: []*Binding{{tag: tag, nodeId: 0}}}
+			parts := []string{"a", "b"}
+			for _, primary := range []bool{true, false} {
+				if primary {
+					table.Pkey = &planpb.PrimaryKeyDef{PkeyColName: catalog.CPrimaryKeyColName, Names: parts}
+				} else {
+					table.Pkey = nil
+					table.Indexes = []*planpb.IndexDef{{Unique: true, TableExist: true, IndexTableName: "idx", Parts: parts}}
+				}
+				for _, reverse := range []bool{false, true} {
+					scope.whereFilters = []*Expr{eq(1, tc.column, tc.peer, reverse)}
+					require.False(t, builder.scalarGroupHasSingleInputRow(scope))
+					scope.whereFilters = append(scope.whereFilters, eq(0, integer, integer, !reverse))
+					require.Equal(t, tc.want, builder.scalarGroupHasSingleInputRow(scope), "primary=%t reversed=%t", primary, reverse)
+				}
+			}
+		})
 	}
 }
