@@ -13675,9 +13675,33 @@ func (builder *QueryBuilder) bindGroupBy(
 			col := name.ColName()
 			_, sourceColumn := ctx.bindingByCol[col]
 			alias, aliasExists := ctx.aliasMap[col]
-			if !sourceColumn && aliasExists && alias.astExpr != nil && ctx.aliasFrequency[col] == 1 {
-				_, bindErr := groupBinder.BindProjectionExpr(alias.idx)
-				return bindErr
+			if !sourceColumn && aliasExists && alias.astExpr != nil {
+				if ctx.aliasFrequency[col] == 1 {
+					_, bindErr := groupBinder.BindProjectionExpr(alias.idx)
+					return bindErr
+				}
+				// GROUP BY resolves expression-only duplicate aliases to the first
+				// expression, without changing alias behavior in other clauses.
+				// Mixed/direct duplicate lists retain the preexisting fallback.
+				firstExpression := int32(-1)
+				expressionOnly := true
+				for i := range selectList {
+					if selectList[i].As == nil || selectList[i].As.Empty() ||
+						selectList[i].As.Compare() != col {
+						continue
+					}
+					if isDirectOrderColumn(selectList[i].Expr) {
+						expressionOnly = false
+						break
+					}
+					if firstExpression < 0 {
+						firstExpression = int32(i)
+					}
+				}
+				if expressionOnly && firstExpression >= 0 {
+					_, bindErr := groupBinder.BindProjectionExpr(firstExpression)
+					return bindErr
+				}
 			}
 		}
 		// ROLLUP prefixes and repeated CTE references share grouping AST nodes.
