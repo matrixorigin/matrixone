@@ -75,6 +75,9 @@ contract from the language's definition lets other servers implement it.
 6. A new UDF execution environment is one runtime registered by language. The
    catalog, the binder, privileges, several return values and, later, UDAs do
    not change.
+7. No performance regression for any existing function: Python, Starlark, jq
+   and the `_xc` kernels are as fast or faster, in time and memory, in every
+   phase (Testing, "Regression gates").
 
 # Non-goals
 
@@ -134,9 +137,35 @@ type Runtime interface {
     // Fingerprint is the integrity key of a catalog revision.
     Fingerprint(def Definition) (string, error)
     // Bind makes the callable for one function instance in one statement.
-    Bind(ctx context.Context, def Definition, stmt StatementContext) (Callable, error)
+    // want lists the outputs the call site uses (f(x).k uses one); a
+    // runtime need not produce the others.
+    Bind(ctx context.Context, def Definition, stmt StatementContext, want []int) (Callable, error)
 }
 ```
+
+Runtimes whose outputs are Go vectors (remote, in-process) also implement:
+
+```go
+// GoOutputs gives the evaluator the vectors behind out, so it can return
+// them without a copy (section 4).
+type GoOutputs interface {
+    Output(i int) *vector.Vector // valid until the next call
+    Detach(i int) *vector.Vector // transfer mode: the caller owns it; a new one is made next call
+}
+```
+
+In-process runtimes also implement:
+
+```go
+// VectorCallable receives the evaluator's argument vectors unchanged: no
+// xcall.Vector is built and no view is made (section 8).
+type VectorCallable interface {
+    CallVectors(ctx context.Context, in []*vector.Vector, out []Vector) error
+}
+```
+
+The evaluator checks for these interfaces once, when it binds the function,
+not per batch.
 
 | Kind | Languages | Found by | Outputs owned as |
 |---|---|---|---|
@@ -152,16 +181,40 @@ vectors (section 4). `Free` goes to the owning runtime.
 ## 2. One evaluator
 
 `ExternalRoutineEval` becomes the generic routine evaluator over `Callable`,
-and the `_xc` builtins use it too. It owns, once:
+and the `_xc` builtins use it too. It owns, once: argument evaluation and
+casts (by the parent expression framework, as today), row selection, STRICT
+NULL handling, the execution group, result ownership under the
+`ExpressionExecutor` contract (section 4), `ResetForNextQuery`, `Free` and
+retained bytes.
 
-- argument evaluation and casts (by the parent expression framework, as today);
-- STRICT NULL handling (`RETURNS NULL ON NULL INPUT`) and row selection:
-  compact the selected, non-NULL rows before the call and scatter the result
-  back only when rows were actually removed;
-- the execution group (one per evaluator per statement), statement context
-  and security frame;
-- result ownership under the `ExpressionExecutor` contract (section 4);
-- `ResetForNextQuery`, `Free`, retained bytes.
+Today the builtin executor (Starlark, jq, `_xc`) and `ExternalRoutineEval`
+(Python) handle these differently, and the builtin executor is the faster one.
+The generic evaluator takes its machinery, so no runtime pays more than today:
+
+- **Partial selection** (a call under `CASE`, for example) uses the builtin
+  executor's `evalSelectedRows`: per-instance buffers reused across batches,
+  `UnionByMask` for fixed-width arguments, `AreaBorrowingGather` for varlena
+  arguments (long values are borrowed, not copied), and
+  `ScatterByMaskTakingArea` for the result. Today `ExternalRoutineEval`
+  allocates new vectors every batch (`NewVec` + `Union`), copies varlena
+  payloads, and scatters with `UnionOne` per row; that path is deleted.
+- **Constant work per batch when no row is removed.** The evaluator checks the
+  selection and the arguments' NULL bitmaps a word at a time, and allocates
+  nothing per batch. Today `ExternalRoutineEval` walks every row to build
+  `selectedRows`, and per batch rebuilds the statement context from a map,
+  re-attaches the execution group, and allocates the call tuple, the
+  `Invocation` and the `SecurityFrame`. For Python that is noise next to a
+  round trip; for a C function at about 1 ns per row it would double the cost.
+  Per-statement state is built once, by the runtime's `Bind`; per-call
+  identity (the group epoch) is a counter.
+- **STRICT NULL handling depends on the runtime**, declared at `Bind`:
+  - native: NULL rows are not removed. The function handles them in its own
+    loop (a batch function), or the generated wrapper skips rows with a NULL
+    argument and marks the result NULL (a scalar function, 9.3). No copy.
+  - remote: NULL rows are removed before the call, so they do not cross the
+    wire, with the same gather and scatter as partial selection.
+  - in-process: Starlark and jq are called on NULL input; a STRICT function
+    in a future in-process language would be handled as for remote.
 
 ## 3. The remote runtime and its protocol
 
@@ -198,11 +251,12 @@ definition is a new function to the server.
 
 **Several return values.** Since #34714 a routine may return several values
 (`RETURNS (t1, ..., tN)`), and a call selects one with `value_index`, so
-`f(x).1` and `f(x).2` are two calls. In version 2 a call returns all N values,
-one Arrow column each, which are the call's N outputs (`out[0..N-1]`); the
-evaluator takes the value it needs. Sharing one call between `f(x).1` and
-`f(x).2` over the same rows is then possible, but it is a planner change
-outside this RFC.
+`f(x).1` and `f(x).2` are two calls. Today the worker computes every value and
+ships only the selected one. In version 2 the open payload lists the outputs
+the call site wants (`want`, from `Bind`); the server ships exactly those, one
+Arrow column each, and the CN decodes only those. `f(x).k` therefore ships
+one column, as today. Sharing one call between `f(x).1` and `f(x).2` over the
+same rows would want both; that is a planner change outside this RFC.
 
 Code artifacts stay content-addressed blobs that the CN resolves and ships;
 what a blob means is the server's business.
@@ -225,7 +279,10 @@ The split payload and the new actions are protocol version 2. The CN uses
 version 2 when the server advertises it. The Python worker of this release
 serves both 1 and 2, so the worker can be upgraded before the CNs. The CN of
 this release speaks 2 only; it refuses a worker that does not advertise 2,
-with a message that names the worker version needed.
+with a message that names the worker version needed and says to upgrade
+workers first. The embedded worker role (`[python-udf-worker]` in
+mo-service) upgrades with its binary; an external worker (the Docker image)
+must be upgraded before the CNs.
 
 ### 3.5 Language neutrality, tested
 
@@ -272,6 +329,11 @@ output buffers. `EvalWithoutResultReusing` copies into an mpool vector, because
 
 The remaining copy is the Flight serialization itself.
 
+The views and Arrow buffers the remote runtime builds from its inputs are
+per-instance and reused across batches; `NativeView`'s clean copy of a
+shifted read-only NULL bitmap goes into a reused per-instance buffer. Nothing
+is allocated per batch on this path that today's path does not allocate.
+
 **Selection.** Compaction and scatter run only when rows are removed. Then
 they are needed: the server must not see unselected rows.
 
@@ -296,11 +358,29 @@ fingerprint; the old children age out.
   the exchange ends. Acquisition stays non-blocking.
 - **Live children**: P per worker (default 2 × H), and a per-account cap so
   one tenant's idle children cannot fill the pool.
+- **Worker memory**: an idle Python child with pyarrow imported is about
+  38 MB resident, and its watchdog about 8 MB (measured with pyarrow 24.0.0;
+  shared library pages are counted in each). At P = 2 × H that is about 1.8 GB
+  on a 20-CPU host and 5.9 GB at 64 CPUs before any user state, where today at
+  most 8 children exist, briefly. So the pool has a memory budget,
+  `pool-memory` (default 25% of the worker's memory limit: its cgroup limit,
+  else the host's memory): the worker reads each child's resident size from
+  `/proc/<pid>/statm` after each call, and while the total is over the
+  budget it retires idle children, least recently used first. A child whose
+  resident size exceeds `child-memory` (default 2 GiB) after a call is retired
+  instead of returned to the pool.
 - **The CN side**: each CN bounds its active calls (K, today a constant 8).
-  The worker advertises H in `GetCapabilities`, and K defaults to H. When
-  several CNs share one worker, their K values must be set so that they add
-  up to at most H; otherwise the extra calls fail with `RESOURCE_EXHAUSTED`,
-  as they do today.
+  The worker advertises H in `GetCapabilities`, and K defaults to H. Until the
+  CN has the worker's capabilities, and after the worker restarts until it
+  has them again, K is 8. When several CNs share one worker, their K values
+  must be set so that they add up to at most H; otherwise the extra calls
+  fail with `RESOURCE_EXHAUSTED`, as they do today.
+- **CN memory**: a call in flight may hold a result of up to 256 MiB, so a
+  larger K raises the CN's worst case (2 GiB at K = 8; 16 GiB at K = 64). A
+  CN-wide budget on result bytes held by remote calls,
+  `max-inflight-result-bytes` (default 2 GiB, today's worst case), bounds it
+  whatever K is: a call that would exceed it waits for budget before it
+  starts, within its deadline, instead of failing.
 
 To run a call, the worker takes a slot, then a child: the group's own child if
 it is idle (5.4), else the most recently used idle child with the same key,
@@ -344,8 +424,10 @@ the contract and a second one is rejected ("handler burst contract changed").
 Now a FULL request starts a new call on the same child: the child checks that
 its definition fingerprint is unchanged (else it is a protocol error and the
 child is killed), reads the new call's statement context, identity, limits and
-schemas, keeps the loaded module, and resets its per-call counters. Compact
-BATCH requests stay as they are.
+schemas, keeps the loaded module, and resets its per-call counters. The
+source is sent only in the request that loads the module; a FULL request to
+a warm child carries the fingerprint and the per-call fields. Compact BATCH
+requests stay as they are.
 
 ### 5.4 Execution groups
 
@@ -356,11 +438,22 @@ it never learns that a group has ended.
 - **Affinity**: while a group is open, its calls prefer the child that served
   its previous call. The child goes back to the shared idle pool when the
   group closes or after the idle time.
-- **`CloseGroup`**: the CN sends it from `Reset`, `Free` and cancellation, and
-  on a lost connection the server closes the group itself after the idle time.
+- **`CloseGroup`**: the CN sends it from `Reset`, `Free` and cancellation. It
+  is asynchronous and best-effort: it never delays or fails the end of a
+  statement, and a failure is only logged. The group lease below is the
+  backstop.
+- **Group lease**: every call on a group renews its lease. The lease lasts at
+  least the request timeout, not the pool's idle time, so a pipeline that
+  waits on a slow upstream operator keeps its group. When a lease expires
+  (a lost `CloseGroup`, a CN that died), the server closes the group. A later
+  call on an expired group fails with a fencing error; the server never
+  recreates a group's state silently.
 - **Pinning (for #34391)**: a group that holds runtime state (a UDA handle)
   pins its child: the child does not return to the shared pool, or retire,
-  until the group closes. The slot is still released between calls.
+  until the group closes. The slot is still released between calls. Pinned
+  children cannot be evicted, so they are bounded per account (default H / 2);
+  a group that would exceed the bound fails with `RESOURCE_EXHAUSTED` before
+  it pins, instead of filling the pool for everyone.
 
 ### 5.5 What users see
 
@@ -392,15 +485,18 @@ address  = "127.0.0.1:50051"
 
 Setting both for one language is a startup error unless they agree. The
 worker's slot and pool settings (H, P, idle time, maximum age, work budget,
-memory cap) go in `[python-udf-worker]`, with the defaults above. The CN's
-existing `max-active-invocations` keeps working; left unset, it follows the
-worker's advertised H.
+`pool-memory`, `child-memory`, the pinned bound) go in `[python-udf-worker]`,
+with the defaults above. The CN's existing `max-active-invocations` keeps
+working; left unset, it follows the worker's advertised H. The CN's
+`max-inflight-result-bytes` goes in `[cn.python-udf-client]` and applies to
+every remote language.
 
 ## 7. Observability
 
 The runtime status snapshot gains, per worker: children spawned, calls served
-by a reused child, idle and active children, and retirements by reason (idle,
-age, budget, memory, error, eviction).
+by a reused child, idle, active and pinned children, the pool's resident
+memory, and retirements by reason (idle, age, budget, memory, error,
+eviction); per CN: calls waiting for the result-byte budget.
 
 ## 8. In-process runtimes: Starlark and jq
 
@@ -422,12 +518,15 @@ a NULL argument reaches the handler as `None` (Starlark) or `null` (jq).
 - `Bind`: compiles the body once per function instance and returns a
   `Callable`. `ctx` reaches the interpreter, as `runStarlark` uses it today.
 
-Inputs arrive as `xcall.Vector` and are wrapped back into read-only
-`vector.Vector` views, without a copy, so the existing readers keep working.
-The view constructor is the one phase 2 adds for the Arrow conversion;
-whichever phase lands first adds it. Outputs are the runtime's mpool vectors,
-returned by the evaluator as for the remote runtime. A function with several
-return values fills N outputs; the separate `evalMulti` paths go.
+Inputs are the evaluator's own argument vectors, passed unchanged through
+`VectorCallable` (section 1), exactly as the builtin passes them today. No
+`xcall.Vector` is built and no view is made, so there is no per-batch
+allocation, no bitmap copy, and a DICT argument is read through its
+dictionary (or flattened in place on the source vector, shared with its other
+readers) as today. Outputs are the runtime's mpool vectors, reused across
+batches and returned through `GoOutputs`. A function with several return
+values fills N outputs, as `valueOfMultiOp` does today; the separate
+`evalMulti` paths go.
 
 **Unchanged behaviour.** Both languages stay volatile and called on NULL input;
 the evaluator takes both from the runtime instead of from a builtin's
@@ -443,8 +542,8 @@ defaults, `ON UPDATE`, generated columns, functional indexes and any other
 stored plan expression). If any can hold one of the two ids, the id stays
 resolvable as an alias that binds to the new runtime.
 
-**Cost.** One `Callable` crossing per batch, against an interpreter call per
-row.
+**Cost.** One interface call per batch, against an interpreter call per row;
+the per-batch work of the evaluator is constant (section 2).
 
 ## 9. Native UDFs: `LANGUAGE LIB` and `LANGUAGE C` (#34644)
 
@@ -511,6 +610,18 @@ void    XCallFree_<name>(XCContext *ctx);
 - A long call may poll `*ctx->cancelled` and return `XC_ERR_CANCELLED`.
 - The context is SDK memory (`malloc`), so C may keep pointers into it between
   calls.
+- Lifecycle, on every path:
+  - `XCallInit_` runs once, before the first call. If it fails, its message
+    is the error, and `XCallFree_` is not called.
+  - After a successful init, `XCallFree_` runs exactly once: at statement
+    end, `Reset`, an error, a cancel, or a Go panic unwinding the operator.
+  - `XCallFree_` never overlaps a call on the same context. A cancel only
+    sets the flag; the free runs on the pipeline's goroutine after the call
+    returns.
+  - The Go hook that sets the cancel flag (`context.AfterFunc`) is stopped
+    before the context is freed.
+  - A message longer than `err_cap` is truncated; `xc_ctx_error` never writes
+    past it.
 - The SDK's kernels (`l2distance` and the test kernels) take the new parameter
   and ignore everything but `err`. `XCall_AbiInfo` reports version 2, and Go
   refuses an SDK of version 1, as it refuses any mismatched SDK today. The SDK
@@ -524,9 +635,10 @@ function, with its `XCallInit_` and `XCallFree_` found by the same suffix.
 
 Scalar functions take and return `bool`, `int8`-`int64`, `uint8`-`uint64`,
 `float32` and `float64`, as `bool`, `int8_t`-`int64_t`, `uint8_t`-`uint64_t`,
-`float` and `double`; they return one value, must be `STRICT` (the evaluator
-removes NULL rows before the call) and cannot report errors. Anything else is
-written as a batch function.
+`float` and `double`; they return one value, must be `STRICT` (the wrapper
+skips rows with a NULL argument and marks the result NULL; nothing is
+copied) and cannot report errors. Anything else is written as a batch
+function.
 
 ### 9.2 Loading a library (`LIB`)
 
@@ -581,7 +693,10 @@ state is serialised by a lock in the shim.
   result. It is specialised by the classes of its inputs: a CONST argument is
   read once, outside the loop; a DICT argument is read through its codes. One
   variant is compiled per class pattern seen, on demand, so the loop has no
-  class branch per row.
+  class branch per row. STRICT: when no argument has a NULL (its bitmap is
+  empty), the loop has no NULL test; otherwise the wrapper ORs the
+  arguments' NULL bitmaps a word at a time, skips the rows set there and
+  marks them NULL in the result.
 
 ```c
 /* generated: add_two_ints(FLAT bigint, CONST bigint) -> bigint */
@@ -599,6 +714,17 @@ int32_t XCall_jit_entry(XCContext *ctx, XCVector *in, int32_t nin,
 
 tcc does not optimise much. A heavy function belongs in a library built with
 an optimising compiler (`LIB`); the wrapper's loop costs a direct call per row.
+
+**Compiling.** `Validate` compiles the function at `CREATE FUNCTION`, so a
+syntax error is reported there; a compile at call time can then fail only for
+environmental reasons. Compiles are single-flight per cache key: pipelines
+binding the same function at once wait for one compile instead of compiling
+it in turn under libtcc's lock. A failed compile is not cached.
+
+**libtcc missing.** If `libtcc.so` cannot be opened, mo-service still starts.
+`LANGUAGE C` and scalar `LIB` functions report that the C compiler is
+unavailable, at `CREATE FUNCTION` and at call time; batch `LIB` functions,
+which need no compiler, keep working.
 
 ### 9.4 Code cache
 
@@ -642,6 +768,17 @@ silicon) is to be verified in phase 5. Where it cannot, `LANGUAGE C` and scalar
 
 # Testing
 
+**Regression gates.** Every phase PR shows, against its base, equal or better
+time and CN peak memory for each existing function kind it touches, on 1M
+rows:
+
+| Kind | Cases |
+|---|---|
+| `_xc` kernels (phase 1) | all rows selected; partial selection under `CASE`; NULL arguments; DICT and CONST arguments; transfer mode (`ORDER BY` on the result) |
+| Python (phases 2 and 3) | SCALAR and VECTOR no-op; partial selection; STRICT with NULLs; DICT and CONST arguments; `f(x).k` on a 3-value function; 8 concurrent statements. Phase 2 has no pool yet and must still not regress. |
+| Starlark and jq (phase 4) | all rows selected; partial selection; NULL arguments; DICT and CONST arguments; `f(x).k` |
+| C (phase 5, no baseline) | a scalar `LIB` function against the `_xc` kernel of the same work; STRICT with and without NULLs |
+
 - **Unit, Go**: the evaluator over a fake `Callable` (selection, STRICT,
   transfer mode, reset, free); the remote runtime against the Go test server;
   the conformance suite; the config mapping, including both sections set.
@@ -651,7 +788,13 @@ silicon) is to be verified in phase 5. Where it cannot, `LANGUAGE C` and scalar
   from the CPU affinity mask, and K following the advertised H; LRU
   eviction; each retirement limit; group affinity and `CloseGroup`; a new
   statement context reaching a reused child; shutdown reaping every child; a
-  version 1 CN against the new worker.
+  version 1 CN against the new worker; the group lease (renewed per call, a
+  call on an expired group failing, never recreating state); a lost
+  `CloseGroup` not delaying the statement; the pinned-child bound; retirement
+  under `pool-memory` and `child-memory`; the source sent only on module load.
+- **Unit, CN**: K = 8 before the handshake and after a worker restart; a call
+  waiting for `max-inflight-result-bytes` and failing at its deadline; `want`
+  shipping only the wanted outputs of a several-value function.
 - **Copy budget**: a test that runs a fixed-width UDF and asserts the result
   vector is the runtime's output vector (no copy), for `Eval` and transfer
   mode.
@@ -664,15 +807,18 @@ silicon) is to be verified in phase 5. Where it cannot, `LANGUAGE C` and scalar
   an existing catalog revision keeps its fingerprint; the persisted-expression
   check of section 8.
 - **Native UDFs**: batch and scalar handlers, in `LIB` and `C`; every scalar
-  type; CONST and DICT inputs (one variant per class pattern); NULL handling
-  of a batch handler; a batch handler's error code and message in its
-  context; `XCallInit_`/`XCallFree_` called once per instance, including
-  after an error and a cancel; the cancel flag; one context per pipeline;
-  several return values; a path outside `c-lib-dir`, a missing library or symbol; a compile
-  error's text; cache reuse, idle
-  release and LRU eviction, never freeing a unit in use; the sys-account and
-  `c-udf` gates; a microbenchmark of a scalar `LIB` function over 1M rows
-  against the `_xc` kernel of the same work.
+  type; CONST and DICT inputs (one variant per class pattern); NULL handling of
+  a batch handler; a batch handler's error code and message in its context;
+  `XCallInit_`/`XCallFree_` called once per instance, including after an error
+  and a cancel; the cancel flag; one context per pipeline; several return
+  values; a path outside `c-lib-dir`, a missing library or symbol; a compile
+  error's text; cache reuse, idle release and LRU eviction, never freeing a unit
+  in use; single-flight compile; a compile error at `CREATE FUNCTION`; a failed
+  compile not cached; the STRICT wrapper with and without NULL arguments;
+  `XCallFree_` not called after a failed init and never during a call;
+  mo-service starting without `libtcc.so`, with batch `LIB` working; the
+  sys-account and `c-udf` gates; a microbenchmark of a scalar `LIB` function
+  over 1M rows against the `_xc` kernel of the same work.
 
 # Phases
 
@@ -690,9 +836,9 @@ Each phase is one PR referencing #34808.
 4. The `Runtime` interface for in-process languages; Starlark and jq on it,
    their hidden builtins and operators deleted. Depends on phase 1 only.
 5. Native UDFs, `LANGUAGE LIB` and `LANGUAGE C` (#34644): TinyCC in
-   `thirdparties`, the SDK's JIT shim, the exported helpers, the wrapper generator, the code cache, the
-   sys-account gate. Depends on phases 1 and 4 (the
-   `Runtime` interface).
+   `thirdparties`, the SDK's JIT shim, the exported helpers, the wrapper
+   generator, the code cache, the sys-account gate. Depends on phases 1 and 4
+   (the `Runtime` interface).
 
 # Decisions
 
@@ -726,6 +872,15 @@ Each phase is one PR referencing #34808.
 - The code cache is keyed by the SHA-256 definition fingerprint (9.4).
 - MO does not check a library's contents; installing correct libraries is the
   administrator's job (9.2).
+- No performance regression for Python, Starlark, jq or the `_xc` kernels, in
+  any phase; every phase PR passes the regression gates (Testing).
+- The generic evaluator uses the builtin executor's selection machinery and
+  does constant work per batch when no row is removed (section 2).
+- In-process runtimes receive the evaluator's original argument vectors
+  (`VectorCallable`); native and remote runtimes receive `[]xcall.Vector`
+  (sections 1 and 8).
+- A call site's wanted outputs are passed at `Bind`; a remote call ships only
+  those (3.2).
 
 # Alternatives considered
 
