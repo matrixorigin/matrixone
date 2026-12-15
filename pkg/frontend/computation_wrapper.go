@@ -764,6 +764,9 @@ func binaryProtocolPrepareParamKind(mysqlType defines.MysqlType) vector.PrepareP
 	case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24,
 		defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG, defines.MYSQL_TYPE_YEAR, defines.MYSQL_TYPE_BIT:
 		return vector.PrepareParamInteger
+	case defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TINY_BLOB,
+		defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB:
+		return vector.PrepareParamBinaryString
 	case defines.MYSQL_TYPE_FLOAT:
 		return vector.PrepareParamFloat32
 	case defines.MYSQL_TYPE_DOUBLE:

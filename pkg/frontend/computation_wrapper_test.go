@@ -365,6 +365,11 @@ func TestBinaryProtocolPrepareParamKind(t *testing.T) {
 		{defines.MYSQL_TYPE_DOUBLE, vector.PrepareParamFloat},
 		{defines.MYSQL_TYPE_DECIMAL, vector.PrepareParamDecimal},
 		{defines.MYSQL_TYPE_NEWDECIMAL, vector.PrepareParamDecimal},
+		{defines.MYSQL_TYPE_BLOB, vector.PrepareParamBinaryString},
+		{defines.MYSQL_TYPE_TINY_BLOB, vector.PrepareParamBinaryString},
+		{defines.MYSQL_TYPE_MEDIUM_BLOB, vector.PrepareParamBinaryString},
+		{defines.MYSQL_TYPE_LONG_BLOB, vector.PrepareParamBinaryString},
+		{defines.MYSQL_TYPE_TEXT, vector.PrepareParamNone},
 		{defines.MYSQL_TYPE_VAR_STRING, vector.PrepareParamNone},
 	} {
 		require.Equal(t, test.want, binaryProtocolPrepareParamKind(test.mysqlType), "type %v", test.mysqlType)
