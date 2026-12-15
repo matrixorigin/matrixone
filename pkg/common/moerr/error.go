@@ -128,7 +128,7 @@ const (
 	// Keep the serialized code distinct from errors already allocated on main.
 	ErrDupValueInType uint16 = 20353
 
-	ErrInvalidJSONTextInParam uint16 = 20360
+	ErrInvalidJSONTextInParam uint16 = 20366
 
 	ErrDropNonExistsTable uint16 = 20345
 

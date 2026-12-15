@@ -224,6 +224,10 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	}
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
+	columnCollations, _ := declaredColumnCollations(ctx, tableDef)
+	if columnCollations == nil {
+		columnCollations = make(map[string]string)
+	}
 
 	for _, spec := range validAlterSpecs {
 		switch option := spec.(type) {
@@ -241,6 +245,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
 				err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx)
+				delete(columnCollations, string(option.Name))
 			case tree.AlterTableDropPrimaryKey:
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 			default:
@@ -250,12 +255,20 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 			}
 		case *tree.AlterAddCol:
 			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
+			columnCollations[option.Column.Name.ColName()] = columnCollationAttribute(option.Column.Attributes)
 		case *tree.AlterTableModifyColumnClause:
 			err = ModifyColumn(cctx, alterTablePlan, option)
+			columnCollations[option.NewColumn.Name.ColName()] = columnCollationAttribute(option.NewColumn.Attributes)
 		case *tree.AlterTableChangeColumnClause:
 			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
+			delete(columnCollations, option.OldColumnName.ColName())
+			columnCollations[option.NewColumn.Name.ColName()] = columnCollationAttribute(option.NewColumn.Attributes)
 		case *tree.AlterTableRenameColumnClause:
 			err = RenameColumn(cctx, alterTablePlan, option, alterTableCtx)
+			oldName, newName := option.OldColumnName.ColName(), option.NewColumnName.ColName()
+			name := columnCollations[oldName]
+			delete(columnCollations, oldName)
+			columnCollations[newName] = name
 		case *tree.AlterTableAlterColumnClause:
 			// Changing a default does not change values already stored in the table.
 			err = alterColumn(cctx, alterTablePlan, option)
@@ -290,7 +303,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 
 	// COPY executes this SQL with the ordinary-mode internal parser, regardless
 	// of the initiating session's SQL mode.
-	createTmpDdl, _, err := constructCreateTableSQL(cctx, copyTableDef, snapshot, true, nil, true)
+	createTmpDdl, _, err := constructCreateTableSQL(cctx, copyTableDef, snapshot, true, nil, true, columnCollations)
 	if err != nil {
 		return nil, err
 	}
@@ -657,7 +670,9 @@ Loop:
 			if err != nil {
 				return plan.AlterTable_DEFAULT, err
 			}
-			if requiresRebuild {
+			// COPY rewrites rel_createsql with the new name.
+			declared, _ := declaredColumnCollations(ctx, tableDef)
+			if requiresRebuild || declared[option.OldColumnName.ColName()] != "" {
 				algorithm = plan.AlterTable_COPY
 			} else {
 				algorithm = plan.AlterTable_INPLACE
@@ -741,6 +756,13 @@ func isInplaceModifyColumn(
 		err = moerr.NewBadFieldError(
 			ctx, clause.NewColumn.Name.ColNameOrigin(), tableDef.Name)
 		return
+	}
+
+	// A declaration change must also rewrite rel_createsql.
+	declared, _ := declaredColumnCollations(ctx, tableDef)
+	before, after := declared[oCol.Name], columnCollationAttribute(clause.NewColumn.Attributes)
+	if before != after && (textCollationNeedsDDL(before) || textCollationNeedsDDL(after)) {
+		return false, nil
 	}
 
 	ok, err = positionMatched(ctx, clause.Position, tableDef, oCol)

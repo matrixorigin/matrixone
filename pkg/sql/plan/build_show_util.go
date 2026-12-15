@@ -55,7 +55,7 @@ func ConstructCreateTableSQL(
 	if ctx != nil {
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, nil)
 }
 
 func constructCreateTableSQL(
@@ -65,18 +65,22 @@ func constructCreateTableSQL(
 	useDbName bool,
 	cloneStmt *tree.CloneTable,
 	includeChecks bool,
+	columnCollations map[string]string,
 ) (string, tree.Statement, error) {
 	// CREATE LIKE and ALTER COPY reconstruct catalog metadata, not display
 	// text. Keep their SQL and parser in ordinary mode independently of
 	// the caller so ordinary-mode spellings keep their original meaning.
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "")
+	if columnCollations == nil {
+		columnCollations, _ = declaredColumnCollations(ctx.GetContext(), tableDef)
+	}
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", columnCollations)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint. This is hash input, not executable DDL: its legacy default
 // escaping must not change when SHOW CREATE becomes replayable (#31066).
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "")
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil)
 	return sql, err
 }
 
@@ -89,6 +93,7 @@ func constructCreateTableSQLWithFormat(
 	includeChecks bool,
 	legacySchemaHash bool,
 	sqlMode string,
+	columnCollations map[string]string,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
@@ -200,7 +205,12 @@ func constructCreateTableSQLWithFormat(
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
-			buf.WriteString(ColumnCharsetClause(&col.Typ))
+			name := columnCollations[col.Name]
+			if textCollationNeedsDDL(name) && supportsColumnCharset(&col.Typ) {
+				buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
+			} else {
+				buf.WriteString(ColumnCharsetClause(&col.Typ))
+			}
 		}
 
 		//-------------------------------------------------------------------------------------------------------------
@@ -1198,8 +1208,8 @@ func ColumnCharsetClause(typ *plan.Type) string {
 			return " CHARACTER SET utf8mb4 COLLATE " + name
 		}
 	}
-	if name := types.TextColumnCollationName(types.T(typ.Id), typ.Scale); name != "" {
-		return " CHARACTER SET utf8mb4 COLLATE " + name
+	if hasExplicitUTF8MB4Bin(typ) {
+		return " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
 	}
 	return ""
 }

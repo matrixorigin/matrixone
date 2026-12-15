@@ -666,11 +666,6 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	}
 
 	ddlType := plan.DataDefinition_SHOW_COLUMNS
-	var showColumnsCollation string
-	if stmt.Full {
-		showColumnsCollation = showColumnCollationSQL(ctx.GetContext(), tableDef)
-	}
-
 	columnType := "mo_show_visible_bin(col.atttyp, 3)"
 	if tableDef.IsTemporary {
 		// Temporary column metadata uses MySQL type names. ENUM labels are
@@ -697,96 +692,77 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 			" else " + fullType + " end"
 	}
 
-	var sql string
-	if accountId == catalog.System_Account {
-		mustShowTable := "col.att_relname = 'mo_database' or col.att_relname = 'mo_tables' or col.att_relname = 'mo_columns'"
-		clusterTable := ""
-		if util.TableIsClusterTable(tableDef.GetTableType()) {
-			clusterTable = fmt.Sprintf(" or col.att_relname = %s", sqlquote.String(catalogTblName))
-		}
-		accountClause := fmt.Sprintf("col.account_id = %v or (col.account_id = 0 and (%s))", accountId, mustShowTable+clusterTable)
-		sql = "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE " + columnType + " END AS `Type`, iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN tbl.relkind = 'r' and col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`,  col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND (%s) AND col.att_is_hidden = 0 ORDER BY col.attnum"
-		if stmt.Full {
-			sql = "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE " + columnType + " END AS `Type`, " + showColumnsCollation + " `Collation`, iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN tbl.relkind = 'r' and col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`,'select,insert,update,references' `Privileges`, col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND (%s) AND col.att_is_hidden = 0 ORDER BY col.attnum"
-		}
-		sql = fmt.Sprintf(sql, keyStr, MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(catalogTblName), accountClause)
-	} else {
-		sql = "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE " + columnType + " END AS `Type`, iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`,  col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND col.att_is_hidden = 0 ORDER BY col.attnum"
-		if stmt.Full {
-			sql = "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE " + columnType + " END AS `Type`, " + showColumnsCollation + " `Collation`, iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`,'select,insert,update,references' `Privileges`, col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND col.att_is_hidden = 0 ORDER BY col.attnum"
-		}
-		sql = fmt.Sprintf(sql, keyStr, MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(catalogTblName))
+	var sql strings.Builder
+	fmt.Fprintf(&sql, "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE %s END AS `Type`, ", columnType)
+	if stmt.Full {
+		fmt.Fprintf(&sql, "%s `Collation`, ", showColumnCollationSQL(ctx.GetContext(), tableDef))
 	}
+	fmt.Fprintf(&sql, "iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN ", keyStr)
+	if accountId == catalog.System_Account {
+		sql.WriteString("tbl.relkind = 'r' and ")
+	}
+	sql.WriteString("col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`, ")
+	if stmt.Full {
+		sql.WriteString("'select,insert,update,references' `Privileges`, ")
+	}
+	fmt.Fprintf(&sql, "col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND ",
+		MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(catalogTblName))
+	fmt.Fprintf(&sql, "(col.account_id = %d", accountId)
+	if accountId == catalog.System_Account {
+		sql.WriteString(" or (col.account_id = 0 and (col.att_relname = 'mo_database' or col.att_relname = 'mo_tables' or col.att_relname = 'mo_columns'")
+		if util.TableIsClusterTable(tableDef.GetTableType()) {
+			fmt.Fprintf(&sql, " or col.att_relname = %s", sqlquote.String(catalogTblName))
+		}
+		sql.WriteString("))")
+	}
+	sql.WriteString(") AND col.att_is_hidden = 0 ORDER BY col.attnum")
 
 	if stmt.Where != nil {
-		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType)
+		return returnByWhereAndBaseSQL(ctx, sql.String(), stmt.Where, ddlType)
 	}
 
 	if stmt.Like != nil {
 		// append filter [AND ma.attname like stmt.Like] to WHERE clause
 		likeExpr := stmt.Like
 		likeExpr.Left = tree.NewUnresolvedColName("attname")
-		return returnByLikeAndSQL(ctx, sql, likeExpr, ddlType)
+		return returnByLikeAndSQL(ctx, sql.String(), likeExpr, ddlType)
 	}
 
-	return returnByRewriteSQL(ctx, sql, ddlType)
+	return returnByRewriteSQL(ctx, sql.String(), ddlType)
 }
 
-// SHOW uses the column's catalog selector first. For older text columns that
-// have no selector, the original CREATE may retain an explicit declaration.
 func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
-	defaultName := "utf8_bin"
-	var declarations strings.Builder
-	createSQL := strings.ToLower(table.Createsql)
-	if strings.Contains(createSQL, "collate") || strings.Contains(createSQL, "like") {
-		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, table.Createsql, 1)
-		if err == nil {
-			defer stmt.Free()
-			if create, ok := stmt.(*tree.CreateTable); ok {
-				name := enumCreateTableDefault(create.Options).collation
-				if create.IsAsLike {
-					// LIKE copies the source table default in catalog metadata.
-					if fallback := table.EnumUnsupportedDefault; fallback != nil {
-						name = fallback.Collation
-					} else {
-						name = types.EnumCollationName(table.DefaultCharset)
-					}
-				}
-				if name != "" {
-					defaultName = strings.ToLower(name)
-					if defaultName == "utf8_general_ci" {
-						defaultName = "utf8mb4_general_ci"
-					}
-				}
-				for _, def := range create.Defs {
-					col, ok := def.(*tree.ColumnTableDef)
-					if !ok {
-						continue
-					}
-					for _, attr := range col.Attributes {
-						if collate, ok := attr.(*tree.AttributeCollate); ok {
-							fmt.Fprintf(&declarations, " when %s then %s",
-								sqlquote.String(col.Name.ColNameOrigin()), sqlquote.String(strings.ToLower(collate.Collate)))
-						}
-					}
-				}
+	declared, collation := declaredColumnCollations(ctx, table)
+	var expr strings.Builder
+	for _, col := range table.Cols {
+		if col.Hidden || (!supportsColumnCharset(&col.Typ) && !isEnumOrSetPlanType(&col.Typ)) {
+			continue
+		}
+		name := declared[col.Name]
+		if name == "" {
+			name = collation
+		}
+		if name == "" {
+			switch {
+			case hasExplicitUTF8MB4Bin(&col.Typ):
+				name = "utf8mb4_bin"
+			case isEnumOrSetPlanType(&col.Typ):
+				name = types.EnumCollationName(col.Typ.EnumCollation)
 			}
 		}
+		if name == "" {
+			name = "utf8_bin"
+		}
+		if expr.Len() == 0 {
+			expr.WriteString("case col.attname")
+		}
+		fmt.Fprintf(&expr, " when %s then %s", sqlquote.String(col.GetOriginCaseName()), sqlquote.String(name))
 	}
-	fallback := sqlquote.String(defaultName)
-	unmarkedText := fallback
-	if declarations.Len() != 0 {
-		unmarkedText = "case col.attname" + declarations.String() + " else " + fallback + " end"
+	if expr.Len() == 0 {
+		return "cast(null as varchar)"
 	}
-	// Released ENUM and SET columns may have no collation selector.
-	// SET uses BIGINT UNSIGNED with a domain. Geometry also uses attr_enum.
-	return "case internal_column_character_set(col.atttyp) when 0 then " + unmarkedText +
-		" when 1 then 'utf8mb4_bin' when 2 then 'utf8mb4_bin'" +
-		" when 3 then 'utf8mb4_general_ci' when 5 then 'utf8mb4_unicode_ci'" +
-		" when 6 then 'utf8mb4_0900_ai_ci'" +
-		" else case when mo_show_visible_bin(col.atttyp, 2) = 'ENUM' or " +
-		"(mo_show_visible_bin(col.atttyp, 2) = 'BIGINT UNSIGNED' and length(col.attr_enum) > 0)" +
-		" then " + fallback + " else null end end"
+	expr.WriteString(" else null end")
+	return expr.String()
 }
 
 func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Plan, error) {

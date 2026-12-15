@@ -71,10 +71,14 @@ CREATE TABLE collations (
 b1 TINYBLOB, b2 BLOB, b3 MEDIUMBLOB, b4 LONGBLOB,
 fixed_bytes BINARY(4), bytes VARBINARY(8), i INT, d DOUBLE,
 day_col DATE, dt DATETIME, doc JSON,
-explicit_unicode VARCHAR(10) COLLATE utf8mb4_unicode_ci,
+`pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci,
 explicit_general ENUM('a','b') COLLATE utf8mb4_general_ci,
+explicit_enum_bin ENUM('a','b') COLLATE utf8mb4_bin,
+explicit_set_general SET('a','b') COLLATE utf8mb4_general_ci,
 explicit_set SET('a','b') COLLATE utf8mb4_bin,
 explicit_0900 CHAR(4) COLLATE utf8mb4_0900_ai_ci,
+explicit_general_text TEXT COLLATE utf8mb4_general_ci,
+explicit_bin TEXT COLLATE utf8mb4_bin,
 t1 TINYTEXT, t2 TEXT, t3 MEDIUMTEXT, t4 LONGTEXT
 ) COLLATE utf8mb4_bin;
 SHOW FULL COLUMNS FROM collations;
@@ -90,35 +94,50 @@ d    DOUBLE(0)    null    YES        null        select,insert,update,references
 day_col    DATE(0)    null    YES        null        select,insert,update,references
 dt    DATETIME(0)    null    YES        null        select,insert,update,references
 doc    JSON(0)    null    YES        null        select,insert,update,references
-explicit_unicode    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 explicit_general    ENUM('a','b')    utf8mb4_general_ci    YES        null        select,insert,update,references
+explicit_enum_bin    ENUM('a','b')    utf8mb4_bin    YES        null        select,insert,update,references
+explicit_set_general    SET('a','b')    utf8mb4_general_ci    YES        null        select,insert,update,references
 explicit_set    SET('a','b')    utf8mb4_bin    YES        null        select,insert,update,references
 explicit_0900    CHAR(4)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
+explicit_general_text    TEXT(0)    utf8mb4_general_ci    YES        null        select,insert,update,references
+explicit_bin    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
 t1    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
 t2    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
 t3    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
 t4    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
+SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = 'db9' AND TABLE_NAME = 'collations' AND COLUMN_NAME IN ('pct%s', 'b2')
+ORDER BY COLUMN_NAME;
+COLUMN_NAME    CHARACTER_SET_NAME    COLLATION_NAME
+b2    null    null
+pct%s    utf8    utf8_bin
 CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE utf8mb4_unicode_ci;
 SHOW FULL COLUMNS FROM inherited_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
 v    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
-ALTER TABLE inherited_collation ADD COLUMN a VARCHAR(10) COLLATE utf8mb4_general_ci;
+ALTER TABLE inherited_collation ADD COLUMN a VARCHAR(10) COLLATE utf8mb4_general_ci,
+ADD COLUMN u VARCHAR(10) COLLATE utf8mb4_unicode_ci;
+ALTER TABLE inherited_collation MODIFY COLUMN v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci;
+ALTER TABLE inherited_collation RENAME COLUMN u TO u_renamed;
 SHOW FULL COLUMNS FROM inherited_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-v    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+v    VARCHAR(12)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
 t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 a    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
+u_renamed    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 CREATE TABLE copied_collation LIKE inherited_collation;
 SHOW FULL COLUMNS FROM copied_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-v    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+v    VARCHAR(12)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
 t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 a    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
-CREATE TEMPORARY TABLE temp_floats (d DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
+u_renamed    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+CREATE TEMPORARY TABLE temp_floats (`pct%s` DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
 DESC temp_floats;
 Field    Type    Null    Key    Default    Extra    Comment
-d    double    YES        null
+pct%s    double    YES        null
 f    float    YES        null
 p    float    YES        null
 s    double(8,2)    YES        null

@@ -30,20 +30,30 @@ CREATE TABLE collations (
   b1 TINYBLOB, b2 BLOB, b3 MEDIUMBLOB, b4 LONGBLOB,
   fixed_bytes BINARY(4), bytes VARBINARY(8), i INT, d DOUBLE,
   day_col DATE, dt DATETIME, doc JSON,
-  explicit_unicode VARCHAR(10) COLLATE utf8mb4_unicode_ci,
+  `pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci,
   explicit_general ENUM('a','b') COLLATE utf8mb4_general_ci,
+  explicit_enum_bin ENUM('a','b') COLLATE utf8mb4_bin,
+  explicit_set_general SET('a','b') COLLATE utf8mb4_general_ci,
   explicit_set SET('a','b') COLLATE utf8mb4_bin,
   explicit_0900 CHAR(4) COLLATE utf8mb4_0900_ai_ci,
+  explicit_general_text TEXT COLLATE utf8mb4_general_ci,
+  explicit_bin TEXT COLLATE utf8mb4_bin,
   t1 TINYTEXT, t2 TEXT, t3 MEDIUMTEXT, t4 LONGTEXT
 ) COLLATE utf8mb4_bin;
 SHOW FULL COLUMNS FROM collations;
+SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = 'db9' AND TABLE_NAME = 'collations' AND COLUMN_NAME IN ('pct%s', 'b2')
+ORDER BY COLUMN_NAME;
 CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE utf8mb4_unicode_ci;
 SHOW FULL COLUMNS FROM inherited_collation;
-ALTER TABLE inherited_collation ADD COLUMN a VARCHAR(10) COLLATE utf8mb4_general_ci;
+ALTER TABLE inherited_collation ADD COLUMN a VARCHAR(10) COLLATE utf8mb4_general_ci,
+  ADD COLUMN u VARCHAR(10) COLLATE utf8mb4_unicode_ci;
+ALTER TABLE inherited_collation MODIFY COLUMN v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci;
+ALTER TABLE inherited_collation RENAME COLUMN u TO u_renamed;
 SHOW FULL COLUMNS FROM inherited_collation;
 CREATE TABLE copied_collation LIKE inherited_collation;
 SHOW FULL COLUMNS FROM copied_collation;
-CREATE TEMPORARY TABLE temp_floats (d DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
+CREATE TEMPORARY TABLE temp_floats (`pct%s` DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
 DESC temp_floats;
 DROP TEMPORARY TABLE temp_floats;
 

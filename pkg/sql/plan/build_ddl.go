@@ -140,6 +140,14 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) strin
 				}
 			}()
 			if len(statements) == 1 {
+				if create, ok := statements[0].(*tree.CreateTable); ok && create.IsAsLike {
+					// The rewritten statement contains the source column declarations.
+					for _, def := range stmt.Defs {
+						if col, ok := def.(*tree.ColumnTableDef); ok && columnCollationAttribute(col.Attributes) != "" {
+							return canonicalCreateTableSQL(stmt)
+						}
+					}
+				}
 				return rootSQL
 			}
 		}
@@ -1020,6 +1028,7 @@ func buildCreateTable(
 			true,
 			cloneStmt,
 			recoveredLegacyChecks,
+			nil,
 		)
 		if err != nil {
 			return nil, err

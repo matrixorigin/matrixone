@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -362,12 +361,13 @@ func TestShowTemporaryColumnsFloatingPointTypes(t *testing.T) {
 	addMockShowTable(t, mock, "temp_float", "__mo_tmp_physical_temp_float", true, "")
 	table := mock.ctxt.tables["temp_float"]
 	table.Cols = append(table.Cols,
-		&ColDef{Name: "d", Typ: plan.Type{Id: int32(types.T_float64), Scale: -1}},
+		&ColDef{Name: "pct%s", Typ: plan.Type{Id: int32(types.T_float64), Scale: -1}},
 		&ColDef{Name: "f", Typ: plan.Type{Id: int32(types.T_float32), Width: 16, Scale: -1}},
 		&ColDef{Name: "scaled", Typ: plan.Type{Id: int32(types.T_float64), Width: 8, Scale: 2}},
 	)
 	temporary, err := runOneStmt(mock, t, "desc temp_float")
 	require.NoError(t, err)
+	require.True(t, queryContainsStringLiteral(temporary.GetQuery(), "pct%s"))
 	permanent, err := runOneStmt(mock, t, "desc nation")
 	require.NoError(t, err)
 	for _, typeName := range []string{"double", "float", "double(8,2)"} {
@@ -699,31 +699,33 @@ func TestShowTablesAdmissionDowngradeDuringPlanning(t *testing.T) {
 }
 
 func TestShowColumnsDeclaredCollation(t *testing.T) {
-	for _, tc := range []struct {
-		createSQL string
-		want      string
-	}{
-		{"CREATE TABLE t (c VARCHAR(8))", "utf8_bin"},
-		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8mb4_bin", "utf8mb4_bin"},
-		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8mb4_general_ci", "utf8mb4_general_ci"},
-		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8_general_ci", "utf8mb4_general_ci"},
-		{"CREATE TABLE t (c TEXT) COLLATE utf8mb4_unicode_ci", "utf8mb4_unicode_ci"},
-		{"CREATE TABLE t (c TEXT) COLLATE utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"},
-	} {
-		require.Contains(t, showColumnCollationSQL(t.Context(), &TableDef{Createsql: tc.createSQL}), "when 0 then "+sqlquote.String(tc.want), tc.createSQL)
+	mock := NewMockOptimizer(false)
+	addMockShowTable(t, mock, "collations", "collations", false, "")
+	table := mock.ctxt.tables["collations"]
+	table.Createsql = "CREATE TABLE collations (`Pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci, " +
+		"c CHAR(8), b BLOB, e ENUM('a') COLLATE utf8mb4_bin) COLLATE utf8mb4_general_ci"
+	table.Cols = []*ColDef{
+		{Name: "pct%s", OriginName: "Pct%s", Typ: plan.Type{Id: int32(types.T_varchar), Scale: types.UTF8MB4BinColumnScale}},
+		{Name: "c", Typ: plan.Type{Id: int32(types.T_char), Scale: types.UTF8MB4BinColumnScale}},
+		{Name: "b", Typ: plan.Type{Id: int32(types.T_blob)}},
+		{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "a", EnumCollation: types.EnumCollationUTF8Bin}},
 	}
-	legacy := showColumnCollationSQL(t.Context(), &TableDef{
-		Createsql: "CREATE TABLE t (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, b BLOB) COLLATE utf8mb4_bin",
-	})
-	require.Contains(t, legacy, "when 0 then case col.attname when 'c' then 'utf8mb4_unicode_ci' else 'utf8mb4_bin' end")
-	require.Contains(t, legacy, "mo_show_visible_bin(col.atttyp, 2) = 'BIGINT UNSIGNED' and length(col.attr_enum) > 0")
-	require.Contains(t, legacy, "then 'utf8mb4_bin' else null end end")
-	copied := showColumnCollationSQL(t.Context(), &TableDef{
-		Createsql:              "CREATE TABLE copied LIKE source",
-		EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Collation: "utf8mb4_unicode_ci"},
-	})
-	require.Contains(t, copied, "when 0 then 'utf8mb4_unicode_ci'")
+	require.Equal(t, "case col.attname when 'Pct%s' then 'utf8mb4_unicode_ci' when 'c' then 'utf8mb4_general_ci' when 'e' then 'utf8mb4_bin' else null end",
+		showColumnCollationSQL(t.Context(), table))
+	built, err := runOneStmt(mock, t, "show full columns from collations")
+	require.NoError(t, err)
+	require.True(t, queryContainsStringLiteral(built.GetQuery(), "Pct%s"))
+	require.True(t, queryContainsStringLiteral(built.GetQuery(), "utf8mb4_unicode_ci"))
 
+	table.Createsql = "CREATE TABLE collations (`Pct%s` VARCHAR(10), c CHAR(8), b BLOB, e ENUM('a'))"
+	table.Cols[1].Typ.Scale = 0
+	table.Cols[3].Typ.EnumCollation = types.EnumCollationGeneralCI
+	require.Equal(t, "case col.attname when 'Pct%s' then 'utf8mb4_bin' when 'c' then 'utf8_bin' when 'e' then 'utf8mb4_general_ci' else null end",
+		showColumnCollationSQL(t.Context(), table))
+
+	table.Createsql = "CREATE TABLE collations LIKE source"
+	table.EnumUnsupportedDefault = &plan.EnumUnsupportedDefault{Collation: "utf8mb4_0900_ai_ci"}
+	require.Contains(t, showColumnCollationSQL(t.Context(), table), "when 'c' then 'utf8mb4_0900_ai_ci'")
 }
 
 func TestStrToDateRuntimeFormatType(t *testing.T) {
