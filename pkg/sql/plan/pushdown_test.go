@@ -212,6 +212,66 @@ func pushdownFilterVisitCount(builder *QueryBuilder) int {
 	return visits
 }
 
+func TestGroupingKeyFilterEvaluation(t *testing.T) {
+	for _, tc := range []struct {
+		key, predicate string
+		push           bool
+	}{
+		{"rand()", "x < 0.5", false},
+		{"rand()", "k = 2", true},
+		{"rand()", "k = 2 and x < 0.5", true},
+		{"rand()", "k = 2 or x < 0.5", false},
+		{"now()", "k = 2", true},
+		{"lastval()", "k = 2", false},
+		{"cast(nextval('s') as signed)", "x <= 2", false},
+		{"cast(nextval('s') as signed)", "k = 2", false},
+		{"abs(n_regionkey)", "k = 2", true},
+		{"abs(n_regionkey)", "x = cast(currval('s') as signed)", false},
+		{"abs(n_regionkey)", "cast(nextval('s') as signed) <= 2", false},
+	} {
+		t.Run(tc.key+"/"+tc.predicate, func(t *testing.T) {
+			q, err := runOneStmt(NewMockOptimizer(true), t, "select k,x from (select distinct n_regionkey k, "+
+				tc.key+" x from nation) d where "+tc.predicate)
+			require.NoError(t, err)
+			query := q.GetQuery()
+			scan := onlyTableScanBelow(t, query, query.Nodes[query.Steps[0]])
+			require.Equal(t, tc.push, len(scan.FilterList) != 0)
+		})
+	}
+}
+
+func TestPrimaryKeyGroupingMustEvaluateKeys(t *testing.T) {
+	for _, tc := range []struct {
+		key, suffix, aggregate, predicate string
+		group                             bool
+	}{
+		{"n_nationkey", "", "count(*)", "k = 2", false},
+		{"n_nationkey", " limit 1", "count(*)", "k = 2", true},
+		{"n_regionkey", "", "count(*)", "k = 2", true},
+		{"n_nationkey", "", "count(*)", "x = currval('s')", true},
+		{"n_nationkey", "", "max(if(x = lastval(), k, 0))", "k = 2", true},
+	} {
+		stmt := "select " + tc.aggregate + " from (select distinct " + tc.key + " k, nextval('s') x from nation" + tc.suffix + ") d where " + tc.predicate
+		p, err := runOneStmt(NewMockOptimizer(true), t, stmt)
+		require.NoError(t, err)
+		q := p.GetQuery()
+		n := q.Nodes[q.Steps[0]]
+		evaluations := 0
+		for {
+			if containsFilterFunction(n.ProjectList, "nextval") || containsFilterFunction(n.GroupBy, "nextval") {
+				evaluations++
+				require.Equal(t, tc.group, n.NodeType == plan.Node_AGG, stmt)
+			}
+			if len(n.Children) == 0 {
+				break
+			}
+			n = q.Nodes[n.Children[0]]
+		}
+		require.Equal(t, 1, evaluations, stmt)
+		require.Empty(t, n.FilterList, stmt)
+	}
+}
+
 func TestPushdownFiltersSkipsEmptyDeduction(t *testing.T) {
 	for _, joinType := range []plan.Node_JoinType{
 		plan.Node_INNER, plan.Node_SEMI, plan.Node_RIGHT,

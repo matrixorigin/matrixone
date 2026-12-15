@@ -15,8 +15,6 @@
 package function
 
 import (
-	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -31,7 +29,6 @@ import (
 	"fmt"
 	"hash"
 	"hash/crc32"
-	"io"
 	"math"
 	"math/bits"
 	"net"
@@ -1017,9 +1014,8 @@ func JsonUnquote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 	return opUnaryBytesToStrWithErrorCheck(ivecs, result, proc, length, fSingle, selectList)
 }
 
-// QuoteString quotes a string for use in SQL statements
-// Escapes single quotes by doubling them, backslashes, and control characters
-func QuoteString(str string) string {
+// Preserve v4.2.9 rune decoding and escaping for stored expressions.
+func quoteStringLegacy(str string) string {
 	var result strings.Builder
 	result.WriteByte('\'')
 
@@ -1056,12 +1052,64 @@ func QuoteString(str string) string {
 	return result.String()
 }
 
-func Quote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+// QuoteLegacy propagates SQL NULL via opUnaryBytesToBytes. STRICT is
+// function-wide and cannot be set for newly bound QUOTE calls.
+func QuoteLegacy(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	return opUnaryBytesToBytes(ivecs, result, proc, length, func(v []byte) []byte {
 		str := functionUtil.QuickBytesToStr(v)
-		quoted := QuoteString(str)
+		quoted := quoteStringLegacy(str)
 		return functionUtil.QuickStrToBytes(quoted)
 	}, selectList)
+}
+
+// QuoteString quotes a byte string as a MySQL SQL literal.
+func QuoteString(str string) string {
+	var quoted strings.Builder
+	quoted.Grow(len(str) + 2)
+	quoted.WriteByte('\'')
+	for i := 0; i < len(str); i++ {
+		b := str[i]
+		switch b {
+		case '\'', '\\':
+			quoted.WriteByte('\\')
+			quoted.WriteByte(b)
+		case 0:
+			quoted.WriteString("\\0")
+		case 0x1a:
+			quoted.WriteString("\\Z")
+		default:
+			quoted.WriteByte(b)
+		}
+	}
+	quoted.WriteByte('\'')
+	return quoted.String()
+}
+
+func Quote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if selectList != nil && selectList.IgnoreAllRow() {
+		rs.SetNullResult(uint64(length))
+		return nil
+	}
+
+	input := vector.GenerateFunctionStrParameter(ivecs[0])
+	for row := uint64(0); row < uint64(length); row++ {
+		value, isNull := input.GetStrValue(row)
+		if selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(row) {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+			continue
+		}
+		quoted := "NULL"
+		if !isNull {
+			quoted = QuoteString(functionUtil.QuickBytesToStr(value))
+		}
+		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(quoted), false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func StAsText(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -6017,73 +6065,6 @@ func VecFromBase64[T types.ArrayElement](parameters []*vector.Vector, result vec
 	return nil
 }
 
-// Uncompress: UNCOMPRESS(string) - Uncompresses a string compressed by COMPRESS()
-// Reads 4-byte length, then decompresses the rest
-func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		data, null := source.GetStrValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Check minimum length (4 bytes for length + at least 1 byte for compressed data)
-		if len(data) < 5 {
-			// Not a valid compressed string, return NULL
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Read 4-byte length (little-endian)
-		originalLen := binary.LittleEndian.Uint32(data[0:4])
-		compressed := data[4:]
-
-		// Decompress using zlib (flate)
-		reader := flate.NewReader(bytes.NewReader(compressed))
-		decompressed := make([]byte, originalLen)
-		n, err := reader.Read(decompressed)
-		reader.Close()
-
-		if err != nil && err != io.EOF {
-			// Decompression failed, return NULL
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Check if we got the expected length
-		if uint32(n) != originalLen {
-			// Length mismatch, return NULL
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if err := rs.AppendBytes(decompressed, false); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 func Length(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	return opUnaryStrToFixed[int64](ivecs, result, proc, length, strLength, selectList)
 }
@@ -7196,7 +7177,7 @@ func UTCTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 	}
 	rs.TempSetType(types.New(types.T_datetime, 0, scale))
 
-	resultValue := types.UnixNanoToTimestamp(proc.GetUnixTime()).ToDatetime(time.UTC).TruncateToScale(scale)
+	resultValue := types.UnixNanoToTimestamp(proc.GetUnixTime()).ToDatetime(time.UTC).TruncateToScaleWithoutRounding(scale)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := rs.Append(resultValue, false); err != nil {
 			return err
