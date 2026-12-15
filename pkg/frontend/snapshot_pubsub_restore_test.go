@@ -387,11 +387,153 @@ func TestRestorePublicationsRejectsMissingTarget(t *testing.T) {
 	bh.init()
 	bh.sql2result[getAccountIdNamesSql] = newMrsForRestoreStringRows(nil, nil)
 	pub := &pubsub.PubInfo{PubAccountId: 1, PubAccountName: "publisher", PubName: "p"}
-	require.ErrorContains(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}), "target account publisher does not exist")
+	require.ErrorContains(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}, nil), "target account publisher does not exist")
 	require.Equal(t, []string{getAccountIdNamesSql}, bh.executedSQLs)
 	failure := errors.New("account lookup failed")
 	bh.sql2err[getAccountIdNamesSql] = failure
-	require.ErrorIs(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}), failure)
+	require.ErrorIs(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}, nil), failure)
+}
+
+func TestCheckAccountPublicationRestoreGeneration(t *testing.T) {
+	const historical = getAllPubInfoSql + " {MO_TS = 42} where account_id = 10 order by pub_name"
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result[historical] = newMrsForSqlForGetPubs([][]interface{}{
+		{int64(10), "publisher", "p", "app", uint64(300), "*", "subscriber", "", nil, uint64(2), uint64(0), ""},
+	})
+	ctx := t.Context()
+	require.NoError(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "clone", 10, 20, true, 42))
+	require.NoError(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "publisher", 10, 10, true, 42))
+	require.Empty(t, bh.executedSQLs)
+
+	require.ErrorContains(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "publisher", 10, 20, true, 42),
+		"cannot restore publication p: publisher account identity changed")
+	require.Equal(t, []string{historical}, bh.executedSQLs)
+	require.Equal(t, []uint32{0}, bh.executionAccountIDs)
+
+	bh.sql2result[historical] = newMrsForSqlForGetPubs(nil)
+	require.NoError(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "publisher", 10, 0, false, 42))
+	bh.sql2err[historical] = context.Canceled
+	require.ErrorIs(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "publisher", 10, 0, false, 42), context.Canceled)
+}
+
+func TestPrepareAccountPublicationRestoreValidatesHistoricalGrant(t *testing.T) {
+	const historical = getAllPubInfoSql + " {MO_TS = 42} where account_id = 10 order by pub_name"
+	const historicalDB = "select datname from mo_catalog.mo_database {MO_TS = 42} where account_id = 10 and dat_id = 300 and datname = 'app'"
+	const historicalSubscriber = "select account_id from mo_catalog.mo_account {MO_TS = 42} where account_name = 'subscriber'"
+	const subscriberLock = "select account_id from mo_catalog.mo_account where account_id in (30)"
+	current := fmt.Sprintf(getPubInfoSql, 10) + " order by update_time desc, created_time desc"
+
+	for _, tc := range []struct {
+		name       string
+		scope      string
+		dbExists   bool
+		subscriber bool
+		oldID      int64
+		lockErr    error
+		wantErr    string
+		wantSQL    []string
+	}{
+		{"all subscribers", pubsub.AccountAll, true, false, 0, nil, "",
+			[]string{historical, getAccountIdNamesSql, historicalDB, current}},
+		{"matching subscriber", "subscriber", true, true, 30, nil, "",
+			[]string{historical, getAccountIdNamesSql, historicalDB, historicalSubscriber, subscriberLock, current}},
+		{"database outside publisher", "subscriber", false, true, 30, nil, "historical database is outside the account restore",
+			[]string{historical, getAccountIdNamesSql, historicalDB}},
+		{"missing subscriber", "subscriber", true, false, 30, nil, "subscriber account subscriber no longer exists",
+			[]string{historical, getAccountIdNamesSql, historicalDB}},
+		{"recreated subscriber", "subscriber", true, true, 31, nil, "subscriber account subscriber identity changed",
+			[]string{historical, getAccountIdNamesSql, historicalDB, historicalSubscriber}},
+		{"canceled while locking", "subscriber", true, true, 30, context.Canceled, "",
+			[]string{historical, getAccountIdNamesSql, historicalDB, historicalSubscriber, subscriberLock}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			bh.sql2result[historical] = newMrsForSqlForGetPubs([][]interface{}{
+				{int64(10), "publisher", "p", "app", uint64(300), "*", tc.scope, "", nil, uint64(2), uint64(0), ""},
+			})
+			bh.sql2result[historicalDB] = newMrsForRestoreStringRows(nil, nil)
+			bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts(nil)
+			bh.sql2result[current] = newMrsForSqlForGetPubs(nil)
+			if tc.dbExists {
+				bh.sql2result[historicalDB] = newMrsForRestoreStringRows([]string{"datname"}, [][]interface{}{{"app"}})
+			}
+			if tc.subscriber {
+				bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
+					{int64(30), "subscriber", "open", uint64(1), nil},
+				})
+			}
+			bh.sql2result[historicalSubscriber] = newMrsForRestoreStringRows([]string{"account_id"}, [][]interface{}{{tc.oldID}})
+			mockPublicationTargetRows(bh, 30)
+			bh.sql2err[subscriberLock] = tc.lockErr
+
+			pubs, err := prepareAccountPublicationRestore(t.Context(), bh, 10, 10, 42)
+			switch {
+			case tc.lockErr != nil:
+				require.ErrorIs(t, err, tc.lockErr)
+				require.Empty(t, pubs)
+			case tc.wantErr != "":
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, pubs)
+			default:
+				require.NoError(t, err)
+				require.Len(t, pubs, 1)
+				require.Equal(t, "p", pubs[0].PubName)
+				require.Equal(t, tc.scope, pubs[0].SubAccountsStr)
+			}
+			require.Equal(t, tc.wantSQL, bh.executedSQLs)
+		})
+	}
+}
+
+func TestPrepareAccountPublicationRestoreTracksQuerySources(t *testing.T) {
+	const historical = getAllPubInfoSql + " {MO_TS = 42} where account_id = 10 order by pub_name"
+	const historicalDB = "select datname from mo_catalog.mo_database {MO_TS = 42} where account_id = 10 and dat_id = 300 and datname = 'app'"
+	current := fmt.Sprintf(getPubInfoSql, 10) + " order by update_time desc, created_time desc"
+
+	definition := pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion,
+		ID:      "fddc9123-3f05-4c09-a397-39dfa4413731",
+		SQL:     "select a from t",
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "a"}},
+	}
+	encoded, err := json.Marshal(definition)
+	require.NoError(t, err)
+	definition.Unavailable = true
+	definition.SQL = "select a from unavailable"
+	definition.Sources = []pubsub.QueryPublicationSource{{Name: "unavailable", LogicalID: 2}}
+	encodedUnavailable, err := json.Marshal(definition)
+	require.NoError(t, err)
+
+	bh := &backgroundExecTest{}
+	bh.init()
+	rows := [][]any{
+		{int64(10), "publisher", "live", "app", uint64(300), "", pubsub.AccountAll, "", nil, uint64(2), uint64(0), "", false, pubsub.PublicationScopeQuery, string(encoded)},
+		{int64(10), "publisher", "stale", "app", uint64(300), "", pubsub.AccountAll, "", nil, uint64(2), uint64(0), "", false, pubsub.PublicationScopeQuery, string(encodedUnavailable)},
+		{int64(10), "publisher", "tables", "app", uint64(300), "other", pubsub.AccountAll, "", nil, uint64(2), uint64(0), "", false, pubsub.PublicationScopeTables, nil},
+	}
+	bh.sql2result[historical] = &MysqlResultSet{Columns: make([]Column, len(rows[0])), Data: rows}
+	bh.sql2result[historicalDB] = newMrsForRestoreStringRows([]string{"datname"}, [][]any{{"app"}})
+	bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts(nil)
+	bh.sql2result[current] = newMrsForSqlForGetPubs(nil)
+
+	ctx := trackQueryPublicationRestore(t.Context())
+	pubs, err := prepareAccountPublicationRestore(ctx, bh, 10, 20, 42)
+	require.NoError(t, err)
+	require.Empty(t, pubs)
+	require.Empty(t, bh.executedSQLs)
+	require.Empty(t, queryPublicationRestoreState(ctx).needed)
+
+	pubs, err = prepareAccountPublicationRestore(ctx, bh, 10, 10, 42)
+	require.NoError(t, err)
+	require.Len(t, pubs, 3)
+	require.True(t, pubs[0].IsQuery())
+	require.Equal(t, string(encoded), pubs[0].QueryDefinition)
+	require.True(t, pubs[1].QueryUnavailable)
+	require.Equal(t, "other", pubs[2].TablesStr)
+	require.Equal(t, map[queryPublicationRestoreSource]struct{}{{account: 10, db: "app", table: "t"}: {}}, queryPublicationRestoreState(ctx).needed)
 }
 
 // Test_recreatePublicationsAfterDbRestoreTS pins #30610: a snapshot-time
