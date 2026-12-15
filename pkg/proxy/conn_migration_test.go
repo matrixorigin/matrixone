@@ -596,71 +596,130 @@ func TestSuccessfulSetMigrationOrder(t *testing.T) {
 	})
 }
 
-func TestLegacySetMigrationPreservesUserVariableDependencies(t *testing.T) {
+func TestLegacySetMigrationPreservesDependencies(t *testing.T) {
+	const (
+		emptyMode     = "SET sql_mode=''"
+		ansiMode      = "SET sql_mode='ANSI_QUOTES'"
+		wait100       = "SET wait_timeout=100"
+		wait200       = "SET wait_timeout=200"
+		readWait      = "SET interactive_timeout=@@session.wait_timeout"
+		computedWait  = "SET wait_timeout=100+100"
+		readZone      = "SET time_zone=@tz"
+		migrationInit = "/* cloud_nonuser */ set transferred=1;"
+	)
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
 	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
-		const mode = "SET sql_mode=''"
-		source := []string{"SET @a=0", mode, "SET @a=1", "SET @b=@a", mode, "SET @a=1"}
-		cc.tun = &tunnel{}
-		for _, stmt := range source {
-			trackSetForTest(t, cc, stmt)
-			cc.tun.trackServerResponse(makeOKPacket(8))
-		}
+		for _, tc := range []struct {
+			name                    string
+			source, raw, systemOnly []string
+		}{
+			{
+				name:       "user variable read across equivalent mode",
+				source:     []string{"SET @a=0", emptyMode, "SET @a=1", "SET @b=@a", emptyMode, "SET @a=1"},
+				raw:        []string{"SET @a=0", emptyMode, "SET @a=1", "SET @b=@a", "SET @a=1"},
+				systemOnly: []string{emptyMode},
+			},
+			{
+				name:   "user variable read before a repeated write",
+				source: []string{"SET @a=1", "SET @b=@a", "SET @a=2", "SET @a=1"},
+				raw:    []string{"SET @a=1", "SET @b=@a", "SET @a=2", "SET @a=1"},
+			},
+			{
+				name:       "system assignment reads a user variable",
+				source:     []string{"SET @tz='+01:00'", readZone, "SET @tz='+02:00'", readZone},
+				raw:        []string{"SET @tz='+01:00'", readZone, "SET @tz='+02:00'", readZone},
+				systemOnly: []string{readZone, readZone},
+			},
+			{
+				name:       "system variable read across equivalent mode",
+				source:     []string{ansiMode, wait100, wait200, readWait, "SET sql_mode='ANSI_QUOTES,ANSI_QUOTES'", wait200},
+				raw:        []string{ansiMode, wait100, wait200, readWait, wait200},
+				systemOnly: []string{ansiMode, wait100, wait200, readWait, wait200},
+			},
+			{
+				name:       "repeated computed RHS",
+				source:     []string{computedWait, wait100, computedWait},
+				raw:        []string{computedWait, wait100, computedWait},
+				systemOnly: []string{computedWait, wait100, computedWait},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cc.migration = migration{}
+				cc.tun = &tunnel{}
+				for _, stmt := range tc.source {
+					trackSetForTest(t, cc, stmt)
+					cc.tun.trackServerResponse(makeOKPacket(8))
+				}
+				require.Equal(t, tc.raw, cc.migration.setVarStmts)
+				require.Equal(t, tc.systemOnly, cc.migration.systemSetVarStmts)
 
-		local, remote := net.Pipe()
-		defer remote.Close()
-		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
-		defer sc.Close()
-		info := &pb.MigrateConnFromResponse{
-			Principal:                     &pb.MigrateSessionPrincipal{},
-			LastAffectedRows:              7,
-			LastInsertIDExported:          true,
-			UserLevelLockReleaseSupported: true,
+				local, remote := net.Pipe()
+				defer remote.Close()
+				sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
+				defer sc.Close()
+				info := &pb.MigrateConnFromResponse{
+					Principal:                     &pb.MigrateSessionPrincipal{},
+					LastAffectedRows:              7,
+					LastInsertIDExported:          true,
+					UserLevelLockReleaseSupported: true,
+				}
+				require.NoError(t, cc.migrateConnTo(sc, info))
+				require.Equal(t, append([]string{migrationInit}, tc.raw...), sc.statements)
+			})
 		}
-		require.NoError(t, cc.migrateConnTo(sc, info))
-		// The first SET @a=1 must execute before SET @b=@a so @b sees 1.
-		require.Equal(t, []string{
-			"/* cloud_nonuser */ set transferred=1;",
-			"SET @a=0", mode, "SET @a=1", "SET @b=@a", "SET @a=1",
-		}, sc.statements)
 	})
 }
 
 func TestSetJournalSQLModeEquivalentPoolInit(t *testing.T) {
 	const first = "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
-	const reordered = "SET SESSION sql_mode=' NO_BACKSLASH_ESCAPES , ansi_quotes '"
-	const zone = "SET time_zone='+00:00'"
+	const reordered = "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES ,ansi_quotes '"
+	const duplicates = "SET SESSION sql_mode='ANSI_QUOTES,ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
+	const scopedZone = "SET @@session.time_zone='+00:00'"
 	for _, tc := range []struct {
-		name string
-		zone bool
+		name        string
+		stmts, want []string
 	}{
-		{name: "mode only"},
-		{name: "mode and time zone", zone: true},
+		{"equivalent mode only", []string{first, reordered, duplicates}, []string{first}},
+		{"equivalent mode and scoped time zone", []string{first, scopedZone, reordered, scopedZone, duplicates, scopedZone}, []string{first, scopedZone}},
+		{"autocommit and scoped time zone", []string{"SET autocommit = 1", scopedZone}, []string{"SET autocommit = 1", scopedZone}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cc := &clientConn{tun: &tunnel{}}
 			for range 50 {
-				for _, stmt := range []string{first, reordered} {
+				for _, stmt := range tc.stmts {
 					trackSetForTest(t, cc, stmt)
 					cc.tun.trackServerResponse(makeOKPacket(8))
-					if tc.zone {
-						trackSetForTest(t, cc, zone)
-						cc.tun.trackServerResponse(makeOKPacket(8))
-					}
 				}
 			}
-			want := []string{first}
-			wantBytes := len(first)
-			if tc.zone {
-				want = append(want, zone)
-				wantBytes += len(zone)
+			var wantBytes int
+			for _, stmt := range tc.want {
+				wantBytes += len(stmt)
 			}
-			require.Equal(t, want, cc.migration.setVarStmts)
-			require.Equal(t, want, cc.migration.systemSetVarStmts)
+			require.Equal(t, tc.want, cc.migration.setVarStmts)
+			require.Equal(t, tc.want, cc.migration.systemSetVarStmts)
 			require.Equal(t, 2*wantBytes, cc.migration.journalBytes)
 			require.False(t, cc.tun.journalIncomplete.Load())
 		})
 	}
+}
+
+func TestSetJournalRejectedSQLMode(t *testing.T) {
+	const valid = "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
+	const invalid = "NO_BACKSLASH_ESCAPES , ansi_quotes "
+	_, err := frontend.CanonicalSQLMode(invalid)
+	require.Error(t, err)
+
+	cc := &clientConn{tun: &tunnel{}}
+	trackSetForTest(t, cc, valid)
+	cc.tun.trackServerResponse(makeOKPacket(8))
+	trackSetForTest(t, cc, "SET SESSION sql_mode='"+invalid+"'")
+	cc.tun.trackServerResponse(makeErrPacket(8))
+
+	require.False(t, cc.tun.hasUntransferableClientState())
+	require.True(t, cc.tun.journalIncomplete.Load())
+	require.Equal(t, []string{valid}, cc.migration.setVarStmts)
+	require.Equal(t, []string{valid}, cc.migration.systemSetVarStmts)
+	require.Equal(t, 2*len(valid), cc.migration.journalBytes)
 }
 
 func TestQueryServiceMigrateToCarriesTypedUserVariables(t *testing.T) {

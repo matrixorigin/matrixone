@@ -260,8 +260,8 @@ type setVarEvent struct {
 	// Only the target's system-assignment filter may replay systemStmt,
 	// after it installs the evaluated user variables.
 	systemStmt string
-	// User-variable reads and writes bound the journal's deduplication window.
-	usesUserVars bool
+	// Only literal system assignments can participate in deduplication.
+	orderingBarrier bool
 	// A change of SQL mode controls how subsequent journal entries parse.
 	changesSQLMode bool
 	literalSQLMode bool
@@ -270,32 +270,24 @@ type setVarEvent struct {
 
 // makeSetVarEvent creates an event with TypeSetVar type.
 func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
+	alternateTokens := strings.ContainsAny(stmt, "\\\"") && setHasAlternateTokens(stmt, mode)
 	e := &setVarEvent{
-		baseEvent:      baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
-		stmt:           stmt,
-		systemStmt:     systemSetSQL(stmt, parsed.Assignments, mode),
-		usesUserVars:   setUsesUserVariables(stmt, mode),
-		changesSQLMode: setsSQLMode(parsed),
+		baseEvent:       baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
+		stmt:            stmt,
+		systemStmt:      systemSetSQL(stmt, parsed.Assignments, mode),
+		orderingBarrier: alternateTokens || !isLiteralSystemSet(parsed),
+		// A different token layout can also hide a sql_mode assignment.
+		changesSQLMode: alternateTokens || setsSQLMode(parsed),
 	}
 	// Only a single, mode-independent literal assignment is idempotent.
 	// Expressions, mixed writes and escaped strings can change on replay.
-	if e.changesSQLMode && len(parsed.Assignments) == 1 && !strings.Contains(stmt, "\\") {
+	if e.changesSQLMode && !e.orderingBarrier && len(parsed.Assignments) == 1 && !strings.Contains(stmt, "\\") {
 		a := parsed.Assignments[0]
 		v, ok := a.Value.(*tree.NumVal)
 		e.literalSQLMode = !a.Global && ok && v.ValType == tree.P_char
 		if e.literalSQLMode {
-			// Compare mode sets after a successful CN response, where peers
-			// may differ in how they accept spaces around individual names.
-			value := v.String()
-			if strings.Contains(value, " ") {
-				tokens := strings.Split(value, ",")
-				for i := range tokens {
-					tokens[i] = strings.Trim(tokens[i], " ")
-				}
-				value = strings.Join(tokens, ",")
-			}
 			var err error
-			e.sqlModeValue, err = frontend.CanonicalSQLMode(value)
+			e.sqlModeValue, err = frontend.CanonicalSQLMode(v.String())
 			e.literalSQLMode = err == nil
 		}
 	}
@@ -319,29 +311,60 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 	return e
 }
 
-func setUsesUserVariables(sql, mode string) bool {
-	if !strings.Contains(sql, "@") {
-		return false
-	}
-	modes := []mysql.SQLModeFlags{mysql.ParseSQLModeFlags(mode)}
-	if strings.ContainsAny(sql, "\\\"") {
-		modes = journalQuoteModes[:]
-	}
-	for _, flags := range modes {
-		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, flags)
-		for {
-			token, _ := scanner.Scan()
-			if token == mysql.AT_ID || token == '@' {
-				mysql.PutScanner(scanner)
-				return true
+func isLiteralSystemSet(set *tree.SetVar) bool {
+	for _, a := range set.Assignments {
+		if !a.System {
+			return false
+		}
+		switch v := a.Value.(type) {
+		case *tree.NumVal, *tree.DefaultVal:
+			continue
+		case *tree.UnaryExpr:
+			if _, ok := v.Expr.(*tree.NumVal); ok && (v.Op == tree.UNARY_PLUS || v.Op == tree.UNARY_MINUS) {
+				continue
 			}
-			if token == mysql.LEX_ERROR || token == 0 || token == mysql.EofChar() {
-				break
+		case *tree.UnresolvedName:
+			// The parser represents bare OFF as a name. The CN reads it as text.
+			if v.NumParts == 1 && !v.Star && strings.EqualFold(v.ColName(), "off") {
+				continue
 			}
 		}
-		mysql.PutScanner(scanner)
+		return false
+	}
+	return true
+}
+
+// An alternate quote mode can expose @ writes or @@ reads inside a
+// parsed literal. Matching token boundaries preserves the AST's proof
+// that any @@ tokens belong to literal system assignment targets.
+func setHasAlternateTokens(sql, mode string) bool {
+	parsedMode := mysql.ParseSQLModeFlags(mode)
+	for _, alternateMode := range journalQuoteModes {
+		if alternateMode != parsedMode && !sameSetTokens(sql, parsedMode, alternateMode) {
+			return true
+		}
 	}
 	return false
+}
+
+func sameSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) bool {
+	parsed := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, parsedMode)
+	defer mysql.PutScanner(parsed)
+	alternate := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, alternateMode)
+	defer mysql.PutScanner(alternate)
+	for {
+		token, value := parsed.Scan()
+		otherToken, otherValue := alternate.Scan()
+		if token != otherToken || parsed.Pos != alternate.Pos || (token != mysql.STRING && value != otherValue) {
+			return false
+		}
+		switch token {
+		case mysql.LEX_ERROR:
+			return false
+		case 0, mysql.EofChar():
+			return true
+		}
+	}
 }
 
 func setsSQLMode(set *tree.SetVar) bool {

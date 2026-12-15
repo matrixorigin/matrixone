@@ -234,44 +234,77 @@ func TestQueryJournalAlternateQuoteModes(t *testing.T) {
 	}
 }
 
-func TestSetJournalUserVariableClassification(t *testing.T) {
+func TestSetJournalOrderingBarrierClassification(t *testing.T) {
 	for _, tc := range []struct {
-		sql          string
-		usesUserVars bool
+		sql             string
+		orderingBarrier bool
 	}{
 		{"SET @a=1", true},
 		{"SET time_zone=CONCAT(@hours, ':00')", true},
 		{"SET @@session.time_zone=@zone", true},
+		{"SET interactive_timeout=@@session.wait_timeout", true},
+		{"SET wait_timeout=100, @@session.interactive_timeout=@@session.wait_timeout", true},
+		{"SET wait_timeout=100+100", true},
+		{"SET wait_timeout=ABS(200)", true},
+		{"SET wait_timeout=(SELECT 200)", true},
+		{"SET optimizer_hints=some_name", true},
+		{"SET NAMES utf8mb4", true},
 		{`SET optimizer_hints='C:\', time_zone=@zone, optimizer_hints='#fff'`, true},
+		{`SET optimizer_hints='C:\', wait_timeout=@@session.interactive_timeout, optimizer_hints='#fff'`, true},
+		{`SET optimizer_hints="C:\", wait_timeout=@@session.interactive_timeout, optimizer_hints="#fff"`, true},
+		{`SET optimizer_hints='C:\', @@session.wait_timeout=100+100, optimizer_hints='#fff'`, true},
+		{"SET autocommit=ON", false},
+		{"SET autocommit=off", false},
+		{"SET autocommit=true", false},
+		{"SET autocommit=FALSE", false},
+		{"SET wait_timeout=DEFAULT", false},
+		{"SET wait_timeout=+200, @@session.interactive_timeout=-1", false},
 		{"SET @@session.time_zone='+00:00'", false},
+		{"SET time_zone='+00:00', wait_timeout=200", false},
 		{"SET optimizer_hints='@value' /* @comment */", false},
+		{`SET @@session.optimizer_hints='a\qb @@session.wait_timeout'`, false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			event, consumed := makeEvent(makeSimplePacket(tc.sql), nil)
 			require.False(t, consumed)
 			require.IsType(t, &setVarEvent{}, event)
-			require.Equal(t, tc.usesUserVars, event.(*setVarEvent).usesUserVars)
+			require.Equal(t, tc.orderingBarrier, event.(*setVarEvent).orderingBarrier)
 		})
 	}
 }
 
 func TestSetJournalCanonicalSQLMode(t *testing.T) {
-	const canonical = "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"
-	for _, mode := range []string{
-		canonical,
-		"NO_BACKSLASH_ESCAPES,ANSI_QUOTES",
-		" NO_BACKSLASH_ESCAPES , ansi_quotes ",
-		"no_backslash_escapes,ANSI_QUOTES,ansi_quotes",
+	const both = "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"
+	for _, tc := range []struct {
+		mode, canonical string
+		valid           bool
+	}{
+		{both, both, true},
+		{"NO_BACKSLASH_ESCAPES,ansi_quotes", both, true},
+		{"NO_BACKSLASH_ESCAPES , ansi_quotes ", "", false},
+		{" NO_BACKSLASH_ESCAPES,ansi_quotes", "", false},
+		{"no_backslash_escapes ,ANSI_QUOTES,ansi_quotes ", both, true},
+		{"ANSI_QUOTES,ANSI_QUOTES", "ANSI_QUOTES", true},
+		{"", "", true},
 	} {
-		sql := fmt.Sprintf("SET SESSION sql_mode='%s'", mode)
-		event, consumed := makeEvent(makeSimplePacket(sql), nil)
-		require.False(t, consumed)
-		require.IsType(t, &setVarEvent{}, event)
-		set := event.(*setVarEvent)
-		require.True(t, set.literalSQLMode)
-		require.Equal(t, canonical, set.sqlModeValue)
-		require.Equal(t, sql, set.stmt)
-		require.Equal(t, sql, set.systemStmt)
+		t.Run(fmt.Sprintf("%q", tc.mode), func(t *testing.T) {
+			canonical, err := frontend.CanonicalSQLMode(tc.mode)
+			if tc.valid {
+				require.NoError(t, err)
+				require.Equal(t, tc.canonical, canonical)
+			} else {
+				require.Error(t, err)
+			}
+			sql := fmt.Sprintf("SET SESSION sql_mode='%s'", tc.mode)
+			event, consumed := makeEvent(makeSimplePacket(sql), nil)
+			require.False(t, consumed)
+			require.IsType(t, &setVarEvent{}, event)
+			set := event.(*setVarEvent)
+			require.Equal(t, tc.valid, set.literalSQLMode)
+			require.Equal(t, tc.canonical, set.sqlModeValue)
+			require.Equal(t, sql, set.stmt)
+			require.Equal(t, sql, set.systemStmt)
+		})
 	}
 }
 

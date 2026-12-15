@@ -794,18 +794,18 @@ func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 	if e.changesSQLMode {
 		// Unrelated SETs do not end a mode interval. Expressions and
 		// mixed assignments cannot establish a known literal mode.
-		if !e.usesUserVars && e.literalSQLMode && m.sqlModeKnown && m.sqlModeValue == e.sqlModeValue && (c.tun == nil || !c.tun.journalIncomplete.Load()) {
+		if !e.orderingBarrier && e.literalSQLMode && m.sqlModeKnown && m.sqlModeValue == e.sqlModeValue && (c.tun == nil || !c.tun.journalIncomplete.Load()) {
 			return
 		}
 		m.sqlModeKnown, m.sqlModeValue = e.literalSQLMode, e.sqlModeValue
 	}
 	rawMap, systemMap := m.setVarStmtMap, m.systemSetVarStmtMap
-	if e.changesSQLMode || e.usesUserVars {
+	if e.changesSQLMode || e.orderingBarrier {
 		// Keep earlier writes ahead of any SET that can observe them.
 		clear(m.setVarStmtMap)
 		clear(m.systemSetVarStmtMap)
 	}
-	if e.usesUserVars {
+	if e.orderingBarrier {
 		rawMap, systemMap = nil, nil
 	}
 	m.journalBytes += recordSetVarStmt(&m.setVarStmts, rawMap, e.stmt)
@@ -823,7 +823,7 @@ func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 // Return only newly retained bytes. Moving a duplicate is size-neutral.
 func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string) int {
 	if _, ok := stmtMap[stmt]; ok {
-		// An identical statement before the last mode change must stay put.
+		// An identical statement before the last ordering barrier must stay put.
 		for i := len(*stmts) - 1; i >= 0; i-- {
 			if (*stmts)[i] == stmt {
 				copy((*stmts)[i:], (*stmts)[i+1:])
