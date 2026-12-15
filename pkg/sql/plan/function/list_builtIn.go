@@ -77,6 +77,25 @@ func wkbConstructor(id int, fn executeLogicOfOverload) FuncNew {
 	}
 }
 
+func versionedCompressBuiltin() FuncNew {
+	legacy := compressionBuiltin(COMPRESS, compressLegacy)
+	current := compressionBuiltin(COMPRESS, Compress)
+	// The first four ordinals are already stored in bound schema expressions.
+	const firstZlib = 4
+	for i := range current.Overloads {
+		current.Overloads[i].overloadId += firstZlib
+	}
+	current.Overloads = append(legacy.Overloads, current.Overloads...)
+	current.checkFn = func(overloads []overload, inputs []types.Type) checkResult {
+		result := fixedTypeMatch(overloads[firstZlib:], inputs)
+		if result.status == succeedMatched || result.status == succeedWithCast {
+			result.idx += firstZlib
+		}
+		return result
+	}
+	return current
+}
+
 func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
 	// Overload order is part of the catalog format.
 	inputs := [...]types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob}
@@ -3438,7 +3457,7 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	compressionBuiltin(COMPRESS, Compress),
+	versionedCompressBuiltin(),
 	compressionBuiltin(UNCOMPRESS, Uncompress),
 	compressionBuiltin(COMPRESS_V2, CompressV2),
 	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),

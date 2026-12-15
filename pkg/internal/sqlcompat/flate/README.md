@@ -1,21 +1,18 @@
 # Released 4.2 DEFLATE encoder
 
-SQL `COMPRESS()` (function ID 387, overloads 0–3) emits MySQL framing for
-nonempty input. It writes a little-endian uint32 input length, a zlib stream,
-and a trailing dot when the stream ends in a space. Empty input returns an
-empty result. `UNCOMPRESS()` also reads legacy 4.2 frames, which stored
-the same length prefix followed by raw DEFLATE.
-`pkg/sql/plan/function/func_compress_test.go` uses this vendored encoder
-solely to generate fixtures for that legacy read fallback.
-
-Recomputing an existing generated column or rebuilding an index that
-depends on `COMPRESS()` can produce different bytes from the stored 4.2
-value or index key. Existing compressed values remain readable.
+Persisted COMPRESS expressions with function ID 387 and overloads 0–3
+(varchar, char, text, blob) use this released raw DEFLATE encoder. Preserve
+their exact length-prefixed bytes for CHECK predicates and generated keys.
+Fresh SQL binds the same input types to 387/4–7 and writes MySQL zlib frames
+with a little-endian length prefix and a trailing dot if the stream ends in
+a space. Empty input produces an empty result for these new overloads.
+UNCOMPRESS (388/0–3) reads both formats. Before supporting an upgrade from
+this release to main, reserve 387/4–7 on main with the same semantics.
 
 The writer files are from the official Go 1.26.4 `src/compress/flate`.
 The source headers record their upstream files. This package keeps
 the default level 6 algorithm and the write, close and reset operations
-used by the tests. The writer emits non-final data blocks and finishes with
+used by persisted expressions. The writer emits non-final data blocks and finishes with
 the upstream empty stored block. `limits.go` carries two declarations
 from `inflate.go`. The Go license and patent grant are in the parent
 directory. SQL decoding uses the standard library reader.

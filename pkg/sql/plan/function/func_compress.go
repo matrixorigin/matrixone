@@ -19,16 +19,25 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"io"
+	"math"
 
 	flatev2 "github.com/klauspost/compress/flate"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	releasedflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type sqlDeflateWriter interface {
 	io.WriteCloser
 	Reset(io.Writer)
+}
+
+// Persisted COMPRESS 387/0..3 must reproduce the released 4.2 bytes.
+func compressLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return compressVector(parameters, result, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
+		return releasedflate.NewWriter(dst), nil
+	})
 }
 
 // CompressV2 writes raw DEFLATE using the published V2 encoder and level.

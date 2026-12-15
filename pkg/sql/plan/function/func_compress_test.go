@@ -19,26 +19,16 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"io"
-	"math"
 	"math/rand"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	releasedflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
-
-// Generate released frames solely to exercise the legacy read path.
-func compressLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	return compressVector(parameters, result, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
-		return releasedflate.NewWriter(dst), nil
-	})
-}
 
 // Digests generated independently using Go 1.26.4 compress/flate and
 // klauspost/compress v1.18.7 level 6, each with the SQL length prefix.
@@ -203,11 +193,15 @@ func TestSQLCompressionOverloadContract(t *testing.T) {
 		{"compress_v2", 639, standard},
 		{"uncompress_v2", 640, standard},
 	} {
-		require.Len(t, allSupportedFunctions[function.id].Overloads, 4)
+		offset := 0
+		if function.id == COMPRESS {
+			offset = 4
+		}
+		require.Len(t, allSupportedFunctions[function.id].Overloads, offset+4)
 		for i, oid := range function.args {
 			f, err := GetFunctionByName(t.Context(), function.name, []types.Type{oid.ToType()})
 			require.NoError(t, err)
-			id := encodeOverloadID(function.id, int32(i))
+			id := encodeOverloadID(function.id, int32(i+offset))
 			require.Equal(t, id, f.GetEncodedOverloadID())
 			require.Equal(t, types.T_blob.ToType(), f.GetReturnType())
 			registered, ok := GetFunctionByIdWithoutError(id)
@@ -232,6 +226,13 @@ func TestReleasedCompressionOverloads(t *testing.T) {
 		require.True(t, ok)
 		encode, _, _, _ := encoder.GetExecuteMethod()
 		encoded := compressionResult(t, proc, encode, input)
+		require.Equal(t, []byte(releasedRepeatAFrame), encoded.GetBytesAt(0))
+		fresh, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, i+4))
+		require.True(t, ok)
+		require.Equal(t, encoder.args, fresh.args)
+		writeZlib, _, _, _ := fresh.GetExecuteMethod()
+		encoded = compressionResult(t, proc, writeZlib, input)
+		require.Equal(t, []byte{40, 0, 0, 0, 0x78}, encoded.GetBytesAt(0)[:5])
 		raw, err := mysqlUncompress(encoded.GetBytesAt(0), types.MaxBlobLen)
 		require.NoError(t, err)
 		require.Equal(t, input.GetBytesAt(0), raw)
