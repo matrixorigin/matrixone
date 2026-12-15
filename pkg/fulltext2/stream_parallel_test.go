@@ -17,6 +17,8 @@ package fulltext2
 import (
 	"encoding/binary"
 	"errors"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,27 +125,79 @@ func TestStreamParallelMatchesSerial(t *testing.T) {
 	}
 }
 
+// The consumer fails while every worker is still inside its first segment: the error stops
+// them mid-segment, no later segment is visited and emit is not called again.
 func TestStreamParallelEmitErrorStopsWorkers(t *testing.T) {
 	idx := buildStreamIndex(t)
-	idx.threadsSearch = 4
+	const workers = 4
+	perSeg := 50 * streamBatch
 	boom := errors.New("consumer closed")
 	var calls atomic.Int32
 	emit := func(o *vectorindex.SearchOutput) error {
 		calls.Add(1)
 		return boom
 	}
-	var visits atomic.Int32
-	err := idx.streamSegments(newStreamSink(idx, false, nil, emit), 4, func(s *streamSink, si int) {
+	var visits, pushed atomic.Int64
+	err := idx.streamSegments(newStreamSink(idx, false, nil, emit), workers, func(s *streamSink, si int) {
 		visits.Add(1)
-		for i := 0; i < 3 && !s.done(); i++ {
+		for i := 0; i < perSeg && !s.done(); i++ {
 			s.pushPk(idx.segments[si], 0, 1)
+			pushed.Add(1)
 		}
 	})
 	require.ErrorIs(t, err, boom)
 	require.Equal(t, int32(1), calls.Load(), "emit is not called after it fails")
-	after := visits.Load()
-	time.Sleep(20 * time.Millisecond)
-	require.Equal(t, after, visits.Load(), "a worker ran after the stream returned")
+	// Before the first emit fails, the workers fill at most the queue, the batch being
+	// emitted and one batch each.
+	// No segment is finished, so a worker that went on to another one would exceed this.
+	require.LessOrEqual(t, visits.Load(), int64(workers), "a worker went on to another segment")
+	require.LessOrEqual(t, pushed.Load(), int64((2*workers+2)*streamBatch))
+}
+
+// Closing the consumer's done channel stops a walk that has not filled a batch yet, on one
+// worker and on several: the stream returns errStreamStopped, emits nothing and visits no
+// further segment.
+func TestStreamCancelStopsSparseWalk(t *testing.T) {
+	for _, workers := range []int{1, 4} {
+		idx := buildStreamIndex(t)
+		done := make(chan struct{})
+		idx.streamDone = done
+		var calls atomic.Int32
+		emit := func(o *vectorindex.SearchOutput) error {
+			calls.Add(1)
+			PutColumnBuffer(o.Keys)
+			return nil
+		}
+		var abort atomic.Bool
+		t.Cleanup(func() { abort.Store(true) })
+		started := make(chan struct{}, len(idx.segments))
+		var visits atomic.Int64
+		errc := make(chan error, 1)
+		go func() {
+			errc <- idx.streamSegments(newStreamSink(idx, false, nil, emit), workers, func(s *streamSink, si int) {
+				visits.Add(1)
+				started <- struct{}{}
+				for i := 0; !s.done() && !abort.Load(); i++ {
+					if i < 5 {
+						s.pushPk(idx.segments[si], 0, 1)
+					}
+					runtime.Gosched()
+				}
+			})
+		}()
+		for range workers {
+			<-started
+		}
+		close(done)
+		select {
+		case err := <-errc:
+			require.ErrorIs(t, err, errStreamStopped, "workers=%d", workers)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("workers=%d: the walk did not stop", workers)
+		}
+		require.Zero(t, calls.Load(), "workers=%d", workers)
+		require.Equal(t, int64(workers), visits.Load(), "workers=%d", workers)
+	}
 }
 
 func TestStreamParallelWorkerPanicIsRaised(t *testing.T) {
@@ -164,6 +218,9 @@ func TestStreamParallelSlowConsumerBlocksWorkers(t *testing.T) {
 	const workers = 3
 	perSeg := 3 * streamBatch
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	var pushed, emitted atomic.Int64
 	emit := func(o *vectorindex.SearchOutput) error {
 		<-release
@@ -171,24 +228,22 @@ func TestStreamParallelSlowConsumerBlocksWorkers(t *testing.T) {
 		PutColumnBuffer(o.Keys)
 		return nil
 	}
-	done := make(chan error, 1)
+	errc := make(chan error, 1)
 	go func() {
-		done <- idx.streamSegments(newStreamSink(idx, false, nil, emit), workers, func(s *streamSink, si int) {
+		errc <- idx.streamSegments(newStreamSink(idx, false, nil, emit), workers, func(s *streamSink, si int) {
 			for i := 0; i < perSeg && !s.done(); i++ {
 				s.pushPk(idx.segments[si], 0, 1)
 				pushed.Add(1)
 			}
 		})
 	}()
-	last := int64(-1)
-	for last != pushed.Load() {
-		last = pushed.Load()
-		time.Sleep(50 * time.Millisecond)
-	}
-	bound := int64((2*workers + 1) * streamBatch)
-	require.LessOrEqual(t, last, bound, "workers kept producing while the consumer was blocked")
-	close(release)
-	require.NoError(t, <-done)
+	// With emit blocked, the workers stop at one batch in emit, a full queue and one batch
+	// each blocked in its send: every worker is then inside the push that filled its batch.
+	blocked := int64((2*workers+1)*streamBatch - workers)
+	require.Eventually(t, func() bool { return pushed.Load() >= blocked }, 10*time.Second, time.Millisecond)
+	require.Equal(t, blocked, pushed.Load(), "workers kept producing while the consumer was blocked")
+	unblock()
+	require.NoError(t, <-errc)
 	require.Equal(t, int64(len(idx.segments)*perSeg), emitted.Load())
 }
 

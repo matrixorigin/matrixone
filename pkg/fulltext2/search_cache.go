@@ -119,6 +119,7 @@ type Fulltext2Search struct {
 func (s *Fulltext2Search) queryIndex(rt vectorindex.RuntimeConfig) *Index {
 	idx := *s.idx
 	idx.threadsSearch = int(rt.NThreads)
+	idx.streamDone = rt.EmitDone
 	return &idx
 }
 

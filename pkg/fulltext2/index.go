@@ -60,6 +60,8 @@ type Index struct {
 	// a copy that carries its own value (Fulltext2Search.queryIndex). 0 means use
 	// GOMAXPROCS (vectorindex.GetConcurrency). Any value yields identical results.
 	threadsSearch int
+	// streamDone is the query's RuntimeConfig.EmitDone, set on the same per-query copy.
+	streamDone <-chan struct{}
 
 	// tokenFilters is the token_filter analyzer chain (currently "stop"), baked here
 	// once at Load from the index's TableConfig. It is applied ONLY on the BM25

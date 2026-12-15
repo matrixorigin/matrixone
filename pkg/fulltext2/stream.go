@@ -362,20 +362,8 @@ func (idx *Index) streamWorkers() int {
 // emit; a slow consumer blocks the workers. An emit or worker error stops every worker;
 // a worker panic is re-raised by fanOut after the consumer has stopped.
 func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *streamSink, si int)) error {
-	if workers <= 1 || len(idx.segments) <= 1 {
-		for si := range idx.segments {
-			visit(sink, si)
-			if sink.err != nil {
-				return sink.err
-			}
-		}
-		sink.flush()
-		return sink.err
-	}
-
-	batches := make(chan *vectorindex.SearchOutput, workers)
-	stop := make(chan struct{})
 	var halt atomic.Bool
+	stop := make(chan struct{})
 	var stopOnce sync.Once
 	stopAll := func() {
 		stopOnce.Do(func() {
@@ -383,6 +371,41 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 			close(stop)
 		})
 	}
+	var canceled atomic.Bool
+	if idx.streamDone != nil {
+		finished := make(chan struct{})
+		defer close(finished)
+		go func() {
+			select {
+			case <-idx.streamDone:
+				canceled.Store(true)
+				stopAll()
+			case <-finished:
+			}
+		}()
+	}
+
+	if workers <= 1 || len(idx.segments) <= 1 {
+		sink.halt = &halt
+		for si := range idx.segments {
+			if sink.done() {
+				break
+			}
+			visit(sink, si)
+			if sink.err != nil {
+				return sink.err
+			}
+		}
+		if canceled.Load() {
+			PutColumnBuffer(sink.keys)
+			sink.keys = nil
+			return errStreamStopped
+		}
+		sink.flush()
+		return sink.err
+	}
+
+	batches := make(chan *vectorindex.SearchOutput, workers)
 	send := func(out *vectorindex.SearchOutput) error {
 		select {
 		case batches <- out:
@@ -405,7 +428,7 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 	go func() {
 		defer close(consumed)
 		for out := range batches {
-			if emitErr != nil {
+			if emitErr != nil || canceled.Load() {
 				PutColumnBuffer(out.Keys)
 				continue
 			}
@@ -447,6 +470,9 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 		if s.err != nil && s.err != errStreamStopped {
 			return s.err
 		}
+	}
+	if canceled.Load() {
+		return errStreamStopped
 	}
 	return nil
 }

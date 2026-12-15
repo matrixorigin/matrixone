@@ -792,7 +792,7 @@ func (u *reader) start() (err error) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-		}}
+		}, EmitDone: ctx.Done()}
 		// Covered fast path: signal the stream to carry each doc's INCLUDE values. The gate in
 		// Fulltext2Search.Search is len(RequestedIncludeColumns) > 0; the streaming path carries
 		// the includes through Emit's 3rd arg, not through a result buffer.
