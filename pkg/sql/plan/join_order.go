@@ -161,23 +161,25 @@ func (builder *QueryBuilder) IsEquiJoin(node *plan.Node) bool {
 	return false
 }
 
+// A hash key runs once per input row. A sensitive comparison must remain
+// a residual on candidate pairs, even when another equality supplies a key.
+func repeatableEquality(expr *plan.Expr) bool {
+	f := expr.GetF()
+	return len(f.GetArgs()) == 2 && IsEqualFunc(f.Func.GetObj()) && !evaluationCountMatters(expr)
+}
+
 func isEquiCond(expr *plan.Expr, leftTags, rightTags map[int32]bool) bool {
-	if e, ok := expr.Expr.(*plan.Expr_F); ok {
-		if !IsEqualFunc(e.F.Func.GetObj()) {
-			return false
-		}
-
-		lside, rside := getJoinSide(e.F.Args[0], leftTags, rightTags, 0), getJoinSide(e.F.Args[1], leftTags, rightTags, 0)
-		if lside == JoinSideLeft && rside == JoinSideRight {
-			return true
-		} else if lside == JoinSideRight && rside == JoinSideLeft {
-			// swap to make sure left and right is in order
-			e.F.Args[0], e.F.Args[1] = e.F.Args[1], e.F.Args[0]
-			return true
-		}
+	if !repeatableEquality(expr) {
+		return false
 	}
-
-	return false
+	args := expr.GetF().Args
+	left := getJoinSide(args[0], leftTags, rightTags, 0)
+	right := getJoinSide(args[1], leftTags, rightTags, 0)
+	if left == JoinSideRight && right == JoinSideLeft {
+		args[0], args[1] = args[1], args[0]
+		return true
+	}
+	return left == JoinSideLeft && right == JoinSideRight
 }
 
 // IsEquiJoin2 Judge whether a join node is equi-join (after column remapping)
@@ -191,22 +193,27 @@ func IsEquiJoin2(exprs []*plan.Expr) bool {
 	return false
 }
 
+// HashJoinKeySide returns the input of the first operand after remapping,
+// or -1 if the predicate cannot be evaluated as two independent hash keys.
+func HashJoinKeySide(expr *plan.Expr) int32 {
+	if !repeatableEquality(expr) {
+		return -1
+	}
+	args := expr.GetF().Args
+	left, right := HasColExpr(args[0], -1), HasColExpr(args[1], -1)
+	if (left == 0 && right == 1) || (left == 1 && right == 0) {
+		return left
+	}
+	return -1
+}
+
 func isEquiCond2(expr *plan.Expr) bool {
-	e, ok := expr.Expr.(*plan.Expr_F)
-	if !ok || !IsEqualFunc(e.F.Func.GetObj()) {
-		return false
+	side := HashJoinKeySide(expr)
+	if side == 1 {
+		args := expr.GetF().Args
+		args[0], args[1] = args[1], args[0]
 	}
-	lpos, rpos := HasColExpr(e.F.Args[0], -1), HasColExpr(e.F.Args[1], -1)
-	if lpos == 0 && rpos == 1 {
-		return true
-	}
-	if lpos == 1 && rpos == 0 {
-		// Keep the executor contract identical before and after remapping: the
-		// probe/left expression is always argument 0.
-		e.F.Args[0], e.F.Args[1] = e.F.Args[1], e.F.Args[0]
-		return true
-	}
-	return false
+	return side >= 0
 }
 
 func IsEqualFunc(id int64) bool {

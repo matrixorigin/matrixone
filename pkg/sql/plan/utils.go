@@ -489,6 +489,12 @@ func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 			break
 		}
 
+		// Keep single-input disjunctions intact for composite key merging.
+		// A shared join key must reference both inputs in the right arm too.
+		if HasColExpr(exprImpl.F.Args[1], -1) >= 0 {
+			return expr
+		}
+
 		leftConds := splitPlanConjunction(exprImpl.F.Args[0])
 		rightConds := splitPlanConjunction(exprImpl.F.Args[1])
 
@@ -503,27 +509,11 @@ func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 		rightBuckets := make(map[uint64][]*rightEntry, len(rightConds))
 		rightEntries := make([]*rightEntry, len(rightConds))
 
-		relPos := int32(-1)
 		for i, cond := range rightConds {
 			h := exprStructuralHash(cond)
 			entry := &rightEntry{cond: cond, side: JoinSideRight}
 			rightEntries[i] = entry
 			rightBuckets[h] = append(rightBuckets[h], entry)
-
-			args := cond.GetF().GetArgs()
-			if len(args) != 2 {
-				continue
-			}
-			if col := args[0].GetCol(); col != nil {
-				if relPos == -1 {
-					relPos = col.RelPos
-				} else if relPos != col.RelPos {
-					relPos = -2
-				}
-			}
-		}
-		if relPos >= 0 {
-			return expr
 		}
 
 		var commonConds, leftOnlyConds, rightOnlyConds []*plan.Expr

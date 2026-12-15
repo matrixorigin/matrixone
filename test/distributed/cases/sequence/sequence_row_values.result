@@ -120,6 +120,19 @@ select count(*) as n from src l join dst r on l.k=r.k and l.k=1 and (cast(nextva
 select nextval('or_seq') as v;
 ➤ v[12,-1,0]  𝄀
 6
+select count(*) as n from src l join dst r on (l.k=r.n and cast(nextval('or_seq') as signed)<0) or (l.k=r.n and cast(nextval('or_seq') as signed)<0);
+➤ n[-5,64,0]  𝄀
+0
+select nextval('or_seq') as v;
+➤ v[12,-1,0]  𝄀
+15
+create sequence pair_seq start 1;
+select count(r.k) as n from src l left join dst r on l.k=r.n and l.k+cast(nextval('pair_seq') as signed)=r.n+1;
+➤ n[-5,64,0]  𝄀
+1
+select nextval('pair_seq') as v;
+➤ v[12,-1,0]  𝄀
+5
 create sequence large_seq start 1;
 truncate table dst;
 insert into dst select result, nextval('large_seq'), currval('large_seq'), lastval() from generate_series(1,16385) g;

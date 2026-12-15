@@ -68,6 +68,15 @@ select nextval('or_seq') as v;
 select count(*) as n from src l join dst r on l.k=r.k and l.k=1 and (cast(nextval('or_seq') as signed)=5 or cast(nextval('or_seq') as signed)=5);
 select nextval('or_seq') as v;
 
+-- Four matching pairs. Extract the common key but retain both calls per pair.
+select count(*) as n from src l join dst r on (l.k=r.n and cast(nextval('or_seq') as signed)<0) or (l.k=r.n and cast(nextval('or_seq') as signed)<0);
+select nextval('or_seq') as v;
+
+-- Only the first pair matches the second equality. It cannot be a hash key.
+create sequence pair_seq start 1;
+select count(r.k) as n from src l left join dst r on l.k=r.n and l.k+cast(nextval('pair_seq') as signed)=r.n+1;
+select nextval('pair_seq') as v;
+
 -- Cross input batch boundaries and verify all persisted values.
 create sequence large_seq start 1;
 truncate table dst;
