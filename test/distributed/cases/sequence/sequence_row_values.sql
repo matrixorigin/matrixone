@@ -77,6 +77,13 @@ create sequence pair_seq start 1;
 select count(r.k) as n from src l left join dst r on l.k=r.n and l.k+cast(nextval('pair_seq') as signed)=r.n+1;
 select nextval('pair_seq') as v;
 
+-- No right column is needed, but the ON and right scan still advance the sequence.
+create sequence elim_seq start 1;
+select count(*) as n from src l left join src r on (l.k=r.k and cast(nextval('elim_seq') as signed)<0) or (l.k=r.k and cast(nextval('elim_seq') as signed)<0);
+select nextval('elim_seq') as v;
+select count(*) as n from src l left join (select k from src where cast(nextval('elim_seq') as signed)<0) r on l.k=r.k;
+select nextval('elim_seq') as v;
+
 -- Cross input batch boundaries and verify all persisted values.
 create sequence large_seq start 1;
 truncate table dst;

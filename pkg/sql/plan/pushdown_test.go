@@ -549,6 +549,26 @@ func TestLeftJoinOrFilterWithAndKeepsLeftJoin(t *testing.T) {
 	require.Len(t, cantPushdown, 1)
 }
 
+func TestLeftJoinEliminationPreservesEffects(t *testing.T) {
+	for _, tc := range []struct {
+		predicate string
+		joins     int
+	}{
+		{"r.o_orderkey > 0", 0},
+		{"rand() < 0.5", 0},
+		{"cast(nextval('s') as signed) < 0", 1},
+		{"rand() < cast(nextval('s') as signed)", 1},
+	} {
+		t.Run(tc.predicate, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t,
+				"select l.o_orderkey from tpch.orders l left join tpch.orders r "+
+					"on l.o_orderkey=r.o_orderkey and "+tc.predicate)
+			require.NoError(t, err)
+			require.Equal(t, tc.joins, countReachableNodeType(p.GetQuery(), plan.Node_JOIN))
+		})
+	}
+}
+
 func TestJoinKeyEvaluationScope(t *testing.T) {
 	for _, tc := range []struct {
 		key     string

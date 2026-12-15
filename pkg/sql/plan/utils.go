@@ -442,15 +442,28 @@ func splitAstConjunction(astExpr tree.Expr) []tree.Expr {
 // Parameters and session variables are statement inputs. Expressions with
 // their own evaluation scope (subqueries, windows) cannot be shared here.
 func evaluationCountMatters(expr *plan.Expr) bool {
+	return hasSensitiveEvaluation(expr, false)
+}
+
+// An unused generator result may be discarded even when separate calls
+// cannot be shared. Never apply that exception to a retained predicate.
+func mustEvaluate(expr *plan.Expr) bool {
+	return hasSensitiveEvaluation(expr, true)
+}
+
+func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 	var args []*plan.Expr
 	switch e := expr.GetExpr().(type) {
 	case *plan.Expr_Col, *plan.Expr_Corr, *plan.Expr_P, *plan.Expr_V,
 		*plan.Expr_T, *plan.Expr_Vec, *plan.Expr_Max:
 		return false
 	case *plan.Expr_Lit:
-		return e.Lit == nil || (e.Lit.Src != nil && evaluationCountMatters(e.Lit.Src))
+		return e.Lit == nil || (e.Lit.Src != nil && hasSensitiveEvaluation(e.Lit.Src, discarding))
 	case *plan.Expr_F:
-		if e.F == nil || e.F.Func == nil || function.EvaluationCountMatters(e.F.Func.Obj) {
+		if e.F == nil || e.F.Func == nil {
+			return true
+		}
+		if function.EvaluationCountMatters(e.F.Func.Obj) && !(discarding && discardableGenerator(e.F)) {
 			return true
 		}
 		args = e.F.Args
@@ -463,7 +476,7 @@ func evaluationCountMatters(expr *plan.Expr) bool {
 		return true
 	}
 	for _, arg := range args {
-		if evaluationCountMatters(arg) {
+		if hasSensitiveEvaluation(arg, discarding) {
 			return true
 		}
 	}
