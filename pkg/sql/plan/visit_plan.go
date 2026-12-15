@@ -359,6 +359,62 @@ func (vq *VisitPlan) exploreNode(ctx context.Context, rule VisitPlanRule, node *
 		}
 	}
 
+	if ctx := node.OdkuOverlayCtx; ctx != nil {
+		for i := range ctx.UpdateColExprList {
+			ctx.UpdateColExprList[i], err = applyAndResetType(ctx.UpdateColExprList[i])
+			if err != nil {
+				return err
+			}
+		}
+		if ctx.InputPkIdentityExpr != nil {
+			ctx.InputPkIdentityExpr, err = rule.ApplyExpr(ctx.InputPkIdentityExpr)
+			if err != nil {
+				return err
+			}
+		}
+		if ctx.BasePkIdentityExpr != nil {
+			ctx.BasePkIdentityExpr, err = rule.ApplyExpr(ctx.BasePkIdentityExpr)
+			if err != nil {
+				return err
+			}
+		}
+		for i := range ctx.UpdateRowChecks {
+			ctx.UpdateRowChecks[i], err = rule.ApplyExpr(ctx.UpdateRowChecks[i])
+			if err != nil {
+				return err
+			}
+		}
+		for i := range ctx.BasePkDiagnosticExprs {
+			ctx.BasePkDiagnosticExprs[i], err = rule.ApplyExpr(ctx.BasePkDiagnosticExprs[i])
+			if err != nil {
+				return err
+			}
+		}
+		for _, u := range ctx.UniqueIndexes {
+			if u == nil {
+				continue
+			}
+			if u.InputKeyExpr != nil {
+				u.InputKeyExpr, err = rule.ApplyExpr(u.InputKeyExpr)
+				if err != nil {
+					return err
+				}
+			}
+			if u.CurrentKeyExpr != nil {
+				u.CurrentKeyExpr, err = rule.ApplyExpr(u.CurrentKeyExpr)
+				if err != nil {
+					return err
+				}
+			}
+			for i := range u.DiagnosticExprs {
+				u.DiagnosticExprs[i], err = rule.ApplyExpr(u.DiagnosticExprs[i])
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	for i := range node.ProjectList {
 		if vq.isUpdatePlan {
 			node.ProjectList[i], err = applyAndResetType(node.ProjectList[i])
