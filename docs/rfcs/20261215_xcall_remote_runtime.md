@@ -403,10 +403,8 @@ Each phase is one PR referencing #34808.
   the worker's advertised slots (section 5.2).
 - A child is kept after a user exception when its pipe is clean (section 5.3).
 - The pool has no off switch.
-
-# Open questions
-
-1. Pool defaults: P = 2 × H, idle 60 s, maximum age 10 min.
+- Pool defaults: P = 2 × H live children, idle time 60 s, maximum age
+  10 min.
 
 # Alternatives considered
 
