@@ -36,6 +36,12 @@ func TestPartitionChangesHandleCloseWithTypedNil(t *testing.T) {
 	require.NoError(t, handle.Close())
 }
 
+func TestPartitionChangesHandleWithReplayOptionsPreservesTrailingDeletes(t *testing.T) {
+	handle := &PartitionChangesHandle{keepTrailingDeletes: true}
+	ctx := handle.withReplayOptions(context.Background())
+	require.True(t, engine.CollectChangesKeepTrailingDeletesFromContext(ctx))
+}
+
 func TestPartitionChangesHandleClose_CleansBufferedBatches(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)

@@ -251,7 +251,7 @@ func (s *storage) Create(
 		return err
 	}
 
-	if err := inheritPartitionEnumSetTypes(ctx, stmt, def); err != nil {
+	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
 		return err
 	}
 
@@ -288,7 +288,6 @@ func (s *storage) Create(
 					metadata,
 					p,
 					txn,
-					stmt.InheritedEnumSetTypes,
 				)
 				if err != nil {
 					return err
@@ -355,7 +354,8 @@ func (s *storage) Redefine(
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				sql,
-				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes),
+				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
+					WithInheritedDefaults(stmt.InheritedDefaults),
 			)
 			if err != nil {
 				return err
@@ -531,7 +531,6 @@ func (s *storage) AddPartitions(
 					metadata,
 					p,
 					txn,
-					stmt.InheritedEnumSetTypes,
 				)
 				if err != nil {
 					return err
@@ -816,7 +815,6 @@ func (s *storage) createPartitionTable(
 	metadata partition.PartitionMetadata,
 	partition partition.Partition,
 	txn executor.TxnExecutor,
-	inheritedEnumSetTypes map[string]plan.Type,
 ) error {
 	// create partition table using primary table's schema
 	createPartitionTable := func() error {
@@ -831,7 +829,8 @@ func (s *storage) createPartitionTable(
 				WithDisableLock().
 				WithIgnoreForeignKey().
 				WithIgnorePublish().
-				WithInheritedEnumSetTypes(inheritedEnumSetTypes),
+				WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
+				WithInheritedDefaults(stmt.InheritedDefaults),
 		)
 		if err != nil {
 			return err
@@ -1003,14 +1002,15 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 		parsed.Free()
 		return nil, moerr.NewInternalError(ctx, "invalid partition table CREATE metadata")
 	}
-	if err := inheritPartitionEnumSetTypes(ctx, stmt, def); err != nil {
+	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
 		stmt.Free()
 		return nil, err
 	}
 	return stmt, nil
 }
 
-func inheritPartitionEnumSetTypes(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
+func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
+	stmt.InheritedDefaults = tree.InheritedDefaults(def)
 	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(def)
 	if len(stmt.InheritedEnumSetTypes) == 0 {
 		return nil

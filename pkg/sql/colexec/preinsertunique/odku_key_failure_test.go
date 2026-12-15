@@ -95,7 +95,7 @@ func TestODKUKeyMigrationAdmissionCleanup(t *testing.T) {
 			require.NoError(t, err)
 			require.IsType(t, &hashmap.IntHashMap{}, a.ctr.acceptedKeys[0].index)
 			used := account.Snapshot().Used
-			filler, err := proc.Mp().AllocAccounted(int(odkuKeyTestBudget-used-64), account, mpool.AllocationOwnerMin, preInsertUniqueAllocationSiteRetainedData)
+			filler, err := proc.Mp().AllocAccounted(int(odkuKeyTestBudget-used), account, mpool.AllocationOwnerMin, preInsertUniqueAllocationSiteRetainedData)
 			require.NoError(t, err)
 			defer proc.Mp().Free(filler)
 			b.Vecs[1].GetGrouping().Add(0)

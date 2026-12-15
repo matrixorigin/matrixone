@@ -154,7 +154,7 @@ func coreStrToDate(cctx context.Context, t *GeneralTime, date string, format str
 	if err := checkMysqlTime(cctx, t, ctx); err != nil {
 		return false
 	}
-	return true
+	return resolveStrToDateOrdinal(t, ctx["%j"])
 }
 
 // strToDate converts date string according to format,
@@ -178,7 +178,9 @@ func strToDate2(cctx context.Context, t *GeneralTime, date string, format string
 	}
 
 	if len(date) == 0 {
-		ctx[token] = 0
+		if token != "%j" {
+			ctx[token] = 0
+		}
 		return true
 	}
 
@@ -188,6 +190,33 @@ func strToDate2(cctx context.Context, t *GeneralTime, date string, format string
 	}
 
 	return strToDate2(cctx, t, dateRemain, formatRemain, ctx)
+}
+
+// resolveStrToDateOrdinal applies %j after the year and any directly parsed
+// month/day. MySQL accepts up to three digits and carries overflow into later years.
+func resolveStrToDateOrdinal(t *GeneralTime, ordinal int) bool {
+	if ordinal == 0 {
+		return true
+	}
+	year := int32(t.year)
+	if year == 0 {
+		if ordinal <= 365 {
+			t.setMonth(0)
+			t.setDay(0)
+			return true
+		}
+		year = 1
+		ordinal -= 365
+	}
+	date := types.DateFromCalendar(year, 1, 1) + types.Date(ordinal-1)
+	year, month, day, _ := date.Calendar(true)
+	if year > types.MaxDateYear {
+		return false
+	}
+	t.setYear(uint16(year))
+	t.setMonth(month)
+	t.setDay(day)
+	return true
 }
 
 // checkMysqlTime fixes the Time use the values in the context.

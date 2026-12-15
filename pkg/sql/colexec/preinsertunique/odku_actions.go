@@ -243,30 +243,30 @@ func (preInsertUnique *PreInsertUnique) loadODKUIncoming(proc *process.Process) 
 // key and ordinal columns need not be part of the copied incoming image.
 func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process, b *batch.Batch) error {
 	c := preInsertUnique.PreInsertCtx.OdkuActions
-	validate := func(e *plan.Expr) error {
+	validate := func(e *plan.Expr, equal func(types.Type, types.Type) bool) error {
 		p := e.GetCol().ColPos
 		if p < 0 || int(p) >= len(b.Vecs) || b.Vecs[p] == nil || b.Vecs[p].Length() != b.RowCount() ||
-			!odkuKeyTypeEqual(*b.Vecs[p].GetType(), odkuType(e.Typ)) {
+			!equal(*b.Vecs[p].GetType(), odkuType(e.Typ)) {
 			return moerr.NewInternalError(proc.Ctx, "invalid ODKU source vector layout")
 		}
 		return nil
 	}
 	for _, list := range [][]*plan.Expr{c.SourceColumns, c.OldColumns} {
 		for _, e := range list {
-			if err := validate(e); err != nil {
+			if err := validate(e, odkuImageTypeEqual); err != nil {
 				return err
 			}
 		}
 	}
 	for _, key := range c.Constraints {
-		if err := validate(key.InputKey); err != nil {
+		if err := validate(key.InputKey, odkuKeyTypeEqual); err != nil {
 			return err
 		}
-		if err := validate(key.PriorTarget); err != nil {
+		if err := validate(key.PriorTarget, odkuKeyTypeEqual); err != nil {
 			return err
 		}
 	}
-	return validate(c.SourceOrdinal)
+	return validate(c.SourceOrdinal, odkuKeyTypeEqual)
 }
 
 // Child batches and prior-view rows are validated at their input boundaries;
@@ -821,19 +821,8 @@ func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process
 		if err := odkueval.EvaluateDirectNotNullChecksAt(a.insertChecks, a.proposed, c.InputColumns, end, proc); err != nil {
 			break // A duplicate may still take the update branch.
 		}
-		// DetectDup reserves for a new group before probing. At the growth
-		// boundary a repeat must still succeed with no spare query memory.
 		full := uint64(key.rows.Length()) >= capacity
-		if full {
-			groups, _, err := key.iterator.Find(end, 1, a.keys.Vecs)
-			if err != nil {
-				return 0, err
-			}
-			if groups[0] != 0 {
-				break
-			}
-		}
-		fresh, err := key.iterator.DetectDup(a.keys.Vecs, end)
+		fresh, err := key.insertIfNew(a.keys.Vecs, end, full)
 		if err != nil {
 			return 0, err
 		}

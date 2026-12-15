@@ -116,11 +116,12 @@ func Test_upg_statistics_view_check_error(t *testing.T) {
 }
 
 func Test_upg_statistics_view_check_match(t *testing.T) {
+	require.Equal(t, versions.HistoricalStatisticsDDL, upg_information_schema_statistics.UpgSql)
 	stubs := gostub.Stub(&versions.CheckViewDefinition, func(txn executor.TxnExecutor, accountId uint32, schema string, viewName string) (bool, string, error) {
 		assert.Equal(t, uint32(0), accountId)
 		assert.Equal(t, sysview.InformationDBConst, schema)
 		assert.Equal(t, "STATISTICS", viewName)
-		return true, sysview.InformationSchemaStatisticsDDL, nil
+		return true, versions.HistoricalStatisticsDDL, nil
 	})
 	defer stubs.Reset()
 	ok, err := upg_information_schema_statistics.CheckFunc(nil, 0)

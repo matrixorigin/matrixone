@@ -50,6 +50,16 @@ func runTestWithQueryServiceHandler(
 	migrateConnToHandler func(context.Context, *pb.Request, *pb.Response, *morpc.Buffer) error,
 	fn func(cc *clientConn, addr string),
 ) {
+	runTestWithMigrationProtocol(t, cn, migrateConnToHandler, true, fn)
+}
+
+func runTestWithMigrationProtocol(
+	t *testing.T,
+	cn metadata.CNService,
+	migrateConnToHandler func(context.Context, *pb.Request, *pb.Response, *morpc.Buffer) error,
+	snapshotSupported bool,
+	fn func(cc *clientConn, addr string),
+) {
 	sid := ""
 	runtime.RunTest(
 		sid,
@@ -110,6 +120,9 @@ func runTestWithQueryServiceHandler(
 				}
 			}
 			qs.AddHandleFunc(pb.CmdMethod_MigrateConnTo, migrateConnToHandler, false)
+			if snapshotSupported {
+				qs.AddHandleFunc(pb.CmdMethod_MigrateConnToSnapshot, migrateConnToHandler, false)
+			}
 			qs.AddHandleFunc(pb.CmdMethod_ResetSession, func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
 				if req.ResetSessionRequest == nil {
 					return moerr.NewInternalError(ctx, "bad request")
@@ -192,6 +205,52 @@ func TestQueryServiceMigrateToClearsReadDeadlineAfterControlReads(t *testing.T) 
 		}, statements)
 		assert.True(t, raw.readDeadline().IsZero(),
 			"migration must clear the deadline armed by its final control read")
+	})
+}
+
+func TestMigrationRefusesOldSnapshotDestination(t *testing.T) {
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
+	handler := func(_ context.Context, _ *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
+		t.Error("migration must not fall back to the legacy SET replay")
+		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{Success: true}
+		return nil
+	}
+	runTestWithMigrationProtocol(t, cn, handler, false, func(cc *clientConn, _ string) {
+		local, remote := net.Pipe()
+		t.Cleanup(func() { _ = remote.Close() })
+		sc := newMockServerConn(local)
+		t.Cleanup(func() { _ = sc.Close() })
+		err := cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{UserDefinedVars: []byte{7}})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+	})
+}
+
+func TestMigrationForwardsUserVariableSnapshot(t *testing.T) {
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
+	snapshot := []byte{0, 7, 255}
+	handler := func(_ context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
+		assert.Equal(t, pb.CmdMethod_MigrateConnToSnapshot, req.CmdMethod)
+		assert.Equal(t, snapshot, req.MigrateConnToRequest.UserDefinedVars)
+		assert.Empty(t, req.MigrateConnToRequest.SetVarStmts)
+		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{Success: true}
+		return nil
+	}
+	runTestWithQueryServiceHandler(t, cn, handler, func(cc *clientConn, _ string) {
+		local, remote := net.Pipe()
+		defer remote.Close()
+		raw := &phaseDeadlineConn{Conn: local}
+		statements := make([]string, 0, 1)
+		sc := &deadlineRearmingServerConn{
+			ServerConn: newMockServerConn(raw),
+			raw:        raw,
+			statements: &statements,
+		}
+		defer sc.Close()
+
+		require.NoError(t, cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{UserDefinedVars: snapshot}))
+		assert.Equal(t, []string{
+			"/* cloud_nonuser */ set transferred=1;",
+		}, statements)
 	})
 }
 
@@ -335,6 +394,7 @@ func TestMigrateConnToContextCancelsReplay(t *testing.T) {
 }
 
 type migrationUserLockQueryClient struct {
+	userDefinedVars               []byte
 	sourceError                   error
 	sourceCalls                   int
 	userLevelLocks                []*pb.UserLevelLock
@@ -357,6 +417,7 @@ func (c *migrationUserLockQueryClient) SendMessage(ctx context.Context, address 
 			UserLevelLocks:                c.userLevelLocks,
 			UserLevelLockReleaseSupported: c.userLevelLockReleaseSupported,
 			RoleState:                     &pb.MigrateConnRoleState{},
+			UserDefinedVars:               c.userDefinedVars,
 		}}, nil
 	default:
 		return nil, moerr.NewInternalError(ctx, "unexpected request")
@@ -414,6 +475,24 @@ func TestMigrateConnContextRejectsOldUserLevelLockProtocol(t *testing.T) {
 
 	_, err := ccc.migrationSourceContext(context.Background(), "pipe")
 	assert.ErrorContains(t, err, "cannot migrate connection from CN without user-level lock release support")
+}
+
+func TestMigrationRefusesOldSnapshotSource(t *testing.T) {
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe", QueryAddress: "query"}
+	cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
+		clusterservice.WithServices([]metadata.CNService{cn}, nil))
+	t.Cleanup(cluster.Close)
+
+	raw, closeFn := createNewClientConn(t)
+	t.Cleanup(closeFn)
+	cc := raw.(*clientConn)
+	source := &migrationUserLockQueryClient{userLevelLockReleaseSupported: true}
+	router := &testRouter{mod: 1}
+	cc.queryClient, cc.moCluster, cc.router = source, cluster, router
+	conn, err := cc.connectToBackendContext(t.Context(), "pipe")
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.Nil(t, conn)
+	require.Equal(t, 1, source.sourceCalls)
 }
 
 func TestMigrateConnSourceRefusalStopsBeforeRouting(t *testing.T) {

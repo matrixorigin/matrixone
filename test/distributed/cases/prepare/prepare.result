@@ -27,7 +27,7 @@ a    b
 3    33
 deallocate prepare stmt1;
 execute stmt1 using @a_var;
-invalid state prepared statement 'stmt1' does not exist
+Unknown prepared statement handler (stmt1) given to EXECUTE
 prepare stmt1 from 'update t1 set a=999 where b = ?';
 set @b_var = 33;
 execute stmt1 using @b_var;

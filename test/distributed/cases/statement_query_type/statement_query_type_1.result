@@ -31,7 +31,7 @@ Db    Name    Type    Definer    Modified    Created    Security_type    Comment
 show config;
 1
 show events;
-1
+Db    Name    Definer    Time zone    Type    Execute at    Interval value    Interval field    Starts    Ends    Status    Originator    character_set_client    collation_connection    Database Collation
 show plugins;
 1
 show profiles;
@@ -121,7 +121,7 @@ Db    Name    Type    Definer    Modified    Created    Security_type    Comment
 show config;
 1
 show events;
-1
+Db    Name    Definer    Time zone    Type    Execute at    Interval value    Interval field    Starts    Ends    Status    Originator    character_set_client    collation_connection    Database Collation
 show plugins;
 1
 show profiles;

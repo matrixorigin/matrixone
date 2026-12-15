@@ -36,6 +36,7 @@ import (
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
@@ -139,7 +140,11 @@ func TestBuildDropTemporaryTableOnlyTargetsTemporaryTable(t *testing.T) {
 
 	ctx := NewMockCompilerContext(false)
 	_, err = BuildPlan(ctx, stmt, false)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
+	var detail *moerr.Error
+	require.ErrorAs(t, err, &detail)
+	require.Equal(t, moerr.ErrDropNonExistsTable, detail.ErrorCode())
+	require.Equal(t, moerr.ER_BAD_TABLE_ERROR, detail.MySQLCode())
+	require.Equal(t, "42S02", detail.SqlState())
 
 	ctx.tables["nation"].IsTemporary = true
 	p, err := BuildPlan(ctx, stmt, false)
@@ -367,6 +372,47 @@ func TestGenViewTableDefCapturesRootSQLOnce(t *testing.T) {
 		}
 	}
 	require.Equal(t, rootSQL, createSQL)
+}
+
+func TestCleanHint(t *testing.T) {
+	const view = "create view v as select 1"
+	assert.Equal(t, " "+view, cleanHint("/* hint */ "+view, ""))
+	assert.Equal(t, "SELECT 1", cleanHint("SELECT/*c*/1", ""))
+	assert.Equal(t, "SELECT \t1\n", cleanHint("SELECT /*c*/\t1\n/*end*/", ""))
+	assert.Equal(t, "SELECT 1", cleanHint("/*a*//*b*/SELECT/*c*//*d*/1", ""))
+	assert.Equal(t, "SELECT 'a/*keep*/b'", cleanHint("SELECT /*c*/'a/*keep*/b'", ""))
+	assert.Equal(t, "SELECT 'a\\', /*!50001 1 */", cleanHint("SELECT 'a\\', /*c*//*!50001 1 */", "NO_BACKSLASH_ESCAPES"))
+}
+
+func TestCreateViewPreservesQuotedComments(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, projection string
+	}{
+		{"single quote", "", "'a/*keep*/b' as x"},
+		{"double quote", "", `"a/*keep*/b" as x`},
+		{"quoted alias", "", "1 as `a``/*keep*/b`"},
+		{"escaped quote", "", `'a\'/*keep*/b' as x`},
+		{"doubled quote", "", "'a''/*keep*/b' as x"},
+		{"no backslash escapes", "NO_BACKSLASH_ESCAPES", `'a\' as x, '/*keep*/' as y`},
+		{"ANSI identifier", "ANSI_QUOTES", `1 as "a""/*keep*/b"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const prefix = "create view v as select"
+			sql := prefix + "/* remove\nhint */" + tc.projection
+			ctx := &rootSQLCompilerContext{MockCompilerContext: NewMockCompilerContext(false), rootSQL: sql}
+			ctx.SetSqlModeOverride(tc.mode)
+			stmt, err := mysql.ParseOneWithSQLMode(t.Context(), sql, 1, tc.mode)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			def := p.GetDdl().GetCreateView().GetTableDef()
+			var data ViewData
+			require.NoError(t, json.Unmarshal([]byte(def.GetViewSql().GetView()), &data))
+			require.Equal(t, prefix+" "+tc.projection, data.Stmt)
+			require.Equal(t, sql, tableDefCreateSQL(def))
+		})
+	}
 }
 
 func TestBuildCreateViewExplicitColumnList(t *testing.T) {
@@ -632,7 +678,7 @@ func TestBuildAlterView(t *testing.T) {
 		table *TableDef
 	}
 
-	sql1 := "alter view v as select a from a"
+	sql1 := "/* hint */ alter view v as select a from a"
 	sql2 := "alter view v as select a from v"
 	sql3 := "alter view v as select a from vx"
 
@@ -718,8 +764,11 @@ func TestBuildAlterView(t *testing.T) {
 	ctx.EXPECT().GetRootSql().Return(sql1).AnyTimes()
 	stmt1, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql1, 1)
 	assert.NoError(t, err)
-	_, err = buildAlterView(stmt1.(*tree.AlterView), ctx)
-	assert.NoError(t, err)
+	p, err := buildAlterView(stmt1.(*tree.AlterView), ctx)
+	require.NoError(t, err)
+	var data ViewData
+	require.NoError(t, json.Unmarshal([]byte(p.GetDdl().GetAlterView().TableDef.ViewSql.View), &data))
+	require.Equal(t, " create view v as select a from a", data.Stmt)
 	require.Equal(t, ctx.GetAccountName(), "")
 
 	//direct recursive refrence
@@ -1207,6 +1256,28 @@ func TestBuildIndexRejectsTextBlobPlainIndex(t *testing.T) {
 		"CREATE TABLE blob_comp_pk_err (b BLOB, id INT, PRIMARY KEY(b, id));",
 	}
 	runTestShouldError(mock, t, sqlerrs)
+}
+
+func TestBuildSecondaryIndexPersistsDeclaredKeyPartOrder(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	logicPlan, err := runOneStmt(mock, t, "CREATE TABLE index_order (id INT PRIMARY KEY, a VARCHAR(12), b INT, c INT, "+
+		"INDEX ordered (a(4) DESC, b ASC, c), UNIQUE INDEX ordered_unique (b ASC, c DESC), INDEX default_order (b))")
+	require.NoError(t, err)
+	indexes := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetIndexes()
+	require.Len(t, indexes, 3)
+	expected := map[string]string{"ordered": "DAA", "ordered_unique": "AD", "default_order": ""}
+	for _, idx := range indexes {
+		var order string
+		if idx.IndexAlgoParams != "" {
+			params, err := catalog.IndexParamsStringToMap(idx.IndexAlgoParams)
+			require.NoError(t, err)
+			order = params[catalog.IndexAlgoParamKeyPartOrder]
+		}
+		require.Equal(t, expected[idx.IndexName], order, idx.IndexName)
+		if idx.IndexName == "ordered" {
+			require.Equal(t, map[string]int{"a": 4}, catalog.IndexPrefixLengthsFromParams(idx.IndexAlgoParams))
+		}
+	}
 }
 
 func TestBuildRegularSecondaryIndexPersistsPrefixLengths(t *testing.T) {
@@ -2054,4 +2125,125 @@ func TestPartitionCreateSQLIsModeIndependentForAddPartition(t *testing.T) {
 	defs, err := constructAddedPartitionDefs(ctx, tableDef, clause)
 	require.NoError(t, err)
 	require.Len(t, defs, 1)
+}
+
+func reconstructColumnDefaults(t *testing.T, mock *MockOptimizer, source *TableDef, clause string) []*ColDef {
+	t.Helper()
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+
+	var rebuilt *Plan
+	var err error
+	if clause == "like" {
+		rebuilt, err = buildSingleStmt(mock, t, "create table copy_t like "+source.Name)
+	} else {
+		p, e := buildSingleStmt(mock, t, "alter table "+source.Name+" algorithm=copy, "+clause)
+		require.NoError(t, e)
+		alter := p.GetDdl().GetAlterTable()
+		stmt, e := parsers.ParseOne(t.Context(), dialect.MYSQL, alter.CreateTmpTableSql, 1)
+		require.NoError(t, e)
+		defer stmt.Free()
+		create := stmt.(*tree.CreateTable)
+		create.InheritedDefaults = tree.InheritedDefaults(alter.CopyTableDef)
+		rebuilt, err = BuildPlan(mock.CurrentContext(), create, false)
+	}
+	require.NoError(t, err)
+	return rebuilt.GetDdl().GetCreateTable().TableDef.Cols
+}
+
+func TestAlterCopyRemovesNullDefaultOnPromotion(t *testing.T) {
+	for _, clause := range []string{"add primary key(i)", "add primary key(i, k)", "modify column i int not null"} {
+		t.Run(clause, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			const folded = "C7C594CA6690A3FD6861111945A9C1F5"
+			source, err := buildTestCreateTableStmt(mock,
+				"create table old_defaults(i int default null, k varchar(32) default '"+folded+"', j int default null)")
+			require.NoError(t, err)
+			FindColumn(source.Cols, "k").Default.OriginString = "(hex(aes_encrypt('x', 'k')))"
+			cols := reconstructColumnDefaults(t, mock, source, clause)
+
+			i := FindColumn(cols, "i")
+			require.NotNil(t, i.Default)
+			require.False(t, i.Default.NullAbility)
+			require.Nil(t, i.Default.Expr)
+			require.Empty(t, i.Default.OriginString)
+			_, err = getDefaultExpr(t.Context(), i)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+
+			// A non-null default stays valid even on another key component.
+			k, err := getDefaultExpr(t.Context(), FindColumn(cols, "k"))
+			require.NoError(t, err)
+			require.Equal(t, folded, k.GetLit().GetSval())
+			j := FindColumn(cols, "j")
+			require.True(t, j.Default.NullAbility)
+			require.True(t, j.Default.Expr.GetLit().GetIsnull())
+		})
+	}
+}
+
+func TestAlterCopySetDefaultOnAutoIncrement(t *testing.T) {
+	const folded = "C7C594CA6690A3FD6861111945A9C1F5"
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock,
+		"create table dept(deptno int unsigned auto_increment primary key, dname varchar(32) default '"+folded+"')")
+	require.NoError(t, err)
+	FindColumn(source.Cols, "dname").Default.OriginString = "(hex(aes_encrypt('x', 'k')))"
+	cols := reconstructColumnDefaults(t, mock, source, "alter column deptno set default 10")
+	key := FindColumn(cols, "deptno")
+	require.True(t, key.Primary)
+	require.True(t, key.Typ.AutoIncr)
+	require.False(t, key.Default.NullAbility)
+	require.Nil(t, key.Default.Expr)
+	require.Empty(t, key.Default.OriginString)
+	require.Equal(t, folded, FindColumn(cols, "dname").Default.Expr.GetLit().GetSval())
+}
+
+func TestReconstructionKeepsBoundColumnDefault(t *testing.T) {
+	const folded = "C7C594CA6690A3FD6861111945A9C1F5"
+	const origin = "(hex(aes_encrypt('x', 'k')))"
+	for _, tc := range []struct {
+		clause, name string
+		want         any
+	}{
+		{"add column c int", "b", folded},
+		{"rename column b to renamed", "renamed", folded},
+		{"alter column b set default 'new'", "b", "new"},
+		{"alter column b set default " + origin, "b", origin},
+		{"alter column b drop default", "b", nil},
+		{"modify column b int default 17", "b", int32(17)},
+		{"drop column b, add column b varchar(32) default 'other'", "b", "other"},
+		{"like", "b", folded},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, "create table old_defaults(a int primary key, b varchar(32) default '"+folded+"')")
+			require.NoError(t, err)
+			// A released definition has a folded value and the original SQL.
+			col := FindColumn(source.Cols, "b")
+			col.Default.OriginString = origin
+			cols := reconstructColumnDefaults(t, mock, source, tc.clause)
+			got := FindColumn(cols, tc.name)
+			require.NotNil(t, got)
+			// Read the reconstructed definition through the INSERT default path.
+			value, err := getDefaultExpr(t.Context(), got)
+			require.NoError(t, err)
+			switch want := tc.want.(type) {
+			case nil:
+				require.True(t, value.GetLit().GetIsnull())
+			case int32:
+				require.Equal(t, int32(types.T_int32), got.Typ.Id)
+				require.Equal(t, want, value.GetLit().GetI32Val())
+			case string:
+				if want == origin {
+					require.NotNil(t, value.GetF(), "explicit SET DEFAULT binds even identical SQL anew")
+				} else {
+					require.Equal(t, want, value.GetLit().GetSval())
+				}
+				if want == folded {
+					require.Equal(t, origin, got.Default.OriginString)
+					require.NotSame(t, col.Default.Expr, got.Default.Expr)
+				}
+			}
+		})
+	}
 }

@@ -293,6 +293,22 @@ func (c *client) AsyncSend(ctx context.Context, request *pb.Request) (*morpc.Fut
 	return c.asyncSend(ctx, request, true)
 }
 
+// activeTxnOwnerPresent checks the local CN inventory, including owners that
+// are still starting up. The recovery request verifies the full incarnation.
+func (c *client) activeTxnOwnerPresent(ctx context.Context, serviceID string) (bool, error) {
+	var present bool
+	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, c.cluster,
+		clusterservice.NewServiceIDSelector(getUUIDFromServiceIdentifier(serviceID)),
+		func(cn metadata.CNService) bool {
+			present = cn.LockServiceAddress != ""
+			return false
+		})
+	if err == nil && !present {
+		v2.TxnLockActiveTxnRecoveryCounter.WithLabelValues("owner-absent").Inc()
+	}
+	return present, err
+}
+
 func (c *client) asyncSend(
 	ctx context.Context,
 	request *pb.Request,

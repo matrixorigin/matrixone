@@ -33,6 +33,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	sqlkafka "github.com/matrixorigin/matrixone/pkg/sql/kafka"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -282,6 +284,34 @@ func TestKafkaReaderJSONL(t *testing.T) {
 	ids := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[2])
 	require.Equal(t, []int64{0, 1}, ids[:2])
 	require.Equal(t, `{"s": "y", "a": 8}`, bat.Vecs[5].GetStringAt(1))
+}
+
+func TestKafkaReaderJSONLBinaryFields(t *testing.T) {
+	ks := &plan.KafkaScan{Format: sqlkafka.FormatJSONL}
+	param := &ExternalParam{ExParamConst: ExParamConst{
+		Extern:    KafkaExternParam(ks),
+		KafkaScan: ks,
+		Attrs:     []plan.ExternAttr{{ColName: "b"}},
+		Cols:      []*plan.ColDef{{Name: "b", Typ: plan.Type{Id: int32(types.T_blob)}}},
+	}}
+	r := NewKafkaReader(param)
+	r.csv.param = param
+	for _, mode := range []string{"", plan2.JSONBinaryLegacyBase64} {
+		param.Extern.JsonBinary = mode
+		for _, tc := range []struct {
+			value string
+			want  csvparser.Field
+		}{
+			{`{"b":{"$binary":42}}`, csvparser.Field{Val: "map[$binary:42]"}},
+			{`{"b":{"$binary":"AP8="}}`, csvparser.Field{Val: "map[$binary:AP8=]"}},
+			{`{"b":"AP8="}`, csvparser.Field{Val: "AP8="}},
+			{`{"b":"\\N"}`, csvparser.Field{Val: JsonNull, IsNull: true}},
+		} {
+			fields, err := r.parseOneMessage(t.Context(), param, &KafkaMsgMeta{Value: tc.value})
+			require.NoError(t, err, "mode %q, message %s", mode, tc.value)
+			require.Equal(t, []csvparser.Field{tc.want}, fields, "mode %q, message %s", mode, tc.value)
+		}
+	}
 }
 
 // TestKafkaReaderErrors covers the fail-closed record contract: a message

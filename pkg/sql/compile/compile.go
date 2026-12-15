@@ -3631,11 +3631,11 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	}
 	// Splitting a file by byte offset is reserved for the single-file case;
 	// multiple files are distributed whole by multiFileFanoutEligible above.
-	if len(fileList) > 1 {
+	if len(fileList) != 1 || len(fileSize) != 1 {
 		return nil, moerr.NewInternalError(c.proc.Ctx, "byte-offset parallel read is reserved for a single file")
 	}
 	visibleCols := make([]*plan.ColDef, 0)
-	if param.Strict {
+	if param.Strict && param.Format != tree.JSONLINE {
 		for _, col := range node.TableDef.Cols {
 			if !col.Hidden {
 				visibleCols = append(visibleCols, col)
@@ -3670,16 +3670,14 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 
 	parallelSize := GetExternParallelSize(fileSize[0], mcpu)
 
-	var fileOffset [][]int64
-	for i := 0; i < len(fileList); i++ {
-		param.Filepath = fileList[i]
-		adjustEnum := param.ExternType == int32(plan.ExternType_LOAD) && !param.EnumAsOrdinal && (param.Local || !strictSqlMode)
-		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols, adjustEnum)
-		fileOffset = append(fileOffset, arr)
-		if err != nil {
-			return nil, err
-		}
+	param.Filepath = fileList[0]
+	adjustEnum := param.ExternType == int32(plan.ExternType_LOAD) && !param.EnumAsOrdinal && (param.Local || !strictSqlMode)
+	offsets, err := external.ReadFileOffset(param, parallelSize, fileSize[0], visibleCols, adjustEnum)
+	if err != nil {
+		return nil, err
 	}
+	// A probe may decline any cut. Schedule only the ranges actually found.
+	parallelSize = len(offsets) / 2
 
 	var ss []*Scope
 	pre := 0
@@ -3690,23 +3688,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		scope.IsLoad = true
 		count := min(parallelSize, ID2Addr[i])
 		scope.NodeInfo.Mcpu = count
-		fileOffsetTmp := make([]*pipeline.FileOffset, len(fileList))
-		for j := range fileOffsetTmp {
-			preIndex := pre
-			fileOffsetTmp[j] = &pipeline.FileOffset{}
-			fileOffsetTmp[j].Offset = make([]int64, 0)
-			if param.Strict {
-				if 2*preIndex+2*count < len(fileOffset[j]) {
-					fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:2*preIndex+2*count]...)
-				} else if 2*preIndex < len(fileOffset[j]) {
-					fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:]...)
-				} else {
-					continue
-				}
-			} else {
-				fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:2*preIndex+2*count]...)
-			}
-		}
+		fileOffsetTmp := []*pipeline.FileOffset{{Offset: offsets[2*pre : 2*(pre+count)]}}
 		logutil.Infof("compileExternScanParallelReadWrite, len of cnList is %d, cn addr is %s, mcpu is %d, filepath is %s, file size is %d", len(stageNodes), stageNodes[i].Addr, scope.NodeInfo.Mcpu, param.ExParamConst.Filepath, param.ExParamConst.FileSize)
 		logutil.Infof("compileExternScanParallelReadWrite, %v\n", fileOffsetTmp)
 		op := constructExternal(node, param, c.proc.Ctx, fileList, fileSize, fileOffsetTmp, strictSqlMode)
@@ -4395,23 +4377,7 @@ func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
 
 func selectNodeHasEffects(node *plan.Node) bool {
 	matches := function.HasExecutionSideEffects
-	if nodeHasFunction(node, matches) || exprsHaveFunction(node.TimeWindowPartitionBy, matches) {
-		return true
-	}
-	if param := node.IndexReaderParam; param != nil {
-		if distance := param.DistRange; distance != nil &&
-			(exprHasFunction(distance.LowerBound, matches) || exprHasFunction(distance.UpperBound, matches)) {
-			return true
-		}
-	}
-	for _, col := range node.GetRowsetData().GetCols() {
-		for _, row := range col.GetData() {
-			if exprHasFunction(row.GetExpr(), matches) {
-				return true
-			}
-		}
-	}
-	return false
+	return nodeHasFunction(node, matches)
 }
 
 func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
@@ -4435,11 +4401,24 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 		exprHasFunction(node.Sliding, matches) ||
 		exprHasFunction(node.Timestamp, matches) ||
 		exprHasFunction(node.WEnd, matches) ||
-		exprsHaveFunction(node.FillVal, matches) {
+		exprsHaveFunction(node.TimeWindowPartitionBy, matches) ||
+		exprsHaveFunction(node.FillVal, matches) ||
+		exprHasFunction(node.SingleJoinDistinctKey, matches) {
 		return true
 	}
 	if param := node.IndexReaderParam; param != nil {
-		return orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches)
+		if orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches) ||
+			exprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
+			exprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
+			return true
+		}
+	}
+	for _, col := range node.GetRowsetData().GetCols() {
+		for _, row := range col.GetData() {
+			if exprHasFunction(row.GetExpr(), matches) {
+				return true
+			}
+		}
 	}
 	return false
 }

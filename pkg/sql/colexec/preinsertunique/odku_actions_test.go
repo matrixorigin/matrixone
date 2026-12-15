@@ -115,8 +115,83 @@ func odkuActionInput(t *testing.T, proc *process.Process, rows [][9]int64) *batc
 	return b
 }
 
+func TestODKUValidateSourceVarcharWidth(t *testing.T) {
+	arg, proc, _, _ := odkuActionFixture(t, 16<<20)
+	b := odkuActionInput(t, proc, [][9]int64{{1, 10, 0, 1}, {2, 20, 0, 2}})
+	c := arg.PreInsertCtx.OdkuActions
+	c.SourceColumns[2].Typ = plan.Type{Id: int32(types.T_varchar), Width: 12}
+
+	for _, tc := range []struct {
+		name    string
+		typ     types.T
+		length  int
+		key     bool
+		wantErr bool
+	}{
+		{name: "default varchar", typ: types.T_varchar, length: 2},
+		{name: "key keeps strict layout", typ: types.T_varchar, length: 2, key: true, wantErr: true},
+		{name: "wrong type", typ: types.T_char, length: 2, wantErr: true},
+		{name: "wrong row count", typ: types.T_varchar, length: 1, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vec, err := vector.NewConstBytes(tc.typ.ToType(), []byte("destination"), tc.length, proc.Mp())
+			require.NoError(t, err)
+			defer vec.Free(proc.Mp())
+			image := b.Vecs[2]
+			b.Vecs[2] = vec
+			defer func() { b.Vecs[2] = image }()
+			key := c.Constraints[0].InputKey
+			if tc.key {
+				c.Constraints[0].InputKey = c.SourceColumns[2]
+				defer func() { c.Constraints[0].InputKey = key }()
+			}
+
+			err = arg.validateODKUSource(proc, b)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "invalid ODKU source vector layout")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestODKUActionsCopySourceVarcharIntoRetainedImage(t *testing.T) {
+	arg, proc, child, _ := odkuActionFixture(t, 16<<20)
+	b := odkuActionInput(t, proc, [][9]int64{{1, 10, 8, 1, 1, 1, 1, 10, 10}, {2, 20, 24, 2}})
+	const note = "destination"
+	literal, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(note), 2, proc.Mp())
+	require.NoError(t, err)
+	column := int32(len(b.Vecs))
+	b.Vecs = append(b.Vecs, literal)
+	actions := arg.PreInsertCtx.OdkuActions
+	actions.SourceColumns = append(actions.SourceColumns, &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_varchar), Width: 12},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: column}},
+	})
+	child.WithBatchs([]*batch.Batch{b})
+
+	var affected uint64
+	arg.PublishAffectedRows = func(count uint64) error { affected = count; return nil }
+	require.NoError(t, arg.Prepare(proc))
+	require.True(t, arg.ctr.actions.directInsert)
+	out, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, 2, out.Batch.RowCount())
+	require.Equal(t, []int64{18, 24}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[2]))
+	got := out.Batch.Vecs[len(actions.SourceColumns)-1]
+	require.Equal(t, int32(12), got.GetType().Width)
+	require.Equal(t, note, got.GetStringAt(0))
+	require.Equal(t, note, got.GetStringAt(1))
+	out, err = arg.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, out.Batch)
+	require.Equal(t, uint64(3), affected)
+}
+
 func TestODKUActionsOrderPriorityAndReset(t *testing.T) {
-	a, proc, child, account := odkuActionFixture(t, 16<<20)
+	// Two unique keys and an original row should fit without full-size indexes.
+	a, proc, child, account := odkuActionFixture(t, 4096)
 	for attempt := range 2 {
 		first := odkuActionInput(t, proc, [][9]int64{{1, 10, 3, 1}, {99, 10, 5, 2}})
 		second := odkuActionInput(t, proc, [][9]int64{{3, 30, 11, 3, 3, 3, 3, 30, 7}, {1, 30, 2, 4, 0, 3, 3, 30, 7}})
@@ -182,15 +257,21 @@ func TestODKURepeatedKeyAtCapacityNeedsNoHashGrowth(t *testing.T) {
 	require.NoError(t, err)
 	limit := int64(empty.GroupCapacity())
 	empty.Free()
-	seed := odkuActionInput(t, proc, [][9]int64{{1, 10, 1, 1}})
 	var source [][9]int64
-	for id := int64(2); id <= limit; id++ {
+	for id := int64(1); id <= limit; id++ {
 		source = append(source, [9]int64{id, 10, 1, id})
 	}
 	source = append(source, [9]int64{1, 10, 2, limit + 1})
-	child.WithBatchs([]*batch.Batch{seed, odkuActionInput(t, proc, source)}).WithBatchCallback(func(i int) {
-		if i == 1 {
+	// Grow from a single-row batch, then deny resizing before the last
+	// new key and the repeat are admitted in the same run.
+	child.WithBatchs([]*batch.Batch{
+		odkuActionInput(t, proc, source[:1]),
+		odkuActionInput(t, proc, source[1:limit-1]),
+		odkuActionInput(t, proc, source[limit-1:]),
+	}).WithBatchCallback(func(i int) {
+		if i == 2 {
 			index := arg.ctr.acceptedKeys[0].index.(*hashmap.IntHashMap)
+			require.Equal(t, index.GroupCapacity(), index.GroupCount()+1)
 			index.SetResizeAdmission(func(hashtable.ResizePlan) (hashtable.ResizeReservation, error) {
 				return nil, mpool.ErrAllocationAccountCapacity
 			})
@@ -377,7 +458,16 @@ func TestODKUActionsFailureAndCleanup(t *testing.T) {
 			if name == "short old vector" {
 				b.Vecs[8].CleanOnlyData()
 			}
-			child.WithBatchs([]*batch.Batch{b})
+			batches := []*batch.Batch{b}
+			if name == "budget-4096" {
+				// Admit the first batch, then exhaust the account during growth.
+				var more [][9]int64
+				for id := int64(2); id <= 256; id++ {
+					more = append(more, [9]int64{id, id + 10, 3, id})
+				}
+				batches = append(batches, odkuActionInput(t, proc, more))
+			}
+			child.WithBatchs(batches)
 			err := a.Prepare(proc)
 			prepared := err == nil
 			if name == "canceled" {

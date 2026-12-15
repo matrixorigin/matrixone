@@ -21,6 +21,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCollectChangesKeepTrailingDeletesContextRoundTrip(t *testing.T) {
+	base := context.Background()
+	require.False(t, CollectChangesKeepTrailingDeletesFromContext(nil))
+	require.False(t, CollectChangesKeepTrailingDeletesFromContext(base))
+	require.Nil(t, WithCollectChangesKeepTrailingDeletes(nil))
+
+	ctx := WithCollectChangesKeepTrailingDeletes(base)
+	require.True(t, CollectChangesKeepTrailingDeletesFromContext(ctx))
+}
+
 func TestSnapshotReadPolicyContextRoundTrip(t *testing.T) {
 	base := context.Background()
 

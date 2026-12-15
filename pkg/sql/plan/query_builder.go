@@ -8576,6 +8576,26 @@ func (builder *QueryBuilder) appendWindowNode(
 		return
 	}
 
+	// All windows consume the same post-aggregation input. Materialize their
+	// scalar producers before the first partition or window changes its layout.
+	for _, w := range ctx.windows {
+		var scope *subqueryFlattenScope
+		err = applyWindowInputs(w.GetW(), func(input *Expr) (*Expr, error) {
+			if !hasSubquery(input) {
+				return input, nil
+			}
+			if scope == nil {
+				scope = &subqueryFlattenScope{windowInput: true}
+			}
+			var err error
+			nodeID, input, err = builder.flattenSubqueriesWithContext(nodeID, input, ctx, false, false, false, nil, scope)
+			return input, err
+		})
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	for i, w := range ctx.windows {
 		e := w.GetW()
 		if len(e.PartitionBy) > 0 {
@@ -8893,7 +8913,7 @@ func appendSelectList(
 	for _, selectExpr := range exprs {
 		switch expr := selectExpr.Expr.(type) {
 		case tree.UnqualifiedStar:
-			cols, names, err := ctx.unfoldStar(builder.GetContext(), "", accountId == catalog.System_Account)
+			cols, names, err := ctx.unfoldStar(builder.GetContext(), "", "", accountId == catalog.System_Account)
 			if err != nil {
 				return nil, err
 			}
@@ -8936,7 +8956,7 @@ func appendSelectList(
 
 		case *tree.UnresolvedName:
 			if expr.Star {
-				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.ColName(), accountId == catalog.System_Account)
+				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.TblName(), expr.ColName(), accountId == catalog.System_Account)
 				if err != nil {
 					return nil, err
 				}
@@ -9345,6 +9365,9 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	viewCtx.snapshot = snapshot
 	viewCtx.lower = ctx.lower
 	viewCtx.publishedView = scope
+	if obj.PubInfo != nil {
+		viewCtx.viewSubscription = obj
+	}
 	if scope != nil {
 		// ViewData has no creation-time table-name mode. Parse exactly and
 		// admit only names with the same binding under the supported modes.
@@ -9452,6 +9475,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		return 0, moerr.NewParseErrorf(builder.GetContext(), "view %s reference itself", table)
 	}
 	viewCtx.cteName = table
+	viewCtx.cteDatabase = schema
 
 	// A view body is a nested SELECT and must not inherit the outer FOR UPDATE
 	// state. Otherwise the view body could emit its own LOCK_OP (e.g. above an
@@ -9894,6 +9918,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 						bindingName = tree.NewCStr(table, option.RoleRuleLowerCaseTableNames).Compare()
 					}
 					builder.ctxByNode[nodeID].cteName = bindingName
+					builder.ctxByNode[nodeID].cteDatabase = schema
 				}
 				return
 			}
@@ -9962,7 +9987,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return 0, err
 		}
 		if tableDef == nil {
-			return 0, moerr.NewParseErrorf(builder.GetContext(), "table %q does not exist", table)
+			return 0, moerr.NewNoSuchTablef(builder.GetContext(), "SQL parser error: table %q does not exist", table)
 		}
 		relation := PublishedViewBoundRelation{Schema: schema, Name: table, Meta: subMeta, Snapshot: snapshot, Ref: obj, Def: tableDef, Local: local}
 		if checkPublicDependency {
@@ -10542,7 +10567,15 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			builder.nameByColRef[[2]int32{tag, int32(i)}] = name
 		}
 
-		binding = NewBinding(tag, nodeID, node.TableDef.DbName, table, node.TableDef.TblId, cols, colIsHidden, types,
+		db := node.TableDef.DbName
+		if node.ObjRef != nil {
+			if node.ObjRef.SubscriptionName != "" {
+				db = node.ObjRef.SubscriptionName
+			} else if db == "" {
+				db = node.ObjRef.SchemaName
+			}
+		}
+		binding = NewBinding(tag, nodeID, db, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
 		binding.originCols = originCols
 	} else {
@@ -10599,11 +10632,16 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			builder.nameByColRef[[2]int32{tag, int32(i)}] = name
 		}
 
-		binding = NewBinding(tag, nodeID, "", table, 0, cols, colIsHidden, types, false, defaultVals)
+		binding = NewBinding(tag, nodeID, subCtx.cteDatabase, table, 0, cols, colIsHidden, types, false, defaultVals)
 		binding.originCols = originCols
 		binding.mysqlSpecialOrderTypes = mysqlSpecialOrderTypes
 	}
 
+	// resolve() routes through the subscriber alias. Names inside a stored
+	// view refer to the publisher database in which that view was defined.
+	if view := ctx.viewSubscription; view != nil && binding.db != "" && binding.db == view.SubscriptionName {
+		binding.db = view.SchemaName
+	}
 	if bindingToReplace != nil {
 		ctx.replaceBinding(bindingToReplace, binding)
 	} else {

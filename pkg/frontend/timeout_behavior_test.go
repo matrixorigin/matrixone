@@ -23,6 +23,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 type sysVarSet struct {
@@ -271,4 +274,67 @@ func TestSessionTimeoutNegativeInput(t *testing.T) {
 
 	require.Error(t, ses.SetSessionSysVar(context.Background(), "wait_timeout", int64(-1)))
 	require.Error(t, ses.SetSessionSysVar(context.Background(), "interactive_timeout", int64(-1)))
+}
+
+func execTestSetVar(t *testing.T, ses *Session, sql string) error {
+	t.Helper()
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	stmt, err := mysql.ParseOne(ctx, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	ec := &ExecCtx{reqCtx: ctx, ses: ses}
+	defer ec.Close()
+	return handleSetVar(ses, ec, stmt.(*tree.SetVar), sql)
+}
+
+func TestSetTimeoutDefaultUsesCurrentGlobal(t *testing.T) {
+	ses, _ := newScalarSQLTestSession(t, 49)
+	ses.SetTenantInfo(getDefaultAccount())
+	bh := stubGlobalSysVarPersistence(t,
+		sysVarSet{"lock_wait_timeout", int64(33)},
+		sysVarSet{"lock_wait_timeout", defaultLockWaitTimeoutSeconds},
+	)
+	run := func(sql string) {
+		t.Helper()
+		require.NoError(t, execTestSetVar(t, ses, sql), sql)
+	}
+	check := func(want int64) {
+		t.Helper()
+		for _, name := range []string{"innodb_lock_wait_timeout", "lock_wait_timeout"} {
+			v, err := ses.GetSessionSysVar(name)
+			require.NoError(t, err)
+			require.Equal(t, want, v, name)
+		}
+	}
+	// A second CN's pre-existing session has an independent account cache.
+	writer, _ := newScalarSQLTestSession(t, 57)
+	writer.SetTenantInfo(getDefaultAccount())
+	require.NoError(t, execTestSetVar(t, writer, "set global innodb_lock_wait_timeout = 33"))
+	catalogSQL := getSqlForGetSystemVariablesWithAccount(sysAccountID)
+	bh.sql2result[catalogSQL] = newMrsForGlobalSystemVariables([][]interface{}{{"lock_wait_timeout", "33"}})
+	require.Equal(t, int64(120), ses.gSysVars.Get("lock_wait_timeout"))
+	for _, name := range []string{"innodb_lock_wait_timeout", "lock_wait_timeout"} {
+		run("set session " + name + " = 5")
+		check(5)
+		run("set session " + name + " = default")
+		check(33)
+		run("set session " + name + " = true")
+		check(1)
+		run("set session " + name + " = (2 > 1)")
+		check(1)
+	}
+	bh.sql2err[catalogSQL] = context.Canceled
+	require.ErrorIs(t, execTestSetVar(t, ses, "set session lock_wait_timeout = default"), context.Canceled)
+	check(1)
+	delete(bh.sql2err, catalogSQL)
+	require.NoError(t, execTestSetVar(t, writer, "set global lock_wait_timeout = default"))
+	bh.sql2result[catalogSQL] = newMrsForGlobalSystemVariables(nil)
+	check(1)
+	run("set @@session.innodb_lock_wait_timeout = default")
+	check(defaultLockWaitTimeoutSeconds)
+	run("set session testsessionvar_dyn = 5")
+	run("set session testsessionvar_dyn = default")
+	v, err := ses.GetSessionSysVar("testsessionvar_dyn")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), v)
 }
