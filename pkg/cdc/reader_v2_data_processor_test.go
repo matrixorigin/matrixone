@@ -494,12 +494,14 @@ func TestDataProcessor_ProcessChange_SinkerError(t *testing.T) {
 
 	data := &ChangeData{
 		Type:        ChangeTypeSnapshot,
-		InsertBatch: &batch.Batch{},
+		InsertBatch: createTestBatch(t, mp, types.BuildTS(1, 0), []int32{1}),
 	}
 
 	err = dp.ProcessChange(ctx, data)
 
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, sinker.err)
+	assert.Nil(t, data.InsertBatch)
+	assert.Zero(t, mp.CurrNB())
 	assert.Equal(t, 0, len(sinker.sinkCalls)) // Should not sink
 }
 
@@ -585,7 +587,7 @@ func TestDataProcessor_ProcessTailDone_BeginFailureRetainsBatches(t *testing.T) 
 	require.ErrorIs(t, err, beginErr)
 
 	assert.NotNil(t, h.dp.insertAtmBatch)
-	assert.Equal(t, []string{"begin"}, h.sinker.opsSnapshot())
+	assert.Equal(t, []string{"begin", "dummy"}, h.sinker.opsSnapshot())
 	assert.Len(t, h.sinker.sinkCallsSnapshot(), 0)
 }
 
@@ -615,7 +617,7 @@ func TestDataProcessor_ProcessTailDone_UpdatesActiveTransaction(t *testing.T) {
 	require.NoError(t, h.dp.ProcessChange(ctx, data2))
 
 	require.Equal(t, to2, h.txnMgr.GetTracker().GetToTs())
-	assert.Equal(t, []string{"begin", "sink", "sink"}, h.sinker.opsSnapshot())
+	assert.Equal(t, []string{"begin", "dummy", "sink", "sink"}, h.sinker.opsSnapshot())
 }
 
 func TestDataProcessor_ProcessNoMoreData_CommitFailureRequiresRollback(t *testing.T) {
@@ -959,7 +961,9 @@ func TestDataProcessor_SinkerErrorRecovery(t *testing.T) {
 	// Clear error
 	h.sinker.ClearError()
 
-	// Process should succeed now
+	// The retry collects the same range into a fresh batch.
+	require.Nil(t, data.InsertBatch)
+	data.InsertBatch = buildBatch(t, h.mp, []int32{1}, to)
 	err = h.dp.ProcessChange(ctx, data)
 	require.NoError(t, err)
 

@@ -332,7 +332,7 @@ func TestTransactionManager_BeginTransaction_RollsBackUnfinished(t *testing.T) {
 	assert.Equal(t, newFrom, tm.tracker.GetFromTs())
 	assert.Equal(t, newTo, tm.tracker.GetToTs())
 
-	require.Equal(t, []string{"clear", "rollback", "dummy", "begin"}, sinker.opsSnapshot())
+	require.Equal(t, []string{"clear", "rollback", "dummy", "begin", "dummy"}, sinker.opsSnapshot())
 }
 
 func TestTransactionManager_CommitTransaction(t *testing.T) {
@@ -428,6 +428,7 @@ func TestTransactionManager_EnsureCleanup_AfterCommitFailure(t *testing.T) {
 
 	require.Equal(t, []string{
 		"begin",
+		"dummy",
 		"commit",
 		"dummy",
 		"clear",
@@ -1031,9 +1032,9 @@ func TestTransactionManager_SlowSinker_NoDeadlock(t *testing.T) {
 	for err := range errs {
 		require.NoError(t, err)
 	}
-	expected := []string{"begin"}
+	expected := []string{"begin", "dummy"}
 	for i := 0; i < numGoroutines; i++ {
-		expected = append(expected, "clear", "rollback", "dummy", "begin")
+		expected = append(expected, "clear", "rollback", "dummy", "begin", "dummy")
 	}
 	require.Equal(t, expected, sinker.opsSnapshot())
 }
