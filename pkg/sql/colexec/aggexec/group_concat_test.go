@@ -23,6 +23,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,11 +57,11 @@ func (s *groupConcatWarningCountSink) AppendWarningCount(total uint64) {
 
 type cancelAfterGroupConcatWarningContext struct {
 	context.Context
-	exec *groupConcatExec
+	exec *groupAggExec
 }
 
 func (c *cancelAfterGroupConcatWarningContext) Err() error {
-	if c.exec != nil && c.exec.truncationCount > 0 {
+	if c.exec != nil && groupConcatOf(c.exec).truncationCount > 0 {
 		return context.Canceled
 	}
 	return nil
@@ -105,8 +106,8 @@ func TestGroupConcatH0OrderedSpillAndCancellation(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	newExec := func(ctx context.Context) *groupConcatExec {
-		exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	newExec := func(ctx context.Context) *groupAggExec {
+		exec := newGroupConcatExec(mp, info, ",")
 		require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 		SyncAggregatorsToChunkSize([]AggFuncExec{exec}, 1)
 		require.NoError(t, exec.GroupGrow(1))
@@ -163,7 +164,7 @@ func TestGroupConcatGroupedOrderedSpillKeepsGroupAddressing(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 	require.NoError(t, exec.GroupGrow(3))
 	ConfigureGroupConcatH0Spill(exec, groupConcatMinRunSize, context.Background(), nil, nil)
@@ -176,7 +177,7 @@ func TestGroupConcatGroupedOrderedSpillKeepsGroupAddressing(t *testing.T) {
 		[]uint64{1, 2, 1, 2},
 		[]*vector.Vector{values, orderKey},
 	))
-	require.False(t, exec.hasOrderedSpillRuns())
+	require.False(t, groupConcatOf(exec).Spilled())
 
 	result, err := exec.FlushWithContext(context.Background())
 	require.NoError(t, err)
@@ -212,8 +213,8 @@ func TestGroupConcatH0SpillBoundaries(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	newExec := func() *groupConcatExec {
-		exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	newExec := func() *groupAggExec {
+		exec := newGroupConcatExec(mp, info, ",")
 		require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 		SyncAggregatorsToChunkSize([]AggFuncExec{exec}, 1)
 		require.NoError(t, exec.GroupGrow(1))
@@ -230,7 +231,7 @@ func TestGroupConcatH0SpillBoundaries(t *testing.T) {
 		},
 		nil,
 	)
-	require.Equal(t, groupConcatMaxH0RunSize, empty.h0SpillLimit)
+	require.Equal(t, groupConcatMaxH0RunSize, groupConcatOf(empty).h0SpillLimit)
 	result, err := empty.FlushWithContext(nil)
 	require.NoError(t, err)
 	require.True(t, result[0].IsNull(0))
@@ -251,7 +252,7 @@ func TestGroupConcatH0SpillBoundaries(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(key, int64(1), false, mp))
 	err = failing.BatchFill(0, []uint64{1}, []*vector.Vector{value, key})
 	require.NoError(t, err)
-	err = failing.spillOrderedState(context.Background())
+	err = groupConcatOf(failing).spillOrderedState(context.Background())
 	require.ErrorIs(t, err, createErr)
 	value.Free(mp)
 	key.Free(mp)
@@ -275,17 +276,17 @@ func TestGroupConcatAccountedOrderedSpillErrors(t *testing.T) {
 	}
 	tests := []struct {
 		name string
-		fill func(*groupConcatExec, []*vector.Vector) error
+		fill func(*groupAggExec, []*vector.Vector) error
 	}{
 		{
 			name: "bulk fill",
-			fill: func(exec *groupConcatExec, vectors []*vector.Vector) error {
+			fill: func(exec *groupAggExec, vectors []*vector.Vector) error {
 				return exec.BulkFill(0, vectors)
 			},
 		},
 		{
 			name: "batch fill",
-			fill: func(exec *groupConcatExec, vectors []*vector.Vector) error {
+			fill: func(exec *groupAggExec, vectors []*vector.Vector) error {
 				return exec.BatchFill(0, []uint64{1}, vectors)
 			},
 		},
@@ -295,7 +296,7 @@ func TestGroupConcatAccountedOrderedSpillErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			registry, account, allocation := newTestAggregateAllocation(t)
-			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, ",")
 			require.NoError(t, exec.SetAllocationAccount(allocation))
 			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 			require.NoError(t, exec.GroupGrow(1))
@@ -332,17 +333,17 @@ func TestGroupConcatOrderedSortCancellationReleasesScratch(t *testing.T) {
 		argTypes:  []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()},
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
-	}, ",").(*groupConcatExec)
+	}, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
-	entries := []groupConcatOrderedEntry{{
+	entries := []groupConcatEntry{{
 		concatPayload: appendPayloadField(nil, []byte("value"), false),
 		orderPayload:  appendPayloadField(nil, []byte("key"), false),
 	}}
 	ctx := &cancelAfterGroupConcatSortContext{
 		Context:  context.Background(),
-		cancelAt: 3,
+		cancelAt: 1,
 	}
-	_, _, err := exec.sortOrderedEntries(ctx, entries)
+	_, _, err := groupConcatOf(exec).sortEntries(ctx, entries)
 	require.ErrorIs(t, err, context.Canceled)
 
 	exec.Free()
@@ -360,7 +361,7 @@ func TestGroupConcatSpillWatermarkExcludesRunMetadata(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, 1)
 	require.NoError(t, exec.GroupGrow(1))
@@ -371,16 +372,15 @@ func TestGroupConcatSpillWatermarkExcludesRunMetadata(t *testing.T) {
 	}, nil)
 
 	descriptorCapacity := int(groupConcatMinRunSize/(4*8)) + 1
-	exec.orderedSpillRuns[0] = make([]groupConcatSpillRun, 0, descriptorCapacity)
+	groupConcatOf(exec).orderedSpillRuns = [][]groupConcatSpillRun{make([]groupConcatSpillRun, 0, descriptorCapacity)}
 	require.GreaterOrEqual(t, exec.Size(), groupConcatMinRunSize)
-	require.Less(t, exec.activeOrderedMemorySize(), groupConcatMinRunSize)
-	require.Equal(t, exec.fixedAndSpilledMemorySize(), exec.AdditionalMemorySize())
+	require.Less(t, exec.states.savedBytes(), groupConcatMinRunSize)
 
 	value := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{"x"})
 	key := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{"k"})
 	require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{value, key}))
 	require.Zero(t, fileCreates)
-	require.Empty(t, exec.orderedSpillRuns[0])
+	require.Empty(t, groupConcatOf(exec).orderedSpillRuns[0])
 
 	value.Free(mp)
 	key.Free(mp)
@@ -399,9 +399,9 @@ func TestGroupConcatInputSpillBoundsRunsAndWriteAmplification(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "")))
-	exec.maxLen = 4
+	groupConcatOf(exec).maxLen = 4
 	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, 1)
 	require.NoError(t, exec.GroupGrow(1))
 
@@ -434,15 +434,15 @@ func TestGroupConcatInputSpillBoundsRunsAndWriteAmplification(t *testing.T) {
 	keyVec := buildVarlenVec(t, mp, types.T_varchar.ToType(), keys)
 	require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{valueVec, keyVec}))
 
-	require.LessOrEqual(t, len(exec.orderedSpillRuns[0]), groupConcatMergeFanIn)
+	require.LessOrEqual(t, len(groupConcatOf(exec).orderedSpillRuns[0]), groupConcatMergeFanIn)
 	require.LessOrEqual(t, spillRows, int64(rowCount*2))
 	require.Less(t, spillBytes, int64(rowCount*keySize*3))
 	require.Less(t, peakMemory, int64(groupConcatMinRunSize*10))
 
 	result, err := exec.FlushWithContext(context.Background())
 	require.NoError(t, err)
-	require.Len(t, result[0].GetBytesAt(0), int(exec.maxLen))
-	require.LessOrEqual(t, len(exec.orderedSpillRuns[0]), groupConcatMergeFanIn)
+	require.Len(t, result[0].GetBytesAt(0), int(groupConcatOf(exec).maxLen))
+	require.LessOrEqual(t, len(groupConcatOf(exec).orderedSpillRuns[0]), groupConcatMergeFanIn)
 	require.LessOrEqual(t, spillRows, int64(rowCount*2))
 	require.Less(t, spillBytes, int64(rowCount*keySize*3))
 
@@ -462,7 +462,7 @@ func TestGroupConcatGroupedDistinctSpillAndCancellation(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 	require.NoError(t, exec.GroupGrow(2))
 	fileCreates := 0
@@ -488,8 +488,8 @@ func TestGroupConcatGroupedDistinctSpillAndCancellation(t *testing.T) {
 		[]*vector.Vector{values, keys},
 	))
 	require.Equal(t, 1, fileCreates)
-	require.NotEmpty(t, exec.orderedSpillRuns[0])
-	require.NotEmpty(t, exec.orderedSpillRuns[1])
+	require.NotEmpty(t, groupConcatOf(exec).orderedSpillRuns[0])
+	require.NotEmpty(t, groupConcatOf(exec).orderedSpillRuns[1])
 
 	result, err := exec.FlushWithContext(context.Background())
 	require.NoError(t, err)
@@ -500,7 +500,7 @@ func TestGroupConcatGroupedDistinctSpillAndCancellation(t *testing.T) {
 	keys.Free(mp)
 	exec.Free()
 
-	cancelExec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	cancelExec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, cancelExec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 	require.NoError(t, cancelExec.GroupGrow(1))
 	value := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{"x"})
@@ -524,7 +524,7 @@ func TestGroupConcatSpillCompactsFanIn(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 	require.NoError(t, exec.GroupGrow(1))
 	fileCreates := 0
@@ -537,20 +537,21 @@ func TestGroupConcatSpillCompactsFanIn(t *testing.T) {
 		return file, err
 	}, nil)
 
+	groupConcatOf(exec).orderedSpillRuns = make([][]groupConcatSpillRun, 1)
 	want := make([]string, groupConcatMergeFanIn+1)
 	for i := range want {
 		want[i] = fmt.Sprintf("%02d", i)
-		entry := groupConcatOrderedEntry{
+		entry := groupConcatEntry{
 			concatPayload: appendPayloadField(nil, []byte(want[i]), false),
 			orderPayload:  appendPayloadField(nil, []byte(want[i]), false),
 		}
-		require.NoError(t, exec.writeOrderedRun(context.Background(), 0, []groupConcatOrderedEntry{entry}))
+		require.NoError(t, groupConcatOf(exec).writeOrderedRun(context.Background(), 0, []groupConcatEntry{entry}))
 	}
-	require.Len(t, exec.orderedSpillRuns[0], groupConcatMergeFanIn+1)
+	require.Len(t, groupConcatOf(exec).orderedSpillRuns[0], groupConcatMergeFanIn+1)
 	result, err := exec.FlushWithContext(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, strings.Join(want, ","), string(result[0].GetBytesAt(0)))
-	require.LessOrEqual(t, len(exec.orderedSpillRuns[0]), groupConcatMergeFanIn)
+	require.LessOrEqual(t, len(groupConcatOf(exec).orderedSpillRuns[0]), groupConcatMergeFanIn)
 	require.Equal(t, 1, fileCreates)
 	result[0].Free(result[0].MPool())
 	exec.Free()
@@ -563,7 +564,7 @@ func TestReadGroupConcatRunEntryRejectsTruncatedData(t *testing.T) {
 	defer file.Close()
 
 	run := groupConcatSpillRun{}
-	_, err = readGroupConcatRunEntry(file, &run)
+	_, err = (&groupConcat{h0SpillData: file}).readRunEntry(&run)
 	require.NoError(t, err)
 
 	_, err = file.Write([]byte{0, 0})
@@ -571,7 +572,7 @@ func TestReadGroupConcatRunEntryRejectsTruncatedData(t *testing.T) {
 	_, err = file.Seek(0, io.SeekStart)
 	require.NoError(t, err)
 	run = groupConcatSpillRun{end: 2}
-	_, err = readGroupConcatRunEntry(file, &run)
+	_, err = (&groupConcat{h0SpillData: file}).readRunEntry(&run)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 
 	require.NoError(t, file.Truncate(0))
@@ -582,8 +583,8 @@ func TestReadGroupConcatRunEntryRejectsTruncatedData(t *testing.T) {
 	_, err = file.Seek(0, io.SeekStart)
 	require.NoError(t, err)
 	run = groupConcatSpillRun{end: 7}
-	_, err = readGroupConcatRunEntry(file, &run)
-	require.ErrorContains(t, err, "invalid group_concat ordered payload")
+	_, err = (&groupConcat{h0SpillData: file}).readRunEntry(&run)
+	require.ErrorContains(t, err, "invalid group_concat entry")
 }
 
 func TestGroupConcatDistinctAndHelpers(t *testing.T) {
@@ -595,7 +596,7 @@ func TestGroupConcatDistinctAndHelpers(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType(), types.T_int64.ToType()}),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.True(t, exec.IsDistinct())
 	require.NoError(t, exec.PreAllocateGroups(1))
 	require.NoError(t, exec.GroupGrow(1))
@@ -737,13 +738,6 @@ func TestGroupConcatGeometryUsesBinaryResult(t *testing.T) {
 			defer exec.Free()
 			require.NoError(t, exec.GroupGrow(1))
 			require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 20)))
-			payload := appendPayloadField(nil, tc.wkb, false)
-			scratch, truncated, err := exec.(*groupConcatExec).appendConcatPayload(
-				make([]byte, 0, 64), payload)
-			require.NoError(t, err)
-			require.True(t, truncated)
-			require.Equal(t, tc.wkb[:20], scratch)
-			require.LessOrEqual(t, cap(scratch), 64)
 
 			values := vector.NewVec(tc.typ, mp)
 			defer values.Free(mp)
@@ -792,12 +786,12 @@ func TestGroupConcatLargeGeometryAcrossFinalizers(t *testing.T) {
 				argTypes:  argTypes,
 				retType:   GroupConcatReturnType([]types.Type{typ}),
 				emptyNull: true,
-			}, "").(*groupConcatExec)
+			}, "")
 
 			if tc.ordered {
 				require.NoError(t, exec.Configure(testGroupConcatOrderConfig(
 					1, []byte{groupConcatOrderAsc}, "")))
-				exec.maxLen = 20
+				groupConcatOf(exec).maxLen = 20
 			} else {
 				require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 20)))
 			}
@@ -839,7 +833,7 @@ func TestGroupConcatLargeGeometryAcrossFinalizers(t *testing.T) {
 			}
 			require.NoError(t, exec.BatchFill(0, groups, vectors))
 			if tc.spill {
-				require.True(t, exec.hasOrderedSpillRuns())
+				require.True(t, groupConcatOf(exec).Spilled())
 			}
 
 			results, err := exec.FlushWithContext(context.Background())
@@ -923,10 +917,10 @@ func TestGroupConcatLargeValuesAcrossOrderedSpill(t *testing.T) {
 				argTypes:  []types.Type{tc.typ, types.T_int64.ToType()},
 				retType:   GroupConcatReturnType([]types.Type{tc.typ}),
 				emptyNull: true,
-			}, "").(*groupConcatExec)
+			}, "")
 			defer exec.Free()
 			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "")))
-			exec.maxLen = uint64(len(tc.want))
+			groupConcatOf(exec).maxLen = uint64(len(tc.want))
 			require.NoError(t, exec.GroupGrow(1))
 			ConfigureGroupConcatH0Spill(
 				exec, groupConcatMinRunSize, context.Background(),
@@ -945,7 +939,7 @@ func TestGroupConcatLargeValuesAcrossOrderedSpill(t *testing.T) {
 			defer order.Free(mp)
 			require.NoError(t, vector.AppendFixed(order, int64(1), false, mp))
 			require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{values, order}))
-			require.True(t, exec.hasOrderedSpillRuns())
+			require.True(t, groupConcatOf(exec).Spilled())
 
 			result, err := exec.FlushWithContext(context.Background())
 			defer func() {
@@ -1015,7 +1009,7 @@ func TestGroupConcatVectorValuesAcrossFinalizers(t *testing.T) {
 				retType:   GroupConcatReturnType([]types.Type{valueType}),
 				emptyNull: true,
 			}
-			exec := newGroupConcatExec(mp, info, "|").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, "|")
 			defer exec.Free()
 			if tc.ordered {
 				require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
@@ -1126,7 +1120,7 @@ func TestGroupConcatPreservesTextCharsetForNestedMin(t *testing.T) {
 	}
 }
 
-func TestGroupConcatDistinctMergeError(t *testing.T) {
+func TestGroupConcatDistinctMerge(t *testing.T) {
 	mp := mpool.MustNewZero()
 	info := multiAggInfo{
 		aggID:     89,
@@ -1135,8 +1129,8 @@ func TestGroupConcatDistinctMergeError(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 		emptyNull: true,
 	}
-	left := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
-	right := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	left := newGroupConcatExec(mp, info, ",")
+	right := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, left.GroupGrow(1))
 	require.NoError(t, right.GroupGrow(1))
 
@@ -1144,12 +1138,12 @@ func TestGroupConcatDistinctMergeError(t *testing.T) {
 	require.NoError(t, left.Fill(0, 0, []*vector.Vector{vec}))
 	require.NoError(t, right.Fill(0, 0, []*vector.Vector{vec}))
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{vec}))
-	require.Error(t, left.BatchMerge(right, 0, []uint64{1}))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
-	err := left.BatchMerge(right, 0, []uint64{1})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "distinct agg should be run in only one node")
-
+	results, err := left.Flush()
+	require.NoError(t, err)
+	require.Equal(t, "x", string(results[0].GetBytesAt(0)))
+	results[0].Free(mp)
 	vec.Free(mp)
 	left.Free()
 	right.Free()
@@ -1168,7 +1162,7 @@ func TestGroupConcatOrderByMultipleArguments(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(3, []byte{groupConcatOrderAsc}, "|")))
 	require.NoError(t, exec.GroupGrow(1))
 
@@ -1208,7 +1202,7 @@ func TestGroupConcatOrderByMultipleKeysAndNullPlacement(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(
 		1,
 		[]byte{
@@ -1259,7 +1253,7 @@ func TestGroupConcatOrderedDistinctSortsBeforeDedup(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(2, []byte{groupConcatOrderAsc}, ",")))
 	require.NoError(t, exec.GroupGrow(1))
 
@@ -1274,8 +1268,6 @@ func TestGroupConcatOrderedDistinctSortsBeforeDedup(t *testing.T) {
 		[]uint64{1, 1, 1, 1},
 		[]*vector.Vector{values, suffixes, orderKey},
 	))
-	require.Len(t, exec.orderedDistinct[0], 3)
-	require.Zero(t, exec.state[0].argCnt[0])
 	result, err := exec.Flush()
 	require.NoError(t, err)
 	require.Equal(t, "a1,a2,b2", string(result[0].GetBytesAt(0)))
@@ -1296,7 +1288,7 @@ func TestGroupConcatOrderedDistinctKeepsOneCandidatePerTuple(t *testing.T) {
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 	require.NoError(t, exec.GroupGrow(1))
 
@@ -1317,8 +1309,6 @@ func TestGroupConcatOrderedDistinctKeepsOneCandidatePerTuple(t *testing.T) {
 		[]*vector.Vector{values, orderKeys},
 	))
 
-	require.Len(t, exec.orderedDistinct[0], 1)
-	require.Zero(t, exec.state[0].argCnt[0])
 	result, err := exec.Flush()
 	require.NoError(t, err)
 	require.Equal(t, "same", string(result[0].GetBytesAt(0)))
@@ -1340,8 +1330,8 @@ func TestGroupConcatOrderedDistinctCanMerge(t *testing.T) {
 		emptyNull: true,
 	}
 	config := testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")
-	left := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
-	right := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	left := newGroupConcatExec(mp, info, ",")
+	right := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, left.Configure(config))
 	require.NoError(t, right.Configure(config))
 	require.NoError(t, left.GroupGrow(1))
@@ -1383,7 +1373,7 @@ func TestGroupConcatOrderConfigValidationAndReturnType(t *testing.T) {
 	}
 
 	t.Run("binary order key does not change return type", func(t *testing.T) {
-		exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+		exec := newGroupConcatExec(mp, info, ",")
 		require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 		require.Equal(t, types.T_text, exec.retType.Oid)
 		exec.Free()
@@ -1402,30 +1392,30 @@ func TestGroupConcatOrderConfigValidationAndReturnType(t *testing.T) {
 			),
 		}
 		for _, config := range cases {
-			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, ",")
 			require.Error(t, exec.Configure(config))
 			exec.Free()
 		}
 	})
 
 	t.Run("legacy separator can use old magic prefix", func(t *testing.T) {
-		exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+		exec := newGroupConcatExec(mp, info, ",")
 		separator := []byte("\x00GCORDER2")
 		require.NoError(t, exec.Configure(separator))
-		require.Equal(t, separator, exec.separator)
-		require.Zero(t, exec.orderArgCnt)
+		require.Equal(t, separator, groupConcatOf(exec).separator)
+		require.Zero(t, len(groupConcatOf(exec).orderArgIndexes))
 		exec.Free()
 	})
 
 	t.Run("legacy config clears ordered metadata", func(t *testing.T) {
-		exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+		exec := newGroupConcatExec(mp, info, ",")
 		require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 		require.NoError(t, exec.Configure([]byte("|")))
-		require.Equal(t, len(info.argTypes), exec.concatArgCnt)
-		require.Zero(t, exec.orderArgCnt)
-		require.Nil(t, exec.orderDesc)
-		require.Nil(t, exec.orderNullsLast)
-		require.Equal(t, []byte("|"), exec.separator)
+		require.Equal(t, len(info.argTypes), groupConcatOf(exec).concatArgCnt)
+		require.Zero(t, len(groupConcatOf(exec).orderArgIndexes))
+		require.Nil(t, groupConcatOf(exec).orderDesc)
+		require.Nil(t, groupConcatOf(exec).orderNullsLast)
+		require.Equal(t, []byte("|"), groupConcatOf(exec).separator)
 		require.Equal(t, types.T_blob, exec.retType.Oid)
 		exec.Free()
 	})
@@ -1454,7 +1444,7 @@ func TestGroupConcatOrderedMaxLen(t *testing.T) {
 	}
 	planConfig := testGroupConcatOrderPayload(1, []byte{groupConcatOrderAsc}, "|")
 	runtimeConfig := EncodeGroupConcatOrderedConfig(planConfig, 5)
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.Configure(runtimeConfig))
 	require.NoError(t, exec.GroupGrow(2))
 
@@ -1508,9 +1498,9 @@ func TestGroupConcatH0WarningCounterSkipsNullWithOrdering(t *testing.T) {
 				retType:   types.T_text.ToType(),
 				emptyNull: true,
 			}
-			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, ",")
 			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
-			exec.maxLen = 4
+			groupConcatOf(exec).maxLen = 4
 			require.NoError(t, exec.GroupGrow(1))
 
 			values := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{"aa", "", "bbb"})
@@ -1534,7 +1524,7 @@ func TestGroupConcatH0WarningCounterSkipsNullWithOrdering(t *testing.T) {
 				[]*vector.Vector{values, orderKeys},
 			))
 			if tc.spill {
-				require.NoError(t, exec.spillOrderedState(context.Background()))
+				require.NoError(t, groupConcatOf(exec).spillOrderedState(context.Background()))
 			}
 
 			results, err := exec.FlushWithContext(context.Background())
@@ -1562,7 +1552,7 @@ func TestGroupConcatMaxLen(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 5)))
 
@@ -1587,7 +1577,7 @@ func TestGroupConcatBatchFillOffsetKeepsWarningSourceRow(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, "").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, "")
 	require.NoError(t, exec.GroupGrow(1))
 	SetGroupConcatMultiGroupContext(exec, true)
 	require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 3)))
@@ -1615,7 +1605,7 @@ func TestGroupConcatMaxLenReportsWarningsOnce(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 5)))
 	values := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{"aa", "bb", "cc"})
@@ -1663,7 +1653,7 @@ func TestGroupConcatWarningRetentionLimitControlsPrefix(t *testing.T) {
 				retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 				emptyNull: true,
 			}
-			exec := newGroupConcatExec(mp, info, "").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, "")
 			ConfigureGroupConcatWarningRetention(exec, tc.limit)
 			require.NoError(t, exec.GroupGrow(1))
 			require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 2)))
@@ -1694,7 +1684,7 @@ func TestGroupConcatWarningsCountOnlySinkReceivesAllRows(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, "").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, "")
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 2)))
 	values := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{"a", "b", "c"})
@@ -1714,14 +1704,14 @@ func TestGroupConcatWarningsCountOnlySinkReceivesAllRows(t *testing.T) {
 
 func TestGroupConcatWarningAccumulatorRetainsProductionOrderPrefix(t *testing.T) {
 	mp := mpool.MustNewZero()
-	makeExec := func(base uint64) (*groupConcatExec, *vector.Vector, *vector.Vector) {
+	makeExec := func(base uint64) (*groupAggExec, *vector.Vector, *vector.Vector) {
 		info := multiAggInfo{
 			aggID:     99,
 			argTypes:  []types.Type{types.T_varchar.ToType()},
 			retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 			emptyNull: true,
 		}
-		exec := newGroupConcatExec(mp, info, "").(*groupConcatExec)
+		exec := newGroupConcatExec(mp, info, "")
 		require.NoError(t, exec.GroupGrow(40))
 		require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 3)))
 		values := make([]string, 80)
@@ -1766,9 +1756,9 @@ func TestGroupConcatWarningAccumulatorRetainsProductionOrderPrefix(t *testing.T)
 }
 
 func TestGroupConcatExecRetainsProductionOrderPrefix(t *testing.T) {
-	exec := &groupConcatExec{warningRetentionLimit: 1}
-	exec.recordTruncation(3)
-	exec.recordTruncation(2)
+	exec := gcWrap(&groupConcat{warningRetentionLimit: 1})
+	groupConcatOf(exec).recordTruncation(3)
+	groupConcatOf(exec).recordTruncation(2)
 
 	total, warnings := ConsumeGroupConcatWarnings(exec)
 	require.Equal(t, uint64(2), total)
@@ -1779,13 +1769,13 @@ func TestGroupConcatWarningBudgetSealsAfterRejectedPrefixRow(t *testing.T) {
 	budget := process.NewWarningDiagnosticBudget(
 		process.WarningDiagnosticRecordOverhead +
 			uint64(groupConcatWarningMessageLength(1)))
-	exec := &groupConcatExec{
+	exec := gcWrap(&groupConcat{
 		warningRetentionLimit: 2,
 		warningBudget:         budget,
-	}
+	})
 
-	exec.recordTruncation(100000)
-	exec.recordTruncation(1)
+	groupConcatOf(exec).recordTruncation(100000)
+	groupConcatOf(exec).recordTruncation(1)
 
 	total, warnings := ConsumeGroupConcatWarnings(exec)
 	require.Equal(t, uint64(2), total)
@@ -1795,11 +1785,11 @@ func TestGroupConcatWarningBudgetSealsAfterRejectedPrefixRow(t *testing.T) {
 
 func TestGroupConcatWarningAccumulatorTransfersBudgetBeforeFormatting(t *testing.T) {
 	budget := process.NewWarningDiagnosticBudget(process.WarningDiagnosticMaxBytes)
-	exec := &groupConcatExec{
+	exec := gcWrap(&groupConcat{
 		warningRetentionLimit: 1,
 		warningBudget:         budget,
-	}
-	exec.recordTruncation(7)
+	})
+	groupConcatOf(exec).recordTruncation(7)
 
 	var accumulator GroupConcatWarningAccumulator
 	accumulator.SetWarningRetentionLimit(1)
@@ -1817,20 +1807,20 @@ func TestGroupConcatWarningAccumulatorTransfersBudgetBeforeFormatting(t *testing
 func TestGroupConcatWarningAdmissionBoundsLargeRetentionBeforeFormatting(t *testing.T) {
 	const maxErrorCount = int(^uint16(0))
 	budget := process.NewWarningDiagnosticBudget(process.WarningDiagnosticMaxBytes)
-	exec := &groupConcatExec{
+	exec := gcWrap(&groupConcat{
 		warningRetentionLimit: maxErrorCount,
 		warningBudget:         budget,
-	}
+	})
 	for row := uint64(1); row <= uint64(maxErrorCount); row++ {
-		exec.recordTruncation(row)
+		groupConcatOf(exec).recordTruncation(row)
 	}
 
-	require.Equal(t, uint64(maxErrorCount), exec.truncationCount)
-	require.NotEmpty(t, exec.truncationRows)
-	require.Less(t, len(exec.truncationRows), maxErrorCount)
-	require.LessOrEqual(t, exec.warningChargeBytes, uint64(process.WarningDiagnosticMaxBytes))
-	require.Equal(t, exec.warningChargeBytes, budget.Used())
-	retained := len(exec.truncationRows)
+	require.Equal(t, uint64(maxErrorCount), groupConcatOf(exec).truncationCount)
+	require.NotEmpty(t, groupConcatOf(exec).truncationRows)
+	require.Less(t, len(groupConcatOf(exec).truncationRows), maxErrorCount)
+	require.LessOrEqual(t, groupConcatOf(exec).warningChargeBytes, uint64(process.WarningDiagnosticMaxBytes))
+	require.Equal(t, groupConcatOf(exec).warningChargeBytes, budget.Used())
+	retained := len(groupConcatOf(exec).truncationRows)
 
 	var accumulator GroupConcatWarningAccumulator
 	accumulator.SetWarningRetentionLimit(maxErrorCount)
@@ -1860,55 +1850,55 @@ func TestGroupConcatWarningConfigurationRebindsBudgetAndCapacity(t *testing.T) {
 	rowTwoCharge := groupConcatWarningRecordBytes(2)
 
 	budget := process.NewWarningDiagnosticBudget(process.WarningDiagnosticMaxBytes)
-	exec := &groupConcatExec{
+	exec := gcWrap(&groupConcat{
 		warningRetentionLimit: 4,
 		truncationRows:        make([]GroupConcatWarning, 2, 8),
-	}
-	exec.truncationRows[0] = GroupConcatWarning{Row: 1}
-	exec.truncationRows[1] = GroupConcatWarning{Row: 2}
+	})
+	groupConcatOf(exec).truncationRows[0] = GroupConcatWarning{Row: 1}
+	groupConcatOf(exec).truncationRows[1] = GroupConcatWarning{Row: 2}
 	ConfigureGroupConcatWarningBudget(exec, budget)
 	require.Equal(t, rowOneCharge+rowTwoCharge, budget.Used())
 
 	ConfigureGroupConcatWarningRetention(exec, 1)
-	require.Len(t, exec.truncationRows, 1)
-	require.LessOrEqual(t, cap(exec.truncationRows), 2)
+	require.Len(t, groupConcatOf(exec).truncationRows, 1)
+	require.LessOrEqual(t, cap(groupConcatOf(exec).truncationRows), 2)
 	require.Equal(t, rowOneCharge, budget.Used())
 	ConfigureGroupConcatWarningRetention(exec, int(^uint16(0))+1)
-	require.Equal(t, int(^uint16(0)), exec.warningRetentionLimit)
+	require.Equal(t, int(^uint16(0)), groupConcatOf(exec).warningRetentionLimit)
 	ConfigureGroupConcatWarningRetention(exec, -1)
-	require.Zero(t, exec.warningRetentionLimit)
-	require.Empty(t, exec.truncationRows)
+	require.Zero(t, groupConcatOf(exec).warningRetentionLimit)
+	require.Empty(t, groupConcatOf(exec).truncationRows)
 	require.Zero(t, budget.Used())
 
-	rebind := &groupConcatExec{
+	rebind := gcWrap(&groupConcat{
 		warningRetentionLimit: 2,
 		truncationRows: []GroupConcatWarning{
 			{Row: 1},
 			{Row: 2},
 		},
-	}
+	})
 	oldBudget := process.NewWarningDiagnosticBudget(process.WarningDiagnosticMaxBytes)
 	ConfigureGroupConcatWarningBudget(rebind, oldBudget)
 	smallBudget := process.NewWarningDiagnosticBudget(rowOneCharge)
 	ConfigureGroupConcatWarningBudget(rebind, smallBudget)
 	require.Zero(t, oldBudget.Used())
-	require.Len(t, rebind.truncationRows, 1)
-	require.True(t, rebind.warningRetentionSealed)
+	require.Len(t, groupConcatOf(rebind).truncationRows, 1)
+	require.True(t, groupConcatOf(rebind).warningRetentionSealed)
 	require.Equal(t, rowOneCharge, smallBudget.Used())
 	ConfigureGroupConcatWarningBudget(rebind, smallBudget)
 	ConfigureGroupConcatWarningBudget(rebind, nil)
-	require.NotSame(t, smallBudget, rebind.warningBudget)
-	require.False(t, rebind.warningRetentionSealed)
-	require.Equal(t, rowOneCharge, rebind.warningBudget.Used())
-	rebind.clearTruncationWarnings()
-	require.Zero(t, rebind.warningBudget.Used())
+	require.NotSame(t, smallBudget, groupConcatOf(rebind).warningBudget)
+	require.False(t, groupConcatOf(rebind).warningRetentionSealed)
+	require.Equal(t, rowOneCharge, groupConcatOf(rebind).warningBudget.Used())
+	groupConcatOf(rebind).clearTruncationWarnings()
+	require.Zero(t, groupConcatOf(rebind).warningBudget.Used())
 
 	ConfigureGroupConcatWarningRetention(nil, 1)
 	ConfigureGroupConcatWarningBudget(nil, nil)
 	require.Equal(t, groupConcatWarningRetentionLimit, GroupConcatWarningRetentionLimit(nil))
-	invalid := &groupConcatExec{warningRetentionLimit: -1}
+	invalid := gcWrap(&groupConcat{warningRetentionLimit: -1})
 	require.Zero(t, GroupConcatWarningRetentionLimit(invalid))
-	invalid.warningRetentionLimit = int(^uint16(0)) + 1
+	groupConcatOf(invalid).warningRetentionLimit = int(^uint16(0)) + 1
 	require.Equal(t, int(^uint16(0)), GroupConcatWarningRetentionLimit(invalid))
 }
 
@@ -2002,7 +1992,7 @@ func TestGroupConcatWarningsAreDiscardedAfterFailedFinalization(t *testing.T) {
 		emptyNull: true,
 	}
 	orderConfig := testGroupConcatOrderPayload(1, []byte{groupConcatOrderAsc}, "")
-	exec := newGroupConcatExec(mp, info, "").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, "")
 	require.NoError(t, exec.Configure(EncodeGroupConcatOrderedConfig(orderConfig, 5)))
 	require.NoError(t, exec.GroupGrow(1))
 	values := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{"aa", "bb", "cc"})
@@ -2040,7 +2030,7 @@ func TestGroupConcatWarningsAreDiscardedWhenLaterGroupFinalizationFails(t *testi
 		emptyNull: true,
 	}
 	orderConfig := testGroupConcatOrderPayload(1, []byte{groupConcatOrderAsc}, "")
-	exec := newGroupConcatExec(mp, info, "").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, "")
 	require.NoError(t, exec.Configure(EncodeGroupConcatOrderedConfig(orderConfig, 5)))
 	require.NoError(t, exec.GroupGrow(2))
 	values := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{
@@ -2061,7 +2051,7 @@ func TestGroupConcatWarningsAreDiscardedWhenLaterGroupFinalizationFails(t *testi
 	}
 	_, err := exec.FlushWithContext(ctx)
 	require.ErrorIs(t, err, context.Canceled)
-	require.Zero(t, exec.truncationCount)
+	require.Zero(t, groupConcatOf(exec).truncationCount)
 	sink := &groupConcatWarningSink{}
 	ReportGroupConcatWarnings(exec, sink)
 	require.Zero(t, sink.total)
@@ -2081,7 +2071,7 @@ func TestGroupConcatMaxLenCanTruncateSeparator(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.Configure(EncodeGroupConcatConfig("--", 3)))
 
@@ -2106,7 +2096,7 @@ func TestGroupConcatMaxLenKeepsTextWellFormed(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.Configure(EncodeGroupConcatConfig("", 4)))
 
@@ -2149,13 +2139,13 @@ func TestGroupConcatMaxLenStopsAfterTruncatedUTF8Argument(t *testing.T) {
 				retType:   types.T_text.ToType(),
 				emptyNull: true,
 			}
-			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, ",")
 			if tc.ordered {
 				require.NoError(t, exec.Configure(testGroupConcatOrderConfig(2, []byte{groupConcatOrderAsc}, ",")))
 			} else {
 				require.NoError(t, exec.Configure(EncodeGroupConcatConfig(",", 4)))
 			}
-			exec.maxLen = 4
+			groupConcatOf(exec).maxLen = 4
 			require.NoError(t, exec.GroupGrow(1))
 
 			first := buildVarlenVec(t, mp, types.T_varchar.ToType(), []string{"你好", "later"})
@@ -2188,7 +2178,7 @@ func TestGroupConcatMaxLenStopsAfterTruncatedUTF8Argument(t *testing.T) {
 
 			require.NoError(t, exec.BatchFill(0, []uint64{1, 1}, vectors))
 			if tc.spill {
-				require.True(t, exec.hasOrderedSpillRuns())
+				require.True(t, groupConcatOf(exec).Spilled())
 			}
 			results, err := exec.FlushWithContext(context.Background())
 			require.NoError(t, err)
@@ -2214,7 +2204,7 @@ func TestGroupConcatMaxLenStopsAfterTruncatedSeparator(t *testing.T) {
 		retType:   GroupConcatReturnType([]types.Type{types.T_varchar.ToType()}),
 		emptyNull: true,
 	}
-	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	exec := newGroupConcatExec(mp, info, ",")
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.Configure(EncodeGroupConcatConfig("你好", 2)))
 
@@ -2232,16 +2222,6 @@ func TestGroupConcatMaxLenStopsAfterTruncatedSeparator(t *testing.T) {
 }
 
 func TestGroupConcatOrderedPayloadValidation(t *testing.T) {
-	t.Run("invalid envelope", func(t *testing.T) {
-		_, _, err := splitGroupConcatOrderedPayload(nil)
-		require.Error(t, err)
-
-		payload := make([]byte, 4)
-		binary.BigEndian.PutUint32(payload, 1)
-		_, _, err = splitGroupConcatOrderedPayload(payload)
-		require.Error(t, err)
-	})
-
 	t.Run("invalid order fields release vectors", func(t *testing.T) {
 		mp := mpool.MustNewZero()
 		info := multiAggInfo{
@@ -2250,17 +2230,17 @@ func TestGroupConcatOrderedPayloadValidation(t *testing.T) {
 			retType:   types.T_text.ToType(),
 			emptyNull: true,
 		}
-		exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+		exec := newGroupConcatExec(mp, info, ",")
 		require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
 
-		entries := []groupConcatOrderedEntry{{orderPayload: []byte{1, 0}}}
-		_, err := exec.restoreOrderVectors(context.Background(), entries)
+		entries := []groupConcatEntry{{orderPayload: []byte{1, 0}}}
+		_, err := groupConcatOf(exec).restoreOrderVectors(context.Background(), entries)
 		require.Error(t, err)
 		require.Zero(t, mp.CurrNB())
 
 		badFixedField := appendPayloadField(nil, []byte{1}, false)
 		entries[0].orderPayload = badFixedField
-		_, err = exec.restoreOrderVectors(context.Background(), entries)
+		_, err = groupConcatOf(exec).restoreOrderVectors(context.Background(), entries)
 		require.Error(t, err)
 		require.Zero(t, mp.CurrNB())
 		exec.Free()
@@ -2318,7 +2298,7 @@ func TestGroupConcatAccountedDistinctModeIndependentOfOrder(t *testing.T) {
 			name:   "ordered",
 			params: []types.Type{varchar, varchar},
 			config: testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ","),
-			want:   false,
+			want:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2329,22 +2309,21 @@ func TestGroupConcatAccountedDistinctModeIndependentOfOrder(t *testing.T) {
 			configFirst, err := MakeAgg(mp, AggIdOfGroupConcat, true, tc.params...)
 			require.NoError(t, err)
 			require.NoError(t, configFirst.Configure(tc.config))
-			require.NoError(t, configFirst.(*groupConcatExec).SetAllocationAccount(allocation))
+			require.NoError(t, configFirst.(*groupAggExec).SetAllocationAccount(allocation))
 
 			// the shared factory: the account first, then the configuration
 			accountFirst, err := MakeGroupAgg(mp, AggIdOfGroupConcat, true, allocation, tc.config, tc.params...)
 			require.NoError(t, err)
 
 			for _, exec := range []AggFuncExec{configFirst, accountFirst} {
-				info := exec.(*groupConcatExec).aggInfo
+				info := exec.(*groupAggExec).aggInfo
 				require.Equal(t, tc.want, info.isDistinct)
 				require.Equal(t, tc.want, info.preserveDistinctInputOrder)
-				require.Equal(t, tc.want, info.distinctInputOrderSourceRow)
 			}
 
 			for _, exec := range []AggFuncExec{configFirst, accountFirst} {
 				exec.Free()
-				require.NoError(t, exec.(*groupConcatExec).ClearAllocationAccount(allocation))
+				require.NoError(t, exec.(*groupAggExec).ClearAllocationAccount(allocation))
 			}
 			finishTestAggregateAllocation(t, registry, account)
 			require.Zero(t, mp.CurrNB())
@@ -2367,4 +2346,284 @@ func TestEncodeGroupConcatOrderPayloadRoundTrip(t *testing.T) {
 	require.Equal(t, []bool{true, false}, nullsLast)
 	require.Equal(t, "<|>", string(separator))
 	require.True(t, HasGroupConcatOrder(EncodeGroupConcatOrderedConfig(payload, 7)))
+}
+
+// A Flush empties each chunk after its Final: a last chunk of one group
+// must still number its warnings as a multi-group executor does.
+func TestGroupConcatWarningRowsInLaterChunk(t *testing.T) {
+	mp := mpool.MustNewZero()
+	info := multiAggInfo{
+		aggID:     AggIdOfGroupConcat,
+		argTypes:  []types.Type{types.T_varchar.ToType()},
+		retType:   types.T_text.ToType(),
+		emptyNull: true,
+	}
+	exec := newGroupConcatExec(mp, info, ",")
+	require.NoError(t, exec.Configure(EncodeGroupConcatConfig(",", 3)))
+	require.NoError(t, exec.GroupGrow(AggBatchSize+1))
+	values := buildVarlenVec(t, mp, types.T_varchar.ToType(),
+		[]string{"aa", "bb", "cc", "dd", "ee", "ff"})
+	last := uint64(AggBatchSize + 1)
+	require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, last, last, last},
+		[]*vector.Vector{values}))
+	results, err := exec.Flush()
+	require.NoError(t, err)
+	total, warnings := ConsumeGroupConcatWarnings(exec)
+	require.Equal(t, uint64(2), total)
+	require.Equal(t, []GroupConcatWarning{{Row: 1}, {Row: 4}}, warnings)
+	for _, v := range results {
+		v.Free(mp)
+	}
+	values.Free(mp)
+	exec.Free()
+	require.Zero(t, mp.CurrNB())
+}
+
+// An unordered GROUP_CONCAT(DISTINCT) preflight reserves room for each
+// distinct entry of a group once: a batch of one large value repeated in two
+// groups reserves what one row of each group does.
+func TestGroupConcatDistinctPreflightCountsEachEntryOnce(t *testing.T) {
+	for _, ordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ordered=%v", ordered), func(t *testing.T) {
+			testGroupConcatDistinctPreflightCountsEachEntryOnce(t, ordered)
+		})
+	}
+}
+
+func testGroupConcatDistinctPreflightCountsEachEntryOnce(t *testing.T, ordered bool) {
+	big := strings.Repeat("x", 4096)
+	run := func(vals []string, groups []uint64) int {
+		mp := mpool.MustNewZero()
+		registry, account, allocation := newTestAggregateAllocation(t)
+		argTypes := []types.Type{types.T_varchar.ToType()}
+		if ordered {
+			argTypes = append(argTypes, types.T_varchar.ToType())
+		}
+		exec := newGroupConcatExec(mp, multiAggInfo{
+			aggID:     AggIdOfGroupConcat,
+			distinct:  true,
+			argTypes:  argTypes,
+			retType:   types.T_text.ToType(),
+			emptyNull: true,
+		}, ",")
+		require.NoError(t, exec.SetAllocationAccount(allocation))
+		if ordered {
+			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ",")))
+		}
+		SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+		require.NoError(t, exec.GroupGrow(2))
+		vec := buildVarlenVec(t, mp, types.T_varchar.ToType(), vals)
+		vectors := []*vector.Vector{vec}
+		if ordered {
+			// ORDER BY the value itself
+			vectors = append(vectors, vec)
+		}
+		require.NoError(t, exec.PreflightBatchFill(0, groups, vectors))
+		capacity := int(exec.state[0].argSkl.Arena().Capacity())
+		require.NoError(t, exec.BatchFill(0, groups, vectors))
+		result, err := exec.FlushWithContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, big, string(result[0].GetBytesAt(0)))
+		require.Equal(t, big, string(result[0].GetBytesAt(1)))
+		result[0].Free(result[0].MPool())
+		vec.Free(mp)
+		exec.Free()
+		require.NoError(t, exec.ClearAllocationAccount(allocation))
+		finishTestAggregateAllocation(t, registry, account)
+		require.Zero(t, mp.CurrNB())
+		return capacity
+	}
+	vals := make([]string, 256)
+	groups := make([]uint64, 256)
+	for i := range vals {
+		vals[i] = big
+		groups[i] = uint64(1 + i%2)
+	}
+	require.Equal(t, run([]string{big, big}, []uint64{1, 2}), run(vals, groups))
+}
+
+func TestDistinctArgumentBatchSeenOrInsertHashed(t *testing.T) {
+	var batch distinctArgumentBatch
+	groups := []uint64{1, 1, 1, 2}
+	never := func(int) (bool, error) {
+		t.Fatal("rows of different hashes or groups must not be compared")
+		return false, nil
+	}
+	dup, err := batch.seenOrInsertHashed(groups, 0, 7, never)
+	require.NoError(t, err)
+	require.False(t, dup)
+	// Same hash, different entry: kept, and probing goes on past it.
+	dup, err = batch.seenOrInsertHashed(groups, 1, 7, func(int) (bool, error) { return false, nil })
+	require.NoError(t, err)
+	require.False(t, dup)
+	dup, err = batch.seenOrInsertHashed(groups, 2, 7, func(earlier int) (bool, error) { return earlier == 1, nil })
+	require.NoError(t, err)
+	require.True(t, dup)
+	// Same hash in another group is never compared.
+	dup, err = batch.seenOrInsertHashed(groups, 3, 7, never)
+	require.NoError(t, err)
+	require.False(t, dup)
+
+	var fresh distinctArgumentBatch
+	_, err = fresh.seenOrInsertHashed(groups, 0, 9, never)
+	require.NoError(t, err)
+	boom := errors.New("boom")
+	_, err = fresh.seenOrInsertHashed(groups, 1, 9, func(int) (bool, error) { return false, boom })
+	require.ErrorIs(t, err, boom)
+	_, err = fresh.seenOrInsertHashed(groups, len(groups), 9, never)
+	require.Error(t, err)
+}
+
+// An ordered GROUP_CONCAT(DISTINCT) compacted after every batch writes what
+// it writes uncompacted: each value once, where its first row comes in the
+// order. Compacted, it keeps one entry per value, tagged with that row.
+func TestGroupConcatOrderedDistinctCompaction(t *testing.T) {
+	const rows, values, groupCount, batch = 4096, 37, 3, 256
+	// The order key is a permutation of the rows: no two rows tie.
+	key := func(r int) int64 { return int64(r * 2654435761 % rows) }
+	value := func(r int) string { return fmt.Sprintf("v%02d", r*7%values) }
+	group := func(r int) uint64 { return uint64(r%groupCount) + 1 }
+	for _, desc := range []bool{false, true} {
+		better := func(a, b int64) bool { return a < b }
+		flag := groupConcatOrderAsc
+		if desc {
+			better, flag = func(a, b int64) bool { return a > b }, groupConcatOrderDesc
+		}
+		// best[g][v] is the key of the row of value v that comes first in group g.
+		best := make([]map[string]int64, groupCount)
+		want := make([]string, groupCount)
+		for g := range best {
+			best[g] = map[string]int64{}
+			for r := 0; r < rows; r++ {
+				if group(r) != uint64(g+1) {
+					continue
+				}
+				if k, ok := best[g][value(r)]; !ok || better(key(r), k) {
+					best[g][value(r)] = key(r)
+				}
+			}
+			vals := make([]string, 0, len(best[g]))
+			for v := range best[g] {
+				vals = append(vals, v)
+			}
+			slices.SortFunc(vals, func(a, b string) int {
+				if better(best[g][a], best[g][b]) {
+					return -1
+				}
+				return 1
+			})
+			want[g] = strings.Join(vals, ",")
+		}
+		for _, compact := range []bool{false, true} {
+			t.Run(fmt.Sprintf("desc=%v/compact=%v", desc, compact), func(t *testing.T) {
+				mp := mpool.MustNewZero()
+				registry, account, allocation := newTestAggregateAllocation(t)
+				exec := newGroupConcatExec(mp, multiAggInfo{
+					aggID:     AggIdOfGroupConcat,
+					distinct:  true,
+					argTypes:  []types.Type{types.T_varchar.ToType(), types.T_int64.ToType()},
+					retType:   types.T_text.ToType(),
+					emptyNull: true,
+				}, ",")
+				require.NoError(t, exec.SetAllocationAccount(allocation))
+				require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{flag}, ",")))
+				g := groupConcatOf(exec)
+				if compact {
+					g.compactMin = 1
+				}
+				SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+				require.NoError(t, exec.GroupGrow(groupCount))
+				for base := 0; base < rows; base += batch {
+					vals := make([]string, batch)
+					keys := make([]int64, batch)
+					groups := make([]uint64, batch)
+					for i := range vals {
+						vals[i], keys[i], groups[i] = value(base+i), key(base+i), group(base+i)
+					}
+					v := buildVarlenVec(t, mp, types.T_varchar.ToType(), vals)
+					k := vector.NewVec(types.T_int64.ToType(), mp)
+					require.NoError(t, vector.AppendFixedList(k, keys, nil, mp))
+					vectors := []*vector.Vector{v, k}
+					require.NoError(t, exec.PreflightBatchFill(0, groups, vectors))
+					require.NoError(t, exec.BatchFill(0, groups, vectors))
+					v.Free(mp)
+					k.Free(mp)
+				}
+				if compact {
+					for grp := range groupCount {
+						chunk, row := exec.states.Pos(uint64(grp))
+						require.Equal(t, len(best[grp]), exec.states.SavedRows(chunk, row))
+						require.NoError(t, exec.states.EachSavedTagged(chunk, row, func(_ []byte, tag uint64) error {
+							r := int(tag) - 1
+							require.Equal(t, uint64(grp+1), group(r))
+							require.Equal(t, best[grp][value(r)], key(r))
+							return nil
+						}))
+					}
+				}
+				result, err := exec.FlushWithContext(context.Background())
+				require.NoError(t, err)
+				for grp := range groupCount {
+					require.Equal(t, want[grp], string(result[0].GetBytesAt(grp)))
+				}
+				result[0].Free(result[0].MPool())
+				exec.Free()
+				require.NoError(t, exec.ClearAllocationAccount(allocation))
+				finishTestAggregateAllocation(t, registry, account)
+				require.Zero(t, mp.CurrNB())
+			})
+		}
+	}
+}
+
+// Compaction gives up, changing nothing, when it would keep most of the state:
+// here every entry is its value's only one.
+func TestGroupConcatOrderedDistinctCompactionSkipsWhenNothingToDrop(t *testing.T) {
+	const rows = 1024
+	mp := mpool.MustNewZero()
+	registry, account, allocation := newTestAggregateAllocation(t)
+	exec := newGroupConcatExec(mp, multiAggInfo{
+		aggID:     AggIdOfGroupConcat,
+		distinct:  true,
+		argTypes:  []types.Type{types.T_varchar.ToType(), types.T_int64.ToType()},
+		retType:   types.T_text.ToType(),
+		emptyNull: true,
+	}, ",")
+	require.NoError(t, exec.SetAllocationAccount(allocation))
+	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderDesc}, ",")))
+	g := groupConcatOf(exec)
+	g.compactMin = 1
+	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+	require.NoError(t, exec.GroupGrow(1))
+	want := make([]string, rows)
+	for base := 0; base < rows; base += 256 {
+		vals := make([]string, 256)
+		keys := make([]int64, 256)
+		groups := make([]uint64, 256)
+		for i := range vals {
+			r := base + i
+			vals[i], keys[i], groups[i] = fmt.Sprintf("v%04d", r), int64(r), 1
+			want[rows-1-r] = vals[i]
+		}
+		v := buildVarlenVec(t, mp, types.T_varchar.ToType(), vals)
+		k := vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, vector.AppendFixedList(k, keys, nil, mp))
+		vectors := []*vector.Vector{v, k}
+		require.NoError(t, exec.PreflightBatchFill(0, groups, vectors))
+		before := exec.state[0].argSkl
+		require.NoError(t, exec.BatchFill(0, groups, vectors))
+		// the state was not rebuilt
+		require.Same(t, before, exec.state[0].argSkl)
+		v.Free(mp)
+		k.Free(mp)
+	}
+	require.Equal(t, rows, exec.states.SavedRows(0, 0))
+	result, err := exec.FlushWithContext(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, strings.Join(want, ","), string(result[0].GetBytesAt(0)))
+	result[0].Free(result[0].MPool())
+	exec.Free()
+	require.NoError(t, exec.ClearAllocationAccount(allocation))
+	finishTestAggregateAllocation(t, registry, account)
+	require.Zero(t, mp.CurrNB())
 }

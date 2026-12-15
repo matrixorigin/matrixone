@@ -57,14 +57,17 @@ type Udf struct {
 	// SQL revisions use the same immutable identity envelope as Python. These
 	// fields are empty for legacy SQL rows, which intentionally remain on the
 	// historical text-expansion path until they are explicitly replaced.
-	DefinitionFingerprint           string       `json:"definition_fingerprint,omitempty"`
-	SemanticDefinitionSchemaVersion int          `json:"semantic_definition_schema_version,omitempty"`
-	Volatility                      string       `json:"volatility,omitempty"`
-	NullPolicy                      string       `json:"null_policy,omitempty"`
-	SQLMode                         *string      `json:"-"`
-	LegacyPower                     bool         `json:"-"`
-	RadixMagnitude                  bool         `json:"-"`
-	ArgsType                        []types.Type `json:"-"`
+	DefinitionFingerprint           string  `json:"definition_fingerprint,omitempty"`
+	SemanticDefinitionSchemaVersion int     `json:"semantic_definition_schema_version,omitempty"`
+	Volatility                      string  `json:"volatility,omitempty"`
+	NullPolicy                      string  `json:"null_policy,omitempty"`
+	SQLMode                         *string `json:"-"`
+	// ReturnDescriptor is the catalog return_descriptor. For a RETURNS TABLE
+	// function (RetType TABLE(K)) it lists the output columns.
+	ReturnDescriptor string       `json:"-"`
+	LegacyPower      bool         `json:"-"`
+	RadixMagnitude   bool         `json:"-"`
+	ArgsType         []types.Type `json:"-"`
 	// PythonArgTypes and PythonReturnType preserve the exact SQL declaration
 	// for Python's Arrow contract. The legacy catalog's args/rettype columns
 	// intentionally keep only logical type names, which is insufficient for

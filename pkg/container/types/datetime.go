@@ -907,8 +907,10 @@ func (dt Datetime) DatetimeMinusWithSecond(secondDt Datetime) int64 {
 
 func (dt Datetime) ConvertToMonth(secondDt Datetime) int64 {
 	leftDate, rightDate := dt.ToDate(), secondDt.ToDate()
+	_, leftMonth, leftDay, _ := leftDate.Calendar(true)
+	_, rightMonth, rightDay, _ := rightDate.Calendar(true)
 	monthDiff := (int64(leftDate.Year())-int64(rightDate.Year()))*12 +
-		int64(leftDate.Month()) - int64(rightDate.Month())
+		int64(leftMonth) - int64(rightMonth)
 	if monthDiff == 0 {
 		return 0
 	}
@@ -923,7 +925,6 @@ func (dt Datetime) ConvertToMonth(secondDt Datetime) int64 {
 	rightClock := int64(secondDt.Hour())*3600*MicroSecsPerSec +
 		int64(secondDt.Minute())*60*MicroSecsPerSec +
 		int64(secondDt.Sec())*MicroSecsPerSec + secondDt.MicroSec()
-	leftDay, rightDay := int(leftDate.Day()), int(rightDate.Day())
 	if monthDiff > 0 && (leftDay < rightDay || (leftDay == rightDay && leftClock < rightClock)) {
 		return monthDiff - 1
 	}
