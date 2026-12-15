@@ -7325,11 +7325,11 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 			}
 			col, ok := args.Expr.(*plan.Expr_Col)
 			if !ok {
-				if _, ok := args.Expr.(*plan.Expr_Lit); ok {
-					// COUNT(lit) e.g. count(1) from count(*): set ObjName+Obj so runtime uses countStarExec
+				if lit := args.GetLit(); lit != nil && !lit.Isnull {
+					// Only non-NULL constants contribute once per row.
 					agg.F.Func.ObjName = "starcount"
 					agg.F.Func.Obj = function.EncodeOverloadID(int32(function.STARCOUNT), 0)
-					return partialResults, partialResultTypes, columnMap
+					continue
 				}
 				return nil, nil, nil
 			} else {
@@ -7384,17 +7384,31 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
 		name := agg.F.Func.ObjName
+		if name == "starcount" {
+			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
+			continue
+		}
+		col := agg.F.Args[0].Expr.(*plan.Expr_Col)
+		seq, ok := columnMap[int(col.Col.ColPos)]
+		if !ok || seq >= int(blkMeta.BlockHeader().MetaColumnCount()) {
+			return &moerr.Error{}
+		}
+		meta := blkMeta.ColumnMeta(uint16(seq))
+		if name == "count" {
+			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows()) - int64(meta.NullCnt())
+			continue
+		}
+		// An all-NULL block contributes no extremum. An absent zone map
+		// alone cannot prove that, so fall back to scanning in that case.
+		if meta.NullCnt() == blkMeta.GetRows() {
+			continue
+		}
+		zm := meta.ZoneMap()
+		if !zm.IsInited() {
+			return &moerr.Error{}
+		}
 		switch name {
-		case "starcount":
-			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-		case "count":
-			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
-			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
 		case "min":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
 			if zm.GetType().FixedLength() < 0 {
 				return &moerr.Error{}
 			} else {
@@ -7487,7 +7501,7 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 						}
 					case types.T_decimal64:
 						min := types.DecodeFixed[types.Decimal64](zm.GetMinBuf())
-						if min < partialResults[i].(types.Decimal64) {
+						if min.Compare(partialResults[i].(types.Decimal64)) < 0 {
 							partialResults[i] = min
 						}
 					case types.T_decimal128:
@@ -7522,8 +7536,6 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 				}
 			}
 		case "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
 			if zm.GetType().FixedLength() < 0 {
 				return &moerr.Error{}
 			} else {
@@ -7616,7 +7628,7 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 						}
 					case types.T_decimal64:
 						max := types.DecodeFixed[types.Decimal64](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Decimal64) {
+						if max.Compare(partialResults[i].(types.Decimal64)) > 0 {
 							partialResults[i] = max
 						}
 					case types.T_decimal128:
