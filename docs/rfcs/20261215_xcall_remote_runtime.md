@@ -28,9 +28,9 @@ by the planner and stay so.
 
 C UDFs (#34644) are the native runtime's UDF languages: `LANGUAGE LIB` calls a
 function in a shared library loaded with purego, and `LANGUAGE C` compiles C
-source in the CN with libtcc (a JIT). Both are called batch by batch through
-the XCall ABI; for a function written per row, a tcc-generated wrapper runs
-the loop.
+source in the CN with libtcc (a JIT). Both are called batch by batch, through a
+batch interface for UDFs (`XBatchCall_`) with a per-instance context; for a
+function written per row, a tcc-generated wrapper runs the loop.
 
 Existing UDF definitions, SQL and configuration keep working.
 
@@ -463,17 +463,53 @@ batch, through the XCall ABI.
 
 ### 9.1 Two ways to write the function
 
-- **Batch**: the handler has the XCall signature,
-  `int32_t XCall_<name>(XCVector *in, int32_t nin, XCVector *out, int32_t nout)`,
-  and is called once per batch, as the `_xc` kernels are. It sees every vector
-  class, handles NULLs itself (so it may be non-STRICT), may take and return
-  any type (varlena outputs through `xc_out_set_bytes`), may return several
-  values (N outputs), may report an error code with a message, and is the form
-  a C UDA uses (an output that is also an input holds the state).
-- **Scalar**: any other handler is a per-row C function on fixed-width types.
-  MO generates a batch wrapper for it with libtcc (9.3).
+**Batch.** A UDF batch function uses the UDF batch interface:
 
-The handler's name decides: a name starting with `XCall_` is a batch function.
+```c
+typedef struct XCBatchContext {        /* allocated by the SDK, one per function instance */
+    uint64_t struct_size;
+    uint32_t abi_version;
+    uint32_t reserved0;
+    void    *user;                     /* opaque: the function's own state, set by its init */
+    const volatile int32_t *cancelled; /* non-zero once the statement is cancelled */
+    char    *err;                      /* message for a failed call */
+    uint64_t err_cap;
+    uint64_t reserved[4];
+} XCBatchContext;
+
+/* required: called once per batch */
+int32_t XBatchCall_<name>(XCBatchContext *ctx, XCVector *in, int32_t nin,
+                          XCVector *out, int32_t nout);
+/* optional: before the first call of a function instance */
+int32_t XBatchInit_<name>(XCBatchContext *ctx);
+/* optional: when the instance ends: statement end, reset, error or cancel */
+void    XBatchFree_<name>(XCBatchContext *ctx);
+```
+
+- The function sees every vector class, handles NULLs itself (so it may be
+  non-STRICT), takes and returns any type (varlena outputs through
+  `xc_out_set_bytes`), may return several values (N outputs) and may fail with
+  a code and a message written to `ctx->err` (`xc_ctx_error`). The message
+  lives in the context, not in thread-local storage: purego calls from one
+  goroutine may run on different OS threads.
+- `ctx->user` is the function's opaque state: an init allocates it, a free
+  releases it. MO never reads it. This is the opaque runtime-owned handle of
+  #34391: it lives for the function instance in one statement, stays on one
+  node and is released when the statement finishes, resets or is cancelled.
+  A C UDA keeps its state there or in an output that is also an input.
+- A context belongs to one function instance, and an instance to one
+  pipeline, so a function never sees one context from two threads at once;
+  its state needs no lock (globals still do).
+- A long call may poll `*ctx->cancelled` and return `XC_ERR_CANCELLED`.
+- The context is SDK memory (`malloc`), so C may keep pointers into it between
+  calls.
+
+**Scalar.** Any other handler is a per-row C function on fixed-width types. MO
+generates an `XBatchCall_` wrapper for it with libtcc (9.3).
+
+The handler's name decides: a name starting with `XBatchCall_` is a batch
+function, with its `XBatchInit_` and `XBatchFree_` found by the same suffix.
+The SDK's own kernels keep the internal `XCall_` interface unchanged.
 
 Scalar functions take and return `bool`, `int8`-`int64`, `uint8`-`uint64`,
 `float32` and `float64`, as `bool`, `int8_t`-`int64_t`, `uint8_t`-`uint64_t`,
@@ -490,16 +526,13 @@ written as a batch function.
 - A library stays loaded for the life of the process: `dlclose` is unsafe for
   libraries with static constructors or thread-local storage (libtorch,
   or-tools), and a library is small next to what it loads.
-- `CREATE FUNCTION` records the SHA-256 of the library file in the
-  definition. Binding on any CN checks it (cached by path, size, modification
-  time and inode), so a library replaced on disk is refused ("library changed
-  since CREATE FUNCTION") instead of silently changing results. Replacing a
-  library is `CREATE OR REPLACE FUNCTION`.
-- The path is node-local: the library must be installed on every CN. A CN that
-  lacks it fails the call with a clear error.
-- A batch handler is called directly through `xcall`'s C-call path. A scalar
-  handler is called by a generated wrapper (9.3), which receives the handler's
-  address from `Dlsym`.
+- MO does not check the file's contents: installing the right library on
+  every CN is the administrator's job. The path is node-local; a CN that lacks
+  the library fails the call with a clear error. Because a loaded library is
+  never unloaded, a CN picks up a replaced file only after it restarts.
+- A batch handler (`XBatchCall_*`) and its hooks are called directly through
+  `xcall`'s C-call path. A scalar handler is called by a generated wrapper
+  (9.3), which receives the handler's address from `Dlsym`.
 
 ### 9.3 The JIT (`C`, and scalar `LIB`)
 
@@ -523,11 +556,12 @@ returns the entry point; compile errors are collected by a C error callback
 in the shim and returned as text, so Go needs no callback. libtcc's global
 state is serialised by a lock in the shim.
 
-- **Preamble**: `stdint.h`/`stdbool.h`, `XCVector`, `XCType` and the
-  `static inline` readers of `xcall_sdk.h`. The output helpers (`xc_out_begin`,
-  `xc_out_set_null`, `xc_out_set_bytes`, `xc_set_err_detail`) are exported
-  from the SDK and added by address, so JIT code allocates outputs exactly as
-  `XCall_FreeVec` expects.
+- **Preamble**: `stdint.h`/`stdbool.h`, `XCVector`, `XCType`,
+  `XCBatchContext` and the `static inline` readers of `xcall_sdk.h`. The
+  output and error helpers (`xc_out_begin`, `xc_out_set_null`,
+  `xc_out_set_bytes`, `xc_ctx_error`) are exported from the SDK and added by
+  address, so JIT code allocates outputs exactly as `XCall_FreeVec` expects.
+  The same header is what a `LIB` author compiles against.
 - **C source**: the user's source and, for a scalar handler, the generated
   wrapper are compiled as one unit.
 - **Scalar LIB**: only the wrapper is compiled; the handler is added as a
@@ -540,7 +574,8 @@ state is serialised by a lock in the shim.
 
 ```c
 /* generated: add_two_ints(FLAT bigint, CONST bigint) -> bigint */
-int32_t XCall_jit_entry(XCVector *in, int32_t nin, XCVector *out, int32_t nout) {
+int32_t XBatchCall_jit_entry(XCBatchContext *ctx, XCVector *in, int32_t nin,
+                             XCVector *out, int32_t nout) {
     int32_t rc = xc_out_begin(&out[0]);
     if (rc) return rc;
     int64_t n = out[0].length, b = *(const int64_t *)in[1].data;
@@ -559,8 +594,8 @@ an optimising compiler (`LIB`); the wrapper's loop costs a direct call per row.
 Compiled units are cached per process.
 
 - **Key**: the function's definition fingerprint (SHA-256, already computed
-  for every catalog revision; for `LIB` it covers the library's digest), the
-  input-class pattern, the preamble's ABI version and the libtcc version.
+  for every catalog revision), the input-class pattern, the preamble's ABI
+  version and the libtcc version.
   #34644 suggested BLAKE3; the fingerprint already identifies the code, so no
   second hash is needed.
 - **Entry**: the TCC state, the entry point, a reference count and the last
@@ -576,12 +611,14 @@ Native code runs in the CN's address space: it can read any tenant's data and
 a crash takes the CN down, as for the `_xc` kernels. So C and LIB are
 untrusted languages, as in PostgreSQL:
 
-- off unless `[xcall] c-udf = true`;
 - `CREATE FUNCTION ... LANGUAGE C | LIB` is allowed only in the sys account,
-  by its administrator; other accounts get a permission error;
+  by `root` or a user holding the sys account's `moadmin` role; any other
+  user or account gets a permission error;
+- `[xcall] c-udf` (default `true`) can turn both languages off;
 - calling follows the ordinary routine privileges.
 
-Handlers must be reentrant: several pipelines call one function at once.
+Handlers must be reentrant: several pipelines call one function at once, each
+with its own context.
 Isolation, when needed, is the remote runtime: C or C++ code served behind an
 Arrow Flight server runs out of process.
 
@@ -617,9 +654,11 @@ silicon) is to be verified in phase 5. Where it cannot, `LANGUAGE C` and scalar
   check of section 8.
 - **Native UDFs**: batch and scalar handlers, in `LIB` and `C`; every scalar
   type; CONST and DICT inputs (one variant per class pattern); NULL handling
-  of a batch handler; a batch handler's error code and message; several return
-  values; a path outside `c-lib-dir`, a missing library or symbol, a library
-  changed after `CREATE FUNCTION`; a compile error's text; cache reuse, idle
+  of a batch handler; a batch handler's error code and message in its
+  context; `XBatchInit_`/`XBatchFree_` called once per instance, including
+  after an error and a cancel; the cancel flag; one context per pipeline;
+  several return values; a path outside `c-lib-dir`, a missing library or symbol; a compile
+  error's text; cache reuse, idle
   release and LRU eviction, never freeing a unit in use; the sys-account and
   `c-udf` gates; a microbenchmark of a scalar `LIB` function over 1M rows
   against the `_xc` kernel of the same work.
@@ -638,8 +677,9 @@ Each phase is one PR referencing #34808.
 4. The `Runtime` interface for in-process languages; Starlark and jq on it,
    their hidden builtins and operators deleted. Depends on phase 1 only.
 5. Native UDFs, `LANGUAGE LIB` and `LANGUAGE C` (#34644): TinyCC in
-   `thirdparties`, the SDK's JIT shim and exported output helpers, the wrapper
-   generator, the code cache, the gates. Depends on phases 1 and 4 (the
+   `thirdparties`, the SDK's JIT shim, the `XBatchCall_` interface and its
+   context, the exported helpers, the wrapper generator, the code cache, the
+   sys-account gate. Depends on phases 1 and 4 (the
    `Runtime` interface).
 
 # Decisions
@@ -662,19 +702,17 @@ Each phase is one PR referencing #34808.
   (phase 4); adding a UDF execution environment means registering a runtime.
 - C UDFs are the native runtime's languages (phase 5): libraries are opened
   with purego, C source is compiled with libtcc, and every call is a batch
-  call through the XCall ABI.
-
-# Open questions
-
-1. Only the sys account's administrator may create C and LIB functions, and
-   only when `[xcall] c-udf = true` (9.5). Is that the right gate?
-2. libtcc (LGPL) ships as a separate shared library opened at run time, never
-   linked into MO (9.3). Is that acceptable?
-3. The code cache is keyed by the existing SHA-256 definition fingerprint
-   rather than BLAKE3 (9.4).
-4. A library's SHA-256 is recorded at `CREATE FUNCTION` and checked when the
-   function is bound, so replacing the file requires `CREATE OR REPLACE` (9.2).
-5. A handler named `XCall_*` is a batch function; any other is scalar (9.1).
+  call.
+- UDF batch functions use a new interface, `XBatchCall_<name>`, with a
+  per-instance context holding an opaque state pointer, a cancel flag and an
+  error message, and optional `XBatchInit_`/`XBatchFree_` hooks; any other
+  handler is a scalar function wrapped by a tcc-generated loop (9.1).
+- Only `root` or a holder of the sys account's `moadmin` role may create C and
+  LIB functions; `[xcall] c-udf` defaults to `true` (9.5).
+- libtcc ships as a separate shared library opened at run time (9.3).
+- The code cache is keyed by the SHA-256 definition fingerprint (9.4).
+- MO does not check a library's contents; installing correct libraries is the
+  administrator's job (9.2).
 
 # Alternatives considered
 
