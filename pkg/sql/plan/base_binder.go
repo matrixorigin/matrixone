@@ -2063,7 +2063,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2095,7 +2095,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2134,7 +2134,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2174,7 +2174,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2214,7 +2214,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2254,7 +2254,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2286,7 +2286,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2633,12 +2633,16 @@ func (b *baseBinder) bindTupleInByAst(leftTuple *tree.Tuple, rightTuple *tree.Tu
 	candidates := make([]*plan.Expr, 0, len(rightTuple.Exprs))
 
 	for _, rightVal := range rightTuple.Exprs {
-		rightTupleVal, ok := unwrapParenExpr(rightVal).(*tree.Tuple)
+		member := unwrapParenExpr(rightVal)
+		if _, ok := member.(*tree.Subquery); ok {
+			return nil, moerr.NewNYI(b.GetContext(), "subquery member in tuple IN list")
+		}
+		rightTupleVal, ok := member.(*tree.Tuple)
 		if !ok {
-			return nil, moerr.NewInternalError(b.GetContext(), "IN list must contain tuples")
+			return nil, moerr.NewOperandColumns(b.GetContext(), len(leftTuple.Exprs))
 		}
 		if len(leftTuple.Exprs) != len(rightTupleVal.Exprs) {
-			return nil, moerr.NewInternalError(b.GetContext(), "tuple length mismatch")
+			return nil, moerr.NewOperandColumns(b.GetContext(), len(leftTuple.Exprs))
 		}
 
 		equalities := make([]*plan.Expr, 0, len(leftTuple.Exprs))
@@ -6271,7 +6275,7 @@ func handleTupleIn(ctx context.Context, name string, leftList *plan.Expr_List, r
 	for _, rightVal := range rightList.List {
 		if rightTuple, ok := rightVal.Expr.(*plan.Expr_List); ok {
 			if len(leftList.List.List) != len(rightTuple.List.List) {
-				return nil, moerr.NewInternalError(ctx, "tuple length mismatch")
+				return nil, moerr.NewOperandColumns(ctx, len(leftList.List.List))
 			}
 
 			equalities := make([]*plan.Expr, 0, len(leftList.List.List))
@@ -6293,7 +6297,7 @@ func handleTupleIn(ctx context.Context, name string, leftList *plan.Expr_List, r
 			candidates = append(candidates, candidate)
 
 		} else {
-			return nil, moerr.NewInternalError(ctx, "IN list must contain tuples")
+			return nil, moerr.NewOperandColumns(ctx, len(leftList.List.List))
 		}
 	}
 
