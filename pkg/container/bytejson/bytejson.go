@@ -1718,6 +1718,9 @@ func (bj ByteJson) queryWithSubPath(keys []string, vals []ByteJson, path *Path, 
 				vals = append(vals, tmp)
 				return keys, vals
 			}
+			if idx >= cnt {
+				return keys, vals
+			}
 			if idx == subPathIdxALL {
 				for i := 0; i < cnt; i++ {
 					newPathStr := fmt.Sprintf("%s[%d]", pathStr, i)
