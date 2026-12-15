@@ -647,6 +647,7 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		workers = 1
 	}
 	heaps := make([]*topKHeap, workers)
+	scratch := make([]segScratch, workers)
 	errs := make([]error, workers)
 	// order is the segment visit order; ceil[si] (when non-nil) is seg si's query-score
 	// ceiling. With the WAND pre-pass on a disjunctive (bag-of-words) query, segments are
@@ -661,8 +662,10 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 			heaps[w] = newTopKHeap(k, idx.globalN)
 		}
 		seg := idx.segments[si]
-		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
-		errs[w] = seg.searchBooleanInto(q, algo, k, allow, gs, heaps[w], si)
+		ws := &scratch[w]
+		ws.live = livenessMembership{idx: idx, si: si}
+		allow := andAllow(mkAllow(seg, filter), &ws.live)
+		errs[w] = seg.searchBooleanInto(q, algo, k, allow, gs, heaps[w], si, ws)
 	}
 	if workers <= 1 {
 		for _, si := range order {

@@ -31,13 +31,13 @@ func (s *Segment) searchBooleanFull(q BoolQuery, algo ScoreAlgo, k int, allow Me
 
 func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
 	h := newTopKHeap(k, s.N)
-	s.searchConjunctiveTermsInto(clauses, algo, k, allow, gs, h, 0)
+	s.searchConjunctiveTermsInto(clauses, algo, k, allow, gs, h, 0, nil)
 	return heapToResults(s, h)
 }
 
 func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
 	h := newTopKHeap(k, s.N)
-	s.searchWANDInto(clauses, algo, k, allow, gs, h, 0)
+	s.searchWANDInto(clauses, algo, k, allow, gs, h, 0, nil)
 	return heapToResults(s, h)
 }
 

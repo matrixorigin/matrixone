@@ -171,10 +171,17 @@ func newWandIter(src termSource) *wandIter {
 // newWandIterBuf creates the cursor over src with the buffer src was resolved
 // into, or a new one when b is nil.
 func newWandIterBuf(src termSource, b *wandBuf) *wandIter {
+	it := new(wandIter)
+	initWandIter(it, src, b)
+	return it
+}
+
+// initWandIter sets up it as a cursor over src, as newWandIterBuf does.
+func initWandIter(it *wandIter, src termSource, b *wandBuf) {
 	if b == nil {
 		b = getWandBuf()
 	}
-	it := &wandIter{
+	*it = wandIter{
 		tp:      src.tp,
 		df:      src.df,
 		src:     src,
@@ -188,7 +195,30 @@ func newWandIterBuf(src termSource, b *wandBuf) *wandIter {
 		buf:     b,
 	}
 	it.refresh()
-	return it
+}
+
+// segScratch is one worker's reusable per-segment state. A worker rebuilds its
+// cursors and liveness filter for every segment it searches, and reuses this
+// storage to do so without allocating.
+type segScratch struct {
+	iters []wandIter
+	ptrs  []*wandIter
+	live  livenessMembership
+	// conjunctive intersection
+	states          []conjunctiveTermState
+	stateByTerm     map[string]int
+	clauseTermState []int
+	probeOrder      []int
+}
+
+// cursor returns the i-th reusable cursor of a segment needing n cursors. The
+// backing array is sized before the first cursor of a segment is handed out, so
+// earlier cursors never move.
+func (w *segScratch) cursor(i, n int) *wandIter {
+	if i == 0 && len(w.iters) < n {
+		w.iters = make([]wandIter, n)
+	}
+	return &w.iters[i]
 }
 
 func (it *wandIter) atEnd() bool { return it.idx >= it.df }
@@ -542,27 +572,43 @@ func (s *Segment) queryCeilingWAND(clauses []clause, algo ScoreAlgo, gs *globalS
 	return ceil
 }
 
-func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64) []*wandIter {
-	iters := make([]*wandIter, 0, len(clauses))
+// buildWandIters returns one cursor per present term. With w the cursors and the
+// returned slice reuse the worker's storage and stay valid until its next segment.
+func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64, w *segScratch) []*wandIter {
+	var iters []*wandIter
+	if w != nil {
+		iters = w.ptrs[:0]
+	} else {
+		iters = make([]*wandIter, 0, len(clauses))
+	}
 	for _, c := range clauses {
 		src, buf, ok := s.lookupRanking(c.terms[0])
 		if !ok {
 			continue
 		}
 		idf2 := gs.idfForDF(s, c.terms[0], src.df)
-		it := newWandIterBuf(src, buf)
+		var it *wandIter
+		if w != nil {
+			it = w.cursor(len(iters), len(clauses))
+			initWandIter(it, src, buf)
+		} else {
+			it = newWandIterBuf(src, buf)
+		}
 		it.idf2 = idf2
 		it.weight = c.weight
 		it.maxImpact = c.weight * s.termMaxImpact(algo, idf2, src.maxTf, src.minDocLen, avgDocLen)
 		iters = append(iters, it)
 	}
+	if w != nil {
+		w.ptrs = iters
+	}
 	return iters
 }
 
-func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int) {
+func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) {
 	avgDocLen := gs.avgdl(s)
 
-	iters := s.buildWandIters(clauses, algo, gs, avgDocLen)
+	iters := s.buildWandIters(clauses, algo, gs, avgDocLen, w)
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
 	if len(iters) == 0 {
 		return

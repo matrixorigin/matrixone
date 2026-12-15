@@ -17,6 +17,7 @@ package fulltext2
 import (
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 )
@@ -132,7 +133,7 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 		}
 	}
 	h := newTopKHeap(k, s.N)
-	if err := s.searchBooleanInto(q, algo, k, allow, gs, h, 0); err != nil {
+	if err := s.searchBooleanInto(q, algo, k, allow, gs, h, 0, nil); err != nil {
 		return nil, err
 	}
 	return heapToResults(s, h), nil
@@ -140,7 +141,7 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 
 // searchBooleanInto adds the segment's top-k candidates for q to h under keys
 // segKey(si, ord). h may already hold other segments' candidates.
-func (s *Segment) searchBooleanInto(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int) error {
+func (s *Segment) searchBooleanInto(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) error {
 	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
 		return nil
 	}
@@ -151,11 +152,11 @@ func (s *Segment) searchBooleanInto(q BoolQuery, algo ScoreAlgo, k int, allow Me
 		return nil
 	}
 	if terms, ok := conjunctiveTerms(q); ok {
-		s.searchConjunctiveTermsInto(terms, algo, k, allow, gs, h, si)
+		s.searchConjunctiveTermsInto(terms, algo, k, allow, gs, h, si, w)
 		return nil
 	}
 	if terms, ok := disjunctiveTerms(q); ok {
-		s.searchWANDInto(terms, algo, k, allow, gs, h, si)
+		s.searchWANDInto(terms, algo, k, allow, gs, h, si, w)
 		return nil
 	}
 	if isDAATBoolean(q) {
@@ -224,17 +225,27 @@ type conjunctiveTermState struct {
 // retain their original score contributions through clauseTermState. The rarest term
 // drives the walk and every other cursor skipTo-probes its candidates, so memory is
 // O(unique terms * BlockSize + k), independent of the segment's document count.
-func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int) {
+func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) {
 	if k <= 0 || s.N == 0 || len(clauses) == 0 {
 		return
 	}
+	if w == nil {
+		w = &segScratch{}
+	}
 
 	avgDocLen := gs.avgdl(s)
-	states := make([]conjunctiveTermState, 0, len(clauses))
-	stateByTerm := make(map[string]int, len(clauses))
-	clauseTermState := make([]int, len(clauses))
-	iters := make([]*wandIter, 0, len(clauses))
-	defer func() { releaseWandIters(iters) }()
+	if w.stateByTerm == nil {
+		w.stateByTerm = make(map[string]int, len(clauses))
+	}
+	clear(w.stateByTerm)
+	states := w.states[:0]
+	stateByTerm := w.stateByTerm
+	clauseTermState := slices.Grow(w.clauseTermState[:0], len(clauses))[:len(clauses)]
+	iters := w.ptrs[:0]
+	defer func() {
+		releaseWandIters(iters)
+		w.states, w.clauseTermState, w.ptrs = states[:0], clauseTermState, iters[:0]
+	}()
 
 	driver := -1
 	for i, c := range clauses {
@@ -247,7 +258,8 @@ func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k
 		if !ok {
 			return
 		}
-		it := newWandIterBuf(src, buf)
+		it := w.cursor(len(iters), len(clauses))
+		initWandIter(it, src, buf)
 		it.idf2 = gs.idfForDF(s, term, src.df)
 		si := len(states)
 		states = append(states, conjunctiveTermState{it: it})
@@ -260,7 +272,8 @@ func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k
 	}
 
 	driverIter := states[driver].it
-	probeOrder := make([]int, 0, len(states)-1)
+	probeOrder := w.probeOrder[:0]
+	defer func() { w.probeOrder = probeOrder[:0] }()
 	for si := range states {
 		if si != driver {
 			probeOrder = append(probeOrder, si)

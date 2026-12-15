@@ -16,6 +16,8 @@ package fulltext2
 
 import (
 	"bytes"
+	"sync"
+	"unsafe"
 
 	"github.com/blevesearch/vellum"
 )
@@ -34,6 +36,9 @@ import (
 // (character-boundary) prefixes.
 type termDict struct {
 	fst *vellum.FST
+	// readers holds vellum readers, which keep their traversal state between lookups
+	// so an exact lookup does not allocate. A reader serves one goroutine at a time.
+	readers sync.Pool
 }
 
 // buildTermDictFST encodes ascending (term → value) pairs into vellum FST bytes.
@@ -70,7 +75,16 @@ func loadTermDict(data []byte) (*termDict, error) {
 // get returns the value (posting-offset) for an exact term, or ok=false if the
 // term is absent.
 func (d *termDict) get(term string) (val uint64, ok bool, err error) {
-	return d.fst.Get([]byte(term))
+	r, _ := d.readers.Get().(*vellum.Reader)
+	if r == nil {
+		if r, err = d.fst.Reader(); err != nil {
+			return 0, false, err
+		}
+	}
+	// vellum only reads the key, so it can view the string's bytes.
+	val, ok, err = r.Get(unsafe.Slice(unsafe.StringData(term), len(term)))
+	d.readers.Put(r)
+	return val, ok, err
 }
 
 // len returns the number of terms in the dictionary.
