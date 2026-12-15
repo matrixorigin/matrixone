@@ -37,6 +37,9 @@ const (
 	// PinnedObjectLifetime allows a late file read to use shared caches. The caller
 	// holds the object's lifetime through the read, and its name is write-once.
 	PinnedObjectLifetime
+	// ReportDeleteErrors asks best-effort HDFS deletes to return removal
+	// failures to the cleanup owner. An already absent file is success.
+	ReportDeleteErrors
 )
 
 const (
@@ -87,7 +90,7 @@ func claimFreshObjectWrite(ctx context.Context, file string) bool {
 	return w != nil && w.file == file && w.used.CompareAndSwap(false, true)
 }
 
-// WithFileServicePolicy attaches a read/write cache policy to ctx.
+// WithFileServicePolicy attaches a file service policy to ctx.
 // Callers deeper in the stack (e.g. LoadPersistedColumnData) will pick it
 // up automatically, so no interface changes are required.
 func WithFileServicePolicy(ctx context.Context, policy Policy) context.Context {

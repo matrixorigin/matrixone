@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -36,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -44,6 +46,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
@@ -2123,6 +2126,9 @@ func (txn *Transaction) batchAllocNewRowIds(count int) (*vector.Vector, error) {
 }
 
 func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
+	if txn.compactionErr != nil {
+		return txn.compactionErr
+	}
 	clear(txn.restoreTxnTableFunc)
 	txn.restoreTxnTableFunc = txn.restoreTxnTableFunc[:0]
 
@@ -2330,11 +2336,19 @@ func (txn *Transaction) resolveCompactTablesLocked(ctx context.Context) (map[tab
 }
 
 // CN blocks compaction for txn
-func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
+func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err error) {
 
 	if txn.deletedBlocks.size() == 0 {
 		return nil
 	}
+
+	// Legacy maintenance may have changed earlier workspace batches. After
+	// a compaction failure only a whole-transaction rollback is safe.
+	defer func() {
+		if err != nil {
+			txn.compactionErr = err
+		}
+	}()
 
 	// resolve every affected table BEFORE building the compaction state and
 	// spawning workers; workers must not call getTable (see
@@ -2356,10 +2370,6 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 		batch   *batch.Batch
 	}
 	affectedBats := make(map[tableBatch]struct{})
-
-	defer func() {
-		txn.deletedBlocks.clean()
-	}()
 
 	txn.deletedBlocks.iter(
 		func(block deletedBlockKey, offsets []int64) bool {
@@ -2391,53 +2401,73 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 			return true
 		})
 
-	waiter := sync.WaitGroup{}
-	locker := sync.Mutex{}
+	var waiter sync.WaitGroup
+	var locker sync.Mutex
+	var rewriteErr error
 
-	compactFunc := func(key cnObjectKey, stats objectio.ObjectStats) {
-		defer func() {
-			waiter.Done()
-		}()
-
+	compactFunc := func(key cnObjectKey, stats objectio.ObjectStats) (err error) {
 		tbKey := objTables[key]
-
-		panicWhenFailed := func(err error, hint string) {
-			logutil.Panic(hint,
-				zap.Error(err),
-				zap.String("txn", txn.op.Txn().DebugString()),
-				zap.Uint32("account id", tbKey.accountId),
-				zap.String("db name", tbKey.dbName),
-				zap.String("tbl name", tbKey.name),
-				zap.String("obj", stats.String()),
-			)
-		}
-
-		// resolveCompactTablesLocked guarantees every table referenced by
-		// txn.deletedBlocks is in the map
 		rel, ok := tables[tbKey.tableKey]
 		if !ok {
-			panicWhenFailed(moerr.NewInternalErrorNoCtx(
-				"table not pre-resolved for object compaction"), "get table failed")
+			return moerr.NewInternalErrorNoCtx("table not pre-resolved for object compaction")
 		}
 
 		tbl, ok := rel.(*txnTable)
 		if !ok {
-			delegate := rel.(*txnTableDelegate)
-			tbl = delegate.origin
+			tbl = rel.(*txnTableDelegate).origin
 		}
 
-		locker.Lock()
-		tbl.ensureSeqnumsAndTypesExpectRowid()
-		locker.Unlock()
+		func() {
+			locker.Lock()
+			defer locker.Unlock()
+			tbl.ensureSeqnumsAndTypesExpectRowid()
+		}()
 
-		bat, fileName, err := tbl.rewriteObjectByDeletion(ctx, stats, objBlkDeletion[key])
+		// This writer is synchronous and private to one input object. Reserve
+		// before PUT: a failed Sync may still have left a complete object.
+		// Only failed workers transfer unadopted names to full rollback.
+		var pending []objectio.ObjectId
+		reserve := func(ctx context.Context, id objectio.ObjectId) error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			pending = append(pending, id)
+			return nil
+		}
+		defer func() {
+			if len(pending) == 0 {
+				return
+			}
+			locker.Lock()
+			defer locker.Unlock()
+			for i := range pending {
+				txn.unpublishedRewrites = append(txn.unpublishedRewrites, objectio.BuildObjectNameWithObjectID(&pending[i]).String())
+			}
+			if err == nil {
+				err = moerr.NewInternalErrorNoCtx("compaction left unpublished objects")
+			}
+		}()
+
+		writer, bat, fileName, err := tbl.rewriteObjectByDeletion(ctx, stats, objBlkDeletion[key], reserve)
 		if err != nil {
-			panicWhenFailed(err, "rewrite object by deletion failed")
+			return err
+		}
+		defer func() {
+			if closeErr := writer.Close(); closeErr != nil {
+				if err == nil {
+					err = closeErr
+				} else {
+					err = errors.Join(err, closeErr)
+				}
+			}
+		}()
+		if bat.IsEmpty() {
+			return nil
 		}
 
 		locker.Lock()
 		defer locker.Unlock()
-		if err = txn.writeFileLockedWithAutoIncrEpochKnown(
+		if err := txn.writeFileLockedWithAutoIncrEpochKnown(
 			INSERT,
 			tbl.accountId,
 			tbl.db.databaseId,
@@ -2450,11 +2480,12 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 			tbKey.autoIncrEpoch,
 			tbKey.autoIncrEpochKnown,
 		); err != nil {
-			bat.Clean(txn.proc.Mp())
-			panicWhenFailed(err, "write txn file failed")
+			return err
 		}
-
-		bat.Clean(txn.proc.Mp())
+		// The entire metadata batch was copied to the workspace. Its normal
+		// rollback GC now owns these objects, not the failed-upload list.
+		pending = nil
+		return nil
 	}
 
 	type dirtyObject struct {
@@ -2462,6 +2493,7 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 		stats objectio.ObjectStats
 	}
 	var dirtyObjects []dirtyObject
+	retiredEntries := make([]int, 0, len(affectedBats))
 
 	ll := len(txn.writes)
 	for i, entry := range txn.writes[:ll] {
@@ -2492,11 +2524,13 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 				bat := colexec.AllocCNS3ResultBat(false)
 				if err := bat.Vecs[0].UnionBatch(entry.bat.Vecs[0],
 					int64(offset), int(stats.BlkCnt()), nil, txn.proc.Mp()); err != nil {
+					bat.Clean(txn.proc.Mp())
 					return err
 				}
 				if err := vector.AppendBytes(
 					bat.Vecs[1], stats.Marshal(), false, txn.proc.Mp()); err != nil {
-					return nil
+					bat.Clean(txn.proc.Mp())
+					return err
 				}
 
 				bat.SetRowCount(bat.Vecs[0].Length())
@@ -2528,7 +2562,7 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 			offset += int(stats.BlkCnt())
 		}
 
-		txn.releaseWorkspaceEntryBatchLocked(i)
+		retiredEntries = append(retiredEntries, i)
 	}
 
 	if txn.compactWorker == nil {
@@ -2539,16 +2573,56 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 		}()
 	}
 
+	recordRewriteError := func(err error) {
+		if err == nil {
+			return
+		}
+		locker.Lock()
+		defer locker.Unlock()
+		if rewriteErr == nil {
+			rewriteErr = err
+		} else {
+			rewriteErr = errors.Join(rewriteErr, err)
+		}
+	}
 	retiredStats := make([]objectio.ObjectStats, 0, len(dirtyObjects))
 	for _, object := range dirtyObjects {
+		locker.Lock()
+		failed := rewriteErr != nil
+		locker.Unlock()
+		if failed {
+			break
+		}
 		retiredStats = append(retiredStats, object.stats)
 		waiter.Add(1)
-		txn.compactWorker.Submit(func() {
-			compactFunc(object.key, object.stats)
-		})
+		if submitErr := txn.compactWorker.Submit(func() {
+			defer waiter.Done()
+			completed := false
+			defer func() {
+				if !completed {
+					// The pool logs unexpected panics. Keep the originals when a worker exits without a result.
+					recordRewriteError(moerr.NewInternalErrorNoCtx("object compaction worker did not complete"))
+				}
+			}()
+			recordRewriteError(compactFunc(object.key, object.stats))
+			completed = true
+		}); submitErr != nil {
+			waiter.Done()
+			recordRewriteError(submitErr)
+			break
+		}
 	}
 
 	waiter.Wait()
+	if rewriteErr != nil {
+		return rewriteErr
+	}
+	// The originals and the marks remain transaction-owned until every
+	// replacement has been recorded, including objects shared by siblings.
+	for _, i := range retiredEntries {
+		txn.releaseWorkspaceEntryBatchLocked(i)
+	}
+	txn.deletedBlocks.clean()
 	txn.unprotectUnreferencedTxnLocalSharedFilesLocked(retiredStats, nil)
 	_ = txn.GCObjsByStats(retiredStats...)
 
@@ -3007,7 +3081,46 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 			zap.String("txn", hex.EncodeToString(txn.op.Txn().ID)),
 		)
 	}
-	_, loadCleanupErr := txn.deleteLoadFiles(ctx, nil)
+	_, rollbackErr := txn.deleteLoadFiles(ctx, nil)
+	if len(txn.unpublishedRewrites) != 0 {
+		// All workers have joined. Never block the compaction lock on cleanup
+		// or reuse the canceled statement context for a compensating delete.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		cleanupCtx = fileservice.WithFileServicePolicy(cleanupCtx,
+			fileservice.GetFileServicePolicy(cleanupCtx)|fileservice.ReportDeleteErrors)
+		_, cleanupErr := fileservice.DoWithRetryContext(cleanupCtx, "delete unpublished rewrites",
+			func() (int, error) {
+				return ioutil.DeleteUnpublishedObjects(cleanupCtx, txn.engine.fs, txn.unpublishedRewrites...)
+			}, 3, func(error) bool { return true })
+		cancel()
+		if cleanupErr != nil {
+			logutil.Error("failed to delete unpublished rewrites", zap.Error(cleanupErr),
+				zap.String("txn", hex.EncodeToString(txn.op.Txn().ID)),
+				zap.Int("count", len(txn.unpublishedRewrites)))
+			txn.Lock()
+			primary := txn.compactionErr
+			txn.Unlock()
+			const cleanupNote = "failed to delete unpublished rewrites (see CN log)"
+			if original, ok := primary.(*moerr.Error); ok && rollbackErr == nil {
+				// The frontend returns the rollback error and classifies it
+				// by concrete type. Do not wrap or mutate the original.
+				annotated := *original
+				detail := original.Detail()
+				if detail != "" {
+					detail += "; "
+				}
+				annotated.SetDetail(detail + cleanupNote)
+				rollbackErr = &annotated
+			} else if primary != nil {
+				// MySQL uses errors.As. A cleanup moerr would supply the
+				// error code for an otherwise untyped storage failure.
+				rollbackErr = errutil.Wrap(errors.Join(primary, rollbackErr), cleanupNote)
+			} else {
+				rollbackErr = errors.Join(rollbackErr, cleanupErr)
+			}
+		}
+		txn.unpublishedRewrites = nil
+	}
 
 	// For CCPR transactions, call OnTxnRollback to clean up the cache and GC objects
 	// Skip normal GCObjsByIdxRange for CCPR transactions because:
@@ -3022,7 +3135,7 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 		}
 	}
 	txn.delTransaction()
-	return loadCleanupErr
+	return rollbackErr
 }
 
 func (txn *Transaction) delTransaction() {

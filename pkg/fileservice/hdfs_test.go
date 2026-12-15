@@ -17,13 +17,18 @@ package fileservice
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/colinmarc/hdfs/v2"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -31,6 +36,81 @@ const (
 	hdfsNamenodeAddrEnv     = "HDFS_NAMENODE_ADDR"
 	hdfsNamenodeDialTimeout = 5 * time.Second
 )
+
+// Exercise the SDK's Remove error path without a live NameNode.
+type hdfsDeleteConn struct {
+	net.Conn
+	failures []error
+}
+
+func (c *hdfsDeleteConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *hdfsDeleteConn) Close() error                { return nil }
+func (c *hdfsDeleteConn) SetDeadline(time.Time) error { return nil }
+func (c *hdfsDeleteConn) Read([]byte) (int, error) {
+	err := c.failures[0]
+	c.failures = c.failures[1:]
+	return 0, err
+}
+
+func TestHDFSReportDeleteErrors(t *testing.T) {
+	conn := &hdfsDeleteConn{failures: []error{os.ErrPermission, os.ErrPermission, os.ErrNotExist, os.ErrNotExist}}
+	options := hdfs.ClientOptions{
+		Addresses: []string{"unused:9820"},
+		User:      "test",
+		NamenodeDialFunc: func(context.Context, string, string) (net.Conn, error) {
+			return conn, nil
+		},
+	}
+	client, err := hdfs.NewClient(options)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	fs := &S3FS{storage: &HDFS{client: client, options: options}}
+	require.NoError(t, fs.Delete(t.Context(), "legacy"))
+
+	ctx, cancel := context.WithTimeout(WithFileServicePolicy(t.Context(), ReportDeleteErrors), 10*time.Second)
+	defer cancel()
+	require.ErrorIs(t, fs.Delete(ctx, "denied", "missing"), os.ErrPermission)
+	require.Len(t, conn.failures, 1, "a failed key must not prevent the remaining deletes")
+	require.NoError(t, fs.Delete(ctx, "missing"))
+	require.Empty(t, conn.failures)
+}
+
+func TestHDFSUnpublishedDeleteDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Drain the handshake and RPC, but never answer the NameNode request.
+		// Keep both virtual times below the SDK's 1s lease renewal: a
+		// goroutine waiting on its RPC mutex stops synctest's clock.
+		const budget = 250 * time.Millisecond
+		var shared net.Conn
+		options := hdfs.ClientOptions{
+			Addresses: []string{"unused:9820"},
+			User:      "test",
+			NamenodeDialFunc: func(context.Context, string, string) (net.Conn, error) {
+				conn, peer := net.Pipe()
+				if shared == nil {
+					shared = conn
+				}
+				t.Cleanup(func() { _ = peer.Close() })
+				stop := time.AfterFunc(2*budget, func() { _ = peer.Close() })
+				t.Cleanup(func() { stop.Stop() })
+				go func() { _, _ = io.Copy(io.Discard, peer) }()
+				return conn, nil
+			},
+		}
+		client, err := hdfs.NewClient(options)
+		require.NoError(t, err)
+		defer client.Close()
+		h := &HDFS{client: client, options: options}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		err = h.Delete(WithFileServicePolicy(ctx, ReportDeleteErrors), "pending")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, budget, time.Since(start))
+		_, err = shared.Write([]byte("still usable"))
+		require.NoError(t, err, "cleanup must not close or expire the shared socket")
+	})
+}
 
 func TestHDFS(t *testing.T) {
 	type Case struct {
