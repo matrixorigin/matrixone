@@ -70,7 +70,7 @@ func TestInformationSchemaTenantUpgradeEntries(t *testing.T) {
 	}{
 		{name: "TABLES", ddl: sysview.InformationSchemaTablesDDL},
 		{name: "COLUMNS", ddl: sysview.InformationSchemaColumnsDDL},
-		{name: "STATISTICS", ddl: sysview.InformationSchemaStatisticsDDL},
+		{name: "STATISTICS", ddl: versions.HistoricalStatisticsDDL},
 		{name: "TABLE_CONSTRAINTS", ddl: sysview.InformationSchemaTableConstraintsDDL, legacyBaseTable: true},
 	}
 
@@ -176,7 +176,7 @@ func TestInformationSchemaTenantUpgradeCheckFunc(t *testing.T) {
 	}{
 		{name: "TABLES", ddl: sysview.InformationSchemaTablesDDL},
 		{name: "COLUMNS", ddl: sysview.InformationSchemaColumnsDDL},
-		{name: "STATISTICS", ddl: sysview.InformationSchemaStatisticsDDL},
+		{name: "STATISTICS", ddl: versions.HistoricalStatisticsDDL},
 		{name: "TABLE_CONSTRAINTS", ddl: sysview.InformationSchemaTableConstraintsDDL},
 	}
 

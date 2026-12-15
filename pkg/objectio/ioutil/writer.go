@@ -346,8 +346,8 @@ func (w *BlockWriter) WriteSubBatch(batch *batch.Batch, dataType objectio.DataMe
 	return w.writer.WriteSubBlock(batch, dataType)
 }
 
-// MarkFreshObjectWrite permits confirmation of the first write to this newly
-// allocated name. The owner must allocate a new name on task retry or restart.
+// MarkFreshObjectWrite applies the fileservice.WithFreshObjectWrite contract
+// to the next Sync. The owner may only publish this object after Sync succeeds.
 func (w *BlockWriter) MarkFreshObjectWrite() {
 	w.freshObjectWrite = true
 }

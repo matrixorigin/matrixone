@@ -89,7 +89,11 @@ func (info *runningPipelineInfo) cancelPipeline() {
 	// because we are just one of the receivers.
 	if info.isDispatch {
 		info.receiver.Lock()
-		info.receiver.ReceiverDone = true
+		// A receiver that intentionally stopped no longer depends on this
+		// connection. Other receivers on the session are handled separately.
+		if !info.receiver.ReceiverStopped.Load() {
+			info.receiver.ReceiverDone = true
+		}
 		info.receiver.Unlock()
 
 	} else {

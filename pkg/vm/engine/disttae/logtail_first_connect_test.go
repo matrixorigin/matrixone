@@ -20,6 +20,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail/service"
@@ -156,4 +157,74 @@ func (s *firstConnectFailureStream) Receive() (chan morpc.Message, error)    { r
 func (s *firstConnectFailureStream) Close(bool) error {
 	s.once.Do(func() { close(s.recv) })
 	return nil
+}
+
+type systemSubscribeStream struct {
+	*firstConnectFailureStream
+	sendErr chan error
+}
+
+func (s *systemSubscribeStream) Send(ctx context.Context, _ morpc.Message) error {
+	select {
+	case err := <-s.sendErr:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &PushClient{subscriber: newLogTailSubscriber()}
+		t.Cleanup(func() { require.NoError(t, c.subscriber.closeClient()) })
+		c.subscribed.m = make(map[uint64]*subEntry)
+		start := func(owner context.Context) (chan error, <-chan error) {
+			stream := &systemSubscribeStream{&firstConnectFailureStream{recv: make(chan morpc.Message)}, make(chan error)}
+			err := c.subscriber.init(owner, "", "", func(context.Context, string, string, morpc.RPCClient) (morpc.RPCClient, morpc.Stream, error) {
+				return nil, stream, nil
+			})
+			require.NoError(t, err)
+			result := make(chan error, 1)
+			go func() { result <- c.forcedSubscribeTable(t.Context(), 1, 1) }()
+			synctest.Wait()
+			require.Empty(t, result, "enqueue alone cannot complete the subscription")
+			return stream.sendErr, result
+		}
+
+		// A reconnect can leave the subscriber without a published client.
+		err := c.forcedSubscribeTable(t.Context(), 1, 1)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrStreamClosed))
+
+		// Fail the asynchronous Send only after Subscribe has returned.
+		send, result := start(t.Context())
+		send <- moerr.NewStreamClosedNoCtx()
+		synctest.Wait()
+		require.Len(t, result, 1, "broken stream must wake the waiter without a timer tick")
+		require.True(t, moerr.IsMoErrCode(<-result, moerr.ErrStreamClosed))
+
+		// A subsequent request on the broken client must fail at enqueue.
+		err = c.forcedSubscribeTable(t.Context(), 1, 1)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrStreamClosed))
+
+		owner, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		send, result = start(owner)
+		send <- nil
+		cancel()
+		synctest.Wait()
+		require.Len(t, result, 1, "closing a live stream must also wake the waiter")
+		require.True(t, moerr.IsMoErrCode(<-result, moerr.ErrStreamClosed))
+
+		// Keep the old client alive across the handoff. Only the new waiter
+		// may accept the shared subscription flag for the same table.
+		send, stale := start(t.Context())
+		send <- nil
+		old := c.subscriber.swapClient(nil)
+		defer func() { require.NoError(t, old.Close()) }()
+		send, result = start(t.Context())
+		send <- nil
+		c.SetSubscribeState(1, 1, Subscribed)
+		require.True(t, moerr.IsMoErrCode(<-stale, moerr.ErrStreamClosed))
+		require.NoError(t, <-result, "a replacement stream can finish the same subscription")
+	})
 }

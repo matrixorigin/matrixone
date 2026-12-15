@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -52,6 +53,72 @@ func (f *scanFailureFS) Write(ctx context.Context, v fileservice.IOVector) error
 		return f.failure
 	}
 	return f.FileService.Write(ctx, v)
+}
+
+type mergeReadFailureFS struct {
+	*scanFailureFS
+	windowReads, unexpectedReads atomic.Int32
+}
+
+func (f *mergeReadFailureFS) Read(ctx context.Context, v *fileservice.IOVector) error {
+	if v.FilePath == f.readPath {
+		f.windowReads.Add(1)
+		return f.scanFailureFS.Read(ctx, v)
+	}
+	f.unexpectedReads.Add(1)
+	return errors.New("unexpected checkpoint read")
+}
+
+type mergeReadFailureRunner struct {
+	checkpoint.Runner
+	entry *checkpoint.CheckpointEntry
+}
+
+func (r *mergeReadFailureRunner) GetCompacted() *checkpoint.CheckpointEntry { return nil }
+
+func (r *mergeReadFailureRunner) ICKPRange(_, _ *types.TS, _ int) []*checkpoint.CheckpointEntry {
+	return []*checkpoint.CheckpointEntry{r.entry}
+}
+
+func TestMergeCheckpointStopsOnBloomFilterReadError(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("merge-read-error", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+
+	windowID, checkpointID := types.NewObjectid(), types.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&windowID, false, true, true)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+	require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 1))
+	require.NoError(t, objectio.SetObjectStatsExtent(stats, objectio.NewExtent(0, 128, 128, 128)))
+	failure := errors.New("injected GC window read failure")
+	wrapped := &mergeReadFailureFS{scanFailureFS: &scanFailureFS{
+		FileService: fs,
+		readPath:    stats.ObjectName().String(),
+		failure:     failure,
+	}}
+
+	end := types.BuildTS(10, 0)
+	entry := createMockCheckpointEntry(1, 10)
+	location := objectio.BuildLocation(objectio.BuildObjectNameWithObjectID(&checkpointID), objectio.NewExtent(0, 128, 128, 128), 1, 0)
+	entry.SetLocation(location, location)
+	cleaner := NewCheckpointCleaner(ctx, "", wrapped, nil, &mergeReadFailureRunner{entry: entry}, WithMaxMergeCheckpointCount(1)).(*checkpointCleaner)
+	defer cleaner.Stop()
+	cleaner.StartMutationTask("merge-read-error")
+	defer cleaner.StopMutationTask()
+	window := NewGCWindow(cleaner.mp, wrapped)
+	defer window.Close()
+	window.tsRange.end = end
+	window.files = []objectio.ObjectStats{*stats}
+	cleaner.mutation.scanned = window
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(cleaner.mp)
+
+	err = cleaner.mergeCheckpointFilesLocked(ctx, &end, buffer, nil, nil, 0)
+	require.Positive(t, wrapped.windowReads.Load())
+	require.Zero(t, wrapped.unexpectedReads.Load(), "checkpoint merge must not read after a window read failure")
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, cleaner.GetCheckpointGCWaterMark())
 }
 
 func TestGCWindowPublishesScanProof(t *testing.T) {

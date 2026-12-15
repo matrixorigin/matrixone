@@ -740,8 +740,9 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 	return buildShowMetadataQuery(ctx, sql, sub, stmt.Where, stmt.Like, "Name", false)
 }
 
-// showMetadataRewrite identifies the generated base by AST identity. User
-// expressions are attached only to the outer SELECT, never to this base.
+// showMetadataRewrite marks a SELECT generated for SHOW. Only SHOW TABLES
+// and SHOW TABLE STATUS identify a base whose scans need special visibility.
+// User predicates belong to the outer SELECT, never to that base.
 type showMetadataRewrite struct {
 	base   *tree.Select
 	source *tree.AliasedTableExpr
@@ -795,6 +796,10 @@ func buildShowMetadataQuery(ctx CompilerContext, sql string, sub *SubscriptionMe
 			return nil, moerr.NewInternalError(ctx.GetContext(), "SHOW metadata rewrite missing source scan")
 		}
 	}
+	return scope.build(ctx, stmt)
+}
+
+func (scope *showMetadataRewrite) build(ctx CompilerContext, stmt *tree.Select) (*Plan, error) {
 	return buildSelectWithMetadata(plan.Query_SELECT, ctx, stmt, false, false, true, nil, nil, scope)
 }
 
@@ -864,6 +869,14 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) 
 		sql = "select '' as `Charset`, '' as `Description`, '' as `Default collation`, '' as `Maxlen` where 0"
 	case tree.ShowTriggers:
 		return buildShowTriggers(stmt, ctx)
+	case tree.ShowEvents:
+		// The event scheduler is unsupported, but clients still expect the result schema.
+		sql = "select " +
+			"'' as `Db`, '' as `Name`, '' as `Definer`, '' as `Time zone`, '' as `Type`, " +
+			"cast(null as datetime) as `Execute at`, '' as `Interval value`, '' as `Interval field`, " +
+			"cast(null as datetime) as `Starts`, cast(null as datetime) as `Ends`, " +
+			"'' as `Status`, cast(0 as unsigned) as `Originator`, " +
+			"'' as `character_set_client`, '' as `collation_connection`, '' as `Database Collation` where 0"
 	default:
 		sql = "select 1 where 0"
 	}
@@ -974,7 +987,7 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 		"`idx`.`name` as `Key_name`, " +
 		"`idx`.`ordinal_position` as `Seq_in_index`, " +
 		"`idx`.`column_name` as `Column_name`, " +
-		"'A' as `Collation`, 0 as `Cardinality`, " +
+		sysview.IndexCollationExpr + " as `Collation`, 0 as `Cardinality`, " +
 		"'NULL' as `Sub_part`, " +
 		"'NULL' as `Packed`, " +
 		"if(`tcl`.`attnotnull` = 0, 'YES', '') as `Null`, " +
@@ -1284,18 +1297,10 @@ func getRewriteSQLStmt(ctx CompilerContext, sql string) (tree.Statement, error) 
 }
 
 func getReturnDdlBySelectStmt(ctx CompilerContext, stmt tree.Statement,
-	ddlType plan.DataDefinition_DdlType) (*Plan, error) {
-	queryPlan, err := BuildPlan(ctx, stmt, false)
-	if err != nil {
-		return nil, err
+	_ plan.DataDefinition_DdlType) (*Plan, error) {
+	sel, ok := stmt.(*tree.Select)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx.GetContext(), "SHOW rewrite requires a SELECT")
 	}
-	return queryPlan, nil
-	// return &Plan{
-	// 	Plan: &plan.Plan_Ddl{
-	// 		Ddl: &plan.DataDefinition{
-	// 			DdlType: ddlType,
-	// 			Query:   queryPlan.GetQuery(),
-	// 		},
-	// 	},
-	// }, nil
+	return (&showMetadataRewrite{}).build(ctx, sel)
 }

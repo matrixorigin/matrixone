@@ -3811,6 +3811,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESEncrypt
 				},
@@ -3821,6 +3822,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESEncrypt
 				},
@@ -3831,6 +3833,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESEncrypt
 				},
@@ -3841,6 +3844,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESEncrypt
 				},
@@ -3851,6 +3855,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESEncrypt
 				},
@@ -3861,6 +3866,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESEncrypt
 				},
@@ -3871,6 +3877,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESEncrypt
 				},
@@ -3881,6 +3888,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESEncrypt
 				},
@@ -3902,6 +3910,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESDecrypt
 				},
@@ -3912,6 +3921,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESDecrypt
 				},
@@ -3922,6 +3932,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESDecrypt
 				},
@@ -3932,6 +3943,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESDecrypt
 				},
@@ -3942,6 +3954,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESDecrypt
 				},
@@ -3952,6 +3965,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESDecrypt
 				},
@@ -3962,6 +3976,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESDecrypt
 				},
@@ -3972,6 +3987,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
+				sessionDependent: true,
 				newOp: func() executeLogicOfOverload {
 					return AESDecrypt
 				},
@@ -9166,7 +9182,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_varchar, types.T_int64, types.T_datetime},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
+					scale := parameters[2].Scale
+					return types.New(types.T_datetime, scale, scale)
 				},
 				newOp: func() executeLogicOfOverload {
 					return TimestampAddDatetime
@@ -9176,7 +9193,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 2,
 				args:       []types.T{types.T_varchar, types.T_int64, types.T_timestamp},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_timestamp.ToType()
+					scale := parameters[2].Scale
+					return types.New(types.T_timestamp, scale, scale)
 				},
 				newOp: func() executeLogicOfOverload {
 					return TimestampAddTimestamp
@@ -9209,7 +9227,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 5,
 				args:       []types.T{types.T_char, types.T_int64, types.T_datetime},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
+					scale := parameters[2].Scale
+					return types.New(types.T_datetime, scale, scale)
 				},
 				newOp: func() executeLogicOfOverload {
 					return TimestampAddDatetime
@@ -9219,7 +9238,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 6,
 				args:       []types.T{types.T_char, types.T_int64, types.T_timestamp},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_timestamp.ToType()
+					scale := parameters[2].Scale
+					return types.New(types.T_timestamp, scale, scale)
 				},
 				newOp: func() executeLogicOfOverload {
 					return TimestampAddTimestamp

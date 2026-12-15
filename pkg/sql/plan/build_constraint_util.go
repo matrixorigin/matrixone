@@ -199,7 +199,7 @@ func appendCheckConstraintPlanWithColLookup(
 	if err != nil {
 		return 0, err
 	}
-	return builder.appendDMLRowFilter(bindCtx, lastNodeID, filterList, getProjectionByLastNodeIfAvailable(builder, lastNodeID)), nil
+	return builder.appendRowBoundFilter(bindCtx, lastNodeID, filterList, getProjectionByLastNodeIfAvailable(builder, lastNodeID)), nil
 }
 
 func requireCheckConstraintProtocol(ctx context.Context, proc *process.Process) error {

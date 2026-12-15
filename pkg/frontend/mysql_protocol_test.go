@@ -2667,7 +2667,44 @@ func TestPreparedNumericAggregateBinaryProtocolMetadata(t *testing.T) {
 			result := parsePrepareColumnDefinition(t, packets[3])
 			require.Equal(t, "result", result.name)
 			require.Equal(t, defines.MYSQL_TYPE_DOUBLE, result.typ)
+			require.Equal(t, uint8(mysqlDecimalNotSpecified), result.decimals)
 			require.Equal(t, byte(defines.EOFHeader), packets[4][0])
+		})
+	}
+}
+
+func TestPreparedFloatingPointBinaryProtocolMetadata(t *testing.T) {
+	ctx := context.TODO()
+	tests := []struct {
+		name     string
+		sql      string
+		typ      defines.MysqlType
+		decimals uint8
+	}{
+		{name: "float", sql: "select cast(12.3 as float) as result", typ: defines.MYSQL_TYPE_FLOAT, decimals: mysqlDecimalNotSpecified},
+		{name: "double", sql: "select cast(12.3 as double) as result", typ: defines.MYSQL_TYPE_DOUBLE, decimals: mysqlDecimalNotSpecified},
+		{name: "fixed float", sql: "select cast(12.3 as float(6, 2)) as result", typ: defines.MYSQL_TYPE_FLOAT, decimals: 2},
+		{name: "fixed double", sql: "select cast(12.3 as double(6, 2)) as result", typ: defines.MYSQL_TYPE_DOUBLE, decimals: 2},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			conn := &prepareResponseCaptureConn{}
+			proto, _, prepareStmt := newBinaryPrepareProtocolTestCaseWithConn(t, test.sql, conn)
+			proto.capability &^= CLIENT_DEPRECATE_EOF
+
+			require.NoError(t, proto.SendPrepareResponse(ctx, prepareStmt))
+
+			packets := splitProtocolPackets(t, conn.writes)
+			require.Len(t, packets, 3)
+			require.Equal(t, uint16(1), binary.LittleEndian.Uint16(packets[0][5:]))
+			require.Equal(t, uint16(0), binary.LittleEndian.Uint16(packets[0][7:]))
+
+			result := parsePrepareColumnDefinition(t, packets[1])
+			require.Equal(t, "result", result.name)
+			require.Equal(t, test.typ, result.typ)
+			require.Equal(t, test.decimals, result.decimals)
+			require.Equal(t, byte(defines.EOFHeader), packets[2][0])
 		})
 	}
 }
@@ -3865,7 +3902,7 @@ func (fp *testMysqlWriter) Flush() error {
 	return nil
 }
 
-func (fp *testMysqlWriter) MakeColumnDefData(ctx context.Context, columns []*planPb.ColDef) ([][]byte, error) {
+func (fp *testMysqlWriter) MakeColumnDefData(ctx context.Context, columns []*planPb.ColDef, query *planPb.Query) ([][]byte, error) {
 	if fp.makeColumnDefDataFunc != nil {
 		return fp.makeColumnDefDataFunc(ctx, columns)
 	}
@@ -5987,4 +6024,52 @@ func Test_readTime_advancesPastMicroseconds(t *testing.T) {
 			convey.So(ok, convey.ShouldBeFalse)
 		})
 	})
+}
+
+func TestAuthenticateMissingSessionState(t *testing.T) {
+	t.Run("missing session", func(t *testing.T) {
+		proto := &MysqlProtocolImpl{}
+		require.ErrorContains(t, proto.Authenticate(t.Context()), "missing session")
+	})
+	t.Run("missing transaction handler", func(t *testing.T) {
+		proto := &MysqlProtocolImpl{ses: &Session{}}
+		require.ErrorContains(t, proto.Authenticate(t.Context()), "missing transaction handler")
+	})
+}
+
+func TestAuthenticateErrorUsesSessionAfterProtocolClose(t *testing.T) {
+	transport := &testConn{}
+	proto := NewMysqlClientProtocol("", 0, &Conn{conn: transport, sequenceId: 2}, 0,
+		&config.FrontendParameters{SkipCheckUser: true})
+	const username = "tenant:"
+	proto.SetUserName(username)
+
+	// Close after authentication fails and before Authenticate sends the ERR.
+	core, _ := observer.New(zapcore.ErrorLevel)
+	logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if strings.HasPrefix(entry.Message, "authenticate user failed") {
+			proto.Close()
+		}
+		return nil
+	}))
+	ses := &Session{
+		feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}},
+		timestampMap:  make(map[TS]time.Time),
+		errInfo:       &errInfo{},
+		logger:        molog.GetServiceLogger(logger, metadata.ServiceType_CN, "test"),
+		logLevel:      zapcore.ErrorLevel,
+	}
+	ses.loggerOnce.Do(func() {})
+	t.Cleanup(ses.resetDiagnostics)
+	proto.SetSession(ses)
+
+	err := proto.Authenticate(t.Context())
+	require.ErrorContains(t, err, "invalid user name")
+	require.Nil(t, proto.GetSession())
+	code, state, message := RewriteError(err, username)
+	records := ses.diagnosticsSnapshot().records
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Error", Code: code, Message: message}}, records)
+	payload := append([]byte{defines.ErrHeader, byte(code), byte(code >> 8), '#'}, state...)
+	payload = append(payload, message...)
+	require.Equal(t, append([]byte{byte(len(payload)), 0, 0, 2}, payload...), transport.data)
 }

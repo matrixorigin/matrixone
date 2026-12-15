@@ -112,6 +112,7 @@ type PartitionChangesHandle struct {
 	primarySeqnum       int
 	changeSchema        *engine.CollectChangesSchema
 	preserveAllVersions bool
+	keepTrailingDeletes bool
 	snapshotReadPolicy  engine.SnapshotReadPolicy
 	mp                  *mpool.MPool
 	outputMP            *mpool.MPool
@@ -152,6 +153,7 @@ func NewPartitionChangesHandle(
 		primarySeqnum:       tbl.primarySeqnum,
 		changeSchema:        changeSchema,
 		preserveAllVersions: engine.CollectChangesPreserveAllVersionsFromContext(ctx),
+		keepTrailingDeletes: engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
 		snapshotReadPolicy:  snapshotReadPolicy,
 		mp:                  mp,
 		fs:                  tbl.getTxn().engine.fs,
@@ -219,6 +221,9 @@ func (h *PartitionChangesHandle) withReplayOptions(ctx context.Context) context.
 	ctx = engine.WithSnapshotReadPolicy(ctx, h.snapshotReadPolicy)
 	if h.preserveAllVersions {
 		ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
+	}
+	if h.keepTrailingDeletes {
+		ctx = engine.WithCollectChangesKeepTrailingDeletes(ctx)
 	}
 	return engine.WithCollectChangesSchema(ctx, h.changeSchema)
 }

@@ -16,12 +16,15 @@ package plan
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
@@ -502,6 +505,27 @@ func (bc *BindContext) addUsingColForCrossL2(col string, typ plan.Node_JoinType,
 	return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in left or right table", col)
 }
 
+func matchesBindingDatabase(db, actual string, lower int64) bool {
+	return db == "" || db == actual || db == tree.NewCStr(actual, lower).Compare() ||
+		(slices.Contains(mysql.CaseInsensitiveDbs, actual) && strings.EqualFold(db, actual))
+}
+
+// Resolve only this scope. A different explicit database is a miss so a
+// correlated reference can continue in the enclosing scope.
+func (bc *BindContext) resolveTableBinding(db, table string) *Binding {
+	binding := bc.bindingByTable[table]
+	if db == "" {
+		return binding
+	}
+	if binding != nil && binding.db != "" && matchesBindingDatabase(db, binding.db, bc.lower) {
+		return binding
+	}
+	if bc.remapOption != nil {
+		return bc.bindingByTable[db+"."+table]
+	}
+	return nil
+}
+
 func (bc *BindContext) unfoldStar(ctx context.Context, db, table string, isSysAccount bool) ([]tree.SelectExpr, []string, error) {
 	if len(table) == 0 {
 		// unfold *
@@ -513,13 +537,9 @@ func (bc *BindContext) unfoldStar(ctx context.Context, db, table string, isSysAc
 		return exprs, names, nil
 	} else {
 		// unfold tbl.*
-		binding, ok := bc.bindingByTable[table]
-		if !ok {
+		binding := bc.resolveTableBinding(db, table)
+		if binding == nil {
 			return nil, nil, moerr.NewInvalidInputf(ctx, "missing FROM-clause entry for table '%s'", table)
-		}
-
-		if !matchesBindingDatabase(db, binding.db, bc.lower) {
-			return nil, nil, moerr.NewNoSuchTable(ctx, db, table)
 		}
 
 		displayCols := binding.originCols

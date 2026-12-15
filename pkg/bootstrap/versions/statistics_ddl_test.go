@@ -1,10 +1,10 @@
-// Copyright 2026 Matrix Origin
+// Copyright 2024 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//      http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,20 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
-
-package proxy
+package versions
 
 import (
-	"syscall"
+	"crypto/sha256"
+	"fmt"
+	"testing"
 
-	"golang.org/x/sys/unix"
+	"github.com/stretchr/testify/require"
 )
 
-// Preserve the socket options used by the pinned Goetty NewApplication path.
-func proxyListenControl(_ string, _ string, conn syscall.RawConn) error {
-	return conn.Control(func(fd uintptr) {
-		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_REUSEPORT, 1)
-		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_TCP, unix.TCP_FASTOPEN, 1)
-	})
+func TestHistoricalStatisticsDDLMatchesShippedSQL(t *testing.T) {
+	// The digest is from the complete SQL emitted at the offset-6 base,
+	// including the literal temporary-table filter.
+	require.Equal(t, "33e14cf0b57802bd373346415042cab96569c212e8e7280b5d0823c4cb62a333",
+		fmt.Sprintf("%x", sha256.Sum256([]byte(HistoricalStatisticsDDL))))
 }

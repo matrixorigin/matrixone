@@ -1773,7 +1773,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
-	if err = c.validateAlterEnumDomains(qry); err != nil {
+	if err = c.validateAlterEnumSetDomains(qry); err != nil {
 		return err
 	}
 
@@ -1831,6 +1831,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	// 3. Create the temporary replica; child references are transferred later.
 	createTmpOpts := executor.StatementOption{}.
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
+		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)
@@ -2417,7 +2418,7 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	// Partition metadata changes bypass doAlterTable. TRUNCATE only replaces
 	// physical storage and does not redeclare the logical column domains.
 	if qry.AlterPartition.AlterType != plan.AlterPartitionType_TruncatePartitionTables {
-		if err := c.validateAlterEnumDomains(qry); err != nil {
+		if err := c.validateAlterEnumSetDomains(qry); err != nil {
 			return err
 		}
 	}

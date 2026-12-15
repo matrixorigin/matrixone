@@ -84,6 +84,8 @@ type diskCacheAsyncState struct {
 	mu struct {
 		sync.Mutex
 		closed          bool
+		foreground      int
+		foregroundDone  chan struct{}
 		pending         map[string]diskCacheAdmission
 		stagedBytes     int64 // full-file temporary disk space
 		pendingBytes    int64
@@ -133,15 +135,18 @@ func (d *DiskCache) diskPathsForDelete(paths []string) (map[string]chan struct{}
 	// Snapshot writers before listing files. A writer that finishes between
 	// these steps is covered by both; a writer that has yet to rename is
 	// covered by its existing path owner.
-	d.updatingPaths.L.Lock()
-	for path := range d.updatingPaths.m {
-		if _, ok := rangeDirs[filepath.Dir(path)]; ok {
-			if _, queued := targets[path]; !queued {
-				targets[path] = nil
+	for i := range d.updatingPaths {
+		shard := &d.updatingPaths[i]
+		shard.cond.L.Lock()
+		for path := range shard.m {
+			if _, ok := rangeDirs[filepath.Dir(path)]; ok {
+				if _, queued := targets[path]; !queued {
+					targets[path] = nil
+				}
 			}
 		}
+		shard.cond.L.Unlock()
 	}
-	d.updatingPaths.L.Unlock()
 	var err error
 	for dir := range rangeDirs {
 		entries, e := os.ReadDir(dir)
@@ -668,11 +673,37 @@ func (d *DiskCache) flushAsyncUpdates(ctx context.Context) {
 	}
 }
 
+// beginForeground admits a synchronous directory mutation under the same
+// lock that seals async submissions. Keep it out of Flush and out of the
+// submitter wait: it may itself be waiting for a queued file to be released.
+func (a *diskCacheAsyncState) beginForeground() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.mu.closed {
+		return false
+	}
+	a.mu.foreground++
+	return true
+}
+
+func (a *diskCacheAsyncState) endForeground() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.mu.foreground--
+	if a.mu.closed && a.mu.foreground == 0 {
+		close(a.mu.foregroundDone)
+	}
+}
+
 func (d *DiskCache) closeAsyncUpdates(ctx context.Context) {
 	a := &d.async
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
 		a.mu.closed = true
+		a.mu.foregroundDone = make(chan struct{})
+		if a.mu.foreground == 0 {
+			close(a.mu.foregroundDone)
+		}
 		a.mu.Unlock()
 		a.cancel()
 
@@ -695,9 +726,15 @@ func (d *DiskCache) closeAsyncUpdates(ctx context.Context) {
 		}()
 	})
 
+	// A canceled finalizer may release its temporary file off-worker.
 	d.flushAsyncUpdates(ctx)
 	select {
 	case <-a.done:
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-a.mu.foregroundDone:
 	case <-ctx.Done():
 	}
 }

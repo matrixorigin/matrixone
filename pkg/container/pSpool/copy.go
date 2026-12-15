@@ -33,11 +33,19 @@ type cachedBatch struct {
 
 	// buffer save all the memory using by this structure.
 	buffer *spoolBuffer
+	// copyAccount, when set, owns the new backing allocated by this spool.
+	copyAccount *vector.AllocationAccountSelection
 }
 
 type oneBatchMemoryCache struct {
 	buffers       []vector.DetachedBuffer
 	retainedLimit int64
+}
+
+// SetCopyAllocationAccount selects the owner for copied vector backing. It
+// must be configured before the first batch is sent; the source is unchanged.
+func (ps *PipelineSpool) SetCopyAllocationAccount(selection *vector.AllocationAccountSelection) {
+	ps.cache.copyAccount = selection
 }
 
 // SetCacheMemoryLimit is configured before sending the first batch. It limits
@@ -77,6 +85,18 @@ func (cb *cachedBatch) CacheBatch(useCache bool, whichCacheDoesThisDataUse uint3
 // if this is a special batch which will never be released, just return it and do not using any cache.
 func (cb *cachedBatch) GetCopiedBatch(
 	src *batch.Batch) (dst *batch.Batch, useCache bool, cacheID uint32, err error) {
+	dst, useCache, cacheID, err = cb.copyBatch(src)
+	if cb.copyAccount != nil && mpool.IsRetryableAllocationCapacity(err) {
+		// A failed copy may have released its own cached backing already.
+		// Reclaim the other idle slots and retry once with the freed capacity.
+		cb.buffer.reclaimIdle(cb.mp)
+		return cb.copyBatch(src)
+	}
+	return dst, useCache, cacheID, err
+}
+
+func (cb *cachedBatch) copyBatch(
+	src *batch.Batch) (dst *batch.Batch, useCache bool, cacheID uint32, err error) {
 
 	if src == nil || src == batch.EmptyBatch || src == batch.CteEndBatch {
 		return src, false, 0, nil
@@ -95,11 +115,15 @@ func (cb *cachedBatch) GetCopiedBatch(
 	}()
 	dst.Recursive = src.Recursive
 	dst.ShuffleIDX = src.ShuffleIDX
-	if sourceSelection := src.AllocationAccountSelection(); !vector.AllocationAccountSelectionsEqual(
-		sourceSelection,
+	selection := src.AllocationAccountSelection()
+	if cb.copyAccount != nil {
+		selection = cb.copyAccount
+	}
+	if !vector.AllocationAccountSelectionsEqual(
+		selection,
 		dst.AllocationAccountSelection(),
 	) {
-		if err = dst.SetAllocationAccount(sourceSelection); err != nil {
+		if err = dst.SetAllocationAccount(selection); err != nil {
 			return nil, false, 0, err
 		}
 	}
@@ -149,6 +173,9 @@ copyVectors:
 		typ := *vec.GetType()
 		if dst.Vecs[i] == nil {
 			selection := vec.AllocationAccountSelection()
+			if cb.copyAccount != nil {
+				selection = cb.copyAccount
+			}
 			if selection == nil {
 				dst.Vecs[i] = vector.NewOffHeapVecWithType(typ)
 			} else {
@@ -169,7 +196,7 @@ copyVectors:
 			}
 
 		} else {
-			planned, hasAliases, err = memoryCache.prepareCopyBacking(src, dst, i, planned, hasAliases)
+			planned, hasAliases, err = memoryCache.prepareCopyBacking(src, dst, i, planned, hasAliases, cb.copyAccount)
 			if err != nil {
 				return nil, false, 0, err
 			}
@@ -220,7 +247,7 @@ copyVectors:
 
 // prepareCopyBacking keeps whole-batch reservation off the copy loop's
 // common path. A final column cannot compete with a later request.
-func (mc *oneBatchMemoryCache) prepareCopyBacking(src, dst *batch.Batch, column int, planned, aliases bool) (bool, bool, error) {
+func (mc *oneBatchMemoryCache) prepareCopyBacking(src, dst *batch.Batch, column int, planned, aliases bool, copyAccount *vector.AllocationAccountSelection) (bool, bool, error) {
 	if planned || len(mc.buffers) == 0 {
 		return planned, aliases, nil
 	}
@@ -271,7 +298,7 @@ func (mc *oneBatchMemoryCache) prepareCopyBacking(src, dst *batch.Batch, column 
 	if (dataSize == 0 || cap(dst.Vecs[column].GetData()) > 0) && (areaSize == 0 || cap(dst.Vecs[column].GetArea()) > 0) {
 		return false, aliases, nil
 	}
-	aliases, err = prepareSpoolSuffix(src, dst, column)
+	aliases, err = prepareSpoolSuffix(src, dst, column, copyAccount)
 	if err != nil {
 		return false, aliases, err
 	}
@@ -283,7 +310,7 @@ func (mc *oneBatchMemoryCache) prepareCopyBacking(src, dst *batch.Batch, column 
 
 // prepareSpoolSuffix creates owned shells only. Payload allocation and
 // borrowed snapshots stay in the source-order copy loop.
-func prepareSpoolSuffix(src, dst *batch.Batch, first int) (bool, error) {
+func prepareSpoolSuffix(src, dst *batch.Batch, first int, copyAccount *vector.AllocationAccountSelection) (bool, error) {
 	aliases := false
 	for i := first; i < len(src.Vecs); i++ {
 		source := src.Vecs[i]
@@ -292,7 +319,11 @@ func prepareSpoolSuffix(src, dst *batch.Batch, first int) (bool, error) {
 		}
 		if dst.Vecs[i] == nil {
 			var err error
-			if selection := source.AllocationAccountSelection(); selection == nil {
+			selection := source.AllocationAccountSelection()
+			if copyAccount != nil {
+				selection = copyAccount
+			}
+			if selection == nil {
 				dst.Vecs[i] = vector.NewOffHeapVecWithType(*source.GetType())
 			} else {
 				dst.Vecs[i], err = vector.NewOffHeapVecWithTypeAndAllocation(*source.GetType(), selection)

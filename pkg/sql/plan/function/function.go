@@ -97,13 +97,20 @@ func GetFunctionIsWinValueFunByName(name string) bool {
 	return f.isWindowValue()
 }
 
+// GetFunctionIgnoresWindowFrameByName reports whether a window function
+// operates on partition-relative row positions instead of the current frame.
+func GetFunctionIgnoresWindowFrameByName(name string) bool {
+	fid, exists := getFunctionIdByNameWithoutErr(name)
+	return exists && (fid == LAG || fid == LEAD)
+}
+
 func GetFunctionIsVolatileOrRealTimeRelatedByName(name string) bool {
 	fid, exists := getFunctionIdByNameWithoutErr(name)
 	if !exists {
 		return false
 	}
 	for _, ov := range allSupportedFunctions[fid].Overloads {
-		if ov.CannotFold() || ov.IsRealTimeRelated() {
+		if ov.volatile || ov.IsRealTimeRelated() {
 			return true
 		}
 	}
@@ -133,7 +140,7 @@ func GetFunctionIsWinOrderFunById(overloadID int64) bool {
 
 func GetFunctionIsZonemappableById(ctx context.Context, overloadID int64) (bool, error) {
 	overload, err := GetFunctionById(ctx, overloadID)
-	if err != nil || overload.volatile {
+	if err != nil || overload.CannotFold() {
 		return false, err
 	}
 	fid, _ := DecodeOverloadID(overloadID)
@@ -556,6 +563,9 @@ type overload struct {
 
 	// if true, overload cannot be folded
 	volatile bool
+	// Depends on execution-session settings while remaining deterministic
+	// within a statement. Schema admission is independent of this flag.
+	sessionDependent bool
 	// if realTimeRelated, overload cannot be folded when `Prepare`.
 	realTimeRelated bool
 	// Some released schemas accepted a volatile builtin before its execution
@@ -564,7 +574,7 @@ type overload struct {
 }
 
 func (ov *overload) CannotFold() bool {
-	return ov.volatile
+	return ov.volatile || ov.sessionDependent
 }
 
 func (ov *overload) IsRealTimeRelated() bool {

@@ -224,22 +224,19 @@ func TestPartitionAccumulatesDiffs(t *testing.T) {
 		require.Equal(t, []int64{0, 2}, ps, "const second key must not collapse partitions")
 	})
 
-	t.Run("fixed_width_const_null_preserves_prior_boundary", func(t *testing.T) {
-		k1 := vector.NewVec(types.T_int32.ToType())
-		require.NoError(t, vector.AppendFixedList(k1, []int32{1, 1, 2, 2}, nil, mp))
-
-		k2 := vector.NewConstNull(types.T_int32.ToType(), 4, mp)
-
-		sels := []int64{0, 1, 2, 3}
-		ds := make([]bool, len(sels))
-		ps := make([]int64, 0, 4)
-
-		ps = Partition(sels, ds, ps, k1)
-		require.Equal(t, []int64{0, 2}, ps)
-		ps = Partition(sels, ds, ps, k2)
-		require.Equal(t, []int64{0, 2}, ps,
-			"const-NULL second key must not collapse partitions")
-	})
+	for _, typ := range []types.T{types.T_any, types.T_int32} {
+		t.Run(typ.String()+"_const_null_preserves_boundaries", func(t *testing.T) {
+			k := vector.NewConstNull(typ.ToType(), 4, mp)
+			defer k.Free(mp)
+			sels := []int64{3, 0, 2, 1}
+			diffs := []bool{false, false, true, false, true}
+			require.Equal(t, []int64{0, 2}, Partition(sels, diffs, nil, k))
+			require.Equal(t, []bool{true, false, true, false, true}, diffs)
+			require.Equal(t, []int64{0, 2}, PartitionForOrder(sels, diffs, nil, k))
+			require.Empty(t, Partition(nil, nil, []int64{7}, k))
+			require.Equal(t, []int64{0}, PartitionForOrder(sels, make([]bool, 4), nil, k))
+		})
+	}
 
 	t.Run("bytes_null_null_preserves_prior_boundary", func(t *testing.T) {
 		k1 := vector.NewVec(types.T_int32.ToType())
@@ -294,4 +291,28 @@ func TestPartitionAccumulatesDiffs(t *testing.T) {
 		ps = Partition(sels, ds, ps, k2)
 		require.Equal(t, []int64{0, 1, 2}, ps)
 	})
+}
+
+func TestPartitionForOrderArraySignedZero(t *testing.T) {
+	checkArrayOrderPeers(t, types.T_array_float32, float32(math.Copysign(0, -1)))
+	checkArrayOrderPeers(t, types.T_array_float64, math.Copysign(0, -1))
+	checkArrayOrderPeers(t, types.T_array_bf16, types.BF16(0x8000))
+	checkArrayOrderPeers(t, types.T_array_float16, types.Float16(0x8000))
+}
+
+func checkArrayOrderPeers[T types.ArrayElement](t *testing.T, oid types.T, negativeZero T) {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(types.New(oid, 2, 0))
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendArrayList(vec, [][]T{
+		{0, negativeZero}, {0, 0}, {0, 0}, {0, 1}, nil, nil,
+	}, []bool{false, false, false, false, true, true}, mp))
+	sels := []int64{1, 0, 2, 3, 4, 5}
+	require.Equal(t, []int64{0, 1, 2, 3, 4}, Partition(sels, make([]bool, len(sels)), nil, vec))
+	diffs := make([]bool, len(sels))
+	diffs[2] = true // An earlier sort key already separated these rows.
+	require.Equal(t, []int64{0, 2, 3, 4}, PartitionForOrder(sels, diffs, nil, vec), oid)
+	vec.GetNulls().Reset()
+	require.Equal(t, []int64{0, 3}, PartitionForOrder(sels[:4], make([]bool, 4), nil, vec), oid)
 }

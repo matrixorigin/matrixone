@@ -17,6 +17,7 @@ package plan
 import (
 	"slices"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -165,6 +166,10 @@ func (builder *QueryBuilder) correlatedSetScanDomain(outerID, tag int32) (*plan.
 // are total and repeatable. The regular single-scan domain remains the cheap
 // path for the common case.
 func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []*Expr) bool {
+	return builder.correlatedSetValueDomainInputSafe(root, columns, false, nil)
+}
+
+func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, columns []*Expr, forAggregate bool, filters []*Expr) bool {
 	for _, expr := range columns {
 		if expr.GetCorr() == nil || !function.SerialTypeSupported(types.T(expr.Typ.Id)) {
 			return false
@@ -203,8 +208,24 @@ func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []
 				return false
 			}
 		case plan.Node_JOIN:
-			if len(node.Children) != 2 || len(node.BindingTags) != 0 || len(node.ProjectList) != 0 ||
-				(node.JoinType != plan.Node_INNER && node.JoinType != plan.Node_LEFT && node.JoinType != plan.Node_RIGHT) {
+			// The branch must use the marker. Its children and predicates
+			// still have to pass the usual safety checks.
+			mark := forAggregate && node.JoinType == plan.Node_MARK &&
+				!node.IsRightJoin && !node.IsEnd && len(node.BindingTags) == 1 &&
+				len(node.FilterList) == 0 && len(node.BlockFilterList) == 0 &&
+				slices.ContainsFunc(filters, func(e *Expr) bool { return containsTag(e, node.BindingTags[0]) })
+			ordinary := len(node.BindingTags) == 0 &&
+				(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT)
+			if len(node.Children) != 2 || len(node.ProjectList) != 0 || !mark && !ordinary {
+				return false
+			}
+		case plan.Node_AGG:
+			if !forAggregate || !domainGroupingSafe(builder.qry.Nodes[root], node, columns, filters) {
+				return false
+			}
+		case plan.Node_UNION_ALL:
+			if !forAggregate || len(node.Children) != 2 || len(node.BindingTags) != 1 || node.IsEnd ||
+				len(node.OnList) != 0 || len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 {
 				return false
 			}
 		default:
@@ -212,8 +233,27 @@ func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []
 		}
 		for _, list := range [][]*Expr{node.OnList, node.FilterList, node.BlockFilterList, node.ProjectList} {
 			for _, expr := range list {
-				if expr == nil || hasCorrCol(expr) || hasSubquery(expr) ||
-					!repeatableUnionExpr(expr) || !paginationExpressionSafeWithLiteralCasts(expr, true) {
+				if expr == nil || hasCorrCol(expr) || hasSubquery(expr) {
+					return false
+				}
+				// Parameters are fixed for this execution, including in the
+				// original WHERE below an outer grouping.
+				if forAggregate && node.NodeType == plan.Node_FILTER {
+					if !correlatedScalarDomainPredicateSafe(expr) {
+						return false
+					}
+					continue
+				}
+				if !repeatableUnionExpr(expr) {
+					return false
+				}
+				// A derived source may compute a join key. Use the same
+				// integer range proof as for the outer aggregate filters.
+				if forAggregate && (node.NodeType == plan.Node_PROJECT || node.NodeType == plan.Node_JOIN) {
+					if !correlatedSetExpressionSafe(expr) {
+						return false
+					}
+				} else if !paginationExpressionSafeWithLiteralCasts(expr, true) {
 					return false
 				}
 			}
@@ -223,12 +263,28 @@ func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []
 				return false
 			}
 		}
+		if node.NodeType == plan.Node_UNION_ALL {
+			left, right := builder.qry.Nodes[node.Children[0]], builder.qry.Nodes[node.Children[1]]
+			// The set output is a positional projection of the left arm.
+			// Both arms must supply that schema before their tags are rebound.
+			if len(left.BindingTags) != 1 || len(right.BindingTags) != 1 || len(node.ProjectList) == 0 ||
+				len(left.ProjectList) != len(node.ProjectList) || len(right.ProjectList) != len(node.ProjectList) {
+				return false
+			}
+			for pos, expr := range node.ProjectList {
+				col := expr.GetCol()
+				typ := setOperationOutputType(node.NodeType, left.ProjectList[pos].Typ, right.ProjectList[pos].Typ)
+				if col == nil || col.RelPos != left.BindingTags[0] || col.ColPos != int32(pos) || !proto.Equal(&expr.Typ, &typ) {
+					return false
+				}
+			}
+		}
 		return true
 	}
 	return visit(root)
 }
 
-// copyCorrelatedSetInput is called only after correlatedSetValueDomainSafe.
+// copyCorrelatedSetInput is called only after correlatedSetValueDomainInputSafe.
 // Every copied binding has a fresh tag; no expression or snapshot is shared
 // with the original outer input.
 func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, tags map[int32]int32) int32 {
@@ -242,15 +298,14 @@ func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, 
 	for i, child := range node.Children {
 		copy.Children[i] = builder.copyCorrelatedSetInput(child, ctx, tags)
 	}
-	for _, list := range [][]*Expr{copy.OnList, copy.FilterList, copy.BlockFilterList, copy.ProjectList} {
+	for _, list := range [][]*Expr{copy.OnList, copy.FilterList, copy.BlockFilterList, copy.ProjectList, copy.GroupBy, copy.AggList} {
 		for _, expr := range list {
 			remapCorrelatedSetDomainExpr(expr, tags)
 		}
 	}
-	if len(node.BindingTags) != 0 {
-		old := node.BindingTags[0]
-		copy.BindingTags[0] = builder.genNewBindTag()
-		tags[old] = copy.BindingTags[0]
+	for i, old := range node.BindingTags {
+		copy.BindingTags[i] = builder.genNewBindTag()
+		tags[old] = copy.BindingTags[i]
 	}
 	return builder.appendNode(copy, ctx)
 }
@@ -334,14 +389,31 @@ func (builder *QueryBuilder) correlatedSetDomainSemiJoin(root int32, columns, do
 	return root, allRight, filters, true
 }
 
-func (builder *QueryBuilder) copyCorrelatedSetValueDomain(root int32, ctx *BindContext, filters, columns []*Expr, key *Expr) (int32, *Expr, map[[2]int32]*Expr) {
+// A semi join needs only the filtered input. It already ignores duplicates,
+// so it need not project, serialize or deduplicate parameter tuples.
+func (builder *QueryBuilder) copyCorrelatedDomainInput(root int32, ctx *BindContext, filters, columns []*Expr) (int32, map[int32]int32) {
 	tags := make(map[int32]int32)
 	joinID, swap, joinFilters, semi := builder.correlatedSetDomainSemiJoin(root, columns, filters)
 	input := root
 	if semi {
 		input = joinID
 	}
-	input = builder.copyCorrelatedSetInput(input, ctx, tags)
+	// Both the semi join and DISTINCT ignore duplicates. When only
+	// group keys are needed, project them without repeating aggregation.
+	if node := builder.qry.Nodes[input]; domainNeedsOnlyGroupKeys(node, filters) {
+		child := builder.copyCorrelatedSetInput(node.Children[0], ctx, tags)
+		keys := DeepCopyExprList(node.GroupBy)
+		for _, key := range keys {
+			remapCorrelatedSetDomainExpr(key, tags)
+		}
+		tag := builder.genNewBindTag()
+		tags[node.BindingTags[0]] = tag
+		input = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_PROJECT, Children: []int32{child}, BindingTags: []int32{tag}, ProjectList: keys,
+		}, ctx)
+	} else {
+		input = builder.copyCorrelatedSetInput(input, ctx, tags)
+	}
 	if semi {
 		join := builder.qry.Nodes[input]
 		if swap {
@@ -367,6 +439,11 @@ func (builder *QueryBuilder) copyCorrelatedSetValueDomain(root int32, ctx *BindC
 		}
 		input = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{input}, FilterList: copied}, ctx)
 	}
+	return input, tags
+}
+
+func (builder *QueryBuilder) copyCorrelatedSetValueDomain(root int32, ctx *BindContext, filters, columns []*Expr, key *Expr) (int32, *Expr, map[[2]int32]*Expr) {
+	input, tags := builder.copyCorrelatedDomainInput(root, ctx, filters, columns)
 	projects := make([]*Expr, 0, len(columns)+1)
 	domainKey := DeepCopyExpr(key)
 	_ = visitPlanExprTree(domainKey, func(expr *Expr) error {

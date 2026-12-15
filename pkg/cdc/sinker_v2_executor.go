@@ -210,6 +210,12 @@ func (e *Executor) Connect(ctx context.Context) error {
 	return nil
 }
 
+// targetBeginBusyError identifies a proxy rejection before the target
+// transaction starts, when replay cannot leave partially committed writes.
+type targetBeginBusyError struct{ error }
+
+func (e *targetBeginBusyError) Unwrap() error { return e.error }
+
 // BeginTx starts a new transaction
 //
 // Returns error if:
@@ -228,6 +234,9 @@ func (e *Executor) BeginTx(ctx context.Context) error {
 
 	tx, err := e.conn.BeginTx(ctx, nil)
 	if err != nil {
+		if code, ok := retry.MySQLErrorCode(err); ok && code == moerr.ErrAllCNServersBusy {
+			return &targetBeginBusyError{err}
+		}
 		return err
 	}
 

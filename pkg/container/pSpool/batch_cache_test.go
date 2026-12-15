@@ -16,6 +16,7 @@ package pSpool
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -121,6 +122,139 @@ func TestCachedBatchCopiesMixedShapes(t *testing.T) {
 			copyAndReturn(source, true)
 		})
 	}
+}
+
+func newAccountedCachedBatch(t *testing.T, capacity uint32, limit uint64) (*cachedBatch, *mpool.AllocationAccount) {
+	t.Helper()
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
+	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	account, err := registry.Open(limit)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.Zero(t, account.Seal().Used)
+		_, err := registry.Finalize(account)
+		require.NoError(t, err)
+	})
+	selection, err := vector.NewAllocationAccountSelection(account, 1, 1, 2, 3, 4)
+	require.NoError(t, err)
+	cache := initCachedBatch(mp, capacity)
+	cache.copyAccount = selection
+	t.Cleanup(cache.free)
+	return cache, account
+}
+
+func TestCachedBatchCopyAccountWithMixedShapeReuse(t *testing.T) {
+	sourceMP := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { defer mpool.DeleteMPool(sourceMP); require.Zero(t, sourceMP.CurrNB()) })
+	seed := newSpoolSizeBatch(t, sourceMP, []int{0, 8192}, true)
+	source := newSpoolSizeBatch(t, sourceMP, []int{1024, 8192}, true)
+	cache, account := newAccountedCachedBatch(t, 1, 1<<20)
+	for _, input := range []*batch.Batch{seed, source, source} {
+		func() {
+			copied, use, id, err := cache.GetCopiedBatch(input)
+			require.NoError(t, err)
+			defer cache.CacheBatch(use, id, copied)
+			for i, vec := range input.Vecs {
+				require.Equal(t, vec.GetBytesAt(0), copied.Vecs[i].GetBytesAt(0))
+				require.Same(t, cache.copyAccount, copied.Vecs[i].AllocationAccountSelection())
+			}
+			require.Same(t, copied.Vecs[1], copied.Vecs[2])
+			require.Positive(t, account.Snapshot().Used)
+		}()
+	}
+}
+
+func TestCachedBatchCopyAccountReclaimsIdleCapacity(t *testing.T) {
+	sourceMP := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { defer mpool.DeleteMPool(sourceMP); require.Zero(t, sourceMP.CurrNB()) })
+	small := newSpoolSizeBatch(t, sourceMP, []int{8192}, false)
+	large := newSpoolSizeBatch(t, sourceMP, []int{16384}, false)
+	cache, _ := newAccountedCachedBatch(t, 2, 24<<10)
+	func() {
+		first, use, id, err := cache.GetCopiedBatch(small)
+		require.NoError(t, err)
+		defer cache.CacheBatch(use, id, first)
+		second, use, id, err := cache.GetCopiedBatch(small)
+		require.NoError(t, err)
+		defer cache.CacheBatch(use, id, second)
+	}()
+	last, use, id, err := cache.GetCopiedBatch(large)
+	require.NoError(t, err)
+	defer cache.CacheBatch(use, id, last)
+	require.Equal(t, large.Vecs[0].GetBytesAt(0), last.Vecs[0].GetBytesAt(0))
+}
+
+func TestCachedBatchCopyAccountPreservesBorrowedCapacity(t *testing.T) {
+	sourceMP := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { defer mpool.DeleteMPool(sourceMP); require.Zero(t, sourceMP.CurrNB()) })
+	small := newSpoolSizeBatch(t, sourceMP, []int{8192}, false)
+	large := newSpoolSizeBatch(t, sourceMP, []int{16384}, false)
+	large.ExtraBuf = []byte("metadata")
+	cache, _ := newAccountedCachedBatch(t, 2, 24<<10)
+
+	borrowed, borrowedUse, borrowedID, err := cache.GetCopiedBatch(small)
+	require.NoError(t, err)
+	defer func() {
+		if borrowed != nil {
+			cache.CacheBatch(borrowedUse, borrowedID, borrowed)
+		}
+	}()
+	idle, use, id, err := cache.GetCopiedBatch(small)
+	require.NoError(t, err)
+	cache.CacheBatch(use, id, idle)
+
+	_, _, _, err = cache.GetCopiedBatch(large)
+	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+	require.Equal(t, small.Vecs[0].GetBytesAt(0), borrowed.Vecs[0].GetBytesAt(0))
+	require.Equal(t, []byte("metadata"), large.ExtraBuf)
+	cache.CacheBatch(borrowedUse, borrowedID, borrowed)
+	borrowed = nil
+
+	last, use, id, err := cache.GetCopiedBatch(large)
+	require.NoError(t, err)
+	defer cache.CacheBatch(use, id, last)
+	require.Equal(t, large.Vecs[0].GetBytesAt(0), last.Vecs[0].GetBytesAt(0))
+	require.Equal(t, []byte("metadata"), last.ExtraBuf)
+	require.Nil(t, large.ExtraBuf)
+}
+
+func TestCachedBatchCopyAccountConcurrentReclaim(t *testing.T) {
+	sourceMP := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { defer mpool.DeleteMPool(sourceMP); require.Zero(t, sourceMP.CurrNB()) })
+	source := newSpoolSizeBatch(t, sourceMP, []int{2048}, false)
+	cache, _ := newAccountedCachedBatch(t, 2, 1<<20)
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	go func() {
+		<-start
+		for range 1000 {
+			copied, use, id, err := cache.GetCopiedBatch(source)
+			if err != nil {
+				done <- err
+				return
+			}
+			valid := bytes.Equal(source.Vecs[0].GetBytesAt(0), copied.Vecs[0].GetBytesAt(0))
+			cache.CacheBatch(use, id, copied)
+			if !valid {
+				done <- errors.New("reclaim changed a borrowed batch")
+				return
+			}
+		}
+		done <- nil
+	}()
+	go func() {
+		<-start
+		for range 1000 {
+			cache.buffer.reclaimIdle(cache.mp)
+		}
+		done <- nil
+	}()
+	close(start)
+	first, second := <-done, <-done
+	require.NoError(t, first)
+	require.NoError(t, second)
 }
 
 func TestCachedBatchMixedShapeFailureReturnsBacking(t *testing.T) {

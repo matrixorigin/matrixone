@@ -94,6 +94,14 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 
 func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
 	if b.insideAgg {
+		if depth > 0 && b.ctx.bindingSubquery != nil {
+			input := b.ctx.bindingSubquery
+			expr, err := b.resolveColRef(astExpr, depth, isRoot, input)
+			if err == nil && hasCorrCol(expr) {
+				input.aggregateInputRebound = true
+			}
+			return expr, err
+		}
 		expr, err := b.baseBindColRef(astExpr, depth, isRoot)
 		if err != nil {
 			return nil, err

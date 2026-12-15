@@ -209,3 +209,11 @@ INSERT INTO t2 VALUES (2, 'abcdefgh');
 select * from t1 union all select * from t2;
 drop table t1;
 drop table t2;
+
+# Shared exact integer domain for COALESCE and set operations.
+create table mixed_ints (s bigint, u bigint unsigned);
+insert into mixed_ints values (-9223372036854775808, 18446744073709551615), (null, 18446744073709551615), (1, 1);
+select coalesce(s, u) as v from mixed_ints order by v;
+select u as v from mixed_ints union select s from mixed_ints order by v;
+select s as v from mixed_ints intersect select u from mixed_ints order by v;
+drop table mixed_ints;

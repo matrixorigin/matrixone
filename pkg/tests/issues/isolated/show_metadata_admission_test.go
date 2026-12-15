@@ -53,26 +53,28 @@ func testShowMetadataAdmissionIsolation(t *testing.T, isolation txn.TxnIsolation
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
 	}
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 240*time.Second)
 	defer cancel()
 	testutils.CreateAccount(t, c, "show_admission", "111")
 	cn, err := c.GetCNService(0)
 	require.NoError(t, err)
 	port := cn.GetServiceConfig().CN.Frontend.Port
-	open := func(user string) *sql.DB {
+	open := func(user string) *sql.Conn {
+		t.Helper()
 		db, err := sql.Open("mysql", fmt.Sprintf("show_admission#%s:111@tcp(127.0.0.1:%d)/", user, port))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		return db
+		conn, err := testutils.WaitForSQLConn(ctx, db)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		return conn
 	}
 	admin := open("root#accountadmin")
 	for _, q := range []string{"create database d", "create table d.allowed (id int)", "create table d.denied (id int)", "create role r", "create user reader identified by '111' default role r", "grant connect on account * to r", "grant select on table d.allowed to r"} {
 		_, err = admin.ExecContext(ctx, q)
 		require.NoError(t, err, q)
 	}
-	reader, err := open("reader#r").Conn(ctx)
-	require.NoError(t, err)
-	defer reader.Close()
+	reader := open("reader#r")
 	names := func(query string) []string {
 		rows, err := reader.QueryContext(ctx, query)
 		require.NoError(t, err, query)
@@ -103,9 +105,7 @@ func testShowMetadataAdmissionIsolation(t *testing.T, isolation txn.TxnIsolation
 	require.NoError(t, err)
 	require.Equal(t, []string{"allowed"}, names("execute s"))
 
-	exec := func(db interface {
-		ExecContext(context.Context, string, ...any) (sql.Result, error)
-	}, queries ...string) {
+	exec := func(db *sql.Conn, queries ...string) {
 		t.Helper()
 		for _, query := range queries {
 			_, err := db.ExecContext(ctx, query)

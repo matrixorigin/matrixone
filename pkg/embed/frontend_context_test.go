@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +91,97 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 	})
 }
 
+func TestPreparedDoStatementContext(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(s string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, s)
+			require.NoError(t, err, s)
+		}
+		for i, name := range []string{"do_src", "do_live", "do_dst"} {
+			exec("create database " + name)
+			defer func() {
+				cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+				defer stop()
+				if _, err := db.ExecContext(cleanup, "drop database "+name); err != nil {
+					t.Error(err)
+				}
+			}()
+			exec("create table " + name + ".t(id int)")
+			exec(fmt.Sprintf("insert into %s.t values (%d)", name, i+1))
+		}
+		exec("use do_live")
+		t.Run("view", func(t *testing.T) {
+			_, err := conn.ExecContext(ctx, "prepare noop from 'do 1'")
+			require.NoError(t, err)
+			const create = "create view v as select 1"
+			_, err = conn.ExecContext(ctx, "execute noop; "+create)
+			require.NoError(t, err)
+			var value int
+			require.NoError(t, conn.QueryRowContext(ctx, "select * from v").Scan(&value))
+			require.Equal(t, 1, value)
+			var name, ddl, charset, collation string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create view v").Scan(&name, &ddl, &charset, &collation))
+			require.Equal(t, "v", name)
+			require.Equal(t, create, strings.TrimSuffix(ddl, ";"))
+
+			// Keep a quoted semicolon inside the view and exclude the trailing DO.
+			_, err = conn.ExecContext(ctx, "execute noop; alter view v as select 'a;b' as x; do 2")
+			require.NoError(t, err)
+			var result string
+			require.NoError(t, conn.QueryRowContext(ctx, "select * from v").Scan(&result))
+			require.Equal(t, "a;b", result)
+		})
+		t.Run("quoted comment in view", func(t *testing.T) {
+			const create = "create view quoted_v as select 'a/*keep*/b' as x"
+			_, err := conn.ExecContext(ctx, "do 1; "+create)
+			require.NoError(t, err)
+			var result string
+			require.NoError(t, conn.QueryRowContext(ctx, "select x from quoted_v").Scan(&result))
+			require.Equal(t, "a/*keep*/b", result)
+		})
+
+		exec("use do_src")
+		exec("set enable_remap_hint=1")
+		exec(`set remap_rewrites='{"remapdb":{"do_src":"do_dst"}}'`)
+		const stmt = "do @x := (select max(id) from t), @q := (select max(id) from do_src.t)"
+		exec("prepare d from '" + stmt + "'")
+		binary, err := conn.PrepareContext(ctx, stmt)
+		require.NoError(t, err)
+		defer binary.Close()
+		exec("use do_live")
+		for _, protocol := range []string{"execute", "com_stmt_execute"} {
+			t.Run(protocol, func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, "set @x = 0, @q = 0")
+				require.NoError(t, err)
+				if protocol == "execute" {
+					_, err = conn.ExecContext(ctx, "execute d")
+				} else {
+					_, err = binary.ExecContext(ctx)
+				}
+				require.NoError(t, err)
+				var x, qualified, live int
+				var current string
+				require.NoError(t, conn.QueryRowContext(ctx, "select @x, @q, database(), (select max(id) from t)").Scan(&x, &qualified, &current, &live))
+				require.Equal(t, 3, x)
+				require.Equal(t, 3, qualified)
+				require.Equal(t, "do_live", current)
+				require.Equal(t, 2, live)
+			})
+		}
+	})
+}
+
 // SHOW PITR reads a system-owned catalog while filtering on the requesting
 // tenant. Planning must preserve that read scope through compilation without
 // carrying it into the next frontend request.
@@ -143,7 +235,7 @@ func TestShowPitrPreservesTenantRouting(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "select * from mo_catalog.mo_pitr")
 			var sqlErr *mysql.MySQLError
 			require.ErrorAs(t, err, &sqlErr)
-			require.Equal(t, uint16(moerr.ER_PARSE_ERROR), sqlErr.Number)
+			require.Equal(t, uint16(moerr.ER_NO_SUCH_TABLE), sqlErr.Number)
 			require.Contains(t, sqlErr.Message, `table "mo_pitr" does not exist`, "a later direct query must use the tenant catalog")
 		}
 	})

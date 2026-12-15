@@ -16,8 +16,8 @@ package external
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
-	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -42,7 +41,6 @@ type CsvReader struct {
 	param      *ExternalParam
 	plh        *ParseLineHandler
 	reader     io.ReadCloser
-	prevStr    string
 	ignoreLine int
 	ignoreTag  int
 	// pending aliases the parser's current record. Never call Read while it is
@@ -73,7 +71,6 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 	r.ignoreLine = r.ignoreTag
 	r.pending = nil
 	r.pendingRawBytes = 0
-	r.prevStr = ""
 
 	// Open file and get io.ReadCloser (preserves offset read + decompression)
 	baseReader, err := readFile(param, proc)
@@ -129,7 +126,6 @@ func (r *CsvReader) ReadBatch(
 }
 
 func (r *CsvReader) Close() error {
-	r.prevStr = ""
 	r.pending = nil
 	r.pendingRawBytes = 0
 	r.rowArea = nil
@@ -210,15 +206,9 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 		}
 
 		if finish {
-			r.pending = nil
-			r.pendingRawBytes = 0
-			closeErr := r.reader.Close()
-			if closeErr != nil {
-				logutil.Errorf("close file failed. err:%v", closeErr)
+			if closeErr := r.Close(); closeErr != nil {
 				return false, closeErr
 			}
-			r.reader = nil
-			r.plh = nil
 			fileFinished = true
 			break
 		}
@@ -243,7 +233,7 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 
 		// The physical line this record starts on, for __mo_file_line. Recorded
 		// per record so a multi-line quoted field reports its FIRST line.
-		if param.ErrorMode.WantLine {
+		if param.ErrorMode.WantLine && !pending {
 			param.ErrorMode.RecordLine = csvReader.RecordLine()
 		}
 
@@ -253,37 +243,24 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 			if param.ErrorMode.Tolerate {
 				// The text this record is parsed from, so a failure reports
 				// the source line rather than the decoded fields.
-				param.ErrorMode.RawText = r.prevStr + raw
+				param.ErrorMode.RawText = raw
 			}
-			row, err = r.transJson2Lines(proc.Ctx, raw, param.Attrs, param.Cols, param.Extern.JsonData)
+			row, err = r.transJson2Lines(ctx, raw, param.Attrs, param.Cols, param.Extern.JsonData)
+			if errors.Is(err, io.ErrUnexpectedEOF) && !param.ErrorMode.Tolerate {
+				// Only file imports can continue. A tolerant scan reports one
+				// error per physical line and Kafka messages are independent.
+				raw, err = completeJSONRecord(ctx, csvReader, raw, config.LargestEntryLimit)
+				if err == nil {
+					rawBytes = uint64(len(raw))
+					row, err = r.transJson2Lines(ctx, raw, param.Attrs, param.Cols, param.Extern.JsonData)
+				}
+			}
 			if err != nil {
-				// transJson2Lines holds the text over in prevStr only when the
-				// record is genuinely truncated; that -- not the EOF error
-				// alone -- is what makes this a continuation.
-				truncated := r.prevStr != ""
-				if truncated && !param.ErrorMode.Tolerate {
-					// Held over for the next line. Nothing is appended for
-					// this record, so there is no partial row to trim once
-					// the batch ends. (Rows used to be written into
-					// pre-allocated slots, which is why the batch tail was
-					// trimmed here; they are appended now.)
-					logutil.Infof("unexpected EOF, wait for next batch")
-					continue
+				if errors.Is(err, io.ErrUnexpectedEOF) {
+					err = moerr.NewInvalidInput(ctx, "incomplete json record")
 				}
 				if !param.ErrorMode.Tolerate {
 					return false, err
-				}
-				if truncated {
-					// Under tolerance a truncated object is THIS line's
-					// failure, not a claim on the lines after it. Holding it
-					// over would append every following line to it and report
-					// one failure at EOF, losing every good record in between
-					// -- and it would buy nothing: a continuation line that
-					// starts with a quote makes the CSV splitter fail the
-					// whole scan, so a multi-line object is not reliably
-					// readable in the first place.
-					r.prevStr = ""
-					err = moerr.NewInvalidInput(proc.Ctx, "incomplete json record")
 				}
 				// A line that is not valid JSON is reported as a failed record
 				// rather than failing the query.
@@ -343,7 +320,7 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 // jsonLineTruncated reports whether a failed parse means "truncated" rather
 // than "malformed": the parser ran off the end of the text, and the text opens
 // the expected value, so appending the next line can still complete it. Only
-// such text is held over in prevStr. The prefix test matters because the
+// such text can be continued. The prefix test matters because the
 // parser reports a bare word ("this is not json") as an unexpected EOF too,
 // and holding that over would glue it onto the following line.
 func jsonLineTruncated(err error, str string, open byte) bool {
@@ -407,9 +384,64 @@ func csvRowAreas(dst []int, row []csvparser.Field, param *ExternalParam, bat *ba
 	return dst, mayGrow
 }
 
-// transJson2Lines converts JSON string to CSV fields.
-// Uses r.prevStr instead of param.prevStr.
+// completeJSONRecord runs only after the first line parsed as incomplete.
+// Track nesting to locate the end, leaving syntax and type checks to bytejson.
+// A JSON string cannot cross a physical newline.
+func completeJSONRecord(ctx context.Context, reader *csvparser.CSVParser, line string, limit int) (string, error) {
+	var buf strings.Builder
+	depth := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if buf.Len() > 0 {
+			if limit > 0 && len(line) >= limit-buf.Len() {
+				return "", moerr.NewInternalError(ctx, "size of row cannot exceed the max value of txn-entry-size-limit")
+			}
+			buf.WriteByte('\n')
+		}
+		buf.WriteString(line)
+		quoted := false
+		for i := 0; i < len(line); i++ {
+			switch line[i] {
+			case '\\':
+				if quoted {
+					i++
+				}
+			case '"':
+				quoted = !quoted
+			case '{', '[':
+				if !quoted {
+					depth++
+				}
+			case '}', ']':
+				if !quoted {
+					depth--
+					if depth == 0 {
+						return buf.String(), nil
+					}
+				}
+			}
+		}
+		if quoted {
+			return "", io.ErrUnexpectedEOF
+		}
+		row, err := reader.Read(reader.LastRow)
+		if err == io.EOF {
+			return "", io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return "", err
+		}
+		reader.LastRow = row
+		line = row[0].Val
+	}
+}
+
 func (r *CsvReader) transJson2Lines(ctx context.Context, str string, attrs []plan.ExternAttr, cols []*plan.ColDef, jsonData string) ([]csvparser.Field, error) {
+	if config.LargestEntryLimit > 0 && len(str) > config.LargestEntryLimit {
+		return nil, moerr.NewInternalError(ctx, "size of row cannot exceed the max value of txn-entry-size-limit")
+	}
 	switch jsonData {
 	case tree.OBJECT:
 		return r.transJsonObject2Lines(ctx, str, attrs, cols)
@@ -443,19 +475,9 @@ func (r *CsvReader) transJsonObject2Lines(ctx context.Context, str string, attrs
 		realCnt++
 	}
 	res := make([]csvparser.Field, resultSize)
-	if config.LargestEntryLimit > 0 && len(str) > config.LargestEntryLimit-len(r.prevStr) {
-		r.prevStr = ""
-		return nil, moerr.NewInternalError(ctx, "size of row cannot exceed the max value of txn-entry-size-limit")
-	}
-	if r.prevStr != "" {
-		str = r.prevStr + str
-		r.prevStr = ""
-	}
 	jsonNode, err := bytejson.ParseNodeString(str)
 	if err != nil {
-		logutil.Errorf("json unmarshal err:%v", err)
 		if jsonLineTruncated(err, str, '{') {
-			r.prevStr = str
 			return nil, err
 		}
 		return nil, moerr.NewInvalidInput(ctx, "the line is not a well-formed json object")
@@ -478,24 +500,11 @@ func (r *CsvReader) transJsonObject2Lines(ctx context.Context, str string, attrs
 			return nil, moerr.NewInvalidInputf(ctx, "the attr %s is not in json", attr.ColName)
 		}
 
-		valN := g.Values[ki]
-		if valN.V == nil {
-			res[attr.ColFieldIndex] = csvparser.Field{IsNull: true}
-			continue
+		field, err := r.jsonLineField(ctx, g.Values[ki], types.T(cols[idx].Typ.Id))
+		if err != nil {
+			return nil, err
 		}
-
-		tp := cols[idx].Typ.Id
-		if tp == int32(types.T_json) {
-			data, err := valN.ByteJsonRaw()
-			if err != nil {
-				return nil, err
-			}
-			res[attr.ColFieldIndex] = csvparser.Field{Val: string(data)}
-			continue
-		}
-
-		val := fmt.Sprint(valN)
-		res[attr.ColFieldIndex] = csvparser.Field{Val: val, IsNull: val == JsonNull}
+		res[attr.ColFieldIndex] = field
 	}
 	return res, nil
 }
@@ -505,18 +514,9 @@ func (r *CsvReader) transJsonArray2Lines(ctx context.Context, str string, attrs 
 		err error
 		res = make([]csvparser.Field, 0, len(attrs))
 	)
-	if config.LargestEntryLimit > 0 && len(str) > config.LargestEntryLimit-len(r.prevStr) {
-		r.prevStr = ""
-		return nil, moerr.NewInternalError(ctx, "size of row cannot exceed the max value of txn-entry-size-limit")
-	}
-	if r.prevStr != "" {
-		str = r.prevStr + str
-		r.prevStr = ""
-	}
 	jsonNode, err := bytejson.ParseNodeString(str)
 	if err != nil {
 		if jsonLineTruncated(err, str, '[') {
-			r.prevStr = str
 			return nil, err
 		}
 		return nil, moerr.NewInvalidInput(ctx, "the line is not a well-formed json array")
@@ -540,25 +540,59 @@ func (r *CsvReader) transJsonArray2Lines(ctx context.Context, str string, attrs 
 			return nil, moerr.NewInvalidInput(ctx, str+" , wrong number of colunms")
 		}
 
-		if valN.V == nil {
-			res = append(res, csvparser.Field{IsNull: true})
-			continue
+		field, err := r.jsonLineField(ctx, valN, types.T(cols[idx].Typ.Id))
+		if err != nil {
+			return nil, err
 		}
-
-		tp := cols[idx].Typ.Id
-		if tp == int32(types.T_json) {
-			data, err := valN.ByteJsonRaw()
-			if err != nil {
-				return nil, err
-			}
-			res = append(res, csvparser.Field{Val: string(data)})
-			continue
-		}
-
-		val := fmt.Sprint(valN)
-		res = append(res, csvparser.Field{Val: val, IsNull: val == JsonNull})
+		res = append(res, field)
 	}
 	return res, nil
+}
+
+// JsonBinaryKey tags a Base64 payload in JSONLINE OUTFILE output.
+const JsonBinaryKey = "$binary"
+
+// Both object and array records use the destination type to interpret a field.
+func (r *CsvReader) jsonLineField(ctx context.Context, node bytejson.Node, typ types.T) (csvparser.Field, error) {
+	if node.V == nil {
+		return csvparser.Field{IsNull: true}, nil
+	}
+	switch typ {
+	case types.T_json:
+		data, err := node.ByteJsonRaw()
+		if err != nil {
+			return csvparser.Field{}, err
+		}
+		return csvparser.Field{Val: string(data)}, nil
+	case types.T_binary, types.T_varbinary, types.T_blob:
+		// Kafka shares the JSON parser and retains its original field formatting.
+		if r.param != nil && r.param.KafkaScan != nil {
+			break
+		}
+		// Check the untagged marker before decoding. Decoded \N is binary data.
+		if val, ok := node.V.(string); ok && val == JsonNull {
+			return csvparser.Field{Val: val, IsNull: true}, nil
+		}
+		group, ok := node.V.(*bytejson.Group)
+		source := "legacy JSONLINE binary column"
+		if ok && group.Obj && len(group.Keys) == 1 && group.Keys[0] == JsonBinaryKey {
+			node = group.Values[0]
+			source = "JSONLINE " + JsonBinaryKey
+		} else if r.param == nil || r.param.Extern == nil || r.param.Extern.JsonBinary != plan.JSONBinaryLegacyBase64 {
+			break
+		}
+		encoded, ok := node.V.(string)
+		if !ok {
+			return csvparser.Field{}, moerr.NewInvalidInputf(ctx, "%s payload must be a string", source)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return csvparser.Field{}, moerr.NewInvalidInputf(ctx, "invalid base64 payload in %s", source)
+		}
+		return csvparser.Field{Val: string(decoded)}, nil
+	}
+	val := node.String()
+	return csvparser.Field{Val: val, IsNull: val == JsonNull}, nil
 }
 
 // isExternalErrorAttr reports whether an attribute is one of the synthesized

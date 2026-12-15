@@ -964,6 +964,26 @@ type CreateTable struct {
 
 	// InheritedEnumSetTypes carries types from an internally reconstructed DDL.
 	InheritedEnumSetTypes map[string]planpb.Type
+	// InheritedDefaults is populated only for internal schema reconstruction.
+	InheritedDefaults map[string]*planpb.Default
+}
+
+// InheritedDefaults takes the final schema, after ALTER has bound any new
+// defaults and resolved column renames, replacements and type changes.
+func InheritedDefaults(table *planpb.TableDef) map[string]*planpb.Default {
+	var defaults map[string]*planpb.Default
+	for _, col := range table.GetCols() {
+		// The reconstructed CREATE omits DEFAULT for AUTO_INCREMENT, even
+		// when ALTER COLUMN SET DEFAULT bound an expression on the target.
+		if col == nil || col.Hidden || col.Typ.AutoIncr || col.Default.GetExpr() == nil {
+			continue
+		}
+		if defaults == nil {
+			defaults = make(map[string]*planpb.Default)
+		}
+		defaults[sqlcompat.ToLower(col.Name)] = col.Default
+	}
+	return defaults
 }
 
 // InheritedEnumSetTypes extracts ENUM and SET definitions from an existing
@@ -1099,6 +1119,8 @@ func (node *CreateTable) Format(ctx *FmtCtx) {
 					ctx.WriteString("'format'='" + node.Param.Option[i+1] + "'")
 				case "jsondata":
 					ctx.WriteString("'jsondata'='" + node.Param.Option[i+1] + "'")
+				case "json_binary":
+					ctx.WriteString("'json_binary'='" + node.Param.Option[i+1] + "'")
 				}
 				if i != len(node.Param.Option)-2 {
 					ctx.WriteString(", ")

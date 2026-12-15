@@ -33,8 +33,89 @@ type fifo[K comparable, V Value] struct {
 	first int
 	dead  int
 	bytes int64
-	total *atomic.Int64
+	total *fifoBytes
 	head  atomic.Uint64
+}
+
+// fifoBytes tracks additions and removals separately so reachability can bound
+// the queued bytes at the instant it samples Used.
+type fifoBytes struct {
+	added   atomic.Uint64
+	removed fifoRemovals
+}
+
+// Load estimates queue size for policy selection. Treat an ambiguous sample
+// as non-empty so heavy concurrent churn cannot end an eviction early.
+func (b *fifoBytes) Load() int64 {
+	before := b.removed.sample()
+	added := b.added.Load()
+	if !before.boundedBy(b.removed.sample()) {
+		return math.MaxInt64
+	}
+	return int64(min(added-before.total(), math.MaxInt64))
+}
+
+// lowerBound uses additions sampled before Used and removals sampled after it.
+// A removal sample before the additions bounds the amount of intervening churn.
+// If the signed difference could wrap, zero is the safe bound for this queue.
+func (b *fifoBytes) lowerBound(added uint64, before removalSample) int64 {
+	after := b.removed.sample()
+	if !before.boundedBy(after) {
+		return 0
+	}
+	return max(int64(added-after.total()), 0)
+}
+
+// A removal epoch saturates, then hands off to a new epoch instead of wrapping.
+// Epoch identity detects a rollover even if an entire epoch passes between
+// samples. Writers need no shared lock, and allocate only at rollover.
+type fifoRemovals struct {
+	first   removalEpoch
+	current atomic.Pointer[removalEpoch]
+}
+
+type removalEpoch struct {
+	base  uint64 // preceding epochs' bytes, modulo 2^64
+	bytes atomic.Uint64
+}
+
+type removalSample struct {
+	epoch *removalEpoch
+	bytes uint64
+}
+
+func (s removalSample) boundedBy(after removalSample) bool {
+	return s.epoch == after.epoch && after.bytes-s.bytes <= math.MaxInt64
+}
+
+func (s removalSample) total() uint64 {
+	return s.epoch.base + s.bytes
+}
+
+func (r *fifoRemovals) sample() removalSample {
+	epoch := r.current.Load()
+	if epoch == nil {
+		epoch = &r.first
+	}
+	return removalSample{epoch: epoch, bytes: epoch.bytes.Load()}
+}
+
+func (r *fifoRemovals) add(bytes uint64) {
+	for bytes > 0 {
+		s := r.sample()
+		if s.bytes == math.MaxUint64 {
+			previous := s.epoch
+			if previous == &r.first {
+				previous = nil
+			}
+			r.current.CompareAndSwap(previous, &removalEpoch{base: s.total()})
+			continue
+		}
+		n := min(bytes, math.MaxUint64-s.bytes)
+		if s.epoch.bytes.CompareAndSwap(s.bytes, s.bytes+n) {
+			bytes -= n
+		}
+	}
 }
 
 type slot[K comparable, V Value] struct {
@@ -42,7 +123,7 @@ type slot[K comparable, V Value] struct {
 	order uint64
 }
 
-func (q *fifo[K, V]) init(id queueID, total *atomic.Int64) {
+func (q *fifo[K, V]) init(id queueID, total *fifoBytes) {
 	q.id, q.total = id, total
 	q.head.Store(noOrder)
 }
@@ -79,8 +160,13 @@ func (q *fifo[K, V]) pop() (*entry[K, V], bool) {
 
 // forget accounts for member e leaving the queue other than by pop.
 func (q *fifo[K, V]) forget(e *entry[K, V]) {
-	e.queue = 0
 	q.resize(-e.size)
+	q.unlink(e)
+}
+
+// unlink drops the slot of a member whose bytes are no longer counted.
+func (q *fifo[K, V]) unlink(e *entry[K, V]) {
+	e.queue = 0
 	q.dead++
 	q.compact()
 	q.skipDead()
@@ -89,7 +175,11 @@ func (q *fifo[K, V]) forget(e *entry[K, V]) {
 // resize changes the queue's bytes by delta.
 func (q *fifo[K, V]) resize(delta int64) {
 	q.bytes += delta
-	q.total.Add(delta)
+	if delta >= 0 {
+		q.total.added.Add(uint64(delta))
+	} else {
+		q.total.removed.add(uint64(-delta))
+	}
 }
 
 // skipDead drops the slots at the front that are not live, and publishes the new head.

@@ -130,6 +130,20 @@ func (b *spoolBuffer) getCacheID() (uint32, *batch.Batch) {
 	return index, bat
 }
 
+// reclaimIdle frees only buffers whose batches are not borrowed by a sender
+// or receiver. The ready-list lock prevents those slots from being reused.
+func (b *spoolBuffer) reclaimIdle(mp *mpool.MPool) {
+	b.Lock()
+	defer b.Unlock()
+	for _, item := range b.readyToUse {
+		cache := &b.bytesCache[item.whichCacheToUse]
+		for i := range cache.buffers {
+			cache.buffers[i].Free(mp)
+		}
+		cache.buffers = nil
+	}
+}
+
 func (b *spoolBuffer) clean(mp *mpool.MPool) {
 	for i := range b.bytesCache {
 		for j := range b.bytesCache[i].buffers {

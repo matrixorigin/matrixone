@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
@@ -1595,6 +1596,58 @@ func TestDataLossPrevention_ComparisonTable(t *testing.T) {
 		require.NoError(t, err, "SendToAny can tolerate failures")
 		t.Log("SendToAny: Can failover to other receivers")
 	})
+}
+
+func TestKeyFilterDispatchUnblocksScansOnCancellation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	board := message.NewMessageBoard()
+	proc.SetMessageBoard(board)
+	defer board.CloseAndDrain()
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	defer cancel()
+	proc.Ctx = ctx
+
+	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	account, err := registry.Open(1 << 20)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.Zero(t, account.Seal().Used)
+		_, err := registry.Finalize(account)
+		require.NoError(t, err)
+	})
+
+	input := batch.NewOffHeapWithSize(1)
+	input.Vecs[0] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+	require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(42), false, proc.Mp()))
+	input.SetRowCount(1)
+	defer input.Clean(proc.Mp())
+
+	spec := &plan.RuntimeFilterSpec{Tag: 1, UpperLimit: 64}
+	d := NewArgument()
+	defer d.Release()
+	d.FuncId = SendToAllLocalFunc
+	d.LocalRegs = []*process.WaitRegister{process.NewPipelineEdge(4, 1)}
+	d.KeyFilterSpecs = []*plan.RuntimeFilterSpec{spec}
+	d.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}).
+		WithBatchCallback(func(int) { cancel() }))
+	require.NoError(t, d.SetAllocationAccount(account))
+	require.NoError(t, d.Prepare(proc))
+
+	_, err = d.Call(proc)
+	receiver := message.NewMessageReceiver([]int32{spec.Tag}, message.AddrBroadCastOnCurrentCN(), board)
+	messages, _, receiveErr := receiver.ReceiveMessage(false, ctx)
+	d.Reset(proc, true, err)
+	require.NoError(t, d.ClearAllocationAccount(account))
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, receiveErr)
+	require.Equal(t, []message.Message{
+		message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_PASS},
+	}, messages)
+	messages, _, receiveErr = receiver.ReceiveMessage(false, ctx)
+	require.NoError(t, receiveErr)
+	require.Empty(t, messages)
 }
 
 func TestMaterializedWriterCopyHonorsChildCancellation(t *testing.T) {

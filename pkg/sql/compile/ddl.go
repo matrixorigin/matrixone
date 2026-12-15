@@ -736,7 +736,7 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		}
 	}
 
-	if err = c.validateAlterEnumDomains(qry); err != nil {
+	if err = c.validateAlterEnumSetDomains(qry); err != nil {
 		return err
 	}
 
@@ -1085,6 +1085,9 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		case *plan.AlterTable_Action_AlterReindex:
 			// NOTE: We hold lock (with retry) during alter reindex, as "alter table" takes an exclusive lock
 			//in the beginning for pessimistic mode. We need to see how to reduce the critical section.
+			if err = iscp.GuardInitSQLReindex(c.proc.Ctx, c.proc.GetTxnOperator()); err != nil {
+				return err
+			}
 			hasUpdateConstraints = true
 			tableAlterIndex := act.AlterReindex
 			forceSync := tableAlterIndex.ForceSync
@@ -2676,7 +2679,7 @@ func (s *Scope) CreateIndex(c *Compile) error {
 		return err
 	}
 	if !c.proc.IncrStatementDisabled() {
-		if err = c.validateEnumDomains(qry.TableDef.Cols); err != nil {
+		if err = c.validateEnumSetDomains(qry.TableDef.Cols); err != nil {
 			return err
 		}
 	}
@@ -2991,7 +2994,7 @@ func (s *Scope) DropIndex(c *Compile) error {
 	// old tabledef
 	oldTableDef := r.GetTableDef(c.proc.Ctx)
 	if !c.proc.IncrStatementDisabled() {
-		if err = c.validateEnumDomains(oldTableDef.Cols); err != nil {
+		if err = c.validateEnumSetDomains(oldTableDef.Cols); err != nil {
 			return err
 		}
 	}
@@ -3479,7 +3482,8 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	tableDef := rel.GetTableDef(c.proc.Ctx)
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
-		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef))
+		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
+		WithInheritedDefaults(tree.InheritedDefaults(tableDef))
 	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
 	if truncate.IsDelete {
 		rows, err := rel.Rows(c.proc.Ctx)

@@ -480,7 +480,12 @@ func (s *S3FS) PrefetchFile(ctx context.Context, filePath string) error {
 		return nil
 	}
 
-	// load to disk cache
+	// Close waits for this fill. Cancel its storage request (including a
+	// wait for a read permit) when the cache stops accepting downloads.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.diskCache.downloadContext, cancel)
+	defer stop()
 	if err := s.diskCache.setFile(
 		ctx, path.File,
 		func(ctx context.Context) (io.ReadCloser, error) {
@@ -673,6 +678,14 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) 
 		}
 		storageStart := time.Now()
 		if err := s.storage.Write(ctx, key, reader, size, expire); err != nil {
+			if freshAliyunPut && errors.Is(err, io.EOF) {
+				// The owner publishes references only after Write succeeds and
+				// allocates a new key on retry. Even a late PUT stays unreferenced.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, ctxErr
+				}
+				return 0, moerr.NewInternalErrorf(ctx, "upload of fresh object %s returned EOF without confirmation", path.File)
+			}
 			return 0, err
 		}
 		metric.FSWriteDurationStorage.Observe(time.Since(storageStart).Seconds())
@@ -703,6 +716,20 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) 
 	}
 
 	return bytesWritten, nil
+}
+
+func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
+	if s.memCache == nil || s.diskCache == nil || len(v.Entries) != 1 || v.Policy != 0 {
+		return false
+	}
+	// HDFS rejects a seek past EOF before the full-file path can classify the short read.
+	if _, isHDFS := s.rawStorage.(*HDFS); isHDFS {
+		return false
+	}
+	e := &v.Entries[0]
+	return e.ToCacheData.Decode != nil && !e.hasStreamDestination() &&
+		e.Size > 0 && e.Size <= rangeReadSmall && e.Offset >= minExpensiveRangeReadSpan &&
+		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
 }
 
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
@@ -920,7 +947,9 @@ read_disk_cache:
 		}
 	}
 
-	if vector.downloadDeclined && readMode == s3ReadDefault {
+	// Keep cache hits and decoded memory admission, but don't start or join
+	// a whole-file fill for a small cold extent on a locking read.
+	if readMode == s3ReadDefault && (vector.downloadDeclined || s.preferMinimalReadOnMiss(ctx, vector)) {
 		readMode = s3ReadMinimal
 	}
 	if readMode == s3ReadMinimal {
@@ -1641,13 +1670,15 @@ func (s *S3FS) Close(ctx context.Context) {
 	} else {
 		closeMemory()
 	}
+	// HDFS Open cannot observe the request context. Interrupt the backend
+	// before waiting for cache fills that may be blocked in it.
+	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
+	}
 	// Only the memory cache is leased by shared decoders. Join the disk
 	// generation on every Close so a caller can retry with a live context.
 	if s.diskCache != nil {
 		s.diskCache.Close(ctx)
-	}
-	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
-		_ = closer.Close(ctx)
 	}
 }
 

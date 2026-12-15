@@ -65,7 +65,7 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	require.NoError(t, cluster.Start())
 	c, err := cluster.GetCNService(0)
 	require.NoError(t, err)
-	dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true&readTimeout=25s&writeTimeout=25s", c.GetServiceConfig().CN.Frontend.Port)
+	baseDSN := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?writeTimeout=25s", c.GetServiceConfig().CN.Frontend.Port)
 	const sqlTimeout = 4 * time.Minute
 	ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
 	defer cancel()
@@ -74,7 +74,7 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	connect := func(t *testing.T) {
 		t.Helper()
 		var err error
-		db, err = sql.Open("mysql", dsn)
+		db, err = sql.Open("mysql", baseDSN+"&multiStatements=true&readTimeout=25s")
 		require.NoError(t, err)
 		loginCtx, cancelLogin := context.WithTimeout(ctx, 30*time.Second)
 		defer cancelLogin()
@@ -678,6 +678,41 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		_, err := conn.ExecContext(ctx, "alter table padded_alter algorithm=copy, modify column e enum('A','a ') collate utf8mb4_general_ci")
 		require.ErrorContains(t, err, "duplicated value")
 		require.Equal(t, []witness{{1, "A", "41", 1}}, read(t, "padded_alter"))
+	})
+	t.Run("duplicate set diagnostics", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_alter(id int primary key)")
+		exec(t, "insert into set_alter values (1)")
+		const create = "create table set_dup(id int primary key, e set('a','A ','b') collate utf8mb4_general_ci default 'A')"
+		const alter = "alter table set_alter add column e set('a','a','2') default 2"
+		const diagnostic = " 1291 Column 'e' has duplicated value 'a' in SET"
+		for _, ddl := range []string{create, alter} {
+			_, err := conn.ExecContext(ctx, ddl)
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.EqualValues(t, 1291, sqlErr.Number)
+			require.Equal(t, "HY000", string(sqlErr.SQLState[:]))
+			require.Equal(t, []string{"Error" + diagnostic}, warnings(t))
+		}
+		_, err := conn.ExecContext(ctx, "create table set_bad(e set('a','a') default 'missing')")
+		require.Error(t, err)
+		require.Equal(t, []string{"Error 1067 Invalid default value for 'e'"}, warnings(t))
+		stmt, err := conn.PrepareContext(ctx, "create table set_prepared(e set('a','a'))")
+		require.NoError(t, err)
+		defer stmt.Close()
+		exec(t, "set sql_mode=''")
+		for _, ddl := range []string{create, alter} {
+			exec(t, ddl)
+			require.Equal(t, []string{"Note" + diagnostic}, warnings(t))
+		}
+		_, err = stmt.ExecContext(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"Note" + diagnostic}, warnings(t))
+		exec(t, "insert into set_dup(id) values(1)")
+		exec(t, "insert into set_dup values(2,2),(3,3),(4,'b')")
+		require.Equal(t, []witness{{1, "a", "61", 1}, {2, "A", "41", 2}, {3, "a,A", "612C41", 3}, {4, "b", "62", 4}}, read(t, "set_dup"))
+		require.Equal(t, []witness{{1, "a", "61", 2}}, read(t, "set_alter"))
 	})
 	t.Run("duplicate enum diagnostics", func(t *testing.T) {
 		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
@@ -2223,7 +2258,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		var tableID uint64
 		require.NoError(t, conn.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='csv_set_false'").Scan(&tableID))
 		exec(t, "select mo_ctl('dn','flush','enum_validation_32824.csv_set_false')")
-		exec(t, "select mo_ctl('dn','checkpoint','')")
+		// A checkpoint flushes the whole TN and can outlast the shared
+		// connection's 25s read timeout. Use the existing SQL deadline for
+		// this command and keep the short timeout on the fixture session.
+		checkpointDB, err := sql.Open("mysql", baseDSN)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, checkpointDB.Close()) }()
+		_, err = checkpointDB.ExecContext(ctx, "select mo_ctl('dn','checkpoint','')")
+		require.NoError(t, err)
 		reader, err := checkpointtool.Open(ctx, filepath.Join(path, "s3"), checkpointtool.WithKind(objectio.OfflineKindS3))
 		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, reader.Close()) })

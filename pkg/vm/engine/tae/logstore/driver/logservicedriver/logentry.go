@@ -16,10 +16,12 @@ package logservicedriver
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"sort"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -400,19 +402,55 @@ func (e *LogEntry) AppendEntry(buf []byte) (offset, length uint32) {
 	return
 }
 
-// PXU TODO: codec?
-func (e LogEntry) ForEachEntry(
-	fn func(entry *entry.Entry),
-) (err error) {
+var errReplayEntryAborted = moerr.NewInternalErrorNoCtx("WAL replay entry processing aborted")
+
+// ForEachEntry passes ownership of each decoded entry to fn.
+func (e LogEntry) ForEachEntry(fn func(*entry.Entry)) error {
+	return e.forEachEntry(context.Background(), entry.NewEmptyEntry, func(decoded *entry.Entry) error {
+		fn(decoded)
+		return nil
+	})
+}
+
+// forEachEntry passes ownership to visit and stops on cancellation or a visit error.
+func (e LogEntry) forEachEntry(
+	ctx context.Context,
+	newEntry func() *entry.Entry,
+	visit func(*entry.Entry) error,
+) error {
 	for i, end := 0, int(e.GetEntryCount()); i < end; i++ {
-		buf := e.GetEntry(i)
-		entry := entry.NewEmptyEntry()
-		if _, err = entry.UnmarshalBinary(buf[:]); err != nil {
-			return
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
-		fn(entry)
+		decoded, err := decodeReplayEntry(e.GetEntry(i), newEntry)
+		if err != nil {
+			return err
+		}
+		if err = visit(decoded); err != nil {
+			return err
+		}
 	}
-	return
+	return nil
+}
+
+func decodeReplayEntry(buf []byte, newEntry func() *entry.Entry) (_ *entry.Entry, err error) {
+	decoded := newEntry()
+	err = errReplayEntryAborted
+	defer func() {
+		if err != nil {
+			finishReplayEntry(decoded, err)
+		}
+	}()
+	if _, decodeErr := decoded.UnmarshalBinary(buf); decodeErr != nil {
+		return nil, decodeErr
+	}
+	return decoded, nil
+}
+
+func finishReplayEntry(e *entry.Entry, err error) {
+	// On failure the driver entry also completes its underlying Base.
+	e.DoneWithErr(err)
+	e.Entry.Free()
 }
 
 type SkipCmd []byte

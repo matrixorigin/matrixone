@@ -544,6 +544,9 @@ type Point struct {
 	Name string `json:"name"`
 	Iarg int64  `json:"iarg"`
 	Sarg string `json:"sarg"`
+	// Count is the number of attempted triggers, including attempts outside
+	// the configured frequency window.
+	Count int64 `json:"count"`
 
 	Constant bool `json:"constant"`
 }
@@ -572,6 +575,7 @@ func ListAllFaultPointsInDomain(domain Domain) string {
 			Name:     out.name,
 			Iarg:     out.iarg,
 			Sarg:     out.sarg,
+			Count:    int64(out.cnt),
 			Constant: out.constant,
 		})
 	}

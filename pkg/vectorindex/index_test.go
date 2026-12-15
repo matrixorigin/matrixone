@@ -15,6 +15,7 @@ package vectorindex
 
 import (
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
@@ -23,65 +24,40 @@ import (
 	usearch "github.com/unum-cloud/usearch/golang"
 )
 
-func TestUSearch(t *testing.T) {
+const searchTestVectors = 100
 
-	// Create Index
-	vectorSize := 3
-	vectorsCount := 100
-	conf := usearch.DefaultConfig(uint(vectorSize))
+func newSearchTestIndex(t *testing.T, first, workers int) *usearch.Index {
+	t.Helper()
+	conf := usearch.DefaultConfig(3)
 	conf.Metric = usearch.L2sq
 	index, err := usearch.NewIndex(conf)
-	if err != nil {
-		panic("Failed to create Index")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, index.Destroy()) })
+	require.NoError(t, index.Reserve(searchTestVectors))
+	if workers > 0 {
+		require.NoError(t, index.ChangeThreadsSearch(uint(workers)))
 	}
-	defer index.Destroy()
-
-	// Add to Index
-	err = index.Reserve(uint(vectorsCount))
-	if err != nil {
-		panic("Failed to reserve")
+	for i := first; i < first+searchTestVectors; i++ {
+		require.NoError(t, index.Add(usearch.Key(i), []float32{float32(i), float32(i + 1), float32(i + 2)}))
 	}
+	return index
+}
 
-	for i := 0; i < vectorsCount; i++ {
-		err = index.Add(usearch.Key(i), []float32{float32(i), float32(i + 1), float32(i + 2)})
-		if err != nil {
-			panic("Failed to add")
+func TestUSearch(t *testing.T) {
+	dir := t.TempDir()
+	for _, first := range []int{0, searchTestVectors} {
+		index := newSearchTestIndex(t, first, 0)
+		require.NoError(t, index.Save(filepath.Join(dir, fmt.Sprintf("hnsw%d.bin", first))))
+		keys, distances, err := index.Search([]float32{0, 1, 2}, 3)
+		require.NoError(t, err)
+		require.Len(t, keys, 3)
+		require.Len(t, distances, 3)
+		for i, key := range keys {
+			require.GreaterOrEqual(t, key, usearch.Key(first))
+			require.Less(t, key, usearch.Key(first+searchTestVectors))
+			require.Equal(t, float32(3*key*key), distances[i])
 		}
 	}
-
-	index2, err := usearch.NewIndex(conf)
-	if err != nil {
-		panic("Failed to create Index")
-	}
-	defer index2.Destroy()
-
-	// Add to Index
-	err = index2.Reserve(uint(vectorsCount))
-	if err != nil {
-		panic("Failed to reserve")
-	}
-	for i := 0; i < vectorsCount; i++ {
-		err = index2.Add(usearch.Key(i+vectorsCount), []float32{float32(i + vectorsCount), float32(i + 1 + vectorsCount), float32(i + 2 + vectorsCount)})
-		if err != nil {
-			panic("Failed to add")
-		}
-	}
-
-	index.Save("hnsw0.bin")
-	index2.Save("hnsw1.bin")
-
-	// Search
-	keys, distances, err := index.Search([]float32{0.0, 1.0, 2.0}, 3)
-	if err != nil {
-		panic("Failed to search")
-	}
-	fmt.Println(keys, distances)
-
-	keys, distances, err = index2.Search([]float32{0.0, 1.0, 2.0}, 3)
-	if err != nil {
-		panic("Failed to search")
-	}
-	fmt.Println(keys, distances)
 }
 
 func TestSafeHeap(t *testing.T) {
@@ -173,57 +149,24 @@ func TestSafeHeapBounded(t *testing.T) {
 }
 
 func TestConcurrent(t *testing.T) {
-
-	// Create Index
-	vectorSize := 3
-	vectorsCount := 100
-	conf := usearch.DefaultConfig(uint(vectorSize))
-	conf.Metric = usearch.L2sq
-	index, err := usearch.NewIndex(conf)
-	if err != nil {
-		panic("Failed to create Index")
-	}
-	defer index.Destroy()
-
-	// Add to Index
-	err = index.Reserve(uint(vectorsCount))
-	if err != nil {
-		panic("Failed to reserve")
-	}
-
-	nthread := 64
-	err = index.ChangeThreadsSearch(uint(nthread))
-	if err != nil {
-		panic("failed to set threads_search")
-	}
-
-	for i := 0; i < vectorsCount; i++ {
-		err = index.Add(usearch.Key(i), []float32{float32(i), float32(i + 1), float32(i + 2)})
-		if err != nil {
-			panic("Failed to add")
-		}
-	}
-
+	const workers, neighbors = 64, 3
+	index := newSearchTestIndex(t, 0, workers)
 	var wg sync.WaitGroup
-
-	for i := 0; i < nthread; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 20000; j++ {
-
-				keys, distances, err := index.Search([]float32{0.0, 1.0, 2.0}, 3)
+	for worker := range workers {
+		wg.Go(func() {
+			for i := range 20000 {
+				keys, distances, err := index.Search([]float32{0, 1, 2}, neighbors)
 				if err != nil {
-					panic("Failed to search")
+					t.Errorf("worker %d, search %d: %v", worker, i, err)
+					return
 				}
-				require.Equal(t, len(keys), 3)
-				require.Equal(t, keys[0], uint64(0))
-				require.Equal(t, distances[0], float32(0))
-				//fmt.Println(keys, distances)
+				if len(keys) != neighbors || len(distances) != neighbors || keys[0] != 0 || distances[0] != 0 {
+					t.Errorf("worker %d, search %d: expected %d neighbors with exact match at key 0, got keys %v, distances %v", worker, i, neighbors, keys, distances)
+					return
+				}
 			}
-		}()
+		})
 	}
-
 	wg.Wait()
 }
 

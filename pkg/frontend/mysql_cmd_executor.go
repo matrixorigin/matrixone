@@ -939,164 +939,159 @@ func doSetVar(
 	sql string,
 	preparedExpression bool,
 ) error {
-	var err error = nil
-	var ok bool
-	var userVarValueType types.Type
-	setVarFunc := func(system, global bool, name string, value interface{}, sql string) error {
-		var oldValueRaw interface{}
-		if system {
-			if global {
-				if err = doCheckRole(execCtx.reqCtx, ses); err != nil {
-					return err
-				}
-				if err = unsupportedReadOnlyVariableSetting(ses, execCtx, name, value); err != nil {
-					return err
-				}
-				if err = ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
-					return err
-				}
-			} else {
-				if err = unsupportedReadOnlyVariableSetting(ses, execCtx, name, value); err != nil {
-					return err
-				}
-				if strings.ToLower(name) == "autocommit" {
-					if oldValueRaw, err = ses.GetSessionSysVar("autocommit"); err != nil {
-						return err
-					}
-				}
-				if err = ses.SetSessionSysVar(execCtx.reqCtx, name, value); err != nil {
-					return err
-				}
-				if strings.ToLower(name) == "autocommit" {
-					var oldValue, newValue bool
-
-					if oldValue, err = valueIsBoolTrue(oldValueRaw); err != nil {
-						return err
-					}
-
-					if newValue, err = valueIsBoolTrue(value); err != nil {
-						return err
-					}
-
-					if err = ses.GetTxnHandler().SetAutocommit(execCtx, oldValue, newValue); err != nil {
-						return err
-					}
-				}
-			}
-		} else {
-			err = ses.setUserDefinedVarWithType(
-				name, value, sql, userVarValueType)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for _, assign := range sv.Assignments {
-		name := assign.Name
-		var value interface{}
-		userVarValueType = types.Type{}
-
-		value, err = getExprValueWithPrepareMeta(
-			assign.Value, ses, execCtx, preparedExpression,
-			&userVarValueType)
+	assignments := sv.Assignments
+	if execCtx.migrationRuntimeVars != nil {
+		var err error
+		assignments, err = migrationSetAssignments(sv)
 		if err != nil {
 			return err
 		}
+	}
+	for _, assign := range assignments {
+		_, useDefault := assign.Value.(*tree.DefaultVal)
+		if assign.SetNames {
+			var charset string
+			if useDefault {
+				value, err := ses.sessionSysVarDefault(execCtx.reqCtx, "character_set_client")
+				if err != nil {
+					return err
+				}
+				charset, _ = value.(string)
+			} else {
+				charset = assign.Value.String()
+			}
+			var collation string
+			_, defaultCollation := assign.Reserved.(*tree.DefaultVal)
+			explicitCollation := assign.Reserved != nil && !defaultCollation
+			if explicitCollation {
+				collation = assign.Reserved.String()
+			}
+			if err := ses.setNames(execCtx.reqCtx, charset, collation, explicitCollation); err != nil {
+				return err
+			}
+			if useDefault || defaultCollation {
+				ses.hasSessionDefault.Store(true)
+			}
+			continue
+		}
+		name := assign.Name
+		var value interface{}
+		var userVarValueType types.Type
+		var err error
 
-		// TRUE and boolean comparisons produce the same Go bool as the
-		// DEFAULT sentinel. Preserve the original expression so enabling a
-		// read-only alias cannot be mistaken for a request to clear it.
-		value = normalizeReadOnlyVariableBoolean(ses, execCtx, assign, value)
-		if systemVar, ok := gSysVarsDefs[name]; ok {
-			if isDefault, ok := value.(bool); ok && isDefault {
-				value = systemVar.Default
+		if assign.System && useDefault {
+			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
+			if !exists {
+				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
+			}
+			value = def.Default
+			if !assign.Global && def.Scope == ScopeBoth {
+				value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
+				if err != nil {
+					return err
+				}
+			}
+		} else {
+			value, err = getExprValueWithPrepareMeta(
+				assign.Value, ses, execCtx, preparedExpression,
+				&userVarValueType)
+			if err != nil {
+				return err
 			}
 		}
 
-		//TODO : fix SET NAMES after parser is ready
-		if name == "names" {
-			//replaced into three system variable:
-			//character_set_client, character_set_connection, and character_set_results
-			replacedBy := []string{
-				"character_set_client", "character_set_connection", "character_set_results",
-			}
-			for _, rb := range replacedBy {
-				err = setVarFunc(assign.System, assign.Global, rb, value, sql)
-				if err != nil {
-					return err
-				}
-			}
-		} else if name == "clear_privilege_cache" {
-			//if it is global variable, it does nothing.
-			if !assign.Global {
-				//if the value is 'on or off', just invalidate the privilege cache
-				ok, err = valueIsBoolTrue(value)
-				if err != nil {
-					return err
-				}
-
-				if ok {
-					cache := ses.GetPrivilegeCache()
-					if cache != nil {
-						cache.invalidate()
-					}
-				}
-				err = setVarFunc(assign.System, assign.Global, name, value, sql)
-				if err != nil {
-					return err
-				}
-			}
-		} else if name == "enable_privilege_cache" {
-			ok, err = valueIsBoolTrue(value)
-			if err != nil {
+		if !assign.System {
+			if err := ses.setUserDefinedVarWithType(name, value, sql, userVarValueType); err != nil {
 				return err
 			}
-
-			//disable privilege cache. clean the cache.
-			if !ok {
-				cache := ses.GetPrivilegeCache()
-				if cache != nil {
-					cache.invalidate()
-				}
-			}
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-		} else if name == "runtime_filter_limit_in" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			runtime.ServiceRuntime(ses.service).SetGlobalVariables("runtime_filter_limit_in", value)
-		} else if name == "runtime_filter_limit_bloom_filter" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			runtime.ServiceRuntime(ses.service).SetGlobalVariables("runtime_filter_limit_bloom_filter", value)
-		} else if name == "disable_agg_statement" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			boolVal := InitSystemVariableBoolType("_")
-			ses.disableAgg = boolVal.IsTrue(value)
-		} else {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
+			continue
+		}
+		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
+			return err
+		}
+		if useDefault && !assign.Global {
+			ses.hasSessionDefault.Store(true)
 		}
 	}
-	return err
+	return nil
+}
+
+func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
+	name = canonicalSystemVariableName(name)
+	var vars *SystemVariables
+	if global {
+		if name == "clear_privilege_cache" {
+			return nil
+		}
+		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
+			return err
+		}
+		if err := unsupportedReadOnlyVariableSetting(ses, execCtx, name, value); err != nil {
+			return err
+		}
+		if err := ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
+			return err
+		}
+		vars = ses.GetGlobalSysVars()
+	} else {
+		if err := unsupportedReadOnlyVariableSetting(ses, execCtx, name, value); err != nil {
+			return err
+		}
+		if err := ses.setSessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
+			return err
+		}
+		vars = ses.GetSessionSysVars()
+	}
+
+	// Side effects must observe the value accepted by the variable's setter.
+	// A scalar expression (e.g. TRUE) can have a different Go type.
+	switch name {
+	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
+		if execCtx.migrationRuntimeVars != nil {
+			execCtx.migrationRuntimeVars[name] = vars.Get(name)
+		} else {
+			runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, vars.Get(name))
+		}
+	case "clear_privilege_cache", "enable_privilege_cache":
+		on := SystemVariableBoolType{}.IsTrue(vars.Get(name))
+		if (name == "clear_privilege_cache" && on) || (name == "enable_privilege_cache" && !on) {
+			if cache := ses.GetPrivilegeCache(); cache != nil {
+				cache.invalidate()
+			}
+		}
+	case "disable_agg_statement":
+		ses.disableAgg = SystemVariableBoolType{}.IsTrue(vars.Get(name))
+	}
+	return nil
 }
 
 /*
 handle setvar
 */
+func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
+	prepared := preparedSetExpression(execCtx)
+	if !prepared && stmt.HasParameterMarkers {
+		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
+	}
+	for _, item := range stmt.Exprs {
+		var valueType types.Type
+		var resultType *types.Type
+		if item.Target != nil {
+			resultType = &valueType
+		}
+		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, item.Target == nil, resultType)
+		if err != nil {
+			return err
+		}
+		if item.Target != nil {
+			if err := ses.setUserDefinedVarWithType(item.Target.Name, value, execCtx.sqlOfStmt, valueType); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func handleSetVar(ses FeSession, execCtx *ExecCtx, sv *tree.SetVar, sql string) error {
 	err := doSetVar(
 		ses.(*Session), execCtx, sv, sql, preparedSetExpression(execCtx))
@@ -2111,6 +2106,19 @@ func createPrepareStmtInSession(
 		owner, originSQL, sqlMode)
 	var comp *compile.Compile
 	prepareControl := preparePlan.GetDcl().GetPrepare()
+	legacyIDs, err := legacyEmptyResultScanIDs(prepareControl.GetPlan())
+	if err != nil {
+		return nil, err
+	}
+	if len(legacyIDs) != 0 {
+		// PREPARE exposes the saved column definitions before EXECUTE runs the
+		// ordinary result-scan privilege check.
+		authStats, err := checkPrivilege(owner.GetService(), legacyIDs, execCtx.reqCtx, owner)
+		if err != nil {
+			return nil, err
+		}
+		statistic.StatsInfoFromContext(execCtx.reqCtx).PermissionAuth.Add(&authStats)
+	}
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
 	var roleRules *roleRuleCache
 	var optionalRewrites bool
@@ -2172,7 +2180,7 @@ func createPrepareStmtInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns); err != nil {
+		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns, preparePlan.GetDcl().GetPrepare().GetPlan().GetQuery()); err != nil {
 			logutil.Errorf("Error make column def data for prepare statement: %v", err)
 		}
 	}
@@ -3455,6 +3463,9 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	// if the input is an option ast, we should use it directly
 	if execCtx.input.getStmt() != nil {
 		stmts = append(stmts, execCtx.input.getStmt())
+		// A derived SELECT arrives as an AST, without a SQL hint to parse.
+		// Carry its parent's policy through installStatementRemap as well.
+		statementRemaps = []map[string]string{execCtx.input.remapDb}
 	} else if isCmdFieldListSql(execCtx.input.getSql()) {
 		cmdFieldStmt, err = parseCmdFieldList(execCtx.reqCtx, execCtx.input.getSql())
 		if err != nil {
@@ -4413,6 +4424,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	execCtx.txnOpt.Close()
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error
+	finishTxn := true
 	//derived stmt shares the same txn with ancestor.
 	//it only executes select statements.
 
@@ -4432,7 +4444,9 @@ func executeStmtWithWorkspace(ses FeSession,
 		if finishMaxExecutionTimer != nil {
 			err = finishMaxExecutionTimer(err)
 		}
-		err = finishTxnFunc(ses, err, execCtx)
+		if finishTxn {
+			err = finishTxnFunc(ses, err, execCtx)
+		}
 	}()
 
 	if session, ok := ses.(*Session); ok {
@@ -4448,6 +4462,11 @@ func executeStmtWithWorkspace(ses FeSession,
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
 	switch execCtx.stmt.(type) {
+	case *tree.SetConnectionID:
+		// This session control statement has no workspace to start or finish.
+		// doComQuery has already enforced the active-transaction policy.
+		finishTxn = false
+		return dispatchStmt(ses, statsArr, execCtx)
 	case *tree.BeginTransaction:
 		execCtx.txnOpt.byBegin = true
 		beginStmt = true
@@ -4696,6 +4715,9 @@ func executeStmt(ses *Session,
 	defer ses.ExitFPrint(FPExecStmt)
 	defer execCtx.closeShowMetadataAuthorizationView(ses)
 	ses.GetTxnCompileCtx().tcw = execCtx.cw
+	if _, textExecute := execCtx.stmt.(*tree.Execute); textExecute || execCtx.input.isBinaryProtExecute {
+		defer execCtx.proc.SetPrepareParams(nil)
+	}
 
 	var cmpBegin time.Time
 	var ret interface{}
@@ -5279,7 +5301,17 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntentForStatement(ses, schedulingSQL)
 
 		refreshStatementScopedSessionInfo(ses, proc)
-		err = executeStmtWithResponse(ses, execCtx)
+		_, createView := stmt.(*tree.CreateView)
+		_, alterView := stmt.(*tree.AlterView)
+		if !singleStatement && (createView || alterView) {
+			// View definitions are parsed again on read. Persist the raw
+			// statement fragment, without preceding or following statements.
+			err = execCtx.withRootSQL(schedulingSQL, sessionSQLModeForParser(ses), func() error {
+				return executeStmtWithResponse(ses, execCtx)
+			})
+		} else {
+			err = executeStmtWithResponse(ses, execCtx)
+		}
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err
@@ -5556,6 +5588,10 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 
 		return resp, nil
+	case COM_STATISTICS:
+		stats := ses.getRoutineManager().statisticsText(time.Now())
+		return NewResponse(StatisticsResponse, 0, 0, 0, 0, int(COM_STATISTICS), stats), nil
+
 	case COM_PING:
 		setRowCount(ses, ses.GetProc(), 0)
 		resp = NewGeneralOkResponse(COM_PING, ses.GetTxnHandler().GetServerStatus())

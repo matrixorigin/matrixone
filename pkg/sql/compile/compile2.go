@@ -344,6 +344,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 
 	// running and retry.
 	c.lastInsertIDBaseline = c.proc.GetLastInsertID()
+	sequenceBaseline := c.proc.Sequence().Checkpoint()
 	var retryTimes = 0
 	queryResult = &util2.RunResult{}
 	v2.TxnStatementTotalCounter.Inc()
@@ -592,7 +593,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		retryTransitionStart := time.Now()
 		coordinatorPhaseStart = retryTransitionStart
 		coordinatorPhaseBase = preRunWall
-		transitionErr := c.prepareRetryTransition(&attemptRemoteWait)
+		transitionErr := c.prepareRetryTransition(&attemptRemoteWait, sequenceBaseline)
 		runC.restoreWarningBindings()
 		transitionWall := time.Since(retryTransitionStart)
 		coordinatorPhaseStart = time.Time{}
@@ -932,7 +933,7 @@ func rewriteAutoModeInTableExpr(expr tree.TableExpr) bool {
 
 // prepareRetryTransition quiesces the failed generation and advances its
 // transaction workspace. It is charged to the attempt that requested retry.
-func (c *Compile) prepareRetryTransition(remoteWait *time.Duration) error {
+func (c *Compile) prepareRetryTransition(remoteWait *time.Duration, sequenceBaseline process.SequenceCheckpoint) error {
 	v2.TxnStatementRetryCounter.Inc()
 	c.proc.GetTxnOperator().GetWorkspace().IncrSQLCount()
 	if err := c.cancelAndWaitRunningSQL(remoteWait); err != nil {
@@ -955,6 +956,7 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration) error {
 	// generates a replacement value.
 	c.proc.ResetStatementInsertIDs()
 	c.proc.SetLastInsertID(c.lastInsertIDBaseline)
+	c.proc.Sequence().Restore(sequenceBaseline)
 
 	// clear PostDmlSqlList
 	c.proc.GetPostDmlSqlList().Clear()

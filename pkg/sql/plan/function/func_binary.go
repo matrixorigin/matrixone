@@ -937,19 +937,59 @@ func coalesceTextStringResult(overloads []overload, inputs []types.Type) (checkR
 	return newCheckResultWithFailure(failedFunctionParametersWrong), true
 }
 
+// COALESCE also selects the common column type for set operations.
+// Resolve mixed BIGINT domains before overload costs can narrow UINT64
+// to INT64 or round an INT64 through DOUBLE.
+func coalesceMixedIntegerType(inputs []types.Type) (types.Type, bool) {
+	var signed, unsigned, hasUint64 bool
+	var bigint types.Type
+	for _, input := range inputs {
+		switch {
+		case input.Oid == types.T_any:
+			continue // An untyped NULL does not constrain the integer domain.
+		case input.Oid.IsSignedInt():
+			signed = true
+			if input.Oid == types.T_int64 {
+				// Preserve the column width when an unsigned branch is cast
+				// to BIGINT, including when it is the first branch of a UNION.
+				bigint = types.New(types.T_int64, max(bigint.Width, input.Width), 0)
+			}
+		case input.Oid.IsUnsignedInt():
+			unsigned = true
+			hasUint64 = hasUint64 || input.Oid == types.T_uint64
+		default:
+			return types.Type{}, false
+		}
+	}
+	if signed && hasUint64 {
+		return types.New(types.T_decimal128, integerIntegralWidth(types.T_uint64), 0), true
+	}
+	if bigint.Oid == types.T_int64 && unsigned {
+		return bigint, true
+	}
+	return types.Type{}, false
+}
+
+func coalesceCastTo(overloads []overload, count int, target types.Type) checkResult {
+	for i, over := range overloads {
+		if len(over.args) == 1 && over.args[0] == target.Oid {
+			casts := make([]types.Type, count)
+			for j := range casts {
+				casts[j] = target
+			}
+			return newCheckResultWithCast(i, casts)
+		}
+	}
+	return newCheckResultWithFailure(failedFunctionParametersWrong)
+}
+
 func coalesceCheck(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) > 0 {
-		if retType, ok := mixedStringNumericToVarchar(inputs); ok {
-			castType := make([]types.Type, len(inputs))
-			for i := range castType {
-				castType[i] = retType
-			}
-			for i, over := range overloads {
-				if len(over.args) == 1 && over.args[0] == retType.Oid {
-					return newCheckResultWithCast(i, castType)
-				}
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
+		if target, ok := mixedStringNumericToVarchar(inputs); ok {
+			return coalesceCastTo(overloads, len(inputs), target)
+		}
+		if target, ok := coalesceMixedIntegerType(inputs); ok {
+			return coalesceCastTo(overloads, len(inputs), target)
 		}
 		if result, ok := coalesceTextStringResult(overloads, inputs); ok {
 			return result
@@ -12345,18 +12385,22 @@ type aesModeInfo struct {
 	useCBC  bool
 }
 
-func getAESMode(proc *process.Process) (aesModeInfo, error) {
-	mode := "aes-128-ecb"
-	if proc != nil && proc.GetResolveVariableFunc() != nil {
-		if v, err := proc.GetResolveVariableFunc()("block_encryption_mode", true, false); err == nil && v != nil {
-			if s, ok := v.(string); ok && s != "" {
-				mode = s
-			}
-		}
+func validateAESIV(functionName string, modeInfo aesModeInfo, hasIV, nullIV bool, iv []byte) error {
+	if !modeInfo.needsIV {
+		return nil
 	}
-	mode = strings.ToLower(mode)
-	switch mode {
-	case "aes-128-ecb":
+	if !hasIV {
+		return moerr.NewWrongParamCountToNativeFctNoCtx(functionName)
+	}
+	if nullIV || len(iv) < aes.BlockSize {
+		return moerr.NewAESInvalidIVNoCtx(functionName, aes.BlockSize)
+	}
+	return nil
+}
+
+func getAESMode(proc *process.Process) (aesModeInfo, error) {
+	switch strings.ToLower(process.ResolveBlockEncryptionMode(proc)) {
+	case "", "aes-128-ecb":
 		return aesModeInfo{keyLen: 16, needsIV: false, useCBC: false}, nil
 	case "aes-256-cbc":
 		return aesModeInfo{keyLen: 32, needsIV: true, useCBC: true}, nil
@@ -12400,11 +12444,8 @@ func AESEncrypt(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 			}
 			continue
 		}
-		if modeInfo.needsIV && (!hasIV || nullIV || len(iv) < aes.BlockSize) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+		if err := validateAESIV("aes_encrypt", modeInfo, hasIV, nullIV, iv); err != nil {
+			return err
 		}
 
 		aesKey, keyErr := generateAESKey(key, modeInfo.keyLen)
@@ -12473,11 +12514,8 @@ func AESDecrypt(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 			}
 			continue
 		}
-		if modeInfo.needsIV && (!hasIV || nullIV || len(iv) < aes.BlockSize) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+		if err := validateAESIV("aes_decrypt", modeInfo, hasIV, nullIV, iv); err != nil {
+			return err
 		}
 
 		aesKey, keyErr := generateAESKey(key, modeInfo.keyLen)

@@ -15,6 +15,7 @@
 package proxy
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -27,9 +28,15 @@ type loginTestBackend struct {
 	checkoutCalls int
 }
 
-func (backend *loginTestBackend) ExecStmt(stmt internalStmt, reply chan<- []byte) (bool, error) {
+func (backend *loginTestBackend) cacheProfile() cacheProfile {
+	return cacheProfile{login: backend.GetCNServer().login, negotiated: true}
+}
+
+func (backend *loginTestBackend) cacheClosed() bool { return false }
+
+func (backend *loginTestBackend) checkout(ctx context.Context, id uint32) ([]byte, error) {
 	backend.checkoutCalls++
-	return backend.mockServerConn.ExecStmt(stmt, reply)
+	return backend.mockServerConn.checkout(ctx, id)
 }
 
 func TestConnCacheMatchesLoginWithinTenantLimit(t *testing.T) {

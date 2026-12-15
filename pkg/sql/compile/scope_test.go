@@ -526,6 +526,37 @@ func TestScopeResetKeepsReusableRelationHandle(t *testing.T) {
 	require.Same(t, rel, s.DataSource.Rel)
 }
 
+func TestScopeSmallExtentReadsOnlyForTPLockingSelect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		execType   plan2.ExecType
+		stmt       plan.Query_StatementType
+		lock, want bool
+	}{
+		{"TP locking select", plan2.ExecTypeTP, plan.Query_SELECT, true, true},
+		{"TP plain select", plan2.ExecTypeTP, plan.Query_SELECT, false, false},
+		{"AP locking select", plan2.ExecTypeAP_ONECN, plan.Query_SELECT, true, false},
+		{"TP DML", plan2.ExecTypeTP, plan.Query_UPDATE, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.BuildPipelineContext(t.Context())
+			c := &Compile{proc: proc, execType: tc.execType, needLockMeta: tc.lock,
+				pn: &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: tc.stmt}}}}
+			scan := table_scan.NewArgument()
+			scan.PreferSmallExtentReads = !tc.want
+			called := false
+			reader := &mockReaderForParallelOrderBy{onRead: func() {
+				called = true
+				require.Equal(t, tc.want, scan.PreferSmallExtentReads)
+			}}
+			scope := &Scope{Proc: proc, RootOp: scan, DataSource: &Source{R: reader}}
+			require.NoError(t, scope.Run(c))
+			require.True(t, called)
+		})
+	}
+}
+
 func TestPreparedScopeRunReleasesCompletedReader(t *testing.T) {
 	for _, outcome := range []string{"success", "read error", "read panic"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -1000,6 +1031,35 @@ func TestCompileExternValueScan(t *testing.T) {
 	require.NoError(t, checkScopeWithExpectedList(rs[0], []vm.OpType{vm.External}))
 }
 
+func TestCompileLegacyEmptyResultScan(t *testing.T) {
+	c := NewMockCompile(t)
+	c.anal = &AnalyzeModule{qry: &plan.Query{}}
+	c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+		if name == "sql_mode" {
+			return "", nil
+		}
+		return nil, nil
+	})
+	node := &plan.Node{
+		NodeType:   plan.Node_EXTERNAL_SCAN,
+		ExternScan: &plan.ExternScan{Type: int32(plan.ExternType_RESULT_SCAN)},
+		TableDef:   &plan.TableDef{TableType: "query_result", Createsql: `{"Filepath":""}`},
+	}
+	scopes, err := c.compileExternScan(node)
+	require.NoError(t, err)
+	require.Len(t, scopes, 1)
+	scope := scopes[0]
+	t.Cleanup(func() {
+		scope.RootOp.Free(scope.Proc, false, nil)
+		scope.release()
+	})
+	require.NoError(t, checkScopeWithExpectedList(scope, []vm.OpType{vm.ValueScan}))
+	require.NoError(t, scope.RootOp.Prepare(scope.Proc))
+	result, err := scope.RootOp.Call(scope.Proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch, "an empty saved result has no input file or rows")
+}
+
 func TestCompileExternScanParallelWrite(t *testing.T) {
 	testCompile := NewMockCompile(t)
 	testCompile.cnList = engine.Nodes{engine.Node{Addr: "cn1:6001", Mcpu: 4}, engine.Node{Addr: "cn2:6001", Mcpu: 4}}
@@ -1343,6 +1403,17 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 3}
 	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
 	require.NoError(t, err)
+
+	// A custom line prefix prevents a safe byte split. Non-strict mode
+	// must schedule the one surviving range even when three were requested.
+	jsonParam := *param
+	jsonParam.Format = tree.JSONLINE
+	jsonParam.Tail = &tree.TailParameter{Lines: &tree.Lines{StartingBy: "record:"}}
+	jsonParam.Parallel = true
+	scopes, err := testCompile.compileExternScanParallelReadWrite(n, &jsonParam, []string{filePath}, fileSize, true)
+	require.NoError(t, err)
+	require.Len(t, scopes, 1)
+	require.Equal(t, 1, scopes[0].NodeInfo.Mcpu)
 
 	// Compressed files should not be split for parallel read.
 	gzPath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt.gz", GetFilePath())

@@ -704,6 +704,7 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 		Nodes:                  make([]*plan.Node, len(qry.Nodes)),
 		Params:                 DeepCopyExprList(qry.Params),
 		Headings:               qry.Headings,
+		ResultOrigins:          slices.Clone(qry.ResultOrigins),
 		HasForeignKeyAction:    qry.HasForeignKeyAction,
 		HasReturning:           qry.HasReturning,
 		ReturningStep:          qry.ReturningStep,

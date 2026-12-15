@@ -28,13 +28,13 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// Populate collation metadata for accounts on the released offset.
+	// Reconcile both offset 7 catalogs before publishing the combined views.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     7,
+		VersionOffset:     8,
 	}}
 }
 

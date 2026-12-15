@@ -907,7 +907,8 @@ func TestS3FSCacheAllocationEvictsBeforeAllocating(t *testing.T) {
 				allocated = fs.AllocateCacheData(ctx, 8)
 			}
 			t.Cleanup(allocated.Release)
-			require.Zero(t, m.cache.Used())
+			require.Zero(t, cachedBytes(m))
+			require.Equal(t, int64(8), m.cache.Used())
 		})
 	}
 }
@@ -1168,10 +1169,7 @@ func TestS3FSSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
 		vectors[i].ReleaseReadResultOnError()
 	}
 	requireDecodeDrained(t, fs.decodedReads)
-	fs.diskCache.updatingPaths.L.Lock()
-	readersRemaining := len(fs.diskCache.updatingPaths.readGenerations)
-	fs.diskCache.updatingPaths.L.Unlock()
-	require.Zero(t, readersRemaining)
+	require.Zero(t, activeDiskCacheReadGenerations(fs.diskCache))
 }
 
 func TestS3FSSharedDecodeDiskFillFailureIsolation(t *testing.T) {

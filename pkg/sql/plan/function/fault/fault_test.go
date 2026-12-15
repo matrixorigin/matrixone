@@ -15,11 +15,15 @@
 package fj
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/logservice"
+	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
@@ -187,4 +191,59 @@ func Test_CanTransferCnFaultInject(t *testing.T) {
 	}
 	ret := CNFaultInject([]string{}, "ENABLE_FAULT_INJECTION", "", a1.proc)
 	require.Equal(t, res, ret)
+}
+
+func TestLogFaultInjectWithoutHAKeeper(t *testing.T) {
+	proc := &process.Process{Base: &process.BaseProcess{}}
+	proc.Ctx = context.Background()
+	got := LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, got, 1)
+	require.Equal(t, log, got[0].PodType)
+	require.Contains(t, got[0].ErrorStr, "HAKeeper client unavailable")
+}
+
+type logFaultTestHAKeeperClient struct {
+	logservice.CNHAKeeperClient
+	details logpb.ClusterDetails
+	err     error
+}
+
+func (c *logFaultTestHAKeeperClient) GetClusterDetails(context.Context) (logpb.ClusterDetails, error) {
+	return c.details, c.err
+}
+
+func TestLogFaultInjectDiscoveryAndStoreErrors(t *testing.T) {
+	client := &logFaultTestHAKeeperClient{err: errors.New("cluster details unavailable")}
+	proc := &process.Process{Base: &process.BaseProcess{Hakeeper: client}}
+	proc.Ctx = context.Background()
+
+	result := LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, result, 1)
+	require.Contains(t, result[0].ErrorStr, "cluster details unavailable")
+
+	client.err = nil
+	client.details = logpb.ClusterDetails{LogStores: []logpb.LogStore{{
+		UUID: "no-address",
+	}}}
+	result = LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, result, 1)
+	require.Contains(t, result[0].ErrorStr, "no LogStores")
+
+	client.details.LogStores = []logpb.LogStore{
+		{UUID: "b", ServiceAddress: "127.0.0.1:1"},
+		{UUID: "a", ServiceAddress: "127.0.0.1:1"},
+	}
+	result = LogFaultInject([]string{"missing"}, fault.StatusFault, "", proc)
+	require.Len(t, result, 1)
+	require.Equal(t, "missing", result[0].PodID)
+	require.Contains(t, result[0].ErrorStr, "not found")
+
+	result = LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, result, 2)
+	require.Equal(t, "a", result[0].PodID)
+	require.Equal(t, "b", result[1].PodID)
+	for _, response := range result {
+		require.Equal(t, log, response.PodType)
+		require.NotEmpty(t, response.ErrorStr)
+	}
 }

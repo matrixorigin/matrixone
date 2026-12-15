@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -547,7 +548,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		return err
 	}
 
-	if hashJoin.NonEqCond != nil {
+	batchFilter := hashJoin.NonEqCond != nil && ctr.probeLeftSingle && hashJoin.SingleDistinctKey == 0 &&
+		ctr.outputTarget == 0 && plan2.CanBatchProbeFilter(hashJoin.NonEqCond)
+	residual := hashJoin.NonEqCond != nil && !batchFilter
+	var probeFilter vector.FunctionParameterWrapper[bool]
+	if residual {
 		if ctr.joinBats[0] == nil {
 			ctr.joinBats[0], ctr.cfs1 = colexec.NewJoinBatch(ctr.leftBat, proc.Mp())
 		}
@@ -644,6 +649,20 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				continue
 			}
 
+			// A probe-only condition is identical for every match. Wait for
+			// a real hit before evaluating any statement-wide parameter casts.
+			if batchFilter && z != 0 && v != 0 {
+				if probeFilter == nil {
+					vec, err := ctr.nonEqCondExec.Eval(proc, []*batch.Batch{ctr.leftBat}, nil)
+					if err != nil {
+						return err
+					}
+					probeFilter = vector.GenerateFunctionFixedTypeParameter[bool](vec)
+				}
+				if keep, null := probeFilter.GetValue(uint64(row)); null || !keep {
+					v = 0
+				}
+			}
 			if z == 0 || v == 0 {
 				if ctr.probeEmitUnmatched {
 					if err = emit(outputRow{left: ctr.leftBat, leftRow: row}); err != nil {
@@ -660,7 +679,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 
 			if ctr.probeHashOnPK {
 				idx1, idx2 := ctr.locateBuildRow(idx)
-				if hashJoin.NonEqCond == nil {
+				if !residual {
 					if ctr.probeRightSemiAnti {
 						err = emit(outputRow{left: ctr.leftBat, leftRow: row, right: ctr.retainedOutputBatch(idx1), rightRow: idx2})
 						if err != nil {
@@ -716,7 +735,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 					if err = emit(match); err != nil {
 						return err
 					}
-				} else if hashJoin.NonEqCond == nil {
+				} else if !residual {
 					if ctr.probeLeftSingle {
 						if len(ctr.sels) > 1 {
 							return moerr.NewErrSubqueryNo1Row(proc.Ctx)
@@ -744,7 +763,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		case psSelsForOneRow:
 			row := int64(ctr.lastIdx - 1)
 			processCount := min(len(ctr.sels), outputLimit-resRowCnt)
-			if hashJoin.NonEqCond == nil && ctr.probeRightSemiAnti {
+			if !residual && ctr.probeRightSemiAnti {
 				var bytes int64
 				if ctr.outputTarget > 0 {
 					processCount, bytes = ctr.boundedMatchCount(hashJoin, row, processCount)
@@ -758,7 +777,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.outputBytes += bytes
 			}
 			sels := ctr.sels[:processCount]
-			if hashJoin.NonEqCond == nil {
+			if !residual {
 				ctr.sels = ctr.sels[processCount:]
 				if ctr.probeRightJoin {
 					for _, sel := range sels {

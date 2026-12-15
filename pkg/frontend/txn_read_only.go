@@ -99,23 +99,6 @@ func unsupportedReadOnlyTransactionSetting(execCtx *ExecCtx, stmt *tree.SetTrans
 	return nil
 }
 
-// normalizeReadOnlyVariableBoolean distinguishes a true expression from the
-// DEFAULT sentinel before doSetVar applies the system variable's default.
-// Other variables, user assignments and internal SQL keep their old behavior.
-func normalizeReadOnlyVariableBoolean(ses *Session, execCtx *ExecCtx, assign *tree.VarAssignmentExpr, value any) any {
-	boolean, ok := value.(bool)
-	if !ok || !assign.System || !clientReadOnlyVariable(ses, execCtx, assign.Name) {
-		return value
-	}
-	if _, isDefault := assign.Value.(*tree.DefaultVal); isDefault {
-		return value
-	}
-	if boolean {
-		return int64(1)
-	}
-	return int64(0)
-}
-
 func clientReadOnlyVariable(ses *Session, execCtx *ExecCtx, name string) bool {
 	return (strings.EqualFold(name, "transaction_read_only") || strings.EqualFold(name, "tx_read_only")) &&
 		!ses.GetIsInternal() && execCtx != nil && execCtx.input != nil && !execCtx.input.isInternal() &&

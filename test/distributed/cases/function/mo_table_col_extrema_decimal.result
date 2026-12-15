@@ -1,0 +1,51 @@
+drop database if exists decimal_extrema_33205;
+create database decimal_extrema_33205;
+create table decimal_extrema_33205.extrema(neg_a decimal(10,3), d64 decimal(10,3), b int, d128 decimal(19,4), neg_b decimal(10,3), dzero decimal(6,0));
+insert into decimal_extrema_33205.extrema values(-1, -12.500, 10, -0.5000, null, -5);
+select mo_ctl('dn', 'flush', 'decimal_extrema_33205.extrema');
+➤ mo_ctl(dn, flush, decimal_extrema_33205.extrema)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+insert into decimal_extrema_33205.extrema values(null, 7.250, 20, 7.2500, -2, 42);
+insert into decimal_extrema_33205.extrema values(null, 12345.678, 30, 99999999999999.9999, null, 999999);
+select mo_ctl('dn', 'flush', 'decimal_extrema_33205.extrema');
+➤ mo_ctl(dn, flush, decimal_extrema_33205.extrema)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select min(d64), max(d64), min(dzero), max(dzero), min(d128), max(d128), max(neg_a), max(neg_b), count(neg_b) from decimal_extrema_33205.extrema;
+➤ min(d64)[3,10,3]  ¦  max(d64)[3,10,3]  ¦  min(dzero)[3,6,0]  ¦  max(dzero)[3,6,0]  ¦  min(d128)[3,19,4]  ¦  max(d128)[3,19,4]  ¦  max(neg_a)[3,10,3]  ¦  max(neg_b)[3,10,3]  ¦  count(neg_b)[-5,64,0]  𝄀
+-12.500  ¦  12345.678  ¦  -5  ¦  999999  ¦  -0.5000  ¦  99999999999999.9999  ¦  -1.000  ¦  -2.000  ¦  1
+select mo_table_col_min('decimal_extrema_33205', 'extrema', 'd128'), mo_table_col_max('decimal_extrema_33205', 'extrema', 'd128');
+➤ mo_table_col_min(decimal_extrema_33205, extrema, d128)[12,65535,0]  ¦  mo_table_col_max(decimal_extrema_33205, extrema, d128)[12,65535,0]  𝄀
+-0.5000  ¦  99999999999999.9999
+select mo_table_col_min('decimal_extrema_33205', 'extrema', 'd64'), mo_table_col_max('decimal_extrema_33205', 'extrema', 'd64');
+➤ mo_table_col_min(decimal_extrema_33205, extrema, d64)[12,65535,0]  ¦  mo_table_col_max(decimal_extrema_33205, extrema, d64)[12,65535,0]  𝄀
+-12.500  ¦  12345.678
+select mo_table_col_min('decimal_extrema_33205', 'extrema', 'dzero'), mo_table_col_max('decimal_extrema_33205', 'extrema', 'dzero');
+➤ mo_table_col_min(decimal_extrema_33205, extrema, dzero)[12,65535,0]  ¦  mo_table_col_max(decimal_extrema_33205, extrema, dzero)[12,65535,0]  𝄀
+-5  ¦  999999
+select mo_table_col_min('decimal_extrema_33205', 'extrema', 'b'), mo_table_col_max('decimal_extrema_33205', 'extrema', 'b');
+➤ mo_table_col_min(decimal_extrema_33205, extrema, b)[12,65535,0]  ¦  mo_table_col_max(decimal_extrema_33205, extrema, b)[12,65535,0]  𝄀
+10  ¦  30
+create table decimal_extrema_33205.never_inserted(a int, d64 decimal(10,3), b int, d128 decimal(19,4), c int, dzero decimal(6,0));
+select mo_table_col_min('decimal_extrema_33205', 'never_inserted', 'd128'), mo_table_col_max('decimal_extrema_33205', 'never_inserted', 'd128');
+➤ mo_table_col_min(decimal_extrema_33205, never_inserted, d128)[12,65535,0]  ¦  mo_table_col_max(decimal_extrema_33205, never_inserted, d128)[12,65535,0]  𝄀
+null  ¦  null
+select mo_table_col_max('decimal_extrema_33205', 'extrema', 'absent');
+➤ mo_table_col_max(decimal_extrema_33205, extrema, absent)[12,65535,0]  𝄀
+null
+drop database decimal_extrema_33205;

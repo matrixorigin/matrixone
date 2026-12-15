@@ -155,6 +155,11 @@ func (ht *StringHashMap) InitWithAllocation(
 	mp *mpool.MPool,
 	account *AllocationAccountSelection,
 ) (err error) {
+	return ht.InitWithCapacity(mp, account, 0)
+}
+
+// InitWithCapacity uses rows only to size the initial cell block.
+func (ht *StringHashMap) InitWithCapacity(mp *mpool.MPool, account *AllocationAccountSelection, rows int) (err error) {
 	if account != nil {
 		if err = account.validate(); err != nil {
 			return err
@@ -162,11 +167,11 @@ func (ht *StringHashMap) InitWithAllocation(
 	}
 	ht.mp = mp
 	ht.account = account
-	ht.blockCellCntBits = kInitialCellCntBits
+	ht.cellCnt = initialCellCount(rows, strCellSize)
+	ht.blockCellCntBits = powerOfTwoBits(ht.cellCnt)
 	ht.elemCnt = 0
-	ht.cellCnt = kInitialCellCnt
 	ht.version = 0
-	ht.cellCntMask = kInitialCellCnt - 1
+	ht.cellCntMask = ht.cellCnt - 1
 
 	if ht.cells, err = ht.allocateCells(1, ht.blockCellCnt()); err != nil {
 		ht.account = nil

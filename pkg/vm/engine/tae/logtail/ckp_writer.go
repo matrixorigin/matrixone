@@ -298,6 +298,7 @@ func (data *CheckpointData_V2) Sync(
 	if err != nil {
 		return
 	}
+	writer.MarkFreshObjectWrite()
 	if _, err = writer.WriteBatch(ranges); err != nil {
 		return
 	}
