@@ -17,12 +17,15 @@ package upgrade
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
@@ -35,6 +38,15 @@ import (
 // them. The tenant upgrade creates all ten for the system account and for a
 // tenant, a second run changes nothing, and the views then describe a graph.
 func TestV407UpgradePropertyGraphViews(t *testing.T) {
+	testUpgradePropertyGraphViews(t, v4_0_7.Handler.HandleTenantUpgrade, false)
+}
+
+func TestV409UpgradePropertyGraphViewsAndQueryPublicationMetadata(t *testing.T) {
+	testUpgradePropertyGraphViews(t, v4_0_9.Handler.HandleTenantUpgrade, true)
+}
+
+func testUpgradePropertyGraphViews(t *testing.T, handleTenant func(context.Context, int32, executor.TxnExecutor) error, repairQueryViews bool) {
+	t.Helper()
 	embed.RunSingleCNBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
@@ -55,17 +67,48 @@ func TestV407UpgradePropertyGraphViews(t *testing.T) {
 		}()
 		var tenant uint32
 		require.NoError(t, sysDB.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='"+account+"'").Scan(&tenant))
+		if repairQueryViews {
+			_, err = sysDB.ExecContext(ctx, "create database pgq_upgrade_publisher")
+			require.NoError(t, err)
+			defer func() {
+				cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
+				defer done()
+				_, err := sysDB.ExecContext(cleanup, "drop database pgq_upgrade_publisher")
+				require.NoError(t, err)
+			}()
+			_, err = sysDB.ExecContext(ctx, "create table pgq_upgrade_publisher.t (id int primary key)")
+			require.NoError(t, err)
+			_, err = sysDB.ExecContext(ctx, "create publication pgq_upgrade_export database pgq_upgrade_publisher query (select id as export_id from t) account "+account)
+			require.NoError(t, err)
+			defer func() {
+				cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
+				defer done()
+				_, err := sysDB.ExecContext(cleanup, "drop publication pgq_upgrade_export")
+				require.NoError(t, err)
+			}()
+		}
 		internal := testutils.GetSQLExecutor(cn)
-		upgrade := func(ctx context.Context, id uint32) error {
+		systemOpts := executor.Options{}.WithAccountID(catalog.System_Account).WithDatabase(catalog.MO_CATALOG).WithWaitCommittedLogApplied()
+		upgrade := func(ctx context.Context, id uint32, fault viewUpgradeFault) error {
 			return internal.ExecTxn(ctx, func(tx executor.TxnExecutor) error {
-				return v4_0_7.Handler.HandleTenantUpgrade(ctx, int32(id), tx)
-			}, executor.Options{}.WithAccountID(catalog.System_Account).WithDatabase(catalog.MO_CATALOG).WithWaitCommittedLogApplied())
+				if fault.err != nil {
+					tx = failedPropertyGraphUpgradeTxn{TxnExecutor: tx, fault: fault}
+				}
+				if err := handleTenant(ctx, int32(id), tx); err != nil || !repairQueryViews {
+					return err
+				}
+				current, err := versions.GetTenantCreateVersionForUpdate(int32(id), tx)
+				if err != nil || current == "4.0.9" {
+					return err
+				}
+				return versions.UpgradeTenantVersion(int32(id), "4.0.9", tx)
+			}, systemOpts)
 		}
 		for _, tc := range []struct {
-			name, user string
-			id         uint32
+			name, user, createVersion string
+			id                        uint32
 		}{
-			{"system", "dump", 0}, {"tenant", account + "#root#accountadmin", tenant},
+			{"system", "dump", "4.0.7", 0}, {"tenant", account + "#root#accountadmin", "4.0.8", tenant},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", tc.user, port))
@@ -82,12 +125,37 @@ func TestV407UpgradePropertyGraphViews(t *testing.T) {
 					require.NoError(t, conn.QueryRowContext(ctx, views).Scan(&n))
 					return n
 				}
+				queryMetadata := func() (tables, columns int) {
+					t.Helper()
+					require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.tables where table_schema = 'pgq_upgrade_sub' and table_name = 'pgq_upgrade_export' and table_type = 'VIEW'").Scan(&tables))
+					require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.columns where table_schema = 'pgq_upgrade_sub' and table_name = 'pgq_upgrade_export' and column_name = 'export_id' and privileges = 'select'").Scan(&columns))
+					return
+				}
+				assertVersion := func(want string) {
+					t.Helper()
+					require.NoError(t, internal.ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+						version, err := versions.GetTenantVersion(int32(tc.id), tx)
+						require.NoError(t, err)
+						require.Equal(t, want, version)
+						return nil
+					}, systemOpts))
+				}
+				checkQueryMetadata := repairQueryViews && tc.id != catalog.System_Account
+				if checkQueryMetadata {
+					exec("create database pgq_upgrade_sub from sys publication pgq_upgrade_export")
+					defer func() {
+						cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
+						defer done()
+						_, err := conn.ExecContext(cleanup, "drop database pgq_upgrade_sub")
+						require.NoError(t, err)
+					}()
+				}
 				exec("create database pgq_upgrade_db")
 				defer func() {
 					cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
 					defer done()
 					// Leave the shared cluster with the views in place.
-					require.NoError(t, upgrade(cleanup, tc.id))
+					require.NoError(t, upgrade(cleanup, tc.id, viewUpgradeFault{}))
 					_, err := conn.ExecContext(cleanup, "drop database pgq_upgrade_db")
 					require.NoError(t, err)
 				}()
@@ -106,8 +174,19 @@ func TestV407UpgradePropertyGraphViews(t *testing.T) {
 						}
 						r.Close()
 					}
-					return nil
-				}, executor.Options{}.WithAccountID(tc.id).WithDatabase(catalog.MO_CATALOG).WithWaitCommittedLogApplied()))
+					if !repairQueryViews {
+						return nil
+					}
+					for _, legacyDDL := range []string{sysview.InformationSchemaColumnsPreQueryPublicationDDL, sysview.InformationSchemaTablesPreQueryPublicationDDL} {
+						ddl := strings.Replace(legacyDDL, "CREATE VIEW ", "CREATE OR REPLACE VIEW ", 1)
+						r, err := tx.Exec(ddl, versions.UpgradeStatementOption(tc.id))
+						if err != nil {
+							return err
+						}
+						r.Close()
+					}
+					return versions.UpgradeTenantVersion(int32(tc.id), tc.createVersion, tx)
+				}, systemOpts))
 				require.Zero(t, count())
 				_, err = conn.ExecContext(ctx, "select * from information_schema.property_graphs")
 				require.Error(t, err)
@@ -116,8 +195,36 @@ func TestV407UpgradePropertyGraphViews(t *testing.T) {
 				require.NoError(t, conn.QueryRowContext(ctx, "show property graphs from pgq_upgrade_db").Scan(&name, &status))
 				require.Equal(t, "org_graph|VALID", name+"|"+status)
 
+				if repairQueryViews {
+					assertVersion(tc.createVersion)
+					failure := errors.New("injected property graph view upgrade failure")
+					failLastView := viewUpgradeFault{
+						ddlPrefix: "CREATE OR REPLACE VIEW information_schema.`PG_PROPERTY_GRAPH_PRIVILEGES` ",
+						err:       failure,
+					}
+					require.ErrorIs(t, upgrade(ctx, tc.id, failLastView), failure)
+					require.Zero(t, count())
+					assertVersion(tc.createVersion)
+					if checkQueryMetadata {
+						tables, columns := queryMetadata()
+						require.Zero(t, tables)
+						require.Zero(t, columns)
+					}
+				}
 				for i := 0; i < 2; i++ {
-					require.NoError(t, upgrade(ctx, tc.id))
+					var fault viewUpgradeFault
+					if repairQueryViews && i == 1 {
+						fault = viewUpgradeFault{ddlPrefix: "CREATE OR REPLACE VIEW ", err: errors.New("idempotent upgrade executed view DDL")}
+					}
+					require.NoError(t, upgrade(ctx, tc.id, fault))
+					if repairQueryViews {
+						assertVersion("4.0.9")
+					}
+					if checkQueryMetadata {
+						tables, columns := queryMetadata()
+						require.Equal(t, 1, tables)
+						require.Equal(t, 1, columns)
+					}
 					require.Equal(t, len(sysview.PropertyGraphViews), count(), "run %d", i)
 					for view, want := range map[string]int{
 						"property_graphs": 1, "pg_element_tables": 2, "pg_element_table_key_columns": 2,
@@ -141,4 +248,25 @@ func TestV407UpgradePropertyGraphViews(t *testing.T) {
 			})
 		}
 	})
+}
+
+type viewUpgradeFault struct {
+	ddlPrefix string
+	err       error
+}
+
+// Fail after the actual replacement so the transaction must roll back the
+// current view and all preceding view writes.
+type failedPropertyGraphUpgradeTxn struct {
+	executor.TxnExecutor
+	fault viewUpgradeFault
+}
+
+func (tx failedPropertyGraphUpgradeTxn) Exec(sql string, opts executor.StatementOption) (executor.Result, error) {
+	result, err := tx.TxnExecutor.Exec(sql, opts)
+	if err == nil && strings.HasPrefix(sql, tx.fault.ddlPrefix) {
+		result.Close()
+		return executor.Result{}, tx.fault.err
+	}
+	return result, err
 }

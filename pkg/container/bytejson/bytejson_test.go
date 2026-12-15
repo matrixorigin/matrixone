@@ -948,6 +948,50 @@ func TestPathExists(t *testing.T) {
 	}
 }
 
+func TestUnnestArrayIndexOutOfRange(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  string
+		path string
+	}{
+		{name: "empty_array", doc: `[]`, path: `$[0]`},
+		{name: "one_past_end", doc: `[1]`, path: `$[1]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := ParseFromString(tc.doc)
+			require.NoError(t, err)
+			path, err := ParseJsonPath(tc.path)
+			require.NoError(t, err)
+
+			out, count, err := doc.Unnest(&path, false, false, "both", nil)
+			require.NoError(t, err)
+			require.Zero(t, count)
+			require.Empty(t, out)
+		})
+	}
+}
+
+func TestUnnestArrayIndexSkipsUnmatchedBranches(t *testing.T) {
+	doc, err := ParseFromString(`[[[1]],[],[[2]]]`)
+	require.NoError(t, err)
+	path, err := ParseJsonPath(`$[*][0]`)
+	require.NoError(t, err)
+	filterMap := map[string]struct{}{
+		"path":  {},
+		"index": {},
+		"value": {},
+		"this":  {},
+	}
+
+	out, count, err := doc.Unnest(&path, false, false, "both", filterMap)
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+	require.Len(t, out, 2)
+	require.Equal(t, `path: $[0][0][0], index: 0, value: 1, this: [1]`, out[0].String())
+	require.Equal(t, `path: $[2][0][0], index: 0, value: 2, this: [2]`, out[1].String())
+}
+
 func TestUnnest(t *testing.T) {
 	kases := []struct {
 		jsonStr   string
@@ -1202,6 +1246,183 @@ func TestUnnest(t *testing.T) {
 		}
 	}
 
+}
+
+func TestUnnestEscapedObjectKeyPaths(t *testing.T) {
+	type wantRow struct {
+		path  string
+		key   string
+		index string
+		value string
+	}
+	kases := []struct {
+		name      string
+		jsonStr   string
+		pathStr   string
+		mode      string
+		recursive bool
+		outer     bool
+		want      []wantRow
+	}{
+		{
+			name:    "dotted key collision and simple key control",
+			jsonStr: `{"a.b":1,"a":{"b":2}}`,
+			pathStr: `$`,
+			mode:    "both",
+			want: []wantRow{
+				{path: `$.a`, key: `a`, value: `{"b":2}`},
+				{path: `$."a.b"`, key: `a.b`, value: `1`},
+			},
+		},
+		{
+			name:    "unicode member key",
+			jsonStr: `{"你好":1}`,
+			pathStr: `$`,
+			mode:    "both",
+			want:    []wantRow{{path: `$."你好"`, key: `你好`, value: `1`}},
+		},
+		{
+			name:    "unicode without scanner whitespace remains unquoted",
+			jsonStr: `{"好":1}`,
+			pathStr: `$`,
+			mode:    "both",
+			want:    []wantRow{{path: `$.好`, key: `好`, value: `1`}},
+		},
+		{
+			name:    "ordinary ascii control",
+			jsonStr: `{"simple":2}`,
+			pathStr: `$`,
+			mode:    "both",
+			want:    []wantRow{{path: `$.simple`, key: `simple`, value: `2`}},
+		},
+		{
+			name:    "quoted unicode path control",
+			jsonStr: `{"你好":[1]}`,
+			pathStr: `$."你好"`,
+			mode:    "both",
+			want:    []wantRow{{path: `$."你好"[0]`, index: "0", value: `1`}},
+		},
+		{
+			name:    "quoted input array",
+			jsonStr: `{"a.b":[1,2]}`,
+			pathStr: `$."a.b"`,
+			mode:    "both",
+			want: []wantRow{
+				{path: `$."a.b"[0]`, index: "0", value: `1`},
+				{path: `$."a.b"[1]`, index: "1", value: `2`},
+			},
+		},
+		{
+			name:    "wildcard member traversal",
+			jsonStr: `{"a.b":{"c.d":1}}`,
+			pathStr: `$.*`,
+			mode:    "both",
+			want: []wantRow{
+				{path: `$."a.b"."c.d"`, key: `c.d`, value: `1`},
+			},
+		},
+		{
+			name:      "recursive member traversal and nesting",
+			jsonStr:   `{"a.b":{"target":{"c.d":[1]}}}`,
+			pathStr:   `$**.target`,
+			mode:      "both",
+			recursive: true,
+			want: []wantRow{
+				{path: `$."a.b".target."c.d"`, key: `c.d`, value: `[1]`},
+				{path: `$."a.b".target."c.d"[0]`, index: "0", value: `1`},
+			},
+		},
+		{
+			name:    "quote in key",
+			jsonStr: `{"a\"b":1}`,
+			pathStr: `$`,
+			mode:    "both",
+			want:    []wantRow{{path: `$."a\"b"`, key: `a"b`, value: `1`}},
+		},
+		{
+			name:    "backslash in key",
+			jsonStr: `{"a\\b":1}`,
+			pathStr: `$`,
+			mode:    "both",
+			want:    []wantRow{{path: `$."a\\b"`, key: `a\b`, value: `1`}},
+		},
+		{
+			name:    "brackets in key",
+			jsonStr: `{"a[0]":1}`,
+			pathStr: `$`,
+			mode:    "both",
+			want:    []wantRow{{path: `$."a[0]"`, key: `a[0]`, value: `1`}},
+		},
+		{
+			name:    "outer mode mismatch keeps selected path",
+			jsonStr: `{"a.b":1}`,
+			pathStr: `$."a.b"`,
+			mode:    "array",
+			outer:   true,
+			want:    []wantRow{{path: `$."a.b"`}},
+		},
+	}
+	filterMap := map[string]struct{}{
+		"index": {},
+		"this":  {},
+		"value": {},
+		"path":  {},
+		"key":   {},
+	}
+	for _, kase := range kases {
+		t.Run(kase.name, func(t *testing.T) {
+			bj, err := ParseFromString(kase.jsonStr)
+			require.NoError(t, err)
+			path, err := ParseJsonPath(kase.pathStr)
+			require.NoError(t, err)
+			out, _, err := bj.Unnest(&path, kase.outer, kase.recursive, kase.mode, filterMap)
+			require.NoError(t, err)
+			require.Len(t, out, len(kase.want))
+			for i, want := range kase.want {
+				require.Equal(t, want.path, string(out[i]["path"]))
+				require.Equal(t, want.key, string(out[i]["key"]))
+				require.Equal(t, want.index, string(out[i]["index"]))
+				valueBytes := out[i]["value"]
+				if want.value == "" {
+					require.Nil(t, valueBytes)
+					require.NotNil(t, out[i]["this"])
+					continue
+				}
+				require.NotNil(t, valueBytes)
+				var value ByteJson
+				require.NoError(t, value.Unmarshal(valueBytes))
+				valueJSON, err := value.MarshalJSON()
+				require.NoError(t, err)
+				require.JSONEq(t, want.value, string(valueJSON))
+
+				emittedPath, err := ParseJsonPath(string(out[i]["path"]))
+				require.NoError(t, err)
+				roundtrip := bj.Query([]*Path{&emittedPath})
+				roundtripJSON, err := roundtrip.MarshalJSON()
+				require.NoError(t, err)
+				require.JSONEq(t, string(valueJSON), string(roundtripJSON))
+			}
+		})
+	}
+}
+
+func TestGenIndexOrKeyParsesQuotedMember(t *testing.T) {
+	for _, kase := range []struct {
+		path string
+		key  string
+	}{
+		{path: `$.a`, key: `a`},
+		{path: `$."a.b"`, key: `a.b`},
+		{path: `$."a[0]"`, key: `a[0]`},
+		{path: `$."a\"b"`, key: `a"b`},
+		{path: `$."a\\b"`, key: `a\b`},
+	} {
+		t.Run(kase.path, func(t *testing.T) {
+			index, key := genIndexOrKey(kase.path)
+			require.Nil(t, index)
+			require.Equal(t, kase.key, string(key))
+		})
+	}
 }
 
 func TestByteJson_Unquote(t *testing.T) {
