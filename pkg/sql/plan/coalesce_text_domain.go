@@ -172,11 +172,40 @@ func (b *baseBinder) projectedMixedCoalesce(source *Expr, visiting, memo map[pro
 		}
 		visiting[key] = true
 		defer delete(visiting, key)
-		result := !b.stringSourceHasDeclarationBoundary(source, nil, nil) &&
-			b.projectedMixedCoalesce(node.ProjectList[pos], visiting, memo)
+		result := key.scalar && b.builder.singletonScalarTextGroup(nodeID) != nil ||
+			!b.stringSourceHasDeclarationBoundary(source, nil, nil) &&
+				b.projectedMixedCoalesce(node.ProjectList[pos], visiting, memo)
 		memo[key] = result
 		return result
 	})
+}
+
+// A scalar projecting its sole grouping key can use a plain projection
+// when a unique-key equality proves zero or one input rows. Keep the same
+// proof for bind-time HEX capacity and for scalar subquery flattening.
+func (builder *QueryBuilder) singletonScalarTextGroup(id int32) *Node {
+	if !builder.binarySelectors || id < 0 || int(id) >= len(builder.ctxByNode) {
+		return nil
+	}
+	scope := builder.ctxByNode[id]
+	if scope == nil || len(scope.groups) != 1 || scope.isCorrelated || scope.isDistinct ||
+		scope.hasHaving || len(scope.aggregates) != 0 || len(scope.windows) != 0 {
+		return nil
+	}
+	root := builder.qry.Nodes[id]
+	if root.NodeType != plan.Node_PROJECT || len(root.Children) != 1 || len(root.ProjectList) != 1 {
+		return nil
+	}
+	group := builder.qry.Nodes[root.Children[0]]
+	key := root.ProjectList[0].GetCol()
+	if group.NodeType != plan.Node_AGG || len(group.BindingTags) != 2 ||
+		key == nil || key.RelPos != group.BindingTags[0] || key.ColPos != 0 ||
+		len(group.GroupBy) != 1 || len(group.AggList) != 0 || len(group.FilterList) != 0 ||
+		hasInactiveGroupingColumn(group.GroupingFlag) || !selectedTextValue(group.GroupBy[0], nil) ||
+		!builder.scalarGroupHasSingleInputRow(scope) {
+		return nil
+	}
+	return group
 }
 
 // preserveMaterializedStringOutputs records the declaration on the producing
@@ -203,6 +232,28 @@ func (builder *QueryBuilder) preserveMaterializedStringOutputs(node *Node, scope
 	return nil
 }
 
+// stringDomainWitness skips the physical slot and exposes only the original
+// declaration. Keep the witness on the slot so it survives plan copies, RPC
+// and parameter renumbering without duplicating its expression tree.
+func stringDomainWitness(expr *Expr) *Expr {
+	source := expr.GetPreparedNumeric().GetStringDomainSource()
+	if function.TextRowsSlot(expr) != nil {
+		return source.GetPreparedNumeric().GetStringDomainSource()
+	}
+	return source
+}
+
+func bindTextRowsSlot(expr *Expr, pos int32) {
+	if function.TextRowsSlot(expr) != nil {
+		return
+	}
+	slot := GetColExpr(types.T_bool.ToType().PlanType(), function.TextRowsRef, pos)
+	if witness := stringDomainWitness(expr); witness != nil {
+		ensurePreparedNumericMetadata(slot).StringDomainSource = witness
+	}
+	ensurePreparedNumericMetadata(expr).StringDomainSource = slot
+}
+
 // bindProjectedTextRows runs after pruning and column remapping. Only a
 // demanded value crossing a retained projection needs another physical
 // column. Pass-through operators (including scalar joins) transport that
@@ -210,56 +261,56 @@ func (builder *QueryBuilder) preserveMaterializedStringOutputs(node *Node, scope
 func bindProjectedTextRows(q *Query) {
 	type output struct{ node, pos int32 }
 	columns := make(map[output]int32)
-	var maskFor func(*Node, *Expr) *Expr
+	added := make(map[int32]int32)
+	windowResults := make(map[*plan.ColRef]int32)
+	var maskFor func(*Node, *Expr) int32
 	bind := func(n *Node, ref *Expr) bool {
-		mask := maskFor(n, ref)
-		if mask == nil {
+		pos := maskFor(n, ref)
+		if pos < 0 {
 			return false
 		}
-		ensurePreparedNumericMetadata(ref).StringDomainSource = mask
+		bindTextRowsSlot(ref, pos)
 		return true
 	}
-	maskFor = func(parent *Node, ref *Expr) *Expr {
+	maskFor = func(parent *Node, ref *Expr) int32 {
 		col := ref.GetCol()
 		if col == nil || col.RelPos < 0 || int(col.RelPos) >= len(parent.Children) {
-			return nil
+			return -1
 		}
 		id := parent.Children[col.RelPos]
 		child := q.Nodes[id]
 		key := output{id, col.ColPos}
-		pos, ok := columns[key]
-		if !ok {
-			columns[key] = -1
-			if col.ColPos < 0 || int(col.ColPos) >= len(child.ProjectList) {
-				return nil
-			}
-			value := child.ProjectList[col.ColPos]
-			var mask *Expr
-			if input := value.GetCol(); input != nil {
-				switch child.NodeType {
-				case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_JOIN, plan.Node_PARTITION:
-					mask = maskFor(child, value)
+		if pos, ok := columns[key]; ok {
+			return pos
+		}
+		columns[key] = -1
+		if col.ColPos < 0 || int(col.ColPos) >= len(child.ProjectList) {
+			return -1
+		}
+		value := child.ProjectList[col.ColPos]
+		var mask *Expr
+		if input := value.GetCol(); input != nil {
+			switch child.NodeType {
+			case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_JOIN, plan.Node_PARTITION, plan.Node_WINDOW:
+				if pos := maskFor(child, value); pos >= 0 {
+					mask = GetColExpr(types.T_bool.ToType().PlanType(), input.RelPos, pos)
 				}
-			} else if child.NodeType == plan.Node_PROJECT && selectedTextValue(value, func(e *Expr) bool { return bind(child, e) }) {
-				// A projection-local BOOL slot reads its earlier sibling's
-				// executor. It has no executable copy of the value expression.
-				mask = makePlan2BoolConstExprWithType(false)
-				ensurePreparedNumericMetadata(mask).StringDomainSource = GetColExpr(mask.Typ, function.TextRowsSibling, col.ColPos)
 			}
-			if mask == nil {
-				return nil
-			}
-			pos = int32(len(child.ProjectList))
-			child.ProjectList = append(child.ProjectList, mask)
-			columns[key] = pos
+		} else if child.NodeType == plan.Node_PROJECT && selectedTextValue(value, func(e *Expr) bool { return bind(child, e) }) {
+			// Read a sibling's executor without duplicating its expression.
+			mask = makePlan2BoolConstExprWithType(false)
+			bindTextRowsSlot(mask, col.ColPos)
 		}
-		if pos < 0 {
-			return nil
+		if mask == nil {
+			return -1
 		}
-		return GetColExpr(child.ProjectList[pos].Typ, col.RelPos, pos)
+		pos := int32(len(child.ProjectList))
+		child.ProjectList = append(child.ProjectList, mask)
+		columns[key] = pos
+		added[id]++
+		return pos
 	}
-	var visit func(*Node, *Expr)
-	visit = func(n *Node, e *Expr) {
+	visit := func(n *Node, e *Expr) {
 		fn := e.GetF()
 		if fn == nil {
 			return
@@ -274,7 +325,6 @@ func bindProjectedTextRows(q *Query) {
 				(i == src && (consume || forward) || function.IsStringValueArm(fid, i, len(fn.Args))) {
 				bind(n, arg)
 			}
-			visit(n, arg)
 		}
 	}
 	seen := make(map[int32]bool)
@@ -288,16 +338,34 @@ func bindProjectedTextRows(q *Query) {
 		for _, c := range n.Children {
 			walk(c)
 		}
-		for _, list := range [][]*Expr{n.ProjectList, n.OnList, n.FilterList, n.AggList, n.GroupBy} {
+		// VisitExprTree includes each window function, partition and order key.
+		bindInputs := func(e *Expr) error {
+			if n.NodeType == plan.Node_WINDOW && len(n.Children) == 1 {
+				if c := e.GetCol(); c != nil && c.RelPos == -1 {
+					windowResults[c] = n.Children[0]
+				}
+			}
+			visit(n, e)
+			return nil
+		}
+		for _, list := range [][]*Expr{n.ProjectList, n.OnList, n.FilterList, n.AggList, n.GroupBy, n.WinSpecList} {
 			for _, e := range list {
-				visit(n, e)
+				_ = plan.VisitExprTree(e, bindInputs)
 			}
 		}
 		for _, order := range n.OrderBy {
-			visit(n, order.Expr)
+			_ = plan.VisitExprTree(order.Expr, bindInputs)
 		}
 	}
 	for _, root := range q.Steps {
 		walk(root)
+	}
+
+	// WINDOW appends its results after all child columns. A later consumer
+	// can widen that input even after the window itself was visited. Move
+	// only local result references, preserving every fused slot's offset and
+	// the public ordering of the window's own projection.
+	for col, input := range windowResults {
+		col.ColPos += added[input]
 	}
 }

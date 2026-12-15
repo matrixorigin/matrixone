@@ -19,13 +19,19 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 // mixedCoalesce is binary-typed (an IMPLICIT binary cast ties with the text
@@ -279,7 +285,7 @@ func TestSelectedTextProjection(t *testing.T) {
 				if findConsumer(e, "rand") != nil {
 					calls++
 				}
-				if c := e.GetPreparedNumeric().GetStringDomainSource().GetCol(); c != nil && c.RelPos == function.TextRowsSibling {
+				if c := function.TextRowsSlot(e); c != nil && e.GetLit() != nil {
 					masks++
 					require.Less(t, int(c.ColPos), j)
 					require.Equal(t, int32(types.T_bool), e.Typ.Id)
@@ -320,5 +326,170 @@ func TestSelectedTextLinearPlans(t *testing.T) {
 				previous, size = size, next
 			}
 		})
+	}
+}
+
+func TestPreparedTextRowsRegexp(t *testing.T) {
+	const sql = "prepare selected_rows from 'select hex(x),char_length(x),regexp_instr(cast(x as binary(8)),?) " +
+		"from (select repeat(" + mixedCoalesce + ",if(rand()<0.5,0,1)) x from nation)d'"
+	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	require.NoError(t, err)
+	cached := prepared.GetDcl().GetPrepare().Plan
+	snapshot := proto.Clone(cached)
+	for _, oid := range []types.T{types.T_varbinary, types.T_varchar, types.T_varbinary} {
+		value := ParamValue{Value: "a", IsBin: oid == types.T_varbinary, IsBinaryProtocol: true,
+			RuntimeType: oid.ToType(), HasRuntimeType: true}
+		bound, _, err := FillValuesOfParamsInPlanWithSpecialization(t.Context(), cached, []any{value})
+		if oid == types.T_varchar {
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrCharacterSetMismatch), "%v", err)
+			continue
+		}
+		require.NoError(t, err)
+		arg := findPlanFunctionExpr(bound, "char_length").GetF().Args[0]
+		require.NotNil(t, arg.GetCol())
+		require.NotNil(t, function.TextRowsSlot(arg))
+		typ, _, _, err := preparedExecutionExprType(t.Context(), arg, nil)
+		require.NoError(t, err)
+		require.Equal(t, types.StringDomainBinary, types.StaticStringDomain(typ))
+		cast := findPlanFunctionExpr(bound, "regexp_instr").GetF().Args[0]
+		require.True(t, regexpBinaryCastOperand(cast))
+		require.Equal(t, int32(8), regexpDeclaredStringType(cast).Width)
+	}
+	require.True(t, proto.Equal(snapshot, cached))
+}
+
+func TestTextRowsSlotPreservesWitness(t *testing.T) {
+	cast := &Expr{Typ: Type{Id: int32(types.T_binary), Width: 8}, Expr: &planpb.Expr_F{F: &planpb.Function{
+		Func: &planpb.ObjectRef{ObjName: "cast"}, SyntaxExplicitCast: true, Args: []*Expr{makePlan2StringConstExprWithType("abc")},
+	}}}
+	ref := GetColExpr(types.T_blob.ToType().PlanType(), 0, 0)
+	witness := stringDomainSourceWitness(cast, possibleStringDomainBinary)
+	ensurePreparedNumericMetadata(ref).StringDomainSource = witness
+	require.True(t, regexpBinaryCastOperand(ref))
+	bindTextRowsSlot(ref, 3)
+	bindTextRowsSlot(ref, 3)
+	data, err := ref.Marshal()
+	require.NoError(t, err)
+	var decoded Expr
+	require.NoError(t, decoded.Unmarshal(data))
+	require.Equal(t, int32(3), function.TextRowsSlot(&decoded).ColPos)
+	require.True(t, proto.Equal(witness, stringDomainWitness(&decoded)))
+	require.True(t, regexpBinaryCastOperand(&decoded))
+	require.Equal(t, int32(8), regexpDeclaredStringType(&decoded).Width)
+	typ, _, _, err := preparedExecutionExprType(t.Context(), &decoded, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.T_binary, typ.Oid)
+}
+
+func TestTextRowsWindowPassthrough(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	mp := proc.Mp()
+	input := batch.NewWithSize(3)
+	input.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2, 3}, nil, mp)
+	input.Vecs[1] = testutil.MakeVarcharVector([]string{"中a", "", ""}, []uint64{1, 2}, mp)
+	input.Vecs[2] = testutil.MakeVarcharVector([]string{"xy", "中a", ""}, []uint64{2}, mp)
+	input.SetRowCount(3)
+	t.Cleanup(func() { input.Clean(mp) })
+	project := func(n *Node, in *batch.Batch) *batch.Batch {
+		t.Helper()
+		execs, _, err := colexec.NewProjectionExecutors(proc, n.ProjectList, nil)
+		require.NoError(t, err)
+		out := batch.NewWithSize(len(execs))
+		out.SetRowCount(in.RowCount())
+		for i, e := range execs {
+			t.Cleanup(e.Free)
+			out.Vecs[i], err = e.Eval(proc, []*batch.Batch{in}, nil)
+			require.NoError(t, err)
+		}
+		return out
+	}
+	for _, extra := range []string{"", ",row_number() over(order by k)"} {
+		sql := "select k,hex(x),char_length(x),hex(left(x,1))" + extra + " from (select n_nationkey k," + mixedCoalesce + " x from nation)d"
+		q := buildTextDomainPlan(t, sql).GetQuery()
+		root := q.Nodes[q.Steps[0]]
+		child := q.Nodes[root.Children[0]]
+		var projected *batch.Batch
+		if extra == "" {
+			projected = project(child, input)
+		} else {
+			require.Equal(t, planpb.Node_WINDOW, child.NodeType)
+			rows := project(q.Nodes[child.Children[0]], input)
+			// For this ordered input k is exactly ROW_NUMBER. Append it
+			// where WINDOW writes its result, after all input columns.
+			rows.Vecs = append(rows.Vecs, input.Vecs[0])
+			projected = project(child, rows)
+		}
+		out := project(root, projected)
+		require.Equal(t, []int64{2, 4}, vector.MustFixedColWithTypeCheck[int64](out.Vecs[2])[:2], sql)
+		for i, first := range []string{"E4B8AD", "E4"} {
+			require.Equal(t, "E4B8AD61", out.Vecs[1].GetStringAt(i))
+			require.Equal(t, first, out.Vecs[3].GetStringAt(i))
+		}
+		for _, v := range out.Vecs[1:4] {
+			require.True(t, v.IsNull(2))
+		}
+		if extra != "" {
+			require.Equal(t, []int64{1, 2, 3}, vector.MustFixedColWithTypeCheck[int64](out.Vecs[4]))
+		}
+	}
+}
+
+func TestTextRowsWindowSpecs(t *testing.T) {
+	const from = " from (select n_nationkey k," + mixedCoalesce + " x from nation)d"
+	q := buildTextDomainPlan(t, "select k,hex(x),char_length(x),"+
+		"max(char_length(x)) over(partition by char_length(x) order by char_length(x))"+from).GetQuery()
+	root := q.Nodes[q.Steps[0]]
+	win := q.Nodes[root.Children[0]]
+	require.Equal(t, planpb.Node_WINDOW, win.NodeType)
+	input := q.Nodes[win.Children[0]]
+	spec := win.WinSpecList[0].GetW()
+	for _, expr := range []*Expr{spec.WindowFunc, spec.PartitionBy[0], spec.OrderBy[0].Expr} {
+		consumer := findConsumer(expr, "char_length")
+		require.NotNil(t, consumer)
+		slot := function.TextRowsSlot(consumer.GetF().Args[0])
+		require.NotNil(t, slot)
+		require.Equal(t, int32(types.T_bool), input.ProjectList[slot.ColPos].Typ.Id)
+	}
+
+	// Simple column keys enable window fusion. Both results must move
+	// together when the outer CHAR_LENGTH widens the window input.
+	const w = " over(partition by k order by k rows unbounded preceding)"
+	q = buildTextDomainPlan(t, "select k,hex(x),char_length(x),min(k)"+w+",max(k)"+w+from).GetQuery()
+	root = q.Nodes[q.Steps[0]]
+	win = q.Nodes[root.Children[0]]
+	require.Equal(t, planpb.Node_WINDOW, win.NodeType)
+	require.Len(t, win.WinSpecList, 2)
+	input = q.Nodes[win.Children[0]]
+	require.Len(t, input.ProjectList, 3)
+	for i := range win.WinSpecList {
+		result := win.ProjectList[2+i].GetCol()
+		require.Equal(t, int32(-1), result.RelPos)
+		require.Equal(t, int32(len(input.ProjectList)+i), result.ColPos)
+	}
+}
+
+func TestTextRowsSingletonGroup(t *testing.T) {
+	for _, tc := range []struct {
+		where  string
+		single bool
+	}{
+		{"", false},
+		{" where n_regionkey = 1", false},
+		{" where n_nationkey = 1", true},
+	} {
+		const blob = "coalesce(n_name,cast(n_comment as binary))"
+		sub := "(select " + blob + " from nation" + tc.where + " group by " + blob + ")"
+		bound := buildTextDomainPlan(t, "select hex(left("+sub+",1))")
+		root := rootProjection(t, bound)[0]
+		q := bound.GetQuery()
+		require.Equal(t, !tc.single, planSubtreeHasNodeType(q, q.Steps[0], planpb.Node_AGG), sub)
+		if tc.single {
+			require.NotNil(t, findConsumer(root, "coalesce"))
+			require.Equal(t, int32(8), root.Typ.Width)
+		} else {
+			require.Nil(t, findConsumer(root, "coalesce"))
+			require.Equal(t, int32(2), root.Typ.Width)
+		}
 	}
 }

@@ -379,8 +379,8 @@ func newExpressionExecutorsWithBindings(
 	executors = make([]ExpressionExecutor, len(planExprs))
 	for i := range executors {
 		buildCtx := &expressionExecutorBuildContext{jsonBindings: bindings}
-		src := planExprs[i].GetPreparedNumeric().GetStringDomainSource().GetCol()
-		if src != nil && src.RelPos == function.TextRowsSibling && planExprs[i].GetLit() != nil && planExprs[i].Typ.Id == int32(types.T_bool) {
+		src := function.TextRowsSlot(planExprs[i])
+		if src != nil && planExprs[i].GetLit() != nil && planExprs[i].Typ.Id == int32(types.T_bool) {
 			if src.ColPos >= 0 && int(src.ColPos) < i {
 				executors[i] = &textRowsProjection{
 					source: executors[src.ColPos],

@@ -19,6 +19,14 @@ select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binar
 -- A scalar LIMIT preserves the selected domain even when the projected result is BLOB.
 select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as text_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 2 limit 1), 1)) as binary_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 3 limit 1), 1)) as null_h;
 
+-- Window passthrough preserves the same bytes, character count and prefix.
+select id, hex(x) as whole, char_length(x) as chars, hex(left(x, 1)) as first_h from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+select id, hex(x) as whole, char_length(x) as chars, hex(left(x, 1)) as first_h, row_number() over (order by id) as rn from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+-- Exercise window arguments and both kinds of window keys.
+select id, max(char_length(x)) over (partition by id) as chars, row_number() over (partition by char_length(x) order by id) as part_n, row_number() over (order by char_length(x) desc, id) as sort_n from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+-- Both fused window results follow the widened child projection.
+select id, char_length(x) as chars, min(id) over w as lo, max(id) over w as hi from (select id, coalesce(txt, bin) as x from coalesce_left) d window w as (partition by mod(id, 2) order by id rows unbounded preceding) order by id;
+
 -- Check the volatile projection against its own value on every row.
 select count(*) as sampled, count(case when (whole = '' and first = '') or (whole = 'E4B8AD61' and first = 'E4B8AD') then 1 end) as consistent from (select hex(x) as whole, hex(left(x, 1)) as first from (select repeat(coalesce(txt, cast(bin as binary)), if(rand() < 0.5, 0, 1)) x from coalesce_left cross join generate_series(1, 64) g where id = 1) d) pairs;
 -- A nested consumer in a predicate must run before selecting its enclosing arm.
@@ -330,9 +338,13 @@ create table singleton_domains (id int primary key, txt varchar(16), bin varbina
 insert into singleton_domains values (1, '你a', null);
 select char_length((select coalesce(txt, bin) from singleton_domains group by coalesce(txt, bin))),
        hex(left((select coalesce(txt, bin) from singleton_domains group by coalesce(txt, bin)), 1));
--- Grouped output is binary even for a single qualifying key.
+-- #33016 A primary-key equality proves the scalar GROUP BY can be eliminated.
 select char_length((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin))),
        hex(left((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin)), 1));
+insert into singleton_domains values (2, null, X'E4BDA061');
+select char_length((select coalesce(txt, bin) from singleton_domains where id = 2 group by coalesce(txt, bin))) as byte_len,
+       hex(left((select coalesce(txt, bin) from singleton_domains where id = 2 group by coalesce(txt, bin)), 1)) as byte_h,
+       char_length((select coalesce(txt, bin) from singleton_domains where id = 3 group by coalesce(txt, bin))) as empty_len;
 drop table singleton_domains;
 -- Consuming a conditional declaration preserves its bounded binary family.
 create table declared_conditional_slice as

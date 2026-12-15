@@ -15,6 +15,7 @@
 package colexec
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -172,7 +173,7 @@ func TestTextRowsProjectionRoundTrip(t *testing.T) {
 	repeat := bindTestFunction(t, proc, "repeat", value, one)
 	hidden := makePlan2BoolConstExprWithType(false)
 	sibling := col(types.T_bool.ToType(), 0)
-	sibling.GetCol().RelPos = function.TextRowsSibling
+	sibling.GetCol().RelPos = function.TextRowsRef
 	hidden.PreparedNumeric = &plan.PreparedNumericMetadata{StringDomainSource: sibling}
 	execs, _, err := NewProjectionExecutors(proc, []*plan.Expr{repeat, hidden}, nil)
 	require.NoError(t, err)
@@ -212,7 +213,9 @@ func TestTextRowsProjectionRoundTrip(t *testing.T) {
 	require.NoError(t, decoded.UnmarshalBinaryWithAnyMp(data, mp))
 	defer decoded.Clean(mp)
 	src := col(*decoded.Vecs[0].GetType(), 0)
-	src.PreparedNumeric = &plan.PreparedNumericMetadata{StringDomainSource: col(types.T_bool.ToType(), 1)}
+	mask := col(types.T_bool.ToType(), 1)
+	mask.GetCol().RelPos = function.TextRowsRef
+	src.PreparedNumeric = &plan.PreparedNumericMetadata{StringDomainSource: mask}
 	left := bindTestFunction(t, proc, "left", src, one)
 	consumer, err := NewExpressionExecutor(proc, left)
 	require.NoError(t, err)
@@ -249,4 +252,37 @@ func TestTextRowsProjectionRoundTrip(t *testing.T) {
 		frame.Close()
 	}
 	require.Zero(t, budget.Used())
+}
+
+func TestTextKernelRestoresBinaryArgument(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	literal, err := NewExpressionExecutor(proc, binaryLiteralTestText("a", true))
+	require.NoError(t, err)
+	defer literal.Free()
+	input, err := literal.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+	require.NoError(t, err)
+	args := []*vector.Vector{input}
+	out := vector.NewFunctionResultWrapper(types.T_varbinary.ToType(), proc.Mp())
+	defer out.Free()
+	require.NoError(t, out.PreExtendAndReset(1))
+	typ := *out.GetResultVector().GetType()
+	e := &FunctionExpressionExecutor{
+		parameterExecutor: []ExpressionExecutor{literal},
+		parameterResults:  args,
+	}
+	e.publishArgumentIsBin(out)
+	require.True(t, out.ArgumentIsBin(0))
+	for _, failure := range []error{errors.New("kernel failure"), nil} {
+		e.evalFn = func(params []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, n int) error {
+			require.False(t, result.ArgumentIsBin(0))
+			require.NotSame(t, input, params[0])
+			require.Equal(t, types.T_varchar, result.GetResultVector().GetType().Oid)
+			return failure
+		}
+		require.ErrorIs(t, e.runTextKernel(args, out, proc, 1), failure)
+		require.True(t, e.argumentIsBin[0])
+		require.True(t, out.ArgumentIsBin(0))
+		require.Same(t, input, args[0])
+		require.Equal(t, typ, *out.GetResultVector().GetType())
+	}
 }

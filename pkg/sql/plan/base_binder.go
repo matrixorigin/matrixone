@@ -8494,7 +8494,7 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 	// DISTINCT, windows and set reconciliation own their declarations even
 	// inside a scalar query; only its row-selection boundary is transparent.
 	if isPreparedSetOperationNode(node.NodeType) || scope != nil && (scope.isDistinct || len(scope.windows) > 0 ||
-		len(scope.groups) > 0 && (expr.GetSub() != nil || scope == scalarScope) && !b.scalarGroupHasSingleInputRow(scope)) {
+		len(scope.groups) > 0 && (expr.GetSub() != nil || scope == scalarScope) && !b.builder.scalarGroupHasSingleInputRow(scope)) {
 		return true
 	}
 	if expr.GetSub() != nil {
@@ -8542,15 +8542,15 @@ func (builder *QueryBuilder) queryBlockOwnsStringDeclaration(node *Node, scope *
 
 // A scalar GROUP BY can disappear when its direct scan is fixed to at most
 // one row. Reuse strict physical key proofs, not GROUP BY's logical FD cache.
-func (b *baseBinder) scalarGroupHasSingleInputRow(scope *BindContext) bool {
+func (builder *QueryBuilder) scalarGroupHasSingleInputRow(scope *BindContext) bool {
 	if !scope.fullGroupByInputReady || len(scope.bindings) != 1 || scope.groupingFuncAllowed {
 		return false
 	}
 	binding := scope.bindings[0]
-	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
+	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(builder.qry.Nodes) {
 		return false
 	}
-	scan := b.builder.qry.Nodes[binding.nodeId]
+	scan := builder.qry.Nodes[binding.nodeId]
 	if scan == nil || scan.NodeType != plan.Node_TABLE_SCAN || len(scan.BindingTags) != 1 || scan.BindingTags[0] != binding.tag {
 		return false
 	}
@@ -8795,8 +8795,8 @@ func (c *stringDomainWitnessCollector) collectResult(expr *Expr, visited map[*Ex
 		return
 	}
 	visited[expr] = struct{}{}
-	if metadata := expr.GetPreparedNumeric(); expr.GetF() == nil && metadata != nil && metadata.StringDomainSource != nil {
-		c.collectResult(metadata.StringDomainSource, visited, declaration)
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
+		c.collectResult(source, visited, declaration)
 		return
 	}
 	if expr.GetP() != nil || expr.GetV() != nil {
@@ -8863,7 +8863,7 @@ func (c *stringDomainWitnessCollector) collectResult(expr *Expr, visited map[*Ex
 		return
 	}
 	if declaration && name == "case" {
-		if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+		if source := stringDomainWitness(expr); source != nil {
 			c.collectResult(source, visited, declaration)
 			return
 		}
@@ -8967,7 +8967,7 @@ func preparedExprStringDomainDependsOnRuntime(expr *plan.Expr) bool {
 	}
 	// Real functions keep runtime dependencies in Args; their metadata is
 	// only a local declaration, not another dependency tree.
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); expr.GetF() == nil && source != nil {
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
 		return preparedExprStringDomainDependsOnRuntime(source)
 	}
 	return expr.GetP() != nil || expr.GetV() != nil ||
@@ -8998,7 +8998,7 @@ func preparedFunctionStringDomainDependsOnRuntimeParam(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); expr.GetF() == nil && source != nil {
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
 		return preparedExprStringDomainDependsOnRuntime(source)
 	}
 	fn := expr.GetF()
@@ -11588,8 +11588,8 @@ func possibleStringDomainsForExpr(expr *plan.Expr) uint8 {
 		return domains
 	}
 
-	if metadata := expr.GetPreparedNumeric(); expr.GetF() == nil && metadata != nil && metadata.StringDomainSource != nil {
-		sourceDomains := possibleStringDomainsForExpr(metadata.StringDomainSource)
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
+		sourceDomains := possibleStringDomainsForExpr(source)
 		if sourceDomains != 0 {
 			return sourceDomains
 		}

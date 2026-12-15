@@ -195,6 +195,12 @@ func textViewType(typ types.Type) types.Type {
 // Only the kernel sees the text view. The output OID also controls byte
 // limits in the padding, INSERT and QUOTE kernels.
 func (e *FunctionExpressionExecutor) runTextKernel(params []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, n int) error {
+	e.publishArgumentIsBin(result)
+	if result.ArgumentIsBin(0) {
+		saved := e.argumentIsBin[0]
+		defer func() { e.argumentIsBin[0] = saved }()
+		e.argumentIsBin[0] = false
+	}
 	input := params[0]
 	view := *input
 	view.SetType(textViewType(*input.GetType()))
@@ -206,10 +212,6 @@ func (e *FunctionExpressionExecutor) runTextKernel(params []*vector.Vector, resu
 		params[0] = input
 		out.SetType(typ)
 	}()
-	e.publishArgumentIsBin(result)
-	if result.ArgumentIsBin(0) {
-		e.argumentIsBin[0] = false
-	}
 	return e.evalFn(params, result, proc, n)
 }
 
@@ -338,9 +340,8 @@ type textRowColumn struct {
 }
 
 func projectedTextColumn(expr *plan.Expr, typ types.Type) *plan.ColRef {
-	src := expr.GetPreparedNumeric().GetStringDomainSource()
-	if src != nil && src.Typ.Id == int32(types.T_bool) && types.StaticStringDomain(typ) == types.StringDomainBinary {
-		return src.GetCol()
+	if types.StaticStringDomain(typ) == types.StringDomainBinary {
+		return function.TextRowsSlot(expr)
 	}
 	return nil
 }

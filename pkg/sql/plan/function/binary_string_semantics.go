@@ -160,6 +160,14 @@ func TextRowSource(expr *plan.Expr) bool {
 	return false
 }
 
-// TextRowsSibling addresses an earlier output of the current projection
-// inside a hidden BOOL's StringDomainSource, never an input batch.
-const TextRowsSibling int32 = -4
+// TextRowsRef is a physical BOOL slot, never an SQL declaration. A hidden
+// projection reads a sibling, a column reads the slot in its own input.
+const TextRowsRef int32 = -4
+
+func TextRowsSlot(expr *plan.Expr) *plan.ColRef {
+	src := expr.GetPreparedNumeric().GetStringDomainSource()
+	if col := src.GetCol(); col != nil && col.RelPos == TextRowsRef && src.Typ.Id == int32(types.T_bool) {
+		return col
+	}
+	return nil
+}
