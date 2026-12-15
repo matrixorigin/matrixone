@@ -3434,7 +3434,7 @@ var supportedStringBuiltIns = []FuncNew{
 
 	compressionBuiltin(COMPRESS, Compress),
 	compressionBuiltin(COMPRESS_V2, CompressV2),
-	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),
+	compressionBuiltin(UNCOMPRESS_V2, Uncompress),
 
 	// uncompress
 	{
