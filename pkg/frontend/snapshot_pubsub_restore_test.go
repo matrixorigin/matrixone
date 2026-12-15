@@ -114,11 +114,11 @@ func TestRestorePublicationsRejectsMissingTarget(t *testing.T) {
 	bh.init()
 	bh.sql2result[getAccountIdNamesSql] = newMrsForRestoreStringRows(nil, nil)
 	pub := &pubsub.PubInfo{PubAccountId: 1, PubAccountName: "publisher", PubName: "p"}
-	require.ErrorContains(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}), "target account publisher does not exist")
+	require.ErrorContains(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}, nil), "target account publisher does not exist")
 	require.Equal(t, []string{getAccountIdNamesSql}, bh.executedSQLs)
 	failure := errors.New("account lookup failed")
 	bh.sql2err[getAccountIdNamesSql] = failure
-	require.ErrorIs(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}), failure)
+	require.ErrorIs(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}, nil), failure)
 }
 
 // Test_recreatePublicationsAfterDbRestoreTS pins #30610: a snapshot-time
