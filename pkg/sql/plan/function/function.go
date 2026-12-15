@@ -110,7 +110,7 @@ func GetFunctionIsVolatileOrRealTimeRelatedByName(name string) bool {
 		return false
 	}
 	for _, ov := range allSupportedFunctions[fid].Overloads {
-		if ov.volatile || ov.IsRealTimeRelated() {
+		if ov.volatile || ov.noFold || ov.IsRealTimeRelated() {
 			return true
 		}
 	}
@@ -561,8 +561,10 @@ type overload struct {
 	// TODO: there is not a good place to use that in plan now. the attribute is not effective.
 	cannotParallel bool
 
-	// if true, overload cannot be folded
+	// Repeated calls with identical inputs may differ or have observable effects.
 	volatile bool
+	// A stable overload that retains the legacy folding and schema restrictions.
+	noFold bool
 	// Depends on execution-session settings while remaining deterministic
 	// within a statement. Schema admission is independent of this flag.
 	sessionDependent bool
@@ -574,7 +576,15 @@ type overload struct {
 }
 
 func (ov *overload) CannotFold() bool {
-	return ov.volatile || ov.sessionDependent
+	return ov.volatile || ov.noFold || ov.sessionDependent
+}
+
+// RepeatableWithinStatement checks the call itself. The planner must also
+// check its arguments, including those of otherwise stable conversions.
+func RepeatableWithinStatement(overloadID int64) bool {
+	ov, ok := GetFunctionByIdWithoutError(overloadID)
+	fid, _ := DecodeOverloadID(overloadID)
+	return ok && !ov.volatile && !HasExecutionSideEffects(fid)
 }
 
 func (ov *overload) IsRealTimeRelated() bool {
@@ -584,7 +594,7 @@ func (ov *overload) IsRealTimeRelated() bool {
 // InvalidInSchema is the DDL admission policy, distinct from evaluation
 // volatility so definitions accepted by a released version remain replayable.
 func (ov *overload) InvalidInSchema() bool {
-	return (ov.volatile || ov.realTimeRelated) && !ov.allowInSchema
+	return (ov.volatile || ov.noFold || ov.realTimeRelated) && !ov.allowInSchema
 }
 
 func (ov *overload) IsAgg() bool {

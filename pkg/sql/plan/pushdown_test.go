@@ -549,6 +549,28 @@ func TestLeftJoinOrFilterWithAndKeepsLeftJoin(t *testing.T) {
 	require.Len(t, cantPushdown, 1)
 }
 
+func TestJoinKeysKeepStatementStableFunctions(t *testing.T) {
+	for _, key := range []string{
+		"datediff(o.o_orderdate, '2000-01-01') = n.n_nationkey",
+		"inet_aton(o.o_clerk) = n.n_nationkey",
+		"unix_timestamp(o.o_orderdate) = n.n_nationkey",
+	} {
+		t.Run(key, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t,
+				"select count(*) from tpch.orders o join tpch.nation n on "+key)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			node := q.Nodes[q.Steps[0]]
+			for len(node.Children) == 1 {
+				node = q.Nodes[node.Children[0]]
+			}
+			require.Equal(t, plan.Node_JOIN, node.NodeType)
+			require.Len(t, node.OnList, 1, "the equality must not become a filter over a cross join")
+			require.Equal(t, "=", node.OnList[0].GetF().GetFunc().GetObjName())
+		})
+	}
+}
+
 func TestJoinPushdownRetainsListJoinCondition(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)

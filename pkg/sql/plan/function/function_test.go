@@ -792,12 +792,31 @@ func TestGetFunctionIsVolatileOrRealTimeRelatedByName(t *testing.T) {
 	assert.False(t, GetFunctionIsVolatileOrRealTimeRelatedByName("unknown_function"))
 }
 
+func TestStatementRepeatabilityDoesNotEnableFolding(t *testing.T) {
+	for _, fid := range []int32{
+		CONVERT, CHARSET, COLLATION, DATEDIFF, CAST_NANO_TO_TIMESTAMP, UNIX_TIMESTAMP,
+		INET_ATON, INET_NTOA, INET6_ATON, INET6_NTOA, IS_IPV4, IS_IPV6, IS_IPV4_COMPAT, IS_IPV4_MAPPED,
+	} {
+		for index, ov := range allSupportedFunctions[fid].Overloads {
+			id := EncodeOverloadID(fid, int32(index))
+			// UNIX_TIMESTAMP() reads the clock, while its conversions use the input.
+			want := fid != UNIX_TIMESTAMP || len(ov.args) > 0
+			require.Equalf(t, want, RepeatableWithinStatement(id), "function %d overload %d", fid, index)
+			require.True(t, ov.CannotFold())
+			require.True(t, ov.InvalidInSchema())
+		}
+	}
+	require.False(t, RepeatableWithinStatement(EncodeOverloadID(RANDOM, 0)))
+	require.False(t, RepeatableWithinStatement(-1))
+}
+
 func TestEffectfulBuiltinsAreNeverFoldable(t *testing.T) {
 	for id, hasEffect := range executionEffectIDs {
 		if !hasEffect {
 			continue
 		}
 		for index, overload := range allSupportedFunctions[id].Overloads {
+			require.False(t, RepeatableWithinStatement(EncodeOverloadID(int32(id), int32(index))))
 			require.Truef(t, overload.CannotFold(), "effectful function %d overload %d", id, index)
 		}
 	}

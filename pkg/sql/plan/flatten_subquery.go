@@ -503,6 +503,14 @@ func (builder *QueryBuilder) expressionHasVaryingScalarSubquery(expr *plan.Expr)
 // scalarResultMayChangeWhenRepeated reports whether evaluating the same row
 // again could change the result or repeat a side effect.
 func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
+	return scalarMayVary(expr, func(id int64) bool {
+		ov, ok := function.GetFunctionByIdWithoutError(id)
+		fid, _ := function.DecodeOverloadID(id)
+		return ok && !ov.CannotFold() && !function.HasExecutionSideEffects(fid)
+	})
+}
+
+func scalarMayVary(expr *plan.Expr, repeatable func(int64) bool) bool {
 	if expr == nil {
 		return true
 	}
@@ -518,7 +526,7 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 	case *plan.Expr_T:
 		return item.T == nil
 	case *plan.Expr_Lit:
-		return item.Lit == nil || (item.Lit.Src != nil && scalarResultMayChangeWhenRepeated(item.Lit.Src))
+		return item.Lit == nil || (item.Lit.Src != nil && scalarMayVary(item.Lit.Src, repeatable))
 	case *plan.Expr_Vec:
 		// Constant IN lists can be encoded as an immutable literal vector.
 		return item.Vec == nil
@@ -527,7 +535,7 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 			return true
 		}
 		for _, arg := range item.List.List {
-			if scalarResultMayChangeWhenRepeated(arg) {
+			if scalarMayVary(arg, repeatable) {
 				return true
 			}
 		}
@@ -538,22 +546,11 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 		if mysqlSpecialDisplayColumn(expr) != nil {
 			return false
 		}
-		// CannotFold covers per-evaluation changes. IsRealTimeRelated only
-		// prevents PREPARE-time folding; statement-stable results such as NOW()
-		// remain reusable for the same row within the statement.
-		if item.F == nil || item.F.Func == nil {
-			return true
-		}
-		overload, ok := function.GetFunctionByIdWithoutError(item.F.Func.Obj)
-		if !ok || overload.CannotFold() {
-			return true
-		}
-		functionID, _ := function.DecodeOverloadID(item.F.Func.Obj)
-		if function.HasExecutionSideEffects(functionID) {
+		if item.F == nil || item.F.Func == nil || !repeatable(item.F.Func.Obj) {
 			return true
 		}
 		for _, arg := range item.F.Args {
-			if scalarResultMayChangeWhenRepeated(arg) {
+			if scalarMayVary(arg, repeatable) {
 				return true
 			}
 		}

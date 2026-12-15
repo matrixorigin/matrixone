@@ -78,6 +78,10 @@ func splitPushdownFilters(node *plan.Node, filters []*plan.Expr) (push, keep []*
 	return push, keep
 }
 
+func joinPredicateMayVary(expr *plan.Expr) bool {
+	return scalarMayVary(expr, function.RepeatableWithinStatement)
+}
+
 func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr, separateNonEquiConds bool) (int32, []*plan.Expr) {
 	originalNodeID := nodeID
 	// Record before pushdownFilters
@@ -311,7 +315,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				conj := splitPlanConjunction(applyDistributivity(builder.GetContext(), cond))
 				for _, conjElem := range conj {
 					side := getJoinSideForPushdown(conjElem, leftTags, rightTags, markTag)
-					if side&JoinSideLeft == 0 && !scalarResultMayChangeWhenRepeated(conjElem) {
+					if side&JoinSideLeft == 0 && !joinPredicateMayVary(conjElem) {
 						rightPushdown = append(rightPushdown, conjElem)
 					} else {
 						newOnList = append(newOnList, conjElem)
@@ -327,7 +331,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		var postJoin []*plan.Expr
 		joinSides := make([]int8, 0, len(filters))
 		for _, filter := range filters {
-			if scalarResultMayChangeWhenRepeated(filter) {
+			if joinPredicateMayVary(filter) {
 				postJoin = append(postJoin, filter)
 				continue
 			}
@@ -463,7 +467,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 				for _, cond := range node.OnList {
 					joinSide := getJoinSideForPushdown(cond, leftTags, rightTags, markTag)
-					if joinSide == JoinSideRight && !scalarResultMayChangeWhenRepeated(cond) {
+					if joinSide == JoinSideRight && !joinPredicateMayVary(cond) {
 						rightPushdown = append(rightPushdown, cond)
 					} else {
 						newOnList = append(newOnList, cond)
@@ -705,7 +709,7 @@ func (builder *QueryBuilder) rejectsNullExtendedRightSide(
 	if separateNonEquiConds {
 		joinSide = getJoinSideWithOuterScope
 	}
-	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight || scalarResultMayChangeWhenRepeated(filter) {
+	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight || joinPredicateMayVary(filter) {
 		return false
 	}
 	if f := filter.GetF(); f != nil {

@@ -387,7 +387,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar, types.T_varchar},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -9342,7 +9342,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{
 				overloadId: 0,
-				volatile:   true, // TODO: why true.
+				noFold:     true,
 				args:       []types.T{types.T_date, types.T_date},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -10750,7 +10750,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			},
 			{
 				overloadId: 1,
-				volatile:   true,
+				noFold:     true,
 				args:       []types.T{types.T_timestamp},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -10761,7 +10761,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			},
 			{
 				overloadId: 2,
-				volatile:   true,
+				noFold:     true,
 				args:       []types.T{types.T_varchar, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -10772,7 +10772,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			},
 			{
 				overloadId: 3,
-				volatile:   true,
+				noFold:     true,
 				args:       []types.T{types.T_varchar, types.T_decimal128},
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_decimal128, 38, 6)
@@ -12256,7 +12256,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12279,7 +12279,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12302,7 +12302,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varbinary.ToType()
@@ -12314,7 +12314,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      1,
 				args:            []types.T{types.T_char},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varbinary.ToType()
@@ -12326,7 +12326,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      2,
 				args:            []types.T{types.T_text},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varbinary.ToType()
@@ -12349,7 +12349,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varbinary},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12361,7 +12361,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      1,
 				args:            []types.T{types.T_binary},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12373,7 +12373,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      2,
 				args:            []types.T{types.T_blob},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12396,7 +12396,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
@@ -12408,7 +12408,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      1,
 				args:            []types.T{types.T_char},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
@@ -12420,7 +12420,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      2,
 				args:            []types.T{types.T_text},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
@@ -12443,7 +12443,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_uint64},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12455,7 +12455,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      1,
 				args:            []types.T{types.T_uint32},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12467,7 +12467,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      2,
 				args:            []types.T{types.T_int64},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12479,7 +12479,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      3,
 				args:            []types.T{types.T_int32},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -12521,7 +12521,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12533,7 +12533,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      1,
 				args:            []types.T{types.T_char},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12545,7 +12545,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      2,
 				args:            []types.T{types.T_text},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12568,7 +12568,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12580,7 +12580,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      1,
 				args:            []types.T{types.T_char},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12592,7 +12592,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      2,
 				args:            []types.T{types.T_text},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12615,7 +12615,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varbinary},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12627,7 +12627,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      1,
 				args:            []types.T{types.T_binary},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12639,7 +12639,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      2,
 				args:            []types.T{types.T_blob},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12662,7 +12662,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varbinary},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12674,7 +12674,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      1,
 				args:            []types.T{types.T_binary},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -12686,7 +12686,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      2,
 				args:            []types.T{types.T_blob},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
@@ -14093,7 +14093,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_int64},
-				volatile:        true,
+				noFold:          true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
