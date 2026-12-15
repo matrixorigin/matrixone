@@ -173,9 +173,7 @@ func (lp *localLockTableProxy) lock(
 			// canceled waiter must not remove that leader or a later attempt.
 			lp.mu.Lock()
 			if i := slices.Index(v.waiters, w); i >= 0 {
-				v.txns = slices.Delete(v.txns, i, i+1)
-				v.waiters = slices.Delete(v.waiters, i, i+1)
-				v.cbs = slices.Delete(v.cbs, i, i+1)
+				v.removeAt(i)
 			}
 			lp.mu.Unlock()
 			cb(pb.Result{}, value.err)
@@ -188,9 +186,18 @@ func (lp *localLockTableProxy) lock(
 	lp.mu.Unlock()
 	err := txn.lockAdded(bind.Group, bind, rows, lp.logger)
 	if err != nil {
+		// A concurrent unlock may already have handed this row to the
+		// follower, even if the owner's reply was lost. A bare remote unlock
+		// would then release the lock underneath surviving local sharers.
 		lp.mu.Lock()
-		v.removeOne(txn)
+		representative := lp.isRemoteHolderLocked(key, txn.txnID) || lp.isPendingRemoteHolderLocked(key, txn.txnID)
+		keep := v.rollbackRegistration(txn, representative)
 		lp.mu.Unlock()
+		if keep {
+			// A single-row append can fail only on a full ledger. Preserve
+			// the row for proxy unlock without accepting the failed request.
+			h.tableKeys[bind.Table].appendSegments(rows)
+		}
 	}
 	cb(r, err)
 }
@@ -431,10 +438,6 @@ func (s *sharedOps) done(
 	err error,
 	logger *log.MOLogger,
 ) {
-	var leaderTxnID []byte
-	if len(s.txns) > 0 {
-		leaderTxnID = s.txns[0].txnID
-	}
 	kept := 0
 	for idx, cb := range s.cbs {
 		retain := err == nil
@@ -443,9 +446,9 @@ func (s *sharedOps) done(
 		} else if s.waiters[idx] != nil {
 			waiterErr := err
 			// A shared operation's leader may be fenced while other transactions
-			// remain valid. Only the leader can receive its terminal error.
+			// remain valid. The fence applies to every call by the leader's transaction.
 			if moerr.IsLockTableBindChangedForFencedTxn(waiterErr) &&
-				!bytes.Equal(s.txns[idx].txnID, leaderTxnID) {
+				s.txns[idx] != s.txns[0] {
 				waiterErr = ErrLockTableBindChanged
 			}
 			// Cancellation may win before the waiting goroutine can
@@ -539,17 +542,24 @@ func (s *sharedOps) remove(txn *activeTxn) bool {
 	return found
 }
 
-// removeOne drops one duplicate registration after bookkeeping fails, preserving
-// the transaction's existing holder entry for the row.
-func (s *sharedOps) removeOne(txn *activeTxn) bool {
-	for idx := len(s.txns) - 1; idx >= 0; idx-- {
-		if s.txns[idx] != txn {
+// rollbackRegistration returns true if this is the representative's only
+// registration and the transaction must record the row for handoff.
+func (s *sharedOps) rollbackRegistration(txn *activeTxn, representative bool) bool {
+	for i := len(s.txns) - 1; i >= 0; i-- {
+		if s.txns[i] != txn {
 			continue
 		}
-		s.txns = slices.Delete(s.txns, idx, idx+1)
-		s.waiters = slices.Delete(s.waiters, idx, idx+1)
-		s.cbs = slices.Delete(s.cbs, idx, idx+1)
-		return true
+		if representative && !slices.Contains(s.txns[:i], txn) {
+			return true
+		}
+		s.removeAt(i)
+		break
 	}
 	return false
+}
+
+func (s *sharedOps) removeAt(i int) {
+	s.txns = slices.Delete(s.txns, i, i+1)
+	s.waiters = slices.Delete(s.waiters, i, i+1)
+	s.cbs = slices.Delete(s.cbs, i, i+1)
 }

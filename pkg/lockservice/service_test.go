@@ -7782,6 +7782,10 @@ func TestSharedProxyRejectedLeaderFenceAfterDrain(t *testing.T) {
 	testSharedProxyAfterDrain(t, []byte("first"), []byte("second"), true)
 }
 
+func TestSharedProxySameTxnFenceAfterDrain(t *testing.T) {
+	testSharedProxyAfterDrain(t, []byte("shared"), []byte("shared"), true)
+}
+
 func TestSharedProxyBookkeepingFailurePreservesEarlierHolder(t *testing.T) {
 	runLockServiceTestsWithAdjustConfig(t, []string{"owner", "peer"}, 10*time.Second, func(_ *lockTableAllocator, services []*service) {
 		owner, peer := services[0], services[1]
@@ -7846,6 +7850,11 @@ func TestSharedProxyBookkeepingFailurePreservesEarlierHolder(t *testing.T) {
 			ops := proxy.mu.holders[string(rows[3])]
 			return ops != nil && len(ops.txns) == 2
 		}, time.Second, time.Millisecond)
+		// Fill beta's real ledger without making it a remote representative.
+		for range 4 {
+			_, err = peer.Lock(ctx, table, rows[:1], beta, shared)
+			require.NoError(t, err)
+		}
 		start("beta follower", beta)
 		require.Eventually(t, func() bool {
 			proxy.mu.Lock()
@@ -7853,31 +7862,59 @@ func TestSharedProxyBookkeepingFailurePreservesEarlierHolder(t *testing.T) {
 			ops := proxy.mu.holders[string(rows[3])]
 			return ops != nil && len(ops.txns) == 3
 		}, time.Second, time.Millisecond)
-		close(release)
-		outcomes := make(map[string]error, 3)
-		for range 3 {
-			r := <-results
-			outcomes[r.id] = r.err
+		// Delay only beta's bookkeeping until the owner has transferred
+		// the grant. No errors are injected into either lock request.
+		betaTxn := peer.activeTxnHolder.getActiveTxn(beta, false, "")
+		gamma, writer := []byte("gamma"), []byte("writer")
+		checkHolder := func(id []byte) {
+			t.Helper()
+			holder, held, err := owner.GetLockHolder(ctx, table, rows[3], shared)
+			require.NoError(t, err)
+			require.True(t, held)
+			require.Equal(t, id, holder.TxnID)
 		}
-		require.NoError(t, outcomes["alpha leader"])
-		require.True(t, moerr.IsMoErrCode(outcomes["alpha follower"], moerr.ErrLockNeedUpgrade), "%v", outcomes["alpha follower"])
-		require.NoError(t, outcomes["beta follower"])
-
-		require.NoError(t, peer.Unlock(ctx, alpha, timestamp.Timestamp{}))
-		holder, held, err := peer.GetLockHolder(ctx, table, rows[3], shared)
-		require.NoError(t, err)
-		require.True(t, held)
-		require.Equal(t, beta, holder.TxnID)
-
+		next := func() outcome {
+			t.Helper()
+			select {
+			case r := <-results:
+				return r
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+				return outcome{}
+			}
+		}
+		func() {
+			betaTxn.Lock()
+			defer betaTxn.Unlock()
+			close(release)
+			for range 2 {
+				r := next()
+				if r.id == "alpha leader" {
+					require.NoError(t, r.err)
+				} else {
+					require.Equal(t, "alpha follower", r.id)
+					require.True(t, moerr.IsMoErrCode(r.err, moerr.ErrLockNeedUpgrade), r.err)
+				}
+			}
+			require.NoError(t, peer.Unlock(ctx, alpha, timestamp.Timestamp{}))
+			checkHolder(beta)
+			_, err = peer.Lock(ctx, table, rows[3:], gamma, shared)
+			require.NoError(t, err)
+		}()
+		r := next()
+		require.Equal(t, "beta follower", r.id)
+		require.True(t, moerr.IsMoErrCode(r.err, moerr.ErrLockNeedUpgrade), r.err)
+		require.NoError(t, peer.Unlock(ctx, beta, timestamp.Timestamp{}))
 		exclusive := newTestRowExclusiveOptions()
 		exclusive.Policy = pb.WaitPolicy_FastFail
-		exclusive.SnapShotTs, _ = peer.clock.Now()
-		_, err = peer.Lock(ctx, table, rows[3:], []byte("writer"), exclusive)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
-		require.NoError(t, peer.Unlock(ctx, beta, timestamp.Timestamp{}))
-		_, err = peer.Lock(ctx, table, rows[3:], []byte("writer"), exclusive)
+		_, err = owner.Lock(ctx, table, rows[3:], writer, exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "writer while gamma holds the row: %v", err)
+		checkHolder(gamma)
+		require.NoError(t, owner.Unlock(ctx, writer, timestamp.Timestamp{}))
+		require.NoError(t, peer.Unlock(ctx, gamma, timestamp.Timestamp{}))
+		_, err = owner.Lock(ctx, table, rows[3:], []byte("next-writer"), exclusive)
 		require.NoError(t, err)
-		require.NoError(t, peer.Unlock(ctx, []byte("writer"), timestamp.Timestamp{}))
+		require.NoError(t, owner.Unlock(ctx, []byte("next-writer"), timestamp.Timestamp{}))
 	}, func(cfg *Config) {
 		cfg.EnableRemoteLocalProxy = true
 		cfg.MaxFixedSliceSize = 4
