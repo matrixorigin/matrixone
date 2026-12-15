@@ -18274,8 +18274,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return
 		}
 		nodeID, err = builder.buildTableFunction(tbl, ctx, tableInput)
-		if err == nil && tbl.Id() == moChangedTablesName {
-			err = builder.addBinding(nodeID, tree.AliasClause{Alias: moChangedTablesName}, ctx, sqlDatabase)
+		if err != nil {
+			return
+		}
+		// Without an alias, a user-defined table function is named after
+		// itself. Builtins other than mo_changed_tables have no name.
+		if _, isUdf := builder.tableUdfNodes[nodeID]; isUdf || tbl.Id() == moChangedTablesName {
+			err = builder.addBinding(nodeID, tree.AliasClause{Alias: tree.Identifier(tbl.Id())}, ctx, sqlDatabase)
 		}
 		return
 
@@ -18296,8 +18301,8 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			ctx.remapOption = nil
 			nodeID, sqlDatabase, err = builder.buildTable(tbl.Expr, ctx, tableInput)
 			ctx.remapOption = rewrite
-		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() == moChangedTablesName {
-			// Build the scan directly so only the explicit alias is bound.
+		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() != "result_scan" {
+			// Build the function directly so only the explicit alias is bound.
 			nodeID, err = builder.buildTableFunction(tf, ctx, tableInput)
 		} else if derivedSelect != nil && len(targets) > 0 {
 			subCtx := NewBindContext(builder, ctx)
@@ -19166,6 +19171,10 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		}
 		exprs = append(exprs, curExpr)
 	}
+	if tbl.Database() != "" {
+		// Only a user-defined table function is named with its database.
+		return builder.buildTableUdf(tbl, ctx, exprs)
+	}
 
 	id := tbl.Id()
 
@@ -19256,7 +19265,7 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		case indexFileChunksFuncName:
 			nodeId, err = builder.buildIndexFileChunks(tbl, ctx, exprs, nil)
 		default:
-			err = moerr.NewNotSupportedf(builder.GetContext(), "table function '%s' not supported", id)
+			nodeId, err = builder.buildTableUdf(tbl, ctx, exprs)
 		}
 	}
 	return nodeId, err
