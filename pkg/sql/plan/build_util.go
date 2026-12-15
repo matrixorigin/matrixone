@@ -326,6 +326,11 @@ func GetTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 }
 
 func applyColumnAttributesToType(ctx context.Context, colType *plan.Type, attrs []tree.ColumnAttribute) error {
+	for _, attr := range attrs {
+		if visibility, ok := attr.(*tree.AttributeVisable); ok && !visibility.Is {
+			return moerr.NewNotSupported(ctx, "invisible columns")
+		}
+	}
 	if !isGeometryPlanType(colType) {
 		for _, attr := range attrs {
 			if _, ok := attr.(*tree.AttributeSRID); ok {

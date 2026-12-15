@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -40,6 +41,35 @@ func TestAlterTable1(t *testing.T) {
 		t.Fatalf("%+v", err)
 	}
 	outPutPlan(logicPlan, true, t)
+}
+
+func TestInvisibleColumnClausesAreRejected(t *testing.T) {
+	tests := []string{
+		`CREATE TABLE visibility_create_invisible (id INT, secret INT INVISIBLE);`,
+		`ALTER TABLE t1 ADD COLUMN secret INT INVISIBLE;`,
+		`ALTER TABLE t1 MODIFY COLUMN b INT INVISIBLE;`,
+		`ALTER TABLE t1 CHANGE COLUMN b b INT INVISIBLE;`,
+		`ALTER TABLE t1 ALTER COLUMN b SET INVISIBLE;`,
+	}
+
+	for _, sql := range tests {
+		t.Run(sql, func(t *testing.T) {
+			_, err := buildSingleStmt(NewMockOptimizer(false), t, sql)
+			require.ErrorContains(t, err, "not supported: invisible columns")
+		})
+	}
+}
+
+func TestExplicitVisibleColumnClausesRemainSupported(t *testing.T) {
+	for _, sql := range []string{
+		`CREATE TABLE visibility_create_visible (id INT VISIBLE);`,
+		`ALTER TABLE t1 ALTER COLUMN b SET VISIBLE;`,
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := buildSingleStmt(NewMockOptimizer(false), t, sql)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestAlterTableAddColumns(t *testing.T) {
