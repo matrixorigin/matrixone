@@ -15,9 +15,11 @@
 package udaexec
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -117,8 +119,22 @@ func sumCount(t *testing.T) *plan.UdaDefinition {
 	}
 }
 
-func encode(t *testing.T, def *plan.UdaDefinition) []byte {
+func encodeDef(t *testing.T, def *plan.UdaDefinition) []byte {
 	b, err := def.Marshal()
+	require.NoError(t, err)
+	return b
+}
+
+// encode is the configuration of a call of def: its first argCount
+// arguments are def's, and order, if any, sorts each group's rows.
+func encode(t *testing.T, def *plan.UdaDefinition, argCount int, order ...*plan.AggregateOrderKey) []byte {
+	encoded, err := def.Marshal()
+	require.NoError(t, err)
+	call := &plan.UdaConfig{Definition: encoded, Order: order}
+	if len(order) != 0 {
+		call.ArgCount = uint32(argCount)
+	}
+	b, err := call.Marshal()
 	require.NoError(t, err)
 	return b
 }
@@ -134,8 +150,15 @@ type harness struct {
 }
 
 func newHarness(t *testing.T, def *plan.UdaDefinition, args ...types.Type) *harness {
+	return newOrderedHarness(t, def, len(args), nil, args...)
+}
+
+// newOrderedHarness is a harness of a call of def with ORDER BY order,
+// whose first argCount arguments are def's, then the keys that are not one
+// of them.
+func newOrderedHarness(t *testing.T, def *plan.UdaDefinition, argCount int, order []*plan.AggregateOrderKey, args ...types.Type) *harness {
 	proc := testutil.NewProcess(t)
-	cfg := encode(t, def)
+	cfg := encode(t, def, argCount, order...)
 	prog, err := New(proc, cfg, nil)
 	require.NoError(t, err)
 	t.Cleanup(prog.Free)
@@ -535,7 +558,7 @@ func TestPendingStaysCompact(t *testing.T) {
 func TestTraitsOfCall(t *testing.T) {
 	for _, combine := range []bool{true, false} {
 		cfg := &plan.AggregateConfig{Kind: &plan.AggregateConfig_Uda{
-			Uda: &plan.UdaConfig{Definition: encode(t, concatAgg(t, combine))}}}
+			Uda: &plan.UdaConfig{Definition: encodeDef(t, concatAgg(t, combine))}}}
 		traits := aggexec.TraitsOfCall(aggexec.AggIdOfUda, cfg)
 		require.Equal(t, !combine, traits.SingleStage)
 		require.Equal(t, !combine, traits.OrderSensitive)
@@ -562,4 +585,178 @@ func TestReserveBeforeGrow(t *testing.T) {
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.BatchFill(1, groups, args))
 	require.Equal(t, []any{"a-long-value-0", "b-long-value-1b-long-value-1", "c-long-value-2d-long-value-3"}, h.flush(exec))
+}
+
+// orderedOracle is, for each group, the concatenation of its rows' values
+// sorted by key, NULL keys first ascending and last descending, then by
+// value ascending: ORDER BY k [DESC], v.
+func orderedOracle(vals []string, keys []*int64, gs []uint64, groups int, desc bool) []any {
+	type row struct {
+		val string
+		key *int64
+	}
+	byGroup := make([][]row, groups)
+	for i, g := range gs {
+		if g != aggexec.GroupNotMatched {
+			byGroup[g-1] = append(byGroup[g-1], row{vals[i], keys[i]})
+		}
+	}
+	want := make([]any, groups)
+	for g, rows := range byGroup {
+		slices.SortFunc(rows, func(a, b row) int {
+			var c int
+			switch {
+			case a.key == nil && b.key == nil:
+				return cmp.Compare(a.val, b.val)
+			case a.key == nil:
+				c = -1
+			case b.key == nil:
+				c = 1
+			default:
+				c = cmp.Compare(*a.key, *b.key)
+			}
+			if desc {
+				c = -c
+			}
+			if c == 0 {
+				c = cmp.Compare(a.val, b.val)
+			}
+			return c
+		})
+		s := ""
+		for _, r := range rows {
+			s += r.val
+		}
+		want[g] = s
+	}
+	return want
+}
+
+// orderedInput is rows distinct values and their keys, one in seven NULL,
+// in shuffled order.
+func orderedInput(rows int) ([]string, []*int64) {
+	r := rand.New(rand.NewPCG(3, 4))
+	vals := make([]string, rows)
+	keys := make([]*int64, rows)
+	for i, k := range r.Perm(rows) {
+		vals[i] = fmt.Sprintf("<%d>", k)
+		if k%7 != 0 {
+			x := int64(k)
+			keys[i] = &x
+		}
+	}
+	return vals, keys
+}
+
+// TestOrderedAgainstOracle: concat_agg(v ORDER BY k), with and without a
+// COMBINEFUNC, takes each group's rows in key order whatever order they
+// arrive in. NULL keys follow ORDER BY's default placement, and a group of
+// more than a unit of rows is stepped a unit at a time.
+func TestOrderedAgainstOracle(t *testing.T) {
+	const rows, groups = 3000, 300
+	vals, keys := orderedInput(rows)
+	dists := distributions(rows, groups)
+	for _, combine := range []bool{true, false} {
+		for _, desc := range []bool{false, true} {
+			for name, gs := range dists {
+				t.Run(fmt.Sprintf("%s/combine=%v/desc=%v", name, combine, desc), func(t *testing.T) {
+					flag := plan.OrderBySpec_ASC
+					if desc {
+						flag = plan.OrderBySpec_DESC
+					}
+					h := newOrderedHarness(t, concatAgg(t, combine), 1, []*plan.AggregateOrderKey{
+						{ArgIndex: 1, Flag: uint32(flag)}, {ArgIndex: 0}}, tStr, tInt)
+					arg, key := strVec(t, h.mp, vals), intVec(t, h.mp, keys)
+					defer arg.Free(h.mp)
+					defer key.Free(h.mp)
+					exec := h.exec(groups)
+					h.fill(exec, gs, []*vector.Vector{arg, key})
+					require.Equal(t, orderedOracle(vals, keys, gs, groups, desc), h.flush(exec))
+				})
+			}
+		}
+	}
+}
+
+// TestOrderedMerge: partial states of an ordered call merge though the
+// aggregate has no COMBINEFUNC, and the merged group takes all its rows in
+// key order.
+func TestOrderedMerge(t *testing.T) {
+	const rows, groups = 1000, 50
+	vals, keys := orderedInput(rows)
+	gs := distributions(rows, groups)["mixed"]
+	h := newOrderedHarness(t, concatAgg(t, false), 1, []*plan.AggregateOrderKey{
+		{ArgIndex: 1, Flag: uint32(plan.OrderBySpec_ASC | plan.OrderBySpec_NULLS_LAST)}, {ArgIndex: 0}}, tStr, tInt)
+	arg, key := strVec(t, h.mp, vals), intVec(t, h.mp, keys)
+	defer arg.Free(h.mp)
+	defer key.Free(h.mp)
+	half := rows / 2
+	a, b := h.exec(groups), h.exec(groups)
+	require.NoError(t, aggexec.MergeError(a))
+	args := []*vector.Vector{arg, key}
+	h.fill(a, gs[:half], args)
+	for offset := half; offset < rows; offset += hashmap.UnitLimit {
+		unit := gs[offset:min(offset+hashmap.UnitLimit, rows)]
+		require.NoError(t, b.BatchFill(offset, unit, args))
+	}
+	all := make([]uint64, groups)
+	for g := range all {
+		all[g] = uint64(g + 1)
+	}
+	require.NoError(t, a.BatchMerge(b, 0, all))
+	// NULLS LAST ascending: the oracle's descending order of negated keys.
+	neg := make([]*int64, rows)
+	for i, k := range keys {
+		if k != nil {
+			x := -*k
+			neg[i] = &x
+		}
+	}
+	require.Equal(t, orderedOracle(vals, neg, gs, groups, true), h.flush(a))
+}
+
+// TestOrderedByArgument: ORDER BY one of the aggregate's own arguments
+// (concat_agg(v ORDER BY 1)) sorts by it, with no hidden key.
+func TestOrderedByArgument(t *testing.T) {
+	h := newOrderedHarness(t, concatAgg(t, false), 1,
+		[]*plan.AggregateOrderKey{{ArgIndex: 0, Flag: uint32(plan.OrderBySpec_DESC)}}, tStr)
+	arg := strVec(t, h.mp, []string{"b", "d", "a", "c", "e"})
+	defer arg.Free(h.mp)
+	exec := h.exec(2)
+	h.fill(exec, []uint64{1, 2, 1, 2, 1}, []*vector.Vector{arg})
+	require.Equal(t, []any{"eba", "dc"}, h.flush(exec))
+}
+
+func TestOrderedTraits(t *testing.T) {
+	cfg := &plan.AggregateConfig{Kind: &plan.AggregateConfig_Uda{Uda: &plan.UdaConfig{
+		Definition: encodeDef(t, concatAgg(t, false)),
+		ArgCount:   1,
+		Order:      []*plan.AggregateOrderKey{{ArgIndex: 1}},
+	}}}
+	traits := aggexec.TraitsOfCall(aggexec.AggIdOfUda, cfg)
+	require.False(t, traits.SingleStage)
+	require.False(t, traits.OrderSensitive)
+}
+
+// TestOrderedInvalidConfig: a configuration whose keys or argument count
+// do not fit the call fails to build.
+func TestOrderedInvalidConfig(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for name, c := range map[string]struct {
+		argCount int
+		key      *plan.AggregateOrderKey
+	}{
+		"key past the arguments":   {1, &plan.AggregateOrderKey{ArgIndex: 2}},
+		"args past the call":       {3, &plan.AggregateOrderKey{ArgIndex: 1}},
+		"ascending and descending": {1, &plan.AggregateOrderKey{ArgIndex: 1, Flag: uint32(plan.OrderBySpec_ASC | plan.OrderBySpec_DESC)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prog, err := New(proc, encode(t, concatAgg(t, false), c.argCount, c.key), nil)
+			if err == nil {
+				defer prog.Free()
+				_, err = prog.Definition([]types.Type{tStr, tInt})
+			}
+			require.Error(t, err)
+		})
+	}
 }

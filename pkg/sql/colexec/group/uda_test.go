@@ -46,7 +46,9 @@ func udaSumAgg(t *testing.T, pos int32, combine bool) aggexec.AggFuncExecExpress
 	if combine {
 		def.Combinefunc, def.CombinefuncStrict = []*plan.Expr{plus}, true
 	}
-	config, err := def.Marshal()
+	encoded, err := def.Marshal()
+	require.NoError(t, err)
+	config, err := (&plan.UdaConfig{Definition: encoded}).Marshal()
 	require.NoError(t, err)
 	return aggexec.MakeAggFunctionExpression(aggexec.AggIdOfUda, false,
 		[]*plan.Expr{colExpr(pos, types.T_int64)}, config)
@@ -158,7 +160,9 @@ func udaConcatAgg(t *testing.T, pos int32) aggexec.AggFuncExecExpression {
 		Sfunc:       []*plan.Expr{concat},
 		SfuncStrict: true,
 	}
-	config, err := def.Marshal()
+	encoded, err := def.Marshal()
+	require.NoError(t, err)
+	config, err := (&plan.UdaConfig{Definition: encoded}).Marshal()
 	require.NoError(t, err)
 	return aggexec.MakeAggFunctionExpression(aggexec.AggIdOfUda, false,
 		[]*plan.Expr{colExpr(pos, types.T_text)}, config)

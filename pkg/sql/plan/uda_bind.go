@@ -136,9 +136,6 @@ func (builder *QueryBuilder) isAggregateName(name string) bool {
 func (b *baseBinder) bindUdaCall(name string, astExpr *tree.FuncExpr, depth int32) (*plan.Expr, error) {
 	ctx := b.GetContext()
 	name = strings.ToLower(name)
-	if len(astExpr.OrderBy) != 0 || astExpr.WithinGroup {
-		return nil, moerr.NewInvalidInputf(ctx, "user-defined aggregate %s takes no ORDER BY", name)
-	}
 	if b.ctx != nil && b.ctx.timeTag > 0 {
 		return nil, moerr.NewNotSupportedf(ctx, "user-defined aggregate %s in a time window", name)
 	}
@@ -520,4 +517,23 @@ func (c *tableDumpBindContext) IsUda(name, database string) (bool, error) {
 
 func (c *tableDumpBindContext) ResolveUda(name string, args []*Expr, database string) (*function.Udf, error) {
 	return resolveUdaOf(c.CompilerContext, name, args, database)
+}
+
+// bindUdaOrderBy binds the ORDER BY of astExpr, a call of the user-defined
+// aggregate name bound as expr: its keys that are not arguments become
+// arguments after the aggregate's own.
+func (b *HavingBinder) bindUdaOrderBy(name string, astExpr *tree.FuncExpr, expr *plan.Expr, depth int32, isRoot bool) error {
+	if len(astExpr.OrderBy) == 0 {
+		return nil
+	}
+	fn := expr.GetF()
+	cfg := fn.GetAggConfig().GetUda()
+	argCount := len(fn.Args)
+	keys, err := b.bindAggregateOrderBy(name, astExpr, fn, depth, isRoot)
+	if err != nil || len(keys) == 0 {
+		return err
+	}
+	cfg.ArgCount = uint32(argCount)
+	cfg.Order = keys
+	return nil
 }

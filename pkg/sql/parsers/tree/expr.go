@@ -1078,6 +1078,7 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 		formatFuncExprs(ctx, node)
 
 		if node.OrderBy != nil && !node.WithinGroup {
+			ctx.WriteByte(' ')
 			node.OrderBy.Format(ctx)
 		}
 	}

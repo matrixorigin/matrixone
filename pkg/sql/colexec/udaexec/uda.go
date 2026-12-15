@@ -45,6 +45,10 @@ type Program struct {
 	proc *process.Process
 	mp   *mpool.MPool
 	name string
+	// With the call's ORDER BY: its first argCount arguments are the
+	// aggregate's, and order sorts each group's rows.
+	argCount int
+	order    []aggexec.OrderKey
 
 	state  []types.Type
 	result types.Type
@@ -132,13 +136,25 @@ type stateSet struct {
 	compactAt []int
 }
 
-// New builds the program of the aggregate whose definition is config, the
-// encoded plan.UdaDefinition, in proc. Its executors allocate from mp, or
-// from the process's pool when mp is nil.
+// New builds the program of the aggregate call whose configuration is
+// config, the encoded plan.UdaConfig, in proc. Its executors allocate from
+// mp, or from the process's pool when mp is nil.
 func New(proc *process.Process, config []byte, mp *mpool.MPool) (p *Program, err error) {
-	var def plan.UdaDefinition
-	if err = def.Unmarshal(config); err != nil {
+	var call plan.UdaConfig
+	if err = call.Unmarshal(config); err != nil {
 		return nil, err
+	}
+	var def plan.UdaDefinition
+	if err = def.Unmarshal(call.Definition); err != nil {
+		return nil, err
+	}
+	var order []aggexec.OrderKey
+	for _, k := range call.Order {
+		key, err := aggexec.MakeOrderKey(int(k.ArgIndex), k.Flag)
+		if err != nil {
+			return nil, err
+		}
+		order = append(order, key)
 	}
 	n := len(def.StateTypes)
 	if n == 0 || len(def.Sfunc) != n ||
@@ -153,6 +169,8 @@ func New(proc *process.Process, config []byte, mp *mpool.MPool) (p *Program, err
 		proc:          proc,
 		mp:            mp,
 		name:          def.Name,
+		argCount:      int(call.ArgCount),
+		order:         order,
 		state:         make([]types.Type, n),
 		phys:          make([]int, n),
 		flag:          n,
@@ -328,6 +346,17 @@ func (p *Program) Free() {
 // Definition is the aggregate's AggregateDef for its argument types, an
 // AggregateFactory.
 func (p *Program) Definition(args []types.Type) (*aggexec.AggregateDef, error) {
+	if len(p.order) == 0 {
+		return p.definition(args), nil
+	}
+	if p.argCount > len(args) {
+		return nil, moerr.NewInternalErrorNoCtxf("aggregate %s has an invalid ORDER BY", p.name)
+	}
+	return aggexec.OrderedDef(p.definition(args[:p.argCount]), args, p.order)
+}
+
+// definition is the aggregate's AggregateDef for its argument types.
+func (p *Program) definition(args []types.Type) *aggexec.AggregateDef {
 	cols := make([]aggexec.StateColumn, len(p.state)+1)
 	for i, t := range p.state {
 		cols[p.phys[i]] = aggexec.StateColumn{Type: t, Init: aggexec.InitNull}
@@ -359,7 +388,7 @@ func (p *Program) Definition(args []types.Type) (*aggexec.AggregateDef, error) {
 		def.ReserveFill = p.reserveFill
 		def.ReserveMerge = p.reserveMerge
 	}
-	return def, nil
+	return def
 }
 
 // bufferRows is how many rows an executor's Step keeps before it evaluates

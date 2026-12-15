@@ -3780,6 +3780,15 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if len(astExpr.OrderBy) != 0 && !astExpr.WithinGroup && !strings.EqualFold(funcName, NameGroupConcat) {
+		// Only GROUP_CONCAT and user-defined aggregates take an ORDER BY of
+		// their own.
+		if isUda, err := b.isUdaCall(funcName); err != nil {
+			return nil, err
+		} else if !isUda {
+			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "%s takes no ORDER BY", funcName)
+		}
+	}
 	if function.IsScriptUdfBuiltin(funcName) {
 		// These run whatever body they are given. Only bindScriptUdf, after
 		// resolving the catalog revision and recording it as a plan

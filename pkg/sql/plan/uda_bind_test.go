@@ -363,3 +363,45 @@ func TestIsReservedFunctionName(t *testing.T) {
 	}
 	require.False(t, IsReservedFunctionName("my_sum"))
 }
+
+// TestBindUdaOrderBy: a user-defined aggregate's ORDER BY keys become
+// arguments after the aggregate's own, unless one names an argument
+// (ORDER BY 1); a literal key orders nothing and is dropped.
+func TestBindUdaOrderBy(t *testing.T) {
+	c := newUdaBindMockContext(t)
+	internal := uint32(plan.OrderBySpec_INTERNAL)
+	for _, tc := range []struct {
+		sql   string
+		args  int
+		count uint32
+		order []*plan.AggregateOrderKey
+	}{
+		{"select cat(n_name order by n_nationkey desc) from nation", 2, 1,
+			[]*plan.AggregateOrderKey{{ArgIndex: 1, Flag: internal | uint32(plan.OrderBySpec_DESC)}}},
+		{"select cat(n_name order by 1, n_regionkey desc) from nation", 2, 1,
+			[]*plan.AggregateOrderKey{{ArgIndex: 0, Flag: internal},
+				{ArgIndex: 1, Flag: internal | uint32(plan.OrderBySpec_DESC)}}},
+		{"select cat(n_name order by 'x') from nation", 1, 0, nil},
+	} {
+		built, err := buildUdaPlan(t, c, tc.sql)
+		require.NoError(t, err, tc.sql)
+		calls := udaCalls(t, built)
+		require.Len(t, calls, 1, tc.sql)
+		uda := calls[0].GetAggConfig().GetUda()
+		require.Len(t, calls[0].Args, tc.args, tc.sql)
+		require.Equal(t, tc.count, uda.ArgCount, tc.sql)
+		require.Equal(t, tc.order, uda.Order, tc.sql)
+		// Sorting its rows, the call merges partial states and does not
+		// need its input in order.
+		require.Equal(t, len(tc.order) != 0, aggregateConfigOrdersInput(calls[0]), tc.sql)
+	}
+
+	for _, tc := range []struct{ sql, err string }{
+		{"select cat(n_name order by 2) from nation", "ORDER BY position 2 is not in cat arguments"},
+		{"select abs(n_nationkey order by n_name) from nation", "abs takes no ORDER BY"},
+		{"select cat(n_name order by sum(n_nationkey)) from nation", "nested"},
+	} {
+		_, err := buildUdaPlan(t, c, tc.sql)
+		require.ErrorContains(t, err, tc.err, tc.sql)
+	}
+}

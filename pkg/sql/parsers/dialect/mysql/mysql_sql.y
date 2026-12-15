@@ -15695,6 +15695,18 @@ function_call_generic:
             Exprs: $3,
         }
     }
+|   generic_function_name '(' expression_list order_by_clause ')'
+    {
+        // An aggregate's ORDER BY: the binder takes it for a user-defined
+        // aggregate and refuses it elsewhere.
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: tree.NewCStr($1, 1),
+            Exprs: $3,
+            OrderBy: $4,
+        }
+    }
 |   FLUSH '(' expression_list_opt ')'
     {
         name := tree.NewUnresolvedColName($1)

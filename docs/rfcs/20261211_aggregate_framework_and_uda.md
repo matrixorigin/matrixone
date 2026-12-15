@@ -810,7 +810,8 @@ starts NULL.
 - A strict FINALFUNC returns NULL for a NULL state.
 
 **Options deferred, as in the issue:** MSFUNC/MINVFUNC (moving aggregates),
-SORTOP, PARALLEL, ordered-set aggregates and `agg(x ORDER BY y)`.
+SORTOP, PARALLEL and ordered-set aggregates. `agg(x ORDER BY y)` came in
+phase 6 (section 5.6).
 
 ### 5.2 Catalog
 
@@ -1020,13 +1021,14 @@ Props for a UDA:
 
 - `EmptyResult: Unsupported`, so the planner does not synthesize an empty-input
   value from user code; an empty input gives the INITCOND (through FINALFUNC);
-- `SingleStage` and `OrderSensitive`: false with COMBINEFUNC, true without it.
-  An aggregate without COMBINEFUNC takes its rows in order, one at a time, so
-  the planner keeps an ORDER BY that feeds it (as for GROUP_CONCAT);
+- `SingleStage` and `OrderSensitive`: false with COMBINEFUNC or a call ORDER BY
+  (section 5.6), true otherwise. An aggregate without COMBINEFUNC takes its rows
+  in order, one at a time, so the planner keeps an ORDER BY that feeds it (as
+  for GROUP_CONCAT);
 - `VarlenaGrowth: Reserved` if any state column is varlena.
 
-DISTINCT, OVER and ORDER BY are not supported for a UDA: the grammar admits
-them only for builtin names.
+DISTINCT and OVER are not supported for a UDA: the grammar admits them only
+for builtin names.
 
 Each Step, Combine and Final call is one vectorized call: one builtin function
 call, one Starlark or jq loop, or one Python RPC per buffered batch. An
@@ -1034,6 +1036,36 @@ aggregate built only from builtins (`my_sum` above) therefore runs at
 expression-evaluation speed with no interpreter in the loop. A Python call
 costs about 85 ms whatever its rows (the worker's per-call process), so a
 Python UDA makes about ⌈log₂ m⌉ + 2 calls per 8,192 rows.
+
+### 5.6 ORDER BY in a call (phase 6)
+
+`my_agg(x, y ORDER BY k1 [ASC|DESC], k2 ...)` runs the aggregate over each
+group's rows in key order.
+
+- **Syntax.** The grammar takes an ORDER BY after the arguments of any
+  unqualified call. The binder keeps it for GROUP_CONCAT and UDAs and refuses
+  it on any other function ("abs takes no ORDER BY"). NULLs sort as ORDER BY
+  sorts them: first ascending, last descending.
+- **Binding.** The keys bind as GROUP_CONCAT's do, through the same code: an
+  integer literal is an argument position (ORDER BY 1, as GROUP_CONCAT takes
+  it; PostgreSQL would sort by the constant), a literal key is dropped, ENUM and
+  SET sort by their stored value and RuneX as the string type it stands for.
+  A key that is not an argument becomes an argument after the aggregate's own.
+  `UdaConfig` records the aggregate's argument count and the keys
+  (`AggregateOrderKey`, which GROUP_CONCAT's configuration now uses too).
+- **Execution.** udaexec wraps the aggregate's definition in
+  `aggexec.OrderedDef`: one SavedArgs column whose entries are every argument
+  of each row, NULLs included (the SFUNC's strictness decides what a NULL
+  does). Combine is the executor's union of rows. Final, per chunk, sorts each
+  group's rows by the keys and steps them, a unit at a time, into a scratch
+  state of the aggregate, then runs its Final. Rows with equal keys come in no
+  particular order.
+- **Properties.** A call with an ORDER BY sorts its own rows, so it is neither
+  single stage nor order sensitive, whether or not the aggregate has a
+  COMBINEFUNC: its partial states merge, it runs in two stages and it spills.
+  It is not shared across grouping sets (as an ordered GROUP_CONCAT is not).
+- **Not supported:** DISTINCT with ORDER BY (the grammar has no DISTINCT for a
+  UDA), WITHIN GROUP, and an ORDER BY in a window call.
 
 ## 6. Performance
 
@@ -1178,9 +1210,9 @@ contract.**
     cancel during a long SFUNC, plan-cache invalidation on CREATE OR REPLACE
     FUNCTION, and DROP FUNCTION refusal.
 
-**Phase 6 (later).** Partial states as batch columns (section 2.2). Whole
-N-value results in general SQL (comparison, passing them on). MSFUNC/MINVFUNC. `agg(x ORDER BY y)` for UDAs on
-SavedArgs.
+**Phase 6.** `agg(x ORDER BY y)` for UDAs on SavedArgs (6a, section 5.6).
+MSFUNC/MINVFUNC (6b). Partial states as batch columns (6c, section 2.2). Whole
+N-value results in general SQL: comparison, passing them on (6d).
 
 # Drawbacks
 
