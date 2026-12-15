@@ -278,6 +278,27 @@ func TestSetJournalOrderingBarrierClassification(t *testing.T) {
 	}
 }
 
+func TestSetJournalCharsetConsecutiveClassification(t *testing.T) {
+	for _, tc := range []struct {
+		sql      string
+		coalesce bool
+	}{
+		{"SET NAMES utf8mb4", true},
+		{"SET NAMES DEFAULT", true},
+		{"SET CHARSET utf8mb4", true},
+		{"SET CHARACTER SET DEFAULT", true},
+		{"SET NAMES DEFAULT, time_zone='+00:00'", false},
+		{`SET NAMES "utf8mb4"`, false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			event, consumed := makeEvent(makeSimplePacket(tc.sql), nil)
+			require.False(t, consumed)
+			require.IsType(t, &setVarEvent{}, event)
+			require.Equal(t, tc.coalesce, event.(*setVarEvent).coalesceConsecutive)
+		})
+	}
+}
+
 func TestSetJournalAlternateDoubleQuoteTokens(t *testing.T) {
 	for _, tc := range []struct {
 		sql              string
@@ -285,7 +306,11 @@ func TestSetJournalAlternateDoubleQuoteTokens(t *testing.T) {
 		noEscapesMatches bool
 	}{
 		{`SET time_zone="+00:00"`, true, true},
-		{`SET optimizer_hints="a""b"`, true, true},
+		{`SET time_zone = /* zone */ "+00:00"`, true, true},
+		{`SET a = "b"`, true, true},
+		{`SET time_zone="a""b"`, false, true},
+		{`SET NAMES "utf8mb4"`, false, true},
+		{`SET NAMES utf8mb4 COLLATE "utf8mb4_general_ci"`, false, true},
 		{`SET optimizer_hints="@x, b=@@wait_timeout"`, true, true},
 		{`SET optimizer_hints="a\qb"`, false, true},
 		{`SET time_zone="a\", @x=1"`, false, false},

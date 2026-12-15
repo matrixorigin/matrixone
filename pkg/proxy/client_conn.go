@@ -785,6 +785,12 @@ func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 	if m.journalDropped {
 		return
 	}
+	if e.coalesceConsecutive && (c.tun == nil || !c.tun.journalIncomplete.Load()) &&
+		len(m.setVarStmts) > 0 && m.setVarStmts[len(m.setVarStmts)-1] == e.stmt &&
+		(e.systemStmt == "" || (len(m.systemSetVarStmts) > 0 && m.systemSetVarStmts[len(m.systemSetVarStmts)-1] == e.systemStmt)) {
+		// A repeat can be dropped here while the first SET still fences its default reads.
+		return
+	}
 	if m.setVarStmtMap == nil {
 		m.setVarStmtMap = make(map[string]struct{})
 	}

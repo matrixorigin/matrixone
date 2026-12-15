@@ -607,6 +607,9 @@ func TestLegacySetMigrationPreservesDependencies(t *testing.T) {
 		readZone      = "SET time_zone=@tz"
 		defaultColl   = "SET default_collation_for_utf8mb4='utf8mb4_general_ci'"
 		implicitNames = "SET NAMES utf8mb4"
+		defaultNames  = "SET NAMES DEFAULT"
+		serverCollA   = "SET GLOBAL collation_server='utf8mb4_general_ci'"
+		serverCollB   = "SET GLOBAL collation_server='utf8mb4_0900_ai_ci'"
 		migrationInit = "/* cloud_nonuser */ set transferred=1;"
 	)
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
@@ -646,9 +649,15 @@ func TestLegacySetMigrationPreservesDependencies(t *testing.T) {
 			},
 			{
 				name:       "implicit SET NAMES reads the default collation",
-				source:     []string{defaultColl, implicitNames, defaultColl},
+				source:     []string{defaultColl, implicitNames, implicitNames, defaultColl},
 				raw:        []string{defaultColl, implicitNames, defaultColl},
 				systemOnly: []string{defaultColl, implicitNames, defaultColl},
+			},
+			{
+				name:       "SET NAMES DEFAULT reads each intervening server collation",
+				source:     []string{serverCollA, defaultNames, defaultNames, serverCollB, defaultNames, defaultNames},
+				raw:        []string{serverCollA, defaultNames, serverCollB, defaultNames},
+				systemOnly: []string{serverCollA, defaultNames, serverCollB, defaultNames},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -716,12 +725,17 @@ func TestSetJournalLiteralPoolInitByteLimit(t *testing.T) {
 	const zone = `SET time_zone="+00:00"`
 	const names = "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"
 	for _, tc := range []struct {
-		name    string
-		repeats int
-		stmts   []string
+		name       string
+		repeats    int
+		stmts      []string
+		systemOnly bool
 	}{
-		{"mode and double-quoted time zone", 600, []string{mode, zone}},
-		{"explicit charset and collation", 800, []string{names}},
+		{"mode and double-quoted time zone", 600, []string{mode, zone}, true},
+		{"explicit charset and collation", 800, []string{names}, true},
+		{"implicit charset", 2000, []string{"SET NAMES utf8mb4"}, true},
+		{"default charset", 2000, []string{"SET NAMES DEFAULT"}, true},
+		{"charset request", 2000, []string{"SET CHARSET utf8mb4"}, false},
+		{"default charset request", 2000, []string{"SET CHARSET DEFAULT"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cc := &clientConn{tun: &tunnel{}}
@@ -734,14 +748,34 @@ func TestSetJournalLiteralPoolInitByteLimit(t *testing.T) {
 			require.False(t, cc.migration.journalDropped)
 			require.False(t, cc.tun.journalIncomplete.Load())
 			require.Equal(t, tc.stmts, cc.migration.setVarStmts)
-			require.Equal(t, tc.stmts, cc.migration.systemSetVarStmts)
 			var wantBytes int
 			for _, stmt := range tc.stmts {
-				wantBytes += 2 * len(stmt)
+				wantBytes += len(stmt)
+			}
+			if tc.systemOnly {
+				require.Equal(t, tc.stmts, cc.migration.systemSetVarStmts)
+				wantBytes *= 2
+			} else {
+				require.Empty(t, cc.migration.systemSetVarStmts)
 			}
 			require.Equal(t, wantBytes, cc.migration.journalBytes)
 		})
 	}
+}
+
+func TestSetJournalIncompleteKeepsCharsetRepeats(t *testing.T) {
+	const names = "SET NAMES DEFAULT"
+	cc := &clientConn{tun: &tunnel{}}
+	trackSetForTest(t, cc, names)
+	cc.tun.trackServerResponse(makeOKPacket(8))
+	trackSetForTest(t, cc, "SET time_zone='invalid'")
+	cc.tun.trackServerResponse(makeErrPacket(8))
+	trackSetForTest(t, cc, names)
+	cc.tun.trackServerResponse(makeOKPacket(8))
+	require.True(t, cc.tun.journalIncomplete.Load())
+	require.Equal(t, []string{names, names}, cc.migration.setVarStmts)
+	require.Equal(t, []string{names, names}, cc.migration.systemSetVarStmts)
+	require.Equal(t, 4*len(names), cc.migration.journalBytes)
 }
 
 func TestSetJournalRejectedSQLMode(t *testing.T) {

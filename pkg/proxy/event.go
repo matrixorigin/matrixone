@@ -260,8 +260,10 @@ type setVarEvent struct {
 	// Only the target's system-assignment filter may replay systemStmt,
 	// after it installs the evaluated user variables.
 	systemStmt string
-	// Only literal writes without dependencies can participate in deduplication.
+	// An ordering barrier ends the current statement deduplication interval.
 	orderingBarrier bool
+	// A standalone charset SET can repeat without adding a journal entry.
+	coalesceConsecutive bool
 	// A change of SQL mode controls how subsequent journal entries parse.
 	changesSQLMode bool
 	literalSQLMode bool
@@ -278,6 +280,10 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 		orderingBarrier: alternateTokens || !isLiteralSystemSet(parsed),
 		// A different token layout can also hide a sql_mode assignment.
 		changesSQLMode: alternateTokens || setsSQLMode(parsed),
+	}
+	if !e.changesSQLMode && len(parsed.Assignments) == 1 {
+		a := parsed.Assignments[0]
+		e.coalesceConsecutive = a.SetNames || a.CharsetRequest
 	}
 	// Only a single, mode-independent literal assignment is idempotent.
 	// Expressions, mixed writes and escaped strings can change on replay.
@@ -314,7 +320,7 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 func isLiteralSystemSet(set *tree.SetVar) bool {
 	for _, a := range set.Assignments {
 		if a.SetNames || a.CharsetRequest {
-			// SET NAMES without an explicit collation reads session or
+			// SET NAMES without an explicit collation can read session or
 			// server defaults. Keep those reads in journal order.
 			_, literalCharset := a.Value.(*tree.NumVal)
 			_, literalCollation := a.Reserved.(*tree.NumVal)
@@ -362,6 +368,7 @@ func sameSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) boo
 	defer mysql.PutScanner(parsed)
 	alternate := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, alternateMode)
 	defer mysql.PutScanner(alternate)
+	var prevToken int
 	for {
 		token, value := parsed.Scan()
 		otherToken, otherValue := alternate.Scan()
@@ -369,12 +376,16 @@ func sameSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) boo
 			return false
 		}
 		if token != otherToken {
-			// ANSI_QUOTES can reinterpret a single double-quoted string
-			// as a quoted name. With the same boundary and text it cannot
-			// introduce an assignment separator or a variable reference.
+			// The CN treats a standalone RHS name as text in SET.
+			// Only plain double-quoted tokens in that position can match
+			// across ANSI_QUOTES modes.
 			quotePair := token == mysql.STRING && otherToken == mysql.QUOTE_ID ||
 				token == mysql.QUOTE_ID && otherToken == mysql.STRING
-			if !quotePair || value != otherValue {
+			if !quotePair || prevToken != '=' || value != otherValue || strings.ContainsAny(value, "\"\\") {
+				return false
+			}
+			raw := strings.TrimLeft(sql[parsed.PrePos:parsed.Pos], " \t\r\n")
+			if len(raw) != len(value)+2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 				return false
 			}
 		} else if token != mysql.STRING && value != otherValue {
@@ -386,6 +397,7 @@ func sameSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) boo
 		case 0, mysql.EofChar():
 			return true
 		}
+		prevToken = token
 	}
 }
 
