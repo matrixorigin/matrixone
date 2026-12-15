@@ -708,145 +708,45 @@ func TestRestitchRestoredBranchLineagePropagatesAncestorProtectionWriteError(t *
 	require.Equal(t, 2, bh.matched)
 }
 
-func TestRestoreBranchLineageResolvesPhysicalIDsOnOwnerPath(t *testing.T) {
-	receipt := restoredLineageTestReceipt()
-	bh := newRestoredLineageTestExec(receipt, [][]interface{}{
-		restoredLineageTestMetadataRow(dataBranchLevel_Database),
-	}, [][]interface{}{restoredLineageTestProtectionRow()})
-	sourceIDSQL := restoredBranchTableIDSQL(receipt, true)
-	destinationIDSQL := restoredBranchTableIDSQL(receipt, false)
-	require.Equal(t,
-		"select rel_id from mo_catalog.mo_tables {MO_TS = 123456} where account_id = 42 and reldatabase = 'branch_db' and relname = 'branch_t'",
-		sourceIDSQL,
-	)
-	require.Equal(t,
-		"select rel_id from mo_catalog.mo_tables where account_id = 42 and reldatabase = 'branch_db' and relname = 'branch_t'",
-		destinationIDSQL,
-	)
-	bh.sql2result[sourceIDSQL] = newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{"22"}})
-	bh.sql2result[destinationIDSQL] = newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{"33"}})
-	receipt.srcTableID = 0
-	receipt.dstTableID = 0
-
-	ctx := context.WithValue(
-		defines.AttachAccountId(context.Background(), receipt.srcAccount),
-		tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelDatabase,
-	)
-	require.NoError(t, restoreBranchLineage(ctx, bh, receipt))
-	require.Equal(t, uint64(22), receipt.srcTableID)
-	require.Equal(t, uint64(33), receipt.dstTableID)
-	require.Len(t, bh.executedSQLs, 11)
-	require.Equal(t, []string{
-		sourceIDSQL,
-		destinationIDSQL,
-		restoredBranchLineageMetadataSQL(receipt),
-		restoredBranchProtectionSQL(receipt),
-		restoredBranchAncestorLineageMetadataSQL(receipt, 11),
-		restoredBranchAncestorProtectionSQL(receipt, 11),
-		historicalAlterLineageMetadataSQL(),
-		historicalAlterLineageMetadataSQL(),
-		currentRestoredBranchProtectionSQL(receipt.dstTableID),
-		restoredLineageInsertSQL(receipt, dataBranchLevel_Database),
-	}, bh.executedSQLs[:10])
-	requireRestoredProtectionInsert(t, bh.executedSQLs[10], receipt)
-	require.Equal(t, []uint32{42, 42}, bh.executionAccountIDs[:2])
-	for _, accountID := range bh.executionAccountIDs[2:] {
-		require.Equal(t, uint32(sysAccountID), accountID)
+// Exercise preparation and publication in order through the same phases as a
+// RESTORE statement. Prepared history is immutable once publication starts.
+func restitchRestoredBranchLineage(ctx context.Context, bh BackgroundExec, receipt *cloneReceipt) error {
+	sysCtx := defines.AttachAccountId(ctx, sysAccountID)
+	history, err := prepareRestoredBranchLineage(sysCtx, bh, receipt)
+	if err != nil || history.lineage == nil {
+		return err
 	}
+	return publishRestoredBranchLineage(sysCtx, bh, receipt, history)
 }
 
-func TestRestoreBranchLineageRejectsPhysicalIDResolutionFailures(t *testing.T) {
+func TestReadRestoredCloneTarget(t *testing.T) {
+	const account = uint32(42)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	for _, test := range []struct {
-		name            string
-		sourceRows      [][]interface{}
-		destinationRows [][]interface{}
-		failSource      bool
-		failDestination bool
-		wantError       string
-		wantStatements  int
+		name string
+		rows [][]interface{}
+		want restoreTableIdentity
+		fail string
 	}{
-		{
-			name:           "source read error",
-			failSource:     true,
-			wantError:      "injected restore lineage failure",
-			wantStatements: 1,
-		},
-		{
-			name:            "destination read error",
-			sourceRows:      [][]interface{}{{"22"}},
-			failDestination: true,
-			wantError:       "injected restore lineage failure",
-			wantStatements:  2,
-		},
-		{
-			name:           "missing source",
-			wantError:      "cannot resolve physical ID",
-			wantStatements: 1,
-		},
-		{
-			name:           "missing destination",
-			sourceRows:     [][]interface{}{{"22"}},
-			wantError:      "cannot resolve physical ID",
-			wantStatements: 2,
-		},
-		{
-			name:           "malformed source ID",
-			sourceRows:     [][]interface{}{{"not-a-table-id"}},
-			wantError:      "invalid syntax",
-			wantStatements: 1,
-		},
-		{
-			name:           "duplicate source IDs",
-			sourceRows:     [][]interface{}{{"22"}, {"22"}},
-			wantError:      "multiple physical rows",
-			wantStatements: 1,
-		},
-		{
-			name:            "duplicate destination IDs",
-			sourceRows:      [][]interface{}{{"22"}},
-			destinationRows: [][]interface{}{{"33"}, {"33"}},
-			wantError:       "multiple physical rows",
-			wantStatements:  2,
-		},
+		{name: "physical and logical differ", rows: [][]interface{}{{"33", "22"}}, want: restoreTableIdentity{33, 22}},
+		{name: "missing", fail: "expected one target identity"},
+		{name: "ambiguous", rows: [][]interface{}{{"33", "22"}, {"34", "23"}}, fail: "expected one target identity"},
+		{name: "invalid", rows: [][]interface{}{{"33", "bad"}}, fail: "invalid syntax"},
+		{name: "zero logical identity", rows: [][]interface{}{{"33", "0"}}, fail: "incomplete target identity"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			receipt := restoredLineageTestReceipt()
-			bh := newRestoredLineageTestExec(receipt, nil, nil)
-			sourceIDSQL := restoredBranchTableIDSQL(receipt, true)
-			destinationIDSQL := restoredBranchTableIDSQL(receipt, false)
-			bh.sql2result[sourceIDSQL] = newMrsForRestoreStringRows([]string{"rel_id"}, test.sourceRows)
-			bh.sql2result[destinationIDSQL] = newMrsForRestoreStringRows([]string{"rel_id"}, test.destinationRows)
-			wantErr := errors.New("injected restore lineage failure")
-			if test.failSource {
-				bh.sql2err[sourceIDSQL] = wantErr
+			bh := newRestoredLineageTestExec(restoredLineageTestReceipt(), nil, nil)
+			query := restoredCloneTargetSQL(account, "branch_db", "branch_t")
+			bh.sql2result[query] = newMrsForRestoreStringRows([]string{"rel_id", "logical_id"}, test.rows)
+			got, err := readRestoredCloneTarget(ctx, bh, account, "branch_db", "branch_t")
+			if test.fail == "" {
+				require.NoError(t, err)
+				require.Equal(t, test.want, got)
+			} else {
+				require.ErrorContains(t, err, test.fail)
 			}
-			if test.failDestination {
-				bh.sql2err[destinationIDSQL] = wantErr
-			}
-			ctx := context.WithValue(context.Background(), tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelTable)
-			err := restoreBranchLineage(ctx, bh, receipt)
-			require.ErrorContains(t, err, test.wantError)
-			require.Len(t, bh.executedSQLs, test.wantStatements)
-			for _, sql := range bh.executedSQLs {
-				require.False(t, strings.HasPrefix(sql, "insert into "), sql)
-			}
+			require.Equal(t, []string{query}, bh.executedSQLs)
+			require.Equal(t, []uint32{account}, bh.executionAccountIDs)
 		})
 	}
-}
-
-func TestRestoreBranchLineageIgnoresNonTableDatabaseRestoreScopes(t *testing.T) {
-	for _, level := range []tree.CloneLevelType{
-		tree.NormalCloneLevelTable,
-		tree.NormalCloneLevelDatabase,
-		tree.NormalCloneLevelAccount,
-		tree.NormalCloneLevelCluster,
-		tree.RestoreCloneLevelAccount,
-		tree.RestoreCloneLevelCluster,
-	} {
-		t.Run(fmt.Sprint(level), func(t *testing.T) {
-			ctx := context.WithValue(context.Background(), tree.CloneLevelCtxKey{}, level)
-			require.NoError(t, restoreBranchLineage(ctx, nil, nil))
-		})
-	}
-	require.NoError(t, restoreBranchLineage(context.Background(), nil, nil))
 }

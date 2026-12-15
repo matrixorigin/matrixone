@@ -72,7 +72,7 @@ func readBranchRestoreOriginsByID(ctx context.Context, bh BackgroundExec, at typ
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			if !at.IsEmpty() && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 				// A snapshot may predate the origin catalog.
 				return origins, nil
 			}
@@ -170,12 +170,6 @@ type restoreBranchHistoryKey struct{}
 type restoreTableIdentity struct {
 	physical uint64
 	logical  uint64
-}
-
-type preparedRestitch struct {
-	lineage    *restoredBranchLineage
-	protection *snapshotRecord
-	ancestors  []restoredBranchAncestor
 }
 
 type restoreBranchHistory struct {
@@ -351,18 +345,13 @@ func prepareRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapsho
 				continue
 			}
 			receipt := &cloneReceipt{srcTableID: source.physical, snapshotTS: snapshotTS}
-			lineage, err := loadRestoredBranchLineage(sysCtx, bh, receipt)
+			history, err := prepareRestoredBranchLineage(sysCtx, bh, receipt)
 			if err != nil {
 				return ctx, err
 			}
-			if lineage == nil || lineage.level == databranchutils.AlterLineageLevel {
-				continue
+			if history.lineage != nil {
+				state.restitch[source.physical] = history
 			}
-			protection, ancestors, err := collectRestoredBranchHistory(sysCtx, bh, receipt, lineage)
-			if err != nil {
-				return ctx, err
-			}
-			state.restitch[source.physical] = preparedRestitch{lineage, protection, ancestors}
 		}
 	}
 	return context.WithValue(ctx, restoreBranchHistoryKey{}, state), nil
@@ -419,36 +408,48 @@ func executeRestoreClone(ctx context.Context, bh BackgroundExec, targetAccount u
 	if receipt.SourcePhysicalID == 0 || receipt.SourceLogicalID == 0 {
 		return moerr.NewInternalError(ctx, "restore branch origin: missing CLONE source identity")
 	}
-	defer bh.ClearExecResultSet()
-	targetCtx := defines.AttachAccountId(ctx, targetAccount)
-	target := &cloneReceipt{dstDb: database, dstTbl: table, toAccount: targetAccount}
-	query := fmt.Sprintf("select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables where account_id=%d and reldatabase=%s and relname=%s",
-		targetAccount, quoteSQLStringLiteral(database), quoteSQLStringLiteral(table))
-	results, err := historicalLineageQuery(targetCtx, bh, query)
-	if err != nil {
-		return err
-	}
-	if len(results) != 1 || results[0].GetRowCount() != 1 {
-		return moerr.NewInternalErrorf(ctx, "restore branch origin: expected one target identity for %s.%s", database, table)
-	}
-	physical, err := results[0].GetUint64(targetCtx, 0, 0)
-	if err != nil {
-		return err
-	}
-	logical, err := results[0].GetUint64(targetCtx, 0, 1)
+	target, err := readRestoredCloneTarget(ctx, bh, targetAccount, database, table)
 	if err != nil {
 		return err
 	}
 	root := state.roots[restoreTableIdentity{receipt.SourcePhysicalID, receipt.SourceLogicalID}]
-	state.values = append(state.values, fmt.Sprintf("(%d,%d,%d)", logical, root, logical))
-	if history := state.restitch[receipt.SourcePhysicalID]; history.lineage != nil {
-		target.dstTableID = physical
-		target.srcTableID = receipt.SourcePhysicalID
-		if err := publishRestoredBranchLineage(defines.AttachAccountId(ctx, sysAccountID), bh, target, history); err != nil {
+	state.values = append(state.values, fmt.Sprintf("(%d,%d,%d)", target.logical, root, target.logical))
+	if history, ok := state.restitch[receipt.SourcePhysicalID]; ok {
+		restitch := &cloneReceipt{srcTableID: receipt.SourcePhysicalID, dstTableID: target.physical}
+		if err := publishRestoredBranchLineage(defines.AttachAccountId(ctx, sysAccountID), bh, restitch, history); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func restoredCloneTargetSQL(account uint32, database, table string) string {
+	return fmt.Sprintf("select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables where account_id=%d and reldatabase=%s and relname=%s",
+		account, quoteSQLStringLiteral(database), quoteSQLStringLiteral(table))
+}
+
+func readRestoredCloneTarget(ctx context.Context, bh BackgroundExec, account uint32, database, table string) (restoreTableIdentity, error) {
+	defer bh.ClearExecResultSet()
+	ctx = defines.AttachAccountId(ctx, account)
+	results, err := historicalLineageQuery(ctx, bh, restoredCloneTargetSQL(account, database, table))
+	if err != nil {
+		return restoreTableIdentity{}, err
+	}
+	if len(results) != 1 || results[0].GetRowCount() != 1 {
+		return restoreTableIdentity{}, moerr.NewInternalErrorf(ctx, "restore branch origin: expected one target identity for %s.%s", database, table)
+	}
+	physical, err := results[0].GetUint64(ctx, 0, 0)
+	if err != nil {
+		return restoreTableIdentity{}, err
+	}
+	logical, err := results[0].GetUint64(ctx, 0, 1)
+	if err != nil {
+		return restoreTableIdentity{}, err
+	}
+	if physical == 0 || logical == 0 {
+		return restoreTableIdentity{}, moerr.NewInternalError(ctx, "restore branch origin: incomplete target identity")
+	}
+	return restoreTableIdentity{physical, logical}, nil
 }
 
 func flushRestoredBranchOrigins(ctx context.Context, bh BackgroundExec) error {
