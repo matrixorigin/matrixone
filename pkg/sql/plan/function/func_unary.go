@@ -1014,9 +1014,8 @@ func JsonUnquote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 	return opUnaryBytesToStrWithErrorCheck(ivecs, result, proc, length, fSingle, selectList)
 }
 
-// QuoteString quotes a string for use in SQL statements
-// Escapes single quotes by doubling them, backslashes, and control characters
-func QuoteString(str string) string {
+// Preserve v4.2.9 rune decoding and escaping for stored expressions.
+func quoteStringLegacy(str string) string {
 	var result strings.Builder
 	result.WriteByte('\'')
 
@@ -1053,12 +1052,64 @@ func QuoteString(str string) string {
 	return result.String()
 }
 
-func Quote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+// QuoteLegacy propagates SQL NULL via opUnaryBytesToBytes. STRICT is
+// function-wide and cannot be set for newly bound QUOTE calls.
+func QuoteLegacy(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	return opUnaryBytesToBytes(ivecs, result, proc, length, func(v []byte) []byte {
 		str := functionUtil.QuickBytesToStr(v)
-		quoted := QuoteString(str)
+		quoted := quoteStringLegacy(str)
 		return functionUtil.QuickStrToBytes(quoted)
 	}, selectList)
+}
+
+// QuoteString quotes a byte string as a MySQL SQL literal.
+func QuoteString(str string) string {
+	var quoted strings.Builder
+	quoted.Grow(len(str) + 2)
+	quoted.WriteByte('\'')
+	for i := 0; i < len(str); i++ {
+		b := str[i]
+		switch b {
+		case '\'', '\\':
+			quoted.WriteByte('\\')
+			quoted.WriteByte(b)
+		case 0:
+			quoted.WriteString("\\0")
+		case 0x1a:
+			quoted.WriteString("\\Z")
+		default:
+			quoted.WriteByte(b)
+		}
+	}
+	quoted.WriteByte('\'')
+	return quoted.String()
+}
+
+func Quote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if selectList != nil && selectList.IgnoreAllRow() {
+		rs.SetNullResult(uint64(length))
+		return nil
+	}
+
+	input := vector.GenerateFunctionStrParameter(ivecs[0])
+	for row := uint64(0); row < uint64(length); row++ {
+		value, isNull := input.GetStrValue(row)
+		if selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(row) {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+			continue
+		}
+		quoted := "NULL"
+		if !isNull {
+			quoted = QuoteString(functionUtil.QuickBytesToStr(value))
+		}
+		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(quoted), false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func StAsText(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -7126,7 +7177,7 @@ func UTCTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 	}
 	rs.TempSetType(types.New(types.T_datetime, 0, scale))
 
-	resultValue := types.UnixNanoToTimestamp(proc.GetUnixTime()).ToDatetime(time.UTC).TruncateToScale(scale)
+	resultValue := types.UnixNanoToTimestamp(proc.GetUnixTime()).ToDatetime(time.UTC).TruncateToScaleWithoutRounding(scale)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := rs.Append(resultValue, false); err != nil {
 			return err
