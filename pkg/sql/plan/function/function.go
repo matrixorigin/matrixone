@@ -733,6 +733,12 @@ func getFunctionByName(
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
 		check = fixedTypeMatch(f.Overloads[:2], args)
 	}
+	if r.fid == JSON_TYPE && V42TableDumpBinding(ctx) &&
+		(check.status == succeedMatched || check.status == succeedWithCast) {
+		// The released physical overload remains executable for stored expressions.
+		// Only DUMP/LOAD origin replay selects it; fresh SQL keeps the current bind.
+		check.idx = 0
+	}
 	if legacyIntegerDecimalCoercions(ctx) {
 		check = legacyIntegerDecimalCheck(r.fid, args, check)
 	} else if LegacyDecimalIntermediatePrecision(ctx) {
