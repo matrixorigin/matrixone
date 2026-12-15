@@ -157,8 +157,9 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 	// Create new tracker
 	tm.tracker = NewTransactionTracker(fromTs, toTs)
 
-	// Send BEGIN to sinker
+	// Drain BEGIN before marking the tracker active or transferring any batches.
 	tm.sinker.SendBegin()
+	tm.sinker.SendDummy()
 
 	// Check for errors
 	if err := tm.sinker.Error(); err != nil {
